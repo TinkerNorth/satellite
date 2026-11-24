@@ -813,16 +813,18 @@ int runProbe(Probe& p) {
 } // namespace
 
 int main() {
-    const Api api = resolveApi();
-    if (underWine()) return skipOrFail("Wine has no Plug and Play manager to probe");
-    if (!api.complete())
-        return skipOrFail("cfgmgr32 lacks SwDeviceCreate or CM_Register_Notification");
-    if (!processElevated()) return skipOrFail("software devices need an elevated process");
+    return satellite::test::runMain("windows_devnode_probe", []() -> int {
+        const Api api = resolveApi();
+        if (underWine()) return skipOrFail("Wine has no Plug and Play manager to probe");
+        if (!api.complete()) {
+            return skipOrFail("cfgmgr32 lacks SwDeviceCreate or CM_Register_Notification");
+        }
+        if (!processElevated()) return skipOrFail("software devices need an elevated process");
 
-    Probe probe;
-    probe.api = api;
-    const int ran = runProbe(probe);
-    cleanUp(probe);
-    std::cout << "windows_devnode_probe: " << g_pass << " passed, " << g_fail << " failed\n";
-    return ran == 0 && g_fail == 0 ? 0 : 1;
+        Probe probe;
+        probe.api = api;
+        const int ran = runProbe(probe);
+        cleanUp(probe);
+        return ran == 0 ? 0 : 1;
+    });
 }

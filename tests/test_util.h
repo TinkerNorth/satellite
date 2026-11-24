@@ -3,6 +3,7 @@
 
 #include "../src/core/checked_io.h"
 
+#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
@@ -62,6 +63,21 @@ template <typename Body> int runMain(const char* name, Body&& body) noexcept {
     std::printf("%s: %d passed, %d failed\n", name, g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
+
+// A fixed pseudo-random sequence (splitmix64) for the tests that replay the
+// same operation order or timing on every run, so a failure reproduces.
+struct SplitMix64 {
+    using result_type = uint64_t;
+    uint64_t state;
+    static constexpr uint64_t min() { return 0; }
+    static constexpr uint64_t max() { return UINT64_MAX; }
+    uint64_t operator()() {
+        uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27U)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31U);
+    }
+};
 
 // Removes a test's temporary directory; one that cannot be removed is a failed test. It never
 // throws, so a destructor can call it: the path is built before, never here.

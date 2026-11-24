@@ -39,7 +39,7 @@ SOCKET bindLoopback(sockaddr_in& addr) {
     addr = {};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+    EXPECT(bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
     socklen_t len = sizeof(addr);
     getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len);
     return s;
@@ -124,7 +124,7 @@ class JitteredSender {
     std::thread thread_;
 
     void run(const Loopback& link, std::chrono::steady_clock::duration duration) {
-        std::mt19937 rng(20261014);
+        satellite::test::SplitMix64 rng{20261014U}; // the same gaps every run
         std::uniform_int_distribution<int> gapUs(GAP_CENTER_US - GAP_SPREAD_US,
                                                  GAP_CENTER_US + GAP_SPREAD_US);
         const auto end = std::chrono::steady_clock::now() + duration;
@@ -518,21 +518,16 @@ int runSuite() {
 } // namespace
 
 int main(int argc, char** argv) {
-    const bool legacy = argc > 1 && std::string(argv[1]) == "--legacy";
-    std::cout << "=== test_udp_receive" << (legacy ? " --legacy" : "") << " ===\n";
-    netInit();
-    timeBeginPeriod(1);
-    const int rc = legacy ? runLegacy() : runSuite();
-    timeEndPeriod(1);
-    netShutdown();
-
-    std::cout << "\n=== Test Results ===\n";
-    std::cout << "  Passed: " << g_pass << "\n";
-    std::cout << "  Failed: " << g_fail << "\n";
-    if (g_fail > 0) {
-        std::cout << "  STATUS: FAIL\n";
-        return 1;
-    }
-    std::cout << (rc == EXIT_SKIP ? "  STATUS: SKIPPED\n" : "  STATUS: ALL PASSED\n");
-    return rc;
+    return satellite::test::runMain("test_udp_receive", [argc, argv]() -> int {
+        const bool legacy = argc > 1 && std::string(argv[1]) == "--legacy";
+        std::cout << "=== test_udp_receive" << (legacy ? " --legacy" : "") << " ===\n";
+        netInit();
+        timeBeginPeriod(1);
+        const int rc = legacy ? runLegacy() : runSuite();
+        timeEndPeriod(1);
+        netShutdown();
+        // A skipped run with nothing failed exits as skipped; anything else is
+        // the shared summary's verdict.
+        return rc == EXIT_SKIP && g_fail == 0 ? EXIT_SKIP : 0;
+    });
 }
