@@ -6,4 +6,6 @@
 # and format job and scripts/ci-local.sh both run this.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# No __pycache__ beside the scripts: the source tree stays clean.
+export PYTHONDONTWRITEBYTECODE=1
 python3 -m unittest discover -s scripts -p 'filter_sarif_test.py' -t scripts

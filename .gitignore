@@ -30,6 +30,8 @@ compile_commands.json
 
 # Packaged release artifacts (.deb, etc.) produced by build-deb.sh / cpack
 /dist/
+# The macOS bundle lane stages its .dmg and .zip here (scripts/package-macos.sh)
+/stage/
 
 # Fetched redistributables (hash-pinned by redist/SHA256SUMS; .exe already
 # covered) and the HIDMaestro SDK staging dir + .NET build output
