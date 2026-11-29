@@ -95,11 +95,15 @@ if have python3 && have curl; then
   python3 scripts/security-allowlist.py check
 
   step "OSV-Scanner (vendored + manifest deps)"
-  OSV_SCANNER="$(fetch_osv_scanner)" bash scripts/osv-scan.sh \
+  # Assigned on their own lines so a tool that cannot be fetched stops the
+  # run here (a prefix assignment's failure would not).
+  osv_scanner="$(fetch_osv_scanner)"
+  OSV_SCANNER="${osv_scanner}" bash scripts/osv-scan.sh \
     --lockfile-script scripts/vendored-osv-lockfile.sh -- .
 
   step "Secret scan (gitleaks)"
-  "$(fetch_gitleaks)" git --config=.gitleaks.toml --redact --exit-code=1 .
+  gitleaks="$(fetch_gitleaks)"
+  "${gitleaks}" git --config=.gitleaks.toml --redact --exit-code=1 .
 fi
 
 step "Version consistency"
