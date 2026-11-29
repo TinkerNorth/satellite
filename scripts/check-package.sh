@@ -28,6 +28,11 @@ fail() {
 }
 step() { echo ""; echo "=== $1 ==="; }
 
+# /dev/uinput is a virtual device, so the metainfo has no hardware modalias
+# for lintian's uaccess check to find; packaging/debian/satellite.lintian-overrides
+# says so for that one tag on that one file.
+expected_override="satellite: appstream-metadata-missing-modalias-provide usr/lib/udev/rules.d/70-satellite-uinput.rules"
+
 [ -f "${package}" ] || fail "${package} does not exist"
 package="$(cd "$(dirname "${package}")" && pwd)/$(basename "${package}")"
 payload="$(mktemp -d)"
@@ -47,6 +52,13 @@ case "${kind}" in
             grep -qE " ${path}\$" <<<"${contents}" || fail "${path} missing from the .deb"
         done
         dpkg-deb -x "${package}" "${payload}"
+        # The one lintian override the package carries, and nothing beside it:
+        # a second override line fails here before lintian could honour it.
+        overrides="$(grep -vE '^[[:space:]]*(#|$)' "${payload}/usr/share/lintian/overrides/satellite")" \
+            || fail "the .deb carries no lintian override file"
+        [ "${overrides}" = "${expected_override}" ] \
+            || fail "the .deb's lintian overrides are not exactly: ${expected_override}"
+        echo "lintian override: ${overrides}"
         control="$(mktemp -d)"
         dpkg-deb -e "${package}" "${control}"
         scriptlets="$(cat "${control}/postinst")"
@@ -96,7 +108,8 @@ bash "${repo_root}/scripts/check-launch.sh"
 
 if [ "${kind}" = deb ]; then
     # Last, so the install and launch above have run whatever it finds.
-    # Warnings fail as errors do: no override file, no tag is waved through.
+    # Warnings fail as errors do. The one override, checked above, is the
+    # only tag waved through.
     step "lintian"
     # As an unprivileged user: lintian warns when it runs as root.
     chmod a+r "${package}"

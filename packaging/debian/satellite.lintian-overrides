@@ -1,0 +1,3 @@
+# The rule grants the seat user access to /dev/uinput, a virtual device with no
+# hardware behind it, so the metainfo has no modalias to name for it.
+satellite: appstream-metadata-missing-modalias-provide usr/lib/udev/rules.d/70-satellite-uinput.rules

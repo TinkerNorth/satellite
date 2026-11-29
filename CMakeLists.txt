@@ -771,6 +771,13 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
                 DESTINATION lib/udev/rules.d)
         install(FILES   ${SATELLITE_PKG_DIR}/satellite-modules.conf
                 DESTINATION lib/modules-load.d RENAME satellite.conf)
+        # Where dh_lintian puts a package's overrides. The one tag it overrides
+        # is held to that one line by scripts/check-package.sh.
+        if(SATELLITE_PACKAGE_FORMAT STREQUAL "deb")
+            install(FILES   ${SATELLITE_PKG_DIR}/satellite.lintian-overrides
+                    DESTINATION ${CMAKE_INSTALL_DATADIR}/lintian/overrides
+                    RENAME satellite)
+        endif()
     endif()
     install(FILES   ${SATELLITE_PKG_DIR}/copyright
             DESTINATION ${CMAKE_INSTALL_DOCDIR})
