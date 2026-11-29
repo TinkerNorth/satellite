@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 #include "../src/app/wire_stats.h"
+#include "../src/core/wire_message.h"
 
 #include <iostream>
 #include <string>
 
 #include "test_util.h"
 
+using satellite::classifyInbound;
+using satellite::classifyOutbound;
+using satellite::InboundMessage;
+using satellite::OutboundMessage;
 using satellite::WireCounts;
 using satellite::WireStats;
 
@@ -90,10 +95,10 @@ static void test_inboundRejectionSplit() {
     }
 
     TEST("recordInbound: the deleted registration opcodes stay unknown, never malformed");
-    EXPECT(!WireStats::isDispatchedInboundType(0x0004));
-    EXPECT(!WireStats::isDispatchedInboundType(0x0005));
-    EXPECT(!WireStats::isDispatchedInboundType(0x0008));
-    EXPECT(!WireStats::isDispatchedInboundType(0x000E));
+    EXPECT(classifyInbound(0x0004) == InboundMessage::Unknown);
+    EXPECT(classifyInbound(0x0005) == InboundMessage::Unknown);
+    EXPECT(classifyInbound(0x0008) == InboundMessage::Unknown);
+    EXPECT(classifyInbound(0x000E) == InboundMessage::Unknown);
 }
 
 static void test_outboundTypeMapping() {
@@ -171,10 +176,77 @@ static void test_snapshotMirrorsTheCounters() {
     EXPECT_EQ(c.rx.input, (uint64_t)0);
 }
 
+struct InboundCase {
+    uint16_t wire;
+    InboundMessage message;
+};
+
+struct OutboundCase {
+    uint16_t wire;
+    OutboundMessage message;
+};
+
+static void test_inboundClassification() {
+    TEST("classifyInbound: each client-to-server type names its own message");
+    const InboundCase cases[] = {
+        {MSG_GAMEPAD_DATA, InboundMessage::GamepadData},
+        {MSG_HEARTBEAT_PING, InboundMessage::HeartbeatPing},
+        {MSG_MOTION, InboundMessage::Motion},
+        {MSG_BATTERY, InboundMessage::Battery},
+        {MSG_TOUCHPAD, InboundMessage::Touchpad},
+        {MSG_MIC_AUDIO, InboundMessage::MicAudio},
+    };
+    for (const auto& c : cases) EXPECT(classifyInbound(c.wire) == c.message);
+
+    TEST("classifyInbound: of all 65536 wire values, only those six are known");
+    int known = 0;
+    for (uint32_t v = 0; v <= 0xFFFFU; v++) {
+        if (classifyInbound(static_cast<uint16_t>(v)) != InboundMessage::Unknown) known++;
+    }
+    EXPECT_EQ(known, 6);
+
+    TEST("classifyInbound: a server-to-client type arriving inbound is unknown");
+    EXPECT(classifyInbound(MSG_HEARTBEAT_ACK) == InboundMessage::Unknown);
+    EXPECT(classifyInbound(MSG_RUMBLE) == InboundMessage::Unknown);
+    EXPECT(classifyInbound(MSG_SESSION_CLOSE) == InboundMessage::Unknown);
+}
+
+static void test_outboundClassification() {
+    TEST("classifyOutbound: each server-to-client type names its own message");
+    const OutboundCase cases[] = {
+        {MSG_HEARTBEAT_ACK, OutboundMessage::HeartbeatAck},
+        {MSG_RUMBLE, OutboundMessage::Rumble},
+        {MSG_LIGHTBAR, OutboundMessage::Lightbar},
+        {MSG_TRIGGER_EFFECTS, OutboundMessage::TriggerEffects},
+        {MSG_PLAYER_LEDS, OutboundMessage::PlayerLeds},
+        {MSG_SPEAKER_AUDIO, OutboundMessage::SpeakerAudio},
+        {MSG_HAPTIC_AUDIO, OutboundMessage::HapticAudio},
+        {MSG_MIC_LED, OutboundMessage::MicLed},
+        {MSG_SESSION_CLOSE, OutboundMessage::SessionClose},
+    };
+    for (const auto& c : cases) EXPECT(classifyOutbound(c.wire) == c.message);
+
+    TEST("classifyOutbound: of all 65536 wire values, only those nine are known");
+    int known = 0;
+    for (uint32_t v = 0; v <= 0xFFFFU; v++) {
+        if (classifyOutbound(static_cast<uint16_t>(v)) != OutboundMessage::Unknown) known++;
+    }
+    EXPECT_EQ(known, 9);
+
+    TEST("recordOutbound: a type with no slot counts its packet and bytes only");
+    WireStats w;
+    w.recordOutbound(0x7FFF, 12);
+    EXPECT_EQ(w.txPackets.load(), (uint64_t)1);
+    EXPECT_EQ(w.txBytes.load(), (uint64_t)12);
+    EXPECT_EQ(totalOf(w), (uint64_t)(1 + 12));
+}
+
 int main() {
     return satellite::test::runMain("test_wire_stats", [] {
         std::cout << "Running wire stats tests...\n\n";
         test_resetCoversEveryCounter();
+        test_inboundClassification();
+        test_outboundClassification();
         test_inboundTypeMapping();
         test_inboundGamepadIsLeftToTheHotPath();
         test_inboundRejectionSplit();
