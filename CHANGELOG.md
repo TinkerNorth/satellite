@@ -49,6 +49,17 @@ every pin is at its latest release. No protocol change.
   instead of hashing part of the file. On Linux a download whose file could
   not be written is an error rather than a finished download, and when a
   failed download cannot be removed the error says where it was left.
+- The TLS private key, `server-key.pem`, was created with the umask's mode
+  (usually 0644) and narrowed to 0600 only after the key was written, so
+  any local account could read it in between; an existing key file kept its
+  wider bits the same way. On Linux and macOS it is now owner-only from the
+  moment it is created.
+- On Linux, the battery and lightbar mirror under `/tmp/satellite` followed
+  whatever it found there, so another local account could create that
+  directory first, or a symlink inside it, and have Satellite overwrite a
+  file of the user's. It now writes only into directories the user owns and
+  nobody else can write, never through a symlink, and the
+  `SATELLITE_SYSFS_PROXY_DIR` variable no longer moves it.
 - On macOS, closing the virtual pad bus (which the adapter's destructor does)
   allocated memory, so an allocation failure there would have ended the
   process; it allocates nothing now. A pairing request whose device id is
@@ -118,13 +129,23 @@ shared `.clang-tidy` in every lane's build, test, lint and format job and in
 `scripts/ci-local.sh` and `scripts/ci-local.ps1`, over the sources that lane
 compiles; any finding fails it. Every finding it raised was fixed at its
 cause, none suppressed. Bitwise arithmetic takes unsigned operands only,
-through `src/core/bits.h` (the Dish clients' `Bits.h`), and each converted
-area was run old against new over its boundary and random inputs with
-identical results. Every test binary's main reports an uncaught exception as
+through `src/core/bits.h` (the Dish clients' `Bits.h`); the converted
+byte-level code, built from 2.3.0's sources and from this release's into
+one harness, gives byte-identical output over 688,105 boundary and random
+cases. Every test binary's main reports an uncaught exception as
 a failed test, the macOS entry point prints what was thrown before such an
 exception ends the process, and nothing built before `main` can throw. The
 stdio results are read (`src/core/checked_io.h`), the Linux tray opens the
 web UI without a shell, and the uinput node builders have no `goto`.
+
+The `.deb` carries one lintian override, for
+`appstream-metadata-missing-modalias-provide` on the uinput udev rule:
+`/dev/uinput` is a virtual device, so there is no hardware modalias for the
+metainfo to name. The deb lane fails if the override is anything more, and
+on every other lintian warning or error. Test, bench and fuzz binaries stay
+in their build directory instead of the source root.
+`scripts/filter-sarif.py` is now one of the fleet's shared files, with its
+own tests.
 
 ## 2.3.0
 

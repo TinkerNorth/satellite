@@ -109,7 +109,7 @@
   -->
 
   <releases>
-    <release version="2.4.0" date="2026-11-23">
+    <release version="2.4.0" date="2026-11-29">
       <description>
         <p>Arch and Fedora users can install Satellite from its repositories again.</p>
         <ul>
@@ -117,6 +117,7 @@
           <li>The DNF repository's package is signed, so dnf installs it with signature checks on</li>
           <li>On Windows, a link inside the dashboard's folder can no longer serve a file outside it</li>
           <li>The Linux updater tells an Arch install to upgrade with pacman</li>
+          <li>The TLS private key is readable by its owner alone from the moment it is written</li>
           <li>Every release file carries a Sigstore signature bundle, and each package a list of the components it contains</li>
         </ul>
       </description>
