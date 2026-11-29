@@ -9,7 +9,7 @@
 
 using satellite::xdgBaseDir;
 
-static const std::string FALLBACK = "/home/u/.config";
+static constexpr const char* FALLBACK = "/home/u/.config";
 
 static void testAbsoluteValueIsTheBase() {
     TEST("xdgBaseDir: an absolute value is the base directory");
@@ -19,17 +19,17 @@ static void testAbsoluteValueIsTheBase() {
 
 static void testUnsetOrEmptyFallsBack() {
     TEST("xdgBaseDir: unset falls back to the default");
-    EXPECT_EQ(xdgBaseDir(nullptr, FALLBACK), FALLBACK);
+    EXPECT_EQ(xdgBaseDir(nullptr, FALLBACK), std::string(FALLBACK));
     TEST("xdgBaseDir: empty falls back to the default");
-    EXPECT_EQ(xdgBaseDir("", FALLBACK), FALLBACK);
+    EXPECT_EQ(xdgBaseDir("", FALLBACK), std::string(FALLBACK));
 }
 
 static void testRelativeValueIsIgnored() {
     TEST("xdgBaseDir: a relative value is invalid and ignored");
-    EXPECT_EQ(xdgBaseDir("cfg", FALLBACK), FALLBACK);
-    EXPECT_EQ(xdgBaseDir("./cfg", FALLBACK), FALLBACK);
-    EXPECT_EQ(xdgBaseDir("../cfg", FALLBACK), FALLBACK);
-    EXPECT_EQ(xdgBaseDir("~/cfg", FALLBACK), FALLBACK);
+    EXPECT_EQ(xdgBaseDir("cfg", FALLBACK), std::string(FALLBACK));
+    EXPECT_EQ(xdgBaseDir("./cfg", FALLBACK), std::string(FALLBACK));
+    EXPECT_EQ(xdgBaseDir("../cfg", FALLBACK), std::string(FALLBACK));
+    EXPECT_EQ(xdgBaseDir("~/cfg", FALLBACK), std::string(FALLBACK));
 }
 
 int main() {
