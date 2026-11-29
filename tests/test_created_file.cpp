@@ -22,17 +22,20 @@ constexpr mode_t PRIVATE_MODE = 0600;
 constexpr mode_t PUBLIC_MODE = 0644;
 constexpr mode_t PERMISSION_BITS = 0777;
 
+// The path is built once, here, so the destructor only removes it and cannot throw.
 struct TempDir {
     std::string path;
+    std::filesystem::path root;
     TempDir() {
         char tmpl[] = "/tmp/satellite-created-XXXXXX";
         const char* made = ::mkdtemp(tmpl);
         path = made != nullptr ? made : "";
+        root = path;
     }
     TempDir(const TempDir&) = delete;
     TempDir& operator=(const TempDir&) = delete;
     ~TempDir() {
-        if (!path.empty()) satellite::test::removeTestDir(path);
+        if (!root.empty()) satellite::test::removeTestDir(root);
     }
 };
 
