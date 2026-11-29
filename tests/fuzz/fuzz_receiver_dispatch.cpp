@@ -125,8 +125,10 @@ constexpr size_t MAX_PLAINTEXT = MAX_DATAGRAM - HEADER_SIZE - AUTH_TAG_SIZE;
 constexpr uint32_t REKEY_COUNTER_FLOOR = 0xF0000000u;
 
 void openSession() {
-    uint8_t pairingKey[CRYPTO_KEY_SIZE];
-    for (int i = 0; i < CRYPTO_KEY_SIZE; i++) pairingKey[i] = static_cast<uint8_t>(0x5C ^ i);
+    CryptoKey pairingKey{};
+    for (size_t i = 0; i < pairingKey.size(); i++) {
+        pairingKey[i] = static_cast<uint8_t>(0x5CU ^ static_cast<unsigned>(i));
+    }
     std::vector<ControllerDescriptor> descriptors(2);
     descriptors[0].ctrlIdx = 0;
     descriptors[0].type = CONTROLLER_TYPE_XBOX;
@@ -215,7 +217,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
     // Proactive re-key: keep the session decryptable for the next input even
     // after a counter near the top advanced the replay floor.
-    uint8_t key[CRYPTO_KEY_SIZE];
+    CryptoKey key{};
     uint32_t lastCounter = 0;
     if (!g_svc->getDecryptInfo(g_token, key, lastCounter) || lastCounter >= REKEY_COUNTER_FLOOR) {
         openSession();
@@ -233,12 +235,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     if (!(counter <= lastCounter && lastCounter != 0)) {
         uint8_t ct[MAX_DATAGRAM];
         unsigned long long ctLen = 0;
-        if (encryptPacket(key, CRYPTO_DIR_CLIENT_TO_SERVER, counter, g_token, inner, innerLen, ct,
-                          &ctLen)) {
+        if (encryptPacket(key.data(), CRYPTO_DIR_CLIENT_TO_SERVER, counter, g_token, inner,
+                          innerLen, ct, &ctLen)) {
             unsigned long long ptLen = 0;
             // In-place decrypt, receiver-style (libsodium supports m == c).
-            if (decryptPacket(key, CRYPTO_DIR_CLIENT_TO_SERVER, counter, g_token, ct, (size_t)ctLen,
-                              ct, &ptLen)) {
+            if (decryptPacket(key.data(), CRYPTO_DIR_CLIENT_TO_SERVER, counter, g_token, ct,
+                              (size_t)ctLen, ct, &ptLen)) {
                 parseAndDispatch(g_token, counter, ct, ptLen);
             }
         }
@@ -252,7 +254,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         // The harness owns exactly one session, so a lookup on any other
         // token must miss; a hit would mean key material for a token nobody
         // was ever handed.
-        uint8_t bogusKey[CRYPTO_KEY_SIZE];
+        CryptoKey bogusKey{};
         uint32_t bogusLast = 0;
         require(!g_svc->getDecryptInfo(g_token ^ 0xA5A5A5A5u, bogusKey, bogusLast),
                 "decrypt info returned for a token nobody owns");
@@ -261,8 +263,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
             uint8_t hostile[MAX_DATAGRAM];
             std::memcpy(hostile, inner, innerLen);
             unsigned long long ptLen = 0;
-            if (decryptPacket(key, CRYPTO_DIR_CLIENT_TO_SERVER, counter, g_token, hostile, innerLen,
-                              hostile, &ptLen)) {
+            if (decryptPacket(key.data(), CRYPTO_DIR_CLIENT_TO_SERVER, counter, g_token, hostile,
+                              innerLen, hostile, &ptLen)) {
                 parseAndDispatch(g_token, counter, hostile, ptLen);
             }
         }

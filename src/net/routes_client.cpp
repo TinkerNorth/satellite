@@ -50,7 +50,7 @@ using Response = httplib::Response;
 struct ClientAuth {
     std::string deviceId;
     PairedDevice device;
-    uint8_t pairingKey[CRYPTO_KEY_SIZE];
+    CryptoKey pairingKey{};
 };
 
 static std::string headerOrBody(const Request& req, const char* header, const char* bodyKey) {
@@ -90,8 +90,9 @@ static bool clientAuthed(const Request& req, Response& res, ClientAuth& out) {
 
     const char* code = "NOT_PAIRED";
     if (!out.deviceId.empty() && findPairedDevice(out.deviceId, out.device)) {
-        const bool proven = hexDecode(out.device.sharedKeyHex, out.pairingKey, CRYPTO_KEY_SIZE) &&
-                            verifyHmacProof(out.pairingKey, out.deviceId, proof);
+        const bool proven =
+            hexDecode(out.device.sharedKeyHex, out.pairingKey.data(), out.pairingKey.size()) &&
+            verifyHmacProof(out.pairingKey.data(), out.deviceId, proof);
         g_seenDevices.note(out.deviceId, out.device.name);
         if (proven) return true;
         code = "BAD_PROOF";

@@ -838,7 +838,7 @@ int main() {
             }
 
             TEST("a live session appears with its controllers");
-            uint8_t key[CRYPTO_KEY_SIZE] = {};
+            CryptoKey key = {};
             ControllerDescriptor d;
             d.ctrlIdx = 0;
             d.type = CONTROLLER_TYPE_XBOX;
@@ -1043,7 +1043,7 @@ int main() {
             live.stop();
             g_controllerDbService = &controllerDb;
 
-            const uint8_t key[CRYPTO_KEY_SIZE] = {7};
+            const CryptoKey key = {7};
             ControllerDescriptor pad;
             pad.ctrlIdx = 0;
             pad.type = CONTROLLER_TYPE_DUALSENSE;

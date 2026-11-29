@@ -234,7 +234,7 @@ class ConfigSandbox {
 
 struct Credentials {
     uint32_t token = 0;
-    std::array<uint8_t, CRYPTO_KEY_SIZE> key{};
+    CryptoKey key{};
 };
 
 class Dish {
@@ -252,7 +252,7 @@ class Dish {
     std::string name() const { return "Lock law " + id_; }
     std::string ip() const { return "127.0.0.1"; }
     uint16_t port() const { return port_; }
-    const uint8_t* pairingKey() const { return pairingKey_.data(); }
+    const CryptoKey& pairingKey() const { return pairingKey_; }
     std::string keyHex() const { return hexEncode(pairingKey_.data(), pairingKey_.size()); }
 
     void adopt(const SessionUpsertResult& result) {
@@ -279,7 +279,7 @@ class Dish {
   private:
     const std::string id_;
     const uint16_t port_;
-    std::array<uint8_t, CRYPTO_KEY_SIZE> pairingKey_{};
+    CryptoKey pairingKey_{};
     std::mutex mtx_;
     std::atomic<const Credentials*> current_{nullptr};
     std::vector<std::unique_ptr<Credentials>> issued_;
@@ -665,7 +665,7 @@ class ReceiveDriver {
     void receive(uint8_t* buf, int n, uint16_t senderPort) {
         const uint32_t token = satellite::readBE32(buf);
         const uint32_t counter = satellite::readBE32(buf + 4);
-        uint8_t key[CRYPTO_KEY_SIZE];
+        CryptoKey key{};
         uint32_t lastCounter = 0;
         bool seenCounter = false;
         if (!svc_.getDecryptInfo(token, key, lastCounter, &seenCounter)) return;
@@ -673,8 +673,8 @@ class ReceiveDriver {
         uint8_t* plaintext = buf + HEADER_SIZE;
         const auto ctLen = static_cast<size_t>(n - HEADER_SIZE);
         unsigned long long ptLen = 0;
-        if (!decryptPacket(key, CRYPTO_DIR_CLIENT_TO_SERVER, counter, token, plaintext, ctLen,
-                           plaintext, &ptLen)) {
+        if (!decryptPacket(key.data(), CRYPTO_DIR_CLIENT_TO_SERVER, counter, token, plaintext,
+                           ctLen, plaintext, &ptLen)) {
             return;
         }
         InnerHeader inner;

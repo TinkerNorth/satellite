@@ -296,11 +296,14 @@ struct SessionState {
     int tag = 0;
     std::string deviceId;
     std::string connectionId;
-    uint8_t pairingKey[CRYPTO_KEY_SIZE] = {};
+    CryptoKey pairingKey = {};
 };
 
-void keyFor(int tag, uint8_t out[CRYPTO_KEY_SIZE]) {
-    for (int i = 0; i < CRYPTO_KEY_SIZE; i++) out[i] = static_cast<uint8_t>(tag * 16 + i);
+CryptoKey keyFor(int tag) {
+    CryptoKey key{};
+    for (size_t i = 0; i < key.size(); i++)
+        key[i] = static_cast<uint8_t>(tag * 16 + static_cast<int>(i));
+    return key;
 }
 
 template <typename Call> void timed(Shared& sh, Call&& call) {
@@ -373,15 +376,15 @@ void checkSnapshotValues(SessionService& svc, Shared& sh) {
 
 void receiveLoop(SessionService& svc, const OwnershipBackend& backend, Shared& sh) {
     svc.bindReceiveThreadForTest();
-    uint8_t expected[SESSION_COUNT + 1][CRYPTO_KEY_SIZE];
-    for (int tag = 1; tag <= SESSION_COUNT; tag++) keyFor(tag, expected[tag]);
+    std::array<CryptoKey, SESSION_COUNT + 1> expected{};
+    for (int tag = 1; tag <= SESSION_COUNT; tag++) expected[static_cast<size_t>(tag)] = keyFor(tag);
     uint32_t counter = 0;
     while (!sh.stop.load(std::memory_order_acquire)) {
         const int phase = sh.phase.load(std::memory_order_acquire);
         for (int tag = 1; tag <= SESSION_COUNT; tag++) {
             const uint32_t token = sh.tokens[tag].load(std::memory_order_acquire);
             if (token == 0) continue;
-            uint8_t key[CRYPTO_KEY_SIZE];
+            CryptoKey key{};
             uint32_t last = 0;
             bool seen = false;
             const uint64_t before = backend.plugState();
@@ -395,7 +398,7 @@ void receiveLoop(SessionService& svc, const OwnershipBackend& backend, Shared& s
                 sh.lookupMisses[phase][tag]++;
                 continue;
             }
-            if (std::memcmp(key, expected[tag], CRYPTO_KEY_SIZE) != 0) sh.keyMismatches++;
+            if (key != expected[static_cast<size_t>(tag)]) sh.keyMismatches++;
             for (uint8_t idx = 0; idx < PADS_PER_SESSION; idx++) {
                 InputReport input{};
                 input.pad.sThumbLX = static_cast<int16_t>(tag);
@@ -568,7 +571,7 @@ void test_hotPath_coldOperationsNeverCrossFrames() {
         SessionState& st = sessions[static_cast<size_t>(tag)];
         st.tag = tag;
         st.deviceId = "dev" + std::to_string(tag);
-        keyFor(tag, st.pairingKey);
+        st.pairingKey = keyFor(tag);
         upsert(svc, st, sh, everyPad(tag));
     }
 

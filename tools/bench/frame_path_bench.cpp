@@ -637,7 +637,7 @@ class SendLock {
 
 struct Credentials {
     uint32_t token = 0;
-    std::array<uint8_t, CRYPTO_KEY_SIZE> key{};
+    CryptoKey key{};
 };
 
 struct DishSpec {
@@ -654,7 +654,7 @@ struct DishSpec {
     double heartbeatFirstSecs = 0.0;
     Pacing gamepadPacing = Pacing::Spin;
     Pacing coldPacing = Pacing::Hybrid;
-    std::array<uint8_t, CRYPTO_KEY_SIZE> pairingKey{};
+    CryptoKey pairingKey{};
 };
 
 struct DishTally {
@@ -787,7 +787,7 @@ SessionUpsertResult upsertDish(SessionService& service, const DishRun& dish,
                                const std::vector<ControllerDescriptor>& descriptors) {
     const DishSpec& spec = dish.spec;
     return service.upsertSession(spec.deviceId, spec.deviceName, spec.clientIp,
-                                 spec.pairingKey.data(), descriptors, false);
+                                 spec.pairingKey, descriptors, false);
 }
 
 void publishSession(DishRun& dish, const SessionUpsertResult& result) {
@@ -990,7 +990,7 @@ Handled handleDatagram(SessionService& service, uint8_t* buf, int n, uint32_t se
     const uint32_t token = satellite::readBE32(buf);
     const uint32_t counter = satellite::readBE32(buf + 4);
 
-    uint8_t key[CRYPTO_KEY_SIZE];
+    CryptoKey key;
     uint32_t lastCounter = 0;
     bool seenCounter = false;
     if (!service.getDecryptInfo(token, key, lastCounter, &seenCounter)) {
