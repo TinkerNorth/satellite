@@ -1270,6 +1270,9 @@ satellite_add_pure_test(test_hidmaestro_report tests/test_hidmaestro_report.cpp
 # HIDMaestro controller at all. check-sdk holds its constants, and the helper's
 # own reader's, to the pinned SDK's.
 satellite_add_pure_test(test_hidmaestro_version tests/test_hidmaestro_version.cpp)
+if(NOT WIN32)
+    satellite_add_pure_test(test_created_file tests/test_created_file.cpp)
+endif()
 
 # The helper's device watch block, and the policy that holds a pad Windows has
 # disabled and gives up one it has lost. The helper's own test holds its writer
