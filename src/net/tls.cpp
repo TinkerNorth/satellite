@@ -14,7 +14,7 @@
 #include <fstream>
 
 #ifndef _WIN32
-#include "platform/posix/created_file.h"
+#include "created_file.h" // platform/posix
 #endif
 
 namespace {
