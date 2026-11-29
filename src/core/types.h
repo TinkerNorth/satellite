@@ -831,10 +831,6 @@ inline const float TOUCHPAD_MOUSE_SENSITIVITY = 0.042f;
 // scales by REFERENCE_MS/dt so velocity is dt-independent.
 inline const int TOUCHPAD_MOUSE_REFERENCE_MS = 4;
 
-// Clamp the divisor: below this dt the scale factor explodes and a near-
-// duplicate sample would fling the cursor.
-inline const int TOUCHPAD_MOUSE_MIN_DT_MS = 1;
-
 // Above this dt assume a pause/stall: re-anchor rather than let the scale to 0
 // produce a huge dx next sample.
 inline const int TOUCHPAD_MOUSE_MAX_GAP_MS = 100;

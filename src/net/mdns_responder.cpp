@@ -243,7 +243,10 @@ ProbeResult runProbeSequence(SOCKET sock, DatagramReceiver& rx, const sockaddr_i
         return result;
     }
 
-    for (int attempt = 0; attempt < kMaxRenameAttempts; ++attempt) {
+    // A §9 conflict renames and counts; a lost §8.2 tiebreak re-probes the
+    // same name and does not.
+    int renames = 0;
+    while (renames < kMaxRenameAttempts) {
         if (!g_appRunning) {
             result.shutdown = true;
             return result;
@@ -319,7 +322,7 @@ ProbeResult runProbeSequence(SOCKET sock, DatagramReceiver& rx, const sockaddr_i
 
         if (!conflict && !lostTiebreak) {
             // Three clean probes: the name is ours (§8.1).
-            if (attempt > 0) {
+            if (renames > 0) {
                 logMsg(LogLevel::INFO, "mdns",
                        "mDNS probing succeeded; claimed '" + result.instance + "' after rename");
             }
@@ -341,7 +344,6 @@ ProbeResult runProbeSequence(SOCKET sock, DatagramReceiver& rx, const sockaddr_i
                 result.shutdown = true;
                 return result;
             }
-            --attempt;
             continue;
         }
 
@@ -353,6 +355,7 @@ ProbeResult runProbeSequence(SOCKET sock, DatagramReceiver& rx, const sockaddr_i
                "mDNS name conflict: '" + previous +
                    "._satellite._udp.local.' already claimed on this segment; re-probing as '" +
                    result.instance + "'");
+        ++renames;
     }
 
     // Fell out of the rename loop without a clean claim: §9 rename cap hit.
