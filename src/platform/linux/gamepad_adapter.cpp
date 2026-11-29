@@ -757,25 +757,39 @@ bool GamepadAdapter::submitRelativeMouse(int dx, int dy, const MouseButtons& but
 // so mirror each update to /tmp/satellite/controller<serial>/ for operator
 // userspace (OBS overlays, LED daemons). SessionService still caches the sample.
 
-std::string GamepadAdapter::sysfsProxyDir() {
-    // SATELLITE_SYSFS_PROXY_DIR lets tests redirect to a hermetic temp dir.
-    if (const char* env = std::getenv("SATELLITE_SYSFS_PROXY_DIR")) {
-        if (env[0] != '\0') return {env};
-    }
-    return "/tmp/satellite";
+namespace {
+
+constexpr mode_t PROXY_DIR_MODE = 0755;
+constexpr mode_t PROXY_FILE_MODE = 0644;
+constexpr mode_t WRITABLE_BY_OTHERS = static_cast<mode_t>(S_IWGRP) | static_cast<mode_t>(S_IWOTH);
+
+// /tmp is shared, so a directory the mirror writes into must be a real
+// directory this user owns and nobody else can write. Otherwise another account
+// could create it first, or plant a symlink in it, and have Satellite truncate
+// a file of the user's.
+bool ownedPrivateDir(const std::string& dir) {
+    if (::mkdir(dir.c_str(), PROXY_DIR_MODE) != 0 && errno != EEXIST) return false;
+    struct stat st{};
+    if (::lstat(dir.c_str(), &st) != 0) return false;
+    const bool isDirectory = S_ISDIR(st.st_mode);
+    const bool ours = st.st_uid == ::geteuid();
+    const bool othersCannotWrite = (st.st_mode & WRITABLE_BY_OTHERS) == 0U;
+    return isDirectory && ours && othersCannotWrite;
 }
 
-bool GamepadAdapter::writeSysfsProxyFile(uint32_t serial, const char* leaf,
+} // namespace
+
+bool GamepadAdapter::writeSysfsProxyFile(const std::string& base, uint32_t serial, const char* leaf,
                                          const std::string& contents) {
-    const std::string base = sysfsProxyDir();
-    if (::mkdir(base.c_str(), 0755) != 0 && errno != EEXIST) return false;
+    if (!ownedPrivateDir(base)) return false;
     const std::string dir = base + "/controller" + std::to_string(serial);
-    if (::mkdir(dir.c_str(), 0755) != 0 && errno != EEXIST) return false;
+    if (!ownedPrivateDir(dir)) return false;
 
     const std::string path = dir + "/" + leaf;
     // Plain O_TRUNC (no rename): telemetry only, so a torn read yields stale
     // text, not corruption, and no rename-tmps leak on crash.
-    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
+                          PROXY_FILE_MODE);
     if (fd < 0) return false;
     const auto want = static_cast<ssize_t>(contents.size());
     const ssize_t got = ::write(fd, contents.data(), contents.size());
@@ -788,8 +802,8 @@ bool GamepadAdapter::submitBattery(uint32_t serial, const BatteryReport& report)
     // status 0..4 per BATTERY_STATUS_*.
     const std::string level = std::to_string(static_cast<unsigned>(report.level));
     const std::string status = std::to_string(static_cast<unsigned>(report.status));
-    const bool ok =
-        writeSysfsProxyFile(serial, "battery", "level=" + level + "\nstatus=" + status + "\n");
+    const bool ok = writeSysfsProxyFile(proxyDir_, serial, "battery",
+                                        "level=" + level + "\nstatus=" + status + "\n");
     logMsg(ok ? LogLevel::INFO : LogLevel::WARN, "uinput",
            "controller " + std::to_string(serial) + " battery level=" + level +
                " status=" + status + (ok ? " (proxy ok)" : " (proxy write failed)"));
@@ -810,9 +824,9 @@ void GamepadAdapter::invokeLightbarForTest(uint32_t serial, uint8_t r, uint8_t g
 void GamepadAdapter::setLightbarCallback(const LightbarCallback& cb) {
     // Rarely fires on uinput (no RGB readback) but keeps parity with ViGEm.
     std::lock_guard<TrackedMutex> lk(mtx_);
-    lightbarCb_ = [inner = cb](uint32_t serial, uint8_t r, uint8_t g, uint8_t b) {
+    lightbarCb_ = [inner = cb, dir = proxyDir_](uint32_t serial, uint8_t r, uint8_t g, uint8_t b) {
         const std::string colour = upperHexColour(r, g, b);
-        const bool ok = writeSysfsProxyFile(serial, "lightbar", colour + "\n");
+        const bool ok = writeSysfsProxyFile(dir, serial, "lightbar", colour + "\n");
         logMsg(ok ? LogLevel::INFO : LogLevel::WARN, "uinput",
                "controller " + std::to_string(serial) + " lightbar #" + colour +
                    (ok ? " (proxy ok)" : " (proxy write failed)"));

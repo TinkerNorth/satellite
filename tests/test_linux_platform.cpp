@@ -421,25 +421,23 @@ static void testLogDirDefault() {
     }
 }
 
-// SATELLITE_SYSFS_PROXY_DIR redirects the uinput sysfs-proxy writes into a
-// tmpdir so the test never touches /tmp/satellite (which a real daemon may use).
+// A directory of the test's own for the uinput sysfs-proxy writes, so the test
+// never touches /tmp/satellite (which a real daemon may use).
 struct TempProxyDir {
     std::string path;
     TempProxyDir() {
         char tmpl[] = "/tmp/satellite-proxy-XXXXXX";
         char* d = mkdtemp(tmpl);
         path = (d != nullptr) ? d : "";
-        setenv("SATELLITE_SYSFS_PROXY_DIR", path.c_str(), 1);
     }
     ~TempProxyDir() {
         if (!path.empty()) removeTree(path);
-        unsetenv("SATELLITE_SYSFS_PROXY_DIR");
     }
 };
 
 static void testSubmitBatteryWritesProxyFile() {
     TempProxyDir tmp;
-    GamepadAdapter adapter;
+    GamepadAdapter adapter(tmp.path);
 
     BatteryReport r;
     r.level = 73;
@@ -461,7 +459,7 @@ static void testSubmitBatteryWritesProxyFile() {
 
 static void testSubmitBatteryUnknownLevel() {
     TempProxyDir tmp;
-    GamepadAdapter adapter;
+    GamepadAdapter adapter(tmp.path);
 
     BatteryReport r;
     r.level = BATTERY_LEVEL_UNKNOWN; // 0xFF / 255
@@ -477,7 +475,7 @@ static void testSubmitBatteryUnknownLevel() {
 
 static void testSetLightbarCallbackWritesProxyFile() {
     TempProxyDir tmp;
-    GamepadAdapter adapter;
+    GamepadAdapter adapter(tmp.path);
 
     int innerCalls = 0;
     uint32_t gotSerial = 0;
@@ -511,10 +509,74 @@ static void testSetLightbarCallbackWritesProxyFile() {
     EXPECT_EQ(body, std::string("FF80C0\n"));
 }
 
-static void testSysfsProxyDirEnvOverride() {
-    TempProxyDir tmp;
-    TEST("sysfsProxyDir: honours SATELLITE_SYSFS_PROXY_DIR override");
-    EXPECT_EQ(GamepadAdapter::sysfsProxyDir(), tmp.path);
+// The mirror's directory is the adapter's to know: an environment variable
+// cannot move where the daemon writes.
+static void testProxyDirIgnoresTheEnvironment() {
+    TempProxyDir own;
+    TempProxyDir elsewhere;
+    setenv("SATELLITE_SYSFS_PROXY_DIR", elsewhere.path.c_str(), 1);
+    GamepadAdapter adapter(own.path);
+    BatteryReport r;
+    r.level = 50;
+    const bool ok = adapter.submitBattery(/*serial=*/2, r);
+    unsetenv("SATELLITE_SYSFS_PROXY_DIR");
+
+    TEST("sysfs proxy: SATELLITE_SYSFS_PROXY_DIR does not move the mirror");
+    EXPECT(ok);
+    EXPECT(fileExists(own.path + "/controller2/battery"));
+    EXPECT(!fileExists(elsewhere.path + "/controller2/battery"));
+}
+
+// /tmp is shared, so the mirror writes only into directories this user owns
+// and nobody else can write, and never through a symlink: another account
+// cannot point it at a file of ours.
+static bool writeFile(const std::string& path, const std::string& text) {
+    std::ofstream f(path, std::ios::binary);
+    f << text;
+    return f.good();
+}
+
+static void testProxyRefusesASymlinkedBase() {
+    TempProxyDir real;
+    TempProxyDir holder;
+    const std::string link = holder.path + "/base";
+    TEST("sysfs proxy: a base directory that is a symlink is refused");
+    EXPECT(symlink(real.path.c_str(), link.c_str()) == 0);
+    GamepadAdapter adapter(link);
+    EXPECT(!adapter.submitBattery(/*serial=*/1, BatteryReport{}));
+    EXPECT(!fileExists(real.path + "/controller1/battery"));
+}
+
+static void testProxyRefusesAWritableBase() {
+    TempProxyDir base;
+    TEST("sysfs proxy: a base directory others can write is refused");
+    EXPECT(chmod(base.path.c_str(), 0777) == 0);
+    GamepadAdapter adapter(base.path);
+    EXPECT(!adapter.submitBattery(/*serial=*/1, BatteryReport{}));
+    EXPECT(!fileExists(base.path + "/controller1/battery"));
+}
+
+static void testProxyRefusesASymlinkedControllerDir() {
+    TempProxyDir base;
+    TempProxyDir elsewhere;
+    TEST("sysfs proxy: a controller directory that is a symlink is refused");
+    EXPECT(symlink(elsewhere.path.c_str(), (base.path + "/controller1").c_str()) == 0);
+    GamepadAdapter adapter(base.path);
+    EXPECT(!adapter.submitBattery(/*serial=*/1, BatteryReport{}));
+    EXPECT(!fileExists(elsewhere.path + "/battery"));
+}
+
+static void testProxyRefusesASymlinkedFile() {
+    TempProxyDir base;
+    TempProxyDir outside;
+    const std::string victim = outside.path + "/victim";
+    TEST("sysfs proxy: a mirror file that is a symlink is refused, its target untouched");
+    EXPECT(writeFile(victim, "keep\n"));
+    EXPECT(mkdir((base.path + "/controller1").c_str(), 0755) == 0);
+    EXPECT(symlink(victim.c_str(), (base.path + "/controller1/battery").c_str()) == 0);
+    GamepadAdapter adapter(base.path);
+    EXPECT(!adapter.submitBattery(/*serial=*/1, BatteryReport{}));
+    EXPECT_EQ(slurp(victim), std::string("keep\n"));
 }
 
 // Builds one netlink message of `type` with a zeroed payload of `payloadLen`
@@ -683,7 +745,11 @@ int main() {
         testSubmitBatteryWritesProxyFile();
         testSubmitBatteryUnknownLevel();
         testSetLightbarCallbackWritesProxyFile();
-        testSysfsProxyDirEnvOverride();
+        testProxyDirIgnoresTheEnvironment();
+        testProxyRefusesASymlinkedBase();
+        testProxyRefusesAWritableBase();
+        testProxyRefusesASymlinkedControllerDir();
+        testProxyRefusesASymlinkedFile();
         testNetlinkBatchWantsRejoin();
         testSwapScriptSparesLiveProcess();
         testSwapScriptInstallsAfterProcessExits();

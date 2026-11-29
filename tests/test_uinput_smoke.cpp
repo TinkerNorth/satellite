@@ -186,10 +186,11 @@ int main() {
 
         // Keep the battery/lightbar file mirror out of a running daemon's tree.
         char proxyTemplate[] = "/tmp/satellite-smoke-XXXXXX";
-        char* proxyDir = ::mkdtemp(proxyTemplate);
-        if (proxyDir != nullptr) ::setenv("SATELLITE_SYSFS_PROXY_DIR", proxyDir, 1);
-
-        GamepadAdapter adapter;
+        const char* proxyDir = ::mkdtemp(proxyTemplate);
+        TEST("a directory of the smoke's own for the battery and lightbar mirror");
+        EXPECT(proxyDir != nullptr);
+        if (proxyDir == nullptr) return 1;
+        GamepadAdapter adapter{std::string(proxyDir)};
         constexpr uint32_t kEdgeSerial = MAX_BACKEND_CONTROLLERS - 3;
         constexpr uint32_t kSwitchSerial = MAX_BACKEND_CONTROLLERS - 2;
         constexpr uint32_t kXboxSerial = MAX_BACKEND_CONTROLLERS - 1;

@@ -9,12 +9,17 @@
 
 #include <atomic>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 
 class GamepadAdapter : public IGamepadPort {
   public:
     GamepadAdapter() = default;
+    // The battery and lightbar mirror writes under proxyDir instead of
+    // /tmp/satellite; the tests pass a directory of their own.
+    explicit GamepadAdapter(std::string proxyDir) : proxyDir_(std::move(proxyDir)) {}
     ~GamepadAdapter() override;
 
     bool ensureBusOpen() override;
@@ -62,10 +67,9 @@ class GamepadAdapter : public IGamepadPort {
     void invokeLightbarForTest(uint32_t serial, uint8_t r, uint8_t g, uint8_t b);
 #endif
 
-    // Tests override the base dir via SATELLITE_SYSFS_PROXY_DIR to avoid racing a
-    // running daemon's /tmp tree.
-    static std::string sysfsProxyDir();
-    static bool writeSysfsProxyFile(uint32_t serial, const char* leaf, const std::string& contents);
+    // Writes <base>/controller<serial>/<leaf>.
+    static bool writeSysfsProxyFile(const std::string& base, uint32_t serial, const char* leaf,
+                                    const std::string& contents);
 
   private:
     struct Device {
@@ -124,4 +128,6 @@ class GamepadAdapter : public IGamepadPort {
 
     int relMouseFd_ = -1;
     MouseButtons relMouseBtns_;
+
+    const std::string proxyDir_ = "/tmp/satellite";
 };
