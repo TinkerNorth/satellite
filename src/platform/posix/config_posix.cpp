@@ -10,6 +10,8 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstdio>
+#include <cstring>
 #include <chrono>
 #include <ctime>
 #include <string>
@@ -37,6 +39,84 @@ bool makeOwnerDirs(const std::string& dir) {
     mkdir(dir.c_str(), 0700);
     struct stat st{};
     return stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static constexpr const char* PRIVATE_FILES[] = {"config.json", "config.json.tmp", "server-key.pem",
+                                                "keyfile"};
+static constexpr mode_t OTHERS_BITS = S_IRWXG | S_IRWXO;
+
+static PrivateFileReport narrowPrivateFile(const std::string& path) {
+    PrivateFileReport report;
+    report.path = path;
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        const int err = errno;
+        const bool absent = err == ENOENT;
+        const bool link = err == ELOOP;
+        report.state = absent ? PrivateFileState::Absent
+                       : link ? PrivateFileState::NotAFile
+                              : PrivateFileState::StillOpen;
+        report.error = err;
+        return report;
+    }
+    struct stat st{};
+    const bool statted = ::fstat(fd, &st) == 0;
+    report.error = statted ? 0 : errno;
+    report.modeBefore = statted ? static_cast<unsigned>(st.st_mode & 0777U) : 0U;
+    const bool regular = statted && S_ISREG(st.st_mode);
+    const bool shared = (st.st_mode & OTHERS_BITS) != 0U;
+    if (!statted) {
+        report.state = PrivateFileState::StillOpen;
+    } else if (!regular) {
+        report.state = PrivateFileState::NotAFile;
+    } else if (!shared) {
+        report.state = PrivateFileState::Private;
+    } else if (::fchmod(fd, st.st_mode & S_IRWXU) == 0) {
+        report.state = PrivateFileState::Narrowed;
+    } else {
+        report.state = PrivateFileState::StillOpen;
+        report.error = errno;
+    }
+    ::close(fd);
+    return report;
+}
+
+std::string configDir() {
+    const std::string path = configPath();
+    const size_t slash = path.find_last_of('/');
+    return slash != std::string::npos ? path.substr(0, slash) : std::string(".");
+}
+
+std::vector<PrivateFileReport> narrowPrivateFiles(const std::string& configDir) {
+    std::vector<PrivateFileReport> reports;
+    for (const char* name : PRIVATE_FILES) {
+        reports.push_back(narrowPrivateFile(configDir + "/" + name));
+    }
+    return reports;
+}
+
+static std::string octalMode(unsigned mode) {
+    char buf[8] = {};
+    const int n = std::snprintf(buf, sizeof(buf), "%04o", mode);
+    return n > 0 ? std::string(buf, static_cast<size_t>(n)) : std::string();
+}
+
+std::string privateFileLogLine(const PrivateFileReport& report) {
+    switch (report.state) {
+    case PrivateFileState::Absent:
+    case PrivateFileState::Private:
+        return {};
+    case PrivateFileState::Narrowed:
+        return report.path + " was readable by other accounts (mode " +
+               octalMode(report.modeBefore) + "); it is owner-only now";
+    case PrivateFileState::NotAFile:
+        return report.path +
+               " is a symbolic link or not a regular file; it was not followed or changed";
+    case PrivateFileState::StillOpen:
+        return report.path + " could not be made owner-only (" + std::strerror(report.error) +
+               "); other accounts on this computer may still read it";
+    }
+    return {};
 }
 
 bool atomicWriteFile(const std::string& path, const std::string& bytes) {

@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "private_files_cases.h"
 #include "test_util.h"
 
 #include <spawn.h>
@@ -855,6 +856,11 @@ static void testXdgExistingDirKeepsItsMode() {
     EXPECT_EQ(modeOf(wide + "/satellite"), 0700U);
 }
 
+static void testNarrowPrivateFiles() {
+    TempXdg tmp;
+    private_files_cases::run(tmp.path);
+}
+
 int main() {
     return satellite::test::runMain("test_linux_platform", [] {
         std::cout << "Running Linux platform tests...\n\n";
@@ -863,6 +869,7 @@ int main() {
         testConfigPath();
         testConfigDirOverride();
         testAtomicWriteFile();
+        testNarrowPrivateFiles();
         testConfigRoundTrip();
         testDiscoveryBroadcastConfig();
         testLoadConfigMissingFile();

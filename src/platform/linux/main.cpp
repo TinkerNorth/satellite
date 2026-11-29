@@ -2,6 +2,7 @@
 // Linux entry point / composition root. Mirrors the Windows and macOS mains.
 #include "globals.h"
 #include "config.h"
+#include "config_posix.h"
 #include "crypto.h"
 #include "file_log.h"
 #include "gamepad_adapter.h"
@@ -38,6 +39,7 @@
 #include <chrono>
 #include <cstdio>
 #include <thread>
+#include <vector>
 
 #include "adapters/crash_adapter.h"
 #include "core/crash_reporting.h"
@@ -137,6 +139,14 @@ static bool startCrypto() {
     if (sodiumInit()) return true;
     satellite::io::stderrWritten(std::fprintf(stderr, "Failed to initialize libsodium\n"));
     return false;
+}
+
+// Said once the log file is open, so the line reaches it.
+static void logPrivateFiles(const std::vector<PrivateFileReport>& reports) {
+    for (const PrivateFileReport& report : reports) {
+        const std::string line = privateFileLogLine(report);
+        if (!line.empty()) logMsg(LogLevel::WARN, "config", line);
+    }
 }
 
 // The persisted config, with the autostart flag read from where the desktop
@@ -241,6 +251,9 @@ int main() {
     ScopedThreadRole role(ThreadRole::Gui);
     if (!startNetwork() || !startCrypto()) return 1;
     LogAdapter logAdapter;
+    // Before the config is read: a release before 2.4.0 left it readable by
+    // other accounts, and only a save would narrow it otherwise.
+    const std::vector<PrivateFileReport> privateFiles = narrowPrivateFiles(configDir());
     g_configStore =
         std::make_unique<ConfigStore>(loadConfigSeedingAutostart(), saveConfig, &logAdapter);
 
@@ -250,6 +263,7 @@ int main() {
     crash::init(g_configStore->current()->crashReporting, crash::databaseDirFor(configPath()));
 
     lifecycle::startFileLogger(lifecycle::logDir());
+    logPrivateFiles(privateFiles);
 
     GamepadAdapter gamepadAdapter;
     ClientAdapter clientAdapter;

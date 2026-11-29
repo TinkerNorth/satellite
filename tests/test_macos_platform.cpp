@@ -28,6 +28,7 @@
 #include <system_error>
 #include <vector>
 
+#include "private_files_cases.h"
 #include "test_util.h"
 
 // Per-test tmp dir as HOME, restored on teardown: isolates the tests from the
@@ -637,6 +638,11 @@ static void testPinBurnsAfterMaxFails() {
     if (burned.currentPin != s.currentPin) EXPECT(!pins.verify(s.currentPin));
 }
 
+static void testNarrowPrivateFiles() {
+    TempHome tmp;
+    private_files_cases::run(tmp.path);
+}
+
 int main() {
     return satellite::test::runMain("test_macos_platform", []() -> int {
         std::cout << "Running macOS platform tests...\n\n";
@@ -650,6 +656,7 @@ int main() {
         testConfigPath();
         testConfigDirOverride();
         testAtomicWriteFile();
+        testNarrowPrivateFiles();
         testConfigRoundTrip();
         testDiscoveryBroadcastConfig();
         testLoadConfigMissingFile();

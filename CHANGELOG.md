@@ -66,7 +66,11 @@ every pin is at its latest release. No protocol change.
   not UTF-8 is no longer handed to a notification that cannot carry it.
 - On Linux and macOS, `config.json`, which holds every paired device's key,
   was written readable by every local account (0644 less the umask). It is
-  written 0600 now, and an existing file is narrowed at the next save.
+  written 0600 now, and when Satellite starts it narrows an existing
+  `config.json`, its TLS private key and its keyfile to owner-only, saying so
+  in the log. On a computer that other people also sign in to, the keys of
+  devices paired before this update may have been read by those accounts;
+  pairing those devices again replaces them.
 - On Linux, Quit in the tray menu stopped the admin server but not the
   client API, so Satellite never finished exiting. Every way out (the tray,
   SIGINT, SIGTERM) now returns to `main`, which stops both servers, and a
