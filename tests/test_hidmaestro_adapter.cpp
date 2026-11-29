@@ -1818,7 +1818,8 @@ static void test_probe_a_read_only_duplicate_refuses_a_write_view() {
     EXPECT(readOnly != nullptr);
     EXPECT(readView != nullptr);
     EXPECT(writeView == nullptr);
-    EXPECT_EQ(writeError, static_cast<DWORD>(ERROR_ACCESS_DENIED));
+    const auto accessDenied = static_cast<DWORD>(ERROR_ACCESS_DENIED);
+    EXPECT_EQ(writeError, accessDenied);
     if (readView != nullptr) UnmapViewOfFile(readView);
     if (writeView != nullptr) UnmapViewOfFile(writeView);
     for (HANDLE h : {duplicated, readOnly, owner}) {
@@ -2497,7 +2498,8 @@ static void test_probe_a_reduced_access_duplicate_refuses_a_write_view() {
     EXPECT(duplicated != 0);
     EXPECT(readView != nullptr);
     EXPECT(writeView == nullptr);
-    EXPECT_EQ(writeError, static_cast<DWORD>(ERROR_ACCESS_DENIED));
+    const auto accessDenied = static_cast<DWORD>(ERROR_ACCESS_DENIED);
+    EXPECT_EQ(writeError, accessDenied);
     if (readView != nullptr) UnmapViewOfFile(readView);
     if (writeView != nullptr) UnmapViewOfFile(writeView);
     for (HANDLE h : {readOnly, owner}) {

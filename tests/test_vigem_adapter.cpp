@@ -453,6 +453,15 @@ static void test_ds4_report_is_the_shared_sony_layout() {
     a.closeBus();
 }
 
+// The statuses, named outside EXPECT: MinGW builds Windows' status macros by
+// token pasting, which clang-tidy reads as a literal in no file.
+constexpr DWORD LAST_ACCESS_DENIED = ERROR_ACCESS_DENIED;
+constexpr DWORD LAST_INVALID_PARAMETER = ERROR_INVALID_PARAMETER;
+constexpr DWORD LAST_NO_MORE_ITEMS = ERROR_NO_MORE_ITEMS;
+constexpr DWORD LAST_IO_PENDING = ERROR_IO_PENDING;
+constexpr DWORD LAST_OPERATION_ABORTED = ERROR_OPERATION_ABORTED;
+constexpr DWORD LAST_INVALID_USER_BUFFER = ERROR_INVALID_USER_BUFFER;
+
 // DS4 extended-report submit policy (the 50/1784/259 regression).
 // ds4ExSubmitLanded decides whether an EX submit reached the device from the
 // GetOverlappedResult outcome. The driver routinely completes this IOCTL with a
@@ -461,23 +470,23 @@ static void test_ds4_report_is_the_shared_sony_layout() {
 static void test_ds4ExSubmitLanded_overlapped_success_always_lands() {
     TEST("ds4ExSubmitLanded: GetOverlappedResult success → landed, regardless of stale error");
     EXPECT(ds4ExSubmitLanded(true, 0));
-    EXPECT(ds4ExSubmitLanded(true, ERROR_ACCESS_DENIED)); // ok wins over a stale error
-    EXPECT(ds4ExSubmitLanded(true, ERROR_INVALID_PARAMETER));
+    EXPECT(ds4ExSubmitLanded(true, LAST_ACCESS_DENIED)); // ok wins over a stale error
+    EXPECT(ds4ExSubmitLanded(true, LAST_INVALID_PARAMETER));
 }
 
 static void test_ds4ExSubmitLanded_benign_failures_still_land() {
     TEST("ds4ExSubmitLanded: benign completion statuses still delivered the report");
     EXPECT(ds4ExSubmitLanded(false, 0));
-    EXPECT(ds4ExSubmitLanded(false, ERROR_NO_MORE_ITEMS)); // 259, the one that derailed us
-    EXPECT(ds4ExSubmitLanded(false, ERROR_IO_PENDING));    // 997
-    EXPECT(ds4ExSubmitLanded(false, ERROR_OPERATION_ABORTED));
+    EXPECT(ds4ExSubmitLanded(false, LAST_NO_MORE_ITEMS)); // 259, the one that derailed us
+    EXPECT(ds4ExSubmitLanded(false, LAST_IO_PENDING));    // 997
+    EXPECT(ds4ExSubmitLanded(false, LAST_OPERATION_ABORTED));
 }
 
 static void test_ds4ExSubmitLanded_real_failures_do_not_land() {
     TEST("ds4ExSubmitLanded: ACCESS_DENIED and wrong-size rejects are true misses");
-    EXPECT(!ds4ExSubmitLanded(false, ERROR_ACCESS_DENIED));       // 5: target gone
-    EXPECT(!ds4ExSubmitLanded(false, ERROR_INVALID_PARAMETER));   // 87: pre-1.17 wrong size
-    EXPECT(!ds4ExSubmitLanded(false, ERROR_INVALID_USER_BUFFER)); // 1784: 1.21 wrong size
+    EXPECT(!ds4ExSubmitLanded(false, LAST_ACCESS_DENIED));       // 5: target gone
+    EXPECT(!ds4ExSubmitLanded(false, LAST_INVALID_PARAMETER));   // 87: pre-1.17 wrong size
+    EXPECT(!ds4ExSubmitLanded(false, LAST_INVALID_USER_BUFFER)); // 1784: 1.21 wrong size
 }
 
 // The extended submit struct must be 71 bytes (packed) so the driver routes it

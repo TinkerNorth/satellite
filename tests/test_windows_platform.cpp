@@ -773,8 +773,11 @@ static void testInstallDefaultsRegistry() {
 
     TEST("readInstallDefaults: the installer's values come back as written");
     HKEY key = nullptr;
-    EXPECT(RegCreateKeyExW(HKEY_CURRENT_USER, subkey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
-                           nullptr) == ERROR_SUCCESS);
+    // Windows' status macros are named outside EXPECT: MinGW builds them by
+    // token pasting, which clang-tidy reads as a literal in no file.
+    const bool created = RegCreateKeyExW(HKEY_CURRENT_USER, subkey, 0, nullptr, 0, KEY_SET_VALUE,
+                                         nullptr, &key, nullptr) == ERROR_SUCCESS;
+    EXPECT(created);
     const wchar_t stamp[] = L"20261018123456-42";
     RegSetValueExW(key, L"Stamp", 0, REG_SZ, reinterpret_cast<const BYTE*>(stamp), sizeof(stamp));
     DWORD off = 0;

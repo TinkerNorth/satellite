@@ -359,7 +359,8 @@ void test_cancelling_ends_a_receive_the_wake_datagram_misses() {
     const auto took = std::chrono::steady_clock::now() - t0;
     EXPECT(joinWithin(r.thread, r.done, sock, std::chrono::seconds(5)));
     EXPECT_EQ(r.n, -1);
-    EXPECT(r.err == WSAEINTR || r.err == WSA_OPERATION_ABORTED);
+    const bool interrupted = r.err == WSAEINTR || r.err == WSA_OPERATION_ABORTED;
+    EXPECT(interrupted);
     EXPECT(!r.pendingAfter);
     EXPECT(took < std::chrono::seconds(1));
     EXPECT_EQ(
