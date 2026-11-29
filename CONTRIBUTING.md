@@ -330,6 +330,16 @@ before pushing, see "Running security checks locally" below.
 
 ## Security
 
+### The fleet's shared files
+
+`.github/workflows/_security.yml`, `.github/workflows/_release_harden.yml`,
+`scripts/check-action-pins.sh`, `scripts/osv-scan.sh`,
+`scripts/security-allowlist.py` and `scripts/filter-sarif.py` (with its test,
+`scripts/filter_sarif_test.py`) are byte-identical in every TinkerNorth
+repository. Never edit one copy alone: the canonical copies of the first five
+are dish-linux's, and a change to `scripts/filter-sarif.py` goes to
+Satellite's copy first, then to the others.
+
 ### Adding a vulnerability allowlist entry
 
 Open a PR that adds an entry to [`.security/allowlist.yaml`](.security/allowlist.yaml):

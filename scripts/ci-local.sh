@@ -109,6 +109,9 @@ step "Vendored components <= 90 days old (security.yml)"
 bash scripts/check-vendored-freshness.sh
 echo "vendored freshness: OK"
 
+step "Script tests (scripts/test-scripts.sh)"
+bash scripts/test-scripts.sh
+
 step "Core purity gate"
 bash scripts/check_core_purity.sh
 

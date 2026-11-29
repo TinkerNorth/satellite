@@ -54,6 +54,11 @@ jobs:
       - name: Core purity gate
         run: bash scripts/check_core_purity.sh
 
+      # The scripts' own unit tests (the shared SARIF filter's), as
+      # scripts/ci-local.sh runs them.
+      - name: Script tests
+        run: bash scripts/test-scripts.sh
+
       # The configure line (Release + warnings-as-errors) lives in
       # CMakePresets.json (preset release) so this workflow, macos-ci.yml,
       # scripts/build.sh and scripts/ci-local.sh run the identical build.
