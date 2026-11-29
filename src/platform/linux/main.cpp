@@ -101,10 +101,9 @@ static void netlinkWatcherThread() {
 }
 
 // Stops accepting: the servers close and every worker loop sees the flag.
-static void stopServers() {
+static void stopServers(HttpServers& servers) {
     g_appRunning = false;
-    adminHttpServer().stop();
-    if (g_clientServer != nullptr) g_clientServer->stop();
+    stopHttpServers(servers);
 }
 
 // Block SIGINT/SIGTERM so the headless loop can sigwait them on the main thread
@@ -120,9 +119,9 @@ static void installHeadlessSignalHandling(sigset_t& set) {
 
 #ifdef SATELLITE_HAS_TRAY
 // Bridge SIGINT/SIGTERM into the GTK main loop (g_unix_signal_add pipes the
-// signal so this fires on the main loop, not the delivering thread).
+// signal so this fires on the main loop, not the delivering thread). main
+// stops the servers once the loop has returned, as it does after the Quit item.
 static gboolean onTraySignal(gpointer) {
-    stopServers();
     gtk_main_quit();
     return G_SOURCE_REMOVE;
 }
@@ -175,11 +174,15 @@ struct Workers {
     std::thread netlink;
 };
 
-static Workers startWorkers(SessionService& svc, ClientAdapter& clientAdapter) {
+static Workers startWorkers(SessionService& svc, ClientAdapter& clientAdapter, HttpServers& servers,
+                            const RouteServices& services) {
     Workers w;
     w.recv = std::thread(receiverThread, std::ref(svc), std::ref(clientAdapter));
-    w.admin = std::thread(adminHttpThread, std::ref(svc));
-    w.client = std::thread(clientApiThread, std::ref(svc));
+    const httplib::Server* const clientApi = servers.client ? &*servers.client : nullptr;
+    w.admin = std::thread(adminHttpThread, std::ref(servers.admin), services, clientApi);
+    if (servers.client) {
+        w.client = std::thread(clientApiThread, std::ref(*servers.client), services);
+    }
     w.disc = std::thread(discoveryThread);
     w.mdns = std::thread(mdnsResponderThread);
     w.netlink = std::thread(netlinkWatcherThread);
@@ -189,7 +192,7 @@ static Workers startWorkers(SessionService& svc, ClientAdapter& clientAdapter) {
 static void joinWorkers(Workers& w) {
     w.recv.join();
     w.admin.join();
-    w.client.join();
+    if (w.client.joinable()) w.client.join();
     w.disc.join();
     w.mdns.join();
     w.netlink.join();
@@ -198,8 +201,8 @@ static void joinWorkers(Workers& w) {
 // The tray-driven GTK loop on the main thread. False when the tray could not
 // come up (no display server, GTK init failure, a build without
 // SATELLITE_HAS_TRAY), in which case the headless loop runs instead.
-static bool runTrayLoop() {
-    if (!addTrayIcon()) return false;
+static bool runTrayLoop(UpdateService& updates) {
+    if (!addTrayIcon(updates)) return false;
 #ifdef SATELLITE_HAS_TRAY
     // Ignore SIGPIPE (httplib disconnects); bridge SIGINT/SIGTERM to GTK.
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
@@ -220,13 +223,12 @@ static bool runTrayLoop() {
 }
 
 // The headless loop: the main thread waits for SIGINT or SIGTERM (SIGPIPE only
-// wakes it), then stops the servers so the workers can join.
+// wakes it).
 static void runHeadlessLoop() {
     sigset_t sigset;
     installHeadlessSignalHandling(sigset);
     int sig = 0;
     while (sigwait(&sigset, &sig) == 0 && sig == SIGPIPE) {}
-    stopServers();
 }
 
 // No command line: everything is configured through the web UI and the
@@ -261,7 +263,6 @@ int main() {
 
     LinuxUpdaterAdapter updaterAdapter("TinkerNorth", "satellite");
     UpdateService updateService(updaterAdapter, logAdapter, *g_configStore);
-    g_updateService = &updateService;
     g_webDir = resolveWebDir();
     updateService.start();
 
@@ -270,20 +271,24 @@ int main() {
                                             controllerDbHttpGet, atomicWriteFile);
     satellite::ControllerDbService controllerDb(controllerDbAdapter, logAdapter, *g_configStore);
     controllerDb.load();
-    g_controllerDbService = &controllerDb;
     controllerDb.start();
 
-    Workers workers = startWorkers(svc, clientAdapter);
+    // The routes and the servers they are registered on, here for the whole
+    // run: the server threads are joined before any of these goes.
+    PinRotation pins;
+    const RouteServices services{svc, pins, &updateService, &controllerDb};
+    HttpServers servers;
+    openClientServer(servers);
+    Workers workers = startWorkers(svc, clientAdapter, servers, services);
     satellite::io::stderrWritten(std::fprintf(stderr, "%s running; web UI at http://localhost:%d\n",
                                               APP_TITLE, g_configStore->current()->webPort));
 
-    if (!runTrayLoop()) runHeadlessLoop();
+    if (!runTrayLoop(updateService)) runHeadlessLoop();
 
+    stopServers(servers);
     updateService.stop();
-    g_updateService = nullptr;
     joinWorkers(workers);
     controllerDb.stop();
-    g_controllerDbService = nullptr;
 
     svc.closeAllSessions();
     lifecycle::stopFileLogger();

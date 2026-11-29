@@ -310,12 +310,13 @@ static bool tryRotateKey(SessionService& svc, const PairRequest& pr, Response& r
 
 // Path A: the dish entered the operator's server-generated PIN. True when it
 // answered, either way; false on a wrong PIN, which falls through.
-static bool pairWithServerPin(SessionService& svc, const PairRequest& pr, Response& res) {
+static bool pairWithServerPin(SessionService& svc, PinRotation& pins, const PairRequest& pr,
+                              Response& res) {
     uint8_t serverPk[32];
     uint8_t serverSk[32];
     generateKeyPair(serverPk, serverSk);
 
-    // Key resolved BEFORE the PIN: a successful verifyPin consumes and rotates
+    // Key resolved BEFORE the PIN: a successful verify consumes and rotates
     // the operator PIN, which a malformed key must not burn.
     std::string sharedKeyHex;
     const PairingKeyOutcome outcome =
@@ -328,7 +329,7 @@ static bool pairWithServerPin(SessionService& svc, const PairRequest& pr, Respon
         replyJson(res, R"({"ok":false,"error":"invalid public key"})");
         return true;
     }
-    if (!verifyPin(pr.pin)) {
+    if (!pins.verify(pr.pin)) {
         sodium_memzero(serverSk, 32);
         return false;
     }
@@ -367,14 +368,14 @@ static void registerClientPinRequest(const PairRequest& pr, Response& res) {
 }
 
 // Dual-path device pairing over HTTPS.
-// Path A: `pin` (server-generated, typed into the dish), verifyPin, pair now.
+// Path A: `pin` (server-generated, typed into the dish), verified, pair now.
 // Path B: `clientPin` (dish-shown), register a request, reply pending=true; the
 //   operator accepts on the dashboard/tray and the dish polls /api/pair/status.
 // Key rotation: `hmacProof` of the CURRENT key mints and returns a fresh key.
 // There is NO PIN-free already-paired short-circuit: handing the stored key to
 // anyone who learned a deviceId would let any LAN actor exfiltrate it.
 // Always 200 on the PIN paths; the sender classifies on `ok`/`pending`.
-static void pairRoute(SessionService& svc, const Request& req, Response& res) {
+static void pairRoute(SessionService& svc, PinRotation& pins, const Request& req, Response& res) {
     PairRequest pr = readPairRequest(req);
     g_seenDevices.note(pr.deviceId, pr.deviceName);
     if (pr.deviceId.empty()) {
@@ -383,7 +384,7 @@ static void pairRoute(SessionService& svc, const Request& req, Response& res) {
     }
     if (!protocolVersionOk(req.body, res, pr.protocolVersion)) return;
     if (!pr.hmacProof.empty() && tryRotateKey(svc, pr, res)) return;
-    if (!pr.pin.empty() && pairWithServerPin(svc, pr, res)) return;
+    if (!pr.pin.empty() && pairWithServerPin(svc, pins, pr, res)) return;
     if (!pr.clientPin.empty()) {
         registerClientPinRequest(pr, res);
         return;
@@ -615,8 +616,9 @@ static void readOtherClients(const SessionService::ConnectionsSnapshot& snap,
 }
 
 // False when the connection is not there or is not the requester's own.
-static bool readConnectionDiagnostics(SessionService& svc, const std::string& connectionId,
-                                      const std::string& deviceId,
+static bool readConnectionDiagnostics(SessionService& svc,
+                                      const satellite::ControllerDbService* controllerDb,
+                                      const std::string& connectionId, const std::string& deviceId,
                                       satellite::ConnectionDiagnosticsInput& in) {
     const SessionService::ConnectionsSnapshot snap = svc.getConnectionsSnapshot();
     const auto own =
@@ -637,7 +639,7 @@ static bool readConnectionDiagnostics(SessionService& svc, const std::string& co
     in.backends = connectionBackends();
     in.grants = controllerAudioGrants();
     in.counters = connectionCounters(svc);
-    if (g_controllerDbService != nullptr) in.controllerDb = g_controllerDbService->status();
+    if (controllerDb != nullptr) in.controllerDb = controllerDb->status();
     in.machineNames = machineNames();
     in.log = recentLogLines();
     return true;
@@ -646,11 +648,13 @@ static bool readConnectionDiagnostics(SessionService& svc, const std::string& co
 // GET /api/connections/:id/diagnostics: the satellite-connection-diagnostics.v1
 // document about the requester's OWN connection, scrubbed in
 // core/connection_diagnostics before it leaves.
-static void connectionDiagnosticsRoute(SessionService& svc, const Request& req, Response& res) {
+static void connectionDiagnosticsRoute(SessionService& svc,
+                                       const satellite::ControllerDbService* controllerDb,
+                                       const Request& req, Response& res) {
     ClientAuth auth;
     if (!clientAuthed(req, res, auth)) return;
     satellite::ConnectionDiagnosticsInput in;
-    if (!readConnectionDiagnostics(svc, req.matches[1].str(), auth.deviceId, in)) {
+    if (!readConnectionDiagnostics(svc, controllerDb, req.matches[1].str(), auth.deviceId, in)) {
         replyError(res, 404, "connection not found");
         return;
     }
@@ -658,10 +662,11 @@ static void connectionDiagnosticsRoute(SessionService& svc, const Request& req, 
 }
 
 // Catalog routes are unauthenticated: the UI renders BEFORE pairing.
-static void catalogRoute(const Request& req, Response& res) {
+static void catalogRoute(const satellite::ControllerDbService* controllerDb, const Request& req,
+                         Response& res) {
     const std::string locale =
         satellite::resolveCatalogLocale(req.get_header_value("Accept-Language"));
-    const auto controllers = activeControllerDb();
+    const auto controllers = activeControllerDb(controllerDb);
     const std::string etag =
         satellite::catalogETag(SATELLITE_VERSION, locale, controllers->db.dbVersion);
     res.set_header("ETag", etag);
@@ -678,8 +683,9 @@ static void catalogRoute(const Request& req, Response& res) {
 
 // The active controller database, byte for byte, for a client whose network
 // cannot reach dish.tinkernorth.com. Unauthenticated like the catalog.
-static void replyMirrorFile(const Request& req, Response& res, const std::string& path) {
-    const auto snap = activeControllerDb();
+static void replyMirrorFile(const satellite::ControllerDbService* controllerDb, const Request& req,
+                            Response& res, const std::string& path) {
+    const auto snap = activeControllerDb(controllerDb);
     satellite::MirrorFile file;
     if (!satellite::controllerDbMirrorFile(*snap, path, file)) {
         replyError(res, 404, "not in the active controller database");
@@ -693,16 +699,19 @@ static void replyMirrorFile(const Request& req, Response& res, const std::string
     res.set_content(*file.bytes, JSON_MIME);
 }
 
-static void mirrorManifestRoute(const Request& req, Response& res) {
-    replyMirrorFile(req, res, satellite::CONTROLLER_DB_MANIFEST);
+static void mirrorManifestRoute(const satellite::ControllerDbService* controllerDb,
+                                const Request& req, Response& res) {
+    replyMirrorFile(controllerDb, req, res, satellite::CONTROLLER_DB_MANIFEST);
 }
 
-static void mirrorRecordsRoute(const Request& req, Response& res) {
-    replyMirrorFile(req, res, satellite::CONTROLLER_DB_RECORDS);
+static void mirrorRecordsRoute(const satellite::ControllerDbService* controllerDb,
+                               const Request& req, Response& res) {
+    replyMirrorFile(controllerDb, req, res, satellite::CONTROLLER_DB_RECORDS);
 }
 
-static void mirrorStringsRoute(const Request& req, Response& res) {
-    replyMirrorFile(req, res, "strings/" + req.matches[1].str() + ".json");
+static void mirrorStringsRoute(const satellite::ControllerDbService* controllerDb,
+                               const Request& req, Response& res) {
+    replyMirrorFile(controllerDb, req, res, "strings/" + req.matches[1].str() + ".json");
 }
 
 static void catalogImageRoute(const Request& req, Response& res) {
@@ -729,12 +738,16 @@ static httplib::Server::HandlerResponse nameClientThread(const Request&, Respons
 }
 
 // Client API server routes: pairing + sessions + catalog.
-void registerClientRoutes(httplib::Server& server, SessionService& svc) {
+void registerClientRoutes(httplib::Server& server, const RouteServices& services) {
+    SessionService& svc = services.svc;
+    PinRotation& pins = services.pins;
+    const satellite::ControllerDbService* const controllerDb = services.controllerDb;
     server.set_pre_routing_handler(nameClientThread);
     // POST /api/pair: PIN-gated (or hmacProof-gated rotation); no device auth
     // for the PIN paths (the device is not paired yet).
-    server.Post("/api/pair",
-                [&svc](const Request& req, Response& res) { pairRoute(svc, req, res); });
+    server.Post("/api/pair", [&svc, &pins](const Request& req, Response& res) {
+        pairRoute(svc, pins, req, res);
+    });
     server.Get("/api/pair/status", pairStatusRoute);
     server.Delete("/api/pair",
                   [&svc](const Request& req, Response& res) { selfUnpairRoute(svc, req, res); });
@@ -746,9 +759,10 @@ void registerClientRoutes(httplib::Server& server, SessionService& svc) {
                [&svc](const Request& req, Response& res) { sessionViewRoute(svc, req, res); });
     server.Delete(R"(/api/connections/(\w+))",
                   [&svc](const Request& req, Response& res) { closeSessionRoute(svc, req, res); });
-    server.Get(R"(/api/connections/(\w+)/diagnostics)", [&svc](const Request& req, Response& res) {
-        connectionDiagnosticsRoute(svc, req, res);
-    });
+    server.Get(R"(/api/connections/(\w+)/diagnostics)",
+               [&svc, controllerDb](const Request& req, Response& res) {
+                   connectionDiagnosticsRoute(svc, controllerDb, req, res);
+               });
     server.Put(R"(/api/connections/(\w+)/controllers/(\d+))",
                [&svc](const Request& req, Response& res) { putControllerRoute(svc, req, res); });
     server.Delete(
@@ -757,9 +771,20 @@ void registerClientRoutes(httplib::Server& server, SessionService& svc) {
 
     // No auth on the read-only info surface: the client UI renders BEFORE pairing.
     server.Get("/api/server/capabilities", capabilitiesRoute);
-    server.Get("/api/catalog", catalogRoute);
+    server.Get("/api/catalog", [controllerDb](const Request& req, Response& res) {
+        catalogRoute(controllerDb, req, res);
+    });
     server.Get(R"(/api/catalog/images/([\w-]+))", catalogImageRoute);
-    server.Get("/api/controllers/v1/manifest.json", mirrorManifestRoute);
-    server.Get("/api/controllers/v1/controllers.json", mirrorRecordsRoute);
-    server.Get(R"(/api/controllers/v1/strings/([A-Za-z-]+)\.json)", mirrorStringsRoute);
+    server.Get("/api/controllers/v1/manifest.json",
+               [controllerDb](const Request& req, Response& res) {
+                   mirrorManifestRoute(controllerDb, req, res);
+               });
+    server.Get("/api/controllers/v1/controllers.json",
+               [controllerDb](const Request& req, Response& res) {
+                   mirrorRecordsRoute(controllerDb, req, res);
+               });
+    server.Get(R"(/api/controllers/v1/strings/([A-Za-z-]+)\.json)",
+               [controllerDb](const Request& req, Response& res) {
+                   mirrorStringsRoute(controllerDb, req, res);
+               });
 }

@@ -74,13 +74,22 @@ static void appendPairRequestItems(HMENU menu) {
     if (!g_menuPairIds.empty()) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 }
 
+// The UpdateService createTrayWindow passed as the creation parameter, kept
+// with the window at WM_NCCREATE; it outlives the message loop.
+static void keepTrayUpdates(HWND hwnd, LPARAM lp) {
+    const auto* const create = reinterpret_cast<const CREATESTRUCTW*>(lp);
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+}
+
+static UpdateService& trayUpdates(HWND hwnd) {
+    return *reinterpret_cast<UpdateService*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+}
+
 // Rebuilt each open so the label reflects the current update state.
-static void appendUpdateItem(HMENU menu) {
-    const bool haveUpdater = g_updateService != nullptr;
-    const UpdateStatusSnapshot snap =
-        haveUpdater ? g_updateService->snapshot() : UpdateStatusSnapshot{};
+static void appendUpdateItem(HWND hwnd, HMENU menu) {
+    const UpdateStatusSnapshot snap = trayUpdates(hwnd).snapshot();
     const satellite::tray::UpdateMenuItem item = satellite::tray::updateMenuItemFor(
-        haveUpdater, snap.state, snap.info.available, toWide(snap.info.version));
+        snap.state, snap.info.available, toWide(snap.info.version));
     AppendMenuW(menu, item.flags, item.id, item.label.c_str());
 }
 
@@ -92,7 +101,7 @@ void showTrayMenu(HWND hwnd) {
     AppendMenuW(menu, MF_STRING, IDM_OPEN_UI, L"Open Web UI");
     AppendMenuW(menu, MF_STRING, IDM_DONATE, L"Donate");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    appendUpdateItem(menu);
+    appendUpdateItem(hwnd, menu);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_OPEN_LOGS, L"Open Logs Folder");
     AppendMenuW(menu, MF_STRING, IDM_REPORT_PROBLEM, L"Report a Problem...");
@@ -207,7 +216,7 @@ static void onBalloonClick(HWND hwnd) {
         for (const auto& id : todo) showPairingDialogWindows(hwnd, id);
         return;
     }
-    if ((g_updateService != nullptr) && g_updateService->snapshot().info.available) {
+    if (trayUpdates(hwnd).snapshot().info.available) {
         openSettings();
         return;
     }
@@ -264,13 +273,12 @@ static void onPairNotify() {
     for (const auto& id : todo) announcePairRequest(id);
 }
 
-static void onInstallUpdate() {
-    if (g_updateService == nullptr) return;
-    const UpdateStatusSnapshot s = g_updateService->snapshot();
+static void onInstallUpdate(UpdateService& updates) {
+    const UpdateStatusSnapshot s = updates.snapshot();
     if (s.state == UpdateState::Downloaded) {
-        g_updateService->requestInstall();
+        updates.requestInstall();
     } else {
-        g_updateService->requestDownload();
+        updates.requestDownload();
     }
     openSettings();
 }
@@ -297,11 +305,11 @@ static void onMenuCommand(HWND hwnd, UINT cmd) {
         openUrl(REPORT_PROBLEM_URL);
         break;
     case IDM_CHECK_UPDATES:
-        if (g_updateService != nullptr) g_updateService->requestCheck(/*userInitiated=*/true);
+        trayUpdates(hwnd).requestCheck(/*userInitiated=*/true);
         openSettings();
         break;
     case IDM_INSTALL_UPDATE:
-        onInstallUpdate();
+        onInstallUpdate(trayUpdates(hwnd));
         break;
     case IDM_EXIT:
         PostQuitMessage(0);
@@ -334,6 +342,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     LRESULT handled = 0;
     if (trayicon::handleMessage(hwnd, msg, wp, lp, handled)) return handled;
     switch (msg) {
+    case WM_NCCREATE:
+        keepTrayUpdates(hwnd, lp);
+        return DefWindowProcW(hwnd, msg, wp, lp);
     case WM_TRAYICON:
         onTrayIconEvent(hwnd, LOWORD(lp));
         return 0;

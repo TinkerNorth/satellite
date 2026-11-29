@@ -219,14 +219,15 @@ void onUpdateStatus(UpdateToastGate& gate, const UpdateStatusSnapshot& snap) {
 // what makes WM_QUERYENDSESSION reach us, since a message-only window is
 // excluded from broadcasts. Class name is the literal Explorer/another
 // instance uses to find us (see acquireSingleInstance / protocol forward).
-HWND createTrayWindow(HINSTANCE hInst) {
+// `updates` rides in as the creation parameter for the tray's update item.
+HWND createTrayWindow(HINSTANCE hInst, UpdateService& updates) {
     WNDCLASSW wc{};
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInst;
     wc.lpszClassName = L"ControllerForwardTray";
     RegisterClassW(&wc);
     return CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"Satellite", WS_OVERLAPPED, 0, 0, 0,
-                           0, nullptr, nullptr, hInst, nullptr);
+                           0, nullptr, nullptr, hInst, &updates);
 }
 
 // The service's threads, joined in the order they were started.
@@ -239,11 +240,15 @@ struct Workers {
     std::thread addr;
 };
 
-Workers startWorkers(SessionService& svc, ClientAdapter& clientAdapter) {
+Workers startWorkers(SessionService& svc, ClientAdapter& clientAdapter, HttpServers& servers,
+                     const RouteServices& services) {
     Workers w;
     w.recv = std::thread(receiverThread, std::ref(svc), std::ref(clientAdapter));
-    w.admin = std::thread(adminHttpThread, std::ref(svc));
-    w.client = std::thread(clientApiThread, std::ref(svc));
+    const httplib::Server* const clientApi = servers.client ? &*servers.client : nullptr;
+    w.admin = std::thread(adminHttpThread, std::ref(servers.admin), services, clientApi);
+    if (servers.client) {
+        w.client = std::thread(clientApiThread, std::ref(*servers.client), services);
+    }
     w.disc = std::thread(discoveryThread);
     w.mdns = std::thread(mdnsResponderThread);
     w.addr = std::thread(addrChangeWatcherThread);
@@ -253,7 +258,7 @@ Workers startWorkers(SessionService& svc, ClientAdapter& clientAdapter) {
 void joinWorkers(Workers& w) {
     w.recv.join();
     w.admin.join();
-    w.client.join();
+    if (w.client.joinable()) w.client.join();
     w.disc.join();
     w.mdns.join();
     w.addr.join();
@@ -269,12 +274,10 @@ void runMessageLoop() {
 
 // The updater stops before the http thread is joined so its SSE-broadcast
 // callback can't fire into a torn-down server.
-void stopServers(UpdateService& updateService) {
+void stopServers(HttpServers& servers, UpdateService& updateService) {
     wakeReceiver();
-    adminHttpServer().stop();
-    if (g_clientServer != nullptr) g_clientServer->stop();
+    stopHttpServers(servers);
     updateService.stop();
-    g_updateService = nullptr;
 }
 
 } // namespace
@@ -373,9 +376,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
     updateService.setStatusCallback([&updateToastGate](const UpdateStatusSnapshot& snap) {
         onUpdateStatus(updateToastGate, snap);
     });
-    g_updateService = &updateService;
 
-    g_hwnd = createTrayWindow(hInst);
+    g_hwnd = createTrayWindow(hInst, updateService);
     HPOWERNOTIFY powerNotify =
         RegisterSuspendResumeNotification(g_hwnd, DEVICE_NOTIFY_WINDOW_HANDLE);
     addTrayIcon(g_hwnd);
@@ -397,19 +399,24 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
                                             controllerDbHttpGet, atomicWriteFile);
     satellite::ControllerDbService controllerDb(controllerDbAdapter, logAdapter, *g_configStore);
     controllerDb.load();
-    g_controllerDbService = &controllerDb;
     controllerDb.start();
-    Workers workers = startWorkers(svc, clientAdapter);
+
+    // The routes and the servers they are registered on, here for the whole
+    // run: the server threads are joined before any of these goes.
+    PinRotation pins;
+    const RouteServices services{svc, pins, &updateService, &controllerDb};
+    HttpServers servers;
+    openClientServer(servers);
+    Workers workers = startWorkers(svc, clientAdapter, servers, services);
 
     runMessageLoop();
 
     logMsg(LogLevel::INFO, "app", "Shutting down");
     g_appRunning = false;
     if (powerNotify != nullptr) UnregisterSuspendResumeNotification(powerNotify);
-    stopServers(updateService);
+    stopServers(servers, updateService);
     joinWorkers(workers);
     controllerDb.stop();
-    g_controllerDbService = nullptr;
     svc.closeAllSessions();
     lifecycle::stopFileLogger();
 

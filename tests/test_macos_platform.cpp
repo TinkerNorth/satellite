@@ -9,7 +9,7 @@
 // all land there). launchctl registration is compiled out under
 // SATELLITE_BUILD_TESTS (see config.cpp) — `launchctl load -w` would mutate
 // the real user's launchd override database, which no file snapshot restores.
-// PIN rotation uses the backdatePinClockForTest seam, never sleeps.
+// PIN rotation uses the backdateClockForTest seam, never sleeps.
 #include "../src/platform/macos/config.h"
 #include "../src/platform/macos/crypto.h"
 #include "../src/platform/posix/file_log.h"
@@ -119,6 +119,11 @@ static void testConfigDirOverride() {
     EXPECT(configPath().find(tmp.path + "/Library/Application Support/satellite/") == 0);
 }
 
+static unsigned modeOf(const std::string& p) {
+    struct stat st{};
+    return stat(p.c_str(), &st) == 0 ? static_cast<unsigned>(st.st_mode & 0777U) : 0U;
+}
+
 static void testAtomicWriteFile() {
     TempHome tmp;
     std::string path = tmp.path + "/atomic_test.json";
@@ -146,6 +151,20 @@ static void testAtomicWriteFile() {
     EXPECT(atomicWriteFile(path, ""));
     EXPECT(fileExists(path));
     EXPECT_EQ(slurp(path), std::string(""));
+
+    TEST("atomicWriteFile: the file is owner-only, even replacing a wider one");
+    EXPECT(chmod(path.c_str(), 0644) == 0);
+    EXPECT(atomicWriteFile(path, "owner only"));
+    EXPECT_EQ(modeOf(path), 0600U);
+
+    TEST("atomicWriteFile: a leftover .tmp with wider bits does not widen the file");
+    {
+        std::ofstream leftover(tmpPath);
+        leftover << "stale";
+    }
+    EXPECT(chmod(tmpPath.c_str(), 0666) == 0);
+    EXPECT(atomicWriteFile(path, "still owner only"));
+    EXPECT_EQ(modeOf(path), 0600U);
 }
 
 static void testConfigRoundTrip() {
@@ -481,7 +500,7 @@ static void testRandomHelpers() {
 // PIN rotation semantics (net/pin_rotation.cpp): a 4-digit PIN rotates every
 // 5 minutes; the outgoing PIN stays valid as "previous" for one more period;
 // a pair or a burst of failures burns both. All time travel goes through the
-// backdatePinClockForTest seam.
+// backdateClockForTest seam.
 //
 // Collision note: a re-mint draws 4 random digits, so a fresh PIN can
 // legitimately equal the one it replaces (p = 1e-4). Assertions of the form
@@ -501,34 +520,32 @@ static std::string wrongPinFor(const PinSnapshot& s) {
 }
 
 static void testPinSnapshotInitial() {
-    // Consume any prior state: a successful verify resets to a fresh pair.
-    PinSnapshot pre = pinSnapshot();
-    verifyPin(pre.currentPin);
-
-    PinSnapshot s = pinSnapshot();
-    TEST("pinSnapshot: current is a 4-digit PIN");
+    PinRotation pins;
+    PinSnapshot s = pins.snapshot();
+    TEST("snapshot: current is a 4-digit PIN");
     EXPECT_EQ(s.currentPin.size(), size_t{4});
     EXPECT(s.currentPin.find_first_not_of("0123456789") == std::string::npos);
 
-    TEST("pinSnapshot: previous is empty before the first rotation");
+    TEST("snapshot: previous is empty before the first rotation");
     EXPECT_EQ(s.previousPin, std::string(""));
 
-    TEST("pinSnapshot: rotation countdown is within (0, 300]");
+    TEST("snapshot: rotation countdown is within (0, 300]");
     EXPECT(s.secondsRemaining > 0);
     EXPECT(s.secondsRemaining <= 300);
 
-    TEST("pinSnapshot: does not rotate before the period lapses");
-    PinSnapshot s2 = pinSnapshot();
+    TEST("snapshot: does not rotate before the period lapses");
+    PinSnapshot s2 = pins.snapshot();
     EXPECT_EQ(s2.currentPin, s.currentPin);
 }
 
 static void testPinRotationKeepsPrevious() {
-    verifyPin(pinSnapshot().currentPin); // fresh pair, previous empty
-    PinSnapshot before = pinSnapshot();
+    PinRotation pins;
+    pins.verify(pins.snapshot().currentPin); // fresh pair, previous empty
+    PinSnapshot before = pins.snapshot();
 
     // One period + 10 s: due, and within the previous-PIN validity window.
-    backdatePinClockForTest(310);
-    PinSnapshot after = pinSnapshot();
+    pins.backdateClockForTest(310);
+    PinSnapshot after = pins.snapshot();
 
     TEST("rotation due: outgoing PIN is kept as previous for one period");
     EXPECT_EQ(after.previousPin, before.currentPin);
@@ -539,81 +556,85 @@ static void testPinRotationKeepsPrevious() {
     EXPECT(after.secondsRemaining <= 300);
 
     TEST("previous PIN still verifies inside its window");
-    EXPECT(verifyPin(after.previousPin));
+    EXPECT(pins.verify(after.previousPin));
 
     TEST("a consumed PIN resets the pair (previous cleared)");
-    PinSnapshot reset = pinSnapshot();
+    PinSnapshot reset = pins.snapshot();
     EXPECT_EQ(reset.previousPin, std::string(""));
 }
 
 static void testPinStaleRotationDropsPrevious() {
-    verifyPin(pinSnapshot().currentPin); // fresh pair
-    PinSnapshot before = pinSnapshot();
+    PinRotation pins;
+    pins.verify(pins.snapshot().currentPin); // fresh pair
+    PinSnapshot before = pins.snapshot();
 
     // Three periods past mint: the PIN went stale a full period ago, so the
     // old current must NOT survive as previous.
-    backdatePinClockForTest(900);
-    PinSnapshot after = pinSnapshot();
+    pins.backdateClockForTest(900);
+    PinSnapshot after = pins.snapshot();
 
     TEST("stale rotation: does not keep a long-expired PIN as previous");
     EXPECT_EQ(after.previousPin, std::string(""));
 
     TEST("stale rotation: the expired PIN no longer verifies");
     // Gated on the re-mint actually differing (see the collision note above).
-    if (after.currentPin != before.currentPin) EXPECT(!verifyPin(before.currentPin));
+    if (after.currentPin != before.currentPin) EXPECT(!pins.verify(before.currentPin));
 }
 
 static void testVerifyPinConsumesAndFlashes() {
-    PinSnapshot s = pinSnapshot();
+    PinRotation pins;
+    PinSnapshot s = pins.snapshot();
 
-    TEST("verifyPin: accepts the current PIN");
-    EXPECT(verifyPin(s.currentPin));
+    TEST("verify: accepts the current PIN");
+    EXPECT(pins.verify(s.currentPin));
 
-    TEST("verifyPin: a consumed PIN cannot be replayed");
+    TEST("verify: a consumed PIN cannot be replayed");
     // Gated on the re-mint actually differing (see the collision note above).
-    if (pinSnapshot().currentPin != s.currentPin) EXPECT(!verifyPin(s.currentPin));
+    if (pins.snapshot().currentPin != s.currentPin) EXPECT(!pins.verify(s.currentPin));
 
-    TEST("pinSnapshot: flashes PinPaired right after a pair");
-    PinSnapshot paired = pinSnapshot();
+    TEST("snapshot: flashes PinPaired right after a pair");
+    PinSnapshot paired = pins.snapshot();
     EXPECT(paired.state == PinState::PinPaired);
 
-    TEST("pinSnapshot: PinPaired flash decays back to PinActive");
-    backdatePinClockForTest(6); // PIN_PAIRED_HOLD_SEC is 5
-    PinSnapshot decayed = pinSnapshot();
+    TEST("snapshot: PinPaired flash decays back to PinActive");
+    pins.backdateClockForTest(6); // PIN_PAIRED_HOLD_SEC is 5
+    PinSnapshot decayed = pins.snapshot();
     EXPECT(decayed.state == PinState::PinActive);
 }
 
 static void testPinRejectsWrongGuesses() {
-    verifyPin(pinSnapshot().currentPin); // fresh pair
-    PinSnapshot s = pinSnapshot();
+    PinRotation pins;
+    pins.verify(pins.snapshot().currentPin); // fresh pair
+    PinSnapshot s = pins.snapshot();
 
-    TEST("verifyPin: rejects a wrong 4-digit guess");
-    EXPECT(!verifyPin(wrongPinFor(s)));
+    TEST("verify: rejects a wrong 4-digit guess");
+    EXPECT(!pins.verify(wrongPinFor(s)));
 
-    TEST("verifyPin: rejects wrong-length input");
-    EXPECT(!verifyPin(""));
-    EXPECT(!verifyPin("123"));
-    EXPECT(!verifyPin("99999"));
+    TEST("verify: rejects wrong-length input");
+    EXPECT(!pins.verify(""));
+    EXPECT(!pins.verify("123"));
+    EXPECT(!pins.verify("99999"));
 
-    TEST("verifyPin: the real PIN still works after scattered failures");
-    EXPECT(verifyPin(pinSnapshot().currentPin));
+    TEST("verify: the real PIN still works after scattered failures");
+    EXPECT(pins.verify(pins.snapshot().currentPin));
 }
 
 static void testPinBurnsAfterMaxFails() {
-    verifyPin(pinSnapshot().currentPin); // fresh pair, fail count 0
-    PinSnapshot s = pinSnapshot();
+    PinRotation pins;
+    pins.verify(pins.snapshot().currentPin); // fresh pair, fail count 0
+    PinSnapshot s = pins.snapshot();
 
     TEST("burn: five wrong guesses reset the pair");
     // PIN_MAX_FAILS is 5: the 5th wrong guess burns both PINs. A five-digit
     // guess can never match a four-digit PIN, so every one of them is a miss.
-    for (int i = 0; i < 5; i++) EXPECT(!verifyPin("99999"));
-    PinSnapshot burned = pinSnapshot();
+    for (int i = 0; i < 5; i++) EXPECT(!pins.verify("99999"));
+    PinSnapshot burned = pins.snapshot();
     EXPECT_EQ(burned.previousPin, std::string(""));
     EXPECT_EQ(burned.currentPin.size(), size_t{4});
 
     TEST("burn: the pre-burn PIN no longer verifies");
     // Gated on the re-mint actually differing (see the collision note above).
-    if (burned.currentPin != s.currentPin) EXPECT(!verifyPin(s.currentPin));
+    if (burned.currentPin != s.currentPin) EXPECT(!pins.verify(s.currentPin));
 }
 
 int main() {
