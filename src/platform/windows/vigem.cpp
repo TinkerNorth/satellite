@@ -15,12 +15,13 @@ HANDLE openVigemBus() {
     if (devInfo == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
 
     while (SetupDiEnumDeviceInterfaces(devInfo, nullptr, &GUID_DEVINTERFACE_BUSENUM_VIGEM, idx++,
-                                       &did)) {
+                                       &did) != 0) {
         SetupDiGetDeviceInterfaceDetailW(devInfo, &did, nullptr, 0, &reqSize, nullptr);
         auto* detail = (PSP_DEVICE_INTERFACE_DETAIL_DATA_W)malloc(reqSize);
-        if (!detail) continue;
+        if (detail == nullptr) continue;
         detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
-        if (SetupDiGetDeviceInterfaceDetailW(devInfo, &did, detail, reqSize, nullptr, nullptr)) {
+        if (SetupDiGetDeviceInterfaceDetailW(devInfo, &did, detail, reqSize, nullptr, nullptr) !=
+            0) {
             HANDLE h = CreateFileW(detail->DevicePath, GENERIC_READ | GENERIC_WRITE,
                                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
@@ -33,7 +34,7 @@ HANDLE openVigemBus() {
                 DWORD xfr = 0;
                 DeviceIoControl(h, IOCTL_VIGEM_CHECK_VERSION, &ver, ver.Size, nullptr, 0, &xfr,
                                 &ov);
-                if (GetOverlappedResult(h, &ov, &xfr, TRUE)) {
+                if (GetOverlappedResult(h, &ov, &xfr, TRUE) != 0) {
                     CloseHandle(ov.hEvent);
                     SetupDiDestroyDeviceInfoList(devInfo);
                     return h;
@@ -147,7 +148,7 @@ bool submitDs4ExSync(HANDLE bus, ULONG serial, DS4_SUBMIT_REPORT_EX& sr, HANDLE 
     DWORD xfr = 0;
     DeviceIoControl(bus, IOCTL_DS4_SUBMIT_REPORT, &sr, sr.Size, nullptr, 0, &xfr, &ov);
     const BOOL ok = GetOverlappedResult(bus, &ov, &xfr, TRUE);
-    return ds4ExSubmitLanded(ok != 0, ok ? 0u : GetLastError());
+    return ds4ExSubmitLanded(ok != 0, (ok != 0) ? 0u : GetLastError());
 }
 
 // True iff the driver accepted the unplug. A refused IOCTL leaves the target in

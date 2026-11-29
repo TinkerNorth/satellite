@@ -75,7 +75,7 @@ constexpr DWORD helperShutdownWaitMs(double timeoutScale) {
 }
 inline constexpr DWORD HELPER_SHUTDOWN_WAIT_MS = helperShutdownWaitMs(1.0);
 
-enum class HelperRequest { Hello, Provision, Deprovision, Shutdown };
+enum class HelperRequest : uint8_t { Hello, Provision, Deprovision, Shutdown };
 
 constexpr DWORD helperRequestWaitMs(HelperRequest request) {
     switch (request) {

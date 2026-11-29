@@ -32,9 +32,9 @@
     Path to satellite-hm-helper.exe. Defaults to the helper project's publish output.
 
 .PARAMETER Probe
-    Path to test_windows_devnode_probe.exe. Defaults to the one at the repo root
-    (a Windows build writes it there); a MinGW build also needs C:\msys64\mingw64\bin
-    on PATH, which this script prepends when present.
+    Path to test_windows_devnode_probe.exe. Defaults to build\, where
+    build-tests.bat's windows-mingw preset writes it; a MinGW build also needs
+    C:\msys64\mingw64\bin on PATH, which this script prepends when present.
 
 .PARAMETER LogDir
     Where the logs go. Defaults to <repo>\build-hardware-selftest\<timestamp>.
@@ -59,7 +59,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $Helper) {
     $Helper = Join-Path $repoRoot 'helper\hidmaestro\bin\Release\net10.0-windows10.0.26100.0\win-x64\publish\satellite-hm-helper.exe'
 }
-if (-not $Probe) { $Probe = Join-Path $repoRoot 'test_windows_devnode_probe.exe' }
+if (-not $Probe) { $Probe = Join-Path $repoRoot 'build\test_windows_devnode_probe.exe' }
 if (-not $LogDir) { $LogDir = Join-Path $repoRoot ('build-hardware-selftest\' + (Get-Date -Format 'yyyyMMdd-HHmmss')) }
 
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())

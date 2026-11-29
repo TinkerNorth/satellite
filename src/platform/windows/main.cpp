@@ -54,7 +54,9 @@ namespace {
 void showFatalError(const wchar_t* title, const wchar_t* heading, const wchar_t* details) {
     TASKDIALOGCONFIG cfg{};
     cfg.cbSize = sizeof(cfg);
-    cfg.dwFlags = TDF_USE_HICON_MAIN | TDF_ALLOW_DIALOG_CANCELLATION;
+    cfg.dwFlags =
+        static_cast<TASKDIALOG_FLAGS>(static_cast<unsigned>(TDF_USE_HICON_MAIN) |
+                                      static_cast<unsigned>(TDF_ALLOW_DIALOG_CANCELLATION));
     cfg.pszWindowTitle = title;
     cfg.pszMainInstruction = heading;
     cfg.pszContent = details;
@@ -132,14 +134,15 @@ bool forwardPairUri(const std::string& cmd) {
 // modern dialog rather than MessageBox.
 HRESULT initShellIntegration() {
     const HRESULT hrCoInit =
-        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        CoInitializeEx(nullptr, static_cast<DWORD>(COINIT_APARTMENTTHREADED) |
+                                    static_cast<DWORD>(COINIT_DISABLE_OLE1DDE));
     if (FAILED(hrCoInit)) {
         logMsg(LogLevel::WARN, "startup",
                "CoInitializeEx failed; jump list and toasts may be unavailable");
     }
     shell_integration::registerAppUserModelID();
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES};
-    if (!InitCommonControlsEx(&icc)) {
+    if (InitCommonControlsEx(&icc) == 0) {
         logMsg(LogLevel::WARN, "startup",
                "InitCommonControlsEx failed; dialogs may render plainly");
     }
@@ -171,7 +174,7 @@ static bool g_installDefaultsApplied = false;
 // On first run (no JSON yet) seed autostart from the registry so the
 // installer's task selection survives; the JSON is authoritative after that.
 Config loadConfigSeedingAutostart() {
-    bool firstRun;
+    bool firstRun = false;
     {
         std::ifstream probe(configPath());
         firstRun = !probe.is_open();
@@ -258,7 +261,7 @@ void joinWorkers(Workers& w) {
 
 void runMessageLoop() {
     MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0)) {
+    while (GetMessageW(&msg, nullptr, 0, 0) != 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -268,8 +271,8 @@ void runMessageLoop() {
 // callback can't fire into a torn-down server.
 void stopServers(UpdateService& updateService) {
     wakeReceiver();
-    g_httpServer.stop();
-    if (g_clientServer) g_clientServer->stop();
+    adminHttpServer().stop();
+    if (g_clientServer != nullptr) g_clientServer->stop();
     updateService.stop();
     g_updateService = nullptr;
 }
@@ -402,7 +405,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
 
     logMsg(LogLevel::INFO, "app", "Shutting down");
     g_appRunning = false;
-    if (powerNotify) UnregisterSuspendResumeNotification(powerNotify);
+    if (powerNotify != nullptr) UnregisterSuspendResumeNotification(powerNotify);
     stopServers(updateService);
     joinWorkers(workers);
     controllerDb.stop();

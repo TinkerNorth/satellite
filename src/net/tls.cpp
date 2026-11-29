@@ -14,12 +14,18 @@
 #include <fstream>
 
 #ifndef _WIN32
-#include <sys/stat.h>
+#include "created_file.h" // platform/posix
 #endif
 
 namespace {
 
-FILE* openWrite(const char* path) {
+constexpr int CERT_MODE = 0644;
+constexpr int KEY_MODE = 0600; // the private key is the owner's alone
+
+#ifdef _WIN32
+// On Windows the file takes the ACL it inherits from the per-user config
+// directory, so there is no mode to give it.
+FILE* openWrite(const char* path, int /*mode*/) {
 #ifdef _MSC_VER
     FILE* f = nullptr;
     return (fopen_s(&f, path, "wb") == 0) ? f : nullptr;
@@ -27,6 +33,12 @@ FILE* openWrite(const char* path) {
     return std::fopen(path, "wb");
 #endif
 }
+#else
+// The file carries `mode` from its creation, before the key is written.
+FILE* openWrite(const char* path, int mode) {
+    return satellite::posix::createFileForWrite(path, static_cast<mode_t>(mode));
+}
+#endif
 
 // The cert/key live in the same directory as the config file.
 std::string certDir() {
@@ -60,27 +72,31 @@ bool generateSelfSigned(const std::string& certPath, const std::string& keyPath)
         X509_gmtime_adj(X509_getm_notAfter(x509), 60L * 60 * 24 * 3650);
         if (X509_set_pubkey(x509, pkey) != 1) break;
 
-        X509_NAME* name = X509_get_subject_name(x509);
-        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
-                                   reinterpret_cast<const unsigned char*>("satellite"), -1, -1, 0);
-        if (X509_set_issuer_name(x509, name) != 1) break; // self-signed: issuer == subject
+        // A name of its own rather than the certificate's: OpenSSL 4 returns
+        // the subject as const, and 3.x and 4.x both copy a name they are set.
+        X509_NAME* name = X509_NAME_new();
+        if (name == nullptr) break;
+        const bool named = X509_NAME_add_entry_by_txt(
+                               name, "CN", MBSTRING_ASC,
+                               reinterpret_cast<const unsigned char*>("satellite"), -1, -1, 0) == 1;
+        const bool subjectSet = named && X509_set_subject_name(x509, name) == 1;
+        const bool issuerSet = subjectSet && X509_set_issuer_name(x509, name) == 1; // self-signed
+        X509_NAME_free(name);
+        if (!issuerSet) break;
         if (X509_sign(x509, pkey, EVP_sha256()) == 0) break;
 
-        FILE* cf = openWrite(certPath.c_str());
+        FILE* cf = openWrite(certPath.c_str(), CERT_MODE);
         if (cf == nullptr) break;
         const int cwrote = PEM_write_X509(cf, x509);
-        std::fclose(cf);
-        if (cwrote != 1) break;
+        // A failed close is a write that may not have reached the disk.
+        const bool cclosed = std::fclose(cf) == 0;
+        if (cwrote != 1 || !cclosed) break;
 
-        FILE* kf = openWrite(keyPath.c_str());
+        FILE* kf = openWrite(keyPath.c_str(), KEY_MODE);
         if (kf == nullptr) break;
         const int kwrote = PEM_write_PrivateKey(kf, pkey, nullptr, nullptr, 0, nullptr, nullptr);
-        std::fclose(kf);
-        if (kwrote != 1) break;
-
-#ifndef _WIN32
-        ::chmod(keyPath.c_str(), 0600); // private key is owner-readable only
-#endif
+        const bool kclosed = std::fclose(kf) == 0;
+        if (kwrote != 1 || !kclosed) break;
         ok = true;
     } while (false);
 

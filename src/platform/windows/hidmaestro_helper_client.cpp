@@ -41,7 +41,7 @@ void notifyDriverInstalled() {
 }
 
 constexpr DWORD kInstallTimeoutMs = 120000;
-constexpr size_t kReplyLimitBytes = 64 * 1024;
+constexpr size_t kReplyLimitBytes = size_t{64} * 1024;
 constexpr const wchar_t* kBrokerServiceName = L"SatelliteHmBroker";
 constexpr const wchar_t* kBrokerPipe = L"\\\\.\\pipe\\satellite-hm-broker";
 
@@ -77,8 +77,9 @@ DWORD brokerServicePid(bool tryStart) {
     if (scm == nullptr) return 0;
     DWORD access = SERVICE_QUERY_STATUS | (tryStart ? SERVICE_START : 0);
     SC_HANDLE svc = OpenServiceW(scm, kBrokerServiceName, access);
-    if (svc == nullptr && tryStart)
+    if (svc == nullptr && tryStart) {
         svc = OpenServiceW(scm, kBrokerServiceName, SERVICE_QUERY_STATUS);
+    }
     if (svc == nullptr) {
         CloseServiceHandle(scm);
         return 0;
@@ -87,7 +88,7 @@ DWORD brokerServicePid(bool tryStart) {
     DWORD needed = 0;
     DWORD pid = 0;
     if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp),
-                             sizeof(ssp), &needed)) {
+                             sizeof(ssp), &needed) != 0) {
         if (ssp.dwCurrentState == SERVICE_STOPPED && tryStart) StartServiceW(svc, 0, nullptr);
         if (ssp.dwCurrentState == SERVICE_RUNNING) pid = ssp.dwProcessId;
     }
@@ -99,7 +100,7 @@ DWORD brokerServicePid(bool tryStart) {
 std::string readFileBytes(const std::wstring& path) {
     std::ifstream f(path.c_str(), std::ios::binary);
     if (!f.is_open()) return "";
-    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    return {(std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()};
 }
 
 } // namespace
@@ -122,7 +123,7 @@ bool brokerServiceRegistered() {
 }
 
 bool driverInstalled() {
-    HKEY key;
+    HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\HIDMaestro", 0, KEY_READ | KEY_WOW64_64KEY,
                       &key) == ERROR_SUCCESS) {
         RegCloseKey(key);
@@ -144,7 +145,7 @@ std::string installedDriverVersion() {
             parseInfDriverVersion(readFileBytes(repo + fd.cFileName + L"\\hidmaestro.inf"));
         if (v.empty()) continue;
         if (best.empty() || compareDottedVersion(v, best) > 0) best = v;
-    } while (FindNextFileW(find, &fd));
+    } while (FindNextFileW(find, &fd) != 0);
     FindClose(find);
     return best;
 }
@@ -164,7 +165,7 @@ bool installDriver(std::string& outError) {
     sei.lpParameters = L"install-driver";
     sei.nShow = SW_HIDE;
     blockingRegion("helper.pipe");
-    if (!ShellExecuteExW(&sei) || sei.hProcess == nullptr) {
+    if ((ShellExecuteExW(&sei) == 0) || sei.hProcess == nullptr) {
         const DWORD err = GetLastError();
         outError = err == ERROR_CANCELLED
                        ? "Elevation was declined"
@@ -275,7 +276,7 @@ bool pipeIo(HelperChannel& ch, bool write, void* buf, DWORD len, DWORD& moved,
     ResetEvent(ch.ioEvent);
     const BOOL started = write ? WriteFile(ch.pipe, buf, len, nullptr, &ov)
                                : ReadFile(ch.pipe, buf, len, nullptr, &ov);
-    if (!started && GetLastError() != ERROR_IO_PENDING) return false;
+    if ((started == 0) && GetLastError() != ERROR_IO_PENDING) return false;
     blockingRegion("helper.pipe");
     if (!write) countPipeRead();
     HANDLE waits[2] = {ch.ioEvent, budget.cancel};
@@ -402,7 +403,7 @@ HANDLE openBrokerPipe(HANDLE cancel) {
     }
 
     ULONG serverPid = 0;
-    if (!GetNamedPipeServerProcessId(pipe, &serverPid) || serverPid == 0 ||
+    if ((GetNamedPipeServerProcessId(pipe, &serverPid) == 0) || serverPid == 0 ||
         serverPid != brokerServicePid(/*tryStart=*/false)) {
         CloseHandle(pipe);
         return INVALID_HANDLE_VALUE;
@@ -419,7 +420,15 @@ HelperClient::HelperClient()
 HelperClient::~HelperClient() {
     HelperClient* self = this;
     g_connectOnInstall.compare_exchange_strong(self, nullptr);
-    shutdown();
+    try {
+        shutdown();
+    } catch (const std::exception&) {
+        // The shutdown request could not be built or read (strings are the
+        // only part that allocates). The helper exits on its own when
+        // satellite does (its parent watch), so the channel is just dropped.
+        std::lock_guard<TrackedMutex> lk(mtx_);
+        setChannelLocked(nullptr);
+    }
     CloseHandle(cancel_);
     CloseHandle(connectDone_);
 }
@@ -561,7 +570,7 @@ HANDLE launchHelper(const std::wstring& helper, const std::wstring& pipeName) {
     sei.lpParameters = params.c_str();
     sei.nShow = SW_HIDE;
     blockingRegion("helper.pipe");
-    if (!ShellExecuteExW(&sei)) return nullptr;
+    if (ShellExecuteExW(&sei) == 0) return nullptr;
     return sei.hProcess;
 }
 
@@ -587,7 +596,8 @@ bool awaitPipeClient(HANDLE pipe, HANDLE ioEvent, HANDLE process, DWORD waitMs) 
 // Someone else racing onto our pipe name is refused.
 bool pipeClientIs(HANDLE pipe, HANDLE process) {
     ULONG clientPid = 0;
-    return GetNamedPipeClientProcessId(pipe, &clientPid) && clientPid == GetProcessId(process);
+    return (GetNamedPipeClientProcessId(pipe, &clientPid) != 0) &&
+           clientPid == GetProcessId(process);
 }
 
 void closeDuplicatedHandle(uint64_t handle) {

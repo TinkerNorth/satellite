@@ -13,7 +13,8 @@ bool isPrivateIPv4(const std::string& ip) {
     for (size_t i = 0; i <= ip.size(); ++i) {
         char ch = (i < ip.size()) ? ip[i] : '.';
         if (ch == '.') {
-            if (val < 0 || val > 255 || idx >= 4) { return false; }
+            // The digit branch already refused a part above 255.
+            if (val < 0 || idx >= 4) { return false; }
             parts[idx++] = val;
             val = -1;
         } else if (ch >= '0' && ch <= '9') {

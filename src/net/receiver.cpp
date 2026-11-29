@@ -29,7 +29,11 @@ namespace {
 // Minimum packet: header(8) + inner_header(4) + tag(16) = 28 bytes.
 constexpr int MIN_DATAGRAM_BYTES = HEADER_SIZE + INNER_HEADER_SIZE + AUTH_TAG_SIZE;
 constexpr int REBIND_RETRY_MS = 1000;
+#ifndef _WIN32
+// POSIX sockets only: on Windows no receive timeout is set, and the socket is
+// woken by g_receiveWake instead.
 constexpr int RECV_TIMEOUT_MS = 10;
+#endif
 constexpr int RECV_BUFFER_BYTES = 65536;
 // DSCP EF (46) << 2: the lowest-latency class a router honours.
 constexpr int TOS_EXPEDITED = 0xB8;
@@ -185,7 +189,7 @@ inline void handleDatagram(SessionService& svc, uint8_t* buf, int n, const socka
 
     // Look up connection key.
     uint8_t key[CRYPTO_KEY_SIZE];
-    uint32_t lastCounter;
+    uint32_t lastCounter = 0;
     bool seenCounter = false;
     if (!svc.getDecryptInfo(token, key, lastCounter, &seenCounter)) {
         g_wire.rxUnknownToken.fetch_add(1, std::memory_order_relaxed);
@@ -239,7 +243,7 @@ inline void handleDatagram(SessionService& svc, uint8_t* buf, int n, const socka
     if (dr.wasGamepadData) recordGamepadLoop(t0, dr.gamepadOk, localMaxUs);
 
     g_packetCount.fetch_add(1, std::memory_order_relaxed);
-    if ((g_packetCount.load(std::memory_order_relaxed) & 0xFF) == 0) {
+    if ((g_packetCount.load(std::memory_order_relaxed) & 0xFFU) == 0U) {
         g_senderIP.store(senderIPv4);
     }
 }

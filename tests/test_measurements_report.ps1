@@ -953,7 +953,7 @@ function TestAnnotationEscaping {
 }
 
 function FindBenchBinary([string]$Name) {
-    foreach ($dir in @($repoRoot, (Join-Path $repoRoot 'Release'))) {
+    foreach ($dir in @((Join-Path $repoRoot 'build'), (Join-Path $repoRoot 'build-msvc/Release'))) {
         $path = Join-Path $dir "$Name.exe"
         if (Test-Path $path) { return $path }
     }

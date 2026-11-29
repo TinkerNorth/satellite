@@ -89,7 +89,7 @@ struct ConfigFileSnapshot {
     }
     ~ConfigFileSnapshot() {
         if (existed) {
-            std::ofstream f(path, std::ios::binary | std::ios::trunc);
+            std::ofstream f(path, std::ios::binary);
             f.write(content.data(), static_cast<std::streamsize>(content.size()));
         } else {
             DeleteFileA(path.c_str());
@@ -99,7 +99,7 @@ struct ConfigFileSnapshot {
 
 static bool fileExists(const std::string& p) {
     DWORD attrs = GetFileAttributesA(p.c_str());
-    return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+    return attrs != INVALID_FILE_ATTRIBUTES && ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0U);
 }
 
 // Config (de)serialization moved to nlohmann/json (core/config_json.h); the
@@ -256,7 +256,7 @@ static void testDiscoveryBroadcastConfig() {
     }
     {
         // A config JSON with no discoveryBroadcastEnabled key (pre-1.6 shape).
-        std::ofstream f(configPath(), std::ios::binary | std::ios::trunc);
+        std::ofstream f(configPath(), std::ios::binary);
         f << "{\r\n  \"udpPort\": 9876,\r\n  \"pairedDevices\": []\r\n}\r\n";
         f.close();
         Config in = loadConfig();
@@ -501,18 +501,22 @@ static void testRunEntryRule() {
     EXPECT(lifecycle::stripQuotes("\"") == "\"");
 }
 
+// Named outside EXPECT: MinGW builds MF_GRAYED by
+// token pasting, which clang-tidy reads as a literal in no file.
+constexpr UINT GRAYED = MF_GRAYED;
+
 static void testUpdateMenuItem() {
     using satellite::tray::updateMenuItemFor;
 
     TEST("update menu: with no updater wired, the check is greyed");
     const auto none = updateMenuItemFor(false, UpdateState::Idle, false, L"");
-    EXPECT(none.id == IDM_CHECK_UPDATES && (none.flags & MF_GRAYED) != 0);
+    EXPECT(none.id == IDM_CHECK_UPDATES && (none.flags & GRAYED) != 0);
 
     TEST("update menu: a downloaded release installs, named");
     const auto downloaded = updateMenuItemFor(true, UpdateState::Downloaded, true, L"2.2.0");
     EXPECT(downloaded.id == IDM_INSTALL_UPDATE);
     EXPECT(downloaded.label == L"Install Update 2.2.0");
-    EXPECT((downloaded.flags & MF_GRAYED) == 0);
+    EXPECT((downloaded.flags & GRAYED) == 0);
 
     TEST("update menu: an available release downloads, named");
     const auto available = updateMenuItemFor(true, UpdateState::UpdateAvailable, true, L"2.2.0");
@@ -527,13 +531,13 @@ static void testUpdateMenuItem() {
     for (const UpdateState st :
          {UpdateState::Downloading, UpdateState::Verifying, UpdateState::Checking}) {
         const auto busy = updateMenuItemFor(true, st, false, L"");
-        EXPECT(busy.id == IDM_CHECK_UPDATES && (busy.flags & MF_GRAYED) != 0);
+        EXPECT(busy.id == IDM_CHECK_UPDATES && (busy.flags & GRAYED) != 0);
     }
 
     TEST("update menu: idle offers a live check");
     const auto idle = updateMenuItemFor(true, UpdateState::Idle, false, L"");
     EXPECT(idle.id == IDM_CHECK_UPDATES);
-    EXPECT((idle.flags & MF_GRAYED) == 0);
+    EXPECT((idle.flags & GRAYED) == 0);
     EXPECT(idle.label == L"Check for Updates...");
 }
 
@@ -773,8 +777,11 @@ static void testInstallDefaultsRegistry() {
 
     TEST("readInstallDefaults: the installer's values come back as written");
     HKEY key = nullptr;
-    EXPECT(RegCreateKeyExW(HKEY_CURRENT_USER, subkey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
-                           nullptr) == ERROR_SUCCESS);
+    // Windows' status macros are named outside EXPECT: MinGW builds them by
+    // token pasting, which clang-tidy reads as a literal in no file.
+    const bool created = RegCreateKeyExW(HKEY_CURRENT_USER, subkey, 0, nullptr, 0, KEY_SET_VALUE,
+                                         nullptr, &key, nullptr) == ERROR_SUCCESS;
+    EXPECT(created);
     const wchar_t stamp[] = L"20261018123456-42";
     RegSetValueExW(key, L"Stamp", 0, REG_SZ, reinterpret_cast<const BYTE*>(stamp), sizeof(stamp));
     DWORD off = 0;
@@ -808,7 +815,7 @@ struct TempLogDir {
         WIN32_FIND_DATAW fd{};
         HANDLE h = FindFirstFileW((path + L"\\*.log").c_str(), &fd);
         if (h == INVALID_HANDLE_VALUE) return out;
-        do { out.push_back(path + L"\\" + fd.cFileName); } while (FindNextFileW(h, &fd));
+        do { out.push_back(path + L"\\" + fd.cFileName); } while (FindNextFileW(h, &fd) != 0);
         FindClose(h);
         return out;
     }
@@ -829,7 +836,7 @@ static std::string readWholeFile(const std::wstring& path) {
     std::string out;
     char buf[4096];
     DWORD got = 0;
-    while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got > 0) out.append(buf, got);
+    while ((ReadFile(h, buf, sizeof(buf), &got, nullptr) != 0) && got > 0) out.append(buf, got);
     CloseHandle(h);
     return out;
 }
@@ -873,40 +880,37 @@ static void testFileLoggerFlush() {
 }
 
 int main() {
-    std::cout << "Running Windows platform tests...\n\n";
+    return satellite::test::runMain("test_windows_platform", []() -> int {
+        std::cout << "Running Windows platform tests...\n\n";
 
-    if (!sodiumInit()) {
-        std::cerr << "sodium init failed\n";
-        return 1;
-    }
+        if (!sodiumInit()) {
+            std::cerr << "sodium init failed\n";
+            return 1;
+        }
 
-    testConfigEscapingRoundTrip();
-    testConfigPath();
-    testConfigDirOverride();
-    testEnsureDirectoryTree();
-    testConfigRoundTrip();
-    testAtomicWriteFile();
-    testDiscoveryBroadcastConfig();
-    testAutoStartEnable();
-    testAutoStartDisable();
-    testAutoStartIdempotent();
-    testGetExeDir();
-    testGetCurrentDate();
-    testHexCodec();
-    testPointerRefusalMessage();
-    testResolvePairingSharedKey();
-    testRunEntryRule();
-    testUpdateMenuItem();
-    testInstallerLaunchError();
-    testUpdateToast();
-    testUpdateToastWithTheRealService();
-    testUiAccess();
-    testInstallDefaultsRegistry();
-    testFileLoggerFlush();
-
-    std::cout << "\n=== Test Results ===\n";
-    std::cout << "  Passed: " << g_pass << "\n";
-    std::cout << "  Failed: " << g_fail << "\n";
-    std::cout << "  STATUS: " << (g_fail == 0 ? "ALL PASSED" : "FAILED") << "\n";
-    return g_fail == 0 ? 0 : 1;
+        testConfigEscapingRoundTrip();
+        testConfigPath();
+        testConfigDirOverride();
+        testEnsureDirectoryTree();
+        testConfigRoundTrip();
+        testAtomicWriteFile();
+        testDiscoveryBroadcastConfig();
+        testAutoStartEnable();
+        testAutoStartDisable();
+        testAutoStartIdempotent();
+        testGetExeDir();
+        testGetCurrentDate();
+        testHexCodec();
+        testPointerRefusalMessage();
+        testResolvePairingSharedKey();
+        testRunEntryRule();
+        testUpdateMenuItem();
+        testInstallerLaunchError();
+        testUpdateToast();
+        testUpdateToastWithTheRealService();
+        testUiAccess();
+        testInstallDefaultsRegistry();
+        testFileLoggerFlush();
+        return 0;
+    });
 }

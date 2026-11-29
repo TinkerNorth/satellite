@@ -40,7 +40,7 @@ struct HStr {
     HStr(const HStr&) = delete;
     HStr& operator=(const HStr&) = delete;
     ~HStr() {
-        if (h) WindowsDeleteString(h);
+        if (h != nullptr) WindowsDeleteString(h);
     }
     HSTRING get() const { return h; }
 };

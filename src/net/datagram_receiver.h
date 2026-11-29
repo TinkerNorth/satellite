@@ -22,7 +22,7 @@ class DatagramReceiver {
     SOCKET sock_;
     std::vector<uint8_t> buf_;
     sockaddr_in from_{};
-    socklen_t fromLen_ = sizeof(from_);
+    socklen_t fromLen_ = sizeof(sockaddr_in);
 #ifdef _WIN32
     unsigned timeoutMs_;
     WSAOVERLAPPED ov_{};

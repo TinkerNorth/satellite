@@ -19,7 +19,6 @@
 #include <algorithm>
 #include <chrono>
 #include <commctrl.h>
-#include <deque>
 #include <mutex>
 #include <string>
 
@@ -34,7 +33,8 @@ static std::vector<std::string> g_menuPairIds;
 // COM-initialised GUI thread, so queue the deviceId and post WM_PAIR_NOTIFY.
 static const UINT WM_PAIR_NOTIFY = WM_USER + 101;
 static std::mutex g_incomingMtx;
-static std::deque<std::string> g_incoming;
+// A vector, whose empty construction cannot throw before main (a deque's can).
+static std::vector<std::string> g_incoming;
 
 static std::wstring toWide(const std::string& s) {
     if (s.empty()) return {};
@@ -113,12 +113,12 @@ static std::wstring webUiUrl(const wchar_t* path = L"") {
     const int webPort = g_configStore->current()->webPort;
     wchar_t buf[128];
     StringCchPrintfW(buf, ARRAYSIZE(buf), L"http://localhost:%d%s", webPort, path);
-    return std::wstring(buf);
+    return {buf};
 }
 
 // deviceIds awaiting a balloon click queue here (the toast carries no payload).
 static std::mutex g_pairQueueMtx;
-static std::deque<std::string> g_pendingPrompts;
+static std::vector<std::string> g_pendingPrompts;
 
 // Accept/reject dialog for one request. The auth is the operator's visual match
 // of the displayed PIN against the device (see net/pairing.h).
@@ -198,7 +198,7 @@ static void openLogsFolder() {
 // A queued prompt means the clicked toast was a pairing request; else a staged
 // update goes to settings, otherwise the dashboard.
 static void onBalloonClick(HWND hwnd) {
-    std::deque<std::string> todo;
+    std::vector<std::string> todo;
     {
         std::lock_guard<std::mutex> lk(g_pairQueueMtx);
         todo.swap(g_pendingPrompts);
@@ -207,7 +207,7 @@ static void onBalloonClick(HWND hwnd) {
         for (const auto& id : todo) showPairingDialogWindows(hwnd, id);
         return;
     }
-    if (g_updateService && g_updateService->snapshot().info.available) {
+    if ((g_updateService != nullptr) && g_updateService->snapshot().info.available) {
         openSettings();
         return;
     }
@@ -256,7 +256,7 @@ static void announcePairRequest(const std::string& id) {
 
 // Drained on the GUI thread (COM-initialised), so the WinRT toast works.
 static void onPairNotify() {
-    std::deque<std::string> todo;
+    std::vector<std::string> todo;
     {
         std::lock_guard<std::mutex> lk(g_incomingMtx);
         todo.swap(g_incoming);
@@ -297,7 +297,7 @@ static void onMenuCommand(HWND hwnd, UINT cmd) {
         openUrl(REPORT_PROBLEM_URL);
         break;
     case IDM_CHECK_UPDATES:
-        if (g_updateService) g_updateService->requestCheck(/*userInitiated=*/true);
+        if (g_updateService != nullptr) g_updateService->requestCheck(/*userInitiated=*/true);
         openSettings();
         break;
     case IDM_INSTALL_UPDATE:
@@ -313,10 +313,11 @@ static void onMenuCommand(HWND hwnd, UINT cmd) {
 // through here; replying TRUE to WM_QUERYENDSESSION then exiting on
 // WM_ENDSESSION lets the config flush run.
 static void onEndSession(WPARAM wp, LPARAM lp) {
-    if (!wp) return;
+    if (wp == 0U) return;
     logMsg(LogLevel::INFO, "app",
-           (lp & ENDSESSION_CLOSEAPP) != 0 ? "Shutting down: Restart Manager close request"
-                                           : "Shutting down: session ending");
+           (static_cast<ULONG_PTR>(lp) & static_cast<ULONG_PTR>(ENDSESSION_CLOSEAPP)) != 0U
+               ? "Shutting down: Restart Manager close request"
+               : "Shutting down: session ending");
     lifecycle::flushFileLog(lifecycle::kLogFlushTimeoutMs);
     g_appRunning = false;
     removeTrayIcon();
@@ -362,6 +363,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
+    default:
+        return DefWindowProcW(hwnd, msg, wp, lp);
     }
-    return DefWindowProcW(hwnd, msg, wp, lp);
 }

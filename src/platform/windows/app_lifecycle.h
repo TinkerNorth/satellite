@@ -5,6 +5,8 @@
 
 #include "file_log.h"
 
+#include <cstdint>
+
 namespace lifecycle {
 
 // %LOCALAPPDATA%\TinkerNorth\Satellite\dumps, created on demand.
@@ -30,7 +32,7 @@ void installCrashHandler();
 
 void installTerminateHandler();
 
-enum class CrashTestKind { Exception, Abort, FastFail };
+enum class CrashTestKind : uint8_t { Exception, Abort, FastFail };
 bool parseCrashTestSwitch(const std::string& cmdLine, CrashTestKind& kind);
 void crashForTest(CrashTestKind kind);
 

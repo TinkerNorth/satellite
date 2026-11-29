@@ -46,9 +46,9 @@ static bool nameLooksVirtual(const std::string& name) {
 
 #ifdef _WIN32
 static std::string wideToUtf8(const wchar_t* w) {
-    if (w == nullptr) { return std::string(); }
+    if (w == nullptr) { return {}; }
     int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
-    if (n <= 1) { return std::string(); }
+    if (n <= 1) { return {}; }
     std::string out(static_cast<size_t>(n), '\0');
     WideCharToMultiByte(CP_UTF8, 0, w, -1, &out[0], n, nullptr, nullptr);
     out.resize(static_cast<size_t>(n - 1));
@@ -65,7 +65,7 @@ static std::string toUpperAscii(const std::string& s) {
 
 static std::string guidToUpper(const GUID& g) {
     wchar_t buf[64] = {};
-    if (StringFromGUID2(g, buf, 64) <= 0) { return std::string(); }
+    if (StringFromGUID2(g, buf, 64) <= 0) { return {}; }
     return toUpperAscii(wideToUtf8(buf));
 }
 
@@ -149,7 +149,7 @@ static std::string firstIpv4Of(const IP_ADAPTER_ADDRESSES* a) {
         if (u->Address.lpSockaddr == nullptr || u->Address.lpSockaddr->sa_family != AF_INET) {
             continue;
         }
-        const sockaddr_in* sa = reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
+        const auto* sa = reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
         char buf[INET_ADDRSTRLEN] = {};
         if (inet_ntop(AF_INET, &sa->sin_addr, buf, sizeof(buf)) != nullptr) return buf;
     }
@@ -177,9 +177,8 @@ std::vector<LocalInterface> enumerateInterfaces(bool withCategory) {
     const std::vector<unsigned char> buffer = adapterAddresses();
     if (buffer.empty()) return result;
 
-    for (const IP_ADAPTER_ADDRESSES* a =
-             reinterpret_cast<const IP_ADAPTER_ADDRESSES*>(buffer.data());
-         a != nullptr; a = a->Next) {
+    for (const auto* a = reinterpret_cast<const IP_ADAPTER_ADDRESSES*>(buffer.data()); a != nullptr;
+         a = a->Next) {
         if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
         const std::string ip = firstIpv4Of(a);
         if (ip.empty()) continue;
@@ -217,7 +216,7 @@ bool allowPublicFirewall() {
     sei.lpFile = L"cmd.exe";
     sei.lpParameters = params;
     sei.nShow = SW_HIDE;
-    if (!ShellExecuteExW(&sei)) { return false; }
+    if (ShellExecuteExW(&sei) == 0) { return false; }
     if (sei.hProcess != nullptr) {
         WaitForSingleObject(sei.hProcess, 15000);
         CloseHandle(sei.hProcess);
@@ -234,7 +233,7 @@ static std::wstring lowerWide(const wchar_t* w) {
 }
 
 // An enabled inbound allow rule for `self` folds its profiles into the mask.
-static void noteSelfInboundRule(INetFwRule* rule, const std::wstring& self, int& ruleMask,
+static void noteSelfInboundRule(INetFwRule* rule, const std::wstring& self, uint32_t& ruleMask,
                                 bool& haveRule) {
     NET_FW_RULE_DIRECTION dir = NET_FW_RULE_DIR_IN;
     NET_FW_ACTION action = NET_FW_ACTION_BLOCK;
@@ -247,7 +246,7 @@ static void noteSelfInboundRule(INetFwRule* rule, const std::wstring& self, int&
     if (inbound && allows && on && named && lowerWide(app) == self) {
         haveRule = true;
         long profiles = 0;
-        if (SUCCEEDED(rule->get_Profiles(&profiles))) ruleMask |= static_cast<int>(profiles);
+        if (SUCCEEDED(rule->get_Profiles(&profiles))) ruleMask |= static_cast<uint32_t>(profiles);
     }
     if (app != nullptr) SysFreeString(app);
 }
@@ -255,7 +254,7 @@ static void noteSelfInboundRule(INetFwRule* rule, const std::wstring& self, int&
 // Every rule the policy holds, shown to noteSelfInboundRule. False when the
 // enumeration could not be reached at all, which the caller reports as
 // unsupported rather than as "no rule".
-static bool scanRulesForSelf(INetFwPolicy2* policy, const std::wstring& self, int& ruleMask,
+static bool scanRulesForSelf(INetFwPolicy2* policy, const std::wstring& self, uint32_t& ruleMask,
                              bool& haveRule) {
     INetFwRules* rules = nullptr;
     if (FAILED(policy->get_Rules(&rules)) || rules == nullptr) return false;
@@ -293,8 +292,8 @@ static bool scanRulesForSelf(INetFwPolicy2* policy, const std::wstring& self, in
     return haveEnum;
 }
 
-bool selfInboundFirewallRules(int& ruleMask, bool& haveRule) {
-    ruleMask = 0;
+bool selfInboundFirewallRules(uint32_t& ruleMask, bool& haveRule) {
+    ruleMask = 0U;
     haveRule = false;
 
     wchar_t exe[MAX_PATH] = {};
@@ -323,7 +322,7 @@ std::vector<LocalInterface> enumerateInterfaces(bool) {
     for (struct ifaddrs* a = addrs; a != nullptr; a = a->ifa_next) {
         if (a->ifa_addr == nullptr || a->ifa_addr->sa_family != AF_INET) { continue; }
         if ((a->ifa_flags & IFF_UP) == 0 || (a->ifa_flags & IFF_LOOPBACK) != 0) { continue; }
-        sockaddr_in* sa = reinterpret_cast<sockaddr_in*>(a->ifa_addr);
+        auto* sa = reinterpret_cast<sockaddr_in*>(a->ifa_addr);
         char buf[INET_ADDRSTRLEN] = {};
         if (inet_ntop(AF_INET, &sa->sin_addr, buf, sizeof(buf)) == nullptr) { continue; }
         LocalInterface f;
@@ -339,7 +338,7 @@ std::vector<LocalInterface> enumerateInterfaces(bool) {
 
 bool allowPublicFirewall() { return false; }
 
-bool selfInboundFirewallRules(int&, bool&) { return false; }
+bool selfInboundFirewallRules(uint32_t&, bool&) { return false; }
 #endif
 
 bool resolveBoundIPv4(const std::string& selectedName, uint32_t& ipv4NetworkOrder) {

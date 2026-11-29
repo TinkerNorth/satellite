@@ -373,7 +373,7 @@ static void test_xusb_to_ds4_conversion_maps_input() {
     EXPECT(a.submitReport(1, rpt));
 
     const DS4_REPORT_EX& ex = fake::g.lastDs4Ex;
-    EXPECT((ex.Report.wButtons & DS4_BUTTON_CROSS) != 0);
+    EXPECT((ex.Report.wButtons & static_cast<unsigned>(DS4_BUTTON_CROSS)) != 0U);
     EXPECT_EQ((int)ex.Report.bTriggerR, 255);
     EXPECT_EQ((int)ex.Report.bThumbLX, 255);
     EXPECT_EQ((int)ex.Report.bThumbLY, 0);
@@ -391,7 +391,7 @@ static void test_ds4_report_is_the_shared_sony_layout() {
     TEST("DS4 report: every XUSB button lands as the shared Sony button word");
     for (int bit = 0; bit < 16; bit++) {
         GamepadReport rpt{};
-        rpt.wButtons = static_cast<uint16_t>(1u << bit);
+        rpt.wButtons = static_cast<uint16_t>(1U << static_cast<unsigned>(bit));
         EXPECT(a.submitReport(1, rpt));
         EXPECT_EQ((int)fake::g.lastDs4Ex.Report.wButtons,
                   (int)sonyButtonsFromXusb(rpt.wButtons, 0, 0));
@@ -402,7 +402,7 @@ static void test_ds4_report_is_the_shared_sony_layout() {
         GamepadReport rpt{};
         rpt.wButtons = static_cast<uint16_t>(dpad);
         EXPECT(a.submitReport(1, rpt));
-        EXPECT_EQ((int)(fake::g.lastDs4Ex.Report.wButtons & 0x000F),
+        EXPECT_EQ((int)(fake::g.lastDs4Ex.Report.wButtons & 0x000FU),
                   (int)ds4HatFromButtons(rpt.wButtons));
     }
 
@@ -413,7 +413,8 @@ static void test_ds4_report_is_the_shared_sony_layout() {
         rpt.bRightTrigger = 255;
         EXPECT(a.submitReport(1, rpt));
         const DS4_REPORT_EX& ex = fake::g.lastDs4Ex;
-        EXPECT_EQ((int)(ex.Report.wButtons & (DS4_BUTTON_TRIGGER_LEFT | DS4_BUTTON_TRIGGER_RIGHT)),
+        EXPECT_EQ((int)(ex.Report.wButtons & (static_cast<unsigned>(DS4_BUTTON_TRIGGER_LEFT) |
+                                              static_cast<unsigned>(DS4_BUTTON_TRIGGER_RIGHT))),
                   0);
         EXPECT_EQ((int)ex.Report.bTriggerL, 255);
         EXPECT_EQ((int)ex.Report.bTriggerR, 255);
@@ -452,6 +453,15 @@ static void test_ds4_report_is_the_shared_sony_layout() {
     a.closeBus();
 }
 
+// The statuses, named outside EXPECT: MinGW builds Windows' status macros by
+// token pasting, which clang-tidy reads as a literal in no file.
+constexpr DWORD LAST_ACCESS_DENIED = ERROR_ACCESS_DENIED;
+constexpr DWORD LAST_INVALID_PARAMETER = ERROR_INVALID_PARAMETER;
+constexpr DWORD LAST_NO_MORE_ITEMS = ERROR_NO_MORE_ITEMS;
+constexpr DWORD LAST_IO_PENDING = ERROR_IO_PENDING;
+constexpr DWORD LAST_OPERATION_ABORTED = ERROR_OPERATION_ABORTED;
+constexpr DWORD LAST_INVALID_USER_BUFFER = ERROR_INVALID_USER_BUFFER;
+
 // DS4 extended-report submit policy (the 50/1784/259 regression).
 // ds4ExSubmitLanded decides whether an EX submit reached the device from the
 // GetOverlappedResult outcome. The driver routinely completes this IOCTL with a
@@ -460,23 +470,23 @@ static void test_ds4_report_is_the_shared_sony_layout() {
 static void test_ds4ExSubmitLanded_overlapped_success_always_lands() {
     TEST("ds4ExSubmitLanded: GetOverlappedResult success → landed, regardless of stale error");
     EXPECT(ds4ExSubmitLanded(true, 0));
-    EXPECT(ds4ExSubmitLanded(true, ERROR_ACCESS_DENIED)); // ok wins over a stale error
-    EXPECT(ds4ExSubmitLanded(true, ERROR_INVALID_PARAMETER));
+    EXPECT(ds4ExSubmitLanded(true, LAST_ACCESS_DENIED)); // ok wins over a stale error
+    EXPECT(ds4ExSubmitLanded(true, LAST_INVALID_PARAMETER));
 }
 
 static void test_ds4ExSubmitLanded_benign_failures_still_land() {
     TEST("ds4ExSubmitLanded: benign completion statuses still delivered the report");
     EXPECT(ds4ExSubmitLanded(false, 0));
-    EXPECT(ds4ExSubmitLanded(false, ERROR_NO_MORE_ITEMS)); // 259, the one that derailed us
-    EXPECT(ds4ExSubmitLanded(false, ERROR_IO_PENDING));    // 997
-    EXPECT(ds4ExSubmitLanded(false, ERROR_OPERATION_ABORTED));
+    EXPECT(ds4ExSubmitLanded(false, LAST_NO_MORE_ITEMS)); // 259, the one that derailed us
+    EXPECT(ds4ExSubmitLanded(false, LAST_IO_PENDING));    // 997
+    EXPECT(ds4ExSubmitLanded(false, LAST_OPERATION_ABORTED));
 }
 
 static void test_ds4ExSubmitLanded_real_failures_do_not_land() {
     TEST("ds4ExSubmitLanded: ACCESS_DENIED and wrong-size rejects are true misses");
-    EXPECT(!ds4ExSubmitLanded(false, ERROR_ACCESS_DENIED));       // 5: target gone
-    EXPECT(!ds4ExSubmitLanded(false, ERROR_INVALID_PARAMETER));   // 87: pre-1.17 wrong size
-    EXPECT(!ds4ExSubmitLanded(false, ERROR_INVALID_USER_BUFFER)); // 1784: 1.21 wrong size
+    EXPECT(!ds4ExSubmitLanded(false, LAST_ACCESS_DENIED));       // 5: target gone
+    EXPECT(!ds4ExSubmitLanded(false, LAST_INVALID_PARAMETER));   // 87: pre-1.17 wrong size
+    EXPECT(!ds4ExSubmitLanded(false, LAST_INVALID_USER_BUFFER)); // 1784: 1.21 wrong size
 }
 
 // The extended submit struct must be 71 bytes (packed) so the driver routes it
@@ -639,10 +649,12 @@ constexpr auto GATE_BUDGET = std::chrono::milliseconds(5000);
 static void runProbesWhileGated(const std::string& during, const std::vector<Probe>& receiveThread,
                                 const std::vector<Probe>& anyThread) {
     std::vector<const Probe*> probes;
+    probes.reserve(receiveThread.size());
     for (const Probe& p : receiveThread) probes.push_back(&p);
     for (const Probe& p : anyThread) probes.push_back(&p);
     std::vector<std::promise<bool>> answered(probes.size());
     std::vector<std::future<bool>> answers;
+    answers.reserve(answered.size());
     for (std::promise<bool>& p : answered) answers.push_back(p.get_future());
 
     const auto deadline = std::chrono::steady_clock::now() + PROBE_BUDGET;
@@ -767,40 +779,32 @@ static void test_extended_buttons_never_reach_the_driver() {
 }
 
 int main() {
-    std::cout << "=== test_vigem_adapter ===\n";
+    return satellite::test::runMain("test_vigem_adapter", [] {
+        std::cout << "=== test_vigem_adapter ===\n";
 
-    test_ds4_plugin_probes_ex_and_reports_sink_ok();
-    test_ds4_ex_rejected_falls_back_and_reports_no_sink();
-    test_ds4_ex_accepted_uses_ex_path();
-    test_motion_backend_ok_nonds4_and_unplugged();
-    test_xbox_uses_synchronous_xusb_submit();
-    test_submit_to_unplugged_serial_is_rejected();
-    test_xusb_to_ds4_conversion_maps_input();
-    test_ds4_report_is_the_shared_sony_layout();
-    test_extended_buttons_never_reach_the_driver();
+        test_ds4_plugin_probes_ex_and_reports_sink_ok();
+        test_ds4_ex_rejected_falls_back_and_reports_no_sink();
+        test_ds4_ex_accepted_uses_ex_path();
+        test_motion_backend_ok_nonds4_and_unplugged();
+        test_xbox_uses_synchronous_xusb_submit();
+        test_submit_to_unplugged_serial_is_rejected();
+        test_xusb_to_ds4_conversion_maps_input();
+        test_ds4_report_is_the_shared_sony_layout();
+        test_extended_buttons_never_reach_the_driver();
 
-    test_ds4ExSubmitLanded_overlapped_success_always_lands();
-    test_ds4ExSubmitLanded_benign_failures_still_land();
-    test_ds4ExSubmitLanded_real_failures_do_not_land();
-    test_ds4_ex_struct_abi();
-    test_every_ioctl_is_a_code_the_driver_dispatches();
-    test_xusb_rumble_forwards_the_large_motor_as_strong();
-    test_ds4_feedback_forwards_the_large_motor_as_strong_and_the_colour();
-    test_motion_submit_lands_on_ex_when_supported();
-    test_motion_submit_not_delivered_when_ex_unsupported();
-    test_motion_submit_rejected_for_xbox_and_unplugged();
-    test_plugged_pad_answers_while_another_plugs(GamepadIdentity::Xbox, GamepadIdentity::DS4);
-    test_plugged_pad_answers_while_another_plugs(GamepadIdentity::DS4, GamepadIdentity::Xbox);
-    test_plugged_pad_answers_while_another_unplugs(GamepadIdentity::Xbox, GamepadIdentity::DS4);
-    test_plugged_pad_answers_while_another_unplugs(GamepadIdentity::DS4, GamepadIdentity::Xbox);
-
-    std::cout << "\n=== Test Results ===\n";
-    std::cout << "  Passed: " << g_pass << "\n";
-    std::cout << "  Failed: " << g_fail << "\n";
-    if (g_fail > 0) {
-        std::cout << "  STATUS: FAIL\n";
-        return 1;
-    }
-    std::cout << "  STATUS: ALL PASSED\n";
-    return 0;
+        test_ds4ExSubmitLanded_overlapped_success_always_lands();
+        test_ds4ExSubmitLanded_benign_failures_still_land();
+        test_ds4ExSubmitLanded_real_failures_do_not_land();
+        test_ds4_ex_struct_abi();
+        test_every_ioctl_is_a_code_the_driver_dispatches();
+        test_xusb_rumble_forwards_the_large_motor_as_strong();
+        test_ds4_feedback_forwards_the_large_motor_as_strong_and_the_colour();
+        test_motion_submit_lands_on_ex_when_supported();
+        test_motion_submit_not_delivered_when_ex_unsupported();
+        test_motion_submit_rejected_for_xbox_and_unplugged();
+        test_plugged_pad_answers_while_another_plugs(GamepadIdentity::Xbox, GamepadIdentity::DS4);
+        test_plugged_pad_answers_while_another_plugs(GamepadIdentity::DS4, GamepadIdentity::Xbox);
+        test_plugged_pad_answers_while_another_unplugs(GamepadIdentity::Xbox, GamepadIdentity::DS4);
+        test_plugged_pad_answers_while_another_unplugs(GamepadIdentity::DS4, GamepadIdentity::Xbox);
+    });
 }

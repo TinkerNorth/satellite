@@ -38,9 +38,9 @@ inline std::string pointerRefusalMessage(unsigned requested, unsigned injected, 
 }
 
 inline std::string pointerInjectNarrow(const wchar_t* text, int length) {
-    if (length <= 0) return std::string();
+    if (length <= 0) return {};
     const int n = WideCharToMultiByte(CP_UTF8, 0, text, length, nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return std::string();
+    if (n <= 0) return {};
     std::string out(static_cast<size_t>(n), '\0');
     WideCharToMultiByte(CP_UTF8, 0, text, length, out.data(), n, nullptr, nullptr);
     return out;
@@ -56,7 +56,7 @@ inline std::string describeForegroundWindowOwner() {
     if (process != nullptr) {
         wchar_t path[MAX_PATH] = {};
         DWORD length = MAX_PATH;
-        if (QueryFullProcessImageNameW(process, 0, path, &length) && length > 0) {
+        if ((QueryFullProcessImageNameW(process, 0, path, &length) != 0) && length > 0) {
             const std::wstring full(path, length);
             const size_t slash = full.find_last_of(L"\\/");
             const std::wstring name = slash == std::wstring::npos ? full : full.substr(slash + 1);

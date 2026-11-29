@@ -16,15 +16,14 @@ PointerMotion touchpadPointerMotion(const TouchpadReport& prev, bool prevValid,
     const bool continuous = prevValid && prev.finger0.active && report.finger0.active &&
                             prev.finger0.trackingId == report.finger0.trackingId;
     if (continuous) {
-        const int32_t dt_ms = static_cast<int32_t>(report.eventTimeMs - prev.eventTimeMs);
+        const auto dt_ms = static_cast<int32_t>(report.eventTimeMs - prev.eventTimeMs);
         if (dt_ms > TOUCHPAD_MOUSE_MAX_GAP_MS) {
             remX = 0.0f;
             remY = 0.0f;
         } else if (dt_ms > 0) {
-            const int32_t dt_clamped =
-                dt_ms < TOUCHPAD_MOUSE_MIN_DT_MS ? TOUCHPAD_MOUSE_MIN_DT_MS : dt_ms;
+            // A whole millisecond above zero, so the scale is at most REFERENCE_MS.
             const float scale =
-                static_cast<float>(TOUCHPAD_MOUSE_REFERENCE_MS) / static_cast<float>(dt_clamped);
+                static_cast<float>(TOUCHPAD_MOUSE_REFERENCE_MS) / static_cast<float>(dt_ms);
             const float fx = static_cast<float>(report.finger0.x - prev.finger0.x) *
                                  TOUCHPAD_MOUSE_SENSITIVITY * scale +
                              remX;

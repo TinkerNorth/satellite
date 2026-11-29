@@ -35,19 +35,26 @@ constexpr DWORD WARM_LIMIT_MS = 10000;
 constexpr DWORD REAL_SLOW_MS = 10500;
 constexpr auto TIMEOUT_SLACK = milliseconds(4000);
 
-const std::string HELLO_REPLY = R"({"ok":true,"helper":"test","audio":true,"broker":true})";
-const std::string OK_REPLY = R"({"ok":true})";
-const std::string PLUG_REPLY =
-    R"({"ok":true,"index":3,"transportIndex":7,"input":1001,"inputEvent":1002,"companionEvent":0,"output":1003,"outputEvent":1004})";
-const std::string PLUG_REPLY_WITHOUT_TRANSPORT_INDEX =
-    R"({"ok":true,"index":3,"input":1001,"inputEvent":1002,"companionEvent":0,"output":1003,"outputEvent":1004})";
-const std::string PLUG_REPLY_WITH_VERSION =
-    R"({"ok":true,"index":3,"transportIndex":7,"input":1001,"inputEvent":1002,"companionEvent":0,"output":1003,"outputEvent":1004,"version":1005,"identityTag":17467649568734746738,"usbip":true,"companion":true,"timeoutScale":2.5})";
+// Built on use: a std::string built before main could throw where nothing
+// catches it.
+std::string helloReply() { return R"({"ok":true,"helper":"test","audio":true,"broker":true})"; }
+std::string okReply() { return R"({"ok":true})"; }
+std::string plugReply() {
+    return R"({"ok":true,"index":3,"transportIndex":7,"input":1001,"inputEvent":1002,"companionEvent":0,"output":1003,"outputEvent":1004})";
+}
+std::string plugReplyWithoutTransportIndex() {
+    return R"({"ok":true,"index":3,"input":1001,"inputEvent":1002,"companionEvent":0,"output":1003,"outputEvent":1004})";
+}
+std::string plugReplyWithVersion() {
+    return R"({"ok":true,"index":3,"transportIndex":7,"input":1001,"inputEvent":1002,"companionEvent":0,"output":1003,"outputEvent":1004,"version":1005,"identityTag":17467649568734746738,"usbip":true,"companion":true,"timeoutScale":2.5})";
+}
 
-const std::string HELLO_REPLY_WATCHING =
-    R"({"ok":true,"helper":"test","audio":true,"broker":true,"protocol":2})";
-const std::string PLUG_REPLY_WITH_WATCH =
-    R"({"ok":true,"index":3,"transportIndex":7,"input":1001,"inputEvent":1002,"companionEvent":0,"output":1003,"outputEvent":1004,"version":1005,"identityTag":1,"usbip":true,"watch":1006})";
+std::string helloReplyWatching() {
+    return R"({"ok":true,"helper":"test","audio":true,"broker":true,"protocol":2})";
+}
+std::string plugReplyWithWatch() {
+    return R"({"ok":true,"index":3,"transportIndex":7,"input":1001,"inputEvent":1002,"companionEvent":0,"output":1003,"outputEvent":1004,"version":1005,"identityTag":1,"usbip":true,"watch":1006})";
+}
 
 bool isHello(const std::string& request) { return request.find("\"hello\"") != std::string::npos; }
 
@@ -152,7 +159,8 @@ class FakeHelper {
         ov.hEvent = writeDone_;
         ResetEvent(writeDone_);
         DWORD put = 0;
-        if (!WriteFile(server_, bytes.data(), static_cast<DWORD>(bytes.size()), nullptr, &ov) &&
+        if ((WriteFile(server_, bytes.data(), static_cast<DWORD>(bytes.size()), nullptr, &ov) ==
+             0) &&
             GetLastError() != ERROR_IO_PENDING) {
             return false;
         }
@@ -204,7 +212,7 @@ class FakeHelper {
             if (WaitForSingleObject(stop_, 0) == WAIT_OBJECT_0) break;
             ResetEvent(ov.hEvent);
             DWORD got = 0;
-            if (!ReadFile(server_, buffer, sizeof(buffer), nullptr, &ov) &&
+            if ((ReadFile(server_, buffer, sizeof(buffer), nullptr, &ov) == 0) &&
                 GetLastError() != ERROR_IO_PENDING) {
                 closedByClient_ = true;
                 break;
@@ -218,7 +226,7 @@ class FakeHelper {
                 GetOverlappedResult(server_, &ov, &got, TRUE);
                 break;
             }
-            if (!GetOverlappedResult(server_, &ov, &got, FALSE) || got == 0) {
+            if ((GetOverlappedResult(server_, &ov, &got, FALSE) == 0) || got == 0) {
                 closedByClient_ = true;
                 break;
             }
@@ -241,14 +249,14 @@ class FakeHelper {
 
 FakeHelper::Handler answersEverything() {
     return [](FakeHelper& helper, const std::string& request) {
-        helper.write((isHello(request) ? HELLO_REPLY : PLUG_REPLY) + "\n");
+        helper.write((isHello(request) ? helloReply() : plugReply()) + "\n");
     };
 }
 
 FakeHelper::Handler answersHelloThen(std::function<void(FakeHelper&)> reply) {
     return [reply = std::move(reply)](FakeHelper& helper, const std::string& request) {
         if (isHello(request)) {
-            helper.write(HELLO_REPLY + "\n");
+            helper.write(helloReply() + "\n");
         } else {
             reply(helper);
         }
@@ -264,7 +272,7 @@ FakeHelper::Handler watchingHelper(std::string reply, HeardHello* heard = nullpt
             return;
         }
         if (heard != nullptr) heard->hear(request);
-        helper.write(HELLO_REPLY_WATCHING + "\n");
+        helper.write(helloReplyWatching() + "\n");
     };
 }
 
@@ -279,12 +287,12 @@ FakeHelper::Handler silentHelper() {
 FakeHelper::Handler slowPlug(DWORD delayMs) {
     return [delayMs](FakeHelper& helper, const std::string& request) {
         if (isHello(request)) {
-            helper.write(HELLO_REPLY + "\n");
+            helper.write(helloReply() + "\n");
         } else if (request.find("\"plug\"") != std::string::npos) {
             helper.pause(delayMs);
-            helper.write(PLUG_REPLY + "\n");
+            helper.write(plugReply() + "\n");
         } else {
-            helper.write(OK_REPLY + "\n");
+            helper.write(okReply() + "\n");
         }
     };
 }
@@ -294,12 +302,12 @@ FakeHelper::Handler slowPlug(DWORD delayMs) {
 FakeHelper::Handler slowUnplug(DWORD delayMs) {
     return [delayMs](FakeHelper& helper, const std::string& request) {
         if (isHello(request)) {
-            helper.write(HELLO_REPLY_WATCHING + "\n");
+            helper.write(helloReplyWatching() + "\n");
         } else if (request.find("\"unplug\"") != std::string::npos) {
             helper.pause(delayMs);
-            helper.write(OK_REPLY + "\n");
+            helper.write(okReply() + "\n");
         } else {
-            helper.write(PLUG_REPLY_WITH_WATCH + "\n");
+            helper.write(plugReplyWithWatch() + "\n");
         }
     };
 }
@@ -388,7 +396,7 @@ static void test_a_reply_names_where_the_frames_go() {
     TEST("plug reply: a helper that names no transport index is read as the slot's");
     {
         FakeHelper fake(answersHelloThen(
-            [](FakeHelper& helper) { helper.write(PLUG_REPLY_WITHOUT_TRANSPORT_INDEX + "\n"); }));
+            [](FakeHelper& helper) { helper.write(plugReplyWithoutTransportIndex() + "\n"); }));
         hm::HelperClient client;
         EXPECT(client.adoptChannelForTest(fake.connect()));
         hm::ProvisionResult out;
@@ -424,7 +432,7 @@ static void test_a_reply_hands_over_the_version_section() {
          "reach the result");
     {
         FakeHelper fake(answersHelloThen(
-            [](FakeHelper& helper) { helper.write(PLUG_REPLY_WITH_VERSION + "\n"); }));
+            [](FakeHelper& helper) { helper.write(plugReplyWithVersion() + "\n"); }));
         hm::HelperClient client;
         EXPECT(client.adoptChannelForTest(fake.connect()));
         hm::ProvisionResult out;
@@ -459,7 +467,7 @@ static void test_a_reply_hands_over_the_version_section() {
 static void test_the_hello_offers_the_device_watch() {
     TEST("hello: satellite offers the device watch's protocol");
     HeardHello heard;
-    FakeHelper fake(watchingHelper(OK_REPLY, &heard));
+    FakeHelper fake(watchingHelper(okReply(), &heard));
     hm::HelperClient client;
     EXPECT(client.adoptChannelForTest(fake.connect()));
     EXPECT(heard.hello().find("\"protocol\":2") != std::string::npos);
@@ -470,7 +478,7 @@ static void test_a_plug_on_the_watch_protocol_hands_over_its_block() {
     TEST("plug reply: on a session the helper settled on the watch's protocol, the plug's watch "
          "block reaches the result");
     {
-        FakeHelper fake(watchingHelper(PLUG_REPLY_WITH_WATCH));
+        FakeHelper fake(watchingHelper(plugReplyWithWatch()));
         hm::HelperClient client;
         EXPECT(client.adoptChannelForTest(fake.connect()));
         hm::ProvisionResult out;
@@ -482,7 +490,7 @@ static void test_a_plug_on_the_watch_protocol_hands_over_its_block() {
 
     TEST("plug reply: a plug on that session that names no block reports none");
     {
-        FakeHelper fake(watchingHelper(PLUG_REPLY));
+        FakeHelper fake(watchingHelper(plugReply()));
         hm::HelperClient client;
         EXPECT(client.adoptChannelForTest(fake.connect()));
         hm::ProvisionResult out;
@@ -496,7 +504,7 @@ static void test_a_plug_on_the_watch_protocol_hands_over_its_block() {
 static void test_a_lost_pads_unplug_answered_at_once_is_confirmed() {
     TEST("teardown: a lost pad's unplug that its helper answers at once is confirmed, and settles "
          "nothing");
-    FakeHelper fake(watchingHelper(PLUG_REPLY_WITH_WATCH));
+    FakeHelper fake(watchingHelper(plugReplyWithWatch()));
     hm::HelperClient client;
     EXPECT(client.adoptChannelForTest(fake.connect()));
     hm::ProvisionResult out;
@@ -531,7 +539,7 @@ static void test_a_pad_whose_helper_stopped_is_let_go_without_asking_it() {
     TEST(
         "teardown: a pad whose helper stopped beating is unplugged without a request, unconfirmed, "
         "and its channel is let go, so the next plug reaches a new helper");
-    FakeHelper fake(watchingHelper(PLUG_REPLY_WITH_WATCH));
+    FakeHelper fake(watchingHelper(plugReplyWithWatch()));
     hm::HelperClient client;
     EXPECT(client.adoptChannelForTest(fake.connect()));
     hm::ProvisionResult out;
@@ -546,7 +554,7 @@ static void test_a_pad_whose_helper_stopped_is_let_go_without_asking_it() {
     TEST("teardown: its serial is settled once a new helper's first plug has swept what the old "
          "one left, and only then");
     EXPECT(client.takeSettledSerials().empty());
-    FakeHelper next(watchingHelper(PLUG_REPLY_WITH_WATCH));
+    FakeHelper next(watchingHelper(plugReplyWithWatch()));
     EXPECT(client.adoptChannelForTest(next.connect()));
     EXPECT(client.takeSettledSerials().empty());
     EXPECT(client.provision(5, GamepadIdentity::DualSense, false, out));
@@ -559,7 +567,7 @@ static void test_a_pad_of_a_replaced_helper_never_touches_the_new_one() {
     TEST("teardown: a pad plugged on a helper that has since been replaced is let go without "
          "asking the new helper anything, whatever the reason, and the new helper's channel "
          "stays");
-    FakeHelper first(watchingHelper(PLUG_REPLY_WITH_WATCH));
+    FakeHelper first(watchingHelper(plugReplyWithWatch()));
     hm::HelperClient client;
     EXPECT(client.adoptChannelForTest(first.connect()));
     hm::ProvisionResult out;
@@ -568,7 +576,7 @@ static void test_a_pad_of_a_replaced_helper_never_touches_the_new_one() {
     EXPECT(client.provision(6, GamepadIdentity::DualSense, false, out));
     const uint64_t firstChannel = out.channel;
     EXPECT(firstChannel != 0);
-    FakeHelper second(watchingHelper(PLUG_REPLY_WITH_WATCH));
+    FakeHelper second(watchingHelper(plugReplyWithWatch()));
     EXPECT(client.adoptChannelForTest(second.connect()));
     const uint64_t secondChannel = client.liveChannel();
     EXPECT(secondChannel != firstChannel);
@@ -606,7 +614,7 @@ static void test_a_requested_unplug_that_fails_is_settled_by_the_next_helper_too
     EXPECT(client.adoptChannelForTest(fake.connect()));
     EXPECT(!client.deprovision(6, hm::Teardown::Requested));
     EXPECT(!client.isReady());
-    FakeHelper next(watchingHelper(PLUG_REPLY_WITH_WATCH));
+    FakeHelper next(watchingHelper(plugReplyWithWatch()));
     EXPECT(client.adoptChannelForTest(next.connect()));
     hm::ProvisionResult out;
     EXPECT(client.provision(7, GamepadIdentity::DualSense, false, out));
@@ -618,7 +626,7 @@ static void test_a_helper_that_predates_the_watch_stays_on_the_base_protocol() {
     TEST("plug reply: a helper that names no protocol at hello is on the base protocol, so no "
          "watch block is taken from its plug, and one it sent anyway is closed");
     const NamedSection stray(L"stray-watch");
-    const std::string reply = PLUG_REPLY.substr(0, PLUG_REPLY.size() - 1) + R"(,"watch":)" +
+    const std::string reply = plugReply().substr(0, plugReply().size() - 1) + R"(,"watch":)" +
                               std::to_string(stray.handleValue()) + "}";
     FakeHelper fake(answersHelloThen([reply](FakeHelper& helper) { helper.write(reply + "\n"); }));
     hm::HelperClient client;
@@ -635,7 +643,7 @@ static void test_a_reply_costs_no_more_reads_than_it_arrives_in_pieces() {
     TEST("framing: the line ending that follows its body costs one more read, no more");
     {
         FakeHelper fake(answersHelloThen([](FakeHelper& helper) {
-            helper.write(PLUG_REPLY);
+            helper.write(plugReply());
             helper.pause(60);
             helper.write("\n");
         }));
@@ -652,7 +660,7 @@ static void test_a_reply_costs_no_more_reads_than_it_arrives_in_pieces() {
     TEST("framing: a reply in four pieces costs at most four reads");
     {
         FakeHelper fake(answersHelloThen([](FakeHelper& helper) {
-            const std::string line = PLUG_REPLY + "\n";
+            const std::string line = plugReply() + "\n";
             const size_t piece = line.size() / 4;
             for (size_t at = 0; at < line.size(); at += piece) {
                 helper.write(line.substr(at, piece));
@@ -689,7 +697,7 @@ static void test_a_reply_costs_no_more_reads_than_it_arrives_in_pieces() {
 static void test_a_carriage_return_before_the_line_feed_is_part_of_the_framing() {
     TEST("framing: a CRLF line ending reads the same as a bare line feed");
     FakeHelper fake(
-        answersHelloThen([](FakeHelper& helper) { helper.write(PLUG_REPLY + "\r\n"); }));
+        answersHelloThen([](FakeHelper& helper) { helper.write(plugReply() + "\r\n"); }));
     hm::HelperClient client;
     EXPECT(client.adoptChannelForTest(fake.connect()));
     hm::ProvisionResult out;
@@ -701,7 +709,7 @@ static void test_a_carriage_return_before_the_line_feed_is_part_of_the_framing()
 static void test_a_reply_with_no_end_is_refused_at_the_size_limit() {
     TEST("framing: a reply that never ends is refused at the size limit and drops the channel");
     FakeHelper fake(answersHelloThen([](FakeHelper& helper) {
-        helper.write(std::string(70 * 1024, 'x'));
+        helper.write(std::string(size_t{70} * 1024, 'x'));
         helper.pause(60000);
     }));
     hm::HelperClient client;
@@ -842,14 +850,14 @@ static void test_hello_and_shutdown_keep_the_short_bound_beside_a_long_plug() {
 FakeHelper::Handler finishesRemovalsFirst(DWORD delayMs, std::atomic<bool>* answered) {
     return [delayMs, answered](FakeHelper& helper, const std::string& request) {
         if (isHello(request)) {
-            helper.write(HELLO_REPLY_WATCHING + "\n");
+            helper.write(helloReplyWatching() + "\n");
         } else if (request.find("\"shutdown\"") != std::string::npos) {
             helper.pause(delayMs);
-            *answered = helper.write(OK_REPLY + "\n");
+            *answered = helper.write(okReply() + "\n");
         } else if (request.find("\"unplug\"") != std::string::npos) {
-            helper.write(OK_REPLY + "\n");
+            helper.write(okReply() + "\n");
         } else {
-            helper.write(PLUG_REPLY_WITH_WATCH + "\n");
+            helper.write(plugReplyWithWatch() + "\n");
         }
     };
 }
@@ -879,16 +887,16 @@ FakeHelper::Handler answersFirstUnplugLate(DWORD lateMs, std::atomic<bool>* hear
     auto unplugs = std::make_shared<int>(0);
     return [lateMs, heard, unplugs](FakeHelper& helper, const std::string& request) {
         if (isHello(request)) {
-            helper.write(HELLO_REPLY_WATCHING + "\n");
+            helper.write(helloReplyWatching() + "\n");
         } else if (request.find("\"unplug\"") != std::string::npos) {
             if ((*unplugs)++ == 0) {
                 helper.pause(lateMs);
             } else if (heard != nullptr) {
                 *heard = true;
             }
-            helper.write(OK_REPLY + "\n");
+            helper.write(okReply() + "\n");
         } else {
-            helper.write(PLUG_REPLY_WITH_WATCH + "\n");
+            helper.write(plugReplyWithWatch() + "\n");
         }
     };
 }
@@ -959,15 +967,15 @@ static void test_a_shutdown_is_sent_behind_an_owed_answer() {
     std::atomic<bool> told{false};
     FakeHelper fake([&told](FakeHelper& helper, const std::string& request) {
         if (isHello(request)) {
-            helper.write(HELLO_REPLY_WATCHING + "\n");
+            helper.write(helloReplyWatching() + "\n");
         } else if (request.find("\"shutdown\"") != std::string::npos) {
             told = true;
-            helper.write(OK_REPLY + "\n");
+            helper.write(okReply() + "\n");
         } else if (request.find("\"unplug\"") != std::string::npos) {
             helper.pause(800);
-            helper.write(OK_REPLY + "\n");
+            helper.write(okReply() + "\n");
         } else {
-            helper.write(PLUG_REPLY_WITH_WATCH + "\n");
+            helper.write(plugReplyWithWatch() + "\n");
         }
     });
     hm::HelperClient client;
@@ -1022,13 +1030,13 @@ static void test_a_shutdown_waits_as_its_helpers_timeout_scale_says() {
         "scales its removals by");
     FakeHelper fake([](FakeHelper& helper, const std::string& request) {
         if (isHello(request)) {
-            helper.write(HELLO_REPLY_WATCHING + "\n");
+            helper.write(helloReplyWatching() + "\n");
         } else if (request.find("\"plug\"") != std::string::npos) {
             helper.write(
                 R"({"ok":true,"index":3,"input":1001,"inputEvent":1002,"timeoutScale":2.0})"
                 "\n");
         } else {
-            helper.write(OK_REPLY + "\n");
+            helper.write(okReply() + "\n");
         }
     });
     hm::HelperClient client;
@@ -1046,9 +1054,9 @@ static void test_an_answer_that_lands_during_the_cancel_is_kept() {
          "late answer is never lost to the cancel");
     FakeHelper fake([](FakeHelper& helper, const std::string& request) {
         if (isHello(request)) {
-            helper.write(HELLO_REPLY_WATCHING + "\n");
+            helper.write(helloReplyWatching() + "\n");
         } else if (request.find("\"unplug\"") == std::string::npos) {
-            helper.write(PLUG_REPLY_WITH_WATCH + "\n");
+            helper.write(plugReplyWithWatch() + "\n");
         }
     });
     hm::HelperClient client;
@@ -1059,7 +1067,7 @@ static void test_an_answer_that_lands_during_the_cancel_is_kept() {
     hm::ProvisionResult out;
     EXPECT(client.provision(2, GamepadIdentity::DualSense, false, out));
     hm::setBeforeCancelForTest([&fake] {
-        fake.write(OK_REPLY + "\n");
+        fake.write(okReply() + "\n");
         std::this_thread::sleep_for(milliseconds(200));
     });
     EXPECT(client.deprovision(2, hm::Teardown::DeviceLost));
@@ -1417,7 +1425,7 @@ static void test_the_connect_ahead_takes_no_lock() {
     if (helper == nullptr) return;
     EXPECT(helper->role(ThreadRole::Other).touched());
     for (size_t r = 0; r < THREAD_ROLE_COUNT; ++r) {
-        const ThreadRole role = static_cast<ThreadRole>(r);
+        const auto role = static_cast<ThreadRole>(r);
         if (role == ThreadRole::Other) continue;
         if (helper->role(role).touched()) {
             std::cerr << "  the " << threadRoleName(role) << " role took hidmaestro.helper\n";
@@ -1428,57 +1436,49 @@ static void test_the_connect_ahead_takes_no_lock() {
 #endif
 
 int main() {
-    test_every_pipe_wait_is_bounded_at_ten_seconds();
-    test_each_request_carries_its_own_limit();
-    test_a_reply_that_arrives_whole_costs_one_read();
-    test_a_reply_names_where_the_frames_go();
-    test_a_reply_hands_over_the_version_section();
-    test_the_hello_offers_the_device_watch();
-    test_a_plug_on_the_watch_protocol_hands_over_its_block();
-    test_a_helper_that_predates_the_watch_stays_on_the_base_protocol();
-    test_a_lost_pads_unplug_answered_at_once_is_confirmed();
-    test_a_second_lost_unplug_does_not_wait_behind_the_first();
-    test_a_pad_whose_helper_stopped_is_let_go_without_asking_it();
-    test_a_requested_unplug_that_fails_is_settled_by_the_next_helper_too();
-    test_a_pad_of_a_replaced_helper_never_touches_the_new_one();
-    test_a_reply_costs_no_more_reads_than_it_arrives_in_pieces();
-    test_a_carriage_return_before_the_line_feed_is_part_of_the_framing();
-    test_a_reply_with_no_end_is_refused_at_the_size_limit();
-    test_a_silent_helper_fails_the_call_at_the_deadline();
-    test_a_half_line_is_not_a_reply();
-    test_the_deadline_covers_the_whole_reply();
-    test_a_slow_first_provision_succeeds_within_its_limit();
-    test_a_plug_that_stalls_still_fails_at_its_limit();
-    test_hello_and_shutdown_keep_the_short_bound_beside_a_long_plug();
-    test_a_shutdown_waits_for_the_helpers_removals();
-    test_a_shutdown_is_sent_behind_an_owed_answer();
-    test_a_shutdown_waits_as_its_helpers_timeout_scale_says();
-    test_an_exit_never_outlasts_a_relaunchs_wait();
-    test_a_client_unplug_behind_an_owed_answer_is_sent_and_confirmed();
-    test_a_plug_behind_an_owed_answer_is_sent_and_succeeds();
-    test_a_stalled_helper_costs_a_plug_one_budget();
-    test_an_answer_that_lands_during_the_cancel_is_kept();
-    test_a_slow_launch_connect_succeeds_within_its_limit();
-    test_a_launch_that_never_connects_fails_at_its_limit();
-    test_a_connection_made_ahead_serves_the_first_plug();
-    test_the_connection_ahead_never_takes_the_elevation_prompt();
-    test_a_plug_that_arrives_mid_connect_waits_for_it();
-    test_one_connect_at_a_time_and_none_when_a_channel_is_up();
-    test_a_connection_that_died_while_idle_is_not_used();
-    test_shutdown_does_not_wait_out_a_connect_in_flight();
-    test_a_driver_install_starts_the_connect();
+    return satellite::test::runMain("test_hidmaestro_helper_client", [] {
+        test_every_pipe_wait_is_bounded_at_ten_seconds();
+        test_each_request_carries_its_own_limit();
+        test_a_reply_that_arrives_whole_costs_one_read();
+        test_a_reply_names_where_the_frames_go();
+        test_a_reply_hands_over_the_version_section();
+        test_the_hello_offers_the_device_watch();
+        test_a_plug_on_the_watch_protocol_hands_over_its_block();
+        test_a_helper_that_predates_the_watch_stays_on_the_base_protocol();
+        test_a_lost_pads_unplug_answered_at_once_is_confirmed();
+        test_a_second_lost_unplug_does_not_wait_behind_the_first();
+        test_a_pad_whose_helper_stopped_is_let_go_without_asking_it();
+        test_a_requested_unplug_that_fails_is_settled_by_the_next_helper_too();
+        test_a_pad_of_a_replaced_helper_never_touches_the_new_one();
+        test_a_reply_costs_no_more_reads_than_it_arrives_in_pieces();
+        test_a_carriage_return_before_the_line_feed_is_part_of_the_framing();
+        test_a_reply_with_no_end_is_refused_at_the_size_limit();
+        test_a_silent_helper_fails_the_call_at_the_deadline();
+        test_a_half_line_is_not_a_reply();
+        test_the_deadline_covers_the_whole_reply();
+        test_a_slow_first_provision_succeeds_within_its_limit();
+        test_a_plug_that_stalls_still_fails_at_its_limit();
+        test_hello_and_shutdown_keep_the_short_bound_beside_a_long_plug();
+        test_a_shutdown_waits_for_the_helpers_removals();
+        test_a_shutdown_is_sent_behind_an_owed_answer();
+        test_a_shutdown_waits_as_its_helpers_timeout_scale_says();
+        test_an_exit_never_outlasts_a_relaunchs_wait();
+        test_a_client_unplug_behind_an_owed_answer_is_sent_and_confirmed();
+        test_a_plug_behind_an_owed_answer_is_sent_and_succeeds();
+        test_a_stalled_helper_costs_a_plug_one_budget();
+        test_an_answer_that_lands_during_the_cancel_is_kept();
+        test_a_slow_launch_connect_succeeds_within_its_limit();
+        test_a_launch_that_never_connects_fails_at_its_limit();
+        test_a_connection_made_ahead_serves_the_first_plug();
+        test_the_connection_ahead_never_takes_the_elevation_prompt();
+        test_a_plug_that_arrives_mid_connect_waits_for_it();
+        test_one_connect_at_a_time_and_none_when_a_channel_is_up();
+        test_a_connection_that_died_while_idle_is_not_used();
+        test_shutdown_does_not_wait_out_a_connect_in_flight();
+        test_a_driver_install_starts_the_connect();
 #ifdef SATELLITE_LOCK_STATS
-    test_the_connect_ahead_takes_no_lock();
+        test_the_connect_ahead_takes_no_lock();
 #endif
-    test_the_shipped_limits_hold_in_real_time();
-
-    std::cout << "\n=== Test Results ===\n";
-    std::cout << "  Passed: " << g_pass << "\n";
-    std::cout << "  Failed: " << g_fail << "\n";
-    if (g_fail > 0) {
-        std::cout << "  STATUS: FAIL\n";
-        return 1;
-    }
-    std::cout << "  STATUS: ALL PASSED\n";
-    return 0;
+        test_the_shipped_limits_hold_in_real_time();
+    });
 }

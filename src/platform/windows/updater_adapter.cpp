@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "updater_adapter.h"
+#include "core/checked_io.h"
 
 #include "config.h"
 #include "core/github_release.h"
@@ -54,14 +55,14 @@ struct WinHttpHandle {
     WinHttpHandle() = default;
     explicit WinHttpHandle(HINTERNET p) : h(p) {}
     ~WinHttpHandle() {
-        if (h) WinHttpCloseHandle(h);
+        if (h != nullptr) WinHttpCloseHandle(h);
     }
     WinHttpHandle(const WinHttpHandle&) = delete;
     WinHttpHandle& operator=(const WinHttpHandle&) = delete;
     WinHttpHandle(WinHttpHandle&& o) noexcept : h(o.h) { o.h = nullptr; }
     WinHttpHandle& operator=(WinHttpHandle&& o) noexcept {
         if (this != &o) {
-            if (h) WinHttpCloseHandle(h);
+            if (h != nullptr) WinHttpCloseHandle(h);
             h = o.h;
             o.h = nullptr;
         }
@@ -86,7 +87,7 @@ bool parseUrl(const std::wstring& url, ParsedUrl& out) {
     u.dwHostNameLength = static_cast<DWORD>(std::size(hostBuf));
     u.lpszUrlPath = pathBuf;
     u.dwUrlPathLength = static_cast<DWORD>(std::size(pathBuf));
-    if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &u)) return false;
+    if (WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &u) == 0) return false;
     out.host.assign(u.lpszHostName, u.dwHostNameLength);
     out.path.assign(u.lpszUrlPath, u.dwUrlPathLength);
     out.port = u.nPort;
@@ -124,14 +125,14 @@ bool openGetRequest(const std::wstring& url, const HttpTimeouts& timeouts, GetRe
     const wchar_t* agent = updaterAgent ? ua.c_str() : nullptr;
     out.session = WinHttpHandle(WinHttpOpen(agent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                             WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
-    if (!out.session) {
+    if (out.session == nullptr) {
         err = "WinHttpOpen failed";
         return false;
     }
     WinHttpSetTimeouts(out.session, timeouts.resolveMs, timeouts.connectMs, timeouts.sendMs,
                        timeouts.receiveMs);
     out.conn = WinHttpHandle(WinHttpConnect(out.session, u.host.c_str(), u.port, 0));
-    if (!out.conn) {
+    if (out.conn == nullptr) {
         err = "WinHttpConnect failed";
         return false;
     }
@@ -139,7 +140,7 @@ bool openGetRequest(const std::wstring& url, const HttpTimeouts& timeouts, GetRe
     out.req =
         WinHttpHandle(WinHttpOpenRequest(out.conn, L"GET", u.path.c_str(), nullptr,
                                          WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
-    if (!out.req) {
+    if (out.req == nullptr) {
         err = "WinHttpOpenRequest failed";
         return false;
     }
@@ -150,27 +151,25 @@ bool openGetRequest(const std::wstring& url, const HttpTimeouts& timeouts, GetRe
 // 2xx is a success; the rest name the status in `err`.
 bool sendAndCheck(HINTERNET req, const std::wstring& headers, std::string& err) {
     const wchar_t* hdr = headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str();
-    const DWORD hdrLen = static_cast<DWORD>(headers.size());
-    if (!WinHttpSendRequest(req, hdr, hdrLen, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
+    const auto hdrLen = static_cast<DWORD>(headers.size());
+    if (WinHttpSendRequest(req, hdr, hdrLen, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) == 0) {
         err = "WinHttpSendRequest failed";
         return false;
     }
-    if (!WinHttpReceiveResponse(req, nullptr)) {
+    if (WinHttpReceiveResponse(req, nullptr) == 0) {
         err = "WinHttpReceiveResponse failed";
         return false;
     }
     DWORD status = 0;
     DWORD statusSize = sizeof(status);
-    if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize,
-                             WINHTTP_NO_HEADER_INDEX)) {
+    if (WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize,
+                            WINHTTP_NO_HEADER_INDEX) == 0) {
         err = "WinHttpQueryHeaders failed";
         return false;
     }
     if (status < 200 || status >= 300) {
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "HTTP %lu", static_cast<unsigned long>(status));
-        err = buf;
+        err = "HTTP " + std::to_string(status);
         return false;
     }
     return true;
@@ -179,11 +178,11 @@ bool sendAndCheck(HINTERNET req, const std::wstring& headers, std::string& err) 
 bool readBodyToString(HINTERNET req, std::string& out, std::string& err) {
     out.clear();
     DWORD avail = 0;
-    while (WinHttpQueryDataAvailable(req, &avail) && avail > 0) {
+    while ((WinHttpQueryDataAvailable(req, &avail) != 0) && avail > 0) {
         const size_t before = out.size();
         out.resize(before + avail);
         DWORD read = 0;
-        if (!WinHttpReadData(req, out.data() + before, avail, &read)) {
+        if (WinHttpReadData(req, out.data() + before, avail, &read) == 0) {
             err = "WinHttpReadData failed";
             return false;
         }
@@ -206,9 +205,9 @@ bool httpGetToString(const std::wstring& url, std::string& out, std::string& err
 DWORD responseStatus(HINTERNET req) {
     DWORD status = 0;
     DWORD statusSize = sizeof(status);
-    if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize,
-                             WINHTTP_NO_HEADER_INDEX)) {
+    if (WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize,
+                            WINHTTP_NO_HEADER_INDEX) == 0) {
         return 0;
     }
     return status;
@@ -217,8 +216,8 @@ DWORD responseStatus(HINTERNET req) {
 std::string responseETag(HINTERNET req) {
     wchar_t buf[256] = {};
     DWORD size = sizeof(buf);
-    if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_ETAG, WINHTTP_HEADER_NAME_BY_INDEX, buf, &size,
-                             WINHTTP_NO_HEADER_INDEX)) {
+    if (WinHttpQueryHeaders(req, WINHTTP_QUERY_ETAG, WINHTTP_HEADER_NAME_BY_INDEX, buf, &size,
+                            WINHTTP_NO_HEADER_INDEX) == 0) {
         return "";
     }
     return fromWide(std::wstring(buf, size / sizeof(wchar_t)));
@@ -235,9 +234,9 @@ DbFetchResponse controllerDbHttpGet(const std::string& url, const std::string& i
     const std::wstring headers =
         ifNoneMatch.empty() ? std::wstring() : L"If-None-Match: " + toWide(ifNoneMatch) + L"\r\n";
     const wchar_t* hdr = headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str();
-    const DWORD hdrLen = static_cast<DWORD>(headers.size());
-    if (!WinHttpSendRequest(get.req, hdr, hdrLen, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) return r;
-    if (!WinHttpReceiveResponse(get.req, nullptr)) return r;
+    const auto hdrLen = static_cast<DWORD>(headers.size());
+    if (WinHttpSendRequest(get.req, hdr, hdrLen, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) == 0) return r;
+    if (WinHttpReceiveResponse(get.req, nullptr) == 0) return r;
     const DWORD status = responseStatus(get.req);
     if (status == 304) {
         r.outcome = DbFetch::NotModified;
@@ -271,7 +270,7 @@ bool httpGetToFile(const std::wstring& url, const std::wstring& dstPath,
         wchar_t lenBuf[64] = {};
         DWORD lenSize = sizeof(lenBuf);
         if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
-                                lenBuf, &lenSize, WINHTTP_NO_HEADER_INDEX)) {
+                                lenBuf, &lenSize, WINHTTP_NO_HEADER_INDEX) != 0) {
             total = static_cast<uint64_t>(_wtoi64(lenBuf));
         }
     }
@@ -286,21 +285,21 @@ bool httpGetToFile(const std::wstring& url, const std::wstring& dstPath,
     }
 
     uint64_t soFar = 0;
-    std::vector<char> buf(64 * 1024);
+    std::vector<char> buf(size_t{64} * 1024);
     while (true) {
-        if (cancel && cancel->load()) {
+        if ((cancel != nullptr) && cancel->load()) {
             err = "cancelled";
             return false;
         }
         DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(req, &avail)) {
+        if (WinHttpQueryDataAvailable(req, &avail) == 0) {
             err = "WinHttpQueryDataAvailable failed";
             return false;
         }
         if (avail == 0) break;
         if (avail > buf.size()) buf.resize(avail);
         DWORD read = 0;
-        if (!WinHttpReadData(req, buf.data(), avail, &read)) {
+        if (WinHttpReadData(req, buf.data(), avail, &read) == 0) {
             err = "WinHttpReadData failed";
             return false;
         }
@@ -319,11 +318,11 @@ bool httpGetToFile(const std::wstring& url, const std::wstring& dstPath,
 }
 
 void closeAlgorithm(void* alg) {
-    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    if (alg != nullptr) BCryptCloseAlgorithmProvider(alg, 0);
 }
 
 void destroyHash(void* hash) {
-    if (hash) BCryptDestroyHash(hash);
+    if (hash != nullptr) BCryptDestroyHash(hash);
 }
 
 // Feeds the whole file through `hash`, 64 KiB at a time.
@@ -333,7 +332,7 @@ bool hashFile(BCRYPT_HASH_HANDLE hash, const std::wstring& path, std::string& er
         err = "Cannot open downloaded file for hashing";
         return false;
     }
-    std::vector<char> buf(64 * 1024);
+    std::vector<char> buf(size_t{64} * 1024);
     while (f.read(buf.data(), buf.size()) || f.gcount() > 0) {
         const std::streamsize n = f.gcount();
         if (n <= 0) break;
@@ -525,9 +524,11 @@ static bool authenticodeVerify(const std::wstring& path, std::string& err) {
     if (status == ERROR_SUCCESS) return true;
 
     char buf[80];
-    std::snprintf(buf, sizeof(buf), "Authenticode verification failed (status=0x%08lx)",
-                  static_cast<unsigned long>(status));
-    err = buf;
+    const int written =
+        std::snprintf(buf, sizeof(buf), "Authenticode verification failed (status=0x%08lx)",
+                      static_cast<unsigned long>(status));
+    err = satellite::io::formatted(written, buf) ? std::string(buf)
+                                                 : std::string("Authenticode verification failed");
     return false;
 }
 
@@ -585,7 +586,7 @@ bool WindowsUpdaterAdapter::applyUpdate(const std::string& localPath, const Upda
                        "/RESTARTAPPLICATIONS";
     sei.nShow = SW_SHOWNORMAL;
 
-    if (!ShellExecuteExA(&sei)) {
+    if (ShellExecuteExA(&sei) == 0) {
         const DWORD lastError = GetLastError();
         outError = satellite::updater::installerLaunchError(lastError);
         return false;

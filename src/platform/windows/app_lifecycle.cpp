@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "app_lifecycle.h"
+#include "core/checked_io.h"
 #include "dir_tree.h"
 #include "config.h"
 
@@ -84,14 +85,15 @@ std::string wideToUtf8(const std::wstring& w) {
 // Resolve %LOCALAPPDATA%\TinkerNorth\Satellite\<sub>, creating dirs on the way.
 std::wstring ensureSubdirW(const wchar_t* sub) {
     PWSTR raw = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw)) || raw == nullptr)
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw)) || raw == nullptr) {
         return {};
+    }
     std::wstring out(raw);
     CoTaskMemFree(raw);
 
-    out += L"\\";
+    out += L'\\';
     out += kAppFolder;
-    out += L"\\";
+    out += L'\\';
     out += sub;
     ensureDirectoryTree(out);
     return out;
@@ -112,11 +114,11 @@ void retainNewestN(const std::wstring& dir, const wchar_t* ext, size_t keep) {
     };
     std::vector<Entry> entries;
     do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        ULONGLONG t = (static_cast<ULONGLONG>(fd.ftLastWriteTime.dwHighDateTime) << 32) |
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) continue;
+        ULONGLONG t = (static_cast<ULONGLONG>(fd.ftLastWriteTime.dwHighDateTime) << 32U) |
                       fd.ftLastWriteTime.dwLowDateTime;
         entries.push_back({fd.cFileName, t});
-    } while (FindNextFileW(h, &fd));
+    } while (FindNextFileW(h, &fd) != 0);
     FindClose(h);
 
     if (entries.size() <= keep) return;
@@ -142,15 +144,17 @@ struct DumpJob {
 };
 
 DWORD WINAPI writeDumpThread(LPVOID param) {
-    const DumpJob* job = static_cast<const DumpJob*>(param);
+    const auto* job = static_cast<const DumpJob*>(param);
     HANDLE f = CreateFileW(g_dumpPathW, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return 1;
     MINIDUMP_EXCEPTION_INFORMATION mei{job->threadId, job->ep, FALSE};
     // Small dumps that still capture locals + per-thread state.
-    MINIDUMP_TYPE type =
-        static_cast<MINIDUMP_TYPE>(MiniDumpNormal | MiniDumpWithIndirectlyReferencedMemory |
-                                   MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules);
+    auto type =
+        static_cast<MINIDUMP_TYPE>(static_cast<unsigned>(MiniDumpNormal) |
+                                   static_cast<unsigned>(MiniDumpWithIndirectlyReferencedMemory) |
+                                   static_cast<unsigned>(MiniDumpWithThreadInfo) |
+                                   static_cast<unsigned>(MiniDumpWithUnloadedModules));
     MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), f, type,
                       job->ep != nullptr ? &mei : nullptr, nullptr, nullptr);
     CloseHandle(f);
@@ -199,10 +203,12 @@ void logCrashLine(const char* message) {
 
 void onAbortSignal(int signum) {
     char message[64];
-    std::snprintf(message, sizeof(message), "abort() on thread %lu",
-                  static_cast<unsigned long>(GetCurrentThreadId()));
-    logCrashLine(message);
-    satellite::crash::breadcrumb("crash", message);
+    const int written = std::snprintf(message, sizeof(message), "abort() on thread %lu",
+                                      static_cast<unsigned long>(GetCurrentThreadId()));
+    // The thread id always fits; a line that could not be formatted still says what happened.
+    const char* line = satellite::io::formatted(written, message) ? message : "abort()";
+    logCrashLine(line);
+    satellite::crash::breadcrumb("crash", line);
     flushFileLog(kLogFlushTimeoutMs);
 
     CONTEXT ctx{};
@@ -225,18 +231,28 @@ void onAbortSignal(int signum) {
 
 void onTerminate() {
     char reason[satellite::LOG_MESSAGE_CAPACITY] = "no active exception";
+    bool reasonWhole = true;
     if (std::exception_ptr active = std::current_exception()) {
         try {
             std::rethrow_exception(active);
         } catch (const std::exception& e) {
-            std::snprintf(reason, sizeof(reason), "%s: %s", typeid(e).name(), e.what());
-        } catch (...) { std::snprintf(reason, sizeof(reason), "%s", "non-standard exception"); }
+            const int written =
+                std::snprintf(reason, sizeof(reason), "%s: %s", typeid(e).name(), e.what());
+            reasonWhole = satellite::io::formatted(written, reason);
+        } catch (...) {
+            const int written =
+                std::snprintf(reason, sizeof(reason), "%s", "non-standard exception");
+            reasonWhole = satellite::io::formatted(written, reason);
+        }
     }
+    // A reason cut at the buffer's end is kept, and the line says it was cut.
     char message[satellite::LOG_MESSAGE_CAPACITY + 64];
-    std::snprintf(message, sizeof(message), "std::terminate on thread %lu: %s",
-                  static_cast<unsigned long>(GetCurrentThreadId()), reason);
-    logCrashLine(message);
-    satellite::crash::breadcrumb("crash", message);
+    const int written = std::snprintf(
+        message, sizeof(message), "std::terminate on thread %lu: %s%s",
+        static_cast<unsigned long>(GetCurrentThreadId()), reason, reasonWhole ? "" : " (cut)");
+    const char* line = satellite::io::formatted(written, message) ? message : "std::terminate";
+    logCrashLine(line);
+    satellite::crash::breadcrumb("crash", line);
     std::abort();
 }
 
@@ -274,7 +290,7 @@ void installCrashHandler() {
     // Only its "Satellite has stopped working" dialog is suppressed.
     SetErrorMode(SEM_FAILCRITICALERRORS);
     if (HMODULE k32 = GetModuleHandleW(L"kernel32.dll")) {
-        typedef HRESULT(WINAPI * WSF)(DWORD);
+        using WSF = HRESULT(WINAPI*)(DWORD);
         if (WSF werSetFlags = procAddress<WSF>(k32, "WerSetFlags")) {
             werSetFlags(WER_FAULT_REPORTING_NO_UI);
         }
@@ -330,43 +346,43 @@ void crashForTest(CrashTestKind kind) {
 void registerForRestart() {
     // /restart lets a recovery relaunch (Update reboot, Restart Manager, etc.)
     // be distinguished from a user double-click. GetProcAddress: Vista+.
-    typedef HRESULT(WINAPI * RAR)(PCWSTR, DWORD);
+    using RAR = HRESULT(WINAPI*)(PCWSTR, DWORD);
     HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
-    if (!k32) return;
+    if (k32 == nullptr) return;
     RAR rar = procAddress<RAR>(k32, "RegisterApplicationRestart");
-    if (!rar) return;
+    if (rar == nullptr) return;
     rar(L"/restart", RESTART_NO_CRASH | RESTART_NO_HANG);
 }
 
 void hardenDllSearchPath() {
     // SetDefaultDllDirectories(SYSTEM32 | APPLICATION_DIR). Win8+, so GetProcAddress.
-    typedef BOOL(WINAPI * SDDD)(DWORD);
+    using SDDD = BOOL(WINAPI*)(DWORD);
     HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
-    if (!k32) return;
+    if (k32 == nullptr) return;
     SDDD sddd = procAddress<SDDD>(k32, "SetDefaultDllDirectories");
-    if (sddd) {
+    if (sddd != nullptr) {
         // 0x00000800 = LOAD_LIBRARY_SEARCH_SYSTEM32
         // 0x00000200 = LOAD_LIBRARY_SEARCH_APPLICATION_DIR
-        sddd(0x00000800 | 0x00000200);
+        sddd(0x00000800U | 0x00000200U);
     }
 }
 
 void applyRuntimeMitigations() {
     // GetProcAddress because the policy enums grew across Win10 servicing
     // branches and older SDK headers may lack the constants.
-    typedef BOOL(WINAPI * SPMP)(int, PVOID, SIZE_T);
+    using SPMP = BOOL(WINAPI*)(int, PVOID, SIZE_T);
     HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
-    if (!k32) return;
+    if (k32 == nullptr) return;
     SPMP set = procAddress<SPMP>(k32, "SetProcessMitigationPolicy");
-    if (!set) return;
+    if (set == nullptr) return;
 
     // ProcessImageLoadPolicy (4): refuse remote/low-IL image loads (stops the
     // "drop DLL in UNC share + LoadLibrary" attack); prefer System32.
     struct ImageLoad {
         DWORD flags;
     } il{};
-    il.flags =
-        0x1 /*NoRemoteImages*/ | 0x2 /*NoLowMandatoryLabelImages*/ | 0x4 /*PreferSystem32Images*/;
+    il.flags = 0x1U /*NoRemoteImages*/ | 0x2U /*NoLowMandatoryLabelImages*/ |
+               0x4U /*PreferSystem32Images*/;
     set(4, &il, sizeof(il));
 
     // ProcessExtensionPointDisablePolicy (5): block legacy AppInit_DLLs/IME
@@ -414,8 +430,9 @@ void reconcileAutoStart() {
 
     HKEY key = nullptr;
     if (RegCreateKeyExA(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_QUERY_VALUE | KEY_SET_VALUE,
-                        nullptr, &key, nullptr) != ERROR_SUCCESS)
+                        nullptr, &key, nullptr) != ERROR_SUCCESS) {
         return;
+    }
 
     const std::string existing = readRunEntry(key);
     const std::string existingPath = stripQuotes(existing);

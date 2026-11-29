@@ -11,17 +11,17 @@ namespace uiaccess {
 
 inline bool tokenHasUiAccess() {
     HANDLE token = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) == 0) return false;
     DWORD uiAccess = 0;
     DWORD size = 0;
     const BOOL ok = GetTokenInformation(token, TokenUIAccess, &uiAccess, sizeof(uiAccess), &size);
     CloseHandle(token);
-    return ok && uiAccess != 0;
+    return (ok != 0) && uiAccess != 0;
 }
 
 inline DWORD tokenIntegrityRid() {
     HANDLE token = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return 0;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) == 0) return 0;
     struct {
         TOKEN_MANDATORY_LABEL label;
         BYTE sid[SECURITY_MAX_SID_SIZE];
@@ -30,7 +30,7 @@ inline DWORD tokenIntegrityRid() {
     const BOOL ok = GetTokenInformation(token, TokenIntegrityLevel, &info, sizeof(info), &size);
     CloseHandle(token);
     const PSID sid = info.label.Label.Sid;
-    if (!ok || sid == nullptr || !IsValidSid(sid)) return 0;
+    if ((ok == 0) || sid == nullptr || (IsValidSid(sid) == 0)) return 0;
     const DWORD count = *GetSidSubAuthorityCount(sid);
     if (count == 0) return 0;
     return *GetSidSubAuthority(sid, count - 1);

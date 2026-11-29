@@ -36,7 +36,7 @@ std::wstring exePathWide() {
     wchar_t buf[MAX_PATH];
     DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
     if (n == 0 || n == MAX_PATH) return {};
-    return std::wstring(buf, n);
+    return {buf, n};
 }
 
 // Caller must Release(). nullptr on failure.
@@ -56,7 +56,7 @@ IShellLinkW* makeShellLink(const std::wstring& target, const std::wstring& args,
     // Jump-list user tasks without System.Title don't render. AUMID stamp groups
     // even out-of-context launches (Win+R).
     IPropertyStore* props = nullptr;
-    if (SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&props))) && props) {
+    if (SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&props))) && (props != nullptr)) {
         PROPVARIANT pv{};
         if (SUCCEEDED(InitPropVariantFromString(title.c_str(), &pv))) {
             props->SetValue(PKEY_Title, pv);
@@ -113,8 +113,9 @@ static std::wstring dashboardUrl() {
 // Resolved at runtime so it tracks the actual %LOCALAPPDATA% (roaming profiles).
 static bool logsFolder(std::wstring& out) {
     PWSTR localAppData = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localAppData)))
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localAppData))) {
         return false;
+    }
     out = std::wstring(localAppData) + L"\\TinkerNorth\\Satellite\\logs";
     CoTaskMemFree(localAppData);
     return true;
@@ -155,7 +156,7 @@ bool refreshJumpList() {
         dst->Release();
         return false;
     }
-    if (removed) removed->Release();
+    if (removed != nullptr) removed->Release();
 
     IObjectCollection* coll = nullptr;
     hr = CoCreateInstance(CLSID_EnumerableObjectCollection, nullptr, CLSCTX_INPROC_SERVER,
@@ -167,7 +168,7 @@ bool refreshJumpList() {
     addUserTasks(coll);
 
     IObjectArray* arr = nullptr;
-    if (SUCCEEDED(coll->QueryInterface(IID_PPV_ARGS(&arr))) && arr) {
+    if (SUCCEEDED(coll->QueryInterface(IID_PPV_ARGS(&arr))) && (arr != nullptr)) {
         hr = dst->AddUserTasks(arr);
         arr->Release();
     }

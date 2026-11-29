@@ -3,10 +3,13 @@
 
 #include "driver_pins.h"
 #include "pointer_inject.h"
+#include "core/bits.h"
 
 #include <algorithm>
 #include <cstring>
 #include <vector>
+
+namespace bits = satellite::bits;
 
 namespace {
 
@@ -14,7 +17,7 @@ namespace hm = satellite::hidmaestro;
 
 // IoSlot::hostDisabled's bit for a pad whose every input presentation is
 // disabled, above the WATCH_PRESENTS_* bits.
-constexpr uint32_t HOST_INPUT_HELD = 1u << 8;
+constexpr uint32_t HOST_INPUT_HELD = 1U << 8U;
 
 inline bool isValidSerial(uint32_t serial) {
     return serial >= 1 && serial <= MAX_BACKEND_CONTROLLERS;
@@ -75,33 +78,42 @@ bool HidMaestroAdapter::ensureBusOpen() {
 }
 
 void HidMaestroAdapter::closeBus() {
-    std::vector<uint32_t> serials;
-    {
+    // Closing the bus (which the destructor does) allocates nothing. Stopping a
+    // worker drops busMtx_ to join it, so each pass stops the first serial
+    // still running a worker until none is.
+    for (;;) {
         std::lock_guard<TrackedMutex> lk(busMtx_);
-        serials.reserve(outputWorkers_.size() + speakerWorkers_.size() + hapticWorkers_.size());
-        for (auto& [serial, _] : outputWorkers_) serials.push_back(serial);
-        for (auto& [serial, _] : speakerWorkers_) serials.push_back(serial);
-        for (auto& [serial, _] : hapticWorkers_) serials.push_back(serial);
-    }
-    for (uint32_t serial : serials) {
-        std::lock_guard<TrackedMutex> lk(busMtx_);
+        uint32_t serial = 0;
+        if (!outputWorkers_.empty()) {
+            serial = outputWorkers_.begin()->first;
+        } else if (!speakerWorkers_.empty()) {
+            serial = speakerWorkers_.begin()->first;
+        } else if (!hapticWorkers_.empty()) {
+            serial = hapticWorkers_.begin()->first;
+        } else {
+            break;
+        }
         stopOutputWorker(serial);
         stopAudioWorker(serial, AudioLane::Speaker);
         stopAudioWorker(serial, AudioLane::Haptic);
     }
 
-    std::vector<std::pair<uint32_t, hm::Teardown>> provisioned;
+    // At most one teardown per slot, so a fixed table holds them.
+    std::array<std::pair<uint32_t, hm::Teardown>, MAX_BACKEND_CONTROLLERS> provisioned{};
+    size_t provisionedCount = 0;
     {
         std::lock_guard<TrackedMutex> lk(busMtx_);
         for (uint32_t s = 1; s <= MAX_BACKEND_CONTROLLERS; s++) {
             IoSlot& slot = io_[s];
             if (slot.plugged.load(std::memory_order_acquire)) {
-                provisioned.emplace_back(s, teardownFor(slot));
+                provisioned[provisionedCount++] = {s, teardownFor(slot)};
             }
             releaseSlotLocked(slot);
         }
     }
-    for (const auto& [s, why] : provisioned) provisioner_.deprovision(s, why);
+    for (size_t i = 0; i < provisionedCount; ++i) {
+        provisioner_.deprovision(provisioned[i].first, provisioned[i].second);
+    }
     // The helper stays resident: closeBus fires every time the session goes
     // idle, and respawning the elevated helper would mean a fresh UAC prompt
     // on every reconnect. It exits with satellite (parent watch) or in the
@@ -119,18 +131,18 @@ bool HidMaestroAdapter::supportsIdentity(GamepadIdentity identity) const {
 void HidMaestroAdapter::releaseSlotLocked(IoSlot& slot) {
     slot.plugged.store(false, std::memory_order_release);
     slot.audioPersona.store(false, std::memory_order_release);
-    if (slot.inputView) UnmapViewOfFile(slot.inputView);
-    if (slot.outputView) UnmapViewOfFile(const_cast<uint8_t*>(slot.outputView));
-    if (slot.speakerView) UnmapViewOfFile(const_cast<uint8_t*>(slot.speakerView));
-    if (slot.hapticView) UnmapViewOfFile(const_cast<uint8_t*>(slot.hapticView));
-    if (slot.micView) UnmapViewOfFile(slot.micView);
-    if (slot.versionView) UnmapViewOfFile(const_cast<uint8_t*>(slot.versionView));
-    if (slot.watchView) UnmapViewOfFile(const_cast<uint8_t*>(slot.watchView));
+    if (slot.inputView != nullptr) UnmapViewOfFile(slot.inputView);
+    if (slot.outputView != nullptr) UnmapViewOfFile(const_cast<uint8_t*>(slot.outputView));
+    if (slot.speakerView != nullptr) UnmapViewOfFile(const_cast<uint8_t*>(slot.speakerView));
+    if (slot.hapticView != nullptr) UnmapViewOfFile(const_cast<uint8_t*>(slot.hapticView));
+    if (slot.micView != nullptr) UnmapViewOfFile(slot.micView);
+    if (slot.versionView != nullptr) UnmapViewOfFile(const_cast<uint8_t*>(slot.versionView));
+    if (slot.watchView != nullptr) UnmapViewOfFile(const_cast<uint8_t*>(slot.watchView));
     for (HANDLE h : {slot.inputSection, slot.inputEvent, slot.companionEvent, slot.outputSection,
                      slot.outputEvent, slot.speakerSection, slot.speakerEvent, slot.hapticSection,
                      slot.hapticEvent, slot.micSection, slot.micEvent, slot.versionSection,
                      slot.watchSection}) {
-        if (h) CloseHandle(h);
+        if (h != nullptr) CloseHandle(h);
     }
     slot.inputView = nullptr;
     slot.outputView = nullptr;
@@ -199,7 +211,7 @@ bool HidMaestroAdapter::adoptProvisionedLocked(IoSlot& slot, const hm::Provision
     slot.outputEvent = toHandle(r.outputEvent);
     slot.inputView = static_cast<uint8_t*>(MapViewOfFile(
         slot.inputSection, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, hm::INPUT_SECTION_SIZE));
-    if (slot.outputSection) {
+    if (slot.outputSection != nullptr) {
         slot.outputView = static_cast<const uint8_t*>(
             MapViewOfFile(slot.outputSection, FILE_MAP_READ, 0, 0, hm::OUTPUT_SECTION_SIZE));
     }
@@ -217,7 +229,7 @@ bool HidMaestroAdapter::adoptProvisionedLocked(IoSlot& slot, const hm::Provision
 // the policy refuses the zero tag a short section reads.
 void HidMaestroAdapter::attachVersionLocked(IoSlot& slot, const hm::ProvisionResult& r) {
     slot.versionSection = toHandle(r.versionSection);
-    if (slot.versionSection) {
+    if (slot.versionSection != nullptr) {
         slot.versionView = static_cast<const uint8_t*>(
             MapViewOfFile(slot.versionSection, FILE_MAP_READ, 0, 0, hm::VERSION_SECTION_SIZE));
     }
@@ -233,7 +245,7 @@ void HidMaestroAdapter::attachVersionLocked(IoSlot& slot, const hm::ProvisionRes
 void HidMaestroAdapter::attachWatchLocked(IoSlot& slot, const hm::ProvisionResult& r) {
     slot.channel = r.channel;
     slot.watchSection = toHandle(r.watchSection);
-    if (slot.watchSection) {
+    if (slot.watchSection != nullptr) {
         slot.watchView = static_cast<const uint8_t*>(
             MapViewOfFile(slot.watchSection, FILE_MAP_READ, 0, 0, hm::WATCH_BLOCK_SIZE));
     }
@@ -397,15 +409,15 @@ void HidMaestroAdapter::attachAudioLocked(IoSlot& slot, const hm::ProvisionResul
     slot.speakerRateHz = r.speakerRateHz;
     slot.micRateHz = r.micRateHz;
 
-    if (slot.speakerSection) {
+    if (slot.speakerSection != nullptr) {
         slot.speakerView = static_cast<const uint8_t*>(
             MapViewOfFile(slot.speakerSection, FILE_MAP_READ, 0, 0, hm::AUDIO_SECTION_SIZE));
     }
-    if (slot.hapticSection) {
+    if (slot.hapticSection != nullptr) {
         slot.hapticView = static_cast<const uint8_t*>(
             MapViewOfFile(slot.hapticSection, FILE_MAP_READ, 0, 0, hm::AUDIO_SECTION_SIZE));
     }
-    if (slot.micSection) {
+    if (slot.micSection != nullptr) {
         slot.micView = static_cast<uint8_t*>(MapViewOfFile(
             slot.micSection, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, hm::AUDIO_SECTION_SIZE));
     }
@@ -543,8 +555,9 @@ static const GamepadReport& mergedPad(const GamepadIdentity identity, const Ds4I
 }
 
 uint16_t HidMaestroAdapter::packFrame(IoSlot& slot) {
-    if (slot.companion)
+    if (slot.companion) {
         hm::packGip(mergedPad(slot.identity, slot.ds4, slot.ds5, slot.switchInput), slot.gip);
+    }
     switch (slot.identity) {
     case GamepadIdentity::Xbox:
         hm::packX360Report(slot.ds4.pad, slot.payload);
@@ -553,7 +566,7 @@ uint16_t HidMaestroAdapter::packFrame(IoSlot& slot) {
         // The DS4 timestamp ticks at 16/3 us; the frame counter is six bits.
         const int64_t us = microsSinceLastFrame(slot.lastSonySubmit);
         slot.ds4.timestamp = static_cast<uint16_t>(slot.ds4.timestamp + (us * 3) / 16);
-        slot.ds4.frameCounter = static_cast<uint8_t>((slot.ds4.frameCounter + 1) & 0x3F);
+        slot.ds4.frameCounter = bits::lowByte((bits::u32(slot.ds4.frameCounter) + 1U) & 0x3FU);
         hm::packDs4Payload(slot.ds4, slot.payload);
         return hm::DS4_PAYLOAD_BYTES;
     }
@@ -577,10 +590,11 @@ bool HidMaestroAdapter::packAndWrite(IoSlot& slot) {
     if (slot.inputView == nullptr || !open) return false;
     const uint16_t len = packFrame(slot);
     if (!hm::writeInputFrame(slot.inputView, slot.payload, len,
-                             slot.companion ? slot.gip : nullptr))
+                             slot.companion ? slot.gip : nullptr)) {
         return false;
-    if (slot.inputEvent) SetEvent(slot.inputEvent);
-    if (slot.companion && slot.companionEvent) SetEvent(slot.companionEvent);
+    }
+    if (slot.inputEvent != nullptr) SetEvent(slot.inputEvent);
+    if (slot.companion && (slot.companionEvent != nullptr)) SetEvent(slot.companionEvent);
     return true;
 }
 
@@ -798,12 +812,16 @@ bool HidMaestroAdapter::submitTouchpad(uint32_t serial, const TouchpadReport& re
     // Bump tracking id on up->down so a consumer reads a new contact, not a
     // teleporting drag.
     if (report.finger0.active && !slot.fingerDown0) {
-        slot.ds4.touchTrackingId0 = static_cast<uint8_t>((slot.ds4.touchTrackingId0 + 1) & 0x7F);
-        slot.ds5.touchTrackingId0 = static_cast<uint8_t>((slot.ds5.touchTrackingId0 + 1) & 0x7F);
+        slot.ds4.touchTrackingId0 =
+            bits::lowByte((bits::u32(slot.ds4.touchTrackingId0) + 1U) & 0x7FU);
+        slot.ds5.touchTrackingId0 =
+            bits::lowByte((bits::u32(slot.ds5.touchTrackingId0) + 1U) & 0x7FU);
     }
     if (report.finger1.active && !slot.fingerDown1) {
-        slot.ds4.touchTrackingId1 = static_cast<uint8_t>((slot.ds4.touchTrackingId1 + 1) & 0x7F);
-        slot.ds5.touchTrackingId1 = static_cast<uint8_t>((slot.ds5.touchTrackingId1 + 1) & 0x7F);
+        slot.ds4.touchTrackingId1 =
+            bits::lowByte((bits::u32(slot.ds4.touchTrackingId1) + 1U) & 0x7FU);
+        slot.ds5.touchTrackingId1 =
+            bits::lowByte((bits::u32(slot.ds5.touchTrackingId1) + 1U) & 0x7FU);
     }
     slot.fingerDown0 = report.finger0.active;
     slot.fingerDown1 = report.finger1.active;
@@ -835,19 +853,19 @@ void HidMaestroAdapter::setRumbleCallback(RumbleCallback cb) {
     rumbleCb_ = std::move(cb);
 }
 
-void HidMaestroAdapter::setLightbarCallback(LightbarCallback cb) {
+void HidMaestroAdapter::setLightbarCallback(const LightbarCallback& cb) {
     std::lock_guard<TrackedMutex> lk(busMtx_);
-    lightbarCb_ = std::move(cb);
+    lightbarCb_ = cb;
 }
 
-void HidMaestroAdapter::setTriggerEffectsCallback(TriggerEffectsCallback cb) {
+void HidMaestroAdapter::setTriggerEffectsCallback(const TriggerEffectsCallback& cb) {
     std::lock_guard<TrackedMutex> lk(busMtx_);
-    triggerEffectsCb_ = std::move(cb);
+    triggerEffectsCb_ = cb;
 }
 
-void HidMaestroAdapter::setPlayerLedsCallback(PlayerLedsCallback cb) {
+void HidMaestroAdapter::setPlayerLedsCallback(const PlayerLedsCallback& cb) {
     std::lock_guard<TrackedMutex> lk(busMtx_);
-    playerLedsCb_ = std::move(cb);
+    playerLedsCb_ = cb;
 }
 
 void HidMaestroAdapter::setCompositePlugHooks(CompositePlugHook before, CompositePlugHook after) {
@@ -856,19 +874,19 @@ void HidMaestroAdapter::setCompositePlugHooks(CompositePlugHook before, Composit
     compositePlugAfter_ = std::move(after);
 }
 
-void HidMaestroAdapter::setSpeakerAudioCallback(SpeakerAudioCallback cb) {
+void HidMaestroAdapter::setSpeakerAudioCallback(const SpeakerAudioCallback& cb) {
     std::lock_guard<TrackedMutex> lk(busMtx_);
-    speakerAudioCb_ = std::move(cb);
+    speakerAudioCb_ = cb;
 }
 
-void HidMaestroAdapter::setHapticAudioCallback(HapticAudioCallback cb) {
+void HidMaestroAdapter::setHapticAudioCallback(const HapticAudioCallback& cb) {
     std::lock_guard<TrackedMutex> lk(busMtx_);
-    hapticAudioCb_ = std::move(cb);
+    hapticAudioCb_ = cb;
 }
 
-void HidMaestroAdapter::setMicLedCallback(MicLedCallback cb) {
+void HidMaestroAdapter::setMicLedCallback(const MicLedCallback& cb) {
     std::lock_guard<TrackedMutex> lk(busMtx_);
-    micLedCb_ = std::move(cb);
+    micLedCb_ = cb;
 }
 
 bool HidMaestroAdapter::hasAudioPersona(uint32_t serial) const {
@@ -927,7 +945,7 @@ bool HidMaestroAdapter::submitMicAudioPcm(uint32_t serial, const int16_t* mono48
         slot.micSeq++;
         offset += chunk;
     }
-    if (slot.micEvent) SetEvent(slot.micEvent);
+    if (slot.micEvent != nullptr) SetEvent(slot.micEvent);
     return true;
 }
 
@@ -951,13 +969,13 @@ void HidMaestroAdapter::stopOutputWorker(uint32_t serial) {
     if (it == outputWorkers_.end()) return;
     OutputWorker w = std::move(it->second);
     outputWorkers_.erase(it);
-    if (w.cancel) SetEvent(w.cancel);
+    if (w.cancel != nullptr) SetEvent(w.cancel);
     // Drop + reacquire busMtx_ around the join so the worker's own lock
     // acquisition (for the callback copy) doesn't deadlock.
     busMtx_.unlock();
     blockingRegion("thread.join");
     if (w.th.joinable()) w.th.join();
-    if (w.cancel) CloseHandle(w.cancel);
+    if (w.cancel != nullptr) CloseHandle(w.cancel);
     busMtx_.lock();
 }
 
@@ -997,9 +1015,9 @@ void HidMaestroAdapter::deliverDecodedOutput(uint32_t serial, const hm::DecodedO
 
 void HidMaestroAdapter::outputLoop(uint32_t serial, HANDLE cancel, uint32_t lastSeq) {
     ScopedThreadRole role(ThreadRole::BackendWorker);
-    const uint8_t* view;
-    HANDLE doorbell;
-    GamepadIdentity identity;
+    const uint8_t* view = nullptr;
+    HANDLE doorbell = nullptr;
+    GamepadIdentity identity = GamepadIdentity::Xbox;
     {
         std::lock_guard<TrackedMutex> lk(busMtx_);
         IoSlot& slot = io_[serial];
@@ -1012,8 +1030,8 @@ void HidMaestroAdapter::outputLoop(uint32_t serial, HANDLE cancel, uint32_t last
     // The driver signals the doorbell once per published packet; the timeout
     // is a safety net (and the whole cadence for pre-doorbell drivers).
     HANDLE waits[2] = {cancel, doorbell};
-    const DWORD waitCount = doorbell ? 2 : 1;
-    const DWORD timeoutMs = doorbell ? 500 : 8;
+    const DWORD waitCount = (doorbell != nullptr) ? 2 : 1;
+    const DWORD timeoutMs = (doorbell != nullptr) ? 500 : 8;
 
     TriggerEffectsReport triggerEffects{};
     while (true) {
@@ -1051,13 +1069,13 @@ void HidMaestroAdapter::stopAudioWorker(uint32_t serial, AudioLane lane) {
     if (it == workers.end()) return;
     OutputWorker w = std::move(it->second);
     workers.erase(it);
-    if (w.cancel) SetEvent(w.cancel);
+    if (w.cancel != nullptr) SetEvent(w.cancel);
     // Drop + reacquire busMtx_ around the join for the same reason the output
     // worker does: the worker takes the lock to snapshot the callback.
     busMtx_.unlock();
     blockingRegion("thread.join");
     if (w.th.joinable()) w.th.join();
-    if (w.cancel) CloseHandle(w.cancel);
+    if (w.cancel != nullptr) CloseHandle(w.cancel);
     busMtx_.lock();
 }
 
@@ -1071,9 +1089,9 @@ void HidMaestroAdapter::audioLoop(uint32_t serial, AudioLane lane, HANDLE cancel
                                   uint32_t lastSeq) {
     ScopedThreadRole role(ThreadRole::AudioWorker);
     const bool speaker = lane == AudioLane::Speaker;
-    const uint8_t* view;
-    HANDLE doorbell;
-    int rateHz;
+    const uint8_t* view = nullptr;
+    HANDLE doorbell = nullptr;
+    int rateHz = 0;
     {
         std::lock_guard<TrackedMutex> lk(busMtx_);
         IoSlot& slot = io_[serial];
@@ -1092,7 +1110,7 @@ void HidMaestroAdapter::audioLoop(uint32_t serial, AudioLane lane, HANDLE cancel
     // The helper signals once per published batch; the timeout is the same
     // safety net the output worker uses for a doorbell that never rings.
     HANDLE waits[2] = {cancel, doorbell};
-    const DWORD waitCount = doorbell ? 2 : 1;
+    const DWORD waitCount = (doorbell != nullptr) ? 2 : 1;
     const DWORD timeoutMs = 500;
 
     hm::AudioPacket pkt;

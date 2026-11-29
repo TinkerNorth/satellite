@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "core/gamepad_backend.h"
+#include "core/checked_io.h"
 #include "driver_pins.h"
 #include "hidmaestro_helper_client.h"
 #include "vigem.h"
@@ -26,19 +27,20 @@ static std::string installedVigemBusVersion() {
     const DWORD size = GetFileVersionInfoSizeA(path.c_str(), &handle);
     if (size == 0) return "";
     std::vector<unsigned char> buf(size);
-    if (!GetFileVersionInfoA(path.c_str(), 0, size, buf.data())) return "";
+    if (GetFileVersionInfoA(path.c_str(), 0, size, buf.data()) == 0) return "";
     VS_FIXEDFILEINFO* ffi = nullptr;
     UINT ffiLen = 0;
-    if (!VerQueryValueA(buf.data(), "\\", reinterpret_cast<LPVOID*>(&ffi), &ffiLen) ||
+    if ((VerQueryValueA(buf.data(), "\\", reinterpret_cast<LPVOID*>(&ffi), &ffiLen) == 0) ||
         ffi == nullptr || ffiLen < sizeof(VS_FIXEDFILEINFO)) {
         return "";
     }
     char v[48];
-    std::snprintf(v, sizeof(v), "%u.%u.%u.%u", static_cast<unsigned>(HIWORD(ffi->dwFileVersionMS)),
-                  static_cast<unsigned>(LOWORD(ffi->dwFileVersionMS)),
-                  static_cast<unsigned>(HIWORD(ffi->dwFileVersionLS)),
-                  static_cast<unsigned>(LOWORD(ffi->dwFileVersionLS)));
-    return v;
+    const int written = std::snprintf(v, sizeof(v), "%u.%u.%u.%u",
+                                      static_cast<unsigned>(HIWORD(ffi->dwFileVersionMS)),
+                                      static_cast<unsigned>(LOWORD(ffi->dwFileVersionMS)),
+                                      static_cast<unsigned>(HIWORD(ffi->dwFileVersionLS)),
+                                      static_cast<unsigned>(LOWORD(ffi->dwFileVersionLS)));
+    return satellite::io::formatted(written, v) ? std::string(v) : std::string();
 }
 
 static bool vigemBusRestartPending() {
@@ -48,7 +50,7 @@ static bool vigemBusRestartPending() {
     bool pending = false;
     SP_DEVINFO_DATA dev{};
     dev.cbSize = sizeof(dev);
-    for (DWORD i = 0; SetupDiEnumDeviceInfo(devInfo, i, &dev); ++i) {
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(devInfo, i, &dev) != 0; ++i) {
         ULONG status = 0, problem = 0;
         if (CM_Get_DevNode_Status(&status, &problem, dev.DevInst, 0) != CR_SUCCESS) continue;
         if ((status & DN_NEED_RESTART) != 0 || problem == CM_PROB_NEED_RESTART) {
@@ -134,12 +136,12 @@ std::vector<satellite::BackendRuntimeStatus> enumerateBackends() {
     std::vector<satellite::BackendRuntimeStatus> out;
     BackendStatus vigem = probeViGEm();
     out.push_back({BACKEND_ID_VIGEM, vigem.available,
-                   vigem.errorCode ? std::string(vigem.errorCode) : std::string(),
+                   (vigem.errorCode != nullptr) ? std::string(vigem.errorCode) : std::string(),
                    installedVigemBusVersion(), SATELLITE_VIGEMBUS_BUNDLED_DRIVER_VERSION,
                    vigemBusRestartPending()});
     BackendStatus hm = probeHidMaestro();
     out.push_back({BACKEND_ID_HIDMAESTRO, hm.available,
-                   hm.errorCode ? std::string(hm.errorCode) : std::string(),
+                   (hm.errorCode != nullptr) ? std::string(hm.errorCode) : std::string(),
                    satellite::hidmaestro::installedDriverVersion(),
                    SATELLITE_HIDMAESTRO_BUNDLED_DRIVER_VERSION, false});
     return out;

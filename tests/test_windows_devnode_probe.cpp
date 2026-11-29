@@ -109,7 +109,7 @@ bool tokenElevated(HANDLE token) {
 
 bool processElevated() {
     HANDLE token = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) == 0) return false;
     const bool elevated = tokenElevated(token);
     CloseHandle(token);
     return elevated;
@@ -179,8 +179,7 @@ class Recorder {
 
     std::vector<Event> since(size_t mark) const {
         std::lock_guard<std::mutex> lk(mtx_);
-        return std::vector<Event>(events_.begin() + static_cast<std::ptrdiff_t>(mark),
-                                  events_.end());
+        return {events_.begin() + static_cast<std::ptrdiff_t>(mark), events_.end()};
     }
 
   private:
@@ -393,7 +392,7 @@ std::string joined(const std::vector<std::string>& actions) {
     return out;
 }
 
-enum RegistrationId { ALL_DEVICES = 0, PARENT = 1, CHILD = 2, CHILD_AGAIN = 3 };
+enum RegistrationId : uint8_t { ALL_DEVICES = 0, PARENT = 1, CHILD = 2, CHILD_AGAIN = 3 };
 
 struct Probe {
     Api api;
@@ -655,8 +654,8 @@ void probeChildWalk(const Probe& p) {
 bool lowerToMediumIntegrity(HANDLE token) {
     SID_IDENTIFIER_AUTHORITY authority = SECURITY_MANDATORY_LABEL_AUTHORITY;
     PSID medium = nullptr;
-    if (!AllocateAndInitializeSid(&authority, 1, SECURITY_MANDATORY_MEDIUM_RID, 0, 0, 0, 0, 0, 0, 0,
-                                  &medium)) {
+    if (AllocateAndInitializeSid(&authority, 1, SECURITY_MANDATORY_MEDIUM_RID, 0, 0, 0, 0, 0, 0, 0,
+                                 &medium) == 0) {
         return false;
     }
     TOKEN_MANDATORY_LABEL label{};
@@ -672,17 +671,17 @@ bool lowerToMediumIntegrity(HANDLE token) {
 // non-elevated satellite.exe runs with, to impersonate on a thread of its own.
 HANDLE unelevatedToken() {
     HANDLE process = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(),
-                          TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT |
-                              TOKEN_ASSIGN_PRIMARY,
-                          &process)) {
+    if (OpenProcessToken(GetCurrentProcess(),
+                         TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT |
+                             TOKEN_ASSIGN_PRIMARY,
+                         &process) == 0) {
         return nullptr;
     }
     HANDLE restricted = nullptr;
     const BOOL made = CreateRestrictedToken(process, LUA_TOKEN_FLAG, 0, nullptr, 0, nullptr, 0,
                                             nullptr, &restricted);
     CloseHandle(process);
-    if (!made) return nullptr;
+    if (made == 0) return nullptr;
     HANDLE impersonation = nullptr;
     const bool usable =
         lowerToMediumIntegrity(restricted) &&
@@ -750,8 +749,9 @@ void uninstallPhantom(const std::wstring& instanceId) {
 }
 
 void cleanUp(Probe& p) {
-    for (Registration* r : {&p.all, &p.onParent, &p.onChild, &p.onChildAgain})
+    for (Registration* r : {&p.all, &p.onParent, &p.onChild, &p.onChildAgain}) {
         unregister(p.api, *r);
+    }
     closeDevice(p.api, p.child);
     closeDevice(p.api, p.parent);
     for (const std::wstring& id : {p.child.instanceId, p.parent.instanceId}) {
@@ -813,16 +813,18 @@ int runProbe(Probe& p) {
 } // namespace
 
 int main() {
-    const Api api = resolveApi();
-    if (underWine()) return skipOrFail("Wine has no Plug and Play manager to probe");
-    if (!api.complete())
-        return skipOrFail("cfgmgr32 lacks SwDeviceCreate or CM_Register_Notification");
-    if (!processElevated()) return skipOrFail("software devices need an elevated process");
+    return satellite::test::runMain("windows_devnode_probe", []() -> int {
+        const Api api = resolveApi();
+        if (underWine()) return skipOrFail("Wine has no Plug and Play manager to probe");
+        if (!api.complete()) {
+            return skipOrFail("cfgmgr32 lacks SwDeviceCreate or CM_Register_Notification");
+        }
+        if (!processElevated()) return skipOrFail("software devices need an elevated process");
 
-    Probe probe;
-    probe.api = api;
-    const int ran = runProbe(probe);
-    cleanUp(probe);
-    std::cout << "windows_devnode_probe: " << g_pass << " passed, " << g_fail << " failed\n";
-    return ran == 0 && g_fail == 0 ? 0 : 1;
+        Probe probe;
+        probe.api = api;
+        const int ran = runProbe(probe);
+        cleanUp(probe);
+        return ran == 0 ? 0 : 1;
+    });
 }

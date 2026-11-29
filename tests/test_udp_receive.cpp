@@ -39,7 +39,7 @@ SOCKET bindLoopback(sockaddr_in& addr) {
     addr = {};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+    EXPECT(bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
     socklen_t len = sizeof(addr);
     getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len);
     return s;
@@ -52,7 +52,7 @@ struct Loopback {
     SOCKET tx = bindLoopback(txAddr);
 
     Loopback() {
-        const int rcvBuf = 1 << 20;
+        const int rcvBuf = 1048576; // 1 MiB
         setsockopt(rx, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcvBuf),
                    sizeof(rcvBuf));
     }
@@ -124,7 +124,7 @@ class JitteredSender {
     std::thread thread_;
 
     void run(const Loopback& link, std::chrono::steady_clock::duration duration) {
-        std::mt19937 rng(20261014);
+        satellite::test::SplitMix64 rng{20261014U}; // the same gaps every run
         std::uniform_int_distribution<int> gapUs(GAP_CENTER_US - GAP_SPREAD_US,
                                                  GAP_CENTER_US + GAP_SPREAD_US);
         const auto end = std::chrono::steady_clock::now() + duration;
@@ -267,8 +267,9 @@ void test_a_jittered_stream_loses_nothing() {
 bool joinWithin(std::thread& t, const std::atomic<bool>& done, SOCKET& sock,
                 std::chrono::milliseconds limit) {
     const auto end = std::chrono::steady_clock::now() + limit;
-    while (!done.load() && std::chrono::steady_clock::now() < end)
+    while (!done.load() && std::chrono::steady_clock::now() < end) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     const bool finished = done.load();
     if (!finished) {
         closesocket(sock);
@@ -358,7 +359,8 @@ void test_cancelling_ends_a_receive_the_wake_datagram_misses() {
     const auto took = std::chrono::steady_clock::now() - t0;
     EXPECT(joinWithin(r.thread, r.done, sock, std::chrono::seconds(5)));
     EXPECT_EQ(r.n, -1);
-    EXPECT(r.err == WSAEINTR || r.err == WSA_OPERATION_ABORTED);
+    const bool interrupted = r.err == WSAEINTR || r.err == WSA_OPERATION_ABORTED;
+    EXPECT(interrupted);
     EXPECT(!r.pendingAfter);
     EXPECT(took < std::chrono::seconds(1));
     EXPECT_EQ(
@@ -412,8 +414,9 @@ void test_a_receive_with_no_timeout_loses_nothing_and_stops_on_wake() {
         sent = sender.sent();
     }
     const auto drainEnd = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (received.load() < sent && std::chrono::steady_clock::now() < drainEnd)
+    while (received.load() < sent && std::chrono::steady_clock::now() < drainEnd) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     running.store(false);
     const auto t0 = std::chrono::steady_clock::now();
     wake.wake();
@@ -518,21 +521,16 @@ int runSuite() {
 } // namespace
 
 int main(int argc, char** argv) {
-    const bool legacy = argc > 1 && std::string(argv[1]) == "--legacy";
-    std::cout << "=== test_udp_receive" << (legacy ? " --legacy" : "") << " ===\n";
-    netInit();
-    timeBeginPeriod(1);
-    const int rc = legacy ? runLegacy() : runSuite();
-    timeEndPeriod(1);
-    netShutdown();
-
-    std::cout << "\n=== Test Results ===\n";
-    std::cout << "  Passed: " << g_pass << "\n";
-    std::cout << "  Failed: " << g_fail << "\n";
-    if (g_fail > 0) {
-        std::cout << "  STATUS: FAIL\n";
-        return 1;
-    }
-    std::cout << (rc == EXIT_SKIP ? "  STATUS: SKIPPED\n" : "  STATUS: ALL PASSED\n");
-    return rc;
+    return satellite::test::runMain("test_udp_receive", [argc, argv]() -> int {
+        const bool legacy = argc > 1 && std::string(argv[1]) == "--legacy";
+        std::cout << "=== test_udp_receive" << (legacy ? " --legacy" : "") << " ===\n";
+        netInit();
+        timeBeginPeriod(1);
+        const int rc = legacy ? runLegacy() : runSuite();
+        timeEndPeriod(1);
+        netShutdown();
+        // A skipped run with nothing failed exits as skipped; anything else is
+        // the shared summary's verdict.
+        return rc == EXIT_SKIP && g_fail == 0 ? EXIT_SKIP : 0;
+    });
 }

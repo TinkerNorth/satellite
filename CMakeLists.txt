@@ -96,8 +96,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         set(SENTRY_BUILD_TESTS OFF CACHE BOOL "" FORCE)
         set(SENTRY_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
         FetchContent_Declare(sentry
-            URL https://github.com/getsentry/sentry-native/releases/download/0.16.3/sentry-native.zip
-            URL_HASH SHA256=21380c182dde677794a7b6c57e8d6e03d79ec5a03eec67514ffa7522f7e161b5
+            URL https://github.com/getsentry/sentry-native/releases/download/0.17.6/sentry-native.zip
+            URL_HASH SHA256=40b4b70cbada5bfae5b73f8267831dd023ec676d9676fb0d890878f31d2b5055
             DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
         # Third-party targets keep their own warning policy, the way the
         # vendored headers do behind SYSTEM includes: warnings-as-errors is
@@ -619,6 +619,19 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         CPPHTTPLIB_OPENSSL_SUPPORT
     )
 
+    # The package this build is made for, so the updater names the right
+    # upgrade command without reading a package manager's database (lintian
+    # uses-dpkg-database-directly). scripts/build-deb.sh and build-rpm.sh set
+    # it; every other build leaves it empty.
+    set(SATELLITE_PACKAGE_FORMAT "" CACHE STRING
+        "deb or rpm: the native package this Linux build is for (empty: none)")
+    if(NOT SATELLITE_PACKAGE_FORMAT MATCHES "^(|deb|rpm)$")
+        message(FATAL_ERROR "SATELLITE_PACKAGE_FORMAT is '${SATELLITE_PACKAGE_FORMAT}'; use deb, rpm or nothing")
+    endif()
+    target_compile_definitions(satellite PRIVATE
+        SATELLITE_PACKAGE_FORMAT="${SATELLITE_PACKAGE_FORMAT}"
+    )
+
     # libsodium: resolved via pkg-config (every distro ships libsodium-dev /
     # libsodium-devel with a .pc file). Fall back to a find_library search if
     # pkg-config is absent (e.g. bespoke build with -DSODIUM_ROOT=<prefix>).
@@ -752,12 +765,19 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # files: they land inside the sandbox prefix where neither udev nor
     # systemd ever reads them, so they are dead weight that also confuses
     # packaging linters. The host rule stays the user's responsibility on
-    # those channels -- see docs/packaging.md.
+    # those channels -- see docs/PACKAGING.md.
     if(NOT SATELLITE_SANDBOXED)
         install(FILES   ${SATELLITE_PKG_DIR}/70-satellite-uinput.rules
                 DESTINATION lib/udev/rules.d)
         install(FILES   ${SATELLITE_PKG_DIR}/satellite-modules.conf
                 DESTINATION lib/modules-load.d RENAME satellite.conf)
+        # Where dh_lintian puts a package's overrides. The one tag it overrides
+        # is held to that one line by scripts/check-package.sh.
+        if(SATELLITE_PACKAGE_FORMAT STREQUAL "deb")
+            install(FILES   ${SATELLITE_PKG_DIR}/satellite.lintian-overrides
+                    DESTINATION ${CMAKE_INSTALL_DATADIR}/lintian/overrides
+                    RENAME satellite)
+        endif()
     endif()
     install(FILES   ${SATELLITE_PKG_DIR}/copyright
             DESTINATION ${CMAKE_INSTALL_DOCDIR})
@@ -792,6 +812,19 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             VERBATIM)
         add_custom_target(satellite_gz_changelog ALL DEPENDS "${_changelog_gz}")
         install(FILES "${_changelog_gz}" DESTINATION "${CMAKE_INSTALL_DOCDIR}")
+        # The manual page every packaged command carries (lintian
+        # no-manual-page), compressed the same reproducible way.
+        set(_manpage_gz "${CMAKE_CURRENT_BINARY_DIR}/packaging-gz/satellite.1.gz")
+        add_custom_command(
+            OUTPUT "${_manpage_gz}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory
+                    "${CMAKE_CURRENT_BINARY_DIR}/packaging-gz"
+            COMMAND ${SATELLITE_GZIP} -9nc "${SATELLITE_PKG_DIR}/satellite.1"
+                    > "${_manpage_gz}"
+            DEPENDS "${SATELLITE_PKG_DIR}/satellite.1"
+            VERBATIM)
+        add_custom_target(satellite_gz_manpage ALL DEPENDS "${_manpage_gz}")
+        install(FILES "${_manpage_gz}" DESTINATION "${CMAKE_INSTALL_MANDIR}/man1")
     endif()
 
     set(CPACK_GENERATOR "DEB;RPM")
@@ -819,6 +852,9 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 
     set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
         "${SATELLITE_PKG_DIR}/postinst;${SATELLITE_PKG_DIR}/postrm")
+    # The maintainer scripts get Debian's 0755 whatever mode the checkout
+    # gave them (a container's umask left them 0775, which lintian rejects).
+    set(CPACK_DEBIAN_PACKAGE_CONTROL_STRICT_PERMISSION TRUE)
 
     set(CPACK_DEBIAN_FILE_NAME              DEB-DEFAULT)
 
@@ -921,7 +957,7 @@ if(TARGET satellite)
                         "crashpad_wer.dll was found but sentry-native never registers it "
                         "with Windows Error Reporting, so a fast-fail crash (stack cookie, "
                         "CFG, CET) would never reach Sentry. The overlay port's "
-                        "fix-crashpad-wer.patch must define SENTRY_TRANSPORT_CRASHPAD_USE_WER "
+                        "fix-wer-define.patch must define SENTRY_TRANSPORT_CRASHPAD_USE_WER "
                         "for the sentry target.")
                 endif()
             endif()
@@ -1005,9 +1041,6 @@ satellite_link_opus(test_session_service)
 
 satellite_test_warnings(test_session_service)
 
-set_target_properties(test_session_service PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-)
 
 add_test(NAME session_service COMMAND test_session_service)
 
@@ -1022,9 +1055,6 @@ target_compile_definitions(test_session_hot_path PRIVATE SATELLITE_BUILD_TESTS)
 find_package(Threads REQUIRED)
 target_link_libraries(test_session_hot_path PRIVATE Threads::Threads)
 satellite_test_warnings(test_session_hot_path)
-set_target_properties(test_session_hot_path PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-)
 add_test(NAME session_hot_path COMMAND test_session_hot_path)
 
 add_executable(test_session_topology
@@ -1037,9 +1067,6 @@ target_include_directories(test_session_topology PRIVATE
 target_compile_definitions(test_session_topology PRIVATE SATELLITE_BUILD_TESTS)
 target_link_libraries(test_session_topology PRIVATE Threads::Threads)
 satellite_test_warnings(test_session_topology)
-set_target_properties(test_session_topology PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-)
 add_test(NAME session_topology COMMAND test_session_topology)
 
 # Exercises net/inner_dispatch.cpp: the per-message length guards that reject
@@ -1054,9 +1081,6 @@ target_include_directories(test_receiver PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 satellite_test_warnings(test_receiver)
-set_target_properties(test_receiver PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-)
 add_test(NAME receiver COMMAND test_receiver)
 
 # INPUT (MSG_GAMEPAD_DATA) and its protocol-4 extended-buttons tail, from the
@@ -1074,9 +1098,6 @@ target_compile_definitions(test_input_report PRIVATE
     CONTRACT_MD="${CMAKE_CURRENT_SOURCE_DIR}/docs/contract.md"
 )
 satellite_test_warnings(test_input_report)
-set_target_properties(test_input_report PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-)
 add_test(NAME input_report COMMAND test_input_report)
 
 add_executable(test_mdns_protocol
@@ -1087,9 +1108,6 @@ target_include_directories(test_mdns_protocol PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 satellite_test_warnings(test_mdns_protocol)
-set_target_properties(test_mdns_protocol PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-)
 add_test(NAME mdns_protocol COMMAND test_mdns_protocol)
 
 # Exercises net/pairing.cpp: the Path-B (dish shows PIN, operator accepts)
@@ -1104,9 +1122,6 @@ target_include_directories(test_pairing PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 satellite_test_warnings(test_pairing)
-set_target_properties(test_pairing PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-)
 add_test(NAME pairing COMMAND test_pairing)
 
 # Each pairs a pure unit (codec / parser / predicate) with its own test binary,
@@ -1118,9 +1133,6 @@ function(satellite_add_pure_test name)
     if(WIN32 AND MINGW)
         target_link_options(${name} PRIVATE -static)
     endif()
-    set_target_properties(${name} PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
     add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
@@ -1179,6 +1191,13 @@ satellite_add_pure_test(test_hex tests/test_hex.cpp)
 satellite_add_pure_test(test_sony_buttons tests/test_sony_buttons.cpp)
 satellite_add_pure_test(test_wire_stats tests/test_wire_stats.cpp)
 satellite_add_pure_test(test_unknown_token_log tests/test_unknown_token_log.cpp)
+satellite_add_pure_test(test_bits tests/test_bits.cpp)
+satellite_add_pure_test(test_byte_boundaries tests/test_byte_boundaries.cpp)
+satellite_add_pure_test(test_package_format tests/test_package_format.cpp)
+satellite_add_pure_test(test_linux_upgrade_commands tests/test_linux_upgrade_commands.cpp)
+target_compile_definitions(test_linux_upgrade_commands PRIVATE
+    PACKAGING_MD="${CMAKE_CURRENT_SOURCE_DIR}/docs/PACKAGING.md"
+)
 satellite_add_pure_test(test_pause_detector tests/test_pause_detector.cpp)
 target_include_directories(test_pause_detector PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/tools/bench
@@ -1258,6 +1277,9 @@ satellite_add_pure_test(test_hidmaestro_report tests/test_hidmaestro_report.cpp
 # HIDMaestro controller at all. check-sdk holds its constants, and the helper's
 # own reader's, to the pinned SDK's.
 satellite_add_pure_test(test_hidmaestro_version tests/test_hidmaestro_version.cpp)
+if(NOT WIN32)
+    satellite_add_pure_test(test_created_file tests/test_created_file.cpp)
+endif()
 
 # The helper's device watch block, and the policy that holds a pad Windows has
 # disabled and gives up one it has lost. The helper's own test holds its writer
@@ -1419,9 +1441,6 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     satellite_link_opus(test_lock_laws)
     find_package(Threads REQUIRED)
     target_link_libraries(test_lock_laws PRIVATE Threads::Threads)
-    set_target_properties(test_lock_laws PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
     add_test(NAME lock_laws COMMAND test_lock_laws)
 endif()
 
@@ -1480,9 +1499,6 @@ if(WIN32)
         if(MINGW)
             target_link_options(${name} PRIVATE -static)
         endif()
-        set_target_properties(${name} PROPERTIES
-            RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-        )
     endfunction()
 
     satellite_add_frame_path_bench(bench_frame_path)
@@ -1494,6 +1510,7 @@ if(WIN32)
 
     add_executable(xinput_monitor tools/bench/xinput_monitor.cpp)
     target_include_directories(xinput_monitor PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/tools/bench
     )
     target_compile_definitions(xinput_monitor PRIVATE _WIN32_WINNT=0x0A00)
@@ -1501,9 +1518,6 @@ if(WIN32)
     if(MINGW)
         target_link_options(xinput_monitor PRIVATE -static)
     endif()
-    set_target_properties(xinput_monitor PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
 endif()
 
 # macOS DS4 v2 report codec (platform/macos/ds4_report.h): descriptor pins,
@@ -1600,9 +1614,6 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
                 "-framework CoreFoundation"
             )
         endif()
-        set_target_properties(${name} PROPERTIES
-            RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-        )
         add_test(NAME ${name} COMMAND ${name})
     endfunction()
 
@@ -1718,9 +1729,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     satellite_test_warnings(test_linux_platform)
     find_package(Threads REQUIRED)
     target_link_libraries(test_linux_platform PRIVATE Threads::Threads)
-    set_target_properties(test_linux_platform PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
     add_test(NAME linux_platform COMMAND test_linux_platform)
 
     # The tray's indicator factory, built only where the tray is: it is the one
@@ -1740,9 +1748,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(test_tray_indicator PRIVATE
             ${APPINDICATOR_LIBRARIES} ${GTK3_LIBRARIES})
         satellite_test_warnings(test_tray_indicator)
-        set_target_properties(test_tray_indicator PROPERTIES
-            RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-        )
         add_test(NAME tray_indicator COMMAND test_tray_indicator)
     endif()
 
@@ -1776,9 +1781,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     )
     satellite_test_warnings(test_uinput_smoke)
     target_link_libraries(test_uinput_smoke PRIVATE Threads::Threads)
-    set_target_properties(test_uinput_smoke PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
     add_test(NAME uinput_smoke COMMAND test_uinput_smoke)
     set_tests_properties(uinput_smoke PROPERTIES SKIP_RETURN_CODE 77)
 endif()
@@ -1820,9 +1822,6 @@ if(APPLE)
     satellite_link_sodium(test_macos_platform)
     find_package(Threads REQUIRED)
     target_link_libraries(test_macos_platform PRIVATE Threads::Threads)
-    set_target_properties(test_macos_platform PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
     add_test(NAME macos_platform COMMAND test_macos_platform)
 endif()
 
@@ -1849,9 +1848,6 @@ if(APPLE)
     target_link_libraries(test_mac_hid_smoke PRIVATE
         "-framework IOKit"
         "-framework CoreFoundation"
-    )
-    set_target_properties(test_mac_hid_smoke PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     )
     add_test(NAME mac_hid_smoke COMMAND test_mac_hid_smoke)
     set_tests_properties(mac_hid_smoke PROPERTIES SKIP_RETURN_CODE 77)
@@ -1911,9 +1907,6 @@ if(WIN32)
         find_package(unofficial-sodium CONFIG REQUIRED)
         target_link_libraries(test_windows_platform PRIVATE unofficial-sodium::sodium)
     endif()
-    set_target_properties(test_windows_platform PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
     add_test(NAME windows_platform COMMAND test_windows_platform)
 endif()
 
@@ -1940,9 +1933,6 @@ if(WIN32)
     if(MINGW)
         target_link_options(test_single_instance PRIVATE -static)
     endif()
-    set_target_properties(test_single_instance PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
     add_test(NAME single_instance COMMAND test_single_instance)
 endif()
 
@@ -1976,9 +1966,6 @@ if(WIN32)
     if(MINGW)
         target_link_options(test_vigem_adapter PRIVATE -static)
     endif()
-    set_target_properties(test_vigem_adapter PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
     add_test(NAME vigem_adapter COMMAND test_vigem_adapter)
 endif()
 
@@ -2014,9 +2001,6 @@ if(WIN32)
     if(MINGW)
         target_link_options(test_hidmaestro_adapter PRIVATE -static)
     endif()
-    set_target_properties(test_hidmaestro_adapter PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
     add_test(NAME hidmaestro_adapter COMMAND test_hidmaestro_adapter)
 endif()
 
@@ -2049,9 +2033,6 @@ if(WIN32)
     if(MINGW)
         target_link_options(test_hidmaestro_helper_client PRIVATE -static)
     endif()
-    set_target_properties(test_hidmaestro_helper_client PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
     add_test(NAME hidmaestro_helper_client COMMAND test_hidmaestro_helper_client)
 endif()
 
@@ -2085,9 +2066,6 @@ if(WIN32)
     if(MINGW)
         target_link_options(test_udp_receive PRIVATE -static)
     endif()
-    set_target_properties(test_udp_receive PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
     add_test(NAME udp_receive COMMAND test_udp_receive)
     add_test(NAME udp_receive_legacy COMMAND test_udp_receive --legacy)
     set_tests_properties(udp_receive_legacy PROPERTIES SKIP_RETURN_CODE 77)
@@ -2151,9 +2129,6 @@ if(SATELLITE_FUZZ)
         target_link_options(fuzz_receiver_dispatch PRIVATE
             -fsanitize=address,undefined)
     endif()
-    set_target_properties(fuzz_receiver_dispatch PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
 
     # Corpus regression rides ctest whenever the harness is configured:
     # libFuzzer's -runs=0 executes each seed exactly once; the standalone
