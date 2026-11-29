@@ -22,7 +22,10 @@ updates:
   # vcpkg.json's builtin-baseline: the MSVC lane's libsodium, OpenSSL, opus
   # and the ports sentry-native pulls in. The overlay port under vcpkg/ports
   # is bumped by hand (see lib/VENDORED.md for the vendored code, which no
-  # ecosystem covers).
+  # ecosystem covers). Dependabot follows vcpkg's release tags: while the
+  # baseline is a master commit newer than vcpkg's last release tag, it
+  # proposes that tag, which moves the baseline back. Close that pull request;
+  # the next vcpkg release tag is the one to take.
   - package-ecosystem: "vcpkg"
     directory: "/"
     schedule:
