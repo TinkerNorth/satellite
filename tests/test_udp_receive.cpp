@@ -267,8 +267,9 @@ void test_a_jittered_stream_loses_nothing() {
 bool joinWithin(std::thread& t, const std::atomic<bool>& done, SOCKET& sock,
                 std::chrono::milliseconds limit) {
     const auto end = std::chrono::steady_clock::now() + limit;
-    while (!done.load() && std::chrono::steady_clock::now() < end)
+    while (!done.load() && std::chrono::steady_clock::now() < end) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     const bool finished = done.load();
     if (!finished) {
         closesocket(sock);
@@ -412,8 +413,9 @@ void test_a_receive_with_no_timeout_loses_nothing_and_stops_on_wake() {
         sent = sender.sent();
     }
     const auto drainEnd = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (received.load() < sent && std::chrono::steady_clock::now() < drainEnd)
+    while (received.load() < sent && std::chrono::steady_clock::now() < drainEnd) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     running.store(false);
     const auto t0 = std::chrono::steady_clock::now();
     wake.wake();

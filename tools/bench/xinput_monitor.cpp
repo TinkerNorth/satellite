@@ -139,13 +139,13 @@ std::string fixed(double value, int decimals) {
 std::string wallClockText(WallClock::time_point wall) {
     const std::time_t seconds = WallClock::to_time_t(wall);
     std::tm local{};
-    if (localtime_s(&local, &seconds) != 0) return std::string();
+    if (localtime_s(&local, &seconds) != 0) return {};
     const auto sinceEpoch =
         std::chrono::duration_cast<std::chrono::milliseconds>(wall.time_since_epoch());
     const int64_t millis = sinceEpoch.count() % MILLIS_PER_WHOLE_SECOND;
     std::array<char, 32> date{};
     if (std::strftime(date.data(), date.size(), "%Y-%m-%dT%H:%M:%S", &local) == 0) {
-        return std::string();
+        return {};
     }
     std::array<char, 48> text{};
     const int written = std::snprintf(text.data(), text.size(), "%s.%03lld", date.data(),
@@ -202,9 +202,13 @@ SweepStats pollUntil(const Timeline& timeline, GetStateFn getState, PauseDetecto
                      double limitMs) {
     SweepStats stats;
     double previousStartMs = 0.0;
-    for (double startMs = elapsedMs(timeline); startMs < limitMs; startMs = elapsedMs(timeline)) {
-        if (stats.sweeps != 0)
+    // A sweep starts until the clock passes the limit; the clock is read, not counted.
+    for (;;) {
+        const double startMs = elapsedMs(timeline);
+        if (startMs >= limitMs) break;
+        if (stats.sweeps != 0) {
             stats.longestMs = std::max(stats.longestMs, startMs - previousStartMs);
+        }
         previousStartMs = startMs;
         for (size_t slot = 0; slot < SLOT_COUNT; ++slot) {
             pollSlot(timeline, getState, detector, slot);

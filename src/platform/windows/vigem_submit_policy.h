@@ -15,6 +15,6 @@
 //     ERROR_INVALID_USER_BUFFER on 1.21, i.e. the EX shape isn't accepted.
 inline bool ds4ExSubmitLanded(bool overlappedOk, DWORD lastError) {
     if (overlappedOk) return true;
-    return !(lastError == ERROR_ACCESS_DENIED || lastError == ERROR_INVALID_PARAMETER ||
-             lastError == ERROR_INVALID_USER_BUFFER);
+    return lastError != ERROR_ACCESS_DENIED && lastError != ERROR_INVALID_PARAMETER &&
+           lastError != ERROR_INVALID_USER_BUFFER;
 }

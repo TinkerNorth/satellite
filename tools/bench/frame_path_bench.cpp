@@ -178,7 +178,7 @@ void spinUntil(TimePoint due) {
 
 void spinFor(Nanos span) { spinUntil(Clock::now() + span); }
 
-enum class Pacing { Spin, Hybrid };
+enum class Pacing : uint8_t { Spin, Hybrid };
 
 class DeadlineWait {
   public:
@@ -205,16 +205,17 @@ class DeadlineWait {
     void sleepUntil(TimePoint wake) const {
         const Nanos remaining = wake - Clock::now();
         if (remaining <= Nanos::zero()) return;
-        if (timer_ != nullptr)
+        if (timer_ != nullptr) {
             sleepOnTimer(remaining);
-        else
+        } else {
             sleepCoarsely(remaining);
+        }
     }
 
     void sleepOnTimer(Nanos span) const {
         LARGE_INTEGER relative;
         relative.QuadPart = -(span.count() / NANOS_PER_TIMER_UNIT);
-        if (SetWaitableTimer(timer_, &relative, 0, nullptr, nullptr, FALSE)) {
+        if (SetWaitableTimer(timer_, &relative, 0, nullptr, nullptr, FALSE) != 0) {
             WaitForSingleObject(timer_, INFINITE);
         }
     }
@@ -232,14 +233,14 @@ class DeadlineWait {
 
 std::string trimmed(const std::string& text) {
     const size_t first = text.find_first_not_of(' ');
-    if (first == std::string::npos) return std::string();
+    if (first == std::string::npos) return {};
     const size_t last = text.find_last_not_of(' ');
     return text.substr(first, last - first + 1);
 }
 
 std::string cpuName() {
     std::array<char, 256> name{};
-    DWORD size = static_cast<DWORD>(name.size());
+    auto size = static_cast<DWORD>(name.size());
     const LSTATUS status =
         RegGetValueA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
                      "ProcessorNameString", RRF_RT_REG_SZ, nullptr, name.data(), &size);
@@ -254,7 +255,7 @@ bool cpuAllowed(DWORD_PTR mask, int cpu) {
 int chooseReceiverCpu(int requested) {
     DWORD_PTR processMask = 0;
     DWORD_PTR systemMask = 0;
-    if (!GetProcessAffinityMask(GetCurrentProcess(), &processMask, &systemMask)) return NO_CPU;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &processMask, &systemMask) == 0) return NO_CPU;
     if (requested != NO_CPU) return cpuAllowed(processMask, requested) ? requested : NO_CPU;
     for (int cpu = FIRST_PREFERRED_CPU; cpu < MAX_CPUS; ++cpu) {
         if (cpuAllowed(processMask, cpu)) return cpu;
@@ -265,7 +266,7 @@ int chooseReceiverCpu(int requested) {
     return NO_CPU;
 }
 
-enum class BackendMode { Mock, Vigem };
+enum class BackendMode : uint8_t { Mock, Vigem };
 
 const char* backendName(BackendMode mode) { return mode == BackendMode::Vigem ? "vigem" : "mock"; }
 
@@ -319,23 +320,25 @@ bool parseIntInRange(const char* text, int lowest, int highest, int& out) {
 
 bool parseBackend(const char* text, BackendMode& out) {
     const std::string name = text;
-    if (name == "mock")
+    if (name == "mock") {
         out = BackendMode::Mock;
-    else if (name == "vigem")
+    } else if (name == "vigem") {
         out = BackendMode::Vigem;
-    else
+    } else {
         return false;
+    }
     return true;
 }
 
 bool parsePacing(const char* text, Pacing& out) {
     const std::string name = text;
-    if (name == "hybrid")
+    if (name == "hybrid") {
         out = Pacing::Hybrid;
-    else if (name == "spin")
+    } else if (name == "spin") {
         out = Pacing::Spin;
-    else
+    } else {
         return false;
+    }
     return true;
 }
 
@@ -365,14 +368,15 @@ bool applyValuedOption(Options& options, const std::string& name, const char* va
 }
 
 bool applyFlag(Options& options, const std::string& name) {
-    if (name == "--smoke")
+    if (name == "--smoke") {
         options.smoke = true;
-    else if (name == "--verbose")
+    } else if (name == "--verbose") {
         options.verbose = true;
-    else if (name == "--help" || name == "-h")
+    } else if (name == "--help" || name == "-h") {
         options.help = true;
-    else
+    } else {
         return false;
+    }
     return true;
 }
 
@@ -796,7 +800,7 @@ void publishSession(DishRun& dish, const SessionUpsertResult& result) {
     dish.credentials.store(published, std::memory_order_release);
 }
 
-enum class Kind { Gamepad, Motion, Mic, Heartbeat };
+enum class Kind : uint8_t { Gamepad, Motion, Mic, Heartbeat };
 
 struct Message {
     Kind kind;
@@ -955,7 +959,7 @@ void runMicProducer(DishRun& dish, TimePoint start) {
     }
 }
 
-enum class Verdict {
+enum class Verdict : uint8_t {
     Completed,
     Rejected,
     UnknownToken,
@@ -1734,7 +1738,8 @@ class ScenarioRun {
     void startColdWorkers(TimePoint start, TimePoint end) {
         if (scenario_.withColdReaders) {
             std::vector<std::string> deviceIds;
-            for (const auto& dish : dishes_) deviceIds.push_back(dish->spec.deviceId);
+            deviceIds.reserve(dishes_.size());
+for (const auto& dish : dishes_) deviceIds.push_back(dish->spec.deviceId);
             const double scale = plan_.scheduleScale;
             sse_ = std::make_unique<SseWorker>(service_, deviceIds,
                                                scheduleFor(start, end, SSE_PERIOD_SECS * scale));
@@ -1888,7 +1893,7 @@ void reportRun(BackendMode backend, const Scenario& scenario, int rep, int reps,
         if (row.motion != 0) line += " motion " + std::to_string(row.motion);
         if (row.mic != 0) line += " mic " + std::to_string(row.mic);
         if (row.heartbeats != 0) line += " beats " + std::to_string(row.heartbeats);
-        line += ";";
+        line += ';';
     }
     if (result.putFired) line += " put " + fixed(result.putMs, 1) + " ms";
     if (result.refreshMs > 0.0) line += " refresh " + fixed(result.refreshMs, 3) + " ms";
@@ -2294,7 +2299,7 @@ bool pacedOnTime(const LatenessByProducer& lateness) {
 
 } // namespace
 
-int main(int argc, char** argv) {
+int runBench(int argc, char** argv) {
     const ParsedOptions parsed = parseOptions(argc, argv);
     if (!parsed.error.empty()) {
         satellite::io::stderrWritten(std::fprintf(stderr, "%s\n", parsed.error.c_str()));
@@ -2357,4 +2362,17 @@ int main(int argc, char** argv) {
         return 1;
     }
     return healthy ? 0 : 1;
+}
+
+// The process boundary: an exception nothing below handled is a failed run,
+// said so on stderr, rather than std::terminate with no word of what.
+int main(int argc, char** argv) {
+    try {
+        return runBench(argc, argv);
+    } catch (const std::exception& e) {
+        satellite::io::stderrWritten(std::fprintf(stderr, "bench_frame_path: %s\n", e.what()));
+    } catch (...) {
+        satellite::io::stderrWritten(std::fprintf(stderr, "bench_frame_path: unknown exception\n"));
+    }
+    return 1;
 }

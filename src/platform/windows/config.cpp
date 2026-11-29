@@ -30,7 +30,8 @@ std::string configPath() {
         return narrowPath(dir + L"\\config.json");
     }
     PWSTR raw = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &raw)) && raw) {
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &raw)) &&
+        (raw != nullptr)) {
         std::wstring w(raw);
         CoTaskMemFree(raw);
         w += L"\\satellite";
@@ -64,7 +65,7 @@ bool atomicWriteFile(const std::string& path, const std::string& bytes) {
         size_t remaining = bytes.size() - off;
         DWORD chunk = remaining > 0x10000000u ? 0x10000000u : static_cast<DWORD>(remaining);
         DWORD wrote = 0;
-        if (!WriteFile(h, bytes.data() + off, chunk, &wrote, nullptr) || wrote == 0) {
+        if ((WriteFile(h, bytes.data() + off, chunk, &wrote, nullptr) == 0) || wrote == 0) {
             ok = false;
             break;
         }
@@ -77,8 +78,8 @@ bool atomicWriteFile(const std::string& path, const std::string& bytes) {
         DeleteFileW(wtmp.c_str());
         return false;
     }
-    if (!MoveFileExW(wtmp.c_str(), wpath.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    if (MoveFileExW(wtmp.c_str(), wpath.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
         DeleteFileW(wtmp.c_str());
         return false;
     }
@@ -109,8 +110,9 @@ static std::string stripQuotes(const std::string& s) {
 void setAutoStart(bool enable) {
     HKEY key = nullptr;
     if (RegCreateKeyExA(HKEY_CURRENT_USER, kRunSubkey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
-                        nullptr) != ERROR_SUCCESS)
+                        nullptr) != ERROR_SUCCESS) {
         return;
+    }
     if (enable) {
         std::string q = quotedExePath();
         if (!q.empty()) {
@@ -125,8 +127,9 @@ void setAutoStart(bool enable) {
 
 bool getAutoStart() {
     HKEY key = nullptr;
-    if (RegOpenKeyExA(HKEY_CURRENT_USER, kRunSubkey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
+    if (RegOpenKeyExA(HKEY_CURRENT_USER, kRunSubkey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
         return false;
+    }
 
     DWORD type = 0, size = 0;
     LONG r = RegQueryValueExA(key, kRunValueName, nullptr, &type, nullptr, &size);
@@ -165,7 +168,8 @@ std::string getCurrentDate() {
     auto t = std::chrono::system_clock::to_time_t(now);
     char buf[32];
     struct tm tm{};
-    localtime_s(&tm, &t);
-    strftime(buf, sizeof(buf), "%Y-%m-%d", &tm);
-    return buf;
+    if (localtime_s(&tm, &t) != 0) return {};
+    // strftime reports a date that does not fit as 0, leaving buf undefined.
+    const size_t n = strftime(buf, sizeof(buf), "%Y-%m-%d", &tm);
+    return {buf, n};
 }

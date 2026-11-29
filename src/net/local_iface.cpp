@@ -46,9 +46,9 @@ static bool nameLooksVirtual(const std::string& name) {
 
 #ifdef _WIN32
 static std::string wideToUtf8(const wchar_t* w) {
-    if (w == nullptr) { return std::string(); }
+    if (w == nullptr) { return {}; }
     int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
-    if (n <= 1) { return std::string(); }
+    if (n <= 1) { return {}; }
     std::string out(static_cast<size_t>(n), '\0');
     WideCharToMultiByte(CP_UTF8, 0, w, -1, &out[0], n, nullptr, nullptr);
     out.resize(static_cast<size_t>(n - 1));
@@ -65,7 +65,7 @@ static std::string toUpperAscii(const std::string& s) {
 
 static std::string guidToUpper(const GUID& g) {
     wchar_t buf[64] = {};
-    if (StringFromGUID2(g, buf, 64) <= 0) { return std::string(); }
+    if (StringFromGUID2(g, buf, 64) <= 0) { return {}; }
     return toUpperAscii(wideToUtf8(buf));
 }
 
@@ -149,7 +149,7 @@ static std::string firstIpv4Of(const IP_ADAPTER_ADDRESSES* a) {
         if (u->Address.lpSockaddr == nullptr || u->Address.lpSockaddr->sa_family != AF_INET) {
             continue;
         }
-        const sockaddr_in* sa = reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
+        const auto* sa = reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
         char buf[INET_ADDRSTRLEN] = {};
         if (inet_ntop(AF_INET, &sa->sin_addr, buf, sizeof(buf)) != nullptr) return buf;
     }
@@ -177,9 +177,8 @@ std::vector<LocalInterface> enumerateInterfaces(bool withCategory) {
     const std::vector<unsigned char> buffer = adapterAddresses();
     if (buffer.empty()) return result;
 
-    for (const IP_ADAPTER_ADDRESSES* a =
-             reinterpret_cast<const IP_ADAPTER_ADDRESSES*>(buffer.data());
-         a != nullptr; a = a->Next) {
+    for (const auto* a = reinterpret_cast<const IP_ADAPTER_ADDRESSES*>(buffer.data()); a != nullptr;
+         a = a->Next) {
         if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
         const std::string ip = firstIpv4Of(a);
         if (ip.empty()) continue;
@@ -217,7 +216,7 @@ bool allowPublicFirewall() {
     sei.lpFile = L"cmd.exe";
     sei.lpParameters = params;
     sei.nShow = SW_HIDE;
-    if (!ShellExecuteExW(&sei)) { return false; }
+    if (ShellExecuteExW(&sei) == 0) { return false; }
     if (sei.hProcess != nullptr) {
         WaitForSingleObject(sei.hProcess, 15000);
         CloseHandle(sei.hProcess);

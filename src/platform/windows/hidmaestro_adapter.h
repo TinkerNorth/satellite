@@ -252,7 +252,7 @@ class HidMaestroAdapter : public IGamepadPort {
     std::array<IoSlot, MAX_BACKEND_CONTROLLERS + 1> io_;
 
     // Which helper-produced audio ring a drain worker reads.
-    enum class AudioLane { Speaker, Haptic };
+    enum class AudioLane : uint8_t { Speaker, Haptic };
 
     // Plug/unplug-time only (not hot path), so a map is fine.
     std::unordered_map<uint32_t, OutputWorker> outputWorkers_;

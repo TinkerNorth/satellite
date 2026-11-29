@@ -17,7 +17,7 @@ namespace lifecycle {
 
 namespace {
 
-constexpr size_t kMaxLogFileBytes = 5 * 1024 * 1024;
+constexpr size_t kMaxLogFileBytes = size_t{5} * 1024 * 1024;
 constexpr int kLogRetentionDays = 7;
 constexpr int kMaxRotatedSuffix = 100;
 constexpr size_t kLogExtensionLength = 4;
@@ -48,22 +48,22 @@ void deleteOlderThan(const std::wstring& dir, const wchar_t* ext, int days) {
     const ULONGLONG cutoff = now - static_cast<ULONGLONG>(days) * kFtPerDay;
 
     do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) continue;
         const ULONGLONG t = (static_cast<ULONGLONG>(fd.ftLastWriteTime.dwHighDateTime) << 32U) |
                             fd.ftLastWriteTime.dwLowDateTime;
         if (t < cutoff) {
             const std::wstring full = dir + L"\\" + fd.cFileName;
             DeleteFileW(full.c_str());
         }
-    } while (FindNextFileW(h, &fd));
+    } while (FindNextFileW(h, &fd) != 0);
     FindClose(h);
 }
 
 std::tm localNow() {
     const std::time_t now = std::time(nullptr);
     std::tm tm{};
-    localtime_s(&tm, &now);
-    return tm;
+    // A time localtime_s cannot convert reads as the zeroed tm.
+    return localtime_s(&tm, &now) == 0 ? tm : std::tm{};
 }
 
 int dayKey(const std::tm& tm) {
@@ -124,7 +124,7 @@ class FileLogSink : public satellite::ILogSink {
                         nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) return false;
         LARGE_INTEGER size{};
-        bytes_ = GetFileSizeEx(file, &size) ? static_cast<size_t>(size.QuadPart) : 0;
+        bytes_ = (GetFileSizeEx(file, &size) != 0) ? static_cast<size_t>(size.QuadPart) : 0;
         const HANDLE previous = file_;
         g_openLog.store(file, std::memory_order_release);
         file_ = file;
@@ -141,7 +141,7 @@ class FileLogSink : public satellite::ILogSink {
             wchar_t tail[16];
             StringCchPrintfW(tail, ARRAYSIZE(tail), L".%d.log", n);
             const std::wstring rotated = stem + tail;
-            if (MoveFileExW(current.c_str(), rotated.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            if (MoveFileExW(current.c_str(), rotated.c_str(), MOVEFILE_REPLACE_EXISTING) != 0) {
                 return open(current, day_);
             }
         }

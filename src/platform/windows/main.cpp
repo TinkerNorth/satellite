@@ -142,7 +142,7 @@ HRESULT initShellIntegration() {
     }
     shell_integration::registerAppUserModelID();
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES};
-    if (!InitCommonControlsEx(&icc)) {
+    if (InitCommonControlsEx(&icc) == 0) {
         logMsg(LogLevel::WARN, "startup",
                "InitCommonControlsEx failed; dialogs may render plainly");
     }
@@ -174,7 +174,7 @@ static bool g_installDefaultsApplied = false;
 // On first run (no JSON yet) seed autostart from the registry so the
 // installer's task selection survives; the JSON is authoritative after that.
 Config loadConfigSeedingAutostart() {
-    bool firstRun;
+    bool firstRun = false;
     {
         std::ifstream probe(configPath());
         firstRun = !probe.is_open();
@@ -261,7 +261,7 @@ void joinWorkers(Workers& w) {
 
 void runMessageLoop() {
     MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0)) {
+    while (GetMessageW(&msg, nullptr, 0, 0) != 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -272,7 +272,7 @@ void runMessageLoop() {
 void stopServers(UpdateService& updateService) {
     wakeReceiver();
     adminHttpServer().stop();
-    if (g_clientServer) g_clientServer->stop();
+    if (g_clientServer != nullptr) g_clientServer->stop();
     updateService.stop();
     g_updateService = nullptr;
 }
@@ -405,7 +405,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
 
     logMsg(LogLevel::INFO, "app", "Shutting down");
     g_appRunning = false;
-    if (powerNotify) UnregisterSuspendResumeNotification(powerNotify);
+    if (powerNotify != nullptr) UnregisterSuspendResumeNotification(powerNotify);
     stopServers(updateService);
     joinWorkers(workers);
     controllerDb.stop();

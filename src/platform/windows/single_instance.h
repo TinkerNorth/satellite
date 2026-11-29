@@ -4,6 +4,8 @@
 #include <winsock2.h>
 #include <windows.h>
 
+#include <cstdint>
+
 namespace lifecycle {
 
 // What a launch taps another Satellite's tray window with. A live one answers
@@ -34,7 +36,7 @@ struct SingleInstanceNames {
 };
 
 // What a window did with a tap or a probe.
-enum class TapAnswer {
+enum class TapAnswer : uint8_t {
     Answered, // its message loop runs: a live Satellite
     NoAnswer, // not within the wait: on its way out, hung, or not looping yet
     Denied,   // UIPI kept the message out: a Satellite above this launch's integrity

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 #include "audio_endpoint_com.h"
+#include "core/checked_io.h"
 
 #include "core/types.h"
 
@@ -56,7 +57,7 @@ std::wstring toWide(const std::string& s) {
 }
 
 std::string toUtf8(const wchar_t* s, size_t len) {
-    if (!s || len == 0) return {};
+    if ((s == nullptr) || len == 0) return {};
     int n = WideCharToMultiByte(CP_UTF8, 0, s, static_cast<int>(len), nullptr, 0, nullptr, nullptr);
     if (n <= 0) return {};
     std::string out(static_cast<size_t>(n), '\0');
@@ -64,12 +65,14 @@ std::string toUtf8(const wchar_t* s, size_t len) {
     return out;
 }
 
-std::string toUtf8(const wchar_t* s) { return s ? toUtf8(s, wcslen(s)) : std::string(); }
+std::string toUtf8(const wchar_t* s) {
+    return (s != nullptr) ? toUtf8(s, wcslen(s)) : std::string();
+}
 
 std::string hrText(HRESULT hr) {
     char buf[16];
-    snprintf(buf, sizeof(buf), "0x%08lX", static_cast<unsigned long>(hr));
-    return buf;
+    const int written = std::snprintf(buf, sizeof(buf), "0x%08lX", static_cast<unsigned long>(hr));
+    return satellite::io::formatted(written, buf) ? std::string(buf) : std::string();
 }
 
 IMMDeviceEnumerator* createEnumerator() {
@@ -82,16 +85,16 @@ IMMDeviceEnumerator* createEnumerator() {
 
 bool readDefaultId(IMMDeviceEnumerator* enumerator, Role role, std::string& outId) {
     outId.clear();
-    if (!enumerator) return false;
+    if (enumerator == nullptr) return false;
     IMMDevice* device = nullptr;
     HRESULT hr = enumerator->GetDefaultAudioEndpoint(
         eRender, static_cast<ERole>(static_cast<int>(role)), &device);
-    if (FAILED(hr) || !device) return false;
+    if (FAILED(hr) || (device == nullptr)) return false;
 
     LPWSTR id = nullptr;
     hr = device->GetId(&id);
-    if (SUCCEEDED(hr) && id) outId = toUtf8(id);
-    if (id) CoTaskMemFree(id);
+    if (SUCCEEDED(hr) && (id != nullptr)) outId = toUtf8(id);
+    if (id != nullptr) CoTaskMemFree(id);
     device->Release();
     return !outId.empty();
 }
@@ -99,15 +102,15 @@ bool readDefaultId(IMMDeviceEnumerator* enumerator, Role role, std::string& outI
 bool readKsFilterPath(IMMDeviceEnumerator* enumerator, const std::string& endpointId,
                       std::string& outPath) {
     outPath.clear();
-    if (!enumerator || endpointId.empty()) return false;
+    if ((enumerator == nullptr) || endpointId.empty()) return false;
 
     IMMDevice* device = nullptr;
     HRESULT hr = enumerator->GetDevice(toWide(endpointId).c_str(), &device);
-    if (FAILED(hr) || !device) return false;
+    if (FAILED(hr) || (device == nullptr)) return false;
 
     IPropertyStore* store = nullptr;
     hr = device->OpenPropertyStore(STGM_READ, &store);
-    if (SUCCEEDED(hr) && store) {
+    if (SUCCEEDED(hr) && (store != nullptr)) {
         PROPVARIANT pv;
         PropVariantInit(&pv);
         if (SUCCEEDED(store->GetValue(kPkeyDeviceKsFilterPath, &pv)) && pv.vt == VT_LPWSTR) {
@@ -142,8 +145,8 @@ std::wstring devNodeString(DEVINST devinst, const DEVPROPKEY& key) {
     if (!devNodeProperty(devinst, key, DEVPROP_TYPE_STRING, buffer)) return {};
     const size_t chars = buffer.size() / sizeof(wchar_t);
     if (chars == 0) return {};
-    const wchar_t* raw = reinterpret_cast<const wchar_t*>(buffer.data());
-    return std::wstring(raw, wcsnlen(raw, chars));
+    const auto* raw = reinterpret_cast<const wchar_t*>(buffer.data());
+    return {raw, wcsnlen(raw, chars)};
 }
 
 std::vector<std::string> devNodeStringList(DEVINST devinst, const DEVPROPKEY& key) {
@@ -152,7 +155,7 @@ std::vector<std::string> devNodeStringList(DEVINST devinst, const DEVPROPKEY& ke
     if (!devNodeProperty(devinst, key, DEVPROP_TYPE_STRING_LIST, buffer)) return out;
 
     const size_t chars = buffer.size() / sizeof(wchar_t);
-    const wchar_t* raw = reinterpret_cast<const wchar_t*>(buffer.data());
+    const auto* raw = reinterpret_cast<const wchar_t*>(buffer.data());
     size_t i = 0;
     while (i < chars && raw[i] != L'\0') {
         const size_t len = wcsnlen(raw + i, chars - i);
@@ -199,7 +202,7 @@ IUnknown* bindValidatedPolicyConfig(const std::string& probeId, ProbeVerdict& ve
     PolicyConfigProbe probe;
     HRESULT hr = CoCreateInstance(kPolicyConfigClientClsid, nullptr, CLSCTX_INPROC_SERVER,
                                   kPolicyConfigIid, reinterpret_cast<void**>(&policy));
-    if (FAILED(hr) || !policy) {
+    if (FAILED(hr) || (policy == nullptr)) {
         verdict = evaluatePolicyConfigProbe(probe);
         return nullptr;
     }
@@ -228,7 +231,7 @@ bool setDefaultEndpoint(const std::string& targetId, Role role, const std::strin
                         ProbeVerdict& verdict, HRESULT& setHr) {
     setHr = E_FAIL;
     IUnknown* policy = bindValidatedPolicyConfig(probeId, verdict);
-    if (!policy) return false;
+    if (policy == nullptr) return false;
 
     void** vtable = *reinterpret_cast<void***>(policy);
     auto setDefault =
@@ -263,7 +266,7 @@ bool readDefaultRenderEndpointId(Role role, std::string& outId) {
     ComApartment com;
     if (!com.usable()) return false;
     IMMDeviceEnumerator* enumerator = createEnumerator();
-    if (!enumerator) return false;
+    if (enumerator == nullptr) return false;
     const bool ok = readDefaultId(enumerator, role, outId);
     enumerator->Release();
     return ok;
@@ -274,7 +277,7 @@ bool endpointKsFilterPath(const std::string& endpointId, std::string& outPath) {
     ComApartment com;
     if (!com.usable()) return false;
     IMMDeviceEnumerator* enumerator = createEnumerator();
-    if (!enumerator) return false;
+    if (enumerator == nullptr) return false;
     const bool ok = readKsFilterPath(enumerator, endpointId, outPath);
     enumerator->Release();
     return ok;
@@ -285,7 +288,7 @@ ProbeVerdict probePolicyConfig(const std::string& probeEndpointId) {
     if (!com.usable()) return ProbeVerdict::CoCreateFailed;
     ProbeVerdict verdict = ProbeVerdict::CoCreateFailed;
     IUnknown* policy = bindValidatedPolicyConfig(probeEndpointId, verdict);
-    if (policy) policy->Release();
+    if (policy != nullptr) policy->Release();
     return verdict;
 }
 
@@ -293,10 +296,10 @@ bool endpointIsOurs(const std::string& endpointId, ChainResult* detail) {
     ComApartment com;
     if (!com.usable()) return false;
     IMMDeviceEnumerator* enumerator = createEnumerator();
-    if (!enumerator) return false;
+    if (enumerator == nullptr) return false;
     const ChainResult result = classifyEndpoint(enumerator, endpointId);
     enumerator->Release();
-    if (detail) *detail = result;
+    if (detail != nullptr) *detail = result;
     return result.isOurs();
 }
 
@@ -345,7 +348,7 @@ void AudioDefaultGuard::snapshotBeforePlug() {
         return;
     }
     IMMDeviceEnumerator* enumerator = createEnumerator();
-    if (!enumerator) {
+    if (enumerator == nullptr) {
         disable("MMDeviceEnumerator unavailable");
         return;
     }
@@ -415,7 +418,7 @@ RestorePass AudioDefaultGuard::restoreIfStolen() {
         return pass;
     }
     IMMDeviceEnumerator* enumerator = createEnumerator();
-    if (!enumerator) {
+    if (enumerator == nullptr) {
         disable("MMDeviceEnumerator unavailable");
         return pass;
     }

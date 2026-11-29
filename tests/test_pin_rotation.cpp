@@ -119,7 +119,7 @@ static void testKeyExchange() {
 
 static void testGenerateToken() {
     TEST("generateToken: never the reserved zero");
-    for (int i = 0; i < 64; i++) EXPECT(generateToken() != 0u);
+    for (int i = 0; i < 64; i++) EXPECT(generateToken() != 0U);
 
     TEST("generateToken: draws fresh values");
     EXPECT(generateToken() != generateToken() || generateToken() != generateToken());

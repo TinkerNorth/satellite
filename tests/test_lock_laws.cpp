@@ -1122,7 +1122,7 @@ class FakeHelper {
         for (;;) {
             char ch = 0;
             DWORD read = 0;
-            if (!ReadFile(server_, &ch, 1, &read, nullptr) || read != 1) return false;
+            if ((ReadFile(server_, &ch, 1, &read, nullptr) == 0) || read != 1) return false;
             if (ch == '\n') return true;
             line.push_back(ch);
         }

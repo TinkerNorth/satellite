@@ -99,7 +99,7 @@ struct ConfigFileSnapshot {
 
 static bool fileExists(const std::string& p) {
     DWORD attrs = GetFileAttributesA(p.c_str());
-    return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+    return attrs != INVALID_FILE_ATTRIBUTES && ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0U);
 }
 
 // Config (de)serialization moved to nlohmann/json (core/config_json.h); the
@@ -808,7 +808,7 @@ struct TempLogDir {
         WIN32_FIND_DATAW fd{};
         HANDLE h = FindFirstFileW((path + L"\\*.log").c_str(), &fd);
         if (h == INVALID_HANDLE_VALUE) return out;
-        do { out.push_back(path + L"\\" + fd.cFileName); } while (FindNextFileW(h, &fd));
+        do { out.push_back(path + L"\\" + fd.cFileName); } while (FindNextFileW(h, &fd) != 0);
         FindClose(h);
         return out;
     }
@@ -829,7 +829,7 @@ static std::string readWholeFile(const std::wstring& path) {
     std::string out;
     char buf[4096];
     DWORD got = 0;
-    while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got > 0) out.append(buf, got);
+    while ((ReadFile(h, buf, sizeof(buf), &got, nullptr) != 0) && got > 0) out.append(buf, got);
     CloseHandle(h);
     return out;
 }

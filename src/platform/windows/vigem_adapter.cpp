@@ -56,7 +56,7 @@ void ViGEmAdapter::closeBus() {
     for (uint32_t s = 1; s <= MAX_BACKEND_CONTROLLERS; s++) {
         IoSlot& slot = io_[s];
         slot.plugged.store(false, std::memory_order_release);
-        if (slot.event) {
+        if (slot.event != nullptr) {
             CloseHandle(slot.event);
             slot.event = nullptr;
         }
@@ -84,7 +84,7 @@ bool ViGEmAdapter::pluginDevice(uint32_t serial, GamepadIdentity identity) {
     const HANDLE bus = busHandle_.load(std::memory_order_acquire);
     if (bus == INVALID_HANDLE_VALUE) return false;
 
-    const unsigned long tgt = static_cast<unsigned long>(serial);
+    const auto tgt = static_cast<unsigned long>(serial);
     blockingRegion("vigem.pnp");
     const bool ok = isDS4 ? pluginTargetDS4(bus, tgt) : pluginTarget(bus, tgt);
     if (!ok) return false;
@@ -397,13 +397,13 @@ void ViGEmAdapter::stopNotificationWorker(uint32_t serial) {
     if (it == notifWorkers_.end()) return;
     NotificationWorker w = std::move(it->second);
     notifWorkers_.erase(it);
-    if (w.cancel) SetEvent(w.cancel);
+    if (w.cancel != nullptr) SetEvent(w.cancel);
     // Drop + reacquire busMtx_ around the join so the worker's own lock
     // acquisition (for the rumble callback copy) doesn't deadlock.
     busMtx_.unlock();
     blockingRegion("thread.join");
     if (w.th.joinable()) w.th.join();
-    if (w.cancel) CloseHandle(w.cancel);
+    if (w.cancel != nullptr) CloseHandle(w.cancel);
     busMtx_.lock();
 }
 

@@ -131,18 +131,18 @@ bool HidMaestroAdapter::supportsIdentity(GamepadIdentity identity) const {
 void HidMaestroAdapter::releaseSlotLocked(IoSlot& slot) {
     slot.plugged.store(false, std::memory_order_release);
     slot.audioPersona.store(false, std::memory_order_release);
-    if (slot.inputView) UnmapViewOfFile(slot.inputView);
-    if (slot.outputView) UnmapViewOfFile(const_cast<uint8_t*>(slot.outputView));
-    if (slot.speakerView) UnmapViewOfFile(const_cast<uint8_t*>(slot.speakerView));
-    if (slot.hapticView) UnmapViewOfFile(const_cast<uint8_t*>(slot.hapticView));
-    if (slot.micView) UnmapViewOfFile(slot.micView);
-    if (slot.versionView) UnmapViewOfFile(const_cast<uint8_t*>(slot.versionView));
-    if (slot.watchView) UnmapViewOfFile(const_cast<uint8_t*>(slot.watchView));
+    if (slot.inputView != nullptr) UnmapViewOfFile(slot.inputView);
+    if (slot.outputView != nullptr) UnmapViewOfFile(const_cast<uint8_t*>(slot.outputView));
+    if (slot.speakerView != nullptr) UnmapViewOfFile(const_cast<uint8_t*>(slot.speakerView));
+    if (slot.hapticView != nullptr) UnmapViewOfFile(const_cast<uint8_t*>(slot.hapticView));
+    if (slot.micView != nullptr) UnmapViewOfFile(slot.micView);
+    if (slot.versionView != nullptr) UnmapViewOfFile(const_cast<uint8_t*>(slot.versionView));
+    if (slot.watchView != nullptr) UnmapViewOfFile(const_cast<uint8_t*>(slot.watchView));
     for (HANDLE h : {slot.inputSection, slot.inputEvent, slot.companionEvent, slot.outputSection,
                      slot.outputEvent, slot.speakerSection, slot.speakerEvent, slot.hapticSection,
                      slot.hapticEvent, slot.micSection, slot.micEvent, slot.versionSection,
                      slot.watchSection}) {
-        if (h) CloseHandle(h);
+        if (h != nullptr) CloseHandle(h);
     }
     slot.inputView = nullptr;
     slot.outputView = nullptr;
@@ -211,7 +211,7 @@ bool HidMaestroAdapter::adoptProvisionedLocked(IoSlot& slot, const hm::Provision
     slot.outputEvent = toHandle(r.outputEvent);
     slot.inputView = static_cast<uint8_t*>(MapViewOfFile(
         slot.inputSection, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, hm::INPUT_SECTION_SIZE));
-    if (slot.outputSection) {
+    if (slot.outputSection != nullptr) {
         slot.outputView = static_cast<const uint8_t*>(
             MapViewOfFile(slot.outputSection, FILE_MAP_READ, 0, 0, hm::OUTPUT_SECTION_SIZE));
     }
@@ -229,7 +229,7 @@ bool HidMaestroAdapter::adoptProvisionedLocked(IoSlot& slot, const hm::Provision
 // the policy refuses the zero tag a short section reads.
 void HidMaestroAdapter::attachVersionLocked(IoSlot& slot, const hm::ProvisionResult& r) {
     slot.versionSection = toHandle(r.versionSection);
-    if (slot.versionSection) {
+    if (slot.versionSection != nullptr) {
         slot.versionView = static_cast<const uint8_t*>(
             MapViewOfFile(slot.versionSection, FILE_MAP_READ, 0, 0, hm::VERSION_SECTION_SIZE));
     }
@@ -245,7 +245,7 @@ void HidMaestroAdapter::attachVersionLocked(IoSlot& slot, const hm::ProvisionRes
 void HidMaestroAdapter::attachWatchLocked(IoSlot& slot, const hm::ProvisionResult& r) {
     slot.channel = r.channel;
     slot.watchSection = toHandle(r.watchSection);
-    if (slot.watchSection) {
+    if (slot.watchSection != nullptr) {
         slot.watchView = static_cast<const uint8_t*>(
             MapViewOfFile(slot.watchSection, FILE_MAP_READ, 0, 0, hm::WATCH_BLOCK_SIZE));
     }
@@ -409,15 +409,15 @@ void HidMaestroAdapter::attachAudioLocked(IoSlot& slot, const hm::ProvisionResul
     slot.speakerRateHz = r.speakerRateHz;
     slot.micRateHz = r.micRateHz;
 
-    if (slot.speakerSection) {
+    if (slot.speakerSection != nullptr) {
         slot.speakerView = static_cast<const uint8_t*>(
             MapViewOfFile(slot.speakerSection, FILE_MAP_READ, 0, 0, hm::AUDIO_SECTION_SIZE));
     }
-    if (slot.hapticSection) {
+    if (slot.hapticSection != nullptr) {
         slot.hapticView = static_cast<const uint8_t*>(
             MapViewOfFile(slot.hapticSection, FILE_MAP_READ, 0, 0, hm::AUDIO_SECTION_SIZE));
     }
-    if (slot.micSection) {
+    if (slot.micSection != nullptr) {
         slot.micView = static_cast<uint8_t*>(MapViewOfFile(
             slot.micSection, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, hm::AUDIO_SECTION_SIZE));
     }
@@ -555,8 +555,9 @@ static const GamepadReport& mergedPad(const GamepadIdentity identity, const Ds4I
 }
 
 uint16_t HidMaestroAdapter::packFrame(IoSlot& slot) {
-    if (slot.companion)
+    if (slot.companion) {
         hm::packGip(mergedPad(slot.identity, slot.ds4, slot.ds5, slot.switchInput), slot.gip);
+    }
     switch (slot.identity) {
     case GamepadIdentity::Xbox:
         hm::packX360Report(slot.ds4.pad, slot.payload);
@@ -589,10 +590,11 @@ bool HidMaestroAdapter::packAndWrite(IoSlot& slot) {
     if (slot.inputView == nullptr || !open) return false;
     const uint16_t len = packFrame(slot);
     if (!hm::writeInputFrame(slot.inputView, slot.payload, len,
-                             slot.companion ? slot.gip : nullptr))
+                             slot.companion ? slot.gip : nullptr)) {
         return false;
-    if (slot.inputEvent) SetEvent(slot.inputEvent);
-    if (slot.companion && slot.companionEvent) SetEvent(slot.companionEvent);
+    }
+    if (slot.inputEvent != nullptr) SetEvent(slot.inputEvent);
+    if (slot.companion && (slot.companionEvent != nullptr)) SetEvent(slot.companionEvent);
     return true;
 }
 
@@ -943,7 +945,7 @@ bool HidMaestroAdapter::submitMicAudioPcm(uint32_t serial, const int16_t* mono48
         slot.micSeq++;
         offset += chunk;
     }
-    if (slot.micEvent) SetEvent(slot.micEvent);
+    if (slot.micEvent != nullptr) SetEvent(slot.micEvent);
     return true;
 }
 
@@ -967,13 +969,13 @@ void HidMaestroAdapter::stopOutputWorker(uint32_t serial) {
     if (it == outputWorkers_.end()) return;
     OutputWorker w = std::move(it->second);
     outputWorkers_.erase(it);
-    if (w.cancel) SetEvent(w.cancel);
+    if (w.cancel != nullptr) SetEvent(w.cancel);
     // Drop + reacquire busMtx_ around the join so the worker's own lock
     // acquisition (for the callback copy) doesn't deadlock.
     busMtx_.unlock();
     blockingRegion("thread.join");
     if (w.th.joinable()) w.th.join();
-    if (w.cancel) CloseHandle(w.cancel);
+    if (w.cancel != nullptr) CloseHandle(w.cancel);
     busMtx_.lock();
 }
 
@@ -1013,9 +1015,9 @@ void HidMaestroAdapter::deliverDecodedOutput(uint32_t serial, const hm::DecodedO
 
 void HidMaestroAdapter::outputLoop(uint32_t serial, HANDLE cancel, uint32_t lastSeq) {
     ScopedThreadRole role(ThreadRole::BackendWorker);
-    const uint8_t* view;
-    HANDLE doorbell;
-    GamepadIdentity identity;
+    const uint8_t* view = nullptr;
+    HANDLE doorbell = nullptr;
+    GamepadIdentity identity = GamepadIdentity::Xbox;
     {
         std::lock_guard<TrackedMutex> lk(busMtx_);
         IoSlot& slot = io_[serial];
@@ -1028,8 +1030,8 @@ void HidMaestroAdapter::outputLoop(uint32_t serial, HANDLE cancel, uint32_t last
     // The driver signals the doorbell once per published packet; the timeout
     // is a safety net (and the whole cadence for pre-doorbell drivers).
     HANDLE waits[2] = {cancel, doorbell};
-    const DWORD waitCount = doorbell ? 2 : 1;
-    const DWORD timeoutMs = doorbell ? 500 : 8;
+    const DWORD waitCount = (doorbell != nullptr) ? 2 : 1;
+    const DWORD timeoutMs = (doorbell != nullptr) ? 500 : 8;
 
     TriggerEffectsReport triggerEffects{};
     while (true) {
@@ -1067,13 +1069,13 @@ void HidMaestroAdapter::stopAudioWorker(uint32_t serial, AudioLane lane) {
     if (it == workers.end()) return;
     OutputWorker w = std::move(it->second);
     workers.erase(it);
-    if (w.cancel) SetEvent(w.cancel);
+    if (w.cancel != nullptr) SetEvent(w.cancel);
     // Drop + reacquire busMtx_ around the join for the same reason the output
     // worker does: the worker takes the lock to snapshot the callback.
     busMtx_.unlock();
     blockingRegion("thread.join");
     if (w.th.joinable()) w.th.join();
-    if (w.cancel) CloseHandle(w.cancel);
+    if (w.cancel != nullptr) CloseHandle(w.cancel);
     busMtx_.lock();
 }
 
@@ -1087,9 +1089,9 @@ void HidMaestroAdapter::audioLoop(uint32_t serial, AudioLane lane, HANDLE cancel
                                   uint32_t lastSeq) {
     ScopedThreadRole role(ThreadRole::AudioWorker);
     const bool speaker = lane == AudioLane::Speaker;
-    const uint8_t* view;
-    HANDLE doorbell;
-    int rateHz;
+    const uint8_t* view = nullptr;
+    HANDLE doorbell = nullptr;
+    int rateHz = 0;
     {
         std::lock_guard<TrackedMutex> lk(busMtx_);
         IoSlot& slot = io_[serial];
@@ -1108,7 +1110,7 @@ void HidMaestroAdapter::audioLoop(uint32_t serial, AudioLane lane, HANDLE cancel
     // The helper signals once per published batch; the timeout is the same
     // safety net the output worker uses for a doorbell that never rings.
     HANDLE waits[2] = {cancel, doorbell};
-    const DWORD waitCount = doorbell ? 2 : 1;
+    const DWORD waitCount = (doorbell != nullptr) ? 2 : 1;
     const DWORD timeoutMs = 500;
 
     hm::AudioPacket pkt;

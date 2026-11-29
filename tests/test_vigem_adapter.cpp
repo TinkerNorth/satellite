@@ -640,10 +640,12 @@ constexpr auto GATE_BUDGET = std::chrono::milliseconds(5000);
 static void runProbesWhileGated(const std::string& during, const std::vector<Probe>& receiveThread,
                                 const std::vector<Probe>& anyThread) {
     std::vector<const Probe*> probes;
+    probes.reserve(receiveThread.size());
     for (const Probe& p : receiveThread) probes.push_back(&p);
     for (const Probe& p : anyThread) probes.push_back(&p);
     std::vector<std::promise<bool>> answered(probes.size());
     std::vector<std::future<bool>> answers;
+    answers.reserve(answered.size());
     for (std::promise<bool>& p : answered) answers.push_back(p.get_future());
 
     const auto deadline = std::chrono::steady_clock::now() + PROBE_BUDGET;

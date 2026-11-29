@@ -232,7 +232,7 @@ std::string localStamp(int64_t seconds) {
     const auto when = static_cast<std::time_t>(seconds);
     std::tm tm{};
 #if defined(_WIN32)
-    localtime_s(&tm, &when);
+    EXPECT(localtime_s(&tm, &when) == 0);
 #else
     localtime_r(&when, &tm);
 #endif

@@ -87,7 +87,7 @@ void pumpFor(DWORD ms) {
     const ULONGLONG until = GetTickCount64() + ms;
     while (GetTickCount64() < until) {
         MSG msg;
-        while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+        while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE) != 0) DispatchMessageA(&msg);
         MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_ALLINPUT);
     }
 }

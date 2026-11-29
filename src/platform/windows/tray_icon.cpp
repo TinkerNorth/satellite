@@ -45,7 +45,7 @@ std::wstring composeTooltip() {
     } else {
         StringCchPrintfW(buf, ARRAYSIZE(buf), L"Satellite -- idle  (web UI :%d)", webPort);
     }
-    return std::wstring(buf);
+    return {buf};
 }
 
 void fillIdentity(NOTIFYICONDATAW& n, HWND hwnd) {
@@ -66,7 +66,7 @@ void registerIcon(HWND hwnd) {
     g_nid.uFlags |= NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
     g_nid.uCallbackMessage = WM_TRAYICON;
 
-    HICON hIcon = static_cast<HICON>(
+    auto hIcon = static_cast<HICON>(
         LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
                    GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
     g_nid.hIcon =
@@ -75,13 +75,13 @@ void registerIcon(HWND hwnd) {
     g_lastTooltip = composeTooltip();
     StringCchCopyW(g_nid.szTip, ARRAYSIZE(g_nid.szTip), g_lastTooltip.c_str());
 
-    if (!shellNotify(NIM_ADD, &g_nid)) {
+    if (shellNotify(NIM_ADD, &g_nid) == 0) {
         NOTIFYICONDATAW del{};
         del.cbSize = sizeof(del);
         del.uFlags = NIF_GUID;
         del.guidItem = shell_integration::kTrayIconGuid;
         shellNotify(NIM_DELETE, &del);
-        if (!shellNotify(NIM_ADD, &g_nid)) {
+        if (shellNotify(NIM_ADD, &g_nid) == 0) {
             g_guidActive = false;
             g_nid.uFlags &= ~static_cast<UINT>(NIF_GUID);
             g_nid.uID = 1;
@@ -118,17 +118,17 @@ void showBalloonNow(const Balloon& balloon) {
     nid.guidItem = shell_integration::kTrayIconGuid;
     nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON | NIIF_RESPECT_QUIET_TIME;
 
-    HICON hLarge = static_cast<HICON>(
+    auto hLarge = static_cast<HICON>(
         LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
                    GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
-    if (hLarge) nid.hBalloonIcon = hLarge;
+    if (hLarge != nullptr) nid.hBalloonIcon = hLarge;
 
     StringCchCopyW(nid.szInfoTitle, ARRAYSIZE(nid.szInfoTitle), balloon.title.c_str());
     StringCchCopyW(nid.szInfo, ARRAYSIZE(nid.szInfo), balloon.body.c_str());
 
     shellNotify(NIM_MODIFY, &nid);
 
-    if (hLarge) DestroyIcon(hLarge);
+    if (hLarge != nullptr) DestroyIcon(hLarge);
 }
 
 } // namespace
@@ -162,8 +162,11 @@ void showBalloon(std::wstring title, std::wstring body) {
     const HWND owner = g_owner.load(std::memory_order_acquire);
     if (owner == nullptr) return;
     auto balloon = std::make_unique<Balloon>(Balloon{std::move(title), std::move(body)});
-    if (PostMessageW(owner, WM_BALLOON, 0, reinterpret_cast<LPARAM>(balloon.get()))) {
-        balloon.release();
+    // The message carries the balloon, and the WM_BALLOON handler owns it from
+    // there; one the queue refused is freed here.
+    const auto carried = reinterpret_cast<LPARAM>(balloon.release());
+    if (PostMessageW(owner, WM_BALLOON, 0, carried) == 0) {
+        delete reinterpret_cast<Balloon*>(carried);
     }
 }
 
@@ -186,8 +189,9 @@ bool handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT& result) {
         if (balloon) showBalloonNow(*balloon);
         return true;
     }
+    default: // every other message is the window procedure's default
+        return false;
     }
-    return false;
 }
 
 #ifdef SATELLITE_BUILD_TESTS

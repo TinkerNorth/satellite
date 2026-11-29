@@ -41,7 +41,7 @@ using namespace satellite::hidmaestro;
 namespace {
 
 uint32_t u32at(const uint8_t* p, size_t off) {
-    uint32_t v;
+    uint32_t v = 0;
     std::memcpy(&v, p + off, sizeof(v));
     return v;
 }
@@ -209,17 +209,17 @@ struct FakeProvisioner : IHidMaestroProvisioner {
     }
 
     static void destroy(Fake& f) {
-        if (f.inputView) UnmapViewOfFile(f.inputView);
-        if (f.outputView) UnmapViewOfFile(f.outputView);
-        if (f.speakerView) UnmapViewOfFile(f.speakerView);
-        if (f.micView) UnmapViewOfFile(f.micView);
-        if (f.hapticView) UnmapViewOfFile(f.hapticView);
-        if (f.versionView) UnmapViewOfFile(f.versionView);
-        if (f.watchView) UnmapViewOfFile(f.watchView);
+        if (f.inputView != nullptr) UnmapViewOfFile(f.inputView);
+        if (f.outputView != nullptr) UnmapViewOfFile(f.outputView);
+        if (f.speakerView != nullptr) UnmapViewOfFile(f.speakerView);
+        if (f.micView != nullptr) UnmapViewOfFile(f.micView);
+        if (f.hapticView != nullptr) UnmapViewOfFile(f.hapticView);
+        if (f.versionView != nullptr) UnmapViewOfFile(f.versionView);
+        if (f.watchView != nullptr) UnmapViewOfFile(f.watchView);
         for (HANDLE h : {f.inputSection, f.outputSection, f.inputEvent, f.companionEvent,
                          f.outputEvent, f.speakerSection, f.micSection, f.speakerEvent, f.micEvent,
                          f.hapticSection, f.hapticEvent, f.versionSection, f.watchSection}) {
-            if (h) CloseHandle(h);
+            if (h != nullptr) CloseHandle(h);
         }
         f = Fake{};
     }
@@ -428,9 +428,11 @@ struct FakeProvisioner : IHidMaestroProvisioner {
         out.companionEvent = !(audio && audioAvailable) && reportsCompanion(identity)
                                  ? reinterpret_cast<uint64_t>(dup(f.companionEvent))
                                  : 0;
-        out.outputSection = f.outputSection ? reinterpret_cast<uint64_t>(dup(f.outputSection)) : 0;
-        out.outputEvent = f.outputEvent ? reinterpret_cast<uint64_t>(dup(f.outputEvent)) : 0;
-        if (f.speakerSection) {
+        out.outputSection =
+            (f.outputSection != nullptr) ? reinterpret_cast<uint64_t>(dup(f.outputSection)) : 0;
+        out.outputEvent =
+            (f.outputEvent != nullptr) ? reinterpret_cast<uint64_t>(dup(f.outputEvent)) : 0;
+        if (f.speakerSection != nullptr) {
             out.speakerSection = reinterpret_cast<uint64_t>(dup(f.speakerSection));
             out.speakerEvent = reinterpret_cast<uint64_t>(dup(f.speakerEvent));
             out.micSection = reinterpret_cast<uint64_t>(dup(f.micSection));
@@ -440,7 +442,7 @@ struct FakeProvisioner : IHidMaestroProvisioner {
             out.micChannels = micChannels;
             out.micRateHz = micRateHz;
         }
-        if (f.hapticSection) {
+        if (f.hapticSection != nullptr) {
             out.hapticSection = reinterpret_cast<uint64_t>(dup(f.hapticSection));
             out.hapticEvent = reinterpret_cast<uint64_t>(dup(f.hapticEvent));
         }
@@ -448,16 +450,18 @@ struct FakeProvisioner : IHidMaestroProvisioner {
         const bool composite = audio && audioAvailable;
         HANDLE readOnlyVersion =
             openVersionSection(serial, f, versionImageFor(serial, identity, composite));
-        out.versionSection = readOnlyVersion ? reinterpret_cast<uint64_t>(dup(readOnlyVersion)) : 0;
-        if (readOnlyVersion) CloseHandle(readOnlyVersion);
+        out.versionSection =
+            (readOnlyVersion != nullptr) ? reinterpret_cast<uint64_t>(dup(readOnlyVersion)) : 0;
+        if (readOnlyVersion != nullptr) CloseHandle(readOnlyVersion);
         out.versionReported = helperReportsVersion;
         HANDLE readOnlyWatch = openWatchSection(serial, f);
         f.presents = WATCH_PRESENTS_HID |
                      (!composite && reportsCompanion(identity) ? WATCH_PRESENTS_XINPUT : 0) |
                      (composite ? WATCH_PRESENTS_AUDIO : 0);
-        out.watchSection = readOnlyWatch ? reinterpret_cast<uint64_t>(dup(readOnlyWatch)) : 0;
+        out.watchSection =
+            (readOnlyWatch != nullptr) ? reinterpret_cast<uint64_t>(dup(readOnlyWatch)) : 0;
         out.channel = channelNow;
-        if (readOnlyWatch) CloseHandle(readOnlyWatch);
+        if (readOnlyWatch != nullptr) CloseHandle(readOnlyWatch);
         out.watchReported = helperReportsWatch;
         out.identityTag = tagFor(serial);
         out.usbip = composite;
@@ -1439,7 +1443,8 @@ static void test_mic_rate_conversion() {
     for (int w = 0; w < 10; ++w) {
         std::vector<int16_t> window(AUDIO_FRAME_SAMPLES);
         for (size_t i = 0; i < window.size(); ++i) {
-            const double t = (w * AUDIO_FRAME_SAMPLES + i) / 48000.0;
+            const size_t sample = static_cast<size_t>(w) * AUDIO_FRAME_SAMPLES + i;
+            const double t = static_cast<double>(sample) / 48000.0;
             window[i] =
                 static_cast<int16_t>(std::sin(2.0 * 3.14159265358979323846 * 1000.0 * t) * 20000.0);
         }
@@ -1531,8 +1536,9 @@ static void test_speaker_ring_concurrent_producer() {
     producer.join();
 
     // Give the worker a moment to finish draining the tail.
-    for (int i = 0; i < 100 && seen.load() == 0; ++i)
+    for (int i = 0; i < 100 && seen.load() == 0; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     EXPECT_EQ(torn.load(), 0);
@@ -1598,10 +1604,12 @@ static void runProbesWhileGated(FakeProvisioner& prov, const std::string& during
                                 const std::vector<Probe>& receiveThread,
                                 const std::vector<Probe>& anyThread) {
     std::vector<const Probe*> probes;
+    probes.reserve(receiveThread.size());
     for (const Probe& p : receiveThread) probes.push_back(&p);
     for (const Probe& p : anyThread) probes.push_back(&p);
     std::vector<std::promise<bool>> answered(probes.size());
     std::vector<std::future<bool>> answers;
+    answers.reserve(answered.size());
     for (std::promise<bool>& p : answered) answers.push_back(p.get_future());
 
     const auto deadline = std::chrono::steady_clock::now() + PROBE_BUDGET;
@@ -1783,7 +1791,7 @@ static void test_idle_republish_never_tears_a_frame() {
     idler.join();
     reader.join();
 
-    const int64_t writes = static_cast<int64_t>(prov.inputSeq(1) / 2);
+    const auto writes = static_cast<int64_t>(prov.inputSeq(1) / 2);
     const int64_t idleWrites = writes - 2 - submitted;
     TEST("idle re-publish racing submitReport: every stable frame carries exactly one report");
     EXPECT_EQ(torn, int64_t{0});
@@ -1811,10 +1819,10 @@ static void test_probe_a_read_only_duplicate_refuses_a_write_view() {
     EXPECT(readView != nullptr);
     EXPECT(writeView == nullptr);
     EXPECT_EQ(writeError, static_cast<DWORD>(ERROR_ACCESS_DENIED));
-    if (readView) UnmapViewOfFile(readView);
-    if (writeView) UnmapViewOfFile(writeView);
+    if (readView != nullptr) UnmapViewOfFile(readView);
+    if (writeView != nullptr) UnmapViewOfFile(writeView);
     for (HANDLE h : {duplicated, readOnly, owner}) {
-        if (h) CloseHandle(h);
+        if (h != nullptr) CloseHandle(h);
     }
 }
 
@@ -1832,19 +1840,19 @@ static void test_probe_a_short_section_maps_its_page_and_reads_zeros_past_its_en
         CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 20, nullptr);
     auto* writer = static_cast<uint8_t*>(
         MapViewOfFile(shortSection, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 20));
-    if (writer) std::memset(writer, 0xA5, 20);
+    if (writer != nullptr) std::memset(writer, 0xA5, 20);
     const auto* view = static_cast<const uint8_t*>(
         MapViewOfFile(shortSection, FILE_MAP_READ, 0, 0, VERSION_SECTION_SIZE));
     EXPECT(shortSection != nullptr);
     EXPECT(writer != nullptr);
     EXPECT(view != nullptr);
-    if (view) {
+    if (view != nullptr) {
         EXPECT_EQ(view[19], (uint8_t)0xA5);
         EXPECT(zeroFrom(view, 20));
         UnmapViewOfFile(const_cast<uint8_t*>(view));
     }
-    if (writer) UnmapViewOfFile(writer);
-    if (shortSection) CloseHandle(shortSection);
+    if (writer != nullptr) UnmapViewOfFile(writer);
+    if (shortSection != nullptr) CloseHandle(shortSection);
 }
 
 // A plug the version section refuses: false, the controller removed, nothing
@@ -2490,10 +2498,10 @@ static void test_probe_a_reduced_access_duplicate_refuses_a_write_view() {
     EXPECT(readView != nullptr);
     EXPECT(writeView == nullptr);
     EXPECT_EQ(writeError, static_cast<DWORD>(ERROR_ACCESS_DENIED));
-    if (readView) UnmapViewOfFile(readView);
-    if (writeView) UnmapViewOfFile(writeView);
+    if (readView != nullptr) UnmapViewOfFile(readView);
+    if (writeView != nullptr) UnmapViewOfFile(writeView);
     for (HANDLE h : {readOnly, owner}) {
-        if (h) CloseHandle(h);
+        if (h != nullptr) CloseHandle(h);
     }
 }
 
