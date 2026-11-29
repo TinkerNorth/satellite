@@ -501,18 +501,22 @@ static void testRunEntryRule() {
     EXPECT(lifecycle::stripQuotes("\"") == "\"");
 }
 
+// Named outside EXPECT: MinGW builds MF_GRAYED by
+// token pasting, which clang-tidy reads as a literal in no file.
+constexpr UINT GRAYED = MF_GRAYED;
+
 static void testUpdateMenuItem() {
     using satellite::tray::updateMenuItemFor;
 
     TEST("update menu: with no updater wired, the check is greyed");
     const auto none = updateMenuItemFor(false, UpdateState::Idle, false, L"");
-    EXPECT(none.id == IDM_CHECK_UPDATES && (none.flags & MF_GRAYED) != 0);
+    EXPECT(none.id == IDM_CHECK_UPDATES && (none.flags & GRAYED) != 0);
 
     TEST("update menu: a downloaded release installs, named");
     const auto downloaded = updateMenuItemFor(true, UpdateState::Downloaded, true, L"2.2.0");
     EXPECT(downloaded.id == IDM_INSTALL_UPDATE);
     EXPECT(downloaded.label == L"Install Update 2.2.0");
-    EXPECT((downloaded.flags & MF_GRAYED) == 0);
+    EXPECT((downloaded.flags & GRAYED) == 0);
 
     TEST("update menu: an available release downloads, named");
     const auto available = updateMenuItemFor(true, UpdateState::UpdateAvailable, true, L"2.2.0");
@@ -527,13 +531,13 @@ static void testUpdateMenuItem() {
     for (const UpdateState st :
          {UpdateState::Downloading, UpdateState::Verifying, UpdateState::Checking}) {
         const auto busy = updateMenuItemFor(true, st, false, L"");
-        EXPECT(busy.id == IDM_CHECK_UPDATES && (busy.flags & MF_GRAYED) != 0);
+        EXPECT(busy.id == IDM_CHECK_UPDATES && (busy.flags & GRAYED) != 0);
     }
 
     TEST("update menu: idle offers a live check");
     const auto idle = updateMenuItemFor(true, UpdateState::Idle, false, L"");
     EXPECT(idle.id == IDM_CHECK_UPDATES);
-    EXPECT((idle.flags & MF_GRAYED) == 0);
+    EXPECT((idle.flags & GRAYED) == 0);
     EXPECT(idle.label == L"Check for Updates...");
 }
 
