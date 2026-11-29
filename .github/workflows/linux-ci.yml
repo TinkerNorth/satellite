@@ -80,7 +80,7 @@ jobs:
       - name: uinput smoke test (real kernel, as root)
         run: |
           sudo modprobe uinput
-          sudo ./test_uinput_smoke
+          sudo build/test_uinput_smoke
 
       - name: Verify binary links against AppIndicator
         run: |
@@ -160,7 +160,7 @@ jobs:
         run: cmake --build build-fuzz --target fuzz_receiver_dispatch -j "$(nproc)"
 
       - name: Corpus regression (each committed seed exactly once)
-        run: ./fuzz_receiver_dispatch -runs=0 tests/fuzz/corpus
+        run: build-fuzz/fuzz_receiver_dispatch -runs=0 tests/fuzz/corpus
 
       # Short bounded run so the lane gates on "malformed datagrams never
       # crash or read out of bounds" without meaningful CI time. New inputs
@@ -168,7 +168,7 @@ jobs:
       - name: Bounded fuzz (10 s wall clock)
         run: |
           mkdir -p /tmp/fuzz-corpus
-          ./fuzz_receiver_dispatch -max_total_time=10 -timeout=5 -rss_limit_mb=2048 \
+          build-fuzz/fuzz_receiver_dispatch -max_total_time=10 -timeout=5 -rss_limit_mb=2048 \
             /tmp/fuzz-corpus tests/fuzz/corpus
 
   reproducibility:

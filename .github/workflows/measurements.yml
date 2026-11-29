@@ -130,7 +130,7 @@ jobs:
         shell: pwsh
         run: |
           function Find-Binary([string]$Name) {
-              foreach ($dir in @('.', 'Release')) {
+              foreach ($dir in @('build-msvc/Release', 'build-msvc')) {
                   $path = Join-Path $dir "$Name.exe"
                   if (Test-Path $path) { return (Resolve-Path $path).Path }
               }

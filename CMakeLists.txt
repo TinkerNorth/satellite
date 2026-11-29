@@ -1034,9 +1034,6 @@ satellite_link_opus(test_session_service)
 
 satellite_test_warnings(test_session_service)
 
-set_target_properties(test_session_service PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-)
 
 add_test(NAME session_service COMMAND test_session_service)
 
@@ -1051,9 +1048,6 @@ target_compile_definitions(test_session_hot_path PRIVATE SATELLITE_BUILD_TESTS)
 find_package(Threads REQUIRED)
 target_link_libraries(test_session_hot_path PRIVATE Threads::Threads)
 satellite_test_warnings(test_session_hot_path)
-set_target_properties(test_session_hot_path PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-)
 add_test(NAME session_hot_path COMMAND test_session_hot_path)
 
 add_executable(test_session_topology
@@ -1066,9 +1060,6 @@ target_include_directories(test_session_topology PRIVATE
 target_compile_definitions(test_session_topology PRIVATE SATELLITE_BUILD_TESTS)
 target_link_libraries(test_session_topology PRIVATE Threads::Threads)
 satellite_test_warnings(test_session_topology)
-set_target_properties(test_session_topology PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-)
 add_test(NAME session_topology COMMAND test_session_topology)
 
 # Exercises net/inner_dispatch.cpp: the per-message length guards that reject
@@ -1083,9 +1074,6 @@ target_include_directories(test_receiver PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 satellite_test_warnings(test_receiver)
-set_target_properties(test_receiver PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-)
 add_test(NAME receiver COMMAND test_receiver)
 
 # INPUT (MSG_GAMEPAD_DATA) and its protocol-4 extended-buttons tail, from the
@@ -1103,9 +1091,6 @@ target_compile_definitions(test_input_report PRIVATE
     CONTRACT_MD="${CMAKE_CURRENT_SOURCE_DIR}/docs/contract.md"
 )
 satellite_test_warnings(test_input_report)
-set_target_properties(test_input_report PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-)
 add_test(NAME input_report COMMAND test_input_report)
 
 add_executable(test_mdns_protocol
@@ -1116,9 +1101,6 @@ target_include_directories(test_mdns_protocol PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 satellite_test_warnings(test_mdns_protocol)
-set_target_properties(test_mdns_protocol PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-)
 add_test(NAME mdns_protocol COMMAND test_mdns_protocol)
 
 # Exercises net/pairing.cpp: the Path-B (dish shows PIN, operator accepts)
@@ -1133,9 +1115,6 @@ target_include_directories(test_pairing PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 satellite_test_warnings(test_pairing)
-set_target_properties(test_pairing PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-)
 add_test(NAME pairing COMMAND test_pairing)
 
 # Each pairs a pure unit (codec / parser / predicate) with its own test binary,
@@ -1147,9 +1126,6 @@ function(satellite_add_pure_test name)
     if(WIN32 AND MINGW)
         target_link_options(${name} PRIVATE -static)
     endif()
-    set_target_properties(${name} PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
     add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
@@ -1455,9 +1431,6 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     satellite_link_opus(test_lock_laws)
     find_package(Threads REQUIRED)
     target_link_libraries(test_lock_laws PRIVATE Threads::Threads)
-    set_target_properties(test_lock_laws PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
     add_test(NAME lock_laws COMMAND test_lock_laws)
 endif()
 
@@ -1516,9 +1489,6 @@ if(WIN32)
         if(MINGW)
             target_link_options(${name} PRIVATE -static)
         endif()
-        set_target_properties(${name} PROPERTIES
-            RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-        )
     endfunction()
 
     satellite_add_frame_path_bench(bench_frame_path)
@@ -1538,9 +1508,6 @@ if(WIN32)
     if(MINGW)
         target_link_options(xinput_monitor PRIVATE -static)
     endif()
-    set_target_properties(xinput_monitor PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
 endif()
 
 # macOS DS4 v2 report codec (platform/macos/ds4_report.h): descriptor pins,
@@ -1637,9 +1604,6 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
                 "-framework CoreFoundation"
             )
         endif()
-        set_target_properties(${name} PROPERTIES
-            RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-        )
         add_test(NAME ${name} COMMAND ${name})
     endfunction()
 
@@ -1755,9 +1719,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     satellite_test_warnings(test_linux_platform)
     find_package(Threads REQUIRED)
     target_link_libraries(test_linux_platform PRIVATE Threads::Threads)
-    set_target_properties(test_linux_platform PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
     add_test(NAME linux_platform COMMAND test_linux_platform)
 
     # The tray's indicator factory, built only where the tray is: it is the one
@@ -1777,9 +1738,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(test_tray_indicator PRIVATE
             ${APPINDICATOR_LIBRARIES} ${GTK3_LIBRARIES})
         satellite_test_warnings(test_tray_indicator)
-        set_target_properties(test_tray_indicator PROPERTIES
-            RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-        )
         add_test(NAME tray_indicator COMMAND test_tray_indicator)
     endif()
 
@@ -1813,9 +1771,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     )
     satellite_test_warnings(test_uinput_smoke)
     target_link_libraries(test_uinput_smoke PRIVATE Threads::Threads)
-    set_target_properties(test_uinput_smoke PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
     add_test(NAME uinput_smoke COMMAND test_uinput_smoke)
     set_tests_properties(uinput_smoke PROPERTIES SKIP_RETURN_CODE 77)
 endif()
@@ -1857,9 +1812,6 @@ if(APPLE)
     satellite_link_sodium(test_macos_platform)
     find_package(Threads REQUIRED)
     target_link_libraries(test_macos_platform PRIVATE Threads::Threads)
-    set_target_properties(test_macos_platform PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
     add_test(NAME macos_platform COMMAND test_macos_platform)
 endif()
 
@@ -1886,9 +1838,6 @@ if(APPLE)
     target_link_libraries(test_mac_hid_smoke PRIVATE
         "-framework IOKit"
         "-framework CoreFoundation"
-    )
-    set_target_properties(test_mac_hid_smoke PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     )
     add_test(NAME mac_hid_smoke COMMAND test_mac_hid_smoke)
     set_tests_properties(mac_hid_smoke PROPERTIES SKIP_RETURN_CODE 77)
@@ -1948,9 +1897,6 @@ if(WIN32)
         find_package(unofficial-sodium CONFIG REQUIRED)
         target_link_libraries(test_windows_platform PRIVATE unofficial-sodium::sodium)
     endif()
-    set_target_properties(test_windows_platform PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
     add_test(NAME windows_platform COMMAND test_windows_platform)
 endif()
 
@@ -1977,9 +1923,6 @@ if(WIN32)
     if(MINGW)
         target_link_options(test_single_instance PRIVATE -static)
     endif()
-    set_target_properties(test_single_instance PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
     add_test(NAME single_instance COMMAND test_single_instance)
 endif()
 
@@ -2013,9 +1956,6 @@ if(WIN32)
     if(MINGW)
         target_link_options(test_vigem_adapter PRIVATE -static)
     endif()
-    set_target_properties(test_vigem_adapter PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
     add_test(NAME vigem_adapter COMMAND test_vigem_adapter)
 endif()
 
@@ -2051,9 +1991,6 @@ if(WIN32)
     if(MINGW)
         target_link_options(test_hidmaestro_adapter PRIVATE -static)
     endif()
-    set_target_properties(test_hidmaestro_adapter PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
     add_test(NAME hidmaestro_adapter COMMAND test_hidmaestro_adapter)
 endif()
 
@@ -2086,9 +2023,6 @@ if(WIN32)
     if(MINGW)
         target_link_options(test_hidmaestro_helper_client PRIVATE -static)
     endif()
-    set_target_properties(test_hidmaestro_helper_client PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
     add_test(NAME hidmaestro_helper_client COMMAND test_hidmaestro_helper_client)
 endif()
 
@@ -2122,9 +2056,6 @@ if(WIN32)
     if(MINGW)
         target_link_options(test_udp_receive PRIVATE -static)
     endif()
-    set_target_properties(test_udp_receive PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
     add_test(NAME udp_receive COMMAND test_udp_receive)
     add_test(NAME udp_receive_legacy COMMAND test_udp_receive --legacy)
     set_tests_properties(udp_receive_legacy PROPERTIES SKIP_RETURN_CODE 77)
@@ -2188,9 +2119,6 @@ if(SATELLITE_FUZZ)
         target_link_options(fuzz_receiver_dispatch PRIVATE
             -fsanitize=address,undefined)
     endif()
-    set_target_properties(fuzz_receiver_dispatch PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
 
     # Corpus regression rides ctest whenever the harness is configured:
     # libFuzzer's -runs=0 executes each seed exactly once; the standalone
