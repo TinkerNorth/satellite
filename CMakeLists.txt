@@ -1530,6 +1530,7 @@ if(WIN32)
 
     add_executable(xinput_monitor tools/bench/xinput_monitor.cpp)
     target_include_directories(xinput_monitor PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/tools/bench
     )
     target_compile_definitions(xinput_monitor PRIVATE _WIN32_WINNT=0x0A00)

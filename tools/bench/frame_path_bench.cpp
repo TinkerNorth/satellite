@@ -422,7 +422,7 @@ void printUsage(std::FILE* out) {
                "pass, and a check that every producer sent each frame at or after its deadline "
                "and its median frame across the run within 1 ms of it\n"
                "  --verbose         print the service's log lines to stderr\n",
-               out);
+               out));
 }
 
 class BenchGamepad : public IGamepadPort {
@@ -2213,7 +2213,7 @@ bool runScenarioOnce(const Options& options, const Scenario& scenario, const Run
                      int reps, ScenarioResult& out) {
     ScenarioRun run(options, scenario, plan);
     out = run.execute();
-    reportRun(plan.backend, scenario, rep, reps, out));
+    reportRun(plan.backend, scenario, rep, reps, out);
     return out.problems.empty();
 }
 
