@@ -21,6 +21,12 @@ A row changes in the same pull request as the code that changes it.
 - The macOS stub links Homebrew's libsodium, OpenSSL and opus from
   `/opt/homebrew` instead of bundling them, so it starts only on a Mac with
   those formulas installed.
+- Function-local statics that still hold state, against CONTRIBUTING's "No
+  singletons": `logWriter()` in each platform's `globals.cpp`, the token
+  generator in `SessionService`'s `makeRandomToken`, the probe cache in
+  `MacHidGamepadAdapter::runtimeAvailable`, the macOS tray's one-time
+  bundle-identifier notice and the Windows `installCrashHandler` guard. The
+  HTTP servers and the PIN deadlines have an owner since 2.4.0.
 
 ## Third-party code built with its own warning policy
 

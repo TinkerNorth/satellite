@@ -64,6 +64,17 @@ every pin is at its latest release. No protocol change.
   allocated memory, so an allocation failure there would have ended the
   process; it allocates nothing now. A pairing request whose device id is
   not UTF-8 is no longer handed to a notification that cannot carry it.
+- On Linux and macOS, `config.json`, which holds every paired device's key,
+  was written readable by every local account (0644 less the umask). It is
+  written 0600 now, and an existing file is narrowed at the next save.
+- On Linux, Quit in the tray menu stopped the admin server but not the
+  client API, so Satellite never finished exiting. Every way out (the tray,
+  SIGINT, SIGTERM) now returns to `main`, which stops both servers, and a
+  stop that arrives before a server has bound is no longer lost.
+- On Linux, a relative `XDG_CONFIG_HOME` or `XDG_CACHE_HOME` is ignored, as
+  the XDG Base Directory specification requires, and the directories
+  Satellite creates under them and under `XDG_STATE_HOME` are created 0700.
+  A directory that already exists keeps its mode.
 
 ### Changed
 
@@ -146,6 +157,15 @@ on every other lintian warning or error. Test, bench and fuzz binaries stay
 in their build directory instead of the source root.
 `scripts/filter-sarif.py` is now one of the fleet's shared files, with its
 own tests.
+
+The HTTP servers, the pairing PIN's rotation, the updater and the controller
+database are owned by each platform's `main` and handed to the routes and the
+tray, instead of being reached through process-wide pointers and
+function-local statics. The 16-bit message type is classified into an enum
+with an explicit unknown before anything switches on it, and the session
+keys cross `SessionService` as a 32-byte `std::array`. `scripts/ci-local.sh`
+runs the shared security gates in an arm64 Linux container too, and stops
+when a pinned tool cannot be installed.
 
 ## 2.3.0
 
