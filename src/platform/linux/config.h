@@ -4,6 +4,10 @@
 
 std::string configPath();
 
+// $XDG_CACHE_HOME/satellite/updates, created on demand: where a downloaded
+// release waits for its install.
+std::string updateDownloadDir();
+
 Config loadConfig();
 bool saveConfig(const Config& cfg);
 

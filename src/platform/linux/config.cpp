@@ -2,6 +2,7 @@
 #include "config.h"
 
 #include "config_posix.h"
+#include "core/xdg_base_dir.h"
 
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -10,16 +11,22 @@
 #include <climits>
 
 static std::string xdgConfigHome() {
-    const char* x = getenv("XDG_CONFIG_HOME");
-    if (x != nullptr && *x != 0) return x;
-    return homeDir() + "/.config";
+    return satellite::xdgBaseDir(getenv("XDG_CONFIG_HOME"), homeDir() + "/.config");
+}
+
+static std::string xdgCacheHome() {
+    return satellite::xdgBaseDir(getenv("XDG_CACHE_HOME"), homeDir() + "/.cache");
 }
 
 static std::string appConfigDir() {
-    std::string base = xdgConfigHome();
-    mkdir(base.c_str(), 0755);
-    std::string dir = base + "/satellite";
-    mkdir(dir.c_str(), 0755);
+    const std::string dir = xdgConfigHome() + "/satellite";
+    makeOwnerDirs(dir);
+    return dir;
+}
+
+std::string updateDownloadDir() {
+    const std::string dir = xdgCacheHome() + "/satellite/updates";
+    makeOwnerDirs(dir);
     return dir;
 }
 
@@ -30,8 +37,8 @@ std::string configPath() {
 }
 
 static std::string autostartDir() {
-    std::string dir = xdgConfigHome() + "/autostart";
-    mkdir(dir.c_str(), 0755);
+    const std::string dir = xdgConfigHome() + "/autostart";
+    makeOwnerDirs(dir);
     return dir;
 }
 

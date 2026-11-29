@@ -25,14 +25,32 @@ bool configDirOverride(std::string& dir) {
     const char* value = getenv("SATELLITE_CONFIG_DIR");
     if (value == nullptr || *value == 0) return false;
     dir = value;
-    mkdir(dir.c_str(), 0755);
+    mkdir(dir.c_str(), 0700);
     return true;
+}
+
+bool makeOwnerDirs(const std::string& dir) {
+    for (size_t slash = dir.find('/', 1); slash != std::string::npos;
+         slash = dir.find('/', slash + 1)) {
+        mkdir(dir.substr(0, slash).c_str(), 0700);
+    }
+    mkdir(dir.c_str(), 0700);
+    struct stat st{};
+    return stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 bool atomicWriteFile(const std::string& path, const std::string& bytes) {
     std::string tmp = path + ".tmp";
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    // Owner-only before the first byte, a leftover .tmp included: config.json
+    // carries every paired device's key, and the rename gives `path` this
+    // file's mode.
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return false;
+    if (::fchmod(fd, 0600) != 0) {
+        ::close(fd);
+        ::unlink(tmp.c_str());
+        return false;
+    }
 
     bool ok = true;
     size_t off = 0;

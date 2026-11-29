@@ -532,23 +532,7 @@ bool LinuxUpdaterAdapter::fetchLatestRelease(const std::string& channel,
 bool LinuxUpdaterAdapter::downloadArtifact(
     const UpdateInfo& info, const std::function<void(uint64_t, uint64_t)>& onProgress,
     const std::atomic<bool>* cancel, std::string& outLocalPath, std::string& outError) {
-    const char* xdg = std::getenv("XDG_CACHE_HOME");
-    std::string dir;
-    if ((xdg != nullptr) && (xdg[0] != '\0')) {
-        dir = std::string(xdg) + "/satellite/updates";
-    } else {
-        const char* home = std::getenv("HOME");
-        dir = std::string((home != nullptr) ? home : "/tmp") + "/.cache/satellite/updates";
-    }
-    for (size_t i = 1; i < dir.size(); i++) {
-        if (dir[i] == '/') {
-            dir[i] = '\0';
-            ::mkdir(dir.c_str(), 0700);
-            dir[i] = '/';
-        }
-    }
-    ::mkdir(dir.c_str(), 0700);
-    std::string dst = dir + "/" + info.assetName;
+    const std::string dst = updateDownloadDir() + "/" + info.assetName;
 
     if (!httpGetToFile(info.assetUrl, dst, onProgress, cancel, outError)) { return false; }
     outLocalPath = dst;
