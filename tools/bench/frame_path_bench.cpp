@@ -1002,7 +1002,7 @@ Handled handleDatagram(SessionService& service, uint8_t* buf, int n, uint32_t se
     uint8_t* plaintext = buf + HEADER_SIZE;
     const auto ctLen = static_cast<size_t>(n - HEADER_SIZE);
     unsigned long long ptLen = 0;
-    if (!decryptPacket(key, CRYPTO_DIR_CLIENT_TO_SERVER, counter, token, plaintext, ctLen,
+    if (!decryptPacket(key.data(), CRYPTO_DIR_CLIENT_TO_SERVER, counter, token, plaintext, ctLen,
                        plaintext, &ptLen)) {
         return discarded(Verdict::Undecryptable);
     }
