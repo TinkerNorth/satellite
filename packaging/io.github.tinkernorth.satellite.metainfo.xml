@@ -109,7 +109,7 @@
   -->
 
   <releases>
-    <release version="2.4.0" date="2026-11-29">
+    <release version="2.4.0" date="2026-11-30">
       <description>
         <p>Arch and Fedora users can install Satellite from its repositories again.</p>
         <ul>
