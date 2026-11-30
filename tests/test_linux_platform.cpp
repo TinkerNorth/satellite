@@ -17,11 +17,14 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
+#include "private_files_cases.h"
 #include "test_util.h"
 
 #include <spawn.h>
@@ -76,6 +79,44 @@ static bool fileExists(const std::string& p) {
     struct stat st;
     return stat(p.c_str(), &st) == 0;
 }
+static unsigned modeOf(const std::string& p) {
+    struct stat st{};
+    return stat(p.c_str(), &st) == 0 ? static_cast<unsigned>(st.st_mode & 0777U) : 0U;
+}
+
+// HOME and the three XDG variables Satellite reads, set for one test and put
+// back after it.
+class XdgEnv {
+  public:
+    explicit XdgEnv(const std::string& home) {
+        for (const char* name : NAMES) saved_.emplace_back(name, valueOf(getenv(name)));
+        setenv("HOME", home.c_str(), 1);
+        for (const char* name : NAMES) {
+            if (std::string(name) != "HOME") unsetenv(name);
+        }
+    }
+    XdgEnv(const XdgEnv&) = delete;
+    XdgEnv& operator=(const XdgEnv&) = delete;
+    ~XdgEnv() {
+        for (const auto& [name, value] : saved_) {
+            if (value.has_value()) {
+                setenv(name, value->c_str(), 1);
+            } else {
+                unsetenv(name);
+            }
+        }
+    }
+
+  private:
+    static constexpr const char* NAMES[] = {"HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
+                                            "XDG_STATE_HOME"};
+    std::vector<std::pair<const char*, std::optional<std::string>>> saved_;
+
+    static std::optional<std::string> valueOf(const char* raw) {
+        return raw != nullptr ? std::optional<std::string>(raw) : std::nullopt;
+    }
+};
+
 static std::string slurp(const std::string& p) {
     std::ifstream f(p);
     std::stringstream ss;
@@ -159,6 +200,20 @@ static void testAtomicWriteFile() {
     EXPECT(atomicWriteFile(path, ""));
     EXPECT(fileExists(path));
     EXPECT_EQ(slurp(path), std::string(""));
+
+    TEST("atomicWriteFile: the file is owner-only, even replacing a wider one");
+    EXPECT(chmod(path.c_str(), 0644) == 0);
+    EXPECT(atomicWriteFile(path, "owner only"));
+    EXPECT_EQ(modeOf(path), 0600U);
+
+    TEST("atomicWriteFile: a leftover .tmp with wider bits does not widen the file");
+    {
+        std::ofstream leftover(tmpPath);
+        leftover << "stale";
+    }
+    EXPECT(chmod(tmpPath.c_str(), 0666) == 0);
+    EXPECT(atomicWriteFile(path, "still owner only"));
+    EXPECT_EQ(modeOf(path), 0600U);
 }
 
 static void testConfigRoundTrip() {
@@ -724,6 +779,88 @@ static void testSwapScriptInstallsAfterProcessExits() {
     EXPECT(!fileExists(helper));
 }
 
+static void testXdgRelativeValuesAreIgnored() {
+    TempXdg tmp;
+    const std::string home = tmp.path + "/home";
+    EXPECT(mkdir(home.c_str(), 0700) == 0);
+    XdgEnv env(home);
+    setenv("XDG_CONFIG_HOME", "relative-config", 1);
+    setenv("XDG_CACHE_HOME", "relative-cache", 1);
+    setenv("XDG_STATE_HOME", "relative-state", 1);
+
+    TEST("XDG_CONFIG_HOME: a relative value is ignored for the config");
+    EXPECT_EQ(configPath(), home + "/.config/satellite/config.json");
+
+    TEST("XDG_CONFIG_HOME: a relative value is ignored for the autostart entry");
+    setAutoStart(true);
+    EXPECT(fileExists(home + "/.config/autostart/satellite.desktop"));
+    setAutoStart(false);
+
+    TEST("XDG_CACHE_HOME: a relative value is ignored for downloaded updates");
+    EXPECT_EQ(updateDownloadDir(), home + "/.cache/satellite/updates");
+
+    TEST("XDG_STATE_HOME: a relative value is ignored for the log");
+    EXPECT_EQ(lifecycle::logDir(), home + "/.local/state/satellite/logs");
+
+    TEST("XDG_CACHE_HOME: an absolute value is the base for downloaded updates");
+    setenv("XDG_CACHE_HOME", (tmp.path + "/cache").c_str(), 1);
+    EXPECT_EQ(updateDownloadDir(), tmp.path + "/cache/satellite/updates");
+}
+
+static void testXdgCreatedDirsAreOwnerOnly() {
+    TempXdg tmp;
+    XdgEnv env(tmp.path);
+    const std::string config = tmp.path + "/made/config";
+    setenv("XDG_CONFIG_HOME", config.c_str(), 1);
+    setenv("XDG_CACHE_HOME", (tmp.path + "/cache").c_str(), 1);
+    setenv("XDG_STATE_HOME", (tmp.path + "/state").c_str(), 1);
+
+    TEST("XDG_CONFIG_HOME: a base Satellite creates, and its parents, are 0700");
+    configPath();
+    EXPECT_EQ(modeOf(tmp.path + "/made"), 0700U);
+    EXPECT_EQ(modeOf(config), 0700U);
+    EXPECT_EQ(modeOf(config + "/satellite"), 0700U);
+
+    TEST("XDG_CONFIG_HOME: the autostart directory Satellite creates is 0700");
+    setAutoStart(true);
+    EXPECT_EQ(modeOf(config + "/autostart"), 0700U);
+    setAutoStart(false);
+
+    TEST("XDG_CACHE_HOME: the update directories Satellite creates are 0700");
+    updateDownloadDir();
+    EXPECT_EQ(modeOf(tmp.path + "/cache"), 0700U);
+    EXPECT_EQ(modeOf(tmp.path + "/cache/satellite"), 0700U);
+    EXPECT_EQ(modeOf(tmp.path + "/cache/satellite/updates"), 0700U);
+
+    TEST("XDG_STATE_HOME: the log directories Satellite creates are 0700");
+    lifecycle::logDir();
+    EXPECT_EQ(modeOf(tmp.path + "/state"), 0700U);
+    EXPECT_EQ(modeOf(tmp.path + "/state/satellite/logs"), 0700U);
+
+    TEST("saveConfig: config.json, which holds the pairing keys, is owner-only");
+    EXPECT(saveConfig(Config{}));
+    EXPECT_EQ(modeOf(configPath()), 0600U);
+}
+
+static void testXdgExistingDirKeepsItsMode() {
+    TempXdg tmp;
+    XdgEnv env(tmp.path);
+    const std::string wide = tmp.path + "/wide";
+    EXPECT(mkdir(wide.c_str(), 0700) == 0);
+    EXPECT(chmod(wide.c_str(), 0755) == 0);
+    setenv("XDG_CONFIG_HOME", wide.c_str(), 1);
+
+    TEST("XDG_CONFIG_HOME: an existing base keeps its mode");
+    configPath();
+    EXPECT_EQ(modeOf(wide), 0755U);
+    EXPECT_EQ(modeOf(wide + "/satellite"), 0700U);
+}
+
+static void testNarrowPrivateFiles() {
+    TempXdg tmp;
+    private_files_cases::run(tmp.path);
+}
+
 int main() {
     return satellite::test::runMain("test_linux_platform", [] {
         std::cout << "Running Linux platform tests...\n\n";
@@ -732,6 +869,7 @@ int main() {
         testConfigPath();
         testConfigDirOverride();
         testAtomicWriteFile();
+        testNarrowPrivateFiles();
         testConfigRoundTrip();
         testDiscoveryBroadcastConfig();
         testLoadConfigMissingFile();
@@ -742,6 +880,9 @@ int main() {
         testGetCurrentDate();
         testFileLoggerFlush();
         testLogDirDefault();
+        testXdgRelativeValuesAreIgnored();
+        testXdgCreatedDirsAreOwnerOnly();
+        testXdgExistingDirKeepsItsMode();
         testSubmitBatteryWritesProxyFile();
         testSubmitBatteryUnknownLevel();
         testSetLightbarCallbackWritesProxyFile();

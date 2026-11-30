@@ -9,6 +9,7 @@
 
 #include "globals.h"
 #include "config.h"
+#include "config_posix.h"
 #include "crypto.h"
 #include "file_log.h"
 #include "tray.h"
@@ -41,18 +42,29 @@ namespace crash = satellite::crash;
 
 #include <cstdlib>
 #include <exception>
+#include <vector>
 
 #import <AppKit/AppKit.h>
 
 // Cocoa delegate: clean shutdown on terminate.
 @interface SatelliteAppDelegate : NSObject <NSApplicationDelegate>
+// `servers` are stopped on terminate; they outlive the run loop.
+- (instancetype)initWithServers:(HttpServers*)servers;
 @end
 
-@implementation SatelliteAppDelegate
+@implementation SatelliteAppDelegate {
+    HttpServers* servers_;
+}
+
+- (instancetype)initWithServers:(HttpServers*)servers {
+    self = [super init];
+    if (self != nil) servers_ = servers;
+    return self;
+}
+
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)sender {
     g_appRunning = false;
-    adminHttpServer().stop();
-    if (g_clientServer != nullptr) g_clientServer->stop();
+    stopHttpServers(*servers_);
     const bool saved = g_configStore->flush(std::chrono::seconds(2));
     if (!saved) {
         logMsg(LogLevel::WARN, "app", "The configuration was not saved before the app quit");
@@ -89,6 +101,14 @@ static bool startCrypto() {
     return false;
 }
 
+// Said once the log file is open, so the line reaches it.
+static void logPrivateFiles(const std::vector<PrivateFileReport>& reports) {
+    for (const PrivateFileReport& report : reports) {
+        const std::string line = privateFileLogLine(report);
+        if (!line.empty()) logMsg(LogLevel::WARN, "config", line);
+    }
+}
+
 // The persisted config, with the autostart flag read from where the desktop
 // keeps it rather than from the file.
 static Config loadConfigSeedingAutostart() {
@@ -117,11 +137,15 @@ struct Workers {
     std::thread mdns;
 };
 
-static Workers startWorkers(SessionService& svc, ClientAdapter& clientAdapter) {
+static Workers startWorkers(SessionService& svc, ClientAdapter& clientAdapter, HttpServers& servers,
+                            const RouteServices& services) {
     Workers w;
     w.recv = std::thread(receiverThread, std::ref(svc), std::ref(clientAdapter));
-    w.admin = std::thread(adminHttpThread, std::ref(svc));
-    w.client = std::thread(clientApiThread, std::ref(svc));
+    const httplib::Server* const clientApi = servers.client ? &*servers.client : nullptr;
+    w.admin = std::thread(adminHttpThread, std::ref(servers.admin), services, clientApi);
+    if (servers.client) {
+        w.client = std::thread(clientApiThread, std::ref(*servers.client), services);
+    }
     w.disc = std::thread(discoveryThread);
     w.mdns = std::thread(mdnsResponderThread);
     return w;
@@ -130,18 +154,18 @@ static Workers startWorkers(SessionService& svc, ClientAdapter& clientAdapter) {
 static void joinWorkers(Workers& w) {
     w.recv.join();
     w.admin.join();
-    w.client.join();
+    if (w.client.joinable()) w.client.join();
     w.disc.join();
     w.mdns.join();
 }
 
 // The AppKit run loop on the main thread, as an accessory (no Dock icon), until
 // applicationShouldTerminate: has flipped the flags.
-static void runApp(SatelliteAppDelegate* delegate) {
+static void runApp(SatelliteAppDelegate* delegate, UpdateService& updates) {
     NSApplication* app = [NSApplication sharedApplication];
     [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
     [app setDelegate:delegate];
-    addTrayIcon();
+    addTrayIcon(updates);
     // Reverse-pairing: a dish request raises a native notification +
     // Accept/Reject alert so the operator never needs the web UI.
     setPairRequestListener(notifyPairRequestMac);
@@ -161,6 +185,9 @@ static int runSatellite() {
         logBackendAvailability();
         if (!startNetwork() || !startCrypto()) return 1;
         LogAdapter logAdapter;
+        // Before the config is read: a release before 2.4.0 left it readable by
+        // other accounts, and only a save would narrow it otherwise.
+        const std::vector<PrivateFileReport> privateFiles = narrowPrivateFiles(configDir());
         g_configStore =
             std::make_unique<ConfigStore>(loadConfigSeedingAutostart(), saveConfig, &logAdapter);
 
@@ -169,6 +196,7 @@ static int runSatellite() {
         crash::init(g_configStore->current()->crashReporting, crash::databaseDirFor(configPath()));
 
         lifecycle::startFileLogger(lifecycle::logDir());
+        logPrivateFiles(privateFiles);
 
         MacHidGamepadAdapter gamepadAdapter;
         ClientAdapter clientAdapter;
@@ -183,7 +211,6 @@ static int runSatellite() {
 
         MacOSUpdaterAdapter updaterAdapter("TinkerNorth", "satellite");
         UpdateService updateService(updaterAdapter, logAdapter, *g_configStore);
-        g_updateService = &updateService;
         g_webDir = resolveWebDir();
         updateService.start();
 
@@ -193,19 +220,22 @@ static int runSatellite() {
         satellite::ControllerDbService controllerDb(controllerDbAdapter, logAdapter,
                                                     *g_configStore);
         controllerDb.load();
-        g_controllerDbService = &controllerDb;
         controllerDb.start();
 
-        Workers workers = startWorkers(svc, clientAdapter);
-        SatelliteAppDelegate* delegate = [[SatelliteAppDelegate alloc] init];
-        runApp(delegate);
+        // The routes and the servers they are registered on, here for the
+        // whole run: the server threads are joined before any of these goes.
+        PinRotation pins;
+        const RouteServices services{svc, pins, &updateService, &controllerDb};
+        HttpServers servers;
+        openClientServer(servers);
+        Workers workers = startWorkers(svc, clientAdapter, servers, services);
+        SatelliteAppDelegate* delegate = [[SatelliteAppDelegate alloc] initWithServers:&servers];
+        runApp(delegate, updateService);
 
         // applicationShouldTerminate: has already flipped the flags.
         updateService.stop();
-        g_updateService = nullptr;
         joinWorkers(workers);
         controllerDb.stop();
-        g_controllerDbService = nullptr;
 
         svc.closeAllSessions();
         lifecycle::stopFileLogger();

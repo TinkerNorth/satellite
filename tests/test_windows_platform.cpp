@@ -508,34 +508,29 @@ constexpr UINT GRAYED = MF_GRAYED;
 static void testUpdateMenuItem() {
     using satellite::tray::updateMenuItemFor;
 
-    TEST("update menu: with no updater wired, the check is greyed");
-    const auto none = updateMenuItemFor(false, UpdateState::Idle, false, L"");
-    EXPECT(none.id == IDM_CHECK_UPDATES && (none.flags & GRAYED) != 0);
-
     TEST("update menu: a downloaded release installs, named");
-    const auto downloaded = updateMenuItemFor(true, UpdateState::Downloaded, true, L"2.2.0");
+    const auto downloaded = updateMenuItemFor(UpdateState::Downloaded, true, L"2.2.0");
     EXPECT(downloaded.id == IDM_INSTALL_UPDATE);
     EXPECT(downloaded.label == L"Install Update 2.2.0");
     EXPECT((downloaded.flags & GRAYED) == 0);
 
     TEST("update menu: an available release downloads, named");
-    const auto available = updateMenuItemFor(true, UpdateState::UpdateAvailable, true, L"2.2.0");
+    const auto available = updateMenuItemFor(UpdateState::UpdateAvailable, true, L"2.2.0");
     EXPECT(available.id == IDM_INSTALL_UPDATE);
     EXPECT(available.label == L"Download Update 2.2.0...");
 
     TEST("update menu: UpdateAvailable without an asset to offer falls back to a check");
-    EXPECT(updateMenuItemFor(true, UpdateState::UpdateAvailable, false, L"").id ==
-           IDM_CHECK_UPDATES);
+    EXPECT(updateMenuItemFor(UpdateState::UpdateAvailable, false, L"").id == IDM_CHECK_UPDATES);
 
     TEST("update menu: a download, a verify or a check in flight is greyed");
     for (const UpdateState st :
          {UpdateState::Downloading, UpdateState::Verifying, UpdateState::Checking}) {
-        const auto busy = updateMenuItemFor(true, st, false, L"");
+        const auto busy = updateMenuItemFor(st, false, L"");
         EXPECT(busy.id == IDM_CHECK_UPDATES && (busy.flags & GRAYED) != 0);
     }
 
     TEST("update menu: idle offers a live check");
-    const auto idle = updateMenuItemFor(true, UpdateState::Idle, false, L"");
+    const auto idle = updateMenuItemFor(UpdateState::Idle, false, L"");
     EXPECT(idle.id == IDM_CHECK_UPDATES);
     EXPECT((idle.flags & GRAYED) == 0);
     EXPECT(idle.label == L"Check for Updates...");

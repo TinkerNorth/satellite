@@ -4,6 +4,7 @@
 // dependency and can be unit tested with raw byte buffers.
 #include "inner_dispatch.h"
 #include "core/byte_order.h"
+#include "core/wire_message.h"
 
 #include "core/session_service.h"
 
@@ -12,8 +13,8 @@
 DispatchResult dispatchInnerMessage(SessionService& svc, uint32_t token, uint16_t msgType,
                                     const uint8_t* payload, uint16_t msgLen) {
     DispatchResult result;
-    switch (msgType) {
-    case MSG_GAMEPAD_DATA: {
+    switch (satellite::classifyInbound(msgType)) {
+    case satellite::InboundMessage::GamepadData: {
         if (msgLen < 1 + INPUT_WIRE_PAYLOAD_BYTES_V1) break;
         const uint8_t ctrlIdx = payload[0];
         const InputReport input = decodeInputReport(payload + 1, msgLen - 1u);
@@ -22,15 +23,11 @@ DispatchResult dispatchInnerMessage(SessionService& svc, uint32_t token, uint16_
         result.handled = true;
         break;
     }
-    case MSG_HEARTBEAT_PING:
+    case satellite::InboundMessage::HeartbeatPing:
         svc.handleHeartbeat(token);
         result.handled = true;
         break;
-
-        // Topology mutation is REST-only: the old registration opcodes no longer
-        // exist, so anything carrying them falls through to the default drop.
-
-    case MSG_MOTION: {
+    case satellite::InboundMessage::Motion: {
         // ctrlIdx(1) + MOTION_WIRE_PAYLOAD_BYTES(16) = 17 bytes. Explicit LE
         // shifts (not a struct memcpy) keep the wire byte-order-independent.
         if (msgLen < 1 + MOTION_WIRE_PAYLOAD_BYTES) break;
@@ -40,7 +37,7 @@ DispatchResult dispatchInnerMessage(SessionService& svc, uint32_t token, uint16_
         result.handled = true;
         break;
     }
-    case MSG_BATTERY: {
+    case satellite::InboundMessage::Battery: {
         // Wire payload: ctrlIdx(1) + level(1) + status(1) = 3 bytes.
         if (msgLen < 3) break;
         uint8_t ctrlIdx = payload[0];
@@ -51,7 +48,7 @@ DispatchResult dispatchInnerMessage(SessionService& svc, uint32_t token, uint16_
         result.handled = true;
         break;
     }
-    case MSG_TOUCHPAD: {
+    case satellite::InboundMessage::Touchpad: {
         // ctrlIdx(1) + a version-shaped payload; the two generations differ in
         // length (15 vs 18 after ctrlIdx), so the frame length picks the decoder
         // and a v1 sender keeps working against a v2 satellite.
@@ -64,7 +61,7 @@ DispatchResult dispatchInnerMessage(SessionService& svc, uint32_t token, uint16_
         result.handled = true;
         break;
     }
-    case MSG_MIC_AUDIO: {
+    case satellite::InboundMessage::MicAudio: {
         // ctrlIdx(1) + seq(u16 BE) + at least one Opus byte. Opus packets are
         // self-delimiting, so the frame length IS the packet length and there
         // is nothing else to parse here; the service owns validation and the
@@ -77,7 +74,10 @@ DispatchResult dispatchInnerMessage(SessionService& svc, uint32_t token, uint16_
         result.handled = true;
         break;
     }
-    default:
+    // Topology mutation is REST-only: the old registration opcodes no longer
+    // exist, so anything carrying them is dropped here with every other
+    // unknown type.
+    case satellite::InboundMessage::Unknown:
         break;
     }
     return result;

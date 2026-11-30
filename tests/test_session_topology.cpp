@@ -38,9 +38,8 @@ constexpr int REAP_SILENCE_SEC = 60;
 constexpr uint8_t BATTERY_HALF = 50;
 const uint8_t FULL_BUS_SECOND_SESSION_PADS = static_cast<uint8_t>(MAX_BACKEND_CONTROLLERS - 1);
 
-const uint8_t PAIRING_KEY[CRYPTO_KEY_SIZE] = {7,  8,  9,  10, 11, 12, 13, 14, 15, 16, 17,
-                                              18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
-                                              29, 30, 31, 32, 33, 34, 35, 36, 37, 38};
+const CryptoKey PAIRING_KEY = {7,  8,  9,  10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                               23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38};
 
 struct SilentClient : IClientPort {
     void updateClientAddr(uint32_t, const std::string&, uint16_t) override {}
@@ -519,7 +518,7 @@ void streamPadZero(SessionService& svc, const SlowPlugBackend& backend, HotStrea
         const uint32_t token = stream.token.load();
         const uint32_t expected = stream.nextToken.load();
         const uint64_t before = backend.plugState();
-        uint8_t key[CRYPTO_KEY_SIZE];
+        CryptoKey key{};
         uint32_t lastCounter = 0;
         const bool ok =
             svc.getDecryptInfo(token, key, lastCounter) &&

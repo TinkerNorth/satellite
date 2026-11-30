@@ -11,7 +11,10 @@
 #pragma once
 
 #include "core/hex.h"
+#include "core/tracked_mutex.h"
 #include "core/types.h"
+
+#include <chrono>
 
 #include <cstdint>
 #include <string>
@@ -22,11 +25,6 @@
 std::string randomHex(int bytes);
 std::string randomDigits(int n);
 
-// A 4-digit pairing PIN rotates every 5 minutes; the outgoing PIN stays
-// accepted as "previous" for one more period; a successful pair or a burst of
-// wrong guesses burns both. Verification is constant-time.
-bool verifyPin(const std::string& pin);
-
 // secondsRemaining counts down to the next PIN rotation; previousPin is empty
 // until the first rotation (and after a pair/burn reset).
 struct PinSnapshot {
@@ -35,14 +33,36 @@ struct PinSnapshot {
     std::string previousPin;
     int secondsRemaining = 0;
 };
-PinSnapshot pinSnapshot();
+
+// A 4-digit pairing PIN rotates every 5 minutes; the outgoing PIN stays
+// accepted as "previous" for one more period; a successful pair or a burst of
+// wrong guesses burns both. Verification is constant-time. The composition
+// root owns the one instance and hands it to both HTTP surfaces.
+class PinRotation {
+  public:
+    bool verify(const std::string& pin);
+    PinSnapshot snapshot();
 
 #ifdef SATELLITE_BUILD_TESTS
-// Test seam: shift the PIN rotation/paired-flash clocks backwards (as if
-// `seconds` had elapsed) so rotation-due and validity-window paths are
-// testable without real sleeps. Mirrors SessionService::backdateForTest.
-void backdatePinClockForTest(int seconds);
+    // Test seam: shift the rotation and paired-flash clocks backwards (as if
+    // `seconds` had elapsed) so rotation-due and validity-window paths are
+    // testable without real sleeps. Mirrors SessionService::backdateForTest.
+    void backdateClockForTest(int seconds);
 #endif
+
+  private:
+    void resetLocked();
+    void rotateIfDueLocked();
+
+    TrackedMutex mtx_{"pairing.pin"};
+    // Guarded by mtx_.
+    std::string current_;
+    std::string previous_;
+    std::chrono::steady_clock::time_point rotateAt_;
+    std::chrono::steady_clock::time_point pairedAt_;
+    bool pairedValid_ = false;
+    int failCount_ = 0;
+};
 
 // Strict: exact length, hex digits only (no sscanf leniency).
 bool hexDecode(const std::string& hex, uint8_t* out, size_t outLen);

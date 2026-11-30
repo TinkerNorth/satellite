@@ -849,10 +849,11 @@ ControllerApplyResult SessionService::applyResultLocked(const Connection& conn,
     return out;
 }
 
-SessionUpsertResult SessionService::upsertSession(
-    const std::string& deviceId, const std::string& deviceName, const std::string& clientIP,
-    const uint8_t pairingKey[CRYPTO_KEY_SIZE], const std::vector<ControllerDescriptor>& descriptors,
-    bool requestMouseControl, int protocolVersion) {
+SessionUpsertResult
+SessionService::upsertSession(const std::string& deviceId, const std::string& deviceName,
+                              const std::string& clientIP, const CryptoKey& pairingKey,
+                              const std::vector<ControllerDescriptor>& descriptors,
+                              bool requestMouseControl, int protocolVersion) {
     std::lock_guard<TrackedMutex> topo(topoMtx_);
     releaseSettledSerials();
     SessionUpsertResult res;
@@ -867,7 +868,7 @@ SessionUpsertResult SessionService::upsertSession(
             res.error = UPSERT_ERROR_TOO_MANY_SESSIONS;
             return res;
         }
-        mintSessionKeyLocked(pairingKey, mint);
+        mintSessionKeyLocked(pairingKey.data(), mint);
         planSessionPadsLocked(conn != nullptr ? *conn : mint.row, desired, change);
     }
     plugPads(change, false);
@@ -1888,8 +1889,8 @@ bool SessionService::handleBatteryUpdate(uint32_t token, uint8_t ctrlIdx,
     return accepted;
 }
 
-bool SessionService::getDecryptInfo(uint32_t token, uint8_t outKey[CRYPTO_KEY_SIZE],
-                                    uint32_t& outLastCounter, bool* outSeenCounter) const {
+bool SessionService::getDecryptInfo(uint32_t token, CryptoKey& outKey, uint32_t& outLastCounter,
+                                    bool* outSeenCounter) const {
     const int index = hot_.find(token);
     if (index < 0) return false;
     const HotSlot& slot = hot_.slots[static_cast<size_t>(index)];
@@ -1898,7 +1899,7 @@ bool SessionService::getDecryptInfo(uint32_t token, uint8_t outKey[CRYPTO_KEY_SI
     const bool stable = slot.read([&] {
         slotToken = slot.token.load(std::memory_order_relaxed);
         keyEpoch = slot.keyEpoch.load(std::memory_order_relaxed);
-        slot.loadKey(outKey);
+        slot.loadKey(outKey.data());
     });
     if (!stable || slotToken != token) return false;
     const bool seen = slot.replayKeyEpoch.load(std::memory_order_relaxed) == keyEpoch;

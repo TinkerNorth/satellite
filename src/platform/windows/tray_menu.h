@@ -17,11 +17,9 @@ struct UpdateMenuItem {
 // The one update entry the tray menu shows, from the updater's state, so the
 // label reflects what a click would do: a downloaded release installs, an
 // available one downloads, a check or download in flight is shown greyed, and
-// anything else offers a check. Without an updater wired the check is greyed
-// too.
-inline UpdateMenuItem updateMenuItemFor(bool haveUpdater, UpdateState state, bool available,
+// anything else offers a check.
+inline UpdateMenuItem updateMenuItemFor(UpdateState state, bool available,
                                         const std::wstring& version) {
-    if (!haveUpdater) return {IDM_CHECK_UPDATES, MF_STRING | MF_GRAYED, L"Check for Updates..."};
     if (state == UpdateState::Downloaded && available) {
         return {IDM_INSTALL_UPDATE, MF_STRING, L"Install Update " + version};
     }

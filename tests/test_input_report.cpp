@@ -102,7 +102,7 @@ struct OnePadSession {
     SessionUpsertResult opened;
 
     SessionUpsertResult open(int offeredVersion) {
-        const uint8_t key[CRYPTO_KEY_SIZE] = {};
+        const CryptoKey key = {};
         ControllerDescriptor d;
         d.ctrlIdx = 0;
         d.type = CONTROLLER_TYPE_SWITCHPRO;

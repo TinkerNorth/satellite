@@ -62,29 +62,28 @@ static void onOpenUI(GtkMenuItem*, gpointer) { openLocalUrl(""); }
 
 static void onDonate(GtkMenuItem*, gpointer) { openLocalUrl("/donate"); }
 
-static void onUpdateClick(GtkMenuItem*, gpointer) {
-    if (g_updateService == nullptr) return;
-    UpdateStatusSnapshot s = g_updateService->snapshot();
+// `data` is the UpdateService addTrayIcon was given, which outlives the loop.
+static void onUpdateClick(GtkMenuItem*, gpointer data) {
+    auto* const updates = static_cast<UpdateService*>(data);
+    const UpdateStatusSnapshot s = updates->snapshot();
     if (s.state == UpdateState::Downloaded && s.info.available) {
-        g_updateService->requestInstall();
+        updates->requestInstall();
     } else if (s.state == UpdateState::UpdateAvailable && s.info.available &&
                s.info.installMethod == InstallMethod::SelfInstall) {
-        g_updateService->requestDownload();
+        updates->requestDownload();
     } else {
-        g_updateService->requestCheck(/*userInitiated=*/true);
+        updates->requestCheck(/*userInitiated=*/true);
     }
     openLocalUrl("/settings");
 }
 
-static void onQuit(GtkMenuItem*, gpointer) {
-    g_appRunning = false;
-    adminHttpServer().stop();
-    gtk_main_quit();
-}
+// main stops the servers once the loop has returned.
+static void onQuit(GtkMenuItem*, gpointer) { gtk_main_quit(); }
 
-static gboolean pollMenuState(gpointer) {
-    if ((g_updateService != nullptr) && (g_updateItem != nullptr)) {
-        UpdateStatusSnapshot s = g_updateService->snapshot();
+static gboolean pollMenuState(gpointer data) {
+    const auto* const updates = static_cast<const UpdateService*>(data);
+    if (g_updateItem != nullptr) {
+        const UpdateStatusSnapshot s = updates->snapshot();
         if (s.state != g_lastUpdateState || s.info.version != g_lastUpdateVersion) {
             std::string label;
             bool enabled = true;
@@ -173,7 +172,7 @@ void notifyPairRequestLinux(const std::string& deviceId) {
 void notifyPairRequestLinux(const std::string&) {}
 #endif
 
-bool addTrayIcon() {
+bool addTrayIcon(UpdateService& updates) {
     if (getenv("DISPLAY") == nullptr && getenv("WAYLAND_DISPLAY") == nullptr) { return false; }
     int argc = 0;
     char** argv = nullptr;
@@ -203,7 +202,7 @@ bool addTrayIcon() {
 
     // Label kept current by pollMenuState().
     g_updateItem = gtk_menu_item_new_with_label("Check for Updates\xE2\x80\xA6");
-    g_signal_connect(g_updateItem, "activate", G_CALLBACK(onUpdateClick), nullptr);
+    g_signal_connect(g_updateItem, "activate", G_CALLBACK(onUpdateClick), &updates);
     gtk_menu_shell_append(gobjectCast<GtkMenuShell>(menu, GTK_TYPE_MENU_SHELL), g_updateItem);
 
     gtk_menu_shell_append(gobjectCast<GtkMenuShell>(menu, GTK_TYPE_MENU_SHELL),
@@ -216,7 +215,7 @@ bool addTrayIcon() {
     gtk_widget_show_all(menu);
     app_indicator_set_menu(g_indicator, gobjectCast<GtkMenu>(menu, GTK_TYPE_MENU));
 
-    g_pollSourceId = g_timeout_add(500, pollMenuState, nullptr);
+    g_pollSourceId = g_timeout_add(500, pollMenuState, &updates);
     return true;
 }
 
@@ -238,7 +237,7 @@ void removeTrayIcon() {
 
 #else // SATELLITE_HAS_TRAY
 
-bool addTrayIcon() { return false; }
+bool addTrayIcon(UpdateService&) { return false; }
 void removeTrayIcon() {}
 void notifyPairRequestLinux(const std::string&) {}
 

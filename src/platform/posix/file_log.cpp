@@ -6,6 +6,7 @@
 
 #include "core/log_writer.h"
 #include "core/checked_io.h"
+#include "core/xdg_base_dir.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -157,14 +158,11 @@ std::string logDir() {
     const std::filesystem::path dir =
         std::filesystem::path(homeDir()) / "Library" / "Logs" / "Satellite";
 #else
-    const char* state = std::getenv("XDG_STATE_HOME");
-    const std::filesystem::path base = state != nullptr && state[0] == '/'
-                                           ? std::filesystem::path(state)
-                                           : std::filesystem::path(homeDir()) / ".local" / "state";
+    const std::filesystem::path base =
+        satellite::xdgBaseDir(std::getenv("XDG_STATE_HOME"), homeDir() + "/.local/state");
     const std::filesystem::path dir = base / "satellite" / "logs";
 #endif
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
+    makeOwnerDirs(dir.string());
     return dir.string();
 }
 
