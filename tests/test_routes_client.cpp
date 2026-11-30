@@ -38,6 +38,7 @@
 #include <system_error>
 #include <thread>
 
+#include "loopback_server.h"
 #include "test_util.h"
 #include "core/bits.h"
 
@@ -189,19 +190,15 @@ int main() {
         StubLog log;
         SessionService svc(gamepad, clientPort, log, deriveSessionKey);
 
-        httplib::Server server;
-        registerClientRoutes(server, svc);
-        int port = server.bind_to_any_port("127.0.0.1");
-        if (port <= 0) {
+        // No controller database: the mirror block below wires its own.
+        PinRotation pins;
+        satellite::test::LoopbackServer bare;
+        registerClientRoutes(bare.server, RouteServices{svc, pins});
+        if (!bare.start()) {
             std::cerr << "failed to bind loopback port\n";
             return 1;
         }
-        std::thread serverThread([&server] { server.listen_after_bind(); });
-        server.wait_until_ready();
-
-        httplib::Client cli("127.0.0.1", port);
-        cli.set_connection_timeout(5);
-        cli.set_read_timeout(5);
+        httplib::Client cli = bare.client();
 
         // Paired identity used throughout.
         const std::string devId = "dev-routes-1";
@@ -749,7 +746,7 @@ int main() {
         }
         {
             TEST("POST /api/pair with a wrong PIN: ok:false invalid/expired");
-            std::string wrong = wrongPinFor(pinSnapshot());
+            std::string wrong = wrongPinFor(pins.snapshot());
             auto res =
                 cli.Post("/api/pair",
                          std::string(R"({"protocolVersion":2,"deviceId":"dev-a-wrong","pin":")") +
@@ -766,7 +763,7 @@ int main() {
         std::string pinPairedKeyHex;
         {
             TEST("path A: correct server PIN pairs and returns a random sharedKey");
-            std::string pin = pinSnapshot().currentPin;
+            std::string pin = pins.snapshot().currentPin;
             auto res = cli.Post(
                 "/api/pair",
                 std::string(R"({"deviceId":"dev-a-pin","deviceName":"PinDev","pin":")") + pin +
@@ -788,7 +785,7 @@ int main() {
             TEST("path A with a client X25519 key: X25519-derived, key never on the wire");
             uint8_t clientPk[32], clientSk[32];
             crypto_kx_keypair(clientPk, clientSk);
-            std::string pin = pinSnapshot().currentPin;
+            std::string pin = pins.snapshot().currentPin;
             auto res =
                 cli.Post("/api/pair",
                          std::string(R"({"protocolVersion":2,"deviceId":"dev-a-kx","pin":")") +
@@ -811,7 +808,7 @@ int main() {
         }
         {
             TEST("path A with an unusable client key: rejected, nothing persisted");
-            std::string pin = pinSnapshot().currentPin;
+            std::string pin = pins.snapshot().currentPin;
             auto res =
                 cli.Post("/api/pair",
                          std::string(R"({"protocolVersion":2,"deviceId":"dev-a-badkey","pin":")") +
@@ -826,8 +823,8 @@ int main() {
             EXPECT_EQ(storedKeyHex("dev-a-badkey"), std::string(""));
 
             TEST("a rejected key does not consume the operator PIN (retry can succeed)");
-            EXPECT_EQ(pinSnapshot().currentPin, pin);
-            EXPECT(verifyPin(pin)); // still valid; consumed here by the assertion
+            EXPECT_EQ(pins.snapshot().currentPin, pin);
+            EXPECT(pins.verify(pin)); // still valid; consumed here by the assertion
         }
         {
             TEST("POST /api/pair beyond the range: 409 before any PIN check");
@@ -842,7 +839,7 @@ int main() {
         }
         {
             TEST("POST /api/pair from a v1 client is serviced (wrong PIN classified, not 409)");
-            std::string wrong = wrongPinFor(pinSnapshot());
+            std::string wrong = wrongPinFor(pins.snapshot());
             auto res = cli.Post("/api/pair",
                                 std::string(R"({"protocolVersion":1,"deviceId":"dev-v1","pin":")") +
                                     wrong + R"("})",
@@ -1017,7 +1014,10 @@ int main() {
                                           nullptr, atomicWriteFile);
             satellite::ControllerDbService controllerDb(dbAdapter, log, *g_configStore);
             EXPECT(controllerDb.load());
-            g_controllerDbService = &controllerDb;
+            satellite::test::LoopbackServer loaded;
+            registerClientRoutes(loaded.server, RouteServices{svc, pins, nullptr, &controllerDb});
+            EXPECT(loaded.start());
+            httplib::Client loadedCli = loaded.client();
             const std::string shippedManifest = [] {
                 std::ifstream f(std::string(WEB_DIR) + "/controllers/v1/manifest.json",
                                 std::ios::binary);
@@ -1027,7 +1027,7 @@ int main() {
 
             TEST("GET /api/controllers/v1/manifest.json: the active manifest, byte for byte, "
                  "with an ETag");
-            auto manifest = cli.Get("/api/controllers/v1/manifest.json");
+            auto manifest = loadedCli.Get("/api/controllers/v1/manifest.json");
             EXPECT(manifest && manifest->status == 200);
             std::string etag;
             if (manifest) {
@@ -1037,13 +1037,13 @@ int main() {
             }
 
             TEST("GET .../manifest.json with its ETag in If-None-Match: 304");
-            auto again = cli.Get("/api/controllers/v1/manifest.json",
-                                 httplib::Headers{{"If-None-Match", etag}});
+            auto again = loadedCli.Get("/api/controllers/v1/manifest.json",
+                                       httplib::Headers{{"If-None-Match", etag}});
             EXPECT(again && again->status == 304);
 
             TEST("GET .../controllers.json and .../strings/<locale>.json: served under the "
                  "manifest's digest");
-            auto records = cli.Get("/api/controllers/v1/controllers.json");
+            auto records = loadedCli.Get("/api/controllers/v1/controllers.json");
             EXPECT(records && records->status == 200);
             if (records) {
                 satellite::ControllerDbManifest m;
@@ -1052,27 +1052,24 @@ int main() {
                           "\"" + m.files["controllers.json"].sha256 + "\"");
                 EXPECT_EQ(records->body.size(), m.files["controllers.json"].bytes);
             }
-            auto de = cli.Get("/api/controllers/v1/strings/de.json");
+            auto de = loadedCli.Get("/api/controllers/v1/strings/de.json");
             EXPECT(de && de->status == 200);
-            auto ptBr = cli.Get("/api/controllers/v1/strings/pt-BR.json");
+            auto ptBr = loadedCli.Get("/api/controllers/v1/strings/pt-BR.json");
             EXPECT(ptBr && ptBr->status == 200);
 
             TEST("GET .../strings/<locale>.json for a locale the manifest does not list: 404");
-            auto ja = cli.Get("/api/controllers/v1/strings/ja.json");
+            auto ja = loadedCli.Get("/api/controllers/v1/strings/ja.json");
             EXPECT(ja && ja->status == 404);
 
             TEST(
                 "GET /api/catalog: the ETag names the active dbVersion and emulates comes from it");
-            auto catalog = cli.Get("/api/catalog");
+            auto catalog = loadedCli.Get("/api/catalog");
             EXPECT(catalog && catalog->status == 200);
             if (catalog) {
                 EXPECT(catalog->get_header_value("ETag").find("+db1\"") != std::string::npos);
             }
-            g_controllerDbService = nullptr;
         }
 
-        server.stop();
-        serverThread.join();
         logWriter().stop();
         g_configStore.reset();
         home.cleanup();

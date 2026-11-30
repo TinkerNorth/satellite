@@ -2,6 +2,7 @@
 #pragma once
 
 #include "core/types.h"
+#include "core/wire_message.h"
 
 #include <atomic>
 #include <cstddef>
@@ -81,80 +82,21 @@ struct WireStats {
     std::atomic<uint64_t> sessionsReaped{0};
     std::atomic<uint64_t> peakLoopUs{0};
 
-    static bool isDispatchedInboundType(uint16_t msgType) {
-        switch (msgType) {
-        case MSG_GAMEPAD_DATA:
-        case MSG_HEARTBEAT_PING:
-        case MSG_MOTION:
-        case MSG_BATTERY:
-        case MSG_TOUCHPAD:
-        case MSG_MIC_AUDIO:
-            return true;
-        default:
-            return false;
-        }
-    }
-
+    // A known type the dispatcher refused failed its length guard (malformed);
+    // anything else is a type this server does not take (unknown).
     void recordInbound(uint16_t msgType, bool handled) {
+        const InboundMessage message = classifyInbound(msgType);
         if (!handled) {
-            bump(isDispatchedInboundType(msgType) ? rxMalformed : rxUnknownType);
+            bump(message == InboundMessage::Unknown ? rxUnknownType : rxMalformed);
             return;
         }
-        switch (msgType) {
-        case MSG_HEARTBEAT_PING:
-            bump(rxHeartbeat);
-            break;
-        case MSG_MOTION:
-            bump(rxMotion);
-            break;
-        case MSG_BATTERY:
-            bump(rxBattery);
-            break;
-        case MSG_TOUCHPAD:
-            bump(rxPointer);
-            break;
-        case MSG_MIC_AUDIO:
-            bump(rxMicAudio);
-            break;
-        default:
-            break;
-        }
+        recordHandled(message);
     }
 
     void recordOutbound(uint16_t msgType, size_t datagramBytes) {
         bump(txPackets);
         txBytes.fetch_add(static_cast<uint64_t>(datagramBytes), std::memory_order_relaxed);
-        switch (msgType) {
-        case MSG_HEARTBEAT_ACK:
-            bump(txHeartbeatAck);
-            break;
-        case MSG_RUMBLE:
-            bump(txRumble);
-            break;
-        case MSG_LIGHTBAR:
-            bump(txLightbar);
-            break;
-        case MSG_TRIGGER_EFFECTS:
-            bump(txTriggerEffects);
-            break;
-        case MSG_PLAYER_LEDS:
-            bump(txPlayerLeds);
-            break;
-        case MSG_SPEAKER_AUDIO:
-            bump(txSpeakerAudio);
-            break;
-        case MSG_HAPTIC_AUDIO:
-            bump(txHapticAudio);
-            break;
-        case MSG_MIC_LED:
-            bump(txMicLed);
-            break;
-        case MSG_SESSION_CLOSE:
-            bump(txSessionClose);
-            break;
-        default:
-            break;
-        }
+        recordSent(classifyOutbound(msgType));
     }
 
     WireCounts snapshot() const {
@@ -233,6 +175,64 @@ struct WireStats {
     }
 
   private:
+    // Gamepad data is counted where it is submitted (g_submitOk / g_submitFail).
+    void recordHandled(InboundMessage message) {
+        switch (message) {
+        case InboundMessage::HeartbeatPing:
+            bump(rxHeartbeat);
+            break;
+        case InboundMessage::Motion:
+            bump(rxMotion);
+            break;
+        case InboundMessage::Battery:
+            bump(rxBattery);
+            break;
+        case InboundMessage::Touchpad:
+            bump(rxPointer);
+            break;
+        case InboundMessage::MicAudio:
+            bump(rxMicAudio);
+            break;
+        case InboundMessage::GamepadData:
+        case InboundMessage::Unknown:
+            break;
+        }
+    }
+
+    void recordSent(OutboundMessage message) {
+        switch (message) {
+        case OutboundMessage::HeartbeatAck:
+            bump(txHeartbeatAck);
+            break;
+        case OutboundMessage::Rumble:
+            bump(txRumble);
+            break;
+        case OutboundMessage::Lightbar:
+            bump(txLightbar);
+            break;
+        case OutboundMessage::TriggerEffects:
+            bump(txTriggerEffects);
+            break;
+        case OutboundMessage::PlayerLeds:
+            bump(txPlayerLeds);
+            break;
+        case OutboundMessage::SpeakerAudio:
+            bump(txSpeakerAudio);
+            break;
+        case OutboundMessage::HapticAudio:
+            bump(txHapticAudio);
+            break;
+        case OutboundMessage::MicLed:
+            bump(txMicLed);
+            break;
+        case OutboundMessage::SessionClose:
+            bump(txSessionClose);
+            break;
+        case OutboundMessage::Unknown:
+            break;
+        }
+    }
+
     static void bump(std::atomic<uint64_t>& c) { c.fetch_add(1, std::memory_order_relaxed); }
     static uint64_t read(const std::atomic<uint64_t>& c) {
         return c.load(std::memory_order_relaxed);

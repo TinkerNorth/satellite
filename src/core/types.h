@@ -295,6 +295,8 @@ inline const int HEADER_SIZE = 8;       // token(4) + counter(4)
 inline const int INNER_HEADER_SIZE = 4; // type(2) + length(2)
 inline const int AUTH_TAG_SIZE = 16;    // Poly1305
 inline const int CRYPTO_KEY_SIZE = 32;
+// A pairing or session key, with its size in the type.
+using CryptoKey = std::array<uint8_t, CRYPTO_KEY_SIZE>;
 inline const int CRYPTO_NONCE_SIZE = 12;
 inline const int SESSION_SALT_SIZE = 8; // HKDF salt minted per session PUT
 

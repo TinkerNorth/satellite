@@ -16,6 +16,10 @@
 #include <string>
 #include <vector>
 
+namespace satellite {
+class ControllerDbService;
+}
+
 // The one content type every API route answers with.
 inline constexpr const char* JSON_MIME = "application/json";
 
@@ -52,8 +56,9 @@ satellite::CatalogBackendTraits catalogBackendTraits();
 // client API servers.
 std::string buildCapabilitiesJson();
 
-// The active controller database, or an empty one before main.cpp loads it.
-std::shared_ptr<const satellite::ControllerDbSnapshot> activeControllerDb();
+// The active controller database, or an empty one before it is loaded.
+std::shared_ptr<const satellite::ControllerDbSnapshot>
+activeControllerDb(const satellite::ControllerDbService* controllerDb);
 
 // This host's name and its first label, for the diagnostics documents to
 // replace; empty when the host has none.

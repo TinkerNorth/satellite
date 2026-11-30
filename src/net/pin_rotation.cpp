@@ -7,7 +7,7 @@
 //   - hexDecode uses explicit nibble parsing (Windows copy) instead of the
 //     POSIX copies' sscanf("%02x"), which silently accepted some malformed
 //     hex (e.g. "0g" as 0x00) instead of rejecting it.
-// The backdatePinClockForTest seam (previously macOS-only) is now available
+// The backdateClockForTest seam (previously macOS-only) is now available
 // to every platform's test build.
 #include "pin_rotation.h"
 #include "core/tracked_mutex.h"
@@ -36,92 +36,75 @@ std::string randomDigits(int n) {
     return out;
 }
 
-static TrackedMutex g_pinMtx("pairing.pin");
-static std::string g_currentPin;
-static std::string g_previousPin;
-// The rotation and paired deadlines, built on first use rather than before
-// main, since a time_point's constructor is not noexcept. Guarded by g_pinMtx.
-struct PinDeadlines {
-    std::chrono::steady_clock::time_point rotateAt;
-    std::chrono::steady_clock::time_point pairedAt;
-};
-static PinDeadlines& pinDeadlines() {
-    static PinDeadlines deadlines;
-    return deadlines;
-}
-static bool g_pinPairedValid = false;
-static int g_pinFailCount = 0;
 static constexpr int PIN_PAIRED_HOLD_SEC = 5;
 static constexpr auto PIN_ROTATE_PERIOD = std::chrono::minutes(5);
 // Burn both PINs after this many wrong guesses; otherwise the 4-digit space is
 // online-brute-forceable within the rotation period.
 static constexpr int PIN_MAX_FAILS = 5;
 
-static void resetPinsLocked() {
-    g_currentPin = randomDigits(4);
-    g_previousPin.clear();
-    pinDeadlines().rotateAt = std::chrono::steady_clock::now() + PIN_ROTATE_PERIOD;
-    g_pinFailCount = 0;
+void PinRotation::resetLocked() {
+    current_ = randomDigits(4);
+    previous_.clear();
+    rotateAt_ = std::chrono::steady_clock::now() + PIN_ROTATE_PERIOD;
+    failCount_ = 0;
 }
 
-static void rotatePinsIfDueLocked() {
+void PinRotation::rotateIfDueLocked() {
     const auto now = std::chrono::steady_clock::now();
-    if (g_currentPin.empty()) {
-        resetPinsLocked();
+    if (current_.empty()) {
+        resetLocked();
         return;
     }
-    if (now < pinDeadlines().rotateAt) return;
-    g_previousPin =
-        (now - pinDeadlines().rotateAt < PIN_ROTATE_PERIOD) ? g_currentPin : std::string();
-    g_currentPin = randomDigits(4);
-    pinDeadlines().rotateAt = now + PIN_ROTATE_PERIOD;
-    g_pinFailCount = 0;
+    if (now < rotateAt_) return;
+    previous_ = (now - rotateAt_ < PIN_ROTATE_PERIOD) ? current_ : std::string();
+    current_ = randomDigits(4);
+    rotateAt_ = now + PIN_ROTATE_PERIOD;
+    failCount_ = 0;
 }
 
-bool verifyPin(const std::string& pin) {
-    std::lock_guard<TrackedMutex> lk(g_pinMtx);
-    rotatePinsIfDueLocked();
-    // Constant-time compare so timing can't leak how many leading digits
-    // matched. sodium_memcmp needs equal lengths, so gate on size first.
-    auto matches = [&](const std::string& candidate) {
-        return !candidate.empty() && pin.size() == candidate.size() &&
-               sodium_memcmp(pin.data(), candidate.data(), candidate.size()) == 0;
-    };
-    const bool okCurrent = matches(g_currentPin);
-    const bool okPrevious = matches(g_previousPin);
+// Constant-time compare so timing can't leak how many leading digits matched.
+// sodium_memcmp needs equal lengths, so it is gated on size first.
+static bool pinMatches(const std::string& pin, const std::string& candidate) {
+    return !candidate.empty() && pin.size() == candidate.size() &&
+           sodium_memcmp(pin.data(), candidate.data(), candidate.size()) == 0;
+}
+
+bool PinRotation::verify(const std::string& pin) {
+    std::lock_guard<TrackedMutex> lk(mtx_);
+    rotateIfDueLocked();
+    const bool okCurrent = pinMatches(pin, current_);
+    const bool okPrevious = pinMatches(pin, previous_);
     if (okCurrent || okPrevious) {
-        resetPinsLocked();
-        pinDeadlines().pairedAt = std::chrono::steady_clock::now();
-        g_pinPairedValid = true;
+        resetLocked();
+        pairedAt_ = std::chrono::steady_clock::now();
+        pairedValid_ = true;
         return true;
     }
-    if (++g_pinFailCount >= PIN_MAX_FAILS) resetPinsLocked();
+    if (++failCount_ >= PIN_MAX_FAILS) resetLocked();
     return false;
 }
 
 #ifdef SATELLITE_BUILD_TESTS
-void backdatePinClockForTest(int seconds) {
-    std::lock_guard<TrackedMutex> lk(g_pinMtx);
-    pinDeadlines().rotateAt -= std::chrono::seconds(seconds);
-    pinDeadlines().pairedAt -= std::chrono::seconds(seconds);
+void PinRotation::backdateClockForTest(int seconds) {
+    std::lock_guard<TrackedMutex> lk(mtx_);
+    rotateAt_ -= std::chrono::seconds(seconds);
+    pairedAt_ -= std::chrono::seconds(seconds);
 }
 #endif
 
-PinSnapshot pinSnapshot() {
-    std::lock_guard<TrackedMutex> lk(g_pinMtx);
-    rotatePinsIfDueLocked();
+PinSnapshot PinRotation::snapshot() {
+    std::lock_guard<TrackedMutex> lk(mtx_);
+    rotateIfDueLocked();
     const auto now = std::chrono::steady_clock::now();
     PinSnapshot s;
-    s.currentPin = g_currentPin;
-    s.previousPin = g_previousPin;
-    const auto rem =
-        std::chrono::duration_cast<std::chrono::seconds>(pinDeadlines().rotateAt - now).count();
+    s.currentPin = current_;
+    s.previousPin = previous_;
+    const auto rem = std::chrono::duration_cast<std::chrono::seconds>(rotateAt_ - now).count();
     s.secondsRemaining = rem < 0 ? 0 : static_cast<int>(rem);
     // Flash PinPaired briefly after a pair so the dashboard doesn't stick on it.
-    s.state = (g_pinPairedValid &&
-               now - pinDeadlines().pairedAt <= std::chrono::seconds(PIN_PAIRED_HOLD_SEC))
-                  ? PinState::PinPaired
-                  : PinState::PinActive;
+    const bool recentlyPaired =
+        pairedValid_ && now - pairedAt_ <= std::chrono::seconds(PIN_PAIRED_HOLD_SEC);
+    s.state = recentlyPaired ? PinState::PinPaired : PinState::PinActive;
     return s;
 }
 

@@ -17,6 +17,7 @@
 #include "../src/core/log_writer.h"
 #include "../src/core/session_service.h"
 #include "../src/core/update_service.h"
+#include "../src/net/http_lifecycle.h"
 #include "../src/net/pairing.h"
 #include "../src/net/routes_admin.h"
 #include "config.h" // bare platform seam: resolved per-OS by the test target
@@ -38,6 +39,7 @@
 #include <system_error>
 #include <thread>
 
+#include "loopback_server.h"
 #include "test_util.h"
 
 using satellite::Json;
@@ -206,19 +208,16 @@ int main() {
         StubLog log;
         SessionService svc(gamepad, clientPort, log);
 
-        httplib::Server server;
-        registerAdminRoutes(server, svc);
-        int port = server.bind_to_any_port("127.0.0.1");
-        if (port <= 0) {
+        // No updater, no controller database and no client API: the routes
+        // that need one say so, and the blocks below wire their own.
+        PinRotation pins;
+        satellite::test::LoopbackServer bare;
+        registerAdminRoutes(bare.server, RouteServices{svc, pins}, nullptr);
+        if (!bare.start()) {
             std::cerr << "failed to bind loopback port\n";
             return 1;
         }
-        std::thread serverThread([&server] { server.listen_after_bind(); });
-        server.wait_until_ready();
-
-        httplib::Client cli("127.0.0.1", port);
-        cli.set_connection_timeout(5);
-        cli.set_read_timeout(5);
+        httplib::Client cli = bare.client();
 
         // ---- pre-routing guard (DNS rebind / CSRF) -------------------------------
         {
@@ -246,10 +245,10 @@ int main() {
         }
         {
             TEST("loopback Origin on a mutating method passes");
-            auto res =
-                cli.Post("/api/updates/cancel",
-                         {{"Origin", std::string("http://127.0.0.1:") + std::to_string(port)}}, "",
-                         "application/json");
+            auto res = cli.Post(
+                "/api/updates/cancel",
+                {{"Origin", std::string("http://127.0.0.1:") + std::to_string(bare.port())}}, "",
+                "application/json");
             EXPECT(res && res->status == 200);
         }
         {
@@ -314,7 +313,7 @@ int main() {
             if (res) {
                 Json j = parseJson(res->body);
                 EXPECT_EQ(jsonStr(j, "version"), std::string(SATELLITE_VERSION));
-                EXPECT_EQ(jsonStr(j, "platformId"), std::string("unknown")); // no g_updateService
+                EXPECT_EQ(jsonStr(j, "platformId"), std::string("unknown")); // no updater wired
             }
         }
         {
@@ -328,6 +327,46 @@ int main() {
                 EXPECT(j.contains("decryptFail"));
                 EXPECT(j.contains("replayDrop"));
             }
+        }
+        {
+            TEST("GET /api/debug: no client API server, so it is not listening");
+            auto res = cli.Get("/api/debug");
+            EXPECT(res && res->status == 200);
+            if (res) EXPECT(!jsonBool(parseJson(res->body), "clientApiListening", true));
+
+            TEST("GET /api/debug: the client API is listening while its server runs");
+            satellite::test::LoopbackServer clientApi;
+            EXPECT(clientApi.start());
+            satellite::test::LoopbackServer reporting;
+            registerAdminRoutes(reporting.server, RouteServices{svc, pins}, &clientApi.server);
+            EXPECT(reporting.start());
+            httplib::Client reportingCli = reporting.client();
+            auto running = reportingCli.Get("/api/debug");
+            EXPECT(running && running->status == 200);
+            if (running) EXPECT(jsonBool(parseJson(running->body), "clientApiListening"));
+
+            TEST("GET /api/debug: and not once that server has stopped");
+            clientApi.server.stop();
+            for (int i = 0; i < 200 && clientApi.server.is_running(); i++) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            auto stopped = reportingCli.Get("/api/debug");
+            EXPECT(stopped && stopped->status == 200);
+            if (stopped) {
+                EXPECT(!jsonBool(parseJson(stopped->body), "clientApiListening", true));
+            }
+        }
+        {
+            TEST("stopHttpServer: a server stopped before its thread binds never serves");
+            httplib::Server early;
+            stopHttpServer(early);
+            EXPECT(early.bind_to_any_port("127.0.0.1") < 0);
+
+            TEST("stopHttpServer: a server stopped between bind and listen returns from listen");
+            httplib::Server bound;
+            EXPECT(bound.bind_to_any_port("127.0.0.1") > 0);
+            stopHttpServer(bound);
+            EXPECT(!bound.listen_after_bind());
         }
         {
             TEST("GET /api/backend/status: stable identifier surface");
@@ -621,16 +660,20 @@ int main() {
             TEST("updates: with an updater wired, POST check replies with the Checking snapshot");
             StubUpdater updaterPort;
             UpdateService updater(updaterPort, log, *g_configStore);
-            g_updateService = &updater;
-            auto check = cli.Post("/api/updates/check", "", "application/json");
+            satellite::test::LoopbackServer wired;
+            registerAdminRoutes(wired.server, RouteServices{svc, pins, &updater, nullptr}, nullptr);
+            EXPECT(wired.start());
+            httplib::Client wiredCli = wired.client();
+            auto check = wiredCli.Post("/api/updates/check", "", "application/json");
             EXPECT(check && check->status == 200);
             if (check) EXPECT_EQ(jsonStr(parseJson(check->body), "state"), std::string("checking"));
 
             TEST("updates: GET status reports the offer the worker found, with its dismissed flag");
             updater.start();
-            EXPECT_EQ(waitForUpdateState(cli, "update-available"), std::string("update-available"));
+            EXPECT_EQ(waitForUpdateState(wiredCli, "update-available"),
+                      std::string("update-available"));
             updater.stop();
-            auto status = cli.Get("/api/updates/status");
+            auto status = wiredCli.Get("/api/updates/status");
             EXPECT(status && status->status == 200);
             if (status) {
                 const Json j = parseJson(status->body);
@@ -639,14 +682,14 @@ int main() {
             }
 
             TEST("updates: POST download from update-available replies Downloading");
-            auto download = cli.Post("/api/updates/download", "", "application/json");
+            auto download = wiredCli.Post("/api/updates/download", "", "application/json");
             EXPECT(download && download->status == 200);
             if (download) {
                 EXPECT_EQ(jsonStr(parseJson(download->body), "state"), std::string("downloading"));
             }
 
             TEST("updates: POST cancel of a queued download replies with the offer again");
-            auto cancel = cli.Post("/api/updates/cancel", "", "application/json");
+            auto cancel = wiredCli.Post("/api/updates/cancel", "", "application/json");
             EXPECT(cancel && cancel->status == 200);
             if (cancel) {
                 EXPECT_EQ(jsonStr(parseJson(cancel->body), "state"),
@@ -654,7 +697,7 @@ int main() {
             }
 
             TEST("updates: POST dismiss replies with the offer marked dismissed");
-            auto dismiss = cli.Post("/api/updates/dismiss", "", "application/json");
+            auto dismiss = wiredCli.Post("/api/updates/dismiss", "", "application/json");
             EXPECT(dismiss && dismiss->status == 200);
             if (dismiss) {
                 const Json j = parseJson(dismiss->body);
@@ -663,7 +706,7 @@ int main() {
             }
 
             TEST("updates: POST install with nothing staged replies with the state it left alone");
-            auto install = cli.Post("/api/updates/install", "", "application/json");
+            auto install = wiredCli.Post("/api/updates/install", "", "application/json");
             EXPECT(install && install->status == 200);
             if (install) {
                 EXPECT_EQ(jsonStr(parseJson(install->body), "state"),
@@ -671,8 +714,9 @@ int main() {
             }
 
             TEST("updates: POST preferences replies with the snapshot");
-            auto prefs = cli.Post("/api/updates/preferences",
-                                  R"({"channel":"stable","autoCheck":true})", "application/json");
+            auto prefs =
+                wiredCli.Post("/api/updates/preferences",
+                              R"({"channel":"stable","autoCheck":true})", "application/json");
             EXPECT(prefs && prefs->status == 200);
             if (prefs) {
                 const Json j = parseJson(prefs->body);
@@ -683,29 +727,27 @@ int main() {
 
             TEST("updates: POST skip replies with the cleared snapshot");
             auto skip =
-                cli.Post("/api/updates/skip", R"({"version":"99.0.0"})", "application/json");
+                wiredCli.Post("/api/updates/skip", R"({"version":"99.0.0"})", "application/json");
             EXPECT(skip && skip->status == 200);
             if (skip) EXPECT_EQ(jsonStr(parseJson(skip->body), "state"), std::string("idle"));
 
             TEST("updates: POST retry after a failed check replies Checking");
             updaterPort.fetchOk = false;
-            auto failing = cli.Post("/api/updates/check", "", "application/json");
+            auto failing = wiredCli.Post("/api/updates/check", "", "application/json");
             EXPECT(failing && failing->status == 200);
             updater.start();
-            EXPECT_EQ(waitForUpdateState(cli, "error"), std::string("error"));
+            EXPECT_EQ(waitForUpdateState(wiredCli, "error"), std::string("error"));
             updater.stop();
-            auto retry = cli.Post("/api/updates/retry", "", "application/json");
+            auto retry = wiredCli.Post("/api/updates/retry", "", "application/json");
             EXPECT(retry && retry->status == 200);
             if (retry) EXPECT_EQ(jsonStr(parseJson(retry->body), "state"), std::string("checking"));
 
             TEST("updates: POST repair while a check is queued replies with that check");
-            auto repair = cli.Post("/api/updates/repair", "", "application/json");
+            auto repair = wiredCli.Post("/api/updates/repair", "", "application/json");
             EXPECT(repair && repair->status == 200);
             if (repair) {
                 EXPECT_EQ(jsonStr(parseJson(repair->body), "state"), std::string("checking"));
             }
-
-            g_updateService = nullptr;
         }
 
         // ---- PIN status ---------------------------------------------------------------
@@ -838,7 +880,7 @@ int main() {
             }
 
             TEST("a live session appears with its controllers");
-            uint8_t key[CRYPTO_KEY_SIZE] = {};
+            CryptoKey key = {};
             ControllerDescriptor d;
             d.ctrlIdx = 0;
             d.type = CONTROLLER_TYPE_XBOX;
@@ -982,10 +1024,14 @@ int main() {
                                           nullptr, atomicWriteFile);
             satellite::ControllerDbService controllerDb(dbAdapter, log, *g_configStore);
             EXPECT(controllerDb.load());
-            g_controllerDbService = &controllerDb;
+            satellite::test::LoopbackServer loaded;
+            registerAdminRoutes(loaded.server, RouteServices{svc, pins, nullptr, &controllerDb},
+                                nullptr);
+            EXPECT(loaded.start());
+            httplib::Client loadedCli = loaded.client();
 
             TEST("GET /api/controller-db/status: the bundled copy, never checked");
-            auto res = cli.Get("/api/controller-db/status");
+            auto res = loadedCli.Get("/api/controller-db/status");
             EXPECT(res && res->status == 200);
             if (res) {
                 const Json j = parseJson(res->body);
@@ -997,7 +1043,7 @@ int main() {
             }
 
             TEST("POST /api/controller-db/check: answers with the status at once");
-            auto check = cli.Post("/api/controller-db/check", "", "application/json");
+            auto check = loadedCli.Post("/api/controller-db/check", "", "application/json");
             EXPECT(check && check->status == 200);
 
             // A live worker over a GET that counts, so "nothing leaves the PC" is
@@ -1011,11 +1057,15 @@ int main() {
                                             countingGet, atomicWriteFile);
             satellite::ControllerDbService live(liveAdapter, log, *g_configStore);
             live.load();
-            g_controllerDbService = &live;
+            satellite::test::LoopbackServer liveServer;
+            registerAdminRoutes(liveServer.server, RouteServices{svc, pins, nullptr, &live},
+                                nullptr);
+            EXPECT(liveServer.start());
+            httplib::Client liveCli = liveServer.client();
             live.start();
-            const auto checkSettles = [&cli](const std::string& want) {
+            const auto checkSettles = [&liveCli](const std::string& want) {
                 for (int i = 0; i < 200; i++) {
-                    auto r = cli.Get("/api/controller-db/status");
+                    auto r = liveCli.Get("/api/controller-db/status");
                     if (r && jsonStr(parseJson(r->body), "lastCheckResult") == want) return true;
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 }
@@ -1025,9 +1075,9 @@ int main() {
             TEST(
                 "POST /api/controller-db/check with the switch off: no request leaves, result off");
             auto off =
-                cli.Post("/api/config", R"({"controllerDbUpdates":false})", "application/json");
+                liveCli.Post("/api/config", R"({"controllerDbUpdates":false})", "application/json");
             EXPECT(off && off->status == 200);
-            auto offCheck = cli.Post("/api/controller-db/check", "", "application/json");
+            auto offCheck = liveCli.Post("/api/controller-db/check", "", "application/json");
             EXPECT(offCheck && offCheck->status == 200);
             if (offCheck) EXPECT(!jsonBool(parseJson(offCheck->body), "enabled", true));
             EXPECT(checkSettles("off"));
@@ -1035,15 +1085,14 @@ int main() {
 
             TEST("POST /api/controller-db/check with the switch on: one manifest request");
             auto on =
-                cli.Post("/api/config", R"({"controllerDbUpdates":true})", "application/json");
+                liveCli.Post("/api/config", R"({"controllerDbUpdates":true})", "application/json");
             EXPECT(on && on->status == 200);
-            cli.Post("/api/controller-db/check", "", "application/json");
+            liveCli.Post("/api/controller-db/check", "", "application/json");
             EXPECT(checkSettles("offline"));
             EXPECT_EQ(gets.load(), 1);
             live.stop();
-            g_controllerDbService = &controllerDb;
 
-            const uint8_t key[CRYPTO_KEY_SIZE] = {7};
+            const CryptoKey key = {7};
             ControllerDescriptor pad;
             pad.ctrlIdx = 0;
             pad.type = CONTROLLER_TYPE_DUALSENSE;
@@ -1053,8 +1102,9 @@ int main() {
             const std::string base = "/api/connections/" + session.connectionId + "/controllers/";
 
             TEST("POST .../controllers/:idx/test: the claimed lanes are sent, the rest skipped");
-            auto test = cli.Post(base + "0/test", R"({"lanes":["rumble","lightbar","playerLeds"]})",
-                                 "application/json");
+            auto test =
+                loadedCli.Post(base + "0/test", R"({"lanes":["rumble","lightbar","playerLeds"]})",
+                               "application/json");
             EXPECT(test && test->status == 200);
             if (test) {
                 const Json j = parseJson(test->body);
@@ -1066,28 +1116,28 @@ int main() {
 
             TEST("POST .../test: an unknown lane is a 400, an empty slot or session a 404");
             auto badLane =
-                cli.Post(base + "0/test", R"({"lanes":["speaker"]})", "application/json");
+                loadedCli.Post(base + "0/test", R"({"lanes":["speaker"]})", "application/json");
             EXPECT(badLane && badLane->status == 400);
-            auto noLanes = cli.Post(base + "0/test", "{}", "application/json");
+            auto noLanes = loadedCli.Post(base + "0/test", "{}", "application/json");
             EXPECT(noLanes && noLanes->status == 400);
 
             TEST("POST .../test: naming micLed is a 400 that names it, and sends nothing");
             const int rumblesBefore = clientPort.rumbles.load();
-            auto micLed =
-                cli.Post(base + "0/test", R"({"lanes":["rumble","micLed"]})", "application/json");
+            auto micLed = loadedCli.Post(base + "0/test", R"({"lanes":["rumble","micLed"]})",
+                                         "application/json");
             EXPECT(micLed && micLed->status == 400);
             if (micLed) EXPECT(micLed->body.find("micLed") != std::string::npos);
             EXPECT_EQ(clientPort.rumbles.load(), rumblesBefore);
             EXPECT_EQ(clientPort.micLeds.load(), 0);
             auto emptySlot =
-                cli.Post(base + "5/test", R"({"lanes":["rumble"]})", "application/json");
+                loadedCli.Post(base + "5/test", R"({"lanes":["rumble"]})", "application/json");
             EXPECT(emptySlot && emptySlot->status == 404);
-            auto noSession = cli.Post("/api/connections/conn_nothere/controllers/0/test",
-                                      R"({"lanes":["rumble"]})", "application/json");
+            auto noSession = loadedCli.Post("/api/connections/conn_nothere/controllers/0/test",
+                                            R"({"lanes":["rumble"]})", "application/json");
             EXPECT(noSession && noSession->status == 404);
 
             TEST("GET /api/connections: each controller carries its caps and lastGameOutput");
-            auto conns = cli.Get("/api/connections");
+            auto conns = loadedCli.Get("/api/connections");
             EXPECT(conns && conns->status == 200);
             if (conns) {
                 const Json j = parseJson(conns->body);
@@ -1105,7 +1155,7 @@ int main() {
             const std::string hostName(host);
             logMsg(LogLevel::INFO, "mdns", "Announcing " + hostName + "._satellite._udp.local.");
             EXPECT(logWriter().flush(LOG_FLUSH_DEADLINE));
-            auto diag = cli.Get("/api/diagnostics");
+            auto diag = loadedCli.Get("/api/diagnostics");
             EXPECT(diag && diag->status == 200);
             if (diag) {
                 const Json j = parseJson(diag->body);
@@ -1152,7 +1202,7 @@ int main() {
             logMsg(LogLevel::INFO, "pairing", "Key check: " + canaryKey);
             logMsg(LogLevel::INFO, "client", "UDP endpoint now [2001:db8::77]:47998");
             EXPECT(logWriter().flush(LOG_FLUSH_DEADLINE));
-            auto canary = cli.Get("/api/diagnostics");
+            auto canary = loadedCli.Get("/api/diagnostics");
             EXPECT(canary && canary->status == 200);
             if (canary) {
                 EXPECT(canary->body.find("CANARY-STRANGER-2") == std::string::npos);
@@ -1176,7 +1226,6 @@ int main() {
             }
 
             svc.closeSessionById(session.connectionId, "", CLOSE_REASON_KICKED, false);
-            g_controllerDbService = nullptr;
         }
 
         // ---- SSE endpoint presence -----------------------------------------------------
@@ -1196,8 +1245,6 @@ int main() {
             EXPECT(sse.find("event: update\ndata: ") == std::string::npos); // no updater wired
         }
 
-        server.stop();
-        serverThread.join();
         logWriter().stop();
         g_configStore.reset();
         home.cleanup();

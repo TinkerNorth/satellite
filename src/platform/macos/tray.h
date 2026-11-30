@@ -5,6 +5,9 @@
 
 #include <string>
 
-void addTrayIcon();
+class UpdateService;
+
+// `updates` backs the update item and must outlive the run loop.
+void addTrayIcon(UpdateService& updates);
 void removeTrayIcon();
 void notifyPairRequestMac(const std::string& deviceId);

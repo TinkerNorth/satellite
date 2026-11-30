@@ -188,7 +188,7 @@ inline void handleDatagram(SessionService& svc, uint8_t* buf, int n, const socka
     const uint32_t counter = readBE32(buf + 4);
 
     // Look up connection key.
-    uint8_t key[CRYPTO_KEY_SIZE];
+    CryptoKey key;
     uint32_t lastCounter = 0;
     bool seenCounter = false;
     if (!svc.getDecryptInfo(token, key, lastCounter, &seenCounter)) {
@@ -208,7 +208,7 @@ inline void handleDatagram(SessionService& svc, uint8_t* buf, int n, const socka
     uint8_t* plaintext = buf + HEADER_SIZE;
     const auto ctLen = static_cast<size_t>(n - HEADER_SIZE);
     unsigned long long ptLen = 0;
-    if (!decryptPacket(key, CRYPTO_DIR_CLIENT_TO_SERVER, counter, token, plaintext, ctLen,
+    if (!decryptPacket(key.data(), CRYPTO_DIR_CLIENT_TO_SERVER, counter, token, plaintext, ctLen,
                        plaintext, &ptLen)) {
         g_decryptFail.fetch_add(1, std::memory_order_relaxed);
         return;

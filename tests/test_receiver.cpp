@@ -98,7 +98,7 @@ struct StubLog : ILogPort {
 // default would drop every MSG_TOUCHPAD before a backend call is observable).
 static uint32_t openWithController(SessionService& svc,
                                    const std::string& devId = "dev-receiver-test") {
-    uint8_t key[CRYPTO_KEY_SIZE] = {};
+    CryptoKey key = {};
     ControllerDescriptor d;
     d.ctrlIdx = 0;
     d.type = CONTROLLER_TYPE_XBOX;
@@ -289,7 +289,7 @@ static void test_micAudioWireConstants() {
 // gate and the rate limiter becomes the observable.
 static uint32_t openWithMicController(SessionService& svc,
                                       const std::string& devId = "dev-mic-test") {
-    uint8_t key[CRYPTO_KEY_SIZE] = {};
+    CryptoKey key = {};
     ControllerDescriptor d;
     d.ctrlIdx = 0;
     d.type = CONTROLLER_TYPE_DUALSENSE;

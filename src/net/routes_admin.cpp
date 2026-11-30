@@ -67,8 +67,8 @@ using Response = httplib::Response;
 static constexpr const char* CACHE_CONTROL = "Cache-Control";
 static constexpr const char* NO_CACHE = "no-cache";
 
-static std::string buildPinJson() {
-    const PinSnapshot s = pinSnapshot();
+static std::string buildPinJson(PinRotation& pins) {
+    const PinSnapshot s = pins.snapshot();
     JsonOut j;
     j["state"] = pinStateName(s.state);
     j["currentPin"] = s.currentPin;
@@ -136,9 +136,9 @@ static uint64_t currentLogSeq() { return logWriter().recent().published(); }
 
 // The updater is wired per platform and null where it is not; a route that
 // needs it says so with a 503.
-static UpdateService* updaterOr503(Response& res) {
-    if (g_updateService == nullptr) replyError(res, 503, "updater not initialized");
-    return g_updateService;
+static UpdateService* updaterOr503(UpdateService* updates, Response& res) {
+    if (updates == nullptr) replyError(res, 503, "updater not initialized");
+    return updates;
 }
 
 static void replyUpdateSnapshot(Response& res, const UpdateService& updater) {
@@ -270,48 +270,47 @@ static void configRoute(ConfigEffects& effects, const Request& req, Response& re
     replyJson(res, jsonDump(resp));
 }
 
-static void versionRoute(const Request&, Response& res) {
+static void versionRoute(const UpdateService* updates, const Request&, Response& res) {
     JsonOut j;
     j["version"] = SATELLITE_VERSION;
-    j["platformId"] =
-        (g_updateService != nullptr) ? g_updateService->snapshot().platformId : "unknown";
+    j["platformId"] = (updates != nullptr) ? updates->snapshot().platformId : "unknown";
     replyJson(res, jsonDump(j));
 }
 
-static void updatesStatusRoute(const Request&, Response& res) {
-    if (UpdateService* updater = updaterOr503(res)) replyUpdateSnapshot(res, *updater);
+static void updatesStatusRoute(UpdateService* updates, const Request&, Response& res) {
+    if (UpdateService* updater = updaterOr503(updates, res)) replyUpdateSnapshot(res, *updater);
 }
 
-static void updatesCheckRoute(const Request&, Response& res) {
-    if (UpdateService* updater = updaterOr503(res)) {
+static void updatesCheckRoute(UpdateService* updates, const Request&, Response& res) {
+    if (UpdateService* updater = updaterOr503(updates, res)) {
         updater->requestCheck(/*userInitiated=*/true);
         replyUpdateSnapshot(res, *updater);
     }
 }
 
-static void updatesDownloadRoute(const Request&, Response& res) {
-    if (UpdateService* updater = updaterOr503(res)) {
+static void updatesDownloadRoute(UpdateService* updates, const Request&, Response& res) {
+    if (UpdateService* updater = updaterOr503(updates, res)) {
         updater->requestDownload();
         replyUpdateSnapshot(res, *updater);
     }
 }
 
-static void updatesRepairRoute(const Request&, Response& res) {
-    if (UpdateService* updater = updaterOr503(res)) {
+static void updatesRepairRoute(UpdateService* updates, const Request&, Response& res) {
+    if (UpdateService* updater = updaterOr503(updates, res)) {
         updater->requestRepair();
         replyUpdateSnapshot(res, *updater);
     }
 }
 
-static void updatesInstallRoute(const Request&, Response& res) {
-    if (UpdateService* updater = updaterOr503(res)) {
+static void updatesInstallRoute(UpdateService* updates, const Request&, Response& res) {
+    if (UpdateService* updater = updaterOr503(updates, res)) {
         updater->requestInstall();
         replyUpdateSnapshot(res, *updater);
     }
 }
 
-static void updatesRetryRoute(const Request&, Response& res) {
-    if (UpdateService* updater = updaterOr503(res)) {
+static void updatesRetryRoute(UpdateService* updates, const Request&, Response& res) {
+    if (UpdateService* updater = updaterOr503(updates, res)) {
         updater->requestRetry();
         replyUpdateSnapshot(res, *updater);
     }
@@ -319,8 +318,8 @@ static void updatesRetryRoute(const Request&, Response& res) {
 
 // Cancel and dismiss are no-ops without an updater rather than errors: the
 // dashboard sends them on a state it may only have inferred.
-static void updatesCancelRoute(const Request&, Response& res) {
-    UpdateService* const updater = g_updateService;
+static void updatesCancelRoute(UpdateService* updates, const Request&, Response& res) {
+    UpdateService* const updater = updates;
     if (updater == nullptr) {
         replyOk(res);
         return;
@@ -329,8 +328,8 @@ static void updatesCancelRoute(const Request&, Response& res) {
     replyUpdateSnapshot(res, *updater);
 }
 
-static void updatesDismissRoute(const Request&, Response& res) {
-    UpdateService* const updater = g_updateService;
+static void updatesDismissRoute(UpdateService* updates, const Request&, Response& res) {
+    UpdateService* const updater = updates;
     if (updater == nullptr) {
         replyOk(res);
         return;
@@ -339,9 +338,9 @@ static void updatesDismissRoute(const Request&, Response& res) {
     replyUpdateSnapshot(res, *updater);
 }
 
-static void updatesSkipRoute(const Request& req, Response& res) {
+static void updatesSkipRoute(UpdateService* updates, const Request& req, Response& res) {
     const std::string v = jsonStr(parseBody(req.body), "version");
-    UpdateService* const updater = g_updateService;
+    UpdateService* const updater = updates;
     if (v.empty() || updater == nullptr) {
         replyError(res, 400, "missing version");
         return;
@@ -350,8 +349,8 @@ static void updatesSkipRoute(const Request& req, Response& res) {
     replyUpdateSnapshot(res, *updater);
 }
 
-static void updatesPreferencesRoute(const Request& req, Response& res) {
-    UpdateService* updater = updaterOr503(res);
+static void updatesPreferencesRoute(UpdateService* updates, const Request& req, Response& res) {
+    UpdateService* const updater = updaterOr503(updates, res);
     if (updater == nullptr) return;
     const Json body = parseBody(req.body);
     std::string channel = jsonStr(body, "channel");
@@ -369,7 +368,9 @@ static void updatesPreferencesRoute(const Request& req, Response& res) {
 
 // PINs are echoed here for the dashboard; safe because this is the
 // loopback-only admin surface.
-static void pinStatusRoute(const Request&, Response& res) { replyJson(res, buildPinJson()); }
+static void pinStatusRoute(PinRotation& pins, const Request&, Response& res) {
+    replyJson(res, buildPinJson(pins));
+}
 
 // Reverse-direction pairing (dish shows a PIN, operator accepts here).
 // Localhost admin surface (operator is at the satellite), so no device auth.
@@ -430,7 +431,8 @@ static void capabilitiesRoute(const Request&, Response& res) {
 
 // The /api/debug fields. `maxUs` is the loop figure the caller read; the
 // route reads and resets it, the diagnostics file only reads it.
-static StatusFields readDebugFields(SessionService& svc, uint64_t maxUs) {
+static StatusFields readDebugFields(SessionService& svc, const httplib::Server* clientApi,
+                                    uint64_t maxUs) {
     StatusFields f;
     f.backend = backendJsonObj(probeBackend());
     f.backendAvailable = svc.isBackendAvailable();
@@ -439,7 +441,7 @@ static StatusFields readDebugFields(SessionService& svc, uint64_t maxUs) {
     f.maxLoopUs = maxUs;
     f.peakLoopUs = satellite::g_wire.observePeakLoopUs(maxUs);
     f.mdnsResponderActive = g_mdnsResponderActive.load();
-    f.clientApiListening = (g_clientServer != nullptr);
+    f.clientApiListening = clientApi != nullptr && clientApi->is_running();
     f.uiAccess = g_uiAccess.load();
     f.connections = svc.activeSessionCount();
     f.controllers = svc.totalActiveControllers();
@@ -450,10 +452,11 @@ static StatusFields readDebugFields(SessionService& svc, uint64_t maxUs) {
     return f;
 }
 
-static void debugRoute(SessionService& svc, const Request&, Response& res) {
+static void debugRoute(SessionService& svc, const httplib::Server* clientApi, const Request&,
+                       Response& res) {
     // Read-and-reset: the figure is the worst loop since the last look.
     const uint64_t maxUs = g_maxLoopUs.exchange(0, std::memory_order_relaxed);
-    replyJson(res, buildDebugJson(readDebugFields(svc, maxUs)));
+    replyJson(res, buildDebugJson(readDebugFields(svc, clientApi, maxUs)));
 }
 
 static JsonOut planLanesJson(const std::vector<satellite::FeedbackLane>& lanes) {
@@ -489,21 +492,24 @@ static void testControllerRoute(SessionService& svc, const Request& req, Respons
     replyJson(res, jsonDump(j));
 }
 
-static satellite::ControllerDbService* controllerDbOr503(Response& res) {
-    if (g_controllerDbService == nullptr) replyError(res, 503, "controller database not loaded");
-    return g_controllerDbService;
+static satellite::ControllerDbService* controllerDbOr503(satellite::ControllerDbService* db,
+                                                         Response& res) {
+    if (db == nullptr) replyError(res, 503, "controller database not loaded");
+    return db;
 }
 
-static void controllerDbStatusRoute(const Request&, Response& res) {
-    if (satellite::ControllerDbService* db = controllerDbOr503(res)) {
+static void controllerDbStatusRoute(satellite::ControllerDbService* controllerDb, const Request&,
+                                    Response& res) {
+    if (satellite::ControllerDbService* db = controllerDbOr503(controllerDb, res)) {
         replyJson(res, jsonDump(satellite::controllerDbStatusJson(db->status())));
     }
 }
 
 // Wakes the worker and answers at once; the dashboard reads the result from
 // the status route.
-static void controllerDbCheckRoute(const Request&, Response& res) {
-    if (satellite::ControllerDbService* db = controllerDbOr503(res)) {
+static void controllerDbCheckRoute(satellite::ControllerDbService* controllerDb, const Request&,
+                                   Response& res) {
+    if (satellite::ControllerDbService* db = controllerDbOr503(controllerDb, res)) {
         db->requestCheck();
         replyJson(res, jsonDump(satellite::controllerDbStatusJson(db->status())));
     }
@@ -574,20 +580,22 @@ static void readDiagnosticsSessions(SessionService& svc, const Config& cfg,
 
 // GET /api/diagnostics: the dish-diagnostics.v1 file, redacted in
 // core/diagnostics_bundle before it leaves.
-static void diagnosticsRoute(SessionService& svc, const Request&, Response& res) {
+static void diagnosticsRoute(const RouteServices& services, const httplib::Server* clientApi,
+                             const Request&, Response& res) {
+    SessionService& svc = services.svc;
     const std::shared_ptr<const Config> cfg = g_configStore->current();
     satellite::DiagnosticsInput in;
     in.nowEpoch = static_cast<int64_t>(std::time(nullptr));
     in.version = SATELLITE_VERSION;
     in.build = SATELLITE_VERSION_DOTTED;
-    in.flavor = (g_updateService != nullptr) ? g_updateService->snapshot().platformId : "unknown";
+    in.flavor = (services.updates != nullptr) ? services.updates->snapshot().platformId : "unknown";
     in.deviceModel = hostPlatformName();
     in.os = hostPlatformName();
     in.arch = hostArch();
-    if (g_controllerDbService != nullptr) in.controllerDb = g_controllerDbService->status();
+    if (services.controllerDb != nullptr) in.controllerDb = services.controllerDb->status();
     readDiagnosticsSessions(svc, *cfg, in);
     const uint64_t maxUs = g_maxLoopUs.load(std::memory_order_relaxed);
-    satellite::jsonParse(buildDebugJson(readDebugFields(svc, maxUs)), in.debug);
+    satellite::jsonParse(buildDebugJson(readDebugFields(svc, clientApi, maxUs)), in.debug);
     satellite::jsonParse(buildBackendStatusJson(), in.backends);
     satellite::jsonParse(satellite::serializeConfig(*cfg), in.config);
     in.log = recentLogLines();
@@ -624,7 +632,8 @@ static void logsRoute(const Request& req, Response& res) {
 }
 
 // One SSE tick: every stream the dashboard multiplexes, in one write.
-static std::string sseTick(SessionService& svc) {
+static std::string sseTick(const RouteServices& services) {
+    SessionService& svc = services.svc;
     StatusFields f;
     f.backendAvailable = svc.isBackendAvailable();
     f.backend = backendJsonObj(probeBackend());
@@ -637,22 +646,28 @@ static std::string sseTick(SessionService& svc) {
     // The dashboard renders one device-centric list, so it needs the paired
     // set on every tick, not just the live connections.
     frame += sseEvent("devices", buildDevicesJson(svc));
-    if (g_updateService != nullptr) {
-        frame += sseEvent("update", buildUpdateJson(g_updateService->snapshot()));
+    if (services.updates != nullptr) {
+        frame += sseEvent("update", buildUpdateJson(services.updates->snapshot()));
     }
     // Pushed each tick so the countdown ticks and a fresh tab sees current
     // state without a parallel /api/pin/status poll.
-    frame += sseEvent("pin", buildPinJson());
+    frame += sseEvent("pin", buildPinJson(services.pins));
     // Pushed each tick so the accept/deny panel appears the instant a dish asks.
     frame += sseEvent("pairRequests", buildPairRequestsJson());
     return frame;
 }
 
 // Admin server: web UI + admin API. Plain HTTP, 127.0.0.1, no auth.
-void registerAdminRoutes(httplib::Server& server, SessionService& svc) {
+void registerAdminRoutes(httplib::Server& server, const RouteServices& services,
+                         const httplib::Server* clientApi) {
+    SessionService& svc = services.svc;
+    PinRotation& pins = services.pins;
+    UpdateService* const updates = services.updates;
+    satellite::ControllerDbService* const controllerDb = services.controllerDb;
     const auto effects = std::make_shared<ConfigEffects>(ConfigEffectSinks{
         [](bool on) { setAutoStart(on); }, [](bool on) { crash::setEnabled(on); }});
-    const auto streams = std::make_shared<EventBroadcaster>([&svc] { return sseTick(svc); });
+    const auto streams =
+        std::make_shared<EventBroadcaster>([services] { return sseTick(services); });
     server.set_pre_routing_handler(guardOrigin);
     server.set_mount_point("/", g_webDir, httplib::Headers{{CACHE_CONTROL, NO_CACHE}});
     server.Get("/", redirectToDashboard);
@@ -670,20 +685,42 @@ void registerAdminRoutes(httplib::Server& server, SessionService& svc) {
     server.Post("/api/network/allow-public", allowPublicRoute);
     server.Post("/api/config",
                 [effects](const Request& req, Response& res) { configRoute(*effects, req, res); });
-    server.Get("/api/version", versionRoute);
+    server.Get("/api/version",
+               [updates](const Request& req, Response& res) { versionRoute(updates, req, res); });
 
-    server.Get("/api/updates/status", updatesStatusRoute);
-    server.Post("/api/updates/check", updatesCheckRoute);
-    server.Post("/api/updates/download", updatesDownloadRoute);
-    server.Post("/api/updates/repair", updatesRepairRoute);
-    server.Post("/api/updates/install", updatesInstallRoute);
-    server.Post("/api/updates/retry", updatesRetryRoute);
-    server.Post("/api/updates/cancel", updatesCancelRoute);
-    server.Post("/api/updates/skip", updatesSkipRoute);
-    server.Post("/api/updates/dismiss", updatesDismissRoute);
-    server.Post("/api/updates/preferences", updatesPreferencesRoute);
+    server.Get("/api/updates/status", [updates](const Request& req, Response& res) {
+        updatesStatusRoute(updates, req, res);
+    });
+    server.Post("/api/updates/check", [updates](const Request& req, Response& res) {
+        updatesCheckRoute(updates, req, res);
+    });
+    server.Post("/api/updates/download", [updates](const Request& req, Response& res) {
+        updatesDownloadRoute(updates, req, res);
+    });
+    server.Post("/api/updates/repair", [updates](const Request& req, Response& res) {
+        updatesRepairRoute(updates, req, res);
+    });
+    server.Post("/api/updates/install", [updates](const Request& req, Response& res) {
+        updatesInstallRoute(updates, req, res);
+    });
+    server.Post("/api/updates/retry", [updates](const Request& req, Response& res) {
+        updatesRetryRoute(updates, req, res);
+    });
+    server.Post("/api/updates/cancel", [updates](const Request& req, Response& res) {
+        updatesCancelRoute(updates, req, res);
+    });
+    server.Post("/api/updates/skip", [updates](const Request& req, Response& res) {
+        updatesSkipRoute(updates, req, res);
+    });
+    server.Post("/api/updates/dismiss", [updates](const Request& req, Response& res) {
+        updatesDismissRoute(updates, req, res);
+    });
+    server.Post("/api/updates/preferences", [updates](const Request& req, Response& res) {
+        updatesPreferencesRoute(updates, req, res);
+    });
 
-    server.Get("/api/pin/status", pinStatusRoute);
+    server.Get("/api/pin/status",
+               [&pins](const Request& req, Response& res) { pinStatusRoute(pins, req, res); });
     server.Get("/api/pair/requests", pairRequestsRoute);
     server.Post("/api/pair/respond", pairRespondRoute);
 
@@ -692,8 +729,9 @@ void registerAdminRoutes(httplib::Server& server, SessionService& svc) {
     server.Delete(R"(/api/devices/([^/]+))",
                   [&svc](const Request& req, Response& res) { unpairDeviceRoute(svc, req, res); });
     server.Get("/api/server/capabilities", capabilitiesRoute);
-    server.Get("/api/debug",
-               [&svc](const Request& req, Response& res) { debugRoute(svc, req, res); });
+    server.Get("/api/debug", [&svc, clientApi](const Request& req, Response& res) {
+        debugRoute(svc, clientApi, req, res);
+    });
     server.Get("/api/connections",
                [&svc](const Request& req, Response& res) { connectionsRoute(svc, req, res); });
     server.Delete(R"(/api/connections/(\w+))", [&svc](const Request& req, Response& res) {
@@ -701,10 +739,15 @@ void registerAdminRoutes(httplib::Server& server, SessionService& svc) {
     });
     server.Post(R"(/api/connections/(\w+)/controllers/(\d+)/test)",
                 [&svc](const Request& req, Response& res) { testControllerRoute(svc, req, res); });
-    server.Get("/api/diagnostics",
-               [&svc](const Request& req, Response& res) { diagnosticsRoute(svc, req, res); });
-    server.Get("/api/controller-db/status", controllerDbStatusRoute);
-    server.Post("/api/controller-db/check", controllerDbCheckRoute);
+    server.Get("/api/diagnostics", [services, clientApi](const Request& req, Response& res) {
+        diagnosticsRoute(services, clientApi, req, res);
+    });
+    server.Get("/api/controller-db/status", [controllerDb](const Request& req, Response& res) {
+        controllerDbStatusRoute(controllerDb, req, res);
+    });
+    server.Post("/api/controller-db/check", [controllerDb](const Request& req, Response& res) {
+        controllerDbCheckRoute(controllerDb, req, res);
+    });
     server.Get("/api/logs", logsRoute);
     serveEventStreams(server, "/api/events", streams);
 }

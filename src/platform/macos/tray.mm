@@ -20,6 +20,8 @@
 #include <cstdio>
 
 @interface SatelliteTrayTarget : NSObject <UNUserNotificationCenterDelegate>
+// `updates` backs the update item and outlives the run loop.
+- (instancetype)initWithUpdates:(UpdateService*)updates;
 - (void)openUI:(id)sender;
 - (void)donate:(id)sender;
 - (void)updateAction:(id)sender;
@@ -82,7 +84,15 @@ static void promptForPairing(const std::string& deviceId) {
     }
 }
 
-@implementation SatelliteTrayTarget
+@implementation SatelliteTrayTarget {
+    UpdateService* updates_;
+}
+
+- (instancetype)initWithUpdates:(UpdateService*)updates {
+    self = [super init];
+    if (self != nil) updates_ = updates;
+    return self;
+}
 
 - (void)openUI:(id)sender {
     NSString* url =
@@ -97,15 +107,14 @@ static void promptForPairing(const std::string& deviceId) {
 }
 
 - (void)updateAction:(id)sender {
-    if (g_updateService == nullptr) return;
-    UpdateStatusSnapshot s = g_updateService->snapshot();
+    const UpdateStatusSnapshot s = updates_->snapshot();
     if (s.state == UpdateState::Downloaded && s.info.available) {
-        g_updateService->requestInstall();
+        updates_->requestInstall();
     } else if (s.state == UpdateState::UpdateAvailable && s.info.available &&
                s.info.installMethod == InstallMethod::SelfInstall) {
-        g_updateService->requestDownload();
+        updates_->requestDownload();
     } else {
-        g_updateService->requestCheck(/*userInitiated=*/true);
+        updates_->requestCheck(/*userInitiated=*/true);
     }
     NSString* url = [NSString
         stringWithFormat:@"http://localhost:%d/settings", g_configStore->current()->webPort];
@@ -136,21 +145,18 @@ static void promptForPairing(const std::string& deviceId) {
 
     // Label tracks state. Disabled while in flight.
     NSString* updateTitle = @"Check for Updates…";
-    BOOL updateEnabled = (g_updateService != nullptr);
-    if (g_updateService != nullptr) {
-        UpdateStatusSnapshot s = g_updateService->snapshot();
-        if (s.state == UpdateState::Downloaded && s.info.available) {
-            updateTitle = [NSString stringWithFormat:@"Install Update %s", s.info.version.c_str()];
-        } else if (s.state == UpdateState::UpdateAvailable && s.info.available) {
-            updateTitle =
-                [NSString stringWithFormat:@"Download Update %s…", s.info.version.c_str()];
-        } else if (s.state == UpdateState::Downloading || s.state == UpdateState::Verifying) {
-            updateTitle = @"Downloading update…";
-            updateEnabled = NO;
-        } else if (s.state == UpdateState::Checking) {
-            updateTitle = @"Checking for updates…";
-            updateEnabled = NO;
-        }
+    BOOL updateEnabled = YES;
+    const UpdateStatusSnapshot s = updates_->snapshot();
+    if (s.state == UpdateState::Downloaded && s.info.available) {
+        updateTitle = [NSString stringWithFormat:@"Install Update %s", s.info.version.c_str()];
+    } else if (s.state == UpdateState::UpdateAvailable && s.info.available) {
+        updateTitle = [NSString stringWithFormat:@"Download Update %s…", s.info.version.c_str()];
+    } else if (s.state == UpdateState::Downloading || s.state == UpdateState::Verifying) {
+        updateTitle = @"Downloading update…";
+        updateEnabled = NO;
+    } else if (s.state == UpdateState::Checking) {
+        updateTitle = @"Checking for updates…";
+        updateEnabled = NO;
     }
     NSMenuItem* updateItem = [[NSMenuItem alloc] initWithTitle:updateTitle
                                                         action:@selector(updateAction:)
@@ -198,13 +204,13 @@ static void promptForPairing(const std::string& deviceId) {
 
 @end
 
-void addTrayIcon() {
+void addTrayIcon(UpdateService& updates) {
     g_statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     NSStatusBarButton* btn = [g_statusItem button];
     [btn setTitle:@"🛰"];
     [btn setToolTip:@(APP_TITLE)];
 
-    g_target = [[SatelliteTrayTarget alloc] init];
+    g_target = [[SatelliteTrayTarget alloc] initWithUpdates:&updates];
     [g_target rebuildMenu];
 
     UNUserNotificationCenter* center = notificationCenter();

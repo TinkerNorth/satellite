@@ -2,11 +2,13 @@
 #pragma once
 #include "app/app_state.h"
 #include "net/net_compat.h"
-
-class SessionService;
+#include "net/route_services.h"
 
 // Registers the loopback admin surface (web UI mount, SPA fallbacks, /api/*
 // admin routes, SSE) on `server`. Extracted from adminHttpThread (D10);
 // webserver.cpp keeps server lifecycle (port, listen) only. Tests register
 // the same routes on a loopback instance.
-void registerAdminRoutes(httplib::Server& server, SessionService& svc);
+// `clientApi` is the client API's server, whose state the debug page reports;
+// null where there is none.
+void registerAdminRoutes(httplib::Server& server, const RouteServices& services,
+                         const httplib::Server* clientApi);

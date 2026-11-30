@@ -544,9 +544,8 @@ struct MockLog : ILogPort {
     }
 };
 
-static const uint8_t TEST_KEY[CRYPTO_KEY_SIZE] = {1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
-                                                  12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
-                                                  23, 24, 25, 26, 27, 28, 29, 30, 31, 32};
+static const CryptoKey TEST_KEY = {1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15, 16,
+                                   17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32};
 
 static ControllerDescriptor makeDesc(uint8_t idx, uint8_t type = CONTROLLER_TYPE_XBOX,
                                      uint16_t caps = 0, uint8_t touchpadMode = TOUCHPAD_MODE_OFF) {
@@ -670,7 +669,7 @@ static void test_upsert_idempotent_stableConnectionId_rotatingToken() {
     auto snap = svc.getConnectionsSnapshot();
     EXPECT_EQ((int)snap.connections.size(), 1);
     // The old token is dead, the new one routes.
-    uint8_t key[CRYPTO_KEY_SIZE];
+    CryptoKey key{};
     uint32_t ctr = 0;
     EXPECT(!svc.getDecryptInfo(r1.token, key, ctr));
     EXPECT(svc.getDecryptInfo(r2.token, key, ctr));
@@ -703,7 +702,7 @@ static void test_upsert_saltAndCounterRotate() {
     // Advance the counter as packets would.
     svc.updatePostDecryptV4(r1.token, 42, 0x0100007f, 5555);
     auto r2 = upsert(svc);
-    uint8_t key[CRYPTO_KEY_SIZE];
+    CryptoKey key{};
     uint32_t ctr = 999;
     EXPECT(svc.getDecryptInfo(r2.token, key, ctr));
     EXPECT_EQ(ctr, (uint32_t)0); // replay window restarts with the fresh key
@@ -718,7 +717,7 @@ static void test_replay_seenFlagStartsClear() {
     SessionService svc(vigem, client, log);
 
     auto r = upsert(svc);
-    uint8_t key[CRYPTO_KEY_SIZE];
+    CryptoKey key{};
     uint32_t ctr = 999;
     bool seen = true;
     EXPECT(svc.getDecryptInfo(r.token, key, ctr, &seen));
@@ -736,7 +735,7 @@ static void test_replay_counterZeroMarksSeen() {
     auto r = upsert(svc);
     svc.updatePostDecryptV4(r.token, 0, 0x0100007f, 5555);
 
-    uint8_t key[CRYPTO_KEY_SIZE];
+    CryptoKey key{};
     uint32_t ctr = 999;
     bool seen = false;
     EXPECT(svc.getDecryptInfo(r.token, key, ctr, &seen));
@@ -755,7 +754,7 @@ static void test_replay_gamepadPathMarksSeen() {
     const InputReport rpt{};
     EXPECT(svc.handleGamepadDataAndUpdate(r.token, 0, 0x0100007f, 4242, 0, rpt));
 
-    uint8_t key[CRYPTO_KEY_SIZE];
+    CryptoKey key{};
     uint32_t ctr = 999;
     bool seen = false;
     EXPECT(svc.getDecryptInfo(r.token, key, ctr, &seen));
@@ -773,7 +772,7 @@ static void test_replay_rotationClearsSeen() {
     svc.updatePostDecryptV4(r1.token, 7, 0x0100007f, 5555);
     auto r2 = upsert(svc);
 
-    uint8_t key[CRYPTO_KEY_SIZE];
+    CryptoKey key{};
     uint32_t ctr = 999;
     bool seen = true;
     EXPECT(svc.getDecryptInfo(r2.token, key, ctr, &seen));
@@ -796,16 +795,16 @@ static void test_upsert_keyDeriverIsUsed() {
         });
 
     auto r = upsert(svc);
-    uint8_t key[CRYPTO_KEY_SIZE];
+    CryptoKey key{};
     uint32_t ctr = 0;
     EXPECT(svc.getDecryptInfo(r.token, key, ctr));
-    uint8_t expected[CRYPTO_KEY_SIZE];
-    for (int i = 0; i < CRYPTO_KEY_SIZE; i++) {
+    CryptoKey expected{};
+    for (size_t i = 0; i < expected.size(); i++) {
         expected[i] =
             bits::lowByte(bits::u32(TEST_KEY[i]) ^ r.sessionSalt[i % 8] ^ (r.token & 0xFFU));
     }
-    EXPECT(std::memcmp(key, expected, CRYPTO_KEY_SIZE) == 0);
-    EXPECT(std::memcmp(key, TEST_KEY, CRYPTO_KEY_SIZE) != 0);
+    EXPECT(key == expected);
+    EXPECT(key != TEST_KEY);
 }
 
 static void test_upsert_defaultDeriverCopiesPairingKey() {
@@ -816,10 +815,10 @@ static void test_upsert_defaultDeriverCopiesPairingKey() {
     SessionService svc(vigem, client, log);
 
     auto r = upsert(svc);
-    uint8_t key[CRYPTO_KEY_SIZE];
+    CryptoKey key{};
     uint32_t ctr = 0;
     EXPECT(svc.getDecryptInfo(r.token, key, ctr));
-    EXPECT(std::memcmp(key, TEST_KEY, CRYPTO_KEY_SIZE) == 0);
+    EXPECT(key == TEST_KEY);
 }
 
 static void test_upsert_keyCopiedNotAliased() {
@@ -829,14 +828,13 @@ static void test_upsert_keyCopiedNotAliased() {
     MockLog log;
     SessionService svc(vigem, client, log);
 
-    uint8_t volatileKey[CRYPTO_KEY_SIZE];
-    std::memcpy(volatileKey, TEST_KEY, CRYPTO_KEY_SIZE);
+    CryptoKey volatileKey = TEST_KEY;
     auto r = svc.upsertSession("dev1", "D", "1.1.1.1", volatileKey, {}, false);
-    std::memset(volatileKey, 0xEE, CRYPTO_KEY_SIZE);
-    uint8_t key[CRYPTO_KEY_SIZE];
+    volatileKey.fill(0xEE);
+    CryptoKey key{};
     uint32_t ctr = 0;
     EXPECT(svc.getDecryptInfo(r.token, key, ctr));
-    EXPECT(std::memcmp(key, TEST_KEY, CRYPTO_KEY_SIZE) == 0);
+    EXPECT(key == TEST_KEY);
 }
 
 static void test_upsert_firstPlugCarriesFinalType() {
@@ -2024,7 +2022,7 @@ static void test_fusedHotPath() {
     EXPECT(svc.handleGamepadDataAndUpdate(r.token, 5, 0x0100007f, 4242, 0, rpt));
     svc.handleHeartbeat(r.token);
     EXPECT_EQ(client.lastAckAddr, packClientAddr(0x0100007f, 4242));
-    uint8_t key[CRYPTO_KEY_SIZE];
+    CryptoKey key{};
     uint32_t ctr = 0;
     svc.getDecryptInfo(r.token, key, ctr);
     EXPECT_EQ(ctr, (uint32_t)5);
@@ -2066,7 +2064,7 @@ static void test_fusedHotPath_guards() {
     EXPECT(!svc.handleGamepadDataAndUpdate(r.token, 7, 0x0100007f, 1, 0, rpt));
     svc.handleHeartbeat(r.token);
     EXPECT_EQ(client.lastAckAddr, packClientAddr(0x0100007f, 1));
-    uint8_t key[CRYPTO_KEY_SIZE];
+    CryptoKey key{};
     uint32_t ctr = 0;
     svc.getDecryptInfo(r.token, key, ctr);
     EXPECT_EQ(ctr, (uint32_t)7);

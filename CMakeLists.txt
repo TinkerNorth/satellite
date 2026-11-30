@@ -1190,6 +1190,7 @@ satellite_add_pure_test(test_byte_order tests/test_byte_order.cpp)
 satellite_add_pure_test(test_hex tests/test_hex.cpp)
 satellite_add_pure_test(test_sony_buttons tests/test_sony_buttons.cpp)
 satellite_add_pure_test(test_wire_stats tests/test_wire_stats.cpp)
+satellite_add_pure_test(test_xdg_base_dir tests/test_xdg_base_dir.cpp)
 satellite_add_pure_test(test_unknown_token_log tests/test_unknown_token_log.cpp)
 satellite_add_pure_test(test_bits tests/test_bits.cpp)
 satellite_add_pure_test(test_byte_boundaries tests/test_byte_boundaries.cpp)
@@ -1312,7 +1313,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
 
     # Portable PIN-rotation + shared-crypto-helper suite (net/pin_rotation.cpp,
     # the D11 hoist): runs on every lane so no platform can drift its own copy
-    # again. SATELLITE_BUILD_TESTS gates the backdatePinClockForTest seam.
+    # again. SATELLITE_BUILD_TESTS gates the backdateClockForTest seam.
     satellite_add_pure_test(test_pin_rotation
         tests/test_pin_rotation.cpp
         src/net/pin_rotation.cpp
@@ -1812,7 +1813,7 @@ if(APPLE)
     target_include_directories(test_macos_platform SYSTEM PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/lib
     )
-    # SATELLITE_BUILD_TESTS gates the backdatePinClockForTest seam and elides
+    # SATELLITE_BUILD_TESTS gates the backdateClockForTest seam and elides
     # launchctl registration (see the linux platform suite for the pattern).
     target_compile_definitions(test_macos_platform PRIVATE
         CPPHTTPLIB_NO_EXCEPTIONS

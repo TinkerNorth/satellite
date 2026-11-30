@@ -133,8 +133,9 @@ std::string readFile(const std::string& path) {
     return {(std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()};
 }
 
-std::shared_ptr<const satellite::ControllerDbSnapshot> activeControllerDb() {
-    if (g_controllerDbService != nullptr) return g_controllerDbService->active();
+std::shared_ptr<const satellite::ControllerDbSnapshot>
+activeControllerDb(const satellite::ControllerDbService* controllerDb) {
+    if (controllerDb != nullptr) return controllerDb->active();
     return std::make_shared<const satellite::ControllerDbSnapshot>();
 }
 
