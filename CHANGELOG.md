@@ -5,6 +5,12 @@ The protocol itself is specified in [`docs/contract.md`](docs/contract.md).
 
 ## [Unreleased]
 
+### Changed
+
+- The README's table of apps says where Dish for iOS is, now that its first
+  release exists: not on the App Store yet, with an unsigned IPA on GitHub.
+  `SECURITY.md` names the versions the Dish apps released on 2026-12-01.
+
 ## 2.4.0
 
 Arch and Fedora users can install Satellite from its repositories again, and
