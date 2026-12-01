@@ -89,12 +89,12 @@ Out of scope:
 
 | Repo | Supported | Notes |
 |---|---|---|
-| `satellite` | latest minor on `main` (2.4.0 today); previous minor for 90 days | Windows is the canonical target; Linux is supported; macOS ships as a stub with no virtual gamepad (an unentitled build falls back to an inert backend) that runs only where Homebrew's libsodium, OpenSSL and opus are installed |
-| `dish-android` | latest minor on `main` (2.8.2 today); previous minor for 90 days | minSdk 24 |
-| `dish-ios` | latest minor on `main` (1.1.0 today); previous minor for 90 days | iOS 26.0+ |
-| `dish-mac` | latest minor on `main` (1.5.0 today); previous minor for 90 days | macOS 13+ |
-| `dish-windows` | latest minor on `main` (2.9.0 today); previous minor for 90 days | Windows 10 1809 (build 17763)+ |
-| `dish-linux` | latest minor on `main` (2.9.0 today); previous minor for 90 days | tracks the oldest LTS the release CI builds against |
+| `satellite` | latest minor on `main` (2.4.x); previous minor for 90 days | Windows is the canonical target; Linux is supported; macOS ships as a stub with no virtual gamepad (an unentitled build falls back to an inert backend) that runs only where Homebrew's libsodium, OpenSSL and opus are installed |
+| `dish-android` | latest minor on `main` (2.8.x); previous minor for 90 days | minSdk 24 |
+| `dish-ios` | latest minor on `main` (1.1.x); previous minor for 90 days | iOS 26.0+ |
+| `dish-mac` | latest minor on `main` (1.5.x); previous minor for 90 days | macOS 13+ |
+| `dish-windows` | latest minor on `main` (2.9.x); previous minor for 90 days | Windows 10 1809 (build 17763)+ |
+| `dish-linux` | latest minor on `main` (2.9.x); previous minor for 90 days | tracks the oldest LTS the release CI builds against |
 
 Patch releases (`X.Y.Z+1`) are issued on demand for the latest minor;
 the previous minor only receives backports for high/critical fixes.

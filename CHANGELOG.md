@@ -10,6 +10,9 @@ The protocol itself is specified in [`docs/contract.md`](docs/contract.md).
 - The README's table of apps says where Dish for iOS is, now that its first
   release exists: not on the App Store yet, with an unsigned IPA on GitHub.
   `SECURITY.md` names the versions the Dish apps released on 2026-12-01.
+- `SECURITY.md`'s table of supported versions names each product's minor
+  (2.4.x, 1.5.x) instead of one exact release, so a patch release of a Dish
+  app no longer leaves the table a version behind.
 
 ## 2.4.0
 
