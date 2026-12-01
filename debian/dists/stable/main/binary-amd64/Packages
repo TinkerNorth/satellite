@@ -439,3 +439,24 @@ Description: Low-latency Xbox controller forwarding over the network
   Includes a system-tray icon and a web UI at http://localhost:9877
  for pairing, configuration, and status.
 
+Package: satellite
+Architecture: amd64
+Version: 2.4.0
+Priority: optional
+Section: utils
+Maintainer: TinkerNorth <security@tinkernorth.com>
+Installed-Size: 3001
+Depends: libayatana-appindicator3-1 (>= 0.4.90), libc6 (>= 2.38), libcurl4t64 (>= 7.16.2), libgcc-s1 (>= 3.3.1), libglib2.0-0t64 (>= 2.30.0), libgtk-3-0t64 (>= 3.0.0), libnotify4 (>= 0.7.0), libopus0 (>= 1.1), libsodium23 (>= 1.0.12), libssl3t64 (>= 3.0.0), libstdc++6 (>= 13.1)
+Filename: pool/main/s/satellite/satellite_2.4.0_amd64.deb
+Size: 1133782
+MD5sum: 2af240df9fbdc108280fd5c3e7e85256
+SHA1: 02c9782294976c34bcddca6c56b5d9c037e10737
+SHA256: 4e1b7b69c259c1f0270c97ec0a7b7de74d2e9a9d25298a5965f146e136284082
+SHA512: 4295d5715e17cad38902f61dce510462a7b757719246b55deb02ad6f5dba916e5e176fddda73123e0d2f4e62ab703e49fb86e2a2e20ac2b731474d03792fccd3
+Homepage: https://github.com/TinkerNorth/satellite
+Description: Low-latency Xbox controller forwarding over the network
+ Captures physical Xbox controller input on one machine and injects
+  it as a virtual Xbox 360 controller on another via /dev/uinput.
+  Includes a system-tray icon and a web UI at http://localhost:9877
+ for pairing, configuration, and status.
+
