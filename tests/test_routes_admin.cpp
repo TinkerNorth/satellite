@@ -270,7 +270,8 @@ int main() {
         }
         {
             TEST("SPA fallbacks serve index.html and /donate redirects to /support");
-            for (const char* p : {"/dashboard", "/settings", "/debug", "/logs", "/support"}) {
+            for (const char* p :
+                 {"/dashboard", "/settings", "/debug", "/diagnostics", "/logs", "/support"}) {
                 auto res = cli.Get(p);
                 EXPECT(res && res->status == 200);
                 if (res) EXPECT(res->body.find("satellite-test-spa") != std::string::npos);

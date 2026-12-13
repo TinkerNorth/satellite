@@ -6,3 +6,7 @@ function initDonate() {
     if (key) el.innerHTML = window.t(key);
   });
 }
+
+if (typeof registerView === 'function') {
+  registerView('view-donate', { enter: initDonate });
+}

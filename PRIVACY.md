@@ -1,6 +1,6 @@
 # Satellite: Privacy Policy
 
-**Effective date:** 2026-11-22.
+**Effective date:** 2026-12-13.
 **Canonical copy:** this file, at
 [`https://github.com/TinkerNorth/satellite/blob/main/PRIVACY.md`](https://github.com/TinkerNorth/satellite/blob/main/PRIVACY.md).
 The privacy index on [dish.tinkernorth.com](https://dish.tinkernorth.com/privacy/)
@@ -199,8 +199,8 @@ builds to Sentry at release time. They describe the program, not you.
 
 ## 7. Diagnostics by email
 
-The Debug page has *Report a problem*. You pick what it is about, write what
-happened, and press *Save the file and write the email*. Satellite builds one
+The Diagnostics page has *Report a problem*. You pick what it is about, write what
+happened, and press *Save diagnostics file*. Satellite builds one
 file, `dish-diagnostics-satellite-<date>-<time>.json`, with your category and
 your words in it, and your browser saves it. Beside the button, *Email
 support@tinkernorth.com* opens your own mail app with a subject, your words

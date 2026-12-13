@@ -678,6 +678,7 @@ void registerAdminRoutes(httplib::Server& server, const RouteServices& services,
     server.Get("/dashboard", serveIndex);
     server.Get("/settings", serveIndex);
     server.Get("/debug", serveIndex);
+    server.Get("/diagnostics", serveIndex);
     server.Get("/logs", serveIndex);
     server.Get("/support", serveIndex);
     server.Get("/donate", redirectToSupport);

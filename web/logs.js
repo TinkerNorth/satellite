@@ -1,22 +1,92 @@
 let _logTimer = null;
 let _logSeq = 0;
 let _logEntries = [];
+let _logsListenersWired = false;
+
+function filterLogEntries() {
+  const showInfoEl = document.getElementById('log-show-info');
+  const showWarnEl = document.getElementById('log-show-warn');
+  const showErrorEl = document.getElementById('log-show-error');
+  const searchEl = document.getElementById('log-search');
+  const showInfo = showInfoEl ? showInfoEl.checked : true;
+  const showWarn = showWarnEl ? showWarnEl.checked : true;
+  const showError = showErrorEl ? showErrorEl.checked : true;
+  const search = searchEl ? searchEl.value.toLowerCase() : '';
+
+  return _logEntries.filter(e => {
+    if (e.level === 'info' && !showInfo) return false;
+    if (e.level === 'warn' && !showWarn) return false;
+    if (e.level === 'error' && !showError) return false;
+    if (search && !(e.message.toLowerCase().includes(search) ||
+                     e.source.toLowerCase().includes(search))) return false;
+    return true;
+  });
+}
+
+function formatLogTime(ts) {
+  return new Date(ts).toLocaleTimeString('en-US', {
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+async function copyVisibleLogs() {
+  const filtered = filterLogEntries();
+  if (filtered.length === 0) {
+    if (typeof showToast === 'function') showToast(t('diagnostics.logs.copy-empty'), 'warn');
+    return;
+  }
+  const text = filtered.map(e => {
+    const levelBadge = e.level === 'error' ? 'ERR' : e.level === 'warn' ? 'WRN' : 'INF';
+    return formatLogTime(e.ts) + ' [' + levelBadge + '] ' + e.source + ' ' + e.message;
+  }).join('\n');
+
+  try {
+    await navigator.clipboard.writeText(text);
+    if (typeof showToast === 'function') {
+      showToast(t('diagnostics.logs.copied', [filtered.length]), 'ok');
+    }
+  } catch (e) {
+    if (typeof showToast === 'function') showToast(t('diagnostics.logs.copy-failed'), 'error');
+  }
+}
+
+function wireLogsListenersOnce() {
+  if (_logsListenersWired) return;
+  _logsListenersWired = true;
+  ['log-show-info', 'log-show-warn', 'log-show-error'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('change', renderLogs);
+  });
+  const searchEl = document.getElementById('log-search');
+  if (searchEl) searchEl.addEventListener('input', renderLogs);
+  const copyBtn = document.getElementById('log-btn-copy');
+  if (copyBtn) copyBtn.addEventListener('click', copyVisibleLogs);
+}
 
 function initLogs() {
+  wireLogsListenersOnce();
   _logSeq = 0;
   _logEntries = [];
-  document.getElementById('log-entries').innerHTML = '<p class="hint">' + esc(t('logs.loading')) + '</p>';
-
-  ['log-show-info', 'log-show-warn', 'log-show-error'].forEach(id => {
-    document.getElementById(id).onchange = renderLogs;
-  });
-  document.getElementById('log-search').oninput = renderLogs;
+  const entriesEl = document.getElementById('log-entries');
+  if (entriesEl) {
+    entriesEl.innerHTML = '<p class="hint">' + esc(t('logs.loading')) + '</p>';
+  }
 
   fetchLogs();
-  clearInterval(_logTimer);
+  stopLogsPolling();
   _logTimer = setInterval(fetchLogs, 2000);
 
   fetchNetInfo('logs-netinfo');
+}
+
+function stopLogsPolling() {
+  if (_logTimer) {
+    clearInterval(_logTimer);
+    _logTimer = null;
+  }
 }
 
 async function fetchLogs() {
@@ -40,20 +110,10 @@ async function fetchLogs() {
 
 function renderLogs() {
   const container = document.getElementById('log-entries');
-  const showInfo = document.getElementById('log-show-info').checked;
-  const showWarn = document.getElementById('log-show-warn').checked;
-  const showError = document.getElementById('log-show-error').checked;
-  const search = document.getElementById('log-search').value.toLowerCase();
-  const autoScroll = document.getElementById('log-auto-scroll').checked;
-
-  const filtered = _logEntries.filter(e => {
-    if (e.level === 'info' && !showInfo) return false;
-    if (e.level === 'warn' && !showWarn) return false;
-    if (e.level === 'error' && !showError) return false;
-    if (search && !(e.message.toLowerCase().includes(search) ||
-                     e.source.toLowerCase().includes(search))) return false;
-    return true;
-  });
+  if (!container) return;
+  const autoScrollEl = document.getElementById('log-auto-scroll');
+  const autoScroll = autoScrollEl ? autoScrollEl.checked : false;
+  const filtered = filterLogEntries();
 
   if (filtered.length === 0) {
     container.innerHTML = '<p class="hint">' + esc(t('logs.empty.filtered')) + '</p>';
@@ -62,7 +122,7 @@ function renderLogs() {
 
   let html = '';
   for (const e of filtered) {
-    const ts = new Date(e.ts).toLocaleTimeString('en-US', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const ts = formatLogTime(e.ts);
     const levelClass = e.level === 'error' ? 'log-error' : e.level === 'warn' ? 'log-warn' : 'log-info';
     const levelBadge = e.level === 'error' ? 'ERR' : e.level === 'warn' ? 'WRN' : 'INF';
     html += `<div class="log-line ${levelClass}">` +
@@ -76,17 +136,13 @@ function renderLogs() {
 
   if (autoScroll) {
     const logContainer = document.getElementById('log-container');
-    logContainer.scrollTop = logContainer.scrollHeight;
+    if (logContainer) logContainer.scrollTop = logContainer.scrollHeight;
   }
 }
 
-// Stop polling when leaving the page.
-const _origShowView = showView;
-showView = function(id) {
-  if (id !== 'view-logs' && _logTimer) {
-    clearInterval(_logTimer);
-    _logTimer = null;
-  }
-  _origShowView(id);
-};
-
+if (typeof registerView === 'function') {
+  registerView('view-diagnostics', {
+    enter: initLogs,
+    leave: stopLogsPolling,
+  });
+}

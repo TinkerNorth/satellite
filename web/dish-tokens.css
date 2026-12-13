@@ -48,6 +48,20 @@
   --dish-session-pill-text: #e6ecff;
   --dish-mic-chip-live: #ff6b5c;
   --dish-pulse-hover: #ff8fc5;
+  --dish-pulse-on-fill: #ff8fc5;
+  --dish-primary-outline: #4fe3ff59;
+  --dish-success-outline: #22c55e59;
+  --dish-warning-outline: #f59e0b66;
+  --dish-error-outline: #ff6b5c73;
+  --dish-pulse-outline: #ff6fb566;
+  --dish-web-band-bg: #0a0e22;
+  --dish-web-support-bg: #0a0e22;
+  --dish-web-art-bg: #0c1027;
+  --dish-web-art-fg: #e6ecff;
+  --dish-web-art-border: #4fe3ff2e;
+  --dish-web-art-tile-bg: #131a3a;
+  --dish-web-header-scrim: #0c1027d9;
+  --dish-web-primary-hover: #7eeeff;
   --dish-satellite-log-info-bg: #1e3a5f;
   --dish-satellite-log-info-text: #60a5fa;
   --dish-satellite-log-warn-bg: #4a3728;
@@ -107,6 +121,20 @@
   --dish-session-pill-text: #0c1430;
   --dish-mic-chip-live: #c0392b;
   --dish-pulse-hover: #9a2e62;
+  --dish-pulse-on-fill: #9a2e62;
+  --dish-primary-outline: #0d748e59;
+  --dish-success-outline: #197b3959;
+  --dish-warning-outline: #91601966;
+  --dish-error-outline: #c0392b73;
+  --dish-pulse-outline: #b83b7766;
+  --dish-web-band-bg: #e7ecf6;
+  --dish-web-support-bg: #fdf2f7;
+  --dish-web-art-bg: #0c1027;
+  --dish-web-art-fg: #e6ecff;
+  --dish-web-art-border: #0c1027;
+  --dish-web-art-tile-bg: #0c1027;
+  --dish-web-header-scrim: #f2f4f8e0;
+  --dish-web-primary-hover: #0a5e73;
   --dish-satellite-log-info-bg: #dbeafe;
   --dish-satellite-log-info-text: #1d4ed8;
   --dish-satellite-log-warn-bg: #fef3c7;
@@ -167,6 +195,20 @@
     --dish-session-pill-text: #0c1430;
     --dish-mic-chip-live: #c0392b;
     --dish-pulse-hover: #9a2e62;
+    --dish-pulse-on-fill: #9a2e62;
+    --dish-primary-outline: #0d748e59;
+    --dish-success-outline: #197b3959;
+    --dish-warning-outline: #91601966;
+    --dish-error-outline: #c0392b73;
+    --dish-pulse-outline: #b83b7766;
+    --dish-web-band-bg: #e7ecf6;
+    --dish-web-support-bg: #fdf2f7;
+    --dish-web-art-bg: #0c1027;
+    --dish-web-art-fg: #e6ecff;
+    --dish-web-art-border: #0c1027;
+    --dish-web-art-tile-bg: #0c1027;
+    --dish-web-header-scrim: #f2f4f8e0;
+    --dish-web-primary-hover: #0a5e73;
     --dish-satellite-log-info-bg: #dbeafe;
     --dish-satellite-log-info-text: #1d4ed8;
     --dish-satellite-log-warn-bg: #fef3c7;
@@ -183,9 +225,14 @@
 }
 :root {
   --dish-font-sans:
-    -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+    system-ui, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
+    sans-serif;
   --dish-font-mono:
-    "Cascadia Mono", Consolas, "Noto Sans Mono", "DejaVu Sans Mono", monospace;
+    ui-monospace, "Cascadia Mono", "SF Mono", Consolas, "Noto Sans Mono",
+    "DejaVu Sans Mono", monospace;
+  --dish-font-editorial-body: Barlow, "Barlow Fallback", sans-serif;
+  --dish-font-editorial-heading:
+    "Barlow Semi Condensed", "Barlow Semi Condensed Fallback", sans-serif;
   --dish-type-display-size: 1.75rem;
   --dish-type-display-line: 2.25rem;
   --dish-type-display-weight: 600;
@@ -244,6 +291,9 @@
   --dish-radius-dialog: 10px;
   --dish-radius-pill: 999px;
   --dish-radius-bar: 2px;
+  --dish-radius-micro: 4px;
+  --dish-radius-web-card: 12px;
+  --dish-radius-web-panel: 16px;
   --dish-size-target-ios: 44px;
   --dish-size-target-android: 48px;
   --dish-size-target-pointer: 32px;
@@ -255,6 +305,8 @@
   --dish-size-glyph-xl: 40px;
   --dish-size-rail-compact: 48px;
   --dish-size-rail-expanded: 236px;
+  --dish-size-web-header: 56px;
+  --dish-size-web-header-compact: 44px;
   --dish-layout-window-medium: 600px;
   --dish-layout-window-expanded: 840px;
   --dish-layout-window-large: 1200px;
@@ -271,6 +323,8 @@
   --dish-layout-window-default-height: 660px;
   --dish-layout-desktop-card-width: 340px;
   --dish-layout-setup-column: 600px;
+  --dish-layout-satellite-rail-width: 360px;
+  --dish-layout-web-max-wide: 1080px;
   --dish-duration-instant: 80ms;
   --dish-duration-fast: 120ms;
   --dish-duration-normal: 250ms;

@@ -6,7 +6,7 @@ Dish is made of two parts. The Dish apps run on the device that holds your contr
 
 ## Download
 
-Satellite 2.4.0 is the current release. Every link below always points at the newest one.
+Satellite 2.5.0 is the current release. Every link below always points at the newest one.
 
 Windows 10 or 11 (x64): download **[SatelliteSetup.exe](https://github.com/TinkerNorth/satellite/releases/latest/download/SatelliteSetup.exe)** and run it. It installs Satellite and the drivers it needs, and from then on Satellite can update itself.
 
@@ -115,9 +115,9 @@ sha256sum --ignore-missing -c SHA256SUMS
 
 On Windows, `Get-FileHash .\SatelliteSetup.exe` in PowerShell gives the hash to compare with the line in `SHA256SUMS`. [SECURITY.md](SECURITY.md) has the signature and build provenance checks, and how to report a vulnerability.
 
-The Windows installer is not code-signed yet. I don't have a certificate, so 2.4.0 ships unsigned (the versioned copy on the release page is named `SatelliteSetup-2.4.0-unsigned.exe`), and SmartScreen will say the publisher is unknown. The checksum and its signature are how you can tell it came from this repository's release.
+The Windows installer is not code-signed yet. I don't have a certificate, so 2.5.0 ships unsigned (the versioned copy on the release page is named `SatelliteSetup-2.5.0-unsigned.exe`), and SmartScreen will say the publisher is unknown. The checksum and its signature are how you can tell it came from this repository's release.
 
-Satellite works on your own network and has no account, no analytics and no ads. Three things can leave your PC, and each has a switch in Settings: a daily check for a new version against GitHub, a check for a newer controller database at dish.tinkernorth.com, and, if Satellite crashes, one crash report to Sentry. Crash reports are on by default, and the Windows installer asks about them and the update check. Controller input and audio never leave your network. The diagnostics file on the Debug page is something you save and send yourself; Satellite never sends it. [PRIVACY.md](PRIVACY.md) says exactly what is stored and sent.
+Satellite works on your own network and has no account, no analytics and no ads. Three things can leave your PC, and each has a switch in Settings: a daily check for a new version against GitHub, a check for a newer controller database at dish.tinkernorth.com, and, if Satellite crashes, one crash report to Sentry. Crash reports are off by default (opt-in), and the Windows installer asks about them and the update check. Controller input and audio never leave your network. The diagnostics file on the Diagnostics page is something you save and send yourself; Satellite never sends it. [PRIVACY.md](PRIVACY.md) says exactly what is stored and sent.
 
 Satellite is licensed under the GNU Lesser General Public License v3.0 or later ([LICENSE](LICENSE), with [COPYING.GPL3](COPYING.GPL3)). The third-party components and their licences are in [THIRD_PARTY.md](THIRD_PARTY.md).
 
@@ -145,6 +145,6 @@ Where things are written down:
 
 ## Getting help
 
-If something doesn't work, open an issue at [github.com/TinkerNorth/satellite/issues](https://github.com/TinkerNorth/satellite/issues/new/choose). The most useful thing you can attach is the diagnostics file: on the dashboard's Debug page, use Report a problem, say what happened, and press Save the file and write the email. The file leaves out pairing keys, PINs, addresses and device names; read it before you attach it, it's plain JSON. If you'd rather write to me than open an issue, the Email support@tinkernorth.com link beside that button starts a mail with the details filled in; attach the file to it yourself.
+If something doesn't work, open an issue at [github.com/TinkerNorth/satellite/issues](https://github.com/TinkerNorth/satellite/issues/new/choose). The most useful thing you can attach is the diagnostics file: on the Diagnostics page, use Report a problem, say what happened, and press Save diagnostics file. The file leaves out pairing keys, PINs, addresses and device names; read it before you attach it, it's plain JSON. If you'd rather write to me than open an issue, the Email support@tinkernorth.com link beside that button starts a mail with the details filled in; attach the file to it yourself.
 
 Please also say which Satellite version you run and how you installed it, your operating system, which Dish app and version you use, and which controller. If the problem is in a Dish app rather than on the PC, its own repository is the better place. For a security problem, don't open a public issue; [SECURITY.md](SECURITY.md) says how to report it privately.

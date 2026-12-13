@@ -10,7 +10,6 @@ function setButtonLoading(btn, label) {
   const prevAria     = btn.getAttribute('aria-busy');
   btn.disabled = true;
   btn.setAttribute('aria-busy', 'true');
-  // 12px fits inside the 32x32 .btn-icon; 14px reads next to a text label.
   const size = btn.classList.contains('btn-icon') ? 12 : 14;
   btn.innerHTML = buttonLoaderHTML(size, label);
   return function restore() {
@@ -263,7 +262,7 @@ function batteryChip(ctrl) {
     };
   }
   const lvl = (typeof b.level === 'number') ? b.level : null;
-  const pct = (lvl === null) ? '—' : lvl + '%';
+  const pct = (lvl === null) ? '-' : lvl + '%';
 
   let cls = 'battery-ok';
   if (b.status === 'charging') {
@@ -431,6 +430,30 @@ function apiErrorText(res, fallback) {
   return detail ? fallback + ': ' + detail + '.' : fallback + '.';
 }
 
+// Pending Forget confirmation modal state.
+let pendingForgetDevice = null;
+
+function openForgetDeviceModal(id, name, isLive, triggerBtn) {
+  pendingForgetDevice = { id, triggerBtn };
+  const body = document.getElementById('forget-modal-body');
+  if (body) body.textContent = t('modal.forget.body', [name || id]);
+  const warning = document.getElementById('forget-modal-warning');
+  if (warning) warning.style.display = isLive ? 'block' : 'none';
+  openModal('forget-device-modal', {
+    initialFocusId: 'forget-modal-cancel',
+    onClose: () => { pendingForgetDevice = null; },
+  });
+}
+
+function confirmForgetDevice() {
+  const target = pendingForgetDevice;
+  pendingForgetDevice = null;
+  closeModal('forget-device-modal', true);
+  if (target && target.id) {
+    removeDevice(target.id, target.triggerBtn);
+  }
+}
+
 // initDashboard() runs on every nav to /dashboard, but the elements it binds
 // are static, so attach their listeners exactly once.
 let dashboardListenersWired = false;
@@ -448,13 +471,10 @@ function initDashboard() {
     if (pairList) pairList.addEventListener('click', handlePairRequestClick);
     const driverActs = document.getElementById('driver-banner-actions');
     if (driverActs) driverActs.addEventListener('click', handleDriverBannerClick);
-    const pairBadge = document.getElementById('pair-badge');
-    if (pairBadge) {
-      pairBadge.addEventListener('click', () => {
-        const sec = document.getElementById('pair-request-section');
-        if (sec) sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      });
-    }
+    const forgetCancel = document.getElementById('forget-modal-cancel');
+    if (forgetCancel) forgetCancel.addEventListener('click', () => closeModal('forget-device-modal'));
+    const forgetConfirm = document.getElementById('forget-modal-confirm');
+    if (forgetConfirm) forgetConfirm.addEventListener('click', confirmForgetDevice);
     dashboardListenersWired = true;
   }
   startSSE();
@@ -501,6 +521,9 @@ async function dashRenderNetWarning() {
 // Shows the bar loader while the live stream reconnects, so the dashboard
 // doesn't silently go stale. Mounts lazily on first need.
 function setSseReconnecting(on) {
+  if (typeof updateShellStatus === 'function') {
+    updateShellStatus({ reconnecting: !!on });
+  }
   const slot = document.getElementById('dashboard-sse-reconnect');
   if (!slot) return;
   if (on) {
@@ -625,6 +648,9 @@ function resumeSSE() {
 document.addEventListener('visibilitychange', onSseVisibilityChange);
 
 function updateStatus(d) {
+  if (typeof updateShellStatus === 'function' && typeof d.listening === 'boolean') {
+    updateShellStatus({ listening: d.listening });
+  }
   if (d.backend) {
     updateBackendPanel(d.backend, d.backendAvailable);
   }
@@ -653,6 +679,9 @@ function updateSlotMeter(usedSlots, maxSlots) {
   }
   if (fillEl) {
     fillEl.style.width = (cap > 0 ? (used / cap) * 100 : 0) + '%';
+  }
+  if (typeof updateShellStatus === 'function') {
+    updateShellStatus({ usedSlots: used, maxSlots: cap });
   }
 }
 
@@ -694,6 +723,9 @@ function updateConnections(d) {
         const stateText = controllerStateLabel(stateKey);
         const ctrlHeading = t('controllers.controller-num', [ctrl.controllerIndex]);
         const serialLabel = t('controllers.serial');
+        const backendChip = ctrl.backend
+          ? ` <span class="meta-chip meta-chip-primary" title="${esc(t('controllers.backend.tip', [ctrl.backend]))}">${esc(ctrl.backend)}</span>`
+          : '';
         // A pad on a stalling connection is about to die with it; tag the row
         // so it can't masquerade as a healthy duplicate.
         const staleTag = ctrl.connState === 'notResponding'
@@ -705,7 +737,7 @@ function updateConnections(d) {
             <img class="ctrl-type-icon" src="img/icons/ctrl-${esc(ctrlArt)}.svg" alt="${esc(ctrlLabel)}" title="${esc(ctrlLabel)}"
                  onerror="this.onerror=null;this.src='img/icons/gamepad_outline.svg'">
             <div class="ctrl-info">
-              <span class="ctrl-name"><span class="ctrl-dot ${controllerDotClass(ok, stateKey)}"></span>${esc(ctrlHeading)} · ${esc(ctrlLabel)}${staleTag}</span>
+              <span class="ctrl-name"><span class="ctrl-dot ${controllerDotClass(ok, stateKey)}"></span>${esc(ctrlHeading)} · ${esc(ctrlLabel)}${backendChip}${staleTag}</span>
               <span class="ctrl-meta">${esc(ctrl.deviceName)} · ${esc(serialLabel)} ${ctrl.serialNo} · <span class="ctrl-state state-${esc(stateKey)}">${esc(stateText)}</span>${controllerNotes(ctrl)}</span>
               <span class="ctrl-meta ctrl-last-output">${esc(lastGameOutputText(ctrl))}</span>
               <div class="ctrl-test-row">
@@ -752,18 +784,17 @@ async function disconnectConn(connId, btn) {
     }
     hideDashError();
     // Don't restore() on success: the SSE `connections` tick removes the row,
-    // and restoring would flash the glyph back first.
+    // and restoring would flash the label back first.
   } catch (e) {
     restore();
   }
 }
 
-
 function updatePinPanel(s) {
   const cur = document.getElementById('pin-current');
   const prev = document.getElementById('pin-previous');
-  if (cur) cur.textContent = (s && s.currentPin) ? s.currentPin : '—';
-  if (prev) prev.textContent = (s && s.previousPin) ? s.previousPin : '—';
+  if (cur) cur.textContent = (s && s.currentPin) ? s.currentPin : '-';
+  if (prev) prev.textContent = (s && s.previousPin) ? s.previousPin : '-';
   const hint = document.getElementById('pin-hint');
   if (!hint) return;
   if (s && s.state === 'paired') {
@@ -777,7 +808,7 @@ function updatePinPanel(s) {
 }
 
 // One row per in-flight request; the operator compares the PIN against the
-// device's screen and accepts/denies.
+// device's screen and accepts/declines.
 function updatePairRequests(list) {
   const section = document.getElementById('pair-request-section');
   const el = document.getElementById('pair-request-list');
@@ -812,8 +843,8 @@ function updatePairRequests(list) {
         </div>
         <span class="pair-request-pin">${esc(r.pin || '')}</span>
         <div class="device-actions">
-          <button class="btn btn-save" type="button" data-act="pair-accept" data-id="${esc(r.deviceId)}">${esc(acceptLabel)}</button>
-          <button class="btn btn-undo" type="button" data-act="pair-deny" data-id="${esc(r.deviceId)}">${esc(denyLabel)}</button>
+          <button class="btn btn-save btn-compact" type="button" data-act="pair-accept" data-id="${esc(r.deviceId)}">${esc(acceptLabel)}</button>
+          <button class="btn btn-undo btn-compact" type="button" data-act="pair-deny" data-id="${esc(r.deviceId)}">${esc(denyLabel)}</button>
         </div>
       </div>`;
   }).join('');
@@ -860,7 +891,7 @@ function renderDeviceList() {
   }
   const conns = (g_lastConnections && Array.isArray(g_lastConnections.connections))
     ? g_lastConnections.connections : [];
-  const removeLb = t('devices.remove');
+  const forgetLb = t('devices.forget');
   const disconnectLb = t('connections.disconnect');
   setHTML(el, devs.map(d => {
     const conn = conns.find(c => c.deviceId === d.id) || null;
@@ -876,9 +907,13 @@ function renderDeviceList() {
     } else {
       meta = `${esc(d.lastIP)} · ${esc(d.pairedAt)}`;
     }
-    // Kick only renders for a live session; unpair always.
+    // Disconnect only renders for a live session; Forget opens confirmation modal.
     const kickBtn = conn
-      ? `<button class="btn-icon" type="button" data-act="disconnect" data-conn-id="${esc(conn.connectionId)}" title="${esc(disconnectLb)}"><img src="img/icons/close_x.svg" alt="${esc(disconnectLb)}" class="emoji-icon"></button>`
+      ? `<button class="btn btn-undo btn-compact" type="button" data-act="disconnect" data-conn-id="${esc(conn.connectionId)}"><img src="img/icons/power.svg" alt="" class="emoji-icon"><span>${esc(disconnectLb)}</span></button>`
+      : '';
+    // Explicit Mouse grant chip when protocol v5 session holds mouse control.
+    const mouseChip = (conn && conn.mouseControlGranted === true)
+      ? ` <span class="device-state state-mouse" title="${esc(t('devices.mouse.tip'))}">${esc(t('devices.mouse.badge'))}</span>`
       : '';
     // An in-range but older session still works; the chip says an app update
     // gets it the newest features (mirror of the app's satellite-update chip).
@@ -890,12 +925,12 @@ function renderDeviceList() {
     <div class="device-item">
       <img class="device-glyph" src="img/icons/${esc(stateIcon)}" alt="">
       <div class="device-info">
-        <span class="device-name">${esc(d.name)} <span class="device-state state-${esc(stateKey)}">${esc(stateText)}</span>${updateChip}</span>
+        <span class="device-name">${esc(d.name)} <span class="device-state state-${esc(stateKey)}">${esc(stateText)}</span>${mouseChip}${updateChip}</span>
         <span class="device-meta">${meta}</span>
       </div>
       <div class="device-actions">
         ${kickBtn}
-        <button class="btn-icon btn-danger" type="button" data-act="remove-device" data-id="${esc(d.id)}" title="${esc(removeLb)}"><img src="img/icons/close_x.svg" alt="${esc(removeLb)}" class="emoji-icon"></button>
+        <button class="btn btn-danger btn-compact" type="button" data-act="forget-device" data-id="${esc(d.id)}" data-name="${esc(d.name)}" data-live="${conn ? '1' : '0'}">${esc(forgetLb)}</button>
       </div>
     </div>`;
   }).join(''));
@@ -916,8 +951,13 @@ async function loadDevices() {
 function handleDeviceListClick(e) {
   const btn = e.target.closest('[data-act]');
   if (!btn) return;
-  if (btn.dataset.act === 'remove-device') {
-    removeDevice(btn.getAttribute('data-id') || '', btn);
+  if (btn.dataset.act === 'forget-device') {
+    openForgetDeviceModal(
+      btn.getAttribute('data-id') || '',
+      btn.getAttribute('data-name') || '',
+      btn.getAttribute('data-live') === '1',
+      btn
+    );
   } else if (btn.dataset.act === 'disconnect') {
     disconnectConn(btn.getAttribute('data-conn-id') || '', btn);
   }
@@ -934,7 +974,6 @@ async function removeDevice(id, btn) {
       return;
     }
     hideDashError();
-    // Don't restore(); loadDevices() rebuilds the list and removes this button.
     loadDevices();
   } catch (e) {
     restore();
@@ -942,21 +981,34 @@ async function removeDevice(id, btn) {
 }
 
 let backendGuideOpen = false;
+let backendGuideAvailable = false;
 // Latest /api/backend/status backends array; SSE status ticks carry only the
 // singular backend object, so the per-backend guide reuses this snapshot.
 let lastBackends = null;
+let lastPrimaryBackend = null;
 
 function updateBackendPanel(backend, backendActive, backends) {
+  if (backend) lastPrimaryBackend = backend;
   if (backends !== undefined) lastBackends = backends;
-  renderBackendAlert(backend);
-  if (backends !== undefined) renderDriverBanner();
+  renderBackendAlert(lastPrimaryBackend);
+  renderDriverBanner();
+}
+
+function driverBannerCoversPrimary() {
+  if (!Array.isArray(lastBackends)) return false;
+  return lastBackends.some(b => b && DRIVER_BANNER_BACKENDS.includes(b.id) && !b.available);
 }
 
 function renderBackendAlert(backend) {
   const alert = document.getElementById('backend-alert');
   if (!alert) return;
 
-  if (!backend || !backend.supported || backend.available) {
+  const primaryUnavailable = !!backend && !!backend.supported && !backend.available;
+  const anyUnavailable = primaryUnavailable ||
+    (Array.isArray(lastBackends) && lastBackends.some(b => b && !b.available));
+
+  if (!anyUnavailable) {
+    backendGuideAvailable = false;
     alert.classList.remove('show');
     const guide = document.getElementById('backend-guide');
     if (guide) guide.style.display = 'none';
@@ -964,12 +1016,30 @@ function renderBackendAlert(backend) {
     return;
   }
 
-  alert.classList.add('show');
-  const copy  = backendCopy(backend.id);
-  const err   = (copy.errors && copy.errors[backend.errorCode]) || null;
-  const label = document.getElementById('backend-label');
-  if (label) label.textContent = err ? err.title : t('backend.unavailable');
-  populateBackendGuide(err, copy.icon, secondaryBackendGuides(backend));
+  const target = primaryUnavailable
+    ? backend
+    : lastBackends.find(b => b && !b.available);
+  const copy = target ? backendCopy(target.id) : {};
+  const err = (copy.errors && target && copy.errors[target.errorCode]) || null;
+  const extras = target ? secondaryBackendGuides(target) : [];
+  backendGuideAvailable = !!err || extras.length > 0;
+  populateBackendGuide(err, copy.icon, extras);
+
+  // Deduplicate: when #driver-banner is already showing the error for this
+  // host's drivers, suppress #backend-alert's duplicate red box (Setup Guide
+  // is offered directly on #driver-banner instead).
+  if (driverBannerCoversPrimary()) {
+    alert.classList.remove('show');
+    return;
+  }
+
+  if (primaryUnavailable) {
+    alert.classList.add('show');
+    const label = document.getElementById('backend-label');
+    if (label) label.textContent = err ? err.title : t('backend.unavailable');
+  } else {
+    alert.classList.remove('show');
+  }
 }
 
 // Remediation entries for the OTHER unavailable backends on this host, so a
@@ -1066,6 +1136,12 @@ function driverDisplayName(id) {
   return (copy && copy.title) ? copy.title : id;
 }
 
+function driverShortName(id) {
+  const copy = backendCopy(id);
+  if (copy && copy.flowLabel) return copy.flowLabel;
+  return driverDisplayName(id);
+}
+
 function driverRow(b) {
   const label = driverDisplayName(b.id) + (b.driverVersion ? ' ' + b.driverVersion : '');
   if (!b.available) {
@@ -1078,7 +1154,7 @@ function driverRow(b) {
     const copy = backendCopy(b.id);
     const err = copy && copy.errors && copy.errors[b.errorCode];
     if (err && err.title && !WINDOWS_DRIVER_BACKENDS.has(b.id)) {
-      return { level: 'err', text: label + ' — ' + err.title };
+      return { level: 'err', text: label + ' · ' + err.title };
     }
     return { level: 'err', text: t('drivers.row.missing', [driverDisplayName(b.id)]) };
   }
@@ -1093,6 +1169,20 @@ function driverRow(b) {
   }
 }
 
+function renderDriverSummaryChip(rows, level) {
+  const chip = document.getElementById('driver-summary-chip');
+  const txt = document.getElementById('driver-summary-text');
+  if (!chip || !txt) return;
+  if (rows.length > 0 && level === 'ok') {
+    const names = rows.map(b => driverShortName(b.id)).join(', ');
+    patchText(txt, names ? t('dashboard.host.drivers-ready-with', [names])
+                         : t('dashboard.host.drivers-ready'));
+    patchDisplay(chip, 'inline-flex');
+    return;
+  }
+  patchDisplay(chip, 'none');
+}
+
 function renderDriverBanner() {
   const banner = document.getElementById('driver-banner');
   if (!banner) return;
@@ -1101,6 +1191,7 @@ function renderDriverBanner() {
     : [];
   if (rows.length === 0) {
     patchDisplay(banner, 'none');
+    renderDriverSummaryChip([], 'none');
     return;
   }
 
@@ -1110,13 +1201,21 @@ function renderDriverBanner() {
   const restartPending = rows.some(b => b.restartPending);
   const hasWindowsDrivers = rows.some(b => WINDOWS_DRIVER_BACKENDS.has(b.id));
 
+  renderDriverSummaryChip(rows, level);
+
+  // Healthy drivers collapse out of the top attention stack into the quiet
+  // Host Status summary chip so Dashboard stays calm.
+  if (level === 'ok') {
+    patchDisplay(banner, 'none');
+    return;
+  }
+
   banner.classList.toggle('driver-warn', level === 'warn');
   banner.classList.toggle('driver-err', level === 'err');
   patchDisplay(banner, 'flex');
 
   const title = level === 'err' ? t('drivers.title.missing')
-              : level === 'warn' ? t('drivers.title.attention')
-              : t('drivers.title.ok');
+              : t('drivers.title.attention');
   patchText(document.getElementById('driver-banner-title'), title);
 
   const list = document.getElementById('driver-list');
@@ -1130,11 +1229,6 @@ function renderDriverBanner() {
   const detail = document.getElementById('driver-banner-detail');
   const acts = document.getElementById('driver-banner-actions');
   if (!detail || !acts) return;
-  if (level === 'ok') {
-    patchText(detail, '');
-    updatesPatchActions(acts, []);
-    return;
-  }
 
   const upd = updatesState;
   const carries = hasWindowsDrivers && updateCarriesDrivers(upd);
@@ -1168,13 +1262,11 @@ function driverBannerActions(rows, hasWindowsDrivers, restartPending, carries, u
   const hmInstallable = !restartPending && !!hm &&
     (hm.errorCode === 'DRIVER_MISSING' || hm.versionState === 'outdated');
   const dismissedInstall = carries && upd.state === UPDATE_STATE_DOWNLOADED && !!upd.dismissed;
-  const backendAlert = document.getElementById('backend-alert');
-  const guideOffered = !!backendAlert && backendAlert.classList.contains('show');
   const actions = [];
   if (hmInstallable) actions.push(driverInstallAction());
   if (hasWindowsDrivers && !carries && !restartPending) actions.push(driverRepairAction());
   if (dismissedInstall && !restartPending) actions.push(driverRestartAction(upd));
-  if (guideOffered) actions.push(driverGuideAction());
+  if (backendGuideAvailable) actions.push(driverGuideAction());
   return actions;
 }
 
@@ -1222,9 +1314,9 @@ function handleDriverBannerClick(e) {
 }
 
 function openBackendGuide() {
-  if (!backendGuideOpen) toggleBackendGuide();
-  const backendAlert = document.getElementById('backend-alert');
-  if (backendAlert) backendAlert.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  toggleBackendGuide();
+  const guide = document.getElementById('backend-guide');
+  if (guide && backendGuideOpen) guide.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
 async function checkBackendStatus() {
@@ -1240,11 +1332,15 @@ function toggleBackendGuide() {
   backendGuideOpen = !backendGuideOpen;
   const guide = document.getElementById('backend-guide');
   const btn   = document.getElementById('backend-guide-toggle');
-  guide.style.display = backendGuideOpen ? 'block' : 'none';
-  const label = esc(t('backend.guide.toggle'));
-  btn.innerHTML = backendGuideOpen
-    ? '<span>' + label + '</span> <img src="img/icons/chevron_down.svg" alt="" class="emoji-icon">'
-    : '<span>' + label + '</span> <img src="img/icons/chevron_right.svg" alt="" class="emoji-icon">';
+  if (guide) guide.style.display = backendGuideOpen ? 'block' : 'none';
+  if (btn) {
+    const label = esc(t('backend.guide.toggle'));
+    btn.innerHTML = backendGuideOpen
+      ? '<span>' + label + '</span> <img src="img/icons/chevron_down.svg" alt="" class="emoji-icon">'
+      : '<span>' + label + '</span> <img src="img/icons/chevron_right.svg" alt="" class="emoji-icon">';
+  }
 }
 
-
+if (typeof registerView === 'function') {
+  registerView('view-dashboard', { enter: initDashboard });
+}

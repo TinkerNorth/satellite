@@ -4335,6 +4335,32 @@ static void test_mouseControl_disabledByHostAndLiveCutoff() {
     EXPECT_EQ(view.mouseControlDenyReason, std::string(HOST_FEATURE_DENY_DISABLED_BY_HOST));
 }
 
+static void test_mouseControl_snapshotReflectsLivePolicy() {
+    TEST("hostFeatures: connection snapshot flips mouseControlGranted immediately when "
+         "allowMouseControl is toggled off");
+    MockViGem vigem;
+    MockClient client;
+    MockLog log;
+    SessionService svc(vigem, client, log);
+
+    const auto live = upsert(svc, {}, "dev1", "D", /*mouseControl=*/true);
+    EXPECT(live.mouseControlGranted);
+
+    auto snapOn = svc.getConnectionsSnapshot();
+    EXPECT_EQ(snapOn.connections.size(), static_cast<size_t>(1));
+    EXPECT(snapOn.connections[0].mouseControlGranted);
+
+    svc.setAllowMouseControl(false);
+    auto snapOff = svc.getConnectionsSnapshot();
+    EXPECT_EQ(snapOff.connections.size(), static_cast<size_t>(1));
+    EXPECT(!snapOff.connections[0].mouseControlGranted);
+
+    svc.setAllowMouseControl(true);
+    auto snapRestored = svc.getConnectionsSnapshot();
+    EXPECT_EQ(snapRestored.connections.size(), static_cast<size_t>(1));
+    EXPECT(snapRestored.connections[0].mouseControlGranted);
+}
+
 static void test_pointer_v5_zeroControllerSession() {
     TEST("MSG_POINTER (0x0016): session-scoped pointer works with 0 bound controllers and "
          "releases buttons on close/rotation/revocation");
@@ -6741,6 +6767,7 @@ int main() {
         test_hapticAudio_policyOffStopsBothRenderings();
         test_hapticAudio_independentOfSpeakerSwitch();
         test_mouseControl_disabledByHostAndLiveCutoff();
+        test_mouseControl_snapshotReflectsLivePolicy();
         test_pointer_v5_zeroControllerSession();
         test_pointer_refused_edgeTriggeredAndRateLimited();
         test_hapticAudio_countersTrackBothRenderings();
