@@ -54,8 +54,10 @@ PointerMotion touchpadPointerMotion(const TouchpadReport& prev, bool prevValid,
     return motion;
 }
 
-PointerWorker::PointerWorker(IGamepadPort& backend, ILogPort& log, const HotTable& hot)
-    : backend_(backend), log_(log), hot_(hot) {
+PointerWorker::PointerWorker(IGamepadPort& backend, ILogPort& log, HotTable& hot, RxEpoch* rx,
+                             IClientPort* client, MouseAllowedFn mouseAllowed)
+    : backend_(backend), log_(log), hot_(hot), rx_(rx), client_(client),
+      mouseAllowed_(std::move(mouseAllowed)) {
     thread_ = std::thread([this] { run(); });
 }
 
@@ -119,7 +121,22 @@ bool PointerWorker::drainCommands() {
 }
 
 void PointerWorker::process(const PointerFrame& frame) {
-    Pad& pad = pads_[frame.serial];
+    if (mouseAllowed_ && !mouseAllowed_()) {
+        releaseAllButtons();
+        lastFrameOk_.store(false, std::memory_order_release);
+        return;
+    }
+    if (frame.sessionScoped) {
+        if (frame.slot < 0 || static_cast<size_t>(frame.slot) >= MAX_SESSIONS) {
+            lastFrameOk_.store(false, std::memory_order_release);
+            return;
+        }
+    } else if (frame.serial == 0 || frame.serial > static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) {
+        lastFrameOk_.store(false, std::memory_order_release);
+        return;
+    }
+    Pad& pad =
+        frame.sessionScoped ? sessionPads_[static_cast<size_t>(frame.slot)] : pads_[frame.serial];
     if (frame.stamp < pad.releaseStamp) {
         lastFrameOk_.store(false, std::memory_order_release);
         return;
@@ -145,6 +162,20 @@ void PointerWorker::process(const PointerFrame& frame) {
     lastFrameOk_.store(ok, std::memory_order_release);
 }
 
+void PointerWorker::releaseAllButtons() {
+    bool anyHeld = false;
+    const auto clearPad = [&anyHeld](Pad& pad) {
+        if (pad.buttons.left || pad.buttons.right || pad.buttons.middle) anyHeld = true;
+        pad.buttons = MouseButtons{};
+        pad.prevValid = false;
+        pad.remX = 0.0f;
+        pad.remY = 0.0f;
+    };
+    for (Pad& pad : pads_) clearPad(pad);
+    for (Pad& pad : sessionPads_) clearPad(pad);
+    if (anyHeld) retryPending_.store(!submit(0, 0, 0), std::memory_order_release);
+}
+
 void PointerWorker::apply(const PointerCommand& command) {
     switch (command.kind) {
     case PointerCommand::Kind::Release: {
@@ -156,6 +187,22 @@ void PointerWorker::apply(const PointerCommand& command) {
         retryPending_.store(!submit(0, 0, 0), std::memory_order_release);
         return;
     }
+    case PointerCommand::Kind::ReleaseSession: {
+        if (command.slot < 0 || static_cast<size_t>(command.slot) >= MAX_SESSIONS) return;
+        Pad& pad = sessionPads_[static_cast<size_t>(command.slot)];
+        if (command.stamp > pad.releaseStamp) pad.releaseStamp = command.stamp;
+        const bool anyHeld = pad.buttons.left || pad.buttons.right || pad.buttons.middle;
+        pad.buttons = MouseButtons{};
+        pad.prevValid = false;
+        pad.remX = 0.0f;
+        pad.remY = 0.0f;
+        if (!anyHeld) return;
+        retryPending_.store(!submit(0, 0, 0), std::memory_order_release);
+        return;
+    }
+    case PointerCommand::Kind::ReleaseAll:
+        releaseAllButtons();
+        return;
     case PointerCommand::Kind::Retry:
         if (!retryPending_.load(std::memory_order_acquire)) return;
         retryPending_.store(!submit(0, 0, 0), std::memory_order_release);
@@ -164,12 +211,21 @@ void PointerWorker::apply(const PointerCommand& command) {
         session(command.slot, command.row).refusalLoggedAt =
             std::chrono::steady_clock::now() - std::chrono::seconds(command.seconds);
         return;
+    case PointerCommand::Kind::BackdateRefusalNotify:
+        session(command.slot, command.row).refusedNotifiedAt =
+            std::chrono::steady_clock::now() - std::chrono::seconds(command.seconds);
+        return;
     }
 }
 
 bool PointerWorker::submit(int dx, int dy, int wheel) {
     MouseButtons held;
     for (const Pad& pad : pads_) {
+        held.left = held.left || pad.buttons.left;
+        held.right = held.right || pad.buttons.right;
+        held.middle = held.middle || pad.buttons.middle;
+    }
+    for (const Pad& pad : sessionPads_) {
         held.left = held.left || pad.buttons.left;
         held.right = held.right || pad.buttons.right;
         held.middle = held.middle || pad.buttons.middle;
@@ -200,11 +256,46 @@ bool PointerWorker::deviceName(int slot, uint32_t row, std::string& out) const {
     return false;
 }
 
+bool PointerWorker::sendPointerRefused(int slot, uint32_t row, uint8_t state) {
+    if (client_ == nullptr || rx_ == nullptr) return false;
+    if (slot < 0 || static_cast<size_t>(slot) >= MAX_SESSIONS) return false;
+    HotSlot& hot = hot_.slots[static_cast<size_t>(slot)];
+    for (int attempt = 0; attempt < NAME_READ_ATTEMPTS; attempt++) {
+        rx_->enter(RX_POINTER_PARTICIPANT);
+        SessionEndpoint to;
+        uint32_t token = 0;
+        uint32_t seenRow = 0;
+        uint32_t sessionWord = 0;
+        const bool stable = hot.read([&] {
+            token = hot.token.load(std::memory_order_relaxed);
+            seenRow = hot.row.load(std::memory_order_relaxed);
+            sessionWord = hot.session.load(std::memory_order_relaxed);
+            hot.loadKey(to.key);
+        });
+        bool sent = false;
+        if (stable && token != 0 && seenRow == row && hotSessionV5Pointer(sessionWord)) {
+            to.token = token;
+            to.slot = &hot;
+            client_->sendPointerRefused(to, state);
+            sent = true;
+        }
+        rx_->exit(RX_POINTER_PARTICIPANT);
+        if (stable) return sent;
+        std::this_thread::yield();
+    }
+    return false;
+}
+
 void PointerWorker::record(int slot, uint32_t row, bool ok) {
     Session& s = session(slot, row);
+    const auto now = std::chrono::steady_clock::now();
     std::string name;
     if (ok) {
         injected_.fetch_add(1, std::memory_order_relaxed);
+        if (s.refusedNotified) {
+            sendPointerRefused(slot, row, POINTER_REFUSED_CLEARED);
+            s.refusedNotified = false;
+        }
         if (s.refusalLogged && deviceName(slot, row, name)) {
             log_.logMsg(LogLevel::INFO, "service",
                         "Host is accepting pointer input for " + name + " again after " +
@@ -217,8 +308,14 @@ void PointerWorker::record(int slot, uint32_t row, bool ok) {
     }
     refused_.fetch_add(1, std::memory_order_relaxed);
     s.refusedRun++;
+    const bool notifyDue =
+        !s.refusedNotified ||
+        now - s.refusedNotifiedAt >= std::chrono::seconds(POINTER_REFUSED_RESEND_INTERVAL_SEC);
+    if (notifyDue && sendPointerRefused(slot, row, POINTER_REFUSED_ACTIVE)) {
+        s.refusedNotified = true;
+        s.refusedNotifiedAt = now;
+    }
     if (s.refusedRun != 1) return;
-    const auto now = std::chrono::steady_clock::now();
     const bool loggedBefore = s.refusalLoggedAt.time_since_epoch().count() != 0;
     if (loggedBefore &&
         now - s.refusalLoggedAt < std::chrono::seconds(POINTER_REFUSAL_LOG_INTERVAL_SEC)) {

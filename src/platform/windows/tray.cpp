@@ -5,6 +5,7 @@
 #include "config.h"
 #include "resource.h"
 #include "shell_integration.h"
+#include "core/session_service.h"
 #include "core/update_service.h"
 #include "tray_menu.h"
 #include "net/mdns_responder.h"
@@ -74,16 +75,18 @@ static void appendPairRequestItems(HMENU menu) {
     if (!g_menuPairIds.empty()) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 }
 
-// The UpdateService createTrayWindow passed as the creation parameter, kept
+// The TrayServices createTrayWindow passed as the creation parameter, kept
 // with the window at WM_NCCREATE; it outlives the message loop.
-static void keepTrayUpdates(HWND hwnd, LPARAM lp) {
+static void keepTrayServices(HWND hwnd, LPARAM lp) {
     const auto* const create = reinterpret_cast<const CREATESTRUCTW*>(lp);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
 }
 
-static UpdateService& trayUpdates(HWND hwnd) {
-    return *reinterpret_cast<UpdateService*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+static TrayServices& trayServices(HWND hwnd) {
+    return *reinterpret_cast<TrayServices*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 }
+
+static UpdateService& trayUpdates(HWND hwnd) { return trayServices(hwnd).updates; }
 
 // Rebuilt each open so the label reflects the current update state.
 static void appendUpdateItem(HWND hwnd, HMENU menu) {
@@ -99,12 +102,16 @@ void showTrayMenu(HWND hwnd) {
     HMENU menu = CreatePopupMenu();
     appendPairRequestItems(menu);
     AppendMenuW(menu, MF_STRING, IDM_OPEN_UI, L"Open Web UI");
-    AppendMenuW(menu, MF_STRING, IDM_DONATE, L"Donate");
+    const UINT mouseFlags =
+        MF_STRING | (g_configStore->allowMouseControl() ? MF_CHECKED : MF_UNCHECKED);
+    AppendMenuW(menu, mouseFlags, IDM_ALLOW_MOUSE_CONTROL, L"Allow mouse control");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     appendUpdateItem(hwnd, menu);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_OPEN_LOGS, L"Open Logs Folder");
     AppendMenuW(menu, MF_STRING, IDM_REPORT_PROBLEM, L"Report a Problem...");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_DONATE, L"Support Dish");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_EXIT, L"Exit");
 
@@ -145,8 +152,8 @@ static void showPairingDialogWindows(HWND hwnd, const std::string& deviceId) {
                "\n\nConfirm this matches the PIN shown on the device, then choose Accept.");
 
     const int kAccept = 1001;
-    const int kReject = 1002;
-    const TASKDIALOG_BUTTON buttons[] = {{kAccept, L"Accept"}, {kReject, L"Reject"}};
+    const int kDecline = 1002;
+    const TASKDIALOG_BUTTON buttons[] = {{kAccept, L"Accept"}, {kDecline, L"Decline"}};
     TASKDIALOGCONFIG cfg{};
     cfg.cbSize = sizeof(cfg);
     cfg.hwndParent = hwnd;
@@ -157,7 +164,7 @@ static void showPairingDialogWindows(HWND hwnd, const std::string& deviceId) {
     cfg.pszContent = wContent.c_str();
     cfg.cButtons = ARRAYSIZE(buttons);
     cfg.pButtons = buttons;
-    cfg.nDefaultButton = kReject; // safe default if the operator just hits Enter
+    cfg.nDefaultButton = kDecline; // safe default if the operator just hits Enter
 
     int pressed = 0;
     if (TaskDialogIndirect(&cfg, &pressed, nullptr, nullptr) != S_OK) return;
@@ -167,7 +174,7 @@ static void showPairingDialogWindows(HWND hwnd, const std::string& deviceId) {
                                          "That request expired before you accepted it. Ask the "
                                          "device to tap Pair again.");
         }
-    } else if (pressed == kReject) {
+    } else if (pressed == kDecline) {
         declinePairing(deviceId);
     }
     // Esc/cancel: leave it pending; the dashboard or the TTL handles it.
@@ -260,7 +267,7 @@ static void announcePairRequest(const std::string& id) {
     }
     shell_integration::showToast("Pairing request",
                                  (name.empty() ? std::string("A device") : name) + " (" + ip +
-                                     ") wants to pair. Click to accept or reject.");
+                                     ") wants to pair. Click to accept or decline.");
 }
 
 // Drained on the GUI thread (COM-initialised), so the WinRT toast works.
@@ -295,8 +302,19 @@ static void onMenuCommand(HWND hwnd, UINT cmd) {
     case IDM_OPEN_UI:
         openDashboard();
         break;
+    case IDM_ALLOW_MOUSE_CONTROL: {
+        const std::shared_ptr<const Config> next = g_configStore->update([](Config& cfg) {
+            cfg.allowMouseControl = !cfg.allowMouseControl;
+            return true;
+        });
+        trayServices(hwnd).sessions.notifyMousePolicyChanged();
+        logMsg(LogLevel::INFO, "tray",
+               std::string("Allow mouse control set to ") +
+                   (next->allowMouseControl ? "on" : "off"));
+        break;
+    }
     case IDM_DONATE:
-        openUrl(webUiUrl(L"/donate").c_str());
+        openUrl(webUiUrl(L"/support").c_str());
         break;
     case IDM_OPEN_LOGS:
         openLogsFolder();
@@ -343,7 +361,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (trayicon::handleMessage(hwnd, msg, wp, lp, handled)) return handled;
     switch (msg) {
     case WM_NCCREATE:
-        keepTrayUpdates(hwnd, lp);
+        keepTrayServices(hwnd, lp);
         return DefWindowProcW(hwnd, msg, wp, lp);
     case WM_TRAYICON:
         onTrayIconEvent(hwnd, LOWORD(lp));

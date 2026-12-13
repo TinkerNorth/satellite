@@ -638,14 +638,31 @@ function setHTML(el, html) {
   el.innerHTML = html;
 }
 
+function updateSlotMeter(usedSlots, maxSlots) {
+  const cap = maxSlots || 16;
+  const used = Math.max(0, Math.min(cap, usedSlots || 0));
+  const label = used + ' / ' + cap;
+  const countEl = document.getElementById('controller-count');
+  if (countEl) countEl.textContent = label;
+  const meterEl = document.getElementById('controller-slot-meter');
+  const fillEl = document.getElementById('controller-slot-meter-fill');
+  if (meterEl) {
+    meterEl.setAttribute('aria-valuenow', String(used));
+    meterEl.setAttribute('aria-valuemax', String(cap));
+    meterEl.setAttribute('aria-valuetext', label);
+  }
+  if (fillEl) {
+    fillEl.style.width = (cap > 0 ? (used / cap) * 100 : 0) + '%';
+  }
+}
+
 function updateConnections(d) {
   lastConnections = d;
   const ctrlEl = document.getElementById('controller-list');
-  const countEl = document.getElementById('controller-count');
 
   if (!d.connections || d.connections.length === 0) {
     if (ctrlEl) setHTML(ctrlEl, '<p class="hint">' + esc(t('controllers.empty')) + '</p>');
-    if (countEl) countEl.textContent = '0 / ' + (d.maxControllers || 16);
+    updateSlotMeter(0, d.maxControllers || 16);
     return;
   }
 
@@ -708,7 +725,7 @@ function updateConnections(d) {
     }
   }
 
-  if (countEl) countEl.textContent = d.totalControllers + ' / ' + d.maxControllers;
+  updateSlotMeter(d.totalControllers || 0, d.maxControllers || 16);
 }
 
 async function poll() {
@@ -796,7 +813,7 @@ function updatePairRequests(list) {
         <span class="pair-request-pin">${esc(r.pin || '')}</span>
         <div class="device-actions">
           <button class="btn btn-save" type="button" data-act="pair-accept" data-id="${esc(r.deviceId)}">${esc(acceptLabel)}</button>
-          <button class="btn-icon btn-danger" type="button" data-act="pair-deny" data-id="${esc(r.deviceId)}" title="${esc(denyLabel)}"><img src="img/icons/close_x.svg" alt="${esc(denyLabel)}" class="emoji-icon"></button>
+          <button class="btn btn-undo" type="button" data-act="pair-deny" data-id="${esc(r.deviceId)}">${esc(denyLabel)}</button>
         </div>
       </div>`;
   }).join('');
@@ -1010,7 +1027,8 @@ function populateBackendGuide(err, icon, extras) {
   }
 }
 
-const DRIVER_BANNER_BACKENDS = ['vigem', 'hidmaestro'];
+const DRIVER_BANNER_BACKENDS = ['vigem', 'hidmaestro', 'uinput', 'machid'];
+const WINDOWS_DRIVER_BACKENDS = new Set(['vigem', 'hidmaestro']);
 const DRIVER_CARRYING_UPDATE_STATES = [
   UPDATE_STATE_AVAILABLE, UPDATE_STATE_DOWNLOADING, UPDATE_STATE_VERIFYING,
   UPDATE_STATE_DOWNLOADED, UPDATE_STATE_INSTALLING,
@@ -1042,7 +1060,10 @@ function installHidmaestroDriver() {
 }
 
 function driverDisplayName(id) {
-  return id === 'vigem' ? t('drivers.name.vigem') : t('drivers.name.hidmaestro');
+  if (id === 'vigem') return t('drivers.name.vigem');
+  if (id === 'hidmaestro') return t('drivers.name.hidmaestro');
+  const copy = backendCopy(id);
+  return (copy && copy.title) ? copy.title : id;
 }
 
 function driverRow(b) {
@@ -1053,6 +1074,11 @@ function driverRow(b) {
     }
     if (b.errorCode === 'BUS_OPEN_FAILED') {
       return { level: 'err', text: t('drivers.row.unresponsive', [label]) };
+    }
+    const copy = backendCopy(b.id);
+    const err = copy && copy.errors && copy.errors[b.errorCode];
+    if (err && err.title && !WINDOWS_DRIVER_BACKENDS.has(b.id)) {
+      return { level: 'err', text: label + ' — ' + err.title };
     }
     return { level: 'err', text: t('drivers.row.missing', [driverDisplayName(b.id)]) };
   }
@@ -1071,9 +1097,9 @@ function renderDriverBanner() {
   const banner = document.getElementById('driver-banner');
   if (!banner) return;
   const rows = Array.isArray(lastBackends)
-    ? DRIVER_BANNER_BACKENDS.map(id => lastBackends.find(b => b && b.id === id)).filter(Boolean)
+    ? lastBackends.filter(b => b && DRIVER_BANNER_BACKENDS.includes(b.id))
     : [];
-  if (rows.length !== DRIVER_BANNER_BACKENDS.length) {
+  if (rows.length === 0) {
     patchDisplay(banner, 'none');
     return;
   }
@@ -1082,6 +1108,7 @@ function renderDriverBanner() {
   const level = items.some(r => r.level === 'err') ? 'err'
               : items.some(r => r.level === 'warn') ? 'warn' : 'ok';
   const restartPending = rows.some(b => b.restartPending);
+  const hasWindowsDrivers = rows.some(b => WINDOWS_DRIVER_BACKENDS.has(b.id));
 
   banner.classList.toggle('driver-warn', level === 'warn');
   banner.classList.toggle('driver-err', level === 'err');
@@ -1110,9 +1137,9 @@ function renderDriverBanner() {
   }
 
   const upd = updatesState;
-  const carries = updateCarriesDrivers(upd);
-  patchText(detail, driverBannerDetail(restartPending, carries, upd));
-  updatesPatchActions(acts, driverBannerActions(rows, restartPending, carries, upd));
+  const carries = hasWindowsDrivers && updateCarriesDrivers(upd);
+  patchText(detail, driverBannerDetail(rows, hasWindowsDrivers, restartPending, carries, upd));
+  updatesPatchActions(acts, driverBannerActions(rows, hasWindowsDrivers, restartPending, carries, upd));
 }
 
 function updateCarriesDrivers(upd) {
@@ -1121,16 +1148,22 @@ function updateCarriesDrivers(upd) {
   return DRIVER_CARRYING_UPDATE_STATES.includes(upd.state) && !dismissedOffer;
 }
 
-function driverBannerDetail(restartPending, carries, upd) {
+function driverBannerDetail(rows, hasWindowsDrivers, restartPending, carries, upd) {
   const inline = updatesInlineTextFor(UPDATE_ORIGIN_DRIVERS);
   if (inline) return inline;
   if (driverInstallError) return t('drivers.error.install', [driverInstallError]);
   if (restartPending) return t('drivers.detail.restart');
   if (carries) return t('drivers.detail.via-update', [upd.info.version]);
+  if (!hasWindowsDrivers) {
+    const failed = rows.find(b => !b.available);
+    const copy = failed && backendCopy(failed.id);
+    const err = copy && copy.errors && copy.errors[failed.errorCode];
+    return (err && err.body) ? err.body : '';
+  }
   return t('drivers.detail.rerun');
 }
 
-function driverBannerActions(rows, restartPending, carries, upd) {
+function driverBannerActions(rows, hasWindowsDrivers, restartPending, carries, upd) {
   const hm = rows.find(b => b.id === 'hidmaestro');
   const hmInstallable = !restartPending && !!hm &&
     (hm.errorCode === 'DRIVER_MISSING' || hm.versionState === 'outdated');
@@ -1139,7 +1172,7 @@ function driverBannerActions(rows, restartPending, carries, upd) {
   const guideOffered = !!backendAlert && backendAlert.classList.contains('show');
   const actions = [];
   if (hmInstallable) actions.push(driverInstallAction());
-  if (!carries && !restartPending) actions.push(driverRepairAction());
+  if (hasWindowsDrivers && !carries && !restartPending) actions.push(driverRepairAction());
   if (dismissedInstall && !restartPending) actions.push(driverRestartAction(upd));
   if (guideOffered) actions.push(driverGuideAction());
   return actions;

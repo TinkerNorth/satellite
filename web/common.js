@@ -1,3 +1,32 @@
+const THEME_STORAGE_KEY = 'satellite-theme';
+
+function getDishTheme() {
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'light' || saved === 'dark') return saved;
+  } catch (e) {}
+  return 'system';
+}
+
+function applyDishTheme(mode) {
+  if (mode === 'light' || mode === 'dark') {
+    document.documentElement.setAttribute('data-theme', mode);
+  } else {
+    document.documentElement.removeAttribute('data-theme');
+  }
+}
+
+function setDishTheme(mode) {
+  const normalized = (mode === 'light' || mode === 'dark') ? mode : 'system';
+  try {
+    if (normalized === 'system') localStorage.removeItem(THEME_STORAGE_KEY);
+    else localStorage.setItem(THEME_STORAGE_KEY, normalized);
+  } catch (e) {}
+  applyDishTheme(normalized);
+}
+
+applyDishTheme(getDishTheme());
+
 function showLoading() {
   document.getElementById('loading-overlay').classList.add('active');
 }
@@ -178,7 +207,8 @@ function route() {
   } else if (path === '/logs') {
     showView('view-logs');
     if (typeof initLogs === 'function') initLogs();
-  } else if (path === '/donate') {
+  } else if (path === '/support' || path === '/donate') {
+    if (path === '/donate') window.history.replaceState({}, '', '/support');
     showView('view-donate');
     if (typeof initDonate === 'function') initDonate();
   } else {

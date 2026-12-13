@@ -6,15 +6,16 @@
 #ifdef SATELLITE_HAS_TRAY
 
 #include "config.h"
+#include "core/checked_io.h"
+#include "core/session_service.h"
 #include "core/update_service.h"
 #include "net/pairing.h"
 #include "net/pairing_service.h"
 #include "tray_indicator.h"
-#include "core/checked_io.h"
 
-#include <libayatana-appindicator/app-indicator.h>
 #include <glib-unix.h>
 #include <gtk/gtk.h>
+#include <libayatana-appindicator/app-indicator.h>
 #ifdef SATELLITE_HAS_LIBNOTIFY
 #include <libnotify/notify.h>
 #endif
@@ -28,7 +29,11 @@
 
 static AppIndicator* g_indicator = nullptr;
 static GtkWidget* g_updateItem = nullptr;
+static GtkWidget* g_mouseControlItem = nullptr;
 static guint g_pollSourceId = 0;
+static bool g_syncingMouseItem = false;
+static bool g_lastAllowMouse = true;
+
 // GTK's cast macros go through void*; this is the same run-time checked cast,
 // typed at both ends.
 template <typename To, typename From> To* gobjectCast(From* object, GType type) {
@@ -60,7 +65,21 @@ static void openLocalUrl(const char* path) {
 
 static void onOpenUI(GtkMenuItem*, gpointer) { openLocalUrl(""); }
 
-static void onDonate(GtkMenuItem*, gpointer) { openLocalUrl("/donate"); }
+static void onSupportDish(GtkMenuItem*, gpointer) { openLocalUrl("/support"); }
+
+static void onToggleMouseControl(GtkCheckMenuItem* item, gpointer data) {
+    if (g_syncingMouseItem) return;
+    const bool allow = gtk_check_menu_item_get_active(item) != FALSE;
+    g_lastAllowMouse = allow;
+    g_configStore->update([allow](Config& cfg) {
+        cfg.allowMouseControl = allow;
+        return true;
+    });
+    auto* const sessions = static_cast<SessionService*>(data);
+    if (sessions != nullptr) sessions->notifyMousePolicyChanged();
+    logMsg(LogLevel::INFO, "tray",
+           std::string("Allow mouse control set to ") + (allow ? "on" : "off"));
+}
 
 // `data` is the UpdateService addTrayIcon was given, which outlives the loop.
 static void onUpdateClick(GtkMenuItem*, gpointer data) {
@@ -82,6 +101,17 @@ static void onQuit(GtkMenuItem*, gpointer) { gtk_main_quit(); }
 
 static gboolean pollMenuState(gpointer data) {
     const auto* const updates = static_cast<const UpdateService*>(data);
+    if (g_mouseControlItem != nullptr) {
+        const bool allow = g_configStore->allowMouseControl();
+        if (allow != g_lastAllowMouse) {
+            g_lastAllowMouse = allow;
+            g_syncingMouseItem = true;
+            gtk_check_menu_item_set_active(
+                gobjectCast<GtkCheckMenuItem>(g_mouseControlItem, GTK_TYPE_CHECK_MENU_ITEM),
+                static_cast<gboolean>(allow));
+            g_syncingMouseItem = false;
+        }
+    }
     if (g_updateItem != nullptr) {
         const UpdateStatusSnapshot s = updates->snapshot();
         if (s.state != g_lastUpdateState || s.info.version != g_lastUpdateVersion) {
@@ -110,11 +140,19 @@ static gboolean pollMenuState(gpointer data) {
     return G_SOURCE_CONTINUE;
 }
 
-// Prefer bundled web/icon.png; else the freedesktop "input-gaming" themed name.
+// Prefer bundled symbolic monochrome SVG (recoloured by GNOME Shell / KDE
+// Plasma panels per Freedesktop Icon Naming Spec), falling back to web/icon.png
+// and finally the themed "input-gaming" icon.
 static void applyIcon(AppIndicator* ind) {
     if (!g_webDir.empty()) {
         struct stat st;
-        std::string iconFile = g_webDir + "/icon.png";
+        const std::string symbolicFile = g_webDir + "/dish-satellite-symbolic.svg";
+        if (stat(symbolicFile.c_str(), &st) == 0) {
+            app_indicator_set_icon_theme_path(ind, g_webDir.c_str());
+            app_indicator_set_icon_full(ind, "dish-satellite-symbolic", APP_TITLE);
+            return;
+        }
+        const std::string iconFile = g_webDir + "/icon.png";
         if (stat(iconFile.c_str(), &st) == 0) {
             // app-indicator resolves names within the theme path, so point it at
             // <dir> and ask for "icon" (no extension).
@@ -132,7 +170,7 @@ static void onPairAccept(NotifyNotification*, char* /*action*/, gpointer user_da
     if (id != nullptr) confirmPairing(id);
 }
 
-static void onPairReject(NotifyNotification*, char* /*action*/, gpointer user_data) {
+static void onPairDecline(NotifyNotification*, char* /*action*/, gpointer user_data) {
     const char* id = static_cast<const char*>(user_data);
     if (id != nullptr) declinePairing(id);
 }
@@ -149,15 +187,15 @@ static gboolean showPairPromptIdle(gpointer data) {
 
     const std::string body = (name.empty() ? std::string("A device") : name) + " (" + ip +
                              ") wants to pair.\nPIN on the device: " + pin +
-                             "\nConfirm it matches the device, then Accept.";
+                             "\nConfirm it matches the device, then choose Accept or Decline.";
     NotifyNotification* n =
         notify_notification_new("Pairing request", body.c_str(), "input-gaming");
     notify_notification_set_timeout(n, NOTIFY_EXPIRES_NEVER);
     // The action user_data must outlive the notification: g_strdup + g_free.
     notify_notification_add_action(n, "accept", "Accept", onPairAccept, g_strdup(deviceId->c_str()),
                                    g_free);
-    notify_notification_add_action(n, "reject", "Reject", onPairReject, g_strdup(deviceId->c_str()),
-                                   g_free);
+    notify_notification_add_action(n, "decline", "Decline", onPairDecline,
+                                   g_strdup(deviceId->c_str()), g_free);
     g_signal_connect(n, "closed", G_CALLBACK(onPairClosed), nullptr);
     notify_notification_show(n, nullptr);
     return G_SOURCE_REMOVE;
@@ -172,7 +210,7 @@ void notifyPairRequestLinux(const std::string& deviceId) {
 void notifyPairRequestLinux(const std::string&) {}
 #endif
 
-bool addTrayIcon(UpdateService& updates) {
+bool addTrayIcon(UpdateService& updates, SessionService& sessions) {
     if (getenv("DISPLAY") == nullptr && getenv("WAYLAND_DISPLAY") == nullptr) { return false; }
     int argc = 0;
     char** argv = nullptr;
@@ -188,29 +226,40 @@ bool addTrayIcon(UpdateService& updates) {
     applyIcon(g_indicator);
 
     GtkWidget* menu = gtk_menu_new();
+    GtkMenuShell* shell = gobjectCast<GtkMenuShell>(menu, GTK_TYPE_MENU_SHELL);
 
     GtkWidget* openItem = gtk_menu_item_new_with_label("Open Web UI");
     g_signal_connect(openItem, "activate", G_CALLBACK(onOpenUI), nullptr);
-    gtk_menu_shell_append(gobjectCast<GtkMenuShell>(menu, GTK_TYPE_MENU_SHELL), openItem);
+    gtk_menu_shell_append(shell, openItem);
 
-    GtkWidget* donateItem = gtk_menu_item_new_with_label("Donate");
-    g_signal_connect(donateItem, "activate", G_CALLBACK(onDonate), nullptr);
-    gtk_menu_shell_append(gobjectCast<GtkMenuShell>(menu, GTK_TYPE_MENU_SHELL), donateItem);
+    g_mouseControlItem = gtk_check_menu_item_new_with_label("Allow mouse control");
+    g_lastAllowMouse = g_configStore->allowMouseControl();
+    g_syncingMouseItem = true;
+    gtk_check_menu_item_set_active(
+        gobjectCast<GtkCheckMenuItem>(g_mouseControlItem, GTK_TYPE_CHECK_MENU_ITEM),
+        static_cast<gboolean>(g_lastAllowMouse));
+    g_syncingMouseItem = false;
+    g_signal_connect(g_mouseControlItem, "toggled", G_CALLBACK(onToggleMouseControl), &sessions);
+    gtk_menu_shell_append(shell, g_mouseControlItem);
 
-    gtk_menu_shell_append(gobjectCast<GtkMenuShell>(menu, GTK_TYPE_MENU_SHELL),
-                          gtk_separator_menu_item_new());
+    gtk_menu_shell_append(shell, gtk_separator_menu_item_new());
 
     // Label kept current by pollMenuState().
     g_updateItem = gtk_menu_item_new_with_label("Check for Updates\xE2\x80\xA6");
     g_signal_connect(g_updateItem, "activate", G_CALLBACK(onUpdateClick), &updates);
-    gtk_menu_shell_append(gobjectCast<GtkMenuShell>(menu, GTK_TYPE_MENU_SHELL), g_updateItem);
+    gtk_menu_shell_append(shell, g_updateItem);
 
-    gtk_menu_shell_append(gobjectCast<GtkMenuShell>(menu, GTK_TYPE_MENU_SHELL),
-                          gtk_separator_menu_item_new());
+    gtk_menu_shell_append(shell, gtk_separator_menu_item_new());
+
+    GtkWidget* supportItem = gtk_menu_item_new_with_label("Support Dish");
+    g_signal_connect(supportItem, "activate", G_CALLBACK(onSupportDish), nullptr);
+    gtk_menu_shell_append(shell, supportItem);
+
+    gtk_menu_shell_append(shell, gtk_separator_menu_item_new());
 
     GtkWidget* quitItem = gtk_menu_item_new_with_label("Quit");
     g_signal_connect(quitItem, "activate", G_CALLBACK(onQuit), nullptr);
-    gtk_menu_shell_append(gobjectCast<GtkMenuShell>(menu, GTK_TYPE_MENU_SHELL), quitItem);
+    gtk_menu_shell_append(shell, quitItem);
 
     gtk_widget_show_all(menu);
     app_indicator_set_menu(g_indicator, gobjectCast<GtkMenu>(menu, GTK_TYPE_MENU));
@@ -230,6 +279,7 @@ void removeTrayIcon() {
         g_indicator = nullptr;
     }
     g_updateItem = nullptr;
+    g_mouseControlItem = nullptr;
 #ifdef SATELLITE_HAS_LIBNOTIFY
     notify_uninit();
 #endif
@@ -237,7 +287,7 @@ void removeTrayIcon() {
 
 #else // SATELLITE_HAS_TRAY
 
-bool addTrayIcon(UpdateService&) { return false; }
+bool addTrayIcon(UpdateService&, SessionService&) { return false; }
 void removeTrayIcon() {}
 void notifyPairRequestLinux(const std::string&) {}
 

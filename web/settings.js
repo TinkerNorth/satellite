@@ -1,7 +1,7 @@
 ﻿let settingsSavedConfig = {
-  udpPort: 9876, autoStart: false, discoveryBroadcast: true, controllerAudio: true,
-  controllerAudioMic: true, controllerAudioSpeaker: true, controllerAudioHaptics: true,
-  controllerAudioKeepDefaultDevice: true,
+  udpPort: 9876, autoStart: false, allowMouseControl: true, discoveryBroadcast: true,
+  controllerAudio: true, controllerAudioMic: true, controllerAudioSpeaker: true,
+  controllerAudioHaptics: true, controllerAudioKeepDefaultDevice: true,
 };
 
 // The audio sub-switches, which all follow one pattern: DOM id, saved-config
@@ -24,6 +24,8 @@ function settingsAudioEl(key) { return document.getElementById('settings-' + key
 function settingsCheckDirty() {
   const curPort = parseInt(document.getElementById('settings-udpPort').value, 10);
   const curAuto = document.getElementById('settings-autoStart').checked;
+  const mouseEl = document.getElementById('settings-allowMouseControl');
+  const curMouse = mouseEl ? mouseEl.checked : settingsSavedConfig.allowMouseControl;
   const curBroadcast = document.getElementById('settings-discoveryBroadcast').checked;
   const curAudio = document.getElementById('settings-controllerAudio').checked;
   const audioDirty = SETTINGS_AUDIO_KEYS.some((k) => {
@@ -37,6 +39,7 @@ function settingsCheckDirty() {
   const dirty =
     curPort !== settingsSavedConfig.udpPort ||
     curAuto !== settingsSavedConfig.autoStart ||
+    curMouse !== settingsSavedConfig.allowMouseControl ||
     curBroadcast !== settingsSavedConfig.discoveryBroadcast ||
     curAudio !== settingsSavedConfig.controllerAudio ||
     audioDirty ||
@@ -54,6 +57,8 @@ function settingsCheckDirty() {
 function settingsUndo() {
   document.getElementById('settings-udpPort').value = settingsSavedConfig.udpPort;
   document.getElementById('settings-autoStart').checked = settingsSavedConfig.autoStart;
+  const mouseEl = document.getElementById('settings-allowMouseControl');
+  if (mouseEl) mouseEl.checked = settingsSavedConfig.allowMouseControl;
   document.getElementById('settings-discoveryBroadcast').checked =
     settingsSavedConfig.discoveryBroadcast;
   document.getElementById('settings-controllerAudio').checked =
@@ -85,6 +90,8 @@ function settingsSetSaveStatus(msg, ok) {
 async function settingsSave() {
   const port = parseInt(document.getElementById('settings-udpPort').value, 10);
   const auto = document.getElementById('settings-autoStart').checked;
+  const mouseEl = document.getElementById('settings-allowMouseControl');
+  const allowMouse = mouseEl ? mouseEl.checked : true;
   const broadcast = document.getElementById('settings-discoveryBroadcast').checked;
   const audio = document.getElementById('settings-controllerAudio').checked;
 
@@ -101,6 +108,7 @@ async function settingsSave() {
   const payload = {
     udpPort: port,
     autoStart: auto,
+    allowMouseControl: allowMouse,
     discoveryBroadcastEnabled: broadcast,
     controllerAudio: audio,
   };
@@ -131,6 +139,7 @@ async function settingsSave() {
     ? res.data.udpPort : port;
   settingsSavedConfig.udpPort = effectivePort;
   settingsSavedConfig.autoStart = auto;
+  settingsSavedConfig.allowMouseControl = allowMouse;
   settingsSavedConfig.discoveryBroadcast = broadcast;
   settingsSavedConfig.controllerAudio = audio;
   SETTINGS_AUDIO_KEYS.forEach((k) => {
@@ -175,6 +184,7 @@ async function initSettings() {
     const d = await r.json();
     settingsSavedConfig.udpPort = d.udpPort;
     settingsSavedConfig.autoStart = d.autoStart;
+    settingsSavedConfig.allowMouseControl = d.allowMouseControl !== false;
     // Absent key (pre-1.6 server) defaults to on, matching the config default.
     settingsSavedConfig.discoveryBroadcast = d.discoveryBroadcastEnabled !== false;
     // Same rule for a server that predates controller audio: absent is on.
@@ -185,6 +195,8 @@ async function initSettings() {
     SETTINGS_OPTIN_KEYS.forEach((k) => { settingsSavedConfig[k] = d[k] === true; });
     document.getElementById('settings-udpPort').value = d.udpPort;
     document.getElementById('settings-autoStart').checked = d.autoStart;
+    const mouseEl = document.getElementById('settings-allowMouseControl');
+    if (mouseEl) mouseEl.checked = settingsSavedConfig.allowMouseControl;
     document.getElementById('settings-discoveryBroadcast').checked =
       settingsSavedConfig.discoveryBroadcast;
     document.getElementById('settings-controllerAudio').checked =
@@ -204,12 +216,20 @@ async function initSettings() {
 
   settingsCheckDirty();
 
+  const themeSel = document.getElementById('settings-theme');
+  if (themeSel && typeof getDishTheme === 'function') {
+    themeSel.value = getDishTheme();
+    themeSel.onchange = () => { if (typeof setDishTheme === 'function') setDishTheme(themeSel.value); };
+  }
+
   const udp = document.getElementById('settings-udpPort');
   const auto = document.getElementById('settings-autoStart');
+  const mouse = document.getElementById('settings-allowMouseControl');
   const broadcast = document.getElementById('settings-discoveryBroadcast');
   const audio = document.getElementById('settings-controllerAudio');
   if (udp) udp.addEventListener('input', settingsCheckDirty);
   if (auto) auto.addEventListener('change', settingsCheckDirty);
+  if (mouse) mouse.addEventListener('change', settingsCheckDirty);
   if (broadcast) broadcast.addEventListener('change', settingsCheckDirty);
   if (audio) audio.addEventListener('change', settingsCheckDirty);
   SETTINGS_AUDIO_KEYS.forEach((k) => {

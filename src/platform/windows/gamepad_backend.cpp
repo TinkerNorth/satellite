@@ -135,15 +135,30 @@ BackendStatus probeBackend() {
 std::vector<satellite::BackendRuntimeStatus> enumerateBackends() {
     std::vector<satellite::BackendRuntimeStatus> out;
     BackendStatus vigem = probeViGEm();
-    out.push_back({BACKEND_ID_VIGEM, vigem.available,
-                   (vigem.errorCode != nullptr) ? std::string(vigem.errorCode) : std::string(),
-                   installedVigemBusVersion(), SATELLITE_VIGEMBUS_BUNDLED_DRIVER_VERSION,
-                   vigemBusRestartPending()});
+    satellite::BackendRuntimeStatus vigemStatus{
+        BACKEND_ID_VIGEM,
+        vigem.available,
+        (vigem.errorCode != nullptr) ? std::string(vigem.errorCode) : std::string(),
+        installedVigemBusVersion(),
+        SATELLITE_VIGEMBUS_BUNDLED_DRIVER_VERSION,
+        vigemBusRestartPending()};
     BackendStatus hm = probeHidMaestro();
-    out.push_back({BACKEND_ID_HIDMAESTRO, hm.available,
-                   (hm.errorCode != nullptr) ? std::string(hm.errorCode) : std::string(),
-                   satellite::hidmaestro::installedDriverVersion(),
-                   SATELLITE_HIDMAESTRO_BUNDLED_DRIVER_VERSION, false});
+    satellite::BackendRuntimeStatus hmStatus{BACKEND_ID_HIDMAESTRO,
+                                             hm.available,
+                                             (hm.errorCode != nullptr) ? std::string(hm.errorCode)
+                                                                       : std::string(),
+                                             satellite::hidmaestro::installedDriverVersion(),
+                                             SATELLITE_HIDMAESTRO_BUNDLED_DRIVER_VERSION,
+                                             false};
+    // List available backends first so an unavailable ViGEmBus never precedes
+    // or shadows an available HIDMaestro backend.
+    if (!vigemStatus.available && hmStatus.available) {
+        out.push_back(std::move(hmStatus));
+        out.push_back(std::move(vigemStatus));
+    } else {
+        out.push_back(std::move(vigemStatus));
+        out.push_back(std::move(hmStatus));
+    }
     return out;
 }
 

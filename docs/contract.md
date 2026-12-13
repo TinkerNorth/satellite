@@ -1,6 +1,6 @@
 # Dish ↔ Satellite protocol contract
 
-Version: protocol 4 · 2026-11-11. This document is the single source of truth for the
+Version: protocol 5 · 2026-12-13. This document is the single source of truth for the
 client ↔ server contract. It replaces the former `protocol.md`, `connection-api.md`
 (this repo) and `wire-format.md` (dish-android). Both ends implement against this file.
 
@@ -10,9 +10,9 @@ Principle: **control plane and data plane are split.**
   desired state; the server converges and returns the applied state. Retries are free,
   ordering is irrelevant. UDP never mutates topology.
 - Data = UDP streams on **9876**: input, heartbeat, motion, battery, touchpad,
-  controller mic audio up; heartbeat ack, rumble, lightbar, trigger effects,
-  player LEDs, controller speaker audio, mic LED, controller haptic audio,
-  session-close notify down.
+  session pointer, controller mic audio up; heartbeat ack, rumble, lightbar,
+  trigger effects, player LEDs, controller speaker audio, mic LED, controller
+  haptic audio, pointer refusal status, session-close notify down.
 
 One user action = one call. Partial success rides in the response body (per-controller
 results), never in HTTP error codes.
@@ -219,7 +219,7 @@ Per-controller `result` codes (protocol constants, never localized):
 `invalidIndex`. On `replugFailed` the previous pad is left untouched and `appliedType`
 reports the type still in force. Host-feature denials carry a structured reason the
 client translates if it knows it: `{"granted": false, "reason": "notSupported" |
-"backendUnavailable" | "denied"}`.
+"backendUnavailable" | "disabledByHost"}`.
 
 `backend` (additive) is the id of the backend that materialized this pad, or `null`
 when the slot isn't plugged. This is the ONLY place the routing decision is observable:
@@ -227,8 +227,10 @@ the host picks per plug, so two slots in one session can legitimately sit on dif
 backends, and a client that sent `preferredBackend` learns here whether it got it.
 
 Host-input grants are a real privilege step (a phone that can move the mouse owns the
-PC). v1 grants `mouseControl` whenever the backend supports it; per-device policy can
-land later with zero protocol change.
+PC). Satellite exposes an explicit host `"allowMouseControl"` toggle (default `true`);
+turning it off immediately stops live pointer injection and denies `mouseControl`
+requests with `"disabledByHost"`, distinct from `"notSupported"` on platforms without
+relative mouse injection (such as macOS).
 
 Descriptor rules:
 
@@ -284,7 +286,7 @@ already read from `/api/server/capabilities`. Not a wire change: nothing on UDP 
 ```jsonc
 {
   "format": "satellite-connection-diagnostics.v1",
-  "satellite": { "version": "2.3.0", "platform": "windows", "protocol": [1, 4], "uptimeS": 3600 },
+  "satellite": { "version": "2.3.0", "platform": "windows", "protocol": [1, 5], "uptimeS": 3600 },
   "backends": [ { "id": "hidmaestro", "available": true, "driver": "2.1.0.1716",
                   "bundled": "2.1.0.1716", "preferred": true, "lifecycle": "supported" } ],
   "controllers": [ {
@@ -783,6 +785,7 @@ Up (client → server):
 | 0x000C | TOUCHPAD (v1, 16B) | ctrlIdx(1) + flags(1: b0 f0 active, b1 f1 active, b2 button) + f0 id(1)+x(i16 LE)+y(i16 LE) + f1 id(1)+x(i16 LE)+y(i16 LE) + eventTimeMs(u32 LE) |
 | 0x000C | POINTER (v2, 19B) | ctrlIdx(1) + fingerFlags(1: b0 f0 active, b1 f1 active) + buttons(1: b0 left/click, b1 right, b2 middle) + f0 id(1)+x(i16 LE)+y(i16 LE) + f1 id(1)+x(i16 LE)+y(i16 LE) + eventTimeMs(u32 LE) + scrollV(i16 LE, 120 per wheel notch, an event: resends carry 0) |
 | 0x0012 | MIC_AUDIO | ctrlIdx(1) + seq(u16 BE) + opusPacket(rest, >= 1 byte): one 20 ms Opus packet from the pad's microphone, mono 48 kHz. Accepted only from senders whose descriptor advertised `mic`. See Controller audio. |
+| 0x0016 | POINTER (session-scoped, 18B) | fingerFlags(1: b0 f0 active, b1 f1 active) + buttons(1: b0 left/click, b1 right, b2 middle) + f0 id(1)+x(i16 LE)+y(i16 LE) + f1 id(1)+x(i16 LE)+y(i16 LE) + eventTimeMs(u32 LE) + scrollV(i16 LE, 120 per wheel notch, an event: resends carry 0). Identical to the 18-byte POINTER v2 payload without the leading `ctrlIdx`, so mouse control works with 0 bound controllers. Gated on the session's `mouseControl` grant and the host's `allowMouseControl` switch. Protocol 5. |
 
 BATTERY carries the lower of the sending device's own battery (phone, tablet,
 laptop) and the controller's battery. A controller with no battery, or an
@@ -802,6 +805,7 @@ Down (server → client):
 | 0x0013 | SPEAKER_AUDIO | ctrlIdx(1) + seq(u16 BE) + opusPacket(rest, >= 1 byte): one 20 ms Opus packet for the pad's speaker/headset output, stereo 48 kHz. Sent only to senders whose descriptor advertised `speaker`. See Controller audio. |
 | 0x0014 | MIC_LED | ctrlIdx(1) + state(1: 0 off, 1 on, 2 pulse): the mic-mute lamp state the game asked for. Coalesced last-value-wins like LIGHTBAR. Sent only to senders whose descriptor advertised `mic` (a mute lamp with no microphone behind it has nothing to report). |
 | 0x0015 | HAPTIC_AUDIO | ctrlIdx(1) + seq(u16 BE) + opusPacket(rest, >= 1 byte): one 20 ms Opus packet of the DualSense HD-haptics lanes, stereo 48 kHz, left actuator on channel 1. Own `seq`, independent of SPEAKER_AUDIO. Sent only to senders whose descriptor advertised `hapticAudio`; a sender with `rumble` but not `hapticAudio` gets the same windows reduced to RUMBLE 0x0009 instead. Protocol 3. See Controller haptics. |
+| 0x0017 | POINTER_REFUSED | state(1: 1 = refused by OS/UIPI, 0 = cleared / injection succeeded again). Edge-triggered on transition (`0 -> 1` and `1 -> 0`) with a rate-limited resend every 2 seconds while refusal persists so clients surface a calm UIPI banner immediately and clear it automatically when focus leaves an elevated window. Sent only to sessions settled at protocol 5 or later. Protocol 5. |
 
 Opcodes 0x0004 (ADD), 0x0005 (REMOVE), 0x0006 (ACK), 0x0007 (SERVER_STATUS) and
 0x0008 (TYPE), 0x000E (CAPS_UPDATE) are **deleted**: topology mutation is REST-only,
@@ -1069,8 +1073,9 @@ it is negotiated.
 **Two renderings, never both.** The cap `hapticAudio` follows the house rule: a client
 advertises it only when it can and will play the WAVEFORM into its pad's own audio
 function right now: a DualSense on USB with that function reachable at four channels,
-the controller's speaker switch on, this host's `controllerAudio.hapticAudio` granting
-the lane as the client last read it, and no output the client's platform refused to
+this host's `controllerAudio.hapticAudio` granting the lane as the client last read it
+(independent of `controllerAudio.speaker` — turning speaker audio off does not gate
+`hapticAudio` or its rumble reduction), and no output the client's platform refused to
 open. The host opens the lane on the strength of the claim alone and sends no reduction
 beside it, so a client never advertises a lane it has no player for; the moment one of
 those facts stops holding, the client withdraws the cap in a fresh descriptor and the
@@ -1229,7 +1234,7 @@ fields may be added at any time. Alongside the long-standing scalars (`listening
 | Field | Meaning |
 |-------|---------|
 | `rx` | Accepted inbound messages by type (`input` = `submitOk + submitFail`, `heartbeat`, `motion`, `battery`, `pointer`, `micAudio`) and the rejections that never reached a decoder (`malformed` = known opcode whose length guard failed, `unknownType`, `runt` = datagram under 28 bytes, `unknownToken`) |
-| `tx` | Outbound datagrams (`packets`, `bytes`) and their split by message (`heartbeatAck`, `rumble`, `lightbar`, `triggerEffects`, `playerLeds`, `speakerAudio`, `hapticAudio`, `micLed`, `sessionClose`), plus the four send failures (`unroutable`, `encryptFailed`, `oversize`, `sendFailed`) |
+| `tx` | Outbound datagrams (`packets`, `bytes`) and their split by message (`heartbeatAck`, `rumble`, `lightbar`, `triggerEffects`, `playerLeds`, `speakerAudio`, `hapticAudio`, `micLed`, `pointerRefused`, `sessionClose`), plus the four send failures (`unroutable`, `encryptFailed`, `oversize`, `sendFailed`) |
 | `audio` | Controller-audio stream health: `micAccepted` / `micLate` / `micDropped` partition every inbound frame, `micDecoded` + `micFecRecovered` + `micConcealed` count what reached the pad, `speakerSent` / `speakerSilenceSuppressed` / `speakerEncodeFailed` / `speakerLockContended` the speaker lane, and `hapticSent` / `hapticSilenceSuppressed` / `hapticEncodeFailed` / `hapticLockContended` the haptic lane plus `hapticReducedToRumble` for the windows that went out as RUMBLE instead; `speakerLockContended` and `hapticLockContended` stay in the object for compatibility and are always 0, since neither lane takes a lock to send |
 | `pointer` | Host pointer injection for `TOUCHPAD_MODE_MOUSE` sessions: `injected` frames the OS accepted, `refused` frames it dropped. Windows refuses injected input while the foreground window belongs to a process with higher privileges than Satellite; the log names that window once per refusal run, and again when injection recovers |
 | `auth` | Client-API 401s, split `notPaired` / `badProof` |
@@ -1244,16 +1249,18 @@ relative)**, not Unix epoch.
 
 ## Versioning
 
-`protocolVersion` (integer, currently **4**) rides in every pairing/session request and
+`protocolVersion` (integer, currently **5**) rides in every pairing/session request and
 response. The server ACCEPTS the whole `[supportedMin, supported]` range (currently
-**[1, 4]**), settles each session on the client's offer, and echoes that settled
+**[1, 5]**), settles each session on the client's offer, and echoes that settled
 version in the pairing/session responses; absent means 1 (a pre-versioning client).
 The settled version keys the session's wire frames: a v1 session streams the 16-byte
-TOUCHPAD frame, a v2 session the 19-byte POINTER frame, and a v4 session the 17-byte
-INPUT frame (the receiver also disambiguates by length, so mixed generations coexist).
+TOUCHPAD frame, a v2 session the 19-byte POINTER frame, a v4 session the 17-byte
+INPUT frame, and a v5 session can also send session-scoped 18-byte POINTER frames
+(`0x0016`) and receive UIPI `POINTER_REFUSED` (`0x0017`) notices (the receiver also
+disambiguates by length, so mixed generations coexist).
 
 An offer OUTSIDE the range is rejected with 409
-`{"error":"protocol version unsupported","supported":4,"supportedMin":1}`. `supported`
+`{"error":"protocol version unsupported","supported":5,"supportedMin":1}`. `supported`
 is the newest version the server speaks: a client seeing `supported` above its own
 current version must tell the user to update the app; below its own minimum, to update
 the satellite. Version negotiation happens ONLY on pairing and the session PUT;
@@ -1293,6 +1300,12 @@ Version history:
   descriptor gains the cap `extendedButtons` (see Extended buttons). The receiver reads
   INPUT by length, so a client at 1..3 keeps sending 13 B and keeps working; nothing the
   server sends changed shape.
+- **5**: Adds session-scoped POINTER 0x0016 (18-byte v2 pointer payload without
+  `ctrlIdx`, enabling mouse control with 0 bound controllers), server-to-client
+  POINTER_REFUSED 0x0017 (1-byte UIPI refusal status: 1 = refused, 0 = cleared,
+  edge-triggered plus 2 s rate-limited resend while refused, sent only to protocol 5+
+  sessions), and the explicit host `allowMouseControl` toggle with deny reason
+  `"disabledByHost"`. Sessions settled at 1..4 see byte-identical traffic.
 
 ## Error model
 

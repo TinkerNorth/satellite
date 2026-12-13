@@ -7,6 +7,7 @@
 #include <strsafe.h>
 
 #include <atomic>
+#include <cwchar>
 #include <memory>
 #include <string>
 
@@ -22,6 +23,9 @@ struct Balloon {
 NOTIFYICONDATAW g_nid{};
 bool g_guidActive = false;
 bool g_present = false;
+bool g_lastLightTheme = false;
+HICON g_trayIcon = nullptr;
+bool g_ownedTrayIcon = false;
 std::wstring g_lastTooltip;
 UINT g_taskbarCreatedMsg = 0;
 std::atomic<HWND> g_owner{nullptr};
@@ -32,18 +36,73 @@ BOOL shellNotify(DWORD op, PNOTIFYICONDATAW data) {
     return g_shellNotify(op, data);
 }
 
+// Windows 10/11 stores taskbar polarity under SystemUsesLightTheme (0 = dark
+// taskbar, 1 = light taskbar). Default to dark when the key is absent so the
+// white monochrome glyph remains visible on older/custom shells.
+bool systemUsesLightTaskbar() {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0,
+                      KEY_READ, &key) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD value = 0;
+    DWORD type = 0;
+    DWORD size = sizeof(value);
+    const LONG rc = RegQueryValueExW(key, L"SystemUsesLightTheme", nullptr, &type,
+                                     reinterpret_cast<LPBYTE>(&value), &size);
+    RegCloseKey(key);
+    return rc == ERROR_SUCCESS && type == REG_DWORD && value != 0;
+}
+
+void releaseOwnedTrayIcon() {
+    if (g_ownedTrayIcon && g_trayIcon != nullptr) { DestroyIcon(g_trayIcon); }
+    g_trayIcon = nullptr;
+    g_ownedTrayIcon = false;
+}
+
+HICON loadThemedTrayIcon(bool lightTaskbar, bool& owned) {
+    owned = false;
+    const HINSTANCE mod = GetModuleHandleW(nullptr);
+    const int cx = GetSystemMetrics(SM_CXSMICON);
+    const int cy = GetSystemMetrics(SM_CYSMICON);
+    const WORD preferredId =
+        lightTaskbar ? static_cast<WORD>(IDI_TRAY_LIGHT) : static_cast<WORD>(IDI_TRAY_DARK);
+    for (const WORD resId : {preferredId, static_cast<WORD>(IDI_APP_ICON)}) {
+        auto hIcon = static_cast<HICON>(
+            LoadImageW(mod, MAKEINTRESOURCEW(resId), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR));
+        if (hIcon != nullptr) {
+            owned = true;
+            return hIcon;
+        }
+    }
+    return LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_APPLICATION));
+}
+
+void swapTrayIcon(bool lightTaskbar) {
+    bool nextOwned = false;
+    HICON nextIcon = loadThemedTrayIcon(lightTaskbar, nextOwned);
+    releaseOwnedTrayIcon();
+    g_trayIcon = nextIcon;
+    g_ownedTrayIcon = nextOwned;
+    g_lastLightTheme = lightTaskbar;
+    g_nid.hIcon = g_trayIcon;
+}
+
 std::wstring composeTooltip() {
     const std::shared_ptr<const Config> cfg = g_configStore->current();
     const int udpPort = cfg->udpPort;
+    const int apiPort = DEFAULT_CLIENT_PORT;
     const int webPort = cfg->webPort;
     bool listening = g_listening.load(std::memory_order_relaxed);
 
     wchar_t buf[128];
     if (listening) {
-        StringCchPrintfW(buf, ARRAYSIZE(buf), L"Satellite -- listening on :%d  (web UI :%d)",
-                         udpPort, webPort);
+        StringCchPrintfW(buf, ARRAYSIZE(buf), L"Satellite -- UDP :%d, API :%d, Web :%d", udpPort,
+                         apiPort, webPort);
     } else {
-        StringCchPrintfW(buf, ARRAYSIZE(buf), L"Satellite -- idle  (web UI :%d)", webPort);
+        StringCchPrintfW(buf, ARRAYSIZE(buf), L"Satellite -- idle (API :%d, Web :%d)", apiPort,
+                         webPort);
     }
     return {buf};
 }
@@ -66,11 +125,7 @@ void registerIcon(HWND hwnd) {
     g_nid.uFlags |= NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
     g_nid.uCallbackMessage = WM_TRAYICON;
 
-    auto hIcon = static_cast<HICON>(
-        LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
-                   GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
-    g_nid.hIcon =
-        (hIcon != nullptr) ? hIcon : LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_APPLICATION));
+    swapTrayIcon(systemUsesLightTaskbar());
 
     g_lastTooltip = composeTooltip();
     StringCchCopyW(g_nid.szTip, ARRAYSIZE(g_nid.szTip), g_lastTooltip.c_str());
@@ -92,6 +147,19 @@ void registerIcon(HWND hwnd) {
     g_nid.uVersion = NOTIFYICON_VERSION_4;
     shellNotify(NIM_SETVERSION, &g_nid);
     g_present = true;
+}
+
+void refreshThemeIcon() {
+    if (!g_present) return;
+    const bool lightTaskbar = systemUsesLightTaskbar();
+    if (lightTaskbar == g_lastLightTheme) return;
+    swapTrayIcon(lightTaskbar);
+
+    NOTIFYICONDATAW upd{};
+    fillIdentity(upd, g_nid.hWnd);
+    upd.uFlags |= NIF_ICON;
+    upd.hIcon = g_trayIcon;
+    shellNotify(NIM_MODIFY, &upd);
 }
 
 void refreshTooltip() {
@@ -148,9 +216,11 @@ void add(HWND hwnd, UINT refreshMs) {
 void remove() {
     const HWND owner = g_owner.exchange(nullptr, std::memory_order_acq_rel);
     if (owner != nullptr) KillTimer(owner, REFRESH_TIMER_ID);
-    if (!g_present) return;
-    g_present = false;
-    shellNotify(NIM_DELETE, &g_nid);
+    if (g_present) {
+        g_present = false;
+        shellNotify(NIM_DELETE, &g_nid);
+    }
+    releaseOwnedTrayIcon();
 }
 
 void requestRefresh() {
@@ -177,6 +247,11 @@ bool handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT& result) {
         return true;
     }
     switch (msg) {
+    case WM_SETTINGCHANGE: {
+        const auto* const area = reinterpret_cast<const wchar_t*>(lp);
+        if (area == nullptr || _wcsicmp(area, L"ImmersiveColorSet") == 0) { refreshThemeIcon(); }
+        return false; // Let DefWindowProcW complete standard handling.
+    }
     case WM_TIMER:
         if (wp != REFRESH_TIMER_ID) return false;
         refreshTooltip();

@@ -4,6 +4,14 @@
 
 #include <string>
 
+class SessionService;
+class UpdateService;
+
+struct TrayServices {
+    UpdateService& updates;
+    SessionService& sessions;
+};
+
 void addTrayIcon(HWND hwnd);
 void removeTrayIcon();
 void showTrayMenu(HWND hwnd);

@@ -104,8 +104,8 @@ bool showActionablePairToast(const std::string& deviceId, const std::string& dev
                              L"arguments=\"satellite-pair:accept/" +
                              wid +
                              L"\"/>"
-                             L"<action content=\"Reject\" activationType=\"protocol\" "
-                             L"arguments=\"satellite-pair:reject/" +
+                             L"<action content=\"Decline\" activationType=\"protocol\" "
+                             L"arguments=\"satellite-pair:decline/" +
                              wid +
                              L"\"/>"
                              L"</actions></toast>";
@@ -198,7 +198,7 @@ void handlePairProtocolUri(const std::string& uri) {
                                          "That request expired before you accepted it. Ask the "
                                          "device to tap Pair again.");
         }
-    } else if (action == "reject") {
+    } else if (action == "decline" || action == "reject") {
         declinePairing(deviceId);
     }
 }

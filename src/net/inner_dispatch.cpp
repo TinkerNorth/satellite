@@ -61,6 +61,15 @@ DispatchResult dispatchInnerMessage(SessionService& svc, uint32_t token, uint16_
         result.handled = true;
         break;
     }
+    case satellite::InboundMessage::Pointer: {
+        // Protocol v5 session-scoped pointer (no leading ctrlIdx): 18-byte v2
+        // pointer payload so mouse control works with 0 bound controllers.
+        if (msgLen < TOUCHPAD_WIRE_PAYLOAD_BYTES_V2) break;
+        const TouchpadReport report = decodeTouchpadReportV2(payload);
+        svc.handlePointerData(token, report);
+        result.handled = true;
+        break;
+    }
     case satellite::InboundMessage::MicAudio: {
         // ctrlIdx(1) + seq(u16 BE) + at least one Opus byte. Opus packets are
         // self-delimiting, so the frame length IS the packet length and there

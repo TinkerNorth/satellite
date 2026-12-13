@@ -76,6 +76,10 @@ ControllerAudioPolicy ConfigStore::audioPolicy() const noexcept {
                                  audioHaptics_.load(std::memory_order_relaxed)};
 }
 
+bool ConfigStore::allowMouseControl() const noexcept {
+    return allowMouseControl_.load(std::memory_order_acquire);
+}
+
 int ConfigStore::udpPort() const noexcept { return udpPort_.load(std::memory_order_relaxed); }
 
 bool ConfigStore::flush(std::chrono::milliseconds deadline) {
@@ -148,5 +152,6 @@ void ConfigStore::publishHotFields(const Config& cfg) noexcept {
     audioMic_.store(cfg.controllerAudioMic, std::memory_order_relaxed);
     audioSpeaker_.store(cfg.controllerAudioSpeaker, std::memory_order_relaxed);
     audioHaptics_.store(cfg.controllerAudioHaptics, std::memory_order_relaxed);
+    allowMouseControl_.store(cfg.allowMouseControl, std::memory_order_release);
     udpPort_.store(cfg.udpPort, std::memory_order_relaxed);
 }

@@ -27,6 +27,7 @@ class ConfigStore {
     std::shared_ptr<const Config> update(const std::function<bool(Config&)>& mutate);
 
     ControllerAudioPolicy audioPolicy() const noexcept;
+    bool allowMouseControl() const noexcept;
     int udpPort() const noexcept;
 
     bool flush(std::chrono::milliseconds deadline);
@@ -54,5 +55,6 @@ class ConfigStore {
     std::atomic<bool> audioMic_{true};
     std::atomic<bool> audioSpeaker_{true};
     std::atomic<bool> audioHaptics_{true};
+    std::atomic<bool> allowMouseControl_{true};
     std::atomic<int> udpPort_{DEFAULT_UDP_PORT};
 };

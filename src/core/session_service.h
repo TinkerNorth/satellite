@@ -52,6 +52,14 @@ class SessionService {
     using AudioPolicyFn = std::function<ControllerAudioPolicy()>;
     void setAudioPolicy(AudioPolicyFn fn);
 
+    // Lock-free host mouse-control policy (read on receive and pointer threads
+    // via a plain function pointer into ConfigStore's atomic flag).
+    using MousePolicyFn = bool (*)();
+    void setMousePolicy(MousePolicyFn fn);
+    void setAllowMouseControl(bool allow);
+    void notifyMousePolicyChanged();
+    bool isMouseControlAllowed() const noexcept;
+
     // Declarative session upsert, keyed on deviceId. Creates the row on first
     // contact; afterwards rotates token/salt/sessionKey in place (connectionId
     // stays stable) and converges the controller set to `descriptors`. Missing
@@ -83,6 +91,7 @@ class SessionService {
         std::string deviceId;
         uint16_t epoch = 0;
         bool mouseControlGranted = false;
+        std::string mouseControlDenyReason;
         int protocolVersion = PROTOCOL_VERSION;
         struct CtrlView {
             uint8_t ctrlIdx;
@@ -146,6 +155,11 @@ class SessionService {
     // then submitRelativeMouse (gated on the mouseControl grant), OFF to cache
     // only. Returns whether the routed sink accepted it. False is NOT an error.
     bool handleTouchpadData(uint32_t token, uint8_t ctrlIdx, const TouchpadReport& report);
+
+    // Protocol v5 session-scoped pointer sample (MSG_POINTER, 0x0016). Works
+    // with 0 bound controllers; gated on the session's mouseControl grant and
+    // the live host allowMouseControl switch. Lock-free on the receive thread.
+    bool handlePointerData(uint32_t token, const TouchpadReport& report);
 
     // Lightbar change from the backend's dedicated callback. Resolves serial to
     // controller, coalesces, sends only unique updates.
@@ -352,6 +366,7 @@ class SessionService {
     void setSpeakerSeqForTest(uint32_t token, uint8_t ctrlIdx, uint16_t seq);
     void setHapticSeqForTest(uint32_t token, uint8_t ctrlIdx, uint16_t seq);
     void backdatePointerRefusalLogForTest(uint32_t token, int secondsAgo);
+    void backdatePointerRefusalNotifyForTest(uint32_t token, int secondsAgo);
     // Test seam: end a Test burst's hold now, so the give-back is reachable
     // without waiting TEST_HOLD_MS.
     void endFeedbackTestHoldForTest(uint32_t token, uint8_t ctrlIdx);
@@ -388,6 +403,9 @@ class SessionService {
     IAudioCodecFactory* audioCodecs_ = nullptr;
     AudioPolicyFn audioPolicy_;
     ControllerAudioPolicy audioPolicy() const;
+    std::atomic<bool> allowMouseControl_{true};
+    std::atomic<MousePolicyFn> mousePolicy_{nullptr};
+    std::atomic<bool> lastMouseAllowed_{true};
 
     struct AudioCounters {
         std::atomic<uint64_t> micDropped{0};
@@ -439,7 +457,8 @@ class SessionService {
     std::atomic<std::thread::id> rxOwnerForTest_{};
     std::atomic<uint64_t> foreignRxWrites_{0};
 #endif
-    PointerWorker pointer_{backend_, log_, hot_};
+    PointerWorker pointer_{backend_, log_,     hot_,
+                           &rx_,     &client_, [this] { return isMouseControlAllowed(); }};
     MicWorker mic_{backend_, log_, hot_, rx_, audioCodecs_};
 
     TrackedMutex topoMtx_{"service.topology"};
@@ -604,6 +623,7 @@ class SessionService {
     int countGlobalActiveControllers() const;
     uint32_t takePointerStampLocked();
     void releasePointerLocked(Controller& ctrl);
+    void releaseSessionPointerLocked(Connection& conn);
     void releaseConnectionPointerLocked(Connection& conn);
     uint32_t generateUniqueToken();
     void publishSessionKeyLocked(Connection& conn, std::chrono::steady_clock::time_point now);

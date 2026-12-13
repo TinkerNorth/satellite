@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Satellite</title>
   <link rel="icon" type="image/png" href="icon.png">
+  <link rel="stylesheet" href="dish-tokens.css">
   <link rel="stylesheet" href="style.css">
   <!-- i18n shim must load first so t() is defined before other scripts run. -->
   <script src="i18n.js"></script>
@@ -47,26 +48,26 @@
     </div>
   </template>
 
-  <div class="modal-overlay" id="restart-modal" style="display:none">
+  <div class="modal-overlay" id="restart-modal" role="dialog" aria-modal="true" style="display:none">
     <div class="modal-card">
       <h2 class="section-title"><img src="img/icons/lightning_bolt.svg" alt="" class="emoji-icon"> <span data-i18n="modal.restart.title">Restart to Install</span></h2>
       <p class="modal-body" id="restart-modal-body">Satellite will close and install version <span id="restart-modal-version" class="modal-version">—</span>. It will reconnect automatically when the new version launches.</p>
       <p class="modal-warning" id="restart-modal-warning" data-i18n="modal.restart.warning" style="display:none">Active connections will be dropped during the restart.</p>
       <div class="btn-row">
-        <button class="btn btn-start" id="restart-modal-confirm" data-i18n="modal.restart.confirm">Restart &amp; Install</button>
-        <button class="btn btn-undo" id="restart-modal-cancel" data-i18n="modal.restart.cancel">Cancel</button>
+        <button class="btn btn-undo" id="restart-modal-cancel" type="button" data-i18n="modal.restart.cancel">Cancel</button>
+        <button class="btn btn-start" id="restart-modal-confirm" type="button" data-i18n="modal.restart.confirm">Restart &amp; Install</button>
       </div>
     </div>
   </div>
 
   <div class="card" id="view-dashboard" style="display:none">
     <div class="header-row">
-      <h1><img src="icon.png" alt="" class="brand-logo"> <span data-i18n="header.satellite">Satellite</span> <span class="badge" id="pair-badge" style="display:none;background:#F5A623;color:#06121f;cursor:pointer" title="Pending pairing requests. Click to review.">0</span></h1>
+      <h1><img src="icon.png" alt="" class="brand-logo"> <span data-i18n="header.satellite">Satellite</span> <span class="badge pair-badge-pending" id="pair-badge" style="display:none" title="Pending pairing requests. Click to review.">0</span></h1>
       <div style="display:flex;gap:8px">
         <button class="btn-icon" onclick="navigate('/settings')" data-i18n-attr="title:header.settings" title="Settings"><img src="img/icons/gear.svg" alt="Settings" class="emoji-icon"></button>
         <button class="btn-icon" onclick="navigate('/logs')" data-i18n-attr="title:header.logs" title="Logs"><img src="img/icons/clipboard_lines.svg" alt="Logs" class="emoji-icon"></button>
         <button class="btn-icon" onclick="navigate('/debug')" data-i18n-attr="title:header.debug" title="Debug"><img src="img/icons/microscope.svg" alt="Debug" class="emoji-icon"></button>
-        <button class="btn-icon btn-donate-icon" onclick="navigate('/donate')" data-i18n-attr="title:header.donate" title="Donate"><img src="img/icons/heart-pink.svg" alt="Donate" class="emoji-icon"></button>
+        <button class="btn-icon btn-donate-icon" onclick="navigate('/support')" data-i18n-attr="title:header.donate" title="Support Dish"><img src="img/icons/heart-pink.svg" alt="Support Dish" class="emoji-icon"></button>
       </div>
     </div>
 
@@ -114,7 +115,11 @@
     </div>
 
     <div class="section">
-      <h2 class="section-title"><span data-i18n="controllers.section.title">Virtual Controllers</span> <span class="badge" id="controller-count">0 / 16</span></h2>
+      <h2 class="section-title">
+        <span data-i18n="controllers.section.title">Virtual Controllers</span>
+        <span class="badge" id="controller-count">0 / 16</span>
+        <span class="slot-meter" id="controller-slot-meter" role="meter" aria-valuemin="0" aria-valuenow="0" aria-valuemax="16" aria-valuetext="0 / 16" data-i18n-attr="aria-label:controllers.section.title" aria-label="Virtual Controllers"><span class="slot-meter-fill" id="controller-slot-meter-fill"></span></span>
+      </h2>
       <div id="controller-list" class="device-list">
         <p class="hint" data-i18n="controllers.empty">No active controllers</p>
       </div>
@@ -147,11 +152,19 @@
       <h1><img src="img/icons/gear.svg" alt="" class="emoji-icon"> <span data-i18n="header.settings">Settings</span></h1>
       <div style="display:flex;gap:8px">
         <button class="btn-icon" onclick="navigate('/dashboard')" data-i18n-attr="title:header.back" title="Back"><img src="img/icons/arrow_left.svg" alt="Back" class="emoji-icon"></button>
-        <button class="btn-icon btn-donate-icon" onclick="navigate('/donate')" data-i18n-attr="title:header.donate" title="Donate"><img src="img/icons/heart-pink.svg" alt="Donate" class="emoji-icon"></button>
+        <button class="btn-icon btn-donate-icon" onclick="navigate('/support')" data-i18n-attr="title:header.donate" title="Support Dish"><img src="img/icons/heart-pink.svg" alt="Support Dish" class="emoji-icon"></button>
       </div>
     </div>
 
     <div class="controls">
+      <div class="row">
+        <label for="settings-theme" data-i18n="settings.theme.label">Theme</label>
+        <select id="settings-theme" class="form-input" style="flex:1">
+          <option value="system" data-i18n="settings.theme.system">System</option>
+          <option value="light" data-i18n="settings.theme.light">Light</option>
+          <option value="dark" data-i18n="settings.theme.dark">Dark</option>
+        </select>
+      </div>
       <div class="row">
         <label data-i18n="settings.udp-port.label">UDP Port</label>
         <input type="number" id="settings-udpPort" min="1024" max="65535" value="9876">
@@ -161,6 +174,11 @@
         <span id="settings-autoStart-label" data-i18n="settings.autostart.windows">Start with Windows</span>
         <label class="switch"><input type="checkbox" id="settings-autoStart"><span class="slider"></span></label>
       </div>
+      <div class="toggle-row">
+        <span data-i18n="settings.mouse.label">Allow mouse control</span>
+        <label class="switch"><input type="checkbox" id="settings-allowMouseControl" checked><span class="slider"></span></label>
+      </div>
+      <p class="hint" data-i18n="settings.mouse.hint">Let paired Dish devices move this PC's pointer and click. Turning this off stops pointer input immediately.</p>
 
       <h2 class="section-title section-title-spaced" data-i18n="settings.discovery.title">Discovery</h2>
       <div class="stat">
@@ -315,7 +333,7 @@
       <h1><img src="img/icons/microscope.svg" alt="" class="emoji-icon"> <span data-i18n="header.debug-title">Debug Telemetry</span></h1>
       <div style="display:flex;gap:8px">
         <button class="btn-icon" onclick="navigate('/dashboard')" data-i18n-attr="title:header.back" title="Back"><img src="img/icons/arrow_left.svg" alt="Back" class="emoji-icon"></button>
-        <button class="btn-icon btn-donate-icon" onclick="navigate('/donate')" data-i18n-attr="title:header.donate" title="Donate"><img src="img/icons/heart-pink.svg" alt="Donate" class="emoji-icon"></button>
+        <button class="btn-icon btn-donate-icon" onclick="navigate('/support')" data-i18n-attr="title:header.donate" title="Support Dish"><img src="img/icons/heart-pink.svg" alt="Support Dish" class="emoji-icon"></button>
       </div>
     </div>
 
@@ -399,7 +417,7 @@
       <h1><img src="img/icons/clipboard_lines.svg" alt="" class="emoji-icon"> <span data-i18n="header.logs-title">System Logs</span></h1>
       <div style="display:flex;gap:8px">
         <button class="btn-icon" onclick="navigate('/dashboard')" data-i18n-attr="title:header.back" title="Back"><img src="img/icons/arrow_left.svg" alt="Back" class="emoji-icon"></button>
-        <button class="btn-icon btn-donate-icon" onclick="navigate('/donate')" data-i18n-attr="title:header.donate" title="Donate"><img src="img/icons/heart-pink.svg" alt="Donate" class="emoji-icon"></button>
+        <button class="btn-icon btn-donate-icon" onclick="navigate('/support')" data-i18n-attr="title:header.donate" title="Support Dish"><img src="img/icons/heart-pink.svg" alt="Support Dish" class="emoji-icon"></button>
       </div>
     </div>
 
@@ -439,7 +457,7 @@
 
   <div class="card card-wide" id="view-donate" style="display:none">
     <div class="header-row">
-      <h1><img src="img/icons/heart-pink.svg" alt="" class="emoji-icon"> <span data-i18n="donate.title">Support Satellite</span></h1>
+      <h1><img src="img/icons/heart-pink.svg" alt="" class="emoji-icon"> <span data-i18n="donate.title">Support Dish</span></h1>
       <div style="display:flex;gap:8px">
         <button class="btn-icon" onclick="navigate('/dashboard')" data-i18n-attr="title:header.back" title="Back"><img src="img/icons/arrow_left.svg" alt="Back" class="emoji-icon"></button>
       </div>
@@ -448,8 +466,8 @@
     <div class="donate-hero">
       <span class="donate-heart" aria-hidden="true"><img src="img/icons/heart-pink.svg" alt="" class="donate-heart-img"></span>
       <span class="donate-eyebrow" data-i18n="donate.eyebrow">Support the project</span>
-      <h2 class="donate-headline" data-i18n="donate.h1">Satellite runs on coffee and goodwill.</h2>
-      <p class="donate-lead" data-i18n-html="donate.lead">Satellite, Dish, and every Dish client are <strong>free, open source, ad-free, and analytics-free</strong>. No paywalled features, no upsells, and no plans for any of that. Donations are what keep them true.</p>
+      <h2 class="donate-headline" data-i18n="donate.h1">Dish and Satellite run on coffee and goodwill.</h2>
+      <p class="donate-lead" data-i18n-html="donate.lead">Satellite, Dish, and every Dish client are <strong>free, open source, ad-free, and analytics-free</strong>. No paywalled features, no upsells, and no plans for any of that. Community support is what keeps them true.</p>
       <p class="donate-cta-row">
         <a class="btn btn-donate" href="https://github.com/sponsors/TinkerNorth" rel="noopener noreferrer" target="_blank">
           <img src="img/icons/heart-pink.svg" alt="" class="emoji-icon"> <span data-i18n="donate.cta-recommended">Sponsor on GitHub Sponsors (recommended)</span>
@@ -458,7 +476,7 @@
     </div>
 
     <div class="section">
-      <h2 class="section-title" data-i18n="donate.ways.title">Ways to give</h2>
+      <h2 class="section-title" data-i18n="donate.ways.title">Ways to support</h2>
       <div class="donate-ways">
         <a class="donate-way donate-recommended" href="https://github.com/sponsors/TinkerNorth" rel="noopener noreferrer" target="_blank">
           <div class="donate-way-head">
@@ -500,26 +518,26 @@
     </div>
 
     <div class="section">
-      <h2 class="section-title" data-i18n="donate.why.title">What your donation actually pays for</h2>
+      <h2 class="section-title" data-i18n="donate.why.title">What your support actually pays for</h2>
       <ul class="donate-list">
-        <li data-i18n-html="donate.why.hosting"><strong>Hosting.</strong> dish.tinkernorth.com, tinkernorth.com, and every signed-installer mirror.</li>
-        <li data-i18n-html="donate.why.signing"><strong>Code-signing certificates.</strong> Windows SmartScreen only plays nice because we pay for an EV certificate every year, and the same goes for the Apple Developer Program account for the upcoming macOS client.</li>
+        <li data-i18n-html="donate.why.hosting"><strong>Hosting.</strong> dish.tinkernorth.com, tinkernorth.com, and release mirrors.</li>
+        <li data-i18n-html="donate.why.signing"><strong>Code signing and developer programs.</strong> Renewing Windows Authenticode signing and the Apple Developer Program membership for Dish on iOS, iPadOS, and macOS.</li>
         <li data-i18n-html="donate.why.play"><strong>Google Play developer fee.</strong> Plus the time required to keep the Play listing compliant with every new policy round.</li>
-        <li data-i18n-html="donate.why.hardware"><strong>Hardware testing.</strong> Phones across the Android version range, gaming PCs at different tiers, and the controllers we benchmark against.</li>
-        <li data-i18n-html="donate.why.time"><strong>Time.</strong> Honest answer: most of it. This is a nights-and-weekends project. Donations let me say "yes" to working on it instead of taking on extra consulting.</li>
+        <li data-i18n-html="donate.why.hardware"><strong>Hardware testing.</strong> Phones across Android and iOS, gaming PCs across Windows, Linux, and macOS, and the controllers we benchmark against.</li>
+        <li data-i18n-html="donate.why.time"><strong>Time.</strong> Honest answer: most of it. This is a nights-and-weekends project. Sponsorships let me say "yes" to working on it instead of taking on extra consulting.</li>
       </ul>
     </div>
 
     <div class="section">
-      <h2 class="section-title" data-i18n="donate.faq.title">Donation FAQ</h2>
+      <h2 class="section-title" data-i18n="donate.faq.title">Support FAQ</h2>
       <div class="donate-faq">
         <details>
           <summary data-i18n="donate.faq.where.q">Where does the money actually go?</summary>
-          <p data-i18n="donate.faq.where.a">Code-signing certificates, the Google Play developer fee, hosting, the eventual Apple Developer Program account for Dish for macOS, domain renewals, and the time I'd otherwise spend taking contract work instead of shipping.</p>
+          <p data-i18n="donate.faq.where.a">Code signing and developer program memberships (Windows Authenticode, Apple Developer Program, Google Play), hosting, domain renewals, test hardware, and the time I'd otherwise spend taking contract work instead of shipping.</p>
         </details>
         <details>
           <summary data-i18n="donate.faq.nonprofit.q">Is TinkerNorth a registered non-profit?</summary>
-          <p data-i18n="donate.faq.nonprofit.a">No. TinkerNorth is an independent maker, so donations are not tax-deductible. They're treated as gifts.</p>
+          <p data-i18n="donate.faq.nonprofit.a">No. TinkerNorth is an independent maker, so contributions are not tax-deductible. They're treated as gifts.</p>
         </details>
         <details>
           <summary data-i18n="donate.faq.which.q">Which platform should I use?</summary>
@@ -530,16 +548,16 @@
           <p data-i18n="donate.faq.perks.a">Nothing functional. Every feature, every release, every privacy guarantee is the same for sponsors and non-sponsors. What you get is a shout-out in the release notes for major versions and the knowledge that you're directly funding a free-as-in-freedom project.</p>
         </details>
         <details>
-          <summary data-i18n="donate.faq.cant.q">I can't donate. How else can I help?</summary>
+          <summary data-i18n="donate.faq.cant.q">I can't contribute financially. How else can I help?</summary>
           <p data-i18n="donate.faq.cant.a">Star the repos on GitHub, file good bug reports, contribute a PR, write a blog post or video, or just tell a friend who's been hunting for a wireless gamepad solution.</p>
         </details>
       </div>
     </div>
 
     <div class="section">
-      <h2 class="section-title" data-i18n="donate.other.title">Can't donate? You can still help.</h2>
+      <h2 class="section-title" data-i18n="donate.other.title">Other ways to help</h2>
       <ul class="donate-list">
-        <li data-i18n-html="donate.other.star"><strong>Star</strong> the <a href="https://github.com/TinkerNorth/satellite" rel="noopener noreferrer" target="_blank">Satellite repo</a> and the <a href="https://github.com/TinkerNorth/dish-android" rel="noopener noreferrer" target="_blank">Dish for Android repo</a> on GitHub. It genuinely moves the needle for discovery.</li>
+        <li data-i18n-html="donate.other.star"><strong>Star</strong> the Dish repos on GitHub: <a href="https://github.com/TinkerNorth/satellite" rel="noopener noreferrer" target="_blank">satellite</a>, <a href="https://github.com/TinkerNorth/dish-android" rel="noopener noreferrer" target="_blank">dish-android</a>, <a href="https://github.com/TinkerNorth/dish-ios" rel="noopener noreferrer" target="_blank">dish-ios</a>, <a href="https://github.com/TinkerNorth/dish-mac" rel="noopener noreferrer" target="_blank">dish-mac</a>, <a href="https://github.com/TinkerNorth/dish-windows" rel="noopener noreferrer" target="_blank">dish-windows</a>, and <a href="https://github.com/TinkerNorth/dish-linux" rel="noopener noreferrer" target="_blank">dish-linux</a>. It genuinely moves the needle for discovery.</li>
         <li data-i18n-html="donate.other.bugs"><strong>File good bug reports.</strong> A reproducible issue is worth ten "doesn't work" threads.</li>
         <li data-i18n-html="donate.other.tell"><strong>Tell a friend.</strong> A single post or short video is worth a lot.</li>
         <li data-i18n-html="donate.other.contribute"><strong>Contribute.</strong> Pull requests are welcome on every repo. See CONTRIBUTING.md. Translations are especially easy to land.</li>
@@ -550,14 +568,14 @@
   </div>
 
   <aside class="donate-bar" id="donate-bar" hidden>
-    <a class="donate-pill" href="/donate" onclick="navigate('/donate');return false;">
+    <a class="donate-pill" href="/support" onclick="navigate('/support');return false;">
       <span class="dot" aria-hidden="true"></span>
       <span class="copy">
-        <strong data-i18n="donate.pill.headline">Support Satellite</strong>
-        <span class="ask" data-i18n="donate.pill.ask">Donate now</span>
+        <strong data-i18n="donate.pill.headline">Support Dish</strong>
+        <span class="ask" data-i18n="donate.pill.ask">Learn how to help</span>
       </span>
     </a>
-    <button class="donate-bar-dismiss" type="button" data-i18n-attr="aria-label:donate.pill.dismiss" aria-label="Dismiss donate prompt">&times;</button>
+    <button class="donate-bar-dismiss" type="button" data-i18n-attr="aria-label:donate.pill.dismiss" aria-label="Dismiss support prompt">&times;</button>
   </aside>
 
   <script src="common.js"></script>

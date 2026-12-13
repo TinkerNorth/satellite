@@ -195,7 +195,7 @@ static std::string buildSessionViewJson(const SessionService::SessionView& v) {
     for (const auto& c : v.controllers) controllers.push_back(sessionViewControllerObj(c));
     j["controllers"] = std::move(controllers);
     JsonOut hostFeatures;
-    hostFeatures["mouseControl"] = mouseControlObj(v.mouseControlGranted, "");
+    hostFeatures["mouseControl"] = mouseControlObj(v.mouseControlGranted, v.mouseControlDenyReason);
     j["hostFeatures"] = std::move(hostFeatures);
     return jsonDump(j);
 }
@@ -607,6 +607,11 @@ static void readOtherClients(const SessionService::ConnectionsSnapshot& snap,
     for (const PairedDevice& d : cfg->pairedDevices) {
         in.secrets.push_back(d.sharedKeyHex);
         if (d.id != in.self.deviceId) in.others.push_back({d.id, d.name, d.lastIP});
+    }
+    for (const PairRequestView& pending : pendingPairRequests()) {
+        if (pending.deviceId != in.self.deviceId) {
+            in.others.push_back({pending.deviceId, pending.deviceName, pending.clientIP});
+        }
     }
     for (const satellite::HostIdentity& seen : g_seenDevices.all()) {
         const bool isSelf =

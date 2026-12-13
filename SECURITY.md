@@ -54,7 +54,7 @@ In scope:
 
 - All six repos above.
 - Release artifacts attached to GitHub Releases for any of the six repos.
-- The wire protocol (protocol 4; the single source of truth is
+- The wire protocol (protocol 5; the single source of truth is
   [`docs/contract.md`](docs/contract.md)): the HTTPS `:9443` control plane
   (TOFU-pinned self-signed TLS, HMAC proof-of-key headers, declarative
   session PUT) and the UDP `:9876` data plane (ChaCha20-Poly1305-IETF under

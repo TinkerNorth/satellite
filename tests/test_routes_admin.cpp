@@ -108,6 +108,7 @@ struct StubClient : IClientPort {
     void sendHapticAudio(const SessionEndpoint&, uint8_t, uint16_t, const uint8_t*,
                          size_t) override {}
     void sendMicLed(const Connection&, uint8_t, uint8_t) override { micLeds++; }
+    void sendPointerRefused(const SessionEndpoint&, uint8_t) override {}
     int closeNotifies = 0;
     std::atomic<int> rumbles{0};
     std::atomic<int> lightbars{0};
@@ -268,12 +269,15 @@ int main() {
             if (res) EXPECT(res->body.find("satellite-test-spa") != std::string::npos);
         }
         {
-            TEST("SPA fallbacks serve index.html");
-            for (const char* p : {"/dashboard", "/settings", "/debug", "/logs", "/donate"}) {
+            TEST("SPA fallbacks serve index.html and /donate redirects to /support");
+            for (const char* p : {"/dashboard", "/settings", "/debug", "/logs", "/support"}) {
                 auto res = cli.Get(p);
                 EXPECT(res && res->status == 200);
                 if (res) EXPECT(res->body.find("satellite-test-spa") != std::string::npos);
             }
+            auto donate = cli.Get("/donate");
+            EXPECT(donate && donate->status == 302);
+            if (donate) EXPECT_EQ(donate->get_header_value("Location"), std::string("/support"));
         }
         {
             TEST("a static file is served with Cache-Control: no-cache, so an update's scripts "
@@ -649,8 +653,10 @@ int main() {
             }
 
             TEST("updates: cancel/dismiss are no-op 200s without an updater");
-            EXPECT(cli.Post("/api/updates/cancel", "", "application/json")->status == 200);
-            EXPECT(cli.Post("/api/updates/dismiss", "", "application/json")->status == 200);
+            auto cancelRes = cli.Post("/api/updates/cancel", "", "application/json");
+            EXPECT(cancelRes && cancelRes->status == 200);
+            auto dismissRes = cli.Post("/api/updates/dismiss", "", "application/json");
+            EXPECT(dismissRes && dismissRes->status == 200);
 
             TEST("updates: skip without a version is a 400");
             auto res = cli.Post("/api/updates/skip", "{}", "application/json");

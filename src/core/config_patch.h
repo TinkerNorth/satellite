@@ -34,6 +34,7 @@ inline ConfigPatchOutcome applyConfigPatch(const Json& body, Config& cfg) {
 
     bool flag = false;
     if (jsonTryBool(body, "autoStart", flag)) cfg.autoStart = flag;
+    if (jsonTryBool(body, "allowMouseControl", flag)) cfg.allowMouseControl = flag;
     // Present-only so a partial POST cannot silently flip discovery off.
     if (jsonTryBool(body, "discoveryBroadcastEnabled", flag)) cfg.discoveryBroadcastEnabled = flag;
     // Takes effect on the next controller plug: an audio persona already
@@ -65,6 +66,7 @@ inline const char* boolWord(bool value) { return value ? "true" : "false"; }
 inline std::string configPatchLogLine(const Config& cfg, bool udpPortRejected) {
     std::string line = "Config updated: udpPort=" + std::to_string(cfg.udpPort);
     line += std::string(" autoStart=") + boolWord(cfg.autoStart);
+    line += std::string(" allowMouseControl=") + boolWord(cfg.allowMouseControl);
     line += std::string(" broadcast=") + boolWord(cfg.discoveryBroadcastEnabled);
     line += std::string(" controllerAudio=") + boolWord(cfg.controllerAudio);
     line += std::string(" mic=") + boolWord(cfg.controllerAudioMic);

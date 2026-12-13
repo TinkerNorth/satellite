@@ -1080,6 +1080,8 @@ add_executable(test_receiver
 target_include_directories(test_receiver PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
+target_compile_definitions(test_receiver PRIVATE SATELLITE_BUILD_TESTS)
+target_link_libraries(test_receiver PRIVATE Threads::Threads)
 satellite_test_warnings(test_receiver)
 add_test(NAME receiver COMMAND test_receiver)
 
@@ -1629,7 +1631,7 @@ endif()
 # present in every supported locale (mirror of Android's MissingTranslation).
 # WEB_IMG_CATALOG_DIR does the same for the artwork gate.
 satellite_add_pure_test(test_catalog tests/test_catalog.cpp src/core/catalog.cpp
-                        src/core/controller_db.cpp)
+                        src/core/backend_registry.cpp src/core/controller_db.cpp)
 target_compile_definitions(test_catalog PRIVATE
     WEB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/web"
     WEB_LANG_DIR="${CMAKE_CURRENT_SOURCE_DIR}/web/lang"
@@ -1665,6 +1667,11 @@ target_compile_definitions(test_update_ui_contract PRIVATE
 
 satellite_add_pure_test(test_debug_ui_contract tests/test_debug_ui_contract.cpp)
 target_compile_definitions(test_debug_ui_contract PRIVATE
+    WEB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/web"
+)
+
+satellite_add_pure_test(test_web_tokens_contract tests/test_web_tokens_contract.cpp)
+target_compile_definitions(test_web_tokens_contract PRIVATE
     WEB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/web"
 )
 

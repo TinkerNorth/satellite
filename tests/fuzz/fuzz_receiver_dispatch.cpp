@@ -78,6 +78,7 @@ struct FuzzClient : IClientPort {
     void sendHapticAudio(const SessionEndpoint&, uint8_t, uint16_t, const uint8_t*,
                          size_t) override {}
     void sendMicLed(const Connection&, uint8_t, uint8_t) override {}
+    void sendPointerRefused(const SessionEndpoint&, uint8_t) override {}
 };
 
 struct FuzzLog : ILogPort {

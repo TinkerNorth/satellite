@@ -28,12 +28,14 @@ static void test_full_round_trip() {
     in.skipVersion = "1.2.4";
     in.networkInterface = "eth0";
     in.allowPublicNetwork = true;
+    in.allowMouseControl = false;
     in.controllerAudio = false;
     in.installDefaultsStamp = "20261018-1";
     in.controllerAudioMic = false;
     in.controllerAudioSpeaker = false;
     in.controllerAudioHaptics = false;
     in.controllerAudioKeepDefaultDevice = false;
+    in.crashReporting = true;
 
     PairedDevice d0;
     d0.id = "dev-0";
@@ -70,11 +72,13 @@ static void test_full_round_trip() {
     EXPECT_EQ(out.skipVersion, in.skipVersion);
     EXPECT_EQ(out.networkInterface, in.networkInterface);
     EXPECT_EQ(out.allowPublicNetwork, in.allowPublicNetwork);
+    EXPECT_EQ(out.allowMouseControl, in.allowMouseControl);
     EXPECT_EQ(out.controllerAudio, in.controllerAudio);
     EXPECT_EQ(out.controllerAudioMic, in.controllerAudioMic);
     EXPECT_EQ(out.controllerAudioSpeaker, in.controllerAudioSpeaker);
     EXPECT_EQ(out.controllerAudioHaptics, in.controllerAudioHaptics);
     EXPECT_EQ(out.controllerAudioKeepDefaultDevice, in.controllerAudioKeepDefaultDevice);
+    EXPECT_EQ(out.crashReporting, in.crashReporting);
 
     EXPECT_EQ(out.pairedDevices.size(), in.pairedDevices.size());
     if (out.pairedDevices.size() == 2) {
@@ -227,29 +231,49 @@ static void test_controller_db_updates_default_and_persistence() {
            std::string::npos);
 }
 
+static void test_allow_mouse_control_default_and_persistence() {
+    TEST("allowMouseControl: defaults to on, absent reads as on, explicit false persists");
+    EXPECT(Config{}.allowMouseControl);
+    Config legacy;
+    parseConfigInto(R"({"udpPort":9876})", legacy);
+    EXPECT(legacy.allowMouseControl);
+
+    Config off;
+    off.allowMouseControl = false;
+    const std::string text = serializeConfig(off);
+    EXPECT(text.find("\"allowMouseControl\": false") != std::string::npos);
+    Config out;
+    parseConfigInto(text, out);
+    EXPECT(!out.allowMouseControl);
+
+    Config junk;
+    parseConfigInto(R"({"allowMouseControl":"no"})", junk);
+    EXPECT(junk.allowMouseControl);
+}
+
 static void test_install_defaults_apply_once_per_stamp() {
-    TEST("applyInstallDefaults: no stamp means no change");
+    TEST("applyInstallDefaults: no stamp means no change (crashReporting defaults off)");
     Config cfg;
     EXPECT(!satellite::applyInstallDefaults(cfg, satellite::InstallDefaults{}));
     EXPECT(cfg.autoCheck);
-    EXPECT(cfg.crashReporting);
+    EXPECT(!cfg.crashReporting);
 
     TEST("applyInstallDefaults: a new stamp applies both choices and is recorded");
     satellite::InstallDefaults d;
     d.stamp = "20261018-1";
     d.autoCheck = false;
-    d.crashReporting = false;
+    d.crashReporting = true;
     EXPECT(satellite::applyInstallDefaults(cfg, d));
     EXPECT(!cfg.autoCheck);
-    EXPECT(!cfg.crashReporting);
+    EXPECT(cfg.crashReporting);
     EXPECT_EQ(cfg.installDefaultsStamp, std::string("20261018-1"));
 
     TEST("applyInstallDefaults: the same stamp applies nothing, whatever its values");
     cfg.autoCheck = true;
-    d.crashReporting = true;
+    d.crashReporting = false;
     EXPECT(!satellite::applyInstallDefaults(cfg, d));
     EXPECT(cfg.autoCheck);
-    EXPECT(!cfg.crashReporting);
+    EXPECT(cfg.crashReporting);
 
     TEST("applyInstallDefaults: the recorded stamp survives a round-trip");
     Config out;
@@ -412,5 +436,6 @@ int main() {
         test_controller_audio_split_directions();
         test_last_check_epoch_64bit();
         test_controller_db_updates_default_and_persistence();
+        test_allow_mouse_control_default_and_persistence();
     });
 }

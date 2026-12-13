@@ -223,6 +223,29 @@ void test_sendersOnSeveralThreadsReachTheClientInCounterOrder() {
               << " out of order\n";
 }
 
+void test_sendPointerRefused_wireFormat() {
+    TEST("client adapter: sendPointerRefused emits 0x0017 with 1-byte state (active / cleared)");
+    Loopback loop;
+    EXPECT(loop.ready());
+    if (!loop.ready()) return;
+    ClientAdapter client;
+    client.setSocket(loop.sender());
+    Session session(loop.clientAddr());
+
+    client.sendPointerRefused(session.endpoint, POINTER_REFUSED_ACTIVE);
+    Packet packet;
+    EXPECT(loop.receive(session.conn.sessionKey, packet));
+    EXPECT_EQ(packet.msgType, MSG_POINTER_REFUSED);
+    EXPECT_EQ(packet.payload.size(), size_t{1});
+    if (packet.payload.size() == 1) EXPECT_EQ((int)packet.payload[0], (int)POINTER_REFUSED_ACTIVE);
+
+    client.sendPointerRefused(session.endpoint, POINTER_REFUSED_CLEARED);
+    EXPECT(loop.receive(session.conn.sessionKey, packet));
+    EXPECT_EQ(packet.msgType, MSG_POINTER_REFUSED);
+    EXPECT_EQ(packet.payload.size(), size_t{1});
+    if (packet.payload.size() == 1) EXPECT_EQ((int)packet.payload[0], (int)POINTER_REFUSED_CLEARED);
+}
+
 } // namespace
 
 int main() {
@@ -233,6 +256,7 @@ int main() {
         }
         test_aDeferredAckLeavesRightAfterTheSendHoldingTheGate();
         test_sendersOnSeveralThreadsReachTheClientInCounterOrder();
+        test_sendPointerRefused_wireFormat();
         netShutdown();
         return 0;
     });

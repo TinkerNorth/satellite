@@ -34,6 +34,7 @@ struct TxCounts {
     uint64_t speakerAudio = 0;
     uint64_t hapticAudio = 0;
     uint64_t micLed = 0;
+    uint64_t pointerRefused = 0;
     uint64_t sessionClose = 0;
     uint64_t unroutable = 0;
     uint64_t encryptFailed = 0;
@@ -71,6 +72,7 @@ struct WireStats {
     std::atomic<uint64_t> txSpeakerAudio{0};
     std::atomic<uint64_t> txHapticAudio{0};
     std::atomic<uint64_t> txMicLed{0};
+    std::atomic<uint64_t> txPointerRefused{0};
     std::atomic<uint64_t> txSessionClose{0};
     std::atomic<uint64_t> txUnroutable{0};
     std::atomic<uint64_t> txEncryptFailed{0};
@@ -120,6 +122,7 @@ struct WireStats {
         c.tx.speakerAudio = read(txSpeakerAudio);
         c.tx.hapticAudio = read(txHapticAudio);
         c.tx.micLed = read(txMicLed);
+        c.tx.pointerRefused = read(txPointerRefused);
         c.tx.sessionClose = read(txSessionClose);
         c.tx.unroutable = read(txUnroutable);
         c.tx.encryptFailed = read(txEncryptFailed);
@@ -158,6 +161,7 @@ struct WireStats {
         fn(txSpeakerAudio);
         fn(txHapticAudio);
         fn(txMicLed);
+        fn(txPointerRefused);
         fn(txSessionClose);
         fn(txUnroutable);
         fn(txEncryptFailed);
@@ -188,6 +192,7 @@ struct WireStats {
             bump(rxBattery);
             break;
         case InboundMessage::Touchpad:
+        case InboundMessage::Pointer:
             bump(rxPointer);
             break;
         case InboundMessage::MicAudio:
@@ -224,6 +229,9 @@ struct WireStats {
             break;
         case OutboundMessage::MicLed:
             bump(txMicLed);
+            break;
+        case OutboundMessage::PointerRefused:
+            bump(txPointerRefused);
             break;
         case OutboundMessage::SessionClose:
             bump(txSessionClose);

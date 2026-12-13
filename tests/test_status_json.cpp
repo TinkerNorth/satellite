@@ -42,7 +42,7 @@ static StatusFields makeFields() {
     f.controllers = 3;
     f.maxControllers = 16;
     f.rx = {1007, 60, 900, 4, 120, 500, 2, 1, 8, 9};
-    f.tx = {600, 48000, 60, 12, 4, 2, 1, 520, 3, 3, 1, 6, 0, 0, 11};
+    f.tx = {600, 48000, 60, 12, 4, 2, 1, 520, 3, 3, 2, 1, 6, 0, 0, 11};
     f.audio = {500, 2, 1, 498, 1, 1, 520, 40, 0, 3};
     f.pointer = {77, 3};
     f.authNotPaired = 4;
@@ -135,7 +135,8 @@ static void test_status_exact_shape() {
     EXPECT_EQ(
         s, std::string(
                R"({"listening":true,"packets":12345,"senderIP":"192.168.1.42","udpPort":9876,)"
-               R"("webPort":9871,"autoStart":true,"discoveryBroadcastEnabled":false,)"
+               R"("webPort":9871,"autoStart":true,"allowMouseControl":true,)"
+               R"("discoveryBroadcastEnabled":false,)"
                R"("controllerAudio":false,"controllerAudioMic":true,"controllerAudioSpeaker":true,)"
                R"("controllerAudioHaptics":true,"controllerAudioKeepDefaultDevice":true,)"
                R"("crashReporting":false,"crashReportingActive":false,)"
@@ -232,7 +233,7 @@ static void test_debug_exact_shape() {
             R"("malformed":2,"unknownType":1,"runt":8,"unknownToken":9},)"
             R"("tx":{"packets":600,"bytes":48000,"heartbeatAck":60,"rumble":12,)"
             R"("lightbar":4,"triggerEffects":2,"playerLeds":1,"speakerAudio":520,"hapticAudio":3,)"
-            R"("micLed":3,"sessionClose":1,"unroutable":6,"encryptFailed":0,)"
+            R"("micLed":3,"pointerRefused":2,"sessionClose":1,"unroutable":6,"encryptFailed":0,)"
             R"("oversize":0,"sendFailed":11},"audio":{"micAccepted":500,)"
             R"("micDropped":2,"micLate":1,"micDecoded":498,"micFecRecovered":1,)"
             R"("micConcealed":1,"speakerSent":520,"speakerSilenceSuppressed":40,)"

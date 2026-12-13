@@ -896,10 +896,18 @@ function updatesPromptRestart() {
   const warning = document.getElementById('restart-modal-warning');
   warning.style.display = (window.__activeConnectionCount || 0) > 0 ? 'block' : 'none';
   document.getElementById('restart-modal').style.display = 'flex';
+  const cancelBtn = document.getElementById('restart-modal-cancel');
+  if (cancelBtn) cancelBtn.focus();
 }
 
 function updatesCloseRestartModal() {
   document.getElementById('restart-modal').style.display = 'none';
+}
+
+function updatesRestartModalKeydown(e) {
+  if (e.key !== 'Escape') return;
+  const modal = document.getElementById('restart-modal');
+  if (modal && modal.style.display === 'flex') updatesCloseRestartModal();
 }
 
 function updatesConfirmRestart() {
@@ -1015,10 +1023,17 @@ function updatesResultFrom(marker, s) {
 }
 
 function updatesWireStatic() {
+  const modal = document.getElementById('restart-modal');
   const confirm = document.getElementById('restart-modal-confirm');
   const cancel = document.getElementById('restart-modal-cancel');
   if (confirm) confirm.addEventListener('click', updatesConfirmRestart);
   if (cancel) cancel.addEventListener('click', updatesCloseRestartModal);
+  if (modal) {
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) updatesCloseRestartModal();
+    });
+  }
+  document.addEventListener('keydown', updatesRestartModalKeydown);
   UPDATE_PREF_IDS.forEach(updatesWirePrefInput);
   updatesBootFetch();
 }

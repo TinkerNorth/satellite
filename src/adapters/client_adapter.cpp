@@ -270,3 +270,15 @@ void ClientAdapter::sendMicLed(const Connection& conn, uint8_t ctrlIdx, uint8_t 
     inner[5] = state;
     sendEncryptedPacket(conn, inner, sizeof(inner));
 }
+
+void ClientAdapter::sendPointerRefused(const SessionEndpoint& to, uint8_t state) {
+    if (to.slot == nullptr) return;
+    // Wire: state(1) = POINTER_REFUSED_ACTIVE (1) | POINTER_REFUSED_CLEARED (0).
+    uint8_t inner[INNER_HEADER_SIZE + POINTER_REFUSED_WIRE_PAYLOAD_BYTES];
+    inner[0] = (uint8_t)(MSG_POINTER_REFUSED >> 8U);
+    inner[1] = (uint8_t)(MSG_POINTER_REFUSED);
+    inner[2] = 0;
+    inner[3] = (uint8_t)POINTER_REFUSED_WIRE_PAYLOAD_BYTES;
+    inner[INNER_HEADER_SIZE] = state;
+    sendSealed(to.token, to.key, *to.slot, inner, sizeof(inner));
+}

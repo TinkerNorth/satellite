@@ -87,6 +87,8 @@ const DEBUG_GROUPS = [
       { id: 'tx-speaker', k: 'debug.tx.speaker', v: d => count(sub(d, 'tx').speakerAudio) },
       { id: 'tx-haptic', k: 'debug.tx.haptic', v: d => count(sub(d, 'tx').hapticAudio) },
       { id: 'tx-micled', k: 'debug.tx.mic-led', v: d => count(sub(d, 'tx').micLed) },
+      { id: 'tx-pointer-refused', k: 'debug.tx.pointer-refused',
+        v: d => count(sub(d, 'tx').pointerRefused) },
       { id: 'tx-close', k: 'debug.tx.session-close', v: d => count(sub(d, 'tx').sessionClose) },
     ],
   },

@@ -28,6 +28,7 @@ class ClientAdapter : public IClientPort {
     void sendHapticAudio(const SessionEndpoint& to, uint8_t ctrlIdx, uint16_t seq,
                          const uint8_t* opus, size_t opusLen) override;
     void sendMicLed(const Connection& conn, uint8_t ctrlIdx, uint8_t state) override;
+    void sendPointerRefused(const SessionEndpoint& to, uint8_t state) override;
     void sendLightbar(const Connection& conn, uint8_t ctrlIdx, uint8_t r, uint8_t g,
                       uint8_t b) override;
 
