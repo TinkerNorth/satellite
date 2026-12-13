@@ -231,6 +231,154 @@ static void test_pairing_restart_and_driver_banner_contracts() {
     EXPECT(dashboardJs.find("rows.length !== 2") == std::string::npos);
 }
 
+static std::string cssBlock(const std::string& css, const std::string& selector) {
+    const std::string needle = selector + " {";
+    const size_t pos = css.find(needle);
+    if (pos == std::string::npos) return "";
+    const size_t open = pos + needle.size() - 1;
+    int depth = 1;
+    size_t i = open + 1;
+    while (i < css.size() && depth > 0) {
+        if (css[i] == '{') {
+            ++depth;
+        } else if (css[i] == '}') {
+            --depth;
+        }
+        ++i;
+    }
+    return depth == 0 ? css.substr(open + 1, i - open - 2) : "";
+}
+
+static void test_d080_responsive_layout_and_touch_contracts() {
+    const std::string tokens = readFileAll(webPath("dish-tokens.css"));
+    const std::string html = readFileAll(webPath("index.html"));
+    const std::string css = readFileAll(webPath("style.css"));
+
+    TEST("web tokens contract: D-080 layout tokens and 12px type floor present in dish-tokens.css");
+    for (const char* tok : {
+             "--dish-layout-window-medium:",
+             "--dish-layout-window-expanded:",
+             "--dish-layout-window-large:",
+             "--dish-layout-window-xlarge:",
+             "--dish-layout-window-height-compact:",
+             "--dish-layout-window-height-medium:",
+             "--dish-layout-card-min-width:",
+             "--dish-layout-content-max-reading:",
+             "--dish-layout-content-max-grid:",
+             "--dish-layout-sheet-max-width:",
+             "--dish-layout-window-min-width:",
+             "--dish-layout-window-min-height:",
+             "--dish-layout-window-default-width:",
+             "--dish-layout-window-default-height:",
+             "--dish-layout-desktop-card-width:",
+             "--dish-layout-setup-column:",
+         }) {
+        EXPECT(tokens.find(tok) != std::string::npos);
+    }
+    EXPECT(tokens.find("--dish-type-caption-size: 0.75rem;") != std::string::npos);
+    EXPECT(tokens.find("--dish-type-eyebrow-size: 0.75rem;") != std::string::npos);
+    EXPECT(tokens.find("--dish-type-mono-detail-size: 0.75rem;") != std::string::npos);
+
+    TEST("web tokens contract: style.css holds the 12px minimum web type floor");
+    const std::regex pxFontSize("font-size:\\s*([0-9]+(?:\\.[0-9]+)?)px");
+    for (std::sregex_iterator it(css.begin(), css.end(), pxFontSize), end; it != end; ++it) {
+        const double px = std::stod((*it)[1].str());
+        if (px < 12.0) {
+            std::cerr << "    sub-12px font-size in style.css: " << it->str() << "\n";
+        }
+        EXPECT(px >= 12.0);
+    }
+
+    TEST("web tokens contract: D-080 viewport-fit=cover, 100dvh, safe center and single-applied "
+         "safe-area insets");
+    const std::regex viewportMeta("<meta\\s+name=\"viewport\"[^>]*viewport-fit=cover[^>]*>");
+    EXPECT(std::regex_search(html, viewportMeta));
+    const std::string bodyRule = cssBlock(css, "\nbody");
+    EXPECT(!bodyRule.empty());
+    EXPECT(bodyRule.find("min-height: 100dvh;") != std::string::npos);
+    EXPECT(bodyRule.find("align-items: safe center;") != std::string::npos);
+    EXPECT(bodyRule.find("justify-content: safe center;") != std::string::npos);
+    EXPECT(bodyRule.find("env(safe-area-inset-top)") != std::string::npos);
+    EXPECT(bodyRule.find("env(safe-area-inset-right)") != std::string::npos);
+    EXPECT(bodyRule.find("calc(84px + env(safe-area-inset-bottom))") != std::string::npos);
+    EXPECT(bodyRule.find("env(safe-area-inset-left)") != std::string::npos);
+
+    TEST("web tokens contract: D-080 fluid cards (zero fixed 440px/560px card widths) and 2-col "
+         "wide + landscape dashboard");
+    EXPECT(css.find("width: 440px") == std::string::npos);
+    EXPECT(css.find("width: 560px") == std::string::npos);
+    const std::string cardRule = cssBlock(css, "\n.card");
+    EXPECT(cardRule.find("width: 100%;") != std::string::npos);
+    EXPECT(cardRule.find("max-width:") != std::string::npos);
+    const std::string cardWideRule = cssBlock(css, "\n.card-wide");
+    EXPECT(cardWideRule.find("max-width:") != std::string::npos);
+    const std::string settingsCardRule = cssBlock(css, "\n#view-settings");
+    EXPECT(settingsCardRule.find("var(--dish-layout-content-max-reading)") != std::string::npos);
+
+    EXPECT(html.find("class=\"dashboard-grid\"") != std::string::npos);
+    const std::string twoColBlock =
+        cssBlock(css, "@media (min-width: 840px), (min-width: 640px) and (max-height: 480px)");
+    EXPECT(!twoColBlock.empty());
+    EXPECT(twoColBlock.find("var(--dish-layout-content-max-grid)") != std::string::npos);
+    EXPECT(twoColBlock.find("repeat(2, minmax(0, 1fr))") != std::string::npos);
+
+    const std::string compactHeightBlock = cssBlock(css, "\n@media (max-height: 480px)");
+    EXPECT(!compactHeightBlock.empty());
+    EXPECT(compactHeightBlock.find(".modal-card") != std::string::npos);
+    EXPECT(compactHeightBlock.find(".card") != std::string::npos);
+
+    TEST("web tokens contract: D-080 height-resilient scrollable modal");
+    const std::string modalOverlayRule = cssBlock(css, "\n.modal-overlay");
+    EXPECT(modalOverlayRule.find("overflow-y: auto;") != std::string::npos);
+    EXPECT(modalOverlayRule.find("align-items: safe center;") != std::string::npos);
+    EXPECT(modalOverlayRule.find("env(safe-area-inset-top)") != std::string::npos);
+    EXPECT(modalOverlayRule.find("env(safe-area-inset-bottom)") != std::string::npos);
+
+    const std::string modalCardRule = cssBlock(css, "\n.modal-card");
+    EXPECT(modalCardRule.find("width: 100%;") != std::string::npos);
+    EXPECT(modalCardRule.find("max-width: var(--dish-layout-sheet-max-width);") !=
+           std::string::npos);
+    EXPECT(modalCardRule.find("max-height: calc(100dvh - 32px") != std::string::npos);
+    EXPECT(modalCardRule.find("overflow-y: auto;") != std::string::npos);
+
+    TEST("web tokens contract: D-080 flex-wrap, narrow-width chart/log and overflow guards");
+    for (const char* selector :
+         {"\n.btn-row", "\n.row", "\n.header-row", "\n.device-item", "\n.ctrl-item",
+          "\n.ctrl-chips", "\n.stat", "\n.dash-notice", "\n.log-filters, .log-actions"}) {
+        const std::string rule = cssBlock(css, selector);
+        EXPECT(!rule.empty());
+        EXPECT(rule.find("flex-wrap: wrap;") != std::string::npos);
+    }
+    EXPECT(cssBlock(css, "\n.device-name").find("overflow-wrap: anywhere;") != std::string::npos);
+    EXPECT(cssBlock(css, "\n.device-meta").find("overflow-wrap: anywhere;") != std::string::npos);
+    EXPECT(cssBlock(css, "\n.debug-stat-value").find("overflow-wrap: anywhere;") !=
+           std::string::npos);
+    EXPECT(cssBlock(css, "\n.toggle-row").find("gap:") != std::string::npos);
+    EXPECT(cssBlock(css, "\n.switch").find("flex-shrink: 0;") != std::string::npos);
+
+    const std::string chartColRule = cssBlock(css, "\n.chart-col");
+    EXPECT(chartColRule.find("min-width: 0;") != std::string::npos);
+    EXPECT(chartColRule.find("min-width: 3px;") == std::string::npos);
+
+    const std::string logContainerRule = cssBlock(css, "\n.log-container");
+    EXPECT(logContainerRule.find("clamp(200px, 50dvh, 520px)") != std::string::npos);
+    EXPECT(logContainerRule.find("overflow: auto;") != std::string::npos);
+
+    TEST("web tokens contract: D-080 coarse-pointer 44px touch targets and 16px iOS zoom guard");
+    const std::string coarseBlock = cssBlock(css, "\n@media (pointer: coarse)");
+    EXPECT(!coarseBlock.empty());
+    EXPECT(coarseBlock.find("min-height: var(--dish-size-target-ios);") != std::string::npos);
+    EXPECT(coarseBlock.find("min-width: var(--dish-size-target-ios);") != std::string::npos);
+    EXPECT(coarseBlock.find(".switch") != std::string::npos);
+    EXPECT(coarseBlock.find("font-size: 16px;") != std::string::npos);
+    EXPECT(coarseBlock.find(".form-input") != std::string::npos);
+    EXPECT(coarseBlock.find(".log-search-input") != std::string::npos);
+    EXPECT(coarseBlock.find(".row input[type=number]") != std::string::npos);
+    EXPECT(coarseBlock.find("input") != std::string::npos);
+    EXPECT(coarseBlock.find("select") != std::string::npos);
+    EXPECT(coarseBlock.find("textarea") != std::string::npos);
+}
+
 int main() {
     return satellite::test::runMain("test_web_tokens_contract", [] {
         std::cout << "Running web tokens contract tests...\n\n";
@@ -240,5 +388,6 @@ int main() {
         test_stale_support_claims_removed();
         test_controls_meter_and_themes_wired();
         test_pairing_restart_and_driver_banner_contracts();
+        test_d080_responsive_layout_and_touch_contracts();
     });
 }
