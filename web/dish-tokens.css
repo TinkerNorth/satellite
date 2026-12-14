@@ -6,6 +6,7 @@
   --dish-background: #060818;
   --dish-surface: #0c1027;
   --dish-surface-dim: #131a3a;
+  --dish-surface-floating: #131a3a;
   --dish-control-fill: #33384e;
   --dish-on-surface: #e6ecff;
   --dish-muted: #93a0c8;
@@ -79,6 +80,7 @@
   --dish-background: #f2f4f8;
   --dish-surface: #ffffff;
   --dish-surface-dim: #e7ecf6;
+  --dish-surface-floating: #ffffff;
   --dish-control-fill: #e7ecf6;
   --dish-on-surface: #0c1430;
   --dish-muted: #5a6680;
@@ -119,7 +121,7 @@
   --dish-touchpad-finger: #0d748edb;
   --dish-session-pill-fill: #197b3929;
   --dish-session-pill-text: #0c1430;
-  --dish-mic-chip-live: #c0392b;
+  --dish-mic-chip-live: #9c271b;
   --dish-pulse-hover: #9a2e62;
   --dish-pulse-on-fill: #9a2e62;
   --dish-primary-outline: #0d748e59;
@@ -153,6 +155,7 @@
     --dish-background: #f2f4f8;
     --dish-surface: #ffffff;
     --dish-surface-dim: #e7ecf6;
+    --dish-surface-floating: #ffffff;
     --dish-control-fill: #e7ecf6;
     --dish-on-surface: #0c1430;
     --dish-muted: #5a6680;
@@ -193,7 +196,7 @@
     --dish-touchpad-finger: #0d748edb;
     --dish-session-pill-fill: #197b3929;
     --dish-session-pill-text: #0c1430;
-    --dish-mic-chip-live: #c0392b;
+    --dish-mic-chip-live: #9c271b;
     --dish-pulse-hover: #9a2e62;
     --dish-pulse-on-fill: #9a2e62;
     --dish-primary-outline: #0d748e59;
@@ -289,6 +292,7 @@
   --dish-radius-card: 8px;
   --dish-radius-tile: 10px;
   --dish-radius-dialog: 10px;
+  --dish-radius-floating: 24px;
   --dish-radius-pill: 999px;
   --dish-radius-bar: 2px;
   --dish-radius-micro: 4px;
@@ -323,6 +327,7 @@
   --dish-layout-window-default-height: 660px;
   --dish-layout-desktop-card-width: 340px;
   --dish-layout-setup-column: 600px;
+  --dish-layout-floating-bar-max-width: 520px;
   --dish-layout-satellite-rail-width: 360px;
   --dish-layout-web-max-wide: 1080px;
   --dish-duration-instant: 80ms;
