@@ -211,8 +211,8 @@ static void joinWorkers(Workers& w) {
 // The tray-driven GTK loop on the main thread. False when the tray could not
 // come up (no display server, GTK init failure, a build without
 // SATELLITE_HAS_TRAY), in which case the headless loop runs instead.
-static bool runTrayLoop(UpdateService& updates) {
-    if (!addTrayIcon(updates)) return false;
+static bool runTrayLoop(UpdateService& updates, SessionService& sessions) {
+    if (!addTrayIcon(updates, sessions)) return false;
 #ifdef SATELLITE_HAS_TRAY
     // Ignore SIGPIPE (httplib disconnects); bridge SIGINT/SIGTERM to GTK.
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
@@ -222,7 +222,7 @@ static bool runTrayLoop(UpdateService& updates) {
     g_unix_signal_add(SIGINT, onTraySignal, nullptr);
     g_unix_signal_add(SIGTERM, onTraySignal, nullptr);
     // Reverse-pairing: a dish request raises a native notification with
-    // Accept/Reject so the operator never has to open the web UI.
+    // Accept/Decline so the operator never has to open the web UI.
     setPairRequestListener(notifyPairRequestLinux);
     gtk_main();
     removeTrayIcon();
@@ -274,6 +274,7 @@ int main() {
     SessionService svc(gamepadAdapter, clientAdapter, logAdapter, deriveSessionKey, &audioCodecs,
                        processbarrier::registerPrivateExpedited());
     svc.setAudioPolicy(audioPolicyFromConfig);
+    svc.setMousePolicy(mouseControlAllowedFromConfig);
 
     LinuxUpdaterAdapter updaterAdapter("TinkerNorth", "satellite");
     UpdateService updateService(updaterAdapter, logAdapter, *g_configStore);
@@ -297,7 +298,7 @@ int main() {
     satellite::io::stderrWritten(std::fprintf(stderr, "%s running; web UI at http://localhost:%d\n",
                                               APP_TITLE, g_configStore->current()->webPort));
 
-    if (!runTrayLoop(updateService)) runHeadlessLoop();
+    if (!runTrayLoop(updateService, svc)) runHeadlessLoop();
 
     stopServers(servers);
     updateService.stop();

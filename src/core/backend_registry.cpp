@@ -5,6 +5,7 @@
 #include "core/semver.h"
 #include "core/types.h" // CONTROLLER_TYPE_*, controllerTypeName
 
+#include <cstring>
 #include <iterator>
 
 namespace satellite {
@@ -71,7 +72,7 @@ const BackendDescriptor kBackends[] = {
     {BACKEND_ID_HIDMAESTRO, "hifihedgehog", "HIDMaestro", false, true, true,
      BACKEND_LIFECYCLE_SUPPORTED, "", kHidMaestroSupport, std::size(kHidMaestroSupport)},
     {BACKEND_ID_UINPUT, "Linux uinput", "uinput", true, true, true, BACKEND_LIFECYCLE_SUPPORTED, "",
-     kUinputSupport, std::size(kUinputSupport)},
+     kUinputSupport, std::size(kUinputSupport), true},
     {BACKEND_ID_MAC_HID, "Apple IOHIDUserDevice", "macOS virtual HID", false, false, true,
      BACKEND_LIFECYCLE_SUPPORTED, "", kMacHidSupport, std::size(kMacHidSupport)},
     {BACKEND_ID_NONE, "", "None", false, false, true, BACKEND_LIFECYCLE_SUPPORTED, "",
@@ -237,76 +238,134 @@ std::string buildBackendsJson(const std::vector<BackendRuntimeStatus>& statuses,
 
 CatalogBackendTraits deriveCatalogTraits(const std::vector<BackendRuntimeStatus>& statuses) {
     CatalogBackendTraits t;
+    bool mouseAllRequireBus = true;
+    bool anyMouseBackend = false;
+
+    struct TypeAccum {
+        bool seenAvailable = false;
+        bool hasMotion = false;
+        bool motionFromSupported = false;
+        bool motionUnrestricted = false;
+        std::string motionRequires;
+        bool touchpad = false;
+        bool lightbar = false;
+        bool triggerEffects = false;
+        bool playerLeds = false;
+        bool mic = false;
+        bool speaker = false;
+        bool hapticAudio = false;
+        uint32_t extButtons = 0;
+        bool offered = false;
+    };
+    TypeAccum perType[CONTROLLER_TYPE_COUNT];
+
     for (const auto& st : statuses) {
         const BackendDescriptor* d = backendDescriptorById(st.id);
         if (d == nullptr) continue;
-
+        if (d->mouseControl) {
+            anyMouseBackend = true;
+            mouseAllRequireBus = mouseAllRequireBus && d->mouseRequiresBus;
+        }
         t.mouseControlSupported = t.mouseControlSupported || d->mouseControl;
         t.rumbleSupported = t.rumbleSupported || d->rumble;
+        for (size_t i = 0; i < d->supportCount; ++i) {
+            const uint8_t ct = d->support[i].controllerType;
+            if (ct < CONTROLLER_TYPE_COUNT && st.available) { perType[ct].seenAvailable = true; }
+        }
+    }
+    t.mouseControlRequiresBus = anyMouseBackend && mouseAllRequireBus;
+
+    for (const auto& st : statuses) {
+        const BackendDescriptor* d = backendDescriptorById(st.id);
+        if (d == nullptr) continue;
+        const bool isSupportedLifecycle = std::strcmp(d->lifecycle, BACKEND_LIFECYCLE_EOL) != 0;
 
         for (size_t i = 0; i < d->supportCount; ++i) {
             const BackendControllerSupport& cs = d->support[i];
-            switch (cs.controllerType) {
-            case CONTROLLER_TYPE_XBOX:
-                if (!t.offersXbox) t.xboxExtButtons = cs.extButtons;
-                t.offersXbox = true;
-                break;
-            case CONTROLLER_TYPE_PLAYSTATION:
-                if (!t.offersDS4) {
-                    t.ds4MotionSupported = cs.motion;
-                    t.ds4MotionRequires = cs.motionRequires;
-                    t.ds4TouchpadSupported = cs.touchpad;
-                    t.ds4LightbarSupported = cs.lightbar;
-                    t.ds4MicSupported = cs.mic;
-                    t.ds4SpeakerSupported = cs.speaker;
-                    t.ds4ExtButtons = cs.extButtons;
+            if (cs.controllerType >= CONTROLLER_TYPE_COUNT) continue;
+            TypeAccum& acc = perType[cs.controllerType];
+            // When any backend supporting this controller type is available,
+            // derive the type's traits strictly from available backends so an
+            // unavailable backend never shadows a live one.
+            if (acc.seenAvailable && !st.available) continue;
+
+            acc.offered = true;
+            acc.touchpad = acc.touchpad || cs.touchpad;
+            acc.lightbar = acc.lightbar || cs.lightbar;
+            acc.triggerEffects = acc.triggerEffects || cs.triggerEffects;
+            acc.playerLeds = acc.playerLeds || cs.playerLeds;
+            acc.mic = acc.mic || cs.mic;
+            acc.speaker = acc.speaker || cs.speaker;
+            acc.hapticAudio = acc.hapticAudio || cs.hapticAudio;
+            acc.extButtons |= cs.extButtons;
+
+            if (cs.motion) {
+                const bool unrestricted =
+                    (cs.motionRequires == nullptr || cs.motionRequires[0] == '\0');
+                if (!acc.hasMotion) {
+                    acc.hasMotion = true;
+                    acc.motionUnrestricted = unrestricted;
+                    acc.motionFromSupported = isSupportedLifecycle;
+                    acc.motionRequires = unrestricted ? std::string() : cs.motionRequires;
+                } else if (unrestricted) {
+                    acc.motionUnrestricted = true;
+                    acc.motionRequires.clear();
+                } else if (!acc.motionUnrestricted && !acc.motionFromSupported &&
+                           isSupportedLifecycle) {
+                    acc.motionFromSupported = true;
+                    acc.motionRequires = cs.motionRequires;
                 }
-                t.offersDS4 = true;
-                break;
-            case CONTROLLER_TYPE_DUALSENSE:
-                if (!t.offersDualSense) {
-                    t.dualsenseMotionSupported = cs.motion;
-                    t.dualsenseMotionRequires = cs.motionRequires;
-                    t.dualsenseTouchpadSupported = cs.touchpad;
-                    t.dualsenseLightbarSupported = cs.lightbar;
-                    t.dualsenseTriggerEffectsSupported = cs.triggerEffects;
-                    t.dualsensePlayerLedsSupported = cs.playerLeds;
-                    t.dualsenseMicSupported = cs.mic;
-                    t.dualsenseSpeakerSupported = cs.speaker;
-                    t.dualsenseHapticAudioSupported = cs.hapticAudio;
-                    t.dualsenseExtButtons = cs.extButtons;
-                }
-                t.offersDualSense = true;
-                break;
-            case CONTROLLER_TYPE_SWITCHPRO:
-                if (!t.offersSwitchPro) {
-                    t.switchProMotionSupported = cs.motion;
-                    t.switchProMotionRequires = cs.motionRequires;
-                    t.switchProPlayerLedsSupported = cs.playerLeds;
-                    t.switchProExtButtons = cs.extButtons;
-                }
-                t.offersSwitchPro = true;
-                break;
-            case CONTROLLER_TYPE_DUALSENSE_EDGE:
-                if (!t.offersDualSenseEdge) {
-                    t.dualsenseEdgeMotionSupported = cs.motion;
-                    t.dualsenseEdgeMotionRequires = cs.motionRequires;
-                    t.dualsenseEdgeTouchpadSupported = cs.touchpad;
-                    t.dualsenseEdgeLightbarSupported = cs.lightbar;
-                    t.dualsenseEdgeTriggerEffectsSupported = cs.triggerEffects;
-                    t.dualsenseEdgePlayerLedsSupported = cs.playerLeds;
-                    t.dualsenseEdgeMicSupported = cs.mic;
-                    t.dualsenseEdgeSpeakerSupported = cs.speaker;
-                    t.dualsenseEdgeHapticAudioSupported = cs.hapticAudio;
-                    t.dualsenseEdgeExtButtons = cs.extButtons;
-                }
-                t.offersDualSenseEdge = true;
-                break;
-            default:
-                break;
             }
         }
     }
+
+    const TypeAccum& xbox = perType[CONTROLLER_TYPE_XBOX];
+    t.offersXbox = xbox.offered;
+    t.xboxExtButtons = xbox.extButtons;
+
+    const TypeAccum& ds4 = perType[CONTROLLER_TYPE_PLAYSTATION];
+    t.offersDS4 = ds4.offered;
+    t.ds4MotionSupported = ds4.hasMotion;
+    t.ds4MotionRequires = ds4.motionRequires;
+    t.ds4TouchpadSupported = ds4.touchpad;
+    t.ds4LightbarSupported = ds4.lightbar;
+    t.ds4MicSupported = ds4.mic;
+    t.ds4SpeakerSupported = ds4.speaker;
+    t.ds4ExtButtons = ds4.extButtons;
+
+    const TypeAccum& ds5 = perType[CONTROLLER_TYPE_DUALSENSE];
+    t.offersDualSense = ds5.offered;
+    t.dualsenseMotionSupported = ds5.hasMotion;
+    t.dualsenseMotionRequires = ds5.motionRequires;
+    t.dualsenseTouchpadSupported = ds5.touchpad;
+    t.dualsenseLightbarSupported = ds5.lightbar;
+    t.dualsenseTriggerEffectsSupported = ds5.triggerEffects;
+    t.dualsensePlayerLedsSupported = ds5.playerLeds;
+    t.dualsenseMicSupported = ds5.mic;
+    t.dualsenseSpeakerSupported = ds5.speaker;
+    t.dualsenseHapticAudioSupported = ds5.hapticAudio;
+    t.dualsenseExtButtons = ds5.extButtons;
+
+    const TypeAccum& sw = perType[CONTROLLER_TYPE_SWITCHPRO];
+    t.offersSwitchPro = sw.offered;
+    t.switchProMotionSupported = sw.hasMotion;
+    t.switchProMotionRequires = sw.motionRequires;
+    t.switchProPlayerLedsSupported = sw.playerLeds;
+    t.switchProExtButtons = sw.extButtons;
+
+    const TypeAccum& edge = perType[CONTROLLER_TYPE_DUALSENSE_EDGE];
+    t.offersDualSenseEdge = edge.offered;
+    t.dualsenseEdgeMotionSupported = edge.hasMotion;
+    t.dualsenseEdgeMotionRequires = edge.motionRequires;
+    t.dualsenseEdgeTouchpadSupported = edge.touchpad;
+    t.dualsenseEdgeLightbarSupported = edge.lightbar;
+    t.dualsenseEdgeTriggerEffectsSupported = edge.triggerEffects;
+    t.dualsenseEdgePlayerLedsSupported = edge.playerLeds;
+    t.dualsenseEdgeMicSupported = edge.mic;
+    t.dualsenseEdgeSpeakerSupported = edge.speaker;
+    t.dualsenseEdgeHapticAudioSupported = edge.hapticAudio;
+    t.dualsenseEdgeExtButtons = edge.extButtons;
+
     return t;
 }
 

@@ -764,11 +764,11 @@ static void testInstallDefaultsRegistry() {
     const wchar_t* subkey = L"Software\\TinkerNorth\\Satellite\\TestInstallDefaults";
     RegDeleteTreeW(HKEY_CURRENT_USER, subkey);
 
-    TEST("readInstallDefaults: a missing key reads as no stamp and both switches on");
+    TEST("readInstallDefaults: a missing key reads as no stamp, updates on, crash reports off");
     const auto missing = installdefaults::readInstallDefaults(HKEY_CURRENT_USER, subkey);
     EXPECT(missing.stamp.empty());
     EXPECT(missing.autoCheck);
-    EXPECT(missing.crashReporting);
+    EXPECT(!missing.crashReporting);
 
     TEST("readInstallDefaults: the installer's values come back as written");
     HKEY key = nullptr;

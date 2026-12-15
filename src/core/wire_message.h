@@ -17,6 +17,7 @@ enum class InboundMessage : uint8_t {
     Motion,
     Battery,
     Touchpad,
+    Pointer,
     MicAudio,
     Unknown,
 };
@@ -33,6 +34,7 @@ enum class OutboundMessage : uint8_t {
     SpeakerAudio,
     HapticAudio,
     MicLed,
+    PointerRefused,
     SessionClose,
     Unknown,
 };
@@ -49,16 +51,17 @@ struct OutboundMessageType {
 
 // Gamepad data first: it is nearly every datagram, so the hot path matches on
 // the first entry.
-inline constexpr std::array<InboundMessageType, 6> INBOUND_MESSAGES{{
+inline constexpr std::array<InboundMessageType, 7> INBOUND_MESSAGES{{
     {MSG_GAMEPAD_DATA, InboundMessage::GamepadData},
     {MSG_HEARTBEAT_PING, InboundMessage::HeartbeatPing},
     {MSG_MOTION, InboundMessage::Motion},
     {MSG_BATTERY, InboundMessage::Battery},
     {MSG_TOUCHPAD, InboundMessage::Touchpad},
+    {MSG_POINTER, InboundMessage::Pointer},
     {MSG_MIC_AUDIO, InboundMessage::MicAudio},
 }};
 
-inline constexpr std::array<OutboundMessageType, 9> OUTBOUND_MESSAGES{{
+inline constexpr std::array<OutboundMessageType, 10> OUTBOUND_MESSAGES{{
     {MSG_HEARTBEAT_ACK, OutboundMessage::HeartbeatAck},
     {MSG_RUMBLE, OutboundMessage::Rumble},
     {MSG_LIGHTBAR, OutboundMessage::Lightbar},
@@ -67,6 +70,7 @@ inline constexpr std::array<OutboundMessageType, 9> OUTBOUND_MESSAGES{{
     {MSG_SPEAKER_AUDIO, OutboundMessage::SpeakerAudio},
     {MSG_HAPTIC_AUDIO, OutboundMessage::HapticAudio},
     {MSG_MIC_LED, OutboundMessage::MicLed},
+    {MSG_POINTER_REFUSED, OutboundMessage::PointerRefused},
     {MSG_SESSION_CLOSE, OutboundMessage::SessionClose},
 }};
 

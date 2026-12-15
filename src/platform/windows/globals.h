@@ -38,6 +38,7 @@ inline const UINT IDM_INSTALL_UPDATE = 1005;
 inline const UINT IDM_OPEN_LOGS = 1006;
 inline const UINT IDM_REPORT_PROBLEM = 1007;
 inline const UINT IDM_DONATE = 1008;
+inline const UINT IDM_ALLOW_MOUSE_CONTROL = 1009;
 // Dynamic per-request review-pairing items occupy [BASE, BASE + N); their order
 // maps to the deviceId vector snapshotted from pendingPairRequests().
 inline const UINT IDM_PAIR_REVIEW_BASE = 1100;

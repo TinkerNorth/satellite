@@ -219,15 +219,15 @@ void onUpdateStatus(UpdateToastGate& gate, const UpdateStatusSnapshot& snap) {
 // what makes WM_QUERYENDSESSION reach us, since a message-only window is
 // excluded from broadcasts. Class name is the literal Explorer/another
 // instance uses to find us (see acquireSingleInstance / protocol forward).
-// `updates` rides in as the creation parameter for the tray's update item.
-HWND createTrayWindow(HINSTANCE hInst, UpdateService& updates) {
+// `trayServices` rides in as the creation parameter for the tray menu items.
+HWND createTrayWindow(HINSTANCE hInst, TrayServices& trayServices) {
     WNDCLASSW wc{};
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInst;
     wc.lpszClassName = L"ControllerForwardTray";
     RegisterClassW(&wc);
     return CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"Satellite", WS_OVERLAPPED, 0, 0, 0,
-                           0, nullptr, nullptr, hInst, &updates);
+                           0, nullptr, nullptr, hInst, &trayServices);
 }
 
 // The service's threads, joined in the order they were started.
@@ -368,6 +368,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
     SessionService svc(gamepadMux, clientAdapter, logAdapter, deriveSessionKey, &audioCodecs,
                        processbarrier::flushWriteBuffers);
     svc.setAudioPolicy(audioPolicyFromConfig);
+    svc.setMousePolicy(mouseControlAllowedFromConfig);
 
     // OTA updater. Owner/repo are baked in (forking means changing this line).
     WindowsUpdaterAdapter updaterAdapter("TinkerNorth", "satellite");
@@ -377,7 +378,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
         onUpdateStatus(updateToastGate, snap);
     });
 
-    g_hwnd = createTrayWindow(hInst, updateService);
+    TrayServices trayServices{updateService, svc};
+    g_hwnd = createTrayWindow(hInst, trayServices);
     HPOWERNOTIFY powerNotify =
         RegisterSuspendResumeNotification(g_hwnd, DEVICE_NOTIFY_WINDOW_HANDLE);
     addTrayIcon(g_hwnd);

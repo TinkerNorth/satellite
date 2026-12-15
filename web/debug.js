@@ -12,20 +12,20 @@ const DEBUG_POLL_MS = 500;
 const DEBUG_BACKEND_POLL_MS = 10000;
 
 function dashIfNull(v) {
-  return (v === null || v === undefined) ? '—' : v;
+  return (v === null || v === undefined) ? '-' : v;
 }
 
 function count(v) {
-  return (typeof v === 'number') ? v.toLocaleString() : '—';
+  return (typeof v === 'number') ? v.toLocaleString() : '-';
 }
 
 function countCls(v, cls) {
-  if (typeof v !== 'number') return { text: '—', cls: '' };
+  if (typeof v !== 'number') return { text: '-', cls: '' };
   return { text: v.toLocaleString(), cls: v > 0 ? cls : 'debug-ok' };
 }
 
 function bytesText(v) {
-  if (typeof v !== 'number') return '—';
+  if (typeof v !== 'number') return '-';
   if (v < 1024) return v + ' B';
   if (v < 1024 * 1024) return (v / 1024).toFixed(1) + ' KB';
   if (v < 1024 * 1024 * 1024) return (v / (1024 * 1024)).toFixed(2) + ' MB';
@@ -33,16 +33,16 @@ function bytesText(v) {
 }
 
 function usText(v) {
-  return (typeof v === 'number') ? v.toLocaleString() + ' µs' : '—';
+  return (typeof v === 'number') ? v.toLocaleString() + ' µs' : '-';
 }
 
 function boolText(v) {
-  if (typeof v !== 'boolean') return '—';
+  if (typeof v !== 'boolean') return '-';
   return v ? t('debug.value.yes') : t('debug.value.no');
 }
 
 function boolRow(v, goodWhenTrue) {
-  if (typeof v !== 'boolean') return { text: '—', cls: '' };
+  if (typeof v !== 'boolean') return { text: '-', cls: '' };
   const good = goodWhenTrue ? v : !v;
   return { text: boolText(v), cls: good ? 'debug-ok' : 'debug-warn' };
 }
@@ -87,6 +87,8 @@ const DEBUG_GROUPS = [
       { id: 'tx-speaker', k: 'debug.tx.speaker', v: d => count(sub(d, 'tx').speakerAudio) },
       { id: 'tx-haptic', k: 'debug.tx.haptic', v: d => count(sub(d, 'tx').hapticAudio) },
       { id: 'tx-micled', k: 'debug.tx.mic-led', v: d => count(sub(d, 'tx').micLed) },
+      { id: 'tx-pointer-refused', k: 'debug.tx.pointer-refused',
+        v: d => count(sub(d, 'tx').pointerRefused) },
       { id: 'tx-close', k: 'debug.tx.session-close', v: d => count(sub(d, 'tx').sessionClose) },
     ],
   },
@@ -191,7 +193,7 @@ const DEBUG_GROUPS = [
       { id: 'h-uiaccess', k: 'debug.host.ui-access', v: d => boolText(d.uiAccess) },
       { id: 'h-conns', k: 'debug.host.connections', v: d => count(d.connections) },
       { id: 'h-ctrls', k: 'debug.host.controllers', v: d => {
-          if (typeof d.controllers !== 'number') return '—';
+          if (typeof d.controllers !== 'number') return '-';
           return d.controllers + ' / ' + (d.maxControllers || 16);
         } },
     ],
@@ -203,15 +205,15 @@ function buildDebugRows() {
   if (!host) return;
   let html = '';
   for (const g of DEBUG_GROUPS) {
-    html += '<div class="section"><h2 class="section-title">' + esc(t(g.title)) + '</h2>' +
-            '<div class="debug-grid">';
+    html += '<section class="surface-card debug-group-card"><h2 class="section-title">' + esc(t(g.title)) + '</h2>' +
+            '<div class="debug-kv-list">';
     for (const row of g.rows) {
       html += '<div class="debug-stat">' +
               '<span class="debug-stat-label">' + esc(t(row.k)) + '</span>' +
-              '<span class="debug-stat-value" id="d-' + row.id + '">—</span>' +
+              '<span class="debug-stat-value" id="d-' + row.id + '">-</span>' +
               '</div>';
     }
-    html += '</div></div>';
+    html += '</div></section>';
   }
   host.innerHTML = html;
   debugRowsBuilt = true;
@@ -226,7 +228,7 @@ function applyDebugRows(d, rates) {
       try {
         out = row.v(d, rates);
       } catch (e) {
-        out = '—';
+        out = '-';
       }
       if (out && typeof out === 'object') {
         el.textContent = out.text;
@@ -364,7 +366,7 @@ async function pollDebugBackends() {
 function backendDisplayName(b) {
   const copy = (typeof backendCopy === 'function') ? backendCopy(b.id) : null;
   if (copy && copy.title) return copy.title;
-  return b.displayName || b.id || '—';
+  return b.displayName || b.id || '-';
 }
 
 function backendStatusChip(b) {
@@ -409,7 +411,7 @@ function renderDebugBackends() {
             '</div>' +
             '<div class="debug-backend-right">' +
             '<span class="debug-stat-value ' + chip.cls + '">' + esc(chip.text) + '</span>' +
-            '<span class="debug-backend-version">' + esc(b.driverVersion || '—') + bundled +
+            '<span class="debug-backend-version">' + esc(b.driverVersion || '-') + bundled +
             '</span>' +
             '</div></div>';
   }
@@ -447,8 +449,9 @@ function renderChart() {
     '<div class="chart-cols">' + chartColumns(rxMax, txMax) + '</div>';
 }
 
-const _debugOrigShowView = showView;
-showView = function (id) {
-  if (id !== 'view-debug') stopDebugPolling();
-  _debugOrigShowView(id);
-};
+if (typeof registerView === 'function') {
+  registerView('view-debug', {
+    enter: initDebug,
+    leave: stopDebugPolling,
+  });
+}

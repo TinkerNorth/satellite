@@ -13,7 +13,7 @@ const UPDATE_SURFACE_SETTINGS  = 'settings';
 const UPDATE_SLOT_DASHBOARD    = 'dashboard-update-slot';
 const UPDATE_SLOT_SETTINGS     = 'settings-update-slot';
 const UPDATE_ORIGIN_CHECK      = 'settings-btnCheck';
-const UPDATE_ORIGIN_PREFS      = 'settings-btnUpdatePrefs';
+const UPDATE_ORIGIN_PREFS      = 'settings-update-prefs';
 const UPDATE_ORIGIN_DRIVERS    = 'driver-banner';
 
 const UPDATE_STALE_TICK_MS     = 1500;
@@ -215,7 +215,6 @@ function updatesRenderAll() {
   UPDATE_SLOTS.forEach(updatesRenderSlot);
   updatesRenderCheckButton();
   updatesRenderSettingsFields();
-  updatesRenderPrefsButton();
   updatesRenderPrefsStatus();
   updatesRenderRestartConfirm();
   if (typeof renderDriverBanner === 'function') renderDriverBanner();
@@ -687,14 +686,6 @@ function updatesPrefsDirty() {
   return channelChanged || togglesChanged;
 }
 
-function updatesRenderPrefsButton() {
-  const btn = document.getElementById(UPDATE_ORIGIN_PREFS);
-  if (!btn) return;
-  updatesPatchButtonContent(btn, t('settings.updates.save-prefs'), updatesActionBusy(UPDATE_ORIGIN_PREFS, 'prefs'));
-  const disabled = updatesActionsLocked() || !updatesPrefsDirty();
-  if (btn.disabled !== disabled) btn.disabled = disabled;
-}
-
 function updatesRenderPrefsStatus() {
   patchText(document.getElementById('settings-update-prefs-status'), updatesInlineTextFor(UPDATE_ORIGIN_PREFS));
 }
@@ -705,11 +696,24 @@ function updatesRenderRestartConfirm() {
   if (btn && btn.disabled !== locked) btn.disabled = locked;
 }
 
+function updatesRestorePrefsForm() {
+  if (!savedPrefs) return;
+  const ch = document.getElementById('settings-channel');
+  const ac = document.getElementById('settings-autoCheck');
+  const ad = document.getElementById('settings-autoDownload');
+  const ai = document.getElementById('settings-autoInstall');
+  if (ch) ch.value = savedPrefs.channel;
+  if (ac) ac.checked = savedPrefs.autoCheck;
+  if (ad) ad.checked = savedPrefs.autoDownload;
+  if (ai) ai.checked = savedPrefs.autoInstall;
+  updatesApplyToggleState();
+}
+
 function updatesOnPrefsInput() {
   updatesApplyToggleState();
   updatesDropPrefsFailure();
-  updatesRenderPrefsButton();
   updatesRenderPrefsStatus();
+  if (updatesPrefsDirty()) updatesSavePrefs();
 }
 
 function updatesDropPrefsFailure() {
@@ -769,12 +773,17 @@ function updatesRepair() {
 
 async function updatesSavePrefs() {
   const reply = await updatesPost(UPDATE_ORIGIN_PREFS, 'prefs', '/api/updates/preferences', updatesReadPrefsForm());
-  if (reply) updatesRememberPrefs(reply);
+  if (reply) {
+    updatesRememberPrefs(reply);
+    if (typeof showToast === 'function') showToast(t('settings.updates.prefs-saved'), 'ok');
+  } else {
+    updatesRestorePrefsForm();
+    if (typeof showToast === 'function') showToast(t('settings.updates.prefs-failed'), 'error');
+  }
 }
 
 function updatesRememberPrefs(s) {
   savedPrefs = updatesPrefsFrom(s);
-  updatesRenderPrefsButton();
 }
 
 function updatesOnSlotClick(e) {
@@ -891,15 +900,30 @@ function updatesPromptRestart() {
   // than spliced into hard-coded English markup.
   const body = document.getElementById('restart-modal-body');
   if (body) body.textContent = t('modal.restart.body', [s.info.version]);
-  const verEl = document.getElementById('restart-modal-version');
-  if (verEl) verEl.textContent = s.info.version;
   const warning = document.getElementById('restart-modal-warning');
-  warning.style.display = (window.__activeConnectionCount || 0) > 0 ? 'block' : 'none';
-  document.getElementById('restart-modal').style.display = 'flex';
+  if (warning) warning.style.display = (window.__activeConnectionCount || 0) > 0 ? 'block' : 'none';
+  if (typeof openModal === 'function') {
+    openModal('restart-modal', { initialFocusId: 'restart-modal-cancel' });
+  } else {
+    document.getElementById('restart-modal').style.display = 'flex';
+  }
+  const cancelBtn = document.getElementById('restart-modal-cancel');
+  if (cancelBtn) cancelBtn.focus();
 }
 
 function updatesCloseRestartModal() {
-  document.getElementById('restart-modal').style.display = 'none';
+  if (typeof closeModal === 'function') {
+    closeModal('restart-modal');
+  } else {
+    const modal = document.getElementById('restart-modal');
+    if (modal) modal.style.display = 'none';
+  }
+}
+
+function updatesRestartModalKeydown(e) {
+  if (e.key !== 'Escape') return;
+  const modal = document.getElementById('restart-modal');
+  if (modal && modal.style.display === 'flex') updatesCloseRestartModal();
 }
 
 function updatesConfirmRestart() {
@@ -1019,6 +1043,15 @@ function updatesWireStatic() {
   const cancel = document.getElementById('restart-modal-cancel');
   if (confirm) confirm.addEventListener('click', updatesConfirmRestart);
   if (cancel) cancel.addEventListener('click', updatesCloseRestartModal);
+  if (typeof openModal !== 'function') {
+    const modal = document.getElementById('restart-modal');
+    if (modal) {
+      modal.addEventListener('click', (e) => {
+        if (e.target === modal) updatesCloseRestartModal();
+      });
+    }
+    document.addEventListener('keydown', updatesRestartModalKeydown);
+  }
   UPDATE_PREF_IDS.forEach(updatesWirePrefInput);
   updatesBootFetch();
 }

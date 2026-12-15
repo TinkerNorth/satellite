@@ -54,7 +54,7 @@ In scope:
 
 - All six repos above.
 - Release artifacts attached to GitHub Releases for any of the six repos.
-- The wire protocol (protocol 4; the single source of truth is
+- The wire protocol (protocol 5; the single source of truth is
   [`docs/contract.md`](docs/contract.md)): the HTTPS `:9443` control plane
   (TOFU-pinned self-signed TLS, HMAC proof-of-key headers, declarative
   session PUT) and the UDP `:9876` data plane (ChaCha20-Poly1305-IETF under
@@ -89,10 +89,10 @@ Out of scope:
 
 | Repo | Supported | Notes |
 |---|---|---|
-| `satellite` | latest minor on `main` (2.4.x); previous minor for 90 days | Windows is the canonical target; Linux is supported; macOS ships as a stub with no virtual gamepad (an unentitled build falls back to an inert backend) that runs only where Homebrew's libsodium, OpenSSL and opus are installed |
-| `dish-android` | latest minor on `main` (2.8.x); previous minor for 90 days | minSdk 24 |
+| `satellite` | latest minor on `main` (2.5.x); previous minor for 90 days | Windows is the canonical target; Linux is supported; macOS ships as a stub with no virtual gamepad (an unentitled build falls back to an inert backend) that runs only where Homebrew's libsodium, OpenSSL and opus are installed |
+| `dish-android` | latest minor on `main` (2.10.x); previous minor for 90 days | minSdk 24 |
 | `dish-ios` | latest minor on `main` (1.1.x); previous minor for 90 days | iOS 26.0+ |
-| `dish-mac` | latest minor on `main` (1.5.x); previous minor for 90 days | macOS 13+ |
+| `dish-mac` | latest minor on `main` (1.5.x); previous minor for 90 days | macOS 14+ |
 | `dish-windows` | latest minor on `main` (2.9.x); previous minor for 90 days | Windows 10 1809 (build 17763)+ |
 | `dish-linux` | latest minor on `main` (2.9.x); previous minor for 90 days | tracks the oldest LTS the release CI builds against |
 

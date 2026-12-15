@@ -37,7 +37,8 @@ uint32_t padGenWord(const Controller& ctrl) { return ctrl.active ? ctrl.plugGen 
 uint32_t padStampWord(const Controller& ctrl) { return ctrl.active ? ctrl.pointerStamp : 0u; }
 
 uint32_t sessionWord(const Connection& conn) {
-    return hotSessionWord(conn.epoch, conn.mouseControlGranted);
+    return hotSessionWord(conn.epoch, conn.mouseControlGranted,
+                          conn.protocolVersion >= PROTOCOL_VERSION_POINTER_V5);
 }
 
 uint32_t packMotors(const RumbleReport& report) {
@@ -211,6 +212,32 @@ SessionService::SessionService(IGamepadPort& backend, IClientPort& client, ILogP
 
 void SessionService::setAudioPolicy(AudioPolicyFn fn) { audioPolicy_ = std::move(fn); }
 
+void SessionService::setMousePolicy(MousePolicyFn fn) {
+    mousePolicy_.store(fn, std::memory_order_release);
+    notifyMousePolicyChanged();
+}
+
+void SessionService::setAllowMouseControl(bool allow) {
+    allowMouseControl_.store(allow, std::memory_order_release);
+    notifyMousePolicyChanged();
+}
+
+void SessionService::notifyMousePolicyChanged() {
+    const bool allowed = isMouseControlAllowed();
+    const bool wasAllowed = lastMouseAllowed_.exchange(allowed, std::memory_order_acq_rel);
+    if (wasAllowed && !allowed) {
+        PointerCommand release;
+        release.kind = PointerCommand::Kind::ReleaseAll;
+        pointer_.post(release);
+    }
+}
+
+bool SessionService::isMouseControlAllowed() const noexcept {
+    if (!allowMouseControl_.load(std::memory_order_acquire)) return false;
+    const MousePolicyFn fn = mousePolicy_.load(std::memory_order_acquire);
+    return fn != nullptr ? fn() : true;
+}
+
 ControllerAudioPolicy SessionService::audioPolicy() const {
     // Deliberately unlocked, like keyDeriver_ and audioCodecs_.
     return audioPolicy_ ? audioPolicy_() : ControllerAudioPolicy{};
@@ -258,6 +285,7 @@ const Connection* SessionService::findByConnectionId(const std::string& connecti
 }
 
 void SessionService::retireConnectionLocked(Connection& conn, std::vector<RetiredSerial>& retired) {
+    releaseSessionPointerLocked(conn);
     for (auto& ctrl : conn.controllers) {
         if (ctrl.active && ctrl.serialNo != 0) {
             releasePointerLocked(ctrl);
@@ -882,7 +910,10 @@ SessionService::upsertSession(const std::string& deviceId, const std::string& de
         std::memcpy(conn->sessionKey, mint.key, CRYPTO_KEY_SIZE);
         conn->graceUntil = now + std::chrono::seconds(REST_LIVENESS_GRACE_SEC);
         conn->protocolVersion = protocolVersion;
-        conn->mouseControlGranted = requestMouseControl && backend_.supportsRelativeMouse();
+        const bool pointerSupported = backend_.supportsRelativeMouse();
+        const bool pointerAllowed = isMouseControlAllowed();
+        conn->mouseControlRequested = requestMouseControl;
+        conn->mouseControlGranted = requestMouseControl && pointerSupported && pointerAllowed;
         commitPadsLocked(*conn, change, false);
         publishSessionLocked(*conn, now);
     }
@@ -899,7 +930,9 @@ SessionService::upsertSession(const std::string& deviceId, const std::string& de
         res.protocolVersion = conn->protocolVersion;
         res.mouseControlGranted = conn->mouseControlGranted;
         if (requestMouseControl && !conn->mouseControlGranted) {
-            res.mouseControlDenyReason = HOST_FEATURE_DENY_NOT_SUPPORTED;
+            res.mouseControlDenyReason = !backend_.supportsRelativeMouse()
+                                             ? HOST_FEATURE_DENY_NOT_SUPPORTED
+                                             : HOST_FEATURE_DENY_DISABLED_BY_HOST;
         }
         for (const PadChange& pad : change.pads) {
             if (pad.kind == PadChange::Kind::Remove) continue;
@@ -973,7 +1006,13 @@ SessionService::SessionView SessionService::getSessionView(const std::string& co
     view.connectionId = conn->connectionId;
     view.deviceId = conn->deviceId;
     view.epoch = conn->epoch;
-    view.mouseControlGranted = conn->mouseControlGranted;
+    const bool pointerAllowed = isMouseControlAllowed();
+    view.mouseControlGranted = conn->mouseControlGranted && pointerAllowed;
+    if (conn->mouseControlRequested && !view.mouseControlGranted) {
+        view.mouseControlDenyReason = !backend_.supportsRelativeMouse()
+                                          ? HOST_FEATURE_DENY_NOT_SUPPORTED
+                                          : HOST_FEATURE_DENY_DISABLED_BY_HOST;
+    }
     view.protocolVersion = conn->protocolVersion;
     for (const auto& ctrl : conn->controllers) {
         if (!ctrl.active) continue;
@@ -1170,6 +1209,7 @@ void SessionService::sendSeededRumbleLocked(Connection& conn) {
 
 void SessionService::refreshIdleInput() {
     backend_.refreshIdleInput();
+    notifyMousePolicyChanged();
     if (pointer_.retryPending()) pointer_.post(PointerCommand{});
 }
 
@@ -1352,9 +1392,10 @@ bool SessionService::handleTouchpadData(uint32_t token, uint8_t ctrlIdx,
         break;
 
     case TOUCHPAD_MODE_MOUSE:
-        // Host-input streams are only valid for session-granted features;
-        // ungranted streams are dropped (cached above for the debug pane).
-        if (hotSessionMouse(pad.session)) {
+        // Host-input streams are only valid for session-granted features and
+        // while the host's allowMouseControl switch is on; ungranted streams
+        // are dropped (cached above for the debug pane).
+        if (hotSessionMouse(pad.session) && isMouseControlAllowed()) {
             PointerFrame frame;
             frame.serial = pad.serial;
             frame.stamp = pad.stamp;
@@ -1376,6 +1417,38 @@ bool SessionService::handleTouchpadData(uint32_t token, uint8_t ctrlIdx,
     return ok;
 }
 
+bool SessionService::handlePointerData(uint32_t token, const TouchpadReport& report) {
+    rx_.enter();
+    const int index = hot_.find(token);
+    if (index < 0) {
+        rx_.exit();
+        return false;
+    }
+    const HotSlot& slot = hot_.slots[static_cast<size_t>(index)];
+    uint32_t slotToken = 0;
+    uint32_t keyEpoch = 0;
+    uint32_t session = 0;
+    uint32_t row = 0;
+    const bool stable = slot.read([&] {
+        slotToken = slot.token.load(std::memory_order_relaxed);
+        keyEpoch = slot.keyEpoch.load(std::memory_order_relaxed);
+        session = slot.session.load(std::memory_order_relaxed);
+        row = slot.row.load(std::memory_order_relaxed);
+    });
+    bool ok = false;
+    if (stable && slotToken == token && hotSessionMouse(session) && isMouseControlAllowed()) {
+        PointerFrame frame;
+        frame.sessionScoped = true;
+        frame.stamp = keyEpoch;
+        frame.slot = index;
+        frame.row = row;
+        frame.report = report;
+        ok = pointer_.pushFrame(frame);
+    }
+    rx_.exit();
+    return ok;
+}
+
 uint32_t SessionService::takePointerStampLocked() {
     if (++nextPointerStamp_ == 0) ++nextPointerStamp_;
     return nextPointerStamp_;
@@ -1391,7 +1464,17 @@ void SessionService::releasePointerLocked(Controller& ctrl) {
     pointer_.post(release);
 }
 
+void SessionService::releaseSessionPointerLocked(Connection& conn) {
+    if (conn.slot < 0 || conn.hot == nullptr) return;
+    PointerCommand release;
+    release.kind = PointerCommand::Kind::ReleaseSession;
+    release.slot = conn.slot;
+    release.stamp = conn.hot->keyEpoch.load(std::memory_order_relaxed) + 1;
+    pointer_.post(release);
+}
+
 void SessionService::releaseConnectionPointerLocked(Connection& conn) {
+    releaseSessionPointerLocked(conn);
     for (auto& ctrl : conn.controllers) {
         if (ctrl.active) releasePointerLocked(ctrl);
     }
@@ -2043,7 +2126,7 @@ SessionService::snapshotConnection(uint32_t token, const Connection& conn,
             .count();
     cs.epoch = conn.epoch;
     cs.activeControllerCount = conn.activeControllerCount;
-    cs.mouseControlGranted = conn.mouseControlGranted;
+    cs.mouseControlGranted = conn.mouseControlGranted && isMouseControlAllowed();
     cs.protocolVersion = conn.protocolVersion;
     cs.linkState = linkStateAt(conn, now);
     for (const auto& ctrl : conn.controllers) {
@@ -2218,6 +2301,18 @@ void SessionService::backdatePointerRefusalLogForTest(uint32_t token, int second
     if (it == connections_.end()) return;
     PointerCommand backdate;
     backdate.kind = PointerCommand::Kind::BackdateRefusalLog;
+    backdate.slot = it->second.slot;
+    backdate.row = it->second.row;
+    backdate.seconds = secondsAgo;
+    pointer_.post(backdate);
+}
+
+void SessionService::backdatePointerRefusalNotifyForTest(uint32_t token, int secondsAgo) {
+    std::lock_guard<TrackedMutex> lk(mtx_);
+    auto it = connections_.find(token);
+    if (it == connections_.end()) return;
+    PointerCommand backdate;
+    backdate.kind = PointerCommand::Kind::BackdateRefusalNotify;
     backdate.slot = it->second.slot;
     backdate.row = it->second.row;
     backdate.seconds = secondsAgo;

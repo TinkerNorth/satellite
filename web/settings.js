@@ -1,7 +1,8 @@
 ﻿let settingsSavedConfig = {
-  udpPort: 9876, autoStart: false, discoveryBroadcast: true, controllerAudio: true,
-  controllerAudioMic: true, controllerAudioSpeaker: true, controllerAudioHaptics: true,
-  controllerAudioKeepDefaultDevice: true,
+  udpPort: 9876, autoStart: false, allowMouseControl: true, discoveryBroadcast: true,
+  controllerAudio: true, controllerAudioMic: true, controllerAudioSpeaker: true,
+  controllerAudioHaptics: true, controllerAudioKeepDefaultDevice: true,
+  crashReporting: false,
 };
 
 // The audio sub-switches, which all follow one pattern: DOM id, saved-config
@@ -17,34 +18,32 @@ const SETTINGS_AUDIO_KEYS = [
 // predates them, or one that never answered, must not be shown as opted in.
 const SETTINGS_OPTIN_KEYS = ['crashReporting'];
 
+let settingsListenersWired = false;
+
 function settingsOptInEl(key) { return document.getElementById('settings-' + key); }
 
 function settingsAudioEl(key) { return document.getElementById('settings-' + key); }
 
+function settingsApplyAudioSubState() {
+  const master = document.getElementById('settings-controllerAudio');
+  const sub = document.getElementById('settings-audio-sub');
+  if (!master || !sub) return;
+  const off = !master.checked;
+  sub.classList.toggle('is-dimmed', off);
+}
+
+function settingsPortDirty() {
+  const udpEl = document.getElementById('settings-udpPort');
+  if (!udpEl) return false;
+  return udpEl.value.trim() !== String(settingsSavedConfig.udpPort);
+}
+
 function settingsCheckDirty() {
-  const curPort = parseInt(document.getElementById('settings-udpPort').value, 10);
-  const curAuto = document.getElementById('settings-autoStart').checked;
-  const curBroadcast = document.getElementById('settings-discoveryBroadcast').checked;
-  const curAudio = document.getElementById('settings-controllerAudio').checked;
-  const audioDirty = SETTINGS_AUDIO_KEYS.some((k) => {
-    const el = settingsAudioEl(k);
-    return el && el.checked !== settingsSavedConfig[k];
-  });
-  const optInDirty = SETTINGS_OPTIN_KEYS.some((k) => {
-    const el = settingsOptInEl(k);
-    return el && el.checked !== settingsSavedConfig[k];
-  });
-  const dirty =
-    curPort !== settingsSavedConfig.udpPort ||
-    curAuto !== settingsSavedConfig.autoStart ||
-    curBroadcast !== settingsSavedConfig.discoveryBroadcast ||
-    curAudio !== settingsSavedConfig.controllerAudio ||
-    audioDirty ||
-    optInDirty;
-  document.getElementById('settings-btnSave').disabled = !dirty;
-  document.getElementById('settings-btnUndo').disabled = !dirty;
-  // Editing clears stale validation/save messages so a prior error doesn't
-  // linger over freshly-changed values.
+  const dirty = settingsPortDirty();
+  const saveBtn = document.getElementById('settings-btnSave');
+  const undoBtn = document.getElementById('settings-btnUndo');
+  if (saveBtn) saveBtn.disabled = !dirty;
+  if (undoBtn) undoBtn.disabled = !dirty;
   if (dirty) {
     settingsSetPortError('');
     settingsSetSaveStatus('', false);
@@ -52,20 +51,8 @@ function settingsCheckDirty() {
 }
 
 function settingsUndo() {
-  document.getElementById('settings-udpPort').value = settingsSavedConfig.udpPort;
-  document.getElementById('settings-autoStart').checked = settingsSavedConfig.autoStart;
-  document.getElementById('settings-discoveryBroadcast').checked =
-    settingsSavedConfig.discoveryBroadcast;
-  document.getElementById('settings-controllerAudio').checked =
-    settingsSavedConfig.controllerAudio;
-  SETTINGS_AUDIO_KEYS.forEach((k) => {
-    const el = settingsAudioEl(k);
-    if (el) el.checked = settingsSavedConfig[k];
-  });
-  SETTINGS_OPTIN_KEYS.forEach((k) => {
-    const el = settingsOptInEl(k);
-    if (el) el.checked = settingsSavedConfig[k];
-  });
+  const udpEl = document.getElementById('settings-udpPort');
+  if (udpEl) udpEl.value = settingsSavedConfig.udpPort;
   settingsSetPortError('');
   settingsSetSaveStatus('', false);
   settingsCheckDirty();
@@ -75,6 +62,7 @@ function settingsSetPortError(msg) {
   const el = document.getElementById('settings-udpPort-error');
   if (el) el.textContent = msg || '';
 }
+
 function settingsSetSaveStatus(msg, ok) {
   const el = document.getElementById('settings-save-status');
   if (!el) return;
@@ -82,11 +70,49 @@ function settingsSetSaveStatus(msg, ok) {
   el.classList.toggle('ok', !!ok);
 }
 
+async function settingsSaveImmediateToggle(el, savedKey, postKey, opts = {}) {
+  if (!el) return;
+  const nextVal = !!el.checked;
+  el.disabled = true;
+  const payload = {};
+  payload[postKey] = nextVal;
+  const res = await apiPostQuiet('/api/config', payload, 5000);
+  el.disabled = false;
+
+  if (!res.ok) {
+    el.checked = !!settingsSavedConfig[savedKey];
+    if (opts.onChange) opts.onChange();
+    if (typeof showToast === 'function') {
+      showToast(res.status === 0 ? t('settings.save.unreachable') : t('settings.toast.failed'), 'error');
+    }
+    return;
+  }
+
+  settingsSavedConfig[savedKey] = nextVal;
+  if (opts.onChange) opts.onChange();
+  if (typeof showToast === 'function') showToast(t('settings.toast.saved'), 'ok');
+
+  if (opts.refreshCrashStatus) {
+    await settingsRefreshCrashStatus();
+  }
+}
+
+async function settingsRefreshCrashStatus() {
+  try {
+    const r = await fetch('/api/status');
+    if (!r.ok) return;
+    const d = await r.json();
+    settingsSavedConfig.crashReporting = d.crashReporting === true;
+    const el = settingsOptInEl('crashReporting');
+    if (el) el.checked = settingsSavedConfig.crashReporting;
+    settingsRenderCrashReportingHint(d.crashReportingActive === true,
+                                     settingsSavedConfig.crashReporting === true);
+  } catch (e) { /* ignore */ }
+}
+
 async function settingsSave() {
-  const port = parseInt(document.getElementById('settings-udpPort').value, 10);
-  const auto = document.getElementById('settings-autoStart').checked;
-  const broadcast = document.getElementById('settings-discoveryBroadcast').checked;
-  const audio = document.getElementById('settings-controllerAudio').checked;
+  const udpEl = document.getElementById('settings-udpPort');
+  const port = parseInt(udpEl ? udpEl.value : '', 10);
 
   // Client-side range check: the server silently clamps a port outside
   // 1024-65535 and still returns ok:true, so without this the user gets no
@@ -98,21 +124,7 @@ async function settingsSave() {
   }
   settingsSetPortError('');
 
-  const payload = {
-    udpPort: port,
-    autoStart: auto,
-    discoveryBroadcastEnabled: broadcast,
-    controllerAudio: audio,
-  };
-  SETTINGS_AUDIO_KEYS.forEach((k) => {
-    const el = settingsAudioEl(k);
-    if (el) payload[k] = el.checked;
-  });
-  SETTINGS_OPTIN_KEYS.forEach((k) => {
-    const el = settingsOptInEl(k);
-    if (el) payload[k] = el.checked;
-  });
-  const res = await apiPost('/api/config', payload);
+  const res = await apiPost('/api/config', { udpPort: port });
 
   // Only commit saved-state when the server confirmed the write, else a
   // failed POST would clear the dirty flag and look like a success.
@@ -130,18 +142,7 @@ async function settingsSave() {
   const effectivePort = (res.data && typeof res.data.udpPort === 'number')
     ? res.data.udpPort : port;
   settingsSavedConfig.udpPort = effectivePort;
-  settingsSavedConfig.autoStart = auto;
-  settingsSavedConfig.discoveryBroadcast = broadcast;
-  settingsSavedConfig.controllerAudio = audio;
-  SETTINGS_AUDIO_KEYS.forEach((k) => {
-    const el = settingsAudioEl(k);
-    if (el) settingsSavedConfig[k] = el.checked;
-  });
-  SETTINGS_OPTIN_KEYS.forEach((k) => {
-    const el = settingsOptInEl(k);
-    if (el) settingsSavedConfig[k] = el.checked;
-  });
-  document.getElementById('settings-udpPort').value = effectivePort;
+  if (udpEl) udpEl.value = effectivePort;
   settingsCheckDirty();
 
   // If the server reports it rejected the port, say so rather than claiming
@@ -150,7 +151,8 @@ async function settingsSave() {
     settingsSetPortError(t('settings.udp-port.rejected', [effectivePort]));
     return;
   }
-  settingsSetSaveStatus(t('settings.save.ok'), true);
+  settingsSetSaveStatus(t('settings.udp-port.saved'), true);
+  if (typeof showToast === 'function') showToast(t('settings.udp-port.saved'), 'ok');
   initNetworkSettings();
 }
 
@@ -160,21 +162,98 @@ function settingsRenderMdnsStatus(active) {
   const el = document.getElementById('settings-mdns-status');
   if (!el) return;
   el.textContent = active ? t('settings.mdns.active') : t('settings.mdns.inactive');
-  el.style.color = active ? 'var(--success)' : 'var(--warning)';
+  el.classList.toggle('tone-success', !!active);
+  el.classList.toggle('tone-warning', !active);
+}
+
+function wireSettingsListenersOnce() {
+  if (settingsListenersWired) return;
+  settingsListenersWired = true;
+
+  const themeSel = document.getElementById('settings-theme');
+  if (themeSel) {
+    themeSel.addEventListener('change', () => {
+      if (typeof setDishTheme === 'function') setDishTheme(themeSel.value);
+      if (typeof showToast === 'function') showToast(t('settings.toast.theme'), 'ok');
+    });
+  }
+
+  const udp = document.getElementById('settings-udpPort');
+  if (udp) udp.addEventListener('input', settingsCheckDirty);
+
+  const auto = document.getElementById('settings-autoStart');
+  if (auto) {
+    auto.addEventListener('change', () =>
+      settingsSaveImmediateToggle(auto, 'autoStart', 'autoStart'));
+  }
+
+  const mouse = document.getElementById('settings-allowMouseControl');
+  if (mouse) {
+    mouse.addEventListener('change', () =>
+      settingsSaveImmediateToggle(mouse, 'allowMouseControl', 'allowMouseControl'));
+  }
+
+  const broadcast = document.getElementById('settings-discoveryBroadcast');
+  if (broadcast) {
+    broadcast.addEventListener('change', () =>
+      settingsSaveImmediateToggle(broadcast, 'discoveryBroadcast', 'discoveryBroadcastEnabled'));
+  }
+
+  const audio = document.getElementById('settings-controllerAudio');
+  if (audio) {
+    audio.addEventListener('change', () => {
+      settingsApplyAudioSubState();
+      settingsSaveImmediateToggle(audio, 'controllerAudio', 'controllerAudio', {
+        onChange: settingsApplyAudioSubState,
+      });
+    });
+  }
+
+  SETTINGS_AUDIO_KEYS.forEach((k) => {
+    const el = settingsAudioEl(k);
+    if (el) {
+      el.addEventListener('change', () => settingsSaveImmediateToggle(el, k, k));
+    }
+  });
+
+  SETTINGS_OPTIN_KEYS.forEach((k) => {
+    const el = settingsOptInEl(k);
+    if (el) {
+      el.addEventListener('change', () =>
+        settingsSaveImmediateToggle(el, k, k, { refreshCrashStatus: k === 'crashReporting' }));
+    }
+  });
+
+  const ifaceSel = document.getElementById('settings-interface');
+  if (ifaceSel) ifaceSel.addEventListener('change', settingsInterfaceChange);
+
+  window.addEventListener('beforeunload', (e) => {
+    if (typeof activeViewId !== 'undefined' && activeViewId === 'view-settings' && settingsPortDirty()) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  });
 }
 
 async function initSettings() {
+  wireSettingsListenersOnce();
   controllerDbRefresh();
   // Re-seed the updates form from the next snapshot in case prefs changed in
   // another tab while we were on /dashboard.
   if (typeof updatesResetForm === 'function') updatesResetForm();
   if (typeof ensureSSE === 'function') ensureSSE();
 
+  const themeSel = document.getElementById('settings-theme');
+  if (themeSel && typeof getDishTheme === 'function') {
+    themeSel.value = getDishTheme();
+  }
+
   try {
     const r = await fetch('/api/status');
     const d = await r.json();
     settingsSavedConfig.udpPort = d.udpPort;
     settingsSavedConfig.autoStart = d.autoStart;
+    settingsSavedConfig.allowMouseControl = d.allowMouseControl !== false;
     // Absent key (pre-1.6 server) defaults to on, matching the config default.
     settingsSavedConfig.discoveryBroadcast = d.discoveryBroadcastEnabled !== false;
     // Same rule for a server that predates controller audio: absent is on.
@@ -183,12 +262,17 @@ async function initSettings() {
     // `=== true`, not `!== false`: consent defaults to off when the server
     // says nothing, which is the reverse of every switch above.
     SETTINGS_OPTIN_KEYS.forEach((k) => { settingsSavedConfig[k] = d[k] === true; });
-    document.getElementById('settings-udpPort').value = d.udpPort;
-    document.getElementById('settings-autoStart').checked = d.autoStart;
-    document.getElementById('settings-discoveryBroadcast').checked =
-      settingsSavedConfig.discoveryBroadcast;
-    document.getElementById('settings-controllerAudio').checked =
-      settingsSavedConfig.controllerAudio;
+
+    const udpEl = document.getElementById('settings-udpPort');
+    if (udpEl) udpEl.value = d.udpPort;
+    const autoEl = document.getElementById('settings-autoStart');
+    if (autoEl) autoEl.checked = d.autoStart;
+    const mouseEl = document.getElementById('settings-allowMouseControl');
+    if (mouseEl) mouseEl.checked = settingsSavedConfig.allowMouseControl;
+    const broadcastEl = document.getElementById('settings-discoveryBroadcast');
+    if (broadcastEl) broadcastEl.checked = settingsSavedConfig.discoveryBroadcast;
+    const audioEl = document.getElementById('settings-controllerAudio');
+    if (audioEl) audioEl.checked = settingsSavedConfig.controllerAudio;
     SETTINGS_AUDIO_KEYS.forEach((k) => {
       const el = settingsAudioEl(k);
       if (el) el.checked = settingsSavedConfig[k];
@@ -197,29 +281,13 @@ async function initSettings() {
       const el = settingsOptInEl(k);
       if (el) el.checked = settingsSavedConfig[k];
     });
+    settingsApplyAudioSubState();
     settingsRenderCrashReportingHint(d.crashReportingActive === true,
                                      settingsSavedConfig.crashReporting === true);
     settingsRenderMdnsStatus(d.mdnsResponderActive === true);
   } catch (e) { /* ignore */ }
 
   settingsCheckDirty();
-
-  const udp = document.getElementById('settings-udpPort');
-  const auto = document.getElementById('settings-autoStart');
-  const broadcast = document.getElementById('settings-discoveryBroadcast');
-  const audio = document.getElementById('settings-controllerAudio');
-  if (udp) udp.addEventListener('input', settingsCheckDirty);
-  if (auto) auto.addEventListener('change', settingsCheckDirty);
-  if (broadcast) broadcast.addEventListener('change', settingsCheckDirty);
-  if (audio) audio.addEventListener('change', settingsCheckDirty);
-  SETTINGS_AUDIO_KEYS.forEach((k) => {
-    const el = settingsAudioEl(k);
-    if (el) el.addEventListener('change', settingsCheckDirty);
-  });
-  SETTINGS_OPTIN_KEYS.forEach((k) => {
-    const el = settingsOptInEl(k);
-    if (el) el.addEventListener('change', settingsCheckDirty);
-  });
 
   // "Start with Windows" reads odd on Mac/Linux, so adapt the label per OS.
   try {
@@ -247,7 +315,6 @@ async function initSettings() {
 async function initNetworkSettings() {
   const d = await getNetInfo();
   if (!d) return;
-  renderNetInfoPanel('settings-netinfo', d);
   settingsRenderInterfaceOptions(d);
   settingsRenderNetWarning(d);
 }
@@ -265,7 +332,6 @@ function settingsRenderInterfaceOptions(d) {
   }
   sel.innerHTML = html;
   sel.value = d.selected || '';
-  sel.onchange = settingsInterfaceChange;
 }
 
 function settingsRenderNetWarning(d) {
@@ -273,7 +339,7 @@ function settingsRenderNetWarning(d) {
   if (!el) return;
   if (d.category === 'public' && !d.allowPublic) {
     el.innerHTML = '<span>' + esc(t('netinfo.public.warn')) + ' </span>' +
-      '<button class="btn btn-save" id="settings-allow-public" type="button">' +
+      '<button class="btn btn-save btn-compact" id="settings-allow-public" type="button">' +
       esc(t('netinfo.public.allow')) + '</button> ' +
       '<span id="settings-allow-public-status"></span>';
     el.classList.add('show');
@@ -306,9 +372,12 @@ async function settingsAllowPublic() {
 async function settingsInterfaceChange() {
   const sel = document.getElementById('settings-interface');
   if (!sel) return;
-  const res = await apiPost('/api/config', { networkInterface: sel.value });
+  const res = await apiPostQuiet('/api/config', { networkInterface: sel.value }, 5000);
   const note = document.getElementById('settings-interface-note');
   if (note) note.textContent = res.ok ? t('netinfo.restart-note') : t('settings.save.unreachable');
+  if (typeof showToast === 'function') {
+    showToast(res.ok ? t('settings.toast.saved') : t('settings.save.unreachable'), res.ok ? 'ok' : 'error');
+  }
   initNetworkSettings();
 }
 
@@ -321,6 +390,14 @@ function settingsRenderCrashReportingHint(active, wanted) {
   if (!wanted) { el.textContent = t('settings.crash.status.off'); return; }
   el.textContent = active ? t('settings.crash.status.on')
                           : t('settings.crash.status.unavailable');
+}
+
+if (typeof registerView === 'function') {
+  registerView('view-settings', {
+    enter: initSettings,
+    canLeave: () => !settingsPortDirty(),
+    discard: settingsUndo,
+  });
 }
 
 // The controller database block beside the update check: version and source,
@@ -356,7 +433,10 @@ async function controllerDbRefresh() {
 
 async function controllerDbToggle() {
   const toggle = document.getElementById('settings-controllerDbUpdates');
-  await apiPost('/api/config', { controllerDbUpdates: toggle.checked });
+  const res = await apiPostQuiet('/api/config', { controllerDbUpdates: toggle.checked }, 5000);
+  if (typeof showToast === 'function') {
+    showToast(res.ok ? t('settings.toast.saved') : t('settings.toast.failed'), res.ok ? 'ok' : 'error');
+  }
   controllerDbRefresh();
 }
 

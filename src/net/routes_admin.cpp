@@ -98,6 +98,7 @@ static void readConfigStatus(StatusFields& f) {
     f.udpPort = cfg->udpPort;
     f.webPort = cfg->webPort;
     f.autoStart = cfg->autoStart;
+    f.allowMouseControl = cfg->allowMouseControl;
     f.discoveryBroadcastEnabled = cfg->discoveryBroadcastEnabled;
     f.controllerAudio = cfg->controllerAudio;
     f.controllerAudioMic = cfg->controllerAudioMic;
@@ -165,6 +166,7 @@ static httplib::Server::HandlerResponse guardOrigin(const Request& req, Response
 }
 
 static void redirectToDashboard(const Request&, Response& res) { res.set_redirect("/dashboard"); }
+static void redirectToSupport(const Request&, Response& res) { res.set_redirect("/support"); }
 
 // SPA routes fall back to index.html.
 static void serveIndex(const Request&, Response& res) {
@@ -256,11 +258,13 @@ static bool patchConfig(Config& cfg, const Json& body, ConfigPatchOutcome& outco
 // The form's patch, published in one update so a concurrent reader never sees
 // half a POST. The response echoes the port in force, which after a rejection
 // is the one that was already stored.
-static void configRoute(ConfigEffects& effects, const Request& req, Response& res) {
+static void configRoute(SessionService& svc, ConfigEffects& effects, const Request& req,
+                        Response& res) {
     const Json body = parseBody(req.body);
     ConfigPatchOutcome patch;
     const std::shared_ptr<const Config> cfg =
         g_configStore->update([&](Config& next) { return patchConfig(next, body, patch); });
+    svc.notifyMousePolicyChanged();
     effects.apply(*g_configStore);
     logMsg(LogLevel::INFO, "web", configPatchLogLine(*cfg, patch.udpPortRejected));
     JsonOut resp;
@@ -674,8 +678,10 @@ void registerAdminRoutes(httplib::Server& server, const RouteServices& services,
     server.Get("/dashboard", serveIndex);
     server.Get("/settings", serveIndex);
     server.Get("/debug", serveIndex);
+    server.Get("/diagnostics", serveIndex);
     server.Get("/logs", serveIndex);
-    server.Get("/donate", serveIndex);
+    server.Get("/support", serveIndex);
+    server.Get("/donate", redirectToSupport);
 
     server.Get("/api/backend/status", backendStatusRoute);
     server.Post("/api/backend/install-driver", installDriverRoute);
@@ -683,8 +689,9 @@ void registerAdminRoutes(httplib::Server& server, const RouteServices& services,
                [&svc](const Request& req, Response& res) { statusRoute(svc, req, res); });
     server.Get("/api/netinfo", netinfoRoute);
     server.Post("/api/network/allow-public", allowPublicRoute);
-    server.Post("/api/config",
-                [effects](const Request& req, Response& res) { configRoute(*effects, req, res); });
+    server.Post("/api/config", [&svc, effects](const Request& req, Response& res) {
+        configRoute(svc, *effects, req, res);
+    });
     server.Get("/api/version",
                [updates](const Request& req, Response& res) { versionRoute(updates, req, res); });
 

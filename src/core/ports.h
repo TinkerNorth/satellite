@@ -269,6 +269,11 @@ class IClientPort {
 
     // Mic-mute LED (0x0014), payload: ctrlIdx u8, state u8 (MIC_LED_STATE_*).
     virtual void sendMicLed(const Connection& conn, uint8_t ctrlIdx, uint8_t state) = 0;
+
+    // Pointer refusal status (0x0017, protocol 5), payload: state u8
+    // (POINTER_REFUSED_ACTIVE = 1, POINTER_REFUSED_CLEARED = 0). Lock-free
+    // hot send from PointerWorker under RX_POINTER_PARTICIPANT.
+    virtual void sendPointerRefused(const SessionEndpoint& to, uint8_t state) = 0;
 };
 
 class ILogPort {

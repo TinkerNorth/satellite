@@ -2,9 +2,10 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Satellite</title>
   <link rel="icon" type="image/png" href="icon.png">
+  <link rel="stylesheet" href="dish-tokens.css">
   <link rel="stylesheet" href="style.css">
   <!-- i18n shim must load first so t() is defined before other scripts run. -->
   <script src="i18n.js"></script>
@@ -17,17 +18,43 @@
     </div>
   </div>
 
-  <div class="card" id="view-offline" style="display:none">
-    <div class="offline-content">
-      <div class="offline-icon"><img src="img/icons/satellite-master.svg" alt="Satellite" class="brand-icon brand-icon-lg"></div>
-      <h1 class="offline-title" id="offline-title" data-i18n="offline.title">Server Unreachable</h1>
-      <p class="offline-message" id="offline-message" data-i18n="offline.message">Cannot connect to the Satellite server. It may be stopped or restarting.</p>
-      <div class="offline-progress">
-        <div class="offline-progress-bar"></div>
+  <div id="toast-host" class="toast-host" role="status" aria-live="polite" aria-atomic="true"></div>
+
+  <header class="app-shell-header" id="app-shell-header">
+    <div class="app-shell-header-inner">
+      <div class="shell-brand-group">
+        <a href="/dashboard" class="shell-brand" id="shell-brand" onclick="navigate('/dashboard');return false;">
+          <img src="icon.png" alt="" class="brand-logo">
+          <span class="shell-brand-name" data-i18n="header.satellite">Satellite</span>
+        </a>
+        <span class="shell-status-pill" id="shell-status-pill" role="status" aria-live="polite">
+          <span class="status-dot" id="shell-status-dot" aria-hidden="true"></span>
+          <span class="shell-status-text" id="shell-status-text" data-i18n="dashboard.status.listening">Listening</span>
+        </span>
       </div>
-      <p class="offline-hint" id="offline-hint" data-i18n="offline.hint">Waiting for server… will reconnect automatically.</p>
+
+      <nav class="shell-tabs" role="tablist" data-i18n-attr="aria-label:shell.nav.label" aria-label="Satellite navigation">
+        <button class="shell-tab" id="tab-dashboard" type="button" role="tab" aria-selected="true" aria-controls="view-dashboard" tabindex="0" data-route="/dashboard">
+          <span data-i18n="shell.tab.dashboard">Dashboard</span>
+          <span class="badge pair-badge-pending" id="pair-badge" style="display:none" data-i18n-attr="title:pairreq.badge.title" title="Pending pairing requests">0</span>
+        </button>
+        <button class="shell-tab" id="tab-settings" type="button" role="tab" aria-selected="false" aria-controls="view-settings" tabindex="-1" data-route="/settings">
+          <span data-i18n="header.settings">Settings</span>
+        </button>
+        <button class="shell-tab" id="tab-debug" type="button" role="tab" aria-selected="false" aria-controls="view-debug" tabindex="-1" data-route="/debug">
+          <span data-i18n="header.debug">Debug</span>
+        </button>
+        <button class="shell-tab" id="tab-diagnostics" type="button" role="tab" aria-selected="false" aria-controls="view-diagnostics" tabindex="-1" data-route="/diagnostics">
+          <span data-i18n="shell.tab.diagnostics">Diagnostics</span>
+        </button>
+      </nav>
+
+      <a class="shell-support-link" id="nav-support" href="/support" onclick="navigate('/support');return false;">
+        <span class="emoji-icon icon-heart-mask" aria-hidden="true"></span>
+        <span data-i18n="header.donate">Support Dish</span>
+      </a>
     </div>
-  </div>
+  </header>
 
   <template id="tpl-update-banner">
     <div class="update-banner" style="display:none">
@@ -47,518 +74,609 @@
     </div>
   </template>
 
-  <div class="modal-overlay" id="restart-modal" style="display:none">
+  <div class="modal-overlay" id="restart-modal" role="dialog" aria-modal="true" aria-labelledby="restart-modal-title" style="display:none">
     <div class="modal-card">
-      <h2 class="section-title"><img src="img/icons/lightning_bolt.svg" alt="" class="emoji-icon"> <span data-i18n="modal.restart.title">Restart to Install</span></h2>
-      <p class="modal-body" id="restart-modal-body">Satellite will close and install version <span id="restart-modal-version" class="modal-version">—</span>. It will reconnect automatically when the new version launches.</p>
+      <h2 class="section-title" id="restart-modal-title"><img src="img/icons/lightning_bolt.svg" alt="" class="emoji-icon"> <span data-i18n="modal.restart.title">Restart to Install</span></h2>
+      <p class="modal-body" id="restart-modal-body">Satellite will close and install the update. It will reconnect automatically when the new version launches.</p>
       <p class="modal-warning" id="restart-modal-warning" data-i18n="modal.restart.warning" style="display:none">Active connections will be dropped during the restart.</p>
-      <div class="btn-row">
-        <button class="btn btn-start" id="restart-modal-confirm" data-i18n="modal.restart.confirm">Restart &amp; Install</button>
-        <button class="btn btn-undo" id="restart-modal-cancel" data-i18n="modal.restart.cancel">Cancel</button>
+      <div class="btn-row modal-actions">
+        <button class="btn btn-undo" id="restart-modal-cancel" type="button" data-i18n="modal.restart.cancel">Cancel</button>
+        <button class="btn btn-start" id="restart-modal-confirm" type="button" data-i18n="modal.restart.confirm">Restart &amp; Install</button>
       </div>
     </div>
   </div>
 
-  <div class="card" id="view-dashboard" style="display:none">
-    <div class="header-row">
-      <h1><img src="icon.png" alt="" class="brand-logo"> <span data-i18n="header.satellite">Satellite</span> <span class="badge" id="pair-badge" style="display:none;background:#F5A623;color:#06121f;cursor:pointer" title="Pending pairing requests. Click to review.">0</span></h1>
-      <div style="display:flex;gap:8px">
-        <button class="btn-icon" onclick="navigate('/settings')" data-i18n-attr="title:header.settings" title="Settings"><img src="img/icons/gear.svg" alt="Settings" class="emoji-icon"></button>
-        <button class="btn-icon" onclick="navigate('/logs')" data-i18n-attr="title:header.logs" title="Logs"><img src="img/icons/clipboard_lines.svg" alt="Logs" class="emoji-icon"></button>
-        <button class="btn-icon" onclick="navigate('/debug')" data-i18n-attr="title:header.debug" title="Debug"><img src="img/icons/microscope.svg" alt="Debug" class="emoji-icon"></button>
-        <button class="btn-icon btn-donate-icon" onclick="navigate('/donate')" data-i18n-attr="title:header.donate" title="Donate"><img src="img/icons/heart-pink.svg" alt="Donate" class="emoji-icon"></button>
+  <div class="modal-overlay" id="forget-device-modal" role="dialog" aria-modal="true" aria-labelledby="forget-modal-title" style="display:none">
+    <div class="modal-card">
+      <h2 class="section-title" id="forget-modal-title" data-i18n="modal.forget.title">Forget paired device</h2>
+      <p class="modal-body" id="forget-modal-body"></p>
+      <p class="modal-warning" id="forget-modal-warning" data-i18n="modal.forget.warning" style="display:none">This device is connected right now. Forgetting it will immediately disconnect its active controllers.</p>
+      <div class="btn-row modal-actions">
+        <button class="btn btn-undo" id="forget-modal-cancel" type="button" data-i18n="modal.forget.cancel">Cancel</button>
+        <button class="btn btn-danger" id="forget-modal-confirm" type="button" data-i18n="modal.forget.confirm">Forget device</button>
       </div>
     </div>
+  </div>
 
-    <div id="dashboard-sse-reconnect" class="sse-reconnect-bar" hidden></div>
-
-    <div id="dashboard-update-slot"></div>
-
-    <div class="driver-banner" id="driver-banner" style="display:none" role="status">
-      <div class="driver-banner-icon"><img src="img/icons/gamepad.svg" alt="" class="emoji-icon"></div>
-      <div class="driver-banner-body">
-        <div class="driver-banner-title" id="driver-banner-title"></div>
-        <ul class="driver-list" id="driver-list"></ul>
-        <div class="driver-banner-detail" id="driver-banner-detail"></div>
-      </div>
-      <div class="driver-banner-actions" id="driver-banner-actions"></div>
-    </div>
-
-    <div class="dash-notice" id="dash-net-notice" role="alert"></div>
-    <div class="dash-notice" id="dash-notice" role="alert">
-      <span class="dash-notice-text" id="dash-notice-text"></span>
-      <button class="dash-notice-close" id="dash-notice-close" type="button" data-i18n-attr="aria-label:connections.notice.dismiss" aria-label="Dismiss">&times;</button>
-    </div>
-
-    <div class="backend-alert" id="backend-alert">
-      <div class="backend-alert-row">
-        <div class="backend-alert-indicator">
-          <span class="backend-dot backend-err" id="backend-dot"></span>
-          <span class="backend-label backend-err-text" id="backend-label" data-i18n="backend.unavailable">Backend unavailable</span>
-        </div>
-        <button class="btn-link" id="backend-guide-toggle" onclick="toggleBackendGuide()"><span data-i18n="backend.guide.toggle">Setup Guide</span> <img src="img/icons/chevron_right.svg" alt="" class="emoji-icon"></button>
-      </div>
-      <div class="backend-guide" id="backend-guide" style="display:none">
-        <h3 class="guide-title" id="backend-guide-title"></h3>
-        <p class="backend-guide-body" id="backend-guide-body"></p>
-        <ol class="guide-steps" id="backend-guide-steps"></ol>
-        <div id="backend-guide-extra"></div>
+  <div class="modal-overlay" id="leave-guard-modal" role="dialog" aria-modal="true" aria-labelledby="leave-modal-title" style="display:none">
+    <div class="modal-card">
+      <h2 class="section-title" id="leave-modal-title" data-i18n="modal.leave.title">Unsaved UDP port change</h2>
+      <p class="modal-body" id="leave-modal-body" data-i18n="modal.leave.body">You edited the UDP port without saving. Leave this page and discard the change?</p>
+      <div class="btn-row modal-actions">
+        <button class="btn btn-undo" id="leave-modal-stay" type="button" data-i18n="modal.leave.stay">Stay</button>
+        <button class="btn btn-danger" id="leave-modal-discard" type="button" data-i18n="modal.leave.discard">Discard &amp; leave</button>
       </div>
     </div>
+  </div>
 
-    <div class="section">
-      <h2 class="section-title"><img src="img/icons/satellite-broadcasting-animated.svg" alt="" class="emoji-icon section-glyph" id="connections-section-glyph"> <span data-i18n="devices.section.title">Devices</span></h2>
-      <div id="device-list" class="device-list">
-        <p class="hint" data-i18n="devices.empty">No paired devices</p>
-      </div>
-    </div>
+  <main class="app-shell-main" id="app-shell-main">
 
-    <div class="section">
-      <h2 class="section-title"><span data-i18n="controllers.section.title">Virtual Controllers</span> <span class="badge" id="controller-count">0 / 16</span></h2>
-      <div id="controller-list" class="device-list">
-        <p class="hint" data-i18n="controllers.empty">No active controllers</p>
-      </div>
-    </div>
-
-    <div class="section">
-      <h2 class="section-title"><img src="img/icons/link_chain.svg" alt="" class="emoji-icon section-glyph"> <span data-i18n="dashboard.region.pairing">Pairing</span></h2>
-      <div class="pin-row">
-        <div class="pin-slot">
-          <span class="pin-label" data-i18n="pin.current">Current PIN</span>
-          <span class="pin-display" id="pin-current">—</span>
-        </div>
-        <div class="pin-slot">
-          <span class="pin-label" data-i18n="pin.previous">Previous PIN</span>
-          <span class="pin-display pin-display-prev" id="pin-previous">—</span>
+    <section class="view-offline-shell" id="view-offline" style="display:none">
+      <div class="surface-card offline-card">
+        <div class="offline-content">
+          <div class="offline-icon"><img src="img/icons/satellite-master.svg" alt="Satellite" class="brand-icon brand-icon-lg"></div>
+          <h1 class="offline-title" id="offline-title" data-i18n="offline.title">Server Unreachable</h1>
+          <p class="offline-message" id="offline-message" data-i18n="offline.message">Cannot connect to the Satellite server. It may be stopped or restarting.</p>
+          <div class="offline-progress">
+            <div class="offline-progress-bar"></div>
+          </div>
+          <p class="offline-hint" id="offline-hint" data-i18n="offline.hint">Waiting for the server. It will reconnect automatically.</p>
         </div>
       </div>
-      <p class="hint" id="pin-hint" data-i18n="pin.hint">Enter the current PIN on the sender to pair. A new PIN is issued every 5 minutes.</p>
+    </section>
 
-      <div id="pair-request-section" style="display:none;margin-top:16px">
-        <h3 class="section-title" style="margin-top:0"><span data-i18n="pairreq.section.title">Pairing Requests</span></h3>
-        <p class="hint" data-i18n="pairreq.hint">Accept only if the PIN matches the one shown on the device.</p>
-        <div id="pair-request-list" class="device-list"></div>
-      </div>
-    </div>
-  </div>
+    <section class="shell-view view-wide" id="view-dashboard" role="tabpanel" aria-labelledby="tab-dashboard" style="display:none">
+      <div class="attention-stack">
+        <div id="dashboard-sse-reconnect" class="sse-reconnect-bar" hidden></div>
 
-  <div class="card" id="view-settings" style="display:none">
-    <div class="header-row">
-      <h1><img src="img/icons/gear.svg" alt="" class="emoji-icon"> <span data-i18n="header.settings">Settings</span></h1>
-      <div style="display:flex;gap:8px">
-        <button class="btn-icon" onclick="navigate('/dashboard')" data-i18n-attr="title:header.back" title="Back"><img src="img/icons/arrow_left.svg" alt="Back" class="emoji-icon"></button>
-        <button class="btn-icon btn-donate-icon" onclick="navigate('/donate')" data-i18n-attr="title:header.donate" title="Donate"><img src="img/icons/heart-pink.svg" alt="Donate" class="emoji-icon"></button>
-      </div>
-    </div>
+        <div id="dashboard-update-slot"></div>
 
-    <div class="controls">
-      <div class="row">
-        <label data-i18n="settings.udp-port.label">UDP Port</label>
-        <input type="number" id="settings-udpPort" min="1024" max="65535" value="9876">
-      </div>
-      <p class="error-msg" id="settings-udpPort-error"></p>
-      <div class="toggle-row">
-        <span id="settings-autoStart-label" data-i18n="settings.autostart.windows">Start with Windows</span>
-        <label class="switch"><input type="checkbox" id="settings-autoStart"><span class="slider"></span></label>
-      </div>
+        <div class="dash-notice" id="dash-net-notice" role="alert"></div>
+        <div class="dash-notice" id="dash-notice" role="alert">
+          <span class="dash-notice-text" id="dash-notice-text"></span>
+          <button class="dash-notice-close" id="dash-notice-close" type="button" data-i18n-attr="aria-label:connections.notice.dismiss" aria-label="Dismiss">&times;</button>
+        </div>
 
-      <h2 class="section-title section-title-spaced" data-i18n="settings.discovery.title">Discovery</h2>
-      <div class="stat">
-        <span class="label" data-i18n="settings.discovery.mdns-label">mDNS / Bonjour responder</span>
-        <span class="value" id="settings-mdns-status">—</span>
-      </div>
-      <div class="toggle-row">
-        <span data-i18n="settings.discovery.broadcast-label">Legacy UDP broadcast beacon</span>
-        <label class="switch"><input type="checkbox" id="settings-discoveryBroadcast"><span class="slider"></span></label>
-      </div>
-      <p class="hint" data-i18n="settings.discovery.hint">mDNS / Bonjour is the modern discovery path and works on
-        subnets that drop broadcast. The legacy UDP beacon stays on as
-        a fallback for senders that predate the mDNS responder. Turn it off
-        only on a network where every sender supports mDNS.</p>
-
-      <h2 class="section-title section-title-spaced" data-i18n="settings.audio.title">Controller audio</h2>
-      <div class="toggle-row">
-        <span data-i18n="settings.audio.label">Controller microphone and speaker</span>
-        <label class="switch"><input type="checkbox" id="settings-controllerAudio"><span class="slider"></span></label>
-      </div>
-      <p class="hint" data-i18n="settings.audio.hint">A DualSense or DualShock 4 v2 created here also gets the
-        controller's own microphone and speaker, as real Windows audio devices.
-        Windows decides what plays through them, the same as for any headset:
-        pick the controller under Settings &gt; System &gt; Sound &gt; Volume mixer for
-        the apps you want on it. Controller audio needs a bundled signed kernel USB
-        transport, which HIDMaestro installs the first time such a controller is
-        created. Turn this off to keep the input-only controller and skip that
-        install. Changes apply the next time a controller is connected.</p>
-
-      <div class="toggle-row">
-        <span data-i18n="settings.audio.mic-label">Microphone: your voice reaches the game</span>
-        <label class="switch"><input type="checkbox" id="settings-controllerAudioMic"><span class="slider"></span></label>
-      </div>
-      <div class="toggle-row">
-        <span data-i18n="settings.audio.speaker-label">Speaker: game audio reaches your headset</span>
-        <label class="switch"><input type="checkbox" id="settings-controllerAudioSpeaker"><span class="slider"></span></label>
-      </div>
-      <div class="toggle-row">
-        <span data-i18n="settings.audio.haptics-label">Haptics: DualSense vibration effects reach your controller</span>
-        <label class="switch"><input type="checkbox" id="settings-controllerAudioHaptics"><span class="slider"></span></label>
-      </div>
-      <p class="hint" data-i18n="settings.audio.directions-hint">Each direction can be turned off on its own. The controller
-        keeps both Windows audio devices either way; the switch only stops the
-        audio crossing the network, so it applies straight away instead of
-        waiting for the next connection.</p>
-
-      <div class="toggle-row">
-        <span data-i18n="settings.audio.keep-default-label">Keep my current default playback device</span>
-        <label class="switch"><input type="checkbox" id="settings-controllerAudioKeepDefaultDevice"><span class="slider"></span></label>
-      </div>
-      <p class="hint" data-i18n="settings.audio.keep-default-hint">Windows makes any newly connected audio device the default,
-        which would send every sound on this PC to the controller. With this on,
-        Satellite puts your previous device back afterwards. Turn it off if you
-        want the controller to become the default the way Windows intended.</p>
-
-      <h2 class="section-title section-title-spaced" data-i18n="settings.crash.title">Diagnostics</h2>
-      <div class="toggle-row">
-        <span data-i18n="settings.crash.label">Share crash reports</span>
-        <label class="switch"><input type="checkbox" id="settings-crashReporting"><span class="slider"></span></label>
-      </div>
-      <p class="hint" data-i18n="settings.crash.hint">Share anonymized crash logs and stack traces with
-        TinkerNorth to help fix bugs. No gameplay or controller input is
-        included.</p>
-      <p class="hint" id="settings-crashReporting-status" role="status"></p>
-
-      <div class="btn-row">
-        <button class="btn btn-save" id="settings-btnSave" onclick="settingsSave()" data-i18n="settings.save" disabled>Save Config</button>
-        <button class="btn btn-undo" id="settings-btnUndo" onclick="settingsUndo()" data-i18n="settings.undo" disabled>Undo</button>
-      </div>
-      <p class="settings-save-status" id="settings-save-status" role="status"></p>
-    </div>
-
-    <div class="section">
-      <h2 class="section-title" data-i18n="netinfo.title">Network</h2>
-      <div class="dash-notice" id="settings-net-warning" role="alert"></div>
-      <div class="row">
-        <label data-i18n="netinfo.interface">Network interface</label>
-        <select id="settings-interface" class="form-input" style="flex:1"></select>
-      </div>
-      <p class="hint" id="settings-interface-note" data-i18n="netinfo.interface-hint">Automatic prefers your physical LAN adapter over VPN/virtual ones. Changing this takes effect after restarting Satellite.</p>
-      <div id="settings-netinfo"></div>
-      <p class="hint" data-i18n="netinfo.hint">Ports and addresses this PC uses on the LAN. Only the UDP input port is configurable; the rest are shown for reference.</p>
-    </div>
-
-    <div class="section">
-      <h2 class="section-title" data-i18n="settings.updates.title">Updates</h2>
-      <div class="stat">
-        <span class="label" data-i18n="settings.updates.current-version">Current Version</span>
-        <span class="value" id="settings-version">—</span>
-      </div>
-      <div class="stat">
-        <span class="label" data-i18n="settings.updates.install-method">Install Method</span>
-        <span class="value" id="settings-platform">—</span>
-      </div>
-      <div class="stat">
-        <span class="label" data-i18n="settings.updates.last-checked">Last Checked</span>
-        <span class="value" id="settings-last-check" data-i18n="settings.updates.never">never</span>
-      </div>
-
-      <div class="row" style="margin-top:12px">
-        <label data-i18n="settings.updates.channel">Channel</label>
-        <select id="settings-channel" class="form-input" style="flex:1">
-          <option value="stable" data-i18n="settings.updates.channel.stable">Stable</option>
-          <option value="prerelease" data-i18n="settings.updates.channel.prerelease">Pre-release (rc / beta)</option>
-        </select>
-      </div>
-
-      <div class="toggle-row">
-        <span data-i18n="settings.updates.auto-check">Check automatically</span>
-        <label class="switch"><input type="checkbox" id="settings-autoCheck"><span class="slider"></span></label>
-      </div>
-      <div class="toggle-row">
-        <span data-i18n="settings.updates.auto-download">Download in background</span>
-        <label class="switch"><input type="checkbox" id="settings-autoDownload"><span class="slider"></span></label>
-      </div>
-      <div class="toggle-row">
-        <span data-i18n="settings.updates.auto-install">Install &amp; restart automatically</span>
-        <label class="switch"><input type="checkbox" id="settings-autoInstall"><span class="slider"></span></label>
-      </div>
-      <p class="hint" id="settings-update-managed" style="display:none" data-i18n="settings.updates.managed-externally">Your package manager installs updates for this build. Satellite still checks for new versions and shows you the command to run.</p>
-
-      <div class="btn-row" style="margin-top:12px">
-        <button class="btn btn-save" id="settings-btnCheck" onclick="updatesCheck()" data-i18n="settings.updates.check">Check for Updates</button>
-        <button class="btn btn-save" id="settings-btnUpdatePrefs" onclick="updatesSavePrefs()" data-i18n="settings.updates.save-prefs" disabled>Save Prefs</button>
-      </div>
-      <p class="settings-save-status" id="settings-update-prefs-status" role="status"></p>
-
-      <div id="settings-update-slot" class="settings-update-slot"></div>
-
-      <h3 class="section-subtitle" data-i18n="settings.controller-db.title">Controller database</h3>
-      <div class="stat">
-        <span class="label" data-i18n="settings.controller-db.version">Version</span>
-        <span class="value" id="settings-cdb-version">—</span>
-      </div>
-      <div class="stat">
-        <span class="label" data-i18n="settings.controller-db.last-check">Last check</span>
-        <span class="value" id="settings-cdb-last" data-i18n="settings.controller-db.never">never</span>
-      </div>
-      <div class="toggle-row">
-        <span data-i18n="settings.controller-db.auto">Check for controller updates automatically</span>
-        <label class="switch"><input type="checkbox" id="settings-controllerDbUpdates" onchange="controllerDbToggle()"><span class="slider"></span></label>
-      </div>
-      <p class="hint" data-i18n="settings.controller-db.hint">Satellite asks dish.tinkernorth.com for a newer list of controllers on the update check's schedule. The request carries nothing about you or this computer.</p>
-      <div class="btn-row" style="margin-top:12px">
-        <button class="btn btn-save" id="settings-btnCdbCheck" onclick="controllerDbCheck()" data-i18n="settings.controller-db.check">Check now</button>
-      </div>
-    </div>
-  </div>
-
-  <div class="card card-wide" id="view-debug" style="display:none">
-    <div class="header-row">
-      <h1><img src="img/icons/microscope.svg" alt="" class="emoji-icon"> <span data-i18n="header.debug-title">Debug Telemetry</span></h1>
-      <div style="display:flex;gap:8px">
-        <button class="btn-icon" onclick="navigate('/dashboard')" data-i18n-attr="title:header.back" title="Back"><img src="img/icons/arrow_left.svg" alt="Back" class="emoji-icon"></button>
-        <button class="btn-icon btn-donate-icon" onclick="navigate('/donate')" data-i18n-attr="title:header.donate" title="Donate"><img src="img/icons/heart-pink.svg" alt="Donate" class="emoji-icon"></button>
-      </div>
-    </div>
-
-    <div class="debug-flow">
-      <div class="pipe-stage" id="pipe-client">
-        <div class="pipe-icon"><img src="img/icons/phone_touch.svg" alt="" class="emoji-icon"></div>
-        <div class="pipe-label" data-i18n="debug.pipeline.client">Client</div>
-        <div class="pipe-value" id="d-client-ip">&mdash;</div>
-      </div>
-      <div class="pipe-edge">
-        <div class="pipe-dir" id="d-rx-arrow"><img src="img/icons/arrow_right.svg" alt="" class="emoji-icon"><span id="d-rx-pps">0 pps</span></div>
-        <div class="pipe-dir pipe-dir-rev" id="d-tx-arrow"><img src="img/icons/arrow_left.svg" alt="" class="emoji-icon"><span id="d-tx-pps">0 pps</span></div>
-      </div>
-      <div class="pipe-stage" id="pipe-satellite">
-        <div class="pipe-icon"><img src="img/icons/satellite.svg" alt="" class="brand-icon"></div>
-        <div class="pipe-label" data-i18n="debug.pipeline.satellite">Satellite</div>
-        <div class="pipe-value" id="d-status" data-i18n="debug.status.stopped">Stopped</div>
-      </div>
-      <div class="pipe-edge">
-        <div class="pipe-dir" id="d-submit-arrow"><img src="img/icons/arrow_right.svg" alt="" class="emoji-icon"><span id="d-submit-pps">0 pps</span></div>
-        <div class="pipe-dir pipe-dir-rev" id="d-event-arrow"><img src="img/icons/arrow_left.svg" alt="" class="emoji-icon"><span id="d-event-pps">0 pps</span></div>
-      </div>
-      <div class="pipe-stage" id="pipe-backend">
-        <div class="pipe-icon"><img src="img/icons/driver-kernel.svg" alt="" class="emoji-icon" id="pipe-backend-icon"></div>
-        <div class="pipe-label" id="pipe-backend-label" data-i18n="debug.pipeline.inject">Inject</div>
-        <div class="pipe-value" id="d-backend-state">&mdash;</div>
-      </div>
-    </div>
-
-    <div id="debug-groups"></div>
-
-    <div class="section">
-      <h2 class="section-title" data-i18n="debug.section.backends">Backends</h2>
-      <div id="debug-backends" class="debug-backends"></div>
-    </div>
-
-    <div class="section">
-      <h2 class="section-title" data-i18n="debug.report.title">Report a problem</h2>
-      <p class="hint" data-i18n="debug.report.hint">Tell us what happened. Satellite saves one file for support and opens your mail app; you attach the file yourself, and nothing is sent until you press Send.</p>
-      <div class="form-group">
-        <label class="form-label" for="debug-report-category" data-i18n="debug.report.category">What is it about?</label>
-        <select id="debug-report-category" class="form-input">
-          <option value="notRecognised" data-i18n="report.category.notRecognised">A controller is not recognised</option>
-          <option value="noFeedback" data-i18n="report.category.noFeedback">No rumble or feedback</option>
-          <option value="connection" data-i18n="report.category.connection">Connection or latency</option>
-          <option value="audio" data-i18n="report.category.audio">Audio</option>
-          <option value="other" data-i18n="report.category.other">Something else</option>
-          <option value="question" data-i18n="report.category.question">A question</option>
-        </select>
-      </div>
-      <div class="form-group">
-        <label class="form-label" for="debug-report-text" data-i18n="debug.report.text">What happened?</label>
-        <textarea id="debug-report-text" class="form-input" rows="4" data-i18n-attr="placeholder:debug.report.text-placeholder" placeholder="Which game, which controller, what you expected and what you saw."></textarea>
-      </div>
-      <p class="form-label" data-i18n="debug.report.holds">The file will hold:</p>
-      <ul class="hint debug-report-holds">
-        <li data-i18n="debug.report.holds.report">your category and your words</li>
-        <li data-i18n="debug.report.holds.version">the Satellite version, the operating system and the controller database's versions</li>
-        <li data-i18n="debug.report.holds.controllers">the virtual controllers: type, backend, features, how much input arrived and what the game sent back</li>
-        <li data-i18n="debug.report.holds.hosts">the connected Dish apps as "Host 1", "Host 2"</li>
-        <li data-i18n="debug.report.holds.counters">the counters on this page, the backends and your settings</li>
-        <li data-i18n="debug.report.holds.log">the last 500 log lines</li>
-      </ul>
-      <p class="hint" data-i18n="debug.report.never">It never holds pairing keys, fingerprints, IP addresses, Wi-Fi names or PC names.</p>
-      <div class="btn-row">
-        <button class="btn btn-save" id="debug-btnReport" onclick="diagnosticsSave()" data-i18n="debug.report.save">Save the file and write the email</button>
-        <a class="btn-link" id="debug-report-mail" href="mailto:support@tinkernorth.com" data-i18n="debug.report.email">Email support@tinkernorth.com</a>
-      </div>
-      <p class="hint" id="debug-report-status" role="status"></p>
-    </div>
-
-    <div class="section">
-      <h2 class="section-title" data-i18n="debug.chart.title">Traffic history</h2>
-      <div class="debug-chart" id="d-chart"></div>
-      <p class="hint" data-i18n="debug.chart.hint">Updates every 500 ms &middot; last 60 samples (30 seconds)</p>
-    </div>
-  </div>
-
-  <div class="card card-wide" id="view-logs" style="display:none">
-    <div class="header-row">
-      <h1><img src="img/icons/clipboard_lines.svg" alt="" class="emoji-icon"> <span data-i18n="header.logs-title">System Logs</span></h1>
-      <div style="display:flex;gap:8px">
-        <button class="btn-icon" onclick="navigate('/dashboard')" data-i18n-attr="title:header.back" title="Back"><img src="img/icons/arrow_left.svg" alt="Back" class="emoji-icon"></button>
-        <button class="btn-icon btn-donate-icon" onclick="navigate('/donate')" data-i18n-attr="title:header.donate" title="Donate"><img src="img/icons/heart-pink.svg" alt="Donate" class="emoji-icon"></button>
-      </div>
-    </div>
-
-    <div class="section">
-      <h2 class="section-title" data-i18n="netinfo.title">Network</h2>
-      <div id="logs-netinfo"></div>
-    </div>
-
-    <div class="log-controls">
-      <div class="log-filters">
-        <label class="log-filter-label">
-          <input type="checkbox" id="log-show-info" checked> <span data-i18n="logs.filter.info">Info</span>
-        </label>
-        <label class="log-filter-label">
-          <input type="checkbox" id="log-show-warn" checked> <span data-i18n="logs.filter.warn">Warn</span>
-        </label>
-        <label class="log-filter-label">
-          <input type="checkbox" id="log-show-error" checked> <span data-i18n="logs.filter.error">Error</span>
-        </label>
-      </div>
-      <div class="log-actions">
-        <input type="text" id="log-search" class="form-input log-search-input" data-i18n-attr="placeholder:logs.search.placeholder" placeholder="Filter logs…">
-        <label class="log-filter-label">
-          <input type="checkbox" id="log-auto-scroll" checked> <span data-i18n="logs.autoscroll">Auto-scroll</span>
-        </label>
-      </div>
-    </div>
-
-    <div class="log-container" id="log-container">
-      <div class="log-entries" id="log-entries">
-        <p class="hint" data-i18n="logs.loading">Loading logs…</p>
-      </div>
-    </div>
-
-    <p class="hint" data-i18n="logs.hint">Showing last 500 log entries · auto-refreshes every 2 seconds</p>
-  </div>
-
-  <div class="card card-wide" id="view-donate" style="display:none">
-    <div class="header-row">
-      <h1><img src="img/icons/heart-pink.svg" alt="" class="emoji-icon"> <span data-i18n="donate.title">Support Satellite</span></h1>
-      <div style="display:flex;gap:8px">
-        <button class="btn-icon" onclick="navigate('/dashboard')" data-i18n-attr="title:header.back" title="Back"><img src="img/icons/arrow_left.svg" alt="Back" class="emoji-icon"></button>
-      </div>
-    </div>
-
-    <div class="donate-hero">
-      <span class="donate-heart" aria-hidden="true"><img src="img/icons/heart-pink.svg" alt="" class="donate-heart-img"></span>
-      <span class="donate-eyebrow" data-i18n="donate.eyebrow">Support the project</span>
-      <h2 class="donate-headline" data-i18n="donate.h1">Satellite runs on coffee and goodwill.</h2>
-      <p class="donate-lead" data-i18n-html="donate.lead">Satellite, Dish, and every Dish client are <strong>free, open source, ad-free, and analytics-free</strong>. No paywalled features, no upsells, and no plans for any of that. Donations are what keep them true.</p>
-      <p class="donate-cta-row">
-        <a class="btn btn-donate" href="https://github.com/sponsors/TinkerNorth" rel="noopener noreferrer" target="_blank">
-          <img src="img/icons/heart-pink.svg" alt="" class="emoji-icon"> <span data-i18n="donate.cta-recommended">Sponsor on GitHub Sponsors (recommended)</span>
-        </a>
-      </p>
-    </div>
-
-    <div class="section">
-      <h2 class="section-title" data-i18n="donate.ways.title">Ways to give</h2>
-      <div class="donate-ways">
-        <a class="donate-way donate-recommended" href="https://github.com/sponsors/TinkerNorth" rel="noopener noreferrer" target="_blank">
-          <div class="donate-way-head">
-            <h3 data-i18n="donate.tiers.sponsors.label">GitHub Sponsors</h3>
-            <span class="donate-badge" data-i18n="donate.badge-recommended">Recommended</span>
+        <div class="driver-banner" id="driver-banner" style="display:none" role="status">
+          <div class="driver-banner-icon"><img src="img/icons/gamepad.svg" alt="" class="emoji-icon"></div>
+          <div class="driver-banner-body">
+            <div class="driver-banner-title" id="driver-banner-title"></div>
+            <ul class="driver-list" id="driver-list"></ul>
+            <div class="driver-banner-detail" id="driver-banner-detail"></div>
           </div>
-          <p class="donate-blurb" data-i18n="donate.tiers.sponsors.blurb">Monthly sponsorship, processed by GitHub. Lowest fees, no platform cut, and the only one GitHub matches dollar-for-dollar where eligible.</p>
-          <dl class="donate-way-meta">
-            <div><dt data-i18n="donate.meta-cadence">Cadence</dt><dd data-i18n="donate.cadence.recurring">Recurring</dd></div>
-            <div><dt data-i18n="donate.meta-pays-with">Pays with</dt><dd data-i18n="donate.tiers.sponsors.currencies">Card, PayPal, GitHub credit</dd></div>
-          </dl>
-          <span class="donate-visit" data-i18n="donate.tiers.sponsors.visit">Open GitHub Sponsors →</span>
-        </a>
+          <div class="driver-banner-actions" id="driver-banner-actions"></div>
+        </div>
 
-        <a class="donate-way" href="https://ko-fi.com/tinkernorth" rel="noopener noreferrer" target="_blank">
-          <div class="donate-way-head">
-            <h3 data-i18n="donate.tiers.kofi.label">Ko-fi</h3>
+        <div class="backend-alert" id="backend-alert">
+          <div class="backend-alert-row">
+            <div class="backend-alert-indicator">
+              <span class="backend-dot backend-err" id="backend-dot"></span>
+              <span class="backend-label backend-err-text" id="backend-label" data-i18n="backend.unavailable">Backend unavailable</span>
+            </div>
+            <button class="btn-link" id="backend-guide-toggle" type="button" onclick="toggleBackendGuide()"><span data-i18n="backend.guide.toggle">Setup Guide</span> <img src="img/icons/chevron_right.svg" alt="" class="emoji-icon"></button>
           </div>
-          <p class="donate-blurb" data-i18n="donate.tiers.kofi.blurb">Tip jar. Buy us a coffee, no account required. Ko-fi takes 0% on one-time tips, so every dollar reaches the project.</p>
-          <dl class="donate-way-meta">
-            <div><dt data-i18n="donate.meta-cadence">Cadence</dt><dd data-i18n="donate.cadence.one-time">One-time</dd></div>
-            <div><dt data-i18n="donate.meta-pays-with">Pays with</dt><dd data-i18n="donate.tiers.kofi.currencies">Card, Apple Pay, Google Pay, PayPal</dd></div>
-          </dl>
-          <span class="donate-visit" data-i18n="donate.tiers.kofi.visit">Open Ko-fi →</span>
-        </a>
+        </div>
 
-        <a class="donate-way" href="https://buymeacoffee.com/tinkernorth" rel="noopener noreferrer" target="_blank">
-          <div class="donate-way-head">
-            <h3 data-i18n="donate.tiers.bmac.label">Buy Me a Coffee</h3>
+        <div class="backend-guide" id="backend-guide" style="display:none">
+          <h3 class="guide-title" id="backend-guide-title"></h3>
+          <p class="backend-guide-body" id="backend-guide-body"></p>
+          <ol class="guide-steps" id="backend-guide-steps"></ol>
+          <div id="backend-guide-extra"></div>
+        </div>
+      </div>
+
+      <div class="dashboard-grid">
+        <div class="dashboard-primary">
+          <section class="surface-card dashboard-section-controllers">
+            <div class="card-header">
+              <h2 class="section-title">
+                <img src="img/icons/gamepad.svg" alt="" class="emoji-icon section-glyph">
+                <span data-i18n="controllers.section.title">Virtual Controllers</span>
+              </h2>
+              <div class="slot-meter-group">
+                <span class="badge" id="controller-count">0 / 16</span>
+                <span class="slot-meter" id="controller-slot-meter" role="meter" aria-valuemin="0" aria-valuenow="0" aria-valuemax="16" aria-valuetext="0 / 16" data-i18n-attr="aria-label:controllers.section.title" aria-label="Virtual Controllers"><span class="slot-meter-fill" id="controller-slot-meter-fill"></span></span>
+              </div>
+            </div>
+            <div id="controller-list" class="device-list">
+              <p class="hint" data-i18n="controllers.empty">No active controllers</p>
+            </div>
+          </section>
+
+          <section class="surface-card dashboard-section-devices">
+            <div class="card-header">
+              <h2 class="section-title">
+                <img src="img/icons/satellite-broadcasting-animated.svg" alt="" class="emoji-icon section-glyph" id="connections-section-glyph">
+                <span data-i18n="devices.section.title">Paired Devices</span>
+              </h2>
+            </div>
+            <div id="device-list" class="device-list">
+              <p class="hint" data-i18n="devices.empty">No paired devices</p>
+            </div>
+          </section>
+        </div>
+
+        <div class="dashboard-rail">
+          <section class="surface-card surface-card-warning dashboard-section-requests" id="pair-request-section" style="display:none">
+            <h2 class="section-title"><span data-i18n="pairreq.section.title">Pairing Requests</span></h2>
+            <p class="hint" data-i18n="pairreq.hint">Accept only if the PIN matches the one shown on the device.</p>
+            <div id="pair-request-list" class="device-list"></div>
+          </section>
+
+          <section class="surface-card dashboard-section-pairing">
+            <div class="card-header">
+              <h2 class="section-title">
+                <img src="img/icons/link_chain.svg" alt="" class="emoji-icon section-glyph">
+                <span data-i18n="dashboard.region.pairing">Pairing</span>
+              </h2>
+            </div>
+            <div class="pin-row">
+              <div class="pin-slot">
+                <span class="pin-label" data-i18n="pin.current">Current PIN</span>
+                <span class="pin-display" id="pin-current">-</span>
+              </div>
+              <div class="pin-slot">
+                <span class="pin-label" data-i18n="pin.previous">Previous PIN</span>
+                <span class="pin-display pin-display-prev" id="pin-previous">-</span>
+              </div>
+            </div>
+            <p class="hint" id="pin-hint" data-i18n="pin.hint">Enter the current PIN on the sender to pair. A new PIN is issued every 5 minutes.</p>
+          </section>
+
+          <section class="surface-card dashboard-section-host">
+            <div class="card-header">
+              <h2 class="section-title">
+                <img src="img/icons/monitor.svg" alt="" class="emoji-icon section-glyph">
+                <span data-i18n="dashboard.host.title">Host status</span>
+              </h2>
+            </div>
+            <a href="/debug" class="driver-summary-chip" id="driver-summary-chip" onclick="navigate('/debug');return false;" style="display:none">
+              <span class="backend-dot backend-ok" id="driver-summary-dot" aria-hidden="true"></span>
+              <span class="driver-summary-text" id="driver-summary-text" data-i18n="dashboard.host.drivers-ready">Drivers ready</span>
+            </a>
+            <div class="host-quick-links">
+              <a href="/debug" class="btn-link" onclick="navigate('/debug');return false;" data-i18n="dashboard.host.open-debug">Open Debug</a>
+              <a href="/diagnostics" class="btn-link" onclick="navigate('/diagnostics');return false;" data-i18n="dashboard.host.open-diagnostics">Open Diagnostics</a>
+            </div>
+          </section>
+        </div>
+      </div>
+    </section>
+
+    <section class="shell-view view-reading" id="view-settings" role="tabpanel" aria-labelledby="tab-settings" style="display:none">
+      <div class="settings-stack">
+        <!-- 1. Appearance -->
+        <section class="surface-card settings-card">
+          <h2 class="section-title" data-i18n="settings.appearance.title">Appearance</h2>
+          <div class="row">
+            <label for="settings-theme" data-i18n="settings.theme.label">Theme</label>
+            <select id="settings-theme" class="form-input">
+              <option value="system" data-i18n="settings.theme.system">System</option>
+              <option value="light" data-i18n="settings.theme.light">Light</option>
+              <option value="dark" data-i18n="settings.theme.dark">Dark</option>
+            </select>
           </div>
-          <p class="donate-blurb" data-i18n="donate.tiers.bmac.blurb">Quick one-time gift or a monthly membership. Card, Apple Pay, or Google Pay. Great if you don't have a GitHub account.</p>
-          <dl class="donate-way-meta">
-            <div><dt data-i18n="donate.meta-cadence">Cadence</dt><dd data-i18n="donate.cadence.either">Either</dd></div>
-            <div><dt data-i18n="donate.meta-pays-with">Pays with</dt><dd data-i18n="donate.tiers.bmac.currencies">Card, Apple Pay, Google Pay</dd></div>
-          </dl>
-          <span class="donate-visit" data-i18n="donate.tiers.bmac.visit">Open Buy Me a Coffee →</span>
-        </a>
+        </section>
+
+        <!-- 2. Input & Audio -->
+        <section class="surface-card settings-card">
+          <h2 class="section-title" data-i18n="settings.input-audio.title">Input &amp; Audio</h2>
+          <div class="toggle-row">
+            <label for="settings-allowMouseControl" data-i18n="settings.mouse.label">Allow mouse control</label>
+            <label class="switch"><input type="checkbox" id="settings-allowMouseControl" checked><span class="slider"></span></label>
+          </div>
+          <p class="hint" data-i18n="settings.mouse.hint">Let paired Dish devices move this PC's pointer and click. Turning this off stops pointer input immediately.</p>
+
+          <div class="settings-divider"></div>
+
+          <h3 class="section-subtitle" data-i18n="settings.audio.title">Controller audio</h3>
+          <div class="toggle-row">
+            <label for="settings-controllerAudio" data-i18n="settings.audio.label">Controller microphone and speaker</label>
+            <label class="switch"><input type="checkbox" id="settings-controllerAudio"><span class="slider"></span></label>
+          </div>
+          <p class="hint" data-i18n="settings.audio.hint">A DualSense, DualSense Edge or DualShock 4 v2 created here also gets the controller's own microphone and speaker, as real Windows audio devices. Windows decides what plays through them, the same as for any headset: pick the controller under Settings &gt; System &gt; Sound &gt; Volume mixer for the apps you want on it. Controller audio needs a bundled signed kernel USB transport, which HIDMaestro installs the first time such a controller is created. Turn this off to keep the input-only controller and skip that install. Changes apply the next time a controller is connected.</p>
+
+          <div class="settings-audio-sub" id="settings-audio-sub">
+            <div class="toggle-row">
+              <label for="settings-controllerAudioMic" data-i18n="settings.audio.mic-label">Microphone: your voice reaches the game</label>
+              <label class="switch"><input type="checkbox" id="settings-controllerAudioMic"><span class="slider"></span></label>
+            </div>
+            <div class="toggle-row">
+              <label for="settings-controllerAudioSpeaker" data-i18n="settings.audio.speaker-label">Speaker: game audio reaches your headset</label>
+              <label class="switch"><input type="checkbox" id="settings-controllerAudioSpeaker"><span class="slider"></span></label>
+            </div>
+            <div class="toggle-row">
+              <label for="settings-controllerAudioHaptics" data-i18n="settings.audio.haptics-label">Haptics: DualSense vibration effects reach your controller</label>
+              <label class="switch"><input type="checkbox" id="settings-controllerAudioHaptics"><span class="slider"></span></label>
+            </div>
+            <p class="hint" data-i18n="settings.audio.directions-hint">Each direction can be turned off on its own. The controller keeps both Windows audio devices either way; the switch only stops the audio crossing the network, so it applies straight away instead of waiting for the next connection.</p>
+
+            <div class="toggle-row">
+              <label for="settings-controllerAudioKeepDefaultDevice" data-i18n="settings.audio.keep-default-label">Keep my current default playback device</label>
+              <label class="switch"><input type="checkbox" id="settings-controllerAudioKeepDefaultDevice"><span class="slider"></span></label>
+            </div>
+            <p class="hint" data-i18n="settings.audio.keep-default-hint">Windows makes any newly connected audio device the default, which would send every sound on this PC to the controller. With this on, Satellite puts your previous device back afterwards. Turn it off if you want the controller to become the default the way Windows intended.</p>
+          </div>
+        </section>
+
+        <!-- 3. Network & Startup -->
+        <section class="surface-card settings-card">
+          <h2 class="section-title" data-i18n="settings.network-startup.title">Network &amp; Startup</h2>
+          <div class="dash-notice" id="settings-net-warning" role="alert"></div>
+          <div class="toggle-row">
+            <label for="settings-autoStart" id="settings-autoStart-label" data-i18n="settings.autostart.windows">Start with Windows</label>
+            <label class="switch"><input type="checkbox" id="settings-autoStart"><span class="slider"></span></label>
+          </div>
+          <div class="row">
+            <label for="settings-interface" data-i18n="netinfo.interface">Network interface</label>
+            <select id="settings-interface" class="form-input"></select>
+          </div>
+          <p class="hint" id="settings-interface-note" data-i18n="netinfo.interface-hint">Automatic prefers your physical LAN adapter over VPN/virtual ones. Changing this takes effect after restarting Satellite.</p>
+
+          <div class="settings-divider"></div>
+
+          <div class="row">
+            <label for="settings-udpPort" data-i18n="settings.udp-port.label">UDP Port</label>
+            <input type="number" id="settings-udpPort" min="1024" max="65535" value="9876">
+          </div>
+          <p class="error-msg" id="settings-udpPort-error"></p>
+          <div class="btn-row">
+            <button class="btn btn-save" id="settings-btnSave" type="button" onclick="settingsSave()" data-i18n="settings.udp-port.save" disabled>Save port</button>
+            <button class="btn btn-undo" id="settings-btnUndo" type="button" onclick="settingsUndo()" data-i18n="settings.undo" disabled>Undo</button>
+          </div>
+          <p class="settings-save-status" id="settings-save-status" role="status"></p>
+          <p class="hint">
+            <a href="/diagnostics" class="btn-link" onclick="navigate('/diagnostics');return false;" data-i18n="settings.network.diagnostics-link">View full network and ports table in Diagnostics</a>
+          </p>
+        </section>
+
+        <!-- 4. Discovery -->
+        <section class="surface-card settings-card">
+          <h2 class="section-title" data-i18n="settings.discovery.title">Discovery</h2>
+          <div class="stat">
+            <span class="label" data-i18n="settings.discovery.mdns-label">mDNS / Bonjour responder</span>
+            <span class="value" id="settings-mdns-status">-</span>
+          </div>
+          <div class="toggle-row">
+            <label for="settings-discoveryBroadcast" data-i18n="settings.discovery.broadcast-label">Legacy UDP broadcast beacon</label>
+            <label class="switch"><input type="checkbox" id="settings-discoveryBroadcast"><span class="slider"></span></label>
+          </div>
+          <p class="hint" data-i18n="settings.discovery.hint">mDNS / Bonjour is the modern discovery path and works on subnets that drop broadcast. The legacy UDP beacon stays on as a fallback for senders that predate the mDNS responder. Turn it off only on a network where every sender supports mDNS.</p>
+        </section>
+
+        <!-- 5. Updates -->
+        <section class="surface-card settings-card">
+          <h2 class="section-title" data-i18n="settings.updates.title">Updates</h2>
+          <div class="stat">
+            <span class="label" data-i18n="settings.updates.current-version">Current Version</span>
+            <span class="value" id="settings-version">-</span>
+          </div>
+          <div class="stat">
+            <span class="label" data-i18n="settings.updates.install-method">Install Method</span>
+            <span class="value" id="settings-platform">-</span>
+          </div>
+          <div class="stat">
+            <span class="label" data-i18n="settings.updates.last-checked">Last Checked</span>
+            <span class="value" id="settings-last-check" data-i18n="settings.updates.never">never</span>
+          </div>
+
+          <div id="settings-update-slot" class="settings-update-slot"></div>
+
+          <div class="row settings-row-spaced">
+            <label for="settings-channel" data-i18n="settings.updates.channel">Channel</label>
+            <select id="settings-channel" class="form-input">
+              <option value="stable" data-i18n="settings.updates.channel.stable">Stable</option>
+              <option value="prerelease" data-i18n="settings.updates.channel.prerelease">Pre-release (rc / beta)</option>
+            </select>
+          </div>
+
+          <div class="toggle-row">
+            <label for="settings-autoCheck" data-i18n="settings.updates.auto-check">Check automatically</label>
+            <label class="switch"><input type="checkbox" id="settings-autoCheck"><span class="slider"></span></label>
+          </div>
+          <div class="toggle-row">
+            <label for="settings-autoDownload" data-i18n="settings.updates.auto-download">Download in background</label>
+            <label class="switch"><input type="checkbox" id="settings-autoDownload"><span class="slider"></span></label>
+          </div>
+          <div class="toggle-row">
+            <label for="settings-autoInstall" data-i18n="settings.updates.auto-install">Install &amp; restart automatically</label>
+            <label class="switch"><input type="checkbox" id="settings-autoInstall"><span class="slider"></span></label>
+          </div>
+          <p class="hint" id="settings-update-managed" style="display:none" data-i18n="settings.updates.managed-externally">Your package manager installs updates for this build. Satellite still checks for new versions and shows you the command to run.</p>
+
+          <div class="btn-row">
+            <button class="btn btn-save" id="settings-btnCheck" type="button" onclick="updatesCheck()" data-i18n="settings.updates.check">Check for Updates</button>
+          </div>
+          <p class="settings-save-status" id="settings-update-prefs-status" role="status"></p>
+        </section>
+
+        <!-- 6. Controller Database -->
+        <section class="surface-card settings-card">
+          <h2 class="section-title" data-i18n="settings.controller-db.title">Controller database</h2>
+          <div class="stat">
+            <span class="label" data-i18n="settings.controller-db.version">Version</span>
+            <span class="value" id="settings-cdb-version">-</span>
+          </div>
+          <div class="stat">
+            <span class="label" data-i18n="settings.controller-db.last-check">Last check</span>
+            <span class="value" id="settings-cdb-last" data-i18n="settings.controller-db.never">never</span>
+          </div>
+          <div class="toggle-row">
+            <label for="settings-controllerDbUpdates" data-i18n="settings.controller-db.auto">Check for controller updates automatically</label>
+            <label class="switch"><input type="checkbox" id="settings-controllerDbUpdates" onchange="controllerDbToggle()"><span class="slider"></span></label>
+          </div>
+          <p class="hint" data-i18n="settings.controller-db.hint">Satellite asks dish.tinkernorth.com for a newer list of controllers on the update check's schedule. The request carries nothing about you or this computer.</p>
+          <div class="btn-row">
+            <button class="btn btn-save" id="settings-btnCdbCheck" type="button" onclick="controllerDbCheck()" data-i18n="settings.controller-db.check">Check now</button>
+          </div>
+        </section>
+
+        <!-- 7. Diagnostics & Privacy -->
+        <section class="surface-card settings-card">
+          <h2 class="section-title" data-i18n="settings.privacy.title">Diagnostics &amp; Privacy</h2>
+          <div class="toggle-row">
+            <label for="settings-crashReporting" data-i18n="settings.crash.label">Share crash reports</label>
+            <label class="switch"><input type="checkbox" id="settings-crashReporting"><span class="slider"></span></label>
+          </div>
+          <p class="hint" data-i18n="settings.crash.hint">Share anonymized crash logs and stack traces with TinkerNorth to help fix bugs. No gameplay or controller input is included.</p>
+          <p class="hint" id="settings-crashReporting-status" role="status"></p>
+          <p class="hint">
+            <a href="/diagnostics" class="btn-link" onclick="navigate('/diagnostics');return false;" data-i18n="settings.privacy.diagnostics-link">Open Diagnostics for logs and problem reports</a>
+          </p>
+        </section>
       </div>
-    </div>
+    </section>
 
-    <div class="section">
-      <h2 class="section-title" data-i18n="donate.why.title">What your donation actually pays for</h2>
-      <ul class="donate-list">
-        <li data-i18n-html="donate.why.hosting"><strong>Hosting.</strong> dish.tinkernorth.com, tinkernorth.com, and every signed-installer mirror.</li>
-        <li data-i18n-html="donate.why.signing"><strong>Code-signing certificates.</strong> Windows SmartScreen only plays nice because we pay for an EV certificate every year, and the same goes for the Apple Developer Program account for the upcoming macOS client.</li>
-        <li data-i18n-html="donate.why.play"><strong>Google Play developer fee.</strong> Plus the time required to keep the Play listing compliant with every new policy round.</li>
-        <li data-i18n-html="donate.why.hardware"><strong>Hardware testing.</strong> Phones across the Android version range, gaming PCs at different tiers, and the controllers we benchmark against.</li>
-        <li data-i18n-html="donate.why.time"><strong>Time.</strong> Honest answer: most of it. This is a nights-and-weekends project. Donations let me say "yes" to working on it instead of taking on extra consulting.</li>
-      </ul>
-    </div>
+    <section class="shell-view view-wide" id="view-debug" role="tabpanel" aria-labelledby="tab-debug" style="display:none">
+      <div class="debug-stack">
+        <div class="debug-top-grid">
+          <section class="surface-card">
+            <h2 class="section-title">
+              <img src="img/icons/microscope.svg" alt="" class="emoji-icon section-glyph">
+              <span data-i18n="debug.pipeline.title">Signal pipeline</span>
+            </h2>
+            <div class="debug-flow">
+              <div class="pipe-stage" id="pipe-client">
+                <div class="pipe-icon"><img src="img/icons/phone_touch.svg" alt="" class="emoji-icon"></div>
+                <div class="pipe-label" data-i18n="debug.pipeline.client">Client</div>
+                <div class="pipe-value" id="d-client-ip">-</div>
+              </div>
+              <div class="pipe-edge">
+                <div class="pipe-dir" id="d-rx-arrow"><img src="img/icons/arrow_right.svg" alt="" class="emoji-icon"><span id="d-rx-pps">0 pps</span></div>
+                <div class="pipe-dir pipe-dir-rev" id="d-tx-arrow"><img src="img/icons/arrow_left.svg" alt="" class="emoji-icon"><span id="d-tx-pps">0 pps</span></div>
+              </div>
+              <div class="pipe-stage" id="pipe-satellite">
+                <div class="pipe-icon"><img src="img/icons/satellite.svg" alt="" class="brand-icon"></div>
+                <div class="pipe-label" data-i18n="debug.pipeline.satellite">Satellite</div>
+                <div class="pipe-value" id="d-status" data-i18n="debug.status.stopped">Stopped</div>
+              </div>
+              <div class="pipe-edge">
+                <div class="pipe-dir" id="d-submit-arrow"><img src="img/icons/arrow_right.svg" alt="" class="emoji-icon"><span id="d-submit-pps">0 pps</span></div>
+                <div class="pipe-dir pipe-dir-rev" id="d-event-arrow"><img src="img/icons/arrow_left.svg" alt="" class="emoji-icon"><span id="d-event-pps">0 pps</span></div>
+              </div>
+              <div class="pipe-stage" id="pipe-backend">
+                <div class="pipe-icon"><img src="img/icons/driver-kernel.svg" alt="" class="emoji-icon" id="pipe-backend-icon"></div>
+                <div class="pipe-label" id="pipe-backend-label" data-i18n="debug.pipeline.inject">Inject</div>
+                <div class="pipe-value" id="d-backend-state">-</div>
+              </div>
+            </div>
+          </section>
 
-    <div class="section">
-      <h2 class="section-title" data-i18n="donate.faq.title">Donation FAQ</h2>
-      <div class="donate-faq">
-        <details>
-          <summary data-i18n="donate.faq.where.q">Where does the money actually go?</summary>
-          <p data-i18n="donate.faq.where.a">Code-signing certificates, the Google Play developer fee, hosting, the eventual Apple Developer Program account for Dish for macOS, domain renewals, and the time I'd otherwise spend taking contract work instead of shipping.</p>
-        </details>
-        <details>
-          <summary data-i18n="donate.faq.nonprofit.q">Is TinkerNorth a registered non-profit?</summary>
-          <p data-i18n="donate.faq.nonprofit.a">No. TinkerNorth is an independent maker, so donations are not tax-deductible. They're treated as gifts.</p>
-        </details>
-        <details>
-          <summary data-i18n="donate.faq.which.q">Which platform should I use?</summary>
-          <p data-i18n="donate.faq.which.a">GitHub Sponsors if you can. It takes 0% platform fees on individual sponsorships and makes recurring support easy. Ko-fi is good for one-off tips. Buy Me a Coffee works if you'd rather pay with Apple or Google Pay and don't have a GitHub account.</p>
-        </details>
-        <details>
-          <summary data-i18n="donate.faq.perks.q">Do sponsors get anything special?</summary>
-          <p data-i18n="donate.faq.perks.a">Nothing functional. Every feature, every release, every privacy guarantee is the same for sponsors and non-sponsors. What you get is a shout-out in the release notes for major versions and the knowledge that you're directly funding a free-as-in-freedom project.</p>
-        </details>
-        <details>
-          <summary data-i18n="donate.faq.cant.q">I can't donate. How else can I help?</summary>
-          <p data-i18n="donate.faq.cant.a">Star the repos on GitHub, file good bug reports, contribute a PR, write a blog post or video, or just tell a friend who's been hunting for a wireless gamepad solution.</p>
-        </details>
+          <section class="surface-card">
+            <h2 class="section-title" data-i18n="debug.chart.title">Traffic history</h2>
+            <div class="debug-chart" id="d-chart"></div>
+            <p class="hint" data-i18n="debug.chart.hint">Updates every 500 ms · last 60 samples (30 seconds). Inbound above the line, outbound below.</p>
+          </section>
+        </div>
+
+        <section class="surface-card">
+          <h2 class="section-title" data-i18n="debug.section.backends">Backends</h2>
+          <div id="debug-backends" class="debug-backends"></div>
+        </section>
+
+        <div id="debug-groups" class="debug-groups-grid"></div>
       </div>
-    </div>
+    </section>
 
-    <div class="section">
-      <h2 class="section-title" data-i18n="donate.other.title">Can't donate? You can still help.</h2>
-      <ul class="donate-list">
-        <li data-i18n-html="donate.other.star"><strong>Star</strong> the <a href="https://github.com/TinkerNorth/satellite" rel="noopener noreferrer" target="_blank">Satellite repo</a> and the <a href="https://github.com/TinkerNorth/dish-android" rel="noopener noreferrer" target="_blank">Dish for Android repo</a> on GitHub. It genuinely moves the needle for discovery.</li>
-        <li data-i18n-html="donate.other.bugs"><strong>File good bug reports.</strong> A reproducible issue is worth ten "doesn't work" threads.</li>
-        <li data-i18n-html="donate.other.tell"><strong>Tell a friend.</strong> A single post or short video is worth a lot.</li>
-        <li data-i18n-html="donate.other.contribute"><strong>Contribute.</strong> Pull requests are welcome on every repo. See CONTRIBUTING.md. Translations are especially easy to land.</li>
-      </ul>
-    </div>
+    <section class="shell-view view-wide" id="view-diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" style="display:none">
+      <div class="diagnostics-stack">
+        <section class="surface-card">
+          <div class="card-header">
+            <h2 class="section-title">
+              <img src="img/icons/clipboard_lines.svg" alt="" class="emoji-icon section-glyph">
+              <span data-i18n="diagnostics.logs.title">System Logs</span>
+            </h2>
+          </div>
 
-    <p class="donate-thanks" data-i18n="donate.thanks">Thank you. Every dollar, every star, every shared link. They all add up. ~Emir</p>
-  </div>
+          <div class="log-controls">
+            <div class="log-filters">
+              <label class="log-filter-chip log-filter-info">
+                <input type="checkbox" id="log-show-info" checked>
+                <span data-i18n="logs.filter.info">Info</span>
+              </label>
+              <label class="log-filter-chip log-filter-warn">
+                <input type="checkbox" id="log-show-warn" checked>
+                <span data-i18n="logs.filter.warn">Warn</span>
+              </label>
+              <label class="log-filter-chip log-filter-error">
+                <input type="checkbox" id="log-show-error" checked>
+                <span data-i18n="logs.filter.error">Error</span>
+              </label>
+            </div>
+            <div class="log-actions">
+              <input type="text" id="log-search" class="form-input log-search-input" data-i18n-attr="placeholder:logs.search.placeholder" placeholder="Filter logs…">
+              <label class="log-filter-label">
+                <input type="checkbox" id="log-auto-scroll" checked>
+                <span data-i18n="logs.autoscroll">Auto-scroll</span>
+              </label>
+              <button class="btn btn-undo btn-compact" id="log-btn-copy" type="button" data-i18n="diagnostics.logs.copy">Copy visible</button>
+            </div>
+          </div>
 
-  <aside class="donate-bar" id="donate-bar" hidden>
-    <a class="donate-pill" href="/donate" onclick="navigate('/donate');return false;">
-      <span class="dot" aria-hidden="true"></span>
-      <span class="copy">
-        <strong data-i18n="donate.pill.headline">Support Satellite</strong>
-        <span class="ask" data-i18n="donate.pill.ask">Donate now</span>
-      </span>
-    </a>
-    <button class="donate-bar-dismiss" type="button" data-i18n-attr="aria-label:donate.pill.dismiss" aria-label="Dismiss donate prompt">&times;</button>
-  </aside>
+          <div class="log-container" id="log-container">
+            <div class="log-entries" id="log-entries">
+              <p class="hint" data-i18n="logs.loading">Loading logs…</p>
+            </div>
+          </div>
+
+          <p class="hint" data-i18n="logs.hint">Showing last 500 log entries · auto-refreshes every 2 seconds</p>
+        </section>
+
+        <div class="diagnostics-bottom-grid">
+          <section class="surface-card">
+            <h2 class="section-title" data-i18n="debug.report.title">Report a problem</h2>
+            <p class="hint" data-i18n="debug.report.hint">Tell us what happened. Satellite downloads one JSON file for support and prepares an email link; you attach the file yourself, and nothing is sent until you press Send in your mail app.</p>
+            <div class="form-group">
+              <label class="form-label" for="debug-report-category" data-i18n="debug.report.category">What is it about?</label>
+              <select id="debug-report-category" class="form-input">
+                <option value="notRecognised" data-i18n="report.category.notRecognised">A controller is not recognised</option>
+                <option value="noFeedback" data-i18n="report.category.noFeedback">No rumble or feedback</option>
+                <option value="connection" data-i18n="report.category.connection">Connection or latency</option>
+                <option value="audio" data-i18n="report.category.audio">Audio</option>
+                <option value="other" data-i18n="report.category.other">Something else</option>
+                <option value="question" data-i18n="report.category.question">A question</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="debug-report-text" data-i18n="debug.report.text">What happened?</label>
+              <textarea id="debug-report-text" class="form-input" rows="4" data-i18n-attr="placeholder:debug.report.text-placeholder" placeholder="Which game, which controller, what you expected and what you saw."></textarea>
+            </div>
+            <details class="report-privacy-details">
+              <summary data-i18n="debug.report.privacy-summary">What the diagnostics file includes</summary>
+              <p class="form-label report-holds-label" data-i18n="debug.report.holds">The file will hold:</p>
+              <ul class="hint debug-report-holds">
+                <li data-i18n="debug.report.holds.report">your category and your words</li>
+                <li data-i18n="debug.report.holds.version">the Satellite version, the operating system and the controller database's versions</li>
+                <li data-i18n="debug.report.holds.controllers">the virtual controllers: type, backend, features, how much input arrived and what the game sent back</li>
+                <li data-i18n="debug.report.holds.hosts">the connected Dish apps as "Host 1", "Host 2"</li>
+                <li data-i18n="debug.report.holds.counters">the debug counters, the backends and your settings</li>
+                <li data-i18n="debug.report.holds.log">the last 500 log lines</li>
+              </ul>
+              <p class="hint" data-i18n="debug.report.never">It never holds pairing keys, fingerprints, IP addresses, Wi-Fi names or PC names.</p>
+            </details>
+            <div class="btn-row">
+              <button class="btn btn-save" id="debug-btnReport" type="button" onclick="diagnosticsSave()" data-i18n="debug.report.save">Save diagnostics file</button>
+              <a class="btn-link" id="debug-report-mail" href="mailto:support@tinkernorth.com" data-i18n="debug.report.email">Email support@tinkernorth.com</a>
+            </div>
+            <p class="hint" id="debug-report-status" role="status"></p>
+          </section>
+
+          <section class="surface-card">
+            <h2 class="section-title" data-i18n="diagnostics.netinfo.title">Network &amp; Ports</h2>
+            <div id="logs-netinfo"></div>
+            <p class="hint" data-i18n="netinfo.hint">Ports and addresses this PC uses on the LAN. Only the UDP input port is configurable; the rest are shown for reference.</p>
+          </section>
+        </div>
+      </div>
+    </section>
+
+    <section class="shell-view view-reading" id="view-donate" style="display:none">
+      <div class="support-stack">
+        <section class="surface-card donate-hero">
+          <span class="donate-heart" aria-hidden="true"><span class="donate-heart-img icon-heart-mask"></span></span>
+          <span class="donate-eyebrow" data-i18n="donate.eyebrow">Support the project</span>
+          <h1 class="donate-headline" data-i18n="donate.h1">Dish and Satellite run on coffee and goodwill.</h1>
+          <p class="donate-lead" data-i18n-html="donate.lead">Satellite, Dish, and every Dish client are <strong>free, open source, ad-free, and analytics-free</strong>. No paywalled features, no upsells, and no plans for any of that. Community support is what keeps them true.</p>
+          <p class="donate-cta-row">
+            <a class="btn btn-donate" href="https://github.com/sponsors/TinkerNorth" rel="noopener noreferrer" target="_blank">
+              <span class="emoji-icon icon-heart-mask" aria-hidden="true"></span> <span data-i18n="donate.cta-recommended">Sponsor on GitHub Sponsors (recommended)</span>
+            </a>
+          </p>
+        </section>
+
+        <section class="surface-card">
+          <h2 class="section-title" data-i18n="donate.ways.title">Ways to support</h2>
+          <div class="donate-ways">
+            <a class="donate-way donate-recommended" href="https://github.com/sponsors/TinkerNorth" rel="noopener noreferrer" target="_blank">
+              <div class="donate-way-head">
+                <h3 data-i18n="donate.tiers.sponsors.label">GitHub Sponsors</h3>
+                <span class="donate-badge" data-i18n="donate.badge-recommended">Recommended</span>
+              </div>
+              <p class="donate-blurb" data-i18n="donate.tiers.sponsors.blurb">Monthly sponsorship, processed by GitHub. No platform cut, and the only option GitHub matches dollar-for-dollar through the Sponsors Matching Fund where eligible.</p>
+              <dl class="donate-way-meta">
+                <div><dt data-i18n="donate.meta-cadence">Cadence</dt><dd data-i18n="donate.cadence.recurring">Recurring</dd></div>
+                <div><dt data-i18n="donate.meta-pays-with">Pays with</dt><dd data-i18n="donate.tiers.sponsors.currencies">Card, PayPal, GitHub credit</dd></div>
+              </dl>
+              <span class="donate-visit" data-i18n="donate.tiers.sponsors.visit">Open GitHub Sponsors →</span>
+            </a>
+
+            <a class="donate-way" href="https://ko-fi.com/tinkernorth" rel="noopener noreferrer" target="_blank">
+              <div class="donate-way-head">
+                <h3 data-i18n="donate.tiers.kofi.label">Ko-fi</h3>
+              </div>
+              <p class="donate-blurb" data-i18n="donate.tiers.kofi.blurb">Tip jar. Buy us a coffee, no account required. Ko-fi takes 0% on one-time tips, so every dollar reaches the project.</p>
+              <dl class="donate-way-meta">
+                <div><dt data-i18n="donate.meta-cadence">Cadence</dt><dd data-i18n="donate.cadence.one-time">One-time</dd></div>
+                <div><dt data-i18n="donate.meta-pays-with">Pays with</dt><dd data-i18n="donate.tiers.kofi.currencies">Card, Apple Pay, Google Pay, PayPal</dd></div>
+              </dl>
+              <span class="donate-visit" data-i18n="donate.tiers.kofi.visit">Open Ko-fi →</span>
+            </a>
+
+            <a class="donate-way" href="https://buymeacoffee.com/tinkernorth" rel="noopener noreferrer" target="_blank">
+              <div class="donate-way-head">
+                <h3 data-i18n="donate.tiers.bmac.label">Buy Me a Coffee</h3>
+              </div>
+              <p class="donate-blurb" data-i18n="donate.tiers.bmac.blurb">Quick one-time gift or a monthly membership. Card, Apple Pay, or Google Pay. Great if you don't have a GitHub account.</p>
+              <dl class="donate-way-meta">
+                <div><dt data-i18n="donate.meta-cadence">Cadence</dt><dd data-i18n="donate.cadence.either">Either</dd></div>
+                <div><dt data-i18n="donate.meta-pays-with">Pays with</dt><dd data-i18n="donate.tiers.bmac.currencies">Card, Apple Pay, Google Pay</dd></div>
+              </dl>
+              <span class="donate-visit" data-i18n="donate.tiers.bmac.visit">Open Buy Me a Coffee →</span>
+            </a>
+          </div>
+        </section>
+
+        <section class="surface-card">
+          <h2 class="section-title" data-i18n="donate.why.title">What your support actually pays for</h2>
+          <ul class="donate-list">
+            <li data-i18n-html="donate.why.hosting"><strong>Hosting.</strong> dish.tinkernorth.com, tinkernorth.com, and release mirrors.</li>
+            <li data-i18n-html="donate.why.signing"><strong>Code signing and developer programs.</strong> Renewing Windows Authenticode signing and the Apple Developer Program membership for Dish on iOS, iPadOS, and macOS.</li>
+            <li data-i18n-html="donate.why.play"><strong>Google Play developer fee.</strong> Plus the time required to keep the Play listing compliant with every new policy round.</li>
+            <li data-i18n-html="donate.why.hardware"><strong>Hardware testing.</strong> Phones across Android and iOS, gaming PCs across Windows, Linux, and macOS, and the controllers we benchmark against.</li>
+            <li data-i18n-html="donate.why.time"><strong>Time.</strong> Honest answer: most of it. This is a nights-and-weekends project. Sponsorships let me say "yes" to working on it instead of taking on extra consulting.</li>
+          </ul>
+        </section>
+
+        <section class="surface-card">
+          <h2 class="section-title" data-i18n="donate.faq.title">Support FAQ</h2>
+          <div class="donate-faq">
+            <details>
+              <summary data-i18n="donate.faq.where.q">Where does the money actually go?</summary>
+              <p data-i18n="donate.faq.where.a">Code signing and developer program memberships (Windows Authenticode, Apple Developer Program, Google Play), hosting, domain renewals, test hardware, and the time I'd otherwise spend taking contract work instead of shipping.</p>
+            </details>
+            <details>
+              <summary data-i18n="donate.faq.nonprofit.q">Is TinkerNorth a registered non-profit?</summary>
+              <p data-i18n="donate.faq.nonprofit.a">No. TinkerNorth is an independent maker, so contributions are not tax-deductible. They're treated as gifts.</p>
+            </details>
+            <details>
+              <summary data-i18n="donate.faq.which.q">Which platform should I use?</summary>
+              <p data-i18n="donate.faq.which.a">GitHub Sponsors if you can. It takes 0% platform fees on individual sponsorships and makes recurring support easy. Ko-fi is good for one-off tips. Buy Me a Coffee works if you'd rather pay with Apple or Google Pay and don't have a GitHub account.</p>
+            </details>
+            <details>
+              <summary data-i18n="donate.faq.perks.q">Do sponsors get anything special?</summary>
+              <p data-i18n="donate.faq.perks.a">Nothing functional. Every feature, every release, every privacy guarantee is the same for sponsors and non-sponsors. What you get is a shout-out in the release notes for major versions and the knowledge that you're directly funding a free-as-in-freedom project.</p>
+            </details>
+            <details>
+              <summary data-i18n="donate.faq.cant.q">I can't contribute financially. How else can I help?</summary>
+              <p data-i18n="donate.faq.cant.a">Star the repos on GitHub, file good bug reports, contribute a PR, write a blog post or video, or just tell a friend who's been hunting for a wireless gamepad solution.</p>
+            </details>
+          </div>
+        </section>
+
+        <section class="surface-card">
+          <h2 class="section-title" data-i18n="donate.other.title">Other ways to help</h2>
+          <ul class="donate-list">
+            <li data-i18n-html="donate.other.star"><strong>Star</strong> the Dish repos on GitHub: <a href="https://github.com/TinkerNorth/satellite" rel="noopener noreferrer" target="_blank">satellite</a>, <a href="https://github.com/TinkerNorth/dish-android" rel="noopener noreferrer" target="_blank">dish-android</a>, <a href="https://github.com/TinkerNorth/dish-ios" rel="noopener noreferrer" target="_blank">dish-ios</a>, <a href="https://github.com/TinkerNorth/dish-mac" rel="noopener noreferrer" target="_blank">dish-mac</a>, <a href="https://github.com/TinkerNorth/dish-windows" rel="noopener noreferrer" target="_blank">dish-windows</a>, and <a href="https://github.com/TinkerNorth/dish-linux" rel="noopener noreferrer" target="_blank">dish-linux</a>. It genuinely moves the needle for discovery.</li>
+            <li data-i18n-html="donate.other.bugs"><strong>File good bug reports.</strong> A reproducible issue is worth ten "doesn't work" threads.</li>
+            <li data-i18n-html="donate.other.tell"><strong>Tell a friend.</strong> A single post or short video is worth a lot.</li>
+            <li data-i18n-html="donate.other.contribute"><strong>Contribute.</strong> Pull requests are welcome on every repo. See CONTRIBUTING.md. Translations are especially easy to land.</li>
+          </ul>
+          <p class="donate-thanks" data-i18n="donate.thanks">Thank you. Every dollar, every star, every shared link. They all add up. ~Emir</p>
+        </section>
+      </div>
+    </section>
+
+  </main>
 
   <script src="common.js"></script>
   <script src="loaders.js"></script>

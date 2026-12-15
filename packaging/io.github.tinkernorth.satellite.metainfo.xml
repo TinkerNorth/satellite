@@ -109,6 +109,19 @@
   -->
 
   <releases>
+    <release version="2.5.0" date="2026-12-13">
+      <description>
+        <p>Protocol 5 with session-scoped mouse control, monochrome native system trays and the Dish 1.0 persistent four-tab web App Shell.</p>
+        <ul>
+          <li>Protocol 5 supports up to 16 dynamic private controller slots and zero-pad session mouse control with an Allow mouse control host policy toggle and Windows UIPI refusal notices</li>
+          <li>Dual-path pairing supports concurrent Path A PIN entry and Path B operator approval from the web shell or native tray notifications</li>
+          <li>Unified nine-state OTA updater across Dashboard, Settings and native system trays</li>
+          <li>Monochrome native system trays on Windows, Linux (symbolic icon) and macOS</li>
+          <li>Reorganized Dish 1.0 persistent four-tab web App Shell (Dashboard, Settings, Debug, Diagnostics) with shared Light, Dark and System tokens, immediate-apply settings and opt-in crash reporting off by default</li>
+        </ul>
+      </description>
+      <url type="details">https://github.com/TinkerNorth/satellite/releases/tag/2.5.0</url>
+    </release>
     <release version="2.4.0" date="2026-12-01">
       <description>
         <p>Arch and Fedora users can install Satellite from its repositories again.</p>
