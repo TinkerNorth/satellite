@@ -4,12 +4,15 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <regex>
 #include <set>
 #include <string>
+#include <system_error>
 
 #include "test_util.h"
 
@@ -19,10 +22,26 @@ static std::string webPath(const std::string& relative) {
     return std::string(WEB_DIR) + "/" + relative;
 }
 
+static std::string normalizeLineEndings(const std::string& text) {
+    if (text.find('\r') == std::string::npos) return text;
+    std::string out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\r') {
+            if (i + 1 < text.size() && text[i + 1] == '\n') continue;
+            out.push_back('\n');
+            continue;
+        }
+        out.push_back(text[i]);
+    }
+    return out;
+}
+
 static std::string readFileAll(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     if (!f.is_open()) return "";
-    return {(std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()};
+    const std::string raw{(std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()};
+    return normalizeLineEndings(raw);
 }
 
 static std::string toLowerAscii(std::string s) {
@@ -36,21 +55,22 @@ static bool containsCaseInsensitive(const std::string& haystack, const std::stri
 }
 
 static std::string cssBlock(const std::string& css, const std::string& selector) {
-    const std::string needle = selector + " {";
-    const size_t pos = css.find(needle);
+    const std::string normalizedCss = normalizeLineEndings(css);
+    const std::string needle = normalizeLineEndings(selector) + " {";
+    const size_t pos = normalizedCss.find(needle);
     if (pos == std::string::npos) return "";
     const size_t open = pos + needle.size() - 1;
     int depth = 1;
     size_t i = open + 1;
-    while (i < css.size() && depth > 0) {
-        if (css[i] == '{') {
+    while (i < normalizedCss.size() && depth > 0) {
+        if (normalizedCss[i] == '{') {
             ++depth;
-        } else if (css[i] == '}') {
+        } else if (normalizedCss[i] == '}') {
             --depth;
         }
         ++i;
     }
-    return depth == 0 ? css.substr(open + 1, i - open - 2) : "";
+    return depth == 0 ? normalizedCss.substr(open + 1, i - open - 2) : "";
 }
 
 static void test_tokens_stylesheet_bundled_and_loaded_first() {
@@ -340,6 +360,63 @@ static void test_pairing_modals_and_driver_banner_contracts() {
     EXPECT(dashboardJs.find("openForgetDeviceModal") != std::string::npos);
 }
 
+constexpr std::array<const char*, 9> kFlexWrapSelectors = {
+    "\n.btn-row",     "\n.row",         "\n.app-shell-header-inner",
+    "\n.device-item", "\n.ctrl-item",   "\n.ctrl-chips",
+    "\n.stat",        "\n.dash-notice", "\n.log-filters,\n.log-actions",
+};
+
+constexpr const char* kUpdateBannerErrorTitleSelector =
+    "\n.update-banner.update-banner-error .update-banner-title,\n"
+    ".update-banner.update-banner-success .update-banner-title";
+constexpr const char* kUpdateBannerErrorLinkSelector =
+    "\n.update-banner.update-banner-error .btn-link,\n"
+    ".update-banner.update-banner-success .btn-link";
+
+constexpr std::array<const char*, 33> kTranslucentTintSelectors = {
+    "\n.btn-danger",
+    "\n.dash-notice",
+    "\n.dash-notice-close",
+    "\n.backend-alert",
+    "\n.backend-alert .btn-link",
+    "\n.backend-label",
+    "\n.backend-err-text",
+    "\n.surface-card-warning .section-title,\n.surface-card-warning .hint",
+    "\n.driver-banner",
+    "\n.driver-banner .btn-link",
+    "\n.driver-banner-title",
+    "\n.driver-list li",
+    "\n.driver-list .driver-row-warn,\n.driver-list .driver-row-err",
+    "\n.driver-banner-detail",
+    "\n.ctrl-motion.motion-on",
+    "\n.ctrl-motion.motion-nosink",
+    "\n.ctrl-battery.battery-charging",
+    "\n.ctrl-battery.battery-low",
+    "\n.ctrl-battery.battery-crit",
+    "\n.ctrl-touchpad.touchpad-nosurface",
+    "\n.ctrl-test-chip.test-sent",
+    "\n.state-active,\n.state-live,\n.state-quiet",
+    "\n.state-notResponding,\n.state-updateDish,\n.state-disabled",
+    "\n.state-failed",
+    "\n.update-banner",
+    "\n.update-banner-detail",
+    "\n.update-banner-progress-text",
+    "\n.update-banner-hint",
+    "\n.update-banner-alert",
+    kUpdateBannerErrorTitleSelector,
+    kUpdateBannerErrorLinkSelector,
+    "\n.modal-warning",
+    "\n.donate-way:hover .donate-blurb,\n.donate-way:hover .donate-way-meta dt",
+};
+
+static void expectFlexWrapRules(const std::string& css) {
+    for (const char* selector : kFlexWrapSelectors) {
+        const std::string rule = cssBlock(css, selector);
+        EXPECT(!rule.empty());
+        EXPECT(rule.find("flex-wrap: wrap;") != std::string::npos);
+    }
+}
+
 static void test_d080_and_d081_responsive_layout_and_touch_contracts() {
     const std::string tokens = readFileAll(webPath("dish-tokens.css"));
     const std::string html = readFileAll(webPath("index.html"));
@@ -470,13 +547,7 @@ static void test_d080_and_d081_responsive_layout_and_touch_contracts() {
 
     TEST("web tokens contract: D-080 flex-wrap, narrow-width chart/log, reduced-motion and "
          "overflow guards");
-    for (const char* selector :
-         {"\n.btn-row", "\n.row", "\n.app-shell-header-inner", "\n.device-item", "\n.ctrl-item",
-          "\n.ctrl-chips", "\n.stat", "\n.dash-notice", "\n.log-filters,\n.log-actions"}) {
-        const std::string rule = cssBlock(css, selector);
-        EXPECT(!rule.empty());
-        EXPECT(rule.find("flex-wrap: wrap;") != std::string::npos);
-    }
+    expectFlexWrapRules(css);
     EXPECT(cssBlock(css, "\n.device-name").find("overflow-wrap: anywhere;") != std::string::npos);
     EXPECT(cssBlock(css, "\n.device-meta").find("overflow-wrap: anywhere;") != std::string::npos);
     EXPECT(cssBlock(css, "\n.debug-stat-value").find("overflow-wrap: anywhere;") !=
@@ -544,47 +615,7 @@ static void test_translucent_tint_contrast_guardrails() {
 
     TEST("web tokens contract: words on translucent *-fill tints use var(--text) / "
          "var(--dish-on-surface) (color.md AA/AAA guardrail)");
-    constexpr const char* kUpdateBannerErrorTitle =
-        "\n.update-banner.update-banner-error .update-banner-title,\n"
-        ".update-banner.update-banner-success .update-banner-title";
-    constexpr const char* kUpdateBannerErrorLink =
-        "\n.update-banner.update-banner-error .btn-link,\n"
-        ".update-banner.update-banner-success .btn-link";
-    for (const char* selector : {
-             "\n.btn-danger",
-             "\n.dash-notice",
-             "\n.dash-notice-close",
-             "\n.backend-alert",
-             "\n.backend-alert .btn-link",
-             "\n.backend-label",
-             "\n.backend-err-text",
-             "\n.surface-card-warning .section-title,\n.surface-card-warning .hint",
-             "\n.driver-banner",
-             "\n.driver-banner .btn-link",
-             "\n.driver-banner-title",
-             "\n.driver-list li",
-             "\n.driver-list .driver-row-warn,\n.driver-list .driver-row-err",
-             "\n.driver-banner-detail",
-             "\n.ctrl-motion.motion-on",
-             "\n.ctrl-motion.motion-nosink",
-             "\n.ctrl-battery.battery-charging",
-             "\n.ctrl-battery.battery-low",
-             "\n.ctrl-battery.battery-crit",
-             "\n.ctrl-touchpad.touchpad-nosurface",
-             "\n.ctrl-test-chip.test-sent",
-             "\n.state-active,\n.state-live,\n.state-quiet",
-             "\n.state-notResponding,\n.state-updateDish,\n.state-disabled",
-             "\n.state-failed",
-             "\n.update-banner",
-             "\n.update-banner-detail",
-             "\n.update-banner-progress-text",
-             "\n.update-banner-hint",
-             "\n.update-banner-alert",
-             kUpdateBannerErrorTitle,
-             kUpdateBannerErrorLink,
-             "\n.modal-warning",
-             "\n.donate-way:hover .donate-blurb,\n.donate-way:hover .donate-way-meta dt",
-         }) {
+    for (const char* selector : kTranslucentTintSelectors) {
         expectBlockUsesTextColor(css, selector);
     }
 
@@ -690,6 +721,84 @@ static void test_all_six_locales_parity_and_support_copy() {
     }
 }
 
+struct TempDir {
+    std::filesystem::path dir;
+    TempDir() {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const std::filesystem::path p = std::filesystem::temp_directory_path() /
+                                        ("satellite-web-tokens-" + std::to_string(stamp));
+        std::error_code ec;
+        std::filesystem::create_directories(p, ec);
+        if (!ec) dir = p;
+    }
+    TempDir(const TempDir&) = delete;
+    TempDir& operator=(const TempDir&) = delete;
+    ~TempDir() {
+        if (!dir.empty()) satellite::test::removeTestDir(dir);
+    }
+};
+
+static std::string toCrlf(const std::string& lf) {
+    std::string out;
+    out.reserve(lf.size() + 4096);
+    for (const char ch : lf) {
+        if (ch == '\n') out.push_back('\r');
+        out.push_back(ch);
+    }
+    return out;
+}
+
+static void test_crlf_line_endings_normalized_for_multiline_selectors() {
+    TEST("web tokens contract: normalizeLineEndings turns CRLF and bare CR into LF");
+    EXPECT_EQ(normalizeLineEndings(""), std::string(""));
+    EXPECT_EQ(normalizeLineEndings("plain\nlines"), std::string("plain\nlines"));
+    EXPECT_EQ(normalizeLineEndings("a\r\nb\rc\nd\r\n"), std::string("a\nb\nc\nd\n"));
+
+    TEST("web tokens contract: cssBlock handles Windows CRLF checkouts across all multi-line "
+         "selectors");
+    const std::string crlfCss = toCrlf(readFileAll(webPath("style.css")));
+    EXPECT(crlfCss.find("\r\n") != std::string::npos);
+    expectFlexWrapRules(crlfCss);
+    for (const char* selector : kTranslucentTintSelectors) {
+        expectBlockUsesTextColor(crlfCss, selector);
+    }
+    const std::string crlfCoarse = cssBlock(crlfCss, "\n@media (pointer: coarse)");
+    EXPECT(!crlfCoarse.empty());
+    EXPECT(crlfCoarse.find('\r') == std::string::npos);
+    const std::string crlfTwoCol =
+        cssBlock(crlfCss, "@media (min-width: 840px), (min-width: 640px) and (max-height: 480px)");
+    EXPECT(!crlfTwoCol.empty());
+    EXPECT(crlfTwoCol.find('\r') == std::string::npos);
+
+    TEST("web tokens contract: readFileAll normalizes CRLF CSS files read from disk");
+    const TempDir temp;
+    EXPECT(!temp.dir.empty());
+    if (!temp.dir.empty()) {
+        const std::filesystem::path fixture = temp.dir / "crlf-style.css";
+        {
+            std::ofstream out(fixture, std::ios::binary);
+            EXPECT(out.is_open());
+            out << "/* CRLF fixture */\r\n"
+                << ".log-filters,\r\n"
+                << ".log-actions {\r\n"
+                << "  flex-wrap: wrap;\r\n"
+                << "}\r\n"
+                << ".surface-card-warning .section-title,\r\n"
+                << ".surface-card-warning .hint {\r\n"
+                << "  color: var(--text);\r\n"
+                << "}\r\n";
+        }
+        const std::string loaded = readFileAll(fixture.string());
+        EXPECT(!loaded.empty());
+        EXPECT(loaded.find('\r') == std::string::npos);
+        const std::string wrapBlock = cssBlock(loaded, "\n.log-filters,\n.log-actions");
+        EXPECT(!wrapBlock.empty());
+        EXPECT(wrapBlock.find("flex-wrap: wrap;") != std::string::npos);
+        expectBlockUsesTextColor(loaded, "\n.surface-card-warning .section-title,\n"
+                                         ".surface-card-warning .hint");
+    }
+}
+
 int main() {
     return satellite::test::runMain("test_web_tokens_contract", [] {
         std::cout << "Running web tokens contract tests...\n\n";
@@ -702,5 +811,6 @@ int main() {
         test_d080_and_d081_responsive_layout_and_touch_contracts();
         test_translucent_tint_contrast_guardrails();
         test_all_six_locales_parity_and_support_copy();
+        test_crlf_line_endings_normalized_for_multiline_selectors();
     });
 }
