@@ -46,7 +46,7 @@ static void addCubicArc(CGContextRef ctx, CGFloat cx, CGFloat cy, CGFloat radius
     const double a1 = static_cast<double>(a1Deg) * kDegToRad;
     const double a2 = static_cast<double>(a2Deg) * kDegToRad;
     const double k = (4.0 / 3.0) * std::tan((a2 - a1) / 4.0);
-    const double r = static_cast<double>(radius);
+    const auto r = static_cast<double>(radius);
     const double x0 = static_cast<double>(cx) + r * std::cos(a1);
     const double y0 = static_cast<double>(cy) + r * std::sin(a1);
     const double x3 = static_cast<double>(cx) + r * std::cos(a2);
@@ -209,7 +209,7 @@ static void promptForPairing(const std::string& deviceId) {
 }
 
 - (void)reviewPairing:(id)sender {
-    NSMenuItem* item = static_cast<NSMenuItem*>(sender);
+    auto* item = static_cast<NSMenuItem*>(sender);
     NSString* devId = item.representedObject;
     if (devId == nil) return;
     promptForPairing(std::string(devId.UTF8String));

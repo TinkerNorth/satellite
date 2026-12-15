@@ -226,7 +226,7 @@ bool addTrayIcon(UpdateService& updates, SessionService& sessions) {
     applyIcon(g_indicator);
 
     GtkWidget* menu = gtk_menu_new();
-    GtkMenuShell* shell = gobjectCast<GtkMenuShell>(menu, GTK_TYPE_MENU_SHELL);
+    auto* shell = gobjectCast<GtkMenuShell>(menu, GTK_TYPE_MENU_SHELL);
 
     GtkWidget* openItem = gtk_menu_item_new_with_label("Open Web UI");
     g_signal_connect(openItem, "activate", G_CALLBACK(onOpenUI), nullptr);

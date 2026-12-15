@@ -544,6 +544,12 @@ static void test_translucent_tint_contrast_guardrails() {
 
     TEST("web tokens contract: words on translucent *-fill tints use var(--text) / "
          "var(--dish-on-surface) (color.md AA/AAA guardrail)");
+    constexpr const char* kUpdateBannerErrorTitle =
+        "\n.update-banner.update-banner-error .update-banner-title,\n"
+        ".update-banner.update-banner-success .update-banner-title";
+    constexpr const char* kUpdateBannerErrorLink =
+        "\n.update-banner.update-banner-error .btn-link,\n"
+        ".update-banner.update-banner-success .btn-link";
     for (const char* selector : {
              "\n.btn-danger",
              "\n.dash-notice",
@@ -574,10 +580,8 @@ static void test_translucent_tint_contrast_guardrails() {
              "\n.update-banner-progress-text",
              "\n.update-banner-hint",
              "\n.update-banner-alert",
-             "\n.update-banner.update-banner-error .update-banner-title,\n"
-             ".update-banner.update-banner-success .update-banner-title",
-             "\n.update-banner.update-banner-error .btn-link,\n"
-             ".update-banner.update-banner-success .btn-link",
+             kUpdateBannerErrorTitle,
+             kUpdateBannerErrorLink,
              "\n.modal-warning",
              "\n.donate-way:hover .donate-blurb,\n.donate-way:hover .donate-way-meta dt",
          }) {
@@ -634,8 +638,7 @@ static void test_all_six_locales_parity_and_support_copy() {
         "donaciones",
         "donaci\xC3\xB3n",
         "donar",
-        "doa\xC3\xA7\xC3\xB5"
-        "es",
+        "doa\xC3\xA7\xC3\xB5\x65s",
         "doa\xC3\xA7\xC3\xA3o",
         "doar",
         "doniranja",
