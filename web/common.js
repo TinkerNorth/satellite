@@ -8,12 +8,22 @@ function getDishTheme() {
   return 'system';
 }
 
+function syncThemeColorMeta() {
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (!meta) return;
+  const bg = getComputedStyle(document.documentElement)
+    .getPropertyValue('--dish-background')
+    .trim();
+  if (bg) meta.setAttribute('content', bg);
+}
+
 function applyDishTheme(mode) {
   if (mode === 'light' || mode === 'dark') {
     document.documentElement.setAttribute('data-theme', mode);
   } else {
     document.documentElement.removeAttribute('data-theme');
   }
+  syncThemeColorMeta();
 }
 
 function setDishTheme(mode) {
@@ -26,6 +36,42 @@ function setDishTheme(mode) {
 }
 
 applyDishTheme(getDishTheme());
+
+const systemColorSchemeQuery = window.matchMedia
+  ? window.matchMedia('(prefers-color-scheme: light)')
+  : null;
+if (systemColorSchemeQuery) {
+  const onSystemSchemeChange = () => {
+    if (getDishTheme() === 'system') syncThemeColorMeta();
+  };
+  if (typeof systemColorSchemeQuery.addEventListener === 'function') {
+    systemColorSchemeQuery.addEventListener('change', onSystemSchemeChange);
+  } else if (typeof systemColorSchemeQuery.addListener === 'function') {
+    systemColorSchemeQuery.addListener(onSystemSchemeChange);
+  }
+}
+
+function preferredScrollBehavior() {
+  return (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+    ? 'auto'
+    : 'smooth';
+}
+
+async function copyTextWithFeedback(text, successMsg) {
+  if (!text) return false;
+  try {
+    await navigator.clipboard.writeText(text);
+    if (typeof showToast === 'function') {
+      showToast(successMsg || t('common.copied'), 'ok');
+    }
+    return true;
+  } catch (e) {
+    if (typeof showToast === 'function') {
+      showToast(t('common.copy-failed'), 'error');
+    }
+    return false;
+  }
+}
 
 function showLoading() {
   const el = document.getElementById('loading-overlay');
@@ -43,7 +89,8 @@ async function apiRequest(url, opts = {}) {
     const data = await r.json();
     return { ok: r.ok, status: r.status, data };
   } catch (e) {
-    return { ok: false, status: 0, data: { error: 'Network error' } };
+    const msg = (typeof t === 'function') ? t('common.err.network') : 'Network error';
+    return { ok: false, status: 0, data: { error: msg } };
   }
 }
 
@@ -140,6 +187,14 @@ function handleModalKeydown(e) {
   }
 }
 
+function setBackgroundInert(on) {
+  const header = document.getElementById('app-shell-header');
+  const main = document.getElementById('app-shell-main');
+  if (header) header.inert = !!on;
+  if (main) main.inert = !!on;
+  if (document.body) document.body.classList.toggle('modal-open', !!on);
+}
+
 function openModal(id, opts = {}) {
   const modal = document.getElementById(id);
   if (!modal) return;
@@ -148,6 +203,7 @@ function openModal(id, opts = {}) {
   }
   const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   modal.style.display = 'flex';
+  setBackgroundInert(true);
   const onBackdropClick = (e) => {
     if (e.target === modal) closeModal(id);
   };
@@ -175,6 +231,7 @@ function closeModal(id, skipCallback) {
   const { opener, onClose, onBackdropClick } = activeModalState;
   if (modal && onBackdropClick) modal.removeEventListener('click', onBackdropClick);
   activeModalState = null;
+  setBackgroundInert(false);
   if (!skipCallback && onClose) onClose();
   if (opener && document.contains(opener) && typeof opener.focus === 'function') {
     opener.focus();
@@ -376,7 +433,7 @@ function navigate(path, onProceed) {
     if (path === '/dashboard') {
       const sec = document.getElementById('pair-request-section');
       if (sec && sec.style.display !== 'none') {
-        sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        sec.scrollIntoView({ behavior: preferredScrollBehavior(), block: 'start' });
       }
     }
     if (typeof onProceed === 'function') onProceed();
@@ -439,6 +496,18 @@ function wireShellNav() {
       navigate(dest, () => target.focus());
     });
   }
+
+  document.addEventListener('click', (e) => {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+      return;
+    }
+    const link = e.target.closest('a[data-nav]');
+    if (!link) return;
+    const dest = link.getAttribute('data-nav');
+    if (!dest) return;
+    e.preventDefault();
+    navigate(dest);
+  });
 
   const stayBtn = document.getElementById('leave-modal-stay');
   const discardBtn = document.getElementById('leave-modal-discard');
@@ -548,6 +617,7 @@ function handlePopstate() {
 // Defer route() until the i18n catalog is loaded so init functions see
 // translated strings on first paint, not raw keys.
 function bootRoute() {
+  syncThemeColorMeta();
   wireShellNav();
   if (window.i18n && typeof window.i18n.ready === 'function') {
     window.i18n.ready().then(() => {

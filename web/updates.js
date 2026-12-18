@@ -1039,6 +1039,8 @@ function updatesResultFrom(marker, s) {
 }
 
 function updatesWireStatic() {
+  const checkBtn = document.getElementById(UPDATE_ORIGIN_CHECK);
+  if (checkBtn) checkBtn.addEventListener('click', updatesCheck);
   const confirm = document.getElementById('restart-modal-confirm');
   const cancel = document.getElementById('restart-modal-cancel');
   if (confirm) confirm.addEventListener('click', updatesConfirmRestart);

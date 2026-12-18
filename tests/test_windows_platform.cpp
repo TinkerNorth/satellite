@@ -10,6 +10,7 @@
 #include "../src/net/pairing_keys.h"
 #include "../src/platform/windows/autostart_rule.h"
 #include "../src/platform/windows/tray_menu.h"
+#include "../src/platform/windows/pair_uri.h"
 #include "../src/platform/windows/installer_launch_error.h"
 #include "../src/platform/windows/update_toast.h"
 #include "../src/platform/windows/pointer_inject.h"
@@ -874,6 +875,52 @@ static void testFileLoggerFlush() {
     lifecycle::stopFileLogger();
 }
 
+static void testPairProtocolUri() {
+    using satellite::win::PairUriAction;
+    using satellite::win::parsePairProtocolUri;
+
+    TEST("pair_uri: bare open and open/<id> both route to Open");
+    const auto bareOpen = parsePairProtocolUri("satellite-pair:open");
+    EXPECT(bareOpen.action == PairUriAction::Open);
+    EXPECT(bareOpen.deviceId.empty());
+
+    const auto openWithId = parsePairProtocolUri("satellite-pair:open/0123456789abcdef");
+    EXPECT(openWithId.action == PairUriAction::Open);
+    EXPECT_EQ(openWithId.deviceId, std::string("0123456789abcdef"));
+
+    const auto openSlashes = parsePairProtocolUri("satellite-pair://open/abc123/ \"");
+    EXPECT(openSlashes.action == PairUriAction::Open);
+    EXPECT_EQ(openSlashes.deviceId, std::string("abc123"));
+
+    TEST("pair_uri: settings opens Settings");
+    const auto settings = parsePairProtocolUri("satellite-pair:settings/");
+    EXPECT(settings.action == PairUriAction::OpenSettings);
+    EXPECT(settings.deviceId.empty());
+
+    TEST("pair_uri: accept, decline, and legacy reject parse deviceId cleanly");
+    const auto accept = parsePairProtocolUri("satellite-pair:accept/deadbeef00\r\n");
+    EXPECT(accept.action == PairUriAction::Accept);
+    EXPECT_EQ(accept.deviceId, std::string("deadbeef00"));
+
+    const auto decline = parsePairProtocolUri("satellite-pair:decline/feedface/");
+    EXPECT(decline.action == PairUriAction::Decline);
+    EXPECT_EQ(decline.deviceId, std::string("feedface"));
+
+    const auto reject = parsePairProtocolUri("satellite-pair:reject/cafebabe");
+    EXPECT(reject.action == PairUriAction::Decline);
+    EXPECT_EQ(reject.deviceId, std::string("cafebabe"));
+
+    TEST("pair_uri: malformed schemes, unknown verbs, and missing ids are rejected");
+    EXPECT(parsePairProtocolUri("").action == PairUriAction::Invalid);
+    EXPECT(parsePairProtocolUri("https://example.com").action == PairUriAction::Invalid);
+    EXPECT(parsePairProtocolUri("satellite-pair:").action == PairUriAction::Invalid);
+    EXPECT(parsePairProtocolUri("satellite-pair:accept").action == PairUriAction::Invalid);
+    EXPECT(parsePairProtocolUri("satellite-pair:accept/").action == PairUriAction::Invalid);
+    EXPECT(parsePairProtocolUri("satellite-pair:decline/").action == PairUriAction::Invalid);
+    EXPECT(parsePairProtocolUri("satellite-pair:unknown/deadbeef").action ==
+           PairUriAction::Invalid);
+}
+
 int main() {
     return satellite::test::runMain("test_windows_platform", []() -> int {
         std::cout << "Running Windows platform tests...\n\n";
@@ -900,6 +947,7 @@ int main() {
         testResolvePairingSharedKey();
         testRunEntryRule();
         testUpdateMenuItem();
+        testPairProtocolUri();
         testInstallerLaunchError();
         testUpdateToast();
         testUpdateToastWithTheRealService();

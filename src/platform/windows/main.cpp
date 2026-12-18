@@ -207,11 +207,7 @@ void onUpdateStatus(UpdateToastGate& gate, const UpdateStatusSnapshot& snap) {
         std::lock_guard<std::mutex> lk(gate.mtx);
         due = satellite::tray::updateToastDue(gate.state, snap);
     }
-    if (due) {
-        shell_integration::showToast(std::string("Satellite update ready"),
-                                     std::string("Version ") + snap.info.version +
-                                         " is available. Click to install.");
-    }
+    if (due) { notifyUpdateAvailableWindows(snap.info.version); }
     updateTrayTooltip();
 }
 

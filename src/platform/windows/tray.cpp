@@ -6,6 +6,7 @@
 #include "resource.h"
 #include "shell_integration.h"
 #include "core/session_service.h"
+#include "core/tray_status.h"
 #include "core/update_service.h"
 #include "tray_menu.h"
 #include "net/mdns_responder.h"
@@ -26,23 +27,62 @@
 // A second launch's tap (lifecycle::WM_SECOND_INSTANCE) is answered at once, so
 // it knows this Satellite took its click, and the web UI opens after, off it.
 static const UINT WM_OPEN_DASHBOARD = WM_USER + 102;
+static const UINT WM_UPDATE_NOTIFY = WM_USER + 103;
+static const UINT WM_PAIR_REVIEW = WM_USER + 104;
+static const UINT WM_OPEN_SETTINGS = WM_USER + 105;
 
 // index to deviceId for tray-menu pairing items. GUI-thread only; no lock.
 static std::vector<std::string> g_menuPairIds;
+// deviceIds (empty = open dashboard) queued from WM_COPYDATA body-clicks. GUI-thread only.
+static std::vector<std::string> g_reviewPairQueue;
 
-// Requests arrive on the HTTP thread but the WinRT toast (+ COM) must run on the
-// COM-initialised GUI thread, so queue the deviceId and post WM_PAIR_NOTIFY.
+// Requests arrive on the HTTP/update threads but WinRT toasts (+ COM) must run
+// on the COM-initialised GUI thread, so queue and post a wake message.
 static const UINT WM_PAIR_NOTIFY = WM_USER + 101;
 static std::mutex g_incomingMtx;
 // A vector, whose empty construction cannot throw before main (a deque's can).
 static std::vector<std::string> g_incoming;
 
+static std::mutex g_updateNotifyMtx;
+static std::vector<std::string> g_pendingUpdateVersions;
+
 static std::wstring toWide(const std::string& s) {
     if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(n, L'\0');
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w(static_cast<size_t>(n), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
     return w;
+}
+
+// The TrayServices createTrayWindow passed as the creation parameter, kept
+// with the window at WM_NCCREATE; it outlives the message loop.
+static void keepTrayServices(HWND hwnd, LPARAM lp) {
+    const auto* const create = reinterpret_cast<const CREATESTRUCTW*>(lp);
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+}
+
+static TrayServices& trayServices(HWND hwnd) {
+    return *reinterpret_cast<TrayServices*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+}
+
+static UpdateService& trayUpdates(HWND hwnd) { return trayServices(hwnd).updates; }
+
+static satellite::tray::TrayStatusInput currentTrayStatus(const TrayServices& services) {
+    satellite::tray::TrayStatusInput in;
+    in.listening = g_listening.load(std::memory_order_relaxed);
+    in.activeControllers = services.sessions.totalActiveControllers();
+    in.maxControllers = MAX_BACKEND_CONTROLLERS;
+    if (g_configStore) {
+        const std::shared_ptr<const Config> cfg = g_configStore->current();
+        in.udpPort = cfg->udpPort;
+        in.clientPort = DEFAULT_CLIENT_PORT;
+        in.webPort = cfg->webPort;
+    }
+    in.pendingPairRequests = pendingPairRequests().size();
+    const UpdateStatusSnapshot upd = services.updates.snapshot();
+    in.updateReady = (upd.state == UpdateState::Downloaded && upd.info.available);
+    return in;
 }
 
 void addTrayIcon(HWND hwnd) {
@@ -52,6 +92,7 @@ void addTrayIcon(HWND hwnd) {
             ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, nullptr);
         }
     }
+    trayicon::setStatusProvider([hwnd]() { return currentTrayStatus(trayServices(hwnd)); });
     trayicon::add(hwnd);
 }
 
@@ -68,25 +109,12 @@ static void appendPairRequestItems(HMENU menu) {
         const auto& r = pairReqs[i];
         const std::wstring label = L"Pairing: " +
                                    toWide(r.deviceName.empty() ? r.clientIP : r.deviceName) +
-                                   L" (" + toWide(r.clientIP) + L")…";
+                                   L" (" + toWide(r.clientIP) + L")\u2026";
         AppendMenuW(menu, MF_STRING, IDM_PAIR_REVIEW_BASE + static_cast<UINT>(i), label.c_str());
         g_menuPairIds.push_back(r.deviceId);
     }
     if (!g_menuPairIds.empty()) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 }
-
-// The TrayServices createTrayWindow passed as the creation parameter, kept
-// with the window at WM_NCCREATE; it outlives the message loop.
-static void keepTrayServices(HWND hwnd, LPARAM lp) {
-    const auto* const create = reinterpret_cast<const CREATESTRUCTW*>(lp);
-    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
-}
-
-static TrayServices& trayServices(HWND hwnd) {
-    return *reinterpret_cast<TrayServices*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-}
-
-static UpdateService& trayUpdates(HWND hwnd) { return trayServices(hwnd).updates; }
 
 // Rebuilt each open so the label reflects the current update state.
 static void appendUpdateItem(HWND hwnd, HMENU menu) {
@@ -97,19 +125,27 @@ static void appendUpdateItem(HWND hwnd, HMENU menu) {
 }
 
 void showTrayMenu(HWND hwnd) {
-    POINT pt;
+    POINT pt{};
     GetCursorPos(&pt);
     HMENU menu = CreatePopupMenu();
+
+    const satellite::tray::TrayStatusInput status = currentTrayStatus(trayServices(hwnd));
+    const std::wstring statusLabel = toWide(satellite::tray::formatTrayStatusLine(status));
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, statusLabel.c_str());
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
     appendPairRequestItems(menu);
-    AppendMenuW(menu, MF_STRING, IDM_OPEN_UI, L"Open Web UI");
-    const UINT mouseFlags =
-        MF_STRING | (g_configStore->allowMouseControl() ? MF_CHECKED : MF_UNCHECKED);
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_UI, L"Open Dashboard");
+    const std::shared_ptr<const Config> cfg = g_configStore->current();
+    const UINT mouseFlags = MF_STRING | (cfg->allowMouseControl ? MF_CHECKED : MF_UNCHECKED);
     AppendMenuW(menu, mouseFlags, IDM_ALLOW_MOUSE_CONTROL, L"Allow mouse control");
+    const UINT autoStartFlags = MF_STRING | (cfg->autoStart ? MF_CHECKED : MF_UNCHECKED);
+    AppendMenuW(menu, autoStartFlags, IDM_AUTO_START, L"Start with Windows");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     appendUpdateItem(hwnd, menu);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_REPORT_PROBLEM, L"Diagnostics");
     AppendMenuW(menu, MF_STRING, IDM_OPEN_LOGS, L"Open Logs Folder");
-    AppendMenuW(menu, MF_STRING, IDM_REPORT_PROBLEM, L"Report a Problem...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_DONATE, L"Support Dish");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -127,7 +163,7 @@ static void openUrl(const wchar_t* url) {
 
 static std::wstring webUiUrl(const wchar_t* path = L"") {
     const int webPort = g_configStore->current()->webPort;
-    wchar_t buf[128];
+    wchar_t buf[128]{};
     StringCchPrintfW(buf, ARRAYSIZE(buf), L"http://localhost:%d%s", webPort, path);
     return {buf};
 }
@@ -143,7 +179,10 @@ static void showPairingDialogWindows(HWND hwnd, const std::string& deviceId) {
     int secs = 0;
     // Re-snapshot at click time: the request may have expired or been handled
     // from the dashboard since the toast.
-    if (!pairRequestSnapshot(deviceId, name, ip, pin, secs)) return;
+    if (!pairRequestSnapshot(deviceId, name, ip, pin, secs)) {
+        updateTrayTooltip();
+        return;
+    }
 
     const std::wstring wInstr =
         toWide((name.empty() ? std::string("A device") : name) + " wants to pair");
@@ -177,6 +216,7 @@ static void showPairingDialogWindows(HWND hwnd, const std::string& deviceId) {
     } else if (pressed == kDecline) {
         declinePairing(deviceId);
     }
+    updateTrayTooltip();
     // Esc/cancel: leave it pending; the dashboard or the TTL handles it.
 }
 
@@ -191,18 +231,17 @@ void notifyPairRequestWindows(const std::string& deviceId) {
     if (g_hwnd != nullptr) PostMessageW(g_hwnd, WM_PAIR_NOTIFY, 0, 0);
 }
 
-static void openDashboard() { openUrl(webUiUrl().c_str()); }
-static void openSettings() { openUrl(webUiUrl(L"/settings").c_str()); }
+void notifyUpdateAvailableWindows(const std::string& version) {
+    {
+        std::lock_guard<std::mutex> lk(g_updateNotifyMtx);
+        g_pendingUpdateVersions.push_back(version);
+    }
+    if (g_hwnd != nullptr) PostMessageW(g_hwnd, WM_UPDATE_NOTIFY, 0, 0);
+}
 
-// A GitHub issue with a URL-encoded body pre-filling the log/dump paths.
-static constexpr const wchar_t* REPORT_PROBLEM_URL =
-    L"https://github.com/TinkerNorth/satellite/issues/new"
-    L"?labels=bug"
-    L"&title=&body="
-    L"Describe%20the%20problem%3A%0A%0A%0A---%0A"
-    L"Logs%3A%20%25LOCALAPPDATA%25%5CTinkerNorth%5CSatellite%5Clogs%0A"
-    L"Crash%20dumps%3A%20%25LOCALAPPDATA%25%5CTinkerNorth%5CSatellite%5Cdumps%0A"
-    L"Please%20zip%20any%20relevant%20.log%20or%20.dmp%20files%20and%20attach.";
+static void openDashboard() { openUrl(webUiUrl(L"/dashboard").c_str()); }
+static void openSettings() { openUrl(webUiUrl(L"/settings").c_str()); }
+static void openDiagnostics() { openUrl(webUiUrl(L"/diagnostics").c_str()); }
 
 static void openLogsFolder() {
     const std::string dir = lifecycle::logDir();
@@ -242,12 +281,36 @@ static void onTrayIconEvent(HWND hwnd, UINT event) {
     }
 }
 
-// A protocol-activated toast button launched a second process that forwarded
-// the satellite-pair: URI here.
-static void onCopyData(const COPYDATASTRUCT* cds) {
+// A protocol-activated toast button or body click launched a second process
+// that forwarded the satellite-pair: URI here.
+static void onCopyData(HWND hwnd, const COPYDATASTRUCT* cds) {
     if (cds == nullptr || cds->dwData != PAIR_URI_COPYDATA || cds->lpData == nullptr) return;
     const size_t n = cds->cbData > 0 ? cds->cbData - 1 : 0;
-    handlePairProtocolUri(std::string(static_cast<const char*>(cds->lpData), n));
+    const std::string uri(static_cast<const char*>(cds->lpData), n);
+    handlePairProtocolUri(uri, PairUriCallbacks{
+                                   [hwnd](const std::string& deviceId) {
+                                       g_reviewPairQueue.push_back(deviceId);
+                                       PostMessageW(hwnd, WM_PAIR_REVIEW, 0, 0);
+                                   },
+                                   [hwnd]() { PostMessageW(hwnd, WM_OPEN_SETTINGS, 0, 0); },
+                               });
+    updateTrayTooltip();
+}
+
+static void onPairReview(HWND hwnd) {
+    std::vector<std::string> todo;
+    todo.swap(g_reviewPairQueue);
+    for (const std::string& id : todo) {
+        if (!id.empty()) {
+            std::string name, ip, pin;
+            int secs = 0;
+            if (pairRequestSnapshot(id, name, ip, pin, secs)) {
+                showPairingDialogWindows(hwnd, id);
+                continue;
+            }
+        }
+        openDashboard();
+    }
 }
 
 // One pairing request, announced: the actionable toast when the OS offers it,
@@ -278,6 +341,21 @@ static void onPairNotify() {
         todo.swap(g_incoming);
     }
     for (const auto& id : todo) announcePairRequest(id);
+    updateTrayTooltip();
+}
+
+static void onUpdateNotify() {
+    std::vector<std::string> versions;
+    {
+        std::lock_guard<std::mutex> lk(g_updateNotifyMtx);
+        versions.swap(g_pendingUpdateVersions);
+    }
+    for (const std::string& ver : versions) {
+        if (!showActionableUpdateToast(ver)) {
+            shell_integration::showToast("Satellite update ready",
+                                         "Version " + ver + " is available. Click to install.");
+        }
+    }
 }
 
 static void onInstallUpdate(UpdateService& updates) {
@@ -313,6 +391,16 @@ static void onMenuCommand(HWND hwnd, UINT cmd) {
                    (next->allowMouseControl ? "on" : "off"));
         break;
     }
+    case IDM_AUTO_START: {
+        const std::shared_ptr<const Config> next = g_configStore->update([](Config& cfg) {
+            cfg.autoStart = !cfg.autoStart;
+            return true;
+        });
+        setAutoStart(next->autoStart);
+        logMsg(LogLevel::INFO, "tray",
+               std::string("Start with Windows set to ") + (next->autoStart ? "on" : "off"));
+        break;
+    }
     case IDM_DONATE:
         openUrl(webUiUrl(L"/support").c_str());
         break;
@@ -320,7 +408,7 @@ static void onMenuCommand(HWND hwnd, UINT cmd) {
         openLogsFolder();
         break;
     case IDM_REPORT_PROBLEM:
-        openUrl(REPORT_PROBLEM_URL);
+        openDiagnostics();
         break;
     case IDM_CHECK_UPDATES:
         trayUpdates(hwnd).requestCheck(/*userInitiated=*/true);
@@ -372,14 +460,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_OPEN_DASHBOARD:
         openDashboard();
         return 0;
+    case WM_OPEN_SETTINGS:
+        openSettings();
+        return 0;
     case WM_POWERBROADCAST:
         if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) requestMdnsRejoin();
         return TRUE;
     case WM_COPYDATA:
-        onCopyData(reinterpret_cast<const COPYDATASTRUCT*>(lp));
+        onCopyData(hwnd, reinterpret_cast<const COPYDATASTRUCT*>(lp));
         return TRUE;
     case WM_PAIR_NOTIFY:
         onPairNotify();
+        return 0;
+    case WM_PAIR_REVIEW:
+        onPairReview(hwnd);
+        return 0;
+    case WM_UPDATE_NOTIFY:
+        onUpdateNotify();
         return 0;
     case WM_COMMAND:
         onMenuCommand(hwnd, LOWORD(wp));

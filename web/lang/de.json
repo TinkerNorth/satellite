@@ -630,5 +630,18 @@
   "diagnostics.logs.copy-failed": "Protokolle konnten nicht kopiert werden",
   "diagnostics.netinfo.title": "Netzwerk & Ports",
   "loader.loading": "Wird geladen",
-  "loader.working": "Wird ausgeführt"
+  "loader.working": "Wird ausgeführt",
+  "shell.skip-to-content": "Zum Hauptinhalt springen",
+  "common.err.network": "Netzwerkfehler",
+  "common.copy": "Kopieren",
+  "common.copied": "Kopiert",
+  "common.copy-failed": "Konnte nicht in die Zwischenablage kopiert werden",
+  "pin.copy.label": "Aktuelle PIN kopieren",
+  "pin.copied": "PIN kopiert",
+  "dashboard.host.lan-address": "LAN-Adresse",
+  "dashboard.host.copy-lan.label": "LAN-Adresse kopieren",
+  "dashboard.host.lan-copied": "LAN-Adresse kopiert",
+  "backend.guide.copy-cmd.label": "Befehl kopieren",
+  "backend.guide.cmd-copied": "Befehl kopiert",
+  "pairreq.live.arrived": "Kopplungsanfrage von %1$s. PIN %2$s."
 }

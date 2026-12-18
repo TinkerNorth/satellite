@@ -2,10 +2,10 @@
 Type=Application
 Name=Satellite
 GenericName=Controller Forwarder
-Comment=Low-latency Xbox controller forwarding over the network
+Comment=Low-latency Xbox, DualShock 4, DualSense, Switch Pro, and mouse forwarding over the network
 Exec=satellite
 Icon=satellite
 Terminal=false
 Categories=Game;Network;Utility;
-Keywords=controller;gamepad;xbox;remote;streaming;
+Keywords=controller;gamepad;xbox;playstation;dualsense;switch;mouse;remote;streaming;
 StartupNotify=false

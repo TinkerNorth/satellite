@@ -216,6 +216,7 @@ set(SATELLITE_MAC_SOURCES
     src/platform/macos/main.mm
     src/platform/macos/globals.cpp
     src/platform/macos/config.cpp
+    src/platform/macos/login_item.mm
     src/platform/posix/config_posix.cpp
     src/platform/posix/file_log.cpp
     src/core/config_io.cpp
@@ -493,6 +494,7 @@ elseif(APPLE)
     # on a freed object, 31 s after launch, at the first update check.
     set_source_files_properties(
         src/platform/macos/main.mm
+        src/platform/macos/login_item.mm
         src/platform/macos/tray.mm
         src/platform/macos/updater_adapter.mm
         PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
@@ -563,6 +565,10 @@ elseif(APPLE)
     target_link_libraries(satellite PRIVATE
         "-framework AppKit"
         "-framework Foundation"
+        # Login item registration (src/platform/macos/login_item.mm):
+        # SMAppService.mainApp for signed .app bundles on macOS 13+.
+        "-framework ServiceManagement"
+        "-framework Security"
         # Pairing-request banners (src/platform/macos/tray.mm): the
         # UNUserNotificationCenter API, which needs the bundle identifier the
         # MACOSX_BUNDLE properties below give the .app.
@@ -578,10 +584,12 @@ elseif(APPLE)
     # matching the Windows build's output convention.
     set_target_properties(satellite PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/Info.plist.in"
         MACOSX_BUNDLE_BUNDLE_NAME "Satellite"
         MACOSX_BUNDLE_GUI_IDENTIFIER "com.tinkernorth.satellite"
         MACOSX_BUNDLE_BUNDLE_VERSION "${SATELLITE_VERSION}"
         MACOSX_BUNDLE_SHORT_VERSION_STRING "${SATELLITE_VERSION}"
+        MACOSX_BUNDLE_COPYRIGHT "Copyright (c) 2026 TinkerNorth"
     )
 
     # Copy the web UI into the .app so the server can serve it from
@@ -1168,6 +1176,7 @@ function(satellite_link_sodium name)
 endfunction()
 
 satellite_add_pure_test(test_pointer_frame tests/test_pointer_frame.cpp)
+satellite_add_pure_test(test_tray_status tests/test_tray_status.cpp)
 satellite_add_pure_test(test_ipv4_util tests/test_ipv4_util.cpp)
 satellite_add_pure_test(test_semver tests/test_semver.cpp)
 satellite_add_pure_test(test_mdns_rejoin tests/test_mdns_rejoin.cpp)
@@ -1825,6 +1834,7 @@ if(APPLE)
     target_compile_definitions(test_macos_platform PRIVATE
         CPPHTTPLIB_NO_EXCEPTIONS
         SATELLITE_BUILD_TESTS
+        MACOS_INFO_PLIST_IN="${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/Info.plist.in"
     )
     satellite_test_warnings(test_macos_platform)
     satellite_link_sodium(test_macos_platform)

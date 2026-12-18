@@ -61,6 +61,8 @@ function settingsUndo() {
 function settingsSetPortError(msg) {
   const el = document.getElementById('settings-udpPort-error');
   if (el) el.textContent = msg || '';
+  const udpEl = document.getElementById('settings-udpPort');
+  if (udpEl) udpEl.setAttribute('aria-invalid', msg ? 'true' : 'false');
 }
 
 function settingsSetSaveStatus(msg, ok) {
@@ -180,6 +182,18 @@ function wireSettingsListenersOnce() {
 
   const udp = document.getElementById('settings-udpPort');
   if (udp) udp.addEventListener('input', settingsCheckDirty);
+
+  const saveBtn = document.getElementById('settings-btnSave');
+  if (saveBtn) saveBtn.addEventListener('click', settingsSave);
+
+  const undoBtn = document.getElementById('settings-btnUndo');
+  if (undoBtn) undoBtn.addEventListener('click', settingsUndo);
+
+  const cdbToggle = document.getElementById('settings-controllerDbUpdates');
+  if (cdbToggle) cdbToggle.addEventListener('change', controllerDbToggle);
+
+  const cdbCheck = document.getElementById('settings-btnCdbCheck');
+  if (cdbCheck) cdbCheck.addEventListener('click', controllerDbCheck);
 
   const auto = document.getElementById('settings-autoStart');
   if (auto) {
@@ -344,7 +358,7 @@ function settingsRenderNetWarning(d) {
       '<span id="settings-allow-public-status"></span>';
     el.classList.add('show');
     const btn = document.getElementById('settings-allow-public');
-    if (btn) btn.onclick = settingsAllowPublic;
+    if (btn) btn.addEventListener('click', settingsAllowPublic);
     return;
   }
   const fwState = d.firewall && d.firewall.supported ? d.firewall.state : '';
