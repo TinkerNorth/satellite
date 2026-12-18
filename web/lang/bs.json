@@ -630,5 +630,18 @@
   "diagnostics.logs.copy-failed": "Kopiranje dnevnika nije uspjelo",
   "diagnostics.netinfo.title": "Mreža i portovi",
   "loader.loading": "Učitavanje",
-  "loader.working": "Obrada"
+  "loader.working": "Obrada",
+  "shell.skip-to-content": "Preskoči na glavni sadržaj",
+  "common.err.network": "Mrežna greška",
+  "common.copy": "Kopiraj",
+  "common.copied": "Kopirano",
+  "common.copy-failed": "Kopiranje u međuspremnik nije uspjelo",
+  "pin.copy.label": "Kopiraj trenutni PIN",
+  "pin.copied": "PIN je kopiran",
+  "dashboard.host.lan-address": "LAN adresa",
+  "dashboard.host.copy-lan.label": "Kopiraj LAN adresu",
+  "dashboard.host.lan-copied": "LAN adresa je kopirana",
+  "backend.guide.copy-cmd.label": "Kopiraj naredbu",
+  "backend.guide.cmd-copied": "Naredba je kopirana",
+  "pairreq.live.arrived": "Zahtjev za uparivanje od uređaja %1$s. PIN %2$s."
 }

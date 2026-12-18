@@ -66,6 +66,10 @@ using Response = httplib::Response;
 
 static constexpr const char* CACHE_CONTROL = "Cache-Control";
 static constexpr const char* NO_CACHE = "no-cache";
+static constexpr const char* ADMIN_CSP =
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; font-src 'self'; connect-src 'self'; "
+    "object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
 
 static std::string buildPinJson(PinRotation& pins) {
     const PinSnapshot s = pins.snapshot();
@@ -672,6 +676,12 @@ void registerAdminRoutes(httplib::Server& server, const RouteServices& services,
         [](bool on) { setAutoStart(on); }, [](bool on) { crash::setEnabled(on); }});
     const auto streams =
         std::make_shared<EventBroadcaster>([services] { return sseTick(services); });
+    server.set_default_headers(httplib::Headers{
+        {"X-Frame-Options", "DENY"},
+        {"X-Content-Type-Options", "nosniff"},
+        {"Referrer-Policy", "no-referrer"},
+        {"Content-Security-Policy", ADMIN_CSP},
+    });
     server.set_pre_routing_handler(guardOrigin);
     server.set_mount_point("/", g_webDir, httplib::Headers{{CACHE_CONTROL, NO_CACHE}});
     server.Get("/", redirectToDashboard);

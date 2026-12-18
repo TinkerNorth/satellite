@@ -102,3 +102,8 @@ async function diagnosticsSave() {
   if (status) status.textContent = savedMsg;
   if (typeof showToast === 'function') showToast(savedMsg, 'ok');
 }
+
+document.addEventListener('DOMContentLoaded', () => {
+  const reportBtn = document.getElementById('debug-btnReport');
+  if (reportBtn) reportBtn.addEventListener('click', diagnosticsSave);
+});

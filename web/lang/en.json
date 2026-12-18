@@ -630,5 +630,18 @@
   "diagnostics.logs.copy-failed": "Could not copy logs",
   "diagnostics.netinfo.title": "Network & Ports",
   "loader.loading": "Loading",
-  "loader.working": "Working"
+  "loader.working": "Working",
+  "shell.skip-to-content": "Skip to main content",
+  "common.err.network": "Network error",
+  "common.copy": "Copy",
+  "common.copied": "Copied",
+  "common.copy-failed": "Could not copy to clipboard",
+  "pin.copy.label": "Copy current PIN",
+  "pin.copied": "PIN copied",
+  "dashboard.host.lan-address": "LAN address",
+  "dashboard.host.copy-lan.label": "Copy LAN address",
+  "dashboard.host.lan-copied": "LAN address copied",
+  "backend.guide.copy-cmd.label": "Copy command",
+  "backend.guide.cmd-copied": "Command copied",
+  "pairreq.live.arrived": "Pairing request from %1$s. PIN %2$s."
 }

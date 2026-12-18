@@ -3,14 +3,18 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="">
   <title>Satellite</title>
   <link rel="icon" type="image/png" href="icon.png">
+  <script src="theme-init.js"></script>
   <link rel="stylesheet" href="dish-tokens.css">
   <link rel="stylesheet" href="style.css">
   <!-- i18n shim must load first so t() is defined before other scripts run. -->
   <script src="i18n.js"></script>
 </head>
 <body>
+
+  <a href="#app-shell-main" class="skip-link" data-i18n="shell.skip-to-content">Skip to main content</a>
 
   <div id="loading-overlay" class="loading-overlay">
     <div class="loading-icon">
@@ -19,11 +23,12 @@
   </div>
 
   <div id="toast-host" class="toast-host" role="status" aria-live="polite" aria-atomic="true"></div>
+  <div id="pair-request-live" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 
   <header class="app-shell-header" id="app-shell-header">
     <div class="app-shell-header-inner">
       <div class="shell-brand-group">
-        <a href="/dashboard" class="shell-brand" id="shell-brand" onclick="navigate('/dashboard');return false;">
+        <a href="/dashboard" class="shell-brand" id="shell-brand" data-nav="/dashboard">
           <img src="icon.png" alt="" class="brand-logo">
           <span class="shell-brand-name" data-i18n="header.satellite">Satellite</span>
         </a>
@@ -49,7 +54,7 @@
         </button>
       </nav>
 
-      <a class="shell-support-link" id="nav-support" href="/support" onclick="navigate('/support');return false;">
+      <a class="shell-support-link" id="nav-support" href="/support" data-nav="/support">
         <span class="emoji-icon icon-heart-mask" aria-hidden="true"></span>
         <span data-i18n="header.donate">Support Dish</span>
       </a>
@@ -109,7 +114,7 @@
     </div>
   </div>
 
-  <main class="app-shell-main" id="app-shell-main">
+  <main class="app-shell-main" id="app-shell-main" tabindex="-1">
 
     <section class="view-offline-shell" id="view-offline" style="display:none">
       <div class="surface-card offline-card">
@@ -126,6 +131,7 @@
     </section>
 
     <section class="shell-view view-wide" id="view-dashboard" role="tabpanel" aria-labelledby="tab-dashboard" style="display:none">
+      <h1 class="sr-only" data-i18n="shell.tab.dashboard">Dashboard</h1>
       <div class="attention-stack">
         <div id="dashboard-sse-reconnect" class="sse-reconnect-bar" hidden></div>
 
@@ -153,7 +159,7 @@
               <span class="backend-dot backend-err" id="backend-dot"></span>
               <span class="backend-label backend-err-text" id="backend-label" data-i18n="backend.unavailable">Backend unavailable</span>
             </div>
-            <button class="btn-link" id="backend-guide-toggle" type="button" onclick="toggleBackendGuide()"><span data-i18n="backend.guide.toggle">Setup Guide</span> <img src="img/icons/chevron_right.svg" alt="" class="emoji-icon"></button>
+            <button class="btn-link" id="backend-guide-toggle" type="button" aria-expanded="false" aria-controls="backend-guide"><span data-i18n="backend.guide.toggle">Setup Guide</span> <img src="img/icons/chevron_right.svg" alt="" class="emoji-icon"></button>
           </div>
         </div>
 
@@ -213,7 +219,10 @@
             <div class="pin-row">
               <div class="pin-slot">
                 <span class="pin-label" data-i18n="pin.current">Current PIN</span>
-                <span class="pin-display" id="pin-current">-</span>
+                <div class="pin-value-row">
+                  <span class="pin-display" id="pin-current">-</span>
+                  <button class="btn btn-undo btn-copy" id="btn-copy-pin" type="button" data-i18n="common.copy" data-i18n-attr="aria-label:pin.copy.label" aria-label="Copy current PIN" disabled>Copy</button>
+                </div>
               </div>
               <div class="pin-slot">
                 <span class="pin-label" data-i18n="pin.previous">Previous PIN</span>
@@ -230,13 +239,20 @@
                 <span data-i18n="dashboard.host.title">Host status</span>
               </h2>
             </div>
-            <a href="/debug" class="driver-summary-chip" id="driver-summary-chip" onclick="navigate('/debug');return false;" style="display:none">
+            <a href="/debug" class="driver-summary-chip" id="driver-summary-chip" data-nav="/debug" style="display:none">
               <span class="backend-dot backend-ok" id="driver-summary-dot" aria-hidden="true"></span>
               <span class="driver-summary-text" id="driver-summary-text" data-i18n="dashboard.host.drivers-ready">Drivers ready</span>
             </a>
+            <div class="stat host-lan-row" id="host-lan-row" style="display:none">
+              <span class="label" data-i18n="dashboard.host.lan-address">LAN address</span>
+              <span class="value host-lan-value">
+                <span id="host-lan-address">-</span>
+                <button class="btn btn-undo btn-copy" id="btn-copy-lan" type="button" data-i18n="common.copy" data-i18n-attr="aria-label:dashboard.host.copy-lan.label" aria-label="Copy LAN address">Copy</button>
+              </span>
+            </div>
             <div class="host-quick-links">
-              <a href="/debug" class="btn-link" onclick="navigate('/debug');return false;" data-i18n="dashboard.host.open-debug">Open Debug</a>
-              <a href="/diagnostics" class="btn-link" onclick="navigate('/diagnostics');return false;" data-i18n="dashboard.host.open-diagnostics">Open Diagnostics</a>
+              <a href="/debug" class="btn-link" data-nav="/debug" data-i18n="dashboard.host.open-debug">Open Debug</a>
+              <a href="/diagnostics" class="btn-link" data-nav="/diagnostics" data-i18n="dashboard.host.open-diagnostics">Open Diagnostics</a>
             </div>
           </section>
         </div>
@@ -244,6 +260,7 @@
     </section>
 
     <section class="shell-view view-reading" id="view-settings" role="tabpanel" aria-labelledby="tab-settings" style="display:none">
+      <h1 class="sr-only" data-i18n="header.settings">Settings</h1>
       <div class="settings-stack">
         <!-- 1. Appearance -->
         <section class="surface-card settings-card">
@@ -317,16 +334,16 @@
 
           <div class="row">
             <label for="settings-udpPort" data-i18n="settings.udp-port.label">UDP Port</label>
-            <input type="number" id="settings-udpPort" min="1024" max="65535" value="9876">
+            <input type="number" id="settings-udpPort" min="1024" max="65535" value="9876" aria-describedby="settings-udpPort-error" aria-invalid="false">
           </div>
-          <p class="error-msg" id="settings-udpPort-error"></p>
+          <p class="error-msg" id="settings-udpPort-error" role="alert"></p>
           <div class="btn-row">
-            <button class="btn btn-save" id="settings-btnSave" type="button" onclick="settingsSave()" data-i18n="settings.udp-port.save" disabled>Save port</button>
-            <button class="btn btn-undo" id="settings-btnUndo" type="button" onclick="settingsUndo()" data-i18n="settings.undo" disabled>Undo</button>
+            <button class="btn btn-save" id="settings-btnSave" type="button" data-i18n="settings.udp-port.save" disabled>Save port</button>
+            <button class="btn btn-undo" id="settings-btnUndo" type="button" data-i18n="settings.undo" disabled>Undo</button>
           </div>
           <p class="settings-save-status" id="settings-save-status" role="status"></p>
           <p class="hint">
-            <a href="/diagnostics" class="btn-link" onclick="navigate('/diagnostics');return false;" data-i18n="settings.network.diagnostics-link">View full network and ports table in Diagnostics</a>
+            <a href="/diagnostics" class="btn-link" data-nav="/diagnostics" data-i18n="settings.network.diagnostics-link">View full network and ports table in Diagnostics</a>
           </p>
         </section>
 
@@ -385,7 +402,7 @@
           <p class="hint" id="settings-update-managed" style="display:none" data-i18n="settings.updates.managed-externally">Your package manager installs updates for this build. Satellite still checks for new versions and shows you the command to run.</p>
 
           <div class="btn-row">
-            <button class="btn btn-save" id="settings-btnCheck" type="button" onclick="updatesCheck()" data-i18n="settings.updates.check">Check for Updates</button>
+            <button class="btn btn-save" id="settings-btnCheck" type="button" data-i18n="settings.updates.check">Check for Updates</button>
           </div>
           <p class="settings-save-status" id="settings-update-prefs-status" role="status"></p>
         </section>
@@ -403,11 +420,11 @@
           </div>
           <div class="toggle-row">
             <label for="settings-controllerDbUpdates" data-i18n="settings.controller-db.auto">Check for controller updates automatically</label>
-            <label class="switch"><input type="checkbox" id="settings-controllerDbUpdates" onchange="controllerDbToggle()"><span class="slider"></span></label>
+            <label class="switch"><input type="checkbox" id="settings-controllerDbUpdates"><span class="slider"></span></label>
           </div>
           <p class="hint" data-i18n="settings.controller-db.hint">Satellite asks dish.tinkernorth.com for a newer list of controllers on the update check's schedule. The request carries nothing about you or this computer.</p>
           <div class="btn-row">
-            <button class="btn btn-save" id="settings-btnCdbCheck" type="button" onclick="controllerDbCheck()" data-i18n="settings.controller-db.check">Check now</button>
+            <button class="btn btn-save" id="settings-btnCdbCheck" type="button" data-i18n="settings.controller-db.check">Check now</button>
           </div>
         </section>
 
@@ -421,13 +438,14 @@
           <p class="hint" data-i18n="settings.crash.hint">Share anonymized crash logs and stack traces with TinkerNorth to help fix bugs. No gameplay or controller input is included.</p>
           <p class="hint" id="settings-crashReporting-status" role="status"></p>
           <p class="hint">
-            <a href="/diagnostics" class="btn-link" onclick="navigate('/diagnostics');return false;" data-i18n="settings.privacy.diagnostics-link">Open Diagnostics for logs and problem reports</a>
+            <a href="/diagnostics" class="btn-link" data-nav="/diagnostics" data-i18n="settings.privacy.diagnostics-link">Open Diagnostics for logs and problem reports</a>
           </p>
         </section>
       </div>
     </section>
 
     <section class="shell-view view-wide" id="view-debug" role="tabpanel" aria-labelledby="tab-debug" style="display:none">
+      <h1 class="sr-only" data-i18n="header.debug">Debug</h1>
       <div class="debug-stack">
         <div class="debug-top-grid">
           <section class="surface-card">
@@ -479,6 +497,7 @@
     </section>
 
     <section class="shell-view view-wide" id="view-diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" style="display:none">
+      <h1 class="sr-only" data-i18n="shell.tab.diagnostics">Diagnostics</h1>
       <div class="diagnostics-stack">
         <section class="surface-card">
           <div class="card-header">
@@ -555,7 +574,7 @@
               <p class="hint" data-i18n="debug.report.never">It never holds pairing keys, fingerprints, IP addresses, Wi-Fi names or PC names.</p>
             </details>
             <div class="btn-row">
-              <button class="btn btn-save" id="debug-btnReport" type="button" onclick="diagnosticsSave()" data-i18n="debug.report.save">Save diagnostics file</button>
+              <button class="btn btn-save" id="debug-btnReport" type="button" data-i18n="debug.report.save">Save diagnostics file</button>
               <a class="btn-link" id="debug-report-mail" href="mailto:support@tinkernorth.com" data-i18n="debug.report.email">Email support@tinkernorth.com</a>
             </div>
             <p class="hint" id="debug-report-status" role="status"></p>

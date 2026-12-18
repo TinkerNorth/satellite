@@ -10,6 +10,7 @@
 #include "config.h"
 #include "core/checked_io.h"
 #include "core/session_service.h"
+#include "core/tray_status.h"
 #include "core/update_service.h"
 #include "net/pairing.h"
 #include "net/pairing_service.h"
@@ -20,26 +21,36 @@
 
 #include <cmath>
 #include <cstdio>
+#include <string>
+
+static NSString* const kPairCategoryId = @"com.tinkernorth.satellite.pair";
+static NSString* const kPairAcceptActionId = @"com.tinkernorth.satellite.pair.accept";
+static NSString* const kPairDeclineActionId = @"com.tinkernorth.satellite.pair.decline";
 
 @interface SatelliteTrayTarget : NSObject <NSMenuDelegate, UNUserNotificationCenterDelegate>
 // `updates` and `sessions` back the menu items and outlive the run loop.
 - (instancetype)initWithUpdates:(UpdateService*)updates sessions:(SessionService*)sessions;
 - (void)openUI:(id)sender;
 - (void)toggleMouseControl:(id)sender;
+- (void)toggleAutoStart:(id)sender;
+- (void)openDiagnostics:(id)sender;
 - (void)supportDish:(id)sender;
 - (void)updateAction:(id)sender;
 - (void)reviewPairing:(id)sender;
 - (void)quit:(id)sender;
 - (void)populateMenu:(NSMenu*)menu;
+- (void)refreshStatusItem;
 @end
 
 static NSStatusItem* g_statusItem = nil;
 static SatelliteTrayTarget* g_target = nil;
+static NSTimer* g_statusTimer = nil;
 
 // Monochrome template glyph of the Dish parabolic reflector (+28 deg tilt) with
 // feed arm, pedestal and two concentric signal arcs on a 24x24 virtual grid
 // scaled to 18x18 pt. `template = YES` lets AppKit tint for light, dark and
-// wallpaper-tinted menu bars automatically.
+// wallpaper-tinted menu bars automatically. When `attention` is true, a small
+// monochrome geometric dot sits in the clear lower-right quadrant.
 static void addCubicArc(CGContextRef ctx, CGFloat cx, CGFloat cy, CGFloat radius, CGFloat a1Deg,
                         CGFloat a2Deg) {
     constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
@@ -61,7 +72,7 @@ static void addCubicArc(CGContextRef ctx, CGFloat cx, CGFloat cy, CGFloat radius
                              static_cast<CGFloat>(x3), static_cast<CGFloat>(y3));
 }
 
-static NSImage* createTrayTemplateImage() {
+static NSImage* createTrayTemplateImage(bool attention) {
     NSImage* img =
         [NSImage imageWithSize:NSMakeSize(18.0, 18.0)
                        flipped:YES
@@ -105,6 +116,10 @@ static NSImage* createTrayTemplateImage() {
                   CGContextMoveToPoint(ctx, 4.80, 21.00);
                   CGContextAddLineToPoint(ctx, 12.20, 21.00);
                   CGContextStrokePath(ctx);
+
+                  if (attention) {
+                      CGContextFillEllipseInRect(ctx, CGRectMake(16.90, 16.90, 5.20, 5.20));
+                  }
 
                   CGContextRestoreGState(ctx);
                   return YES;
@@ -167,11 +182,14 @@ static void promptForPairing(const std::string& deviceId) {
     } else {
         declinePairing(deviceId);
     }
+    if (g_target != nil) [g_target refreshStatusItem];
 }
 
 @implementation SatelliteTrayTarget {
     UpdateService* updates_;
     SessionService* sessions_;
+    bool lastAttention_;
+    std::string lastTooltip_;
 }
 
 - (instancetype)initWithUpdates:(UpdateService*)updates sessions:(SessionService*)sessions {
@@ -179,15 +197,58 @@ static void promptForPairing(const std::string& deviceId) {
     if (self != nil) {
         updates_ = updates;
         sessions_ = sessions;
+        lastAttention_ = false;
     }
     return self;
 }
 
+- (satellite::tray::TrayStatusInput)currentStatus {
+    satellite::tray::TrayStatusInput in;
+    in.listening = g_listening.load(std::memory_order_relaxed);
+    in.activeControllers = sessions_ != nullptr ? sessions_->totalActiveControllers() : 0;
+    in.maxControllers = MAX_BACKEND_CONTROLLERS;
+    if (g_configStore) {
+        const std::shared_ptr<const Config> cfg = g_configStore->current();
+        in.udpPort = cfg->udpPort;
+        in.webPort = cfg->webPort;
+    }
+    in.pendingPairRequests = pendingPairRequests().size();
+    if (updates_ != nullptr) {
+        const UpdateStatusSnapshot snap = updates_->snapshot();
+        in.updateReady = (snap.state == UpdateState::Downloaded && snap.info.available);
+    }
+    return in;
+}
+
+- (void)refreshStatusItem {
+    if (g_statusItem == nil) return;
+    NSStatusBarButton* btn = [g_statusItem button];
+    if (btn == nil) return;
+
+    const satellite::tray::TrayStatusInput st = [self currentStatus];
+    const std::string tip = satellite::tray::formatTrayTooltip(st);
+    if (tip != lastTooltip_) {
+        lastTooltip_ = tip;
+        NSString* nsTip = [NSString stringWithUTF8String:tip.c_str()];
+        if (nsTip != nil) [btn setToolTip:nsTip];
+    }
+
+    const bool attention = satellite::tray::trayNeedsAttention(st);
+    if (attention != lastAttention_) {
+        lastAttention_ = attention;
+        [btn setImage:createTrayTemplateImage(attention)];
+    }
+}
+
+- (void)openLocalPath:(NSString*)path {
+    NSString* url = [NSString
+        stringWithFormat:@"http://localhost:%d%@", g_configStore->current()->webPort, path];
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:url]];
+}
+
 - (void)openUI:(id)sender {
     (void)sender;
-    NSString* url =
-        [NSString stringWithFormat:@"http://localhost:%d", g_configStore->current()->webPort];
-    [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:url]];
+    [self openLocalPath:@"/dashboard"];
 }
 
 - (void)toggleMouseControl:(id)sender {
@@ -201,11 +262,25 @@ static void promptForPairing(const std::string& deviceId) {
            std::string("Allow mouse control set to ") + (next->allowMouseControl ? "on" : "off"));
 }
 
+- (void)toggleAutoStart:(id)sender {
+    (void)sender;
+    const std::shared_ptr<const Config> next = g_configStore->update([](Config& cfg) {
+        cfg.autoStart = !cfg.autoStart;
+        return true;
+    });
+    setAutoStart(next->autoStart);
+    logMsg(LogLevel::INFO, "tray",
+           std::string("Launch at Login set to ") + (next->autoStart ? "on" : "off"));
+}
+
+- (void)openDiagnostics:(id)sender {
+    (void)sender;
+    [self openLocalPath:@"/diagnostics"];
+}
+
 - (void)supportDish:(id)sender {
     (void)sender;
-    NSString* url = [NSString
-        stringWithFormat:@"http://localhost:%d/support", g_configStore->current()->webPort];
-    [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:url]];
+    [self openLocalPath:@"/support"];
 }
 
 - (void)reviewPairing:(id)sender {
@@ -226,9 +301,7 @@ static void promptForPairing(const std::string& deviceId) {
     } else {
         updates_->requestCheck(/*userInitiated=*/true);
     }
-    NSString* url = [NSString
-        stringWithFormat:@"http://localhost:%d/settings", g_configStore->current()->webPort];
-    [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:url]];
+    [self openLocalPath:@"/settings"];
 }
 
 - (void)quit:(id)sender {
@@ -237,11 +310,22 @@ static void promptForPairing(const std::string& deviceId) {
 }
 
 - (void)menuWillOpen:(NSMenu*)menu {
+    [self refreshStatusItem];
     [self populateMenu:menu];
 }
 
 - (void)populateMenu:(NSMenu*)menu {
     [menu removeAllItems];
+
+    const satellite::tray::TrayStatusInput st = [self currentStatus];
+    const std::string statusLine = satellite::tray::formatTrayStatusLine(st);
+    NSMenuItem* statusItem =
+        [[NSMenuItem alloc] initWithTitle:[NSString stringWithUTF8String:statusLine.c_str()]
+                                   action:nil
+                            keyEquivalent:@""];
+    [statusItem setEnabled:NO];
+    [menu addItem:statusItem];
+    [menu addItem:[NSMenuItem separatorItem]];
 
     const auto pairReqs = pendingPairRequests();
     if (!pairReqs.empty()) {
@@ -260,19 +344,27 @@ static void promptForPairing(const std::string& deviceId) {
         [menu addItem:[NSMenuItem separatorItem]];
     }
 
-    NSMenuItem* openItem = [[NSMenuItem alloc] initWithTitle:@"Open Web UI"
+    // Title Case (D-61) across every action item.
+    NSMenuItem* openItem = [[NSMenuItem alloc] initWithTitle:@"Open Dashboard"
                                                       action:@selector(openUI:)
                                                keyEquivalent:@""];
     [openItem setTarget:self];
     [menu addItem:openItem];
 
+    const std::shared_ptr<const Config> cfg = g_configStore->current();
     NSMenuItem* mouseItem = [[NSMenuItem alloc] initWithTitle:@"Allow Mouse Control"
                                                        action:@selector(toggleMouseControl:)
                                                 keyEquivalent:@""];
     [mouseItem setTarget:self];
-    [mouseItem setState:g_configStore->allowMouseControl() ? NSControlStateValueOn
-                                                           : NSControlStateValueOff];
+    [mouseItem setState:cfg->allowMouseControl ? NSControlStateValueOn : NSControlStateValueOff];
     [menu addItem:mouseItem];
+
+    NSMenuItem* loginItem = [[NSMenuItem alloc] initWithTitle:@"Launch at Login"
+                                                       action:@selector(toggleAutoStart:)
+                                                keyEquivalent:@""];
+    [loginItem setTarget:self];
+    [loginItem setState:cfg->autoStart ? NSControlStateValueOn : NSControlStateValueOff];
+    [menu addItem:loginItem];
 
     [menu addItem:[NSMenuItem separatorItem]];
 
@@ -300,6 +392,12 @@ static void promptForPairing(const std::string& deviceId) {
 
     [menu addItem:[NSMenuItem separatorItem]];
 
+    NSMenuItem* diagItem = [[NSMenuItem alloc] initWithTitle:@"Diagnostics"
+                                                      action:@selector(openDiagnostics:)
+                                               keyEquivalent:@""];
+    [diagItem setTarget:self];
+    [menu addItem:diagItem];
+
     NSMenuItem* supportItem = [[NSMenuItem alloc] initWithTitle:@"Support Dish"
                                                          action:@selector(supportDish:)
                                                   keyEquivalent:@""];
@@ -326,21 +424,37 @@ static void promptForPairing(const std::string& deviceId) {
                       UNNotificationPresentationOptionList);
 }
 
-// A click on the banner (the default action; the notification carries no
-// buttons of its own) opens the Accept/Decline alert.
+// Inline Accept / Decline actions act immediately; clicking the notification
+// body opens the Decline-default NSAlert fallback.
 - (void)userNotificationCenter:(UNUserNotificationCenter*)center
     didReceiveNotificationResponse:(UNNotificationResponse*)response
              withCompletionHandler:(void (^)())completionHandler {
     UNNotificationRequest* request = response.notification.request;
     [center removeDeliveredNotificationsWithIdentifiers:@[ request.identifier ]];
     NSString* devId = request.content.userInfo[@"deviceId"];
-    // Acknowledged before the modal alert: the system expects the handler
-    // back promptly, and the alert can run for as long as the operator takes.
+    NSString* actionId = response.actionIdentifier;
+    // Acknowledged before any modal alert: the system expects the handler
+    // back promptly, and an alert can run for as long as the operator takes.
     completionHandler();
-    if (![response.actionIdentifier isEqualToString:UNNotificationDefaultActionIdentifier]) return;
     if (devId == nil) return;
     std::string deviceId([devId UTF8String]);
-    dispatch_async(dispatch_get_main_queue(), ^{ promptForPairing(deviceId); });
+    if ([actionId isEqualToString:kPairAcceptActionId]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+          confirmPairing(deviceId);
+          if (g_target != nil) [g_target refreshStatusItem];
+        });
+        return;
+    }
+    if ([actionId isEqualToString:kPairDeclineActionId]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+          declinePairing(deviceId);
+          if (g_target != nil) [g_target refreshStatusItem];
+        });
+        return;
+    }
+    if ([actionId isEqualToString:UNNotificationDefaultActionIdentifier]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ promptForPairing(deviceId); });
+    }
 }
 
 @end
@@ -349,7 +463,7 @@ void addTrayIcon(UpdateService& updates, SessionService& sessions) {
     g_statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     NSStatusBarButton* btn = [g_statusItem button];
     [btn setTitle:@""];
-    [btn setImage:createTrayTemplateImage()];
+    [btn setImage:createTrayTemplateImage(false)];
     [btn setImagePosition:NSImageOnly];
     [btn setToolTip:@(APP_TITLE)];
 
@@ -358,11 +472,36 @@ void addTrayIcon(UpdateService& updates, SessionService& sessions) {
     [menu setAutoenablesItems:NO];
     [menu setDelegate:g_target];
     [g_target populateMenu:menu];
+    [g_target refreshStatusItem];
     [g_statusItem setMenu:menu];
+
+    g_statusTimer = [NSTimer scheduledTimerWithTimeInterval:1.5
+                                                    repeats:YES
+                                                      block:^(NSTimer*) {
+                                                        if (g_target != nil) {
+                                                            [g_target refreshStatusItem];
+                                                        }
+                                                      }];
 
     UNUserNotificationCenter* center = notificationCenter();
     if (center == nil) return;
     center.delegate = g_target;
+
+    UNNotificationAction* acceptAction =
+        [UNNotificationAction actionWithIdentifier:kPairAcceptActionId
+                                             title:@"Accept"
+                                           options:UNNotificationActionOptionNone];
+    UNNotificationAction* declineAction =
+        [UNNotificationAction actionWithIdentifier:kPairDeclineActionId
+                                             title:@"Decline"
+                                           options:UNNotificationActionOptionDestructive];
+    UNNotificationCategory* pairCategory =
+        [UNNotificationCategory categoryWithIdentifier:kPairCategoryId
+                                               actions:@[ acceptAction, declineAction ]
+                                     intentIdentifiers:@[]
+                                               options:UNNotificationCategoryOptionNone];
+    [center setNotificationCategories:[NSSet setWithObject:pairCategory]];
+
     // Banners only: no sound, no badge. The system asks the operator once and
     // remembers; a refusal leaves the web UI as the place pairing requests show.
     [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert
@@ -378,14 +517,15 @@ void addTrayIcon(UpdateService& updates, SessionService& sessions) {
 }
 
 // pairing.cpp listener. Fires on the HTTP thread, so it hops to the main queue
-// before touching AppKit; the notification carries the deviceId so the click
-// handler can re-snapshot and prompt.
+// before touching AppKit; the notification carries the 4-digit PIN and inline
+// Accept/Decline actions plus deviceId in userInfo for the click handler.
 void notifyPairRequestMac(const std::string& deviceId) {
     // The block outlives the caller's string; an NSString is what it retains. A
     // deviceId that is not UTF-8 could not ride in the notification's userInfo.
     NSString* devId = [NSString stringWithUTF8String:deviceId.c_str()];
     if (devId == nil) return;
     dispatch_async(dispatch_get_main_queue(), ^{
+      if (g_target != nil) [g_target refreshStatusItem];
       const std::string devCopy = devId.UTF8String;
       std::string name, ip, pin;
       int secs = 0;
@@ -393,10 +533,12 @@ void notifyPairRequestMac(const std::string& deviceId) {
       UNUserNotificationCenter* center = notificationCenter();
       if (center == nil) return;
       UNMutableNotificationContent* content = [[UNMutableNotificationContent alloc] init];
-      content.title = @"Pairing request";
-      content.body =
-          [NSString stringWithFormat:@"%s (%s) wants to pair. Click to accept or decline.",
-                                     name.empty() ? "A device" : name.c_str(), ip.c_str()];
+      content.title = @"Pairing Request";
+      content.body = [NSString
+          stringWithFormat:@"%s (%s) wants to pair. PIN on the device: %s. Confirm it matches "
+                           @"before accepting.",
+                           name.empty() ? "A device" : name.c_str(), ip.c_str(), pin.c_str()];
+      content.categoryIdentifier = kPairCategoryId;
       content.userInfo = @{@"deviceId" : devId};
       // No trigger: deliver now.
       UNNotificationRequest* request =
@@ -414,6 +556,10 @@ void notifyPairRequestMac(const std::string& deviceId) {
 }
 
 void removeTrayIcon() {
+    if (g_statusTimer != nil) {
+        [g_statusTimer invalidate];
+        g_statusTimer = nil;
+    }
     if (g_statusItem != nil) {
         [[NSStatusBar systemStatusBar] removeStatusItem:g_statusItem];
         g_statusItem = nil;

@@ -165,7 +165,8 @@ static void test_persistent_app_shell_and_support_dish() {
     EXPECT(!containsCaseInsensitive(html, "title=\"Donate\""));
     EXPECT(!containsCaseInsensitive(html, "alt=\"Donate\""));
     EXPECT(!containsCaseInsensitive(html, ">Donate<"));
-    EXPECT(html.find("navigate('/support')") != std::string::npos);
+    EXPECT(html.find("data-nav=\"/support\"") != std::string::npos);
+    EXPECT(html.find("data-nav=\"/donate\"") == std::string::npos);
     EXPECT(html.find("navigate('/donate')") == std::string::npos);
     EXPECT(html.find("style=\"display:flex;gap:8px\"") == std::string::npos);
 
@@ -343,11 +344,15 @@ static void test_pairing_modals_and_driver_banner_contracts() {
     EXPECT(updatesJs.find("cancelBtn.focus()") != std::string::npos);
     EXPECT(updatesJs.find("'Escape'") != std::string::npos);
 
-    TEST("web tokens contract: Linux monochrome symbolic tray icon exists");
+    TEST("web tokens contract: Linux monochrome symbolic tray icons exist");
     const std::string symSvg = readFileAll(webPath("dish-satellite-symbolic.svg"));
     EXPECT(!symSvg.empty());
     EXPECT(symSvg.find("<svg") != std::string::npos);
     EXPECT(symSvg.find("#bebebe") != std::string::npos);
+    const std::string attnSvg = readFileAll(webPath("dish-satellite-attention-symbolic.svg"));
+    EXPECT(!attnSvg.empty());
+    EXPECT(attnSvg.find("<svg") != std::string::npos);
+    EXPECT(attnSvg.find("#bebebe") != std::string::npos);
 
     TEST("web tokens contract: #driver-banner handles uinput/machid, hides unentitled none, and "
          "surfaces backend + Mouse chips");
@@ -642,8 +647,8 @@ static void test_translucent_tint_contrast_guardrails() {
     EXPECT(commonJs.find("navigate(dest, () => target.focus());") != std::string::npos);
 
     for (const char* file :
-         {"common.js", "dashboard.js", "settings.js", "debug.js", "diagnostics.js", "logs.js",
-          "updates.js", "donate.js", "loaders.js", "index.html", "style.css"}) {
+         {"theme-init.js", "common.js", "dashboard.js", "settings.js", "debug.js", "diagnostics.js",
+          "logs.js", "updates.js", "donate.js", "loaders.js", "index.html", "style.css"}) {
         const std::string content = readFileAll(webPath(file));
         const bool hasEmDash = content.find("\xE2\x80\x94") != std::string::npos;
         if (hasEmDash) { std::cerr << "    forbidden em dash in web/" << file << "\n"; }
@@ -701,6 +706,7 @@ static void test_all_six_locales_parity_and_support_copy() {
             if (!value.is_string()) continue;
             const std::string text = value.get<std::string>();
             EXPECT(text.find("\xE2\x80\x94") == std::string::npos);
+            EXPECT(text.find('!') == std::string::npos);
             for (const char* needle : kLegacyNeedles) {
                 if (containsCaseInsensitive(text, needle)) {
                     std::cerr << "    legacy donate term '" << needle << "' in " << loc << ".json["
@@ -799,6 +805,121 @@ static void test_crlf_line_endings_normalized_for_multiline_selectors() {
     }
 }
 
+static void test_best_in_class_os_web_craft_contracts() {
+    const std::string tokens = readFileAll(webPath("dish-tokens.css"));
+    const std::string html = readFileAll(webPath("index.html"));
+    const std::string css = readFileAll(webPath("style.css"));
+    const std::string themeInitJs = readFileAll(webPath("theme-init.js"));
+    const std::string commonJs = readFileAll(webPath("common.js"));
+    const std::string dashboardJs = readFileAll(webPath("dashboard.js"));
+    const std::string settingsJs = readFileAll(webPath("settings.js"));
+    const std::string logsJs = readFileAll(webPath("logs.js"));
+
+    TEST("web tokens contract: color-scheme, synced theme-color meta, and external theme-init.js");
+    EXPECT(tokens.find("color-scheme: dark;") != std::string::npos);
+    EXPECT(tokens.find("color-scheme: light;") != std::string::npos);
+    EXPECT(html.find("<meta name=\"theme-color\" content=\"\">") != std::string::npos);
+    EXPECT(html.find("<script src=\"theme-init.js\"></script>") != std::string::npos);
+    EXPECT(!themeInitJs.empty());
+    EXPECT(themeInitJs.find("data-theme") != std::string::npos);
+    EXPECT(commonJs.find("syncThemeColorMeta") != std::string::npos);
+    EXPECT(commonJs.find("prefers-color-scheme: light") != std::string::npos);
+    EXPECT(commonJs.find("--dish-background") != std::string::npos);
+
+    TEST("web tokens contract: skip-link, sr-only view headings, modal inert locking, ARIA wiring");
+    EXPECT(html.find("href=\"#app-shell-main\" class=\"skip-link\"") != std::string::npos);
+    EXPECT(html.find("id=\"app-shell-main\" tabindex=\"-1\"") != std::string::npos);
+    EXPECT(html.find("id=\"pair-request-live\"") != std::string::npos);
+    EXPECT(html.find("id=\"btn-copy-pin\"") != std::string::npos);
+    EXPECT(html.find("id=\"host-lan-row\"") != std::string::npos);
+    EXPECT(html.find("id=\"btn-copy-lan\"") != std::string::npos);
+    EXPECT(html.find("aria-expanded=\"false\" aria-controls=\"backend-guide\"") !=
+           std::string::npos);
+    EXPECT(html.find("aria-describedby=\"settings-udpPort-error\" aria-invalid=\"false\"") !=
+           std::string::npos);
+    EXPECT(html.find("id=\"settings-udpPort-error\" role=\"alert\"") != std::string::npos);
+
+    for (const char* viewId : {"id=\"view-dashboard\"", "id=\"view-settings\"", "id=\"view-debug\"",
+                               "id=\"view-diagnostics\""}) {
+        const size_t pos = html.find(viewId);
+        EXPECT(pos != std::string::npos);
+        if (pos != std::string::npos) {
+            const size_t h1Pos = html.find("<h1 class=\"sr-only\"", pos);
+            EXPECT(h1Pos != std::string::npos && h1Pos - pos < 200);
+        }
+    }
+
+    EXPECT(commonJs.find("setBackgroundInert") != std::string::npos);
+    EXPECT(commonJs.find(".inert = ") != std::string::npos);
+    EXPECT(commonJs.find("modal-open") != std::string::npos);
+    EXPECT(commonJs.find("preferredScrollBehavior") != std::string::npos);
+    EXPECT(commonJs.find("common.err.network") != std::string::npos);
+    EXPECT(dashboardJs.find("aria-expanded") != std::string::npos);
+    EXPECT(dashboardJs.find("pairreq.live.arrived") != std::string::npos);
+    EXPECT(dashboardJs.find("preferredScrollBehavior") != std::string::npos);
+    EXPECT(settingsJs.find("aria-invalid") != std::string::npos);
+    EXPECT(logsJs.find("_logsInitialRendered") != std::string::npos);
+
+    TEST("web tokens contract: zero inline HTML event handlers for strict CSP script-src 'self'");
+    const std::regex inlineHandler("\\bon(?:click|change|input|error|load|submit|keydown)=");
+    EXPECT(!std::regex_search(html, inlineHandler));
+
+    TEST("web tokens contract: Windows High Contrast forced-colors, skip-link, copy target, print");
+    const std::string forcedColorsBlock = cssBlock(css, "\n@media (forced-colors: active)");
+    EXPECT(!forcedColorsBlock.empty());
+    EXPECT(forcedColorsBlock.find(".icon-heart-mask") != std::string::npos);
+    EXPECT(forcedColorsBlock.find("forced-color-adjust: none;") != std::string::npos);
+    EXPECT(forcedColorsBlock.find(".slider") != std::string::npos);
+    EXPECT(forcedColorsBlock.find(".slider::before") != std::string::npos);
+    EXPECT(forcedColorsBlock.find(".status-dot") != std::string::npos);
+    EXPECT(forcedColorsBlock.find(".slot-meter-fill") != std::string::npos);
+    EXPECT(forcedColorsBlock.find(".chart-seg-rx") != std::string::npos);
+    EXPECT(forcedColorsBlock.find(".chart-seg-tx") != std::string::npos);
+    EXPECT(forcedColorsBlock.find(".shell-tab[aria-selected=\"true\"]") != std::string::npos);
+
+    const std::string skipRule = cssBlock(css, "\n.skip-link");
+    EXPECT(!skipRule.empty());
+    EXPECT(skipRule.find("env(safe-area-inset-top)") != std::string::npos);
+    EXPECT(skipRule.find("env(safe-area-inset-left)") != std::string::npos);
+    EXPECT(!cssBlock(css, "\nbody.modal-open").empty());
+
+    const std::string coarseBlock = cssBlock(css, "\n@media (pointer: coarse)");
+    EXPECT(coarseBlock.find(".btn-copy") != std::string::npos);
+    EXPECT(coarseBlock.find(".skip-link") != std::string::npos);
+
+    const std::string printBlock = cssBlock(css, "\n@media print");
+    EXPECT(!printBlock.empty());
+    EXPECT(printBlock.find(".app-shell-header") != std::string::npos);
+    EXPECT(printBlock.find(".log-container") != std::string::npos);
+
+    TEST("web tokens contract: new Best-in-Class OS i18n keys present in all 6 locales");
+    constexpr std::array<const char*, 6> kLocales = {"en", "bs", "de", "es", "fr", "pt-BR"};
+    for (const char* loc : kLocales) {
+        const Json dict = Json::parse(readFileAll(webPath(std::string("lang/") + loc + ".json")));
+        for (const char* key : {
+                 "shell.skip-to-content",
+                 "common.err.network",
+                 "common.copy",
+                 "common.copied",
+                 "common.copy-failed",
+                 "pin.copy.label",
+                 "pin.copied",
+                 "dashboard.host.lan-address",
+                 "dashboard.host.copy-lan.label",
+                 "dashboard.host.lan-copied",
+                 "backend.guide.copy-cmd.label",
+                 "backend.guide.cmd-copied",
+                 "pairreq.live.arrived",
+             }) {
+            EXPECT(dict.contains(key) && dict.at(key).is_string() &&
+                   !dict.at(key).get<std::string>().empty());
+        }
+        const std::string arrived = dict.at("pairreq.live.arrived").get<std::string>();
+        EXPECT(arrived.find("%1$s") != std::string::npos);
+        EXPECT(arrived.find("%2$s") != std::string::npos);
+    }
+}
+
 int main() {
     return satellite::test::runMain("test_web_tokens_contract", [] {
         std::cout << "Running web tokens contract tests...\n\n";
@@ -811,6 +932,7 @@ int main() {
         test_d080_and_d081_responsive_layout_and_touch_contracts();
         test_translucent_tint_contrast_guardrails();
         test_all_six_locales_parity_and_support_copy();
+        test_best_in_class_os_web_craft_contracts();
         test_crlf_line_endings_normalized_for_multiline_selectors();
     });
 }

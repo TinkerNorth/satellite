@@ -643,6 +643,15 @@ static void testNarrowPrivateFiles() {
     private_files_cases::run(tmp.path);
 }
 
+static void testBundleInfoPlistTemplate() {
+    const std::string plist = slurp(MACOS_INFO_PLIST_IN);
+    TEST("macOS Info.plist template: declares LSUIElement=true and NSHumanReadableCopyright");
+    EXPECT(!plist.empty());
+    EXPECT(plist.find("<key>LSUIElement</key>") != std::string::npos);
+    EXPECT(plist.find("<true/>") != std::string::npos);
+    EXPECT(plist.find("<key>NSHumanReadableCopyright</key>") != std::string::npos);
+}
+
 int main() {
     return satellite::test::runMain("test_macos_platform", []() -> int {
         std::cout << "Running macOS platform tests...\n\n";
@@ -663,6 +672,7 @@ int main() {
         testAutoStartEnable();
         testAutoStartDisable();
         testAutoStartIdempotent();
+        testBundleInfoPlistTemplate();
         testGetExeDir();
         testGetCurrentDate();
         testFileLoggerFlush();

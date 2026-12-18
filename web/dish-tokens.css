@@ -3,6 +3,7 @@
 /* dish-tokens.css. Generated from the Dish design tokens (tokens/src/dish.resolver.json). Do not edit by hand. */
 :root,
 [data-theme="dark"] {
+  color-scheme: dark;
   --dish-background: #060818;
   --dish-surface: #0c1027;
   --dish-surface-dim: #131a3a;
@@ -77,6 +78,7 @@
   --dish-shadow-overlay: 0px 12px 32px 0px #00000073;
 }
 [data-theme="light"] {
+  color-scheme: light;
   --dish-background: #f2f4f8;
   --dish-surface: #ffffff;
   --dish-surface-dim: #e7ecf6;
@@ -152,6 +154,7 @@
 }
 @media (prefers-color-scheme: light) {
   :root:not([data-theme]) {
+    color-scheme: light;
     --dish-background: #f2f4f8;
     --dish-surface: #ffffff;
     --dish-surface-dim: #e7ecf6;

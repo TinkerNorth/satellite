@@ -127,7 +127,7 @@ static bool logsFolder(std::wstring& out) {
 static void addUserTasks(IObjectCollection* coll) {
     const std::wstring exe = exePathWide();
     const std::wstring explorer = explorerPath();
-    addTask(coll, explorer, dashboardUrl(), L"Open Web UI",
+    addTask(coll, explorer, dashboardUrl(), L"Open Dashboard",
             L"Open the Satellite dashboard in your browser", exe);
     std::wstring logs;
     if (logsFolder(logs)) {

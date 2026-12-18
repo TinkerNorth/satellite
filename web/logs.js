@@ -2,6 +2,7 @@ let _logTimer = null;
 let _logSeq = 0;
 let _logEntries = [];
 let _logsListenersWired = false;
+let _logsInitialRendered = false;
 
 function filterLogEntries() {
   const showInfoEl = document.getElementById('log-show-info');
@@ -70,6 +71,7 @@ function initLogs() {
   wireLogsListenersOnce();
   _logSeq = 0;
   _logEntries = [];
+  _logsInitialRendered = false;
   const entriesEl = document.getElementById('log-entries');
   if (entriesEl) {
     entriesEl.innerHTML = '<p class="hint">' + esc(t('logs.loading')) + '</p>';
@@ -95,7 +97,8 @@ async function fetchLogs() {
     if (!r.ok) return;
     const data = await r.json();
 
-    if (data.entries && data.entries.length > 0) {
+    const hasNew = !!(data.entries && data.entries.length > 0);
+    if (hasNew) {
       for (const e of data.entries) {
         _logEntries.push(e);
       }
@@ -104,7 +107,10 @@ async function fetchLogs() {
       }
     }
     _logSeq = data.seq;
-    renderLogs();
+    if (hasNew || !_logsInitialRendered) {
+      _logsInitialRendered = true;
+      renderLogs();
+    }
   } catch (e) { /* ignore */ }
 }
 

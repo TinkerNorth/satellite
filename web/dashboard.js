@@ -466,11 +466,41 @@ function initDashboard() {
     const devList = document.getElementById('device-list');
     if (devList) devList.addEventListener('click', handleDeviceListClick);
     const ctrlList = document.getElementById('controller-list');
-    if (ctrlList) ctrlList.addEventListener('click', handleControllerListClick);
+    if (ctrlList) {
+      ctrlList.addEventListener('click', handleControllerListClick);
+      ctrlList.addEventListener('error', (e) => {
+        const img = e.target;
+        if (img && img.tagName === 'IMG' && img.classList.contains('ctrl-type-icon') &&
+            !img.dataset.fallbackApplied) {
+          img.dataset.fallbackApplied = '1';
+          img.src = 'img/icons/gamepad_outline.svg';
+        }
+      }, true);
+    }
     const pairList = document.getElementById('pair-request-list');
     if (pairList) pairList.addEventListener('click', handlePairRequestClick);
     const driverActs = document.getElementById('driver-banner-actions');
     if (driverActs) driverActs.addEventListener('click', handleDriverBannerClick);
+    const guideToggle = document.getElementById('backend-guide-toggle');
+    if (guideToggle) guideToggle.addEventListener('click', toggleBackendGuide);
+    const guideEl = document.getElementById('backend-guide');
+    if (guideEl) guideEl.addEventListener('click', handleBackendGuideClick);
+    const copyPinBtn = document.getElementById('btn-copy-pin');
+    if (copyPinBtn) {
+      copyPinBtn.addEventListener('click', () => {
+        const cur = document.getElementById('pin-current');
+        const pin = cur ? cur.textContent.trim() : '';
+        if (pin && pin !== '-') copyTextWithFeedback(pin, t('pin.copied'));
+      });
+    }
+    const copyLanBtn = document.getElementById('btn-copy-lan');
+    if (copyLanBtn) {
+      copyLanBtn.addEventListener('click', () => {
+        const lan = document.getElementById('host-lan-address');
+        const addr = lan ? lan.textContent.trim() : '';
+        if (addr && addr !== '-') copyTextWithFeedback(addr, t('dashboard.host.lan-copied'));
+      });
+    }
     const forgetCancel = document.getElementById('forget-modal-cancel');
     if (forgetCancel) forgetCancel.addEventListener('click', () => closeModal('forget-device-modal'));
     const forgetConfirm = document.getElementById('forget-modal-confirm');
@@ -498,8 +528,19 @@ function startDriverPolling() {
 
 async function dashRenderNetWarning() {
   const el = document.getElementById('dash-net-notice');
-  if (!el) return;
   const d = await getNetInfo();
+  const lanRow = document.getElementById('host-lan-row');
+  const lanAddr = document.getElementById('host-lan-address');
+  if (lanRow && lanAddr) {
+    if (d && d.lanIp) {
+      const clientPort = (d.ports && d.ports.client) || 9443;
+      patchText(lanAddr, d.lanIp + ':' + clientPort);
+      patchDisplay(lanRow, '');
+    } else {
+      patchDisplay(lanRow, 'none');
+    }
+  }
+  if (!el) return;
   let msg = '';
   if (d && d.category === 'public' && !d.allowPublic) {
     msg = t('dash.net.public');
@@ -509,7 +550,7 @@ async function dashRenderNetWarning() {
   }
   if (msg) {
     el.innerHTML = esc(msg) +
-      ' <a href="/settings" onclick="navigate(\'/settings\');return false;">' +
+      ' <a href="/settings" data-nav="/settings">' +
       esc(t('dash.net.open-settings')) + '</a>';
     el.classList.add('show');
   } else {
@@ -734,8 +775,7 @@ function updateConnections(d) {
         return `
         <div class="ctrl-item">
           <div class="ctrl-row">
-            <img class="ctrl-type-icon" src="img/icons/ctrl-${esc(ctrlArt)}.svg" alt="${esc(ctrlLabel)}" title="${esc(ctrlLabel)}"
-                 onerror="this.onerror=null;this.src='img/icons/gamepad_outline.svg'">
+            <img class="ctrl-type-icon" src="img/icons/ctrl-${esc(ctrlArt)}.svg" alt="${esc(ctrlLabel)}" title="${esc(ctrlLabel)}">
             <div class="ctrl-info">
               <span class="ctrl-name"><span class="ctrl-dot ${controllerDotClass(ok, stateKey)}"></span>${esc(ctrlHeading)} · ${esc(ctrlLabel)}${backendChip}${staleTag}</span>
               <span class="ctrl-meta">${esc(ctrl.deviceName)} · ${esc(serialLabel)} ${ctrl.serialNo} · <span class="ctrl-state state-${esc(stateKey)}">${esc(stateText)}</span>${controllerNotes(ctrl)}</span>
@@ -793,7 +833,10 @@ async function disconnectConn(connId, btn) {
 function updatePinPanel(s) {
   const cur = document.getElementById('pin-current');
   const prev = document.getElementById('pin-previous');
-  if (cur) cur.textContent = (s && s.currentPin) ? s.currentPin : '-';
+  const copyBtn = document.getElementById('btn-copy-pin');
+  const hasPin = !!(s && s.currentPin);
+  if (cur) cur.textContent = hasPin ? s.currentPin : '-';
+  if (copyBtn) copyBtn.disabled = !hasPin;
   if (prev) prev.textContent = (s && s.previousPin) ? s.previousPin : '-';
   const hint = document.getElementById('pin-hint');
   if (!hint) return;
@@ -807,12 +850,23 @@ function updatePinPanel(s) {
   hint.textContent = t('pin.hint.active', [mm + ':' + ss]);
 }
 
+let knownPairRequestIds = new Set();
+
 // One row per in-flight request; the operator compares the PIN against the
 // device's screen and accepts/declines.
 function updatePairRequests(list) {
   const section = document.getElementById('pair-request-section');
   const el = document.getElementById('pair-request-list');
   const reqs = Array.isArray(list) ? list : [];
+
+  const live = document.getElementById('pair-request-live');
+  const newlyArrived = reqs.filter(r => r && r.deviceId && !knownPairRequestIds.has(r.deviceId));
+  knownPairRequestIds = new Set(reqs.filter(r => r && r.deviceId).map(r => r.deviceId));
+  if (live && newlyArrived.length > 0) {
+    const first = newlyArrived[0];
+    const who = first.deviceName || first.clientIP || first.deviceId;
+    live.textContent = t('pairreq.live.arrived', [who, first.pin || '']);
+  }
 
   const badge = document.getElementById('pair-badge');
   if (badge) {
@@ -1013,6 +1067,8 @@ function renderBackendAlert(backend) {
     const guide = document.getElementById('backend-guide');
     if (guide) guide.style.display = 'none';
     backendGuideOpen = false;
+    const toggleBtn = document.getElementById('backend-guide-toggle');
+    if (toggleBtn) toggleBtn.setAttribute('aria-expanded', 'false');
     return;
   }
 
@@ -1063,12 +1119,28 @@ function guideTitleHtml(icon, title) {
 }
 
 function guideStepsHtml(err) {
+  const copyLabel = esc(t('common.copy'));
+  const copyAria = esc(t('backend.guide.copy-cmd.label'));
   return (err.steps || []).map(s => {
     let inner = esc(s.text);
-    if (s.command) inner += `<pre class="guide-cmd">${esc(s.command)}</pre>`;
+    if (s.command) {
+      inner += `<div class="guide-cmd-row">` +
+               `<pre class="guide-cmd">${esc(s.command)}</pre>` +
+               `<button class="btn btn-undo btn-copy" type="button" data-act="copy-guide-cmd" aria-label="${copyAria}">${copyLabel}</button>` +
+               `</div>`;
+    }
     if (s.url)     inner += ` <a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.url)}</a>`;
     return `<li>${inner}</li>`;
   }).join('');
+}
+
+function handleBackendGuideClick(e) {
+  const btn = e.target.closest('button[data-act="copy-guide-cmd"]');
+  if (!btn) return;
+  const row = btn.closest('.guide-cmd-row');
+  const pre = row ? row.querySelector('.guide-cmd') : null;
+  const cmd = pre ? pre.textContent.trim() : '';
+  if (cmd) copyTextWithFeedback(cmd, t('backend.guide.cmd-copied'));
 }
 
 function populateBackendGuide(err, icon, extras) {
@@ -1316,7 +1388,9 @@ function handleDriverBannerClick(e) {
 function openBackendGuide() {
   toggleBackendGuide();
   const guide = document.getElementById('backend-guide');
-  if (guide && backendGuideOpen) guide.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  if (guide && backendGuideOpen) {
+    guide.scrollIntoView({ behavior: preferredScrollBehavior(), block: 'nearest' });
+  }
 }
 
 async function checkBackendStatus() {
@@ -1334,6 +1408,7 @@ function toggleBackendGuide() {
   const btn   = document.getElementById('backend-guide-toggle');
   if (guide) guide.style.display = backendGuideOpen ? 'block' : 'none';
   if (btn) {
+    btn.setAttribute('aria-expanded', backendGuideOpen ? 'true' : 'false');
     const label = esc(t('backend.guide.toggle'));
     btn.innerHTML = backendGuideOpen
       ? '<span>' + label + '</span> <img src="img/icons/chevron_down.svg" alt="" class="emoji-icon">'

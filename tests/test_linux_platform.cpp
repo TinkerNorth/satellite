@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "../src/platform/linux/config.h"
+#include "../src/platform/linux/desktop_exec.h"
 #include "../src/platform/linux/gamepad_adapter.h"
 #include "../src/platform/linux/netlink_rejoin.h"
 #include "../src/platform/linux/update_helper_script.h"
@@ -344,6 +345,35 @@ static void testAutoStartEnable() {
 
     TEST("setAutoStart(true): opts into GNOME autostart");
     EXPECT(body.find("X-GNOME-Autostart-enabled=true") != std::string::npos);
+}
+
+static void testAutoStartAppImageAndQuoting() {
+    TempXdg tmp;
+    const std::string desktop = tmp.path + "/autostart/satellite.desktop";
+    const char* prior = getenv("APPIMAGE");
+    const std::optional<std::string> saved =
+        prior != nullptr ? std::optional<std::string>(prior) : std::nullopt;
+
+    setenv("APPIMAGE", "/home/user/My Apps/Satellite 2.5.0.AppImage", 1);
+    setAutoStart(true);
+    const std::string body = slurp(desktop);
+    setAutoStart(false);
+
+    if (saved.has_value()) {
+        setenv("APPIMAGE", saved->c_str(), 1);
+    } else {
+        unsetenv("APPIMAGE");
+    }
+
+    TEST("setAutoStart(true): prefers $APPIMAGE and quotes spaced paths");
+    EXPECT(body.find("Exec=\"/home/user/My Apps/Satellite 2.5.0.AppImage\"\n") !=
+           std::string::npos);
+
+    TEST("desktop_exec: escapes quotes, dollar signs, backticks, backslashes, and percent signs");
+    EXPECT_EQ(satellite::linuxos::resolveAutostartExec(nullptr, "/opt/My Apps/satellite"),
+              std::string("\"/opt/My Apps/satellite\""));
+    EXPECT_EQ(satellite::linuxos::escapeDesktopExecArg("/tmp/a \"b\" $c `d` \\e %f"),
+              std::string("\"/tmp/a \\\"b\\\" \\$c \\`d\\` \\\\e %%f\""));
 }
 
 static void testAutoStartDisable() {
@@ -874,6 +904,7 @@ int main() {
         testDiscoveryBroadcastConfig();
         testLoadConfigMissingFile();
         testAutoStartEnable();
+        testAutoStartAppImageAndQuoting();
         testAutoStartDisable();
         testAutoStartIdempotent();
         testGetExeDir();
