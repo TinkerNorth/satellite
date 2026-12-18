@@ -16,6 +16,7 @@ struct TrayStatusInput {
     int activeControllers = 0;
     int maxControllers = MAX_BACKEND_CONTROLLERS;
     int udpPort = DEFAULT_UDP_PORT;
+    int clientPort = DEFAULT_CLIENT_PORT;
     int webPort = DEFAULT_WEB_PORT;
     size_t pendingPairRequests = 0;
     bool updateReady = false;
@@ -58,9 +59,9 @@ inline std::string formatTrayStatusLine(const TrayStatusInput& in) {
 }
 
 // Live hover tooltip shared across Windows, macOS, and Linux trays:
-//   Satellite · 2 / 16 · UDP :9876, Web :9877
-//   Satellite · idle · UDP :9876, Web :9877
-//   Satellite · Stopped · UDP :9876, Web :9877
+//   Satellite · 2 / 16 · UDP :9876, API :9443, Web :9877
+//   Satellite · idle · UDP :9876, API :9443, Web :9877
+//   Satellite · Stopped · UDP :9876, API :9443, Web :9877
 inline std::string formatTrayTooltip(const TrayStatusInput& in) {
     const int maxSlots = in.maxControllers > 0 ? in.maxControllers : MAX_BACKEND_CONTROLLERS;
     const int active = std::clamp(in.activeControllers, 0, maxSlots);
@@ -78,7 +79,8 @@ inline std::string formatTrayTooltip(const TrayStatusInput& in) {
         tip += std::to_string(in.pendingPairRequests) + " pairing";
     }
     tip += kMiddleDot;
-    tip += "UDP :" + std::to_string(in.udpPort) + ", Web :" + std::to_string(in.webPort);
+    tip += "UDP :" + std::to_string(in.udpPort) + ", API :" + std::to_string(in.clientPort) +
+           ", Web :" + std::to_string(in.webPort);
     return tip;
 }
 

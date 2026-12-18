@@ -703,7 +703,7 @@ textarea:focus-visible,
 
 .btn-copy {
   padding: var(--dish-s1) var(--dish-s4);
-  min-height: 28px;
+  min-height: var(--dish-size-target-pointer);
   font-size: var(--dish-type-caption-size);
   line-height: var(--dish-type-caption-line);
   flex-shrink: 0;

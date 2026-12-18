@@ -40,6 +40,7 @@ static NSString* const kPairDeclineActionId = @"com.tinkernorth.satellite.pair.d
 - (void)quit:(id)sender;
 - (void)populateMenu:(NSMenu*)menu;
 - (void)refreshStatusItem;
+- (void)openLocalPath:(NSString*)path;
 @end
 
 static NSStatusItem* g_statusItem = nil;
@@ -161,7 +162,15 @@ static void promptForPairing(const std::string& deviceId) {
     std::string name, ip, pin;
     int secs = 0;
     // Re-snapshot: the request may have expired or been handled since delivery.
-    if (!pairRequestSnapshot(deviceId, name, ip, pin, secs)) return;
+    // Open the dashboard and refresh the status item so clicking a stale
+    // notification never silently does nothing.
+    if (!pairRequestSnapshot(deviceId, name, ip, pin, secs)) {
+        if (g_target != nil) {
+            [g_target openLocalPath:@"/dashboard"];
+            [g_target refreshStatusItem];
+        }
+        return;
+    }
 
     NSAlert* alert = [[NSAlert alloc] init];
     alert.messageText =
@@ -210,6 +219,7 @@ static void promptForPairing(const std::string& deviceId) {
     if (g_configStore) {
         const std::shared_ptr<const Config> cfg = g_configStore->current();
         in.udpPort = cfg->udpPort;
+        in.clientPort = DEFAULT_CLIENT_PORT;
         in.webPort = cfg->webPort;
     }
     in.pendingPairRequests = pendingPairRequests().size();
@@ -436,7 +446,17 @@ static void promptForPairing(const std::string& deviceId) {
     // Acknowledged before any modal alert: the system expects the handler
     // back promptly, and an alert can run for as long as the operator takes.
     completionHandler();
-    if (devId == nil) return;
+    if (devId == nil) {
+        if ([actionId isEqualToString:UNNotificationDefaultActionIdentifier]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+              if (g_target != nil) {
+                  [g_target openLocalPath:@"/dashboard"];
+                  [g_target refreshStatusItem];
+              }
+            });
+        }
+        return;
+    }
     std::string deviceId([devId UTF8String]);
     if ([actionId isEqualToString:kPairAcceptActionId]) {
         dispatch_async(dispatch_get_main_queue(), ^{

@@ -64,18 +64,20 @@ static void testTooltip() {
     active.activeControllers = 2;
     active.maxControllers = 16;
     active.udpPort = 9876;
+    active.clientPort = 9443;
     active.webPort = 9877;
     EXPECT_EQ(formatTrayTooltip(active),
-              std::string("Satellite \xC2\xB7 2 / 16 \xC2\xB7 UDP :9876, Web :9877"));
+              std::string("Satellite \xC2\xB7 2 / 16 \xC2\xB7 UDP :9876, API :9443, Web :9877"));
 
     TEST("tray tooltip: idle listening with custom ports");
     TrayStatusInput idle;
     idle.listening = true;
     idle.activeControllers = 0;
     idle.udpPort = 12345;
+    idle.clientPort = 9555;
     idle.webPort = 8080;
     EXPECT_EQ(formatTrayTooltip(idle),
-              std::string("Satellite \xC2\xB7 idle \xC2\xB7 UDP :12345, Web :8080"));
+              std::string("Satellite \xC2\xB7 idle \xC2\xB7 UDP :12345, API :9555, Web :8080"));
 
     TEST("tray tooltip: stopped state");
     TrayStatusInput stopped;
@@ -83,15 +85,14 @@ static void testTooltip() {
     stopped.udpPort = 9876;
     stopped.webPort = 9877;
     EXPECT_EQ(formatTrayTooltip(stopped),
-              std::string("Satellite \xC2\xB7 Stopped \xC2\xB7 UDP :9876, Web :9877"));
+              std::string("Satellite \xC2\xB7 Stopped \xC2\xB7 UDP :9876, API :9443, Web :9877"));
 
     TEST("tray tooltip: includes pending pairing count and stays within Win32 szTip limit");
     TrayStatusInput pairing = active;
     pairing.pendingPairRequests = 2;
     const std::string tip = formatTrayTooltip(pairing);
-    EXPECT_EQ(
-        tip,
-        std::string("Satellite \xC2\xB7 2 / 16 \xC2\xB7 2 pairing \xC2\xB7 UDP :9876, Web :9877"));
+    EXPECT_EQ(tip, std::string("Satellite \xC2\xB7 2 / 16 \xC2\xB7 2 pairing \xC2\xB7 UDP :9876, "
+                               "API :9443, Web :9877"));
     EXPECT(tip.size() < 127);
 }
 

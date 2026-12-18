@@ -158,8 +158,7 @@ static void onToggleAutoStart(GtkCheckMenuItem* item, gpointer) {
         return true;
     });
     setAutoStart(enable);
-    logMsg(LogLevel::INFO, "tray",
-           std::string("Launch at Login set to ") + (enable ? "on" : "off"));
+    logMsg(LogLevel::INFO, "tray", std::string("Start at login set to ") + (enable ? "on" : "off"));
 }
 
 // Native GTK Accept/Decline dialog with Decline as the default response,
@@ -277,6 +276,7 @@ buildTrayStatus(const TrayContext& ctx, const std::vector<PairRequestView>& pair
     if (g_configStore) {
         const std::shared_ptr<const Config> cfg = g_configStore->current();
         in.udpPort = cfg->udpPort;
+        in.clientPort = DEFAULT_CLIENT_PORT;
         in.webPort = cfg->webPort;
     }
     in.pendingPairRequests = pairReqs.size();
@@ -550,7 +550,7 @@ bool addTrayIcon(UpdateService& updates, SessionService& sessions) {
     g_signal_connect(g_mouseControlItem, "toggled", G_CALLBACK(onToggleMouseControl), &sessions);
     gtk_menu_shell_append(shell, g_mouseControlItem);
 
-    g_autoStartItem = gtk_check_menu_item_new_with_label("Launch at Login");
+    g_autoStartItem = gtk_check_menu_item_new_with_label("Start at login");
     g_lastAutoStart = cfg->autoStart;
     g_syncingAutoStartItem = true;
     gtk_check_menu_item_set_active(

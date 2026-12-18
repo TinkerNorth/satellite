@@ -76,8 +76,18 @@ static std::string launchAgentPath() {
 // REAL launchd override database (keyed by label, not by path).
 #ifdef SATELLITE_BUILD_TESTS
 static void launchctlSetLoaded(bool /*load*/, const std::string& /*plist*/) {}
-static bool trySetMainAppLoginItem(bool /*enable*/) { return false; }
-static bool tryGetMainAppLoginItem(bool& /*outEnabled*/) { return false; }
+static bool (*g_testSetLoginItem)(bool) = nullptr;
+static bool (*g_testGetLoginItem)(bool&) = nullptr;
+void setMainAppLoginItemHooksForTest(bool (*setFn)(bool), bool (*getFn)(bool&)) {
+    g_testSetLoginItem = setFn;
+    g_testGetLoginItem = getFn;
+}
+static bool trySetMainAppLoginItem(bool enable) {
+    return g_testSetLoginItem != nullptr && g_testSetLoginItem(enable);
+}
+static bool tryGetMainAppLoginItem(bool& outEnabled) {
+    return g_testGetLoginItem != nullptr && g_testGetLoginItem(outEnabled);
+}
 #else
 static bool trySetMainAppLoginItem(bool enable) {
     return satellite::macos::setMainAppLoginItem(enable);
@@ -168,7 +178,7 @@ void setAutoStart(bool enable) {
 
 bool getAutoStart() {
     bool managed = false;
-    if (tryGetMainAppLoginItem(managed)) return managed;
+    if (tryGetMainAppLoginItem(managed) && managed) return true;
     struct stat st{};
     return stat(launchAgentPath().c_str(), &st) == 0;
 }

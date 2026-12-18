@@ -643,6 +643,71 @@ static void testNarrowPrivateFiles() {
     private_files_cases::run(tmp.path);
 }
 
+static void testAutoStartLegacyPlistUpgradeWithManagedLoginItem() {
+    TempHome tmp;
+    const std::string plist = tmp.path + "/Library/LaunchAgents/com.tinkernorth.satellite.plist";
+
+    struct FakeSmState {
+        bool enabled = false;
+        int setCalls = 0;
+    };
+    static FakeSmState fake{};
+    fake = FakeSmState{};
+
+    struct HookGuard {
+        HookGuard() {
+            setMainAppLoginItemHooksForTest(
+                [](bool enable) {
+                    fake.enabled = enable;
+                    fake.setCalls++;
+                    return true;
+                },
+                [](bool& outEnabled) {
+                    outEnabled = fake.enabled;
+                    return true;
+                });
+        }
+        ~HookGuard() { setMainAppLoginItemHooksForTest(nullptr, nullptr); }
+    };
+
+    // Simulate a v2.4 -> v2.5 upgrade: legacy LaunchAgent plist already exists
+    // on disk while SMAppService has not yet been registered (managed == false).
+    setAutoStart(true);
+    EXPECT(fileExists(plist));
+
+    {
+        HookGuard guard;
+        TEST("getAutoStart: reports true when SMAppService is off but legacy LaunchAgent plist "
+             "still exists");
+        EXPECT_EQ(getAutoStart(), true);
+
+        TEST("setAutoStart(false): unregisters SMAppService and removes legacy LaunchAgent plist");
+        setAutoStart(false);
+        EXPECT(!fileExists(plist));
+        EXPECT_EQ(getAutoStart(), false);
+        EXPECT_EQ(fake.setCalls, 1);
+
+        TEST("setAutoStart(true): migrates to SMAppService and cleans up any legacy plist");
+        // Put back a legacy plist to verify enabling removes it (no double-launch).
+        setMainAppLoginItemHooksForTest(nullptr, nullptr);
+        setAutoStart(true);
+        EXPECT(fileExists(plist));
+        setMainAppLoginItemHooksForTest(
+            [](bool enable) {
+                fake.enabled = enable;
+                fake.setCalls++;
+                return true;
+            },
+            [](bool& outEnabled) {
+                outEnabled = fake.enabled;
+                return true;
+            });
+        setAutoStart(true);
+        EXPECT(!fileExists(plist));
+        EXPECT_EQ(getAutoStart(), true);
+    }
+}
+
 static void testBundleInfoPlistTemplate() {
     const std::string plist = slurp(MACOS_INFO_PLIST_IN);
     TEST("macOS Info.plist template: declares LSUIElement=true and NSHumanReadableCopyright");
@@ -672,6 +737,7 @@ int main() {
         testAutoStartEnable();
         testAutoStartDisable();
         testAutoStartIdempotent();
+        testAutoStartLegacyPlistUpgradeWithManagedLoginItem();
         testBundleInfoPlistTemplate();
         testGetExeDir();
         testGetCurrentDate();

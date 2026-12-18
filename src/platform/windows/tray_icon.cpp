@@ -118,6 +118,7 @@ satellite::tray::TrayStatusInput currentStatus() {
     if (g_configStore) {
         const std::shared_ptr<const Config> cfg = g_configStore->current();
         in.udpPort = cfg->udpPort;
+        in.clientPort = DEFAULT_CLIENT_PORT;
         in.webPort = cfg->webPort;
     }
     return in;

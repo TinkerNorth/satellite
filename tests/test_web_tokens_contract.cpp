@@ -883,6 +883,10 @@ static void test_best_in_class_os_web_craft_contracts() {
     EXPECT(skipRule.find("env(safe-area-inset-left)") != std::string::npos);
     EXPECT(!cssBlock(css, "\nbody.modal-open").empty());
 
+    const std::string copyBtnRule = cssBlock(css, "\n.btn-copy");
+    EXPECT(!copyBtnRule.empty());
+    EXPECT(copyBtnRule.find("min-height: var(--dish-size-target-pointer);") != std::string::npos);
+
     const std::string coarseBlock = cssBlock(css, "\n@media (pointer: coarse)");
     EXPECT(coarseBlock.find(".btn-copy") != std::string::npos);
     EXPECT(coarseBlock.find(".skip-link") != std::string::npos);
