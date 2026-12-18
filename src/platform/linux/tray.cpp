@@ -202,9 +202,10 @@ static void showPairingDialogGtk(const std::string& deviceId) {
     }
 }
 
-static void onReviewPairingItem(GtkMenuItem* item, gpointer) {
-    const auto* rawId = static_cast<const char*>(
-        g_object_get_data(gobjectCast<GObject>(item, G_TYPE_OBJECT), "device-id"));
+static void freeDeviceIdData(gpointer data, GClosure*) { g_free(data); }
+
+static void onReviewPairingItem(GtkMenuItem*, gpointer data) {
+    const auto* rawId = static_cast<const char*>(data);
     if (rawId == nullptr || rawId[0] == '\0') {
         openLocalUrl("/dashboard");
         return;
@@ -235,9 +236,9 @@ static void syncPairMenuItems(const std::vector<PairRequestView>& reqs) {
         const std::string label = "Pairing: " + (r.deviceName.empty() ? r.clientIP : r.deviceName) +
                                   " (" + r.clientIP + ")\xE2\x80\xA6";
         GtkWidget* item = gtk_menu_item_new_with_label(label.c_str());
-        g_object_set_data_full(gobjectCast<GObject>(item, G_TYPE_OBJECT), "device-id",
-                               g_strdup(r.deviceId.c_str()), g_free);
-        g_signal_connect(item, "activate", G_CALLBACK(onReviewPairingItem), nullptr);
+        g_signal_connect_data(item, "activate", G_CALLBACK(onReviewPairingItem),
+                              g_strdup(r.deviceId.c_str()), freeDeviceIdData,
+                              static_cast<GConnectFlags>(0));
         gtk_menu_shell_insert(shell, item, insertPos++);
         gtk_widget_show(item);
         g_pairMenuItems.push_back(item);
