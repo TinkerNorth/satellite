@@ -263,7 +263,7 @@ void testBoundedHttpThreadPoolsAndConcurrentApiBurst() {
     EXPECT_EQ(satellite::ADMIN_HTTP_MAX_THREADS, size_t{16});
     EXPECT_EQ(satellite::CLIENT_HTTP_BASE_THREADS, size_t{1});
     EXPECT_EQ(satellite::CLIENT_HTTP_MAX_THREADS, size_t{8});
-    EXPECT(satellite::ADMIN_HTTP_MAX_THREADS > STREAM_CAP);
+    static_assert(satellite::ADMIN_HTTP_MAX_THREADS > STREAM_CAP);
 
     Rig rig;
     EXPECT(rig.up());
