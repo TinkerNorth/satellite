@@ -1,31 +1,34 @@
 let debugTimer = null;
 let debugBackendTimer = null;
+let debugActive = false;
 let prevSnap = null;
 let prevTime = null;
 const rxHistory = [];
 const txHistory = [];
 const MAX_HISTORY = 60;
 let debugRowsBuilt = false;
+const debugRowNodes = new Map();
+let debugChartDom = null;
 let lastDebugBackends = null;
 
 const DEBUG_POLL_MS = 500;
 const DEBUG_BACKEND_POLL_MS = 10000;
 
 function dashIfNull(v) {
-  return (v === null || v === undefined) ? '—' : v;
+  return (v === null || v === undefined) ? '-' : v;
 }
 
 function count(v) {
-  return (typeof v === 'number') ? v.toLocaleString() : '—';
+  return (typeof v === 'number') ? v.toLocaleString() : '-';
 }
 
 function countCls(v, cls) {
-  if (typeof v !== 'number') return { text: '—', cls: '' };
+  if (typeof v !== 'number') return { text: '-', cls: '' };
   return { text: v.toLocaleString(), cls: v > 0 ? cls : 'debug-ok' };
 }
 
 function bytesText(v) {
-  if (typeof v !== 'number') return '—';
+  if (typeof v !== 'number') return '-';
   if (v < 1024) return v + ' B';
   if (v < 1024 * 1024) return (v / 1024).toFixed(1) + ' KB';
   if (v < 1024 * 1024 * 1024) return (v / (1024 * 1024)).toFixed(2) + ' MB';
@@ -33,16 +36,16 @@ function bytesText(v) {
 }
 
 function usText(v) {
-  return (typeof v === 'number') ? v.toLocaleString() + ' µs' : '—';
+  return (typeof v === 'number') ? v.toLocaleString() + ' µs' : '-';
 }
 
 function boolText(v) {
-  if (typeof v !== 'boolean') return '—';
+  if (typeof v !== 'boolean') return '-';
   return v ? t('debug.value.yes') : t('debug.value.no');
 }
 
 function boolRow(v, goodWhenTrue) {
-  if (typeof v !== 'boolean') return { text: '—', cls: '' };
+  if (typeof v !== 'boolean') return { text: '-', cls: '' };
   const good = goodWhenTrue ? v : !v;
   return { text: boolText(v), cls: good ? 'debug-ok' : 'debug-warn' };
 }
@@ -87,6 +90,8 @@ const DEBUG_GROUPS = [
       { id: 'tx-speaker', k: 'debug.tx.speaker', v: d => count(sub(d, 'tx').speakerAudio) },
       { id: 'tx-haptic', k: 'debug.tx.haptic', v: d => count(sub(d, 'tx').hapticAudio) },
       { id: 'tx-micled', k: 'debug.tx.mic-led', v: d => count(sub(d, 'tx').micLed) },
+      { id: 'tx-pointer-refused', k: 'debug.tx.pointer-refused',
+        v: d => count(sub(d, 'tx').pointerRefused) },
       { id: 'tx-close', k: 'debug.tx.session-close', v: d => count(sub(d, 'tx').sessionClose) },
     ],
   },
@@ -191,7 +196,7 @@ const DEBUG_GROUPS = [
       { id: 'h-uiaccess', k: 'debug.host.ui-access', v: d => boolText(d.uiAccess) },
       { id: 'h-conns', k: 'debug.host.connections', v: d => count(d.connections) },
       { id: 'h-ctrls', k: 'debug.host.controllers', v: d => {
-          if (typeof d.controllers !== 'number') return '—';
+          if (typeof d.controllers !== 'number') return '-';
           return d.controllers + ' / ' + (d.maxControllers || 16);
         } },
     ],
@@ -203,55 +208,74 @@ function buildDebugRows() {
   if (!host) return;
   let html = '';
   for (const g of DEBUG_GROUPS) {
-    html += '<div class="section"><h2 class="section-title">' + esc(t(g.title)) + '</h2>' +
-            '<div class="debug-grid">';
+    html += '<section class="surface-card debug-group-card"><h2 class="section-title">' + esc(t(g.title)) + '</h2>' +
+            '<div class="debug-kv-list">';
     for (const row of g.rows) {
       html += '<div class="debug-stat">' +
               '<span class="debug-stat-label">' + esc(t(row.k)) + '</span>' +
-              '<span class="debug-stat-value" id="d-' + row.id + '">—</span>' +
+              '<span class="debug-stat-value" id="d-' + row.id + '">-</span>' +
               '</div>';
     }
-    html += '</div></div>';
+    html += '</div></section>';
   }
   host.innerHTML = html;
+  debugRowNodes.clear();
+  for (const g of DEBUG_GROUPS) {
+    for (const row of g.rows) {
+      const el = document.getElementById('d-' + row.id);
+      if (el) debugRowNodes.set(row.id, el);
+    }
+  }
   debugRowsBuilt = true;
+}
+
+function patchClass(el, cls) {
+  if (el && el.className !== cls) el.className = cls;
 }
 
 function applyDebugRows(d, rates) {
   for (const g of DEBUG_GROUPS) {
     for (const row of g.rows) {
-      const el = document.getElementById('d-' + row.id);
+      const el = debugRowNodes.get(row.id) || document.getElementById('d-' + row.id);
       if (!el) continue;
       let out;
       try {
         out = row.v(d, rates);
       } catch (e) {
-        out = '—';
+        out = '-';
       }
       if (out && typeof out === 'object') {
-        el.textContent = out.text;
-        el.className = 'debug-stat-value' + (out.cls ? ' ' + out.cls : '');
+        patchText(el, String(out.text));
+        patchClass(el, 'debug-stat-value' + (out.cls ? ' ' + out.cls : ''));
       } else {
-        el.textContent = String(out);
-        el.className = 'debug-stat-value';
+        patchText(el, String(out));
+        patchClass(el, 'debug-stat-value');
       }
     }
   }
 }
 
 function initDebug() {
+  debugActive = true;
   prevSnap = null;
   prevTime = null;
   rxHistory.length = 0;
   txHistory.length = 0;
+  debugChartDom = null;
   const chart = document.getElementById('d-chart');
   if (chart) chart.textContent = '';
   if (!debugRowsBuilt) buildDebugRows();
-  startDebugPolling();
+  if (!document.hidden) startDebugPolling();
+}
+
+function leaveDebug() {
+  debugActive = false;
+  stopDebugPolling();
 }
 
 function startDebugPolling() {
   stopDebugPolling();
+  if (!debugActive || document.hidden) return;
   pollDebug();
   pollDebugBackends();
   debugTimer = setInterval(pollDebug, DEBUG_POLL_MS);
@@ -262,6 +286,16 @@ function stopDebugPolling() {
   if (debugTimer) { clearInterval(debugTimer); debugTimer = null; }
   if (debugBackendTimer) { clearInterval(debugBackendTimer); debugBackendTimer = null; }
 }
+
+function onDebugVisibilityChange() {
+  if (document.hidden) {
+    stopDebugPolling();
+  } else if (debugActive) {
+    startDebugPolling();
+  }
+}
+
+document.addEventListener('visibilitychange', onDebugVisibilityChange);
 
 function debugRates(d, now) {
   const r = { rxPps: 0, txPps: 0, submitPps: 0, eventPps: 0 };
@@ -287,34 +321,30 @@ function backendStateFor(d) {
 }
 
 function renderPipeline(d, rates) {
-  const setText = (id, text) => {
-    const el = document.getElementById(id);
-    if (el) el.textContent = text;
-  };
-  setText('d-rx-pps', rates.rxPps + ' pps');
-  setText('d-tx-pps', rates.txPps + ' pps');
-  setText('d-submit-pps', rates.submitPps + ' pps');
-  setText('d-event-pps', rates.eventPps + ' pps');
-  setText('d-client-ip',
-          (d.senderIP && d.senderIP !== 'none') ? d.senderIP : t('debug.sender.none'));
-  setText('d-status', d.listening ? t('debug.status.active') : t('debug.status.stopped'));
+  const setVal = (id, text) => patchText(document.getElementById(id), text);
+  setVal('d-rx-pps', rates.rxPps + ' pps');
+  setVal('d-tx-pps', rates.txPps + ' pps');
+  setVal('d-submit-pps', rates.submitPps + ' pps');
+  setVal('d-event-pps', rates.eventPps + ' pps');
+  setVal('d-client-ip',
+         (d.senderIP && d.senderIP !== 'none') ? d.senderIP : t('debug.sender.none'));
+  setVal('d-status', d.listening ? t('debug.status.active') : t('debug.status.stopped'));
 
   const beLabel = document.getElementById('pipe-backend-label');
   const beIcon = document.getElementById('pipe-backend-icon');
   const copy = (d.backend && typeof backendCopy === 'function') ? backendCopy(d.backend.id) : null;
-  if (beLabel && copy && copy.pipelineLabel) beLabel.textContent = copy.pipelineLabel;
-  if (beIcon && copy && copy.icon) beIcon.src = copy.icon;
+  if (beLabel && copy && copy.pipelineLabel) patchText(beLabel, copy.pipelineLabel);
+  if (beIcon && copy && copy.icon && beIcon.getAttribute('src') !== copy.icon) {
+    beIcon.src = copy.icon;
+  }
 
   const beState = backendStateFor(d);
-  setText('d-backend-state',
-          beState === 'error' ? t('debug.status.unavailable')
-                              : (beState === 'active' ? t('debug.status.active')
-                                                      : t('debug.status.idle')));
+  setVal('d-backend-state',
+         beState === 'error' ? t('debug.status.unavailable')
+                             : (beState === 'active' ? t('debug.status.active')
+                                                     : t('debug.status.idle')));
 
-  const cls = (id, name) => {
-    const el = document.getElementById(id);
-    if (el) el.className = name;
-  };
+  const cls = (id, name) => patchClass(document.getElementById(id), name);
   const flowing = d.listening && rates.rxPps > 0;
   const stage = d.listening ? (flowing ? ' pipe-active' : ' pipe-idle') : '';
   cls('pipe-client', 'pipe-stage' + stage);
@@ -328,11 +358,13 @@ function renderPipeline(d, rates) {
 }
 
 async function pollDebug() {
+  if (!debugActive || document.hidden) return;
   let d;
   try {
     const r = await fetch('/api/debug');
-    if (!r.ok) return;
+    if (!r.ok || !debugActive) return;
     d = await r.json();
+    if (!debugActive) return;
   } catch (e) {
     return;
   }
@@ -352,10 +384,12 @@ async function pollDebug() {
 }
 
 async function pollDebugBackends() {
+  if (!debugActive || document.hidden) return;
   try {
     const r = await fetch('/api/backend/status');
-    if (!r.ok) return;
+    if (!r.ok || !debugActive) return;
     const d = await r.json();
+    if (!debugActive) return;
     lastDebugBackends = Array.isArray(d.backends) ? d.backends : (d.id ? [d] : []);
     renderDebugBackends();
   } catch (e) { /* keep the last snapshot on screen */ }
@@ -364,7 +398,7 @@ async function pollDebugBackends() {
 function backendDisplayName(b) {
   const copy = (typeof backendCopy === 'function') ? backendCopy(b.id) : null;
   if (copy && copy.title) return copy.title;
-  return b.displayName || b.id || '—';
+  return b.displayName || b.id || '-';
 }
 
 function backendStatusChip(b) {
@@ -384,7 +418,7 @@ function renderDebugBackends() {
   if (!host) return;
   const list = lastDebugBackends;
   if (!Array.isArray(list) || list.length === 0) {
-    host.innerHTML = '<p class="hint">' + esc(t('debug.backends.none')) + '</p>';
+    setHTML(host, '<p class="hint">' + esc(t('debug.backends.none')) + '</p>');
     return;
   }
   let html = '';
@@ -409,29 +443,57 @@ function renderDebugBackends() {
             '</div>' +
             '<div class="debug-backend-right">' +
             '<span class="debug-stat-value ' + chip.cls + '">' + esc(chip.text) + '</span>' +
-            '<span class="debug-backend-version">' + esc(b.driverVersion || '—') + bundled +
+            '<span class="debug-backend-version">' + esc(b.driverVersion || '-') + bundled +
             '</span>' +
             '</div></div>';
   }
-  host.innerHTML = html;
+  setHTML(host, html);
 }
 
-function chartColumns(rxMax, txMax) {
-  const half = 34;
-  let html = '';
-  for (let i = 0; i < rxHistory.length; i++) {
-    const rh = Math.max(1, Math.round((rxHistory[i] / rxMax) * half));
-    const th = Math.max(1, Math.round((txHistory[i] / txMax) * half));
-    html += '<div class="chart-col">' +
-            '<div class="chart-half-up">' +
-            '<div class="chart-seg chart-seg-rx" style="height:' + rh + 'px" title="' +
-            rxHistory[i] + ' pps"></div></div>' +
-            '<div class="chart-half-down">' +
-            '<div class="chart-seg chart-seg-tx" style="height:' + th + 'px" title="' +
-            txHistory[i] + ' pps"></div></div>' +
-            '</div>';
-  }
-  return html;
+function ensureChartDom(chart) {
+  if (debugChartDom && debugChartDom.host === chart) return debugChartDom;
+  chart.textContent = '';
+
+  const scale = document.createElement('div');
+  scale.className = 'chart-scale';
+  const scaleRx = document.createElement('span');
+  scaleRx.className = 'chart-scale-rx';
+  const scaleTx = document.createElement('span');
+  scaleTx.className = 'chart-scale-tx';
+  scale.appendChild(scaleRx);
+  scale.appendChild(scaleTx);
+
+  const colsWrap = document.createElement('div');
+  colsWrap.className = 'chart-cols';
+
+  chart.appendChild(scale);
+  chart.appendChild(colsWrap);
+
+  debugChartDom = { host: chart, scaleRx, scaleTx, colsWrap, cols: [] };
+  return debugChartDom;
+}
+
+function appendChartColumn(dom) {
+  const col = document.createElement('div');
+  col.className = 'chart-col';
+  const up = document.createElement('div');
+  up.className = 'chart-half-up';
+  const rxEl = document.createElement('div');
+  rxEl.className = 'chart-seg chart-seg-rx';
+  up.appendChild(rxEl);
+
+  const down = document.createElement('div');
+  down.className = 'chart-half-down';
+  const txEl = document.createElement('div');
+  txEl.className = 'chart-seg chart-seg-tx';
+  down.appendChild(txEl);
+
+  col.appendChild(up);
+  col.appendChild(down);
+  dom.colsWrap.appendChild(col);
+  const entry = { rxEl, txEl, rxH: -1, txH: -1, rxTitle: '', txTitle: '' };
+  dom.cols.push(entry);
+  return entry;
 }
 
 function renderChart() {
@@ -439,16 +501,41 @@ function renderChart() {
   if (!chart || rxHistory.length === 0) return;
   const rxMax = Math.max(...rxHistory, 1);
   const txMax = Math.max(...txHistory, 1);
-  chart.innerHTML =
-    '<div class="chart-scale">' +
-    '<span class="chart-scale-rx">' + esc(t('debug.chart.in')) + ' ' + rxMax + ' pps</span>' +
-    '<span class="chart-scale-tx">' + esc(t('debug.chart.out')) + ' ' + txMax + ' pps</span>' +
-    '</div>' +
-    '<div class="chart-cols">' + chartColumns(rxMax, txMax) + '</div>';
+  const dom = ensureChartDom(chart);
+
+  patchText(dom.scaleRx, t('debug.chart.in') + ' ' + rxMax + ' pps');
+  patchText(dom.scaleTx, t('debug.chart.out') + ' ' + txMax + ' pps');
+
+  const half = 34;
+  while (dom.cols.length < rxHistory.length) appendChartColumn(dom);
+  for (let i = 0; i < rxHistory.length; i++) {
+    const col = dom.cols[i];
+    const rh = Math.max(1, Math.round((rxHistory[i] / rxMax) * half));
+    const th = Math.max(1, Math.round((txHistory[i] / txMax) * half));
+    const rxTitle = rxHistory[i] + ' pps';
+    const txTitle = txHistory[i] + ' pps';
+    if (col.rxH !== rh) {
+      col.rxH = rh;
+      col.rxEl.style.height = rh + 'px';
+    }
+    if (col.rxTitle !== rxTitle) {
+      col.rxTitle = rxTitle;
+      col.rxEl.title = rxTitle;
+    }
+    if (col.txH !== th) {
+      col.txH = th;
+      col.txEl.style.height = th + 'px';
+    }
+    if (col.txTitle !== txTitle) {
+      col.txTitle = txTitle;
+      col.txEl.title = txTitle;
+    }
+  }
 }
 
-const _debugOrigShowView = showView;
-showView = function (id) {
-  if (id !== 'view-debug') stopDebugPolling();
-  _debugOrigShowView(id);
-};
+if (typeof registerView === 'function') {
+  registerView('view-debug', {
+    enter: initDebug,
+    leave: leaveDebug,
+  });
+}

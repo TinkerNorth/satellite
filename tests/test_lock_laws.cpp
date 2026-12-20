@@ -469,7 +469,10 @@ class LawBackend : public IGamepadPort {
 
     bool submitRelativeMouse(int, int, const MouseButtons&, int) override {
         calls_.mouse.count();
-        return true;
+        // Exercise both accepted injection and UIPI refusal notifications
+        // (PointerWorker -> RX_POINTER_PARTICIPANT -> ClientAdapter::sendPointerRefused)
+        // under the lock laws.
+        return (mouseAttempt_.fetch_add(1, std::memory_order_relaxed) % 7) != 3;
     }
 
     bool supportsRelativeMouse() const override { return true; }
@@ -509,6 +512,7 @@ class LawBackend : public IGamepadPort {
     std::array<std::atomic<bool>, MAX_BACKEND_CONTROLLERS + 1> plugged_{};
     std::array<std::atomic<bool>, MAX_BACKEND_CONTROLLERS + 1> lost_{};
     std::atomic<int> lostUnplugs_{0};
+    std::atomic<uint32_t> mouseAttempt_{0};
     std::atomic<bool> busOpen_{false};
     RumbleCallback rumble_;
     LightbarCallback lightbar_;
@@ -580,6 +584,16 @@ std::vector<uint8_t> touchpadPayload(uint8_t index, uint32_t frame) {
     return payload;
 }
 
+std::vector<uint8_t> pointerPayload(uint32_t frame) {
+    std::vector<uint8_t> payload(static_cast<size_t>(TOUCHPAD_WIRE_PAYLOAD_BYTES_V2), 0);
+    payload[0] = 0x01;
+    payload[2] = TOUCH_TRACKING_ID;
+    satellite::writeLE16(payload.data() + 3, static_cast<uint16_t>((frame * 41u) % 30000u));
+    satellite::writeLE16(payload.data() + 5, static_cast<uint16_t>((frame * 13u) % 30000u));
+    satellite::writeLE32(payload.data() + 12, frame * TOUCH_MS_PER_FRAME);
+    return payload;
+}
+
 std::vector<uint8_t> micPayload(uint8_t index, uint16_t seq, const std::vector<uint8_t>& opus) {
     std::vector<uint8_t> payload(static_cast<size_t>(AUDIO_WIRE_HEADER_BYTES) + opus.size());
     encodeAudioFrameHeader(payload.data(), index, seq);
@@ -597,6 +611,7 @@ struct StreamPad {
 struct StreamDish {
     Dish* dish = nullptr;
     std::vector<StreamPad> pads;
+    bool pointer = false;
 };
 
 class ReceiveDriver {
@@ -636,8 +651,13 @@ class ReceiveDriver {
                 send(dish, MSG_MIC_AUDIO, micPayload(p.index, seq, packet));
             }
         }
+        if (stream.pointer && tick % TOUCHPAD_EVERY == 0) {
+            send(dish, MSG_POINTER, pointerPayload(tick / TOUCHPAD_EVERY));
+        }
         if (tick % HEARTBEAT_EVERY == 0) send(dish, MSG_HEARTBEAT_PING, {});
-        if (tick % BATTERY_EVERY == 0) send(dish, MSG_BATTERY, batteryPayload(0));
+        if (!stream.pads.empty() && tick % BATTERY_EVERY == 0) {
+            send(dish, MSG_BATTERY, batteryPayload(0));
+        }
     }
 
     void send(Dish& dish, uint16_t msgType, const std::vector<uint8_t>& payload) {
@@ -841,7 +861,7 @@ void expectTheRunReachedEverything(const std::string& phase, const LawRun& run, 
     TEST(phase + ": the receive thread handled every message kind");
     EXPECT(run.receiver().encoded());
     for (const uint16_t kind : {MSG_GAMEPAD_DATA, MSG_HEARTBEAT_PING, MSG_MOTION, MSG_BATTERY,
-                                MSG_TOUCHPAD, MSG_MIC_AUDIO}) {
+                                MSG_TOUCHPAD, MSG_POINTER, MSG_MIC_AUDIO}) {
         if (run.receiver().handled(kind) == 0) {
             std::cerr << "  " << phase << ": no message of type " << kind << " was handled\n";
         }
@@ -868,7 +888,8 @@ void runTheServiceOnTheMockBackend(LifecycleWatch& watch, const ConfigSandbox& s
     Dish d("dish-d", 0x70, FIRST_PORT + 3);
     Dish r("dish-r", 0x90, FIRST_PORT + 4);
     Dish l("dish-l", 0x98, FIRST_PORT + 5);
-    pairInConfig({&a, &b, &c, &r, &l});
+    Dish p("dish-p", 0xA8, FIRST_PORT + 6);
+    pairInConfig({&a, &b, &c, &r, &l, &p});
 
     LawBackend backend(watch, calls);
     ClientAdapter client;
@@ -876,6 +897,7 @@ void runTheServiceOnTheMockBackend(LifecycleWatch& watch, const ConfigSandbox& s
     satellite::audio::OpusCodecFactory codecs;
     SessionService svc(backend, client, log, deriveSessionKey, &codecs, productionBarrier());
     svc.setAudioPolicy(audioPolicyFromConfig);
+    svc.setMousePolicy(mouseControlAllowedFromConfig);
 
     TEST("mock: the streaming sessions open");
     const std::vector<ControllerDescriptor> padsA{
@@ -888,13 +910,18 @@ void runTheServiceOnTheMockBackend(LifecycleWatch& watch, const ConfigSandbox& s
     EXPECT(openedA.ok);
     EXPECT(openedA.mouseControlGranted);
     EXPECT(put(svc, b, {pad(0, CONTROLLER_TYPE_XBOX)}).ok);
+    const SessionUpsertResult openedP = put(svc, p, {}, true);
+    EXPECT(openedP.ok);
+    EXPECT(openedP.mouseControlGranted);
 
     LawRun run(svc, {{&a,
                       {{0, true, true, false},
                        {1, false, true, false},
                        {2, false, false, true},
-                       {3, false, false, true}}},
-                     {&b, {{0, false, false, true}}}});
+                       {3, false, false, true}},
+                      true},
+                     {&b, {{0, false, false, true}}, false},
+                     {&p, {}, true}});
     run.run(
         [&](int round, ColdTally& tally) {
             std::vector<ControllerDescriptor> padsB{pad(0, CONTROLLER_TYPE_XBOX)};
@@ -1299,18 +1326,19 @@ void runTheServiceOnTheWindowsBackends(LifecycleWatch& watch) {
         satellite::audio::OpusCodecFactory codecs;
         SessionService svc(mux, client, log, deriveSessionKey, &codecs, productionBarrier());
         svc.setAudioPolicy(audioPolicyFromConfig);
+        svc.setMousePolicy(mouseControlAllowedFromConfig);
 
         TEST("windows: the streaming sessions open on both backends");
-        EXPECT(put(svc, w1, {pad(0, CONTROLLER_TYPE_XBOX)}).ok);
+        EXPECT(put(svc, w1, {pad(0, CONTROLLER_TYPE_XBOX)}, true).ok);
         EXPECT(
             put(svc, w2, {pad(0, CONTROLLER_TYPE_PLAYSTATION, CAP_MOTION, TOUCHPAD_MODE_DS4)}).ok);
         EXPECT(put(svc, w3,
                    {pad(0, CONTROLLER_TYPE_DUALSENSE, CAP_MOTION | CAP_MIC, TOUCHPAD_MODE_DS4)})
                    .ok);
 
-        LawRun run(svc, {{&w1, {{0, false, false, false}}},
-                         {&w2, {{0, true, true, false}}},
-                         {&w3, {{0, true, true, true}}}});
+        LawRun run(svc, {{&w1, {{0, false, false, false}}, true},
+                         {&w2, {{0, true, true, false}}, false},
+                         {&w3, {{0, true, true, true}}, false}});
         run.run(
             [&](int round, ColdTally& tally) {
                 const bool grow = round % 2 == 1;

@@ -139,6 +139,10 @@ struct BackendDescriptor {
     const char* eolDate;
     const BackendControllerSupport* support;
     size_t supportCount;
+    // True when pointer injection depends on the same virtual-device bus as
+    // gamepads (Linux /dev/uinput), false when OS pointer injection works
+    // independently of gamepad drivers (Windows SendInput).
+    bool mouseRequiresBus = false;
 };
 
 // Lookup by wire id; nullptr if unknown.
@@ -188,13 +192,13 @@ bool backendCanCarryAudio(const BackendDescriptor& d);
 std::string buildBackendsJson(const std::vector<BackendRuntimeStatus>& statuses,
                               bool controllerAudio);
 
-// Catalog traits folded over the host's enumerated backends, preference by
-// list order (the platform's enumerateBackends() ordering). A type is offered
-// if any listed backend supports it; its feature surface and requires code
-// come from the FIRST listed backend supporting it, which is also the backend
-// the plug router prefers, so catalog and routing stay in lockstep. Static
-// identity only — availability never shapes the catalog (its ETag is keyed on
-// server version + locale, so install-state variance would serve stale caches).
+// Catalog traits folded over the host's enumerated backends. A type is offered
+// if any listed backend supports it. Per controller type, available backends
+// take precedence over unavailable ones (falling back to all listed backends
+// when none are currently available so the pre-install catalog stays complete),
+// and richer capabilities merge cleanly across selected backends so an earlier
+// or unavailable backend (e.g. ViGEmBus) never shadows HIDMaestro's DS4 audio
+// or imposes a vigembus>=1.17 restriction when HIDMaestro is available.
 CatalogBackendTraits deriveCatalogTraits(const std::vector<BackendRuntimeStatus>& statuses);
 
 } // namespace satellite

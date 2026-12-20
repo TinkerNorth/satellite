@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <thread>
 
@@ -23,11 +24,19 @@ struct PointerFrame {
     uint32_t stamp = 0;
     int slot = -1;
     uint32_t row = 0;
+    bool sessionScoped = false;
     TouchpadReport report{};
 };
 
 struct PointerCommand {
-    enum class Kind : uint8_t { Release, Retry, BackdateRefusalLog };
+    enum class Kind : uint8_t {
+        Release,
+        ReleaseSession,
+        ReleaseAll,
+        Retry,
+        BackdateRefusalLog,
+        BackdateRefusalNotify,
+    };
     Kind kind = Kind::Retry;
     uint32_t serial = 0;
     uint32_t stamp = 0;
@@ -49,7 +58,10 @@ PointerMotion touchpadPointerMotion(const TouchpadReport& prev, bool prevValid,
 
 class PointerWorker {
   public:
-    PointerWorker(IGamepadPort& backend, ILogPort& log, const HotTable& hot);
+    using MouseAllowedFn = std::function<bool()>;
+
+    PointerWorker(IGamepadPort& backend, ILogPort& log, HotTable& hot, RxEpoch* rx = nullptr,
+                  IClientPort* client = nullptr, MouseAllowedFn mouseAllowed = {});
     ~PointerWorker();
     PointerWorker(const PointerWorker&) = delete;
     PointerWorker& operator=(const PointerWorker&) = delete;
@@ -79,6 +91,8 @@ class PointerWorker {
         uint32_t refusedRun = 0;
         bool refusalLogged = false;
         std::chrono::steady_clock::time_point refusalLoggedAt{};
+        bool refusedNotified = false;
+        std::chrono::steady_clock::time_point refusedNotifiedAt{};
     };
 
     void run();
@@ -86,14 +100,19 @@ class PointerWorker {
     bool drainCommands();
     void process(const PointerFrame& frame);
     void apply(const PointerCommand& command);
+    void releaseAllButtons();
     bool submit(int dx, int dy, int wheel);
     void record(int slot, uint32_t row, bool ok);
+    bool sendPointerRefused(int slot, uint32_t row, uint8_t state);
     Session& session(int slot, uint32_t row);
     bool deviceName(int slot, uint32_t row, std::string& out) const;
 
     IGamepadPort& backend_;
     ILogPort& log_;
-    const HotTable& hot_;
+    HotTable& hot_;
+    RxEpoch* rx_ = nullptr;
+    IClientPort* client_ = nullptr;
+    MouseAllowedFn mouseAllowed_;
     satellite::SpscRing<PointerFrame, POINTER_FRAME_CAPACITY> frames_;
     satellite::MpscQueue<PointerCommand, POINTER_COMMAND_CAPACITY> commands_;
     satellite::WorkerWake wake_;
@@ -108,6 +127,7 @@ class PointerWorker {
     uint64_t framesAtLastDrain_ = 0;
 #endif
     std::array<Pad, MAX_BACKEND_CONTROLLERS + 1> pads_{};
+    std::array<Pad, MAX_SESSIONS> sessionPads_{};
     std::array<Session, MAX_SESSIONS> sessions_{};
     std::thread thread_;
 };

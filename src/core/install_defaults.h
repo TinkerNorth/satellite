@@ -10,7 +10,7 @@ namespace satellite {
 struct InstallDefaults {
     std::string stamp;
     bool autoCheck = true;
-    bool crashReporting = true;
+    bool crashReporting = false;
 };
 
 inline bool applyInstallDefaults(Config& cfg, const InstallDefaults& d) {

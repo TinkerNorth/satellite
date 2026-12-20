@@ -48,6 +48,8 @@ class UnknownTokenLog {
         return line;
     }
 
+    bool active() const noexcept { return stretchOpen_; }
+
   private:
     static std::string senderClause(uint32_t senderIPv4Nbo) {
         if (senderIPv4Nbo == 0) return "";

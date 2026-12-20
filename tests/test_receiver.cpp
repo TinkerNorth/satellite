@@ -39,7 +39,15 @@ struct StubGamepad : IGamepadPort {
         lastTouchpad = r;
         return false;
     }
-    bool submitRelativeMouse(int, int, const MouseButtons&, int) override { return false; }
+    bool submitRelativeMouse(int dx, int dy, const MouseButtons& buttons, int wheelV) override {
+        relMouseCalls++;
+        lastRelDx = dx;
+        lastRelDy = dy;
+        lastRelButtons = buttons;
+        lastRelWheel = wheelV;
+        return true;
+    }
+    bool supportsRelativeMouse() const override { return true; }
     void setLightbarCallback(const LightbarCallback&) override {}
 
     bool busOpen = true;
@@ -48,6 +56,11 @@ struct StubGamepad : IGamepadPort {
     int motionCalls = 0;
     int batteryCalls = 0;
     int touchpadCalls = 0;
+    int relMouseCalls = 0;
+    int lastRelDx = 0;
+    int lastRelDy = 0;
+    int lastRelWheel = 0;
+    MouseButtons lastRelButtons{};
     MotionReport lastMotion{};
     BatteryReport lastBattery{};
     TouchpadReport lastTouchpad{};
@@ -86,6 +99,7 @@ struct StubClient : IClientPort {
     void sendHapticAudio(const SessionEndpoint&, uint8_t, uint16_t, const uint8_t*,
                          size_t) override {}
     void sendMicLed(const Connection&, uint8_t, uint8_t) override {}
+    void sendPointerRefused(const SessionEndpoint&, uint8_t) override {}
     int heartbeatAcks = 0;
 };
 
@@ -385,6 +399,9 @@ static void test_dispatch_handledFlagSplitsMalformedFromUnknown() {
     EXPECT(dispatchTight(svc, token, MSG_TOUCHPAD,
                          std::vector<uint8_t>(1 + TOUCHPAD_WIRE_PAYLOAD_BYTES_V1, 0))
                .handled);
+    EXPECT(dispatchTight(svc, token, MSG_POINTER,
+                         std::vector<uint8_t>(TOUCHPAD_WIRE_PAYLOAD_BYTES_V2, 0))
+               .handled);
 
     TEST("dispatchInnerMessage: handled means parsed and delivered, not accepted by policy");
     // The slot advertised no CAP_MIC, so the service drops the frame -- but the
@@ -400,6 +417,10 @@ static void test_dispatch_handledFlagSplitsMalformedFromUnknown() {
     EXPECT(!dispatchTight(svc, token, MSG_TOUCHPAD,
                           std::vector<uint8_t>(TOUCHPAD_WIRE_PAYLOAD_BYTES_V1, 0))
                 .handled);
+    for (int len = 0; len < TOUCHPAD_WIRE_PAYLOAD_BYTES_V2; ++len) {
+        EXPECT(
+            !dispatchTight(svc, token, MSG_POINTER, std::vector<uint8_t>((size_t)len, 0)).handled);
+    }
     for (int len = 0; len < AUDIO_WIRE_MIN_PAYLOAD_BYTES; ++len) {
         EXPECT(!dispatchTight(svc, token, MSG_MIC_AUDIO, std::vector<uint8_t>((size_t)len, 0))
                     .handled);
@@ -538,6 +559,44 @@ static void test_dispatch_touchpad_exactLengthAccepted() {
     EXPECT(gp.lastTouchpad.finger0.active);
     EXPECT(gp.lastTouchpad.buttonPressed);
     EXPECT_EQ(static_cast<int>(gp.lastTouchpad.finger0.trackingId), 0x33);
+}
+
+static void test_dispatch_pointer_v5_zeroPadSession() {
+    TEST("dispatchInnerMessage: MSG_POINTER (0x0016) works with 0 bound controllers and rejects "
+         "truncated frames");
+    StubGamepad gp;
+    StubClient cl;
+    StubLog lg;
+    SessionService svc(gp, cl, lg);
+    CryptoKey key = {};
+    const auto opened = svc.upsertSession("dev-v5-ptr", "V5Mouse", "192.168.1.60", key, {},
+                                          /*requestMouseControl=*/true, PROTOCOL_VERSION);
+    EXPECT(opened.ok);
+    EXPECT(opened.mouseControlGranted);
+
+    // 0..17 bytes are rejected before decode.
+    for (int len = 0; len < TOUCHPAD_WIRE_PAYLOAD_BYTES_V2; ++len) {
+        EXPECT(!dispatchTight(svc, opened.token, MSG_POINTER,
+                              std::vector<uint8_t>(static_cast<size_t>(len), 0x01))
+                    .handled);
+    }
+    svc.drainPointerForTest();
+    EXPECT_EQ(gp.relMouseCalls, 0);
+
+    // Exact 18-byte v2 payload (no leading ctrlIdx): left button + wheel = 120.
+    std::vector<uint8_t> pkt(TOUCHPAD_WIRE_PAYLOAD_BYTES_V2, 0x00);
+    pkt[0] = 0x01; // finger0 active
+    pkt[1] = 0x01; // buttons: left
+    pkt[2] = 0x07; // trackingId
+    pkt[12] = 0xE8;
+    pkt[13] = 0x03; // eventTimeMs = 1000
+    pkt[16] = 0x78; // scrollV = 120 (LE)
+    pkt[17] = 0x00;
+    EXPECT(dispatchTight(svc, opened.token, MSG_POINTER, pkt).handled);
+    EXPECT(svc.drainPointerForTest());
+    EXPECT_EQ(gp.relMouseCalls, 1);
+    EXPECT(gp.lastRelButtons.left);
+    EXPECT_EQ(gp.lastRelWheel, 120);
 }
 
 static void test_dispatch_gamepad_truncatedRejected() {
@@ -713,6 +772,7 @@ int main() {
 
         test_dispatch_touchpad_truncatedRejected();
         test_dispatch_touchpad_exactLengthAccepted();
+        test_dispatch_pointer_v5_zeroPadSession();
 
         test_dispatch_gamepad_truncatedRejected();
         test_dispatch_gamepad_exactLengthAccepted();

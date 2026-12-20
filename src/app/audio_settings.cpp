@@ -8,3 +8,7 @@ ControllerAudioPolicy audioPolicyFromConfig() { return g_configStore->audioPolic
 bool controllerAudioEnabled() { return g_configStore->current()->controllerAudio; }
 
 bool keepDefaultAudioDevice() { return g_configStore->current()->controllerAudioKeepDefaultDevice; }
+
+bool mouseControlAllowedFromConfig() {
+    return g_configStore ? g_configStore->allowMouseControl() : true;
+}

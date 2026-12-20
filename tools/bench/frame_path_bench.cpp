@@ -558,6 +558,7 @@ class BenchClient : public IClientPort {
     void sendHapticAudio(const SessionEndpoint&, uint8_t, uint16_t, const uint8_t*,
                          size_t) override {}
     void sendMicLed(const Connection&, uint8_t, uint8_t) override {}
+    void sendPointerRefused(const SessionEndpoint&, uint8_t) override {}
 
   private:
     std::atomic<uint64_t> heartbeatAcks_{0};
@@ -1739,7 +1740,7 @@ class ScenarioRun {
         if (scenario_.withColdReaders) {
             std::vector<std::string> deviceIds;
             deviceIds.reserve(dishes_.size());
-for (const auto& dish : dishes_) deviceIds.push_back(dish->spec.deviceId);
+            for (const auto& dish : dishes_) deviceIds.push_back(dish->spec.deviceId);
             const double scale = plan_.scheduleScale;
             sse_ = std::make_unique<SseWorker>(service_, deviceIds,
                                                scheduleFor(start, end, SSE_PERIOD_SECS * scale));

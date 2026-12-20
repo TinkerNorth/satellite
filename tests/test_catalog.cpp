@@ -4,6 +4,7 @@
 // locale completeness gate: every controller-TYPE string must resolve in every
 // supported locale (mirror of Android's MissingTranslation lint), while
 // feature/mode slugs stay machine-readable protocol constants.
+#include "../src/core/backend_registry.h"
 #include "../src/core/catalog.h"
 #include "../src/core/controller_db.h"
 #include "../src/core/json.h"
@@ -149,7 +150,7 @@ static void test_catalogJson_structure() {
     // Resolved locale echoed; version present.
     EXPECT(json.find("\"locale\":\"en\"") != std::string::npos);
     EXPECT(json.find("\"serverVersion\":\"1.6.0\"") != std::string::npos);
-    EXPECT(json.find("\"protocolVersion\":4") != std::string::npos);
+    EXPECT(json.find("\"protocolVersion\":5") != std::string::npos);
     EXPECT(json.find("\"catalogVersion\":2") != std::string::npos);
 
     // Catalog ids ARE the wire enum values (0 = xbox360, 1 = ds4).
@@ -284,15 +285,37 @@ static void test_hostBlock_liveBackend() {
 }
 
 static void test_hostBlock_supportedButDown() {
-    TEST("buildHostBlockJson: supported but backend down: present yet unavailable");
-    CatalogBackendTraits traits;
-    traits.mouseControlSupported = true;
-    traits.rumbleSupported = true;
-    const std::string json = buildHostBlockJson(traits, /*backendAvailable=*/false);
-    EXPECT(json.find("\"mouseControl\":{\"supported\":true,\"available\":false}") !=
+    TEST("buildHostBlockJson: OS pointer (SendInput) stays available when gamepad bus is down");
+    CatalogBackendTraits winTraits;
+    winTraits.mouseControlSupported = true;
+    winTraits.mouseControlRequiresBus = false;
+    winTraits.rumbleSupported = true;
+    const std::string winJson = buildHostBlockJson(winTraits, /*backendAvailable=*/false);
+    EXPECT(winJson.find("\"mouseControl\":{\"supported\":true,\"available\":true}") !=
            std::string::npos);
-    EXPECT(json.find("\"rumble\":{\"supported\":true,\"available\":false}") != std::string::npos);
-    EXPECT(json.find("\"catalog\":{\"supported\":true}") != std::string::npos);
+    EXPECT(winJson.find("\"rumble\":{\"supported\":true,\"available\":false}") !=
+           std::string::npos);
+    EXPECT(winJson.find("\"catalog\":{\"supported\":true}") != std::string::npos);
+
+    TEST("buildHostBlockJson: bus-coupled pointer (uinput) tracks gamepad bus availability");
+    CatalogBackendTraits linuxTraits;
+    linuxTraits.mouseControlSupported = true;
+    linuxTraits.mouseControlRequiresBus = true;
+    linuxTraits.rumbleSupported = true;
+    const std::string linuxDown = buildHostBlockJson(linuxTraits, /*backendAvailable=*/false);
+    EXPECT(linuxDown.find("\"mouseControl\":{\"supported\":true,\"available\":false}") !=
+           std::string::npos);
+    const std::string linuxUp = buildHostBlockJson(linuxTraits, /*backendAvailable=*/true);
+    EXPECT(linuxUp.find("\"mouseControl\":{\"supported\":true,\"available\":true}") !=
+           std::string::npos);
+
+    TEST("buildHostBlockJson: allowMouseControl=false marks mouse unavailable");
+    const std::string disabled =
+        buildHostBlockJson(winTraits, /*backendAvailable=*/true, /*allowMouseControl=*/false);
+    EXPECT(disabled.find("\"mouseControl\":{\"supported\":true,\"available\":false}") !=
+           std::string::npos);
+    EXPECT(disabled.find("\"rumble\":{\"supported\":true,\"available\":true}") !=
+           std::string::npos);
 }
 
 static void test_hostBlock_inertBackend() {
@@ -597,7 +620,7 @@ static void test_catalogJson_goldenShape_uinput() {
     // whole body is deterministic and the full structure (order, ids, slugs, features,
     // emulates, hostFeatures) is pinned without coupling to localized copy.
     const std::string golden =
-        R"({"locale":"en","protocolVersion":4,"serverVersion":"1.6.0","catalogVersion":2,"controllerTypes":[)"
+        R"({"locale":"en","protocolVersion":5,"serverVersion":"1.6.0","catalogVersion":2,"controllerTypes":[)"
         R"({"id":0,"slug":"xbox360","name":"catalog.type.xbox360.name","shortName":"catalog.type.xbox360.shortName","description":"catalog.type.xbox360.description","image":{"href":"/api/catalog/images/xbox360","etag":"\"1.6.0\""},"features":{"rumble":{"supported":true},"analogTriggers":{"supported":true},"motion":{"supported":false},"lightbar":{"supported":false},"touchpad":{"supported":false},"triggerEffects":{"supported":false},"playerLeds":{"supported":false},"mic":{"supported":false},"speaker":{"supported":false},"hapticAudio":{"supported":false},"extendedButtons":{"supported":false}},"emulates":{"sdlType":"xbox360","usb":["045e:028e"]}},)"
         R"({"id":1,"slug":"ds4","name":"catalog.type.ds4.name","shortName":"catalog.type.ds4.shortName","description":"catalog.type.ds4.description","image":{"href":"/api/catalog/images/ds4","etag":"\"1.6.0\""},"features":{"rumble":{"supported":true},"analogTriggers":{"supported":true},"motion":{"supported":true},"lightbar":{"supported":true},"touchpad":{"supported":true,"modes":["ds4"]},"triggerEffects":{"supported":false},"playerLeds":{"supported":false},"mic":{"supported":false},"speaker":{"supported":false},"hapticAudio":{"supported":false},"extendedButtons":{"supported":false}},"emulates":{"sdlType":"ps4","usb":["054c:05c4","054c:09cc"]}},)"
         R"({"id":2,"slug":"dualsense","name":"catalog.type.dualsense.name","shortName":"catalog.type.dualsense.shortName","description":"catalog.type.dualsense.description","image":{"href":"/api/catalog/images/dualsense","etag":"\"1.6.0\""},"features":{"rumble":{"supported":true},"analogTriggers":{"supported":true},"motion":{"supported":true},"lightbar":{"supported":true},"touchpad":{"supported":true,"modes":["ds4"]},"triggerEffects":{"supported":false},"playerLeds":{"supported":false},"mic":{"supported":false},"speaker":{"supported":false},"hapticAudio":{"supported":false},"extendedButtons":{"supported":false}},"emulates":{"sdlType":"ps5","usb":["054c:0ce6"]}},)"
@@ -695,6 +718,29 @@ static void test_localeCompletenessGate() {
     }
 }
 
+static void test_catalogJson_hidmaestroNotShadowedByVigem() {
+    TEST("buildCatalogJson: available HIDMaestro DS4 capabilities are not shadowed by ViGEm");
+    const std::string enJson = readFileAll(langPath("en"));
+    for (const bool vigemAvail : {false, true}) {
+        const CatalogBackendTraits traits = deriveCatalogTraits({
+            {"vigem", vigemAvail, vigemAvail ? "" : "DRIVER_MISSING"},
+            {"hidmaestro", true, ""},
+        });
+        const std::string json =
+            buildCatalogJson("en", enJson, enJson, "2.5.0", traits, bundledDb());
+        std::vector<long> ids;
+        const auto types = controllerTypeElems(json, ids);
+        EXPECT(types.size() >= 2);
+        if (types.size() >= 2) {
+            EXPECT(types[1].find("\"slug\":\"ds4\"") != std::string::npos);
+            EXPECT(types[1].find("\"mic\":{\"supported\":true}") != std::string::npos);
+            EXPECT(types[1].find("\"speaker\":{\"supported\":true}") != std::string::npos);
+            EXPECT(types[1].find("\"requires\":\"vigembus>=1.17\"") == std::string::npos);
+            EXPECT(types[1].find("\"requires\":\"hidmaestro>=1.7\"") != std::string::npos);
+        }
+    }
+}
+
 static void test_localizedCatalogsRenderLocalizedNames() {
     TEST("locale gate: non-English catalogs serve non-marker strings");
     const std::string enJson = readFileAll(langPath("en"));
@@ -718,6 +764,7 @@ int main() {
         test_catalogETag_shape();
         test_emulatesUsb_fromRecords();
         test_catalogJson_structure();
+        test_catalogJson_hidmaestroNotShadowedByVigem();
         test_catalogJson_inertBackend();
         test_hostBlock_liveBackend();
         test_hostBlock_supportedButDown();

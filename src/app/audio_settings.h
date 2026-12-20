@@ -6,3 +6,4 @@
 ControllerAudioPolicy audioPolicyFromConfig();
 bool controllerAudioEnabled();
 bool keepDefaultAudioDevice();
+bool mouseControlAllowedFromConfig();

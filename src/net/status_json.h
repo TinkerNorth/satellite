@@ -18,6 +18,7 @@ struct StatusFields {
     int udpPort = 0;
     int webPort = 0;
     bool autoStart = false;
+    bool allowMouseControl = true;
     bool discoveryBroadcastEnabled = false;
     bool controllerAudio = true;
     bool controllerAudioMic = true;
@@ -62,6 +63,7 @@ inline std::string buildStatusJson(const StatusFields& f) {
     j["udpPort"] = f.udpPort;
     j["webPort"] = f.webPort;
     j["autoStart"] = f.autoStart;
+    j["allowMouseControl"] = f.allowMouseControl;
     j["discoveryBroadcastEnabled"] = f.discoveryBroadcastEnabled;
     j["controllerAudio"] = f.controllerAudio;
     j["controllerAudioMic"] = f.controllerAudioMic;
@@ -103,6 +105,7 @@ inline JsonOut txCountsJson(const TxCounts& tx) {
     j["speakerAudio"] = tx.speakerAudio;
     j["hapticAudio"] = tx.hapticAudio;
     j["micLed"] = tx.micLed;
+    j["pointerRefused"] = tx.pointerRefused;
     j["sessionClose"] = tx.sessionClose;
     j["unroutable"] = tx.unroutable;
     j["encryptFailed"] = tx.encryptFailed;

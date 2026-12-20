@@ -52,9 +52,12 @@ class GamepadAdapter : public IGamepadPort {
     bool submitRelativeMouse(int dx, int dy, const MouseButtons& buttons, int wheelV) override;
     bool supportsRelativeMouse() const override { return true; }
 
-    // uinput has no battery ioctl, so mirror each sample to
-    // /tmp/satellite/controller<serial>/battery for userspace consumers.
+    // uinput has no battery ioctl, so queue the latest sample lock-free on the
+    // receive thread and mirror changes to /tmp/satellite/controller<serial>/battery
+    // on the maintenance tick (refreshIdleInput).
     bool submitBattery(uint32_t serial, const BatteryReport& report) override;
+    void refreshIdleInput() override;
+    bool flushPendingBattery();
 
     // uinput has no RGB readback (EV_LED is single-bit), so this rarely fires.
     // The wrapper mirrors any fired colour to the sysfs-proxy lightbar file;
@@ -97,6 +100,13 @@ class GamepadAdapter : public IGamepadPort {
         int touchFd = -1;
         int32_t touchTrackingId = 0;
         int32_t touchSlotId[2] = {-1, -1};
+
+        // Atomic mailbox written by Receive (submitBattery) and drained lazily
+        // by Maintenance (refreshIdleInput): bit 31 = pending/written marker,
+        // bits 8..15 = status, bits 0..7 = level. `lastWrittenBattery` is 0
+        // until written or after unplug, preventing races with unplugDevice().
+        std::atomic<uint32_t> pendingBattery{0};
+        std::atomic<uint32_t> lastWrittenBattery{0};
     };
 
     int openUinputDevice(uint32_t serial, GamepadIdentity identity);
@@ -118,6 +128,7 @@ class GamepadAdapter : public IGamepadPort {
 
     mutable TrackedMutex mtx_{"uinput.devices"};
     std::atomic<bool> busOpen_{false};
+    std::atomic<bool> hasPendingBattery_{false};
     Device devices_[MAX_BACKEND_CONTROLLERS + 1];
 
     // Copied under mtx_ before each call so the reader doesn't hold the lock

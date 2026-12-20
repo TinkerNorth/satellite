@@ -10,11 +10,14 @@
 #include "net/mdns_rejoin.h"
 #include "core/tracked_mutex.h"
 
-#include <cstdint>
-#include <chrono>
+#include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
 #include <cstring>
 #include <deque>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <string>
@@ -23,6 +26,9 @@
 namespace {
 
 std::atomic<bool> g_mdnsRejoinRequested{false};
+std::mutex g_mdnsWakeMtx;
+std::condition_variable g_mdnsWakeCv;
+DatagramReceiver* g_activeMdnsRx = nullptr;
 
 // Primary LAN IPv4 via the routing table: a UDP `connect` sends nothing but
 // fixes the socket's peer so `getsockname` reports the chosen interface.
@@ -90,16 +96,12 @@ void fillServiceInputs(mdns::ResponseInputs& out, const std::string& instanceLab
     if (ipv4 != nullptr) out.ipv4 = ipv4;
 }
 
-// Sleep `ms` milliseconds in <=100 ms slices, bailing the moment g_appRunning
-// clears so a shutdown during the (deliberately long) probe sequence is
-// noticed promptly. Returns false if g_appRunning cleared while waiting.
+// Sleep `ms` milliseconds on a condition variable so shutdown wakes
+// immediately without sliced polling. Returns false if g_appRunning cleared.
 bool interruptibleSleep(unsigned ms) {
-    unsigned remaining = ms;
-    while (remaining > 0 && g_appRunning) {
-        const unsigned slice = remaining < 100 ? remaining : 100;
-        netSleepMs(slice);
-        remaining -= slice;
-    }
+    if (ms == 0) return g_appRunning.load();
+    std::unique_lock<std::mutex> lk(g_mdnsWakeMtx);
+    g_mdnsWakeCv.wait_for(lk, std::chrono::milliseconds(ms), [] { return !g_appRunning.load(); });
     return g_appRunning.load();
 }
 
@@ -295,13 +297,18 @@ ProbeResult runProbeSequence(SOCKET sock, DatagramReceiver& rx, const sockaddr_i
             sendto(sock, reinterpret_cast<const char*>(probeBuf), static_cast<int>(probeLen), 0,
                    reinterpret_cast<const sockaddr*>(&groupAddr), sizeof(groupAddr));
 
-            // Listen 250 ms (receive timeout 200 ms) on a steady-clock
-            // deadline so every in-window packet is drained.
+            // Listen until the 250 ms probe gap elapses, passing only the
+            // remaining duration so no extra poll wakeups occur.
             const auto deadline =
                 std::chrono::steady_clock::now() + std::chrono::milliseconds(kProbeGapMs);
-            while (g_appRunning && std::chrono::steady_clock::now() < deadline) {
-                const int pn = rx.receive();
-                if (pn <= 0) continue; // timeout slice; re-check the deadline
+            while (g_appRunning) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) break;
+                const auto remMs =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                const auto waitMs = static_cast<unsigned>(std::max<int64_t>(1, remMs));
+                const int pn = rx.receive(waitMs);
+                if (pn <= 0) continue; // timeout or wake; re-check the deadline
                 const ProbeEvent ev = classifyProbePacket(rx.data(), static_cast<size_t>(pn),
                                                           instanceFqdn, hostFqdn, ours);
                 if (ev == ProbeEvent::Conflict) {
@@ -365,7 +372,18 @@ ProbeResult runProbeSequence(SOCKET sock, DatagramReceiver& rx, const sockaddr_i
 
 } // namespace
 
-void requestMdnsRejoin() { g_mdnsRejoinRequested.store(true, std::memory_order_relaxed); }
+void wakeMdnsResponder() {
+    {
+        std::lock_guard<std::mutex> lk(g_mdnsWakeMtx);
+        if (g_activeMdnsRx != nullptr) g_activeMdnsRx->wake();
+    }
+    g_mdnsWakeCv.notify_all();
+}
+
+void requestMdnsRejoin() {
+    g_mdnsRejoinRequested.store(true, std::memory_order_release);
+    wakeMdnsResponder();
+}
 
 namespace {
 
@@ -382,7 +400,7 @@ struct Responder {
     std::string instance;
 };
 
-constexpr int RECV_TIMEOUT_MS = 200;
+constexpr unsigned RECV_DEFAULT_TIMEOUT_MS = 30000;
 constexpr std::size_t RECV_DATAGRAM_BYTES = 2048;
 constexpr int ANNOUNCEMENTS = 3;
 constexpr auto REJOIN_INTERVAL = std::chrono::seconds(30);
@@ -466,6 +484,10 @@ sockaddr_in multicastGroupAddress() {
 }
 
 void closeResponder(Responder& r) {
+    {
+        std::lock_guard<std::mutex> lk(g_mdnsWakeMtx);
+        g_activeMdnsRx = nullptr;
+    }
     r.rx.reset();
     leaveMulticast(r);
     closesocket(r.sock);
@@ -484,9 +506,7 @@ void announceBurst(const Responder& r) {
     for (int i = 0; i < ANNOUNCEMENTS && g_appRunning; ++i) {
         sendto(r.sock, reinterpret_cast<const char*>(annBuf), static_cast<int>(annLen), 0,
                reinterpret_cast<const sockaddr*>(&r.groupAddr), sizeof(r.groupAddr));
-        if (i + 1 < ANNOUNCEMENTS) {
-            for (int s = 0; s < 10 && g_appRunning; ++s) netSleepMs(100);
-        }
+        if (i + 1 < ANNOUNCEMENTS && !interruptibleSleep(1000)) return;
     }
 }
 
@@ -530,12 +550,10 @@ void answerQuery(const Responder& r, const uint8_t* buf, size_t n, const sockadd
     const mdns::QueryMatch match = mdns::classifyQuestions(questions, instanceFqdn, hostFqdn);
     if (!match.matched) return;
 
-    // A record is best-effort: with no LAN IP we still answer PTR+SRV+TXT
-    // and a proper client resolves `<host>.local.` itself.
-    uint8_t ipv4[4];
-    const bool haveIp = boundIPv4(ipv4);
+    // Reuse the cached interface IPv4 (refreshed on startup, rejoin events, and
+    // the 30 s sweep) instead of enumerating OS adapters on every query.
     mdns::ResponseInputs in;
-    fillServiceInputs(in, r.instance, r.host, haveIp ? ipv4 : nullptr);
+    fillServiceInputs(in, r.instance, r.host, r.haveSelfIp ? r.selfIp : nullptr);
 
     // Known-Answer suppression (§7.1): drop any record the querier already
     // holds with TTL >= ½ ours. PTR ages at TTL_SERVICE; SRV/TXT/A at TTL_HOST.
@@ -563,10 +581,8 @@ void answerQuery(const Responder& r, const uint8_t* buf, size_t n, const sockadd
 // RFC 6762 §10.1 goodbye: a TTL-0 record set so caches drop the service
 // immediately instead of holding it until the TTL. Best-effort.
 void sendGoodbye(const Responder& r) {
-    uint8_t byeIp[4];
-    const bool haveByeIp = boundIPv4(byeIp);
     mdns::ResponseInputs bye;
-    fillServiceInputs(bye, r.instance, r.host, haveByeIp ? byeIp : nullptr);
+    fillServiceInputs(bye, r.instance, r.host, r.haveSelfIp ? r.selfIp : nullptr);
     bye.goodbye = true;
     uint8_t byeBuf[1024];
     const size_t byeLen = mdns::encodeResponse(byeBuf, sizeof(byeBuf), 0, bye);
@@ -599,7 +615,11 @@ void mdnsResponderThread() {
         return;
     }
     tuneResponderSocket(r.sock);
-    r.rx.emplace(r.sock, RECV_DATAGRAM_BYTES, RECV_TIMEOUT_MS);
+    r.rx.emplace(r.sock, RECV_DATAGRAM_BYTES, RECV_DEFAULT_TIMEOUT_MS);
+    {
+        std::lock_guard<std::mutex> lk(g_mdnsWakeMtx);
+        g_activeMdnsRx = &*r.rx;
+    }
     r.groupAddr = multicastGroupAddress();
     r.host = shortHostLabel();
 
@@ -629,15 +649,26 @@ void mdnsResponderThread() {
 
     auto lastRejoinCheck = std::chrono::steady_clock::now();
     while (g_appRunning) {
-        const bool forcedRejoin = g_mdnsRejoinRequested.exchange(false, std::memory_order_relaxed);
+        const bool forcedRejoin = g_mdnsRejoinRequested.exchange(false, std::memory_order_acq_rel);
         const auto nowTp = std::chrono::steady_clock::now();
         if (forcedRejoin || nowTp - lastRejoinCheck >= REJOIN_INTERVAL) {
             rejoinMulticast(r, forcedRejoin);
             lastRejoinCheck = std::chrono::steady_clock::now();
         }
+        if (!g_appRunning) break;
 
-        const int n = r.rx->receive();
-        if (n <= 0) continue; // timeout or transient error
+        const auto nextRejoin = lastRejoinCheck + REJOIN_INTERVAL;
+        const auto nowBeforeWait = std::chrono::steady_clock::now();
+        unsigned waitMs = 1;
+        if (nextRejoin > nowBeforeWait) {
+            const auto rem =
+                std::chrono::duration_cast<std::chrono::milliseconds>(nextRejoin - nowBeforeWait)
+                    .count();
+            waitMs = static_cast<unsigned>(std::max<int64_t>(1, rem));
+        }
+
+        const int n = r.rx->receive(waitMs);
+        if (n <= 0) continue; // timeout, wake, or transient error
         answerQuery(r, r.rx->data(), static_cast<size_t>(n), r.rx->sender());
     }
 

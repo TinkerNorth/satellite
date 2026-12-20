@@ -29,6 +29,7 @@ struct BoolKey {
 };
 const BoolKey BOOL_KEYS[] = {
     {"autoStart", &Config::autoStart},
+    {"allowMouseControl", &Config::allowMouseControl},
     {"discoveryBroadcastEnabled", &Config::discoveryBroadcastEnabled},
     {"controllerAudio", &Config::controllerAudio},
     {"controllerAudioMic", &Config::controllerAudioMic},
@@ -140,6 +141,7 @@ int main() {
             Config cfg;
             cfg.udpPort = 9876;
             cfg.autoStart = true;
+            cfg.allowMouseControl = false;
             cfg.discoveryBroadcastEnabled = false;
             cfg.controllerAudio = true;
             cfg.controllerAudioMic = false;
@@ -147,10 +149,10 @@ int main() {
             cfg.controllerAudioHaptics = false;
             cfg.controllerDbUpdates = false;
             const std::string line = configPatchLogLine(cfg, false);
-            EXPECT_EQ(line,
-                      std::string("Config updated: udpPort=9876 autoStart=true broadcast=false "
-                                  "controllerAudio=true mic=false speaker=true haptics=false "
-                                  "controllerDbUpdates=false"));
+            EXPECT_EQ(line, std::string("Config updated: udpPort=9876 autoStart=true "
+                                        "allowMouseControl=false broadcast=false "
+                                        "controllerAudio=true mic=false speaker=true haptics=false "
+                                        "controllerDbUpdates=false"));
             EXPECT_EQ(configPatchLogLine(cfg, true), line + " (udpPort out of range, ignored)");
         }
     });

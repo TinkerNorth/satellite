@@ -165,6 +165,8 @@ const char* snapshotBuildName(SnapshotBuild result);
 // dbVersion must be the manifest's.
 SnapshotBuild buildControllerDbSnapshot(const ControllerDbFiles& files, DbSource source,
                                         const Sha256Fn& sha256, ControllerDbSnapshot& out);
+SnapshotBuild buildControllerDbSnapshot(ControllerDbFiles&& files, DbSource source,
+                                        const Sha256Fn& sha256, ControllerDbSnapshot& out);
 
 // The strong validator the mirror serves for a file: its SHA-256, quoted.
 std::string controllerDbETag(const std::string& sha256);

@@ -24,7 +24,9 @@ internal sealed class DeviceWatch : IDisposable
     private readonly IDevnodeTree _tree;
     private readonly object _lock = new();
     private readonly Dictionary<uint, WatchedPad> _pads = new();
+    private volatile WatchedPad[] _snapshot = Array.Empty<WatchedPad>();
     private readonly ManualResetEvent _stop = new(false);
+    private readonly ManualResetEvent _hasPads = new(false);
     private readonly Thread _watcher;
     private readonly Thread _heart;
     private bool _disposed;
@@ -41,11 +43,15 @@ internal sealed class DeviceWatch : IDisposable
     public WatchedPad Add(uint serial, PadDevnodes devnodes, Func<nint, ulong> handOver)
     {
         var pad = WatchedPad.Create(devnodes, handOver);
+        WatchedPad? old;
         lock (_lock)
         {
-            if (_pads.Remove(serial, out WatchedPad? old)) old.Dispose();
+            _pads.Remove(serial, out old);
             _pads[serial] = pad;
+            _snapshot = _pads.Values.ToArray();
+            _hasPads.Set();
         }
+        old?.Dispose();
         return pad;
     }
 
@@ -55,48 +61,64 @@ internal sealed class DeviceWatch : IDisposable
         lock (_lock)
         {
             if (!_pads.Remove(serial, out pad)) return;
+            _snapshot = _pads.Count == 0 ? Array.Empty<WatchedPad>() : _pads.Values.ToArray();
+            if (_pads.Count == 0) _hasPads.Reset();
         }
         pad.Dispose();
     }
 
-    private WatchedPad[] Pads()
-    {
-        lock (_lock)
-        {
-            return _pads.Values.ToArray();
-        }
-    }
-
     private void Watch()
     {
-        do
+        WaitHandle[] idleWaits = { _stop, _hasPads };
+        while (true)
         {
-            foreach (WatchedPad pad in Pads()) pad.Look(_tree);
-        } while (!_stop.WaitOne(LookEveryMs));
+            WatchedPad[] pads = _snapshot;
+            if (pads.Length == 0)
+            {
+                if (WaitHandle.WaitAny(idleWaits) == 0) return;
+                continue;
+            }
+            foreach (WatchedPad pad in pads) pad.Look(_tree);
+            if (_stop.WaitOne(LookEveryMs)) return;
+        }
     }
 
     private void Beat()
     {
-        while (!_stop.WaitOne(BeatEveryMs))
+        WaitHandle[] idleWaits = { _stop, _hasPads };
+        while (true)
         {
-            foreach (WatchedPad pad in Pads()) pad.Beat();
+            WatchedPad[] pads = _snapshot;
+            if (pads.Length == 0)
+            {
+                if (WaitHandle.WaitAny(idleWaits) == 0) return;
+                continue;
+            }
+            if (_stop.WaitOne(BeatEveryMs)) return;
+            foreach (WatchedPad pad in _snapshot) pad.Beat();
         }
     }
 
     public void Dispose()
     {
+        WatchedPad[] remaining;
         lock (_lock)
         {
             if (_disposed) return;
             _disposed = true;
+            remaining = _snapshot;
+            _snapshot = Array.Empty<WatchedPad>();
+            _pads.Clear();
+            _hasPads.Reset();
         }
         _stop.Set();
-        _watcher.Join(JoinTimeoutMs);
-        _heart.Join(JoinTimeoutMs);
-        foreach (WatchedPad pad in Pads()) pad.Dispose();
-        lock (_lock)
+        bool watcherJoined = _watcher.Join(JoinTimeoutMs);
+        bool heartJoined = _heart.Join(JoinTimeoutMs);
+        foreach (WatchedPad pad in remaining) pad.Dispose();
+        if (watcherJoined && heartJoined)
         {
-            _pads.Clear();
+            _hasPads.Dispose();
+            _stop.Dispose();
         }
     }
 }
@@ -176,9 +198,9 @@ internal sealed unsafe class WatchedPad : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
+            _view.SafeMemoryMappedViewHandle.ReleasePointer();
+            _view.Dispose();
+            _section.Dispose();
         }
-        _view.SafeMemoryMappedViewHandle.ReleasePointer();
-        _view.Dispose();
-        _section.Dispose();
     }
 }

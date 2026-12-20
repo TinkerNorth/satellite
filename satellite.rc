@@ -2,8 +2,12 @@
 #include "version_rc.h"
 #include <winver.h>
 
-/* ── Application icon ──────────────────────────────────────────────────── */
+/* ── Application & monochrome tray icons ───────────────────────────────── */
 IDI_APP_ICON ICON "icon.ico"
+IDI_TRAY_LIGHT ICON "src/platform/windows/tray-light.ico"
+IDI_TRAY_DARK ICON "src/platform/windows/tray-dark.ico"
+IDI_TRAY_LIGHT_ATTENTION ICON "src/platform/windows/tray-light-attention.ico"
+IDI_TRAY_DARK_ATTENTION ICON "src/platform/windows/tray-dark-attention.ico"
 
 /* ── Embedded manifest (UAC + compatibility) ───────────────────────────── */
 1 24 "satellite.manifest"

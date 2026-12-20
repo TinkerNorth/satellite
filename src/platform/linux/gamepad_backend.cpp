@@ -35,6 +35,8 @@ std::vector<satellite::BackendRuntimeStatus> enumerateBackends() {
              (s.errorCode != nullptr) ? std::string(s.errorCode) : std::string()}};
 }
 
+void invalidateBackendStatusCache() {}
+
 bool installBundledDriver(const std::string& /*backendId*/, std::string& outError) {
     outError = "This host ships no installable driver";
     return false;

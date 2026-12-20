@@ -26,6 +26,7 @@ inline std::string serializeConfig(const Config& cfg) {
     j["skipVersion"] = cfg.skipVersion;
     j["networkInterface"] = cfg.networkInterface;
     j["allowPublicNetwork"] = cfg.allowPublicNetwork;
+    j["allowMouseControl"] = cfg.allowMouseControl;
     j["controllerAudio"] = cfg.controllerAudio;
     j["controllerAudioMic"] = cfg.controllerAudioMic;
     j["controllerAudioSpeaker"] = cfg.controllerAudioSpeaker;
@@ -103,6 +104,7 @@ inline void parseConfigInto(const std::string& text, Config& cfg) {
     cfg.skipVersion = jsonStr(j, "skipVersion");
     cfg.networkInterface = jsonStr(j, "networkInterface");
     cfg.allowPublicNetwork = jsonBool(j, "allowPublicNetwork", cfg.allowPublicNetwork);
+    cfg.allowMouseControl = jsonBool(j, "allowMouseControl", cfg.allowMouseControl);
     // Absent in configs written before controller audio existed, which must
     // read as the default (on) rather than as an explicit opt-out.
     cfg.controllerAudio = jsonBool(j, "controllerAudio", cfg.controllerAudio);
@@ -118,8 +120,9 @@ inline void parseConfigInto(const std::string& text, Config& cfg) {
     cfg.controllerAudioKeepDefaultDevice =
         jsonBool(j, "controllerAudioKeepDefaultDevice", cfg.controllerAudioKeepDefaultDevice);
     // Absent in every config written before crash reporting existed; falls
-    // back to the struct default (on), the same opt-out the Dish clients use.
-    // An explicit false is honoured so an opt-out survives every reload.
+    // back to the struct default (off / opt-in per D-72), matching every Dish
+    // client. An explicit true or false is honoured so the choice survives
+    // every reload.
     cfg.crashReporting = jsonBool(j, "crashReporting", cfg.crashReporting);
     cfg.installDefaultsStamp = jsonStr(j, "installDefaultsStamp");
 
