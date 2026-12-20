@@ -17,7 +17,8 @@ inline constexpr auto BACKEND_PROBE_CACHE_TTL = std::chrono::seconds(15);
 // an invalidation that lands mid-probe prevents the stale result from caching.
 template <typename T> class TimedProbeCache {
   public:
-    explicit TimedProbeCache(std::chrono::milliseconds ttl = BACKEND_PROBE_CACHE_TTL) : ttl_(ttl) {}
+    explicit TimedProbeCache(std::chrono::milliseconds ttl = BACKEND_PROBE_CACHE_TTL) noexcept
+        : ttl_(ttl) {}
 
     template <typename ProbeFn>
     T get(ProbeFn&& probe,

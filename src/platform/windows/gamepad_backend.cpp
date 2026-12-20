@@ -129,20 +129,17 @@ struct WindowsBackendSnapshot {
     std::vector<satellite::BackendRuntimeStatus> all;
 };
 
-satellite::TimedProbeCache<WindowsBackendSnapshot> g_backendProbeCache;
+satellite::TimedProbeCache<WindowsBackendSnapshot>& backendProbeCache() {
+    static satellite::TimedProbeCache<WindowsBackendSnapshot> cache;
+    return cache;
+}
 
 WindowsBackendSnapshot scanWindowsBackends() {
     WindowsBackendSnapshot snap;
     const BackendStatus vigem = probeViGEm();
     const BackendStatus hm = probeHidMaestro();
 
-    if (vigem.available) {
-        snap.primary = vigem;
-    } else if (hm.available) {
-        snap.primary = hm;
-    } else {
-        snap.primary = vigem;
-    }
+    snap.primary = (!vigem.available && hm.available) ? hm : vigem;
 
     satellite::BackendRuntimeStatus vigemStatus{
         BACKEND_ID_VIGEM,
@@ -175,13 +172,13 @@ WindowsBackendSnapshot scanWindowsBackends() {
 // The singular legacy status: the preferred backend that is live right now,
 // else the most-preferred backend's error so the panel shows the remediation
 // for the backend the user is most likely to want fixed.
-BackendStatus probeBackend() { return g_backendProbeCache.get(scanWindowsBackends).primary; }
+BackendStatus probeBackend() { return backendProbeCache().get(scanWindowsBackends).primary; }
 
 std::vector<satellite::BackendRuntimeStatus> enumerateBackends() {
-    return g_backendProbeCache.get(scanWindowsBackends).all;
+    return backendProbeCache().get(scanWindowsBackends).all;
 }
 
-void invalidateBackendStatusCache() { g_backendProbeCache.invalidate(); }
+void invalidateBackendStatusCache() { backendProbeCache().invalidate(); }
 
 bool installBundledDriver(const std::string& backendId, std::string& outError) {
     if (backendId == BACKEND_ID_HIDMAESTRO) {

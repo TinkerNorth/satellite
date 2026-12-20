@@ -820,16 +820,25 @@ bool GamepadAdapter::flushPendingBattery() {
         const auto statusNum = static_cast<unsigned>((payload >> 8U) & 0xFFU);
         const std::string level = std::to_string(levelNum);
         const std::string status = std::to_string(statusNum);
-        const bool ok = writeSysfsProxyFile(proxyDir_, serial, "battery",
-                                            "level=" + level + "\nstatus=" + status + "\n");
+        std::string body;
+        body.reserve(24 + level.size() + status.size());
+        body.append("level=").append(level).append("\nstatus=").append(status).append("\n");
+        const bool ok = writeSysfsProxyFile(proxyDir_, serial, "battery", body);
         if (ok) {
             dev.lastWrittenBattery.store(packed, std::memory_order_release);
         } else {
             allOk = false;
         }
-        logMsg(ok ? LogLevel::INFO : LogLevel::WARN, "uinput",
-               "controller " + std::to_string(serial) + " battery level=" + level +
-                   " status=" + status + (ok ? " (proxy ok)" : " (proxy write failed)"));
+        std::string msg;
+        msg.reserve(64 + level.size() + status.size());
+        msg.append("controller ")
+            .append(std::to_string(serial))
+            .append(" battery level=")
+            .append(level)
+            .append(" status=")
+            .append(status)
+            .append(ok ? " (proxy ok)" : " (proxy write failed)");
+        logMsg(ok ? LogLevel::INFO : LogLevel::WARN, "uinput", msg);
     }
     return allOk;
 }
