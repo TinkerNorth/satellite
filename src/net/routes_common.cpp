@@ -104,7 +104,8 @@ std::string buildCapabilitiesJson() {
     JsonOut motion;
     motion["available"] = (s.available && traits.ds4MotionSupported);
     j["motion"] = std::move(motion);
-    j["host"] = JsonOut::parse(satellite::buildHostBlockJson(traits, s.available));
+    j["host"] = JsonOut::parse(
+        satellite::buildHostBlockJson(traits, s.available, g_configStore->allowMouseControl()));
     // What will ACTUALLY flow, which is why this ANDs in backend capability
     // that the raw setting does not: a host whose only backend cannot carry
     // audio streams nothing however the switches are set. The per-backend

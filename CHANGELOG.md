@@ -5,14 +5,22 @@ The protocol itself is specified in [`docs/contract.md`](docs/contract.md).
 
 ## [Unreleased]
 
+## 2.5.0
+
+Protocol 5 lands with 16 dynamic private controller slots and session-scoped mouse control, paired with monochrome native trays and the Dish 1.0 persistent four-tab web App Shell.
+
+### Added
+
+- **Protocol 5 and session-scoped mouse control:** up to 16 dynamic private virtual controller slots, zero-pad `MSG_POINTER` session mouse input, an immediate-apply **Allow mouse control** host policy toggle (`allowMouseControl`), and Windows UIPI refusal notices (`MSG_POINTER_REFUSED`) so clients surface why pointer injection over an elevated window was blocked.
+- **Dual-path pairing:** concurrent Path A rotating 4-digit PIN and Path B operator approval with live Dashboard tab badge, countdown, and Accept / Decline actions.
+- **Nine-state OTA updater:** one shared update state machine across Dashboard, Settings, and native tray menus (`idle`, `checking`, `up-to-date`, `update-available`, `downloading`, `verifying`, `downloaded`, `installing`, `error`).
+- **Monochrome native system trays:** native monochrome tray/menu bar icons across Windows (`Shell_NotifyIconW`), Linux (`dish-satellite-symbolic.svg`), and macOS (`NSStatusItem` template icon).
+- **Dish 1.0 persistent 4-tab web App Shell (`Dashboard`, `Settings`, `Debug`, `Diagnostics`):** sticky header bar with live status pill, WAI-ARIA tablist navigation, trailing **Support Dish** link, Light/Dark/System Dish tokens (`dish-tokens.css`), responsive 2D layout with `44 px` coarse-pointer targets, asymmetric Dashboard with trailing Pairing rail and explicit backend and `Mouse` grant chips, confirmed **Forget** modal, 7-card immediate-apply Settings with scoped `UDP Port` Save/Undo and unsaved-change leave guard, pure telemetry Debug, and consolidated Diagnostics (`/diagnostics` with `/logs` compatibility alias) housing System Logs, **Report a problem**, and the canonical Network & Ports table.
+
 ### Changed
 
-- The README's table of apps says where Dish for iOS is, now that its first
-  release exists: not on the App Store yet, with an unsigned IPA on GitHub.
-  `SECURITY.md` names the versions the Dish apps released on 2026-12-01.
-- `SECURITY.md`'s table of supported versions names each product's minor
-  (2.4.x, 1.5.x) instead of one exact release, so a patch release of a Dish
-  app no longer leaves the table a version behind.
+- Crash reporting (`crashReporting`) is now opt-in and off by default across Settings and the Windows installer, matching every Dish client.
+- The README's table of apps says where Dish for iOS is, now that its first release exists: not on the App Store yet, with an unsigned IPA on GitHub. `SECURITY.md` names each product's supported minor (`2.5.x`, `1.5.x`, etc.) instead of one exact release.
 
 ## 2.4.0
 

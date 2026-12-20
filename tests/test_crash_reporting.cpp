@@ -57,18 +57,20 @@ static void test_test_build_carries_no_dsn() {
     EXPECT_EQ(std::string(crash::environment()), std::string("development"));
 }
 
-static void test_default_is_on() {
-    TEST("Config: crash reporting defaults on, the Dish clients' opt-out");
+static void test_default_is_off() {
+    TEST("Config: crash reporting defaults off (opt-in per D-72)");
     Config cfg;
-    EXPECT(cfg.crashReporting);
+    EXPECT(!cfg.crashReporting);
 }
 
-static void test_absent_key_reads_as_on() {
-    TEST("Config: a config predating the key reads as on; an explicit false reads as off");
+static void test_absent_key_reads_as_off() {
+    TEST("Config: a config predating the key reads as off; an explicit true reads as on");
     Config cfg;
     parseConfigInto(R"({"udpPort":9876})", cfg);
-    EXPECT(cfg.crashReporting);
+    EXPECT(!cfg.crashReporting);
     EXPECT_EQ(cfg.udpPort, 9876);
+    parseConfigInto(R"({"crashReporting":true})", cfg);
+    EXPECT(cfg.crashReporting);
     parseConfigInto(R"({"crashReporting":false})", cfg);
     EXPECT(!cfg.crashReporting);
 }
@@ -113,8 +115,8 @@ int main() {
         test_arms_when_both_hold();
         test_env_override_is_the_dev_hatch();
         test_test_build_carries_no_dsn();
-        test_default_is_on();
-        test_absent_key_reads_as_on();
+        test_default_is_off();
+        test_absent_key_reads_as_off();
         test_round_trip();
         test_inactive_without_sdk();
     });

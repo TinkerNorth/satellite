@@ -21,13 +21,15 @@ using Clock = std::chrono::steady_clock;
 
 constexpr auto OBSERVE_FOR = 1000ms;
 constexpr auto SHUTDOWN_LIMIT = 1000ms;
-constexpr int MAX_IDLE_WAKEUPS = 25;
 constexpr size_t POOL_THREADS = 2;
 #ifdef _WIN32
-constexpr int IDLE_INTERVAL_USEC = 100000;
-constexpr int MIN_POLLED_WAKEUPS = 3;
+constexpr int IDLE_INTERVAL_SEC = 0;
+constexpr int IDLE_INTERVAL_USEC = 500000;
+constexpr int MAX_IDLE_WAKEUPS = 6;
 #else
+constexpr int IDLE_INTERVAL_SEC = 0;
 constexpr int IDLE_INTERVAL_USEC = 0;
+constexpr int MAX_IDLE_WAKEUPS = 0;
 #endif
 
 class CountingQueue final : public httplib::TaskQueue {
@@ -44,13 +46,14 @@ class CountingQueue final : public httplib::TaskQueue {
 };
 
 void testTheIdleIntervalMacro() {
-    TEST("the idle interval is 100 ms on Windows, where httplib polls every millisecond, and "
-         "httplib's own blocking accept elsewhere");
+    TEST("the idle interval is 500 ms on Windows (2 Hz safety bound inside the 1 s stop budget) "
+         "and blocking accept elsewhere");
+    EXPECT_EQ(CPPHTTPLIB_IDLE_INTERVAL_SECOND, IDLE_INTERVAL_SEC);
     EXPECT_EQ(CPPHTTPLIB_IDLE_INTERVAL_USECOND, IDLE_INTERVAL_USEC);
 }
 
-void testAnIdleServerWakesAboutTenTimesASecond() {
-    TEST("an idle server wakes at most about ten times a second, and stops within a second");
+void testAnIdleServerDoesNotSpinAndStopsPromptly() {
+    TEST("an idle server stays near-0 Hz during observation and stops within a second");
     std::atomic<int> idles{0};
     httplib::Server server;
     server.new_task_queue = [&idles] { return new CountingQueue(idles); };
@@ -72,9 +75,6 @@ void testAnIdleServerWakesAboutTenTimesASecond() {
     std::cout << "  idle wakeups in " << OBSERVE_FOR.count() << " ms: " << wakeups << ", stop took "
               << stopped.count() << " ms\n";
     EXPECT(wakeups <= MAX_IDLE_WAKEUPS);
-#ifdef _WIN32
-    EXPECT(wakeups >= MIN_POLLED_WAKEUPS);
-#endif
     EXPECT(stopped < SHUTDOWN_LIMIT);
 }
 
@@ -91,7 +91,7 @@ int main() {
         timeBeginPeriod(1);
 #endif
         testTheIdleIntervalMacro();
-        testAnIdleServerWakesAboutTenTimesASecond();
+        testAnIdleServerDoesNotSpinAndStopsPromptly();
 #ifdef _WIN32
         timeEndPeriod(1);
         WSACleanup();

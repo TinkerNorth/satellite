@@ -15,6 +15,8 @@ class DatagramReceiver {
     DatagramReceiver& operator=(const DatagramReceiver&) = delete;
 
     int receive();
+    int receive(unsigned timeoutMs);
+    void wake();
     uint8_t* data() { return buf_.data(); }
     const sockaddr_in& sender() const { return from_; }
 
@@ -23,12 +25,16 @@ class DatagramReceiver {
     std::vector<uint8_t> buf_;
     sockaddr_in from_{};
     socklen_t fromLen_ = sizeof(sockaddr_in);
-#ifdef _WIN32
     unsigned timeoutMs_;
+#ifdef _WIN32
     WSAOVERLAPPED ov_{};
+    WSAEVENT wakeEvent_ = WSA_INVALID_EVENT;
     DWORD flags_ = 0;
     bool pending_ = false;
 
     bool start();
+#else
+    int wakePipeRead_ = -1;
+    int wakePipeWrite_ = -1;
 #endif
 };

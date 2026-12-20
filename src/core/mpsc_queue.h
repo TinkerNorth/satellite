@@ -39,7 +39,7 @@ template <typename T, size_t Capacity> class MpscQueue {
                     return true;
                 }
             } else if (lag < 0) {
-                dropped_.value.fetch_add(1, std::memory_order_relaxed);
+                dropped_.value.fetch_add(1, std::memory_order_seq_cst);
                 return false;
             } else {
                 pos = enqueuePos_.value.load(std::memory_order_relaxed);
@@ -66,7 +66,7 @@ template <typename T, size_t Capacity> class MpscQueue {
         return enqueued() - head;
     }
 
-    uint64_t dropped() const noexcept { return dropped_.value.load(std::memory_order_relaxed); }
+    uint64_t dropped() const noexcept { return dropped_.value.load(std::memory_order_seq_cst); }
 
   private:
     static constexpr uint64_t MASK = Capacity - 1;

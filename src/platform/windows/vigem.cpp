@@ -109,14 +109,15 @@ bool submitReport(HANDLE bus, ULONG serial, const XUSB_REPORT& rpt) {
     return ok;
 }
 
-// Sync (GetOverlappedResult bWait=TRUE) is mandatory: fire-and-forget made the
-// dish report "no input reaching the game" with no driver error (the kernel
-// doesn't reliably signal the user event on sync-success ViGEmBus completions).
+// Sync completion is mandatory: fire-and-forget made the dish report "no input
+// reaching the game" with no driver error. When DeviceIoControl completes
+// synchronously (returns non-zero), skip the redundant GetOverlappedResult.
 static bool issueOverlappedSync(HANDLE bus, DWORD ioctl, void* inBuf, DWORD inSize, HANDLE event) {
     OVERLAPPED ov{};
     ov.hEvent = event;
     DWORD xfr = 0;
-    DeviceIoControl(bus, ioctl, inBuf, inSize, nullptr, 0, &xfr, &ov);
+    if (DeviceIoControl(bus, ioctl, inBuf, inSize, nullptr, 0, &xfr, &ov) != 0) return true;
+    if (GetLastError() != ERROR_IO_PENDING) return false;
     return GetOverlappedResult(bus, &ov, &xfr, TRUE) != 0;
 }
 
@@ -146,7 +147,11 @@ bool submitDs4ExSync(HANDLE bus, ULONG serial, DS4_SUBMIT_REPORT_EX& sr, HANDLE 
     ov.hEvent = event;
     ResetEvent(event);
     DWORD xfr = 0;
-    DeviceIoControl(bus, IOCTL_DS4_SUBMIT_REPORT, &sr, sr.Size, nullptr, 0, &xfr, &ov);
+    if (DeviceIoControl(bus, IOCTL_DS4_SUBMIT_REPORT, &sr, sr.Size, nullptr, 0, &xfr, &ov) != 0) {
+        return true;
+    }
+    const DWORD err = GetLastError();
+    if (err != ERROR_IO_PENDING) return ds4ExSubmitLanded(false, err);
     const BOOL ok = GetOverlappedResult(bus, &ov, &xfr, TRUE);
     return ds4ExSubmitLanded(ok != 0, (ok != 0) ? 0u : GetLastError());
 }
@@ -170,6 +175,30 @@ bool unplugTarget(HANDLE bus, ULONG serial) {
 // so the OVERLAPPED can be reclaimed safely.
 namespace {
 
+// Per-notification-thread reusable manual-reset event so 60-250 Hz rumble and
+// lightbar notification waits do not CreateEvent/CloseHandle on every packet.
+class ThreadLocalEvent {
+  public:
+    ThreadLocalEvent() = default;
+    ~ThreadLocalEvent() {
+        if (handle_ != nullptr) CloseHandle(handle_);
+    }
+    ThreadLocalEvent(const ThreadLocalEvent&) = delete;
+    ThreadLocalEvent& operator=(const ThreadLocalEvent&) = delete;
+
+    HANDLE resetAndGet() {
+        if (handle_ == nullptr) {
+            handle_ = CreateEventW(nullptr, TRUE /* manual reset */, FALSE, nullptr);
+        } else {
+            ResetEvent(handle_);
+        }
+        return handle_;
+    }
+
+  private:
+    HANDLE handle_ = nullptr;
+};
+
 template <typename Notification, ULONG IoctlCode>
 bool waitNotificationImpl(HANDLE bus, ULONG serial, HANDLE cancel, Notification& out) {
     Notification req;
@@ -179,34 +208,31 @@ bool waitNotificationImpl(HANDLE bus, ULONG serial, HANDLE cancel, Notification&
         DS4_REQUEST_NOTIFICATION_INIT(&req, serial);
     }
 
+    thread_local ThreadLocalEvent tlsEvent;
     OVERLAPPED ov{};
-    ov.hEvent = CreateEvent(nullptr, TRUE /* manual reset */, FALSE, nullptr);
+    ov.hEvent = tlsEvent.resetAndGet();
     if (ov.hEvent == nullptr) return false;
 
     DWORD xfr = 0;
-    BOOL ok = DeviceIoControl(bus, IoctlCode, &req, req.Size, &req, req.Size, &xfr, &ov);
-    if (!ok && GetLastError() != ERROR_IO_PENDING) {
-        CloseHandle(ov.hEvent);
-        return false;
+    const BOOL ok = DeviceIoControl(bus, IoctlCode, &req, req.Size, &req, req.Size, &xfr, &ov);
+    if (ok != 0) {
+        out = req;
+        return true;
     }
+    if (GetLastError() != ERROR_IO_PENDING) return false;
 
     HANDLE waits[2] = {ov.hEvent, cancel};
-    DWORD waitCount = (cancel != nullptr) ? 2 : 1;
-    DWORD which = WaitForMultipleObjects(waitCount, waits, FALSE, INFINITE);
+    const DWORD waitCount = (cancel != nullptr) ? 2 : 1;
+    const DWORD which = WaitForMultipleObjects(waitCount, waits, FALSE, INFINITE);
     if (which != WAIT_OBJECT_0) {
         // Cancel signalled (or wait failure): unwind the pending IOCTL, then
-        // drain the OVERLAPPED so its event can be freed safely.
+        // drain the OVERLAPPED before the stack buffer leaves scope.
         CancelIoEx(bus, &ov);
         GetOverlappedResult(bus, &ov, &xfr, TRUE);
-        CloseHandle(ov.hEvent);
         return false;
     }
 
-    if (!GetOverlappedResult(bus, &ov, &xfr, TRUE)) {
-        CloseHandle(ov.hEvent);
-        return false;
-    }
-    CloseHandle(ov.hEvent);
+    if (GetOverlappedResult(bus, &ov, &xfr, TRUE) == 0) return false;
     out = req;
     return true;
 }

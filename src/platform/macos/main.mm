@@ -42,6 +42,8 @@ namespace crash = satellite::crash;
 
 #include <cstdlib>
 #include <exception>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 #import <AppKit/AppKit.h>
@@ -64,6 +66,9 @@ namespace crash = satellite::crash;
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)sender {
     g_appRunning = false;
+    wakeReceiver();
+    wakeDiscovery();
+    wakeMdnsResponder();
     stopHttpServers(*servers_);
     const bool saved = g_configStore->flush(std::chrono::seconds(2));
     if (!saved) {
@@ -161,14 +166,16 @@ static void joinWorkers(Workers& w) {
 
 // The AppKit run loop on the main thread, as an accessory (no Dock icon), until
 // applicationShouldTerminate: has flipped the flags.
-static void runApp(SatelliteAppDelegate* delegate, UpdateService& updates) {
+static void runApp(SatelliteAppDelegate* delegate, UpdateService& updates,
+                   SessionService& sessions) {
     NSApplication* app = [NSApplication sharedApplication];
     [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
     [app setDelegate:delegate];
-    addTrayIcon(updates);
+    addTrayIcon(updates, sessions);
     // Reverse-pairing: a dish request raises a native notification +
-    // Accept/Reject alert so the operator never needs the web UI.
+    // Accept/Decline alert so the operator never needs the web UI.
     setPairRequestListener(notifyPairRequestMac);
+    setPairChangeListener(requestTrayRefresh);
     [app run];
     removeTrayIcon();
 }
@@ -208,9 +215,31 @@ static int runSatellite() {
         SessionService svc(gamepadAdapter, clientAdapter, logAdapter, deriveSessionKey,
                            &audioCodecs);
         svc.setAudioPolicy(audioPolicyFromConfig);
+        svc.setMousePolicy(mouseControlAllowedFromConfig);
+        svc.setSessionWakeCallback(wakeMaintenance);
+        svc.setActivePadsCallback([](int) { requestTrayRefresh(); });
+        setListeningStateCallback(requestTrayRefresh);
+        auto lastNetworkIface =
+            std::make_shared<std::string>(g_configStore->current()->networkInterface);
+        auto ifaceMtx = std::make_shared<std::mutex>();
+        g_configStore->setChangeCallback([lastNetworkIface, ifaceMtx] {
+            wakeDiscovery();
+            const std::string nextIface = g_configStore->current()->networkInterface;
+            bool ifaceChanged = false;
+            {
+                std::lock_guard<std::mutex> lk(*ifaceMtx);
+                if (*lastNetworkIface != nextIface) {
+                    *lastNetworkIface = nextIface;
+                    ifaceChanged = true;
+                }
+            }
+            if (ifaceChanged) requestMdnsRejoin();
+            requestTrayRefresh();
+        });
 
         MacOSUpdaterAdapter updaterAdapter("TinkerNorth", "satellite");
         UpdateService updateService(updaterAdapter, logAdapter, *g_configStore);
+        updateService.setStatusCallback([](const UpdateStatusSnapshot&) { requestTrayRefresh(); });
         g_webDir = resolveWebDir();
         updateService.start();
 
@@ -230,9 +259,14 @@ static int runSatellite() {
         openClientServer(servers);
         Workers workers = startWorkers(svc, clientAdapter, servers, services);
         SatelliteAppDelegate* delegate = [[SatelliteAppDelegate alloc] initWithServers:&servers];
-        runApp(delegate, updateService);
+        runApp(delegate, updateService, svc);
 
-        // applicationShouldTerminate: has already flipped the flags.
+        // applicationShouldTerminate: has already flipped the flags; wake all
+        // blocking worker threads defensively in case the run loop exited early.
+        g_appRunning = false;
+        wakeReceiver();
+        wakeDiscovery();
+        wakeMdnsResponder();
         updateService.stop();
         joinWorkers(workers);
         controllerDb.stop();

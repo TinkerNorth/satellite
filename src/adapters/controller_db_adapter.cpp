@@ -20,10 +20,19 @@ namespace {
 constexpr const char* CACHE_PREFIX = "controllerdb-";
 
 bool readWhole(const std::string& path, std::string& out) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f.is_open()) return false;
-    out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-    return true;
+    const std::streampos endPos = f.tellg();
+    if (endPos < 0) {
+        f.clear();
+        f.seekg(0, std::ios::beg);
+        out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        return !f.bad();
+    }
+    const auto size = static_cast<size_t>(endPos);
+    out.resize(size);
+    f.seekg(0, std::ios::beg);
+    return size == 0 || static_cast<bool>(f.read(out.data(), static_cast<std::streamsize>(size)));
 }
 
 using FilePathOf = std::function<std::string(const std::string&, const satellite::ManifestFile&)>;
@@ -137,7 +146,14 @@ bool ControllerDbAdapter::writeCache(const ControllerDbFiles& files) {
         if (!write_(path, bytes->second)) return false;
     }
     if (!write_(cacheManifestPath(), files.manifest)) return false;
-    if (hadCache) removeUnnamed(cacheNamesOf(previous), cacheNamesOf(files.manifest));
+    if (hadCache) {
+        std::vector<std::string> nowNames;
+        nowNames.reserve(manifest.files.size());
+        for (const auto& entry : manifest.files) {
+            nowNames.push_back(controllerDbCacheFileName(entry.first, entry.second.sha256));
+        }
+        removeUnnamed(cacheNamesOf(previous), nowNames);
+    }
     return true;
 }
 

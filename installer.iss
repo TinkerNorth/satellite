@@ -529,14 +529,14 @@ begin
     Result := (not WantsOTARelaunch) and (IsFirstInstall or (UpdateCheckSwitch <> '') or (CrashReportsSwitch <> ''));
 end;
 
-function PrivacyChoice(const SwitchValue: String; Index: Integer): Boolean;
+function PrivacyChoice(const SwitchValue: String; Index: Integer; DefaultValue: Boolean): Boolean;
 begin
     if SwitchValue <> '' then
         Result := (SwitchValue = 'yes')
     else if PrivacyPage <> nil then
         Result := PrivacyPage.Values[Index]
     else
-        Result := True;
+        Result := DefaultValue;
 end;
 
 function YesNo(Value: Boolean): String;
@@ -558,8 +558,8 @@ procedure WriteInstallDefaults;
 var
     UpdateCheck, CrashReports: Boolean;
 begin
-    UpdateCheck := PrivacyChoice(UpdateCheckSwitch, 0);
-    CrashReports := PrivacyChoice(CrashReportsSwitch, 1);
+    UpdateCheck := PrivacyChoice(UpdateCheckSwitch, 0, True);
+    CrashReports := PrivacyChoice(CrashReportsSwitch, 1, False);
     RegWriteStringValue(HKEY_LOCAL_MACHINE, InstallDefaultsKey, 'Stamp', InstallStamp);
     RegWriteDWordValue(HKEY_LOCAL_MACHINE, InstallDefaultsKey, 'AutoCheckUpdates', Ord(UpdateCheck));
     RegWriteDWordValue(HKEY_LOCAL_MACHINE, InstallDefaultsKey, 'CrashReports', Ord(CrashReports));
@@ -577,7 +577,7 @@ begin
     PrivacyPage.Add('Check GitHub for new versions automatically');
     PrivacyPage.Add('Send a crash report to Sentry when Satellite crashes');
     PrivacyPage.Values[0] := True;
-    PrivacyPage.Values[1] := True;
+    PrivacyPage.Values[1] := False;
     if UpdateCheckSwitch <> '' then
         PrivacyPage.Values[0] := (UpdateCheckSwitch = 'yes');
     if CrashReportsSwitch <> '' then

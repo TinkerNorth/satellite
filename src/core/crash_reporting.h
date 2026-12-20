@@ -9,8 +9,9 @@
 //      build, a PR build and a fork build all physically cannot report,
 //      whatever environment string they claim. A label can be passed on the
 //      command line; a missing DSN cannot be argued with.
-//   2. The operator has not opted out. Config::crashReporting defaults to
-//      true, matching the Dish clients; the switch in Settings turns it off.
+//   2. The operator has explicitly opted in. Config::crashReporting defaults
+//      to false (opt-in per D-72), matching the Dish clients; the switch in
+//      Settings turns it on or off.
 //
 // The environment string separates the two worlds in Sentry. It is derived
 // from SATELLITE_RELEASE_VERSION, which only release.yml sets, so "production"

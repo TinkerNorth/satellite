@@ -37,7 +37,8 @@ uint32_t padGenWord(const Controller& ctrl) { return ctrl.active ? ctrl.plugGen 
 uint32_t padStampWord(const Controller& ctrl) { return ctrl.active ? ctrl.pointerStamp : 0u; }
 
 uint32_t sessionWord(const Connection& conn) {
-    return hotSessionWord(conn.epoch, conn.mouseControlGranted);
+    return hotSessionWord(conn.epoch, conn.mouseControlGranted,
+                          conn.protocolVersion >= PROTOCOL_VERSION_POINTER_V5);
 }
 
 uint32_t packMotors(const RumbleReport& report) {
@@ -113,13 +114,14 @@ class ConnectionWrite {
     bool open_ = true;
 };
 
-void recordDatagram(HotSlot& slot, uint32_t keyEpoch, uint32_t counter, uint64_t clientAddr) {
+void recordDatagram(HotSlot& slot, uint32_t keyEpoch, uint32_t counter, uint64_t clientAddr,
+                    std::chrono::steady_clock::time_point now) {
     if (slot.clientAddr.load(std::memory_order_relaxed) != clientAddr) {
         slot.clientAddr.store(clientAddr, std::memory_order_release);
     }
     slot.lastCounter.store(counter, std::memory_order_relaxed);
-    slot.lastPacketTicks.store(hotTicks(std::chrono::steady_clock::now()),
-                               std::memory_order_relaxed);
+    const auto ts = now.time_since_epoch().count() != 0 ? now : std::chrono::steady_clock::now();
+    slot.lastPacketTicks.store(hotTicks(ts), std::memory_order_relaxed);
     if (slot.replayKeyEpoch.load(std::memory_order_relaxed) == keyEpoch) return;
     slot.replayKeyEpoch.store(keyEpoch, std::memory_order_release);
     slot.feedbackPending.store(true, std::memory_order_release);
@@ -211,6 +213,62 @@ SessionService::SessionService(IGamepadPort& backend, IClientPort& client, ILogP
 
 void SessionService::setAudioPolicy(AudioPolicyFn fn) { audioPolicy_ = std::move(fn); }
 
+void SessionService::setMousePolicy(MousePolicyFn fn) {
+    mousePolicy_.store(fn, std::memory_order_release);
+    notifyMousePolicyChanged();
+}
+
+void SessionService::setAllowMouseControl(bool allow) {
+    allowMouseControl_.store(allow, std::memory_order_release);
+    notifyMousePolicyChanged();
+}
+
+void SessionService::setActivePadsCallback(ActivePadsCallback cb) {
+    std::lock_guard<std::mutex> lk(notifyMtx_);
+    activePadsCb_ = std::move(cb);
+}
+
+void SessionService::setSessionWakeCallback(SessionWakeCallback cb) {
+    sessionWakeCb_ = std::move(cb);
+}
+
+void SessionService::setBackendFailureCallback(BackendFailureCallback cb) {
+    backendFailureCb_ = std::move(cb);
+}
+
+void SessionService::notifyActivePads() {
+    std::lock_guard<std::mutex> lk(notifyMtx_);
+    if (!activePadsCb_) return;
+    const int current = activePads_.load(std::memory_order_acquire);
+    if (current == lastNotifiedActivePads_) return;
+    lastNotifiedActivePads_ = current;
+    activePadsCb_(current);
+}
+
+void SessionService::notifySessionWake() {
+    if (sessionWakeCb_) sessionWakeCb_();
+}
+
+void SessionService::notifyBackendFailure() {
+    if (backendFailureCb_) backendFailureCb_();
+}
+
+void SessionService::notifyMousePolicyChanged() {
+    const bool allowed = isMouseControlAllowed();
+    const bool wasAllowed = lastMouseAllowed_.exchange(allowed, std::memory_order_acq_rel);
+    if (wasAllowed && !allowed) {
+        PointerCommand release;
+        release.kind = PointerCommand::Kind::ReleaseAll;
+        pointer_.post(release);
+    }
+}
+
+bool SessionService::isMouseControlAllowed() const noexcept {
+    if (!allowMouseControl_.load(std::memory_order_acquire)) return false;
+    const MousePolicyFn fn = mousePolicy_.load(std::memory_order_acquire);
+    return fn != nullptr ? fn() : true;
+}
+
 ControllerAudioPolicy SessionService::audioPolicy() const {
     // Deliberately unlocked, like keyDeriver_ and audioCodecs_.
     return audioPolicy_ ? audioPolicy_() : ControllerAudioPolicy{};
@@ -258,6 +316,7 @@ const Connection* SessionService::findByConnectionId(const std::string& connecti
 }
 
 void SessionService::retireConnectionLocked(Connection& conn, std::vector<RetiredSerial>& retired) {
+    releaseSessionPointerLocked(conn);
     for (auto& ctrl : conn.controllers) {
         if (ctrl.active && ctrl.serialNo != 0) {
             releasePointerLocked(ctrl);
@@ -275,10 +334,13 @@ void SessionService::retireConnectionLocked(Connection& conn, std::vector<Retire
 }
 
 void SessionService::unplugRetired(std::vector<RetiredSerial>& retired) {
+    bool failed = false;
     for (RetiredSerial& r : retired) {
         blockingRegion("backend.lifecycle");
         r.unplugged = backend_.unplugDevice(r.serial);
+        if (!r.unplugged) failed = true;
     }
+    if (failed) notifyBackendFailure();
 }
 
 void SessionService::settleRetiredLocked(std::vector<RetiredSerial>& retired) {
@@ -439,6 +501,7 @@ Connection& SessionService::adoptSessionLocked(Connection* existing, const std::
     if (existing == nullptr) {
         mint.row.token = mint.token;
         Connection& created = connections_.emplace(mint.token, std::move(mint.row)).first->second;
+        activeSessions_.store(static_cast<int>(connections_.size()), std::memory_order_seq_cst);
         log_.logMsg(LogLevel::INFO, "service",
                     "Session created for " + deviceName + " (" + created.connectionId + ")");
         return created;
@@ -665,6 +728,7 @@ void SessionService::plugPads(TopologyChange& change, bool secondRound) {
         if (backend_.ensureBusOpen()) change.busReopened = true;
     }
     const bool busOpen = backend_.isBusOpen();
+    bool failed = !busOpen;
     for (PadChange& pad : change.pads) {
         if (!plugsInRound(pad, secondRound)) continue;
         pad.busDown = !busOpen;
@@ -672,7 +736,9 @@ void SessionService::plugPads(TopologyChange& change, bool secondRound) {
         blockingRegion("backend.lifecycle");
         pad.plugged = backend_.pluginDevicePreferring(pad.serial, controllerIdentity(pad.desc.type),
                                                       pad.desc.preferredBackend);
+        if (!pad.plugged) failed = true;
     }
+    if (failed) notifyBackendFailure();
 }
 
 void SessionService::commitPadsLocked(Connection& conn, TopologyChange& change, bool secondRound) {
@@ -854,111 +920,126 @@ SessionService::upsertSession(const std::string& deviceId, const std::string& de
                               const std::string& clientIP, const CryptoKey& pairingKey,
                               const std::vector<ControllerDescriptor>& descriptors,
                               bool requestMouseControl, int protocolVersion) {
-    std::lock_guard<TrackedMutex> topo(topoMtx_);
-    releaseSettledSerials();
     SessionUpsertResult res;
-    const std::vector<ControllerDescriptor> desired = dedupDescriptors(descriptors);
-    SessionMint mint;
-    TopologyChange change;
-    Connection* conn = nullptr;
     {
-        std::lock_guard<TrackedMutex> lk(mtx_);
-        conn = findByDeviceId(deviceId);
-        if (conn == nullptr && !reserveSessionLocked(deviceId, deviceName, mint)) {
-            res.error = UPSERT_ERROR_TOO_MANY_SESSIONS;
-            return res;
+        std::lock_guard<TrackedMutex> topo(topoMtx_);
+        releaseSettledSerials();
+        const std::vector<ControllerDescriptor> desired = dedupDescriptors(descriptors);
+        SessionMint mint;
+        TopologyChange change;
+        Connection* conn = nullptr;
+        {
+            std::lock_guard<TrackedMutex> lk(mtx_);
+            conn = findByDeviceId(deviceId);
+            if (conn == nullptr && !reserveSessionLocked(deviceId, deviceName, mint)) {
+                res.error = UPSERT_ERROR_TOO_MANY_SESSIONS;
+                return res;
+            }
+            mintSessionKeyLocked(pairingKey.data(), mint);
+            planSessionPadsLocked(conn != nullptr ? *conn : mint.row, desired, change);
         }
-        mintSessionKeyLocked(pairingKey.data(), mint);
-        planSessionPadsLocked(conn != nullptr ? *conn : mint.row, desired, change);
-    }
-    plugPads(change, false);
-    {
-        std::lock_guard<TrackedMutex> lk(mtx_);
-        const auto now = std::chrono::steady_clock::now();
-        conn = &adoptSessionLocked(conn, deviceName, mint);
-        conn->deviceName = deviceName;
-        conn->clientIP = clientIP;
-        std::memcpy(conn->sessionSalt, mint.salt, SESSION_SALT_SIZE);
-        std::memcpy(conn->sessionKey, mint.key, CRYPTO_KEY_SIZE);
-        conn->graceUntil = now + std::chrono::seconds(REST_LIVENESS_GRACE_SEC);
-        conn->protocolVersion = protocolVersion;
-        conn->mouseControlGranted = requestMouseControl && backend_.supportsRelativeMouse();
-        commitPadsLocked(*conn, change, false);
-        publishSessionLocked(*conn, now);
-    }
-    settlePadChange(*conn, change);
-    bool idle = false;
-    {
-        std::lock_guard<TrackedMutex> lk(mtx_);
-        res.ok = true;
-        res.connectionId = conn->connectionId;
-        res.token = conn->token;
-        std::memcpy(res.sessionSalt, conn->sessionSalt, SESSION_SALT_SIZE);
-        res.epoch = conn->epoch;
-        res.maxControllers = MAX_BACKEND_CONTROLLERS;
-        res.protocolVersion = conn->protocolVersion;
-        res.mouseControlGranted = conn->mouseControlGranted;
-        if (requestMouseControl && !conn->mouseControlGranted) {
-            res.mouseControlDenyReason = HOST_FEATURE_DENY_NOT_SUPPORTED;
+        plugPads(change, false);
+        {
+            std::lock_guard<TrackedMutex> lk(mtx_);
+            const auto now = std::chrono::steady_clock::now();
+            conn = &adoptSessionLocked(conn, deviceName, mint);
+            conn->deviceName = deviceName;
+            conn->clientIP = clientIP;
+            std::memcpy(conn->sessionSalt, mint.salt, SESSION_SALT_SIZE);
+            std::memcpy(conn->sessionKey, mint.key, CRYPTO_KEY_SIZE);
+            conn->graceUntil = now + std::chrono::seconds(REST_LIVENESS_GRACE_SEC);
+            conn->protocolVersion = protocolVersion;
+            const bool pointerSupported = backend_.supportsRelativeMouse();
+            const bool pointerAllowed = isMouseControlAllowed();
+            conn->mouseControlRequested = requestMouseControl;
+            conn->mouseControlGranted = requestMouseControl && pointerSupported && pointerAllowed;
+            commitPadsLocked(*conn, change, false);
+            publishSessionLocked(*conn, now);
         }
-        for (const PadChange& pad : change.pads) {
-            if (pad.kind == PadChange::Kind::Remove) continue;
-            res.controllers.push_back(applyResultLocked(*conn, pad));
+        settlePadChange(*conn, change);
+        bool idle = false;
+        {
+            std::lock_guard<TrackedMutex> lk(mtx_);
+            res.ok = true;
+            res.connectionId = conn->connectionId;
+            res.token = conn->token;
+            std::memcpy(res.sessionSalt, conn->sessionSalt, SESSION_SALT_SIZE);
+            res.epoch = conn->epoch;
+            res.maxControllers = MAX_BACKEND_CONTROLLERS;
+            res.protocolVersion = conn->protocolVersion;
+            res.mouseControlGranted = conn->mouseControlGranted;
+            if (requestMouseControl && !conn->mouseControlGranted) {
+                res.mouseControlDenyReason = !backend_.supportsRelativeMouse()
+                                                 ? HOST_FEATURE_DENY_NOT_SUPPORTED
+                                                 : HOST_FEATURE_DENY_DISABLED_BY_HOST;
+            }
+            for (const PadChange& pad : change.pads) {
+                if (pad.kind == PadChange::Kind::Remove) continue;
+                res.controllers.push_back(applyResultLocked(*conn, pad));
+            }
+            idle = busIdleLocked();
         }
-        idle = busIdleLocked();
+        closeBusIfIdle(idle);
     }
-    closeBusIfIdle(idle);
+    notifySessionWake();
+    notifyActivePads();
     return res;
 }
 
 bool SessionService::applyController(const std::string& connectionId, const std::string& deviceId,
                                      const ControllerDescriptor& desc,
                                      ControllerApplyResult& outResult, uint16_t& outEpoch) {
-    std::lock_guard<TrackedMutex> topo(topoMtx_);
-    releaseSettledSerials();
-    TopologyChange change;
-    Connection* conn = nullptr;
     {
-        std::lock_guard<TrackedMutex> lk(mtx_);
-        conn = findByConnectionId(connectionId);
-        if (conn == nullptr || conn->deviceId != deviceId) return false;
-        change.pads.emplace_back();
-        planPadLocked(*conn, desc, change.pads.back());
-        deferUnservedAdds(change);
+        std::lock_guard<TrackedMutex> topo(topoMtx_);
+        releaseSettledSerials();
+        TopologyChange change;
+        Connection* conn = nullptr;
+        {
+            std::lock_guard<TrackedMutex> lk(mtx_);
+            conn = findByConnectionId(connectionId);
+            if (conn == nullptr || conn->deviceId != deviceId) return false;
+            change.pads.emplace_back();
+            planPadLocked(*conn, desc, change.pads.back());
+            deferUnservedAdds(change);
+        }
+        convergePads(*conn, change);
+        bool idle = false;
+        {
+            std::lock_guard<TrackedMutex> lk(mtx_);
+            outResult = applyResultLocked(*conn, change.pads.front());
+            outEpoch = conn->epoch;
+            idle = busIdleLocked();
+        }
+        closeBusIfIdle(idle);
     }
-    convergePads(*conn, change);
-    bool idle = false;
-    {
-        std::lock_guard<TrackedMutex> lk(mtx_);
-        outResult = applyResultLocked(*conn, change.pads.front());
-        outEpoch = conn->epoch;
-        idle = busIdleLocked();
-    }
-    closeBusIfIdle(idle);
+    notifyActivePads();
     return true;
 }
 
 bool SessionService::removeController(const std::string& connectionId, const std::string& deviceId,
                                       uint8_t ctrlIdx, uint16_t& outEpoch) {
-    std::lock_guard<TrackedMutex> topo(topoMtx_);
-    TopologyChange change;
-    Connection* conn = nullptr;
     {
-        std::lock_guard<TrackedMutex> lk(mtx_);
-        conn = findByConnectionId(connectionId);
-        if (conn == nullptr || conn->deviceId != deviceId) return false;
-        const bool present =
-            ctrlIdx < MAX_CONTROLLERS_PER_CONN && conn->controllers[ctrlIdx].active;
-        if (present) change.pads.push_back(planRemoval(ctrlIdx));
+        std::lock_guard<TrackedMutex> topo(topoMtx_);
+        TopologyChange change;
+        Connection* conn = nullptr;
+        {
+            std::lock_guard<TrackedMutex> lk(mtx_);
+            conn = findByConnectionId(connectionId);
+            if (conn == nullptr || conn->deviceId != deviceId) return false;
+            const bool present =
+                ctrlIdx < MAX_CONTROLLERS_PER_CONN && conn->controllers[ctrlIdx].active;
+            if (present) change.pads.push_back(planRemoval(ctrlIdx));
+        }
+        convergePads(*conn, change);
+        bool idle = false;
+        {
+            std::lock_guard<TrackedMutex> lk(mtx_);
+            outEpoch = conn->epoch;
+            idle = busIdleLocked();
+        }
+        closeBusIfIdle(idle);
     }
-    convergePads(*conn, change);
-    bool idle = false;
-    {
-        std::lock_guard<TrackedMutex> lk(mtx_);
-        outEpoch = conn->epoch;
-        idle = busIdleLocked();
-    }
-    closeBusIfIdle(idle);
+    notifyActivePads();
     return true;
 }
 
@@ -973,7 +1054,13 @@ SessionService::SessionView SessionService::getSessionView(const std::string& co
     view.connectionId = conn->connectionId;
     view.deviceId = conn->deviceId;
     view.epoch = conn->epoch;
-    view.mouseControlGranted = conn->mouseControlGranted;
+    const bool pointerAllowed = isMouseControlAllowed();
+    view.mouseControlGranted = conn->mouseControlGranted && pointerAllowed;
+    if (conn->mouseControlRequested && !view.mouseControlGranted) {
+        view.mouseControlDenyReason = !backend_.supportsRelativeMouse()
+                                          ? HOST_FEATURE_DENY_NOT_SUPPORTED
+                                          : HOST_FEATURE_DENY_DISABLED_BY_HOST;
+    }
     view.protocolVersion = conn->protocolVersion;
     for (const auto& ctrl : conn->controllers) {
         if (!ctrl.active) continue;
@@ -993,72 +1080,87 @@ SessionService::SessionView SessionService::getSessionView(const std::string& co
 
 int SessionService::closeSessionById(const std::string& connectionId, const std::string& deviceId,
                                      uint8_t reason, bool notify) {
-    std::lock_guard<TrackedMutex> topo(topoMtx_);
-    std::vector<RetiredSerial> retired;
     int removed = 0;
     {
-        std::lock_guard<TrackedMutex> lk(mtx_);
-        Connection* conn = findByConnectionId(connectionId);
-        if (conn == nullptr) return -1;
-        if (!deviceId.empty() && conn->deviceId != deviceId) return -1;
+        std::lock_guard<TrackedMutex> topo(topoMtx_);
+        std::vector<RetiredSerial> retired;
+        {
+            std::lock_guard<TrackedMutex> lk(mtx_);
+            Connection* conn = findByConnectionId(connectionId);
+            if (conn == nullptr) return -1;
+            if (!deviceId.empty() && conn->deviceId != deviceId) return -1;
 
-        if (notify) client_.sendSessionClose(*conn, reason);
-        removed = conn->activeControllerCount;
-        log_.logMsg(LogLevel::INFO, "service",
-                    "Connection closed for " + connectionLabel(*conn) + ": " +
-                        std::to_string(removed) + " controllers removed, " +
-                        closeReasonName(reason));
-        const uint32_t token = conn->token;
-        retireConnectionLocked(*conn, retired);
-        connections_.erase(token);
+            if (notify) client_.sendSessionClose(*conn, reason);
+            removed = conn->activeControllerCount;
+            log_.logMsg(LogLevel::INFO, "service",
+                        "Connection closed for " + connectionLabel(*conn) + ": " +
+                            std::to_string(removed) + " controllers removed, " +
+                            closeReasonName(reason));
+            const uint32_t token = conn->token;
+            retireConnectionLocked(*conn, retired);
+            connections_.erase(token);
+            activeSessions_.store(static_cast<int>(connections_.size()), std::memory_order_seq_cst);
+        }
+        finishTeardown(retired);
     }
-    finishTeardown(retired);
+    notifyActivePads();
     return removed;
 }
 
 int SessionService::closeSessionsForDevice(const std::string& deviceId, uint8_t reason) {
-    std::lock_guard<TrackedMutex> topo(topoMtx_);
-    std::vector<RetiredSerial> retired;
     int closed = 0;
     {
-        std::lock_guard<TrackedMutex> lk(mtx_);
-        for (auto it = connections_.begin(); it != connections_.end();) {
-            if (it->second.deviceId == deviceId) {
-                client_.sendSessionClose(it->second, reason);
-                log_.logMsg(LogLevel::INFO, "service",
-                            "Connection closed for " + connectionLabel(it->second) + ": " +
-                                closeReasonName(reason));
-                retireConnectionLocked(it->second, retired);
-                it = connections_.erase(it);
-                closed++;
-            } else {
-                ++it;
+        std::lock_guard<TrackedMutex> topo(topoMtx_);
+        std::vector<RetiredSerial> retired;
+        {
+            std::lock_guard<TrackedMutex> lk(mtx_);
+            for (auto it = connections_.begin(); it != connections_.end();) {
+                if (it->second.deviceId == deviceId) {
+                    client_.sendSessionClose(it->second, reason);
+                    log_.logMsg(LogLevel::INFO, "service",
+                                "Connection closed for " + connectionLabel(it->second) + ": " +
+                                    closeReasonName(reason));
+                    retireConnectionLocked(it->second, retired);
+                    it = connections_.erase(it);
+                    closed++;
+                } else {
+                    ++it;
+                }
+            }
+            if (closed > 0) {
+                activeSessions_.store(static_cast<int>(connections_.size()),
+                                      std::memory_order_seq_cst);
             }
         }
+        if (closed > 0) finishTeardown(retired);
     }
-    if (closed > 0) finishTeardown(retired);
+    if (closed > 0) notifyActivePads();
     return closed;
 }
 
 void SessionService::closeAllSessions(uint8_t reason) {
-    std::lock_guard<TrackedMutex> topo(topoMtx_);
-    std::vector<RetiredSerial> retired;
     {
-        std::lock_guard<TrackedMutex> lk(mtx_);
-        for (auto& [tok, conn] : connections_) { client_.sendSessionClose(conn, reason); }
-        for (auto& [tok, conn] : connections_) { retireConnectionLocked(conn, retired); }
-        connections_.clear();
+        std::lock_guard<TrackedMutex> topo(topoMtx_);
+        std::vector<RetiredSerial> retired;
+        {
+            std::lock_guard<TrackedMutex> lk(mtx_);
+            for (auto& [tok, conn] : connections_) { client_.sendSessionClose(conn, reason); }
+            for (auto& [tok, conn] : connections_) { retireConnectionLocked(conn, retired); }
+            connections_.clear();
+            activeSessions_.store(0, std::memory_order_seq_cst);
+        }
+        unplugRetired(retired);
+        bool idle = false;
+        {
+            std::lock_guard<TrackedMutex> lk(mtx_);
+            settleRetiredLocked(retired);
+            std::memset(serialInUse_, 0, sizeof(serialInUse_));
+            std::memset(serialQuarantined_, 0, sizeof(serialQuarantined_));
+            idle = busIdleLocked();
+        }
+        closeBusIfIdle(idle);
     }
-    unplugRetired(retired);
-    bool idle = false;
-    {
-        std::lock_guard<TrackedMutex> lk(mtx_);
-        settleRetiredLocked(retired);
-        std::memset(serialInUse_, 0, sizeof(serialInUse_));
-        std::memset(serialQuarantined_, 0, sizeof(serialQuarantined_));
-        idle = busIdleLocked();
-    }
-    closeBusIfIdle(idle);
+    notifyActivePads();
 }
 
 bool SessionService::handleGamepadData(uint32_t token, uint8_t ctrlIdx, const InputReport& input) {
@@ -1170,6 +1272,7 @@ void SessionService::sendSeededRumbleLocked(Connection& conn) {
 
 void SessionService::refreshIdleInput() {
     backend_.refreshIdleInput();
+    notifyMousePolicyChanged();
     if (pointer_.retryPending()) pointer_.post(PointerCommand{});
 }
 
@@ -1184,16 +1287,26 @@ void SessionService::recheckDrivers() {
 // fresh pad on it between the read and the vacate.
 void SessionService::vacateLostPads() {
     if (!backend_.anyLost()) return;
-    std::unique_lock<TrackedMutex> topo(topoMtx_, std::try_to_lock);
-    if (!topo.owns_lock()) return;
-    const std::vector<uint32_t> lost = backend_.lostSerials();
-    if (lost.empty()) return;
-    std::vector<RetiredSerial> retired;
+    bool vacated = false;
     {
-        std::lock_guard<TrackedMutex> lk(mtx_);
-        for (const uint32_t serial : lost) vacateLostPadLocked(serial, retired);
+        std::unique_lock<TrackedMutex> topo(topoMtx_, std::try_to_lock);
+        if (!topo.owns_lock()) return;
+        const std::vector<uint32_t> lost = backend_.lostSerials();
+        if (lost.empty()) return;
+        std::vector<RetiredSerial> retired;
+        {
+            std::lock_guard<TrackedMutex> lk(mtx_);
+            for (const uint32_t serial : lost) vacateLostPadLocked(serial, retired);
+        }
+        if (!retired.empty()) {
+            finishTeardown(retired);
+            vacated = true;
+        }
     }
-    if (!retired.empty()) finishTeardown(retired);
+    if (vacated) {
+        notifyBackendFailure();
+        notifyActivePads();
+    }
 }
 
 void SessionService::vacateLostPadLocked(uint32_t serial, std::vector<RetiredSerial>& retired) {
@@ -1352,9 +1465,10 @@ bool SessionService::handleTouchpadData(uint32_t token, uint8_t ctrlIdx,
         break;
 
     case TOUCHPAD_MODE_MOUSE:
-        // Host-input streams are only valid for session-granted features;
-        // ungranted streams are dropped (cached above for the debug pane).
-        if (hotSessionMouse(pad.session)) {
+        // Host-input streams are only valid for session-granted features and
+        // while the host's allowMouseControl switch is on; ungranted streams
+        // are dropped (cached above for the debug pane).
+        if (hotSessionMouse(pad.session) && isMouseControlAllowed()) {
             PointerFrame frame;
             frame.serial = pad.serial;
             frame.stamp = pad.stamp;
@@ -1376,6 +1490,38 @@ bool SessionService::handleTouchpadData(uint32_t token, uint8_t ctrlIdx,
     return ok;
 }
 
+bool SessionService::handlePointerData(uint32_t token, const TouchpadReport& report) {
+    rx_.enter();
+    const int index = hot_.find(token);
+    if (index < 0) {
+        rx_.exit();
+        return false;
+    }
+    const HotSlot& slot = hot_.slots[static_cast<size_t>(index)];
+    uint32_t slotToken = 0;
+    uint32_t keyEpoch = 0;
+    uint32_t session = 0;
+    uint32_t row = 0;
+    const bool stable = slot.read([&] {
+        slotToken = slot.token.load(std::memory_order_relaxed);
+        keyEpoch = slot.keyEpoch.load(std::memory_order_relaxed);
+        session = slot.session.load(std::memory_order_relaxed);
+        row = slot.row.load(std::memory_order_relaxed);
+    });
+    bool ok = false;
+    if (stable && slotToken == token && hotSessionMouse(session) && isMouseControlAllowed()) {
+        PointerFrame frame;
+        frame.sessionScoped = true;
+        frame.stamp = keyEpoch;
+        frame.slot = index;
+        frame.row = row;
+        frame.report = report;
+        ok = pointer_.pushFrame(frame);
+    }
+    rx_.exit();
+    return ok;
+}
+
 uint32_t SessionService::takePointerStampLocked() {
     if (++nextPointerStamp_ == 0) ++nextPointerStamp_;
     return nextPointerStamp_;
@@ -1391,7 +1537,17 @@ void SessionService::releasePointerLocked(Controller& ctrl) {
     pointer_.post(release);
 }
 
+void SessionService::releaseSessionPointerLocked(Connection& conn) {
+    if (conn.slot < 0 || conn.hot == nullptr) return;
+    PointerCommand release;
+    release.kind = PointerCommand::Kind::ReleaseSession;
+    release.slot = conn.slot;
+    release.stamp = conn.hot->keyEpoch.load(std::memory_order_relaxed) + 1;
+    pointer_.post(release);
+}
+
 void SessionService::releaseConnectionPointerLocked(Connection& conn) {
+    releaseSessionPointerLocked(conn);
     for (auto& ctrl : conn.controllers) {
         if (ctrl.active) releasePointerLocked(ctrl);
     }
@@ -1424,9 +1580,7 @@ void SessionService::handleLightbarFromBackend(uint32_t serial, uint8_t r, uint8
     if (testHolds(*foundCtrl, satellite::FeedbackLane::Lightbar)) return;
 
     // Emit only to senders that advertised CAP_LIGHTBAR; others would drop it.
-    if (foundCtrl->lightbarCapable()) {
-        client_.sendLightbar(*foundConn, foundCtrl->index, r, g, b);
-    }
+    if (foundCtrl->lightbarCapable()) client_.sendLightbar(*foundConn, foundCtrl->index, r, g, b);
 }
 
 void SessionService::handleTriggerEffectsFromBackend(uint32_t serial,
@@ -1488,7 +1642,7 @@ void SessionService::handleMicLedFromBackend(uint32_t serial, uint8_t state) {
 
     // CAP_MIC, not a lamp cap of its own: the LED reports the state of a
     // microphone the client must actually have.
-    if (foundCtrl->micCapable()) { client_.sendMicLed(*foundConn, foundCtrl->index, state); }
+    if (foundCtrl->micCapable()) client_.sendMicLed(*foundConn, foundCtrl->index, state);
 }
 
 // The caches above hold what the game last set, sent or not (a slot without the
@@ -1890,7 +2044,7 @@ bool SessionService::handleBatteryUpdate(uint32_t token, uint8_t ctrlIdx,
 }
 
 bool SessionService::getDecryptInfo(uint32_t token, CryptoKey& outKey, uint32_t& outLastCounter,
-                                    bool* outSeenCounter) const {
+                                    bool* outSeenCounter, int* outSlot) const {
     const int index = hot_.find(token);
     if (index < 0) return false;
     const HotSlot& slot = hot_.slots[static_cast<size_t>(index)];
@@ -1905,11 +2059,17 @@ bool SessionService::getDecryptInfo(uint32_t token, CryptoKey& outKey, uint32_t&
     const bool seen = slot.replayKeyEpoch.load(std::memory_order_relaxed) == keyEpoch;
     outLastCounter = seen ? slot.lastCounter.load(std::memory_order_relaxed) : 0;
     if (outSeenCounter != nullptr) *outSeenCounter = seen;
+    if (outSlot != nullptr) *outSlot = index;
     return true;
 }
 
-void SessionService::recordHotDatagram(uint32_t token, uint32_t counter, uint64_t clientAddr) {
-    const int index = hot_.find(token);
+void SessionService::recordHotDatagram(uint32_t token, uint32_t counter, uint64_t clientAddr,
+                                       int slotHint, std::chrono::steady_clock::time_point now) {
+    const int index =
+        (slotHint >= 0 && slotHint < static_cast<int>(MAX_SESSIONS) &&
+         hot_.tokens[static_cast<size_t>(slotHint)].load(std::memory_order_relaxed) == token)
+            ? slotHint
+            : hot_.find(token);
     if (index < 0) return;
     HotSlot& slot = hot_.slots[static_cast<size_t>(index)];
     uint32_t slotToken = 0;
@@ -1918,12 +2078,17 @@ void SessionService::recordHotDatagram(uint32_t token, uint32_t counter, uint64_
         slotToken = slot.token.load(std::memory_order_relaxed);
         keyEpoch = slot.keyEpoch.load(std::memory_order_relaxed);
     });
-    if (stable && slotToken == token) recordDatagram(slot, keyEpoch, counter, clientAddr);
+    if (stable && slotToken == token) recordDatagram(slot, keyEpoch, counter, clientAddr, now);
 }
 
 bool SessionService::submitHotFrame(uint32_t token, uint8_t ctrlIdx, const InputReport& input,
-                                    bool record, uint32_t counter, uint64_t clientAddr) {
-    const int index = hot_.find(token);
+                                    bool record, uint32_t counter, uint64_t clientAddr,
+                                    int slotHint, std::chrono::steady_clock::time_point now) {
+    const int index =
+        (slotHint >= 0 && slotHint < static_cast<int>(MAX_SESSIONS) &&
+         hot_.tokens[static_cast<size_t>(slotHint)].load(std::memory_order_relaxed) == token)
+            ? slotHint
+            : hot_.find(token);
     if (index < 0) return false;
     HotSlot& slot = hot_.slots[static_cast<size_t>(index)];
     const bool knownIdx = ctrlIdx < MAX_CONTROLLERS_PER_CONN;
@@ -1936,7 +2101,7 @@ bool SessionService::submitHotFrame(uint32_t token, uint8_t ctrlIdx, const Input
         if (knownIdx) word = slot.ctrl[ctrlIdx].load(std::memory_order_relaxed);
     });
     if (!stable || slotToken != token) return false;
-    if (record) recordDatagram(slot, keyEpoch, counter, clientAddr);
+    if (record) recordDatagram(slot, keyEpoch, counter, clientAddr, now);
     if ((word & HOT_CTRL_ACTIVE) == 0) return false;
     const uint32_t serial = word & HOT_CTRL_SERIAL_MASK;
     // The one hot-path addition of the diagnostics snapshot: a relaxed
@@ -1952,18 +2117,21 @@ void SessionService::updatePostDecrypt(uint32_t token, uint32_t counter,
 }
 
 void SessionService::updatePostDecryptV4(uint32_t token, uint32_t counter,
-                                         uint32_t ipv4NetworkOrder, uint16_t clientPort) {
+                                         uint32_t ipv4NetworkOrder, uint16_t clientPort,
+                                         int slotHint, std::chrono::steady_clock::time_point now) {
     rx_.enter();
-    recordHotDatagram(token, counter, packClientAddr(ipv4NetworkOrder, clientPort));
+    recordHotDatagram(token, counter, packClientAddr(ipv4NetworkOrder, clientPort), slotHint, now);
     rx_.exit();
 }
 
 bool SessionService::handleGamepadDataAndUpdate(uint32_t token, uint32_t counter,
                                                 uint32_t ipv4NetworkOrder, uint16_t clientPort,
-                                                uint8_t ctrlIdx, const InputReport& input) {
+                                                uint8_t ctrlIdx, const InputReport& input,
+                                                int slotHint,
+                                                std::chrono::steady_clock::time_point now) {
     rx_.enter();
     const bool ok = submitHotFrame(token, ctrlIdx, input, true, counter,
-                                   packClientAddr(ipv4NetworkOrder, clientPort));
+                                   packClientAddr(ipv4NetworkOrder, clientPort), slotHint, now);
     rx_.exit();
     return ok;
 }
@@ -2043,7 +2211,7 @@ SessionService::snapshotConnection(uint32_t token, const Connection& conn,
             .count();
     cs.epoch = conn.epoch;
     cs.activeControllerCount = conn.activeControllerCount;
-    cs.mouseControlGranted = conn.mouseControlGranted;
+    cs.mouseControlGranted = conn.mouseControlGranted && isMouseControlAllowed();
     cs.protocolVersion = conn.protocolVersion;
     cs.linkState = linkStateAt(conn, now);
     for (const auto& ctrl : conn.controllers) {
@@ -2085,47 +2253,55 @@ DeviceLinkState SessionService::linkStateForDevice(const std::string& deviceId) 
 }
 
 int SessionService::reapTimedOut() {
-    std::unique_lock<TrackedMutex> topo(topoMtx_, std::try_to_lock);
-    if (!topo.owns_lock()) return 0;
-    std::vector<RetiredSerial> retired;
-    std::unique_lock<TrackedMutex> lk(mtx_);
-    auto now = std::chrono::steady_clock::now();
-    auto timeout = std::chrono::seconds(HEARTBEAT_INTERVAL_SEC * HEARTBEAT_MISS_MAX);
-
     int reaped = 0;
-    for (auto it = connections_.begin(); it != connections_.end();) {
-        Connection& conn = it->second;
-        const auto lastPacket = lastPacketAt(conn);
-        const auto silentFor = std::chrono::duration_cast<std::chrono::seconds>(now - lastPacket);
-        // The REST upsert counts as provisional liveness until graceUntil, so a
-        // half-open session (UDP blocked) surfaces client-side instead of
-        // flapping through here.
-        if (now - lastPacket > timeout && now > conn.graceUntil) {
-            log_.logMsg(LogLevel::INFO, "service",
-                        "Reaper: timed out connection for " + connectionLabel(conn) + " after " +
-                            std::to_string(silentFor.count()) + " s without a packet");
-            retireConnectionLocked(conn, retired);
-            it = connections_.erase(it);
-            reaped++;
-            continue;
-        }
-        if (linkStateAt(conn, now) == DeviceLinkState::NotResponding) {
-            if (!conn.stallLogged) {
-                conn.stallLogged = true;
-                const auto reapIn = timeout - silentFor;
-                log_.logMsg(LogLevel::WARN, "service",
-                            "Link to " + connectionLabel(conn) +
-                                " has gone silent: no packet for " +
-                                std::to_string(silentFor.count()) + " s (reaper in " +
-                                std::to_string(reapIn.count()) + " s)");
+    {
+        std::unique_lock<TrackedMutex> topo(topoMtx_, std::try_to_lock);
+        if (!topo.owns_lock()) return 0;
+        std::vector<RetiredSerial> retired;
+        std::unique_lock<TrackedMutex> lk(mtx_);
+        auto now = std::chrono::steady_clock::now();
+        auto timeout = std::chrono::seconds(HEARTBEAT_INTERVAL_SEC * HEARTBEAT_MISS_MAX);
+
+        for (auto it = connections_.begin(); it != connections_.end();) {
+            Connection& conn = it->second;
+            const auto lastPacket = lastPacketAt(conn);
+            const auto silentFor =
+                std::chrono::duration_cast<std::chrono::seconds>(now - lastPacket);
+            // The REST upsert counts as provisional liveness until graceUntil, so a
+            // half-open session (UDP blocked) surfaces client-side instead of
+            // flapping through here.
+            if (now - lastPacket > timeout && now > conn.graceUntil) {
+                log_.logMsg(LogLevel::INFO, "service",
+                            "Reaper: timed out connection for " + connectionLabel(conn) +
+                                " after " + std::to_string(silentFor.count()) +
+                                " s without a packet");
+                retireConnectionLocked(conn, retired);
+                it = connections_.erase(it);
+                reaped++;
+                continue;
             }
-        } else {
-            conn.stallLogged = false;
+            if (linkStateAt(conn, now) == DeviceLinkState::NotResponding) {
+                if (!conn.stallLogged) {
+                    conn.stallLogged = true;
+                    const auto reapIn = timeout - silentFor;
+                    log_.logMsg(LogLevel::WARN, "service",
+                                "Link to " + connectionLabel(conn) +
+                                    " has gone silent: no packet for " +
+                                    std::to_string(silentFor.count()) + " s (reaper in " +
+                                    std::to_string(reapIn.count()) + " s)");
+                }
+            } else {
+                conn.stallLogged = false;
+            }
+            ++it;
         }
-        ++it;
+        if (reaped > 0) {
+            activeSessions_.store(static_cast<int>(connections_.size()), std::memory_order_seq_cst);
+        }
+        lk.unlock();
+        if (reaped > 0) finishTeardown(retired);
     }
-    lk.unlock();
-    if (reaped > 0) finishTeardown(retired);
+    if (reaped > 0) notifyActivePads();
     return reaped;
 }
 
@@ -2224,6 +2400,18 @@ void SessionService::backdatePointerRefusalLogForTest(uint32_t token, int second
     pointer_.post(backdate);
 }
 
+void SessionService::backdatePointerRefusalNotifyForTest(uint32_t token, int secondsAgo) {
+    std::lock_guard<TrackedMutex> lk(mtx_);
+    auto it = connections_.find(token);
+    if (it == connections_.end()) return;
+    PointerCommand backdate;
+    backdate.kind = PointerCommand::Kind::BackdateRefusalNotify;
+    backdate.slot = it->second.slot;
+    backdate.row = it->second.row;
+    backdate.seconds = secondsAgo;
+    pointer_.post(backdate);
+}
+
 SessionService::HeartbeatAckView SessionService::coldHeartbeatAckForTest(uint32_t token) const {
     std::lock_guard<TrackedMutex> lk(mtx_);
     HeartbeatAckView view;
@@ -2255,8 +2443,7 @@ uint64_t SessionService::foreignRxWritesForTest() const {
 #endif
 
 int SessionService::totalActiveControllers() const {
-    std::lock_guard<TrackedMutex> lk(mtx_);
-    return countGlobalActiveControllers();
+    return activePads_.load(std::memory_order_relaxed);
 }
 
 int SessionService::availableSlots() const {

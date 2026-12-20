@@ -266,6 +266,10 @@ class HidMaestroAdapter : public IGamepadPort {
     SpeakerAudioCallback speakerAudioCb_;
     HapticAudioCallback hapticAudioCb_;
     MicLedCallback micLedCb_;
+    // Bumped under busMtx_ whenever a callback changes so outputLoop/audioLoop
+    // reuse cached thread-local copies with zero mutex locks in steady state.
+    std::atomic<uint64_t> outputCbGen_{1};
+    std::atomic<uint64_t> audioCbGen_{1};
 
     RelMouseButtonState relMouseBtns_;
 
@@ -282,8 +286,10 @@ class HidMaestroAdapter : public IGamepadPort {
         MicLedCallback micLed;
     };
     OutputCallbacks snapshotOutputCallbacks() const;
-    void deliverDecodedOutput(uint32_t serial, const satellite::hidmaestro::DecodedOutput& decoded,
-                              TriggerEffectsReport& triggerEffects);
+    static void deliverDecodedOutput(uint32_t serial,
+                                     const satellite::hidmaestro::DecodedOutput& decoded,
+                                     const OutputCallbacks& cb,
+                                     TriggerEffectsReport& triggerEffects);
     void startAudioWorker(uint32_t serial, AudioLane lane); // caller holds busMtx_
     void stopAudioWorker(uint32_t serial, AudioLane lane);  // caller holds busMtx_
     void audioLoop(uint32_t serial, AudioLane lane, HANDLE cancel, uint32_t lastSeq);

@@ -3,12 +3,14 @@
 
 #include "config_posix.h"
 #include "core/xdg_base_dir.h"
+#include "desktop_exec.h"
 
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 #include <climits>
+#include <cstdlib>
 
 static std::string xdgConfigHome() {
     return satellite::xdgBaseDir(getenv("XDG_CONFIG_HOME"), homeDir() + "/.config");
@@ -47,13 +49,14 @@ static std::string autostartPath() { return autostartDir() + "/satellite.desktop
 void setAutoStart(bool enable) {
     std::string path = autostartPath();
     if (enable) {
-        std::string exe = getExeDir() + "/satellite";
+        const std::string execValue = satellite::linuxos::resolveAutostartExec(
+            getenv("APPIMAGE"), getExeDir() + "/satellite");
         std::ofstream f(path);
         if (!f.is_open()) return;
         f << "[Desktop Entry]\n"
           << "Type=Application\n"
           << "Name=" << APP_TITLE << "\n"
-          << "Exec=" << exe << "\n"
+          << "Exec=" << execValue << "\n"
           << "X-GNOME-Autostart-enabled=true\n"
           << "NoDisplay=false\n"
           << "Terminal=false\n";

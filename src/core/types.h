@@ -166,8 +166,12 @@ inline std::vector<const char*> disabledInWindows(const HostDisabled& d) {
 // shape changed, so a v2 session sees byte-identical traffic; the bump exists
 // because v2 shipped, and a released version is not extended in place.
 // v4 appended the extended-buttons word to MSG_GAMEPAD_DATA (17 bytes).
-inline const int PROTOCOL_VERSION = 4;
+// v5 added session-scoped MSG_POINTER (0x0016, 18-byte v2 pointer payload
+// without ctrlIdx), MSG_POINTER_REFUSED (0x0017, 1-byte UIPI status), and the
+// explicit allowMouseControl host policy (deny reason "disabledByHost").
+inline const int PROTOCOL_VERSION = 5;
 inline const int PROTOCOL_VERSION_MIN = 1;
+inline const int PROTOCOL_VERSION_POINTER_V5 = 5;
 
 // Protocol message types (UDP streams + authenticated notifications only;
 // topology mutation is REST-only per docs/contract.md).
@@ -219,6 +223,18 @@ inline const uint16_t MSG_MIC_LED = 0x0014;
 // (SessionService::handleHapticAudioFromBackend), so a pad with plain motors
 // still feels a game that only ever speaks haptics.
 inline const uint16_t MSG_HAPTIC_AUDIO = 0x0015;
+// Session-scoped relative pointer (client to server, protocol 5): strictly the
+// 18-byte v2 pointer payload (TOUCHPAD_WIRE_PAYLOAD_BYTES_V2) with NO leading
+// ctrlIdx byte, so mouse control works with 0 bound controllers.
+inline const uint16_t MSG_POINTER = 0x0016;
+// Host pointer injection refusal status (server to client, protocol 5):
+// 1-byte state (POINTER_REFUSED_ACTIVE = 1 when OS/UIPI drops pointer input,
+// POINTER_REFUSED_CLEARED = 0 when injection succeeds again).
+inline const uint16_t MSG_POINTER_REFUSED = 0x0017;
+
+inline const int POINTER_REFUSED_WIRE_PAYLOAD_BYTES = 1;
+inline const uint8_t POINTER_REFUSED_CLEARED = 0;
+inline const uint8_t POINTER_REFUSED_ACTIVE = 1;
 
 // MSG_SESSION_CLOSE reason byte.
 inline const uint8_t CLOSE_REASON_SHUTDOWN = 0;
@@ -331,6 +347,7 @@ inline const int MAX_SESSIONS = 32;
 inline const int REST_LIVENESS_GRACE_SEC = 15;
 
 inline const int POINTER_REFUSAL_LOG_INTERVAL_SEC = 10;
+inline const int POINTER_REFUSED_RESEND_INTERVAL_SEC = 2;
 
 // Catalog ids (GET /api/catalog) and descriptor `type` values. Adding a type =
 // new id + catalog entry; clients render unknown ids from catalog strings.
@@ -1066,6 +1083,7 @@ struct Connection {
     int activeControllerCount = 0;
     // Server policy, returned in the PUT response. Streams for ungranted
     // features are dropped.
+    bool mouseControlRequested = false;
     bool mouseControlGranted = false;
     // The version this session settled on (the client's in-range offer). Echoed
     // in responses and surfaced to the dashboard so an old client is visibly
@@ -1126,6 +1144,10 @@ struct Config {
     std::string skipVersion;
     std::string networkInterface;
     bool allowPublicNetwork = false;
+    // Host-level mouse control gate. On by default; turning it off immediately
+    // stops pointer injection on live sessions and denies new mouseControl
+    // requests with HOST_FEATURE_DENY_DISABLED_BY_HOST ("disabledByHost").
+    bool allowMouseControl = true;
 
     // Controller audio (the emulated pad's own mic/speaker endpoints). On by
     // default because a DualSense that presents no audio endpoints is not the
@@ -1151,11 +1173,11 @@ struct Config {
     // "everything". On means put the previous default back afterwards.
     bool controllerAudioKeepDefaultDevice = true;
 
-    // Crash reporting to Sentry. On by default, the same opt-out switch the
-    // Dish clients ship, so one switch means one thing across the family. A
+    // Crash reporting to Sentry. Off by default (opt-in per D-72), matching
+    // every Dish client so one switch means one thing across the family. A
     // release build additionally needs a DSN compiled in before this switch
     // can do anything -- see core/crash_reporting.h.
-    bool crashReporting = true;
+    bool crashReporting = false;
     std::string installDefaultsStamp;
 };
 
@@ -1173,6 +1195,7 @@ enum class LogLevel : uint8_t { INFO, WARN, ERR };
 // Host-feature deny reasons (protocol constants, never localized).
 inline const char* HOST_FEATURE_DENY_NOT_SUPPORTED = "notSupported";
 inline const char* HOST_FEATURE_DENY_BACKEND_UNAVAILABLE = "backendUnavailable";
+inline const char* HOST_FEATURE_DENY_DISABLED_BY_HOST = "disabledByHost";
 
 inline const char* UPSERT_ERROR_TOO_MANY_SESSIONS = "tooManySessions";
 

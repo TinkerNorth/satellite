@@ -372,11 +372,14 @@ std::vector<std::string> catalogEmulatedUsb(const std::string& slug,
     return usb;
 }
 
-std::string buildHostBlockJson(const CatalogBackendTraits& traits, bool backendAvailable) {
-    // `available` is the bus-up proxy, NOT a per-feature delivery probe; enough
-    // to surface "present but driver down" pre-bind. catalog is always served, so
-    // its presence is unconditionally true.
-    const bool mouseLive = backendAvailable && traits.mouseControlSupported;
+std::string buildHostBlockJson(const CatalogBackendTraits& traits, bool backendAvailable,
+                               bool allowMouseControl) {
+    // Pointer injection on platforms like Windows (SendInput) does not depend
+    // on virtual gamepad bus availability; Linux uinput shares /dev/uinput.
+    // macOS machid/none has mouseControlSupported == false.
+    const bool pointerAvailable =
+        traits.mouseControlSupported && (!traits.mouseControlRequiresBus || backendAvailable);
+    const bool mouseLive = pointerAvailable && allowMouseControl;
     const bool rumbleLive = backendAvailable && traits.rumbleSupported;
 
     JsonOut catalog;

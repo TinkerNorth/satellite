@@ -6,29 +6,60 @@
 #ifdef SATELLITE_HAS_TRAY
 
 #include "config.h"
+#include "core/checked_io.h"
+#include "core/session_service.h"
+#include "core/tray_status.h"
 #include "core/update_service.h"
 #include "net/pairing.h"
 #include "net/pairing_service.h"
 #include "tray_indicator.h"
-#include "core/checked_io.h"
 
-#include <libayatana-appindicator/app-indicator.h>
 #include <glib-unix.h>
 #include <gtk/gtk.h>
+#include <libayatana-appindicator/app-indicator.h>
 #ifdef SATELLITE_HAS_LIBNOTIFY
 #include <libnotify/notify.h>
 #endif
 
 #include <sys/stat.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
+#include <vector>
+#ifdef SATELLITE_HAS_LIBNOTIFY
+#include <unordered_map>
+#include <unordered_set>
+#endif
 
+struct TrayContext {
+    UpdateService* updates = nullptr;
+    SessionService* sessions = nullptr;
+};
+
+static TrayContext g_trayCtx{};
 static AppIndicator* g_indicator = nullptr;
+static GtkWidget* g_menu = nullptr;
+static GtkWidget* g_statusItem = nullptr;
 static GtkWidget* g_updateItem = nullptr;
+static GtkWidget* g_mouseControlItem = nullptr;
+static GtkWidget* g_autoStartItem = nullptr;
 static guint g_pollSourceId = 0;
+static std::atomic<bool> g_trayActive{false};
+static std::atomic<bool> g_trayRefreshPending{false};
+static bool g_syncingMouseItem = false;
+static bool g_syncingAutoStartItem = false;
+static bool g_lastAllowMouse = true;
+static bool g_lastAutoStart = false;
+static bool g_lastAttention = false;
+static std::string g_lastStatusLine;
+static std::string g_lastTooltip;
+static std::vector<GtkWidget*> g_pairMenuItems;
+static std::vector<std::string> g_lastPairSig;
+
 // GTK's cast macros go through void*; this is the same run-time checked cast,
 // typed at both ends.
 template <typename To, typename From> To* gobjectCast(From* object, GType type) {
@@ -38,6 +69,49 @@ template <typename To, typename From> To* gobjectCast(From* object, GType type) 
 
 static UpdateState g_lastUpdateState = UpdateState::Idle;
 static std::string g_lastUpdateVersion;
+
+#ifdef SATELLITE_HAS_LIBNOTIFY
+struct ActivePairNotif {
+    NotifyNotification* notif = nullptr;
+    gulong closedHandlerId = 0;
+};
+
+static std::unordered_map<std::string, ActivePairNotif> g_activePairNotifs;
+
+static void closePairNotificationById(const std::string& deviceId) {
+    const auto it = g_activePairNotifs.find(deviceId);
+    if (it == g_activePairNotifs.end()) return;
+    const ActivePairNotif entry = it->second;
+    g_activePairNotifs.erase(it);
+    if (entry.notif == nullptr) return;
+    if (entry.closedHandlerId != 0) {
+        g_signal_handler_disconnect(entry.notif, entry.closedHandlerId);
+    }
+    GError* err = nullptr;
+    if (notify_notification_close(entry.notif, &err) == FALSE) { g_clear_error(&err); }
+    g_object_unref(entry.notif);
+}
+
+static void closeStalePairNotifications(const std::vector<PairRequestView>& pending) {
+    if (g_activePairNotifs.empty()) return;
+    std::unordered_set<std::string> liveIds;
+    liveIds.reserve(pending.size());
+    for (const auto& req : pending) liveIds.insert(req.deviceId);
+
+    std::vector<std::string> stale;
+    for (const auto& kv : g_activePairNotifs) {
+        if (liveIds.find(kv.first) == liveIds.end()) stale.push_back(kv.first);
+    }
+    for (const std::string& id : stale) closePairNotificationById(id);
+}
+
+static void closeAllPairNotifications() {
+    std::vector<std::string> ids;
+    ids.reserve(g_activePairNotifs.size());
+    for (const auto& kv : g_activePairNotifs) ids.push_back(kv.first);
+    for (const std::string& id : ids) closePairNotificationById(id);
+}
+#endif
 
 // xdg-open runs without a shell and without being waited for; GLib reaps it.
 // A spawn failure is the only one this side can see.
@@ -58,9 +132,125 @@ static void openLocalUrl(const char* path) {
     }
 }
 
-static void onOpenUI(GtkMenuItem*, gpointer) { openLocalUrl(""); }
+static void onOpenUI(GtkMenuItem*, gpointer) { openLocalUrl("/dashboard"); }
 
-static void onDonate(GtkMenuItem*, gpointer) { openLocalUrl("/donate"); }
+static void onDiagnostics(GtkMenuItem*, gpointer) { openLocalUrl("/diagnostics"); }
+
+static void onSupportDish(GtkMenuItem*, gpointer) { openLocalUrl("/support"); }
+
+static void onToggleMouseControl(GtkCheckMenuItem* item, gpointer data) {
+    if (g_syncingMouseItem) return;
+    const bool allow = gtk_check_menu_item_get_active(item) != FALSE;
+    g_lastAllowMouse = allow;
+    g_configStore->update([allow](Config& cfg) {
+        cfg.allowMouseControl = allow;
+        return true;
+    });
+    auto* const sessions = static_cast<SessionService*>(data);
+    if (sessions != nullptr) sessions->notifyMousePolicyChanged();
+    logMsg(LogLevel::INFO, "tray",
+           std::string("Allow mouse control set to ") + (allow ? "on" : "off"));
+}
+
+static void onToggleAutoStart(GtkCheckMenuItem* item, gpointer) {
+    if (g_syncingAutoStartItem) return;
+    const bool enable = gtk_check_menu_item_get_active(item) != FALSE;
+    g_lastAutoStart = enable;
+    g_configStore->update([enable](Config& cfg) {
+        cfg.autoStart = enable;
+        return true;
+    });
+    setAutoStart(enable);
+    logMsg(LogLevel::INFO, "tray", std::string("Start at login set to ") + (enable ? "on" : "off"));
+}
+
+// Native GTK Accept/Decline dialog with Decline as the default response,
+// matching Windows TaskDialogIndirect and macOS NSAlert.
+static void showPairingDialogGtk(const std::string& deviceId) {
+    std::string name;
+    std::string ip;
+    std::string pin;
+    int secs = 0;
+    if (!pairRequestSnapshot(deviceId, name, ip, pin, secs)) return;
+
+    const std::string titleName = name.empty() ? std::string("A device") : name;
+    GtkWidget* dialog =
+        gtk_message_dialog_new(nullptr, GTK_DIALOG_MODAL, GTK_MESSAGE_INFO, GTK_BUTTONS_NONE,
+                               "%s wants to pair", titleName.c_str());
+    gtk_window_set_title(gobjectCast<GtkWindow>(dialog, GTK_TYPE_WINDOW),
+                         "Satellite: pairing request");
+    gtk_message_dialog_format_secondary_text(
+        gobjectCast<GtkMessageDialog>(dialog, GTK_TYPE_MESSAGE_DIALOG),
+        "From %s\n\nPIN on the device: %s\n\nConfirm this matches the PIN shown on the device, "
+        "then choose Accept.",
+        ip.c_str(), pin.c_str());
+    auto* dlg = gobjectCast<GtkDialog>(dialog, GTK_TYPE_DIALOG);
+    gtk_dialog_add_button(dlg, "Decline", GTK_RESPONSE_REJECT);
+    gtk_dialog_add_button(dlg, "Accept", GTK_RESPONSE_ACCEPT);
+    gtk_dialog_set_default_response(dlg, GTK_RESPONSE_REJECT);
+
+    const gint resp = gtk_dialog_run(dlg);
+    gtk_widget_destroy(dialog);
+
+    if (resp == GTK_RESPONSE_ACCEPT) {
+        confirmPairing(deviceId);
+#ifdef SATELLITE_HAS_LIBNOTIFY
+        closePairNotificationById(deviceId);
+#endif
+    } else if (resp == GTK_RESPONSE_REJECT) {
+        declinePairing(deviceId);
+#ifdef SATELLITE_HAS_LIBNOTIFY
+        closePairNotificationById(deviceId);
+#endif
+    }
+}
+
+static void freeDeviceIdData(gpointer data, GClosure*) { g_free(data); }
+
+static void onReviewPairingItem(GtkMenuItem*, gpointer data) {
+    const auto* rawId = static_cast<const char*>(data);
+    if (rawId == nullptr || rawId[0] == '\0') {
+        openLocalUrl("/dashboard");
+        return;
+    }
+    showPairingDialogGtk(std::string(rawId));
+}
+
+// Rebuilds dynamic pending Path B pairing rows at the top of the menu
+// (directly below the disabled status row and its separator) whenever the
+// pending request set changes.
+static void syncPairMenuItems(const std::vector<PairRequestView>& reqs) {
+    if (g_menu == nullptr) return;
+    std::vector<std::string> sig;
+    sig.reserve(reqs.size());
+    for (const auto& r : reqs) {
+        sig.push_back(r.deviceId + "|" + r.deviceName + "|" + r.clientIP);
+    }
+    if (sig == g_lastPairSig) return;
+    g_lastPairSig = std::move(sig);
+
+    for (GtkWidget* w : g_pairMenuItems) gtk_widget_destroy(w);
+    g_pairMenuItems.clear();
+    if (reqs.empty()) return;
+
+    auto* shell = gobjectCast<GtkMenuShell>(g_menu, GTK_TYPE_MENU_SHELL);
+    gint insertPos = 2; // 0 = status item, 1 = status separator
+    for (const auto& r : reqs) {
+        const std::string label = "Pairing: " + (r.deviceName.empty() ? r.clientIP : r.deviceName) +
+                                  " (" + r.clientIP + ")\xE2\x80\xA6";
+        GtkWidget* item = gtk_menu_item_new_with_label(label.c_str());
+        g_signal_connect_data(item, "activate", G_CALLBACK(onReviewPairingItem),
+                              g_strdup(r.deviceId.c_str()), freeDeviceIdData,
+                              static_cast<GConnectFlags>(0));
+        gtk_menu_shell_insert(shell, item, insertPos++);
+        gtk_widget_show(item);
+        g_pairMenuItems.push_back(item);
+    }
+    GtkWidget* sep = gtk_separator_menu_item_new();
+    gtk_menu_shell_insert(shell, sep, insertPos);
+    gtk_widget_show(sep);
+    g_pairMenuItems.push_back(sep);
+}
 
 // `data` is the UpdateService addTrayIcon was given, which outlives the loop.
 static void onUpdateClick(GtkMenuItem*, gpointer data) {
@@ -80,21 +270,114 @@ static void onUpdateClick(GtkMenuItem*, gpointer data) {
 // main stops the servers once the loop has returned.
 static void onQuit(GtkMenuItem*, gpointer) { gtk_main_quit(); }
 
-static gboolean pollMenuState(gpointer data) {
-    const auto* const updates = static_cast<const UpdateService*>(data);
+static satellite::tray::TrayStatusInput
+buildTrayStatus(const TrayContext& ctx, const std::vector<PairRequestView>& pairReqs,
+                const UpdateStatusSnapshot& upd) {
+    satellite::tray::TrayStatusInput in;
+    in.listening = g_listening.load(std::memory_order_relaxed);
+    in.activeControllers = ctx.sessions != nullptr ? ctx.sessions->totalActiveControllers() : 0;
+    in.maxControllers = MAX_BACKEND_CONTROLLERS;
+    if (g_configStore) {
+        const std::shared_ptr<const Config> cfg = g_configStore->current();
+        in.udpPort = cfg->udpPort;
+        in.clientPort = DEFAULT_CLIENT_PORT;
+        in.webPort = cfg->webPort;
+    }
+    in.pendingPairRequests = pairReqs.size();
+    in.updateReady = (upd.state == UpdateState::Downloaded && upd.info.available);
+    return in;
+}
+
+static gboolean syncMenuState(gpointer data);
+
+static gboolean pollPairExpiry(gpointer data) {
+    syncMenuState(data);
+    return g_pollSourceId != 0 ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
+}
+
+static gboolean syncMenuState(gpointer data) {
+    const auto* const ctx = static_cast<const TrayContext*>(data);
+    if (!g_trayActive.load(std::memory_order_acquire) || ctx == nullptr) return G_SOURCE_REMOVE;
+    const std::vector<PairRequestView> pairReqs = pendingPairRequests();
+    const UpdateStatusSnapshot upd =
+        ctx->updates != nullptr ? ctx->updates->snapshot() : UpdateStatusSnapshot{};
+    const satellite::tray::TrayStatusInput status = buildTrayStatus(*ctx, pairReqs, upd);
+
+    if (g_statusItem != nullptr) {
+        const std::string line = satellite::tray::formatTrayStatusLine(status);
+        if (line != g_lastStatusLine) {
+            g_lastStatusLine = line;
+            gtk_menu_item_set_label(gobjectCast<GtkMenuItem>(g_statusItem, GTK_TYPE_MENU_ITEM),
+                                    line.c_str());
+        }
+    }
+
+    if (g_indicator != nullptr) {
+        const std::string tip = satellite::tray::formatTrayTooltip(status);
+        if (tip != g_lastTooltip) {
+            g_lastTooltip = tip;
+            app_indicator_set_title(g_indicator, tip.c_str());
+        }
+        const bool attention = satellite::tray::trayNeedsAttention(status);
+        if (attention != g_lastAttention) {
+            g_lastAttention = attention;
+            app_indicator_set_status(g_indicator, attention ? APP_INDICATOR_STATUS_ATTENTION
+                                                            : APP_INDICATOR_STATUS_ACTIVE);
+        }
+    }
+
+    syncPairMenuItems(pairReqs);
+#ifdef SATELLITE_HAS_LIBNOTIFY
+    closeStalePairNotifications(pairReqs);
+#endif
+
+    // Only arm a coarse whole-second timer while pairing requests are pending
+    // so their 5-minute TTL clears stale menu items/notifications at 0 Hz idle.
+    if (!pairReqs.empty()) {
+        if (g_pollSourceId == 0) {
+            g_pollSourceId = g_timeout_add_seconds(2, pollPairExpiry, &g_trayCtx);
+        }
+    } else if (g_pollSourceId != 0) {
+        g_source_remove(g_pollSourceId);
+        g_pollSourceId = 0;
+    }
+
+    const std::shared_ptr<const Config> cfg = g_configStore->current();
+    if (g_mouseControlItem != nullptr) {
+        const bool allow = cfg->allowMouseControl;
+        if (allow != g_lastAllowMouse) {
+            g_lastAllowMouse = allow;
+            g_syncingMouseItem = true;
+            gtk_check_menu_item_set_active(
+                gobjectCast<GtkCheckMenuItem>(g_mouseControlItem, GTK_TYPE_CHECK_MENU_ITEM),
+                static_cast<gboolean>(allow));
+            g_syncingMouseItem = false;
+        }
+    }
+    if (g_autoStartItem != nullptr) {
+        const bool autoStart = cfg->autoStart;
+        if (autoStart != g_lastAutoStart) {
+            g_lastAutoStart = autoStart;
+            g_syncingAutoStartItem = true;
+            gtk_check_menu_item_set_active(
+                gobjectCast<GtkCheckMenuItem>(g_autoStartItem, GTK_TYPE_CHECK_MENU_ITEM),
+                static_cast<gboolean>(autoStart));
+            g_syncingAutoStartItem = false;
+        }
+    }
     if (g_updateItem != nullptr) {
-        const UpdateStatusSnapshot s = updates->snapshot();
-        if (s.state != g_lastUpdateState || s.info.version != g_lastUpdateVersion) {
+        if (upd.state != g_lastUpdateState || upd.info.version != g_lastUpdateVersion) {
             std::string label;
             bool enabled = true;
-            if (s.state == UpdateState::Downloaded && s.info.available) {
-                label = "Install Update " + s.info.version;
-            } else if (s.state == UpdateState::UpdateAvailable && s.info.available) {
-                label = "Download Update " + s.info.version + "\xE2\x80\xA6";
-            } else if (s.state == UpdateState::Downloading || s.state == UpdateState::Verifying) {
+            if (upd.state == UpdateState::Downloaded && upd.info.available) {
+                label = "Install Update " + upd.info.version;
+            } else if (upd.state == UpdateState::UpdateAvailable && upd.info.available) {
+                label = "Download Update " + upd.info.version + "\xE2\x80\xA6";
+            } else if (upd.state == UpdateState::Downloading ||
+                       upd.state == UpdateState::Verifying) {
                 label = "Downloading update\xE2\x80\xA6";
                 enabled = false;
-            } else if (s.state == UpdateState::Checking) {
+            } else if (upd.state == UpdateState::Checking) {
                 label = "Checking for updates\xE2\x80\xA6";
                 enabled = false;
             } else {
@@ -103,63 +386,146 @@ static gboolean pollMenuState(gpointer data) {
             gtk_menu_item_set_label(gobjectCast<GtkMenuItem>(g_updateItem, GTK_TYPE_MENU_ITEM),
                                     label.c_str());
             gtk_widget_set_sensitive(g_updateItem, static_cast<gboolean>(enabled));
-            g_lastUpdateState = s.state;
-            g_lastUpdateVersion = s.info.version;
+            g_lastUpdateState = upd.state;
+            g_lastUpdateVersion = upd.info.version;
         }
     }
-    return G_SOURCE_CONTINUE;
+    return G_SOURCE_REMOVE;
 }
 
-// Prefer bundled web/icon.png; else the freedesktop "input-gaming" themed name.
+static gboolean refreshTrayIdle(gpointer) {
+    g_trayRefreshPending.store(false, std::memory_order_release);
+    if (g_trayActive.load(std::memory_order_acquire)) syncMenuState(&g_trayCtx);
+    return G_SOURCE_REMOVE;
+}
+
+void requestTrayRefresh() {
+    if (!g_trayActive.load(std::memory_order_acquire)) return;
+    if (g_trayRefreshPending.exchange(true, std::memory_order_acq_rel)) return;
+    g_idle_add(refreshTrayIdle, nullptr);
+}
+
+// Prefer bundled symbolic monochrome SVG (recoloured by GNOME Shell / KDE
+// Plasma panels per Freedesktop Icon Naming Spec), with matching attention
+// glyph when a pairing request or downloaded update awaits action.
 static void applyIcon(AppIndicator* ind) {
     if (!g_webDir.empty()) {
-        struct stat st;
-        std::string iconFile = g_webDir + "/icon.png";
+        struct stat st{};
+        const std::string symbolicFile = g_webDir + "/dish-satellite-symbolic.svg";
+        if (stat(symbolicFile.c_str(), &st) == 0) {
+            app_indicator_set_icon_theme_path(ind, g_webDir.c_str());
+            app_indicator_set_icon_full(ind, "dish-satellite-symbolic", APP_TITLE);
+            const std::string attentionFile = g_webDir + "/dish-satellite-attention-symbolic.svg";
+            if (stat(attentionFile.c_str(), &st) == 0) {
+                app_indicator_set_attention_icon_full(ind, "dish-satellite-attention-symbolic",
+                                                      APP_TITLE);
+            } else {
+                app_indicator_set_attention_icon_full(ind, "dish-satellite-symbolic", APP_TITLE);
+            }
+            return;
+        }
+        const std::string iconFile = g_webDir + "/icon.png";
         if (stat(iconFile.c_str(), &st) == 0) {
             // app-indicator resolves names within the theme path, so point it at
             // <dir> and ask for "icon" (no extension).
             app_indicator_set_icon_theme_path(ind, g_webDir.c_str());
             app_indicator_set_icon_full(ind, "icon", APP_TITLE);
+            app_indicator_set_attention_icon_full(ind, "icon", APP_TITLE);
             return;
         }
     }
     app_indicator_set_icon_full(ind, "input-gaming", APP_TITLE);
+    app_indicator_set_attention_icon_full(ind, "input-gaming", APP_TITLE);
 }
 
 #ifdef SATELLITE_HAS_LIBNOTIFY
+static bool notifyServerSupportsActions() {
+    GList* caps = notify_get_server_caps();
+    bool supported = false;
+    for (GList* it = caps; it != nullptr; it = it->next) {
+        const auto* cap = static_cast<const char*>(it->data);
+        if (cap != nullptr && std::strcmp(cap, "actions") == 0) {
+            supported = true;
+            break;
+        }
+    }
+    g_list_free_full(caps, g_free);
+    return supported;
+}
+
+static std::string pairingNotificationIcon() {
+    if (!g_webDir.empty()) {
+        struct stat st{};
+        const std::string sym = g_webDir + "/dish-satellite-symbolic.svg";
+        if (stat(sym.c_str(), &st) == 0) return sym;
+    }
+    return "dish-satellite-symbolic";
+}
+
+static void onPairDefaultAction(NotifyNotification*, char* /*action*/, gpointer) {
+    openLocalUrl("/dashboard");
+}
+
 static void onPairAccept(NotifyNotification*, char* /*action*/, gpointer user_data) {
-    const char* id = static_cast<const char*>(user_data);
+    const auto* id = static_cast<const char*>(user_data);
     if (id != nullptr) confirmPairing(id);
 }
 
-static void onPairReject(NotifyNotification*, char* /*action*/, gpointer user_data) {
-    const char* id = static_cast<const char*>(user_data);
+static void onPairDecline(NotifyNotification*, char* /*action*/, gpointer user_data) {
+    const auto* id = static_cast<const char*>(user_data);
     if (id != nullptr) declinePairing(id);
 }
 
-static void onPairClosed(NotifyNotification* n, gpointer) { g_object_unref(n); }
+static void onPairClosed(NotifyNotification* n, gpointer) {
+    for (auto it = g_activePairNotifs.begin(); it != g_activePairNotifs.end(); ++it) {
+        if (it->second.notif == n) {
+            g_activePairNotifs.erase(it);
+            break;
+        }
+    }
+    g_object_unref(n);
+}
 
 // Shows the dish's PIN so the operator confirms it matches the device; that
 // visual match is the auth.
 static gboolean showPairPromptIdle(gpointer data) {
     std::unique_ptr<std::string> deviceId(static_cast<std::string*>(data));
-    std::string name, ip, pin;
+    std::string name;
+    std::string ip;
+    std::string pin;
     int secs = 0;
     if (!pairRequestSnapshot(*deviceId, name, ip, pin, secs)) return G_SOURCE_REMOVE;
 
-    const std::string body = (name.empty() ? std::string("A device") : name) + " (" + ip +
-                             ") wants to pair.\nPIN on the device: " + pin +
-                             "\nConfirm it matches the device, then Accept.";
-    NotifyNotification* n =
-        notify_notification_new("Pairing request", body.c_str(), "input-gaming");
+    closePairNotificationById(*deviceId);
+
+    const bool supportsActions = notifyServerSupportsActions();
+    const std::string body =
+        (name.empty() ? std::string("A device") : name) + " (" + ip +
+        ") wants to pair.\nPIN on the device: " + pin +
+        (supportsActions ? "\nConfirm it matches the device, then choose Accept or Decline."
+                         : "\nOpen the Satellite tray menu or dashboard to accept or decline.");
+    const std::string icon = pairingNotificationIcon();
+    NotifyNotification* n = notify_notification_new("Pairing request", body.c_str(), icon.c_str());
     notify_notification_set_timeout(n, NOTIFY_EXPIRES_NEVER);
-    // The action user_data must outlive the notification: g_strdup + g_free.
-    notify_notification_add_action(n, "accept", "Accept", onPairAccept, g_strdup(deviceId->c_str()),
-                                   g_free);
-    notify_notification_add_action(n, "reject", "Reject", onPairReject, g_strdup(deviceId->c_str()),
-                                   g_free);
-    g_signal_connect(n, "closed", G_CALLBACK(onPairClosed), nullptr);
-    notify_notification_show(n, nullptr);
+    if (supportsActions) {
+        // The action user_data must outlive the notification: g_strdup + g_free.
+        notify_notification_add_action(n, "default", "Open Dashboard", onPairDefaultAction, nullptr,
+                                       nullptr);
+        notify_notification_add_action(n, "accept", "Accept", onPairAccept,
+                                       g_strdup(deviceId->c_str()), g_free);
+        notify_notification_add_action(n, "decline", "Decline", onPairDecline,
+                                       g_strdup(deviceId->c_str()), g_free);
+    }
+    const gulong handlerId = g_signal_connect(n, "closed", G_CALLBACK(onPairClosed), nullptr);
+    g_activePairNotifs[*deviceId] = ActivePairNotif{n, handlerId};
+
+    GError* err = nullptr;
+    if (notify_notification_show(n, &err) == FALSE) {
+        g_clear_error(&err);
+        g_activePairNotifs.erase(*deviceId);
+        g_signal_handler_disconnect(n, handlerId);
+        g_object_unref(n);
+    }
     return G_SOURCE_REMOVE;
 }
 
@@ -172,7 +538,7 @@ void notifyPairRequestLinux(const std::string& deviceId) {
 void notifyPairRequestLinux(const std::string&) {}
 #endif
 
-bool addTrayIcon(UpdateService& updates) {
+bool addTrayIcon(UpdateService& updates, SessionService& sessions) {
     if (getenv("DISPLAY") == nullptr && getenv("WAYLAND_DISPLAY") == nullptr) { return false; }
     int argc = 0;
     char** argv = nullptr;
@@ -181,55 +547,112 @@ bool addTrayIcon(UpdateService& updates) {
     notify_init(APP_TITLE);
 #endif
 
+    g_trayCtx = TrayContext{&updates, &sessions};
+
     g_indicator = newStatusIndicator("satellite", "input-gaming");
-    if (g_indicator == nullptr) return false;
+    if (g_indicator == nullptr) {
+#ifdef SATELLITE_HAS_LIBNOTIFY
+        notify_uninit();
+#endif
+        return false;
+    }
     app_indicator_set_status(g_indicator, APP_INDICATOR_STATUS_ACTIVE);
     app_indicator_set_title(g_indicator, APP_TITLE);
     applyIcon(g_indicator);
 
-    GtkWidget* menu = gtk_menu_new();
+    g_menu = gtk_menu_new();
+    auto* shell = gobjectCast<GtkMenuShell>(g_menu, GTK_TYPE_MENU_SHELL);
 
-    GtkWidget* openItem = gtk_menu_item_new_with_label("Open Web UI");
+    g_lastStatusLine =
+        satellite::tray::formatTrayStatusLine(buildTrayStatus(g_trayCtx, {}, updates.snapshot()));
+    g_statusItem = gtk_menu_item_new_with_label(g_lastStatusLine.c_str());
+    gtk_widget_set_sensitive(g_statusItem, FALSE);
+    gtk_menu_shell_append(shell, g_statusItem);
+    gtk_menu_shell_append(shell, gtk_separator_menu_item_new());
+
+    GtkWidget* openItem = gtk_menu_item_new_with_label("Open Dashboard");
     g_signal_connect(openItem, "activate", G_CALLBACK(onOpenUI), nullptr);
-    gtk_menu_shell_append(gobjectCast<GtkMenuShell>(menu, GTK_TYPE_MENU_SHELL), openItem);
+    gtk_menu_shell_append(shell, openItem);
 
-    GtkWidget* donateItem = gtk_menu_item_new_with_label("Donate");
-    g_signal_connect(donateItem, "activate", G_CALLBACK(onDonate), nullptr);
-    gtk_menu_shell_append(gobjectCast<GtkMenuShell>(menu, GTK_TYPE_MENU_SHELL), donateItem);
+    const std::shared_ptr<const Config> cfg = g_configStore->current();
+    g_mouseControlItem = gtk_check_menu_item_new_with_label("Allow mouse control");
+    g_lastAllowMouse = cfg->allowMouseControl;
+    g_syncingMouseItem = true;
+    gtk_check_menu_item_set_active(
+        gobjectCast<GtkCheckMenuItem>(g_mouseControlItem, GTK_TYPE_CHECK_MENU_ITEM),
+        static_cast<gboolean>(g_lastAllowMouse));
+    g_syncingMouseItem = false;
+    g_signal_connect(g_mouseControlItem, "toggled", G_CALLBACK(onToggleMouseControl), &sessions);
+    gtk_menu_shell_append(shell, g_mouseControlItem);
 
-    gtk_menu_shell_append(gobjectCast<GtkMenuShell>(menu, GTK_TYPE_MENU_SHELL),
-                          gtk_separator_menu_item_new());
+    g_autoStartItem = gtk_check_menu_item_new_with_label("Start at login");
+    g_lastAutoStart = cfg->autoStart;
+    g_syncingAutoStartItem = true;
+    gtk_check_menu_item_set_active(
+        gobjectCast<GtkCheckMenuItem>(g_autoStartItem, GTK_TYPE_CHECK_MENU_ITEM),
+        static_cast<gboolean>(g_lastAutoStart));
+    g_syncingAutoStartItem = false;
+    g_signal_connect(g_autoStartItem, "toggled", G_CALLBACK(onToggleAutoStart), nullptr);
+    gtk_menu_shell_append(shell, g_autoStartItem);
 
-    // Label kept current by pollMenuState().
+    gtk_menu_shell_append(shell, gtk_separator_menu_item_new());
+
+    // Label kept current by event-driven syncMenuState().
     g_updateItem = gtk_menu_item_new_with_label("Check for Updates\xE2\x80\xA6");
     g_signal_connect(g_updateItem, "activate", G_CALLBACK(onUpdateClick), &updates);
-    gtk_menu_shell_append(gobjectCast<GtkMenuShell>(menu, GTK_TYPE_MENU_SHELL), g_updateItem);
+    gtk_menu_shell_append(shell, g_updateItem);
 
-    gtk_menu_shell_append(gobjectCast<GtkMenuShell>(menu, GTK_TYPE_MENU_SHELL),
-                          gtk_separator_menu_item_new());
+    gtk_menu_shell_append(shell, gtk_separator_menu_item_new());
+
+    GtkWidget* diagItem = gtk_menu_item_new_with_label("Diagnostics");
+    g_signal_connect(diagItem, "activate", G_CALLBACK(onDiagnostics), nullptr);
+    gtk_menu_shell_append(shell, diagItem);
+
+    GtkWidget* supportItem = gtk_menu_item_new_with_label("Support Dish");
+    g_signal_connect(supportItem, "activate", G_CALLBACK(onSupportDish), nullptr);
+    gtk_menu_shell_append(shell, supportItem);
+
+    gtk_menu_shell_append(shell, gtk_separator_menu_item_new());
 
     GtkWidget* quitItem = gtk_menu_item_new_with_label("Quit");
     g_signal_connect(quitItem, "activate", G_CALLBACK(onQuit), nullptr);
-    gtk_menu_shell_append(gobjectCast<GtkMenuShell>(menu, GTK_TYPE_MENU_SHELL), quitItem);
+    gtk_menu_shell_append(shell, quitItem);
 
-    gtk_widget_show_all(menu);
-    app_indicator_set_menu(g_indicator, gobjectCast<GtkMenu>(menu, GTK_TYPE_MENU));
+    gtk_widget_show_all(g_menu);
+    app_indicator_set_menu(g_indicator, gobjectCast<GtkMenu>(g_menu, GTK_TYPE_MENU));
 
-    g_pollSourceId = g_timeout_add(500, pollMenuState, &updates);
+    g_trayRefreshPending.store(false, std::memory_order_release);
+    g_trayActive.store(true, std::memory_order_release);
+    syncMenuState(&g_trayCtx);
     return true;
 }
 
 void removeTrayIcon() {
+    g_trayActive.store(false, std::memory_order_release);
+    g_trayRefreshPending.store(false, std::memory_order_release);
     if (g_pollSourceId != 0) {
         g_source_remove(g_pollSourceId);
         g_pollSourceId = 0;
     }
+#ifdef SATELLITE_HAS_LIBNOTIFY
+    closeAllPairNotifications();
+#endif
     if (g_indicator != nullptr) {
         app_indicator_set_status(g_indicator, APP_INDICATOR_STATUS_PASSIVE);
         g_object_unref(g_indicator); // takes a gpointer: no cast to make
         g_indicator = nullptr;
     }
+    g_pairMenuItems.clear();
+    g_lastPairSig.clear();
+    g_lastStatusLine.clear();
+    g_lastTooltip.clear();
+    g_lastAttention = false;
+    g_menu = nullptr;
+    g_statusItem = nullptr;
     g_updateItem = nullptr;
+    g_mouseControlItem = nullptr;
+    g_autoStartItem = nullptr;
+    g_trayCtx = {};
 #ifdef SATELLITE_HAS_LIBNOTIFY
     notify_uninit();
 #endif
@@ -237,8 +660,9 @@ void removeTrayIcon() {
 
 #else // SATELLITE_HAS_TRAY
 
-bool addTrayIcon(UpdateService&) { return false; }
+bool addTrayIcon(UpdateService&, SessionService&) { return false; }
 void removeTrayIcon() {}
+void requestTrayRefresh() {}
 void notifyPairRequestLinux(const std::string&) {}
 
 #endif // SATELLITE_HAS_TRAY

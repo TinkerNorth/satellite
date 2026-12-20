@@ -1,4 +1,4 @@
-// diagnostics.js: the Debug page's "Report a problem". Downloads
+// diagnostics.js: the Diagnostics page's "Report a problem". Downloads
 // GET /api/diagnostics with the person's report added as
 // dish-diagnostics-satellite-<yyyyMMdd-HHmmss>.json and points the mail link at
 // support@tinkernorth.com with the contract's subject and the person's words
@@ -36,7 +36,7 @@ function diagnosticsSummary(bundle) {
     t('mail.summary.hosts', [bundle.hosts.length]),
   ];
   bundle.controllers.forEach((c) => {
-    lines.push(t('mail.summary.controller', [c.host, c.ctrlIdx, c.type, c.backend || '—']));
+    lines.push(t('mail.summary.controller', [c.host, c.ctrlIdx, c.type, c.backend || '-']));
   });
   return lines;
 }
@@ -98,5 +98,12 @@ async function diagnosticsSave() {
   diagnosticsDownload(bundle, fileName);
   const href = diagnosticsMailto(bundle, fileName);
   if (mail) mail.href = href;
-  if (status) status.textContent = t('debug.report.saved', [fileName]);
+  const savedMsg = t('debug.report.saved', [fileName]);
+  if (status) status.textContent = savedMsg;
+  if (typeof showToast === 'function') showToast(savedMsg, 'ok');
 }
+
+document.addEventListener('DOMContentLoaded', () => {
+  const reportBtn = document.getElementById('debug-btnReport');
+  if (reportBtn) reportBtn.addEventListener('click', diagnosticsSave);
+});

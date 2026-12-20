@@ -118,6 +118,9 @@ class Rig {
               [this] { return "event: tick\ndata: " + std::to_string(++builds_) + "\n\n"; },
               EventBroadcasterOptions{STREAM_CAP, TICK_PERIOD, true})) {
         satellite::serveEventStreams(server_, STREAM_PATH, streams_);
+        server_.Get("/ping", [](const httplib::Request&, httplib::Response& res) {
+            res.set_content("pong", "text/plain");
+        });
         port_ = server_.bind_to_any_port("127.0.0.1");
         if (port_ <= 0) return;
         serving_ = std::thread([this] { server_.listen_after_bind(); });
@@ -254,6 +257,51 @@ void testStoppingTheServerEndsTheOpenStreams() {
         std::chrono::duration_cast<std::chrono::milliseconds>(STOP_LIMIT)));
 }
 
+void testBoundedHttpThreadPoolsAndConcurrentApiBurst() {
+    TEST("HTTP pools are bounded (admin 2..16, client 1..8) and serve SSE + API bursts cleanly");
+    EXPECT_EQ(satellite::ADMIN_HTTP_BASE_THREADS, size_t{2});
+    EXPECT_EQ(satellite::ADMIN_HTTP_MAX_THREADS, size_t{16});
+    EXPECT_EQ(satellite::CLIENT_HTTP_BASE_THREADS, size_t{1});
+    EXPECT_EQ(satellite::CLIENT_HTTP_MAX_THREADS, size_t{8});
+    static_assert(satellite::ADMIN_HTTP_MAX_THREADS > STREAM_CAP);
+
+    Rig rig;
+    EXPECT(rig.up());
+    if (!rig.up()) return;
+
+    std::vector<std::unique_ptr<Viewer>> viewers;
+    viewers.reserve(STREAM_COUNT);
+    for (int i = 0; i < STREAM_COUNT; ++i) {
+        viewers.push_back(std::make_unique<Viewer>(rig.port(), STREAM_PATH));
+    }
+    EXPECT(waitFor([&] {
+        for (const std::unique_ptr<Viewer>& viewer : viewers) {
+            if (viewer->frames() < 1) return false;
+        }
+        return true;
+    }));
+
+    // With all 8 SSE slots occupied, concurrent regular API requests must
+    // scale smoothly within the bounded admin pool without starving.
+    constexpr int API_BURST = 4;
+    std::atomic<int> okCount{0};
+    std::vector<std::thread> clients;
+    clients.reserve(API_BURST);
+    for (int i = 0; i < API_BURST; ++i) {
+        clients.emplace_back([port = rig.port(), &okCount] {
+            httplib::Client client("127.0.0.1", port);
+            client.set_connection_timeout(CLIENT_TIMEOUT_SEC, 0);
+            client.set_read_timeout(CLIENT_TIMEOUT_SEC, 0);
+            const httplib::Result res = client.Get("/ping");
+            if (res && res->status == 200 && res->body == "pong") {
+                okCount.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (std::thread& t : clients) t.join();
+    EXPECT_EQ(okCount.load(), API_BURST);
+}
+
 } // namespace
 
 int main() {
@@ -269,6 +317,7 @@ int main() {
         testEveryStreamSharesTheBuilds();
         testTheNinthStreamIsRefusedUntilOneLeaves();
         testStoppingTheServerEndsTheOpenStreams();
+        testBoundedHttpThreadPoolsAndConcurrentApiBurst();
 #ifdef _WIN32
         WSACleanup();
 #endif

@@ -75,12 +75,14 @@ class LogWriter {
     uint64_t dropped() const noexcept { return queue_.dropped(); }
 
   private:
+    enum class SleepMode : uint8_t { Awake = 0, BatchWait = 1, DeepIdle = 2 };
+
     void run();
     bool pass(bool stopping);
     void take(const LogRecord& record, bool& urgentLine);
     void takeDropLine(uint64_t count, bool& urgentLine);
     void sleepUntilWoken();
-    void wakeIfSleeping() noexcept;
+    void wakeIfSleeping(bool immediate) noexcept;
     bool flushPending() const noexcept;
     bool covered(uint64_t target) const noexcept;
     void acknowledge();
@@ -94,7 +96,7 @@ class LogWriter {
     std::counting_semaphore<> flushAck_{0};
     std::atomic<bool> running_{false};
     std::atomic<bool> stopping_{false};
-    std::atomic<bool> sleeping_{false};
+    std::atomic<SleepMode> sleepMode_{SleepMode::Awake};
     std::atomic<bool> urgent_{false};
     std::atomic<uint64_t> flushTarget_{0};
     std::atomic<uint64_t> durable_{0};

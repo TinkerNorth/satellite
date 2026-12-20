@@ -1,6 +1,6 @@
 # Satellite: Privacy Policy
 
-**Effective date:** 2026-11-22.
+**Effective date:** 2026-12-13.
 **Canonical copy:** this file, at
 [`https://github.com/TinkerNorth/satellite/blob/main/PRIVACY.md`](https://github.com/TinkerNorth/satellite/blob/main/PRIVACY.md).
 The privacy index on [dish.tinkernorth.com](https://dish.tinkernorth.com/privacy/)
@@ -26,10 +26,11 @@ Windows and Dish for Linux) each have their own policy; do not read one as descr
   crashes, one crash report to Sentry (section 6).
 - **A diagnostics file** for support is something you save and email
   yourself (section 7). Satellite never sends it.
-- Crash reports are on by default, the same opt-out switch every Dish client
-  has. Turning it off stops the very next report. A report carries a stack
-  trace and the Satellite and operating-system versions. It never carries
-  controller input, audio, your paired devices or their keys.
+- Crash reports are off by default (opt-in), matching every Dish client.
+  Nothing is sent unless you turn the switch on; turning it off stops the very
+  next report. A report carries a stack trace and the Satellite and
+  operating-system versions. It never carries controller input, audio, your
+  paired devices or their keys.
 - There is no analytics SDK, no telemetry, no advertising identifier, no
   usage reporting and no account.
 - We do not sell, share or rent your data. We do not show ads. We do not
@@ -144,9 +145,9 @@ network.
 ## 6. Crash reports (Sentry)
 
 **What is sent, and when.** Settings, Diagnostics, has a *Share crash reports*
-switch, on by default; on Windows the installer asks about it on first install
-(`/CRASHREPORTS=no` for a silent install). With it on, an official release
-build that crashes
+switch, off by default (opt-in); on Windows the installer asks about it on first
+install (`/CRASHREPORTS=yes` to opt in on a silent install). With it on, an
+official release build that crashes
 sends one report to [Sentry](https://sentry.io), a crash-reporting service
 operated by Functional Software, Inc. (San Francisco, USA), which processes
 it on our behalf. The report is produced by the Sentry native SDK and
@@ -198,8 +199,8 @@ builds to Sentry at release time. They describe the program, not you.
 
 ## 7. Diagnostics by email
 
-The Debug page has *Report a problem*. You pick what it is about, write what
-happened, and press *Save the file and write the email*. Satellite builds one
+The Diagnostics page has *Report a problem*. You pick what it is about, write what
+happened, and press *Save diagnostics file*. Satellite builds one
 file, `dish-diagnostics-satellite-<date>-<time>.json`, with your category and
 your words in it, and your browser saves it. Beside the button, *Email
 support@tinkernorth.com* opens your own mail app with a subject, your words

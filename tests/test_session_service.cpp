@@ -490,6 +490,18 @@ struct MockClient : IClientPort {
         lastMicLedCtrlIdx = ctrlIdx;
         lastMicLedState = state;
     }
+    void sendPointerRefused(const SessionEndpoint& to, uint8_t state) override {
+        std::lock_guard<std::mutex> lk(pointerRefusedMtx);
+        pointerRefusedEvents.emplace_back(to.token, state);
+    }
+
+    std::vector<std::pair<uint32_t, uint8_t>> snapshotPointerRefused() const {
+        std::lock_guard<std::mutex> lk(pointerRefusedMtx);
+        return pointerRefusedEvents;
+    }
+
+    mutable std::mutex pointerRefusedMtx;
+    std::vector<std::pair<uint32_t, uint8_t>> pointerRefusedEvents;
 
     int speakerAudioCalls = 0;
     uint32_t lastSpeakerAudioConnToken = 0;
@@ -4252,6 +4264,217 @@ static void test_hapticAudio_policyOffStopsBothRenderings() {
     EXPECT_EQ(client.hapticAudioCalls, 2);
 }
 
+static void test_hapticAudio_independentOfSpeakerSwitch() {
+    TEST("audio policy: controllerAudioSpeaker=false with controllerAudioHaptics=true still "
+         "delivers MSG_HAPTIC_AUDIO and rumble fallback");
+    MockViGem vigem;
+    MockClient client;
+    MockLog log;
+    satellite::audio::OpusCodecFactory codecs;
+    SessionService svc(vigem, client, log, {}, &codecs);
+    svc.setAudioPolicy(
+        [] { return ControllerAudioPolicy{true, /*speaker=*/false, /*haptics=*/true}; });
+
+    upsert(svc, {makeDesc(0, CONTROLLER_TYPE_DUALSENSE, CAP_SPEAKER | CAP_HAPTIC_AUDIO),
+                 makeDesc(1, CONTROLLER_TYPE_XBOX, CAP_RUMBLE)});
+    const uint32_t serial0 = serialOfSlot(svc, 0);
+    const uint32_t serial1 = serialOfSlot(svc, 1);
+    const auto spk = speakerPcm(AUDIO_FRAME_SAMPLES, 0);
+    const auto hap = hapticPcm(AUDIO_FRAME_SAMPLES, 20000.0, 20000.0);
+
+    // Speaker lane is blocked when controllerAudioSpeaker=false.
+    EXPECT(!svc.handleSpeakerAudioFromBackend(serial0, spk.data(), AUDIO_FRAME_SAMPLES));
+    EXPECT_EQ(client.speakerAudioCalls, 0);
+
+    // Haptic waveform AND rumble fallback both deliver independently of speaker!
+    EXPECT(svc.handleHapticAudioFromBackend(serial0, hap.data(), AUDIO_FRAME_SAMPLES));
+    EXPECT_EQ(client.hapticAudioCalls, 1);
+    EXPECT(svc.handleHapticAudioFromBackend(serial1, hap.data(), AUDIO_FRAME_SAMPLES));
+    EXPECT_EQ(client.rumbleCalls, 1);
+}
+
+static void test_mouseControl_disabledByHostAndLiveCutoff() {
+    TEST("hostFeatures: allowMouseControl=false denies with disabledByHost (distinct from "
+         "notSupported) and live toggle cuts off injection and releases held buttons");
+    MockViGem vigem;
+    MockClient client;
+    MockLog log;
+    SessionService svc(vigem, client, log);
+
+    svc.setAllowMouseControl(false);
+    const auto denied = upsert(svc, {}, "dev1", "D", /*mouseControl=*/true);
+    EXPECT(!denied.mouseControlGranted);
+    EXPECT_EQ(denied.mouseControlDenyReason, std::string(HOST_FEATURE_DENY_DISABLED_BY_HOST));
+
+    // When backend itself lacks relative mouse support, notSupported wins.
+    vigem.supportsRelativeMouseVal = false;
+    const auto unsup = upsert(svc, {}, "dev2", "Mac", /*mouseControl=*/true);
+    EXPECT(!unsup.mouseControlGranted);
+    EXPECT_EQ(unsup.mouseControlDenyReason, std::string(HOST_FEATURE_DENY_NOT_SUPPORTED));
+    vigem.supportsRelativeMouseVal = true;
+
+    // Re-enable, open session with mouse grant, hold button via MSG_POINTER, then flip off live.
+    svc.setAllowMouseControl(true);
+    const auto live = upsert(svc, {}, "dev1", "D", /*mouseControl=*/true);
+    EXPECT(live.mouseControlGranted);
+    EXPECT(svc.handlePointerData(live.token, mkTouch(true, 1, 0, 0, 1000, /*button=*/true)));
+    EXPECT(svc.drainPointerForTest());
+    EXPECT(vigem.lastMouseButton);
+
+    svc.setAllowMouseControl(false);
+    svc.drainPointerForTest();
+    EXPECT(!vigem.lastMouseButton); // held button released immediately
+    const int callsAtCutoff = vigem.submitRelativeMouseCalls;
+    EXPECT(!svc.handlePointerData(live.token, mkTouch(true, 1, 500, 500, 1016, /*button=*/true)));
+    svc.drainPointerForTest();
+    EXPECT_EQ(vigem.submitRelativeMouseCalls, callsAtCutoff);
+
+    const auto view = svc.getSessionView(live.connectionId, "dev1");
+    EXPECT(view.found);
+    EXPECT(!view.mouseControlGranted);
+    EXPECT_EQ(view.mouseControlDenyReason, std::string(HOST_FEATURE_DENY_DISABLED_BY_HOST));
+}
+
+static void test_mouseControl_snapshotReflectsLivePolicy() {
+    TEST("hostFeatures: connection snapshot flips mouseControlGranted immediately when "
+         "allowMouseControl is toggled off");
+    MockViGem vigem;
+    MockClient client;
+    MockLog log;
+    SessionService svc(vigem, client, log);
+
+    const auto live = upsert(svc, {}, "dev1", "D", /*mouseControl=*/true);
+    EXPECT(live.mouseControlGranted);
+
+    auto snapOn = svc.getConnectionsSnapshot();
+    EXPECT_EQ(snapOn.connections.size(), static_cast<size_t>(1));
+    EXPECT(snapOn.connections[0].mouseControlGranted);
+
+    svc.setAllowMouseControl(false);
+    auto snapOff = svc.getConnectionsSnapshot();
+    EXPECT_EQ(snapOff.connections.size(), static_cast<size_t>(1));
+    EXPECT(!snapOff.connections[0].mouseControlGranted);
+
+    svc.setAllowMouseControl(true);
+    auto snapRestored = svc.getConnectionsSnapshot();
+    EXPECT_EQ(snapRestored.connections.size(), static_cast<size_t>(1));
+    EXPECT(snapRestored.connections[0].mouseControlGranted);
+}
+
+static void test_pointer_v5_zeroControllerSession() {
+    TEST("MSG_POINTER (0x0016): session-scoped pointer works with 0 bound controllers and "
+         "releases buttons on close/rotation/revocation");
+    MockViGem vigem;
+    MockClient client;
+    MockLog log;
+    SessionService svc(vigem, client, log);
+
+    const auto s1 = upsert(svc, {}, "v5-dev", "Phone", /*mouseControl=*/true);
+    EXPECT(s1.ok);
+    EXPECT(s1.mouseControlGranted);
+    EXPECT_EQ(svc.totalActiveControllers(), 0);
+
+    // Anchor + move + click + scroll with 0 controllers bound.
+    EXPECT(svc.handlePointerData(s1.token, mkTouch(true, 1, 0, 0, 1000, /*button=*/true)));
+    EXPECT(svc.drainPointerForTest());
+    EXPECT(vigem.lastMouseButton);
+
+    TouchpadReport move = mkTouch(true, 1, 600, 300, 1016, /*button=*/true);
+    move.rightPressed = true;
+    move.scrollV = 120;
+    EXPECT(svc.handlePointerData(s1.token, move));
+    EXPECT(svc.drainPointerForTest());
+    EXPECT(vigem.lastMouseDx > 0);
+    EXPECT(vigem.lastMouseDy > 0);
+    EXPECT(vigem.lastMouseButton);
+    EXPECT(vigem.lastMouseRight);
+    EXPECT_EQ(vigem.lastMouseWheel, 120);
+
+    // Rotation re-anchors gesture and releases buttons.
+    const auto s2 = upsert(svc, {}, "v5-dev", "Phone", /*mouseControl=*/true);
+    svc.drainPointerForTest();
+    EXPECT(!vigem.lastMouseButton);
+    EXPECT(!vigem.lastMouseRight);
+    EXPECT(svc.handlePointerData(s2.token, mkTouch(true, 1, 30000, 30000, 1020)));
+    EXPECT(svc.drainPointerForTest());
+    EXPECT_EQ(vigem.lastMouseDx, 0);
+    EXPECT_EQ(vigem.lastMouseDy, 0);
+
+    // Closing the session releases buttons.
+    EXPECT(svc.handlePointerData(s2.token, mkTouch(true, 1, 0, 0, 1030, /*button=*/true)));
+    EXPECT(svc.drainPointerForTest());
+    EXPECT(vigem.lastMouseButton);
+    EXPECT_EQ(svc.closeSessionById(s2.connectionId, "v5-dev", CLOSE_REASON_KICKED, false), 0);
+    svc.drainPointerForTest();
+    EXPECT(!vigem.lastMouseButton);
+}
+
+static void test_pointer_refused_edgeTriggeredAndRateLimited() {
+    TEST("MSG_POINTER_REFUSED (0x0017): edge-triggered 0->1, rate-limited 2s resend, 1->0 clear, "
+         "and silent on v4 sessions");
+    MockViGem vigem;
+    MockClient client;
+    MockLog log;
+    SessionService svc(vigem, client, log);
+
+    const auto v5 = upsert(svc, {}, "v5-uipi", "PhoneV5", /*mouseControl=*/true);
+    EXPECT(v5.ok);
+
+    // Anchor frame (dx=dy=0, no buttons): no refusal triggered yet.
+    vigem.submitRelativeMouseReturnVal = false;
+    EXPECT(svc.handlePointerData(v5.token, mkTouch(true, 1, 0, 0, 1000)));
+    svc.drainPointerForTest();
+    EXPECT(client.snapshotPointerRefused().empty());
+
+    // First refused move -> emits ACTIVE (1) immediately.
+    EXPECT(svc.handlePointerData(v5.token, mkTouch(true, 1, 500, 500, 1016)));
+    svc.drainPointerForTest();
+    auto events = client.snapshotPointerRefused();
+    EXPECT_EQ(events.size(), size_t{1});
+    if (events.size() == 1) {
+        EXPECT_EQ(events[0].first, v5.token);
+        EXPECT_EQ((int)events[0].second, (int)POINTER_REFUSED_ACTIVE);
+    }
+
+    // Immediate subsequent refused frames inside 2s window do NOT spam.
+    EXPECT(svc.handlePointerData(v5.token, mkTouch(true, 1, 1000, 1000, 1032)));
+    EXPECT(svc.handlePointerData(v5.token, mkTouch(true, 1, 1500, 1500, 1048)));
+    svc.drainPointerForTest();
+    EXPECT_EQ(client.snapshotPointerRefused().size(), size_t{1});
+
+    // After POINTER_REFUSED_RESEND_INTERVAL_SEC (2s), next refused frame resends ACTIVE (1).
+    svc.backdatePointerRefusalNotifyForTest(v5.token, POINTER_REFUSED_RESEND_INTERVAL_SEC + 1);
+    EXPECT(svc.handlePointerData(v5.token, mkTouch(true, 1, 2000, 2000, 1064)));
+    svc.drainPointerForTest();
+    events = client.snapshotPointerRefused();
+    EXPECT_EQ(events.size(), size_t{2});
+    if (events.size() == 2) EXPECT_EQ((int)events[1].second, (int)POINTER_REFUSED_ACTIVE);
+
+    // First accepted frame after refusal -> emits CLEARED (0) once.
+    vigem.submitRelativeMouseReturnVal = true;
+    EXPECT(svc.handlePointerData(v5.token, mkTouch(true, 1, 2500, 2500, 1080)));
+    svc.drainPointerForTest();
+    events = client.snapshotPointerRefused();
+    EXPECT_EQ(events.size(), size_t{3});
+    if (events.size() == 3) EXPECT_EQ((int)events[2].second, (int)POINTER_REFUSED_CLEARED);
+
+    // Further accepted frames do not re-emit CLEARED.
+    EXPECT(svc.handlePointerData(v5.token, mkTouch(true, 1, 3000, 3000, 1096)));
+    svc.drainPointerForTest();
+    EXPECT_EQ(client.snapshotPointerRefused().size(), size_t{3});
+
+    // Protocol v4 session never receives MSG_POINTER_REFUSED (backwards compatibility).
+    CryptoKey k4 = {};
+    const auto v4 = svc.upsertSession("v4-uipi", "PhoneV4", "192.168.1.55", k4,
+                                      {makeDesc(0, CONTROLLER_TYPE_XBOX, 0, TOUCHPAD_MODE_MOUSE)},
+                                      /*requestMouseControl=*/true,
+                                      /*protocolVersion=*/4);
+    vigem.submitRelativeMouseReturnVal = false;
+    routeTouch(svc, v4.token, 0, mkTouch(true, 1, 0, 0, 1000));
+    routeTouch(svc, v4.token, 0, mkTouch(true, 1, 500, 500, 1016));
+    EXPECT_EQ(client.snapshotPointerRefused().size(), size_t{3});
+}
+
 static void test_hapticAudio_countersTrackBothRenderings() {
     TEST("audio counters: the haptic lane reports sent, suppressed and reduced separately");
     MockViGem vigem;
@@ -5103,11 +5326,17 @@ static void test_wireConstants() {
     EXPECT_EQ((int)MSG_SPEAKER_AUDIO, 0x0013);
     EXPECT_EQ((int)MSG_MIC_LED, 0x0014);
     EXPECT_EQ((int)MSG_HAPTIC_AUDIO, 0x0015);
+    EXPECT_EQ((int)MSG_POINTER, 0x0016);
+    EXPECT_EQ((int)MSG_POINTER_REFUSED, 0x0017);
+    EXPECT_EQ(POINTER_REFUSED_WIRE_PAYLOAD_BYTES, 1);
+    EXPECT_EQ((int)POINTER_REFUSED_CLEARED, 0);
+    EXPECT_EQ((int)POINTER_REFUSED_ACTIVE, 1);
+    EXPECT_EQ(std::string(HOST_FEATURE_DENY_DISABLED_BY_HOST), std::string("disabledByHost"));
     EXPECT_EQ((int)CAP_HAPTIC_AUDIO, 0x0100);
     EXPECT_EQ((int)CAP_EXTENDED_BUTTONS, 0x0200);
-    // Protocol 4 added the INPUT extended-buttons word; the floor stays at 1
-    // so every shipped client still settles.
-    EXPECT_EQ(PROTOCOL_VERSION, 4);
+    // Protocol 5 added session-scoped MSG_POINTER (0x0016), MSG_POINTER_REFUSED
+    // (0x0017), and allowMouseControl ("disabledByHost"); floor stays at 1.
+    EXPECT_EQ(PROTOCOL_VERSION, 5);
     EXPECT_EQ(PROTOCOL_VERSION_MIN, 1);
     EXPECT_EQ(SESSION_SALT_SIZE, 8);
     EXPECT_EQ((int)CRYPTO_DIR_CLIENT_TO_SERVER, 0);
@@ -6536,6 +6765,11 @@ int main() {
         test_hapticAudio_reductionReWindowsPartialBatches();
         test_hapticAudio_mixesWithHidRumbleByMax();
         test_hapticAudio_policyOffStopsBothRenderings();
+        test_hapticAudio_independentOfSpeakerSwitch();
+        test_mouseControl_disabledByHostAndLiveCutoff();
+        test_mouseControl_snapshotReflectsLivePolicy();
+        test_pointer_v5_zeroControllerSession();
+        test_pointer_refused_edgeTriggeredAndRateLimited();
         test_hapticAudio_countersTrackBothRenderings();
         test_audioLanes_encodeOutsideTheServiceLock();
         test_audioLanes_neverDropForTheServiceLock();

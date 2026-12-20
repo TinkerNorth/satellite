@@ -55,6 +55,7 @@ static void test_inboundTypeMapping() {
         {MSG_MOTION, "motion", &WireStats::rxMotion},
         {MSG_BATTERY, "battery", &WireStats::rxBattery},
         {MSG_TOUCHPAD, "pointer", &WireStats::rxPointer},
+        {MSG_POINTER, "sessionPointer", &WireStats::rxPointer},
         {MSG_MIC_AUDIO, "micAudio", &WireStats::rxMicAudio},
     };
     for (const auto& c : cases) {
@@ -75,8 +76,8 @@ static void test_inboundGamepadIsLeftToTheHotPath() {
 
 static void test_inboundRejectionSplit() {
     TEST("recordInbound: a known opcode that failed its length guard is malformed");
-    const uint16_t known[] = {MSG_GAMEPAD_DATA, MSG_HEARTBEAT_PING, MSG_MOTION,
-                              MSG_BATTERY,      MSG_TOUCHPAD,       MSG_MIC_AUDIO};
+    const uint16_t known[] = {MSG_GAMEPAD_DATA, MSG_HEARTBEAT_PING, MSG_MOTION,   MSG_BATTERY,
+                              MSG_TOUCHPAD,     MSG_POINTER,        MSG_MIC_AUDIO};
     for (uint16_t t : known) {
         WireStats w;
         w.recordInbound(t, false);
@@ -111,6 +112,7 @@ static void test_outboundTypeMapping() {
         {MSG_SPEAKER_AUDIO, "speakerAudio", &WireStats::txSpeakerAudio},
         {MSG_HAPTIC_AUDIO, "hapticAudio", &WireStats::txHapticAudio},
         {MSG_MIC_LED, "micLed", &WireStats::txMicLed},
+        {MSG_POINTER_REFUSED, "pointerRefused", &WireStats::txPointerRefused},
         {MSG_SESSION_CLOSE, "sessionClose", &WireStats::txSessionClose},
     };
     for (const auto& c : cases) {
@@ -194,16 +196,17 @@ static void test_inboundClassification() {
         {MSG_MOTION, InboundMessage::Motion},
         {MSG_BATTERY, InboundMessage::Battery},
         {MSG_TOUCHPAD, InboundMessage::Touchpad},
+        {MSG_POINTER, InboundMessage::Pointer},
         {MSG_MIC_AUDIO, InboundMessage::MicAudio},
     };
     for (const auto& c : cases) EXPECT(classifyInbound(c.wire) == c.message);
 
-    TEST("classifyInbound: of all 65536 wire values, only those six are known");
+    TEST("classifyInbound: of all 65536 wire values, only those seven are known");
     int known = 0;
     for (uint32_t v = 0; v <= 0xFFFFU; v++) {
         if (classifyInbound(static_cast<uint16_t>(v)) != InboundMessage::Unknown) known++;
     }
-    EXPECT_EQ(known, 6);
+    EXPECT_EQ(known, 7);
 
     TEST("classifyInbound: a server-to-client type arriving inbound is unknown");
     EXPECT(classifyInbound(MSG_HEARTBEAT_ACK) == InboundMessage::Unknown);
@@ -222,16 +225,17 @@ static void test_outboundClassification() {
         {MSG_SPEAKER_AUDIO, OutboundMessage::SpeakerAudio},
         {MSG_HAPTIC_AUDIO, OutboundMessage::HapticAudio},
         {MSG_MIC_LED, OutboundMessage::MicLed},
+        {MSG_POINTER_REFUSED, OutboundMessage::PointerRefused},
         {MSG_SESSION_CLOSE, OutboundMessage::SessionClose},
     };
     for (const auto& c : cases) EXPECT(classifyOutbound(c.wire) == c.message);
 
-    TEST("classifyOutbound: of all 65536 wire values, only those nine are known");
+    TEST("classifyOutbound: of all 65536 wire values, only those ten are known");
     int known = 0;
     for (uint32_t v = 0; v <= 0xFFFFU; v++) {
         if (classifyOutbound(static_cast<uint16_t>(v)) != OutboundMessage::Unknown) known++;
     }
-    EXPECT_EQ(known, 9);
+    EXPECT_EQ(known, 10);
 
     TEST("recordOutbound: a type with no slot counts its packet and bytes only");
     WireStats w;

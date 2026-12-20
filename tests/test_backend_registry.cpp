@@ -173,7 +173,7 @@ static void test_buildBackendsJson_empty_and_multi() {
 }
 
 static void test_deriveCatalogTraits_windows_union() {
-    TEST("deriveCatalogTraits â€” vigem+hidmaestro union, preference by order");
+    TEST("deriveCatalogTraits â€” vigem available, hidmaestro down: available vigem owns DS4");
     std::vector<BackendRuntimeStatus> statuses = {
         {BACKEND_ID_VIGEM, true, ""},
         {BACKEND_ID_HIDMAESTRO, false, "DRIVER_MISSING"},
@@ -183,12 +183,14 @@ static void test_deriveCatalogTraits_windows_union() {
     EXPECT(t.offersDS4);
     EXPECT(t.offersDualSense);
     EXPECT(t.offersSwitchPro);
-    // ds4 keeps the preferred (first-listed) backend's surface + requires code.
+    // Only ViGEm is available for DS4, so DS4 reflects ViGEm's traits.
     EXPECT(t.ds4MotionSupported);
     EXPECT_EQ(t.ds4MotionRequires, std::string("vigembus>=1.17"));
     EXPECT(t.ds4TouchpadSupported);
     EXPECT(t.ds4LightbarSupported);
-    // dualsense/switchpro only exist via hidmaestro, so they carry its code.
+    EXPECT(!t.ds4MicSupported);
+    EXPECT(!t.ds4SpeakerSupported);
+    // dualsense/switchpro only exist via hidmaestro, so static fallback keeps them offered.
     EXPECT(t.dualsenseMotionSupported);
     EXPECT_EQ(t.dualsenseMotionRequires, std::string("hidmaestro>=1.7"));
     EXPECT(t.dualsenseTouchpadSupported);
@@ -196,18 +198,39 @@ static void test_deriveCatalogTraits_windows_union() {
     EXPECT(t.switchProMotionSupported);
     EXPECT_EQ(t.switchProMotionRequires, std::string("hidmaestro>=1.7"));
     EXPECT(t.mouseControlSupported);
+    EXPECT(!t.mouseControlRequiresBus);
     EXPECT(t.rumbleSupported);
     EXPECT(!t.keyboardControlSupported);
 }
 
-static void test_deriveCatalogTraits_order_decides_requires() {
-    TEST("deriveCatalogTraits â€” first-listed backend wins the shared types");
-    std::vector<BackendRuntimeStatus> statuses = {
+static void test_deriveCatalogTraits_vigem_never_shadows_hidmaestro() {
+    TEST("deriveCatalogTraits â€” unavailable vigem never shadows available hidmaestro");
+    CatalogBackendTraits hmOnlyLive = deriveCatalogTraits({
+        {BACKEND_ID_VIGEM, false, "DRIVER_MISSING"},
+        {BACKEND_ID_HIDMAESTRO, true, ""},
+    });
+    EXPECT(hmOnlyLive.offersDS4);
+    EXPECT(hmOnlyLive.ds4MicSupported);
+    EXPECT(hmOnlyLive.ds4SpeakerSupported);
+    EXPECT_EQ(hmOnlyLive.ds4MotionRequires, std::string("hidmaestro>=1.7"));
+
+    TEST("deriveCatalogTraits â€” vigem listed first never shadows available hidmaestro DS4");
+    CatalogBackendTraits bothLive = deriveCatalogTraits({
+        {BACKEND_ID_VIGEM, true, ""},
+        {BACKEND_ID_HIDMAESTRO, true, ""},
+    });
+    EXPECT(bothLive.offersDS4);
+    EXPECT(bothLive.ds4MicSupported);
+    EXPECT(bothLive.ds4SpeakerSupported);
+    EXPECT_EQ(bothLive.ds4MotionRequires, std::string("hidmaestro>=1.7"));
+
+    CatalogBackendTraits hmFirst = deriveCatalogTraits({
         {BACKEND_ID_HIDMAESTRO, true, ""},
         {BACKEND_ID_VIGEM, true, ""},
-    };
-    CatalogBackendTraits t = deriveCatalogTraits(statuses);
-    EXPECT_EQ(t.ds4MotionRequires, std::string("hidmaestro>=1.7"));
+    });
+    EXPECT(hmFirst.ds4MicSupported);
+    EXPECT(hmFirst.ds4SpeakerSupported);
+    EXPECT_EQ(hmFirst.ds4MotionRequires, std::string("hidmaestro>=1.7"));
 }
 
 static void test_uinput_advertises_no_lightbar_it_cannot_deliver() {
@@ -331,16 +354,22 @@ static void test_controllerAudio_surfaces_hidmaestroSonyOnly() {
     EXPECT(t.dualsenseSpeakerSupported);
     EXPECT(t.dualsenseHapticAudioSupported);
 
-    // ViGEm listed first takes the DS4 column, and ViGEm has no audio: the
-    // catalog must then say so rather than promising a surface the preferred
-    // materializer cannot build.
+    // When both ViGEm and HIDMaestro are available, HIDMaestro's richer DS4
+    // audio capabilities merge in rather than being shadowed by ViGEm's order.
     CatalogBackendTraits u =
         deriveCatalogTraits({{BACKEND_ID_VIGEM, true, ""}, {BACKEND_ID_HIDMAESTRO, true, ""}});
-    EXPECT(!u.ds4MicSupported);
-    EXPECT(!u.ds4SpeakerSupported);
-    EXPECT(u.dualsenseMicSupported); // ViGEm offers no DualSense, so hidmaestro wins it
+    EXPECT(u.ds4MicSupported);
+    EXPECT(u.ds4SpeakerSupported);
+    EXPECT_EQ(u.ds4MotionRequires, std::string("hidmaestro>=1.7"));
+    EXPECT(u.dualsenseMicSupported);
     EXPECT(u.dualsenseSpeakerSupported);
     EXPECT(u.dualsenseHapticAudioSupported);
+
+    // When only ViGEm is available, DS4 accurately reports no audio.
+    CatalogBackendTraits vigemOnly = deriveCatalogTraits(
+        {{BACKEND_ID_VIGEM, true, ""}, {BACKEND_ID_HIDMAESTRO, false, "DRIVER_MISSING"}});
+    EXPECT(!vigemOnly.ds4MicSupported);
+    EXPECT(!vigemOnly.ds4SpeakerSupported);
 
     CatalogBackendTraits v = deriveCatalogTraits({{BACKEND_ID_UINPUT, true, ""}});
     EXPECT(!v.ds4MicSupported);
@@ -477,6 +506,7 @@ static void test_deriveCatalogTraits_uinput_matches_legacy() {
     EXPECT_EQ(t.dualsenseMotionRequires, std::string(""));
     EXPECT(t.switchProMotionSupported);
     EXPECT(t.mouseControlSupported);
+    EXPECT(t.mouseControlRequiresBus);
     EXPECT(t.rumbleSupported);
 }
 
@@ -497,8 +527,8 @@ static void test_deriveCatalogTraits_machid_matches_legacy() {
     }
 }
 
-static void test_deriveCatalogTraits_ignores_availability() {
-    TEST("deriveCatalogTraits â€” static identity only; availability never gates");
+static void test_deriveCatalogTraits_both_down_preserves_static_union() {
+    TEST("deriveCatalogTraits â€” all down keeps full static catalog union");
     std::vector<BackendRuntimeStatus> up = {{BACKEND_ID_VIGEM, true, ""},
                                             {BACKEND_ID_HIDMAESTRO, true, ""}};
     std::vector<BackendRuntimeStatus> down = {{BACKEND_ID_VIGEM, false, "DRIVER_MISSING"},
@@ -506,6 +536,8 @@ static void test_deriveCatalogTraits_ignores_availability() {
     CatalogBackendTraits a = deriveCatalogTraits(up);
     CatalogBackendTraits b = deriveCatalogTraits(down);
     EXPECT_EQ(a.offersDualSense, b.offersDualSense);
+    EXPECT_EQ(a.ds4MicSupported, b.ds4MicSupported);
+    EXPECT_EQ(a.ds4SpeakerSupported, b.ds4SpeakerSupported);
     EXPECT_EQ(a.ds4MotionRequires, b.ds4MotionRequires);
     EXPECT_EQ(a.mouseControlSupported, b.mouseControlSupported);
 }
@@ -819,7 +851,7 @@ int main() {
         test_buildBackendsJson_skips_unknown_ids();
         test_buildBackendsJson_empty_and_multi();
         test_deriveCatalogTraits_windows_union();
-        test_deriveCatalogTraits_order_decides_requires();
+        test_deriveCatalogTraits_vigem_never_shadows_hidmaestro();
         test_uinput_advertises_no_lightbar_it_cannot_deliver();
         test_rawOutput_surfaces_hidmaestro_only();
         test_controllerAudio_surfaces_hidmaestroSonyOnly();
@@ -827,7 +859,7 @@ int main() {
         test_dualSenseEdge_is_the_dualsense_plus_its_back_buttons();
         test_deriveCatalogTraits_uinput_matches_legacy();
         test_deriveCatalogTraits_machid_matches_legacy();
-        test_deriveCatalogTraits_ignores_availability();
+        test_deriveCatalogTraits_both_down_preserves_static_union();
         test_deriveCatalogTraits_empty_and_unknown();
     });
 }

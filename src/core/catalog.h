@@ -79,6 +79,10 @@ struct CatalogBackendTraits {
     bool dualsenseEdgeHapticAudioSupported = false;
     uint32_t dualsenseEdgeExtButtons = 0;
     bool mouseControlSupported = false;
+    // True when pointer injection shares the gamepad virtual-device bus
+    // (Linux /dev/uinput), false when OS pointer injection works without a
+    // gamepad driver (Windows SendInput).
+    bool mouseControlRequiresBus = false;
     // rumble is RECEIVE (host streams rumble back); keyboardControl is SEND
     // (host injects keystrokes). A backend reports what it can't do so the
     // client gates instead of assuming.
@@ -114,9 +118,12 @@ std::vector<std::string> catalogEmulatedUsb(const std::string& slug,
                                             const ControllerDb& controllers);
 
 // The /api/server/capabilities `host` block, readable pre-pairing. `supported`
-// mirrors the catalog hostFeatures; `available` ANDs it with live backend
-// liveness so a feature can read present-but-currently-down.
-std::string buildHostBlockJson(const CatalogBackendTraits& traits, bool backendAvailable);
+// mirrors the catalog hostFeatures; `available` reflects live pointer/rumble
+// availability (decoupling OS pointer injection from gamepad bus availability
+// when `mouseControlRequiresBus == false`) and the host's `allowMouseControl`
+// switch.
+std::string buildHostBlockJson(const CatalogBackendTraits& traits, bool backendAvailable,
+                               bool allowMouseControl = true);
 
 // Catalog ETag: content varies by server version, locale and the active
 // controller database's dbVersion.

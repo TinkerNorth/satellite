@@ -18,6 +18,7 @@
 #include "../src/core/log_writer.h"
 #include "../src/core/session_service.h"
 #include "../src/core/version.h"
+#include "../src/net/pairing.h"
 #include "../src/net/pairing_service.h"
 #include "../src/net/routes_client.h"
 #include "../src/net/session_crypto.h"
@@ -103,6 +104,7 @@ struct StubClient : IClientPort {
     void sendHapticAudio(const SessionEndpoint&, uint8_t, uint16_t, const uint8_t*,
                          size_t) override {}
     void sendMicLed(const Connection&, uint8_t, uint8_t) override {}
+    void sendPointerRefused(const SessionEndpoint&, uint8_t) override {}
     int closeNotifies = 0;
 };
 
@@ -292,13 +294,20 @@ int main() {
             if (res) EXPECT_EQ(jsonInt(parseJson(res->body), "protocolVersion"), 3L);
         }
         {
-            TEST("a protocol-5 offer gets 409 naming [1, 4]");
+            TEST("a protocol-5 offer is accepted and the session settles at 5");
             auto res =
                 cli.Put("/api/connections", auth, R"({"protocolVersion":5})", "application/json");
+            EXPECT(res && res->status == 200);
+            if (res) EXPECT_EQ(jsonInt(parseJson(res->body), "protocolVersion"), 5L);
+        }
+        {
+            TEST("a protocol-6 offer gets 409 naming [1, 5]");
+            auto res =
+                cli.Put("/api/connections", auth, R"({"protocolVersion":6})", "application/json");
             EXPECT(res && res->status == 409);
             if (res) {
                 Json j = parseJson(res->body);
-                EXPECT_EQ(jsonInt(j, "supported"), 4L);
+                EXPECT_EQ(jsonInt(j, "supported"), 5L);
                 EXPECT_EQ(jsonInt(j, "supportedMin"), 1L);
             }
         }
@@ -1067,6 +1076,221 @@ int main() {
             EXPECT(catalog && catalog->status == 200);
             if (catalog) {
                 EXPECT(catalog->get_header_value("ETag").find("+db1\"") != std::string::npos);
+            }
+
+            // ---- allowMouseControl disabledByHost surface -----------------------
+            {
+                TEST("PUT/GET /api/connections: allowMouseControl=false returns disabledByHost");
+                struct MouseCapableGamepad : StubGamepad {
+                    bool supportsRelativeMouse() const override { return true; }
+                };
+                MouseCapableGamepad mouseGp;
+                SessionService mouseSvc(mouseGp, clientPort, log, deriveSessionKey);
+                mouseSvc.setAllowMouseControl(false);
+                satellite::test::LoopbackServer mouseServer;
+                registerClientRoutes(mouseServer.server,
+                                     RouteServices{mouseSvc, pins, nullptr, &controllerDb});
+                EXPECT(mouseServer.start());
+                httplib::Client mouseCli = mouseServer.client();
+                auto denyPut =
+                    mouseCli.Put("/api/connections", auth,
+                                 R"({"protocolVersion":5,"hostFeatures":{"mouseControl":true}})",
+                                 "application/json");
+                EXPECT(denyPut && denyPut->status == 200);
+                std::string denyConnId;
+                if (denyPut) {
+                    const Json j = parseJson(denyPut->body);
+                    denyConnId = jsonStr(j, "connectionId");
+                    const Json mc = jsonObject(jsonObject(j, "hostFeatures"), "mouseControl");
+                    EXPECT(!jsonBool(mc, "granted", true));
+                    EXPECT_EQ(jsonStr(mc, "reason"),
+                              std::string(HOST_FEATURE_DENY_DISABLED_BY_HOST));
+                }
+                auto denyGet = mouseCli.Get("/api/connections/" + denyConnId, auth);
+                EXPECT(denyGet && denyGet->status == 200);
+                if (denyGet) {
+                    const Json mc = jsonObject(jsonObject(parseJson(denyGet->body), "hostFeatures"),
+                                               "mouseControl");
+                    EXPECT(!jsonBool(mc, "granted", true));
+                    EXPECT_EQ(jsonStr(mc, "reason"),
+                              std::string(HOST_FEATURE_DENY_DISABLED_BY_HOST));
+                }
+            }
+
+            // ---- full 15-route Port 9443 privacy canary sweep -------------------
+            {
+                TEST("privacy canary: none of the 15 client routes or their errors leak peer "
+                     "deviceId, deviceName, clientIP, connectionId, or sharedKey");
+                const std::string peerActiveId = "canary-peer-active-id-99";
+                const std::string peerActiveName = "CANARY-PEER-IPHONE-99";
+                const std::string peerActiveIp = "198.51.100.77";
+                const std::string peerActiveKey(64, 'a');
+
+                const std::string peerPendingId = "canary-peer-pending-id-88";
+                const std::string peerPendingName = "CANARY-PEER-PIXEL-88";
+                const std::string peerPendingIp = "198.51.100.88";
+
+                const std::string peerPairedId = "canary-peer-paired-id-77";
+                const std::string peerPairedName = "CANARY-PEER-DECK-77";
+                const std::string peerPairedIp = "198.51.100.99";
+                const std::string peerPairedKey(64, 'b');
+
+                putPairedDevice(peerActiveId, peerActiveKey);
+                g_configStore->update([&](Config& cfg) {
+                    for (auto& d : cfg.pairedDevices) {
+                        if (d.id == peerActiveId) {
+                            d.name = peerActiveName;
+                            d.lastIP = peerActiveIp;
+                        }
+                    }
+                    PairedDevice p;
+                    p.id = peerPairedId;
+                    p.name = peerPairedName;
+                    p.lastIP = peerPairedIp;
+                    p.sharedKeyHex = peerPairedKey;
+                    cfg.pairedDevices.push_back(p);
+                    return true;
+                });
+                CryptoKey peerKeyBytes{};
+                EXPECT(hexDecode(peerActiveKey, peerKeyBytes.data(), CRYPTO_KEY_SIZE));
+                ControllerDescriptor peerPad;
+                peerPad.ctrlIdx = 0;
+                peerPad.type = CONTROLLER_TYPE_XBOX;
+                const auto peerSess = svc.upsertSession(peerActiveId, peerActiveName, peerActiveIp,
+                                                        peerKeyBytes, {peerPad}, false);
+                EXPECT(peerSess.ok);
+                submitPairRequest(peerPendingId, peerPendingName, peerPendingIp, "4821");
+                g_seenDevices.note(peerActiveId, peerActiveName);
+                g_seenDevices.note(peerPendingId, peerPendingName);
+                logMsg(LogLevel::INFO, "client",
+                       "Peer canary line: " + peerActiveName + " (" + peerActiveId + ") at " +
+                           peerActiveIp + " conn=" + peerSess.connectionId);
+                logMsg(LogLevel::INFO, "pairing",
+                       "Pending canary: " + peerPendingName + " (" + peerPendingId + ") at " +
+                           peerPendingIp);
+                logMsg(LogLevel::INFO, "pairing",
+                       "Paired canary: " + peerPairedName + " (" + peerPairedId + ") at " +
+                           peerPairedIp + " key=" + peerPairedKey);
+                EXPECT(logWriter().flush(LOG_FLUSH_DEADLINE));
+
+                // Caller authenticates as devId (freshly re-paired above).
+                auto callerPut = loadedCli.Put("/api/connections", auth,
+                                               R"({"protocolVersion":5,"deviceName":"CallerPhone",)"
+                                               R"("controllers":[{"ctrlIdx":0,"type":0}]})",
+                                               "application/json");
+                EXPECT(callerPut && callerPut->status == 200);
+                const std::string callerConnId =
+                    callerPut ? jsonStr(parseJson(callerPut->body), "connectionId") : "";
+
+                const std::vector<std::string> canaries = {
+                    peerActiveId,          peerActiveName, peerActiveIp,    peerActiveKey,
+                    peerSess.connectionId, peerPendingId,  peerPendingName, peerPendingIp,
+                    peerPairedId,          peerPairedName, peerPairedIp,    peerPairedKey,
+                };
+                auto assertNoLeak = [&](const char* label, const httplib::Result& r) {
+                    EXPECT(static_cast<bool>(r));
+                    if (!r) return;
+                    for (const std::string& needle : canaries) {
+                        if (r->body.find(needle) != std::string::npos) {
+                            std::cerr << "  LEAK on " << label << " body: " << needle << "\n";
+                            EXPECT(false);
+                        }
+                        for (const auto& [hk, hv] : r->headers) {
+                            if (hv.find(needle) != std::string::npos) {
+                                std::cerr << "  LEAK on " << label << " header " << hk << ": "
+                                          << needle << "\n";
+                                EXPECT(false);
+                            }
+                        }
+                    }
+                };
+
+                // Sweep all 15 registered routes on Port 9443 + error paths:
+                // 1. POST /api/pair (invalid PIN + 409 mismatch)
+                assertNoLeak(
+                    "1a POST /api/pair bad PIN",
+                    loadedCli.Post("/api/pair",
+                                   R"({"protocolVersion":5,"deviceId":"probe","pin":"0000"})",
+                                   "application/json"));
+                assertNoLeak(
+                    "1b POST /api/pair 409",
+                    loadedCli.Post("/api/pair",
+                                   R"({"protocolVersion":99,"deviceId":"probe","pin":"0000"})",
+                                   "application/json"));
+                // 2. GET /api/pair/status (caller + missing + peer deviceId probe)
+                assertNoLeak("2a GET /api/pair/status unknown",
+                             loadedCli.Get("/api/pair/status?deviceId=probe-none"));
+                assertNoLeak("2b GET /api/pair/status 400", loadedCli.Get("/api/pair/status"));
+                assertNoLeak("2c GET /api/pair/status peer pending",
+                             loadedCli.Get("/api/pair/status?deviceId=" + peerPendingId));
+                // 4. PUT /api/connections (success + unauth 401 + bad body 400)
+                assertNoLeak("4a PUT /api/connections ok", callerPut);
+                assertNoLeak("4b PUT /api/connections 401",
+                             loadedCli.Put("/api/connections", "{}", "application/json"));
+                assertNoLeak(
+                    "4c PUT /api/connections 400",
+                    loadedCli.Put("/api/connections", auth, "not-json", "application/json"));
+                // 5. GET /api/connections/:id (own + peer's connId 404)
+                assertNoLeak("5a GET /api/connections/own",
+                             loadedCli.Get("/api/connections/" + callerConnId, auth));
+                assertNoLeak("5b GET /api/connections/peer 404",
+                             loadedCli.Get("/api/connections/" + peerSess.connectionId, auth));
+                // 7. GET /api/connections/:id/diagnostics (own + peer's connId 404)
+                assertNoLeak(
+                    "7a GET /api/connections/own/diagnostics",
+                    loadedCli.Get("/api/connections/" + callerConnId + "/diagnostics", auth));
+                assertNoLeak(
+                    "7b GET /api/connections/peer/diagnostics 404",
+                    loadedCli.Get("/api/connections/" + peerSess.connectionId + "/diagnostics",
+                                  auth));
+                // 8. PUT /api/connections/:id/controllers/:idx (own + peer's connId 404)
+                assertNoLeak("8a PUT own controller",
+                             loadedCli.Put("/api/connections/" + callerConnId + "/controllers/1",
+                                           auth, R"({"type":0})", "application/json"));
+                assertNoLeak(
+                    "8b PUT peer controller 404",
+                    loadedCli.Put("/api/connections/" + peerSess.connectionId + "/controllers/0",
+                                  auth, R"({"type":0})", "application/json"));
+                // 9. DELETE /api/connections/:id/controllers/:idx (own + peer's connId 404)
+                assertNoLeak(
+                    "9a DELETE own controller",
+                    loadedCli.Delete("/api/connections/" + callerConnId + "/controllers/1", auth));
+                assertNoLeak(
+                    "9b DELETE peer controller 404",
+                    loadedCli.Delete("/api/connections/" + peerSess.connectionId + "/controllers/0",
+                                     auth));
+                // 10. GET /api/server/capabilities
+                assertNoLeak("10 GET /api/server/capabilities",
+                             loadedCli.Get("/api/server/capabilities"));
+                // 11. GET /api/catalog
+                assertNoLeak("11 GET /api/catalog", loadedCli.Get("/api/catalog"));
+                // 12. GET /api/catalog/images/:slug (valid + 404)
+                assertNoLeak("12a GET /api/catalog/images/xbox360",
+                             loadedCli.Get("/api/catalog/images/xbox360"));
+                assertNoLeak("12b GET /api/catalog/images/nope 404",
+                             loadedCli.Get("/api/catalog/images/nope"));
+                // 13. GET /api/controllers/v1/manifest.json
+                assertNoLeak("13 GET /api/controllers/v1/manifest.json",
+                             loadedCli.Get("/api/controllers/v1/manifest.json"));
+                // 14. GET /api/controllers/v1/controllers.json
+                assertNoLeak("14 GET /api/controllers/v1/controllers.json",
+                             loadedCli.Get("/api/controllers/v1/controllers.json"));
+                // 15. GET /api/controllers/v1/strings/:locale.json (valid + 404)
+                assertNoLeak("15a GET /api/controllers/v1/strings/en.json",
+                             loadedCli.Get("/api/controllers/v1/strings/en.json"));
+                assertNoLeak("15b GET /api/controllers/v1/strings/zz.json 404",
+                             loadedCli.Get("/api/controllers/v1/strings/zz.json"));
+                // 6. DELETE /api/connections/:id (peer's connId 404 + own)
+                assertNoLeak("6a DELETE peer connection 404",
+                             loadedCli.Delete("/api/connections/" + peerSess.connectionId, auth));
+                assertNoLeak("6b DELETE own connection",
+                             loadedCli.Delete("/api/connections/" + callerConnId, auth));
+                // 3. DELETE /api/pair (unauth 401 + own self-unpair)
+                assertNoLeak("3a DELETE /api/pair 401", loadedCli.Delete("/api/pair"));
+                assertNoLeak("3b DELETE /api/pair own", loadedCli.Delete("/api/pair", auth));
+
+                declinePairing(peerPendingId);
+                svc.closeSessionById(peerSess.connectionId, "", CLOSE_REASON_KICKED, false);
             }
         }
 

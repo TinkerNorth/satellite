@@ -151,12 +151,17 @@
   const bootPromise = (async function boot() {
     activeLocale = detectLocale();
     document.documentElement.setAttribute('lang', activeLocale);
-    // Always load English as the fallback first so missing keys still render.
-    fallback = await loadCatalog(FALLBACK_LOCALE);
     if (activeLocale === FALLBACK_LOCALE) {
+      fallback = await loadCatalog(FALLBACK_LOCALE);
       catalog = fallback;
     } else {
-      const loaded = await loadCatalog(activeLocale);
+      // Load English fallback and requested locale concurrently so non-English
+      // first paint pays one round-trip instead of two.
+      const [fb, loaded] = await Promise.all([
+        loadCatalog(FALLBACK_LOCALE),
+        loadCatalog(activeLocale),
+      ]);
+      fallback = fb;
       // If the requested catalog 404'd, fall back to English rather than
       // showing raw keys.
       catalog = (loaded && Object.keys(loaded).length > 0) ? loaded : fallback;
