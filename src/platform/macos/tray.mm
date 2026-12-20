@@ -19,6 +19,7 @@
 #import <Foundation/Foundation.h>
 #import <UserNotifications/UserNotifications.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -46,6 +47,8 @@ static NSString* const kPairDeclineActionId = @"com.tinkernorth.satellite.pair.d
 static NSStatusItem* g_statusItem = nil;
 static SatelliteTrayTarget* g_target = nil;
 static NSTimer* g_statusTimer = nil;
+static std::atomic<bool> g_trayActive{false};
+static std::atomic<bool> g_trayRefreshPending{false};
 
 // Monochrome template glyph of the Dish parabolic reflector (+28 deg tilt) with
 // feed arm, pedestal and two concentric signal arcs on a 24x24 virtual grid
@@ -247,6 +250,24 @@ static void promptForPairing(const std::string& deviceId) {
     if (attention != lastAttention_) {
         lastAttention_ = attention;
         [btn setImage:createTrayTemplateImage(attention)];
+    }
+
+    // Only arm a low-frequency tolerant timer while a pair request is pending
+    // (so its 5-minute TTL clears the attention dot without idle polling).
+    if (st.pendingPairRequests > 0) {
+        if (g_statusTimer == nil) {
+            g_statusTimer = [NSTimer scheduledTimerWithTimeInterval:2.0
+                                                            repeats:YES
+                                                              block:^(NSTimer*) {
+                                                                if (g_target != nil) {
+                                                                    [g_target refreshStatusItem];
+                                                                }
+                                                              }];
+            [g_statusTimer setTolerance:1.0];
+        }
+    } else if (g_statusTimer != nil) {
+        [g_statusTimer invalidate];
+        g_statusTimer = nil;
     }
 }
 
@@ -494,14 +515,8 @@ void addTrayIcon(UpdateService& updates, SessionService& sessions) {
     [g_target populateMenu:menu];
     [g_target refreshStatusItem];
     [g_statusItem setMenu:menu];
-
-    g_statusTimer = [NSTimer scheduledTimerWithTimeInterval:1.5
-                                                    repeats:YES
-                                                      block:^(NSTimer*) {
-                                                        if (g_target != nil) {
-                                                            [g_target refreshStatusItem];
-                                                        }
-                                                      }];
+    g_trayRefreshPending.store(false, std::memory_order_release);
+    g_trayActive.store(true, std::memory_order_release);
 
     UNUserNotificationCenter* center = notificationCenter();
     if (center == nil) return;
@@ -575,7 +590,20 @@ void notifyPairRequestMac(const std::string& deviceId) {
     });
 }
 
+void requestTrayRefresh() {
+    if (!g_trayActive.load(std::memory_order_acquire)) return;
+    if (g_trayRefreshPending.exchange(true, std::memory_order_acq_rel)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      g_trayRefreshPending.store(false, std::memory_order_release);
+      if (g_trayActive.load(std::memory_order_acquire) && g_target != nil) {
+          [g_target refreshStatusItem];
+      }
+    });
+}
+
 void removeTrayIcon() {
+    g_trayActive.store(false, std::memory_order_release);
+    g_trayRefreshPending.store(false, std::memory_order_release);
     if (g_statusTimer != nil) {
         [g_statusTimer invalidate];
         g_statusTimer = nil;

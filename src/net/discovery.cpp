@@ -8,10 +8,17 @@
 #include "machine_id.h"
 #include "core/tracked_mutex.h"
 
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
 #include <mutex>
 #include <string>
 
 namespace {
+
+std::mutex g_discMtx;
+std::condition_variable g_discCv;
+uint64_t g_discWakeGen = 0;
 
 struct BeaconConfig {
     bool enabled = false;
@@ -71,9 +78,14 @@ void discoveryThread() {
     dest.sin_addr.s_addr = INADDR_BROADCAST;
 
     // Thread runs for the process lifetime even when disabled, so flipping the
-    // config flag hot-resumes broadcasting.
+    // config flag hot-resumes broadcasting while consuming zero wakeups at idle.
     bool announced = false;
     while (g_appRunning) {
+        uint64_t seenGen = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_discMtx);
+            seenGen = g_discWakeGen;
+        }
         const BeaconConfig cfg = readBeaconConfig();
         if (cfg.enabled != announced) {
             logBeaconSwitch(cfg.enabled);
@@ -81,10 +93,23 @@ void discoveryThread() {
         }
         if (cfg.enabled) sendBeacon(sock, dest, hostname, cfg, machineId);
 
-        // 2 s in 100ms slices so shutdown is noticed promptly.
-        for (int i = 0; i < 20 && g_appRunning; i++) netSleepMs(100);
+        std::unique_lock<std::mutex> lk(g_discMtx);
+        const auto woke = [&] { return !g_appRunning || g_discWakeGen != seenGen; };
+        if (cfg.enabled) {
+            g_discCv.wait_for(lk, std::chrono::seconds(2), woke);
+        } else {
+            g_discCv.wait(lk, woke);
+        }
     }
 
     closesocket(sock);
     netShutdown();
+}
+
+void wakeDiscovery() {
+    {
+        std::lock_guard<std::mutex> lk(g_discMtx);
+        ++g_discWakeGen;
+    }
+    g_discCv.notify_all();
 }

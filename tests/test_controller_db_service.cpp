@@ -95,6 +95,7 @@ struct MockDbPort : IControllerDbPort {
     bool cachePresent = false;
     bool writeSucceeds = true;
     int writes = 0;
+    int shaCalls = 0;
     std::vector<std::string> fetched;
     std::vector<std::string> ifNoneMatch;
     int64_t now = 1763500000;
@@ -124,7 +125,11 @@ struct MockDbPort : IControllerDbPort {
         r.etag = it->second.etag;
         return r;
     }
-    std::string sha256Hex(const std::string& bytes) override { return fakeSha(bytes); }
+    std::string sha256Hex(const std::string& bytes) override {
+        std::lock_guard<std::mutex> lk(m);
+        ++shaCalls;
+        return fakeSha(bytes);
+    }
     bool readBundled(ControllerDbFiles& out) override {
         out = bundled;
         return bundledReadable;
@@ -418,6 +423,32 @@ static void test_worker_runs_a_requested_check() {
     f.svc.stop();
 }
 
+static void test_load_single_pass_hashing() {
+    TEST("single-pass load: a newer cache hashes only the winning copy and hashes manifest once");
+    {
+        Fixture f;
+        f.port.cache = makeCopy(2, "1234:5678");
+        f.port.cachePresent = true;
+        f.port.shaCalls = 0;
+        EXPECT(f.svc.load());
+        EXPECT(f.svc.active()->source == DbSource::Cache);
+        // 3 listed files + 1 manifest hash (mirrorManifest == manifest reuses digest).
+        EXPECT_EQ(f.port.shaCalls, 4);
+    }
+
+    TEST("single-pass load: a stale cache skips hashing its payload and hashes only bundled");
+    {
+        Fixture f;
+        f.port.bundled = makeCopy(2);
+        f.port.cache = makeCopy(2, "1234:5678");
+        f.port.cachePresent = true;
+        f.port.shaCalls = 0;
+        EXPECT(f.svc.load());
+        EXPECT(f.svc.active()->source == DbSource::Bundled);
+        EXPECT_EQ(f.port.shaCalls, 4);
+    }
+}
+
 int main() {
     return satellite::test::runMain("controller_db_service", [] {
         test_manifest_decision();
@@ -425,6 +456,7 @@ int main() {
         test_cadence();
         test_result_names();
         test_load();
+        test_load_single_pass_hashing();
         test_check_off();
         test_check_up_to_date();
         test_check_updates();

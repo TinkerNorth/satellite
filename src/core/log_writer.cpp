@@ -82,6 +82,31 @@ void lowerTo(std::atomic<uint64_t>& value, uint64_t target) {
     }
 }
 
+// Steady-clock point just past the next local midnight so an idle logger wakes
+// once a day to rotate/purge rather than polling at 10 Hz.
+std::chrono::steady_clock::time_point nextLocalMidnightSteady() {
+    const auto sysNow = std::chrono::system_clock::now();
+    const auto steadyNow = std::chrono::steady_clock::now();
+    const std::time_t nowSec = std::chrono::system_clock::to_time_t(sysNow);
+    std::tm local{};
+    if (!localTime(nowSec, local)) return steadyNow + std::chrono::hours(1);
+    local.tm_hour = 0;
+    local.tm_min = 0;
+    local.tm_sec = 0;
+    local.tm_mday += 1;
+    local.tm_isdst = -1;
+    const std::time_t midnight = std::mktime(&local);
+    if (midnight == static_cast<std::time_t>(-1) || midnight <= nowSec) {
+        return steadyNow + std::chrono::hours(1);
+    }
+    // +1 s guarantees system_clock has crossed into the new local date; cap at
+    // 25 h to tolerate a DST fall-back day without overflowing.
+    constexpr int64_t MAX_MIDNIGHT_WAIT_SEC = int64_t{25} * 60 * 60;
+    const int64_t deltaSec =
+        std::clamp<int64_t>(static_cast<int64_t>(midnight - nowSec) + 1, 1, MAX_MIDNIGHT_WAIT_SEC);
+    return steadyNow + std::chrono::seconds(deltaSec);
+}
+
 } // namespace
 
 size_t LogLineFormatter::format(const LogRecord& record, char* out, size_t capacity) {
@@ -125,7 +150,8 @@ bool LogWriter::submit(const LogRecord& record) noexcept {
     const bool pushed = queue_.push(record);
     const bool urgent = record.level != LogLevel::INFO;
     if (urgent) urgent_.store(true, std::memory_order_seq_cst);
-    if (urgent || !pushed || queue_.depth() >= LOG_WAKE_DEPTH) wakeIfSleeping();
+    const bool immediate = urgent || !pushed || queue_.depth() >= LOG_WAKE_DEPTH;
+    wakeIfSleeping(immediate);
     return pushed;
 }
 
@@ -162,7 +188,7 @@ bool LogWriter::flush(std::chrono::milliseconds timeout) {
     if (lostFrom_.load(std::memory_order_seq_cst) < target) return false;
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     raiseTo(flushTarget_, target);
-    wakeIfSleeping();
+    wakeIfSleeping(true);
     flushWaiters_.fetch_add(1, std::memory_order_seq_cst);
     bool done = covered(target);
     while (!done && running() && lostFrom_.load(std::memory_order_seq_cst) >= target &&
@@ -267,18 +293,52 @@ void LogWriter::takeDropLine(uint64_t count, bool& urgentLine) {
 }
 
 void LogWriter::sleepUntilWoken() {
-    sleeping_.store(true, std::memory_order_seq_cst);
-    const bool workWaiting = urgent_.load(std::memory_order_seq_cst) ||
-                             queue_.depth() >= LOG_WAKE_DEPTH || flushPending() ||
-                             stopping_.load(std::memory_order_seq_cst);
-    if (!workWaiting) static_cast<void>(wake_.try_acquire_for(timing_.idleWait));
-    sleeping_.store(false, std::memory_order_seq_cst);
+    const auto enterWait = [this](SleepMode mode, std::chrono::steady_clock::time_point until) {
+        while (wake_.try_acquire()) {}
+        sleepMode_.store(mode, std::memory_order_seq_cst);
+        const bool immediate = urgent_.load(std::memory_order_seq_cst) ||
+                               queue_.depth() >= LOG_WAKE_DEPTH ||
+                               queue_.dropped() != lastDropped_ || flushPending() ||
+                               stopping_.load(std::memory_order_seq_cst) ||
+                               (mode == SleepMode::DeepIdle && queue_.depth() > 0);
+        if (!immediate) static_cast<void>(wake_.try_acquire_until(until));
+        sleepMode_.store(SleepMode::Awake, std::memory_order_seq_cst);
+    };
+
+    if (queue_.depth() == 0 && queue_.dropped() == lastDropped_) {
+        auto deadline = nextLocalMidnightSteady();
+        if (unflushed_) {
+            const auto flushDue = lastFlush_ + timing_.flushInterval;
+            if (flushDue < deadline) deadline = flushDue;
+        }
+        enterWait(SleepMode::DeepIdle, deadline);
+    }
+
+    // When woken from DeepIdle solely by non-urgent INFO lines below the
+    // high-water mark, hold for idleWait so rapid INFO bursts coalesce into a
+    // single write without waking on every line.
+    const bool shouldBatch = queue_.depth() > 0 && queue_.depth() < LOG_WAKE_DEPTH &&
+                             queue_.dropped() == lastDropped_ &&
+                             !urgent_.load(std::memory_order_seq_cst) && !flushPending() &&
+                             !stopping_.load(std::memory_order_seq_cst);
+    if (shouldBatch) {
+        auto batchUntil = std::chrono::steady_clock::now() + timing_.idleWait;
+        if (unflushed_) {
+            const auto flushDue = lastFlush_ + timing_.flushInterval;
+            if (flushDue < batchUntil) batchUntil = flushDue;
+        }
+        enterWait(SleepMode::BatchWait, batchUntil);
+    }
 }
 
-void LogWriter::wakeIfSleeping() noexcept {
-    if (sleeping_.load(std::memory_order_seq_cst) &&
-        sleeping_.exchange(false, std::memory_order_seq_cst)) {
-        wake_.release();
+void LogWriter::wakeIfSleeping(bool immediate) noexcept {
+    SleepMode mode = sleepMode_.load(std::memory_order_seq_cst);
+    while (mode != SleepMode::Awake) {
+        if (!immediate && mode == SleepMode::BatchWait) return;
+        if (sleepMode_.compare_exchange_weak(mode, SleepMode::Awake, std::memory_order_seq_cst)) {
+            wake_.release();
+            return;
+        }
     }
 }
 

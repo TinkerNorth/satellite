@@ -5,6 +5,7 @@
 #include "config.h"
 #include "resource.h"
 #include "shell_integration.h"
+#include "core/gamepad_backend.h"
 #include "core/session_service.h"
 #include "core/tray_status.h"
 #include "core/update_service.h"
@@ -93,7 +94,9 @@ void addTrayIcon(HWND hwnd) {
         }
     }
     trayicon::setStatusProvider([hwnd]() { return currentTrayStatus(trayServices(hwnd)); });
-    trayicon::add(hwnd);
+    // Event-driven in production (0 ms timer): state changes push WM_REFRESH,
+    // and trayicon arms a temporary timer only while a pair request is pending.
+    trayicon::add(hwnd, 0);
 }
 
 void removeTrayIcon() { trayicon::remove(); }
@@ -465,6 +468,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_POWERBROADCAST:
         if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) requestMdnsRejoin();
+        return TRUE;
+    case WM_DEVICECHANGE:
+        invalidateBackendStatusCache();
         return TRUE;
     case WM_COPYDATA:
         onCopyData(hwnd, reinterpret_cast<const COPYDATASTRUCT*>(lp));

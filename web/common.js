@@ -256,27 +256,34 @@ function updateShellStatus(patch) {
   const txt = document.getElementById('shell-status-text');
   if (!pill || !dot || !txt) return;
 
-  pill.classList.remove('status-pill-ok', 'status-pill-warn', 'status-pill-err');
-  dot.classList.remove('dot-ok', 'dot-warn', 'dot-err');
-
+  let pillTone = 'status-pill-ok';
+  let dotTone = 'dot-ok';
+  let label;
   if (shellStatusState.reconnecting) {
-    pill.classList.add('status-pill-warn');
-    dot.classList.add('dot-warn');
-    patchText(txt, t('shell.status.reconnecting'));
-    return;
+    pillTone = 'status-pill-warn';
+    dotTone = 'dot-warn';
+    label = t('shell.status.reconnecting');
+  } else if (!shellStatusState.listening) {
+    pillTone = 'status-pill-err';
+    dotTone = 'dot-err';
+    label = t('shell.status.stopped');
+  } else {
+    label = t('shell.status.listening', [
+      String(shellStatusState.usedSlots),
+      String(shellStatusState.maxSlots),
+    ]);
   }
-  if (!shellStatusState.listening) {
-    pill.classList.add('status-pill-err');
-    dot.classList.add('dot-err');
-    patchText(txt, t('shell.status.stopped'));
-    return;
+  if (pill.__tone !== pillTone) {
+    pill.classList.remove('status-pill-ok', 'status-pill-warn', 'status-pill-err');
+    pill.classList.add(pillTone);
+    pill.__tone = pillTone;
   }
-  pill.classList.add('status-pill-ok');
-  dot.classList.add('dot-ok');
-  patchText(txt, t('shell.status.listening', [
-    String(shellStatusState.usedSlots),
-    String(shellStatusState.maxSlots),
-  ]));
+  if (dot.__tone !== dotTone) {
+    dot.classList.remove('dot-ok', 'dot-warn', 'dot-err');
+    dot.classList.add(dotTone);
+    dot.__tone = dotTone;
+  }
+  patchText(txt, label);
 }
 
 const OFFLINE_POLL_MS = 3000;
@@ -346,6 +353,14 @@ function setText(id, text) {
 
 function patchDisplay(el, display) {
   if (el && el.style.display !== display) el.style.display = display;
+}
+
+// Write markup only when it changed, avoiding unnecessary DOM rebuilds and
+// preventing animated SVG icons from restarting on every poll/SSE tick.
+function setHTML(el, html) {
+  if (!el || el.__html === html) return;
+  el.__html = html;
+  el.innerHTML = html;
 }
 
 function stopOfflinePolling() {
@@ -522,10 +537,17 @@ function wireShellNav() {
   }
 }
 
+const ESC_HTML_MAP = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+};
+
 function esc(s) {
-  const d = document.createElement('div');
-  d.textContent = s;
-  return d.innerHTML;
+  if (s === null || s === undefined) return '';
+  return String(s).replace(/[&<>"']/g, ch => ESC_HTML_MAP[ch]);
 }
 
 async function getNetInfo() {

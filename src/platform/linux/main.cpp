@@ -28,6 +28,7 @@
 #include "core/session_service.h"
 #include "core/update_service.h"
 
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -35,9 +36,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "core/bits.h"
+
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -51,6 +56,54 @@ namespace crash = satellite::crash;
 #include <glib-unix.h>
 #include <gtk/gtk.h>
 #endif
+
+static int g_netlinkWakePipe[2] = {-1, -1};
+
+static void openNetlinkWakePipe() {
+    int fds[2] = {-1, -1};
+    if (::pipe(fds) != 0) return;
+    for (int fd : fds) {
+        const int fdFlags = ::fcntl(fd, F_GETFD, 0);
+        if (fdFlags >= 0) {
+            ::fcntl(fd, F_SETFD,
+                    satellite::bits::asInt32(satellite::bits::asUint32(fdFlags) |
+                                             satellite::bits::asUint32(FD_CLOEXEC)));
+        }
+        const int stFlags = ::fcntl(fd, F_GETFL, 0);
+        if (stFlags >= 0) {
+            ::fcntl(fd, F_SETFL,
+                    satellite::bits::asInt32(satellite::bits::asUint32(stFlags) |
+                                             satellite::bits::asUint32(O_NONBLOCK)));
+        }
+    }
+    g_netlinkWakePipe[0] = fds[0];
+    g_netlinkWakePipe[1] = fds[1];
+}
+
+static void wakeNetlinkWatcher() {
+    if (g_netlinkWakePipe[1] < 0) return;
+    const char b = 1;
+    ssize_t n = 0;
+    do { n = ::write(g_netlinkWakePipe[1], &b, 1); } while (n < 0 && errno == EINTR);
+}
+
+static void closeNetlinkWakePipe() {
+    for (int& fd : g_netlinkWakePipe) {
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+    }
+}
+
+static void waitNetlinkRetryMs(int ms) {
+    if (g_netlinkWakePipe[0] >= 0) {
+        struct pollfd pfd{g_netlinkWakePipe[0], POLLIN, 0};
+        ::poll(&pfd, 1, ms);
+    } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    }
+}
 
 // Force an mDNS multicast rejoin whenever the kernel reports address or link
 // churn (suspend/resume, DHCP renew, cable replug). Linux counterpart of the
@@ -66,7 +119,7 @@ static void netlinkWatcherThread() {
     while (g_appRunning.load(std::memory_order_relaxed)) {
         const int fd = ::socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
         if (fd < 0) {
-            std::this_thread::sleep_for(seconds(2));
+            waitNetlinkRetryMs(2000);
             continue;
         }
         struct sockaddr_nl addr{};
@@ -74,17 +127,34 @@ static void netlinkWatcherThread() {
         addr.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR;
         if (::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
             ::close(fd);
-            std::this_thread::sleep_for(seconds(2));
+            waitNetlinkRetryMs(2000);
             continue;
         }
         while (g_appRunning.load(std::memory_order_relaxed)) {
-            struct pollfd pfd{fd, POLLIN, 0};
-            const int rc = ::poll(&pfd, 1, 500);
+            struct pollfd pfds[2]{};
+            pfds[0] = {fd, POLLIN, 0};
+            nfds_t nfds = 1;
+            int timeoutMs = 500;
+            if (g_netlinkWakePipe[0] >= 0) {
+                pfds[1] = {g_netlinkWakePipe[0], POLLIN, 0};
+                nfds = 2;
+                timeoutMs = -1;
+            }
+            const int rc = ::poll(pfds, nfds, timeoutMs);
             if (rc < 0) {
                 if (errno == EINTR) continue;
                 break; // rebuild the socket
             }
             if (rc == 0) continue;
+            if (nfds == 2 && pfds[1].revents != 0) break;
+            const uint32_t revents = satellite::bits::u32(static_cast<uint16_t>(pfds[0].revents));
+            const uint32_t errMask = satellite::bits::asUint32(POLLERR) |
+                                     satellite::bits::asUint32(POLLHUP) |
+                                     satellite::bits::asUint32(POLLNVAL);
+            if (satellite::bits::anySet(revents, errMask)) {
+                break; // ENOBUFS or socket error: rebuild and resync
+            }
+            if (!satellite::bits::anySet(revents, satellite::bits::asUint32(POLLIN))) { continue; }
             alignas(4) char buf[8192];
             const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
             if (n <= 0) break; // ENOBUFS after an event storm: rebuild and resync
@@ -105,6 +175,10 @@ static void netlinkWatcherThread() {
 // Stops accepting: the servers close and every worker loop sees the flag.
 static void stopServers(HttpServers& servers) {
     g_appRunning = false;
+    wakeReceiver();
+    wakeDiscovery();
+    wakeMdnsResponder();
+    wakeNetlinkWatcher();
     stopHttpServers(servers);
 }
 
@@ -224,6 +298,7 @@ static bool runTrayLoop(UpdateService& updates, SessionService& sessions) {
     // Reverse-pairing: a dish request raises a native notification with
     // Accept/Decline so the operator never has to open the web UI.
     setPairRequestListener(notifyPairRequestLinux);
+    setPairChangeListener(requestTrayRefresh);
     gtk_main();
     removeTrayIcon();
     return true;
@@ -275,9 +350,30 @@ int main() {
                        processbarrier::registerPrivateExpedited());
     svc.setAudioPolicy(audioPolicyFromConfig);
     svc.setMousePolicy(mouseControlAllowedFromConfig);
+    svc.setSessionWakeCallback(wakeMaintenance);
+    svc.setActivePadsCallback([](int) { requestTrayRefresh(); });
+    setListeningStateCallback(requestTrayRefresh);
+    auto lastNetworkIface =
+        std::make_shared<std::string>(g_configStore->current()->networkInterface);
+    auto ifaceMtx = std::make_shared<std::mutex>();
+    g_configStore->setChangeCallback([lastNetworkIface, ifaceMtx] {
+        wakeDiscovery();
+        const std::string nextIface = g_configStore->current()->networkInterface;
+        bool ifaceChanged = false;
+        {
+            std::lock_guard<std::mutex> lk(*ifaceMtx);
+            if (*lastNetworkIface != nextIface) {
+                *lastNetworkIface = nextIface;
+                ifaceChanged = true;
+            }
+        }
+        if (ifaceChanged) requestMdnsRejoin();
+        requestTrayRefresh();
+    });
 
     LinuxUpdaterAdapter updaterAdapter("TinkerNorth", "satellite");
     UpdateService updateService(updaterAdapter, logAdapter, *g_configStore);
+    updateService.setStatusCallback([](const UpdateStatusSnapshot&) { requestTrayRefresh(); });
     g_webDir = resolveWebDir();
     updateService.start();
 
@@ -294,6 +390,7 @@ int main() {
     const RouteServices services{svc, pins, &updateService, &controllerDb};
     HttpServers servers;
     openClientServer(servers);
+    openNetlinkWakePipe();
     Workers workers = startWorkers(svc, clientAdapter, servers, services);
     satellite::io::stderrWritten(std::fprintf(stderr, "%s running; web UI at http://localhost:%d\n",
                                               APP_TITLE, g_configStore->current()->webPort));
@@ -303,6 +400,7 @@ int main() {
     stopServers(servers);
     updateService.stop();
     joinWorkers(workers);
+    closeNetlinkWakePipe();
     controllerDb.stop();
 
     svc.closeAllSessions();

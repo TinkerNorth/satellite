@@ -529,11 +529,14 @@ static void testSubmitBatteryWritesProxyFile() {
     r.status = BATTERY_STATUS_DISCHARGING;
     bool ok = adapter.submitBattery(/*serial=*/7, r);
 
-    TEST("submitBattery: returns true on successful proxy write");
+    TEST("submitBattery: returns true without performing receive-thread filesystem I/O");
     EXPECT(ok);
 
     std::string path = tmp.path + "/controller7/battery";
-    TEST("submitBattery: creates per-controller battery file");
+    EXPECT(!fileExists(path));
+
+    TEST("refreshIdleInput: flushes queued battery mailbox to per-controller file");
+    EXPECT(adapter.flushPendingBattery());
     EXPECT(fileExists(path));
 
     std::string body = slurp(path);
@@ -551,8 +554,9 @@ static void testSubmitBatteryUnknownLevel() {
     r.status = BATTERY_STATUS_UNKNOWN;
     bool ok = adapter.submitBattery(/*serial=*/3, r);
 
-    TEST("submitBattery: accepts BATTERY_LEVEL_UNKNOWN sentinel");
+    TEST("submitBattery: accepts BATTERY_LEVEL_UNKNOWN sentinel and flushes on maintenance");
     EXPECT(ok);
+    EXPECT(adapter.flushPendingBattery());
     std::string body = slurp(tmp.path + "/controller3/battery");
     EXPECT(body.find("level=255") != std::string::npos);
     EXPECT(body.find("status=0") != std::string::npos);
@@ -603,7 +607,7 @@ static void testProxyDirIgnoresTheEnvironment() {
     GamepadAdapter adapter(own.path);
     BatteryReport r;
     r.level = 50;
-    const bool ok = adapter.submitBattery(/*serial=*/2, r);
+    const bool ok = adapter.submitBattery(/*serial=*/2, r) && adapter.flushPendingBattery();
     unsetenv("SATELLITE_SYSFS_PROXY_DIR");
 
     TEST("sysfs proxy: SATELLITE_SYSFS_PROXY_DIR does not move the mirror");
@@ -628,7 +632,8 @@ static void testProxyRefusesASymlinkedBase() {
     TEST("sysfs proxy: a base directory that is a symlink is refused");
     EXPECT(symlink(real.path.c_str(), link.c_str()) == 0);
     GamepadAdapter adapter(link);
-    EXPECT(!adapter.submitBattery(/*serial=*/1, BatteryReport{}));
+    EXPECT(adapter.submitBattery(/*serial=*/1, BatteryReport{}));
+    EXPECT(!adapter.flushPendingBattery());
     EXPECT(!fileExists(real.path + "/controller1/battery"));
 }
 
@@ -637,7 +642,8 @@ static void testProxyRefusesAWritableBase() {
     TEST("sysfs proxy: a base directory others can write is refused");
     EXPECT(chmod(base.path.c_str(), 0777) == 0);
     GamepadAdapter adapter(base.path);
-    EXPECT(!adapter.submitBattery(/*serial=*/1, BatteryReport{}));
+    EXPECT(adapter.submitBattery(/*serial=*/1, BatteryReport{}));
+    EXPECT(!adapter.flushPendingBattery());
     EXPECT(!fileExists(base.path + "/controller1/battery"));
 }
 
@@ -647,7 +653,8 @@ static void testProxyRefusesASymlinkedControllerDir() {
     TEST("sysfs proxy: a controller directory that is a symlink is refused");
     EXPECT(symlink(elsewhere.path.c_str(), (base.path + "/controller1").c_str()) == 0);
     GamepadAdapter adapter(base.path);
-    EXPECT(!adapter.submitBattery(/*serial=*/1, BatteryReport{}));
+    EXPECT(adapter.submitBattery(/*serial=*/1, BatteryReport{}));
+    EXPECT(!adapter.flushPendingBattery());
     EXPECT(!fileExists(elsewhere.path + "/battery"));
 }
 
@@ -660,7 +667,8 @@ static void testProxyRefusesASymlinkedFile() {
     EXPECT(mkdir((base.path + "/controller1").c_str(), 0755) == 0);
     EXPECT(symlink(victim.c_str(), (base.path + "/controller1/battery").c_str()) == 0);
     GamepadAdapter adapter(base.path);
-    EXPECT(!adapter.submitBattery(/*serial=*/1, BatteryReport{}));
+    EXPECT(adapter.submitBattery(/*serial=*/1, BatteryReport{}));
+    EXPECT(!adapter.flushPendingBattery());
     EXPECT_EQ(slurp(victim), std::string("keep\n"));
 }
 

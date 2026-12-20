@@ -60,6 +60,21 @@ class SessionService {
     void notifyMousePolicyChanged();
     bool isMouseControlAllowed() const noexcept;
 
+    // Lifecycle callbacks fired OUTSIDE SessionService's locks. Set once at
+    // startup: `setActivePadsCallback` tracks total active virtual pads (drives
+    // Windows dynamic timer resolution and event-driven tray status);
+    // `setSessionWakeCallback` wakes the idle maintenance thread when a session
+    // opens.
+    using ActivePadsCallback = std::function<void(int activePads)>;
+    using SessionWakeCallback = std::function<void()>;
+    using BackendFailureCallback = std::function<void()>;
+    void setActivePadsCallback(ActivePadsCallback cb);
+    void setSessionWakeCallback(SessionWakeCallback cb);
+    void setBackendFailureCallback(BackendFailureCallback cb);
+    bool hasActiveSessions() const noexcept {
+        return activeSessions_.load(std::memory_order_seq_cst) > 0;
+    }
+
     // Declarative session upsert, keyed on deviceId. Creates the row on first
     // contact; afterwards rotates token/salt/sessionKey in place (connectionId
     // stays stable) and converges the controller set to `descriptors`. Missing
@@ -211,22 +226,28 @@ class SessionService {
 
     // Look up a connection's key + last counter; false if token not found.
     // outSeenCounter, when given, reports whether any counter has been accepted
-    // yet: until then lastCounter carries no replay information.
+    // yet: until then lastCounter carries no replay information. outSlot, when
+    // given, returns the HotTable slot index so the caller can pass it back to
+    // handleGamepadDataAndUpdate / updatePostDecryptV4 without scanning twice.
     bool getDecryptInfo(uint32_t token, CryptoKey& outKey, uint32_t& outLastCounter,
-                        bool* outSeenCounter = nullptr) const;
+                        bool* outSeenCounter = nullptr, int* outSlot = nullptr) const;
 
     void updatePostDecrypt(uint32_t token, uint32_t counter, const std::string& clientIP,
                            uint16_t clientPort);
 
     // Hot-path variant: IPv4 in network byte order, skipping the per-packet
-    // string allocation.
+    // string allocation. Optional slotHint/now avoid a duplicate HotTable scan
+    // and steady_clock read when the caller already did both.
     void updatePostDecryptV4(uint32_t token, uint32_t counter, uint32_t ipv4NetworkOrder,
-                             uint16_t clientPort);
+                             uint16_t clientPort, int slotHint = -1,
+                             std::chrono::steady_clock::time_point now = {});
 
     // FUSED hot path: updatePostDecryptV4 + handleGamepadData. True if the
     // report was submitted successfully.
     bool handleGamepadDataAndUpdate(uint32_t token, uint32_t counter, uint32_t ipv4NetworkOrder,
-                                    uint16_t clientPort, uint8_t ctrlIdx, const InputReport& input);
+                                    uint16_t clientPort, uint8_t ctrlIdx, const InputReport& input,
+                                    int slotHint = -1,
+                                    std::chrono::steady_clock::time_point now = {});
 
     // Thread-safe snapshot of all connections for JSON serialization.
     struct ConnectionSnapshot {
@@ -423,8 +444,10 @@ class SessionService {
     HotTable hot_;
     RxEpoch rx_;
     bool submitHotFrame(uint32_t token, uint8_t ctrlIdx, const InputReport& input, bool record,
-                        uint32_t counter, uint64_t clientAddr);
-    void recordHotDatagram(uint32_t token, uint32_t counter, uint64_t clientAddr);
+                        uint32_t counter, uint64_t clientAddr, int slotHint = -1,
+                        std::chrono::steady_clock::time_point now = {});
+    void recordHotDatagram(uint32_t token, uint32_t counter, uint64_t clientAddr, int slotHint = -1,
+                           std::chrono::steady_clock::time_point now = {});
 
     struct PadRead {
         int slot = -1;
@@ -452,6 +475,15 @@ class SessionService {
     std::array<std::atomic<uint64_t>, HOT_CTRL_SERIAL_MASK + 1> inputFrames_{};
     std::array<RxSession, MAX_SESSIONS> rxSessions_{};
     std::atomic<int> activePads_{0};
+    std::atomic<int> activeSessions_{0};
+    std::mutex notifyMtx_;
+    int lastNotifiedActivePads_ = 0;
+    ActivePadsCallback activePadsCb_;
+    SessionWakeCallback sessionWakeCb_;
+    BackendFailureCallback backendFailureCb_;
+    void notifyActivePads();
+    void notifySessionWake();
+    void notifyBackendFailure();
     std::array<std::atomic<uint32_t>, MAX_BACKEND_CONTROLLERS + 1> hidMotors_{};
 #ifdef SATELLITE_BUILD_TESTS
     std::atomic<std::thread::id> rxOwnerForTest_{};
@@ -560,7 +592,7 @@ class SessionService {
     // the (unexpired) haptic reduction, coalesced against the last send.
     // `force` re-sends an unchanged level, which the haptic path needs to keep
     // a steady level alive past the client's duration timer. True when a
-    // packet left.
+    // packet left. Serialized under mtx_ against stop-rumble and slot teardown.
     bool forwardRumbleLocked(Connection& conn, Controller& ctrl, uint16_t wireDurationMs,
                              bool force);
     void seedRumbleLocked(Controller& ctrl);

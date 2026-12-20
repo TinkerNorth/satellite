@@ -36,6 +36,9 @@ void ReceiveWake::wake() {
         if (disarmed_.wait_for(lk, WAKE_RETRY, [this] { return sock_ == INVALID_SOCKET; })) return;
 #ifdef _WIN32
         CancelIoEx(reinterpret_cast<HANDLE>(sock_), nullptr);
+#else
+        sendto(sock_, "", 0, 0, reinterpret_cast<const sockaddr*>(&self), sizeof(self));
+        if (attempt == 5) ::shutdown(sock_, SHUT_RDWR);
 #endif
     }
 }

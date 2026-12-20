@@ -35,7 +35,9 @@
 #include <algorithm>
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 
 using satellite::applyConfigPatch;
@@ -172,18 +174,55 @@ static httplib::Server::HandlerResponse guardOrigin(const Request& req, Response
 static void redirectToDashboard(const Request&, Response& res) { res.set_redirect("/dashboard"); }
 static void redirectToSupport(const Request&, Response& res) { res.set_redirect("/support"); }
 
-// SPA routes fall back to index.html.
+// SPA routes fall back to index.html. Cached in memory keyed by path, mtime
+// and file size so SPA navigations avoid repeated disk reads while staying
+// fresh when g_webDir changes in tests or during local development.
 static void serveIndex(const Request&, Response& res) {
-    const std::string html = readFile(g_webDir + "/index.html");
+    struct IndexCache {
+        std::mutex mtx;
+        std::string path;
+        std::filesystem::file_time_type mtime{};
+        uintmax_t size = 0;
+        std::string html;
+    };
+    static IndexCache cache;
+
+    const std::string path = g_webDir + "/index.html";
+    std::error_code ec;
+    const auto mtime = std::filesystem::last_write_time(path, ec);
+    const auto size = ec ? uintmax_t{0} : std::filesystem::file_size(path, ec);
+
+    std::string html;
+    if (!ec) {
+        std::lock_guard<std::mutex> lk(cache.mtx);
+        if (cache.path == path && cache.mtime == mtime && cache.size == size &&
+            !cache.html.empty()) {
+            html = cache.html;
+        }
+    }
     if (html.empty()) {
-        res.status = 404;
-        return;
+        html = readFile(path);
+        if (html.empty()) {
+            res.status = 404;
+            return;
+        }
+        if (!ec) {
+            std::lock_guard<std::mutex> lk(cache.mtx);
+            cache.path = path;
+            cache.mtime = mtime;
+            cache.size = size;
+            cache.html = html;
+        }
     }
     res.set_header(CACHE_CONTROL, NO_CACHE);
     res.set_content(html, "text/html");
 }
 
-static void backendStatusRoute(const Request&, Response& res) {
+static void backendStatusRoute(const Request& req, Response& res) {
+    if (req.has_param("refresh")) {
+        const std::string v = req.get_param_value("refresh");
+        if (v == "1" || v == "true") invalidateBackendStatusCache();
+    }
     replyJson(res, buildBackendStatusJson());
 }
 
@@ -194,7 +233,9 @@ static void installDriverRoute(const Request& req, Response& res) {
         return;
     }
     std::string err;
-    if (!installBundledDriver(id, err)) {
+    const bool ok = installBundledDriver(id, err);
+    invalidateBackendStatusCache();
+    if (!ok) {
         replyError(res, 400, err);
         return;
     }

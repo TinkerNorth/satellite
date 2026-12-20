@@ -32,7 +32,10 @@ HICON g_trayIcon = nullptr;
 bool g_ownedTrayIcon = false;
 std::wstring g_lastTooltip;
 UINT g_taskbarCreatedMsg = 0;
+UINT g_configuredRefreshMs = 0;
+bool g_expiryTimerArmed = false;
 std::atomic<HWND> g_owner{nullptr};
+std::atomic<bool> g_refreshQueued{false};
 ShellNotifyFn g_shellNotify = Shell_NotifyIconW;
 StatusProviderFn g_statusProvider;
 
@@ -188,6 +191,17 @@ void refreshThemeIcon() {
     refreshIconIfNeeded(systemUsesLightTaskbar(), g_lastAttention);
 }
 
+void syncPairExpiryTimer(size_t pendingPairs) {
+    if (g_configuredRefreshMs != 0 || !g_present) return;
+    if (pendingPairs > 0 && !g_expiryTimerArmed) {
+        SetTimer(g_nid.hWnd, REFRESH_TIMER_ID, REFRESH_INTERVAL_MS, nullptr);
+        g_expiryTimerArmed = true;
+    } else if (pendingPairs == 0 && g_expiryTimerArmed) {
+        KillTimer(g_nid.hWnd, REFRESH_TIMER_ID);
+        g_expiryTimerArmed = false;
+    }
+}
+
 void refreshState() {
     if (!g_present) return;
     const satellite::tray::TrayStatusInput status = currentStatus();
@@ -203,7 +217,10 @@ void refreshState() {
 
         StringCchCopyW(g_nid.szTip, ARRAYSIZE(g_nid.szTip), g_lastTooltip.c_str());
     }
-    refreshIconIfNeeded(systemUsesLightTaskbar(), satellite::tray::trayNeedsAttention(status));
+    // Taskbar polarity is tracked via WM_SETTINGCHANGE; avoid polling the
+    // Registry on every state refresh.
+    refreshIconIfNeeded(g_lastLightTheme, satellite::tray::trayNeedsAttention(status));
+    syncPairExpiryTimer(status.pendingPairRequests);
 }
 
 void showBalloonNow(const Balloon& balloon) {
@@ -239,14 +256,22 @@ void setStatusProvider(StatusProviderFn provider) { g_statusProvider = std::move
 
 void add(HWND hwnd, UINT refreshMs) {
     taskbarCreatedMessage();
+    g_configuredRefreshMs = refreshMs;
+    g_expiryTimerArmed = false;
+    g_refreshQueued.store(false, std::memory_order_release);
     registerIcon(hwnd);
     g_owner.store(hwnd, std::memory_order_release);
-    SetTimer(hwnd, REFRESH_TIMER_ID, refreshMs, nullptr);
+    if (refreshMs > 0) SetTimer(hwnd, REFRESH_TIMER_ID, refreshMs, nullptr);
 }
 
 void remove() {
     const HWND owner = g_owner.exchange(nullptr, std::memory_order_acq_rel);
-    if (owner != nullptr) KillTimer(owner, REFRESH_TIMER_ID);
+    if (owner != nullptr && (g_configuredRefreshMs > 0 || g_expiryTimerArmed)) {
+        KillTimer(owner, REFRESH_TIMER_ID);
+    }
+    g_configuredRefreshMs = 0;
+    g_expiryTimerArmed = false;
+    g_refreshQueued.store(false, std::memory_order_release);
     if (g_present) {
         g_present = false;
         shellNotify(NIM_DELETE, &g_nid);
@@ -258,7 +283,11 @@ void remove() {
 
 void requestRefresh() {
     const HWND owner = g_owner.load(std::memory_order_acquire);
-    if (owner != nullptr) PostMessageW(owner, WM_REFRESH, 0, 0);
+    if (owner == nullptr) return;
+    if (g_refreshQueued.exchange(true, std::memory_order_acq_rel)) return;
+    if (PostMessageW(owner, WM_REFRESH, 0, 0) == 0) {
+        g_refreshQueued.store(false, std::memory_order_release);
+    }
 }
 
 void showBalloon(std::wstring title, std::wstring body) {
@@ -290,6 +319,7 @@ bool handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT& result) {
         refreshState();
         return true;
     case WM_REFRESH:
+        g_refreshQueued.store(false, std::memory_order_release);
         refreshState();
         return true;
     case WM_BALLOON: {

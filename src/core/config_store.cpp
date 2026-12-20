@@ -54,19 +54,30 @@ std::shared_ptr<const Config> ConfigStore::current() const {
     return snapshot_;
 }
 
-std::shared_ptr<const Config> ConfigStore::update(const std::function<bool(Config&)>& mutate) {
+void ConfigStore::setChangeCallback(ChangeCallback cb) {
     std::lock_guard<TrackedMutex> writer(writeMtx_);
-    std::shared_ptr<const Config> before = snapshot_; // returned, so movable
-    std::shared_ptr<Config> next = std::make_shared<Config>(*before);
-    if (!mutate(*next)) return before;
-    const std::shared_ptr<const Config> published = std::move(next);
+    onChanged_ = std::move(cb);
+}
+
+std::shared_ptr<const Config> ConfigStore::update(const std::function<bool(Config&)>& mutate) {
+    ChangeCallback notify;
+    std::shared_ptr<const Config> published;
     {
-        std::lock_guard<TrackedMutex> lk(snapshotMtx_);
-        snapshot_ = published;
+        std::lock_guard<TrackedMutex> writer(writeMtx_);
+        std::shared_ptr<const Config> before = snapshot_;
+        std::shared_ptr<Config> next = std::make_shared<Config>(*before);
+        if (!mutate(*next)) return before;
+        published = std::move(next);
+        {
+            std::lock_guard<TrackedMutex> lk(snapshotMtx_);
+            snapshot_ = published;
+        }
+        publishHotFields(*published);
+        ++generation_;
+        changed_.notify_all();
+        notify = onChanged_;
     }
-    publishHotFields(*published);
-    ++generation_;
-    changed_.notify_all();
+    if (notify) notify();
     return published;
 }
 

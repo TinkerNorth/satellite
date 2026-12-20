@@ -23,6 +23,7 @@
 
 #include <sys/stat.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -47,6 +48,8 @@ static GtkWidget* g_updateItem = nullptr;
 static GtkWidget* g_mouseControlItem = nullptr;
 static GtkWidget* g_autoStartItem = nullptr;
 static guint g_pollSourceId = 0;
+static std::atomic<bool> g_trayActive{false};
+static std::atomic<bool> g_trayRefreshPending{false};
 static bool g_syncingMouseItem = false;
 static bool g_syncingAutoStartItem = false;
 static bool g_lastAllowMouse = true;
@@ -285,8 +288,16 @@ buildTrayStatus(const TrayContext& ctx, const std::vector<PairRequestView>& pair
     return in;
 }
 
-static gboolean pollMenuState(gpointer data) {
+static gboolean syncMenuState(gpointer data);
+
+static gboolean pollPairExpiry(gpointer data) {
+    syncMenuState(data);
+    return g_pollSourceId != 0 ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
+}
+
+static gboolean syncMenuState(gpointer data) {
     const auto* const ctx = static_cast<const TrayContext*>(data);
+    if (!g_trayActive.load(std::memory_order_acquire) || ctx == nullptr) return G_SOURCE_REMOVE;
     const std::vector<PairRequestView> pairReqs = pendingPairRequests();
     const UpdateStatusSnapshot upd =
         ctx->updates != nullptr ? ctx->updates->snapshot() : UpdateStatusSnapshot{};
@@ -319,6 +330,17 @@ static gboolean pollMenuState(gpointer data) {
 #ifdef SATELLITE_HAS_LIBNOTIFY
     closeStalePairNotifications(pairReqs);
 #endif
+
+    // Only arm a coarse whole-second timer while pairing requests are pending
+    // so their 5-minute TTL clears stale menu items/notifications at 0 Hz idle.
+    if (!pairReqs.empty()) {
+        if (g_pollSourceId == 0) {
+            g_pollSourceId = g_timeout_add_seconds(2, pollPairExpiry, &g_trayCtx);
+        }
+    } else if (g_pollSourceId != 0) {
+        g_source_remove(g_pollSourceId);
+        g_pollSourceId = 0;
+    }
 
     const std::shared_ptr<const Config> cfg = g_configStore->current();
     if (g_mouseControlItem != nullptr) {
@@ -368,7 +390,19 @@ static gboolean pollMenuState(gpointer data) {
             g_lastUpdateVersion = upd.info.version;
         }
     }
-    return G_SOURCE_CONTINUE;
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean refreshTrayIdle(gpointer) {
+    g_trayRefreshPending.store(false, std::memory_order_release);
+    if (g_trayActive.load(std::memory_order_acquire)) syncMenuState(&g_trayCtx);
+    return G_SOURCE_REMOVE;
+}
+
+void requestTrayRefresh() {
+    if (!g_trayActive.load(std::memory_order_acquire)) return;
+    if (g_trayRefreshPending.exchange(true, std::memory_order_acq_rel)) return;
+    g_idle_add(refreshTrayIdle, nullptr);
 }
 
 // Prefer bundled symbolic monochrome SVG (recoloured by GNOME Shell / KDE
@@ -563,7 +597,7 @@ bool addTrayIcon(UpdateService& updates, SessionService& sessions) {
 
     gtk_menu_shell_append(shell, gtk_separator_menu_item_new());
 
-    // Label kept current by pollMenuState().
+    // Label kept current by event-driven syncMenuState().
     g_updateItem = gtk_menu_item_new_with_label("Check for Updates\xE2\x80\xA6");
     g_signal_connect(g_updateItem, "activate", G_CALLBACK(onUpdateClick), &updates);
     gtk_menu_shell_append(shell, g_updateItem);
@@ -587,12 +621,15 @@ bool addTrayIcon(UpdateService& updates, SessionService& sessions) {
     gtk_widget_show_all(g_menu);
     app_indicator_set_menu(g_indicator, gobjectCast<GtkMenu>(g_menu, GTK_TYPE_MENU));
 
-    pollMenuState(&g_trayCtx);
-    g_pollSourceId = g_timeout_add(500, pollMenuState, &g_trayCtx);
+    g_trayRefreshPending.store(false, std::memory_order_release);
+    g_trayActive.store(true, std::memory_order_release);
+    syncMenuState(&g_trayCtx);
     return true;
 }
 
 void removeTrayIcon() {
+    g_trayActive.store(false, std::memory_order_release);
+    g_trayRefreshPending.store(false, std::memory_order_release);
     if (g_pollSourceId != 0) {
         g_source_remove(g_pollSourceId);
         g_pollSourceId = 0;
@@ -625,6 +662,7 @@ void removeTrayIcon() {
 
 bool addTrayIcon(UpdateService&, SessionService&) { return false; }
 void removeTrayIcon() {}
+void requestTrayRefresh() {}
 void notifyPairRequestLinux(const std::string&) {}
 
 #endif // SATELLITE_HAS_TRAY
