@@ -200,9 +200,13 @@ struct Harness {
     bool start() { return writer->start(std::make_unique<FakeSink>(sink)); }
 
     bool awaitPass() {
-        const size_t before = countOf(sink->calls(), Call::Rotate);
-        return sink->waitFor(
-            [before](const Calls& calls) { return countOf(calls, Call::Rotate) > before; });
+        const size_t target = passesSeen_ + 1;
+        if (!sink->waitFor(
+                [target](const Calls& calls) { return countOf(calls, Call::Rotate) >= target; })) {
+            return false;
+        }
+        passesSeen_ = countOf(sink->calls(), Call::Rotate);
+        return true;
     }
 
     bool awaitWritten(const std::string& needle, milliseconds timeout = PATIENCE) {
@@ -226,6 +230,9 @@ struct Harness {
 
     std::shared_ptr<SinkRecord> sink;
     std::unique_ptr<LogWriter> writer;
+
+  private:
+    size_t passesSeen_ = 0;
 };
 
 std::string localStamp(int64_t seconds) {
