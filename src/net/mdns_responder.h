@@ -20,3 +20,4 @@
 void mdnsResponderThread();
 
 void requestMdnsRejoin();
+void wakeMdnsResponder();

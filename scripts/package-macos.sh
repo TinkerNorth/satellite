@@ -39,6 +39,15 @@ build() {
     cmake --build --preset package --target satellite -j "$(sysctl -n hw.ncpu)"
     test -x satellite.app/Contents/MacOS/satellite || fail "no satellite.app/Contents/MacOS/satellite"
     test -f satellite.app/Contents/Resources/web/index.html || fail "satellite.app carries no web/index.html"
+    # Extract detached DWARF symbols outside the .app bundle before stripping
+    # local/debug symbols from the shipped Mach-O binary, then restore an
+    # ad-hoc signature so unsigned arm64 CI checks can execute it (release.yml
+    # replaces this with Developer ID signing + notarization before stage).
+    echo "=== Extract dSYM and strip binary ==="
+    rm -rf build-package/satellite.dSYM
+    dsymutil satellite.app/Contents/MacOS/satellite -o build-package/satellite.dSYM
+    strip -x satellite.app/Contents/MacOS/satellite
+    codesign --force --sign - satellite.app/Contents/MacOS/satellite
 }
 
 stage() {

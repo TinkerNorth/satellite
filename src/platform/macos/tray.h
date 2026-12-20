@@ -11,4 +11,5 @@ class UpdateService;
 // `updates` and `sessions` back the menu items and must outlive the run loop.
 void addTrayIcon(UpdateService& updates, SessionService& sessions);
 void removeTrayIcon();
+void requestTrayRefresh();
 void notifyPairRequestMac(const std::string& deviceId);

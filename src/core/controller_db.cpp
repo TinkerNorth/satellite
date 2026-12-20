@@ -70,9 +70,12 @@ bool isSha256Hex(const std::string& s) {
 bool readIdList(const Json& identity, const char* key, std::vector<std::string>& out) {
     const auto it = identity.find(key);
     if (it == identity.end() || !it->is_array()) return false;
+    out.reserve(it->size());
     for (const Json& v : *it) {
-        if (!v.is_string() || !isVidPid(v.get<std::string>())) return false;
-        out.push_back(v.get<std::string>());
+        if (!v.is_string()) return false;
+        const auto& s = v.get_ref<const std::string&>();
+        if (!isVidPid(s)) return false;
+        out.push_back(s);
     }
     return true;
 }
@@ -115,13 +118,18 @@ bool knowsFamily(const std::string& family) {
 // requires.families and requires.ops against what this build has: every
 // family of §4.1, and no op, since schema 1 defines none.
 bool requiresWhatThisBuildLacks(const Json& needs) {
-    const Json families = needs.contains("families") ? needs["families"] : Json::array();
-    for (const Json& f : families) {
-        if (!f.is_string() || !knowsFamily(f.get<std::string>())) return true;
+    const auto famIt = needs.find("families");
+    if (famIt != needs.end()) {
+        if (!famIt->is_array()) return true;
+        for (const Json& f : *famIt) {
+            if (!f.is_string() || !knowsFamily(f.get_ref<const std::string&>())) return true;
+        }
     }
-    const Json ops = needs.contains("ops") ? needs["ops"] : Json::array();
-    const bool namesAnOp = !ops.is_array() || !ops.empty();
-    return !families.is_array() || namesAnOp;
+    const auto opsIt = needs.find("ops");
+    if (opsIt != needs.end()) {
+        if (!opsIt->is_array() || !opsIt->empty()) return true;
+    }
+    return false;
 }
 
 bool readRecord(const Json& r, ControllerRecord& out) {
@@ -211,18 +219,73 @@ SnapshotBuild parseListedStrings(const ControllerDbFiles& files, const Controlle
 // The published manifest as the mirror offers it: byte for byte when this
 // build holds every file it lists, else with the entries it does not hold (a
 // locale it does not ship) taken out and every other key kept.
-std::string mirrorManifestText(const std::string& published, const ControllerDbManifest& held) {
-    Json j;
-    if (!jsonParse(published, j) || !j.is_object()) return published;
+std::string mirrorManifestFromParsed(Json j, const std::string& published,
+                                     const ControllerDbManifest& held) {
     const auto files = j.find("files");
     if (files == j.end() || !files->is_object()) return published;
     Json kept = Json::object();
     for (auto it = files->begin(); it != files->end(); ++it) {
-        if (held.files.count(it.key()) != 0) kept[it.key()] = it.value();
+        if (held.files.count(it.key()) != 0) kept[it.key()] = std::move(it.value());
     }
     if (kept.size() == files->size()) return published;
     j["files"] = std::move(kept);
     return j.dump(2) + "\n";
+}
+
+DbParse parseManifestJson(const Json& j, ControllerDbManifest& out, bool& allFilesHeld) {
+    out = ControllerDbManifest{};
+    allFilesHeld = true;
+    if (!j.is_object()) return DbParse::Malformed;
+    const DbParse header = readSchemaAndVersion(j, out.dbVersion);
+    if (header != DbParse::Ok) return header;
+    out.publishedAt = jsonStr(j, "publishedAt");
+    const auto filesIt = j.find("files");
+    if (filesIt != j.end() && filesIt->is_object()) {
+        for (auto it = filesIt->begin(); it != filesIt->end(); ++it) {
+            if (!isControllerDbFilePath(it.key())) {
+                allFilesHeld = false;
+                continue;
+            }
+            ManifestFile file;
+            if (!readManifestFile(it.value(), file)) return DbParse::Malformed;
+            out.files[it.key()] = std::move(file);
+        }
+    }
+    const bool complete =
+        out.files.count(CONTROLLER_DB_RECORDS) != 0 && out.files.count("strings/en.json") != 0;
+    return complete ? DbParse::Ok : DbParse::Malformed;
+}
+
+SnapshotBuild buildSnapshotImpl(ControllerDbFiles&& files, DbSource source, const Sha256Fn& sha256,
+                                ControllerDbSnapshot& out) {
+    out = ControllerDbSnapshot{};
+    out.source = source;
+    Json manifestJson;
+    if (!jsonParse(files.manifest, manifestJson)) return SnapshotBuild::BadManifest;
+    bool allFilesHeld = true;
+    if (parseManifestJson(manifestJson, out.manifest, allFilesHeld) != DbParse::Ok) {
+        return SnapshotBuild::BadManifest;
+    }
+    const SnapshotBuild listed = checkListedFiles(files, out.manifest, sha256);
+    if (listed != SnapshotBuild::Ok) return listed;
+    const std::string& records = files.files.at(CONTROLLER_DB_RECORDS);
+    if (parseControllerDb(records, out.db) != DbParse::Ok) return SnapshotBuild::BadRecords;
+    if (out.db.dbVersion != out.manifest.dbVersion) return SnapshotBuild::VersionMismatch;
+    const SnapshotBuild strings = parseListedStrings(files, out.manifest, out.strings);
+    if (strings != SnapshotBuild::Ok) return strings;
+    out.manifestSha256 = sha256(files.manifest);
+    out.files = std::move(files);
+    if (allFilesHeld) {
+        out.mirrorManifest = out.files.manifest;
+        out.mirrorManifestSha256 = out.manifestSha256;
+    } else {
+        out.mirrorManifest =
+            mirrorManifestFromParsed(std::move(manifestJson), out.files.manifest, out.manifest);
+        out.mirrorManifestSha256 = out.mirrorManifest == out.files.manifest
+                                       ? out.manifestSha256
+                                       : sha256(out.mirrorManifest);
+    }
+    return SnapshotBuild::Ok;
 }
 
 } // namespace
@@ -273,6 +336,8 @@ DbParse parseControllerDb(const std::string& text, ControllerDb& out) {
     if (header != DbParse::Ok) return header;
     const auto records = j.find("records");
     if (records == j.end() || !records->is_array()) return DbParse::Malformed;
+    out.records.reserve(records->size());
+    out.index.reserve(records->size());
     for (const Json& r : *records) {
         ControllerRecord record;
         if (readRecord(r, record)) {
@@ -289,8 +354,9 @@ DbParse parseControllerDbStrings(const std::string& text, ControllerDbStringTabl
     out.clear();
     Json j;
     if (!jsonParse(text, j) || !j.is_object()) return DbParse::Malformed;
+    out.reserve(j.size());
     for (auto it = j.begin(); it != j.end(); ++it) {
-        if (it.value().is_string()) out[it.key()] = it.value().get<std::string>();
+        if (it.value().is_string()) out[it.key()] = it.value().get_ref<const std::string&>();
     }
     return DbParse::Ok;
 }
@@ -319,20 +385,9 @@ bool isControllerDbFilePath(const std::string& path) {
 DbParse parseControllerDbManifest(const std::string& text, ControllerDbManifest& out) {
     out = ControllerDbManifest{};
     Json j;
-    if (!jsonParse(text, j) || !j.is_object()) return DbParse::Malformed;
-    const DbParse header = readSchemaAndVersion(j, out.dbVersion);
-    if (header != DbParse::Ok) return header;
-    out.publishedAt = jsonStr(j, "publishedAt");
-    const Json files = jsonObject(j, "files");
-    for (auto it = files.begin(); it != files.end(); ++it) {
-        if (!isControllerDbFilePath(it.key())) continue;
-        ManifestFile file;
-        if (!readManifestFile(it.value(), file)) return DbParse::Malformed;
-        out.files[it.key()] = file;
-    }
-    const bool complete =
-        out.files.count(CONTROLLER_DB_RECORDS) != 0 && out.files.count("strings/en.json") != 0;
-    return complete ? DbParse::Ok : DbParse::Malformed;
+    if (!jsonParse(text, j)) return DbParse::Malformed;
+    bool allFilesHeld = true;
+    return parseManifestJson(j, out, allFilesHeld);
 }
 
 const char* dbSourceName(DbSource source) {
@@ -362,23 +417,13 @@ const char* snapshotBuildName(SnapshotBuild result) {
 
 SnapshotBuild buildControllerDbSnapshot(const ControllerDbFiles& files, DbSource source,
                                         const Sha256Fn& sha256, ControllerDbSnapshot& out) {
-    out = ControllerDbSnapshot{};
-    out.source = source;
-    if (parseControllerDbManifest(files.manifest, out.manifest) != DbParse::Ok) {
-        return SnapshotBuild::BadManifest;
-    }
-    const SnapshotBuild listed = checkListedFiles(files, out.manifest, sha256);
-    if (listed != SnapshotBuild::Ok) return listed;
-    const std::string& records = files.files.at(CONTROLLER_DB_RECORDS);
-    if (parseControllerDb(records, out.db) != DbParse::Ok) return SnapshotBuild::BadRecords;
-    if (out.db.dbVersion != out.manifest.dbVersion) return SnapshotBuild::VersionMismatch;
-    const SnapshotBuild strings = parseListedStrings(files, out.manifest, out.strings);
-    if (strings != SnapshotBuild::Ok) return strings;
-    out.manifestSha256 = sha256(files.manifest);
-    out.files = files;
-    out.mirrorManifest = mirrorManifestText(files.manifest, out.manifest);
-    out.mirrorManifestSha256 = sha256(out.mirrorManifest);
-    return SnapshotBuild::Ok;
+    ControllerDbFiles copy = files;
+    return buildSnapshotImpl(std::move(copy), source, sha256, out);
+}
+
+SnapshotBuild buildControllerDbSnapshot(ControllerDbFiles&& files, DbSource source,
+                                        const Sha256Fn& sha256, ControllerDbSnapshot& out) {
+    return buildSnapshotImpl(std::move(files), source, sha256, out);
 }
 
 std::string controllerDbETag(const std::string& sha256) { return "\"" + sha256 + "\""; }

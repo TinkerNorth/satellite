@@ -31,6 +31,7 @@
 #include "adapters/audio/opus_codec.h"
 #include "app/audio_settings.h"
 
+#include "core/gamepad_backend.h"
 #include "core/gamepad_mux.h"
 #include "core/session_service.h"
 #include "core/update_service.h"
@@ -42,6 +43,7 @@
 #include <atomic>
 #include <chrono>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -66,27 +68,70 @@ void showFatalError(const wchar_t* title, const wchar_t* heading, const wchar_t*
     TaskDialogIndirect(&cfg, nullptr, nullptr, nullptr);
 }
 
+HANDLE g_addrWatcherStopEvent = nullptr;
+
+// Acquires 1 ms Windows timer resolution only while at least one virtual pad is
+// plugged, releasing it back to tickless idle as soon as activePads drops to 0.
+class HighResTimerGuard {
+  public:
+    HighResTimerGuard() = default;
+    ~HighResTimerGuard() { setActive(false); }
+    HighResTimerGuard(const HighResTimerGuard&) = delete;
+    HighResTimerGuard& operator=(const HighResTimerGuard&) = delete;
+
+    void updateActivePads(int activePads) { setActive(activePads > 0); }
+
+  private:
+    void setActive(bool want) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (want == active_) return;
+        if (want) {
+            if (timeBeginPeriod(1) != TIMERR_NOERROR) return;
+        } else {
+            timeEndPeriod(1);
+        }
+        active_ = want;
+    }
+
+    std::mutex mtx_;
+    bool active_ = false;
+};
+
 void addrChangeWatcherThread() {
     ScopedThreadRole role(ThreadRole::Background);
     while (g_appRunning.load(std::memory_order_relaxed)) {
         OVERLAPPED ov{};
         ov.hEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (ov.hEvent == nullptr) {
-            std::this_thread::sleep_for(std::chrono::seconds(2));
+            if (g_addrWatcherStopEvent != nullptr) {
+                WaitForSingleObject(g_addrWatcherStopEvent, 2000);
+            } else {
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+            }
             continue;
         }
         HANDLE h = nullptr;
         DWORD ret = NotifyAddrChange(&h, &ov);
         if (ret != NO_ERROR && ret != ERROR_IO_PENDING) {
             CloseHandle(ov.hEvent);
-            std::this_thread::sleep_for(std::chrono::seconds(2));
+            if (g_addrWatcherStopEvent != nullptr) {
+                WaitForSingleObject(g_addrWatcherStopEvent, 2000);
+            } else {
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+            }
             continue;
         }
         bool signaled = false;
-        while (g_appRunning.load(std::memory_order_relaxed)) {
-            if (WaitForSingleObject(ov.hEvent, 500) == WAIT_OBJECT_0) {
-                signaled = true;
-                break;
+        if (g_addrWatcherStopEvent != nullptr) {
+            const HANDLE handles[2] = {ov.hEvent, g_addrWatcherStopEvent};
+            const DWORD wait = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+            signaled = (wait == WAIT_OBJECT_0);
+        } else {
+            while (g_appRunning.load(std::memory_order_relaxed)) {
+                if (WaitForSingleObject(ov.hEvent, 500) == WAIT_OBJECT_0) {
+                    signaled = true;
+                    break;
+                }
             }
         }
         if (!signaled) CancelIPChangeNotify(&ov);
@@ -207,11 +252,7 @@ void onUpdateStatus(UpdateToastGate& gate, const UpdateStatusSnapshot& snap) {
         std::lock_guard<std::mutex> lk(gate.mtx);
         due = satellite::tray::updateToastDue(gate.state, snap);
     }
-    if (due) {
-        shell_integration::showToast(std::string("Satellite update ready"),
-                                     std::string("Version ") + snap.info.version +
-                                         " is available. Click to install.");
-    }
+    if (due) { notifyUpdateAvailableWindows(snap.info.version); }
     updateTrayTooltip();
 }
 
@@ -276,6 +317,9 @@ void runMessageLoop() {
 // callback can't fire into a torn-down server.
 void stopServers(HttpServers& servers, UpdateService& updateService) {
     wakeReceiver();
+    wakeDiscovery();
+    wakeMdnsResponder();
+    if (g_addrWatcherStopEvent != nullptr) SetEvent(g_addrWatcherStopEvent);
     stopHttpServers(servers);
     updateService.stop();
 }
@@ -306,7 +350,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
 
     const HRESULT hrCoInit = initShellIntegration();
     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS); // low-latency input forwarding
-    timeBeginPeriod(1); // default 15.6ms timer resolution would distort scheduling
     if (!startWinsock()) return 1;
     if (!startCrypto()) return 1;
 
@@ -365,10 +408,35 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
     // deriver above: the core owns the stream shapes, not the library that
     // codes them. Stateless and scoped to main, so it outlives the service.
     satellite::audio::OpusCodecFactory audioCodecs;
+    HighResTimerGuard highResTimer;
     SessionService svc(gamepadMux, clientAdapter, logAdapter, deriveSessionKey, &audioCodecs,
                        processbarrier::flushWriteBuffers);
     svc.setAudioPolicy(audioPolicyFromConfig);
     svc.setMousePolicy(mouseControlAllowedFromConfig);
+    svc.setSessionWakeCallback(wakeMaintenance);
+    svc.setBackendFailureCallback(invalidateBackendStatusCache);
+    svc.setActivePadsCallback([&highResTimer](int activePads) {
+        highResTimer.updateActivePads(activePads);
+        updateTrayTooltip();
+    });
+    setListeningStateCallback(updateTrayTooltip);
+    auto lastNetworkIface =
+        std::make_shared<std::string>(g_configStore->current()->networkInterface);
+    auto ifaceMtx = std::make_shared<std::mutex>();
+    g_configStore->setChangeCallback([lastNetworkIface, ifaceMtx] {
+        wakeDiscovery();
+        const std::string nextIface = g_configStore->current()->networkInterface;
+        bool ifaceChanged = false;
+        {
+            std::lock_guard<std::mutex> lk(*ifaceMtx);
+            if (*lastNetworkIface != nextIface) {
+                *lastNetworkIface = nextIface;
+                ifaceChanged = true;
+            }
+        }
+        if (ifaceChanged) requestMdnsRejoin();
+        updateTrayTooltip();
+    });
 
     // OTA updater. Owner/repo are baked in (forking means changing this line).
     WindowsUpdaterAdapter updaterAdapter("TinkerNorth", "satellite");
@@ -387,6 +455,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
     // Reverse-pairing: when a dish submits a request, raise a native toast +
     // Accept/Reject dialog so the operator never has to open the web UI.
     setPairRequestListener(notifyPairRequestWindows);
+    setPairChangeListener(updateTrayTooltip);
     // satellite-pair: scheme lets the toast's Accept/Reject route back here.
     registerPairProtocol();
     // Jump list must come after AUMID + COM init; CommitList is idempotent.
@@ -409,6 +478,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
     const RouteServices services{svc, pins, &updateService, &controllerDb};
     HttpServers servers;
     openClientServer(servers);
+    g_addrWatcherStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     Workers workers = startWorkers(svc, clientAdapter, servers, services);
 
     runMessageLoop();
@@ -418,6 +488,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
     if (powerNotify != nullptr) UnregisterSuspendResumeNotification(powerNotify);
     stopServers(servers, updateService);
     joinWorkers(workers);
+    if (g_addrWatcherStopEvent != nullptr) {
+        CloseHandle(g_addrWatcherStopEvent);
+        g_addrWatcherStopEvent = nullptr;
+    }
     controllerDb.stop();
     svc.closeAllSessions();
     lifecycle::stopFileLogger();
@@ -428,7 +502,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
 
     removeTrayIcon();
     g_configStore->stop();
-    timeEndPeriod(1);
     WSACleanup();
     if (SUCCEEDED(hrCoInit)) CoUninitialize();
     return 0;

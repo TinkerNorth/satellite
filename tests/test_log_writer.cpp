@@ -577,6 +577,33 @@ void testRingNumbering() {
     h.writer->stop();
 }
 
+void testIdleDoesNotSpin() {
+    TEST("log writer: idle queue performs zero periodic wakeups after the initial pass");
+    Harness h(LogWriterTiming{milliseconds(30), milliseconds(50)});
+    EXPECT(h.start());
+    EXPECT(h.awaitPass());
+    const size_t initialRotates = countOf(h.sink->calls(), Call::Rotate);
+    EXPECT_EQ(initialRotates, size_t{1});
+
+    std::this_thread::sleep_for(milliseconds(300));
+    EXPECT_EQ(countOf(h.sink->calls(), Call::Rotate), initialRotates);
+
+    TEST("log writer: logging from deep idle wakes, writes, flushes, and returns to deep idle");
+    h.writer->log(LogLevel::INFO, "test", "after deep idle");
+    EXPECT(h.awaitWritten("after deep idle", PROMPTLY));
+    EXPECT(h.awaitFlushes(1, PROMPTLY));
+
+    // Allow the flush pass to settle, then verify zero further idle wakeups.
+    std::this_thread::sleep_for(milliseconds(80));
+    const size_t afterFlushRotates = countOf(h.sink->calls(), Call::Rotate);
+    std::this_thread::sleep_for(milliseconds(300));
+    EXPECT_EQ(countOf(h.sink->calls(), Call::Rotate), afterFlushRotates);
+
+    const Clock::time_point stopAt = Clock::now();
+    h.writer->stop();
+    EXPECT(Clock::now() - stopAt < milliseconds(1000));
+}
+
 } // namespace
 
 int main() {
@@ -595,5 +622,6 @@ int main() {
         testStopDrains();
         testRingOnlyRecords();
         testRingNumbering();
+        testIdleDoesNotSpin();
     });
 }

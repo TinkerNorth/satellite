@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 using System.IO.MemoryMappedFiles;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using HIDMaestro;
 
@@ -21,7 +22,7 @@ namespace Satellite.HmHelper;
 // src/platform/windows/hidmaestro_audio_wire.h, which is the source of
 // truth. Satellite maps exactly AudioSectionSize bytes, so a drift here
 // fails the map instead of misreading PCM.
-internal sealed class AudioBridge : IDisposable
+internal sealed unsafe class AudioBridge : IDisposable
 {
     private const int RingSlots = 32;
     private const int RingHeaderSize = 8;
@@ -49,6 +50,12 @@ internal sealed class AudioBridge : IDisposable
     // second, and at most 5 ms of added latency inside a 20 ms window.
     private const int SpeakerFlushFrames = 240;
 
+    // 6 × 5 ms = 30 ms digital-silence hangover after the last non-zero block
+    // before gating off to 0 Hz: drains any partial 20 ms Opus window in
+    // satellite's lane buffer and delivers a full trailing zero window so
+    // haptic-to-rumble fallback stops the motor immediately.
+    private const int SilenceHangoverBlocks = 6;
+
     // 500 ms safety net behind the doorbell, matching the adapter's ring
     // workers: a missed signal costs latency, never a stuck stream.
     private const int DoorbellTimeoutMs = 500;
@@ -64,6 +71,9 @@ internal sealed class AudioBridge : IDisposable
     private MemoryMappedViewAccessor? _speakerView;
     private MemoryMappedViewAccessor? _hapticView;
     private MemoryMappedViewAccessor? _micView;
+    private byte* _speakerPtr;
+    private byte* _hapticPtr;
+    private byte* _micPtr;
     private EventWaitHandle? _speakerDoorbell;
     private EventWaitHandle? _hapticDoorbell;
     private EventWaitHandle? _micDoorbell;
@@ -72,11 +82,13 @@ internal sealed class AudioBridge : IDisposable
 
     private readonly short[] _speakerPending = new short[SpeakerFlushFrames * WireSpeakerChannels];
     private int _speakerPendingFrames;
+    private int _speakerSilenceHangover;
     private ushort _speakerSeq;
     // Same cadence as the speaker: both lanes come off one OUT frame, so
     // they fill and flush in lockstep under the one lock.
     private readonly short[] _hapticPending = new short[SpeakerFlushFrames * WireHapticChannels];
     private int _hapticPendingFrames;
+    private int _hapticSilenceHangover;
     private ushort _hapticSeq;
 
     private readonly short[] _micSlot = new short[SlotSampleCapacity];
@@ -115,12 +127,51 @@ internal sealed class AudioBridge : IDisposable
         }
     }
 
+    private static byte* AcquireBase(MemoryMappedViewAccessor view)
+    {
+        byte* ptr = null;
+        view.SafeMemoryMappedViewHandle.AcquirePointer(ref ptr);
+        return ptr + view.PointerOffset;
+    }
+
+    private static void ReleaseView(ref MemoryMappedViewAccessor? view, ref byte* ptr)
+    {
+        if (view != null)
+        {
+            if (ptr != null)
+            {
+                view.SafeMemoryMappedViewHandle.ReleasePointer();
+                ptr = null;
+            }
+            view.Dispose();
+            view = null;
+        }
+    }
+
+    private static bool IsAllZero(short[] buf, int sampleCount)
+    {
+        ReadOnlySpan<short> shorts = buf.AsSpan(0, sampleCount);
+        ReadOnlySpan<ulong> words = MemoryMarshal.Cast<short, ulong>(shorts);
+        for (int i = 0; i < words.Length; i++)
+        {
+            if (words[i] != 0UL) return false;
+        }
+        int tailStart = words.Length * 4;
+        for (int i = tailStart; i < sampleCount; i++)
+        {
+            if (shorts[i] != 0) return false;
+        }
+        return true;
+    }
+
     private void Start(Func<nint, ulong> duplicate)
     {
         _speakerMap = MemoryMappedFile.CreateNew(null, AudioSectionSize);
         _micMap = MemoryMappedFile.CreateNew(null, AudioSectionSize);
         _speakerView = _speakerMap.CreateViewAccessor();
         _micView = _micMap.CreateViewAccessor();
+        _speakerPtr = AcquireBase(_speakerView);
+        _micPtr = AcquireBase(_micView);
         _speakerDoorbell = new EventWaitHandle(false, EventResetMode.AutoReset);
         _micDoorbell = new EventWaitHandle(false, EventResetMode.AutoReset);
         _cancel = new EventWaitHandle(false, EventResetMode.ManualReset);
@@ -143,6 +194,7 @@ internal sealed class AudioBridge : IDisposable
             {
                 _hapticMap = MemoryMappedFile.CreateNew(null, AudioSectionSize);
                 _hapticView = _hapticMap.CreateViewAccessor();
+                _hapticPtr = AcquireBase(_hapticView);
                 _hapticDoorbell = new EventWaitHandle(false, EventResetMode.AutoReset);
                 _hapticHandle = duplicate(_hapticMap.SafeMemoryMappedFileHandle.DangerousGetHandle());
                 _hapticEventHandle = duplicate(_hapticDoorbell.SafeWaitHandle.DangerousGetHandle());
@@ -187,8 +239,7 @@ internal sealed class AudioBridge : IDisposable
     // handler is subscribed.
     private void DropHapticRing()
     {
-        _hapticView?.Dispose();
-        _hapticView = null;
+        ReleaseView(ref _hapticView, ref _hapticPtr);
         _hapticMap?.Dispose();
         _hapticMap = null;
         _hapticDoorbell?.Dispose();
@@ -214,7 +265,7 @@ internal sealed class AudioBridge : IDisposable
         lock (_speakerLock)
         {
             if (_disposed) return;
-            bool haptics = _hapticView != null && channels >= HapticSourceChannels;
+            bool haptics = _hapticPtr != null && channels >= HapticSourceChannels;
             for (int f = 0; f < frames; f++)
             {
                 int b = f * stride;
@@ -240,21 +291,42 @@ internal sealed class AudioBridge : IDisposable
 
     private void FlushSpeakerLocked()
     {
-        if (_speakerPendingFrames <= 0 || _speakerView == null) return;
-        WriteSlot(_speakerView, _serial, _speakerSeq, _speakerPending,
-                  _speakerPendingFrames * WireSpeakerChannels);
-        _speakerSeq++;
+        if (_speakerPendingFrames <= 0 || _speakerPtr == null) return;
+        int sampleCount = _speakerPendingFrames * WireSpeakerChannels;
         _speakerPendingFrames = 0;
+        // Skip shared-memory writes and cross-process doorbells during sustained
+        // digital silence once the 30 ms hangover has drained satellite's 20 ms
+        // pending frame window.
+        if (IsAllZero(_speakerPending, sampleCount))
+        {
+            if (_speakerSilenceHangover <= 0) return;
+            _speakerSilenceHangover--;
+        }
+        else
+        {
+            _speakerSilenceHangover = SilenceHangoverBlocks;
+        }
+        WriteSlot(_speakerPtr, _serial, _speakerSeq, _speakerPending, sampleCount);
+        _speakerSeq++;
         _speakerDoorbell?.Set();
     }
 
     private void FlushHapticLocked()
     {
-        if (_hapticPendingFrames <= 0 || _hapticView == null) return;
-        WriteSlot(_hapticView, _serial, _hapticSeq, _hapticPending,
-                  _hapticPendingFrames * WireHapticChannels);
-        _hapticSeq++;
+        if (_hapticPendingFrames <= 0 || _hapticPtr == null) return;
+        int sampleCount = _hapticPendingFrames * WireHapticChannels;
         _hapticPendingFrames = 0;
+        if (IsAllZero(_hapticPending, sampleCount))
+        {
+            if (_hapticSilenceHangover <= 0) return;
+            _hapticSilenceHangover--;
+        }
+        else
+        {
+            _hapticSilenceHangover = SilenceHangoverBlocks;
+        }
+        WriteSlot(_hapticPtr, _serial, _hapticSeq, _hapticPending, sampleCount);
+        _hapticSeq++;
         _hapticDoorbell?.Set();
     }
 
@@ -267,9 +339,9 @@ internal sealed class AudioBridge : IDisposable
             if (rc == 0) return; // cancelled
             if (_disposed) return;
 
-            MemoryMappedViewAccessor? view = _micView;
-            if (view == null) return;
-            while (ReadSlot(view, ref _micLastSeq, _micSlot, out uint slotSerial,
+            byte* micPtr = _micPtr;
+            if (micPtr == null) return;
+            while (ReadSlot(micPtr, ref _micLastSeq, _micSlot, out uint slotSerial,
                             out int samples))
             {
                 if (slotSerial != _serial || samples <= 0) continue;
@@ -310,53 +382,68 @@ internal sealed class AudioBridge : IDisposable
     // plain increment. Zeroing the slot's SeqNo first marks it in progress:
     // no published batch carries sequence 0, so a reader mid-write sees a
     // value matching no expectation and retries.
-    private static void WriteSlot(MemoryMappedViewAccessor view, uint serial, ushort seq,
+    private static void WriteSlot(byte* basePtr, uint serial, ushort seq,
                                   short[] pcm, int sampleCount)
     {
         if (sampleCount > SlotSampleCapacity) return;
-        uint next = view.ReadUInt32(0) + 1;
-        view.Write(0, next);
+        uint next = *(uint*)basePtr + 1;
+        *(uint*)basePtr = next;
 
-        long slot = RingHeaderSize + (long)((next - 1) % RingSlots) * SlotSize;
-        view.Write(slot + SlotSeqNoOffset, (uint)0);
+        byte* slot = basePtr + RingHeaderSize + (long)((next - 1) % RingSlots) * SlotSize;
+        *(uint*)(slot + SlotSeqNoOffset) = 0;
         Thread.MemoryBarrier();
 
-        view.Write(slot + SlotSerialOffset, serial);
-        view.Write(slot + SlotSeqOffset, seq);
-        view.Write(slot + SlotSamplesOffset, (ushort)sampleCount);
-        if (sampleCount > 0) view.WriteArray(slot + SlotDataOffset, pcm, 0, sampleCount);
+        *(uint*)(slot + SlotSerialOffset) = serial;
+        *(ushort*)(slot + SlotSeqOffset) = seq;
+        *(ushort*)(slot + SlotSamplesOffset) = (ushort)sampleCount;
+        if (sampleCount > 0)
+        {
+            fixed (short* src = pcm)
+            {
+                long bytes = (long)sampleCount * sizeof(short);
+                Buffer.MemoryCopy(src, slot + SlotDataOffset, SlotDataCapacity, bytes);
+            }
+        }
 
         Thread.MemoryBarrier();
-        view.Write(slot + SlotSeqNoOffset, next);
+        *(uint*)(slot + SlotSeqNoOffset) = next;
     }
 
     // Ring consumer, the mirror of readNextAudioSlot: lap-skip to the
     // oldest still-readable slot, then a seqlock retry around the copy.
-    private static bool ReadSlot(MemoryMappedViewAccessor view, ref uint lastSeq, short[] dst,
+    private static bool ReadSlot(byte* basePtr, ref uint lastSeq, short[] dst,
                                  out uint serial, out int sampleCount)
     {
         serial = 0;
         sampleCount = 0;
-        uint head = view.ReadUInt32(0);
+        uint head = *(uint*)basePtr;
         if (head == lastSeq) return false;
 
         uint nextSeq = lastSeq + 1;
         if (head > nextSeq + RingSlots - 1) nextSeq = head - RingSlots + 1;
-        long slot = RingHeaderSize + (long)((nextSeq - 1) % RingSlots) * SlotSize;
+        byte* slot = basePtr + RingHeaderSize + (long)((nextSeq - 1) % RingSlots) * SlotSize;
 
         for (int retries = 0; retries < 4; retries++)
         {
-            uint before = view.ReadUInt32(slot + SlotSeqNoOffset);
+            uint before = *(uint*)(slot + SlotSeqNoOffset);
             if (before != nextSeq) return false;
             Thread.MemoryBarrier();
 
-            uint slotSerial = view.ReadUInt32(slot + SlotSerialOffset);
-            int samples = view.ReadUInt16(slot + SlotSamplesOffset);
+            uint slotSerial = *(uint*)(slot + SlotSerialOffset);
+            int samples = *(ushort*)(slot + SlotSamplesOffset);
             if (samples > SlotSampleCapacity) samples = SlotSampleCapacity;
-            if (samples > 0) view.ReadArray(slot + SlotDataOffset, dst, 0, samples);
+            if (samples > 0)
+            {
+                fixed (short* dstPtr = dst)
+                {
+                    long bytes = (long)samples * sizeof(short);
+                    Buffer.MemoryCopy(slot + SlotDataOffset, dstPtr,
+                                      (long)dst.Length * sizeof(short), bytes);
+                }
+            }
 
             Thread.MemoryBarrier();
-            if (view.ReadUInt32(slot + SlotSeqNoOffset) == before)
+            if (*(uint*)(slot + SlotSeqNoOffset) == before)
             {
                 lastSeq = nextSeq;
                 serial = slotSerial;
@@ -380,14 +467,12 @@ internal sealed class AudioBridge : IDisposable
         // view must not be unmapped underneath a memcpy.
         lock (_speakerLock)
         {
-            _speakerView?.Dispose();
-            _speakerView = null;
+            ReleaseView(ref _speakerView, ref _speakerPtr);
             _speakerMap?.Dispose();
             _speakerMap = null;
             _speakerDoorbell?.Dispose();
             _speakerDoorbell = null;
-            _hapticView?.Dispose();
-            _hapticView = null;
+            ReleaseView(ref _hapticView, ref _hapticPtr);
             _hapticMap?.Dispose();
             _hapticMap = null;
             _hapticDoorbell?.Dispose();
@@ -409,8 +494,7 @@ internal sealed class AudioBridge : IDisposable
         // with satellite anyway.
         if (joined)
         {
-            _micView?.Dispose();
-            _micView = null;
+            ReleaseView(ref _micView, ref _micPtr);
             _micMap?.Dispose();
             _micMap = null;
             _micDoorbell?.Dispose();

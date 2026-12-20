@@ -98,14 +98,6 @@ inline bool isValidSerial(uint32_t serial) {
     return serial >= 1 && serial <= MAX_BACKEND_CONTROLLERS;
 }
 
-bool emit(int fd, uint16_t type, uint16_t code, int32_t value) {
-    struct input_event ev{};
-    ev.type = type;
-    ev.code = code;
-    ev.value = value;
-    return ::write(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev);
-}
-
 // Configure one absolute axis via UI_ABS_SETUP (kernel >= 4.5).
 bool setupAbs(int fd, uint16_t code, int32_t min, int32_t max, int32_t flat, int32_t fuzz) {
     struct uinput_abs_setup abs{};
@@ -471,6 +463,8 @@ bool GamepadAdapter::unplugDevice(uint32_t serial) {
     dev.motionFd = -1;
     dev.touchFd = -1;
     dev.effects.clear();
+    dev.pendingBattery.store(0, std::memory_order_relaxed);
+    dev.lastWrittenBattery.store(0, std::memory_order_release);
     // close(fd) destroys a uinput device synchronously even if UI_DEV_DESTROY
     // failed, so removal is confirmed by reaching here.
     return true;
@@ -638,19 +632,19 @@ bool GamepadAdapter::submitMotion(uint32_t serial, const MotionReport& report) {
     if (!isValidSerial(serial)) return false;
     const Device& dev = devices_[serial];
     if (!dev.plugged.load(std::memory_order_acquire) || dev.motionFd < 0) return false;
-    int fd = dev.motionFd;
+    const int fd = dev.motionFd;
 
     // Raw int16 wire values emitted verbatim; the node's absinfo.resolution
-    // carries the units (see openMotionUinputDevice).
-    bool ok = true;
-    ok &= emit(fd, EV_ABS, ABS_RX, report.gyroX);
-    ok &= emit(fd, EV_ABS, ABS_RY, report.gyroY);
-    ok &= emit(fd, EV_ABS, ABS_RZ, report.gyroZ);
-    ok &= emit(fd, EV_ABS, ABS_X, report.accelX);
-    ok &= emit(fd, EV_ABS, ABS_Y, report.accelY);
-    ok &= emit(fd, EV_ABS, ABS_Z, report.accelZ);
-    ok &= emit(fd, EV_SYN, SYN_REPORT, 0);
-    return ok;
+    // carries the units (see openMotionUinputDevice). Batched into one write().
+    EventBatch batch;
+    batch.add(EV_ABS, ABS_RX, report.gyroX);
+    batch.add(EV_ABS, ABS_RY, report.gyroY);
+    batch.add(EV_ABS, ABS_RZ, report.gyroZ);
+    batch.add(EV_ABS, ABS_X, report.accelX);
+    batch.add(EV_ABS, ABS_Y, report.accelY);
+    batch.add(EV_ABS, ABS_Z, report.accelZ);
+    batch.add(EV_SYN, SYN_REPORT, 0);
+    return batch.writeTo(fd);
 }
 
 bool GamepadAdapter::supportsIdentity(GamepadIdentity identity) const {
@@ -682,12 +676,12 @@ bool GamepadAdapter::submitTouchpad(uint32_t serial, const TouchpadReport& repor
     if (!dev.plugged.load(std::memory_order_acquire) || dev.touchFd < 0) return false;
     const int fd = dev.touchFd;
 
-    bool ok = true;
+    EventBatch batch;
     const TouchpadFinger* fingers[2] = {&report.finger0, &report.finger1};
     int activeCount = 0;
     for (int slot = 0; slot < 2; ++slot) {
         const TouchpadFinger& f = *fingers[slot];
-        ok &= emit(fd, EV_ABS, ABS_MT_SLOT, slot);
+        batch.add(EV_ABS, ABS_MT_SLOT, slot);
         if (f.active) {
             ++activeCount;
             // Fresh tracking id on touch-down, reused for the contact's life so
@@ -696,29 +690,29 @@ bool GamepadAdapter::submitTouchpad(uint32_t serial, const TouchpadReport& repor
                 dev.touchSlotId[slot] =
                     bits::asInt32(bits::asUint32(dev.touchTrackingId++) & 0xFFFFU);
             }
-            ok &= emit(fd, EV_ABS, ABS_MT_TRACKING_ID, dev.touchSlotId[slot]);
-            ok &= emit(fd, EV_ABS, ABS_MT_POSITION_X, touchpadWireToRange(f.x, DS4_TOUCHPAD_RES_X));
-            ok &= emit(fd, EV_ABS, ABS_MT_POSITION_Y, touchpadWireToRange(f.y, DS4_TOUCHPAD_RES_Y));
+            batch.add(EV_ABS, ABS_MT_TRACKING_ID, dev.touchSlotId[slot]);
+            batch.add(EV_ABS, ABS_MT_POSITION_X, touchpadWireToRange(f.x, DS4_TOUCHPAD_RES_X));
+            batch.add(EV_ABS, ABS_MT_POSITION_Y, touchpadWireToRange(f.y, DS4_TOUCHPAD_RES_Y));
         } else if (dev.touchSlotId[slot] >= 0) {
             // Finger lifted: release the MT slot (tracking id -1).
             dev.touchSlotId[slot] = -1;
-            ok &= emit(fd, EV_ABS, ABS_MT_TRACKING_ID, -1);
+            batch.add(EV_ABS, ABS_MT_TRACKING_ID, -1);
         }
     }
 
-    ok &= emit(fd, EV_KEY, BTN_TOUCH, activeCount > 0 ? 1 : 0);
-    ok &= emit(fd, EV_KEY, BTN_TOOL_FINGER, activeCount == 1 ? 1 : 0);
-    ok &= emit(fd, EV_KEY, BTN_TOOL_DOUBLETAP, activeCount == 2 ? 1 : 0);
-    ok &= emit(fd, EV_KEY, BTN_LEFT, report.buttonPressed ? 1 : 0);
+    batch.add(EV_KEY, BTN_TOUCH, activeCount > 0 ? 1 : 0);
+    batch.add(EV_KEY, BTN_TOOL_FINGER, activeCount == 1 ? 1 : 0);
+    batch.add(EV_KEY, BTN_TOOL_DOUBLETAP, activeCount == 2 ? 1 : 0);
+    batch.add(EV_KEY, BTN_LEFT, report.buttonPressed ? 1 : 0);
 
     // Mirror finger 0 onto ABS_X/Y so non-MT consumers track the primary contact.
     if (report.finger0.active) {
-        ok &= emit(fd, EV_ABS, ABS_X, touchpadWireToRange(report.finger0.x, DS4_TOUCHPAD_RES_X));
-        ok &= emit(fd, EV_ABS, ABS_Y, touchpadWireToRange(report.finger0.y, DS4_TOUCHPAD_RES_Y));
+        batch.add(EV_ABS, ABS_X, touchpadWireToRange(report.finger0.x, DS4_TOUCHPAD_RES_X));
+        batch.add(EV_ABS, ABS_Y, touchpadWireToRange(report.finger0.y, DS4_TOUCHPAD_RES_Y));
     }
 
-    ok &= emit(fd, EV_SYN, SYN_REPORT, 0);
-    return ok;
+    batch.add(EV_SYN, SYN_REPORT, 0);
+    return batch.writeTo(fd);
 }
 
 bool GamepadAdapter::submitRelativeMouse(int dx, int dy, const MouseButtons& buttons, int wheelV) {
@@ -727,30 +721,30 @@ bool GamepadAdapter::submitRelativeMouse(int dx, int dy, const MouseButtons& but
     if (relMouseFd_ < 0) return false;
     const int fd = relMouseFd_;
 
-    bool ok = true;
-    if (dx != 0) ok &= emit(fd, EV_REL, REL_X, dx);
-    if (dy != 0) ok &= emit(fd, EV_REL, REL_Y, dy);
+    EventBatch batch;
+    if (dx != 0) batch.add(EV_REL, REL_X, dx);
+    if (dy != 0) batch.add(EV_REL, REL_Y, dy);
     if (wheelV != 0) {
         // Wire wheel is 120/notch (hi-res); classic REL_WHEEL wants whole notches.
-        ok &= emit(fd, EV_REL, REL_WHEEL_HI_RES, wheelV);
+        batch.add(EV_REL, REL_WHEEL_HI_RES, wheelV);
         const int notches = wheelV / 120;
-        if (notches != 0) ok &= emit(fd, EV_REL, REL_WHEEL, notches);
+        if (notches != 0) batch.add(EV_REL, REL_WHEEL, notches);
     }
     // Emit each button only on a level change so a held click presses once.
     if (buttons.left != relMouseBtns_.left) {
         relMouseBtns_.left = buttons.left;
-        ok &= emit(fd, EV_KEY, BTN_LEFT, buttons.left ? 1 : 0);
+        batch.add(EV_KEY, BTN_LEFT, buttons.left ? 1 : 0);
     }
     if (buttons.right != relMouseBtns_.right) {
         relMouseBtns_.right = buttons.right;
-        ok &= emit(fd, EV_KEY, BTN_RIGHT, buttons.right ? 1 : 0);
+        batch.add(EV_KEY, BTN_RIGHT, buttons.right ? 1 : 0);
     }
     if (buttons.middle != relMouseBtns_.middle) {
         relMouseBtns_.middle = buttons.middle;
-        ok &= emit(fd, EV_KEY, BTN_MIDDLE, buttons.middle ? 1 : 0);
+        batch.add(EV_KEY, BTN_MIDDLE, buttons.middle ? 1 : 0);
     }
-    ok &= emit(fd, EV_SYN, SYN_REPORT, 0);
-    return ok;
+    batch.add(EV_SYN, SYN_REPORT, 0);
+    return batch.writeTo(fd);
 }
 
 // uinput has no battery or RGB channel (no UI_SET_BATTERY; EV_LED is single-bit),
@@ -797,17 +791,56 @@ bool GamepadAdapter::writeSysfsProxyFile(const std::string& base, uint32_t seria
     return got == want;
 }
 
+constexpr uint32_t BATTERY_PENDING_BIT = 1u << 31U;
+
 bool GamepadAdapter::submitBattery(uint32_t serial, const BatteryReport& report) {
-    // "key=value" lines mirror the wire encoding: level 0..100 or 255 unknown;
-    // status 0..4 per BATTERY_STATUS_*.
-    const std::string level = std::to_string(static_cast<unsigned>(report.level));
-    const std::string status = std::to_string(static_cast<unsigned>(report.status));
-    const bool ok = writeSysfsProxyFile(proxyDir_, serial, "battery",
-                                        "level=" + level + "\nstatus=" + status + "\n");
-    logMsg(ok ? LogLevel::INFO : LogLevel::WARN, "uinput",
-           "controller " + std::to_string(serial) + " battery level=" + level +
-               " status=" + status + (ok ? " (proxy ok)" : " (proxy write failed)"));
-    return ok;
+    if (!isValidSerial(serial)) return false;
+    const uint32_t packed =
+        BATTERY_PENDING_BIT | (static_cast<uint32_t>(report.status) << 8U) | report.level;
+    devices_[serial].pendingBattery.store(packed, std::memory_order_release);
+    hasPendingBattery_.store(true, std::memory_order_release);
+    return true;
+}
+
+void GamepadAdapter::refreshIdleInput() { static_cast<void>(flushPendingBattery()); }
+
+bool GamepadAdapter::flushPendingBattery() {
+    if (!hasPendingBattery_.exchange(false, std::memory_order_acq_rel)) return true;
+    bool allOk = true;
+    for (uint32_t serial = 1; serial <= MAX_BACKEND_CONTROLLERS; ++serial) {
+        Device& dev = devices_[serial];
+        const uint32_t packed = dev.pendingBattery.exchange(0, std::memory_order_acq_rel);
+        if ((packed & BATTERY_PENDING_BIT) == 0U) continue;
+        if (dev.lastWrittenBattery.load(std::memory_order_acquire) == packed) continue;
+        const uint32_t payload = packed & 0xFFFFU;
+
+        // "key=value" lines mirror the wire encoding: level 0..100 or 255 unknown;
+        // status 0..4 per BATTERY_STATUS_*.
+        const auto levelNum = static_cast<unsigned>(payload & 0xFFU);
+        const auto statusNum = static_cast<unsigned>((payload >> 8U) & 0xFFU);
+        const std::string level = std::to_string(levelNum);
+        const std::string status = std::to_string(statusNum);
+        std::string body;
+        body.reserve(24 + level.size() + status.size());
+        body.append("level=").append(level).append("\nstatus=").append(status).append("\n");
+        const bool ok = writeSysfsProxyFile(proxyDir_, serial, "battery", body);
+        if (ok) {
+            dev.lastWrittenBattery.store(packed, std::memory_order_release);
+        } else {
+            allOk = false;
+        }
+        std::string msg;
+        msg.reserve(64 + level.size() + status.size());
+        msg.append("controller ")
+            .append(std::to_string(serial))
+            .append(" battery level=")
+            .append(level)
+            .append(" status=")
+            .append(status)
+            .append(ok ? " (proxy ok)" : " (proxy write failed)");
+        logMsg(ok ? LogLevel::INFO : LogLevel::WARN, "uinput", msg);
+    }
+    return allOk;
 }
 
 #ifdef SATELLITE_BUILD_TESTS

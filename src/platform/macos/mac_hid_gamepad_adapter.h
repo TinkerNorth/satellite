@@ -22,42 +22,39 @@
 // semantics in SessionService are untouched.
 //
 // Locking protocol:
-//   - mtx_ guards the slot map and per-slot pack state.
+//   - Slots live in a fixed flat array indexed by serial (1..MAX_BACKEND_CONTROLLERS),
+//     matching ViGEmAdapter and Linux GamepadAdapter. Each slot publishes its
+//     liveness through atomic `plugged` + `isDS4`.
+//   - Hot-path submits (submitReport, submitMotion, submitBattery, submitTouchpad)
+//     and queries (isDevicePlugged, motionBackendOk) take ZERO locks: the single
+//     Receive thread owns per-slot pack state while plugged, and SessionService's
+//     RxEpoch quiescent wait guarantees unplugDevice never overlaps a submit.
+//   - mtx_ serializes plug/unplug/closeBus lifecycle and the quarantine list.
 //   - The rumble/lightbar callbacks live in a shared CallbackHub with its own
 //     mutex; kernel blocks capture the hub WEAKLY and never `this`. A
 //     cancel-timeout quarantine leaks the device (and its blocks) past
 //     adapter destruction, so a late set-report must find an expired hub and
 //     no-op instead of touching a destroyed adapter.
-//   - Submits run entirely under mtx_ (fold state, pack, HandleReport). A
-//     slot's IOHIDUserDeviceRef is therefore only ever used while it is still
-//     in the map, so teardown can never release a ref out from under an
-//     in-flight submit.
 //   - The set-report block (rumble/lightbar, on the slot's dispatch queue)
 //     takes the hub mutex only to snapshot the callbacks, then invokes them
 //     with the lock DROPPED, so a callback can re-enter the adapter without
 //     deadlock.
-//   - Teardown removes the slot from the map under mtx_, then cancels the
-//     device and waits for its cancel handler OUTSIDE mtx_ (same "never join
-//     while holding the lock" doctrine as stopReader/stopNotificationWorker):
-//     an in-flight block contending for the hub mutex can finish, and after
-//     the cancel handler fires no further block runs, making the CFRelease
-//     safe. An unconfirmed cancel (timeout) returns false from unplugDevice
-//     so SessionService quarantines the serial; the slot moves to
-//     quarantined_, whose refs are deliberately never released rather than
-//     freed under a possibly-live callback.
+//   - Teardown clears `plugged` under mtx_, extracts the IOKit handles, then
+//     cancels the device and waits for its cancel handler OUTSIDE mtx_. An
+//     unconfirmed cancel (timeout) returns false from unplugDevice so
+//     SessionService quarantines the serial; the device moves to quarantined_
+//     using a pre-allocated node so closeBus never allocates.
 #pragma once
 
 #include "core/gamepad_backend.h"
 #include "core/ports.h"
 #include "core/tracked_mutex.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <atomic>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
-#include <vector>
 
 // Compile-time availability of the IOHIDUserDevice API (public since macOS
 // 10.15; the header moved between hid/ and hidsystem/ across SDKs). Without
@@ -136,23 +133,21 @@ class MacHidGamepadAdapter : public IGamepadPort {
 #endif
 
   private:
-    struct Slot;        // IOKit members live in the .cpp; header stays IOKit-free
-    struct CallbackHub; // rumble/lightbar sinks + their mutex; blocks hold it weakly
+    struct Slot;
+    struct SlotTable;       // fixed array of slots; IOKit members stay in the .cpp
+    struct QuarantinedSlot; // pre-allocated node so closeBus quarantine never allocates
+    struct CallbackHub;     // rumble/lightbar sinks + their mutex; blocks hold it weakly
 
     bool plugCommon(uint32_t serial, bool isDS4);
-    // A slot with its serial dispatch queue and cancel semaphore, device unset;
-    // nullptr when either could not be made.
-    static std::unique_ptr<Slot> makeSlot(uint32_t serial, bool isDS4);
-    bool submitLocked(Slot& slot); // pack + HandleReport; caller holds mtx_
+    static bool submitSlot(Slot& slot); // pack + HandleReport; lock-free on Receive
     void handleOutputReport(uint32_t serial, uint32_t reportId, const uint8_t* data, size_t len);
 
     mutable TrackedMutex mtx_{"machid.devices"};
     std::atomic<bool> busOpen_{false};
-    std::unordered_map<uint32_t, std::unique_ptr<Slot>> slots_;
-    // Slots whose cancel never confirmed. Out of slots_, so unreachable by any
-    // submit; their kernel refs are never released (see the locking protocol).
-    // A list linked through Slot::nextQuarantined, so quarantining a slot never
-    // allocates and closeBus, which the destructor runs, cannot throw.
-    std::unique_ptr<Slot> quarantined_;
+    std::unique_ptr<SlotTable> slots_;
+    // Devices whose cancel never confirmed. Unreachable by any submit; their
+    // kernel refs are never released (see the locking protocol). Linked through
+    // pre-allocated QuarantinedSlot nodes so closeBus cannot throw.
+    std::unique_ptr<QuarantinedSlot> quarantined_;
     std::shared_ptr<CallbackHub> hub_;
 };

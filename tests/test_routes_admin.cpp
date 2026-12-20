@@ -295,6 +295,21 @@ int main() {
             auto spa = cli.Get("/settings");
             EXPECT(spa && spa->status == 200);
             if (spa) EXPECT_EQ(spa->get_header_value("Cache-Control"), std::string("no-cache"));
+
+            TEST("admin responses carry security headers (CSP, XFO, nosniff, Referrer-Policy)");
+            for (const char* p : {"/app.js", "/settings", "/api/status"}) {
+                auto sec = cli.Get(p);
+                EXPECT(sec && sec->status == 200);
+                if (sec) {
+                    EXPECT_EQ(sec->get_header_value("X-Frame-Options"), std::string("DENY"));
+                    EXPECT_EQ(sec->get_header_value("X-Content-Type-Options"),
+                              std::string("nosniff"));
+                    EXPECT_EQ(sec->get_header_value("Referrer-Policy"), std::string("no-referrer"));
+                    const std::string csp = sec->get_header_value("Content-Security-Policy");
+                    EXPECT(csp.find("script-src 'self'") != std::string::npos);
+                    EXPECT(csp.find("frame-ancestors 'none'") != std::string::npos);
+                }
+            }
         }
 
         // ---- status / version / debug / backend -----------------------------------

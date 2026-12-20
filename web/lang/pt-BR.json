@@ -630,5 +630,18 @@
   "diagnostics.logs.copy-failed": "Não foi possível copiar os registros",
   "diagnostics.netinfo.title": "Rede e portas",
   "loader.loading": "Carregando",
-  "loader.working": "Processando"
+  "loader.working": "Processando",
+  "shell.skip-to-content": "Ir para o conteúdo principal",
+  "common.err.network": "Erro de rede",
+  "common.copy": "Copiar",
+  "common.copied": "Copiado",
+  "common.copy-failed": "Não foi possível copiar para a área de transferência",
+  "pin.copy.label": "Copiar PIN atual",
+  "pin.copied": "PIN copiado",
+  "dashboard.host.lan-address": "Endereço LAN",
+  "dashboard.host.copy-lan.label": "Copiar endereço LAN",
+  "dashboard.host.lan-copied": "Endereço LAN copiado",
+  "backend.guide.copy-cmd.label": "Copiar comando",
+  "backend.guide.cmd-copied": "Comando copiado",
+  "pairreq.live.arrived": "Solicitação de pareamento de %1$s. PIN %2$s."
 }

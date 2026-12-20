@@ -16,6 +16,7 @@
 class ConfigStore {
   public:
     using Persist = std::function<bool(const Config&)>;
+    using ChangeCallback = std::function<void()>;
 
     ConfigStore(Config initial, Persist persist, ILogPort* log = nullptr);
     ~ConfigStore();
@@ -25,6 +26,10 @@ class ConfigStore {
 
     std::shared_ptr<const Config> current() const;
     std::shared_ptr<const Config> update(const std::function<bool(Config&)>& mutate);
+
+    // Optional observer invoked outside ConfigStore's locks after a mutation
+    // publishes a new snapshot. Set once at startup.
+    void setChangeCallback(ChangeCallback cb);
 
     ControllerAudioPolicy audioPolicy() const noexcept;
     bool allowMouseControl() const noexcept;
@@ -57,4 +62,5 @@ class ConfigStore {
     std::atomic<bool> audioHaptics_{true};
     std::atomic<bool> allowMouseControl_{true};
     std::atomic<int> udpPort_{DEFAULT_UDP_PORT};
+    ChangeCallback onChanged_;
 };

@@ -2,6 +2,9 @@
 #include "config.h"
 
 #include "config_posix.h"
+#ifndef SATELLITE_BUILD_TESTS
+#include "login_item.h"
+#endif
 
 #include <fcntl.h>
 #include <mach-o/dyld.h>
@@ -73,7 +76,25 @@ static std::string launchAgentPath() {
 // REAL launchd override database (keyed by label, not by path).
 #ifdef SATELLITE_BUILD_TESTS
 static void launchctlSetLoaded(bool /*load*/, const std::string& /*plist*/) {}
+static bool (*g_testSetLoginItem)(bool) = nullptr;
+static bool (*g_testGetLoginItem)(bool&) = nullptr;
+void setMainAppLoginItemHooksForTest(bool (*setFn)(bool), bool (*getFn)(bool&)) {
+    g_testSetLoginItem = setFn;
+    g_testGetLoginItem = getFn;
+}
+static bool trySetMainAppLoginItem(bool enable) {
+    return g_testSetLoginItem != nullptr && g_testSetLoginItem(enable);
+}
+static bool tryGetMainAppLoginItem(bool& outEnabled) {
+    return g_testGetLoginItem != nullptr && g_testGetLoginItem(outEnabled);
+}
 #else
+static bool trySetMainAppLoginItem(bool enable) {
+    return satellite::macos::setMainAppLoginItem(enable);
+}
+static bool tryGetMainAppLoginItem(bool& outEnabled) {
+    return satellite::macos::getMainAppLoginItem(outEnabled);
+}
 static void launchctlSetLoaded(bool load, const std::string& plist) {
     // posix_spawn rather than system(): no shell, so the plist path is an
     // argument and never something to quote, and the exit status is ours to
@@ -119,6 +140,16 @@ static void launchctlSetLoaded(bool load, const std::string& plist) {
 
 void setAutoStart(bool enable) {
     std::string plist = launchAgentPath();
+    if (trySetMainAppLoginItem(enable)) {
+        // Remove any legacy LaunchAgent plist so upgrading from an older
+        // release never double-launches Satellite on login.
+        struct stat st{};
+        if (stat(plist.c_str(), &st) == 0) {
+            launchctlSetLoaded(false, plist);
+            unlink(plist.c_str());
+        }
+        return;
+    }
     if (enable) {
         std::string exe = getExeDir() + "/satellite";
         std::ofstream f(plist);
@@ -146,7 +177,9 @@ void setAutoStart(bool enable) {
 }
 
 bool getAutoStart() {
-    struct stat st;
+    bool managed = false;
+    if (tryGetMainAppLoginItem(managed) && managed) return true;
+    struct stat st{};
     return stat(launchAgentPath().c_str(), &st) == 0;
 }
 

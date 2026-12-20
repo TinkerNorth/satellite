@@ -67,5 +67,9 @@ bool acceptPairRequestConfirmed(const std::string& deviceId, const std::string& 
 // safely. Set-once at startup.
 void setPairRequestListener(std::function<void(const std::string& deviceId)> cb);
 
+// Register a callback fired whenever the pending-request set changes (submit,
+// accept, deny, or single-use poll drain). Invoked OUTSIDE the registry lock.
+void setPairChangeListener(std::function<void()> cb);
+
 // Test seam: drop all state so a unit test starts from a clean registry.
 void resetPairRequestsForTest();

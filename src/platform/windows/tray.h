@@ -17,4 +17,5 @@ void removeTrayIcon();
 void showTrayMenu(HWND hwnd);
 void updateTrayTooltip();
 void notifyPairRequestWindows(const std::string& deviceId);
+void notifyUpdateAvailableWindows(const std::string& version);
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);

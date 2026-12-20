@@ -15,8 +15,7 @@ constexpr const char* TOO_MANY_STREAMS = R"({"error":"too many event streams"})"
 class StreamClosingQueue final : public httplib::TaskQueue {
   public:
     explicit StreamClosingQueue(std::shared_ptr<EventBroadcaster> streams)
-        : streams_(std::move(streams)),
-          pool_(CPPHTTPLIB_THREAD_POOL_COUNT, CPPHTTPLIB_THREAD_POOL_MAX_COUNT) {}
+        : streams_(std::move(streams)), pool_(ADMIN_HTTP_BASE_THREADS, ADMIN_HTTP_MAX_THREADS) {}
 
     bool enqueue(std::function<void()> fn) override { return pool_.enqueue(std::move(fn)); }
 

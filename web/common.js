@@ -8,12 +8,22 @@ function getDishTheme() {
   return 'system';
 }
 
+function syncThemeColorMeta() {
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (!meta) return;
+  const bg = getComputedStyle(document.documentElement)
+    .getPropertyValue('--dish-background')
+    .trim();
+  if (bg) meta.setAttribute('content', bg);
+}
+
 function applyDishTheme(mode) {
   if (mode === 'light' || mode === 'dark') {
     document.documentElement.setAttribute('data-theme', mode);
   } else {
     document.documentElement.removeAttribute('data-theme');
   }
+  syncThemeColorMeta();
 }
 
 function setDishTheme(mode) {
@@ -26,6 +36,42 @@ function setDishTheme(mode) {
 }
 
 applyDishTheme(getDishTheme());
+
+const systemColorSchemeQuery = window.matchMedia
+  ? window.matchMedia('(prefers-color-scheme: light)')
+  : null;
+if (systemColorSchemeQuery) {
+  const onSystemSchemeChange = () => {
+    if (getDishTheme() === 'system') syncThemeColorMeta();
+  };
+  if (typeof systemColorSchemeQuery.addEventListener === 'function') {
+    systemColorSchemeQuery.addEventListener('change', onSystemSchemeChange);
+  } else if (typeof systemColorSchemeQuery.addListener === 'function') {
+    systemColorSchemeQuery.addListener(onSystemSchemeChange);
+  }
+}
+
+function preferredScrollBehavior() {
+  return (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+    ? 'auto'
+    : 'smooth';
+}
+
+async function copyTextWithFeedback(text, successMsg) {
+  if (!text) return false;
+  try {
+    await navigator.clipboard.writeText(text);
+    if (typeof showToast === 'function') {
+      showToast(successMsg || t('common.copied'), 'ok');
+    }
+    return true;
+  } catch (e) {
+    if (typeof showToast === 'function') {
+      showToast(t('common.copy-failed'), 'error');
+    }
+    return false;
+  }
+}
 
 function showLoading() {
   const el = document.getElementById('loading-overlay');
@@ -43,7 +89,8 @@ async function apiRequest(url, opts = {}) {
     const data = await r.json();
     return { ok: r.ok, status: r.status, data };
   } catch (e) {
-    return { ok: false, status: 0, data: { error: 'Network error' } };
+    const msg = (typeof t === 'function') ? t('common.err.network') : 'Network error';
+    return { ok: false, status: 0, data: { error: msg } };
   }
 }
 
@@ -140,6 +187,14 @@ function handleModalKeydown(e) {
   }
 }
 
+function setBackgroundInert(on) {
+  const header = document.getElementById('app-shell-header');
+  const main = document.getElementById('app-shell-main');
+  if (header) header.inert = !!on;
+  if (main) main.inert = !!on;
+  if (document.body) document.body.classList.toggle('modal-open', !!on);
+}
+
 function openModal(id, opts = {}) {
   const modal = document.getElementById(id);
   if (!modal) return;
@@ -148,6 +203,7 @@ function openModal(id, opts = {}) {
   }
   const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   modal.style.display = 'flex';
+  setBackgroundInert(true);
   const onBackdropClick = (e) => {
     if (e.target === modal) closeModal(id);
   };
@@ -175,6 +231,7 @@ function closeModal(id, skipCallback) {
   const { opener, onClose, onBackdropClick } = activeModalState;
   if (modal && onBackdropClick) modal.removeEventListener('click', onBackdropClick);
   activeModalState = null;
+  setBackgroundInert(false);
   if (!skipCallback && onClose) onClose();
   if (opener && document.contains(opener) && typeof opener.focus === 'function') {
     opener.focus();
@@ -199,27 +256,34 @@ function updateShellStatus(patch) {
   const txt = document.getElementById('shell-status-text');
   if (!pill || !dot || !txt) return;
 
-  pill.classList.remove('status-pill-ok', 'status-pill-warn', 'status-pill-err');
-  dot.classList.remove('dot-ok', 'dot-warn', 'dot-err');
-
+  let pillTone = 'status-pill-ok';
+  let dotTone = 'dot-ok';
+  let label;
   if (shellStatusState.reconnecting) {
-    pill.classList.add('status-pill-warn');
-    dot.classList.add('dot-warn');
-    patchText(txt, t('shell.status.reconnecting'));
-    return;
+    pillTone = 'status-pill-warn';
+    dotTone = 'dot-warn';
+    label = t('shell.status.reconnecting');
+  } else if (!shellStatusState.listening) {
+    pillTone = 'status-pill-err';
+    dotTone = 'dot-err';
+    label = t('shell.status.stopped');
+  } else {
+    label = t('shell.status.listening', [
+      String(shellStatusState.usedSlots),
+      String(shellStatusState.maxSlots),
+    ]);
   }
-  if (!shellStatusState.listening) {
-    pill.classList.add('status-pill-err');
-    dot.classList.add('dot-err');
-    patchText(txt, t('shell.status.stopped'));
-    return;
+  if (pill.__tone !== pillTone) {
+    pill.classList.remove('status-pill-ok', 'status-pill-warn', 'status-pill-err');
+    pill.classList.add(pillTone);
+    pill.__tone = pillTone;
   }
-  pill.classList.add('status-pill-ok');
-  dot.classList.add('dot-ok');
-  patchText(txt, t('shell.status.listening', [
-    String(shellStatusState.usedSlots),
-    String(shellStatusState.maxSlots),
-  ]));
+  if (dot.__tone !== dotTone) {
+    dot.classList.remove('dot-ok', 'dot-warn', 'dot-err');
+    dot.classList.add(dotTone);
+    dot.__tone = dotTone;
+  }
+  patchText(txt, label);
 }
 
 const OFFLINE_POLL_MS = 3000;
@@ -289,6 +353,14 @@ function setText(id, text) {
 
 function patchDisplay(el, display) {
   if (el && el.style.display !== display) el.style.display = display;
+}
+
+// Write markup only when it changed, avoiding unnecessary DOM rebuilds and
+// preventing animated SVG icons from restarting on every poll/SSE tick.
+function setHTML(el, html) {
+  if (!el || el.__html === html) return;
+  el.__html = html;
+  el.innerHTML = html;
 }
 
 function stopOfflinePolling() {
@@ -376,7 +448,7 @@ function navigate(path, onProceed) {
     if (path === '/dashboard') {
       const sec = document.getElementById('pair-request-section');
       if (sec && sec.style.display !== 'none') {
-        sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        sec.scrollIntoView({ behavior: preferredScrollBehavior(), block: 'start' });
       }
     }
     if (typeof onProceed === 'function') onProceed();
@@ -440,6 +512,18 @@ function wireShellNav() {
     });
   }
 
+  document.addEventListener('click', (e) => {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+      return;
+    }
+    const link = e.target.closest('a[data-nav]');
+    if (!link) return;
+    const dest = link.getAttribute('data-nav');
+    if (!dest) return;
+    e.preventDefault();
+    navigate(dest);
+  });
+
   const stayBtn = document.getElementById('leave-modal-stay');
   const discardBtn = document.getElementById('leave-modal-discard');
   if (stayBtn) stayBtn.addEventListener('click', () => closeModal('leave-guard-modal'));
@@ -453,10 +537,17 @@ function wireShellNav() {
   }
 }
 
+const ESC_HTML_MAP = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+};
+
 function esc(s) {
-  const d = document.createElement('div');
-  d.textContent = s;
-  return d.innerHTML;
+  if (s === null || s === undefined) return '';
+  return String(s).replace(/[&<>"']/g, ch => ESC_HTML_MAP[ch]);
 }
 
 async function getNetInfo() {
@@ -548,6 +639,7 @@ function handlePopstate() {
 // Defer route() until the i18n catalog is loaded so init functions see
 // translated strings on first paint, not raw keys.
 function bootRoute() {
+  syncThemeColorMeta();
   wireShellNav();
   if (window.i18n && typeof window.i18n.ready === 'function') {
     window.i18n.ready().then(() => {

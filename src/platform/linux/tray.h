@@ -12,4 +12,5 @@ class UpdateService;
 // `updates` and `sessions` back the menu items and must outlive the GTK loop.
 bool addTrayIcon(UpdateService& updates, SessionService& sessions);
 void removeTrayIcon();
+void requestTrayRefresh();
 void notifyPairRequestLinux(const std::string& deviceId);

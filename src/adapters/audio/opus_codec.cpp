@@ -35,6 +35,10 @@ namespace {
 const int OPUS_MIC_BITRATE_BPS = 32000;
 const int OPUS_SPEAKER_BITRATE_BPS = 96000;
 const int OPUS_EXPECTED_PACKET_LOSS_PCT = 10;
+// Complexity 5 cuts per-frame CPU roughly in half relative to libopus's
+// default (9/10) while preserving Hybrid SILK+CELT mode, in-band FEC, and
+// real-time latency margins across simultaneous speaker and haptic streams.
+const int OPUS_ENCODER_COMPLEXITY = 5;
 
 int channelsFor(Stream stream) {
     switch (stream) {
@@ -121,6 +125,9 @@ std::unique_ptr<OpusStreamEncoder> OpusStreamEncoder::create(Stream stream) {
     // Every ctl is checked: an encoder silently running at the wrong bitrate or
     // without FEC would degrade a live call in a way no test would catch later.
     if (opus_encoder_ctl(enc.get(), OPUS_SET_BITRATE(bitrate)) != OPUS_OK) return nullptr;
+    if (opus_encoder_ctl(enc.get(), OPUS_SET_COMPLEXITY(OPUS_ENCODER_COMPLEXITY)) != OPUS_OK) {
+        return nullptr;
+    }
     if (opus_encoder_ctl(enc.get(), OPUS_SET_VBR(1)) != OPUS_OK) return nullptr;
     if (opus_encoder_ctl(enc.get(), OPUS_SET_INBAND_FEC(1)) != OPUS_OK) return nullptr;
     if (opus_encoder_ctl(enc.get(), OPUS_SET_PACKET_LOSS_PERC(OPUS_EXPECTED_PACKET_LOSS_PCT)) !=

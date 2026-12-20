@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "core/gamepad_backend.h"
+#include "core/backend_probe_cache.h"
 #include "core/checked_io.h"
 #include "driver_pins.h"
 #include "hidmaestro_helper_client.h"
@@ -121,20 +122,25 @@ static BackendStatus probeHidMaestro() {
     return status;
 }
 
-// The singular legacy status: the preferred backend that is live right now,
-// else the most-preferred backend's error so the panel shows the remediation
-// for the backend the user is most likely to want fixed.
-BackendStatus probeBackend() {
-    BackendStatus vigem = probeViGEm();
-    if (vigem.available) return vigem;
-    BackendStatus hm = probeHidMaestro();
-    if (hm.available) return hm;
-    return vigem;
+namespace {
+
+struct WindowsBackendSnapshot {
+    BackendStatus primary;
+    std::vector<satellite::BackendRuntimeStatus> all;
+};
+
+satellite::TimedProbeCache<WindowsBackendSnapshot>& backendProbeCache() {
+    static satellite::TimedProbeCache<WindowsBackendSnapshot> cache;
+    return cache;
 }
 
-std::vector<satellite::BackendRuntimeStatus> enumerateBackends() {
-    std::vector<satellite::BackendRuntimeStatus> out;
-    BackendStatus vigem = probeViGEm();
+WindowsBackendSnapshot scanWindowsBackends() {
+    WindowsBackendSnapshot snap;
+    const BackendStatus vigem = probeViGEm();
+    const BackendStatus hm = probeHidMaestro();
+
+    snap.primary = (!vigem.available && hm.available) ? hm : vigem;
+
     satellite::BackendRuntimeStatus vigemStatus{
         BACKEND_ID_VIGEM,
         vigem.available,
@@ -142,7 +148,6 @@ std::vector<satellite::BackendRuntimeStatus> enumerateBackends() {
         installedVigemBusVersion(),
         SATELLITE_VIGEMBUS_BUNDLED_DRIVER_VERSION,
         vigemBusRestartPending()};
-    BackendStatus hm = probeHidMaestro();
     satellite::BackendRuntimeStatus hmStatus{BACKEND_ID_HIDMAESTRO,
                                              hm.available,
                                              (hm.errorCode != nullptr) ? std::string(hm.errorCode)
@@ -153,17 +158,34 @@ std::vector<satellite::BackendRuntimeStatus> enumerateBackends() {
     // List available backends first so an unavailable ViGEmBus never precedes
     // or shadows an available HIDMaestro backend.
     if (!vigemStatus.available && hmStatus.available) {
-        out.push_back(std::move(hmStatus));
-        out.push_back(std::move(vigemStatus));
+        snap.all.push_back(std::move(hmStatus));
+        snap.all.push_back(std::move(vigemStatus));
     } else {
-        out.push_back(std::move(vigemStatus));
-        out.push_back(std::move(hmStatus));
+        snap.all.push_back(std::move(vigemStatus));
+        snap.all.push_back(std::move(hmStatus));
     }
-    return out;
+    return snap;
 }
 
+} // namespace
+
+// The singular legacy status: the preferred backend that is live right now,
+// else the most-preferred backend's error so the panel shows the remediation
+// for the backend the user is most likely to want fixed.
+BackendStatus probeBackend() { return backendProbeCache().get(scanWindowsBackends).primary; }
+
+std::vector<satellite::BackendRuntimeStatus> enumerateBackends() {
+    return backendProbeCache().get(scanWindowsBackends).all;
+}
+
+void invalidateBackendStatusCache() { backendProbeCache().invalidate(); }
+
 bool installBundledDriver(const std::string& backendId, std::string& outError) {
-    if (backendId == BACKEND_ID_HIDMAESTRO) return satellite::hidmaestro::installDriver(outError);
+    if (backendId == BACKEND_ID_HIDMAESTRO) {
+        const bool ok = satellite::hidmaestro::installDriver(outError);
+        invalidateBackendStatusCache();
+        return ok;
+    }
     if (backendId == BACKEND_ID_VIGEM) {
         outError = "ViGEmBus is installed by the Satellite installer, not from here";
         return false;

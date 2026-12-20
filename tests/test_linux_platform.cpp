@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "../src/platform/linux/config.h"
+#include "../src/platform/linux/desktop_exec.h"
 #include "../src/platform/linux/gamepad_adapter.h"
 #include "../src/platform/linux/netlink_rejoin.h"
 #include "../src/platform/linux/update_helper_script.h"
@@ -346,6 +347,35 @@ static void testAutoStartEnable() {
     EXPECT(body.find("X-GNOME-Autostart-enabled=true") != std::string::npos);
 }
 
+static void testAutoStartAppImageAndQuoting() {
+    TempXdg tmp;
+    const std::string desktop = tmp.path + "/autostart/satellite.desktop";
+    const char* prior = getenv("APPIMAGE");
+    const std::optional<std::string> saved =
+        prior != nullptr ? std::optional<std::string>(prior) : std::nullopt;
+
+    setenv("APPIMAGE", "/home/user/My Apps/Satellite 2.5.0.AppImage", 1);
+    setAutoStart(true);
+    const std::string body = slurp(desktop);
+    setAutoStart(false);
+
+    if (saved.has_value()) {
+        setenv("APPIMAGE", saved->c_str(), 1);
+    } else {
+        unsetenv("APPIMAGE");
+    }
+
+    TEST("setAutoStart(true): prefers $APPIMAGE and quotes spaced paths");
+    EXPECT(body.find("Exec=\"/home/user/My Apps/Satellite 2.5.0.AppImage\"\n") !=
+           std::string::npos);
+
+    TEST("desktop_exec: escapes quotes, dollar signs, backticks, backslashes, and percent signs");
+    EXPECT_EQ(satellite::linuxos::resolveAutostartExec(nullptr, "/opt/My Apps/satellite"),
+              std::string("\"/opt/My Apps/satellite\""));
+    EXPECT_EQ(satellite::linuxos::escapeDesktopExecArg("/tmp/a \"b\" $c `d` \\e %f"),
+              std::string("\"/tmp/a \\\"b\\\" \\$c \\`d\\` \\\\e %%f\""));
+}
+
 static void testAutoStartDisable() {
     TempXdg tmp;
     std::string desktop = tmp.path + "/autostart/satellite.desktop";
@@ -499,11 +529,14 @@ static void testSubmitBatteryWritesProxyFile() {
     r.status = BATTERY_STATUS_DISCHARGING;
     bool ok = adapter.submitBattery(/*serial=*/7, r);
 
-    TEST("submitBattery: returns true on successful proxy write");
+    TEST("submitBattery: returns true without performing receive-thread filesystem I/O");
     EXPECT(ok);
 
     std::string path = tmp.path + "/controller7/battery";
-    TEST("submitBattery: creates per-controller battery file");
+    EXPECT(!fileExists(path));
+
+    TEST("refreshIdleInput: flushes queued battery mailbox to per-controller file");
+    EXPECT(adapter.flushPendingBattery());
     EXPECT(fileExists(path));
 
     std::string body = slurp(path);
@@ -521,8 +554,9 @@ static void testSubmitBatteryUnknownLevel() {
     r.status = BATTERY_STATUS_UNKNOWN;
     bool ok = adapter.submitBattery(/*serial=*/3, r);
 
-    TEST("submitBattery: accepts BATTERY_LEVEL_UNKNOWN sentinel");
+    TEST("submitBattery: accepts BATTERY_LEVEL_UNKNOWN sentinel and flushes on maintenance");
     EXPECT(ok);
+    EXPECT(adapter.flushPendingBattery());
     std::string body = slurp(tmp.path + "/controller3/battery");
     EXPECT(body.find("level=255") != std::string::npos);
     EXPECT(body.find("status=0") != std::string::npos);
@@ -573,7 +607,7 @@ static void testProxyDirIgnoresTheEnvironment() {
     GamepadAdapter adapter(own.path);
     BatteryReport r;
     r.level = 50;
-    const bool ok = adapter.submitBattery(/*serial=*/2, r);
+    const bool ok = adapter.submitBattery(/*serial=*/2, r) && adapter.flushPendingBattery();
     unsetenv("SATELLITE_SYSFS_PROXY_DIR");
 
     TEST("sysfs proxy: SATELLITE_SYSFS_PROXY_DIR does not move the mirror");
@@ -598,7 +632,8 @@ static void testProxyRefusesASymlinkedBase() {
     TEST("sysfs proxy: a base directory that is a symlink is refused");
     EXPECT(symlink(real.path.c_str(), link.c_str()) == 0);
     GamepadAdapter adapter(link);
-    EXPECT(!adapter.submitBattery(/*serial=*/1, BatteryReport{}));
+    EXPECT(adapter.submitBattery(/*serial=*/1, BatteryReport{}));
+    EXPECT(!adapter.flushPendingBattery());
     EXPECT(!fileExists(real.path + "/controller1/battery"));
 }
 
@@ -607,7 +642,8 @@ static void testProxyRefusesAWritableBase() {
     TEST("sysfs proxy: a base directory others can write is refused");
     EXPECT(chmod(base.path.c_str(), 0777) == 0);
     GamepadAdapter adapter(base.path);
-    EXPECT(!adapter.submitBattery(/*serial=*/1, BatteryReport{}));
+    EXPECT(adapter.submitBattery(/*serial=*/1, BatteryReport{}));
+    EXPECT(!adapter.flushPendingBattery());
     EXPECT(!fileExists(base.path + "/controller1/battery"));
 }
 
@@ -617,7 +653,8 @@ static void testProxyRefusesASymlinkedControllerDir() {
     TEST("sysfs proxy: a controller directory that is a symlink is refused");
     EXPECT(symlink(elsewhere.path.c_str(), (base.path + "/controller1").c_str()) == 0);
     GamepadAdapter adapter(base.path);
-    EXPECT(!adapter.submitBattery(/*serial=*/1, BatteryReport{}));
+    EXPECT(adapter.submitBattery(/*serial=*/1, BatteryReport{}));
+    EXPECT(!adapter.flushPendingBattery());
     EXPECT(!fileExists(elsewhere.path + "/battery"));
 }
 
@@ -630,7 +667,8 @@ static void testProxyRefusesASymlinkedFile() {
     EXPECT(mkdir((base.path + "/controller1").c_str(), 0755) == 0);
     EXPECT(symlink(victim.c_str(), (base.path + "/controller1/battery").c_str()) == 0);
     GamepadAdapter adapter(base.path);
-    EXPECT(!adapter.submitBattery(/*serial=*/1, BatteryReport{}));
+    EXPECT(adapter.submitBattery(/*serial=*/1, BatteryReport{}));
+    EXPECT(!adapter.flushPendingBattery());
     EXPECT_EQ(slurp(victim), std::string("keep\n"));
 }
 
@@ -874,6 +912,7 @@ int main() {
         testDiscoveryBroadcastConfig();
         testLoadConfigMissingFile();
         testAutoStartEnable();
+        testAutoStartAppImageAndQuoting();
         testAutoStartDisable();
         testAutoStartIdempotent();
         testGetExeDir();

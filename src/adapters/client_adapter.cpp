@@ -109,18 +109,18 @@ void ClientAdapter::sealAndSend(uint32_t token, const uint8_t* key, HotSlot& slo
     // Sized so the whole datagram lands on UDP_DATAGRAM_MAX_BYTES: the control
     // messages are all under 30 bytes, but MSG_SPEAKER_AUDIO carries a 20 ms
     // Opus packet and the ceiling has to hold a VBR spike, not the average.
-    uint8_t ct[MAX_INNER_MESSAGE_BYTES + AUTH_TAG_SIZE];
+    // Encrypt directly into the datagram payload to avoid a ~1.5 KB stack copy.
+    uint8_t pkt[UDP_DATAGRAM_MAX_BYTES];
+    static_assert(HEADER_SIZE + MAX_INNER_MESSAGE_BYTES + AUTH_TAG_SIZE == UDP_DATAGRAM_MAX_BYTES,
+                  "the framed packet must land exactly on the datagram ceiling");
     unsigned long long ctLen = 0;
-    if (!encryptPacket(key, CRYPTO_DIR_SERVER_TO_CLIENT, counter, token, inner, innerLen, ct,
-                       &ctLen)) {
+    if (!encryptPacket(key, CRYPTO_DIR_SERVER_TO_CLIENT, counter, token, inner, innerLen,
+                       pkt + HEADER_SIZE, &ctLen)) {
         satellite::g_wire.txEncryptFailed.fetch_add(1, std::memory_order_relaxed);
         return;
     }
 
-    uint8_t pkt[HEADER_SIZE + sizeof(ct)];
-    static_assert(sizeof(pkt) == UDP_DATAGRAM_MAX_BYTES,
-                  "the framed packet must land exactly on the datagram ceiling");
-    uint32_t t = token;
+    const uint32_t t = token;
     pkt[0] = (uint8_t)(t >> 24U);
     pkt[1] = (uint8_t)(t >> 16U);
     pkt[2] = (uint8_t)(t >> 8U);
@@ -129,7 +129,6 @@ void ClientAdapter::sealAndSend(uint32_t token, const uint8_t* key, HotSlot& slo
     pkt[5] = (uint8_t)(counter >> 16U);
     pkt[6] = (uint8_t)(counter >> 8U);
     pkt[7] = (uint8_t)(counter);
-    memcpy(pkt + HEADER_SIZE, ct, ctLen);
 
     const int sent = sendto(sock, reinterpret_cast<const char*>(pkt), (int)(HEADER_SIZE + ctLen), 0,
                             reinterpret_cast<sockaddr*>(&addr), sizeof(addr));

@@ -66,6 +66,56 @@ body {
   min-height: 100dvh;
 }
 
+body.modal-open {
+  overflow: hidden;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.skip-link {
+  position: fixed;
+  top: calc(var(--dish-s3) + env(safe-area-inset-top));
+  left: calc(var(--dish-s4) + env(safe-area-inset-left));
+  z-index: 10050;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--dish-s3) var(--dish-s6);
+  min-height: var(--dish-size-target-pointer);
+  background: var(--primary-dim);
+  color: var(--on-primary);
+  border: 1px solid var(--primary);
+  border-radius: var(--corner-button);
+  box-shadow: var(--dish-shadow-overlay);
+  font-family: var(--font-sans);
+  font-size: var(--dish-type-detail-size);
+  line-height: var(--dish-type-detail-line);
+  font-weight: 600;
+  text-decoration: none;
+  transform: translateY(-200%);
+  opacity: 0;
+  pointer-events: none;
+  transition: transform var(--dish-duration-fast), opacity var(--dish-duration-fast);
+}
+
+.skip-link:focus,
+.skip-link:focus-visible {
+  transform: translateY(0);
+  opacity: 1;
+  pointer-events: auto;
+}
+
 button:focus-visible,
 a:focus-visible,
 summary:focus-visible,
@@ -651,6 +701,14 @@ textarea:focus-visible,
   line-height: var(--dish-type-detail-line);
 }
 
+.btn-copy {
+  padding: var(--dish-s1) var(--dish-s4);
+  min-height: var(--dish-size-target-pointer);
+  font-size: var(--dish-type-caption-size);
+  line-height: var(--dish-type-caption-line);
+  flex-shrink: 0;
+}
+
 .btn-start,
 .btn-save {
   background: var(--primary-dim);
@@ -890,6 +948,14 @@ textarea.form-input {
   letter-spacing: 0.08em;
 }
 
+.pin-value-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--dish-s3);
+}
+
 .pin-display {
   font-family: var(--font-mono);
   font-size: var(--dish-type-numeric-size);
@@ -943,6 +1009,19 @@ textarea.form-input {
 .driver-summary-text {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.host-lan-row {
+  align-items: center;
+  margin-bottom: var(--dish-s4);
+}
+
+.host-lan-value {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--dish-s3);
 }
 
 .host-quick-links {
@@ -1103,6 +1182,14 @@ textarea.form-input {
   margin-bottom: var(--dish-s6);
 }
 
+.guide-cmd-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--dish-s3);
+  margin-top: var(--dish-s3);
+}
+
 .guide-steps pre.guide-cmd {
   display: block;
   background: var(--surface-dim);
@@ -1117,6 +1204,12 @@ textarea.form-input {
   white-space: pre-wrap;
   word-break: break-all;
   user-select: all;
+}
+
+.guide-cmd-row pre.guide-cmd {
+  flex: 1 1 200px;
+  min-width: 0;
+  margin-top: 0;
 }
 
 .driver-banner {
@@ -2801,7 +2894,8 @@ textarea.form-input {
   .pipe-stage,
   .pipe-dir,
   .chart-seg,
-  .slot-meter-fill {
+  .slot-meter-fill,
+  .skip-link {
     transition: none;
   }
 }
@@ -2935,6 +3029,7 @@ textarea.form-input {
   button,
   .btn,
   .btn-link,
+  .skip-link,
   .shell-tab,
   .shell-support-link,
   .driver-summary-chip,
@@ -2948,6 +3043,11 @@ textarea.form-input {
   }
   .btn-test {
     padding: var(--dish-s4) var(--dish-s6);
+  }
+  .btn-copy {
+    min-width: var(--dish-size-target-ios);
+    min-height: var(--dish-size-target-ios);
+    padding: var(--dish-s2) var(--dish-s5);
   }
   .btn-link,
   .dash-notice a {
@@ -3008,5 +3108,145 @@ textarea.form-input {
   select,
   textarea {
     font-size: 16px;
+  }
+}
+
+/* ── Windows High Contrast / Forced Colors ───────────────────────────────── */
+
+@media (forced-colors: active) {
+  .icon-heart-mask {
+    forced-color-adjust: none;
+    background-color: currentColor;
+  }
+  .shell-tab[aria-selected="true"] {
+    background: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
+    forced-color-adjust: none;
+  }
+  .slider {
+    background: Canvas;
+    border-color: ButtonText;
+  }
+  .slider::before {
+    background: ButtonText;
+  }
+  .switch input:checked + .slider {
+    background: Highlight;
+    border-color: Highlight;
+    forced-color-adjust: none;
+  }
+  .switch input:checked + .slider::before {
+    background: HighlightText;
+  }
+  .switch input:disabled + .slider {
+    border-color: GrayText;
+    opacity: 1;
+  }
+  .switch input:disabled + .slider::before {
+    background: GrayText;
+  }
+  .status-dot,
+  .backend-dot,
+  .ctrl-dot {
+    background: CanvasText;
+    border: 1px solid CanvasText;
+    forced-color-adjust: none;
+  }
+  .status-dot.dot-ok,
+  .backend-dot.backend-ok,
+  .ctrl-dot.ok {
+    background: Highlight;
+    border-color: Highlight;
+  }
+  .slot-meter,
+  .update-banner-progress-track {
+    border: 1px solid CanvasText;
+    background: Canvas;
+  }
+  .slot-meter-fill,
+  .update-banner-progress-fill {
+    background: Highlight;
+    forced-color-adjust: none;
+  }
+  .chart-seg-rx {
+    background: Highlight;
+    forced-color-adjust: none;
+  }
+  .chart-seg-tx {
+    background: CanvasText;
+    forced-color-adjust: none;
+  }
+  .btn-start,
+  .btn-save,
+  .btn-undo,
+  .btn-danger,
+  .btn-donate {
+    border: 1px solid ButtonText;
+  }
+  button:disabled,
+  .btn:disabled {
+    border-color: GrayText;
+    color: GrayText;
+    opacity: 1;
+  }
+}
+
+/* ── Print Layout ────────────────────────────────────────────────────────── */
+
+@media print {
+  .skip-link,
+  .app-shell-header,
+  .toast-host,
+  .loading-overlay,
+  .modal-overlay,
+  .btn-row,
+  .btn-copy,
+  .btn-test,
+  .host-quick-links,
+  .log-controls,
+  .device-actions,
+  .update-banner-actions,
+  .driver-banner-actions {
+    display: none;
+  }
+  body {
+    display: block;
+    min-height: auto;
+  }
+  .app-shell-main {
+    padding: 0;
+  }
+  .view-wide,
+  .view-reading {
+    max-width: none;
+  }
+  .dashboard-grid,
+  .debug-top-grid,
+  .debug-groups-grid,
+  .diagnostics-bottom-grid {
+    display: block;
+  }
+  .dashboard-primary,
+  .dashboard-rail {
+    display: block;
+  }
+  .surface-card {
+    box-shadow: none;
+    break-inside: avoid;
+    page-break-inside: avoid;
+    margin-bottom: var(--dish-s6);
+  }
+  .log-container {
+    height: auto;
+    max-height: none;
+    overflow: visible;
+  }
+  .log-entries {
+    width: auto;
+  }
+  .log-line {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 }

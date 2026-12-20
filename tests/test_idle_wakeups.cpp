@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+
+// Daemon idle-wakeup discipline:
+//   1. Maintenance thread sleeps at 0 Hz with zero active sessions, wakes
+//      immediately when a session opens, returns to 0 Hz when all sessions
+//      close, and stops promptly on shutdown.
+//   2. Legacy discovery beacon blocks at 0 Hz when disabled, wakes immediately
+//      on config toggle, and stops promptly on shutdown.
+//   3. DatagramReceiver::wake() immediately unblocks a long (30 s) receive().
+//   4. ReceiveWake::wake() immediately unblocks a blocking recvfrom() with no
+//      SO_RCVTIMEO on POSIX (and on Windows).
+#include "adapters/client_adapter.h"
+#include "app/app_state.h"
+#include "app/wire_stats.h"
+#include "core/config_store.h"
+#include "core/ports.h"
+#include "core/session_service.h"
+#include "net/datagram_receiver.h"
+#include "net/discovery.h"
+#include "net/machine_id.h"
+#include "net/net_compat.h"
+#include "net/receive_wake.h"
+#include "net/receiver.h"
+
+#include <sodium.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "test_util.h"
+
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+
+// Minimal app-state globals required by net/receiver.cpp and net/discovery.cpp.
+std::unique_ptr<ConfigStore> g_configStore;
+std::atomic<bool> g_appRunning{true};
+std::atomic<bool> g_listening{false};
+std::atomic<bool> g_mdnsResponderActive{false};
+std::atomic<bool> g_uiAccess{false};
+std::atomic<uint64_t> g_packetCount{0};
+std::atomic<uint64_t> g_submitOk{0};
+std::atomic<uint64_t> g_submitFail{0};
+std::atomic<uint64_t> g_lastLoopUs{0};
+std::atomic<uint64_t> g_maxLoopUs{0};
+std::atomic<uint32_t> g_senderIP{0};
+satellite::SeenDevices g_seenDevices;
+std::atomic<uint64_t> g_decryptFail{0};
+std::atomic<uint64_t> g_replayDrop{0};
+std::string g_webDir;
+
+namespace {
+
+std::mutex g_logMtx;
+std::vector<std::string> g_logs;
+
+void clearLogs() {
+    std::lock_guard<std::mutex> lk(g_logMtx);
+    g_logs.clear();
+}
+
+bool logsContain(const std::string& needle) {
+    std::lock_guard<std::mutex> lk(g_logMtx);
+    for (const std::string& line : g_logs) {
+        if (line.find(needle) != std::string::npos) return true;
+    }
+    return false;
+}
+
+template <typename Pred> bool waitFor(Pred pred, std::chrono::milliseconds timeout = 1500ms) {
+    const Clock::time_point deadline = Clock::now() + timeout;
+    while (!pred()) {
+        if (Clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(5ms);
+    }
+    return true;
+}
+
+class CountingGamepad final : public IGamepadPort {
+  public:
+    bool ensureBusOpen() override {
+        busOpen_ = true;
+        return true;
+    }
+    void closeBus() override { busOpen_ = false; }
+    bool isBusOpen() const override { return busOpen_; }
+    bool pluginDevice(uint32_t serial, GamepadIdentity) override {
+        if (serial > 0 && serial <= static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) {
+            plugged_[serial].store(true, std::memory_order_release);
+            return true;
+        }
+        return false;
+    }
+    bool unplugDevice(uint32_t serial) override {
+        if (serial > 0 && serial <= static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) {
+            plugged_[serial].store(false, std::memory_order_release);
+        }
+        return true;
+    }
+    bool isDevicePlugged(uint32_t serial) const override {
+        if (serial > 0 && serial <= static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) {
+            return plugged_[serial].load(std::memory_order_acquire);
+        }
+        return false;
+    }
+    bool submitReport(uint32_t, const GamepadReport&) override { return true; }
+    void setRumbleCallback(RumbleCallback) override {}
+    bool submitMotion(uint32_t, const MotionReport&) override { return true; }
+    bool submitBattery(uint32_t, const BatteryReport&) override { return true; }
+    bool submitTouchpad(uint32_t, const TouchpadReport&) override { return true; }
+    void refreshIdleInput() override { idleInputCalls.fetch_add(1, std::memory_order_relaxed); }
+    void recheckDrivers() override { recheckCalls.fetch_add(1, std::memory_order_relaxed); }
+
+    std::atomic<int> idleInputCalls{0};
+    std::atomic<int> recheckCalls{0};
+
+  private:
+    bool busOpen_ = false;
+    std::atomic<bool> plugged_[MAX_BACKEND_CONTROLLERS + 1]{};
+};
+
+class CaptureLog final : public ILogPort {
+  public:
+    void logMsg(LogLevel, const std::string&, const std::string& msg) override {
+        std::lock_guard<std::mutex> lk(g_logMtx);
+        g_logs.push_back(msg);
+    }
+};
+
+SOCKET bindLoopbackUdp(uint16_t& outPort) {
+    SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock == INVALID_SOCKET) return INVALID_SOCKET;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        closesocket(sock);
+        return INVALID_SOCKET;
+    }
+    sockaddr_in bound{};
+    socklen_t len = sizeof(bound);
+    if (getsockname(sock, reinterpret_cast<sockaddr*>(&bound), &len) != 0) {
+        closesocket(sock);
+        return INVALID_SOCKET;
+    }
+    outPort = ntohs(bound.sin_port);
+    return sock;
+}
+
+void testMaintenanceIdleSleepAndImmediateWake() {
+    TEST("maintenance loop sleeps at 0 Hz with 0 sessions, wakes on session open, and exits fast");
+    CountingGamepad gamepad;
+    ClientAdapter client;
+    CaptureLog log;
+    SessionService svc(gamepad, client, log);
+    svc.setSessionWakeCallback([] { wakeMaintenance(); });
+
+    g_appRunning.store(true, std::memory_order_seq_cst);
+    std::thread maint([&svc] { runMaintenanceLoopForTest(svc); });
+
+    // With 0 sessions, maintenance must remain asleep for the whole 350 ms
+    // window (previously spun at 10 Hz -> 3-4 ticks).
+    std::this_thread::sleep_for(350ms);
+    EXPECT_EQ(gamepad.idleInputCalls.load(), 0);
+    EXPECT_EQ(gamepad.recheckCalls.load(), 0);
+
+    // Opening a session must wake the maintenance thread promptly.
+    std::vector<ControllerDescriptor> ctrls(1);
+    ctrls[0].ctrlIdx = 0;
+    ctrls[0].type = CONTROLLER_TYPE_XBOX;
+    CryptoKey pairingKey{};
+    pairingKey.fill(0x11);
+    const SessionUpsertResult up =
+        svc.upsertSession("dev-1", "Test Dish", "127.0.0.1", pairingKey, ctrls, false);
+    EXPECT(!up.connectionId.empty());
+    EXPECT(waitFor([&] { return gamepad.idleInputCalls.load() > 0; }, 1000ms));
+    EXPECT(gamepad.recheckCalls.load() > 0);
+
+    // Closing all sessions returns maintenance to 0 Hz sleep once the current
+    // tick finishes.
+    svc.closeAllSessions(CLOSE_REASON_SHUTDOWN);
+    std::this_thread::sleep_for(250ms);
+    const int settledIdle = gamepad.idleInputCalls.load();
+    const int settledRecheck = gamepad.recheckCalls.load();
+    std::this_thread::sleep_for(350ms);
+    EXPECT_EQ(gamepad.idleInputCalls.load(), settledIdle);
+    EXPECT_EQ(gamepad.recheckCalls.load(), settledRecheck);
+
+    // Shutdown must wake the sleeping thread immediately.
+    const Clock::time_point t0 = Clock::now();
+    g_appRunning.store(false, std::memory_order_seq_cst);
+    wakeMaintenance();
+    maint.join();
+    EXPECT(Clock::now() - t0 < 500ms);
+}
+
+void testDiscoveryIdleAndToggleWake() {
+    TEST("legacy discovery blocks at 0 Hz when disabled, wakes on toggle, and stops promptly");
+    clearLogs();
+    Config initial;
+    initial.discoveryBroadcastEnabled = false;
+    g_configStore = std::make_unique<ConfigStore>(initial, nullptr);
+
+    g_appRunning.store(true, std::memory_order_seq_cst);
+    std::thread disc([] { discoveryThread(); });
+
+    std::this_thread::sleep_for(200ms);
+    EXPECT(!logsContain("Legacy UDP broadcast beacon enabled"));
+
+    g_configStore->update([](Config& c) {
+        c.discoveryBroadcastEnabled = true;
+        return true;
+    });
+    wakeDiscovery();
+    EXPECT(waitFor([] { return logsContain("Legacy UDP broadcast beacon enabled"); }, 1000ms));
+
+    g_configStore->update([](Config& c) {
+        c.discoveryBroadcastEnabled = false;
+        return true;
+    });
+    wakeDiscovery();
+    EXPECT(waitFor([] { return logsContain("Legacy UDP broadcast beacon disabled"); }, 1000ms));
+
+    const Clock::time_point t0 = Clock::now();
+    g_appRunning.store(false, std::memory_order_seq_cst);
+    wakeDiscovery();
+    disc.join();
+    EXPECT(Clock::now() - t0 < 500ms);
+    g_configStore.reset();
+}
+
+void testDatagramReceiverWakeFromLongWait() {
+    TEST("DatagramReceiver::wake immediately unblocks a 30 s receive()");
+    uint16_t port = 0;
+    SOCKET sock = bindLoopbackUdp(port);
+    EXPECT(sock != INVALID_SOCKET);
+    if (sock == INVALID_SOCKET) return;
+
+    DatagramReceiver rx(sock, 512, 30000);
+    std::atomic<int> rc{-99};
+    const Clock::time_point t0 = Clock::now();
+    std::thread reader([&] { rc.store(rx.receive(30000), std::memory_order_release); });
+
+    std::this_thread::sleep_for(60ms);
+    rx.wake();
+    reader.join();
+
+    EXPECT_EQ(rc.load(std::memory_order_acquire), -1);
+    EXPECT(Clock::now() - t0 < 500ms);
+    closesocket(sock);
+}
+
+void testReceiveWakeUnblocksBlockingRecvfrom() {
+    TEST("ReceiveWake::wake immediately unblocks blocking recvfrom with no SO_RCVTIMEO");
+    uint16_t port = 0;
+    SOCKET sock = bindLoopbackUdp(port);
+    EXPECT(sock != INVALID_SOCKET);
+    if (sock == INVALID_SOCKET) return;
+
+#ifndef _WIN32
+    timeval tv{};
+    socklen_t tvLen = sizeof(tv);
+    EXPECT_EQ(getsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, &tvLen), 0);
+    EXPECT_EQ(tv.tv_sec, 0);
+    EXPECT_EQ(tv.tv_usec, 0);
+#endif
+
+    ReceiveWake wake;
+    wake.arm(sock, port);
+
+    std::atomic<int> bytes{-99};
+    std::atomic<bool> done{false};
+    std::thread reader([&] {
+        uint8_t buf[64]{};
+        sockaddr_in from{};
+        socklen_t fromLen = sizeof(from);
+        const int n = recvfrom(sock, reinterpret_cast<char*>(buf), static_cast<int>(sizeof(buf)), 0,
+                               reinterpret_cast<sockaddr*>(&from), &fromLen);
+        bytes.store(n, std::memory_order_release);
+        wake.disarm();
+        done.store(true, std::memory_order_release);
+    });
+
+    std::this_thread::sleep_for(60ms);
+    const Clock::time_point wakeAt = Clock::now();
+    wake.wake();
+    const auto wakeTook = Clock::now() - wakeAt;
+    if (!done.load(std::memory_order_acquire)) {
+        // Guard against hanging forever if an external sandbox blocks loopback UDP.
+        closesocket(sock);
+        sock = INVALID_SOCKET;
+    }
+    reader.join();
+
+    EXPECT(bytes.load(std::memory_order_acquire) >= 0);
+    EXPECT(wakeTook < 500ms);
+    if (sock != INVALID_SOCKET) closesocket(sock);
+}
+
+} // namespace
+
+void logMsg(LogLevel, const std::string&, const std::string& message) {
+    std::lock_guard<std::mutex> lk(g_logMtx);
+    g_logs.push_back(message);
+}
+
+std::string ensureMachineId() { return "test-machine-id-0000"; }
+
+int main() {
+    return satellite::test::runMain("test_idle_wakeups", []() -> int {
+        if (sodium_init() < 0) return 1;
+        if (!netInit()) return 1;
+        testMaintenanceIdleSleepAndImmediateWake();
+        testDiscoveryIdleAndToggleWake();
+        testDatagramReceiverWakeFromLongWait();
+        testReceiveWakeUnblocksBlockingRecvfrom();
+        netShutdown();
+        return 0;
+    });
+}

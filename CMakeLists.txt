@@ -35,7 +35,8 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 if(WIN32)
-    add_compile_definitions(NOMINMAX CPPHTTPLIB_IDLE_INTERVAL_USECOND=100000)
+    add_compile_definitions(NOMINMAX CPPHTTPLIB_IDLE_INTERVAL_SECOND=0
+                            CPPHTTPLIB_IDLE_INTERVAL_USECOND=500000)
 endif()
 
 # MSVC links the static CRT everywhere: vcpkg's x64-windows-static packages
@@ -216,6 +217,7 @@ set(SATELLITE_MAC_SOURCES
     src/platform/macos/main.mm
     src/platform/macos/globals.cpp
     src/platform/macos/config.cpp
+    src/platform/macos/login_item.mm
     src/platform/posix/config_posix.cpp
     src/platform/posix/file_log.cpp
     src/core/config_io.cpp
@@ -428,9 +430,9 @@ if(WIN32)
     # Windows build path.
     if(MINGW)
         target_compile_options(satellite PRIVATE
-            -O2 -Wall -Wextra
+            -Wall -Wextra
             -fstack-protector-strong
-            -D_FORTIFY_SOURCE=2
+            $<$<NOT:$<CONFIG:Debug>>:-D_FORTIFY_SOURCE=2>
             -Wformat -Wformat-security
         )
         target_link_options(satellite PRIVATE
@@ -442,7 +444,7 @@ if(WIN32)
         )
     elseif(MSVC)
         target_compile_options(satellite PRIVATE
-            /O2 /W4 /permissive-
+            /W4 /permissive-
             /GS                # stack-buffer security check
             /guard:cf          # Control Flow Guard
             /Qspectre          # Spectre v1 mitigations
@@ -493,6 +495,7 @@ elseif(APPLE)
     # on a freed object, 31 s after launch, at the first update check.
     set_source_files_properties(
         src/platform/macos/main.mm
+        src/platform/macos/login_item.mm
         src/platform/macos/tray.mm
         src/platform/macos/updater_adapter.mm
         PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
@@ -563,6 +566,10 @@ elseif(APPLE)
     target_link_libraries(satellite PRIVATE
         "-framework AppKit"
         "-framework Foundation"
+        # Login item registration (src/platform/macos/login_item.mm):
+        # SMAppService.mainApp for signed .app bundles on macOS 13+.
+        "-framework ServiceManagement"
+        "-framework Security"
         # Pairing-request banners (src/platform/macos/tray.mm): the
         # UNUserNotificationCenter API, which needs the bundle identifier the
         # MACOSX_BUNDLE properties below give the .app.
@@ -572,16 +579,18 @@ elseif(APPLE)
         "-framework CoreFoundation"
     )
 
-    target_compile_options(satellite PRIVATE -O2 -Wall -Wextra)
+    target_compile_options(satellite PRIVATE -Wall -Wextra)
 
     # Keep the MACOSX_BUNDLE wrapper but drop the .app next to the source tree,
     # matching the Windows build's output convention.
     set_target_properties(satellite PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/Info.plist.in"
         MACOSX_BUNDLE_BUNDLE_NAME "Satellite"
         MACOSX_BUNDLE_GUI_IDENTIFIER "com.tinkernorth.satellite"
         MACOSX_BUNDLE_BUNDLE_VERSION "${SATELLITE_VERSION}"
         MACOSX_BUNDLE_SHORT_VERSION_STRING "${SATELLITE_VERSION}"
+        MACOSX_BUNDLE_COPYRIGHT "Copyright (c) 2026 TinkerNorth"
     )
 
     # Copy the web UI into the .app so the server can serve it from
@@ -734,7 +743,7 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         message(STATUS "satellite: pkg-config missing; building headless (no tray icon).")
     endif()
 
-    target_compile_options(satellite PRIVATE -O2 -Wall -Wextra)
+    target_compile_options(satellite PRIVATE -Wall -Wextra)
 
     set_target_properties(satellite PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
@@ -1018,9 +1027,9 @@ enable_testing()
 # /W4 for MSVC. Warnings-as-errors comes from the presets, as for the app.
 function(satellite_test_warnings name)
     if(MSVC)
-        target_compile_options(${name} PRIVATE /O2 /W4)
+        target_compile_options(${name} PRIVATE /W4)
     else()
-        target_compile_options(${name} PRIVATE -O2 -Wall -Wextra)
+        target_compile_options(${name} PRIVATE -Wall -Wextra)
     endif()
 endfunction()
 
@@ -1168,6 +1177,7 @@ function(satellite_link_sodium name)
 endfunction()
 
 satellite_add_pure_test(test_pointer_frame tests/test_pointer_frame.cpp)
+satellite_add_pure_test(test_tray_status tests/test_tray_status.cpp)
 satellite_add_pure_test(test_ipv4_util tests/test_ipv4_util.cpp)
 satellite_add_pure_test(test_semver tests/test_semver.cpp)
 satellite_add_pure_test(test_mdns_rejoin tests/test_mdns_rejoin.cpp)
@@ -1240,6 +1250,8 @@ satellite_add_pure_test(test_event_broadcaster_plain tests/test_event_broadcaste
 target_link_libraries(test_event_broadcaster_plain PRIVATE Threads::Threads)
 satellite_add_pure_test(test_backend_registry tests/test_backend_registry.cpp
     src/core/backend_registry.cpp)
+satellite_add_pure_test(test_backend_probe_cache tests/test_backend_probe_cache.cpp)
+target_link_libraries(test_backend_probe_cache PRIVATE Threads::Threads)
 satellite_add_pure_test(test_driver_inf tests/test_driver_inf.cpp)
 satellite_add_pure_test(test_gamepad_mux tests/test_gamepad_mux.cpp)
 
@@ -1363,6 +1375,60 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_compile_definitions(test_client_adapter PRIVATE _WIN32_WINNT=0x0A00)
         target_link_libraries(test_client_adapter PRIVATE ws2_32)
     endif()
+
+    add_executable(test_idle_wakeups
+        tests/test_idle_wakeups.cpp
+        src/net/receiver.cpp
+        src/net/receive_wake.cpp
+        src/net/datagram_receiver.cpp
+        src/net/inner_dispatch.cpp
+        src/net/session_crypto.cpp
+        src/net/discovery.cpp
+        src/adapters/client_adapter.cpp
+        ${SATELLITE_CORE_SOURCES}
+    )
+    if(WIN32)
+        target_include_directories(test_idle_wakeups PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/windows
+        )
+        target_include_directories(test_idle_wakeups SYSTEM PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/lib
+            ${CMAKE_CURRENT_SOURCE_DIR}/vigem/include
+        )
+        target_compile_definitions(test_idle_wakeups PRIVATE
+            _WIN32_WINNT=0x0A00
+            CPPHTTPLIB_NO_EXCEPTIONS
+            SATELLITE_BUILD_TESTS
+        )
+        target_link_libraries(test_idle_wakeups PRIVATE ws2_32 avrt)
+        if(MINGW)
+            target_link_options(test_idle_wakeups PRIVATE -static)
+        endif()
+    else()
+        if(APPLE)
+            set(SATELLITE_IDLE_TEST_PLATFORM macos)
+        else()
+            set(SATELLITE_IDLE_TEST_PLATFORM linux)
+        endif()
+        target_include_directories(test_idle_wakeups PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/${SATELLITE_IDLE_TEST_PLATFORM}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/posix
+        )
+        target_include_directories(test_idle_wakeups SYSTEM PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/lib
+        )
+        target_compile_definitions(test_idle_wakeups PRIVATE
+            CPPHTTPLIB_NO_EXCEPTIONS
+            SATELLITE_BUILD_TESTS
+        )
+    endif()
+    satellite_test_warnings(test_idle_wakeups)
+    satellite_link_sodium(test_idle_wakeups)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_idle_wakeups PRIVATE Threads::Threads)
+    add_test(NAME idle_wakeups COMMAND test_idle_wakeups)
 endif()
 
 if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -1683,6 +1749,12 @@ target_compile_definitions(test_dashboard_contract PRIVATE
 )
 target_link_libraries(test_dashboard_contract PRIVATE Threads::Threads)
 
+find_program(SATELLITE_NODE node)
+if(SATELLITE_NODE)
+    add_test(NAME web_ui_perf
+             COMMAND ${SATELLITE_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_web_ui_perf.mjs)
+endif()
+
 satellite_add_pure_test(test_httplib_idle tests/test_httplib_idle.cpp)
 target_compile_definitions(test_httplib_idle PRIVATE CPPHTTPLIB_NO_EXCEPTIONS)
 target_link_libraries(test_httplib_idle PRIVATE Threads::Threads)
@@ -1825,6 +1897,7 @@ if(APPLE)
     target_compile_definitions(test_macos_platform PRIVATE
         CPPHTTPLIB_NO_EXCEPTIONS
         SATELLITE_BUILD_TESTS
+        MACOS_INFO_PLIST_IN="${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/Info.plist.in"
     )
     satellite_test_warnings(test_macos_platform)
     satellite_link_sodium(test_macos_platform)
@@ -1859,6 +1932,30 @@ if(APPLE)
     )
     add_test(NAME mac_hid_smoke COMMAND test_mac_hid_smoke)
     set_tests_properties(mac_hid_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
+    # Non-skipping lock-law guardrail for macOS: pins zero tracked mutex
+    # acquisitions on the Receive role across MacHidGamepadAdapter's fixed
+    # slot table without requiring the virtual HID entitlement.
+    add_executable(test_mac_hid_lockfree
+        tests/test_mac_hid_lockfree.cpp
+        src/platform/macos/mac_hid_gamepad_adapter.cpp
+    )
+    target_include_directories(test_mac_hid_lockfree PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/macos
+    )
+    target_compile_definitions(test_mac_hid_lockfree PRIVATE
+        SATELLITE_BUILD_TESTS
+        SATELLITE_LOCK_STATS
+    )
+    satellite_test_warnings(test_mac_hid_lockfree)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_mac_hid_lockfree PRIVATE
+        Threads::Threads
+        "-framework IOKit"
+        "-framework CoreFoundation"
+    )
+    add_test(NAME mac_hid_lockfree COMMAND test_mac_hid_lockfree)
 endif()
 
 # Exercises the Windows-only adapters that don't need a desktop session,

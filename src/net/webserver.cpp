@@ -4,6 +4,7 @@
 // (loopback web UI + admin API) and routes_client.cpp (sender-facing HTTPS
 // API), with the helpers both share in routes_common.cpp (D10 decomposition).
 #include "webserver.h"
+#include "event_stream.h"
 #include "routes_admin.h"
 #include "routes_client.h"
 #include "tls.h"
@@ -21,7 +22,12 @@ void openClientServer(HttpServers& servers) {
     if (!servers.client->is_valid()) {
         logMsg(LogLevel::ERR, "client", "TLS server context invalid; client API disabled");
         servers.client.reset();
+        return;
     }
+    servers.client->new_task_queue = [] {
+        return new httplib::ThreadPool(satellite::CLIENT_HTTP_BASE_THREADS,
+                                       satellite::CLIENT_HTTP_MAX_THREADS);
+    };
 }
 
 void stopHttpServers(HttpServers& servers) {

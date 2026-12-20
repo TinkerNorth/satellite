@@ -233,15 +233,15 @@ Linux-only suites build only there).
 
 | Area | Suites |
 |---|---|
-| Sessions and the hot path | `session_service`, `session_hot_path`, `session_topology`, `hot_table`, `lock_laws`, `tracked_mutex`, `gamepad_mux`, `receiver`, `udp_receive`, `input_report`, `pointer_frame`, `unknown_token_log`, `wire_stats` |
+| Sessions and the hot path | `session_service`, `session_hot_path`, `session_topology`, `hot_table`, `lock_laws`, `tracked_mutex`, `gamepad_mux`, `receiver`, `udp_receive`, `idle_wakeups`, `input_report`, `pointer_frame`, `unknown_token_log`, `wire_stats` |
 | Wire and crypto | `session_crypto`, `pairing`, `pin_rotation`, `byte_order`, `byte_boundaries`, `hex`, `codecs`, `sony_buttons`, `descriptor_json`, `origin_guard` |
 | Discovery and identity | `mdns_protocol`, `mdns_rejoin`, `discovery`, `machine_id`, `network_info`, `ipv4_util`, `single_instance` |
-| Routes and the dashboard | `routes_client`, `routes_admin`, `catalog`, `status_json`, `event_stream`, `event_broadcaster`, `dashboard_contract`, `debug_ui_contract`, `update_ui_contract`, `httplib_idle` |
+| Routes and the dashboard | `routes_client`, `routes_admin`, `catalog`, `status_json`, `event_stream`, `event_broadcaster`, `dashboard_contract`, `debug_ui_contract`, `update_ui_contract`, `web_ui_perf`, `httplib_idle` |
 | Configuration and logging | `config_json`, `config_store`, `config_patch`, `config_effects`, `json`, `log_queue`, `log_ring`, `log_writer`, `crash_reporting` |
 | Controller database and diagnostics | `controller_db`, `controller_db_adapter`, `controller_db_service`, `controller_db_future`, `controller_activity`, `connection_diagnostics`, `diagnostics_bundle`, `firewall_status` |
 | Updater | `update_service`, `github_release`, `semver`, `linux_upgrade_commands`, `package_format` |
 | Audio | `audio_resampler`, `audio_jitter`, `audio_guard_worker`, `audio_default_guard`, `opus_codec`, `haptic_envelope`, `client_adapter` |
-| Backends | `backend_registry`, `vigem_adapter`, `hidmaestro_adapter`, `hidmaestro_helper_client`, `hidmaestro_report`, `hidmaestro_version`, `hidmaestro_wire`, `hidmaestro_audio_wire`, `hidmaestro_device_watch`, `driver_inf`, `windows_devnode_probe`, `macos_ds4_report`, `mac_hid_smoke`, `uinput_smoke` |
+| Backends | `backend_registry`, `backend_probe_cache`, `vigem_adapter`, `hidmaestro_adapter`, `hidmaestro_helper_client`, `hidmaestro_report`, `hidmaestro_version`, `hidmaestro_wire`, `hidmaestro_audio_wire`, `hidmaestro_device_watch`, `driver_inf`, `windows_devnode_probe`, `macos_ds4_report`, `mac_hid_lockfree`, `mac_hid_smoke`, `uinput_smoke` |
 | Platforms | `windows_platform`, `linux_platform`, `macos_platform`, `tray_indicator` |
 | Tools | `pause_detector` (the XInput monitor's bookkeeping) |
 
@@ -514,26 +514,63 @@ queue, so that the server stopping closes the broadcaster and wakes every
 waiting stream; `listen` would otherwise wait for streams that have no reason
 to end.
 
-### Idle wakeups
+### Idle wakeups and bounded HTTP pools
 
-httplib's accept loop waits on its listening socket with a timeout, and on
-Windows that timeout defaults to 1 ms, so each idle server (the admin UI and
-the client API) woke about a thousand times a second to find nothing. CMake
-defines `CPPHTTPLIB_IDLE_INTERVAL_USECOND` as 100000 for every Windows target,
-so an idle server wakes about ten times a second. The macro is read in one
-place, `Server::listen_internal`: it is that `select`'s timeout, and the
-cadence of the task queue's `on_idle()`, which the vendored thread pool does
-not implement. A connection still wakes the accept at once, so accept latency
-is unchanged, and `Server::stop()` closes the listening socket, which ended
-the wait at once on the machine this was measured on (the idle test prints
-the stop time: under a millisecond), so the longer interval cost no shutdown
-time there; the most it could add elsewhere is one period, 100 ms. Keep-alive
-does not depend on it (an idle keep-alive connection polls with its own
-`CPPHTTPLIB_KEEPALIVE_TIMEOUT_CHECK_INTERVAL_USECOND`, 10 ms, untouched), and
-neither does the dashboard's event stream. Off Windows the default is 0, which
-makes the accept loop block in `accept` and never wake, so the definition is
-Windows-only: setting it there would turn a blocking accept into polling.
-`tests/test_httplib_idle.cpp` counts an idle server's wakeups.
+When Satellite sits idle in the system tray with zero active controllers,
+every long-lived thread obeys an event-driven near-0 Hz idle discipline:
+
+- **UDP receiver (`net/receiver.cpp`)**: blocks indefinitely in `recvfrom` on
+  both Windows and POSIX (no `SO_RCVTIMEO` spin) and wakes immediately on
+  shutdown via `ReceiveWake` (`net/receive_wake.cpp`).
+- **Windows system timer (`platform/windows/main.cpp`)**: `timeBeginPeriod(1)`
+  is acquired dynamically via an RAII guard only while at least one virtual pad
+  is active (`0 -> >0`) and released immediately when the last pad unplugs
+  (`>0 -> 0`), keeping the host OS timer at its default tick while idle.
+- **Maintenance thread (`net/receiver.cpp`)**: sleeps indefinitely on a
+  counting semaphore (`wakeMaintenance()`) when zero sessions exist and no
+  unknown-token burst is active, waking immediately on session creation or
+  shutdown.
+- **Log writer (`core/log_writer.cpp`)**: when the queue is empty and flushed,
+  blocks until the next local midnight rotation boundary and wakes immediately
+  on log submission, flush, or stop.
+- **Legacy discovery beacon (`net/discovery.cpp`)**: waits indefinitely on a
+  condition variable when disabled (0 Hz), or sleeps in a single 2 s `wait_for`
+  when enabled, woken immediately via `wakeDiscovery()` on config toggle or
+  shutdown.
+- **mDNS responder (`net/mdns_responder.cpp`, `net/datagram_receiver.cpp`)**:
+  waits on socket + wake-pipe/event with timeout set to the next 30 s rejoin
+  deadline (~0.03 Hz idle), caching the resolved local IPv4 until rejoin or
+  network change.
+- **Network-change watchers (`platform/windows/main.cpp`,
+  `platform/linux/main.cpp`)**: block indefinitely on `[ov.hEvent, stopEvent]`
+  (`WaitForMultipleObjects(..., INFINITE)`) on Windows and
+  `[netlinkFd, wakePipe]` (`poll(..., -1)`) on Linux (0 Hz idle).
+- **Native system trays (`platform/*/tray*`)**: driven by state-change
+  notifications (`ConfigStore`, `SessionService`, `UpdateService`, pairing,
+  listening state, and Windows `WM_SETTINGCHANGE`), with zero periodic timers
+  while idle (a temporary 2 s countdown timer runs only while a pairing prompt
+  is actively pending).
+- **HTTP servers (`net/webserver.cpp`, `net/event_stream.cpp`, `CMakeLists.txt`)**:
+  on Windows, `CPPHTTPLIB_IDLE_INTERVAL_SECOND=0` /
+  `CPPHTTPLIB_IDLE_INTERVAL_USECOND=500000` sets a 500 ms (2 Hz) safety bound
+  on `select` — 5× quieter than the prior 100 ms interval while staying strictly
+  inside the 1 s shutdown budget even when `closesocket()` does not interrupt
+  `WSAPoll`; off Windows, the default 0 uses a blocking `accept`. Both servers
+  install bounded thread pools
+  (`ADMIN_HTTP_BASE_THREADS=2..ADMIN_HTTP_MAX_THREADS=16` on admin;
+  `CLIENT_HTTP_BASE_THREADS=1..CLIENT_HTTP_MAX_THREADS=8` on client) so idle
+  thread count and virtual stack reservation stay minimal while bursting cleanly
+  for concurrent SSE streams and API traffic.
+- **Windows backend probe cache (`core/backend_probe_cache.h`,
+  `platform/windows/gamepad_backend.cpp`)**: caches `SetupDi` + `ViGEmBus`
+  probe results for 15 s (`TimedProbeCache`) and invalidates explicitly on
+  `WM_DEVICECHANGE`, backend open/plug/unplug failure, driver install, or
+  `/api/backend/status?refresh=1`, eliminating 1–3 Hz kernel driver scans while
+  the dashboard is open.
+
+`tests/test_httplib_idle.cpp`, `tests/test_idle_wakeups.cpp`,
+`tests/test_log_writer.cpp`, `tests/test_backend_probe_cache.cpp`, and
+`tests/test_event_stream.cpp` enforce these invariants.
 
 ## Thread Safety
 
@@ -1059,8 +1096,8 @@ adapters rely on them instead of locking against one another's calls:
    `backendIdForSerial`, `isBusOpen` and `supportsMotionForType` may come
    from any thread.
 
-On top of those, the ViGEm, HIDMaestro and uinput adapters keep four
-rules, and the macOS adapter keeps the first and the last:
+On top of those, all four adapters — ViGEm, HIDMaestro, Linux uinput, and
+macOS `MacHidGamepadAdapter` — keep four rules:
 
 1. No adapter mutex is held across a blocking call: a driver IOCTL that
    waits (plug, unplug, wait-device-ready, the version check), helper
@@ -1073,8 +1110,16 @@ rules, and the macOS adapter keeps the first and the last:
    submit: the receive thread for the input submits, the mic worker for
    the mic. The bus handle is read through an atomic, and
    every field another thread reads (`plugged`, and what `motionBackendOk`
-   reads: ViGEm's DS4 flag and EX latch, uinput's motion-node flag) is an
-   atomic.
+   reads: ViGEm's DS4 flag and EX latch, uinput's motion-node flag, macOS's
+   `isDS4` flag in its fixed `SlotTable`) is an atomic. On Linux, motion,
+   touchpad, and pointer submits batch all `input_event`s into a single
+   `write()` syscall per packet, and `submitBattery()` records into a
+   lock-free per-slot atomic mailbox flushed lazily on the maintenance thread
+   only when values change (zero filesystem I/O on Receive). On Windows,
+   `HidMaestroAdapter`'s output and audio loops cache callbacks behind atomic
+   generation counters (taking `hidmaestro.bus` zero times in steady state),
+   and the C# helper suppresses all-zero digital silence before writing to
+   shared memory or ringing Win32 doorbells.
 3. HIDMaestro's idle re-publish is the one other writer of a slot's input
    section. It and the submits exclude each other per slot with a
    `std::atomic_flag`: a submit takes it with `test_and_set(acquire)` in a
@@ -1378,10 +1423,6 @@ to release (see `tools/bench/README.md`).
 
 Not done yet:
 
-- Lock-free submits on macOS: `MacHidGamepadAdapter` still runs every
-  submit under its mutex, so a submit there can wait behind another
-  serial's submit or a plug's priming report (the backend is inert
-  without the HID virtual-device entitlement).
 - Coalescing of queued frames: after a stall the receive thread replays
   the backlog frame by frame instead of skipping to each pad's newest
   report.

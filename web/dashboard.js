@@ -1,5 +1,9 @@
 let eventSource = null;
 let ssePausedWhileHidden = false;
+let dashboardActive = false;
+let lastPinState = null;
+let lastPairRequests = null;
+let deviceListRenderQueued = false;
 
 // Disable a button and swap its contents for a spinner (+ optional label).
 // Returns a restorer to call once the request settles.
@@ -466,40 +470,110 @@ function initDashboard() {
     const devList = document.getElementById('device-list');
     if (devList) devList.addEventListener('click', handleDeviceListClick);
     const ctrlList = document.getElementById('controller-list');
-    if (ctrlList) ctrlList.addEventListener('click', handleControllerListClick);
+    if (ctrlList) {
+      ctrlList.addEventListener('click', handleControllerListClick);
+      ctrlList.addEventListener('error', (e) => {
+        const img = e.target;
+        if (img && img.tagName === 'IMG' && img.classList.contains('ctrl-type-icon') &&
+            !img.dataset.fallbackApplied) {
+          img.dataset.fallbackApplied = '1';
+          img.src = 'img/icons/gamepad_outline.svg';
+        }
+      }, true);
+    }
     const pairList = document.getElementById('pair-request-list');
     if (pairList) pairList.addEventListener('click', handlePairRequestClick);
     const driverActs = document.getElementById('driver-banner-actions');
     if (driverActs) driverActs.addEventListener('click', handleDriverBannerClick);
+    const guideToggle = document.getElementById('backend-guide-toggle');
+    if (guideToggle) guideToggle.addEventListener('click', toggleBackendGuide);
+    const guideEl = document.getElementById('backend-guide');
+    if (guideEl) guideEl.addEventListener('click', handleBackendGuideClick);
+    const copyPinBtn = document.getElementById('btn-copy-pin');
+    if (copyPinBtn) {
+      copyPinBtn.addEventListener('click', () => {
+        const cur = document.getElementById('pin-current');
+        const pin = cur ? cur.textContent.trim() : '';
+        if (pin && pin !== '-') copyTextWithFeedback(pin, t('pin.copied'));
+      });
+    }
+    const copyLanBtn = document.getElementById('btn-copy-lan');
+    if (copyLanBtn) {
+      copyLanBtn.addEventListener('click', () => {
+        const lan = document.getElementById('host-lan-address');
+        const addr = lan ? lan.textContent.trim() : '';
+        if (addr && addr !== '-') copyTextWithFeedback(addr, t('dashboard.host.lan-copied'));
+      });
+    }
     const forgetCancel = document.getElementById('forget-modal-cancel');
     if (forgetCancel) forgetCancel.addEventListener('click', () => closeModal('forget-device-modal'));
     const forgetConfirm = document.getElementById('forget-modal-confirm');
     if (forgetConfirm) forgetConfirm.addEventListener('click', confirmForgetDevice);
     dashboardListenersWired = true;
   }
-  startSSE();
+  dashboardActive = true;
+  ensureSSE();
+  if (lastConnections) updateConnections(lastConnections);
+  if (g_lastDevices) renderDeviceList();
+  if (lastPinState) updatePinPanel(lastPinState);
+  if (lastPairRequests) updatePairRequests(lastPairRequests);
+  if (lastPrimaryBackend || lastBackends) {
+    renderBackendAlert(lastPrimaryBackend);
+    renderDriverBanner();
+  }
   loadDevices();
   checkBackendStatus();
   startDriverPolling();
   dashRenderNetWarning();
 }
 
+function leaveDashboard() {
+  dashboardActive = false;
+  stopDriverPolling();
+}
+
 let driverPollTimer = null;
 const DRIVER_POLL_MS = 15000;
 
 function startDriverPolling() {
-  if (driverPollTimer) return;
+  if (driverPollTimer || !dashboardActive || document.hidden) return;
   driverPollTimer = setInterval(() => {
-    const view = document.getElementById('view-dashboard');
-    if (!view || view.style.display === 'none') return;
+    if (!dashboardActive || document.hidden) return;
     checkBackendStatus();
   }, DRIVER_POLL_MS);
 }
 
+function stopDriverPolling() {
+  if (driverPollTimer) {
+    clearInterval(driverPollTimer);
+    driverPollTimer = null;
+  }
+}
+
+function scheduleDeviceListRender() {
+  if (!dashboardActive || deviceListRenderQueued) return;
+  deviceListRenderQueued = true;
+  queueMicrotask(() => {
+    deviceListRenderQueued = false;
+    if (dashboardActive) renderDeviceList();
+  });
+}
+
 async function dashRenderNetWarning() {
   const el = document.getElementById('dash-net-notice');
-  if (!el) return;
   const d = await getNetInfo();
+  const lanRow = document.getElementById('host-lan-row');
+  const lanAddr = document.getElementById('host-lan-address');
+  if (lanRow && lanAddr) {
+    if (d && d.lanIp) {
+      const clientPort = (d.ports && d.ports.client) || 9443;
+      patchText(lanAddr, d.lanIp + ':' + clientPort);
+      patchDisplay(lanRow, '');
+    } else {
+      patchDisplay(lanRow, 'none');
+    }
+  }
+  if (!el) return;
   let msg = '';
   if (d && d.category === 'public' && !d.allowPublic) {
     msg = t('dash.net.public');
@@ -509,7 +583,7 @@ async function dashRenderNetWarning() {
   }
   if (msg) {
     el.innerHTML = esc(msg) +
-      ' <a href="/settings" onclick="navigate(\'/settings\');return false;">' +
+      ' <a href="/settings" data-nav="/settings">' +
       esc(t('dash.net.open-settings')) + '</a>';
     el.classList.add('show');
   } else {
@@ -560,17 +634,18 @@ function startSSE() {
       const d = JSON.parse(e.data);
       g_lastConnections = d;
       updateConnections(d);
-      renderDeviceList();
+      scheduleDeviceListRender();
       window.__activeConnectionCount = (d.connections || []).length;
     } catch (err) { /* ignore */ }
   });
 
   // The device list needs both this and `connections` to render one row each.
+  // Coalesce both events from the same SSE frame into one DOM render.
   eventSource.addEventListener('devices', (e) => {
     onAnyMessage();
     try {
       g_lastDevices = JSON.parse(e.data);
-      renderDeviceList();
+      scheduleDeviceListRender();
     } catch (err) { /* ignore */ }
   });
 
@@ -629,8 +704,13 @@ function ensureSSE() {
 }
 
 function onSseVisibilityChange() {
-  if (document.hidden) pauseSSE();
-  else resumeSSE();
+  if (document.hidden) {
+    stopDriverPolling();
+    pauseSSE();
+  } else {
+    resumeSSE();
+    if (dashboardActive) startDriverPolling();
+  }
 }
 
 function pauseSSE() {
@@ -656,108 +736,113 @@ function updateStatus(d) {
   }
 }
 
-// Write markup only when it changed, else the SMIL charging-battery icon
-// restarts its loop on every SSE tick.
-function setHTML(el, html) {
-  if (el.__html === html) return;
-  el.__html = html;
-  el.innerHTML = html;
-}
-
 function updateSlotMeter(usedSlots, maxSlots) {
   const cap = maxSlots || 16;
   const used = Math.max(0, Math.min(cap, usedSlots || 0));
+  if (typeof updateShellStatus === 'function') {
+    updateShellStatus({ usedSlots: used, maxSlots: cap });
+  }
+  if (!dashboardActive) return;
   const label = used + ' / ' + cap;
   const countEl = document.getElementById('controller-count');
-  if (countEl) countEl.textContent = label;
+  patchText(countEl, label);
   const meterEl = document.getElementById('controller-slot-meter');
   const fillEl = document.getElementById('controller-slot-meter-fill');
   if (meterEl) {
-    meterEl.setAttribute('aria-valuenow', String(used));
-    meterEl.setAttribute('aria-valuemax', String(cap));
-    meterEl.setAttribute('aria-valuetext', label);
+    const usedStr = String(used);
+    const capStr = String(cap);
+    if (meterEl.getAttribute('aria-valuenow') !== usedStr) meterEl.setAttribute('aria-valuenow', usedStr);
+    if (meterEl.getAttribute('aria-valuemax') !== capStr) meterEl.setAttribute('aria-valuemax', capStr);
+    if (meterEl.getAttribute('aria-valuetext') !== label) meterEl.setAttribute('aria-valuetext', label);
   }
   if (fillEl) {
-    fillEl.style.width = (cap > 0 ? (used / cap) * 100 : 0) + '%';
-  }
-  if (typeof updateShellStatus === 'function') {
-    updateShellStatus({ usedSlots: used, maxSlots: cap });
+    const width = (cap > 0 ? (used / cap) * 100 : 0) + '%';
+    if (fillEl.style.width !== width) fillEl.style.width = width;
   }
 }
 
 function updateConnections(d) {
   lastConnections = d;
-  const ctrlEl = document.getElementById('controller-list');
-
   if (!d.connections || d.connections.length === 0) {
+    updateSlotMeter(0, (d && d.maxControllers) || 16);
+    if (!dashboardActive) return;
+    const ctrlEl = document.getElementById('controller-list');
     if (ctrlEl) setHTML(ctrlEl, '<p class="hint">' + esc(t('controllers.empty')) + '</p>');
-    updateSlotMeter(0, d.maxControllers || 16);
     return;
   }
 
-  if (ctrlEl) {
-    const allCtrls = [];
-    d.connections.forEach(c => {
-      c.controllers.forEach(ctrl => {
-        allCtrls.push({ ...ctrl, deviceName: c.deviceName, connectionId: c.connectionId,
-                        connState: c.state || 'active' });
-      });
+  updateSlotMeter(d.totalControllers || 0, d.maxControllers || 16);
+  if (!dashboardActive) return;
+
+  const ctrlEl = document.getElementById('controller-list');
+  if (!ctrlEl) return;
+
+  const allCtrls = [];
+  d.connections.forEach(c => {
+    c.controllers.forEach(ctrl => {
+      allCtrls.push({ ...ctrl, deviceName: c.deviceName, connectionId: c.connectionId,
+                      connState: c.state || 'active' });
     });
-    if (allCtrls.length === 0) {
-      setHTML(ctrlEl, '<p class="hint">' + esc(t('controllers.empty')) + '</p>');
-    } else {
-      setHTML(ctrlEl, allCtrls.map(ctrl => {
-        // pluggedIn is adapter truth (a virtual device exists now), not an
-        // inference from the serial number.
-        const ok = ctrl.pluggedIn;
-        const ctrlLabel = ctrl.controllerTypeLabel || 'Xbox';
-        // Server-resolved; deriving an asset path from the wire type drifts off the artwork.
-        const ctrlArt = ctrl.catalogSlug || 'xbox360';
-        const m = motionCopy(motionStateId(ctrl));
-        const bat = batteryChip(ctrl);
-        const tp = touchpadChip(ctrl);
-        const lb = lightbarChip(ctrl);
-        // Falls back to live/failed since the server only stamps live/detached
-        // today (see ControllerState in types.h).
-        const stateKey = ctrl.state || (ok ? 'live' : 'failed');
-        const stateText = controllerStateLabel(stateKey);
-        const ctrlHeading = t('controllers.controller-num', [ctrl.controllerIndex]);
-        const serialLabel = t('controllers.serial');
-        const backendChip = ctrl.backend
-          ? ` <span class="meta-chip meta-chip-primary" title="${esc(t('controllers.backend.tip', [ctrl.backend]))}">${esc(ctrl.backend)}</span>`
-          : '';
-        // A pad on a stalling connection is about to die with it; tag the row
-        // so it can't masquerade as a healthy duplicate.
-        const staleTag = ctrl.connState === 'notResponding'
-          ? ` <span class="device-state state-notResponding">${esc(deviceLinkStateLabel('notResponding'))}</span>`
-          : '';
-        return `
-        <div class="ctrl-item">
-          <div class="ctrl-row">
-            <img class="ctrl-type-icon" src="img/icons/ctrl-${esc(ctrlArt)}.svg" alt="${esc(ctrlLabel)}" title="${esc(ctrlLabel)}"
-                 onerror="this.onerror=null;this.src='img/icons/gamepad_outline.svg'">
-            <div class="ctrl-info">
-              <span class="ctrl-name"><span class="ctrl-dot ${controllerDotClass(ok, stateKey)}"></span>${esc(ctrlHeading)} · ${esc(ctrlLabel)}${backendChip}${staleTag}</span>
-              <span class="ctrl-meta">${esc(ctrl.deviceName)} · ${esc(serialLabel)} ${ctrl.serialNo} · <span class="ctrl-state state-${esc(stateKey)}">${esc(stateText)}</span>${controllerNotes(ctrl)}</span>
-              <span class="ctrl-meta ctrl-last-output">${esc(lastGameOutputText(ctrl))}</span>
-              <div class="ctrl-test-row">
-                <button class="btn btn-save btn-test" type="button" data-act="test-controller" data-conn-id="${esc(ctrl.connectionId)}" data-idx="${ctrl.controllerIndex}" title="${esc(t('controllers.test.hint'))}">${esc(t('controllers.test'))}</button>
-                ${testChipsHtml(ctrl.connectionId, ctrl.controllerIndex)}
-              </div>
-            </div>
-          </div>
-          <div class="ctrl-chips">
-            <span class="ctrl-battery ${bat.cls}" title="${esc(bat.title)}"><img class="ctrl-battery-icon" src="img/icons/${esc(bat.icon)}" alt="">${esc(bat.text)}</span>
-            <span class="ctrl-motion ${m.cls}" title="${esc(m.title)}">${esc(m.text)}</span>
-            <span class="ctrl-touchpad ${tp.cls}" title="${esc(tp.title)}">${esc(tp.text)}</span>
-            <span class="ctrl-lightbar ${lb.cls}" title="${esc(lb.title)}">${lb.swatch ? `<span class="lightbar-swatch" style="background:${esc(lb.swatch)}"></span>` : ''}${esc(lb.text)}</span>
-          </div>
-        </div>`;
-      }).join(''));
-    }
+  });
+  if (allCtrls.length === 0) {
+    setHTML(ctrlEl, '<p class="hint">' + esc(t('controllers.empty')) + '</p>');
+    return;
   }
 
-  updateSlotMeter(d.totalControllers || 0, d.maxControllers || 16);
+  // Relative timestamps ("5s ago") are patched in-place after setHTML so a
+  // ticking clock never invalidates the memoized HTML and rebuilds the list.
+  setHTML(ctrlEl, allCtrls.map(ctrl => {
+    // pluggedIn is adapter truth (a virtual device exists now), not an
+    // inference from the serial number.
+    const ok = ctrl.pluggedIn;
+    const ctrlLabel = ctrl.controllerTypeLabel || 'Xbox';
+    // Server-resolved; deriving an asset path from the wire type drifts off the artwork.
+    const ctrlArt = ctrl.catalogSlug || 'xbox360';
+    const m = motionCopy(motionStateId(ctrl));
+    const bat = batteryChip(ctrl);
+    const tp = touchpadChip(ctrl);
+    const lb = lightbarChip(ctrl);
+    // Falls back to live/failed since the server only stamps live/detached
+    // today (see ControllerState in types.h).
+    const stateKey = ctrl.state || (ok ? 'live' : 'failed');
+    const stateText = controllerStateLabel(stateKey);
+    const ctrlHeading = t('controllers.controller-num', [ctrl.controllerIndex]);
+    const serialLabel = t('controllers.serial');
+    const backendChip = ctrl.backend
+      ? ` <span class="meta-chip meta-chip-primary" title="${esc(t('controllers.backend.tip', [ctrl.backend]))}">${esc(ctrl.backend)}</span>`
+      : '';
+    // A pad on a stalling connection is about to die with it; tag the row
+    // so it can't masquerade as a healthy duplicate.
+    const staleTag = ctrl.connState === 'notResponding'
+      ? ` <span class="device-state state-notResponding">${esc(deviceLinkStateLabel('notResponding'))}</span>`
+      : '';
+    return `
+    <div class="ctrl-item">
+      <div class="ctrl-row">
+        <img class="ctrl-type-icon" src="img/icons/ctrl-${esc(ctrlArt)}.svg" alt="${esc(ctrlLabel)}" title="${esc(ctrlLabel)}">
+        <div class="ctrl-info">
+          <span class="ctrl-name"><span class="ctrl-dot ${controllerDotClass(ok, stateKey)}"></span>${esc(ctrlHeading)} · ${esc(ctrlLabel)}${backendChip}${staleTag}</span>
+          <span class="ctrl-meta">${esc(ctrl.deviceName)} · ${esc(serialLabel)} ${ctrl.serialNo} · <span class="ctrl-state state-${esc(stateKey)}">${esc(stateText)}</span>${controllerNotes(ctrl)}</span>
+          <span class="ctrl-meta ctrl-last-output"></span>
+          <div class="ctrl-test-row">
+            <button class="btn btn-save btn-test" type="button" data-act="test-controller" data-conn-id="${esc(ctrl.connectionId)}" data-idx="${ctrl.controllerIndex}" title="${esc(t('controllers.test.hint'))}">${esc(t('controllers.test'))}</button>
+            ${testChipsHtml(ctrl.connectionId, ctrl.controllerIndex)}
+          </div>
+        </div>
+      </div>
+      <div class="ctrl-chips">
+        <span class="ctrl-battery ${bat.cls}" title="${esc(bat.title)}"><img class="ctrl-battery-icon" src="img/icons/${esc(bat.icon)}" alt="">${esc(bat.text)}</span>
+        <span class="ctrl-motion ${m.cls}" title="${esc(m.title)}">${esc(m.text)}</span>
+        <span class="ctrl-touchpad ${tp.cls}" title="${esc(tp.title)}">${esc(tp.text)}</span>
+        <span class="ctrl-lightbar ${lb.cls}" title="${esc(lb.title)}">${lb.swatch ? `<span class="lightbar-swatch" style="background:${esc(lb.swatch)}"></span>` : ''}${esc(lb.text)}</span>
+      </div>
+    </div>`;
+  }).join(''));
+
+  const outputNodes = ctrlEl.querySelectorAll('.ctrl-last-output');
+  for (let i = 0; i < allCtrls.length && i < outputNodes.length; i++) {
+    patchText(outputNodes[i], lastGameOutputText(allCtrls[i]));
+  }
 }
 
 async function poll() {
@@ -791,63 +876,85 @@ async function disconnectConn(connId, btn) {
 }
 
 function updatePinPanel(s) {
+  lastPinState = s;
+  if (!dashboardActive) return;
   const cur = document.getElementById('pin-current');
   const prev = document.getElementById('pin-previous');
-  if (cur) cur.textContent = (s && s.currentPin) ? s.currentPin : '-';
-  if (prev) prev.textContent = (s && s.previousPin) ? s.previousPin : '-';
+  const copyBtn = document.getElementById('btn-copy-pin');
+  const hasPin = !!(s && s.currentPin);
+  patchText(cur, hasPin ? s.currentPin : '-');
+  if (copyBtn && copyBtn.disabled !== !hasPin) copyBtn.disabled = !hasPin;
+  patchText(prev, (s && s.previousPin) ? s.previousPin : '-');
   const hint = document.getElementById('pin-hint');
   if (!hint) return;
   if (s && s.state === 'paired') {
-    hint.textContent = t('pin.hint.paired');
+    patchText(hint, t('pin.hint.paired'));
     return;
   }
   const secs = Math.max(0, parseInt(s && s.secondsRemaining, 10) || 0);
   const mm = Math.floor(secs / 60);
   const ss = (secs % 60).toString().padStart(2, '0');
-  hint.textContent = t('pin.hint.active', [mm + ':' + ss]);
+  patchText(hint, t('pin.hint.active', [mm + ':' + ss]));
 }
+
+let knownPairRequestIds = new Set();
 
 // One row per in-flight request; the operator compares the PIN against the
 // device's screen and accepts/declines.
 function updatePairRequests(list) {
+  lastPairRequests = list;
   const section = document.getElementById('pair-request-section');
   const el = document.getElementById('pair-request-list');
   const reqs = Array.isArray(list) ? list : [];
 
-  const badge = document.getElementById('pair-badge');
-  if (badge) {
-    badge.textContent = String(reqs.length);
-    badge.style.display = reqs.length > 0 ? '' : 'none';
+  const live = document.getElementById('pair-request-live');
+  const newlyArrived = reqs.filter(r => r && r.deviceId && !knownPairRequestIds.has(r.deviceId));
+  knownPairRequestIds = new Set(reqs.filter(r => r && r.deviceId).map(r => r.deviceId));
+  if (live && newlyArrived.length > 0) {
+    const first = newlyArrived[0];
+    const who = first.deviceName || first.clientIP || first.deviceId;
+    patchText(live, t('pairreq.live.arrived', [who, first.pin || '']));
   }
 
-  if (!section || !el) return;
+  const badge = document.getElementById('pair-badge');
+  if (badge) {
+    patchText(badge, String(reqs.length));
+    patchDisplay(badge, reqs.length > 0 ? '' : 'none');
+  }
+
+  if (!dashboardActive || !section || !el) return;
   if (reqs.length === 0) {
-    section.style.display = 'none';
-    el.innerHTML = '';
+    patchDisplay(section, 'none');
+    setHTML(el, '');
     return;
   }
-  section.style.display = '';
+  patchDisplay(section, '');
 
   const acceptLabel = t('pairreq.accept');
   const denyLabel = t('pairreq.deny');
-  el.innerHTML = reqs.map(r => {
-    const secs = Math.max(0, parseInt(r.secondsRemaining, 10) || 0);
-    const mm = Math.floor(secs / 60);
-    const ss = (secs % 60).toString().padStart(2, '0');
-    return `
+  // Keep ticking countdown text out of setHTML so rows and Accept/Deny buttons
+  // are not destroyed and recreated every second.
+  setHTML(el, reqs.map(r => `
       <div class="device-item pair-request-item">
         <img class="device-glyph" src="img/icons/dish-scanning-animated.svg" alt="">
         <div class="device-info">
           <span class="device-name">${esc(r.deviceName || r.deviceId)}</span>
-          <span class="device-meta">${esc(r.clientIP)} · ${esc(t('pairreq.expires', [mm + ':' + ss]))}</span>
+          <span class="device-meta">${esc(r.clientIP)} · <span class="pair-expires"></span></span>
         </div>
         <span class="pair-request-pin">${esc(r.pin || '')}</span>
         <div class="device-actions">
           <button class="btn btn-save btn-compact" type="button" data-act="pair-accept" data-id="${esc(r.deviceId)}">${esc(acceptLabel)}</button>
           <button class="btn btn-undo btn-compact" type="button" data-act="pair-deny" data-id="${esc(r.deviceId)}">${esc(denyLabel)}</button>
         </div>
-      </div>`;
-  }).join('');
+      </div>`).join(''));
+
+  const expiryNodes = el.querySelectorAll('.pair-expires');
+  for (let i = 0; i < reqs.length && i < expiryNodes.length; i++) {
+    const secs = Math.max(0, parseInt(reqs[i].secondsRemaining, 10) || 0);
+    const mm = Math.floor(secs / 60);
+    const ss = (secs % 60).toString().padStart(2, '0');
+    patchText(expiryNodes[i], t('pairreq.expires', [mm + ':' + ss]));
+  }
 }
 
 function handlePairRequestClick(e) {
@@ -990,6 +1097,7 @@ let lastPrimaryBackend = null;
 function updateBackendPanel(backend, backendActive, backends) {
   if (backend) lastPrimaryBackend = backend;
   if (backends !== undefined) lastBackends = backends;
+  if (!dashboardActive) return;
   renderBackendAlert(lastPrimaryBackend);
   renderDriverBanner();
 }
@@ -1011,8 +1119,12 @@ function renderBackendAlert(backend) {
     backendGuideAvailable = false;
     alert.classList.remove('show');
     const guide = document.getElementById('backend-guide');
-    if (guide) guide.style.display = 'none';
+    patchDisplay(guide, 'none');
     backendGuideOpen = false;
+    const toggleBtn = document.getElementById('backend-guide-toggle');
+    if (toggleBtn && toggleBtn.getAttribute('aria-expanded') !== 'false') {
+      toggleBtn.setAttribute('aria-expanded', 'false');
+    }
     return;
   }
 
@@ -1036,7 +1148,7 @@ function renderBackendAlert(backend) {
   if (primaryUnavailable) {
     alert.classList.add('show');
     const label = document.getElementById('backend-label');
-    if (label) label.textContent = err ? err.title : t('backend.unavailable');
+    patchText(label, err ? err.title : t('backend.unavailable'));
   } else {
     alert.classList.remove('show');
   }
@@ -1063,12 +1175,28 @@ function guideTitleHtml(icon, title) {
 }
 
 function guideStepsHtml(err) {
+  const copyLabel = esc(t('common.copy'));
+  const copyAria = esc(t('backend.guide.copy-cmd.label'));
   return (err.steps || []).map(s => {
     let inner = esc(s.text);
-    if (s.command) inner += `<pre class="guide-cmd">${esc(s.command)}</pre>`;
+    if (s.command) {
+      inner += `<div class="guide-cmd-row">` +
+               `<pre class="guide-cmd">${esc(s.command)}</pre>` +
+               `<button class="btn btn-undo btn-copy" type="button" data-act="copy-guide-cmd" aria-label="${copyAria}">${copyLabel}</button>` +
+               `</div>`;
+    }
     if (s.url)     inner += ` <a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.url)}</a>`;
     return `<li>${inner}</li>`;
   }).join('');
+}
+
+function handleBackendGuideClick(e) {
+  const btn = e.target.closest('button[data-act="copy-guide-cmd"]');
+  if (!btn) return;
+  const row = btn.closest('.guide-cmd-row');
+  const pre = row ? row.querySelector('.guide-cmd') : null;
+  const cmd = pre ? pre.textContent.trim() : '';
+  if (cmd) copyTextWithFeedback(cmd, t('backend.guide.cmd-copied'));
 }
 
 function populateBackendGuide(err, icon, extras) {
@@ -1079,21 +1207,21 @@ function populateBackendGuide(err, icon, extras) {
   if (!titleEl || !bodyEl || !stepsEl) return;
 
   if (!err) {
-    titleEl.textContent = t('backend.guide.none.title');
-    bodyEl.textContent  = t('backend.guide.none.body');
-    stepsEl.innerHTML   = '';
+    setHTML(titleEl, esc(t('backend.guide.none.title')));
+    patchText(bodyEl, t('backend.guide.none.body'));
+    setHTML(stepsEl, '');
   } else {
-    titleEl.innerHTML   = guideTitleHtml(icon, err.title);
-    bodyEl.textContent  = err.body;
-    stepsEl.innerHTML   = guideStepsHtml(err);
+    setHTML(titleEl, guideTitleHtml(icon, err.title));
+    patchText(bodyEl, err.body);
+    setHTML(stepsEl, guideStepsHtml(err));
   }
 
   if (extraEl) {
-    extraEl.innerHTML = (extras || []).map(x =>
+    setHTML(extraEl, (extras || []).map(x =>
       `<h3 class="guide-title">${guideTitleHtml(x.icon, x.title)}</h3>` +
       `<p class="backend-guide-body">${esc(x.body)}</p>` +
       `<ol class="guide-steps">${guideStepsHtml(x)}</ol>`
-    ).join('');
+    ).join(''));
   }
 }
 
@@ -1316,7 +1444,9 @@ function handleDriverBannerClick(e) {
 function openBackendGuide() {
   toggleBackendGuide();
   const guide = document.getElementById('backend-guide');
-  if (guide && backendGuideOpen) guide.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  if (guide && backendGuideOpen) {
+    guide.scrollIntoView({ behavior: preferredScrollBehavior(), block: 'nearest' });
+  }
 }
 
 async function checkBackendStatus() {
@@ -1334,6 +1464,7 @@ function toggleBackendGuide() {
   const btn   = document.getElementById('backend-guide-toggle');
   if (guide) guide.style.display = backendGuideOpen ? 'block' : 'none';
   if (btn) {
+    btn.setAttribute('aria-expanded', backendGuideOpen ? 'true' : 'false');
     const label = esc(t('backend.guide.toggle'));
     btn.innerHTML = backendGuideOpen
       ? '<span>' + label + '</span> <img src="img/icons/chevron_down.svg" alt="" class="emoji-icon">'
@@ -1342,5 +1473,5 @@ function toggleBackendGuide() {
 }
 
 if (typeof registerView === 'function') {
-  registerView('view-dashboard', { enter: initDashboard });
+  registerView('view-dashboard', { enter: initDashboard, leave: leaveDashboard });
 }

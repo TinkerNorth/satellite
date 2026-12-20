@@ -9,6 +9,7 @@
 #include "core/bits.h"
 #include "core/checked_io.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -103,18 +104,34 @@ const int64_t kCancelTimeoutNs = 2LL * NSEC_PER_SEC;
 
 } // namespace
 
-// All IOKit state for one plugged serial. Owned via unique_ptr in slots_;
-// mutated only under mtx_ (see the header's locking protocol).
+// Pre-allocated node carried by a live slot so a cancel timeout in
+// unplugDevice/closeBus can quarantine the handles without allocating.
+struct MacHidGamepadAdapter::QuarantinedSlot {
+    IOHIDUserDeviceRef device = nullptr;
+    dispatch_queue_t queue = nullptr;
+    dispatch_semaphore_t cancelled = nullptr;
+    std::unique_ptr<QuarantinedSlot> next;
+};
+
+// All IOKit and pack state for one serial in the fixed SlotTable array.
+// Lifecycle fields are written before plugged.store(true, release) and
+// extracted after plugged.exchange(false, acq_rel); Receive owns pack state
+// lock-free while plugged.
 struct MacHidGamepadAdapter::Slot {
+    std::atomic<bool> plugged{false};
+    std::atomic<bool> isDS4{false};
     IOHIDUserDeviceRef device = nullptr;
     dispatch_queue_t queue = nullptr;         // serial queue for set/get blocks
     dispatch_semaphore_t cancelled = nullptr; // signalled by the cancel handler
-    bool isDS4 = false;
+    std::unique_ptr<QuarantinedSlot> quarantineNode;
     Ds4InputState state{};
     uint8_t touchPacketSeq = 0; // next touch frame counter (use-then-increment)
     std::chrono::steady_clock::time_point lastSubmit{};
     uint8_t buf[DS4V2_INPUT_REPORT_BYTES] = {};
-    std::unique_ptr<Slot> nextQuarantined; // see MacHidGamepadAdapter::quarantined_
+};
+
+struct MacHidGamepadAdapter::SlotTable {
+    std::array<Slot, MAX_BACKEND_CONTROLLERS + 1> items{};
 };
 
 // Everything a kernel set-report block may touch, shared so the block can
@@ -146,7 +163,8 @@ struct MacHidGamepadAdapter::CallbackHub {
     }
 };
 
-MacHidGamepadAdapter::MacHidGamepadAdapter() : hub_(std::make_shared<CallbackHub>()) {}
+MacHidGamepadAdapter::MacHidGamepadAdapter()
+    : slots_(std::make_unique<SlotTable>()), hub_(std::make_shared<CallbackHub>()) {}
 
 MacHidGamepadAdapter::~MacHidGamepadAdapter() { closeBus(); }
 
@@ -175,15 +193,8 @@ void MacHidGamepadAdapter::closeBus() {
     // An unconfirmed teardown has no SessionService to quarantine it here
     // (the bus is going away), so the count is what is left to report.
     size_t unconfirmed = 0;
-    for (;;) {
-        uint32_t serial = 0;
-        {
-            std::lock_guard<TrackedMutex> lk(mtx_);
-            if (slots_.empty()) break;
-            serial = slots_.begin()->first;
-        }
-        // unplugDevice takes the slot out of slots_ whether or not the cancel
-        // confirms (plugCommon admits only valid serials), so this ends.
+    for (uint32_t serial = 1; serial <= MAX_BACKEND_CONTROLLERS; ++serial) {
+        if (!slots_->items[serial].plugged.load(std::memory_order_acquire)) continue;
         if (!unplugDevice(serial)) unconfirmed++;
     }
     if (unconfirmed != 0) {
@@ -257,26 +268,13 @@ IOReturn serveFeatureReport(uint32_t serial, IOHIDReportType type, uint32_t repo
 
 } // namespace
 
-std::unique_ptr<MacHidGamepadAdapter::Slot> MacHidGamepadAdapter::makeSlot(uint32_t serial,
-                                                                           bool isDS4) {
-    auto slot = std::make_unique<Slot>();
-    slot->isDS4 = isDS4;
-    const std::string queueName = "com.tinkernorth.satellite.machid." + std::to_string(serial);
-    slot->queue = dispatch_queue_create(queueName.c_str(), DISPATCH_QUEUE_SERIAL);
-    slot->cancelled = dispatch_semaphore_create(0);
-    if (slot->queue != nullptr && slot->cancelled != nullptr) return slot;
-    if (slot->queue != nullptr) dispatch_release(slot->queue);
-    if (slot->cancelled != nullptr) dispatch_release(slot->cancelled);
-    return nullptr;
-}
-
 bool MacHidGamepadAdapter::plugCommon(uint32_t serial, bool isDS4) {
     if (!isValidSerial(serial)) return false;
 
     {
         std::lock_guard<TrackedMutex> lk(mtx_);
         if (!busOpen_.load(std::memory_order_acquire)) return false;
-        if (slots_.count(serial) != 0) return false;
+        if (slots_->items[serial].plugged.load(std::memory_order_relaxed)) return false;
     }
 
     IOHIDUserDeviceRef dev = createDs4UserDevice(serial);
@@ -289,8 +287,13 @@ bool MacHidGamepadAdapter::plugCommon(uint32_t serial, bool isDS4) {
         return false;
     }
 
-    std::unique_ptr<Slot> slot = makeSlot(serial, isDS4);
-    if (slot == nullptr) {
+    const std::string queueName = "com.tinkernorth.satellite.machid." + std::to_string(serial);
+    dispatch_queue_t queue = dispatch_queue_create(queueName.c_str(), DISPATCH_QUEUE_SERIAL);
+    dispatch_semaphore_t cancelled = dispatch_semaphore_create(0);
+    auto quarantineNode = std::make_unique<QuarantinedSlot>();
+    if (queue == nullptr || cancelled == nullptr) {
+        if (queue != nullptr) dispatch_release(queue);
+        if (cancelled != nullptr) dispatch_release(cancelled);
         CFRelease(dev);
         return false;
     }
@@ -317,20 +320,46 @@ bool MacHidGamepadAdapter::plugCommon(uint32_t serial, bool isDS4) {
       return serveFeatureReport(serial, type, reportID, report, reportLength);
     });
 
-    dispatch_semaphore_t cancelled = slot->cancelled;
-    IOHIDUserDeviceSetDispatchQueue(dev, slot->queue);
+    IOHIDUserDeviceSetDispatchQueue(dev, queue);
     IOHIDUserDeviceSetCancelHandler(dev, ^{ dispatch_semaphore_signal(cancelled); });
     IOHIDUserDeviceActivate(dev);
 
-    std::lock_guard<TrackedMutex> lk(mtx_);
-    slot->device = dev;
+    std::unique_lock<TrackedMutex> lk(mtx_);
+    Slot& slot = slots_->items[serial];
+    if (!busOpen_.load(std::memory_order_acquire) || slot.plugged.load(std::memory_order_relaxed)) {
+        lk.unlock();
+        IOHIDUserDeviceCancel(dev);
+        const long rc =
+            dispatch_semaphore_wait(cancelled, dispatch_time(DISPATCH_TIME_NOW, kCancelTimeoutNs));
+        if (rc != 0) {
+            quarantineNode->device = dev;
+            quarantineNode->queue = queue;
+            quarantineNode->cancelled = cancelled;
+            std::lock_guard<TrackedMutex> qlk(mtx_);
+            quarantineNode->next = std::move(quarantined_);
+            quarantined_ = std::move(quarantineNode);
+        } else {
+            CFRelease(dev);
+            dispatch_release(queue);
+            dispatch_release(cancelled);
+        }
+        return false;
+    }
+    slot.device = dev;
+    slot.queue = queue;
+    slot.cancelled = cancelled;
+    slot.quarantineNode = std::move(quarantineNode);
+    slot.isDS4.store(isDS4, std::memory_order_relaxed);
+    slot.state = Ds4InputState{};
+    slot.touchPacketSeq = 0;
+    slot.lastSubmit = {};
 
     // Prime with one neutral report (centred sticks, hat released, battery
     // wired-full) so the pad is not a stuck corner before the first frame,
     // mirroring the ViGEm plug-in centring. The pad is usable without it (the
     // first real frame lands the same way), so a refusal is reported, not
     // treated as a failed plug.
-    if (!submitLocked(*slot)) {
+    if (!submitSlot(slot)) {
         satellite::io::stderrWritten(
             std::fprintf(stderr,
                          "satellite: IOHIDUserDevice refused the priming report for serial=%u; "
@@ -338,7 +367,7 @@ bool MacHidGamepadAdapter::plugCommon(uint32_t serial, bool isDS4) {
                          serial));
     }
 
-    slots_.emplace(serial, std::move(slot));
+    slot.plugged.store(true, std::memory_order_release);
     return true;
 }
 
@@ -357,55 +386,64 @@ bool MacHidGamepadAdapter::supportsIdentity(GamepadIdentity identity) const {
 bool MacHidGamepadAdapter::unplugDevice(uint32_t serial) {
     if (!isValidSerial(serial)) return true; // nothing to remove
 
-    std::unique_ptr<Slot> slot;
+    IOHIDUserDeviceRef device = nullptr;
+    dispatch_queue_t queue = nullptr;
+    dispatch_semaphore_t cancelled = nullptr;
+    std::unique_ptr<QuarantinedSlot> quarantineNode;
     {
         std::lock_guard<TrackedMutex> lk(mtx_);
-        auto it = slots_.find(serial);
-        if (it == slots_.end()) return true; // never plugged, already gone
-        slot = std::move(it->second);
-        slots_.erase(it);
-        // From here no submit can reach the device: submits look the slot up
-        // in the map under mtx_.
+        Slot& slot = slots_->items[serial];
+        if (!slot.plugged.exchange(false, std::memory_order_acq_rel)) {
+            return true; // never plugged, already gone
+        }
+        device = slot.device;
+        queue = slot.queue;
+        cancelled = slot.cancelled;
+        quarantineNode = std::move(slot.quarantineNode);
+        slot.device = nullptr;
+        slot.queue = nullptr;
+        slot.cancelled = nullptr;
+        slot.isDS4.store(false, std::memory_order_relaxed);
     }
 
     // Cancel + wait OUTSIDE mtx_ (an in-flight set-report block may be
-    // contending for mtx_ to snapshot callbacks; holding it here deadlocks).
-    IOHIDUserDeviceCancel(slot->device);
-    const long rc = dispatch_semaphore_wait(slot->cancelled,
-                                            dispatch_time(DISPATCH_TIME_NOW, kCancelTimeoutNs));
+    // contending for hub_->mtx; holding mtx_ across wait is unnecessary).
+    IOHIDUserDeviceCancel(device);
+    const long rc =
+        dispatch_semaphore_wait(cancelled, dispatch_time(DISPATCH_TIME_NOW, kCancelTimeoutNs));
     if (rc != 0) {
         // Unconfirmed teardown: the refs are never released (freeing them
         // under a possibly-live callback risks a use-after-free), and failure
-        // is reported so SessionService quarantines the serial. The slot moves
-        // to the quarantine list so the intent is ownership, not a leak: the
-        // struct is reclaimed with the adapter, the kernel device it names is
-        // not, and no submit can reach it (it is out of the map).
+        // is reported so SessionService quarantines the serial. The
+        // pre-allocated node keeps closeBus noexcept.
         satellite::io::stderrWritten(
             std::fprintf(stderr,
                          "satellite: IOHIDUserDevice cancel timed out for serial=%u; "
                          "serial will be quarantined\n",
                          serial));
+        quarantineNode->device = device;
+        quarantineNode->queue = queue;
+        quarantineNode->cancelled = cancelled;
         std::lock_guard<TrackedMutex> lk(mtx_);
-        slot->nextQuarantined = std::move(quarantined_);
-        quarantined_ = std::move(slot);
+        quarantineNode->next = std::move(quarantined_);
+        quarantined_ = std::move(quarantineNode);
         return false;
     }
-    CFRelease(slot->device);
-    dispatch_release(slot->queue);
-    dispatch_release(slot->cancelled);
+    CFRelease(device);
+    dispatch_release(queue);
+    dispatch_release(cancelled);
     return true;
 }
 
 bool MacHidGamepadAdapter::isDevicePlugged(uint32_t serial) const {
-    std::lock_guard<TrackedMutex> lk(mtx_);
-    return slots_.find(serial) != slots_.end();
+    return isValidSerial(serial) && slots_->items[serial].plugged.load(std::memory_order_acquire);
 }
 
-// Caller holds mtx_. Advances the free-running DS4 timestamp exactly like the
-// Windows adapter (~5.33 us/unit, 16/3), packs the current state, and hands
-// the report to the kernel. The 6-bit frame counter advances per packed
-// report, as real hardware does per USB frame.
-bool MacHidGamepadAdapter::submitLocked(Slot& slot) {
+// Advances the free-running DS4 timestamp exactly like the Windows adapter
+// (~5.33 us/unit, 16/3), packs the current state, and hands the report to the
+// kernel. The 6-bit frame counter advances per packed report, as real hardware
+// does per USB frame. Lock-free on Receive.
+bool MacHidGamepadAdapter::submitSlot(Slot& slot) {
     if (slot.device == nullptr) return false;
     const auto now = std::chrono::steady_clock::now();
     if (slot.lastSubmit.time_since_epoch().count() != 0) {
@@ -424,21 +462,24 @@ bool MacHidGamepadAdapter::submitLocked(Slot& slot) {
 }
 
 bool MacHidGamepadAdapter::submitReport(uint32_t serial, const GamepadReport& report) {
-    std::lock_guard<TrackedMutex> lk(mtx_);
-    auto it = slots_.find(serial);
-    if (it == slots_.end()) return false;
-    it->second->state.pad = report;
-    return submitLocked(*it->second);
+    if (!isValidSerial(serial)) return false;
+    Slot& slot = slots_->items[serial];
+    if (!slot.plugged.load(std::memory_order_acquire)) return false;
+    slot.state.pad = report;
+    return submitSlot(slot);
 }
 
 bool MacHidGamepadAdapter::submitMotion(uint32_t serial, const MotionReport& report) {
-    std::lock_guard<TrackedMutex> lk(mtx_);
-    auto it = slots_.find(serial);
-    if (it == slots_.end() || !it->second->isDS4) return false;
+    if (!isValidSerial(serial)) return false;
+    Slot& slot = slots_->items[serial];
+    if (!slot.plugged.load(std::memory_order_acquire) ||
+        !slot.isDS4.load(std::memory_order_relaxed)) {
+        return false;
+    }
     // Wire scale == DS4 raw scale; the calibration feature report makes
     // consumer scaling the identity (see ds4_report.h).
-    it->second->state.motion = report;
-    return submitLocked(*it->second);
+    slot.state.motion = report;
+    return submitSlot(slot);
 }
 
 bool MacHidGamepadAdapter::supportsMotionForType(uint8_t controllerType) const {
@@ -455,25 +496,30 @@ bool MacHidGamepadAdapter::motionBackendOk(uint32_t serial) const {
     // a phantom "broken backend" badge; plugged Xbox-typed slots have no IMU
     // surface (parity with ViGEm); plugged DS4 slots always do, because the
     // IMU rides the one input report rather than a separate sink.
-    std::lock_guard<TrackedMutex> lk(mtx_);
-    auto it = slots_.find(serial);
-    if (it == slots_.end()) return true;
-    return it->second->isDS4;
+    if (!isValidSerial(serial)) return true;
+    const Slot& slot = slots_->items[serial];
+    if (!slot.plugged.load(std::memory_order_acquire)) return true;
+    return slot.isDS4.load(std::memory_order_relaxed);
 }
 
 bool MacHidGamepadAdapter::submitBattery(uint32_t serial, const BatteryReport& report) {
-    std::lock_guard<TrackedMutex> lk(mtx_);
-    auto it = slots_.find(serial);
-    if (it == slots_.end() || !it->second->isDS4) return false;
-    it->second->state.batteryByte = ds4BatteryByte(report);
-    return submitLocked(*it->second);
+    if (!isValidSerial(serial)) return false;
+    Slot& slot = slots_->items[serial];
+    if (!slot.plugged.load(std::memory_order_acquire) ||
+        !slot.isDS4.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    slot.state.batteryByte = ds4BatteryByte(report);
+    return submitSlot(slot);
 }
 
 bool MacHidGamepadAdapter::submitTouchpad(uint32_t serial, const TouchpadReport& report) {
-    std::lock_guard<TrackedMutex> lk(mtx_);
-    auto it = slots_.find(serial);
-    if (it == slots_.end() || !it->second->isDS4) return false;
-    Slot& slot = *it->second;
+    if (!isValidSerial(serial)) return false;
+    Slot& slot = slots_->items[serial];
+    if (!slot.plugged.load(std::memory_order_acquire) ||
+        !slot.isDS4.load(std::memory_order_relaxed)) {
+        return false;
+    }
     Ds4InputState& st = slot.state;
 
     // Fresh tracking id on each up->down transition so consumers read a new
@@ -491,7 +537,7 @@ bool MacHidGamepadAdapter::submitTouchpad(uint32_t serial, const TouchpadReport&
     // next touch sample, so plain gamepad frames re-send the same touch frame
     // and consumers correctly treat it as stale.
     st.touchPacketCounter = slot.touchPacketSeq++;
-    return submitLocked(slot);
+    return submitSlot(slot);
 }
 
 void MacHidGamepadAdapter::setRumbleCallback(RumbleCallback cb) {
@@ -526,6 +572,8 @@ std::weak_ptr<void> MacHidGamepadAdapter::callbackHubForTest() const { return hu
 // attach via the backendUnavailable apply result.
 
 struct MacHidGamepadAdapter::Slot {};
+struct MacHidGamepadAdapter::SlotTable {};
+struct MacHidGamepadAdapter::QuarantinedSlot {};
 struct MacHidGamepadAdapter::CallbackHub {};
 
 MacHidGamepadAdapter::MacHidGamepadAdapter() = default;
@@ -540,7 +588,7 @@ bool MacHidGamepadAdapter::pluginDevice(uint32_t, GamepadIdentity) { return fals
 bool MacHidGamepadAdapter::supportsIdentity(GamepadIdentity) const { return false; }
 bool MacHidGamepadAdapter::unplugDevice(uint32_t) { return true; } // nothing existed to remove
 bool MacHidGamepadAdapter::isDevicePlugged(uint32_t) const { return false; }
-bool MacHidGamepadAdapter::submitLocked(Slot&) { return false; }
+bool MacHidGamepadAdapter::submitSlot(Slot&) { return false; }
 bool MacHidGamepadAdapter::submitReport(uint32_t, const GamepadReport&) { return false; }
 bool MacHidGamepadAdapter::submitMotion(uint32_t, const MotionReport&) { return false; }
 bool MacHidGamepadAdapter::supportsMotionForType(uint8_t) const { return false; }

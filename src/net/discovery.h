@@ -4,3 +4,4 @@
 #include "net/net_compat.h"
 
 void discoveryThread();
+void wakeDiscovery();

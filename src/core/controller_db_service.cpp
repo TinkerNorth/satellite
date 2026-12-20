@@ -81,29 +81,52 @@ Sha256Fn ControllerDbService::digest() {
 
 bool ControllerDbService::load() {
     ControllerDbFiles bundledFiles;
-    auto bundled = std::make_shared<ControllerDbSnapshot>();
+    ControllerDbManifest bundledManifest;
     const bool readable = port_.readBundled(bundledFiles);
-    const SnapshotBuild bundledBuild =
-        readable ? buildControllerDbSnapshot(bundledFiles, DbSource::Bundled, digest(), *bundled)
-                 : SnapshotBuild::BadManifest;
-    if (bundledBuild != SnapshotBuild::Ok) {
+    const bool bundledManifestOk =
+        readable &&
+        parseControllerDbManifest(bundledFiles.manifest, bundledManifest) == DbParse::Ok;
+    if (!bundledManifestOk) {
         log_.logMsg(LogLevel::ERR, "controllerdb",
                     std::string("The bundled controller database does not load (") +
-                        snapshotBuildName(bundledBuild) + "); the catalog lists no USB ids");
+                        snapshotBuildName(SnapshotBuild::BadManifest) +
+                        "); the catalog lists no USB ids");
         return false;
     }
 
-    std::shared_ptr<const ControllerDbSnapshot> chosen = bundled;
+    // Single-pass load: inspect the cache manifest first. Only hash and parse
+    // the ~370 KB payload of the copy that can actually win, falling back to
+    // the bundled copy if a newer cache fails verification.
+    std::shared_ptr<const ControllerDbSnapshot> chosen;
     ControllerDbFiles cacheFiles;
-    if (port_.readCache(cacheFiles)) {
+    ControllerDbManifest cacheManifest;
+    if (port_.readCache(cacheFiles) &&
+        parseControllerDbManifest(cacheFiles.manifest, cacheManifest) == DbParse::Ok &&
+        cacheManifest.dbVersion > bundledManifest.dbVersion) {
         auto cache = std::make_shared<ControllerDbSnapshot>();
         const SnapshotBuild cacheBuild =
-            buildControllerDbSnapshot(cacheFiles, DbSource::Cache, digest(), *cache);
-        if (cacheSupersedes(cacheBuild, cache->db.dbVersion, bundled->db.dbVersion)) chosen = cache;
+            buildControllerDbSnapshot(std::move(cacheFiles), DbSource::Cache, digest(), *cache);
+        if (cacheSupersedes(cacheBuild, cache->db.dbVersion, bundledManifest.dbVersion)) {
+            chosen = std::move(cache);
+        }
     }
+
+    if (!chosen) {
+        auto bundled = std::make_shared<ControllerDbSnapshot>();
+        const SnapshotBuild bundledBuild = buildControllerDbSnapshot(
+            std::move(bundledFiles), DbSource::Bundled, digest(), *bundled);
+        if (bundledBuild != SnapshotBuild::Ok) {
+            log_.logMsg(LogLevel::ERR, "controllerdb",
+                        std::string("The bundled controller database does not load (") +
+                            snapshotBuildName(bundledBuild) + "); the catalog lists no USB ids");
+            return false;
+        }
+        chosen = std::move(bundled);
+    }
+
     {
         std::lock_guard<TrackedMutex> lk(mtx_);
-        bundledVersion_ = bundled->db.dbVersion;
+        bundledVersion_ = bundledManifest.dbVersion;
         active_ = chosen;
     }
     log_.logMsg(LogLevel::INFO, "controllerdb",
@@ -182,7 +205,8 @@ DbCheckResult ControllerDbService::download(const ControllerDbManifest& manifest
         if (file.outcome != DbFetch::Ok) return DbCheckResult::Offline;
         files.files[entry.first] = file.body;
     }
-    const SnapshotBuild build = buildControllerDbSnapshot(files, DbSource::Cache, digest(), out);
+    const SnapshotBuild build =
+        buildControllerDbSnapshot(std::move(files), DbSource::Cache, digest(), out);
     return build == SnapshotBuild::Ok ? DbCheckResult::Updated : DbCheckResult::Invalid;
 }
 

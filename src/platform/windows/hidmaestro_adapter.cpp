@@ -851,21 +851,25 @@ bool HidMaestroAdapter::supportsMotionForType(uint8_t controllerType) const {
 void HidMaestroAdapter::setRumbleCallback(RumbleCallback cb) {
     std::lock_guard<TrackedMutex> lk(busMtx_);
     rumbleCb_ = std::move(cb);
+    outputCbGen_.fetch_add(1, std::memory_order_release);
 }
 
 void HidMaestroAdapter::setLightbarCallback(const LightbarCallback& cb) {
     std::lock_guard<TrackedMutex> lk(busMtx_);
     lightbarCb_ = cb;
+    outputCbGen_.fetch_add(1, std::memory_order_release);
 }
 
 void HidMaestroAdapter::setTriggerEffectsCallback(const TriggerEffectsCallback& cb) {
     std::lock_guard<TrackedMutex> lk(busMtx_);
     triggerEffectsCb_ = cb;
+    outputCbGen_.fetch_add(1, std::memory_order_release);
 }
 
 void HidMaestroAdapter::setPlayerLedsCallback(const PlayerLedsCallback& cb) {
     std::lock_guard<TrackedMutex> lk(busMtx_);
     playerLedsCb_ = cb;
+    outputCbGen_.fetch_add(1, std::memory_order_release);
 }
 
 void HidMaestroAdapter::setCompositePlugHooks(CompositePlugHook before, CompositePlugHook after) {
@@ -877,16 +881,19 @@ void HidMaestroAdapter::setCompositePlugHooks(CompositePlugHook before, Composit
 void HidMaestroAdapter::setSpeakerAudioCallback(const SpeakerAudioCallback& cb) {
     std::lock_guard<TrackedMutex> lk(busMtx_);
     speakerAudioCb_ = cb;
+    audioCbGen_.fetch_add(1, std::memory_order_release);
 }
 
 void HidMaestroAdapter::setHapticAudioCallback(const HapticAudioCallback& cb) {
     std::lock_guard<TrackedMutex> lk(busMtx_);
     hapticAudioCb_ = cb;
+    audioCbGen_.fetch_add(1, std::memory_order_release);
 }
 
 void HidMaestroAdapter::setMicLedCallback(const MicLedCallback& cb) {
     std::lock_guard<TrackedMutex> lk(busMtx_);
     micLedCb_ = cb;
+    outputCbGen_.fetch_add(1, std::memory_order_release);
 }
 
 bool HidMaestroAdapter::hasAudioPersona(uint32_t serial) const {
@@ -995,8 +1002,8 @@ HidMaestroAdapter::OutputCallbacks HidMaestroAdapter::snapshotOutputCallbacks() 
 // starts from neutral effects, matching the fresh-actuator reset in
 // SessionService.
 void HidMaestroAdapter::deliverDecodedOutput(uint32_t serial, const hm::DecodedOutput& decoded,
+                                             const OutputCallbacks& cb,
                                              TriggerEffectsReport& triggerEffects) {
-    const OutputCallbacks cb = snapshotOutputCallbacks();
     if (decoded.hasRumble && cb.rumble) cb.rumble(serial, decoded.rumble);
     if (decoded.hasLightbar && cb.lightbar) cb.lightbar(serial, decoded.r, decoded.g, decoded.b);
     if (decoded.hasLeftTriggerEffect || decoded.hasRightTriggerEffect) {
@@ -1018,12 +1025,17 @@ void HidMaestroAdapter::outputLoop(uint32_t serial, HANDLE cancel, uint32_t last
     const uint8_t* view = nullptr;
     HANDLE doorbell = nullptr;
     GamepadIdentity identity = GamepadIdentity::Xbox;
+    OutputCallbacks cachedCb;
+    uint64_t cachedGen = 0;
     {
         std::lock_guard<TrackedMutex> lk(busMtx_);
         IoSlot& slot = io_[serial];
         view = slot.outputView;
         doorbell = slot.outputEvent;
         identity = slot.identity;
+        cachedCb =
+            OutputCallbacks{rumbleCb_, lightbarCb_, triggerEffectsCb_, playerLedsCb_, micLedCb_};
+        cachedGen = outputCbGen_.load(std::memory_order_acquire);
     }
     if (view == nullptr) return;
 
@@ -1043,7 +1055,13 @@ void HidMaestroAdapter::outputLoop(uint32_t serial, HANDLE cancel, uint32_t last
         while (hm::readNextOutputPacket(view, lastSeq, pkt)) {
             const hm::DecodedOutput decoded = hm::decodeOutputPacket(identity, pkt);
             const bool deliver = carriesAnything(decoded) && deliversFrom(serial);
-            if (deliver) deliverDecodedOutput(serial, decoded, triggerEffects);
+            if (!deliver) continue;
+            const uint64_t gen = outputCbGen_.load(std::memory_order_acquire);
+            if (gen != cachedGen) {
+                cachedCb = snapshotOutputCallbacks();
+                cachedGen = gen;
+            }
+            deliverDecodedOutput(serial, decoded, cachedCb, triggerEffects);
         }
     }
 }
@@ -1092,12 +1110,16 @@ void HidMaestroAdapter::audioLoop(uint32_t serial, AudioLane lane, HANDLE cancel
     const uint8_t* view = nullptr;
     HANDLE doorbell = nullptr;
     int rateHz = 0;
+    SpeakerAudioCallback cachedCb;
+    uint64_t cachedGen = 0;
     {
         std::lock_guard<TrackedMutex> lk(busMtx_);
         IoSlot& slot = io_[serial];
         view = speaker ? slot.speakerView : slot.hapticView;
         doorbell = speaker ? slot.speakerEvent : slot.hapticEvent;
         rateHz = slot.speakerRateHz;
+        cachedCb = speaker ? speakerAudioCb_ : hapticAudioCb_;
+        cachedGen = audioCbGen_.load(std::memory_order_acquire);
     }
     if (view == nullptr) return;
     static_assert(AUDIO_HAPTIC_CHANNELS == AUDIO_SPEAKER_CHANNELS,
@@ -1132,12 +1154,13 @@ void HidMaestroAdapter::audioLoop(uint32_t serial, AudioLane lane, HANDLE cancel
             resampler.process(pkt.data, frames, pcm);
             if (pcm.empty()) continue;
 
-            SpeakerAudioCallback cb;
-            {
+            const uint64_t gen = audioCbGen_.load(std::memory_order_acquire);
+            if (gen != cachedGen) {
                 std::lock_guard<TrackedMutex> lk(busMtx_);
-                cb = speaker ? speakerAudioCb_ : hapticAudioCb_;
+                cachedCb = speaker ? speakerAudioCb_ : hapticAudioCb_;
+                cachedGen = audioCbGen_.load(std::memory_order_acquire);
             }
-            if (cb) cb(serial, pcm.data(), pcm.size() / AUDIO_SPEAKER_CHANNELS);
+            if (cachedCb) cachedCb(serial, pcm.data(), pcm.size() / AUDIO_SPEAKER_CHANNELS);
         }
     }
 }

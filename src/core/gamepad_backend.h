@@ -48,6 +48,11 @@ BackendStatus probeBackend();
 // Platform-implemented; side-effect-free like probeBackend().
 std::vector<satellite::BackendRuntimeStatus> enumerateBackends();
 
+// Drops any cached backend probe results so the next probeBackend() or
+// enumerateBackends() scans the OS immediately (e.g. after PnP WM_DEVICECHANGE,
+// driver install, or plug/unplug failure).
+void invalidateBackendStatusCache();
+
 bool installBundledDriver(const std::string& backendId, std::string& outError);
 
 // Which TOUCHPAD_MODE_* values this server can honour. Clients query via GET

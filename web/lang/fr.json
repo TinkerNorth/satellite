@@ -630,5 +630,18 @@
   "diagnostics.logs.copy-failed": "Impossible de copier les journaux",
   "diagnostics.netinfo.title": "Réseau et ports",
   "loader.loading": "Chargement",
-  "loader.working": "En cours"
+  "loader.working": "En cours",
+  "shell.skip-to-content": "Aller au contenu principal",
+  "common.err.network": "Erreur réseau",
+  "common.copy": "Copier",
+  "common.copied": "Copié",
+  "common.copy-failed": "Impossible de copier dans le presse-papiers",
+  "pin.copy.label": "Copier le PIN actuel",
+  "pin.copied": "PIN copié",
+  "dashboard.host.lan-address": "Adresse LAN",
+  "dashboard.host.copy-lan.label": "Copier l’adresse LAN",
+  "dashboard.host.lan-copied": "Adresse LAN copiée",
+  "backend.guide.copy-cmd.label": "Copier la commande",
+  "backend.guide.cmd-copied": "Commande copiée",
+  "pairreq.live.arrived": "Demande d’appairage de %1$s. PIN %2$s."
 }

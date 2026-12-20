@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "toast.h"
 #include "net/pairing_service.h"
+#include "pair_uri.h"
 #include "shell_integration.h" // kAppUserModelID
 
 #include <roapi.h>
@@ -23,7 +24,7 @@ template <class T> struct Com {
     Com(const Com&) = delete;
     Com& operator=(const Com&) = delete;
     ~Com() {
-        if (p) p->Release();
+        if (p != nullptr) p->Release();
     }
     T** put() { return &p; }
     void** vput() { return reinterpret_cast<void**>(&p); }
@@ -47,7 +48,8 @@ struct HStr {
 
 std::wstring toWide(const std::string& s) {
     if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
     std::wstring w(static_cast<size_t>(n), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
     return w;
@@ -57,7 +59,7 @@ std::wstring toWide(const std::string& s) {
 std::wstring xmlEscape(const std::wstring& s) {
     std::wstring out;
     out.reserve(s.size());
-    for (wchar_t c : s) {
+    for (const wchar_t c : s) {
         switch (c) {
         case L'&':
             out += L"&amp;";
@@ -81,35 +83,7 @@ std::wstring xmlEscape(const std::wstring& s) {
     return out;
 }
 
-} // namespace
-
-bool showActionablePairToast(const std::string& deviceId, const std::string& deviceName,
-                             const std::string& clientIP, const std::string& pin) {
-    const std::wstring name =
-        xmlEscape(toWide(deviceName.empty() ? std::string("A device") : deviceName));
-    const std::wstring ip = xmlEscape(toWide(clientIP));
-    const std::wstring wpin = xmlEscape(toWide(pin));
-    const std::wstring wid = toWide(deviceId); // 32 hex chars, no escaping needed
-
-    // Body shows the PIN so the operator confirms it by sight before accepting.
-    const std::wstring xml = L"<toast activationType=\"protocol\" launch=\"satellite-pair:open\">"
-                             L"<visual><binding template=\"ToastGeneric\">"
-                             L"<text>Pairing request</text>"
-                             L"<text>" +
-                             name + L" (" + ip + L") wants to pair. PIN on the device: " + wpin +
-                             L"</text>"
-                             L"</binding></visual>"
-                             L"<actions>"
-                             L"<action content=\"Accept\" activationType=\"protocol\" "
-                             L"arguments=\"satellite-pair:accept/" +
-                             wid +
-                             L"\"/>"
-                             L"<action content=\"Decline\" activationType=\"protocol\" "
-                             L"arguments=\"satellite-pair:decline/" +
-                             wid +
-                             L"\"/>"
-                             L"</actions></toast>";
-
+bool showToastXml(const std::wstring& xml) {
     Com<IInspectable> inspectable;
     HStr xmlDocClass(L"Windows.Data.Xml.Dom.XmlDocument");
     if (FAILED(RoActivateInstance(xmlDocClass.get(), inspectable.put())) || !inspectable) {
@@ -153,8 +127,60 @@ bool showActionablePairToast(const std::string& deviceId, const std::string& dev
     return SUCCEEDED(notifier->Show(toast.p));
 }
 
+} // namespace
+
+bool showActionablePairToast(const std::string& deviceId, const std::string& deviceName,
+                             const std::string& clientIP, const std::string& pin) {
+    const std::wstring name =
+        xmlEscape(toWide(deviceName.empty() ? std::string("A device") : deviceName));
+    const std::wstring ip = xmlEscape(toWide(clientIP));
+    const std::wstring wpin = xmlEscape(toWide(pin));
+    const std::wstring wid = xmlEscape(toWide(deviceId));
+
+    // Body shows the PIN so the operator confirms it by sight before accepting.
+    const std::wstring xml = L"<toast activationType=\"protocol\" launch=\"satellite-pair:open/" +
+                             wid +
+                             L"\">"
+                             L"<visual><binding template=\"ToastGeneric\">"
+                             L"<text>Pairing request</text>"
+                             L"<text>" +
+                             name + L" (" + ip + L") wants to pair. PIN on the device: " + wpin +
+                             L"</text>"
+                             L"</binding></visual>"
+                             L"<actions>"
+                             L"<action content=\"Accept\" activationType=\"protocol\" "
+                             L"arguments=\"satellite-pair:accept/" +
+                             wid +
+                             L"\"/>"
+                             L"<action content=\"Decline\" activationType=\"protocol\" "
+                             L"arguments=\"satellite-pair:decline/" +
+                             wid +
+                             L"\"/>"
+                             L"</actions></toast>";
+
+    return showToastXml(xml);
+}
+
+bool showActionableUpdateToast(const std::string& version) {
+    const std::wstring wver = xmlEscape(toWide(version));
+    const std::wstring xml =
+        L"<toast activationType=\"protocol\" launch=\"satellite-pair:settings\">"
+        L"<visual><binding template=\"ToastGeneric\">"
+        L"<text>Satellite update ready</text>"
+        L"<text>Version " +
+        wver +
+        L" is available. Open Settings to download and install.</text>"
+        L"</binding></visual>"
+        L"<actions>"
+        L"<action content=\"Open Settings\" activationType=\"protocol\" "
+        L"arguments=\"satellite-pair:settings\"/>"
+        L"</actions></toast>";
+
+    return showToastXml(xml);
+}
+
 void registerPairProtocol() {
-    wchar_t exePath[MAX_PATH];
+    wchar_t exePath[MAX_PATH]{};
     if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) return;
 
     HKEY key = nullptr;
@@ -172,7 +198,7 @@ void registerPairProtocol() {
     HKEY cmdKey = nullptr;
     if (RegCreateKeyExW(key, L"shell\\open\\command", 0, nullptr, 0, KEY_WRITE, nullptr, &cmdKey,
                         nullptr) == ERROR_SUCCESS) {
-        std::wstring cmd = L"\"" + std::wstring(exePath) + L"\" \"%1\"";
+        const std::wstring cmd = L"\"" + std::wstring(exePath) + L"\" \"%1\"";
         RegSetValueExW(cmdKey, nullptr, 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()),
                        static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
         RegCloseKey(cmdKey);
@@ -180,25 +206,27 @@ void registerPairProtocol() {
     RegCloseKey(key);
 }
 
-void handlePairProtocolUri(const std::string& uri) {
-    const std::string scheme = "satellite-pair:";
-    if (uri.rfind(scheme, 0) != 0) return;
-    std::string rest = uri.substr(scheme.size()); // "accept/<id>", "reject/<id>", or "open"
-    const auto slash = rest.find('/');
-    if (slash == std::string::npos) return; // e.g. the body "open"
-    const std::string action = rest.substr(0, slash);
-    std::string deviceId = rest.substr(slash + 1);
-    while (!deviceId.empty() && (deviceId.back() == '/' || deviceId.back() == ' ' ||
-                                 deviceId.back() == '\r' || deviceId.back() == '\n')) {
-        deviceId.pop_back();
-    }
-    if (action == "accept") {
-        if (!confirmPairing(deviceId)) {
+void handlePairProtocolUri(const std::string& uri, const PairUriCallbacks& callbacks) {
+    using satellite::win::PairUriAction;
+    const satellite::win::ParsedPairUri parsed = satellite::win::parsePairProtocolUri(uri);
+    switch (parsed.action) {
+    case PairUriAction::Invalid:
+        return;
+    case PairUriAction::Open:
+        if (callbacks.onOpenPairing) callbacks.onOpenPairing(parsed.deviceId);
+        return;
+    case PairUriAction::OpenSettings:
+        if (callbacks.onOpenSettings) callbacks.onOpenSettings();
+        return;
+    case PairUriAction::Accept:
+        if (!confirmPairing(parsed.deviceId)) {
             shell_integration::showToast("Pairing not completed",
                                          "That request expired before you accepted it. Ask the "
                                          "device to tap Pair again.");
         }
-    } else if (action == "decline" || action == "reject") {
-        declinePairing(deviceId);
+        return;
+    case PairUriAction::Decline:
+        declinePairing(parsed.deviceId);
+        return;
     }
 }

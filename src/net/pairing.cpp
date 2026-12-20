@@ -24,6 +24,8 @@ std::vector<PendingPair> g_pending;
 
 // Fired when a new request arrives so the platform can raise a native prompt.
 std::function<void(const std::string&)> g_onNewRequest;
+// Fired whenever pending requests change so trays stay event-driven.
+std::function<void()> g_onPairChanged;
 
 // Tight TTL: a request is a live "both screens watched now" handshake, so a
 // forgotten prompt shouldn't linger.
@@ -73,6 +75,7 @@ const char* pairRequestStateName(PairRequestState s) {
 void submitPairRequest(const std::string& deviceId, const std::string& deviceName,
                        const std::string& clientIP, const std::string& clientPin) {
     std::function<void(const std::string&)> notify;
+    std::function<void()> onChange;
     {
         std::lock_guard<TrackedMutex> lk(g_pairMtx);
         pruneLocked();
@@ -97,34 +100,52 @@ void submitPairRequest(const std::string& deviceId, const std::string& deviceNam
             g_pending.push_back(std::move(p));
         }
         notify = g_onNewRequest;
+        onChange = g_onPairChanged;
     }
     // Fire outside the lock so the native UI callback can call back in safely.
     if (notify) notify(deviceId);
+    if (onChange) onChange();
 }
 
 bool denyPairRequest(const std::string& deviceId) {
-    std::lock_guard<TrackedMutex> lk(g_pairMtx);
-    auto* p = findLocked(deviceId);
-    if (p == nullptr) return false;
-    eraseLocked(deviceId);
-    return true;
+    std::function<void()> onChange;
+    bool removed = false;
+    {
+        std::lock_guard<TrackedMutex> lk(g_pairMtx);
+        auto* p = findLocked(deviceId);
+        if (p != nullptr) {
+            eraseLocked(deviceId);
+            removed = true;
+            onChange = g_onPairChanged;
+        }
+    }
+    if (onChange) onChange();
+    return removed;
 }
 
 PairRequestState pollPairRequest(const std::string& deviceId, std::string& outSharedKeyHex) {
-    std::lock_guard<TrackedMutex> lk(g_pairMtx);
-    pruneLocked();
+    std::function<void()> onChange;
+    PairRequestState result = PairRequestState::None;
+    {
+        std::lock_guard<TrackedMutex> lk(g_pairMtx);
+        pruneLocked();
 
-    auto* p = findLocked(deviceId);
-    if (p == nullptr) return PairRequestState::None;
+        auto* p = findLocked(deviceId);
+        if (p == nullptr) return PairRequestState::None;
 
-    if (p->state == PairRequestState::Approved) {
-        outSharedKeyHex = p->keyHex;
-        // Single-use: hand back the key once and forget, so a replayed poll can't
-        // re-read it and a later id reuse starts clean.
-        eraseLocked(deviceId);
-        return PairRequestState::Approved;
+        if (p->state == PairRequestState::Approved) {
+            outSharedKeyHex = p->keyHex;
+            // Single-use: hand back the key once and forget, so a replayed poll can't
+            // re-read it and a later id reuse starts clean.
+            eraseLocked(deviceId);
+            onChange = g_onPairChanged;
+            result = PairRequestState::Approved;
+        } else {
+            result = p->state;
+        }
     }
-    return p->state;
+    if (onChange) onChange();
+    return result;
 }
 
 std::vector<PairRequestView> pendingPairRequests() {
@@ -162,15 +183,23 @@ bool pairRequestSnapshot(const std::string& deviceId, std::string& outDeviceName
 
 bool acceptPairRequestConfirmed(const std::string& deviceId, const std::string& mintedKeyHex,
                                 std::string& outDeviceName, std::string& outClientIP) {
-    std::lock_guard<TrackedMutex> lk(g_pairMtx);
-    pruneLocked();
-    auto* p = findLocked(deviceId);
-    if (p == nullptr || p->state != PairRequestState::Pending) return false;
-    p->state = PairRequestState::Approved;
-    p->keyHex = mintedKeyHex;
-    outDeviceName = p->deviceName;
-    outClientIP = p->clientIP;
-    return true;
+    std::function<void()> onChange;
+    bool accepted = false;
+    {
+        std::lock_guard<TrackedMutex> lk(g_pairMtx);
+        pruneLocked();
+        auto* p = findLocked(deviceId);
+        if (p != nullptr && p->state == PairRequestState::Pending) {
+            p->state = PairRequestState::Approved;
+            p->keyHex = mintedKeyHex;
+            outDeviceName = p->deviceName;
+            outClientIP = p->clientIP;
+            accepted = true;
+            onChange = g_onPairChanged;
+        }
+    }
+    if (onChange) onChange();
+    return accepted;
 }
 
 void setPairRequestListener(std::function<void(const std::string&)> cb) {
@@ -178,8 +207,14 @@ void setPairRequestListener(std::function<void(const std::string&)> cb) {
     g_onNewRequest = std::move(cb);
 }
 
+void setPairChangeListener(std::function<void()> cb) {
+    std::lock_guard<TrackedMutex> lk(g_pairMtx);
+    g_onPairChanged = std::move(cb);
+}
+
 void resetPairRequestsForTest() {
     std::lock_guard<TrackedMutex> lk(g_pairMtx);
     g_pending.clear();
     g_onNewRequest = nullptr;
+    g_onPairChanged = nullptr;
 }
