@@ -1353,6 +1353,61 @@ static void test_heartbeat_reflectsInvoluntaryLoss() {
     EXPECT_EQ(client.lastAckBitmap, (uint16_t)0b1);
 }
 
+static void test_heartbeat_ackReflectsLazyIdleBusLifecycle() {
+    TEST("heartbeat: backendAvailable reflects lazy isBusOpen() (false when idle, true when "
+         "plugged, false again after last pad unplugs)");
+    MockViGem vigem;
+    MockClient client;
+    MockLog log;
+    SessionService svc(vigem, client, log);
+
+    // 1. Zero-controller session: bus stays closed (idle), not opened lazily.
+    auto r = upsert(svc, {});
+    EXPECT(r.ok);
+    EXPECT(!vigem.isBusOpen());
+    EXPECT_EQ(vigem.ensureBusCalls, 0);
+    svc.handleHeartbeat(r.token);
+    EXPECT_EQ(client.heartbeatAckCalls, 1);
+    EXPECT(!client.lastAckBackendAvailable);
+    EXPECT_EQ((int)client.lastAckTotalControllers, 0);
+    EXPECT_EQ(client.lastAckBitmap, (uint16_t)0);
+
+    // 2. First plug opens the bus lazily; HEARTBEAT_ACK reports backendAvailable == true.
+    ControllerApplyResult applied;
+    uint16_t epoch = 0;
+    EXPECT(svc.applyController(r.connectionId, "dev1", makeDesc(0), applied, epoch));
+    EXPECT_EQ((int)applied.result, (int)APPLY_OK);
+    EXPECT(vigem.isBusOpen());
+    svc.handleHeartbeat(r.token);
+    EXPECT_EQ(client.heartbeatAckCalls, 2);
+    EXPECT(client.lastAckBackendAvailable);
+    EXPECT_EQ((int)client.lastAckTotalControllers, 1);
+    EXPECT_EQ(client.lastAckBitmap, (uint16_t)0b1);
+
+    // 3. Unplugging the last active controller closes the bus idle; HEARTBEAT_ACK returns to
+    //    backendAvailable == false with totalActiveControllers == 0.
+    EXPECT(svc.removeController(r.connectionId, "dev1", 0, epoch));
+    EXPECT(!vigem.isBusOpen());
+    EXPECT_EQ(vigem.closeBusCalls, 1);
+    svc.handleHeartbeat(r.token);
+    EXPECT_EQ(client.heartbeatAckCalls, 3);
+    EXPECT(!client.lastAckBackendAvailable);
+    EXPECT_EQ((int)client.lastAckTotalControllers, 0);
+    EXPECT_EQ(client.lastAckBitmap, (uint16_t)0);
+
+    // 4. Live failure vs idle: if the bus closes while an active controller still exists,
+    //    HEARTBEAT_ACK reports backendAvailable == false with totalActiveControllers > 0.
+    EXPECT(svc.applyController(r.connectionId, "dev1", makeDesc(0), applied, epoch));
+    EXPECT_EQ((int)applied.result, (int)APPLY_OK);
+    EXPECT(vigem.isBusOpen());
+    vigem.busOpen = false;
+    svc.handleHeartbeat(r.token);
+    EXPECT_EQ(client.heartbeatAckCalls, 4);
+    EXPECT(!client.lastAckBackendAvailable);
+    EXPECT_EQ((int)client.lastAckTotalControllers, 1);
+    EXPECT_EQ(client.lastAckBitmap, (uint16_t)0b1);
+}
+
 static uint32_t serialOfPad(const SessionService& svc, size_t position) {
     return svc.getConnectionsSnapshot().connections[0].controllers[position].serial;
 }
@@ -6660,6 +6715,7 @@ int main() {
         test_heartbeat_enrichedAck();
         test_heartbeat_invalidTokenIsNoOp();
         test_heartbeat_reflectsInvoluntaryLoss();
+        test_heartbeat_ackReflectsLazyIdleBusLifecycle();
         test_lostPad_isUnpluggedAndItsSlotVacated();
         test_lostPad_unconfirmedUnplugQuarantinesTheSerial();
         test_lostPad_aSerialNoSessionHoldsChangesNothing();

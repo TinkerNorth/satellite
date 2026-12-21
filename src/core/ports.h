@@ -231,6 +231,10 @@ class IClientPort {
 
     // Enriched heartbeat ack (0x0003). Payload: backendAvailable(1) +
     // totalActiveControllers(1) + epoch(u16 BE) + bitmap(u16 BE).
+    // `backendAvailable` carries the lazy bus-open state (`isBusOpen()`): false
+    // with totalActiveControllers == 0 means the bus is idle/closed, not that
+    // the virtual gamepad driver is missing (driver availability comes from
+    // GET /api/server/capabilities).
     virtual void sendHeartbeatAck(const SessionEndpoint& to, bool backendAvailable,
                                   uint8_t totalActiveControllers, uint16_t epoch,
                                   uint16_t activeBitmap) = 0;
