@@ -50,7 +50,7 @@ jobs:
             libayatana-appindicator3-dev libgtk-3-dev
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: ${{ matrix.language }}
           # We drive our own cmake build; without this CodeQL warns and falls back.
@@ -77,7 +77,7 @@ jobs:
       # from the SARIF (scripts/filter-sarif.py reads the config's list) and
       # what remains, first-party code, goes to code scanning.
       - name: Perform CodeQL analysis
-        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: "/language:${{ matrix.language }}"
           upload: never
@@ -90,7 +90,7 @@ jobs:
 
       # Blocking, and the results go to code scanning.
       - name: Upload the first-party results
-        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: sarif-results/${{ matrix.language }}.first-party.sarif
           category: "/language:${{ matrix.language }}"
