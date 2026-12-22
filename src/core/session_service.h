@@ -369,6 +369,8 @@ class SessionService {
     // with try_lock, and a tick that finds it held leaves them to the next.
     void recheckDrivers();
 
+    // True while the virtual-pad bus is open (false when closed idle with 0
+    // active controllers; not a driver-installation probe).
     bool isBackendAvailable() const;
     int totalActiveControllers() const;
     int availableSlots() const;

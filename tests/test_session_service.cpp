@@ -1353,6 +1353,54 @@ static void test_heartbeat_reflectsInvoluntaryLoss() {
     EXPECT_EQ(client.lastAckBitmap, (uint16_t)0b1);
 }
 
+static void expectBusAck(SessionService& svc, const MockClient& client, const uint32_t token,
+                         const bool open, const uint8_t active, const uint16_t bitmap) {
+    const int previous = client.heartbeatAckCalls;
+    svc.handleHeartbeat(token);
+    EXPECT_EQ(client.heartbeatAckCalls, previous + 1);
+    EXPECT_EQ(client.lastAckBackendAvailable, open);
+    EXPECT_EQ(client.lastAckTotalControllers, active);
+    EXPECT_EQ(client.lastAckBitmap, bitmap);
+}
+
+static void test_heartbeat_ackReflectsLazyIdleBusLifecycle() {
+    TEST("heartbeat: an idle bus opens on first plug and closes on last unplug");
+    MockViGem vigem;
+    MockClient client;
+    MockLog log;
+    SessionService svc(vigem, client, log);
+    const auto session = upsert(svc, {});
+    EXPECT(session.ok);
+    EXPECT(!vigem.isBusOpen());
+    EXPECT_EQ(vigem.ensureBusCalls, 0);
+    expectBusAck(svc, client, session.token, false, 0, 0);
+
+    ControllerApplyResult applied;
+    uint16_t epoch = 0;
+    EXPECT(svc.applyController(session.connectionId, "dev1", makeDesc(0), applied, epoch));
+    EXPECT_EQ(applied.result, APPLY_OK);
+    EXPECT(vigem.isBusOpen());
+    expectBusAck(svc, client, session.token, true, 1, 0b1);
+
+    EXPECT(svc.removeController(session.connectionId, "dev1", 0, epoch));
+    EXPECT(!vigem.isBusOpen());
+    EXPECT_EQ(vigem.closeBusCalls, 1);
+    expectBusAck(svc, client, session.token, false, 0, 0);
+}
+
+static void test_heartbeat_closedBusWithActivePad() {
+    TEST("heartbeat: a failed bus still reports the active controller");
+    MockViGem vigem;
+    MockClient client;
+    MockLog log;
+    SessionService svc(vigem, client, log);
+    const auto session = upsert(svc, {makeDesc(0)});
+    EXPECT(session.ok);
+    EXPECT(vigem.isBusOpen());
+    vigem.busOpen = false;
+    expectBusAck(svc, client, session.token, false, 1, 0b1);
+}
+
 static uint32_t serialOfPad(const SessionService& svc, size_t position) {
     return svc.getConnectionsSnapshot().connections[0].controllers[position].serial;
 }
@@ -6660,6 +6708,8 @@ int main() {
         test_heartbeat_enrichedAck();
         test_heartbeat_invalidTokenIsNoOp();
         test_heartbeat_reflectsInvoluntaryLoss();
+        test_heartbeat_ackReflectsLazyIdleBusLifecycle();
+        test_heartbeat_closedBusWithActivePad();
         test_lostPad_isUnpluggedAndItsSlotVacated();
         test_lostPad_unconfirmedUnplugQuarantinesTheSerial();
         test_lostPad_aSerialNoSessionHoldsChangesNothing();

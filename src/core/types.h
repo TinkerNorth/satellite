@@ -178,8 +178,10 @@ inline const int PROTOCOL_VERSION_POINTER_V5 = 5;
 inline const uint16_t MSG_GAMEPAD_DATA = 0x0001;
 inline const uint16_t MSG_HEARTBEAT_PING = 0x0002;
 // Enriched ack: backendAvailable(1) + totalActiveControllers(1) + epoch(u16 BE)
-// + active-controller bitmap(u16 BE). The epoch/bitmap pair is the client's
-// reconcile trigger for involuntary server-side topology changes.
+// + active-controller bitmap(u16 BE). Byte 0 (`backendAvailable`) carries the
+// lazy bus-open state (`isBusOpen()`), so 0 with totalActiveControllers == 0
+// means idle/closed rather than a missing driver. The epoch/bitmap pair is the
+// client's reconcile trigger for involuntary server-side topology changes.
 inline const uint16_t MSG_HEARTBEAT_ACK = 0x0003;
 inline const uint16_t MSG_RUMBLE = 0x0009;
 inline const uint16_t MSG_MOTION = 0x000A;

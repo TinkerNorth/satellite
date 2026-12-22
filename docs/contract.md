@@ -411,7 +411,12 @@ most-preferred first — a host can carry more than one (Windows: `vigem` AND
 `hidmaestro`; controllers route to the first available backend supporting the
 requested type). The singular `backend` object stays the preferred-available backend
 (or the most-preferred backend's error when none is available), so existing clients
-keep working unchanged. Each entry's `controllers` lists the types that backend can
+keep working unchanged. `backend.available` and `backends[].available` are the
+authoritative driver-availability probe (whether a virtual gamepad driver is installed
+and usable on the host), independent of whether any controller is currently plugged —
+by contrast, byte 0 (`backendAvailable`) of UDP `HEARTBEAT_ACK` (0x0003) reports only
+whether the lazy virtual-pad bus is currently open (`isBusOpen()`), which is `0` while
+`totalActiveControllers == 0`. Each entry's `controllers` lists the types that backend can
 materialize, with its feature surface for that type (`motionRequires` is the structured
 requires code for THAT backend, which is not necessarily the one the catalog quotes —
 see the catalog layering rule below) and a derived submit-latency estimate.
@@ -479,7 +484,7 @@ only number `versionState` can compare against without lying.
 catalog round-trip so a client reflects the real receiver instead of an optimistic
 default. Each entry's `supported` is the static fact (mirrors the catalog
 `hostFeatures` / per-type features); `available` is a coarse runtime read. It means the
-backend is up enough to accept controllers (bus open), NOT a per-feature delivery
+preferred backend probe passed (driver installed and usable), NOT a per-feature delivery
 probe, so a client can show a feature present-but-currently-down (e.g. driver
 missing). `catalog.supported` is the presence signal: a server emitting `host` always
 sets it true, so a client treats its absence as "older satellite, fall back to the
@@ -796,7 +801,7 @@ Down (server → client):
 
 | Opcode | Name | Payload |
 |--------|------|---------|
-| 0x0003 | HEARTBEAT_ACK | backendAvailable(1) + totalActiveControllers(1) + epoch(u16 BE) + activeBitmap(u16 BE) |
+| 0x0003 | HEARTBEAT_ACK | backendAvailable(1) + totalActiveControllers(1) + epoch(u16 BE) + activeBitmap(u16 BE). `backendAvailable` carries `isBusOpen()` on the lock-free UDP receive path, NOT a driver-installation probe: the virtual-pad bus opens lazily on first plug and closes whenever `totalActiveControllers == 0`, so `backendAvailable == 0` with `totalActiveControllers == 0` means the bus is **idle (closed)**, not missing or broken. See Enriched heartbeat ack below. |
 | 0x0009 | RUMBLE | ctrlIdx(1) + strong(u16 BE) + weak(u16 BE) + durationMs(u16 BE). A command with a lifetime: the client runs the motors at this level for durMs, then stops. The satellite owns the motor's state (see Rumble lifetime below): it re-sends a held level every 200 ms, well inside the 500 ms it stamps, and sends the stop itself when the source goes away, so durMs is only the client's safety net against a dead host. |
 | 0x000D | LIGHTBAR | ctrlIdx(1) + r(1) + g(1) + b(1) |
 | 0x000F | SESSION_CLOSE | reason(1: 0 shutdown, 1 kicked, 2 replaced, 3 unpaired) |
@@ -896,6 +901,23 @@ re-PUT desired state. Involuntary server-side losses (replug failure, bus death,
 of a sibling, kick racing a packet, a virtual device the host lost) are therefore
 SELF-HEALING within one heartbeat (≤2 s) without REST polling. `epoch` increments on
 every applied-topology change regardless of initiator.
+
+**`backendAvailable` (byte 0) — idle bus vs. driver failure.** On the lock-free UDP
+receive path, byte 0 carries whether the virtual-pad bus is currently open
+(`isBusOpen()`), not a driver-installation probe. Satellite opens the bus lazily on
+first plug (`ensureBusOpen()`) and closes it whenever `totalActiveControllers` across
+all sessions drops to `0` (`closeBusIfIdle()`). Consequently:
+
+- `backendAvailable == 0` with `totalActiveControllers == 0` means the bus is **idle
+  (closed)** — normal for a zero-controller session or after all pads unplug, NOT that
+  the virtual gamepad driver is missing or broken. Clients MUST NOT infer a missing or
+  broken driver from this state alone.
+- `backendAvailable == 0` indicates a live backend failure only when
+  `totalActiveControllers > 0` (active controllers exist yet the bus is no longer open).
+- Authoritative driver availability (whether a virtual gamepad driver is installed and
+  usable) comes from `GET /api/server/capabilities` (`backend.available` /
+  `backends[].available`) and from explicit `"backendUnavailable"` per-controller apply
+  results on `PUT /api/connections` or `PUT /api/connections/{id}/controllers/{ctrlIdx}`.
 
 A HIDMaestro pad (Windows) is given up when any one of its devices Windows removed or
 failed stays so past its grace, even while another still takes input (an Xbox pad's
@@ -1229,7 +1251,8 @@ Counters are cumulative since the receiver bound its socket (once per process in
 practice) and are **not** part of the client contract: this is an operator surface and
 fields may be added at any time. Alongside the long-standing scalars (`listening`,
 `packets`, `submitOk`, `submitFail`, `lastLoopUs`, `senderIP`, `udpPort`, `decryptFail`,
-`replayDrop`, `backendAvailable`, `backend`) it carries:
+`replayDrop`, `backendAvailable` — lazy bus-open flag, false while idle with 0 active
+controllers — and `backend` — probed driver availability) it carries:
 
 | Field | Meaning |
 |-------|---------|
