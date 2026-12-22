@@ -5,6 +5,12 @@ The protocol itself is specified in [`docs/contract.md`](docs/contract.md).
 
 ## [Unreleased]
 
+### Clarified
+
+- The heartbeat reports whether the virtual controller bus is open. With no active
+  controllers a closed bus is normal. Clients use the capabilities response and
+  controller setup results to identify an unavailable driver. The wire format is unchanged.
+
 ## 2.5.0
 
 Protocol 5 lands with 16 dynamic private controller slots and session-scoped mouse control, paired with monochrome native trays and the Dish 1.0 persistent four-tab web App Shell.
