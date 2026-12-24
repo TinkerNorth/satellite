@@ -1389,7 +1389,9 @@ the first authenticated datagram arrives. Both ends send first so that a firewal
 that blocks unsolicited packets on either side still lets the answer through. The
 host sends picture and sound only after an authenticated datagram arrived, and
 always to the source address of the newest authenticated datagram, so a viewer whose
-address changes is followed. A stream nobody opens within 10 s ends (`viewerLost`).
+address changes is followed. Newest is by packet number: a datagram that arrives out
+of order never moves the address back. A stream nobody opens within 10 s ends
+(`viewerLost`).
 
 **Keys.** One key for each direction, derived on both ends:
 
