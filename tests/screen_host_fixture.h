@@ -206,7 +206,7 @@ struct ScreenHostFixture {
     std::atomic<uint16_t> port{0};
     ScreenService screen;
 
-    explicit ScreenHostFixture(ScreenSettings settings = {})
+    explicit ScreenHostFixture(const ScreenSettings& settings = {})
         : sessions(gamepad, client, log),
           screen({picture, sound, apps, cast, keepAwake, socket}, orOwn(settings), sessions, epoch,
                  log, fastestGfKernel().multiplyAdd) {
@@ -312,16 +312,19 @@ struct ScreenDevice {
     }
     void follow() {
         const ScreenDocument now = read();
-        const uint32_t offered = now.view.stream ? now.view.stream->id : 0;
-        if (offered == stream) return;
-        stream = offered;
-        if (offered == 0) return; // the last viewer stays, to hear why
+        if (!now.view.stream) {
+            stream = 0; // the last viewer stays, to hear why
+            return;
+        }
+        const auto& offered = *now.view.stream;
+        if (offered.id == stream) return;
+        stream = offered.id;
         StreamOffer offer;
-        offer.id = offered;
-        offer.cipher = now.view.stream->params.cipher;
+        offer.id = offered.id;
+        offer.cipher = offered.params.cipher;
         offer.pairingKey = caller.pairingKey;
         offer.salt = now.salt;
-        offer.reportEveryFrames = now.view.stream->params.reportEveryFrames;
+        offer.reportEveryFrames = offered.params.reportEveryFrames;
         viewer.reset();
         viewer = std::make_unique<LaneViewer>(offer, socket, relay->viewerSide(), syntheticFrame);
     }

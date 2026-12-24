@@ -212,6 +212,8 @@ class ScreenService final : public IScreenSessionsPort {
     void change(const std::function<ScreenEffects()>& make);
     uint64_t nowUs() const noexcept;
 
+    void joinWorker() noexcept;
+
     // The worker's.
     void run();
     void runJobs();

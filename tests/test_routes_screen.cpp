@@ -571,10 +571,10 @@ int main() {
     char name[] = "/tmp/satellite-routes-XXXXXX";
     const char* const made = mkdtemp(name);
     if (made == nullptr) return 1;
-    const std::filesystem::path home = made;
     setenv("HOME", made, 1);
     setenv("XDG_CONFIG_HOME", made, 1);
-    return satellite::test::runMain("test_routes_screen", [&home] {
+    return satellite::test::runMain("test_routes_screen", [made] {
+        const std::filesystem::path home = made;
         g_configStore = std::make_unique<ConfigStore>(Config{}, saveConfig);
         g_appRunning = true;
         g_webDir = WEB_DIR;

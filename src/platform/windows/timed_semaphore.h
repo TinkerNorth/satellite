@@ -5,6 +5,10 @@
 // high-resolution waitable timer is not, and changes nothing for the rest of the PC.
 #pragma once
 
+// Before <windows.h>, which otherwise pulls in the first Winsock and breaks every
+// file that includes the second one after this header.
+#include <winsock2.h>
+
 #include <windows.h>
 
 #include <array>

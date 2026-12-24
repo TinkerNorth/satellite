@@ -77,7 +77,8 @@ void testTakeOver() {
     first.follow();
     EXPECT(first.ask(first.request(PictureTarget::Other, SoundTarget::Self)) == ScreenAnswer::Ok);
     EXPECT(first.hears());
-    EXPECT(second.read().view.stream && second.read().view.stream->id == shown);
+    const ScreenDocument kept = second.read();
+    EXPECT(kept.view.stream && kept.view.stream->id == shown);
     EXPECT_EQ(second.viewer->ends.load(), 0U);
     std::this_thread::sleep_for(100ms);
     const uint32_t heard = second.viewer->sounds;
@@ -115,7 +116,7 @@ void testRefusals() {
     write.viewer.reset();
     EXPECT(phone.ask(write) == ScreenAnswer::ViewerNeeded);
     write = phone.request();
-    write.viewer->videoCount = 0;
+    if (write.viewer) write.viewer->videoCount = 0;
     EXPECT(phone.ask(write) == ScreenAnswer::NothingPlayable);
     EXPECT_EQ(host.epoch.current(), before);
     EXPECT_EQ(host.screen.streamCount(), size_t{0});

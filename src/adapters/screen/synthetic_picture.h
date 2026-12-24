@@ -56,6 +56,7 @@ class SyntheticPicture final : public IPicturePort {
     std::atomic<bool> stopping_{false};
     std::atomic<bool> still_{false};
     std::atomic<bool> blocked_{false};
+    std::vector<uint8_t> frame_; // the thread's while it runs
     std::thread thread_;
 };
 

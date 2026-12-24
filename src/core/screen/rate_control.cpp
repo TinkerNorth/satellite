@@ -106,7 +106,7 @@ bool BitrateController::lossHeld() const noexcept {
 }
 
 void BitrateController::readLossSpan(uint32_t roundTripUs, uint64_t nowUs) noexcept {
-    const uint64_t lastedUs = nowUs - *spanStartUs_;
+    const uint64_t lastedUs = nowUs - spanStartUs_.value_or(nowUs);
     std::move_backward(spans_.begin(), spans_.end() - 1, spans_.end());
     spans_.front() = span_;
     spanCount_ = std::min(spanCount_ + 1, LOSS_SPANS);
@@ -156,7 +156,7 @@ void BitrateController::onFrame(const FrameEvidence& evidence, std::optional<uin
     const bool slow = underMeasuredCapacity(evidence, capacityBps);
     if (readEvidence(evidence)) {
         cut(capacityBps, roundTripUs, nowUs);
-    } else if (slow) {
+    } else if (slow && capacityBps) {
         lowerTo(*capacityBps * CUT_OF_CAPACITY_PERCENT / PERCENT, roundTripUs, nowUs);
     } else if (!congested_) {
         climb(capacityBps, nowUs);

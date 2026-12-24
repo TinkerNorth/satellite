@@ -66,7 +66,7 @@ ScreenService::ScreenService(const ScreenPorts& ports, ScreenSettings settings,
               &wake_}),
       director_(epoch) {}
 
-ScreenService::~ScreenService() { stop(); }
+ScreenService::~ScreenService() { joinWorker(); }
 
 void ScreenService::note(LogLevel level, const std::string& message) const {
     log_.logMsg(level, "screen", message);
@@ -122,6 +122,11 @@ void ScreenService::start() {
 void ScreenService::stop() {
     if (!worker_.joinable()) return;
     change([this] { return director_.stopEverywhere(EndReason::Shutdown); });
+    joinWorker();
+}
+
+void ScreenService::joinWorker() noexcept {
+    if (!worker_.joinable()) return;
     stopping_.store(true, std::memory_order_seq_cst);
     wake_.notify();
     worker_.join();
@@ -174,8 +179,9 @@ ScreenService::Device* ScreenService::deviceOfLocked(DeviceRef ref) {
 
 uint32_t ScreenService::freshStreamIdLocked() const {
     uint32_t id = 0;
-    while (id == 0 || lanes_.find(id) != nullptr || streams_.contains(id))
+    while (id == 0 || lanes_.find(id) != nullptr || streams_.contains(id)) {
         id = randombytes_random();
+    }
     return id;
 }
 

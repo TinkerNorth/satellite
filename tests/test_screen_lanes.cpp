@@ -13,6 +13,8 @@
 
 #include <sodium.h>
 
+#include <climits>
+
 using namespace satellite::screen;
 using namespace satellite::screen::test;
 using namespace std::chrono_literals;
@@ -169,21 +171,24 @@ void testKnock() {
     Host host;
     const StreamOffer offer = Host::offer(7);
     TestSocket deaf;
+    const auto opened = SteadyClock::now();
     host.open(offer, deaf.port());
     host.show(7);
     size_t largest = 0;
     int knocks = 0;
-    const auto listen = [&](std::chrono::milliseconds time) {
+    const auto listen = [&](std::chrono::milliseconds time, int enough = INT_MAX) {
         const auto until = SteadyClock::now() + time;
-        while (SteadyClock::now() < until) {
+        while (knocks < enough && SteadyClock::now() < until) {
             if (const auto bytes = deaf.receive()) {
                 largest = std::max(largest, bytes->size());
                 knocks++;
             }
         }
     };
-    listen(300ms);
-    EXPECT(knocks >= 4 && knocks <= 8);
+    listen(5s, 6);
+    EXPECT_EQ(knocks, 6);
+    // Every 50 ms, the first at once; a busy machine can only make it slower.
+    EXPECT(SteadyClock::now() - opened >= 245ms);
     EXPECT_EQ(largest, MEDIA_OVERHEAD_BYTES + PROBE_MIN_BYTES);
     knocks = 0;
     host.lanes.end(7, EndReason::Stopped);

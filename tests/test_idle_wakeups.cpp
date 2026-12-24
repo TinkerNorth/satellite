@@ -328,7 +328,7 @@ void testScreenThreadsBlockWithNoStream() {
     // Two loops a pass: a stream nobody answers knocks every 50 ms and no more.
     turns = lanes.senderTurns();
     std::this_thread::sleep_for(500ms);
-    EXPECT(lanes.senderTurns() - turns <= 2 * 14);
+    EXPECT(lanes.senderTurns() - turns <= uint64_t{28});
 
     lanes.end(1, EndReason::Stopped);
     EXPECT(waitFor([&] { return !lanes.closed().empty(); }));

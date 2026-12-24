@@ -71,6 +71,7 @@ void SyntheticPicture::fill(std::span<uint8_t> out, uint32_t frame, bool keyfram
 PictureStartResult SyntheticPicture::start(const PictureStart& what, IPictureSink& sink) {
     stop();
     stopping_.store(false, std::memory_order_seq_cst);
+    frame_.assign(what.maxFrameBytes, 0);
     thread_ = std::thread([this, what, &sink] { run(what, sink); });
     PictureStartResult out;
     out.started = true;
@@ -97,7 +98,6 @@ void SyntheticPicture::setBlocked(bool blocked) noexcept {
 void SyntheticPicture::run(const PictureStart& what, IPictureSink& sink) noexcept {
     using Clock = std::chrono::steady_clock;
     const auto interval = std::chrono::nanoseconds(1'000'000'000 / std::max(what.video.fps, 1U));
-    std::vector<uint8_t> frame(what.maxFrameBytes);
     Clock::time_point picturedAt = Clock::now();
     Clock::time_point nextPictureAt = picturedAt;
     bool fresh = false; // a picture came that no frame shows yet
@@ -115,7 +115,7 @@ void SyntheticPicture::run(const PictureStart& what, IPictureSink& sink) noexcep
         const std::optional<PictureOrder> order = blocked ? std::nullopt : sink.takeOrder(fresh);
         if (order) {
             const uint32_t bytes = std::min(sizeOf(*order), what.maxFrameBytes);
-            const std::span<uint8_t> out = std::span(frame).first(bytes);
+            const std::span<uint8_t> out = std::span(frame_).first(bytes);
             fill(out, order->frame, order->kind == PictureOrderKind::Keyframe);
             EncodedPicture picture;
             picture.annexB = out;
