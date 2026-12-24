@@ -2244,7 +2244,10 @@ wire, which has none for a device that went silent.
 |---|---|---|
 | Closed or replaced, paired again, timed out, the grant lost | END `sessionClosed` | Plays on: the PC is its sender |
 | Kicked by the operator, or unpaired from either side | END `sessionClosed` | Stops with `stopped` |
-| Shutdown, and the switch going off | END `shutdown`, `disabledByHost` | Stops with the same reason |
+| All at once: shutdown, or a rebind of the UDP port | END `shutdown` | Plays on, until the service itself stops |
+
+The operator's stop, the `allowScreen` switch and the end of the service stop
+everything wherever it is, with `stopped`, `disabledByHost` and `shutdown`.
 
 Closing an app is a question put to it: the director marks the app as closing for
 10 s, the worker asks, and nothing else moves until `IAppsPort` lists it as not
