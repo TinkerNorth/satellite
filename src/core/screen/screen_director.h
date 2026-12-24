@@ -126,8 +126,9 @@ class ScreenDirector {
     // and not one that is live. A refused write changes nothing.
     PutOutcome put(DeviceRef caller, const ScreenPut& write, uint32_t freshStreamId,
                    uint64_t nowUs) noexcept;
-    // DELETE: asks the current app to close and stops the picture and the sound.
-    ScreenEffects close() noexcept;
+    // DELETE by `caller`: asks the current app to close and stops the picture and
+    // the sound.
+    ScreenEffects close(DeviceRef caller) noexcept;
 
     // An app that is no longer installed has exited, as far as the screen goes.
     // `revision` differs when the list reads differently in a way the presences do
@@ -142,6 +143,9 @@ class ScreenDirector {
     ScreenEffects sessionEnded(DeviceRef device, EndReason reason) noexcept;
     // `Stopped` for the operator, `DisabledByHost` for the switch, `Shutdown`.
     ScreenEffects stopEverywhere(EndReason reason) noexcept;
+    // The clock, for an app that does not start and an ending nobody came to read.
+    // Endings are timed from the first tick that finds them, so one with no time yet
+    // makes the next tick due at once.
     ScreenEffects tick(uint64_t nowUs) noexcept;
     std::optional<uint64_t> nextDueUs() const noexcept;
 
@@ -179,8 +183,13 @@ class ScreenDirector {
         DeviceRef device = 0; // 0: the slot is free
         EndReason reason = EndReason::None;
         std::optional<AppRef> app;
-        uint32_t epoch = 0; // 0 until the move that shows it
-        bool operator==(const Ended&) const = default;
+        uint32_t epoch = 0;      // 0 until the move that shows it
+        uint64_t lapsesAtUs = 0; // 0 until a tick
+        // No view shows when it lapses, so giving it a time moves no epoch.
+        bool operator==(const Ended& other) const noexcept {
+            return device == other.device && reason == other.reason && app == other.app &&
+                   epoch == other.epoch;
+        }
     };
     // All a view can show, so comparing two says whether the epoch moves.
     struct State {
@@ -198,7 +207,7 @@ class ScreenDirector {
         Place picture;
         Place sound;
         EndReason reason = EndReason::None; // None: a PUT, where each device's differs
-        DeviceRef actor = 0;
+        DeviceRef actor = 0;                // the device that asked; its own ending is not recorded
         const Stream* replacement = nullptr; // the actor's new stream
     };
 
@@ -218,10 +227,10 @@ class ScreenDirector {
     EndReason reasonFor(DeviceRef device, const Move& move) const noexcept;
     void moveCast(const Move& move, ScreenEffects& out) noexcept;
     void adjustStream(Stream& stream, const Move& move, ScreenEffects& out) noexcept;
-    void endStream(Stream& stream, EndReason reason, ScreenEffects& out) noexcept;
+    static void endStream(Stream& stream, EndReason reason, ScreenEffects& out) noexcept;
     void recordEnded(DeviceRef device, EndReason reason) noexcept;
     void clearEnded(DeviceRef device) noexcept;
-    void stopAll(EndReason reason, ScreenEffects& out) noexcept;
+    void stopAll(EndReason reason, ScreenEffects& out, DeviceRef actor = 0) noexcept;
     // The state changed from `before` to what it is now: settles what follows from
     // it, and moves the epoch if a view would show a difference.
     void settle(const State& before) noexcept;

@@ -264,15 +264,28 @@ void testTheDocument() {
     EXPECT(phone.sees());
     EXPECT_EQ(phone.viewer->wrongFrames.load(), 0U);
 
-    TEST("DELETE: the answer shows it closed, and how this device's viewing ended");
+    TEST("DELETE: the answer shows it closed, and no ending to the device that asked");
     const Answer closed = phone.close();
     EXPECT_EQ(closed.status, 200);
     EXPECT(!closed.json.contains("stream"));
-    const Json ended = jsonObject(closed.json, "ended");
+    EXPECT(has(closed.body, R"("ended":null)"));
+    EXPECT(phone.wasTold(EndReason::Closed));
+
+    TEST("a DELETE by another device: this one reads closed, the app and the epoch it showed");
+    EXPECT(phone.shows());
+    const Phone other(pc, "b");
+    EXPECT(has(other.close().body, R"("ended":null)"));
+    const Answer after = phone.get();
+    const Json ended = jsonObject(after.json, "ended");
     EXPECT_EQ(jsonStr(ended, "reason"), std::string("closed"));
     EXPECT_EQ(jsonStr(ended, "app"), std::string("desktop"));
-    EXPECT_EQ(jsonInt(ended, "epoch"), jsonInt(closed.json, "epoch"));
-    EXPECT(phone.wasTold(EndReason::Closed));
+    EXPECT_EQ(jsonInt(ended, "epoch"), jsonInt(after.json, "epoch"));
+
+    TEST("a PUT that stops this device's own picture: END says stopped, the state no ending");
+    EXPECT(phone.shows());
+    const Answer stopped = phone.ask(phone.body("none", "none"));
+    EXPECT(has(stopped.body, R"("ended":null)"));
+    EXPECT(phone.wasTold(EndReason::Stopped));
 
     TEST("no Cast device is found, and none is searched for");
     EXPECT_EQ(phone.get("/api/screen/targets").body,

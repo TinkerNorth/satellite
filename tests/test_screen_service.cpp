@@ -37,7 +37,7 @@ void testPlayAndStop() {
     EXPECT(seen.app && seen.app->id == "desktop");
 
     TEST("closing ends it with its reason, and the pipeline, the sound and the hold go");
-    host.screen.close();
+    host.screen.close("another");
     EXPECT(phone.wasTold(EndReason::Closed));
     EXPECT(phone.endedWith() == EndReason::Closed);
     EXPECT(waitUntil([&] { return !host.keepAwake.awake; }));

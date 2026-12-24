@@ -1248,10 +1248,15 @@ TV shows the picture, and neither knows the other.
   "Living room TV" }`). The sound is `cast` only together with the picture.
 - `stream` is present only while this device is where the picture or the sound is.
   It carries `video` only for the picture and `audio` only for the sound.
-- `ended` says how this device's last viewing ended, or `null`: `{ "reason":
-  "appExited", "app": "playnite", "epoch": 40 }`. `epoch` is the screen epoch at
-  which the state first showed that ending. It is cleared when this device views
-  again. Reasons are the END reasons below, as strings.
+- `ended` says how this device's last viewing ended when the device did not end it
+  itself, or `null`: `{ "reason": "appExited", "app": "playnite", "epoch": 40 }`.
+  `epoch` is the screen epoch at which the state first showed that ending. It is
+  cleared when this device views again, and it lapses 10 minutes after the ending,
+  which moves the epoch as any change does: a client shows what it reads and never
+  has to judge an ending's age. An ending the device asked for is not recorded for
+  it: when its own write leaves neither the picture nor the sound on it, or its own
+  `DELETE` closes the app, its `ended` stays `null`, so no client has to tell its own
+  stop from another's. Reasons are the END reasons below, as strings.
 
 ### Write: `PUT /api/screen`
 
@@ -1605,7 +1610,8 @@ accepts any size up to 1,472 at any time.
   10 s it ends the stream (`viewerLost`).
 
 **Ending.** The host sends END three times, 20 ms apart, and accepts nothing more on
-that stream. REST is the truth: `ended` in the state carries the same reason.
+that stream. REST is the truth: `ended` in the state carries the same reason, except
+on the device that asked for the ending, where it stays `null`.
 
 | Reason | String | Meaning |
 |--------|--------|---------|

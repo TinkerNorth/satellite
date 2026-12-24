@@ -221,7 +221,9 @@ void testOpenList() {
         gone.last = gone.director.setApps(list);
         EXPECT(gone.ended(stream, EndReason::AppExited));
         EXPECT(!gone.director.view(TV).app);
-        EXPECT(!gone.director.nextDueUs());
+        // Nothing waits for its start any more: only the ending's lapse is due.
+        gone.director.tick(gone.nowUs);
+        EXPECT_EQ(need(gone.director.nextDueUs()), gone.nowUs + 600 * SECOND);
         EXPECT(gone.director.view(TV).apps[TERMINAL] == AppPresence{});
     }
 
@@ -589,13 +591,16 @@ void testRefusals() {
 }
 
 void testStops() {
-    TEST("stopping your own picture: stopped, and the desktop is no longer current");
+    TEST("stopping your own picture: END says stopped, the desktop is no longer current, and "
+         "the device that stopped it reads no ending");
     Pc pc(true);
     pc.put(PHONE, play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture));
     ScreenPut none = play(DESKTOP_APP, PictureTarget::None, SoundTarget::Picture);
     none.viewer.reset();
+    const uint32_t own = pc.streamOf(PHONE);
     pc.put(PHONE, none);
-    EXPECT(pc.endedAs(PHONE, EndReason::Stopped));
+    EXPECT(pc.ended(own, EndReason::Stopped));
+    EXPECT(!pc.director.view(PHONE).ended);
     EXPECT(!pc.director.view(PHONE).app);
 
     TEST("stopping another's: stopped, not taken over; a started app stays current");
@@ -608,7 +613,7 @@ void testStops() {
     TEST("DELETE: the app is asked and stays current until it exits; every device stops");
     pc.put(TV, play(STEAM, PictureTarget::Self, SoundTarget::Picture));
     const uint32_t id = pc.streamOf(TV);
-    pc.last = pc.director.close();
+    pc.last = pc.director.close(TABLET);
     EXPECT(pc.effect(ScreenEffectKind::AskAppToClose)->app == STEAM);
     EXPECT(pc.ended(id, EndReason::Closed));
     EXPECT(pc.director.view(TV).app == STEAM);
@@ -620,14 +625,14 @@ void testStops() {
 
     TEST("DELETE with the desktop current only stops the picture");
     pc.put(TV, play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture));
-    pc.last = pc.director.close();
+    pc.last = pc.director.close(TABLET);
     EXPECT(pc.effect(ScreenEffectKind::AskAppToClose) == nullptr);
     EXPECT(pc.endedAs(TV, EndReason::Closed));
     EXPECT(!pc.director.view(TV).app);
 
     TEST("DELETE with nothing on changes nothing");
     const uint32_t quiet = pc.epoch.current();
-    EXPECT(pc.director.close().empty());
+    EXPECT(pc.director.close(TABLET).empty());
     EXPECT_EQ(pc.epoch.current(), quiet);
 
     TEST("the switch, the operator and shutdown: each with its reason, the app keeps running");
@@ -666,6 +671,109 @@ void testStops() {
     EXPECT(!two.director.view(TV).ended);
 }
 
+void testOwnEndings() {
+    ScreenPut none = play(STEAM, PictureTarget::None, SoundTarget::None);
+    none.viewer.reset();
+
+    TEST("a device that closes the app reads no ending; another that was viewing reads closed");
+    Pc pc(true);
+    pc.put(TV, play(STEAM, PictureTarget::Self, SoundTarget::Picture));
+    pc.put(PHONE, play(STEAM, PictureTarget::Other, SoundTarget::Self));
+    const uint32_t tv = pc.streamOf(TV);
+    const uint32_t phone = pc.streamOf(PHONE);
+    pc.last = pc.director.close(PHONE);
+    EXPECT(pc.ended(tv, EndReason::Closed) && pc.ended(phone, EndReason::Closed));
+    EXPECT(pc.endedAs(TV, EndReason::Closed));
+    EXPECT(!pc.director.view(PHONE).ended);
+
+    TEST("a device that leaves the sound where another has the picture reads no ending");
+    pc.put(TV, play(STEAM, PictureTarget::Self, SoundTarget::Picture));
+    pc.put(PHONE, play(STEAM, PictureTarget::Other, SoundTarget::Self));
+    pc.put(PHONE, play(STEAM, PictureTarget::Other, SoundTarget::Picture));
+    EXPECT_EQ(pc.streamOf(PHONE), 0U);
+    EXPECT(!pc.director.view(PHONE).ended);
+
+    TEST("an older ending survives the device stopping a picture that is elsewhere");
+    pc.put(PHONE, play(STEAM, PictureTarget::Self, SoundTarget::Picture));
+    pc.put(TV, play(STEAM, PictureTarget::Self, SoundTarget::Picture));
+    EXPECT(pc.endedAs(PHONE, EndReason::TakenOver));
+    pc.put(PHONE, none);
+    EXPECT(pc.endedAs(TV, EndReason::Stopped));
+    EXPECT(pc.endedAs(PHONE, EndReason::TakenOver));
+    pc.put(TV, play(STEAM, PictureTarget::Self, SoundTarget::Picture));
+    pc.last = pc.director.close(PHONE);
+    EXPECT(pc.endedAs(PHONE, EndReason::TakenOver));
+}
+
+void testEndingsLapse() {
+    constexpr uint64_t MINUTE = 60 * SECOND;
+    // As the service does: a tick after every event, and one when it is due.
+    const auto tickAt = [](Pc& pc, uint64_t nowUs) {
+        pc.nowUs = nowUs;
+        EXPECT(pc.director.tick(nowUs).empty());
+    };
+    const auto endedBySwitch = [&tickAt](Pc& pc, DeviceRef device, uint64_t nowUs) {
+        pc.nowUs = nowUs;
+        pc.put(device, play(STEAM, PictureTarget::Self, SoundTarget::Picture));
+        pc.director.stopEverywhere(EndReason::DisabledByHost);
+        tickAt(pc, nowUs);
+    };
+
+    TEST("an ending lapses after 10 minutes, and that moves the epoch");
+    Pc pc(true);
+    endedBySwitch(pc, TV, SECOND);
+    EXPECT_EQ(need(pc.director.nextDueUs()), SECOND + 10 * MINUTE);
+    const uint32_t before = pc.epoch.current();
+    tickAt(pc, 10 * MINUTE);
+    EXPECT(pc.endedAs(TV, EndReason::DisabledByHost));
+    EXPECT_EQ(pc.epoch.current(), before);
+    tickAt(pc, SECOND + 10 * MINUTE);
+    EXPECT(!pc.director.view(TV).ended);
+    EXPECT(pc.epoch.current() != before);
+    EXPECT(!pc.director.nextDueUs());
+
+    TEST("an ending no tick has seen yet is due at once, so its owner looks");
+    pc.put(TV, play(STEAM, PictureTarget::Self, SoundTarget::Picture));
+    pc.director.stopEverywhere(EndReason::DisabledByHost);
+    EXPECT(need(pc.director.nextDueUs()) <= pc.nowUs);
+    const uint32_t seen = pc.epoch.current();
+    tickAt(pc, pc.nowUs);
+    EXPECT_EQ(pc.epoch.current(), seen);
+    EXPECT_EQ(need(pc.director.nextDueUs()), pc.nowUs + 10 * MINUTE);
+
+    TEST("a newer ending is not dropped by the older one's timer");
+    Pc twice(true);
+    endedBySwitch(twice, TV, SECOND);
+    endedBySwitch(twice, TV, 9 * MINUTE);
+    tickAt(twice, SECOND + 10 * MINUTE);
+    EXPECT(twice.endedAs(TV, EndReason::DisabledByHost));
+    EXPECT_EQ(need(twice.director.nextDueUs()), 19 * MINUTE);
+    tickAt(twice, 19 * MINUTE);
+    EXPECT(!twice.director.view(TV).ended);
+
+    TEST("each device's ending lapses in its own time");
+    Pc two(true);
+    endedBySwitch(two, TV, MINUTE);
+    endedBySwitch(two, PHONE, 5 * MINUTE);
+    EXPECT_EQ(need(two.director.nextDueUs()), 11 * MINUTE);
+    tickAt(two, 11 * MINUTE);
+    EXPECT(!two.director.view(TV).ended);
+    EXPECT(two.endedAs(PHONE, EndReason::DisabledByHost));
+
+    TEST("a device that views again and stops itself reads no ending when the old timer fires");
+    Pc again(true);
+    endedBySwitch(again, TV, SECOND);
+    again.put(TV, play(STEAM, PictureTarget::Self, SoundTarget::Picture));
+    ScreenPut none = play(STEAM, PictureTarget::None, SoundTarget::None);
+    none.viewer.reset();
+    again.put(TV, none);
+    EXPECT(!again.director.view(TV).ended);
+    const uint32_t still = again.epoch.current();
+    tickAt(again, SECOND + 10 * MINUTE);
+    EXPECT(!again.director.view(TV).ended);
+    EXPECT_EQ(again.epoch.current(), still);
+}
+
 void testCast() {
     TEST("the picture goes to a Cast device with its sound, and every client sees it named");
     Pc pc;
@@ -673,8 +781,10 @@ void testCast() {
     cast.cast = CAST;
     cast.viewer.reset();
     pc.put(PHONE, play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture));
+    const uint32_t own = pc.streamOf(PHONE);
     EXPECT(pc.put(PHONE, cast) == PutResult::Ok);
-    EXPECT(pc.endedAs(PHONE, EndReason::Stopped));
+    EXPECT(pc.ended(own, EndReason::Stopped));
+    EXPECT(!pc.director.view(PHONE).ended); // it sent the picture on itself
     EXPECT(pc.effect(ScreenEffectKind::StartCast)->sound);
     EXPECT(pc.isAt(TV, Where::Cast, Where::Cast));
     EXPECT_EQ(pc.director.view(TV).cast, CAST);
@@ -770,7 +880,7 @@ void testAnySequence() {
             pc.director.sessionEnded(device, EndReason::SessionClosed);
             break;
         case 6:
-            pc.director.close();
+            pc.director.close(device);
             break;
         case 7:
             pc.nowUs += random() % (90 * SECOND);
@@ -820,6 +930,8 @@ int main() {
         testKeep();
         testRefusals();
         testStops();
+        testOwnEndings();
+        testEndingsLapse();
         testCast();
         testHostChanges();
         testAnySequence();

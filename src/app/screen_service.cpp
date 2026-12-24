@@ -348,8 +348,12 @@ ScreenAnswer ScreenService::put(const ScreenCaller& caller, const ScreenRequest&
     return ScreenAnswer::Ok;
 }
 
-void ScreenService::close() {
-    change([this] { return director_.close(); });
+void ScreenService::close(const std::string& deviceId) {
+    change([&] {
+        // One with no record never viewed, so it has no ending to leave out.
+        const auto known = devices_.find(deviceId);
+        return director_.close(known != devices_.end() ? known->second.ref : 0);
+    });
 }
 
 void ScreenService::stopShowing() {

@@ -840,7 +840,7 @@ static void putScreenRoute(const RouteServices& services, const Request& req, Re
 static void closeScreenRoute(const RouteServices& services, const Request& req, Response& res) {
     ClientAuth auth;
     if (!screenAuthed(services, req, res, auth)) return;
-    services.screen->close();
+    services.screen->close(auth.deviceId);
     replyScreenState(*services.screen, auth.deviceId, req, res);
 }
 

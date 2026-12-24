@@ -157,7 +157,7 @@ class ScreenService final : public IScreenSessionsPort {
 
     ScreenDocument view(const std::string& deviceId);
     ScreenAnswer put(const ScreenCaller& caller, const ScreenRequest& request);
-    void close();
+    void close(const std::string& deviceId);
     CastSearch castTargets();
 
     ScreenOverview overview();

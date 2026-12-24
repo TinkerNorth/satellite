@@ -8,6 +8,8 @@ namespace satellite::screen {
 namespace {
 
 constexpr uint64_t START_WAIT_US = 120'000'000;
+// So a client that starts a day later does not read last night's ending.
+constexpr uint64_t ENDED_FOR_US = 600'000'000;
 
 } // namespace
 
@@ -104,7 +106,6 @@ void ScreenDirector::endStream(Stream& stream, EndReason reason, ScreenEffects& 
     effect.device = stream.device;
     effect.reason = reason;
     out.add(effect);
-    if (reason != EndReason::Restarted) recordEnded(stream.device, reason);
     stream = {};
 }
 
@@ -134,7 +135,7 @@ void ScreenDirector::recordEnded(DeviceRef device, EndReason reason) noexcept {
     clearEnded(device);
     // The oldest goes first when every slot is taken: ended is newest first.
     std::move_backward(state_.ended.begin(), state_.ended.end() - 1, state_.ended.end());
-    state_.ended.front() = {device, reason, state_.app, 0};
+    state_.ended.front() = {device, reason, state_.app, 0, 0};
 }
 
 void ScreenDirector::clearEnded(DeviceRef device) noexcept {
@@ -187,7 +188,10 @@ void ScreenDirector::relocate(const Move& move, ScreenEffects& out) noexcept {
     for (Stream& stream : state_.streams) {
         if (stream.id == 0) continue;
         if (!move.picture.isDevice(stream.device) && !move.sound.isDevice(stream.device)) {
-            endStream(stream, reasonFor(stream.device, move), out);
+            const EndReason reason = reasonFor(stream.device, move);
+            // A device needs no telling what it just did.
+            if (stream.device != move.actor) recordEnded(stream.device, reason);
+            endStream(stream, reason, out);
         }
     }
     moveCast(move, out);
@@ -215,8 +219,9 @@ void ScreenDirector::relocate(const Move& move, ScreenEffects& out) noexcept {
     if (streamOf(move.actor) != nullptr) clearEnded(move.actor);
 }
 
-void ScreenDirector::stopAll(EndReason reason, ScreenEffects& out) noexcept {
+void ScreenDirector::stopAll(EndReason reason, ScreenEffects& out, DeviceRef actor) noexcept {
     Move move;
+    move.actor = actor;
     move.reason = reason;
     relocate(move, out);
 }
@@ -280,10 +285,10 @@ ScreenDirector::PutOutcome ScreenDirector::put(DeviceRef caller, const ScreenPut
     return out;
 }
 
-ScreenEffects ScreenDirector::close() noexcept {
+ScreenEffects ScreenDirector::close(DeviceRef caller) noexcept {
     ScreenEffects out;
     const State before = state_;
-    stopAll(EndReason::Closed, out);
+    stopAll(EndReason::Closed, out, caller);
     if (state_.app && *state_.app != DESKTOP_APP) {
         ScreenEffect effect;
         effect.kind = ScreenEffectKind::AskAppToClose;
@@ -401,18 +406,30 @@ ScreenEffects ScreenDirector::stopEverywhere(EndReason reason) noexcept {
 }
 
 ScreenEffects ScreenDirector::tick(uint64_t nowUs) noexcept {
-    ScreenEffects out;
-    if (!state_.starting || nowUs < startDeadlineUs_) return out;
     const State before = state_;
-    state_.app = DESKTOP_APP;
-    state_.starting = false;
+    if (state_.starting && nowUs >= startDeadlineUs_) {
+        state_.app = DESKTOP_APP;
+        state_.starting = false;
+    }
+    for (Ended& ended : state_.ended) {
+        if (ended.device != 0 && ended.lapsesAtUs == 0) ended.lapsesAtUs = nowUs + ENDED_FOR_US;
+    }
+    const auto kept =
+        std::remove_if(state_.ended.begin(), state_.ended.end(),
+                       [nowUs](const Ended& e) { return e.device != 0 && nowUs >= e.lapsesAtUs; });
+    std::fill(kept, state_.ended.end(), Ended{});
     settle(before);
-    return out;
+    return {};
 }
 
 std::optional<uint64_t> ScreenDirector::nextDueUs() const noexcept {
-    if (!state_.starting) return std::nullopt;
-    return startDeadlineUs_;
+    std::optional<uint64_t> due;
+    if (state_.starting) due = startDeadlineUs_;
+    for (const Ended& ended : state_.ended) {
+        if (ended.device == 0) continue;
+        due = due ? std::min(*due, ended.lapsesAtUs) : ended.lapsesAtUs;
+    }
+    return due;
 }
 
 void ScreenDirector::forgetDevice(DeviceRef device) noexcept {
