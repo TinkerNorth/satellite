@@ -1,0 +1,348 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+
+// The far end of the media lane for the sender's tests: a viewer that follows the
+// contract's rules for frames and writes its reports, and a path that loses,
+// reorders, delays and limits what crosses it. Time is a number the test moves.
+#pragma once
+
+#include "core/screen/media_wire.h"
+#include "screen_test_support.h"
+#include "test_util.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <optional>
+#include <set>
+#include <vector>
+
+namespace satellite::screen::test {
+
+struct PathShape {
+    uint64_t bitsPerSecond = 200'000'000;
+    uint64_t delayUs = 1'000; // one way
+    double loss = 0.0;
+    uint32_t lossBurst = 1;          // datagrams lost together
+    double reorder = 0.0;            // chance that a datagram takes the detour
+    uint64_t reorderUs = 500;        // how long the detour is
+    uint64_t queueLimitUs = 200'000; // a datagram that would wait longer is dropped
+    size_t largestDatagram = MEDIA_DATAGRAM_MAX_BYTES;
+};
+
+struct InFlight {
+    uint64_t arriveUs = 0;
+    uint64_t number = 0;
+    Bytes inner;
+};
+
+// One direction. The bottleneck serves datagrams in order, one after another.
+class SimulatedPath {
+  public:
+    SimulatedPath(const PathShape& shape, uint64_t seed) : shape(shape), random_{seed} {}
+
+    void send(uint64_t nowUs, uint64_t number, const Bytes& inner) {
+        const size_t bytes = inner.size() + MEDIA_OVERHEAD_BYTES;
+        if (bytes > shape.largestDatagram) return;
+        if (nowUs < outageUntilUs_ && nowUs >= outageFromUs_) freeAtUs_ = outageUntilUs_;
+        const uint64_t start = std::max(nowUs, freeAtUs_);
+        if (start - nowUs > shape.queueLimitUs && start != outageUntilUs_) return;
+        serviceNs_ += bytes * 8'000'000'000ULL / shape.bitsPerSecond;
+        const uint64_t serviceUs = serviceNs_ / 1000;
+        serviceNs_ %= 1000;
+        freeAtUs_ = start + serviceUs;
+        if (lostInBurst_ > 0) {
+            lostInBurst_--;
+            return;
+        }
+        if (chance(shape.loss / shape.lossBurst)) {
+            lostInBurst_ = shape.lossBurst - 1;
+            return;
+        }
+        uint64_t arrive = freeAtUs_ + shape.delayUs;
+        if (chance(shape.reorder)) arrive += shape.reorderUs;
+        const auto later = [](uint64_t at, const InFlight& d) { return at < d.arriveUs; };
+        inFlight_.insert(std::upper_bound(inFlight_.begin(), inFlight_.end(), arrive, later),
+                         {arrive, number, inner});
+    }
+
+    // Nothing gets through between the two times; what is sent meanwhile waits.
+    void holdBetween(uint64_t fromUs, uint64_t untilUs) {
+        outageFromUs_ = fromUs;
+        outageUntilUs_ = untilUs;
+    }
+
+    std::optional<InFlight> arrivedBy(uint64_t nowUs) {
+        if (inFlight_.empty() || inFlight_.front().arriveUs > nowUs) return std::nullopt;
+        InFlight out = std::move(inFlight_.front());
+        inFlight_.erase(inFlight_.begin());
+        return out;
+    }
+
+    PathShape shape;
+
+  private:
+    bool chance(double probability) {
+        return static_cast<double>(random_() >> 11U) * 0x1.0p-53 < probability;
+    }
+
+    satellite::test::SplitMix64 random_;
+    std::vector<InFlight> inFlight_;
+    uint64_t freeAtUs_ = 0;
+    uint64_t serviceNs_ = 0;
+    uint64_t outageFromUs_ = 0;
+    uint64_t outageUntilUs_ = 0;
+    uint32_t lostInBurst_ = 0;
+};
+
+class ViewerModel {
+  public:
+    explicit ViewerModel(uint32_t reportEveryFrames) : reportEveryFrames_(reportEveryFrames) {}
+
+    // The viewer's stream clock starts elsewhere than the host's: nothing on the
+    // lane may need the two to agree.
+    static constexpr uint64_t CLOCK_AHEAD_US = 0xFFF00000ULL;
+    static constexpr uint64_t LATE_AFTER_US = 1'000;
+    static constexpr uint64_t REPORT_AT_LEAST_US = 100'000;
+
+    uint64_t decodeUs = 3'000;
+
+    void onDatagram(uint64_t nowUs, uint64_t number, const Bytes& inner) {
+        countPacket(nowUs, number);
+        if (const auto idle = decodeIdle(inner)) {
+            echo(nowUs, idle->sendTimeUs);
+            sawFrame(nowUs, idle->newestFrame);
+            // An IDLE follows the whole flight of the frame it names, so it is what
+            // shows that the tail of that flight was lost.
+            newerSeenUs_.try_emplace(idle->newestFrame, nowUs);
+        }
+        const auto video = decodeVideo(inner);
+        if (!video) return;
+        echo(nowUs, video->header.sendTimeUs);
+        const uint32_t number32 = video->header.frame;
+        sawFrame(nowUs, number32);
+        if ((video->header.flags & VIDEO_FLAG_REPAIR) != 0) repairShards++;
+        if (number32 <= droppedThrough_ || decoded_.contains(number32)) return;
+        Frame& frame = frames_[number32];
+        if (frame.packets == 0) {
+            frame.header = video->header;
+            frame.plan = video->plan;
+            frame.firstArrivalUs = nowUs;
+            frame.data.resize(video->plan.blocks);
+            frame.parity.resize(video->plan.blocks);
+        }
+        frame.packets++;
+        const uint32_t shard = video->header.shard;
+        const uint32_t block = frame.plan.blockOf(shard);
+        Bytes bytes(video->shard.begin(), video->shard.end());
+        bytes.resize(frame.plan.shardBytes, 0);
+        if (shard < frame.plan.dataShards) {
+            frame.data[block][frame.plan.positionOf(shard)] = std::move(bytes);
+        } else {
+            frame.parity[block][frame.plan.rowOf(shard)] = std::move(bytes);
+        }
+        if (!frame.complete && missing(frame).second == 0) {
+            frame.complete = true;
+            completedSinceReport_++;
+            timing_.insert(timing_.begin(), {number32, clock(frame.firstArrivalUs),
+                                             saturated(nowUs - frame.firstArrivalUs),
+                                             static_cast<uint16_t>(frame.packets)});
+            if (timing_.size() > REPORT_MAX_TIMINGS) timing_.pop_back();
+            decodeWhatCan(nowUs);
+            if (completedSinceReport_ >= reportEveryFrames_) reportDue_ = true;
+        }
+    }
+
+    // A report when one is due now.
+    std::optional<ReportMessage> tick(uint64_t nowUs) {
+        const std::optional<uint32_t> late = oldestLate(nowUs);
+        if (late && *late != lastGap_) reportDue_ = true;
+        lastGap_ = late.value_or(0);
+        if (needKeyframe_ && !toldNeedKeyframe_) reportDue_ = true;
+        toldNeedKeyframe_ = needKeyframe_;
+        if (nowUs - lastReportUs_ >= REPORT_AT_LEAST_US) reportDue_ = true;
+        if (!reportDue_ || accepted_ == 0) return std::nullopt;
+        reportDue_ = false;
+        lastReportUs_ = nowUs;
+        completedSinceReport_ = 0;
+        return report(nowUs, late);
+    }
+
+    void loseDecoder() {
+        needKeyframe_ = true;
+        decoded_.clear();
+    }
+
+    bool hasDecoded(uint32_t frame) const { return decodedAt_.contains(frame); }
+    size_t decodedCount() const { return decodedAt_.size(); }
+    uint32_t newestDecoded() const { return decodedAt_.empty() ? 0 : decodedAt_.rbegin()->first; }
+    std::optional<uint64_t> decodedAtUs(uint32_t frame) const {
+        const auto it = decodedAt_.find(frame);
+        return it == decodedAt_.end() ? std::nullopt : std::optional(it->second);
+    }
+
+    uint32_t repairShards = 0;
+    uint32_t wrongFrames = 0; // rebuilt bytes that are not the frame that was sent
+    std::function<Bytes(uint32_t)> sentFrame;
+
+  private:
+    struct Frame {
+        VideoHeader header;
+        ShardPlan plan;
+        uint64_t firstArrivalUs = 0;
+        uint32_t packets = 0;
+        bool complete = false;
+        std::vector<std::map<uint32_t, Bytes>> data;
+        std::vector<std::map<uint32_t, Bytes>> parity;
+    };
+
+    static uint32_t clock(uint64_t nowUs) {
+        return static_cast<uint32_t>((nowUs + CLOCK_AHEAD_US) & UINT32_MAX);
+    }
+    static uint16_t saturated(uint64_t value) {
+        return static_cast<uint16_t>(std::min<uint64_t>(value, UINT16_MAX));
+    }
+
+    static std::pair<std::vector<uint8_t>, uint32_t> missing(const Frame& frame) {
+        std::vector<uint8_t> perBlock;
+        uint32_t total = 0;
+        for (uint32_t b = 0; b < frame.plan.blocks; b++) {
+            const size_t have = frame.data[b].size() + frame.parity[b].size();
+            const uint32_t need = frame.plan.blockDataShards(b);
+            perBlock.push_back(static_cast<uint8_t>(have < need ? need - have : 0));
+            total += perBlock.back();
+        }
+        return {perBlock, total};
+    }
+
+    void countPacket(uint64_t nowUs, uint64_t number) {
+        accepted_++;
+        if (accepted_ == 1 || number > highestPacket_) {
+            if (accepted_ > 1 && number > highestPacket_ + 1) {
+                runs_.push_back({nowUs, number - highestPacket_ - 1});
+            }
+            highestPacket_ = number;
+        }
+        while (!runs_.empty() && nowUs - runs_.front().first > 1'000'000) {
+            runs_.erase(runs_.begin());
+        }
+    }
+
+    void echo(uint64_t nowUs, uint32_t sendTimeUs) {
+        echoSendTimeUs_ = sendTimeUs;
+        echoAtUs_ = nowUs;
+    }
+
+    void sawFrame(uint64_t nowUs, uint32_t frame) {
+        for (; highestFrame_ < frame; highestFrame_++) {
+            if (highestFrame_ != 0) newerSeenUs_[highestFrame_] = nowUs;
+        }
+    }
+
+    std::optional<uint32_t> oldestLate(uint64_t nowUs) const {
+        for (uint32_t f = std::max(droppedThrough_, newestDecodedNow_) + 1; f <= highestFrame_;
+             f++) {
+            const auto frame = frames_.find(f);
+            if (frame != frames_.end() && frame->second.complete) continue;
+            const auto seen = newerSeenUs_.find(f);
+            if (seen != newerSeenUs_.end() && nowUs - seen->second >= LATE_AFTER_US) return f;
+        }
+        return std::nullopt;
+    }
+
+    void decodeWhatCan(uint64_t nowUs) {
+        for (auto it = frames_.begin(); it != frames_.end();) {
+            const uint32_t number = it->first;
+            const Frame& frame = it->second;
+            const bool keyframe = (frame.header.flags & VIDEO_FLAG_KEYFRAME) != 0;
+            const bool canPredict = !needKeyframe_ && decoded_.contains(frame.header.refFrame);
+            if (!frame.complete || !(keyframe || canPredict)) {
+                ++it;
+                continue;
+            }
+            check(number, frame);
+            if (keyframe) needKeyframe_ = false;
+            decoded_.insert(number);
+            decodedAt_[number] = nowUs;
+            newestDecodedNow_ = number;
+            droppedThrough_ = number;
+            frames_.erase(frames_.begin(), std::next(it));
+            it = frames_.begin();
+        }
+    }
+
+    void check(uint32_t number, const Frame& frame) {
+        if (!sentFrame) return;
+        Bytes out(size_t{frame.plan.dataShards} * frame.plan.shardBytes);
+        for (uint32_t b = 0; b < frame.plan.blocks; b++) {
+            const auto block = rebuildBlock(frame.plan.blockDataShards(b), frame.plan.shardBytes,
+                                            frame.data[b], frame.parity[b]);
+            if (!block) {
+                wrongFrames++;
+                return;
+            }
+            for (uint32_t p = 0; p < block->size(); p++) {
+                std::copy((*block)[p].begin(), (*block)[p].end(),
+                          out.begin() + frame.plan.offsetOf(frame.plan.dataShardAt(b, p)));
+            }
+        }
+        out.resize(frame.plan.frameBytes);
+        if (out != sentFrame(number)) wrongFrames++;
+    }
+
+    ReportMessage report(uint64_t nowUs, const std::optional<uint32_t>& late) {
+        ReportMessage out;
+        for (const auto& [frame, at] : decodedAt_) {
+            if (at + decodeUs <= nowUs) out.ackFrame = frame;
+        }
+        for (uint32_t i = 0; i < 32 && out.ackFrame > i + 1; i++) {
+            if (hasDecoded(out.ackFrame - 1 - i)) out.ackMask |= 1U << i;
+        }
+        out.highestFrame = highestFrame_;
+        out.highestPacket = static_cast<uint32_t>(highestPacket_ & UINT32_MAX);
+        out.receivedPackets = accepted_;
+        out.echoSendTimeUs = echoSendTimeUs_;
+        out.holdUs = saturated(nowUs - echoAtUs_);
+        uint64_t longest = 0;
+        for (const auto& run : runs_) longest = std::max(longest, run.second);
+        out.maxLossRun = saturated(longest);
+        out.pipelineUs = saturated(decodeUs);
+        out.timingCount = static_cast<uint8_t>(timing_.size());
+        std::copy(timing_.begin(), timing_.end(), out.timing.begin());
+        out.needKeyframe = needKeyframe_;
+        if (late) {
+            out.gap = true;
+            out.gapFrame = *late;
+            const auto frame = frames_.find(*late);
+            if (frame != frames_.end()) {
+                const std::vector<uint8_t> needed = missing(frame->second).first;
+                out.neededCount = static_cast<uint8_t>(needed.size());
+                std::copy(needed.begin(), needed.end(), out.needed.begin());
+            }
+        }
+        return out;
+    }
+
+    uint32_t reportEveryFrames_;
+    std::map<uint32_t, Frame> frames_; // neither decoded nor dropped
+    std::set<uint32_t> decoded_;       // what the decoder can still predict from
+    std::map<uint32_t, uint64_t> decodedAt_;
+    std::map<uint32_t, uint64_t> newerSeenUs_;
+    std::vector<FrameTiming> timing_;
+    std::vector<std::pair<uint64_t, uint64_t>> runs_;
+    uint64_t highestPacket_ = 0;
+    uint64_t lastReportUs_ = 0;
+    uint64_t echoAtUs_ = 0;
+    uint32_t echoSendTimeUs_ = 0;
+    uint32_t accepted_ = 0;
+    uint32_t highestFrame_ = 0;
+    uint32_t droppedThrough_ = 0;
+    uint32_t newestDecodedNow_ = 0;
+    uint32_t completedSinceReport_ = 0;
+    uint32_t lastGap_ = 0;
+    bool needKeyframe_ = true;
+    bool toldNeedKeyframe_ = false;
+    bool reportDue_ = false;
+};
+
+} // namespace satellite::screen::test

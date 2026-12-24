@@ -76,10 +76,9 @@ void testDatagramVectors() {
 
         MediaOpener opener(cipher, keyBytes, screen_vectors::kStreamId);
         Bytes received = sealed;
-        const auto opened = opener.open(received);
-        EXPECT(opened.has_value());
-        EXPECT_EQ(opened->packetNumber, v.packetNumber);
-        EXPECT(Bytes(opened->inner.begin(), opened->inner.end()) == inner);
+        const auto opened = need(opener.open(received));
+        EXPECT_EQ(opened.packetNumber, v.packetNumber);
+        EXPECT(Bytes(opened.inner.begin(), opened.inner.end()) == inner);
     }
 }
 
@@ -137,11 +136,9 @@ void testFlightVectors() {
             if (n + 1 == shards.size()) EXPECT(datagram == fromHex(v.lastDatagram));
             all.insert(all.end(), datagram.begin(), datagram.end());
 
-            const auto opened = opener.open(datagram);
-            EXPECT(opened.has_value());
-            const auto video = decodeVideo(opened->inner);
-            EXPECT(video.has_value());
-            EXPECT(std::equal(video->shard.begin(), video->shard.end(), shards[n].begin(),
+            const auto opened = need(opener.open(datagram));
+            const auto video = need(decodeVideo(opened.inner));
+            EXPECT(std::equal(video.shard.begin(), video.shard.end(), shards[n].begin(),
                               shards[n].end()));
         }
         EXPECT_EQ(sha256(all), std::string(v.datagramsSha256));

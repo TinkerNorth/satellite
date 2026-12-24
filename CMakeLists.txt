@@ -147,6 +147,12 @@ set(SATELLITE_CORE_SOURCES
     src/core/event_broadcaster.cpp
     src/core/screen/media_wire.cpp
     src/core/screen/frame_parity.cpp
+    src/core/screen/path_estimator.cpp
+    src/core/screen/rate_control.cpp
+    src/core/screen/send_controller.cpp
+    src/core/screen/stream_life.cpp
+    src/core/screen/stream_params.cpp
+    src/core/screen/screen_director.cpp
 )
 
 # Currently-shared infrastructure (to be ported to POSIX in Stage 3).
@@ -1183,9 +1189,22 @@ endfunction()
 
 satellite_add_pure_test(test_pointer_frame tests/test_pointer_frame.cpp)
 satellite_add_pure_test(test_tray_status tests/test_tray_status.cpp)
-satellite_add_pure_test(test_media_wire tests/screen/test_media_wire.cpp
+satellite_add_pure_test(test_media_wire tests/test_media_wire.cpp
     src/core/screen/media_wire.cpp)
-target_include_directories(test_media_wire PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+# The sender's decisions against a viewer that follows the contract, over a
+# simulated path (tests/screen_viewer_model.h).
+satellite_add_pure_test(test_send_controller tests/test_send_controller.cpp
+    src/core/screen/media_wire.cpp
+    src/core/screen/frame_parity.cpp
+    src/core/screen/path_estimator.cpp
+    src/core/screen/rate_control.cpp
+    src/core/screen/send_controller.cpp)
+satellite_add_pure_test(test_stream_life tests/test_stream_life.cpp
+    src/core/screen/stream_life.cpp)
+satellite_add_pure_test(test_screen_director tests/test_screen_director.cpp
+    src/core/screen/media_wire.cpp
+    src/core/screen/stream_params.cpp
+    src/core/screen/screen_director.cpp)
 satellite_add_pure_test(test_ipv4_util tests/test_ipv4_util.cpp)
 satellite_add_pure_test(test_semver tests/test_semver.cpp)
 satellite_add_pure_test(test_mdns_rejoin tests/test_mdns_rejoin.cpp)
@@ -1336,20 +1355,18 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # The media lane's bytes against the shared vectors: keys and seals, whole
     # flights, and every form of the parity kernel the lane's CPU runs.
     satellite_add_pure_test(test_media_crypto
-        tests/screen/test_media_crypto.cpp
+        tests/test_media_crypto.cpp
         src/net/media_crypto.cpp
         src/adapters/screen/gf_kernel.cpp
         src/core/screen/media_wire.cpp
         src/core/screen/frame_parity.cpp
     )
-    target_include_directories(test_media_crypto PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     satellite_link_sodium(test_media_crypto)
     satellite_add_pure_test(test_frame_parity
-        tests/screen/test_frame_parity.cpp
+        tests/test_frame_parity.cpp
         src/adapters/screen/gf_kernel.cpp
         src/core/screen/frame_parity.cpp
     )
-    target_include_directories(test_frame_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     satellite_link_sodium(test_frame_parity)
 
     # Portable PIN-rotation + shared-crypto-helper suite (net/pin_rotation.cpp,
@@ -2274,4 +2291,33 @@ if(SATELLITE_FUZZ)
         add_test(NAME fuzz_receiver_dispatch_corpus COMMAND fuzz_receiver_dispatch
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/corpus)
     endif()
+
+    # The media lane: one harness for each decoder a network peer reaches, each
+    # with its own seeds, cut from tests/fixtures/screen-vectors.
+    function(satellite_add_media_fuzz name seeds)
+        add_executable(${name} tests/fuzz/${name}.cpp ${ARGN})
+        target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_compile_options(${name} PRIVATE -Wall -Wextra -g -O1 -fno-omit-frame-pointer)
+        if(SATELLITE_HAVE_LIBFUZZER)
+            target_compile_options(${name} PRIVATE -fsanitize=fuzzer,address,undefined)
+            target_link_options(${name} PRIVATE -fsanitize=fuzzer,address,undefined)
+            set(replay_once -runs=0)
+        else()
+            target_compile_definitions(${name} PRIVATE SATELLITE_FUZZ_STANDALONE)
+            target_compile_options(${name} PRIVATE -fsanitize=address,undefined)
+            target_link_options(${name} PRIVATE -fsanitize=address,undefined)
+            set(replay_once "")
+        endif()
+        add_test(NAME ${name}_corpus COMMAND ${name} ${replay_once}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/media_corpus/${seeds})
+    endfunction()
+    satellite_add_media_fuzz(fuzz_media_open open
+        src/core/screen/media_wire.cpp src/net/media_crypto.cpp)
+    satellite_link_sodium(fuzz_media_open)
+    satellite_add_media_fuzz(fuzz_media_ping ping src/core/screen/media_wire.cpp)
+    satellite_add_media_fuzz(fuzz_media_probe_ack probe_ack
+        src/core/screen/media_wire.cpp src/core/screen/stream_life.cpp)
+    satellite_add_media_fuzz(fuzz_media_report report
+        src/core/screen/media_wire.cpp src/core/screen/path_estimator.cpp
+        src/core/screen/rate_control.cpp src/core/screen/send_controller.cpp)
 endif()

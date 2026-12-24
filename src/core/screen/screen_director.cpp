@@ -1,0 +1,467 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include "core/screen/screen_director.h"
+
+#include <algorithm>
+
+namespace satellite::screen {
+
+namespace {
+
+constexpr uint64_t START_WAIT_US = 120'000'000;
+
+constexpr std::array<AppId, APP_COUNT> ALL_APPS{AppId::Desktop, AppId::SteamBigPicture,
+                                                AppId::Playnite};
+
+constexpr size_t indexOf(AppId app) noexcept { return static_cast<size_t>(app); }
+
+} // namespace
+
+const char* appIdName(AppId app) noexcept {
+    switch (app) {
+    case AppId::Desktop:
+        return "desktop";
+    case AppId::SteamBigPicture:
+        return "steamBigPicture";
+    case AppId::Playnite:
+        return "playnite";
+    }
+    return "";
+}
+
+std::optional<AppId> appFromIdName(std::string_view id) noexcept {
+    for (const AppId app : ALL_APPS) {
+        if (id == appIdName(app)) return app;
+    }
+    return std::nullopt;
+}
+
+// ---- where things are ---------------------------------------------------------
+
+ScreenDirector::Stream* ScreenDirector::streamOf(DeviceRef device) noexcept {
+    for (Stream& stream : state_.streams) {
+        if (stream.id != 0 && stream.device == device) return &stream;
+    }
+    return nullptr;
+}
+
+const ScreenDirector::Stream* ScreenDirector::streamOf(DeviceRef device) const noexcept {
+    for (const Stream& stream : state_.streams) {
+        if (stream.id != 0 && stream.device == device) return &stream;
+    }
+    return nullptr;
+}
+
+ScreenDirector::Place ScreenDirector::resolvePicture(DeviceRef caller,
+                                                     const ScreenPut& write) const noexcept {
+    switch (write.video) {
+    case PictureTarget::None:
+        break;
+    case PictureTarget::Self:
+        return {Place::Kind::Device, caller};
+    case PictureTarget::Cast:
+        return {Place::Kind::Cast, write.cast};
+    case PictureTarget::Other:
+        if (state_.picture.kind == Place::Kind::Device && state_.picture.ref != caller) {
+            return state_.picture;
+        }
+        break;
+    }
+    return {};
+}
+
+ScreenDirector::Place ScreenDirector::resolveSound(DeviceRef caller, const ScreenPut& write,
+                                                   const Place& picture) const noexcept {
+    switch (write.audio) {
+    case SoundTarget::None:
+        break;
+    case SoundTarget::Self:
+        return {Place::Kind::Device, caller};
+    case SoundTarget::Picture:
+        return picture;
+    case SoundTarget::Other:
+        if (state_.sound.kind == Place::Kind::Device && state_.sound.ref != caller) {
+            return state_.sound;
+        }
+        break;
+    }
+    return {};
+}
+
+// ---- streams --------------------------------------------------------------------
+
+bool ScreenDirector::canKeep(const Stream* stream, uint32_t keep, bool picture) const noexcept {
+    if (stream == nullptr || keep == 0 || stream->id != keep) return false;
+    // A kept stream that gains the picture takes it from the viewer it was made for.
+    return !picture || stream->params.video || pickVideo(stream->viewer, host_);
+}
+
+PutResult ScreenDirector::buildStream(const std::optional<ViewerDescriptor>& viewer,
+                                      DeviceRef device, uint32_t id, bool picture, bool sound,
+                                      Stream& out) const noexcept {
+    if (!viewer || viewer->port == 0) return PutResult::ViewerNeeded;
+    out = {id, device, *viewer, {}};
+    out.params.cipher = pickCipher(*viewer, host_);
+    out.params.reportEveryFrames = pickReportEveryFrames(viewer->link);
+    out.params.viewerPort = viewer->port;
+    if (picture) {
+        out.params.video = pickVideo(*viewer, host_);
+        if (!out.params.video) return PutResult::NothingPlayable;
+    }
+    if (sound) out.params.audioChannels = pickAudioChannels(*viewer);
+    // A picture without the sound its viewer cannot play is still a picture.
+    if (!picture && out.params.audioChannels == 0) return PutResult::NothingPlayable;
+    return PutResult::Ok;
+}
+
+// Whether the device the sound goes to can play it.
+bool ScreenDirector::playsSound(const Move& move) const noexcept {
+    if (move.sound.kind != Place::Kind::Device) return true;
+    const bool replaced = move.replacement != nullptr && move.sound.ref == move.actor;
+    const Stream* stream = replaced ? move.replacement : streamOf(move.sound.ref);
+    return stream != nullptr && pickAudioChannels(stream->viewer) != 0;
+}
+
+void ScreenDirector::endStream(Stream& stream, EndReason reason, ScreenEffects& out) noexcept {
+    ScreenEffect effect;
+    effect.kind = ScreenEffectKind::EndStream;
+    effect.stream = stream.id;
+    effect.device = stream.device;
+    effect.reason = reason;
+    out.add(effect);
+    if (reason != EndReason::Restarted) recordEnded(stream.device, reason);
+    stream = {};
+}
+
+void ScreenDirector::adjustStream(Stream& stream, const Move& move, ScreenEffects& out) noexcept {
+    const bool picture = move.picture.isDevice(stream.device);
+    const uint8_t channels =
+        move.sound.isDevice(stream.device) ? pickAudioChannels(stream.viewer) : uint8_t{0};
+    ScreenEffect effect;
+    effect.stream = stream.id;
+    effect.device = stream.device;
+    if (picture != stream.params.video.has_value()) {
+        stream.params.video = picture ? pickVideo(stream.viewer, host_) : std::nullopt;
+        effect.kind = ScreenEffectKind::SetPicture;
+        effect.params = stream.params;
+        out.add(effect);
+    }
+    if (channels != stream.params.audioChannels) {
+        stream.params.audioChannels = channels;
+        effect.kind = ScreenEffectKind::SetSound;
+        effect.sound = channels != 0;
+        effect.params = stream.params;
+        out.add(effect);
+    }
+}
+
+void ScreenDirector::recordEnded(DeviceRef device, EndReason reason) noexcept {
+    clearEnded(device);
+    // The oldest goes first when every slot is taken: ended is newest first.
+    std::move_backward(state_.ended.begin(), state_.ended.end() - 1, state_.ended.end());
+    state_.ended.front() = {device, reason, state_.app, 0};
+}
+
+void ScreenDirector::clearEnded(DeviceRef device) noexcept {
+    const auto kept = std::remove_if(state_.ended.begin(), state_.ended.end(),
+                                     [device](const Ended& e) { return e.device == device; });
+    std::fill(kept, state_.ended.end(), Ended{});
+}
+
+// ---- moving the picture and the sound ---------------------------------------------
+
+EndReason ScreenDirector::reasonFor(DeviceRef device, const Move& move) const noexcept {
+    if (move.reason != EndReason::None) return move.reason;
+    if (device == move.actor) return EndReason::Stopped;
+    const bool pictureTaken =
+        state_.picture.isDevice(device) && move.picture.kind != Place::Kind::None;
+    const bool soundTaken = state_.sound.isDevice(device) && move.sound.kind != Place::Kind::None;
+    return pictureTaken || soundTaken ? EndReason::TakenOver : EndReason::Stopped;
+}
+
+void ScreenDirector::moveCast(const Move& move, ScreenEffects& out) noexcept {
+    const Place& from = state_.picture;
+    const Place& to = move.picture;
+    const bool soundBefore = state_.sound.kind == Place::Kind::Cast;
+    const bool soundAfter = move.sound.kind == Place::Kind::Cast;
+    ScreenEffect effect;
+    if (from.kind == Place::Kind::Cast && from != to) {
+        effect.kind = ScreenEffectKind::StopCast;
+        effect.cast = from.ref;
+        effect.reason = move.reason;
+        if (move.reason == EndReason::None) {
+            effect.reason =
+                to.kind == Place::Kind::None ? EndReason::Stopped : EndReason::TakenOver;
+        }
+        out.add(effect);
+    }
+    if (to.kind != Place::Kind::Cast) return;
+    effect = {};
+    effect.cast = to.ref;
+    effect.sound = soundAfter;
+    if (from != to) {
+        effect.kind = ScreenEffectKind::StartCast;
+        out.add(effect);
+    } else if (soundBefore != soundAfter) {
+        effect.kind = ScreenEffectKind::SetCastSound;
+        out.add(effect);
+    }
+}
+
+void ScreenDirector::relocate(const Move& move, ScreenEffects& out) noexcept {
+    for (Stream& stream : state_.streams) {
+        if (stream.id == 0) continue;
+        if (!move.picture.isDevice(stream.device) && !move.sound.isDevice(stream.device)) {
+            endStream(stream, reasonFor(stream.device, move), out);
+        }
+    }
+    moveCast(move, out);
+    if (move.replacement != nullptr) {
+        ScreenEffect effect;
+        if (Stream* old = streamOf(move.actor)) {
+            effect.replaces = old->id;
+            endStream(*old, EndReason::Restarted, out);
+        }
+        // One slot is free: at most one other device holds a stream now.
+        const auto slot = std::find_if(state_.streams.begin(), state_.streams.end(),
+                                       [](const Stream& s) { return s.id == 0; });
+        if (slot != state_.streams.end()) *slot = *move.replacement;
+        effect.kind = ScreenEffectKind::MakeStream;
+        effect.stream = move.replacement->id;
+        effect.device = move.replacement->device;
+        effect.params = move.replacement->params;
+        out.add(effect);
+    }
+    for (Stream& stream : state_.streams) {
+        if (stream.id != 0) adjustStream(stream, move, out);
+    }
+    state_.picture = move.picture;
+    state_.sound = move.sound;
+    if (streamOf(move.actor) != nullptr) clearEnded(move.actor);
+}
+
+void ScreenDirector::stopAll(EndReason reason, ScreenEffects& out) noexcept {
+    Move move;
+    move.reason = reason;
+    relocate(move, out);
+}
+
+void ScreenDirector::settle(const State& before) noexcept {
+    const bool viewed =
+        state_.picture.kind != Place::Kind::None || state_.sound.kind != Place::Kind::None;
+    if (!viewed && state_.app == AppId::Desktop) state_.app.reset();
+    if (state_ == before) return;
+    const uint32_t epoch = epoch_.move();
+    for (Ended& ended : state_.ended) {
+        if (ended.device != 0 && ended.epoch == 0) ended.epoch = epoch;
+    }
+}
+
+// ---- events -------------------------------------------------------------------------
+
+void ScreenDirector::makeCurrent(AppId app, uint64_t nowUs, ScreenEffects& out) noexcept {
+    const bool wasStarting = state_.app == app && state_.starting;
+    const bool running = state_.apps[indexOf(app)].running;
+    state_.app = app;
+    state_.starting = !running;
+    if (app == AppId::Desktop || (wasStarting && !running)) return;
+    if (!running) startDeadlineUs_ = nowUs + START_WAIT_US;
+    ScreenEffect effect;
+    effect.kind = running ? ScreenEffectKind::BringAppForward : ScreenEffectKind::StartApp;
+    effect.app = app;
+    out.add(effect);
+}
+
+ScreenDirector::PutOutcome ScreenDirector::put(DeviceRef caller, const ScreenPut& write,
+                                               uint32_t freshStreamId, uint64_t nowUs) noexcept {
+    PutOutcome out;
+    if (!write.app || !state_.apps[indexOf(*write.app)].installed) {
+        out.result = PutResult::UnknownApp;
+        return out;
+    }
+    if (write.video == PictureTarget::Cast && write.cast == 0) {
+        out.result = PutResult::UnknownTarget;
+        return out;
+    }
+    Move move;
+    move.actor = caller;
+    move.picture = resolvePicture(caller, write);
+    move.sound = resolveSound(caller, write, move.picture);
+
+    Stream replacement;
+    const bool picture = move.picture.isDevice(caller);
+    const bool sound = move.sound.isDevice(caller);
+    if ((picture || sound) && !canKeep(streamOf(caller), write.keep, picture)) {
+        out.result = buildStream(write.viewer, caller, freshStreamId, picture, sound, replacement);
+        if (out.result != PutResult::Ok) return out;
+        move.replacement = &replacement;
+    }
+    if (!playsSound(move)) move.sound = {};
+
+    const State before = state_;
+    relocate(move, out.effects);
+    makeCurrent(*write.app, nowUs, out.effects);
+    settle(before);
+    return out;
+}
+
+ScreenEffects ScreenDirector::close() noexcept {
+    ScreenEffects out;
+    const State before = state_;
+    stopAll(EndReason::Closed, out);
+    if (state_.app && *state_.app != AppId::Desktop) {
+        ScreenEffect effect;
+        effect.kind = ScreenEffectKind::AskAppToClose;
+        effect.app = *state_.app;
+        out.add(effect);
+        // One that was never seen running has nothing to stay open.
+        if (state_.starting) state_.app.reset();
+        state_.starting = false;
+    }
+    settle(before);
+    return out;
+}
+
+ScreenEffects ScreenDirector::setApps(const AppPresences& apps) noexcept {
+    ScreenEffects out;
+    const State before = state_;
+    state_.apps = apps;
+    state_.apps[indexOf(AppId::Desktop)] = {true, true};
+    if (state_.app) {
+        const bool running = state_.apps[indexOf(*state_.app)].running;
+        if (running) {
+            state_.starting = false;
+        } else if (!state_.starting) {
+            stopAll(EndReason::AppExited, out);
+            state_.app.reset();
+        }
+    }
+    settle(before);
+    return out;
+}
+
+ScreenEffects ScreenDirector::appStartFailed(AppId app) noexcept {
+    ScreenEffects out;
+    if (state_.app != app || !state_.starting) return out;
+    const State before = state_;
+    stopAll(EndReason::LaunchFailed, out);
+    state_.app.reset();
+    state_.starting = false;
+    settle(before);
+    return out;
+}
+
+ScreenEffects ScreenDirector::setHostScreen(const HostScreen& host,
+                                            uint32_t freshStreamId) noexcept {
+    ScreenEffects out;
+    host_ = host;
+    if (state_.picture.kind != Place::Kind::Device) return out;
+    const DeviceRef device = state_.picture.ref;
+    const Stream* current = streamOf(device);
+    if (current == nullptr || pickVideo(current->viewer, host_) == current->params.video) {
+        return out;
+    }
+    const State before = state_;
+    Move move;
+    move.actor = device;
+    move.picture = state_.picture;
+    move.sound = state_.sound;
+    Stream replacement;
+    if (buildStream(current->viewer, device, freshStreamId, true, state_.sound.isDevice(device),
+                    replacement) == PutResult::Ok) {
+        move.replacement = &replacement;
+        relocate(move, out);
+        settle(before);
+        return out;
+    }
+    return streamFailed(current->id, EndReason::EncoderFailed);
+}
+
+ScreenEffects ScreenDirector::sessionEnded(DeviceRef device, EndReason reason) noexcept {
+    ScreenEffects out;
+    const State before = state_;
+    Move move;
+    move.reason = reason;
+    if (!state_.picture.isDevice(device)) move.picture = state_.picture;
+    if (!state_.sound.isDevice(device)) move.sound = state_.sound;
+    relocate(move, out);
+    settle(before);
+    return out;
+}
+
+ScreenEffects ScreenDirector::streamFailed(uint32_t stream, EndReason reason) noexcept {
+    const auto failed = std::find_if(state_.streams.begin(), state_.streams.end(),
+                                     [stream](const Stream& s) { return s.id == stream; });
+    if (stream == 0 || failed == state_.streams.end()) return {};
+    return sessionEnded(failed->device, reason);
+}
+
+ScreenEffects ScreenDirector::castFailed(CastRef cast, EndReason reason) noexcept {
+    ScreenEffects out;
+    if (state_.picture != Place{Place::Kind::Cast, cast}) return out;
+    const State before = state_;
+    Move move;
+    move.reason = reason;
+    if (state_.sound.kind != Place::Kind::Cast) move.sound = state_.sound;
+    relocate(move, out);
+    settle(before);
+    return out;
+}
+
+ScreenEffects ScreenDirector::stopEverywhere(EndReason reason) noexcept {
+    ScreenEffects out;
+    const State before = state_;
+    stopAll(reason, out);
+    settle(before);
+    return out;
+}
+
+ScreenEffects ScreenDirector::tick(uint64_t nowUs) noexcept {
+    ScreenEffects out;
+    if (!state_.starting || nowUs < startDeadlineUs_) return out;
+    const State before = state_;
+    state_.app = AppId::Desktop;
+    state_.starting = false;
+    settle(before);
+    return out;
+}
+
+std::optional<uint64_t> ScreenDirector::nextDueUs() const noexcept {
+    if (!state_.starting) return std::nullopt;
+    return startDeadlineUs_;
+}
+
+void ScreenDirector::forgetDevice(DeviceRef device) noexcept {
+    const State before = state_;
+    clearEnded(device);
+    settle(before);
+}
+
+ScreenView ScreenDirector::view(DeviceRef caller) const noexcept {
+    const auto where = [caller](const Place& place) {
+        switch (place.kind) {
+        case Place::Kind::None:
+            break;
+        case Place::Kind::Device:
+            return place.ref == caller ? Where::Self : Where::Other;
+        case Place::Kind::Cast:
+            return Where::Cast;
+        }
+        return Where::None;
+    };
+    ScreenView out;
+    out.epoch = epoch_.current();
+    out.apps = state_.apps;
+    out.app = state_.app;
+    out.appStarting = state_.starting;
+    out.video = where(state_.picture);
+    out.audio = where(state_.sound);
+    if (state_.picture.kind == Place::Kind::Cast) out.cast = state_.picture.ref;
+    if (const Stream* stream = streamOf(caller)) out.stream = {stream->id, stream->params};
+    for (const Ended& ended : state_.ended) {
+        if (ended.device != caller || caller == 0) continue;
+        out.ended = {ended.reason, ended.app, ended.epoch};
+    }
+    return out;
+}
+
+} // namespace satellite::screen

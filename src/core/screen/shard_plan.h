@@ -4,7 +4,6 @@
 // and parity"). Both ends compute the same plan from frameBytes and dataShards.
 #pragma once
 
-#include <algorithm>
 #include <cstdint>
 
 namespace satellite::screen {
@@ -50,6 +49,10 @@ struct ShardPlan {
     constexpr uint32_t positionOf(uint32_t dataShard) const noexcept { return dataShard / blocks; }
     constexpr uint32_t rowOf(uint32_t parityShard) const noexcept {
         return (parityShard - dataShards) / blocks;
+    }
+    // How many of a block's rows a flight of `parityShards` carries: rows 0 up.
+    constexpr uint32_t flightRows(uint32_t parityShards, uint32_t block) const noexcept {
+        return parityShards / blocks + (block < parityShards % blocks ? 1 : 0);
     }
     constexpr uint32_t dataShardAt(uint32_t block, uint32_t position) const noexcept {
         return position * blocks + block;

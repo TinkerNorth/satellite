@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// A stream's life on a fake clock: who knocks, when it pauses, how it ends, and
+// how its datagrams grow and shrink with the path.
+#include "core/screen/stream_life.h"
+#include "test_util.h"
+
+#include <vector>
+
+using namespace satellite::screen;
+
+namespace {
+
+constexpr uint64_t MS = 1'000;
+constexpr uint64_t SECOND = 1'000 * MS;
+constexpr uint32_t INTERVAL_US = 16'666;
+
+struct Happened {
+    uint64_t atUs = 0;
+    LifeEffect effect;
+};
+
+class Driver {
+  public:
+    explicit Driver(bool picture = true) : life(picture, INTERVAL_US) {}
+
+    // Sleeps exactly as the owner will: until nextDueUs, never on a grid.
+    void runUntil(uint64_t untilUs) {
+        while (const auto due = life.nextDueUs()) {
+            if (*due > untilUs) break;
+            EXPECT(*due >= nowUs);
+            nowUs = *due;
+            const size_t before = log.size();
+            const LifeState stateBefore = life.state();
+            take(life.tick(nowUs));
+            // A due time that does nothing would spin the owner's thread.
+            EXPECT(log.size() > before || life.state() != stateBefore);
+            if (log.size() == before && life.state() == stateBefore) return;
+        }
+        nowUs = untilUs;
+    }
+
+    void hearEvery(uint64_t everyUs, uint64_t untilUs) {
+        while (nowUs + everyUs <= untilUs) {
+            runUntil(nowUs + everyUs);
+            take(life.onDatagram(nowUs));
+        }
+    }
+
+    void take(const LifeEffects& effects) {
+        for (const LifeEffect& effect : effects) log.push_back({nowUs, effect});
+    }
+
+    std::vector<Happened> of(LifeEffectKind kind) const {
+        std::vector<Happened> out;
+        for (const Happened& h : log) {
+            if (h.effect.kind == kind) out.push_back(h);
+        }
+        return out;
+    }
+
+    StreamLife life;
+    uint64_t nowUs = 0;
+    std::vector<Happened> log;
+};
+
+void testOpening() {
+    TEST("opening: a probe with no padding every 50 ms for 5 s, then the stream ends at 10 s");
+    Driver d;
+    d.runUntil(11 * SECOND);
+    const auto probes = d.of(LifeEffectKind::SendProbe);
+    EXPECT_EQ(probes.size(), size_t{100});
+    for (size_t i = 0; i < probes.size(); i++) {
+        EXPECT_EQ(probes[i].atUs, i * 50 * MS);
+        EXPECT_EQ(int{probes[i].effect.datagramBytes}, 32);
+    }
+    const auto ends = d.of(LifeEffectKind::SendEnd);
+    EXPECT_EQ(ends.size(), size_t{3});
+    EXPECT_EQ(ends[0].atUs, 10 * SECOND);
+    EXPECT(ends[0].effect.reason == EndReason::ViewerLost);
+    EXPECT_EQ(d.of(LifeEffectKind::Closed).size(), size_t{1});
+    EXPECT(d.of(LifeEffectKind::StartMedia).empty());
+
+    TEST("opening: the first authenticated datagram stops the knocking and starts the media");
+    Driver o;
+    o.runUntil(120 * MS);
+    o.take(o.life.onDatagram(o.nowUs));
+    EXPECT(o.life.state() == LifeState::Live);
+    EXPECT_EQ(o.of(LifeEffectKind::StartMedia).size(), size_t{1});
+    o.hearEvery(SECOND, 4 * SECOND);
+    for (const Happened& h : o.of(LifeEffectKind::SendProbe)) {
+        EXPECT(h.atUs < 120 * MS || h.effect.datagramBytes == 1472);
+    }
+}
+
+void testPathProbing() {
+    TEST("path size: 1,472 a few times in the first second, and the limit follows the answer");
+    Driver d;
+    d.take(d.life.onDatagram(0));
+    EXPECT_EQ(d.life.datagramLimit(), 1200U);
+    d.hearEvery(500 * MS, 3 * SECOND);
+    auto probes = d.of(LifeEffectKind::SendProbe);
+    EXPECT_EQ(probes.size(), size_t{4});
+    EXPECT(probes.back().atUs < SECOND);
+    EXPECT_EQ(d.life.datagramLimit(), 1200U);
+    const uint16_t id = probes[2].effect.probeId;
+    d.life.onProbeAck({static_cast<uint16_t>(id + 40), 1472});
+    EXPECT_EQ(d.life.datagramLimit(), 1200U);
+    d.life.onProbeAck({id, 1473});
+    EXPECT_EQ(d.life.datagramLimit(), 1200U);
+    d.life.onProbeAck({id, 1472});
+    EXPECT_EQ(d.life.datagramLimit(), 1472U);
+    d.life.onProbeAck({id, 100});
+    EXPECT_EQ(d.life.datagramLimit(), 1472U);
+
+    TEST("path size: an answer stops the series");
+    Driver quick;
+    quick.take(quick.life.onDatagram(0));
+    quick.runUntil(1 * MS);
+    quick.life.onProbeAck({quick.log.back().effect.probeId, 1472});
+    quick.hearEvery(500 * MS, 2 * SECOND);
+    EXPECT_EQ(quick.of(LifeEffectKind::SendProbe).size(), size_t{1});
+
+    TEST("path size: falls back when large datagrams vanish, and probes again later");
+    d.life.onLargeDatagramsVanish(d.nowUs);
+    const uint64_t fellUs = d.nowUs;
+    EXPECT_EQ(d.life.datagramLimit(), 1200U);
+    d.life.onProbeAck({id, 1472}); // an answer from before the fall
+    EXPECT_EQ(d.life.datagramLimit(), 1200U);
+    d.life.onLargeDatagramsVanish(d.nowUs + 1); // already back: the wait does not start over
+    d.hearEvery(500 * MS, fellUs + 8 * SECOND);
+    probes = d.of(LifeEffectKind::SendProbe);
+    EXPECT_EQ(probes.size(), size_t{8});
+    EXPECT_EQ(probes[4].atUs, fellUs + 5 * SECOND);
+    d.life.onProbeAck({probes[7].effect.probeId, 1472});
+    EXPECT_EQ(d.life.datagramLimit(), 1472U);
+
+    TEST("path size: a sound-only stream probes nothing and names no frame");
+    Driver sound(false);
+    sound.take(sound.life.onDatagram(0));
+    sound.hearEvery(SECOND, 5 * SECOND);
+    EXPECT_EQ(sound.log.size(), size_t{1});
+    sound.life.setPicture(true, sound.nowUs);
+    sound.hearEvery(SECOND, 7 * SECOND);
+    EXPECT_EQ(sound.of(LifeEffectKind::SendProbe).size(), size_t{4});
+    EXPECT(!sound.of(LifeEffectKind::SendIdle).empty());
+}
+
+void testIdle() {
+    TEST("idle: one frame interval after the last frame, then every 100 ms, and none between");
+    Driver d;
+    d.take(d.life.onDatagram(0));
+    for (uint64_t t = 0; t < 500 * MS; t += 16 * MS) {
+        d.runUntil(t);
+        d.life.onFrameSent(d.nowUs);
+    }
+    EXPECT(d.of(LifeEffectKind::SendIdle).empty());
+    const uint64_t last = d.nowUs;
+    d.runUntil(last + 350 * MS);
+    const auto idles = d.of(LifeEffectKind::SendIdle);
+    EXPECT_EQ(idles.size(), size_t{4});
+    EXPECT_EQ(idles[0].atUs, last + INTERVAL_US);
+    EXPECT_EQ(idles[1].atUs, last + INTERVAL_US + 100 * MS);
+    EXPECT_EQ(int{idles[0].effect.idleState}, int{IDLE_STATE_UNCHANGED});
+
+    TEST("idle: says when the screen cannot be captured");
+    d.life.setPictureBlocked(true);
+    d.runUntil(last + 450 * MS);
+    EXPECT_EQ(int{d.of(LifeEffectKind::SendIdle).back().effect.idleState}, int{IDLE_STATE_BLOCKED});
+}
+
+void testSilence() {
+    TEST("silence: pauses at 2 s, sends nothing, and a datagram starts the media again");
+    Driver d;
+    d.take(d.life.onDatagram(0));
+    d.runUntil(1999 * MS);
+    EXPECT(d.life.state() == LifeState::Live);
+    d.runUntil(2 * SECOND);
+    EXPECT(d.life.state() == LifeState::Paused);
+    EXPECT_EQ(d.of(LifeEffectKind::PauseMedia).size(), size_t{1});
+    const size_t quiet = d.log.size();
+    d.runUntil(9 * SECOND);
+    EXPECT_EQ(d.log.size(), quiet);
+    d.take(d.life.onDatagram(d.nowUs));
+    EXPECT(d.life.state() == LifeState::Live);
+    EXPECT_EQ(d.of(LifeEffectKind::StartMedia).size(), size_t{2});
+
+    TEST("silence: ends as viewerLost 10 s after the last datagram");
+    const uint64_t heard = d.nowUs;
+    d.runUntil(heard + 20 * SECOND);
+    const auto ends = d.of(LifeEffectKind::SendEnd);
+    EXPECT_EQ(ends.size(), size_t{3});
+    EXPECT_EQ(ends[0].atUs, heard + 10 * SECOND);
+    EXPECT(ends[0].effect.reason == EndReason::ViewerLost);
+}
+
+void testEnding() {
+    TEST("ending: END three times 20 ms apart, the first at once, and then it is closed");
+    Driver d;
+    d.take(d.life.onDatagram(0));
+    d.runUntil(300 * MS);
+    d.take(d.life.end(EndReason::TakenOver, d.nowUs));
+    EXPECT(!d.life.accepts());
+    d.take(d.life.end(EndReason::Shutdown, d.nowUs)); // the first reason stands
+    d.take(d.life.onDatagram(d.nowUs));
+    d.runUntil(SECOND);
+    const auto ends = d.of(LifeEffectKind::SendEnd);
+    EXPECT_EQ(ends.size(), size_t{3});
+    for (size_t i = 0; i < ends.size(); i++) {
+        EXPECT_EQ(ends[i].atUs, 300 * MS + i * 20 * MS);
+        EXPECT(ends[i].effect.reason == EndReason::TakenOver);
+    }
+    EXPECT(d.log.back().effect.kind == LifeEffectKind::Closed);
+    EXPECT(d.life.state() == LifeState::Ended);
+    EXPECT(!d.life.nextDueUs().has_value());
+    EXPECT(d.life.tick(9 * SECOND).empty());
+    EXPECT_EQ(d.of(LifeEffectKind::StartMedia).size(), size_t{1});
+}
+
+} // namespace
+
+int main() {
+    return satellite::test::runMain("test_stream_life", [] {
+        testOpening();
+        testPathProbing();
+        testIdle();
+        testSilence();
+        testEnding();
+    });
+}

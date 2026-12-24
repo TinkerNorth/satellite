@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+
+// The PC's screen: the current app, where the picture and the sound are, and the
+// streams that carry them (docs/contract.md, "Screen, sound and apps"). Events in,
+// effects out; it starts no app and opens no socket.
+//
+// Devices and Cast devices are opaque numbers its owner hands out. No name and no
+// id string enters this class, and a view says only `self`, `other`, `cast` or
+// `none`, so nothing it returns can tell one client about another.
+#pragma once
+
+#include "core/screen/effect_list.h"
+#include "core/screen/media_wire.h"
+#include "core/screen/screen_epoch.h"
+#include "core/screen/stream_params.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string_view>
+
+namespace satellite::screen {
+
+// In the order to show them. The names are the wire's ids and kinds alike.
+enum class AppId : uint8_t { Desktop, SteamBigPicture, Playnite };
+inline constexpr size_t APP_COUNT = 3;
+const char* appIdName(AppId app) noexcept;
+std::optional<AppId> appFromIdName(std::string_view id) noexcept;
+
+struct AppPresence {
+    bool installed = false;
+    bool running = false;
+    bool operator==(const AppPresence&) const = default;
+};
+// Indexed by AppId. Whatever a detector says, the desktop is installed and running.
+using AppPresences = std::array<AppPresence, APP_COUNT>;
+
+using DeviceRef = uint32_t; // 0 is no device
+using CastRef = uint32_t;   // 0 is no Cast device
+
+enum class PictureTarget : uint8_t { None, Self, Other, Cast };
+enum class SoundTarget : uint8_t { None, Self, Other, Picture };
+
+struct ScreenPut {
+    std::optional<AppId> app; // nothing: an id the host does not know
+    PictureTarget video = PictureTarget::None;
+    CastRef cast = 0; // for PictureTarget::Cast; 0: a target the host does not list
+    SoundTarget audio = SoundTarget::None;
+    uint32_t keep = 0;
+    std::optional<ViewerDescriptor> viewer;
+};
+
+enum class PutResult : uint8_t {
+    Ok,
+    UnknownApp,
+    UnknownTarget,
+    ViewerNeeded,
+    NothingPlayable, // no codec the viewer decodes is one the host encodes, or no sound it plays
+};
+
+enum class ScreenEffectKind : uint8_t {
+    StartApp,        // app
+    BringAppForward, // app
+    AskAppToClose,   // app
+    MakeStream,      // stream, device, params; replaces: the stream it follows, or 0
+    EndStream,       // stream, reason
+    SetSound,        // stream, params: AUDIO starts or stops on it
+    SetPicture,      // stream, params: VIDEO starts or stops on it
+    StartCast,       // cast, sound
+    SetCastSound,    // cast, sound
+    StopCast,        // cast, reason
+};
+
+struct ScreenEffect {
+    ScreenEffectKind kind = ScreenEffectKind::EndStream;
+    AppId app = AppId::Desktop;
+    uint32_t stream = 0;
+    uint32_t replaces = 0;
+    DeviceRef device = 0;
+    CastRef cast = 0;
+    bool sound = false;
+    EndReason reason = EndReason::None;
+    StreamParams params;
+};
+
+using ScreenEffects = EffectList<ScreenEffect, 10>;
+
+enum class Where : uint8_t { None, Self, Other, Cast };
+
+struct ScreenView {
+    struct Stream {
+        uint32_t id = 0;
+        StreamParams params;
+    };
+    struct Ended {
+        EndReason reason = EndReason::None;
+        std::optional<AppId> app;
+        uint32_t epoch = 0;
+    };
+
+    uint32_t epoch = 0;
+    AppPresences apps{};
+    std::optional<AppId> app;
+    bool appStarting = false;
+    Where video = Where::None;
+    Where audio = Where::None;
+    CastRef cast = 0; // when either is on a Cast device
+    std::optional<Stream> stream;
+    std::optional<Ended> ended;
+};
+
+// Not thread-safe: its owner calls it under one lock. The epoch moves after the
+// state it stands for changed, and only when something a view shows changed.
+class ScreenDirector {
+  public:
+    explicit ScreenDirector(ScreenEpoch& epoch) noexcept : epoch_(epoch) { setApps({}); }
+    ScreenDirector(const ScreenDirector&) = delete;
+    ScreenDirector& operator=(const ScreenDirector&) = delete;
+
+    struct PutOutcome {
+        PutResult result = PutResult::Ok;
+        ScreenEffects effects;
+    };
+    // `freshStreamId` is a new random id, used if the write makes a stream: not 0
+    // and not one that is live. A refused write changes nothing.
+    PutOutcome put(DeviceRef caller, const ScreenPut& write, uint32_t freshStreamId,
+                   uint64_t nowUs) noexcept;
+    // DELETE: asks the current app to close and stops the picture and the sound.
+    ScreenEffects close() noexcept;
+
+    ScreenEffects setApps(const AppPresences& apps) noexcept;
+    ScreenEffects appStartFailed(AppId app) noexcept;
+    // The PC's picture or what encodes it changed; a stream it no longer fits is
+    // replaced by one under `freshStreamId`.
+    ScreenEffects setHostScreen(const HostScreen& host, uint32_t freshStreamId) noexcept;
+    ScreenEffects streamFailed(uint32_t stream, EndReason reason) noexcept;
+    ScreenEffects castFailed(CastRef cast, EndReason reason) noexcept;
+    ScreenEffects sessionEnded(DeviceRef device, EndReason reason) noexcept;
+    // `Stopped` for the operator, `DisabledByHost` for the switch, `Shutdown`.
+    ScreenEffects stopEverywhere(EndReason reason) noexcept;
+    ScreenEffects tick(uint64_t nowUs) noexcept;
+    std::optional<uint64_t> nextDueUs() const noexcept;
+
+    // Forgets how the device's last viewing ended: it was unpaired.
+    void forgetDevice(DeviceRef device) noexcept;
+
+    ScreenView view(DeviceRef caller) const noexcept;
+
+  private:
+    // Two devices at most: one has the picture and another the sound.
+    static constexpr size_t MAX_STREAMS = 2;
+    static constexpr size_t MAX_ENDED = 32;
+
+    struct Place {
+        enum class Kind : uint8_t { None, Device, Cast };
+        Kind kind = Kind::None;
+        uint32_t ref = 0;
+        bool operator==(const Place&) const = default;
+        bool isDevice(DeviceRef device) const noexcept {
+            return kind == Kind::Device && ref == device;
+        }
+    };
+    struct Stream {
+        uint32_t id = 0; // 0: the slot is free
+        DeviceRef device = 0;
+        ViewerDescriptor viewer;
+        StreamParams params;
+        bool operator==(const Stream&) const = default;
+    };
+    struct Ended {
+        DeviceRef device = 0; // 0: the slot is free
+        EndReason reason = EndReason::None;
+        std::optional<AppId> app;
+        uint32_t epoch = 0; // 0 until the move that shows it
+        bool operator==(const Ended&) const = default;
+    };
+    // All a view can show, so comparing two says whether the epoch moves.
+    struct State {
+        AppPresences apps{};
+        std::optional<AppId> app;
+        bool starting = false;
+        Place picture;
+        Place sound;
+        std::array<Stream, MAX_STREAMS> streams{};
+        std::array<Ended, MAX_ENDED> ended{};
+        bool operator==(const State&) const = default;
+    };
+    struct Move {
+        Place picture;
+        Place sound;
+        EndReason reason = EndReason::None; // None: a PUT, where each device's differs
+        DeviceRef actor = 0;
+        const Stream* replacement = nullptr; // the actor's new stream
+    };
+
+    Place resolvePicture(DeviceRef caller, const ScreenPut& write) const noexcept;
+    Place resolveSound(DeviceRef caller, const ScreenPut& write,
+                       const Place& picture) const noexcept;
+    Stream* streamOf(DeviceRef device) noexcept;
+    const Stream* streamOf(DeviceRef device) const noexcept;
+    bool canKeep(const Stream* stream, uint32_t keep, bool picture) const noexcept;
+    PutResult buildStream(const std::optional<ViewerDescriptor>& viewer, DeviceRef device,
+                          uint32_t id, bool picture, bool sound, Stream& out) const noexcept;
+
+    bool playsSound(const Move& move) const noexcept;
+
+    void makeCurrent(AppId app, uint64_t nowUs, ScreenEffects& out) noexcept;
+    void relocate(const Move& move, ScreenEffects& out) noexcept;
+    EndReason reasonFor(DeviceRef device, const Move& move) const noexcept;
+    void moveCast(const Move& move, ScreenEffects& out) noexcept;
+    void adjustStream(Stream& stream, const Move& move, ScreenEffects& out) noexcept;
+    void endStream(Stream& stream, EndReason reason, ScreenEffects& out) noexcept;
+    void recordEnded(DeviceRef device, EndReason reason) noexcept;
+    void clearEnded(DeviceRef device) noexcept;
+    void stopAll(EndReason reason, ScreenEffects& out) noexcept;
+    // The state changed from `before` to what it is now: settles what follows from
+    // it, and moves the epoch if a view would show a difference.
+    void settle(const State& before) noexcept;
+
+    ScreenEpoch& epoch_;
+    HostScreen host_;
+    State state_;
+    uint64_t startDeadlineUs_ = 0;
+};
+
+} // namespace satellite::screen

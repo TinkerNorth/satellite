@@ -161,20 +161,31 @@ jobs:
           grep -q "^SATELLITE_HAVE_LIBFUZZER:INTERNAL=1$" build-fuzz/CMakeCache.txt \
             || (echo "libFuzzer runtime not detected on the CI toolchain" && exit 1)
 
-      - name: Build fuzz target
-        run: cmake --build build-fuzz --target fuzz_receiver_dispatch -j "$(nproc)"
+      - name: Build fuzz targets
+        run: |
+          cmake --build build-fuzz -j "$(nproc)" --target fuzz_receiver_dispatch \
+            fuzz_media_open fuzz_media_ping fuzz_media_probe_ack fuzz_media_report
 
       - name: Corpus regression (each committed seed exactly once)
-        run: build-fuzz/fuzz_receiver_dispatch -runs=0 tests/fuzz/corpus
+        run: |
+          build-fuzz/fuzz_receiver_dispatch -runs=0 tests/fuzz/corpus
+          for target in open ping probe_ack report; do
+            "build-fuzz/fuzz_media_${target}" -runs=0 "tests/fuzz/media_corpus/${target}"
+          done
 
       # Short bounded run so the lane gates on "malformed datagrams never
       # crash or read out of bounds" without meaningful CI time. New inputs
       # go to a scratch dir; the committed seeds stay read-only.
-      - name: Bounded fuzz (10 s wall clock)
+      - name: Bounded fuzz (10 s wall clock for each target)
         run: |
           mkdir -p /tmp/fuzz-corpus
           build-fuzz/fuzz_receiver_dispatch -max_total_time=10 -timeout=5 -rss_limit_mb=2048 \
             /tmp/fuzz-corpus tests/fuzz/corpus
+          for target in open ping probe_ack report; do
+            mkdir -p "/tmp/fuzz-media-${target}"
+            "build-fuzz/fuzz_media_${target}" -max_total_time=10 -timeout=5 -rss_limit_mb=2048 \
+              "/tmp/fuzz-media-${target}" "tests/fuzz/media_corpus/${target}"
+          done
 
   reproducibility:
     name: Build reproducibility

@@ -42,10 +42,9 @@ void testClearHeader() {
     Bytes datagram(29, 0);
     EXPECT(encodeClearHeader({0xADC0FFEBU, 0x0102030405060708ULL}, datagram));
     EXPECT(Bytes(datagram.begin(), datagram.begin() + 12) == fromHex("adc0ffeb0102030405060708"));
-    const auto header = decodeClearHeader(datagram);
-    EXPECT(header.has_value());
-    EXPECT_EQ(header->streamId, 0xADC0FFEBU);
-    EXPECT_EQ(header->packetNumber, 0x0102030405060708ULL);
+    const auto header = need(decodeClearHeader(datagram));
+    EXPECT_EQ(header.streamId, 0xADC0FFEBU);
+    EXPECT_EQ(header.packetNumber, 0x0102030405060708ULL);
 
     TEST("clear header: a datagram with no message, or past the lane's largest, is refused");
     EXPECT(!decodeClearHeader(Bytes(28)));
@@ -59,20 +58,18 @@ void testClearHeader() {
 void testPingPong() {
     TEST("PING: the vector both ways");
     const Bytes ping = innerNamed("ping");
-    const auto p = decodePing(ping);
-    EXPECT(p.has_value());
-    EXPECT_EQ(p->seq, 1U);
-    EXPECT_EQ(p->clientTimeUs, 0x0000000102030405ULL);
-    EXPECT(encoded([&](auto out) { return encodePing(*p, out); }) == ping);
+    const auto p = need(decodePing(ping));
+    EXPECT_EQ(p.seq, 1U);
+    EXPECT_EQ(p.clientTimeUs, 0x0000000102030405ULL);
+    EXPECT(encoded([&](auto out) { return encodePing(p, out); }) == ping);
     refusesEveryPrefix(ping, decodePing);
 
     TEST("PONG: the vector both ways");
     const Bytes pong = innerNamed("pong");
-    const auto q = decodePong(pong);
-    EXPECT(q.has_value());
-    EXPECT_EQ(q->hostReceiveUs, 2000001ULL);
-    EXPECT_EQ(q->hostSendUs, 2000042ULL);
-    EXPECT(encoded([&](auto out) { return encodePong(*q, out); }) == pong);
+    const auto q = need(decodePong(pong));
+    EXPECT_EQ(q.hostReceiveUs, 2000001ULL);
+    EXPECT_EQ(q.hostSendUs, 2000042ULL);
+    EXPECT(encoded([&](auto out) { return encodePong(q, out); }) == pong);
     refusesEveryPrefix(pong, decodePong);
 }
 
@@ -82,10 +79,9 @@ void testProbe() {
          {std::tuple{"probe-small", 0, size_t{4}}, std::tuple{"probe-1472", 7, size_t{1444}}}) {
         const Bytes probe = innerNamed(name);
         EXPECT_EQ(probe.size(), bytes);
-        const auto p = decodeProbe(probe);
-        EXPECT(p.has_value());
-        EXPECT_EQ(int{p->probeId}, id);
-        EXPECT(encoded([&](auto out) { return encodeProbe(*p, probe.size(), out); }) == probe);
+        const auto p = need(decodeProbe(probe));
+        EXPECT_EQ(int{p.probeId}, id);
+        EXPECT(encoded([&](auto out) { return encodeProbe(p, probe.size(), out); }) == probe);
     }
     refusesEveryPrefix(innerNamed("probe-small"), decodeProbe);
     Bytes out(2000);
@@ -94,11 +90,10 @@ void testProbe() {
 
     TEST("PROBE_ACK: the vector both ways, and its exact length");
     const Bytes ack = innerNamed("probe-ack");
-    const auto a = decodeProbeAck(ack);
-    EXPECT(a.has_value());
-    EXPECT_EQ(int{a->probeId}, 7);
-    EXPECT_EQ(int{a->datagramBytes}, 1472);
-    EXPECT(encoded([&](auto o) { return encodeProbeAck(*a, o); }) == ack);
+    const auto a = need(decodeProbeAck(ack));
+    EXPECT_EQ(int{a.probeId}, 7);
+    EXPECT_EQ(int{a.datagramBytes}, 1472);
+    EXPECT(encoded([&](auto o) { return encodeProbeAck(a, o); }) == ack);
     refusesEveryPrefix(ack, decodeProbeAck);
     Bytes longer = ack;
     longer.push_back(0);
@@ -111,21 +106,19 @@ void testIdleEnd() {
          {std::tuple{"idle", IDLE_STATE_UNCHANGED, 0xFFFFFF00U},
           std::tuple{"idle-blocked", IDLE_STATE_BLOCKED, 12U}}) {
         const Bytes idle = innerNamed(name);
-        const auto i = decodeIdle(idle);
-        EXPECT(i.has_value());
-        EXPECT_EQ(int{i->state}, int{state});
-        EXPECT_EQ(i->newestFrame, 1200U);
-        EXPECT_EQ(i->sendTimeUs, sendTime);
-        EXPECT(encoded([&](auto out) { return encodeIdle(*i, out); }) == idle);
+        const auto i = need(decodeIdle(idle));
+        EXPECT_EQ(int{i.state}, int{state});
+        EXPECT_EQ(i.newestFrame, 1200U);
+        EXPECT_EQ(i.sendTimeUs, sendTime);
+        EXPECT(encoded([&](auto out) { return encodeIdle(i, out); }) == idle);
         refusesEveryPrefix(idle, decodeIdle);
     }
 
     TEST("END: the vector both ways");
     const Bytes end = innerNamed("end-app-exited");
-    const auto e = decodeEnd(end);
-    EXPECT(e.has_value());
-    EXPECT_EQ(int{e->reason}, int{static_cast<uint8_t>(EndReason::AppExited)});
-    EXPECT(encoded([&](auto out) { return encodeEnd(*e, out); }) == end);
+    const auto e = need(decodeEnd(end));
+    EXPECT_EQ(int{e.reason}, int{static_cast<uint8_t>(EndReason::AppExited)});
+    EXPECT(encoded([&](auto out) { return encodeEnd(e, out); }) == end);
     refusesEveryPrefix(end, decodeEnd);
 
     TEST("every END reason has the contract's string");
@@ -150,20 +143,18 @@ void testIdleEnd() {
 void testAudio() {
     TEST("AUDIO: one packet, and one with the packet before it");
     const auto single = innerNamed("audio");
-    const auto a = decodeAudio(single);
-    EXPECT(a.has_value());
-    EXPECT_EQ(a->header.seq, 41U);
-    EXPECT_EQ(a->header.captureAgeUs, 1800U);
-    EXPECT(Bytes(a->primary.begin(), a->primary.end()) == pattern(96, 1));
-    EXPECT(a->previous.empty());
-    EXPECT(encoded([&](auto o) { return encodeAudio(a->header, a->primary, {}, o); }) == single);
+    const auto a = need(decodeAudio(single));
+    EXPECT_EQ(a.header.seq, 41U);
+    EXPECT_EQ(a.header.captureAgeUs, 1800U);
+    EXPECT(Bytes(a.primary.begin(), a.primary.end()) == pattern(96, 1));
+    EXPECT(a.previous.empty());
+    EXPECT(encoded([&](auto o) { return encodeAudio(a.header, a.primary, {}, o); }) == single);
 
     const auto redundant = innerNamed("audio-redundant");
-    const auto b = decodeAudio(redundant);
-    EXPECT(b.has_value());
-    EXPECT(Bytes(b->primary.begin(), b->primary.end()) == pattern(101, 2));
-    EXPECT(Bytes(b->previous.begin(), b->previous.end()) == pattern(96, 1));
-    EXPECT(encoded([&](auto o) { return encodeAudio(b->header, b->primary, b->previous, o); }) ==
+    const auto b = need(decodeAudio(redundant));
+    EXPECT(Bytes(b.primary.begin(), b.primary.end()) == pattern(101, 2));
+    EXPECT(Bytes(b.previous.begin(), b.previous.end()) == pattern(96, 1));
+    EXPECT(encoded([&](auto o) { return encodeAudio(b.header, b.primary, b.previous, o); }) ==
            redundant);
 
     TEST("AUDIO: lengths that do not fit are refused");
@@ -187,37 +178,34 @@ void testAudio() {
 void testReport() {
     TEST("REPORT: every field of the plain vector");
     const Bytes plain = innerNamed("report");
-    const auto r = decodeReport(plain);
-    EXPECT(r.has_value());
-    EXPECT(!r->gap && !r->needKeyframe);
-    EXPECT_EQ(r->ackFrame, 1200U);
-    EXPECT_EQ(r->ackMask, 0xFFFFFFFFU);
-    EXPECT_EQ(r->highestFrame, 1200U);
-    EXPECT_EQ(r->highestPacket, 0x10U);
-    EXPECT_EQ(r->receivedPackets, 3U);
-    EXPECT_EQ(r->echoSendTimeUs, 5000000U);
-    EXPECT_EQ(int{r->holdUs}, 350);
-    EXPECT_EQ(int{r->maxLossRun}, 0);
-    EXPECT_EQ(int{r->pipelineUs}, 4200);
-    EXPECT_EQ(int{r->timingCount}, 2);
-    EXPECT_EQ(r->timing[0].frame, 1200U);
-    EXPECT_EQ(r->timing[0].firstArrivalUs, 20000123U);
-    EXPECT_EQ(int{r->timing[0].spanUs}, 480);
-    EXPECT_EQ(int{r->timing[0].packets}, 34);
-    EXPECT_EQ(int{r->timing[1].spanUs}, 65535);
+    const auto r = need(decodeReport(plain));
+    EXPECT(!r.gap && !r.needKeyframe);
+    EXPECT_EQ(r.ackFrame, 1200U);
+    EXPECT_EQ(r.ackMask, 0xFFFFFFFFU);
+    EXPECT_EQ(r.highestFrame, 1200U);
+    EXPECT_EQ(r.highestPacket, 0x10U);
+    EXPECT_EQ(r.receivedPackets, 3U);
+    EXPECT_EQ(r.echoSendTimeUs, 5000000U);
+    EXPECT_EQ(int{r.holdUs}, 350);
+    EXPECT_EQ(int{r.maxLossRun}, 0);
+    EXPECT_EQ(int{r.pipelineUs}, 4200);
+    EXPECT_EQ(int{r.timingCount}, 2);
+    EXPECT_EQ(r.timing[0].frame, 1200U);
+    EXPECT_EQ(r.timing[0].firstArrivalUs, 20000123U);
+    EXPECT_EQ(int{r.timing[0].spanUs}, 480);
+    EXPECT_EQ(int{r.timing[0].packets}, 34);
+    EXPECT_EQ(int{r.timing[1].spanUs}, 65535);
 
     TEST("REPORT: a gap with its needs, and one of a frame never seen");
-    const auto gap = decodeReport(innerNamed("report-gap"));
-    EXPECT(gap.has_value());
-    EXPECT(gap->gap && !gap->needKeyframe);
-    EXPECT_EQ(gap->gapFrame, 1199U);
-    EXPECT_EQ(int{gap->neededCount}, 3);
-    EXPECT(gap->needed[0] == 2 && gap->needed[1] == 0 && gap->needed[2] == 1);
-    const auto unseen = decodeReport(innerNamed("report-gap-unseen"));
-    EXPECT(unseen.has_value());
-    EXPECT(unseen->gap && unseen->needKeyframe);
-    EXPECT_EQ(unseen->gapFrame, 1U);
-    EXPECT_EQ(int{unseen->neededCount}, 0);
+    const auto gap = need(decodeReport(innerNamed("report-gap")));
+    EXPECT(gap.gap && !gap.needKeyframe);
+    EXPECT_EQ(gap.gapFrame, 1199U);
+    EXPECT_EQ(int{gap.neededCount}, 3);
+    EXPECT(gap.needed[0] == 2 && gap.needed[1] == 0 && gap.needed[2] == 1);
+    const auto unseen = need(decodeReport(innerNamed("report-gap-unseen")));
+    EXPECT(unseen.gap && unseen.needKeyframe);
+    EXPECT_EQ(unseen.gapFrame, 1U);
+    EXPECT_EQ(int{unseen.neededCount}, 0);
 
     TEST("REPORT: each vector encodes back, refuses every prefix, ignores a longer tail");
     for (const char* name : {"report", "report-gap", "report-gap-unseen"}) {
@@ -281,15 +269,14 @@ Bytes videoOf(const ShardPlan& plan, uint32_t shard, size_t payload) {
 void testVideo() {
     TEST("VIDEO: header round trip");
     const ShardPlan plan = planFrame(40000, SHARD_LIMIT_START);
-    const auto v = decodeVideo(videoOf(plan, 3, plan.shardBytes));
-    EXPECT(v.has_value());
-    EXPECT_EQ(int{v->header.flags}, int{VIDEO_FLAG_KEYFRAME});
-    EXPECT_EQ(v->header.frame, 9U);
-    EXPECT_EQ(int{v->header.shard}, 3);
-    EXPECT_EQ(v->header.sendTimeUs, 77U);
-    EXPECT_EQ(v->header.captureAgeUs, 88U);
-    EXPECT_EQ(v->plan.shardBytes, 1112U);
-    EXPECT_EQ(v->shard.size(), size_t{1112});
+    const auto v = need(decodeVideo(videoOf(plan, 3, plan.shardBytes)));
+    EXPECT_EQ(int{v.header.flags}, int{VIDEO_FLAG_KEYFRAME});
+    EXPECT_EQ(v.header.frame, 9U);
+    EXPECT_EQ(int{v.header.shard}, 3);
+    EXPECT_EQ(v.header.sendTimeUs, 77U);
+    EXPECT_EQ(v.header.captureAgeUs, 88U);
+    EXPECT_EQ(v.plan.shardBytes, 1112U);
+    EXPECT_EQ(v.shard.size(), size_t{1112});
 
     TEST("VIDEO: a length that does not fit frameBytes and dataShards is refused");
     EXPECT(!decodeVideo(videoOf(plan, 3, plan.shardBytes - 1)));

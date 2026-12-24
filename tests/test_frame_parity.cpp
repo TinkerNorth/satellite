@@ -173,10 +173,9 @@ void testRebuildVectors() {
         for (const uint16_t lost : v.lostPositions) data.erase(lost);
         std::map<uint32_t, Bytes> parity;
         for (const screen_vectors::ParityRow& row : v.parity) parity[row.row] = fromHex(row.parity);
-        const auto rebuilt = rebuildBlock(v.blockDataShards, v.shardSize, data, parity);
-        EXPECT(rebuilt.has_value());
+        const auto rebuilt = need(rebuildBlock(v.blockDataShards, v.shardSize, data, parity));
         Bytes joined;
-        for (const Bytes& shard : *rebuilt) joined.insert(joined.end(), shard.begin(), shard.end());
+        for (const Bytes& shard : rebuilt) joined.insert(joined.end(), shard.begin(), shard.end());
         EXPECT_EQ(sha256(joined), std::string(v.dataSha256));
     }
 }
@@ -205,10 +204,9 @@ void testFlightRepairLoss() {
         EXPECT(!rebuildBlock(k, plan.shardBytes, data, parity));
         const auto repair = parityRows(plan, block, 4, 5, frame, kernel);
         for (uint32_t r = 0; r < 5; r++) parity[4 + r] = repair[r];
-        const auto rebuilt = rebuildBlock(k, plan.shardBytes, data, parity);
-        EXPECT(rebuilt.has_value());
+        const auto rebuilt = need(rebuildBlock(k, plan.shardBytes, data, parity));
         bool same = true;
-        for (const auto& [p, bytes] : all) same = same && (*rebuilt)[p] == bytes;
+        for (const auto& [p, bytes] : all) same = same && rebuilt[p] == bytes;
         EXPECT(same);
     }
 

@@ -6,6 +6,7 @@
 
 #include "core/screen/frame_parity.h"
 #include "core/screen/shard_plan.h"
+#include "test_util.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +30,12 @@ inline Bytes fromHex(std::string_view hex) {
         out.push_back(bits::fromNibbles(nibble(hex[i]), nibble(hex[i + 1])));
     }
     return out;
+}
+
+// The value a test goes on with; a missing one is a failure, and an empty value.
+template <typename T> T need(const std::optional<T>& value) {
+    EXPECT(value.has_value());
+    return value.value_or(T{});
 }
 
 // The vectors' data: byte(i) = (i*131 + (i>>8)*17 + seed) & 0xFF.

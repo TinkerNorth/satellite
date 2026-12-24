@@ -1,0 +1,760 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// The sender's decisions against a viewer that follows the contract, over a path
+// with a rate, a delay, loss and gaps. Every datagram is the lane's own bytes and
+// every decoded frame is compared with the one that was sent.
+#include "screen_viewer_model.h"
+
+#include "core/screen/frame_parity.h"
+#include "core/screen/send_controller.h"
+#include "test_util.h"
+
+#include <cstdio>
+#include <string>
+
+using namespace satellite::screen;
+using namespace satellite::screen::test;
+
+namespace {
+
+constexpr uint64_t STEP_US = 100;
+constexpr uint64_t SECOND_US = 1'000'000;
+constexpr uint64_t MBPS = 1'000'000;
+
+SendLimits limitsAt(uint32_t fps, uint64_t startBps) {
+    SendLimits limits;
+    limits.bitrate = {static_cast<uint32_t>(SECOND_US / fps), startBps, 2 * MBPS, 150 * MBPS};
+    return limits;
+}
+
+struct Cut {
+    uint64_t atUs = 0;
+    uint64_t before = 0;
+    uint64_t after = 0;
+};
+
+class Simulation {
+  public:
+    Simulation(const SendLimits& limits, const PathShape& shape, uint32_t reportEveryFrames = 1)
+        : controller(limits), down(shape, 11), up(shape, 12), viewer(reportEveryFrames),
+          intervalUs_(limits.bitrate.frameIntervalUs) {
+        up.shape.loss = 0;
+        up.shape.bitsPerSecond = 1'000 * MBPS;
+        viewer.sentFrame = [this](uint32_t frame) { return contentOf(frame); };
+    }
+
+    void run(uint64_t durationUs) {
+        const uint64_t until = nowUs + durationUs;
+        for (; nowUs < until; nowUs += STEP_US) {
+            if (nowUs >= nextFrameUs_) {
+                nextFrameUs_ += intervalUs_;
+                if (picturesChange) {
+                    offerFrame();
+                } else if (nowUs >= nextIdleUs_) {
+                    sendIdle();
+                }
+            }
+            if (nowUs >= nextPongUs_) {
+                nextPongUs_ = nowUs + 100'000;
+                Bytes pong(PONG_BYTES);
+                encodePong({}, pong);
+                down.send(nowUs, packet_++, pong);
+            }
+            while (auto arrived = down.arrivedBy(nowUs)) {
+                viewer.onDatagram(arrived->arriveUs, arrived->number, arrived->inner);
+            }
+            if (const auto report = viewer.tick(nowUs)) {
+                Bytes inner(REPORT_MAX_BYTES);
+                inner.resize(encodeReport(*report, inner));
+                up.send(nowUs, reportNumber_++, inner);
+                reports++;
+            }
+            while (auto arrived = up.arrivedBy(nowUs)) onReport(*arrived);
+        }
+    }
+
+    uint32_t keyframesAfter(uint64_t us) const {
+        return static_cast<uint32_t>(std::count_if(keyframesUs.begin(), keyframesUs.end(),
+                                                   [us](uint64_t t) { return t > us; }));
+    }
+
+    // How long after it was sent the frame could be decoded.
+    uint64_t latencyUs(uint32_t frame) const {
+        const auto at = viewer.decodedAtUs(frame);
+        return at ? *at - sentUs.at(frame) : UINT64_MAX;
+    }
+
+    uint64_t nowUs = 1'000;
+    bool picturesChange = true;
+    bool socketBlocked = false;
+    double keyframeCost = 3.0; // a keyframe's bytes against an average frame's
+    size_t datagramLimit = MEDIA_DATAGRAM_START_BYTES;
+    SendController controller;
+    SimulatedPath down;
+    SimulatedPath up;
+    ViewerModel viewer;
+
+    uint32_t framesSent = 0;
+    uint32_t skipped = 0;
+    uint32_t reports = 0;
+    uint32_t repairOrders = 0;
+    uint32_t parityPeak = 0;
+    std::map<uint32_t, int> repairsOf;
+    std::map<uint32_t, uint64_t> sentUs;
+    std::map<uint32_t, uint32_t> repairFrames; // frame -> the older one it predicts from
+    std::vector<uint64_t> keyframesUs;
+    std::vector<Cut> cuts;
+
+  private:
+    Bytes contentOf(uint32_t frame) const { return pattern(frameBytes_.at(frame), frame); }
+
+    void sendShard(const SentFlight& flight, uint32_t shard, uint8_t extraFlags) {
+        if (cachedFrame_ != flight.frame) {
+            cachedFrame_ = flight.frame;
+            cached_ = contentOf(flight.frame);
+        }
+        const Bytes& content = cached_;
+        const ShardPlan& plan = flight.plan;
+        Bytes payload(plan.bytesOf(shard));
+        if (shard < plan.dataShards) {
+            std::copy_n(content.begin() + plan.offsetOf(shard), payload.size(), payload.begin());
+        } else {
+            const std::array<std::span<uint8_t>, 1> row{std::span(payload)};
+            EXPECT(writeParityRows(plan, plan.blockOf(shard), plan.rowOf(shard), content, row,
+                                   gfMultiplyAddScalar));
+        }
+        VideoHeader header;
+        header.flags =
+            static_cast<uint8_t>((flight.refFrame == 0 ? VIDEO_FLAG_KEYFRAME : 0U) | extraFlags);
+        header.frame = flight.frame;
+        header.refFrame = flight.refFrame;
+        header.frameBytes = plan.frameBytes;
+        header.dataShards = static_cast<uint16_t>(plan.dataShards);
+        header.parityShards = static_cast<uint16_t>(flight.parityShards);
+        header.shard = static_cast<uint16_t>(shard);
+        header.sendTimeUs = static_cast<uint32_t>(nowUs & UINT32_MAX);
+        Bytes inner(VIDEO_HEADER_BYTES + payload.size());
+        encodeVideoHeader(header, inner);
+        std::copy(payload.begin(), payload.end(), inner.begin() + VIDEO_HEADER_BYTES);
+        down.send(nowUs, packet_++, inner);
+    }
+
+    void offerFrame() {
+        const FrameOrder order = controller.nextFrame(static_cast<uint32_t>(datagramLimit), nowUs);
+        if (order.kind == FrameKind::Skip) {
+            skipped++;
+            return;
+        }
+        const bool keyframe = order.kind == FrameKind::Keyframe;
+        const double cost = keyframe ? keyframeCost : 1.0;
+        const auto bytes = static_cast<uint32_t>(order.targetBytes * cost);
+        SentFlight flight;
+        flight.frame = order.frame;
+        flight.refFrame = order.refFrame;
+        flight.plan = planFrame(bytes, order.shardLimit);
+        flight.parityShards = controller.parityShards(flight.plan, nowUs);
+        flight.firstSendUs = nowUs;
+        flight.lastPacketNumber = packet_ + flight.plan.dataShards + flight.parityShards - 1;
+        frameBytes_[order.frame] = bytes;
+        controller.onFlightStarted(flight);
+        if (!socketBlocked) controller.onFlightLeft();
+        EXPECT(flight.parityShards <= flight.plan.dataShards);
+        parityPeak = std::max(parityPeak, flight.parityShards / flight.plan.blocks);
+        framesSent++;
+        sentUs[order.frame] = nowUs;
+        if (keyframe) keyframesUs.push_back(nowUs);
+        if (order.kind == FrameKind::Repair) repairFrames[order.frame] = order.refFrame;
+        const uint32_t shards = flight.plan.dataShards + flight.parityShards;
+        for (uint32_t shard = 0; shard < shards; shard++) sendShard(flight, shard, 0);
+        nextIdleUs_ = nowUs + intervalUs_;
+    }
+
+    void sendIdle() {
+        Bytes inner(IDLE_BYTES);
+        encodeIdle({IDLE_STATE_UNCHANGED, framesSent, static_cast<uint32_t>(nowUs & UINT32_MAX)},
+                   inner);
+        down.send(nowUs, packet_++, inner);
+        nextIdleUs_ = nowUs + 100'000;
+    }
+
+    void onReport(const InFlight& arrived) {
+        const auto report = need(decodeReport(arrived.inner));
+        const uint64_t before = controller.bitsPerSecond();
+        const auto repair = controller.onReport(report, arrived.number, nowUs);
+        if (controller.bitsPerSecond() < before) {
+            cuts.push_back({nowUs, before, controller.bitsPerSecond()});
+        }
+        if (!repair) return;
+        repairOrders++;
+        repairsOf[repair->flight.frame]++;
+        for (uint32_t b = 0; b < repair->flight.plan.blocks; b++) {
+            const ParityRun& run = repair->blocks[b];
+            for (uint32_t r = 0; r < run.count; r++) {
+                const uint32_t shard = repair->flight.plan.parityShardAt(b, run.firstRow + r);
+                EXPECT(shard >= repair->flight.plan.dataShards + repair->flight.parityShards);
+                sendShard(repair->flight, shard, VIDEO_FLAG_REPAIR);
+            }
+        }
+    }
+
+    uint64_t intervalUs_;
+    uint64_t nextFrameUs_ = 1'000;
+    uint64_t nextIdleUs_ = 0;
+    uint64_t nextPongUs_ = 0;
+    uint64_t packet_ = 0;
+    uint64_t reportNumber_ = 0;
+    std::map<uint32_t, uint32_t> frameBytes_;
+    uint32_t cachedFrame_ = 0;
+    Bytes cached_;
+};
+
+void testSteadyPath() {
+    TEST("a clean path: one keyframe, no cut, every frame, and the rate climbs to its limit");
+    PathShape shape;
+    shape.bitsPerSecond = 60 * MBPS;
+    Simulation sim(limitsAt(60, 25 * MBPS), shape);
+    sim.run(20 * SECOND_US);
+    EXPECT_EQ(sim.keyframesUs.size(), size_t{1});
+    EXPECT(sim.cuts.empty());
+    EXPECT_EQ(sim.repairOrders, 0U);
+    EXPECT(sim.viewer.decodedCount() + 1 >= sim.framesSent);
+    EXPECT_EQ(sim.viewer.wrongFrames, 0U);
+    EXPECT(sim.controller.capacityBps().has_value());
+    const uint64_t capacity = need(sim.controller.capacityBps());
+    EXPECT(capacity > 57 * MBPS && capacity < 63 * MBPS);
+    // 60% of the path, reached at a few percent a second.
+    EXPECT(sim.controller.bitsPerSecond() > 33 * MBPS);
+    EXPECT(sim.controller.bitsPerSecond() <= capacity * 60 / 100);
+    const uint32_t roundTripUs = need(sim.controller.roundTripUs());
+    EXPECT(roundTripUs >= 2'000 && roundTripUs < 14'000);
+
+    TEST("the climb takes a few percent a second, and stops at the cap");
+    Simulation slow(limitsAt(60, 25 * MBPS), PathShape{});
+    slow.run(5 * SECOND_US);
+    const uint64_t after = slow.controller.bitsPerSecond();
+    EXPECT(after > 28 * MBPS && after < 32 * MBPS);
+    SendLimits capped = limitsAt(60, 25 * MBPS);
+    capped.bitrate.capBps = 26 * MBPS;
+    Simulation atCap(capped, PathShape{});
+    atCap.run(5 * SECOND_US);
+    EXPECT_EQ(atCap.controller.bitsPerSecond(), 26 * MBPS);
+}
+
+void testCapacityHalves() {
+    TEST("capacity halves: cut within a few frames, and the queue goes away");
+    PathShape shape;
+    shape.bitsPerSecond = 60 * MBPS;
+    Simulation sim(limitsAt(60, 34 * MBPS), shape);
+    sim.run(3 * SECOND_US);
+    EXPECT(sim.cuts.empty());
+    const uint64_t changedUs = sim.nowUs;
+    sim.down.shape.bitsPerSecond = 30 * MBPS;
+    sim.run(4 * SECOND_US);
+    EXPECT(!sim.cuts.empty());
+    if (!sim.cuts.empty()) {
+        std::printf("  first cut %llu us after the change, rate now %llu, cuts %zu\n",
+                    static_cast<unsigned long long>(sim.cuts.front().atUs - changedUs),
+                    static_cast<unsigned long long>(sim.controller.bitsPerSecond()),
+                    sim.cuts.size());
+        EXPECT(sim.cuts.front().atUs - changedUs < 200'000);
+        EXPECT(sim.cuts.front().after <= sim.cuts.front().before * 85 / 100);
+    }
+    EXPECT(sim.controller.bitsPerSecond() < 28 * MBPS);
+    EXPECT(sim.controller.bitsPerSecond() > 12 * MBPS);
+    const uint32_t newest = sim.viewer.newestDecoded();
+    EXPECT(sim.latencyUs(newest) < 30'000);
+    EXPECT_EQ(sim.viewer.wrongFrames, 0U);
+    EXPECT_EQ(sim.keyframesUs.size(), size_t{1});
+
+    TEST("what an overflowing queue drops is answered by the rate, not by parity");
+    shape.queueLimitUs = 25'000;
+    Simulation shallow(limitsAt(60, 34 * MBPS), shape);
+    shallow.run(2 * SECOND_US);
+    shallow.down.shape.bitsPerSecond = 15 * MBPS;
+    // The first losses come before the round trip shows the queue; then parity settles.
+    shallow.run(500'000);
+    shallow.parityPeak = 0;
+    shallow.run(3 * SECOND_US);
+    std::printf("  overflow: parity peak %u, cuts %zu\n", shallow.parityPeak, shallow.cuts.size());
+    EXPECT(!shallow.cuts.empty());
+    EXPECT(shallow.parityPeak <= 8);
+    EXPECT(shallow.latencyUs(shallow.viewer.newestDecoded()) < 40'000);
+
+    TEST("cuts are at least a round trip and a frame apart");
+    for (size_t i = 1; i < sim.cuts.size(); i++) {
+        EXPECT(sim.cuts[i].atUs - sim.cuts[i - 1].atUs >= 16'666 + 2'000);
+    }
+}
+
+void testRadioGap() {
+    TEST("a single 30 ms gap cuts nothing, at any phase and frame rate");
+    for (const uint32_t fps : {30U, 60U, 120U}) {
+        for (uint64_t phase = 0; phase < 16; phase += 3) {
+            PathShape shape;
+            shape.bitsPerSecond = 60 * MBPS;
+            Simulation sim(limitsAt(fps, 30 * MBPS), shape);
+            sim.run(2 * SECOND_US);
+            const uint64_t from = sim.nowUs + phase * 1'000;
+            sim.down.holdBetween(from, from + 30'000);
+            sim.run(SECOND_US);
+            EXPECT(sim.cuts.empty());
+            EXPECT(sim.viewer.decodedCount() + 1 >= sim.framesSent);
+            EXPECT_EQ(sim.keyframesUs.size(), size_t{1});
+        }
+    }
+}
+
+void testSlowLeak() {
+    TEST("a delay that leaks upwards is found and cut before it is a frame long");
+    PathShape shape;
+    shape.bitsPerSecond = 60 * MBPS;
+    Simulation sim(limitsAt(60, 34 * MBPS), shape);
+    sim.run(2 * SECOND_US);
+    // About 3% less than the flights need: half a millisecond more for each frame.
+    const uint64_t rate = sim.controller.bitsPerSecond();
+    sim.down.shape.bitsPerSecond = rate * 97 / 100;
+    const uint64_t changedUs = sim.nowUs;
+    uint64_t worst = 0;
+    uint32_t seen = sim.framesSent;
+    sim.run(3 * SECOND_US);
+    for (const uint32_t last = sim.viewer.newestDecoded(); seen < last; seen++) {
+        worst = std::max(worst, sim.latencyUs(seen));
+    }
+    EXPECT(!sim.cuts.empty());
+    if (!sim.cuts.empty()) {
+        std::printf("  first cut %llu ms after the change, worst frame %llu us\n",
+                    static_cast<unsigned long long>((sim.cuts.front().atUs - changedUs) / 1000),
+                    static_cast<unsigned long long>(worst));
+        EXPECT(sim.cuts.front().atUs - changedUs < SECOND_US);
+    }
+    EXPECT(worst < 45'000);
+    EXPECT(sim.latencyUs(sim.viewer.newestDecoded()) < 25'000);
+}
+
+void testRandomLoss() {
+    TEST("2% random loss: no cut, more parity, and the picture hardly notices");
+    PathShape shape;
+    shape.loss = 0.02;
+    Simulation sim(limitsAt(60, 30 * MBPS), shape);
+    sim.run(20 * SECOND_US);
+    EXPECT(sim.cuts.empty());
+    EXPECT(sim.parityPeak > 2);
+    EXPECT(sim.controller.lossRate(sim.nowUs) > 0.01);
+    EXPECT(sim.controller.lossRate(sim.nowUs) < 0.035);
+    std::printf("  frames %u, decoded %zu, repairs %u, keyframes %zu, parity peak %u\n",
+                sim.framesSent, sim.viewer.decodedCount(), sim.repairOrders, sim.keyframesUs.size(),
+                sim.parityPeak);
+    EXPECT(sim.viewer.decodedCount() + 3 >= sim.framesSent);
+    EXPECT_EQ(sim.viewer.wrongFrames, 0U);
+    EXPECT(sim.keyframesUs.size() <= 2);
+    EXPECT(sim.controller.redundantSound(sim.nowUs));
+}
+
+void testBurstLoss() {
+    TEST("bursts of 5: parity covers the longest run over the blocks");
+    PathShape shape;
+    shape.loss = 0.01;
+    shape.lossBurst = 5;
+    Simulation sim(limitsAt(60, 30 * MBPS), shape);
+    sim.run(20 * SECOND_US);
+    EXPECT(sim.cuts.empty());
+    EXPECT(sim.parityPeak >= 5);
+    std::printf("  frames %u, decoded %zu, repairs %u, keyframes %zu, parity peak %u\n",
+                sim.framesSent, sim.viewer.decodedCount(), sim.repairOrders, sim.keyframesUs.size(),
+                sim.parityPeak);
+    EXPECT(sim.viewer.decodedCount() * 100 >= sim.framesSent * size_t{99});
+    EXPECT(sim.keyframesUs.size() <= 4);
+    EXPECT_EQ(sim.viewer.wrongFrames, 0U);
+}
+
+void testReordering() {
+    TEST("reordering is not loss: no cut, no lost frame");
+    PathShape shape;
+    shape.reorder = 0.05;
+    Simulation sim(limitsAt(60, 30 * MBPS), shape);
+    sim.run(10 * SECOND_US);
+    EXPECT(sim.cuts.empty());
+    EXPECT(sim.controller.lossRate(sim.nowUs) < 0.005);
+    EXPECT(sim.viewer.decodedCount() + 1 >= sim.framesSent);
+    EXPECT_EQ(sim.keyframesUs.size(), size_t{1});
+}
+
+// Everything the path carries in one frame's time is lost.
+void loseFlights(Simulation& sim, uint32_t flights) {
+    const double before = sim.down.shape.loss;
+    sim.down.shape.loss = 1.0;
+    sim.run(flights * 16'700ULL);
+    sim.down.shape.loss = before;
+}
+
+void testFreshParity() {
+    TEST("a short round trip: one repair with fresh rows, once per frame, and no keyframe");
+    Simulation sim(limitsAt(60, 30 * MBPS), PathShape{});
+    sim.run(SECOND_US);
+    loseFlights(sim, 1);
+    sim.run(SECOND_US);
+    EXPECT(sim.repairOrders >= 1);
+    for (const auto& [frame, times] : sim.repairsOf) EXPECT_EQ(times, 1);
+    EXPECT(sim.viewer.repairShards > 0);
+    EXPECT_EQ(sim.keyframesUs.size(), size_t{1});
+    EXPECT(sim.repairFrames.empty());
+    EXPECT(sim.viewer.decodedCount() + 1 >= sim.framesSent);
+    EXPECT_EQ(sim.viewer.wrongFrames, 0U);
+
+    TEST("a still picture's lost tail is found by IDLE and repaired the same way");
+    Simulation still(limitsAt(60, 30 * MBPS), PathShape{});
+    still.run(SECOND_US);
+    loseFlights(still, 1);
+    still.picturesChange = false;
+    still.run(SECOND_US);
+    EXPECT(still.repairOrders >= 1);
+    EXPECT_EQ(still.viewer.newestDecoded(), still.framesSent);
+}
+
+void testChainRepair() {
+    PathShape far;
+    far.delayUs = 20'000;
+
+    TEST("a long round trip: the next frame predicts from one the viewer decoded");
+    SendLimits able = limitsAt(60, 30 * MBPS);
+    able.maxReferenceDistance = 16;
+    Simulation sim(able, far);
+    sim.run(SECOND_US);
+    loseFlights(sim, 1);
+    sim.run(SECOND_US);
+    EXPECT_EQ(sim.repairOrders, 0U);
+    EXPECT_EQ(sim.repairFrames.size(), size_t{1});
+    for (const auto& [frame, reference] : sim.repairFrames) {
+        EXPECT(reference < frame - 1);
+        EXPECT(sim.viewer.hasDecoded(reference));
+        EXPECT(sim.viewer.hasDecoded(frame));
+    }
+    EXPECT_EQ(sim.keyframesUs.size(), size_t{1});
+    EXPECT(sim.viewer.newestDecoded() + 4 >= sim.framesSent);
+
+    TEST("an encoder that cannot: one keyframe, not one for each report before it is seen");
+    Simulation plain(limitsAt(60, 30 * MBPS), far);
+    plain.run(SECOND_US);
+    loseFlights(plain, 1);
+    plain.run(SECOND_US);
+    EXPECT_EQ(plain.keyframesUs.size(), size_t{2});
+    EXPECT(plain.viewer.newestDecoded() + 4 >= plain.framesSent);
+
+    TEST("keyframes are at least 250 ms apart whatever is lost, and the picture comes back");
+    plain.down.shape.loss = 0.6;
+    plain.run(3 * SECOND_US);
+    plain.down.shape.loss = 0.0;
+    plain.run(SECOND_US);
+    EXPECT(plain.keyframesUs.size() > 3);
+    for (size_t i = 1; i < plain.keyframesUs.size(); i++) {
+        EXPECT(plain.keyframesUs[i] - plain.keyframesUs[i - 1] >= 250'000);
+    }
+    EXPECT(plain.viewer.newestDecoded() + 4 >= plain.framesSent);
+
+    TEST("the repair frame itself lost: another one follows");
+    Simulation twice(able, far);
+    twice.run(SECOND_US);
+    loseFlights(twice, 5);
+    twice.run(SECOND_US);
+    EXPECT(twice.viewer.newestDecoded() + 4 >= twice.framesSent);
+
+    TEST("a decoder reset asks for a keyframe and gets one");
+    Simulation reset(able, far);
+    reset.run(SECOND_US);
+    reset.viewer.loseDecoder();
+    reset.run(SECOND_US);
+    EXPECT_EQ(reset.keyframesUs.size(), size_t{2});
+    EXPECT(reset.viewer.newestDecoded() + 4 >= reset.framesSent);
+}
+
+void testSkipAndTooLarge() {
+    TEST("no frame while the flight before is still in the socket, and no number is spent");
+    SendController controller(limitsAt(60, 30 * MBPS));
+    const FrameOrder first = controller.nextFrame(1200, 1'000);
+    EXPECT(first.kind == FrameKind::Keyframe);
+    EXPECT_EQ(first.frame, 1U);
+    SentFlight flight;
+    flight.frame = 1;
+    flight.plan = planFrame(first.targetBytes, first.shardLimit);
+    flight.parityShards = 2;
+    flight.firstSendUs = 1'000;
+    controller.onFlightStarted(flight);
+    EXPECT(controller.nextFrame(1200, 17'000).kind == FrameKind::Skip);
+    controller.onFlightLeft();
+    const FrameOrder second = controller.nextFrame(1200, 33'000);
+    EXPECT(second.kind == FrameKind::Predicted);
+    EXPECT_EQ(second.frame, 2U);
+    EXPECT_EQ(second.refFrame, 1U);
+
+    TEST("a frame too large is not sent: a smaller keyframe follows, 250 ms after the last");
+    const uint32_t full = second.maxBytes;
+    controller.onFrameTooLarge();
+    EXPECT(controller.nextFrame(1200, 50'000).kind == FrameKind::Skip);
+    const FrameOrder smaller = controller.nextFrame(1200, 252'000);
+    EXPECT(smaller.kind == FrameKind::Keyframe);
+    EXPECT_EQ(smaller.frame, 2U);
+    EXPECT_EQ(smaller.maxBytes, full / 2);
+    flight.frame = 2;
+    flight.firstSendUs = 252'000;
+    controller.onFlightStarted(flight);
+    controller.onFlightLeft();
+    EXPECT_EQ(controller.nextFrame(1200, 270'000).maxBytes, full);
+
+    TEST("a viewer that comes back starts at a keyframe");
+    controller.restart();
+    EXPECT(controller.nextFrame(1200, 9'000'000).kind == FrameKind::Keyframe);
+
+    TEST("a probed path gives larger shards");
+    EXPECT_EQ(controller.nextFrame(1472, 9'000'000).shardLimit, SHARD_LIMIT_PROBED);
+    EXPECT_EQ(controller.nextFrame(1200, 9'000'000).shardLimit, SHARD_LIMIT_START);
+}
+
+void testLargeDatagramsVanish() {
+    TEST("large datagrams that vanish while small ones arrive are told apart from loss");
+    PathShape shape;
+    shape.loss = 0.02;
+    Simulation sim(limitsAt(60, 30 * MBPS), shape);
+    sim.datagramLimit = MEDIA_DATAGRAM_MAX_BYTES;
+    bool ever = false;
+    for (int i = 0; i < 100; i++) {
+        sim.run(50'000);
+        ever = ever || sim.controller.largeDatagramsVanish();
+    }
+    EXPECT(!ever);
+    sim.down.shape.largestDatagram = 1400;
+    sim.run(400'000);
+    EXPECT(sim.controller.largeDatagramsVanish());
+    sim.datagramLimit = MEDIA_DATAGRAM_START_BYTES;
+    sim.run(SECOND_US);
+    EXPECT(!sim.controller.largeDatagramsVanish());
+    EXPECT(sim.viewer.newestDecoded() + 4 >= sim.framesSent);
+}
+
+void testWirelessReports() {
+    TEST("a report for every fourth frame carries the same decisions");
+    PathShape shape;
+    shape.bitsPerSecond = 60 * MBPS;
+    Simulation sim(limitsAt(60, 34 * MBPS), shape, 4);
+    sim.run(2 * SECOND_US);
+    EXPECT(sim.reports < 40);
+    EXPECT(sim.cuts.empty());
+    const uint64_t changedUs = sim.nowUs;
+    sim.down.shape.bitsPerSecond = 30 * MBPS;
+    sim.run(3 * SECOND_US);
+    EXPECT(!sim.cuts.empty());
+    if (!sim.cuts.empty()) EXPECT(sim.cuts.front().atUs - changedUs < 300'000);
+    EXPECT(sim.latencyUs(sim.viewer.newestDecoded()) < 30'000);
+}
+
+void testParityNumbers() {
+    TEST("parity per block: at least 2, the run over the blocks, more with loss, at most the data");
+    EXPECT_EQ(parityPerBlock({0.0, 0}, 1, 36), 2U);
+    EXPECT_EQ(parityPerBlock({0.0, 5}, 1, 36), 5U);
+    EXPECT_EQ(parityPerBlock({0.0, 7}, 3, 88), 3U);
+    EXPECT_EQ(parityPerBlock({0.02, 0}, 1, 36), 4U);
+    EXPECT(parityPerBlock({0.05, 0}, 1, 100) > parityPerBlock({0.02, 0}, 1, 100));
+    EXPECT_EQ(parityPerBlock({0.5, 900}, 1, 10), 10U);
+    EXPECT_EQ(parityPerBlock({0.0, 0}, 1, 1), 1U);
+    const ShardPlan plan = planFrame(300000, SHARD_LIMIT_START);
+    EXPECT_EQ(parityShardsFor(plan, {0.0, 0}), 6U);
+    EXPECT_EQ(parityShardsFor({}, {0.0, 0}), 0U);
+
+    TEST("the frame budget leaves room for the flight's parity and headers");
+    for (const uint64_t bps : {2 * MBPS, 30 * MBPS, 150 * MBPS}) {
+        for (const ParityNeeds needs :
+             {ParityNeeds{}, ParityNeeds{0.02, 5}, ParityNeeds{0.2, 60}}) {
+            const uint32_t bytes = frameBudgetBytes(bps, 16'666, SHARD_LIMIT_START, needs);
+            const ShardPlan p = planFrame(bytes, SHARD_LIMIT_START);
+            const uint64_t flight =
+                uint64_t{p.dataShards + parityShardsFor(p, needs)} * MEDIA_DATAGRAM_START_BYTES;
+            const uint64_t allowed = bps * 16'666 / SECOND_US / 8;
+            EXPECT(flight <= allowed + 2 * MEDIA_DATAGRAM_START_BYTES);
+            EXPECT(flight + 4 * MEDIA_DATAGRAM_START_BYTES >= allowed);
+        }
+    }
+}
+
+void testEstimators() {
+    TEST("the baseline is the smallest delay of the last 10 s, and forgets older ones");
+    WindowedMinimum minimum;
+    EXPECT(!minimum.value(0).has_value());
+    minimum.add(-50, 0);
+    minimum.add(100, 5 * SECOND_US);
+    EXPECT(minimum.value(9 * SECOND_US) == int64_t{-50});
+    EXPECT(minimum.value(11 * SECOND_US) == int64_t{100});
+    EXPECT(!minimum.value(60 * SECOND_US).has_value());
+
+    TEST("capacity is a low percentile: one optimistic sample moves nothing");
+    CapacityEstimate capacity;
+    EXPECT(!capacity.bitsPerSecond().has_value());
+    for (int i = 0; i < 15; i++) capacity.add(50 * MBPS);
+    capacity.add(900 * MBPS);
+    EXPECT(capacity.bitsPerSecond() == 50 * MBPS);
+    for (int i = 0; i < 4; i++) capacity.add(20 * MBPS);
+    EXPECT(capacity.bitsPerSecond() == 20 * MBPS);
+
+    TEST("round trip: across the 32-bit wrap, and never from a saturated hold");
+    PathEstimator path;
+    ReportMessage report;
+    report.receivedPackets = 1;
+    report.echoSendTimeUs = 0xFFFFFF00U;
+    report.holdUs = 500;
+    path.onReport(report, 0x100000000ULL + 1'000);
+    EXPECT(path.roundTripUs() == uint32_t{1'000 + 256 - 500});
+    PathEstimator held;
+    report.holdUs = UINT16_MAX;
+    held.onReport(report, 0x100000000ULL + 100'000);
+    EXPECT(!held.roundTripUs().has_value());
+
+    TEST("loss between two reports: the counts wrap, and a miscount measures nothing");
+    PathEstimator counts;
+    report.holdUs = 0;
+    report.highestPacket = 0xFFFFFFF0U;
+    report.receivedPackets = 0xFFFFFF00U;
+    EXPECT(!counts.onReport(report, 1).has_value());
+    report.highestPacket = 0x10;
+    report.receivedPackets = 0xFFFFFF1CU;
+    const auto sample = need(counts.onReport(report, 2));
+    EXPECT_EQ(sample.expected, 32U);
+    EXPECT_EQ(sample.lost, 4);
+    report.receivedPackets = 5;
+    report.highestPacket = 0x1;
+    EXPECT(!counts.onReport(report, 3).has_value());
+}
+
+void testBitrateEvidence() {
+    const BitrateLimits limits{16'666, 30 * MBPS, 2 * MBPS, 150 * MBPS};
+    const std::optional<uint64_t> capacity = 100 * MBPS;
+    // One frame an interval, timed the moment it is sent.
+    const auto after = [&](std::initializer_list<FrameEvidence> frames) {
+        BitrateController bitrate(limits);
+        uint64_t sendUs = 0;
+        for (FrameEvidence evidence : frames) {
+            evidence.sendUs = sendUs += limits.frameIntervalUs;
+            bitrate.onFrame(evidence, capacity, 2'000, sendUs);
+        }
+        return bitrate;
+    };
+
+    TEST("loss alone and a small queue alone cut nothing; loss with a rising queue cuts at once");
+    EXPECT(after({{0, 0, false}, {0, 0, true}}).bitsPerSecond() >= 30 * MBPS);
+    EXPECT(after({{0, 0, false}, {0, 6'000, false}}).bitsPerSecond() >= 30 * MBPS);
+    EXPECT(after({{0, 0, false}, {0, 6'000, true}}).bitsPerSecond() < 26 * MBPS);
+    EXPECT(after({{0, 6'000, false}, {0, 5'900, true}}).bitsPerSecond() >= 30 * MBPS);
+
+    TEST("a queue stops the climb before it is evidence for a cut");
+    const BitrateController late = after({{0, 0, false}, {0, 9'000, false}});
+    EXPECT_EQ(late.bitsPerSecond(), 30 * MBPS);
+    EXPECT(late.congested());
+    EXPECT(!after({{0, 0, false}, {0, 1'000, false}}).congested());
+
+    TEST("two late frames in a row cut to the lower of 85% and 90% of the capacity");
+    EXPECT_EQ(after({{0, 9'000, false}, {0, 9'000, false}}).bitsPerSecond(), 30 * MBPS * 85 / 100);
+    BitrateController narrow(limits);
+    narrow.onFrame({10, 9'000, false}, 20 * MBPS, 2'000, 10);
+    narrow.onFrame({16'676, 9'500, false}, 20 * MBPS, 2'000, 16'676);
+    EXPECT_EQ(narrow.bitsPerSecond(), 18 * MBPS);
+
+    TEST("a cut never goes below the floor");
+    BitrateController floor(limits);
+    for (uint64_t i = 1; i < 200; i++) {
+        floor.onFrame({i * 16'666, 50'000, false}, 1 * MBPS, 2'000, i * 16'666);
+    }
+    EXPECT_EQ(floor.bitsPerSecond(), 2 * MBPS);
+
+    TEST("a repaired frame's span is no sample of the capacity");
+    PathEstimator path;
+    const FrameTiming timing{1, 5'000, 4'000, 30};
+    path.onFrameTiming(timing, {1'000, 30, 1'200, true}, 6'000);
+    EXPECT(!path.capacityBps().has_value());
+    path.onFrameTiming({2, 5'000, 4'000, 7}, {1'000, 30, 1'200, false}, 6'000);
+    EXPECT(!path.capacityBps().has_value());
+    path.onFrameTiming(timing, {1'000, 30, 1'200, false}, 6'000);
+    EXPECT(path.capacityBps() == 69'600'000ULL);
+}
+
+void testLateReportsOfAKeyframe() {
+    TEST("reports that have not seen the keyframe ask for no second one, however long the path");
+    PathShape veryFar;
+    veryFar.delayUs = 200'000;
+    Simulation sim(limitsAt(60, 30 * MBPS), veryFar);
+    sim.run(2 * SECOND_US);
+    EXPECT_EQ(sim.keyframesUs.size(), size_t{1});
+    sim.viewer.loseDecoder();
+    sim.run(2 * SECOND_US);
+    EXPECT_EQ(sim.keyframesUs.size(), size_t{2});
+}
+
+void testHostileReports() {
+    TEST("reports no viewer would write change no memory they do not own");
+    satellite::test::SplitMix64 random{0xBADBEEF};
+    Simulation sim(limitsAt(60, 30 * MBPS), PathShape{});
+    sim.run(200'000);
+    uint64_t number = 1'000'000;
+    for (uint64_t i = 0; i < 20000; i++) {
+        ReportMessage report;
+        const auto pick = [&random](uint32_t near) {
+            return random() % 3 == 0 ? static_cast<uint32_t>(random())
+                                     : near + uint32_t(random() % 5);
+        };
+        report.gap = random() % 2 == 0;
+        report.needKeyframe = random() % 4 == 0;
+        report.timingCount = static_cast<uint8_t>(random() % 5);
+        report.neededCount = report.gap ? static_cast<uint8_t>(random() % 33) : uint8_t{0};
+        report.ackFrame = pick(10);
+        report.highestFrame = pick(10);
+        report.highestPacket = pick(400);
+        report.receivedPackets = pick(400);
+        report.echoSendTimeUs = pick(200'000);
+        report.maxLossRun = static_cast<uint16_t>(random());
+        report.gapFrame = pick(9);
+        for (FrameTiming& t : report.timing) {
+            t = {pick(8), pick(1'000), static_cast<uint16_t>(random()),
+                 static_cast<uint16_t>(random())};
+        }
+        for (uint8_t& n : report.needed) n = static_cast<uint8_t>(random());
+        const auto order = sim.controller.onReport(report, number++, sim.nowUs + i * 100);
+        if (order) {
+            for (uint32_t b = 0; b < order->flight.plan.blocks; b++) {
+                EXPECT(order->blocks[b].firstRow + order->blocks[b].count <=
+                       order->flight.plan.blockParityRows(b));
+            }
+        }
+        const uint64_t bps = sim.controller.bitsPerSecond();
+        EXPECT(bps >= 2 * MBPS && bps <= 150 * MBPS);
+        EXPECT(sim.controller.nextFrame(1200, sim.nowUs + i * 100).targetBytes <= MAX_FRAME_BYTES);
+    }
+
+    TEST("a report that arrives after a newer one says nothing");
+    SendController fresh(limitsAt(60, 30 * MBPS));
+    ReportMessage newer;
+    newer.receivedPackets = 1;
+    newer.echoSendTimeUs = 0;
+    fresh.onReport(newer, 5, 1'000);
+    EXPECT(fresh.roundTripUs() == 1'000U);
+    fresh.onReport(newer, 4, 900'000);
+    EXPECT(fresh.roundTripUs() == 1'000U);
+}
+
+} // namespace
+
+int main() {
+    return satellite::test::runMain("test_send_controller", [] {
+        testEstimators();
+        testBitrateEvidence();
+        testLateReportsOfAKeyframe();
+        testParityNumbers();
+        testSteadyPath();
+        testCapacityHalves();
+        testRadioGap();
+        testSlowLeak();
+        testRandomLoss();
+        testBurstLoss();
+        testReordering();
+        testFreshParity();
+        testChainRepair();
+        testSkipAndTooLarge();
+        testLargeDatagramsVanish();
+        testWirelessReports();
+        testHostileReports();
+    });
+}
