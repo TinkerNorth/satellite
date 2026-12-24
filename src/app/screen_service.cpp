@@ -477,9 +477,8 @@ void ScreenService::onScreenPolicyChanged() {
         change([this] { return director_.stopEverywhere(EndReason::DisabledByHost); });
     } else if (!mediaSupport().screenAvailable) {
         change([this] { return director_.stopEverywhere(EndReason::EncoderFailed); });
-    } else {
-        wake_.notify(); // the lane opens
     }
+    wake_.notify(); // the lane opens or closes, whether or not a stream was live
 }
 
 void ScreenService::settingsChanged() { wake_.notify(); }

@@ -63,6 +63,8 @@
 #include <utility>
 #include <vector>
 
+#include "core/role_owned.h"
+#include "screen_host_fixture.h"
 #include "test_util.h"
 
 namespace {
@@ -1350,7 +1352,8 @@ void runTheServiceOnTheWindowsBackends(LifecycleWatch& watch) {
         svc.setAudioPolicy(audioPolicyFromConfig);
         svc.setMousePolicy(mouseControlAllowedFromConfig);
         satellite::screen::ScreenEpoch screenEpoch;
-        svc.setScreenHost({noHostMediaSupport, screenAllowedFromConfig, &screenEpoch, &client});
+        svc.setScreenHost(
+            {[] { return HostMediaSupport{}; }, screenAllowedFromConfig, &screenEpoch, &client});
 
         TEST("windows: the streaming sessions open on both backends");
         EXPECT(put(svc, w1, {pad(0, CONTROLLER_TYPE_XBOX)}, true).ok);
@@ -1710,6 +1713,36 @@ void checkTheDashboardLaw(const lockstats::Snapshot& snap) {
     EXPECT(frame != nullptr && frame->role(ThreadRole::HttpAdmin).acquisitions > 0);
 }
 
+// Two devices, the sound moving between them, loss on the way, an app, the switch,
+// the check and a session's end: every path the screen's threads have.
+void runTheScreen() {
+    using namespace satellite::screen;
+    using namespace satellite::screen::test;
+    const ScopedThreadRole role(ThreadRole::HttpClient);
+    ScreenHostFixture host;
+    host.screen.start();
+    host.apps.set({{"playnite", "playnite", "Playnite", true}});
+    ScreenDevice tv(host, "law-tv");
+    ScreenDevice phone(host, "law-phone");
+    TEST("screen law: the picture and the sound reach viewers through loss, and move");
+    EXPECT(tv.play() == ScreenAnswer::Ok && tv.sees(30) && tv.hears());
+    tv.relay->loseDownPercent = 5;
+    const uint32_t seen = tv.viewer->frames;
+    EXPECT(waitUntil([&] { return tv.viewer->frames >= seen + 30; }));
+    EXPECT(phone.ask(phone.request(PictureTarget::Other, SoundTarget::Self)) == ScreenAnswer::Ok);
+    EXPECT(phone.hears());
+    EXPECT(phone.ask(phone.request(PictureTarget::Self, SoundTarget::Picture, "playnite")) ==
+           ScreenAnswer::Ok);
+    EXPECT(phone.sees());
+    host.screen.overview();
+    host.sessions.closeSessionsForDevice("law-phone", CLOSE_REASON_KICKED);
+    EXPECT(phone.wasTold(EndReason::SessionClosed));
+    EXPECT(waitUntil([&] { return !host.keepAwake.awake; }));
+    EXPECT(host.screen.check().ok);
+    host.allow(false);
+    EXPECT(waitUntil([&] { return host.socket.port() == 0; }));
+}
+
 void expectTheRoleTakesNoLock(const lockstats::Snapshot& snap, ThreadRole role, const char* law,
                               const std::string& name) {
     TEST(name);
@@ -1742,6 +1775,26 @@ void checkTheMicLaw(const lockstats::Snapshot& snap, const RoleCalls& mic) {
     TEST("mic law: the mic worker submitted the decoded audio, and no other thread did");
     EXPECT(mic.by(ThreadRole::Mic) > 0);
     EXPECT_EQ(mic.total(), mic.by(ThreadRole::Mic));
+}
+
+void checkTheScreenLaw(const lockstats::Snapshot& snap) {
+    expectTheRoleTakesNoLock(snap, ThreadRole::ScreenSend, "screen law",
+                             "screen law: the thread that sends the picture takes no lock");
+    expectTheRoleTakesNoLock(snap, ThreadRole::ScreenReceive, "screen law",
+                             "screen law: the thread that hears the viewers takes no lock");
+    TEST("screen law: the state is changed by routes and by the worker, under one lock");
+    const lockstats::LockStats* state = snap.find("screen.state");
+    EXPECT(state != nullptr && state->role(ThreadRole::HttpClient).acquisitions > 0);
+    EXPECT(state != nullptr && state->role(ThreadRole::ScreenWorker).acquisitions > 0);
+    TEST("screen law: every call on a port was made, where the blocking law sees what it holds");
+    EXPECT(regionHits(snap, "screen.port") > 0);
+
+    TEST("screen law: no thread used what one of the lane's threads owns");
+    EXPECT_EQ(satellite::foreignRoleUses.load(), uint64_t{0});
+    TEST("screen law: a use from another role is counted");
+    satellite::RoleOwned<int, ThreadRole::ScreenSend> owned(std::in_place, 1);
+    owned.get() = 2;
+    EXPECT_EQ(satellite::foreignRoleUses.load(), uint64_t{1});
 }
 
 #ifdef _WIN32
@@ -1858,6 +1911,7 @@ int main() {
         timeBeginPeriod(1);
 #endif
         runTheServiceOnTheMockBackend(watch, sandbox, calls);
+        runTheScreen();
 #ifdef _WIN32
         runTheServiceOnTheWindowsBackends(watch);
         runTheTrayOnItsGuiThread();
@@ -1878,6 +1932,7 @@ int main() {
         checkTheLoggerLaw(snap);
         checkThePointerLaw(snap, calls.mouse);
         checkTheMicLaw(snap, calls.mic);
+        checkTheScreenLaw(snap);
 #ifdef _WIN32
         checkTheTrayLaw();
 #endif

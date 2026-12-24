@@ -3,6 +3,7 @@
 // with viewers on real sockets. What each way of ending says, that nothing which
 // breaks or hangs under a stream is silent, and that a PC with nothing to show runs
 // nothing.
+#include "app/screen_host.h"
 #include "screen_host_fixture.h"
 
 using namespace satellite::screen;
@@ -173,6 +174,10 @@ void testSwitch() {
     EXPECT_EQ(host.socket.port(), uint16_t{0});
     host.allow(true);
     EXPECT(waitUntil([&] { return host.socket.port() != 0; }));
+    host.allow(false); // with nobody viewing
+    EXPECT(waitUntil([&] { return host.socket.port() == 0; }));
+    host.allow(true);
+    EXPECT(waitUntil([&] { return host.socket.port() != 0; }));
     ScreenDevice phone(host, "a");
     EXPECT(phone.play() == ScreenAnswer::Ok && phone.sees());
     host.allow(false);
@@ -216,6 +221,20 @@ void testNothingToShow() {
     EXPECT(!check.ok);
     EXPECT_EQ(check.failedStep, std::string("support"));
     screen.stop();
+}
+
+void testSyntheticSource() {
+    TEST("the synthetic screen: a development build asked for it, and never a release");
+    EXPECT(usesSyntheticScreen("2.5.0-dev", "synthetic"));
+    EXPECT(!usesSyntheticScreen("2.5.0-dev", ""));
+    EXPECT(!usesSyntheticScreen("2.5.0-dev", "SYNTHETIC"));
+    EXPECT(!usesSyntheticScreen("2.5.0", "synthetic"));
+    EXPECT(!usesSyntheticScreen("2.5.0-rc.1", "synthetic"));
+    const auto faultOf = [](bool synthetic) {
+        return ScreenHostPorts::make(synthetic).refs().picture.support().fault;
+    };
+    EXPECT(faultOf(true) == MediaFault::None);
+    EXPECT(faultOf(false) == MediaFault::NotSupported);
 }
 
 void testApps() {
@@ -388,6 +407,7 @@ int main() {
         testEverySessionEnd();
         testSwitch();
         testNothingToShow();
+        testSyntheticSource();
         testApps();
         testShapeChange();
         testBrokenPictures();

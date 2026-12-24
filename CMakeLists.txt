@@ -195,6 +195,7 @@ set(SATELLITE_NET_SOURCES
 
 set(SATELLITE_APP_SOURCES
     src/app/audio_settings.cpp
+    src/app/screen_host.cpp
     src/app/screen_service.cpp
     src/app/screen_settings.cpp
 )
@@ -1479,6 +1480,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # The screen's owner over the same lane, with the real session service.
     satellite_add_pure_test(test_screen_service
         tests/test_screen_service.cpp
+        src/app/screen_host.cpp
         src/app/screen_service.cpp
         ${SATELLITE_SCREEN_LANE_SOURCES}
         ${SATELLITE_SCREEN_ADAPTER_SOURCES}
@@ -1564,6 +1566,12 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         src/net/pairing.cpp
         src/net/pairing_service.cpp
         src/net/session_crypto.cpp
+        src/app/screen_service.cpp
+        src/net/receive_wake.cpp
+        src/net/media_crypto.cpp
+        src/adapters/screen/gf_kernel.cpp
+        ${SATELLITE_SCREEN_LANE_SOURCES}
+        ${SATELLITE_SCREEN_ADAPTER_SOURCES}
         ${SATELLITE_CORE_SOURCES}
     )
     if(WIN32)

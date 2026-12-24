@@ -23,7 +23,9 @@
 #include "adapters/client_adapter.h"
 #include "adapters/log_adapter.h"
 #include "adapters/audio/opus_codec.h"
+#include "adapters/screen/gf_kernel.h"
 #include "app/audio_settings.h"
+#include "app/screen_host.h"
 #include "app/screen_settings.h"
 
 #include "core/session_service.h"
@@ -343,7 +345,7 @@ int main() {
 
     GamepadAdapter gamepadAdapter;
     ClientAdapter clientAdapter;
-    const satellite::screen::ScreenEpoch screenEpoch(screenEpochStart());
+    satellite::screen::ScreenEpoch screenEpoch(screenEpochStart());
     // See the Windows main for why the codec is injected rather than built
     // into the core. uinput has no audio endpoint to feed today, but the
     // service's audio paths are platform-neutral and stay wired the same way.
@@ -352,7 +354,13 @@ int main() {
                        processbarrier::registerPrivateExpedited());
     svc.setAudioPolicy(audioPolicyFromConfig);
     svc.setMousePolicy(mouseControlAllowedFromConfig);
-    svc.setScreenHost({noHostMediaSupport, screenAllowedFromConfig, &screenEpoch, &clientAdapter});
+    const satellite::screen::ScreenHostPorts screenPorts =
+        satellite::screen::ScreenHostPorts::forThisRun();
+    satellite::screen::ScreenService screen(
+        screenPorts.refs(), {screenAllowedFromConfig, screenPortFromConfig}, svc, screenEpoch,
+        logAdapter, satellite::screen::fastestGfKernel().multiplyAdd);
+    svc.setScreenHost({[&screen] { return screen.mediaSupport(); }, screenAllowedFromConfig,
+                       &screenEpoch, &clientAdapter, &screen});
     svc.setSessionWakeCallback(wakeMaintenance);
     svc.setActivePadsCallback([](int) { requestTrayRefresh(); });
     setListeningStateCallback(requestTrayRefresh);
@@ -390,8 +398,9 @@ int main() {
     // The routes and the servers they are registered on, here for the whole
     // run: the server threads are joined before any of these goes.
     PinRotation pins;
-    const RouteServices services{svc, pins, &updateService, &controllerDb};
+    const RouteServices services{svc, pins, &updateService, &controllerDb, &screen};
     HttpServers servers;
+    screen.start();
     openClientServer(servers);
     openNetlinkWakePipe();
     Workers workers = startWorkers(svc, clientAdapter, servers, services);
@@ -403,6 +412,7 @@ int main() {
     stopServers(servers);
     updateService.stop();
     joinWorkers(workers);
+    screen.stop();
     closeNetlinkWakePipe();
     controllerDb.stop();
 
