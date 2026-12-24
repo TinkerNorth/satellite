@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
-// PROBE_ACK, and what it does to a stream: whatever a client claims arrived, the
-// host never sends a datagram larger than the lane's largest.
+// PROBE_ACK, and what it does to a stream: a whole message is read the same whatever
+// follows it, and whatever a client claims arrived, the host never sends a datagram
+// larger than the lane's largest.
 #include "core/screen/media_wire.h"
 #include "core/screen/stream_life.h"
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <span>
@@ -21,9 +24,14 @@ void require(bool ok) {
 } // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
-    const auto ack = decodeProbeAck(std::span<const uint8_t>(data, size));
+    const std::span<const uint8_t> input(data, size);
+    const auto ack = decodeProbeAck(input);
     if (!ack) return 0;
-    require(size == PROBE_ACK_BYTES);
+    std::array<uint8_t, PROBE_ACK_BYTES> again{};
+    require(encodeProbeAck(*ack, again) == PROBE_ACK_BYTES && size >= PROBE_ACK_BYTES);
+    // The reserved byte is not kept.
+    constexpr size_t RESERVED_END = 2;
+    require(std::equal(again.begin() + RESERVED_END, again.end(), input.begin() + RESERVED_END));
     constexpr uint32_t FRAME_INTERVAL_US = 16'666;
     StreamLife life(true, FRAME_INTERVAL_US);
     require(life.onDatagram(0).size() == 1);
