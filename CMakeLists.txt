@@ -126,6 +126,20 @@ endif()
 # target (including pure-core tests) can include them.
 include_directories(SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/lib)
 
+# The pure half of the PC's screen and sound.
+set(SATELLITE_SCREEN_CORE_SOURCES
+    src/core/screen/media_wire.cpp
+    src/core/screen/frame_parity.cpp
+    src/core/screen/path_estimator.cpp
+    src/core/screen/rate_control.cpp
+    src/core/screen/send_controller.cpp
+    src/core/screen/stream_life.cpp
+    src/core/screen/stream_params.cpp
+    src/core/screen/screen_director.cpp
+    src/core/screen/app_table.cpp
+    src/core/screen/picture_link.cpp
+)
+
 # Core domain (portable, no OS deps).
 set(SATELLITE_CORE_SOURCES
     src/core/session_service.cpp
@@ -145,16 +159,7 @@ set(SATELLITE_CORE_SOURCES
     src/core/crash_reporting.cpp
     src/core/log_writer.cpp
     src/core/event_broadcaster.cpp
-    src/core/screen/media_wire.cpp
-    src/core/screen/frame_parity.cpp
-    src/core/screen/path_estimator.cpp
-    src/core/screen/rate_control.cpp
-    src/core/screen/send_controller.cpp
-    src/core/screen/stream_life.cpp
-    src/core/screen/stream_params.cpp
-    src/core/screen/screen_director.cpp
-    src/core/screen/app_table.cpp
-    src/core/screen/picture_link.cpp
+    ${SATELLITE_SCREEN_CORE_SOURCES}
 )
 
 # The media lane in motion. Its receive_wake.cpp is the 9876 lane's too.
@@ -1603,6 +1608,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             advapi32
             setupapi
             winmm
+            avrt
         )
         if(MINGW)
             target_link_options(test_lock_laws PRIVATE -static)
@@ -1649,6 +1655,12 @@ if(WIN32)
             src/adapters/audio/opus_codec.cpp
             src/app/audio_settings.cpp
             src/app/screen_settings.cpp
+            ${SATELLITE_SCREEN_LANE_SOURCES}
+            ${SATELLITE_SCREEN_ADAPTER_SOURCES}
+            ${SATELLITE_SCREEN_CORE_SOURCES}
+            src/adapters/screen/gf_kernel.cpp
+            src/net/media_crypto.cpp
+            src/net/receive_wake.cpp
             src/core/config_io.cpp
             src/core/config_store.cpp
             src/core/log_writer.cpp
@@ -1685,6 +1697,7 @@ if(WIN32)
         )
         target_link_libraries(${name} PRIVATE
             advapi32
+            avrt
             ws2_32
             user32
             setupapi

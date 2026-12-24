@@ -10,6 +10,7 @@
 #include "file_log.h"
 
 #include "fake_vigem_driver.h"
+#include "screen_load.h"
 
 #include "adapters/audio/opus_codec.h"
 #include "app/audio_settings.h"
@@ -404,9 +405,9 @@ void printUsage(std::FILE* out) {
                "  --secs <s>        seconds per run (default 3)\n"
                "  --reps <n>        interleaved repetitions, the median rep is reported "
                "(default 3)\n"
-               "  --rate-a <hz>     dish A rate in S2-S8 (default 8000)\n"
+               "  --rate-a <hz>     dish A rate in S2-S9 (default 8000)\n"
                "  --rate-b <hz>     dish B rate (default 75)\n"
-               "  --motion-hz <hz>  dish A motion rate in S5, S7 and S8 (default 500)\n"
+               "  --motion-hz <hz>  dish A motion rate in S5, S7, S8 and S9 (default 500)\n"
                "  --mic-hz <hz>     dish A mic audio rate in S6 (default 50)\n"
                "  --backend <name>  mock, or vigem for the real ViGEmAdapter over a fake driver "
                "layer (default mock)\n"
@@ -1304,34 +1305,39 @@ struct Scenario {
     bool withIdentitySave;
     bool withLogLoad;
     bool withDashboardLoad;
+    bool withScreen;
 };
 
-constexpr std::array<Scenario, 8> SCENARIOS{{
+constexpr std::array<Scenario, 9> SCENARIOS{{
     {"S1", "dish A alone at 1000 Hz, no cold threads", false, SCENARIO_ONE_RATE_HZ, false, false,
-     false, false, false, false, false, false},
+     false, false, false, false, false, false, false},
     {"S2", "dish A (--rate-a) plus dish B (--rate-b), no cold threads", true, 0, false, false,
-     false, false, false, false, false, false},
+     false, false, false, false, false, false, false},
     {"S3", "S2 plus the sse thread (1 Hz) and the maintenance thread (10 Hz, reap every 10th tick)",
-     true, 0, true, false, false, false, false, false, false, false},
+     true, 0, true, false, false, false, false, false, false, false, false},
     {"S4", "S3 plus a PUT for dish B at 1.0 s that plugs a second pad", true, 0, true, true, false,
-     false, false, false, false, false},
+     false, false, false, false, false, false},
     {"S5",
      "S4 plus dish A as a PlayStation pad with CAP_MOTION streaming MSG_MOTION (--motion-hz) and "
      "a MSG_HEARTBEAT_PING from each dish every 2 s (A first at 0.3 s, B at 1.3 s)",
-     true, 0, true, true, true, true, false, false, false, false},
+     true, 0, true, true, true, true, false, false, false, false, false},
     {"S6",
      "S4 plus dish A as a PlayStation pad with CAP_MIC streaming MSG_MIC_AUDIO (--mic-hz); "
      "after its upsert dish B's PUT runs refreshPairedDeviceIdentity with a new name, which "
      "schedules a config save",
-     true, 0, true, true, false, false, true, true, false, false},
+     true, 0, true, true, false, false, true, true, false, false, false},
     {"S7",
      "S5 plus four threads logging 2,000 lines a second each and a reader building the logs "
      "JSON every 100 ms",
-     true, 0, true, true, true, true, false, false, true, false},
+     true, 0, true, true, true, true, false, false, true, false, false},
     {"S8",
      "S5 plus eight dashboard readers, each building the connections and devices JSON every "
      "100 ms",
-     true, 0, true, true, true, true, false, false, false, true},
+     true, 0, true, true, true, true, false, false, false, true, false},
+    {"S9",
+     "S5 plus the PC's screen and sound on their way to one viewer (1080p, 120 pictures a "
+     "second, 40 Mbit/s)",
+     true, 0, true, true, true, true, false, false, false, false, true},
 }};
 
 struct RunPlan {
@@ -1669,6 +1675,7 @@ class ScenarioRun {
         backend_->arm();
         resetLockStats();
         startReceiver();
+        if (scenario_.withScreen) startScreen(result);
         const TimePoint start = Clock::now() + std::chrono::milliseconds(START_DELAY_MS);
         const TimePoint end = start + secondsToNanos(plan_.secs);
         startColdWorkers(start, end);
@@ -1710,6 +1717,14 @@ class ScenarioRun {
         while (!receiver_->ready.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+    }
+
+    // Before the clock starts: its first picture is not what the run times.
+    void startScreen(ScenarioResult& result) {
+        screen_ = std::make_unique<satellite::bench::ScreenLoad>();
+        std::string error;
+        if (!screen_->start(error)) result.problems.push_back("the screen: " + error);
+        framesAtStart_ = screen_->frames();
     }
 
     HeartbeatPlan heartbeatPlanFor(const DishRun& dish, TimePoint start) const {
@@ -1798,6 +1813,8 @@ class ScenarioRun {
         receiver_->producersDone.store(true, std::memory_order_release);
         receiverThread_.join();
         for (std::thread& worker : coldThreads_) worker.join();
+        if (screen_ != nullptr) framesSeen_ = screen_->frames() - framesAtStart_;
+        screen_.reset();
         if (put_ != nullptr && put_->savesIdentity) {
             put_->saved = g_configStore->flush(SAVE_DEADLINE) && configSaved();
         }
@@ -1814,6 +1831,9 @@ class ScenarioRun {
                          result.problems);
         checkLoadWorkers(loggers_, readers_, result.problems);
         checkBackendTraffic(result);
+        if (scenario_.withScreen && framesSeen_ == 0) {
+            result.problems.push_back("no picture reached the viewer during the run");
+        }
         for (const auto& logger : loggers_) result.logLines += logger->lines;
         for (const auto& reader : readers_) result.reads += reader->reads;
         result.locks = lockRowsFor(scenario_, plan_.backend);
@@ -1877,6 +1897,9 @@ class ScenarioRun {
     std::unique_ptr<PutWorker> put_;
     std::vector<std::unique_ptr<LogWorker>> loggers_;
     std::vector<std::unique_ptr<ReaderWorker>> readers_;
+    std::unique_ptr<satellite::bench::ScreenLoad> screen_;
+    uint32_t framesAtStart_ = 0;
+    uint32_t framesSeen_ = 0;
     std::thread receiverThread_;
     std::vector<std::thread> producerThreads_;
     std::vector<std::thread> coldThreads_;
