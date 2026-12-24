@@ -67,14 +67,17 @@ class SessionService {
     // lock, so they read atomics and nothing else. Left unset, no screen is
     // offered and every request for one is answered notSupported.
     struct ScreenHost {
-        HostMediaSupport (*support)() = nullptr;
+        std::function<HostMediaSupport()> support;
         bool (*allowed)() = nullptr;
         const satellite::screen::ScreenEpoch* epoch = nullptr;
         IScreenNoticePort* notices = nullptr;
+        IScreenSessionsPort* sessions = nullptr;
     };
     void setScreenHost(const ScreenHost& host);
     HostMediaSupport hostMediaSupport() const;
     bool isScreenAllowed() const;
+    // Whether this device has a session now that may see the screen.
+    bool holdsScreenGrant(const std::string& deviceId) const;
     // What the host can or may show changed (the allowScreen switch, an encoder
     // that came or went): every session that asked for the screen is decided
     // again, and its epoch moves so its client reads the grant.
@@ -462,6 +465,8 @@ class SessionService {
     ScreenHost screenHost_;
     // The switch as the sessions were last decided by it. Guarded by mtx_.
     bool lastScreenAllowed_ = false;
+    HostMediaSupport lastScreenSupport_;
+    void tellSessionsEnded(const std::vector<std::string>& deviceIds, uint8_t reason) const;
     void answerHeartbeat(uint32_t token, const uint32_t* clientScreenEpoch);
 
     struct AudioCounters {
@@ -678,6 +683,8 @@ class SessionService {
     void publishSessionLocked(Connection& conn, std::chrono::steady_clock::time_point now);
     void publishControllersLocked(Connection& conn);
     void decideScreenLocked(Connection& conn) const;
+    // True when the switch or what this PC can show changed since the last call.
+    bool redecideScreenGrants();
     void retireConnectionLocked(Connection& conn, std::vector<RetiredSerial>& retired);
     void settleRetiredLocked(std::vector<RetiredSerial>& retired);
     bool busIdleLocked() const;

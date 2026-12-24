@@ -227,10 +227,11 @@ void SessionService::setScreenHost(const ScreenHost& host) {
     std::lock_guard<TrackedMutex> lk(mtx_);
     screenHost_ = host;
     lastScreenAllowed_ = isScreenAllowed();
+    lastScreenSupport_ = hostMediaSupport();
 }
 
 HostMediaSupport SessionService::hostMediaSupport() const {
-    return screenHost_.support != nullptr ? screenHost_.support() : HostMediaSupport{};
+    return screenHost_.support ? screenHost_.support() : HostMediaSupport{};
 }
 
 bool SessionService::isScreenAllowed() const {
@@ -242,11 +243,33 @@ void SessionService::decideScreenLocked(Connection& conn) const {
                                        : ScreenGrant{};
 }
 
+bool SessionService::holdsScreenGrant(const std::string& deviceId) const {
+    std::lock_guard<TrackedMutex> lk(mtx_);
+    return std::any_of(connections_.begin(), connections_.end(), [&](const auto& entry) {
+        return entry.second.deviceId == deviceId && entry.second.screen.granted;
+    });
+}
+
+void SessionService::tellSessionsEnded(const std::vector<std::string>& deviceIds,
+                                       uint8_t reason) const {
+    if (screenHost_.sessions == nullptr || deviceIds.empty()) return;
+    screenHost_.sessions->onSessionsEnded(deviceIds, reason);
+}
+
 void SessionService::notifyScreenPolicyChanged() {
+    if (redecideScreenGrants() && screenHost_.sessions != nullptr) {
+        screenHost_.sessions->onScreenPolicyChanged();
+    }
+}
+
+bool SessionService::redecideScreenGrants() {
     std::lock_guard<TrackedMutex> lk(mtx_);
     const bool allowed = isScreenAllowed();
     const bool switched = allowed != lastScreenAllowed_;
     lastScreenAllowed_ = allowed;
+    const HostMediaSupport support = hostMediaSupport();
+    const bool changed = switched || !(support == lastScreenSupport_);
+    lastScreenSupport_ = support;
     for (auto& [token, conn] : connections_) {
         if (!conn.screenRequested) continue;
         const ScreenGrant before = conn.screen;
@@ -257,6 +280,7 @@ void SessionService::notifyScreenPolicyChanged() {
         conn.epoch++;
         publishControllersLocked(conn);
     }
+    return changed;
 }
 
 void SessionService::notifyScreenEpochMoved() {
@@ -1035,6 +1059,9 @@ SessionService::upsertSession(const std::string& deviceId, const std::string& de
         }
         closeBusIfIdle(idle);
     }
+    if (screenHost_.sessions != nullptr && !res.screen.granted) {
+        screenHost_.sessions->onScreenGrantLost(deviceId);
+    }
     notifySessionWake();
     notifyActivePads();
     return res;
@@ -1137,6 +1164,7 @@ SessionService::SessionView SessionService::getSessionView(const std::string& co
 int SessionService::closeSessionById(const std::string& connectionId, const std::string& deviceId,
                                      uint8_t reason, bool notify) {
     int removed = 0;
+    std::vector<std::string> ended;
     {
         std::lock_guard<TrackedMutex> topo(topoMtx_);
         std::vector<RetiredSerial> retired;
@@ -1145,6 +1173,7 @@ int SessionService::closeSessionById(const std::string& connectionId, const std:
             Connection* conn = findByConnectionId(connectionId);
             if (conn == nullptr) return -1;
             if (!deviceId.empty() && conn->deviceId != deviceId) return -1;
+            ended.push_back(conn->deviceId);
 
             if (notify) client_.sendSessionClose(*conn, reason);
             removed = conn->activeControllerCount;
@@ -1159,6 +1188,7 @@ int SessionService::closeSessionById(const std::string& connectionId, const std:
         }
         finishTeardown(retired);
     }
+    tellSessionsEnded(ended, reason);
     notifyActivePads();
     return removed;
 }
@@ -1190,17 +1220,22 @@ int SessionService::closeSessionsForDevice(const std::string& deviceId, uint8_t 
         }
         if (closed > 0) finishTeardown(retired);
     }
+    if (closed > 0 || reason == CLOSE_REASON_UNPAIRED) tellSessionsEnded({deviceId}, reason);
     if (closed > 0) notifyActivePads();
     return closed;
 }
 
 void SessionService::closeAllSessions(uint8_t reason) {
+    std::vector<std::string> ended;
     {
         std::lock_guard<TrackedMutex> topo(topoMtx_);
         std::vector<RetiredSerial> retired;
         {
             std::lock_guard<TrackedMutex> lk(mtx_);
-            for (auto& [tok, conn] : connections_) { client_.sendSessionClose(conn, reason); }
+            for (auto& [tok, conn] : connections_) {
+                client_.sendSessionClose(conn, reason);
+                ended.push_back(conn.deviceId);
+            }
             for (auto& [tok, conn] : connections_) { retireConnectionLocked(conn, retired); }
             connections_.clear();
             activeSessions_.store(0, std::memory_order_seq_cst);
@@ -1216,6 +1251,7 @@ void SessionService::closeAllSessions(uint8_t reason) {
         }
         closeBusIfIdle(idle);
     }
+    tellSessionsEnded(ended, reason);
     notifyActivePads();
 }
 
@@ -2322,6 +2358,7 @@ DeviceLinkState SessionService::linkStateForDevice(const std::string& deviceId) 
 
 int SessionService::reapTimedOut() {
     int reaped = 0;
+    std::vector<std::string> ended;
     {
         std::unique_lock<TrackedMutex> topo(topoMtx_, std::try_to_lock);
         if (!topo.owns_lock()) return 0;
@@ -2343,6 +2380,7 @@ int SessionService::reapTimedOut() {
                             "Reaper: timed out connection for " + connectionLabel(conn) +
                                 " after " + std::to_string(silentFor.count()) +
                                 " s without a packet");
+                ended.push_back(conn.deviceId);
                 retireConnectionLocked(conn, retired);
                 it = connections_.erase(it);
                 reaped++;
@@ -2369,6 +2407,8 @@ int SessionService::reapTimedOut() {
         lk.unlock();
         if (reaped > 0) finishTeardown(retired);
     }
+    // The device went silent; nobody closed it, so no close reason says it better.
+    tellSessionsEnded(ended, CLOSE_REASON_REPLACED);
     if (reaped > 0) notifyActivePads();
     return reaped;
 }

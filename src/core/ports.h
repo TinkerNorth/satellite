@@ -292,6 +292,22 @@ class IScreenNoticePort {
     virtual void sendScreenState(const SessionEndpoint& to, uint32_t screenEpoch) = 0;
 };
 
+// The other way round: what the sessions tell the owner of the screen's streams.
+// Every way a session ends comes through here, so no stream outlives the session
+// that was allowed it. Called outside every lock of the session service.
+class IScreenSessionsPort {
+  public:
+    virtual ~IScreenSessionsPort() = default;
+
+    // `reason` is a CLOSE_REASON_*. An unpaired device is told of even when it had
+    // no session.
+    virtual void onSessionsEnded(const std::vector<std::string>& deviceIds, uint8_t reason) = 0;
+    // The session lives on without the screen grant.
+    virtual void onScreenGrantLost(const std::string& deviceId) = 0;
+    // The switch, or what this PC can show, changed.
+    virtual void onScreenPolicyChanged() = 0;
+};
+
 class ILogPort {
   public:
     virtual ~ILogPort() = default;

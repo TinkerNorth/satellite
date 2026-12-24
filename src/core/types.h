@@ -1081,6 +1081,7 @@ struct HostMediaSupport {
     bool screenAvailable = false;
     bool soundSupported = false;
     bool soundAvailable = false;
+    bool operator==(const HostMediaSupport&) const = default;
 };
 
 struct ScreenGrant {

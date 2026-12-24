@@ -5594,6 +5594,94 @@ static void test_screenEpoch_moveReachesEveryHolder() {
     EXPECT_EQ(top.current(), 1u);
 }
 
+// What a session's end tells the screen, and whether the service held a lock then.
+struct ScreenSessionsProbe : IScreenSessionsPort {
+    SessionService* svc = nullptr;
+    std::vector<std::pair<std::string, uint8_t>> ended;
+    std::vector<std::string> ungranted;
+    int policyChanges = 0;
+
+    void onSessionsEnded(const std::vector<std::string>& deviceIds, uint8_t reason) override {
+        for (const std::string& id : deviceIds) ended.emplace_back(id, reason);
+        // Would never return under the state lock.
+        EXPECT(!svc->holdsScreenGrant(deviceIds.front()));
+    }
+    void onScreenGrantLost(const std::string& deviceId) override { ungranted.push_back(deviceId); }
+    void onScreenPolicyChanged() override {
+        policyChanges++;
+        svc->notifyScreenEpochMoved();
+    }
+    bool lastWas(const std::string& id, uint8_t reason) const {
+        return !ended.empty() && ended.back() == std::pair{id, reason};
+    }
+};
+
+static void test_screenSessions_everyEndIsTold() {
+    TEST("screen sessions: each way a session ends is told once, by device, outside the locks");
+    MockViGem vigem;
+    MockClient client;
+    MockLog log;
+    SessionService svc(vigem, client, log);
+    FakeScreen screen;
+    ScreenSessionsProbe probe;
+    probe.svc = &svc;
+    SessionService::ScreenHost host = screen.host();
+    host.sessions = &probe;
+    svc.setScreenHost(host);
+
+    const auto a = upsertScreen(svc, "a");
+    EXPECT(svc.holdsScreenGrant("a") && !svc.holdsScreenGrant("b"));
+    svc.closeSessionById(a.connectionId, "a", CLOSE_REASON_REPLACED, false);
+    EXPECT(probe.lastWas("a", CLOSE_REASON_REPLACED));
+    EXPECT_EQ(svc.closeSessionById(a.connectionId, "a", CLOSE_REASON_KICKED, true), -1);
+    EXPECT_EQ(probe.ended.size(), size_t{1});
+
+    upsertScreen(svc, "b");
+    svc.closeSessionsForDevice("b", CLOSE_REASON_UNPAIRED);
+    EXPECT(probe.lastWas("b", CLOSE_REASON_UNPAIRED));
+
+    const auto c = upsertScreen(svc, "c");
+    svc.backdateForTest(c.token, 1000, 1000);
+    EXPECT_EQ(svc.reapTimedOut(), 1);
+    EXPECT_EQ(probe.ended.size(), size_t{3});
+    EXPECT_EQ(probe.ended.back().first, std::string("c"));
+
+    upsertScreen(svc, "d");
+    upsertScreen(svc, "e");
+    svc.closeAllSessions(CLOSE_REASON_SHUTDOWN);
+    EXPECT_EQ(probe.ended.size(), size_t{5});
+    EXPECT_EQ(probe.ended.back().second, CLOSE_REASON_SHUTDOWN);
+    svc.closeAllSessions(CLOSE_REASON_SHUTDOWN);
+    svc.closeSessionsForDevice("d", CLOSE_REASON_KICKED);
+    EXPECT_EQ(probe.ended.size(), size_t{5});
+
+    TEST("an unpair with no session is told all the same: the device's record goes with it");
+    svc.closeSessionsForDevice("d", CLOSE_REASON_UNPAIRED);
+    EXPECT(probe.lastWas("d", CLOSE_REASON_UNPAIRED));
+
+    TEST("screen sessions: a PUT that leaves the session without the grant is told");
+    upsertScreen(svc, "f");
+    EXPECT(probe.ungranted.empty());
+    upsertScreen(svc, "f", PROTOCOL_VERSION, false);
+    EXPECT(probe.ungranted == std::vector<std::string>{"f"});
+
+    TEST("screen sessions: the switch and the encoder are told once for each change");
+    const int before = probe.policyChanges;
+    svc.notifyScreenPolicyChanged();
+    EXPECT_EQ(probe.policyChanges, before);
+    FakeScreen::allowed = false;
+    svc.notifyScreenPolicyChanged();
+    svc.notifyScreenPolicyChanged();
+    EXPECT_EQ(probe.policyChanges, before + 1);
+    FakeScreen::allowed = true;
+    FakeScreen::support.screenAvailable = false;
+    svc.notifyScreenPolicyChanged();
+    EXPECT_EQ(probe.policyChanges, before + 2);
+    FakeScreen::support.screenAvailable = true;
+    svc.notifyScreenPolicyChanged();
+    EXPECT_EQ(probe.policyChanges, before + 3);
+}
+
 static void test_touchpad_refusedInjectionCountedAndLoggedOncePerRun() {
     TEST("touchpad: a host that refuses pointer injection is counted and logged once per run");
     MockViGem vigem;
@@ -7026,6 +7114,7 @@ int main() {
         test_screenPolicy_movesTheSessionEpochBothWays();
         test_screenEpoch_heartbeatAnswersOnlyAnotherEpoch();
         test_screenEpoch_moveReachesEveryHolder();
+        test_screenSessions_everyEndIsTold();
         test_pointer_v5_zeroControllerSession();
         test_pointer_refused_edgeTriggeredAndRateLimited();
         test_hapticAudio_countersTrackBothRenderings();
