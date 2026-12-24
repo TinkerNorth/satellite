@@ -44,6 +44,13 @@ regexes = [
     # HM_0123456789ABCDEF's tag), which the helper's tests and check-sdk
     # use: the name a devnode carries, not a secret.
     '''HM_0123456789ABCDEF''',
+    # The two media keys of the protocol 6 test vectors
+    # (tests/fixtures/screen-vectors/), which tools/screen-reference derives
+    # from the published synthetic pairing key 10 11 .. 2f and salt
+    # a0 a1 .. af so that every implementation can check its key derivation.
+    # Scoped to the exact literals: any other key in those files still flags.
+    '''c4c2b0af90be914f70d0fe44bd177601b8c9d7acd2d7103bb640ed22c6f06e7c''',
+    '''7de7cdc440f47cd12f04464deedbb7dd14a5d6a75a388127925909534af80cfa''',
 ]
 
 # Suppress entries by commit SHA when a finding has been reviewed and
