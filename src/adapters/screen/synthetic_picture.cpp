@@ -40,12 +40,21 @@ HostScreen SyntheticPicture::fullHd() {
 }
 
 PictureSupport SyntheticPicture::support() {
+    const std::lock_guard<std::mutex> lock(screenMutex_);
     PictureSupport out;
     out.fault = MediaFault::None;
     out.screen = screen_;
     out.encoderName = "synthetic";
     out.maxReferenceDistance = REFERENCES;
     return out;
+}
+
+void SyntheticPicture::setScreen(const HostScreen& screen) {
+    {
+        const std::lock_guard<std::mutex> lock(screenMutex_);
+        screen_ = screen;
+    }
+    if (changed_) changed_();
 }
 
 void SyntheticPicture::fill(std::span<uint8_t> out, uint32_t frame, bool keyframe) noexcept {

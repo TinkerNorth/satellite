@@ -21,6 +21,7 @@ class QuietPort final : public IPicturePort {
     PictureSupport support() override { return {}; }
     PictureStartResult start(const PictureStart&, IPictureSink&) override { return {}; }
     void stop() override {}
+    void setChangeCallback(std::function<void()> /*changed*/) override {}
     void orderChanged() noexcept override { changes++; }
     std::atomic<int> changes{0};
 };

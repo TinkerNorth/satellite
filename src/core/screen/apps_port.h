@@ -18,7 +18,9 @@ class IAppsPort {
     // What is installed now, in the order to show it. At most MAX_APPS are shown;
     // the desktop is one of them whether it is listed here or not.
     virtual std::vector<FoundApp> list() = 0;
-    // False when it could not be started at all, with a reason for the log.
+    // Returns once the start was asked for, not once the app is up.
+    // False when it could not be started at all, with a reason for the log, which
+    // names no app: what is on a PC is not for a log file.
     virtual bool start(const std::string& id, std::string& error) = 0;
     virtual void bringForward(const std::string& id) = 0;
     // Asks; never ends a process.

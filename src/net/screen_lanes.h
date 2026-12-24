@@ -48,7 +48,10 @@ class ScreenLanes {
 
     // Binds the port and starts both threads. False with a reason for the log.
     bool start(uint16_t port, std::string& error);
+    // Joins both and closes the socket. The table stays as it is.
     void stop();
+    // Drops every stream. Only with the threads stopped.
+    void clear();
     bool running() const noexcept { return sender_.joinable(); }
     uint16_t port() const noexcept { return socket_.port(); }
 
@@ -74,6 +77,7 @@ class ScreenLanes {
     void forget(uint32_t streamId);
     // Frees what no thread uses any more. Never waits.
     void reclaim();
+    size_t retiredCount() const noexcept { return retired_.size(); }
 
     void wakeSender() noexcept { senderWake_.notify(); }
     PictureLink::Wake senderWake() noexcept;

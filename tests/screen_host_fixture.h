@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+
+// A PC whose screen can be shown, without one: the real screen service, session
+// service, media lane and socket, over synthetic ports a test can break.
+#pragma once
+
+#include "adapters/screen/desktop_only.h"
+#include "adapters/screen/gf_kernel.h"
+#include "adapters/screen/synthetic_picture.h"
+#include "adapters/screen/synthetic_sound.h"
+#include "app/screen_service.h"
+#include "core/session_service.h"
+#include "net/udp_media_socket.h"
+#include "screen_lane_viewer.h"
+#include "test_util.h"
+
+#include <sodium.h>
+
+#include <algorithm>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace satellite::screen::test {
+
+struct QuietGamepad : IGamepadPort {
+    bool ensureBusOpen() override { return true; }
+    void closeBus() override {}
+    bool isBusOpen() const override { return true; }
+    bool pluginDevice(uint32_t, GamepadIdentity) override { return true; }
+    bool supportsIdentity(GamepadIdentity) const override { return true; }
+    bool unplugDevice(uint32_t) override { return true; }
+    bool submitReport(uint32_t, const GamepadReport&) override { return true; }
+    void setRumbleCallback(RumbleCallback) override {}
+};
+
+struct QuietClient : IClientPort {
+    void updateClientAddr(uint32_t, const std::string&, uint16_t) override {}
+    void removeClientAddr(uint32_t) override {}
+    void sendHeartbeatAck(const SessionEndpoint&, bool, uint8_t, uint16_t, uint16_t) override {}
+    void sendSessionClose(const Connection&, uint8_t) override {}
+    void sendRumble(const Connection&, uint8_t, const RumbleReport&) override {}
+    void sendLightbar(const Connection&, uint8_t, uint8_t, uint8_t, uint8_t) override {}
+    void sendTriggerEffects(const Connection&, uint8_t, const TriggerEffectsReport&) override {}
+    void sendPlayerLeds(const Connection&, uint8_t, uint8_t) override {}
+    void sendSpeakerAudio(const SessionEndpoint&, uint8_t, uint16_t, const uint8_t*,
+                          size_t) override {}
+    void sendHapticAudio(const SessionEndpoint&, uint8_t, uint16_t, const uint8_t*,
+                         size_t) override {}
+    void sendMicLed(const Connection&, uint8_t, uint8_t) override {}
+    void sendPointerRefused(const SessionEndpoint&, uint8_t) override {}
+};
+
+struct KeptLog : ILogPort {
+    void logMsg(LogLevel, const std::string&, const std::string& message) override {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        lines_ += message + '\n';
+    }
+    bool has(const std::string& part) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return lines_.find(part) != std::string::npos;
+    }
+
+  private:
+    std::mutex mutex_;
+    std::string lines_;
+};
+
+struct KeptNotices : IScreenNoticePort {
+    std::atomic<uint32_t> lastEpoch{0};
+    std::atomic<uint32_t> sent{0};
+    void sendScreenState(const SessionEndpoint& /*to*/, uint32_t epoch) override {
+        lastEpoch = epoch;
+        sent++;
+    }
+};
+
+// The synthetic picture, and what a driver can do wrong.
+class BreakablePicture final : public IPicturePort {
+  public:
+    enum class Break : uint8_t { No, Refuses, HangsInStart, GoesDeaf, FailsLater };
+
+    std::atomic<Break> how{Break::No};
+    std::atomic<bool> unavailable{false};
+    std::atomic<bool> letGo{false};
+    std::atomic<uint32_t> starts{0};
+    std::atomic<uint32_t> supportReads{0};
+    SyntheticPicture inner;
+
+    PictureSupport support() override {
+        supportReads++;
+        PictureSupport out = inner.support();
+        if (unavailable) {
+            out.fault = MediaFault::BackendUnavailable;
+            out.detail = "no encoder";
+        }
+        return out;
+    }
+    PictureStartResult start(const PictureStart& what, IPictureSink& sink) override {
+        starts++;
+        switch (how.load()) {
+        case Break::No:
+            break;
+        case Break::Refuses: {
+            PictureStartResult out;
+            out.stage = PictureStage::Encode;
+            out.code = -12903;
+            out.detail = "refused";
+            return out;
+        }
+        case Break::HangsInStart:
+            while (!letGo) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            break;
+        case Break::GoesDeaf: {
+            PictureStartResult out;
+            out.started = true;
+            return out;
+        }
+        case Break::FailsLater: {
+            sink.onFailed(PictureStage::Capture, -3821);
+            PictureStartResult out;
+            out.started = true;
+            return out;
+        }
+        }
+        return inner.start(what, sink);
+    }
+    void stop() override { inner.stop(); }
+    void setChangeCallback(std::function<void()> changed) override {
+        changed_ = changed;
+        inner.setChangeCallback(std::move(changed));
+    }
+    void orderChanged() noexcept override { inner.orderChanged(); }
+    void setUnavailable(bool gone) {
+        unavailable = gone;
+        changed_();
+    }
+
+  private:
+    std::function<void()> changed_;
+};
+
+class ListedApps final : public IAppsPort {
+  public:
+    std::atomic<bool> refuses{false};
+
+    void set(std::vector<FoundApp> apps) {
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            apps_ = std::move(apps);
+        }
+        changed_();
+    }
+    std::string calls() {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return calls_;
+    }
+    std::vector<FoundApp> list() override {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return apps_;
+    }
+    bool start(const std::string& id, std::string& error) override {
+        note("start " + id);
+        error = "refused";
+        return !refuses;
+    }
+    void bringForward(const std::string& id) override { note("forward " + id); }
+    void askToClose(const std::string& id) override { note("close " + id); }
+    void setChangeCallback(std::function<void()> changed) override {
+        changed_ = std::move(changed);
+    }
+
+  private:
+    void note(const std::string& call) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        calls_ += call + ";";
+    }
+    std::mutex mutex_;
+    std::vector<FoundApp> apps_;
+    std::string calls_;
+    std::function<void()> changed_;
+};
+
+class HeldAwake final : public IKeepAwakePort {
+  public:
+    std::atomic<bool> awake{false};
+    void hold(bool on) override { awake = on; }
+};
+
+struct ScreenHostFixture {
+    QuietGamepad gamepad;
+    QuietClient client;
+    KeptLog log;
+    KeptNotices notices;
+    SessionService sessions;
+    BreakablePicture picture;
+    SyntheticSound sound;
+    ListedApps apps;
+    NoCast cast;
+    HeldAwake keepAwake;
+    UdpMediaSocket socket;
+    ScreenEpoch epoch{41};
+    std::atomic<bool> allowed{true};
+    std::atomic<uint16_t> port{0};
+    ScreenService screen;
+
+    explicit ScreenHostFixture(SessionService::KeyDeriver derive = {})
+        : sessions(gamepad, client, log, std::move(derive)),
+          screen({picture, sound, apps, cast, keepAwake, socket},
+                 {[this] { return allowed.load(); }, [this] { return port.load(); }}, sessions,
+                 epoch, log, fastestGfKernel().multiplyAdd) {
+        SessionService::ScreenHost host;
+        host.support = [this] { return screen.mediaSupport(); };
+        host.allowed = [this] { return allowed.load(); };
+        host.epoch = &epoch;
+        host.notices = &notices;
+        host.sessions = &screen;
+        sessions.setScreenHost(host);
+    }
+    ~ScreenHostFixture() {
+        picture.letGo = true;
+        screen.stop();
+    }
+    ScreenHostFixture(const ScreenHostFixture&) = delete;
+    ScreenHostFixture& operator=(const ScreenHostFixture&) = delete;
+
+    void allow(bool on) {
+        allowed = on;
+        sessions.notifyScreenPolicyChanged();
+    }
+};
+
+inline Bytes syntheticFrame(const VideoHeader& header) {
+    Bytes out(header.frameBytes);
+    SyntheticPicture::fill(out, header.frame, header.refFrame == 0);
+    return out;
+}
+
+inline ViewerDescriptor phone(uint16_t port) {
+    ViewerDescriptor viewer;
+    viewer.port = port;
+    viewer.videoCount = 1;
+    viewer.video[0] = {VideoCodec::H264, 1280, 720, 60};
+    viewer.displayWidth = 1280;
+    viewer.displayHeight = 720;
+    viewer.displayRefreshHz = 60;
+    viewer.maxAudioChannels = 2;
+    viewer.runsAes256Gcm = true;
+    viewer.link = ViewerLink::Ethernet;
+    return viewer;
+}
+
+// One device: its key, its session with the screen grant, its socket behind a relay.
+struct ScreenDevice {
+    ScreenHostFixture& host;
+    ScreenCaller caller;
+    std::string connectionId;
+    TestSocket socket;
+    std::unique_ptr<LossyRelay> relay;
+    std::unique_ptr<LaneViewer> viewer;
+    uint32_t stream = 0;
+
+    ScreenDevice(ScreenHostFixture& h, const std::string& id) : host(h) {
+        caller.deviceId = id;
+        caller.name = "Phone " + id;
+        randombytes_buf(caller.pairingKey.data(), caller.pairingKey.size());
+        caller.ipv4 = htonl(INADDR_LOOPBACK);
+        connect();
+    }
+    ~ScreenDevice() { viewer.reset(); }
+    ScreenDevice(const ScreenDevice&) = delete;
+    ScreenDevice& operator=(const ScreenDevice&) = delete;
+
+    void connect() {
+        const SessionUpsertResult session =
+            host.sessions.upsertSession(caller.deviceId, caller.name, "127.0.0.1",
+                                        caller.pairingKey, {}, false, PROTOCOL_VERSION, true);
+        connectionId = session.connectionId;
+    }
+    ScreenDocument read() { return host.screen.view(caller.deviceId); }
+
+    uint16_t relayPort() {
+        if (!relay) {
+            // The relay needs the lane's port, which is bound soon after the start.
+            EXPECT(waitUntil([this] { return host.socket.port() != 0; }));
+            relay = std::make_unique<LossyRelay>(host.socket.port());
+            relay->setViewerPort(socket.port());
+        }
+        return relay->hostSide();
+    }
+    ScreenRequest request(PictureTarget video = PictureTarget::Self,
+                          SoundTarget audio = SoundTarget::Picture,
+                          const std::string& app = "desktop") {
+        ScreenRequest out;
+        out.app = app;
+        out.video = video;
+        out.audio = audio;
+        out.keep = stream;
+        out.viewer = phone(relayPort());
+        return out;
+    }
+    // Asks, and opens the stream the answer offers when it is another one.
+    ScreenAnswer ask(const ScreenRequest& what) {
+        const ScreenAnswer answer = host.screen.put(caller, what);
+        follow();
+        return answer;
+    }
+    void follow() {
+        const ScreenDocument now = read();
+        const uint32_t offered = now.view.stream ? now.view.stream->id : 0;
+        if (offered == stream) return;
+        stream = offered;
+        if (offered == 0) return; // the last viewer stays, to hear why
+        StreamOffer offer;
+        offer.id = offered;
+        offer.cipher = now.view.stream->params.cipher;
+        offer.pairingKey = caller.pairingKey;
+        offer.salt = now.salt;
+        offer.reportEveryFrames = now.view.stream->params.reportEveryFrames;
+        viewer.reset();
+        viewer = std::make_unique<LaneViewer>(offer, socket, relay->viewerSide(), syntheticFrame);
+    }
+    ScreenAnswer play() { return ask(request()); }
+    bool sees(uint32_t frames = 5) {
+        return viewer && waitUntil([&] { return viewer->frames >= frames; });
+    }
+    bool hears(uint32_t packets = 20) {
+        return viewer && waitUntil([&] { return viewer->sounds >= packets; });
+    }
+    bool wasTold(EndReason reason) {
+        return viewer && waitUntil([&] { return viewer->ends > 0; }) &&
+               viewer->endReason == static_cast<uint32_t>(reason);
+    }
+    EndReason endedWith() {
+        const ScreenDocument now = read();
+        return now.view.ended && !now.view.stream ? now.view.ended->reason : EndReason::None;
+    }
+};
+
+} // namespace satellite::screen::test

@@ -14,6 +14,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -30,6 +31,7 @@ enum class MediaFault : uint8_t {
 struct PictureSupport {
     MediaFault fault = MediaFault::NotSupported;
     std::string detail; // for the log: the platform's own error
+    int64_t code = 0;   // and its number, for the operator's check
     // The display's size, the rate frames can come at (the lower of the display's
     // and the encoder's), and each codec with its largest picture. `hasAes` is
     // the owner's to fill in.
@@ -99,6 +101,7 @@ struct PictureStartResult {
     bool started = false;
     PictureStage stage = PictureStage::Capture; // where it failed
     std::string detail;                         // for the log
+    int64_t code = 0;                           // the platform's
 };
 
 class IPicturePort {
@@ -110,6 +113,11 @@ class IPicturePort {
     virtual PictureStartResult start(const PictureStart& what, IPictureSink& sink) = 0;
     // The sink is not called again once this returns. Harmless when not started.
     virtual void stop() = 0;
+
+    // Runs on any thread whenever `support` would answer differently: the display
+    // changed shape, an encoder came or went. Set once, before the first call; it
+    // only signals.
+    virtual void setChangeCallback(std::function<void()> changed) = 0;
 
     // An order can be taken, or the one that stood changed. Called on the send
     // thread, also just after a stop: it may signal and nothing else.

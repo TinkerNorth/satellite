@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+
+// The screen's ports for a platform that has none of its own yet.
+#pragma once
+
+#include "core/screen/apps_port.h"
+#include "core/screen/cast_port.h"
+#include "core/screen/keep_awake_port.h"
+#include "core/screen/picture_port.h"
+#include "core/screen/sound_port.h"
+
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace satellite::screen {
+
+class NoPicture final : public IPicturePort {
+  public:
+    PictureSupport support() override { return {}; }
+    PictureStartResult start(const PictureStart& /*what*/, IPictureSink& /*sink*/) override {
+        return {};
+    }
+    void stop() override {}
+    void setChangeCallback(std::function<void()> /*changed*/) override {}
+    void orderChanged() noexcept override {}
+};
+
+class NoSound final : public ISoundPort {
+  public:
+    SoundSupport support() override { return {}; }
+    bool start(ISoundSink& /*sink*/, std::string& error) override {
+        error = "not supported";
+        return false;
+    }
+    void stop() override {}
+};
+
+// The PC as it is, and nothing to start.
+class DesktopOnly final : public IAppsPort {
+  public:
+    std::vector<FoundApp> list() override { return {}; }
+    bool start(const std::string& /*id*/, std::string& /*error*/) override { return false; }
+    void bringForward(const std::string& /*id*/) override {}
+    void askToClose(const std::string& /*id*/) override {}
+    void setChangeCallback(std::function<void()> /*changed*/) override {}
+};
+
+class NoCast final : public ICastPort {
+  public:
+    bool supported() const override { return false; }
+    CastSearch search() override { return {}; }
+    CastSearch found() const override { return {}; }
+    void start(CastRef /*device*/, bool /*sound*/) override {}
+    void setSound(CastRef /*device*/, bool /*sound*/) override {}
+    void stop(CastRef /*device*/, EndReason /*reason*/) override {}
+    void setFailedCallback(FailedCallback /*failed*/) override {}
+};
+
+class NoKeepAwake final : public IKeepAwakePort {
+  public:
+    void hold(bool /*awake*/) override {}
+};
+
+} // namespace satellite::screen

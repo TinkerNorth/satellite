@@ -28,6 +28,8 @@ struct CastSearch {
 class ICastPort {
   public:
     virtual ~ICastPort() = default;
+    // False: this build finds nothing, and never searches.
+    virtual bool supported() const = 0;
     // Starts a search of a few seconds, or extends the one that runs.
     virtual CastSearch search() = 0;
     // What was found, with no new search.

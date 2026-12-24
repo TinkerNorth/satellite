@@ -14,7 +14,10 @@ ScreenLanes::ScreenLanes(IMediaSocket& socket, GfMultiplyAdd parityKernel,
                          PictureLink::Wake changed)
     : socket_(socket), parityKernel_(parityKernel), changed_(changed) {}
 
-ScreenLanes::~ScreenLanes() { stop(); }
+ScreenLanes::~ScreenLanes() {
+    stop();
+    clear();
+}
 
 PictureLink::Wake ScreenLanes::senderWake() noexcept {
     return {[](void* target) noexcept { static_cast<TimedWake*>(target)->notify(); }, &senderWake_};
@@ -52,6 +55,9 @@ void ScreenLanes::stop() {
     socket_.stopReceiving();
     receiver_.join();
     socket_.close();
+}
+
+void ScreenLanes::clear() {
     for (auto& slot : table_) slot.store(nullptr, std::memory_order_seq_cst);
     for (Owned& owned : owned_) owned = {};
     retired_.clear();

@@ -11,8 +11,10 @@
 
 #include <atomic>
 #include <cstdint>
-#include <memory>
+#include <functional>
+#include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace satellite::screen {
@@ -29,7 +31,13 @@ class SyntheticPicture final : public IPicturePort {
     PictureSupport support() override;
     PictureStartResult start(const PictureStart& what, IPictureSink& sink) override;
     void stop() override;
+    void setChangeCallback(std::function<void()> changed) override {
+        changed_ = std::move(changed);
+    }
     void orderChanged() noexcept override { wake_.notify(); }
+
+    // The display changed shape.
+    void setScreen(const HostScreen& screen);
 
     // Nothing on the screen moves: an ordinary order waits, and one that is made at
     // once is still made.
@@ -41,7 +49,9 @@ class SyntheticPicture final : public IPicturePort {
   private:
     void run(const PictureStart& what, IPictureSink& sink) noexcept;
 
+    std::mutex screenMutex_; // control calls only
     HostScreen screen_;
+    std::function<void()> changed_;
     satellite::TimedWake wake_;
     std::atomic<bool> stopping_{false};
     std::atomic<bool> still_{false};

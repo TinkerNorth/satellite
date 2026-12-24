@@ -235,7 +235,7 @@ HostMediaSupport SessionService::hostMediaSupport() const {
 }
 
 bool SessionService::isScreenAllowed() const {
-    return screenHost_.allowed != nullptr && screenHost_.allowed();
+    return screenHost_.allowed && screenHost_.allowed();
 }
 
 void SessionService::decideScreenLocked(Connection& conn) const {

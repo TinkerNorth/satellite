@@ -68,7 +68,7 @@ class SessionService {
     // offered and every request for one is answered notSupported.
     struct ScreenHost {
         std::function<HostMediaSupport()> support;
-        bool (*allowed)() = nullptr;
+        std::function<bool()> allowed;
         const satellite::screen::ScreenEpoch* epoch = nullptr;
         IScreenNoticePort* notices = nullptr;
         IScreenSessionsPort* sessions = nullptr;
