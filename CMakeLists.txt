@@ -153,6 +153,8 @@ set(SATELLITE_CORE_SOURCES
     src/core/screen/stream_life.cpp
     src/core/screen/stream_params.cpp
     src/core/screen/screen_director.cpp
+    src/core/screen/app_table.cpp
+    src/core/screen/picture_link.cpp
 )
 
 # Currently-shared infrastructure (to be ported to POSIX in Stage 3).
@@ -1201,10 +1203,13 @@ satellite_add_pure_test(test_send_controller tests/test_send_controller.cpp
     src/core/screen/send_controller.cpp)
 satellite_add_pure_test(test_stream_life tests/test_stream_life.cpp
     src/core/screen/stream_life.cpp)
+satellite_add_pure_test(test_picture_link tests/test_picture_link.cpp
+    src/core/screen/picture_link.cpp)
 satellite_add_pure_test(test_screen_director tests/test_screen_director.cpp
     src/core/screen/media_wire.cpp
     src/core/screen/stream_params.cpp
-    src/core/screen/screen_director.cpp)
+    src/core/screen/screen_director.cpp
+    src/core/screen/app_table.cpp)
 satellite_add_pure_test(test_ipv4_util tests/test_ipv4_util.cpp)
 satellite_add_pure_test(test_semver tests/test_semver.cpp)
 satellite_add_pure_test(test_mdns_rejoin tests/test_mdns_rejoin.cpp)

@@ -4,7 +4,7 @@
 // streams that carry them (docs/contract.md, "Screen, sound and apps"). Events in,
 // effects out; it starts no app and opens no socket.
 //
-// Devices and Cast devices are opaque numbers its owner hands out. No name and no
+// Apps, devices and Cast devices are opaque numbers its owner hands out. No name and no
 // id string enters this class, and a view says only `self`, `other`, `cast` or
 // `none`, so nothing it returns can tell one client about another.
 #pragma once
@@ -18,23 +18,23 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <string_view>
 
 namespace satellite::screen {
 
-// In the order to show them. The names are the wire's ids and kinds alike.
-enum class AppId : uint8_t { Desktop, SteamBigPicture, Playnite };
-inline constexpr size_t APP_COUNT = 3;
-const char* appIdName(AppId app) noexcept;
-std::optional<AppId> appFromIdName(std::string_view id) noexcept;
+// An app is a number its owner hands out, like a device: its id, kind and name
+// stay with the owner (core/screen/app_table.h). 0 is the PC as it is, which
+// nothing starts and nothing can exit.
+using AppRef = uint8_t;
+inline constexpr AppRef DESKTOP_APP = 0;
+inline constexpr size_t MAX_APPS = 16;
 
 struct AppPresence {
-    bool installed = false;
+    bool installed = false; // listed: found on this PC now
     bool running = false;
     bool operator==(const AppPresence&) const = default;
 };
-// Indexed by AppId. Whatever a detector says, the desktop is installed and running.
-using AppPresences = std::array<AppPresence, APP_COUNT>;
+// Indexed by AppRef. Whatever a detector says, the desktop is installed and running.
+using AppPresences = std::array<AppPresence, MAX_APPS>;
 
 using DeviceRef = uint32_t; // 0 is no device
 using CastRef = uint32_t;   // 0 is no Cast device
@@ -43,7 +43,7 @@ enum class PictureTarget : uint8_t { None, Self, Other, Cast };
 enum class SoundTarget : uint8_t { None, Self, Other, Picture };
 
 struct ScreenPut {
-    std::optional<AppId> app; // nothing: an id the host does not know
+    std::optional<AppRef> app; // nothing: an id the host does not list
     PictureTarget video = PictureTarget::None;
     CastRef cast = 0; // for PictureTarget::Cast; 0: a target the host does not list
     SoundTarget audio = SoundTarget::None;
@@ -74,7 +74,7 @@ enum class ScreenEffectKind : uint8_t {
 
 struct ScreenEffect {
     ScreenEffectKind kind = ScreenEffectKind::EndStream;
-    AppId app = AppId::Desktop;
+    AppRef app = DESKTOP_APP;
     uint32_t stream = 0;
     uint32_t replaces = 0;
     DeviceRef device = 0;
@@ -95,13 +95,13 @@ struct ScreenView {
     };
     struct Ended {
         EndReason reason = EndReason::None;
-        std::optional<AppId> app;
+        std::optional<AppRef> app;
         uint32_t epoch = 0;
     };
 
     uint32_t epoch = 0;
     AppPresences apps{};
-    std::optional<AppId> app;
+    std::optional<AppRef> app;
     bool appStarting = false;
     Where video = Where::None;
     Where audio = Where::None;
@@ -129,8 +129,11 @@ class ScreenDirector {
     // DELETE: asks the current app to close and stops the picture and the sound.
     ScreenEffects close() noexcept;
 
-    ScreenEffects setApps(const AppPresences& apps) noexcept;
-    ScreenEffects appStartFailed(AppId app) noexcept;
+    // An app that is no longer installed has exited, as far as the screen goes.
+    // `revision` differs when the list reads differently in a way the presences do
+    // not show: another order, another name.
+    ScreenEffects setApps(const AppPresences& apps, uint32_t revision = 0) noexcept;
+    ScreenEffects appStartFailed(AppRef app) noexcept;
     // The PC's picture or what encodes it changed; a stream it no longer fits is
     // replaced by one under `freshStreamId`.
     ScreenEffects setHostScreen(const HostScreen& host, uint32_t freshStreamId) noexcept;
@@ -144,6 +147,10 @@ class ScreenDirector {
 
     // Forgets how the device's last viewing ended: it was unpaired.
     void forgetDevice(DeviceRef device) noexcept;
+
+    // Whether the state or any record of an ending still says this app. Its number
+    // must not be given to another app until it does not.
+    bool names(AppRef app) const noexcept;
 
     ScreenView view(DeviceRef caller) const noexcept;
 
@@ -171,14 +178,15 @@ class ScreenDirector {
     struct Ended {
         DeviceRef device = 0; // 0: the slot is free
         EndReason reason = EndReason::None;
-        std::optional<AppId> app;
+        std::optional<AppRef> app;
         uint32_t epoch = 0; // 0 until the move that shows it
         bool operator==(const Ended&) const = default;
     };
     // All a view can show, so comparing two says whether the epoch moves.
     struct State {
         AppPresences apps{};
-        std::optional<AppId> app;
+        uint32_t appsRevision = 0;
+        std::optional<AppRef> app;
         bool starting = false;
         Place picture;
         Place sound;
@@ -205,7 +213,7 @@ class ScreenDirector {
 
     bool playsSound(const Move& move) const noexcept;
 
-    void makeCurrent(AppId app, uint64_t nowUs, ScreenEffects& out) noexcept;
+    void makeCurrent(AppRef app, uint64_t nowUs, ScreenEffects& out) noexcept;
     void relocate(const Move& move, ScreenEffects& out) noexcept;
     EndReason reasonFor(DeviceRef device, const Move& move) const noexcept;
     void moveCast(const Move& move, ScreenEffects& out) noexcept;

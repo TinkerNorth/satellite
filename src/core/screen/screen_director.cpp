@@ -9,31 +9,7 @@ namespace {
 
 constexpr uint64_t START_WAIT_US = 120'000'000;
 
-constexpr std::array<AppId, APP_COUNT> ALL_APPS{AppId::Desktop, AppId::SteamBigPicture,
-                                                AppId::Playnite};
-
-constexpr size_t indexOf(AppId app) noexcept { return static_cast<size_t>(app); }
-
 } // namespace
-
-const char* appIdName(AppId app) noexcept {
-    switch (app) {
-    case AppId::Desktop:
-        return "desktop";
-    case AppId::SteamBigPicture:
-        return "steamBigPicture";
-    case AppId::Playnite:
-        return "playnite";
-    }
-    return "";
-}
-
-std::optional<AppId> appFromIdName(std::string_view id) noexcept {
-    for (const AppId app : ALL_APPS) {
-        if (id == appIdName(app)) return app;
-    }
-    return std::nullopt;
-}
 
 // ---- where things are ---------------------------------------------------------
 
@@ -248,7 +224,7 @@ void ScreenDirector::stopAll(EndReason reason, ScreenEffects& out) noexcept {
 void ScreenDirector::settle(const State& before) noexcept {
     const bool viewed =
         state_.picture.kind != Place::Kind::None || state_.sound.kind != Place::Kind::None;
-    if (!viewed && state_.app == AppId::Desktop) state_.app.reset();
+    if (!viewed && state_.app == DESKTOP_APP) state_.app.reset();
     if (state_ == before) return;
     const uint32_t epoch = epoch_.move();
     for (Ended& ended : state_.ended) {
@@ -258,12 +234,12 @@ void ScreenDirector::settle(const State& before) noexcept {
 
 // ---- events -------------------------------------------------------------------------
 
-void ScreenDirector::makeCurrent(AppId app, uint64_t nowUs, ScreenEffects& out) noexcept {
+void ScreenDirector::makeCurrent(AppRef app, uint64_t nowUs, ScreenEffects& out) noexcept {
     const bool wasStarting = state_.app == app && state_.starting;
-    const bool running = state_.apps[indexOf(app)].running;
+    const bool running = state_.apps[app].running;
     state_.app = app;
     state_.starting = !running;
-    if (app == AppId::Desktop || (wasStarting && !running)) return;
+    if (app == DESKTOP_APP || (wasStarting && !running)) return;
     if (!running) startDeadlineUs_ = nowUs + START_WAIT_US;
     ScreenEffect effect;
     effect.kind = running ? ScreenEffectKind::BringAppForward : ScreenEffectKind::StartApp;
@@ -274,7 +250,7 @@ void ScreenDirector::makeCurrent(AppId app, uint64_t nowUs, ScreenEffects& out) 
 ScreenDirector::PutOutcome ScreenDirector::put(DeviceRef caller, const ScreenPut& write,
                                                uint32_t freshStreamId, uint64_t nowUs) noexcept {
     PutOutcome out;
-    if (!write.app || !state_.apps[indexOf(*write.app)].installed) {
+    if (!write.app || *write.app >= MAX_APPS || !state_.apps[*write.app].installed) {
         out.result = PutResult::UnknownApp;
         return out;
     }
@@ -308,7 +284,7 @@ ScreenEffects ScreenDirector::close() noexcept {
     ScreenEffects out;
     const State before = state_;
     stopAll(EndReason::Closed, out);
-    if (state_.app && *state_.app != AppId::Desktop) {
+    if (state_.app && *state_.app != DESKTOP_APP) {
         ScreenEffect effect;
         effect.kind = ScreenEffectKind::AskAppToClose;
         effect.app = *state_.app;
@@ -321,25 +297,34 @@ ScreenEffects ScreenDirector::close() noexcept {
     return out;
 }
 
-ScreenEffects ScreenDirector::setApps(const AppPresences& apps) noexcept {
+ScreenEffects ScreenDirector::setApps(const AppPresences& apps, uint32_t revision) noexcept {
     ScreenEffects out;
     const State before = state_;
     state_.apps = apps;
-    state_.apps[indexOf(AppId::Desktop)] = {true, true};
+    state_.appsRevision = revision;
+    state_.apps[DESKTOP_APP] = {true, true};
+    for (AppPresence& app : state_.apps) app.running = app.running && app.installed;
     if (state_.app) {
-        const bool running = state_.apps[indexOf(*state_.app)].running;
-        if (running) {
+        const AppPresence& current = state_.apps[*state_.app];
+        if (current.running) {
             state_.starting = false;
-        } else if (!state_.starting) {
+        } else if (!state_.starting || !current.installed) {
             stopAll(EndReason::AppExited, out);
             state_.app.reset();
+            state_.starting = false;
         }
     }
     settle(before);
     return out;
 }
 
-ScreenEffects ScreenDirector::appStartFailed(AppId app) noexcept {
+bool ScreenDirector::names(AppRef app) const noexcept {
+    return state_.app == app ||
+           std::any_of(state_.ended.begin(), state_.ended.end(),
+                       [app](const Ended& e) { return e.device != 0 && e.app == app; });
+}
+
+ScreenEffects ScreenDirector::appStartFailed(AppRef app) noexcept {
     ScreenEffects out;
     if (state_.app != app || !state_.starting) return out;
     const State before = state_;
@@ -419,7 +404,7 @@ ScreenEffects ScreenDirector::tick(uint64_t nowUs) noexcept {
     ScreenEffects out;
     if (!state_.starting || nowUs < startDeadlineUs_) return out;
     const State before = state_;
-    state_.app = AppId::Desktop;
+    state_.app = DESKTOP_APP;
     state_.starting = false;
     settle(before);
     return out;

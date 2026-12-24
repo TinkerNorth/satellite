@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+
+// Capture, scale, convert and encode, as one port: on every platform the frames
+// between those steps are GPU objects portable code never touches.
+//
+// The sender asks for frames one at a time. An order says what the next frame is
+// and stands until the pipeline takes it; the pipeline takes it when it has a
+// picture to encode, and there is no other until that one is answered. So a frame
+// is never encoded and then thrown away for being too many.
+#pragma once
+
+#include "core/screen/media_wire.h"
+#include "core/screen/stream_params.h"
+
+#include <chrono>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+
+namespace satellite::screen {
+
+enum class MediaFault : uint8_t {
+    None,
+    NotSupported,       // this build or this PC cannot do it
+    BackendUnavailable, // it could, and something is in the way now
+};
+
+// What a pipeline can do, or why it can do nothing.
+struct PictureSupport {
+    MediaFault fault = MediaFault::NotSupported;
+    std::string detail; // for the log: the platform's own error
+    // The display's size, the rate frames can come at (the lower of the display's
+    // and the encoder's), and each codec with its largest picture. `hasAes` is
+    // the owner's to fill in.
+    HostScreen screen;
+    std::string encoderName;
+    // Frames back an encoder can predict from; 1 is only the frame before.
+    uint32_t maxReferenceDistance = 1;
+};
+
+struct PictureStart {
+    VideoParams video;
+    uint64_t bitsPerSecond = 0;
+    uint32_t maxFrameBytes = 0;
+};
+
+enum class PictureOrderKind : uint8_t {
+    Next,     // predicts from the frame before; waits for the picture to change
+    Repair,   // predicts from `refFrame`; made at once
+    Keyframe, // made at once
+    Again,    // predicts from the frame before; made at once, changed or not
+};
+
+struct PictureOrder {
+    PictureOrderKind kind = PictureOrderKind::Next;
+    uint32_t frame = 0;
+    uint32_t refFrame = 0; // 0 for a keyframe
+    uint32_t targetBytes = 0;
+    uint32_t maxBytes = 0; // a larger frame is refused
+    uint64_t bitsPerSecond = 0;
+    bool operator==(const PictureOrder&) const = default;
+};
+
+// "At once" means from the last picture when the screen has not changed since.
+constexpr bool madeAtOnce(PictureOrderKind kind) noexcept { return kind != PictureOrderKind::Next; }
+
+struct EncodedPicture {
+    std::span<const uint8_t> annexB; // valid only for the call
+    uint32_t frame = 0;              // the order's
+    uint32_t refFrame = 0;           // 0 for a keyframe
+    std::chrono::steady_clock::time_point capturedAt;
+    uint32_t encodeUs = 0;
+};
+
+enum class PictureStage : uint8_t { Capture, Encode };
+
+// Called on the pipeline's own thread. Every call returns at once: it copies,
+// moves an atomic and wakes a thread; it takes no lock and never waits.
+class IPictureSink {
+  public:
+    virtual ~IPictureSink() = default;
+
+    // The order to encode now, once; nothing while there is none to take.
+    virtual std::optional<PictureOrder> takeOrder() noexcept = 0;
+    // Answers the order that was taken.
+    virtual void onPicture(const EncodedPicture& picture) noexcept = 0;
+    // The other answer: this encoder cannot predict from `refFrame`.
+    virtual void onCannot() noexcept = 0;
+    // The PC shows a screen that cannot be captured, or one that can again.
+    virtual void onBlocked(bool blocked) noexcept = 0;
+    // The pipeline has stopped by itself. `code` is the platform's, for the log.
+    virtual void onFailed(PictureStage stage, int64_t code) noexcept = 0;
+};
+
+struct PictureStartResult {
+    bool started = false;
+    PictureStage stage = PictureStage::Capture; // where it failed
+    std::string detail;                         // for the log
+};
+
+class IPicturePort {
+  public:
+    virtual ~IPicturePort() = default;
+
+    // The control calls: one thread at a time, and allowed to take their time.
+    virtual PictureSupport support() = 0;
+    virtual PictureStartResult start(const PictureStart& what, IPictureSink& sink) = 0;
+    // The sink is not called again once this returns. Harmless when not started.
+    virtual void stop() = 0;
+
+    // An order can be taken, or the one that stood changed. Called on the send
+    // thread, also just after a stop: it may signal and nothing else.
+    virtual void orderChanged() noexcept = 0;
+};
+
+} // namespace satellite::screen

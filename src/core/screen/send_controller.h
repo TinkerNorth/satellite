@@ -40,7 +40,7 @@ struct FrameOrder {
     // The budget of an average frame at the current rate. A keyframe's halves each
     // time the one before never arrived: a path may carry frames and not that burst.
     uint32_t targetBytes = 0;
-    uint32_t maxBytes = 0;    // a larger frame is not sent: see onFrameTooLarge
+    uint32_t maxBytes = 0; // a larger frame is not sent: see onFrameTooLarge
     uint32_t shardLimit = SHARD_LIMIT_START;
 };
 

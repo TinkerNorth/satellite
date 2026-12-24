@@ -2,11 +2,13 @@
 // The rules of GET, PUT and DELETE /api/screen, with no server and no screen.
 #include "screen_test_support.h"
 
+#include "core/screen/app_table.h"
 #include "core/screen/screen_director.h"
 #include "test_util.h"
 
 #include <algorithm>
-#include <string_view>
+#include <string>
+#include <vector>
 
 using namespace satellite::screen;
 using satellite::screen::test::need;
@@ -17,6 +19,9 @@ constexpr DeviceRef PHONE = 11;
 constexpr DeviceRef TV = 22;
 constexpr DeviceRef TABLET = 33;
 constexpr CastRef CAST = 7;
+constexpr AppRef STEAM = 1;
+constexpr AppRef PLAYNITE = 2;
+constexpr AppRef TERMINAL = 3; // one no list of the contract's names holds
 constexpr uint64_t SECOND = 1'000'000;
 
 HostScreen host1080() {
@@ -57,7 +62,7 @@ ViewerDescriptor blindViewer() {
     return viewer;
 }
 
-ScreenPut play(AppId app, PictureTarget video, SoundTarget audio,
+ScreenPut play(AppRef app, PictureTarget video, SoundTarget audio,
                const ViewerDescriptor& viewer = viewerAt(5000)) {
     ScreenPut write;
     write.app = app;
@@ -68,8 +73,10 @@ ScreenPut play(AppId app, PictureTarget video, SoundTarget audio,
 }
 
 AppPresences apps(bool steamRunning, bool playniteRunning = false) {
-    return {AppPresence{true, true}, AppPresence{true, steamRunning},
-            AppPresence{true, playniteRunning}};
+    AppPresences out{};
+    out[STEAM] = {true, steamRunning};
+    out[PLAYNITE] = {true, playniteRunning};
+    return out;
 }
 
 struct Pc {
@@ -116,13 +123,139 @@ struct Pc {
     }
 };
 
-void testNames() {
-    TEST("app ids are the contract's, and only those");
-    EXPECT(appFromIdName("desktop") == AppId::Desktop);
-    EXPECT(appFromIdName("steamBigPicture") == AppId::SteamBigPicture);
-    EXPECT(appFromIdName("playnite") == AppId::Playnite);
-    EXPECT(!appFromIdName("Desktop"));
-    EXPECT(!appFromIdName(""));
+void testAppTable() {
+    const auto nothingNamed = [](AppRef) { return false; };
+    const FoundApp steam{"steamBigPicture", "steamBigPicture", "Steam Big Picture", false};
+    const FoundApp editor{"dev:editor", "dev", "Editor", true};
+
+    TEST("table: the desktop is there with nothing found, whatever a detector says of it");
+    AppTable table;
+    EXPECT(table.find("desktop") == DESKTOP_APP);
+    EXPECT_EQ(table.shown().size(), size_t{1});
+    table.update({{"desktop", "desktop", "Desktop", false}}, nothingNamed);
+    EXPECT(table.presences()[DESKTOP_APP] == (AppPresence{true, true}));
+
+    TEST("table: an app of any kind has a number, and its strings stay in the table");
+    table.update({steam, editor}, nothingNamed);
+    const AppRef dev = need(table.find("dev:editor"));
+    EXPECT(dev != DESKTOP_APP && dev != need(table.find("steamBigPicture")));
+    EXPECT_EQ(table.entry(dev).kind, std::string("dev"));
+    EXPECT_EQ(table.entry(dev).name, std::string("Editor"));
+    EXPECT(table.presences()[dev] == (AppPresence{true, true}));
+    EXPECT(!table.find("Desktop") && !table.find("") && !table.find("playnite"));
+
+    TEST("table: the order is the port's, and the desktop comes first when it is not listed");
+    EXPECT_EQ(table.shown().size(), size_t{3});
+    EXPECT(table.shown()[0] == DESKTOP_APP && table.shown()[2] == dev);
+
+    TEST("table: a new order or a new name is a change a view shows; the same list is none");
+    const uint32_t revision = table.revision();
+    table.update({steam, editor}, nothingNamed);
+    EXPECT_EQ(table.revision(), revision);
+    table.update({editor, steam}, nothingNamed);
+    EXPECT(table.revision() != revision);
+    EXPECT(need(table.find("dev:editor")) == dev);
+
+    TEST("table: an app that left keeps its number and its strings while something names it");
+    const auto devNamed = [dev](AppRef app) { return app == dev; };
+    const FoundApp other{"dev:other", "dev", "Other", false};
+    table.update({steam, other}, devNamed);
+    EXPECT(!table.find("dev:editor"));
+    EXPECT_EQ(table.entry(dev).id, std::string("dev:editor"));
+    EXPECT(need(table.find("dev:other")) != dev);
+    EXPECT(table.presences()[dev] == AppPresence{});
+
+    TEST("table: one that comes back has the number it had");
+    table.update({steam, other, editor}, devNamed);
+    EXPECT(need(table.find("dev:editor")) == dev);
+
+    TEST("table: a number nothing names is free for another app");
+    table.update({steam, other}, nothingNamed);
+    table.update({steam, other, {"dev:third", "dev", "Third", false}}, nothingNamed);
+    EXPECT(need(table.find("dev:third")) == dev);
+
+    TEST("table: sixteen apps with the desktop; the seventeenth is left out and counted");
+    std::vector<FoundApp> many;
+    for (int i = 1; i <= 16; i++) {
+        many.push_back({"dev:" + std::to_string(i), "dev", "App", false});
+    }
+    AppTable full;
+    EXPECT_EQ(full.update(many, nothingNamed), size_t{1});
+    EXPECT_EQ(full.shown().size(), MAX_APPS);
+    EXPECT(full.find("dev:15").has_value());
+    EXPECT(!full.find("dev:16"));
+
+    TEST("table: an id twice or an empty one is one app or none");
+    AppTable odd;
+    odd.update({steam, steam, {"", "dev", "Nameless", true}}, nothingNamed);
+    EXPECT_EQ(odd.shown().size(), size_t{2});
+}
+
+void testOpenList() {
+    TEST("a fourth app of a kind nobody knows starts, runs and ends like any other");
+    Pc pc;
+    AppPresences four = apps(false);
+    four[TERMINAL] = {true, false};
+    pc.director.setApps(four);
+    EXPECT(pc.put(PHONE, play(TERMINAL, PictureTarget::Self, SoundTarget::Picture)) ==
+           PutResult::Ok);
+    EXPECT(pc.effect(ScreenEffectKind::StartApp)->app == TERMINAL);
+    four[TERMINAL].running = true;
+    pc.director.setApps(four);
+    EXPECT(!pc.director.view(PHONE).appStarting);
+    four[TERMINAL].running = false;
+    pc.director.setApps(four);
+    EXPECT(pc.endedAs(PHONE, EndReason::AppExited));
+    EXPECT(need(pc.director.view(PHONE).ended).app == TERMINAL);
+
+    TEST("the current app leaves the list: exited, whether it ran or was still starting");
+    for (const bool running : {true, false}) {
+        Pc gone;
+        AppPresences list = apps(false);
+        list[TERMINAL] = {true, running};
+        gone.director.setApps(list);
+        gone.put(TV, play(TERMINAL, PictureTarget::Self, SoundTarget::Picture));
+        const uint32_t stream = gone.streamOf(TV);
+        // A detector that forgets to say it stopped changes nothing.
+        list[TERMINAL] = {false, true};
+        gone.last = gone.director.setApps(list);
+        EXPECT(gone.ended(stream, EndReason::AppExited));
+        EXPECT(!gone.director.view(TV).app);
+        EXPECT(!gone.director.nextDueUs());
+        EXPECT(gone.director.view(TV).apps[TERMINAL] == AppPresence{});
+    }
+
+    TEST("an app is named while it is current or an ending says it, and not after");
+    Pc named;
+    named.director.setApps(four);
+    EXPECT(!named.director.names(TERMINAL));
+    named.put(TV, play(TERMINAL, PictureTarget::Self, SoundTarget::Picture));
+    EXPECT(named.director.names(TERMINAL));
+    named.director.setApps(apps(false));
+    EXPECT(!named.director.view(TV).app);
+    EXPECT(named.director.names(TERMINAL));
+    named.put(TV, play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture));
+    EXPECT(!named.director.names(TERMINAL));
+
+    TEST("a list that only reads differently moves the epoch and nothing else");
+    const uint32_t before = named.epoch.current();
+    EXPECT(named.director.setApps(apps(false), 1).empty());
+    EXPECT(named.epoch.current() != before);
+    const uint32_t settled = named.epoch.current();
+    EXPECT(named.director.setApps(apps(false), 1).empty());
+    EXPECT_EQ(named.epoch.current(), settled);
+
+    TEST("the last of sixteen can be played, and a number past them is no app");
+    Pc last;
+    AppPresences all{};
+    all.fill({true, true});
+    last.director.setApps(all);
+    const auto top = static_cast<AppRef>(MAX_APPS - 1);
+    EXPECT(last.put(TV, play(top, PictureTarget::Self, SoundTarget::Picture)) == PutResult::Ok);
+    EXPECT(last.effect(ScreenEffectKind::BringAppForward)->app == top);
+    const ScreenPut past =
+        play(static_cast<AppRef>(MAX_APPS), PictureTarget::Self, SoundTarget::Picture);
+    EXPECT(last.put(TV, past) == PutResult::UnknownApp);
 }
 
 void testParams() {
@@ -211,8 +344,7 @@ void testStart() {
 
     TEST("an app that is not running is started, and the picture comes at once");
     const uint32_t before = view.epoch;
-    EXPECT(pc.put(PHONE, play(AppId::SteamBigPicture, PictureTarget::Self, SoundTarget::Picture)) ==
-           PutResult::Ok);
+    EXPECT(pc.put(PHONE, play(STEAM, PictureTarget::Self, SoundTarget::Picture)) == PutResult::Ok);
     EXPECT(pc.effect(ScreenEffectKind::StartApp) != nullptr);
     const ScreenEffect* made = pc.effect(ScreenEffectKind::MakeStream);
     EXPECT(made != nullptr);
@@ -224,7 +356,7 @@ void testStart() {
     }
     view = pc.director.view(PHONE);
     EXPECT(view.epoch != before);
-    EXPECT(view.app == AppId::SteamBigPicture && view.appStarting);
+    EXPECT(view.app == STEAM && view.appStarting);
     EXPECT(pc.isAt(PHONE, Where::Self, Where::Self));
     EXPECT(pc.isAt(TV, Where::Other, Where::Other));
     EXPECT(!pc.director.view(TV).stream);
@@ -232,7 +364,7 @@ void testStart() {
     TEST("a retried write starts nothing twice and replaces the stream");
     const uint32_t first = pc.streamOf(PHONE);
     pc.nowUs += 30 * SECOND;
-    pc.put(PHONE, play(AppId::SteamBigPicture, PictureTarget::Self, SoundTarget::Picture));
+    pc.put(PHONE, play(STEAM, PictureTarget::Self, SoundTarget::Picture));
     EXPECT(pc.effect(ScreenEffectKind::StartApp) == nullptr);
     EXPECT(pc.ended(first, EndReason::Restarted));
     EXPECT_EQ(pc.effect(ScreenEffectKind::MakeStream)->replaces, first);
@@ -247,49 +379,49 @@ void testStart() {
     EXPECT(!pc.director.nextDueUs());
 
     TEST("an app that runs is brought forward");
-    pc.put(PHONE, play(AppId::SteamBigPicture, PictureTarget::Self, SoundTarget::Picture));
+    pc.put(PHONE, play(STEAM, PictureTarget::Self, SoundTarget::Picture));
     EXPECT(pc.effect(ScreenEffectKind::BringAppForward) != nullptr);
     EXPECT(pc.effect(ScreenEffectKind::StartApp) == nullptr);
 
     TEST("another app does not close the one before");
-    pc.put(PHONE, play(AppId::Playnite, PictureTarget::Self, SoundTarget::Picture));
+    pc.put(PHONE, play(PLAYNITE, PictureTarget::Self, SoundTarget::Picture));
     EXPECT(pc.effect(ScreenEffectKind::AskAppToClose) == nullptr);
-    EXPECT(pc.effect(ScreenEffectKind::StartApp)->app == AppId::Playnite);
+    EXPECT(pc.effect(ScreenEffectKind::StartApp)->app == PLAYNITE);
     EXPECT(pc.director.view(PHONE).apps[1].running);
 }
 
 void testStartFails() {
     TEST("not seen within 120 s: the desktop becomes current and the picture stays");
     Pc pc;
-    pc.put(PHONE, play(AppId::SteamBigPicture, PictureTarget::Self, SoundTarget::Picture));
+    pc.put(PHONE, play(STEAM, PictureTarget::Self, SoundTarget::Picture));
     const uint32_t stream = pc.streamOf(PHONE);
     EXPECT(pc.director.tick(pc.nowUs + 119 * SECOND).empty());
-    EXPECT(pc.director.view(PHONE).app == AppId::SteamBigPicture);
+    EXPECT(pc.director.view(PHONE).app == STEAM);
     EXPECT(pc.director.tick(pc.nowUs + 120 * SECOND).empty());
-    EXPECT(pc.director.view(PHONE).app == AppId::Desktop);
+    EXPECT(pc.director.view(PHONE).app == DESKTOP_APP);
     EXPECT(!pc.director.view(PHONE).appStarting);
     EXPECT_EQ(pc.streamOf(PHONE), stream);
 
     TEST("cannot start at all: everything stops with launchFailed");
     Pc bad;
-    bad.put(PHONE, play(AppId::Playnite, PictureTarget::Self, SoundTarget::Picture));
+    bad.put(PHONE, play(PLAYNITE, PictureTarget::Self, SoundTarget::Picture));
     const uint32_t id = bad.streamOf(PHONE);
-    EXPECT(bad.director.appStartFailed(AppId::SteamBigPicture).empty());
-    bad.last = bad.director.appStartFailed(AppId::Playnite);
+    EXPECT(bad.director.appStartFailed(STEAM).empty());
+    bad.last = bad.director.appStartFailed(PLAYNITE);
     EXPECT(bad.ended(id, EndReason::LaunchFailed));
     const ScreenView view = bad.director.view(PHONE);
     EXPECT(!view.app && !view.stream);
     const ScreenView::Ended ended = need(view.ended);
     EXPECT(ended.reason == EndReason::LaunchFailed);
-    EXPECT(ended.app == AppId::Playnite);
+    EXPECT(ended.app == PLAYNITE);
     EXPECT_EQ(ended.epoch, view.epoch);
 }
 
 void testExit() {
     TEST("the current app exits: every device stops, app is null, the epoch moves");
     Pc pc(true);
-    pc.put(TV, play(AppId::SteamBigPicture, PictureTarget::Self, SoundTarget::Picture));
-    pc.put(PHONE, play(AppId::SteamBigPicture, PictureTarget::Other, SoundTarget::Self));
+    pc.put(TV, play(STEAM, PictureTarget::Self, SoundTarget::Picture));
+    pc.put(PHONE, play(STEAM, PictureTarget::Other, SoundTarget::Self));
     const uint32_t tv = pc.streamOf(TV);
     const uint32_t phone = pc.streamOf(PHONE);
     EXPECT(tv != 0 && phone != 0);
@@ -305,7 +437,7 @@ void testExit() {
     TEST("another app exiting changes the list and nothing else");
     Pc two;
     two.director.setApps(apps(true, true));
-    two.put(TV, play(AppId::SteamBigPicture, PictureTarget::Self, SoundTarget::Picture));
+    two.put(TV, play(STEAM, PictureTarget::Self, SoundTarget::Picture));
     EXPECT(two.director.setApps(apps(true, false)).empty());
     EXPECT(two.streamOf(TV) != 0);
 }
@@ -313,21 +445,21 @@ void testExit() {
 void testTakeOver() {
     TEST("a second device takes the picture over and the first is told why");
     Pc pc;
-    pc.put(PHONE, play(AppId::Desktop, PictureTarget::Self, SoundTarget::Picture));
+    pc.put(PHONE, play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture));
     const uint32_t phone = pc.streamOf(PHONE);
-    pc.put(TV, play(AppId::Desktop, PictureTarget::Self, SoundTarget::Picture));
+    pc.put(TV, play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture));
     EXPECT(pc.ended(phone, EndReason::TakenOver));
     EXPECT(pc.endedAs(PHONE, EndReason::TakenOver));
     EXPECT(pc.isAt(PHONE, Where::Other, Where::Other));
 
     TEST("ended is cleared when the device views again");
-    pc.put(PHONE, play(AppId::Desktop, PictureTarget::Self, SoundTarget::Picture));
+    pc.put(PHONE, play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture));
     EXPECT(!pc.director.view(PHONE).ended);
     EXPECT(pc.endedAs(TV, EndReason::TakenOver));
 
     TEST("taking only the picture leaves the sound on the first, on its stream");
     const uint32_t before = pc.streamOf(PHONE);
-    pc.put(TV, play(AppId::Desktop, PictureTarget::Self, SoundTarget::Other));
+    pc.put(TV, play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Other));
     EXPECT_EQ(pc.streamOf(PHONE), before);
     EXPECT(pc.effect(ScreenEffectKind::SetPicture) != nullptr);
     EXPECT(!pc.paramsOf(PHONE).video);
@@ -338,42 +470,42 @@ void testTakeOver() {
 void testSound() {
     TEST("a phone takes the sound of the picture on a TV, and hands it back");
     Pc pc;
-    pc.put(TV, play(AppId::Desktop, PictureTarget::Self, SoundTarget::Picture));
+    pc.put(TV, play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture));
     const uint32_t tv = pc.streamOf(TV);
-    pc.put(PHONE, play(AppId::Desktop, PictureTarget::Other, SoundTarget::Self));
+    pc.put(PHONE, play(DESKTOP_APP, PictureTarget::Other, SoundTarget::Self));
     EXPECT_EQ(pc.streamOf(TV), tv);
     const ScreenEffect* off = pc.effect(ScreenEffectKind::SetSound);
     EXPECT(off != nullptr && off->stream == tv && !off->sound);
     const uint32_t phone = pc.streamOf(PHONE);
     EXPECT(!pc.paramsOf(PHONE).video);
     EXPECT(pc.isAt(PHONE, Where::Other, Where::Self));
-    pc.put(PHONE, play(AppId::Desktop, PictureTarget::Other, SoundTarget::Picture));
+    pc.put(PHONE, play(DESKTOP_APP, PictureTarget::Other, SoundTarget::Picture));
     EXPECT(pc.ended(phone, EndReason::Stopped));
     const ScreenEffect* on = pc.effect(ScreenEffectKind::SetSound);
     EXPECT(on != nullptr && on->stream == tv && on->sound);
     EXPECT(pc.isAt(TV, Where::Self, Where::Self));
 
     TEST("a third device takes the sound: the second stops, the first keeps the picture");
-    pc.put(PHONE, play(AppId::Desktop, PictureTarget::Other, SoundTarget::Self));
+    pc.put(PHONE, play(DESKTOP_APP, PictureTarget::Other, SoundTarget::Self));
     const uint32_t second = pc.streamOf(PHONE);
-    pc.put(TABLET, play(AppId::Desktop, PictureTarget::Other, SoundTarget::Self));
+    pc.put(TABLET, play(DESKTOP_APP, PictureTarget::Other, SoundTarget::Self));
     EXPECT(pc.ended(second, EndReason::TakenOver));
     EXPECT_EQ(pc.streamOf(TV), tv);
 
     TEST("other with no other device there settles as none");
     Pc alone;
-    EXPECT(alone.put(PHONE, play(AppId::Desktop, PictureTarget::Other, SoundTarget::Other)) ==
+    EXPECT(alone.put(PHONE, play(DESKTOP_APP, PictureTarget::Other, SoundTarget::Other)) ==
            PutResult::Ok);
     EXPECT(alone.isAt(PHONE, Where::None, Where::None));
-    alone.put(PHONE, play(AppId::Desktop, PictureTarget::Self, SoundTarget::Picture));
+    alone.put(PHONE, play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture));
     const uint32_t own = alone.streamOf(PHONE);
-    alone.put(PHONE, play(AppId::Desktop, PictureTarget::Other, SoundTarget::Other));
+    alone.put(PHONE, play(DESKTOP_APP, PictureTarget::Other, SoundTarget::Other));
     EXPECT(alone.ended(own, EndReason::Stopped));
     EXPECT(alone.isAt(PHONE, Where::None, Where::None));
 
     TEST("a viewer that plays no sound gets the picture, and the sound is nowhere");
     const ScreenPut silent =
-        play(AppId::Desktop, PictureTarget::Self, SoundTarget::Picture, silentViewer());
+        play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture, silentViewer());
     EXPECT(alone.put(PHONE, silent) == PutResult::Ok);
     EXPECT(alone.isAt(PHONE, Where::Self, Where::None));
 }
@@ -381,9 +513,9 @@ void testSound() {
 void testKeep() {
     TEST("keep: same stream, no viewer needed, and the sound starts or stops on it");
     Pc pc;
-    pc.put(PHONE, play(AppId::Desktop, PictureTarget::Self, SoundTarget::Picture));
+    pc.put(PHONE, play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture));
     const uint32_t id = pc.streamOf(PHONE);
-    ScreenPut mute = play(AppId::Desktop, PictureTarget::Self, SoundTarget::None);
+    ScreenPut mute = play(DESKTOP_APP, PictureTarget::Self, SoundTarget::None);
     mute.keep = id;
     mute.viewer.reset();
     EXPECT(pc.put(PHONE, mute) == PutResult::Ok);
@@ -398,21 +530,21 @@ void testKeep() {
     EXPECT_EQ(pc.streamOf(PHONE), id);
 
     TEST("keep: an id that is not the caller's live stream makes a new one");
-    ScreenPut stale = play(AppId::Desktop, PictureTarget::Self, SoundTarget::Picture);
+    ScreenPut stale = play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture);
     stale.keep = id + 500;
     pc.put(PHONE, stale);
     EXPECT(pc.streamOf(PHONE) != id);
     EXPECT(pc.ended(id, EndReason::Restarted));
     const uint32_t phones = pc.streamOf(PHONE);
-    ScreenPut thief = play(AppId::Desktop, PictureTarget::Self, SoundTarget::Picture);
+    ScreenPut thief = play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture);
     thief.keep = phones;
     pc.put(TV, thief);
     EXPECT(pc.streamOf(TV) != phones);
 
     TEST("keep: a sound stream that gains the picture keeps its id");
-    pc.put(PHONE, play(AppId::Desktop, PictureTarget::Other, SoundTarget::Self));
+    pc.put(PHONE, play(DESKTOP_APP, PictureTarget::Other, SoundTarget::Self));
     const uint32_t sound = pc.streamOf(PHONE);
-    ScreenPut both = play(AppId::Desktop, PictureTarget::Self, SoundTarget::Self);
+    ScreenPut both = play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Self);
     both.keep = sound;
     both.viewer.reset();
     EXPECT(pc.put(PHONE, both) == PutResult::Ok);
@@ -423,8 +555,10 @@ void testKeep() {
 void testRefusals() {
     TEST("a refused write changes nothing");
     Pc pc;
-    pc.director.setApps({AppPresence{}, AppPresence{false, false}, AppPresence{true, false}});
-    pc.put(TV, play(AppId::Desktop, PictureTarget::Self, SoundTarget::Picture));
+    AppPresences noSteam = apps(false);
+    noSteam[STEAM] = {};
+    pc.director.setApps(noSteam);
+    pc.put(TV, play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture));
     const uint32_t epoch = pc.epoch.current();
     const auto refused = [&](const ScreenPut& write, PutResult expected) {
         EXPECT(pc.put(PHONE, write) == expected);
@@ -432,46 +566,44 @@ void testRefusals() {
         EXPECT_EQ(pc.epoch.current(), epoch);
         EXPECT(pc.isAt(TV, Where::Self, Where::Self));
     };
-    ScreenPut write = play(AppId::Desktop, PictureTarget::Self, SoundTarget::Picture);
+    ScreenPut write = play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture);
     write.app.reset();
     refused(write, PutResult::UnknownApp);
-    refused(play(AppId::SteamBigPicture, PictureTarget::Self, SoundTarget::Picture),
-            PutResult::UnknownApp);
-    refused(play(AppId::Desktop, PictureTarget::Cast, SoundTarget::Picture),
-            PutResult::UnknownTarget);
-    write = play(AppId::Desktop, PictureTarget::Self, SoundTarget::Picture);
+    refused(play(STEAM, PictureTarget::Self, SoundTarget::Picture), PutResult::UnknownApp);
+    refused(play(DESKTOP_APP, PictureTarget::Cast, SoundTarget::Picture), PutResult::UnknownTarget);
+    write = play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture);
     write.viewer.reset();
     refused(write, PutResult::ViewerNeeded);
-    refused(play(AppId::Desktop, PictureTarget::Self, SoundTarget::Picture, blindViewer()),
+    refused(play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture, blindViewer()),
             PutResult::NothingPlayable);
-    refused(play(AppId::Desktop, PictureTarget::Other, SoundTarget::Self, silentViewer()),
+    refused(play(DESKTOP_APP, PictureTarget::Other, SoundTarget::Self, silentViewer()),
             PutResult::NothingPlayable);
 }
 
 void testStops() {
     TEST("stopping your own picture: stopped, and the desktop is no longer current");
     Pc pc(true);
-    pc.put(PHONE, play(AppId::Desktop, PictureTarget::Self, SoundTarget::Picture));
-    ScreenPut none = play(AppId::Desktop, PictureTarget::None, SoundTarget::Picture);
+    pc.put(PHONE, play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture));
+    ScreenPut none = play(DESKTOP_APP, PictureTarget::None, SoundTarget::Picture);
     none.viewer.reset();
     pc.put(PHONE, none);
     EXPECT(pc.endedAs(PHONE, EndReason::Stopped));
     EXPECT(!pc.director.view(PHONE).app);
 
     TEST("stopping another's: stopped, not taken over; a started app stays current");
-    pc.put(TV, play(AppId::SteamBigPicture, PictureTarget::Self, SoundTarget::Picture));
-    none.app = AppId::SteamBigPicture;
+    pc.put(TV, play(STEAM, PictureTarget::Self, SoundTarget::Picture));
+    none.app = STEAM;
     pc.put(PHONE, none);
     EXPECT(pc.endedAs(TV, EndReason::Stopped));
-    EXPECT(pc.director.view(PHONE).app == AppId::SteamBigPicture);
+    EXPECT(pc.director.view(PHONE).app == STEAM);
 
     TEST("DELETE: the app is asked and stays current until it exits; every device stops");
-    pc.put(TV, play(AppId::SteamBigPicture, PictureTarget::Self, SoundTarget::Picture));
+    pc.put(TV, play(STEAM, PictureTarget::Self, SoundTarget::Picture));
     const uint32_t id = pc.streamOf(TV);
     pc.last = pc.director.close();
-    EXPECT(pc.effect(ScreenEffectKind::AskAppToClose)->app == AppId::SteamBigPicture);
+    EXPECT(pc.effect(ScreenEffectKind::AskAppToClose)->app == STEAM);
     EXPECT(pc.ended(id, EndReason::Closed));
-    EXPECT(pc.director.view(TV).app == AppId::SteamBigPicture);
+    EXPECT(pc.director.view(TV).app == STEAM);
     EXPECT(!pc.director.view(TV).appStarting);
     pc.last = pc.director.setApps(apps(false));
     EXPECT(pc.last.empty());
@@ -479,7 +611,7 @@ void testStops() {
     EXPECT(pc.endedAs(TV, EndReason::Closed));
 
     TEST("DELETE with the desktop current only stops the picture");
-    pc.put(TV, play(AppId::Desktop, PictureTarget::Self, SoundTarget::Picture));
+    pc.put(TV, play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture));
     pc.last = pc.director.close();
     EXPECT(pc.effect(ScreenEffectKind::AskAppToClose) == nullptr);
     EXPECT(pc.endedAs(TV, EndReason::Closed));
@@ -494,19 +626,19 @@ void testStops() {
     for (const EndReason reason :
          {EndReason::DisabledByHost, EndReason::Stopped, EndReason::Shutdown}) {
         Pc each(true);
-        each.put(TV, play(AppId::SteamBigPicture, PictureTarget::Self, SoundTarget::Picture));
+        each.put(TV, play(STEAM, PictureTarget::Self, SoundTarget::Picture));
         const uint32_t stream = each.streamOf(TV);
         each.last = each.director.stopEverywhere(reason);
         EXPECT(each.ended(stream, reason));
         EXPECT(each.endedAs(TV, reason));
         EXPECT(each.effect(ScreenEffectKind::AskAppToClose) == nullptr);
-        EXPECT(each.director.view(TV).app == AppId::SteamBigPicture);
+        EXPECT(each.director.view(TV).app == STEAM);
     }
 
     TEST("a session that ends takes its own streams and no other's");
     Pc two(true);
-    two.put(TV, play(AppId::SteamBigPicture, PictureTarget::Self, SoundTarget::Picture));
-    two.put(PHONE, play(AppId::SteamBigPicture, PictureTarget::Other, SoundTarget::Self));
+    two.put(TV, play(STEAM, PictureTarget::Self, SoundTarget::Picture));
+    two.put(PHONE, play(STEAM, PictureTarget::Other, SoundTarget::Self));
     const uint32_t tv = two.streamOf(TV);
     const uint32_t phone = two.streamOf(PHONE);
     two.last = two.director.sessionEnded(PHONE, EndReason::SessionClosed);
@@ -529,10 +661,10 @@ void testStops() {
 void testCast() {
     TEST("the picture goes to a Cast device with its sound, and every client sees it named");
     Pc pc;
-    ScreenPut cast = play(AppId::Desktop, PictureTarget::Cast, SoundTarget::Picture);
+    ScreenPut cast = play(DESKTOP_APP, PictureTarget::Cast, SoundTarget::Picture);
     cast.cast = CAST;
     cast.viewer.reset();
-    pc.put(PHONE, play(AppId::Desktop, PictureTarget::Self, SoundTarget::Picture));
+    pc.put(PHONE, play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture));
     EXPECT(pc.put(PHONE, cast) == PutResult::Ok);
     EXPECT(pc.endedAs(PHONE, EndReason::Stopped));
     EXPECT(pc.effect(ScreenEffectKind::StartCast)->sound);
@@ -550,7 +682,7 @@ void testCast() {
     EXPECT(pc.effect(ScreenEffectKind::SetCastSound)->sound);
 
     TEST("a device takes the picture from it; one that fails stops everything on it");
-    pc.put(TV, play(AppId::Desktop, PictureTarget::Self, SoundTarget::Picture));
+    pc.put(TV, play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture));
     EXPECT(pc.effect(ScreenEffectKind::StopCast)->reason == EndReason::TakenOver);
     pc.put(PHONE, cast);
     EXPECT(pc.director.castFailed(CAST + 1, EndReason::CaptureFailed).empty());
@@ -562,7 +694,7 @@ void testCast() {
 void testHostChanges() {
     TEST("the PC's picture changes shape: a new stream follows the old, sound included");
     Pc pc;
-    pc.put(TV, play(AppId::Desktop, PictureTarget::Self, SoundTarget::Picture));
+    pc.put(TV, play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture));
     const uint32_t id = pc.streamOf(TV);
     EXPECT(pc.director.setHostScreen(host1080(), 77).empty());
     HostScreen ultrawide = host1080();
@@ -610,7 +742,7 @@ void testAnySequence() {
         case 2:
         case 3: {
             ScreenPut write =
-                play(static_cast<AppId>(random() % 3), static_cast<PictureTarget>(random() % 4),
+                play(static_cast<AppRef>(random() % 4), static_cast<PictureTarget>(random() % 4),
                      static_cast<SoundTarget>(random() % 4));
             write.cast = static_cast<CastRef>(random() % 3);
             if (random() % 2 == 0) write.keep = pc.streamOf(device);
@@ -620,9 +752,12 @@ void testAnySequence() {
             EXPECT(pc.last.size() < 10);
             break;
         }
-        case 4:
-            pc.director.setApps(apps(random() % 2 == 0, random() % 2 == 0));
+        case 4: {
+            AppPresences list = apps(random() % 2 == 0, random() % 2 == 0);
+            list[TERMINAL] = {random() % 3 != 0, random() % 2 == 0};
+            pc.director.setApps(list);
             break;
+        }
         case 5:
             pc.director.sessionEnded(device, EndReason::SessionClosed);
             break;
@@ -666,7 +801,8 @@ void testAnySequence() {
 
 int main() {
     return satellite::test::runMain("test_screen_director", [] {
-        testNames();
+        testAppTable();
+        testOpenList();
         testParams();
         testStart();
         testStartFails();
