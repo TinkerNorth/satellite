@@ -138,6 +138,7 @@ set(SATELLITE_SCREEN_CORE_SOURCES
     src/core/screen/screen_director.cpp
     src/core/screen/app_table.cpp
     src/core/screen/picture_link.cpp
+    src/core/screen/stream_headers.cpp
 )
 
 # Core domain (portable, no OS deps).
@@ -1246,6 +1247,8 @@ satellite_add_pure_test(test_stream_life tests/test_stream_life.cpp
     src/core/screen/stream_life.cpp)
 satellite_add_pure_test(test_picture_link tests/test_picture_link.cpp
     src/core/screen/picture_link.cpp)
+satellite_add_pure_test(test_stream_headers tests/test_stream_headers.cpp
+    src/core/screen/stream_headers.cpp)
 satellite_add_pure_test(test_screen_director tests/test_screen_director.cpp
     src/core/screen/media_wire.cpp
     src/core/screen/stream_params.cpp
@@ -2428,4 +2431,6 @@ if(SATELLITE_FUZZ)
     satellite_add_media_fuzz(fuzz_media_report report
         src/core/screen/media_wire.cpp src/core/screen/path_estimator.cpp
         src/core/screen/rate_control.cpp src/core/screen/send_controller.cpp)
+    # Not a peer's bytes but an encoder's, read by the picture adapters' tests.
+    satellite_add_media_fuzz(fuzz_media_headers headers src/core/screen/stream_headers.cpp)
 endif()

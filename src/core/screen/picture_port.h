@@ -68,9 +68,14 @@ struct PictureOrder {
 constexpr bool madeAtOnce(PictureOrderKind kind) noexcept { return kind != PictureOrderKind::Next; }
 
 struct EncodedPicture {
-    std::span<const uint8_t> annexB; // valid only for the call
-    uint32_t frame = 0;              // the order's
-    uint32_t refFrame = 0;           // 0 for a keyframe
+    // Annex B, valid only for the call. No B-frames and no reordering, and every
+    // keyframe says so in its own parameter sets, because a decoder that is not told
+    // holds pictures back. An adapter whose encoder leaves it out writes it in; its
+    // tests put a keyframe of each codec through whatReordering()
+    // (core/screen/stream_headers.h).
+    std::span<const uint8_t> annexB;
+    uint32_t frame = 0;    // the order's
+    uint32_t refFrame = 0; // 0 for a keyframe
     std::chrono::steady_clock::time_point capturedAt;
     uint32_t encodeUs = 0;
 };
