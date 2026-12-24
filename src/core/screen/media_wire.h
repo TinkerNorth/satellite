@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+
+// The media lane's bytes (docs/contract.md, "The media lane"). Pure: an encoder
+// writes into the caller's buffer and returns the bytes written, 0 when they do
+// not fit or the message breaks a rule; a decoder takes any bytes and either
+// fills its message or refuses them. Nothing here allocates.
+#pragma once
+
+#include "core/screen/shard_plan.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+
+namespace satellite::screen {
+
+inline constexpr size_t MEDIA_CLEAR_HEADER_BYTES = 12;
+inline constexpr size_t MEDIA_TAG_BYTES = 16;
+inline constexpr size_t MEDIA_OVERHEAD_BYTES = MEDIA_CLEAR_HEADER_BYTES + MEDIA_TAG_BYTES;
+inline constexpr size_t MEDIA_DATAGRAM_MAX_BYTES = 1472;
+inline constexpr size_t MEDIA_DATAGRAM_START_BYTES = 1200;
+inline constexpr size_t MEDIA_INNER_MAX_BYTES = MEDIA_DATAGRAM_MAX_BYTES - MEDIA_OVERHEAD_BYTES;
+
+inline constexpr size_t VIDEO_HEADER_BYTES = 32;
+inline constexpr size_t AUDIO_HEADER_BYTES = 16;
+inline constexpr size_t PROBE_MIN_BYTES = 4;
+inline constexpr size_t PONG_BYTES = 32;
+inline constexpr size_t IDLE_BYTES = 12;
+inline constexpr size_t END_BYTES = 4;
+inline constexpr size_t PING_BYTES = 16;
+inline constexpr size_t PROBE_ACK_BYTES = 6;
+inline constexpr size_t REPORT_FIXED_BYTES = 36;
+inline constexpr size_t REPORT_TIMING_BYTES = 12;
+inline constexpr size_t REPORT_GAP_BYTES = 4;
+inline constexpr size_t REPORT_MAX_TIMINGS = 4;
+inline constexpr size_t REPORT_MAX_NEEDED = MAX_BLOCKS;
+inline constexpr size_t REPORT_MAX_BYTES = REPORT_FIXED_BYTES +
+                                           REPORT_MAX_TIMINGS * REPORT_TIMING_BYTES +
+                                           REPORT_GAP_BYTES + REPORT_MAX_NEEDED;
+
+static_assert(MEDIA_OVERHEAD_BYTES + VIDEO_HEADER_BYTES + SHARD_LIMIT_START ==
+              MEDIA_DATAGRAM_START_BYTES);
+static_assert(MEDIA_OVERHEAD_BYTES + VIDEO_HEADER_BYTES + SHARD_LIMIT_PROBED ==
+              MEDIA_DATAGRAM_MAX_BYTES);
+
+enum class MediaKind : uint8_t {
+    Unknown = 0x00,
+    Video = 0x01,
+    Audio = 0x02,
+    Probe = 0x03,
+    Pong = 0x04,
+    Idle = 0x05,
+    End = 0x06,
+    Ping = 0x81,
+    Report = 0x82,
+    ProbeAck = 0x83,
+};
+
+inline constexpr uint8_t VIDEO_FLAG_KEYFRAME = 0x01;
+inline constexpr uint8_t VIDEO_FLAG_REPAIR = 0x02;
+inline constexpr uint8_t AUDIO_FLAG_REDUNDANT = 0x01;
+inline constexpr uint8_t REPORT_FLAG_GAP = 0x01;
+inline constexpr uint8_t REPORT_FLAG_NEED_KEYFRAME = 0x02;
+inline constexpr uint8_t IDLE_STATE_UNCHANGED = 0;
+inline constexpr uint8_t IDLE_STATE_BLOCKED = 1;
+
+// The two AEADs of the lane, as `stream.aead` names them.
+enum class MediaCipher : uint8_t { ChaCha20Poly1305, Aes256Gcm };
+const char* mediaCipherName(MediaCipher cipher) noexcept;
+
+// The order and the numbers are the wire's; `None` is not one of them.
+enum class EndReason : uint8_t {
+    None = 0,
+    AppExited = 1,
+    LaunchFailed = 2,
+    Closed = 3,
+    Stopped = 4,
+    TakenOver = 5,
+    DisabledByHost = 6,
+    CaptureFailed = 7,
+    EncoderFailed = 8,
+    ViewerLost = 9,
+    SessionClosed = 10,
+    Shutdown = 11,
+    Restarted = 12,
+};
+
+// The string the state's `ended.reason` carries; "" for None.
+const char* endReasonName(EndReason reason) noexcept;
+
+struct ClearHeader {
+    uint32_t streamId = 0;
+    uint64_t packetNumber = 0;
+};
+
+struct VideoHeader {
+    uint8_t flags = 0;
+    uint32_t frame = 0;
+    uint32_t refFrame = 0;
+    uint32_t frameBytes = 0;
+    uint16_t dataShards = 0;
+    uint16_t parityShards = 0;
+    uint16_t shard = 0;
+    uint32_t sendTimeUs = 0;
+    uint32_t captureAgeUs = 0;
+};
+
+struct VideoMessage {
+    VideoHeader header;
+    ShardPlan plan;
+    std::span<const uint8_t> shard;
+};
+
+struct AudioHeader {
+    uint32_t seq = 0;
+    uint32_t sendTimeUs = 0;
+    uint32_t captureAgeUs = 0;
+};
+
+struct AudioMessage {
+    AudioHeader header;
+    std::span<const uint8_t> primary;
+    std::span<const uint8_t> previous; // empty without REDUNDANT
+};
+
+struct ProbeMessage {
+    uint16_t probeId = 0;
+};
+
+struct PongMessage {
+    uint32_t seq = 0;
+    uint64_t clientTimeUs = 0;
+    uint64_t hostReceiveUs = 0;
+    uint64_t hostSendUs = 0;
+};
+
+struct IdleMessage {
+    uint8_t state = IDLE_STATE_UNCHANGED;
+    uint32_t newestFrame = 0;
+    uint32_t sendTimeUs = 0;
+};
+
+struct EndMessage {
+    uint8_t reason = 0;
+};
+
+struct PingMessage {
+    uint32_t seq = 0;
+    uint64_t clientTimeUs = 0;
+};
+
+struct ProbeAckMessage {
+    uint16_t probeId = 0;
+    uint16_t datagramBytes = 0;
+};
+
+struct FrameTiming {
+    uint32_t frame = 0;
+    uint32_t firstArrivalUs = 0;
+    uint16_t spanUs = 0;
+    uint16_t packets = 0;
+};
+
+struct ReportMessage {
+    bool gap = false;
+    bool needKeyframe = false;
+    uint8_t timingCount = 0;
+    uint8_t neededCount = 0;
+    uint32_t ackFrame = 0;
+    uint32_t ackMask = 0;
+    uint32_t highestFrame = 0;
+    uint32_t highestPacket = 0;
+    uint32_t receivedPackets = 0;
+    uint32_t echoSendTimeUs = 0;
+    uint16_t holdUs = 0;
+    uint16_t maxLossRun = 0;
+    uint16_t pipelineUs = 0;
+    std::array<FrameTiming, REPORT_MAX_TIMINGS> timing{};
+    uint32_t gapFrame = 0;
+    std::array<uint8_t, REPORT_MAX_NEEDED> needed{};
+};
+
+// False when `out` is shorter than the header.
+bool encodeClearHeader(const ClearHeader& header, std::span<uint8_t> out) noexcept;
+// Refuses what cannot be a datagram of the lane: one with no room for a kind
+// between the header and the tag, or one longer than the lane ever sends.
+std::optional<ClearHeader> decodeClearHeader(std::span<const uint8_t> datagram) noexcept;
+
+MediaKind mediaKindOf(std::span<const uint8_t> inner) noexcept;
+
+// The header alone, for a sender that writes the shard into the datagram itself.
+size_t encodeVideoHeader(const VideoHeader& header, std::span<uint8_t> out) noexcept;
+std::optional<VideoMessage> decodeVideo(std::span<const uint8_t> inner) noexcept;
+
+// REDUNDANT is set when `previous` holds a packet.
+size_t encodeAudio(const AudioHeader& header, std::span<const uint8_t> primary,
+                   std::span<const uint8_t> previous, std::span<uint8_t> out) noexcept;
+std::optional<AudioMessage> decodeAudio(std::span<const uint8_t> inner) noexcept;
+
+// `innerBytes` is the padded length; the datagram is that and the overhead.
+size_t encodeProbe(const ProbeMessage& probe, size_t innerBytes, std::span<uint8_t> out) noexcept;
+std::optional<ProbeMessage> decodeProbe(std::span<const uint8_t> inner) noexcept;
+
+size_t encodePong(const PongMessage& pong, std::span<uint8_t> out) noexcept;
+std::optional<PongMessage> decodePong(std::span<const uint8_t> inner) noexcept;
+
+size_t encodeIdle(const IdleMessage& idle, std::span<uint8_t> out) noexcept;
+std::optional<IdleMessage> decodeIdle(std::span<const uint8_t> inner) noexcept;
+
+size_t encodeEnd(const EndMessage& end, std::span<uint8_t> out) noexcept;
+std::optional<EndMessage> decodeEnd(std::span<const uint8_t> inner) noexcept;
+
+size_t encodePing(const PingMessage& ping, std::span<uint8_t> out) noexcept;
+std::optional<PingMessage> decodePing(std::span<const uint8_t> inner) noexcept;
+
+size_t encodeProbeAck(const ProbeAckMessage& ack, std::span<uint8_t> out) noexcept;
+std::optional<ProbeAckMessage> decodeProbeAck(std::span<const uint8_t> inner) noexcept;
+
+size_t encodeReport(const ReportMessage& report, std::span<uint8_t> out) noexcept;
+std::optional<ReportMessage> decodeReport(std::span<const uint8_t> inner) noexcept;
+
+} // namespace satellite::screen

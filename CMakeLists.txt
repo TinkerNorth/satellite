@@ -145,6 +145,8 @@ set(SATELLITE_CORE_SOURCES
     src/core/crash_reporting.cpp
     src/core/log_writer.cpp
     src/core/event_broadcaster.cpp
+    src/core/screen/media_wire.cpp
+    src/core/screen/frame_parity.cpp
 )
 
 # Currently-shared infrastructure (to be ported to POSIX in Stage 3).
@@ -165,6 +167,7 @@ set(SATELLITE_NET_SOURCES
     src/net/pairing_keys.cpp
     src/net/pairing_service.cpp
     src/net/session_crypto.cpp
+    src/net/media_crypto.cpp
     src/net/pin_rotation.cpp
     src/net/discovery.cpp
     src/net/mdns_protocol.cpp
@@ -184,6 +187,7 @@ set(SATELLITE_ADAPTER_SOURCES
     src/adapters/client_adapter.cpp
     src/adapters/crash_adapter.cpp
     src/adapters/audio/opus_codec.cpp
+    src/adapters/screen/gf_kernel.cpp
 )
 
 # Windows-only infrastructure.
@@ -1179,6 +1183,9 @@ endfunction()
 
 satellite_add_pure_test(test_pointer_frame tests/test_pointer_frame.cpp)
 satellite_add_pure_test(test_tray_status tests/test_tray_status.cpp)
+satellite_add_pure_test(test_media_wire tests/screen/test_media_wire.cpp
+    src/core/screen/media_wire.cpp)
+target_include_directories(test_media_wire PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 satellite_add_pure_test(test_ipv4_util tests/test_ipv4_util.cpp)
 satellite_add_pure_test(test_semver tests/test_semver.cpp)
 satellite_add_pure_test(test_mdns_rejoin tests/test_mdns_rejoin.cpp)
@@ -1325,6 +1332,25 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         src/net/session_crypto.cpp
     )
     satellite_link_sodium(test_session_crypto)
+
+    # The media lane's bytes against the shared vectors: keys and seals, whole
+    # flights, and every form of the parity kernel the lane's CPU runs.
+    satellite_add_pure_test(test_media_crypto
+        tests/screen/test_media_crypto.cpp
+        src/net/media_crypto.cpp
+        src/adapters/screen/gf_kernel.cpp
+        src/core/screen/media_wire.cpp
+        src/core/screen/frame_parity.cpp
+    )
+    target_include_directories(test_media_crypto PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    satellite_link_sodium(test_media_crypto)
+    satellite_add_pure_test(test_frame_parity
+        tests/screen/test_frame_parity.cpp
+        src/adapters/screen/gf_kernel.cpp
+        src/core/screen/frame_parity.cpp
+    )
+    target_include_directories(test_frame_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    satellite_link_sodium(test_frame_parity)
 
     # Portable PIN-rotation + shared-crypto-helper suite (net/pin_rotation.cpp,
     # the D11 hoist): runs on every lane so no platform can drift its own copy
