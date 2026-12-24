@@ -183,7 +183,7 @@ class ViewerModel {
 
     uint32_t repairShards = 0;
     uint32_t wrongFrames = 0; // rebuilt bytes that are not the frame that was sent
-    std::function<Bytes(uint32_t)> sentFrame;
+    std::function<Bytes(const VideoHeader&)> sentFrame;
 
   private:
     struct Frame {
@@ -260,7 +260,7 @@ class ViewerModel {
                 ++it;
                 continue;
             }
-            check(number, frame);
+            check(frame);
             if (keyframe) needKeyframe_ = false;
             decoded_.insert(number);
             decodedAt_[number] = nowUs;
@@ -271,7 +271,7 @@ class ViewerModel {
         }
     }
 
-    void check(uint32_t number, const Frame& frame) {
+    void check(const Frame& frame) {
         if (!sentFrame) return;
         Bytes out(size_t{frame.plan.dataShards} * frame.plan.shardBytes);
         for (uint32_t b = 0; b < frame.plan.blocks; b++) {
@@ -287,7 +287,7 @@ class ViewerModel {
             }
         }
         out.resize(frame.plan.frameBytes);
-        if (out != sentFrame(number)) wrongFrames++;
+        if (out != sentFrame(frame.header)) wrongFrames++;
     }
 
     ReportMessage report(uint64_t nowUs, const std::optional<uint32_t>& late) {

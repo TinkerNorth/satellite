@@ -93,6 +93,14 @@ struct StreamParams {
 std::optional<VideoParams> pickVideo(const ViewerDescriptor& viewer,
                                      const HostScreen& host) noexcept;
 MediaCipher pickCipher(const ViewerDescriptor& viewer, const HostScreen& host) noexcept;
+// Where a picture's rate starts and between what it moves. The start is what the
+// size and the rate need to look right on a desktop; reports take it from there.
+struct PictureRates {
+    uint64_t startBps = 0;
+    uint64_t floorBps = 0;
+    uint64_t capBps = 0;
+};
+PictureRates pickRates(const VideoParams& video) noexcept;
 uint8_t pickReportEveryFrames(ViewerLink link) noexcept;
 uint8_t pickAudioChannels(const ViewerDescriptor& viewer) noexcept;
 

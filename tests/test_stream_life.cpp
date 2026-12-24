@@ -139,7 +139,7 @@ void testPathProbing() {
     sound.take(sound.life.onDatagram(0));
     sound.hearEvery(SECOND, 5 * SECOND);
     EXPECT(sound.of(LifeEffectKind::SendProbe).empty());
-    sound.life.setPicture(true, sound.nowUs);
+    sound.life.setPicture(true, INTERVAL_US, sound.nowUs);
     sound.hearEvery(SECOND, 7 * SECOND);
     EXPECT_EQ(sound.of(LifeEffectKind::SendProbe).size(), size_t{4});
     EXPECT(!sound.of(LifeEffectKind::SendIdle).empty());

@@ -54,7 +54,8 @@ class StreamLife {
     // SendController::largeDatagramsVanish turned true.
     void onLargeDatagramsVanish(uint64_t nowUs) noexcept;
     void onFrameSent(uint64_t nowUs) noexcept;
-    void setPicture(bool picture, uint64_t nowUs) noexcept;
+    // `frameIntervalUs` is for a stream that gains a picture.
+    void setPicture(bool picture, uint32_t frameIntervalUs, uint64_t nowUs) noexcept;
     // The PC shows a screen that cannot be captured, or one that can again.
     void setPictureBlocked(bool blocked) noexcept { blocked_ = blocked; }
     // The first reason stands; a stream that is ending already ignores another.

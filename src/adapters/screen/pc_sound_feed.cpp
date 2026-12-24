@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include "adapters/screen/pc_sound_feed.h"
+
+#include <algorithm>
+
+namespace satellite::screen {
+
+void PcSoundFeed::onSound(PcSoundBlock block,
+                          std::chrono::steady_clock::time_point capturedAt) noexcept {
+    // Exact zeros are a PC that plays nothing. Anything else is sound, however
+    // quiet: a threshold would cut the end off every fade.
+    const bool silent = std::all_of(block.begin(), block.end(), [](float s) { return s == 0.0F; });
+    silentBlocks_ = silent ? std::min(silentBlocks_ + 1, TAIL_BLOCKS + 1) : 0;
+    if (silentBlocks_ > TAIL_BLOCKS) return;
+    SoundPacket* packet = ring_.claim();
+    if (packet == nullptr) return; // a third of a second behind: this block is lost
+    const size_t bytes = encoder_.encode(block, packet->bytes);
+    if (bytes == 0) return;
+    packet->size = static_cast<uint16_t>(bytes);
+    packet->capturedAt = capturedAt;
+    ring_.publish();
+    if (sender_.wake != nullptr) sender_.wake(sender_.target);
+}
+
+void PcSoundFeed::onSoundFailed(int64_t code) noexcept {
+    failedCode_.store(code, std::memory_order_relaxed);
+    failed_.store(true, std::memory_order_release);
+}
+
+std::optional<int64_t> PcSoundFeed::failure() const noexcept {
+    if (!failed_.load(std::memory_order_acquire)) return std::nullopt;
+    return failedCode_.load(std::memory_order_relaxed);
+}
+
+} // namespace satellite::screen

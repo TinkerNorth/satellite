@@ -705,7 +705,7 @@ function TestMarkdown {
         Expect ($md -like '*| run | mode | longest gap with a PUT ms | limit ms | runner noise floor ms |*') 'gate table headers'
         Expect ($md -like '*| bench_frame_path | mock | 0.200 (S4) | 250 | 0.200 (S2) |*') 'a gate row, with the runner noise floor beside it'
         Expect ($md -like '*| bench_frame_path (mic 1000 Hz) | vigem | 0.200 (S6) | 250 | - |*') 'a mic run has no floor'
-        Expect ($md -like '*## Lock law gate*PASS: the Receive, Pointer and Mic roles took no lock in any scenario (24 lock rows checked).*') 'lock gate verdict'
+        Expect ($md -like '*## Lock law gate*PASS: the Receive, Pointer, Mic, ScreenSend and ScreenReceive roles took no lock in any scenario (24 lock rows checked).*') 'lock gate verdict'
         Expect ($md -like '*No earlier release carries measurements*') 'no previous release'
         Expect ($md -like '*| scenario | mode | rate Hz | frames | p50 us | p99 us | p99.9 us | max us | over 1 ms | longest gap ms | drops |*') 'latency headers'
         Expect ($md -like '*| S5 | vigem | 8000 | 24000 | 15.4 | 15.9 | 17.7 | 60.5 | 0 | 0.200 | 0 |*') 'a latency row'
@@ -722,7 +722,7 @@ function TestMarkdown {
         Expect ($md -like '*- **While another player connects** (S4 to S8, both adapters): the first player''s input paused at most 0.200 ms (mock S4), 4.8% of a 240 Hz frame and 1.2% of a 60 Hz frame; the worst single rep across those scenarios was 0.250 ms. A receive thread that waited out the plug would pause 500 ms, 30.0 frames at 60 Hz.*') 'connect pause line'
         Expect ($md -like '*- **Runner noise floor:** with no plug in play the runner itself paused the harness up to 0.200 ms (mock S2); a gap under that line is the machine, not Satellite.*') 'noise floor line'
         Expect ($md -like '*## What we hold ourselves to*') 'lock heading'
-        Expect ($md -like '*- **Locks on the input path:** 0. The Receive, Pointer and Mic threads acquired that many locks across 24 lock rows (lock law gate PASS).*') 'locks line'
+        Expect ($md -like '*- **Locks on the input path:** 0. The Receive, Pointer, Mic, ScreenSend and ScreenReceive threads acquired that many locks across 24 lock rows (lock law gate PASS).*') 'locks line'
         Expect ($md -like '*- **Longest hold of a short lock:** 60.7 us, config.write by ConfigSaver in mock S6.*') 'longest short hold line'
         Expect ($md -like '*- **Longest hold of a transaction lock, held across the plug by design:** 515.3 ms, service.topology by HttpClient in mock S6, for a 500 ms plug.*') 'transaction hold line'
         Expect ($md -like '*- **Longest wait for a lock by any thread:** 4.5 us, ConfigSaver on config.write in mock S6.*') 'longest wait line'
@@ -784,7 +784,7 @@ function TestMarkdown {
         ExpectEq $code 1 'exit code'
         $md = [IO.File]::ReadAllText((Join-Path $dir 'out4\measurements-9.9.9.md'))
         Expect ($md -like '*PASS: dish A''s longest gap stays under half of the plug*') 'the stall gate still passes'
-        Expect ($md -like '*FAIL: the Receive, Pointer and Mic roles must take no lock in any scenario.*') 'verdict'
+        Expect ($md -like '*FAIL: the Receive, Pointer, Mic, ScreenSend and ScreenReceive roles must take no lock in any scenario.*') 'verdict'
         Expect ($md -like '*- bench_frame_path_lockstats vigem default S7: the Receive role acquired service.state 3 times*') 'bullet'
         $json = ReadJson (Join-Path $dir 'out4\measurements-9.9.9.json')
         ExpectEq $json.lockGate.passed $false 'lockGate.passed'

@@ -47,14 +47,14 @@ void testOneOrderAtATime() {
     TEST("an order is taken once, and the next one waits for the answer");
     QuietPort port;
     PictureLink link(MAX_BYTES, port, {});
-    EXPECT(!link.takeOrder());
+    EXPECT(!link.takeOrder(true));
     link.offer(orderFor(1, PictureOrderKind::Keyframe));
     EXPECT_EQ(port.changes.load(), 1);
-    const PictureOrder first = need(link.takeOrder());
+    const PictureOrder first = need(link.takeOrder(true));
     EXPECT_EQ(first.frame, 1U);
-    EXPECT(!link.takeOrder());
+    EXPECT(!link.takeOrder(true));
     link.offer(orderFor(1));
-    EXPECT(!link.takeOrder());
+    EXPECT(!link.takeOrder(true));
     EXPECT(link.answer() == PictureLink::Answer::None);
     const Bytes bytes = pattern(900, 1);
     link.onPicture(encoded(first, bytes));
@@ -63,7 +63,7 @@ void testOneOrderAtATime() {
     EXPECT(cell != nullptr && Bytes(cell->annexB().begin(), cell->annexB().end()) == bytes);
     link.ring().take();
     link.offer(orderFor(2));
-    EXPECT_EQ(need(link.takeOrder()).frame, 2U);
+    EXPECT_EQ(need(link.takeOrder(true)).frame, 2U);
 
     TEST("an order nobody took is replaced or withdrawn, and the same one says nothing twice");
     PictureLink other(MAX_BYTES, port, {});
@@ -74,13 +74,20 @@ void testOneOrderAtATime() {
     PictureOrder smaller = orderFor(1, PictureOrderKind::Keyframe);
     smaller.targetBytes = 77;
     other.offer(smaller);
-    EXPECT_EQ(need(other.takeOrder()).targetBytes, 77U);
+    EXPECT_EQ(need(other.takeOrder(true)).targetBytes, 77U);
     PictureLink third(MAX_BYTES, port, {});
     third.offer(orderFor(1));
     third.withdraw();
-    EXPECT(!third.takeOrder());
+    EXPECT(!third.takeOrder(true));
     third.offer(orderFor(1));
-    EXPECT(third.takeOrder().has_value());
+    EXPECT(third.takeOrder(true).has_value());
+
+    TEST("with nothing new on the screen only an order made at once is given");
+    PictureLink still(MAX_BYTES, port, {});
+    still.offer(orderFor(2));
+    EXPECT(!still.takeOrder(false));
+    still.offer(orderFor(2, PictureOrderKind::Again));
+    EXPECT(still.takeOrder(false).has_value());
 
     TEST("a picture nobody ordered goes nowhere");
     PictureLink unasked(MAX_BYTES, port, {});
@@ -96,11 +103,11 @@ void testOtherAnswers() {
     PictureOrder order = orderFor(1, PictureOrderKind::Keyframe);
     order.maxBytes = 100;
     link.offer(order);
-    link.onPicture(encoded(need(link.takeOrder()), Bytes(101)));
+    link.onPicture(encoded(need(link.takeOrder(true)), Bytes(101)));
     EXPECT(link.answer() == PictureLink::Answer::TooLarge);
     EXPECT(link.ring().next() == nullptr);
     link.offer(orderFor(1, PictureOrderKind::Repair));
-    EXPECT(link.takeOrder().has_value());
+    EXPECT(link.takeOrder(true).has_value());
     link.onCannot();
     EXPECT(link.answer() == PictureLink::Answer::Cannot);
 
@@ -133,6 +140,18 @@ void testKeptFrames() {
         if (frame > 4) EXPECT(ring.kept(frame - 4) == nullptr);
     }
 
+    TEST("a frame made again under a dropped one's number is the one that is kept");
+    PictureRing twice(MAX_BYTES);
+    for (const uint32_t bytes : {10U, 20U}) {
+        PictureRing::Cell* cell = twice.claim();
+        if (cell == nullptr) return;
+        cell->frame = 5;
+        cell->size = bytes;
+        twice.publish();
+        twice.take();
+    }
+    EXPECT(twice.kept(5) != nullptr && twice.kept(5)->size == 20);
+
     TEST("a full ring gives no cell and overwrites nothing");
     int more = 0;
     while (ring.claim() != nullptr) {
@@ -154,7 +173,7 @@ void testWhatIsOwed() {
     link.offer(orderFor(1, PictureOrderKind::Keyframe));
     auto owed = link.owed(later());
     EXPECT(owed && owed->waited > 1s && owed->stage == PictureStage::Capture);
-    const PictureOrder order = need(link.takeOrder());
+    const PictureOrder order = need(link.takeOrder(true));
     owed = link.owed(later());
     EXPECT(owed && owed->stage == PictureStage::Encode);
     link.onPicture(encoded(order, Bytes(10)));
@@ -188,7 +207,7 @@ void testTwoThreads() {
     std::atomic<bool> stop{false};
     std::thread pipeline([&] {
         while (!stop.load(std::memory_order_acquire)) {
-            const std::optional<PictureOrder> order = link.takeOrder();
+            const std::optional<PictureOrder> order = link.takeOrder(true);
             if (!order) {
                 std::this_thread::yield();
                 continue;

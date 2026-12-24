@@ -323,6 +323,14 @@ void testParams() {
     slow.displayRefreshHz = 50;
     EXPECT_EQ(need(pickVideo(slow, host)).fps, 50U);
 
+    TEST("bitrate: by size, rate and codec, inside a floor and a cap");
+    const PictureRates hd = pickRates({VideoCodec::H264, 1920, 1080, 60});
+    EXPECT(hd.startBps > 15'000'000 && hd.startBps < 25'000'000);
+    EXPECT(hd.floorBps < hd.startBps && hd.startBps < hd.capBps);
+    EXPECT(pickRates({VideoCodec::Hevc, 1920, 1080, 60}).startBps < hd.startBps);
+    EXPECT_EQ(pickRates({VideoCodec::H264, 64, 64, 1}).startBps, uint64_t{2'000'000});
+    EXPECT_EQ(pickRates({VideoCodec::H264, 7680, 4320, 240}).startBps, uint64_t{150'000'000});
+
     TEST("cipher, reports and channels");
     EXPECT(pickCipher(viewer, host) == MediaCipher::Aes256Gcm);
     host.hasAes = false;

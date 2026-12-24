@@ -157,6 +157,14 @@ set(SATELLITE_CORE_SOURCES
     src/core/screen/picture_link.cpp
 )
 
+# The media lane in motion. Its receive_wake.cpp is the 9876 lane's too.
+set(SATELLITE_SCREEN_LANE_SOURCES
+    src/net/screen_lanes.cpp
+    src/net/screen_receiver.cpp
+    src/net/screen_sender.cpp
+    src/net/udp_media_socket.cpp
+)
+
 # Currently-shared infrastructure (to be ported to POSIX in Stage 3).
 set(SATELLITE_NET_SOURCES
     src/net/receiver.cpp
@@ -181,11 +189,19 @@ set(SATELLITE_NET_SOURCES
     src/net/mdns_protocol.cpp
     src/net/mdns_responder.cpp
     src/net/local_iface.cpp
+    ${SATELLITE_SCREEN_LANE_SOURCES}
 )
 
 set(SATELLITE_APP_SOURCES
     src/app/audio_settings.cpp
     src/app/screen_settings.cpp
+)
+
+set(SATELLITE_SCREEN_ADAPTER_SOURCES
+    src/adapters/screen/pc_sound_encoder.cpp
+    src/adapters/screen/pc_sound_feed.cpp
+    src/adapters/screen/synthetic_picture.cpp
+    src/adapters/screen/synthetic_sound.cpp
 )
 
 # Portable adapters (thin shims over platform-specific free functions).
@@ -196,6 +212,7 @@ set(SATELLITE_ADAPTER_SOURCES
     src/adapters/crash_adapter.cpp
     src/adapters/audio/opus_codec.cpp
     src/adapters/screen/gf_kernel.cpp
+    ${SATELLITE_SCREEN_ADAPTER_SOURCES}
 )
 
 # Windows-only infrastructure.
@@ -268,6 +285,22 @@ set(SATELLITE_LINUX_SOURCES
 # <prefix>/include/opus, which is what makes the bare #include <opus.h> work.
 # Defined up here rather than beside satellite_link_sodium because the three
 # app targets below call it.
+# The seam of same-named headers, for a test that reaches one (timed_semaphore.h).
+function(satellite_use_platform_headers name)
+    if(WIN32)
+        target_include_directories(${name} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/windows)
+        target_compile_definitions(${name} PRIVATE _WIN32_WINNT=0x0A00)
+        target_link_libraries(${name} PRIVATE ws2_32 avrt)
+    elseif(APPLE)
+        target_include_directories(${name} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/macos)
+    else()
+        target_include_directories(${name} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/linux)
+    endif()
+endfunction()
+
 function(satellite_link_opus name)
     if(MSVC)
         find_package(Opus CONFIG REQUIRED)
@@ -1425,6 +1458,22 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(test_client_adapter PRIVATE ws2_32)
     endif()
 
+    # The lane over real sockets on loopback, with its real threads.
+    satellite_add_pure_test(test_screen_lanes
+        tests/test_screen_lanes.cpp
+        ${SATELLITE_SCREEN_LANE_SOURCES}
+        ${SATELLITE_SCREEN_ADAPTER_SOURCES}
+        src/net/receive_wake.cpp
+        src/net/media_crypto.cpp
+        src/adapters/audio/opus_codec.cpp
+        src/adapters/screen/gf_kernel.cpp
+        ${SATELLITE_CORE_SOURCES}
+    )
+    satellite_use_platform_headers(test_screen_lanes)
+    satellite_link_opus(test_screen_lanes)
+    satellite_link_sodium(test_screen_lanes)
+    target_link_libraries(test_screen_lanes PRIVATE Threads::Threads)
+
     add_executable(test_idle_wakeups
         tests/test_idle_wakeups.cpp
         src/net/receiver.cpp
@@ -1433,7 +1482,9 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         src/net/inner_dispatch.cpp
         src/net/session_crypto.cpp
         src/net/discovery.cpp
+        src/net/media_crypto.cpp
         src/adapters/client_adapter.cpp
+        ${SATELLITE_SCREEN_LANE_SOURCES}
         ${SATELLITE_CORE_SOURCES}
     )
     if(WIN32)

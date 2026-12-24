@@ -15,8 +15,8 @@ constexpr uint32_t LARGE_FLIGHTS_VANISHED = 3;
 
 } // namespace
 
-SendController::SendController(const SendLimits& limits) noexcept
-    : limits_(limits), bitrate_(limits.bitrate),
+SendController::SendController(const SendLimits& limits, uint32_t lastFrame) noexcept
+    : limits_(limits), bitrate_(limits.bitrate), lastFrame_(lastFrame),
       maxFrameBytes_(std::min(limits.maxFrameBytes, MAX_FRAME_BYTES)) {}
 
 SendController::Record* SendController::recordOf(uint32_t frame) noexcept {

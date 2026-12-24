@@ -39,7 +39,7 @@ class Simulation {
           intervalUs_(limits.bitrate.frameIntervalUs) {
         up.shape.loss = 0;
         up.shape.bitsPerSecond = 1'000 * MBPS;
-        viewer.sentFrame = [this](uint32_t frame) { return contentOf(frame); };
+        viewer.sentFrame = [this](const VideoHeader& frame) { return contentOf(frame.frame); };
     }
 
     void run(uint64_t durationUs) {

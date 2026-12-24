@@ -136,8 +136,9 @@ void StreamLife::onLargeDatagramsVanish(uint64_t nowUs) noexcept {
 
 void StreamLife::onFrameSent(uint64_t nowUs) noexcept { idleDueUs_ = nowUs + frameIntervalUs_; }
 
-void StreamLife::setPicture(bool picture, uint64_t nowUs) noexcept {
+void StreamLife::setPicture(bool picture, uint32_t frameIntervalUs, uint64_t nowUs) noexcept {
     if (picture && !picture_) {
+        frameIntervalUs_ = frameIntervalUs;
         idleDueUs_ = nowUs + frameIntervalUs_;
         if (state_ != LifeState::Opening) startPathProbes(nowUs);
     }

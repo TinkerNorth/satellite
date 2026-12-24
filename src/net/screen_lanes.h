@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+
+// The media lane in motion: one socket, a send thread, a receive thread and the
+// fixed table of streams both read without a lock. One control thread at a time
+// opens, changes and closes streams; docs/ARCHITECTURE.md, "Screen", says who owns
+// each object.
+#pragma once
+
+#include "core/screen/gf256.h"
+#include "net/screen_lane.h"
+#include "net/timed_wake.h"
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace satellite::screen {
+
+inline constexpr size_t MAX_LANES = 4;
+
+// A hot thread's passes over the table. Odd while it is inside one, so whoever
+// took a stream out of the table knows when nothing can still be using it.
+class PassCount {
+  public:
+    void enter() noexcept { count_.fetch_add(1, std::memory_order_seq_cst); }
+    void leave() noexcept { count_.fetch_add(1, std::memory_order_seq_cst); }
+    uint64_t now() const noexcept { return count_.load(std::memory_order_seq_cst); }
+    bool isPast(uint64_t seen) const noexcept { return (seen & 1U) == 0 || now() != seen; }
+
+  private:
+    std::atomic<uint64_t> count_{0};
+};
+
+using LaneTable = std::array<std::atomic<ScreenLane*>, MAX_LANES>;
+
+class ScreenLanes {
+  public:
+    // `changed` runs on the send thread when a stream closed: it signals.
+    ScreenLanes(IMediaSocket& socket, GfMultiplyAdd parityKernel, PictureLink::Wake changed);
+    ~ScreenLanes();
+    ScreenLanes(const ScreenLanes&) = delete;
+    ScreenLanes& operator=(const ScreenLanes&) = delete;
+
+    // Binds the port and starts both threads. False with a reason for the log.
+    bool start(uint16_t port, std::string& error);
+    void stop();
+    bool running() const noexcept { return sender_.joinable(); }
+    uint16_t port() const noexcept { return socket_.port(); }
+
+    // The stream, valid until it is closed and forgotten; null when the table is full.
+    ScreenLane* open(const LaneSetup& setup);
+    ScreenLane* find(uint32_t streamId) const noexcept;
+    // Starts END; the stream leaves the table when the last one was sent.
+    void end(uint32_t streamId, EndReason reason) noexcept;
+    void setSound(uint32_t streamId, bool on) noexcept;
+    // Gives the stream a new picture, or none; the pipeline that filled the link
+    // before was stopped. The old link stays until the send thread is done with it.
+    PictureLink* setPicture(uint32_t streamId, IPicturePort& port, const SendLimits& limits);
+    void clearPicture(uint32_t streamId);
+
+    struct Closed {
+        uint32_t streamId = 0;
+        EndReason reason = EndReason::None;
+    };
+    // The streams that closed and were not forgotten yet.
+    std::vector<Closed> closed() const;
+    // Takes a stream out of the table, closed or not. Whatever fills it, a picture
+    // pipeline or a sound feed, was stopped before.
+    void forget(uint32_t streamId);
+    // Frees what no thread uses any more. Never waits.
+    void reclaim();
+
+    void wakeSender() noexcept { senderWake_.notify(); }
+    PictureLink::Wake senderWake() noexcept;
+    // Moves at least every half second while a stream is live.
+    uint64_t senderTurns() const noexcept { return senderPass_.now(); }
+    size_t liveCount() const noexcept;
+    void forEach(const std::function<void(const ScreenLane&)>& look) const;
+    const LaneCounters& counters() const noexcept { return counters_; }
+
+  private:
+    // Out of the table; freed once both threads have left the pass they were in.
+    struct Retired {
+        std::shared_ptr<void> what;
+        uint64_t senderPass = 0;
+        uint64_t receiverPass = 0;
+    };
+    void retire(std::shared_ptr<void> what);
+
+    struct Owned {
+        std::shared_ptr<ScreenLane> lane;
+        std::shared_ptr<LanePicture> picture;
+    };
+    Owned* ownedOf(uint32_t streamId) noexcept;
+
+    IMediaSocket& socket_;
+    GfMultiplyAdd parityKernel_;
+    PictureLink::Wake changed_;
+
+    LaneTable table_{};
+    LaneInboundRing inbound_;
+    LaneCounters counters_;
+    TimedWake senderWake_;
+    PassCount senderPass_;
+    PassCount receiverPass_;
+    std::atomic<bool> stopping_{false};
+
+    // The control thread's own.
+    std::array<Owned, MAX_LANES> owned_;
+    std::vector<Retired> retired_;
+    uint32_t nextSerial_ = 1;
+
+    std::thread sender_;
+    std::thread receiver_;
+};
+
+} // namespace satellite::screen

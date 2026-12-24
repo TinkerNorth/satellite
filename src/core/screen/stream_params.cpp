@@ -93,4 +93,18 @@ uint8_t pickAudioChannels(const ViewerDescriptor& viewer) noexcept {
     return std::min(viewer.maxAudioChannels, AUDIO_MAX_CHANNELS);
 }
 
+PictureRates pickRates(const VideoParams& video) noexcept {
+    // Hundredths of a bit for each pixel. HEVC needs about a third less than H.264
+    // for the same picture.
+    constexpr uint64_t START_H264 = 16;
+    constexpr uint64_t START_HEVC = 11;
+    constexpr uint64_t CAP_TIMES_START = 3;
+    constexpr uint64_t FLOOR_BPS = 2'000'000;
+    constexpr uint64_t CAP_BPS = 150'000'000;
+    const uint64_t pixels = uint64_t{video.width} * video.height * video.fps;
+    const uint64_t perPixel = video.codec == VideoCodec::Hevc ? START_HEVC : START_H264;
+    const uint64_t start = std::clamp(pixels * perPixel / 100, FLOOR_BPS, CAP_BPS);
+    return {start, FLOOR_BPS, std::min(start * CAP_TIMES_START, CAP_BPS)};
+}
+
 } // namespace satellite::screen

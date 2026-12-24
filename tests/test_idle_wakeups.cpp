@@ -9,6 +9,8 @@
 //   3. DatagramReceiver::wake() immediately unblocks a long (30 s) receive().
 //   4. ReceiveWake::wake() immediately unblocks a blocking recvfrom() with no
 //      SO_RCVTIMEO on POSIX (and on Windows).
+//   5. The screen's two threads block with no stream, wake at once for one, block
+//      again when it is gone, and stop promptly.
 #include "adapters/client_adapter.h"
 #include "app/app_state.h"
 #include "app/wire_stats.h"
@@ -21,6 +23,8 @@
 #include "net/net_compat.h"
 #include "net/receive_wake.h"
 #include "net/receiver.h"
+#include "net/screen_lanes.h"
+#include "net/udp_media_socket.h"
 
 #include <sodium.h>
 
@@ -304,6 +308,44 @@ void testReceiveWakeUnblocksBlockingRecvfrom() {
     if (sock != INVALID_SOCKET) closesocket(sock);
 }
 
+void testScreenThreadsBlockWithNoStream() {
+    TEST("the screen's threads block with no stream, wake at once for one, and stop promptly");
+    using namespace satellite::screen;
+    UdpMediaSocket socket;
+    ScreenLanes lanes(socket, gfMultiplyAddScalar, {});
+    std::string error;
+    EXPECT(lanes.start(0, error));
+    std::this_thread::sleep_for(100ms);
+    uint64_t turns = lanes.senderTurns();
+    std::this_thread::sleep_for(700ms);
+    EXPECT_EQ(lanes.senderTurns(), turns);
+
+    LaneSetup setup;
+    setup.streamId = 1;
+    setup.viewer = {htonl(INADDR_LOOPBACK), 9};
+    EXPECT(lanes.open(setup) != nullptr);
+    EXPECT(waitFor([&] { return lanes.senderTurns() > turns; }, 100ms));
+    // Two loops a pass: a stream nobody answers knocks every 50 ms and no more.
+    turns = lanes.senderTurns();
+    std::this_thread::sleep_for(500ms);
+    EXPECT(lanes.senderTurns() - turns <= 2 * 14);
+
+    lanes.end(1, EndReason::Stopped);
+    EXPECT(waitFor([&] { return !lanes.closed().empty(); }));
+    lanes.forget(1);
+    std::this_thread::sleep_for(100ms);
+    turns = lanes.senderTurns();
+    std::this_thread::sleep_for(700ms);
+    EXPECT(lanes.senderTurns() - turns <= 2);
+    const uint64_t settled = lanes.senderTurns();
+    std::this_thread::sleep_for(700ms);
+    EXPECT_EQ(lanes.senderTurns(), settled);
+
+    const Clock::time_point t0 = Clock::now();
+    lanes.stop();
+    EXPECT(Clock::now() - t0 < 500ms);
+}
+
 } // namespace
 
 void logMsg(LogLevel, const std::string&, const std::string& message) {
@@ -321,6 +363,7 @@ int main() {
         testDiscoveryIdleAndToggleWake();
         testDatagramReceiverWakeFromLongWait();
         testReceiveWakeUnblocksBlockingRecvfrom();
+        testScreenThreadsBlockWithNoStream();
         netShutdown();
         return 0;
     });

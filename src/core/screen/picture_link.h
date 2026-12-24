@@ -65,7 +65,7 @@ class PictureRing {
     uint64_t taken_ = 0; // the consumer's own
 };
 
-// One order at a time, in one of four states. Whoever moves it out of Ready has
+// One order at a time, in one of five states. Whoever moves it out of a ready one has
 // it: the pipeline to take it, the sender to rewrite or withdraw it.
 class PictureOrders {
   public:
@@ -78,10 +78,13 @@ class PictureOrders {
     bool out() const noexcept { return state_.load(std::memory_order_acquire) == State::Taken; }
 
     // Pipeline.
-    std::optional<PictureOrder> take() noexcept;
+    std::optional<PictureOrder> take(bool fresh) noexcept;
 
   private:
-    enum class State : uint8_t { Empty, Writing, Ready, Taken };
+    enum class State : uint8_t { Empty, Writing, ReadyForNext, ReadyAtOnce, Taken };
+
+    // Out of either ready state into `to`; false when it was in neither.
+    bool leaveReady(State to) noexcept;
 
     std::atomic<State> state_{State::Empty};
     PictureOrder order_;
@@ -101,7 +104,7 @@ class PictureLink final : public IPictureSink {
         : ring_(maxFrameBytes), port_(port), sender_(sender) {}
 
     // The pipeline's side.
-    std::optional<PictureOrder> takeOrder() noexcept override;
+    std::optional<PictureOrder> takeOrder(bool fresh) noexcept override;
     void onPicture(const EncodedPicture& picture) noexcept override;
     void onCannot() noexcept override;
     void onBlocked(bool blocked) noexcept override;

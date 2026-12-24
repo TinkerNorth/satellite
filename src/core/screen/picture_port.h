@@ -81,8 +81,10 @@ class IPictureSink {
   public:
     virtual ~IPictureSink() = default;
 
-    // The order to encode now, once; nothing while there is none to take.
-    virtual std::optional<PictureOrder> takeOrder() noexcept = 0;
+    // The order to encode now, once; nothing while there is none to take. `fresh`:
+    // the pipeline holds a picture no frame shows yet. Without one it is given only
+    // an order that is made at once.
+    virtual std::optional<PictureOrder> takeOrder(bool fresh) noexcept = 0;
     // Answers the order that was taken.
     virtual void onPicture(const EncodedPicture& picture) noexcept = 0;
     // The other answer: this encoder cannot predict from `refFrame`.

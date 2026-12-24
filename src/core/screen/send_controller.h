@@ -69,7 +69,9 @@ class SendController {
     // Frames a repair can still be asked for: the bytes the sender has to keep.
     static constexpr uint32_t REPAIRABLE_FRAMES = 4;
 
-    explicit SendController(const SendLimits& limits) noexcept;
+    // `lastFrame` is the last one the stream carried before this controller: frame
+    // numbers go on for the life of a stream.
+    explicit SendController(const SendLimits& limits, uint32_t lastFrame = 0) noexcept;
 
     // `datagramLimit` is the largest datagram the path is known to carry.
     FrameOrder nextFrame(uint32_t datagramLimit, uint64_t nowUs) const noexcept;

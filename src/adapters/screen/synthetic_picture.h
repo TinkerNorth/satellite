@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+
+// A picture pipeline with no screen and no encoder: frames of the sizes a real one
+// would make, at the rate it would make them, every byte known from the frame's
+// number. It obeys every order a real one gets. Tests use it, and a development
+// build shows it when SATELLITE_SCREEN_SOURCE=synthetic. No decoder can play it.
+#pragma once
+
+#include "core/screen/picture_port.h"
+#include "net/timed_wake.h"
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <thread>
+#include <vector>
+
+namespace satellite::screen {
+
+class SyntheticPicture final : public IPicturePort {
+  public:
+    static HostScreen fullHd();
+
+    explicit SyntheticPicture(const HostScreen& screen = fullHd()) : screen_(screen) {}
+    ~SyntheticPicture() override { SyntheticPicture::stop(); }
+    SyntheticPicture(const SyntheticPicture&) = delete;
+    SyntheticPicture& operator=(const SyntheticPicture&) = delete;
+
+    PictureSupport support() override;
+    PictureStartResult start(const PictureStart& what, IPictureSink& sink) override;
+    void stop() override;
+    void orderChanged() noexcept override { wake_.notify(); }
+
+    // Nothing on the screen moves: an ordinary order waits, and one that is made at
+    // once is still made.
+    void setStill(bool still) noexcept;
+    void setBlocked(bool blocked) noexcept;
+
+    static void fill(std::span<uint8_t> out, uint32_t frame, bool keyframe) noexcept;
+
+  private:
+    void run(const PictureStart& what, IPictureSink& sink) noexcept;
+
+    HostScreen screen_;
+    satellite::TimedWake wake_;
+    std::atomic<bool> stopping_{false};
+    std::atomic<bool> still_{false};
+    std::atomic<bool> blocked_{false};
+    std::thread thread_;
+};
+
+} // namespace satellite::screen

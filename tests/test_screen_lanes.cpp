@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// The media lane in motion: the real socket on loopback, both hot threads, the
+// synthetic picture and sound, and a viewer behind a relay that can lose, narrow and
+// move the path.
+#include "adapters/screen/gf_kernel.h"
+#include "adapters/screen/pc_sound_feed.h"
+#include "adapters/screen/synthetic_picture.h"
+#include "adapters/screen/synthetic_sound.h"
+#include "net/screen_lanes.h"
+#include "net/udp_media_socket.h"
+#include "screen_lane_viewer.h"
+#include "test_util.h"
+
+#include <sodium.h>
+
+using namespace satellite::screen;
+using namespace satellite::screen::test;
+using namespace std::chrono_literals;
+
+namespace {
+
+Bytes syntheticFrame(const VideoHeader& header) {
+    Bytes out(header.frameBytes);
+    SyntheticPicture::fill(out, header.frame, header.refFrame == 0);
+    return out;
+}
+
+struct Host {
+    UdpMediaSocket socket;
+    ScreenLanes lanes{socket, fastestGfKernel().multiplyAdd, {}};
+    SyntheticPicture picture;
+    SyntheticSound sound;
+    std::optional<PcSoundFeed> feed;
+
+    Host() {
+        std::string error;
+        EXPECT(lanes.start(0, error));
+        EXPECT_EQ(error, std::string());
+    }
+    ~Host() {
+        picture.stop();
+        sound.stop();
+        lanes.stop();
+    }
+
+    // The streams that closed since, forgotten as their owner would.
+    std::vector<ScreenLanes::Closed> collect() {
+        std::vector<ScreenLanes::Closed> closed = lanes.closed();
+        if (!closed.empty()) {
+            picture.stop();
+            sound.stop();
+        }
+        for (const ScreenLanes::Closed& stream : closed) lanes.forget(stream.streamId);
+        lanes.reclaim();
+        return closed;
+    }
+
+    static StreamOffer offer(uint32_t id, bool wireless = false) {
+        StreamOffer out;
+        out.id = id;
+        randombytes_buf(out.pairingKey.data(), out.pairingKey.size());
+        randombytes_buf(out.salt.data(), out.salt.size());
+        out.reportEveryFrames = wireless ? 4 : 1;
+        return out;
+    }
+    ScreenLane* open(const StreamOffer& offer, uint16_t viewerPort) {
+        LaneSetup setup;
+        setup.streamId = offer.id;
+        setup.cipher = offer.cipher;
+        setup.hostToClient =
+            deriveMediaKey(offer.pairingKey, offer.salt, MediaDirection::HostToClient, offer.id);
+        setup.clientToHost =
+            deriveMediaKey(offer.pairingKey, offer.salt, MediaDirection::ClientToHost, offer.id);
+        setup.viewer = loopback(viewerPort);
+        setup.wireless = offer.reportEveryFrames > 1;
+        return lanes.open(setup);
+    }
+    void show(uint32_t stream, uint64_t startBps = 10'000'000) {
+        const VideoParams video{VideoCodec::H264, 1280, 720, 60};
+        SendLimits limits;
+        limits.bitrate = {16'666, startBps, 1'000'000, 60'000'000};
+        limits.maxFrameBytes = STREAM_MAX_FRAME_BYTES;
+        limits.maxReferenceDistance = picture.support().maxReferenceDistance;
+        limits.wireless = false;
+        PictureLink* link = lanes.setPicture(stream, picture, limits);
+        EXPECT(link != nullptr);
+        if (link != nullptr) picture.start({video, startBps, STREAM_MAX_FRAME_BYTES}, *link);
+    }
+    void play(ScreenLane& lane) {
+        std::optional<PcSoundEncoder> encoder = PcSoundEncoder::create(2);
+        EXPECT(encoder.has_value());
+        if (!encoder) return;
+        feed.emplace(std::move(*encoder), lane.sound, lanes.senderWake());
+        lanes.setSound(lane.streamId, true);
+        std::string error;
+        EXPECT(sound.start(*feed, error));
+    }
+};
+
+// A stream with a viewer on the far side of a relay.
+struct Watched {
+    StreamOffer offer;
+    LossyRelay relay;
+    TestSocket socket;
+    ScreenLane* lane;
+    LaneViewer viewer;
+
+    Watched(Host& host, uint32_t id, bool wireless = false)
+        : offer(Host::offer(id, wireless)), relay(host.lanes.port()),
+          lane((relay.setViewerPort(socket.port()), host.open(offer, relay.hostSide()))),
+          viewer(offer, socket, relay.viewerSide(), syntheticFrame) {
+        EXPECT(lane != nullptr);
+    }
+};
+
+void testFramesArrive() {
+    TEST("a stream opens by itself and its frames arrive whole, in datagrams of the probed size");
+    Host host;
+    Watched w(host, 101);
+    host.show(101);
+    EXPECT(waitUntil([&] { return w.viewer.frames >= 90; }));
+    EXPECT_EQ(w.viewer.wrongFrames.load(), 0U);
+    EXPECT_EQ(w.viewer.refused.load(), 0U);
+    EXPECT_EQ(w.viewer.repeatedNumbers.load(), 0U);
+    EXPECT_EQ(w.viewer.unsealed.load(), 0U);
+    EXPECT_EQ(w.viewer.keyframes.load(), 1U);
+    EXPECT_EQ(w.viewer.largest.load(), uint32_t{MEDIA_DATAGRAM_MAX_BYTES});
+    EXPECT(host.lanes.counters().reportsReceived > 30);
+    EXPECT(w.lane->status.roundTripUs > 0);
+
+    TEST("a ping is answered, and the time it waited is in the answer");
+    EXPECT(w.viewer.pongs > 0);
+    EXPECT(w.viewer.longestPongWaitUs < 50'000);
+
+    TEST("a still screen sends no frame, and IDLE names the newest");
+    host.picture.setStill(true);
+    std::this_thread::sleep_for(50ms);
+    const uint32_t frames = w.viewer.frames;
+    const uint32_t idles = w.viewer.idles;
+    EXPECT(waitUntil([&] { return w.viewer.idles >= idles + 3; }));
+    EXPECT(w.viewer.frames <= frames + 1);
+    EXPECT_EQ(w.viewer.idleFrame.load(), w.viewer.newestFrame.load());
+
+    TEST("a screen that cannot be captured is said as such, and comes back");
+    host.picture.setBlocked(true);
+    EXPECT(waitUntil([&] { return w.viewer.idleState == IDLE_STATE_BLOCKED; }));
+    host.picture.setBlocked(false);
+    host.picture.setStill(false);
+    const uint32_t before = w.viewer.frames;
+    EXPECT(waitUntil([&] { return w.viewer.frames > before + 5; }));
+
+    TEST("END says why, three times, and the stream leaves the table");
+    host.lanes.end(101, EndReason::TakenOver);
+    EXPECT(waitUntil([&] { return w.viewer.ends == 3; }));
+    EXPECT_EQ(w.viewer.endReason.load(), uint32_t{5});
+    host.picture.stop();
+    std::vector<ScreenLanes::Closed> closed;
+    EXPECT(waitUntil([&] {
+        closed = host.collect();
+        return !closed.empty();
+    }));
+    EXPECT(closed.size() == 1 && closed[0].streamId == 101 &&
+           closed[0].reason == EndReason::TakenOver);
+    EXPECT_EQ(host.lanes.liveCount(), size_t{0});
+}
+
+void testKnock() {
+    TEST("before the viewer is heard it gets the small knock and nothing else, END included");
+    Host host;
+    const StreamOffer offer = Host::offer(7);
+    TestSocket deaf;
+    host.open(offer, deaf.port());
+    host.show(7);
+    size_t largest = 0;
+    int knocks = 0;
+    const auto listen = [&](std::chrono::milliseconds time) {
+        const auto until = SteadyClock::now() + time;
+        while (SteadyClock::now() < until) {
+            if (const auto bytes = deaf.receive()) {
+                largest = std::max(largest, bytes->size());
+                knocks++;
+            }
+        }
+    };
+    listen(300ms);
+    EXPECT(knocks >= 4 && knocks <= 8);
+    EXPECT_EQ(largest, MEDIA_OVERHEAD_BYTES + PROBE_MIN_BYTES);
+    knocks = 0;
+    host.lanes.end(7, EndReason::Stopped);
+    listen(100ms);
+    EXPECT(knocks <= 1);
+    EXPECT(waitUntil([&] { return !host.collect().empty(); }));
+
+    TEST("either end's knock opens the stream: here only the viewer's arrive");
+    Watched w(host, 8);
+    w.relay.cutDown = true;
+    EXPECT(waitUntil([&] { return w.lane->status.opened.load(); }));
+}
+
+void testLoss() {
+    TEST("light loss: parity rebuilds frames and nothing wrong is shown");
+    Host host;
+    Watched w(host, 21);
+    host.show(21);
+    EXPECT(waitUntil([&] { return w.viewer.frames >= 30; }));
+    w.relay.loseDownPercent = 3;
+    const uint32_t before = w.viewer.newestFrame;
+    EXPECT(waitUntil([&] { return w.viewer.newestFrame >= before + 120; }));
+    EXPECT_EQ(w.viewer.wrongFrames.load(), 0U);
+    EXPECT(waitUntil([&] { return w.lane->status.lossPerMillion > 5'000; }));
+
+    TEST("a gap no parity covers is answered, and the picture goes on");
+    w.relay.loseDownPercent = 0;
+    w.relay.loseLargeDownOnce = 60;
+    EXPECT(waitUntil([&] { return w.relay.loseLargeDownOnce == 0; }));
+    const uint32_t resumed = w.viewer.newestFrame;
+    EXPECT(waitUntil([&] { return w.viewer.newestFrame >= resumed + 30; }));
+    EXPECT(w.viewer.repairShards > 0 || w.viewer.keyframes > 1 ||
+           host.lanes.counters().framesSent > w.viewer.frames);
+    EXPECT_EQ(w.viewer.wrongFrames.load(), 0U);
+}
+
+void testNarrowPath() {
+    TEST("the path narrows: the rate falls under it and frames still arrive");
+    Host host;
+    Watched w(host, 31);
+    host.show(31, 20'000'000);
+    EXPECT(waitUntil([&] { return w.viewer.frames >= 60; }));
+    EXPECT(w.lane->status.bitsPerSecond >= 15'000'000);
+    w.relay.bitsPerSecond = 8'000'000;
+    EXPECT(waitUntil([&] { return w.lane->status.bitsPerSecond < 8'000'000; }));
+    const uint32_t before = w.viewer.newestFrame;
+    EXPECT(waitUntil([&] { return w.viewer.newestFrame >= before + 60; }));
+    EXPECT_EQ(w.viewer.wrongFrames.load(), 0U);
+}
+
+void testSilence() {
+    TEST("a viewer silent for two seconds is sent nothing; heard again, it gets a keyframe");
+    Host host;
+    Watched w(host, 41);
+    host.show(41);
+    EXPECT(waitUntil([&] { return w.viewer.frames >= 30; }));
+    w.relay.cutUp = true;
+    std::this_thread::sleep_for(2300ms);
+    const uint32_t arrived = w.relay.arrivedAtHostSide;
+    std::this_thread::sleep_for(300ms);
+    EXPECT_EQ(w.relay.arrivedAtHostSide.load(), arrived);
+    const uint32_t keyframes = w.viewer.keyframes;
+    const uint32_t frames = w.viewer.frames;
+    w.relay.cutUp = false;
+    EXPECT(waitUntil([&] { return w.viewer.frames > frames + 10; }));
+    EXPECT(w.viewer.keyframes > keyframes);
+
+    TEST("silent for ten seconds: the stream ends as viewerLost");
+    w.viewer.quiet = true;
+    std::vector<ScreenLanes::Closed> closed;
+    EXPECT(waitUntil(
+        [&] {
+            closed = host.collect();
+            return !closed.empty();
+        },
+        12s));
+    EXPECT(closed.size() == 1 && closed[0].reason == EndReason::ViewerLost);
+}
+
+void testAddress() {
+    TEST("a viewer whose address changes is followed");
+    Host host;
+    Watched w(host, 51);
+    host.show(51);
+    EXPECT(waitUntil([&] { return w.viewer.frames >= 30; }));
+    // Sealed now and sent later: a datagram the network delayed.
+    const Bytes delayed = w.viewer.sealPing();
+    w.relay.sendFromMoved = true;
+    EXPECT(waitUntil([&] { return w.relay.arrivedAtMoved > 100; }));
+
+    TEST("an older datagram from the old address does not pull the stream back");
+    std::this_thread::sleep_for(20ms);
+    const uint64_t accepted = host.lanes.counters().datagramsReceived;
+    TestSocket old;
+    old.sendTo(host.lanes.port(), delayed);
+    EXPECT(waitUntil([&] { return host.lanes.counters().datagramsReceived > accepted; }));
+    uint32_t moved = w.relay.arrivedAtMoved;
+    EXPECT(waitUntil([&] { return w.relay.arrivedAtMoved > moved + 100; }));
+    EXPECT(!old.receive());
+
+    TEST("a forged or repeated datagram from a third address moves nothing, and is counted");
+    TestSocket third;
+    const std::vector<Bytes> sent = w.relay.sentUp();
+    const uint64_t replays = host.lanes.counters().refusedReplay;
+    third.sendTo(host.lanes.port(), sent.back());
+    Bytes forged = sent.back();
+    forged[4] = 1; // a packet number far ahead, under a tag that is not its own
+    const uint64_t tags = host.lanes.counters().refusedTag;
+    third.sendTo(host.lanes.port(), forged);
+    Bytes stranger = sent.back();
+    stranger[0] = static_cast<uint8_t>(stranger[0] + 1);
+    const uint64_t unknown = host.lanes.counters().refusedUnknownStream;
+    third.sendTo(host.lanes.port(), stranger);
+    const uint64_t malformed = host.lanes.counters().refusedMalformed;
+    third.sendTo(host.lanes.port(), Bytes(5));
+    EXPECT(waitUntil([&] {
+        const LaneCounters& c = host.lanes.counters();
+        return c.refusedReplay > replays && c.refusedTag > tags &&
+               c.refusedUnknownStream > unknown && c.refusedMalformed > malformed;
+    }));
+    moved = w.relay.arrivedAtMoved;
+    EXPECT(waitUntil([&] { return w.relay.arrivedAtMoved > moved + 100; }));
+    EXPECT(!third.receive());
+}
+
+void testSound() {
+    TEST("sound alone: every packet in order, and IDLE with no frame to name");
+    Host host;
+    Watched w(host, 61, true);
+    if (w.lane == nullptr) return;
+    host.play(*w.lane);
+    EXPECT(waitUntil([&] { return w.viewer.sounds >= 200; }));
+    EXPECT_EQ(w.viewer.soundGaps.load(), 0U);
+    EXPECT(w.viewer.redundantSounds >= 190);
+    EXPECT(waitUntil([&] { return w.viewer.idles >= 3; }));
+    EXPECT_EQ(w.viewer.idleFrame.load(), 0U);
+
+    TEST("a silent PC sends no sound and the stream stays alive");
+    host.sound.setSilent(true);
+    std::this_thread::sleep_for(100ms);
+    const uint32_t sounds = w.viewer.sounds;
+    const uint32_t idles = w.viewer.idles;
+    EXPECT(waitUntil([&] { return w.viewer.idles >= idles + 3; }));
+    EXPECT_EQ(w.viewer.sounds.load(), sounds);
+    host.sound.setSilent(false);
+    EXPECT(waitUntil([&] { return w.viewer.sounds > sounds + 20; }));
+    EXPECT_EQ(w.viewer.soundGaps.load(), 0U);
+
+    TEST("the same stream gains a picture, loses it and gains it again: frame numbers go on");
+    host.show(61);
+    EXPECT(waitUntil([&] { return w.viewer.frames >= 30; }));
+    host.picture.stop();
+    host.lanes.clearPicture(61);
+    EXPECT(waitUntil([&] { return w.viewer.idleFrame == 0 && w.viewer.idles > idles + 5; }));
+    const uint32_t newest = w.viewer.newestFrame;
+    host.show(61);
+    EXPECT(waitUntil([&] { return w.viewer.newestFrame >= newest + 30; }));
+    EXPECT_EQ(w.viewer.wrongFrames.load(), 0U);
+}
+
+void testTable() {
+    TEST("four streams at most, and an ended one makes room");
+    Host host;
+    std::vector<StreamOffer> offers;
+    TestSocket nobody;
+    for (uint32_t id = 1; id <= 4; id++) {
+        EXPECT(host.open(Host::offer(id), nobody.port()) != nullptr);
+    }
+    EXPECT(host.open(Host::offer(5), nobody.port()) == nullptr);
+    host.lanes.end(2, EndReason::Stopped);
+    EXPECT(waitUntil([&] { return !host.collect().empty(); }));
+    EXPECT(host.open(Host::offer(5), nobody.port()) != nullptr);
+}
+
+} // namespace
+
+int main() {
+    if (sodium_init() < 0 || !netInit()) return 1;
+    return satellite::test::runMain("test_screen_lanes", [] {
+        testKnock();
+        testFramesArrive();
+        testLoss();
+        testNarrowPath();
+        testSilence();
+        testAddress();
+        testSound();
+        testTable();
+    });
+}

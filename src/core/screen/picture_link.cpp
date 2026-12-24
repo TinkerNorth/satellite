@@ -44,49 +44,56 @@ void PictureRing::take() noexcept {
 
 const PictureRing::Cell* PictureRing::kept(uint32_t frame) const noexcept {
     const uint64_t oldest = taken_ > KEPT ? taken_ - KEPT : 0;
-    for (uint64_t position = oldest; position < taken_; position++) {
-        if (at(position).frame == frame) return &at(position);
+    // The newest first: a frame that was dropped before it was sent shares its
+    // number with the one that was.
+    for (uint64_t position = taken_; position > oldest; position--) {
+        if (at(position - 1).frame == frame) return &at(position - 1);
     }
     return nullptr;
 }
 
 // ---- the order -----------------------------------------------------------------
 
-bool PictureOrders::offer(const PictureOrder& order) noexcept {
-    // Only the sender leaves Empty, and only Ready can be lost to the pipeline.
-    State ready = State::Ready;
-    if (!state_.compare_exchange_strong(ready, State::Writing, std::memory_order_acquire,
-                                        std::memory_order_acquire) &&
-        ready != State::Empty) {
-        return false;
+bool PictureOrders::leaveReady(State to) noexcept {
+    for (State ready : {State::ReadyAtOnce, State::ReadyForNext}) {
+        if (state_.compare_exchange_strong(ready, to, std::memory_order_acq_rel,
+                                           std::memory_order_relaxed)) {
+            return true;
+        }
     }
+    return false;
+}
+
+bool PictureOrders::offer(const PictureOrder& order) noexcept {
+    // Only the sender makes an order ready, so one that is neither ready nor out is
+    // not there at all.
+    if (!leaveReady(State::Writing) && out()) return false;
     order_ = order;
-    state_.store(State::Ready, std::memory_order_release);
+    state_.store(madeAtOnce(order.kind) ? State::ReadyAtOnce : State::ReadyForNext,
+                 std::memory_order_release);
     return true;
 }
 
-bool PictureOrders::withdraw() noexcept {
-    State ready = State::Ready;
-    if (state_.compare_exchange_strong(ready, State::Empty, std::memory_order_acq_rel,
-                                       std::memory_order_acquire)) {
-        return true;
-    }
-    return ready == State::Empty;
-}
+bool PictureOrders::withdraw() noexcept { return leaveReady(State::Empty) || !out(); }
 
-std::optional<PictureOrder> PictureOrders::take() noexcept {
-    State ready = State::Ready;
-    if (!state_.compare_exchange_strong(ready, State::Taken, std::memory_order_acq_rel,
-                                        std::memory_order_relaxed)) {
-        return std::nullopt;
+std::optional<PictureOrder> PictureOrders::take(bool fresh) noexcept {
+    State ready = State::ReadyAtOnce;
+    if (state_.compare_exchange_strong(ready, State::Taken, std::memory_order_acq_rel,
+                                       std::memory_order_relaxed)) {
+        return order_;
     }
-    return order_;
+    ready = State::ReadyForNext;
+    if (fresh && state_.compare_exchange_strong(ready, State::Taken, std::memory_order_acq_rel,
+                                                std::memory_order_relaxed)) {
+        return order_;
+    }
+    return std::nullopt;
 }
 
 // ---- the pipeline's side ---------------------------------------------------------
 
-std::optional<PictureOrder> PictureLink::takeOrder() noexcept {
-    const std::optional<PictureOrder> order = orders_.take();
+std::optional<PictureOrder> PictureLink::takeOrder(bool fresh) noexcept {
+    const std::optional<PictureOrder> order = orders_.take(fresh);
     if (!order) return order;
     orderMaxBytes_ = std::min(order->maxBytes, ring_.maxFrameBytes());
     takenAt_.store(ticksNow(), std::memory_order_release);
