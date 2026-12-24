@@ -42,10 +42,17 @@ struct LifeEffect {
 
 using LifeEffects = EffectList<LifeEffect, 4>;
 
+// The contract's: how long a viewer is silent before it is sent nothing, and before
+// its stream ends.
+struct SilenceLimits {
+    uint64_t pausesUs = 2'000'000;
+    uint64_t endsUs = 10'000'000;
+};
+
 class StreamLife {
   public:
-    StreamLife(bool picture, uint32_t frameIntervalUs) noexcept
-        : frameIntervalUs_(frameIntervalUs), picture_(picture) {}
+    StreamLife(bool picture, uint32_t frameIntervalUs, SilenceLimits silence = {}) noexcept
+        : silence_(silence), frameIntervalUs_(frameIntervalUs), picture_(picture) {}
 
     LifeEffects tick(uint64_t nowUs) noexcept;
     // An authenticated datagram arrived, whatever is in it.
@@ -77,6 +84,7 @@ class StreamLife {
     void startPathProbes(uint64_t atUs) noexcept;
     bool pathProbesLeft() const noexcept;
 
+    SilenceLimits silence_;
     uint64_t heardUs_ = 0;
     uint64_t probeDueUs_ = 0;
     uint64_t idleDueUs_ = 0;

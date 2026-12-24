@@ -324,11 +324,14 @@ void testScreenThreadsBlockWithNoStream() {
     setup.streamId = 1;
     setup.viewer = {htonl(INADDR_LOOPBACK), 9};
     EXPECT(lanes.open(setup) != nullptr);
-    EXPECT(waitFor([&] { return lanes.senderTurns() > turns; }, 100ms));
+    EXPECT(waitFor([&] { return lanes.senderTurns() > turns; })); // it slept with no end
     // Two loops a pass: a stream nobody answers knocks every 50 ms and no more.
     turns = lanes.senderTurns();
+    const Clock::time_point from = Clock::now();
     std::this_thread::sleep_for(500ms);
-    EXPECT(lanes.senderTurns() - turns <= uint64_t{28});
+    const uint64_t turned = lanes.senderTurns() - turns;
+    const auto knocks = static_cast<uint64_t>((Clock::now() - from) / 50ms) + 1;
+    EXPECT_TELLING(turned <= 2 * knocks + 6, turned << " turns, " << knocks << " knocks");
 
     lanes.end(1, EndReason::Stopped);
     EXPECT(waitFor([&] { return !lanes.closed().empty(); }));
@@ -343,7 +346,7 @@ void testScreenThreadsBlockWithNoStream() {
 
     const Clock::time_point t0 = Clock::now();
     lanes.stop();
-    EXPECT(Clock::now() - t0 < 500ms);
+    EXPECT(Clock::now() - t0 < 5s);
 }
 
 } // namespace

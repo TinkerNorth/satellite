@@ -60,7 +60,9 @@ In scope:
   session PUT) and the UDP `:9876` data plane (ChaCha20-Poly1305-IETF under
   per-session HKDF keys, per-direction counters, replay guard).
 - The media lane on UDP `:9880`, bound only while the operator allows the
-  screen and this PC can show it. Each stream has its own two keys, one per
+  screen and this PC can show it. No other program can hold the port next to
+  Satellite: on Windows, where that has to be asked for, the socket asks for it.
+  A port that is taken is not offered. Each stream has its own two keys, one per
   direction, from the device's pairing key and a random salt per stream; they
   are never the session's keys. One thread numbers and seals everything a
   stream sends, so a nonce is never used twice under a key. A datagram is read

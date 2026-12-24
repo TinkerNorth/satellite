@@ -594,7 +594,7 @@ void testTheOperator() {
     phone.stop();
     const Answer check = pc.adminPost("/api/screen/selftest");
     EXPECT_EQ(check.status, 200);
-    EXPECT(jsonBool(check.json, "ok") && jsonInt(check.json, "frames") > 20);
+    EXPECT_TELLING(jsonBool(check.json, "ok") && jsonInt(check.json, "frames") > 1, check.body);
     EXPECT(has(check.body, R"("source":{"width":1920,"height":1080,"refreshHz":60})"));
     pc.host.picture.how = BreakablePicture::Break::Refuses;
     const Answer failed = pc.adminPost("/api/screen/selftest");

@@ -112,6 +112,15 @@ inline void removeTestDir(const std::filesystem::path& dir) noexcept {
         }                                                                                          \
     } while (0)
 
+// For a condition over numbers: a failure prints `...`, streamed, so that the output of a
+// machine nobody can reach says what they were.
+#define EXPECT_TELLING(cond, ...)                                                                  \
+    do {                                                                                           \
+        const int failedBefore = g_fail;                                                           \
+        EXPECT(cond);                                                                              \
+        if (g_fail != failedBefore) std::cerr << "       " << __VA_ARGS__ << "\n";                 \
+    } while (0)
+
 // Both sides bind to the parameters for the whole expression, so a temporary (or a member of
 // one) is compared without a copy and without dangling.
 namespace satellite::test {

@@ -66,6 +66,7 @@ bool UdpMediaSocket::open(uint16_t port, std::string& error) {
     };
     socket_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (socket_ == INVALID_SOCKET) return failed("socket");
+    if (!netClaimPortAlone(socket_)) return failed("exclusive use");
     netDisableUdpConnReset(socket_);
     sockaddr_in address = socketAddress({INADDR_ANY, port});
     if (bind(socket_, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {

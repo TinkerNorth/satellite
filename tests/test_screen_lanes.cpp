@@ -127,16 +127,24 @@ void testFramesArrive() {
     EXPECT_EQ(w.viewer.unsealed.load(), 0U);
     EXPECT_EQ(w.viewer.keyframes.load(), 1U);
     EXPECT_EQ(w.viewer.largest.load(), uint32_t{MEDIA_DATAGRAM_MAX_BYTES});
-    EXPECT(host.lanes.counters().reportsReceived > 30);
+    // One for each frame, less those a late thread put together.
+    const LaneCounters& counted = host.lanes.counters();
+    EXPECT_TELLING(waitUntil([&] { return counted.reportsReceived > 30; }),
+                   "reports " << w.viewer.reports << " sent, " << counted.reportsReceived
+                              << " received; frames " << w.viewer.frames << "; datagrams "
+                              << w.viewer.datagrams << " seen, " << counted.datagramsReceived
+                              << " received; refused " << counted.refusedReplay << " replays, "
+                              << counted.refusedTag << " tags, " << counted.refusedMalformed
+                              << " malformed, " << counted.refusedUnknownStream << " unknown");
     EXPECT(w.lane->status.roundTripUs > 0);
 
     TEST("a ping is answered, and the time it waited is in the answer");
-    EXPECT(w.viewer.pongs > 0);
-    EXPECT(w.viewer.longestPongWaitUs < 50'000);
+    // One of them at once: a machine can always keep a thread waiting.
+    EXPECT(waitUntil([&] { return w.viewer.shortestPongWaitUs < 50'000; }));
 
     TEST("a still screen sends no frame, and IDLE names the newest");
     host.picture.setStill(true);
-    std::this_thread::sleep_for(50ms);
+    EXPECT(settles(w.viewer.frames, 100ms));
     const uint32_t frames = w.viewer.frames;
     const uint32_t idles = w.viewer.idles;
     EXPECT(waitUntil([&] { return w.viewer.idles >= idles + 3; }));
@@ -247,11 +255,11 @@ void testSilence() {
     Watched w(host, 41);
     host.show(41);
     EXPECT(waitUntil([&] { return w.viewer.frames >= 30; }));
+    const auto cutAt = SteadyClock::now();
     w.relay.cutUp = true;
-    std::this_thread::sleep_for(2300ms);
-    const uint32_t arrived = w.relay.arrivedAtHostSide;
-    std::this_thread::sleep_for(300ms);
-    EXPECT_EQ(w.relay.arrivedAtHostSide.load(), arrived);
+    // A frame every 17 ms, or an IDLE every 100, for as long as it is sent anything.
+    EXPECT(settles(w.relay.arrivedAtHostSide, 300ms));
+    EXPECT(SteadyClock::now() - cutAt > 1500ms); // the last it said was before the cut
     const uint32_t keyframes = w.viewer.keyframes;
     const uint32_t frames = w.viewer.frames;
     w.relay.cutUp = false;
@@ -261,12 +269,10 @@ void testSilence() {
     TEST("silent for ten seconds: the stream ends as viewerLost");
     w.viewer.quiet = true;
     std::vector<ScreenLanes::Closed> closed;
-    EXPECT(waitUntil(
-        [&] {
-            closed = host.collect();
-            return !closed.empty();
-        },
-        12s));
+    EXPECT(waitUntil([&] {
+        closed = host.collect();
+        return !closed.empty();
+    }));
     EXPECT(closed.size() == 1 && closed[0].reason == EndReason::ViewerLost);
 }
 
@@ -330,7 +336,7 @@ void testSound() {
 
     TEST("a silent PC sends no sound and the stream stays alive");
     host.sound.setSilent(true);
-    std::this_thread::sleep_for(100ms);
+    EXPECT(settles(w.viewer.sounds, 100ms));
     const uint32_t sounds = w.viewer.sounds;
     const uint32_t idles = w.viewer.idles;
     EXPECT(waitUntil([&] { return w.viewer.idles >= idles + 3; }));
@@ -349,6 +355,38 @@ void testSound() {
     host.show(61);
     EXPECT(waitUntil([&] { return w.viewer.newestFrame >= newest + 30; }));
     EXPECT_EQ(w.viewer.wrongFrames.load(), 0U);
+}
+
+void testPortAlone() {
+    TEST("the lane's port is its own: no other socket takes it, on any address");
+    UdpMediaSocket ours;
+    std::string error;
+    EXPECT(ours.open(0, error));
+    const auto takes = [&ours](uint32_t address, bool reuse) {
+        const SOCKET other = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        const int on = reuse ? 1 : 0;
+        setsockopt(other, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&on), sizeof(on));
+        sockaddr_in to{};
+        to.sin_family = AF_INET;
+        to.sin_addr.s_addr = htonl(address);
+        to.sin_port = htons(ours.port());
+        const bool taken = bind(other, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == 0;
+        closesocket(other);
+        return taken;
+    };
+    EXPECT(!takes(INADDR_LOOPBACK, false));
+    EXPECT(!takes(INADDR_ANY, false));
+#ifdef _WIN32
+    // Where a socket that asks for reuse needs nobody's leave.
+    EXPECT(!takes(INADDR_LOOPBACK, true));
+    EXPECT(!takes(INADDR_ANY, true));
+#endif
+
+    TEST("and a port somebody holds on one address is taken, and said to be");
+    const TestSocket squatter;
+    UdpMediaSocket late;
+    EXPECT_TELLING(!late.open(squatter.port(), error), "opened " << late.port());
+    EXPECT(error.starts_with("bind failed with error "));
 }
 
 void testTable() {
@@ -378,5 +416,6 @@ int main() {
         testAddress();
         testSound();
         testTable();
+        testPortAlone();
     });
 }

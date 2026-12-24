@@ -8,7 +8,6 @@ namespace satellite::screen {
 namespace {
 
 constexpr uint64_t START_WAIT_US = 120'000'000;
-constexpr uint64_t CLOSE_WAIT_US = 10'000'000;
 // So a client that starts a day later does not read last night's ending.
 constexpr uint64_t ENDED_FOR_US = 600'000'000;
 
@@ -314,7 +313,7 @@ ScreenDirector::CloseOutcome ScreenDirector::closeApp(DeviceRef caller, std::opt
         effect.app = *app;
         out.effects.add(effect);
         state_.closing[*app] = true;
-        closeDeadlinesUs_[*app] = nowUs + CLOSE_WAIT_US;
+        closeDeadlinesUs_[*app] = nowUs + closeWaitUs_;
     } else if (state_.app == *app) {
         // Still starting, and nothing can undo that: it may come up later, as an app
         // nobody is viewing.

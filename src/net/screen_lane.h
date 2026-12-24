@@ -78,6 +78,7 @@ struct LaneSetup {
     MediaAddress viewer; // where the PUT came from, and the port it named
     bool wireless = true;
     bool sound = false;
+    SilenceLimits silence;
 };
 
 // A picture as the stream carries it: the link to the pipeline that makes it and
@@ -96,8 +97,9 @@ struct LanePicture {
 struct LaneSendState {
     explicit LaneSendState(const LaneSetup& setup)
         : sealer(setup.cipher, setup.hostToClient, setup.streamId),
-          life(false, SOUND_ONLY_INTERVAL_US), controller(soundOnlyLimits(setup.wireless)),
-          viewer(setup.viewer), wireless(setup.wireless) {}
+          life(false, SOUND_ONLY_INTERVAL_US, setup.silence),
+          controller(soundOnlyLimits(setup.wireless)), viewer(setup.viewer),
+          wireless(setup.wireless) {}
 
     // IDLE's first gap on a stream with no frames to space.
     static constexpr uint32_t SOUND_ONLY_INTERVAL_US = 100'000;

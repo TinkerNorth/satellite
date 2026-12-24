@@ -118,11 +118,17 @@ struct ScreenView {
     std::optional<Ended> ended;
 };
 
+// The contract's: how long an app that was asked to close is said to be closing.
+inline constexpr uint64_t APP_CLOSE_WAIT_US = 10'000'000;
+
 // Not thread-safe: its owner calls it under one lock. The epoch moves after the
 // state it stands for changed, and only when something a view shows changed.
 class ScreenDirector {
   public:
-    explicit ScreenDirector(ScreenEpoch& epoch) noexcept : epoch_(epoch) { setApps({}); }
+    explicit ScreenDirector(ScreenEpoch& epoch, uint64_t closeWaitUs = APP_CLOSE_WAIT_US) noexcept
+        : epoch_(epoch), closeWaitUs_(closeWaitUs) {
+        setApps({});
+    }
     ScreenDirector(const ScreenDirector&) = delete;
     ScreenDirector& operator=(const ScreenDirector&) = delete;
 
@@ -258,6 +264,7 @@ class ScreenDirector {
     void settle(const State& before) noexcept;
 
     ScreenEpoch& epoch_;
+    const uint64_t closeWaitUs_;
     HostScreen host_;
     State state_;
     uint64_t startDeadlineUs_ = 0;

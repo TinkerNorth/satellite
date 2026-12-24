@@ -22,10 +22,6 @@ namespace {
 constexpr auto LOOK_EVERY = 250ms;
 constexpr auto SENDER_STUCK_AFTER = 2s;
 constexpr auto PICTURE_OWED_FOR = 1s;
-// Longer than any start of a capture or an encoder; after it the call is taken for
-// one that will not return.
-constexpr auto PORT_STUCK_AFTER = 8s;
-constexpr auto BIND_AGAIN_AFTER = 5s;
 constexpr auto RECLAIM_AGAIN_AFTER = 20ms;
 constexpr auto CAST_LOOK_EVERY = 500ms;
 // Three ENDs 20 ms apart, and time to spare.
@@ -59,12 +55,13 @@ const char* stageName(PictureStage stage) {
 
 ScreenService::ScreenService(const ScreenPorts& ports, ScreenSettings settings,
                              SessionService& sessions, ScreenEpoch& epoch, ILogPort& log,
-                             GfMultiplyAdd parityKernel)
-    : ports_(ports), settings_(std::move(settings)), sessions_(sessions), epoch_(epoch), log_(log),
+                             GfMultiplyAdd parityKernel, const ScreenWaits& waits)
+    : ports_(ports), settings_(std::move(settings)), waits_(waits), sessions_(sessions),
+      epoch_(epoch), log_(log),
       lanes_(ports.socket, parityKernel,
              {[](void* wake) noexcept { static_cast<satellite::TimedWake*>(wake)->notify(); },
               &wake_}),
-      director_(epoch) {}
+      director_(epoch, static_cast<uint64_t>(waits.appCloses.count())) {}
 
 ScreenService::~ScreenService() { joinWorker(); }
 
@@ -138,7 +135,7 @@ HostMediaSupport ScreenService::mediaSupport() const noexcept {
     };
     const int64_t since = onPortSince_.load(std::memory_order_seq_cst);
     const bool stuck =
-        since != 0 && Clock::now() - Clock::time_point{Clock::duration(since)} > PORT_STUCK_AFTER;
+        since != 0 && Clock::now() - Clock::time_point{Clock::duration(since)} > waits_.portReturns;
     const bool lane = !is(portTaken_) && !is(senderStuck_) && !stuck;
     HostMediaSupport out;
     out.screenSupported = is(pictureSupported_);
@@ -237,6 +234,7 @@ void ScreenService::makeStreamLocked(const ScreenEffect& effect) {
     setup.viewer = {device->ipv4, effect.params.viewerPort};
     setup.wireless = effect.params.reportEveryFrames > 1;
     setup.sound = effect.params.audioChannels != 0;
+    setup.silence = waits_.silence;
     const bool opened = lanes_.open(setup) != nullptr;
     sodium_memzero(setup.hostToClient.data(), setup.hostToClient.size());
     sodium_memzero(setup.clientToHost.data(), setup.clientToHost.size());
@@ -663,7 +661,7 @@ void ScreenService::convergeLanes() {
         const std::lock_guard<TrackedMutex> lock(mutex_);
         lanesUp_ = true;
     } else {
-        bindAgainAt_ = Clock::now() + BIND_AGAIN_AFTER;
+        bindAgainAt_ = Clock::now() + waits_.udpPortFrees;
         if (!portTaken_.load(std::memory_order_seq_cst)) {
             note(LogLevel::ERR,
                  "UDP port " + std::to_string(port) + " cannot be opened for the screen: " + error);

@@ -81,6 +81,20 @@ inline void netSetRecvTimeoutMs(SOCKET s, unsigned ms) {
 #endif
 }
 
+// Before the bind. Windows otherwise lets a wildcard bind stand beside another
+// program's bind of the same port on one address, and that program gets the
+// datagrams; and lets a later program do the same to this one. POSIX refuses both
+// as it is, unless a socket asks for reuse.
+#ifdef _WIN32
+inline bool netClaimPortAlone(SOCKET s) {
+    const BOOL alone = TRUE;
+    return ::setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&alone),
+                        sizeof(alone)) == 0;
+}
+#else
+inline bool netClaimPortAlone(SOCKET /*s*/) { return true; }
+#endif
+
 // Suppress Winsock's "connection reset" errors on UDP recvfrom following an
 // ICMP Port Unreachable reply from a downed peer. No-op on POSIX, where
 // recvfrom() is not affected by that quirk.

@@ -251,10 +251,10 @@ struct ScreenHostFixture {
     std::atomic<uint16_t> port{0};
     ScreenService screen;
 
-    explicit ScreenHostFixture(const ScreenSettings& settings = {})
+    explicit ScreenHostFixture(const ScreenSettings& settings = {}, const ScreenWaits& waits = {})
         : sessions(gamepad, client, log),
           screen({picture, sound, apps, cast, keepAwake, socket}, orOwn(settings), sessions, epoch,
-                 log, fastestGfKernel().multiplyAdd) {
+                 log, fastestGfKernel().multiplyAdd, waits) {
         SessionService::ScreenHost host;
         host.support = [this] { return screen.mediaSupport(); };
         host.allowed = orOwn(settings).allowed;
@@ -279,6 +279,19 @@ struct ScreenHostFixture {
         sessions.notifyScreenPolicyChanged();
     }
 };
+
+// For what happens when a wait is over. That the waits are as long as they should be is
+// in test_stream_life and test_screen_director, whose clock is a number. Long enough
+// that a machine that stalls does not end a stream which is only slow.
+inline ScreenWaits shortWaits() {
+    using namespace std::chrono_literals;
+    ScreenWaits waits;
+    waits.silence = {1'000'000, 2'000'000};
+    waits.appCloses = 1s;
+    waits.portReturns = 1s;
+    waits.udpPortFrees = 200ms;
+    return waits;
+}
 
 inline Bytes syntheticFrame(const VideoHeader& header) {
     Bytes out(header.frameBytes);

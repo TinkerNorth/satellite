@@ -10,8 +10,6 @@ namespace {
 constexpr uint64_t KNOCK_EVERY_US = 50'000;
 constexpr uint64_t KNOCK_FOR_US = 5'000'000;
 constexpr uint64_t UNOPENED_ENDS_US = 10'000'000;
-constexpr uint64_t SILENCE_PAUSES_US = 2'000'000;
-constexpr uint64_t SILENCE_ENDS_US = 10'000'000;
 constexpr uint64_t IDLE_EVERY_US = 100'000;
 constexpr uint32_t END_TIMES = 3;
 constexpr uint64_t END_EVERY_US = 20'000;
@@ -85,7 +83,7 @@ LifeEffects StreamLife::tick(uint64_t nowUs) noexcept {
         tickOpening(nowUs, out);
         break;
     case LifeState::Live:
-        if (nowUs - heardUs_ >= SILENCE_PAUSES_US) {
+        if (nowUs - heardUs_ >= silence_.pausesUs) {
             state_ = LifeState::Paused;
             LifeEffect effect;
             effect.kind = LifeEffectKind::PauseMedia;
@@ -95,7 +93,7 @@ LifeEffects StreamLife::tick(uint64_t nowUs) noexcept {
         tickLive(nowUs, out);
         break;
     case LifeState::Paused:
-        if (nowUs - heardUs_ >= SILENCE_ENDS_US) return end(EndReason::ViewerLost, nowUs);
+        if (nowUs - heardUs_ >= silence_.endsUs) return end(EndReason::ViewerLost, nowUs);
         break;
     case LifeState::Ending:
         tickEnding(nowUs, out);
@@ -161,12 +159,12 @@ std::optional<uint64_t> StreamLife::nextDueUs() const noexcept {
     case LifeState::Opening:
         return probeDueUs_ < KNOCK_FOR_US ? probeDueUs_ : UNOPENED_ENDS_US;
     case LifeState::Live: {
-        uint64_t due = std::min(heardUs_ + SILENCE_PAUSES_US, idleDueUs_);
+        uint64_t due = std::min(heardUs_ + silence_.pausesUs, idleDueUs_);
         if (pathProbesLeft()) due = std::min(due, probeDueUs_);
         return due;
     }
     case LifeState::Paused:
-        return heardUs_ + SILENCE_ENDS_US;
+        return heardUs_ + silence_.endsUs;
     case LifeState::Ending:
         return endDueUs_;
     case LifeState::Ended:

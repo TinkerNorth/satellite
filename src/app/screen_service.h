@@ -143,10 +143,22 @@ struct ScreenCheck {
     uint32_t meanEncodeUs = 0;
 };
 
+// How long the service gives the others. The contract's numbers and its own; only a
+// test that would sleep through one gives another.
+struct ScreenWaits {
+    SilenceLimits silence;
+    std::chrono::microseconds appCloses{APP_CLOSE_WAIT_US};
+    // Longer than any start of a capture or an encoder; after it the call is taken
+    // for one that will not return.
+    std::chrono::milliseconds portReturns{8000};
+    std::chrono::milliseconds udpPortFrees{5000}; // between two tries of a taken one
+};
+
 class ScreenService final : public IScreenSessionsPort {
   public:
     ScreenService(const ScreenPorts& ports, ScreenSettings settings, SessionService& sessions,
-                  ScreenEpoch& epoch, ILogPort& log, GfMultiplyAdd parityKernel);
+                  ScreenEpoch& epoch, ILogPort& log, GfMultiplyAdd parityKernel,
+                  const ScreenWaits& waits = {});
     ~ScreenService() override;
     ScreenService(const ScreenService&) = delete;
     ScreenService& operator=(const ScreenService&) = delete;
@@ -248,6 +260,7 @@ class ScreenService final : public IScreenSessionsPort {
 
     ScreenPorts ports_;
     ScreenSettings settings_;
+    const ScreenWaits waits_;
     SessionService& sessions_;
     ScreenEpoch& epoch_;
     ILogPort& log_;

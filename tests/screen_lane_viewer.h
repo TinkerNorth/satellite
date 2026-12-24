@@ -23,12 +23,18 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <poll.h>
+#endif
+
 namespace satellite::screen::test {
 
 using SteadyClock = std::chrono::steady_clock;
 
+// The limit is for a machine that is slow, not for one that is not: a test that passes
+// never waits for it.
 inline bool waitUntil(const std::function<bool()>& holds,
-                      std::chrono::milliseconds limit = std::chrono::seconds(5)) {
+                      std::chrono::milliseconds limit = std::chrono::seconds(20)) {
     const auto giveUpAt = SteadyClock::now() + limit;
     while (!holds()) {
         if (SteadyClock::now() >= giveUpAt) return false;
@@ -37,9 +43,24 @@ inline bool waitUntil(const std::function<bool()>& holds,
     return true;
 }
 
+// Waits until a count has stood still for `quiet`.
+inline bool settles(const std::atomic<uint32_t>& count, std::chrono::milliseconds quiet) {
+    uint32_t was = count;
+    auto since = SteadyClock::now();
+    return waitUntil([&] {
+        const uint32_t is = count;
+        const auto now = SteadyClock::now();
+        if (is != was) since = now;
+        was = is;
+        return now - since >= quiet;
+    });
+}
+
 inline MediaAddress loopback(uint16_t port) { return {htonl(INADDR_LOOPBACK), port}; }
 
-// A plain UDP socket on loopback, whose reads give up after a millisecond.
+// A plain UDP socket on loopback, whose reads give up after a millisecond, or after
+// whatever the system makes of that, which on Windows is longer. Nothing may count on
+// it being soon.
 class TestSocket {
   public:
     TestSocket() : socket_(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)) {
@@ -54,7 +75,7 @@ class TestSocket {
         setsockopt(socket_, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&room),
                    sizeof(room));
         netDisableUdpConnReset(socket_);
-        netSetRecvTimeoutMs(socket_, 1);
+        netSetNonBlocking(socket_, true);
     }
     ~TestSocket() { closesocket(socket_); }
     TestSocket(const TestSocket&) = delete;
@@ -70,6 +91,13 @@ class TestSocket {
                0, reinterpret_cast<const sockaddr*>(&to), sizeof(to));
     }
     std::optional<Bytes> receive() const {
+#ifdef _WIN32
+        WSAPOLLFD waited{socket_, POLLRDNORM, 0};
+        if (WSAPoll(&waited, 1, 1) <= 0) return std::nullopt;
+#else
+        pollfd waited{socket_, POLLIN, 0};
+        if (poll(&waited, 1, 1) <= 0) return std::nullopt;
+#endif
         Bytes bytes(2048);
         const auto got = recvfrom(socket_, reinterpret_cast<char*>(bytes.data()),
                                   static_cast<int>(bytes.size()), 0, nullptr, nullptr);
@@ -230,6 +258,7 @@ class LaneViewer {
     std::atomic<uint32_t> idleState{0};
     std::atomic<uint32_t> idleFrame{0};
     std::atomic<uint32_t> pongs{0};
+    std::atomic<uint32_t> reports{0};
     std::atomic<uint32_t> sounds{0};
     std::atomic<uint32_t> soundGaps{0};
     std::atomic<uint32_t> redundantSounds{0};
@@ -239,7 +268,7 @@ class LaneViewer {
     std::atomic<uint32_t> refused{0};
     std::atomic<uint32_t> unsealed{0};
     std::atomic<uint32_t> repeatedNumbers{0};
-    std::atomic<uint32_t> longestPongWaitUs{0}; // between the host's two times
+    std::atomic<uint32_t> shortestPongWaitUs{UINT32_MAX}; // between the host's two times
 
     // The next datagram the viewer would send, for a test to send elsewhere.
     Bytes sealPing() {
@@ -276,6 +305,7 @@ class LaneViewer {
                 std::optional<Bytes> datagram = socket_.receive();
                 if (!datagram) break;
                 take(*datagram);
+                reportIfDue(); // not after the loop: at a full rate no read gives up
             }
             const uint64_t now = nowUs();
             if (now >= pingDueUs) {
@@ -283,12 +313,17 @@ class LaneViewer {
                 if (!quiet) socket_.sendTo(sendToPort_, ping);
                 pingDueUs = now + (datagrams == 0 ? 50'000U : 1'000'000U);
             }
-            if (ends != 0) continue;
-            if (const auto report = model_.tick(now)) {
-                std::array<uint8_t, REPORT_MAX_BYTES> inner{};
-                const size_t bytes = encodeReport(*report, inner);
-                send({inner.data(), bytes});
-            }
+            reportIfDue();
+        }
+    }
+
+    void reportIfDue() {
+        if (ends != 0) return;
+        if (const auto report = model_.tick(nowUs())) {
+            std::array<uint8_t, REPORT_MAX_BYTES> inner{};
+            const size_t bytes = encodeReport(*report, inner);
+            send({inner.data(), bytes});
+            reports++;
         }
     }
 
@@ -322,8 +357,8 @@ class LaneViewer {
             idleFrame = idle->newestFrame;
         } else if (const auto pong = decodePong(inner)) {
             pongs++;
-            longestPongWaitUs = std::max<uint32_t>(
-                longestPongWaitUs, static_cast<uint32_t>(pong->hostSendUs - pong->hostReceiveUs));
+            shortestPongWaitUs = std::min<uint32_t>(
+                shortestPongWaitUs, static_cast<uint32_t>(pong->hostSendUs - pong->hostReceiveUs));
         } else if (const auto end = decodeEnd(inner)) {
             ends++;
             endReason = end->reason;
