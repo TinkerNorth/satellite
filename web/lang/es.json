@@ -14,6 +14,7 @@
   "catalog.type.dualsenseedge.name": "DualSense Edge",
   "catalog.type.dualsenseedge.shortName": "DualSense Edge",
   "catalog.type.dualsenseedge.description": "Mando PlayStation 5 con controles de movimiento, panel táctil, barra de luz y cuatro botones traseros.",
+  "catalog.app.desktop.name": "Escritorio",
   "_meta.note": "Translations ported from dish-android/app/src/main/res/values-* where a clean match existed; entries identical to the English source are flagged for translator review in en.json.",
   "offline.title": "Servidor inaccesible",
   "offline.message": "No se puede conectar con el servidor Satellite. Puede que esté detenido o reiniciándose.",

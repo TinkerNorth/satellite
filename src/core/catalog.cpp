@@ -107,6 +107,7 @@ const std::vector<std::string>& catalogStringKeys() {
         "catalog.type.dualsenseedge.name",
         "catalog.type.dualsenseedge.shortName",
         "catalog.type.dualsenseedge.description",
+        "catalog.app.desktop.name",
     };
     return keys;
 }

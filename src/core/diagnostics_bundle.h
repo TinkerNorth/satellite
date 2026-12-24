@@ -40,6 +40,7 @@ inline constexpr const char* DIAGNOSTICS_FORBIDDEN_KEYS[] = {
     "pairedDevices", "sharedKey", "pairingKey", "publicKey",  "hmacProof",   "sessionKey",
     "sessionSalt",   "token",     "pin",        "currentPin", "previousPin", "clientPin",
     "lastIP",        "clientIP",  "senderIP",   "deviceId",   "deviceName",  "networkInterface",
+    "salt",
 };
 
 // The settings with every forbidden key removed. What the removed keys said

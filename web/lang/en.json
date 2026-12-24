@@ -14,6 +14,7 @@
   "catalog.type.dualsenseedge.name": "DualSense Edge",
   "catalog.type.dualsenseedge.shortName": "DualSense Edge",
   "catalog.type.dualsenseedge.description": "PlayStation 5 controller with motion controls, touchpad, light bar and four back buttons.",
+  "catalog.app.desktop.name": "Desktop",
   "_meta.note": "English source catalog. Keys prefixed by surface (dashboard/settings/debug/logs/updates/offline/modal/pin/backend/etc). Comments below each block trace dish-android source keys when present; entries marked 'review:' are web-only and need translator review.",
   "offline.title": "Server Unreachable",
   "offline.message": "Cannot connect to the Satellite server. It may be stopped or restarting.",

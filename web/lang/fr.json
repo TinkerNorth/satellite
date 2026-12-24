@@ -14,6 +14,7 @@
   "catalog.type.dualsenseedge.name": "DualSense Edge",
   "catalog.type.dualsenseedge.shortName": "DualSense Edge",
   "catalog.type.dualsenseedge.description": "Manette PlayStation 5 avec détection de mouvement, pavé tactile, barre lumineuse et quatre boutons arrière.",
+  "catalog.app.desktop.name": "Bureau",
   "_meta.note": "Catalogue source en anglais. Les clés sont préfixées par surface (dashboard/settings/debug/logs/updates/offline/modal/pin/backend/etc).",
   "offline.title": "Serveur inaccessible",
   "offline.message": "Impossible de se connecter au serveur Satellite. Il est peut-être arrêté ou en cours de redémarrage.",

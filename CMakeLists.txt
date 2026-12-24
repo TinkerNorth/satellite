@@ -177,6 +177,7 @@ set(SATELLITE_NET_SOURCES
     src/net/event_stream.cpp
     src/net/admin_json.cpp
     src/net/routes_client.cpp
+    src/net/screen_json.cpp
     src/net/tls.cpp
     src/net/machine_id.cpp
     src/net/pairing.cpp
@@ -1743,6 +1744,15 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         # rides in SATELLITE_CORE_SOURCES. It compiles inert here: the test
         # targets never define SATELLITE_HAS_SENTRY.
         src/adapters/crash_adapter.cpp
+        # The screen's routes, and the service and the lane behind them.
+        src/net/screen_json.cpp
+        src/net/receive_wake.cpp
+        src/net/media_crypto.cpp
+        src/app/screen_service.cpp
+        src/adapters/audio/opus_codec.cpp
+        src/adapters/screen/gf_kernel.cpp
+        ${SATELLITE_SCREEN_LANE_SOURCES}
+        ${SATELLITE_SCREEN_ADAPTER_SOURCES}
     )
     if(APPLE)
         set(SATELLITE_ROUTE_TEST_PLATFORM_SOURCES
@@ -1794,6 +1804,7 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         )
         satellite_test_warnings(${name})
         satellite_link_sodium(${name})
+        satellite_link_opus(${name})
         find_package(Threads REQUIRED)
         target_link_libraries(${name} PRIVATE Threads::Threads)
         if(APPLE)
@@ -1810,6 +1821,8 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         src/net/routes_client.cpp tests/test_routes_client.cpp)
     satellite_add_route_test(test_routes_admin
         src/net/routes_admin.cpp tests/test_routes_admin.cpp)
+    satellite_add_route_test(test_routes_screen
+        "src/net/routes_client.cpp;src/net/routes_admin.cpp" tests/test_routes_screen.cpp)
 endif()
 
 # Catalog builder + the locale completeness gate: WEB_LANG_DIR points the test

@@ -58,6 +58,7 @@ struct StatusFields {
     uint64_t authBadProof = 0;
     uint64_t sessionsReaped = 0;
     JsonOut backend;
+    JsonOut screen; // the media lane's counters; null where nothing can show it
 };
 
 inline std::string buildStatusJson(const StatusFields& f) {
@@ -182,6 +183,7 @@ inline std::string buildDebugJson(const StatusFields& f) {
     j["auth"] = std::move(auth);
 
     j["sessionsReaped"] = f.sessionsReaped;
+    j["screen"] = f.screen;
     return jsonDump(j);
 }
 

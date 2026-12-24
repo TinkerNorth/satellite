@@ -703,7 +703,9 @@ static void test_stringKeysCoverEveryType() {
             EXPECT(std::find(keys.begin(), keys.end(), key) != keys.end());
         }
     }
-    EXPECT_EQ(keys.size(), catalogImageSlugs().size() * 3);
+    // And the one word among the screen's apps; product names are never translated.
+    EXPECT(std::find(keys.begin(), keys.end(), "catalog.app.desktop.name") != keys.end());
+    EXPECT_EQ(keys.size(), catalogImageSlugs().size() * 3 + 1);
 }
 
 static void test_catalogVersion_present() {

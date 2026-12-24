@@ -14,6 +14,7 @@
   "catalog.type.dualsenseedge.name": "DualSense Edge",
   "catalog.type.dualsenseedge.shortName": "DualSense Edge",
   "catalog.type.dualsenseedge.description": "PlayStation 5 kontroler s kontrolama pokreta, dodirnom pločom, svjetlosnom trakom i četiri zadnja dugmeta.",
+  "catalog.app.desktop.name": "Radna površina",
   "_meta.note": "Translations ported from dish-android/app/src/main/res/values-* where a clean match existed; entries identical to the English source are flagged for translator review in en.json.",
   "offline.title": "Server nedostupan",
   "offline.message": "Ne mogu se povezati sa Satellite serverom. Možda je zaustavljen ili se ponovo pokreće.",

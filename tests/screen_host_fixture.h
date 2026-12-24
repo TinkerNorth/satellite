@@ -206,14 +206,13 @@ struct ScreenHostFixture {
     std::atomic<uint16_t> port{0};
     ScreenService screen;
 
-    explicit ScreenHostFixture(SessionService::KeyDeriver derive = {})
-        : sessions(gamepad, client, log, std::move(derive)),
-          screen({picture, sound, apps, cast, keepAwake, socket},
-                 {[this] { return allowed.load(); }, [this] { return port.load(); }}, sessions,
-                 epoch, log, fastestGfKernel().multiplyAdd) {
+    explicit ScreenHostFixture(ScreenSettings settings = {})
+        : sessions(gamepad, client, log),
+          screen({picture, sound, apps, cast, keepAwake, socket}, orOwn(settings), sessions, epoch,
+                 log, fastestGfKernel().multiplyAdd) {
         SessionService::ScreenHost host;
         host.support = [this] { return screen.mediaSupport(); };
-        host.allowed = [this] { return allowed.load(); };
+        host.allowed = orOwn(settings).allowed;
         host.epoch = &epoch;
         host.notices = &notices;
         host.sessions = &screen;
@@ -226,6 +225,10 @@ struct ScreenHostFixture {
     ScreenHostFixture(const ScreenHostFixture&) = delete;
     ScreenHostFixture& operator=(const ScreenHostFixture&) = delete;
 
+    ScreenSettings orOwn(const ScreenSettings& given) {
+        if (given.allowed) return given;
+        return {[this] { return allowed.load(); }, [this] { return port.load(); }};
+    }
     void allow(bool on) {
         allowed = on;
         sessions.notifyScreenPolicyChanged();

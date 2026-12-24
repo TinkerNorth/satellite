@@ -7,6 +7,9 @@ class UpdateService;
 namespace satellite {
 class ControllerDbService;
 }
+namespace satellite::screen {
+class ScreenService;
+}
 
 // What the HTTP surfaces serve, given when the routes are registered and fixed
 // for the server's life. The composition root owns each of these and joins the
@@ -18,4 +21,6 @@ struct RouteServices {
     UpdateService* updates = nullptr;
     // Null until it is loaded; production loads it before either server starts.
     satellite::ControllerDbService* controllerDb = nullptr;
+    // Null where nothing can show the screen; its client routes then refuse everyone.
+    satellite::screen::ScreenService* screen = nullptr;
 };

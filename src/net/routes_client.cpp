@@ -5,6 +5,7 @@
 // the JSON builders used only by this surface stay file-static.
 #include "routes_client.h"
 #include "routes_common.h"
+#include "screen_json.h"
 #include "crypto.h"
 #include "config.h"
 #include "pairing.h"
@@ -13,11 +14,13 @@
 #include "session_crypto.h"
 #include "status_json.h"
 #include "app/app_state.h"
+#include "app/screen_service.h"
 #include "core/catalog.h"
 #include "core/connection_diagnostics.h"
 #include "core/controller_db.h"
 #include "core/descriptor_json.h"
 #include "core/hex.h"
+#include "core/ipv4_util.h"
 #include "core/json.h"
 #include "core/session_service.h"
 #include "core/tracked_mutex.h"
@@ -403,7 +406,7 @@ static void pairRoute(SessionService& svc, PinRotation& pins, const Request& req
 
 // Path-B poll. No device auth (not paired yet); the minted key is handed back
 // exactly once on approval (pollPairRequest clears it).
-static void pairStatusRoute(const Request& req, Response& res) {
+static void pairStatusRoute(SessionService& svc, const Request& req, Response& res) {
     const std::string deviceId = req.has_param("deviceId") ? req.get_param_value("deviceId") : "";
     if (deviceId.empty()) {
         res.status = 400;
@@ -413,6 +416,9 @@ static void pairStatusRoute(const Request& req, Response& res) {
     std::string keyHex;
     const PairRequestState st = pollPairRequest(deviceId, keyHex);
     if (st == PairRequestState::Approved) {
+        // As on the other pairing paths: a session keyed on the key this one replaces
+        // ends with it.
+        svc.closeSessionsForDevice(deviceId, CLOSE_REASON_REPLACED);
         JsonOut ok;
         ok["ok"] = true;
         ok["status"] = "approved";
@@ -747,6 +753,118 @@ static void catalogImageRoute(const Request& req, Response& res) {
     res.set_content(svg, "image/svg+xml");
 }
 
+// ---- the PC's screen ---------------------------------------------------------------
+
+static void rejectNoScreenGrant(Response& res) {
+    res.status = 403;
+    JsonOut err;
+    err["error"] = "forbidden";
+    err["code"] = "SCREEN_NOT_GRANTED";
+    replyJson(res, jsonDump(err));
+}
+
+// The device asking, when it is paired and has a session that may see the screen.
+// Nothing after an answer was written.
+static bool screenAuthed(const RouteServices& services, const Request& req, Response& res,
+                         ClientAuth& out) {
+    if (!clientAuthed(req, res, out)) return false;
+    if (services.screen != nullptr && services.svc.holdsScreenGrant(out.deviceId)) return true;
+    rejectNoScreenGrant(res);
+    return false;
+}
+
+static std::string desktopNameFor(const Request& req) {
+    const std::string locale =
+        satellite::resolveCatalogLocale(req.get_header_value("Accept-Language"));
+    const std::string langJson = readFile(g_webDir + "/lang/" + locale + ".json");
+    const std::string enJson = (locale == "en") ? langJson : readFile(g_webDir + "/lang/en.json");
+    return satellite::catalogString(langJson, enJson, "catalog.app.desktop.name");
+}
+
+static void replyScreenState(satellite::screen::ScreenService& screen, const std::string& deviceId,
+                             const Request& req, Response& res) {
+    res.set_header("Vary", "Accept-Language");
+    replyJson(res, jsonDump(satellite::screen::screenStateJson(screen.view(deviceId),
+                                                               desktopNameFor(req))));
+}
+
+static void screenStateRoute(const RouteServices& services, const Request& req, Response& res) {
+    ClientAuth auth;
+    if (!screenAuthed(services, req, res, auth)) return;
+    replyScreenState(*services.screen, auth.deviceId, req, res);
+}
+
+static void putScreenRoute(const RouteServices& services, const Request& req, Response& res) {
+    using satellite::screen::ScreenAnswer;
+    if (!g_appRunning) {
+        replyError(res, 503, "shutting down");
+        return;
+    }
+    ClientAuth auth;
+    if (!screenAuthed(services, req, res, auth)) return;
+    Json body;
+    satellite::screen::ScreenRequest request;
+    if (!jsonRequestBody(req.body, body) || !satellite::screen::parseScreenRequest(body, request)) {
+        replyError(res, 400, "app, video and audio are required; viewer must describe the viewer");
+        return;
+    }
+    satellite::screen::ScreenCaller caller{auth.deviceId, auth.device.name, auth.pairingKey,
+                                           satellite::parseIPv4Nbo(req.remote_addr)};
+    const ScreenAnswer answer = services.screen->put(caller, request);
+    sodium_memzero(caller.pairingKey.data(), caller.pairingKey.size());
+    switch (answer) {
+    case ScreenAnswer::Ok:
+        replyScreenState(*services.screen, auth.deviceId, req, res);
+        return;
+    case ScreenAnswer::UnknownApp:
+        replyError(res, 404, "unknownApp");
+        return;
+    case ScreenAnswer::UnknownTarget:
+        replyError(res, 404, "unknownTarget");
+        return;
+    case ScreenAnswer::ViewerNeeded:
+        replyError(res, 400, "viewer is required to view on this device");
+        return;
+    case ScreenAnswer::NothingPlayable:
+        replyError(res, 422, "nothingPlayable");
+        return;
+    case ScreenAnswer::NotGranted:
+        rejectNoScreenGrant(res);
+        return;
+    case ScreenAnswer::NotReady:
+        replyError(res, 503, "not ready");
+        return;
+    }
+}
+
+static void closeScreenRoute(const RouteServices& services, const Request& req, Response& res) {
+    ClientAuth auth;
+    if (!screenAuthed(services, req, res, auth)) return;
+    services.screen->close();
+    replyScreenState(*services.screen, auth.deviceId, req, res);
+}
+
+static void castTargetsRoute(const RouteServices& services, const Request& req, Response& res) {
+    ClientAuth auth;
+    if (!screenAuthed(services, req, res, auth)) return;
+    replyJson(res, jsonDump(satellite::screen::castTargetsJson(services.screen->castTargets())));
+}
+
+static void registerScreenRoutes(httplib::Server& server, const RouteServices& services) {
+    server.Get("/api/screen", [services](const Request& req, Response& res) {
+        screenStateRoute(services, req, res);
+    });
+    server.Put("/api/screen", [services](const Request& req, Response& res) {
+        putScreenRoute(services, req, res);
+    });
+    server.Delete("/api/screen", [services](const Request& req, Response& res) {
+        closeScreenRoute(services, req, res);
+    });
+    server.Get("/api/screen/targets", [services](const Request& req, Response& res) {
+        castTargetsRoute(services, req, res);
+    });
+}
+
 static httplib::Server::HandlerResponse nameClientThread(const Request&, Response&) {
     setThreadRole(ThreadRole::HttpClient);
     return httplib::Server::HandlerResponse::Unhandled;
@@ -763,7 +881,8 @@ void registerClientRoutes(httplib::Server& server, const RouteServices& services
     server.Post("/api/pair", [&svc, &pins](const Request& req, Response& res) {
         pairRoute(svc, pins, req, res);
     });
-    server.Get("/api/pair/status", pairStatusRoute);
+    server.Get("/api/pair/status",
+               [&svc](const Request& req, Response& res) { pairStatusRoute(svc, req, res); });
     server.Delete("/api/pair",
                   [&svc](const Request& req, Response& res) { selfUnpairRoute(svc, req, res); });
 
@@ -803,4 +922,5 @@ void registerClientRoutes(httplib::Server& server, const RouteServices& services
                [controllerDb](const Request& req, Response& res) {
                    mirrorStringsRoute(controllerDb, req, res);
                });
+    registerScreenRoutes(server, services);
 }

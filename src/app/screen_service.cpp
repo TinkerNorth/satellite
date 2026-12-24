@@ -265,6 +265,18 @@ ScreenDocument ScreenService::view(const std::string& deviceId) {
     return out;
 }
 
+// The viewer asks for sound and lists none this version sends. A PC with no sound to
+// give is another matter: its picture goes out silent.
+bool ScreenService::asksForSoundItCannotPlayLocked(DeviceRef caller,
+                                                   const ScreenRequest& request) const {
+    const bool wantsSound =
+        request.audio == SoundTarget::Self ||
+        (request.audio == SoundTarget::Picture && request.video == PictureTarget::Self);
+    if (!wantsSound || !request.viewer || request.viewer->maxAudioChannels != 0) return false;
+    const auto kept = streams_.find(request.keep);
+    return kept == streams_.end() || kept->second.device != caller; // keeping ignores `viewer`
+}
+
 ScreenPut ScreenService::resolveLocked(const ScreenRequest& request) const {
     ScreenPut write;
     write.app = apps_.find(request.app);
@@ -296,8 +308,16 @@ ScreenAnswer ScreenService::put(const ScreenCaller& caller, const ScreenRequest&
         device.name = caller.name;
         device.pairingKey = caller.pairingKey;
         device.ipv4 = caller.ipv4;
+        const ScreenPut resolved = resolveLocked(request);
+        // An id that is not listed is said first.
+        const bool isListed =
+            resolved.app && (request.video != PictureTarget::Cast || resolved.cast != 0);
+        if (isListed && asksForSoundItCannotPlayLocked(ref, request)) {
+            result = PutResult::NothingPlayable;
+            return {};
+        }
         const ScreenDirector::PutOutcome outcome =
-            director_.put(ref, resolveLocked(request), freshStreamIdLocked(), nowUs());
+            director_.put(ref, resolved, freshStreamIdLocked(), nowUs());
         result = outcome.result;
         return outcome.effects;
     };
@@ -879,7 +899,7 @@ ScreenCheck ScreenService::runCheck() {
     if (support.fault != MediaFault::None || support.screen.encoderCount == 0) {
         return failed("support", support.detail, support.code);
     }
-    if (picture_.stream != 0) return failed("inUse", "a device is showing the screen", 0);
+    if (picture_.stream != 0) return failed(CHECK_IN_USE, "a device is showing the screen", 0);
 
     const HostEncoder& encoder = support.screen.encoders[0];
     out.codec = encoder.codec;

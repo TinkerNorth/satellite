@@ -1,0 +1,547 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// The screen from the outside: paired devices over HTTP and UDP, the operator over
+// the admin routes, and everything between them real but the picture and the sound.
+// Who may ask, what every answer says, and that each way a session ends reaches the
+// viewer.
+#include "app/app_state.h"
+#include "core/hex.h"
+#include "core/json.h"
+#include "core/log_writer.h"
+#include "net/pairing.h"
+#include "net/pairing_service.h"
+#include "net/routes_admin.h"
+#include "net/routes_client.h"
+#include "net/session_crypto.h"
+#include "config.h" // bare platform seam: resolved per-OS by the test target
+#include "crypto.h"
+#include "loopback_server.h"
+#include "screen_host_fixture.h"
+
+#include <cstdlib>
+#include <filesystem>
+#include <map>
+#include <string_view>
+
+using namespace satellite::screen;
+using namespace satellite::screen::test;
+using namespace std::chrono_literals;
+using satellite::Json;
+using satellite::jsonBool;
+using satellite::jsonInt;
+using satellite::jsonObject;
+using satellite::jsonParse;
+using satellite::jsonStr;
+
+namespace {
+
+constexpr const char* JSON_TYPE = "application/json";
+
+struct DiscardingLogSink : satellite::ILogSink {
+    bool write(std::string_view) override { return true; }
+    bool flush() override { return true; }
+    bool rotateIfDue() override { return false; }
+    void purge() override {}
+};
+
+struct Answer {
+    int status = 0;
+    std::string body;
+    Json json;
+};
+
+Answer read(const httplib::Result& result) {
+    Answer out;
+    EXPECT(static_cast<bool>(result));
+    if (!result) return out;
+    out.status = result->status;
+    out.body = result->body;
+    jsonParse(result->body, out.json);
+    return out;
+}
+
+bool has(const std::string& text, std::string_view part) {
+    return text.find(part) != std::string::npos;
+}
+
+uint16_t freePort() { return TestSocket().port(); }
+
+// Both route tables over one screen.
+struct Pc {
+    ScreenHostFixture host{
+        {[] { return g_configStore->allowScreen(); },
+         [] { return static_cast<uint16_t>(g_configStore->current()->screenPort); }}};
+    PinRotation pins;
+    satellite::test::LoopbackServer client;
+    satellite::test::LoopbackServer admin;
+
+    explicit Pc(bool allowed = true) {
+        g_configStore->update([allowed](Config& cfg) {
+            cfg.pairedDevices.clear();
+            cfg.allowScreen = allowed;
+            cfg.screenPort = freePort();
+            return true;
+        });
+        RouteServices services{host.sessions, pins};
+        services.screen = &host.screen;
+        registerClientRoutes(client.server, services);
+        registerAdminRoutes(admin.server, services, nullptr);
+        host.screen.start();
+        EXPECT(client.start() && admin.start());
+    }
+
+    Answer adminGet(const char* path) { return read(slow(admin).Get(path)); }
+    Answer adminPost(const std::string& path, const std::string& body = "{}") {
+        return read(slow(admin).Post(path, body, JSON_TYPE));
+    }
+    Answer adminDelete(const std::string& path) { return read(slow(admin).Delete(path)); }
+
+  private:
+    static httplib::Client slow(const satellite::test::LoopbackServer& server) {
+        httplib::Client out = server.client();
+        out.set_read_timeout(15);
+        return out;
+    }
+};
+
+struct Phone {
+    Pc& pc;
+    std::string id;
+    std::string name;
+    CryptoKey key{};
+    std::string connection;
+    TestSocket socket;
+    std::unique_ptr<LossyRelay> relay;
+    std::unique_ptr<LaneViewer> viewer;
+    uint32_t stream = 0;
+
+    Phone(Pc& p, const std::string& deviceId) : pc(p), id(deviceId), name("Phone of " + deviceId) {
+        pair();
+        connect();
+    }
+    ~Phone() { viewer.reset(); }
+    Phone(const Phone&) = delete;
+    Phone& operator=(const Phone&) = delete;
+
+    void pair() {
+        randombytes_buf(key.data(), key.size());
+        upsertPairedDevice(id, name, "127.0.0.1", hexEncode(key.data(), key.size()));
+    }
+    httplib::Headers auth(const char* language = "en") const {
+        return {{"X-Device-Id", id},
+                {"X-Hmac-Proof", computeHmacProof(key.data(), id)},
+                {"Accept-Language", language}};
+    }
+    Json connect() {
+        const Answer answer = read(pc.client.client().Put(
+            "/api/connections", auth(), R"({"protocolVersion":6,"hostFeatures":{"screen":true}})",
+            JSON_TYPE));
+        connection = jsonStr(answer.json, "connectionId");
+        return jsonObject(jsonObject(answer.json, "hostFeatures"), "screen");
+    }
+
+    Answer get(const char* path = "/api/screen", const char* language = "en") const {
+        return read(pc.client.client().Get(path, auth(language)));
+    }
+    Answer put(const std::string& body) const {
+        return read(pc.client.client().Put("/api/screen", auth(), body, JSON_TYPE));
+    }
+    Answer close() const { return read(pc.client.client().Delete("/api/screen", auth())); }
+
+    std::string body(const char* video = "self", const char* audio = "picture") {
+        if (!relay) {
+            EXPECT(waitUntil([this] { return pc.host.socket.port() != 0; }));
+            relay = std::make_unique<LossyRelay>(pc.host.socket.port());
+            relay->setViewerPort(socket.port());
+        }
+        std::string out = R"({"app":"desktop","video":")" + std::string(video) + R"(","audio":")" +
+                          audio + R"(",)";
+        if (stream != 0) out += R"("keep":)" + std::to_string(stream) + ",";
+        return out + R"("viewer":{"port":)" + std::to_string(relay->hostSide()) +
+               R"(,"video":[{"codec":"av1","maxWidth":4096,"maxHeight":4096,"maxFps":240},)"
+               R"({"codec":"h264","maxWidth":1280,"maxHeight":720,"maxFps":60}],)"
+               R"("display":{"width":1920,"height":1080,"refreshHz":120},)"
+               R"("audio":{"codecs":["opus"],"maxChannels":2},)"
+               R"("aead":["chacha20poly1305"],"link":"ethernet"}})";
+    }
+    Answer ask(const std::string& what) {
+        const Answer answer = put(what);
+        if (answer.status == 200) follow(answer.json);
+        return answer;
+    }
+    void follow(const Json& state) {
+        const Json offered = jsonObject(state, "stream");
+        uint64_t streamId = 0;
+        satellite::jsonTryU64(offered, "id", streamId);
+        if (streamId == stream) return;
+        stream = static_cast<uint32_t>(streamId);
+        if (stream == 0) return; // the last viewer stays, to hear why
+        StreamOffer offer;
+        offer.id = stream;
+        offer.pairingKey = key;
+        EXPECT(hexDecode(jsonStr(offered, "salt"), offer.salt.data(), offer.salt.size()));
+        offer.reportEveryFrames = static_cast<uint32_t>(jsonInt(offered, "reportEveryFrames"));
+        viewer.reset();
+        viewer = std::make_unique<LaneViewer>(offer, socket, relay->viewerSide(), syntheticFrame);
+    }
+    bool sees() {
+        return viewer && waitUntil([&] { return viewer->frames >= 5; });
+    }
+    // Connects if it must, and plays.
+    bool shows() {
+        connect();
+        stream = 0;
+        return ask(body()).status == 200 && sees();
+    }
+    bool wasTold(EndReason reason) {
+        return viewer && waitUntil([&] { return viewer->ends > 0; }) &&
+               viewer->endReason == static_cast<uint32_t>(reason);
+    }
+};
+
+void testWhoMayAsk() {
+    TEST("no proof: 401, and a stranger learns nothing about the screen");
+    Pc pc(false);
+    Phone phone(pc, "a");
+    httplib::Client cli = pc.client.client();
+    for (const char* path : {"/api/screen", "/api/screen/targets"}) {
+        EXPECT_EQ(read(cli.Get(path)).status, 401);
+    }
+    EXPECT_EQ(read(cli.Put("/api/screen", "{}", JSON_TYPE)).status, 401);
+    EXPECT_EQ(read(cli.Delete("/api/screen")).status, 401);
+
+    TEST("switched off, or with no session: 403 SCREEN_NOT_GRANTED from every screen route");
+    const auto refused = [](const Answer& answer) {
+        EXPECT_EQ(answer.status, 403);
+        EXPECT_EQ(jsonStr(answer.json, "error"), std::string("forbidden"));
+        EXPECT_EQ(jsonStr(answer.json, "code"), std::string("SCREEN_NOT_GRANTED"));
+    };
+    const auto allRefused = [&] {
+        refused(phone.get());
+        refused(phone.get("/api/screen/targets"));
+        refused(phone.put(R"({"app":"desktop","video":"none","audio":"none"})"));
+        refused(phone.close());
+    };
+    allRefused();
+    EXPECT_EQ(pc.host.socket.port(), uint16_t{0});
+
+    TEST("the operator switches it on: the same session may ask");
+    EXPECT_EQ(pc.adminPost("/api/config", R"({"allowScreen":true})").status, 200);
+    EXPECT(waitUntil([&] { return phone.get().status == 200; }));
+    EXPECT_EQ(pc.host.epoch.current(), jsonInt(phone.get().json, "epoch"));
+    pc.host.sessions.closeSessionsForDevice("a", CLOSE_REASON_KICKED);
+    allRefused();
+}
+
+void testTheDocument() {
+    TEST("the state with nothing on: the desktop, by its name in the reader's language");
+    Pc pc;
+    Phone phone(pc, "a");
+    const std::string idle = phone.get().body;
+    EXPECT(
+        has(idle, R"("apps":[{"id":"desktop","kind":"desktop","name":"Desktop","running":true}])"));
+    EXPECT(has(idle, R"("app":null,"video":{"on":"none"},"audio":{"on":"none"},"ended":null)"));
+    const std::map<std::string, std::string> names = {{"bs", "Radna površina"},
+                                                      {"de", "Desktop"},
+                                                      {"es", "Escritorio"},
+                                                      {"fr", "Bureau"},
+                                                      {"pt-BR", "Área de trabalho"}};
+    for (const auto& [language, name] : names) {
+        EXPECT(has(phone.get("/api/screen", language.c_str()).body, "\"name\":\"" + name + "\""));
+    }
+
+    TEST("playing: the answer is the state, with a stream the viewer opens as offered");
+    const Answer playing = phone.ask(phone.body());
+    EXPECT_EQ(playing.status, 200);
+    EXPECT(has(playing.body, R"("app":{"id":"desktop","state":"running"})"));
+    EXPECT(has(playing.body, R"("video":{"on":"self"},"audio":{"on":"self"})"));
+    EXPECT(has(playing.body, R"("aead":"chacha20poly1305",)"
+                             R"("video":{"codec":"h264","width":1280,"height":720,"fps":60},)"
+                             R"("audio":{"codec":"opus","channels":2,"sampleRate":48000,)"
+                             R"("frameUs":5000},"reportEveryFrames":1,"maxFrameBytes":4194304})"));
+    const Json stream = jsonObject(playing.json, "stream");
+    EXPECT_EQ(jsonInt(stream, "port"), static_cast<long>(pc.host.socket.port()));
+    EXPECT_EQ(jsonStr(stream, "salt").size(), size_t{32});
+    EXPECT(phone.sees());
+    EXPECT_EQ(phone.viewer->wrongFrames.load(), 0U);
+
+    TEST("DELETE: the answer shows it closed, and how this device's viewing ended");
+    const Answer closed = phone.close();
+    EXPECT_EQ(closed.status, 200);
+    EXPECT(!closed.json.contains("stream"));
+    const Json ended = jsonObject(closed.json, "ended");
+    EXPECT_EQ(jsonStr(ended, "reason"), std::string("closed"));
+    EXPECT_EQ(jsonStr(ended, "app"), std::string("desktop"));
+    EXPECT_EQ(jsonInt(ended, "epoch"), jsonInt(closed.json, "epoch"));
+    EXPECT(phone.wasTold(EndReason::Closed));
+
+    TEST("no Cast device is found, and none is searched for");
+    EXPECT_EQ(phone.get("/api/screen/targets").body,
+              std::string(R"({"searching":false,"targets":[]})"));
+}
+
+void testRefusedWrites() {
+    TEST("a write that is not one: 400, and nothing changes");
+    Pc pc;
+    Phone phone(pc, "a");
+    const std::string good = phone.body();
+    const long before = jsonInt(phone.get().json, "epoch");
+    const auto without = [&good](const std::string& what, const std::string& instead) {
+        std::string out = good;
+        const size_t at = out.find(what);
+        EXPECT(at != std::string::npos);
+        return at == std::string::npos ? out : out.replace(at, what.size(), instead);
+    };
+    const std::vector<std::string> malformed = {
+        "[]",
+        "{",
+        "",
+        without(R"("app":"desktop",)", ""),
+        without(R"("video":"self")", R"("video":"here")"),
+        without(R"("video":"self")", R"("video":true)"),
+        without(R"("audio":"picture")", R"("audio":"cast:1")"),
+        without(R"("viewer":)", R"("keep":-1,"viewer":)"),
+        without(R"("viewer":)", R"("described":)"),
+        without(R"("maxFps":60)", R"("maxFps":0)"),
+        without(R"("maxWidth":1280)", R"("maxWidth":"wide")"),
+        without(R"("refreshHz":120)", R"("refreshHz":99999999999)"),
+        without(R"("viewer":{)", R"("viewer":{"port":0,"p":{},"q":{)") + "}",
+    };
+    for (const std::string& body : malformed) EXPECT_EQ(phone.put(body).status, 400);
+
+    TEST("an id the state does not list: 404, by what it was");
+    const Answer app = phone.put(without(R"("app":"desktop")", R"("app":"C:\\game.exe")"));
+    EXPECT_EQ(app.status, 404);
+    EXPECT_EQ(app.body, std::string(R"({"error":"unknownApp"})"));
+    const Answer cast = phone.put(without(R"("video":"self")", R"("video":"cast:8f3a")"));
+    EXPECT_EQ(cast.status, 404);
+    EXPECT_EQ(cast.body, std::string(R"({"error":"unknownTarget"})"));
+
+    TEST("a viewer that can play nothing this PC makes: 422");
+    const Answer nothing = phone.put(without(R"("codec":"h264")", R"("codec":"vp9")"));
+    EXPECT_EQ(nothing.status, 422);
+    EXPECT_EQ(nothing.body, std::string(R"({"error":"nothingPlayable"})"));
+    EXPECT_EQ(phone.put(without(R"(["opus"])", R"(["flac"])")).status, 422);
+    EXPECT_EQ(jsonInt(phone.get().json, "epoch"), before);
+    EXPECT_EQ(pc.host.screen.streamCount(), size_t{0});
+}
+
+void testTwoDevices() {
+    TEST("the second device takes the picture over, and neither is told who the other is");
+    Pc pc;
+    Phone first(pc, "canary-first");
+    Phone second(pc, "canary-second");
+    EXPECT(first.shows());
+    const std::string saltOfFirst = jsonStr(jsonObject(first.get().json, "stream"), "salt");
+    const uint32_t streamOfFirst = first.stream;
+    EXPECT(second.shows());
+    EXPECT(first.wasTold(EndReason::TakenOver));
+    const Answer seen = first.get();
+    EXPECT(has(seen.body, R"("video":{"on":"other"},"audio":{"on":"other"})"));
+    EXPECT_EQ(jsonStr(jsonObject(seen.json, "ended"), "reason"), std::string("takenOver"));
+    const std::string saltOfSecond = jsonStr(jsonObject(second.get().json, "stream"), "salt");
+    const auto tellsNothing = [](const std::string& body, const Phone& other,
+                                 const std::string& salt, uint32_t stream) {
+        EXPECT(!has(body, other.id) && !has(body, other.name) && !has(body, salt));
+        EXPECT(!has(body, std::to_string(stream)));
+        EXPECT(!has(body, other.connection) && !has(body, "127.0.0.1"));
+        EXPECT(!has(body, hexEncode(other.key.data(), other.key.size())));
+    };
+    tellsNothing(seen.body, second, saltOfSecond, second.stream);
+    tellsNothing(second.get().body, first, saltOfFirst, streamOfFirst);
+
+    TEST("the first takes the sound; the picture's stream is the one it was");
+    const uint32_t kept = second.stream;
+    first.stream = 0;
+    const Answer sound = first.ask(first.body("other", "self"));
+    EXPECT(has(sound.body, R"("video":{"on":"other"},"audio":{"on":"self"})"));
+    EXPECT(waitUntil([&] { return first.viewer->sounds > 20; }));
+    const Answer silent = second.get();
+    second.follow(silent.json);
+    EXPECT_EQ(second.stream, kept);
+    EXPECT(!jsonObject(silent.json, "stream").contains("audio"));
+    tellsNothing(sound.body, second, saltOfSecond, second.stream);
+
+    TEST("a targets read and a refused write say nothing of the other either");
+    tellsNothing(first.get("/api/screen/targets").body, second, saltOfSecond, second.stream);
+    tellsNothing(first.put("{}").body, second, saltOfSecond, second.stream);
+}
+
+void testEveryDoor() {
+    Pc pc;
+    Phone phone(pc, "a");
+    const auto ends = [&phone, &pc](EndReason reason) {
+        EXPECT(phone.wasTold(reason));
+        EXPECT_EQ(pc.host.screen.streamCount(), size_t{0});
+    };
+    httplib::Client cli = pc.client.client();
+    const std::string pairBody = R"({"deviceId":"a","deviceName":"Phone","protocolVersion":6,)";
+
+    TEST("the device's own DELETE of its session ends the stream");
+    EXPECT(phone.shows());
+    EXPECT_EQ(read(cli.Delete("/api/connections/" + phone.connection, phone.auth())).status, 200);
+    ends(EndReason::SessionClosed);
+
+    TEST("a kick ends it");
+    EXPECT(phone.shows());
+    EXPECT_EQ(pc.adminDelete("/api/connections/" + phone.connection).status, 200);
+    ends(EndReason::SessionClosed);
+
+    TEST("the operator's unpair ends it");
+    EXPECT(phone.shows());
+    EXPECT_EQ(pc.adminDelete("/api/devices/a").status, 200);
+    ends(EndReason::SessionClosed);
+    phone.pair();
+
+    TEST("the device's own unpair ends it");
+    EXPECT(phone.shows());
+    EXPECT_EQ(read(cli.Delete("/api/pair", phone.auth())).status, 200);
+    ends(EndReason::SessionClosed);
+    phone.pair();
+
+    const auto takeKey = [&phone](const Answer& answer) {
+        EXPECT(hexDecode(jsonStr(answer.json, "sharedKey"), phone.key.data(), phone.key.size()));
+    };
+    TEST("a rotated key ends it");
+    EXPECT(phone.shows());
+    takeKey(read(
+        cli.Post("/api/pair",
+                 pairBody + R"("hmacProof":")" + computeHmacProof(phone.key.data(), "a") + R"("})",
+                 JSON_TYPE)));
+    ends(EndReason::SessionClosed);
+
+    TEST("a pairing anew with the PC's PIN ends it");
+    EXPECT(phone.shows());
+    takeKey(read(cli.Post("/api/pair",
+                          pairBody + R"("pin":")" + pc.pins.snapshot().currentPin + R"("})",
+                          JSON_TYPE)));
+    ends(EndReason::SessionClosed);
+
+    TEST("a pairing anew that the operator accepts ends it when the new key is handed over");
+    EXPECT(phone.shows());
+    EXPECT_EQ(read(cli.Post("/api/pair", pairBody + R"("clientPin":"4821"})", JSON_TYPE)).status,
+              200);
+    EXPECT_EQ(pc.adminPost("/api/pair/respond", R"({"deviceId":"a","accept":true})").status, 200);
+    takeKey(read(cli.Get("/api/pair/status?deviceId=a")));
+    ends(EndReason::SessionClosed);
+
+    TEST("the operator's stop ends it, and the app stays");
+    EXPECT(phone.shows());
+    EXPECT_EQ(pc.adminPost("/api/screen/stop").status, 200);
+    ends(EndReason::Stopped);
+
+    TEST("the switch ends it, and the session's grant says why");
+    EXPECT(phone.shows());
+    EXPECT_EQ(pc.adminPost("/api/config", R"({"allowScreen":false})").status, 200);
+    ends(EndReason::DisabledByHost);
+    EXPECT_EQ(jsonStr(phone.connect(), "reason"), std::string("disabledByHost"));
+    EXPECT_EQ(pc.adminPost("/api/config", R"({"allowScreen":true})").status, 200);
+
+    TEST("a session replaced without the screen ends it");
+    EXPECT(waitUntil([&] { return jsonBool(phone.connect(), "granted"); }));
+    EXPECT(phone.shows());
+    EXPECT_EQ(read(cli.Put("/api/connections", phone.auth(), R"({"protocolVersion":6})", JSON_TYPE))
+                  .status,
+              200);
+    ends(EndReason::SessionClosed);
+
+    TEST("the program's end ends it");
+    EXPECT(phone.shows());
+    pc.host.sessions.closeAllSessions(CLOSE_REASON_SHUTDOWN);
+    ends(EndReason::Shutdown);
+}
+
+void testPortChange() {
+    TEST("another port waits for the stream on the old one, and is then the one offered");
+    Pc pc;
+    Phone phone(pc, "a");
+    EXPECT(phone.shows());
+    const uint16_t old = pc.host.socket.port();
+    const uint16_t next = freePort();
+    const Answer set =
+        pc.adminPost("/api/config", R"({"screenPort":)" + std::to_string(next) + "}");
+    EXPECT(!jsonBool(set.json, "screenPortRejected", true));
+    std::this_thread::sleep_for(300ms);
+    EXPECT_EQ(pc.host.socket.port(), old);
+    EXPECT_EQ(phone.viewer->ends.load(), 0U);
+    phone.close();
+    EXPECT(waitUntil([&] { return pc.host.socket.port() == next; }));
+    phone.relay.reset();
+    EXPECT(phone.shows());
+}
+
+void testTheOperator() {
+    TEST("the operator's view: the switch, who is viewing by name, and how the stream does");
+    Pc pc;
+    Phone phone(pc, "canary-device");
+    EXPECT(phone.shows());
+    const Answer view = pc.adminGet("/api/screen");
+    EXPECT_EQ(view.status, 200);
+    EXPECT(jsonBool(view.json, "allowScreen") && jsonBool(view.json, "available"));
+    EXPECT(has(view.body, R"("deviceId":"canary-device")"));
+    EXPECT(has(view.body, R"("video":{"codec":"h264","width":1280,"height":720,"fps":60})"));
+    EXPECT(has(view.body, R"("app":{"id":"desktop","state":"running"})"));
+    EXPECT(!has(view.body, "salt"));
+
+    TEST("the same document is pushed to the dashboard");
+    std::string events;
+    pc.admin.client().Get("/api/events", [&events](const char* data, size_t size) {
+        events.append(data, size);
+        return !has(events, "event: screen\n") || !events.ends_with("\n\n");
+    });
+    EXPECT(has(events, "event: screen\ndata: {\"allowScreen\":true"));
+
+    TEST("the debug counters move, and name nobody: they go into the diagnostics file");
+    const Answer debug = pc.adminGet("/api/debug");
+    const Json screen = jsonObject(debug.json, "screen");
+    EXPECT_EQ(jsonInt(screen, "streams"), 1);
+    EXPECT(jsonInt(jsonObject(screen, "lane"), "framesSent") > 0);
+    EXPECT(!has(debug.body, "canary-device"));
+    EXPECT(!has(pc.adminGet("/api/diagnostics").body, "canary-device"));
+
+    TEST("a check while a device is viewing: 409, and the viewer keeps its picture");
+    const Answer busy = pc.adminPost("/api/screen/selftest");
+    EXPECT_EQ(busy.status, 409);
+    EXPECT_EQ(jsonStr(busy.json, "error"), std::string("screenInUse"));
+    EXPECT_EQ(phone.viewer->ends.load(), 0U);
+
+    TEST("the check answers what it used, or the step that failed with its number");
+    phone.close();
+    const Answer check = pc.adminPost("/api/screen/selftest");
+    EXPECT_EQ(check.status, 200);
+    EXPECT(jsonBool(check.json, "ok") && jsonInt(check.json, "frames") > 20);
+    EXPECT(has(check.body, R"("source":{"width":1920,"height":1080,"refreshHz":60})"));
+    pc.host.picture.how = BreakablePicture::Break::Refuses;
+    const Answer failed = pc.adminPost("/api/screen/selftest");
+    EXPECT_EQ(failed.status, 200);
+    EXPECT(!jsonBool(failed.json, "ok", true));
+    EXPECT_EQ(jsonStr(failed.json, "failedStep"), std::string("encode"));
+    EXPECT_EQ(jsonInt(failed.json, "code"), -12903L);
+}
+
+} // namespace
+
+int main() {
+    if (sodium_init() < 0 || !netInit()) return 1;
+    char name[] = "/tmp/satellite-routes-XXXXXX";
+    const char* const made = mkdtemp(name);
+    if (made == nullptr) return 1;
+    const std::filesystem::path home = made;
+    setenv("HOME", made, 1);
+    setenv("XDG_CONFIG_HOME", made, 1);
+    return satellite::test::runMain("test_routes_screen", [&home] {
+        g_configStore = std::make_unique<ConfigStore>(Config{}, saveConfig);
+        g_appRunning = true;
+        g_webDir = WEB_DIR;
+        logWriter().start(std::make_unique<DiscardingLogSink>());
+        testWhoMayAsk();
+        testTheDocument();
+        testRefusedWrites();
+        testTwoDevices();
+        testEveryDoor();
+        testPortChange();
+        testTheOperator();
+        logWriter().stop();
+        g_configStore.reset();
+        satellite::test::removeTestDir(home);
+    });
+}

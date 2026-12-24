@@ -7,11 +7,13 @@
 #include "admin_json.h"
 #include "event_stream.h"
 #include "routes_common.h"
+#include "screen_json.h"
 #include "crypto.h"
 #include "config.h"
 #include "pairing.h"
 #include "pairing_service.h"
 #include "adapters/crash_adapter.h"
+#include "app/screen_service.h"
 #include "core/config_effects.h"
 #include "core/config_json.h"
 #include "core/config_patch.h"
@@ -306,14 +308,15 @@ static bool patchConfig(Config& cfg, const Json& body, ConfigPatchOutcome& outco
 // The form's patch, published in one update so a concurrent reader never sees
 // half a POST. The response echoes the port in force, which after a rejection
 // is the one that was already stored.
-static void configRoute(SessionService& svc, ConfigEffects& effects, const Request& req,
+static void configRoute(const RouteServices& services, ConfigEffects& effects, const Request& req,
                         Response& res) {
     const Json body = parseBody(req.body);
     ConfigPatchOutcome patch;
     const std::shared_ptr<const Config> cfg =
         g_configStore->update([&](Config& next) { return patchConfig(next, body, patch); });
-    svc.notifyMousePolicyChanged();
-    svc.notifyScreenPolicyChanged();
+    services.svc.notifyMousePolicyChanged();
+    services.svc.notifyScreenPolicyChanged();
+    if (services.screen != nullptr) services.screen->settingsChanged();
     effects.apply(*g_configStore);
     logMsg(LogLevel::INFO, "web", configPatchLogLine(*cfg, patch));
     JsonOut resp;
@@ -486,8 +489,9 @@ static void capabilitiesRoute(const SessionService& svc, const Request&, Respons
 
 // The /api/debug fields. `maxUs` is the loop figure the caller read; the
 // route reads and resets it, the diagnostics file only reads it.
-static StatusFields readDebugFields(SessionService& svc, const httplib::Server* clientApi,
+static StatusFields readDebugFields(const RouteServices& services, const httplib::Server* clientApi,
                                     uint64_t maxUs) {
+    SessionService& svc = services.svc;
     StatusFields f;
     f.backend = backendJsonObj(probeBackend());
     f.backendAvailable = svc.isBackendAvailable();
@@ -504,14 +508,15 @@ static StatusFields readDebugFields(SessionService& svc, const httplib::Server* 
     readWireStatus(f);
     f.audio = svc.audioCounts();
     f.pointer = svc.pointerCounts();
+    if (services.screen != nullptr) f.screen = satellite::screen::screenDebugJson(*services.screen);
     return f;
 }
 
-static void debugRoute(SessionService& svc, const httplib::Server* clientApi, const Request&,
-                       Response& res) {
+static void debugRoute(const RouteServices& services, const httplib::Server* clientApi,
+                       const Request&, Response& res) {
     // Read-and-reset: the figure is the worst loop since the last look.
     const uint64_t maxUs = g_maxLoopUs.exchange(0, std::memory_order_relaxed);
-    replyJson(res, buildDebugJson(readDebugFields(svc, clientApi, maxUs)));
+    replyJson(res, buildDebugJson(readDebugFields(services, clientApi, maxUs)));
 }
 
 static JsonOut planLanesJson(const std::vector<satellite::FeedbackLane>& lanes) {
@@ -650,11 +655,49 @@ static void diagnosticsRoute(const RouteServices& services, const httplib::Serve
     if (services.controllerDb != nullptr) in.controllerDb = services.controllerDb->status();
     readDiagnosticsSessions(svc, *cfg, in);
     const uint64_t maxUs = g_maxLoopUs.load(std::memory_order_relaxed);
-    satellite::jsonParse(buildDebugJson(readDebugFields(svc, clientApi, maxUs)), in.debug);
+    satellite::jsonParse(buildDebugJson(readDebugFields(services, clientApi, maxUs)), in.debug);
     satellite::jsonParse(buildBackendStatusJson(), in.backends);
     satellite::jsonParse(satellite::serializeConfig(*cfg), in.config);
     in.log = recentLogLines();
     replyJson(res, jsonDump(satellite::buildDiagnosticsBundle(in)));
+}
+
+static void replyNoScreen(Response& res) { replyError(res, 503, "screen unavailable"); }
+
+static void replyScreenOverview(satellite::screen::ScreenService& screen, Response& res) {
+    replyJson(res, jsonDump(satellite::screen::screenOverviewJson(screen.overview())));
+}
+
+static void screenRoute(satellite::screen::ScreenService* screen, Response& res) {
+    if (screen == nullptr) {
+        replyNoScreen(res);
+        return;
+    }
+    replyScreenOverview(*screen, res);
+}
+
+static void stopScreenRoute(satellite::screen::ScreenService* screen, Response& res) {
+    if (screen == nullptr) {
+        replyNoScreen(res);
+        return;
+    }
+    screen->stopShowing();
+    logMsg(LogLevel::INFO, "screen", "The operator stopped the picture and the sound");
+    replyScreenOverview(*screen, res);
+}
+
+// A failed check is an answer, not an error: 200 with the step and its number.
+static void checkScreenRoute(satellite::screen::ScreenService* screen, Response& res) {
+    if (screen == nullptr) {
+        replyNoScreen(res);
+        return;
+    }
+    const satellite::screen::ScreenCheck check = screen->check();
+    if (check.failedStep == satellite::screen::CHECK_IN_USE) {
+        replyError(res, 409, "screenInUse");
+        return;
+    }
+    replyJson(res, jsonDump(satellite::screen::screenCheckJson(check)));
 }
 
 static void connectionsRoute(SessionService& svc, const Request&, Response& res) {
@@ -704,6 +747,10 @@ static std::string sseTick(const RouteServices& services) {
     if (services.updates != nullptr) {
         frame += sseEvent("update", buildUpdateJson(services.updates->snapshot()));
     }
+    if (services.screen != nullptr) {
+        frame += sseEvent(
+            "screen", jsonDump(satellite::screen::screenOverviewJson(services.screen->overview())));
+    }
     // Pushed each tick so the countdown ticks and a fresh tab sees current
     // state without a parallel /api/pin/status poll.
     frame += sseEvent("pin", buildPinJson(services.pins));
@@ -746,8 +793,8 @@ void registerAdminRoutes(httplib::Server& server, const RouteServices& services,
                [&svc](const Request& req, Response& res) { statusRoute(svc, req, res); });
     server.Get("/api/netinfo", netinfoRoute);
     server.Post("/api/network/allow-public", allowPublicRoute);
-    server.Post("/api/config", [&svc, effects](const Request& req, Response& res) {
-        configRoute(svc, *effects, req, res);
+    server.Post("/api/config", [services, effects](const Request& req, Response& res) {
+        configRoute(services, *effects, req, res);
     });
     server.Get("/api/version",
                [updates](const Request& req, Response& res) { versionRoute(updates, req, res); });
@@ -794,8 +841,8 @@ void registerAdminRoutes(httplib::Server& server, const RouteServices& services,
                   [&svc](const Request& req, Response& res) { unpairDeviceRoute(svc, req, res); });
     server.Get("/api/server/capabilities",
                [&svc](const Request& req, Response& res) { capabilitiesRoute(svc, req, res); });
-    server.Get("/api/debug", [&svc, clientApi](const Request& req, Response& res) {
-        debugRoute(svc, clientApi, req, res);
+    server.Get("/api/debug", [services, clientApi](const Request& req, Response& res) {
+        debugRoute(services, clientApi, req, res);
     });
     server.Get("/api/connections",
                [&svc](const Request& req, Response& res) { connectionsRoute(svc, req, res); });
@@ -813,6 +860,13 @@ void registerAdminRoutes(httplib::Server& server, const RouteServices& services,
     server.Post("/api/controller-db/check", [controllerDb](const Request& req, Response& res) {
         controllerDbCheckRoute(controllerDb, req, res);
     });
+    satellite::screen::ScreenService* const screen = services.screen;
+    server.Get("/api/screen",
+               [screen](const Request&, Response& res) { screenRoute(screen, res); });
+    server.Post("/api/screen/stop",
+                [screen](const Request&, Response& res) { stopScreenRoute(screen, res); });
+    server.Post("/api/screen/selftest",
+                [screen](const Request&, Response& res) { checkScreenRoute(screen, res); });
     server.Get("/api/logs", logsRoute);
     serveEventStreams(server, "/api/events", streams);
 }

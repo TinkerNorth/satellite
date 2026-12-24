@@ -124,9 +124,11 @@ struct ScreenOverview {
     CastSearch castDevices;
 };
 
+inline constexpr const char* CHECK_IN_USE = "inUse";
+
 struct ScreenCheck {
     bool ok = false;
-    std::string failedStep; // support, capture, encode, or inUse
+    std::string failedStep; // support, capture, encode, or CHECK_IN_USE
     std::string detail;     // the platform's words
     int64_t code = 0;       // and its number
     HostScreen screen;
@@ -201,6 +203,7 @@ class ScreenService final : public IScreenSessionsPort {
     uint32_t freshStreamIdLocked() const;
     void applyLocked(const ScreenEffects& effects);
     void makeStreamLocked(const ScreenEffect& effect);
+    bool asksForSoundItCannotPlayLocked(DeviceRef caller, const ScreenRequest& request) const;
     ScreenPut resolveLocked(const ScreenRequest& request) const;
     bool hasRoomLocked() const;
 

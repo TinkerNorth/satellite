@@ -50,6 +50,7 @@ static StatusFields makeFields() {
     f.authNotPaired = 4;
     f.authBadProof = 2;
     f.sessionsReaped = 5;
+    f.screen["streams"] = 1;
 
     JsonOut backend;
     backend["kind"] = "vigem";
@@ -243,7 +244,7 @@ static void test_debug_exact_shape() {
             R"("speakerEncodeFailed":0,"speakerLockContended":3,"hapticSent":0,"hapticSilenceSuppressed":0,)"
             R"("hapticEncodeFailed":0,"hapticLockContended":0,"hapticReducedToRumble":0},)"
             R"("pointer":{"injected":77,"refused":3},"auth":{"notPaired":4,)"
-            R"("badProof":2},"sessionsReaped":5})"));
+            R"("badProof":2},"sessionsReaped":5,"screen":{"streams":1}})"));
 }
 
 static void test_sse_exact_shape() {
