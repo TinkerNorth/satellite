@@ -59,9 +59,9 @@ class Bits {
     std::vector<bool> bits_;
 };
 
-const Bytes H264_PICTURE = fromHex("0000016588840021");
-const Bytes HEVC_PICTURE = fromHex("0000012601af0921");
-const Bytes START = fromHex("00000001");
+Bytes h264Picture() { return fromHex("0000016588840021"); }
+Bytes hevcPicture() { return fromHex("0000012601af0921"); }
+Bytes startCode() { return fromHex("00000001"); }
 
 Bytes operator+(const Bytes& a, const Bytes& b) {
     Bytes out = a;
@@ -140,7 +140,7 @@ struct H264Set {
         return b.escaped();
     }
     Reordering found() const {
-        return whatReordering(VideoCodec::H264, START + nal() + H264_PICTURE);
+        return whatReordering(VideoCodec::H264, startCode() + nal() + h264Picture());
     }
 };
 
@@ -171,7 +171,7 @@ struct HevcSet {
         return b.escaped();
     }
     Reordering found() const {
-        return whatReordering(VideoCodec::Hevc, START + nal() + HEVC_PICTURE);
+        return whatReordering(VideoCodec::Hevc, startCode() + nal() + hevcPicture());
     }
 };
 
@@ -226,7 +226,7 @@ void testH264() {
     const Bytes nal = whole.nal();
     for (size_t size = 1; size < nal.size(); size++) {
         const Bytes cut(nal.begin(), nal.begin() + static_cast<std::ptrdiff_t>(size));
-        EXPECT(whatReordering(VideoCodec::H264, START + cut + H264_PICTURE) !=
+        EXPECT(whatReordering(VideoCodec::H264, startCode() + cut + h264Picture()) !=
                Reordering::SaysNone);
     }
     H264Set tooMany;
@@ -275,7 +275,7 @@ void testHevc() {
     const Bytes nal = HevcSet{}.nal();
     for (size_t size = 1; size < nal.size() - 4; size++) {
         const Bytes cut(nal.begin(), nal.begin() + static_cast<std::ptrdiff_t>(size));
-        EXPECT(whatReordering(VideoCodec::Hevc, START + cut + HEVC_PICTURE) !=
+        EXPECT(whatReordering(VideoCodec::Hevc, startCode() + cut + hevcPicture()) !=
                Reordering::SaysNone);
     }
 
@@ -288,29 +288,32 @@ void testHevc() {
 void testAccessUnit() {
     TEST("no parameter set, one after the picture, no bytes at all");
     const Bytes set = H264Set{}.nal();
-    expectFound(whatReordering(VideoCodec::H264, H264_PICTURE), Reordering::NoParameterSet);
-    expectFound(whatReordering(VideoCodec::H264, H264_PICTURE + START + set),
+    expectFound(whatReordering(VideoCodec::H264, h264Picture()), Reordering::NoParameterSet);
+    expectFound(whatReordering(VideoCodec::H264, h264Picture() + startCode() + set),
                 Reordering::NoParameterSet);
     expectFound(whatReordering(VideoCodec::H264, {}), Reordering::NoParameterSet);
-    expectFound(whatReordering(VideoCodec::Hevc, START), Reordering::NoParameterSet);
-    expectFound(whatReordering(VideoCodec::Hevc, START + HevcSet{}.nal()), Reordering::SaysNone);
+    expectFound(whatReordering(VideoCodec::Hevc, startCode()), Reordering::NoParameterSet);
+    expectFound(whatReordering(VideoCodec::Hevc, startCode() + HevcSet{}.nal()),
+                Reordering::SaysNone);
 
     TEST("a set of the other codec is none");
-    expectFound(whatReordering(VideoCodec::Hevc, START + set + HEVC_PICTURE),
+    expectFound(whatReordering(VideoCodec::Hevc, startCode() + set + hevcPicture()),
                 Reordering::NoParameterSet);
 
     TEST("other units in front, either start code, and zeros behind a unit change nothing");
     const Bytes delimiter = fromHex("0000000109f0");
     const Bytes shortStart = fromHex("000001");
     const Bytes zeros = fromHex("000000");
-    expectFound(whatReordering(VideoCodec::H264, delimiter + shortStart + set + zeros + START +
-                                                     fromHex("68ce3c80") + H264_PICTURE),
+    expectFound(whatReordering(VideoCodec::H264, delimiter + shortStart + set + zeros +
+                                                     startCode() + fromHex("68ce3c80") +
+                                                     h264Picture()),
                 Reordering::SaysNone);
 
     TEST("every set has to say it");
     H264Set second;
     second.restrictions = false;
-    expectFound(whatReordering(VideoCodec::H264, START + set + START + second.nal() + H264_PICTURE),
+    expectFound(whatReordering(VideoCodec::H264,
+                               startCode() + set + startCode() + second.nal() + h264Picture()),
                 Reordering::NotSaid);
 
     TEST("every finding has a name of its own");
@@ -354,8 +357,8 @@ void testWrittenByEncoders() {
                   Reordering::Allowed},
          }) {
         TEST(c.what);
-        const Bytes picture = c.codec == VideoCodec::H264 ? H264_PICTURE : HEVC_PICTURE;
-        expectFound(whatReordering(c.codec, START + fromHex(c.set) + picture), c.found);
+        const Bytes picture = c.codec == VideoCodec::H264 ? h264Picture() : hevcPicture();
+        expectFound(whatReordering(c.codec, startCode() + fromHex(c.set) + picture), c.found);
     }
 }
 
