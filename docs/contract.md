@@ -1235,8 +1235,10 @@ TV shows the picture, and neither knows the other.
   list of things to start, not a feature the client must understand. `name` is the
   host's display text, localized with `Accept-Language` where it is a common word;
   product names are never translated. `running` is true while the PC sees that app
-  running, whoever started it. `desktop` is always listed and always running; the
-  other two are listed only while the PC finds them installed.
+  running, whoever started it. `closing` is true while the PC has asked that app to
+  close and waits for it to exit, at most 10 s; it is left out otherwise. `desktop`
+  is always listed and always running; the other two are listed only while the PC
+  finds them installed.
 - `app` is the **current app**: the one the picture follows, or `null`. `state` is
   `starting` (asked to start, not seen running yet) or `running`. When the current
   app exits, the picture and the sound stop on every device, `app` becomes `null`
@@ -1255,8 +1257,9 @@ TV shows the picture, and neither knows the other.
   which moves the epoch as any change does: a client shows what it reads and never
   has to judge an ending's age. An ending the device asked for is not recorded for
   it: when its own write leaves neither the picture nor the sound on it, or its own
-  `DELETE` closes the app, its `ended` stays `null`, so no client has to tell its own
-  stop from another's. Reasons are the END reasons below, as strings.
+  `DELETE` stops an app that was still starting, its `ended` stays `null`, so no
+  client has to tell its own stop from another's. Reasons are the END reasons below,
+  as strings.
 
 ### Write: `PUT /api/screen`
 
@@ -1291,7 +1294,11 @@ stop the picture.
 - `audio` (required) says where the sound goes: `picture` (wherever the picture is,
   the usual answer), `self`, `none`, or `other` (leave it on the other device it is
   on). So a phone takes the sound of a picture a TV shows with `"video": "other",
-  "audio": "self"`, and hands it back with `"audio": "picture"`.
+  "audio": "self"`, and hands it back with `"audio": "picture"`. A device that took
+  the sound and is then lost hands it back the same way: when its stream ends without
+  its asking (`viewerLost`, or its session ends), the sound returns to where the
+  picture is, so a TV never goes silent because a phone left. Where the picture's
+  viewer cannot play sound, it stops.
 - A client reads the state, changes what the person asked for and sends the rest
   back as it read it; `other` with no other device there settles as `none`. This
   keeps the write whole and lets no client name another.
@@ -1344,13 +1351,20 @@ offers a new one in the state; the client reads it and opens it. A stream does g
 or lose its sound as the sound moves between devices: the host starts or stops
 AUDIO on it, and `stream.audio` in the state says which.
 
-### Close: `DELETE /api/screen`
+### Close an app: `DELETE /api/screen/apps/{id}`
 
-Asks the current app to close, and stops the picture and the sound on every device
-(END `closed`). 200 with the state. The app is asked, never killed: one that stays
-open stays `running` in the state and stays the current app until it exits. An app
-that was still `starting` stops being the current app at once. With `desktop`
-current there is nothing to close and this only stops the picture.
+Asks that app to close. 200 with the state. Nothing else changes: the picture and
+the sound stay where they are, so a person can see and answer what the app asks
+before it goes. The app is asked, never killed. While the PC waits for it the app's
+entry carries `"closing": true`; one that is still running 10 s later loses the flag
+and stays `running`, and may be asked again. When the app exits, what follows is
+what follows any exit: if it was the current app, the picture and the sound stop on
+every device (END `appExited`), the asking device included.
+
+An app that is still `starting` stops being the current app at once, and the picture
+and the sound stop (END `closed`); nothing is recorded for the device that asked.
+Closing an app that is not running changes nothing. `desktop` cannot be closed: 400.
+An id the PC does not list is 404 `{"error":"unknownApp"}`.
 
 ### Cast devices: `GET /api/screen/targets`
 
@@ -1364,6 +1378,21 @@ starts or extends a search of a few seconds, and `searching` says whether one is
 running, so a picker reads again every 2 s while it is open. `id` is opaque and
 stable for a device. The PC is the Cast sender: it starts the Dish Cast receiver on
 the device and sends the picture to it. A client only names the target.
+
+Before it starts anything on a device, the PC makes it prove that it is a genuine
+Cast device (Cast device authentication). One that cannot is sent nothing, and the
+picture ends with `viewerFailed`.
+
+A picture on a Cast device is the viewing of the device that sent it there. When it
+ends for a reason that device did not ask for, that device's `ended` says so, by the
+rules of a viewing of its own: nothing is recorded for an ending the device asked
+for, the record is cleared when the device views again, and it lapses after 10
+minutes. The picture does not depend on that device's session: the PC is the sender,
+so the device may sleep, roam or leave and the TV keeps playing, until the app
+exits, a device or the operator stops the picture or takes it over, the PC's capture
+or encoder fails, the TV is lost or says it cannot play, or the person at the TV
+leaves the receiver (`stopped`). The operator kicking or unpairing the device that
+sent it ends it too (`stopped`).
 
 ### Screen state notice (0x0018) and the heartbeat
 
@@ -1460,7 +1489,11 @@ clocks to agree.
 
 **Frames, shards and parity.** A frame is one encoded picture: an Annex B byte
 stream for both codecs, with its parameter sets in front of every keyframe, no
-B-frames and no reordering, so decode order is display order. `frame` starts at 1
+B-frames and no reordering, so decode order is display order. The stream says so
+itself, because a decoder that is not told holds pictures back: an H.264 sequence
+parameter set carries bitstream restrictions with `max_num_reorder_frames` 0 and
+`max_dec_frame_buffering` no larger than the reference frames in use, and an HEVC
+one carries `sps_max_num_reorder_pics` 0. A viewer may rely on it. `frame` starts at 1
 and rises by one for each frame sent. The host cuts a frame into `dataShards` equal
 shards and adds parity shards computed over them:
 
@@ -1617,7 +1650,7 @@ on the device that asked for the ending, where it stays `null`.
 |--------|--------|---------|
 | 1 | `appExited` | The current app exited |
 | 2 | `launchFailed` | The app could not be started |
-| 3 | `closed` | A device closed the app (DELETE) |
+| 3 | `closed` | A device closed the app before it had started |
 | 4 | `stopped` | A device or the operator stopped the picture or the sound |
 | 5 | `takenOver` | Another device took it |
 | 6 | `disabledByHost` | The operator turned `allowScreen` off |
@@ -1627,6 +1660,7 @@ on the device that asked for the ending, where it stays `null`.
 | 10 | `sessionClosed` | The viewer's session ended |
 | 11 | `shutdown` | Satellite is shutting down |
 | 12 | `restarted` | The stream was replaced; the state holds the new one |
+| 13 | `viewerFailed` | The viewer said it cannot play the picture, or a Cast device did not prove it is one |
 
 A client that meets a reason it does not know treats it as `stopped`.
 
@@ -1846,7 +1880,8 @@ Version history:
 - **6**: The PC's screen, sound and apps (see Screen, sound and apps): the
   `hostFeatures.screen` request and grant with the host `allowScreen` toggle (default
   off), `host.screen` and `host.sound` in capabilities and the catalog, the routes
-  `GET`/`PUT`/`DELETE /api/screen` and `GET /api/screen/targets`, the 403 answer, the
+  `GET`/`PUT /api/screen`, `DELETE /api/screen/apps/{id}` and
+  `GET /api/screen/targets`, the 403 answer, the
   media lane on the screen port (default 9880) with its own keys and packet format,
   HEARTBEAT 0x0002 carrying the client's screen epoch for sessions that hold the
   grant, and SCREEN_STATE 0x0018. Nothing a session at 1..5 sends or receives changed:
