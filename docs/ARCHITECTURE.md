@@ -2180,11 +2180,12 @@ each tail.
 | Parity per block, at least | 2 shards | Most losses on a home network are one or two datagrams; the contract's floor |
 | For the measured loss | twice the expected losses of a block, over the 2 | A block's losses scatter around the expected number; twice it leaves few blocks short |
 | For runs | the longest run of the last second over the blocks | Consecutive shards sit in different blocks, so a run divides among them |
-| Parity per block, at most | its data shards | The contract's limit. A frame of one shard therefore gets 1, not 2 |
+| Parity per block, at most | its data shards, or 2 where that is more | The contract's limit. A frame of one shard, the common case on a still desktop, keeps its floor of 2 |
 | Loss window | 2 s | Long enough to count a 1% loss, short enough to forget a passing one |
 | Repair margin | 2 ms | The contract's: the viewer needs 1 ms to call a frame late, and the shards have to be made and decoded |
 | Frames that can be repaired | 4 | A repair that fits in a frame interval is for a frame at most this old. It is also how many frames' bytes the sender keeps |
 | Keyframe spacing | 250 ms | The contract's |
+| A keyframe that never arrived | the next one gets half the bytes, down to a 32nd | A buffer that carries every ordinary frame can be too short for a keyframe's burst, and the same burst again would be lost again |
 
 A loss reported while the path shows a queue is that queue overflowing. It lowers
 the bitrate and is not counted for parity.
@@ -2202,6 +2203,9 @@ encoder.
 | Evidence for a cut | 2 late frames in a row, or loss with a rising queue over half of "late" | One late frame can be a radio gap |
 | Draining | the queue fell by a quarter of the time between the two sends | Frames held by one gap arrive together, so each waited an interval less than the one before. A queue the rate feeds does not empty like that, so draining frames are no evidence |
 | Loss with no frame timed | a cut, when the round trip is a frame interval over its shortest | A path that collapsed completes no frame, so there is no timing to read. A flight the path keeps up with is through within its interval |
+| Slow path with no delay | the capacity and the last 2 samples are under the rate: a cut to 90% of the capacity | A buffer about a frame long empties between frames, so its delay never rises. Two samples, because one can be a radio gap inside a frame |
+| Loss that stays | 10% over a second, and at least 5% in each eighth of it: a cut to 85%, again after each further second | Parity answers loss first; this is for a path parity cannot make whole. One outage is not in every eighth, so it cuts nothing |
+| Loss of whole flights | 25% in 2 spans of 125 ms, sending near the full rate: a cut to 90% of the share that arrived | A buffer shorter than a flight completes no frame, so there is no sample to read; what arrived is the measure |
 | A cut goes to | the lower of 85% of the rate and 90% of the capacity | A step that empties a small queue in a few frames, and straight under the capacity when that is known to be lower |
 | Between cuts | a round trip and a frame | The effect of a cut is in no report before that |
 | Capacity | the 25th percentile of the last 16 samples, from frames of 8 datagrams or more | Wi-Fi delivers aggregated bursts, so one sample can be far too high; 4 low samples are enough to follow a drop |

@@ -91,9 +91,12 @@ class PathEstimator {
     // Loss since the report before; nothing for the first one, which only gives
     // the counts to measure from.
     std::optional<LossSample> onReport(const ReportMessage& report, uint64_t nowUs) noexcept;
-    // The queue in front of this frame, in microseconds over the baseline.
-    uint32_t onFrameTiming(const FrameTiming& timing, const FlightTiming& flight,
-                           uint64_t nowUs) noexcept;
+    struct FrameReading {
+        uint32_t queueUs = 0;                // in front of this frame, over the baseline
+        std::optional<uint64_t> capacityBps; // this frame's own sample
+    };
+    FrameReading onFrameTiming(const FrameTiming& timing, const FlightTiming& flight,
+                               uint64_t nowUs) noexcept;
 
     std::optional<uint32_t> roundTripUs() const noexcept { return roundTripUs_; }
     // The newest round trip over the shortest of the last 10 s: the queue as a

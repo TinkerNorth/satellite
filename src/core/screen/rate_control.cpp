@@ -15,11 +15,19 @@ constexpr uint32_t LATE_FRAMES_TO_CUT = 2;
 constexpr uint32_t DRAINING_DIVISOR = 4;
 constexpr uint64_t CUT_KEEPS_PERCENT = 85;
 constexpr uint64_t CUT_OF_CAPACITY_PERCENT = 90;
+constexpr uint32_t SLOW_SAMPLES_TO_CUT = 2;
 constexpr uint64_t CLIMB_LIMIT_OF_CAPACITY_PERCENT = 60;
 constexpr uint64_t CLIMB_PERCENT_PER_SECOND = 4;
 constexpr uint64_t CLIMB_STEP_MAX_US = 100'000;
 constexpr uint64_t US_PER_SECOND = 1'000'000;
 constexpr uint64_t PERCENT = 100;
+
+constexpr uint64_t BITS_PER_BYTE = 8;
+
+constexpr uint64_t LOSS_SPAN_US = 125'000;
+constexpr uint64_t LOSS_HIGH_PERCENT = 10;
+constexpr uint64_t LOSS_PRESENT_PERCENT = 5;
+constexpr uint64_t LOSS_OVERFLOW_PERCENT = 25;
 
 constexpr uint32_t PARITY_MIN_PER_BLOCK = 2;
 constexpr double PARITY_OVER_EXPECTED_LOSS = 2.0;
@@ -49,15 +57,86 @@ bool BitrateController::readEvidence(const FrameEvidence& evidence) noexcept {
     return lateRun_ >= LATE_FRAMES_TO_CUT || (evidence.loss && rising);
 }
 
-void BitrateController::cut(std::optional<uint64_t> capacityBps, uint32_t roundTripUs,
-                            uint64_t nowUs) noexcept {
+void BitrateController::lowerTo(uint64_t bitsPerSecond, uint32_t roundTripUs,
+                                uint64_t nowUs) noexcept {
     // The effect of a cut is not in a report before then.
     const uint64_t settleUs = uint64_t{roundTripUs} + limits_.frameIntervalUs;
     if (lastCutUs_ && nowUs - *lastCutUs_ < settleUs) return;
     lastCutUs_ = nowUs;
+    bitsPerSecond_ = std::max(std::min(bitsPerSecond, bitsPerSecond_), limits_.floorBps);
+    // What was lost at the rate before says nothing about this one.
+    spanCount_ = 0;
+    span_ = {};
+    spanStartUs_ = nowUs;
+}
+
+void BitrateController::cut(std::optional<uint64_t> capacityBps, uint32_t roundTripUs,
+                            uint64_t nowUs) noexcept {
     uint64_t lower = bitsPerSecond_ * CUT_KEEPS_PERCENT / PERCENT;
     if (capacityBps) lower = std::min(lower, *capacityBps * CUT_OF_CAPACITY_PERCENT / PERCENT);
-    bitsPerSecond_ = std::max(lower, limits_.floorBps);
+    lowerTo(lower, roundTripUs, nowUs);
+}
+
+// The estimate is a percentile of older samples too, so a sample above the rate
+// says that the slow moment it remembers has passed.
+bool BitrateController::underMeasuredCapacity(const FrameEvidence& evidence,
+                                              std::optional<uint64_t> capacityBps) noexcept {
+    if (evidence.capacitySampleBps) {
+        slowRun_ = *evidence.capacitySampleBps < bitsPerSecond_ ? slowRun_ + 1 : 0;
+    }
+    return slowRun_ >= SLOW_SAMPLES_TO_CUT && capacityBps && *capacityBps < bitsPerSecond_;
+}
+
+bool BitrateController::LossSpan::atLeast(uint64_t percent) const noexcept {
+    if (expected == 0 || lost <= 0) return false;
+    return static_cast<uint64_t>(lost) * PERCENT >= expected * percent;
+}
+
+// A second of it: high as a whole, and there in every eighth of the second, which
+// one outage however long is not.
+bool BitrateController::lossHeld() const noexcept {
+    if (spanCount_ < LOSS_SPANS) return false;
+    LossSpan second;
+    for (const LossSpan& span : spans_) {
+        if (!span.atLeast(LOSS_PRESENT_PERCENT)) return false;
+        second.expected += span.expected;
+        second.lost += span.lost;
+    }
+    return second.atLeast(LOSS_HIGH_PERCENT);
+}
+
+void BitrateController::readLossSpan(uint32_t roundTripUs, uint64_t nowUs) noexcept {
+    const uint64_t lastedUs = nowUs - *spanStartUs_;
+    std::move_backward(spans_.begin(), spans_.end() - 1, spans_.end());
+    spans_.front() = span_;
+    spanCount_ = std::min(spanCount_ + 1, LOSS_SPANS);
+    const LossSpan& newest = spans_[0];
+    const LossSpan& before = spans_[1];
+    const uint64_t sentBps = newest.bytes * BITS_PER_BYTE * US_PER_SECOND / lastedUs;
+    span_ = {};
+    spanStartUs_ = nowUs;
+
+    // Two spans that lost a quarter of flights near the full rate: what arrived is
+    // what the path carries, and no completed frame is left to measure it with.
+    const bool nearRate = sentBps * 2 >= bitsPerSecond_;
+    if (spanCount_ >= 2 && nearRate && newest.atLeast(LOSS_OVERFLOW_PERCENT) &&
+        before.atLeast(LOSS_OVERFLOW_PERCENT)) {
+        const uint64_t arrived =
+            newest.expected - std::min(newest.expected, static_cast<uint64_t>(newest.lost));
+        const uint64_t carriedBps = bitsPerSecond_ * arrived / newest.expected;
+        lowerTo(carriedBps * CUT_OF_CAPACITY_PERCENT / PERCENT, roundTripUs, nowUs);
+    } else if (lossHeld()) {
+        lowerTo(bitsPerSecond_ * CUT_KEEPS_PERCENT / PERCENT, roundTripUs, nowUs);
+    }
+}
+
+void BitrateController::onLoss(const LossEvidence& evidence, uint32_t roundTripUs,
+                               uint64_t nowUs) noexcept {
+    if (!spanStartUs_) spanStartUs_ = nowUs;
+    span_.expected += evidence.expected;
+    span_.lost += evidence.lost;
+    span_.bytes += uint64_t{evidence.expected} * evidence.datagramBytes;
+    if (nowUs - *spanStartUs_ >= LOSS_SPAN_US) readLossSpan(roundTripUs, nowUs);
 }
 
 void BitrateController::climb(std::optional<uint64_t> capacityBps, uint64_t nowUs) noexcept {
@@ -74,8 +153,11 @@ void BitrateController::climb(std::optional<uint64_t> capacityBps, uint64_t nowU
 
 void BitrateController::onFrame(const FrameEvidence& evidence, std::optional<uint64_t> capacityBps,
                                 uint32_t roundTripUs, uint64_t nowUs) noexcept {
+    const bool slow = underMeasuredCapacity(evidence, capacityBps);
     if (readEvidence(evidence)) {
         cut(capacityBps, roundTripUs, nowUs);
+    } else if (slow) {
+        lowerTo(*capacityBps * CUT_OF_CAPACITY_PERCENT / PERCENT, roundTripUs, nowUs);
     } else if (!congested_) {
         climb(capacityBps, nowUs);
     }
@@ -97,7 +179,8 @@ uint32_t parityPerBlock(const ParityNeeds& needs, uint32_t blocks,
     const double expectedLoss = needs.lossRate * smallestBlock * PARITY_OVER_EXPECTED_LOSS;
     const uint32_t forRate = PARITY_MIN_PER_BLOCK + static_cast<uint32_t>(std::ceil(expectedLoss));
     const uint32_t forRun = ceilDiv(needs.longestLossRun, blocks);
-    return std::min(std::max(forRate, forRun), smallestBlock);
+    // The contract's limit, which leaves a frame of one shard its floor.
+    return std::min(std::max(forRate, forRun), std::max(smallestBlock, PARITY_MIN_PER_BLOCK));
 }
 
 uint32_t parityShardsFor(const ShardPlan& plan, const ParityNeeds& needs) noexcept {
@@ -107,7 +190,6 @@ uint32_t parityShardsFor(const ShardPlan& plan, const ParityNeeds& needs) noexce
 
 uint32_t frameBudgetBytes(uint64_t flightBps, uint32_t frameIntervalUs, uint32_t shardLimit,
                           const ParityNeeds& needs) noexcept {
-    constexpr uint64_t BITS_PER_BYTE = 8;
     const uint64_t datagramBytes = MEDIA_OVERHEAD_BYTES + VIDEO_HEADER_BYTES + shardLimit;
     const uint64_t flightBytes = flightBps * frameIntervalUs / US_PER_SECOND / BITS_PER_BYTE;
     const auto datagrams = static_cast<uint32_t>(

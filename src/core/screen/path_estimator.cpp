@@ -111,8 +111,10 @@ std::optional<LossSample> PathEstimator::onReport(const ReportMessage& report,
     return LossSample{expected, clockDifference(expected, received)};
 }
 
-uint32_t PathEstimator::onFrameTiming(const FrameTiming& timing, const FlightTiming& flight,
-                                      uint64_t nowUs) noexcept {
+PathEstimator::FrameReading PathEstimator::onFrameTiming(const FrameTiming& timing,
+                                                         const FlightTiming& flight,
+                                                         uint64_t nowUs) noexcept {
+    FrameReading out;
     const uint32_t offset = timing.firstArrivalUs - low32(flight.firstSendUs);
     if (!clockOffset_) clockOffset_ = offset;
     const int64_t delay = clockDifference(offset, *clockOffset_);
@@ -124,10 +126,12 @@ uint32_t PathEstimator::onFrameTiming(const FrameTiming& timing, const FlightTim
     const uint32_t datagrams = std::min<uint32_t>(timing.packets, flight.dataShards);
     if (datagrams >= CAPACITY_MIN_DATAGRAMS && timing.spanUs != 0 && !flight.repaired) {
         const uint64_t bytes = uint64_t{datagrams - 1} * flight.datagramBytes;
-        capacity_.add(bytes * BITS_PER_BYTE_US / timing.spanUs);
+        out.capacityBps = bytes * BITS_PER_BYTE_US / timing.spanUs;
+        capacity_.add(*out.capacityBps);
     }
     const int64_t queue = delay - baseline_.value(nowUs).value_or(delay);
-    return static_cast<uint32_t>(std::max<int64_t>(queue, 0));
+    out.queueUs = static_cast<uint32_t>(std::max<int64_t>(queue, 0));
+    return out;
 }
 
 } // namespace satellite::screen

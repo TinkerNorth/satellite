@@ -169,11 +169,8 @@ std::optional<AudioMessage> decodeAudio(std::span<const uint8_t> inner) noexcept
     out.header.sendTimeUs = bits::loadBe32(p + 8);
     out.header.captureAgeUs = bits::loadBe32(p + 12);
     out.primary = packets.first(primaryBytes);
-    out.previous = packets.subspan(primaryBytes);
-    // The copy fills the rest, so bytes past the primary and the flag stand or
-    // fall together.
     const bool redundant = (bits::u32(p[1]) & AUDIO_FLAG_REDUNDANT) != 0;
-    if (redundant == out.previous.empty()) return std::nullopt;
+    if (redundant) out.previous = packets.subspan(primaryBytes);
     return out;
 }
 
@@ -250,10 +247,7 @@ size_t encodeProbeAck(const ProbeAckMessage& ack, std::span<uint8_t> out) noexce
 }
 
 std::optional<ProbeAckMessage> decodeProbeAck(std::span<const uint8_t> inner) noexcept {
-    // The contract's list of messages with ignorable trailing bytes leaves this
-    // one out, so its length is exact.
     if (!isKind(inner, MediaKind::ProbeAck, PROBE_ACK_BYTES)) return std::nullopt;
-    if (inner.size() != PROBE_ACK_BYTES) return std::nullopt;
     return ProbeAckMessage{bits::loadBe16(inner.data() + 2), bits::loadBe16(inner.data() + 4)};
 }
 

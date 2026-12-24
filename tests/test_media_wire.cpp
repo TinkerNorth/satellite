@@ -88,7 +88,7 @@ void testProbe() {
     EXPECT_EQ(encodeProbe({1}, MEDIA_INNER_MAX_BYTES + 1, out), size_t{0});
     EXPECT_EQ(encodeProbe({1}, 3, out), size_t{0});
 
-    TEST("PROBE_ACK: the vector both ways, and its exact length");
+    TEST("PROBE_ACK: the vector both ways, and bytes after its fields are ignored");
     const Bytes ack = innerNamed("probe-ack");
     const auto a = need(decodeProbeAck(ack));
     EXPECT_EQ(int{a.probeId}, 7);
@@ -96,8 +96,12 @@ void testProbe() {
     EXPECT(encoded([&](auto o) { return encodeProbeAck(a, o); }) == ack);
     refusesEveryPrefix(ack, decodeProbeAck);
     Bytes longer = ack;
-    longer.push_back(0);
-    EXPECT(!decodeProbeAck(longer));
+    longer.push_back(0x5A);
+    const auto later = need(decodeProbeAck(longer));
+    EXPECT_EQ(int{later.probeId}, 7);
+    EXPECT_EQ(int{later.datagramBytes}, 1472);
+    longer[1] = 0xFF;
+    EXPECT(decodeProbeAck(longer).has_value());
 }
 
 void testIdleEnd() {
@@ -163,12 +167,20 @@ void testAudio() {
     noPrimary[2] = 0;
     noPrimary[3] = 0;
     EXPECT(!decodeAudio(noPrimary));
+
+    TEST("AUDIO: the primary is played whatever follows it, and unknown flags change nothing");
     Bytes unflagged = redundant;
-    unflagged[1] = 0;
-    EXPECT(!decodeAudio(unflagged));
+    unflagged[1] = 0xFE;
+    const auto alone = need(decodeAudio(unflagged));
+    EXPECT(Bytes(alone.primary.begin(), alone.primary.end()) == pattern(101, 2));
+    EXPECT(alone.previous.empty());
     Bytes flaggedAlone = single;
     flaggedAlone[1] = AUDIO_FLAG_REDUNDANT;
-    EXPECT(!decodeAudio(flaggedAlone));
+    const auto flagged = need(decodeAudio(flaggedAlone));
+    EXPECT(Bytes(flagged.primary.begin(), flagged.primary.end()) == pattern(96, 1));
+    EXPECT(flagged.previous.empty());
+
+    TEST("AUDIO: what cannot be a packet is not written");
     Bytes out(2000);
     EXPECT_EQ(encodeAudio({}, {}, {}, out), size_t{0});
     EXPECT_EQ(encodeAudio({}, Bytes(1429), {}, out), size_t{0});
@@ -330,7 +342,8 @@ void testAnyBytes() {
             EXPECT(again.size() > 36 || report->timingCount == 0);
         }
         if (const auto audio = decodeAudio(inner)) {
-            EXPECT_EQ(audio->primary.size() + audio->previous.size() + 16, inner.size());
+            const size_t read = audio->primary.size() + audio->previous.size() + 16;
+            EXPECT(audio->previous.empty() ? read <= inner.size() : read == inner.size());
         }
         if (const auto video = decodeVideo(inner)) EXPECT(!video->shard.empty());
         const int accepted = (decodePing(inner) ? 1 : 0) + (decodePong(inner) ? 1 : 0) +

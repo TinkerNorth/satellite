@@ -134,11 +134,11 @@ void testPathProbing() {
     d.life.onProbeAck({probes[7].effect.probeId, 1472});
     EXPECT_EQ(d.life.datagramLimit(), 1472U);
 
-    TEST("path size: a sound-only stream probes nothing and names no frame");
+    TEST("path size: a sound-only stream probes nothing until it gains a picture");
     Driver sound(false);
     sound.take(sound.life.onDatagram(0));
     sound.hearEvery(SECOND, 5 * SECOND);
-    EXPECT_EQ(sound.log.size(), size_t{1});
+    EXPECT(sound.of(LifeEffectKind::SendProbe).empty());
     sound.life.setPicture(true, sound.nowUs);
     sound.hearEvery(SECOND, 7 * SECOND);
     EXPECT_EQ(sound.of(LifeEffectKind::SendProbe).size(), size_t{4});
@@ -161,6 +161,22 @@ void testIdle() {
     EXPECT_EQ(idles[0].atUs, last + INTERVAL_US);
     EXPECT_EQ(idles[1].atUs, last + INTERVAL_US + 100 * MS);
     EXPECT_EQ(int{idles[0].effect.idleState}, int{IDLE_STATE_UNCHANGED});
+
+    TEST("idle: a stream with no picture gets one every 100 ms for as long as it lives");
+    Driver sound(false);
+    sound.take(sound.life.onDatagram(0));
+    sound.hearEvery(SECOND, 3 * SECOND);
+    const auto alive = sound.of(LifeEffectKind::SendIdle);
+    EXPECT_EQ(alive.size(), size_t{30});
+    for (size_t i = 1; i < alive.size(); i++) {
+        EXPECT_EQ(alive[i].atUs - alive[i - 1].atUs, 100 * MS);
+    }
+
+    TEST("idle: a blocked screen is no news to a stream with no picture");
+    sound.life.setPictureBlocked(true);
+    sound.hearEvery(SECOND, 4 * SECOND);
+    EXPECT_EQ(int{sound.of(LifeEffectKind::SendIdle).back().effect.idleState},
+              int{IDLE_STATE_UNCHANGED});
 
     TEST("idle: says when the screen cannot be captured");
     d.life.setPictureBlocked(true);

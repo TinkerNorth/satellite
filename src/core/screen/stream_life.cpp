@@ -55,10 +55,10 @@ void StreamLife::tickLive(uint64_t nowUs, LifeEffects& out) noexcept {
         sendProbe(MEDIA_DATAGRAM_MAX_BYTES, out);
         probeDueUs_ = nowUs + PATH_PROBE_EVERY_US;
     }
-    if (picture_ && nowUs >= idleDueUs_) {
+    if (nowUs >= idleDueUs_) {
         LifeEffect effect;
         effect.kind = LifeEffectKind::SendIdle;
-        effect.idleState = blocked_ ? IDLE_STATE_BLOCKED : IDLE_STATE_UNCHANGED;
+        effect.idleState = picture_ && blocked_ ? IDLE_STATE_BLOCKED : IDLE_STATE_UNCHANGED;
         out.add(effect);
         idleDueUs_ = nowUs + IDLE_EVERY_US;
     }
@@ -160,8 +160,7 @@ std::optional<uint64_t> StreamLife::nextDueUs() const noexcept {
     case LifeState::Opening:
         return probeDueUs_ < KNOCK_FOR_US ? probeDueUs_ : UNOPENED_ENDS_US;
     case LifeState::Live: {
-        uint64_t due = heardUs_ + SILENCE_PAUSES_US;
-        if (picture_) due = std::min(due, idleDueUs_);
+        uint64_t due = std::min(heardUs_ + SILENCE_PAUSES_US, idleDueUs_);
         if (pathProbesLeft()) due = std::min(due, probeDueUs_);
         return due;
     }

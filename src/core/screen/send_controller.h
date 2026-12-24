@@ -37,7 +37,9 @@ struct FrameOrder {
     FrameKind kind = FrameKind::Skip;
     uint32_t frame = 0;
     uint32_t refFrame = 0;
-    uint32_t targetBytes = 0; // the budget of an average frame at the current rate
+    // The budget of an average frame at the current rate. A keyframe's halves each
+    // time the one before never arrived: a path may carry frames and not that burst.
+    uint32_t targetBytes = 0;
     uint32_t maxBytes = 0;    // a larger frame is not sent: see onFrameTooLarge
     uint32_t shardLimit = SHARD_LIMIT_START;
 };
@@ -116,6 +118,7 @@ class SendController {
     std::optional<RepairOrder> readGap(const ReportMessage& report, uint64_t nowUs) noexcept;
     std::optional<RepairOrder> freshParity(Record& record, const ReportMessage& report,
                                            uint64_t nowUs) noexcept;
+    uint32_t keyframesLost() const noexcept;
     std::optional<uint32_t> decodedReference(uint32_t frame) const noexcept;
 
     SendLimits limits_;
@@ -139,6 +142,7 @@ class SendController {
     uint32_t maxFrameBytes_;
     uint32_t largeFlightsUnfinished_ = 0;
     uint32_t largeCountedFrom_ = 0;
+    uint32_t keyframesLost_ = 0; // in a row, before the newest one
     bool flightInSocket_ = false;
     bool keyframeOwed_ = true;
     bool keyframeAsked_ = false;

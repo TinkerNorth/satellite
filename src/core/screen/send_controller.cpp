@@ -8,6 +8,7 @@ namespace satellite::screen {
 namespace {
 
 constexpr uint64_t KEYFRAME_SPACING_US = 250'000;
+constexpr uint32_t KEYFRAME_HALVINGS_MAX = 5;
 constexpr uint32_t REPAIR_MARGIN_US = 2'000;
 constexpr uint64_t LOSS_RUN_MEMORY_US = 1'000'000; // the span a report's maxLossRun covers
 constexpr uint32_t LARGE_FLIGHTS_VANISHED = 3;
@@ -40,6 +41,12 @@ std::optional<uint32_t> SendController::decodedReference(uint32_t frame) const n
     return ackFrame_;
 }
 
+// Keyframes in a row that were sent and not reported decoded.
+uint32_t SendController::keyframesLost() const noexcept {
+    if (ackFrame_ >= lastKeyframe_) return 0;
+    return std::min(keyframesLost_ + 1, KEYFRAME_HALVINGS_MAX);
+}
+
 FrameOrder SendController::nextFrame(uint32_t datagramLimit, uint64_t nowUs) const noexcept {
     if (flightInSocket_) return {};
     FrameOrder order;
@@ -68,6 +75,8 @@ FrameOrder SendController::nextFrame(uint32_t datagramLimit, uint64_t nowUs) con
     const bool spaced = !lastKeyframeUs_ || nowUs - *lastKeyframeUs_ >= KEYFRAME_SPACING_US;
     if (spaced) {
         order.kind = FrameKind::Keyframe;
+        const uint32_t halved = order.targetBytes >> keyframesLost();
+        order.targetBytes = std::max(halved, std::min(order.targetBytes, SHARD_LIMIT_START));
         return order;
     }
     // A frame the encoder made and nobody sent leaves nothing to predict from.
@@ -87,6 +96,7 @@ void SendController::onFlightStarted(const SentFlight& flight) noexcept {
         chainBroken_ = false;
     }
     if (flight.refFrame == 0) {
+        keyframesLost_ = keyframesLost();
         lastKeyframe_ = flight.frame;
         lastKeyframeUs_ = flight.firstSendUs;
         keyframeOwed_ = false;
@@ -122,13 +132,13 @@ void SendController::readTimings(const ReportMessage& report, bool loss, uint64_
         const uint32_t datagramBytes =
             flight.plan.shardBytes +
             static_cast<uint32_t>(MEDIA_OVERHEAD_BYTES + VIDEO_HEADER_BYTES);
-        const uint32_t queueUs =
+        const PathEstimator::FrameReading reading =
             path_.onFrameTiming(timing,
                                 {flight.firstSendUs, flight.plan.dataShards, datagramBytes,
                                  record->repairedUs.has_value()},
                                 nowUs);
-        bitrate_.onFrame({flight.firstSendUs, queueUs, loss}, path_.capacityBps(),
-                         path_.roundTripUs().value_or(0), nowUs);
+        bitrate_.onFrame({flight.firstSendUs, reading.queueUs, loss, reading.capacityBps},
+                         path_.capacityBps(), path_.roundTripUs().value_or(0), nowUs);
     }
 }
 
@@ -231,6 +241,14 @@ std::optional<RepairOrder> SendController::onReport(const ReportMessage& report,
                                path_.roundTripUs().value_or(0), nowUs);
     }
     readLoss(report, sample, nowUs);
+    if (sample) {
+        const Record* newest = recordOf(lastFrame_);
+        const uint32_t shardBytes = newest != nullptr ? newest->flight.plan.shardBytes : 0;
+        bitrate_.onLoss(
+            {sample->expected, sample->lost,
+             shardBytes + static_cast<uint32_t>(MEDIA_OVERHEAD_BYTES + VIDEO_HEADER_BYTES)},
+            path_.roundTripUs().value_or(0), nowUs);
+    }
     readLargeDatagrams(report, sample);
     if (report.ackFrame <= lastFrame_) ackFrame_ = report.ackFrame;
     if (report.highestFrame >= lastKeyframe_) keyframeAsked_ = report.needKeyframe;

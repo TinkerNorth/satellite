@@ -157,7 +157,7 @@ class Simulation {
         frameBytes_[order.frame] = bytes;
         controller.onFlightStarted(flight);
         if (!socketBlocked) controller.onFlightLeft();
-        EXPECT(flight.parityShards <= flight.plan.dataShards);
+        EXPECT(flight.parityShards <= std::max(flight.plan.dataShards, 2 * flight.plan.blocks));
         parityPeak = std::max(parityPeak, flight.parityShards / flight.plan.blocks);
         framesSent++;
         sentUs[order.frame] = nowUs;
@@ -546,14 +546,18 @@ void testWirelessReports() {
 }
 
 void testParityNumbers() {
-    TEST("parity per block: at least 2, the run over the blocks, more with loss, at most the data");
+    TEST("parity per block: at least 2, the run over the blocks, more with loss, at most the data "
+         "or 2");
     EXPECT_EQ(parityPerBlock({0.0, 0}, 1, 36), 2U);
     EXPECT_EQ(parityPerBlock({0.0, 5}, 1, 36), 5U);
     EXPECT_EQ(parityPerBlock({0.0, 7}, 3, 88), 3U);
     EXPECT_EQ(parityPerBlock({0.02, 0}, 1, 36), 4U);
     EXPECT(parityPerBlock({0.05, 0}, 1, 100) > parityPerBlock({0.02, 0}, 1, 100));
     EXPECT_EQ(parityPerBlock({0.5, 900}, 1, 10), 10U);
-    EXPECT_EQ(parityPerBlock({0.0, 0}, 1, 1), 1U);
+    EXPECT_EQ(parityPerBlock({0.0, 0}, 1, 1), 2U);
+    EXPECT_EQ(parityPerBlock({0.5, 900}, 1, 1), 2U);
+    EXPECT_EQ(parityPerBlock({0.5, 900}, 1, 3), 3U);
+    EXPECT_EQ(parityShardsFor(planFrame(400, SHARD_LIMIT_START), {0.0, 0}), 2U);
     const ShardPlan plan = planFrame(300000, SHARD_LIMIT_START);
     EXPECT_EQ(parityShardsFor(plan, {0.0, 0}), 6U);
     EXPECT_EQ(parityShardsFor({}, {0.0, 0}), 0U);
@@ -672,6 +676,104 @@ void testBitrateEvidence() {
     EXPECT(path.capacityBps() == 69'600'000ULL);
 }
 
+void testCapacityBoundsTheRate() {
+    const BitrateLimits limits{16'666, 30 * MBPS, 2 * MBPS, 150 * MBPS};
+    const auto after = [&](std::initializer_list<uint64_t> samples, uint64_t capacityBps) {
+        BitrateController bitrate(limits);
+        uint64_t nowUs = 0;
+        for (const uint64_t sample : samples) {
+            nowUs += limits.frameIntervalUs;
+            FrameEvidence evidence;
+            evidence.sendUs = nowUs;
+            evidence.capacitySampleBps = sample;
+            bitrate.onFrame(evidence, capacityBps, 2'000, nowUs);
+        }
+        return bitrate.bitsPerSecond();
+    };
+    TEST("a capacity under the rate for more than one sample cuts to 90% of it, with no delay");
+    EXPECT_EQ(after({20 * MBPS}, 20 * MBPS), 30 * MBPS);
+    EXPECT_EQ(after({20 * MBPS, 20 * MBPS}, 20 * MBPS), 18 * MBPS);
+    EXPECT_EQ(after({29 * MBPS, 29 * MBPS}, 29 * MBPS), 29 * MBPS * 90 / 100);
+    EXPECT_EQ(after({20 * MBPS, 90 * MBPS, 20 * MBPS}, 20 * MBPS), 30 * MBPS);
+    EXPECT_EQ(after({20 * MBPS, 20 * MBPS}, 40 * MBPS), 30 * MBPS);
+
+    TEST(
+        "a buffer of one frame and a path just under the rate: no delay shows, and the rate falls");
+    PathShape shape;
+    shape.bitsPerSecond = 60 * MBPS;
+    shape.queueLimitUs = 15'700;
+    Simulation sim(limitsAt(60, 34 * MBPS), shape);
+    sim.run(2 * SECOND_US);
+    EXPECT(sim.cuts.empty());
+    sim.down.shape.bitsPerSecond = 33 * MBPS;
+    sim.run(500'000);
+    std::printf("  one-frame buffer: rate %llu\n",
+                static_cast<unsigned long long>(sim.controller.bitsPerSecond()));
+    EXPECT(sim.controller.bitsPerSecond() < 30 * MBPS);
+}
+
+void testShallowBuffer() {
+    TEST("a keyframe that never arrives is asked for again at half the size, until one does");
+    PathShape small;
+    small.bitsPerSecond = 60 * MBPS;
+    small.queueLimitUs = 8'333;
+    Simulation first(limitsAt(60, 30 * MBPS), small);
+    first.run(2 * SECOND_US);
+    EXPECT(first.viewer.newestDecoded() + 4 >= first.framesSent);
+    EXPECT(first.keyframesUs.size() <= 3);
+
+    TEST("half an interval of buffer and half the capacity: under it within half a second");
+    PathShape shape;
+    shape.bitsPerSecond = 60 * MBPS;
+    shape.queueLimitUs = 8'333;
+    Simulation sim(limitsAt(60, 34 * MBPS), shape);
+    sim.run(500'000);
+    EXPECT(sim.controller.bitsPerSecond() > 30 * MBPS);
+    sim.down.shape.bitsPerSecond = 30 * MBPS;
+    sim.run(500'000);
+    std::printf("  shallow buffer: rate %llu after 0.5 s\n",
+                static_cast<unsigned long long>(sim.controller.bitsPerSecond()));
+    for (int i = 0; i < 50; i++) {
+        EXPECT(sim.controller.bitsPerSecond() < 30 * MBPS);
+        sim.run(100'000);
+    }
+    EXPECT(sim.viewer.newestDecoded() + 4 >= sim.framesSent);
+    EXPECT_EQ(sim.viewer.wrongFrames, 0U);
+}
+
+void testLossThatStays() {
+    TEST("15% loss with no delay: a cut each second while it lasts, and none within the first");
+    PathShape shape;
+    shape.loss = 0.15;
+    Simulation sim(limitsAt(60, 30 * MBPS), shape);
+    sim.run(900'000);
+    EXPECT(sim.cuts.empty());
+    sim.run(4'600'000);
+    EXPECT(sim.cuts.size() >= 4 && sim.cuts.size() <= 5);
+    for (size_t i = 0; i < sim.cuts.size(); i++) {
+        // The climb of the frame the same report timed is in the rate after the cut.
+        EXPECT(sim.cuts[i].after >= sim.cuts[i].before * 85 / 100);
+        EXPECT(sim.cuts[i].after < sim.cuts[i].before * 86 / 100);
+        if (i > 0) EXPECT(sim.cuts[i].atUs - sim.cuts[i - 1].atUs >= SECOND_US);
+    }
+
+    TEST("3% random loss on an ample path never lowers the rate");
+    shape.loss = 0.03;
+    Simulation ample(limitsAt(60, 30 * MBPS), shape);
+    ample.run(20 * SECOND_US);
+    EXPECT(ample.cuts.empty());
+    EXPECT(ample.controller.bitsPerSecond() >= 30 * MBPS);
+
+    TEST("two flights lost whole in a radio gap cut nothing");
+    Simulation gap(limitsAt(60, 30 * MBPS), PathShape{});
+    gap.run(2 * SECOND_US);
+    gap.down.shape.loss = 1.0;
+    gap.run(30'000);
+    gap.down.shape.loss = 0.0;
+    gap.run(2 * SECOND_US);
+    EXPECT(gap.cuts.empty());
+}
+
 void testLateReportsOfAKeyframe() {
     TEST("reports that have not seen the keyframe ask for no second one, however long the path");
     PathShape veryFar;
@@ -745,6 +847,9 @@ int main() {
         testParityNumbers();
         testSteadyPath();
         testCapacityHalves();
+        testCapacityBoundsTheRate();
+        testShallowBuffer();
+        testLossThatStays();
         testRadioGap();
         testSlowLeak();
         testRandomLoss();
