@@ -30,7 +30,7 @@ are built from), and, where the toolchain differs, `windows-mingw`,
 `windows-mingw-debug` and `windows-msvc` (the hardened MSVC + vcpkg build the
 release ships; `scripts/setup-vcpkg.ps1` checks vcpkg out at the commit
 `vcpkg.json`'s `builtin-baseline` names). Every preset sets warnings as
-errors. Add `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON` on top of a preset if you
+errors. The test presets stop a test that runs for two minutes and name it. Add `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON` on top of a preset if you
 want `compile_commands.json` for clangd.
 
 `scripts/ci-local.sh` (Linux and macOS) runs what the main CI jobs run:
