@@ -291,10 +291,16 @@ void test_aDeferredScreenNoticeFollowsTheAck() {
 
 // A notice stored while the send that holds the gate is letting go of it: the one
 // letting go must look again, or the notice waits for some later send. Two threads
-// meet at each round; whoever is last must have left nothing behind.
+// meet at each round; whoever is last must have left nothing behind. A round offers a
+// bounded number of notices, another one each time, so their last falls all over the
+// send. Offering them until the gate is seen free has no end: a sender that finds a new
+// notice takes the gate again at once, and a processor that owns the cache line may
+// never show another one the moment between.
 void test_aScreenNoticeIsNeverLeftBehindByTheSendLettingGo() {
     TEST("client adapter: a notice that lands while a send lets the gate go is not left behind");
     constexpr int ROUNDS = 40000;
+    constexpr int MOST_NOTICES = 64;
+    constexpr int LOOKS_BEFORE_YIELD = 2000; // on one processor the other needs its turn
     Loopback loop;
     EXPECT(loop.ready());
     if (!loop.ready()) return;
@@ -313,8 +319,11 @@ void test_aScreenNoticeIsNeverLeftBehindByTheSendLettingGo() {
     int leftBehind = 0;
     for (int round = 1; round <= ROUNDS; round++) {
         started.store(round);
-        while (session.slot.txGate.load() == 0 && finished.load() < round) {}
-        while (session.slot.txGate.load() != 0) {
+        for (int looks = 0; session.slot.txGate.load() == 0 && finished.load() < round; looks++) {
+            if (looks >= LOOKS_BEFORE_YIELD) std::this_thread::yield();
+        }
+        const int notices = 1 + round % MOST_NOTICES;
+        for (int i = 0; i < notices && session.slot.txGate.load() != 0; i++) {
             client.sendScreenState(session.endpoint, static_cast<uint32_t>(round));
         }
         while (finished.load() < round) std::this_thread::yield();

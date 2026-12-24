@@ -85,6 +85,9 @@ void ClientAdapter::sendDeferredScreen(uint32_t token, const uint8_t* key, HotSl
 }
 
 void ClientAdapter::releaseGate(uint32_t token, const uint8_t* key, HotSlot& slot) {
+    // No bound on the turns, on purpose: giving up with something waiting would leave
+    // it there until the next send. Each turn sends what waited, a slot holds one of
+    // each kind, and a new one comes from a heartbeat or from the screen's epoch.
     for (;;) {
         sendDeferredAck(token, key, slot);
         sendDeferredScreen(token, key, slot);
