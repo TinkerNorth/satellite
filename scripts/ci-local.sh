@@ -109,6 +109,11 @@ fi
 step "Version consistency"
 bash scripts/check-version-consistency.sh
 
+if have python3; then
+  step "Screen vectors match their reference (version-consistency.yml)"
+  python3 -I tools/screen-reference/screen_reference.py --check
+fi
+
 step "Vendored components <= 90 days old (security.yml)"
 bash scripts/check-vendored-freshness.sh
 echo "vendored freshness: OK"

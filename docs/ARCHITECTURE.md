@@ -153,6 +153,8 @@ derive from.
 │                      service, C#), its core library and its tests
 ├── tests/             one self-contained suite per area, no framework
 ├── tools/bench/       the frame-path benchmarks and the XInput monitor
+├── tools/screen-reference/  the media lane's reference, which writes the
+│                      vectors in tests/fixtures/screen-vectors
 ├── docs/              ARCHITECTURE.md (this file), contract.md, threading.md,
 │                      PACKAGING.md, WINDOWS.md
 ├── packaging/         Debian/RPM files, the pacman PKGBUILD, the APT, DNF
@@ -216,6 +218,8 @@ and a thin I/O shell, so the format is unit-testable without a socket or driver:
 | `core/ds4_report.h` (DS4 v2 pack/parse/descriptor; shared by two shells) | `platform/macos/mac_hid_gamepad_adapter.cpp` (IOHIDUserDevice), `platform/windows/hidmaestro_adapter.cpp` |
 | `platform/windows/hidmaestro_wire.{h,cpp}` (seqlock frames + output ring) | `platform/windows/hidmaestro_adapter.cpp` (mapped sections, doorbells) |
 | `platform/windows/hidmaestro_report.h` (per-profile packers + output decode) | `platform/windows/hidmaestro_adapter.cpp` |
+| `core/screen/media_wire.{h,cpp}`, `net/media_crypto.{h,cpp}` (the media lane's messages, keys and seals) | None yet: no socket listens on the screen port |
+| `core/screen/frame_parity.{h,cpp}` (shard plan, parity rows) | `adapters/screen/gf_kernel.cpp` (the CPU's fastest kernel) |
 | `core/audio/audio_jitter.h` (u16 reorder window, gap/late decisions) | `adapters/audio/opus_codec.cpp` (libopus), `core/mic_worker.cpp` |
 
 When adding a wire format, follow this split: put the byte-shaping in a pure
@@ -241,6 +245,7 @@ Linux-only suites build only there).
 |---|---|
 | Sessions and the hot path | `session_service`, `session_hot_path`, `session_topology`, `hot_table`, `lock_laws`, `tracked_mutex`, `gamepad_mux`, `receiver`, `udp_receive`, `idle_wakeups`, `input_report`, `pointer_frame`, `unknown_token_log`, `wire_stats` |
 | Wire and crypto | `session_crypto`, `pairing`, `pin_rotation`, `byte_order`, `byte_boundaries`, `hex`, `codecs`, `sony_buttons`, `descriptor_json`, `origin_guard` |
+| The PC's screen | `media_wire`, `media_crypto`, `frame_parity`, `send_controller`, `stream_life`, `screen_director` |
 | Discovery and identity | `mdns_protocol`, `mdns_rejoin`, `discovery`, `machine_id`, `network_info`, `ipv4_util`, `single_instance` |
 | Routes and the dashboard | `routes_client`, `routes_admin`, `catalog`, `status_json`, `event_stream`, `event_broadcaster`, `dashboard_contract`, `debug_ui_contract`, `update_ui_contract`, `web_ui_perf`, `httplib_idle` |
 | Configuration and logging | `config_json`, `config_store`, `config_patch`, `config_effects`, `json`, `log_queue`, `log_ring`, `log_writer`, `crash_reporting` |
@@ -2136,6 +2141,84 @@ colour, and the set-report path fans it out when the colour-valid flag is set
 channel (`EV_LED` is single-bit), so it never emits LIGHTBAR, and the backend
 registry advertises `lightbar: false` for its Sony types. The wire formats are
 in [contract.md](contract.md) (RUMBLE 0x0009, LIGHTBAR 0x000D).
+
+## Screen
+
+The pure half of the PC's screen and sound ([contract.md](contract.md), "Screen,
+sound and apps") is in the tree; the socket, the capture, the encoders and the
+`/api/screen` routes are not, so every platform still answers `notSupported`.
+Everything here takes the time as an argument, allocates nothing and is called by
+one owner at a time.
+
+| Unit | What it decides |
+|---|---|
+| `core/screen/media_wire` | The bytes of every message, and which bytes are refused |
+| `net/media_crypto`, `core/screen/replay_window.h` | Both directions' keys, the seals under both ciphers, which packet numbers are fresh |
+| `core/screen/shard_plan.h`, `core/screen/frame_parity`, `core/screen/gf256.h` | How a frame is cut, and the parity over it |
+| `core/screen/path_estimator` | What the viewer's reports say about the path |
+| `core/screen/rate_control` | The bitrate, and the parity in a flight |
+| `core/screen/send_controller` | What the next frame is, and what answers a gap |
+| `core/screen/stream_life` | One stream from its offer to its last END |
+| `core/screen/stream_params` | Codec, size, rate, cipher and report interval for a viewer |
+| `core/screen/screen_director` | The current app, where the picture and the sound are, whose streams carry them |
+
+`stream_life` and `screen_director` return their effects as data, in order, in a
+list of fixed capacity. The director knows devices as numbers its owner hands out:
+no name or id string enters it, and a view says only `self`, `other`, `cast` or
+`none`, so it has nothing to leak about another client.
+
+The parity kernel has a portable form in the core and SSSE3, AVX2 and NEON forms in
+`adapters/screen/gf_kernel.cpp`. `fastestGfKernel()` picks one at start, after
+`sodium_init()`; libsodium reads the CPU's features. `test_frame_parity` holds every
+form the machine runs to the field's own multiplication, for each coefficient and
+each tail.
+
+### Parity and repair
+
+| Number | Value | Reason |
+|---|---|---|
+| Parity per block, at least | 2 shards | Most losses on a home network are one or two datagrams; the contract's floor |
+| For the measured loss | twice the expected losses of a block, over the 2 | A block's losses scatter around the expected number; twice it leaves few blocks short |
+| For runs | the longest run of the last second over the blocks | Consecutive shards sit in different blocks, so a run divides among them |
+| Parity per block, at most | its data shards | The contract's limit. A frame of one shard therefore gets 1, not 2 |
+| Loss window | 2 s | Long enough to count a 1% loss, short enough to forget a passing one |
+| Repair margin | 2 ms | The contract's: the viewer needs 1 ms to call a frame late, and the shards have to be made and decoded |
+| Frames that can be repaired | 4 | A repair that fits in a frame interval is for a frame at most this old. It is also how many frames' bytes the sender keeps |
+| Keyframe spacing | 250 ms | The contract's |
+
+A loss reported while the path shows a queue is that queue overflowing. It lowers
+the bitrate and is not counted for parity.
+
+### Bitrate
+
+The rate counts whole flights, with headers and parity, because that is what the
+path carries; `frameBudgetBytes` takes the parity and the headers out again for the
+encoder.
+
+| Number | Value | Reason |
+|---|---|---|
+| Delay baseline | smallest of the last 10 s | The clocks have an unknown offset, so only the excess over the smallest delay is a queue. Ten seconds outlasts a bad moment and still follows two clocks that drift apart |
+| Late | a queue over half a frame interval, or 5 ms if larger | Half an interval is the point where the next frame starts to suffer; under 5 ms it is Wi-Fi's ordinary jitter |
+| Evidence for a cut | 2 late frames in a row, or loss with a rising queue over half of "late" | One late frame can be a radio gap |
+| Draining | the queue fell by a quarter of the time between the two sends | Frames held by one gap arrive together, so each waited an interval less than the one before. A queue the rate feeds does not empty like that, so draining frames are no evidence |
+| Loss with no frame timed | a cut, when the round trip is a frame interval over its shortest | A path that collapsed completes no frame, so there is no timing to read. A flight the path keeps up with is through within its interval |
+| A cut goes to | the lower of 85% of the rate and 90% of the capacity | A step that empties a small queue in a few frames, and straight under the capacity when that is known to be lower |
+| Between cuts | a round trip and a frame | The effect of a cut is in no report before that |
+| Capacity | the 25th percentile of the last 16 samples, from frames of 8 datagrams or more | Wi-Fi delivers aggregated bursts, so one sample can be far too high; 4 low samples are enough to follow a drop |
+| Climb | 4% a second | Slow enough that the queue shows before the rate is far over the path |
+| Climb limit | 60% of the capacity | A flight then takes at most 60% of its interval, which leaves room for a repair and for sound |
+
+The rate does not climb before the first capacity sample, nor for time in which no
+frame was sent.
+
+### A stream's life
+
+The contract gives the opening, silence and END times. Two numbers are Satellite's:
+the path is probed with 1,472 bytes 4 times, 250 ms apart, once the stream is live;
+after a fall back to 1,200 bytes the next series waits 5 s, so a path that carries
+large datagrams only some of the time is not tried again at every loss. It falls
+back when 3 flights of larger datagrams were reported past and none was completed,
+at least half the datagrams since were lost, and something still arrived.
 
 ## Updater
 
