@@ -63,7 +63,16 @@ bool has(const std::string& text, std::string_view part) {
     return text.find(part) != std::string::npos;
 }
 
-uint16_t freePort() { return TestSocket().port(); }
+// A port nothing holds on any address, found the way the lane will take it. A port a
+// loopback socket was handed says less: a system gives loopback a port that another
+// program holds on the network's address, and the lane's bind of every address then fails
+// for as long as that program lives.
+uint16_t freePort() {
+    UdpMediaSocket probe;
+    std::string error;
+    EXPECT_TELLING(probe.open(0, error), error);
+    return probe.port();
+}
 
 // Both route tables over one screen.
 struct Pc {
@@ -548,8 +557,12 @@ void testPortChange() {
     std::this_thread::sleep_for(300ms);
     EXPECT_EQ(pc.host.socket.port(), old);
     EXPECT_EQ(phone.viewer->ends.load(), 0U);
-    phone.stop();
-    EXPECT(waitUntil([&] { return pc.host.socket.port() == next; }));
+    EXPECT_EQ(phone.stop().status, 200);
+    EXPECT_TELLING(waitUntil([&] { return pc.host.socket.port() == next; }),
+                   "asked for " << next << " after " << old << ", on " << pc.host.socket.port()
+                                << (pc.host.log.has("cannot be opened for the screen")
+                                        ? ", which the PC says it could not open"
+                                        : ", and the PC did not say it could not open it"));
     phone.relay.reset();
     EXPECT(phone.shows());
 }
