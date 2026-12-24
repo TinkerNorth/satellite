@@ -289,6 +289,42 @@ void test_aDeferredScreenNoticeFollowsTheAck() {
     EXPECT_EQ(session.slot.txDeferredScreen.load(), 0u);
 }
 
+// A notice stored while the send that holds the gate is letting go of it: the one
+// letting go must look again, or the notice waits for some later send. Two threads
+// meet at each round; whoever is last must have left nothing behind.
+void test_aScreenNoticeIsNeverLeftBehindByTheSendLettingGo() {
+    TEST("client adapter: a notice that lands while a send lets the gate go is not left behind");
+    constexpr int ROUNDS = 40000;
+    Loopback loop;
+    EXPECT(loop.ready());
+    if (!loop.ready()) return;
+    ClientAdapter client;
+    client.setSocket(loop.sender());
+    Session session(loop.clientAddr());
+    std::atomic<int> started{0};
+    std::atomic<int> finished{0};
+    std::thread lights([&] {
+        for (int round = 1; round <= ROUNDS; round++) {
+            while (started.load() < round) std::this_thread::yield();
+            client.sendMicLed(session.conn, 0, MIC_LED_STATE_OFF);
+            finished.store(round);
+        }
+    });
+    int leftBehind = 0;
+    for (int round = 1; round <= ROUNDS; round++) {
+        started.store(round);
+        while (session.slot.txGate.load() == 0 && finished.load() < round) {}
+        while (session.slot.txGate.load() != 0) {
+            client.sendScreenState(session.endpoint, static_cast<uint32_t>(round));
+        }
+        while (finished.load() < round) std::this_thread::yield();
+        if (session.slot.txDeferredScreen.load() != 0) leftBehind++;
+        session.slot.txDeferredScreen.store(0);
+    }
+    lights.join();
+    EXPECT_EQ(leftBehind, 0);
+}
+
 } // namespace
 
 int main() {
@@ -302,6 +338,7 @@ int main() {
         test_sendPointerRefused_wireFormat();
         test_sendScreenState_wireFormat();
         test_aDeferredScreenNoticeFollowsTheAck();
+        test_aScreenNoticeIsNeverLeftBehindByTheSendLettingGo();
         netShutdown();
         return 0;
     });

@@ -382,9 +382,16 @@ void testTwoDevices() {
 void testEveryDoor() {
     Pc pc;
     Phone phone(pc, "a");
-    const auto ends = [&phone, &pc](EndReason reason) {
+    const Phone watcher(pc, "b");
+    int watched = 0;
+    const auto ends = [&phone, &pc, &watched](EndReason reason) {
         EXPECT(phone.wasTold(reason));
         EXPECT_EQ(pc.host.screen.streamCount(), size_t{0});
+        // Whoever still has a session is told by SCREEN_STATE; the switch and the end of
+        // the program leave nobody who may be.
+        if (!pc.host.sessions.holdsScreenGrant("b")) return;
+        watched++;
+        EXPECT(waitUntil([&] { return pc.host.notices.lastEpoch == pc.host.epoch.current(); }));
     };
     httplib::Client cli = pc.client.client();
     const std::string pairBody = R"({"deviceId":"a","deviceName":"Phone","protocolVersion":6,)";
@@ -461,6 +468,31 @@ void testEveryDoor() {
     EXPECT(phone.shows());
     pc.host.sessions.closeAllSessions(CLOSE_REASON_SHUTDOWN);
     ends(EndReason::Shutdown);
+    EXPECT_EQ(watched, 9);
+}
+
+void testAppsStayPrivate() {
+    TEST("what is on this PC is for paired devices that may see the screen, and for its owner");
+    Pc pc;
+    Phone phone(pc, "a");
+    pc.host.apps.set({{"canary-app-id", "canaryKind", "Canary App", true}});
+    EXPECT(waitUntil([&] { return has(phone.get().body, "Canary App"); }));
+    std::string play = phone.body();
+    play.replace(play.find("desktop"), 7, "canary-app-id");
+    EXPECT_EQ(phone.ask(play).status, 200);
+    EXPECT(phone.sees());
+    EXPECT(has(pc.adminGet("/api/screen").body, "Canary App"));
+    httplib::Client stranger = pc.client.client();
+    for (const char* path : {"/api/screen", "/api/screen/targets", "/api/catalog",
+                             "/api/server/capabilities", "/api/pair/status"}) {
+        const std::string body = read(stranger.Get(path)).body;
+        EXPECT(!has(body, "canary") && !has(body, "Canary"));
+    }
+    for (const char* path : {"/api/debug", "/api/diagnostics", "/api/logs"}) {
+        const std::string body = pc.adminGet(path).body;
+        EXPECT(!has(body, "canary") && !has(body, "Canary"));
+    }
+    EXPECT(!pc.host.log.has("anary"));
 }
 
 void testPortChange() {
@@ -506,7 +538,8 @@ void testTheOperator() {
     TEST("the debug counters move, and name nobody: they go into the diagnostics file");
     const Answer debug = pc.adminGet("/api/debug");
     const Json screen = jsonObject(debug.json, "screen");
-    EXPECT_EQ(jsonInt(screen, "streams"), 1);
+    EXPECT(has(debug.body, R"("streams":[{"opened":true,)"));
+    EXPECT(has(debug.body, R"("bitsPerSecond":)") && has(debug.body, R"("roundTripUs":)"));
     EXPECT(jsonInt(jsonObject(screen, "lane"), "framesSent") > 0);
     EXPECT(!has(debug.body, "canary-device"));
     EXPECT(!has(pc.adminGet("/api/diagnostics").body, "canary-device"));
@@ -551,6 +584,7 @@ int main() {
         testRefusedWrites();
         testTwoDevices();
         testEveryDoor();
+        testAppsStayPrivate();
         testPortChange();
         testTheOperator();
         logWriter().stop();

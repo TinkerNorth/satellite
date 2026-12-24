@@ -203,6 +203,8 @@ bool allowPublicFirewall() {
         L"profile=domain,private,public"
         L" & netsh advfirewall firewall set rule name=\"Satellite UDP\" new "
         L"profile=domain,private,public"
+        L" & netsh advfirewall firewall set rule name=\"Satellite Screen\" new "
+        L"profile=domain,private,public"
         L" & netsh advfirewall firewall set rule name=\"Satellite Pairing\" new "
         L"profile=domain,private,public"
         L" & netsh advfirewall firewall set rule name=\"Satellite Discovery\" new "

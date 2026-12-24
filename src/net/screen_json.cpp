@@ -224,10 +224,8 @@ JsonOut sourceJson(const HostScreen& screen) {
     return j;
 }
 
-JsonOut viewerJson(const ScreenOverview::Viewer& viewer) {
+JsonOut streamFiguresJson(const ScreenOverview::Viewer& viewer) {
     JsonOut j;
-    j["deviceId"] = viewer.deviceId;
-    j["name"] = viewer.name;
     j["opened"] = viewer.opened;
     j["aead"] = cipherName(viewer.params.cipher);
     if (viewer.params.video) j["video"] = videoJson(*viewer.params.video);
@@ -238,6 +236,14 @@ JsonOut viewerJson(const ScreenOverview::Viewer& viewer) {
     j["framesSent"] = viewer.framesSent;
     j["bytesSent"] = viewer.bytesSent;
     j["encodeUs"] = viewer.encodeUs;
+    return j;
+}
+
+JsonOut viewerJson(const ScreenOverview::Viewer& viewer) {
+    JsonOut j;
+    j["deviceId"] = viewer.deviceId;
+    j["name"] = viewer.name;
+    j.update(streamFiguresJson(viewer));
     return j;
 }
 
@@ -355,7 +361,10 @@ JsonOut screenDebugJson(ScreenService& screen) {
     JsonOut j;
     j["available"] = support.screenAvailable;
     j["soundAvailable"] = support.soundAvailable;
-    j["streams"] = screen.streamCount();
+    j["streams"] = JsonOut::array();
+    for (const ScreenOverview::Viewer& viewer : screen.overview().viewers) {
+        j["streams"].push_back(streamFiguresJson(viewer));
+    }
     j["lane"] = laneCountersJson(screen.counters());
     return j;
 }
