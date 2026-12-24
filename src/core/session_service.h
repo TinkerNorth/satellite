@@ -466,7 +466,7 @@ class SessionService {
     // The switch as the sessions were last decided by it. Guarded by mtx_.
     bool lastScreenAllowed_ = false;
     HostMediaSupport lastScreenSupport_;
-    void tellSessionsEnded(const std::vector<std::string>& deviceIds, uint8_t reason) const;
+    void tellSessionsEnded(const std::vector<std::string>& deviceIds, SessionEnding how) const;
     void answerHeartbeat(uint32_t token, const uint32_t* clientScreenEpoch);
 
     struct AudioCounters {

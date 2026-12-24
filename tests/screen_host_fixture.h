@@ -183,6 +183,51 @@ class ListedApps final : public IAppsPort {
     std::function<void()> changed_;
 };
 
+// Cast devices that are found as soon as someone looks, and what one can answer.
+class ListedCast final : public ICastPort {
+  public:
+    void set(std::vector<CastDevice> devices) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        devices_ = std::move(devices);
+    }
+    std::string calls() {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return calls_;
+    }
+    // On the caller's thread, as a port's own thread would.
+    void fail(CastRef device, EndReason reason) { failed_(device, reason); }
+
+    bool supported() const override {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return !devices_.empty();
+    }
+    CastSearch search() override { return found(); }
+    CastSearch found() const override {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return {false, devices_};
+    }
+    void start(CastRef device, bool sound) override {
+        note("start " + std::to_string(device) + (sound ? " with sound" : ""));
+    }
+    void setSound(CastRef device, bool sound) override {
+        note("sound " + std::to_string(device) + (sound ? " on" : " off"));
+    }
+    void stop(CastRef device, EndReason reason) override {
+        note("stop " + std::to_string(device) + " " + endReasonName(reason));
+    }
+    void setFailedCallback(FailedCallback failed) override { failed_ = std::move(failed); }
+
+  private:
+    void note(const std::string& call) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        calls_ += call + ";";
+    }
+    mutable std::mutex mutex_;
+    std::vector<CastDevice> devices_;
+    std::string calls_;
+    FailedCallback failed_;
+};
+
 class HeldAwake final : public IKeepAwakePort {
   public:
     std::atomic<bool> awake{false};
@@ -198,7 +243,7 @@ struct ScreenHostFixture {
     BreakablePicture picture;
     SyntheticSound sound;
     ListedApps apps;
-    NoCast cast;
+    ListedCast cast;
     HeldAwake keepAwake;
     UdpMediaSocket socket;
     ScreenEpoch epoch{41};
@@ -281,6 +326,16 @@ struct ScreenDevice {
             host.sessions.upsertSession(caller.deviceId, caller.name, "127.0.0.1",
                                         caller.pairingKey, {}, false, PROTOCOL_VERSION, true);
         connectionId = session.connectionId;
+    }
+    // One that names no viewer: nothing it asks for is on this device.
+    ScreenRequest elsewhere(PictureTarget video, SoundTarget audio,
+                            const std::string& target = {}) const {
+        ScreenRequest out;
+        out.app = "desktop";
+        out.video = video;
+        out.castTarget = target;
+        out.audio = audio;
+        return out;
     }
     ScreenDocument read() { return host.screen.view(caller.deviceId); }
 

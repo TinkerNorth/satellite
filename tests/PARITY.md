@@ -11,7 +11,7 @@ A row changes in the same pull request as the code that changes it.
 | Controller audio (the pad's microphone and speaker) | HIDMaestro's composite DualSense and DualShock 4 v2 personas, over the usbip-win2 kernel transport, behind the `controllerAudio` setting | Not available: uinput has no audio endpoint (`src/platform/linux/main.cpp`) | Not available |
 | Pointer injection past higher-integrity windows (UIAccess) | Only a signed build installed under Program Files (`docs/PACKAGING.md`, "Windows: code signing and UIAccess"); releases are unsigned today | Not applicable | Not applicable |
 | The PC's screen and sound (`hostFeatures.screen`, `screen` and `sound` in the capabilities) | The lane, the routes and the state run; there is no capture, encoder or sound source, so the grant is answered `notSupported` (`src/adapters/screen/desktop_only.h`). A `-dev` build started with `SATELLITE_SCREEN_SOURCE=synthetic` shows a synthetic picture | As on Windows | As on Windows |
-| Apps in the screen's list | `desktop` alone | `desktop` alone | `desktop` alone |
+| Apps in the screen's list, and closing one | `desktop` alone, which cannot be closed | As on Windows | As on Windows |
 | Casting the picture | Not implemented: the list is empty | Not implemented | Not implemented |
 | Keeping the PC awake while its picture is shown | Not implemented | Not implemented | Not implemented |
 | Tray | Yes | libayatana-appindicator when present at build time; a headless loop otherwise | Yes |

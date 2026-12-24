@@ -84,10 +84,15 @@ enum class ScreenAnswer : uint8_t {
     NotReady,   // the lane is not up, or had no room for a stream for a second
 };
 
+struct ShownApp {
+    FoundApp app;
+    bool closing = false; // asked to close, and still running
+};
+
 // What one device may read of the state, with the strings the state does not hold.
 struct ScreenDocument {
     ScreenView view;
-    std::vector<FoundApp> apps; // in the order to show them
+    std::vector<ShownApp> apps; // in the order to show them
     std::optional<FoundApp> app;
     std::optional<CastDevice> cast;
     std::string endedApp; // the id, for view.ended
@@ -116,7 +121,7 @@ struct ScreenOverview {
     std::string encoder;
     std::string unavailable; // why, in the platform's words
     uint16_t port = 0;
-    std::vector<FoundApp> apps;
+    std::vector<ShownApp> apps;
     std::optional<FoundApp> app;
     bool appStarting = false;
     std::vector<Viewer> viewers;
@@ -157,7 +162,7 @@ class ScreenService final : public IScreenSessionsPort {
 
     ScreenDocument view(const std::string& deviceId);
     ScreenAnswer put(const ScreenCaller& caller, const ScreenRequest& request);
-    void close(const std::string& deviceId);
+    CloseResult closeApp(const std::string& deviceId, const std::string& appId);
     CastSearch castTargets();
 
     ScreenOverview overview();
@@ -170,7 +175,7 @@ class ScreenService final : public IScreenSessionsPort {
     // The port in the settings may be another one now.
     void settingsChanged();
 
-    void onSessionsEnded(const std::vector<std::string>& deviceIds, uint8_t reason) override;
+    void onSessionsEnded(const std::vector<std::string>& deviceIds, SessionEnding how) override;
     void onScreenGrantLost(const std::string& deviceId) override;
     void onScreenPolicyChanged() override;
 
@@ -206,6 +211,7 @@ class ScreenService final : public IScreenSessionsPort {
     bool asksForSoundItCannotPlayLocked(DeviceRef caller, const ScreenRequest& request) const;
     ScreenPut resolveLocked(const ScreenRequest& request) const;
     bool hasRoomLocked() const;
+    std::vector<ShownApp> shownAppsLocked(const ScreenView& view) const;
 
     // Changes the state under the lock, then says so outside it: the epoch's
     // notice when it moved, and the worker.

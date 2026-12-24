@@ -1713,8 +1713,9 @@ void checkTheDashboardLaw(const lockstats::Snapshot& snap) {
     EXPECT(frame != nullptr && frame->role(ThreadRole::HttpAdmin).acquisitions > 0);
 }
 
-// Two devices, the sound moving between them, loss on the way, an app, the switch,
-// the check and a session's end: every path the screen's threads have.
+// Two devices, the sound moving between them, loss on the way, an app opened and
+// closed, a TV reached by Cast, the switch, the check and a session's end: every path
+// the screen's threads have.
 void runTheScreen() {
     using namespace satellite::screen;
     using namespace satellite::screen::test;
@@ -1735,10 +1736,17 @@ void runTheScreen() {
            ScreenAnswer::Ok);
     EXPECT(phone.sees());
     host.screen.overview();
+    EXPECT(host.screen.closeApp("law-phone", "playnite") == CloseResult::Ok);
     host.sessions.closeSessionsForDevice("law-phone", CLOSE_REASON_KICKED);
     EXPECT(phone.wasTold(EndReason::SessionClosed));
     EXPECT(waitUntil([&] { return !host.keepAwake.awake; }));
     EXPECT(host.screen.check().ok);
+    host.cast.set({{4, "cast:4", "TV", "Chromecast"}});
+    EXPECT(waitUntil([&] { return !host.screen.castTargets().found.empty(); }));
+    EXPECT(tv.ask(tv.elsewhere(PictureTarget::Cast, SoundTarget::Picture, "cast:4")) ==
+           ScreenAnswer::Ok);
+    host.cast.fail(4, EndReason::ViewerFailed);
+    EXPECT(tv.endedWith() == EndReason::ViewerFailed);
     host.allow(false);
     EXPECT(waitUntil([&] { return host.socket.port() == 0; }));
 }

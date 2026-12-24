@@ -140,9 +140,15 @@ JsonOut appJson(const FoundApp& app, const std::string& desktopName) {
     return j;
 }
 
-JsonOut appsJson(const std::vector<FoundApp>& apps, const std::string& desktopName) {
+JsonOut shownAppJson(const ShownApp& shown, const std::string& desktopName) {
+    JsonOut j = appJson(shown.app, desktopName);
+    if (shown.closing) j["closing"] = true;
+    return j;
+}
+
+JsonOut appsJson(const std::vector<ShownApp>& apps, const std::string& desktopName) {
     JsonOut j = JsonOut::array();
-    for (const FoundApp& app : apps) j.push_back(appJson(app, desktopName));
+    for (const ShownApp& shown : apps) j.push_back(shownAppJson(shown, desktopName));
     return j;
 }
 

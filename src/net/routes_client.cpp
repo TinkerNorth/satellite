@@ -837,11 +837,21 @@ static void putScreenRoute(const RouteServices& services, const Request& req, Re
     }
 }
 
-static void closeScreenRoute(const RouteServices& services, const Request& req, Response& res) {
+static void closeAppRoute(const RouteServices& services, const Request& req, Response& res) {
+    using satellite::screen::CloseResult;
     ClientAuth auth;
     if (!screenAuthed(services, req, res, auth)) return;
-    services.screen->close(auth.deviceId);
-    replyScreenState(*services.screen, auth.deviceId, req, res);
+    switch (services.screen->closeApp(auth.deviceId, req.matches[1])) {
+    case CloseResult::Ok:
+        replyScreenState(*services.screen, auth.deviceId, req, res);
+        return;
+    case CloseResult::UnknownApp:
+        replyError(res, 404, "unknownApp");
+        return;
+    case CloseResult::NotClosable:
+        replyError(res, 400, "the desktop cannot be closed");
+        return;
+    }
 }
 
 static void castTargetsRoute(const RouteServices& services, const Request& req, Response& res) {
@@ -857,8 +867,8 @@ static void registerScreenRoutes(httplib::Server& server, const RouteServices& s
     server.Put("/api/screen", [services](const Request& req, Response& res) {
         putScreenRoute(services, req, res);
     });
-    server.Delete("/api/screen", [services](const Request& req, Response& res) {
-        closeScreenRoute(services, req, res);
+    server.Delete(R"(/api/screen/apps/([^/]+))", [services](const Request& req, Response& res) {
+        closeAppRoute(services, req, res);
     });
     server.Get("/api/screen/targets", [services](const Request& req, Response& res) {
         castTargetsRoute(services, req, res);

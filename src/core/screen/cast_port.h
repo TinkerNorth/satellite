@@ -37,7 +37,11 @@ class ICastPort {
     virtual void start(CastRef device, bool sound) = 0;
     virtual void setSound(CastRef device, bool sound) = 0;
     virtual void stop(CastRef device, EndReason reason) = 0;
-    // Runs on any thread when a device stopped showing the picture by itself.
+    // Runs on any thread when a device stopped showing the picture by itself, with
+    // what its sender reads: `ViewerFailed` when it said it cannot play the picture or
+    // did not prove that it is a Cast device (one that did not is sent nothing),
+    // `ViewerLost` when the link or the stream to it dropped, `Stopped` when a person
+    // at the TV left the receiver.
     using FailedCallback = std::function<void(CastRef device, EndReason reason)>;
     virtual void setFailedCallback(FailedCallback failed) = 0;
 };

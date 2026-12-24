@@ -250,10 +250,23 @@ bool SessionService::holdsScreenGrant(const std::string& deviceId) const {
     });
 }
 
+static SessionEnding endingFor(uint8_t closeReason) {
+    switch (closeReason) {
+    case CLOSE_REASON_SHUTDOWN:
+        return SessionEnding::Shutdown;
+    case CLOSE_REASON_KICKED:
+        return SessionEnding::Kicked;
+    case CLOSE_REASON_UNPAIRED:
+        return SessionEnding::Unpaired;
+    default:
+        return SessionEnding::Closed;
+    }
+}
+
 void SessionService::tellSessionsEnded(const std::vector<std::string>& deviceIds,
-                                       uint8_t reason) const {
+                                       SessionEnding how) const {
     if (screenHost_.sessions == nullptr || deviceIds.empty()) return;
-    screenHost_.sessions->onSessionsEnded(deviceIds, reason);
+    screenHost_.sessions->onSessionsEnded(deviceIds, how);
 }
 
 void SessionService::notifyScreenPolicyChanged() {
@@ -1188,7 +1201,7 @@ int SessionService::closeSessionById(const std::string& connectionId, const std:
         }
         finishTeardown(retired);
     }
-    tellSessionsEnded(ended, reason);
+    tellSessionsEnded(ended, endingFor(reason));
     notifyActivePads();
     return removed;
 }
@@ -1220,7 +1233,9 @@ int SessionService::closeSessionsForDevice(const std::string& deviceId, uint8_t 
         }
         if (closed > 0) finishTeardown(retired);
     }
-    if (closed > 0 || reason == CLOSE_REASON_UNPAIRED) tellSessionsEnded({deviceId}, reason);
+    if (closed > 0 || reason == CLOSE_REASON_UNPAIRED) {
+        tellSessionsEnded({deviceId}, endingFor(reason));
+    }
     if (closed > 0) notifyActivePads();
     return closed;
 }
@@ -1251,7 +1266,7 @@ void SessionService::closeAllSessions(uint8_t reason) {
         }
         closeBusIfIdle(idle);
     }
-    tellSessionsEnded(ended, reason);
+    tellSessionsEnded(ended, endingFor(reason));
     notifyActivePads();
 }
 
@@ -2407,8 +2422,7 @@ int SessionService::reapTimedOut() {
         lk.unlock();
         if (reaped > 0) finishTeardown(retired);
     }
-    // The device went silent; nobody closed it, so no close reason says it better.
-    tellSessionsEnded(ended, CLOSE_REASON_REPLACED);
+    tellSessionsEnded(ended, SessionEnding::TimedOut);
     if (reaped > 0) notifyActivePads();
     return reaped;
 }

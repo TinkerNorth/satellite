@@ -23,10 +23,13 @@ to 5 are unchanged.
   rule for it, "Satellite Screen".
 - **The media lane:** the picture and the sound as sealed UDP, each stream under keys
   of its own, with parity against loss and a bitrate that follows the path.
-- **The screen API:** `GET`, `PUT` and `DELETE /api/screen` and
-  `GET /api/screen/targets` for paired devices with the grant; `GET /api/screen`,
+- **The screen API:** `GET` and `PUT /api/screen`, `DELETE /api/screen/apps/{id}`
+  and `GET /api/screen/targets` for paired devices with the grant; `GET /api/screen`,
   `POST /api/screen/stop`, `POST /api/screen/selftest`, a `screen` event and screen
   counters in `/api/debug` for the operator.
+- Closing an app asks it and leaves the picture on until the app has gone, so what
+  it asks before it closes can be seen and answered.
+- When a device that took the sound is lost, the sound returns to where the picture is.
 - A development build started with `SATELLITE_SCREEN_SOURCE=synthetic` shows a
   synthetic picture and sound, for clients to be tested against.
 - The screen state notice: a heartbeat may carry the screen epoch the client last

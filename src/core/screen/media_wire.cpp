@@ -78,6 +78,8 @@ const char* endReasonName(EndReason reason) noexcept {
         return "shutdown";
     case EndReason::Restarted:
         return "restarted";
+    case EndReason::ViewerFailed:
+        return "viewerFailed";
     }
     return "";
 }

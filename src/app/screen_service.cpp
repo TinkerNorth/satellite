@@ -247,17 +247,23 @@ void ScreenService::makeStreamLocked(const ScreenEffect& effect) {
 
 // ---- what the routes ask ------------------------------------------------------------
 
+std::vector<ShownApp> ScreenService::shownAppsLocked(const ScreenView& view) const {
+    std::vector<ShownApp> out;
+    for (const AppRef app : apps_.shown()) {
+        ShownApp shown{apps_.entry(app), view.closing[app]};
+        shown.app.running = view.apps[app].running;
+        out.push_back(std::move(shown));
+    }
+    return out;
+}
+
 ScreenDocument ScreenService::view(const std::string& deviceId) {
     const std::lock_guard<TrackedMutex> lock(mutex_);
     ScreenDocument out;
     // A device that only reads needs no record.
     const auto known = devices_.find(deviceId);
     out.view = director_.view(known != devices_.end() ? known->second.ref : 0);
-    for (const AppRef app : apps_.shown()) {
-        FoundApp entry = apps_.entry(app);
-        entry.running = out.view.apps[app].running;
-        out.apps.push_back(std::move(entry));
-    }
+    out.apps = shownAppsLocked(out.view);
     if (out.view.app) out.app = apps_.entry(*out.view.app);
     if (out.view.ended && out.view.ended->app) {
         out.endedApp = apps_.entry(*out.view.ended->app).id;
@@ -334,9 +340,12 @@ ScreenAnswer ScreenService::put(const ScreenCaller& caller, const ScreenRequest&
         change(write);
     }
     // The session may have ended between the first look and the write, and whoever
-    // ended it found no stream to stop.
+    // ended it found no stream to stop. A refused write leaves nothing on a TV
+    // either, whoever ended the session.
     if (!sessions_.holdsScreenGrant(caller.deviceId)) {
-        onScreenGrantLost(caller.deviceId);
+        const bool sentToTv = request.video == PictureTarget::Cast;
+        onSessionsEnded({caller.deviceId},
+                        sentToTv ? SessionEnding::Kicked : SessionEnding::Closed);
         return ScreenAnswer::NotGranted;
     }
     switch (result) {
@@ -354,12 +363,17 @@ ScreenAnswer ScreenService::put(const ScreenCaller& caller, const ScreenRequest&
     return ScreenAnswer::Ok;
 }
 
-void ScreenService::close(const std::string& deviceId) {
+CloseResult ScreenService::closeApp(const std::string& deviceId, const std::string& appId) {
+    CloseResult result = CloseResult::Ok;
     change([&] {
         // One with no record never viewed, so it has no ending to leave out.
         const auto known = devices_.find(deviceId);
-        return director_.close(known != devices_.end() ? known->second.ref : 0);
+        const DeviceRef caller = known != devices_.end() ? known->second.ref : 0;
+        const auto outcome = director_.closeApp(caller, apps_.find(appId), nowUs());
+        result = outcome.result;
+        return outcome.effects;
     });
+    return result;
 }
 
 void ScreenService::stopShowing() {
@@ -394,11 +408,7 @@ ScreenOverview ScreenService::overview() {
     out.unavailable = unavailable_;
     out.port = lanes_.port();
     const ScreenView state = director_.view(0);
-    for (const AppRef app : apps_.shown()) {
-        FoundApp entry = apps_.entry(app);
-        entry.running = state.apps[app].running;
-        out.apps.push_back(std::move(entry));
-    }
+    out.apps = shownAppsLocked(state);
     if (state.app) out.app = apps_.entry(*state.app);
     out.appStarting = state.appStarting;
     for (const auto& [id, stream] : streams_) {
@@ -455,27 +465,35 @@ ScreenCheck ScreenService::check() {
 
 // ---- what the sessions tell ----------------------------------------------------------
 
-void ScreenService::onSessionsEnded(const std::vector<std::string>& deviceIds, uint8_t reason) {
-    const EndReason end =
-        reason == CLOSE_REASON_SHUTDOWN ? EndReason::Shutdown : EndReason::SessionClosed;
+void ScreenService::onSessionsEnded(const std::vector<std::string>& deviceIds, SessionEnding how) {
     for (const std::string& deviceId : deviceIds) {
         change([&]() -> ScreenEffects {
             const auto known = devices_.find(deviceId);
             if (known == devices_.end()) return {};
             const DeviceRef ref = known->second.ref;
-            const ScreenEffects effects = director_.sessionEnded(ref, end);
-            if (reason == CLOSE_REASON_UNPAIRED) {
+            switch (how) {
+            case SessionEnding::Shutdown:
+                return director_.sessionEnded(ref, EndReason::Shutdown);
+            case SessionEnding::Closed:
+            case SessionEnding::TimedOut:
+                break;
+            case SessionEnding::Kicked:
+                return director_.deviceRemoved(ref);
+            case SessionEnding::Unpaired: {
+                const ScreenEffects effects = director_.deviceRemoved(ref);
                 director_.forgetDevice(ref);
                 sodium_memzero(known->second.pairingKey.data(), known->second.pairingKey.size());
                 devices_.erase(known);
+                return effects;
             }
-            return effects;
+            }
+            return director_.sessionEnded(ref, EndReason::SessionClosed);
         });
     }
 }
 
 void ScreenService::onScreenGrantLost(const std::string& deviceId) {
-    onSessionsEnded({deviceId}, CLOSE_REASON_REPLACED);
+    onSessionsEnded({deviceId}, SessionEnding::Closed);
 }
 
 void ScreenService::onScreenPolicyChanged() {

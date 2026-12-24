@@ -85,6 +85,7 @@ enum class EndReason : uint8_t {
     SessionClosed = 10,
     Shutdown = 11,
     Restarted = 12,
+    ViewerFailed = 13,
 };
 
 // The string the state's `ended.reason` carries; "" for None.

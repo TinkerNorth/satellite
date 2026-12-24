@@ -70,7 +70,10 @@ In scope:
   authenticated one does. Until such a datagram arrived, the only thing sent is
   a knock of 32 bytes, for 5 seconds, to the address the authenticated request
   came from, so the lane is no use for amplification. A stream needs a paired
-  device with a session that was granted the screen, and ends with it.
+  device with a session that was granted the screen, and ends with it. A picture
+  that such a device sends to a Cast device is sent by the PC and outlives the
+  session; it stops when the operator stops it, kicks or unpairs the device
+  that sent it, or turns the screen off. No platform reaches Cast devices yet.
 - The pairing flow (PIN paths A/B on `:9443`) + the loopback-only admin
   HTTP/SSE web UI exposed by `satellite`.
 

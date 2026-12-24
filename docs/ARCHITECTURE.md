@@ -2237,6 +2237,18 @@ It implements `IScreenSessionsPort`, through which `SessionService` tells it, ou
 its own locks, that sessions ended or a grant was lost. Every way a session ends
 arrives there: its own DELETE, a kick, an unpair from either side, a new pairing, a
 replacement without the screen, the reaper, a rebind of the UDP port and shutdown.
+`SessionEnding` says which. It is the port's own word and not a close reason of the
+wire, which has none for a device that went silent.
+
+| How the session ended | Its streams | A picture it sent to a Cast device |
+|---|---|---|
+| Closed or replaced, paired again, timed out, the grant lost | END `sessionClosed` | Plays on: the PC is its sender |
+| Kicked by the operator, or unpaired from either side | END `sessionClosed` | Stops with `stopped` |
+| Shutdown, and the switch going off | END `shutdown`, `disabledByHost` | Stops with the same reason |
+
+Closing an app is a question put to it: the director marks the app as closing for
+10 s, the worker asks, and nothing else moves until `IAppsPort` lists it as not
+running.
 
 | The worker's number | Value | Reason |
 |---|---|---|
@@ -2275,14 +2287,18 @@ one owner at a time.
 | `core/screen/send_controller` | What the next frame is, and what answers a gap |
 | `core/screen/stream_life` | One stream from its offer to its last END |
 | `core/screen/stream_params` | Codec, size, rate, cipher and report interval for a viewer |
+| `core/screen/stream_headers` | Whether a keyframe says that no picture is reordered; for the picture adapters and their tests, never on the lane |
 | `core/screen/screen_director` | The current app, where the picture and the sound are, whose streams carry them |
 
 `stream_life` and `screen_director` return their effects as data, in order, in a
 list of fixed capacity. The director knows devices as numbers its owner hands out:
 no name or id string enters it, and a view says only `self`, `other`, `cast` or
 `none`, so it has nothing to leak about another client. An ending is recorded only
-for a device that did not ask for it, and lapses after 10 minutes, which is the
-director's `tick`.
+for a device that did not ask for it, and lapses after 10 minutes. A picture on a
+Cast device belongs to the device that sent it there, which reads its ending. The
+sound of a device that is lost returns to the picture. The 10 minutes, the 10 s of an
+app that is closing and the 120 s of one that starts are all the director's `tick`,
+and `nextDueUs` says when the next is due.
 
 The parity kernel has a portable form in the core and SSSE3, AVX2 and NEON forms in
 `adapters/screen/gf_kernel.cpp`. `fastestGfKernel()` picks one at start, after

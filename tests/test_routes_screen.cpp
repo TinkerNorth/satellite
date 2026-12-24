@@ -145,7 +145,10 @@ struct Phone {
     Answer put(const std::string& body) const {
         return read(pc.client.client().Put("/api/screen", auth(), body, JSON_TYPE));
     }
-    Answer close() const { return read(pc.client.client().Delete("/api/screen", auth())); }
+    Answer close(const std::string& app) const {
+        return read(pc.client.client().Delete("/api/screen/apps/" + app, auth()));
+    }
+    Answer stop() { return ask(body("none", "none")); }
 
     std::string body(const char* video = "self", const char* audio = "picture") {
         if (!relay) {
@@ -207,7 +210,7 @@ void testWhoMayAsk() {
         EXPECT_EQ(read(cli.Get(path)).status, 401);
     }
     EXPECT_EQ(read(cli.Put("/api/screen", "{}", JSON_TYPE)).status, 401);
-    EXPECT_EQ(read(cli.Delete("/api/screen")).status, 401);
+    EXPECT_EQ(read(cli.Delete("/api/screen/apps/desktop")).status, 401);
 
     TEST("switched off, or with no session: 403 SCREEN_NOT_GRANTED from every screen route");
     const auto refused = [](const Answer& answer) {
@@ -219,7 +222,7 @@ void testWhoMayAsk() {
         refused(phone.get());
         refused(phone.get("/api/screen/targets"));
         refused(phone.put(R"({"app":"desktop","video":"none","audio":"none"})"));
-        refused(phone.close());
+        refused(phone.close("desktop"));
     };
     allRefused();
     EXPECT_EQ(pc.host.socket.port(), uint16_t{0});
@@ -264,20 +267,12 @@ void testTheDocument() {
     EXPECT(phone.sees());
     EXPECT_EQ(phone.viewer->wrongFrames.load(), 0U);
 
-    TEST("DELETE: the answer shows it closed, and no ending to the device that asked");
-    const Answer closed = phone.close();
-    EXPECT_EQ(closed.status, 200);
-    EXPECT(!closed.json.contains("stream"));
-    EXPECT(has(closed.body, R"("ended":null)"));
-    EXPECT(phone.wasTold(EndReason::Closed));
-
-    TEST("a DELETE by another device: this one reads closed, the app and the epoch it showed");
-    EXPECT(phone.shows());
-    const Phone other(pc, "b");
-    EXPECT(has(other.close().body, R"("ended":null)"));
+    TEST("the operator stops it: this one reads stopped, the app and the epoch it showed");
+    EXPECT_EQ(pc.adminPost("/api/screen/stop").status, 200);
     const Answer after = phone.get();
+    EXPECT(!after.json.contains("stream"));
     const Json ended = jsonObject(after.json, "ended");
-    EXPECT_EQ(jsonStr(ended, "reason"), std::string("closed"));
+    EXPECT_EQ(jsonStr(ended, "reason"), std::string("stopped"));
     EXPECT_EQ(jsonStr(ended, "app"), std::string("desktop"));
     EXPECT_EQ(jsonInt(ended, "epoch"), jsonInt(after.json, "epoch"));
 
@@ -290,6 +285,51 @@ void testTheDocument() {
     TEST("no Cast device is found, and none is searched for");
     EXPECT_EQ(phone.get("/api/screen/targets").body,
               std::string(R"({"searching":false,"targets":[]})"));
+}
+
+void testClosingAnApp() {
+    TEST("DELETE of an app: 200, its entry says it is closing, and the picture stays");
+    Pc pc;
+    Phone phone(pc, "a");
+    pc.host.apps.set({{"dev:editor", "dev", "Editor", true}, {"dev:off", "dev", "Off", false}});
+    EXPECT(waitUntil([&] { return has(phone.get().body, "dev:off"); }));
+    std::string play = phone.body();
+    play.replace(play.find("desktop"), 7, "dev:editor");
+    EXPECT_EQ(phone.ask(play).status, 200);
+    EXPECT(phone.sees());
+    const std::string entry = R"({"id":"dev:editor","kind":"dev","name":"Editor","running":true)";
+    EXPECT(has(phone.get().body, entry + "}")); // left out while it is not closing
+    const Answer closing = phone.close("dev:editor");
+    EXPECT_EQ(closing.status, 200);
+    EXPECT(has(closing.body, entry + R"(,"closing":true})"));
+    EXPECT(has(closing.body, R"("app":{"id":"dev:editor","state":"running"})"));
+    EXPECT(has(closing.body, R"("video":{"on":"self"},"audio":{"on":"self"})"));
+    EXPECT(has(closing.body, R"("ended":null)"));
+    EXPECT(waitUntil([&] { return pc.host.apps.calls().ends_with("close dev:editor;"); }));
+    EXPECT_EQ(phone.viewer->ends.load(), 0U);
+
+    TEST("the operator's view says it too");
+    EXPECT(has(pc.adminGet("/api/screen").body, entry + R"(,"closing":true})"));
+
+    TEST("an app that does not run: 200, and nothing changes");
+    const long before = jsonInt(phone.get().json, "epoch");
+    EXPECT_EQ(phone.close("dev:off").status, 200);
+    EXPECT_EQ(jsonInt(phone.get().json, "epoch"), before);
+
+    TEST("the desktop: 400. An app the PC does not list: 404 unknownApp");
+    EXPECT_EQ(phone.close("desktop").status, 400);
+    const Answer unknown = phone.close("nothing");
+    EXPECT_EQ(unknown.status, 404);
+    EXPECT_EQ(jsonStr(unknown.json, "error"), std::string("unknownApp"));
+    EXPECT_EQ(jsonInt(phone.get().json, "epoch"), before);
+
+    TEST("the app has gone: END says so, and the device that asked reads it");
+    pc.host.apps.set({{"dev:editor", "dev", "Editor", false}});
+    EXPECT(phone.wasTold(EndReason::AppExited));
+    EXPECT(has(phone.get().body, R"("ended":{"reason":"appExited","app":"dev:editor")"));
+
+    TEST("the screen itself cannot be deleted");
+    EXPECT_EQ(read(pc.client.client().Delete("/api/screen", phone.auth())).status, 404);
 }
 
 void testRefusedWrites() {
@@ -508,7 +548,7 @@ void testPortChange() {
     std::this_thread::sleep_for(300ms);
     EXPECT_EQ(pc.host.socket.port(), old);
     EXPECT_EQ(phone.viewer->ends.load(), 0U);
-    phone.close();
+    phone.stop();
     EXPECT(waitUntil([&] { return pc.host.socket.port() == next; }));
     phone.relay.reset();
     EXPECT(phone.shows());
@@ -551,7 +591,7 @@ void testTheOperator() {
     EXPECT_EQ(phone.viewer->ends.load(), 0U);
 
     TEST("the check answers what it used, or the step that failed with its number");
-    phone.close();
+    phone.stop();
     const Answer check = pc.adminPost("/api/screen/selftest");
     EXPECT_EQ(check.status, 200);
     EXPECT(jsonBool(check.json, "ok") && jsonInt(check.json, "frames") > 20);
@@ -581,6 +621,7 @@ int main() {
         logWriter().start(std::make_unique<DiscardingLogSink>());
         testWhoMayAsk();
         testTheDocument();
+        testClosingAnApp();
         testRefusedWrites();
         testTwoDevices();
         testEveryDoor();

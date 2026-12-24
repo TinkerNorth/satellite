@@ -35,6 +35,7 @@ struct AppPresence {
 };
 // Indexed by AppRef. Whatever a detector says, the desktop is installed and running.
 using AppPresences = std::array<AppPresence, MAX_APPS>;
+using AppFlags = std::array<bool, MAX_APPS>;
 
 using DeviceRef = uint32_t; // 0 is no device
 using CastRef = uint32_t;   // 0 is no Cast device
@@ -57,6 +58,12 @@ enum class PutResult : uint8_t {
     UnknownTarget,
     ViewerNeeded,
     NothingPlayable, // no codec the viewer decodes is one the host encodes, or no sound it plays
+};
+
+enum class CloseResult : uint8_t {
+    Ok, // asked, stopped before it had started, or not running to begin with
+    UnknownApp,
+    NotClosable, // the desktop
 };
 
 enum class ScreenEffectKind : uint8_t {
@@ -101,6 +108,7 @@ struct ScreenView {
 
     uint32_t epoch = 0;
     AppPresences apps{};
+    AppFlags closing{}; // asked to close, and still running
     std::optional<AppRef> app;
     bool appStarting = false;
     Where video = Where::None;
@@ -126,9 +134,14 @@ class ScreenDirector {
     // and not one that is live. A refused write changes nothing.
     PutOutcome put(DeviceRef caller, const ScreenPut& write, uint32_t freshStreamId,
                    uint64_t nowUs) noexcept;
-    // DELETE by `caller`: asks the current app to close and stops the picture and
-    // the sound.
-    ScreenEffects close(DeviceRef caller) noexcept;
+    struct CloseOutcome {
+        CloseResult result = CloseResult::Ok;
+        ScreenEffects effects;
+    };
+    // Asks a running app to close and changes nothing else: what stops, stops when
+    // the app has gone. One that is current and still starting stops being current,
+    // and everything stops with `Closed`.
+    CloseOutcome closeApp(DeviceRef caller, std::optional<AppRef> app, uint64_t nowUs) noexcept;
 
     // An app that is no longer installed has exited, as far as the screen goes.
     // `revision` differs when the list reads differently in a way the presences do
@@ -140,7 +153,11 @@ class ScreenDirector {
     ScreenEffects setHostScreen(const HostScreen& host, uint32_t freshStreamId) noexcept;
     ScreenEffects streamFailed(uint32_t stream, EndReason reason) noexcept;
     ScreenEffects castFailed(CastRef cast, EndReason reason) noexcept;
+    // A device is gone and did not ask to stop: its streams end, and a sound it had
+    // taken returns to the picture. A picture it sent to a Cast device plays on.
     ScreenEffects sessionEnded(DeviceRef device, EndReason reason) noexcept;
+    // The operator took it off this PC: its Cast picture stops too.
+    ScreenEffects deviceRemoved(DeviceRef device) noexcept;
     // `Stopped` for the operator, `DisabledByHost` for the switch, `Shutdown`.
     ScreenEffects stopEverywhere(EndReason reason) noexcept;
     // The clock, for an app that does not start and an ending nobody came to read.
@@ -191,13 +208,16 @@ class ScreenDirector {
                    epoch == other.epoch;
         }
     };
-    // All a view can show, so comparing two says whether the epoch moves.
+    // What a view shows and what cannot change without it, so comparing two says
+    // whether the epoch moves.
     struct State {
         AppPresences apps{};
+        AppFlags closing{};
         uint32_t appsRevision = 0;
         std::optional<AppRef> app;
         bool starting = false;
         Place picture;
+        DeviceRef castSender = 0; // whose viewing a Cast picture is; 0 when there is none
         Place sound;
         std::array<Stream, MAX_STREAMS> streams{};
         std::array<Ended, MAX_ENDED> ended{};
@@ -206,8 +226,9 @@ class ScreenDirector {
     struct Move {
         Place picture;
         Place sound;
-        EndReason reason = EndReason::None; // None: a PUT, where each device's differs
-        DeviceRef actor = 0;                // the device that asked; its own ending is not recorded
+        EndReason reason = EndReason::None;     // None: a PUT, where each device's differs
+        EndReason castReason = EndReason::None; // for a Cast picture, where it is another
+        DeviceRef actor = 0; // the device that asked; its own ending is not recorded
         const Stream* replacement = nullptr; // the actor's new stream
     };
 
@@ -231,6 +252,7 @@ class ScreenDirector {
     void recordEnded(DeviceRef device, EndReason reason) noexcept;
     void clearEnded(DeviceRef device) noexcept;
     void stopAll(EndReason reason, ScreenEffects& out, DeviceRef actor = 0) noexcept;
+    ScreenEffects loseDevice(DeviceRef device, EndReason reason, bool castToo) noexcept;
     // The state changed from `before` to what it is now: settles what follows from
     // it, and moves the epoch if a view would show a difference.
     void settle(const State& before) noexcept;
@@ -239,6 +261,7 @@ class ScreenDirector {
     HostScreen host_;
     State state_;
     uint64_t startDeadlineUs_ = 0;
+    std::array<uint64_t, MAX_APPS> closeDeadlinesUs_{}; // for an app that is closing
 };
 
 } // namespace satellite::screen

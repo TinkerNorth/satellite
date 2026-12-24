@@ -5597,12 +5597,12 @@ static void test_screenEpoch_moveReachesEveryHolder() {
 // What a session's end tells the screen, and whether the service held a lock then.
 struct ScreenSessionsProbe : IScreenSessionsPort {
     SessionService* svc = nullptr;
-    std::vector<std::pair<std::string, uint8_t>> ended;
+    std::vector<std::pair<std::string, SessionEnding>> ended;
     std::vector<std::string> ungranted;
     int policyChanges = 0;
 
-    void onSessionsEnded(const std::vector<std::string>& deviceIds, uint8_t reason) override {
-        for (const std::string& id : deviceIds) ended.emplace_back(id, reason);
+    void onSessionsEnded(const std::vector<std::string>& deviceIds, SessionEnding how) override {
+        for (const std::string& id : deviceIds) ended.emplace_back(id, how);
         // Would never return under the state lock.
         EXPECT(!svc->holdsScreenGrant(deviceIds.front()));
     }
@@ -5611,8 +5611,8 @@ struct ScreenSessionsProbe : IScreenSessionsPort {
         policyChanges++;
         svc->notifyScreenEpochMoved();
     }
-    bool lastWas(const std::string& id, uint8_t reason) const {
-        return !ended.empty() && ended.back() == std::pair{id, reason};
+    bool lastWas(const std::string& id, SessionEnding how) const {
+        return !ended.empty() && ended.back() == std::pair{id, how};
     }
 };
 
@@ -5632,32 +5632,35 @@ static void test_screenSessions_everyEndIsTold() {
     const auto a = upsertScreen(svc, "a");
     EXPECT(svc.holdsScreenGrant("a") && !svc.holdsScreenGrant("b"));
     svc.closeSessionById(a.connectionId, "a", CLOSE_REASON_REPLACED, false);
-    EXPECT(probe.lastWas("a", CLOSE_REASON_REPLACED));
+    EXPECT(probe.lastWas("a", SessionEnding::Closed));
     EXPECT_EQ(svc.closeSessionById(a.connectionId, "a", CLOSE_REASON_KICKED, true), -1);
     EXPECT_EQ(probe.ended.size(), size_t{1});
 
     upsertScreen(svc, "b");
     svc.closeSessionsForDevice("b", CLOSE_REASON_UNPAIRED);
-    EXPECT(probe.lastWas("b", CLOSE_REASON_UNPAIRED));
+    EXPECT(probe.lastWas("b", SessionEnding::Unpaired));
 
     const auto c = upsertScreen(svc, "c");
     svc.backdateForTest(c.token, 1000, 1000);
     EXPECT_EQ(svc.reapTimedOut(), 1);
     EXPECT_EQ(probe.ended.size(), size_t{3});
-    EXPECT_EQ(probe.ended.back().first, std::string("c"));
+    EXPECT(probe.lastWas("c", SessionEnding::TimedOut));
 
     upsertScreen(svc, "d");
     upsertScreen(svc, "e");
     svc.closeAllSessions(CLOSE_REASON_SHUTDOWN);
     EXPECT_EQ(probe.ended.size(), size_t{5});
-    EXPECT_EQ(probe.ended.back().second, CLOSE_REASON_SHUTDOWN);
+    EXPECT(probe.ended.back().second == SessionEnding::Shutdown);
+    upsertScreen(svc, "k");
+    svc.closeSessionsForDevice("k", CLOSE_REASON_KICKED);
+    EXPECT(probe.lastWas("k", SessionEnding::Kicked));
     svc.closeAllSessions(CLOSE_REASON_SHUTDOWN);
     svc.closeSessionsForDevice("d", CLOSE_REASON_KICKED);
-    EXPECT_EQ(probe.ended.size(), size_t{5});
+    EXPECT_EQ(probe.ended.size(), size_t{6});
 
     TEST("an unpair with no session is told all the same: the device's record goes with it");
     svc.closeSessionsForDevice("d", CLOSE_REASON_UNPAIRED);
-    EXPECT(probe.lastWas("d", CLOSE_REASON_UNPAIRED));
+    EXPECT(probe.lastWas("d", SessionEnding::Unpaired));
 
     TEST("screen sessions: a PUT that leaves the session without the grant is told");
     upsertScreen(svc, "f");
