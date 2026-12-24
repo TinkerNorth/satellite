@@ -238,6 +238,9 @@ void testReplayWindow() {
 int main() {
     return satellite::test::runMain("test_media_crypto", [] {
         if (sodium_init() < 0) return 1;
+        if (!aes256GcmAvailable()) {
+            std::printf("  AES-256-GCM: not on this CPU, so its vectors are skipped\n");
+        }
         testKeys();
         testDatagramVectors();
         testFlightVectors();
