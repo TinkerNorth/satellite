@@ -30,7 +30,7 @@ pairing port, and the admin UI on 9877 is loopback-only and never advertised.
 |-------|-------------------------------------------|-----------------|
 | 9876  | UDP data streams                          | `udpPort`       |
 | 9877  | Admin web UI + admin API (loopback only)  | `webPort`       |
-| 9880  | Media lane: the PC's screen and sound (UDP; nothing listens on it yet) | `screenPort` |
+| 9880  | Media lane: the PC's screen and sound (UDP; bound while the operator allows the screen and this PC can show it) | `screenPort` |
 | 9443  | HTTPS client API (pairing, sessions, catalog) | (fixed `DEFAULT_CLIENT_PORT`) |
 | 9879  | UDP discovery (legacy beacon)             | `discPort`      |
 | 5353  | mDNS (`_satellite._udp.local.`)           | (RFC 6762 fixed)|
@@ -140,10 +140,13 @@ derive from.
 │   │                  scripts/check_core_purity.sh)
 │   ├── net/           the shared transport: the UDP receiver and inner
 │   │                  dispatch, the HTTPS client API and the loopback admin
-│   │                  server and their routes, session crypto, pairing,
+│   │                  server and their routes, the media lane, session
+│   │                  crypto, pairing,
 │   │                  mDNS and the legacy beacon
+│   ├── app/           what wires the core to the ports for all three mains,
+│   │                  the owner of the PC's screen among it
 │   ├── adapters/      portable adapters (the encrypted downstream, logging,
-│   │                  audio, crash reporting)
+│   │                  audio, crash reporting, the synthetic screen)
 │   └── platform/
 │       ├── windows/   main, tray, config, the ViGEm and HIDMaestro backends
 │       ├── linux/     main, tray, config, the uinput backend, the updater
@@ -245,7 +248,7 @@ Linux-only suites build only there).
 |---|---|
 | Sessions and the hot path | `session_service`, `session_hot_path`, `session_topology`, `hot_table`, `lock_laws`, `tracked_mutex`, `gamepad_mux`, `receiver`, `udp_receive`, `idle_wakeups`, `input_report`, `pointer_frame`, `unknown_token_log`, `wire_stats` |
 | Wire and crypto | `session_crypto`, `pairing`, `pin_rotation`, `byte_order`, `byte_boundaries`, `hex`, `codecs`, `sony_buttons`, `descriptor_json`, `origin_guard` |
-| The PC's screen | `media_wire`, `media_crypto`, `frame_parity`, `send_controller`, `stream_life`, `screen_director` |
+| The PC's screen | `media_wire`, `media_crypto`, `frame_parity`, `send_controller`, `stream_life`, `screen_director`, `picture_link`, `screen_lanes`, `screen_service`, `routes_screen` |
 | Discovery and identity | `mdns_protocol`, `mdns_rejoin`, `discovery`, `machine_id`, `network_info`, `ipv4_util`, `single_instance` |
 | Routes and the dashboard | `routes_client`, `routes_admin`, `catalog`, `status_json`, `event_stream`, `event_broadcaster`, `dashboard_contract`, `debug_ui_contract`, `update_ui_contract`, `web_ui_perf`, `httplib_idle` |
 | Configuration and logging | `config_json`, `config_store`, `config_patch`, `config_effects`, `json`, `log_queue`, `log_ring`, `log_writer`, `crash_reporting` |
@@ -554,6 +557,11 @@ every long-lived thread obeys an event-driven near-0 Hz idle discipline:
   waits on socket + wake-pipe/event with timeout set to the next 30 s rejoin
   deadline (~0.03 Hz idle), caching the resolved local IPv4 until rejoin or
   network change.
+- **The screen's threads (`net/screen_sender.cpp`, `net/screen_receiver.cpp`,
+  `app/screen_service.cpp`)**: with no stream the send thread and the worker
+  block with no time limit and the receive thread blocks in the socket. While
+  the screen is not allowed or not supported the port is closed and the two lane
+  threads do not run.
 - **Network-change watchers (`platform/windows/main.cpp`,
   `platform/linux/main.cpp`)**: block indefinitely on `[ov.hEvent, stopEvent]`
   (`WaitForMultipleObjects(..., INFINITE)`) on Windows and
@@ -618,6 +626,7 @@ exactly one thread that writes it.
 | Receive (`receiver.cpp`, or a test) | The receive-owned slot fields (see "The hot table"), and the receive pad state: per serial, the stream caches the dashboard shows and the mic rate window; per slot, the mic drop-log flags (see "Receive-owned pad state"). It is the only producer of the pointer and mic rings, and it sends the heartbeat ack and, for a heartbeat that names another screen epoch, the screen state notice. | No lock |
 | Pointer (`core/pointer_worker.cpp`) | All pointer state: per serial, the held buttons, the last touchpad sample and the sub-pixel remainder; per session, the refusal run and its log lines; and the retry a refused injection leaves. It is the only caller of `submitRelativeMouse`. | No lock |
 | Mic (`core/mic_worker.cpp`) | Per serial, the reorder window and the Opus decoder, with its FEC and concealment; per session, the missing-endpoint log line. It is the only caller of `submitMicAudioPcm`. | No lock |
+| Screen send, screen receive, screen worker | See "Screen", "Who owns what". | No lock for the two lane threads; `screen.state` for the worker |
 | Backend audio workers (HIDMaestro's speaker and haptic drains, one per pad and lane) | Per serial and lane, the outbound lane: its encoder, its partial window and its `seq` (`speakerLanes_`, `hapticLanes_`). | `mtx_`, only to mix a haptic window into rumble |
 | Cold: HTTP, maintenance, backend callbacks, the dashboard broadcaster | The cold state, under `mtx_`; topology changes, under `topoMtx_`. | `topoMtx_`, `mtx_` |
 
@@ -1284,7 +1293,7 @@ Every lock the process shares is a `TrackedMutex` (`core/tracked_mutex.h`)
 under a stable name: `service.state`, `service.topology`, `config.snapshot`,
 `config.write`, `config.effects`, `events.broadcast`, `vigem.bus`,
 `hidmaestro.bus`, `hidmaestro.helper`, `audio.guard`, `update.state`,
-`pairing.requests`, `pairing.pin`, `machine.id`,
+`pairing.requests`, `pairing.pin`, `machine.id`, `screen.state`,
 `uinput.devices` and `machid.devices`. Logging takes none (see
 "Logging Infrastructure"). A normal build compiles it to a `std::mutex` and a
 name pointer, and the thread roles and blocking markers below to nothing. A
@@ -1300,7 +1309,8 @@ the locks the thread holds there.
 Each long-lived thread names its role at entry with `ScopedThreadRole`:
 Receive, Maintenance, BackendWorker (ViGEm notification, HIDMaestro output and
 uinput reader threads), AudioWorker (HIDMaestro speaker and haptic drains),
-Logger, Pointer (the service's pointer thread), Mic (its mic worker), Update,
+Logger, Pointer (the service's pointer thread), Mic (its mic worker),
+ScreenSend, ScreenReceive and ScreenWorker (the PC's screen), Update,
 Background (discovery, mDNS, the address watchers, the audio guard's worker,
 the helper client's connect to the broker, the dashboard broadcaster) and Gui,
 the Windows message loop. The HTTP servers' pool threads take HttpAdmin or
@@ -1391,7 +1401,10 @@ through the helper. The config lives in a temporary directory named by
 `SATELLITE_CONFIG_DIR`. On Windows a last run puts the real tray unit
 on a thread with the Gui role, over a stand-in for the shell call that counts
 its callers by role, while a Background thread asks for tooltip refreshes and an
-Update thread raises balloons. The test then checks nine laws:
+Update thread raises balloons. A
+run of the screen shows a synthetic picture and sound to two viewers through a relay
+that loses datagrams, moves them between the two, and takes the grant and the switch
+away. The test then checks ten laws:
 
 1. Receive: the locks a thread with the Receive role takes, which is none.
 2. Lifecycle: every backend lifecycle call (the mock's, the fake ViGEm
@@ -1414,7 +1427,12 @@ Update thread raises balloons. The test then checks nine laws:
    mouse, and no other thread did.
 8. Mic: the mic worker takes no lock at all, and it submitted the decoded
    mic audio, and no other thread did.
-9. Tray: the Gui role made every `Shell_NotifyIconW` call, and no other
+9. Screen: the thread that sends the picture and the thread that hears the
+   viewers take no lock at all; `screen.state` was taken by the routes and by
+   the worker; every call on a port passed the `screen.port` marker, where the
+   blocking law sees that nothing is held; and no thread used what one of the
+   two lane threads owns.
+10. Tray: the Gui role made every `Shell_NotifyIconW` call, and no other
    thread did.
 
 Each list is exactly what today's code does. The test fails when a lock, a
@@ -2144,10 +2162,107 @@ in [contract.md](contract.md) (RUMBLE 0x0009, LIGHTBAR 0x000D).
 
 ## Screen
 
-The pure half of the PC's screen and sound ([contract.md](contract.md), "Screen,
-sound and apps") is in the tree; the socket, the capture, the encoders and the
-`/api/screen` routes are not, so every platform still answers `notSupported`.
-Everything here takes the time as an argument, allocates nothing and is called by
+The PC's screen and sound ([contract.md](contract.md), "Screen, sound and apps") run
+end to end over a synthetic picture and sound. No platform has a capture, an encoder,
+a sound source, an app list or a Cast search yet, so `host.screen.supported` is false
+everywhere and a session's request for the screen is refused with `notSupported`.
+`SATELLITE_SCREEN_SOURCE=synthetic`, set when Satellite starts, puts the synthetic
+picture and sound in their place; only a build whose version ends in `-dev` (any build
+that was given no release version) reads it (`app/screen_host.cpp`).
+
+### The parts
+
+```
+ capture and encoder ── IPicturePort ──► PictureLink ring ─┐
+ PC sound ── ISoundPort ─► PcSoundFeed (Opus) ─► SoundRing ┤
+                                                           ▼
+ HTTPS and admin routes ─► ScreenService ─► ScreenLanes: send thread ──► UDP 9880
+ session ends, settings ─►  (ScreenDirector,             ▲ ring
+                             worker thread)              receive thread ◄── UDP 9880
+```
+
+| Part | Where |
+|---|---|
+| The ports: picture (capture, scale and encode as one), sound, apps, keep awake, Cast, the media socket | `core/screen/*_port.h` |
+| The encoded frames on their way from the pipeline to the send thread, and the requests on their way back | `core/screen/picture_link` |
+| The apps the owner lists, and their numbers | `core/screen/app_table` |
+| The stream table and the two threads | `net/screen_lanes`, `net/screen_sender`, `net/screen_receiver`, `net/screen_lane.h` |
+| The socket, POSIX and Winsock | `net/udp_media_socket` |
+| The owner of the state | `app/screen_service` |
+| JSON in and out | `net/screen_json` |
+| What a platform without the feature answers, and the synthetic picture and sound | `adapters/screen` |
+
+### Who owns what
+
+| Thread | Owns | Takes |
+|---|---|---|
+| Screen send (`ScreenSend`) | Every stream's sending half (`LaneSendState`): the `MediaSealer`, the `StreamLife`, the `SendController`, the address the stream goes to, the frame and sound numbers. It is the only thread that seals, PONG and PROBE included, so a packet number is never used twice under a key. It empties the frame rings and the sound ring | No lock |
+| Screen receive (`ScreenReceive`) | Every stream's `MediaOpener` with its replay window. It hands what it opened to the send thread through one ring of 256 | No lock |
+| Screen worker (`ScreenWorker`) | Every call on a port, what is attached to which stream, and the watch over progress | `screen.state`, never across a port's call |
+| The pipeline's and the sound port's own threads | The producer ends of the frame ring and the sound ring; the Opus encoder | No lock of Satellite's |
+| Routes, session events, settings | Nothing. They change the state and the table under `screen.state` and return | `screen.state` |
+
+The two halves of a stream are `RoleOwned<T, ThreadRole>` (`core/role_owned.h`): in a
+build with lock statistics every use from another role is counted, and the screen law
+holds the count at zero (see "Lock laws").
+
+Neither lane thread allocates, logs or takes a lock for a frame or a datagram. A
+refused datagram is counted by reason. With no stream both block in the system, the
+send thread without a time limit. While a stream is live the send thread sleeps until
+the next thing that is due, for 500 ms at most so the watch can see it turn. A flight
+leaves in one burst, data first, in batches of 32 datagrams.
+
+### The stream table
+
+`ScreenLanes` holds 4 streams in a fixed array of atomic pointers that both threads
+read without a lock. Whoever holds `screen.state` changes it. A stream or a picture
+that leaves the table is freed only after both threads have finished the pass they
+were in (`PassCount`), checked on the worker's next look, so nothing ever waits for
+them. The send thread finds a new picture by its serial, which no two pictures of a
+run share.
+
+A stream sends to the address of the authenticated datagram with the highest packet
+number. The receive thread passes the address with each datagram it opened, and the
+send thread takes it only with a number above the newest it has seen. Until there is
+one, the only thing sent is the small knock, to the address the PUT came from.
+
+### The service
+
+`ScreenService` keeps the only `ScreenDirector`. A change runs the director under
+`screen.state`, turns its effects into changes of the table and work for the worker,
+and moves the screen epoch. The notice to the clients goes out after the lock is
+released.
+
+It implements `IScreenSessionsPort`, through which `SessionService` tells it, outside
+its own locks, that sessions ended or a grant was lost. Every way a session ends
+arrives there: its own DELETE, a kick, an unpair from either side, a new pairing, a
+replacement without the screen, the reaper, a rebind of the UDP port and shutdown.
+
+| The worker's number | Value | Reason |
+|---|---|---|
+| A look at everything | every 250 ms while something plays | Finds a stop within the times below |
+| The send thread has not turned | 2 s: every stream ends with `encoderFailed` | It turns at least every 500 ms |
+| A keyframe or a first picture is owed | 1 s: `captureFailed` before the first frame, `encoderFailed` after | A pipeline answers from the picture it holds, also when the screen is still |
+| A call on a port has not returned | 8 s: the screen is reported unavailable | Starting a capture may ask the system something; the routes keep answering meanwhile |
+| The port could not be bound | again after 5 s | Another program may let it go |
+| Last words | 300 ms | At shutdown, for the three ENDs |
+
+When the send thread itself hangs nothing can send END; the viewer learns of it from
+SCREEN_STATE and `GET /api/screen`.
+
+### The apps
+
+The director knows apps by number, and an app's id is whatever its adapter calls it.
+`AppTable` maps ids to numbers, 16 at most with `desktop`; what does not fit is left
+out and counted in the log, without a name. A number is given to another app only
+when the app that had it is no longer listed and the director no longer names it as
+the current app, in a view or in an ending, so a late answer never points at another
+app.
+
+### What decides
+
+`core/screen` holds the rules, without a thread, a socket or a clock. Everything in it
+takes the time as an argument, allocates nothing on a stream's path and is called by
 one owner at a time.
 
 | Unit | What it decides |
@@ -2165,7 +2280,9 @@ one owner at a time.
 `stream_life` and `screen_director` return their effects as data, in order, in a
 list of fixed capacity. The director knows devices as numbers its owner hands out:
 no name or id string enters it, and a view says only `self`, `other`, `cast` or
-`none`, so it has nothing to leak about another client.
+`none`, so it has nothing to leak about another client. An ending is recorded only
+for a device that did not ask for it, and lapses after 10 minutes, which is the
+director's `tick`.
 
 The parity kernel has a portable form in the core and SSSE3, AVX2 and NEON forms in
 `adapters/screen/gf_kernel.cpp`. `fastestGfKernel()` picks one at start, after

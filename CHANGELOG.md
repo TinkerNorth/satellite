@@ -6,8 +6,8 @@ The protocol itself is specified in [`docs/contract.md`](docs/contract.md).
 ## [Unreleased]
 
 Protocol 6 begins here. This build settles sessions at it and answers for the
-PC's screen, but no platform can show its screen or play its sound yet, so every
-request for them is refused with `notSupported`. Sessions settled at protocol 1
+PC's screen. The media lane and its API are in, but no platform can capture its
+screen or its sound yet, so every request for them is refused with `notSupported`. Sessions settled at protocol 1
 to 5 are unchanged.
 
 ### Added
@@ -18,9 +18,24 @@ to 5 are unchanged.
 - **Allow screen viewing** (`allowScreen`), in the settings and every tray menu, off
   until you turn it on. Turning it either way reaches connected clients at once.
 - **The screen port** (`screenPort`, UDP 9880 by default), next to the UDP port in
-  the settings. Nothing listens on it yet. A port Satellite already uses is refused.
+  the settings. It is open only while the screen is allowed and this PC can show it.
+  A port Satellite already uses is refused. The Windows installer adds a firewall
+  rule for it, "Satellite Screen".
+- **The media lane:** the picture and the sound as sealed UDP, each stream under keys
+  of its own, with parity against loss and a bitrate that follows the path.
+- **The screen API:** `GET`, `PUT` and `DELETE /api/screen` and
+  `GET /api/screen/targets` for paired devices with the grant; `GET /api/screen`,
+  `POST /api/screen/stop`, `POST /api/screen/selftest`, a `screen` event and screen
+  counters in `/api/debug` for the operator.
+- A development build started with `SATELLITE_SCREEN_SOURCE=synthetic` shows a
+  synthetic picture and sound, for clients to be tested against.
 - The screen state notice: a heartbeat may carry the screen epoch the client last
   read, and `SCREEN_STATE` (`0x0018`) names the PC's. Both are counted in Debug.
+
+### Changed
+
+- A device that pairs again through the operator's approval loses the session it had
+  under its old key when it collects the new one, as it already did with the PIN.
 
 ### Clarified
 

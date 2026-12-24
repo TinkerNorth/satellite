@@ -59,6 +59,18 @@ In scope:
   (TOFU-pinned self-signed TLS, HMAC proof-of-key headers, declarative
   session PUT) and the UDP `:9876` data plane (ChaCha20-Poly1305-IETF under
   per-session HKDF keys, per-direction counters, replay guard).
+- The media lane on UDP `:9880`, bound only while the operator allows the
+  screen and this PC can show it. Each stream has its own two keys, one per
+  direction, from the device's pairing key and a random salt per stream; they
+  are never the session's keys. One thread numbers and seals everything a
+  stream sends, so a nonce is never used twice under a key. A datagram is read
+  only after its stream id, its replay window and its tag were checked, and
+  what fails is counted and dropped with no answer. A forged or replayed
+  datagram cannot move a stream to another address: only the newest
+  authenticated one does. Until such a datagram arrived, the only thing sent is
+  a knock of 32 bytes, for 5 seconds, to the address the authenticated request
+  came from, so the lane is no use for amplification. A stream needs a paired
+  device with a session that was granted the screen, and ends with it.
 - The pairing flow (PIN paths A/B on `:9443`) + the loopback-only admin
   HTTP/SSE web UI exposed by `satellite`.
 
