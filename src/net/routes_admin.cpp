@@ -105,6 +105,8 @@ static void readConfigStatus(StatusFields& f) {
     f.webPort = cfg->webPort;
     f.autoStart = cfg->autoStart;
     f.allowMouseControl = cfg->allowMouseControl;
+    f.allowScreen = cfg->allowScreen;
+    f.screenPort = cfg->screenPort;
     f.discoveryBroadcastEnabled = cfg->discoveryBroadcastEnabled;
     f.controllerAudio = cfg->controllerAudio;
     f.controllerAudioMic = cfg->controllerAudioMic;
@@ -247,6 +249,7 @@ static void statusRoute(SessionService& svc, const Request&, Response& res) {
     f.backend = backendJsonObj(probeBackend());
     f.backendAvailable = svc.isBackendAvailable();
     readConfigStatus(f);
+    f.screenSupported = svc.hostMediaSupport().screenSupported;
     f.crashReportingActive = crash::active();
     readReceiverStatus(f);
     f.mdnsResponderActive = g_mdnsResponderActive.load();
@@ -310,12 +313,15 @@ static void configRoute(SessionService& svc, ConfigEffects& effects, const Reque
     const std::shared_ptr<const Config> cfg =
         g_configStore->update([&](Config& next) { return patchConfig(next, body, patch); });
     svc.notifyMousePolicyChanged();
+    svc.notifyScreenPolicyChanged();
     effects.apply(*g_configStore);
-    logMsg(LogLevel::INFO, "web", configPatchLogLine(*cfg, patch.udpPortRejected));
+    logMsg(LogLevel::INFO, "web", configPatchLogLine(*cfg, patch));
     JsonOut resp;
     resp["ok"] = true;
     resp["udpPort"] = cfg->udpPort;
     resp["udpPortRejected"] = patch.udpPortRejected;
+    resp["screenPort"] = cfg->screenPort;
+    resp["screenPortRejected"] = patch.screenPortRejected;
     replyJson(res, jsonDump(resp));
 }
 
@@ -474,8 +480,8 @@ static void unpairDeviceRoute(SessionService& svc, const Request& req, Response&
     replyJson(res, jsonDump(ok));
 }
 
-static void capabilitiesRoute(const Request&, Response& res) {
-    replyJson(res, buildCapabilitiesJson());
+static void capabilitiesRoute(const SessionService& svc, const Request&, Response& res) {
+    replyJson(res, buildCapabilitiesJson(svc.hostMediaSupport()));
 }
 
 // The /api/debug fields. `maxUs` is the loop figure the caller read; the
@@ -786,7 +792,8 @@ void registerAdminRoutes(httplib::Server& server, const RouteServices& services,
                [&svc](const Request& req, Response& res) { devicesRoute(svc, req, res); });
     server.Delete(R"(/api/devices/([^/]+))",
                   [&svc](const Request& req, Response& res) { unpairDeviceRoute(svc, req, res); });
-    server.Get("/api/server/capabilities", capabilitiesRoute);
+    server.Get("/api/server/capabilities",
+               [&svc](const Request& req, Response& res) { capabilitiesRoute(svc, req, res); });
     server.Get("/api/debug", [&svc, clientApi](const Request& req, Response& res) {
         debugRoute(svc, clientApi, req, res);
     });

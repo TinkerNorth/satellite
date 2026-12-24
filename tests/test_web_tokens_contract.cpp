@@ -259,6 +259,15 @@ static void test_controls_meter_and_themes_wired() {
     EXPECT(settingsJs.find("settings-allowMouseControl") != std::string::npos);
     EXPECT(settingsJs.find("allowMouseControl") != std::string::npos);
 
+    for (const char* id :
+         {"id=\"settings-allowScreen\"", "id=\"settings-screenPort\"",
+          "id=\"settings-screenPort-error\"", "id=\"settings-screen-unsupported\""}) {
+        EXPECT(html.find(id) != std::string::npos);
+    }
+    EXPECT(html.find("id=\"settings-allowScreen\" checked") == std::string::npos);
+    EXPECT(settingsJs.find("SETTINGS_OPTIN_KEYS = ['crashReporting', 'allowScreen']") !=
+           std::string::npos);
+
     EXPECT(html.find("id=\"settings-theme\"") != std::string::npos);
     EXPECT(commonJs.find("data-theme") != std::string::npos);
     EXPECT(commonJs.find("setDishTheme") != std::string::npos);
@@ -269,6 +278,14 @@ static void test_controls_meter_and_themes_wired() {
         const Json dict = Json::parse(readFileAll(webPath(std::string("lang/") + loc + ".json")));
         for (const char* key : {
                  "settings.mouse.label",
+                 "settings.screen.label",
+                 "settings.screen.hint",
+                 "settings.screen.unsupported",
+                 "settings.screen-port.label",
+                 "settings.screen-port.error",
+                 "settings.screen-port.rejected",
+                 "debug.rx.screen-heartbeat",
+                 "debug.tx.screen-state",
                  "settings.theme.label",
                  "settings.theme.system",
                  "settings.theme.light",

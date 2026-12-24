@@ -280,6 +280,18 @@ class IClientPort {
     virtual void sendPointerRefused(const SessionEndpoint& to, uint8_t state) = 0;
 };
 
+// The screen state notice (0x0018, protocol 6), payload: screenEpoch u32 BE.
+// Its own port, so a client port without a screen lane stays as it is. Called on
+// the receive thread at a heartbeat and on whichever thread moved the epoch, so
+// an implementation never waits: a notice behind a send in progress goes out
+// right after it, and a newer epoch replaces one still waiting.
+class IScreenNoticePort {
+  public:
+    virtual ~IScreenNoticePort() = default;
+
+    virtual void sendScreenState(const SessionEndpoint& to, uint32_t screenEpoch) = 0;
+};
+
 class ILogPort {
   public:
     virtual ~ILogPort() = default;

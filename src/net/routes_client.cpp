@@ -136,7 +136,7 @@ static JsonOut controllerApplyObj(const ControllerApplyResult& r) {
     return j;
 }
 
-static JsonOut mouseControlObj(bool granted, const std::string& denyReason) {
+static JsonOut grantObj(bool granted, const std::string& denyReason) {
     JsonOut j;
     j["granted"] = granted;
     if (!granted && !denyReason.empty()) j["reason"] = denyReason;
@@ -155,7 +155,10 @@ static std::string buildUpsertResponseJson(const SessionUpsertResult& r) {
     for (const auto& c : r.controllers) controllers.push_back(controllerApplyObj(c));
     j["controllers"] = std::move(controllers);
     JsonOut hostFeatures;
-    hostFeatures["mouseControl"] = mouseControlObj(r.mouseControlGranted, r.mouseControlDenyReason);
+    hostFeatures["mouseControl"] = grantObj(r.mouseControlGranted, r.mouseControlDenyReason);
+    if (r.screenRequested) {
+        hostFeatures["screen"] = grantObj(r.screen.granted, r.screen.denyReason);
+    }
     j["hostFeatures"] = std::move(hostFeatures);
     return jsonDump(j);
 }
@@ -195,7 +198,10 @@ static std::string buildSessionViewJson(const SessionService::SessionView& v) {
     for (const auto& c : v.controllers) controllers.push_back(sessionViewControllerObj(c));
     j["controllers"] = std::move(controllers);
     JsonOut hostFeatures;
-    hostFeatures["mouseControl"] = mouseControlObj(v.mouseControlGranted, v.mouseControlDenyReason);
+    hostFeatures["mouseControl"] = grantObj(v.mouseControlGranted, v.mouseControlDenyReason);
+    if (v.screenRequested) {
+        hostFeatures["screen"] = grantObj(v.screen.granted, v.screen.denyReason);
+    }
     j["hostFeatures"] = std::move(hostFeatures);
     return jsonDump(j);
 }
@@ -238,11 +244,13 @@ static void upsertConnectionRoute(SessionService& svc, const Request& req, Respo
         return;
     }
 
-    const bool mouseRequested = jsonBool(jsonObject(body, "hostFeatures"), "mouseControl");
+    const Json wantedFeatures = jsonObject(body, "hostFeatures");
+    const bool mouseRequested = jsonBool(wantedFeatures, "mouseControl");
+    const bool screenRequested = jsonBool(wantedFeatures, "screen");
 
     const auto result =
         svc.upsertSession(auth.deviceId, deviceName, req.remote_addr, auth.pairingKey, descriptors,
-                          mouseRequested, static_cast<int>(pv));
+                          mouseRequested, static_cast<int>(pv), screenRequested);
     if (!result.ok) {
         const bool full = result.error == UPSERT_ERROR_TOO_MANY_SESSIONS;
         replyError(res, full ? 503 : 500, result.error);
@@ -508,8 +516,8 @@ static void deleteControllerRoute(SessionService& svc, const Request& req, Respo
     replyJson(res, jsonDump(ok));
 }
 
-static void capabilitiesRoute(const Request&, Response& res) {
-    replyJson(res, buildCapabilitiesJson());
+static void capabilitiesRoute(const SessionService& svc, const Request&, Response& res) {
+    replyJson(res, buildCapabilitiesJson(svc.hostMediaSupport()));
 }
 
 static const char* platformSlug() {
@@ -586,9 +594,9 @@ static Json connectionCounters(SessionService& svc) {
     return out;
 }
 
-static Json controllerAudioGrants() {
+static Json controllerAudioGrants(const SessionService& svc) {
     Json caps;
-    satellite::jsonParse(buildCapabilitiesJson(), caps);
+    satellite::jsonParse(buildCapabilitiesJson(svc.hostMediaSupport()), caps);
     return jsonObject(caps, "controllerAudio");
 }
 
@@ -642,7 +650,7 @@ static bool readConnectionDiagnostics(SessionService& svc,
     in.protocolMax = PROTOCOL_VERSION;
     in.uptimeS = svc.uptimeSeconds();
     in.backends = connectionBackends();
-    in.grants = controllerAudioGrants();
+    in.grants = controllerAudioGrants(svc);
     in.counters = connectionCounters(svc);
     if (controllerDb != nullptr) in.controllerDb = controllerDb->status();
     in.machineNames = machineNames();
@@ -667,7 +675,8 @@ static void connectionDiagnosticsRoute(SessionService& svc,
 }
 
 // Catalog routes are unauthenticated: the UI renders BEFORE pairing.
-static void catalogRoute(const satellite::ControllerDbService* controllerDb, const Request& req,
+static void catalogRoute(const SessionService& svc,
+                         const satellite::ControllerDbService* controllerDb, const Request& req,
                          Response& res) {
     const std::string locale =
         satellite::resolveCatalogLocale(req.get_header_value("Accept-Language"));
@@ -683,7 +692,8 @@ static void catalogRoute(const satellite::ControllerDbService* controllerDb, con
     const std::string langJson = readFile(g_webDir + "/lang/" + locale + ".json");
     const std::string enJson = (locale == "en") ? langJson : readFile(g_webDir + "/lang/en.json");
     replyJson(res, satellite::buildCatalogJson(locale, langJson, enJson, SATELLITE_VERSION,
-                                               catalogBackendTraits(), controllers->db));
+                                               catalogBackendTraits(), controllers->db,
+                                               svc.hostMediaSupport()));
 }
 
 // The active controller database, byte for byte, for a client whose network
@@ -775,9 +785,10 @@ void registerClientRoutes(httplib::Server& server, const RouteServices& services
         [&svc](const Request& req, Response& res) { deleteControllerRoute(svc, req, res); });
 
     // No auth on the read-only info surface: the client UI renders BEFORE pairing.
-    server.Get("/api/server/capabilities", capabilitiesRoute);
-    server.Get("/api/catalog", [controllerDb](const Request& req, Response& res) {
-        catalogRoute(controllerDb, req, res);
+    server.Get("/api/server/capabilities",
+               [&svc](const Request& req, Response& res) { capabilitiesRoute(svc, req, res); });
+    server.Get("/api/catalog", [&svc, controllerDb](const Request& req, Response& res) {
+        catalogRoute(svc, controllerDb, req, res);
     });
     server.Get(R"(/api/catalog/images/([\w-]+))", catalogImageRoute);
     server.Get("/api/controllers/v1/manifest.json",

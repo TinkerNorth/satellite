@@ -301,13 +301,13 @@ int main() {
             if (res) EXPECT_EQ(jsonInt(parseJson(res->body), "protocolVersion"), 5L);
         }
         {
-            TEST("a protocol-6 offer gets 409 naming [1, 5]");
+            TEST("a protocol-7 offer gets 409 naming [1, 6]");
             auto res =
-                cli.Put("/api/connections", auth, R"({"protocolVersion":6})", "application/json");
+                cli.Put("/api/connections", auth, R"({"protocolVersion":7})", "application/json");
             EXPECT(res && res->status == 409);
             if (res) {
                 Json j = parseJson(res->body);
-                EXPECT_EQ(jsonInt(j, "supported"), 5L);
+                EXPECT_EQ(jsonInt(j, "supported"), 6L);
                 EXPECT_EQ(jsonInt(j, "supportedMin"), 1L);
             }
         }
@@ -1115,6 +1115,75 @@ int main() {
                     EXPECT_EQ(jsonStr(mc, "reason"),
                               std::string(HOST_FEATURE_DENY_DISABLED_BY_HOST));
                 }
+            }
+
+            // ---- the screen grant ------------------------------------------------
+            {
+                struct ScreenSwitch {
+                    static HostMediaSupport support() { return {true, true, true, true}; }
+                    static bool allowed() { return g_configStore->allowScreen(); }
+                };
+                const auto setAllowScreen = [](bool on) {
+                    g_configStore->update([on](Config& cfg) {
+                        cfg.allowScreen = on;
+                        return true;
+                    });
+                };
+                SessionService screenSvc(gamepad, clientPort, log, deriveSessionKey);
+                screenSvc.setScreenHost(
+                    {ScreenSwitch::support, ScreenSwitch::allowed, nullptr, nullptr});
+                satellite::test::LoopbackServer screenServer;
+                registerClientRoutes(screenServer.server,
+                                     RouteServices{screenSvc, pins, nullptr, &controllerDb});
+                EXPECT(screenServer.start());
+                httplib::Client screenCli = screenServer.client();
+                const auto put = [&](const char* body) {
+                    auto r = screenCli.Put("/api/connections", auth, body, "application/json");
+                    EXPECT(r && r->status == 200);
+                    return r ? r->body : std::string();
+                };
+                const auto view = [&](const std::string& id) {
+                    auto r = screenCli.Get("/api/connections/" + id, auth);
+                    EXPECT(r && r->status == 200);
+                    return r ? r->body : std::string();
+                };
+                const auto has = [](const std::string& text, const char* part) {
+                    return text.find(part) != std::string::npos;
+                };
+                constexpr const char* ONLY_MOUSE =
+                    R"("hostFeatures":{"mouseControl":{"granted":false}}})";
+
+                TEST("PUT /api/connections: screen is off by default and says disabledByHost");
+                std::string body = put(R"({"protocolVersion":6,"hostFeatures":{"screen":true}})");
+                const std::string id = jsonStr(parseJson(body), "connectionId");
+                EXPECT(has(body, R"("screen":{"granted":false,"reason":"disabledByHost"})"));
+
+                TEST("GET /api/connections/{id}: the grant as it stands after the switch moves");
+                const long epoch = jsonInt(parseJson(body), "epoch");
+                setAllowScreen(true);
+                screenSvc.notifyScreenPolicyChanged();
+                std::string now = view(id);
+                EXPECT(has(now, R"("screen":{"granted":true})"));
+                EXPECT_EQ(jsonInt(parseJson(now), "epoch"), epoch + 1);
+                auto caps = screenCli.Get("/api/server/capabilities");
+                EXPECT(caps && has(caps->body, R"("screen":{"supported":true,"available":true})"));
+                auto catalog = screenCli.Get("/api/catalog");
+                EXPECT(catalog && has(catalog->body, R"("screen":{"supported":true})"));
+
+                TEST("PUT /api/connections: no screen key, or false, is not answered");
+                EXPECT(has(put(R"({"protocolVersion":6})"), ONLY_MOUSE));
+                EXPECT(has(put(R"({"protocolVersion":6,"hostFeatures":{"screen":false}})"),
+                           ONLY_MOUSE));
+                EXPECT(has(view(id), ONLY_MOUSE));
+
+                TEST("PUT /api/connections: below protocol 6 the request changes no byte");
+                for (int version = 1; version < 6; version++) {
+                    const std::string head = R"({"protocolVersion":)" + std::to_string(version);
+                    EXPECT(has(put((head + R"(,"hostFeatures":{"screen":true}})").c_str()),
+                               ONLY_MOUSE));
+                    EXPECT(has(view(id), ONLY_MOUSE));
+                }
+                setAllowScreen(false);
             }
 
             // ---- full 15-route Port 9443 privacy canary sweep -------------------

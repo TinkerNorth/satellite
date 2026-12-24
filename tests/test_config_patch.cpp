@@ -30,6 +30,7 @@ struct BoolKey {
 const BoolKey BOOL_KEYS[] = {
     {"autoStart", &Config::autoStart},
     {"allowMouseControl", &Config::allowMouseControl},
+    {"allowScreen", &Config::allowScreen},
     {"discoveryBroadcastEnabled", &Config::discoveryBroadcastEnabled},
     {"controllerAudio", &Config::controllerAudio},
     {"controllerAudioMic", &Config::controllerAudioMic},
@@ -97,6 +98,43 @@ int main() {
             EXPECT_EQ(cfg.udpPort, 9876);
         }
         {
+            TEST("screenPort: in range and free it is applied; out of range it is refused");
+            Config cfg;
+            EXPECT(!applyConfigPatch(body(R"({"screenPort":1024})"), cfg).screenPortRejected);
+            EXPECT_EQ(cfg.screenPort, 1024);
+            for (const char* text : {R"({"screenPort":1023})", R"({"screenPort":65536})",
+                                     R"({"screenPort":0})", R"({"screenPort":-5})"}) {
+                EXPECT(applyConfigPatch(body(text), cfg).screenPortRejected);
+                EXPECT_EQ(cfg.screenPort, 1024);
+            }
+            EXPECT(!applyConfigPatch(body(R"({"screenPort":"1234"})"), cfg).screenPortRejected);
+            EXPECT_EQ(cfg.screenPort, 1024);
+        }
+        {
+            TEST("screenPort: every port another listener here uses is refused");
+            for (const char* port : {"9876", "9877", "9878", "9879", "9443", "5353"}) {
+                Config cfg;
+                EXPECT(applyConfigPatch(body(oneKey("screenPort", port)), cfg).screenPortRejected);
+                EXPECT_EQ(cfg.screenPort, DEFAULT_SCREEN_PORT);
+            }
+        }
+        {
+            TEST("udpPort: the screen port is refused, and both may change or swap in one POST");
+            Config cfg;
+            EXPECT(applyConfigPatch(body(R"({"udpPort":9880})"), cfg).udpPortRejected);
+            EXPECT_EQ(cfg.udpPort, 9876);
+            const ConfigPatchOutcome swap =
+                applyConfigPatch(body(R"({"udpPort":9880,"screenPort":9876})"), cfg);
+            EXPECT(!swap.udpPortRejected && !swap.screenPortRejected);
+            EXPECT_EQ(cfg.udpPort, 9880);
+            EXPECT_EQ(cfg.screenPort, 9876);
+            const ConfigPatchOutcome same =
+                applyConfigPatch(body(R"({"udpPort":7000,"screenPort":7000})"), cfg);
+            EXPECT(!same.udpPortRejected && same.screenPortRejected);
+            EXPECT_EQ(cfg.udpPort, 7000);
+            EXPECT_EQ(cfg.screenPort, 9876);
+        }
+        {
             TEST("each boolean key flips only its own field, and only when present");
             for (const auto& k : BOOL_KEYS) {
                 Config cfg = withEveryBool(true);
@@ -142,18 +180,24 @@ int main() {
             cfg.udpPort = 9876;
             cfg.autoStart = true;
             cfg.allowMouseControl = false;
+            cfg.allowScreen = true;
+            cfg.screenPort = 9990;
             cfg.discoveryBroadcastEnabled = false;
             cfg.controllerAudio = true;
             cfg.controllerAudioMic = false;
             cfg.controllerAudioSpeaker = true;
             cfg.controllerAudioHaptics = false;
             cfg.controllerDbUpdates = false;
-            const std::string line = configPatchLogLine(cfg, false);
+            const std::string line = configPatchLogLine(cfg, {});
             EXPECT_EQ(line, std::string("Config updated: udpPort=9876 autoStart=true "
-                                        "allowMouseControl=false broadcast=false "
+                                        "allowMouseControl=false allowScreen=true "
+                                        "screenPort=9990 broadcast=false "
                                         "controllerAudio=true mic=false speaker=true haptics=false "
                                         "controllerDbUpdates=false"));
-            EXPECT_EQ(configPatchLogLine(cfg, true), line + " (udpPort out of range, ignored)");
+            EXPECT_EQ(configPatchLogLine(cfg, {.udpPortRejected = true}),
+                      line + " (udpPort refused, ignored)");
+            EXPECT_EQ(configPatchLogLine(cfg, {.screenPortRejected = true}),
+                      line + " (screenPort refused, ignored)");
         }
     });
 }

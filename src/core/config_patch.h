@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include "core/config_ports.h"
 #include "core/json.h"
 #include "core/types.h"
 
@@ -10,11 +11,34 @@ namespace satellite {
 
 struct ConfigPatchOutcome {
     bool udpPortRejected = false;
+    bool screenPortRejected = false;
 };
 
-// The unprivileged port range; anything else is refused, never clamped.
-inline constexpr long UDP_PORT_MIN = 1024;
-inline constexpr long UDP_PORT_MAX = 65535;
+// The two ports together, so one POST can swap them. A pair that ends up on one
+// number keeps the stored screen port first, then the stored UDP port.
+inline void applyPortPatch(const Json& body, Config& cfg, ConfigPatchOutcome& out) {
+    long udp = cfg.udpPort;
+    long screen = cfg.screenPort;
+    long port = 0;
+    if (jsonTryInt(body, "udpPort", port)) {
+        out.udpPortRejected = !isUnprivilegedPort(port);
+        if (!out.udpPortRejected) udp = port;
+    }
+    if (jsonTryInt(body, "screenPort", port)) {
+        out.screenPortRejected = !isUnprivilegedPort(port) || isPortReservedFromScreen(cfg, port);
+        if (!out.screenPortRejected) screen = port;
+    }
+    if (udp == screen && screen != cfg.screenPort) {
+        out.screenPortRejected = true;
+        screen = cfg.screenPort;
+    }
+    if (udp == screen && udp != cfg.udpPort) {
+        out.udpPortRejected = true;
+        udp = cfg.udpPort;
+    }
+    cfg.udpPort = static_cast<int>(udp);
+    cfg.screenPort = static_cast<int>(screen);
+}
 
 // The admin form's POST body applied to `cfg`. Every key is present-only, so
 // a partial POST leaves what it does not name untouched; the caller echoes the
@@ -22,19 +46,12 @@ inline constexpr long UDP_PORT_MAX = 65535;
 inline ConfigPatchOutcome applyConfigPatch(const Json& body, Config& cfg) {
     ConfigPatchOutcome out;
 
-    long port = 0;
-    if (jsonTryInt(body, "udpPort", port)) {
-        const bool inRange = port >= UDP_PORT_MIN && port <= UDP_PORT_MAX;
-        if (inRange) {
-            cfg.udpPort = static_cast<int>(port);
-        } else {
-            out.udpPortRejected = true;
-        }
-    }
+    applyPortPatch(body, cfg, out);
 
     bool flag = false;
     if (jsonTryBool(body, "autoStart", flag)) cfg.autoStart = flag;
     if (jsonTryBool(body, "allowMouseControl", flag)) cfg.allowMouseControl = flag;
+    if (jsonTryBool(body, "allowScreen", flag)) cfg.allowScreen = flag;
     // Present-only so a partial POST cannot silently flip discovery off.
     if (jsonTryBool(body, "discoveryBroadcastEnabled", flag)) cfg.discoveryBroadcastEnabled = flag;
     // Takes effect on the next controller plug: an audio persona already
@@ -63,17 +80,20 @@ inline const char* boolWord(bool value) { return value ? "true" : "false"; }
 
 // The one line the log keeps of an accepted patch: the settings in force after
 // it, and whether a port was refused on the way.
-inline std::string configPatchLogLine(const Config& cfg, bool udpPortRejected) {
+inline std::string configPatchLogLine(const Config& cfg, const ConfigPatchOutcome& outcome) {
     std::string line = "Config updated: udpPort=" + std::to_string(cfg.udpPort);
     line += std::string(" autoStart=") + boolWord(cfg.autoStart);
     line += std::string(" allowMouseControl=") + boolWord(cfg.allowMouseControl);
+    line += std::string(" allowScreen=") + boolWord(cfg.allowScreen);
+    line += " screenPort=" + std::to_string(cfg.screenPort);
     line += std::string(" broadcast=") + boolWord(cfg.discoveryBroadcastEnabled);
     line += std::string(" controllerAudio=") + boolWord(cfg.controllerAudio);
     line += std::string(" mic=") + boolWord(cfg.controllerAudioMic);
     line += std::string(" speaker=") + boolWord(cfg.controllerAudioSpeaker);
     line += std::string(" haptics=") + boolWord(cfg.controllerAudioHaptics);
     line += std::string(" controllerDbUpdates=") + boolWord(cfg.controllerDbUpdates);
-    if (udpPortRejected) line += " (udpPort out of range, ignored)";
+    if (outcome.udpPortRejected) line += " (udpPort refused, ignored)";
+    if (outcome.screenPortRejected) line += " (screenPort refused, ignored)";
     return line;
 }
 

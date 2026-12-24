@@ -174,6 +174,7 @@ set(SATELLITE_NET_SOURCES
 
 set(SATELLITE_APP_SOURCES
     src/app/audio_settings.cpp
+    src/app/screen_settings.cpp
 )
 
 # Portable adapters (thin shims over platform-specific free functions).
@@ -1438,6 +1439,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         src/adapters/client_adapter.cpp
         src/adapters/log_adapter.cpp
         src/app/audio_settings.cpp
+        src/app/screen_settings.cpp
         src/core/config_io.cpp
         src/net/admin_json.cpp
         src/net/inner_dispatch.cpp
@@ -1520,6 +1522,7 @@ if(WIN32)
             tools/bench/fake_vigem_driver.cpp
             src/adapters/audio/opus_codec.cpp
             src/app/audio_settings.cpp
+            src/app/screen_settings.cpp
             src/core/config_io.cpp
             src/core/config_store.cpp
             src/core/log_writer.cpp

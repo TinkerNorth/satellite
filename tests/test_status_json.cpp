@@ -24,6 +24,8 @@ static StatusFields makeFields() {
     f.udpPort = 9876;
     f.webPort = 9871;
     f.autoStart = true;
+    f.allowScreen = true;
+    f.screenPort = 9880;
     f.discoveryBroadcastEnabled = false;
     f.controllerAudio = false;
     f.mdnsResponderActive = true;
@@ -41,8 +43,8 @@ static StatusFields makeFields() {
     f.connections = 2;
     f.controllers = 3;
     f.maxControllers = 16;
-    f.rx = {1007, 60, 900, 4, 120, 500, 2, 1, 8, 9};
-    f.tx = {600, 48000, 60, 12, 4, 2, 1, 520, 3, 3, 2, 1, 6, 0, 0, 11};
+    f.rx = {1007, 60, 25, 900, 4, 120, 500, 2, 1, 8, 9};
+    f.tx = {600, 48000, 60, 12, 4, 2, 1, 520, 3, 3, 2, 14, 1, 6, 0, 0, 11};
     f.audio = {500, 2, 1, 498, 1, 1, 520, 40, 0, 3};
     f.pointer = {77, 3};
     f.authNotPaired = 4;
@@ -136,6 +138,7 @@ static void test_status_exact_shape() {
         s, std::string(
                R"({"listening":true,"packets":12345,"senderIP":"192.168.1.42","udpPort":9876,)"
                R"("webPort":9871,"autoStart":true,"allowMouseControl":true,)"
+               R"("allowScreen":true,"screenPort":9880,"screenSupported":false,)"
                R"("discoveryBroadcastEnabled":false,)"
                R"("controllerAudio":false,"controllerAudioMic":true,"controllerAudioSpeaker":true,)"
                R"("controllerAudioHaptics":true,"controllerAudioKeepDefaultDevice":true,)"
@@ -229,11 +232,11 @@ static void test_debug_exact_shape() {
             R"("backendAvailable":true,"backend":{"kind":"vigem","available":true},)"
             R"("mdnsResponderActive":true,"clientApiListening":true,"uiAccess":true,)"
             R"("connections":2,"controllers":3,"maxControllers":16,"rx":{"input":1007,)"
-            R"("heartbeat":60,"motion":900,"battery":4,"pointer":120,"micAudio":500,)"
+            R"("heartbeat":60,"screenHeartbeat":25,"motion":900,"battery":4,"pointer":120,"micAudio":500,)"
             R"("malformed":2,"unknownType":1,"runt":8,"unknownToken":9},)"
             R"("tx":{"packets":600,"bytes":48000,"heartbeatAck":60,"rumble":12,)"
             R"("lightbar":4,"triggerEffects":2,"playerLeds":1,"speakerAudio":520,"hapticAudio":3,)"
-            R"("micLed":3,"pointerRefused":2,"sessionClose":1,"unroutable":6,"encryptFailed":0,)"
+            R"("micLed":3,"pointerRefused":2,"screenState":14,"sessionClose":1,"unroutable":6,"encryptFailed":0,)"
             R"("oversize":0,"sendFailed":11},"audio":{"micAccepted":500,)"
             R"("micDropped":2,"micLate":1,"micDecoded":498,"micFecRecovered":1,)"
             R"("micConcealed":1,"speakerSent":520,"speakerSilenceSuppressed":40,)"

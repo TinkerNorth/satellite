@@ -33,6 +33,7 @@ static NSString* const kPairDeclineActionId = @"com.tinkernorth.satellite.pair.d
 - (instancetype)initWithUpdates:(UpdateService*)updates sessions:(SessionService*)sessions;
 - (void)openUI:(id)sender;
 - (void)toggleMouseControl:(id)sender;
+- (void)toggleScreenViewing:(id)sender;
 - (void)toggleAutoStart:(id)sender;
 - (void)openDiagnostics:(id)sender;
 - (void)supportDish:(id)sender;
@@ -293,6 +294,17 @@ static void promptForPairing(const std::string& deviceId) {
            std::string("Allow mouse control set to ") + (next->allowMouseControl ? "on" : "off"));
 }
 
+- (void)toggleScreenViewing:(id)sender {
+    (void)sender;
+    const std::shared_ptr<const Config> next = g_configStore->update([](Config& cfg) {
+        cfg.allowScreen = !cfg.allowScreen;
+        return true;
+    });
+    if (sessions_ != nullptr) sessions_->notifyScreenPolicyChanged();
+    logMsg(LogLevel::INFO, "tray",
+           std::string("Allow screen viewing set to ") + (next->allowScreen ? "on" : "off"));
+}
+
 - (void)toggleAutoStart:(id)sender {
     (void)sender;
     const std::shared_ptr<const Config> next = g_configStore->update([](Config& cfg) {
@@ -389,6 +401,13 @@ static void promptForPairing(const std::string& deviceId) {
     [mouseItem setTarget:self];
     [mouseItem setState:cfg->allowMouseControl ? NSControlStateValueOn : NSControlStateValueOff];
     [menu addItem:mouseItem];
+
+    NSMenuItem* screenItem = [[NSMenuItem alloc] initWithTitle:@"Allow Screen Viewing"
+                                                        action:@selector(toggleScreenViewing:)
+                                                 keyEquivalent:@""];
+    [screenItem setTarget:self];
+    [screenItem setState:cfg->allowScreen ? NSControlStateValueOn : NSControlStateValueOff];
+    [menu addItem:screenItem];
 
     NSMenuItem* loginItem = [[NSMenuItem alloc] initWithTitle:@"Launch at Login"
                                                        action:@selector(toggleAutoStart:)

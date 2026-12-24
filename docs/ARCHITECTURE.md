@@ -30,9 +30,14 @@ pairing port, and the admin UI on 9877 is loopback-only and never advertised.
 |-------|-------------------------------------------|-----------------|
 | 9876  | UDP data streams                          | `udpPort`       |
 | 9877  | Admin web UI + admin API (loopback only)  | `webPort`       |
+| 9880  | Media lane: the PC's screen and sound (UDP; nothing listens on it yet) | `screenPort` |
 | 9443  | HTTPS client API (pairing, sessions, catalog) | (fixed `DEFAULT_CLIENT_PORT`) |
 | 9879  | UDP discovery (legacy beacon)             | `discPort`      |
 | 5353  | mDNS (`_satellite._udp.local.`)           | (RFC 6762 fixed)|
+
+`screenPort` is refused when it equals any other port in this table, or 9878,
+the retired pairing port. A config that already used 9880 for something else
+keeps that port and gets the next free one as its screen port.
 
 ## mDNS / Bonjour Service Discovery
 
@@ -177,7 +182,8 @@ derive from.
 
 A port exists for what the domain core needs, not for every piece of
 infrastructure. `SessionService` needs gamepad, client, and log I/O, so those
-are ports (`IGamepadPort` / `IClientPort` / `ILogPort`); `UpdateService` adds
+are ports (`IGamepadPort` / `IClientPort` / `ILogPort`, and `IScreenNoticePort`
+for the one message the screen lane sends down the control lane); `UpdateService` adds
 `IUpdaterPort`, and `ControllerDbService` adds `IControllerDbPort`. Configuration is not a port: the core never reads it. The
 webserver and `UpdateService` are themselves adapters/infrastructure and touch
 `g_configStore` (plus `loadConfig`/`saveConfig`) directly. Inverting that behind a
@@ -292,6 +298,8 @@ struct Connection {
     std::chrono::steady_clock::time_point graceUntil; // REST-open liveness grace
     std::array<Controller, 16> controllers;
     bool mouseControlGranted = false;
+    bool screenRequested = false; // only ever at protocol 6 or later
+    ScreenGrant screen;           // granted, or the reason it is not
 };
 ```
 
@@ -602,7 +610,7 @@ exactly one thread that writes it.
 
 | Thread | Owns | Takes |
 | --- | --- | --- |
-| Receive (`receiver.cpp`, or a test) | The receive-owned slot fields (see "The hot table"), and the receive pad state: per serial, the stream caches the dashboard shows and the mic rate window; per slot, the mic drop-log flags (see "Receive-owned pad state"). It is the only producer of the pointer and mic rings, and it sends the heartbeat ack. | No lock |
+| Receive (`receiver.cpp`, or a test) | The receive-owned slot fields (see "The hot table"), and the receive pad state: per serial, the stream caches the dashboard shows and the mic rate window; per slot, the mic drop-log flags (see "Receive-owned pad state"). It is the only producer of the pointer and mic rings, and it sends the heartbeat ack and, for a heartbeat that names another screen epoch, the screen state notice. | No lock |
 | Pointer (`core/pointer_worker.cpp`) | All pointer state: per serial, the held buttons, the last touchpad sample and the sub-pixel remainder; per session, the refusal run and its log lines; and the retry a refused injection leaves. It is the only caller of `submitRelativeMouse`. | No lock |
 | Mic (`core/mic_worker.cpp`) | Per serial, the reorder window and the Opus decoder, with its FEC and concealment; per session, the missing-endpoint log line. It is the only caller of `submitMicAudioPcm`. | No lock |
 | Backend audio workers (HIDMaestro's speaker and haptic drains, one per pad and lane) | Per serial and lane, the outbound lane: its encoder, its partial window and its `seq` (`speakerLanes_`, `hapticLanes_`). | `mtx_`, only to mix a haptic window into rumble |
@@ -646,7 +654,7 @@ write; read by the receive thread and the workers.
 | `padInfo[16]` | Per controller index: the caps word (bits 0-15), the controller type (16-23) and the touchpad mode (24-31). |
 | `padGen[16]` | Per controller index: the pad's plug generation (see "Receive-owned pad state"). |
 | `padStamp[16]` | Per controller index: the pointer stamp, renewed whenever the pad's held buttons must be let go (see "The rest of the cold path"). |
-| `session` | The session's topology epoch (bits 0-15) and its mouse grant (bit 16). |
+| `session` | The session's topology epoch (bits 0-15), its mouse grant (bit 16), whether it settled at protocol 5 or later (bit 17) and its screen grant (bit 18). |
 | `row` | The number the session's row took when it was created, kept across re-PUTs, so a worker's per-session state can tell the next session in the slot from this one. |
 | `name[16]`, `nameLength` | The device name, cut at 128 bytes on a UTF-8 boundary, for the lines the workers log. |
 
@@ -677,6 +685,7 @@ Send gate: taken by every sender to the session (see "Sending").
 | --- | --- |
 | `txGate` | Held by one sender at a time, from claiming a counter to its `sendto`, so the session's datagrams leave in counter order. |
 | `txDeferredAck` | A heartbeat ack the receive thread left because the gate was taken: the ack's six bytes and a present bit (bit 63). Whoever holds the gate sends it before letting go. |
+| `txDeferredScreen` | The same for a screen state notice: the epoch and a present bit (bit 63). It goes out after the ack, and a newer epoch replaces one still waiting. |
 
 ### Seqlock
 
@@ -806,7 +815,8 @@ workers), so a sender holds the slot's send gate from claiming its
 counter to its `sendto`, and the session's datagrams leave in counter
 order. A sender that finds the gate taken yields until it is free, except
 the receive thread: it stores the ack in `txDeferredAck` and moves on, and
-the holder sends that ack before it releases the gate.
+the holder sends that ack before it releases the gate. A screen state
+notice always takes that way (`txDeferredScreen`), whoever sends it.
 
 The cold path sends from the `Connection` under `mtx_`. The receive thread
 and the audio workers send from a `SessionEndpoint`: the token, the key
@@ -939,6 +949,14 @@ serials are unreachable but stay allocated until phase 5, so none is
 reused while its unplug is still in flight. Between phases 5 and 6 an
 idle bus is still open.
 
+One thing moves a session's epoch without being a topology change:
+`notifyScreenPolicyChanged`, when the `allowScreen` switch or the encoder
+behind it changes. It holds `mtx_` alone, decides the grant of every
+session that asked for the screen again, bumps those epochs and publishes
+each slot in one seqlock write. It plugs, unplugs and retires nothing, so
+it needs no `topoMtx_`, and a topology change running beside it bumps the
+same counter under the same lock.
+
 ### A session during its own change
 
 A session's existing pads keep receiving frames through its own plug: the
@@ -1037,8 +1055,9 @@ it is held across the registry write and the crash toggle by design, because
 both can wait on the OS. A mutation that changes nothing, such as
 `refreshPairedDeviceIdentity` on an ordinary reconnect, returns false and
 publishes and saves nothing. The receive thread takes no config lock at all:
-the three audio-policy flags and the UDP port are also published as atomics
-(`audioPolicy()`, `udpPort()`) on every publish.
+the three audio-policy flags, the mouse and screen switches and the UDP port are
+also published as atomics (`audioPolicy()`, `allowMouseControl()`, `allowScreen()`,
+`udpPort()`) on every publish.
 
 Saving belongs to the saver thread (`ConfigSaver`). It wakes on a newer
 generation, gives a burst of updates 200 ms to settle, then calls the persist

@@ -33,6 +33,7 @@ class ConfigStore {
 
     ControllerAudioPolicy audioPolicy() const noexcept;
     bool allowMouseControl() const noexcept;
+    bool allowScreen() const noexcept;
     int udpPort() const noexcept;
 
     bool flush(std::chrono::milliseconds deadline);
@@ -61,6 +62,7 @@ class ConfigStore {
     std::atomic<bool> audioSpeaker_{true};
     std::atomic<bool> audioHaptics_{true};
     std::atomic<bool> allowMouseControl_{true};
+    std::atomic<bool> allowScreen_{false};
     std::atomic<int> udpPort_{DEFAULT_UDP_PORT};
     ChangeCallback onChanged_;
 };

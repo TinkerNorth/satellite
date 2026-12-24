@@ -23,6 +23,7 @@ inline constexpr size_t HOT_NAME_WORDS = 16;
 inline constexpr size_t HOT_NAME_BYTES = HOT_NAME_WORDS * sizeof(uint64_t);
 inline constexpr uint32_t HOT_SESSION_MOUSE = 0x00010000u;
 inline constexpr uint32_t HOT_SESSION_V5_POINTER = 0x00020000u;
+inline constexpr uint32_t HOT_SESSION_SCREEN = 0x00040000u;
 
 inline constexpr uint32_t hotCtrlWord(bool active, uint32_t serial) {
     return active ? HOT_CTRL_ACTIVE | (serial & HOT_CTRL_SERIAL_MASK) : 0u;
@@ -39,10 +40,10 @@ inline constexpr uint8_t hotPadType(uint32_t info) { return static_cast<uint8_t>
 
 inline constexpr uint8_t hotPadMode(uint32_t info) { return static_cast<uint8_t>(info >> 24U); }
 
-inline constexpr uint32_t hotSessionWord(uint16_t epoch, bool mouseGranted,
-                                         bool v5Pointer = false) {
+inline constexpr uint32_t hotSessionWord(uint16_t epoch, bool mouseGranted, bool v5Pointer = false,
+                                         bool screenGranted = false) {
     return static_cast<uint32_t>(epoch) | (mouseGranted ? HOT_SESSION_MOUSE : 0u) |
-           (v5Pointer ? HOT_SESSION_V5_POINTER : 0u);
+           (v5Pointer ? HOT_SESSION_V5_POINTER : 0u) | (screenGranted ? HOT_SESSION_SCREEN : 0u);
 }
 
 inline constexpr uint16_t hotSessionEpoch(uint32_t word) { return static_cast<uint16_t>(word); }
@@ -52,6 +53,8 @@ inline constexpr bool hotSessionMouse(uint32_t word) { return (word & HOT_SESSIO
 inline constexpr bool hotSessionV5Pointer(uint32_t word) {
     return (word & HOT_SESSION_V5_POINTER) != 0;
 }
+
+inline constexpr bool hotSessionScreen(uint32_t word) { return (word & HOT_SESSION_SCREEN) != 0; }
 
 inline constexpr uint32_t hotPadOwner(int slot, uint8_t ctrlIdx) {
     return (static_cast<uint32_t>(slot + 1) << 8U) | ctrlIdx;
@@ -135,7 +138,8 @@ struct alignas(HOT_CACHE_LINE) HotSlot {
 
     std::atomic<uint32_t> txGate{0};
     std::atomic<uint64_t> txDeferredAck{0};
-    std::byte txLinePad_[48]{};
+    std::atomic<uint64_t> txDeferredScreen{0};
+    std::byte txLinePad_[40]{};
 
     void beginWrite() {
         gen.fetch_add(1, std::memory_order_acq_rel);

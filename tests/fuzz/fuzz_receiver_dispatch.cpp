@@ -81,6 +81,10 @@ struct FuzzClient : IClientPort {
     void sendPointerRefused(const SessionEndpoint&, uint8_t) override {}
 };
 
+struct FuzzNotices : IScreenNoticePort {
+    void sendScreenState(const SessionEndpoint&, uint32_t) override {}
+};
+
 struct FuzzLog : ILogPort {
     void logMsg(LogLevel, const std::string&, const std::string&) override {}
 };
@@ -88,6 +92,8 @@ struct FuzzLog : ILogPort {
 FuzzGamepad g_gamepad;
 FuzzClient g_client;
 FuzzLog g_log;
+FuzzNotices g_notices;
+const satellite::screen::ScreenEpoch g_screenEpoch;
 // The real codec, so attacker-chosen MSG_MIC_AUDIO bytes reach opus_decode
 // instead of stopping at the reorder window. Malformed Opus is exactly the kind
 // of input this harness exists to survive.
@@ -142,7 +148,8 @@ void openSession() {
     descriptors[1].caps = CAP_RUMBLE | CAP_MOTION | CAP_LIGHTBAR | CAP_MIC | CAP_SPEAKER;
     descriptors[1].touchpadMode = TOUCHPAD_MODE_DS4;
     auto r = g_svc->upsertSession("fuzz-dev", "Fuzzer", "192.0.2.1", pairingKey, descriptors,
-                                  /*requestMouseControl=*/true);
+                                  /*requestMouseControl=*/true, PROTOCOL_VERSION,
+                                  /*requestScreen=*/true);
     g_token = r.token;
 }
 
@@ -152,6 +159,8 @@ void initOnce() {
     // startup; the harness must too).
     if (sodium_init() < 0) abort();
     static SessionService svc(g_gamepad, g_client, g_log, deriveSessionKey, &g_audioCodecs);
+    svc.setScreenHost({[] { return HostMediaSupport{true, true, true, true}; }, [] { return true; },
+                       &g_screenEpoch, &g_notices});
     g_svc = &svc;
     openSession();
 }

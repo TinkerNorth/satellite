@@ -5,6 +5,7 @@
 #include "adapters/client_adapter.h"
 #include "adapters/log_adapter.h"
 #include "app/audio_settings.h"
+#include "app/screen_settings.h"
 #include "core/byte_order.h"
 #include "core/hidmaestro_device_watch.h"
 #include "core/config_effects.h"
@@ -298,9 +299,11 @@ ControllerDescriptor pad(uint8_t index, uint8_t type, uint16_t caps = 0,
 }
 
 SessionUpsertResult put(SessionService& svc, Dish& dish,
-                        const std::vector<ControllerDescriptor>& pads, bool mouse = false) {
+                        const std::vector<ControllerDescriptor>& pads, bool mouse = false,
+                        bool screen = false) {
     const SessionUpsertResult result =
-        svc.upsertSession(dish.id(), dish.name(), dish.ip(), dish.pairingKey(), pads, mouse);
+        svc.upsertSession(dish.id(), dish.name(), dish.ip(), dish.pairingKey(), pads, mouse,
+                          PROTOCOL_VERSION, screen);
     dish.adopt(result);
     return result;
 }
@@ -654,7 +657,13 @@ class ReceiveDriver {
         if (stream.pointer && tick % TOUCHPAD_EVERY == 0) {
             send(dish, MSG_POINTER, pointerPayload(tick / TOUCHPAD_EVERY));
         }
-        if (tick % HEARTBEAT_EVERY == 0) send(dish, MSG_HEARTBEAT_PING, {});
+        // A client that never reads its epoch: every heartbeat that names one is
+        // answered on this thread.
+        if (tick % HEARTBEAT_EVERY == 0) {
+            send(dish, MSG_HEARTBEAT_PING,
+                 stream.pointer ? std::vector<uint8_t>(HEARTBEAT_SCREEN_EPOCH_BYTES)
+                                : std::vector<uint8_t>{});
+        }
         if (!stream.pads.empty() && tick % BATTERY_EVERY == 0) {
             send(dish, MSG_BATTERY, batteryPayload(0));
         }
@@ -898,6 +907,9 @@ void runTheServiceOnTheMockBackend(LifecycleWatch& watch, const ConfigSandbox& s
     SessionService svc(backend, client, log, deriveSessionKey, &codecs, productionBarrier());
     svc.setAudioPolicy(audioPolicyFromConfig);
     svc.setMousePolicy(mouseControlAllowedFromConfig);
+    satellite::screen::ScreenEpoch screenEpoch;
+    svc.setScreenHost({[] { return HostMediaSupport{true, true, true, true}; },
+                       screenAllowedFromConfig, &screenEpoch, &client});
 
     TEST("mock: the streaming sessions open");
     const std::vector<ControllerDescriptor> padsA{
@@ -910,7 +922,7 @@ void runTheServiceOnTheMockBackend(LifecycleWatch& watch, const ConfigSandbox& s
     EXPECT(openedA.ok);
     EXPECT(openedA.mouseControlGranted);
     EXPECT(put(svc, b, {pad(0, CONTROLLER_TYPE_XBOX)}).ok);
-    const SessionUpsertResult openedP = put(svc, p, {}, true);
+    const SessionUpsertResult openedP = put(svc, p, {}, true, true);
     EXPECT(openedP.ok);
     EXPECT(openedP.mouseControlGranted);
 
@@ -956,6 +968,14 @@ void runTheServiceOnTheMockBackend(LifecycleWatch& watch, const ConfigSandbox& s
             // up; the next round's re-PUT plugs it again, as the dish's
             // reconcile loop would.
             putOrRefuse(svc, l, {pad(0, CONTROLLER_TYPE_XBOX)}, tally);
+
+            g_configStore->update([round](Config& cfg) {
+                cfg.allowScreen = round % 4 != 0;
+                return true;
+            });
+            svc.notifyScreenPolicyChanged();
+            screenEpoch.move();
+            svc.notifyScreenEpochMoved();
             backend.lose(firstPadOf(svc, l));
         },
         [&](uint16_t level) {
@@ -964,6 +984,8 @@ void runTheServiceOnTheMockBackend(LifecycleWatch& watch, const ConfigSandbox& s
             }
         });
     const int vacated = backend.lostUnplugs();
+    TEST("mock: the screen switch moved the viewer's session epoch while it streamed");
+    EXPECT(svc.getSessionView(openedP.connectionId, p.id()).epoch > openedP.epoch);
     svc.closeAllSessions();
 
     expectTheRunReachedEverything("mock", run, true);
@@ -1327,6 +1349,8 @@ void runTheServiceOnTheWindowsBackends(LifecycleWatch& watch) {
         SessionService svc(mux, client, log, deriveSessionKey, &codecs, productionBarrier());
         svc.setAudioPolicy(audioPolicyFromConfig);
         svc.setMousePolicy(mouseControlAllowedFromConfig);
+        satellite::screen::ScreenEpoch screenEpoch;
+        svc.setScreenHost({noHostMediaSupport, screenAllowedFromConfig, &screenEpoch, &client});
 
         TEST("windows: the streaming sessions open on both backends");
         EXPECT(put(svc, w1, {pad(0, CONTROLLER_TYPE_XBOX)}, true).ok);

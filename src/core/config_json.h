@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include "core/config_ports.h"
 #include "core/json.h"
 #include "core/types.h"
 
@@ -27,6 +28,8 @@ inline std::string serializeConfig(const Config& cfg) {
     j["networkInterface"] = cfg.networkInterface;
     j["allowPublicNetwork"] = cfg.allowPublicNetwork;
     j["allowMouseControl"] = cfg.allowMouseControl;
+    j["allowScreen"] = cfg.allowScreen;
+    j["screenPort"] = cfg.screenPort;
     j["controllerAudio"] = cfg.controllerAudio;
     j["controllerAudioMic"] = cfg.controllerAudioMic;
     j["controllerAudioSpeaker"] = cfg.controllerAudioSpeaker;
@@ -105,6 +108,13 @@ inline void parseConfigInto(const std::string& text, Config& cfg) {
     cfg.networkInterface = jsonStr(j, "networkInterface");
     cfg.allowPublicNetwork = jsonBool(j, "allowPublicNetwork", cfg.allowPublicNetwork);
     cfg.allowMouseControl = jsonBool(j, "allowMouseControl", cfg.allowMouseControl);
+    // Absent in every config written before the PC's screen existed; reads as
+    // off, so a pairing made for controllers does not gain it.
+    cfg.allowScreen = jsonBool(j, "allowScreen", cfg.allowScreen);
+    if (jsonTryInt(j, "screenPort", n) && isUnprivilegedPort(n)) {
+        cfg.screenPort = static_cast<int>(n);
+    }
+    settleScreenPort(cfg);
     // Absent in configs written before controller audio existed, which must
     // read as the default (on) rather than as an explicit opt-out.
     cfg.controllerAudio = jsonBool(j, "controllerAudio", cfg.controllerAudio);

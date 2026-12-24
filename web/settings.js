@@ -1,5 +1,5 @@
 ﻿let settingsSavedConfig = {
-  udpPort: 9876, autoStart: false, allowMouseControl: true, discoveryBroadcast: true,
+  udpPort: 9876, screenPort: 9880, allowScreen: false, autoStart: false, allowMouseControl: true, discoveryBroadcast: true,
   controllerAudio: true, controllerAudioMic: true, controllerAudioSpeaker: true,
   controllerAudioHaptics: true, controllerAudioKeepDefaultDevice: true,
   crashReporting: false,
@@ -16,7 +16,14 @@ const SETTINGS_AUDIO_KEYS = [
 // gated by the controller-audio master switch, and with the opposite default:
 // an absent key reads as OFF. These are consent switches, so a server that
 // predates them, or one that never answered, must not be shown as opted in.
-const SETTINGS_OPTIN_KEYS = ['crashReporting'];
+const SETTINGS_OPTIN_KEYS = ['crashReporting', 'allowScreen'];
+
+// The ports that share one Save and one Undo: DOM id, saved-config key and POST
+// key are the same string, and the reply names a refused one `<key>Rejected`.
+const SETTINGS_PORTS = {
+  udpPort: { error: 'settings.udp-port.error', rejected: 'settings.udp-port.rejected' },
+  screenPort: { error: 'settings.screen-port.error', rejected: 'settings.screen-port.rejected' },
+};
 
 let settingsListenersWired = false;
 
@@ -32,10 +39,17 @@ function settingsApplyAudioSubState() {
   sub.classList.toggle('is-dimmed', off);
 }
 
+function settingsPortEl(key) { return document.getElementById('settings-' + key); }
+
 function settingsPortDirty() {
-  const udpEl = document.getElementById('settings-udpPort');
-  if (!udpEl) return false;
-  return udpEl.value.trim() !== String(settingsSavedConfig.udpPort);
+  return Object.keys(SETTINGS_PORTS).some((key) => {
+    const el = settingsPortEl(key);
+    return !!el && el.value.trim() !== String(settingsSavedConfig[key]);
+  });
+}
+
+function settingsClearPortErrors() {
+  Object.keys(SETTINGS_PORTS).forEach((key) => settingsSetPortError(key, ''));
 }
 
 function settingsCheckDirty() {
@@ -45,24 +59,26 @@ function settingsCheckDirty() {
   if (saveBtn) saveBtn.disabled = !dirty;
   if (undoBtn) undoBtn.disabled = !dirty;
   if (dirty) {
-    settingsSetPortError('');
+    settingsClearPortErrors();
     settingsSetSaveStatus('', false);
   }
 }
 
 function settingsUndo() {
-  const udpEl = document.getElementById('settings-udpPort');
-  if (udpEl) udpEl.value = settingsSavedConfig.udpPort;
-  settingsSetPortError('');
+  Object.keys(SETTINGS_PORTS).forEach((key) => {
+    const el = settingsPortEl(key);
+    if (el) el.value = settingsSavedConfig[key];
+  });
+  settingsClearPortErrors();
   settingsSetSaveStatus('', false);
   settingsCheckDirty();
 }
 
-function settingsSetPortError(msg) {
-  const el = document.getElementById('settings-udpPort-error');
+function settingsSetPortError(key, msg) {
+  const el = document.getElementById('settings-' + key + '-error');
   if (el) el.textContent = msg || '';
-  const udpEl = document.getElementById('settings-udpPort');
-  if (udpEl) udpEl.setAttribute('aria-invalid', msg ? 'true' : 'false');
+  const input = settingsPortEl(key);
+  if (input) input.setAttribute('aria-invalid', msg ? 'true' : 'false');
 }
 
 function settingsSetSaveStatus(msg, ok) {
@@ -113,20 +129,28 @@ async function settingsRefreshCrashStatus() {
 }
 
 async function settingsSave() {
-  const udpEl = document.getElementById('settings-udpPort');
-  const port = parseInt(udpEl ? udpEl.value : '', 10);
-
-  // Client-side range check: the server silently clamps a port outside
-  // 1024-65535 and still returns ok:true, so without this the user gets no
-  // feedback that their value was rejected.
   settingsSetSaveStatus('', false);
-  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
-    settingsSetPortError(t('settings.udp-port.error'));
-    return;
-  }
-  settingsSetPortError('');
+  settingsClearPortErrors();
 
-  const res = await apiPost('/api/config', { udpPort: port });
+  // Client-side range check: the server refuses a port outside 1024-65535 and
+  // still returns ok:true, so without this the user gets no feedback before
+  // the round trip.
+  const ports = {};
+  let valid = true;
+  Object.keys(SETTINGS_PORTS).forEach((key) => {
+    const el = settingsPortEl(key);
+    if (!el) return;
+    const port = parseInt(el.value, 10);
+    if (Number.isInteger(port) && port >= 1024 && port <= 65535) {
+      ports[key] = port;
+    } else {
+      valid = false;
+      settingsSetPortError(key, t(SETTINGS_PORTS[key].error));
+    }
+  });
+  if (!valid) return;
+
+  const res = await apiPost('/api/config', ports);
 
   // Only commit saved-state when the server confirmed the write, else a
   // failed POST would clear the dirty flag and look like a success.
@@ -139,20 +163,23 @@ async function settingsSave() {
     return;
   }
 
-  // The server owns the accepted range, so re-seed the field from its echoed
-  // udpPort rather than assuming our request stuck verbatim.
-  const effectivePort = (res.data && typeof res.data.udpPort === 'number')
-    ? res.data.udpPort : port;
-  settingsSavedConfig.udpPort = effectivePort;
-  if (udpEl) udpEl.value = effectivePort;
+  // The server owns what it accepts, so re-seed each field from its echoed
+  // port rather than assuming our request stuck verbatim.
+  const reply = res.data || {};
+  Object.keys(ports).forEach((key) => {
+    const effective = typeof reply[key] === 'number' ? reply[key] : ports[key];
+    settingsSavedConfig[key] = effective;
+    settingsPortEl(key).value = effective;
+  });
   settingsCheckDirty();
 
-  // If the server reports it rejected the port, say so rather than claiming
+  // If the server reports it refused a port, say so rather than claiming
   // success with a value that didn't take.
-  if (res.data && res.data.udpPortRejected) {
-    settingsSetPortError(t('settings.udp-port.rejected', [effectivePort]));
-    return;
-  }
+  const refused = Object.keys(ports).filter((key) => reply[key + 'Rejected']);
+  refused.forEach((key) => {
+    settingsSetPortError(key, t(SETTINGS_PORTS[key].rejected, [settingsSavedConfig[key]]));
+  });
+  if (refused.length > 0) return;
   settingsSetSaveStatus(t('settings.udp-port.saved'), true);
   if (typeof showToast === 'function') showToast(t('settings.udp-port.saved'), 'ok');
   initNetworkSettings();
@@ -180,8 +207,10 @@ function wireSettingsListenersOnce() {
     });
   }
 
-  const udp = document.getElementById('settings-udpPort');
-  if (udp) udp.addEventListener('input', settingsCheckDirty);
+  Object.keys(SETTINGS_PORTS).forEach((key) => {
+    const el = settingsPortEl(key);
+    if (el) el.addEventListener('input', settingsCheckDirty);
+  });
 
   const saveBtn = document.getElementById('settings-btnSave');
   if (saveBtn) saveBtn.addEventListener('click', settingsSave);
@@ -265,7 +294,11 @@ async function initSettings() {
   try {
     const r = await fetch('/api/status');
     const d = await r.json();
-    settingsSavedConfig.udpPort = d.udpPort;
+    Object.keys(SETTINGS_PORTS).forEach((key) => {
+      if (typeof d[key] === 'number') settingsSavedConfig[key] = d[key];
+      const el = settingsPortEl(key);
+      if (el) el.value = settingsSavedConfig[key];
+    });
     settingsSavedConfig.autoStart = d.autoStart;
     settingsSavedConfig.allowMouseControl = d.allowMouseControl !== false;
     // Absent key (pre-1.6 server) defaults to on, matching the config default.
@@ -277,8 +310,8 @@ async function initSettings() {
     // says nothing, which is the reverse of every switch above.
     SETTINGS_OPTIN_KEYS.forEach((k) => { settingsSavedConfig[k] = d[k] === true; });
 
-    const udpEl = document.getElementById('settings-udpPort');
-    if (udpEl) udpEl.value = d.udpPort;
+    const noScreen = document.getElementById('settings-screen-unsupported');
+    if (noScreen) noScreen.hidden = d.screenSupported === true;
     const autoEl = document.getElementById('settings-autoStart');
     if (autoEl) autoEl.checked = d.autoStart;
     const mouseEl = document.getElementById('settings-allowMouseControl');

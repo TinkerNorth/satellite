@@ -5,6 +5,23 @@ The protocol itself is specified in [`docs/contract.md`](docs/contract.md).
 
 ## [Unreleased]
 
+Protocol 6 begins here. This build settles sessions at it and answers for the
+PC's screen, but no platform can show its screen or play its sound yet, so every
+request for them is refused with `notSupported`. Sessions settled at protocol 1
+to 5 are unchanged.
+
+### Added
+
+- **The screen grant:** a protocol 6 session can ask for `hostFeatures.screen`, and
+  the answer says whether it is granted or why not. The capabilities and catalog
+  responses list `screen` and `sound`.
+- **Allow screen viewing** (`allowScreen`), in the settings and every tray menu, off
+  until you turn it on. Turning it either way reaches connected clients at once.
+- **The screen port** (`screenPort`, UDP 9880 by default), next to the UDP port in
+  the settings. Nothing listens on it yet. A port Satellite already uses is refused.
+- The screen state notice: a heartbeat may carry the screen epoch the client last
+  read, and `SCREEN_STATE` (`0x0018`) names the PC's. Both are counted in Debug.
+
 ### Clarified
 
 - The heartbeat reports whether the virtual controller bus is open. With no active

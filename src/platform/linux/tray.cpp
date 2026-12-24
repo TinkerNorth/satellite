@@ -46,13 +46,16 @@ static GtkWidget* g_menu = nullptr;
 static GtkWidget* g_statusItem = nullptr;
 static GtkWidget* g_updateItem = nullptr;
 static GtkWidget* g_mouseControlItem = nullptr;
+static GtkWidget* g_screenItem = nullptr;
 static GtkWidget* g_autoStartItem = nullptr;
 static guint g_pollSourceId = 0;
 static std::atomic<bool> g_trayActive{false};
 static std::atomic<bool> g_trayRefreshPending{false};
 static bool g_syncingMouseItem = false;
+static bool g_syncingScreenItem = false;
 static bool g_syncingAutoStartItem = false;
 static bool g_lastAllowMouse = true;
+static bool g_lastAllowScreen = false;
 static bool g_lastAutoStart = false;
 static bool g_lastAttention = false;
 static std::string g_lastStatusLine;
@@ -150,6 +153,20 @@ static void onToggleMouseControl(GtkCheckMenuItem* item, gpointer data) {
     if (sessions != nullptr) sessions->notifyMousePolicyChanged();
     logMsg(LogLevel::INFO, "tray",
            std::string("Allow mouse control set to ") + (allow ? "on" : "off"));
+}
+
+static void onToggleScreenViewing(GtkCheckMenuItem* item, gpointer data) {
+    if (g_syncingScreenItem) return;
+    const bool allow = gtk_check_menu_item_get_active(item) != FALSE;
+    g_lastAllowScreen = allow;
+    g_configStore->update([allow](Config& cfg) {
+        cfg.allowScreen = allow;
+        return true;
+    });
+    auto* const sessions = static_cast<SessionService*>(data);
+    if (sessions != nullptr) sessions->notifyScreenPolicyChanged();
+    logMsg(LogLevel::INFO, "tray",
+           std::string("Allow screen viewing set to ") + (allow ? "on" : "off"));
 }
 
 static void onToggleAutoStart(GtkCheckMenuItem* item, gpointer) {
@@ -352,6 +369,17 @@ static gboolean syncMenuState(gpointer data) {
                 gobjectCast<GtkCheckMenuItem>(g_mouseControlItem, GTK_TYPE_CHECK_MENU_ITEM),
                 static_cast<gboolean>(allow));
             g_syncingMouseItem = false;
+        }
+    }
+    if (g_screenItem != nullptr) {
+        const bool allow = cfg->allowScreen;
+        if (allow != g_lastAllowScreen) {
+            g_lastAllowScreen = allow;
+            g_syncingScreenItem = true;
+            gtk_check_menu_item_set_active(
+                gobjectCast<GtkCheckMenuItem>(g_screenItem, GTK_TYPE_CHECK_MENU_ITEM),
+                static_cast<gboolean>(allow));
+            g_syncingScreenItem = false;
         }
     }
     if (g_autoStartItem != nullptr) {
@@ -585,6 +613,16 @@ bool addTrayIcon(UpdateService& updates, SessionService& sessions) {
     g_signal_connect(g_mouseControlItem, "toggled", G_CALLBACK(onToggleMouseControl), &sessions);
     gtk_menu_shell_append(shell, g_mouseControlItem);
 
+    g_screenItem = gtk_check_menu_item_new_with_label("Allow screen viewing");
+    g_lastAllowScreen = cfg->allowScreen;
+    g_syncingScreenItem = true;
+    gtk_check_menu_item_set_active(
+        gobjectCast<GtkCheckMenuItem>(g_screenItem, GTK_TYPE_CHECK_MENU_ITEM),
+        static_cast<gboolean>(g_lastAllowScreen));
+    g_syncingScreenItem = false;
+    g_signal_connect(g_screenItem, "toggled", G_CALLBACK(onToggleScreenViewing), &sessions);
+    gtk_menu_shell_append(shell, g_screenItem);
+
     g_autoStartItem = gtk_check_menu_item_new_with_label("Start at login");
     g_lastAutoStart = cfg->autoStart;
     g_syncingAutoStartItem = true;
@@ -651,6 +689,7 @@ void removeTrayIcon() {
     g_statusItem = nullptr;
     g_updateItem = nullptr;
     g_mouseControlItem = nullptr;
+    g_screenItem = nullptr;
     g_autoStartItem = nullptr;
     g_trayCtx = {};
 #ifdef SATELLITE_HAS_LIBNOTIFY

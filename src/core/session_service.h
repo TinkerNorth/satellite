@@ -14,6 +14,7 @@
 #include "mic_worker.h"
 #include "pointer_worker.h"
 #include "ports.h"
+#include "screen/screen_epoch.h"
 #include "tracked_mutex.h"
 #include <cstdint>
 #include <array>
@@ -60,6 +61,28 @@ class SessionService {
     void notifyMousePolicyChanged();
     bool isMouseControlAllowed() const noexcept;
 
+    // The screen half of the host: what it can show, whether it may, its epoch
+    // and the way to say that moved. Wired once at startup, before any thread
+    // reads it, like the audio policy. The two functions run under the state
+    // lock, so they read atomics and nothing else. Left unset, no screen is
+    // offered and every request for one is answered notSupported.
+    struct ScreenHost {
+        HostMediaSupport (*support)() = nullptr;
+        bool (*allowed)() = nullptr;
+        const satellite::screen::ScreenEpoch* epoch = nullptr;
+        IScreenNoticePort* notices = nullptr;
+    };
+    void setScreenHost(const ScreenHost& host);
+    HostMediaSupport hostMediaSupport() const;
+    bool isScreenAllowed() const;
+    // What the host can or may show changed (the allowScreen switch, an encoder
+    // that came or went): every session that asked for the screen is decided
+    // again, and its epoch moves so its client reads the grant.
+    void notifyScreenPolicyChanged();
+    // The PC's screen epoch moved: SCREEN_STATE to every session that holds the
+    // grant. Called after ScreenEpoch::move, never from the receive thread.
+    void notifyScreenEpochMoved();
+
     // Lifecycle callbacks fired OUTSIDE SessionService's locks. Set once at
     // startup: `setActivePadsCallback` tracks total active virtual pads (drives
     // Windows dynamic timer resolution and event-driven tray status);
@@ -84,7 +107,8 @@ class SessionService {
                                       const std::string& clientIP, const CryptoKey& pairingKey,
                                       const std::vector<ControllerDescriptor>& descriptors,
                                       bool requestMouseControl,
-                                      int protocolVersion = PROTOCOL_VERSION);
+                                      int protocolVersion = PROTOCOL_VERSION,
+                                      bool requestScreen = false);
 
     // Standalone single-controller upsert (PUT .../controllers/{idx}).
     // False when connectionId doesn't exist or isn't owned by deviceId.
@@ -107,6 +131,8 @@ class SessionService {
         uint16_t epoch = 0;
         bool mouseControlGranted = false;
         std::string mouseControlDenyReason;
+        bool screenRequested = false;
+        ScreenGrant screen;
         int protocolVersion = PROTOCOL_VERSION;
         struct CtrlView {
             uint8_t ctrlIdx;
@@ -143,6 +169,10 @@ class SessionService {
 
     // Sends the enriched heartbeat ACK (status + epoch + bitmap).
     void handleHeartbeat(uint32_t token);
+    // The protocol 6 form, carrying the screen epoch the client last read (0
+    // before its first read): the same ACK, then SCREEN_STATE when the session
+    // holds the screen grant and the PC is at another epoch.
+    void handleHeartbeat(uint32_t token, uint32_t clientScreenEpoch);
 
     // Rumble fired by the backend's notification thread. Resolves serial to
     // controller, records the game's HID motor bytes, then forwards the
@@ -429,6 +459,10 @@ class SessionService {
     std::atomic<bool> allowMouseControl_{true};
     std::atomic<MousePolicyFn> mousePolicy_{nullptr};
     std::atomic<bool> lastMouseAllowed_{true};
+    ScreenHost screenHost_;
+    // The switch as the sessions were last decided by it. Guarded by mtx_.
+    bool lastScreenAllowed_ = false;
+    void answerHeartbeat(uint32_t token, const uint32_t* clientScreenEpoch);
 
     struct AudioCounters {
         std::atomic<uint64_t> micDropped{0};
@@ -643,6 +677,7 @@ class SessionService {
     ControllerApplyResult applyResultLocked(const Connection& conn, const PadChange& pad) const;
     void publishSessionLocked(Connection& conn, std::chrono::steady_clock::time_point now);
     void publishControllersLocked(Connection& conn);
+    void decideScreenLocked(Connection& conn) const;
     void retireConnectionLocked(Connection& conn, std::vector<RetiredSerial>& retired);
     void settleRetiredLocked(std::vector<RetiredSerial>& retired);
     bool busIdleLocked() const;

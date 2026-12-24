@@ -29,6 +29,7 @@
 #include "adapters/log_adapter.h"
 #include "adapters/audio/opus_codec.h"
 #include "app/audio_settings.h"
+#include "app/screen_settings.h"
 
 #include "core/session_service.h"
 #include "core/update_service.h"
@@ -207,6 +208,7 @@ static int runSatellite() {
 
         MacHidGamepadAdapter gamepadAdapter;
         ClientAdapter clientAdapter;
+        const satellite::screen::ScreenEpoch screenEpoch(screenEpochStart());
         // See the Windows main for why the codec is injected rather than built
         // into the core. IOHIDUserDevice has no audio endpoint to feed today,
         // but the service's audio paths are platform-neutral and stay wired
@@ -216,6 +218,8 @@ static int runSatellite() {
                            &audioCodecs);
         svc.setAudioPolicy(audioPolicyFromConfig);
         svc.setMousePolicy(mouseControlAllowedFromConfig);
+        svc.setScreenHost(
+            {noHostMediaSupport, screenAllowedFromConfig, &screenEpoch, &clientAdapter});
         svc.setSessionWakeCallback(wakeMaintenance);
         svc.setActivePadsCallback([](int) { requestTrayRefresh(); });
         setListeningStateCallback(requestTrayRefresh);

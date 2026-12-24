@@ -246,6 +246,49 @@ void test_sendPointerRefused_wireFormat() {
     if (packet.payload.size() == 1) EXPECT_EQ((int)packet.payload[0], (int)POINTER_REFUSED_CLEARED);
 }
 
+void test_sendScreenState_wireFormat() {
+    TEST("client adapter: sendScreenState emits 0x0018 with the epoch, big endian");
+    Loopback loop;
+    EXPECT(loop.ready());
+    if (!loop.ready()) return;
+    ClientAdapter client;
+    client.setSocket(loop.sender());
+    Session session(loop.clientAddr());
+    client.sendScreenState(session.endpoint, 0x01020304u);
+    Packet packet;
+    EXPECT(loop.receive(session.conn.sessionKey, packet));
+    EXPECT_EQ(packet.msgType, MSG_SCREEN_STATE);
+    EXPECT(packet.payload == (std::vector<uint8_t>{1, 2, 3, 4}));
+}
+
+void test_aDeferredScreenNoticeFollowsTheAck() {
+    TEST("client adapter: a screen notice never waits, and the newest epoch goes out once");
+    Loopback loop;
+    EXPECT(loop.ready());
+    if (!loop.ready()) return;
+    ClientAdapter client;
+    client.setSocket(loop.sender());
+    Session session(loop.clientAddr());
+    session.slot.txGate.store(1);
+    client.sendScreenState(session.endpoint, 7);
+    client.sendScreenState(session.endpoint, 0);
+    client.sendHeartbeatAck(session.endpoint, true, 0, 1, 0);
+    EXPECT_EQ(session.slot.txCounter.load(), 0u);
+
+    session.slot.txGate.store(0);
+    client.sendMicLed(session.conn, 0, MIC_LED_STATE_OFF);
+    Packet packet;
+    EXPECT(loop.receive(session.conn.sessionKey, packet));
+    EXPECT_EQ(packet.msgType, MSG_MIC_LED);
+    EXPECT(loop.receive(session.conn.sessionKey, packet));
+    EXPECT_EQ(packet.msgType, MSG_HEARTBEAT_ACK);
+    EXPECT(loop.receive(session.conn.sessionKey, packet));
+    EXPECT_EQ(packet.msgType, MSG_SCREEN_STATE);
+    EXPECT(packet.payload == (std::vector<uint8_t>{0, 0, 0, 0}));
+    EXPECT_EQ(session.slot.txCounter.load(), 3u);
+    EXPECT_EQ(session.slot.txDeferredScreen.load(), 0u);
+}
+
 } // namespace
 
 int main() {
@@ -257,6 +300,8 @@ int main() {
         test_aDeferredAckLeavesRightAfterTheSendHoldingTheGate();
         test_sendersOnSeveralThreadsReachTheClientInCounterOrder();
         test_sendPointerRefused_wireFormat();
+        test_sendScreenState_wireFormat();
+        test_aDeferredScreenNoticeFollowsTheAck();
         netShutdown();
         return 0;
     });

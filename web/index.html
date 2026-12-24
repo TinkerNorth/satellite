@@ -284,6 +284,13 @@
           </div>
           <p class="hint" data-i18n="settings.mouse.hint">Let paired Dish devices move this PC's pointer and click. Turning this off stops pointer input immediately.</p>
 
+          <div class="toggle-row">
+            <label for="settings-allowScreen" data-i18n="settings.screen.label">Allow screen viewing</label>
+            <label class="switch"><input type="checkbox" id="settings-allowScreen"><span class="slider"></span></label>
+          </div>
+          <p class="hint" data-i18n="settings.screen.hint">Let paired Dish devices show this PC's screen, play its sound and start its apps. This is off until you turn it on.</p>
+          <p class="hint" id="settings-screen-unsupported" data-i18n="settings.screen.unsupported" hidden>This version of Satellite cannot show this PC's screen yet, so the setting has no effect here.</p>
+
           <div class="settings-divider"></div>
 
           <h3 class="section-subtitle" data-i18n="settings.audio.title">Controller audio</h3>
@@ -337,8 +344,13 @@
             <input type="number" id="settings-udpPort" min="1024" max="65535" value="9876" aria-describedby="settings-udpPort-error" aria-invalid="false">
           </div>
           <p class="error-msg" id="settings-udpPort-error" role="alert"></p>
+          <div class="row">
+            <label for="settings-screenPort" data-i18n="settings.screen-port.label">Screen port (UDP)</label>
+            <input type="number" id="settings-screenPort" min="1024" max="65535" value="9880" aria-describedby="settings-screenPort-error" aria-invalid="false">
+          </div>
+          <p class="error-msg" id="settings-screenPort-error" role="alert"></p>
           <div class="btn-row">
-            <button class="btn btn-save" id="settings-btnSave" type="button" data-i18n="settings.udp-port.save" disabled>Save port</button>
+            <button class="btn btn-save" id="settings-btnSave" type="button" data-i18n="settings.udp-port.save" disabled>Save ports</button>
             <button class="btn btn-undo" id="settings-btnUndo" type="button" data-i18n="settings.undo" disabled>Undo</button>
           </div>
           <p class="settings-save-status" id="settings-save-status" role="status"></p>

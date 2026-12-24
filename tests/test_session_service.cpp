@@ -5383,12 +5383,215 @@ static void test_wireConstants() {
     EXPECT_EQ((int)CAP_HAPTIC_AUDIO, 0x0100);
     EXPECT_EQ((int)CAP_EXTENDED_BUTTONS, 0x0200);
     // Protocol 5 added session-scoped MSG_POINTER (0x0016), MSG_POINTER_REFUSED
-    // (0x0017), and allowMouseControl ("disabledByHost"); floor stays at 1.
-    EXPECT_EQ(PROTOCOL_VERSION, 5);
+    // (0x0017), and allowMouseControl ("disabledByHost"). Protocol 6 added the
+    // screen grant, the 4-byte heartbeat and MSG_SCREEN_STATE (0x0018); floor stays at 1.
+    EXPECT_EQ((int)MSG_SCREEN_STATE, 0x0018);
+    EXPECT_EQ(SCREEN_STATE_WIRE_PAYLOAD_BYTES, 4);
+    EXPECT_EQ(HEARTBEAT_SCREEN_EPOCH_BYTES, 4);
+    EXPECT_EQ(DEFAULT_SCREEN_PORT, 9880);
+    EXPECT_EQ(PROTOCOL_VERSION_SCREEN, 6);
+    EXPECT_EQ(PROTOCOL_VERSION, 6);
     EXPECT_EQ(PROTOCOL_VERSION_MIN, 1);
     EXPECT_EQ(SESSION_SALT_SIZE, 8);
     EXPECT_EQ((int)CRYPTO_DIR_CLIENT_TO_SERVER, 0);
     EXPECT_EQ((int)CRYPTO_DIR_SERVER_TO_CLIENT, 1);
+}
+
+// The screen host the tests stand in for: the two functions are plain pointers
+// read under the state lock, so what they answer lives in statics.
+struct FakeScreen : IScreenNoticePort {
+    static inline HostMediaSupport support{};
+    static inline bool allowed = false;
+    satellite::screen::ScreenEpoch epoch{41};
+    std::vector<std::pair<uint32_t, uint32_t>> notices;
+
+    FakeScreen() {
+        support = {true, true, true, true};
+        allowed = true;
+    }
+    void sendScreenState(const SessionEndpoint& to, uint32_t value) override {
+        notices.emplace_back(to.token, value);
+    }
+    static HostMediaSupport readSupport() { return support; }
+    static bool readAllowed() { return allowed; }
+    SessionService::ScreenHost host() { return {readSupport, readAllowed, &epoch, this}; }
+};
+
+static SessionUpsertResult upsertScreen(SessionService& svc, const std::string& id,
+                                        int protocolVersion = PROTOCOL_VERSION,
+                                        bool requestScreen = true) {
+    return svc.upsertSession(id, "Phone", "192.168.1.9", TEST_KEY, {}, false, protocolVersion,
+                             requestScreen);
+}
+
+static void test_screenGrant_reasonsInOrder() {
+    TEST("screen grant: granted when supported, allowed and available");
+    MockViGem vigem;
+    MockClient client;
+    MockLog log;
+    SessionService svc(vigem, client, log);
+    FakeScreen screen;
+    svc.setScreenHost(screen.host());
+    const auto granted = upsertScreen(svc, "a");
+    EXPECT(granted.screenRequested && granted.screen.granted);
+    EXPECT_EQ(std::string(granted.screen.denyReason), std::string());
+
+    TEST("screen grant: not built beats switched off, switched off beats an encoder that is down");
+    FakeScreen::support.screenAvailable = false;
+    EXPECT_EQ(std::string(upsertScreen(svc, "a").screen.denyReason),
+              std::string(HOST_FEATURE_DENY_BACKEND_UNAVAILABLE));
+    FakeScreen::allowed = false;
+    EXPECT_EQ(std::string(upsertScreen(svc, "a").screen.denyReason),
+              std::string(HOST_FEATURE_DENY_DISABLED_BY_HOST));
+    FakeScreen::support = {};
+    EXPECT_EQ(std::string(upsertScreen(svc, "a").screen.denyReason),
+              std::string(HOST_FEATURE_DENY_NOT_SUPPORTED));
+
+    TEST("screen grant: a service with no screen host answers notSupported");
+    SessionService bare(vigem, client, log);
+    EXPECT_EQ(std::string(upsertScreen(bare, "a").screen.denyReason),
+              std::string(HOST_FEATURE_DENY_NOT_SUPPORTED));
+}
+
+static void test_screenGrant_onlyWhenAskedAtProtocol6() {
+    TEST("screen grant: a session settled below protocol 6 never asks and never holds it");
+    MockViGem vigem;
+    MockClient client;
+    MockLog log;
+    SessionService svc(vigem, client, log);
+    FakeScreen screen;
+    svc.setScreenHost(screen.host());
+    for (int version = PROTOCOL_VERSION_MIN; version < PROTOCOL_VERSION_SCREEN; version++) {
+        const auto r = upsertScreen(svc, "old", version);
+        EXPECT(!r.screenRequested && !r.screen.granted);
+        svc.handleHeartbeat(r.token, 0);
+        svc.notifyScreenEpochMoved();
+        const uint16_t epoch = svc.getSessionView(r.connectionId, "old").epoch;
+        FakeScreen::allowed = !FakeScreen::allowed;
+        svc.notifyScreenPolicyChanged();
+        EXPECT_EQ(svc.getSessionView(r.connectionId, "old").epoch, epoch);
+        FakeScreen::allowed = true;
+        svc.notifyScreenPolicyChanged();
+    }
+    EXPECT(screen.notices.empty());
+
+    TEST("screen grant: a protocol 6 session that did not ask holds nothing");
+    const auto quiet = upsertScreen(svc, "quiet", PROTOCOL_VERSION, false);
+    EXPECT(!quiet.screenRequested && !quiet.screen.granted);
+
+    TEST("screen grant: asked per PUT, so one without the request gives it back");
+    EXPECT(upsertScreen(svc, "quiet").screen.granted);
+    EXPECT(!upsertScreen(svc, "quiet", PROTOCOL_VERSION, false).screen.granted);
+}
+
+static void test_screenPolicy_movesTheSessionEpochBothWays() {
+    TEST("allowScreen off: each session that asked moves its epoch once and reads disabledByHost");
+    MockViGem vigem;
+    MockClient client;
+    MockLog log;
+    SessionService svc(vigem, client, log);
+    FakeScreen screen;
+    svc.setScreenHost(screen.host());
+    const auto asked = upsertScreen(svc, "asked");
+    const auto silent = upsertScreen(svc, "silent", PROTOCOL_VERSION, false);
+    const uint16_t before = svc.getSessionView(asked.connectionId, "asked").epoch;
+    const uint16_t silentBefore = svc.getSessionView(silent.connectionId, "silent").epoch;
+
+    FakeScreen::allowed = false;
+    svc.notifyScreenPolicyChanged();
+    auto view = svc.getSessionView(asked.connectionId, "asked");
+    EXPECT_EQ(view.epoch, static_cast<uint16_t>(before + 1));
+    EXPECT(view.screenRequested && !view.screen.granted);
+    EXPECT_EQ(std::string(view.screen.denyReason), std::string(HOST_FEATURE_DENY_DISABLED_BY_HOST));
+    svc.handleHeartbeat(asked.token);
+    EXPECT_EQ(client.lastAckEpoch, view.epoch);
+    svc.notifyScreenPolicyChanged();
+    EXPECT_EQ(svc.getSessionView(asked.connectionId, "asked").epoch, view.epoch);
+
+    TEST("allowScreen on again: the epoch moves once more and the grant is back");
+    FakeScreen::allowed = true;
+    svc.notifyScreenPolicyChanged();
+    view = svc.getSessionView(asked.connectionId, "asked");
+    EXPECT_EQ(view.epoch, static_cast<uint16_t>(before + 2));
+    EXPECT(view.screen.granted);
+    EXPECT_EQ(svc.getSessionView(silent.connectionId, "silent").epoch, silentBefore);
+
+    TEST("an encoder that goes away moves the epoch too, with its own reason");
+    FakeScreen::support.screenAvailable = false;
+    svc.notifyScreenPolicyChanged();
+    view = svc.getSessionView(asked.connectionId, "asked");
+    EXPECT_EQ(view.epoch, static_cast<uint16_t>(before + 3));
+    EXPECT_EQ(std::string(view.screen.denyReason),
+              std::string(HOST_FEATURE_DENY_BACKEND_UNAVAILABLE));
+
+    TEST("a host that cannot show its screen still moves the epoch with the switch");
+    FakeScreen::support = {};
+    svc.notifyScreenPolicyChanged();
+    const uint16_t inert = svc.getSessionView(asked.connectionId, "asked").epoch;
+    FakeScreen::allowed = false;
+    svc.notifyScreenPolicyChanged();
+    view = svc.getSessionView(asked.connectionId, "asked");
+    EXPECT_EQ(view.epoch, static_cast<uint16_t>(inert + 1));
+    EXPECT_EQ(std::string(view.screen.denyReason), std::string(HOST_FEATURE_DENY_NOT_SUPPORTED));
+}
+
+static void test_screenEpoch_heartbeatAnswersOnlyAnotherEpoch() {
+    TEST("screen epoch: a heartbeat at another epoch gets the ACK and then SCREEN_STATE");
+    MockViGem vigem;
+    MockClient client;
+    MockLog log;
+    SessionService svc(vigem, client, log);
+    FakeScreen screen;
+    svc.setScreenHost(screen.host());
+    const auto r = upsertScreen(svc, "viewer");
+    svc.handleHeartbeat(r.token, 0);
+    EXPECT_EQ(client.heartbeatAckCalls, 1);
+    EXPECT_EQ(screen.notices.size(), size_t{1});
+    if (!screen.notices.empty()) {
+        EXPECT_EQ(screen.notices[0].first, r.token);
+        EXPECT_EQ(screen.notices[0].second, 41u);
+    }
+
+    TEST("screen epoch: the same epoch, or a heartbeat that names none, gets the ACK alone");
+    svc.handleHeartbeat(r.token, 41);
+    svc.handleHeartbeat(r.token);
+    EXPECT_EQ(client.heartbeatAckCalls, 3);
+    EXPECT_EQ(screen.notices.size(), size_t{1});
+
+    TEST("screen epoch: a session that lost the grant is not told");
+    FakeScreen::allowed = false;
+    svc.notifyScreenPolicyChanged();
+    svc.handleHeartbeat(r.token, 0);
+    EXPECT_EQ(screen.notices.size(), size_t{1});
+}
+
+static void test_screenEpoch_moveReachesEveryHolder() {
+    TEST("screen epoch: a move is sent to each session that holds the grant, and to no other");
+    MockViGem vigem;
+    MockClient client;
+    MockLog log;
+    SessionService svc(vigem, client, log);
+    FakeScreen screen;
+    svc.setScreenHost(screen.host());
+    const auto a = upsertScreen(svc, "a");
+    const auto b = upsertScreen(svc, "b");
+    upsertScreen(svc, "c", PROTOCOL_VERSION, false);
+    EXPECT_EQ(screen.epoch.move(), 42u);
+    svc.notifyScreenEpochMoved();
+    EXPECT_EQ(screen.notices.size(), size_t{2});
+    std::vector<uint32_t> told;
+    for (const auto& [token, value] : screen.notices) {
+        EXPECT_EQ(value, 42u);
+        told.push_back(token);
+    }
+    EXPECT(std::find(told.begin(), told.end(), a.token) != told.end());
+    EXPECT(std::find(told.begin(), told.end(), b.token) != told.end());
+
+    TEST("screen epoch: never 0, at the start or over the top");
+    EXPECT_EQ(satellite::screen::ScreenEpoch(0).current(), 1u);
+    satellite::screen::ScreenEpoch top(UINT32_MAX);
+    EXPECT_EQ(top.move(), 1u);
+    EXPECT_EQ(top.current(), 1u);
 }
 
 static void test_touchpad_refusedInjectionCountedAndLoggedOncePerRun() {
@@ -6818,6 +7021,11 @@ int main() {
         test_hapticAudio_independentOfSpeakerSwitch();
         test_mouseControl_disabledByHostAndLiveCutoff();
         test_mouseControl_snapshotReflectsLivePolicy();
+        test_screenGrant_reasonsInOrder();
+        test_screenGrant_onlyWhenAskedAtProtocol6();
+        test_screenPolicy_movesTheSessionEpochBothWays();
+        test_screenEpoch_heartbeatAnswersOnlyAnotherEpoch();
+        test_screenEpoch_moveReachesEveryHolder();
         test_pointer_v5_zeroControllerSession();
         test_pointer_refused_edgeTriggeredAndRateLimited();
         test_hapticAudio_countersTrackBothRenderings();

@@ -483,6 +483,39 @@ int main() {
             }
         }
         {
+            TEST("POST /api/config: the screen settings apply, echo and show up in /api/status");
+            auto res = cli.Post("/api/config", R"({"allowScreen":true,"screenPort":4300})",
+                                "application/json");
+            EXPECT(res && res->status == 200);
+            if (res) {
+                Json j = parseJson(res->body);
+                EXPECT_EQ(jsonInt(j, "screenPort"), 4300L);
+                EXPECT_EQ(jsonBool(j, "screenPortRejected", true), false);
+            }
+            auto status = cli.Get("/api/status");
+            EXPECT(status && status->status == 200);
+            if (status) {
+                Json j = parseJson(status->body);
+                EXPECT_EQ(jsonBool(j, "allowScreen"), true);
+                EXPECT_EQ(jsonInt(j, "screenPort"), 4300L);
+                EXPECT_EQ(jsonBool(j, "screenSupported", true), false);
+            }
+            auto caps = cli.Get("/api/server/capabilities");
+            EXPECT(caps && caps->body.find(R"("screen":{"supported":false,"available":false})") !=
+                               std::string::npos);
+
+            TEST("POST /api/config: a screenPort another listener uses is refused and named");
+            auto taken = cli.Post("/api/config", R"({"allowScreen":false,"screenPort":4242})",
+                                  "application/json");
+            EXPECT(taken && taken->status == 200);
+            if (taken) {
+                Json j = parseJson(taken->body);
+                EXPECT_EQ(jsonBool(j, "screenPortRejected"), true);
+                EXPECT_EQ(jsonInt(j, "screenPort"), 4300L);
+            }
+            EXPECT(!g_configStore->current()->allowScreen);
+        }
+        {
             TEST("POST /api/config: absent keys leave stored values untouched");
             auto res = cli.Post("/api/config", R"({"networkInterface":"lo0"})", "application/json");
             EXPECT(res && res->status == 200);

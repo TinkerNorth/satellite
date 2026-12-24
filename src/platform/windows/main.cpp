@@ -30,6 +30,7 @@
 #include "adapters/crash_adapter.h"
 #include "adapters/audio/opus_codec.h"
 #include "app/audio_settings.h"
+#include "app/screen_settings.h"
 
 #include "core/gamepad_backend.h"
 #include "core/gamepad_mux.h"
@@ -404,6 +405,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
         logMsg(LogLevel::WARN, "pointer", detail);
     };
     ClientAdapter clientAdapter;
+    const satellite::screen::ScreenEpoch screenEpoch(screenEpochStart());
     // Controller audio's Opus codec, injected for the same reason as the key
     // deriver above: the core owns the stream shapes, not the library that
     // codes them. Stateless and scoped to main, so it outlives the service.
@@ -413,6 +415,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
                        processbarrier::flushWriteBuffers);
     svc.setAudioPolicy(audioPolicyFromConfig);
     svc.setMousePolicy(mouseControlAllowedFromConfig);
+    svc.setScreenHost({noHostMediaSupport, screenAllowedFromConfig, &screenEpoch, &clientAdapter});
     svc.setSessionWakeCallback(wakeMaintenance);
     svc.setBackendFailureCallback(invalidateBackendStatusCache);
     svc.setActivePadsCallback([&highResTimer](int activePads) {

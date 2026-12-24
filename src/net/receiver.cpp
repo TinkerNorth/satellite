@@ -292,6 +292,7 @@ inline void handleDatagram(SessionService& svc, uint8_t* buf, int n, const socka
         svc.updatePostDecryptV4(token, counter, senderIPv4, senderPort, slotHint, t0);
         dr = dispatchInnerMessage(svc, token, inner.msgType, payload, inner.msgLen);
         g_wire.recordInbound(inner.msgType, dr.handled);
+        if (dr.carriedScreenEpoch) g_wire.recordScreenHeartbeat();
     }
     if (dr.wasGamepadData) recordGamepadLoop(t0, dr.gamepadOk, localMaxUs);
 
