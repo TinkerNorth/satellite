@@ -1249,8 +1249,9 @@ TV shows the picture, and neither knows the other.
 - `stream` is present only while this device is where the picture or the sound is.
   It carries `video` only for the picture and `audio` only for the sound.
 - `ended` says how this device's last viewing ended, or `null`: `{ "reason":
-  "appExited", "app": "playnite", "epoch": 40 }`. It is cleared when this device
-  views again. Reasons are the END reasons below, as strings.
+  "appExited", "app": "playnite", "epoch": 40 }`. `epoch` is the screen epoch at
+  which the state first showed that ending. It is cleared when this device views
+  again. Reasons are the END reasons below, as strings.
 
 ### Write: `PUT /api/screen`
 
@@ -1299,10 +1300,17 @@ stop the picture.
   treats a value it does not know as `wifi`.
 - `keep` (optional) is the id of the caller's current stream. With it, a write that
   leaves this device viewing keeps that stream: same id, keys and packet numbers,
-  and `viewer` is ignored. Without it, or with an id that is not the caller's live
+  and `viewer` is ignored. The stream stays as it was made: one made for the sound
+  alone that now gains the picture takes its codec, size and rate once, from the
+  `viewer` it was made with. Without it, or with an id that is not the caller's live
   stream, the host makes a new stream and ends the old one with END `restarted`. A
   client that lost its packet numbers (a restart) therefore omits `keep`, and a
   retried write is always safe.
+
+A write that lands the picture or the sound on this device without `viewer` is
+400. One whose `viewer` the host cannot serve (it can encode none of the listed
+codecs at a size that viewer takes, or the sound is asked for and `opus` is not
+listed) is 422 `{"error":"nothingPlayable"}` and changes nothing.
 
 The answer is 200 with the state as `GET` writes it. The host converges before it
 answers in every respect but two that take time: an app that is starting shows
@@ -1335,8 +1343,9 @@ AUDIO on it, and `stream.audio` in the state says which.
 
 Asks the current app to close, and stops the picture and the sound on every device
 (END `closed`). 200 with the state. The app is asked, never killed: one that stays
-open stays `running` in the state. With `desktop` current there is nothing to close
-and this only stops the picture.
+open stays `running` in the state and stays the current app until it exits. An app
+that was still `starting` stops being the current app at once. With `desktop`
+current there is nothing to close and this only stops the picture.
 
 ### Cast devices: `GET /api/screen/targets`
 
@@ -1414,7 +1423,8 @@ AEAD             : AES-256-GCM or ChaCha20-Poly1305-IETF, as `stream.aead` says
 - A datagram is at most 1,472 bytes of UDP payload and is sent with don't-fragment.
   Overhead is 12 + 16 bytes, plus the message header inside.
 - All integers are big-endian. A receiver ignores a message kind it does not know,
-  and ignores bytes after the fields it knows in PING, PONG, REPORT, IDLE and END.
+  flag bits it does not know, and bytes after the fields it knows in PING, PONG,
+  REPORT, IDLE, END and PROBE_ACK.
 - Only IPv4, as everywhere in this contract.
 
 **Messages.** The first byte inside is the kind; the high bit marks client → host.
@@ -1486,10 +1496,12 @@ not.
    holds a decodable frame back, for another frame or for anything else, and shows
    each picture as soon as the decoder returns it. Between pictures it keeps
    showing the last one.
-3. A frame is **late** when a datagram of a newer frame, or an IDLE naming a newer
-   frame, arrived at least 1,000 µs ago and the frame is still not complete. The
-   viewer then reports the gap at once (see Reports) and goes on reporting it while
-   it blocks.
+3. A frame is **late** when it is still not complete at least 1,000 µs after a
+   datagram of a newer frame arrived, or after an IDLE arrived that names that frame
+   or a newer one: an IDLE says every datagram of the frames up to the one it names
+   has left the host, so the lost tail of the last frame before a still picture is
+   late too. The viewer then reports the gap at once (see Reports) and goes on
+   reporting it while it blocks.
 4. When a KEYFRAME, or any frame whose `refFrame` was decoded, becomes decodable,
    every older frame that is not decoded is dropped.
 5. A viewer whose decoder holds nothing it can predict from (at the start, after a
@@ -1510,14 +1522,19 @@ not.
 - It sizes parity from what reports measure: at least 2 shards per block, at least
   the longest run of lost datagrams divided by the blocks, and more as the loss rate
   rises. When loss comes with rising delay it lowers the bitrate instead: parity
-  cannot repair a link that is too slow.
+  cannot repair a link that is too slow. It lowers the bitrate as well when loss
+  stays high with no delay to show for it, because a path whose buffer is shorter
+  than a frame shows that it is too slow only as loss.
 - It skips encoding a frame while the previous one has not left the socket. The
   frame number rises only for frames it sends.
 
 **Sound.** `opus`, 48 kHz, restricted low delay, constant bitrate, one AUDIO
 datagram for each `frameUs` (5,000 µs). `seq` starts at 1 and rises by one for each
 datagram sent. With REDUNDANT, the packet of `seq - 1` follows the primary and fills
-the rest of the datagram; the host adds it on `wifi` and when reports show loss. The
+the rest of the datagram; the host adds it on `wifi` and when reports show loss. A
+viewer plays the primary packet whatever follows it: bytes after the primary without
+REDUNDANT are ignored, and REDUNDANT with nothing after the primary is the primary
+alone. The
 host sends nothing while the PC is silent: a pause in AUDIO is silence, and only a
 jump in `seq` is loss. The viewer plays sound as it arrives through a short buffer
 and never delays a picture to match it. The PC's own speakers keep playing.
@@ -1576,6 +1593,9 @@ accepts any size up to 1,472 at any time.
   so a viewer notices a lost tail and knows the stream is alive. IDLE state 1 says
   the PC is showing a screen that cannot be captured (a secure desktop or a lock
   screen); the picture returns by itself.
+- A stream that carries no picture is sent IDLE every 100 ms for its whole life,
+  with `newestFrame` 0: the PC's silence sends nothing, and a viewer must still be
+  able to tell silence from a stream that has stopped.
 - A viewer that accepted nothing for 1 s treats the stream as stalled and says so;
   after 5 s it reads `GET /api/screen`.
 - A host that accepted nothing from the viewer for 2 s stops sending and encoding
@@ -1605,8 +1625,9 @@ A client that meets a reason it does not know treats it as `stopped`.
 **Limits.** `frameBytes` is at most `stream.maxFrameBytes`, which is at most
 4,669,440 (4096 shards of 1,140 bytes); a frame the encoder returns larger is not
 sent, and the host asks for a smaller keyframe. The first flight carries at most as
-many parity shards as data shards. At most 4 streams are live on a host: in this
-version one picture, and one sound that plays elsewhere.
+many parity shards as data shards, or 2 for each block where that is more: a frame
+of one shard travels with two more that each rebuild it. At most 4 streams are live
+on a host: in this version one picture, and one sound that plays elsewhere.
 
 **Marking.** Both ends mark the lane's datagrams DSCP AF41 (TOS 0x88), which Wi-Fi
 maps to its video class; the 9876 lane keeps EF. Marking is best effort and nothing
@@ -1835,6 +1856,9 @@ Version history:
 - 404 unknown resource (or a session that isn't yours). `/api/screen` answers
   `{"error":"unknownApp"}` or `{"error":"unknownTarget"}` for an id it does not list.
 - 409 protocol version mismatch.
+- 422 `{"error":"nothingPlayable"}` from `PUT /api/screen` when the host can serve
+  nothing the `viewer` it was given can play. Not terminal: another description may
+  be served.
 - 503 shutting down; retry later.
 - 503 `{"error":"tooManySessions"}` from `PUT /api/connections` when the host already
   holds 32 sessions and the caller has none of them; retry later.
