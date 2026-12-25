@@ -1747,6 +1747,32 @@ void testGuardedCoreRules() {
         path.onReport(old, 6'002'000); // 6.001 s -> ignored
         EXPECT(path.roundTripUs() == 5'000U);
     }
+
+    TEST("a stale slowRun does not cut on small frames without a capacity sample as the path "
+         "widens");
+    {
+        BitrateController bitrate({16'666, 6 * MBPS, 2 * MBPS, 150 * MBPS});
+        // Two slow 5 Mbit/s samples set slowRun_ >= 2 and cut to 4.5 Mbit/s.
+        uint64_t t = SECOND_US;
+        for (int i = 0; i < 3; i++) {
+            t += 16'666;
+            bitrate.onFrame({t, 0, false, 5 * MBPS, false, false, 15'000}, 5 * MBPS, 2'000, t);
+        }
+        EXPECT(bitrate.bitsPerSecond() < 5 * MBPS);
+        // Now the path widens, but frames are small (<8 datagrams: no capacity sample, fast
+        // flightUs = 500 us) while the percentile capacity estimate still reads 5 Mbit/s.
+        for (int i = 0; i < 420; i++) {
+            t += 16'666;
+            bitrate.onFrame({t, 0, false, std::nullopt, false, false, 500}, 5 * MBPS, 2'000, t);
+        }
+        EXPECT_TELLING(bitrate.bitsPerSecond() > 6 * MBPS,
+                       "stuck at " << bitrate.bitsPerSecond() / 1e6 << " Mbit/s");
+        // Fast short flights cleared slowRun_, so one later slow sample alone does not cut.
+        const uint64_t beforeOne = bitrate.bitsPerSecond();
+        t += 16'666;
+        bitrate.onFrame({t, 0, false, 5 * MBPS, false, false, 15'000}, 5 * MBPS, 2'000, t);
+        EXPECT(bitrate.bitsPerSecond() >= beforeOne);
+    }
 }
 
 // To stderr, which holds nothing back: when a limit kills the run, the log of a machine

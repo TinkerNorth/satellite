@@ -158,19 +158,26 @@ void BitrateController::cut(std::optional<uint64_t> capacityBps, uint32_t roundT
 }
 
 // The estimate is a percentile of older samples too, so a sample above the rate
-// says that the slow moment it remembers has passed.
+// says that the slow moment it remembers has passed. A frame too small to measure
+// capacity never fires a cut from an older slow run, and a fast short flight clears it.
 bool BitrateController::underMeasuredCapacity(const FrameEvidence& evidence,
                                               std::optional<uint64_t> capacityBps) noexcept {
     if (evidence.capacityAtLeast) {
         slowRun_ = 0;
         return false;
     }
-    if (evidence.capacitySampleBps) {
-        if (*evidence.capacitySampleBps < bitsPerSecond_) {
-            slowRun_++;
-        } else if (!evidence.capacityAtMost) {
+    if (!evidence.capacitySampleBps) {
+        if (evidence.flightUs &&
+            uint64_t{*evidence.flightUs} * PERCENT <
+                uint64_t{limits_.frameIntervalUs} * CLIMB_LIMIT_OF_CAPACITY_PERCENT) {
             slowRun_ = 0;
         }
+        return false;
+    }
+    if (*evidence.capacitySampleBps < bitsPerSecond_) {
+        slowRun_++;
+    } else if (!evidence.capacityAtMost) {
+        slowRun_ = 0;
     }
     return slowRun_ >= SLOW_SAMPLES_TO_CUT && capacityBps && *capacityBps < bitsPerSecond_;
 }
