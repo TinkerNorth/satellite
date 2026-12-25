@@ -1780,13 +1780,14 @@ client's stream clock less its `sendTimeUs`, over the smallest such difference o
   late by more than a frame interval and by more than 10 ms. From then on it reports with
   each frame it completes, and with a datagram that arrives that late a frame interval or
   more after its last report; and at once with the first one that is no longer that late.
-- The host orders no frame, a KEYFRAME included, while the reports show that its
-  datagrams wait on the way for longer than a moment. It goes on as soon as they no
-  longer do, or as soon as everything it sent has arrived. Meanwhile it sends IDLE as for
-  a still picture. Sound is not held.
-- When everything the host sent has arrived and datagrams are still as late, the wait is
-  not of its making: another access point, another route, somebody else's download. The
-  host then counts lateness from there and goes on at the rate it had.
+- The host orders no frame, a KEYFRAME included, while the reports show that its own
+  datagrams queue on the way because the path is slower than the stream. It goes on as
+  soon as they no longer do, or as soon as everything it sent has arrived. Meanwhile it
+  sends IDLE as for a still picture. Sound is not held.
+- A wait that is not of the host's making (another access point, another route, somebody
+  else's download) holds no frame back. The host tells the two apart by how long the path
+  takes for one flight, which `timing` says, and by whether the wait goes when it sends
+  less.
 
 **Whether a frame may go** the host decides in this order: reports come (see below); the
 path keeps up; the viewer keeps up, which a KEYFRAME that was asked for passes; the
