@@ -175,12 +175,13 @@ void testHandshakeGcmAndSrtpInterop() {
 
     pumpHandshake(*client, *server, false);
     EXPECT(server->state() == DtlsTransport::State::Established);
-    EXPECT(server->srtpKeys().has_value());
+    const std::optional<SrtpKeyMaterial>& srvKeys = server->srtpKeys();
+    EXPECT(srvKeys.has_value());
     const auto cliKeys = client->exportClientKeys();
     EXPECT(cliKeys.has_value());
-    if (!server->srtpKeys() || !cliKeys) return;
+    if (!srvKeys || !cliKeys) return;
 
-    const SrtpKeyMaterial& sk = *server->srtpKeys();
+    const SrtpKeyMaterial& sk = *srvKeys;
     EXPECT(sk.profile == SrtpProfile::Aes128Gcm);
     EXPECT(cliKeys->profile == SrtpProfile::Aes128Gcm);
     // Server outbound == Client inbound, and Server inbound == Client outbound.

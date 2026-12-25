@@ -579,6 +579,7 @@ std::optional<BuiltSdpAnswer> buildAnswerSdp(const ParsedSdpOffer& offer,
     if (videoIdx < 0 || chosenH264 == nullptr) return std::nullopt;
 
     const MediaSectionOffer& videoSec = offer.sections[static_cast<size_t>(videoIdx)];
+    if (!videoSec.fingerprint) return std::nullopt;
     BuiltSdpAnswer out;
     out.remoteUfrag = videoSec.iceUfrag;
     out.remotePwd = videoSec.icePwd;
@@ -588,15 +589,19 @@ std::optional<BuiltSdpAnswer> buildAnswerSdp(const ParsedSdpOffer& offer,
     out.videoFeedback = chosenH264->feedback;
     out.videoExtensions = videoSec.extensions;
 
+    uint32_t audioMinPtimeMs = 10;
     if (audioIdx >= 0) {
         const MediaSectionOffer& audioSec = offer.sections[static_cast<size_t>(audioIdx)];
-        out.audioAccepted = true;
-        out.audioMid = audioSec.mid;
-        out.audioPayloadType = audioSec.opus->payloadType;
-        out.audioPtimeMs = pickOpusPtimeMs(audioSec);
-        out.audioInbandFec = audioSec.opus->useInbandFec;
-        out.audioFeedback = audioSec.opus->feedback;
-        out.audioExtensions = audioSec.extensions;
+        if (audioSec.opus) {
+            out.audioAccepted = true;
+            out.audioMid = audioSec.mid;
+            out.audioPayloadType = audioSec.opus->payloadType;
+            out.audioPtimeMs = pickOpusPtimeMs(audioSec);
+            out.audioInbandFec = audioSec.opus->useInbandFec;
+            out.audioFeedback = audioSec.opus->feedback;
+            out.audioExtensions = audioSec.extensions;
+            audioMinPtimeMs = audioSec.opus->minPtimeMs;
+        }
     }
 
     const std::string connIp = formatIPv4Nbo(config.candidateIpv4s.front());
@@ -656,8 +661,7 @@ std::optional<BuiltSdpAnswer> buildAnswerSdp(const ParsedSdpOffer& offer,
             appendLine(sdp, "a=rtcp-mux");
             if (sec.rtcpRsize) appendLine(sdp, "a=rtcp-rsize");
             appendLine(sdp, "a=rtpmap:" + pt + " opus/48000/2");
-            std::string fmtp = "a=fmtp:" + pt +
-                               " minptime=" + std::to_string(sec.opus->minPtimeMs) +
+            std::string fmtp = "a=fmtp:" + pt + " minptime=" + std::to_string(audioMinPtimeMs) +
                                ";stereo=1;sprop-stereo=1";
             if (out.audioInbandFec) fmtp += ";useinbandfec=1";
             appendLine(sdp, fmtp);
