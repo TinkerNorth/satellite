@@ -46,8 +46,10 @@ bool sameData(const RecordData& a, const RecordData& b);
 
 struct Record {
     WireName name;
-    uint32_t ttlS = 0;   // 0: it is no longer so
-    bool unique = false; // all there is of this name and type is in this packet
+    uint32_t ttlS = 0; // 0: it is no longer so
+    // All there is of this name and type is in this packet. Never of a pointer, which is one
+    // of many whatever it says (section 10.2).
+    bool unique = false;
     RecordData data;
 };
 

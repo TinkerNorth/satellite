@@ -368,6 +368,19 @@ void aGoodbyeOfAStrangerSaysNothing() {
     }
 }
 
+void noDeviceIsTheOnlyOne() {
+    TEST("a device that claims the list of all devices for itself does not empty it");
+    Search search;
+    search.hear(Tv().announcement());
+    search.run(10 * SECOND);
+    const Tv tv = another("b", "Bedroom TV");
+    DnsRecord claim = tv.pointer();
+    claim.unique = true;
+    search.hear(dnsPacket({claim}, {tv.words(), tv.service(), tv.where()}));
+    search.run(10 * SECOND);
+    EXPECT_EQ(search.names(), std::string("Bedroom TV;Living room TV;"));
+}
+
 void recordsEndWithTheirTime() {
     TEST("a device nobody hears of again is gone when its records end, after four questions");
     Search search;
@@ -642,6 +655,7 @@ int main() {
         theFirstWithAnIdentifierKeepsIt();
         aDeviceThatLeavesIsGone();
         aGoodbyeOfAStrangerSaysNothing();
+        noDeviceIsTheOnlyOne();
         recordsEndWithTheirTime();
         anAnswerRenewsARecord();
         noRecordHoldsForever();

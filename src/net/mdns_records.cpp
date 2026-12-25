@@ -99,15 +99,16 @@ bool readRecord(View packet, size_t& at, std::vector<Record>& out) {
     const size_t name = readWireName(packet.data(), packet.size(), at, record.name);
     if (name == 0 || packet.size() - at - name < RECORD_FIXED_BYTES) return false;
     const uint8_t* const fixed = packet.data() + at + name;
+    const uint16_t type = readBE16(fixed);
     const uint32_t recordClass = readBE16(fixed + 2);
     const size_t dataSize = readBE16(fixed + 8);
     const size_t dataAt = at + name + RECORD_FIXED_BYTES;
     if (packet.size() - dataAt < dataSize) return false;
     at = dataAt + dataSize;
 
-    record.unique = bits::anySet(recordClass, CACHE_FLUSH_BIT);
+    record.unique = bits::anySet(recordClass, CACHE_FLUSH_BIT) && type != TYPE_PTR;
     record.ttlS = readBE32(fixed + 4);
-    auto data = readData(packet, readBE16(fixed), dataAt, dataSize);
+    auto data = readData(packet, type, dataAt, dataSize);
     if (data && (recordClass & ~bits::u32(CACHE_FLUSH_BIT)) == CLASS_IN) {
         record.data = std::move(*data);
         out.push_back(std::move(record));
