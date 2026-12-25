@@ -11,7 +11,7 @@ namespace satellite::screen {
 
 using DeviceRef = uint32_t; // 0 is no device
 
-enum class SoundTarget : uint8_t { None, Self, Other, Picture };
+enum class SoundTarget : uint8_t { None, Self, Picture };
 
 // Where the picture or the sound is.
 struct Place {
@@ -56,8 +56,9 @@ constexpr SoundRoute routeWithPictureAt(const SoundRoute& route, const Place& pi
     return {};
 }
 
-// `caller` wrote `audio`, and its write left the picture at `picture`.
-constexpr SoundRoute routeAfterWrite(const SoundRoute& route, SoundTarget audio, DeviceRef caller,
+// `caller` wrote `audio`, and its write left the picture at `picture`. A write that says
+// nothing of the sound leaves the route to `routeWithPictureAt`.
+constexpr SoundRoute routeAfterWrite(SoundTarget audio, DeviceRef caller,
                                      const Place& picture) noexcept {
     SoundRoute next;
     switch (audio) {
@@ -68,9 +69,6 @@ constexpr SoundRoute routeAfterWrite(const SoundRoute& route, SoundTarget audio,
         break;
     case SoundTarget::None:
         next = {SoundRouteKind::None, 0};
-        break;
-    case SoundTarget::Other:
-        if (route.kind == SoundRouteKind::Device && route.holder != caller) next = route;
         break;
     }
     return routeWithPictureAt(next, picture);

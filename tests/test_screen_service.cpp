@@ -71,7 +71,7 @@ void testTakeOver() {
     TEST("the first takes only the sound: both streams live, the picture's is the same one");
     const uint32_t shown = second.stream;
     first.follow();
-    EXPECT(first.ask(first.request(PictureTarget::Other, SoundTarget::Self)) == ScreenAnswer::Ok);
+    EXPECT(first.ask(first.request(std::nullopt, SoundTarget::Self)) == ScreenAnswer::Ok);
     EXPECT(first.hears());
     const ScreenDocument kept = second.read();
     EXPECT(kept.view.stream && kept.view.stream->id == shown);
@@ -80,8 +80,7 @@ void testTakeOver() {
     const uint32_t heard = second.viewer->sounds;
 
     TEST("and hands it back: the sound returns on the kept stream");
-    EXPECT(first.ask(first.request(PictureTarget::Other, SoundTarget::Picture)) ==
-           ScreenAnswer::Ok);
+    EXPECT(first.ask(first.request(std::nullopt, SoundTarget::Picture)) == ScreenAnswer::Ok);
     EXPECT(waitUntil([&] { return second.viewer->sounds > heard + 20; }));
     EXPECT_EQ(second.viewer->ends.load(), 0U);
 
@@ -399,8 +398,7 @@ void testLostSoundStaysQuiet() {
         TEST(kicked ? "a phone that had taken a TV's sound is kicked: the TV gains none"
                     : "it goes silent instead: the same");
         ScreenDevice phone(host, "b");
-        EXPECT(phone.ask(phone.request(PictureTarget::Other, SoundTarget::Self)) ==
-               ScreenAnswer::Ok);
+        EXPECT(phone.ask(phone.request(std::nullopt, SoundTarget::Self)) == ScreenAnswer::Ok);
         EXPECT(phone.hears());
         if (kicked) {
             host.sessions.closeSessionsForDevice("b", CLOSE_REASON_KICKED);
@@ -414,8 +412,7 @@ void testLostSoundStaysQuiet() {
         TEST("a write of picture from any client then starts it");
         phone.connect();
         const uint32_t heard = tv.viewer->sounds;
-        EXPECT(host.screen.put(phone.caller,
-                               phone.elsewhere(PictureTarget::Other, SoundTarget::Picture)) ==
+        EXPECT(host.screen.put(phone.caller, phone.elsewhere(std::nullopt, SoundTarget::Picture)) ==
                ScreenAnswer::Ok);
         EXPECT(waitUntil([&] { return tv.viewer->sounds > heard + 20; }));
         EXPECT(tv.read().view.audio == Where::Self);

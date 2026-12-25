@@ -27,7 +27,7 @@ to 5 are unchanged.
   frame is sent, and a viewer whose decoder is slower gets as many as it can show.
 - When the device that plays the PC's sound disconnects, the sound stops. It starts on
   another device only when somebody asks for it there.
-- **The screen API:** `GET` and `PUT /api/screen`, `DELETE /api/screen/apps/{id}`
+- **The screen API:** `GET` and `POST /api/screen`, `DELETE /api/screen/apps/{id}`
   and `GET /api/screen/targets` for paired devices with the grant; `GET /api/screen`,
   `POST /api/screen/stop`, `POST /api/screen/selftest`, a `screen` event and screen
   counters in `/api/debug` for the operator.

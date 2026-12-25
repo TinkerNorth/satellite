@@ -29,50 +29,50 @@ const ScreenDirector::Stream* ScreenDirector::streamOf(DeviceRef device) const n
     return nullptr;
 }
 
-Place ScreenDirector::resolvePicture(DeviceRef caller, const ScreenPut& write) const noexcept {
-    switch (write.video) {
+Place ScreenDirector::pictureAfter(DeviceRef caller, const ScreenPut& write) const noexcept {
+    if (!write.video) return state_.picture;
+    switch (*write.video) {
     case PictureTarget::None:
         break;
     case PictureTarget::Self:
         return {Place::Kind::Device, caller};
     case PictureTarget::Cast:
         return {Place::Kind::Cast, write.cast};
-    case PictureTarget::Other:
-        if (state_.picture.kind == Place::Kind::Device && state_.picture.ref != caller) {
-            return state_.picture;
-        }
-        break;
     }
     return {};
 }
 
 // ---- streams --------------------------------------------------------------------
 
+// `write` leaves `stream`'s device viewing. Whether it is on this stream.
 bool ScreenDirector::canKeep(const Stream* stream, const ScreenPut& write,
                              bool picture) const noexcept {
-    if (stream == nullptr || write.keep == 0 || stream->id != write.keep) return false;
-    // Another viewer has another socket and cannot derive this stream's keys.
-    if (write.viewer &&
-        (write.viewer->port != stream->viewer.port || write.viewer->salt != stream->viewer.salt)) {
+    if (stream == nullptr) return false;
+    // Another viewer has another socket and cannot derive this stream's keys. One that
+    // does not name the stream may have lost its packet numbers.
+    if (write.viewer && (stream->id != write.keep || write.viewer->port != stream->viewer.port ||
+                         write.viewer->salt != stream->viewer.salt)) {
         return false;
     }
+    if (!picture || stream->params.video) return true;
     // A kept stream that gains the picture takes it from the viewer it was made for.
-    return !picture || stream->params.video || pickVideo(stream->viewer, host_);
+    const std::optional<VideoParams> gains = pickVideo(stream->viewer, host_);
+    return gains && (!stream->shape || stream->shape == gains);
 }
 
-PutResult ScreenDirector::buildStream(const std::optional<ViewerDescriptor>& viewer,
-                                      DeviceRef device, uint32_t id, bool picture, bool sound,
-                                      Stream& out) const noexcept {
-    if (!viewer || viewer->port == 0) return PutResult::ViewerNeeded;
-    out = {id, device, *viewer, {}};
-    out.params.cipher = pickCipher(*viewer, host_);
-    out.params.reportEveryFrames = pickReportEveryFrames(viewer->link);
-    out.params.viewerPort = viewer->port;
+PutResult ScreenDirector::buildStream(const ViewerDescriptor& viewer, DeviceRef device, uint32_t id,
+                                      bool picture, bool sound, Stream& out) const noexcept {
+    if (viewer.port == 0) return PutResult::ViewerNeeded;
+    out = {id, device, viewer, {}, {}};
+    out.params.cipher = pickCipher(viewer, host_);
+    out.params.reportEveryFrames = pickReportEveryFrames(viewer.link);
+    out.params.viewerPort = viewer.port;
     if (picture) {
-        out.params.video = pickVideo(*viewer, host_);
+        out.params.video = pickVideo(viewer, host_);
         if (!out.params.video) return PutResult::NothingPlayable;
+        out.shape = out.params.video;
     }
-    if (sound) out.params.audioChannels = soundChannels(*viewer);
+    if (sound) out.params.audioChannels = soundChannels(viewer);
     // A picture without the sound its viewer cannot play is still a picture.
     if (!picture && out.params.audioChannels == 0) return PutResult::NothingPlayable;
     return PutResult::Ok;
@@ -109,7 +109,8 @@ void ScreenDirector::adjustStream(Stream& stream, const Move& move, ScreenEffect
     effect.stream = stream.id;
     effect.device = stream.device;
     if (picture != stream.params.video.has_value()) {
-        stream.params.video = picture ? pickVideo(stream.viewer, host_) : std::nullopt;
+        if (!stream.shape) stream.shape = pickVideo(stream.viewer, host_);
+        stream.params.video = picture ? stream.shape : std::nullopt;
         effect.kind = ScreenEffectKind::SetPicture;
         effect.params = stream.params;
         out.add(effect);
@@ -141,10 +142,10 @@ void ScreenDirector::clearEnded(DeviceRef device) noexcept {
 EndReason ScreenDirector::reasonFor(DeviceRef device, const Move& move) const noexcept {
     if (move.reason != EndReason::None) return move.reason;
     if (device == move.actor) return EndReason::Stopped;
-    const bool pictureTaken =
-        state_.picture.isDevice(device) && move.picture.kind != Place::Kind::None;
-    const bool soundTaken = state_.sound.isDevice(device) && move.sound.kind != Place::Kind::None;
-    return pictureTaken || soundTaken ? EndReason::TakenOver : EndReason::Stopped;
+    // For one that showed the picture it is the picture's: nobody has that when it was
+    // stopped, whoever took the sound.
+    const Place& now = state_.picture.isDevice(device) ? move.picture : move.sound;
+    return now.kind != Place::Kind::None ? EndReason::TakenOver : EndReason::Stopped;
 }
 
 void ScreenDirector::moveCast(const Move& move, ScreenEffects& out) noexcept {
@@ -270,7 +271,13 @@ void ScreenDirector::makeCurrent(AppRef app, uint64_t nowUs, ScreenEffects& out)
 ScreenDirector::PutOutcome ScreenDirector::put(DeviceRef caller, const ScreenPut& write,
                                                uint32_t freshStreamId, uint64_t nowUs) noexcept {
     PutOutcome out;
-    if (!write.app || *write.app >= MAX_APPS || !state_.apps[*write.app].installed) {
+    const Stream* const own = streamOf(caller);
+    const bool asksForSelf = write.video == PictureTarget::Self || write.audio == SoundTarget::Self;
+    if (asksForSelf && !write.viewer && (own == nullptr || own->id != write.keep)) {
+        out.result = PutResult::ViewerNeeded;
+        return out;
+    }
+    if (write.app && (*write.app >= MAX_APPS || !state_.apps[*write.app].installed)) {
         out.result = PutResult::UnknownApp;
         return out;
     }
@@ -278,20 +285,29 @@ ScreenDirector::PutOutcome ScreenDirector::put(DeviceRef caller, const ScreenPut
         out.result = PutResult::UnknownTarget;
         return out;
     }
+    // The last app has just exited, or nobody viewed anything: there is nothing to move.
+    if (!write.app && !state_.app) return out;
     Move move;
     move.actor = caller;
-    move.picture = resolvePicture(caller, write);
-    move.route = routeAfterWrite(state_.route, write.audio, caller, move.picture);
+    move.picture = pictureAfter(caller, write);
+    move.route = write.audio ? routeAfterWrite(*write.audio, caller, move.picture)
+                             : routeWithPictureAt(state_.route, move.picture);
 
     Stream replacement;
     const bool picture = move.picture.isDevice(caller);
     const bool sound = soundPlace(move.route, move.picture).isDevice(caller);
     // A sound that failed may be there again; this is what finds out.
     const bool failedBefore = soundFailed_;
-    const bool asks = write.audio == SoundTarget::Picture || write.audio == SoundTarget::Self;
+    // Who brings the picture somewhere wants what goes with it.
+    const bool bringsPicture =
+        move.picture.kind != Place::Kind::None && move.picture != state_.picture;
+    const bool asks = write.audio ? *write.audio != SoundTarget::None
+                                  : bringsPicture && move.route.kind == SoundRouteKind::Picture;
     if (asks && hostSound_) soundFailed_ = false;
-    if ((picture || sound) && !canKeep(streamOf(caller), write, picture)) {
-        out.result = buildStream(write.viewer, caller, freshStreamId, picture, sound, replacement);
+    if ((picture || sound) && !canKeep(own, write, picture)) {
+        // With no viewer named the stream is one it could have kept, but for its shape.
+        const ViewerDescriptor& viewer = write.viewer ? *write.viewer : own->viewer;
+        out.result = buildStream(viewer, caller, freshStreamId, picture, sound, replacement);
         if (out.result != PutResult::Ok) {
             soundFailed_ = failedBefore;
             return out;
@@ -305,8 +321,9 @@ ScreenDirector::PutOutcome ScreenDirector::put(DeviceRef caller, const ScreenPut
 
     const State before = state_;
     relocate(move, out.effects);
-    makeCurrent(*write.app, nowUs, out.effects);
+    if (write.app) makeCurrent(*write.app, nowUs, out.effects);
     settle(before);
+    out.asksForSound = asks;
     return out;
 }
 
@@ -321,6 +338,8 @@ ScreenDirector::CloseOutcome ScreenDirector::closeApp(DeviceRef caller, std::opt
         out.result = CloseResult::NotClosable;
         return out;
     }
+    // Asked, and it still has time: a person who presses again makes it no longer.
+    if (state_.closing[*app] && nowUs < closeDeadlinesUs_[*app]) return out;
     const State before = state_;
     if (state_.apps[*app].running) {
         ScreenEffect effect;

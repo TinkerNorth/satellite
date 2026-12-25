@@ -429,7 +429,7 @@ struct ScreenDevice {
         connectionId = session.connectionId;
     }
     // One that names no viewer: nothing it asks for is on this device.
-    ScreenRequest elsewhere(PictureTarget video, SoundTarget audio,
+    ScreenRequest elsewhere(std::optional<PictureTarget> video, std::optional<SoundTarget> audio,
                             const std::string& target = {}) const {
         ScreenRequest out;
         out.app = "desktop";
@@ -449,8 +449,8 @@ struct ScreenDevice {
         }
         return relay->hostSide();
     }
-    ScreenRequest request(PictureTarget video = PictureTarget::Self,
-                          SoundTarget audio = SoundTarget::Picture,
+    ScreenRequest request(std::optional<PictureTarget> video = PictureTarget::Self,
+                          std::optional<SoundTarget> audio = SoundTarget::Picture,
                           const std::string& app = "desktop") {
         ScreenRequest out;
         out.app = app;

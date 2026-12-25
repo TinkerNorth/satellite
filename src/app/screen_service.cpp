@@ -279,21 +279,9 @@ ScreenDocument ScreenService::view(const std::string& deviceId) {
     return out;
 }
 
-// The viewer asks for sound and lists none this version sends. A PC with no sound to
-// give is another matter: its picture goes out silent.
-bool ScreenService::asksForSoundItCannotPlayLocked(DeviceRef caller,
-                                                   const ScreenRequest& request) const {
-    const bool wantsSound =
-        request.audio == SoundTarget::Self ||
-        (request.audio == SoundTarget::Picture && request.video == PictureTarget::Self);
-    if (!wantsSound || !request.viewer || request.viewer->maxAudioChannels != 0) return false;
-    const auto kept = streams_.find(request.keep);
-    return kept == streams_.end() || kept->second.device != caller; // keeping ignores `viewer`
-}
-
 ScreenPut ScreenService::resolveLocked(const ScreenRequest& request) const {
     ScreenPut write;
-    write.app = apps_.find(request.app);
+    if (request.app) write.app = apps_.find(*request.app).value_or(UNLISTED_APP);
     write.video = request.video;
     for (const auto& [ref, device] : castKnown_) {
         if (device.target == request.castTarget) write.cast = ref;
@@ -307,37 +295,28 @@ ScreenPut ScreenService::resolveLocked(const ScreenRequest& request) const {
 ScreenAnswer ScreenService::put(const ScreenCaller& caller, const ScreenRequest& request) {
     const uint64_t grant = sessions_.screenGrantOf(caller.deviceId);
     if (grant == 0) return ScreenAnswer::NotGranted;
-    const bool views = request.video == PictureTarget::Self || request.audio == SoundTarget::Self;
+    const bool mayMakeStream = request.viewer || request.video == PictureTarget::Self ||
+                               request.audio == SoundTarget::Self;
     const auto giveUpAt = Clock::now() + ROOM_WAIT;
     PutResult result = PutResult::Ok;
     bool written = false;
     bool soundIsBack = false;
     const auto write = [&]() -> ScreenEffects {
         // Streams that are saying END hold their places for a moment.
-        if (views && !hasRoomLocked()) return {};
+        if (mayMakeStream && !hasRoomLocked()) return {};
         written = true;
         const DeviceRef ref = refOfLocked(caller.deviceId);
         Device& device = devices_[caller.deviceId];
         device.name = caller.name;
         device.pairingKey = caller.pairingKey;
         device.ipv4 = caller.ipv4;
-        const ScreenPut resolved = resolveLocked(request);
-        // An id that is not listed is said first.
-        const bool isListed =
-            resolved.app && (request.video != PictureTarget::Cast || resolved.cast != 0);
-        if (isListed && asksForSoundItCannotPlayLocked(ref, request)) {
-            result = PutResult::NothingPlayable;
-            return {};
-        }
         const ScreenDirector::PutOutcome outcome =
-            director_.put(ref, resolved, freshStreamIdLocked(), nowUs());
+            director_.put(ref, resolveLocked(request), freshStreamIdLocked(), nowUs());
         result = outcome.result;
         if (result == PutResult::Ok) {
             device.grant = grant;
             // It tries again, whatever it was that failed.
-            const bool asks =
-                request.audio == SoundTarget::Picture || request.audio == SoundTarget::Self;
-            if (asks && soundFailed_.exchange(false, std::memory_order_seq_cst)) {
+            if (outcome.asksForSound && soundFailed_.exchange(false, std::memory_order_seq_cst)) {
                 soundUnavailable_.clear();
                 soundIsBack = true;
             }

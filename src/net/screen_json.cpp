@@ -87,7 +87,6 @@ bool readNumber(const Json& from, const char* key, long max, Number& out) {
 std::optional<PictureTarget> readPictureTarget(const std::string& text, std::string& cast) {
     if (text == "none") return PictureTarget::None;
     if (text == "self") return PictureTarget::Self;
-    if (text == "other") return PictureTarget::Other;
     if (!text.starts_with(CAST_PREFIX)) return std::nullopt;
     cast = text;
     return PictureTarget::Cast;
@@ -96,7 +95,6 @@ std::optional<PictureTarget> readPictureTarget(const std::string& text, std::str
 std::optional<SoundTarget> readSoundTarget(const std::string& text) {
     if (text == "none") return SoundTarget::None;
     if (text == "self") return SoundTarget::Self;
-    if (text == "other") return SoundTarget::Other;
     if (text == "picture") return SoundTarget::Picture;
     return std::nullopt;
 }
@@ -323,13 +321,20 @@ JsonOut laneCountersJson(const LaneCounters& counters) {
 
 bool parseScreenRequest(const Json& body, ScreenRequest& out) {
     out = {};
-    out.app = jsonStr(body, "app");
-    const std::optional<PictureTarget> video =
-        readPictureTarget(jsonStr(body, "video"), out.castTarget);
-    const std::optional<SoundTarget> audio = readSoundTarget(jsonStr(body, "audio"));
-    if (out.app.empty() || !video || !audio) return false;
-    out.video = *video;
-    out.audio = *audio;
+    // A value of another type reads as an empty string, which none of the three takes.
+    if (body.contains("app")) {
+        out.app = jsonStr(body, "app");
+        if (out.app->empty()) return false;
+    }
+    if (body.contains("video")) {
+        out.video = readPictureTarget(jsonStr(body, "video"), out.castTarget);
+        if (!out.video) return false;
+    }
+    if (body.contains("audio")) {
+        out.audio = readSoundTarget(jsonStr(body, "audio"));
+        if (!out.audio) return false;
+    }
+    if (!out.app && !out.video && !out.audio) return false;
     if (const auto keep = body.find("keep"); keep != body.end() && !keep->is_null()) {
         // Any other number is an id that is not live, which is not an error.
         if (!keep->is_number_unsigned()) return false;

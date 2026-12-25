@@ -1730,7 +1730,7 @@ void runTheScreen() {
     tv.relay->loseDownPercent = 5;
     const uint32_t seen = tv.viewer->frames;
     EXPECT(waitUntil([&] { return tv.viewer->frames >= seen + 30; }));
-    EXPECT(phone.ask(phone.request(PictureTarget::Other, SoundTarget::Self)) == ScreenAnswer::Ok);
+    EXPECT(phone.ask(phone.request(std::nullopt, SoundTarget::Self)) == ScreenAnswer::Ok);
     EXPECT(phone.hears());
     EXPECT(phone.ask(phone.request(PictureTarget::Self, SoundTarget::Picture, "playnite")) ==
            ScreenAnswer::Ok);

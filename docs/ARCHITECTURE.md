@@ -2262,7 +2262,8 @@ full for 10 ms drops the rest of the batch and counts it in `datagramsNotSent`.
 `ScreenService` keeps the only `ScreenDirector`. A change runs the director under
 `screen.state`, turns its effects into changes of the table and work for the worker,
 and moves the screen epoch. The notice to the clients goes out after the lock is
-released.
+released. A write carries only what a person changed; the director keeps the rest from
+its own state, so a client that read an older one undoes nothing.
 
 It implements `IScreenSessionsPort`, through which `SessionService` tells it, outside
 its own locks, that sessions ended or a grant was lost. Every way a session ends

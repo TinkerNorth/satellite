@@ -268,7 +268,7 @@ void testFullFlow() {
     ScreenDevice tv(host, "tv");
     ScreenDevice phone(host, "phone");
     EXPECT(tv.play() == ScreenAnswer::Ok && tv.sees(30));
-    EXPECT(phone.ask(phone.request(PictureTarget::Other, SoundTarget::Self)) == ScreenAnswer::Ok);
+    EXPECT(phone.ask(phone.request(std::nullopt, SoundTarget::Self)) == ScreenAnswer::Ok);
     EXPECT(phone.hears());
     tv.relay->loseDownPercent = 3;
     const uint32_t frames = tv.viewer->frames;

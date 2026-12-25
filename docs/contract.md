@@ -1383,7 +1383,8 @@ the host cannot serve: it can encode none of the listed codecs at a size that vi
 takes, or the write would leave this device with the sound alone and `opus` is not listed
 or the PC has no sound to give. The host looks for its sound again whenever its sound
 devices change and at every write that asks for the sound, so the same press can work a
-moment later. A write that shows the picture on this device is served without a sound, and
+moment later. A write that brings the picture to another place asks for the sound that
+goes with it, whether it says so or not. A write that shows the picture on this device is served without a sound, and
 its answer then has `audio.on` `none`. A refused write changes nothing.
 
 The answer is 200 with the state as `GET` writes it. The host converges before it

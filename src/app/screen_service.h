@@ -65,11 +65,12 @@ struct ScreenCaller {
     uint32_t ipv4 = 0; // network byte order
 };
 
+// What a person changed (docs/contract.md, "Write"). A part that is left out stays.
 struct ScreenRequest {
-    std::string app;
-    PictureTarget video = PictureTarget::None;
+    std::optional<std::string> app;
+    std::optional<PictureTarget> video;
     std::string castTarget; // for PictureTarget::Cast
-    SoundTarget audio = SoundTarget::None;
+    std::optional<SoundTarget> audio;
     uint32_t keep = 0;
     std::optional<ViewerDescriptor> viewer;
 };
@@ -230,7 +231,6 @@ class ScreenService final : public IScreenSessionsPort {
     uint32_t freshStreamIdLocked() const;
     void applyLocked(const ScreenEffects& effects);
     void makeStreamLocked(const ScreenEffect& effect);
-    bool asksForSoundItCannotPlayLocked(DeviceRef caller, const ScreenRequest& request) const;
     ScreenPut resolveLocked(const ScreenRequest& request) const;
     ScreenEffects endSessionLocked(const EndedSession& session, SessionEnding how);
     bool hasRoomLocked() const;

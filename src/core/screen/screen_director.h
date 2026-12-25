@@ -28,6 +28,7 @@ namespace satellite::screen {
 using AppRef = uint8_t;
 inline constexpr AppRef DESKTOP_APP = 0;
 inline constexpr size_t MAX_APPS = 16;
+inline constexpr AppRef UNLISTED_APP = 0xFF; // an id the host does not list
 
 struct AppPresence {
     bool installed = false; // listed: found on this PC now
@@ -40,13 +41,14 @@ using AppFlags = std::array<bool, MAX_APPS>;
 
 using CastRef = uint32_t; // 0 is no Cast device
 
-enum class PictureTarget : uint8_t { None, Self, Other, Cast };
+enum class PictureTarget : uint8_t { None, Self, Cast };
 
+// What a person changed. A part that is left out stays as it is.
 struct ScreenPut {
-    std::optional<AppRef> app; // nothing: an id the host does not list
-    PictureTarget video = PictureTarget::None;
+    std::optional<AppRef> app; // may be UNLISTED_APP
+    std::optional<PictureTarget> video;
     CastRef cast = 0; // for PictureTarget::Cast; 0: a target the host does not list
-    SoundTarget audio = SoundTarget::None;
+    std::optional<SoundTarget> audio;
     uint32_t keep = 0;
     std::optional<ViewerDescriptor> viewer;
 };
@@ -139,6 +141,7 @@ class ScreenDirector {
 
     struct PutOutcome {
         PutResult result = PutResult::Ok;
+        bool asksForSound = false; // so one that failed is tried again
         ScreenEffects effects;
     };
     // `freshStreamId` is a new random id, used if the write makes a stream: not 0
@@ -150,8 +153,8 @@ class ScreenDirector {
         ScreenEffects effects;
     };
     // Asks a running app to close and changes nothing else: what stops, stops when
-    // the app has gone. One that is current and still starting stops being current,
-    // and everything stops with `Closed`.
+    // the app has gone. One that is closing already is not asked again. One that is current and
+    // still starting stops being current, and everything stops with `Closed`.
     CloseOutcome closeApp(DeviceRef caller, std::optional<AppRef> app, uint64_t nowUs) noexcept;
 
     // An app that is no longer installed has exited, as far as the screen goes.
@@ -201,6 +204,9 @@ class ScreenDirector {
         DeviceRef device = 0;
         ViewerDescriptor viewer;
         StreamParams params;
+        // The picture it was first given. It carries no other, also after a while
+        // without one.
+        std::optional<VideoParams> shape;
         bool operator==(const Stream&) const = default;
     };
     struct Ended {
@@ -242,12 +248,12 @@ class ScreenDirector {
         const Stream* replacement = nullptr; // the actor's new stream
     };
 
-    Place resolvePicture(DeviceRef caller, const ScreenPut& write) const noexcept;
+    Place pictureAfter(DeviceRef caller, const ScreenPut& write) const noexcept;
     Stream* streamOf(DeviceRef device) noexcept;
     const Stream* streamOf(DeviceRef device) const noexcept;
     bool canKeep(const Stream* stream, const ScreenPut& write, bool picture) const noexcept;
-    PutResult buildStream(const std::optional<ViewerDescriptor>& viewer, DeviceRef device,
-                          uint32_t id, bool picture, bool sound, Stream& out) const noexcept;
+    PutResult buildStream(const ViewerDescriptor& viewer, DeviceRef device, uint32_t id,
+                          bool picture, bool sound, Stream& out) const noexcept;
 
     bool soundPlays() const noexcept { return hostSound_ && !soundFailed_; }
     uint8_t soundChannels(const ViewerDescriptor& viewer) const noexcept;

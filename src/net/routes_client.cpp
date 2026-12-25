@@ -794,7 +794,7 @@ static void screenStateRoute(const RouteServices& services, const Request& req, 
     replyScreenState(*services.screen, auth.deviceId, req, res);
 }
 
-static void putScreenRoute(const RouteServices& services, const Request& req, Response& res) {
+static void writeScreenRoute(const RouteServices& services, const Request& req, Response& res) {
     using satellite::screen::ScreenAnswer;
     if (!g_appRunning) {
         replyError(res, 503, "shutting down");
@@ -805,7 +805,9 @@ static void putScreenRoute(const RouteServices& services, const Request& req, Re
     Json body;
     satellite::screen::ScreenRequest request;
     if (!jsonRequestBody(req.body, body) || !satellite::screen::parseScreenRequest(body, request)) {
-        replyError(res, 400, "app, video and audio are required; viewer must describe the viewer");
+        replyError(res, 400,
+                   "at least one of app, video and audio is required, each with a known value; "
+                   "viewer must describe the viewer");
         return;
     }
     satellite::screen::ScreenCaller caller{auth.deviceId, auth.device.name, auth.pairingKey,
@@ -864,8 +866,8 @@ static void registerScreenRoutes(httplib::Server& server, const RouteServices& s
     server.Get("/api/screen", [services](const Request& req, Response& res) {
         screenStateRoute(services, req, res);
     });
-    server.Put("/api/screen", [services](const Request& req, Response& res) {
-        putScreenRoute(services, req, res);
+    server.Post("/api/screen", [services](const Request& req, Response& res) {
+        writeScreenRoute(services, req, res);
     });
     server.Delete(R"(/api/screen/apps/([^/]+))", [services](const Request& req, Response& res) {
         closeAppRoute(services, req, res);

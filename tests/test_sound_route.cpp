@@ -36,37 +36,25 @@ void testWhereItIs() {
 
 void testWrites() {
     TEST("a write of picture: the route is picture");
-    for (const SoundRoute& route : ROUTES) {
-        for (const Place& picture : PLACES) {
-            EXPECT(routeAfterWrite(route, SoundTarget::Picture, PHONE, picture) == WITH_PICTURE);
-        }
+    for (const Place& picture : PLACES) {
+        EXPECT(routeAfterWrite(SoundTarget::Picture, PHONE, picture) == WITH_PICTURE);
     }
 
     TEST("a write of self that leaves the picture on the same device: the route is picture");
-    EXPECT(routeAfterWrite(OFF, SoundTarget::Self, PHONE, ON_PHONE) == WITH_PICTURE);
+    EXPECT(routeAfterWrite(SoundTarget::Self, PHONE, ON_PHONE) == WITH_PICTURE);
 
     TEST("a write of self with the picture elsewhere or nowhere: the route is that device");
     for (const Place& picture : {NOWHERE, ON_TV, ON_CAST}) {
-        EXPECT(routeAfterWrite(heldBy(TABLET), SoundTarget::Self, PHONE, picture) == heldBy(PHONE));
+        EXPECT(routeAfterWrite(SoundTarget::Self, PHONE, picture) == heldBy(PHONE));
     }
 
     TEST("a write of none while a picture shows: the route is none");
     for (const Place& picture : {ON_PHONE, ON_TV, ON_CAST}) {
-        EXPECT(routeAfterWrite(WITH_PICTURE, SoundTarget::None, PHONE, picture) == OFF);
+        EXPECT(routeAfterWrite(SoundTarget::None, PHONE, picture) == OFF);
     }
 
     TEST("a write of none with the picture nowhere: the route is picture");
-    EXPECT(routeAfterWrite(heldBy(PHONE), SoundTarget::None, PHONE, NOWHERE) == WITH_PICTURE);
-
-    TEST("a write of other while another device holds the sound: the route is unchanged");
-    for (const Place& picture : {NOWHERE, ON_PHONE, ON_CAST}) {
-        EXPECT(routeAfterWrite(heldBy(TV), SoundTarget::Other, PHONE, picture) == heldBy(TV));
-    }
-
-    TEST("a write of other with nobody holding the sound, or the writer: the route is picture");
-    for (const SoundRoute& route : {WITH_PICTURE, OFF, heldBy(PHONE)}) {
-        EXPECT(routeAfterWrite(route, SoundTarget::Other, PHONE, ON_TV) == WITH_PICTURE);
-    }
+    EXPECT(routeAfterWrite(SoundTarget::None, PHONE, NOWHERE) == WITH_PICTURE);
 }
 
 void testMovesByItself() {
@@ -88,7 +76,11 @@ void testMovesByItself() {
 
     TEST("the picture comes to the device that holds the sound: picture");
     EXPECT(routeWithPictureAt(heldBy(PHONE), ON_PHONE) == WITH_PICTURE);
-    EXPECT(routeAfterWrite(heldBy(PHONE), SoundTarget::Other, TV, ON_PHONE) == WITH_PICTURE);
+
+    TEST("the picture moves and the holder is another device: it keeps the sound");
+    for (const Place& picture : {NOWHERE, ON_TV, ON_CAST}) {
+        EXPECT(routeWithPictureAt(heldBy(PHONE), picture) == heldBy(PHONE));
+    }
 
     TEST("nothing that is not a write puts the sound on a device that did not have it");
     for (const SoundRoute& route : ROUTES) {

@@ -153,13 +153,13 @@ struct Phone {
     Answer get(const char* path = "/api/screen", const char* language = "en") const {
         return read(pc.client.client().Get(path, auth(language)));
     }
-    Answer put(const std::string& body) const {
-        return read(pc.client.client().Put("/api/screen", auth(), body, JSON_TYPE));
+    Answer write(const std::string& body) const {
+        return read(pc.client.client().Post("/api/screen", auth(), body, JSON_TYPE));
     }
     Answer close(const std::string& app) const {
         return read(pc.client.client().Delete("/api/screen/apps/" + app, auth()));
     }
-    Answer stop() { return ask(body("none", "none")); }
+    Answer stop() { return ask(R"({"video":"none"})"); }
 
     std::string body(const char* video = "self", const char* audio = "picture") {
         if (!relay) {
@@ -167,8 +167,9 @@ struct Phone {
             relay = std::make_unique<LossyRelay>(pc.host.socket.port());
             relay->setViewerPort(socket.port());
         }
-        std::string out = R"({"app":"desktop","video":")" + std::string(video) + R"(","audio":")" +
-                          audio + R"(",)";
+        std::string out = R"({"app":"desktop",)";
+        if (video != nullptr) out += R"("video":")" + std::string(video) + R"(",)";
+        if (audio != nullptr) out += R"("audio":")" + std::string(audio) + R"(",)";
         if (stream != 0) out += R"("keep":)" + std::to_string(stream) + ",";
         return out + R"("viewer":{"port":)" + std::to_string(relay->hostSide()) + R"(,"salt":")" +
                hexEncode(salt.data(), salt.size()) + R"(")" +
@@ -179,7 +180,7 @@ struct Phone {
                R"("aead":["chacha20poly1305"],"link":"ethernet"}})";
     }
     Answer ask(const std::string& what) {
-        const Answer answer = put(what);
+        const Answer answer = write(what);
         if (answer.status == 200) follow(answer.json);
         return answer;
     }
@@ -224,7 +225,7 @@ void testWhoMayAsk() {
     for (const char* path : {"/api/screen", "/api/screen/targets"}) {
         EXPECT_EQ(read(cli.Get(path)).status, 401);
     }
-    EXPECT_EQ(read(cli.Put("/api/screen", "{}", JSON_TYPE)).status, 401);
+    EXPECT_EQ(read(cli.Post("/api/screen", "{}", JSON_TYPE)).status, 401);
     EXPECT_EQ(read(cli.Delete("/api/screen/apps/desktop")).status, 401);
 
     TEST("switched off, or with no session: 403 SCREEN_NOT_GRANTED from every screen route");
@@ -236,7 +237,7 @@ void testWhoMayAsk() {
     const auto allRefused = [&] {
         refused(phone.get());
         refused(phone.get("/api/screen/targets"));
-        refused(phone.put(R"({"app":"desktop","video":"none","audio":"none"})"));
+        refused(phone.write(R"({"app":"desktop"})"));
         refused(phone.close("desktop"));
     };
     allRefused();
@@ -309,9 +310,9 @@ void testTheDocument() {
     EXPECT_EQ(jsonStr(ended, "app"), std::string("desktop"));
     EXPECT_EQ(jsonInt(ended, "epoch"), jsonInt(after.json, "epoch"));
 
-    TEST("a PUT that stops this device's own picture: END says stopped, the state no ending");
+    TEST("a write that stops this device's own picture: END says stopped, the state no ending");
     EXPECT(phone.shows());
-    const Answer stopped = phone.ask(phone.body("none", "none"));
+    const Answer stopped = phone.stop();
     EXPECT(has(stopped.body, R"("ended":null)"));
     EXPECT(phone.wasTold(EndReason::Stopped));
 
@@ -362,8 +363,11 @@ void testClosingAnApp() {
     EXPECT(has(phone.get().body,
                R"("ended":{"reason":"appExited","what":"picture","app":"dev:editor")"));
 
-    TEST("the screen itself cannot be deleted");
+    TEST("the screen itself cannot be deleted, and is written with POST alone");
     EXPECT_EQ(read(pc.client.client().Delete("/api/screen", phone.auth())).status, 404);
+    EXPECT_EQ(
+        read(pc.client.client().Put("/api/screen", phone.auth(), phone.body(), JSON_TYPE)).status,
+        404);
 }
 
 void testRefusedWrites() {
@@ -391,7 +395,16 @@ void testRefusedWrites() {
         "[]",
         "{",
         "",
-        without(R"("app":"desktop",)", ""),
+        "{}",
+        R"({"keep":7})",
+        R"({"app":""})",
+        R"({"app":null,"video":"none"})",
+        R"({"app":7,"video":"none"})",
+        R"({"video":"other"})",
+        R"({"audio":"other"})",
+        R"({"audio":"none","video":null})",
+        R"({"video":"self"})",
+        R"({"audio":"self","keep":7})",
         without(R"("video":"self")", R"("video":"here")"),
         without(R"("video":"self")", R"("video":true)"),
         without(R"("audio":"picture")", R"("audio":"cast:1")"),
@@ -402,23 +415,62 @@ void testRefusedWrites() {
         without(R"("refreshHz":120)", R"("refreshHz":99999999999)"),
         without(R"("viewer":{)", R"("viewer":{"port":0,"p":{},"q":{)") + "}",
     };
-    for (const std::string& body : malformed) EXPECT_EQ(phone.put(body).status, 400);
+    for (const std::string& body : malformed) EXPECT_EQ(phone.write(body).status, 400);
 
     TEST("an id the state does not list: 404, by what it was");
-    const Answer app = phone.put(without(R"("app":"desktop")", R"("app":"C:\\game.exe")"));
+    const Answer app = phone.write(without(R"("app":"desktop")", R"("app":"C:\\game.exe")"));
     EXPECT_EQ(app.status, 404);
     EXPECT_EQ(app.body, std::string(R"({"error":"unknownApp"})"));
-    const Answer cast = phone.put(without(R"("video":"self")", R"("video":"cast:8f3a")"));
+    const Answer cast = phone.write(without(R"("video":"self")", R"("video":"cast:8f3a")"));
     EXPECT_EQ(cast.status, 404);
     EXPECT_EQ(cast.body, std::string(R"({"error":"unknownTarget"})"));
 
     TEST("a viewer that can play nothing this PC makes: 422");
-    const Answer nothing = phone.put(without(R"("codec":"h264")", R"("codec":"vp9")"));
+    const Answer nothing = phone.write(without(R"("codec":"h264")", R"("codec":"vp9")"));
     EXPECT_EQ(nothing.status, 422);
     EXPECT_EQ(nothing.body, std::string(R"({"error":"nothingPlayable"})"));
-    EXPECT_EQ(phone.put(without(R"(["opus"])", R"(["flac"])")).status, 422);
+    std::string sound = without(R"(["opus"])", R"(["flac"])");
+    const std::string mute = sound;
+    sound.replace(sound.find(R"("video":"self","audio":"picture")"), 32, R"("audio":"self")");
+    EXPECT_EQ(phone.write(sound).status, 422);
     EXPECT_EQ(jsonInt(phone.get().json, "epoch"), before);
     EXPECT_EQ(pc.host.screen.streamCount(), size_t{0});
+
+    TEST("a picture for a viewer that plays no sound this PC makes: served without one");
+    const Answer silent = phone.write(mute);
+    EXPECT_EQ(silent.status, 200);
+    EXPECT(has(silent.body, R"("video":{"on":"self"},"audio":{"on":"none","route":"picture"})"));
+}
+
+void testWritesOfOnePart() {
+    TEST("with no app and none named: 200 with the state, and nothing changes");
+    Pc pc;
+    Phone phone(pc, "a");
+    const Answer idle = phone.get();
+    for (const char* part :
+         {R"({"audio":"none"})", R"({"video":"none"})", R"({"audio":"picture"})"}) {
+        const Answer same = phone.write(part);
+        EXPECT_EQ(same.status, 200);
+        EXPECT_EQ(same.body, idle.body);
+    }
+
+    TEST("a mute, a sound again and a tile: each says one thing, and the stream goes on");
+    EXPECT(phone.shows());
+    const uint32_t stream = phone.stream;
+    pc.host.apps.set({{"dev:editor", "dev", "Editor", true}});
+    EXPECT(waitUntil([&] { return has(phone.get().body, "dev:editor"); }));
+    const std::string calls = pc.host.apps.calls();
+    const Answer muted = phone.ask(R"({"audio":"none"})");
+    EXPECT(has(muted.body, R"("video":{"on":"self"},"audio":{"on":"none","route":"none"})"));
+    EXPECT(has(muted.body, R"("app":{"id":"desktop","state":"running"})"));
+    const Answer heard = phone.ask(R"({"audio":"picture"})");
+    EXPECT(has(heard.body, R"("audio":{"on":"self","route":"picture"})"));
+    EXPECT_EQ(pc.host.apps.calls(), calls);
+    const Answer tile = phone.ask(R"({"app":"dev:editor"})");
+    EXPECT(has(tile.body, R"("app":{"id":"dev:editor","state":"running"})"));
+    EXPECT(has(tile.body, R"("video":{"on":"self"},"audio":{"on":"self","route":"picture"})"));
+    EXPECT_EQ(phone.stream, stream);
+    EXPECT_EQ(phone.viewer->ends.load(), 0U);
 }
 
 void testTwoDevices() {
@@ -448,7 +500,7 @@ void testTwoDevices() {
     TEST("the first takes the sound; the picture's stream is the one it was");
     const uint32_t kept = second.stream;
     first.stream = 0;
-    const Answer sound = first.ask(first.body("other", "self"));
+    const Answer sound = first.ask(first.body(nullptr, "self"));
     EXPECT(has(sound.body, R"("video":{"on":"other"},"audio":{"on":"self","route":"device"})"));
     EXPECT(waitUntil([&] { return first.viewer->sounds > 20; }));
     const Answer silent = second.get();
@@ -466,7 +518,7 @@ void testTwoDevices() {
     first.connect();
     const Answer lost = first.get();
     EXPECT(has(lost.body, R"("ended":{"reason":"sessionClosed","what":"sound")"));
-    EXPECT_EQ(first.put(R"({"app":"desktop","video":"other","audio":"picture"})").status, 200);
+    EXPECT_EQ(first.write(R"({"audio":"picture"})").status, 200);
     second.follow(second.get().json);
     EXPECT_EQ(second.stream, kept);
     const uint32_t heard = second.viewer->sounds;
@@ -474,7 +526,7 @@ void testTwoDevices() {
 
     TEST("a targets read and a refused write say nothing of the other either");
     tellsNothing(first.get("/api/screen/targets").body, second, saltOfSecond, second.stream);
-    tellsNothing(first.put("{}").body, second, saltOfSecond, second.stream);
+    tellsNothing(first.write("{}").body, second, saltOfSecond, second.stream);
 }
 
 void testEveryDoor() {
@@ -694,6 +746,7 @@ int main() {
         testTheDocument();
         testClosingAnApp();
         testRefusedWrites();
+        testWritesOfOnePart();
         testTwoDevices();
         testEveryDoor();
         testAppsStayPrivate();
