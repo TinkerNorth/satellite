@@ -12,7 +12,7 @@
 #include <array>
 #include <cstring>
 
-namespace satellite::net {
+namespace satellite::cast {
 
 namespace {
 
@@ -236,4 +236,4 @@ std::optional<std::span<const uint8_t>> CastQuerier::hear() {
     return std::nullopt;
 }
 
-} // namespace satellite::net
+} // namespace satellite::cast

@@ -14,6 +14,8 @@
 #include <vector>
 
 using namespace satellite::net;
+using satellite::cast::addressesToAskOn;
+using satellite::cast::CastQuerier;
 using namespace std::chrono_literals;
 using satellite::formatIPv4Nbo;
 using satellite::parseIPv4Nbo;

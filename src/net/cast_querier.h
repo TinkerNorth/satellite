@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-namespace satellite::net {
+namespace satellite::cast {
 
 // Where to ask, as addresses in network order: on the interface the operator chose, or on
 // all when none is chosen or that one is not there; and with `loopback` on this PC itself.
@@ -57,4 +57,4 @@ class CastQuerier {
     int errorsInARow_ = 0;
 };
 
-} // namespace satellite::net
+} // namespace satellite::cast
