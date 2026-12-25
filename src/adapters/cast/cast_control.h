@@ -17,6 +17,7 @@
 #include "net/cast_search.h"
 #include "net/socket_wait.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -60,6 +61,9 @@ class CastControl final : public screen::ICastPort, public ICastAnswers {
     void addCandidate(screen::CastRef device, std::string stream, IceCandidate candidate) override;
     void loseStream(screen::CastRef device, std::string stream) override;
 
+    // How often the thread woke, for the test that it sleeps.
+    uint64_t turns() const noexcept { return turns_.load(std::memory_order_relaxed); }
+
   private:
     class Duty;
 
@@ -100,6 +104,7 @@ class CastControl final : public screen::ICastPort, public ICastAnswers {
     // number of another.
     CastRoster roster_;
     net::SocketWait wait_;
+    std::atomic<uint64_t> turns_{0};
     std::thread thread_;
 };
 

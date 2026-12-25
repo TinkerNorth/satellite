@@ -29,7 +29,9 @@ struct ScreenHostCallbacks {
 // Owns the ports and the socket, for as long as the screen service that uses them.
 class ScreenHostPorts {
   public:
-    static ScreenHostPorts forThisRun(ILogPort* log = nullptr, ScreenHostCallbacks callbacks = {});
+    // `cast` is null where there is none.
+    static ScreenHostPorts forThisRun(std::unique_ptr<ICastPort> cast = nullptr,
+                                      ILogPort* log = nullptr, ScreenHostCallbacks callbacks = {});
     static ScreenHostPorts make(bool synthetic, ILogPort* log = nullptr,
                                 ScreenHostCallbacks callbacks = {});
     static ScreenHostPorts

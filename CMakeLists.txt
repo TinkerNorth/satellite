@@ -1682,7 +1682,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
 
     # The screen's owner over the same lane, with the real session service; and the lane's
     # two threads under it, counted.
-    foreach(service_test IN ITEMS test_screen_service test_screen_hot_threads test_screen_cast)
+    foreach(service_test IN ITEMS test_screen_service test_screen_hot_threads)
         satellite_add_pure_test(${service_test}
             tests/${service_test}.cpp
             src/app/screen_host.cpp
@@ -2758,11 +2758,10 @@ if(SATELLITE_VERSION_DISPLAY MATCHES "-dev$")
 endif()
 
 # The Cast sender: finding Cast devices, proving that one is genuine, and speaking to the
-# receiver on it. Compiled once, with the app's own flags; the app and every test of it
-# link the library. Gated like OpenSSL, which nothing else in the tests needs.
+# receiver on it. Added here to the app, to what the tests share and to the target that
+# measures the locks. Where there is no app nothing has looked for OpenSSL.
 if(TARGET satellite)
-    add_library(satellite_cast STATIC
-        src/adapters/cast/cast_control.cpp
+    set(SATELLITE_CAST_SOURCES
         src/core/cast/proto_wire.cpp
         src/core/cast/cast_message.cpp
         src/core/cast/cast_session.cpp
@@ -2779,31 +2778,44 @@ if(TARGET satellite)
         src/net/cast_roster.cpp
         src/net/cast_search.cpp
         src/net/cast_visit.cpp
-        src/net/mdns_protocol.cpp
         src/net/mdns_records.cpp
         src/net/socket_wait.cpp
+        src/adapters/cast/cast_control.cpp
     )
-    target_include_directories(satellite_cast PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    satellite_use_platform_headers(satellite_cast)
-    get_target_property(SATELLITE_APP_COMPILE_OPTIONS satellite COMPILE_OPTIONS)
-    target_compile_options(satellite_cast PRIVATE ${SATELLITE_APP_COMPILE_OPTIONS})
-    target_link_libraries(satellite_cast PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
-    target_link_libraries(satellite PRIVATE satellite_cast)
+    target_sources(satellite PRIVATE ${SATELLITE_CAST_SOURCES} src/app/cast_host.cpp)
+    target_sources(satellite_test_shared PRIVATE
+        ${SATELLITE_CAST_SOURCES} src/net/mdns_protocol.cpp)
+    # The headers alone: what a test links is the test's own.
+    target_include_directories(satellite_test_shared SYSTEM PRIVATE
+        $<TARGET_PROPERTY:OpenSSL::SSL,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_sources(test_lock_laws PRIVATE
+        ${SATELLITE_CAST_SOURCES} src/net/mdns_protocol.cpp)
 
-    foreach(cast_test IN ITEMS test_cast_message test_cast_auth_messages
-            test_cast_certificates test_cast_device_auth test_cast_development
-            test_mdns_records test_cast_directory test_cast_roster test_cast_platform_messages
-            test_cast_receiver_messages test_cast_session test_socket_wait test_cast_querier
-            test_cast_search test_cast_link test_cast_visit test_cast_control)
+    set(SATELLITE_CAST_TESTS
+        test_cast_message test_cast_auth_messages test_cast_certificates test_cast_device_auth
+        test_cast_development test_mdns_records test_cast_directory test_cast_roster
+        test_cast_platform_messages test_cast_receiver_messages test_cast_session
+        test_socket_wait test_cast_querier test_cast_search test_cast_link test_cast_visit
+        test_cast_control test_cast_host
+    )
+    foreach(cast_test IN LISTS SATELLITE_CAST_TESTS)
         satellite_add_pure_test(${cast_test} tests/${cast_test}.cpp)
         satellite_use_platform_headers(${cast_test})
-        target_link_libraries(${cast_test} PRIVATE satellite_cast)
     endforeach()
-    target_sources(test_cast_session PRIVATE src/core/screen/media_wire.cpp)
-    # The screen's owner with this port, beside the other tests of it.
-    target_link_libraries(test_screen_cast PRIVATE satellite_cast)
+    target_sources(test_cast_host PRIVATE src/app/cast_host.cpp)
+    # The screen's owner with this port, as test_screen_service has it with the others.
+    satellite_add_pure_test(test_screen_cast tests/test_screen_cast.cpp
+        src/app/screen_service.cpp ${SATELLITE_SESSION_SOURCES})
+    satellite_use_platform_headers(test_screen_cast)
+    satellite_link_opus(test_screen_cast)
+    satellite_link_sodium(test_screen_cast)
+    foreach(cast_test IN LISTS SATELLITE_CAST_TESTS
+            ITEMS test_screen_cast test_lock_laws test_idle_wakeups)
+        target_link_libraries(${cast_test} PRIVATE
+            OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+    endforeach()
     foreach(cast_test IN ITEMS test_cast_search test_cast_link test_cast_visit test_cast_control
-            test_screen_cast)
+            test_screen_cast test_lock_laws test_idle_wakeups)
         target_sources(${cast_test} PRIVATE tests/fake_cast_device.cpp)
     endforeach()
     foreach(cast_test IN ITEMS test_cast_certificates test_mdns_records test_cast_directory)
@@ -2811,7 +2823,7 @@ if(TARGET satellite)
             CAST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/cast")
     endforeach()
 endif()
-if(SATELLITE_FUZZ AND TARGET satellite_cast)
+if(SATELLITE_FUZZ AND TARGET satellite)
     satellite_add_media_fuzz(fuzz_cast_message ../cast_corpus/message
         src/core/cast/proto_wire.cpp src/core/cast/cast_message.cpp)
     satellite_add_media_fuzz(fuzz_cast_auth ../cast_corpus/auth

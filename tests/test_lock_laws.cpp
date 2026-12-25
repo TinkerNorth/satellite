@@ -64,6 +64,7 @@
 #include <vector>
 
 #include "core/role_owned.h"
+#include "cast_loopback.h"
 #include "screen_host_fixture.h"
 #include "test_util.h"
 
@@ -1751,6 +1752,48 @@ void runTheScreen() {
     EXPECT(waitUntil([&] { return host.socket.port() == 0; }));
 }
 
+// The same screen with the real Cast port: a TV is found and proves what it is, a picture
+// goes there, its sound is turned off, and the TV is cut off.
+void runTheCastSender() {
+    using namespace satellite::cast;
+    using namespace satellite::cast::test;
+    using namespace satellite::screen;
+    using namespace satellite::screen::test;
+    const ScopedThreadRole starter(ThreadRole::Gui); // it stops the service as well
+    const Keys keys;
+    const uint16_t mdnsPort = quietPort();
+    const auto media = std::make_shared<RecordedMedia>();
+    CastControl control(loopbackSetup(Proof(keys).anchors(), mdnsPort, media));
+    ScreenHostFixture host({}, {}, &control);
+    host.screen.start();
+    FakeTv tv(keys, mdnsPort);
+    const ScopedThreadRole role(ThreadRole::HttpClient);
+    ScreenDevice phone(host, "law-sender");
+    TEST("cast law: a TV is found, shows the picture, and is lost");
+    std::vector<CastDevice> found;
+    EXPECT(waitUntil([&] {
+        found = host.screen.castTargets(0).found;
+        return !found.empty();
+    }));
+    if (found.empty()) return;
+    const auto show = [&](SoundTarget sound) {
+        return phone.ask(phone.elsewhere(PictureTarget::Cast, sound, found[0].target)) ==
+               ScreenAnswer::Ok;
+    };
+    EXPECT(show(SoundTarget::Picture));
+    EXPECT(waitUntil([&] { return media->given().size() == 2; }));
+    const auto answer = [&] { media->listener()->answer(found[0].ref, "s-1", "v=0 from the PC"); };
+    std::thread(answer).join(); // on a thread of the media's, as it will come
+    EXPECT(waitUntil([&] {
+        const std::optional<CastPicture> picture = host.screen.overview().castPicture;
+        return picture && picture->standing == CastStanding::Showing;
+    }));
+    EXPECT(show(SoundTarget::None));
+    EXPECT(waitUntil([&] { return media->given().size() == 3; }));
+    tv.cutLink();
+    EXPECT(waitUntil([&] { return phone.endedWith() == EndReason::ViewerLost; }));
+}
+
 void expectTheRoleTakesNoLock(const lockstats::Snapshot& snap, ThreadRole role, const char* law,
                               const std::string& name) {
     TEST(name);
@@ -1805,6 +1848,18 @@ void checkTheScreenLaw(const lockstats::Snapshot& snap) {
     satellite::RoleOwned<int, ThreadRole::ScreenSend> owned(std::in_place, 1);
     owned.get() = 2;
     EXPECT_EQ(satellite::foreignRoleUses.load(), uint64_t{1});
+}
+
+void checkTheCastLaw(const lockstats::Snapshot& snap) {
+    TEST("cast law: the thread that leads the pictures on TVs waits in one place, where the "
+         "blocking law sees what it holds");
+    EXPECT(regionHits(snap, "cast.wait") > 0);
+    TEST("cast law: the screen's worker and that thread leave word for each other under one "
+         "lock, and no route waits for it");
+    const lockstats::LockStats* words = snap.find("cast.control");
+    EXPECT(words != nullptr && words->role(ThreadRole::ScreenWorker).acquisitions > 0);
+    EXPECT(words != nullptr && words->role(ThreadRole::CastControl).acquisitions > 0);
+    EXPECT(words != nullptr && !words->role(ThreadRole::HttpClient).touched());
 }
 
 #ifdef _WIN32
@@ -1922,6 +1977,7 @@ int main() {
 #endif
         runTheServiceOnTheMockBackend(watch, sandbox, calls);
         runTheScreen();
+        runTheCastSender();
 #ifdef _WIN32
         runTheServiceOnTheWindowsBackends(watch);
         runTheTrayOnItsGuiThread();
@@ -1943,6 +1999,7 @@ int main() {
         checkThePointerLaw(snap, calls.mouse);
         checkTheMicLaw(snap, calls.mic);
         checkTheScreenLaw(snap);
+        checkTheCastLaw(snap);
 #ifdef _WIN32
         checkTheTrayLaw();
 #endif

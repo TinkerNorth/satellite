@@ -43,9 +43,12 @@ bool usesPatternScreen(std::string_view version, std::string_view source) noexce
     return version.ends_with("-dev") && source == "pattern";
 }
 
-ScreenHostPorts ScreenHostPorts::forThisRun(ILogPort* log, ScreenHostCallbacks callbacks) {
-    return make(usesSyntheticScreen(SATELLITE_VERSION, screenSourceFromEnvironment()), log,
-                std::move(callbacks));
+ScreenHostPorts ScreenHostPorts::forThisRun(std::unique_ptr<ICastPort> cast, ILogPort* log,
+                                            ScreenHostCallbacks callbacks) {
+    ScreenHostPorts out = make(usesSyntheticScreen(SATELLITE_VERSION, screenSourceFromEnvironment()),
+                               log, std::move(callbacks));
+    if (cast) out.cast_ = std::move(cast);
+    return out;
 }
 
 ScreenHostPorts ScreenHostPorts::make(bool synthetic, ILogPort* log,

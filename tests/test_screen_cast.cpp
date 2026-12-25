@@ -2,13 +2,8 @@
 // The screen's owner and Cast devices: what each device may choose from, what becomes of a
 // picture on a TV and who hears why it ended. First with a port a test can answer for, then
 // with the real one and a device inside this process.
-#include "cast_test_chain.h"
-#include "fake_cast_device.h"
-#include "recorded_media.h"
+#include "cast_loopback.h"
 #include "screen_host_fixture.h"
-
-#include "adapters/cast/cast_control.h"
-#include "core/ipv4_util.h"
 
 using namespace satellite::screen;
 using namespace satellite::screen::test;
@@ -259,11 +254,7 @@ namespace on_tv = satellite::cast::test;
 // Everything there is but the TV, on a network that is this PC alone.
 struct WholePc {
     explicit WholePc(const on_tv::Keys& keys)
-        : cast({{[] { return std::vector<uint32_t>{address("127.0.0.1")}; }, true, mdnsPort},
-                on_tv::Proof(keys).anchors(),
-                "a PC of a test",
-                [] { return on_tv::NOW; },
-                media}) {
+        : cast(on_tv::loopbackSetup(on_tv::Proof(keys).anchors(), mdnsPort, media)) {
         host.screen.start();
     }
 

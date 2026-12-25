@@ -25,6 +25,7 @@
 #include "adapters/audio/opus_codec.h"
 #include "adapters/screen/gf_kernel.h"
 #include "app/audio_settings.h"
+#include "app/cast_host.h"
 #include "app/screen_host.h"
 #include "app/screen_settings.h"
 #include "platform/linux/screen/linux_screen_sign.h"
@@ -367,7 +368,8 @@ int main() {
         });
     };
     const satellite::screen::ScreenHostPorts screenPorts =
-        satellite::screen::ScreenHostPorts::forThisRun(&logAdapter, std::move(screenCallbacks));
+        satellite::screen::ScreenHostPorts::forThisRun(
+            satellite::cast::castPort(SATELLITE_VERSION), &logAdapter, std::move(screenCallbacks));
     satellite::screen::ScreenService screen(
         screenPorts.refs(), {screenAllowedFromConfig, screenPortFromConfig}, svc, screenEpoch,
         logAdapter, satellite::screen::fastestGfKernel().multiplyAdd);

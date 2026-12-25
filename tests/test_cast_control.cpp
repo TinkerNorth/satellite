@@ -2,11 +2,7 @@
 // The Cast port as the screen service uses it, on its own thread, against devices inside this
 // process: they are found, a picture is started on one and ends, whoever ends it. Everything
 // is real but the network, which is this PC alone, and the date.
-#include "fake_cast_device.h"
-#include "recorded_media.h"
-
-#include "adapters/cast/cast_control.h"
-#include "core/ipv4_util.h"
+#include "cast_loopback.h"
 #include "test_util.h"
 
 #include <algorithm>
@@ -49,12 +45,7 @@ void until(const std::function<bool()>& done) {
 class Pc {
   public:
     explicit Pc(const Keys& keys)
-        : port(quietPort()),
-          control({{[] { return std::vector<uint32_t>{parseIPv4Nbo("127.0.0.1")}; }, true, port},
-                   Proof(keys).anchors(),
-                   "00112233445566778899aabbccddeeff",
-                   [] { return NOW; },
-                   media}) {
+        : port(quietPort()), control(loopbackSetup(Proof(keys).anchors(), port, media)) {
         control.setFailedCallback([this](const CastEnding& ending) {
             const std::lock_guard lock(mutex_);
             endings_.push_back(ending);

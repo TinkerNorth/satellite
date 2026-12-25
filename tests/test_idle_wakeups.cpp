@@ -14,6 +14,8 @@
 //      once it is free.
 //   6. The screen's two threads block with no stream, wake at once for one, block
 //      again when it is gone, and stop promptly.
+//   7. The thread that searches for TVs starts with the first question, and sleeps with
+//      no end once nobody asks any more.
 #include "adapters/client_adapter.h"
 #include "app/app_state.h"
 #include "app/wire_stats.h"
@@ -40,6 +42,7 @@
 #include <thread>
 #include <vector>
 
+#include "cast_loopback.h"
 #include "test_util.h"
 
 using namespace std::chrono_literals;
@@ -432,6 +435,30 @@ void testScreenThreadsBlockWithNoStream() {
     EXPECT(Clock::now() - t0 < 5s);
 }
 
+void testCastControlSleepsWhenNobodyAsks() {
+    TEST("the search for TVs has no thread before the first question, and sleeps after the last");
+    using namespace satellite::cast;
+    using namespace satellite::cast::test;
+    CastControl control(loopbackSetup({}, quietPort(), std::make_shared<RecordedMedia>()));
+    control.setChangeCallback([] {});
+    std::this_thread::sleep_for(50ms);
+    EXPECT_EQ(control.turns(), uint64_t{0});
+
+    control.search();
+    EXPECT(waitFor([&] { return control.found().searching; }, 30s));
+    EXPECT(waitFor([&] { return !control.found().searching; }, 30s));
+    std::this_thread::sleep_for(100ms);
+    const uint64_t turns = control.turns();
+    std::this_thread::sleep_for(700ms);
+    EXPECT_EQ(control.turns(), turns);
+
+    control.search();
+    EXPECT(waitFor([&] { return control.found().searching; }, 30s)); // it slept with no end
+    const Clock::time_point t0 = Clock::now();
+    control.close();
+    EXPECT(Clock::now() - t0 < 5s);
+}
+
 } // namespace
 
 void logMsg(LogLevel, const std::string&, const std::string& message) {
@@ -451,6 +478,7 @@ int main() {
         testReceiveWakeUnblocksBlockingRecvfrom();
         testControllerPortAlone();
         testScreenThreadsBlockWithNoStream();
+        testCastControlSleepsWhenNobodyAsks();
         netShutdown();
         return 0;
     });

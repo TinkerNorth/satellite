@@ -9,6 +9,7 @@
 
 namespace satellite::screen {
 
-ScreenHostPorts makeMacScreenHostPorts(ILogPort* log = nullptr);
+ScreenHostPorts makeMacScreenHostPorts(std::unique_ptr<ICastPort> cast = nullptr,
+                                       ILogPort* log = nullptr);
 
 } // namespace satellite::screen

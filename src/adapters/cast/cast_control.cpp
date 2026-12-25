@@ -253,7 +253,10 @@ void CastControl::begin() {
 void CastControl::run() {
     const ScopedThreadRole role(ThreadRole::CastControl);
     Duty duty(*this);
-    while (duty.goOn()) duty.sleep();
+    while (duty.goOn()) {
+        duty.sleep();
+        turns_.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 void CastControl::close() {
