@@ -2756,3 +2756,33 @@ if(SATELLITE_VERSION_DISPLAY MATCHES "-dev$")
         Threads::Threads
     )
 endif()
+
+# The Cast sender: finding Cast devices, proving that one is genuine, and speaking to the
+# receiver on it. Compiled once, with the app's own flags; the app and every test of it
+# link the library. Gated like OpenSSL, which nothing else in the tests needs.
+if(TARGET satellite)
+    add_library(satellite_cast STATIC
+        src/core/cast/proto_wire.cpp
+        src/core/cast/cast_message.cpp
+    )
+    target_include_directories(satellite_cast PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    satellite_use_platform_headers(satellite_cast)
+    get_target_property(SATELLITE_APP_COMPILE_OPTIONS satellite COMPILE_OPTIONS)
+    target_compile_options(satellite_cast PRIVATE ${SATELLITE_APP_COMPILE_OPTIONS})
+    target_link_libraries(satellite_cast PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+    target_link_libraries(satellite PRIVATE satellite_cast)
+
+    foreach(cast_test IN ITEMS test_cast_message)
+        satellite_add_pure_test(${cast_test} tests/${cast_test}.cpp)
+        satellite_use_platform_headers(${cast_test})
+        target_link_libraries(${cast_test} PRIVATE satellite_cast)
+    endforeach()
+endif()
+if(SATELLITE_FUZZ)
+    satellite_add_media_fuzz(fuzz_cast_message ../cast_corpus/message
+        src/core/cast/proto_wire.cpp src/core/cast/cast_message.cpp)
+    foreach(cast_fuzz IN ITEMS fuzz_cast_message)
+        # The standalone driver's main runs under the tests' watch.
+        target_link_libraries(${cast_fuzz} PRIVATE satellite_test_watch)
+    endforeach()
+endif()
