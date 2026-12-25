@@ -137,23 +137,43 @@ PathWait::Turn PathWait::onReport(const ReportMessage& report, uint64_t nowUs) n
         readDelivered(report);
         readFlights(report);
     }
+    const bool all = allArrived(report);
     switch (state_) {
     case State::Full:
-        return whileFull(allArrived(report), nowUs);
+        return whileFull(all, nowUs);
     case State::Easing:
         return whileEasing(nowUs);
     case State::Watching:
         break;
     }
-    return allArrived(report) && lateUs_ <= CROWDED_MIN_US ? Turn::None : watch(nowUs);
+    return all && lateUs_ <= CROWDED_MIN_US ? Turn::None : watch(all, nowUs);
 }
 
-PathWait::Turn PathWait::watch(uint64_t nowUs) noexcept {
+PathWait::Turn PathWait::watch(bool all, uint64_t nowUs) noexcept {
     if (!firstLateUs_) return Turn::None;
     if (patience_ != 0 && nowUs > patientSinceUs_ && nowUs - patientSinceUs_ > PATIENCE_LASTS_US) {
         patience_ = 0;
     }
 
+    // Rule A first: when individual flights already arrive slower than the frame interval,
+    // hold frames immediately rather than entering Crowded/Easing (which keeps sending and
+    // can falsely declare Foreign when the rate is already at the floor).
+    if (!all && lateUs_ > fullAboveUs_ && !pacedArrival_) {
+        // One that stands still was there before the stream, or came with another route.
+        const bool grew =
+            *firstLateUs_ <= fullAboveUs_ || lateUs_ > *firstLateUs_ + intervalUs_ / 4;
+        const uint64_t flightUs = quickestUs_          ? *quickestUs_
+                                  : deliveredBps_ != 0 ? flightUsAt(deliveredBps_)
+                                                       : 0;
+        if (grew && flightUs > intervalUs_ * SLOW_FLIGHT_PERCENT / PERCENT) {
+            state_ = State::Full;
+            sinceUs_ = nowUs;
+            return Turn::Full;
+        }
+    }
+
+    // Rule B: a lumpy/crowded radio where each flight arrives quickly inside a burst, yet
+    // delay still climbs over multiple intervals.
     const uint64_t crowdedAboveUs = std::max(CROWDED_INTERVALS * intervalUs_, CROWDED_MIN_US)
                                     << patience_;
     if (lateUs_ > crowdedAboveUs && lateUs_ > *firstLateUs_ + intervalUs_ && deliveredBps_ != 0 &&
@@ -163,17 +183,7 @@ PathWait::Turn PathWait::watch(uint64_t nowUs) noexcept {
         easedAtUs_ = lateUs_;
         return Turn::Crowded;
     }
-
-    if (lateUs_ <= fullAboveUs_ || pacedArrival_) return Turn::None;
-    // One that stands still was there before the stream, or came with another route.
-    const bool grew = *firstLateUs_ <= fullAboveUs_ || lateUs_ > *firstLateUs_ + intervalUs_ / 4;
-    const uint64_t flightUs = quickestUs_          ? *quickestUs_
-                              : deliveredBps_ != 0 ? flightUsAt(deliveredBps_)
-                                                   : 0;
-    if (!grew || flightUs <= intervalUs_ * SLOW_FLIGHT_PERCENT / PERCENT) return Turn::None;
-    state_ = State::Full;
-    sinceUs_ = nowUs;
-    return Turn::Full;
+    return Turn::None;
 }
 
 PathWait::Turn PathWait::whileFull(bool allArrived, uint64_t nowUs) noexcept {

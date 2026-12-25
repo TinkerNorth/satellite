@@ -61,7 +61,7 @@ class PathWait {
     // More than are on the way at once: over a quarter of a second at 240 a second.
     static constexpr size_t FLIGHTS = 64;
 
-    Turn watch(uint64_t nowUs) noexcept;
+    Turn watch(bool all, uint64_t nowUs) noexcept;
     Turn whileFull(bool allArrived, uint64_t nowUs) noexcept;
     Turn whileEasing(uint64_t nowUs) noexcept;
     void begin(const ReportMessage& report) noexcept;

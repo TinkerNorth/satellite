@@ -1056,6 +1056,30 @@ void testUntestedScenarios() {
         EXPECT(s.framesSent >= before + 90);
     }
 
+    TEST("below-floor path (1 Mbit/s with 2 Mbit/s floor) holds via Full instead of "
+         "Crowded/Foreign");
+    {
+        // Rule A must fire before Rule B so a path slower than floorBps holds frames rather
+        // than entering Easing (which cannot cut below floorBps) and falsely declaring Foreign.
+        SimPathShape d{100 * MBPS, 2 * MS, 1500 * MS};
+        SimPathShape u{100 * MBPS, 2 * MS, 400 * MS};
+        SharedPath down(d, 141), up(u, 142);
+        StreamSim s({0, 60, 13'700'000, 41'100'000, 4, 0.0, false, true}, 4 * MS, 143);
+        std::vector<StreamSim*> list{&s};
+        uint64_t nowUs = 1'000;
+        runNetwork(nowUs, 2 * SECOND, down, up, list);
+        down.shape.bps = 1 * MBPS;
+        runNetwork(nowUs, 2 * SECOND, down, up, list);
+        // After the initial collapse drains, steady-state delay must stay well under 250 ms
+        // (without Rule A first, Crowded->Foreign re-zeros delay and piles up > 1,000 ms).
+        s.viewer.longestWaitUs = 0;
+        const uint32_t framesBefore = s.framesSent;
+        runNetwork(nowUs, 4 * SECOND, down, up, list);
+        EXPECT(s.framesSent >= framesBefore + 40);
+        EXPECT_TELLING(s.viewer.longestWaitUs < 250 * MS,
+                       "below-floor steady wait " << s.viewer.longestWaitUs / 1000 << " ms");
+    }
+
     TEST("a viewer that lies in echoArrivalUs, timing, or both stays bounded and never locks");
     for (const int mode : {0, 1, 2}) {
         SimPathShape p{100 * MBPS, 2 * MS, 400 * MS};
