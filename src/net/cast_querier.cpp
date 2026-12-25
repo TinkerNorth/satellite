@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <utility>
 
 namespace satellite::cast {
 
@@ -79,8 +80,8 @@ LPFN_WSARECVMSG receiveMessageOf(SOCKET socket) {
     GUID id = WSAID_WSARECVMSG;
     LPFN_WSARECVMSG out = nullptr;
     DWORD bytes = 0;
-    const int failed = WSAIoctl(socket, SIO_GET_EXTENSION_FUNCTION_POINTER, &id, sizeof(id), &out,
-                                sizeof(out), &bytes, nullptr, nullptr);
+    const int failed = WSAIoctl(socket, SIO_GET_EXTENSION_FUNCTION_POINTER, &id, sizeof(id),
+                                static_cast<void*>(&out), sizeof(out), &bytes, nullptr, nullptr);
     return failed == 0 ? out : nullptr;
 }
 
