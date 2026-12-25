@@ -216,7 +216,7 @@ void everyIssuerMayCertify(const Keys& keys) {
               {"one for servers", AuthFault::BadChain,
                [](Proof& p) { above(p).extensions[NID_ext_key_usage] = "serverAuth"; }},
               {"a short key", AuthFault::BadChain,
-               [](Proof& p) { p.between[0].key = p.keys.small.get(); }},
+               [](Proof& p) { p.between[0].key = p.keys.shortKey.get(); }},
               {"a demand nobody here knows", AuthFault::BadChain,
                [](Proof& p) { above(p).extensions[NID_issuer_alt_name] = "critical,DNS:a.test"; }},
               {"a remark nobody here knows", AuthFault::None,
@@ -274,7 +274,7 @@ void theDevicesOwnCertificateIsOneForADevice(const Keys& keys) {
                [](Proof& p) { p.device.extensions.erase(NID_ext_key_usage); }},
               {"it has no name", AuthFault::NoDevice, [](Proof& p) { p.device.name.clear(); }},
               {"its key is short", AuthFault::NoDevice,
-               [](Proof& p) { p.deviceKey = p.keys.small.get(); }},
+               [](Proof& p) { p.deviceKey = p.keys.shortKey.get(); }},
               {"it demands what nobody here knows", AuthFault::NoDevice,
                [](Proof& p) { p.device.extensions[NID_issuer_alt_name] = "critical,DNS:a.test"; }},
           });

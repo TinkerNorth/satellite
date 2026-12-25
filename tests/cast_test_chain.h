@@ -186,7 +186,7 @@ struct Keys {
     net::KeyHandle listRoot = makeKey();
     net::KeyHandle listSigner = makeKey();
     net::KeyHandle stranger = makeKey();
-    net::KeyHandle small = makeKey(1024);
+    net::KeyHandle shortKey = makeKey(1024);
 };
 
 inline Recipe authority(std::string name, Validity dates, std::string constraints) {
