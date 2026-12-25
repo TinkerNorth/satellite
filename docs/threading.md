@@ -107,8 +107,9 @@ Outside what the cold path changes under `service.state` (its own state and what
 | HttpClient | The client API server's pool threads (HTTPS, port 9443), named per request | Nothing outside the cold state | `service.topology` (PUT, DELETE, controller apply and remove), `service.state`, `config.snapshot`, `config.write`, `controllerdb.state` (catalog, mirror and connection diagnostics), `hidmaestro.helper`, `pairing.requests`, `pairing.pin`, and the adapter locks through plug and unplug |
 | ScreenSend | `net/screen_sender.cpp`, while the screen's port is bound | Every stream's sending half: the sealer and its packet numbers, the stream's life, the controller, the address it goes to; the consumer ends of the frame, sound and inbound rings. The only thread that seals a datagram of the media lane. | No lock |
 | ScreenReceive | `net/screen_receiver.cpp`, while the screen's port is bound | Every stream's opener and replay window; the producer end of the inbound ring | No lock |
-| ScreenWorker | The worker of `app/screen_service.cpp` | Every call on the screen's ports, what is attached to which stream, the watch over progress | `screen.state`, never across a port's call |
+| ScreenWorker | The worker of `app/screen_service.cpp` | Every call on the screen's ports, what is attached to which stream, the watch over progress | `screen.state`, never across a port's call; `cast.control`, for a moment, in its calls on the Cast port |
 | ScreenPicture | `platform/windows/screen/windows_picture_port.cpp`, while a Windows screen stream is running (MMCSS `"Games"` priority) | The active DXGI/WGC capture, D3D11 colour/HDR converter, and video encoder; the producer end of the picture ring (`IPictureSink`). Uses OS-level `ID3D10Multithread` protection inside D3D11 for vendor encoder interop, never a Satellite mutex. | No lock |
+| CastControl | The thread of `adapters/cast/cast_control.cpp`, from the first question for TVs until shutdown | The search's socket and what it found, each link to a Cast device and the session on it | `cast.control`, to take a message or leave a report; `screen.state`, in the service's callbacks, which it calls with nothing held |
 | Logger | The log writer thread | The consumer end of the log queue, the recent ring and the log file | No lock |
 | ConfigSaver | The config store's saver thread | The persisted generation | `config.write` |
 | Update | The update worker, the update timer and the controller database worker | Checks, downloads and installs; the updater's state is under `update.state`, the controller database's under `controllerdb.state` | `update.state`, `controllerdb.state`, `config.snapshot`, `config.write` |
@@ -144,8 +145,9 @@ Every lock the process shares is a `TrackedMutex` (`core/tracked_mutex.h`) under
 | `pairing.requests` | `net/pairing.cpp` | The pending pair requests | Short sections; the new-request listener runs outside it | HttpClient (submit, poll), HttpAdmin (list, accept, deny), Background (the dashboard tick), Gui (announce) |
 | `pairing.pin` | `net/pin_rotation.cpp` | The current and previous PIN, the rotation time, the failure count | PIN compare and rotation | HttpClient (verify), HttpAdmin (the PIN status route), Background (the dashboard tick) |
 | `screen.state` | `ScreenService::mutex_` (`app/screen_service.cpp`) | The screen's state, the streams' table, the apps' and devices' numbers, the worker's queue | Short sections. Never a port's call, a join, a send or a call into `SessionService` | HttpClient and HttpAdmin (the screen routes and every way a session ends), ScreenWorker, Maintenance (a reaped session), Gui (the tray, to read who has the screen and to stop it), and the shutdown path. Not ScreenSend, ScreenReceive or Receive. |
+| `cast.control` | `CastControl::mutex_` (`adapters/cast/cast_control.cpp`) | The messages for the Cast thread, and what it last reported | Field updates. Never a socket call, a callback or a wait | ScreenWorker, CastControl, the threads of whoever sends the picture, and the shutdown path, which joins the thread without it. No route: they read the service's copy. |
 | `receive.wake` | `ReceiveWake::mtx_` (`net/receive_wake.cpp`), one for each of the two UDP sockets | The socket a stop pokes to get its receive thread out of the system | The pokes, for a second at most, until the thread says it has left; it says so through a semaphore, without the lock | The controller port's receive thread, to arm and disarm around its loop; the shutdown path; ScreenWorker, which opens and closes the screen's socket. Not ScreenReceive. |
-| `machine.id` | `net/machine_id.cpp` | The cached machine id | The file read or write of the first call, once per process | Background (the discovery beacon and the mDNS responder) |
+| `machine.id` | `net/machine_id.cpp` | The cached machine id | The file read or write of the first call, once per process | Background (the discovery beacon and the mDNS responder), Gui (startup, where there is a Cast port) |
 | `uinput.devices` | Linux `GamepadAdapter::mtx_` | The worker maps, the callbacks, lifecycle bookkeeping | Short sections; device creation and destruction and the reader's join run outside it | Whoever holds `service.topology` while plugging, and the reader threads, to copy the rumble callback |
 | `machid.devices` | macOS `MacHidGamepadAdapter::mtx_` | Slot lifecycle bookkeeping (plug/unplug/quarantine); hot-path submits read the fixed `SlotTable` with atomics and take no lock (pinned by `tests/test_mac_hid_lockfree.cpp`) | Short lifecycle sections only | Whoever holds `service.topology` |
 
@@ -183,7 +185,7 @@ In the lock-law runs only three locks are ever held while another is taken: `ser
 
 ### The lock laws and the ratchet
 
-`tests/test_lock_laws.cpp` runs the real service wired as in production, with every thread in its production role, and holds the lock statistics to ten laws:
+`tests/test_lock_laws.cpp` runs the real service wired as in production, with every thread in its production role, and holds the lock statistics to eleven laws:
 
 | # | law | what the test requires | detail |
 | --- | --- | --- | --- |
@@ -197,6 +199,7 @@ In the lock-law runs only three locks are ever held while another is taken: `ser
 | 8 | Mic | The mic worker takes no lock, submitted the decoded audio, and no other thread did | [Threads and what they own](ARCHITECTURE.md#threads-and-what-they-own), [Grace](ARCHITECTURE.md#grace) |
 | 9 | Screen | The two threads of the media lane take no lock, the routes and the worker take `screen.state`, nothing is held at `screen.port`, and no other thread used what a lane thread owns | [Screen](ARCHITECTURE.md#screen) |
 | 10 | Tray (Windows) | The Gui role made every `Shell_NotifyIconW` call, and no other thread did | [Lock laws](ARCHITECTURE.md#lock-laws) |
+| 11 | Cast | The Cast thread waited at `cast.wait`, where nothing is held; ScreenWorker and CastControl take `cast.control`, and no route does | [The thread](ARCHITECTURE.md#the-thread) |
 
 Each list is exactly what today's code does. The test fails when a lock, a pair or an edge appears that is not on its list, and it also fails when one on the list no longer appears. So a list can only shrink, and the change that fixes an entry deletes it: this is the ratchet. Every entry carries an `Allowance`. `Debt` marks what a later change will remove, and `ByDesign` marks what stays. No `Debt` entry remains. The entries today, all `ByDesign`:
 
@@ -208,7 +211,7 @@ Each list is exactly what today's code does. The test fails when a lock, a pair 
 | Blocking: marker under lock | `autostart.write` and `crash.toggle` under `config.effects`; `backend.lifecycle` under `service.topology`; on Windows `helper.pipe` under `hidmaestro.helper` and under `service.topology`, `thread.join` under `service.topology`, `vigem.pnp` under `service.topology` |
 | Order: may nest | The table in [Lock order](#lock-order) |
 
-The markers with no entry are `config.save`, `log.write`, `screen.port` and `tray.shell`, which the test reaches and finds nothing held across, and `audio.com`, which it does not reach because its calls act on the desktop.
+The markers with no entry are `config.save`, `log.write`, `screen.port`, `cast.wait` and `tray.shell`, which the test reaches and finds nothing held across, and `audio.com`, which it does not reach because its calls act on the desktop.
 
 To read the statistics a run prints, see "Reading the stats" under [Lock laws](ARCHITECTURE.md#lock-laws).
 

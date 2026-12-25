@@ -75,6 +75,15 @@ unchanged.
   or PulseAudio; launches/watches Steam Big Picture cleanly; inhibits sleep/screensaver
   via D-Bus; and shows a persistent resident notification with a Stop action plus
   `org.freedesktop.portal.Background` status on tray-less Linux desktops.
+- **Cast devices:** Satellite looks for the Cast devices on the PC's network while a
+  Dish app asks for them. The one that is picked has to prove that it is a genuine Cast
+  device before anything is started on it, and no setting turns that off
+  ([`SECURITY.md`](SECURITY.md) has the rules). Satellite then starts the Dish receiver
+  there and speaks its protocol.
+- The screen's state says whether this device or another sent the picture to a Cast
+  device (`sentBy`). The operator's view says how the picture does there (`cast`), how
+  the last one ended (`castEnded`), and that the system does not let Satellite look for
+  Cast devices (`castBlocked`).
 - The screen state notice: a heartbeat may carry the screen epoch the client last
   read, and `SCREEN_STATE` (`0x0018`) names the PC's. Both are counted in Debug.
 - **Windows PC sound, apps, keep-awake and media socket:** event-driven WASAPI

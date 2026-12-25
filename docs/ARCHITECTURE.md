@@ -225,6 +225,9 @@ and a thin I/O shell, so the format is unit-testable without a socket or driver:
 | `platform/windows/hidmaestro_report.h` (per-profile packers + output decode) | `platform/windows/hidmaestro_adapter.cpp` |
 | `core/screen/media_wire.{h,cpp}`, `net/media_crypto.{h,cpp}` (the media lane's messages, keys and seals) | `net/screen_sender.cpp`, `net/screen_receiver.cpp` (the lane's two threads), `net/udp_media_socket.cpp` |
 | `core/screen/frame_parity.{h,cpp}` (shard plan, parity rows) | `adapters/screen/gf_kernel.cpp` (the CPU's fastest kernel) |
+| `core/cast/cast_message.{h,cpp}`, `platform_messages.{h,cpp}`, `receiver_messages.{h,cpp}`, `cast_session.{h,cpp}` (what is said to a Cast device, and when) | `net/cast_link.cpp` (TLS), `net/cast_visit.cpp` |
+| `core/cast/device_auth.{h,cpp}`, `net/cast_certificates.{h,cpp}`, `net/cast_device_auth.{h,cpp}` (a Cast device's proof) | None: `net/cast_visit.cpp` hands over the bytes and the time |
+| `net/mdns_records.{h,cpp}`, `net/cast_directory.{h,cpp}` (who announces a Cast device, when to ask) | `net/cast_querier.cpp` (multicast sockets) |
 | `core/audio/audio_jitter.h` (u16 reorder window, gap/late decisions) | `adapters/audio/opus_codec.cpp` (libopus), `core/mic_worker.cpp` |
 | `platform/windows/screen/win_pcm_convert.{h,cpp}` (ITU-R BS.775 downmix, float32 polyphase resampler, 240-frame chunker) | `platform/windows/screen/wasapi_sound.cpp` (WASAPI loopback) |
 | `core/screen/win_apps_decision.{h,cpp}` (snapshot offer/running table, Steam localization parser, hysteresis) | `platform/windows/screen/win_apps_port.cpp` (`SetWinEventHook`, registry, process watch) |
@@ -254,6 +257,7 @@ Linux-only suites build only there).
 | Sessions and the hot path | `session_service`, `session_hot_path`, `session_topology`, `hot_table`, `lock_laws`, `tracked_mutex`, `gamepad_mux`, `receiver`, `udp_receive`, `idle_wakeups`, `input_report`, `pointer_frame`, `unknown_token_log`, `wire_stats` |
 | Wire and crypto | `session_crypto`, `pairing`, `pin_rotation`, `byte_order`, `byte_boundaries`, `hex`, `codecs`, `sony_buttons`, `descriptor_json`, `origin_guard` |
 | The PC's screen | `media_wire`, `media_crypto`, `frame_parity`, `send_controller`, `stream_life`, `screen_director`, `picture_link`, `screen_lanes`, `screen_service`, `media_reasons`, `routes_screen`, `screen_sign`, `screen_words`, `web_screen_ui`, `mac_bitstream`, `mac_pattern`, `mac_sound_resampler`, `mac_screen_ports`, `win_picture_policy`, `win_vpl_lookup`, `win_color_math`, `win_bitstream`, `win_pcm_convert`, `win_apps_decision`, `udp_send_batch`, `win_udp_socket`, `win_screen_ports`, `linux_picture_policy`, `linux_apps_policy`, `linux_bitstream`, `linux_pixel_convert`, `linux_screen_runtime` |
+| Cast devices | `cast_message`, `cast_auth_messages`, `cast_certificates`, `cast_device_auth`, `cast_platform_messages`, `cast_receiver_messages`, `cast_session`, `mdns_records`, `cast_directory`, `cast_roster`, `socket_wait`, `cast_querier`, `cast_search`, `cast_link`, `cast_visit`, `cast_control`, `cast_development`, `cast_host`, `screen_cast` |
 | Discovery and identity | `mdns_protocol`, `mdns_rejoin`, `discovery`, `machine_id`, `network_info`, `ipv4_util`, `single_instance` |
 | Routes and the dashboard | `routes_client`, `routes_admin`, `catalog`, `status_json`, `event_stream`, `event_broadcaster`, `dashboard_contract`, `debug_ui_contract`, `update_ui_contract`, `web_ui_perf`, `httplib_idle` |
 | Configuration and logging | `config_json`, `config_store`, `config_patch`, `config_effects`, `json`, `log_queue`, `log_ring`, `log_writer`, `crash_reporting` |
@@ -569,6 +573,9 @@ every long-lived thread obeys an event-driven near-0 Hz idle discipline:
   block with no time limit and the receive thread blocks in the socket. While
   the screen is not allowed or not supported the port is closed and the two lane
   threads do not run.
+- **The Cast sender (`adapters/cast/cast_control.cpp`)**: has no thread before the
+  first question for TVs. A few seconds after the last one, with no picture on a
+  TV, it closes its sockets and blocks with no time limit.
 - **Network-change watchers (`platform/windows/main.cpp`,
   `platform/linux/main.cpp`)**: block indefinitely on `[ov.hEvent, stopEvent]`
   (`WaitForMultipleObjects(..., INFINITE)`) on Windows and
@@ -635,6 +642,7 @@ exactly one thread that writes it.
 | Pointer (`core/pointer_worker.cpp`) | All pointer state: per serial, the held buttons, the last touchpad sample and the sub-pixel remainder; per session, the refusal run and its log lines; and the retry a refused injection leaves. It is the only caller of `submitRelativeMouse`. | No lock |
 | Mic (`core/mic_worker.cpp`) | Per serial, the reorder window and the Opus decoder, with its FEC and concealment; per session, the missing-endpoint log line. It is the only caller of `submitMicAudioPcm`. | No lock |
 | Screen send, screen receive, screen worker | See "Screen", "Who owns what". | No lock for the two lane threads; `screen.state` for the worker |
+| Cast control | The search for Cast devices and the links to them (see "The Cast sender"). | `cast.control`, to take a message or leave a report |
 | Backend audio workers (HIDMaestro's speaker and haptic drains, one per pad and lane) | Per serial and lane, the outbound lane: its encoder, its partial window and its `seq` (`speakerLanes_`, `hapticLanes_`). | `mtx_`, only to mix a haptic window into rumble |
 | Cold: HTTP, maintenance, backend callbacks, the dashboard broadcaster | The cold state, under `mtx_`; topology changes, under `topoMtx_`. | `topoMtx_`, `mtx_` |
 
@@ -1302,7 +1310,7 @@ under a stable name: `service.state`, `service.topology`, `config.snapshot`,
 `config.write`, `config.effects`, `events.broadcast`, `vigem.bus`,
 `hidmaestro.bus`, `hidmaestro.helper`, `audio.guard`, `update.state`,
 `pairing.requests`, `pairing.pin`, `machine.id`, `screen.state`,
-`receive.wake`, `uinput.devices` and `machid.devices`. Logging takes none (see
+`receive.wake`, `cast.control`, `uinput.devices` and `machid.devices`. Logging takes none (see
 "Logging Infrastructure"). A normal build compiles it to a `std::mutex` and a
 name pointer, and the thread roles and blocking markers below to nothing. A
 build with `SATELLITE_LOCK_STATS` (the lock tests and
@@ -1318,7 +1326,8 @@ Each long-lived thread names its role at entry with `ScopedThreadRole`:
 Receive, Maintenance, BackendWorker (ViGEm notification, HIDMaestro output and
 uinput reader threads), AudioWorker (HIDMaestro speaker and haptic drains),
 Logger, Pointer (the service's pointer thread), Mic (its mic worker),
-ScreenSend, ScreenReceive and ScreenWorker (the PC's screen), Update,
+ScreenSend, ScreenReceive and ScreenWorker (the PC's screen), CastControl (the
+search for Cast devices and the links to them), Update,
 Background (discovery, mDNS, the address watchers, the audio guard's worker,
 the helper client's connect to the broker, the dashboard broadcaster) and Gui,
 the Windows message loop. The HTTP servers' pool threads take HttpAdmin or
@@ -1331,8 +1340,9 @@ SDK's arm and disarm), `log.write` (the log writer's sink write and flush),
 (`Shell_NotifyIconW`), `audio.com` (the audio guard's COM calls, and the plug
 thread's wait for the snapshot), `backend.lifecycle` (every lifecycle call the
 service makes), `thread.join` (the joins in the receiver, the update service,
-the config store, the dashboard broadcaster and the adapters) and `vigem.pnp`
-(the ViGEm bus open, plug and unplug waits).
+the config store, the dashboard broadcaster and the adapters), `screen.port`
+(every call on one of the screen's ports), `cast.wait` (the one place the Cast
+thread waits in) and `vigem.pnp` (the ViGEm bus open, plug and unplug waits).
 
 The tray has no lock, because the Gui thread owns it. `trayicon`
 (`tray_icon.cpp`) keeps the icon's state, and only its message handler
@@ -1412,7 +1422,8 @@ its callers by role, while a Background thread asks for tooltip refreshes and an
 Update thread raises balloons. A
 run of the screen shows a synthetic picture and sound to two viewers through a relay
 that loses datagrams, moves them between the two, and takes the grant and the switch
-away. The test then checks ten laws:
+away. Another finds a stand-in Cast device on this PC, sends the picture there and is cut
+off from it. The test then checks eleven laws:
 
 1. Receive: the locks a thread with the Receive role takes, which is none.
 2. Lifecycle: every backend lifecycle call (the mock's, the fake ViGEm
@@ -1442,6 +1453,9 @@ away. The test then checks ten laws:
    two lane threads owns.
 10. Tray: the Gui role made every `Shell_NotifyIconW` call, and no other
    thread did.
+11. Cast: the Cast thread waited at `cast.wait`, where the blocking law sees
+   that nothing is held; the screen's worker and that thread leave word for
+   each other under `cast.control`, and no route took it.
 
 Each list is exactly what today's code does. The test fails when a lock, a
 pair or an edge appears that is not on its list, and also when one on the list
@@ -2171,21 +2185,23 @@ in [contract.md](contract.md) (RUMBLE 0x0009, LIGHTBAR 0x000D).
 ## Screen
 
 The PC's screen and sound ([contract.md](contract.md), "Screen, sound and apps") run
-end to end. On macOS, the picture, sound, app and keep-awake ports are implemented
-under `platform/macos/screen/` (ScreenCaptureKit, VideoToolbox H.264/HEVC with
-automatic software fallback, CoreAudio Process Tap excluding Satellite, `NSWorkspace`
-and `IOPMAssertion`); the Mac build remains a development platform without virtual
-controllers. On Windows, PC sound (WASAPI loopback), Steam Big Picture and Playnite
-app detection/control, `PowerCreateRequest` keep-awake, and UDP USO/qWAVE live under
-`platform/windows/screen/` and `net/udp_media_socket.cpp`, while Windows screen
-capture/encode and Linux platform capture/sound are not wired yet.
-`SATELLITE_SCREEN_SOURCE=synthetic` puts the synthetic
-picture and sound in their place; on macOS, `SATELLITE_SCREEN_SOURCE=pattern` feeds a
-moving barcode test pattern through the real VideoToolbox encoder and
-`SATELLITE_SCREEN_DEV_APPS` lists colon-separated `.app` bundles (`kind: "dev"`).
-Only a build whose version ends in `-dev` reads those environment variables
-(`app/screen_host.cpp`) or builds the command-line reference viewer
-(`tools/screen_viewer/`).
+The PC's screen and sound ([contract.md](contract.md), "Screen, sound and apps") run
+end to end across Windows, Linux and macOS. On Windows, DXGI Desktop Duplication / WGC
+capture, GPU HLSL BT.709/HDR→SDR conversion, NVENC/AMF/oneVPL/MFT encoding, WASAPI
+loopback PC sound, Steam Big Picture and Playnite apps, `PowerCreateRequest` keep-awake,
+and UDP USO/qWAVE live under `platform/windows/screen/` and `net/udp_media_socket.cpp`.
+On Linux, runtime-loaded Wayland Portal/PipeWire and X11 capture, NVENC/VA-API/Vulkan
+Video/OpenH264 encoding, PipeWire/PulseAudio sound, Steam Big Picture, D-Bus keep-awake,
+and tray-less persistent sign live under `platform/linux/screen/`. On macOS, the picture,
+sound, app and keep-awake ports live under `platform/macos/screen/` (ScreenCaptureKit,
+VideoToolbox H.264/HEVC with automatic software fallback, CoreAudio Process Tap excluding
+Satellite, `NSWorkspace` and `IOPMAssertion`); the Mac build remains a development platform
+without virtual controllers. `SATELLITE_SCREEN_SOURCE=synthetic` puts the synthetic picture
+and sound in their place; on macOS, `SATELLITE_SCREEN_SOURCE=pattern` feeds a moving barcode
+test pattern through the real VideoToolbox encoder and `SATELLITE_SCREEN_DEV_APPS` lists
+colon-separated `.app` bundles (`kind: "dev"`). Only a build whose version ends in `-dev`
+reads those environment variables (`app/screen_host.cpp`) or builds the command-line
+reference viewer (`tools/screen_viewer/`).
 
 ### The parts
 
@@ -2211,6 +2227,8 @@ Only a build whose version ends in `-dev` reads those environment variables
 | What a platform without the feature answers, and the synthetic picture and sound | `adapters/screen` |
 | macOS picture, sound, apps and keep-awake ports | `platform/macos/screen` |
 | Windows screen capture (DXGI DD / WGC), GPU HLSL colour/HDR→SDR/cursor converter, all-GPU encoders (NVENC, AMF, oneVPL, Media Foundation HW & SW), WASAPI loopback sound, apps and keep-awake ports | `platform/windows/screen`, `core/screen/win_*` |
+| Linux runtime-loaded screen capture, encoders, sound, apps, keep-awake, and tray-less sign | `platform/linux/screen`, `core/screen/linux_*` |
+| The Cast port | `adapters/cast`, see "The Cast sender" |
 
 ### Who owns what
 
@@ -2381,7 +2399,9 @@ list of fixed capacity. The director knows devices as numbers its owner hands ou
 no name or id string enters it, and a view says only `self`, `other`, `cast` or
 `none`, so it has nothing to leak about another client. An ending is recorded only
 for a device that did not ask for it, and lapses after 10 minutes. A picture on a
-Cast device belongs to the device that sent it there, which reads its ending. The
+Cast device belongs to the device that sent it there, which reads its ending. A write
+that sends it there again and changes neither the app nor the sound makes it the writer's;
+one that changes either leaves it whose it was. The
 sound of a device that is lost returns to the picture. The 10 minutes, the 10 s of an
 app that is closing and the 120 s of one that starts are all the director's `tick`,
 and `nextDueUs` says when the next is due.
@@ -2509,6 +2529,157 @@ shared-library package dependencies.
   desktop notification naming the watching/listening device with a live `Stop` action and
   updates `org.freedesktop.portal.Background` `SetStatus` so GNOME Quick Settings retains
   the live sign.
+
+## The Cast sender
+
+The PC can send its picture to a Cast device by itself: it finds the device, has it
+prove what it is, starts the Dish receiver on it and speaks the receiver's protocol
+("Custom Cast protocol" in dish-chromecast's README, mode `webrtc-media`). Nothing
+answers the receiver's offer yet. So a release has no Cast port and lists no TV, and a
+build whose version ends in `-dev` goes as far as the offer (`app/cast_host.cpp`).
+
+```
+ ScreenService ── ICastPort ──► CastControl, one thread
+   worker         start, stop     ├─ CastSearcher ─ CastDirectory ──► CastQuerier ──► UDP 5353
+              ◄── endings,        └─ CastVisit, one for each TV in use
+                  changes              ├─ CastSession: what to say, and when
+                                       ├─ CastLink ──► TLS, TCP 8009 of the device
+                                       └─ judgeDevice: is it a genuine Cast device?
+                                  ICastMedia: takes the offer, sends the picture (none yet)
+```
+
+| Part | Where |
+|---|---|
+| Who announces itself, and when to ask again | `net/mdns_records`, `net/cast_directory`, without a socket |
+| When to look at all, and the sockets it takes | `net/cast_search`, `net/cast_querier` |
+| What the rest of the program knows a device by | `net/cast_roster` |
+| The messages of a link, the platform's words and the receiver's | `core/cast/proto_wire`, `cast_message`, `platform_messages`, `receiver_messages` |
+| What to say and when, from the first connection to the last word | `core/cast/cast_session`: events in, effects out, no clock and no socket |
+| The device's proof | `core/cast/device_auth` (messages, dates), `net/cast_certificates`, `net/cast_device_auth`, `net/cast_roots`; [SECURITY.md](../SECURITY.md) has the rules |
+| The TLS link | `net/cast_link` |
+| All of that at one device | `net/cast_visit` |
+| The thread | `adapters/cast/cast_control` |
+| Whoever sends the picture | `core/cast/cast_media_port.h`, a port nothing implements yet |
+
+The verifier is outside the core because it needs OpenSSL. It is still a function of the
+bytes, the trust anchors and the time it is given.
+
+### Finding devices
+
+Satellite asks (`_googlecast._tcp.local`) while somebody reads the list, for 6 s past the
+last question, and while a picture is up. The rest of the time it has no socket open and
+keeps nothing but the records whose time has not run out. It asks on the interface the
+operator chose, or on each one that is up, and joins the group there; it asks as RFC 6762
+wants it: after 20 to 120 ms, then 1 s, 2 s, 4 s and so on apart, with what it knows
+already in the question, and at 80, 85, 90 and 95% of a record's time for the record alone.
+A device counts when it says that it can show a picture and gives an identifier, a name
+and an address of the local network. Its name keeps whole letters only and one line.
+
+The target a client gets is `cast:` and 16 digits of a hash over this PC's machine id and
+the device's identifier. It is the same on every run, differs from PC to PC, and does not
+give the identifier away. A client is never shown the device it runs on: one at the
+address its question came from is left out. A program on this PC runs on no such device
+and is shown them all.
+
+### Leading a picture
+
+| Step | It is given | When it runs out |
+|---|---|---|
+| Connect, and prove | 10 s together, 3 s for each address | `viewerLost`, or `viewerFailed` when it connected and did not answer the challenge |
+| Look whether the receiver runs, and start it if not | 30 s, or 60 s from when the device asks somebody at the TV | `viewerFailed`; one that comes up within 10 s after that is stopped |
+| First word of the receiver | 10 s | `viewerFailed` |
+| The receiver's offer and its picture | 15 s; the receiver itself gives up after 12 s and says so | `viewerFailed` |
+| Another sender's start that is under way | 13 s | `viewerFailed` |
+| A stop | 2 s | The link is closed all the same |
+
+Until the proof is accepted nothing is said but the challenge and an answer to a ping. The
+first word after it asks what runs, so a receiver that is up already is joined and not
+started again. A link is asked for a sign of life after 5 s of silence and given up after
+10 s, as Chrome does it.
+
+An app that ends by itself before it offered anything is started once more: a receiver
+closes 30 s after a failure, and may just have been on its way out. What fails after that
+ends the picture, with one more try by itself only where the way to the device failed:
+
+| What the receiver or the link says | The picture ends with | Again by itself |
+|---|---|---|
+| `start-timeout` | `viewerFailed` | Once |
+| `connection-failed` | `viewerLost` | Once |
+| `stall-timeout` | `viewerLost` | No |
+| `unsupported`, `start-failed`, `decoder-failed`, `sender-failed` | `viewerFailed` | No |
+| The link is gone | `viewerLost` | No |
+| Another sender's picture is on it | `viewerFailed`, and its receiver is left alone | No |
+| The receiver was left at the TV, another app was started there, or the start was refused there | `stopped` | No |
+
+After a failure the receiver stays for 30 s, so that whoever is at the TV can read what it
+says; then it is stopped. A stop that somebody asked for closes it at once. When Satellite
+ends it stops the receiver first, and waits 2.5 s for that at most.
+
+### The thread
+
+`CastControl` has one thread, from the first question on. It owns everything above and
+waits in one place, on its sockets and on one that wakes it, until the next thing is due
+(`net/socket_wait`). Whoever calls the port leaves a message under `cast.control` and goes
+on. What the thread has to say it leaves there too, and then calls the service with no lock
+held. The media side is called from this thread and must not wait; its own answers come
+from any thread. The picture never passes here.
+
+The service gives each start a number, and an ending names it, so the news of a picture
+that is over does not end the one that followed it on the same device.
+
+### What the operator reads
+
+`cast` in the operator's `GET /api/screen` is the device in use with its `state`
+(`starting`, `showing`, `stalled`), the size of its display and what the receiver measured.
+`castEnded` is the last picture that ended by itself, for ten minutes or until the next one:
+the device, the END reason, a `cause` and a `detail` in words.
+
+| `cause` | What happened |
+|---|---|
+| `unreachable`, `linkLost` | No connection could be made, or it is gone |
+| `notProven` | It did not prove that it is a Cast device; `detail` has the rule that failed |
+| `launchRefused`, `launchFailed` | Somebody at the TV said no, or the receiver did not start |
+| `receiverSilent`, `receiverTooOld`, `receiverClosed` | It does not answer, speaks no protocol this version knows, or closed before it had anything to show |
+| `inUse`, `leftAtTv` | Another sender's picture is on it, or somebody left the receiver at the TV |
+| `streamFailed` | The receiver could not play the stream, or lost it |
+
+`castBlocked` says that the system refuses the search its socket. Names of devices stay on
+these surfaces: the log and `/api/debug` say "the Cast device".
+
+### Against a stand-in
+
+Two variables, read by a build whose version ends in `-dev` and by no other
+(`net/cast_development.cpp`), let the sender be tried without a TV:
+
+| Variable | Effect |
+|---|---|
+| `SATELLITE_CAST_DEV_ROOT` | The certificate in this file counts as one more authority for Cast devices |
+| `SATELLITE_CAST_SEARCH=loopback` | The search stays on this PC |
+
+The receiver's repository has a stand-in device that runs the real receiver
+(`tools/cast-bridge`) and prints the certificate's path. Such a build also looks for
+devices on the PC itself, which a release never does.
+
+### With a real device
+
+A stand-in cannot show whether a genuine device passes: its certificates are its own. The
+rules are held to certificates of three real models and to Chromium's test chains, and no
+genuine device has been asked yet. To try one, start a development build with
+`SATELLITE_SCREEN_SOURCE=synthetic` and without the two variables above, and pick the
+device in a Dish app:
+
+1. A device that shows pictures is in the list by its own name. A speaker is not.
+2. The Dish receiver opens on it. In Satellite's log there is no line "The Cast device did
+   not prove that it is one"; if there is, it names the rule that failed.
+3. Nothing sends the picture yet, so the receiver says after about 25 s that the screen
+   could not be shown, and closes 30 s later. A stop before that closes it at once.
+4. Leaving the receiver with the TV's own remote ends the picture with `stopped`.
+5. A device that asks somebody in the room first: a yes goes on, a no ends it with
+   `stopped`.
+6. A device that loses its power ends the picture with `viewerLost` within 10 s.
+
+Each model with other certificates is a case of its own: an old Chromecast, a new one, a TV
+with Cast built in.
 
 ## Updater
 
