@@ -275,3 +275,49 @@ the 90-day freshness window.
   bundled USB transport for the composite personas is usbip-win2 0.9.8.1
   (was 0.9.7.5), the client speaks the 0.9.7.x, 0.9.8.0 and 0.9.8.1 request
   formats, and the SDK's own driver INF is 1.8.1.2248 (`driver_pins.h`).
+
+## nv-codec-headers (`lib/nvenc/nvEncodeAPI.h`)
+
+- Component: FFmpeg/nv-codec-headers (NVIDIA Video Codec SDK C header)
+- Upstream: https://github.com/FFmpeg/nv-codec-headers
+- Pinned-commit: n11.1.5.4
+- Last-vendored: 2026-12-25
+- License: MIT
+- Notes: vendored as `include/ffnvcodec/nvEncodeAPI.h`, byte-identical to the
+  `n11.1.5.4` tag (commit `85f332a190555b56a1d5d4c070a076c871c0dcea`). No local
+  modifications. Used on Windows by `src/platform/windows/screen/nvenc_encoder.cpp`
+  to load `nvEncodeAPI64.dll` from System32 at runtime. API 11.1 is the oldest
+  NVENC interface carrying P1-P7 presets, ultra-low-latency tuning,
+  `enableFillerDataInsertion`, `zeroReorderDelay`, `repeatSPSPPS`, VUI colour
+  fields and `NvEncReconfigureEncoder`, targeting NVIDIA Windows driver 471.41
+  and newer.
+
+## AMD AMF (`lib/amf/`)
+
+- Component: GPUOpen-LibrariesAndSDKs/AMF (Advanced Media Framework C++ headers)
+- Upstream: https://github.com/GPUOpen-LibrariesAndSDKs/AMF
+- Pinned-commit: v1.5.3
+- Last-vendored: 2026-12-25
+- License: MIT
+- Notes: vendored subset of `amf/public/include/core/` and
+  `amf/public/include/components/` (`ColorSpace.h`, `Component.h`,
+  `ComponentCaps.h`, `PreAnalysis.h`, `VideoEncoderHEVC.h`, `VideoEncoderVCE.h`
+  and their 18 transitive core headers), each file byte-identical to the `v1.5.3`
+  tag (commit `57ee0cfb0e1a08d9041f77435653794c1b012be0`). No FFmpeg wrapper
+  headers are included and no local modifications exist. Used on Windows by
+  `src/platform/windows/screen/amf_encoder.cpp` against System32 `amfrt64.dll`.
+
+## Intel libvpl (`lib/vpl/`)
+
+- Component: intel/libvpl (Intel Video Processing Library C API headers)
+- Upstream: https://github.com/intel/libvpl
+- Pinned-commit: v2.18.0
+- Last-vendored: 2026-12-25
+- License: MIT
+- Notes: vendored `api/vpl/*.h` C headers under `lib/vpl/vpl/`, byte-identical
+  to the `v2.18.0` tag (commit `614c133fb0996eb3058af8ad297cbe7c8db01b31`). No
+  local modifications. Used on Windows by
+  `src/platform/windows/screen/vpl_encoder.cpp` together with Satellite's own
+  hardened DriverStore registry loader (`src/core/screen/win_vpl_lookup.h`),
+  which never searches `PATH`, the working directory or user environment
+  variables.

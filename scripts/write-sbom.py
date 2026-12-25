@@ -182,6 +182,19 @@ def add_windows(doc, vcpkg_installed, triplet):
     vigem_headers = re.search(r"## ViGEm Bus Driver SDK.*?Pinned-commit: (v[\d.]+)", read("lib/VENDORED.md"), re.S)
     doc.add("ViGEmClient", vigem_headers.group(1), "MIT", "https://github.com/ViGEm/ViGEmClient",
             purl=f"pkg:github/ViGEm/ViGEmClient@{vigem_headers.group(1)}")
+    vendored = read("lib/VENDORED.md")
+    nvenc = re.search(r"## nv-codec-headers.*?Pinned-commit: n([\d.]+)", vendored, re.S)
+    doc.add("nv-codec-headers", nvenc.group(1), "MIT",
+            f"https://github.com/FFmpeg/nv-codec-headers/releases/tag/n{nvenc.group(1)}",
+            purl=f"pkg:github/FFmpeg/nv-codec-headers@n{nvenc.group(1)}")
+    amf = re.search(r"## AMD AMF.*?Pinned-commit: v([\d.]+)", vendored, re.S)
+    doc.add("AMD-AMF", amf.group(1), "MIT",
+            f"https://github.com/GPUOpen-LibrariesAndSDKs/AMF/releases/tag/v{amf.group(1)}",
+            purl=f"pkg:github/GPUOpen-LibrariesAndSDKs/AMF@v{amf.group(1)}")
+    vpl = re.search(r"## Intel libvpl.*?Pinned-commit: v([\d.]+)", vendored, re.S)
+    doc.add("intel-libvpl", vpl.group(1), "MIT",
+            f"https://github.com/intel/libvpl/releases/tag/v{vpl.group(1)}",
+            purl=f"pkg:github/intel/libvpl@v{vpl.group(1)}")
 
 
 def add_appimage(doc, appdir):
