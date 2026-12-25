@@ -148,6 +148,8 @@ set(SATELLITE_SCREEN_CORE_SOURCES
     src/core/screen/win_picture_policy.cpp
     src/core/screen/win_vpl_lookup.cpp
     src/core/screen/win_color_math.cpp
+    src/core/screen/linux_picture_policy.cpp
+    src/core/screen/linux_apps_policy.cpp
 )
 
 # Core domain (portable, no OS deps). The session's three have members of their own for
@@ -1412,6 +1414,12 @@ satellite_add_pure_test(test_path_wait tests/test_path_wait.cpp)
 satellite_add_pure_test(test_stream_life tests/test_stream_life.cpp)
 satellite_add_pure_test(test_sound_route tests/test_sound_route.cpp)
 satellite_add_pure_test(test_media_reasons tests/test_media_reasons.cpp)
+satellite_add_pure_test(test_linux_picture_policy tests/test_linux_picture_policy.cpp)
+satellite_add_pure_test(test_linux_apps_policy tests/test_linux_apps_policy.cpp)
+satellite_add_pure_test(test_linux_bitstream tests/test_linux_bitstream.cpp
+    src/platform/linux/screen/linux_bitstream.cpp)
+satellite_add_pure_test(test_linux_pixel_convert tests/test_linux_pixel_convert.cpp
+    src/platform/linux/screen/linux_pixel_convert.cpp)
 satellite_add_pure_test(test_proven_address tests/test_proven_address.cpp)
 satellite_add_pure_test(test_frame_pace tests/test_frame_pace.cpp)
 satellite_add_pure_test(test_picture_link tests/test_picture_link.cpp)

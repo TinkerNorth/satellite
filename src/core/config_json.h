@@ -30,6 +30,7 @@ inline std::string serializeConfig(const Config& cfg) {
     j["allowMouseControl"] = cfg.allowMouseControl;
     j["allowScreen"] = cfg.allowScreen;
     j["screenPort"] = cfg.screenPort;
+    j["screenRestoreToken"] = cfg.screenRestoreToken;
     j["controllerAudio"] = cfg.controllerAudio;
     j["controllerAudioMic"] = cfg.controllerAudioMic;
     j["controllerAudioSpeaker"] = cfg.controllerAudioSpeaker;
@@ -115,6 +116,7 @@ inline void parseConfigInto(const std::string& text, Config& cfg) {
         cfg.screenPort = static_cast<int>(n);
     }
     settleScreenPort(cfg);
+    cfg.screenRestoreToken = jsonStr(j, "screenRestoreToken");
     // Absent in configs written before controller audio existed, which must
     // read as the default (on) rather than as an explicit opt-out.
     cfg.controllerAudio = jsonBool(j, "controllerAudio", cfg.controllerAudio);

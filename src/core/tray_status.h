@@ -41,10 +41,64 @@ struct TrayStatusInput {
     std::vector<std::string> screenRows; // core/screen_sign.h's tooltipRows
     size_t pendingPairRequests = 0;
     bool updateReady = false;
+    // Active screen / sound viewing device names for the tray sign and Linux
+    // tray-less resident notification / Background portal status (D-93).
+    std::string screenDevice;
+    std::string soundDevice;
 };
+
+inline bool trayHasDistinctSound(const TrayStatusInput& in) {
+    return !in.soundDevice.empty() && in.soundDevice != in.screenDevice;
+}
 
 inline bool trayNeedsAttention(const TrayStatusInput& in) {
     return in.pendingPairRequests > 0 || in.updateReady;
+}
+
+// Menu item label that stops screen and sound everywhere (D-93, Windows & Linux).
+inline std::string formatTrayStopScreenLabel(const TrayStatusInput& in) {
+    if (!in.screenDevice.empty()) return "Stop showing the screen";
+    if (!in.soundDevice.empty()) return "Stop playing the sound";
+    return {};
+}
+
+// Status string passed to org.freedesktop.portal.Background SetStatus on Linux
+// so GNOME Shell's Background Apps Quick Settings panel keeps a lasting sign.
+inline std::string formatBackgroundPortalStatus(const TrayStatusInput& in) {
+    const bool hasScreen = !in.screenDevice.empty();
+    const bool hasSound = trayHasDistinctSound(in);
+    if (hasScreen && hasSound) {
+        return "Showing screen on " + in.screenDevice + kMiddleDot + "Playing sound on " +
+               in.soundDevice;
+    }
+    if (hasScreen) return "Showing screen on " + in.screenDevice;
+    if (hasSound) return "Playing sound on " + in.soundDevice;
+    return {};
+}
+
+// Persistent resident notification summary on tray-less Linux desktops (D-93).
+inline std::string formatResidentSignSummary(const TrayStatusInput& in) {
+    const bool hasScreen = !in.screenDevice.empty();
+    const bool hasSound = trayHasDistinctSound(in);
+    if (hasScreen && hasSound) {
+        return "Screen on " + in.screenDevice + kMiddleDot + "Sound on " + in.soundDevice;
+    }
+    if (hasScreen) return "Screen on " + in.screenDevice;
+    if (hasSound) return "Sound on " + in.soundDevice;
+    return {};
+}
+
+// Persistent resident notification body (also used for one-shot start alerts).
+inline std::string formatResidentSignBody(const TrayStatusInput& in) {
+    const bool hasScreen = !in.screenDevice.empty();
+    const bool hasSound = trayHasDistinctSound(in);
+    if (hasScreen && hasSound) {
+        return in.screenDevice + " is showing this PC's screen" + kMiddleDot + in.soundDevice +
+               " is playing this PC's sound";
+    }
+    if (hasScreen) return in.screenDevice + " is showing this PC's screen";
+    if (hasSound) return in.soundDevice + " is playing this PC's sound";
+    return {};
 }
 
 // Disabled top status row shared across Windows, macOS, and Linux trays:
@@ -52,7 +106,7 @@ inline bool trayNeedsAttention(const TrayStatusInput& in) {
 //   Listening · 1 / 16 controller
 //   Listening · idle
 //   Stopped
-// With an optional pending-pairing suffix when a Path B request is waiting.
+// With an optional pending-pairing suffix and active screen/sound sign (D-93).
 inline std::string formatTrayStatusLine(const TrayStatusInput& in) {
     std::string line;
     if (!in.listening) {
@@ -76,6 +130,14 @@ inline std::string formatTrayStatusLine(const TrayStatusInput& in) {
         line += kMiddleDot;
         line += std::to_string(in.pendingPairRequests) + " pairing requests";
     }
+    if (!in.screenDevice.empty()) {
+        line += kMiddleDot;
+        line += "Screen on " + in.screenDevice;
+    }
+    if (trayHasDistinctSound(in)) {
+        line += kMiddleDot;
+        line += "Sound on " + in.soundDevice;
+    }
     return line;
 }
 
@@ -93,7 +155,12 @@ inline std::string formatTrayTooltip(const TrayStatusInput& in) {
         const std::string longer = tip + kMiddleDot + part;
         if (endOfUnits(longer, TOOLTIP_UNITS) == longer.size()) tip = longer;
     };
-    for (const std::string& row : in.screenRows) add(row);
+    if (!in.screenRows.empty()) {
+        for (const std::string& row : in.screenRows) add(row);
+    } else {
+        if (!in.screenDevice.empty()) add("Screen on " + in.screenDevice);
+        if (trayHasDistinctSound(in)) add("Sound on " + in.soundDevice);
+    }
     if (!in.listening) {
         add("Stopped");
     } else if (active <= 0) {

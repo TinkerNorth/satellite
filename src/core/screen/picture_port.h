@@ -190,6 +190,11 @@ class IPicturePort {
     // An order can be taken, or the one that stood changed. Called on the send
     // thread, also just after a stop: it may signal and nothing else.
     virtual void orderChanged() noexcept = 0;
+
+    // Requests interactive OS screen-capture consent (for example Wayland's
+    // xdg-desktop-portal ScreenCast picker) when triggered explicitly by the
+    // operator on this PC. Harmless no-op where no picker exists.
+    virtual PictureSupport requestConsent() { return support(); }
 };
 
 } // namespace satellite::screen

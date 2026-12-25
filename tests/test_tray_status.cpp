@@ -140,11 +140,68 @@ static void testAttentionIndicator() {
     EXPECT(trayNeedsAttention(upd));
 }
 
+static void testScreenAndTrayLessSign() {
+    TEST("tray screen/sound status lines and stop labels follow D-93");
+    TrayStatusInput screenOnly;
+    screenOnly.listening = true;
+    screenOnly.screenDevice = "Living room TV";
+    EXPECT(formatTrayStatusLine(screenOnly).find("Screen on Living room TV") != std::string::npos);
+    EXPECT(formatTrayTooltip(screenOnly).find("Screen on Living room TV") != std::string::npos);
+    EXPECT_EQ(satellite::tray::formatTrayStopScreenLabel(screenOnly),
+              std::string("Stop showing the screen"));
+    EXPECT_EQ(satellite::tray::formatBackgroundPortalStatus(screenOnly),
+              std::string("Showing screen on Living room TV"));
+    EXPECT_EQ(satellite::tray::formatResidentSignSummary(screenOnly),
+              std::string("Screen on Living room TV"));
+    EXPECT_EQ(satellite::tray::formatResidentSignBody(screenOnly),
+              std::string("Living room TV is showing this PC's screen"));
+
+    TrayStatusInput soundOnly;
+    soundOnly.listening = true;
+    soundOnly.soundDevice = "Pixel 9";
+    EXPECT(formatTrayStatusLine(soundOnly).find("Sound on Pixel 9") != std::string::npos);
+    EXPECT(formatTrayTooltip(soundOnly).find("Sound on Pixel 9") != std::string::npos);
+    EXPECT_EQ(satellite::tray::formatTrayStopScreenLabel(soundOnly),
+              std::string("Stop playing the sound"));
+    EXPECT_EQ(satellite::tray::formatBackgroundPortalStatus(soundOnly),
+              std::string("Playing sound on Pixel 9"));
+    EXPECT_EQ(satellite::tray::formatResidentSignSummary(soundOnly),
+              std::string("Sound on Pixel 9"));
+    EXPECT_EQ(satellite::tray::formatResidentSignBody(soundOnly),
+              std::string("Pixel 9 is playing this PC's sound"));
+
+    TrayStatusInput split;
+    split.listening = true;
+    split.screenDevice = "Living room TV";
+    split.soundDevice = "Pixel 9";
+    EXPECT(formatTrayStatusLine(split).find("Screen on Living room TV") != std::string::npos);
+    EXPECT(formatTrayStatusLine(split).find("Sound on Pixel 9") != std::string::npos);
+    EXPECT_EQ(satellite::tray::formatTrayStopScreenLabel(split),
+              std::string("Stop showing the screen"));
+    EXPECT_EQ(satellite::tray::formatBackgroundPortalStatus(split),
+              std::string("Showing screen on Living room TV \xC2\xB7 Playing sound on Pixel 9"));
+
+    TrayStatusInput samePlace;
+    samePlace.listening = true;
+    samePlace.screenDevice = "Living room TV";
+    samePlace.soundDevice = "Living room TV";
+    EXPECT(formatTrayStatusLine(samePlace).find("Sound on") == std::string::npos);
+    EXPECT_EQ(satellite::tray::formatBackgroundPortalStatus(samePlace),
+              std::string("Showing screen on Living room TV"));
+
+    TrayStatusInput idle;
+    idle.listening = true;
+    EXPECT(satellite::tray::formatTrayStopScreenLabel(idle).empty());
+    EXPECT(satellite::tray::formatBackgroundPortalStatus(idle).empty());
+    EXPECT(satellite::tray::formatResidentSignSummary(idle).empty());
+}
+
 int main() {
     return satellite::test::runMain("test_tray_status", [] {
         std::cout << "Running tray status tests...\n\n";
         testStatusLine();
         testTooltip();
         testAttentionIndicator();
+        testScreenAndTrayLessSign();
     });
 }

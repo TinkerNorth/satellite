@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include "platform/linux/screen/linux_pixel_convert.h"
+
+#include "core/bits.h"
+#include "core/byte_order.h"
+
+#include <algorithm>
+#include <cstring>
+
+namespace satellite::screen::linuxos {
+
+namespace {
+
+struct Rgb8 {
+    int32_t r = 0;
+    int32_t g = 0;
+    int32_t b = 0;
+};
+
+// ITU-R BT.709 limited-range (Y: 16..235, Cb/Cr: 16..240) fixed-point * 256:
+//   Y  =  16 + ( 47*R + 157*G +  16*B + 128) >> 8
+//   Cb = 128 + (-26*R -  87*G + 112*B + 128) >> 8
+//   Cr = 128 + (112*R - 102*G -  10*B + 128) >> 8
+uint8_t clampByte(int32_t v) noexcept {
+    return static_cast<uint8_t>(std::clamp(v, int32_t{0}, int32_t{255}));
+}
+
+uint8_t bt709Y(Rgb8 c) noexcept {
+    return clampByte(16 + ((47 * c.r + 157 * c.g + 16 * c.b + 128) / 256));
+}
+
+uint8_t bt709U(Rgb8 c) noexcept {
+    return clampByte(128 + ((-26 * c.r - 87 * c.g + 112 * c.b + 128) / 256));
+}
+
+uint8_t bt709V(Rgb8 c) noexcept {
+    return clampByte(128 + ((112 * c.r - 102 * c.g - 10 * c.b + 128) / 256));
+}
+
+Rgb8 readRgbPixel(const uint8_t* p, uint32_t drmFormat) noexcept {
+    switch (drmFormat) {
+    case FOURCC_XRGB8888:
+    case FOURCC_ARGB8888:
+        return {p[2], p[1], p[0]};
+    case FOURCC_XBGR8888:
+    case FOURCC_ABGR8888:
+        return {p[0], p[1], p[2]};
+    case FOURCC_BGRX8888:
+    case FOURCC_BGRA8888:
+        return {p[1], p[2], p[3]};
+    case FOURCC_RGBX8888:
+    case FOURCC_RGBA8888:
+        return {p[3], p[2], p[1]};
+    case FOURCC_XRGB2101010:
+    case FOURCC_ARGB2101010: {
+        const uint32_t word = satellite::readLE32(p);
+        return {static_cast<int32_t>((word >> 22U) & 0xFFU),
+                static_cast<int32_t>((word >> 12U) & 0xFFU),
+                static_cast<int32_t>((word >> 2U) & 0xFFU)};
+    }
+    case FOURCC_XBGR2101010:
+    case FOURCC_ABGR2101010: {
+        const uint32_t word = satellite::readLE32(p);
+        return {static_cast<int32_t>((word >> 2U) & 0xFFU),
+                static_cast<int32_t>((word >> 12U) & 0xFFU),
+                static_cast<int32_t>((word >> 22U) & 0xFFU)};
+    }
+    default:
+        return {};
+    }
+}
+
+bool isSupportedRgbFormat(uint32_t drmFormat) noexcept {
+    switch (drmFormat) {
+    case FOURCC_XRGB8888:
+    case FOURCC_ARGB8888:
+    case FOURCC_XBGR8888:
+    case FOURCC_ABGR8888:
+    case FOURCC_BGRX8888:
+    case FOURCC_BGRA8888:
+    case FOURCC_RGBX8888:
+    case FOURCC_RGBA8888:
+    case FOURCC_XRGB2101010:
+    case FOURCC_ARGB2101010:
+    case FOURCC_XBGR2101010:
+    case FOURCC_ABGR2101010:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool validRgbSource(const PixelSource& src) noexcept {
+    if (src.data == nullptr || src.width == 0 || src.height == 0) return false;
+    if (src.stride < src.width * 4U) return false;
+    const size_t minBytes = static_cast<size_t>(src.height - 1U) * src.stride + src.width * 4U;
+    return src.dataSize >= minBytes;
+}
+
+bool validNv12Source(const PixelSource& src) noexcept {
+    if (src.data == nullptr || src.width == 0 || src.height == 0) return false;
+    if ((src.width % 2U) != 0 || (src.height % 2U) != 0) return false;
+    if (src.stride < src.width) return false;
+    const uint8_t* const uv =
+        src.uvData != nullptr ? src.uvData : src.data + size_t{src.stride} * src.height;
+    const uint32_t uvStride = src.uvStride > 0 ? src.uvStride : src.stride;
+    if (uvStride < src.width) return false;
+    if (src.uvData == nullptr) {
+        const size_t need = size_t{src.stride} * src.height + size_t{uvStride} * (src.height / 2U);
+        return src.dataSize >= need;
+    }
+    return uv != nullptr;
+}
+
+bool scaleNv12ToNv12(const PixelSource& src, const Nv12Dest& dst) noexcept {
+    const uint8_t* const srcUv =
+        src.uvData != nullptr ? src.uvData : src.data + size_t{src.stride} * src.height;
+    const uint32_t srcUvStride = src.uvStride > 0 ? src.uvStride : src.stride;
+    if (src.width == dst.width && src.height == dst.height) {
+        for (uint32_t y = 0; y < dst.height; y++) {
+            std::memcpy(dst.yPlane + size_t{y} * dst.yStride, src.data + size_t{y} * src.stride,
+                        dst.width);
+        }
+        for (uint32_t y = 0; y < dst.height / 2U; y++) {
+            std::memcpy(dst.uvPlane + size_t{y} * dst.uvStride, srcUv + size_t{y} * srcUvStride,
+                        dst.width);
+        }
+        return true;
+    }
+    for (uint32_t dy = 0; dy < dst.height; dy++) {
+        const uint32_t sy = static_cast<uint32_t>((uint64_t{dy} * src.height) / dst.height);
+        const uint8_t* const sRow = src.data + size_t{sy} * src.stride;
+        uint8_t* const dRow = dst.yPlane + size_t{dy} * dst.yStride;
+        for (uint32_t dx = 0; dx < dst.width; dx++) {
+            const uint32_t sx = static_cast<uint32_t>((uint64_t{dx} * src.width) / dst.width);
+            dRow[dx] = sRow[sx];
+        }
+    }
+    const uint32_t cH = dst.height / 2U;
+    const uint32_t cW = dst.width / 2U;
+    for (uint32_t cy = 0; cy < cH; cy++) {
+        const uint32_t sy = static_cast<uint32_t>((uint64_t{cy} * (src.height / 2U)) / cH);
+        const uint8_t* const sRow = srcUv + size_t{sy} * srcUvStride;
+        uint8_t* const dRow = dst.uvPlane + size_t{cy} * dst.uvStride;
+        for (uint32_t cx = 0; cx < cW; cx++) {
+            const uint32_t sx = static_cast<uint32_t>((uint64_t{cx} * (src.width / 2U)) / cW);
+            dRow[cx * 2U] = sRow[sx * 2U];
+            dRow[cx * 2U + 1U] = sRow[sx * 2U + 1U];
+        }
+    }
+    return true;
+}
+
+bool scaleNv12ToI420(const PixelSource& src, const I420Dest& dst) noexcept {
+    const uint8_t* const srcUv =
+        src.uvData != nullptr ? src.uvData : src.data + size_t{src.stride} * src.height;
+    const uint32_t srcUvStride = src.uvStride > 0 ? src.uvStride : src.stride;
+    for (uint32_t dy = 0; dy < dst.height; dy++) {
+        const uint32_t sy = static_cast<uint32_t>((uint64_t{dy} * src.height) / dst.height);
+        const uint8_t* const sRow = src.data + size_t{sy} * src.stride;
+        uint8_t* const dRow = dst.yPlane + size_t{dy} * dst.yStride;
+        if (src.width == dst.width) {
+            std::memcpy(dRow, sRow, dst.width);
+        } else {
+            for (uint32_t dx = 0; dx < dst.width; dx++) {
+                const uint32_t sx = static_cast<uint32_t>((uint64_t{dx} * src.width) / dst.width);
+                dRow[dx] = sRow[sx];
+            }
+        }
+    }
+    const uint32_t cH = dst.height / 2U;
+    const uint32_t cW = dst.width / 2U;
+    for (uint32_t cy = 0; cy < cH; cy++) {
+        const uint32_t sy = static_cast<uint32_t>((uint64_t{cy} * (src.height / 2U)) / cH);
+        const uint8_t* const sRow = srcUv + size_t{sy} * srcUvStride;
+        uint8_t* const dU = dst.uPlane + size_t{cy} * dst.uStride;
+        uint8_t* const dV = dst.vPlane + size_t{cy} * dst.vStride;
+        for (uint32_t cx = 0; cx < cW; cx++) {
+            const uint32_t sx = static_cast<uint32_t>((uint64_t{cx} * (src.width / 2U)) / cW);
+            dU[cx] = sRow[sx * 2U];
+            dV[cx] = sRow[sx * 2U + 1U];
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool convertToNv12Bt709(const PixelSource& src, const Nv12Dest& dst) noexcept {
+    if (dst.yPlane == nullptr || dst.uvPlane == nullptr || dst.width == 0 || dst.height == 0) {
+        return false;
+    }
+    if ((dst.width % 2U) != 0 || (dst.height % 2U) != 0) return false;
+    if (dst.yStride < dst.width || dst.uvStride < dst.width) return false;
+
+    if (src.drmFormat == FOURCC_NV12) { return validNv12Source(src) && scaleNv12ToNv12(src, dst); }
+    if (!isSupportedRgbFormat(src.drmFormat) || !validRgbSource(src)) return false;
+
+    for (uint32_t dy = 0; dy < dst.height; dy += 2U) {
+        const uint32_t sy0 = static_cast<uint32_t>((uint64_t{dy} * src.height) / dst.height);
+        const uint32_t sy1 = static_cast<uint32_t>((uint64_t{dy + 1U} * src.height) / dst.height);
+        const uint8_t* const row0 = src.data + size_t{sy0} * src.stride;
+        const uint8_t* const row1 = src.data + size_t{sy1} * src.stride;
+        uint8_t* const yRow0 = dst.yPlane + size_t{dy} * dst.yStride;
+        uint8_t* const yRow1 = dst.yPlane + size_t{dy + 1U} * dst.yStride;
+        uint8_t* const uvRow = dst.uvPlane + size_t{dy / 2U} * dst.uvStride;
+
+        for (uint32_t dx = 0; dx < dst.width; dx += 2U) {
+            const uint32_t sx0 = static_cast<uint32_t>((uint64_t{dx} * src.width) / dst.width);
+            const uint32_t sx1 = static_cast<uint32_t>((uint64_t{dx + 1U} * src.width) / dst.width);
+            const Rgb8 c00 = readRgbPixel(row0 + size_t{sx0} * 4U, src.drmFormat);
+            const Rgb8 c01 = readRgbPixel(row0 + size_t{sx1} * 4U, src.drmFormat);
+            const Rgb8 c10 = readRgbPixel(row1 + size_t{sx0} * 4U, src.drmFormat);
+            const Rgb8 c11 = readRgbPixel(row1 + size_t{sx1} * 4U, src.drmFormat);
+            yRow0[dx] = bt709Y(c00);
+            yRow0[dx + 1U] = bt709Y(c01);
+            yRow1[dx] = bt709Y(c10);
+            yRow1[dx + 1U] = bt709Y(c11);
+            const Rgb8 avg{(c00.r + c01.r + c10.r + c11.r + 2) / 4,
+                           (c00.g + c01.g + c10.g + c11.g + 2) / 4,
+                           (c00.b + c01.b + c10.b + c11.b + 2) / 4};
+            uvRow[dx] = bt709U(avg);
+            uvRow[dx + 1U] = bt709V(avg);
+        }
+    }
+    return true;
+}
+
+bool convertToI420Bt709(const PixelSource& src, const I420Dest& dst) noexcept {
+    if (dst.yPlane == nullptr || dst.uPlane == nullptr || dst.vPlane == nullptr || dst.width == 0 ||
+        dst.height == 0) {
+        return false;
+    }
+    if ((dst.width % 2U) != 0 || (dst.height % 2U) != 0) return false;
+    if (dst.yStride < dst.width || dst.uStride < dst.width / 2U || dst.vStride < dst.width / 2U) {
+        return false;
+    }
+
+    if (src.drmFormat == FOURCC_NV12) { return validNv12Source(src) && scaleNv12ToI420(src, dst); }
+    if (!isSupportedRgbFormat(src.drmFormat) || !validRgbSource(src)) return false;
+
+    for (uint32_t dy = 0; dy < dst.height; dy += 2U) {
+        const uint32_t sy0 = static_cast<uint32_t>((uint64_t{dy} * src.height) / dst.height);
+        const uint32_t sy1 = static_cast<uint32_t>((uint64_t{dy + 1U} * src.height) / dst.height);
+        const uint8_t* const row0 = src.data + size_t{sy0} * src.stride;
+        const uint8_t* const row1 = src.data + size_t{sy1} * src.stride;
+        uint8_t* const yRow0 = dst.yPlane + size_t{dy} * dst.yStride;
+        uint8_t* const yRow1 = dst.yPlane + size_t{dy + 1U} * dst.yStride;
+        uint8_t* const uRow = dst.uPlane + size_t{dy / 2U} * dst.uStride;
+        uint8_t* const vRow = dst.vPlane + size_t{dy / 2U} * dst.vStride;
+
+        for (uint32_t dx = 0; dx < dst.width; dx += 2U) {
+            const uint32_t sx0 = static_cast<uint32_t>((uint64_t{dx} * src.width) / dst.width);
+            const uint32_t sx1 = static_cast<uint32_t>((uint64_t{dx + 1U} * src.width) / dst.width);
+            const Rgb8 c00 = readRgbPixel(row0 + size_t{sx0} * 4U, src.drmFormat);
+            const Rgb8 c01 = readRgbPixel(row0 + size_t{sx1} * 4U, src.drmFormat);
+            const Rgb8 c10 = readRgbPixel(row1 + size_t{sx0} * 4U, src.drmFormat);
+            const Rgb8 c11 = readRgbPixel(row1 + size_t{sx1} * 4U, src.drmFormat);
+            yRow0[dx] = bt709Y(c00);
+            yRow0[dx + 1U] = bt709Y(c01);
+            yRow1[dx] = bt709Y(c10);
+            yRow1[dx + 1U] = bt709Y(c11);
+            const Rgb8 avg{(c00.r + c01.r + c10.r + c11.r + 2) / 4,
+                           (c00.g + c01.g + c10.g + c11.g + 2) / 4,
+                           (c00.b + c01.b + c10.b + c11.b + 2) / 4};
+            uRow[dx / 2U] = bt709U(avg);
+            vRow[dx / 2U] = bt709V(avg);
+        }
+    }
+    return true;
+}
+
+} // namespace satellite::screen::linuxos

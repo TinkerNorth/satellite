@@ -1192,6 +1192,10 @@ struct Config {
     // its apps. Off by default: a pairing made for controllers does not gain it.
     bool allowScreen = false;
     int screenPort = DEFAULT_SCREEN_PORT;
+    // Opaque xdg-desktop-portal ScreenCast restore_token (persist_mode = 2) on
+    // Wayland so interactive consent is asked once on the PC. Never logged and
+    // always scrubbed from diagnostics.
+    std::string screenRestoreToken;
 
     // Controller audio (the emulated pad's own mic/speaker endpoints). On by
     // default because a DualSense that presents no audio endpoints is not the

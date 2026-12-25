@@ -271,6 +271,22 @@ static void test_allow_screen_default_and_persistence() {
     EXPECT(out.allowScreen);
 }
 
+static void test_screen_restore_token_default_and_persistence() {
+    TEST("screenRestoreToken: empty by default, absent reads empty, opaque token round-trips");
+    EXPECT(Config{}.screenRestoreToken.empty());
+    Config legacy;
+    parseConfigInto(R"({"udpPort":9876,"allowScreen":true})", legacy);
+    EXPECT(legacy.screenRestoreToken.empty());
+
+    Config in;
+    in.screenRestoreToken = "portal-restore-token-opaque-7a9b";
+    const std::string text = serializeConfig(in);
+    EXPECT(text.find("\"screenRestoreToken\"") != std::string::npos);
+    Config out;
+    parseConfigInto(text, out);
+    EXPECT_EQ(out.screenRestoreToken, in.screenRestoreToken);
+}
+
 static int screenPortFrom(const char* text) {
     Config cfg;
     parseConfigInto(text, cfg);
@@ -483,6 +499,7 @@ int main() {
         test_controller_db_updates_default_and_persistence();
         test_allow_mouse_control_default_and_persistence();
         test_allow_screen_default_and_persistence();
+        test_screen_restore_token_default_and_persistence();
         test_screen_port_loads_and_settles();
     });
 }
