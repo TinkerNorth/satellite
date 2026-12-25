@@ -92,9 +92,12 @@ void CastDirectory::begin(TimeMs now) {
         for (Held& held : records) held.endsAt = std::min(held.endsAt, now + KEPT_FROM_BEFORE);
     }
     missing_.clear();
+    asking_ = true;
     settle(now);
     lookAgain(now);
 }
+
+void CastDirectory::rest() { asking_ = false; }
 
 void CastDirectory::lookAgain(TimeMs now) {
     browse_ = {now + between(SOONEST, LATEST), FIRST_WAIT};
@@ -150,6 +153,7 @@ void CastDirectory::settle(TimeMs now) {
 
 std::vector<mdns::Packet> CastDirectory::questions(TimeMs now) {
     settle(now);
+    if (!asking_) return {};
     std::set<Key> due;
     const auto isDue = [&](Asking& asking) {
         if (asking.at > now) return false;
@@ -184,10 +188,15 @@ std::vector<mdns::Packet> CastDirectory::questions(TimeMs now) {
 }
 
 TimeMs CastDirectory::wakeAt() const {
-    TimeMs at = browse_.at;
+    TimeMs at = NEVER;
+    for (const auto& [key, records] : held_) {
+        for (const Held& held : records) at = std::min(at, held.endsAt);
+    }
+    if (!asking_) return at;
+    at = std::min(at, browse_.at);
     for (const auto& [key, asking] : missing_) at = std::min(at, asking.at);
     for (const auto& [key, records] : held_) {
-        for (const Held& held : records) at = std::min({at, held.endsAt, held.renewAt});
+        for (const Held& held : records) at = std::min(at, held.renewAt);
     }
     return at;
 }

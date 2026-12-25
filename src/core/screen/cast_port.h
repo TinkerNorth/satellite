@@ -6,6 +6,7 @@
 #include "core/screen/media_wire.h"
 #include "core/screen/screen_director.h"
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
@@ -17,6 +18,7 @@ struct CastDevice {
     std::string target; // "cast:<id>", the same for a device each time it is found
     std::string name;
     std::string model;
+    std::vector<uint32_t> addresses{}; // network order; for this program only
 };
 
 struct CastSearch {

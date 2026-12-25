@@ -15,6 +15,7 @@
 
 #include <openssl/conf.h>
 #include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <openssl/rsa.h>
 #include <openssl/x509v3.h>
 
@@ -120,6 +121,14 @@ inline Certificate read(const Bytes& der) {
     auto certificate = readCertificate(der);
     EXPECT(certificate.has_value());
     return certificate ? std::move(*certificate) : Certificate{};
+}
+
+inline std::string pemOf(const Bytes& der) {
+    const satellite::net::BioHandle text(BIO_new(BIO_s_mem()));
+    EXPECT(PEM_write_bio_X509(text.get(), read(der).x509.get()) == 1);
+    const char* begin = nullptr;
+    const long size = BIO_get_mem_data(text.get(), &begin);
+    return {begin, static_cast<size_t>(size)};
 }
 
 // A key takes a while to make, so a suite makes one set.

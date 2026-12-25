@@ -38,6 +38,9 @@ class CastDirectory {
     // Listening begins. What was known before stays only if it is heard again soon: it may
     // have left while nobody listened.
     void begin(TimeMs now);
+    // Listening is over: nothing is asked any more, and what was heard holds for as long as
+    // it was said to.
+    void rest();
     // Someone looks again: the questions, which come ever more seldom, start over.
     void lookAgain(TimeMs now);
     void hear(std::span<const uint8_t> packet, TimeMs now);
@@ -85,6 +88,7 @@ class CastDirectory {
     mdns::WireName service_;
     bool loopback_;
     std::minstd_rand random_;
+    bool asking_ = false;
     std::map<Key, std::vector<Held>> held_; // by name in small letters, first heard first
     std::map<Key, Asking> missing_;
     Asking browse_;

@@ -439,6 +439,32 @@ void aNewSearchKeepsWhatAnswers() {
 
 // ---- What is asked ------------------------------------------------------------------
 
+void nobodyLooksAnyMore() {
+    TEST("once nobody looks nothing is asked, and what is known holds to its end and no longer");
+    Search search;
+    const Tv tv; // where it is holds for two minutes, and what it is for longer
+    search.hear(tv.announcement());
+    search.run(5 * SECOND);
+    search.directory().rest();
+    EXPECT(search.run(110 * SECOND).empty());
+    EXPECT_EQ(search.names(), std::string("Living room TV;"));
+    EXPECT(search.run(10 * SECOND).empty());
+    EXPECT(search.devices().empty());
+
+    TEST("and once nothing is known, there is nothing to wake for");
+    EXPECT(search.run(2 * HOUR).empty());
+    EXPECT_EQ(search.directory().wakeAt(), satellite::cast::NEVER);
+
+    TEST("until somebody looks again");
+    search.directory().begin(search.now());
+    EXPECT(search.run(SECOND).size() == 1);
+
+    TEST("a search that never began asks nothing either");
+    CastDirectory quiet(false, 7);
+    EXPECT_EQ(quiet.wakeAt(), satellite::cast::NEVER);
+    EXPECT(quiet.questions(5 * SECOND).empty());
+}
+
 void theServiceIsAskedForEverMoreSeldom() {
     TEST("who is there is asked at once, and then ever more seldom, down to once an hour");
     Search search;
@@ -542,6 +568,7 @@ int main() {
         noRecordHoldsForever();
         aNewSayingReplacesTheOld();
         aNewSearchKeepsWhatAnswers();
+        nobodyLooksAnyMore();
         theServiceIsAskedForEverMoreSeldom();
         theKnownAreNamed();
         aPointerIsRenewedByAskingWhoIsThere();

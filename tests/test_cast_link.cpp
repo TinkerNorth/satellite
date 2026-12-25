@@ -68,6 +68,7 @@ void aLinkCarriesMessagesBothWays(const Keys& keys) {
     one.open({thisPc(), thisPc()}, tv.port());
     one.untilOpen();
     EXPECT(one.link.certificate() == tv.certificate());
+    EXPECT_EQ(one.link.ownAddress(), thisPc());
     EXPECT(one.link.wakeAt() == NEVER); // the second address is not needed
 
     AuthNonce nonce{};
@@ -85,7 +86,7 @@ void aLinkCarriesMessagesBothWays(const Keys& keys) {
 
     one.link.close();
     EXPECT(!one.link.isOpen() && !one.link.isLost() && !one.link.watch());
-    EXPECT(one.link.certificate().empty());
+    EXPECT(one.link.certificate().empty() && one.link.ownAddress() == 0);
     one.link.say(words("{}")); // to nobody
     EXPECT(!one.link.isLost() && one.link.goOn(0).empty());
 }

@@ -34,6 +34,8 @@ class CastLink {
     bool isLost() const noexcept { return stage_ == Stage::Lost; } // or was never made
     // The TLS certificate the device showed on this link, as DER; from when it is open.
     const Bytes& certificate() const noexcept { return certificate_; }
+    // This PC's own address on it, network order: where the device can reach this PC.
+    uint32_t ownAddress() const noexcept { return ownAddress_; }
 
     // What it waits for, and until when.
     std::optional<net::SocketWatch> watch() const;
@@ -69,6 +71,7 @@ class CastLink {
     TimeMs nextAt_ = NEVER;
 
     Bytes certificate_;
+    uint32_t ownAddress_ = 0;
     Bytes out_; // said, and not yet on its way
     FrameReader frames_;
     bool wantsRoom_ = false; // TLS waits to write, not to read

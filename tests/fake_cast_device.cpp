@@ -204,7 +204,9 @@ void FakeTv::answerQuestions() {
     while (const auto packet = group_.hear()) {
         if (packet->size() < 3 || bits::anySet((*packet)[2], RESPONSE)) continue;
         const auto at = std::search(packet->begin(), packet->end(), SERVICE.begin(), SERVICE.end());
-        if (at != packet->end()) announce();
+        if (at == packet->end()) continue;
+        questions_++;
+        announce();
     }
 }
 

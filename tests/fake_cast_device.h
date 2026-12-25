@@ -58,6 +58,7 @@ class FakeTv {
 
     // What it was told, in order: "platform:LAUNCH", "dish:STREAM_START".
     std::vector<std::string> told() const;
+    int questions() const noexcept { return questions_.load(); } // who is there, on mDNS
     int links() const noexcept { return links_.load(); }
     int hellos() const noexcept { return hellos_.load(); } // handshakes a link began
 
@@ -113,6 +114,7 @@ class FakeTv {
     bool cutting_ = false;
 
     std::atomic<bool> over_{false};
+    std::atomic<int> questions_{0};
     std::atomic<int> links_{0};
     std::atomic<int> hellos_{0};
     mutable std::mutex mutex_;

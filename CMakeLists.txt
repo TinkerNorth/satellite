@@ -2769,11 +2769,14 @@ if(TARGET satellite)
         src/core/cast/platform_messages.cpp
         src/core/cast/receiver_messages.cpp
         src/net/cast_certificates.cpp
+        src/net/cast_development.cpp
         src/net/cast_device_auth.cpp
         src/net/cast_directory.cpp
         src/net/cast_link.cpp
         src/net/cast_querier.cpp
         src/net/cast_roots.cpp
+        src/net/cast_roster.cpp
+        src/net/cast_search.cpp
         src/net/mdns_protocol.cpp
         src/net/mdns_records.cpp
         src/net/socket_wait.cpp
@@ -2786,15 +2789,18 @@ if(TARGET satellite)
     target_link_libraries(satellite PRIVATE satellite_cast)
 
     foreach(cast_test IN ITEMS test_cast_message test_cast_auth_messages
-            test_cast_certificates test_cast_device_auth test_mdns_records
-            test_cast_directory test_cast_platform_messages test_cast_receiver_messages
-            test_cast_session test_socket_wait test_cast_querier test_cast_link)
+            test_cast_certificates test_cast_device_auth test_cast_development
+            test_mdns_records test_cast_directory test_cast_roster test_cast_platform_messages
+            test_cast_receiver_messages test_cast_session test_socket_wait test_cast_querier
+            test_cast_search test_cast_link)
         satellite_add_pure_test(${cast_test} tests/${cast_test}.cpp)
         satellite_use_platform_headers(${cast_test})
         target_link_libraries(${cast_test} PRIVATE satellite_cast)
     endforeach()
     target_sources(test_cast_session PRIVATE src/core/screen/media_wire.cpp)
-    target_sources(test_cast_link PRIVATE tests/fake_cast_device.cpp)
+    foreach(cast_test IN ITEMS test_cast_search test_cast_link)
+        target_sources(${cast_test} PRIVATE tests/fake_cast_device.cpp)
+    endforeach()
     foreach(cast_test IN ITEMS test_cast_certificates test_mdns_records test_cast_directory)
         target_compile_definitions(${cast_test} PRIVATE
             CAST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/cast")

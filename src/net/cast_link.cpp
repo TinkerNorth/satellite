@@ -86,6 +86,7 @@ void CastLink::drop() {
     if (socket_ != INVALID_SOCKET) closesocket(socket_);
     socket_ = INVALID_SOCKET;
     certificate_.clear();
+    ownAddress_ = 0;
     out_.clear();
     frames_ = {};
     nextAt_ = NEVER;
@@ -132,6 +133,10 @@ bool CastLink::finishConnecting() {
     sockaddr_in device{};
     socklen_t length = sizeof(device);
     if (::getpeername(socket_, reinterpret_cast<sockaddr*>(&device), &length) != 0) return true;
+    sockaddr_in own{};
+    length = sizeof(own);
+    if (::getsockname(socket_, reinterpret_cast<sockaddr*>(&own), &length) != 0) return false;
+    ownAddress_ = own.sin_addr.s_addr;
     if (context_) tls_.reset(SSL_new(context_.get()));
     // OpenSSL takes a socket as an int, on Windows too, where every handle fits one.
     if (!tls_ || SSL_set_fd(tls_.get(), static_cast<int>(socket_)) != 1) return false;

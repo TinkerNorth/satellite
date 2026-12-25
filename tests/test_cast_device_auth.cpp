@@ -8,8 +8,6 @@
 #include "net/cast_roots.h"
 #include "test_util.h"
 
-#include <openssl/pem.h>
-
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -526,14 +524,6 @@ void theKnownListIsGoogles() {
     EXPECT(!isInForce(*anchors.known, anchors.devices, anchors.known->dates.fromS));
     EXPECT_EQ(anchors.known->keyHashes.size(), 13U);
     EXPECT_EQ(anchors.known->serials.size(), 2U);
-}
-
-std::string pemOf(const Bytes& der) {
-    const satellite::net::BioHandle text(BIO_new(BIO_s_mem()));
-    EXPECT(PEM_write_bio_X509(text.get(), read(der).x509.get()) == 1);
-    const char* begin = nullptr;
-    const long size = BIO_get_mem_data(text.get(), &begin);
-    return {begin, static_cast<size_t>(size)};
 }
 
 void anExtraRootIsOneMoreAuthority(const Keys& keys) {
