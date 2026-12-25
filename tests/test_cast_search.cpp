@@ -5,6 +5,7 @@
 
 #include "core/ipv4_util.h"
 #include "net/cast_search.h"
+#include "net/net_compat.h"
 #include "test_util.h"
 
 #include <algorithm>
@@ -241,6 +242,7 @@ void theSocketFails(const Keys& keys) {
 
 int main() {
     return satellite::test::runMain("test_cast_search", [] {
+        must(netInit());
         const Keys keys;
         nobodyAsks();
         somebodyAsks(keys);

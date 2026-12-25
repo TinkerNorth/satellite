@@ -6,6 +6,7 @@
 #include "core/cast/platform_messages.h"
 #include "core/ipv4_util.h"
 #include "net/cast_link.h"
+#include "net/net_compat.h"
 #include "test_util.h"
 
 #include <array>
@@ -235,6 +236,7 @@ void aLinkKeepsItsCertificate(const Keys& keys) {
 
 int main() {
     return satellite::test::runMain("test_cast_link", [] {
+        must(netInit());
         const Keys keys;
         aLinkCarriesMessagesBothWays(keys);
         anAddressThatIsDeadGivesWay(keys);

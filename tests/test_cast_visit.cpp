@@ -7,6 +7,7 @@
 
 #include "core/ipv4_util.h"
 #include "net/cast_visit.h"
+#include "net/net_compat.h"
 #include "test_util.h"
 
 #include <algorithm>
@@ -313,6 +314,7 @@ void theDeviceVanishes(const Keys& keys) {
 
 int main() {
     return satellite::test::runMain("test_cast_visit", [] {
+        must(netInit());
         const Keys keys;
         aPictureStartsAndStops(keys);
         aDeviceThatDoesNotProveItself(keys);

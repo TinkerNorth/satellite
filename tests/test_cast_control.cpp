@@ -3,6 +3,7 @@
 // process: they are found, a picture is started on one and ends, whoever ends it. Everything
 // is real but the network, which is this PC alone, and the date.
 #include "cast_loopback.h"
+#include "net/net_compat.h"
 #include "test_util.h"
 
 #include <algorithm>
@@ -253,6 +254,7 @@ void itCloses(const Keys& keys) {
 
 int main() {
     return satellite::test::runMain("test_cast_control", [] {
+        must(netInit());
         const Keys keys;
         devicesAreFound(keys);
         aPictureStartsAndStops(keys);
