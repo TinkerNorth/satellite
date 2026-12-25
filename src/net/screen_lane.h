@@ -73,7 +73,7 @@ struct LaneStatus {
     std::atomic<uint32_t> encodeUs{0};   // of the newest frame
     std::atomic<uint32_t> orderedFps{0}; // the most ordered now; 0 without a picture
     SentFrames sentFrames;               // on the lane's clock
-    std::atomic<bool> behind{false};     // the viewer's decoder is
+    std::atomic<bool> behind{false};     // ViewerPace::slowed
     // An EndReason once the last END left; the stream can be forgotten.
     std::atomic<uint8_t> closed{0};
 };

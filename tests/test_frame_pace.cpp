@@ -34,7 +34,6 @@ struct Decoder {
             pace.onReport(++frame, i + 1 < pictures, nowUs);
         }
     }
-    // Every wait passes until the stream's own interval is reached.
     void inTimeUntil(uint64_t untilUs) {
         for (; nowUs < untilUs; nowUs += 50 * MS) pace.onReport(++frame, false, nowUs);
         nowUs = untilUs;
@@ -129,61 +128,107 @@ void testMean() {
     EXPECT_EQ(both.intervalUs(), 44'000U);
 }
 
-void testSteps() {
-    TEST("behind: a tenth closer after each wait, until the stream's interval");
+void testTries() {
+    TEST("slow for a moment: the stream's own interval is tried a second after BEHIND went off");
     ViewerPace pace(INTERVAL_US);
     Decoder d{pace};
     d.behindFor(3, 25 * MS);
     const uint64_t start = d.nowUs;
-    d.inTimeUntil(start + 1999 * MS);
+    d.inTimeUntil(start + SECOND - MS);
     EXPECT_EQ(pace.intervalUs(), 27'500U);
-    d.inTimeUntil(start + 2 * SECOND);
-    EXPECT_EQ(pace.intervalUs(), 24'750U);
-    d.inTimeUntil(start + 4 * SECOND);
-    EXPECT_EQ(pace.intervalUs(), 22'275U);
-    d.inTimeUntil(start + 6 * SECOND);
-    EXPECT_EQ(pace.intervalUs(), 20'047U);
-    d.inTimeUntil(start + 8 * SECOND);
-    EXPECT_EQ(pace.intervalUs(), 18'042U);
-    d.inTimeUntil(start + 10 * SECOND);
+    d.inTimeUntil(start + SECOND);
     EXPECT_EQ(pace.intervalUs(), INTERVAL_US);
-    EXPECT(!pace.notBeforeUs(start + 10 * SECOND));
+    EXPECT(!pace.notBeforeUs(start + SECOND));
 
-    TEST("behind: a step is due though no report comes to ask");
+    TEST("slow for a moment: the try is due though no report comes to ask");
     ViewerPace alone(INTERVAL_US);
     Decoder a{alone};
-    a.behindFor(3, 25 * MS);
-    alone.onFrameSent(a.nowUs, a.nowUs);
-    EXPECT(alone.notBeforeUs(a.nowUs + 2 * SECOND) == a.nowUs + 24'750);
+    a.behindFor(2, 600 * MS); // 660 ms from one order to the next
+    const uint64_t off = a.nowUs;
+    alone.onFrameSent(off + 500 * MS, off + 500 * MS);
+    EXPECT(alone.notBeforeUs(off + 500 * MS) == off + SECOND);
+    EXPECT(!alone.notBeforeUs(off + SECOND));
 
-    TEST("behind: again before that undoes the step, and the wait doubles to 32 s");
-    ViewerPace back(INTERVAL_US);
-    Decoder b{back};
-    b.behindFor(3, 25 * MS);
-    uint64_t wait = 2 * SECOND;
-    for (int round = 0; round < 6; round++) {
+    TEST("slow for good: tried after 1, 2, 4, 8, 16, 32 and 32 seconds");
+    ViewerPace slow(INTERVAL_US);
+    Decoder b{slow};
+    for (const uint64_t wait : {1, 2, 4, 8, 16, 32, 32}) {
+        b.behindFor(3, 25 * MS);
         const uint64_t from = b.nowUs;
-        b.inTimeUntil(from + wait - MS);
-        EXPECT_EQ(back.intervalUs(), 27'500U);
-        b.inTimeUntil(from + wait);
-        EXPECT_EQ(back.intervalUs(), 24'750U);
-        // Four wait and no picture leaves: these reports teach nothing.
-        back.onReport(b.frame, true, b.nowUs);
-        back.onReport(b.frame, false, b.nowUs);
-        EXPECT_EQ(back.intervalUs(), 27'500U);
-        wait = std::min(wait * 2, 32 * SECOND);
+        b.inTimeUntil(from + wait * SECOND - MS);
+        EXPECT_EQ(slow.intervalUs(), 27'500U);
+        b.inTimeUntil(from + wait * SECOND);
+        EXPECT_EQ(slow.intervalUs(), INTERVAL_US);
+        b.inTimeUntil(b.nowUs + 5 * SECOND - MS); // and BEHIND returns just within 5 s
     }
 
-    TEST("behind: what the new reports say takes the undone step's place");
-    b.behindFor(3, 40 * MS);
-    EXPECT_EQ(back.intervalUs(), 44'000U);
-
-    TEST("behind: the wait is two seconds again once the stream's interval was reached");
-    b.inTimeUntil(b.nowUs + 400 * SECOND);
-    EXPECT_EQ(back.intervalUs(), INTERVAL_US);
+    TEST("a try that was kept for 5 s: the next BEHIND is a new slow moment");
     b.behindFor(3, 25 * MS);
-    b.inTimeUntil(b.nowUs + 2 * SECOND);
-    EXPECT_EQ(back.intervalUs(), 24'750U);
+    b.inTimeUntil(b.nowUs + 32 * SECOND);
+    b.inTimeUntil(b.nowUs + 6 * SECOND);
+    b.behindFor(3, 25 * MS);
+    const uint64_t anew = b.nowUs;
+    b.inTimeUntil(anew + SECOND - MS);
+    EXPECT_EQ(slow.intervalUs(), 27'500U);
+    b.inTimeUntil(anew + SECOND);
+    EXPECT_EQ(slow.intervalUs(), INTERVAL_US);
+
+    TEST("BEHIND before the try: the wait starts again at the same length");
+    ViewerPace again(INTERVAL_US);
+    Decoder c{again};
+    c.behindFor(3, 25 * MS);
+    for (int round = 0; round < 4; round++) {
+        c.inTimeUntil(c.nowUs + 900 * MS);
+        c.behindFor(5, 40 * MS);                // four times read, which is all it keeps
+        EXPECT_EQ(again.intervalUs(), 44'000U); // what the new reports say
+    }
+    c.inTimeUntil(c.nowUs + SECOND - MS);
+    EXPECT_EQ(again.intervalUs(), 44'000U);
+    c.inTimeUntil(c.nowUs + MS);
+    EXPECT_EQ(again.intervalUs(), INTERVAL_US);
+
+    TEST("BEHIND after a try with nothing learned: the try goes on");
+    c.inTimeUntil(c.nowUs + 3 * SECOND);
+    again.onReport(c.frame, true, c.nowUs);
+    again.onReport(c.frame, false, c.nowUs + 10 * MS);
+    EXPECT_EQ(again.intervalUs(), INTERVAL_US);
+    EXPECT(again.slowed());
+    c.nowUs += 10 * MS;
+    c.inTimeUntil(c.nowUs + 5 * SECOND);
+    EXPECT(!again.slowed());
+}
+
+void testSlowed() {
+    TEST("slowed: a stall that led to no spacing is none");
+    ViewerPace pace(INTERVAL_US);
+    pace.onReport(5, false, 0);
+    pace.onReport(5, true, 20 * MS);
+    EXPECT(!pace.slowed());
+    pace.onReport(5, false, 50 * MS);
+    EXPECT(!pace.slowed());
+
+    TEST("slowed: from the first spacing on, through a failed try, BEHIND or not");
+    Decoder d{pace};
+    d.frame = 6;
+    d.behindFor(3, 25 * MS);
+    EXPECT(pace.slowed());
+    d.inTimeUntil(d.nowUs + SECOND);
+    EXPECT_EQ(pace.intervalUs(), INTERVAL_US);
+    EXPECT(pace.slowed());
+    d.inTimeUntil(d.nowUs + 2 * SECOND);
+    pace.onReport(d.frame, true, d.nowUs);
+    EXPECT(pace.slowed());
+    d.behindFor(3, 25 * MS);
+    EXPECT(pace.slowed());
+
+    TEST("slowed: until the stream's own interval was kept for 5 s");
+    d.inTimeUntil(d.nowUs + 2 * SECOND);
+    EXPECT_EQ(pace.intervalUs(), INTERVAL_US);
+    const uint64_t tried = d.nowUs;
+    d.inTimeUntil(tried + 5 * SECOND - MS);
+    EXPECT(pace.slowed());
+    d.inTimeUntil(tried + 5 * SECOND);
+    EXPECT(!pace.slowed());
 }
 
 void testOrders() {
@@ -207,8 +252,8 @@ void testOrders() {
     EXPECT(frames >= 35 && frames <= 37);
 
     TEST("pace: an order that stood while nothing changed does not let two through at once");
-    pace.onFrameSent(3 * SECOND, 5 * SECOND);
-    EXPECT(need(pace.notBeforeUs(d.nowUs)) >= 5 * SECOND + 27'500 - INTERVAL_US);
+    pace.onFrameSent(d.nowUs, d.nowUs + 500 * MS);
+    EXPECT(need(pace.notBeforeUs(d.nowUs)) >= d.nowUs + 500 * MS + 27'500 - INTERVAL_US);
 }
 
 void testStill() {
@@ -301,7 +346,8 @@ int main() {
     return satellite::test::runMain("test_frame_pace", [] {
         testLearning();
         testMean();
-        testSteps();
+        testTries();
+        testSlowed();
         testOrders();
         testStill();
         testReports();

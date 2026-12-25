@@ -2380,7 +2380,7 @@ even when no frame completes to say so.
 | Rule | Numbers | Reason |
 |---|---|---|
 | Reports come | none for 250 ms and a round trip: no frame is ordered. The first report after that brings a frame that predicts from one the viewer has, or a keyframe | Without reports nobody knows what the path does. Until a report measured the round trip, the proof of the address did |
-| The viewer keeps up | none while BEHIND is on. After it the interval is what the decoder took, a frame a second at the slowest, and it comes a tenth closer to the stream's own after 2 s in time; a step that turns BEHIND on again is taken back, and the wait doubles to 32 s at most | A decoder slower than the stream collects frames, and each one it holds is delay |
+| The viewer keeps up | none while BEHIND is on. After it the interval is what the decoder took and a tenth, a frame a second at the slowest, and after 1 s in time the stream's own is tried again. BEHIND within 5 s of that doubles the wait, to 32 s at most | A decoder slower than the stream collects frames, and each one it holds is delay. Most are slow for a moment, so the way back is one step; a slow one for good fails a try about every 32 s. Where nothing was measured after a failed try, the try goes on |
 | The controller has one | its spacing of keyframes and refused frames | See above |
 | The picture is still | the same picture again until `ackFrame` reaches the frame that showed the last change, 16 times at most. The first comes after one and a half intervals | A decoder may hold a picture until later ones arrive. Half an interval more, so that a frame a little late is not held up by a repeat |
 

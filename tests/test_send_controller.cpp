@@ -1023,11 +1023,27 @@ void testViewerBehind() {
 
     TEST("a viewer that is fast again is back at the stream's rate");
     sim.viewer.decodeUs = 3'000;
-    sim.run(170 * SECOND_US); // five steps, each after the longest wait
+    sim.run(33 * SECOND_US); // the longest wait there is
     EXPECT_EQ(sim.schedule.pace().intervalUs(), 16'666U);
+    sim.run(5 * SECOND_US);
+    EXPECT(!sim.schedule.pace().slowed());
     const uint32_t before = sim.framesSent;
     sim.run(SECOND_US);
     EXPECT(sim.framesSent - before >= 59);
+
+    TEST("a decoder slow for one second: at the stream's rate about a second after it");
+    Simulation moment(limits, shape);
+    moment.viewer.decodeUs = 3'000;
+    moment.run(3 * SECOND_US);
+    moment.viewer.decodeUs = 30'000;
+    moment.run(SECOND_US);
+    EXPECT(moment.schedule.pace().slowed());
+    moment.viewer.decodeUs = 3'000;
+    moment.run(SECOND_US + 200'000);
+    EXPECT_EQ(moment.schedule.pace().intervalUs(), 16'666U);
+    const uint32_t from = moment.framesSent;
+    moment.run(SECOND_US);
+    EXPECT(moment.framesSent - from >= 59);
 
     TEST("while the newest report says BEHIND: no frame, and a repair and NEED_KEYFRAME still go");
     Simulation held(limits, shape);
@@ -1209,7 +1225,14 @@ void testHostileReports() {
 // nobody can reach still names the case it was in.
 void step(const char* name, void (*run)()) {
     satellite::io::stderrWritten(std::fprintf(stderr, "  %s\n", name));
+    satellite::io::written(stderr, std::fflush(stderr));
+    const auto since = std::chrono::steady_clock::now();
     run();
+    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - since);
+    satellite::io::stderrWritten(
+        std::fprintf(stderr, "  %s took %lld ms\n", name, static_cast<long long>(took.count())));
+    satellite::io::written(stderr, std::fflush(stderr));
 }
 
 } // namespace

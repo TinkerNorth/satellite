@@ -271,7 +271,7 @@ void ScreenSender::publishStatus(ScreenLane& lane) noexcept {
     lane.status.orderedFps.store(send.pictureSerial != 0 ? (SECOND_US + intervalUs / 2) / intervalUs
                                                          : 0,
                                  std::memory_order_relaxed);
-    lane.status.behind.store(send.pictureSerial != 0 && pace.behind(), std::memory_order_relaxed);
+    lane.status.behind.store(send.pictureSerial != 0 && pace.slowed(), std::memory_order_relaxed);
 }
 
 // ---- sound -------------------------------------------------------------------------

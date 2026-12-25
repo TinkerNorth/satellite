@@ -316,8 +316,10 @@ void testSlowViewer() {
 
     TEST("a decoder that is fast again gets the stream's own rate back");
     w.viewer.decodeTakesUs = 3'000;
+    EXPECT(w.lane->status.behind);
     EXPECT(waitUntil([&] { return w.lane->status.orderedFps == 60; }, 120s));
-    EXPECT(!w.lane->status.behind);
+    EXPECT(waitUntil([&] { return !w.lane->status.behind; }, 120s));
+    EXPECT_EQ(w.lane->status.orderedFps.load(), 60U);
     EXPECT_EQ(w.viewer.wrongFrames.load(), 0U);
 }
 

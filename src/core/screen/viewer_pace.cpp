@@ -23,26 +23,39 @@ std::optional<uint64_t> ViewerPace::decodeUs(uint64_t nowUs) const noexcept {
     return sum / count;
 }
 
-void ViewerPace::setInterval(uint64_t us) noexcept {
-    intervalUs_ = std::max(streamUs_, static_cast<uint32_t>(std::min(us, SLOWEST_US)));
-    // There is nothing to step to from here, so the next time starts afresh.
-    if (intervalUs_ == streamUs_) waitUs_ = FIRST_WAIT_US;
-}
-
-void ViewerPace::turnBehind() noexcept {
-    if (intervalUs_ == streamUs_) return;
-    setInterval(beforeStepUs_);
-    waitUs_ = std::min(waitUs_ * 2, LONGEST_WAIT_US);
+void ViewerPace::turnBehind(uint64_t nowUs) noexcept {
+    if (triedUs_ && nowUs - *triedUs_ < KEPT_US) waitUs_ = std::min(waitUs_ * 2, LONGEST_WAIT_US);
+    triedUs_.reset();
 }
 
 void ViewerPace::turnInTime(uint64_t nowUs) noexcept {
-    if (const std::optional<uint64_t> took = decodeUs(nowUs)) setInterval(*took + *took / 10);
-    beforeStepUs_ = intervalUs_;
-    steppedUs_ = nowUs;
+    inTimeUs_ = nowUs;
+    if (const std::optional<uint64_t> took = decodeUs(nowUs)) {
+        const uint64_t apart = std::min(*took + *took / 10, SLOWEST_US);
+        intervalUs_ = std::max(streamUs_, static_cast<uint32_t>(apart));
+    }
+    if (intervalUs_ > streamUs_) {
+        slowed_ = true;
+    } else if (slowed_) {
+        triedUs_ = nowUs; // nothing says to space them out, so the try goes on from here
+    }
+}
+
+void ViewerPace::passTime(uint64_t nowUs) noexcept {
+    if (behind_) return;
+    if (intervalUs_ > streamUs_ && nowUs - inTimeUs_ >= waitUs_) {
+        intervalUs_ = streamUs_;
+        triedUs_ = nowUs;
+    }
+    if (triedUs_ && nowUs - *triedUs_ >= KEPT_US) {
+        triedUs_.reset();
+        waitUs_ = FIRST_WAIT_US;
+        slowed_ = false;
+    }
 }
 
 void ViewerPace::onReport(uint32_t ackFrame, bool behind, uint64_t nowUs) noexcept {
-    stepCloser(nowUs);
+    passTime(nowUs);
     if (ackFrame > ackFrame_) {
         ackFrame_ = ackFrame;
         // Only a decoder with a frame waiting shows how long one takes: any other may
@@ -56,17 +69,9 @@ void ViewerPace::onReport(uint32_t ackFrame, bool behind, uint64_t nowUs) noexce
     if (behind == behind_) return;
     behind_ = behind;
     if (behind) {
-        turnBehind();
+        turnBehind(nowUs);
     } else {
         turnInTime(nowUs);
-    }
-}
-
-void ViewerPace::stepCloser(uint64_t nowUs) noexcept {
-    while (!behind_ && intervalUs_ > streamUs_ && nowUs - steppedUs_ >= waitUs_) {
-        steppedUs_ += waitUs_;
-        beforeStepUs_ = intervalUs_;
-        setInterval(uint64_t{intervalUs_} * 9 / 10);
     }
 }
 
@@ -78,9 +83,10 @@ void ViewerPace::onFrameSent(uint64_t orderedUs, uint64_t capturedUs) noexcept {
 }
 
 std::optional<uint64_t> ViewerPace::notBeforeUs(uint64_t nowUs) noexcept {
-    stepCloser(nowUs);
+    passTime(nowUs);
     if (intervalUs_ == streamUs_) return std::nullopt;
-    return lastOrderUs_ + intervalUs_;
+    const uint64_t due = lastOrderUs_ + intervalUs_;
+    return behind_ ? due : std::min(due, inTimeUs_ + waitUs_); // when the try is due
 }
 
 } // namespace satellite::screen
