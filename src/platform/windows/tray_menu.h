@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include "core/screen_sign.h"
 #include "core/update_types.h"
 #include "globals.h"
 
@@ -18,15 +19,7 @@ inline std::wstring toWide(const std::string& s) {
     return w;
 }
 
-// A menu takes "&" for the mark of a mnemonic, so one in a name is doubled.
-inline std::wstring menuText(const std::string& text) {
-    std::wstring out;
-    for (const wchar_t c : toWide(text)) {
-        if (c == L'&') out += c;
-        out += c;
-    }
-    return out;
-}
+inline std::wstring menuText(const std::string& text) { return toWide(menuLabel(text, '&')); }
 
 // What a device shows or plays, a row each, and the one item that ends it.
 inline void appendScreenItems(HMENU menu, const std::vector<std::string>& rows,

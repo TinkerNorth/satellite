@@ -93,6 +93,15 @@ std::string stopItem(const ScreenSign& sign, const ScreenWords& words) {
     return sign.sound.id.empty() ? std::string() : words.stopSound;
 }
 
+std::string menuLabel(const std::string& text, char mark) {
+    std::string out;
+    for (const char c : text) {
+        if (c == mark) out += c;
+        out += c;
+    }
+    return out;
+}
+
 std::vector<ScreenNotice> noticesSince(const ScreenSign& before, const ScreenSign& now,
                                        const ScreenWords& words) {
     std::vector<ScreenNotice> out;

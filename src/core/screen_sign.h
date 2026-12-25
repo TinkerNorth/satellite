@@ -66,6 +66,10 @@ std::vector<std::string> tooltipRows(const ScreenSign& sign, const ScreenWords& 
 // Empty: there is nothing to stop.
 std::string stopItem(const ScreenSign& sign, const ScreenWords& words);
 
+// For a menu that takes `mark` for the sign of a mnemonic, as Windows takes "&" and GTK "_":
+// one that stands in a name is doubled, which draws it once.
+std::string menuLabel(const std::string& text, char mark);
+
 enum class SignOf : uint8_t { Screen, Sound };
 
 struct ScreenNotice {

@@ -324,11 +324,12 @@ buildTrayStatus(const TrayContext& ctx, const std::vector<PairRequestView>& pair
 static gboolean syncMenuState(gpointer data);
 static void postScreenNotice(const satellite::tray::ScreenNotice& notice);
 
-static void showLabelled(GtkWidget* item, const std::string& label) {
-    if (!label.empty()) {
-        gtk_menu_item_set_label(gobjectCast<GtkMenuItem>(item, GTK_TYPE_MENU_ITEM), label.c_str());
+static void showLabelled(GtkWidget* item, const std::string& text) {
+    if (!text.empty()) {
+        gtk_menu_item_set_label(gobjectCast<GtkMenuItem>(item, GTK_TYPE_MENU_ITEM),
+                                satellite::tray::menuLabel(text, '_').c_str());
     }
-    gtk_widget_set_visible(item, static_cast<gboolean>(!label.empty()));
+    gtk_widget_set_visible(item, static_cast<gboolean>(!text.empty()));
 }
 
 static void syncScreenItems(const satellite::tray::TrayScreen& screen) {
@@ -641,8 +642,9 @@ static satellite::tray::ScreenWords screenWords() {
 }
 
 // Never by gtk_widget_show_all: syncScreenItems shows them while they have something to say.
+// A label set later reaches the panel as it is, and a panel always reads mnemonics in it.
 static GtkWidget* newHiddenItem(GtkMenuShell* shell) {
-    GtkWidget* item = gtk_menu_item_new_with_label("");
+    GtkWidget* item = gtk_menu_item_new_with_mnemonic("");
     gtk_widget_set_no_show_all(item, TRUE);
     gtk_menu_shell_append(shell, item);
     return item;

@@ -104,6 +104,17 @@ void testTheMenu() {
               std::string("Screen on Wohnzimmer \xEF\xBF\xBD TV | [Stop showing the screen]"));
 }
 
+// "&" in a Windows menu and "_" in a GTK one mark the letter after them; two are one drawn.
+void testMarksInNames() {
+    const std::string row = "Sound on Tom & J\xC3\xBCrgen's SM_S911B_";
+
+    TEST("a mark in a name is doubled for the menus that would swallow it, and nothing else is");
+    EXPECT_EQ(menuLabel(row, '&'), std::string("Sound on Tom && J\xC3\xBCrgen's SM_S911B_"));
+    EXPECT_EQ(menuLabel(row, '_'), std::string("Sound on Tom & J\xC3\xBCrgen's SM__S911B__"));
+    EXPECT_EQ(menuLabel("a__b", '_'), std::string("a____b"));
+    EXPECT_EQ(menuLabel("", '_'), std::string());
+}
+
 void testTheNotifications() {
     const ScreenSign nothing;
     const ScreenSign tvAlone = signOf(tv(), tv());
@@ -265,6 +276,7 @@ void testTheTooltip() {
 int main() {
     return satellite::test::runMain("test_screen_sign", [] {
         testTheMenu();
+        testMarksInNames();
         testTheNotifications();
         testEveryLanguageHasTheWords();
         testTheMacsMenus();
