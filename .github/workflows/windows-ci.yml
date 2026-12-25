@@ -91,9 +91,10 @@ jobs:
         run: (Get-CimInstance Win32_Processor).Name
 
       - name: Run tests
-        # The runner has AES, so a skipped AES-256-GCM vector fails the run.
-        env:
-          SATELLITE_TEST_CPU_HAS_AES: "1"
+        # Without SATELLITE_TEST_CPU_HAS_AES, which the other lanes set: this one links
+        # lib/libsodium/libsodium-win64, whose build never asks the system for AVX and so
+        # says on every processor that it has no AES-256-GCM. The MSVC lane, which builds
+        # what people install, runs those vectors on Windows.
         shell: msys2 {0}
         run: ctest --preset windows-mingw
 
