@@ -7,6 +7,10 @@
 #include <cstdlib>
 #include <new>
 
+#ifdef __linux__
+#include <dlfcn.h>
+#endif
+
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define TEST_UNDER_SANITIZER 1
 #elif defined(__has_feature)
@@ -100,47 +104,102 @@ void operator delete[](void* p, std::align_val_t, const std::nothrow_t&) noexcep
     freeAligned(p);
 }
 
-// glibc lets a program put its own malloc before the library's and still reach that
-// one, so there a call from C or from inside the library is counted too.
+// glibc lets a program put its own malloc before the library's, so there a call from C
+// or from inside the library is counted too. The library's own are the next ones the
+// linker would have taken.
 #if defined(__GLIBC__) && !defined(TEST_UNDER_SANITIZER)
 #define TEST_COUNTS_MALLOC 1
-extern "C" {
-void* __libc_malloc(size_t bytes);
-void* __libc_calloc(size_t count, size_t bytes);
-void* __libc_realloc(void* memory, size_t bytes);
-void* __libc_memalign(size_t alignment, size_t bytes);
-void __libc_free(void* memory);
+namespace {
 
-void* malloc(size_t bytes) noexcept {
-    countHeap();
-    return __libc_malloc(bytes);
+struct LibraryHeap {
+    void* (*malloc)(size_t);
+    void* (*calloc)(size_t, size_t);
+    void* (*realloc)(void*, size_t);
+    void* (*memalign)(size_t, size_t);
+    void (*free)(void*);
+};
+
+// Looking the library's functions up may itself allocate, before there is anything to
+// allocate with. That comes from here and is never given back. It is all zeros, as
+// calloc promises. The first call of a program comes before it has a second thread.
+alignas(std::max_align_t) std::array<std::byte, 16'384> lookupBytes{};
+size_t lookupUsed = 0;
+bool lookingUp = false;
+
+void* takeLookupBytes(size_t bytes) noexcept {
+    const size_t step = alignof(std::max_align_t);
+    if (bytes > lookupBytes.size() - lookupUsed - step) return nullptr;
+    void* const memory = lookupBytes.data() + lookupUsed;
+    lookupUsed += (bytes + step - 1) / step * step;
+    return memory;
 }
-void* calloc(size_t count, size_t bytes) noexcept {
-    countHeap();
-    return __libc_calloc(count, bytes);
+
+bool isLookupMemory(const void* memory) noexcept {
+    const std::less<const void*> before;
+    return !before(memory, lookupBytes.data()) &&
+           before(memory, lookupBytes.data() + lookupBytes.size());
 }
-void* realloc(void* memory, size_t bytes) noexcept {
-    countHeap();
-    return __libc_realloc(memory, bytes);
+
+template <typename Function> void findNext(Function& out, const char* name) noexcept {
+    out = reinterpret_cast<Function>(dlsym(RTLD_NEXT, name));
+    if (out == nullptr) std::abort();
 }
-void* memalign(size_t alignment, size_t bytes) noexcept {
-    countHeap();
-    return __libc_memalign(alignment, bytes);
+
+const LibraryHeap& library() noexcept {
+    static constinit LibraryHeap heap{};
+    static constinit bool found = false;
+    if (!found) {
+        lookingUp = true;
+        findNext(heap.malloc, "malloc");
+        findNext(heap.calloc, "calloc");
+        findNext(heap.realloc, "realloc");
+        findNext(heap.memalign, "memalign");
+        findNext(heap.free, "free");
+        lookingUp = false;
+        found = true;
+    }
+    return heap;
 }
-void* aligned_alloc(size_t alignment, size_t bytes) noexcept {
+
+} // namespace
+
+extern "C" {
+void* malloc(size_t size) noexcept {
     countHeap();
-    return __libc_memalign(alignment, bytes);
+    return lookingUp ? takeLookupBytes(size) : library().malloc(size);
 }
-int posix_memalign(void** out, size_t alignment, size_t bytes) noexcept {
+void* calloc(size_t nmemb, size_t size) noexcept {
     countHeap();
-    void* const memory = __libc_memalign(alignment, bytes);
+    return lookingUp ? takeLookupBytes(nmemb * size) : library().calloc(nmemb, size);
+}
+void* realloc(void* ptr, size_t size) noexcept {
+    countHeap();
+    if (!isLookupMemory(ptr)) return library().realloc(ptr, size);
+    void* const moved = library().malloc(size);
+    if (moved == nullptr) return nullptr;
+    const auto* const from = static_cast<const std::byte*>(ptr);
+    const auto left = static_cast<size_t>(lookupBytes.data() + lookupBytes.size() - from);
+    std::copy_n(from, std::min(size, left), static_cast<std::byte*>(moved));
+    return moved;
+}
+void* memalign(size_t alignment, size_t size) noexcept {
+    countHeap();
+    return library().memalign(alignment, size);
+}
+void* aligned_alloc(size_t alignment, size_t size) noexcept {
+    countHeap();
+    return library().memalign(alignment, size);
+}
+int posix_memalign(void** memptr, size_t alignment, size_t size) noexcept {
+    countHeap();
+    void* const memory = library().memalign(alignment, size);
     if (memory == nullptr) return ENOMEM;
-    *out = memory;
+    *memptr = memory;
     return 0;
 }
-void free(void* memory) noexcept {
-    if (memory != nullptr) countHeap();
-    __libc_free(memory);
+void free(void* ptr) noexcept {
+    if (ptr != nullptr) countHeap();
+    if (!isLookupMemory(ptr)) library().free(ptr);
 }
 }
 #endif
@@ -188,8 +247,8 @@ void testTheCount() {
 #ifdef TEST_COUNTS_MALLOC
     const auto c = [] {
         void* volatile memory = std::malloc(10);
-        memory = std::realloc(memory, 5'000);
-        std::free(memory);
+        void* volatile larger = std::realloc(memory, 5'000);
+        std::free(larger != nullptr ? larger : memory);
         memory = std::calloc(3, 7);
         std::free(memory);
     };
