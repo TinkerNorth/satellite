@@ -335,11 +335,37 @@ void testSyntheticSource() {
         return ScreenHostPorts::make(synthetic).refs().picture.support().reason;
     };
     EXPECT(reasonOf(true) == PictureReason::None);
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     EXPECT(reasonOf(false) != PictureReason::NotOnThisSystem);
 #else
     EXPECT(reasonOf(false) == PictureReason::NotOnThisSystem);
 #endif
+}
+
+void testConsentAndChangeCallback() {
+    TEST("chooseScreen and Check now trigger interactive consent when permission is missing");
+    ScreenHostFixture host;
+    host.picture.notPermitted = true;
+    std::atomic<uint32_t> changes{0};
+    host.screen.setChangeCallback([&] { changes++; });
+    host.screen.start();
+    EXPECT(host.screen.mediaSupport().screenSupported);
+    EXPECT(!host.screen.mediaSupport().screenAvailable);
+
+    const ScreenOverview afterChoose = host.screen.chooseScreen();
+    EXPECT_EQ(host.picture.consentCalls.load(), 1U);
+    EXPECT(afterChoose.support.screenAvailable);
+
+    host.picture.notPermitted = true;
+    const ScreenCheck checked = host.screen.check();
+    EXPECT_EQ(host.picture.consentCalls.load(), 2U);
+    EXPECT_TELLING(checked.ok(), checkStepName(checked.failedStep) << ": " << checked.detail);
+
+    ScreenDevice phone(host, "a");
+    const uint32_t before = changes.load();
+    EXPECT(phone.play() == ScreenAnswer::Ok);
+    EXPECT(changes.load() > before);
+    host.screen.setChangeCallback({});
 }
 
 void testApps() {
@@ -1062,5 +1088,6 @@ int main() {
         testCheckOfThePort();
         testCheckWhileViewing();
         testCheckThatHangs();
+        testConsentAndChangeCallback();
     });
 }

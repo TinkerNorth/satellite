@@ -33,6 +33,7 @@ constexpr auto CHECK_HEARS_WITHIN = 300ms;
 constexpr auto CHECK_ANSWERS_WITHIN = 12s;
 constexpr auto CHECK_LOOK_EVERY = 50ms;
 constexpr auto LIVE_LOOK_EVERY = 20ms;
+constexpr auto CONSENT_ANSWERS_WITHIN = 65s;
 
 SendLimits limitsFor(const VideoParams& video, uint8_t reportEveryFrames,
                      uint32_t maxReferenceDistance) {
@@ -180,6 +181,7 @@ HostMediaSupport ScreenService::mediaSupport() const noexcept {
 void ScreenService::change(const std::function<ScreenEffects()>& make) {
     bool moved = false;
     bool work = false;
+    std::function<void()> onChange;
     {
         const std::lock_guard<TrackedMutex> lock(mutex_);
         const uint32_t before = epoch_.current();
@@ -187,11 +189,27 @@ void ScreenService::change(const std::function<ScreenEffects()>& make) {
         applyLocked(effects);
         moved = epoch_.current() != before;
         work = moved || !effects.empty();
+        if (moved) onChange = changeCallback_;
     }
     if (work) wake_.notify();
-    if (!moved) return;
-    sessions_.notifyScreenEpochMoved();
-    changed_();
+    if (moved) {
+        sessions_.notifyScreenEpochMoved();
+        if (onChange) onChange();
+    }
+}
+
+void ScreenService::setChangeCallback(std::function<void()> callback) {
+    const std::lock_guard<TrackedMutex> lock(mutex_);
+    changeCallback_ = std::move(callback);
+}
+
+void ScreenService::notifyChanged() {
+    std::function<void()> onChange;
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        onChange = changeCallback_;
+    }
+    if (onChange) onChange();
 }
 
 DeviceRef ScreenService::refOfLocked(const std::string& deviceId) {
@@ -506,6 +524,22 @@ ScreenOverview ScreenService::overview() {
     return out;
 }
 
+ScreenOverview ScreenService::chooseScreen() {
+    std::shared_future<void> answer;
+    if (worker_.joinable()) {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        if (!consent_) {
+            consent_ = std::make_shared<std::promise<void>>();
+            consentAnswer_ = consent_->get_future().share();
+        }
+        answer = consentAnswer_;
+    }
+    if (!answer.valid()) return overview();
+    wake_.notify();
+    answer.wait_for(CONSENT_ANSWERS_WITHIN);
+    return overview();
+}
+
 ScreenCheck ScreenService::check() {
     std::shared_future<ScreenCheck> answer;
     if (worker_.joinable()) {
@@ -600,6 +634,7 @@ void ScreenService::run() {
         collectClosed();
         tellDestinations();
         convergeLanes();
+        answerConsent();
         answerCheck();
         if (stopping && !lanes_.running()) return;
         wake_.wait(nextLook());
@@ -664,7 +699,7 @@ ScreenService::HostSupport ScreenService::refreshSupport() {
     });
     if (mediaSupport() != was) {
         sessions_.notifyScreenPolicyChanged();
-        changed_();
+        notifyChanged();
     }
     return {std::move(picture), sound};
 }
@@ -1058,7 +1093,25 @@ void ScreenService::watchSound() {
     failSound(SoundReason::CaptureFailed, *failure, "the capture stopped by itself");
 }
 
-// ---- the operator's check ------------------------------------------------------------------
+// ---- the operator's consent and check ------------------------------------------------------
+
+void ScreenService::answerConsent() {
+    std::shared_ptr<std::promise<void>> asked;
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        asked = consent_;
+    }
+    if (!asked) return;
+    blockingRegion("screen.consent");
+    const PictureSupport after = ports_.picture.requestConsent();
+    if (after.reason == PictureReason::None) note(LogLevel::INFO, "Screen permission granted");
+    refreshSupport();
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        consent_.reset();
+    }
+    asked->set_value();
+}
 
 void ScreenService::answerCheck() {
     std::shared_ptr<std::promise<ScreenCheck>> asked;
@@ -1080,7 +1133,12 @@ ScreenCheck ScreenService::runCheck() {
     const auto step = [this](CheckStep now) { checkStep_.store(now, std::memory_order_seq_cst); };
     step(CheckStep::Capture);
     // Read again, so the lines beside the button say what the check does.
-    const HostSupport host = refreshSupport();
+    HostSupport host = refreshSupport();
+    if (host.picture.reason == PictureReason::NotPermitted) {
+        blockingRegion("screen.consent");
+        ports_.picture.requestConsent();
+        host = refreshSupport();
+    }
     out.encoder = host.picture.encoderName;
     if (picture_.stream != 0) {
         checkLivePicture(host.picture, out);

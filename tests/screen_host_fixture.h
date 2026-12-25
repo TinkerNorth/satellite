@@ -141,20 +141,32 @@ class BreakablePicture final : public IPicturePort {
 
     std::atomic<Break> how{Break::No};
     std::atomic<bool> unavailable{false};
+    std::atomic<bool> notPermitted{false};
     std::atomic<bool> letGo{false};
     std::atomic<uint32_t> starts{0};
     std::atomic<uint32_t> supportReads{0};
+    std::atomic<uint32_t> consentCalls{0};
     SyntheticPicture inner;
 
     PictureSupport support() override {
         supportReads++;
         PictureSupport out = inner.support();
+        if (notPermitted) {
+            out.reason = PictureReason::NotPermitted;
+            out.detail = "consent needed";
+            return out;
+        }
         if (unavailable) {
             out.reason = PictureReason::GraphicsFailed;
             out.detail = PLATFORM_WORDS;
             out.code = -12908;
         }
         return out;
+    }
+    PictureSupport requestConsent() override {
+        consentCalls++;
+        notPermitted = false;
+        return support();
     }
     PictureStartResult start(const PictureStart& what, IPictureSink& sink) override {
         starts++;

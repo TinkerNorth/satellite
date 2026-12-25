@@ -332,6 +332,26 @@ set(SATELLITE_MAC_SOURCES
     src/platform/macos/screen/mac_sound_port.mm
 )
 
+# Linux screen, sound, apps, keep-awake, and tray-less sign (100% runtime dlopen
+# for PipeWire, PulseAudio, VA-API, NVENC/CUDA, Vulkan, X11, OpenH264, and D-Bus).
+set(SATELLITE_LINUX_SCREEN_SOURCES
+    src/platform/linux/screen/dbus_runtime.cpp
+    src/platform/linux/screen/linux_apps.cpp
+    src/platform/linux/screen/linux_bitstream.cpp
+    src/platform/linux/screen/linux_keep_awake.cpp
+    src/platform/linux/screen/linux_picture_port.cpp
+    src/platform/linux/screen/linux_pixel_convert.cpp
+    src/platform/linux/screen/linux_screen_host.cpp
+    src/platform/linux/screen/linux_screen_sign.cpp
+    src/platform/linux/screen/linux_sound.cpp
+    src/platform/linux/screen/nvenc_linux_encoder.cpp
+    src/platform/linux/screen/openh264_linux_encoder.cpp
+    src/platform/linux/screen/portal_pipewire_capture.cpp
+    src/platform/linux/screen/vaapi_encoder.cpp
+    src/platform/linux/screen/vulkan_video_encoder.cpp
+    src/platform/linux/screen/x11_capture.cpp
+)
+
 # Linux-only infrastructure.
 set(SATELLITE_LINUX_SOURCES
     src/platform/linux/main.cpp
@@ -345,6 +365,7 @@ set(SATELLITE_LINUX_SOURCES
     src/platform/linux/gamepad_adapter.cpp
     src/platform/linux/tray.cpp
     src/platform/linux/updater_adapter.cpp
+    ${SATELLITE_LINUX_SCREEN_SOURCES}
 )
 
 # libopus: the controller-audio codec (src/adapters/audio/opus_codec.cpp).
@@ -816,7 +837,7 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     satellite_link_opus(satellite)
 
     find_package(Threads REQUIRED)
-    target_link_libraries(satellite PRIVATE Threads::Threads)
+    target_link_libraries(satellite PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 
     # libcurl for the OTA updater (HTTPS to api.github.com + asset CDN).
     # Universally present on desktop distros; we link it directly rather
@@ -835,12 +856,18 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     endif()
 
     # Status-tray icon via libayatana-appindicator (StatusNotifierItem over
-    # D-Bus, plus GTK3 for the menu widgets). Optional: when the dev headers
-    # are absent the binary is built headless and just runs a sigwait loop.
+    # D-Bus, plus GTK3 for the menu widgets). Optional: when disabled via
+    # -DSATELLITE_ENABLE_TRAY=OFF or when the dev headers are absent the binary
+    # is built headless and just runs a sigwait loop.
     # Debian/Ubuntu: libayatana-appindicator3-dev
     # Fedora/RHEL:   libayatana-appindicator-gtk3-devel
     # Arch:          libayatana-appindicator
-    if(PkgConfig_FOUND)
+    option(SATELLITE_ENABLE_TRAY
+        "Enable Linux system tray icon (libayatana-appindicator + GTK3)" ON)
+    if(NOT SATELLITE_ENABLE_TRAY)
+        message(STATUS "satellite: tray disabled (-DSATELLITE_ENABLE_TRAY=OFF); "
+                       "building headless (no tray icon).")
+    elseif(PkgConfig_FOUND)
         pkg_check_modules(APPINDICATOR QUIET ayatana-appindicator3-0.1)
         if(NOT APPINDICATOR_FOUND)
             pkg_check_modules(APPINDICATOR QUIET appindicator3-0.1)
@@ -1675,6 +1702,9 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             target_link_libraries(${service_test} PRIVATE
                 ole32 cfgmgr32 shell32 advapi32 user32 propsys uuid
             )
+        elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            target_sources(${service_test} PRIVATE ${SATELLITE_LINUX_SCREEN_SOURCES})
+            target_link_libraries(${service_test} PRIVATE ${CMAKE_DL_LIBS})
         endif()
         satellite_use_platform_headers(${service_test})
         satellite_link_opus(${service_test})
@@ -2149,10 +2179,22 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(test_linux_platform PRIVATE Threads::Threads)
     add_test(NAME linux_platform COMMAND test_linux_platform)
 
+    # Linux screen runtime suite: runtime dlopen loader, D-Bus sender sanitizer,
+    # graceful headless probing of picture/sound/apps/keep-awake ports (zero
+    # crashes or unsolicited portal dialogs), ActiveScreenSign extraction, and
+    # live OpenH264 encode + whatReordering() == SaysNone + Again tiny frames
+    # when libopenh264 is present.
+    satellite_add_pure_test(test_linux_screen_runtime
+        tests/test_linux_screen_runtime.cpp
+        ${SATELLITE_LINUX_SCREEN_SOURCES}
+    )
+    satellite_use_platform_headers(test_linux_screen_runtime)
+    target_link_libraries(test_linux_screen_runtime PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+
     # The tray's indicator factory, built only where the tray is: it is the one
     # place the AppIndicator constructor is named, so a library whose
     # constructor is deprecated fails this target under -Werror.
-    if(APPINDICATOR_FOUND)
+    if(SATELLITE_ENABLE_TRAY AND APPINDICATOR_FOUND)
         add_executable(test_tray_indicator
             tests/test_tray_indicator.cpp
             src/platform/linux/tray_indicator.cpp

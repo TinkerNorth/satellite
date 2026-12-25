@@ -11,6 +11,8 @@
 #include "platform/windows/screen/win_apps_port.h"
 #include "platform/windows/screen/win_keep_awake.h"
 #include "platform/windows/screen/windows_picture_port.h"
+#elif defined(__linux__)
+#include "platform/linux/screen/linux_screen_host.h"
 #endif
 
 #include <cstdlib>
@@ -41,32 +43,45 @@ bool usesPatternScreen(std::string_view version, std::string_view source) noexce
     return version.ends_with("-dev") && source == "pattern";
 }
 
-ScreenHostPorts ScreenHostPorts::forThisRun(ILogPort* log) {
-    return make(usesSyntheticScreen(SATELLITE_VERSION, screenSourceFromEnvironment()), log);
+ScreenHostPorts ScreenHostPorts::forThisRun(ILogPort* log, ScreenHostCallbacks callbacks) {
+    return make(usesSyntheticScreen(SATELLITE_VERSION, screenSourceFromEnvironment()), log,
+                std::move(callbacks));
 }
 
-ScreenHostPorts ScreenHostPorts::make(bool synthetic, ILogPort* log) {
+ScreenHostPorts ScreenHostPorts::make(bool synthetic, ILogPort* log,
+                                      ScreenHostCallbacks callbacks) {
     ScreenHostPorts out;
     if (synthetic) {
+        callbacks = {};
         out.picture_ = std::make_unique<SyntheticPicture>();
         out.sound_ = std::make_unique<SyntheticSound>();
+        out.apps_ = std::make_unique<DesktopOnly>();
+        out.cast_ = std::make_unique<NoCast>();
+        out.keepAwake_ = std::make_unique<NoKeepAwake>();
     } else {
 #ifdef _WIN32
+        callbacks = {};
         out.picture_ = std::make_unique<win::WindowsPicturePort>();
         out.sound_ = std::make_unique<WasapiSoundPort>(log);
+        out.apps_ = std::make_unique<WinAppsPort>();
+        out.cast_ = std::make_unique<NoCast>();
+        out.keepAwake_ = std::make_unique<WinKeepAwakePort>(log);
+#elif defined(__linux__)
+        linuxos::LinuxOwnedScreenPorts native = linuxos::makeLinuxScreenPorts(std::move(callbacks));
+        out.picture_ = std::move(native.picture);
+        out.sound_ = std::move(native.sound);
+        out.apps_ = std::move(native.apps);
+        out.cast_ = std::move(native.cast);
+        out.keepAwake_ = std::move(native.keepAwake);
 #else
+        callbacks = {};
         out.picture_ = std::make_unique<NoPicture>();
         out.sound_ = std::make_unique<NoSound>();
+        out.apps_ = std::make_unique<DesktopOnly>();
+        out.cast_ = std::make_unique<NoCast>();
+        out.keepAwake_ = std::make_unique<NoKeepAwake>();
 #endif
     }
-#ifdef _WIN32
-    out.apps_ = std::make_unique<WinAppsPort>();
-    out.keepAwake_ = std::make_unique<WinKeepAwakePort>(log);
-#else
-    out.apps_ = std::make_unique<DesktopOnly>();
-    out.keepAwake_ = std::make_unique<NoKeepAwake>();
-#endif
-    out.cast_ = std::make_unique<NoCast>();
     out.socket_ = std::make_unique<UdpMediaSocket>(log);
     return out;
 }

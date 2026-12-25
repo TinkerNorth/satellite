@@ -769,6 +769,23 @@ void testTheOperator() {
     // What did not work has no figure.
     EXPECT(!failed.json.contains("source") && !failed.json.contains("meanEncodeUs"));
     EXPECT(failed.json.contains("sound"));
+
+    TEST("choose-screen triggers consent and returns the refreshed overview");
+    pc.host.picture.how = BreakablePicture::Break::No;
+    pc.host.picture.notPermitted = true;
+    const Answer chosen = pc.adminPost("/api/screen/choose-screen");
+    EXPECT_EQ(chosen.status, 200);
+    EXPECT_EQ(pc.host.picture.consentCalls.load(), 1U);
+    EXPECT(jsonBool(chosen.json, "available"));
+
+    TEST("screenRestoreToken never leaks into diagnostics");
+    g_configStore->update([](Config& cfg) {
+        cfg.screenRestoreToken = "canary-restore-token-9999";
+        return true;
+    });
+    const Answer diag = pc.adminGet("/api/diagnostics");
+    EXPECT_EQ(diag.status, 200);
+    EXPECT(!has(diag.body, "canary-restore-token-9999"));
 }
 
 void testTheRecordingPermission() {

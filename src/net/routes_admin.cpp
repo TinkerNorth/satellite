@@ -661,6 +661,7 @@ static void readDiagnosticsSessions(SessionService& svc, const Config& cfg,
     in.aliases = satellite::aliasHosts(connected, absent);
     satellite::aliasMachine(in.aliases, machineNames());
     for (const auto& d : cfg.pairedDevices) satellite::aliasSecret(in.aliases, d.sharedKeyHex);
+    if (!cfg.screenRestoreToken.empty()) satellite::aliasSecret(in.aliases, cfg.screenRestoreToken);
 }
 
 // GET /api/diagnostics: the dish-diagnostics.v1 file, redacted in
@@ -709,6 +710,14 @@ static void stopScreenRoute(satellite::screen::ScreenService* screen, Response& 
     screen->stopShowing();
     logMsg(LogLevel::INFO, "screen", "The operator stopped the picture and the sound");
     replyScreenOverview(*screen, res);
+}
+
+static void chooseScreenRoute(satellite::screen::ScreenService* screen, Response& res) {
+    if (screen == nullptr) {
+        replyNoScreen(res);
+        return;
+    }
+    replyJson(res, jsonDump(satellite::screen::screenOverviewJson(screen->chooseScreen())));
 }
 
 // A failed check is an answer, not an error: 200 with the step, why, and its number.
@@ -896,6 +905,8 @@ void registerAdminRoutes(httplib::Server& server, const RouteServices& services,
                [screen](const Request&, Response& res) { screenRoute(screen, res); });
     server.Post("/api/screen/stop",
                 [screen](const Request&, Response& res) { stopScreenRoute(screen, res); });
+    server.Post("/api/screen/choose-screen",
+                [screen](const Request&, Response& res) { chooseScreenRoute(screen, res); });
     server.Post("/api/screen/selftest",
                 [screen](const Request&, Response& res) { checkScreenRoute(screen, res); });
     server.Post("/api/screen/open-system-settings",

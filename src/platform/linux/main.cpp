@@ -27,6 +27,7 @@
 #include "app/audio_settings.h"
 #include "app/screen_host.h"
 #include "app/screen_settings.h"
+#include "platform/linux/screen/linux_screen_sign.h"
 
 #include "core/session_service.h"
 #include "core/update_service.h"
@@ -355,11 +356,34 @@ int main() {
                        processbarrier::registerPrivateExpedited());
     svc.setAudioPolicy(audioPolicyFromConfig);
     svc.setMousePolicy(mouseControlAllowedFromConfig);
+    g_webDir = resolveWebDir();
+    satellite::screen::ScreenHostCallbacks screenCallbacks;
+    screenCallbacks.loadRestoreToken = [] { return g_configStore->current()->screenRestoreToken; };
+    screenCallbacks.saveRestoreToken = [](const std::string& token) {
+        g_configStore->update([&token](Config& cfg) {
+            if (cfg.screenRestoreToken == token) return false;
+            cfg.screenRestoreToken = token;
+            return true;
+        });
+    };
     const satellite::screen::ScreenHostPorts screenPorts =
-        satellite::screen::ScreenHostPorts::forThisRun();
+        satellite::screen::ScreenHostPorts::forThisRun(&logAdapter, std::move(screenCallbacks));
     satellite::screen::ScreenService screen(
         screenPorts.refs(), {screenAllowedFromConfig, screenPortFromConfig}, svc, screenEpoch,
         logAdapter, satellite::screen::fastestGfKernel().multiplyAdd);
+    std::string screenSignIcon = "dish-satellite-symbolic";
+    if (!g_webDir.empty()) {
+        struct stat iconSt{};
+        const std::string bundled = g_webDir + "/dish-satellite-symbolic.svg";
+        if (stat(bundled.c_str(), &iconSt) == 0) screenSignIcon = bundled;
+    }
+    satellite::screen::linuxos::LinuxScreenSign screenSign(
+        [&screen] { screen.stopShowing(); }, [] { return g_configStore->current()->webPort; },
+        std::move(screenSignIcon));
+    screen.setChangeCallback([&screen, &screenSign] {
+        requestTrayRefresh();
+        screenSign.sync(satellite::screen::linuxos::activeSignFromOverview(screen.overview()));
+    });
     svc.setScreenHost({[&screen] { return screen.mediaSupport(); }, screenAllowedFromConfig,
                        &screenEpoch, &clientAdapter, &screen});
     svc.setSessionWakeCallback(wakeMaintenance);
@@ -386,7 +410,6 @@ int main() {
     LinuxUpdaterAdapter updaterAdapter("TinkerNorth", "satellite");
     UpdateService updateService(updaterAdapter, logAdapter, *g_configStore);
     updateService.setStatusCallback([](const UpdateStatusSnapshot&) { requestTrayRefresh(); });
-    g_webDir = resolveWebDir();
     updateService.start();
 
     ControllerDbAdapter controllerDbAdapter(g_webDir + "/controllers/v1",
@@ -401,7 +424,7 @@ int main() {
     PinRotation pins;
     const RouteServices services{svc, pins, &updateService, &controllerDb, &screen};
     HttpServers servers;
-    screen.setChangeCallback(requestTrayRefresh);
+    screenSign.start();
     screen.start();
     openClientServer(servers);
     openNetlinkWakePipe();
@@ -414,7 +437,9 @@ int main() {
     stopServers(servers);
     updateService.stop();
     joinWorkers(workers);
+    screen.setChangeCallback({});
     screen.stop();
+    screenSign.stop();
     closeNetlinkWakePipe();
     controllerDb.stop();
 

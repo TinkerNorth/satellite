@@ -188,8 +188,14 @@ class ScreenService final : public IScreenSessionsPort {
 
     ScreenOverview overview();
     void stopShowing();
+    // Triggers interactive OS screen-capture consent (e.g. Wayland portal picker)
+    // on the worker thread and refreshes host support. Waits for completion.
+    ScreenOverview chooseScreen();
     // Captures and encodes for a second with no viewer. Waits for the answer.
     ScreenCheck check();
+    // Called on any thread, with no lock held, when `overview` may say something else of the
+    // picture, the sound or what the PC can do.
+    void setChangeCallback(std::function<void()> callback);
     const LaneCounters& counters() const noexcept { return lanes_.counters(); }
     size_t streamCount();
     size_t sendBufferBytes() const noexcept { return ports_.socket.sendBufferBytes(); }
@@ -198,9 +204,6 @@ class ScreenService final : public IScreenSessionsPort {
 
     // The port in the settings may be another one now.
     void settingsChanged();
-    // Called on any thread, with no lock held, when `overview` may say something else of the
-    // picture, the sound or what the PC can do. Set before `start`.
-    void setChangeCallback(std::function<void()> changed) { changed_ = std::move(changed); }
 
     void onSessionsEnded(const std::vector<EndedSession>& ended, SessionEnding how) override;
     void onScreenGrantLost(const EndedSession& session) override;
@@ -247,6 +250,7 @@ class ScreenService final : public IScreenSessionsPort {
     // Changes the state under the lock, then says so outside it: the epoch's
     // notice when it moved, and the worker.
     void change(const std::function<ScreenEffects()>& make);
+    void notifyChanged();
     uint64_t nowUs() const noexcept;
 
     void joinWorker() noexcept;
@@ -274,6 +278,7 @@ class ScreenService final : public IScreenSessionsPort {
     void watchSender();
     void watchPicture();
     void watchSound();
+    void answerConsent();
     void answerCheck();
     ScreenCheck runCheck();
     struct PictureBreak;
@@ -305,7 +310,6 @@ class ScreenService final : public IScreenSessionsPort {
     SessionService& sessions_;
     ScreenEpoch& epoch_;
     ILogPort& log_;
-    std::function<void()> changed_ = [] {};
     satellite::TimedWake wake_;
     ScreenLanes lanes_; // its control calls are made under the lock while lanesUp_
     const Clock::time_point startedAt_ = Clock::now();
@@ -328,6 +332,9 @@ class ScreenService final : public IScreenSessionsPort {
     DeviceRef nextDevice_ = 1;
     std::shared_ptr<std::promise<ScreenCheck>> check_;
     std::shared_future<ScreenCheck> checkAnswer_;
+    std::shared_ptr<std::promise<void>> consent_;
+    std::shared_future<void> consentAnswer_;
+    std::function<void()> changeCallback_;
 
     // What the ports say, and how the last start failed though they said it could be done.
     // The picture's failure is for the operator to read, until one has worked. The sound's
