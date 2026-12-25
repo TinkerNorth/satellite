@@ -188,7 +188,8 @@ void testMaintenanceIdleSleepAndImmediateWake() {
         svc.upsertSession("dev-1", "Test Dish", "127.0.0.1", pairingKey, ctrls, false);
     EXPECT(!up.connectionId.empty());
     EXPECT(waitFor([&] { return gamepad.idleInputCalls.load() > 0; }, 1000ms));
-    EXPECT(gamepad.recheckCalls.load() > 0);
+    // The loop does this after that, so seeing the one says nothing of the other yet.
+    EXPECT(waitFor([&] { return gamepad.recheckCalls.load() > 0; }, 1000ms));
 
     // Closing all sessions returns maintenance to 0 Hz sleep once the current
     // tick finishes.
