@@ -30,6 +30,7 @@ class FrameSchedule {
     const SendController& controller() const noexcept { return controller_; }
     const PathWait& pathWait() const noexcept { return wait_; }
     const ReportWatch& watch() const noexcept { return watch_; }
+    ViewerPace& pace() noexcept { return pace_; }
     const ViewerPace& pace() const noexcept { return pace_; }
 
     // The stream's address is proven.

@@ -24,6 +24,8 @@ struct SendLimits {
     // How many frames back the encoder can predict from; 1 is the usual chain only.
     uint32_t maxReferenceDistance = 1;
     bool wireless = true;
+    // False for a Cast WebRTC viewer, where NACK replaces parity shards.
+    bool parityEnabled = true;
 };
 
 enum class FrameKind : uint8_t {
@@ -129,6 +131,8 @@ class SendController {
     }
     // A viewer that comes back starts at a keyframe.
     void restart() noexcept { keyframeOwed_ = true; }
+    // An edge-triggered request (such as WebRTC RTCP PLI/FIR) asked for a fresh keyframe.
+    void requestKeyframe() noexcept { keyframeAsked_ = true; }
     // Frames go on after a time without reports: the first one predicts from a frame
     // the newest report says was decoded, or is a keyframe.
     void resume() noexcept { resuming_ = true; }

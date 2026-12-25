@@ -2763,12 +2763,15 @@ endif()
 if(TARGET satellite)
     set(SATELLITE_CAST_SOURCES
         src/core/cast/proto_wire.cpp
+        src/core/cast/cast_feedback.cpp
         src/core/cast/cast_message.cpp
         src/core/cast/cast_session.cpp
         src/core/cast/device_auth.cpp
         src/core/cast/ice_lite.cpp
         src/core/cast/platform_messages.cpp
         src/core/cast/receiver_messages.cpp
+        src/core/cast/rtcp_wire.cpp
+        src/core/cast/rtp_packetizer.cpp
         src/core/cast/sha1_hmac.cpp
         src/core/cast/stun_wire.cpp
         src/core/cast/webrtc_sdp.cpp
@@ -2801,6 +2804,7 @@ if(TARGET satellite)
         test_cast_platform_messages test_cast_receiver_messages test_cast_session
         test_socket_wait test_cast_querier test_cast_search test_cast_link test_cast_visit
         test_cast_control test_cast_host test_webrtc_sdp test_stun_ice
+        test_rtp_packetizer test_rtcp_wire test_cast_feedback
     )
     foreach(cast_test IN LISTS SATELLITE_CAST_TESTS)
         satellite_add_pure_test(${cast_test} tests/${cast_test}.cpp)
@@ -2844,8 +2848,10 @@ if(SATELLITE_FUZZ AND TARGET satellite)
         src/core/cast/webrtc_sdp.cpp)
     satellite_add_media_fuzz(fuzz_stun_wire ../cast_corpus/stun
         src/core/cast/sha1_hmac.cpp src/core/cast/stun_wire.cpp src/core/cast/ice_lite.cpp)
+    satellite_add_media_fuzz(fuzz_rtcp_wire ../cast_corpus/rtcp
+        src/core/cast/rtcp_wire.cpp)
     foreach(cast_fuzz IN ITEMS fuzz_cast_message fuzz_cast_auth fuzz_cast_records fuzz_cast_words
-            fuzz_webrtc_sdp fuzz_stun_wire)
+            fuzz_webrtc_sdp fuzz_stun_wire fuzz_rtcp_wire)
         # The standalone driver's main runs under the tests' watch.
         target_link_libraries(${cast_fuzz} PRIVATE satellite_test_watch OpenSSL::Crypto)
     endforeach()

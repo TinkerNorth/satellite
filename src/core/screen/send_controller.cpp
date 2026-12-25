@@ -41,6 +41,7 @@ ParityNeeds SendController::parityNeeds(uint64_t nowUs) const noexcept {
 }
 
 uint32_t SendController::parityShards(const ShardPlan& plan, uint64_t nowUs) const noexcept {
+    if (!limits_.parityEnabled) return 0;
     return parityShardsFor(plan, parityNeeds(nowUs));
 }
 
@@ -82,10 +83,15 @@ FrameOrder SendController::nextFrame(uint32_t datagramLimit, uint64_t nowUs) con
                                   uint32_t{MEDIA_DATAGRAM_MAX_BYTES}) -
                        static_cast<uint32_t>(MEDIA_OVERHEAD_BYTES + VIDEO_HEADER_BYTES);
     order.maxBytes = maxFrameBytes_;
-    order.targetBytes =
-        std::min(frameBudgetBytes(bitrate_.bitsPerSecond(), limits_.bitrate.frameIntervalUs,
-                                  order.shardLimit, parityNeeds(nowUs)),
-                 maxFrameBytes_);
+    const uint32_t rawBudget =
+        limits_.parityEnabled
+            ? frameBudgetBytes(bitrate_.bitsPerSecond(), limits_.bitrate.frameIntervalUs,
+                               order.shardLimit, parityNeeds(nowUs))
+            : static_cast<uint32_t>(
+                  std::clamp<uint64_t>(bitrate_.bitsPerSecond() * limits_.bitrate.frameIntervalUs /
+                                           US_PER_SECOND / BITS_PER_BYTE,
+                                       order.shardLimit, MAX_FRAME_BYTES));
+    order.targetBytes = std::min(rawBudget, maxFrameBytes_);
 
     const bool unsure = chainBroken_ || (resuming_ && ackFrame_ != lastFrame_);
     if (!keyframeOwed_ && !keyframeAsked_ && !unsure) {
@@ -251,6 +257,7 @@ bool SendController::largeDatagramsVanish() const noexcept {
 
 std::optional<RepairOrder> SendController::freshParity(Record& record, const ReportMessage& report,
                                                        uint64_t nowUs) noexcept {
+    if (!limits_.parityEnabled) return std::nullopt;
     const std::optional<uint32_t> roundTrip = path_.roundTripUs();
     if (!roundTrip || *roundTrip + REPAIR_MARGIN_US > limits_.bitrate.frameIntervalUs) {
         return std::nullopt;
