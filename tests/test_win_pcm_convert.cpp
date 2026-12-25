@@ -27,10 +27,12 @@ class RecordingSink final : public ISoundSink {
     };
 
     void onSound(PcSoundBlock block, Clock::time_point capturedAt) noexcept override {
-        Block copy;
-        std::copy(block.begin(), block.end(), copy.samples.begin());
-        copy.capturedAt = capturedAt;
-        blocks_.push_back(copy);
+        try {
+            Block copy;
+            std::copy(block.begin(), block.end(), copy.samples.begin());
+            copy.capturedAt = capturedAt;
+            blocks_.push_back(copy);
+        } catch (...) { overflow_ = true; }
     }
 
     void onSoundFailed(int64_t code) noexcept override { failedCode_ = code; }
@@ -50,6 +52,7 @@ class RecordingSink final : public ISoundSink {
   private:
     std::vector<Block> blocks_;
     int64_t failedCode_ = 0;
+    bool overflow_ = false;
 };
 
 bool near(float actual, float expected, float eps = 1e-4F) {
@@ -73,7 +76,7 @@ double channelRms(const std::vector<float>& stereo, size_t channel, size_t skipF
     if (frames <= skipFrames) return 0.0;
     double sum = 0.0;
     for (size_t f = skipFrames; f < frames; ++f) {
-        const double v = static_cast<double>(stereo[f * 2 + channel]);
+        const auto v = static_cast<double>(stereo[f * 2 + channel]);
         sum += v * v;
     }
     return std::sqrt(sum / static_cast<double>(frames - skipFrames));
@@ -242,15 +245,17 @@ void testIdentity48kChunkingAndTimestamps() {
     EXPECT_EQ(sink.blocks().size(), size_t{0});
 
     const auto t1 = t0 + std::chrono::microseconds(100 * 1'000'000 / 48000);
-    pipeline.push(reinterpret_cast<const uint8_t*>(pcm.data() + 100 * 2), 200, false, t1, sink);
+    pipeline.push(reinterpret_cast<const uint8_t*>(pcm.data() + ptrdiff_t{100} * 2), 200, false, t1,
+                  sink);
     EXPECT_EQ(sink.blocks().size(), size_t{1});
 
     const auto t2 = t0 + std::chrono::microseconds(300 * 1'000'000 / 48000);
-    pipeline.push(reinterpret_cast<const uint8_t*>(pcm.data() + 300 * 2), 300, false, t2, sink);
+    pipeline.push(reinterpret_cast<const uint8_t*>(pcm.data() + ptrdiff_t{300} * 2), 300, false, t2,
+                  sink);
     EXPECT_EQ(sink.blocks().size(), size_t{2});
 
     const std::vector<float> flat = sink.flattened();
-    EXPECT_EQ(flat.size(), size_t{480 * 2});
+    EXPECT_EQ(flat.size(), size_t{480} * 2);
     for (size_t i = 0; i < flat.size(); ++i) EXPECT_EQ(flat[i], pcm[i]);
 
     const auto dtUs = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -294,13 +299,13 @@ void testResamplingRatesTo48k() {
     TEST("44.1 kHz -> 48 kHz holds unity DC gain across all polyphase branches");
     WinPcmPipeline dcPipe;
     EXPECT(dcPipe.configure({44100, 2, 0, WinSampleEncoding::Float32, 32}));
-    const std::vector<float> dcIn(4410 * 2, 0.5F);
+    const std::vector<float> dcIn(size_t{4410} * 2, 0.5F);
     RecordingSink dcSink;
     pushFloatStereo(dcPipe, dcIn, Clock::now(), dcSink);
     const std::vector<float> dcOut = dcSink.flattened();
-    EXPECT(dcOut.size() >= 4000 * 2);
+    EXPECT(dcOut.size() >= size_t{4000} * 2);
     float maxErr = 0.0F;
-    for (size_t i = 480 * 2; i < dcOut.size(); ++i) {
+    for (size_t i = size_t{480} * 2; i < dcOut.size(); ++i) {
         maxErr = std::max(maxErr, std::fabs(dcOut[i] - 0.5F));
     }
     EXPECT_TELLING(maxErr < 0.002F, "DC ripple maxErr=" << maxErr);
@@ -370,7 +375,7 @@ void testSilenceAndTailFlush() {
     TEST("flushSilenceTail drains partial non-silent block and emits zero tail cleanly");
     WinPcmPipeline tailPipe;
     EXPECT(tailPipe.configure({48000, 2, 0, WinSampleEncoding::Float32, 32}));
-    const std::vector<float> partial(100 * 2, 0.5F);
+    const std::vector<float> partial(size_t{100} * 2, 0.5F);
     RecordingSink tailSink;
     pushFloatStereo(tailPipe, partial, Clock::now(), tailSink);
     EXPECT_EQ(tailSink.blocks().size(), size_t{0});
@@ -380,7 +385,7 @@ void testSilenceAndTailFlush() {
     EXPECT(!tailPipe.hasPendingAudio());
     EXPECT_EQ(tailSink.blocks().size(), size_t{5}); // 1 partial-padded + 4 pure-zero tail
     EXPECT(near(tailSink.blocks()[0].samples[0], 0.5F));
-    EXPECT_EQ(tailSink.blocks()[0].samples[100 * 2], 0.0F);
+    EXPECT_EQ(tailSink.blocks()[0].samples[size_t{100} * 2], 0.0F);
     for (size_t b = 1; b < tailSink.blocks().size(); ++b) {
         for (const float s : tailSink.blocks()[b].samples) EXPECT_EQ(s, 0.0F);
     }

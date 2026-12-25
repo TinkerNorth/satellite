@@ -264,6 +264,10 @@ set(SATELLITE_WIN_SOURCES
     src/platform/windows/single_instance.cpp
     src/platform/windows/file_log.cpp
     src/platform/windows/shell_integration.cpp
+    src/platform/windows/screen/win_pcm_convert.cpp
+    src/platform/windows/screen/wasapi_sound.cpp
+    src/platform/windows/screen/win_apps_port.cpp
+    src/platform/windows/screen/win_keep_awake.cpp
 )
 
 # macOS-only infrastructure.
@@ -1602,6 +1606,18 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             src/app/screen_service.cpp
             ${SATELLITE_SESSION_SOURCES}
         )
+        if(WIN32)
+            target_sources(${service_test} PRIVATE
+                src/platform/windows/audio_default_guard.cpp
+                src/platform/windows/screen/win_pcm_convert.cpp
+                src/platform/windows/screen/wasapi_sound.cpp
+                src/platform/windows/screen/win_apps_port.cpp
+                src/platform/windows/screen/win_keep_awake.cpp
+            )
+            target_link_libraries(${service_test} PRIVATE
+                ole32 cfgmgr32 shell32 advapi32 user32 propsys uuid
+            )
+        endif()
         satellite_use_platform_headers(${service_test})
         satellite_link_opus(${service_test})
         satellite_link_sodium(${service_test})
@@ -2462,6 +2478,22 @@ if(WIN32)
     add_test(NAME udp_receive COMMAND test_udp_receive)
     add_test(NAME udp_receive_legacy COMMAND test_udp_receive --legacy)
     set_tests_properties(udp_receive_legacy PROPERTIES SKIP_RETURN_CODE 77)
+
+    satellite_add_pure_test(test_win_udp_socket tests/test_win_udp_socket.cpp)
+    satellite_use_platform_headers(test_win_udp_socket)
+
+    satellite_add_pure_test(test_win_screen_ports
+        tests/test_win_screen_ports.cpp
+        src/platform/windows/audio_default_guard.cpp
+        src/platform/windows/screen/win_pcm_convert.cpp
+        src/platform/windows/screen/wasapi_sound.cpp
+        src/platform/windows/screen/win_apps_port.cpp
+        src/platform/windows/screen/win_keep_awake.cpp
+    )
+    satellite_use_platform_headers(test_win_screen_ports)
+    target_link_libraries(test_win_screen_ports PRIVATE
+        ole32 cfgmgr32 shell32 advapi32 user32 propsys uuid Threads::Threads
+    )
 endif()
 
 # Robustness fuzzing (opt-in, D-series fuzz harness): drives the receiver's

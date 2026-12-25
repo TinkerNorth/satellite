@@ -242,7 +242,10 @@ bool asciiEqualCi(std::string_view a, std::string_view b) noexcept {
 
 bool asciiStartsWithCi(std::string_view text, std::string_view prefix) noexcept {
     if (text.size() < prefix.size()) return false;
-    return asciiEqualCi(text.substr(0, prefix.size()), prefix);
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        if (asciiLower(text[i]) != asciiLower(prefix[i])) return false;
+    }
+    return true;
 }
 
 std::string_view winPathFileName(std::string_view path) noexcept {
@@ -250,7 +253,9 @@ std::string_view winPathFileName(std::string_view path) noexcept {
     while (end > 0 && isPathSlash(path[end - 1])) --end;
     size_t pos = end;
     while (pos > 0 && !isPathSlash(path[pos - 1])) --pos;
-    return path.substr(pos, end - pos);
+    path.remove_suffix(path.size() - end);
+    path.remove_prefix(pos);
+    return path;
 }
 
 std::string winPathDirectory(std::string_view path) {

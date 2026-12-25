@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+
+// Thin Win32 collector, launcher and event-driven watcher for Desktop, Steam
+// Big Picture and Playnite. Every offer/running decision lives in the pure
+// core/screen/win_apps_decision unit; app names, titles and paths are never
+// written to logs.
+#pragma once
+
+#include "core/screen/apps_port.h"
+#include "core/screen/win_apps_decision.h"
+
+#include <winsock2.h>
+#include <windows.h>
+
+#include <atomic>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace satellite::screen {
+
+class WinAppsPort final : public IAppsPort {
+  public:
+    WinAppsPort() = default;
+    ~WinAppsPort() override;
+    WinAppsPort(const WinAppsPort&) = delete;
+    WinAppsPort& operator=(const WinAppsPort&) = delete;
+
+    std::vector<FoundApp> list() override;
+    std::optional<int64_t> start(const std::string& id) override;
+    void bringForward(const std::string& id) override;
+    void askToClose(const std::string& id) override;
+    void setChangeCallback(std::function<void()> changed) override;
+
+    // Detailed detection snapshot for local Check now / Debug inspection; never logged.
+    WinAppsEvaluation lastEvaluation() const;
+
+    // Invoked on the watcher thread by SetWinEventHook.
+    void onWindowEvent(HWND hwnd) noexcept;
+
+  private:
+    struct LocalizationCache {
+        std::wstring filePath;
+        uint64_t writeTime = 0;
+        std::string title;
+    };
+
+    void startWatcher();
+    void stopWatcher();
+    void watcherLoop();
+    WinAppsEvaluation refreshLocked(bool seedInitial);
+    WinAppsSnapshot collectSnapshot();
+    std::vector<std::string> loadSteamLocalizedTitles(const std::string& steamDir,
+                                                      const std::string& language);
+    std::string resolvePlayniteExe();
+
+    mutable std::mutex mtx_;
+    HysteresisState steamHysteresis_;
+    bool seeded_ = false;
+    WinAppsEvaluation lastEval_;
+    LocalizationCache locCache_;
+    std::function<void()> onChanged_;
+
+    HANDLE stopEvent_ = nullptr;
+    std::atomic<DWORD> watcherThreadId_{0};
+    std::atomic<bool> eventsPending_{false};
+    std::thread watcherThread_;
+};
+
+} // namespace satellite::screen

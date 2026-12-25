@@ -20,13 +20,14 @@ std::string screenSourceFromEnvironment();
 // Owns the ports and the socket, for as long as the screen service that uses them.
 class ScreenHostPorts {
   public:
-    static ScreenHostPorts forThisRun();
-    static ScreenHostPorts make(bool synthetic);
+    static ScreenHostPorts forThisRun(ILogPort* log = nullptr);
+    static ScreenHostPorts make(bool synthetic, ILogPort* log = nullptr);
     static ScreenHostPorts fromPorts(std::unique_ptr<IPicturePort> picture,
                                      std::unique_ptr<ISoundPort> sound,
                                      std::unique_ptr<IAppsPort> apps,
                                      std::unique_ptr<ICastPort> cast,
-                                     std::unique_ptr<IKeepAwakePort> keepAwake);
+                                     std::unique_ptr<IKeepAwakePort> keepAwake,
+                                     ILogPort* log = nullptr);
 
     ScreenPorts refs() const;
 

@@ -7,6 +7,12 @@
 #include "core/types.h"
 #include "net/udp_media_socket.h"
 
+#ifdef _WIN32
+#include "platform/windows/screen/wasapi_sound.h"
+#include "platform/windows/screen/win_apps_port.h"
+#include "platform/windows/screen/win_keep_awake.h"
+#endif
+
 #include <cstdlib>
 #include <string>
 #include <utility>
@@ -35,23 +41,32 @@ bool usesPatternScreen(std::string_view version, std::string_view source) noexce
     return version.ends_with("-dev") && source == "pattern";
 }
 
-ScreenHostPorts ScreenHostPorts::forThisRun() {
-    return make(usesSyntheticScreen(SATELLITE_VERSION, screenSourceFromEnvironment()));
+ScreenHostPorts ScreenHostPorts::forThisRun(ILogPort* log) {
+    return make(usesSyntheticScreen(SATELLITE_VERSION, screenSourceFromEnvironment()), log);
 }
 
-ScreenHostPorts ScreenHostPorts::make(bool synthetic) {
+ScreenHostPorts ScreenHostPorts::make(bool synthetic, ILogPort* log) {
     ScreenHostPorts out;
     if (synthetic) {
         out.picture_ = std::make_unique<SyntheticPicture>();
         out.sound_ = std::make_unique<SyntheticSound>();
     } else {
         out.picture_ = std::make_unique<NoPicture>();
+#ifdef _WIN32
+        out.sound_ = std::make_unique<WasapiSoundPort>(log);
+#else
         out.sound_ = std::make_unique<NoSound>();
+#endif
     }
+#ifdef _WIN32
+    out.apps_ = std::make_unique<WinAppsPort>();
+    out.keepAwake_ = std::make_unique<WinKeepAwakePort>(log);
+#else
     out.apps_ = std::make_unique<DesktopOnly>();
-    out.cast_ = std::make_unique<NoCast>();
     out.keepAwake_ = std::make_unique<NoKeepAwake>();
-    out.socket_ = std::make_unique<UdpMediaSocket>();
+#endif
+    out.cast_ = std::make_unique<NoCast>();
+    out.socket_ = std::make_unique<UdpMediaSocket>(log);
     return out;
 }
 
@@ -59,14 +74,15 @@ ScreenHostPorts ScreenHostPorts::fromPorts(std::unique_ptr<IPicturePort> picture
                                            std::unique_ptr<ISoundPort> sound,
                                            std::unique_ptr<IAppsPort> apps,
                                            std::unique_ptr<ICastPort> cast,
-                                           std::unique_ptr<IKeepAwakePort> keepAwake) {
+                                           std::unique_ptr<IKeepAwakePort> keepAwake,
+                                           ILogPort* log) {
     ScreenHostPorts out;
     out.picture_ = std::move(picture);
     out.sound_ = std::move(sound);
     out.apps_ = std::move(apps);
     out.cast_ = std::move(cast);
     out.keepAwake_ = std::move(keepAwake);
-    out.socket_ = std::make_unique<UdpMediaSocket>();
+    out.socket_ = std::make_unique<UdpMediaSocket>(log);
     return out;
 }
 

@@ -84,9 +84,10 @@ void testSteamLocalizationParser() {
     const auto ja = parseSteamBigPictureTitle(webpackJa);
     EXPECT(ja.has_value());
     // \u30d3\u30c3\u30b0\u30d4\u30af\u30c1\u30e3 = ビッグピクチャ in UTF-8
-    if (ja)
+    if (ja) {
         EXPECT_EQ(*ja, std::string("Steam \xE3\x83\x93\xE3\x83\x83\xE3\x82\xB0\xE3\x83\x94"
                                    "\xE3\x82\xAF\xE3\x83\x81\xE3\x83\xA3"));
+    }
 
     TEST("parses plain JSON localization files as well");
     const auto fr =

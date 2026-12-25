@@ -418,7 +418,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
     svc.setAudioPolicy(audioPolicyFromConfig);
     svc.setMousePolicy(mouseControlAllowedFromConfig);
     const satellite::screen::ScreenHostPorts screenPorts =
-        satellite::screen::ScreenHostPorts::forThisRun();
+        satellite::screen::ScreenHostPorts::forThisRun(&logAdapter);
     satellite::screen::ScreenService screen(
         screenPorts.refs(), {screenAllowedFromConfig, screenPortFromConfig}, svc, screenEpoch,
         logAdapter, satellite::screen::fastestGfKernel().multiplyAdd);

@@ -345,11 +345,11 @@ size_t WinPcmPipeline::resampleSlice(const float* inStereo, size_t inFrames,
         std::copy(history_.begin(), history_.end(), work_.begin());
         std::memcpy(work_.data() + histFrames * PC_SOUND_CHANNELS, inStereo,
                     inFrames * PC_SOUND_CHANNELS * sizeof(float));
-        const double limit = static_cast<double>(inFrames);
+        const auto limit = static_cast<double>(inFrames);
         size_t outFrames = 0;
         while (linearPos_ < limit) {
             const auto i0 = static_cast<size_t>(linearPos_);
-            const float frac = static_cast<float>(linearPos_ - static_cast<double>(i0));
+            const auto frac = static_cast<float>(linearPos_ - static_cast<double>(i0));
             const size_t idx0 = (i0 + histFrames - 1) * PC_SOUND_CHANNELS;
             const size_t idx1 = (i0 + histFrames) * PC_SOUND_CHANNELS;
             resampledScratch_[outFrames * 2] = work_[idx0] + (work_[idx1] - work_[idx0]) * frac;
@@ -368,7 +368,7 @@ size_t WinPcmPipeline::resampleSlice(const float* inStereo, size_t inFrames,
     const size_t histFrames = tapsPerPhase_ - 1;
     const auto l = static_cast<int64_t>(upsample_);
     const auto m = static_cast<int64_t>(downsample_);
-    const int64_t total = static_cast<int64_t>(histFrames + inFrames);
+    const auto total = static_cast<int64_t>(histFrames) + static_cast<int64_t>(inFrames);
 
     // Silence fast-path: exact zero history and exact zero input yield exact zero output.
     if (inputAllZero && historyAllZero_) {
