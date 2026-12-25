@@ -352,20 +352,18 @@ void testCastDevices() {
     const std::string sound = R"(,"audio":)" + onTv + R"("route":"picture"},)";
     const std::string bySelf = R"("video":)" + onTv + R"("sentBy":"self"})" + sound;
     const std::string byOther = R"("video":)" + onTv + R"("sentBy":"other"})" + sound;
-    const std::string showOnTv = R"({"app":"desktop","video":"cast:4","audio":"picture"})";
-    const Answer sent = phone.put(showOnTv);
+    const std::string showOnTv = R"({"app":"desktop","video":"cast:4"})";
+    const Answer sent = phone.write(showOnTv);
     EXPECT_TELLING(sent.status == 200 && has(sent.body, bySelf), sent.body);
     EXPECT(!sent.json.contains("stream"));
     EXPECT(has(tablet.get().body, byOther));
 
     TEST("the other device picks another app there: the picture is still not its own");
-    EXPECT(has(tablet.put(R"({"app":"dev:editor","video":"cast:4","audio":"picture"})").body,
-               byOther));
+    EXPECT(has(tablet.write(R"({"app":"dev:editor"})").body, byOther));
     EXPECT(has(phone.get().body, bySelf));
 
     TEST("nor is it when it sends the picture where it is already");
-    EXPECT(has(tablet.put(R"({"app":"dev:editor","video":"cast:4","audio":"picture"})").body,
-               byOther));
+    EXPECT(has(tablet.write(R"({"video":"cast:4"})").body, byOther));
     EXPECT(has(phone.get().body, bySelf));
 
     TEST("one that cannot prove itself: its sender reads viewerFailed, and nobody else does");
@@ -377,7 +375,7 @@ void testCastDevices() {
     TEST("one that is not seen any more is no target: 404");
     pc.host.cast.set({});
     EXPECT(waitUntil([&] { return !has(phone.get("/api/screen/targets").body, "cast:4"); }));
-    const Answer gone = phone.put(showOnTv);
+    const Answer gone = phone.write(showOnTv);
     EXPECT_EQ(gone.status, 404);
     EXPECT_EQ(gone.body, std::string(R"({"error":"unknownTarget"})"));
 }
@@ -393,7 +391,7 @@ void testCastForTheOperator() {
     pc.host.cast.set({{4, "cast:4", "Canary TV", "Chromecast"}});
     EXPECT(waitUntil([&] { return has(phone.get("/api/screen/targets").body, "cast:4"); }));
     operatorReads(R"("cast":null,"castEnded":null,"castBlocked":false,"castDevices":[{"id":)");
-    EXPECT_EQ(phone.put(R"({"app":"desktop","video":"cast:4","audio":"picture"})").status, 200);
+    EXPECT_EQ(phone.write(R"({"app":"desktop","video":"cast:4"})").status, 200);
     const std::string tv = R"("cast":{"id":"cast:4","kind":"cast","name":"Canary TV",)"
                            R"("model":"Chromecast","state":)";
     operatorReads(tv + R"("starting","figures":{}},)");
