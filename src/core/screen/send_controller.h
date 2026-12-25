@@ -140,7 +140,7 @@ class SendController {
     std::optional<RepairOrder> freshParity(Record& record, const ReportMessage& report,
                                            uint64_t nowUs) noexcept;
     uint32_t keyframesLost() const noexcept;
-    bool sawKeyframe(const ReportMessage& report) noexcept;
+    bool sawAllOf(uint32_t frame, const ReportMessage& report) noexcept;
     std::optional<uint32_t> decodedReference(uint32_t frame) const noexcept;
 
     SendLimits limits_;

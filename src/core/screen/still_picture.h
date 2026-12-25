@@ -17,18 +17,20 @@ class StillPicture {
 
     explicit StillPicture(uint32_t frameIntervalUs) noexcept : frameIntervalUs_(frameIntervalUs) {}
 
+    struct Frame {
+        uint32_t number = 0;
+        uint32_t refFrame = 0; // 0 for a keyframe
+    };
     // `changed`: the frame shows what no frame before it did.
-    void onFrameSent(uint32_t frame, bool changed, bool keyframe, uint64_t nowUs) noexcept {
+    void onFrameSent(const Frame& frame, bool changed, uint64_t nowUs) noexcept {
+        const bool keyframe = frame.refFrame == 0;
+        const bool startsChain = keyframe || frame.refFrame + 1 != frame.number;
         sentUs_ = nowUs;
         repeating_ = !changed;
-        if (changed) {
-            showsChange_ = frame;
-            repeats_ = 0;
-            return;
-        }
-        repeats_++;
-        // It is for a decoder that has nothing, whatever the one before it returned.
-        if (keyframe) showsChange_ = frame;
+        // What a decoder keeps back it keeps back again after each start of its chain.
+        repeats_ = changed || startsChain ? 0 : repeats_ + 1;
+        // A keyframe is for a decoder that has nothing, whatever the one before it returned.
+        if (changed || keyframe) showsChange_ = frame.number;
     }
 
     // When the same picture is due again, unless a new one or its frame in a report

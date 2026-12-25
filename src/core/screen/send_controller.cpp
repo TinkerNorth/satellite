@@ -247,8 +247,8 @@ std::optional<RepairOrder> SendController::readGap(const ReportMessage& report,
     if (report.gapFrame < lastChainStart_) {
         // Already answered by a frame this report may not have seen yet.
         // Completing the new start of the chain would have dropped the older gap,
-        // so a frame after it with the gap still open means it was lost too.
-        if (report.highestFrame > lastChainStart_) chainBroken_ = true;
+        // so the gap still open once all of it has passed means it was lost too.
+        if (sawAllOf(lastChainStart_, report)) chainBroken_ = true;
         return std::nullopt;
     }
     Record* record = recordOf(report.gapFrame);
@@ -267,11 +267,10 @@ std::optional<RepairOrder> SendController::readGap(const ReportMessage& report,
     return order;
 }
 
-// Whether the report was written after the whole of the newest keyframe could have
-// arrived: a viewer that has half of it says truthfully that it needs one.
-bool SendController::sawKeyframe(const ReportMessage& report) noexcept {
-    if (report.highestFrame < lastKeyframe_) return false;
-    const Record* record = recordOf(lastKeyframe_);
+// Whether the report was written after the whole of that frame could have arrived.
+bool SendController::sawAllOf(uint32_t frame, const ReportMessage& report) noexcept {
+    if (report.highestFrame < frame) return false;
+    const Record* record = recordOf(frame);
     if (record == nullptr) return true;
     const auto last = static_cast<uint32_t>(record->flight.lastPacketNumber & UINT32_MAX);
     return clockDifference(report.highestPacket, last) >= 0;
@@ -301,7 +300,8 @@ std::optional<RepairOrder> SendController::onReport(const ReportMessage& report,
     }
     readLargeDatagrams(report, sample);
     if (report.ackFrame <= lastFrame_) ackFrame_ = report.ackFrame;
-    if (sawKeyframe(report)) keyframeAsked_ = report.needKeyframe;
+    // A viewer that has half of the newest keyframe says truthfully that it needs one.
+    if (sawAllOf(lastKeyframe_, report)) keyframeAsked_ = report.needKeyframe;
     return readGap(report, nowUs);
 }
 

@@ -261,10 +261,10 @@ void testStill() {
     TEST("still: a picture that stopped is sent again until its frame left the decoder");
     StillPicture still(INTERVAL_US);
     EXPECT(!still.repeatDueUs(0));
-    still.onFrameSent(7, true, false, SECOND);
+    still.onFrameSent({7, 6}, true, SECOND);
     EXPECT(still.repeatDueUs(6) == SECOND + STOPPED_US);
     EXPECT(!still.repeatDueUs(7));
-    still.onFrameSent(8, false, false, SECOND + STOPPED_US);
+    still.onFrameSent({8, 7}, false, SECOND + STOPPED_US);
     EXPECT(still.repeatDueUs(6) == SECOND + STOPPED_US + INTERVAL_US);
     EXPECT(!still.repeatDueUs(7)); // the frame that showed the change, or a later one
     EXPECT(!still.repeatDueUs(8));
@@ -272,23 +272,39 @@ void testStill() {
     TEST("still: sixteen times at most, and the next change starts the count again");
     for (uint32_t frame = 9; frame < 24; frame++) {
         EXPECT(still.repeatDueUs(0).has_value());
-        still.onFrameSent(frame, false, false, 2 * SECOND);
+        still.onFrameSent({frame, frame - 1}, false, 2 * SECOND);
     }
     EXPECT(!still.repeatDueUs(0));
-    still.onFrameSent(24, true, false, 3 * SECOND);
+    still.onFrameSent({24, 23}, true, 3 * SECOND);
     for (uint32_t frame = 25; frame < 41; frame++) {
         EXPECT(still.repeatDueUs(0).has_value());
-        still.onFrameSent(frame, false, false, 3 * SECOND);
+        still.onFrameSent({frame, frame - 1}, false, 3 * SECOND);
     }
     EXPECT(!still.repeatDueUs(0));
 
     TEST("still: a keyframe of the same picture is for a decoder that has none of it");
     StillPicture anew(INTERVAL_US);
-    anew.onFrameSent(1, true, true, 0);
+    anew.onFrameSent({1, 0}, true, 0);
     EXPECT(!anew.repeatDueUs(1));
-    anew.onFrameSent(2, false, true, SECOND);
+    anew.onFrameSent({2, 0}, false, SECOND);
     EXPECT(anew.repeatDueUs(1).has_value());
     EXPECT(!anew.repeatDueUs(2));
+
+    TEST("still: the viewer's chain starting again starts the count again, change or none");
+    const auto repeatAll = [](StillPicture& picture, uint32_t frame) {
+        uint32_t repeats = 0;
+        for (; picture.repeatDueUs(0); repeats++) {
+            picture.onFrameSent({++frame, frame - 1}, false, SECOND);
+        }
+        return repeats;
+    };
+    StillPicture over(INTERVAL_US);
+    over.onFrameSent({1, 0}, true, 0);
+    EXPECT_EQ(repeatAll(over, 1), 16U);
+    over.onFrameSent({18, 0}, false, SECOND);
+    EXPECT_EQ(repeatAll(over, 18), 16U);
+    over.onFrameSent({35, 30}, false, SECOND);
+    EXPECT_EQ(repeatAll(over, 35), 16U);
 }
 
 void testReports() {

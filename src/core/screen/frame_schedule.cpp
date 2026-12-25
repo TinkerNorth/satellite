@@ -19,7 +19,7 @@ void FrameSchedule::onFrameSent(const SentFlight& flight, bool changed, uint64_t
                                 uint64_t capturedUs) noexcept {
     controller_.onFlightStarted(flight);
     pace_.onFrameSent(orderedUs, capturedUs);
-    still_.onFrameSent(flight.frame, changed, flight.refFrame == 0, flight.firstSendUs);
+    still_.onFrameSent({flight.frame, flight.refFrame}, changed, flight.firstSendUs);
 }
 
 FrameSchedule::Due FrameSchedule::due(uint32_t datagramLimit, bool blocked,

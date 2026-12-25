@@ -73,6 +73,9 @@ class SimulatedPath {
         outageUntilUs_ = untilUs;
     }
 
+    // Whatever is on the way is lost.
+    void dropAll() { inFlight_.clear(); }
+
     std::optional<InFlight> arrivedBy(uint64_t nowUs) {
         if (inFlight_.empty() || inFlight_.front().arriveUs > nowUs) return std::nullopt;
         InFlight out = std::move(inFlight_.front());

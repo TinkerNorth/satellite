@@ -856,6 +856,45 @@ void testLateReportsOfAKeyframe() {
     EXPECT_EQ(sim.keyframesUs.size(), size_t{2});
 }
 
+void testKeyframeLostBeforeAStillPicture() {
+    TEST("the whole keyframe has passed and the gap is still open: it was lost, though no frame "
+         "came after it to show it");
+    SendController controller(limitsAt(60, 30 * MBPS));
+    uint64_t packet = 0;
+    const auto send = [&](uint32_t frame, uint32_t refFrame, uint64_t atUs) {
+        SentFlight flight;
+        flight.frame = frame;
+        flight.refFrame = refFrame;
+        flight.plan = planFrame(8'000, SHARD_LIMIT_START);
+        flight.parityShards = 2;
+        flight.firstSendUs = atUs;
+        packet += flight.plan.dataShards + flight.parityShards;
+        flight.lastPacketNumber = packet;
+        controller.onFlightStarted(flight);
+        controller.onFlightLeft();
+    };
+    send(1, 0, 1'000);
+    send(2, 1, 17'000);
+    ReportMessage report;
+    report.gap = true;
+    report.gapFrame = 2;
+    report.ackFrame = 1;
+    report.highestFrame = 2;
+    report.highestPacket = static_cast<uint32_t>(packet);
+    report.receivedPackets = 9;
+    report.holdUs = REPORT_FIELD_SATURATED;
+    controller.onReport(report, 0, 270'000);
+    EXPECT(controller.nextFrame(1200, 270'000).kind == FrameKind::Keyframe);
+    send(3, 0, 270'000);
+    report.highestFrame = 3;
+    report.highestPacket = static_cast<uint32_t>(packet - 1);
+    controller.onReport(report, 1, 520'000);
+    EXPECT(controller.nextFrame(1200, 520'000).kind == FrameKind::Predicted);
+    report.highestPacket = static_cast<uint32_t>(packet);
+    controller.onReport(report, 2, 521'000);
+    EXPECT(controller.nextFrame(1200, 521'000).kind == FrameKind::Keyframe);
+}
+
 void testLossAfterCongestion() {
     TEST("random loss after a moment of congestion is met with parity, and the picture goes on");
     PathShape shape;
@@ -1148,6 +1187,39 @@ void testStillPicture() {
     late.run(2 * SECOND_US);
     EXPECT_EQ(late.repeats, whileLate + 16);
 
+    TEST("a decoder that starts over in front of a still picture shows it, however often");
+    for (const uint32_t keeps : {1U, 2U, 3U}) {
+        Simulation again(limitsAt(60, 30 * MBPS), PathShape{});
+        again.viewer.holdBack(keeps, true);
+        stop(again);
+        for (int time = 1; time <= 20; time++) {
+            const uint32_t before = again.framesSent;
+            again.viewer.loseDecoder();
+            again.run(SECOND_US);
+            EXPECT_TELLING(again.viewer.newestLeft() > before, "a decoder that keeps "
+                                                                   << keeps << " shows nothing the "
+                                                                   << time << ". time");
+        }
+    }
+
+    TEST("the last change, its repeats and the keyframe that answers all lost: another one comes");
+    Simulation lost(limitsAt(60, 30 * MBPS), PathShape{});
+    lost.run(SECOND_US);
+    lost.down.shape.loss = 1.0;
+    lost.run(50'000);
+    lost.picturesChange = false;
+    lost.run(400'000);
+    lost.down.shape.loss = 0.0;
+    const size_t keyframes = lost.keyframesUs.size();
+    for (int i = 0; i < 1'000 && lost.keyframesUs.size() == keyframes; i++) lost.run(1'000);
+    EXPECT_EQ(lost.keyframesUs.size(), keyframes + 1);
+    lost.down.dropAll();
+    lost.down.shape.loss = 1.0;
+    lost.run(20'000);
+    lost.down.shape.loss = 0.0;
+    lost.run(800'000);
+    EXPECT(lost.viewer.newestLeft() >= lost.newestChange);
+
     TEST("no repeat once reports have stopped");
     Simulation cut(limitsAt(60, 30 * MBPS), PathShape{});
     cut.viewer.decodes = false;
@@ -1256,6 +1328,7 @@ int main() {
         step("testEstimators", testEstimators);
         step("testBitrateEvidence", testBitrateEvidence);
         step("testLateReportsOfAKeyframe", testLateReportsOfAKeyframe);
+        step("testKeyframeLostBeforeAStillPicture", testKeyframeLostBeforeAStillPicture);
         step("testParityNumbers", testParityNumbers);
         step("testSteadyPath", testSteadyPath);
         step("testCapacityHalves", testCapacityHalves);
