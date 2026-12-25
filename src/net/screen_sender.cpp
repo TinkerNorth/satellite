@@ -320,6 +320,9 @@ void ScreenSender::answerPicture(ScreenLane& lane, LanePicture& picture) noexcep
     case PictureLink::Answer::Empty:
         refuse(lane, picture, SendController::Refused::Empty);
         return;
+    case PictureLink::Answer::LeftOut:
+        leaveOut(lane, picture);
+        return;
     case PictureLink::Answer::Picture:
         break;
     }
@@ -369,6 +372,14 @@ void ScreenSender::refuse(ScreenLane& lane, LanePicture& picture,
     controller.onFrameRefused(why, lane.clockUs(Clock::now()));
     count(shared_.counters.framesSkipped);
     if (controller.encoderFailed()) picture.link.giveUp();
+}
+
+void ScreenSender::leaveOut(ScreenLane& lane, LanePicture& picture) noexcept {
+    LaneSendState& send = lane.send.get();
+    send.schedule.onFrameLeftOut(lane.clockUs(Clock::now()));
+    send.orderedFrame = 0; // the same number again, and a new order
+    count(shared_.counters.framesSkipped);
+    if (send.schedule.controller().encoderFailed()) picture.link.giveUp();
 }
 
 bool ScreenSender::flightLeft(LaneSendState& send) noexcept {

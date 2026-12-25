@@ -20,6 +20,12 @@ void FrameSchedule::onFrameSent(const SentFlight& flight, bool changed, uint64_t
     controller_.onFlightStarted(flight);
     pace_.onFrameSent(orderedUs, capturedUs);
     still_.onFrameSent({flight.frame, flight.refFrame}, changed, flight.firstSendUs);
+    leftOutUs_.reset();
+}
+
+void FrameSchedule::onFrameLeftOut(uint64_t nowUs) noexcept {
+    controller_.onFrameLeftOut(nowUs);
+    leftOutUs_ = nowUs;
 }
 
 FrameSchedule::Due FrameSchedule::due(uint32_t datagramLimit, bool blocked,
@@ -46,8 +52,16 @@ FrameSchedule::Due FrameSchedule::due(uint32_t datagramLimit, bool blocked,
             return out;
         }
     }
+    // What is made at once would be asked for as fast as it is left out.
+    if (order.kind != FrameKind::Predicted && leftOutUs_ && nowUs < *leftOutUs_ + intervalUs_) {
+        askAt(*leftOutUs_ + intervalUs_);
+        return out;
+    }
     if (order.kind == FrameKind::Predicted && !blocked) {
-        const std::optional<uint64_t> repeatUs = still_.repeatDueUs(controller_.ackFrame());
+        // Half an interval more than the next picture takes, as for a still one.
+        const std::optional<uint64_t> repeatUs =
+            leftOutUs_ ? std::optional(*leftOutUs_ + intervalUs_ + intervalUs_ / 2)
+                       : still_.repeatDueUs(controller_.ackFrame());
         if (repeatUs && nowUs >= *repeatUs) {
             order.kind = FrameKind::Again;
         } else if (repeatUs) {

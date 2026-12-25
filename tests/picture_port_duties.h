@@ -50,6 +50,8 @@ class OneOrderSink final : public IPictureSink {
         give({picture.frame, picture.refFrame, picture.annexB.size(), picture.capturedAt, false});
     }
     void onCannot() noexcept override { give({0, 0, 0, {}, true}); }
+    // An answer without bytes: nothing here asks for so little that one has to be left out.
+    void onLeftOut() noexcept override { give({}); }
     void onBlocked(bool /*blocked*/) noexcept override {}
     void onFailed(PictureStage /*stage*/, int64_t /*code*/) noexcept override {}
 

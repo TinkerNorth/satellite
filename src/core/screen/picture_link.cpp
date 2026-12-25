@@ -2,6 +2,7 @@
 #include "core/screen/picture_link.h"
 
 #include <algorithm>
+#include <utility>
 
 namespace satellite::screen {
 
@@ -96,7 +97,7 @@ std::optional<PictureOrder> PictureLink::takeOrder(bool fresh) noexcept {
     const std::optional<PictureOrder> order = orders_.take(fresh);
     if (!order) return order;
     orderMaxBytes_ = std::min(order->maxBytes, ring_.maxFrameBytes());
-    orderFresh_ = fresh;
+    unshown_ = unshown_ || fresh;
     takenAt_.store(ticksNow(), std::memory_order_release);
     return order;
 }
@@ -128,7 +129,7 @@ void PictureLink::onPicture(const EncodedPicture& picture) noexcept {
     cell->frame = picture.frame;
     cell->refFrame = picture.refFrame;
     cell->encodeUs = picture.encodeUs;
-    cell->changed = orderFresh_;
+    cell->changed = std::exchange(unshown_, false);
     cell->capturedAt = picture.capturedAt;
     ring_.publish();
     give(Answer::Picture);
@@ -136,6 +137,10 @@ void PictureLink::onPicture(const EncodedPicture& picture) noexcept {
 
 void PictureLink::onCannot() noexcept {
     if (orders_.out()) give(Answer::Cannot);
+}
+
+void PictureLink::onLeftOut() noexcept {
+    if (orders_.out()) give(Answer::LeftOut);
 }
 
 void PictureLink::onBlocked(bool blocked) noexcept {

@@ -21,7 +21,8 @@ class FrameSchedule {
     // `watch` goes on: a stream that gains a picture was reporting before it.
     FrameSchedule(const SendLimits& limits, uint32_t lastFrame, const ReportWatch& watch) noexcept
         : controller_(limits, lastFrame), pace_(limits.bitrate.frameIntervalUs),
-          still_(limits.bitrate.frameIntervalUs), watch_(watch) {}
+          still_(limits.bitrate.frameIntervalUs), watch_(watch),
+          intervalUs_(limits.bitrate.frameIntervalUs) {}
 
     SendController& controller() noexcept { return controller_; }
     const SendController& controller() const noexcept { return controller_; }
@@ -35,6 +36,9 @@ class FrameSchedule {
     // `changed`: it shows what no frame before it did.
     void onFrameSent(const SentFlight& flight, bool changed, uint64_t orderedUs,
                      uint64_t capturedUs) noexcept;
+    // The encoder left the ordered frame out. The same one is due again: with the next
+    // picture, or from the last one when none comes.
+    void onFrameLeftOut(uint64_t nowUs) noexcept;
 
     struct Due {
         FrameOrder order; // Skip: nothing may be encoded now
@@ -49,6 +53,8 @@ class FrameSchedule {
     ViewerPace pace_;
     StillPicture still_;
     ReportWatch watch_;
+    uint32_t intervalUs_;
+    std::optional<uint64_t> leftOutUs_; // when the newest order was; nothing once a frame is sent
 };
 
 } // namespace satellite::screen

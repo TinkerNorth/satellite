@@ -108,6 +108,7 @@ class PictureLink final : public IPictureSink {
     std::optional<PictureOrder> takeOrder(bool fresh) noexcept override;
     void onPicture(const EncodedPicture& picture) noexcept override;
     void onCannot() noexcept override;
+    void onLeftOut() noexcept override;
     void onBlocked(bool blocked) noexcept override;
     void onFailed(PictureStage stage, int64_t code) noexcept override;
 
@@ -117,7 +118,8 @@ class PictureLink final : public IPictureSink {
         Picture,  // ring().next()
         Cannot,   // the encoder cannot predict from that frame
         TooLarge, // larger than the order allowed; dropped
-        Empty,    // the encoder gave no bytes
+        Empty,    // the encoder gave no bytes, and no reason
+        LeftOut,  // the encoder says it left this one out; the next one is as good
     };
     Answer answer() noexcept;
     bool answered() const noexcept { return answer_.load(std::memory_order_acquire) != 0; }
@@ -163,7 +165,7 @@ class PictureLink final : public IPictureSink {
     std::atomic<int64_t> failedCode_{0};
     std::atomic<bool> gaveUp_{false};
     uint32_t orderMaxBytes_ = 0; // the pipeline's own, of the order it holds
-    bool orderFresh_ = false;    // the pipeline's own too
+    bool unshown_ = false;       // the pipeline's own too: a new picture no frame shows yet
     PictureOrder offered_;       // the sender's own copy of what stands
     bool standing_ = false;
 };

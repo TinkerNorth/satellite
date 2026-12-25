@@ -90,7 +90,16 @@ class SendController {
     void onFrameRefused(Refused why, uint64_t nowUs) noexcept;
     // So many in a row that another would be no better.
     static constexpr uint32_t REFUSED_MAX = 8;
-    bool encoderFailed() const noexcept { return refused_ >= REFUSED_MAX; }
+    // An empty output now and then costs a keyframe; as many of them as frames, among so
+    // many answers within so long, are a picture that never moves.
+    static constexpr uint32_t ANSWERS_JUDGED = 12;
+    static constexpr uint64_t ENCODER_FAILS_US = 2'000'000;
+    // The encoder left the ordered frame out, and what it makes next still predicts from
+    // the one before.
+    void onFrameLeftOut(uint64_t nowUs) noexcept;
+    bool encoderFailed() const noexcept {
+        return refused_ >= REFUSED_MAX || mostlyEmpty_ || leavesAllOut_;
+    }
     // A viewer that comes back starts at a keyframe.
     void restart() noexcept { keyframeOwed_ = true; }
     // Frames go on after a time without reports: the first one predicts from a frame
@@ -140,6 +149,7 @@ class SendController {
     std::optional<RepairOrder> freshParity(Record& record, const ReportMessage& report,
                                            uint64_t nowUs) noexcept;
     uint32_t keyframesLost() const noexcept;
+    void judgeAnswer(bool empty, uint64_t nowUs) noexcept;
     bool sawAllOf(uint32_t frame, const ReportMessage& report) noexcept;
     std::optional<uint32_t> decodedReference(uint32_t frame) const noexcept;
 
@@ -165,10 +175,17 @@ class SendController {
     uint32_t refused_ = 0;  // encoder outputs in a row that could not be sent
     uint32_t tooLarge_ = 0; // of those, the ones that were too large
     uint64_t retryUs_ = 0;  // no order before
+    std::array<uint64_t, ANSWERS_JUDGED> answeredUs_{}; // the newest answers, round and round
+    uint32_t answers_ = 0;
+    uint32_t emptyAnswers_ = 0; // a bit for each of the newest ones, that one's lowest
+    uint32_t leftOut_ = 0;      // since a frame was sent
+    uint64_t leftOutSinceUs_ = 0;
     uint32_t largeFlightsUnfinished_ = 0;
     uint32_t largeCountedFrom_ = 0;
     uint32_t keyframesLost_ = 0; // in a row, before the newest one
     bool flightInSocket_ = false;
+    bool mostlyEmpty_ = false;
+    bool leavesAllOut_ = false;
     bool keyframeOwed_ = true;
     bool keyframeAsked_ = false;
     bool chainBroken_ = false;

@@ -89,7 +89,9 @@ class Simulation {
     uint64_t nowUs = 1'000;
     bool picturesChange = true;
     bool socketBlocked = false;
-    double keyframeCost = 3.0; // a keyframe's bytes against an average frame's
+    enum class Made : uint8_t { Frame, LeftOut, Empty };
+    std::function<Made(const FrameOrder&)> encode; // nothing: a frame each time
+    double keyframeCost = 3.0;                     // a keyframe's bytes against an average frame's
     size_t datagramLimit = MEDIA_DATAGRAM_START_BYTES;
     FrameSchedule schedule;
     SendController& controller;
@@ -145,12 +147,14 @@ class Simulation {
         down.send(nowUs, packet_++, inner);
     }
 
+  public:
     static ReportWatch watchFrom(uint64_t us, uint64_t roundTripUs) {
         ReportWatch watch;
         watch.start(us, static_cast<uint32_t>(roundTripUs));
         return watch;
     }
 
+  private:
     void askForFrame() {
         const FrameSchedule::Due due =
             schedule.due(static_cast<uint32_t>(datagramLimit), false, nowUs);
@@ -166,7 +170,16 @@ class Simulation {
         }
         // Everything but the usual frame is made at once, from the picture there is.
         if (capturedUs_ == 0 || (order.kind == FrameKind::Predicted && !fresh_)) return;
-        sendFrame(order);
+        unshown_ = unshown_ || fresh_;
+        fresh_ = false;
+        const Made made = encode ? encode(order) : Made::Frame;
+        if (made == Made::Frame) return sendFrame(order);
+        orderedFrame_ = 0;
+        if (made == Made::LeftOut) {
+            schedule.onFrameLeftOut(nowUs);
+        } else {
+            controller.onFrameRefused(SendController::Refused::Empty, nowUs);
+        }
     }
 
     void sendFrame(const FrameOrder& order) {
@@ -181,11 +194,11 @@ class Simulation {
         flight.firstSendUs = nowUs;
         flight.lastPacketNumber = packet_ + flight.plan.dataShards + flight.parityShards - 1;
         frameBytes_[order.frame] = bytes;
-        schedule.onFrameSent(flight, fresh_, orderedUs_, capturedUs_);
+        const bool changed = std::exchange(unshown_, false);
+        schedule.onFrameSent(flight, changed, orderedUs_, capturedUs_);
         if (!socketBlocked) controller.onFlightLeft();
         if (order.kind == FrameKind::Again) repeats++;
-        if (fresh_) newestChange = order.frame;
-        fresh_ = false;
+        if (changed) newestChange = order.frame;
         if (!keyframe) largestTarget = std::max(largestTarget, order.targetBytes);
         EXPECT(flight.parityShards <= std::max(flight.plan.dataShards, 2 * flight.plan.blocks));
         parityPeak = std::max(parityPeak, flight.parityShards / flight.plan.blocks);
@@ -233,7 +246,8 @@ class Simulation {
     uint64_t capturedUs_ = 0;
     uint64_t orderedUs_ = 0;
     uint32_t orderedFrame_ = 0;
-    bool fresh_ = false;
+    bool fresh_ = false;   // a picture the encoder has not had
+    bool unshown_ = false; // one it had and no frame shows yet
     uint64_t nextPongUs_ = 0;
     uint64_t packet_ = 0;
     uint64_t reportNumber_ = 0;
@@ -561,7 +575,7 @@ void testSkipAndTooLarge() {
     TEST("one frame that can be sent ends the count");
     SendController recovers(limitsAt(60, 30 * MBPS));
     for (int i = 0; i < 20; i++) {
-        for (int bad = 0; bad < 7; bad++) recovers.onFrameRefused(Refused::Empty, 1'000);
+        for (int bad = 0; bad < 7; bad++) recovers.onFrameRefused(Refused::TooLarge, 1'000);
         flight.frame = static_cast<uint32_t>(i + 1);
         recovers.onFlightStarted(flight);
         recovers.onFlightLeft();
@@ -893,6 +907,92 @@ void testKeyframeLostBeforeAStillPicture() {
     report.highestPacket = static_cast<uint32_t>(packet);
     controller.onReport(report, 2, 521'000);
     EXPECT(controller.nextFrame(1200, 521'000).kind == FrameKind::Keyframe);
+}
+
+void testFramesLeftOut() {
+    using Made = Simulation::Made;
+    const SendLimits limits = limitsAt(60, 20 * MBPS);
+    TEST("an encoder that leaves every second frame out: every other picture, and one keyframe");
+    Simulation half(limits, PathShape{});
+    half.encode = [left = false](const FrameOrder&) mutable {
+        left = !left;
+        return left ? Made::LeftOut : Made::Frame;
+    };
+    half.run(10 * SECOND_US);
+    EXPECT_TELLING(half.framesSent >= 290, half.framesSent << " frames in 10 s");
+    EXPECT_EQ(half.keyframesUs.size(), size_t{1});
+    EXPECT(!half.controller.encoderFailed());
+
+    TEST("the last change left out before the screen stands is shown, however often it was");
+    for (const int times : {1, 3, 10}) {
+        Simulation still(limits, PathShape{});
+        still.run(SECOND_US);
+        still.picturesChange = false; // the viewer has all there was
+        still.run(200'000);
+        still.picturesChange = true;
+        const uint32_t before = still.framesSent;
+        int left = times;
+        still.encode = [&left](const FrameOrder&) {
+            return left-- > 0 ? Made::LeftOut : Made::Frame;
+        };
+        still.run(17'000);
+        still.picturesChange = false;
+        still.run(SECOND_US);
+        EXPECT(left < 0);
+        EXPECT(still.newestChange > before);
+        EXPECT(still.viewer.newestDecoded() >= still.newestChange);
+        EXPECT_EQ(still.keyframesUs.size(), size_t{1});
+    }
+
+    TEST("a keyframe left out is asked for again a frame's time later, not at once");
+    FrameSchedule schedule(limits, 0, Simulation::watchFrom(0, 2'000));
+    EXPECT(schedule.due(1200, false, 1'000).order.kind == FrameKind::Keyframe);
+    schedule.onFrameLeftOut(2'000);
+    const FrameSchedule::Due wait = schedule.due(1200, false, 2'000);
+    EXPECT(wait.order.kind == FrameKind::Skip);
+    EXPECT(wait.askAgainUs == uint64_t{2'000 + 16'666});
+    EXPECT(schedule.due(1200, false, 18'666).order.kind == FrameKind::Keyframe);
+
+    TEST("one that leaves everything out has failed after 2 s, and not before");
+    Simulation none(limits, PathShape{});
+    none.run(SECOND_US);
+    none.encode = [](const FrameOrder&) { return Made::LeftOut; };
+    none.run(1'900'000);
+    EXPECT(!none.controller.encoderFailed());
+    none.run(200'000);
+    EXPECT(none.controller.encoderFailed());
+}
+
+void testEmptyOutputsBetweenFrames() {
+    using Made = Simulation::Made;
+    const SendLimits limits = limitsAt(60, 20 * MBPS);
+    TEST("an encoder that gives nothing every second time has failed within 2 s");
+    Simulation half(limits, PathShape{});
+    half.run(SECOND_US);
+    half.encode = [empty = false](const FrameOrder&) mutable {
+        empty = !empty;
+        return empty ? Made::Empty : Made::Frame;
+    };
+    half.run(2 * SECOND_US);
+    EXPECT(half.controller.encoderFailed());
+
+    TEST("one that gave nothing while it warmed up has not");
+    Simulation cold(limits, PathShape{});
+    cold.encode = [n = 0](const FrameOrder&) mutable {
+        return ++n <= 7 ? Made::Empty : Made::Frame;
+    };
+    cold.run(5 * SECOND_US);
+    EXPECT(!cold.controller.encoderFailed());
+    EXPECT(cold.framesSent > 200);
+
+    TEST("one that gives nothing now and then has not");
+    Simulation rare(limits, PathShape{});
+    rare.encode = [n = 0](const FrameOrder&) mutable {
+        return ++n % 4 == 0 ? Made::Empty : Made::Frame;
+    };
+    rare.run(20 * SECOND_US);
+    EXPECT(!rare.controller.encoderFailed());
+    EXPECT(rare.framesSent > 100);
 }
 
 void testLossAfterCongestion() {
@@ -1349,6 +1449,8 @@ int main() {
         step("testBitrateEvidence", testBitrateEvidence);
         step("testLateReportsOfAKeyframe", testLateReportsOfAKeyframe);
         step("testKeyframeLostBeforeAStillPicture", testKeyframeLostBeforeAStillPicture);
+        step("testFramesLeftOut", testFramesLeftOut);
+        step("testEmptyOutputsBetweenFrames", testEmptyOutputsBetweenFrames);
         step("testParityNumbers", testParityNumbers);
         step("testSteadyPath", testSteadyPath);
         step("testCapacityHalves", testCapacityHalves);

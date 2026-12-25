@@ -61,6 +61,7 @@ class ScreenSender {
     void answerPicture(ScreenLane& lane, LanePicture& picture) noexcept;
     void orderPicture(ScreenLane& lane, LanePicture& picture) noexcept;
     void refuse(ScreenLane& lane, LanePicture& picture, SendController::Refused why) noexcept;
+    void leaveOut(ScreenLane& lane, LanePicture& picture) noexcept;
     // The flight before is with the network, as far as the system can say.
     bool flightLeft(LaneSendState& send) noexcept;
     void sizeSendBuffer() noexcept;

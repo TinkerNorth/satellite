@@ -102,8 +102,15 @@ class IPictureSink {
     virtual std::optional<PictureOrder> takeOrder(bool fresh) noexcept = 0;
     // Answers the order that was taken.
     virtual void onPicture(const EncodedPicture& picture) noexcept = 0;
-    // The other answer: this encoder cannot predict from `refFrame`.
+    // The other answers. This encoder cannot predict from `refFrame`:
     virtual void onCannot() noexcept = 0;
+    // The encoder says that it left this one frame out, to keep to its rate. What it
+    // makes next still predicts from the frame before, so nothing is broken and the same
+    // frame is ordered again. Only for an encoder that says so itself: VideoToolbox sets
+    // kVTEncodeInfo_FrameDropped. One that returned no bytes and gave no reason answers
+    // onPicture with an empty `annexB`: nobody knows what it predicts from then, so the
+    // next order is a keyframe, and an encoder that keeps doing it has failed.
+    virtual void onLeftOut() noexcept = 0;
     // The PC shows a screen that cannot be captured, or one that can again.
     virtual void onBlocked(bool blocked) noexcept = 0;
     // The pipeline has stopped by itself. `code` is the platform's, for the log.

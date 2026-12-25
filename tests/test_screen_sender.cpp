@@ -386,7 +386,11 @@ class StubbornEncoder final : public IPicturePort {
                     out.frame = order->frame;
                     out.refFrame = order->refFrame;
                     out.capturedAt = SteadyClock::now();
-                    sink.onPicture(out);
+                    if (leavesOut && leavesOut(*order)) {
+                        sink.onLeftOut();
+                    } else {
+                        sink.onPicture(out);
+                    }
                 }
                 wake_.wait(SteadyClock::now() + 5ms);
             }
@@ -404,6 +408,7 @@ class StubbornEncoder final : public IPicturePort {
     void orderChanged() noexcept override { wake_.notify(); }
 
     std::function<size_t(const PictureOrder&)> sizeFor;
+    std::function<bool(const PictureOrder&)> leavesOut;
     std::vector<PictureOrder> orders() const {
         const std::lock_guard<std::mutex> lock(mutex_);
         return orders_;
@@ -469,6 +474,22 @@ void testUnusableEncoder() {
     encoder.stop();
 }
 
+void testEncoderThatLeavesFramesOut() {
+    TEST("an encoder that leaves every second frame out is asked again, and owes no keyframe");
+    StubbornEncoder encoder;
+    Stage s(size_t{4} * 1024 * 1024);
+    encoder.sizeFor = [](const PictureOrder&) { return size_t{3'000}; };
+    encoder.leavesOut = [last = uint32_t{0}](const PictureOrder& order) mutable {
+        return std::exchange(last, order.frame) != order.frame;
+    };
+    const PictureLink* link = s.show(encoder, limitsFor(10'000'000, 50'000));
+    if (link == nullptr) return;
+    EXPECT(waitUntil([&] { return s.viewer->frames >= 30; }));
+    EXPECT(!link->failure());
+    EXPECT_EQ(s.viewer->keyframes.load(), 1U);
+    encoder.stop();
+}
+
 } // namespace
 
 int main() {
@@ -481,5 +502,6 @@ int main() {
         testSoundInsideAFlight();
         testInboundInsideAFlight();
         testUnusableEncoder();
+        testEncoderThatLeavesFramesOut();
     });
 }

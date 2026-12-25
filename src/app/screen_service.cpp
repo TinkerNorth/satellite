@@ -905,8 +905,7 @@ void ScreenService::watchPicture() {
     if (const std::optional<PictureLink::Failure> failure = picture_.link->failure()) {
         failStream(picture_.stream, reasonFor(failure->stage),
                    failure->unusable
-                       ? std::string("the encoder gave no frame that can be sent, ") +
-                             std::to_string(SendController::REFUSED_MAX) + " times in a row"
+                       ? std::string("the encoder gave hardly a frame that can be sent")
                        : std::string("the ") + stageName(failure->stage) + " stopped by itself (" +
                              std::to_string(failure->code) + ")");
         convergePicture();

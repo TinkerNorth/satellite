@@ -2386,8 +2386,15 @@ even when no frame completes to say so.
 
 An encoder that returns nothing, or a frame too large to send, is asked for a keyframe
 again, a little later each time and, when it was too large, at half the size. After 8 in
-a row the stream ends with `encoderFailed`. What a frame may measure at most never
-moves: only the size asked for does.
+a row the stream ends with `encoderFailed`, and so it does when half of the last 12
+answers were nothing and all 12 came within 2 s: each costs a keyframe, and keyframes are
+250 ms apart, so such a picture would stand at four frames a second. What a frame may
+measure at most never moves: only the size asked for does.
+
+An encoder that says it left one frame out, to keep to its rate, breaks nothing: its next
+one predicts from the frame before. The same frame is ordered again, with the next picture
+or, when none comes within one and a half intervals, from the last one. Only an encoder
+that sends nothing for 2 s has failed.
 
 ### Bitrate
 

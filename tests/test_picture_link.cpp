@@ -118,6 +118,13 @@ void testOtherAnswers() {
     EXPECT(link.answer() == PictureLink::Answer::Empty);
     EXPECT(link.ring().next() == nullptr);
 
+    TEST("an encoder that says it left one out is told from one that gave nothing");
+    link.offer(orderFor(1, PictureOrderKind::Keyframe));
+    EXPECT(link.takeOrder(true).has_value());
+    link.onLeftOut();
+    EXPECT(link.answer() == PictureLink::Answer::LeftOut);
+    EXPECT(link.ring().next() == nullptr);
+
     TEST("a pipeline that stopped by itself says where and why");
     EXPECT(!link.failure());
     link.onFailed(PictureStage::Encode, -17);
@@ -135,6 +142,21 @@ void testChanged() {
         EXPECT(link.answer() == PictureLink::Answer::Picture);
         EXPECT_EQ(link.ring().next()->changed, fresh);
         link.ring().take();
+    }
+
+    TEST("a new picture that was left out is still new in the frame that shows it");
+    for (const bool shown : {false, true, false}) {
+        link.offer(orderFor(1, PictureOrderKind::Again));
+        const PictureOrder order = need(link.takeOrder(!shown));
+        if (shown) {
+            link.onPicture(encoded(order, Bytes(10)));
+            EXPECT(link.answer() == PictureLink::Answer::Picture);
+            EXPECT(link.ring().next()->changed);
+            link.ring().take();
+        } else {
+            link.onLeftOut();
+            EXPECT(link.answer() == PictureLink::Answer::LeftOut);
+        }
     }
 }
 
@@ -236,6 +258,10 @@ void testOwedThroughRefusals() {
         link.onPicture(encoded(need(link.takeOrder(true)), Bytes(bytes)));
         EXPECT(link.answer() != PictureLink::Answer::Picture);
     }
+    link.offer(orderFor(1, PictureOrderKind::Keyframe));
+    EXPECT(link.takeOrder(true).has_value());
+    link.onLeftOut();
+    EXPECT(link.answer() == PictureLink::Answer::LeftOut);
     const auto owed = link.owed(PictureLink::Clock::now());
     EXPECT(owed && owed->waited >= 30ms);
 

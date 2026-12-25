@@ -2,6 +2,7 @@
 #include "core/screen/send_controller.h"
 
 #include <algorithm>
+#include <bit>
 
 namespace satellite::screen {
 
@@ -107,8 +108,10 @@ void SendController::onFlightStarted(const SentFlight& flight) noexcept {
     records_[flight.frame % RECORDS] = {flight, std::nullopt};
     const bool chainStart = flight.refFrame + 1 != flight.frame || flight.refFrame == 0;
     lastFrame_ = flight.frame;
+    judgeAnswer(false, flight.firstSendUs);
     refused_ = 0;
     tooLarge_ = 0;
+    leftOut_ = 0;
     retryUs_ = 0;
     if (flight.refFrame <= ackFrame_) resuming_ = false; // a keyframe's is 0
     if (chainStart) {
@@ -131,6 +134,30 @@ void SendController::onFrameRefused(Refused why, uint64_t nowUs) noexcept {
     retryUs_ = nowUs + std::min(wait, KEYFRAME_SPACING_US);
     refused_++;
     if (why == Refused::TooLarge) tooLarge_++;
+    judgeAnswer(why == Refused::Empty, nowUs);
+}
+
+void SendController::judgeAnswer(bool empty, uint64_t nowUs) noexcept {
+    constexpr uint32_t JUDGED = (1U << ANSWERS_JUDGED) - 1;
+    uint64_t& slot = answeredUs_[answers_ % ANSWERS_JUDGED];
+    const uint64_t oldestUs = slot;
+    const bool enough = answers_ >= ANSWERS_JUDGED;
+    slot = nowUs;
+    answers_++;
+    emptyAnswers_ = ((emptyAnswers_ << 1) | (empty ? 1U : 0U)) & JUDGED;
+    // Judged as it gives nothing: one that had to warm up and gives frames now is well.
+    if (!empty || !enough || nowUs - oldestUs > ENCODER_FAILS_US) return;
+    if (2 * static_cast<uint32_t>(std::popcount(emptyAnswers_)) >= ANSWERS_JUDGED) {
+        mostlyEmpty_ = true;
+    }
+}
+
+void SendController::onFrameLeftOut(uint64_t nowUs) noexcept {
+    if (leftOut_ == 0) leftOutSinceUs_ = nowUs;
+    leftOut_++;
+    if (leftOut_ >= REFUSED_MAX && nowUs - leftOutSinceUs_ >= ENCODER_FAILS_US) {
+        leavesAllOut_ = true;
+    }
 }
 
 void SendController::readLoss(const ReportMessage& report, const std::optional<LossSample>& sample,
