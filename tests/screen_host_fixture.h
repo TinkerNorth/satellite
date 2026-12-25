@@ -17,6 +17,7 @@
 #include <sodium.h>
 
 #include <algorithm>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -109,9 +110,15 @@ struct KeptLog : ILogPort {
         const std::lock_guard<std::mutex> lock(mutex_);
         lines_ += message + '\n';
     }
-    bool has(const std::string& part) {
+    bool has(const std::string& part) { return count(part) != 0; }
+    int count(const std::string& part) {
         const std::lock_guard<std::mutex> lock(mutex_);
-        return lines_.find(part) != std::string::npos;
+        int out = 0;
+        for (size_t at = lines_.find(part); at != std::string::npos;
+             at = lines_.find(part, at + 1)) {
+            out++;
+        }
+        return out;
     }
 
   private:
@@ -304,36 +311,86 @@ class ListedApps final : public IAppsPort {
 // Cast devices that are found as soon as someone looks, and what one can answer.
 class ListedCast final : public ICastPort {
   public:
+    std::atomic<bool> blocked{false};
+    std::atomic<int> searches{0};
+
     void set(std::vector<CastDevice> devices) {
-        const std::lock_guard<std::mutex> lock(mutex_);
-        devices_ = std::move(devices);
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            supported_ = true;
+            devices_ = std::move(devices);
+        }
+        if (changed_) changed_();
     }
     std::string calls() {
         const std::lock_guard<std::mutex> lock(mutex_);
         return calls_;
     }
-    // On the caller's thread, as a port's own thread would.
-    void fail(CastRef device, EndReason reason) { failed_(device, reason); }
+    // The picture there ends by itself, on the caller's thread, as a port's own would say.
+    void fail(CastRef device, EndReason reason,
+              cast::CastTrouble trouble = cast::CastTrouble::LinkLost) {
+        EXPECT(waitUntil([&] { return playOn(device) != 0; }));
+        failPlay(device, playOn(device), reason, trouble);
+    }
+    void failPlay(CastRef device, uint32_t play, EndReason reason,
+                  cast::CastTrouble trouble = cast::CastTrouble::LinkLost) {
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            if (plays_[device] == play) plays_[device] = 0;
+        }
+        failed_({device, play, reason, trouble, "it is a test"});
+    }
+    uint32_t playOn(CastRef device) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return plays_[device];
+    }
+    void show(const std::optional<CastPicture>& picture) {
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            picture_ = picture;
+        }
+        changed_();
+    }
 
     bool supported() const override {
         const std::lock_guard<std::mutex> lock(mutex_);
-        return !devices_.empty();
+        return supported_;
     }
-    CastSearch search() override { return found(); }
+    CastSearch search() override {
+        searches++;
+        return found();
+    }
     CastSearch found() const override {
         const std::lock_guard<std::mutex> lock(mutex_);
-        return {false, devices_};
+        return {!blocked, devices_, blocked};
     }
-    void start(CastRef device, bool sound) override {
+    void start(CastRef device, uint32_t play, bool sound) override {
         note("start " + std::to_string(device) + (sound ? " with sound" : ""));
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            plays_[device] = play;
+        }
+        changed_(); // how it goes there can be read from now on
     }
     void setSound(CastRef device, bool sound) override {
         note("sound " + std::to_string(device) + (sound ? " on" : " off"));
     }
     void stop(CastRef device, EndReason reason) override {
         note("stop " + std::to_string(device) + " " + endReasonName(reason));
+        const std::lock_guard<std::mutex> lock(mutex_);
+        plays_[device] = 0;
     }
+    std::optional<CastPicture> picture(CastRef device) const override {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        const auto play = plays_.find(device);
+        if (play == plays_.end() || play->second == 0) return std::nullopt;
+        return picture_;
+    }
+    void close() override { note("close"); }
     void setFailedCallback(FailedCallback failed) override { failed_ = std::move(failed); }
+    void setChangeCallback(std::function<void()> changed) override {
+        changed_ = std::move(changed);
+    }
 
   private:
     void note(const std::string& call) {
@@ -341,9 +398,13 @@ class ListedCast final : public ICastPort {
         calls_ += call + ";";
     }
     mutable std::mutex mutex_;
+    bool supported_ = false;
     std::vector<CastDevice> devices_;
+    std::map<CastRef, uint32_t> plays_;
+    std::optional<CastPicture> picture_;
     std::string calls_;
     FailedCallback failed_;
+    std::function<void()> changed_;
 };
 
 class HeldAwake final : public IKeepAwakePort {
@@ -369,10 +430,11 @@ struct ScreenHostFixture {
     std::atomic<uint16_t> port{0};
     ScreenService screen;
 
-    explicit ScreenHostFixture(const ScreenSettings& settings = {}, const ScreenWaits& waits = {})
+    explicit ScreenHostFixture(const ScreenSettings& settings = {}, const ScreenWaits& waits = {},
+                               ICastPort* realCast = nullptr)
         : sessions(gamepad, client, log),
-          screen({picture, sound, apps, cast, keepAwake, socket}, orOwn(settings), sessions, epoch,
-                 log, fastestGfKernel().multiplyAdd, waits) {
+          screen({picture, sound, apps, realCast != nullptr ? *realCast : cast, keepAwake, socket},
+                 orOwn(settings), sessions, epoch, log, fastestGfKernel().multiplyAdd, waits) {
         SessionService::ScreenHost host;
         host.support = [this] { return screen.mediaSupport(); };
         host.allowed = orOwn(settings).allowed;

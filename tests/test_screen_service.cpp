@@ -448,7 +448,7 @@ constexpr CastRef LIVING_ROOM = 4;
 void addTv(ScreenHostFixture& host) {
     host.cast.set({{LIVING_ROOM, "cast:4", "Living room TV", "Chromecast"}});
     host.screen.start();
-    EXPECT(waitUntil([&] { return !host.screen.castTargets().found.empty(); }));
+    EXPECT(waitUntil([&] { return !host.screen.castTargets(0).found.empty(); }));
 }
 
 void testCastOwner() {

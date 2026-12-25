@@ -9,7 +9,9 @@
 #include "core/screen/picture_port.h"
 #include "core/screen/sound_port.h"
 
+#include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -49,10 +51,13 @@ class NoCast final : public ICastPort {
     bool supported() const override { return false; }
     CastSearch search() override { return {}; }
     CastSearch found() const override { return {}; }
-    void start(CastRef /*device*/, bool /*sound*/) override {}
+    void start(CastRef /*device*/, uint32_t /*play*/, bool /*sound*/) override {}
     void setSound(CastRef /*device*/, bool /*sound*/) override {}
     void stop(CastRef /*device*/, EndReason /*reason*/) override {}
+    std::optional<CastPicture> picture(CastRef /*device*/) const override { return {}; }
+    void close() override {}
     void setFailedCallback(FailedCallback /*failed*/) override {}
+    void setChangeCallback(std::function<void()> /*changed*/) override {}
 };
 
 class NoKeepAwake final : public IKeepAwakePort {

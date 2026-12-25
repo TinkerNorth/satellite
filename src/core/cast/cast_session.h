@@ -95,11 +95,14 @@ enum class CastTrouble : uint8_t {
     LeftAtTv,
     StreamFailed,
 };
+// In words for the log, where nothing more is known: "The Cast device ...: <this>".
+const char* troubleText(CastTrouble trouble) noexcept;
+
 // The picture asked for is over, and nobody here asked for that.
 struct ReportEnd {
     screen::EndReason reason = screen::EndReason::None;
     CastTrouble trouble = CastTrouble::LinkLost;
-    const char* why = ""; // for the log: "The Cast device ...: <this>"
+    const char* why = ""; // in words, as above
 };
 
 using CastEffect = std::variant<OpenLink, ChallengeDevice, JudgeProof, Say, CloseLink, TakeOffer,

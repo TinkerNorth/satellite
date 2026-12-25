@@ -1682,7 +1682,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
 
     # The screen's owner over the same lane, with the real session service; and the lane's
     # two threads under it, counted.
-    foreach(service_test IN ITEMS test_screen_service test_screen_hot_threads)
+    foreach(service_test IN ITEMS test_screen_service test_screen_hot_threads test_screen_cast)
         satellite_add_pure_test(${service_test}
             tests/${service_test}.cpp
             src/app/screen_host.cpp
@@ -2762,6 +2762,7 @@ endif()
 # link the library. Gated like OpenSSL, which nothing else in the tests needs.
 if(TARGET satellite)
     add_library(satellite_cast STATIC
+        src/adapters/cast/cast_control.cpp
         src/core/cast/proto_wire.cpp
         src/core/cast/cast_message.cpp
         src/core/cast/cast_session.cpp
@@ -2793,13 +2794,16 @@ if(TARGET satellite)
             test_cast_certificates test_cast_device_auth test_cast_development
             test_mdns_records test_cast_directory test_cast_roster test_cast_platform_messages
             test_cast_receiver_messages test_cast_session test_socket_wait test_cast_querier
-            test_cast_search test_cast_link test_cast_visit)
+            test_cast_search test_cast_link test_cast_visit test_cast_control)
         satellite_add_pure_test(${cast_test} tests/${cast_test}.cpp)
         satellite_use_platform_headers(${cast_test})
         target_link_libraries(${cast_test} PRIVATE satellite_cast)
     endforeach()
     target_sources(test_cast_session PRIVATE src/core/screen/media_wire.cpp)
-    foreach(cast_test IN ITEMS test_cast_search test_cast_link test_cast_visit)
+    # The screen's owner with this port, beside the other tests of it.
+    target_link_libraries(test_screen_cast PRIVATE satellite_cast)
+    foreach(cast_test IN ITEMS test_cast_search test_cast_link test_cast_visit test_cast_control
+            test_screen_cast)
         target_sources(${cast_test} PRIVATE tests/fake_cast_device.cpp)
     endforeach()
     foreach(cast_test IN ITEMS test_cast_certificates test_mdns_records test_cast_directory)

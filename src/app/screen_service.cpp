@@ -23,7 +23,6 @@ constexpr auto LOOK_EVERY = 250ms;
 constexpr auto SENDER_STUCK_AFTER = 2s;
 constexpr auto PICTURE_OWED_FOR = 1s;
 constexpr auto RECLAIM_AGAIN_AFTER = 20ms;
-constexpr auto CAST_LOOK_EVERY = 500ms;
 // Three ENDs 20 ms apart, and time to spare.
 constexpr auto LAST_WORDS = 300ms;
 constexpr auto ROOM_WAIT = 1s;
@@ -123,9 +122,8 @@ void ScreenService::start() {
     ports_.picture.setChangeCallback(wakeFor(supportChanged_));
     ports_.sound.setChangeCallback(wakeFor(supportChanged_));
     ports_.apps.setChangeCallback(wakeFor(appsChanged_));
-    ports_.cast.setFailedCallback([this](CastRef device, EndReason reason) {
-        change([&] { return director_.castFailed(device, reason); });
-    });
+    ports_.cast.setChangeCallback(wakeFor(castChanged_));
+    ports_.cast.setFailedCallback([this](const CastEnding& ending) { endCast(ending); });
     refreshSupport();
     refreshApps();
     const HostMediaSupport support = mediaSupport();
@@ -149,6 +147,7 @@ void ScreenService::joinWorker() noexcept {
     stopping_.store(true, std::memory_order_seq_cst);
     wake_.notify();
     worker_.join();
+    ports_.cast.close(); // a TV is told that it is over, and nobody calls this any more
 }
 
 bool ScreenService::aCallHangs() const noexcept {
@@ -265,11 +264,20 @@ void ScreenService::applyLocked(const ScreenEffects& effects) {
         case ScreenEffectKind::StartCast:
         case ScreenEffectKind::SetCastSound:
         case ScreenEffectKind::StopCast:
+            countCastLocked(effect.kind);
             jobs_.push_back({effect.kind, effect.app, apps_.entry(effect.app).id, effect.cast,
-                             effect.sound, effect.reason});
+                             effect.sound, effect.reason, castPlay_});
             break;
         }
     }
+}
+
+void ScreenService::countCastLocked(ScreenEffectKind effect) {
+    if (effect == ScreenEffectKind::StopCast) castPlay_ = 0;
+    if (effect != ScreenEffectKind::StartCast) return;
+    castPlay_ = ++castPlays_;
+    castPicture_.reset();
+    castFailure_.reset();
 }
 
 void ScreenService::makeStreamLocked(const ScreenEffect& effect) {
@@ -429,16 +437,17 @@ void ScreenService::stopShowing() {
     change([this] { return director_.stopEverywhere(EndReason::Stopped); });
 }
 
-CastSearch ScreenService::castTargets() {
-    if (!ports_.cast.supported()) return {};
+CastSearch ScreenService::castTargets(uint32_t askerIpv4) {
+    if (!ports_.cast.supported() || !mediaSupport().screenSupported) return {};
     CastSearch out;
     {
         const std::lock_guard<TrackedMutex> lock(mutex_);
         castAsked_ = true;
         out = castSearch_;
-        out.searching = true;
     }
     wake_.notify();
+    out.searching = !out.blocked;
+    out.found = withoutAsker(std::move(out.found), askerIpv4);
     return out;
 }
 
@@ -519,8 +528,12 @@ ScreenOverview ScreenService::overview() {
         out.viewers.push_back(std::move(viewer));
     }
     const auto cast = castKnown_.find(state.cast);
-    if (cast != castKnown_.end()) out.cast = cast->second;
+    if (cast != castKnown_.end()) {
+        out.cast = cast->second;
+        out.castPicture = castPicture_.value_or(CastPicture{});
+    }
     out.castDevices = castSearch_;
+    if (Clock::now() - castFailedAt_ < waits_.castFailureStays) out.castFailure = castFailure_;
     return out;
 }
 
@@ -617,6 +630,26 @@ void ScreenService::onScreenPolicyChanged() {
 
 void ScreenService::settingsChanged() { wake_.notify(); }
 
+// ---- what the Cast port tells --------------------------------------------------------
+
+void ScreenService::endCast(const CastEnding& ending) {
+    bool isThere = false; // the word about an earlier picture can come late
+    change([&]() -> ScreenEffects {
+        isThere = ending.play == castPlay_;
+        if (!isThere) return {};
+        castFailure_ = {castKnown_[ending.device].name, ending.reason, ending.trouble, ending.why};
+        castFailedAt_ = Clock::now();
+        return director_.castFailed(ending.device, ending.reason);
+    });
+    if (!isThere) return;
+    // The operator's page names the TV; a log that is sent to somebody does not.
+    const bool isProof = ending.trouble == cast::CastTrouble::NotProven;
+    note(ending.reason == EndReason::Stopped ? LogLevel::INFO : LogLevel::WARN,
+         (isProof ? "The Cast device did not prove that it is one: "
+                  : "The picture on the Cast device ended: ") +
+             ending.why);
+}
+
 // ---- the worker ------------------------------------------------------------------------
 
 void ScreenService::run() {
@@ -629,7 +662,7 @@ void ScreenService::run() {
         convergePicture();
         convergeSound();
         convergeKeepAwake();
-        convergeCastSearch();
+        convergeCast();
         watch();
         collectClosed();
         tellDestinations();
@@ -650,7 +683,6 @@ std::optional<ScreenService::Clock::time_point> ScreenService::nextLook() {
     if (stopBy_) by(*stopBy_);
     const std::lock_guard<TrackedMutex> lock(mutex_);
     if (lanes_.liveCount() != 0 || !streams_.empty()) by(now + LOOK_EVERY);
-    if (castSearch_.searching) by(now + CAST_LOOK_EVERY);
     if (const std::optional<uint64_t> due = director_.nextDueUs()) {
         by(startedAt_ + std::chrono::microseconds(*due));
     }
@@ -740,7 +772,7 @@ void ScreenService::runJobs() {
             onPort([&] { ports_.apps.askToClose(job.appId); });
             break;
         case ScreenEffectKind::StartCast:
-            onPort([&] { ports_.cast.start(job.cast, job.sound); });
+            onPort([&] { ports_.cast.start(job.cast, job.castPlay, job.sound); });
             break;
         case ScreenEffectKind::SetCastSound:
             onPort([&] { ports_.cast.setSound(job.cast, job.sound); });
@@ -939,17 +971,32 @@ void ScreenService::convergeKeepAwake() {
     onPort([&] { ports_.keepAwake.hold(shown); });
 }
 
-void ScreenService::convergeCastSearch() {
+void ScreenService::convergeCast() {
     bool asked = false;
+    CastRef shows = 0;
+    uint32_t play = 0;
     {
         const std::lock_guard<TrackedMutex> lock(mutex_);
         asked = std::exchange(castAsked_, false);
-        if (!asked && !castSearch_.searching) return;
+        shows = director_.view(0).cast;
+        play = castPlay_;
     }
+    if (!castChanged_.exchange(false, std::memory_order_seq_cst) && !asked) return;
     CastSearch found = onPort([&] { return asked ? ports_.cast.search() : ports_.cast.found(); });
-    const std::lock_guard<TrackedMutex> lock(mutex_);
-    for (const CastDevice& device : found.found) castKnown_[device.ref] = device;
-    castSearch_ = std::move(found);
+    const std::optional<CastPicture> picture = onPort([&] { return ports_.cast.picture(shows); });
+    bool newlyBlocked = false;
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        if (play == castPlay_) castPicture_ = picture;
+        const CastRef inUse = director_.view(0).cast;
+        std::erase_if(castKnown_, [inUse](const auto& known) { return known.first != inUse; });
+        for (const CastDevice& device : found.found) castKnown_[device.ref] = device;
+        newlyBlocked = found.blocked && !castSearch_.blocked;
+        castSearch_ = std::move(found);
+    }
+    if (newlyBlocked) {
+        note(LogLevel::WARN, "The system does not let Satellite look for Cast devices");
+    }
 }
 
 void ScreenService::collectClosed() {

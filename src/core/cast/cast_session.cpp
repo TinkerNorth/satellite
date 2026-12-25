@@ -43,12 +43,6 @@ constexpr TroubleText TROUBLES[] = {
     {CastTrouble::LeftAtTv, "somebody left the receiver at the TV"},
     {CastTrouble::StreamFailed, "the receiver lost the stream"},
 };
-const char* textOf(CastTrouble trouble) {
-    const auto* const found =
-        std::find_if(std::begin(TROUBLES), std::end(TROUBLES),
-                     [&](const TroubleText& one) { return one.trouble == trouble; });
-    return found != std::end(TROUBLES) ? found->text : "";
-}
 
 // What a failure on the receiver ends the picture with, and whether this PC may start once
 // more by itself: only where the way to the device failed, which may be better next time.
@@ -74,6 +68,13 @@ Verdict verdictOn(StreamFault fault) {
 }
 
 } // namespace
+
+const char* troubleText(CastTrouble trouble) noexcept {
+    const auto* const found =
+        std::find_if(std::begin(TROUBLES), std::end(TROUBLES),
+                     [&](const TroubleText& one) { return one.trouble == trouble; });
+    return found != std::end(TROUBLES) ? found->text : "";
+}
 
 std::vector<CastEffect> CastSession::on(const CastEvent& event, TimeMs now) {
     now_ = now;
@@ -623,7 +624,7 @@ void CastSession::enter(Phase phase, TimeMs forMs) {
 }
 
 void CastSession::end(EndReason reason, CastTrouble trouble, const char* why) {
-    out_.emplace_back(ReportEnd{reason, trouble, why != nullptr ? why : textOf(trouble)});
+    out_.emplace_back(ReportEnd{reason, trouble, why != nullptr ? why : troubleText(trouble)});
 }
 
 void CastSession::sayToTv(std::string_view nameSpace, std::string text) {

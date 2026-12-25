@@ -859,7 +859,9 @@ static void closeAppRoute(const RouteServices& services, const Request& req, Res
 static void castTargetsRoute(const RouteServices& services, const Request& req, Response& res) {
     ClientAuth auth;
     if (!screenAuthed(services, req, res, auth)) return;
-    replyJson(res, jsonDump(satellite::screen::castTargetsJson(services.screen->castTargets())));
+    const uint32_t asker = satellite::parseIPv4Nbo(req.remote_addr);
+    replyJson(res,
+              jsonDump(satellite::screen::castTargetsJson(services.screen->castTargets(asker))));
 }
 
 static void registerScreenRoutes(httplib::Server& server, const RouteServices& services) {

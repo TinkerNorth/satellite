@@ -32,6 +32,7 @@ enum class ThreadRole : uint8_t {
     ScreenReceive,
     ScreenWorker,
     ScreenPicture,
+    CastControl,
     Other,
 };
 
@@ -75,6 +76,8 @@ constexpr const char* threadRoleName(ThreadRole role) {
         return "ScreenWorker";
     case ThreadRole::ScreenPicture:
         return "ScreenPicture";
+    case ThreadRole::CastControl:
+        return "CastControl";
     case ThreadRole::Other:
         return "Other";
     }

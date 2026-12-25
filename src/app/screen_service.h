@@ -149,7 +149,16 @@ struct ScreenOverview {
     SoundRouteKind soundRoute = SoundRouteKind::Picture;
     std::vector<Viewer> viewers;
     std::optional<CastDevice> cast;
+    std::optional<CastPicture> castPicture; // how it goes there
     CastSearch castDevices;
+    // How the last picture on a Cast device ended by itself, until there is another.
+    struct CastFailure {
+        std::string name;
+        EndReason reason = EndReason::None;
+        cast::CastTrouble trouble = cast::CastTrouble::LinkLost;
+        std::string why;
+    };
+    std::optional<CastFailure> castFailure;
 };
 
 // How long the service gives the others. The contract's numbers and its own; only a
@@ -160,7 +169,8 @@ struct ScreenWaits {
     // Longer than any start of a capture or an encoder; after it the call is taken
     // for one that will not return.
     std::chrono::milliseconds portReturns{8000};
-    std::chrono::milliseconds udpPortFrees{5000}; // between two tries of a taken one
+    std::chrono::milliseconds udpPortFrees{5000};        // between two tries of a taken one
+    std::chrono::milliseconds castFailureStays{600'000}; // for the operator, as an `ended` does
 };
 
 class ScreenService final : public IScreenSessionsPort {
@@ -184,7 +194,8 @@ class ScreenService final : public IScreenSessionsPort {
     ScreenDocument view(const std::string& deviceId);
     ScreenAnswer put(const ScreenCaller& caller, const ScreenRequest& request);
     CloseResult closeApp(const std::string& deviceId, const std::string& appId);
-    CastSearch castTargets();
+    // What the asking device can send the picture to; the search goes on for it.
+    CastSearch castTargets(uint32_t askerIpv4);
 
     ScreenOverview overview();
     void stopShowing();
@@ -232,6 +243,7 @@ class ScreenService final : public IScreenSessionsPort {
         CastRef cast = 0;
         bool sound = false;
         EndReason reason = EndReason::None;
+        uint32_t castPlay = 0;
     };
 
     // Under the lock.
@@ -241,6 +253,7 @@ class ScreenService final : public IScreenSessionsPort {
     ScreenOverview::Spot spotLocked(const Place& place, DeviceRef castSender) const;
     uint32_t freshStreamIdLocked() const;
     void applyLocked(const ScreenEffects& effects);
+    void countCastLocked(ScreenEffectKind effect);
     void makeStreamLocked(const ScreenEffect& effect);
     ScreenPut resolveLocked(const ScreenRequest& request) const;
     ScreenEffects endSessionLocked(const EndedSession& session, SessionEnding how);
@@ -271,7 +284,7 @@ class ScreenService final : public IScreenSessionsPort {
     void convergeSound();
     void detachSound();
     void convergeKeepAwake();
-    void convergeCastSearch();
+    void convergeCast();
     void collectClosed();
     void tellDestinations();
     void watch();
@@ -298,6 +311,8 @@ class ScreenService final : public IScreenSessionsPort {
     void giveSoundBack();
     void failStream(uint32_t stream, EndReason reason, const std::string& why);
     std::optional<Clock::time_point> nextLook();
+    // The Cast port's thread: a picture there ended by itself.
+    void endCast(const CastEnding& ending);
     // Every call on a port goes through here, so one that never returns shows.
     template <typename Call> auto onPort(Call&& call);
     bool aCallHangs() const noexcept;
@@ -320,9 +335,14 @@ class ScreenService final : public IScreenSessionsPort {
     std::map<std::string, Device> devices_;
     std::map<uint32_t, Stream> streams_;
     std::vector<Job> jobs_;
-    std::map<CastRef, CastDevice> castKnown_;
+    std::map<CastRef, CastDevice> castKnown_; // those found now, and the one in use
     CastSearch castSearch_;
     bool castAsked_ = false;
+    uint32_t castPlays_ = 0; // counts the pictures sent to Cast devices
+    uint32_t castPlay_ = 0;  // the one that is there; 0: none
+    std::optional<CastPicture> castPicture_;
+    std::optional<ScreenOverview::CastFailure> castFailure_;
+    Clock::time_point castFailedAt_;
     HostScreen hostScreen_;
     std::string encoderName_;
     std::string unavailable_;
@@ -349,6 +369,7 @@ class ScreenService final : public IScreenSessionsPort {
     std::atomic<CheckStep> checkStep_{CheckStep::None};
     std::atomic<bool> supportChanged_{false};
     std::atomic<bool> appsChanged_{false};
+    std::atomic<bool> castChanged_{false};
     std::atomic<bool> stopping_{false};
 
     // The worker's own.

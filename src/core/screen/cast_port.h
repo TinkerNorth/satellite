@@ -3,11 +3,14 @@
 // The Cast devices on the PC's network, and the PC as their sender.
 #pragma once
 
+#include "core/cast/cast_session.h"
 #include "core/screen/media_wire.h"
 #include "core/screen/screen_director.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -19,14 +22,48 @@ struct CastDevice {
     std::string name;
     std::string model;
     std::vector<uint32_t> addresses{}; // network order; for this program only
+    bool operator==(const CastDevice&) const = default;
 };
 
 struct CastSearch {
     bool searching = false;
     std::vector<CastDevice> found;
+    bool blocked = false; // the system did not let this PC ask the network
+    bool operator==(const CastSearch&) const = default;
 };
 
-// Control calls only, one thread at a time.
+// Without those at the asking device's own address: a TV that is a Cast device as well would
+// otherwise be offered itself. A courtesy, not a check: a write that names one is served.
+inline std::vector<CastDevice> withoutAsker(std::vector<CastDevice> devices, uint32_t askerIpv4) {
+    std::erase_if(devices, [askerIpv4](const CastDevice& device) {
+        return std::find(device.addresses.begin(), device.addresses.end(), askerIpv4) !=
+               device.addresses.end();
+    });
+    return devices;
+}
+
+// How a picture on a Cast device goes, for the operator.
+struct CastPicture {
+    cast::CastStanding standing = cast::CastStanding::Starting;
+    std::optional<cast::ReceiverStatus::Size> display; // of the device, where it can say
+    cast::StreamFigures figures;
+    bool operator==(const CastPicture&) const = default;
+};
+
+// One that ended by itself.
+struct CastEnding {
+    CastRef device = 0;
+    uint32_t play = 0; // as start() was given it
+    // What its sender reads: `ViewerFailed` when the device said it cannot play the picture
+    // or did not prove that it is a Cast device (one that did not is sent nothing),
+    // `ViewerLost` when the link or the stream to it dropped, `Stopped` when a person at
+    // the TV left the receiver.
+    EndReason reason = EndReason::None;
+    cast::CastTrouble trouble = cast::CastTrouble::LinkLost;
+    std::string why; // for the log: it names no device
+};
+
+// Control calls only, one thread at a time. None of them waits, but for close().
 class ICastPort {
   public:
     virtual ~ICastPort() = default;
@@ -36,16 +73,20 @@ class ICastPort {
     virtual CastSearch search() = 0;
     // What was found, with no new search.
     virtual CastSearch found() const = 0;
-    virtual void start(CastRef device, bool sound) = 0;
+    // `play` is another number for each picture.
+    virtual void start(CastRef device, uint32_t play, bool sound) = 0;
     virtual void setSound(CastRef device, bool sound) = 0;
     virtual void stop(CastRef device, EndReason reason) = 0;
-    // Runs on any thread when a device stopped showing the picture by itself, with
-    // what its sender reads: `ViewerFailed` when it said it cannot play the picture or
-    // did not prove that it is a Cast device (one that did not is sent nothing),
-    // `ViewerLost` when the link or the stream to it dropped, `Stopped` when a person
-    // at the TV left the receiver.
-    using FailedCallback = std::function<void(CastRef device, EndReason reason)>;
+    // Nothing while there is no picture on it.
+    virtual std::optional<CastPicture> picture(CastRef device) const = 0;
+    // Ends what is up, which takes a few seconds at most, and calls nobody after that.
+    virtual void close() = 0;
+
+    // Both are set before the first call, and run on any thread.
+    using FailedCallback = std::function<void(const CastEnding& ending)>;
     virtual void setFailedCallback(FailedCallback failed) = 0;
+    // What found() or picture() says is different now.
+    virtual void setChangeCallback(std::function<void()> changed) = 0;
 };
 
 } // namespace satellite::screen
