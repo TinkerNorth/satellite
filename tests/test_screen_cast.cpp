@@ -106,12 +106,13 @@ void testTheSearch() {
     EXPECT(waitUntil([&] { return host.cast.searches > searches; }));
 
     TEST("a PC that cannot ask the network: no search runs, and the log says so once");
+    const std::string said = "Satellite cannot ask the network for Cast devices";
     host.cast.blocked = true;
     host.cast.set({});
     EXPECT(waitUntil([&] { return !host.screen.castTargets(0).searching; }));
+    EXPECT(waitUntil([&] { return host.log.count(said) == 1; }));
     host.cast.set({});
     untilTargets(host, "");
-    const std::string said = "Satellite cannot ask the network for Cast devices";
     EXPECT_EQ(host.log.count(said), 1);
     host.cast.blocked = false;
     host.cast.set({livingRoom()});
