@@ -145,6 +145,9 @@ set(SATELLITE_SCREEN_CORE_SOURCES
     src/core/screen/stream_headers.cpp
     src/core/screen/bitstream_vui.cpp
     src/core/screen/win_apps_decision.cpp
+    src/core/screen/win_picture_policy.cpp
+    src/core/screen/win_vpl_lookup.cpp
+    src/core/screen/win_color_math.cpp
 )
 
 # Core domain (portable, no OS deps). The session's three have members of their own for
@@ -1380,6 +1383,11 @@ satellite_add_pure_test(test_bitstream_vui tests/test_bitstream_vui.cpp)
 satellite_add_pure_test(test_mac_bitstream tests/test_mac_bitstream.cpp)
 satellite_add_pure_test(test_mac_pattern tests/test_mac_pattern.cpp)
 satellite_add_pure_test(test_mac_sound_resampler tests/test_mac_sound_resampler.cpp)
+satellite_add_pure_test(test_win_picture_policy tests/test_win_picture_policy.cpp)
+satellite_add_pure_test(test_win_vpl_lookup tests/test_win_vpl_lookup.cpp)
+satellite_add_pure_test(test_win_color_math tests/test_win_color_math.cpp)
+satellite_add_pure_test(test_win_bitstream tests/test_win_bitstream.cpp
+    src/platform/windows/screen/win_bitstream.cpp)
 satellite_add_pure_test(test_screen_director tests/test_screen_director.cpp)
 satellite_add_pure_test(test_ipv4_util tests/test_ipv4_util.cpp)
 satellite_add_pure_test(test_semver tests/test_semver.cpp)
