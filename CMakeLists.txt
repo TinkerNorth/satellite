@@ -144,6 +144,7 @@ set(SATELLITE_SCREEN_CORE_SOURCES
     src/core/screen/picture_link.cpp
     src/core/screen/stream_headers.cpp
     src/core/screen/bitstream_vui.cpp
+    src/core/screen/win_apps_decision.cpp
 )
 
 # Core domain (portable, no OS deps). The session's three have members of their own for
@@ -1504,6 +1505,10 @@ satellite_add_pure_test(test_audio_default_guard tests/test_audio_default_guard.
 satellite_add_pure_test(test_audio_guard_worker tests/test_audio_guard_worker.cpp
     src/platform/windows/audio_guard_worker.cpp)
 target_link_libraries(test_audio_guard_worker PRIVATE Threads::Threads)
+satellite_add_pure_test(test_win_pcm_convert tests/test_win_pcm_convert.cpp
+    src/platform/windows/screen/win_pcm_convert.cpp)
+satellite_add_pure_test(test_win_apps_decision tests/test_win_apps_decision.cpp)
+satellite_add_pure_test(test_udp_send_batch tests/test_udp_send_batch.cpp)
 
 # Portable session-crypto interop suite (net/session_crypto.cpp): the pinned
 # RFC 5869 HKDF vector, the HMAC-proof vector, and the AEAD direction/counter/
