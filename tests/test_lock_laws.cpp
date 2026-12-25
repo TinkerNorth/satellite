@@ -1790,6 +1790,8 @@ void checkTheScreenLaw(const lockstats::Snapshot& snap) {
                              "screen law: the thread that sends the picture takes no lock");
     expectTheRoleTakesNoLock(snap, ThreadRole::ScreenReceive, "screen law",
                              "screen law: the thread that hears the viewers takes no lock");
+    expectTheRoleTakesNoLock(snap, ThreadRole::ScreenPicture, "screen law",
+                             "screen law: the Windows picture pipeline thread takes no lock");
     TEST("screen law: the state is changed by routes and by the worker, under one lock");
     const lockstats::LockStats* state = snap.find("screen.state");
     EXPECT(state != nullptr && state->role(ThreadRole::HttpClient).acquisitions > 0);

@@ -2210,7 +2210,7 @@ Only a build whose version ends in `-dev` reads those environment variables
 | What the three trays show of it: which device has the screen or the sound, the item that stops both, the switch | `app/tray_screen`, `core/screen_sign` |
 | What a platform without the feature answers, and the synthetic picture and sound | `adapters/screen` |
 | macOS picture, sound, apps and keep-awake ports | `platform/macos/screen` |
-| Windows sound, apps and keep-awake ports | `platform/windows/screen` |
+| Windows screen capture (DXGI DD / WGC), GPU HLSL colour/HDR→SDR/cursor converter, all-GPU encoders (NVENC, AMF, oneVPL, Media Foundation HW & SW), WASAPI loopback sound, apps and keep-awake ports | `platform/windows/screen`, `core/screen/win_*` |
 
 ### Who owns what
 
@@ -2219,7 +2219,7 @@ Only a build whose version ends in `-dev` reads those environment variables
 | Screen send (`ScreenSend`) | Every stream's sending half (`LaneSendState`): the `MediaSealer`, the `StreamLife`, the `SendController`, the address the stream goes to, the frame and sound numbers. It is the only thread that seals, PONG and PROBE included, so a packet number is never used twice under a key. It empties the frame rings and the sound ring | No lock |
 | Screen receive (`ScreenReceive`) | Every stream's `MediaOpener` with its replay window. It hands what it opened to the send thread through one ring of 256 | No lock |
 | Screen worker (`ScreenWorker`) | Every call on a port, what is attached to which stream, and the watch over progress | `screen.state`, never across a port's call |
-| The pipeline's and the sound port's own threads | The producer ends of the frame ring and the sound ring; the Opus encoder | No lock of Satellite's |
+| The pipeline's and the sound port's own threads (`ScreenPicture` on Windows) | The producer ends of the frame ring and the sound ring; on Windows, the active DXGI/WGC capture, D3D11 converter, and encoder (with OS-level `ID3D10Multithread` inside D3D11 only) | No lock of Satellite's |
 | Routes, session events, settings | Nothing. They change the state and the table under `screen.state` and return | `screen.state` |
 
 The two halves of a stream are `RoleOwned<T, ThreadRole>` (`core/role_owned.h`): in a

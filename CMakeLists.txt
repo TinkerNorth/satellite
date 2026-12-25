@@ -242,6 +242,41 @@ set(SATELLITE_ADAPTER_SOURCES
     ${SATELLITE_SCREEN_ADAPTER_SOURCES}
 )
 
+# Windows screen capture, GPU conversion, and vendor-direct / MFT video encoders.
+set(SATELLITE_WIN_PICTURE_SOURCES
+    src/platform/windows/screen/win_bitstream.cpp
+    src/platform/windows/screen/win_dll_loader.cpp
+    src/platform/windows/screen/d3d11_convert.cpp
+    src/platform/windows/screen/dxgi_capture.cpp
+    src/platform/windows/screen/wgc_capture.cpp
+    src/platform/windows/screen/nvenc_encoder.cpp
+    src/platform/windows/screen/amf_encoder.cpp
+    src/platform/windows/screen/vpl_encoder.cpp
+    src/platform/windows/screen/mft_encoder.cpp
+    src/platform/windows/screen/windows_picture_port.cpp
+)
+
+function(satellite_link_win_picture name)
+    if(WIN32)
+        target_include_directories(${name} SYSTEM PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/lib
+            ${CMAKE_CURRENT_SOURCE_DIR}/lib/vpl
+        )
+        # mfuuid is a pure GUID-only static archive (adds zero DLL imports;
+        # mfplat.dll, d3d11.dll, dxgi.dll, d3dcompiler_47.dll, nvEncodeAPI64.dll,
+        # amfrt64.dll, and Intel oneVPL are all loaded dynamically by full path).
+        target_link_libraries(${name} PRIVATE
+            mfuuid
+            runtimeobject
+            ole32
+            oleaut32
+            advapi32
+            user32
+            avrt
+        )
+    endif()
+endfunction()
+
 # Windows-only infrastructure.
 set(SATELLITE_WIN_SOURCES
     src/platform/windows/audio_default_guard.cpp
@@ -271,6 +306,7 @@ set(SATELLITE_WIN_SOURCES
     src/platform/windows/screen/wasapi_sound.cpp
     src/platform/windows/screen/win_apps_port.cpp
     src/platform/windows/screen/win_keep_awake.cpp
+    ${SATELLITE_WIN_PICTURE_SOURCES}
 )
 
 # macOS-only infrastructure.
@@ -485,6 +521,7 @@ if(WIN32)
         # (shlwapi). Missing this lib causes ld to fail silently.
         shlwapi
     )
+    satellite_link_win_picture(satellite)
 
     # OpenSSL: the client API server speaks HTTPS (cpp-httplib SSLServer).
     # Provide via vcpkg, or set -DOPENSSL_ROOT_DIR=<prefix>.
@@ -1624,7 +1661,9 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
                 src/platform/windows/screen/wasapi_sound.cpp
                 src/platform/windows/screen/win_apps_port.cpp
                 src/platform/windows/screen/win_keep_awake.cpp
+                ${SATELLITE_WIN_PICTURE_SOURCES}
             )
+            satellite_link_win_picture(${service_test})
             target_link_libraries(${service_test} PRIVATE
                 ole32 cfgmgr32 shell32 advapi32 user32 propsys uuid
             )
@@ -1635,6 +1674,18 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(${service_test} PRIVATE Threads::Threads)
     endforeach()
     target_sources(test_screen_service PRIVATE src/app/tray_screen.cpp)
+
+    if(WIN32)
+        satellite_add_pure_test(test_win_d3d11_warp
+            tests/test_win_d3d11_warp.cpp
+            src/platform/windows/screen/win_bitstream.cpp
+            src/platform/windows/screen/win_dll_loader.cpp
+            src/platform/windows/screen/d3d11_convert.cpp
+            src/platform/windows/screen/mft_encoder.cpp
+        )
+        satellite_use_platform_headers(test_win_d3d11_warp)
+        satellite_link_win_picture(test_win_d3d11_warp)
+    endif()
 
     add_executable(test_idle_wakeups
         tests/test_idle_wakeups.cpp

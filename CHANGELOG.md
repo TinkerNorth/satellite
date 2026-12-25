@@ -13,6 +13,14 @@ unchanged.
 
 ### Added
 
+- **Windows screen capture and all-GPU video encoding:** captures the primary
+  desktop on the GPU via DXGI Desktop Duplication (with `Windows.Graphics.Capture`
+  fallback on hybrid/virtual displays), converts SDR, HDR10, and scRGB frames
+  with rotation, aspect-fit scaling, and hardware cursor compositing in custom
+  HLSL shaders, and encodes H.264 or HEVC directly through NVIDIA NVENC, AMD AMF,
+  Intel Quick Sync / oneVPL, Media Foundation hardware encoders (including
+  Qualcomm Adreno on ARM64), or Windows' built-in software H.264 encoder when no
+  hardware encoder is present.
 - **The screen grant:** a protocol 6 session can ask for `hostFeatures.screen`, and
   the answer says whether it is granted or why not. The capabilities and catalog
   responses list `screen` and `sound`.

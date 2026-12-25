@@ -6,11 +6,11 @@
 #include "adapters/screen/synthetic_sound.h"
 #include "core/types.h"
 #include "net/udp_media_socket.h"
-
 #ifdef _WIN32
 #include "platform/windows/screen/wasapi_sound.h"
 #include "platform/windows/screen/win_apps_port.h"
 #include "platform/windows/screen/win_keep_awake.h"
+#include "platform/windows/screen/windows_picture_port.h"
 #endif
 
 #include <cstdlib>
@@ -51,10 +51,11 @@ ScreenHostPorts ScreenHostPorts::make(bool synthetic, ILogPort* log) {
         out.picture_ = std::make_unique<SyntheticPicture>();
         out.sound_ = std::make_unique<SyntheticSound>();
     } else {
-        out.picture_ = std::make_unique<NoPicture>();
 #ifdef _WIN32
+        out.picture_ = std::make_unique<win::WindowsPicturePort>();
         out.sound_ = std::make_unique<WasapiSoundPort>(log);
 #else
+        out.picture_ = std::make_unique<NoPicture>();
         out.sound_ = std::make_unique<NoSound>();
 #endif
     }

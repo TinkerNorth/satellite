@@ -335,7 +335,11 @@ void testSyntheticSource() {
         return ScreenHostPorts::make(synthetic).refs().picture.support().reason;
     };
     EXPECT(reasonOf(true) == PictureReason::None);
+#ifdef _WIN32
+    EXPECT(reasonOf(false) != PictureReason::NotOnThisSystem);
+#else
     EXPECT(reasonOf(false) == PictureReason::NotOnThisSystem);
+#endif
 }
 
 void testApps() {
