@@ -89,7 +89,8 @@ class CastDirectory {
     bool loopback_;
     std::minstd_rand random_;
     bool asking_ = false;
-    std::map<Key, std::vector<Held>> held_; // by name in small letters, first heard first
+    // By name in small letters, first heard first. A name of which nothing is held is not in it.
+    std::map<Key, std::vector<Held>> held_;
     std::map<Key, Asking> missing_;
     Asking browse_;
 };

@@ -157,26 +157,27 @@ void CastDirectory::hear(std::span<const uint8_t> packet, TimeMs now) {
 
 void CastDirectory::keep(mdns::Record record, TimeMs now) {
     if (!isOfUse(record)) return;
-    std::vector<Held>& said = held_[{mdns::typeOf(record.data), lowered(record.name)}];
-    for (Held& held : said) {
-        const bool sameBreath = now - held.heardAt <= LAST_SECOND;
-        if (record.unique && !sameBreath) held.endsAt = std::min(held.endsAt, now + LAST_SECOND);
+    const Key key{mdns::typeOf(record.data), lowered(record.name)};
+    Held* known = nullptr;
+    if (const auto said = held_.find(key); said != held_.end()) {
+        for (Held& held : said->second) {
+            const bool replaced = record.unique && now - held.heardAt > LAST_SECOND;
+            if (replaced) held.endsAt = std::min(held.endsAt, now + LAST_SECOND);
+            if (mdns::sameData(held.record.data, record.data)) known = &held;
+        }
     }
-    const auto known = std::find_if(said.begin(), said.end(), [&](const Held& held) {
-        return mdns::sameData(held.record.data, record.data);
-    });
     if (record.ttlS == 0) {
-        if (known != said.end()) known->endsAt = std::min(known->endsAt, now + LAST_SECOND);
+        if (known != nullptr) known->endsAt = std::min(known->endsAt, now + LAST_SECOND);
         return;
     }
 
     const TimeMs holds = std::min(record.ttlS * SECOND, LONGEST_HOLD);
     Held fresh{std::move(record), now, holds, now + holds, NEVER, 0};
     planRenewal(fresh);
-    if (known != said.end()) {
+    if (known != nullptr) {
         *known = std::move(fresh);
     } else if (heldCount() < MOST_RECORDS) {
-        said.push_back(std::move(fresh));
+        held_[key].push_back(std::move(fresh));
     }
 }
 

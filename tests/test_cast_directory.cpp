@@ -11,7 +11,9 @@
 #include <cstdint>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace satellite::test;
@@ -351,6 +353,19 @@ void aGoodbyeOfAStrangerSaysNothing() {
     search.hear(leaving.announcement());
     EXPECT(search.devices().empty());
     EXPECT(ofType(search.run(500), DNS_SRV).empty());
+
+    // Nor does it get in the way of what else its packet says of a device that is known.
+    const Tv tv;
+    for (DnsRecord unknown : {tv.words(), tv.service()}) {
+        Search known;
+        known.hear(dnsPacket({tv.pointer()}));
+        const auto& other = unknown.type == DNS_SRV ? tv.words() : tv.service();
+        unknown.ttlS = 0;
+        known.hear(dnsPacket({unknown, other, tv.where()}));
+        EXPECT(known.devices().empty());
+        known.hear(tv.announcement());
+        EXPECT_EQ(known.names(), std::string("Living room TV;"));
+    }
 }
 
 void recordsEndWithTheirTime() {
@@ -529,15 +544,23 @@ void aPointerIsRenewedByAskingWhoIsThere() {
 
 void aFloodStaysSmall() {
     TEST("ten thousand devices are not kept, and what is known stays");
-    Search search;
-    search.hear(Tv().announcement());
-    for (int i = 0; i < 10'000; i++) {
-        search.hear(another(std::to_string(i), "Junk").announcement());
+    // With one more address of the first, the limit falls on another record of the last.
+    for (const auto& [addresses, others] : {std::pair(1, 10'000), {2, 200}, {3, 200}, {4, 200}}) {
+        Search search;
+        Tv first;
+        for (int i = 0; i < addresses; i++) {
+            first.address = "192.168.1." + std::to_string(20 + i);
+            search.hear(first.announcement());
+        }
+        for (int i = 0; i < others; i++) {
+            search.hear(another(std::to_string(i), "Junk").announcement());
+        }
+        const auto devices = search.devices();
+        EXPECT_TELLING(devices.size() <= 128, devices.size());
+        EXPECT(std::any_of(devices.begin(), devices.end(), [](const AnnouncedDevice& one) {
+            return one.name == "Living room TV";
+        }));
     }
-    const auto devices = search.devices();
-    EXPECT_TELLING(devices.size() <= 128, devices.size());
-    EXPECT(std::any_of(devices.begin(), devices.end(),
-                       [](const AnnouncedDevice& one) { return one.name == "Living room TV"; }));
 }
 
 void whatIsNoAnswerChangesNothing() {
@@ -555,6 +578,52 @@ void whatIsNoAnswerChangesNothing() {
     EXPECT(search.devices().empty());
     const auto asked = search.run(500);
     EXPECT(asked.size() == 1 && asked[0].type == DNS_PTR);
+}
+
+// Pieces, goodbyes and what belongs to another: a few devices that no two packets agree on.
+DnsBytes anything(std::minstd_rand& random) {
+    const auto draw = [&random](size_t below) { return static_cast<size_t>(random() % below); };
+    constexpr uint32_t TIMES[] = {0, 0, 1, 120, 4500, 0xFFFFFFFF};
+    std::vector<DnsRecord> answers;
+    std::vector<DnsRecord> additionals;
+    for (size_t left = 1 + draw(5); left > 0; left--) {
+        Tv tv;
+        tv.label = "TV-" + std::to_string(draw(3));
+        tv.host = "host-" + std::to_string(draw(3));
+        tv.text = {"id=" + std::to_string(draw(3)), "fn=Junk", "ca=" + std::to_string(3 + draw(3))};
+        tv.address = "192.168.1." + std::to_string(100 + draw(3));
+        const DnsRecord any[] = {tv.pointer(), tv.words(), tv.service(), tv.where()};
+        DnsRecord record = any[draw(std::size(any))];
+        record.ttlS = TIMES[draw(std::size(TIMES))];
+        record.unique = draw(2) == 0;
+        (draw(2) == 0 ? answers : additionals).push_back(record);
+    }
+    return dnsPacket(answers, additionals);
+}
+
+void whateverIsSaidTheListIsRight() {
+    TEST("whatever others say, one that announces itself is listed, and all are forgotten in time");
+    constexpr uint32_t WALKS = 200;
+    constexpr int PACKETS = 40;
+    for (uint32_t seed = 1; seed <= WALKS; seed++) {
+        std::minstd_rand random(seed);
+        Search search;
+        for (int i = 0; i < PACKETS; i++) {
+            search.hear(anything(random));
+            const TimeMs most = random() % 4 == 0 ? 100 * SECOND : 100;
+            search.run(1 + (random() % most));
+            EXPECT(search.devices().size() <= 3);
+        }
+        search.hear(Tv().announcement());
+        const std::string names = search.names();
+        EXPECT_TELLING(names.find("Living room TV;") != std::string::npos,
+                       "after walk " << seed << ": " << names);
+        search.directory().rest();
+        search.run(HOUR + (HOUR / 4));
+        EXPECT_TELLING(search.directory().wakeAt() == satellite::cast::NEVER &&
+                           search.devices().empty(),
+                       "after walk " << seed << ": " << search.names());
+    }
 }
 
 } // namespace
@@ -584,5 +653,6 @@ int main() {
         aPointerIsRenewedByAskingWhoIsThere();
         aFloodStaysSmall();
         whatIsNoAnswerChangesNothing();
+        whateverIsSaidTheListIsRight();
     });
 }
