@@ -235,7 +235,7 @@
   "settings.autostart.login": "Start at login",
   "settings.mouse.label": "Allow mouse control",
   "settings.mouse.hint": "Let paired Dish devices move this PC's pointer and click. Turning this off stops pointer input immediately.",
-  "settings.screen.label": "Allow screen viewing",
+  "settings.screen.label": "Allow screen and sound",
   "settings.screen.hint": "Let paired Dish devices show this PC's screen, play its sound and start its apps. This is off until you turn it on.",
   "settings.screen.unsupported": "This version of Satellite cannot show this PC's screen yet, so the setting has no effect here.",
   "settings.discovery.title": "Discovery",

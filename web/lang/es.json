@@ -588,7 +588,7 @@
   "settings.theme.dark": "Oscuro",
   "settings.mouse.label": "Permitir control del ratón",
   "settings.mouse.hint": "Permite que los dispositivos Dish emparejados muevan el puntero y hagan clic en este PC. Desactivarlo detiene la entrada de puntero de inmediato.",
-  "settings.screen.label": "Permitir ver la pantalla",
+  "settings.screen.label": "Permitir pantalla y sonido",
   "settings.screen.hint": "Permite que los dispositivos Dish emparejados muestren la pantalla de este PC, reproduzcan su sonido y abran sus aplicaciones. Está desactivado hasta que lo actives.",
   "settings.screen.unsupported": "Esta versión de Satellite todavía no puede mostrar la pantalla de este PC, así que el ajuste no tiene efecto aquí.",
   "debug.tx.pointer-refused": "Avisos de puntero rechazado",

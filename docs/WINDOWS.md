@@ -174,7 +174,8 @@ That, and not the feature itself, is what makes controller audio look like it
 forwards everything: every sound on the desktop is being rendered into the
 pad's endpoint. With this on, Satellite puts the previous default back
 afterwards; turn it off to let the pad become the default the way Windows
-intended.
+intended. The PC's own sound reaches a device only through another switch,
+*Allow screen and sound*, which is off until you turn it on.
 
 A key missing from `config.json` reads as its default, so a config written
 before the switch was split keeps behaving exactly as it did. The live state
@@ -190,10 +191,10 @@ the uninstaller from the Start Menu. The uninstaller will:
 
 - Stop `satellite.exe` if it's running.
 - Remove the Windows Firewall rules the installer added (UDP input 9876,
-  discovery 9879, mDNS 5353, HTTPS client API 9443), plus the stale
-  "Satellite HTTP" (TCP 9877; the admin server binds loopback, so no rule
-  is added anymore) and "Satellite Pairing" (TCP 9878) rules if an older
-  install left them behind.
+  screen and sound 9880, discovery 9879, mDNS 5353, HTTPS client API 9443),
+  plus the stale "Satellite HTTP" (TCP 9877; the admin server binds loopback,
+  so no rule is added anymore) and "Satellite Pairing" (TCP 9878) rules if an
+  older install left them behind.
 - Delete the program files, Start Menu and Desktop shortcuts, and the
   HKCU "Run at login" registry entry.
 - Ask whether to also uninstall the ViGEmBus driver. The default is

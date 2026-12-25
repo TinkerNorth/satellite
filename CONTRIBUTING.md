@@ -516,10 +516,11 @@ traffic:
 - Packet layout: `token(4) | counter(4) | ciphertext+tag`, with the
   4-byte big-endian token as AAD.
 - XUSB report: 12 bytes, little-endian.
-- Ports: streaming UDP 9876, HTTPS client API (pairing + sessions) 9443,
-  discovery via mDNS on 5353 with a legacy UDP beacon on 9879. The admin
-  HTTP UI on 9877 is loopback-only and not part of the wire contract. See
-  [`docs/contract.md`](docs/contract.md) for the authoritative port map.
+- Ports: streaming UDP 9876, the PC's screen and sound UDP 9880, HTTPS client
+  API (pairing + sessions) 9443, discovery via mDNS on 5353 with a legacy UDP
+  beacon on 9879. The admin HTTP UI on 9877 is loopback-only and not part of
+  the wire contract. See [`docs/contract.md`](docs/contract.md) for the
+  authoritative port map.
 
 Any change here must be coordinated with `dish-android`, `dish-ios`,
 `dish-mac`, `dish-windows` and `dish-linux` in the same release cycle.

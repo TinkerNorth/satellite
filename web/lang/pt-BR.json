@@ -588,7 +588,7 @@
   "settings.theme.dark": "Escuro",
   "settings.mouse.label": "Permitir controle do mouse",
   "settings.mouse.hint": "Permite que dispositivos Dish pareados movam o ponteiro e cliquem neste PC. Desativar interrompe a entrada de ponteiro imediatamente.",
-  "settings.screen.label": "Permitir ver a tela",
+  "settings.screen.label": "Permitir tela e som",
   "settings.screen.hint": "Permite que dispositivos Dish pareados mostrem a tela deste PC, reproduzam o som dele e abram os aplicativos dele. Fica desativado até você ativar.",
   "settings.screen.unsupported": "Esta versão do Satellite ainda não consegue mostrar a tela deste PC, então a configuração não tem efeito aqui.",
   "debug.tx.pointer-refused": "Avisos de ponteiro recusado",

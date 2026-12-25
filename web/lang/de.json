@@ -588,7 +588,7 @@
   "settings.theme.dark": "Dunkel",
   "settings.mouse.label": "Maussteuerung zulassen",
   "settings.mouse.hint": "Gekoppelten Dish-Geräten erlauben, den Mauszeiger dieses PCs zu bewegen und zu klicken. Beim Ausschalten wird die Eingabe sofort gestoppt.",
-  "settings.screen.label": "Bildschirmanzeige zulassen",
+  "settings.screen.label": "Bildschirm und Ton zulassen",
   "settings.screen.hint": "Gekoppelten Dish-Geräten erlauben, den Bildschirm dieses PCs anzuzeigen, seinen Ton wiederzugeben und seine Apps zu starten. Dies ist ausgeschaltet, bis Sie es einschalten.",
   "settings.screen.unsupported": "Diese Version von Satellite kann den Bildschirm dieses PCs noch nicht anzeigen, daher hat die Einstellung hier keine Wirkung.",
   "debug.tx.pointer-refused": "Maus-blockiert-Hinweise",

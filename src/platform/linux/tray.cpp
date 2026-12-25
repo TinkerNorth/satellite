@@ -166,7 +166,7 @@ static void onToggleScreenViewing(GtkCheckMenuItem* item, gpointer data) {
     auto* const sessions = static_cast<SessionService*>(data);
     if (sessions != nullptr) sessions->notifyScreenPolicyChanged();
     logMsg(LogLevel::INFO, "tray",
-           std::string("Allow screen viewing set to ") + (allow ? "on" : "off"));
+           std::string("Allow screen and sound set to ") + (allow ? "on" : "off"));
 }
 
 static void onToggleAutoStart(GtkCheckMenuItem* item, gpointer) {
@@ -613,7 +613,7 @@ bool addTrayIcon(UpdateService& updates, SessionService& sessions) {
     g_signal_connect(g_mouseControlItem, "toggled", G_CALLBACK(onToggleMouseControl), &sessions);
     gtk_menu_shell_append(shell, g_mouseControlItem);
 
-    g_screenItem = gtk_check_menu_item_new_with_label("Allow screen viewing");
+    g_screenItem = gtk_check_menu_item_new_with_label("Allow screen and sound");
     g_lastAllowScreen = cfg->allowScreen;
     g_syncingScreenItem = true;
     gtk_check_menu_item_set_active(

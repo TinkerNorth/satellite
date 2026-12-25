@@ -6,7 +6,7 @@
     name="TinkerNorth.Satellite"
     type="win32"
   />
-  <description>Satellite low-latency Xbox controller forwarding over LAN.</description>
+  <description>Satellite low-latency Xbox controller forwarding over LAN, and the PC's screen and sound on paired devices.</description>
 
   <!--
     Privileges: asInvoker. CMake fills in uiAccess from the
@@ -14,7 +14,7 @@
 
     The app does NOT need administrator at runtime. ViGEmBus's device
     interface has a permissive DACL by design (DS4Windows, BetterJoy
-    etc. all run unelevated). Ports 9876 to 9879 and 9443 are above
+    etc. all run unelevated). Ports 9876 to 9880 and 9443 are above
     1024, so no privilege is required to bind them.
     HIGH_PRIORITY_CLASS, timeBeginPeriod and SetupDiGetClassDevs do
     not need a privilege. Config lives under %APPDATA% and autostart

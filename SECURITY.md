@@ -61,8 +61,9 @@ In scope:
   per-session HKDF keys, per-direction counters, replay guard).
 - The media lane on UDP `:9880`, bound only while the operator allows the
   screen and this PC can show it. The operator's check and a new port in the
-  settings open it for a moment, send nothing and close it. No other program can hold the port next to
-  Satellite: on Windows, where that has to be asked for, the socket asks for it.
+  settings open it for a moment, send nothing and close it. No other program
+  can hold the port next to Satellite: on Windows, where that has to be asked
+  for, the socket asks for it.
   A port that is taken is not offered. Each stream has its own two keys, one per
   direction, from the device's pairing key and a random salt per stream; they
   are never the session's keys. One thread numbers and seals everything a

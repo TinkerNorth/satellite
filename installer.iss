@@ -575,8 +575,10 @@ end;
 procedure CreatePrivacyPage;
 begin
     PrivacyPage := CreateInputOptionPage(wpSelectTasks, 'Privacy', 'What leaves this PC',
-        'Satellite runs on this PC and talks to your own Dish devices over your own network; TinkerNorth operates no server for it. '
-        + 'Two things can leave this PC, and you can turn each off here and later in Settings: a check against GitHub Releases for new versions, '
+        'Satellite runs on this PC and talks to your own Dish devices over your own network. '
+        + 'It sends them this PC''s screen and sound only if you turn that on later in Settings. '
+        + 'It sends three things to the internet, and you can turn each off in Settings: a check against GitHub Releases for new versions, '
+        + 'a check at dish.tinkernorth.com for a newer controller list, '
         + 'and, when Satellite crashes, one crash report to Sentry carrying the stack trace and the Satellite and Windows versions. '
         + 'Nothing else is sent: no telemetry, no analytics, no account.',
         False, False);

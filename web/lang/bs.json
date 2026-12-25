@@ -588,7 +588,7 @@
   "settings.theme.dark": "Tamna",
   "settings.mouse.label": "Dozvoli kontrolu miša",
   "settings.mouse.hint": "Dozvoli uparenim Dish uređajima da pomiču pokazivač i klikaju na ovom računaru. Isključivanje odmah zaustavlja unos miša.",
-  "settings.screen.label": "Dozvoli gledanje ekrana",
+  "settings.screen.label": "Dozvoli ekran i zvuk",
   "settings.screen.hint": "Dozvoli uparenim Dish uređajima da prikazuju ekran ovog računara, reprodukuju njegov zvuk i pokreću njegove aplikacije. Isključeno je dok to ne uključite.",
   "settings.screen.unsupported": "Ova verzija Satellitea još ne može prikazati ekran ovog računara, pa postavka ovdje nema učinka.",
   "debug.tx.pointer-refused": "Obavijesti o odbijenom mišu",

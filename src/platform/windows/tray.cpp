@@ -143,7 +143,7 @@ void showTrayMenu(HWND hwnd) {
     const UINT mouseFlags = MF_STRING | (cfg->allowMouseControl ? MF_CHECKED : MF_UNCHECKED);
     AppendMenuW(menu, mouseFlags, IDM_ALLOW_MOUSE_CONTROL, L"Allow mouse control");
     const UINT screenFlags = MF_STRING | (cfg->allowScreen ? MF_CHECKED : MF_UNCHECKED);
-    AppendMenuW(menu, screenFlags, IDM_ALLOW_SCREEN, L"Allow screen viewing");
+    AppendMenuW(menu, screenFlags, IDM_ALLOW_SCREEN, L"Allow screen and sound");
     const UINT autoStartFlags = MF_STRING | (cfg->autoStart ? MF_CHECKED : MF_UNCHECKED);
     AppendMenuW(menu, autoStartFlags, IDM_AUTO_START, L"Start with Windows");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -403,7 +403,7 @@ static void onMenuCommand(HWND hwnd, UINT cmd) {
         });
         trayServices(hwnd).sessions.notifyScreenPolicyChanged();
         logMsg(LogLevel::INFO, "tray",
-               std::string("Allow screen viewing set to ") + (next->allowScreen ? "on" : "off"));
+               std::string("Allow screen and sound set to ") + (next->allowScreen ? "on" : "off"));
         break;
     }
     case IDM_AUTO_START: {

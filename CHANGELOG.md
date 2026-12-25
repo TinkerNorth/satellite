@@ -15,7 +15,7 @@ to 5 are unchanged.
 - **The screen grant:** a protocol 6 session can ask for `hostFeatures.screen`, and
   the answer says whether it is granted or why not. The capabilities and catalog
   responses list `screen` and `sound`.
-- **Allow screen viewing** (`allowScreen`), in the settings and every tray menu, off
+- **Allow screen and sound** (`allowScreen`), in the settings and every tray menu, off
   until you turn it on. Turning it either way reaches connected clients at once.
 - **The screen port** (`screenPort`, UDP 9880 by default), next to the UDP port in
   the settings. It is open only while the screen is allowed and this PC can show it.
@@ -41,6 +41,10 @@ to 5 are unchanged.
 
 ### Changed
 
+- **The privacy policy** ([`PRIVACY.md`](PRIVACY.md)) says what becomes of the PC's screen
+  and sound: both are off until you turn them on, go straight to a device you paired, and
+  are never recorded. The Windows installer's Privacy page names all three things Satellite
+  sends to the internet; it left out the check for a newer controller list.
 - A device that pairs again through the operator's approval loses the session it had
   under its old key when it collects the new one, as it already did with the PIN.
 

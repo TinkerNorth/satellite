@@ -588,7 +588,7 @@
   "settings.theme.dark": "Sombre",
   "settings.mouse.label": "Autoriser le contrôle de la souris",
   "settings.mouse.hint": "Autorise les appareils Dish associés à déplacer le pointeur et cliquer sur ce PC. Désactiver cette option coupe immédiatement le pointeur.",
-  "settings.screen.label": "Autoriser l’affichage de l’écran",
+  "settings.screen.label": "Autoriser l’écran et le son",
   "settings.screen.hint": "Autorise les appareils Dish associés à afficher l’écran de ce PC, à lire son audio et à lancer ses applications. Cette option reste désactivée tant que vous ne l’activez pas.",
   "settings.screen.unsupported": "Cette version de Satellite ne peut pas encore afficher l’écran de ce PC : ce réglage n’a donc aucun effet ici.",
   "debug.tx.pointer-refused": "Avis de pointeur refusé",

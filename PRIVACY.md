@@ -1,6 +1,6 @@
 # Satellite: Privacy Policy
 
-**Effective date:** 2026-12-13.
+**Effective date:** 2026-12-25.
 **Canonical copy:** this file, at
 [`https://github.com/TinkerNorth/satellite/blob/main/PRIVACY.md`](https://github.com/TinkerNorth/satellite/blob/main/PRIVACY.md).
 The privacy index on [dish.tinkernorth.com](https://dish.tinkernorth.com/privacy/)
@@ -9,8 +9,10 @@ points here, so the code and the policy ship together.
 This document describes what data Satellite stores, what it sends, to whom,
 and the choices you have over it. Satellite is the receiver half of Dish: it
 runs on the gaming PC and turns controller input from your Dish clients into
-a virtual gamepad. The Dish clients (Dish for Android, Dish for iOS, Dish for macOS, Dish for
-Windows and Dish for Linux) each have their own policy; do not read one as describing another.
+a virtual gamepad. If you allow it, it also sends them the PC's screen and
+sound. The Dish clients (Dish for Android, Dish for iOS, Dish for macOS, Dish
+for Windows and Dish for Linux) each have their own policy; do not read one as
+describing another.
 
 ---
 
@@ -20,17 +22,22 @@ Windows and Dish for Linux) each have their own policy; do not read one as descr
   Dish clients over your own network. The only TinkerNorth server it contacts
   is the static site that publishes the controller database (section 5), and
   only to ask whether a newer copy exists.
-- **Three things can leave your PC**, and you can turn each off in Settings:
-  an update check against GitHub Releases (section 4), a check for a newer
-  controller database at dish.tinkernorth.com (section 5) and, when Satellite
-  crashes, one crash report to Sentry (section 6).
+- **Your screen and your sound go to nobody until you allow it.** With *Allow
+  screen and sound* on, the devices you have paired can see this PC's screen
+  and hear its sound. It is off until you turn it on. Satellite sends both
+  straight to the device, encrypted, and records neither (section 3).
+- **Satellite sends three things to the internet**, and you can turn each off
+  in Settings: an update check against GitHub Releases (section 4), a check
+  for a newer controller database at dish.tinkernorth.com (section 5) and,
+  when Satellite crashes, one crash report to Sentry (section 6).
 - **A diagnostics file** for support is something you save and email
   yourself (section 7). Satellite never sends it.
 - Crash reports are off by default (opt-in), matching every Dish client.
   Nothing is sent unless you turn the switch on; turning it off stops the very
   next report. A report carries a stack trace and the Satellite and
-  operating-system versions. It never carries controller input, audio, your
-  paired devices or their keys.
+  operating-system versions. It never carries controller input, controller
+  audio, your paired devices or their keys. On Windows it also carries a small
+  part of the program's memory; section 6 says what that could hold.
 - There is no analytics SDK, no telemetry, no advertising identifier, no
   usage reporting and no account.
 - We do not sell, share or rent your data. We do not show ads. We do not
@@ -43,22 +50,25 @@ Windows and Dish for Linux) each have their own policy; do not read one as descr
 **Configuration.** Satellite keeps one JSON file: `%APPDATA%\satellite\config.json`
 on Windows, `$XDG_CONFIG_HOME/satellite/config.json` (usually
 `~/.config/satellite/config.json`) on Linux. It holds your settings (the UDP
-port, autostart, discovery broadcast, the network interface, the controller
-audio switches, the *Share crash reports* switch, update preferences) and the
-list of paired Dish clients: each one's name, its public key and the pairing
-secret Satellite derived with it. Nothing in it is uploaded anywhere.
+port, the screen port, autostart, discovery broadcast, the network interface,
+the controller audio switches, the *Allow screen and sound* switch, the
+*Share crash reports* switch, update preferences) and the list of paired Dish
+clients: each one's name, its public key and the pairing secret Satellite
+derived with it. Nothing in it is uploaded anywhere.
 
 **Logs.** A rolling log of what Satellite is doing (pairings, sessions,
-errors) at `%LOCALAPPDATA%\TinkerNorth\Satellite\logs\` on Windows. It stays
-on disk and is overwritten as it rolls. Linux writes the same messages to
-standard error and, under systemd, to the journal.
+errors, and that a picture or a sound began or ended, never what was in it or
+which app was open) at `%LOCALAPPDATA%\TinkerNorth\Satellite\logs\` on
+Windows. It stays on disk and is overwritten as it rolls. Linux writes the same
+messages to standard error and, under systemd, to the journal.
 
 **Crash artefacts.** On Windows, a crash writes a minidump to
 `%LOCALAPPDATA%\TinkerNorth\Satellite\dumps\` whether or not crash reporting
 is on. A minidump is a snapshot of the crashed process and can contain
-whatever it held in memory, including the address of a connected Dish client;
-treat it as sensitive before attaching it to a public issue. A few kinds of
-crash (a stack-protection or control-flow check firing, or an `abort()`)
+whatever it held in memory, including the address of a connected Dish client
+and a part of the picture or the sound it was sending; treat it as sensitive
+before attaching it to a public issue. A few kinds of crash (a
+stack-protection or control-flow check firing, or an `abort()`)
 never reach Satellite's own handler; for those, Windows Error Reporting
 records an *Application Error* event in Event Viewer and writes its own
 minidump into the same `dumps\` folder, under the same cap of ten files.
@@ -87,7 +97,46 @@ then receives their encrypted controller input, and controller audio when you
 turn that on, over UDP. That traffic goes between your devices on your own
 network. None of it reaches TinkerNorth or any third party, and Satellite
 stores none of it: input is applied to the virtual gamepad and discarded,
-audio is played or captured and discarded.
+controller audio is played or captured and discarded.
+
+### This PC's screen and sound
+
+Satellite can show this PC's screen on a device you have paired, play the PC's
+sound there, and start an app for it. All of it is off until you turn on
+*Allow screen and sound* (Settings, *Screen and sound*).
+
+**Who can see and hear it.** While the switch is on, every device you have
+paired can ask for the picture and the sound at any time, and gets them
+without a question on this PC. It can also start the apps listed in that card,
+see whether they are running, and ask them to close. A device that is not
+paired gets nothing.
+
+**What it is.** The picture is the PC's display as you see it when you sit in
+front of it: every window, and every message or notification that appears. The
+sound is what the PC plays. The PC's microphone is no part of it.
+
+**Where it goes.** Straight from this PC to the device that asked, encrypted
+with keys only the two of them have. No server stands between them, ours or
+anybody else's, and Satellite asks no router to open a port. On your own
+network it stays on your own network. It goes further only if you connect that
+network to another one yourself, with a VPN or a forwarded port, and use a
+paired device there.
+
+**Nothing is recorded.** Satellite holds each picture and each piece of sound
+in memory while it sends them, and writes neither to a file. Only a crash can
+leave a fragment of one, in the files section 2 describes. On a Mac the system
+asks whether Satellite may *record* the screen and the sound: that is its word
+for reading them, and nothing is recorded there either.
+
+**How you can tell, and stop it.** While a device shows the screen or plays
+the sound, the tray and the Dashboard name it, and the tray posts a
+notification when it begins. *Stop*, in either place, ends both everywhere.
+So does turning the switch off, which also refuses the next request.
+Unpairing a device ends what it has and lets it ask no more.
+
+**Not in this version.** On Linux Satellite can send neither the screen nor
+the sound, and the switch stays off there. It cannot put the picture on a TV
+with Google Cast. This policy changes before either does.
 
 ---
 
@@ -158,7 +207,8 @@ contains:
 - on Windows, a minidump of the crashed process: register state and the
   stack memory of its threads, not a full memory image. Stack memory can
   contain fragments of whatever Satellite held at that moment, which in
-  principle includes the address of a connected Dish client;
+  principle includes the address of a connected Dish client and, while a
+  device shows this PC's screen or plays its sound, a small part of either;
 - the Satellite version and a build environment label, the operating system
   name and version, the CPU architecture, and a random event id;
 - when the crash went through `abort()` or an uncaught exception, one line
@@ -223,8 +273,9 @@ and IPv6 addresses masked), the network interface you chose, the names or ids
 of your Dish apps and devices (log lines have them replaced by "Host 1",
 "Host 2": every device connected or paired, and every one that asked to pair
 or opened a session since Satellite started, paired now or not), this PC's
-name (log lines have it replaced by "this PC"), and nothing from the
-microphone or the speaker. Read the file before you send it;
+name (log lines have it replaced by "this PC"), nothing from the
+microphone or the speaker, and nothing of what was on this PC's screen, what
+its sound was or which app a device started. Read the file before you send it;
 it is plain JSON.
 
 - **A Dish app may ask Satellite about its own connection.** When you report
@@ -251,6 +302,8 @@ it is plain JSON.
 
 ## 8. Your choices
 
+- **Keep this PC's screen and sound to yourself.** Settings, *Screen and
+  sound*, *Allow screen and sound*, off, which it is until you turn it on.
 - **Stop crash reports being sent.** Settings, Diagnostics, *Share crash
   reports*, off; or untick it on the Windows installer's Privacy page.
 - **Stop the update check.** Settings, Updates; or untick it on the Windows
@@ -258,7 +311,7 @@ it is plain JSON.
 - **Stop the controller database check.** Settings, Updates, *Check for
   controller updates automatically*, off.
 - **Unpair a device.** Removing a Dish client from the paired list deletes
-  its key from the configuration.
+  its key from the configuration, and ends its picture and its sound.
 - **Uninstall.** The Windows uninstaller removes the program files. The
   configuration in `%APPDATA%\satellite\` and the state under
   `%LOCALAPPDATA%\TinkerNorth\Satellite\` are left behind so that

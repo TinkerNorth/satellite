@@ -1953,6 +1953,11 @@ target_compile_definitions(test_web_tokens_contract PRIVATE
     WEB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/web"
 )
 
+satellite_add_pure_test(test_screen_words tests/test_screen_words.cpp)
+target_compile_definitions(test_screen_words PRIVATE
+    REPO_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+)
+
 satellite_add_pure_test(test_dashboard_contract tests/test_dashboard_contract.cpp)
 target_compile_definitions(test_dashboard_contract PRIVATE
     WEB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/web"

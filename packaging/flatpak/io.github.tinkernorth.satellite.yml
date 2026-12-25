@@ -29,6 +29,7 @@ finish-args:
   # as "can access hardware devices".
   - --device=all
   # UDP 9876 (input), UDP 5353 (mDNS responder), TCP 9443 (client API),
+  # UDP 9880 (the PC's screen and sound; closed on Linux, which cannot send them yet),
   # TCP 127.0.0.1:9877 (web UI). --share=network keeps the app in the host
   # network namespace, so multicast bind/join behaves natively.
   - --share=network

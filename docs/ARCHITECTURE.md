@@ -223,7 +223,7 @@ and a thin I/O shell, so the format is unit-testable without a socket or driver:
 | `core/ds4_report.h` (DS4 v2 pack/parse/descriptor; shared by two shells) | `platform/macos/mac_hid_gamepad_adapter.cpp` (IOHIDUserDevice), `platform/windows/hidmaestro_adapter.cpp` |
 | `platform/windows/hidmaestro_wire.{h,cpp}` (seqlock frames + output ring) | `platform/windows/hidmaestro_adapter.cpp` (mapped sections, doorbells) |
 | `platform/windows/hidmaestro_report.h` (per-profile packers + output decode) | `platform/windows/hidmaestro_adapter.cpp` |
-| `core/screen/media_wire.{h,cpp}`, `net/media_crypto.{h,cpp}` (the media lane's messages, keys and seals) | None yet: no socket listens on the screen port |
+| `core/screen/media_wire.{h,cpp}`, `net/media_crypto.{h,cpp}` (the media lane's messages, keys and seals) | `net/screen_sender.cpp`, `net/screen_receiver.cpp` (the lane's two threads), `net/udp_media_socket.cpp` |
 | `core/screen/frame_parity.{h,cpp}` (shard plan, parity rows) | `adapters/screen/gf_kernel.cpp` (the CPU's fastest kernel) |
 | `core/audio/audio_jitter.h` (u16 reorder window, gap/late decisions) | `adapters/audio/opus_codec.cpp` (libopus), `core/mic_worker.cpp` |
 
@@ -352,7 +352,9 @@ and runs a `recvfrom` loop. It delegates all business logic to
 TCP's reliability guarantees cause head-of-line blocking: if one packet is
 lost, every later packet waits until it is retransmitted. For controller
 input only the latest state matters, so a lost packet is better than a late
-one. Moonlight, Parsec and Steam Remote Play make the same choice.
+one. A picture is the same: the media lane covers a loss with parity, sends a
+piece again only while it can still arrive in time, and goes on with the next
+picture otherwise. Moonlight, Parsec and Steam Remote Play make the same choice.
 
 ### Packet Processing Pipeline
 

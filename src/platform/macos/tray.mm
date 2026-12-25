@@ -302,7 +302,7 @@ static void promptForPairing(const std::string& deviceId) {
     });
     if (sessions_ != nullptr) sessions_->notifyScreenPolicyChanged();
     logMsg(LogLevel::INFO, "tray",
-           std::string("Allow screen viewing set to ") + (next->allowScreen ? "on" : "off"));
+           std::string("Allow screen and sound set to ") + (next->allowScreen ? "on" : "off"));
 }
 
 - (void)toggleAutoStart:(id)sender {
@@ -402,7 +402,7 @@ static void promptForPairing(const std::string& deviceId) {
     [mouseItem setState:cfg->allowMouseControl ? NSControlStateValueOn : NSControlStateValueOff];
     [menu addItem:mouseItem];
 
-    NSMenuItem* screenItem = [[NSMenuItem alloc] initWithTitle:@"Allow Screen Viewing"
+    NSMenuItem* screenItem = [[NSMenuItem alloc] initWithTitle:@"Allow Screen and Sound"
                                                         action:@selector(toggleScreenViewing:)
                                                  keyEquivalent:@""];
     [screenItem setTarget:self];
