@@ -5,7 +5,6 @@
 // viewer.
 #include "app/app_state.h"
 #include "core/hex.h"
-#include "core/ipv4_util.h"
 #include "core/json.h"
 #include "core/log_writer.h"
 #include "net/pairing.h"
@@ -332,16 +331,19 @@ void testTheDocument() {
 }
 
 void testCastDevices() {
-    TEST("the Cast devices a device may choose from, by an id and a name; not the device itself");
+    TEST("the Cast devices a device may choose from, by an id and a name");
     Pc pc;
     Phone phone(pc, "a");
     Phone tablet(pc, "b");
-    const uint32_t loopback = satellite::parseIPv4Nbo("127.0.0.1");
+    // Whoever asks from this PC is offered every one. An asker whose address the route lost
+    // would be at NOWHERE, and so not be offered the one that is there.
+    constexpr uint32_t NOWHERE = 0;
     pc.host.cast.set({{4, "cast:4", "Canary TV", "Chromecast"},
-                      {5, "cast:5", "This device", "Google TV", {loopback}}});
+                      {5, "cast:5", "Other TV", "Google TV", {NOWHERE}}});
     pc.host.apps.set({{"dev:editor", "dev", "Editor", true}});
     const std::string listed = R"({"searching":true,"targets":[{"id":"cast:4","kind":"cast",)"
-                               R"("name":"Canary TV","model":"Chromecast"}]})";
+                               R"("name":"Canary TV","model":"Chromecast"},{"id":"cast:5",)"
+                               R"("kind":"cast","name":"Other TV","model":"Google TV"}]})";
     EXPECT(waitUntil([&] { return phone.get("/api/screen/targets").body == listed; }));
     EXPECT(waitUntil([&] { return has(phone.get().body, "dev:editor"); }));
 

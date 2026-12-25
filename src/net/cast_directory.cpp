@@ -2,6 +2,7 @@
 #include "net/cast_directory.h"
 
 #include "core/bits.h"
+#include "core/ipv4_util.h"
 #include "net/mdns_protocol.h"
 
 #include <algorithm>
@@ -387,10 +388,9 @@ bool CastDirectory::mayShowPictures(const WireName& instance) const {
 }
 
 bool CastDirectory::leadsToDevice(uint32_t ipv4) const {
-    constexpr uint8_t THIS_PC = 127;
     constexpr uint8_t FIRST_OF_GROUPS = 224; // and what lies above is not in use
+    if (isLoopbackNbo(ipv4)) return loopback_;
     const uint8_t first = bits::byteOf(ipv4, 0U);
-    if (first == THIS_PC) return loopback_;
     return first != 0 && first < FIRST_OF_GROUPS;
 }
 

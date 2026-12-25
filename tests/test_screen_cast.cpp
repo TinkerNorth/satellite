@@ -62,6 +62,13 @@ void testTheList() {
     untilTargets(host, "cast:5 ", "192.0.2.99");
     EXPECT_EQ(targetsFor(host, "192.0.2.20"), std::string("cast:4 cast:5 "));
 
+    TEST("a program on this PC is no TV, and sees the one that runs here as well");
+    host.cast.set({livingRoom("127.0.0.1"), bedroom()});
+    untilTargets(host, "cast:4 cast:5 ", "192.0.2.99");
+    EXPECT_EQ(targetsFor(host, "127.0.0.1"), std::string("cast:4 cast:5 "));
+    host.cast.set({livingRoom("192.0.2.99"), bedroom()});
+    untilTargets(host, "cast:5 ", "192.0.2.99");
+
     TEST("one that names itself is served like any other");
     ScreenDevice itself(host, "a");
     itself.caller.ipv4 = address("192.0.2.99");

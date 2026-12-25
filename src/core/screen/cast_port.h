@@ -4,6 +4,7 @@
 #pragma once
 
 #include "core/cast/cast_session.h"
+#include "core/ipv4_util.h"
 #include "core/screen/media_wire.h"
 #include "core/screen/screen_director.h"
 
@@ -33,8 +34,10 @@ struct CastSearch {
 };
 
 // Without those at the asking device's own address: a TV that is a Cast device as well would
-// otherwise be offered itself. A courtesy, not a check: a write that names one is served.
+// otherwise be offered itself. A program on this PC has no address of its own, and is no TV.
+// A courtesy, not a check: a write that names one is served.
 inline std::vector<CastDevice> withoutAsker(std::vector<CastDevice> devices, uint32_t askerIpv4) {
+    if (isLoopbackNbo(askerIpv4)) return devices;
     std::erase_if(devices, [askerIpv4](const CastDevice& device) {
         return std::find(device.addresses.begin(), device.addresses.end(), askerIpv4) !=
                device.addresses.end();
