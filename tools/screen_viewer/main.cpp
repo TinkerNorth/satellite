@@ -388,7 +388,7 @@ class UdpSocket {
         const auto sent =
             sendto(sock_, reinterpret_cast<const char*>(bytes.data()), static_cast<int>(bytes.size()),
                    0, reinterpret_cast<const sockaddr*>(&to), sizeof(to));
-        return sent == static_cast<decltype(sent)>(bytes.size());
+        return sent >= 0 && static_cast<size_t>(sent) == bytes.size();
     }
 
     std::optional<Bytes> receive(int waitMs) const {

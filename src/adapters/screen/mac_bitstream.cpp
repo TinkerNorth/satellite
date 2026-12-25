@@ -661,10 +661,9 @@ std::optional<std::vector<uint8_t>> patchH264SpsLowLatency(std::span<const uint8
     writer.writeRbspTrailingBits();
 
     const std::vector<uint8_t> escaped = rbspToAnnexB(writer.bytes());
-    std::vector<uint8_t> out;
-    out.reserve(1U + escaped.size());
-    out.push_back(spsNal[0]);
-    out.insert(out.end(), escaped.begin(), escaped.end());
+    std::vector<uint8_t> out(1U + escaped.size());
+    out[0] = spsNal[0];
+    std::copy(escaped.begin(), escaped.end(), out.begin() + 1);
     return out;
 }
 
@@ -708,11 +707,10 @@ std::optional<std::vector<uint8_t>> patchHevcSpsLowLatency(std::span<const uint8
     writer.writeRbspTrailingBits();
 
     const std::vector<uint8_t> escaped = rbspToAnnexB(writer.bytes());
-    std::vector<uint8_t> out;
-    out.reserve(2U + escaped.size());
-    out.push_back(spsNal[0]);
-    out.push_back(spsNal[1]);
-    out.insert(out.end(), escaped.begin(), escaped.end());
+    std::vector<uint8_t> out(2U + escaped.size());
+    out[0] = spsNal[0];
+    out[1] = spsNal[1];
+    std::copy(escaped.begin(), escaped.end(), out.begin() + 2);
     return out;
 }
 
