@@ -1384,6 +1384,14 @@ void testWhoseCastItIs() {
     others.put(PHONE, castTo(CAST));
     others.put(TV, none);
     EXPECT(others.endedAs(PHONE, EndReason::Stopped));
+    // Also when that device takes the sound, from the TV or from the sender itself:
+    // nobody has the picture.
+    for (const SoundTarget heard : {SoundTarget::Picture, SoundTarget::Self}) {
+        others.put(PHONE, castTo(CAST, heard));
+        others.put(TV, play(STEAM, PictureTarget::None, SoundTarget::Self));
+        EXPECT(others.isAt(TV, Where::None, Where::Self));
+        EXPECT(others.endedAs(PHONE, EndReason::Stopped));
+    }
     others.put(PHONE, castTo(CAST));
     EXPECT(!others.director.view(PHONE).ended); // it sends a picture again
     others.put(TV, play(STEAM, PictureTarget::Self, SoundTarget::Picture));
