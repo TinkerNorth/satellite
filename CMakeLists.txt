@@ -2767,7 +2767,10 @@ if(TARGET satellite)
         src/core/cast/device_auth.cpp
         src/net/cast_certificates.cpp
         src/net/cast_device_auth.cpp
+        src/net/cast_directory.cpp
         src/net/cast_roots.cpp
+        src/net/mdns_protocol.cpp
+        src/net/mdns_records.cpp
     )
     target_include_directories(satellite_cast PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     satellite_use_platform_headers(satellite_cast)
@@ -2777,13 +2780,16 @@ if(TARGET satellite)
     target_link_libraries(satellite PRIVATE satellite_cast)
 
     foreach(cast_test IN ITEMS test_cast_message test_cast_auth_messages
-            test_cast_certificates test_cast_device_auth)
+            test_cast_certificates test_cast_device_auth test_mdns_records
+            test_cast_directory)
         satellite_add_pure_test(${cast_test} tests/${cast_test}.cpp)
         satellite_use_platform_headers(${cast_test})
         target_link_libraries(${cast_test} PRIVATE satellite_cast)
     endforeach()
-    target_compile_definitions(test_cast_certificates PRIVATE
-        CAST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/cast")
+    foreach(cast_test IN ITEMS test_cast_certificates test_mdns_records test_cast_directory)
+        target_compile_definitions(${cast_test} PRIVATE
+            CAST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/cast")
+    endforeach()
 endif()
 if(SATELLITE_FUZZ AND TARGET satellite_cast)
     satellite_add_media_fuzz(fuzz_cast_message ../cast_corpus/message
@@ -2791,7 +2797,9 @@ if(SATELLITE_FUZZ AND TARGET satellite_cast)
     satellite_add_media_fuzz(fuzz_cast_auth ../cast_corpus/auth
         src/core/cast/proto_wire.cpp src/core/cast/device_auth.cpp
         src/net/cast_certificates.cpp src/net/cast_device_auth.cpp src/net/cast_roots.cpp)
-    foreach(cast_fuzz IN ITEMS fuzz_cast_message fuzz_cast_auth)
+    satellite_add_media_fuzz(fuzz_cast_records ../cast_corpus/records
+        src/net/cast_directory.cpp src/net/mdns_protocol.cpp src/net/mdns_records.cpp)
+    foreach(cast_fuzz IN ITEMS fuzz_cast_message fuzz_cast_auth fuzz_cast_records)
         # The standalone driver's main runs under the tests' watch.
         target_link_libraries(${cast_fuzz} PRIVATE satellite_test_watch OpenSSL::Crypto)
     endforeach()

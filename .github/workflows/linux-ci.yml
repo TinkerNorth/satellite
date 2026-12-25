@@ -174,7 +174,7 @@ jobs:
         run: |
           cmake --build build-fuzz -j "$(nproc)" --target fuzz_receiver_dispatch \
             fuzz_media_open fuzz_media_ping fuzz_media_probe_ack fuzz_media_report \
-            fuzz_media_headers fuzz_cast_message fuzz_cast_auth
+            fuzz_media_headers fuzz_cast_message fuzz_cast_auth fuzz_cast_records
 
       - name: Corpus regression (each committed seed exactly once)
         run: |
@@ -182,7 +182,7 @@ jobs:
           for target in open ping probe_ack report headers; do
             "build-fuzz/fuzz_media_${target}" -runs=0 "tests/fuzz/media_corpus/${target}"
           done
-          for target in message auth; do
+          for target in message auth records; do
             "build-fuzz/fuzz_cast_${target}" -runs=0 "tests/fuzz/cast_corpus/${target}"
           done
 
@@ -199,7 +199,7 @@ jobs:
             "build-fuzz/fuzz_media_${target}" -max_total_time=10 -timeout=5 -rss_limit_mb=2048 \
               "/tmp/fuzz-media-${target}" "tests/fuzz/media_corpus/${target}"
           done
-          for target in message auth; do
+          for target in message auth records; do
             mkdir -p "/tmp/fuzz-cast-${target}"
             "build-fuzz/fuzz_cast_${target}" -max_total_time=10 -timeout=5 -rss_limit_mb=2048 \
               "/tmp/fuzz-cast-${target}" "tests/fuzz/cast_corpus/${target}"
