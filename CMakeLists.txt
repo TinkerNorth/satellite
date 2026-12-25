@@ -2766,8 +2766,12 @@ if(TARGET satellite)
         src/core/cast/cast_message.cpp
         src/core/cast/cast_session.cpp
         src/core/cast/device_auth.cpp
+        src/core/cast/ice_lite.cpp
         src/core/cast/platform_messages.cpp
         src/core/cast/receiver_messages.cpp
+        src/core/cast/sha1_hmac.cpp
+        src/core/cast/stun_wire.cpp
+        src/core/cast/webrtc_sdp.cpp
         src/net/cast_certificates.cpp
         src/net/cast_development.cpp
         src/net/cast_device_auth.cpp
@@ -2796,7 +2800,7 @@ if(TARGET satellite)
         test_cast_development test_mdns_records test_cast_directory test_cast_roster
         test_cast_platform_messages test_cast_receiver_messages test_cast_session
         test_socket_wait test_cast_querier test_cast_search test_cast_link test_cast_visit
-        test_cast_control test_cast_host
+        test_cast_control test_cast_host test_webrtc_sdp test_stun_ice
     )
     foreach(cast_test IN LISTS SATELLITE_CAST_TESTS)
         satellite_add_pure_test(${cast_test} tests/${cast_test}.cpp)
@@ -2818,7 +2822,8 @@ if(TARGET satellite)
             test_screen_cast test_lock_laws test_idle_wakeups)
         target_sources(${cast_test} PRIVATE tests/fake_cast_device.cpp)
     endforeach()
-    foreach(cast_test IN ITEMS test_cast_certificates test_mdns_records test_cast_directory)
+    foreach(cast_test IN ITEMS test_cast_certificates test_mdns_records test_cast_directory
+            test_webrtc_sdp)
         target_compile_definitions(${cast_test} PRIVATE
             CAST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/cast")
     endforeach()
@@ -2835,7 +2840,12 @@ if(SATELLITE_FUZZ AND TARGET satellite)
         src/core/cast/proto_wire.cpp src/core/cast/cast_message.cpp src/core/cast/device_auth.cpp
         src/core/cast/platform_messages.cpp src/core/cast/receiver_messages.cpp
         src/core/cast/cast_session.cpp)
-    foreach(cast_fuzz IN ITEMS fuzz_cast_message fuzz_cast_auth fuzz_cast_records fuzz_cast_words)
+    satellite_add_media_fuzz(fuzz_webrtc_sdp ../cast_corpus/sdp
+        src/core/cast/webrtc_sdp.cpp)
+    satellite_add_media_fuzz(fuzz_stun_wire ../cast_corpus/stun
+        src/core/cast/sha1_hmac.cpp src/core/cast/stun_wire.cpp src/core/cast/ice_lite.cpp)
+    foreach(cast_fuzz IN ITEMS fuzz_cast_message fuzz_cast_auth fuzz_cast_records fuzz_cast_words
+            fuzz_webrtc_sdp fuzz_stun_wire)
         # The standalone driver's main runs under the tests' watch.
         target_link_libraries(${cast_fuzz} PRIVATE satellite_test_watch OpenSSL::Crypto)
     endforeach()
