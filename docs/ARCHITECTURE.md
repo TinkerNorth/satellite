@@ -226,6 +226,9 @@ and a thin I/O shell, so the format is unit-testable without a socket or driver:
 | `core/screen/media_wire.{h,cpp}`, `net/media_crypto.{h,cpp}` (the media lane's messages, keys and seals) | `net/screen_sender.cpp`, `net/screen_receiver.cpp` (the lane's two threads), `net/udp_media_socket.cpp` |
 | `core/screen/frame_parity.{h,cpp}` (shard plan, parity rows) | `adapters/screen/gf_kernel.cpp` (the CPU's fastest kernel) |
 | `core/audio/audio_jitter.h` (u16 reorder window, gap/late decisions) | `adapters/audio/opus_codec.cpp` (libopus), `core/mic_worker.cpp` |
+| `platform/windows/screen/win_pcm_convert.{h,cpp}` (ITU-R BS.775 downmix, float32 polyphase resampler, 240-frame chunker) | `platform/windows/screen/wasapi_sound.cpp` (WASAPI loopback) |
+| `core/screen/win_apps_decision.{h,cpp}` (snapshot offer/running table, Steam localization parser, hysteresis) | `platform/windows/screen/win_apps_port.cpp` (`SetWinEventHook`, registry, process watch) |
+| `net/udp_send_batch.h` (equal-size USO run planner) | `net/udp_media_socket.cpp` (`WSASendMsg` USO, System32 `qwave.dll`) |
 
 When adding a wire format, follow this split: put the byte-shaping in a pure
 function and give it a `tests/test_*.cpp` suite.
@@ -250,7 +253,7 @@ Linux-only suites build only there).
 |---|---|
 | Sessions and the hot path | `session_service`, `session_hot_path`, `session_topology`, `hot_table`, `lock_laws`, `tracked_mutex`, `gamepad_mux`, `receiver`, `udp_receive`, `idle_wakeups`, `input_report`, `pointer_frame`, `unknown_token_log`, `wire_stats` |
 | Wire and crypto | `session_crypto`, `pairing`, `pin_rotation`, `byte_order`, `byte_boundaries`, `hex`, `codecs`, `sony_buttons`, `descriptor_json`, `origin_guard` |
-| The PC's screen | `media_wire`, `media_crypto`, `frame_parity`, `send_controller`, `stream_life`, `screen_director`, `picture_link`, `screen_lanes`, `screen_service`, `media_reasons`, `routes_screen`, `screen_sign`, `screen_words`, `web_screen_ui`, `mac_bitstream`, `mac_pattern`, `mac_sound_resampler`, `mac_screen_ports` |
+| The PC's screen | `media_wire`, `media_crypto`, `frame_parity`, `send_controller`, `stream_life`, `screen_director`, `picture_link`, `screen_lanes`, `screen_service`, `media_reasons`, `routes_screen`, `screen_sign`, `screen_words`, `web_screen_ui`, `mac_bitstream`, `mac_pattern`, `mac_sound_resampler`, `mac_screen_ports`, `win_pcm_convert`, `win_apps_decision`, `udp_send_batch`, `win_udp_socket`, `win_screen_ports` |
 | Discovery and identity | `mdns_protocol`, `mdns_rejoin`, `discovery`, `machine_id`, `network_info`, `ipv4_util`, `single_instance` |
 | Routes and the dashboard | `routes_client`, `routes_admin`, `catalog`, `status_json`, `event_stream`, `event_broadcaster`, `dashboard_contract`, `debug_ui_contract`, `update_ui_contract`, `web_ui_perf`, `httplib_idle` |
 | Configuration and logging | `config_json`, `config_store`, `config_patch`, `config_effects`, `json`, `log_queue`, `log_ring`, `log_writer`, `crash_reporting` |

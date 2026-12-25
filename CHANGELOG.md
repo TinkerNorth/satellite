@@ -57,6 +57,13 @@ to 5 are unchanged.
   `IOPMAssertion` display keep-awake.
 - The screen state notice: a heartbeat may carry the screen epoch the client last
   read, and `SCREEN_STATE` (`0x0018`) names the PC's. Both are counted in Debug.
+- **Windows PC sound, apps, keep-awake and media socket:** event-driven WASAPI
+  loopback capture (following default-device switches, skipping Satellite's own
+  virtual pad endpoints, downmixing mono/5.1/7.1 and resampling to 48 kHz stereo
+  in 5 ms blocks), Desktop / Steam Big Picture / Playnite detection, launch and
+  gentle close, `PowerCreateRequest` keep-awake while showing the screen, and
+  Windows UDP Segmentation Offload (`UDP_SEND_MSG_SIZE`) plus System32 qWAVE
+  DSCP CS5 marking per viewer address.
 
 ### Changed
 

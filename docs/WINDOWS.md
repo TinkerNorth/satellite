@@ -184,6 +184,82 @@ backend, and additively a top-level `controllerAudio` object whose `enabled` /
 `mic` / `speaker` / `hapticAudio` say what will actually flow; `GET /api/status`
 carries all five settings.
 
+## PC sound, apps and keep-awake
+
+When screen viewing is enabled, Satellite on Windows provides three host
+adapters alongside the media socket:
+
+- **PC sound (`WasapiSoundPort`)**: captures the default Windows playback
+  device (`eRender`, `eConsole`) through event-driven shared-mode WASAPI
+  loopback on an MMCSS `"Pro Audio"` thread, downmixes mono and surround
+  (5.1 / 7.1, ITU-R BS.775) to stereo float32, resamples to 48 kHz and delivers
+  5 ms (`240`-frame) blocks to the Opus feed. Satellite's own HIDMaestro
+  virtual pad endpoints are skipped via their PnP parent chain so desktop audio
+  is never mirrored from a virtual controller. Default-device switches and
+  format changes are followed through `IMMNotificationClient`. The PC's own
+  speakers keep playing; muting them while streaming is deferred (see
+  [PARITY.md](../tests/PARITY.md)).
+- **Apps (`WinAppsPort`)**: offers Desktop (always running), Steam Big Picture
+  and Playnite when detected, watching changes through `SetWinEventHook`,
+  process handles and a 5 s watchdog backstop. App names, window titles and
+  install paths are never logged.
+  - **Steam Big Picture**: detected from `HKCU\Software\Valve\Steam\SteamPath`,
+    launched and brought forward with `steam://open/bigpicture`, asked to close
+    with `steam://close/bigpicture`. Running means a top-level `SDL_app` window
+    owned by `steamwebhelper.exe` under Steam's folder whose title matches
+    `Steam Big Picture Mode` (or `SP_WindowTitle_BigPicture` read from
+    `steamui\localization\steamui_<lang>-json.js`) or whose rectangle covers a
+    monitor; a hidden window still counts behind a game. Entering is confirmed
+    after 750 ms and leaving after 2.5 s.
+  - **Playnite**: detected from a running Playnite process, the registered
+    `Playnite` URI handler, the Uninstall registry or `%LOCALAPPDATA%\Playnite`.
+    Launched with `Playnite.FullscreenApp.exe --startfullscreen --hidesplashscreen --nolibupdate`,
+    reported running while `Playnite.FullscreenApp.exe` is alive, and asked to
+    close with `--shutdown`.
+- **Keep-awake (`WinKeepAwakePort`)**: holds `PowerRequestDisplayRequired` and
+  `PowerRequestSystemRequired` via `PowerCreateRequest` while a picture is
+  shown and clears both when viewing stops.
+- **Media socket (`UdpMediaSocket`)**: uses runtime-probed `UDP_SEND_MSG_SIZE`
+  (Windows USO via `WSASendMsg`) for runs of equal-size datagrams with
+  automatic fallback to plain `sendto`, and runtime-loaded System32
+  `qwave.dll` (`QOSAddSocketToFlow` with `QOSTrafficTypeAudioVideo`, marking
+  CS5 / DSCP 40) per proven viewer address on the control thread. If the qWAVE
+  service is absent, datagrams are sent unmarked and a single notice is logged.
+
+### Real-PC verification checklist
+
+The Steam, Playnite, WASAPI loopback, qWAVE and USO paths cannot be executed on
+non-Windows build hosts. Verify these first on a real Windows 10/11 machine:
+
+1. **Sound output and hot-switch**: open **Settings → Screen and sound** and
+   confirm `Sound` shows `Ready` with the default playback device's friendly
+   name (or `No sound output` when all outputs are disabled). Switch the
+   Windows default playback device to headphones and back while streaming;
+   confirm audio follows without restarting the stream and silence sends no
+   audio packets. Test with a 44.1 kHz, 48 kHz, 96 kHz and 5.1/7.1 output
+   format, and verify a composite HIDMaestro pad endpoint is ignored.
+2. **Steam Big Picture**: confirm Steam Big Picture appears as `Found` when
+   Steam is installed. Launch it from a Dish client (`steam://open/bigpicture`),
+   verify it transitions to `running` after ~750 ms, launch a game so Big
+   Picture hides behind it and confirm it stays `running`, test with a
+   non-English Steam UI language to confirm `SP_WindowTitle_BigPicture`
+   parsing, and close it (`steam://close/bigpicture`) to verify it exits after
+   ~2.5 s without killing Steam.
+3. **Playnite**: confirm Playnite appears as `Found` across standard and
+   portable installs, launches in fullscreen with splash and library update
+   suppressed, stays `running` while `Playnite.FullscreenApp.exe` lives (and
+   not when only `Playnite.DesktopApp.exe` runs), and closes cleanly via
+   `--shutdown`.
+4. **Concurrent apps and privacy**: run Steam Big Picture and Playnite at the
+   same time and verify both report `running` independently; inspect
+   `%LOCALAPPDATA%\TinkerNorth\Satellite\logs\` and `GET /api/diagnostics` to
+   confirm no audio device name, app name, window title or install path appears.
+5. **Keep-awake and socket marking**: run `powercfg /requests` while a picture
+   is shown (confirm `DISPLAY` and `SYSTEM` requests for `satellite.exe`) and
+   after stopping (confirm both clear). On a LAN capture, confirm USO coalescing
+   delivers frames cleanly and qWAVE marks outgoing packets CS5 (DSCP 40) when
+   the `QWAVE` service is running.
+
 ## Uninstalling
 
 Use **Settings → Apps → Installed Apps → Satellite → Uninstall**, or run
