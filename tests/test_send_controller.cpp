@@ -1054,6 +1054,26 @@ void testViewerBehind() {
     EXPECT(pictures >= size_t{20} * 33); // of 40 a second at the very most
     EXPECT(longest <= 60'000);
 
+    TEST("reports that are lost while it says BEHIND do not make it seem slower than it is");
+    for (const uint64_t silentUs : {50'000U, 100'000U, 200'000U, 400'000U, 800'000U}) {
+        for (uint64_t phase = 0; phase < 4; phase++) {
+            Simulation cut(limits, shape);
+            cut.viewer.decodeUs = 20'000;
+            cut.run(3 * SECOND_US);
+            for (int look = 0; look < 50'000 && !cut.viewer.behind(); look++) cut.run(200);
+            cut.run(1'000 + phase * 2'000);
+            cut.up.shape.loss = 1.0;
+            cut.run(silentUs);
+            cut.up.shape.loss = 0.0;
+            cut.run(SECOND_US);
+            const size_t before = cut.viewer.left().size();
+            cut.run(3 * SECOND_US);
+            const size_t shown = cut.viewer.left().size() - before;
+            EXPECT_TELLING(shown >= size_t{3} * 40, shown << " pictures in 3 s after " << silentUs
+                                                          << " us without a report");
+        }
+    }
+
     TEST("frames that are fewer are not larger");
     EXPECT(sim.largestTarget > 0 && sim.largestTarget <= budgetAt(20 * MBPS));
     sim.largestTarget = 0;

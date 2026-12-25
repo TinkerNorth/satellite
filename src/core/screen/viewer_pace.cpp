@@ -7,33 +7,19 @@ namespace satellite::screen {
 
 namespace {
 
-constexpr uint64_t SLOWEST_US = 1'000'000; // a frame a second, whatever was measured
+constexpr uint32_t US_PER_DECODE_UNIT = 10;
 
 } // namespace
-
-std::optional<uint64_t> ViewerPace::decodeUs(uint64_t nowUs) const noexcept {
-    uint64_t sum = 0;
-    uint64_t count = 0;
-    for (const Sample& sample : samples_) {
-        if (sample.tookUs == 0 || nowUs - sample.atUs > SAMPLE_LASTS_US) continue;
-        sum += sample.tookUs;
-        count++;
-    }
-    if (count == 0) return std::nullopt;
-    return sum / count;
-}
 
 void ViewerPace::turnBehind(uint64_t nowUs) noexcept {
     if (triedUs_ && nowUs - *triedUs_ < KEPT_US) waitUs_ = std::min(waitUs_ * 2, LONGEST_WAIT_US);
     triedUs_.reset();
+    decodeUs_ = 0;
 }
 
 void ViewerPace::turnInTime(uint64_t nowUs) noexcept {
     inTimeUs_ = nowUs;
-    if (const std::optional<uint64_t> took = decodeUs(nowUs)) {
-        const uint64_t apart = std::min(*took + *took / 10, SLOWEST_US);
-        intervalUs_ = std::max(streamUs_, static_cast<uint32_t>(apart));
-    }
+    if (decodeUs_ != 0) intervalUs_ = std::max(streamUs_, decodeUs_ + decodeUs_ / 10);
     if (intervalUs_ > streamUs_) {
         slowed_ = true;
     } else if (slowed_) {
@@ -54,25 +40,13 @@ void ViewerPace::passTime(uint64_t nowUs) noexcept {
     }
 }
 
-void ViewerPace::onReport(uint32_t ackFrame, bool behind, uint64_t nowUs) noexcept {
+void ViewerPace::onReport(bool behind, uint16_t decode10us, uint64_t nowUs) noexcept {
     passTime(nowUs);
-    if (ackFrame > ackFrame_) {
-        ackFrame_ = ackFrame;
-        // Only a decoder with a frame waiting shows how long one takes: any other may
-        // have been waiting for the frame.
-        if (lastMove_ && lastMove_->behind && nowUs > lastMove_->atUs) {
-            samples_[nextSample_] = {nowUs, nowUs - lastMove_->atUs};
-            nextSample_ = (nextSample_ + 1) % samples_.size();
-        }
-        lastMove_ = Move{nowUs, behind};
-    }
-    if (behind == behind_) return;
+    const bool turned = behind != behind_;
     behind_ = behind;
-    if (behind) {
-        turnBehind(nowUs);
-    } else {
-        turnInTime(nowUs);
-    }
+    if (turned && behind) turnBehind(nowUs);
+    if ((turned || behind) && decode10us != 0) decodeUs_ = decode10us * US_PER_DECODE_UNIT;
+    if (turned && !behind) turnInTime(nowUs);
 }
 
 void ViewerPace::onFrameSent(uint64_t orderedUs, uint64_t capturedUs) noexcept {

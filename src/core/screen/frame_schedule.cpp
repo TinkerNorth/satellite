@@ -11,7 +11,7 @@ std::optional<RepairOrder> FrameSchedule::onReport(const ReportMessage& report,
     if (watch_.stopped(nowUs, controller_.roundTripUs())) controller_.resume();
     watch_.onReport(nowUs);
     const std::optional<RepairOrder> repair = controller_.onReport(report, packetNumber, nowUs);
-    pace_.onReport(controller_.ackFrame(), report.behind, nowUs);
+    pace_.onReport(report.behind, report.decode10us, nowUs);
     return repair;
 }
 

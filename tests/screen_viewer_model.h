@@ -112,6 +112,9 @@ class ViewerModel {
     static constexpr uint32_t WAIT_AS_ONE_LEAVES = 2;
     static constexpr uint32_t WAIT_AT_ANY_TIME = 4;
     static constexpr uint64_t BEHIND_AT_MOST_US = 100'000;
+    static constexpr uint32_t HELD_AT_FIRST_AT_MOST = 3;
+    static constexpr size_t DECODE_TIMES = 4;
+    static constexpr uint64_t DECODE_TIME_LASTS_US = 2'000'000;
 
     uint64_t decodeUs = 3'000; // one picture; the next waits for it
     bool decodes = true;       // false: frames arrive and nothing ever leaves
@@ -119,7 +122,9 @@ class ViewerModel {
     // A decoder that returns a picture only once so many later frames were given. A
     // viewer that knows it does not count them as waiting; one that does not finds out.
     void holdBack(uint32_t frames, bool known) {
+        if (holdsBack_ == frames && known && learnt_) return;
         holdsBack_ = frames;
+        learnt_ = known;
         keepsUpWith_ = known ? frames : 0;
     }
 
@@ -192,6 +197,7 @@ class ViewerModel {
         decoded_.clear();
         inside_.clear();
         behind_ = false;
+        oneWaited_ = false;
     }
 
     bool hasDecoded(uint32_t frame) const { return decodedAt_.contains(frame); }
@@ -313,6 +319,7 @@ class ViewerModel {
     void give(uint32_t frame, uint64_t nowUs) {
         freeAtUs_ = std::max(freeAtUs_, nowUs) + decodeUs;
         inside_.push_back({frame, freeAtUs_});
+        givenSinceGuess_ = true;
         if (waiting() >= WAIT_AT_ANY_TIME) turnBehind(true);
     }
 
@@ -323,21 +330,53 @@ class ViewerModel {
 
     void letLeave(uint64_t nowUs) {
         while (inside_.size() > holdsBack_ && inside_[holdsBack_].doneUs <= nowUs) {
-            leftUs_ = std::max(leftUs_, inside_[holdsBack_].doneUs);
+            const uint64_t atUs = std::max(leftUs_, inside_[holdsBack_].doneUs);
+            if (oneWaited_) decodeTimes_.push_back({atUs, atUs - leftUs_});
+            if (decodeTimes_.size() > DECODE_TIMES) decodeTimes_.pop_front();
+            leftUs_ = atUs;
             left_.emplace_back(inside_.front().frame, leftUs_);
             inside_.pop_front();
+            learnWhatItKeeps();
             anyLeft_ = true;
+            oneWaited_ = waiting() != 0;
             if (behind_) reportDue_ = true;
             mostWaitingAsOneLeft = std::max(mostWaitingAsOneLeft, waiting());
             turnBehind(waiting() >= WAIT_AS_ONE_LEAVES);
         }
     }
 
-    // A decoder that returns nothing for so long is not slow: it holds what it holds.
+    // The smallest number seen just after a picture left is what it keeps by its nature.
+    void learnWhatItKeeps() {
+        const auto inside = static_cast<uint32_t>(inside_.size());
+        if (!learnt_) {
+            learnt_ = true;
+            keepsUpWith_ = std::min(inside, HELD_AT_FIRST_AT_MOST);
+        }
+        // It returned one with nothing new to spur it, so it was slow and the guess wrong.
+        if (beforeGuess_ && !givenSinceGuess_) keepsUpWith_ = *beforeGuess_;
+        keepsUpWith_ = std::min(keepsUpWith_, inside);
+        if (beforeGuess_ && keepsUpWith_ <= *beforeGuess_) beforeGuess_.reset();
+    }
+
+    // A decoder that returns nothing for so long is taken to hold what it holds.
     void followBehind(uint64_t nowUs) {
         if (!behind_ || nowUs - leftUs_ <= BEHIND_AT_MOST_US) return;
+        if (!beforeGuess_) beforeGuess_ = keepsUpWith_;
         keepsUpWith_ = static_cast<uint32_t>(inside_.size());
+        givenSinceGuess_ = false;
         turnBehind(false);
+    }
+
+    // The mean of the last times one picture took, in the report's unit; 0: none.
+    uint16_t decode10us(uint64_t nowUs) const {
+        uint64_t sum = 0;
+        uint64_t count = 0;
+        for (const auto& [atUs, tookUs] : decodeTimes_) {
+            if (nowUs - atUs > DECODE_TIME_LASTS_US) continue;
+            sum += tookUs;
+            count++;
+        }
+        return count == 0 ? uint16_t{0} : saturated(sum / count / 10);
     }
 
     void check(const Frame& frame) {
@@ -378,6 +417,7 @@ class ViewerModel {
         for (const auto& run : runs_) longest = std::max(longest, run.second);
         out.maxLossRun = saturated(longest);
         out.pipelineUs = saturated(decodeUs);
+        out.decode10us = decode10us(nowUs);
         out.timingCount = static_cast<uint8_t>(timing_.size());
         std::copy(timing_.begin(), timing_.end(), out.timing.begin());
         out.needKeyframe = needKeyframe_;
@@ -422,6 +462,11 @@ class ViewerModel {
     uint64_t leftUs_ = 0;
     uint32_t holdsBack_ = 0;
     uint32_t keepsUpWith_ = 0;
+    std::optional<uint32_t> beforeGuess_; // what it kept, while a guess stands for it
+    std::deque<std::pair<uint64_t, uint64_t>> decodeTimes_; // when, and how long
+    bool learnt_ = false;
+    bool givenSinceGuess_ = false;
+    bool oneWaited_ = false; // as the last picture left
     bool anyLeft_ = false;
     bool behind_ = false;
 };

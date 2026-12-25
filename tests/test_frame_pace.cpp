@@ -3,6 +3,7 @@
 // changing, and reports that stopped. A case for each sentence of the contract.
 #include "screen_test_support.h"
 
+#include "core/screen/media_wire.h"
 #include "core/screen/report_watch.h"
 #include "core/screen/sent_frames.h"
 #include "core/screen/still_picture.h"
@@ -20,34 +21,32 @@ constexpr uint64_t MS = 1'000;
 constexpr uint64_t SECOND = 1'000 * MS;
 constexpr uint32_t INTERVAL_US = 16'666;
 
-// Reports of a decoder that takes `decodeUs`, each one frame on, all but the last while
-// it is behind.
+// Reports of a decoder that takes `decodeUs`, all but the last while it is behind.
 struct Decoder {
     ViewerPace& pace;
     uint64_t nowUs = SECOND;
-    uint32_t frame = 1;
 
     void behindFor(int pictures, uint64_t decodeUs) {
-        pace.onReport(frame, true, nowUs);
+        pace.onReport(true, 0, nowUs);
         for (int i = 0; i < pictures; i++) {
             nowUs += decodeUs;
-            pace.onReport(++frame, i + 1 < pictures, nowUs);
+            pace.onReport(i + 1 < pictures, static_cast<uint16_t>(decodeUs / 10), nowUs);
         }
     }
     void inTimeUntil(uint64_t untilUs) {
-        for (; nowUs < untilUs; nowUs += 50 * MS) pace.onReport(++frame, false, nowUs);
+        for (; nowUs < untilUs; nowUs += 50 * MS) pace.onReport(false, 0, nowUs);
         nowUs = untilUs;
-        pace.onReport(++frame, false, nowUs);
+        pace.onReport(false, 0, nowUs);
     }
 };
 
-void testLearning() {
+void testDecodeTime() {
     TEST("behind: the newest report decides, on and off");
     ViewerPace pace(INTERVAL_US);
     EXPECT(!pace.behind());
-    pace.onReport(1, true, 0);
+    pace.onReport(true, 0, 0);
     EXPECT(pace.behind());
-    pace.onReport(2, false, 10 * MS);
+    pace.onReport(false, 0, 10 * MS);
     EXPECT(!pace.behind());
 
     TEST("behind: frames are ordered one decode and a tenth apart once it is off");
@@ -65,67 +64,49 @@ void testLearning() {
     EXPECT_EQ(quick.intervalUs(), INTERVAL_US);
     EXPECT(!quick.notBeforeUs(q.nowUs));
 
-    TEST("behind: the time is read between two reports that both moved ackFrame");
-    ViewerPace moved(INTERVAL_US);
-    moved.onReport(5, true, 0);
-    moved.onReport(5, true, 10 * MS); // the 100 ms report, or a gap's
-    moved.onReport(5, true, 25 * MS);
-    moved.onReport(6, true, 30 * MS);
-    moved.onReport(6, false, 35 * MS);
-    EXPECT_EQ(moved.intervalUs(), 33'000U);
+    TEST("behind: the newest time the viewer gave counts, and one that says nothing takes none "
+         "away");
+    ViewerPace newest(INTERVAL_US);
+    newest.onReport(true, 4'000, 0);
+    newest.onReport(true, 3'000, 40 * MS);
+    newest.onReport(true, 0, 60 * MS);
+    newest.onReport(false, 0, 80 * MS);
+    EXPECT_EQ(newest.intervalUs(), 33'000U);
+    ViewerPace last(INTERVAL_US);
+    last.onReport(true, 4'000, 0);
+    last.onReport(false, 3'000, 40 * MS); // the report that ends it counts too
+    EXPECT_EQ(last.intervalUs(), 33'000U);
 
-    TEST("behind: only when the earlier of the two said so");
-    ViewerPace idle(INTERVAL_US);
-    idle.onReport(5, false, 0);
-    idle.onReport(6, true, 500 * MS); // it waited for the frame, not for the decoder
-    idle.onReport(6, false, 510 * MS);
-    EXPECT_EQ(idle.intervalUs(), INTERVAL_US);
+    TEST("behind: when reports come says nothing about the decoder");
+    ViewerPace held(INTERVAL_US);
+    held.onReport(true, 2'000, 0);
+    held.onReport(true, 2'000, 900 * MS);
+    held.onReport(false, 2'000, 1'800 * MS);
+    EXPECT_EQ(held.intervalUs(), 22'000U);
 
-    TEST("behind: one raised with no picture leaving starts no measurement");
-    ViewerPace four(INTERVAL_US);
-    four.onReport(5, false, 0);
-    four.onReport(5, true, 80 * MS); // four wait
-    four.onReport(6, true, 200 * MS);
-    EXPECT_EQ(four.intervalUs(), INTERVAL_US);
-    four.onReport(7, false, 230 * MS);
-    EXPECT_EQ(four.intervalUs(), 33'000U);
+    TEST("behind: a time from before it is not taken for this one");
+    ViewerPace before(INTERVAL_US);
+    before.onReport(true, 4'000, 0);
+    before.onReport(false, 0, 40 * MS);
+    before.onReport(false, 0, 40 * MS + SECOND);
+    EXPECT_EQ(before.intervalUs(), INTERVAL_US);
+    before.onReport(false, 9'000, 2 * SECOND);
+    before.onReport(true, 0, 9 * SECOND);
+    before.onReport(false, 0, 9 * SECOND + 50 * MS);
+    EXPECT_EQ(before.intervalUs(), INTERVAL_US);
 
-    TEST("behind: nothing learned, nothing changed");
+    TEST("behind: no time given, nothing changed");
     ViewerPace nothing(INTERVAL_US);
-    nothing.onReport(5, true, 0);
-    nothing.onReport(5, false, 50 * MS);
+    nothing.onReport(true, 0, 0);
+    nothing.onReport(false, 0, 50 * MS);
     EXPECT_EQ(nothing.intervalUs(), INTERVAL_US);
     EXPECT(!nothing.notBeforeUs(60 * MS));
-}
 
-void testMean() {
-    TEST("behind: the mean is of the last four times");
-    ViewerPace pace(INTERVAL_US);
-    uint64_t now = 0;
-    uint32_t frame = 1;
-    pace.onReport(frame, true, now);
-    for (const uint64_t took : {500, 500, 20, 30, 40, 50}) {
-        now += took * MS;
-        pace.onReport(++frame, true, now);
-    }
-    pace.onReport(frame, false, now + MS);
-    EXPECT_EQ(pace.intervalUs(), 38'500U);
-
-    TEST("behind: a time is forgotten after two seconds");
-    ViewerPace old(INTERVAL_US);
-    old.onReport(1, true, 0);
-    old.onReport(2, true, 100 * MS);
-    old.onReport(2, true, 2050 * MS);
-    old.onReport(3, true, 2060 * MS); // took 1,960 ms
-    old.onReport(3, true, 2090 * MS);
-    old.onReport(3, false, 2101 * MS);       // the first is over two seconds old now
-    EXPECT_EQ(old.intervalUs(), 1'000'000U); // and nothing is ever slower than a second
-    ViewerPace both(INTERVAL_US);
-    both.onReport(1, true, 0);
-    both.onReport(2, true, 100 * MS);
-    both.onReport(3, true, 140 * MS);
-    both.onReport(3, false, 2120 * MS);
-    EXPECT_EQ(both.intervalUs(), 44'000U);
+    TEST("behind: the longest time a report can give");
+    ViewerPace longest(INTERVAL_US);
+    longest.onReport(true, REPORT_FIELD_SATURATED, 0);
+    longest.onReport(false, REPORT_FIELD_SATURATED, 50 * MS);
+    EXPECT_EQ(longest.intervalUs(), 720'885U);
 }
 
 void testTries() {
@@ -179,7 +160,7 @@ void testTries() {
     c.behindFor(3, 25 * MS);
     for (int round = 0; round < 4; round++) {
         c.inTimeUntil(c.nowUs + 900 * MS);
-        c.behindFor(5, 40 * MS);                // four times read, which is all it keeps
+        c.behindFor(5, 40 * MS);
         EXPECT_EQ(again.intervalUs(), 44'000U); // what the new reports say
     }
     c.inTimeUntil(c.nowUs + SECOND - MS);
@@ -189,8 +170,8 @@ void testTries() {
 
     TEST("BEHIND after a try with nothing learned: the try goes on");
     c.inTimeUntil(c.nowUs + 3 * SECOND);
-    again.onReport(c.frame, true, c.nowUs);
-    again.onReport(c.frame, false, c.nowUs + 10 * MS);
+    again.onReport(true, 0, c.nowUs);
+    again.onReport(false, 0, c.nowUs + 10 * MS);
     EXPECT_EQ(again.intervalUs(), INTERVAL_US);
     EXPECT(again.slowed());
     c.nowUs += 10 * MS;
@@ -201,22 +182,21 @@ void testTries() {
 void testSlowed() {
     TEST("slowed: a stall that led to no spacing is none");
     ViewerPace pace(INTERVAL_US);
-    pace.onReport(5, false, 0);
-    pace.onReport(5, true, 20 * MS);
+    pace.onReport(false, 0, 0);
+    pace.onReport(true, 0, 20 * MS);
     EXPECT(!pace.slowed());
-    pace.onReport(5, false, 50 * MS);
+    pace.onReport(false, 0, 50 * MS);
     EXPECT(!pace.slowed());
 
     TEST("slowed: from the first spacing on, through a failed try, BEHIND or not");
     Decoder d{pace};
-    d.frame = 6;
     d.behindFor(3, 25 * MS);
     EXPECT(pace.slowed());
     d.inTimeUntil(d.nowUs + SECOND);
     EXPECT_EQ(pace.intervalUs(), INTERVAL_US);
     EXPECT(pace.slowed());
     d.inTimeUntil(d.nowUs + 2 * SECOND);
-    pace.onReport(d.frame, true, d.nowUs);
+    pace.onReport(true, 0, d.nowUs);
     EXPECT(pace.slowed());
     d.behindFor(3, 25 * MS);
     EXPECT(pace.slowed());
@@ -360,8 +340,7 @@ void testSentInTheLastSecond() {
 
 int main() {
     return satellite::test::runMain("test_frame_pace", [] {
-        testLearning();
-        testMean();
+        testDecodeTime();
         testTries();
         testSlowed();
         testOrders();
