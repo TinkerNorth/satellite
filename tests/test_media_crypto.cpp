@@ -9,6 +9,7 @@
 #include "core/screen/send_controller.h"
 #include "fixtures/screen-vectors/screen_vectors.h"
 #include "net/media_crypto.h"
+#include "test_env.h"
 #include "test_util.h"
 
 #include <algorithm>
@@ -348,9 +349,10 @@ int main() {
     return satellite::test::runMain("test_media_crypto", [] {
         if (sodium_init() < 0) return 1;
         // A lane whose runner has AES says so, and then a skip is a failure.
-        const char* const mustRunAes = std::getenv("SATELLITE_TEST_CPU_HAS_AES");
+        const bool mustRunAes =
+            satellite::test::environmentValue("SATELLITE_TEST_CPU_HAS_AES").has_value();
         TEST("AES-256-GCM runs wherever the runner is said to have it");
-        EXPECT(aes256GcmAvailable() || mustRunAes == nullptr || *mustRunAes == '\0');
+        EXPECT(aes256GcmAvailable() || !mustRunAes);
         if (!aes256GcmAvailable()) {
             std::printf("  AES-256-GCM: not on this CPU, so its vectors are skipped\n");
         }

@@ -2,6 +2,7 @@
 #include "test_watch.h"
 
 #include "../src/core/checked_io.h"
+#include "test_env.h"
 
 #include <algorithm>
 #include <array>
@@ -286,10 +287,10 @@ void printFrames(const Frames& frames) {
 
 #endif
 
-std::chrono::milliseconds limitFromEnvironment() noexcept {
-    const char* const said = std::getenv("SATELLITE_TEST_STUCK_AFTER_MS");
-    if (said == nullptr || *said == '\0') return STUCK_AFTER;
-    return std::chrono::milliseconds(std::max(0L, std::strtol(said, nullptr, 10)));
+std::chrono::milliseconds limitFromEnvironment() {
+    const std::optional<std::string> said = environmentValue("SATELLITE_TEST_STUCK_AFTER_MS");
+    if (!said) return STUCK_AFTER;
+    return std::chrono::milliseconds(std::max(0L, std::strtol(said->c_str(), nullptr, 10)));
 }
 
 } // namespace

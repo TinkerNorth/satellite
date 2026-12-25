@@ -10,6 +10,7 @@
 #include "net/udp_media_socket.h"
 #include "picture_port_duties.h"
 #include "screen_lane_viewer.h"
+#include "test_env.h"
 #include "test_util.h"
 
 #include <sodium.h>
@@ -557,10 +558,10 @@ void testRealSocketNeverBlocks() {
     // A machine of the test's own network that is not there, where one is known: the
     // only receiver behind which a system keeps what it was given. On loopback the
     // datagrams are the receiver's the moment they are sent, and are dropped there.
-    const char* absent = std::getenv("SATELLITE_TEST_ABSENT_NEIGHBOUR");
+    const auto absent = satellite::test::environmentValue("SATELLITE_TEST_ABSENT_NEIGHBOUR");
     const TestSocket deaf;
     MediaAddress to = loopback(deaf.port());
-    if (absent != nullptr) to.ipv4 = inet_addr(absent);
+    if (absent) EXPECT_EQ(inet_pton(AF_INET, absent->c_str(), &to.ipv4), 1);
     const Bytes payload(1'200, 7);
     std::vector<OutgoingDatagram> run(32, OutgoingDatagram{to, payload});
     bool full = false;
@@ -575,7 +576,7 @@ void testRealSocketNeverBlocks() {
     std::cout << "    room " << ours.sendBufferBytes() << ", full " << full << ", unsent at most "
               << mostUnsent << (ours.unsentBytes() ? "" : " (no count here)") << "\n";
     EXPECT(longest < 1s);
-    if (absent != nullptr) {
+    if (absent) {
         EXPECT(full);
         EXPECT(mostUnsent > 0);
         EXPECT(!ours.waitForRoom(0us));

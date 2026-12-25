@@ -101,8 +101,8 @@ void testToken() {
     sizes.onProbeSent(PUT_FROM, probe(1), UNPADDED_PROBE_BYTES, 0);
     sizes.onProbeSent(PUT_FROM, probe(2), 1472, 0);
     sizes.onProbeSent(PUT_FROM, probe(3), 1472, 0);
-    const auto told = [&](uint16_t id, uint16_t bytes) {
-        const auto proof = sizes.onProbeAck(PUT_FROM, answer(id, bytes), MS);
+    const auto told = [&sizes](uint16_t probeId, uint16_t arrived) {
+        const auto proof = sizes.onProbeAck(PUT_FROM, answer(probeId, arrived), MS);
         return proof ? int{proof->datagramBytes} : -1;
     };
     EXPECT_EQ(told(1, 1472), 40);

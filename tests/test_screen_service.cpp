@@ -434,9 +434,9 @@ void testLostSoundStaysQuiet() {
 }
 
 void testSoundThatFails() {
-    using Break = BreakableSound::Break;
-    for (const Break how : {Break::Refuses, Break::FailsLater}) {
-        TEST(how == Break::Refuses
+    using SoundBreak = BreakableSound::Break;
+    for (const SoundBreak how : {SoundBreak::Refuses, SoundBreak::FailsLater}) {
+        TEST(how == SoundBreak::Refuses
                  ? "sound that cannot start: the picture goes on, and the state and the operator "
                    "know"
                  : "sound that stops by itself: the same");
@@ -454,7 +454,7 @@ void testSoundThatFails() {
 
         TEST("the next write that asks for it tries again");
         const uint32_t tried = host.sound.starts;
-        host.sound.how = Break::No;
+        host.sound.how = SoundBreak::No;
         EXPECT(phone.play() == ScreenAnswer::Ok);
         EXPECT(phone.hears());
         EXPECT(host.sound.starts > tried);
@@ -462,7 +462,7 @@ void testSoundThatFails() {
         EXPECT(host.screen.overview().soundUnavailable.empty());
 
         TEST("the log has the platform's number and none of its words");
-        EXPECT(host.log.has(how == Break::Refuses ? "(-10863)" : "(-66748)"));
+        EXPECT(host.log.has(how == SoundBreak::Refuses ? "(-10863)" : "(-66748)"));
         EXPECT(!host.log.has("canary"));
     }
 }
