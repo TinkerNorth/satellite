@@ -19,8 +19,11 @@
 #include <openssl/rsa.h>
 #include <openssl/x509v3.h>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <string>
@@ -42,13 +45,33 @@ inline net::KeyHandle makeKey(unsigned bits = 2048) {
     return key;
 }
 
-// RSASSA-PKCS1-v1_5.
+// What a signature holds: the digest, with the name of its kind (RFC 8017, section 9.2).
+inline Bytes digestInfo(const EVP_MD* kind, ByteView data) {
+    std::array<unsigned char, EVP_MAX_MD_SIZE> hash{};
+    unsigned int size = 0;
+    must(EVP_Digest(data.data(), data.size(), hash.data(), &size, kind, nullptr) == 1);
+    const net::OpensslHandle<X509_SIG, X509_SIG_free> info(X509_SIG_new());
+    X509_ALGOR* algorithm = nullptr;
+    ASN1_OCTET_STRING* digest = nullptr;
+    X509_SIG_getm(info.get(), &algorithm, &digest);
+    must(X509_ALGOR_set0(algorithm, OBJ_nid2obj(EVP_MD_get_type(kind)), V_ASN1_NULL, nullptr) == 1);
+    must(ASN1_OCTET_STRING_set(digest, hash.data(), static_cast<int>(size)) == 1);
+    Bytes out(static_cast<size_t>(i2d_X509_SIG(info.get(), nullptr)));
+    unsigned char* at = out.data();
+    must(i2d_X509_SIG(info.get(), &at) > 0);
+    return out;
+}
+
+// RSASSA-PKCS1-v1_5. OpenSSL is not told which digest it is: its settings may forbid that a
+// signature has SHA-1, as Fedora's do.
 inline Bytes signedWith(EVP_PKEY* key, DigestKind digest, ByteView data) {
-    const net::OpensslHandle<EVP_MD_CTX, EVP_MD_CTX_free> context(EVP_MD_CTX_new());
+    const Bytes info = digestInfo(digest(), data);
+    const net::KeyContextHandle context(EVP_PKEY_CTX_new(key, nullptr));
+    must(EVP_PKEY_sign_init(context.get()) == 1);
+    must(EVP_PKEY_CTX_set_rsa_padding(context.get(), RSA_PKCS1_PADDING) == 1);
     auto size = static_cast<size_t>(EVP_PKEY_get_size(key));
     Bytes out(size);
-    must(EVP_DigestSignInit(context.get(), nullptr, digest(), nullptr, key) == 1);
-    must(EVP_DigestSign(context.get(), out.data(), &size, data.data(), data.size()) == 1);
+    must(EVP_PKEY_sign(context.get(), out.data(), &size, info.data(), info.size()) == 1);
     out.resize(size);
     return out;
 }
@@ -86,6 +109,25 @@ inline void nameIt(X509* certificate, const std::string& subject, const std::str
     must(X509_set_issuer_name(certificate, named(issuer).get()) == 1);
 }
 
+// The same certificate signed with SHA-1, in place of SHA-256. The name of the algorithm
+// stands in it twice, and the signature at its end.
+inline void signWithSha1(Bytes& der, size_t signedSize, EVP_PKEY* issuerKey) {
+    constexpr uint8_t SHA256_WITH_RSA[] = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B};
+    constexpr uint8_t SHA1_WITH_RSA[] = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05};
+    int names = 0;
+    auto at = der.begin();
+    while ((at = std::search(at, der.end(), std::begin(SHA256_WITH_RSA),
+                             std::end(SHA256_WITH_RSA))) != der.end()) {
+        at = std::copy(std::begin(SHA1_WITH_RSA), std::end(SHA1_WITH_RSA), at);
+        names++;
+    }
+    must(names == 2);
+    constexpr size_t HEADER = 4; // of the whole: its tag and its length
+    const Bytes signature =
+        signedWith(issuerKey, EVP_sha1, ByteView(der).subspan(HEADER, signedSize));
+    std::copy(signature.rbegin(), signature.rend(), der.rbegin());
+}
+
 // A certificate for `key`, signed by `issuerKey`, as DER.
 inline Bytes issue(const Recipe& recipe, EVP_PKEY* key, const std::string& issuer,
                    EVP_PKEY* issuerKey) {
@@ -108,11 +150,16 @@ inline Bytes issue(const Recipe& recipe, EVP_PKEY* key, const std::string& issue
         must(extension != nullptr);
         must(X509_add_ext(certificate, extension.get(), -1) == 1);
     }
-    must(X509_sign(certificate, issuerKey, recipe.digest()) > 0);
+    const bool withSha1 = recipe.digest == EVP_sha1;
+    must(X509_sign(certificate, issuerKey, withSha1 ? EVP_sha256() : recipe.digest()) > 0);
     const int size = i2d_X509(certificate, nullptr);
     Bytes der(static_cast<size_t>(size > 0 ? size : 0));
     unsigned char* at = der.data();
     must(i2d_X509(certificate, &at) == size);
+    if (withSha1) {
+        const int signedSize = i2d_re_X509_tbs(certificate, nullptr);
+        signWithSha1(der, static_cast<size_t>(signedSize), issuerKey);
+    }
     return der;
 }
 
