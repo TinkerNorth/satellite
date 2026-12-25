@@ -248,6 +248,15 @@ void itCloses(const Keys& keys) {
     tv.goSilent();
     pc.control.close(); // the watch over every test ends one that never returns
     EXPECT(!pc.control.picture(device.ref) && pc.endings().empty());
+
+    TEST("who sends the picture has somebody to answer for as long as this is there, no longer");
+    std::shared_ptr<RecordedMedia> media;
+    {
+        const Pc other(keys);
+        media = other.media;
+        EXPECT(media->listener() == &other.control);
+    }
+    EXPECT(media->listener() == nullptr);
 }
 
 } // namespace

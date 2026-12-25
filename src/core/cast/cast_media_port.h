@@ -37,7 +37,8 @@ class ICastAnswers {
 class ICastMedia {
   public:
     virtual ~ICastMedia() = default;
-    // Before anything else, and with null once nobody listens any more.
+    // Before anything else, and with null once nobody listens any more: when that returns, no
+    // call of its is under way, and none comes.
     virtual void listen(ICastAnswers* answers) = 0;
     // It takes the place of one offered before.
     virtual void takeOffer(screen::CastRef device, const OfferedStream& stream) = 0;
