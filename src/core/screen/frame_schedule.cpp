@@ -2,6 +2,7 @@
 #include "core/screen/frame_schedule.h"
 
 #include <algorithm>
+#include <utility>
 
 namespace satellite::screen {
 
@@ -11,16 +12,22 @@ std::optional<RepairOrder> FrameSchedule::onReport(const ReportMessage& report,
     if (watch_.stopped(nowUs, controller_.roundTripUs())) controller_.resume();
     watch_.onReport(nowUs);
     const std::optional<RepairOrder> repair = controller_.onReport(report, packetNumber, nowUs);
+    start_.onReport(controller_.ackFrame());
     pace_.onReport(report.behind, report.decode10us, nowUs);
     return repair;
 }
 
 void FrameSchedule::onFrameSent(const SentFlight& flight, bool changed, uint64_t orderedUs,
                                 uint64_t capturedUs) noexcept {
+    // A picture's first frame meets a new decoder, and so does the keyframe one asked for.
+    // Any other keyframe answers a loss, and the decoder runs.
+    const bool asked = flight.refFrame == 0 && controller_.keyframeAsked();
+    start_.onFrameSent(flight.frame, asked || !std::exchange(anySent_, true), orderedUs);
     controller_.onFlightStarted(flight);
     pace_.onFrameSent(orderedUs, capturedUs);
     still_.onFrameSent({flight.frame, flight.refFrame}, changed, flight.firstSendUs);
     leftOutUs_.reset();
+    nextSinceUs_.reset();
 }
 
 void FrameSchedule::onFrameLeftOut(uint64_t nowUs) noexcept {
@@ -30,6 +37,13 @@ void FrameSchedule::onFrameLeftOut(uint64_t nowUs) noexcept {
 
 FrameSchedule::Due FrameSchedule::due(uint32_t datagramLimit, bool blocked,
                                       uint64_t nowUs) noexcept {
+    const Due out = decide(datagramLimit, blocked, nowUs);
+    if (out.order.kind == FrameKind::Skip) nextSinceUs_.reset();
+    return out;
+}
+
+FrameSchedule::Due FrameSchedule::decide(uint32_t datagramLimit, bool blocked,
+                                         uint64_t nowUs) noexcept {
     Due out;
     const auto askAt = [&](uint64_t us) {
         out.askAgainUs = std::min(out.askAgainUs.value_or(us), us);
@@ -46,6 +60,11 @@ FrameSchedule::Due FrameSchedule::due(uint32_t datagramLimit, bool blocked,
     const bool asked = order.kind == FrameKind::Keyframe && controller_.keyframeAsked();
     if (!asked) {
         if (pace_.behind()) return out;
+        const std::optional<uint64_t> startsUs = start_.notBeforeUs();
+        if (startsUs && nowUs < *startsUs) {
+            askAt(*startsUs);
+            return out;
+        }
         const std::optional<uint64_t> notBeforeUs = pace_.notBeforeUs(nowUs);
         if (notBeforeUs && nowUs < *notBeforeUs) {
             askAt(*notBeforeUs);
@@ -59,9 +78,13 @@ FrameSchedule::Due FrameSchedule::due(uint32_t datagramLimit, bool blocked,
     }
     if (order.kind == FrameKind::Predicted && !blocked) {
         // Half an interval more than the next picture takes, as for a still one.
-        const std::optional<uint64_t> repeatUs =
+        std::optional<uint64_t> repeatUs =
             leftOutUs_ ? std::optional(*leftOutUs_ + intervalUs_ + intervalUs_ / 2)
                        : still_.repeatDueUs(controller_.ackFrame());
+        // Frames that were held back are not a picture that stopped either: a new one may
+        // wait, and as a repeat it would be given next to no bytes.
+        if (!nextSinceUs_) nextSinceUs_ = nowUs;
+        if (repeatUs) repeatUs = std::max(*repeatUs, *nextSinceUs_ + intervalUs_ / 2);
         if (repeatUs && nowUs >= *repeatUs) {
             order.kind = FrameKind::Again;
         } else if (repeatUs) {

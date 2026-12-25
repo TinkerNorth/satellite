@@ -144,7 +144,7 @@ void SendController::judgeAnswer(bool empty, uint64_t nowUs) noexcept {
     const bool enough = answers_ >= ANSWERS_JUDGED;
     slot = nowUs;
     answers_++;
-    emptyAnswers_ = ((emptyAnswers_ << 1) | (empty ? 1U : 0U)) & JUDGED;
+    emptyAnswers_ = ((emptyAnswers_ << 1U) | (empty ? 1U : 0U)) & JUDGED;
     // Judged as it gives nothing: one that had to warm up and gives frames now is well.
     if (!empty || !enough || nowUs - oldestUs > ENCODER_FAILS_US) return;
     if (2 * static_cast<uint32_t>(std::popcount(emptyAnswers_)) >= ANSWERS_JUDGED) {

@@ -2330,7 +2330,7 @@ one owner at a time.
 | `core/screen/path_estimator` | What the viewer's reports say about the path |
 | `core/screen/rate_control` | The bitrate, and the parity in a flight |
 | `core/screen/send_controller` | What the next frame is, and what answers a gap |
-| `core/screen/frame_schedule` | When a frame may be ordered: `report_watch`, `viewer_pace` and `still_picture` over the controller |
+| `core/screen/frame_schedule` | When a frame may be ordered: `report_watch`, `viewer_pace`, `decoder_start` and `still_picture` over the controller |
 | `core/screen/proven_address` | Where a stream may be sent, and which address gets a PROBE |
 | `core/screen/sound_route.h` | Where the sound goes when the picture moves, stops or is lost |
 | `core/screen/stream_life` | One stream from its offer to its last END |
@@ -2375,14 +2375,15 @@ even when no frame completes to say so.
 
 ### When a frame is ordered
 
-`FrameSchedule` asks four rules in this order, and the first that says no wins:
+`FrameSchedule` asks five rules in this order, and the first that says no wins:
 
 | Rule | Numbers | Reason |
 |---|---|---|
 | Reports come | none for 250 ms and a round trip: no frame is ordered. The first report after that brings a frame that predicts from one the viewer has, or a keyframe | Without reports nobody knows what the path does. Until a report measured the round trip, the proof of the address did |
-| The viewer keeps up | none while BEHIND is on. After it the interval is what the decoder took and a tenth, a frame a second at the slowest, and after 1 s in time the stream's own is tried again. BEHIND within 5 s of that doubles the wait, to 32 s at most | A decoder slower than the stream collects frames, and each one it holds is delay. Most are slow for a moment, so the way back is one step; a slow one for good fails a try about every 32 s. Where nothing was measured after a failed try, the try goes on |
+| The viewer keeps up | none while BEHIND is on. After it the interval is what the viewer says one decode takes and a tenth, never under the stream's own, and after 1 s in time the stream's own is tried again. BEHIND within 5 s of that doubles the wait, to 32 s at most | A decoder slower than the stream collects frames, and each one it holds is delay. Most are slow for a moment, so the way back is one step; a slow one for good fails a try about every 32 s. Where nothing was measured after a failed try, the try goes on |
+| The decoder has started | from the picture's first frame, and from a keyframe the viewer asked for, until `ackFrame` reaches it: eight frames as usual, then one each 50 ms | A decoder can take 400 ms for its first picture, and says nothing meanwhile. Not eight and then none: one that holds more by its nature would never return any |
 | The controller has one | its spacing of keyframes and refused frames | See above |
-| The picture is still | the same picture again until `ackFrame` reaches the frame that showed the last change, 16 times at most. The first comes after one and a half intervals | A decoder may hold a picture until later ones arrive. Half an interval more, so that a frame a little late is not held up by a repeat |
+| The picture is still | the same picture again until `ackFrame` reaches the frame that showed the last change, 16 times at most. The first comes after one and a half intervals, and not before an ordinary order has stood for half of one | A decoder may hold a picture until later ones arrive. Half an interval more, so that a frame a little late is not held up by a repeat, and a picture that moves is not sent as one because its frames are far apart |
 
 An encoder that returns nothing, or a frame too large to send, is asked for a keyframe
 again, a little later each time and, when it was too large, at half the size. After 8 in

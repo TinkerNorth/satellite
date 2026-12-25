@@ -102,6 +102,7 @@ class Simulation {
     uint32_t framesSent = 0;
     uint32_t newestChange = 0; // the frame that shows the last picture that was new
     uint32_t repeats = 0;
+    uint32_t newAsAgain = 0; // new pictures the encoder was told to spend next to nothing on
     uint32_t idles = 0;
     uint32_t largestTarget = 0; // asked of the encoder for anything but a keyframe
     uint32_t reports = 0;
@@ -197,7 +198,7 @@ class Simulation {
         const bool changed = std::exchange(unshown_, false);
         schedule.onFrameSent(flight, changed, orderedUs_, capturedUs_);
         if (!socketBlocked) controller.onFlightLeft();
-        if (order.kind == FrameKind::Again) repeats++;
+        if (order.kind == FrameKind::Again) (changed ? newAsAgain : repeats)++;
         if (changed) newestChange = order.frame;
         if (!keyframe) largestTarget = std::max(largestTarget, order.targetBytes);
         EXPECT(flight.parityShards <= std::max(flight.plan.dataShards, 2 * flight.plan.blocks));
@@ -1117,7 +1118,8 @@ void testNoReportsNoFrames() {
     Simulation mute(limitsAt(60, 30 * MBPS), PathShape{});
     mute.up.shape.loss = 1.0;
     mute.run(5 * SECOND_US);
-    EXPECT(mute.framesSent >= 15 && mute.framesSent <= 17);
+    // Eight as they come, and the rest 50 ms apart: its decoder has shown nothing.
+    EXPECT_TELLING(mute.framesSent >= 10 && mute.framesSent <= 12, mute.framesSent << " frames");
 }
 
 // Bytes asked of the encoder for one frame at the stream's rate.
@@ -1172,6 +1174,17 @@ void testViewerBehind() {
             EXPECT_TELLING(shown >= size_t{3} * 40, shown << " pictures in 3 s after " << silentUs
                                                           << " us without a report");
         }
+    }
+
+    TEST("a picture that moves is not taken for a still one because its frames are far apart");
+    for (const uint64_t decodeUs : {25'000U, 40'000U, 90'000U}) {
+        Simulation moving(limits, shape);
+        moving.viewer.decodeUs = decodeUs;
+        moving.run(10 * SECOND_US);
+        EXPECT_TELLING(moving.newAsAgain == 0, moving.newAsAgain << " of " << moving.framesSent);
+        moving.picturesChange = false;
+        moving.run(2 * SECOND_US);
+        EXPECT(moving.viewer.newestLeft() >= moving.newestChange);
     }
 
     TEST("frames that are fewer are not larger");
@@ -1243,6 +1256,133 @@ void testViewerBehind() {
     EXPECT(holds.viewer.newestDecoded() + 4 >= holds.framesSent);
 }
 
+// How long after `fromUs` the first picture left the decoder.
+uint64_t firstPictureUs(const Simulation& sim, uint64_t fromUs) {
+    for (const auto& [frame, atUs] : sim.viewer.left()) {
+        if (atUs >= fromUs) return atUs - fromUs;
+    }
+    return UINT64_MAX;
+}
+
+void testDecoderStarts() {
+    PathShape shape;
+    shape.bitsPerSecond = 200 * MBPS;
+    shape.delayUs = 5'000;
+    const auto limitsOf = [](uint32_t fps) {
+        SendLimits limits = limitsAt(fps, 20 * MBPS);
+        limits.bitrate.capBps = 20 * MBPS;
+        return limits;
+    };
+    for (const uint32_t fps : {60U, 120U}) {
+        TEST("a decoder that takes 400 ms for its first picture finds no pile behind it");
+        Simulation slow(limitsOf(fps), shape, 4);
+        slow.viewer.startUs = 400'000;
+        slow.run(2 * SECOND_US);
+        EXPECT_TELLING(slow.viewer.mostInside <= 16,
+                       slow.viewer.mostInside << " frames at " << fps << " a second");
+        EXPECT(firstPictureUs(slow, 0) < 450'000);
+        EXPECT_EQ(slow.newAsAgain, 0U);
+        const uint32_t before = slow.framesSent;
+        slow.run(SECOND_US);
+        EXPECT(slow.framesSent - before >= fps - 1);
+
+        TEST("one that holds many pictures back still returns its first within a second");
+        Simulation holds(limitsOf(fps), shape, 4);
+        holds.viewer.startUs = 60'000;
+        holds.viewer.holdBack(16, false);
+        holds.run(2 * SECOND_US);
+        EXPECT(firstPictureUs(holds, 0) < SECOND_US);
+
+        TEST("one that needs less than eight waits for nothing");
+        Simulation few(limitsOf(fps), shape, 4);
+        few.viewer.startUs = 60'000;
+        few.viewer.holdBack(4, false);
+        few.run(SECOND_US);
+        const uint64_t fourLaterUs = 4 * SECOND_US / fps;
+        EXPECT(firstPictureUs(few, 0) < std::max<uint64_t>(fourLaterUs, 75'000) + 20'000);
+
+        TEST("a decoder that starts over in mid-stream gets the same start");
+        slow.viewer.mostInside = 0;
+        const uint64_t lostUs = slow.nowUs;
+        slow.viewer.loseDecoder();
+        slow.run(2 * SECOND_US);
+        EXPECT_EQ(slow.keyframesUs.size(), size_t{2});
+        EXPECT_TELLING(slow.viewer.mostInside <= 16,
+                       slow.viewer.mostInside << " frames at " << fps << " a second");
+        EXPECT(firstPictureUs(slow, lostUs + 100'000) < 700'000);
+    }
+
+    TEST("the ninth frame waits for 50 ms, until the first one left the decoder");
+    const SendLimits limits = limitsOf(60);
+    const auto start = [&limits](uint32_t frames) {
+        FrameSchedule schedule(limits, 0, Simulation::watchFrom(0, 200'000));
+        for (uint32_t frame = 1; frame <= frames; frame++) {
+            SentFlight flight;
+            flight.frame = frame;
+            flight.refFrame = frame - 1;
+            flight.plan = planFrame(8'000, SHARD_LIMIT_START);
+            flight.firstSendUs = uint64_t{frame} * 16'666;
+            flight.lastPacketNumber = uint64_t{frame} * 10;
+            schedule.onFrameSent(flight, true, flight.firstSendUs, flight.firstSendUs);
+            schedule.controller().onFlightLeft();
+        }
+        return schedule;
+    };
+    ReportMessage report;
+    report.receivedPackets = 1;
+    report.highestFrame = 8;
+    report.highestPacket = 80;
+    report.holdUs = REPORT_FIELD_SATURATED;
+    EXPECT(start(7).due(1200, false, 130'000).order.kind == FrameKind::Predicted);
+    FrameSchedule eight = start(8);
+    const uint64_t eighthUs = uint64_t{8} * 16'666;
+    const FrameSchedule::Due held = eight.due(1200, false, eighthUs + 49'999);
+    EXPECT(held.order.kind == FrameKind::Skip && held.askAgainUs == eighthUs + 50'000);
+    EXPECT(eight.due(1200, false, eighthUs + 50'000).order.kind != FrameKind::Skip);
+    report.ackFrame = 1;
+    eight.onReport(report, 0, eighthUs + 10'000);
+    EXPECT(eight.due(1200, false, eighthUs + 10'000).order.kind == FrameKind::Predicted);
+
+    TEST("a keyframe that answers a loss starts nothing, one that was asked for does");
+    for (const bool asked : {false, true}) {
+        FrameSchedule schedule = start(8);
+        report.ackFrame = 8;
+        report.needKeyframe = asked;
+        schedule.onReport(report, 0, 300'000);
+        if (!asked) schedule.controller().restart();
+        uint32_t frame = 9;
+        const auto send = [&](uint32_t refFrame, uint64_t atUs) {
+            SentFlight flight;
+            flight.frame = frame;
+            flight.refFrame = refFrame;
+            flight.plan = planFrame(8'000, SHARD_LIMIT_START);
+            flight.firstSendUs = atUs;
+            flight.lastPacketNumber = uint64_t{frame} * 10;
+            schedule.onFrameSent(flight, true, atUs, atUs);
+            schedule.controller().onFlightLeft();
+            frame++;
+        };
+        EXPECT(schedule.due(1200, false, 300'000).order.kind == FrameKind::Keyframe);
+        send(0, 300'000);
+        for (uint64_t i = 1; i < 8; i++) send(frame - 1, 300'000 + i * 16'666);
+        const uint64_t lastUs = 300'000 + uint64_t{7} * 16'666;
+        EXPECT(schedule.due(1200, false, lastUs + 17'000).order.kind ==
+               (asked ? FrameKind::Skip : FrameKind::Predicted));
+        if (!asked) continue;
+
+        TEST("a keyframe of a start that is lost and asked for again counts from the new one");
+        report.highestPacket = (frame - 1) * 10;
+        report.highestFrame = frame - 1;
+        schedule.onReport(report, 1, 600'000);
+        EXPECT(schedule.due(1200, false, 600'000).order.kind == FrameKind::Keyframe);
+        send(0, 600'000);
+        for (uint64_t i = 1; i < 7; i++) send(frame - 1, 600'000 + i * 16'666);
+        EXPECT(schedule.due(1200, false, 717'000).order.kind == FrameKind::Predicted);
+        send(frame - 1, 717'000);
+        EXPECT(schedule.due(1200, false, 734'000).order.kind == FrameKind::Skip);
+    }
+}
+
 void testStillPicture() {
     const auto stop = [](Simulation& sim) {
         sim.viewer.decodeUs = 0; // each picture leaves at once, unless it is held back
@@ -1295,8 +1435,9 @@ void testStillPicture() {
 
     TEST("a picture that comes late is repeated, and the one after it has sixteen of its own");
     Simulation late(limitsAt(60, 30 * MBPS), PathShape{});
-    late.viewer.decodes = false;
     late.run(SECOND_US);
+    late.viewer.decodes = false;
+    late.run(50'000);
     late.picturesChange = false;
     late.run(100'000);
     const uint32_t whileLate = late.repeats;
@@ -1472,6 +1613,7 @@ int main() {
         step("testSaturatedFields", testSaturatedFields);
         step("testNoReportsNoFrames", testNoReportsNoFrames);
         step("testViewerBehind", testViewerBehind);
+        step("testDecoderStarts", testDecoderStarts);
         step("testStillPicture", testStillPicture);
     });
 }

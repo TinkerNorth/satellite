@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 // Which frame of a stream's picture is due, and when to ask again: what the send
-// controller would send, held back while no reports come or the viewer is behind, and
-// the same picture once more while a still one has not left the viewer's decoder.
-// Pure: time comes in with each call, as microseconds of the host's stream clock.
+// controller would send, held back while no reports come, the viewer is behind or its
+// decoder is starting, and the same picture once more while a still one has not left the viewer's
+// decoder. Pure: time comes in with each call, as microseconds of the host's stream clock.
 #pragma once
 
+#include "core/screen/decoder_start.h"
 #include "core/screen/report_watch.h"
 #include "core/screen/send_controller.h"
 #include "core/screen/still_picture.h"
@@ -49,11 +50,16 @@ class FrameSchedule {
     Due due(uint32_t datagramLimit, bool blocked, uint64_t nowUs) noexcept;
 
   private:
+    Due decide(uint32_t datagramLimit, bool blocked, uint64_t nowUs) noexcept;
+
     SendController controller_;
     ViewerPace pace_;
+    DecoderStart start_;
     StillPicture still_;
     ReportWatch watch_;
     uint32_t intervalUs_;
+    std::optional<uint64_t> nextSinceUs_; // the next new picture could have been taken
+    bool anySent_ = false;
     std::optional<uint64_t> leftOutUs_; // when the newest order was; nothing once a frame is sent
 };
 

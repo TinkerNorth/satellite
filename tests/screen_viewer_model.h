@@ -117,6 +117,7 @@ class ViewerModel {
     static constexpr uint64_t DECODE_TIME_LASTS_US = 2'000'000;
 
     uint64_t decodeUs = 3'000; // one picture; the next waits for it
+    uint64_t startUs = 0;      // what a new decoder takes before its first picture
     bool decodes = true;       // false: frames arrive and nothing ever leaves
 
     // A decoder that returns a picture only once so many later frames were given. A
@@ -196,6 +197,9 @@ class ViewerModel {
         needKeyframe_ = true;
         decoded_.clear();
         inside_.clear();
+        anyLeft_ = false;
+        isNew_ = true;
+        beforeGuess_.reset();
         behind_ = false;
         oneWaited_ = false;
     }
@@ -219,6 +223,7 @@ class ViewerModel {
     const std::vector<std::pair<uint32_t, uint64_t>>& left() const { return left_; }
 
     uint32_t mostWaitingAsOneLeft = 0;
+    uint32_t mostInside = 0; // given to the decoder and not returned
     uint32_t repairShards = 0;
     uint32_t wrongFrames = 0; // rebuilt bytes that are not the frame that was sent
     std::function<Bytes(const VideoHeader&)> sentFrame;
@@ -317,9 +322,11 @@ class ViewerModel {
     };
 
     void give(uint32_t frame, uint64_t nowUs) {
-        freeAtUs_ = std::max(freeAtUs_, nowUs) + decodeUs;
+        freeAtUs_ = std::max(freeAtUs_, nowUs) + decodeUs + (isNew_ ? startUs : 0);
+        isNew_ = false;
         inside_.push_back({frame, freeAtUs_});
         givenSinceGuess_ = true;
+        mostInside = std::max(mostInside, static_cast<uint32_t>(inside_.size()));
         if (waiting() >= WAIT_AT_ANY_TIME) turnBehind(true);
     }
 
@@ -468,6 +475,7 @@ class ViewerModel {
     bool givenSinceGuess_ = false;
     bool oneWaited_ = false; // as the last picture left
     bool anyLeft_ = false;
+    bool isNew_ = true;
     bool behind_ = false;
 };
 
