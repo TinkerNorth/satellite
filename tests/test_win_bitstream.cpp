@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "core/bits.h"
+#include "core/screen/bitstream_vui.h"
 #include "core/screen/stream_headers.h"
 #include "platform/windows/screen/win_bitstream.h"
 #include "test_util.h"
@@ -202,6 +203,90 @@ void testFillerNaluStripping() {
     if (out.size() >= 5U) EXPECT_EQ(out[4], uint8_t{0x02U});
 }
 
+std::vector<uint8_t> makeH264SpsWithSignal(bool includeVideoSig, bool fullRange, uint8_t primaries,
+                                           uint8_t transfer, uint8_t matrix, uint32_t reorder,
+                                           uint32_t buffering) {
+    BitWriter w;
+    w.u(8, 100);
+    w.u(8, 0);
+    w.u(8, 41);
+    w.ue(0);
+    w.ue(1);
+    w.ue(0);
+    w.ue(0);
+    w.bit(0);
+    w.bit(0);
+    w.ue(0);
+    w.ue(2);
+    w.ue(1);
+    w.bit(0);
+    w.ue(119);
+    w.ue(67);
+    w.bit(1);
+    w.bit(1);
+    w.bit(0);
+    w.bit(1); // vui_parameters_present_flag = 1
+    w.bit(0); // aspect_ratio
+    w.bit(0); // overscan
+    w.bit(includeVideoSig ? 1U : 0U);
+    if (includeVideoSig) {
+        w.u(3, 5);
+        w.bit(fullRange ? 1U : 0U);
+        w.bit(1);
+        w.u(8, primaries);
+        w.u(8, transfer);
+        w.u(8, matrix);
+    }
+    w.bit(0); // chroma_loc
+    w.bit(0); // timing_info
+    w.bit(0); // nal_hrd
+    w.bit(0); // vcl_hrd
+    w.bit(0); // pic_struct
+    w.bit(1); // bitstream_restriction_flag = 1
+    w.bit(1);
+    w.ue(0);
+    w.ue(0);
+    w.ue(16);
+    w.ue(16);
+    w.ue(reorder);
+    w.ue(buffering);
+    return w.finishWithEmulationPrevention();
+}
+
+void testBt709VuiNormalizedEvenWhenSaysNone() {
+    TEST("H.264 SPS already saying SaysNone still normalizes BT.601 full-range and missing VUI "
+         "to BT.709 limited range");
+    const std::vector<std::vector<uint8_t>> cases = {
+        makeH264SpsWithSignal(false, false, 0, 0, 0, 0, 1),
+        makeH264SpsWithSignal(true, true, 6, 6, 6, 0, 1),
+    };
+    for (const auto& spsRbsp : cases) {
+        std::vector<uint8_t> kf;
+        appendNal(kf, 0x67U, spsRbsp);
+        appendNal(kf, 0x68U, {0xCEU, 0x3CU, 0x80U});
+        appendNal(kf, 0x65U, {0x88U, 0x84U});
+        EXPECT(whatReordering(VideoCodec::H264, kf) == Reordering::SaysNone);
+
+        std::vector<uint8_t> out;
+        const auto sanitized = sanitizeWindowsAnnexB(VideoCodec::H264, kf, out);
+        EXPECT(whatReordering(VideoCodec::H264, sanitized) == Reordering::SaysNone);
+
+        H264ParameterSets sets;
+        EXPECT(extractH264SpsPps(sanitized, sets));
+        H264SpsInfo info;
+        EXPECT(inspectH264Sps(sets.sps, info));
+        EXPECT(info.vuiPresent);
+        EXPECT(info.videoSignalTypePresent);
+        EXPECT(!info.videoFullRange);
+        EXPECT(info.colourDescriptionPresent);
+        EXPECT_EQ(info.colourPrimaries, uint8_t{1});
+        EXPECT_EQ(info.transferCharacteristics, uint8_t{1});
+        EXPECT_EQ(info.matrixCoefficients, uint8_t{1});
+        EXPECT_EQ(info.maxNumReorderFrames, 0U);
+        EXPECT_EQ(info.maxDecFrameBuffering, info.maxRefFrames);
+    }
+}
+
 void testMalformedInputSafe() {
     TEST("malformed or truncated Annex-B never crashes and preserves valid non-SPS frames");
     const std::vector<uint8_t> truncated = {0, 0, 0, 1, 0x67U, 0x64U};
@@ -217,6 +302,7 @@ int main() {
         testH264SpsReorderingPatch();
         testHevcSpsReorderingPatch();
         testFillerNaluStripping();
+        testBt709VuiNormalizedEvenWhenSaysNone();
         testMalformedInputSafe();
     });
 }

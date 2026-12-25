@@ -5,17 +5,40 @@
 #include "platform/linux/screen/linux_bitstream.h"
 #include "platform/linux/screen/linux_pixel_convert.h"
 
+#include <nvenc/nvEncodeAPI.h>
+
 #include <fcntl.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace satellite::screen::linuxos {
 
 namespace {
+
+// Compile-time ABI verification against the vendored MIT nvEncodeAPI.h header.
+static_assert((NV_ENC_CONFIG_VER & (1U << 31U)) != 0U, "NV_ENC_CONFIG_VER must set bit 31");
+static_assert((NV_ENC_PRESET_CONFIG_VER & (1U << 31U)) != 0U,
+              "NV_ENC_PRESET_CONFIG_VER must set bit 31");
+static_assert((NV_ENC_INITIALIZE_PARAMS_VER & (1U << 31U)) != 0U,
+              "NV_ENC_INITIALIZE_PARAMS_VER must set bit 31");
+static_assert((NV_ENC_PIC_PARAMS_VER & (1U << 31U)) != 0U, "NV_ENC_PIC_PARAMS_VER must set bit 31");
+static_assert((NV_ENC_RECONFIGURE_PARAMS_VER & (1U << 31U)) != 0U,
+              "NV_ENC_RECONFIGURE_PARAMS_VER must set bit 31");
+static_assert(NV_ENC_PIC_FLAG_FORCEIDR == 0x2U, "NV_ENC_PIC_FLAG_FORCEIDR must be 0x2");
+static_assert(sizeof(NV_ENC_CONFIG) >= 3584U, "NV_ENC_CONFIG layout mismatch");
+static_assert(sizeof(NV_ENC_PRESET_CONFIG) >= 5128U, "NV_ENC_PRESET_CONFIG layout mismatch");
+static_assert(sizeof(NV_ENC_LOCK_BITSTREAM) >= 1544U, "NV_ENC_LOCK_BITSTREAM layout mismatch");
+static_assert(sizeof(NV_ENC_PIC_PARAMS) >= 3344U, "NV_ENC_PIC_PARAMS layout mismatch");
+#if defined(__LP64__)
+static_assert(offsetof(NV_ENC_INITIALIZE_PARAMS, tuningInfo) == 136U,
+              "NV_ENC_INITIALIZE_PARAMS::tuningInfo offset mismatch on LP64");
+#endif
 
 // ---- Minimal CUDA Driver API ABI --------------------------------------------
 using CUresult = int;
@@ -102,7 +125,9 @@ struct CudaApi {
     bool load() {
         if (lib.isOpen()) return true;
         constexpr std::array<const char*, 2> NAMES = {"libcuda.so.1", "libcuda.so"};
-        if (!lib.openFirst(NAMES)) return false;
+        // Keep libcuda.so pinned (RTLD_NODELETE) because cuInit(0) spawns
+        // persistent NVIDIA driver threads and global teardown hooks.
+        if (!lib.openFirst(NAMES, /*noDelete=*/true)) return false;
         const bool ok =
             lib.load("cuInit", init) && lib.load("cuDeviceGetCount", deviceGetCount) &&
             lib.load("cuDeviceGet", deviceGet) && lib.load("cuDeviceGetName", deviceGetName) &&
@@ -122,304 +147,40 @@ struct CudaApi {
     }
 };
 
-// ---- Official MIT NVENC C ABI (nvEncodeAPI.h v12.x / v11.x compatible) -------
-using NVENCSTATUS = int;
-constexpr NVENCSTATUS NV_ENC_SUCCESS = 0;
-constexpr uint32_t NV_ENC_DEVICE_TYPE_CUDA = 1U;
-constexpr uint32_t NV_ENC_BUFFER_FORMAT_NV12 = 0x00000001U;
-constexpr uint32_t NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR = 1U;
-constexpr uint32_t NV_ENC_PARAMS_RC_CBR = 2U;
-constexpr uint32_t NV_ENC_PIC_STRUCT_FRAME = 1U;
-constexpr uint32_t NV_ENC_PIC_FLAG_FORCEINTRA = 0x1U;
-constexpr uint32_t NV_ENC_PIC_FLAG_OUTPUT_SPSPPS = 0x4U;
-constexpr uint32_t NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY = 3U;
-constexpr uint32_t NV_ENC_CAPS_WIDTH_MAX = 15U;
-constexpr uint32_t NV_ENC_CAPS_HEIGHT_MAX = 16U;
-constexpr uint32_t NVENC_INFINITE_GOPLENGTH = 0xFFFFFFFFU;
-
-struct NvGuid {
-    uint32_t data1;
-    uint16_t data2;
-    uint16_t data3;
-    uint8_t data4[8];
-    bool operator==(const NvGuid& o) const noexcept {
-        return std::memcmp(this, &o, sizeof(NvGuid)) == 0;
-    }
-};
-
-constexpr NvGuid NV_ENC_CODEC_H264_GUID = {
-    0x6bc82762U, 0x4e63U, 0x4ca4U, {0xaa, 0x85, 0x1e, 0x50, 0xf3, 0x21, 0xf6, 0xbf}};
-constexpr NvGuid NV_ENC_CODEC_HEVC_GUID = {
-    0x790cdc88U, 0x4522U, 0x4d7bU, {0x94, 0x25, 0xbd, 0xa9, 0x97, 0x5f, 0x76, 0x03}};
-constexpr NvGuid NV_ENC_PRESET_P1_GUID = {
-    0xfc0a8d3eU, 0x45f8U, 0x4cf8U, {0x80, 0xc7, 0x29, 0x88, 0x71, 0x59, 0x0e, 0xbf}};
-
-constexpr uint32_t nvStructVer(uint32_t apiVer, uint32_t structRev) noexcept {
-    return apiVer | (structRev << 16U) | (0x7U << 28U);
+bool guidEquals(const GUID& a, const GUID& b) noexcept {
+    return std::memcmp(&a, &b, sizeof(GUID)) == 0;
 }
 
-// ABI-matched parameter structures for NVENC v12.0+ (padded conservatively).
-struct NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS {
-    uint32_t version;
-    uint32_t deviceType;
-    void* device;
-    void* reserved;
-    uint32_t apiVersion;
-    uint32_t reserved1[253];
-    void* reserved2[64];
-};
+uint32_t clampBitrate32(uint64_t bps) noexcept {
+    constexpr uint64_t MIN_BPS = 500'000ULL;
+    constexpr uint64_t MAX_BPS = 100'000'000ULL;
+    return static_cast<uint32_t>(std::clamp(bps, MIN_BPS, MAX_BPS));
+}
 
-struct NV_ENC_CAPS_PARAM {
-    uint32_t version;
-    uint32_t capsToQuery;
-    uint32_t reserved[62];
-};
-
-struct NV_ENC_RC_PARAMS {
-    uint32_t version;
-    uint32_t rateControlMode;
-    uint32_t constQP[3];
-    uint32_t averageBitRate;
-    uint32_t maxBitRate;
-    uint32_t vbvBufferSize;
-    uint32_t vbvInitialDelay;
-    uint32_t flags;
-    uint32_t minQP[3];
-    uint32_t maxQP[3];
-    uint32_t initialRCQP[3];
-    uint32_t temporallayerIdxMask;
-    uint8_t temporalLayerQP[8];
-    uint8_t targetQuality;
-    uint8_t targetQualityLSB;
-    uint16_t lookaheadDepth;
-    uint8_t lowDelayKeyFrameScale;
-    uint8_t yDcQPIndexOffset;
-    uint8_t uDcQPIndexOffset;
-    uint8_t vDcQPIndexOffset;
-    uint32_t qpMapMode;
-    uint32_t multiPass;
-    uint32_t alphaLayerBitrateRatio;
-    uint8_t cbQPIndexOffset;
-    uint8_t crQPIndexOffset;
-    uint16_t reserved2;
-    uint32_t reserved[4];
-};
-
-struct NV_ENC_CONFIG {
-    uint32_t version;
-    NvGuid profileGUID;
-    uint32_t gopLength;
-    int32_t frameIntervalP;
-    uint32_t monoChromeEncoding;
-    uint32_t frameFieldMode;
-    uint32_t mvPrecision;
-    NV_ENC_RC_PARAMS rcParams;
-    uint32_t encodeCodecConfig[320];
-    uint32_t reserved[278];
-    void* reserved2[64];
-};
-
-struct NV_ENC_PRESET_CONFIG {
-    uint32_t version;
-    NV_ENC_CONFIG presetCfg;
-    uint32_t reserved1[255];
-    void* reserved2[64];
-};
-
-struct NV_ENC_INITIALIZE_PARAMS {
-    uint32_t version;
-    NvGuid encodeGUID;
-    NvGuid presetGUID;
-    uint32_t encodeWidth;
-    uint32_t encodeHeight;
-    uint32_t darWidth;
-    uint32_t darHeight;
-    uint32_t frameRateNum;
-    uint32_t frameRateDen;
-    uint32_t enableEncodeAsync;
-    uint32_t enablePTD;
-    uint32_t flags;
-    uint32_t privDataSize;
-    uint32_t reserved;
-    void* privData;
-    NV_ENC_CONFIG* encodeConfig;
-    uint32_t maxEncodeWidth;
-    uint32_t maxEncodeHeight;
-    uint32_t maxMEHintCountsPerBlock[2];
-    uint32_t tuningInfo;
-    uint32_t bufferFormat;
-    uint32_t numStateBuffers;
-    uint32_t outputStatsLevel;
-    uint32_t reserved1[284];
-    void* reserved2[64];
-};
-
-struct NV_ENC_RECONFIGURE_PARAMS {
-    uint32_t version;
-    NV_ENC_INITIALIZE_PARAMS reInitEncodeParams;
-    uint32_t flags;
-    uint32_t reserved[63];
-};
-
-struct NV_ENC_CREATE_BITSTREAM_BUFFER {
-    uint32_t version;
-    uint32_t size;
-    uint32_t memoryHeap;
-    uint32_t reserved;
-    void* bitstreamBuffer;
-    void* bitstreamBufferPtr;
-    uint32_t reserved1[58];
-    void* reserved2[64];
-};
-
-struct NV_ENC_LOCK_BITSTREAM {
-    uint32_t version;
-    uint32_t flags;
-    void* outputBitstream;
-    uint32_t* sliceOffsets;
-    uint32_t frameIdx;
-    uint32_t hwEncodeStatus;
-    uint32_t numSlices;
-    uint32_t bitstreamSizeInBytes;
-    uint64_t outputTimeStamp;
-    uint64_t outputDuration;
-    void* bitstreamBufferPtr;
-    uint32_t pictureType;
-    uint32_t pictureStruct;
-    uint32_t frameAvgQP;
-    uint32_t frameSatd;
-    uint32_t ltrFrameIdx;
-    uint32_t ltrFrameBitmap;
-    uint32_t temporalId;
-    uint32_t reserved[12];
-    void* reserved2[64];
-};
-
-struct NV_ENC_REGISTER_RESOURCE {
-    uint32_t version;
-    uint32_t resourceType;
-    uint32_t width;
-    uint32_t height;
-    uint32_t pitch;
-    uint32_t subResourceIndex;
-    void* resourceToRegister;
-    void* registeredResource;
-    uint32_t bufferFormat;
-    uint32_t bufferUsage;
-    void* pInputFencePoint;
-    uint32_t chromaOffset[2];
-    uint32_t chromaOffsetIn[2];
-    uint32_t reserved1[244];
-    void* reserved2[61];
-};
-
-struct NV_ENC_MAP_INPUT_RESOURCE {
-    uint32_t version;
-    uint32_t subResourceIndex;
-    void* inputResource;
-    void* registeredResource;
-    void* mappedResource;
-    uint32_t mappedBufferFmt;
-    uint32_t reserved1[251];
-    void* reserved2[63];
-};
-
-struct NV_ENC_PIC_PARAMS {
-    uint32_t version;
-    uint32_t inputWidth;
-    uint32_t inputHeight;
-    uint32_t inputPitch;
-    uint32_t encodePicFlags;
-    uint32_t frameIdx;
-    uint64_t inputTimeStamp;
-    uint64_t inputDuration;
-    void* inputBuffer;
-    void* outputBitstream;
-    void* completionEvent;
-    uint32_t bufferFmt;
-    uint32_t pictureStruct;
-    uint32_t pictureType;
-    uint32_t codecPicParams[256];
-    uint32_t meHintCountsPerBlock[2];
-    void* meExternalHints;
-    uint32_t reserved1[6];
-    void* reserved2[2];
-    int8_t* qpDeltaMap;
-    uint32_t qpDeltaMapSize;
-    uint32_t reservedBitFields;
-    uint16_t meHintRefPicDist[2];
-    void* alphaBuffer;
-    void* meExternalSbHints;
-    uint32_t meSbHintsCount;
-    uint32_t stateBufferIdx;
-    uint32_t outputReconBufferIdx;
-    uint32_t reserved3[284];
-    void* reserved4[57];
-};
-
-struct NV_ENCODE_API_FUNCTION_LIST {
-    uint32_t version;
-    uint32_t reserved;
-    NVENCSTATUS (*nvEncOpenEncodeSession)(void*, uint32_t, void**);
-    NVENCSTATUS (*nvEncGetEncodeGUIDCount)(void*, uint32_t*);
-    NVENCSTATUS (*nvEncGetEncodeProfileGUIDCount)(void*, NvGuid, uint32_t*);
-    NVENCSTATUS (*nvEncGetEncodeProfileGUIDs)(void*, NvGuid, NvGuid*, uint32_t, uint32_t*);
-    NVENCSTATUS (*nvEncGetEncodeGUIDs)(void*, NvGuid*, uint32_t, uint32_t*);
-    NVENCSTATUS (*nvEncGetInputFormatCount)(void*, NvGuid, uint32_t*);
-    NVENCSTATUS (*nvEncGetInputFormats)(void*, NvGuid, uint32_t*, uint32_t, uint32_t*);
-    NVENCSTATUS (*nvEncGetEncodeCaps)(void*, NvGuid, NV_ENC_CAPS_PARAM*, int*);
-    NVENCSTATUS (*nvEncGetEncodePresetCount)(void*, NvGuid, uint32_t*);
-    NVENCSTATUS (*nvEncGetEncodePresetGUIDs)(void*, NvGuid, NvGuid*, uint32_t, uint32_t*);
-    NVENCSTATUS (*nvEncGetEncodePresetConfig)(void*, NvGuid, NvGuid, NV_ENC_PRESET_CONFIG*);
-    NVENCSTATUS (*nvEncInitializeEncoder)(void*, NV_ENC_INITIALIZE_PARAMS*);
-    NVENCSTATUS (*nvEncCreateInputBuffer)(void*, void*);
-    NVENCSTATUS (*nvEncDestroyInputBuffer)(void*, void*);
-    NVENCSTATUS (*nvEncCreateBitstreamBuffer)(void*, NV_ENC_CREATE_BITSTREAM_BUFFER*);
-    NVENCSTATUS (*nvEncDestroyBitstreamBuffer)(void*, void*);
-    NVENCSTATUS (*nvEncEncodePicture)(void*, NV_ENC_PIC_PARAMS*);
-    NVENCSTATUS (*nvEncLockBitstream)(void*, NV_ENC_LOCK_BITSTREAM*);
-    NVENCSTATUS (*nvEncUnlockBitstream)(void*, void*);
-    NVENCSTATUS (*nvEncLockInputBuffer)(void*, void*);
-    NVENCSTATUS (*nvEncUnlockInputBuffer)(void*, void*);
-    NVENCSTATUS (*nvEncGetEncodeStats)(void*, void*);
-    NVENCSTATUS (*nvEncGetSequenceParams)(void*, void*);
-    NVENCSTATUS (*nvEncRegisterAsyncEvent)(void*, void*);
-    NVENCSTATUS (*nvEncUnregisterAsyncEvent)(void*, void*);
-    NVENCSTATUS (*nvEncMapInputResource)(void*, NV_ENC_MAP_INPUT_RESOURCE*);
-    NVENCSTATUS (*nvEncUnmapInputResource)(void*, void*);
-    NVENCSTATUS (*nvEncDestroyEncoder)(void*);
-    NVENCSTATUS (*nvEncInvalidateRefFrames)(void*, uint64_t);
-    NVENCSTATUS (*nvEncOpenEncodeSessionEx)(NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS*, void**);
-    NVENCSTATUS (*nvEncRegisterResource)(void*, NV_ENC_REGISTER_RESOURCE*);
-    NVENCSTATUS (*nvEncUnregisterResource)(void*, void*);
-    NVENCSTATUS (*nvEncReconfigureEncoder)(void*, NV_ENC_RECONFIGURE_PARAMS*);
-    void* reserved1;
-    NVENCSTATUS (*nvEncCreateMVBuffer)(void*, void*);
-    NVENCSTATUS (*nvEncDestroyMVBuffer)(void*, void*);
-    NVENCSTATUS (*nvEncRunMotionEstimationOnly)(void*, void*);
-    const char* (*nvEncGetLastErrorString)(void*);
-    NVENCSTATUS (*nvEncSetIOCudaStreams)(void*, void*, void*);
-    NVENCSTATUS (*nvEncGetEncodePresetConfigEx)(void*, NvGuid, NvGuid, uint32_t,
-                                                NV_ENC_PRESET_CONFIG*);
-    NVENCSTATUS (*nvEncGetSequenceParamEx)(void*, void*, void*);
-    void* reserved2[276];
-};
+uint32_t computeVbvBits(uint64_t bps, uint32_t fps, uint32_t maxFrameBytes) noexcept {
+    const uint64_t safeFps = std::max<uint64_t>(fps, 1ULL);
+    const uint64_t oneFrameBits = std::max<uint64_t>(bps / safeFps, 32768ULL);
+    const uint64_t maxFrameBits = uint64_t{maxFrameBytes} * 8ULL;
+    const uint64_t chosen =
+        maxFrameBits > 0ULL ? std::max(oneFrameBits, maxFrameBits) : oneFrameBits;
+    return static_cast<uint32_t>(
+        std::min<uint64_t>(chosen, static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())));
+}
 
 struct NvencApi {
-    using GetMaxVerFn = NVENCSTATUS (*)(uint32_t*);
-    using CreateInstFn = NVENCSTATUS (*)(NV_ENCODE_API_FUNCTION_LIST*);
+    using GetMaxVerFn = NVENCSTATUS(NVENCAPI*)(uint32_t*);
+    using CreateInstFn = NVENCSTATUS(NVENCAPI*)(NV_ENCODE_API_FUNCTION_LIST*);
 
     GetMaxVerFn getMaxVer = nullptr;
     CreateInstFn createInstance = nullptr;
     NV_ENCODE_API_FUNCTION_LIST fns{};
-    uint32_t apiVer = 0;
     DynamicLibrary lib;
 
     bool load() {
         if (lib.isOpen()) return true;
         constexpr std::array<const char*, 2> NAMES = {"libnvidia-encode.so.1",
                                                       "libnvidia-encode.so"};
-        if (!lib.openFirst(NAMES)) return false;
+        if (!lib.openFirst(NAMES, /*noDelete=*/true)) return false;
         if (!lib.load("NvEncodeAPIGetMaxSupportedVersion", getMaxVer) ||
             !lib.load("NvEncodeAPICreateInstance", createInstance)) {
             lib.close();
@@ -432,17 +193,15 @@ struct NvencApi {
         }
         const uint32_t major = driverVer >> 4U;
         const uint32_t minor = driverVer & 0xFU;
-        if (major < 11U) {
+        if (major < NVENCAPI_MAJOR_VERSION ||
+            (major == NVENCAPI_MAJOR_VERSION && minor < NVENCAPI_MINOR_VERSION)) {
             lib.close();
             return false;
         }
-        // Use API version capped at 12.1 (struct layouts above match 12.x/11.x).
-        const uint32_t useMajor = std::min(major, 12U);
-        const uint32_t useMinor = useMajor < major ? 1U : std::min(minor, 1U);
-        apiVer = useMajor | (useMinor << 24U);
         std::memset(&fns, 0, sizeof(fns));
-        fns.version = nvStructVer(apiVer, 2U);
-        if (createInstance(&fns) != NV_ENC_SUCCESS) {
+        fns.version = NV_ENCODE_API_FUNCTION_LIST_VER;
+        if (createInstance(&fns) != NV_ENC_SUCCESS || fns.nvEncOpenEncodeSessionEx == nullptr ||
+            fns.nvEncDestroyEncoder == nullptr) {
             lib.close();
             return false;
         }
@@ -473,27 +232,28 @@ NvencProbeInfo probeNvencLinux() {
 
     void* enc = nullptr;
     NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS openParams{};
-    openParams.version = nvStructVer(nv.apiVer, 1U);
+    openParams.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
     openParams.deviceType = NV_ENC_DEVICE_TYPE_CUDA;
     openParams.device = ctx;
-    openParams.apiVersion = nv.apiVer;
+    openParams.apiVersion = NVENCAPI_VERSION;
     if (nv.fns.nvEncOpenEncodeSessionEx(&openParams, &enc) == NV_ENC_SUCCESS && enc != nullptr) {
         uint32_t guidCount = 0;
-        if (nv.fns.nvEncGetEncodeGUIDCount(enc, &guidCount) == NV_ENC_SUCCESS && guidCount > 0) {
-            std::vector<NvGuid> guids(guidCount);
+        if (nv.fns.nvEncGetEncodeGUIDCount(enc, &guidCount) == NV_ENC_SUCCESS && guidCount > 0U &&
+            guidCount <= 64U) {
+            std::vector<GUID> guids(guidCount);
             uint32_t got = 0;
             if (nv.fns.nvEncGetEncodeGUIDs(enc, guids.data(), guidCount, &got) == NV_ENC_SUCCESS) {
                 for (uint32_t i = 0; i < got; i++) {
-                    if (guids[i] == NV_ENC_CODEC_H264_GUID) info.supportsH264 = true;
-                    if (guids[i] == NV_ENC_CODEC_HEVC_GUID) info.supportsHevc = true;
+                    if (guidEquals(guids[i], NV_ENC_CODEC_H264_GUID)) info.supportsH264 = true;
+                    if (guidEquals(guids[i], NV_ENC_CODEC_HEVC_GUID)) info.supportsHevc = true;
                 }
             }
         }
         if (info.supportsH264 || info.supportsHevc) {
-            const NvGuid queryGuid =
+            const GUID queryGuid =
                 info.supportsHevc ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
             NV_ENC_CAPS_PARAM cap{};
-            cap.version = nvStructVer(nv.apiVer, 1U);
+            cap.version = NV_ENC_CAPS_PARAM_VER;
             int val = 0;
             cap.capsToQuery = NV_ENC_CAPS_WIDTH_MAX;
             if (nv.fns.nvEncGetEncodeCaps(enc, queryGuid, &cap, &val) == NV_ENC_SUCCESS &&
@@ -520,17 +280,41 @@ struct NvencLinuxEncoder::Impl {
     void* encoder = nullptr;
     CUdeviceptr devNv12 = 0;
     size_t devPitch = 0;
-    void* regResource = nullptr;
-    void* bitstreamBuf = nullptr;
+    NV_ENC_REGISTERED_PTR regResource = nullptr;
+    NV_ENC_OUTPUT_PTR bitstreamBuf = nullptr;
 
     PictureStart params;
-    NV_ENC_INITIALIZE_PARAMS initParams{};
-    NV_ENC_CONFIG encConfig{};
+    NV_ENC_INITIALIZE_PARAMS initParams;
+    NV_ENC_CONFIG encConfig;
     uint32_t frameIdx = 0;
     bool hasUploadedFrame = false;
 
     std::vector<uint8_t> stagingNv12;
     std::vector<uint8_t> outputBuf;
+
+    Impl() noexcept {
+        std::memset(&initParams, 0, sizeof(initParams));
+        std::memset(&encConfig, 0, sizeof(encConfig));
+    }
+
+    bool reconfigureBitrateCurrentCtx(uint64_t bitsPerSecond) {
+        if (encoder == nullptr || nv.fns.nvEncReconfigureEncoder == nullptr) return false;
+        const uint32_t bps = clampBitrate32(bitsPerSecond);
+        const uint32_t fps = std::max(params.video.fps, 1U);
+        const uint32_t vbvBits = computeVbvBits(bps, fps, params.maxFrameBytes);
+        encConfig.rcParams.averageBitRate = bps;
+        encConfig.rcParams.maxBitRate = bps;
+        encConfig.rcParams.vbvBufferSize = vbvBits;
+        encConfig.rcParams.vbvInitialDelay = vbvBits;
+
+        NV_ENC_RECONFIGURE_PARAMS rec{};
+        rec.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+        rec.reInitEncodeParams = initParams;
+        rec.reInitEncodeParams.encodeConfig = &encConfig;
+        rec.resetEncoder = 0;
+        rec.forceIDR = 0;
+        return nv.fns.nvEncReconfigureEncoder(encoder, &rec) == NV_ENC_SUCCESS;
+    }
 
     void cleanup() noexcept {
         if (ctx != nullptr && cuda.lib.isOpen()) {
@@ -581,59 +365,120 @@ PictureStartResult NvencLinuxEncoder::start(const PictureStart& what, uint32_t /
     }
 
     NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS openParams{};
-    openParams.version = nvStructVer(st->nv.apiVer, 1U);
+    openParams.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
     openParams.deviceType = NV_ENC_DEVICE_TYPE_CUDA;
     openParams.device = st->ctx;
-    openParams.apiVersion = st->nv.apiVer;
+    openParams.apiVersion = NVENCAPI_VERSION;
     const NVENCSTATUS openSt = st->nv.fns.nvEncOpenEncodeSessionEx(&openParams, &st->encoder);
     if (openSt != NV_ENC_SUCCESS || st->encoder == nullptr) {
         st->cleanup();
         res.detail = "nvEncOpenEncodeSessionEx failed.";
-        res.code = openSt;
+        res.code = static_cast<int64_t>(openSt);
         return res;
     }
 
-    const NvGuid codecGuid =
+    const GUID codecGuid =
         what.video.codec == VideoCodec::Hevc ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
-    NV_ENC_PRESET_CONFIG presetCfg{};
-    presetCfg.version = nvStructVer(st->nv.apiVer, 4U);
-    presetCfg.presetCfg.version = nvStructVer(st->nv.apiVer, 8U);
-    NVENCSTATUS presetSt = -1;
+    NV_ENC_PRESET_CONFIG presetCfg;
+    std::memset(&presetCfg, 0, sizeof(presetCfg));
+    presetCfg.version = NV_ENC_PRESET_CONFIG_VER;
+    presetCfg.presetCfg.version = NV_ENC_CONFIG_VER;
+    NVENCSTATUS presetSt = NV_ENC_ERR_GENERIC;
     if (st->nv.fns.nvEncGetEncodePresetConfigEx != nullptr) {
         presetSt = st->nv.fns.nvEncGetEncodePresetConfigEx(
             st->encoder, codecGuid, NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
             &presetCfg);
     }
-    if (presetSt != NV_ENC_SUCCESS) {
+    if (presetSt != NV_ENC_SUCCESS && st->nv.fns.nvEncGetEncodePresetConfig != nullptr) {
         presetSt = st->nv.fns.nvEncGetEncodePresetConfig(st->encoder, codecGuid,
                                                          NV_ENC_PRESET_P1_GUID, &presetCfg);
     }
     if (presetSt != NV_ENC_SUCCESS) {
         st->cleanup();
         res.detail = "nvEncGetEncodePresetConfig failed.";
-        res.code = presetSt;
+        res.code = static_cast<int64_t>(presetSt);
         return res;
     }
 
     st->encConfig = presetCfg.presetCfg;
+    st->encConfig.version = NV_ENC_CONFIG_VER;
     st->encConfig.gopLength = NVENC_INFINITE_GOPLENGTH;
     st->encConfig.frameIntervalP = 1; // 0 B-frames
-    const auto bps =
-        static_cast<uint32_t>(std::clamp<uint64_t>(what.bitsPerSecond, 500'000ULL, 100'000'000ULL));
+    st->encConfig.frameFieldMode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
+
+    const uint32_t bps = clampBitrate32(what.bitsPerSecond);
     const uint32_t fps = std::max(what.video.fps, 1U);
+    const uint32_t vbvBits = computeVbvBits(bps, fps, what.maxFrameBytes);
     st->encConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
     st->encConfig.rcParams.averageBitRate = bps;
     st->encConfig.rcParams.maxBitRate = bps;
-    st->encConfig.rcParams.vbvBufferSize = std::max<uint32_t>(bps / fps, 32768U);
-    st->encConfig.rcParams.vbvInitialDelay = st->encConfig.rcParams.vbvBufferSize;
+    st->encConfig.rcParams.vbvBufferSize = vbvBits;
+    st->encConfig.rcParams.vbvInitialDelay = vbvBits;
     st->encConfig.rcParams.lowDelayKeyFrameScale = 1;
-    // Bit 9 = zeroReorderDelay in NV_ENC_RC_PARAMS::flags.
-    st->encConfig.rcParams.flags |= (1U << 9U);
+    st->encConfig.rcParams.zeroReorderDelay = 1;
+    st->encConfig.rcParams.enableLookahead = 0;
+    st->encConfig.rcParams.enableAQ = 0;
+    st->encConfig.rcParams.enableTemporalAQ = 0;
+    st->encConfig.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
+
+    if (what.video.codec == VideoCodec::H264) {
+        st->encConfig.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
+        auto& h = st->encConfig.encodeCodecConfig.h264Config;
+        h.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+        h.maxNumRefFrames = 1;
+        h.repeatSPSPPS = 1;
+        h.disableSPSPPS = 0;
+        h.enableFillerDataInsertion = 0;
+        h.outputPictureTimingSEI = 0;
+        h.outputBufferingPeriodSEI = 0;
+        h.outputAUD = 0;
+        h.sliceMode = 0;
+        h.sliceModeData = 0;
+        h.chromaFormatIDC = 1;
+        h.h264VUIParameters.videoSignalTypePresentFlag = 1;
+        h.h264VUIParameters.videoFormat = 5;
+        h.h264VUIParameters.videoFullRangeFlag = 0;
+        h.h264VUIParameters.colourDescriptionPresentFlag = 1;
+        h.h264VUIParameters.colourPrimaries = 1;
+        h.h264VUIParameters.transferCharacteristics = 1;
+        h.h264VUIParameters.colourMatrix = 1;
+        h.h264VUIParameters.chromaSampleLocationFlag = 1;
+        h.h264VUIParameters.chromaSampleLocationTop = 0;
+        h.h264VUIParameters.chromaSampleLocationBot = 0;
+        h.h264VUIParameters.bitstreamRestrictionFlag = 1;
+    } else {
+        st->encConfig.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
+        auto& h = st->encConfig.encodeCodecConfig.hevcConfig;
+        h.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+        h.maxNumRefFramesInDPB = 1;
+        h.repeatSPSPPS = 1;
+        h.disableSPSPPS = 0;
+        h.enableFillerDataInsertion = 0;
+        h.outputPictureTimingSEI = 0;
+        h.outputBufferingPeriodSEI = 0;
+        h.outputAUD = 0;
+        h.sliceMode = 0;
+        h.sliceModeData = 0;
+        h.chromaFormatIDC = 1;
+        h.pixelBitDepthMinus8 = 0;
+        h.hevcVUIParameters.videoSignalTypePresentFlag = 1;
+        h.hevcVUIParameters.videoFormat = 5;
+        h.hevcVUIParameters.videoFullRangeFlag = 0;
+        h.hevcVUIParameters.colourDescriptionPresentFlag = 1;
+        h.hevcVUIParameters.colourPrimaries = 1;
+        h.hevcVUIParameters.transferCharacteristics = 1;
+        h.hevcVUIParameters.colourMatrix = 1;
+        h.hevcVUIParameters.chromaSampleLocationFlag = 1;
+        h.hevcVUIParameters.chromaSampleLocationTop = 0;
+        h.hevcVUIParameters.chromaSampleLocationBot = 0;
+        h.hevcVUIParameters.bitstreamRestrictionFlag = 1;
+    }
 
     st->initParams = {};
-    st->initParams.version = nvStructVer(st->nv.apiVer, 5U);
+    st->initParams.version = NV_ENC_INITIALIZE_PARAMS_VER;
     st->initParams.encodeGUID = codecGuid;
     st->initParams.presetGUID = NV_ENC_PRESET_P1_GUID;
+    st->initParams.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
     st->initParams.encodeWidth = what.video.width;
     st->initParams.encodeHeight = what.video.height;
     st->initParams.darWidth = what.video.width;
@@ -645,13 +490,12 @@ PictureStartResult NvencLinuxEncoder::start(const PictureStart& what, uint32_t /
     st->initParams.encodeConfig = &st->encConfig;
     st->initParams.maxEncodeWidth = what.video.width;
     st->initParams.maxEncodeHeight = what.video.height;
-    st->initParams.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
 
     const NVENCSTATUS initSt = st->nv.fns.nvEncInitializeEncoder(st->encoder, &st->initParams);
     if (initSt != NV_ENC_SUCCESS) {
         st->cleanup();
         res.detail = "nvEncInitializeEncoder failed.";
-        res.code = initSt;
+        res.code = static_cast<int64_t>(initSt);
         return res;
     }
 
@@ -664,13 +508,14 @@ PictureStartResult NvencLinuxEncoder::start(const PictureStart& what, uint32_t /
     }
 
     NV_ENC_REGISTER_RESOURCE reg{};
-    reg.version = nvStructVer(st->nv.apiVer, 4U);
+    reg.version = NV_ENC_REGISTER_RESOURCE_VER;
     reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
     reg.width = what.video.width;
     reg.height = what.video.height;
     reg.pitch = static_cast<uint32_t>(st->devPitch);
     reg.resourceToRegister = reinterpret_cast<void*>(st->devNv12);
     reg.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
+    reg.bufferUsage = NV_ENC_INPUT_IMAGE;
     if (st->nv.fns.nvEncRegisterResource(st->encoder, &reg) != NV_ENC_SUCCESS) {
         st->cleanup();
         res.detail = "nvEncRegisterResource failed.";
@@ -679,7 +524,7 @@ PictureStartResult NvencLinuxEncoder::start(const PictureStart& what, uint32_t /
     st->regResource = reg.registeredResource;
 
     NV_ENC_CREATE_BITSTREAM_BUFFER bs{};
-    bs.version = nvStructVer(st->nv.apiVer, 1U);
+    bs.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
     if (st->nv.fns.nvEncCreateBitstreamBuffer(st->encoder, &bs) != NV_ENC_SUCCESS) {
         st->cleanup();
         res.detail = "nvEncCreateBitstreamBuffer failed.";
@@ -709,9 +554,9 @@ LinuxEncodeResult NvencLinuxEncoder::encode(const LinuxEncodeRequest& req) {
         impl_->cuda.ctxPopCurrent(&popped);
     };
 
-    if (req.order.bitsPerSecond > 0 &&
-        req.order.bitsPerSecond != impl_->encConfig.rcParams.averageBitRate) {
-        reconfigureBitrate(req.order.bitsPerSecond);
+    if (req.order.bitsPerSecond > 0ULL &&
+        clampBitrate32(req.order.bitsPerSecond) != impl_->encConfig.rcParams.averageBitRate) {
+        impl_->reconfigureBitrateCurrentCtx(req.order.bitsPerSecond);
     }
 
     const uint32_t w = impl_->params.video.width;
@@ -790,18 +635,19 @@ LinuxEncodeResult NvencLinuxEncoder::encode(const LinuxEncodeRequest& req) {
     }
 
     NV_ENC_MAP_INPUT_RESOURCE map{};
-    map.version = nvStructVer(impl_->nv.apiVer, 4U);
+    map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
     map.registeredResource = impl_->regResource;
     const NVENCSTATUS mapSt = impl_->nv.fns.nvEncMapInputResource(impl_->encoder, &map);
     if (mapSt != NV_ENC_SUCCESS) {
         popCtx();
         out.status = LinuxEncodeStatus::Failed;
-        out.code = mapSt;
+        out.code = static_cast<int64_t>(mapSt);
         return out;
     }
 
-    NV_ENC_PIC_PARAMS pic{};
-    pic.version = nvStructVer(impl_->nv.apiVer, 6U);
+    NV_ENC_PIC_PARAMS pic;
+    std::memset(&pic, 0, sizeof(pic));
+    pic.version = NV_ENC_PIC_PARAMS_VER;
     pic.inputWidth = w;
     pic.inputHeight = h;
     pic.inputPitch = static_cast<uint32_t>(impl_->devPitch);
@@ -809,9 +655,13 @@ LinuxEncodeResult NvencLinuxEncoder::encode(const LinuxEncodeRequest& req) {
     pic.outputBitstream = impl_->bitstreamBuf;
     pic.bufferFmt = map.mappedBufferFmt;
     pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
-    pic.frameIdx = impl_->frameIdx++;
+    pic.frameIdx = impl_->frameIdx;
+    pic.inputTimeStamp = impl_->frameIdx;
+    pic.inputDuration = 1;
+    ++impl_->frameIdx;
+    pic.pictureType = req.keyframe ? NV_ENC_PIC_TYPE_IDR : NV_ENC_PIC_TYPE_P;
     if (req.keyframe) {
-        pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEINTRA | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
+        pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
     }
 
     const NVENCSTATUS encSt = impl_->nv.fns.nvEncEncodePicture(impl_->encoder, &pic);
@@ -819,18 +669,19 @@ LinuxEncodeResult NvencLinuxEncoder::encode(const LinuxEncodeRequest& req) {
     if (encSt != NV_ENC_SUCCESS) {
         popCtx();
         out.status = LinuxEncodeStatus::Failed;
-        out.code = encSt;
+        out.code = static_cast<int64_t>(encSt);
         return out;
     }
 
-    NV_ENC_LOCK_BITSTREAM lock{};
-    lock.version = nvStructVer(impl_->nv.apiVer, 1U);
+    NV_ENC_LOCK_BITSTREAM lock;
+    std::memset(&lock, 0, sizeof(lock));
+    lock.version = NV_ENC_LOCK_BITSTREAM_VER;
     lock.outputBitstream = impl_->bitstreamBuf;
     const NVENCSTATUS lockSt = impl_->nv.fns.nvEncLockBitstream(impl_->encoder, &lock);
     if (lockSt != NV_ENC_SUCCESS) {
         popCtx();
         out.status = LinuxEncodeStatus::Failed;
-        out.code = lockSt;
+        out.code = static_cast<int64_t>(lockSt);
         return out;
     }
 
@@ -851,20 +702,12 @@ LinuxEncodeResult NvencLinuxEncoder::encode(const LinuxEncodeRequest& req) {
 }
 
 bool NvencLinuxEncoder::reconfigureBitrate(uint64_t bitsPerSecond) {
-    if (!impl_ || impl_->encoder == nullptr) return false;
-    const auto bps =
-        static_cast<uint32_t>(std::clamp<uint64_t>(bitsPerSecond, 500'000ULL, 100'000'000ULL));
-    const uint32_t fps = std::max(impl_->params.video.fps, 1U);
-    impl_->encConfig.rcParams.averageBitRate = bps;
-    impl_->encConfig.rcParams.maxBitRate = bps;
-    impl_->encConfig.rcParams.vbvBufferSize = std::max<uint32_t>(bps / fps, 32768U);
-    impl_->encConfig.rcParams.vbvInitialDelay = impl_->encConfig.rcParams.vbvBufferSize;
-
-    NV_ENC_RECONFIGURE_PARAMS rec{};
-    rec.version = nvStructVer(impl_->nv.apiVer, 1U);
-    rec.reInitEncodeParams = impl_->initParams;
-    rec.flags = 0U; // resetEncoder = 0 (seamless mid-stream bitrate update)
-    return impl_->nv.fns.nvEncReconfigureEncoder(impl_->encoder, &rec) == NV_ENC_SUCCESS;
+    if (!impl_ || impl_->encoder == nullptr || impl_->ctx == nullptr) return false;
+    impl_->cuda.ctxPushCurrent(impl_->ctx);
+    const bool ok = impl_->reconfigureBitrateCurrentCtx(bitsPerSecond);
+    CUcontext popped = nullptr;
+    impl_->cuda.ctxPopCurrent(&popped);
+    return ok;
 }
 
 void NvencLinuxEncoder::stop() {

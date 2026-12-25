@@ -110,6 +110,7 @@ struct UdpMediaSocket::QwaveState {
 
     HANDLE handle = nullptr;
     std::vector<Flow> flows;
+    std::vector<MediaAddress> unmarkable;
     bool unavailable = false;
     bool unavailableLogged = false;
     bool flowErrorLogged = false;
@@ -233,6 +234,7 @@ void UdpMediaSocket::clearQwaveFlows() noexcept {
         }
     }
     qwave_->flows.clear();
+    qwave_->unmarkable.clear();
     if (qwave_->handle != nullptr && qwave_->closeHandle != nullptr) {
         qwave_->closeHandle(qwave_->handle);
         qwave_->handle = nullptr;
@@ -444,11 +446,14 @@ SendOutcome UdpMediaSocket::send(std::span<const OutgoingDatagram> run) noexcept
 void UdpMediaSocket::setDestinations(std::span<const MediaAddress> to) {
     if (socket_ == INVALID_SOCKET) return;
     if (to.empty()) {
-        if (qwave_ && qwave_->handle != nullptr && qwave_->removeSocketFromFlow != nullptr) {
-            for (const QwaveState::Flow& flow : qwave_->flows) {
-                qwave_->removeSocketFromFlow(qwave_->handle, socket_, flow.id, 0);
+        if (qwave_) {
+            if (qwave_->handle != nullptr && qwave_->removeSocketFromFlow != nullptr) {
+                for (const QwaveState::Flow& flow : qwave_->flows) {
+                    qwave_->removeSocketFromFlow(qwave_->handle, socket_, flow.id, 0);
+                }
             }
             qwave_->flows.clear();
+            qwave_->unmarkable.clear();
         }
         return;
     }
@@ -477,7 +482,7 @@ void UdpMediaSocket::setDestinations(std::span<const MediaAddress> to) {
         }
     }
 
-    // Remove flows whose destination left the active set.
+    // Remove flows and cached unmarkable entries whose destination left the active set.
     auto it = qwave_->flows.begin();
     while (it != qwave_->flows.end()) {
         const bool stillWanted = std::find(to.begin(), to.end(), it->address) != to.end();
@@ -488,6 +493,12 @@ void UdpMediaSocket::setDestinations(std::span<const MediaAddress> to) {
             ++it;
         }
     }
+    qwave_->unmarkable.erase(std::remove_if(qwave_->unmarkable.begin(), qwave_->unmarkable.end(),
+                                            [&to](const MediaAddress& a) {
+                                                return std::find(to.begin(), to.end(), a) ==
+                                                       to.end();
+                                            }),
+                             qwave_->unmarkable.end());
 
     // Add flows for newly proven destinations (marks CS5 / DSCP 40 via AudioVideo traffic type).
     for (const MediaAddress& addr : to) {
@@ -495,6 +506,10 @@ void UdpMediaSocket::setDestinations(std::span<const MediaAddress> to) {
             std::find_if(qwave_->flows.begin(), qwave_->flows.end(),
                          [&addr](const QwaveState::Flow& f) { return f.address == addr; });
         if (already != qwave_->flows.end()) continue;
+        if (std::find(qwave_->unmarkable.begin(), qwave_->unmarkable.end(), addr) !=
+            qwave_->unmarkable.end()) {
+            continue;
+        }
 
         sockaddr_in dest = socketAddress(addr);
         QOS_FLOWID flowId = 0;
@@ -511,9 +526,13 @@ void UdpMediaSocket::setDestinations(std::span<const MediaAddress> to) {
                      "); sending unmarked");
         if (addErr == ERROR_SERVICE_NOT_ACTIVE) {
             clearQwaveFlows();
+            qwave_->unmarkable.clear();
             qwave_->unavailable = true;
             break;
         }
+        // Cache unmarkable destinations (e.g. loopback, VPN, virtual NIC) so we
+        // probe QOSAddSocketToFlow at most once per destination lifetime.
+        qwave_->unmarkable.push_back(addr);
     }
 }
 #else

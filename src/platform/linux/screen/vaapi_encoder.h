@@ -18,6 +18,42 @@
 
 namespace satellite::screen::linuxos {
 
+// Pure VA-API H.264 ABI helpers (unit-tested against libva layout guarantees).
+struct VaMiscRateControlLayout {
+    int type = 0;
+    uint32_t bitsPerSecond = 0;
+    uint32_t targetPercentage = 0;
+    uint32_t windowSize = 0;
+    uint32_t initialQp = 0;
+    uint32_t minQp = 0;
+    uint32_t basicUnitSize = 0;
+    uint32_t rcFlags = 0;
+    uint32_t icqQualityFactor = 0;
+    uint32_t maxQp = 0;
+    uint32_t qualityFactor = 0;
+    uint32_t targetFrameSize = 0;
+    uint32_t vaReserved[4]{};
+};
+
+struct VaMiscHrdLayout {
+    int type = 0;
+    uint32_t initialBufferFullness = 0;
+    uint32_t bufferSize = 0;
+    uint32_t vaReserved[4]{};
+};
+
+struct VaMiscFrameRateLayout {
+    int type = 0;
+    uint32_t framerate = 0;
+    uint32_t framerateFlags = 0;
+    uint32_t vaReserved[4]{};
+};
+
+// Wraps H.264 frame_num modulo MaxFrameNum (= 16 when log2_max_frame_num_minus4 == 0).
+constexpr uint16_t vaapiWrapH264FrameNum(uint32_t frameNum) noexcept {
+    return static_cast<uint16_t>(frameNum & 0x0FU);
+}
+
 // Scans /dev/dri/renderD* via runtime-loaded libva/libva-drm, tagging the
 // capture-GPU matching node and reporting Fedora stock-Mesa codec splits.
 std::vector<LinuxRenderNodeProbe> probeVaapiNodes(std::string_view captureRenderNode);

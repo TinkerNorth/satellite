@@ -11,6 +11,8 @@
 #include "platform/windows/screen/vpl_encoder.h"
 #include "platform/windows/screen/win_dll_loader.h"
 
+#include <roapi.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -60,6 +62,45 @@ class ScopedMmcssGames {
     AvRevertMmThreadCharacteristicsFn revertFn_ = nullptr;
     HANDLE taskHandle_ = nullptr;
 };
+
+class ScopedPipelineApartment {
+  public:
+    ScopedPipelineApartment() noexcept {
+        const HRESULT roHr = RoInitialize(RO_INIT_MULTITHREADED);
+        if (SUCCEEDED(roHr)) {
+            roOwned_ = true;
+            return;
+        }
+        const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        comOwned_ = SUCCEEDED(comHr);
+    }
+
+    ~ScopedPipelineApartment() {
+        if (roOwned_) {
+            RoUninitialize();
+        } else if (comOwned_) {
+            CoUninitialize();
+        }
+    }
+
+    ScopedPipelineApartment(const ScopedPipelineApartment&) = delete;
+    ScopedPipelineApartment& operator=(const ScopedPipelineApartment&) = delete;
+
+  private:
+    bool roOwned_ = false;
+    bool comOwned_ = false;
+};
+
+uint32_t findAdapterDeviceId(const WinDisplaySnapshot& display, uint32_t luidLow,
+                             int32_t luidHigh) noexcept {
+    if (display.displayAdapter.luidLow == luidLow && display.displayAdapter.luidHigh == luidHigh) {
+        return display.displayAdapter.deviceId;
+    }
+    for (const auto& a : display.allAdapters) {
+        if (a.luidLow == luidLow && a.luidHigh == luidHigh) return a.deviceId;
+    }
+    return 0U;
+}
 
 std::unique_ptr<IWinVideoEncoder> createEncoderInstance(WinEncoderBackend backend) {
     switch (backend) {
@@ -134,6 +175,7 @@ bool supportsCodec(const WinEncoderProbeResult& p, VideoCodec codec) noexcept {
 
 WindowsPicturePort::WindowsPicturePort() {
     orderEvent_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    startDoneEvent_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     watcherReadyEvent_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
 }
 
@@ -176,7 +218,9 @@ void WindowsPicturePort::watcherLoop() {
     wc.lpszClassName = CLASS_NAME;
     RegisterClassW(&wc);
 
-    HWND hwnd = CreateWindowExW(0, CLASS_NAME, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr,
+    // Use a regular hidden top-level window (never HWND_MESSAGE): message-only
+    // windows do not receive broadcast WM_DISPLAYCHANGE or WM_DEVICECHANGE.
+    HWND hwnd = CreateWindowExW(0, CLASS_NAME, L"", WS_OVERLAPPED, 0, 0, 0, 0, nullptr, nullptr,
                                 wc.hInstance, nullptr);
     if (hwnd != nullptr) {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&changeCallback_));
@@ -199,12 +243,12 @@ WindowsPicturePort::ProbeOutcome WindowsPicturePort::probeSystem() {
     input.displayPresent = out.display.hasDisplay;
     input.displayAdapter = out.display.displayAdapter;
 
-    if (shadersVerified_) {
+    if (shadersVerified_.load(std::memory_order_acquire)) {
         input.shadersCompiled = true;
     } else {
         input.shadersCompiled =
             D3D11Converter::probeShaders(input.shaderError, input.shaderErrorCode);
-        if (input.shadersCompiled) shadersVerified_ = true;
+        if (input.shadersCompiled) shadersVerified_.store(true, std::memory_order_release);
     }
 
     if (out.display.hasDisplay && input.shadersCompiled) {
@@ -244,6 +288,14 @@ PictureSupport WindowsPicturePort::support() {
     return out;
 }
 
+ID3D11Device* WindowsPicturePort::activeCaptureDevice() const noexcept {
+    return fallbackDevice_ ? fallbackDevice_.get() : dxgi_.device();
+}
+
+ID3D11DeviceContext* WindowsPicturePort::activeCaptureContext() const noexcept {
+    return fallbackContext_ ? fallbackContext_.get() : dxgi_.context();
+}
+
 bool WindowsPicturePort::initCrossAdapterTransfer(uint32_t targetLuidLow, int32_t targetLuidHigh,
                                                   uint32_t width, uint32_t height,
                                                   std::string& errorDetail, int64_t& errorCode) {
@@ -252,7 +304,7 @@ bool WindowsPicturePort::initCrossAdapterTransfer(uint32_t targetLuidLow, int32_
         return false;
     }
 
-    ID3D11Device* capDev = usingWgc_ ? fallbackDevice_.get() : dxgi_.device();
+    ID3D11Device* capDev = activeCaptureDevice();
     if (capDev == nullptr) {
         errorDetail = "Capture D3D11 device missing for cross-adapter transfer";
         errorCode = E_UNEXPECTED;
@@ -296,7 +348,7 @@ bool WindowsPicturePort::initCrossAdapterTransfer(uint32_t targetLuidLow, int32_
 }
 
 bool WindowsPicturePort::copyNv12AcrossAdapters() {
-    ID3D11DeviceContext* capCtx = usingWgc_ ? fallbackContext_.get() : dxgi_.context();
+    ID3D11DeviceContext* capCtx = activeCaptureContext();
     if (capCtx == nullptr || !encodeContext_ || !crossStageRead_ || !crossEncodeNv12_ ||
         converter_.nv12Texture() == nullptr) {
         return false;
@@ -311,25 +363,29 @@ bool WindowsPicturePort::copyNv12AcrossAdapters() {
     return true;
 }
 
-bool WindowsPicturePort::setupEncoderForChoice(const WinEncoderChoice& choice,
+bool WindowsPicturePort::setupEncoderForChoice(const WinDisplaySnapshot& display,
+                                               const WinEncoderChoice& choice,
                                                const std::vector<WinEncoderProbeResult>& probes,
                                                const PictureStart& what, std::string& errorDetail,
                                                int64_t& errorCode) {
-    ID3D11Device* capDev = usingWgc_ ? fallbackDevice_.get() : dxgi_.device();
-    ID3D11DeviceContext* capCtx = usingWgc_ ? fallbackContext_.get() : dxgi_.context();
+    ID3D11Device* capDev = activeCaptureDevice();
+    ID3D11DeviceContext* capCtx = activeCaptureContext();
 
     struct Candidate {
         WinEncoderBackend backend = WinEncoderBackend::None;
         bool crossAdapter = false;
         uint32_t luidLow = 0;
         int32_t luidHigh = 0;
+        uint32_t deviceId = 0;
     };
     std::vector<Candidate> candidates;
     candidates.push_back(
-        {choice.backend, choice.crossAdapter, choice.adapterLuidLow, choice.adapterLuidHigh});
+        {choice.backend, choice.crossAdapter, choice.adapterLuidLow, choice.adapterLuidHigh,
+         findAdapterDeviceId(display, choice.adapterLuidLow, choice.adapterLuidHigh)});
 
     // If the top hardware encoder fails at session-open time (e.g. consumer NVENC session cap),
     // try any other ready probe supporting the requested codec, then built-in software H.264.
+    const WinAdapterInfo& dispAdapter = display.displayAdapter;
     for (const auto& p : probes) {
         if (!supportsCodec(p, what.video.codec)) continue;
         if (p.backend == choice.backend && p.adapterLuidLow == choice.adapterLuidLow &&
@@ -337,9 +393,10 @@ bool WindowsPicturePort::setupEncoderForChoice(const WinEncoderChoice& choice,
             continue;
         }
         const bool isSw = p.backend == WinEncoderBackend::MftSoftware;
-        const bool isCross = !isSw && (p.adapterLuidLow != activeChoice_.adapterLuidLow ||
-                                       p.adapterLuidHigh != activeChoice_.adapterLuidHigh);
-        candidates.push_back({p.backend, isCross, p.adapterLuidLow, p.adapterLuidHigh});
+        const bool isCross = !isSw && (p.adapterLuidLow != dispAdapter.luidLow ||
+                                       p.adapterLuidHigh != dispAdapter.luidHigh);
+        candidates.push_back({p.backend, isCross, p.adapterLuidLow, p.adapterLuidHigh,
+                              findAdapterDeviceId(display, p.adapterLuidLow, p.adapterLuidHigh)});
     }
 
     for (const auto& cand : candidates) {
@@ -379,6 +436,7 @@ bool WindowsPicturePort::setupEncoderForChoice(const WinEncoderChoice& choice,
         cfg.splitUvTexture = converter_.splitUvTexture();
         cfg.adapterLuidLow = cand.luidLow;
         cfg.adapterLuidHigh = cand.luidHigh;
+        cfg.adapterDeviceId = cand.deviceId;
 
         if (candidateEncoder->initialize(cfg, errorDetail, errorCode)) {
             encoder_ = std::move(candidateEncoder);
@@ -389,24 +447,20 @@ bool WindowsPicturePort::setupEncoderForChoice(const WinEncoderChoice& choice,
     return false;
 }
 
-PictureStartResult WindowsPicturePort::start(const PictureStart& what, IPictureSink& sink) {
-    stop();
-
-    PictureStartResult res;
+bool WindowsPicturePort::initializePipelineOnThread(PictureStartResult& outRes) {
+    outRes = {};
     const ProbeOutcome probe = probeSystem();
     if (probe.choice.reason != PictureReason::None) {
-        res.started = false;
-        res.stage = (probe.choice.reason == PictureReason::NoDisplay) ? PictureStage::Capture
-                                                                      : PictureStage::Encode;
-        res.reason = probe.choice.reason;
-        res.detail = probe.choice.detail;
-        res.code = probe.choice.code;
-        return res;
+        outRes.started = false;
+        outRes.stage = (probe.choice.reason == PictureReason::NoDisplay) ? PictureStage::Capture
+                                                                         : PictureStage::Encode;
+        outRes.reason = probe.choice.reason;
+        outRes.detail = probe.choice.detail;
+        outRes.code = probe.choice.code;
+        return false;
     }
 
-    activeStart_ = what;
     activeChoice_ = probe.choice;
-    sink_ = &sink;
     usingWgc_ = false;
     usingCrossAdapter_ = false;
 
@@ -422,56 +476,85 @@ PictureStartResult WindowsPicturePort::start(const PictureStart& what, IPictureS
                                  probe.display.monitor, probe.display.width, probe.display.height,
                                  errDetail, errCode)) {
                 cleanupPipeline();
-                res.started = false;
-                res.stage = PictureStage::Capture;
-                res.reason = PictureReason::GraphicsFailed;
-                res.detail = errDetail;
-                res.code = errCode;
-                return res;
+                outRes.started = false;
+                outRes.stage = PictureStage::Capture;
+                outRes.reason = PictureReason::GraphicsFailed;
+                outRes.detail = errDetail;
+                outRes.code = errCode;
+                return false;
             }
             usingWgc_ = true;
         } else {
             cleanupPipeline();
-            res.started = false;
-            res.stage = PictureStage::Capture;
-            res.reason = (errCode == static_cast<int64_t>(DXGI_ERROR_NOT_FOUND))
-                             ? PictureReason::NoDisplay
-                             : PictureReason::GraphicsFailed;
-            res.detail = errDetail;
-            res.code = errCode;
-            return res;
+            outRes.started = false;
+            outRes.stage = PictureStage::Capture;
+            outRes.reason = (errCode == static_cast<int64_t>(DXGI_ERROR_NOT_FOUND))
+                                ? PictureReason::NoDisplay
+                                : PictureReason::GraphicsFailed;
+            outRes.detail = errDetail;
+            outRes.code = errCode;
+            return false;
         }
     }
 
-    ID3D11Device* capDev = usingWgc_ ? fallbackDevice_.get() : dxgi_.device();
-    ID3D11DeviceContext* capCtx = usingWgc_ ? fallbackContext_.get() : dxgi_.context();
-    if (!converter_.initialize(capDev, capCtx, what.video.width, what.video.height, errDetail,
+    ID3D11Device* capDev = activeCaptureDevice();
+    ID3D11DeviceContext* capCtx = activeCaptureContext();
+    if (!converter_.initialize(capDev, capCtx, activeStart_.video.width, activeStart_.video.height,
+                               errDetail, errCode)) {
+        cleanupPipeline();
+        outRes.started = false;
+        outRes.stage = PictureStage::Capture;
+        outRes.reason = PictureReason::GraphicsFailed;
+        outRes.detail = errDetail;
+        outRes.code = errCode;
+        return false;
+    }
+
+    if (!setupEncoderForChoice(probe.display, probe.choice, probe.probes, activeStart_, errDetail,
                                errCode)) {
         cleanupPipeline();
+        outRes.started = false;
+        outRes.stage = PictureStage::Encode;
+        outRes.reason = PictureReason::GraphicsFailed;
+        outRes.detail = errDetail;
+        outRes.code = errCode;
+        return false;
+    }
+
+    outRes.started = true;
+    outRes.reason = PictureReason::None;
+    return true;
+}
+
+PictureStartResult WindowsPicturePort::start(const PictureStart& what, IPictureSink& sink) {
+    stop();
+
+    if (!startDoneEvent_) {
+        PictureStartResult res;
         res.started = false;
         res.stage = PictureStage::Capture;
         res.reason = PictureReason::GraphicsFailed;
-        res.detail = errDetail;
-        res.code = errCode;
+        res.detail = "Failed to allocate Windows picture start event";
+        res.code = static_cast<int64_t>(E_OUTOFMEMORY);
         return res;
     }
 
-    if (!setupEncoderForChoice(probe.choice, probe.probes, what, errDetail, errCode)) {
-        cleanupPipeline();
-        res.started = false;
-        res.stage = PictureStage::Encode;
-        res.reason = PictureReason::GraphicsFailed;
-        res.detail = errDetail;
-        res.code = errCode;
-        return res;
-    }
-
+    activeStart_ = what;
+    sink_ = &sink;
+    startResult_ = {};
+    ResetEvent(startDoneEvent_.get());
     stopRequested_.store(false, std::memory_order_release);
     running_.store(true, std::memory_order_release);
-    pipelineThread_ = std::thread([this]() { pipelineLoop(); });
 
-    res.started = true;
-    res.reason = PictureReason::None;
+    pipelineThread_ = std::thread([this]() { pipelineLoop(); });
+    WaitForSingleObject(startDoneEvent_.get(), INFINITE);
+
+    const PictureStartResult res = startResult_;
+    if (!res.started) {
+        if (pipelineThread_.joinable()) pipelineThread_.join();
+        running_.store(false, std::memory_order_release);
+        sink_ = nullptr;
+    }
     return res;
 }
 
@@ -480,7 +563,6 @@ void WindowsPicturePort::stop() {
     if (orderEvent_) SetEvent(orderEvent_.get());
     if (pipelineThread_.joinable()) { pipelineThread_.join(); }
     running_.store(false, std::memory_order_release);
-    cleanupPipeline();
     sink_ = nullptr;
 }
 
@@ -518,6 +600,18 @@ void WindowsPicturePort::cleanupPipeline() noexcept {
 
 void WindowsPicturePort::pipelineLoop() {
     ScopedThreadRole role(ThreadRole::ScreenPicture);
+    ScopedPipelineApartment apartment;
+    struct PipelineTeardownGuard {
+        WindowsPicturePort* port = nullptr;
+        ~PipelineTeardownGuard() {
+            if (port != nullptr) port->cleanupPipeline();
+        }
+    } teardown{this};
+
+    const bool initialized = initializePipelineOnThread(startResult_);
+    if (startDoneEvent_) SetEvent(startDoneEvent_.get());
+    if (!initialized) return;
+
     ScopedMmcssGames mmcss;
 
     DxgiRecoveryState recovery;
@@ -526,60 +620,59 @@ void WindowsPicturePort::pipelineLoop() {
     std::chrono::steady_clock::time_point lastCapturedAt = std::chrono::steady_clock::now();
 
     while (!stopRequested_.load(std::memory_order_acquire)) {
-        // 1. Fulfil any immediately actionable order (Again, Keyframe with held frame,
-        //    or Next with a fresh converted picture).
-        if (hasConvertedFrame || !fresh) {
-            const std::optional<PictureOrder> order = sink_->takeOrder(fresh && hasConvertedFrame);
+        // 1. Fulfil any actionable order ONLY once a converted frame is held.
+        //    Calling sink_->takeOrder(false) before Frame 0 arrives would consume
+        //    the opening Keyframe order without answering it and deadlock the stream.
+        if (canPollWinPictureOrder(hasConvertedFrame)) {
+            const std::optional<PictureOrder> order = sink_->takeOrder(fresh);
             if (order.has_value()) {
                 if (order->kind == PictureOrderKind::Repair) {
                     sink_->onCannot();
                     continue;
                 }
-                if (hasConvertedFrame) {
-                    WinEncodeInput encIn;
-                    encIn.nv12Texture =
-                        usingCrossAdapter_ ? crossEncodeNv12_.get() : converter_.nv12Texture();
-                    encIn.splitYTexture = converter_.splitYTexture();
-                    encIn.splitUvTexture = converter_.splitUvTexture();
-                    encIn.forceKeyframe = (order->kind == PictureOrderKind::Keyframe);
-                    encIn.isAgain = (order->kind == PictureOrderKind::Again);
-                    encIn.bitsPerSecond = order->bitsPerSecond;
-                    encIn.targetBytes = order->targetBytes;
-                    encIn.maxBytes = order->maxBytes;
+                WinEncodeInput encIn;
+                encIn.nv12Texture =
+                    usingCrossAdapter_ ? crossEncodeNv12_.get() : converter_.nv12Texture();
+                encIn.splitYTexture = converter_.splitYTexture();
+                encIn.splitUvTexture = converter_.splitUvTexture();
+                encIn.forceKeyframe = (order->kind == PictureOrderKind::Keyframe);
+                encIn.isAgain = (order->kind == PictureOrderKind::Again);
+                encIn.bitsPerSecond = order->bitsPerSecond;
+                encIn.targetBytes = order->targetBytes;
+                encIn.maxBytes = order->maxBytes;
 
-                    const auto t0 = std::chrono::steady_clock::now();
-                    const WinEncodeOutput encoded = encoder_->encode(encIn);
-                    const auto t1 = std::chrono::steady_clock::now();
-                    const uint32_t encodeUs = static_cast<uint32_t>(std::max<int64_t>(
-                        0, std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count()));
+                const auto t0 = std::chrono::steady_clock::now();
+                const WinEncodeOutput encoded = encoder_->encode(encIn);
+                const auto t1 = std::chrono::steady_clock::now();
+                const uint32_t encodeUs = static_cast<uint32_t>(std::max<int64_t>(
+                    0, std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count()));
 
-                    if (encoded.status == WinEncodeStatus::Ok) {
-                        EncodedPicture pic;
-                        pic.annexB = encoded.annexB;
-                        pic.frame = order->frame;
-                        pic.refFrame =
-                            (order->kind == PictureOrderKind::Keyframe) ? 0U : order->refFrame;
-                        pic.capturedAt = lastCapturedAt;
-                        pic.encodeUs = encodeUs;
-                        sink_->onPicture(pic);
-                        fresh = false;
-                    } else if (encoded.status == WinEncodeStatus::LeftOut) {
-                        sink_->onLeftOut();
-                    } else if (encoded.status == WinEncodeStatus::Empty) {
-                        EncodedPicture pic;
-                        pic.frame = order->frame;
-                        pic.refFrame =
-                            (order->kind == PictureOrderKind::Keyframe) ? 0U : order->refFrame;
-                        pic.capturedAt = lastCapturedAt;
-                        pic.encodeUs = encodeUs;
-                        sink_->onPicture(pic);
-                        fresh = false;
-                    } else {
-                        sink_->onFailed(PictureStage::Encode, encoded.errorCode);
-                        break;
-                    }
-                    continue;
+                if (encoded.status == WinEncodeStatus::Ok) {
+                    EncodedPicture pic;
+                    pic.annexB = encoded.annexB;
+                    pic.frame = order->frame;
+                    pic.refFrame =
+                        (order->kind == PictureOrderKind::Keyframe) ? 0U : order->refFrame;
+                    pic.capturedAt = lastCapturedAt;
+                    pic.encodeUs = encodeUs;
+                    sink_->onPicture(pic);
+                    fresh = false;
+                } else if (encoded.status == WinEncodeStatus::LeftOut) {
+                    sink_->onLeftOut();
+                } else if (encoded.status == WinEncodeStatus::Empty) {
+                    EncodedPicture pic;
+                    pic.frame = order->frame;
+                    pic.refFrame =
+                        (order->kind == PictureOrderKind::Keyframe) ? 0U : order->refFrame;
+                    pic.capturedAt = lastCapturedAt;
+                    pic.encodeUs = encodeUs;
+                    sink_->onPicture(pic);
+                    fresh = false;
+                } else {
+                    sink_->onFailed(PictureStage::Encode, encoded.errorCode);
+                    break;
                 }
+                continue;
             }
         }
 
@@ -657,8 +750,11 @@ void WindowsPicturePort::pipelineLoop() {
             continue;
         }
 
-        if (dec.action == DxgiActionKind::ReacquireDuplication) {
-            if (dec.backoffMs > 0U && !sleepInterruptible(dec.backoffMs)) break;
+        DxgiActionKind pendingAction = dec.action;
+        uint32_t pendingBackoffMs = dec.backoffMs;
+
+        if (pendingAction == DxgiActionKind::ReacquireDuplication) {
+            if (pendingBackoffMs > 0U && !sleepInterruptible(pendingBackoffMs)) break;
             std::string err;
             int64_t code = 0;
             if (!dxgi_.reacquireDuplication(err, code)) {
@@ -669,19 +765,28 @@ void WindowsPicturePort::pipelineLoop() {
                         sink_->onFailed(PictureStage::Capture, code);
                         break;
                     }
+                    if (remDec.action == DxgiActionKind::RecreateDevice) {
+                        pendingAction = DxgiActionKind::RecreateDevice;
+                        pendingBackoffMs = remDec.backoffMs;
+                    }
                 }
             }
-            continue;
+            if (pendingAction == DxgiActionKind::ReacquireDuplication) continue;
         }
 
-        if (dec.action == DxgiActionKind::RecreateDevice) {
-            if (dec.backoffMs > 0U && !sleepInterruptible(dec.backoffMs)) break;
+        if (pendingAction == DxgiActionKind::RecreateDevice) {
+            if (pendingBackoffMs > 0U && !sleepInterruptible(pendingBackoffMs)) break;
             std::string err;
             int64_t code = 0;
             if (encoder_) {
                 encoder_->shutdown();
                 encoder_.reset();
             }
+            crossEncodeNv12_.reset();
+            crossStageRead_.reset();
+            encodeContext_.reset();
+            encodeDevice_.reset();
+            usingCrossAdapter_ = false;
             converter_.shutdown();
             if (!dxgi_.recreateDevice(err, code) ||
                 !converter_.initialize(dxgi_.device(), dxgi_.context(), activeStart_.video.width,
@@ -690,8 +795,9 @@ void WindowsPicturePort::pipelineLoop() {
                 break;
             }
             const ProbeOutcome refreshed = probeSystem();
-            if (!setupEncoderForChoice(refreshed.choice, refreshed.probes, activeStart_, err,
-                                       code)) {
+            activeChoice_ = refreshed.choice;
+            if (!setupEncoderForChoice(refreshed.display, refreshed.choice, refreshed.probes,
+                                       activeStart_, err, code)) {
                 sink_->onFailed(PictureStage::Encode, code);
                 break;
             }
@@ -700,7 +806,7 @@ void WindowsPicturePort::pipelineLoop() {
             continue;
         }
 
-        if (dec.action == DxgiActionKind::SwitchToWgc) {
+        if (pendingAction == DxgiActionKind::SwitchToWgc) {
             std::string err;
             int64_t code = 0;
             const auto& disp = dxgi_.display();
@@ -714,7 +820,7 @@ void WindowsPicturePort::pipelineLoop() {
             continue;
         }
 
-        if (dec.action == DxgiActionKind::FailCapture) {
+        if (pendingAction == DxgiActionKind::FailCapture) {
             sink_->onFailed(PictureStage::Capture, acq.errorCode);
             break;
         }

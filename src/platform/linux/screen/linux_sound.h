@@ -31,12 +31,17 @@ class LinuxSoundPort final : public ISoundPort {
     LinuxSoundProbe probeBackends() const;
     bool startPipeWire(ISoundSink& sink, std::string& errDetail, int64_t& errCode);
     bool startPulseAudio(ISoundSink& sink, std::string& errDetail, int64_t& errCode);
+    void startWatcher();
+    void stopWatcher();
+    void signalChanged();
 
     std::mutex cbMtx_;
     std::function<void()> changed_;
 
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    struct WatchImpl;
+    std::unique_ptr<WatchImpl> watcher_;
 };
 
 } // namespace satellite::screen::linuxos

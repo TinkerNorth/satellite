@@ -6,8 +6,10 @@
 
 #include <fcntl.h>
 #include <spawn.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <vector>
@@ -69,10 +71,14 @@ void LinuxScreenSign::start() {
 }
 
 void LinuxScreenSign::stop() {
-    if (!worker_.joinable()) return;
+    if (!worker_.joinable()) {
+        reapSpawned();
+        return;
+    }
     stopping_.store(true, std::memory_order_release);
     wake_.notify();
     worker_.join();
+    reapSpawned();
 }
 
 void LinuxScreenSign::sync(const ActiveScreenSign& sign) {
@@ -176,6 +182,7 @@ void LinuxScreenSign::closeNotification(const DbusPrivateConnection& bus, uint32
 }
 
 void LinuxScreenSign::openDashboard() const {
+    reapSpawned();
     const int port = webPort_ ? webPort_() : DEFAULT_WEB_PORT;
     std::string prog = "xdg-open";
     std::string url = "http://localhost:" + std::to_string(port) + "/dashboard";
@@ -189,6 +196,26 @@ void LinuxScreenSign::openDashboard() const {
     const int rc = ::posix_spawnp(&pid, prog.c_str(), &actions, nullptr, argv, environ);
     posix_spawn_file_actions_destroy(&actions);
     if (rc != 0) return;
+    if (pid > 0) {
+        const std::lock_guard<std::mutex> lock(spawnedMtx_);
+        spawnedPids_.push_back(pid);
+    }
+    reapSpawned();
+}
+
+bool LinuxScreenSign::reapSpawned() const {
+    const std::lock_guard<std::mutex> lock(spawnedMtx_);
+    auto it = spawnedPids_.begin();
+    while (it != spawnedPids_.end()) {
+        int status = 0;
+        const pid_t r = ::waitpid(*it, &status, WNOHANG);
+        if (r > 0 || (r < 0 && errno == ECHILD)) {
+            it = spawnedPids_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return !spawnedPids_.empty();
 }
 
 void LinuxScreenSign::run() {
@@ -306,8 +333,13 @@ void LinuxScreenSign::run() {
             continue;
         }
 
-        // 0 Hz idle when no resident notification is active.
-        wake_.wait(std::nullopt);
+        const bool hasChildren = reapSpawned();
+        // 0 Hz idle when no resident notification or un-reaped xdg-open child is active.
+        if (hasChildren) {
+            wake_.wait(std::chrono::steady_clock::now() + std::chrono::seconds(1));
+        } else {
+            wake_.wait(std::nullopt);
+        }
     }
 
     // Clear persistent sign cleanly on shutdown.

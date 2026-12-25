@@ -15,8 +15,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <random>
 #include <sstream>
+#include <unordered_set>
 
 namespace satellite::screen::linuxos {
 
@@ -200,7 +203,7 @@ struct PipeWireApi {
 
     bool load() {
         if (lib.isOpen()) return true;
-        if (!lib.openFirst(PIPEWIRE_SONAMES)) return false;
+        if (!lib.openFirst(PIPEWIRE_SONAMES, /*noDelete=*/true)) return false;
         const bool ok =
             lib.load("pw_init", init) && lib.load("pw_thread_loop_new", threadLoopNew) &&
             lib.load("pw_thread_loop_start", threadLoopStart) &&
@@ -292,6 +295,16 @@ class PodWriter {
         pushU32(4);
         pushU32(SPA_TYPE_ID);
         for (const uint32_t v : values) pushU32(v);
+        pad8();
+    }
+
+    void addPropLong(uint32_t key, uint64_t value) {
+        pad8();
+        pushU32(key);
+        pushU32(0);
+        pushU32(8);
+        pushU32(SPA_TYPE_LONG);
+        pushU64(value);
         pad8();
     }
 
@@ -416,12 +429,17 @@ uint32_t spaVideoFormatToFourCc(uint32_t spaFormat) noexcept {
 }
 
 struct ParsedVideoFormat {
+    uint32_t spaFormat = SPA_VIDEO_FORMAT_BGRX;
     uint32_t drmFormat = FOURCC_XRGB8888;
     uint64_t modifier = DRM_MODIFIER_INVALID;
     bool hasModifier = false;
+    bool modifierNeedsFixation = false;
+    std::vector<uint64_t> offeredModifiers;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t fps = 60;
+    uint32_t fpsNum = 60;
+    uint32_t fpsDen = 1;
 };
 
 ParsedVideoFormat parseSpaVideoFormat(const SpaPod* pod) noexcept {
@@ -432,9 +450,11 @@ ParsedVideoFormat parseSpaVideoFormat(const SpaPod* pod) noexcept {
     size_t pos = 16U; // skip pod header (8) + object type/id (8)
     while (pos + 16U <= totalEnd) {
         uint32_t key = 0;
+        uint32_t propFlags = 0;
         uint32_t valSize = 0;
         uint32_t valType = 0;
         std::memcpy(&key, base + pos, 4);
+        std::memcpy(&propFlags, base + pos + 4, 4);
         std::memcpy(&valSize, base + pos + 8, 4);
         std::memcpy(&valType, base + pos + 12, 4);
         const size_t payload = pos + 16U;
@@ -442,10 +462,34 @@ ParsedVideoFormat parseSpaVideoFormat(const SpaPod* pod) noexcept {
         if (key == SPA_FORMAT_VIDEO_FORMAT && valType == SPA_TYPE_ID && valSize >= 4U) {
             uint32_t fmt = 0;
             std::memcpy(&fmt, base + payload, 4);
+            out.spaFormat = fmt;
             out.drmFormat = spaVideoFormatToFourCc(fmt);
-        } else if (key == SPA_FORMAT_VIDEO_MODIFIER && valType == SPA_TYPE_LONG && valSize >= 8U) {
-            std::memcpy(&out.modifier, base + payload, 8);
-            out.hasModifier = true;
+        } else if (key == SPA_FORMAT_VIDEO_MODIFIER) {
+            const bool dontFixate = (propFlags & SPA_POD_PROP_FLAG_DONT_FIXATE) != 0U;
+            if (valType == SPA_TYPE_LONG && valSize >= 8U) {
+                std::memcpy(&out.modifier, base + payload, 8);
+                out.hasModifier = true;
+                out.modifierNeedsFixation = dontFixate;
+                out.offeredModifiers.push_back(out.modifier);
+            } else if (valType == SPA_TYPE_CHOICE && valSize >= 24U) {
+                uint32_t childSize = 0;
+                uint32_t childType = 0;
+                std::memcpy(&childSize, base + payload + 8, 4);
+                std::memcpy(&childType, base + payload + 12, 4);
+                if (childType == SPA_TYPE_LONG && childSize == 8U) {
+                    const size_t count = (valSize - 16U) / 8U;
+                    for (size_t i = 0; i < count; ++i) {
+                        uint64_t mod = 0;
+                        std::memcpy(&mod, base + payload + 16U + i * 8U, 8);
+                        out.offeredModifiers.push_back(mod);
+                    }
+                    if (!out.offeredModifiers.empty()) {
+                        out.modifier = out.offeredModifiers[0];
+                        out.hasModifier = true;
+                        out.modifierNeedsFixation = true;
+                    }
+                }
+            }
         } else if (key == SPA_FORMAT_VIDEO_SIZE && valType == SPA_TYPE_RECTANGLE && valSize >= 8U) {
             std::memcpy(&out.width, base + payload, 4);
             std::memcpy(&out.height, base + payload + 4, 4);
@@ -455,13 +499,81 @@ ParsedVideoFormat parseSpaVideoFormat(const SpaPod* pod) noexcept {
             uint32_t den = 1;
             std::memcpy(&num, base + payload, 4);
             std::memcpy(&den, base + payload + 4, 4);
-            if (den > 0 && num > 0) out.fps = std::max(1U, num / den);
+            if (den > 0 && num > 0) {
+                out.fpsNum = num;
+                out.fpsDen = den;
+                out.fps = std::max(1U, num / den);
+            }
         }
         const size_t next = payload + valSize;
         pos = (next + 7U) & ~size_t{7U};
     }
     return out;
 }
+
+uint64_t chooseFixatedModifier(const std::vector<uint64_t>& offered) noexcept {
+    // Prefer linear DRM modifier when offered (universally importable by VA-API VPP).
+    for (const uint64_t m : offered) {
+        if (m == DRM_MODIFIER_LINEAR) return DRM_MODIFIER_LINEAR;
+    }
+    for (const uint64_t m : offered) {
+        if (m != DRM_MODIFIER_INVALID) return m;
+    }
+    return DRM_MODIFIER_INVALID;
+}
+
+void ensurePipeWireInitialized(PipeWireApi::InitFn initFn) {
+    static std::once_flag pwInitOnce;
+    std::call_once(pwInitOnce, [initFn] {
+        int argc = 0;
+        initFn(&argc, nullptr);
+    });
+}
+
+// Coordinates safe return of held PipeWire DMA-BUF PwBuffer* pointers back to
+// the stream from either the PipeWire loop thread or the encoder thread.
+struct PwBufferReturner {
+    PipeWireApi* pw = nullptr;
+    PwThreadLoop* loop = nullptr;
+    PwStream* stream = nullptr;
+    std::atomic<std::thread::id> loopThreadId{};
+
+    // Acquired ONLY by non-loop threads (encoder thread) and at the very start
+    // of stop() before locking the PipeWire thread loop. Never acquired on the
+    // PipeWire loop thread -> guarantees zero lock-order inversion.
+    std::mutex externalMtx;
+    bool active = true;
+
+    // Leaf mutex tracking buffers removed by PipeWire renegotiation.
+    std::mutex removedMtx;
+    std::unordered_set<PwBuffer*> removedBuffers;
+
+    void markRemoved(PwBuffer* buf) {
+        const std::lock_guard<std::mutex> lock(removedMtx);
+        removedBuffers.insert(buf);
+    }
+
+    bool consumeIfRemoved(PwBuffer* buf) {
+        const std::lock_guard<std::mutex> lock(removedMtx);
+        return removedBuffers.erase(buf) > 0U;
+    }
+
+    void returnBuffer(PwBuffer* buf) {
+        if (buf == nullptr) return;
+        if (consumeIfRemoved(buf)) return;
+        if (std::this_thread::get_id() == loopThreadId.load(std::memory_order_acquire)) {
+            if (active && stream != nullptr) pw->streamQueueBuffer(stream, buf);
+            return;
+        }
+        const std::lock_guard<std::mutex> lock(externalMtx);
+        if (!active || loop == nullptr || stream == nullptr) return;
+        pw->threadLoopLock(loop);
+        if (active && stream != nullptr && !consumeIfRemoved(buf)) {
+            pw->streamQueueBuffer(stream, buf);
+        }
+        pw->threadLoopUnlock(loop);
+    }
+};
 
 std::string makeRandomToken(const char* prefix) {
     std::random_device rd;
@@ -645,6 +757,7 @@ struct PortalPipeWireCapture::Impl {
     CaptureCallbacks callbacks;
     ParsedVideoFormat format;
     bool preferDmaBuf = true;
+    std::shared_ptr<PwBufferReturner> returner;
     std::atomic<uint64_t> sequence{0};
     std::atomic<bool> stopping{false};
     std::thread monitorThread;
@@ -652,6 +765,10 @@ struct PortalPipeWireCapture::Impl {
     static void onStateChanged(void* data, int /*oldState*/, int state, const char* /*err*/) {
         auto* const self = static_cast<Impl*>(data);
         if (self == nullptr || self->stopping.load(std::memory_order_acquire)) return;
+        if (self->returner) {
+            self->returner->loopThreadId.store(std::this_thread::get_id(),
+                                               std::memory_order_release);
+        }
         if (state == PW_STREAM_STATE_PAUSED) {
             if (self->callbacks.onBlocked) self->callbacks.onBlocked(true);
         } else if (state == PW_STREAM_STATE_STREAMING) {
@@ -661,20 +778,76 @@ struct PortalPipeWireCapture::Impl {
         }
     }
 
+    static void onRemoveBuffer(void* data, PwBuffer* buf) {
+        auto* const self = static_cast<Impl*>(data);
+        if (self != nullptr && self->returner && buf != nullptr) {
+            self->returner->markRemoved(buf);
+        }
+    }
+
     static void onParamChanged(void* data, uint32_t id, const SpaPod* param) {
         auto* const self = static_cast<Impl*>(data);
         if (self == nullptr || param == nullptr || id != SPA_PARAM_FORMAT) return;
+        if (self->returner) {
+            self->returner->loopThreadId.store(std::this_thread::get_id(),
+                                               std::memory_order_release);
+        }
         const ParsedVideoFormat next = parseSpaVideoFormat(param);
+
+        // PipeWire DMA-BUF modifier fixation protocol: when SPA_FORMAT_VIDEO_MODIFIER
+        // carries DONT_FIXATE or a CHOICE list, pick a concrete modifier and re-update
+        // SPA_PARAM_ENUM_FORMAT without DONT_FIXATE before advertising SPA_PARAM_BUFFERS.
+        if (next.modifierNeedsFixation && self->preferDmaBuf) {
+            const uint64_t chosen = chooseFixatedModifier(next.offeredModifiers);
+            constexpr std::array<uint32_t, 6> FALLBACK_FORMATS = {
+                SPA_VIDEO_FORMAT_BGRX, SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_RGBX,
+                SPA_VIDEO_FORMAT_RGBA, SPA_VIDEO_FORMAT_NV12, SPA_VIDEO_FORMAT_XRGB_210LE,
+            };
+            const uint32_t w = next.width > 0 ? next.width : 1920U;
+            const uint32_t h = next.height > 0 ? next.height : 1080U;
+
+            PodWriter fixatedPod;
+            const size_t o1 = fixatedPod.beginObject(SPA_TYPE_OBJECT_FORMAT, SPA_PARAM_ENUM_FORMAT);
+            fixatedPod.addPropId(SPA_FORMAT_MEDIA_TYPE, SPA_MEDIA_TYPE_VIDEO);
+            fixatedPod.addPropId(SPA_FORMAT_MEDIA_SUBTYPE, SPA_MEDIA_SUBTYPE_RAW);
+            fixatedPod.addPropId(SPA_FORMAT_VIDEO_FORMAT, next.spaFormat);
+            fixatedPod.addPropLong(SPA_FORMAT_VIDEO_MODIFIER, chosen);
+            fixatedPod.addPropChoiceRect(SPA_FORMAT_VIDEO_SIZE, w, h, 1, 1, 8192, 8192);
+            fixatedPod.addPropChoiceFraction(SPA_FORMAT_VIDEO_FRAMERATE, next.fpsNum, next.fpsDen,
+                                             0, 1, 240, 1);
+            fixatedPod.endObject(o1);
+
+            PodWriter shmPod;
+            const size_t o2 = shmPod.beginObject(SPA_TYPE_OBJECT_FORMAT, SPA_PARAM_ENUM_FORMAT);
+            shmPod.addPropId(SPA_FORMAT_MEDIA_TYPE, SPA_MEDIA_TYPE_VIDEO);
+            shmPod.addPropId(SPA_FORMAT_MEDIA_SUBTYPE, SPA_MEDIA_SUBTYPE_RAW);
+            shmPod.addPropChoiceIds(SPA_FORMAT_VIDEO_FORMAT, FALLBACK_FORMATS);
+            shmPod.addPropChoiceRect(SPA_FORMAT_VIDEO_SIZE, w, h, 1, 1, 8192, 8192);
+            shmPod.addPropChoiceFraction(SPA_FORMAT_VIDEO_FRAMERATE, next.fpsNum, next.fpsDen, 0, 1,
+                                         240, 1);
+            shmPod.endObject(o2);
+
+            if (chosen != DRM_MODIFIER_INVALID) {
+                const SpaPod* params[2] = {fixatedPod.pod(), shmPod.pod()};
+                self->pw.streamUpdateParams(self->stream, params, 2);
+            } else {
+                const SpaPod* params[1] = {shmPod.pod()};
+                self->pw.streamUpdateParams(self->stream, params, 1);
+            }
+            return;
+        }
+
         const bool sizeChanged = self->format.width != 0 && (next.width != self->format.width ||
                                                              next.height != self->format.height);
         self->format = next;
 
         // Advertise buffer support for DMA-BUF (zero-copy when encoder supports
-        // it), MemFd, and MemPtr.
+        // it and a modifier was negotiated), MemFd, and MemPtr.
         PodWriter bufPod;
         const size_t obj = bufPod.beginObject(SPA_TYPE_OBJECT_PARAM_BUFFERS, SPA_PARAM_BUFFERS);
         bufPod.addPropChoiceIntRange(SPA_PARAM_BUFFERS_BUFFERS, 4, 2, 8);
-        const uint32_t dataTypes = (self->preferDmaBuf ? (1U << SPA_DATA_DMABUF) : 0U) |
+        const bool allowDmaBuf = self->preferDmaBuf && next.hasModifier;
+        const uint32_t dataTypes = (allowDmaBuf ? (1U << SPA_DATA_DMABUF) : 0U) |
                                    (1U << SPA_DATA_MEMFD) | (1U << SPA_DATA_MEMPTR);
         bufPod.addPropChoiceFlags(SPA_PARAM_BUFFERS_DATATYPE, satellite::bits::asInt32(dataTypes));
         bufPod.endObject(obj);
@@ -687,9 +860,14 @@ struct PortalPipeWireCapture::Impl {
     static void onProcess(void* data) {
         auto* const self = static_cast<Impl*>(data);
         if (self == nullptr || self->stopping.load(std::memory_order_acquire)) return;
+        if (self->returner) {
+            self->returner->loopThreadId.store(std::this_thread::get_id(),
+                                               std::memory_order_release);
+        }
         PwBuffer* const pwBuf = self->pw.streamDequeueBuffer(self->stream);
         if (pwBuf == nullptr) return;
 
+        bool transferredDmaBufHold = false;
         if (pwBuf->buffer != nullptr && pwBuf->buffer->nDatas > 0 &&
             pwBuf->buffer->datas != nullptr && self->format.width > 0 && self->format.height > 0 &&
             self->callbacks.onFrame) {
@@ -716,6 +894,13 @@ struct PortalPipeWireCapture::Impl {
                                 ? static_cast<uint32_t>(sb->datas[i].chunk->stride)
                                 : frame.width * 4U;
                     }
+                }
+                // Keep pwBuf dequeued until all frame holders finish GPU import/encode.
+                if (self->returner) {
+                    std::shared_ptr<PwBufferReturner> ret = self->returner;
+                    frame.bufferHold = std::shared_ptr<void>(
+                        pwBuf, [ret](void* p) { ret->returnBuffer(static_cast<PwBuffer*>(p)); });
+                    transferredDmaBufHold = true;
                 }
                 self->callbacks.onFrame(frame);
             } else if (d0.type == SPA_DATA_MEMFD && d0.fd >= 0 && d0.chunk != nullptr &&
@@ -751,7 +936,7 @@ struct PortalPipeWireCapture::Impl {
                 self->callbacks.onFrame(frame);
             }
         }
-        self->pw.streamQueueBuffer(self->stream, pwBuf);
+        if (!transferredDmaBufHold) { self->pw.streamQueueBuffer(self->stream, pwBuf); }
     }
 };
 
@@ -1073,8 +1258,7 @@ PictureStartResult PortalPipeWireCapture::start(const CaptureCallbacks& callback
     state->format.width = info.width;
     state->format.height = info.height;
 
-    int pwArgc = 0;
-    state->pw.init(&pwArgc, nullptr);
+    ensurePipeWireInitialized(state->pw.init);
     state->loop = state->pw.threadLoopNew("satellite-pw-video", nullptr);
     if (state->loop == nullptr) {
         ::close(state->pipeWireFd);
@@ -1115,8 +1299,14 @@ PictureStartResult PortalPipeWireCapture::start(const CaptureCallbacks& callback
         return res;
     }
 
+    state->returner = std::make_shared<PwBufferReturner>();
+    state->returner->pw = &state->pw;
+    state->returner->loop = state->loop;
+    state->returner->stream = state->stream;
+
     state->events.stateChanged = &Impl::onStateChanged;
     state->events.paramChanged = &Impl::onParamChanged;
+    state->events.removeBuffer = &Impl::onRemoveBuffer;
     state->events.process = &Impl::onProcess;
     state->pw.streamAddListener(state->stream, &state->streamListener, &state->events, state.get());
 
@@ -1174,6 +1364,10 @@ PictureStartResult PortalPipeWireCapture::start(const CaptureCallbacks& callback
 void PortalPipeWireCapture::stop() {
     if (!impl_) return;
     impl_->stopping.store(true, std::memory_order_release);
+    if (impl_->returner) {
+        const std::lock_guard<std::mutex> lock(impl_->returner->externalMtx);
+        impl_->returner->active = false;
+    }
     if (impl_->loop != nullptr) {
         impl_->pw.threadLoopLock(impl_->loop);
         if (impl_->stream != nullptr) {
@@ -1181,6 +1375,7 @@ void PortalPipeWireCapture::stop() {
             impl_->pw.streamDestroy(impl_->stream);
             impl_->stream = nullptr;
         }
+        if (impl_->returner) impl_->returner->stream = nullptr;
         impl_->pw.threadLoopUnlock(impl_->loop);
         impl_->pw.threadLoopStop(impl_->loop);
     }

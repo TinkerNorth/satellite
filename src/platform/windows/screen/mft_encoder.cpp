@@ -9,8 +9,12 @@
 #include <mferror.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <string>
 
 namespace satellite::screen::win {
@@ -27,8 +31,15 @@ constexpr CLSID K_CLSID_CMSH264_ENCODER_MFT = {
 // Local explicit GUIDs so neither MSVC nor MinGW needs extra codec/MF header versions.
 constexpr IID K_IID_ICODEC_API = {
     0x901db4c7, 0x31ce, 0x41a2, {0x85, 0xdc, 0x8f, 0xa0, 0xbf, 0x41, 0xb8, 0xda}};
+constexpr IID K_IID_IMF_ASYNC_CALLBACK = {
+    0xa27003cf, 0x2354, 0x4f2a, {0x8d, 0x6a, 0xab, 0x7c, 0xff, 0x15, 0x43, 0x7e}};
 constexpr GUID K_MF_VIDEO_FORMAT_HEVC = {
     0x43564548, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+constexpr GUID K_MFT_ENUM_ADAPTER_LUID = {
+    0x1d39518c, 0xe220, 0x4da8, {0xa0, 0x7f, 0xba, 0x17, 0x25, 0x52, 0xd6, 0xb1}};
+
+constexpr DWORD K_MFASYNC_CALLBACK_QUEUE_MULTITHREADED = 0x00000005UL;
+constexpr auto ASYNC_MFT_FRAME_TIMEOUT = std::chrono::milliseconds(500);
 
 constexpr GUID K_CODECAPI_LOW_LATENCY = {
     0x9c27891a, 0xed7a, 0x40e1, {0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee}};
@@ -52,6 +63,10 @@ using MfShutdownFn = HRESULT(STDAPICALLTYPE*)();
 using MftEnumExFn = HRESULT(STDAPICALLTYPE*)(GUID, UINT32, const MFT_REGISTER_TYPE_INFO*,
                                              const MFT_REGISTER_TYPE_INFO*, IMFActivate***,
                                              UINT32*);
+using MftEnum2Fn = HRESULT(STDAPICALLTYPE*)(GUID, UINT32, const MFT_REGISTER_TYPE_INFO*,
+                                            const MFT_REGISTER_TYPE_INFO*, IMFAttributes*,
+                                            IMFActivate***, UINT32*);
+using MfCreateAttributesFn = HRESULT(STDAPICALLTYPE*)(IMFAttributes**, UINT32);
 using MfCreateMediaTypeFn = HRESULT(STDAPICALLTYPE*)(IMFMediaType**);
 using MfCreateSampleFn = HRESULT(STDAPICALLTYPE*)(IMFSample**);
 using MfCreateMemoryBufferFn = HRESULT(STDAPICALLTYPE*)(DWORD, IMFMediaBuffer**);
@@ -96,6 +111,8 @@ struct MftEncoder::MfApi {
     MfStartupFn startup = nullptr;
     MfShutdownFn shutdown = nullptr;
     MftEnumExFn enumEx = nullptr;
+    MftEnum2Fn enum2 = nullptr;
+    MfCreateAttributesFn createAttributes = nullptr;
     MfCreateMediaTypeFn createMediaType = nullptr;
     MfCreateSampleFn createSample = nullptr;
     MfCreateMemoryBufferFn createMemoryBuffer = nullptr;
@@ -106,6 +123,8 @@ struct MftEncoder::MfApi {
         startup = procAddress<MfStartupFn>(mod, "MFStartup");
         shutdown = procAddress<MfShutdownFn>(mod, "MFShutdown");
         enumEx = procAddress<MftEnumExFn>(mod, "MFTEnumEx");
+        enum2 = procAddress<MftEnum2Fn>(mod, "MFTEnum2");
+        createAttributes = procAddress<MfCreateAttributesFn>(mod, "MFCreateAttributes");
         createMediaType = procAddress<MfCreateMediaTypeFn>(mod, "MFCreateMediaType");
         createSample = procAddress<MfCreateSampleFn>(mod, "MFCreateSample");
         createMemoryBuffer = procAddress<MfCreateMemoryBufferFn>(mod, "MFCreateMemoryBuffer");
@@ -117,6 +136,168 @@ struct MftEncoder::MfApi {
                createMediaType != nullptr && createSample != nullptr &&
                createMemoryBuffer != nullptr;
     }
+};
+
+// Non-blocking IMFAsyncCallback pump for async hardware MFTs. Tracks pipelined
+// METransformNeedInput / METransformHaveOutput token counts across frames and
+// supports bounded waits and clean shutdown without ever blocking GetEvent(0).
+class MftEncoder::AsyncEventPump final : public IMFAsyncCallback {
+  public:
+    AsyncEventPump() = default;
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (ppv == nullptr) return E_POINTER;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, K_IID_IMF_ASYNC_CALLBACK)) {
+            *ppv = static_cast<IMFAsyncCallback*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return refCount_.fetch_add(1UL, std::memory_order_relaxed) + 1UL;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG next = refCount_.fetch_sub(1UL, std::memory_order_acq_rel) - 1UL;
+        if (next == 0UL) delete this;
+        return next;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetParameters(DWORD* pdwFlags, DWORD* pdwQueue) override {
+        if (pdwFlags == nullptr || pdwQueue == nullptr) return E_POINTER;
+        *pdwFlags = 0;
+        *pdwQueue = K_MFASYNC_CALLBACK_QUEUE_MULTITHREADED;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Invoke(IMFAsyncResult* pAsyncResult) override {
+        ComPtr<IMFMediaEventGenerator> localGen;
+        {
+            const std::lock_guard<std::mutex> lock(mtx_);
+            if (stopped_ || !gen_) return S_OK;
+            localGen = gen_;
+            ++inFlight_;
+        }
+
+        ComPtr<IMFMediaEvent> ev;
+        const HRESULT endHr = localGen->EndGetEvent(pAsyncResult, ev.put());
+
+        bool keepPumping = false;
+        {
+            const std::lock_guard<std::mutex> lock(mtx_);
+            if (!stopped_) {
+                if (FAILED(endHr) || !ev) {
+                    if (SUCCEEDED(errorHr_)) errorHr_ = FAILED(endHr) ? endHr : E_FAIL;
+                } else {
+                    MediaEventType type = MEUnknown;
+                    const HRESULT typeHr = ev->GetType(&type);
+                    if (FAILED(typeHr)) {
+                        if (SUCCEEDED(errorHr_)) errorHr_ = typeHr;
+                    } else if (type == METransformNeedInput) {
+                        ++needInputTokens_;
+                        keepPumping = true;
+                    } else if (type == METransformHaveOutput) {
+                        ++haveOutputTokens_;
+                        keepPumping = true;
+                    } else if (type == MEError) {
+                        HRESULT status = E_FAIL;
+                        if (SUCCEEDED(ev->GetStatus(&status)) && FAILED(status)) {
+                            errorHr_ = status;
+                        } else {
+                            errorHr_ = E_FAIL;
+                        }
+                    } else {
+                        keepPumping = true;
+                    }
+                }
+            }
+            --inFlight_;
+        }
+        cv_.notify_all();
+
+        if (keepPumping) {
+            const HRESULT nextHr = localGen->BeginGetEvent(this, nullptr);
+            if (FAILED(nextHr)) {
+                const std::lock_guard<std::mutex> lock(mtx_);
+                if (!stopped_ && SUCCEEDED(errorHr_)) errorHr_ = nextHr;
+                cv_.notify_all();
+            }
+        }
+        return S_OK;
+    }
+
+    HRESULT start(IMFMediaEventGenerator* gen) {
+        if (gen == nullptr) return E_POINTER;
+        {
+            const std::lock_guard<std::mutex> lock(mtx_);
+            gen_.reset(gen);
+            gen_->AddRef();
+            stopped_ = false;
+            needInputTokens_ = 0U;
+            haveOutputTokens_ = 0U;
+            errorHr_ = S_OK;
+        }
+        return gen->BeginGetEvent(this, nullptr);
+    }
+
+    void stop() noexcept {
+        std::unique_lock<std::mutex> lock(mtx_);
+        stopped_ = true;
+        gen_.reset();
+        cv_.notify_all();
+        cv_.wait_for(lock, std::chrono::milliseconds(500), [this] { return inFlight_ == 0; });
+    }
+
+    enum class TokenKind : uint8_t {
+        NeedInput,
+        HaveOutput,
+        Timeout,
+        Error,
+    };
+
+    TokenKind waitForNext(bool allowInput, std::chrono::steady_clock::time_point deadline,
+                          HRESULT& outHr) {
+        std::unique_lock<std::mutex> lock(mtx_);
+        const auto ready = [&] {
+            if (stopped_ || FAILED(errorHr_)) return true;
+            if (haveOutputTokens_ > 0U) return true;
+            return allowInput && needInputTokens_ > 0U;
+        };
+        if (!cv_.wait_until(lock, deadline, ready)) { return TokenKind::Timeout; }
+        if (FAILED(errorHr_)) {
+            outHr = errorHr_;
+            return TokenKind::Error;
+        }
+        if (stopped_) {
+            outHr = E_ABORT;
+            return TokenKind::Error;
+        }
+        if (allowInput && needInputTokens_ > 0U) {
+            --needInputTokens_;
+            return TokenKind::NeedInput;
+        }
+        if (haveOutputTokens_ > 0U) {
+            --haveOutputTokens_;
+            return TokenKind::HaveOutput;
+        }
+        return TokenKind::Timeout;
+    }
+
+  private:
+    ~AsyncEventPump() = default;
+
+    std::atomic<ULONG> refCount_{1UL};
+    std::mutex mtx_;
+    std::condition_variable cv_;
+    ComPtr<IMFMediaEventGenerator> gen_;
+    uint32_t needInputTokens_ = 0U;
+    uint32_t haveOutputTokens_ = 0U;
+    int inFlight_ = 0;
+    HRESULT errorHr_ = S_OK;
+    bool stopped_ = false;
 };
 
 namespace {
@@ -137,23 +318,128 @@ bool loadMfPlat(UniqueModule& mod, MftEncoder::MfApi& api, std::string& errorDet
     return true;
 }
 
-bool hasHardwareMftForCodec(const MftEncoder::MfApi& api, VideoCodec codec) {
+HRESULT enumHardwareMftsForAdapter(const MftEncoder::MfApi& api, VideoCodec codec, uint32_t luidLow,
+                                   int32_t luidHigh, IMFActivate*** outActivates,
+                                   UINT32& outCount) {
+    *outActivates = nullptr;
+    outCount = 0;
     MFT_REGISTER_TYPE_INFO outType{};
     outType.guidMajorType = MFMediaType_Video;
     outType.guidSubtype = (codec == VideoCodec::Hevc) ? K_MF_VIDEO_FORMAT_HEVC : MFVideoFormat_H264;
+    const UINT32 flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+
+    if (api.enum2 != nullptr && api.createAttributes != nullptr &&
+        (luidLow != 0U || luidHigh != 0)) {
+        ComPtr<IMFAttributes> filterAttrs;
+        if (SUCCEEDED(api.createAttributes(filterAttrs.put(), 1U)) && filterAttrs) {
+            LUID targetLuid{};
+            targetLuid.LowPart = luidLow;
+            targetLuid.HighPart = luidHigh;
+            if (SUCCEEDED(filterAttrs->SetBlob(K_MFT_ENUM_ADAPTER_LUID,
+                                               reinterpret_cast<const UINT8*>(&targetLuid),
+                                               sizeof(targetLuid)))) {
+                const HRESULT hr2 = api.enum2(MFT_CATEGORY_VIDEO_ENCODER, flags, nullptr, &outType,
+                                              filterAttrs.get(), outActivates, &outCount);
+                if (SUCCEEDED(hr2) && outCount > 0U && *outActivates != nullptr) return hr2;
+                if (*outActivates != nullptr) {
+                    for (UINT32 i = 0; i < outCount; ++i) {
+                        if ((*outActivates)[i] != nullptr) (*outActivates)[i]->Release();
+                    }
+                    CoTaskMemFree(static_cast<void*>(*outActivates));
+                    *outActivates = nullptr;
+                    outCount = 0;
+                }
+            }
+        }
+    }
+    return api.enumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, nullptr, &outType, outActivates,
+                      &outCount);
+}
+
+// Activates a hardware MFT that genuinely binds to `device` via IMFDXGIDeviceManager.
+// On multi-GPU systems this prevents probing Ready on or activating another GPU's MFT.
+bool activateHardwareMftForDevice(const MftEncoder::MfApi& api, VideoCodec codec, uint32_t luidLow,
+                                  int32_t luidHigh, ID3D11Device* device,
+                                  ComPtr<IMFTransform>& outTransform,
+                                  ComPtr<IMFDXGIDeviceManager>& outManager, HRESULT& outLastHr) {
+    outTransform.reset();
+    outManager.reset();
+    outLastHr = E_NOINTERFACE;
 
     IMFActivate** activates = nullptr;
     UINT32 count = 0;
-    const HRESULT hr =
-        api.enumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-                   nullptr, &outType, &activates, &count);
-    if (FAILED(hr) || activates == nullptr) return false;
-    const bool found = count > 0U;
+    const HRESULT enumHr =
+        enumHardwareMftsForAdapter(api, codec, luidLow, luidHigh, &activates, count);
+    if (FAILED(enumHr) || activates == nullptr || count == 0U) {
+        if (FAILED(enumHr)) outLastHr = enumHr;
+        return false;
+    }
+
+    ComPtr<IMFDXGIDeviceManager> sharedMgr;
+    if (device != nullptr && api.createDxgiDeviceManager != nullptr) {
+        UINT resetToken = 0;
+        if (SUCCEEDED(api.createDxgiDeviceManager(&resetToken, sharedMgr.put())) && sharedMgr) {
+            if (FAILED(sharedMgr->ResetDevice(device, resetToken))) { sharedMgr.reset(); }
+        }
+    }
+
+    bool matched = false;
     for (UINT32 i = 0; i < count; ++i) {
+        if (!matched && activates[i] != nullptr) {
+            ComPtr<IMFTransform> cand;
+            const HRESULT actHr = activates[i]->ActivateObject(__uuidof(IMFTransform), cand.vput());
+            outLastHr = actHr;
+            if (SUCCEEDED(actHr) && cand) {
+                ComPtr<IMFAttributes> attrs;
+                bool d3dAware = false;
+                if (SUCCEEDED(cand->GetAttributes(attrs.put())) && attrs) {
+                    UINT32 asyncFlag = 0;
+                    if (SUCCEEDED(attrs->GetUINT32(MF_TRANSFORM_ASYNC, &asyncFlag)) &&
+                        asyncFlag != 0U) {
+                        attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+                    }
+                    UINT32 awareFlag = 0;
+                    if (SUCCEEDED(attrs->GetUINT32(MF_SA_D3D11_AWARE, &awareFlag)) &&
+                        awareFlag != 0U) {
+                        d3dAware = true;
+                    }
+                }
+                if (sharedMgr && d3dAware) {
+                    const HRESULT setHr = cand->ProcessMessage(
+                        MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(sharedMgr.get()));
+                    outLastHr = setHr;
+                    if (SUCCEEDED(setHr)) {
+                        outTransform = std::move(cand);
+                        outManager = sharedMgr;
+                        matched = true;
+                    } else {
+                        cand.reset();
+                        activates[i]->ShutdownObject();
+                    }
+                } else {
+                    cand.reset();
+                    activates[i]->ShutdownObject();
+                }
+            }
+        }
         if (activates[i] != nullptr) activates[i]->Release();
     }
     CoTaskMemFree(static_cast<void*>(activates));
-    return found;
+    return matched;
+}
+
+bool hasHardwareMftForAdapter(const MftEncoder::MfApi& api, VideoCodec codec,
+                              const WinAdapterInfo& adapter, ID3D11Device* device) {
+    ComPtr<IMFTransform> mft;
+    ComPtr<IMFDXGIDeviceManager> mgr;
+    HRESULT hr = S_OK;
+    if (!activateHardwareMftForDevice(api, codec, adapter.luidLow, adapter.luidHigh, device, mft,
+                                      mgr, hr)) {
+        return false;
+    }
+    mft.reset();
+    mgr.reset();
+    return true;
 }
 
 } // namespace
@@ -193,11 +479,11 @@ WinEncoderProbeResult probeMftHardwareEncoder(const WinAdapterInfo& adapter, ID3
         return out;
     }
 
-    if (hasHardwareMftForCodec(api, VideoCodec::H264)) {
+    if (hasHardwareMftForAdapter(api, VideoCodec::H264, adapter, device)) {
         out.codecs[out.codecCount++] = {VideoCodec::H264, 4096U, 4096U};
     }
     if (out.codecCount < HostScreen::MAX_ENCODERS &&
-        hasHardwareMftForCodec(api, VideoCodec::Hevc)) {
+        hasHardwareMftForAdapter(api, VideoCodec::Hevc, adapter, device)) {
         out.codecs[out.codecCount++] = {VideoCodec::Hevc, 4096U, 4096U};
     }
 
@@ -310,32 +596,13 @@ bool MftEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
     }
 
     if (hardwareMode_) {
-        MFT_REGISTER_TYPE_INFO outType{};
-        outType.guidMajorType = MFMediaType_Video;
-        outType.guidSubtype =
-            (codec_ == VideoCodec::Hevc) ? K_MF_VIDEO_FORMAT_HEVC : MFVideoFormat_H264;
-        IMFActivate** activates = nullptr;
-        UINT32 count = 0;
-        const HRESULT enumHr = api_->enumEx(MFT_CATEGORY_VIDEO_ENCODER,
-                                            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-                                            nullptr, &outType, &activates, &count);
-        if (FAILED(enumHr) || count == 0U || activates == nullptr) {
-            errorCode = static_cast<int64_t>(FAILED(enumHr) ? enumHr : E_NOINTERFACE);
-            errorDetail = "No Media Foundation hardware encoder available for selected codec";
-            shutdown();
-            return false;
-        }
-        HRESULT actHr = E_FAIL;
-        for (UINT32 i = 0; i < count; ++i) {
-            if (!transform_ && activates[i] != nullptr) {
-                actHr = activates[i]->ActivateObject(__uuidof(IMFTransform), transform_.vput());
-            }
-            if (activates[i] != nullptr) activates[i]->Release();
-        }
-        CoTaskMemFree(static_cast<void*>(activates));
-        if (FAILED(actHr) || !transform_) {
+        HRESULT actHr = E_NOINTERFACE;
+        if (!activateHardwareMftForDevice(*api_, codec_, cfg.adapterLuidLow, cfg.adapterLuidHigh,
+                                          device_.get(), transform_, dxgiManager_, actHr) ||
+            !transform_) {
             errorCode = static_cast<int64_t>(actHr);
-            errorDetail = "Failed to activate hardware MFT (" + hrHex(actHr) + ")";
+            errorDetail = "No Media Foundation hardware encoder accepted target D3D11 adapter (" +
+                          hrHex(actHr) + ")";
             shutdown();
             return false;
         }
@@ -370,18 +637,6 @@ bool MftEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
                 errorDetail = "Async MFT missing IMFMediaEventGenerator (" + hrHex(egHr) + ")";
                 shutdown();
                 return false;
-            }
-        }
-
-        UINT32 d3d11Aware = 0;
-        if (hardwareMode_ && device_ && api_->createDxgiDeviceManager != nullptr &&
-            SUCCEEDED(attrs->GetUINT32(MF_SA_D3D11_AWARE, &d3d11Aware)) && d3d11Aware != 0U) {
-            UINT resetToken = 0;
-            if (SUCCEEDED(api_->createDxgiDeviceManager(&resetToken, dxgiManager_.put())) &&
-                dxgiManager_ && SUCCEEDED(dxgiManager_->ResetDevice(device_.get(), resetToken))) {
-                const HRESULT setMgrHr = transform_->ProcessMessage(
-                    MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(dxgiManager_.get()));
-                if (FAILED(setMgrHr)) { dxgiManager_.reset(); }
             }
         }
     }
@@ -453,6 +708,18 @@ bool MftEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
         return false;
     }
 
+    if (isAsync_ && eventGen_) {
+        asyncPump_ = new AsyncEventPump();
+        const HRESULT pumpHr = asyncPump_->start(eventGen_.get());
+        if (FAILED(pumpHr)) {
+            errorCode = static_cast<int64_t>(pumpHr);
+            errorDetail = "Async MFT BeginGetEvent failed (" + hrHex(pumpHr) + ")";
+            shutdown();
+            return false;
+        }
+    }
+
+    hasUploadedCpuFrame_ = false;
     return true;
 }
 
@@ -694,7 +961,8 @@ WinEncodeOutput MftEncoder::encode(const WinEncodeInput& in) {
         return out;
     }
 
-    if (in.bitsPerSecond > 0ULL && codecApi_) {
+    const bool keyframe = in.forceKeyframe || needFirstKeyframe_;
+    if (!in.isAgain && in.bitsPerSecond > 0ULL && codecApi_) {
         const uint32_t clamped = clampMftBitrate(in.bitsPerSecond);
         if (clamped != currentBitrate_) {
             setUi4CodecProp(codecApi_.get(), K_CODECAPI_MEAN_BITRATE, clamped);
@@ -704,7 +972,6 @@ WinEncodeOutput MftEncoder::encode(const WinEncodeInput& in) {
         }
     }
 
-    const bool keyframe = in.forceKeyframe || needFirstKeyframe_;
     if (keyframe && codecApi_) { setUi4CodecProp(codecApi_.get(), K_CODECAPI_FORCE_KEY_FRAME, 1U); }
 
     ComPtr<IMFSample> sample;
@@ -739,12 +1006,23 @@ WinEncodeOutput MftEncoder::encode(const WinEncodeInput& in) {
         }
         hr = sample->AddBuffer(dxgiBuf.get());
     } else {
-        if (!reusableCpuBuf_ || !copyNv12ToCpuBuffer(in.nv12Texture, in.splitYTexture,
-                                                     in.splitUvTexture, reusableCpuBuf_.get())) {
+        // On `Again`, skip redundant GPU->CPU staging readback and reuse the
+        // already-uploaded NV12 CPU buffer.
+        if (!reusableCpuBuf_) {
             out.status = WinEncodeStatus::Failed;
             out.errorCode = E_FAIL;
-            out.errorDetail = "Failed to stage NV12 frame into Media Foundation CPU buffer";
+            out.errorDetail = "Media Foundation CPU input buffer missing";
             return out;
+        }
+        if (!in.isAgain || !hasUploadedCpuFrame_) {
+            if (!copyNv12ToCpuBuffer(in.nv12Texture, in.splitYTexture, in.splitUvTexture,
+                                     reusableCpuBuf_.get())) {
+                out.status = WinEncodeStatus::Failed;
+                out.errorCode = E_FAIL;
+                out.errorDetail = "Failed to stage NV12 frame into Media Foundation CPU buffer";
+                return out;
+            }
+            hasUploadedCpuFrame_ = true;
         }
         hr = sample->AddBuffer(reusableCpuBuf_.get());
     }
@@ -862,41 +1140,40 @@ WinEncodeOutput MftEncoder::encodeSync(IMFSample* inputSample) {
 
 WinEncodeOutput MftEncoder::encodeAsync(IMFSample* inputSample) {
     WinEncodeOutput out;
-    if (!eventGen_) {
+    if (asyncPump_ == nullptr) {
         out.status = WinEncodeStatus::Failed;
-        out.errorDetail = "Async MFT event generator missing";
+        out.errorDetail = "Async MFT event pump missing";
         out.errorCode = E_UNEXPECTED;
         return out;
     }
 
     bool submitted = false;
     rawOutBuf_.clear();
-    constexpr int MAX_EVENTS = 16;
+    const auto deadline = std::chrono::steady_clock::now() + ASYNC_MFT_FRAME_TIMEOUT;
+    constexpr int MAX_EVENTS = 32;
     for (int step = 0; step < MAX_EVENTS; ++step) {
-        ComPtr<IMFMediaEvent> event;
-        const HRESULT evHr = eventGen_->GetEvent(0, event.put());
-        if (FAILED(evHr) || !event) {
+        HRESULT pumpHr = S_OK;
+        const AsyncEventPump::TokenKind kind =
+            asyncPump_->waitForNext(!submitted, deadline, pumpHr);
+
+        if (kind == AsyncEventPump::TokenKind::Error) {
             out.status = WinEncodeStatus::Failed;
-            out.errorCode = static_cast<int64_t>(evHr);
-            out.errorDetail = "Async MFT GetEvent failed (" + hrHex(evHr) + ")";
+            out.errorCode = static_cast<int64_t>(pumpHr);
+            out.errorDetail = "Async MFT event error (" + hrHex(pumpHr) + ")";
             return out;
         }
-
-        MediaEventType type = MEUnknown;
-        const HRESULT typeHr = event->GetType(&type);
-        if (FAILED(typeHr)) {
-            out.status = WinEncodeStatus::Failed;
-            out.errorCode = static_cast<int64_t>(typeHr);
-            out.errorDetail = "Async MFT GetType failed (" + hrHex(typeHr) + ")";
-            return out;
-        }
-
-        if (type == METransformNeedInput) {
-            if (submitted) {
-                // Encoder consumed our input without emitting output yet (rare initial frame).
-                out.status = WinEncodeStatus::Empty;
+        if (kind == AsyncEventPump::TokenKind::Timeout) {
+            if (!submitted) {
+                out.status = WinEncodeStatus::Failed;
+                out.errorCode = static_cast<int64_t>(WAIT_TIMEOUT);
+                out.errorDetail = "Async MFT timed out waiting for input token";
                 return out;
             }
+            out.status = WinEncodeStatus::Empty;
+            return out;
+        }
+
+        if (kind == AsyncEventPump::TokenKind::NeedInput) {
             const HRESULT inHr = transform_->ProcessInput(inputStreamId_, inputSample, 0);
             if (FAILED(inHr)) {
                 out.status = WinEncodeStatus::Failed;
@@ -905,66 +1182,69 @@ WinEncodeOutput MftEncoder::encodeAsync(IMFSample* inputSample) {
                 return out;
             }
             submitted = true;
+            if (!rawOutBuf_.empty()) break;
             continue;
         }
 
-        if (type == METransformHaveOutput) {
-            MFT_OUTPUT_DATA_BUFFER output{};
-            output.dwStreamID = outputStreamId_;
-            if (!outputProvidedByMft_) {
-                if (reusableOutputBuf_) {
-                    const HRESULT resetHr = reusableOutputBuf_->SetCurrentLength(0);
-                    if (FAILED(resetHr)) {
-                        out.status = WinEncodeStatus::Failed;
-                        out.errorCode = static_cast<int64_t>(resetHr);
-                        out.errorDetail = "Failed to reset async MFT output buffer";
-                        return out;
-                    }
+        // TokenKind::HaveOutput: drain output. If this arrived before we submitted
+        // `inputSample` (pipelined output from a previous frame), retain its NAL
+        // bytes so reference frames are never lost, and continue looping until
+        // `inputSample` is submitted.
+        MFT_OUTPUT_DATA_BUFFER output{};
+        output.dwStreamID = outputStreamId_;
+        if (!outputProvidedByMft_) {
+            if (reusableOutputBuf_) {
+                const HRESULT resetHr = reusableOutputBuf_->SetCurrentLength(0);
+                if (FAILED(resetHr)) {
+                    out.status = WinEncodeStatus::Failed;
+                    out.errorCode = static_cast<int64_t>(resetHr);
+                    out.errorDetail = "Failed to reset async MFT output buffer";
+                    return out;
                 }
-                output.pSample = reusableOutputSample_.get();
             }
-            DWORD status = 0;
-            const HRESULT outHr = transform_->ProcessOutput(0, 1, &output, &status);
-            if (output.pEvents != nullptr) output.pEvents->Release();
-            if (outHr == MF_E_TRANSFORM_STREAM_CHANGE) {
-                ComPtr<IMFMediaType> availType;
-                if (SUCCEEDED(
-                        transform_->GetOutputAvailableType(outputStreamId_, 0, availType.put())) &&
-                    availType) {
-                    const HRESULT setHr =
-                        transform_->SetOutputType(outputStreamId_, availType.get(), 0);
-                    if (FAILED(setHr)) {
-                        out.status = WinEncodeStatus::Failed;
-                        out.errorCode = static_cast<int64_t>(setHr);
-                        out.errorDetail = "Async MFT SetOutputType failed";
-                        return out;
-                    }
-                }
-                continue;
-            }
-            if (FAILED(outHr)) {
-                if (outputProvidedByMft_ && output.pSample != nullptr) output.pSample->Release();
-                out.status = WinEncodeStatus::Failed;
-                out.errorCode = static_cast<int64_t>(outHr);
-                out.errorDetail = "Async MFT ProcessOutput failed (" + hrHex(outHr) + ")";
-                return out;
-            }
-            if (output.pSample != nullptr) {
-                ComPtr<IMFMediaBuffer> contiguous;
-                if (SUCCEEDED(output.pSample->ConvertToContiguousBuffer(contiguous.put())) &&
-                    contiguous) {
-                    BYTE* ptr = nullptr;
-                    DWORD curLen = 0;
-                    if (SUCCEEDED(contiguous->Lock(&ptr, nullptr, &curLen)) && ptr != nullptr &&
-                        curLen > 0U) {
-                        rawOutBuf_.insert(rawOutBuf_.end(), ptr, ptr + curLen);
-                        contiguous->Unlock();
-                    }
-                }
-                if (outputProvidedByMft_) output.pSample->Release();
-            }
-            if (!rawOutBuf_.empty()) break;
+            output.pSample = reusableOutputSample_.get();
         }
+        DWORD status = 0;
+        const HRESULT outHr = transform_->ProcessOutput(0, 1, &output, &status);
+        if (output.pEvents != nullptr) output.pEvents->Release();
+        if (outHr == MF_E_TRANSFORM_STREAM_CHANGE) {
+            ComPtr<IMFMediaType> availType;
+            if (SUCCEEDED(
+                    transform_->GetOutputAvailableType(outputStreamId_, 0, availType.put())) &&
+                availType) {
+                const HRESULT setHr =
+                    transform_->SetOutputType(outputStreamId_, availType.get(), 0);
+                if (FAILED(setHr)) {
+                    out.status = WinEncodeStatus::Failed;
+                    out.errorCode = static_cast<int64_t>(setHr);
+                    out.errorDetail = "Async MFT SetOutputType failed";
+                    return out;
+                }
+            }
+            continue;
+        }
+        if (FAILED(outHr)) {
+            if (outputProvidedByMft_ && output.pSample != nullptr) output.pSample->Release();
+            out.status = WinEncodeStatus::Failed;
+            out.errorCode = static_cast<int64_t>(outHr);
+            out.errorDetail = "Async MFT ProcessOutput failed (" + hrHex(outHr) + ")";
+            return out;
+        }
+        if (output.pSample != nullptr) {
+            ComPtr<IMFMediaBuffer> contiguous;
+            if (SUCCEEDED(output.pSample->ConvertToContiguousBuffer(contiguous.put())) &&
+                contiguous) {
+                BYTE* ptr = nullptr;
+                DWORD curLen = 0;
+                if (SUCCEEDED(contiguous->Lock(&ptr, nullptr, &curLen)) && ptr != nullptr &&
+                    curLen > 0U) {
+                    rawOutBuf_.insert(rawOutBuf_.end(), ptr, ptr + curLen);
+                    contiguous->Unlock();
+                }
+            }
+            if (outputProvidedByMft_) output.pSample->Release();
+        }
+        if (submitted && !rawOutBuf_.empty()) break;
     }
 
     if (rawOutBuf_.empty()) {
@@ -990,6 +1270,11 @@ void MftEncoder::shutdown() noexcept {
             // Shutdown proceeds regardless.
         }
     }
+    if (asyncPump_ != nullptr) {
+        asyncPump_->stop();
+        asyncPump_->Release();
+        asyncPump_ = nullptr;
+    }
     codecApi_.reset();
     eventGen_.reset();
     transform_.reset();
@@ -1006,6 +1291,7 @@ void MftEncoder::shutdown() noexcept {
     device_.reset();
     isAsync_ = false;
     outputProvidedByMft_ = false;
+    hasUploadedCpuFrame_ = false;
 
     if (mfStarted_ && api_ != nullptr && api_->shutdown != nullptr) {
         const HRESULT hr = api_->shutdown();

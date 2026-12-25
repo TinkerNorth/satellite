@@ -32,6 +32,7 @@ struct WinEncoderConfig {
     ID3D11Texture2D* splitUvTexture = nullptr;
     uint32_t adapterLuidLow = 0;
     int32_t adapterLuidHigh = 0;
+    uint32_t adapterDeviceId = 0;
 };
 
 struct WinEncodeInput {

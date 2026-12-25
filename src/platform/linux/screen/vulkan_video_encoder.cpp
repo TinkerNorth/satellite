@@ -212,7 +212,7 @@ struct VulkanApi {
     bool load() {
         if (lib.isOpen()) return true;
         constexpr std::array<const char*, 2> NAMES = {"libvulkan.so.1", "libvulkan.so"};
-        if (!lib.openFirst(NAMES)) return false;
+        if (!lib.openFirst(NAMES, /*noDelete=*/true)) return false;
         if (!lib.load("vkGetInstanceProcAddr", getInstanceProcAddr)) {
             lib.close();
             return false;

@@ -2,7 +2,6 @@
 #include "platform/windows/screen/win_bitstream.h"
 
 #include "core/bits.h"
-#include "core/screen/stream_headers.h"
 
 #include <algorithm>
 #include <array>
@@ -336,17 +335,15 @@ std::optional<std::vector<uint8_t>> patchH264Sps(Bytes payload) {
         if (!r.good()) return std::nullopt;
 
         w.copyFrom(rbsp, vuiStart, videoSigStart);
-        if (hasVideoSig) {
-            w.copyFrom(rbsp, videoSigStart, afterVideoSig);
-        } else {
-            w.bit(1U);
-            w.u(3U, 5U);
-            w.bit(0U);
-            w.bit(1U);
-            w.u(8U, 1U);
-            w.u(8U, 1U);
-            w.u(8U, 1U);
-        }
+        // Always normalize video_signal_type to BT.709 limited range (16..235)
+        // regardless of whether an encoder omitted VUI or emitted BT.601/full-range.
+        w.bit(1U);
+        w.u(3U, 5U);
+        w.bit(0U);
+        w.bit(1U);
+        w.u(8U, 1U);
+        w.u(8U, 1U);
+        w.u(8U, 1U);
         w.copyFrom(rbsp, afterVideoSig, restrictionFlagBit);
     }
 
@@ -454,7 +451,6 @@ std::span<const uint8_t> sanitizeWindowsAnnexB(VideoCodec codec, std::span<const
     out.clear();
     if (annexB.empty()) return out;
 
-    const bool needsSpsPatch = whatReordering(codec, annexB) != Reordering::SaysNone;
     size_t cursor = 0;
     NalSlice nal;
     bool anyNal = false;
@@ -463,7 +459,10 @@ std::span<const uint8_t> sanitizeWindowsAnnexB(VideoCodec codec, std::span<const
         const Bytes payload = annexB.subspan(nal.payloadOffset, nal.payloadSize);
         if (isFillerNal(codec, payload)) continue;
 
-        if (needsSpsPatch && isSpsNal(codec, payload)) {
+        // Always normalize base-layer SPS NALUs so BT.709 limited-range VUI and
+        // zero-reorder restrictions are guaranteed even when an MFT already
+        // emitted SaysNone with missing or BT.601/full-range colour metadata.
+        if (isSpsNal(codec, payload)) {
             const std::optional<std::vector<uint8_t>> patched =
                 codec == VideoCodec::H264 ? patchH264Sps(payload) : patchHevcSps(payload);
             if (patched) {

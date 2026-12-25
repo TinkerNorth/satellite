@@ -216,7 +216,7 @@ LinuxEncoderDecision selectLinuxEncoder(const LinuxEncoderInventory& inventory) 
         out.encoderName = formatHardwareEncoderName(inventory.nvencGpuName, "NVENC");
         addCodecEntries(out, inventory.nvencHevc, inventory.nvencH264, inventory.nvencMaxWidth,
                         inventory.nvencMaxHeight);
-        out.maxReferenceDistance = 4;
+        out.maxReferenceDistance = 1;
         return out;
     }
 
@@ -263,7 +263,7 @@ LinuxEncoderDecision selectLinuxEncoder(const LinuxEncoderInventory& inventory) 
         const uint32_t maxW = evenOrDefault(inventory.openH264MaxWidth, DEFAULT_SW_MAX_WIDTH);
         const uint32_t maxH = evenOrDefault(inventory.openH264MaxHeight, DEFAULT_SW_MAX_HEIGHT);
         addCodecEntries(out, /*hasHevc=*/false, /*hasH264=*/true, maxW, maxH);
-        out.maxReferenceDistance = 2;
+        out.maxReferenceDistance = 1;
         return out;
     }
 

@@ -2,6 +2,7 @@
 #include "platform/linux/screen/dbus_runtime.h"
 
 #include <array>
+#include <mutex>
 
 namespace satellite::screen::linuxos {
 
@@ -50,7 +51,7 @@ bool closeDictVariantEntry(const DbusApi& api, DBusIterBuf& dictIter, DBusIterBu
 
 bool DbusApi::load() {
     if (loaded()) return true;
-    if (!lib.openFirst(DBUS_SONAMES)) return false;
+    if (!lib.openFirst(DBUS_SONAMES, /*noDelete=*/true)) return false;
     threadsInitDefault = lib.loadOptional<ThreadsInitFn>("dbus_threads_init_default");
     const bool ok =
         lib.load("dbus_error_init", errorInit) && lib.load("dbus_error_free", errorFree) &&
@@ -83,7 +84,10 @@ bool DbusApi::load() {
         lib.close();
         return false;
     }
-    if (threadsInitDefault != nullptr) threadsInitDefault();
+    if (threadsInitDefault != nullptr) {
+        static std::once_flag initOnce;
+        std::call_once(initOnce, [fn = threadsInitDefault] { fn(); });
+    }
     return true;
 }
 

@@ -202,6 +202,26 @@ void testKeepAwakePort() {
         awake.hold(true);
         EXPECT(awake.isHeld());
     }
+    TEST("MacKeepAwakePort handles concurrent hold(true)/hold(false) calls cleanly");
+    {
+        MacKeepAwakePort awake;
+        std::thread t1([&awake] {
+            for (int i = 0; i < 16; ++i) {
+                awake.hold(true);
+                awake.hold(false);
+            }
+        });
+        std::thread t2([&awake] {
+            for (int i = 0; i < 16; ++i) {
+                awake.hold(false);
+                awake.hold(true);
+            }
+        });
+        t1.join();
+        t2.join();
+        awake.hold(false);
+        EXPECT(!awake.isHeld());
+    }
     EXPECT(!processHoldsDisplayAssertion(selfPid));
 }
 
@@ -235,13 +255,19 @@ void testMacSoundPortSupport() {
     std::atomic<int> changes{0};
     sound.setChangeCallback([&changes] { changes.fetch_add(1, std::memory_order_relaxed); });
     const SoundSupport sup = sound.support();
-    EXPECT(sup.reason == SoundReason::None || sup.reason == SoundReason::NoOutput);
-    if (sup.reason == SoundReason::None) EXPECT(!sup.outputName.empty());
+    if (@available(macOS 14.2, *)) {
+        EXPECT(sup.reason == SoundReason::None || sup.reason == SoundReason::NoOutput);
+        if (sup.reason == SoundReason::None) EXPECT(!sup.outputName.empty());
+    } else {
+        EXPECT(sup.reason == SoundReason::NotOnThisSystem);
+    }
 }
 
 void testDisplayPreflight() {
     TEST("MacPicturePort(Display) checks CGPreflightScreenCaptureAccess only and never prompts");
     MacPicturePort display(MacPictureSource::Display);
+    display.setChangeCallback([] {});
+    display.setChangeCallback(nullptr); // must unregister display reconfiguration callback
     display.setChangeCallback([] {});
     const PictureSupport sup = display.support();
     const bool permitted = preflightMacScreenCaptureAccess();

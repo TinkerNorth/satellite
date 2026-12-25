@@ -6,7 +6,9 @@
 
 #include "core/screen/keep_awake_port.h"
 
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 
 namespace satellite::screen {
 
@@ -18,11 +20,12 @@ class MacKeepAwakePort final : public IKeepAwakePort {
     MacKeepAwakePort& operator=(const MacKeepAwakePort&) = delete;
 
     void hold(bool awake) override;
-    bool isHeld() const noexcept { return held_; }
+    bool isHeld() const noexcept { return held_.load(std::memory_order_acquire); }
 
   private:
+    std::mutex mutex_;
     uint32_t assertionId_ = 0U;
-    bool held_ = false;
+    std::atomic<bool> held_{false};
 };
 
 } // namespace satellite::screen

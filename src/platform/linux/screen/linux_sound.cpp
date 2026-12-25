@@ -7,7 +7,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -142,7 +144,7 @@ struct PwAudioApi {
     bool load() {
         if (lib.isOpen()) return true;
         constexpr std::array<const char*, 2> NAMES = {"libpipewire-0.3.so.0", "libpipewire-0.3.so"};
-        if (!lib.openFirst(NAMES)) return false;
+        if (!lib.openFirst(NAMES, /*noDelete=*/true)) return false;
         const bool ok =
             lib.load("pw_init", init) && lib.load("pw_thread_loop_new", threadLoopNew) &&
             lib.load("pw_thread_loop_start", threadLoopStart) &&
@@ -185,6 +187,20 @@ constexpr int PA_STREAM_FAILED = 3;
 constexpr int PA_STREAM_TERMINATED = 4;
 constexpr int PA_SAMPLE_FLOAT32LE = 5;
 constexpr int PA_STREAM_ADJUST_LATENCY = 0x2000;
+constexpr uint32_t PA_SUBSCRIPTION_MASK_SINK = 0x0001U;
+constexpr uint32_t PA_SUBSCRIPTION_MASK_SERVER = 0x0080U;
+constexpr uint32_t PA_SUBSCRIPTION_EVENT_FACILITY_MASK = 0x000FU;
+constexpr uint32_t PA_SUBSCRIPTION_EVENT_SINK = 0x0000U;
+constexpr uint32_t PA_SUBSCRIPTION_EVENT_SERVER = 0x0007U;
+constexpr auto PA_WAIT_TIMEOUT = std::chrono::milliseconds(1500);
+
+void ensurePwAudioInit(PwAudioApi::InitFn initFn) {
+    static std::once_flag pwOnce;
+    std::call_once(pwOnce, [initFn] {
+        int argc = 0;
+        initFn(&argc, nullptr);
+    });
+}
 
 struct PaSampleSpec {
     int format;
@@ -236,6 +252,10 @@ struct PulseApi {
         PaOperation* (*)(PaContext*, void (*)(PaContext*, const PaServerInfo*, void*), void*);
     using ContextGetSinkByNameFn = PaOperation* (*)(
         PaContext*, const char*, void (*)(PaContext*, const PaSinkInfo*, int, void*), void*);
+    using ContextSetSubscribeCbFn = void (*)(PaContext*, void (*)(PaContext*, int, uint32_t, void*),
+                                             void*);
+    using ContextSubscribeFn = PaOperation* (*)(PaContext*, uint32_t,
+                                                void (*)(PaContext*, int, void*), void*);
     using OperationUnrefFn = void (*)(PaOperation*);
     using StreamNewFn = PaStream* (*)(PaContext*, const char*, const PaSampleSpec*, const void*);
     using StreamUnrefFn = void (*)(PaStream*);
@@ -264,6 +284,8 @@ struct PulseApi {
     ContextGetStateFn ctxGetState = nullptr;
     ContextGetServerInfoFn ctxGetServerInfo = nullptr;
     ContextGetSinkByNameFn ctxGetSinkByName = nullptr;
+    ContextSetSubscribeCbFn ctxSetSubscribeCb = nullptr;
+    ContextSubscribeFn ctxSubscribe = nullptr;
     OperationUnrefFn opUnref = nullptr;
     StreamNewFn streamNew = nullptr;
     StreamUnrefFn streamUnref = nullptr;
@@ -279,7 +301,7 @@ struct PulseApi {
     bool load() {
         if (lib.isOpen()) return true;
         constexpr std::array<const char*, 2> NAMES = {"libpulse.so.0", "libpulse.so"};
-        if (!lib.openFirst(NAMES)) return false;
+        if (!lib.openFirst(NAMES, /*noDelete=*/true)) return false;
         const bool ok =
             lib.load("pa_threaded_mainloop_new", mlNew) &&
             lib.load("pa_threaded_mainloop_free", mlFree) &&
@@ -309,33 +331,43 @@ struct PulseApi {
             lib.close();
             return false;
         }
+        ctxSetSubscribeCb =
+            lib.loadOptional<ContextSetSubscribeCbFn>("pa_context_set_subscribe_callback");
+        ctxSubscribe = lib.loadOptional<ContextSubscribeFn>("pa_context_subscribe");
         return true;
     }
 };
 
 // Allocation-free fixed-block accumulator feeding exact 240-frame stereo blocks.
+// Accepts raw byte spans (safe against unaligned offsets) and rounds down to whole
+// stereo float32 frames so L/R channels can never swap on odd sample counts.
 class BlockAccumulator {
   public:
-    void push(const float* samples, size_t sampleCount, ISoundSink& sink,
-              std::chrono::steady_clock::time_point capturedAt) noexcept {
-        size_t offset = 0;
-        while (offset < sampleCount) {
-            const size_t space = PC_SOUND_BLOCK_SAMPLES - fill_;
-            const size_t take = std::min(space, sampleCount - offset);
-            std::memcpy(buf_.data() + fill_, samples + offset, take * sizeof(float));
-            fill_ += take;
+    void pushBytes(const uint8_t* bytes, size_t byteCount, ISoundSink& sink,
+                   std::chrono::steady_clock::time_point capturedAt) noexcept {
+        constexpr size_t FRAME_BYTES = sizeof(float) * PC_SOUND_CHANNELS;
+        constexpr size_t BLOCK_BYTES = PC_SOUND_BLOCK_SAMPLES * sizeof(float);
+        const size_t usableBytes = (byteCount / FRAME_BYTES) * FRAME_BYTES;
+        size_t offset = 0U;
+        while (offset < usableBytes) {
+            const size_t space = BLOCK_BYTES - fillBytes_;
+            const size_t take = std::min(space, usableBytes - offset);
+            std::memcpy(raw_.data() + fillBytes_, bytes + offset, take);
+            fillBytes_ += take;
             offset += take;
-            if (fill_ == PC_SOUND_BLOCK_SAMPLES) {
-                sink.onSound(PcSoundBlock(buf_), capturedAt);
-                fill_ = 0;
+            if (fillBytes_ == BLOCK_BYTES) {
+                std::array<float, PC_SOUND_BLOCK_SAMPLES> block{};
+                std::memcpy(block.data(), raw_.data(), BLOCK_BYTES);
+                sink.onSound(PcSoundBlock(block), capturedAt);
+                fillBytes_ = 0U;
             }
         }
     }
-    void reset() noexcept { fill_ = 0; }
+    void reset() noexcept { fillBytes_ = 0U; }
 
   private:
-    std::array<float, PC_SOUND_BLOCK_SAMPLES> buf_{};
-    size_t fill_ = 0;
+    std::array<uint8_t, PC_SOUND_BLOCK_SAMPLES * sizeof(float)> raw_{};
+    size_t fillBytes_ = 0U;
 };
 
 std::vector<uint8_t> buildAudioFormatPod() {
@@ -378,7 +410,8 @@ bool isNullSinkName(const std::string& name) noexcept {
 
 struct PulseProbeState {
     PulseApi* api = nullptr;
-    PaThreadedMainloop* ml = nullptr;
+    std::mutex mtx;
+    std::condition_variable cv;
     bool ready = false;
     bool done = false;
     std::string defaultSink;
@@ -388,35 +421,110 @@ struct PulseProbeState {
         auto* const self = static_cast<PulseProbeState*>(ud);
         const int st = self->api->ctxGetState(ctx);
         if (st == PA_CONTEXT_READY) {
-            self->ready = true;
-            self->api->mlSignal(self->ml, 0);
+            {
+                const std::lock_guard<std::mutex> lock(self->mtx);
+                self->ready = true;
+            }
+            self->cv.notify_all();
         } else if (st == PA_CONTEXT_FAILED || st == PA_CONTEXT_TERMINATED) {
-            self->done = true;
-            self->api->mlSignal(self->ml, 0);
+            {
+                const std::lock_guard<std::mutex> lock(self->mtx);
+                self->done = true;
+            }
+            self->cv.notify_all();
         }
     }
 
     static void onServerInfo(PaContext*, const PaServerInfo* info, void* ud) {
         auto* const self = static_cast<PulseProbeState*>(ud);
-        if (info != nullptr && info->defaultSinkName != nullptr) {
-            self->defaultSink = info->defaultSinkName;
+        {
+            const std::lock_guard<std::mutex> lock(self->mtx);
+            if (info != nullptr && info->defaultSinkName != nullptr) {
+                self->defaultSink = info->defaultSinkName;
+            }
+            self->done = true;
         }
-        self->done = true;
-        self->api->mlSignal(self->ml, 0);
+        self->cv.notify_all();
     }
 
     static void onSinkInfo(PaContext*, const PaSinkInfo* info, int eol, void* ud) {
         auto* const self = static_cast<PulseProbeState*>(ud);
         if (eol != 0) {
-            self->done = true;
-            self->api->mlSignal(self->ml, 0);
+            {
+                const std::lock_guard<std::mutex> lock(self->mtx);
+                self->done = true;
+            }
+            self->cv.notify_all();
             return;
         }
-        if (info != nullptr && info->description != nullptr) self->sinkDesc = info->description;
+        if (info != nullptr && info->description != nullptr) {
+            const std::lock_guard<std::mutex> lock(self->mtx);
+            self->sinkDesc = info->description;
+        }
     }
 };
 
 } // namespace
+
+struct LinuxSoundPort::WatchImpl {
+    PulseApi pa;
+    PaThreadedMainloop* ml = nullptr;
+    PaContext* ctx = nullptr;
+    LinuxSoundPort* owner = nullptr;
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool ready = false;
+    bool failed = false;
+
+    static void onCtxState(PaContext* ctx, void* ud) {
+        auto* const self = static_cast<WatchImpl*>(ud);
+        const int st = self->pa.ctxGetState(ctx);
+        if (st == PA_CONTEXT_READY) {
+            {
+                const std::lock_guard<std::mutex> lock(self->mtx);
+                self->ready = true;
+            }
+            self->cv.notify_all();
+        } else if (st == PA_CONTEXT_FAILED || st == PA_CONTEXT_TERMINATED) {
+            {
+                const std::lock_guard<std::mutex> lock(self->mtx);
+                self->failed = true;
+            }
+            self->cv.notify_all();
+        }
+    }
+
+    static void onSubscribe(PaContext*, int eventType, uint32_t /*idx*/, void* ud) {
+        auto* const self = static_cast<WatchImpl*>(ud);
+        if (self == nullptr || self->owner == nullptr) return;
+        const uint32_t facility =
+            static_cast<uint32_t>(eventType) & PA_SUBSCRIPTION_EVENT_FACILITY_MASK;
+        if (facility == PA_SUBSCRIPTION_EVENT_SINK || facility == PA_SUBSCRIPTION_EVENT_SERVER) {
+            self->owner->signalChanged();
+        }
+    }
+
+    void stop() {
+        if (ml != nullptr) {
+            pa.mlLock(ml);
+            if (ctx != nullptr) {
+                pa.ctxSetStateCb(ctx, nullptr, nullptr);
+                if (pa.ctxSetSubscribeCb != nullptr) pa.ctxSetSubscribeCb(ctx, nullptr, nullptr);
+                pa.ctxDisconnect(ctx);
+            }
+            pa.mlUnlock(ml);
+            pa.mlStop(ml);
+            if (ctx != nullptr) {
+                pa.ctxUnref(ctx);
+                ctx = nullptr;
+            }
+            pa.mlFree(ml);
+            ml = nullptr;
+        }
+    }
+
+    ~WatchImpl() { stop(); }
+};
 
 struct LinuxSoundPort::Impl {
     LinuxSoundBackend backend = LinuxSoundBackend::None;
@@ -438,6 +546,8 @@ struct LinuxSoundPort::Impl {
     PaThreadedMainloop* paMl = nullptr;
     PaContext* paCtx = nullptr;
     PaStream* paStream = nullptr;
+    std::mutex paMtx;
+    std::condition_variable paCv;
     bool paReady = false;
     bool paFailed = false;
 
@@ -459,11 +569,15 @@ struct LinuxSoundPort::Impl {
         if (b == nullptr) return;
         if (b->buffer != nullptr && b->buffer->nDatas > 0 && b->buffer->datas != nullptr) {
             const SpaData& d = b->buffer->datas[0];
-            if (d.data != nullptr && d.chunk != nullptr && d.chunk->size >= sizeof(float)) {
+            constexpr uint32_t FRAME_BYTES = sizeof(float) * PC_SOUND_CHANNELS;
+            const bool inBounds =
+                d.maxsize == 0U || (d.chunk != nullptr && d.chunk->offset <= d.maxsize &&
+                                    d.chunk->size <= d.maxsize - d.chunk->offset);
+            if (d.data != nullptr && d.chunk != nullptr && inBounds &&
+                d.chunk->size >= FRAME_BYTES) {
                 const auto* const raw = static_cast<const uint8_t*>(d.data) + d.chunk->offset;
-                const size_t sampleCount = d.chunk->size / sizeof(float);
-                self->accum.push(reinterpret_cast<const float*>(raw), sampleCount, *self->sink,
-                                 std::chrono::steady_clock::now());
+                self->accum.pushBytes(raw, d.chunk->size, *self->sink,
+                                      std::chrono::steady_clock::now());
             }
         }
         self->pw.streamQueueBuffer(self->pwStream, b);
@@ -473,11 +587,17 @@ struct LinuxSoundPort::Impl {
         auto* const self = static_cast<Impl*>(ud);
         const int st = self->pa.ctxGetState(ctx);
         if (st == PA_CONTEXT_READY) {
-            self->paReady = true;
-            self->pa.mlSignal(self->paMl, 0);
+            {
+                const std::lock_guard<std::mutex> lock(self->paMtx);
+                self->paReady = true;
+            }
+            self->paCv.notify_all();
         } else if (st == PA_CONTEXT_FAILED || st == PA_CONTEXT_TERMINATED) {
-            self->paFailed = true;
-            self->pa.mlSignal(self->paMl, 0);
+            {
+                const std::lock_guard<std::mutex> lock(self->paMtx);
+                self->paFailed = true;
+            }
+            self->paCv.notify_all();
         }
     }
 
@@ -485,11 +605,17 @@ struct LinuxSoundPort::Impl {
         auto* const self = static_cast<Impl*>(ud);
         const int st = self->pa.streamGetState(stream);
         if (st == PA_STREAM_READY) {
-            self->paReady = true;
-            self->pa.mlSignal(self->paMl, 0);
+            {
+                const std::lock_guard<std::mutex> lock(self->paMtx);
+                self->paReady = true;
+            }
+            self->paCv.notify_all();
         } else if (st == PA_STREAM_FAILED || st == PA_STREAM_TERMINATED) {
-            self->paFailed = true;
-            self->pa.mlSignal(self->paMl, 0);
+            {
+                const std::lock_guard<std::mutex> lock(self->paMtx);
+                self->paFailed = true;
+            }
+            self->paCv.notify_all();
             if (!self->stopping.load(std::memory_order_acquire) && self->sink != nullptr) {
                 self->sink->onSoundFailed(-5);
             }
@@ -504,10 +630,11 @@ struct LinuxSoundPort::Impl {
         }
         const void* ptr = nullptr;
         size_t len = 0;
+        constexpr size_t FRAME_BYTES = sizeof(float) * PC_SOUND_CHANNELS;
         while (self->pa.streamPeek(stream, &ptr, &len) == 0 && len > 0) {
-            if (ptr != nullptr && len >= sizeof(float)) {
-                self->accum.push(static_cast<const float*>(ptr), len / sizeof(float), *self->sink,
-                                 std::chrono::steady_clock::now());
+            if (ptr != nullptr && len >= FRAME_BYTES) {
+                self->accum.pushBytes(static_cast<const uint8_t*>(ptr), len, *self->sink,
+                                      std::chrono::steady_clock::now());
             }
             self->pa.streamDrop(stream);
         }
@@ -515,11 +642,66 @@ struct LinuxSoundPort::Impl {
 };
 
 LinuxSoundPort::LinuxSoundPort() = default;
-LinuxSoundPort::~LinuxSoundPort() { LinuxSoundPort::stop(); }
+LinuxSoundPort::~LinuxSoundPort() {
+    stopWatcher();
+    LinuxSoundPort::stop();
+}
+
+void LinuxSoundPort::signalChanged() {
+    std::function<void()> cb;
+    {
+        const std::lock_guard<std::mutex> lock(cbMtx_);
+        cb = changed_;
+    }
+    if (cb) cb();
+}
+
+void LinuxSoundPort::stopWatcher() { watcher_.reset(); }
+
+void LinuxSoundPort::startWatcher() {
+    stopWatcher();
+    auto w = std::make_unique<WatchImpl>();
+    if (!w->pa.load() || w->pa.ctxSetSubscribeCb == nullptr || w->pa.ctxSubscribe == nullptr) {
+        return;
+    }
+    w->owner = this;
+    w->ml = w->pa.mlNew();
+    if (w->ml == nullptr) return;
+    w->ctx = w->pa.ctxNew(w->pa.mlGetApi(w->ml), "Satellite Audio Watch");
+    if (w->ctx == nullptr) return;
+    w->pa.ctxSetStateCb(w->ctx, &WatchImpl::onCtxState, w.get());
+    w->pa.mlLock(w->ml);
+    if (w->pa.mlStart(w->ml) != 0 || w->pa.ctxConnect(w->ctx, nullptr, 0, nullptr) != 0) {
+        w->pa.mlUnlock(w->ml);
+        return;
+    }
+    w->pa.mlUnlock(w->ml);
+
+    bool ok = false;
+    {
+        std::unique_lock<std::mutex> lock(w->mtx);
+        ok = w->cv.wait_for(lock, PA_WAIT_TIMEOUT, [&] { return w->ready || w->failed; }) &&
+             w->ready;
+    }
+    if (!ok) return;
+
+    w->pa.mlLock(w->ml);
+    w->pa.ctxSetSubscribeCb(w->ctx, &WatchImpl::onSubscribe, w.get());
+    PaOperation* const op = w->pa.ctxSubscribe(
+        w->ctx, PA_SUBSCRIPTION_MASK_SINK | PA_SUBSCRIPTION_MASK_SERVER, nullptr, nullptr);
+    if (op != nullptr) w->pa.opUnref(op);
+    w->pa.mlUnlock(w->ml);
+    watcher_ = std::move(w);
+}
 
 void LinuxSoundPort::setChangeCallback(std::function<void()> changed) {
-    const std::lock_guard<std::mutex> lock(cbMtx_);
-    changed_ = std::move(changed);
+    stopWatcher();
+    const bool hasCb = static_cast<bool>(changed);
+    {
+        const std::lock_guard<std::mutex> lock(cbMtx_);
+        changed_ = std::move(changed);
+    }
+    if (hasCb) startWatcher();
 }
 
 LinuxSoundProbe LinuxSoundPort::probeBackends() const {
@@ -535,36 +717,72 @@ LinuxSoundProbe LinuxSoundPort::probeBackends() const {
             if (ctx != nullptr) {
                 PulseProbeState ps;
                 ps.api = &pa;
-                ps.ml = ml;
                 pa.ctxSetStateCb(ctx, &PulseProbeState::onCtxState, &ps);
                 pa.mlLock(ml);
-                if (pa.mlStart(ml) == 0 && pa.ctxConnect(ctx, nullptr, 0, nullptr) == 0) {
-                    while (!ps.ready && !ps.done) pa.mlWait(ml);
-                    if (ps.ready) {
+                const bool started =
+                    pa.mlStart(ml) == 0 && pa.ctxConnect(ctx, nullptr, 0, nullptr) == 0;
+                pa.mlUnlock(ml);
+                if (started) {
+                    bool isReady = false;
+                    {
+                        std::unique_lock<std::mutex> lock(ps.mtx);
+                        isReady = ps.cv.wait_for(lock, PA_WAIT_TIMEOUT, [&] {
+                            return ps.ready || ps.done;
+                        }) && ps.ready;
+                    }
+                    if (isReady) {
                         probe.pulseDaemonReachable = true;
-                        ps.done = false;
+                        {
+                            const std::lock_guard<std::mutex> lock(ps.mtx);
+                            ps.done = false;
+                        }
+                        pa.mlLock(ml);
                         PaOperation* const op1 =
                             pa.ctxGetServerInfo(ctx, &PulseProbeState::onServerInfo, &ps);
+                        pa.mlUnlock(ml);
                         if (op1 != nullptr) {
-                            while (!ps.done) pa.mlWait(ml);
-                            pa.opUnref(op1);
-                        }
-                        if (!isNullSinkName(ps.defaultSink)) {
-                            probe.pulseHasOutputSink = true;
-                            ps.done = false;
-                            PaOperation* const op2 = pa.ctxGetSinkByName(
-                                ctx, ps.defaultSink.c_str(), &PulseProbeState::onSinkInfo, &ps);
-                            if (op2 != nullptr) {
-                                while (!ps.done) pa.mlWait(ml);
-                                pa.opUnref(op2);
+                            {
+                                std::unique_lock<std::mutex> lock(ps.mtx);
+                                ps.cv.wait_for(lock, PA_WAIT_TIMEOUT, [&] { return ps.done; });
                             }
-                            probe.pulseOutputName =
-                                ps.sinkDesc.empty() ? ps.defaultSink : ps.sinkDesc;
+                            pa.mlLock(ml);
+                            pa.opUnref(op1);
+                            pa.mlUnlock(ml);
+                        }
+
+                        std::string defaultSink;
+                        {
+                            const std::lock_guard<std::mutex> lock(ps.mtx);
+                            defaultSink = ps.defaultSink;
+                        }
+                        if (!isNullSinkName(defaultSink)) {
+                            probe.pulseHasOutputSink = true;
+                            {
+                                const std::lock_guard<std::mutex> lock(ps.mtx);
+                                ps.done = false;
+                            }
+                            pa.mlLock(ml);
+                            PaOperation* const op2 = pa.ctxGetSinkByName(
+                                ctx, defaultSink.c_str(), &PulseProbeState::onSinkInfo, &ps);
+                            pa.mlUnlock(ml);
+                            if (op2 != nullptr) {
+                                {
+                                    std::unique_lock<std::mutex> lock(ps.mtx);
+                                    ps.cv.wait_for(lock, PA_WAIT_TIMEOUT, [&] { return ps.done; });
+                                }
+                                pa.mlLock(ml);
+                                pa.opUnref(op2);
+                                pa.mlUnlock(ml);
+                            }
+                            const std::lock_guard<std::mutex> lock(ps.mtx);
+                            probe.pulseOutputName = ps.sinkDesc.empty() ? defaultSink : ps.sinkDesc;
                         }
                     }
+                    pa.mlLock(ml);
+                    pa.ctxSetStateCb(ctx, nullptr, nullptr);
                     pa.ctxDisconnect(ctx);
+                    pa.mlUnlock(ml);
                 }
-                pa.mlUnlock(ml);
                 pa.mlStop(ml);
                 pa.ctxUnref(ctx);
             }
@@ -576,8 +794,7 @@ LinuxSoundProbe LinuxSoundPort::probeBackends() const {
     PwAudioApi pw;
     probe.pipeWireLibAvailable = pw.load();
     if (probe.pipeWireLibAvailable) {
-        int argc = 0;
-        pw.init(&argc, nullptr);
+        ensurePwAudioInit(pw.init);
         PwThreadLoop* const loop = pw.threadLoopNew("satellite-pw-probe", nullptr);
         if (loop != nullptr) {
             PwContext* const context = pw.contextNew(pw.threadLoopGetLoop(loop), nullptr, 0);
@@ -615,8 +832,7 @@ bool LinuxSoundPort::startPipeWire(ISoundSink& sink, std::string& errDetail, int
     st->backend = LinuxSoundBackend::PipeWire;
     st->sink = &sink;
 
-    int argc = 0;
-    st->pw.init(&argc, nullptr);
+    ensurePwAudioInit(st->pw.init);
     st->pwLoop = st->pw.threadLoopNew("satellite-pw-audio", nullptr);
     if (st->pwLoop == nullptr) {
         errDetail = "Failed to create PipeWire audio thread loop.";
@@ -701,14 +917,23 @@ bool LinuxSoundPort::startPulseAudio(ISoundSink& sink, std::string& errDetail, i
         errDetail = "Could not connect to PulseAudio server.";
         return false;
     }
-    while (!st->paReady && !st->paFailed) st->pa.mlWait(st->paMl);
-    if (!st->paReady) {
+    st->pa.mlUnlock(st->paMl);
+    bool ctxReady = false;
+    {
+        std::unique_lock<std::mutex> lock(st->paMtx);
+        ctxReady = st->paCv.wait_for(lock, PA_WAIT_TIMEOUT, [&] {
+            return st->paReady || st->paFailed;
+        }) && st->paReady;
+    }
+    st->pa.mlLock(st->paMl);
+    if (!ctxReady) {
+        st->pa.ctxSetStateCb(st->paCtx, nullptr, nullptr);
         st->pa.ctxDisconnect(st->paCtx);
         st->pa.mlUnlock(st->paMl);
         st->pa.mlStop(st->paMl);
         st->pa.ctxUnref(st->paCtx);
         st->pa.mlFree(st->paMl);
-        errDetail = "PulseAudio context failed.";
+        errDetail = "PulseAudio context failed or timed out.";
         errCode = -1;
         return false;
     }
@@ -716,6 +941,7 @@ bool LinuxSoundPort::startPulseAudio(ISoundSink& sink, std::string& errDetail, i
     const PaSampleSpec spec{PA_SAMPLE_FLOAT32LE, AUDIO_SAMPLE_RATE, PC_SOUND_CHANNELS};
     st->paStream = st->pa.streamNew(st->paCtx, "Satellite Sound", &spec, nullptr);
     if (st->paStream == nullptr) {
+        st->pa.ctxSetStateCb(st->paCtx, nullptr, nullptr);
         st->pa.ctxDisconnect(st->paCtx);
         st->pa.mlUnlock(st->paMl);
         st->pa.mlStop(st->paMl);
@@ -724,8 +950,11 @@ bool LinuxSoundPort::startPulseAudio(ISoundSink& sink, std::string& errDetail, i
         errDetail = "Failed to create PulseAudio record stream.";
         return false;
     }
-    st->paReady = false;
-    st->paFailed = false;
+    {
+        const std::lock_guard<std::mutex> lock(st->paMtx);
+        st->paReady = false;
+        st->paFailed = false;
+    }
     st->pa.streamSetStateCb(st->paStream, &Impl::onPaStreamState, st.get());
     st->pa.streamSetReadCb(st->paStream, &Impl::onPaRead, st.get());
 
@@ -733,22 +962,30 @@ bool LinuxSoundPort::startPulseAudio(ISoundSink& sink, std::string& errDetail, i
                             static_cast<uint32_t>(PC_SOUND_BLOCK_SAMPLES * sizeof(float))};
     const int rc = st->pa.streamConnectRecord(st->paStream, "@DEFAULT_MONITOR@", &attr,
                                               PA_STREAM_ADJUST_LATENCY);
+    st->pa.mlUnlock(st->paMl);
+    bool streamReady = false;
     if (rc == 0) {
-        while (!st->paReady && !st->paFailed) st->pa.mlWait(st->paMl);
+        std::unique_lock<std::mutex> lock(st->paMtx);
+        streamReady = st->paCv.wait_for(lock, PA_WAIT_TIMEOUT, [&] {
+            return st->paReady || st->paFailed;
+        }) && st->paReady;
     }
-    if (rc != 0 || !st->paReady) {
+    if (rc != 0 || !streamReady) {
+        st->pa.mlLock(st->paMl);
+        st->pa.streamSetReadCb(st->paStream, nullptr, nullptr);
+        st->pa.streamSetStateCb(st->paStream, nullptr, nullptr);
         st->pa.streamDisconnect(st->paStream);
-        st->pa.streamUnref(st->paStream);
+        st->pa.ctxSetStateCb(st->paCtx, nullptr, nullptr);
         st->pa.ctxDisconnect(st->paCtx);
         st->pa.mlUnlock(st->paMl);
         st->pa.mlStop(st->paMl);
+        st->pa.streamUnref(st->paStream);
         st->pa.ctxUnref(st->paCtx);
         st->pa.mlFree(st->paMl);
         errDetail = "Failed to attach PulseAudio @DEFAULT_MONITOR@.";
         errCode = rc;
         return false;
     }
-    st->pa.mlUnlock(st->paMl);
     impl_ = std::move(st);
     return true;
 }
@@ -805,17 +1042,24 @@ void LinuxSoundPort::stop() {
         if (impl_->paMl != nullptr) {
             impl_->pa.mlLock(impl_->paMl);
             if (impl_->paStream != nullptr) {
+                impl_->pa.streamSetReadCb(impl_->paStream, nullptr, nullptr);
+                impl_->pa.streamSetStateCb(impl_->paStream, nullptr, nullptr);
                 impl_->pa.streamDisconnect(impl_->paStream);
+            }
+            if (impl_->paCtx != nullptr) {
+                impl_->pa.ctxSetStateCb(impl_->paCtx, nullptr, nullptr);
+                impl_->pa.ctxDisconnect(impl_->paCtx);
+            }
+            impl_->pa.mlUnlock(impl_->paMl);
+            impl_->pa.mlStop(impl_->paMl);
+            if (impl_->paStream != nullptr) {
                 impl_->pa.streamUnref(impl_->paStream);
                 impl_->paStream = nullptr;
             }
             if (impl_->paCtx != nullptr) {
-                impl_->pa.ctxDisconnect(impl_->paCtx);
                 impl_->pa.ctxUnref(impl_->paCtx);
                 impl_->paCtx = nullptr;
             }
-            impl_->pa.mlUnlock(impl_->paMl);
-            impl_->pa.mlStop(impl_->paMl);
             impl_->pa.mlFree(impl_->paMl);
             impl_->paMl = nullptr;
         }

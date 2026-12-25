@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 
 namespace satellite::screen::linuxos {
 
@@ -193,14 +194,22 @@ struct X11ErrorEvent {
 
 using XErrorHandlerFn = int (*)(XDisplay*, X11ErrorEvent*);
 
+std::mutex g_x11ErrMtx;
+std::atomic<XDisplay*> g_trappedDisplay{nullptr};
+std::atomic<XErrorHandlerFn> g_prevX11Handler{nullptr};
 std::atomic<int> g_lastX11Error{0};
 
-int swallowX11Error(XDisplay*, X11ErrorEvent* ev) {
-    if (ev != nullptr) g_lastX11Error.store(ev->errorCode, std::memory_order_relaxed);
-    return 0;
+int scopedX11ErrorHandler(XDisplay* dpy, X11ErrorEvent* ev) {
+    if (dpy != nullptr && dpy == g_trappedDisplay.load(std::memory_order_acquire)) {
+        if (ev != nullptr) g_lastX11Error.store(ev->errorCode, std::memory_order_relaxed);
+        return 0;
+    }
+    const XErrorHandlerFn prev = g_prevX11Handler.load(std::memory_order_acquire);
+    return prev != nullptr ? prev(dpy, ev) : 0;
 }
 
 struct X11Api {
+    using InitThreadsFn = int (*)();
     using OpenDisplayFn = XDisplay* (*)(const char*);
     using CloseDisplayFn = int (*)(XDisplay*);
     using DefaultScreenFn = int (*)(XDisplay*);
@@ -231,6 +240,7 @@ struct X11Api {
 
     using FixesQueryExtFn = int (*)(XDisplay*, int*, int*);
     using FixesGetCursorImageFn = XFixesCursorImage* (*)(XDisplay*);
+    using FixesSelectCursorInputFn = void (*)(XDisplay*, XWindow, unsigned long);
 
     using RrQueryExtFn = int (*)(XDisplay*, int*, int*);
     using RrGetResourcesFn = XRRScreenResources* (*)(XDisplay*, XWindow);
@@ -242,6 +252,7 @@ struct X11Api {
     using RrFreeCrtcInfoFn = void (*)(XRRCrtcInfo*);
     using RrSelectInputFn = void (*)(XDisplay*, XWindow, int);
 
+    InitThreadsFn initThreads = nullptr;
     OpenDisplayFn openDisplay = nullptr;
     CloseDisplayFn closeDisplay = nullptr;
     DefaultScreenFn defaultScreen = nullptr;
@@ -270,6 +281,7 @@ struct X11Api {
 
     FixesQueryExtFn fixesQueryExt = nullptr;
     FixesGetCursorImageFn fixesGetCursorImage = nullptr;
+    FixesSelectCursorInputFn fixesSelectCursorInput = nullptr;
 
     RrQueryExtFn rrQueryExt = nullptr;
     RrGetResourcesFn rrGetResources = nullptr;
@@ -289,7 +301,8 @@ struct X11Api {
 
     bool load() {
         constexpr std::array<const char*, 2> X11_NAMES = {"libX11.so.6", "libX11.so"};
-        if (!libX11.openFirst(X11_NAMES)) return false;
+        if (!libX11.openFirst(X11_NAMES, /*noDelete=*/true)) return false;
+        initThreads = libX11.loadOptional<InitThreadsFn>("XInitThreads");
         const bool baseOk =
             libX11.load("XOpenDisplay", openDisplay) &&
             libX11.load("XCloseDisplay", closeDisplay) &&
@@ -308,7 +321,7 @@ struct X11Api {
         }
 
         constexpr std::array<const char*, 2> XEXT_NAMES = {"libXext.so.6", "libXext.so"};
-        if (libXext.openFirst(XEXT_NAMES)) {
+        if (libXext.openFirst(XEXT_NAMES, /*noDelete=*/true)) {
             shmQueryExt = libXext.loadOptional<ShmQueryExtFn>("XShmQueryExtension");
             shmCreateImage = libXext.loadOptional<ShmCreateImageFn>("XShmCreateImage");
             shmAttach = libXext.loadOptional<ShmAttachFn>("XShmAttach");
@@ -317,7 +330,7 @@ struct X11Api {
         }
 
         constexpr std::array<const char*, 2> XDAMAGE_NAMES = {"libXdamage.so.1", "libXdamage.so"};
-        if (libXdamage.openFirst(XDAMAGE_NAMES)) {
+        if (libXdamage.openFirst(XDAMAGE_NAMES, /*noDelete=*/true)) {
             damageQueryExt = libXdamage.loadOptional<DamageQueryExtFn>("XDamageQueryExtension");
             damageCreate = libXdamage.loadOptional<DamageCreateFn>("XDamageCreate");
             damageSubtract = libXdamage.loadOptional<DamageSubtractFn>("XDamageSubtract");
@@ -325,14 +338,16 @@ struct X11Api {
         }
 
         constexpr std::array<const char*, 2> XFIXES_NAMES = {"libXfixes.so.3", "libXfixes.so"};
-        if (libXfixes.openFirst(XFIXES_NAMES)) {
+        if (libXfixes.openFirst(XFIXES_NAMES, /*noDelete=*/true)) {
             fixesQueryExt = libXfixes.loadOptional<FixesQueryExtFn>("XFixesQueryExtension");
             fixesGetCursorImage =
                 libXfixes.loadOptional<FixesGetCursorImageFn>("XFixesGetCursorImage");
+            fixesSelectCursorInput =
+                libXfixes.loadOptional<FixesSelectCursorInputFn>("XFixesSelectCursorInput");
         }
 
         constexpr std::array<const char*, 2> XRANDR_NAMES = {"libXrandr.so.2", "libXrandr.so"};
-        if (libXrandr.openFirst(XRANDR_NAMES)) {
+        if (libXrandr.openFirst(XRANDR_NAMES, /*noDelete=*/true)) {
             rrQueryExt = libXrandr.loadOptional<RrQueryExtFn>("XRRQueryExtension");
             rrGetResources =
                 libXrandr.loadOptional<RrGetResourcesFn>("XRRGetScreenResourcesCurrent");
@@ -363,6 +378,30 @@ struct X11Api {
                rrGetPrimary != nullptr && rrGetOutputInfo != nullptr &&
                rrFreeOutputInfo != nullptr && rrGetCrtcInfo != nullptr && rrFreeCrtcInfo != nullptr;
     }
+};
+
+class ScopedX11ErrorTrap {
+  public:
+    ScopedX11ErrorTrap(const X11Api& api, XDisplay* dpy) : lock_(g_x11ErrMtx), api_(api) {
+        g_lastX11Error.store(0, std::memory_order_relaxed);
+        g_trappedDisplay.store(dpy, std::memory_order_release);
+        prev_ = api_.setErrorHandler(scopedX11ErrorHandler);
+        g_prevX11Handler.store(prev_, std::memory_order_release);
+    }
+    ~ScopedX11ErrorTrap() {
+        g_trappedDisplay.store(nullptr, std::memory_order_release);
+        api_.setErrorHandler(prev_);
+        g_prevX11Handler.store(nullptr, std::memory_order_release);
+    }
+    ScopedX11ErrorTrap(const ScopedX11ErrorTrap&) = delete;
+    ScopedX11ErrorTrap& operator=(const ScopedX11ErrorTrap&) = delete;
+
+    static int lastError() noexcept { return g_lastX11Error.load(std::memory_order_relaxed); }
+
+  private:
+    std::unique_lock<std::mutex> lock_;
+    const X11Api& api_;
+    XErrorHandlerFn prev_ = nullptr;
 };
 
 struct MonitorRect {
@@ -495,10 +534,12 @@ void setNonBlockCloexec(int fd) noexcept {
 struct X11Capture::Impl {
     X11Api api;
     XDisplay* display = nullptr;
+    int screen = 0;
     XWindow root = 0;
     MonitorRect monitor;
 
     bool useShm = false;
+    bool shmExtensionAvailable = false;
     XImage* shmImage = nullptr;
     XShmSegmentInfo shmInfo{};
 
@@ -507,6 +548,7 @@ struct X11Capture::Impl {
     XDamageId damage = 0;
 
     bool useFixes = false;
+    int fixesEventBase = 0;
     bool useRandrEvents = false;
     int randrEventBase = 0;
 
@@ -522,21 +564,89 @@ struct X11Capture::Impl {
         do { n = ::write(wakePipe[1], &b, 1); } while (n < 0 && errno == EINTR);
     }
 
+    void detachShm() noexcept {
+        if (display != nullptr && shmImage != nullptr) {
+            if (useShm) {
+                const ScopedX11ErrorTrap trap(api, display);
+                api.shmDetach(display, &shmInfo);
+                api.sync(display, 0);
+            }
+            if (shmImage->f.destroyImage != nullptr) shmImage->f.destroyImage(shmImage);
+            shmImage = nullptr;
+            if (shmInfo.shmaddr != nullptr && shmInfo.shmaddr != reinterpret_cast<char*>(-1)) {
+                ::shmdt(shmInfo.shmaddr);
+            }
+            shmInfo = {};
+        }
+        useShm = false;
+    }
+
+    void allocateShmForMonitor() noexcept {
+        detachShm();
+        if (!shmExtensionAvailable || display == nullptr || !monitor.valid) return;
+        XVisual* const visual = api.defaultVisual(display, screen);
+        const int depth = api.defaultDepth(display, screen);
+        XImage* const img =
+            api.shmCreateImage(display, visual, static_cast<unsigned int>(depth), X11_ZPIXMAP,
+                               nullptr, &shmInfo, monitor.width, monitor.height);
+        if (img == nullptr || img->bitsPerPixel != 32) {
+            if (img != nullptr && img->f.destroyImage != nullptr) img->f.destroyImage(img);
+            return;
+        }
+        const size_t bytes =
+            size_t{static_cast<uint32_t>(img->bytesPerLine)} * static_cast<uint32_t>(img->height);
+        const int shmFlags = satellite::bits::asInt32(satellite::bits::asUint32(IPC_CREAT) | 0600U);
+        shmInfo.shmid = ::shmget(IPC_PRIVATE, bytes, shmFlags);
+        if (shmInfo.shmid < 0) {
+            if (img->f.destroyImage != nullptr) img->f.destroyImage(img);
+            return;
+        }
+        void* const addr = ::shmat(shmInfo.shmid, nullptr, 0);
+        if (addr == reinterpret_cast<void*>(-1)) {
+            ::shmctl(shmInfo.shmid, IPC_RMID, nullptr);
+            if (img->f.destroyImage != nullptr) img->f.destroyImage(img);
+            return;
+        }
+        shmInfo.shmaddr = static_cast<char*>(addr);
+        img->data = shmInfo.shmaddr;
+        shmInfo.readOnly = 0;
+
+        int attached = 0;
+        int err = 0;
+        {
+            const ScopedX11ErrorTrap trap(api, display);
+            attached = api.shmAttach(display, &shmInfo);
+            api.sync(display, 0);
+            err = ScopedX11ErrorTrap::lastError();
+        }
+        ::shmctl(shmInfo.shmid, IPC_RMID, nullptr);
+        if (attached != 0 && err == 0) {
+            shmImage = img;
+            useShm = true;
+        } else {
+            ::shmdt(addr);
+            shmInfo = {};
+            if (img->f.destroyImage != nullptr) img->f.destroyImage(img);
+        }
+    }
+
+    void handleModeChange() {
+        const MonitorRect nextMon = queryPrimaryMonitor(api, display, root);
+        if (nextMon.valid) {
+            const bool resized = nextMon.width != monitor.width || nextMon.height != monitor.height;
+            monitor = nextMon;
+            if (resized || (shmExtensionAvailable && !useShm)) { allocateShmForMonitor(); }
+        }
+        if (callbacks.onModeChanged) callbacks.onModeChanged();
+    }
+
     void teardownResources() noexcept {
         if (display != nullptr) {
             if (useDamage && damage != 0) {
                 api.damageDestroy(display, damage);
                 damage = 0;
             }
-            if (useShm && shmImage != nullptr) {
-                api.shmDetach(display, &shmInfo);
-                if (shmImage->f.destroyImage != nullptr) shmImage->f.destroyImage(shmImage);
-                shmImage = nullptr;
-                if (shmInfo.shmaddr != nullptr && shmInfo.shmaddr != reinterpret_cast<char*>(-1)) {
-                    ::shmdt(shmInfo.shmaddr);
-                }
-                shmInfo = {};
-            }
+            detachShm();
             api.closeDisplay(display);
             display = nullptr;
         }
@@ -551,11 +661,15 @@ struct X11Capture::Impl {
     void runLoop() {
         uint64_t seq = 0;
         const int xfd = api.connectionNumber(display);
-        const int minIntervalMs =
-            std::max(4, static_cast<int>(1000U / std::max(monitor.refreshHz, 30U)));
         bool dirty = true; // capture initial frame immediately
+        short lastCursorX = -32768;
+        short lastCursorY = -32768;
+        unsigned long lastCursorSerial = 0;
 
         while (!stopping.load(std::memory_order_acquire)) {
+            const int minIntervalMs =
+                std::max(4, static_cast<int>(1000U / std::max(monitor.refreshHz, 30U)));
+
             if (dirty) {
                 dirty = false;
                 XImage* fallbackImg = nullptr;
@@ -564,18 +678,30 @@ struct X11Capture::Impl {
                 size_t frameBytes = 0;
 
                 if (useShm && shmImage != nullptr) {
-                    g_lastX11Error.store(0, std::memory_order_relaxed);
-                    const int ok = api.shmGetImage(display, root, shmImage, monitor.x, monitor.y,
-                                                   X11_ALL_PLANES);
-                    if (ok != 0 && g_lastX11Error.load(std::memory_order_relaxed) == 0) {
+                    int ok = 0;
+                    int err = 0;
+                    {
+                        const ScopedX11ErrorTrap trap(api, display);
+                        ok = api.shmGetImage(display, root, shmImage, monitor.x, monitor.y,
+                                             X11_ALL_PLANES);
+                        err = ScopedX11ErrorTrap::lastError();
+                    }
+                    if (ok != 0 && err == 0) {
                         framePixels = reinterpret_cast<uint8_t*>(shmImage->data);
                         frameStride = static_cast<uint32_t>(shmImage->bytesPerLine);
                         frameBytes = size_t{frameStride} * monitor.height;
+                    } else if (err != 0) {
+                        // Monitor shrunk/moved before RandR event arrived: re-sync SHM geometry.
+                        handleModeChange();
+                        dirty = true;
+                        continue;
                     }
                 } else {
+                    const ScopedX11ErrorTrap trap(api, display);
                     fallbackImg = api.getImage(display, root, monitor.x, monitor.y, monitor.width,
                                                monitor.height, X11_ALL_PLANES, X11_ZPIXMAP);
-                    if (fallbackImg != nullptr && fallbackImg->bitsPerPixel == 32) {
+                    if (fallbackImg != nullptr && fallbackImg->bitsPerPixel == 32 &&
+                        ScopedX11ErrorTrap::lastError() == 0) {
                         framePixels = reinterpret_cast<uint8_t*>(fallbackImg->data);
                         frameStride = static_cast<uint32_t>(fallbackImg->bytesPerLine);
                         frameBytes = size_t{frameStride} * monitor.height;
@@ -586,6 +712,9 @@ struct X11Capture::Impl {
                     if (useFixes) {
                         XFixesCursorImage* const cur = api.fixesGetCursorImage(display);
                         if (cur != nullptr) {
+                            lastCursorX = cur->x;
+                            lastCursorY = cur->y;
+                            lastCursorSerial = cur->cursorSerial;
                             compositeXFixesCursor(framePixels, frameStride, monitor, cur);
                             api.xFree(cur);
                         }
@@ -609,12 +738,14 @@ struct X11Capture::Impl {
                 }
             }
 
-            // Event-driven wait: with XDamage block indefinitely until screen
-            // changes or stop; without XDamage pace at display refresh rate.
+            // Event-driven wait: with XDamage, wake on damage/RandR/cursor events;
+            // when XFixes cursor compositing is active, also check cursor motion
+            // periodically while streaming so hardware cursor movement over a
+            // static desktop updates smoothly.
             struct pollfd pfds[2]{};
             pfds[0] = {xfd, POLLIN, 0};
             pfds[1] = {wakePipe[0], POLLIN, 0};
-            const int timeoutMs = useDamage ? -1 : minIntervalMs;
+            const int timeoutMs = (useDamage && !useFixes) ? -1 : minIntervalMs;
             const int prc = ::poll(pfds, 2, timeoutMs);
             if (prc < 0) {
                 if (errno == EINTR) continue;
@@ -636,26 +767,55 @@ struct X11Capture::Impl {
                 if (ev.type == damageEventBase) {
                     api.damageSubtract(display, damage, 0, 0);
                     dirty = true;
+                } else if (useFixes && ev.type == fixesEventBase) {
+                    dirty = true;
                 } else if (useRandrEvents &&
                            (ev.type == randrEventBase || ev.type == randrEventBase + 1)) {
                     modeChanged = true;
                 }
             }
-            if (modeChanged && callbacks.onModeChanged) callbacks.onModeChanged();
+            if (modeChanged) {
+                handleModeChange();
+                dirty = true;
+            } else if (!dirty && prc == 0 && useFixes) {
+                XFixesCursorImage* const cur = api.fixesGetCursorImage(display);
+                if (cur != nullptr) {
+                    if (cur->x != lastCursorX || cur->y != lastCursorY ||
+                        cur->cursorSerial != lastCursorSerial) {
+                        dirty = true;
+                    }
+                    api.xFree(cur);
+                }
+            }
         }
     }
 };
 
+void ensureX11ThreadsInitialized() noexcept {
+    static std::once_flag initOnce;
+    std::call_once(initOnce, [] {
+        DynamicLibrary lib;
+        constexpr std::array<const char*, 2> X11_NAMES = {"libX11.so.6", "libX11.so"};
+        if (!lib.openFirst(X11_NAMES, /*noDelete=*/true)) return;
+        using InitThreadsFn = int (*)();
+        if (const auto fn = lib.loadOptional<InitThreadsFn>("XInitThreads")) { fn(); }
+    });
+}
+
 CaptureProbeInfo X11Capture::probe() const {
     CaptureProbeInfo info;
+    ensureX11ThreadsInitialized();
     X11Api api;
     if (!api.load()) return info;
-    api.setErrorHandler(swallowX11Error);
     XDisplay* const dpy = api.openDisplay(nullptr);
     if (dpy == nullptr) return info;
-    const int screen = api.defaultScreen(dpy);
-    const XWindow root = api.rootWindow(dpy, screen);
-    const MonitorRect mon = queryPrimaryMonitor(api, dpy, root);
+    MonitorRect mon;
+    {
+        const ScopedX11ErrorTrap trap(api, dpy);
+        const int screen = api.defaultScreen(dpy);
+        const XWindow root = api.rootWindow(dpy, screen);
+        mon = queryPrimaryMonitor(api, dpy, root);
+    }
     api.closeDisplay(dpy);
 
     info.available = true;
@@ -672,6 +832,7 @@ X11Capture::~X11Capture() { X11Capture::stop(); }
 
 PictureStartResult X11Capture::start(const CaptureCallbacks& callbacks) {
     stop();
+    ensureX11ThreadsInitialized();
     PictureStartResult res;
     res.stage = PictureStage::Capture;
 
@@ -681,15 +842,14 @@ PictureStartResult X11Capture::start(const CaptureCallbacks& callbacks) {
         res.detail = "libX11.so.6 could not be loaded.";
         return res;
     }
-    state->api.setErrorHandler(swallowX11Error);
     state->display = state->api.openDisplay(nullptr);
     if (state->display == nullptr) {
         res.reason = PictureReason::NoDisplay;
         res.detail = "Could not open X11 display.";
         return res;
     }
-    const int screen = state->api.defaultScreen(state->display);
-    state->root = state->api.rootWindow(state->display, screen);
+    state->screen = state->api.defaultScreen(state->display);
+    state->root = state->api.rootWindow(state->display, state->screen);
     state->monitor = queryPrimaryMonitor(state->api, state->display, state->root);
     if (!state->monitor.valid) {
         state->teardownResources();
@@ -708,47 +868,9 @@ PictureStartResult X11Capture::start(const CaptureCallbacks& callbacks) {
 
     // Try MIT-SHM for zero-socket-copy root capture; mark IPC_RMID right after
     // attach so shared memory never leaks on process termination.
-    if (state->api.hasShm() && state->api.shmQueryExt(state->display) != 0) {
-        XVisual* const visual = state->api.defaultVisual(state->display, screen);
-        const int depth = state->api.defaultDepth(state->display, screen);
-        XImage* const img = state->api.shmCreateImage(
-            state->display, visual, static_cast<unsigned int>(depth), X11_ZPIXMAP, nullptr,
-            &state->shmInfo, state->monitor.width, state->monitor.height);
-        if (img != nullptr && img->bitsPerPixel == 32) {
-            const size_t bytes = size_t{static_cast<uint32_t>(img->bytesPerLine)} *
-                                 static_cast<uint32_t>(img->height);
-            const int shmFlags =
-                satellite::bits::asInt32(satellite::bits::asUint32(IPC_CREAT) | 0600U);
-            state->shmInfo.shmid = ::shmget(IPC_PRIVATE, bytes, shmFlags);
-            if (state->shmInfo.shmid >= 0) {
-                void* const addr = ::shmat(state->shmInfo.shmid, nullptr, 0);
-                if (addr != reinterpret_cast<void*>(-1)) {
-                    state->shmInfo.shmaddr = static_cast<char*>(addr);
-                    img->data = state->shmInfo.shmaddr;
-                    state->shmInfo.readOnly = 0;
-                    g_lastX11Error.store(0, std::memory_order_relaxed);
-                    const int attached = state->api.shmAttach(state->display, &state->shmInfo);
-                    state->api.sync(state->display, 0);
-                    ::shmctl(state->shmInfo.shmid, IPC_RMID, nullptr);
-                    if (attached != 0 && g_lastX11Error.load(std::memory_order_relaxed) == 0) {
-                        state->shmImage = img;
-                        state->useShm = true;
-                    } else {
-                        ::shmdt(addr);
-                        state->shmInfo = {};
-                        if (img->f.destroyImage != nullptr) img->f.destroyImage(img);
-                    }
-                } else {
-                    ::shmctl(state->shmInfo.shmid, IPC_RMID, nullptr);
-                    if (img->f.destroyImage != nullptr) img->f.destroyImage(img);
-                }
-            } else if (img->f.destroyImage != nullptr) {
-                img->f.destroyImage(img);
-            }
-        } else if (img != nullptr && img->f.destroyImage != nullptr) {
-            img->f.destroyImage(img);
-        }
-    }
+    state->shmExtensionAvailable =
+        state->api.hasShm() && state->api.shmQueryExt(state->display) != 0;
+    state->allocateShmForMonitor();
 
     if (state->api.hasDamage()) {
         int errBase = 0;
@@ -760,9 +882,14 @@ PictureStartResult X11Capture::start(const CaptureCallbacks& callbacks) {
     }
 
     if (state->api.hasFixes()) {
-        int evBase = 0;
         int errBase = 0;
-        state->useFixes = state->api.fixesQueryExt(state->display, &evBase, &errBase) != 0;
+        state->useFixes =
+            state->api.fixesQueryExt(state->display, &state->fixesEventBase, &errBase) != 0;
+        if (state->useFixes && state->api.fixesSelectCursorInput != nullptr) {
+            constexpr unsigned long XFIXES_DISPLAY_CURSOR_NOTIFY_MASK = 1UL;
+            state->api.fixesSelectCursorInput(state->display, state->root,
+                                              XFIXES_DISPLAY_CURSOR_NOTIFY_MASK);
+        }
     }
 
     if (state->api.hasRandr() && state->api.rrSelectInput != nullptr) {

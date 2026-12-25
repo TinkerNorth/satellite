@@ -24,8 +24,10 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -309,7 +311,7 @@ struct FrameMailbox {
     std::atomic<bool> blocked{false};
     std::atomic<bool> captureFailed{false};
     std::atomic<int64_t> captureErrorCode{0};
-    satellite::TimedWake* wake = nullptr;
+    std::shared_ptr<satellite::TimedWake> wake;
 
     ~FrameMailbox() {
         const std::lock_guard<std::mutex> lock(mutex);
@@ -317,6 +319,24 @@ struct FrameMailbox {
             CVPixelBufferRelease(pending);
             pending = nullptr;
         }
+    }
+};
+
+struct VtFrameCallbackState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool completed = false;
+    bool abandoned = false;
+    OSStatus status = noErr;
+    VTEncodeInfoFlags infoFlags = 0U;
+    bool isKeyframe = false;
+    bool gotBytes = false;
+    std::vector<uint8_t> avccScratch;
+    std::vector<uint8_t> annexB;
+
+    VtFrameCallbackState() {
+        avccScratch.reserve(INITIAL_FRAME_RESERVE);
+        annexB.reserve(INITIAL_FRAME_RESERVE);
     }
 };
 
@@ -439,7 +459,7 @@ bool bitrateChangedSignificantly(uint64_t oldBps, uint64_t newBps) noexcept {
 
     if (status == SCFrameStatusSuspended) {
         box->blocked.store(true, std::memory_order_release);
-        if (box->wake != nullptr) box->wake->notify();
+        if (box->wake) box->wake->notify();
         return;
     }
     if (status != SCFrameStatusComplete && status != SCFrameStatusStarted) return;
@@ -455,7 +475,7 @@ bool bitrateChangedSignificantly(uint64_t oldBps, uint64_t newBps) noexcept {
         box->hasPending = true;
     }
     box->blocked.store(false, std::memory_order_release);
-    if (box->wake != nullptr) box->wake->notify();
+    if (box->wake) box->wake->notify();
 }
 
 - (void)stream:(SCStream*)stream didStopWithError:(NSError*)error {
@@ -464,7 +484,7 @@ bool bitrateChangedSignificantly(uint64_t oldBps, uint64_t newBps) noexcept {
     if (!box) return;
     box->captureErrorCode.store(static_cast<int64_t>(error.code), std::memory_order_relaxed);
     box->captureFailed.store(true, std::memory_order_release);
-    if (box->wake != nullptr) box->wake->notify();
+    if (box->wake) box->wake->notify();
 }
 
 @end
@@ -528,7 +548,7 @@ struct MacPicturePort::Impl {
     std::function<void()> changed;
     bool displayCallbackRegistered = false;
 
-    satellite::TimedWake wake;
+    std::shared_ptr<satellite::TimedWake> wake = std::make_shared<satellite::TimedWake>();
     std::atomic<bool> stopping{false};
     std::atomic<bool> still{false};
 
@@ -573,7 +593,7 @@ struct MacPicturePort::Impl {
 
     void stopPipeline() {
         stopping.store(true, std::memory_order_release);
-        wake.notify();
+        wake->notify();
         if (encodeThread.joinable()) encodeThread.join();
 
         @autoreleasepool {
@@ -591,6 +611,7 @@ struct MacPicturePort::Impl {
                 streamDelegate = nil;
             }
         }
+        if (captureQueue != nullptr) { dispatch_sync(captureQueue, ^{}); }
 
         if (vtSession != nullptr) {
             VTCompressionSessionInvalidate(vtSession);
@@ -667,6 +688,7 @@ struct MacPicturePort::Impl {
             cfg.height = what.video.height;
             cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
             cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+            cfg.colorSpaceName = kCGColorSpaceITUR_709;
             cfg.showsCursor = YES;
             cfg.scalesToFit = YES;
             cfg.queueDepth = 2;
@@ -676,7 +698,7 @@ struct MacPicturePort::Impl {
             if (@available(macOS 15.0, *)) { cfg.captureDynamicRange = SCCaptureDynamicRangeSDR; }
 
             auto box = std::make_shared<FrameMailbox>();
-            box->wake = &wake;
+            box->wake = wake;
             SatelliteMacStreamDelegate* const delegate =
                 [[SatelliteMacStreamDelegate alloc] initWithMailbox:box];
             SCStream* const scStream = [[SCStream alloc] initWithFilter:filter
@@ -705,6 +727,7 @@ struct MacPicturePort::Impl {
             const dispatch_time_t startDeadline =
                 dispatch_time(DISPATCH_TIME_NOW, CAPTURE_SETUP_WAIT_SEC * NSEC_PER_SEC);
             if (dispatch_semaphore_wait(startSem, startDeadline) != 0) {
+                [scStream stopCaptureWithCompletionHandler:^(NSError* /*err*/){}];
                 return {false, PictureStage::Capture, PictureReason::GraphicsFailed,
                         "SCStream startCapture timed out", 0};
             }
@@ -725,11 +748,7 @@ struct MacPicturePort::Impl {
         const uint32_t fps = std::max(what.video.fps, 1U);
         const auto interval = std::chrono::nanoseconds(1'000'000'000ULL / fps);
 
-        std::vector<uint8_t> avccScratch;
-        std::vector<uint8_t> annexB;
-        avccScratch.reserve(INITIAL_FRAME_RESERVE);
-        annexB.reserve(INITIAL_FRAME_RESERVE);
-        dispatch_semaphore_t frameSem = dispatch_semaphore_create(0);
+        auto cbState = std::make_shared<VtFrameCallbackState>();
 
         CVPixelBufferRef lastBuffer = nullptr;
         Clock::time_point lastCapturedAt = Clock::now();
@@ -817,71 +836,138 @@ struct MacPicturePort::Impl {
                 }
 
                 const auto encodeStart = Clock::now();
-                const CMTime pts = CMTimeMake(encodedSeq++, static_cast<int32_t>(fps));
-                const CMTime dur = CMTimeMake(1, static_cast<int32_t>(fps));
-                const bool wantKeyframe = order->kind == PictureOrderKind::Keyframe;
-                NSDictionary* const frameProps =
-                    wantKeyframe
-                        ? @{(__bridge NSString*)kVTEncodeFrameOptionKey_ForceKeyFrame : @YES}
-                        : nil;
-
-                OSStatus cbStatus = noErr;
-                VTEncodeInfoFlags cbInfo = 0U;
-                bool cbKeyframe = false;
-                bool cbGotBytes = false;
-
-                OSStatus* const cbStatusPtr = &cbStatus;
-                VTEncodeInfoFlags* const cbInfoPtr = &cbInfo;
-                bool* const cbKeyframePtr = &cbKeyframe;
-                bool* const cbGotBytesPtr = &cbGotBytes;
-                std::vector<uint8_t>* const scratchPtr = &avccScratch;
-                std::vector<uint8_t>* const annexBPtr = &annexB;
                 const VideoCodec codec = what.video.codec;
+                bool forceKeyframe = (order->kind == PictureOrderKind::Keyframe);
+                bool fatalEncodeError = false;
+                bool frameDropped = false;
+                bool frameKeyframe = false;
+                bool frameGotBytes = false;
 
-                VTEncodeInfoFlags submitFlags = 0U;
-                const OSStatus submitStatus = VTCompressionSessionEncodeFrameWithOutputHandler(
-                    vtSession, lastBuffer, pts, dur, (__bridge CFDictionaryRef)frameProps,
-                    &submitFlags,
-                    ^(OSStatus status, VTEncodeInfoFlags infoFlags,
-                      CMSampleBufferRef sampleBuffer) {
-                      *cbStatusPtr = status;
-                      *cbInfoPtr = infoFlags;
-                      if (status == noErr && (infoFlags & kVTEncodeInfo_FrameDropped) == 0U &&
-                          sampleBuffer != nullptr) {
-                          *cbKeyframePtr = isSampleKeyframe(sampleBuffer);
-                          *cbGotBytesPtr = extractEncodedSample(codec, sampleBuffer, *cbKeyframePtr,
-                                                                *scratchPtr, *annexBPtr);
-                      }
-                      dispatch_semaphore_signal(frameSem);
-                    });
-                if (submitStatus != noErr) {
-                    sink->onFailed(PictureStage::Encode, submitStatus);
-                    break;
-                }
-                OSStatus completeStatus = noErr;
-                if (vtUsingSoftware) {
-                    completeStatus = VTCompressionSessionCompleteFrames(vtSession, pts);
-                    const long drained = dispatch_semaphore_wait(frameSem, DISPATCH_TIME_NOW);
-                    if (drained != 0) {}
-                } else {
-                    const dispatch_time_t limit =
-                        dispatch_time(DISPATCH_TIME_NOW, 500LL * NSEC_PER_MSEC);
-                    if (dispatch_semaphore_wait(frameSem, limit) != 0) {
-                        completeStatus = VTCompressionSessionCompleteFrames(vtSession, pts);
-                        const long drained = dispatch_semaphore_wait(frameSem, DISPATCH_TIME_NOW);
-                        if (drained != 0) {}
+                for (int attempt = 0; attempt < 2; ++attempt) {
+                    const CMTime pts = CMTimeMake(encodedSeq++, static_cast<int32_t>(fps));
+                    const CMTime dur = CMTimeMake(1, static_cast<int32_t>(fps));
+                    NSDictionary* const frameProps =
+                        forceKeyframe
+                            ? @{(__bridge NSString*)kVTEncodeFrameOptionKey_ForceKeyFrame : @YES}
+                            : nil;
+
+                    {
+                        const std::lock_guard<std::mutex> lock(cbState->mutex);
+                        cbState->completed = false;
+                        cbState->abandoned = false;
+                        cbState->status = noErr;
+                        cbState->infoFlags = 0U;
+                        cbState->isKeyframe = false;
+                        cbState->gotBytes = false;
                     }
-                }
-                if (completeStatus != noErr) {
-                    sink->onFailed(PictureStage::Encode, completeStatus);
-                    break;
-                }
-                if (cbStatus != noErr) {
-                    sink->onFailed(PictureStage::Encode, cbStatus);
+
+                    std::shared_ptr<VtFrameCallbackState> handlerState = cbState;
+                    VTEncodeInfoFlags submitFlags = 0U;
+                    const OSStatus submitStatus = VTCompressionSessionEncodeFrameWithOutputHandler(
+                        vtSession, lastBuffer, pts, dur, (__bridge CFDictionaryRef)frameProps,
+                        &submitFlags,
+                        ^(OSStatus status, VTEncodeInfoFlags infoFlags,
+                          CMSampleBufferRef sampleBuffer) {
+                          const std::lock_guard<std::mutex> lock(handlerState->mutex);
+                          if (handlerState->abandoned) return;
+                          handlerState->status = status;
+                          handlerState->infoFlags = infoFlags;
+                          if (status == noErr && (infoFlags & kVTEncodeInfo_FrameDropped) == 0U &&
+                              sampleBuffer != nullptr) {
+                              handlerState->isKeyframe = isSampleKeyframe(sampleBuffer);
+                              handlerState->gotBytes = extractEncodedSample(
+                                  codec, sampleBuffer, handlerState->isKeyframe,
+                                  handlerState->avccScratch, handlerState->annexB);
+                          }
+                          handlerState->completed = true;
+                          handlerState->cv.notify_one();
+                        });
+
+                    OSStatus completeStatus = noErr;
+                    OSStatus cbStatus = noErr;
+                    VTEncodeInfoFlags cbInfo = 0U;
+                    bool cbCompleted = false;
+
+                    if (submitStatus == noErr) {
+                        if (vtUsingSoftware) {
+                            completeStatus = VTCompressionSessionCompleteFrames(vtSession, pts);
+                            std::unique_lock<std::mutex> lock(cbState->mutex);
+                            cbState->cv.wait_for(lock, std::chrono::milliseconds(500),
+                                                 [&] { return cbState->completed; });
+                            cbCompleted = cbState->completed;
+                            cbStatus = cbState->status;
+                            cbInfo = cbState->infoFlags;
+                            frameKeyframe = cbState->isKeyframe;
+                            frameGotBytes = cbState->gotBytes;
+                            if (!cbCompleted) cbState->abandoned = true;
+                        } else {
+                            bool ready = false;
+                            {
+                                std::unique_lock<std::mutex> lock(cbState->mutex);
+                                ready = cbState->cv.wait_for(lock, std::chrono::milliseconds(500),
+                                                             [&] { return cbState->completed; });
+                            }
+                            if (!ready) {
+                                completeStatus = VTCompressionSessionCompleteFrames(vtSession, pts);
+                            }
+                            std::unique_lock<std::mutex> lock(cbState->mutex);
+                            if (!cbState->completed) {
+                                cbState->cv.wait_for(lock, std::chrono::milliseconds(500),
+                                                     [&] { return cbState->completed; });
+                            }
+                            cbCompleted = cbState->completed;
+                            cbStatus = cbState->status;
+                            cbInfo = cbState->infoFlags;
+                            frameKeyframe = cbState->isKeyframe;
+                            frameGotBytes = cbState->gotBytes;
+                            if (!cbCompleted) cbState->abandoned = true;
+                        }
+                        if (!cbCompleted) { cbState = std::make_shared<VtFrameCallbackState>(); }
+                    }
+
+                    const OSStatus err = (submitStatus != noErr)     ? submitStatus
+                                         : (completeStatus != noErr) ? completeStatus
+                                         : (cbStatus != noErr)       ? cbStatus
+                                                                     : noErr;
+                    if (err == kVTInvalidSessionErr && attempt == 0) {
+                        if (vtSession != nullptr) {
+                            VTCompressionSessionInvalidate(vtSession);
+                            CFRelease(vtSession);
+                            vtSession = nullptr;
+                        }
+                        const VtSessionHandle rebuilt = createVtSession(what, encoderMode);
+                        if (rebuilt.session != nullptr) {
+                            vtSession = rebuilt.session;
+                            vtUsingSoftware = rebuilt.usingSoftware;
+                            currentBps = what.bitsPerSecond;
+                            applyBitrate(vtSession, desiredBps, fps);
+                            currentBps = desiredBps;
+                            forceKeyframe = true;
+                            continue;
+                        }
+                        sink->onFailed(PictureStage::Encode, rebuilt.lastStatus != noErr
+                                                                 ? rebuilt.lastStatus
+                                                                 : kVTInvalidSessionErr);
+                        fatalEncodeError = true;
+                        break;
+                    }
+                    if (err != noErr) {
+                        sink->onFailed(PictureStage::Encode, err);
+                        fatalEncodeError = true;
+                        break;
+                    }
+                    if (!cbCompleted) {
+                        sink->onFailed(PictureStage::Encode, kVTInvalidSessionErr);
+                        fatalEncodeError = true;
+                        break;
+                    }
+                    frameDropped = (cbInfo & kVTEncodeInfo_FrameDropped) != 0U;
                     break;
                 }
 
-                if ((cbInfo & kVTEncodeInfo_FrameDropped) != 0U) {
+                if (fatalEncodeError) break;
+
+                if (frameDropped) {
                     sink->onLeftOut();
                     fresh = false;
                     continue;
@@ -892,10 +978,10 @@ struct MacPicturePort::Impl {
                                               Clock::now() - encodeStart)
                                               .count());
                 EncodedPicture pic;
-                pic.annexB =
-                    cbGotBytes ? std::span<const uint8_t>(annexB) : std::span<const uint8_t>{};
+                pic.annexB = frameGotBytes ? std::span<const uint8_t>(cbState->annexB)
+                                           : std::span<const uint8_t>{};
                 pic.frame = order->frame;
-                pic.refFrame = cbKeyframe ? 0U : order->refFrame;
+                pic.refFrame = frameKeyframe ? 0U : order->refFrame;
                 pic.capturedAt = lastCapturedAt;
                 pic.encodeUs = encodeUs;
                 sink->onPicture(pic);
@@ -905,9 +991,9 @@ struct MacPicturePort::Impl {
 
             if (source == MacPictureSource::Pattern && !fresh &&
                 !still.load(std::memory_order_acquire)) {
-                wake.wait(nextPatternAt);
+                wake->wait(nextPatternAt);
             } else {
-                wake.wait(std::nullopt);
+                wake->wait(std::nullopt);
             }
         }
 
@@ -1013,9 +1099,14 @@ PictureStartResult MacPicturePort::start(const PictureStart& what, IPictureSink&
 void MacPicturePort::stop() { impl_->stopPipeline(); }
 
 void MacPicturePort::setChangeCallback(std::function<void()> changed) {
+    const bool hasCallback = static_cast<bool>(changed);
     {
         const std::lock_guard<std::mutex> lock(impl_->callbackMutex);
         impl_->changed = std::move(changed);
+    }
+    if (!hasCallback) {
+        impl_->unregisterDisplayCallback();
+        return;
     }
     if (impl_->source == MacPictureSource::Display && !impl_->displayCallbackRegistered) {
         const CGError reg =
@@ -1024,11 +1115,11 @@ void MacPicturePort::setChangeCallback(std::function<void()> changed) {
     }
 }
 
-void MacPicturePort::orderChanged() noexcept { impl_->wake.notify(); }
+void MacPicturePort::orderChanged() noexcept { impl_->wake->notify(); }
 
 void MacPicturePort::setStill(bool still) noexcept {
     impl_->still.store(still, std::memory_order_release);
-    impl_->wake.notify();
+    impl_->wake->notify();
 }
 
 } // namespace satellite::screen

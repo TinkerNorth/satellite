@@ -401,17 +401,24 @@ WinEncodeOutput AmfEncoder::encode(const WinEncodeInput& in) {
         return out;
     }
 
-    if (in.bitsPerSecond > 0ULL) {
+    if (!in.isAgain && in.bitsPerSecond > 0ULL) {
         if (!applyDynamicBitrate(in.bitsPerSecond, in.maxBytes)) { currentMaxBytes_ = in.maxBytes; }
     }
 
     amf::AMFSurfacePtr surface;
-    AMF_RESULT res = context_->CreateSurfaceFromDX11Native(in.nv12Texture, &surface, nullptr);
-    if (res != AMF_OK || surface == nullptr) {
-        out.status = WinEncodeStatus::Failed;
-        out.errorCode = static_cast<int64_t>(res);
-        out.errorDetail = "AMF CreateSurfaceFromDX11Native failed (" + amfResultText(res) + ")";
-        return out;
+    AMF_RESULT res = AMF_OK;
+    if (in.isAgain && lastSurface_ != nullptr && lastSurfaceTex_ == in.nv12Texture) {
+        surface = lastSurface_;
+    } else {
+        res = context_->CreateSurfaceFromDX11Native(in.nv12Texture, &surface, nullptr);
+        if (res != AMF_OK || surface == nullptr) {
+            out.status = WinEncodeStatus::Failed;
+            out.errorCode = static_cast<int64_t>(res);
+            out.errorDetail = "AMF CreateSurfaceFromDX11Native failed (" + amfResultText(res) + ")";
+            return out;
+        }
+        lastSurface_ = surface;
+        lastSurfaceTex_ = in.nv12Texture;
     }
 
     const int64_t frameDur = HUNDRED_NS_PER_SEC / static_cast<int64_t>(fps_);
@@ -434,6 +441,19 @@ WinEncodeOutput AmfEncoder::encode(const WinEncodeInput& in) {
                 static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_PICTURE_TYPE_IDR));
             const AMF_RESULT p2 = surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_INSERT_HEADER, true);
             if (p1 != AMF_OK || p2 != AMF_OK) { needFirstKeyframe_ = true; }
+        }
+    } else if (in.isAgain) {
+        // Clear any IDR / header-insert properties carried over from a previous
+        // keyframe that used this same AMFSurface wrapper.
+        if (codec_ == VideoCodec::H264) {
+            surface->SetProperty(AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE,
+                                 static_cast<amf_int64>(AMF_VIDEO_ENCODER_PICTURE_TYPE_NONE));
+            surface->SetProperty(AMF_VIDEO_ENCODER_INSERT_SPS, false);
+            surface->SetProperty(AMF_VIDEO_ENCODER_INSERT_PPS, false);
+        } else {
+            surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_FORCE_PICTURE_TYPE,
+                                 static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_PICTURE_TYPE_NONE));
+            surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_INSERT_HEADER, false);
         }
     }
 
@@ -490,6 +510,8 @@ WinEncodeOutput AmfEncoder::encode(const WinEncodeInput& in) {
 }
 
 void AmfEncoder::shutdown() noexcept {
+    lastSurface_ = nullptr;
+    lastSurfaceTex_ = nullptr;
     if (component_ != nullptr) {
         const AMF_RESULT st = component_->Terminate();
         if (st != AMF_OK) { component_ = nullptr; }

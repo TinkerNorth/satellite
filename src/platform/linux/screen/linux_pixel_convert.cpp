@@ -25,16 +25,18 @@ uint8_t clampByte(int32_t v) noexcept {
     return static_cast<uint8_t>(std::clamp(v, int32_t{0}, int32_t{255}));
 }
 
+int32_t floorDiv256(int32_t x) noexcept { return x >= 0 ? (x / 256) : -((-x + 255) / 256); }
+
 uint8_t bt709Y(Rgb8 c) noexcept {
-    return clampByte(16 + ((47 * c.r + 157 * c.g + 16 * c.b + 128) / 256));
+    return clampByte(16 + floorDiv256(47 * c.r + 157 * c.g + 16 * c.b + 128));
 }
 
 uint8_t bt709U(Rgb8 c) noexcept {
-    return clampByte(128 + ((-26 * c.r - 87 * c.g + 112 * c.b + 128) / 256));
+    return clampByte(128 + floorDiv256(-26 * c.r - 87 * c.g + 112 * c.b + 128));
 }
 
 uint8_t bt709V(Rgb8 c) noexcept {
-    return clampByte(128 + ((112 * c.r - 102 * c.g - 10 * c.b + 128) / 256));
+    return clampByte(128 + floorDiv256(112 * c.r - 102 * c.g - 10 * c.b + 128));
 }
 
 Rgb8 readRgbPixel(const uint8_t* p, uint32_t drmFormat) noexcept {

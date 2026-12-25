@@ -18,8 +18,11 @@
 #include "platform/linux/screen/vulkan_video_encoder.h"
 #include "test_util.h"
 
+#include <nvenc/nvEncodeAPI.h>
+
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -198,6 +201,43 @@ void testOpenH264LiveEncodeIfPresent() {
     enc.stop();
 }
 
+void testNvencAndVaapiAbiContracts() {
+    TEST("NVENC official header ABI versions, struct sizes, FORCEIDR, and VA-API misc offsets & "
+         "frame_num wrapping");
+    // NVENC official ABI invariants (guards against truncated structs or missing version bit 31).
+    EXPECT((NV_ENC_CONFIG_VER & (1U << 31U)) != 0U);
+    EXPECT((NV_ENC_PRESET_CONFIG_VER & (1U << 31U)) != 0U);
+    EXPECT((NV_ENC_INITIALIZE_PARAMS_VER & (1U << 31U)) != 0U);
+    EXPECT((NV_ENC_PIC_PARAMS_VER & (1U << 31U)) != 0U);
+    EXPECT((NV_ENC_RECONFIGURE_PARAMS_VER & (1U << 31U)) != 0U);
+    EXPECT_EQ(static_cast<uint32_t>(NV_ENC_PIC_FLAG_FORCEIDR), 0x2U);
+    EXPECT(sizeof(NV_ENC_CONFIG) >= 3584U);
+    EXPECT(sizeof(NV_ENC_PRESET_CONFIG) >= 5128U);
+    EXPECT(sizeof(NV_ENC_LOCK_BITSTREAM) >= 1544U);
+    EXPECT(sizeof(NV_ENC_PIC_PARAMS) >= 3344U);
+
+    // VA-API misc parameter payload must begin at byte offset 4 (never shifted to +8).
+    EXPECT_EQ(offsetof(VaMiscRateControlLayout, bitsPerSecond), size_t{4});
+    EXPECT_EQ(offsetof(VaMiscHrdLayout, initialBufferFullness), size_t{4});
+    EXPECT_EQ(offsetof(VaMiscFrameRateLayout, framerate), size_t{4});
+
+    // VA-API H.264 frame_num wraps modulo 16 across frame 16+ matching log2_max_frame_num_minus4=0.
+    EXPECT_EQ(vaapiWrapH264FrameNum(0U), uint16_t{0});
+    EXPECT_EQ(vaapiWrapH264FrameNum(15U), uint16_t{15});
+    EXPECT_EQ(vaapiWrapH264FrameNum(16U), uint16_t{0});
+    EXPECT_EQ(vaapiWrapH264FrameNum(17U), uint16_t{1});
+    EXPECT_EQ(vaapiWrapH264FrameNum(31U), uint16_t{15});
+    EXPECT_EQ(vaapiWrapH264FrameNum(32U), uint16_t{0});
+
+    // Single-reference contract across Linux encoders until real LTR/multi-ref exists.
+    NvencLinuxEncoder nvEnc;
+    VaapiEncoder vaEnc("/dev/dri/renderD128");
+    OpenH264LinuxEncoder swEnc;
+    EXPECT_EQ(nvEnc.maxReferenceDistance(), 1U);
+    EXPECT_EQ(vaEnc.maxReferenceDistance(), 1U);
+    EXPECT_EQ(swEnc.maxReferenceDistance(), 1U);
+}
+
 } // namespace
 
 int main() {
@@ -205,6 +245,7 @@ int main() {
         testDynamicLibraryGraceful();
         testDbusSenderSanitizer();
         testActiveSignExtraction();
+        testNvencAndVaapiAbiContracts();
         testHeadlessProbingIsSafe();
         testOpenH264LiveEncodeIfPresent();
     });

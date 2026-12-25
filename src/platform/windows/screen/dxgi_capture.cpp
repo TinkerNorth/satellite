@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
+#include <cwchar>
 
 namespace satellite::screen::win {
 
@@ -40,6 +42,58 @@ CaptureColorSpace colorSpaceFromDxgiFormat(DXGI_FORMAT format,
         return CaptureColorSpace::SdrBgra8;
     }
     return fallback;
+}
+
+// Local ABI definition for DISPLAYCONFIG_SDR_WHITE_LEVEL (Windows 10 1803+)
+// so MinGW-w64 and MSVC compile identically without newer SDK enum guards.
+struct DisplayConfigSdrWhiteLevelAbi {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+    ULONG sdrWhiteLevel; // 1000 = 80 nits (nits = sdrWhiteLevel * 80.0 / 1000.0)
+};
+
+constexpr int K_DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL = 11;
+
+float queryMonitorSdrWhiteNits(const wchar_t* deviceName) noexcept {
+    if (deviceName == nullptr || deviceName[0] == L'\0') return DEFAULT_SDR_WHITE_NITS;
+
+    UINT32 numPaths = 0;
+    UINT32 numModes = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &numPaths, &numModes) != ERROR_SUCCESS ||
+        numPaths == 0U) {
+        return DEFAULT_SDR_WHITE_NITS;
+    }
+
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(numModes);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &numPaths, paths.data(), &numModes, modes.data(),
+                           nullptr) != ERROR_SUCCESS) {
+        return DEFAULT_SDR_WHITE_NITS;
+    }
+
+    for (UINT32 i = 0; i < numPaths; ++i) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME srcName;
+        std::memset(&srcName, 0, sizeof(srcName));
+        srcName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        srcName.header.size = sizeof(srcName);
+        srcName.header.adapterId = paths[i].sourceInfo.adapterId;
+        srcName.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&srcName.header) != ERROR_SUCCESS) continue;
+        if (std::wcscmp(srcName.viewGdiDeviceName, deviceName) != 0) continue;
+
+        DisplayConfigSdrWhiteLevelAbi sdr;
+        std::memset(&sdr, 0, sizeof(sdr));
+        sdr.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(
+            K_DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL);
+        sdr.header.size = sizeof(sdr);
+        sdr.header.adapterId = paths[i].targetInfo.adapterId;
+        sdr.header.id = paths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&sdr.header) == ERROR_SUCCESS && sdr.sdrWhiteLevel > 0U) {
+            const float nits = static_cast<float>(sdr.sdrWhiteLevel) * 0.08f;
+            return std::clamp(nits, 80.0f, 1000.0f);
+        }
+        break;
+    }
+    return DEFAULT_SDR_WHITE_NITS;
 }
 
 uint32_t queryMonitorRefreshHz(const wchar_t* deviceName) noexcept {
@@ -176,6 +230,7 @@ bool findPrimaryOutput(IDXGIFactory1* factory, ComPtr<IDXGIAdapter1>& outAdapter
     outSnap.width = static_cast<uint32_t>(rawW);
     outSnap.height = static_cast<uint32_t>(rawH);
     outSnap.refreshHz = queryMonitorRefreshHz(desc.DeviceName);
+    outSnap.sdrWhiteNits = queryMonitorSdrWhiteNits(desc.DeviceName);
     outSnap.rotation = rotationFromDxgi(desc.Rotation);
 
     ComPtr<IDXGIOutput6> output6;
@@ -499,8 +554,63 @@ DxgiAcquiredFrame DxgiCapture::acquire(uint32_t timeoutMs) {
 }
 
 bool DxgiCapture::reacquireDuplication(std::string& errorDetail, int64_t& errorCode) {
-    const WinDisplaySnapshot refreshed = probePrimaryDisplay();
-    if (refreshed.hasDisplay) display_ = refreshed;
+    duplication_.reset();
+    output1_.reset();
+
+    if (!dxgiMod_) { dxgiMod_ = loadSystem32Dll(L"dxgi.dll"); }
+    if (!dxgiMod_) {
+        errorDetail = "dxgi.dll could not be loaded from System32";
+        errorCode = static_cast<int64_t>(GetLastError());
+        return false;
+    }
+    const auto createFactory =
+        procAddress<CreateDXGIFactory1Fn>(dxgiMod_.get(), "CreateDXGIFactory1");
+    if (createFactory == nullptr) {
+        errorDetail = "CreateDXGIFactory1 missing from dxgi.dll";
+        errorCode = ERROR_PROC_NOT_FOUND;
+        return false;
+    }
+
+    // Re-create IDXGIFactory1 and re-locate the primary output so monitor hotplug,
+    // primary display switches, HDR toggles, and factory invalidations never reuse
+    // a stale IDXGIOutput1 COM object.
+    ComPtr<IDXGIFactory1> factory;
+    const HRESULT fhr = createFactory(__uuidof(IDXGIFactory1), factory.vput());
+    if (FAILED(fhr) || !factory) {
+        errorDetail = "CreateDXGIFactory1 failed (" + hrHex(fhr) + ")";
+        errorCode = static_cast<int64_t>(fhr);
+        return false;
+    }
+
+    const uint32_t oldLuidLow = display_.displayAdapter.luidLow;
+    const int32_t oldLuidHigh = display_.displayAdapter.luidHigh;
+
+    ComPtr<IDXGIAdapter1> adapter;
+    ComPtr<IDXGIOutput> output;
+    WinDisplaySnapshot refreshed;
+    if (!findPrimaryOutput(factory.get(), adapter, output, refreshed)) {
+        errorDetail = "no active desktop display found during reacquire";
+        errorCode = static_cast<int64_t>(DXGI_ERROR_NOT_FOUND);
+        return false;
+    }
+    display_ = std::move(refreshed);
+    activeColorSpace_ = display_.colorSpace;
+
+    if (!device_ || display_.displayAdapter.luidLow != oldLuidLow ||
+        display_.displayAdapter.luidHigh != oldLuidHigh) {
+        // Primary display moved to a different GPU adapter: signal device recreation
+        // so the D3D11 device, converter, and encoder rebuild on the new adapter.
+        errorDetail = "primary display adapter changed during reacquire";
+        errorCode = static_cast<int64_t>(DXGI_ERROR_DEVICE_REMOVED);
+        return false;
+    }
+
+    const HRESULT ohr = output->QueryInterface(__uuidof(IDXGIOutput1), output1_.vput());
+    if (FAILED(ohr) || !output1_) {
+        errorDetail = "IDXGIOutput1 unavailable (" + hrHex(ohr) + ")";
+        errorCode = static_cast<int64_t>(ohr);
+        return false;
+    }
     return openDuplication(errorDetail, errorCode);
 }
 

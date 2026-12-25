@@ -210,6 +210,7 @@ std::vector<WinProcessInfo> collectInterestingProcesses() {
     entry.dwSize = sizeof(entry);
     if (Process32FirstW(snap, &entry) != 0) {
         do {
+            if (entry.cntThreads == 0U) continue;
             const std::string exeName = wideToUtf8(entry.szExeFile, wcslen(entry.szExeFile));
             if (!isInterestingProcessName(exeName)) continue;
 
@@ -217,6 +218,11 @@ std::vector<WinProcessInfo> collectInterestingProcesses() {
             HANDLE proc =
                 OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
             if (proc != nullptr) {
+                DWORD exitCode = 0;
+                if (GetExitCodeProcess(proc, &exitCode) == 0 || exitCode != STILL_ACTIVE) {
+                    CloseHandle(proc);
+                    continue;
+                }
                 wchar_t pathBuf[1024] = {};
                 auto pathLen = static_cast<DWORD>(std::size(pathBuf));
                 if (QueryFullProcessImageNameW(proc, 0, pathBuf, &pathLen) != 0 && pathLen > 0) {
@@ -283,6 +289,17 @@ void CALLBACK winEventCallback(HWINEVENTHOOK /*hook*/, DWORD /*event*/, HWND hwn
     if (t_watcherOwner != nullptr) t_watcherOwner->onWindowEvent(hwnd);
 }
 
+bool isSafeSteamLanguageToken(std::string_view lang) noexcept {
+    if (lang.empty() || lang.size() > 64U) return false;
+    for (const char ch : lang) {
+        const auto uc = static_cast<unsigned char>(ch);
+        const bool ok = (uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') ||
+                        (uc >= '0' && uc <= '9') || ch == '_' || ch == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 WinAppsPort::~WinAppsPort() { stopWatcher(); }
@@ -338,7 +355,7 @@ void WinAppsPort::stopWatcher() {
 std::vector<std::string> WinAppsPort::loadSteamLocalizedTitles(const std::string& steamDir,
                                                                const std::string& language) {
     std::vector<std::string> titles;
-    const std::string lang = language.empty() ? "english" : language;
+    const std::string lang = isSafeSteamLanguageToken(language) ? language : "english";
     const std::string filePath = normalizeBackslashes(steamDir) + "\\" +
                                  std::string(STEAM_LOCALIZATION_REL_DIR) + "\\" +
                                  std::string(STEAM_LOCALIZATION_FILE_PREFIX) + lang +
@@ -518,17 +535,34 @@ void WinAppsPort::bringForward(const std::string& id) {
     DWORD err = 0;
     if (id == STEAM_APP_ID) {
         uint64_t hwndVal = 0;
+        uint32_t expectedPid = 0;
         {
             std::lock_guard<std::mutex> lock(mtx_);
             for (const WinAppEvaluation& app : lastEval_.details) {
-                if (app.id == STEAM_APP_ID) hwndVal = app.matchedHwnd;
+                if (app.id == STEAM_APP_ID) {
+                    hwndVal = app.matchedHwnd;
+                    expectedPid = app.matchedPid;
+                }
             }
         }
         if (hwndVal != 0) {
             auto* hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(hwndVal));
             if (IsWindow(hwnd) != 0) {
-                ShowWindow(hwnd, SW_RESTORE);
-                SetForegroundWindow(hwnd);
+                DWORD pid = 0;
+                GetWindowThreadProcessId(hwnd, &pid);
+                wchar_t classBuf[128] = {};
+                const int classLen =
+                    GetClassNameW(hwnd, classBuf, static_cast<int>(std::size(classBuf)));
+                const bool classMatches =
+                    classLen > 0 &&
+                    asciiEqualCi(wideToUtf8(classBuf, static_cast<size_t>(classLen)),
+                                 STEAM_BP_WINDOW_CLASS);
+                const bool pidMatches =
+                    expectedPid == 0U || static_cast<uint32_t>(pid) == expectedPid;
+                if (classMatches && pidMatches) {
+                    ShowWindow(hwnd, SW_RESTORE);
+                    SetForegroundWindow(hwnd);
+                }
             }
         }
         if (!tryOpenShellUri(utf8ToWide(STEAM_OPEN_URI).c_str(), err)) return;
@@ -671,6 +705,24 @@ void WinAppsPort::watcherLoop() {
 
             // Hook messages arrived: loop back to drain and coalesce before re-scanning.
             if (waitRes == WAIT_OBJECT_0 + handleCount) continue;
+
+            // Immediately close and drop any signaled exited process handle so a
+            // zombie process still visible in a snapshot can never busy-spin the loop.
+            if (waitRes >= WAIT_OBJECT_0 + 1U && waitRes < WAIT_OBJECT_0 + handleCount) {
+                const auto idx = static_cast<size_t>(waitRes - (WAIT_OBJECT_0 + 1U));
+                if (idx < tracked.size()) {
+                    if (tracked[idx].handle != nullptr) CloseHandle(tracked[idx].handle);
+                    tracked.erase(tracked.begin() + static_cast<std::ptrdiff_t>(idx));
+                }
+            }
+            for (auto it = tracked.begin(); it != tracked.end();) {
+                if (it->handle != nullptr && WaitForSingleObject(it->handle, 0) == WAIT_OBJECT_0) {
+                    CloseHandle(it->handle);
+                    it = tracked.erase(it);
+                } else {
+                    ++it;
+                }
+            }
         }
 
         // Either a tracked process exited, a hysteresis deadline arrived, a coalesced

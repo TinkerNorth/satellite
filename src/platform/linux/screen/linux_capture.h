@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 
 namespace satellite::screen::linuxos {
@@ -30,6 +31,9 @@ struct CapturedFrame {
     std::array<int, 4> dmaBufFd = {-1, -1, -1, -1};
     std::array<uint32_t, 4> planeOffset{};
     std::array<uint32_t, 4> planeStride{};
+    // Keeps the underlying PipeWire DMA-BUF buffer dequeued until the consumer
+    // finishes GPU import/encoding (prevents compositor overwrite races).
+    std::shared_ptr<void> bufferHold;
 
     // CPU-accessible frame data (MemFd/MemPtr/X11 SHM/XGetImage).
     const uint8_t* data = nullptr;

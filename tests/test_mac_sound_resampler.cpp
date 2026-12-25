@@ -141,6 +141,69 @@ void testMonoAndPlanarDownmix() {
     EXPECT_EQ(surrBlocks, size_t{1});
 }
 
+void testPhaseNormalizationAndHighRateDownsampling() {
+    TEST("polyphase branches have unit DC gain and scale taps for 192 kHz downsampling");
+    for (const uint32_t rate : {44'100U, 96'000U, 192'000U}) {
+        MacSoundResampler resampler;
+        EXPECT(resampler.configure(rate, 2U, 1024U));
+        EXPECT(!resampler.usingLinearFallback());
+        if (rate == 192'000U) { EXPECT(resampler.tapsPerPhase() >= 64U); }
+
+        std::vector<float> dc(size_t{4096} * 2U, 0.5F);
+        std::vector<float> outL;
+        resampler.pushInterleaved(dc.data(), 4096U, MacSoundResampler::Clock::now(),
+                                  [&](PcSoundBlock block, MacSoundResampler::Clock::time_point) {
+                                      for (size_t f = 0U; f < PC_SOUND_BLOCK_FRAMES; ++f) {
+                                          outL.push_back(block[2U * f]);
+                                      }
+                                  });
+        EXPECT(outL.size() >= 480U);
+        // After FIR settling, DC output stays rock-steady with zero phase gain ripple.
+        for (size_t i = 240U; i < outL.size(); ++i) {
+            EXPECT_TELLING(std::fabs(outL[i] - 0.5F) < 1e-4F,
+                           "rate=" << rate << " i=" << i << " val=" << outL[i]);
+        }
+    }
+}
+
+void testExoticRateLinearFallbackAndTimestampAdvance() {
+    TEST("exotic rate 44101 Hz uses linear fallback and advances timestamps across flushes");
+    MacSoundResampler resampler;
+    EXPECT(resampler.configure(44'101U, 2U, 256U));
+    EXPECT(resampler.usingLinearFallback());
+
+    constexpr double TONE_HZ = 1000.0;
+    const size_t totalIn = 22'050U;
+    std::vector<float> in(totalIn * 2U, 0.0F);
+    for (size_t i = 0U; i < totalIn; ++i) {
+        const auto s = static_cast<float>(
+            0.5 * std::sin(2.0 * std::numbers::pi * TONE_HZ * static_cast<double>(i) / 44'101.0));
+        in[2U * i] = s;
+        in[2U * i + 1U] = s;
+    }
+
+    std::vector<float> outL;
+    std::vector<MacSoundResampler::Clock::time_point> stamps;
+    const auto t0 = MacSoundResampler::Clock::now();
+    // Push larger than maxInputFrames in one call to exercise chunked flushing.
+    resampler.pushInterleaved(
+        in.data(), totalIn, t0,
+        [&](PcSoundBlock block, MacSoundResampler::Clock::time_point capturedAt) {
+            stamps.push_back(capturedAt);
+            for (size_t f = 0U; f < PC_SOUND_BLOCK_FRAMES; ++f) outL.push_back(block[2U * f]);
+        });
+    EXPECT(stamps.size() >= 90U);
+    for (size_t i = 1U; i < stamps.size(); ++i) {
+        const auto deltaUs =
+            std::chrono::duration_cast<std::chrono::microseconds>(stamps[i] - stamps[i - 1U])
+                .count();
+        EXPECT_TELLING(deltaUs >= 4800 && deltaUs <= 5200, "i=" << i << " deltaUs=" << deltaUs);
+    }
+    const std::vector<float> steady(outL.begin() + 240, outL.end());
+    const double atTone = dftMagnitudeAt(steady, 48'000.0, TONE_HZ);
+    EXPECT_TELLING(atTone > 0.45 && atTone < 0.55, "mag@1kHz=" << atTone);
+}
+
 } // namespace
 
 int main() {
@@ -148,5 +211,7 @@ int main() {
         testPassthrough48kReblocking();
         testResample96kAnd44100To48k();
         testMonoAndPlanarDownmix();
+        testPhaseNormalizationAndHighRateDownsampling();
+        testExoticRateLinearFallbackAndTimestampAdvance();
     });
 }

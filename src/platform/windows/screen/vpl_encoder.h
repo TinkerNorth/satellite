@@ -45,6 +45,9 @@ class VplEncoder final : public IWinVideoEncoder {
     mfxSession session_ = nullptr;
     bool encoderInitialized_ = false;
     ComPtr<ID3D11Device> device_;
+    ComPtr<ID3D11DeviceContext> context_;
+    ComPtr<ID3D11Texture2D> alignedNv12Tex_;
+    bool hasAlignedFrame_ = false;
 
     mfxFrameAllocator allocator_{};
     mfxVideoParam params_{};

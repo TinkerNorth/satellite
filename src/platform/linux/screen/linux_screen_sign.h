@@ -19,12 +19,15 @@
 #include "net/timed_wake.h"
 #include "platform/linux/screen/dbus_runtime.h"
 
+#include <sys/types.h>
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace satellite::screen::linuxos {
 
@@ -67,6 +70,7 @@ class LinuxScreenSign {
                               const std::string& summary, const std::string& body, bool resident);
     void closeNotification(const DbusPrivateConnection& bus, uint32_t id);
     void openDashboard() const;
+    bool reapSpawned() const;
 
     StopFn onStop_;
     WebPortFn webPort_;
@@ -75,6 +79,9 @@ class LinuxScreenSign {
     std::mutex mtx_;
     ActiveScreenSign wanted_;
     bool dirty_ = false;
+
+    mutable std::mutex spawnedMtx_;
+    mutable std::vector<pid_t> spawnedPids_;
 
     satellite::TimedWake wake_;
     std::atomic<bool> trayNotifies_{false};

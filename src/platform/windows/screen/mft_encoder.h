@@ -42,6 +42,7 @@ class MftEncoder final : public IWinVideoEncoder {
     void shutdown() noexcept override;
 
     struct MfApi;
+    class AsyncEventPump;
 
   private:
     bool configureCodecApi(uint64_t bitsPerSecond, uint32_t fps);
@@ -69,6 +70,7 @@ class MftEncoder final : public IWinVideoEncoder {
     ComPtr<IMFDXGIDeviceManager> dxgiManager_;
     ComPtr<IMFTransform> transform_;
     ComPtr<IMFMediaEventGenerator> eventGen_;
+    AsyncEventPump* asyncPump_ = nullptr;
     ComPtr<ICodecAPI> codecApi_;
     ComPtr<IMFMediaBuffer> reusableCpuBuf_;
     ComPtr<IMFSample> reusableOutputSample_;
@@ -87,6 +89,7 @@ class MftEncoder final : public IWinVideoEncoder {
     uint64_t currentBitrate_ = 0;
     uint64_t frameIndex_ = 0;
     bool needFirstKeyframe_ = true;
+    bool hasUploadedCpuFrame_ = false;
 
     std::vector<uint8_t> rawOutBuf_;
     std::vector<uint8_t> sanitizedBuf_;

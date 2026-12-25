@@ -50,9 +50,12 @@ void testXrgbToNv12Colors() {
     for (size_t i = 0; i < pixels; i++) red[i * 4U + 2U] = 255; // R in BGRx
     const PixelSource psRed{red.data(), red.size(), w, h, w * 4U, FOURCC_XRGB8888};
     EXPECT(convertToNv12Bt709(psRed, dst));
-    EXPECT(near(yPlane[0], 63));
-    EXPECT(near(uvPlane[0], 102));
-    EXPECT(near(uvPlane[1], 240));
+    EXPECT_EQ(yPlane[0], uint8_t{63});
+    // Exact floor division check for negative chroma numerator:
+    // (-26*255 + 128) = -6502 -> floor(-6502 / 256) = -26 -> 128 - 26 = 102
+    // (truncating division would have yielded -25 -> 103).
+    EXPECT_EQ(uvPlane[0], uint8_t{102});
+    EXPECT_EQ(uvPlane[1], uint8_t{240});
 }
 
 void testXrgb2101010AndI420Downscale() {

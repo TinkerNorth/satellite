@@ -7,11 +7,13 @@
 #include "platform/linux/screen/linux_pixel_convert.h"
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstddef>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -212,37 +214,16 @@ struct VAEncPackedHeaderParameterBuffer {
     uint32_t vaReserved[4];
 };
 
-struct VAEncMiscParameterBuffer {
-    int type;
-    uint32_t data[1];
-};
-
-struct VAEncMiscParameterRateControl {
-    uint32_t bitsPerSecond;
-    uint32_t targetPercentage;
-    uint32_t windowSize;
-    uint32_t initialQp;
-    uint32_t minQp;
-    uint32_t basicUnitSize;
-    uint32_t rcFlags;
-    uint32_t icqQualityFactor;
-    uint32_t maxQp;
-    uint32_t qualityFactor;
-    double targetFrameSize;
-    uint32_t vaReserved[4];
-};
-
-struct VAEncMiscParameterHRD {
-    uint32_t initialBufferFullness;
-    uint32_t bufferSize;
-    uint32_t vaReserved[4];
-};
-
-struct VAEncMiscParameterFrameRate {
-    uint32_t framerate;
-    uint32_t framerateFlags;
-    uint32_t vaReserved[4];
-};
+// Verify VAEncMiscParameterBuffer payload sits at exact byte offset 4 (matching libva's
+// `struct { int type; uint32_t data[]; }`, never shifted to +8).
+static_assert(offsetof(VaMiscRateControlLayout, bitsPerSecond) == 4U,
+              "VAEncMiscParameterRateControl payload must begin at offset 4");
+static_assert(offsetof(VaMiscHrdLayout, initialBufferFullness) == 4U,
+              "VAEncMiscParameterHRD payload must begin at offset 4");
+static_assert(offsetof(VaMiscFrameRateLayout, framerate) == 4U,
+              "VAEncMiscParameterFrameRate payload must begin at offset 4");
+static_assert(sizeof(VaMiscRateControlLayout) == 4U + 15U * sizeof(uint32_t),
+              "VAEncMiscParameterRateControl size mismatch (targetFrameSize must be uint32_t)");
 
 // H.264 encode parameter structures matching libva/va_enc_h264.h ABI.
 struct VAPictureH264 {
@@ -370,6 +351,9 @@ struct VaApi {
     using EndPictureFn = VAStatus (*)(VADisplay, VAContextID);
     using SyncSurfaceFn = VAStatus (*)(VADisplay, VASurfaceID);
     using DeriveImageFn = VAStatus (*)(VADisplay, VASurfaceID, VAImage*);
+    using CreateImageFn = VAStatus (*)(VADisplay, VAImageFormat*, int, int, VAImage*);
+    using PutImageFn = VAStatus (*)(VADisplay, VASurfaceID, VAImageID, int, int, unsigned int,
+                                    unsigned int, int, int, unsigned int, unsigned int);
     using DestroyImageFn = VAStatus (*)(VADisplay, VAImageID);
 
     GetDisplayDrmFn getDisplayDrm = nullptr;
@@ -396,6 +380,8 @@ struct VaApi {
     EndPictureFn endPicture = nullptr;
     SyncSurfaceFn syncSurface = nullptr;
     DeriveImageFn deriveImage = nullptr;
+    CreateImageFn createImage = nullptr;
+    PutImageFn putImage = nullptr;
     DestroyImageFn destroyImage = nullptr;
 
     DynamicLibrary libva;
@@ -405,7 +391,8 @@ struct VaApi {
         if (libva.isOpen() && libvaDrm.isOpen()) return true;
         constexpr std::array<const char*, 2> VA_NAMES = {"libva.so.2", "libva.so"};
         constexpr std::array<const char*, 2> VA_DRM_NAMES = {"libva-drm.so.2", "libva-drm.so"};
-        if (!libva.openFirst(VA_NAMES) || !libvaDrm.openFirst(VA_DRM_NAMES)) {
+        if (!libva.openFirst(VA_NAMES, /*noDelete=*/true) ||
+            !libvaDrm.openFirst(VA_DRM_NAMES, /*noDelete=*/true)) {
             libva.close();
             libvaDrm.close();
             return false;
@@ -437,6 +424,8 @@ struct VaApi {
             libvaDrm.close();
             return false;
         }
+        createImage = libva.loadOptional<CreateImageFn>("vaCreateImage");
+        putImage = libva.loadOptional<PutImageFn>("vaPutImage");
         return true;
     }
 };
@@ -585,21 +574,30 @@ struct VaapiEncoder::Impl {
     VASurfaceID inputSurface = VA_INVALID_ID;
     VASurfaceID reconSurfaces[2] = {VA_INVALID_ID, VA_INVALID_ID};
     VABufferID codedBuf = VA_INVALID_ID;
+    VAImage cpuUploadImage{};
+    bool hasCpuUploadImage = false;
 
     PictureStart params;
     int profile = VA_PROFILE_H264_MAIN;
     uint32_t currentBps = 0;
     uint32_t frameNum = 0;
     uint32_t reconIdx = 0;
+    uint16_t idrPicId = 0;
     bool hasPrevFrame = false;
 
     std::vector<uint8_t> packedSps;
     std::vector<uint8_t> packedPps;
     std::vector<uint8_t> stagingNv12;
+    std::vector<uint8_t> rawCodedBuf;
     std::vector<uint8_t> outputBuf;
 
     void destroyAll() noexcept {
         if (dpy != nullptr && api.libva.isOpen()) {
+            if (hasCpuUploadImage) {
+                api.destroyImage(dpy, cpuUploadImage.imageId);
+                hasCpuUploadImage = false;
+                cpuUploadImage = {};
+            }
             if (codedBuf != VA_INVALID_ID) api.destroyBuffer(dpy, codedBuf);
             if (encCtx != VA_INVALID_ID) api.destroyContext(dpy, encCtx);
             if (encConfig != VA_INVALID_ID) api.destroyConfig(dpy, encConfig);
@@ -616,21 +614,59 @@ struct VaapiEncoder::Impl {
         }
     }
 
+    static uint32_t queryDmaBufObjectSize(int fd, uint32_t fallbackEnd) noexcept {
+        if (fd >= 0) {
+            const off_t end = ::lseek(fd, 0, SEEK_END);
+            if (end > 0) return static_cast<uint32_t>(end);
+        }
+        return fallbackEnd;
+    }
+
+    static bool sameDmaBufFile(int fdA, int fdB) noexcept {
+        if (fdA == fdB) return true;
+        if (fdA < 0 || fdB < 0) return false;
+        struct stat stA{};
+        struct stat stB{};
+        return ::fstat(fdA, &stA) == 0 && ::fstat(fdB, &stB) == 0 && stA.st_dev == stB.st_dev &&
+               stA.st_ino == stB.st_ino;
+    }
+
     bool submitDmaBufVpp(const CapturedFrame& frame) {
-        if (vppCtx == VA_INVALID_ID || !frame.isDmaBuf || frame.numPlanes == 0) return false;
+        if (vppCtx == VA_INVALID_ID || !frame.isDmaBuf || frame.numPlanes == 0U) return false;
+        const uint32_t planes = std::min<uint32_t>(frame.numPlanes, 4U);
         VADRMPRIMESurfaceDescriptor desc{};
         desc.fourcc = frame.drmFormat;
         desc.width = frame.width;
         desc.height = frame.height;
-        desc.numObjects = frame.numPlanes;
-        desc.numLayers = 1;
+        desc.numObjects = 0U;
+        desc.numLayers = 1U;
         desc.layers[0].drmFormat = frame.drmFormat;
-        desc.layers[0].numPlanes = frame.numPlanes;
-        for (uint32_t i = 0; i < frame.numPlanes && i < 4U; i++) {
-            desc.objects[i].fd = frame.dmaBufFd[i];
-            desc.objects[i].size = frame.planeStride[i] * frame.height;
-            desc.objects[i].drmFormatModifier = frame.drmModifier;
-            desc.layers[0].objectIndex[i] = i;
+        desc.layers[0].numPlanes = planes;
+
+        for (uint32_t i = 0; i < planes; i++) {
+            const int fd = frame.dmaBufFd[i];
+            if (fd < 0) return false;
+            const uint32_t planeH =
+                (frame.drmFormat == FOURCC_NV12 && i > 0U) ? (frame.height / 2U) : frame.height;
+            const uint32_t planeEnd = frame.planeOffset[i] + frame.planeStride[i] * planeH;
+            const uint32_t queriedSize = queryDmaBufObjectSize(fd, planeEnd);
+
+            uint32_t objIdx = desc.numObjects;
+            for (uint32_t j = 0; j < desc.numObjects; j++) {
+                if (sameDmaBufFile(desc.objects[j].fd, fd)) {
+                    objIdx = j;
+                    break;
+                }
+            }
+            if (objIdx == desc.numObjects) {
+                desc.objects[objIdx].fd = fd;
+                desc.objects[objIdx].size = queriedSize;
+                desc.objects[objIdx].drmFormatModifier = frame.drmModifier;
+                ++desc.numObjects;
+            } else {
+                desc.objects[objIdx].size = std::max(desc.objects[objIdx].size, queriedSize);
+            }
+            desc.layers[0].objectIndex[i] = objIdx;
             desc.layers[0].offset[i] = frame.planeOffset[i];
             desc.layers[0].pitch[i] = frame.planeStride[i];
         }
@@ -689,6 +725,24 @@ struct VaapiEncoder::Impl {
         return ok;
     }
 
+    bool copyStagingIntoImage(const VAImage& img, uint32_t w, uint32_t h, size_t ySize) {
+        void* mapped = nullptr;
+        if (api.mapBuffer(dpy, img.buf, &mapped) != VA_STATUS_SUCCESS || mapped == nullptr) {
+            return false;
+        }
+        auto* const base = static_cast<uint8_t*>(mapped);
+        for (uint32_t row = 0; row < h; row++) {
+            std::memcpy(base + img.offsets[0] + size_t{row} * img.pitches[0],
+                        stagingNv12.data() + size_t{row} * w, w);
+        }
+        for (uint32_t row = 0; row < h / 2U; row++) {
+            std::memcpy(base + img.offsets[1] + size_t{row} * img.pitches[1],
+                        stagingNv12.data() + ySize + size_t{row} * w, w);
+        }
+        api.unmapBuffer(dpy, img.buf);
+        return true;
+    }
+
     bool uploadCpuFrame(const CapturedFrame& frame) {
         if (frame.data == nullptr) return false;
         const uint32_t w = params.video.width;
@@ -701,66 +755,63 @@ struct VaapiEncoder::Impl {
         const Nv12Dest dst{stagingNv12.data(), w, stagingNv12.data() + ySize, w, w, h};
         if (!convertToNv12Bt709(ps, dst)) return false;
 
+        // Fast path: vaDeriveImage when the driver allows direct linear mapping.
         VAImage img{};
-        if (api.deriveImage(dpy, inputSurface, &img) != VA_STATUS_SUCCESS) return false;
-        void* mapped = nullptr;
-        bool ok = false;
-        if (api.mapBuffer(dpy, img.buf, &mapped) == VA_STATUS_SUCCESS && mapped != nullptr) {
-            auto* const base = static_cast<uint8_t*>(mapped);
-            for (uint32_t row = 0; row < h; row++) {
-                std::memcpy(base + img.offsets[0] + size_t{row} * img.pitches[0],
-                            stagingNv12.data() + size_t{row} * w, w);
-            }
-            for (uint32_t row = 0; row < h / 2U; row++) {
-                std::memcpy(base + img.offsets[1] + size_t{row} * img.pitches[1],
-                            stagingNv12.data() + ySize + size_t{row} * w, w);
-            }
-            api.unmapBuffer(dpy, img.buf);
-            ok = true;
+        if (api.deriveImage(dpy, inputSurface, &img) == VA_STATUS_SUCCESS) {
+            const bool ok = copyStagingIntoImage(img, w, h, ySize);
+            api.destroyImage(dpy, img.imageId);
+            if (ok) return true;
         }
-        api.destroyImage(dpy, img.imageId);
-        return ok;
+
+        // Portable path for tiled Intel iHD (Gen12/Xe/Arc) and AMD radeonsi/VCN:
+        // upload via a reusable VAImage + vaPutImage.
+        if (api.createImage == nullptr || api.putImage == nullptr) return false;
+        if (!hasCpuUploadImage) {
+            VAImageFormat fmt{};
+            fmt.fourcc = FOURCC_NV12;
+            fmt.byteOrder = 1U; // VA_LSB_FIRST
+            fmt.bitsPerPixel = 12U;
+            if (api.createImage(dpy, &fmt, static_cast<int>(w), static_cast<int>(h),
+                                &cpuUploadImage) != VA_STATUS_SUCCESS) {
+                return false;
+            }
+            hasCpuUploadImage = true;
+        }
+        if (!copyStagingIntoImage(cpuUploadImage, w, h, ySize)) return false;
+        return api.putImage(dpy, inputSurface, cpuUploadImage.imageId, 0, 0, w, h, 0, 0, w, h) ==
+               VA_STATUS_SUCCESS;
     }
 
     VABufferID makeMiscRateControlBuf(uint32_t bps) {
-        struct {
-            VAEncMiscParameterBuffer hdr;
-            VAEncMiscParameterRateControl rc;
-        } param{};
-        param.hdr.type = VA_MISC_PARAM_TYPE_RATE_CONTROL;
-        param.rc.bitsPerSecond = bps;
-        param.rc.targetPercentage = 95;
-        param.rc.windowSize = 1000;
-        param.rc.initialQp = 26;
-        param.rc.minQp = 14;
-        param.rc.maxQp = 48;
+        VaMiscRateControlLayout param{};
+        param.type = VA_MISC_PARAM_TYPE_RATE_CONTROL;
+        param.bitsPerSecond = bps;
+        param.targetPercentage = 95;
+        param.windowSize = 1000;
+        param.initialQp = 26;
+        param.minQp = 14;
+        param.maxQp = 48;
         VABufferID id = VA_INVALID_ID;
         api.createBuffer(dpy, encCtx, VA_BUF_ENC_MISC_PARAM, sizeof(param), 1, &param, &id);
         return id;
     }
 
     VABufferID makeMiscHrdBuf(uint32_t bps) {
-        struct {
-            VAEncMiscParameterBuffer hdr;
-            VAEncMiscParameterHRD hrd;
-        } param{};
+        VaMiscHrdLayout param{};
         const uint32_t fps = std::max(params.video.fps, 1U);
         const uint32_t oneFrameBits = std::max<uint32_t>(bps / fps, 32768U);
-        param.hdr.type = VA_MISC_PARAM_TYPE_HRD;
-        param.hrd.initialBufferFullness = oneFrameBits;
-        param.hrd.bufferSize = oneFrameBits;
+        param.type = VA_MISC_PARAM_TYPE_HRD;
+        param.initialBufferFullness = oneFrameBits;
+        param.bufferSize = oneFrameBits;
         VABufferID id = VA_INVALID_ID;
         api.createBuffer(dpy, encCtx, VA_BUF_ENC_MISC_PARAM, sizeof(param), 1, &param, &id);
         return id;
     }
 
     VABufferID makeMiscFramerateBuf() {
-        struct {
-            VAEncMiscParameterBuffer hdr;
-            VAEncMiscParameterFrameRate fr;
-        } param{};
-        param.hdr.type = VA_MISC_PARAM_TYPE_FRAMERATE;
-        param.fr.framerate = std::max(params.video.fps, 1U);
+        VaMiscFrameRateLayout param{};
+        param.type = VA_MISC_PARAM_TYPE_FRAMERATE;
+        param.framerate = std::max(params.video.fps, 1U);
         VABufferID id = VA_INVALID_ID;
         api.createBuffer(dpy, encCtx, VA_BUF_ENC_MISC_PARAM, sizeof(param), 1, &param, &id);
         return id;
@@ -849,11 +900,22 @@ PictureStartResult VaapiEncoder::start(const PictureStart& what, uint32_t /*srcW
     VAConfigAttrib encAttribs[3]{};
     encAttribs[0] = {VA_ATTRIB_RT_FORMAT, VA_RT_FORMAT_YUV420};
     encAttribs[1] = {VA_ATTRIB_RATE_CONTROL, VA_RC_CBR};
-    encAttribs[2] = {VA_ATTRIB_ENC_PACKED_HEADERS, VA_ENC_PACKED_HEADER_SEQUENCE |
-                                                       VA_ENC_PACKED_HEADER_PICTURE |
-                                                       VA_ENC_PACKED_HEADER_RAW_DATA};
-    const VAStatus cfgSt =
-        st->api.createConfig(st->dpy, chosenProfile, chosenEp, encAttribs, 3, &st->encConfig);
+    int encAttribCount = 2;
+
+    VAConfigAttrib packedQuery = {VA_ATTRIB_ENC_PACKED_HEADERS, 0U};
+    if (st->api.getConfigAttributes(st->dpy, chosenProfile, chosenEp, &packedQuery, 1) ==
+            VA_STATUS_SUCCESS &&
+        packedQuery.value != VA_INVALID_ID) {
+        constexpr uint32_t DESIRED_PACKED = VA_ENC_PACKED_HEADER_SEQUENCE |
+                                            VA_ENC_PACKED_HEADER_PICTURE |
+                                            VA_ENC_PACKED_HEADER_RAW_DATA;
+        const uint32_t supportedPacked = packedQuery.value & DESIRED_PACKED;
+        if (supportedPacked != 0U) {
+            encAttribs[encAttribCount++] = {VA_ATTRIB_ENC_PACKED_HEADERS, supportedPacked};
+        }
+    }
+    const VAStatus cfgSt = st->api.createConfig(st->dpy, chosenProfile, chosenEp, encAttribs,
+                                                encAttribCount, &st->encConfig);
     if (cfgSt != VA_STATUS_SUCCESS) {
         st->destroyAll();
         res.detail = "vaCreateConfig for H.264 encode failed.";
@@ -917,7 +979,9 @@ PictureStartResult VaapiEncoder::start(const PictureStart& what, uint32_t /*srcW
     hp.cabac = chosenProfile != VA_PROFILE_H264_CONSTRAINED_BASELINE;
     st->packedSps = buildH264SpsNal(hp);
     st->packedPps = buildH264PpsNal(hp);
-    st->outputBuf.reserve(std::min<uint32_t>(codedSize, 2U * 1024U * 1024U));
+    const size_t initialReserve = std::min<uint32_t>(codedSize, 2U * 1024U * 1024U);
+    st->rawCodedBuf.reserve(initialReserve);
+    st->outputBuf.reserve(initialReserve);
 
     impl_ = std::move(st);
     res.started = true;
@@ -1015,21 +1079,25 @@ LinuxEncodeResult VaapiEncoder::encode(const LinuxEncodeRequest& req) {
     if (hrdBuf != VA_INVALID_ID) bufs.push_back(hrdBuf);
     if (frBuf != VA_INVALID_ID) bufs.push_back(frBuf);
 
+    const uint16_t curFrameNum = vaapiWrapH264FrameNum(impl_->frameNum);
+    const uint16_t prevFrameNum = vaapiWrapH264FrameNum(impl_->frameNum - 1U);
+
     VAEncPictureParameterBufferH264 pic{};
     pic.currPic.pictureId = curRecon;
-    pic.currPic.frameIdx = impl_->frameNum;
-    pic.currPic.topFieldOrderCnt = static_cast<int32_t>(impl_->frameNum * 2U);
+    pic.currPic.frameIdx = curFrameNum;
+    pic.currPic.topFieldOrderCnt = static_cast<int32_t>((impl_->frameNum * 2U) & 0x7FFFFFFFU);
     pic.currPic.bottomFieldOrderCnt = pic.currPic.topFieldOrderCnt;
     for (VAPictureH264& ref : pic.referenceFrames) ref = invalidH264Pic();
     if (!idr) {
         pic.referenceFrames[0].pictureId = refRecon;
-        pic.referenceFrames[0].frameIdx = (impl_->frameNum - 1U) & 0xFFFFU;
+        pic.referenceFrames[0].frameIdx = prevFrameNum;
         pic.referenceFrames[0].flags = 8U; // VA_PICTURE_H264_SHORT_TERM_REFERENCE
-        pic.referenceFrames[0].topFieldOrderCnt = static_cast<int32_t>((impl_->frameNum - 1U) * 2U);
+        pic.referenceFrames[0].topFieldOrderCnt =
+            static_cast<int32_t>(((impl_->frameNum - 1U) * 2U) & 0x7FFFFFFFU);
         pic.referenceFrames[0].bottomFieldOrderCnt = pic.referenceFrames[0].topFieldOrderCnt;
     }
     pic.codedBuf = impl_->codedBuf;
-    pic.frameNum = static_cast<uint16_t>(impl_->frameNum & 0xFFFFU);
+    pic.frameNum = curFrameNum;
     pic.picInitQp = req.stillAgain ? 34 : 26;
     // libva va_enc_h264.h pic_fields: idr_pic_flag (bit 0), reference_pic_flag (bits 1..2),
     // entropy_coding_mode_flag (bit 3), transform_8x8_mode_flag (bit 8),
@@ -1043,7 +1111,10 @@ LinuxEncodeResult VaapiEncoder::encode(const LinuxEncodeRequest& req) {
     VAEncSliceParameterBufferH264 slice{};
     slice.macroblockAddress = 0;
     slice.numMacroblocks = mbW * mbH;
+    slice.macroblockInfo = VA_INVALID_ID;
     slice.sliceType = idr ? 2 : 0; // I = 2, P = 0
+    slice.idrPicId = idr ? impl_->idrPicId : 0U;
+    if (idr) impl_->idrPicId = static_cast<uint16_t>((impl_->idrPicId + 1U) & 0xFFFFU);
     slice.numRefIdxActiveOverrideFlag = idr ? 0 : 1;
     slice.numRefIdxL0ActiveMinus1 = 0;
     for (VAPictureH264& ref : slice.refPicList0) ref = invalidH264Pic();
@@ -1076,12 +1147,12 @@ LinuxEncodeResult VaapiEncoder::encode(const LinuxEncodeRequest& req) {
         return out;
     }
 
-    std::vector<uint8_t> raw;
+    impl_->rawCodedBuf.clear();
     for (auto* seg = static_cast<VACodedBufferSegment*>(segPtr); seg != nullptr;
          seg = static_cast<VACodedBufferSegment*>(seg->next)) {
         if (seg->buf != nullptr && seg->size > 0) {
             const auto* const bytes = static_cast<const uint8_t*>(seg->buf);
-            raw.insert(raw.end(), bytes, bytes + seg->size);
+            impl_->rawCodedBuf.insert(impl_->rawCodedBuf.end(), bytes, bytes + seg->size);
         }
     }
     impl_->api.unmapBuffer(impl_->dpy, impl_->codedBuf);
@@ -1089,11 +1160,11 @@ LinuxEncodeResult VaapiEncoder::encode(const LinuxEncodeRequest& req) {
     impl_->frameNum++;
     impl_->reconIdx++;
 
-    if (raw.empty()) {
+    if (impl_->rawCodedBuf.empty()) {
         out.status = LinuxEncodeStatus::LeftOut;
         return out;
     }
-    sanitizeAnnexB(VideoCodec::H264, raw, impl_->outputBuf);
+    sanitizeAnnexB(VideoCodec::H264, impl_->rawCodedBuf, impl_->outputBuf);
     out.status = LinuxEncodeStatus::Ok;
     out.annexB = impl_->outputBuf;
     return out;

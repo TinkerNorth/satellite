@@ -27,7 +27,7 @@ class OpenH264LinuxEncoder final : public ILinuxVideoEncoder {
     bool reconfigureBitrate(uint64_t bitsPerSecond) override;
     void stop() override;
     bool supportsDmaBuf() const noexcept override { return false; }
-    uint32_t maxReferenceDistance() const noexcept override { return 2; }
+    uint32_t maxReferenceDistance() const noexcept override { return 1; }
 
   private:
     struct Impl;

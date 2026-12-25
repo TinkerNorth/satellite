@@ -61,6 +61,8 @@ class WgcCapture {
     ComPtr<IUnknown> session_;
     ComPtr<ID3D11Texture2D> gpuCopyTex_;
     D3D11_TEXTURE2D_DESC gpuCopyDesc_{};
+    uint32_t poolWidth_ = 0;
+    uint32_t poolHeight_ = 0;
     bool roInitialized_ = false;
 };
 

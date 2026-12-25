@@ -41,6 +41,8 @@ class AmfEncoder final : public IWinVideoEncoder {
     amf::AMFFactory* factory_ = nullptr;
     amf::AMFContextPtr context_;
     amf::AMFComponentPtr component_;
+    amf::AMFSurfacePtr lastSurface_;
+    ID3D11Texture2D* lastSurfaceTex_ = nullptr;
 
     ComPtr<ID3D11Device> device_;
     VideoCodec codec_ = VideoCodec::H264;

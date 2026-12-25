@@ -29,6 +29,7 @@
 #include "app/screen_host.h"
 #include "app/screen_settings.h"
 #include "platform/linux/screen/linux_screen_sign.h"
+#include "platform/linux/screen/x11_capture.h"
 
 #include "core/session_service.h"
 #include "core/update_service.h"
@@ -293,13 +294,9 @@ static void joinWorkers(Workers& w) {
 static bool runTrayLoop(UpdateService& updates, SessionService& sessions,
                         satellite::screen::ScreenService& screen,
                         satellite::screen::linuxos::LinuxScreenSign& screenSign) {
+    static_cast<void>(screenSign);
     if (!addTrayIcon(updates, sessions, screen)) return false;
 #ifdef SATELLITE_HAS_TRAY
-#ifdef SATELLITE_HAS_LIBNOTIFY
-    screenSign.setTrayNotifies(true);
-#else
-    static_cast<void>(screenSign);
-#endif
     // Ignore SIGPIPE (httplib disconnects); bridge SIGINT/SIGTERM to GTK.
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
         satellite::io::stderrWritten(std::fprintf(
@@ -337,6 +334,8 @@ static void runHeadlessLoop() {
 // that order; a helper per step would move the lifetimes out of sight.
 int main() {
     ScopedThreadRole role(ThreadRole::Gui);
+    // Initialize Xlib thread safety before GTK3 or X11 capture opens any display.
+    satellite::screen::linuxos::ensureX11ThreadsInitialized();
     if (!startNetwork() || !startCrypto()) return 1;
     LogAdapter logAdapter;
     // Before the config is read: a release before 2.4.0 left it readable by

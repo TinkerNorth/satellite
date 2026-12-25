@@ -8,10 +8,12 @@
 
 #ifdef _WIN32
 
+#include "core/screen/picture_link.h"
 #include "core/screen/stream_headers.h"
 #include "core/screen/win_color_math.h"
 #include "platform/windows/screen/d3d11_convert.h"
 #include "platform/windows/screen/mft_encoder.h"
+#include "platform/windows/screen/windows_picture_port.h"
 #include "platform/windows/screen/win_com.h"
 #include "platform/windows/screen/win_dll_loader.h"
 #include "test_util.h"
@@ -425,6 +427,25 @@ int main() {
                 blendCursorPixel({100U, 100U, 100U}, CursorShapeKind::Monochrome, {}, 1U, 1U);
             EXPECT(std::abs(static_cast<int>(gpuY[static_cast<size_t>(21U) * W + 21U]) -
                             static_cast<int>(rgb8ToY(expectedMono))) <= 1);
+
+            // Short pitch validation (M2): reject color pitch < width*4 and mono pitch < ceil(w/8).
+            std::vector<uint8_t> badPitchBuf(64U, 0U);
+            EXPECT(!conv.updateCursorShape(CursorShapeKind::Color, 4U, 4U, 8U, badPitchBuf));
+            EXPECT(!conv.updateCursorShape(CursorShapeKind::MaskedColor, 4U, 4U, 12U, badPitchBuf));
+            EXPECT(!conv.updateCursorShape(CursorShapeKind::Monochrome, 16U, 8U, 1U, badPitchBuf));
+
+            // Frame-0 order gate (C1): never poll sink before first converted frame exists.
+            EXPECT(!canPollWinPictureOrder(false));
+            EXPECT(canPollWinPictureOrder(true));
+            PictureOrders orders;
+            PictureOrder kfOrder;
+            kfOrder.kind = PictureOrderKind::Keyframe;
+            kfOrder.frame = 1U;
+            EXPECT(orders.offer(kfOrder));
+            EXPECT(!canPollWinPictureOrder(false));
+            EXPECT(!orders.out());
+            const auto gotKf = canPollWinPictureOrder(true) ? orders.take(true) : std::nullopt;
+            EXPECT(gotKf.has_value() && gotKf->kind == PictureOrderKind::Keyframe);
         }
 
         // 5. HDR10 (R10G10B10A2_UNORM) & scRGB (R16G16B16A16_FLOAT) tonemap accuracy.

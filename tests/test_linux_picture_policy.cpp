@@ -147,6 +147,7 @@ void testEncoderCascade() {
     EXPECT(!nv.isSoftware);
     EXPECT_EQ(nv.encoderName, std::string("NVIDIA GeForce RTX 4080 (NVENC)"));
     EXPECT_EQ(nv.encoderCount, uint8_t{2});
+    EXPECT_EQ(nv.maxReferenceDistance, 1U);
     EXPECT(nv.encoders[0].codec == VideoCodec::Hevc);
     EXPECT(nv.encoders[1].codec == VideoCodec::H264);
 
@@ -189,6 +190,7 @@ void testEncoderCascade() {
     EXPECT(swFedora.detail.find("hardware encoding codecs") != std::string::npos);
     EXPECT(swFedora.detail.find("Vulkan Video") != std::string::npos);
     EXPECT_EQ(swFedora.encoderCount, uint8_t{1});
+    EXPECT_EQ(swFedora.maxReferenceDistance, 1U);
     EXPECT(swFedora.encoders[0].codec == VideoCodec::H264);
 
     TEST("Software OpenH264 on VM / llvmpipe (no VA-API driver) gives calm general notice");

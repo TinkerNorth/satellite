@@ -124,10 +124,7 @@ void LinuxKeepAwakePort::releaseLocked() noexcept {
                                                                    portalRequestPath_.c_str(),
                                                                    "org.freedesktop.portal.Request",
                                                                    "Close"));
-            if (req) {
-                const DbusMessageHandle ignored = bus_.call(req.get(), 1000);
-                if (!ignored) break;
-            }
+            if (req) { static_cast<void>(bus_.call(req.get(), 1000)); }
         }
         portalRequestPath_.clear();
         bus_.close();
@@ -143,8 +140,7 @@ void LinuxKeepAwakePort::releaseLocked() noexcept {
                 DBusIterBuf iter{};
                 api.msgIterInitAppend(req.get(), &iter);
                 api.msgIterAppendBasic(&iter, DBUS_TYPE_UINT32_CODE, &screenSaverCookie_);
-                const DbusMessageHandle ignored = bus_.call(req.get(), 1000);
-                if (!ignored) break;
+                static_cast<void>(bus_.call(req.get(), 1000));
             }
         }
         screenSaverCookie_ = 0U;

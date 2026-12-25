@@ -15,6 +15,10 @@
 
 namespace satellite::screen::linuxos {
 
+// Initializes Xlib thread safety once via runtime-loaded libX11.so.6 (zero
+// link-time libX11 dependency). Call before opening any X11 / GTK3 display.
+void ensureX11ThreadsInitialized() noexcept;
+
 class X11Capture final : public ILinuxCapture {
   public:
     X11Capture();

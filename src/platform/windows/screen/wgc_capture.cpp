@@ -33,10 +33,6 @@ constexpr IID IID_IDirect3D11CaptureFramePoolStatics2Abi = {
     0x589B103F, 0x6BBC, 0x5DF5, {0xA9, 0x91, 0x02, 0xE2, 0x8B, 0x3B, 0x66, 0xD5}};
 constexpr IID IID_IDirect3D11CaptureFramePoolAbi = {
     0x24EB6D22, 0x1975, 0x422E, {0x82, 0xE7, 0x78, 0x0D, 0xBD, 0x8D, 0xDF, 0x24}};
-constexpr IID IID_IDirect3D11CaptureFrameAbi = {
-    0xFA50C623, 0x38DA, 0x4B32, {0xAC, 0xF3, 0xFA, 0x97, 0x34, 0xAD, 0x80, 0x0E}};
-constexpr IID IID_IGraphicsCaptureSessionAbi = {
-    0x814E42A9, 0xF70F, 0x4AD7, {0x93, 0x9B, 0xFD, 0xDC, 0xC6, 0xEB, 0x88, 0x0D}};
 constexpr IID IID_IGraphicsCaptureSession2Abi = {
     0x2C39AE40, 0x7D2E, 0x5044, {0x80, 0x4E, 0x8B, 0x67, 0x99, 0xD4, 0xCF, 0x9E}};
 constexpr IID IID_IGraphicsCaptureSession3Abi = {
@@ -239,6 +235,8 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
     }
     framePool_.reset(pool.get());
     framePool_->AddRef();
+    poolWidth_ = width;
+    poolHeight_ = height;
 
     ComPtr<IGraphicsCaptureSessionAbi> sess;
     hr = pool->CreateCaptureSession(item.get(), sess.put());
@@ -325,6 +323,32 @@ WgcAcquiredFrame WgcCapture::acquire() {
     }
     if (!newest) return out;
 
+    // Recreate the 2-buffer pool when monitor resolution or rotation changes so
+    // captured frames are never clipped or black-padded.
+    SizeInt32Abi contentSize{};
+    if (SUCCEEDED(newest->get_ContentSize(&contentSize)) && contentSize.Width > 0 &&
+        contentSize.Height > 0 &&
+        (static_cast<uint32_t>(contentSize.Width) != poolWidth_ ||
+         static_cast<uint32_t>(contentSize.Height) != poolHeight_)) {
+        closeIfClosable(newest.get());
+        newest.reset();
+        ComPtr<IInspectable> d3dDevice;
+        if (winrtDevice_ &&
+            SUCCEEDED(winrtDevice_->QueryInterface(IID_IDirect3DDeviceAbi, d3dDevice.vput())) &&
+            d3dDevice) {
+            const HRESULT rhr = pool->Recreate(d3dDevice.get(), DIRECTX_PIXEL_FORMAT_B8G8R8A8_UNORM,
+                                               2, contentSize);
+            if (SUCCEEDED(rhr)) {
+                poolWidth_ = static_cast<uint32_t>(contentSize.Width);
+                poolHeight_ = static_cast<uint32_t>(contentSize.Height);
+            } else {
+                out.fatal = true;
+                out.errorCode = static_cast<int64_t>(rhr);
+            }
+        }
+        return out;
+    }
+
     const auto now = std::chrono::steady_clock::now();
     ComPtr<IInspectable> surface;
     if (SUCCEEDED(newest->get_Surface(surface.put())) && surface) {
@@ -361,6 +385,8 @@ void WgcCapture::shutdown() noexcept {
     winrtDevice_.reset();
     gpuCopyTex_.reset();
     gpuCopyDesc_ = {};
+    poolWidth_ = 0;
+    poolHeight_ = 0;
     context_.reset();
     device_.reset();
     d3d11Mod_.reset();

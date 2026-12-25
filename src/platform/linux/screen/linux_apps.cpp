@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -79,6 +80,16 @@ std::vector<std::pair<std::string, std::string>> readCurrentEnv() {
     return out;
 }
 
+bool isZombieOrDeadProcStat(const std::filesystem::path& procDir) {
+    std::ifstream statFile(procDir / "stat");
+    std::string line;
+    if (!std::getline(statFile, line)) return false;
+    const size_t closeParen = line.rfind(')');
+    if (closeParen == std::string::npos || closeParen + 2U >= line.size()) return false;
+    const char state = line[closeParen + 2U];
+    return state == 'Z' || state == 'X' || state == 'x';
+}
+
 } // namespace
 
 LinuxAppsPort::LinuxAppsPort() {
@@ -89,6 +100,7 @@ LinuxAppsPort::~LinuxAppsPort() {
     stopping_.store(true, std::memory_order_release);
     wake_.notify();
     if (watcher_.joinable()) watcher_.join();
+    reapSpawned();
 }
 
 void LinuxAppsPort::setChangeCallback(std::function<void()> changed) {
@@ -137,6 +149,7 @@ std::vector<LinuxProcEntry> LinuxAppsPort::scanProc() const {
         int pid = 0;
         const auto [ptr, numEc] = std::from_chars(name.data(), name.data() + name.size(), pid);
         if (numEc != std::errc{} || ptr != name.data() + name.size() || pid <= 0) continue;
+        if (isZombieOrDeadProcStat(entry.path())) continue;
 
         std::ifstream commFile(entry.path() / "comm");
         std::string comm;
@@ -195,10 +208,31 @@ std::optional<int64_t> LinuxAppsPort::spawnCommand(const LinuxCommand& cmd) cons
         ::posix_spawn(&pid, execPath.c_str(), &actions, nullptr, argv.data(), envp.data());
     posix_spawn_file_actions_destroy(&actions);
     if (rc != 0) return static_cast<int64_t>(rc);
+    if (pid > 0) {
+        const std::lock_guard<std::mutex> lock(spawnedMtx_);
+        spawnedPids_.push_back(pid);
+    }
+    reapSpawned();
     return std::nullopt;
 }
 
+bool LinuxAppsPort::reapSpawned() const {
+    const std::lock_guard<std::mutex> lock(spawnedMtx_);
+    auto it = spawnedPids_.begin();
+    while (it != spawnedPids_.end()) {
+        int status = 0;
+        const pid_t r = ::waitpid(*it, &status, WNOHANG);
+        if (r > 0 || (r < 0 && errno == ECHILD)) {
+            it = spawnedPids_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return !spawnedPids_.empty();
+}
+
 std::vector<FoundApp> LinuxAppsPort::list() {
+    reapSpawned();
     std::vector<FoundApp> apps;
     const LinuxSteamPlan plan = discoverSteam();
     if (plan.kind == LinuxSteamInstallKind::None) return apps;
@@ -230,7 +264,7 @@ void LinuxAppsPort::bringForward(const std::string& id) {
     const LinuxSteamPlan plan = discoverSteam();
     if (plan.kind == LinuxSteamInstallKind::None) return;
     const std::optional<int64_t> err = spawnCommand(plan.bringForwardBigPicture);
-    if (err) return;
+    if (!err) wake_.notify();
 }
 
 void LinuxAppsPort::askToClose(const std::string& id) {
@@ -261,7 +295,12 @@ void LinuxAppsPort::watchLoop() {
     int quietPolls = 0;
 
     while (!stopping_.load(std::memory_order_acquire)) {
+        const bool hasPendingChildren = reapSpawned();
         if (!watchActive_.load(std::memory_order_acquire)) {
+            if (hasPendingChildren) {
+                wake_.wait(Clock::now() + POLL_INTERVAL);
+                continue;
+            }
             wake_.wait(std::nullopt);
             quietPolls = 0;
             continue;

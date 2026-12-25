@@ -25,6 +25,11 @@
 
 namespace satellite::screen::win {
 
+// Returns true only when a converted desktop frame is ready to answer an order.
+// Never poll sink_->takeOrder() before Frame 0 is held, or the initial Keyframe
+// order would be consumed and discarded with no answer (Frame-0 deadlock).
+constexpr bool canPollWinPictureOrder(bool hasConvertedFrame) noexcept { return hasConvertedFrame; }
+
 class WindowsPicturePort final : public IPicturePort {
   public:
     WindowsPicturePort();
@@ -50,17 +55,22 @@ class WindowsPicturePort final : public IPicturePort {
     void stopDisplayWatcher() noexcept;
     void watcherLoop();
     void pipelineLoop();
-    bool setupEncoderForChoice(const WinEncoderChoice& choice,
+    bool initializePipelineOnThread(PictureStartResult& outRes);
+    bool setupEncoderForChoice(const WinDisplaySnapshot& display, const WinEncoderChoice& choice,
                                const std::vector<WinEncoderProbeResult>& probes,
                                const PictureStart& what, std::string& errorDetail,
                                int64_t& errorCode);
     bool initCrossAdapterTransfer(uint32_t targetLuidLow, int32_t targetLuidHigh, uint32_t width,
                                   uint32_t height, std::string& errorDetail, int64_t& errorCode);
     bool copyNv12AcrossAdapters();
+    ID3D11Device* activeCaptureDevice() const noexcept;
+    ID3D11DeviceContext* activeCaptureContext() const noexcept;
     void cleanupPipeline() noexcept;
     bool sleepInterruptible(uint32_t ms) noexcept;
 
     UniqueHandle orderEvent_;
+    UniqueHandle startDoneEvent_;
+    PictureStartResult startResult_{};
     std::atomic<bool> stopRequested_{false};
     std::atomic<bool> running_{false};
     std::thread pipelineThread_;
@@ -70,8 +80,8 @@ class WindowsPicturePort final : public IPicturePort {
     std::atomic<DWORD> watcherThreadId_{0};
     UniqueHandle watcherReadyEvent_;
 
-    // Pipeline state owned exclusively by start/stop before/after thread lifetime and by
-    // pipelineThread_ while running (zero locks on the hot path).
+    // Pipeline state initialized, used, and torn down exclusively on pipelineThread_
+    // so COM/WinRT apartments (CoInitializeEx / RoInitialize) remain symmetric.
     IPictureSink* sink_ = nullptr;
     PictureStart activeStart_{};
     WinEncoderChoice activeChoice_{};
@@ -89,7 +99,7 @@ class WindowsPicturePort final : public IPicturePort {
     ComPtr<ID3D11Texture2D> crossEncodeNv12_;
 
     std::unique_ptr<IWinVideoEncoder> encoder_;
-    bool shadersVerified_ = false;
+    std::atomic<bool> shadersVerified_{false};
 };
 
 } // namespace satellite::screen::win

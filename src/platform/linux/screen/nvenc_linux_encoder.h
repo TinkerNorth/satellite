@@ -43,7 +43,7 @@ class NvencLinuxEncoder final : public ILinuxVideoEncoder {
     // PipeWire delivers tiled BGRx DMA-BUFs on Wayland; request mappable
     // MemFd/MemPtr buffers so NVENC never receives an unmappable tiled surface.
     bool supportsDmaBuf() const noexcept override { return false; }
-    uint32_t maxReferenceDistance() const noexcept override { return 4; }
+    uint32_t maxReferenceDistance() const noexcept override { return 1; }
 
   private:
     struct Impl;

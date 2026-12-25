@@ -86,8 +86,6 @@ struct ActivePairNotif {
 };
 
 static std::unordered_map<std::string, ActivePairNotif> g_activePairNotifs;
-// The last one of each kind, by SignOf; whoever takes the screen over replaces the one before.
-static std::array<NotifyNotification*, 2> g_screenNotifs{};
 
 static void closePairNotificationById(const std::string& deviceId) {
     const auto it = g_activePairNotifs.find(deviceId);
@@ -322,7 +320,6 @@ buildTrayStatus(const TrayContext& ctx, const std::vector<PairRequestView>& pair
 }
 
 static gboolean syncMenuState(gpointer data);
-static void postScreenNotice(const satellite::tray::ScreenNotice& notice);
 
 static void showLabelled(GtkWidget* item, const std::string& text) {
     if (!text.empty()) {
@@ -349,9 +346,9 @@ static gboolean pollPairExpiry(gpointer data) {
 static gboolean syncMenuState(gpointer data) {
     const auto* const ctx = static_cast<const TrayContext*>(data);
     if (!g_trayActive.load(std::memory_order_acquire) || ctx == nullptr) return G_SOURCE_REMOVE;
-    for (const satellite::tray::ScreenNotice& notice : ctx->screen->refresh()) {
-        postScreenNotice(notice);
-    }
+    // LinuxScreenSign owns desktop screen/sound notifications on Linux so stock
+    // GNOME (tray built with no active SNI host) never shows duplicate notices.
+    static_cast<void>(ctx->screen->refresh());
     syncScreenItems(*ctx->screen);
     const std::vector<PairRequestView> pairReqs = pendingPairRequests();
     const UpdateStatusSnapshot upd =
@@ -532,32 +529,6 @@ static void onPairDefaultAction(NotifyNotification*, char* /*action*/, gpointer)
     openLocalUrl("/dashboard");
 }
 
-static void postScreenNotice(const satellite::tray::ScreenNotice& notice) {
-    NotifyNotification*& last = g_screenNotifs[static_cast<size_t>(notice.of)];
-    const std::string icon = pairingNotificationIcon();
-    if (last != nullptr) {
-        notify_notification_update(last, notice.text.c_str(), nullptr, icon.c_str());
-    } else {
-        last = notify_notification_new(notice.text.c_str(), nullptr, icon.c_str());
-        if (notifyServerSupportsActions()) {
-            notify_notification_add_action(last, "default", "Open Dashboard", onPairDefaultAction,
-                                           nullptr, nullptr);
-        }
-    }
-    GError* err = nullptr;
-    if (notify_notification_show(last, &err) == FALSE) { g_clear_error(&err); }
-}
-
-static void closeScreenNotices() {
-    for (NotifyNotification*& notif : g_screenNotifs) {
-        if (notif == nullptr) continue;
-        GError* err = nullptr;
-        if (notify_notification_close(notif, &err) == FALSE) { g_clear_error(&err); }
-        g_object_unref(notif);
-        notif = nullptr;
-    }
-}
-
 static void onPairAccept(NotifyNotification*, char* /*action*/, gpointer user_data) {
     const auto* id = static_cast<const char*>(user_data);
     if (id != nullptr) confirmPairing(id);
@@ -627,7 +598,6 @@ void notifyPairRequestLinux(const std::string& deviceId) {
     g_idle_add(showPairPromptIdle, new std::string(deviceId));
 }
 #else
-static void postScreenNotice(const satellite::tray::ScreenNotice&) {}
 void notifyPairRequestLinux(const std::string&) {}
 #endif
 
@@ -761,7 +731,6 @@ void removeTrayIcon() {
     }
 #ifdef SATELLITE_HAS_LIBNOTIFY
     closeAllPairNotifications();
-    closeScreenNotices();
 #endif
     if (g_indicator != nullptr) {
         app_indicator_set_status(g_indicator, APP_INDICATOR_STATUS_PASSIVE);

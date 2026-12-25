@@ -445,6 +445,8 @@ bool D3D11Converter::updateCursorShape(CursorShapeKind kind, uint32_t width, uin
     cursorScratch_.assign(bgraBytes, 0U);
 
     if (kind == CursorShapeKind::Monochrome) {
+        const uint32_t minPitch = (width + 7U) / 8U;
+        if (pitch < minPitch) return false;
         const size_t halfBytes = static_cast<size_t>(pitch) * logicalH;
         if (shapeBytes.size() < halfBytes * 2U) return false;
         for (uint32_t y = 0; y < logicalH; y++) {
@@ -464,6 +466,7 @@ bool D3D11Converter::updateCursorShape(CursorShapeKind kind, uint32_t width, uin
             }
         }
     } else {
+        if (width > UINT32_MAX / 4U || pitch < width * 4U) return false;
         if (shapeBytes.size() < static_cast<size_t>(pitch) * logicalH) return false;
         const size_t rowBytes = static_cast<size_t>(width) * 4U;
         for (uint32_t y = 0; y < logicalH; y++) {

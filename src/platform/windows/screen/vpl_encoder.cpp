@@ -299,21 +299,24 @@ bool luidMatches(const mfxExtendedDeviceId& ext, uint32_t luidLow, int32_t luidH
     return actual.LowPart == expected.LowPart && actual.HighPart == expected.HighPart;
 }
 
+// Fixed BRCParamMultiplier covering up to 262 Mbps so soft MFXVideoENCODE_Reset()
+// never changes BRCParamMultiplier / BufferSizeInKB / InitialDelayInKB (Intel QSV
+// rejects soft bitrate resets with MFX_ERR_INCOMPATIBLE_VIDEO_PARAM if those move).
+constexpr mfxU16 K_FIXED_VPL_BRC_MULTIPLIER = 4U;
+
 void computeBrcParams(uint64_t bps, uint32_t fps, mfxU16& targetKbps, mfxU16& maxKbps,
                       mfxU16& bufferKb, mfxU16& initialDelayKb, mfxU16& multiplier) noexcept {
     const uint64_t clampedBps = std::clamp<uint64_t>(bps, 100'000ULL, 250'000'000ULL);
     const uint64_t kbps = std::max<uint64_t>(clampedBps / 1000ULL, 100ULL);
     const uint64_t clampedFps = std::max<uint64_t>(fps, 1ULL);
-    const uint64_t oneFrameKb = std::max<uint64_t>(clampedBps / (clampedFps * 8000ULL), 4ULL);
-    const uint64_t peakField = std::max(kbps, oneFrameKb);
+    const uint64_t oneFrameKb = std::max<uint64_t>(clampedBps / (clampedFps * 8000ULL), 16ULL);
 
-    uint64_t mult = 1ULL;
-    if (peakField > 65535ULL) { mult = (peakField + 65534ULL) / 65535ULL; }
-
-    multiplier = static_cast<mfxU16>(mult);
-    targetKbps = static_cast<mfxU16>(std::max<uint64_t>(kbps / mult, 1ULL));
+    multiplier = K_FIXED_VPL_BRC_MULTIPLIER;
+    targetKbps = static_cast<mfxU16>(
+        std::clamp<uint64_t>(kbps / K_FIXED_VPL_BRC_MULTIPLIER, 1ULL, 65535ULL));
     maxKbps = targetKbps;
-    bufferKb = static_cast<mfxU16>(std::max<uint64_t>(oneFrameKb / mult, 1ULL));
+    bufferKb = static_cast<mfxU16>(
+        std::clamp<uint64_t>(oneFrameKb / K_FIXED_VPL_BRC_MULTIPLIER, 1ULL, 65535ULL));
     initialDelayKb = bufferKb;
 }
 
@@ -594,7 +597,7 @@ bool VplEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
         return false;
     }
 
-    runtimeMod_ = loadHardenedIntelRuntime(0U, errorDetail, errorCode);
+    runtimeMod_ = loadHardenedIntelRuntime(cfg.adapterDeviceId, errorDetail, errorCode);
     if (!runtimeMod_) return false;
 
     api_ = new RuntimeApi();
@@ -607,6 +610,12 @@ bool VplEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
 
     device_.reset(cfg.device);
     device_->AddRef();
+    if (cfg.context != nullptr) {
+        context_.reset(cfg.context);
+        context_->AddRef();
+    } else {
+        device_->GetImmediateContext(context_.put());
+    }
     api_->allocCtx.device = device_;
 
     ComPtr<ID3D10Multithread> mt;
@@ -615,8 +624,9 @@ bool VplEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
     }
 
     std::string runtimeVer;
-    if (!openVplSessionForAdapter(*api_, cfg.adapterLuidLow, cfg.adapterLuidHigh, 0U, session_,
-                                  runtimeVer, nullptr, nullptr, errorDetail, errorCode)) {
+    if (!openVplSessionForAdapter(*api_, cfg.adapterLuidLow, cfg.adapterLuidHigh,
+                                  cfg.adapterDeviceId, session_, runtimeVer, nullptr, nullptr,
+                                  errorDetail, errorCode)) {
         shutdown();
         return false;
     }
@@ -655,6 +665,30 @@ bool VplEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
 
     const auto alignedW = static_cast<mfxU16>((width_ + 15U) & ~15U);
     const auto alignedH = static_cast<mfxU16>((height_ + 15U) & ~15U);
+
+    // Intel oneVPL D3D11 surfaces must match the 16-aligned FrameInfo dimensions
+    // (e.g. 1920x1088 for 1080p); allocate an aligned GPU staging texture when
+    // the converter output isn't already a multiple of 16.
+    if (alignedW != width_ || alignedH != height_) {
+        D3D11_TEXTURE2D_DESC alignedDesc{};
+        alignedDesc.Width = alignedW;
+        alignedDesc.Height = alignedH;
+        alignedDesc.MipLevels = 1U;
+        alignedDesc.ArraySize = 1U;
+        alignedDesc.Format = DXGI_FORMAT_NV12;
+        alignedDesc.SampleDesc.Count = 1U;
+        alignedDesc.Usage = D3D11_USAGE_DEFAULT;
+        alignedDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const HRESULT texHr =
+            device_->CreateTexture2D(&alignedDesc, nullptr, alignedNv12Tex_.put());
+        if (FAILED(texHr) || !alignedNv12Tex_) {
+            errorCode = static_cast<int64_t>(texHr);
+            errorDetail = "CreateTexture2D(oneVPL aligned NV12) failed (" + hrHex(texHr) + ")";
+            shutdown();
+            return false;
+        }
+    }
+    hasAlignedFrame_ = false;
 
     std::memset(&params_, 0, sizeof(params_));
     params_.AsyncDepth = 1;
@@ -771,8 +805,12 @@ bool VplEncoder::applyDynamicBitrate(uint64_t bitsPerSecond) {
     if (clamped == currentBitrate_) return true;
 
     mfxVideoParam next = params_;
-    computeBrcParams(clamped, fps_, next.mfx.TargetKbps, next.mfx.MaxKbps, next.mfx.BufferSizeInKB,
-                     next.mfx.InitialDelayInKB, next.mfx.BRCParamMultiplier);
+    const mfxU16 mult = std::max<mfxU16>(next.mfx.BRCParamMultiplier, 1U);
+    const uint64_t kbps = std::max<uint64_t>(clamped / 1000ULL, 100ULL);
+    // Keep BufferSizeInKB, InitialDelayInKB, and BRCParamMultiplier constant
+    // so Intel QSV accepts soft dynamic bitrate reset without IDR re-init.
+    next.mfx.TargetKbps = static_cast<mfxU16>(std::clamp<uint64_t>(kbps / mult, 1ULL, 65535ULL));
+    next.mfx.MaxKbps = next.mfx.TargetKbps;
     const mfxStatus st = api_->encodeReset(session_, &next);
     if (st >= MFX_ERR_NONE) {
         params_ = next;
@@ -792,11 +830,27 @@ WinEncodeOutput VplEncoder::encode(const WinEncodeInput& in) {
         return out;
     }
 
-    if (in.bitsPerSecond > 0ULL && in.bitsPerSecond != currentBitrate_) {
+    if (!in.isAgain && in.bitsPerSecond > 0ULL && in.bitsPerSecond != currentBitrate_) {
         if (!applyDynamicBitrate(in.bitsPerSecond)) { currentBitrate_ = in.bitsPerSecond; }
     }
 
-    api_->allocCtx.externalSlot.externalTex = in.nv12Texture;
+    ID3D11Texture2D* submitTex = in.nv12Texture;
+    if (alignedNv12Tex_) {
+        if (!context_) {
+            out.status = WinEncodeStatus::Failed;
+            out.errorDetail = "Intel oneVPL missing D3D11 context for aligned NV12 copy";
+            out.errorCode = E_UNEXPECTED;
+            return out;
+        }
+        if (!in.isAgain || !hasAlignedFrame_) {
+            context_->CopySubresourceRegion(alignedNv12Tex_.get(), 0U, 0U, 0U, 0U, in.nv12Texture,
+                                            0U, nullptr);
+            hasAlignedFrame_ = true;
+        }
+        submitTex = alignedNv12Tex_.get();
+    }
+
+    api_->allocCtx.externalSlot.externalTex = submitTex;
     api_->allocCtx.externalSlot.subresource = 0U;
 
     mfxFrameSurface1 surface{};
@@ -887,6 +941,9 @@ void VplEncoder::shutdown() noexcept {
     session_ = nullptr;
     delete api_;
     api_ = nullptr;
+    alignedNv12Tex_.reset();
+    hasAlignedFrame_ = false;
+    context_.reset();
     device_.reset();
     runtimeMod_.reset();
 }

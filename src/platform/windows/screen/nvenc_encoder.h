@@ -13,6 +13,7 @@
 #include <nvenc/nvEncodeAPI.h>
 
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace satellite::screen::win {
@@ -21,7 +22,7 @@ WinEncoderProbeResult probeNvencEncoder(const WinAdapterInfo& adapter, ID3D11Dev
 
 class NvencEncoder final : public IWinVideoEncoder {
   public:
-    NvencEncoder() = default;
+    NvencEncoder() noexcept { std::memset(&encodeConfig_, 0, sizeof(encodeConfig_)); }
     ~NvencEncoder() override { shutdown(); }
     NvencEncoder(const NvencEncoder&) = delete;
     NvencEncoder& operator=(const NvencEncoder&) = delete;
@@ -49,7 +50,7 @@ class NvencEncoder final : public IWinVideoEncoder {
     VideoCodec codec_ = VideoCodec::H264;
     GUID encodeGuid_{};
     NV_ENC_INITIALIZE_PARAMS initParams_{};
-    NV_ENC_CONFIG encodeConfig_{};
+    NV_ENC_CONFIG encodeConfig_;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     uint32_t fps_ = 60;

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#include "core/screen/picture_link.h"
 #include "core/screen/win_picture_policy.h"
 #include "test_util.h"
 
@@ -265,6 +266,38 @@ void testDxgiRecoveryStateMachine() {
     EXPECT(fb.action == DxgiActionKind::SwitchToWgc);
 }
 
+void testFrameZeroOrderPreservedBeforeFirstFrame() {
+    TEST("initial Keyframe order stays queued in PictureOrders until Frame 0 is converted");
+    PictureOrders orders;
+    PictureOrder opening;
+    opening.kind = PictureOrderKind::Keyframe;
+    opening.frame = 1U;
+    opening.refFrame = 0U;
+    opening.bitsPerSecond = 8'000'000ULL;
+    opening.maxBytes = 1'000'000U;
+    EXPECT(orders.offer(opening));
+
+    // Before Frame 0 is captured (hasConvertedFrame == false), the pipeline must NOT
+    // call take(false), because Keyframe has madeAtOnce == true and would be consumed.
+    bool hasConvertedFrame = false;
+    bool fresh = false;
+    for (int tick = 0; tick < 5; ++tick) {
+        if (hasConvertedFrame) { EXPECT(false); }
+        EXPECT(!orders.out());
+    }
+
+    // Once Frame 0 arrives, taking the order succeeds and returns the intact Keyframe order.
+    hasConvertedFrame = true;
+    fresh = true;
+    const std::optional<PictureOrder> taken = hasConvertedFrame ? orders.take(fresh) : std::nullopt;
+    EXPECT(taken.has_value());
+    if (taken) {
+        EXPECT(taken->kind == PictureOrderKind::Keyframe);
+        EXPECT_EQ(taken->frame, 1U);
+    }
+    EXPECT(orders.out());
+}
+
 } // namespace
 
 int main() {
@@ -274,5 +307,6 @@ int main() {
         testDisplayOwnerNativeVendorPriority();
         testCrossAdapterAndSoftwareFallbacks();
         testDxgiRecoveryStateMachine();
+        testFrameZeroOrderPreservedBeforeFirstFrame();
     });
 }

@@ -10,6 +10,8 @@
 #include "core/screen/linux_apps_policy.h"
 #include "net/timed_wake.h"
 
+#include <sys/types.h>
+
 #include <atomic>
 #include <functional>
 #include <mutex>
@@ -37,10 +39,14 @@ class LinuxAppsPort final : public IAppsPort {
     LinuxSteamPlan discoverSteam() const;
     std::vector<LinuxProcEntry> scanProc() const;
     std::optional<int64_t> spawnCommand(const LinuxCommand& cmd) const;
+    bool reapSpawned() const;
     void watchLoop();
 
     std::mutex cbMtx_;
     std::function<void()> changed_;
+
+    mutable std::mutex spawnedMtx_;
+    mutable std::vector<pid_t> spawnedPids_;
 
     satellite::TimedWake wake_;
     std::atomic<bool> stopping_{false};

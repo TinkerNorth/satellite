@@ -34,11 +34,9 @@ LinuxEncoderInventory probeEncoders(std::string_view captureRenderNode) {
     inv.nvencMaxHeight = nv.maxHeight;
 
     inv.vaapiNodes = probeVaapiNodes(captureRenderNode);
-    // VaapiEncoder currently packs and submits H.264 slices; avoid advertising
-    // HEVC on VA-API nodes until VA-API HEVC slice packing is hardware-verified.
-    for (LinuxRenderNodeProbe& node : inv.vaapiNodes) {
-        if (node.vaapiHasH264Encode) node.vaapiHasHevcEncode = false;
-    }
+    // VaapiEncoder currently packs and submits H.264 slices only; never
+    // advertise HEVC on VA-API nodes until VA-API HEVC slice packing is live.
+    for (LinuxRenderNodeProbe& node : inv.vaapiNodes) { node.vaapiHasHevcEncode = false; }
 
     const VulkanVideoProbeInfo vk = probeVulkanVideoLinux();
     // Probe Vulkan Video capabilities cleanly, but keep runtime encoder selection
@@ -180,6 +178,8 @@ PictureStartResult LinuxPicturePort::start(const PictureStart& what, IPictureSin
 
     stopping_.store(false, std::memory_order_release);
     blocked_.store(false, std::memory_order_release);
+    captureFailed_.store(false, std::memory_order_release);
+    captureErrorCode_.store(0, std::memory_order_relaxed);
     {
         const std::lock_guard<std::mutex> lock(frameMtx_);
         hasFrame_ = false;
@@ -189,8 +189,10 @@ PictureStartResult LinuxPicturePort::start(const PictureStart& what, IPictureSin
 
     CaptureCallbacks cbs;
     cbs.onFrame = [this](const CapturedFrame& frame) {
+        std::shared_ptr<void> replacedHold;
         {
             const std::lock_guard<std::mutex> lock(frameMtx_);
+            replacedHold = std::move(latestFrame_.bufferHold);
             releaseLatestDmaBufLocked();
             latestFrame_ = frame;
             if (frame.isDmaBuf) {
@@ -207,14 +209,18 @@ PictureStartResult LinuxPicturePort::start(const PictureStart& what, IPictureSin
             hasFrame_ = true;
             freshFrame_ = true;
         }
+        replacedHold.reset();
         wake_.notify();
     };
-    cbs.onBlocked = [this, &sink](bool blocked) {
+    cbs.onBlocked = [this](bool blocked) {
         blocked_.store(blocked, std::memory_order_release);
-        sink.onBlocked(blocked);
         wake_.notify();
     };
-    cbs.onFailed = [&sink](int64_t code) { sink.onFailed(PictureStage::Capture, code); };
+    cbs.onFailed = [this](int64_t code) {
+        captureErrorCode_.store(code, std::memory_order_relaxed);
+        captureFailed_.store(true, std::memory_order_release);
+        wake_.notify();
+    };
     cbs.onModeChanged = [this] {
         std::function<void()> cb;
         {
@@ -258,8 +264,10 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
     using Clock = std::chrono::steady_clock;
     std::vector<uint8_t> localCpuCopy;
     CapturedFrame localFrame{};
+    bool lastBlocked = false;
 
     const auto closeLocalDmaBuf = [&localFrame] {
+        localFrame.bufferHold.reset();
         if (!localFrame.isDmaBuf) return;
         for (int& fd : localFrame.dmaBufFd) {
             if (fd >= 0) {
@@ -270,6 +278,18 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
     };
 
     while (!stopping_.load(std::memory_order_acquire)) {
+        if (captureFailed_.load(std::memory_order_acquire)) {
+            closeLocalDmaBuf();
+            sink.onFailed(PictureStage::Capture, captureErrorCode_.load(std::memory_order_relaxed));
+            return;
+        }
+
+        const bool blocked = blocked_.load(std::memory_order_acquire);
+        if (blocked != lastBlocked) {
+            lastBlocked = blocked;
+            sink.onBlocked(blocked);
+        }
+
         bool havePicture = false;
         bool fresh = false;
         {
@@ -278,7 +298,7 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
             fresh = freshFrame_;
         }
 
-        if (blocked_.load(std::memory_order_acquire) || !havePicture) {
+        if (blocked || !havePicture) {
             wake_.wait(std::nullopt);
             continue;
         }
@@ -286,6 +306,10 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
         const std::optional<PictureOrder> order = sink.takeOrder(fresh);
         if (!order) {
             wake_.wait(std::nullopt);
+            continue;
+        }
+        if (order->kind == PictureOrderKind::Repair) {
+            sink.onCannot();
             continue;
         }
 
@@ -316,6 +340,8 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
             order->kind == PictureOrderKind::Again,
         };
         const LinuxEncodeResult encRes = activeEncoder_->encode(encReq);
+        // Release the PipeWire DMA-BUF buffer as soon as GPU import/encode completes.
+        closeLocalDmaBuf();
         const auto encodeUs = static_cast<uint32_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count());
 
@@ -337,7 +363,6 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
             sink.onCannot();
             break;
         case LinuxEncodeStatus::Failed:
-            closeLocalDmaBuf();
             sink.onFailed(PictureStage::Encode, encRes.code);
             return;
         }
@@ -348,16 +373,19 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
 void LinuxPicturePort::stop() {
     stopping_.store(true, std::memory_order_release);
     wake_.notify();
-    if (activeCapture_ != nullptr) {
-        activeCapture_->stop();
-        activeCapture_ = nullptr;
-    }
     if (encodeThread_.joinable()) encodeThread_.join();
+    std::shared_ptr<void> held;
     {
         const std::lock_guard<std::mutex> lock(frameMtx_);
+        held = std::move(latestFrame_.bufferHold);
         releaseLatestDmaBufLocked();
         hasFrame_ = false;
         freshFrame_ = false;
+    }
+    held.reset();
+    if (activeCapture_ != nullptr) {
+        activeCapture_->stop();
+        activeCapture_ = nullptr;
     }
     if (activeEncoder_) {
         activeEncoder_->stop();

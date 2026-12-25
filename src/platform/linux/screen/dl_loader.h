@@ -33,10 +33,17 @@ class DynamicLibrary {
         return *this;
     }
 
-    bool open(const char* soname) noexcept {
+    bool open(const char* soname, bool noDelete = false) noexcept {
         close();
         if (soname == nullptr || soname[0] == '\0') return false;
-        handle_ = ::dlopen(soname, RTLD_LAZY | RTLD_LOCAL);
+        unsigned int flags =
+            static_cast<unsigned int>(RTLD_LAZY) | static_cast<unsigned int>(RTLD_LOCAL);
+#ifdef RTLD_NODELETE
+        if (noDelete) flags |= static_cast<unsigned int>(RTLD_NODELETE);
+#else
+        static_cast<void>(noDelete);
+#endif
+        handle_ = ::dlopen(soname, static_cast<int>(flags));
         if (handle_ != nullptr) {
             loadedName_ = soname;
             return true;
@@ -44,9 +51,9 @@ class DynamicLibrary {
         return false;
     }
 
-    bool openFirst(std::span<const char* const> candidates) noexcept {
+    bool openFirst(std::span<const char* const> candidates, bool noDelete = false) noexcept {
         for (const char* name : candidates) {
-            if (open(name)) return true;
+            if (open(name, noDelete)) return true;
         }
         return false;
     }

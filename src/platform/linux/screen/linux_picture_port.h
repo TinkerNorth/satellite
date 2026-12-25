@@ -59,6 +59,8 @@ class LinuxPicturePort final : public IPicturePort {
     satellite::TimedWake wake_;
     std::atomic<bool> stopping_{false};
     std::atomic<bool> blocked_{false};
+    std::atomic<bool> captureFailed_{false};
+    std::atomic<int64_t> captureErrorCode_{0};
 
     // Frame handoff between capture callback and encode thread (single-slot latest-wins).
     std::mutex frameMtx_;

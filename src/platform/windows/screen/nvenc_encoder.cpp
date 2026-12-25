@@ -459,7 +459,7 @@ WinEncodeOutput NvencEncoder::encode(const WinEncodeInput& in) {
         return out;
     }
 
-    if (in.bitsPerSecond > 0ULL &&
+    if (!in.isAgain && in.bitsPerSecond > 0ULL &&
         (clampBitrate32(in.bitsPerSecond) != currentBitrate_ || in.maxBytes != currentMaxBytes_)) {
         if (!reconfigureBitrate(in.bitsPerSecond, in.maxBytes)) { currentMaxBytes_ = in.maxBytes; }
     }
