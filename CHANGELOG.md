@@ -6,9 +6,10 @@ The protocol itself is specified in [`docs/contract.md`](docs/contract.md).
 ## [Unreleased]
 
 Protocol 6 begins here. This build settles sessions at it and answers for the
-PC's screen. The media lane and its API are in, but no platform can capture its
-screen or its sound yet, so every request for them is refused with `notSupported`. Sessions settled at protocol 1
-to 5 are unchanged.
+PC's screen, with the dashboard and tray controls, macOS screen/sound/apps/keep-awake,
+and Windows PC sound/apps/keep-awake/USO/qWAVE wired in; Windows screen capture and
+Linux platform capture remain to be added. Sessions settled at protocol 1 to 5 are
+unchanged.
 
 ### Added
 

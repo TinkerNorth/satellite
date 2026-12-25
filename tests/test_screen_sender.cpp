@@ -8,6 +8,11 @@
 #include "net/udp_media_socket.h"
 #include "screen_lane_viewer.h"
 #include "test_util.h"
+#include "timed_semaphore.h"
+
+#ifdef _WIN32
+#include <mmsystem.h>
+#endif
 
 #include <sodium.h>
 
@@ -46,10 +51,18 @@ class HeldSocket final : public IMediaSocket {
         sent_ = std::move(callback);
     }
 
+    void setDripDelayMs(uint32_t ms) {
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            dripDelayMs_ = ms;
+        }
+        if (ms == 0) dripWait_.release();
+        moved_.notify_all();
+    }
+
     std::atomic<uint32_t> sends{0};
     std::atomic<uint32_t> asked{0}; // for room
     std::atomic<size_t> bufferAsked{0};
-    std::atomic<uint32_t> dripDelayMs{0}; // when > 0, drains one datagram each dripDelayMs
 
     bool open(uint16_t port, std::string& error) override { return real_.open(port, error); }
     uint16_t port() const noexcept override { return real_.port(); }
@@ -69,6 +82,26 @@ class HeldSocket final : public IMediaSocket {
     bool waitForRoom(std::chrono::microseconds limit) noexcept override {
         asked++;
         std::unique_lock<std::mutex> lock(mutex_);
+        if (dripDelayMs_ > 0 && !held_ && !queue_.empty()) {
+            const uint32_t drip = dripDelayMs_;
+            const auto until = SteadyClock::now() + std::chrono::milliseconds(drip);
+            lock.unlock();
+            while (!stopping_.load(std::memory_order_relaxed)) {
+                const auto left = until - SteadyClock::now();
+                if (left <= SteadyClock::duration::zero()) break;
+                dripWait_.acquireFor(left);
+            }
+            lock.lock();
+            if (!stopping_.load(std::memory_order_relaxed) && !held_ && !queue_.empty()) {
+                const Waiting next = std::move(queue_.front());
+                queue_.pop_front();
+                const std::array<OutgoingDatagram, 1> one{{{next.to, next.bytes}}};
+                real_.send(one);
+                bytes_ -= next.bytes.size();
+                moved_.notify_all();
+            }
+            return bytes_ + 1'500 <= capacity_;
+        }
         return moved_.wait_for(lock, limit, [this] { return bytes_ + 1'500 <= capacity_; });
     }
     void setSendBuffer(size_t bytes) noexcept override { bufferAsked = bytes; }
@@ -84,8 +117,9 @@ class HeldSocket final : public IMediaSocket {
     void stopNetwork() {
         {
             const std::lock_guard<std::mutex> lock(mutex_);
-            stopping_ = true;
+            stopping_.store(true, std::memory_order_relaxed);
         }
+        dripWait_.release();
         moved_.notify_all();
         if (network_.joinable()) network_.join();
     }
@@ -118,16 +152,11 @@ class HeldSocket final : public IMediaSocket {
     void carry() {
         std::unique_lock<std::mutex> lock(mutex_);
         while (true) {
-            moved_.wait(lock, [this] { return stopping_ || (!held_ && !queue_.empty()); });
-            if (stopping_) return;
-            const uint32_t drip = dripDelayMs.load();
-            if (drip > 0) {
-                lock.unlock();
-                std::this_thread::sleep_for(std::chrono::milliseconds(drip));
-                lock.lock();
-                if (stopping_) return;
-                if (held_ || queue_.empty()) continue;
-            }
+            moved_.wait(lock, [this] {
+                return stopping_.load(std::memory_order_relaxed) ||
+                       (!held_ && dripDelayMs_ == 0 && !queue_.empty());
+            });
+            if (stopping_.load(std::memory_order_relaxed)) return;
             const Waiting next = std::move(queue_.front());
             queue_.pop_front();
             const std::array<OutgoingDatagram, 1> one{{{next.to, next.bytes}}};
@@ -143,10 +172,12 @@ class HeldSocket final : public IMediaSocket {
     std::mutex sentMutex_;
     std::function<void(const std::vector<size_t>&)> sent_;
     std::condition_variable moved_;
+    TimedSemaphore dripWait_;
     std::deque<Waiting> queue_;
     size_t bytes_ = 0;
+    uint32_t dripDelayMs_ = 0;
     bool held_ = false;
-    bool stopping_ = false;
+    std::atomic<bool> stopping_{false};
     std::thread network_;
 };
 
@@ -961,7 +992,7 @@ void testSenderFlightAndSocketRules() {
         Stage s(size_t{1'600});
         EXPECT(waitUntil([&] { return s.lane->status.opened.load(); }));
         s.viewer->neverReports = true;
-        s.socket.dripDelayMs = 2;
+        s.socket.setDripDelayMs(2);
         const uint64_t notSentBefore = s.lanes.counters().datagramsNotSent;
         StubbornEncoder encoder;
         encoder.sizeFor = [](const PictureOrder& order) {
@@ -973,7 +1004,7 @@ void testSenderFlightAndSocketRules() {
         s.show(encoder, limitsFor(20'000'000));
         EXPECT(waitUntil([&] { return s.framesSent() >= 1; }));
         EXPECT_EQ(s.lanes.counters().datagramsNotSent - notSentBefore, 0ULL);
-        s.socket.dripDelayMs = 0;
+        s.socket.setDripDelayMs(0);
         encoder.stop();
         s.lanes.stop();
     }
@@ -1017,7 +1048,10 @@ void testSenderFlightAndSocketRules() {
 
 int main() {
     if (sodium_init() < 0 || !netInit()) return 1;
-    return satellite::test::runMain("test_screen_sender", [] {
+#ifdef _WIN32
+    timeBeginPeriod(1);
+#endif
+    const int rc = satellite::test::runMain("test_screen_sender", [] {
         testPathHeldDoesNotSpin();
         testFlightBurstPacing();
         testNoRoom();
@@ -1028,4 +1062,8 @@ int main() {
         testEncoderThatLeavesFramesOut();
         testSenderFlightAndSocketRules();
     });
+#ifdef _WIN32
+    timeEndPeriod(1);
+#endif
+    return rc;
 }

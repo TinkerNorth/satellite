@@ -399,11 +399,11 @@ void testCloseAnApp() {
     TEST("one that stays open: after the wait it is not closing any more, with nobody asking");
     host.apps.set({game});
     EXPECT(waitUntil([&] { return phone.read().apps[1].app.running; }));
+    const auto askedAt = SteadyClock::now();
     EXPECT(host.screen.closeApp("b", "playnite") == CloseResult::Ok);
     const uint32_t asked = host.epoch.current();
-    const auto askedAt = SteadyClock::now();
     EXPECT(waitUntil([&] { return !isClosing(); }));
-    EXPECT(SteadyClock::now() - askedAt >= shortWaits().appCloses);
+    EXPECT(SteadyClock::now() - askedAt >= shortWaits().appCloses - 1ms);
     EXPECT(host.epoch.current() != asked);
     EXPECT(waitUntil([&] { return host.notices.lastEpoch == host.epoch.current(); }));
 

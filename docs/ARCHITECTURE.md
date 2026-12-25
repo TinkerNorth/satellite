@@ -2175,9 +2175,11 @@ end to end. On macOS, the picture, sound, app and keep-awake ports are implement
 under `platform/macos/screen/` (ScreenCaptureKit, VideoToolbox H.264/HEVC with
 automatic software fallback, CoreAudio Process Tap excluding Satellite, `NSWorkspace`
 and `IOPMAssertion`); the Mac build remains a development platform without virtual
-controllers. Windows and Linux have no platform capture or sound source yet, so
-`host.screen.supported` is false there and a session's request for the screen is
-refused with `notSupported`. `SATELLITE_SCREEN_SOURCE=synthetic` puts the synthetic
+controllers. On Windows, PC sound (WASAPI loopback), Steam Big Picture and Playnite
+app detection/control, `PowerCreateRequest` keep-awake, and UDP USO/qWAVE live under
+`platform/windows/screen/` and `net/udp_media_socket.cpp`, while Windows screen
+capture/encode and Linux platform capture/sound are not wired yet.
+`SATELLITE_SCREEN_SOURCE=synthetic` puts the synthetic
 picture and sound in their place; on macOS, `SATELLITE_SCREEN_SOURCE=pattern` feeds a
 moving barcode test pattern through the real VideoToolbox encoder and
 `SATELLITE_SCREEN_DEV_APPS` lists colon-separated `.app` bundles (`kind: "dev"`).
@@ -2208,6 +2210,7 @@ Only a build whose version ends in `-dev` reads those environment variables
 | What the three trays show of it: which device has the screen or the sound, the item that stops both, the switch | `app/tray_screen`, `core/screen_sign` |
 | What a platform without the feature answers, and the synthetic picture and sound | `adapters/screen` |
 | macOS picture, sound, apps and keep-awake ports | `platform/macos/screen` |
+| Windows sound, apps and keep-awake ports | `platform/windows/screen` |
 
 ### Who owns what
 

@@ -1595,6 +1595,9 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         satellite_link_opus(${lane_test})
         satellite_link_sodium(${lane_test})
         target_link_libraries(${lane_test} PRIVATE Threads::Threads)
+        if(WIN32)
+            target_link_libraries(${lane_test} PRIVATE winmm)
+        endif()
     endforeach()
 
     # The screen's owner over the same lane, with the real session service; and the lane's
@@ -2610,6 +2613,7 @@ if(SATELLITE_VERSION_DISPLAY MATCHES "-dev$")
         tools/screen_viewer/main.cpp
         src/core/screen/media_wire.cpp
         src/core/screen/frame_parity.cpp
+        src/core/screen/bitstream_vui.cpp
         src/core/screen/stream_headers.cpp
         src/net/media_crypto.cpp
         src/net/session_crypto.cpp

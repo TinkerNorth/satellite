@@ -18,9 +18,9 @@
 
 namespace satellite::screen {
 
-ScreenHostPorts makeMacScreenHostPorts() {
+ScreenHostPorts makeMacScreenHostPorts(ILogPort* log) {
     const std::string source = screenSourceFromEnvironment();
-    if (usesSyntheticScreen(SATELLITE_VERSION, source)) return ScreenHostPorts::make(true);
+    if (usesSyntheticScreen(SATELLITE_VERSION, source)) return ScreenHostPorts::make(true, log);
 
     if (usesPatternScreen(SATELLITE_VERSION, source)) {
         // Pattern mode runs the real VideoToolbox encoder without requiring
@@ -29,13 +29,13 @@ ScreenHostPorts makeMacScreenHostPorts() {
         return ScreenHostPorts::fromPorts(
             std::make_unique<MacPicturePort>(MacPictureSource::Pattern),
             std::make_unique<SyntheticSound>(), std::make_unique<MacAppsPort>(),
-            std::make_unique<NoCast>(), std::make_unique<MacKeepAwakePort>());
+            std::make_unique<NoCast>(), std::make_unique<MacKeepAwakePort>(), log);
     }
 
     return ScreenHostPorts::fromPorts(std::make_unique<MacPicturePort>(MacPictureSource::Display),
                                       std::make_unique<MacSoundPort>(),
                                       std::make_unique<MacAppsPort>(), std::make_unique<NoCast>(),
-                                      std::make_unique<MacKeepAwakePort>());
+                                      std::make_unique<MacKeepAwakePort>(), log);
 }
 
 } // namespace satellite::screen

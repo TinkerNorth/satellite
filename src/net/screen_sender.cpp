@@ -485,9 +485,9 @@ void ScreenSender::finishFlight(ScreenLane& lane, LanePicture& picture,
     send.lastFrame = cell.frame;
     const uint64_t sentUs = lane.clockUs(Clock::now());
     send.life.onFrameSent(sentUs);
-    const uint32_t datagrams = flight.plan.dataShards + flight.parityShards;
+    const uint32_t datagrams = plan.dataShards + parityShards;
     lane.status.sentFrames.onFrameSent(
-        sentUs, flight.plan.frameBytes + flight.parityShards * flight.plan.shardBytes +
+        sentUs, plan.frameBytes + parityShards * plan.shardBytes +
                     datagrams * static_cast<uint32_t>(MEDIA_OVERHEAD_BYTES + VIDEO_HEADER_BYTES));
 
     count(shared_.counters.framesSent);

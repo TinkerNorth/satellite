@@ -232,7 +232,7 @@ static int runSatellite() {
         svc.setAudioPolicy(audioPolicyFromConfig);
         svc.setMousePolicy(mouseControlAllowedFromConfig);
         const satellite::screen::ScreenHostPorts screenPorts =
-            satellite::screen::makeMacScreenHostPorts();
+            satellite::screen::makeMacScreenHostPorts(&logAdapter);
         satellite::screen::ScreenService screen(
             screenPorts.refs(), {screenAllowedFromConfig, screenPortFromConfig}, svc, screenEpoch,
             logAdapter, satellite::screen::fastestGfKernel().multiplyAdd);

@@ -70,12 +70,10 @@ ScreenHostPorts ScreenHostPorts::make(bool synthetic, ILogPort* log) {
     return out;
 }
 
-ScreenHostPorts ScreenHostPorts::fromPorts(std::unique_ptr<IPicturePort> picture,
-                                           std::unique_ptr<ISoundPort> sound,
-                                           std::unique_ptr<IAppsPort> apps,
-                                           std::unique_ptr<ICastPort> cast,
-                                           std::unique_ptr<IKeepAwakePort> keepAwake,
-                                           ILogPort* log) {
+ScreenHostPorts
+ScreenHostPorts::fromPorts(std::unique_ptr<IPicturePort> picture, std::unique_ptr<ISoundPort> sound,
+                           std::unique_ptr<IAppsPort> apps, std::unique_ptr<ICastPort> cast,
+                           std::unique_ptr<IKeepAwakePort> keepAwake, ILogPort* log) {
     ScreenHostPorts out;
     out.picture_ = std::move(picture);
     out.sound_ = std::move(sound);

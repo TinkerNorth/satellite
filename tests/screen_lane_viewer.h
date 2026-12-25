@@ -10,6 +10,7 @@
 #include "net/net_compat.h"
 #include "screen_viewer_model.h"
 #include "test_util.h"
+#include "timed_semaphore.h"
 
 #include <atomic>
 #include <chrono>
@@ -91,13 +92,13 @@ class TestSocket {
         sendto(socket_, reinterpret_cast<const char*>(bytes.data()), static_cast<int>(bytes.size()),
                0, reinterpret_cast<const sockaddr*>(&to), sizeof(to));
     }
-    std::optional<Bytes> receive() const {
+    std::optional<Bytes> receive(int waitMs = 1) const {
 #ifdef _WIN32
         WSAPOLLFD waited{socket_, POLLRDNORM, 0};
-        if (WSAPoll(&waited, 1, 1) <= 0) return std::nullopt;
+        if (WSAPoll(&waited, 1, waitMs) <= 0) return std::nullopt;
 #else
         pollfd waited{socket_, POLLIN, 0};
-        if (poll(&waited, 1, 1) <= 0) return std::nullopt;
+        if (poll(&waited, 1, waitMs) <= 0) return std::nullopt;
 #endif
         Bytes bytes(2048);
         const auto got = recvfrom(socket_, reinterpret_cast<char*>(bytes.data()),
@@ -122,6 +123,7 @@ class LossyRelay {
     }
     ~LossyRelay() {
         stopping_ = true;
+        paceWait_.release();
         down_.join();
         up_.join();
     }
@@ -161,7 +163,7 @@ class LossyRelay {
         while (!stopping_) {
             for (const TestSocket* side : {&host_, &moved_}) {
                 if (side == &moved_ && !sendFromMoved) continue;
-                while (std::optional<Bytes> bytes = side->receive()) {
+                while (std::optional<Bytes> bytes = side->receive(queue.empty() ? 1 : 0)) {
                     (side == &moved_ ? arrivedAtMoved : arrivedAtHostSide)++;
                     if (cutDown || random() % 100 < loseDownPercent) continue;
                     if (bytes->size() > 1000 && loseLargeDownOnce > 0) {
@@ -182,6 +184,14 @@ class LossyRelay {
             while (!queue.empty() && queue.front().leavesAt <= SteadyClock::now()) {
                 if (viewerPort_ != 0) viewer_.sendTo(viewerPort_, queue.front().bytes);
                 queue.pop_front();
+            }
+            if (!queue.empty() && !stopping_) {
+                const auto left = queue.front().leavesAt - SteadyClock::now();
+                if (left > SteadyClock::duration::zero()) {
+                    paceWait_.acquireFor(
+                        std::min(left, std::chrono::duration_cast<SteadyClock::duration>(
+                                           std::chrono::microseconds(500))));
+                }
             }
         }
     }
@@ -210,6 +220,7 @@ class LossyRelay {
     std::mutex mutex_;
     std::vector<Bytes> sentUp_;
     std::atomic<bool> stopping_{false};
+    TimedSemaphore paceWait_;
     std::thread down_;
     std::thread up_;
 };
