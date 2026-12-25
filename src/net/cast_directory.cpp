@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <iterator>
 #include <numeric>
 #include <set>
 #include <string_view>
@@ -64,10 +65,47 @@ std::string_view valueOf(const TextData& text, std::string_view key) {
     return {};
 }
 
-// A name is shown on one line, and none of it is an instruction to a terminal.
+// What the bytes of one character can be (RFC 3629, section 4), without those that say
+// nothing on a line: the control characters.
+struct CharacterForm {
+    uint8_t firstFrom;
+    uint8_t firstTo;
+    uint8_t secondFrom;
+    uint8_t secondTo;
+    size_t bytes;
+};
+constexpr CharacterForm CHARACTERS[] = {
+    {0x20, 0x7E, 0, 0, 1},       {0xC2, 0xC2, 0xA0, 0xBF, 2}, {0xC3, 0xDF, 0x80, 0xBF, 2},
+    {0xE0, 0xE0, 0xA0, 0xBF, 3}, {0xE1, 0xEC, 0x80, 0xBF, 3}, {0xED, 0xED, 0x80, 0x9F, 3},
+    {0xEE, 0xEF, 0x80, 0xBF, 3}, {0xF0, 0xF0, 0x90, 0xBF, 4}, {0xF1, 0xF3, 0x80, 0xBF, 4},
+    {0xF4, 0xF4, 0x80, 0x8F, 4},
+};
+bool isWithin(char byte, uint8_t from, uint8_t to) {
+    const auto value = static_cast<uint8_t>(byte);
+    return value >= from && value <= to;
+}
+// The bytes of the character the text begins with, or 0.
+size_t characterAt(std::string_view text) {
+    const auto* const form =
+        std::find_if(std::begin(CHARACTERS), std::end(CHARACTERS), [&text](const auto& each) {
+            return isWithin(text[0], each.firstFrom, each.firstTo);
+        });
+    if (form == std::end(CHARACTERS) || text.size() < form->bytes) return 0;
+    if (form->bytes > 1 && !isWithin(text[1], form->secondFrom, form->secondTo)) return 0;
+    for (size_t i = 2; i < form->bytes; i++) {
+        if (!isWithin(text[i], 0x80, 0xBF)) return 0;
+    }
+    return form->bytes;
+}
+
+// A device's name is anybody's bytes, and is shown to people: whole letters on one line.
 std::string onOneLine(std::string_view text) {
-    std::string out(text);
-    std::erase_if(out, [](char c) { return static_cast<uint8_t>(c) < 0x20 || c == 0x7F; });
+    std::string out;
+    while (!text.empty()) {
+        const size_t bytes = characterAt(text);
+        out += text.substr(0, bytes);
+        text.remove_prefix(std::max<size_t>(bytes, 1));
+    }
     return out;
 }
 
