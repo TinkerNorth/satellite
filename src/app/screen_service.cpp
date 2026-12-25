@@ -130,19 +130,28 @@ void ScreenService::joinWorker() noexcept {
     worker_.join();
 }
 
-HostMediaSupport ScreenService::mediaSupport() const noexcept {
-    const auto is = [](const std::atomic<bool>& flag) {
-        return flag.load(std::memory_order_seq_cst);
-    };
+bool ScreenService::aCallHangs() const noexcept {
     const int64_t since = onPortSince_.load(std::memory_order_seq_cst);
-    const bool stuck =
-        since != 0 && Clock::now() - Clock::time_point{Clock::duration(since)} > waits_.portReturns;
-    const bool lane = !is(portTaken_) && !is(senderStuck_) && !stuck;
+    return since != 0 &&
+           Clock::now() - Clock::time_point{Clock::duration(since)} > waits_.portReturns;
+}
+
+LaneTrouble ScreenService::trouble() const noexcept {
+    return {portTaken_.load(std::memory_order_seq_cst),
+            aCallHangs() || senderStuck_.load(std::memory_order_seq_cst)};
+}
+
+HostMediaSupport ScreenService::mediaSupport() const noexcept {
+    const PictureReason picture = pictureReason_.load(std::memory_order_seq_cst);
+    const SoundReason sound = soundReason_.load(std::memory_order_seq_cst);
+    const LaneTrouble now = trouble();
+    const bool lane = !now.portTaken && !now.stoppedResponding;
     HostMediaSupport out;
-    out.screenSupported = is(pictureSupported_);
-    out.screenAvailable = is(pictureReady_) && lane;
-    out.soundSupported = is(soundSupported_);
-    out.soundAvailable = is(soundReady_) && !is(soundFailed_) && lane;
+    out.screenSupported = faultOf(picture) != MediaFault::NotSupported;
+    out.screenAvailable = picture == PictureReason::None && lane;
+    out.soundSupported = faultOf(sound) != MediaFault::NotSupported;
+    out.soundAvailable = sound == SoundReason::None &&
+                         soundFailure_.load(std::memory_order_seq_cst) == SoundReason::None && lane;
     return out;
 }
 
@@ -173,6 +182,12 @@ ScreenService::Device* ScreenService::deviceOfLocked(DeviceRef ref) {
     const auto it = std::find_if(devices_.begin(), devices_.end(),
                                  [ref](const auto& entry) { return entry.second.ref == ref; });
     return it == devices_.end() ? nullptr : &it->second;
+}
+
+const std::string* ScreenService::idOfLocked(DeviceRef ref) const {
+    const auto it = std::find_if(devices_.begin(), devices_.end(),
+                                 [ref](const auto& entry) { return entry.second.ref == ref; });
+    return it == devices_.end() ? nullptr : &it->first;
 }
 
 uint32_t ScreenService::freshStreamIdLocked() const {
@@ -317,7 +332,9 @@ ScreenAnswer ScreenService::put(const ScreenCaller& caller, const ScreenRequest&
         if (result == PutResult::Ok) {
             device.grant = grant;
             // It tries again, whatever it was that failed.
-            if (outcome.asksForSound && soundFailed_.exchange(false, std::memory_order_seq_cst)) {
+            if (outcome.asksForSound &&
+                soundFailure_.exchange(SoundReason::None, std::memory_order_seq_cst) !=
+                    SoundReason::None) {
                 soundUnavailable_.clear();
                 soundIsBack = true;
             }
@@ -390,42 +407,69 @@ size_t ScreenService::streamCount() {
     return streams_.size();
 }
 
+ScreenOverview::Spot ScreenService::spotLocked(const Place& place, DeviceRef castSender) const {
+    ScreenOverview::Spot out;
+    out.on = place.kind;
+    if (place.kind == Place::Kind::None) return out;
+    const bool isCast = place.kind == Place::Kind::Cast;
+    if (const std::string* id = idOfLocked(isCast ? castSender : place.ref)) {
+        out.deviceId = *id;
+        out.name = devices_.at(*id).name;
+    }
+    if (!isCast) return out;
+    const auto tv = castKnown_.find(place.ref);
+    out.name = tv != castKnown_.end() ? tv->second.name : std::string();
+    return out;
+}
+
 ScreenOverview ScreenService::overview() {
     ScreenOverview out;
     out.allowed = settings_.allowed();
     out.support = mediaSupport();
+    out.portInSettings = settings_.port();
+    const auto orFailure = [](const auto& says, const auto& failure) {
+        const auto reason = says.load(std::memory_order_seq_cst);
+        return reason != decltype(reason){} ? reason : failure.load(std::memory_order_seq_cst);
+    };
+    const LaneTrouble now = trouble();
+    out.reason = lineReason(orFailure(pictureReason_, pictureFailure_), now);
+    out.soundReason = lineReason(orFailure(soundReason_, soundFailure_), now);
     const std::lock_guard<TrackedMutex> lock(mutex_);
     out.screen = hostScreen_;
     out.encoder = encoderName_;
     out.unavailable = unavailable_;
     out.soundUnavailable = soundUnavailable_;
+    out.soundOutput = soundOutput_;
     out.sendBufferBytes = sendBufferBytes();
     out.port = lanes_.port();
     const ScreenView state = director_.view(0);
     out.apps = shownAppsLocked(state);
     if (state.app) out.app = apps_.entry(*state.app);
     out.appStarting = state.appStarting;
+    const ScreenPlaces places = director_.places();
+    out.picture = spotLocked(places.picture, places.castSender);
+    out.sound = spotLocked(places.sound, places.castSender);
+    out.soundRoute = state.soundRoute;
     for (const auto& [id, stream] : streams_) {
         ScreenOverview::Viewer viewer;
-        const auto device = std::find_if(devices_.begin(), devices_.end(), [&](const auto& entry) {
-            return entry.second.ref == stream.device;
-        });
-        if (device != devices_.end()) {
-            viewer.deviceId = device->first;
-            viewer.name = device->second.name;
-        }
+        const ScreenOverview::Spot device = spotLocked({Place::Kind::Device, stream.device}, 0);
+        viewer.deviceId = device.deviceId;
+        viewer.name = device.name;
         viewer.stream = id;
         viewer.params = stream.params;
         if (const ScreenLane* lane = lanes_.find(id)) {
             viewer.opened = lane->status.opened.load(std::memory_order_relaxed);
             viewer.bitsPerSecond = lane->status.bitsPerSecond.load(std::memory_order_relaxed);
             viewer.roundTripUs = lane->status.roundTripUs.load(std::memory_order_relaxed);
-            viewer.lossPerMillion = lane->status.lossPerMillion.load(std::memory_order_relaxed);
+            if (lane->status.lossMeasured.load(std::memory_order_relaxed)) {
+                viewer.lossPerMillion = lane->status.lossPerMillion.load(std::memory_order_relaxed);
+            }
             viewer.framesSent = lane->status.framesSent.load(std::memory_order_relaxed);
             viewer.bytesSent = lane->status.bytesSent.load(std::memory_order_relaxed);
             viewer.encodeUs = lane->status.encodeUs.load(std::memory_order_relaxed);
-            viewer.sentFps = lane->status.sentFrames.inLastSecond(
-                lane->clockUs(std::chrono::steady_clock::now()));
+            const uint64_t laneUs = lane->clockUs(std::chrono::steady_clock::now());
+            viewer.sentFps = lane->status.sentFrames.inLastSecond(laneUs);
+            viewer.sentBitsPerSecond = lane->status.sentFrames.bitsInLastSecond(laneUs);
             viewer.orderedFps = lane->status.orderedFps.load(std::memory_order_relaxed);
             if (stream.params.video) {
                 viewer.orderedFps = std::min(viewer.orderedFps, stream.params.video->fps);
@@ -561,10 +605,13 @@ void ScreenService::refreshSupport() {
     const bool ready = pictureFault == MediaFault::None;
     picture.screen.hasAes = aes256GcmAvailable();
     maxReferenceDistance_ = picture.maxReferenceDistance;
-    pictureSupported_.store(pictureFault != MediaFault::NotSupported, std::memory_order_seq_cst);
-    pictureReady_.store(ready, std::memory_order_seq_cst);
-    soundSupported_.store(soundFault != MediaFault::NotSupported, std::memory_order_seq_cst);
-    soundReady_.store(soundFault == MediaFault::None, std::memory_order_seq_cst);
+    // What failed before this changed may work now.
+    if (pictureReason_.exchange(picture.reason, std::memory_order_seq_cst) != picture.reason) {
+        pictureFailure_.store(PictureReason::None, std::memory_order_seq_cst);
+    }
+    if (soundReason_.exchange(sound.reason, std::memory_order_seq_cst) != sound.reason) {
+        soundFailure_.store(SoundReason::None, std::memory_order_seq_cst);
+    }
     if (pictureFault == MediaFault::BackendUnavailable) {
         note(LogLevel::WARN,
              "The screen cannot be shown now (" + std::to_string(picture.code) + ")");
@@ -575,11 +622,15 @@ void ScreenService::refreshSupport() {
     }
     change([&] { return director_.setHostSound(soundFault == MediaFault::None); });
     change([&]() -> ScreenEffects {
-        unavailable_ = picture.detail;
         // What made the last start fail says more than that one could be tried.
-        if (soundFault != MediaFault::None || !soundFailed_.load(std::memory_order_seq_cst)) {
+        if (!ready || pictureFailure_.load(std::memory_order_seq_cst) == PictureReason::None) {
+            unavailable_ = picture.detail;
+        }
+        if (soundFault != MediaFault::None ||
+            soundFailure_.load(std::memory_order_seq_cst) == SoundReason::None) {
             soundUnavailable_ = sound.detail;
         }
+        soundOutput_ = sound.outputName;
         encoderName_ = picture.encoderName;
         if (!ready) return {};
         hostScreen_ = picture.screen;
@@ -643,7 +694,7 @@ void ScreenService::runJobs() {
 
 void ScreenService::convergeLanes() {
     const bool wanted = !stopping_.load(std::memory_order_seq_cst) && settings_.allowed() &&
-                        pictureReady_.load(std::memory_order_seq_cst);
+                        pictureReason_.load(std::memory_order_seq_cst) == PictureReason::None;
     const uint16_t port = settings_.port();
     if (lanes_.running() && (!wanted || port != portAsked_)) {
         const auto now = Clock::now();
@@ -727,6 +778,7 @@ void ScreenService::convergePicture() {
     const PictureStartResult started = onPort([&] { return ports_.picture.start(what, *link); });
     picture_.startedAt = Clock::now();
     if (started.started) return;
+    failPicture(started.reason, started.detail);
     failStream(wanted, reasonFor(started.stage),
                std::string("the ") + stageName(started.stage) + " did not start (" +
                    std::to_string(started.code) + ")");
@@ -760,22 +812,24 @@ void ScreenService::convergeSound() {
     // The lane is this thread's to forget, so the ring stays while the feed fills it.
     soundStream_ = wanted;
     std::optional<PcSoundEncoder> encoder = PcSoundEncoder::create(channels);
-    if (!encoder) return failSound(0, "the encoder could not be made");
+    if (!encoder) {
+        return failSound(SoundReason::CaptureFailed, 0, "the encoder could not be made");
+    }
     soundFeed_ = std::make_unique<PcSoundFeed>(std::move(*encoder), *ring, lanes_.senderWake());
     const SoundStartResult started = onPort([&] { return ports_.sound.start(*soundFeed_); });
-    if (!started.started) failSound(started.code, started.detail);
+    if (!started.started) failSound(started.reason, started.code, started.detail);
 }
 
 // A picture goes on without its sound; a stream that is only sound has nothing left. The
 // next write that asks for the sound tries again.
-void ScreenService::failSound(int64_t code, const std::string& detail) {
+void ScreenService::failSound(SoundReason reason, int64_t code, const std::string& detail) {
     soundFeed_.reset();
     soundStream_ = 0;
     soundChannels_ = 0;
     note(LogLevel::WARN, "The PC's sound stopped (" + std::to_string(code) + ")");
     change([&] {
         soundUnavailable_ = detail;
-        soundFailed_.store(true, std::memory_order_seq_cst);
+        soundFailure_.store(reason, std::memory_order_seq_cst);
         return director_.soundFailed();
     });
     sessions_.notifyScreenPolicyChanged();
@@ -844,6 +898,22 @@ void ScreenService::tellDestinations() {
 
 // ---- nothing freezes silently ------------------------------------------------------------
 
+// For the operator to read. No device loses its permission for a try that failed, or none
+// could try again.
+void ScreenService::failPicture(PictureReason reason, const std::string& detail) {
+    const std::lock_guard<TrackedMutex> lock(mutex_);
+    pictureFailure_.store(reason, std::memory_order_seq_cst);
+    unavailable_ = detail;
+}
+
+void ScreenService::pictureWorks() {
+    const PictureReason before =
+        pictureFailure_.exchange(PictureReason::None, std::memory_order_seq_cst);
+    if (before == PictureReason::None) return;
+    const std::lock_guard<TrackedMutex> lock(mutex_);
+    unavailable_.clear();
+}
+
 void ScreenService::failStream(uint32_t stream, EndReason reason, const std::string& why) {
     note(LogLevel::ERR, "Stream " + std::to_string(stream) + ": " + why);
     change([&] { return director_.streamFailed(stream, reason); });
@@ -897,22 +967,29 @@ void ScreenService::watchSender() {
 
 void ScreenService::watchPicture() {
     if (picture_.stream == 0) return;
-    if (const std::optional<PictureLink::Failure> failure = picture_.link->failure()) {
-        failStream(picture_.stream, reasonFor(failure->stage),
-                   failure->unusable
-                       ? std::string("the encoder gave hardly a frame that can be sent")
-                       : std::string("the ") + stageName(failure->stage) + " stopped by itself (" +
-                             std::to_string(failure->code) + ")");
+    const auto failed = [this](PictureStage stage, const std::string& why) {
+        failPicture(PictureReason::GraphicsFailed, why);
+        failStream(picture_.stream, reasonFor(stage), why);
         convergePicture();
+    };
+    if (const std::optional<PictureLink::Failure> failure = picture_.link->failure()) {
+        failed(failure->stage, failure->unusable
+                                   ? std::string("the encoder gave hardly a frame that can be sent")
+                                   : std::string("the ") + stageName(failure->stage) +
+                                         " stopped by itself (" + std::to_string(failure->code) +
+                                         ")");
         return;
     }
     const auto now = Clock::now();
     const std::optional<PictureLink::Owed> owed = picture_.link->owed(now);
     // The time the pipeline took to start is not time it kept a frame waiting.
-    if (!owed || std::min(owed->waited, now - picture_.startedAt) < PICTURE_OWED_FOR) return;
-    failStream(picture_.stream, reasonFor(owed->stage),
+    const auto runs = now - picture_.startedAt;
+    if (owed && std::min(owed->waited, runs) >= PICTURE_OWED_FOR) {
+        failed(owed->stage,
                std::string("the ") + stageName(owed->stage) + " did not answer for a second");
-    convergePicture();
+        return;
+    }
+    if (runs >= PICTURE_OWED_FOR) pictureWorks();
 }
 
 void ScreenService::watchSound() {
@@ -920,7 +997,7 @@ void ScreenService::watchSound() {
     const std::optional<int64_t> failure = soundFeed_->failure();
     if (!failure) return;
     onPort([this] { ports_.sound.stop(); });
-    failSound(*failure, "the capture stopped by itself");
+    failSound(SoundReason::CaptureFailed, *failure, "the capture stopped by itself");
 }
 
 // ---- the operator's check ------------------------------------------------------------------

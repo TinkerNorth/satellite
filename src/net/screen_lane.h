@@ -69,6 +69,7 @@ struct LaneStatus {
     std::atomic<uint64_t> bitsPerSecond{0};
     std::atomic<uint32_t> roundTripUs{0}; // 0: not measured
     std::atomic<uint32_t> lossPerMillion{0};
+    std::atomic<bool> lossMeasured{false}; // by the reports of the last seconds
     std::atomic<uint64_t> framesSent{0};
     std::atomic<uint64_t> bytesSent{0};
     std::atomic<uint32_t> encodeUs{0};   // of the newest frame

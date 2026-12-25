@@ -449,6 +449,8 @@ int main() {
                     EXPECT_EQ(jsonInt(j["ports"], "mdns"), 5353L);
                     EXPECT_EQ(jsonInt(j["ports"], "client"),
                               static_cast<long>(DEFAULT_CLIENT_PORT));
+                    EXPECT_EQ(jsonInt(j["ports"], "screen"),
+                              static_cast<long>(g_configStore->current()->screenPort));
                 }
                 EXPECT(j.contains("firewall") && j["firewall"].is_object());
                 EXPECT(j.contains("interfaces") && j["interfaces"].is_array());

@@ -3,6 +3,7 @@
 
 #include "core/hex.h"
 
+#include <algorithm>
 #include <charconv>
 #include <limits>
 #include <optional>
@@ -204,6 +205,39 @@ JsonOut placeJson(Where where, const std::optional<CastDevice>& cast) {
     return j;
 }
 
+// For the operator, who may read which device it is.
+JsonOut spotJson(const ScreenOverview::Spot& spot) {
+    JsonOut j;
+    switch (spot.on) {
+    case Place::Kind::None:
+        j["on"] = "none";
+        return j;
+    case Place::Kind::Device:
+        j["on"] = "device";
+        break;
+    case Place::Kind::Cast:
+        j["on"] = "cast";
+        break;
+    }
+    j["name"] = spot.name;
+    j["deviceId"] = spot.deviceId;
+    return j;
+}
+
+JsonOut lookedForJson(const std::vector<ShownApp>& listed) {
+    JsonOut j = JsonOut::array();
+    for (const LookedForApp& app : LOOKED_FOR_APPS) {
+        JsonOut entry;
+        entry["kind"] = app.kind;
+        entry["name"] = app.name;
+        entry["found"] = std::any_of(listed.begin(), listed.end(), [&app](const ShownApp& shown) {
+            return shown.app.kind == app.kind;
+        });
+        j.push_back(std::move(entry));
+    }
+    return j;
+}
+
 JsonOut videoJson(const VideoParams& video) {
     JsonOut j;
     j["codec"] = codecName(video.codec);
@@ -274,11 +308,12 @@ JsonOut streamFiguresJson(const ScreenOverview::Viewer& viewer) {
     if (viewer.params.audioChannels != 0) j["audio"] = audioJson(viewer.params.audioChannels);
     j["bitsPerSecond"] = viewer.bitsPerSecond;
     j["roundTripUs"] = viewer.roundTripUs;
-    j["lossPerMillion"] = viewer.lossPerMillion;
+    if (viewer.lossPerMillion) j["lossPerMillion"] = *viewer.lossPerMillion;
     j["framesSent"] = viewer.framesSent;
     j["bytesSent"] = viewer.bytesSent;
     j["encodeUs"] = viewer.encodeUs;
     j["sentFps"] = viewer.sentFps;
+    j["sentBitsPerSecond"] = viewer.sentBitsPerSecond;
     j["orderedFps"] = viewer.orderedFps;
     j["behind"] = viewer.behind;
     return j;
@@ -380,12 +415,20 @@ JsonOut screenOverviewJson(const ScreenOverview& overview) {
     j["soundAvailable"] = overview.support.soundAvailable;
     j["unavailable"] = overview.unavailable;
     j["soundUnavailable"] = overview.soundUnavailable;
+    j["reason"] = overview.reason;
+    j["soundReason"] = overview.soundReason;
+    j["soundOutput"] = overview.soundOutput;
     j["port"] = overview.port;
+    j["portInSettings"] = overview.portInSettings;
     j["sendBufferBytes"] = overview.sendBufferBytes;
     j["source"] = sourceJson(overview.screen);
     j["encoder"] = overview.encoder;
     j["apps"] = appsJson(overview.apps, {});
+    j["lookedFor"] = lookedForJson(overview.apps);
     j["app"] = currentAppJson(overview.app, overview.appStarting);
+    j["video"] = spotJson(overview.picture);
+    j["audio"] = spotJson(overview.sound);
+    j["audio"]["route"] = routeName(overview.soundRoute);
     j["viewers"] = JsonOut::array();
     for (const ScreenOverview::Viewer& viewer : overview.viewers) {
         j["viewers"].push_back(viewerJson(viewer));

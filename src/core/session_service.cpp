@@ -2358,6 +2358,7 @@ SessionService::snapshotConnection(uint32_t token, const Connection& conn,
     cs.epoch = conn.epoch;
     cs.activeControllerCount = conn.activeControllerCount;
     cs.mouseControlGranted = conn.mouseControlGranted && isMouseControlAllowed();
+    cs.screenGranted = conn.screen.granted;
     cs.protocolVersion = conn.protocolVersion;
     cs.linkState = linkStateAt(conn, now);
     for (const auto& ctrl : conn.controllers) {

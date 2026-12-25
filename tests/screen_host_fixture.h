@@ -131,6 +131,9 @@ struct KeptNotices : IScreenNoticePort {
 // What a platform says, and could say of the PC it runs on. Never in a log.
 inline constexpr const char* PLATFORM_WORDS = "canary words of the platform";
 
+// People name their speakers after themselves. For the dashboard alone.
+inline constexpr const char* OUTPUT_NAME = "canary speakers of somebody";
+
 // The synthetic picture, and what a driver can do wrong.
 class BreakablePicture final : public IPicturePort {
   public:
@@ -207,7 +210,9 @@ class BreakableSound final : public ISoundPort {
 
     SoundSupport support() override {
         if (unavailable) return {SoundReason::NoOutput, PLATFORM_WORDS, -10875, {}};
-        return inner_.support();
+        SoundSupport out = inner_.support();
+        out.outputName = OUTPUT_NAME;
+        return out;
     }
     SoundStartResult start(ISoundSink& sink) override {
         starts++;
@@ -239,6 +244,7 @@ class BreakableSound final : public ISoundPort {
 class ListedApps final : public IAppsPort {
   public:
     std::atomic<bool> refuses{false};
+    std::atomic<bool> hangs{false}; // in start(), for as long as it is set
 
     void set(std::vector<FoundApp> apps) {
         {
@@ -257,6 +263,7 @@ class ListedApps final : public IAppsPort {
     }
     std::optional<int64_t> start(const std::string& id) override {
         note("start " + id);
+        while (hangs) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         return refuses ? std::optional<int64_t>(-10814) : std::nullopt;
     }
     void bringForward(const std::string& id) override { note("forward " + id); }
@@ -358,6 +365,7 @@ struct ScreenHostFixture {
     }
     ~ScreenHostFixture() {
         picture.letGo = true;
+        apps.hangs = false;
         screen.stop();
     }
     ScreenHostFixture(const ScreenHostFixture&) = delete;

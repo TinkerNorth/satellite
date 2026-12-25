@@ -263,6 +263,7 @@ static void netinfoRoute(const Request&, Response& res) {
     NetworkInfo info;
     const std::string selected = cfg->networkInterface;
     info.udpPort = cfg->udpPort;
+    info.screenPort = cfg->screenPort;
     info.webPort = cfg->webPort;
     info.discPort = cfg->discPort;
     info.allowPublic = cfg->allowPublicNetwork;

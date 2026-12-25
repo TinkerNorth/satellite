@@ -125,6 +125,15 @@ struct ScreenView {
     std::optional<Ended> ended;
 };
 
+// Where the picture and the sound are, by the numbers their owner gave: for the PC's own
+// operator, who may read which device it is.
+struct ScreenPlaces {
+    Place picture;
+    Place sound;
+    DeviceRef castSender = 0; // whose viewing a picture on a Cast device is
+    bool operator==(const ScreenPlaces&) const = default;
+};
+
 // The contract's: how long an app that was asked to close is said to be closing.
 inline constexpr uint64_t APP_CLOSE_WAIT_US = 10'000'000;
 
@@ -193,6 +202,9 @@ class ScreenDirector {
     bool names(AppRef app) const noexcept;
 
     ScreenView view(DeviceRef caller) const noexcept;
+    ScreenPlaces places() const noexcept {
+        return {state_.picture, state_.sound, state_.castSender};
+    }
 
   private:
     // Two devices at most: one has the picture and another the sound.

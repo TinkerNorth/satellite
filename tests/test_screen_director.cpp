@@ -1479,6 +1479,30 @@ void testWhoseCastItIs() {
     EXPECT(!lapses.director.view(PHONE).ended);
 }
 
+void testPlaces() {
+    constexpr Place NOWHERE{};
+    constexpr Place ON_TV{Place::Kind::Device, TV};
+    constexpr Place ON_PHONE{Place::Kind::Device, PHONE};
+    constexpr Place ON_CAST{Place::Kind::Cast, CAST};
+    TEST("the PC's operator reads which device has the picture and which has the sound");
+    Pc pc;
+    EXPECT(pc.director.places() == ScreenPlaces{});
+    pc.put(TV, play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture));
+    EXPECT(pc.director.places() == (ScreenPlaces{ON_TV, ON_TV, 0}));
+    pc.put(PHONE, play(DESKTOP_APP, STAYS, SoundTarget::Self));
+    EXPECT(pc.director.places() == (ScreenPlaces{ON_TV, ON_PHONE, 0}));
+    pc.put(PHONE, play(DESKTOP_APP, STAYS, SoundTarget::None));
+    EXPECT(pc.director.places() == (ScreenPlaces{ON_TV, NOWHERE, 0}));
+
+    TEST("and of a picture on a Cast device, which device sent it there");
+    ScreenPut cast = play(DESKTOP_APP, PictureTarget::Cast, SoundTarget::Picture);
+    cast.cast = CAST;
+    pc.put(TABLET, cast);
+    EXPECT(pc.director.places() == (ScreenPlaces{ON_CAST, ON_CAST, TABLET}));
+    pc.director.stopEverywhere(EndReason::Stopped);
+    EXPECT(pc.director.places() == ScreenPlaces{});
+}
+
 void testHostChanges() {
     TEST("the PC's picture changes shape: a new stream follows the old, sound included");
     Pc pc;
@@ -1676,6 +1700,7 @@ int main() {
         testEndingsLapse();
         testCast();
         testWhoseCastItIs();
+        testPlaces();
         testHostChanges();
         testAnySequence();
     });

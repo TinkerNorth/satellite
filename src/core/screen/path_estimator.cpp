@@ -49,12 +49,21 @@ void LossWindow::add(uint32_t expected, int32_t lost, uint64_t nowUs) noexcept {
     bucket.lost += lost;
 }
 
+bool LossWindow::isRecent(const Bucket& bucket, uint64_t nowUs) noexcept {
+    return bucket.slot != 0 && bucket.slot + BUCKETS > nowUs / BUCKET_US + 1;
+}
+
+bool LossWindow::measured(uint64_t nowUs) const noexcept {
+    return std::any_of(buckets_.begin(), buckets_.end(), [nowUs](const Bucket& bucket) {
+        return isRecent(bucket, nowUs) && bucket.expected != 0;
+    });
+}
+
 double LossWindow::rate(uint64_t nowUs) const noexcept {
-    const uint64_t newest = nowUs / BUCKET_US + 1;
     uint64_t expected = 0;
     int64_t lost = 0;
     for (const Bucket& bucket : buckets_) {
-        if (bucket.slot == 0 || bucket.slot + BUCKETS <= newest) continue;
+        if (!isRecent(bucket, nowUs)) continue;
         expected += bucket.expected;
         lost += bucket.lost;
     }

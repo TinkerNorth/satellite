@@ -4,6 +4,7 @@
 // table's order. The dashboard finds its words by the names held here.
 #include "adapters/screen/desktop_only.h"
 #include "core/screen/apps_port.h"
+#include "core/screen/media_reasons.h"
 #include "core/screen/picture_port.h"
 #include "core/screen/sound_port.h"
 #include "test_util.h"
@@ -57,6 +58,35 @@ void testTheSoundsReasons() {
     expectTheTable(ROWS, SoundReason::CaptureFailed);
 }
 
+template <typename Reason>
+void expectLine(Reason adapters, const LaneTrouble& trouble, const char* wanted) {
+    const std::string said = lineReason(adapters, trouble);
+    EXPECT_TELLING(said == wanted, "said '" << said << "', wanted '" << wanted << "'");
+}
+
+void testTheOneReasonOfALine() {
+    constexpr LaneTrouble PORT_TAKEN{true, false};
+    constexpr LaneTrouble NO_ANSWER{false, true};
+    constexpr LaneTrouble BOTH{true, true};
+    TEST("a line gives one reason, the first that holds in the table's order");
+    expectLine(PictureReason::None, {}, "");
+    expectLine(PictureReason::NoDisplay, {}, "noDisplay");
+    expectLine(SoundReason::NoOutput, {}, "noOutput");
+    TEST("the port and a PC that stopped responding stand on both lines, the port first");
+    expectLine(PictureReason::None, PORT_TAKEN, "portInUse");
+    expectLine(SoundReason::None, PORT_TAKEN, "portInUse");
+    expectLine(PictureReason::None, NO_ANSWER, "notResponding");
+    expectLine(SoundReason::None, NO_ANSWER, "notResponding");
+    expectLine(PictureReason::None, BOTH, "portInUse");
+    TEST("before what can be put right, and after what cannot");
+    expectLine(PictureReason::NoDisplay, NO_ANSWER, "notResponding");
+    expectLine(PictureReason::NotPermitted, PORT_TAKEN, "portInUse");
+    expectLine(SoundReason::CaptureFailed, BOTH, "portInUse");
+    expectLine(PictureReason::NotOnThisSystem, BOTH, "notOnThisSystem");
+    expectLine(PictureReason::NoEncoder, BOTH, "noEncoder");
+    expectLine(SoundReason::NotOnThisSystem, BOTH, "notOnThisSystem");
+}
+
 void testWhatIsSaidByDefault() {
     TEST("a port that says nothing cannot do it, and a start that fails says what failed");
     EXPECT(faultOf(PictureSupport{}.reason) == MediaFault::NotSupported);
@@ -84,6 +114,7 @@ int main() {
     return satellite::test::runMain("test_media_reasons", [] {
         testTheScreensReasons();
         testTheSoundsReasons();
+        testTheOneReasonOfALine();
         testWhatIsSaidByDefault();
         testTheAppsLookedFor();
     });

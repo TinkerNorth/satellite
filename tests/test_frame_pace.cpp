@@ -314,27 +314,35 @@ void testReports() {
 }
 
 void testSentInTheLastSecond() {
+    constexpr uint32_t BYTES = 1'000;
     TEST("frames sent: none yet, and then one for each, up to a second's");
     SentFrames sent;
     EXPECT_EQ(sent.inLastSecond(0), 0U);
     EXPECT_EQ(sent.inLastSecond(5 * SECOND), 0U);
-    sent.onFrameSent(0);
+    EXPECT_EQ(sent.bitsInLastSecond(5 * SECOND), uint64_t{0});
+    sent.onFrameSent(0, BYTES);
     EXPECT_EQ(sent.inLastSecond(0), 1U);
     uint64_t nowUs = 0;
     for (uint32_t frame = 1; frame < 300; frame++) {
         nowUs += 10 * MS;
-        sent.onFrameSent(nowUs);
+        sent.onFrameSent(nowUs, BYTES);
         EXPECT_EQ(sent.inLastSecond(nowUs), std::min(frame + 1, 100U));
     }
 
-    TEST("frames sent: the figure falls while the screen is still, with nobody to say so");
+    TEST("frames sent: and the bits of those very frames");
+    EXPECT_EQ(sent.bitsInLastSecond(nowUs), uint64_t{100} * BYTES * 8);
+
+    TEST("frames sent: the figures fall while the screen is still, with nobody to say so");
     EXPECT_EQ(sent.inLastSecond(nowUs + 500 * MS), 50U);
+    EXPECT_EQ(sent.bitsInLastSecond(nowUs + 500 * MS), uint64_t{50} * BYTES * 8);
     EXPECT_EQ(sent.inLastSecond(nowUs + SECOND - 1), 1U);
     EXPECT_EQ(sent.inLastSecond(nowUs + SECOND), 0U);
+    EXPECT_EQ(sent.bitsInLastSecond(nowUs + SECOND), uint64_t{0});
 
     TEST("frames sent: a frame sent while the figure is read counts");
-    sent.onFrameSent(nowUs + 2 * SECOND);
+    sent.onFrameSent(nowUs + 2 * SECOND, 5'000'000);
     EXPECT_EQ(sent.inLastSecond(nowUs + 2 * SECOND - 1), 1U);
+    EXPECT_EQ(sent.bitsInLastSecond(nowUs + 2 * SECOND), uint64_t{40'000'000});
 }
 
 void testScheduleRules() {

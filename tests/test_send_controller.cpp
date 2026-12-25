@@ -384,9 +384,11 @@ void testRandomLoss() {
     PathShape shape;
     shape.loss = 0.02;
     Simulation sim(limitsAt(60, 30 * MBPS), shape);
+    EXPECT(!sim.controller.lossMeasured(sim.nowUs));
     sim.run(20 * SECOND_US);
     EXPECT(sim.cuts.empty());
     EXPECT(sim.parityPeak > 2);
+    EXPECT(sim.controller.lossMeasured(sim.nowUs));
     EXPECT(sim.controller.lossRate(sim.nowUs) > 0.01);
     EXPECT(sim.controller.lossRate(sim.nowUs) < 0.035);
     std::printf("  frames %u, decoded %zu, repairs %u, keyframes %zu, parity peak %u\n",
@@ -422,7 +424,10 @@ void testReordering() {
     Simulation sim(limitsAt(60, 30 * MBPS), shape);
     sim.run(10 * SECOND_US);
     EXPECT(sim.cuts.empty());
+    // Measured, and none: not the same as nothing measured.
+    EXPECT(sim.controller.lossMeasured(sim.nowUs));
     EXPECT(sim.controller.lossRate(sim.nowUs) < 0.005);
+    EXPECT(!sim.controller.lossMeasured(sim.nowUs + 10 * SECOND_US));
     EXPECT(sim.viewer.decodedCount() + 1 >= sim.framesSent);
     EXPECT_EQ(sim.keyframesUs.size(), size_t{1});
 }

@@ -2276,7 +2276,13 @@ Why the screen or the sound cannot be had is a code of the port's, `PictureReaso
 `SoundReason`, and `faultOf` says whether that is for good (`notSupported`) or for now
 (`backendUnavailable`). There is one code for each reason the design has words for, in the
 order an adapter looks for them. A port that would answer differently says so
-(`setChangeCallback`), and the worker asks again.
+(`setChangeCallback`), and the worker asks again. The operator reads one reason for the
+screen and one for the sound, the first that holds (`core/screen/media_reasons.h`):
+between what is for good and what an adapter says stand two of the service's own, that
+another program holds the port and that a call on a port has not come back.
+A picture that failed to start or stopped by itself is told to the operator as the
+reason of the screen until one has run for a second; no device loses its grant for it,
+or none could try again.
 
 A sound that cannot be captured ends a stream that carries sound alone with
 `captureFailed`. A stream with a picture keeps it, and the state says that no sound

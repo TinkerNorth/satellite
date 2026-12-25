@@ -47,6 +47,8 @@ class LossWindow {
     // 0 to 1. A reordered datagram counts as lost in one report and as found in
     // the next, so the sum over the window is what counts.
     double rate(uint64_t nowUs) const noexcept;
+    // Whether any was expected in the window: without one, a rate of 0 says nothing.
+    bool measured(uint64_t nowUs) const noexcept;
 
   private:
     static constexpr size_t BUCKETS = 8;
@@ -56,6 +58,7 @@ class LossWindow {
         uint64_t expected = 0;
         int64_t lost = 0;
     };
+    static bool isRecent(const Bucket& bucket, uint64_t nowUs) noexcept;
     std::array<Bucket, BUCKETS> buckets_{};
 };
 

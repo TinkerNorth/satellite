@@ -96,6 +96,7 @@ JsonOut connectionSnapshotObj(const SessionService::ConnectionSnapshot& cs) {
     c["connectedAtEpoch"] = cs.connectedAtEpoch;
     c["epoch"] = cs.epoch;
     c["mouseControlGranted"] = cs.mouseControlGranted;
+    c["screenGranted"] = cs.screenGranted;
     c["protocolVersion"] = cs.protocolVersion;
     c["protocolCurrent"] = PROTOCOL_VERSION;
     // Active or NotResponding here; /api/devices covers the Paired (offline) case.

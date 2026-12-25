@@ -11,6 +11,7 @@
 #include "net/pairing_service.h"
 #include "net/routes_admin.h"
 #include "net/routes_client.h"
+#include "net/screen_json.h"
 #include "net/session_crypto.h"
 #include "config.h" // bare platform seam: resolved per-OS by the test target
 #include "crypto.h"
@@ -242,10 +243,15 @@ void testWhoMayAsk() {
     };
     allRefused();
     EXPECT_EQ(pc.host.socket.port(), uint16_t{0});
+    const auto holdsIt = [&pc] {
+        return has(pc.adminGet("/api/connections").body, R"("screenGranted":true)");
+    };
+    EXPECT(!holdsIt());
 
     TEST("the operator switches it on: the same session may ask");
     EXPECT_EQ(pc.adminPost("/api/config", R"({"allowScreen":true})").status, 200);
     EXPECT(waitUntil([&] { return phone.get().status == 200; }));
+    EXPECT(holdsIt());
     EXPECT_EQ(pc.host.epoch.current(), jsonInt(phone.get().json, "epoch"));
     pc.host.sessions.closeSessionsForDevice("a", CLOSE_REASON_KICKED);
     allRefused();
@@ -643,6 +649,25 @@ void testAppsStayPrivate() {
         EXPECT(!has(body, "canary") && !has(body, "Canary"));
     }
     EXPECT(!pc.host.log.has("anary"));
+
+    TEST("and what its owner called their speakers is for the owner alone");
+    EXPECT_EQ(jsonStr(pc.adminGet("/api/screen").json, "soundOutput"), std::string(OUTPUT_NAME));
+    EXPECT(!has(phone.get().body, OUTPUT_NAME));
+}
+
+void testUnmeasured() {
+    TEST("a figure nobody measured is left out of the operator's view; a measured 0 is there");
+    ScreenOverview view;
+    view.viewers.resize(1);
+    EXPECT(!has(satellite::jsonDump(screenOverviewJson(view)), "lossPerMillion"));
+    view.viewers[0].lossPerMillion = 0;
+    EXPECT(has(satellite::jsonDump(screenOverviewJson(view)), R"("lossPerMillion":0)"));
+
+    TEST("an app Satellite looks for is found when the PC lists one of its kind");
+    view.apps = {{{"steam", "steamBigPicture", "Steam Big Picture", false}, false}};
+    const std::string found = satellite::jsonDump(screenOverviewJson(view));
+    EXPECT(has(found, R"("name":"Steam Big Picture","found":true})"));
+    EXPECT(has(found, R"("name":"Playnite","found":false})"));
 }
 
 void testPortChange() {
@@ -680,11 +705,20 @@ void testTheOperator() {
     const std::string viewerSaltHex = hexEncode(phone.salt.data(), phone.salt.size());
     EXPECT(has(view.body, R"("video":{"codec":"h264","width":1280,"height":720,"fps":60})"));
     EXPECT(has(view.body, R"("app":{"id":"desktop","state":"running"})"));
+    const std::string place = R"("on":"device","name":"Phone of canary-device",)"
+                              R"("deviceId":"canary-device")";
+    EXPECT(has(view.body, R"("video":{)" + place + "}"));
+    EXPECT(has(view.body, R"("audio":{)" + place + R"(,"route":"picture"})"));
+    EXPECT(has(view.body, R"("reason":"","soundReason":"")"));
+    EXPECT(has(view.body, R"("lookedFor":[)"
+                          R"({"kind":"steamBigPicture","name":"Steam Big Picture","found":false},)"
+                          R"({"kind":"playnite","name":"Playnite","found":false}])"));
+    EXPECT_EQ(jsonInt(view.json, "portInSettings"), jsonInt(view.json, "port"));
     EXPECT(!has(view.body, "salt"));
     EXPECT(!has(view.body, viewerSaltHex));
     EXPECT(!pc.host.log.has(viewerSaltHex));
     const Json viewer = view.json["viewers"][0];
-    EXPECT(jsonInt(viewer, "sentFps") > 0);
+    EXPECT(jsonInt(viewer, "sentFps") > 0 && jsonInt(viewer, "sentBitsPerSecond") > 0);
     EXPECT_EQ(jsonInt(viewer, "orderedFps"), 60L);
     EXPECT(viewer.contains("behind") && !jsonBool(viewer, "behind", true));
     EXPECT(jsonInt(view.json, "sendBufferBytes") > 0);
@@ -757,6 +791,7 @@ int main() {
         testTwoDevices();
         testEveryDoor();
         testAppsStayPrivate();
+        testUnmeasured();
         testPortChange();
         testTheOperator();
         logWriter().stop();

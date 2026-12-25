@@ -16,6 +16,7 @@
 #include "core/screen/apps_port.h"
 #include "core/screen/cast_port.h"
 #include "core/screen/keep_awake_port.h"
+#include "core/screen/media_reasons.h"
 #include "core/screen/media_socket_port.h"
 #include "core/screen/picture_port.h"
 #include "core/screen/screen_director.h"
@@ -112,13 +113,20 @@ struct ScreenOverview {
         bool opened = false;
         uint64_t bitsPerSecond = 0;
         uint32_t roundTripUs = 0;
-        uint32_t lossPerMillion = 0;
+        std::optional<uint32_t> lossPerMillion; // nothing until a report measured it
         uint64_t framesSent = 0;
         uint64_t bytesSent = 0;
         uint32_t encodeUs = 0;
-        uint32_t sentFps = 0;    // measured: the frames sent in the last second
-        uint32_t orderedFps = 0; // the most the PC orders now
+        uint32_t sentFps = 0;           // measured: the frames sent in the last second
+        uint64_t sentBitsPerSecond = 0; // measured: the bits of those frames
+        uint32_t orderedFps = 0;        // the most the PC orders now
         bool behind = false;
+    };
+    // Where the picture or the sound is.
+    struct Spot {
+        Place::Kind on = Place::Kind::None;
+        std::string name;     // the device's, or the TV's
+        std::string deviceId; // the device it is on, or the one that sent it to the TV
     };
     bool allowed = false;
     HostMediaSupport support;
@@ -126,11 +134,18 @@ struct ScreenOverview {
     std::string encoder;
     std::string unavailable;      // why, in the platform's words
     std::string soundUnavailable; // the same of the sound
+    const char* reason = "";      // why, by the code the dashboard has words for
+    const char* soundReason = "";
+    std::string soundOutput; // the device the PC plays on, by its owner's name for it
     uint16_t port = 0;
-    size_t sendBufferBytes = 0; // the socket's room, as the system gave it
+    uint16_t portInSettings = 0; // which another program may hold
+    size_t sendBufferBytes = 0;  // the socket's room, as the system gave it
     std::vector<ShownApp> apps;
     std::optional<FoundApp> app;
     bool appStarting = false;
+    Spot picture;
+    Spot sound;
+    SoundRouteKind soundRoute = SoundRouteKind::Picture;
     std::vector<Viewer> viewers;
     std::optional<CastDevice> cast;
     CastSearch castDevices;
@@ -228,6 +243,8 @@ class ScreenService final : public IScreenSessionsPort {
     // Under the lock.
     DeviceRef refOfLocked(const std::string& deviceId);
     Device* deviceOfLocked(DeviceRef ref);
+    const std::string* idOfLocked(DeviceRef ref) const;
+    ScreenOverview::Spot spotLocked(const Place& place, DeviceRef castSender) const;
     uint32_t freshStreamIdLocked() const;
     void applyLocked(const ScreenEffects& effects);
     void makeStreamLocked(const ScreenEffect& effect);
@@ -263,11 +280,15 @@ class ScreenService final : public IScreenSessionsPort {
     void watchSound();
     void answerCheck();
     ScreenCheck runCheck();
-    void failSound(int64_t code, const std::string& detail);
+    void failPicture(PictureReason reason, const std::string& detail);
+    void pictureWorks();
+    void failSound(SoundReason reason, int64_t code, const std::string& detail);
     void failStream(uint32_t stream, EndReason reason, const std::string& why);
     std::optional<Clock::time_point> nextLook();
     // Every call on a port goes through here, so one that never returns shows.
     template <typename Call> auto onPort(Call&& call);
+    bool aCallHangs() const noexcept;
+    LaneTrouble trouble() const noexcept;
     void note(LogLevel level, const std::string& message) const;
 
     ScreenPorts ports_;
@@ -293,16 +314,19 @@ class ScreenService final : public IScreenSessionsPort {
     std::string encoderName_;
     std::string unavailable_;
     std::string soundUnavailable_;
+    std::string soundOutput_;
     bool lanesUp_ = false;
     DeviceRef nextDevice_ = 1;
     std::shared_ptr<std::promise<ScreenCheck>> check_;
     std::shared_future<ScreenCheck> checkAnswer_;
 
-    std::atomic<bool> pictureSupported_{false};
-    std::atomic<bool> pictureReady_{false};
-    std::atomic<bool> soundSupported_{false};
-    std::atomic<bool> soundReady_{false};
-    std::atomic<bool> soundFailed_{false}; // until a write asks for the sound again
+    // What the ports say, and how the last start failed though they said it could be done.
+    // The picture's failure is for the operator to read, until one has worked. The sound's
+    // takes it away, until a write asks for it again.
+    std::atomic<PictureReason> pictureReason_{PictureReason::NotOnThisSystem};
+    std::atomic<PictureReason> pictureFailure_{PictureReason::None};
+    std::atomic<SoundReason> soundReason_{SoundReason::NotOnThisSystem};
+    std::atomic<SoundReason> soundFailure_{SoundReason::None};
     std::atomic<bool> portTaken_{false};
     std::atomic<bool> senderStuck_{false};
     std::atomic<int64_t> onPortSince_{0}; // steady clock ticks; 0: in no port

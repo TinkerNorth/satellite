@@ -150,6 +150,7 @@ class SendController {
     std::optional<uint64_t> capacityBps() const noexcept { return path_.capacityBps(); }
     std::optional<uint64_t> peakCapacityBps() const noexcept { return path_.peakCapacityBps(); }
     double lossRate(uint64_t nowUs) const noexcept { return loss_.rate(nowUs); }
+    bool lossMeasured(uint64_t nowUs) const noexcept { return loss_.measured(nowUs); }
     bool redundantSound(uint64_t nowUs) const noexcept {
         return limits_.wireless || loss_.rate(nowUs) > 0.0;
     }

@@ -291,6 +291,8 @@ void ScreenSender::publishStatus(ScreenLane& lane) noexcept {
     lane.status.lossPerMillion.store(
         static_cast<uint32_t>(send.schedule.controller().lossRate(nowUs) * MILLION),
         std::memory_order_relaxed);
+    lane.status.lossMeasured.store(send.schedule.controller().lossMeasured(nowUs),
+                                   std::memory_order_relaxed);
     const ViewerPace& pace = send.schedule.pace();
     const uint32_t intervalUs = pace.intervalUs();
     lane.status.orderedFps.store(send.pictureSerial != 0 ? (SECOND_US + intervalUs / 2) / intervalUs
@@ -483,7 +485,10 @@ void ScreenSender::finishFlight(ScreenLane& lane, LanePicture& picture,
     send.lastFrame = cell.frame;
     const uint64_t sentUs = lane.clockUs(Clock::now());
     send.life.onFrameSent(sentUs);
-    lane.status.sentFrames.onFrameSent(sentUs);
+    const uint32_t datagrams = flight.plan.dataShards + flight.parityShards;
+    lane.status.sentFrames.onFrameSent(
+        sentUs, flight.plan.frameBytes + flight.parityShards * flight.plan.shardBytes +
+                    datagrams * static_cast<uint32_t>(MEDIA_OVERHEAD_BYTES + VIDEO_HEADER_BYTES));
 
     count(shared_.counters.framesSent);
     count(shared_.counters.parityShardsSent, parityShards);

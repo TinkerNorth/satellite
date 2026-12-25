@@ -297,6 +297,7 @@ class SessionService {
         uint16_t epoch;
         int activeControllerCount;
         bool mouseControlGranted;
+        bool screenGranted;
         int protocolVersion;
         // Always Active or NotResponding here (an existing connection is at
         // least Active). The full enum is surfaced by /api/devices.
