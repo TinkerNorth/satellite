@@ -881,7 +881,7 @@ struct MacPicturePort::Impl {
                     break;
                 }
 
-                if ((cbInfo & kVTEncodeInfo_FrameDropped) != 0U || !cbGotBytes || annexB.empty()) {
+                if ((cbInfo & kVTEncodeInfo_FrameDropped) != 0U) {
                     sink->onLeftOut();
                     fresh = false;
                     continue;
@@ -892,7 +892,8 @@ struct MacPicturePort::Impl {
                                               Clock::now() - encodeStart)
                                               .count());
                 EncodedPicture pic;
-                pic.annexB = std::span<const uint8_t>(annexB);
+                pic.annexB =
+                    cbGotBytes ? std::span<const uint8_t>(annexB) : std::span<const uint8_t>{};
                 pic.frame = order->frame;
                 pic.refFrame = cbKeyframe ? 0U : order->refFrame;
                 pic.capturedAt = lastCapturedAt;

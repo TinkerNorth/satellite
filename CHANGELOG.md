@@ -48,6 +48,13 @@ to 5 are unchanged.
   it asks before it closes can be seen and answered.
 - A development build started with `SATELLITE_SCREEN_SOURCE=synthetic` shows a
   synthetic picture and sound, for clients to be tested against.
+- **macOS screen, sound, apps and keep-awake (development platform):** ScreenCaptureKit
+  display capture with VideoToolbox H.264/HEVC encoding (including low-latency
+  no-reorder parameter sets and software fallback when no hardware encoder exists),
+  CoreAudio Process Tap system audio excluding Satellite, `desktop` and Steam app
+  discovery (plus `-dev`-only `SATELLITE_SCREEN_SOURCE=pattern`,
+  `SATELLITE_SCREEN_DEV_APPS` and the `screen_viewer` CLI reference viewer), and
+  `IOPMAssertion` display keep-awake.
 - The screen state notice: a heartbeat may carry the screen epoch the client last
   read, and `SCREEN_STATE` (`0x0018`) names the PC's. Both are counted in Debug.
 

@@ -250,7 +250,7 @@ Linux-only suites build only there).
 |---|---|
 | Sessions and the hot path | `session_service`, `session_hot_path`, `session_topology`, `hot_table`, `lock_laws`, `tracked_mutex`, `gamepad_mux`, `receiver`, `udp_receive`, `idle_wakeups`, `input_report`, `pointer_frame`, `unknown_token_log`, `wire_stats` |
 | Wire and crypto | `session_crypto`, `pairing`, `pin_rotation`, `byte_order`, `byte_boundaries`, `hex`, `codecs`, `sony_buttons`, `descriptor_json`, `origin_guard` |
-| The PC's screen | `media_wire`, `media_crypto`, `frame_parity`, `send_controller`, `stream_life`, `screen_director`, `picture_link`, `screen_lanes`, `screen_service`, `media_reasons`, `routes_screen`, `screen_sign`, `screen_words`, `web_screen_ui` |
+| The PC's screen | `media_wire`, `media_crypto`, `frame_parity`, `send_controller`, `stream_life`, `screen_director`, `picture_link`, `screen_lanes`, `screen_service`, `media_reasons`, `routes_screen`, `screen_sign`, `screen_words`, `web_screen_ui`, `mac_bitstream`, `mac_pattern`, `mac_sound_resampler`, `mac_screen_ports` |
 | Discovery and identity | `mdns_protocol`, `mdns_rejoin`, `discovery`, `machine_id`, `network_info`, `ipv4_util`, `single_instance` |
 | Routes and the dashboard | `routes_client`, `routes_admin`, `catalog`, `status_json`, `event_stream`, `event_broadcaster`, `dashboard_contract`, `debug_ui_contract`, `update_ui_contract`, `web_ui_perf`, `httplib_idle` |
 | Configuration and logging | `config_json`, `config_store`, `config_patch`, `config_effects`, `json`, `log_queue`, `log_ring`, `log_writer`, `crash_reporting` |
@@ -2168,12 +2168,19 @@ in [contract.md](contract.md) (RUMBLE 0x0009, LIGHTBAR 0x000D).
 ## Screen
 
 The PC's screen and sound ([contract.md](contract.md), "Screen, sound and apps") run
-end to end over a synthetic picture and sound. No platform has a capture, an encoder,
-a sound source, an app list or a Cast search yet, so `host.screen.supported` is false
-everywhere and a session's request for the screen is refused with `notSupported`.
-`SATELLITE_SCREEN_SOURCE=synthetic`, set when Satellite starts, puts the synthetic
-picture and sound in their place; only a build whose version ends in `-dev` (any build
-that was given no release version) reads it (`app/screen_host.cpp`).
+end to end. On macOS, the picture, sound, app and keep-awake ports are implemented
+under `platform/macos/screen/` (ScreenCaptureKit, VideoToolbox H.264/HEVC with
+automatic software fallback, CoreAudio Process Tap excluding Satellite, `NSWorkspace`
+and `IOPMAssertion`); the Mac build remains a development platform without virtual
+controllers. Windows and Linux have no platform capture or sound source yet, so
+`host.screen.supported` is false there and a session's request for the screen is
+refused with `notSupported`. `SATELLITE_SCREEN_SOURCE=synthetic` puts the synthetic
+picture and sound in their place; on macOS, `SATELLITE_SCREEN_SOURCE=pattern` feeds a
+moving barcode test pattern through the real VideoToolbox encoder and
+`SATELLITE_SCREEN_DEV_APPS` lists colon-separated `.app` bundles (`kind: "dev"`).
+Only a build whose version ends in `-dev` reads those environment variables
+(`app/screen_host.cpp`) or builds the command-line reference viewer
+(`tools/screen_viewer/`).
 
 ### The parts
 
@@ -2197,6 +2204,7 @@ that was given no release version) reads it (`app/screen_host.cpp`).
 | JSON in and out | `net/screen_json` |
 | What the three trays show of it: which device has the screen or the sound, the item that stops both, the switch | `app/tray_screen`, `core/screen_sign` |
 | What a platform without the feature answers, and the synthetic picture and sound | `adapters/screen` |
+| macOS picture, sound, apps and keep-awake ports | `platform/macos/screen` |
 
 ### Who owns what
 

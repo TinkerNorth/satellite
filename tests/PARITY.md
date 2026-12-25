@@ -10,10 +10,10 @@ A row changes in the same pull request as the code that changes it.
 | Virtual gamepads | ViGEmBus (Xbox 360, DualShock 4) and HIDMaestro (UMDF2 personas, the DualSense, DualSense Edge and Switch Pro among them) | `/dev/uinput` | Virtual DualShock 4 through `IOHIDUserDevice`, only in a build carrying the `com.apple.developer.hid.virtual.device` entitlement. No such build has shipped: the released `satellite-macos-stub` falls back to an inert backend and answers every controller descriptor `backendUnavailable` |
 | Controller audio (the pad's microphone and speaker) | HIDMaestro's composite DualSense and DualShock 4 v2 personas, over the usbip-win2 kernel transport, behind the `controllerAudio` setting | Not available: uinput has no audio endpoint (`src/platform/linux/main.cpp`) | Not available |
 | Pointer injection past higher-integrity windows (UIAccess) | Only a signed build installed under Program Files (`docs/PACKAGING.md`, "Windows: code signing and UIAccess"); releases are unsigned today | Not applicable | Not applicable |
-| The PC's screen and sound (`hostFeatures.screen`, `screen` and `sound` in the capabilities) | The lane, the routes and the state run; there is no capture, encoder or sound source, so the grant is answered `notSupported` (`src/adapters/screen/desktop_only.h`). A `-dev` build started with `SATELLITE_SCREEN_SOURCE=synthetic` shows a synthetic picture | As on Windows | As on Windows |
-| Apps in the screen's list, and closing one | `desktop` alone, which cannot be closed | As on Windows | As on Windows |
+| The PC's screen and sound (`hostFeatures.screen`, `screen` and `sound` in the capabilities) | The lane, the routes and the state run; there is no capture, encoder or sound source, so the grant is answered `notSupported` (`src/adapters/screen/desktop_only.h`). A `-dev` build started with `SATELLITE_SCREEN_SOURCE=synthetic` shows a synthetic picture | As on Windows | Main display through ScreenCaptureKit with VideoToolbox (H.264 and HEVC, software fallback when no hardware encoder is present); system sound through a CoreAudio Process Tap excluding Satellite. A `-dev` build also accepts `SATELLITE_SCREEN_SOURCE=pattern` (a real encoded test pattern) beside `synthetic`. Remains a development platform without virtual controllers |
+| Apps in the screen's list, and closing one | `desktop` alone, which cannot be closed | As on Windows | `desktop` and Steam when installed; in `-dev` builds `SATELLITE_SCREEN_DEV_APPS` lists additional application bundles with kind `dev`, polite terminate and exit watching |
 | Casting the picture | Not implemented: the list is empty | Not implemented | Not implemented |
-| Keeping the PC awake while its picture is shown | Not implemented | Not implemented | Not implemented |
+| Keeping the PC awake while its picture is shown | Not implemented | Not implemented | `IOPMAssertionCreateWithName` (`kIOPMAssertionTypePreventUserIdleDisplaySleep`) |
 | Tray | Yes | libayatana-appindicator when present at build time; a headless loop otherwise | Yes |
 | The tray says which device shows the PC's screen or plays its sound, in the menu and the tooltip, has one item that stops both, and posts a notification when it begins | Yes; a balloon where the toast is refused | As on Windows, where there is a tray; the notification needs libnotify at build time. Without a tray only the dashboard says it | Yes |
 | Crash reporting (sentry-native) | Crashpad, with `crashpad_wer.dll` for fast-fail crashes, in a release build with a DSN | inproc backend, in a release build with a DSN | Compiled in only where a sentry-native package is found at configure time; the release's macOS job installs none, so the stub ships without it |
@@ -32,6 +32,9 @@ A row changes in the same pull request as the code that changes it.
   `MacHidGamepadAdapter::runtimeAvailable`, the macOS tray's one-time
   bundle-identifier notice and the Windows `installCrashHandler` guard. The
   HTTP servers and the PIN deadlines have an owner since 2.4.0.
+- Long-term reference (LTR) frame repair on the screen pipeline: every repair
+  that parity cannot rebuild requests a keyframe until LTR prediction is proven
+  per decoder on hardware.
 
 ## Third-party code built with its own warning policy
 

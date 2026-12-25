@@ -2566,3 +2566,43 @@ if(SATELLITE_FUZZ)
     satellite_add_media_fuzz(fuzz_media_headers headers
         src/core/screen/stream_headers.cpp src/core/screen/bitstream_vui.cpp)
 endif()
+
+# Command-line reference viewer for the media lane (development builds only).
+if(SATELLITE_VERSION_DISPLAY MATCHES "-dev$")
+    add_executable(screen_viewer
+        tools/screen_viewer/main.cpp
+        src/core/screen/media_wire.cpp
+        src/core/screen/frame_parity.cpp
+        src/core/screen/stream_headers.cpp
+        src/net/media_crypto.cpp
+        src/net/session_crypto.cpp
+        src/adapters/screen/gf_kernel.cpp
+        src/adapters/screen/mac_bitstream.cpp
+        src/adapters/screen/mac_pattern.cpp
+    )
+    target_include_directories(screen_viewer PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_include_directories(screen_viewer SYSTEM PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/lib
+    )
+    target_compile_definitions(screen_viewer PRIVATE
+        CPPHTTPLIB_OPENSSL_SUPPORT
+    )
+    if(WIN32)
+        target_compile_definitions(screen_viewer PRIVATE _WIN32_WINNT=0x0A00)
+        target_link_libraries(screen_viewer PRIVATE ws2_32 crypt32)
+    elseif(APPLE)
+        target_link_libraries(screen_viewer PRIVATE
+            "-framework CoreFoundation"
+            "-framework Security"
+        )
+    endif()
+    satellite_test_warnings(screen_viewer)
+    satellite_link_sodium(screen_viewer)
+    target_link_libraries(screen_viewer PRIVATE
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        Threads::Threads
+    )
+endif()
