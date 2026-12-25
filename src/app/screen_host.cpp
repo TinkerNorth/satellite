@@ -9,10 +9,9 @@
 
 #include <cstdlib>
 #include <string>
+#include <utility>
 
 namespace satellite::screen {
-
-namespace {
 
 std::string screenSourceFromEnvironment() {
 #ifdef _MSC_VER
@@ -28,10 +27,12 @@ std::string screenSourceFromEnvironment() {
 #endif
 }
 
-} // namespace
-
 bool usesSyntheticScreen(std::string_view version, std::string_view source) noexcept {
     return version.ends_with("-dev") && source == "synthetic";
+}
+
+bool usesPatternScreen(std::string_view version, std::string_view source) noexcept {
+    return version.ends_with("-dev") && source == "pattern";
 }
 
 ScreenHostPorts ScreenHostPorts::forThisRun() {
@@ -50,6 +51,21 @@ ScreenHostPorts ScreenHostPorts::make(bool synthetic) {
     out.apps_ = std::make_unique<DesktopOnly>();
     out.cast_ = std::make_unique<NoCast>();
     out.keepAwake_ = std::make_unique<NoKeepAwake>();
+    out.socket_ = std::make_unique<UdpMediaSocket>();
+    return out;
+}
+
+ScreenHostPorts ScreenHostPorts::fromPorts(std::unique_ptr<IPicturePort> picture,
+                                           std::unique_ptr<ISoundPort> sound,
+                                           std::unique_ptr<IAppsPort> apps,
+                                           std::unique_ptr<ICastPort> cast,
+                                           std::unique_ptr<IKeepAwakePort> keepAwake) {
+    ScreenHostPorts out;
+    out.picture_ = std::move(picture);
+    out.sound_ = std::move(sound);
+    out.apps_ = std::move(apps);
+    out.cast_ = std::move(cast);
+    out.keepAwake_ = std::move(keepAwake);
     out.socket_ = std::make_unique<UdpMediaSocket>();
     return out;
 }

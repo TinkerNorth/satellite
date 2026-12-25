@@ -11,15 +11,22 @@
 
 namespace satellite::screen {
 
-// SATELLITE_SCREEN_SOURCE=synthetic. A development build's version ends in "-dev"; a
-// release, whatever its environment says, shows a real screen or none.
+// SATELLITE_SCREEN_SOURCE=synthetic / pattern. A development build's version ends
+// in "-dev"; a release, whatever its environment says, shows a real screen or none.
 bool usesSyntheticScreen(std::string_view version, std::string_view source) noexcept;
+bool usesPatternScreen(std::string_view version, std::string_view source) noexcept;
+std::string screenSourceFromEnvironment();
 
 // Owns the ports and the socket, for as long as the screen service that uses them.
 class ScreenHostPorts {
   public:
     static ScreenHostPorts forThisRun();
     static ScreenHostPorts make(bool synthetic);
+    static ScreenHostPorts fromPorts(std::unique_ptr<IPicturePort> picture,
+                                     std::unique_ptr<ISoundPort> sound,
+                                     std::unique_ptr<IAppsPort> apps,
+                                     std::unique_ptr<ICastPort> cast,
+                                     std::unique_ptr<IKeepAwakePort> keepAwake);
 
     ScreenPorts refs() const;
 

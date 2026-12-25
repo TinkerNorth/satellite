@@ -279,6 +279,11 @@ set(SATELLITE_MAC_SOURCES
     src/platform/macos/gamepad_backend.cpp
     src/platform/macos/mac_hid_gamepad_adapter.cpp
     src/platform/macos/updater_adapter.mm
+    src/platform/macos/screen/mac_apps_port.mm
+    src/platform/macos/screen/mac_keep_awake_port.cpp
+    src/platform/macos/screen/mac_picture_port.mm
+    src/platform/macos/screen/mac_screen_host.mm
+    src/platform/macos/screen/mac_sound_port.mm
 )
 
 # Linux-only infrastructure.
@@ -569,6 +574,10 @@ elseif(APPLE)
         src/platform/macos/login_item.mm
         src/platform/macos/tray.mm
         src/platform/macos/updater_adapter.mm
+        src/platform/macos/screen/mac_apps_port.mm
+        src/platform/macos/screen/mac_picture_port.mm
+        src/platform/macos/screen/mac_screen_host.mm
+        src/platform/macos/screen/mac_sound_port.mm
         PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
     )
 
@@ -648,6 +657,14 @@ elseif(APPLE)
         # Virtual-DS4 backend: IOHIDUserDevice + CF property dictionaries.
         "-framework IOKit"
         "-framework CoreFoundation"
+        # Screen capture, hardware video encoding, and CoreAudio process tap.
+        "-framework ScreenCaptureKit"
+        "-framework VideoToolbox"
+        "-framework CoreMedia"
+        "-framework CoreVideo"
+        "-framework CoreAudio"
+        "-framework AudioToolbox"
+        "-framework CoreGraphics"
     )
 
     target_compile_options(satellite PRIVATE -Wall -Wextra)
@@ -2184,6 +2201,44 @@ if(APPLE)
         "-framework CoreFoundation"
     )
     add_test(NAME mac_hid_lockfree COMMAND test_mac_hid_lockfree)
+
+    add_executable(test_mac_screen_ports
+        tests/test_mac_screen_ports.mm
+        src/app/screen_host.cpp
+        src/platform/macos/screen/mac_apps_port.mm
+        src/platform/macos/screen/mac_keep_awake_port.cpp
+        src/platform/macos/screen/mac_picture_port.mm
+        src/platform/macos/screen/mac_sound_port.mm
+    )
+    set_source_files_properties(
+        tests/test_mac_screen_ports.mm
+        src/platform/macos/screen/mac_apps_port.mm
+        src/platform/macos/screen/mac_picture_port.mm
+        src/platform/macos/screen/mac_sound_port.mm
+        PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
+    )
+    target_include_directories(test_mac_screen_ports PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/macos
+    )
+    satellite_test_target(test_mac_screen_ports)
+    satellite_link_opus(test_mac_screen_ports)
+    satellite_link_sodium(test_mac_screen_ports)
+    target_link_libraries(test_mac_screen_ports PRIVATE
+        Threads::Threads
+        "-framework AppKit"
+        "-framework Foundation"
+        "-framework IOKit"
+        "-framework CoreFoundation"
+        "-framework ScreenCaptureKit"
+        "-framework VideoToolbox"
+        "-framework CoreMedia"
+        "-framework CoreVideo"
+        "-framework CoreAudio"
+        "-framework AudioToolbox"
+        "-framework CoreGraphics"
+    )
+    add_test(NAME mac_screen_ports COMMAND test_mac_screen_ports)
 endif()
 
 # Exercises the Windows-only adapters that don't need a desktop session,
