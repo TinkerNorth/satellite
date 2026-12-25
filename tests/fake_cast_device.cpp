@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <csignal>
 #include <string_view>
 #include <utility>
 
@@ -30,6 +31,14 @@ namespace {
 
 uint32_t thisPc() { return parseIPv4Nbo("127.0.0.1"); }
 
+// A link can end while the other side still speaks. The program ignores the signal that a
+// system has for that, and so do both ends here.
+void ignoreBrokenPipes() {
+#ifndef _WIN32
+    must(std::signal(SIGPIPE, SIG_IGN) != SIG_ERR);
+#endif
+}
+
 sockaddr_in onThisPc(uint16_t port) {
     sockaddr_in out{};
     out.sin_family = AF_INET;
@@ -41,18 +50,18 @@ sockaddr_in onThisPc(uint16_t port) {
 uint16_t portOf(SOCKET socket) {
     sockaddr_in at{};
     socklen_t size = sizeof(at);
-    EXPECT(::getsockname(socket, reinterpret_cast<sockaddr*>(&at), &size) == 0);
+    must(::getsockname(socket, reinterpret_cast<sockaddr*>(&at), &size) == 0);
     return ntohs(at.sin_port);
 }
 
 net::SslContextHandle serverContext(const Bytes& certificate, EVP_PKEY* key, bool old) {
     net::SslContextHandle out(SSL_CTX_new(TLS_server_method()));
-    EXPECT(SSL_CTX_use_certificate_ASN1(out.get(), static_cast<int>(certificate.size()),
-                                        certificate.data()) == 1);
-    EXPECT(SSL_CTX_use_PrivateKey(out.get(), key) == 1);
+    must(SSL_CTX_use_certificate_ASN1(out.get(), static_cast<int>(certificate.size()),
+                                      certificate.data()) == 1);
+    must(SSL_CTX_use_PrivateKey(out.get(), key) == 1);
     SSL_CTX_set_mode(out.get(),
                      SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
-    if (old) EXPECT(SSL_CTX_set_max_proto_version(out.get(), TLS1_2_VERSION) == 1);
+    if (old) must(SSL_CTX_set_max_proto_version(out.get(), TLS1_2_VERSION) == 1);
     return out;
 }
 
@@ -89,7 +98,7 @@ const std::pair<std::string_view, const char*> SPACES[] = {
 uint16_t quietPort() {
     const SOCKET probe = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     const sockaddr_in at = onThisPc(0);
-    EXPECT(::bind(probe, reinterpret_cast<const sockaddr*>(&at), sizeof(at)) == 0);
+    must(::bind(probe, reinterpret_cast<const sockaddr*>(&at), sizeof(at)) == 0);
     const uint16_t port = portOf(probe);
     closesocket(probe);
     return port;
@@ -103,13 +112,14 @@ FakeTv::Link::~Link() {
 FakeTv::FakeTv(const Keys& keys, uint16_t mdnsPort, Habits habits)
     : keys_(keys), habits_(std::move(habits)), group_(mdnsPort),
       context_(serverContext(certificate(), keys.link.get(), habits_.oldTls)) {
+    ignoreBrokenPipes();
     SSL_CTX_set_client_hello_cb(context_.get(), countHello, &hellos_);
     running_ = habits_.runsReceiver;
-    EXPECT(group_.open({thisPc()}));
+    must(group_.open({thisPc()}));
     listener_ = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     const sockaddr_in at = onThisPc(0);
-    EXPECT(::bind(listener_, reinterpret_cast<const sockaddr*>(&at), sizeof(at)) == 0);
-    EXPECT(::listen(listener_, 4) == 0 && netSetNonBlocking(listener_, true));
+    must(::bind(listener_, reinterpret_cast<const sockaddr*>(&at), sizeof(at)) == 0);
+    must(::listen(listener_, 4) == 0 && netSetNonBlocking(listener_, true));
     port_ = portOf(listener_);
     thread_ = std::thread([this] { run(); });
 }
@@ -160,7 +170,7 @@ void FakeTv::say(Bytes raw) {
 void FakeTv::renegotiate() {
     post([this] {
         if (!link_) return;
-        EXPECT(SSL_renegotiate(link_->tls.get()) == 1);
+        must(SSL_renegotiate(link_->tls.get()) == 1);
         SSL_do_handshake(link_->tls.get());
     });
 }
@@ -225,15 +235,11 @@ void FakeTv::announce() {
 void FakeTv::accept() {
     const SOCKET taken = ::accept(listener_, nullptr, nullptr);
     if (taken == INVALID_SOCKET) return;
-    EXPECT(netSetNonBlocking(taken, true));
-#ifdef SO_NOSIGPIPE
-    const int on = 1;
-    EXPECT(::setsockopt(taken, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on)) == 0);
-#endif
+    must(netSetNonBlocking(taken, true));
     link_ = std::make_unique<Link>();
     link_->socket = taken;
     link_->tls.reset(SSL_new(context_.get()));
-    EXPECT(SSL_set_fd(link_->tls.get(), static_cast<int>(taken)) == 1);
+    must(SSL_set_fd(link_->tls.get(), static_cast<int>(taken)) == 1);
     silent_ = false;
     links_++;
 }
@@ -289,7 +295,7 @@ void FakeTv::hear(const CastMessage& message) {
     const auto* const space =
         std::find_if(std::begin(SPACES), std::end(SPACES),
                      [&](const auto& one) { return one.first == message.nameSpace; });
-    EXPECT_TELLING(space != std::end(SPACES), message.nameSpace);
+    must(space != std::end(SPACES)); // it speaks where a sender has something to say
     const Json body =
         message.text() != nullptr ? Json::parse(*message.text(), nullptr, false) : Json::object();
     const std::string type = jsonStr(body, "type");
@@ -299,7 +305,7 @@ void FakeTv::hear(const CastMessage& message) {
     }
     const Json id = body.contains("requestId") ? body["requestId"] : Json();
     if (message.nameSpace == AUTH_NAMESPACE) {
-        EXPECT(message.binary() != nullptr);
+        must(message.binary() != nullptr);
         if (habits_.answersChallenge) prove(*message.binary());
     } else if (message.nameSpace == HEARTBEAT_NAMESPACE) {
         if (type == "PING") {

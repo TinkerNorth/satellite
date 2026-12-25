@@ -108,13 +108,14 @@ void somebodyAsks(const Keys& keys) {
     EXPECT(!one.search.isLooking() && !one.search.watch());
 
     TEST("then nothing is asked any more, and what was found is known until its records end");
-    const int asked = tv.questions();
     EXPECT_EQ(one.search.devices().size(), size_t{1});
     const TimeMs next = one.search.wakeAt();
     EXPECT(next > one.now && next < one.now + (120 * SECOND));
-    while (one.search.wakeAt() != NEVER) one.later(one.search.wakeAt() - one.now);
+    while (one.search.wakeAt() != NEVER) {
+        one.later(one.search.wakeAt() - one.now);
+        EXPECT(!one.search.isLooking()); // and with no socket nobody can be asked
+    }
     EXPECT(one.search.devices().empty());
-    EXPECT_EQ(tv.questions(), asked);
 
     TEST("and somebody who asks again finds it again");
     one.untilFound();

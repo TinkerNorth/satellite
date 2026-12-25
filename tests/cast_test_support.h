@@ -10,7 +10,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <iostream>
 #include <optional>
+#include <source_location>
 #include <string>
 #include <string_view>
 
@@ -41,6 +44,15 @@ inline Bytes operator+(const Bytes& a, const Bytes& b) {
     Bytes out = a;
     out.insert(out.end(), b.begin(), b.end());
     return out;
+}
+
+// What a test stands on, such as its certificates or the device it talks to: without it there
+// is nothing to go on with. For any thread, where EXPECT and its counters are the main one's.
+inline void must(bool holds, const std::source_location where = std::source_location::current()) {
+    if (holds) return;
+    std::cerr << "  FAIL: this test cannot go on: " << where.file_name() << ":" << where.line()
+              << "\n";
+    std::abort();
 }
 
 // The value a test goes on with; a missing one is a failure, and an empty value.

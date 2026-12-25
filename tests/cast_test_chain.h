@@ -38,7 +38,7 @@ using DigestKind = const EVP_MD* (*)();
 
 inline net::KeyHandle makeKey(unsigned bits = 2048) {
     net::KeyHandle key(EVP_RSA_gen(bits));
-    EXPECT(key != nullptr);
+    must(key != nullptr);
     return key;
 }
 
@@ -47,8 +47,8 @@ inline Bytes signedWith(EVP_PKEY* key, DigestKind digest, ByteView data) {
     const net::OpensslHandle<EVP_MD_CTX, EVP_MD_CTX_free> context(EVP_MD_CTX_new());
     auto size = static_cast<size_t>(EVP_PKEY_get_size(key));
     Bytes out(size);
-    EXPECT(EVP_DigestSignInit(context.get(), nullptr, digest(), nullptr, key) == 1);
-    EXPECT(EVP_DigestSign(context.get(), out.data(), &size, data.data(), data.size()) == 1);
+    must(EVP_DigestSignInit(context.get(), nullptr, digest(), nullptr, key) == 1);
+    must(EVP_DigestSign(context.get(), out.data(), &size, data.data(), data.size()) == 1);
     out.resize(size);
     return out;
 }
@@ -57,10 +57,10 @@ inline Bytes signedWith(EVP_PKEY* key, DigestKind digest, ByteView data) {
 inline Bytes hashOfKey(EVP_PKEY* key) {
     unsigned char* encoded = nullptr;
     const int size = i2d_PUBKEY(key, &encoded);
-    EXPECT(size > 0);
+    must(size > 0);
     Bytes hash(32);
-    EXPECT(EVP_Digest(encoded, static_cast<size_t>(size), hash.data(), nullptr, EVP_sha256(),
-                      nullptr) == 1);
+    must(EVP_Digest(encoded, static_cast<size_t>(size), hash.data(), nullptr, EVP_sha256(),
+                    nullptr) == 1);
     OPENSSL_free(encoded);
     return hash;
 }
@@ -78,13 +78,12 @@ inline void nameIt(X509* certificate, const std::string& subject, const std::str
     const auto named = [](const std::string& text) {
         NameHandle name(X509_NAME_new());
         const auto* bytes = reinterpret_cast<const unsigned char*>(text.data());
-        EXPECT(text.empty() ||
-               X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_UTF8, bytes,
-                                          static_cast<int>(text.size()), -1, 0) == 1);
+        must(text.empty() || X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_UTF8, bytes,
+                                                        static_cast<int>(text.size()), -1, 0) == 1);
         return name;
     };
-    EXPECT(X509_set_subject_name(certificate, named(subject).get()) == 1);
-    EXPECT(X509_set_issuer_name(certificate, named(issuer).get()) == 1);
+    must(X509_set_subject_name(certificate, named(subject).get()) == 1);
+    must(X509_set_issuer_name(certificate, named(issuer).get()) == 1);
 }
 
 // A certificate for `key`, signed by `issuerKey`, as DER.
@@ -92,40 +91,40 @@ inline Bytes issue(const Recipe& recipe, EVP_PKEY* key, const std::string& issue
                    EVP_PKEY* issuerKey) {
     const net::X509Handle out(X509_new());
     X509* certificate = out.get();
-    EXPECT(X509_set_version(certificate, 2) == 1); // X.509 v3
-    EXPECT(ASN1_INTEGER_set_uint64(X509_get_serialNumber(certificate), recipe.serial) == 1);
+    must(X509_set_version(certificate, 2) == 1); // X.509 v3
+    must(ASN1_INTEGER_set_uint64(X509_get_serialNumber(certificate), recipe.serial) == 1);
     const auto from = static_cast<time_t>(recipe.dates.fromS);
     const auto until = static_cast<time_t>(recipe.dates.untilS);
-    EXPECT(ASN1_TIME_set(X509_getm_notBefore(certificate), from) != nullptr);
-    EXPECT(ASN1_TIME_set(X509_getm_notAfter(certificate), until) != nullptr);
+    must(ASN1_TIME_set(X509_getm_notBefore(certificate), from) != nullptr);
+    must(ASN1_TIME_set(X509_getm_notAfter(certificate), until) != nullptr);
     nameIt(certificate, recipe.name, issuer);
-    EXPECT(X509_set_pubkey(certificate, key) == 1);
+    must(X509_set_pubkey(certificate, key) == 1);
     const net::OpensslHandle<CONF, NCONF_free> settings(NCONF_new(nullptr));
     X509V3_CTX context{};
     X509V3_set_nconf(&context, settings.get());
     for (const auto& [nid, value] : recipe.extensions) {
         const net::OpensslHandle<X509_EXTENSION, X509_EXTENSION_free> extension(
             X509V3_EXT_nconf_nid(settings.get(), &context, nid, value.c_str()));
-        EXPECT_TELLING(extension != nullptr, recipe.name << ": " << value);
-        EXPECT(X509_add_ext(certificate, extension.get(), -1) == 1);
+        must(extension != nullptr);
+        must(X509_add_ext(certificate, extension.get(), -1) == 1);
     }
-    EXPECT(X509_sign(certificate, issuerKey, recipe.digest()) > 0);
+    must(X509_sign(certificate, issuerKey, recipe.digest()) > 0);
     const int size = i2d_X509(certificate, nullptr);
     Bytes der(static_cast<size_t>(size > 0 ? size : 0));
     unsigned char* at = der.data();
-    EXPECT(i2d_X509(certificate, &at) == size);
+    must(i2d_X509(certificate, &at) == size);
     return der;
 }
 
 inline Certificate read(const Bytes& der) {
     auto certificate = readCertificate(der);
-    EXPECT(certificate.has_value());
+    must(certificate.has_value());
     return certificate ? std::move(*certificate) : Certificate{};
 }
 
 inline std::string pemOf(const Bytes& der) {
     const satellite::net::BioHandle text(BIO_new(BIO_s_mem()));
-    EXPECT(PEM_write_bio_X509(text.get(), read(der).x509.get()) == 1);
+    must(PEM_write_bio_X509(text.get(), read(der).x509.get()) == 1);
     const char* begin = nullptr;
     const long size = BIO_get_mem_data(text.get(), &begin);
     return {begin, static_cast<size_t>(size)};
