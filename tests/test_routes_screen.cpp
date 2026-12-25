@@ -5,6 +5,7 @@
 // viewer.
 #include "app/app_state.h"
 #include "core/hex.h"
+#include "core/ipv4_util.h"
 #include "core/json.h"
 #include "core/log_writer.h"
 #include "net/pairing.h"
@@ -328,6 +329,114 @@ void testTheDocument() {
     TEST("no Cast device is found, and none is searched for");
     EXPECT_EQ(phone.get("/api/screen/targets").body,
               std::string(R"({"searching":false,"targets":[]})"));
+}
+
+void testCastDevices() {
+    TEST("the Cast devices a device may choose from, by an id and a name; not the device itself");
+    Pc pc;
+    Phone phone(pc, "a");
+    Phone tablet(pc, "b");
+    const uint32_t loopback = satellite::parseIPv4Nbo("127.0.0.1");
+    pc.host.cast.set({{4, "cast:4", "Canary TV", "Chromecast"},
+                      {5, "cast:5", "This device", "Google TV", {loopback}}});
+    pc.host.apps.set({{"dev:editor", "dev", "Editor", true}});
+    const std::string listed = R"({"searching":true,"targets":[{"id":"cast:4","kind":"cast",)"
+                               R"("name":"Canary TV","model":"Chromecast"}]})";
+    EXPECT(waitUntil([&] { return phone.get("/api/screen/targets").body == listed; }));
+    EXPECT(waitUntil([&] { return has(phone.get().body, "dev:editor"); }));
+
+    TEST("a picture is sent to one: every device reads which, and only its sender that it sent it");
+    const std::string onTv = R"({"on":"cast","target":"cast:4","name":"Canary TV",)";
+    const std::string sound = R"(,"audio":)" + onTv + R"("route":"picture"},)";
+    const std::string bySelf = R"("video":)" + onTv + R"("sentBy":"self"})" + sound;
+    const std::string byOther = R"("video":)" + onTv + R"("sentBy":"other"})" + sound;
+    const std::string showOnTv = R"({"app":"desktop","video":"cast:4","audio":"picture"})";
+    const Answer sent = phone.put(showOnTv);
+    EXPECT_TELLING(sent.status == 200 && has(sent.body, bySelf), sent.body);
+    EXPECT(!sent.json.contains("stream"));
+    EXPECT(has(tablet.get().body, byOther));
+
+    TEST("the other device picks another app there: the picture is still not its own");
+    EXPECT(has(tablet.put(R"({"app":"dev:editor","video":"cast:4","audio":"picture"})").body,
+               byOther));
+    EXPECT(has(phone.get().body, bySelf));
+
+    TEST("it sends the picture there itself: now it is");
+    EXPECT(
+        has(tablet.put(R"({"app":"dev:editor","video":"cast:4","audio":"picture"})").body, bySelf));
+    EXPECT(has(phone.get().body, byOther));
+    EXPECT(has(phone.get().body, R"("ended":null)"));
+
+    TEST("one that cannot prove itself: its sender reads viewerFailed, and nobody else does");
+    pc.host.cast.fail(4, EndReason::ViewerFailed, satellite::cast::CastTrouble::NotProven);
+    EXPECT(has(tablet.get().body, R"("ended":{"reason":"viewerFailed","what":"picture",)"));
+    EXPECT(has(phone.get().body, R"("video":{"on":"none"},)"));
+    EXPECT(has(phone.get().body, R"("ended":null)"));
+
+    TEST("one that is not seen any more is no target: 404");
+    pc.host.cast.set({});
+    EXPECT(waitUntil([&] { return !has(phone.get("/api/screen/targets").body, "cast:4"); }));
+    const Answer gone = phone.put(showOnTv);
+    EXPECT_EQ(gone.status, 404);
+    EXPECT_EQ(gone.body, std::string(R"({"error":"unknownTarget"})"));
+}
+
+void testCastForTheOperator() {
+    TEST("the operator reads which TV shows the picture, and what is known of it there");
+    Pc pc;
+    const Phone phone(pc, "a");
+    const auto operatorReads = [&pc](const std::string& part) {
+        const auto reads = [&] { return has(pc.adminGet("/api/screen").body, part); };
+        EXPECT_TELLING(waitUntil(reads), part << " in " << pc.adminGet("/api/screen").body);
+    };
+    pc.host.cast.set({{4, "cast:4", "Canary TV", "Chromecast"}});
+    EXPECT(waitUntil([&] { return has(phone.get("/api/screen/targets").body, "cast:4"); }));
+    operatorReads(R"("cast":null,"castEnded":null,"castBlocked":false,"castDevices":[{"id":)");
+    EXPECT_EQ(phone.put(R"({"app":"desktop","video":"cast:4","audio":"picture"})").status, 200);
+    const std::string tv = R"("cast":{"id":"cast:4","kind":"cast","name":"Canary TV",)"
+                           R"("model":"Chromecast","state":)";
+    operatorReads(tv + R"("starting","figures":{}},)");
+    CastPicture picture;
+    picture.standing = satellite::cast::CastStanding::Showing;
+    picture.display = {3840, 2160};
+    pc.host.cast.show(picture);
+    operatorReads(tv + R"("showing","display":{"width":3840,"height":2160},"figures":{}},)");
+
+    TEST("a figure is there when the receiver has given it, and only then");
+    picture.standing = satellite::cast::CastStanding::Stalled;
+    picture.display.reset();
+    picture.figures.framesPerSecond = 59.5;
+    picture.figures.framesDropped = 0;
+    pc.host.cast.show(picture);
+    operatorReads(tv + R"("stalled","figures":{"framesPerSecond":59.5,"framesDropped":0}},)");
+    picture.figures = {30.0, 4.25, 12.5, 8.0, 7, 1920, 1080, "canary/codec"};
+    pc.host.cast.show(picture);
+    const std::string numbers = R"("framesPerSecond":30.0,"decodeMs":4.25,"bufferMs":12.5,)"
+                                R"("roundTripMs":8.0,"framesDropped":7,"width":1920,)"
+                                R"("height":1080)";
+    operatorReads(R"("figures":{)" + numbers + R"(,"codec":"canary/codec"}})");
+
+    TEST("the numbers go into the diagnostics file, and no name does");
+    EXPECT(has(pc.adminGet("/api/debug").body,
+               R"("cast":{"state":"stalled","figures":{)" + numbers + "}}"));
+
+    TEST("a picture there that ended by itself: the operator reads on which, and why by a code");
+    pc.host.cast.fail(4, EndReason::ViewerFailed, satellite::cast::CastTrouble::NotProven);
+    operatorReads(R"("cast":null,"castEnded":{"name":"Canary TV","reason":"viewerFailed",)"
+                  R"("cause":"notProven","detail":"it is a test"},)");
+    EXPECT(has(pc.adminGet("/api/debug").body,
+               R"("castEnded":{"reason":"viewerFailed","cause":"notProven"})"));
+    for (const char* path : {"/api/debug", "/api/diagnostics", "/api/logs"}) {
+        EXPECT_TELLING(!has(pc.adminGet(path).body, "anary"), path);
+    }
+
+    TEST("a system that does not let this PC look for them");
+    pc.host.cast.blocked = true;
+    pc.host.cast.set({});
+    operatorReads(R"("castBlocked":true,"castDevices":[])");
+    EXPECT(waitUntil([&] {
+        return phone.get("/api/screen/targets").body == R"({"searching":false,"targets":[]})";
+    }));
 }
 
 void testClosingAnApp() {
@@ -821,6 +930,8 @@ int main() {
         testWhoMayAsk();
         testOffAndOnAgain();
         testTheDocument();
+        testCastDevices();
+        testCastForTheOperator();
         testClosingAnApp();
         testRefusedWrites();
         testWritesOfOnePart();

@@ -75,6 +75,49 @@ const char* endedWhatName(EndedWhat what) {
     return "";
 }
 
+const char* standingName(cast::CastStanding standing) {
+    switch (standing) {
+    case cast::CastStanding::Off:
+        return "off";
+    case cast::CastStanding::Starting:
+        return "starting";
+    case cast::CastStanding::Showing:
+        return "showing";
+    case cast::CastStanding::Stalled:
+        return "stalled";
+    }
+    return "";
+}
+
+// The code a page finds its words by.
+const char* troubleName(cast::CastTrouble trouble) {
+    switch (trouble) {
+    case cast::CastTrouble::Unreachable:
+        return "unreachable";
+    case cast::CastTrouble::LinkLost:
+        return "linkLost";
+    case cast::CastTrouble::NotProven:
+        return "notProven";
+    case cast::CastTrouble::LaunchRefused:
+        return "launchRefused";
+    case cast::CastTrouble::LaunchFailed:
+        return "launchFailed";
+    case cast::CastTrouble::ReceiverSilent:
+        return "receiverSilent";
+    case cast::CastTrouble::ReceiverTooOld:
+        return "receiverTooOld";
+    case cast::CastTrouble::ReceiverClosed:
+        return "receiverClosed";
+    case cast::CastTrouble::InUse:
+        return "inUse";
+    case cast::CastTrouble::LeftAtTv:
+        return "leftAtTv";
+    case cast::CastTrouble::StreamFailed:
+        return "streamFailed";
+    }
+    return "";
+}
+
 // ---- the request -------------------------------------------------------------
 
 template <typename Number>
@@ -292,6 +335,57 @@ JsonOut castDeviceJson(const CastDevice& device) {
     return j;
 }
 
+template <typename Number>
+void putKnown(JsonOut& into, const char* key, const std::optional<Number>& figure) {
+    if (figure) into[key] = *figure;
+}
+
+// Only what the receiver has measured, and only the numbers.
+JsonOut castFiguresJson(const cast::StreamFigures& figures) {
+    JsonOut j = JsonOut::object();
+    putKnown(j, "framesPerSecond", figures.framesPerSecond);
+    putKnown(j, "decodeMs", figures.decodeMs);
+    putKnown(j, "bufferMs", figures.bufferMs);
+    putKnown(j, "roundTripMs", figures.roundTripMs);
+    putKnown(j, "framesDropped", figures.framesDropped);
+    putKnown(j, "width", figures.width);
+    putKnown(j, "height", figures.height);
+    return j;
+}
+
+JsonOut castPictureJson(const CastPicture& picture) {
+    JsonOut j;
+    j["state"] = standingName(picture.standing);
+    if (picture.display) {
+        j["display"]["width"] = picture.display->width;
+        j["display"]["height"] = picture.display->height;
+    }
+    j["figures"] = castFiguresJson(picture.figures);
+    return j;
+}
+
+JsonOut castInUseJson(const CastDevice& device, const CastPicture& picture) {
+    JsonOut j = castDeviceJson(device);
+    j.update(castPictureJson(picture));
+    if (!picture.figures.codec.empty()) j["figures"]["codec"] = picture.figures.codec;
+    return j;
+}
+
+JsonOut castEndedJson(const ScreenOverview::CastFailure& failure) {
+    JsonOut j;
+    j["reason"] = endReasonName(failure.reason);
+    j["cause"] = troubleName(failure.trouble);
+    return j;
+}
+
+JsonOut namedCastEndedJson(const ScreenOverview::CastFailure& failure) {
+    JsonOut j;
+    j["name"] = failure.name;
+    j.update(castEndedJson(failure));
+    j["detail"] = failure.why;
+    return j;
+}
+
 JsonOut sourceJson(const HostScreen& screen) {
     JsonOut j;
     j["width"] = screen.width;
@@ -391,6 +485,7 @@ JsonOut screenStateJson(const ScreenDocument& document, const std::string& deskt
     j["apps"] = appsJson(document.apps, desktopName);
     j["app"] = currentAppJson(document.app, view.appStarting);
     j["video"] = placeJson(view.video, document.cast);
+    if (view.video == Where::Cast) j["video"]["sentBy"] = view.castIsOwn ? "self" : "other";
     j["audio"] = placeJson(view.audio, document.cast);
     j["audio"]["route"] = routeName(view.soundRoute);
     if (view.stream) j["stream"] = streamJson(document);
@@ -434,7 +529,12 @@ JsonOut screenOverviewJson(const ScreenOverview& overview) {
         j["viewers"].push_back(viewerJson(viewer));
     }
     j["cast"] = nullptr;
-    if (overview.cast) j["cast"] = castDeviceJson(*overview.cast);
+    if (overview.cast && overview.castPicture) {
+        j["cast"] = castInUseJson(*overview.cast, *overview.castPicture);
+    }
+    j["castEnded"] = nullptr;
+    if (overview.castFailure) j["castEnded"] = namedCastEndedJson(*overview.castFailure);
+    j["castBlocked"] = overview.castDevices.blocked;
     j["castDevices"] = castTargetsJson(overview.castDevices)["targets"];
     return j;
 }
@@ -466,10 +566,13 @@ JsonOut screenDebugJson(ScreenService& screen) {
     j["available"] = support.screenAvailable;
     j["soundAvailable"] = support.soundAvailable;
     j["sendBufferBytes"] = screen.sendBufferBytes();
+    const ScreenOverview overview = screen.overview();
     j["streams"] = JsonOut::array();
-    for (const ScreenOverview::Viewer& viewer : screen.overview().viewers) {
+    for (const ScreenOverview::Viewer& viewer : overview.viewers) {
         j["streams"].push_back(streamFiguresJson(viewer));
     }
+    if (overview.castPicture) j["cast"] = castPictureJson(*overview.castPicture);
+    if (overview.castFailure) j["castEnded"] = castEndedJson(*overview.castFailure);
     j["lane"] = laneCountersJson(screen.counters());
     return j;
 }
