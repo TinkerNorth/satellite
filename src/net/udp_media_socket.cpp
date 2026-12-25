@@ -7,7 +7,14 @@
 #include <limits>
 #include <thread>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include "net/udp_send_batch.h"
+
+#include <qos2.h>
+
+#include <cstring>
+#include <vector>
+#else
 #include <poll.h>
 #endif
 
@@ -16,7 +23,8 @@ namespace satellite::screen {
 namespace {
 
 #ifndef _WIN32
-// DSCP AF41 (34) << 2: Wi-Fi maps it to its video class.
+// DSCP AF41 (34) << 2: Wi-Fi maps it to its video class. On Windows IP_TOS is
+// ignored by the OS; per-destination marking goes through qWAVE instead.
 constexpr int TOS_VIDEO = 0x88;
 #endif
 // What a stream has room for until its rate says otherwise.
@@ -28,6 +36,21 @@ constexpr auto ERROR_BACK_OFF = std::chrono::milliseconds(10);
 // A system whose network card is behind says so and calls the socket writable all the
 // same, so there is nothing to wait on.
 constexpr auto OUT_OF_BUFFERS_WAIT = std::chrono::microseconds(500);
+
+#ifdef _WIN32
+#ifndef UDP_SEND_MSG_SIZE
+// IPPROTO_UDP option from Windows 10 2004+ ws2ipdef.h (absent in older MinGW headers).
+constexpr int UDP_SEND_MSG_SIZE = 2;
+#endif
+constexpr size_t MAX_USO_SEGMENTS = 32;
+// Stay below the 64 KiB Windows USO send ceiling while covering typical frame bursts.
+constexpr size_t MAX_USO_TOTAL_BYTES = 60000;
+
+template <typename Fn> Fn procAddress(HMODULE module, const char* name) noexcept {
+    using Anything = void (*)();
+    return reinterpret_cast<Fn>(reinterpret_cast<Anything>(GetProcAddress(module, name)));
+}
+#endif
 
 bool setOption(SOCKET sock, int level, int name, int value) {
     return setsockopt(sock, level, name, reinterpret_cast<const char*>(&value), sizeof(value)) == 0;
@@ -65,6 +88,167 @@ sockaddr_in socketAddress(const MediaAddress& address) {
 
 } // namespace
 
+#ifdef _WIN32
+
+struct UdpMediaSocket::QwaveState {
+    using CreateHandleFn = BOOL(WINAPI*)(PQOS_VERSION, PHANDLE);
+    using CloseHandleFn = BOOL(WINAPI*)(HANDLE);
+    using AddSocketToFlowFn = BOOL(WINAPI*)(HANDLE, SOCKET, PSOCKADDR, QOS_TRAFFIC_TYPE, DWORD,
+                                            PQOS_FLOWID);
+    using RemoveSocketFromFlowFn = BOOL(WINAPI*)(HANDLE, SOCKET, QOS_FLOWID, DWORD);
+
+    struct Flow {
+        MediaAddress address;
+        QOS_FLOWID id = 0;
+    };
+
+    HMODULE module = nullptr;
+    CreateHandleFn createHandle = nullptr;
+    CloseHandleFn closeHandle = nullptr;
+    AddSocketToFlowFn addSocketToFlow = nullptr;
+    RemoveSocketFromFlowFn removeSocketFromFlow = nullptr;
+
+    HANDLE handle = nullptr;
+    std::vector<Flow> flows;
+    bool unavailable = false;
+    bool unavailableLogged = false;
+    bool flowErrorLogged = false;
+
+    ~QwaveState() {
+        if (handle != nullptr && closeHandle != nullptr) closeHandle(handle);
+        if (module != nullptr) FreeLibrary(module);
+    }
+
+    bool ensureLoaded(DWORD& outError) {
+        if (module != nullptr) return createHandle != nullptr;
+        wchar_t sysDir[MAX_PATH] = {};
+        const UINT len = GetSystemDirectoryW(sysDir, MAX_PATH);
+        if (len == 0 || len >= MAX_PATH) {
+            outError = GetLastError();
+            return false;
+        }
+        const std::wstring dllPath = std::wstring(sysDir, len) + L"\\qwave.dll";
+        module = LoadLibraryExW(dllPath.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (module == nullptr) {
+            outError = GetLastError();
+            return false;
+        }
+        createHandle = procAddress<CreateHandleFn>(module, "QOSCreateHandle");
+        closeHandle = procAddress<CloseHandleFn>(module, "QOSCloseHandle");
+        addSocketToFlow = procAddress<AddSocketToFlowFn>(module, "QOSAddSocketToFlow");
+        removeSocketFromFlow =
+            procAddress<RemoveSocketFromFlowFn>(module, "QOSRemoveSocketFromFlow");
+        if (createHandle == nullptr || closeHandle == nullptr || addSocketToFlow == nullptr ||
+            removeSocketFromFlow == nullptr) {
+            outError = ERROR_PROC_NOT_FOUND;
+            FreeLibrary(module);
+            module = nullptr;
+            createHandle = nullptr;
+            closeHandle = nullptr;
+            addSocketToFlow = nullptr;
+            removeSocketFromFlow = nullptr;
+            return false;
+        }
+        return true;
+    }
+};
+
+void UdpMediaSocket::noteOnce(bool& logged, LogLevel level, const std::string& message) {
+    if (logged || log_ == nullptr) return;
+    logged = true;
+    log_->logMsg(level, "screen", message);
+}
+
+void UdpMediaSocket::probeUso() noexcept {
+    usoEnabled_ = false;
+    wsaSendMsg_ = nullptr;
+    GUID guid = WSAID_WSASENDMSG;
+    DWORD bytes = 0;
+    const int extRc =
+        WSAIoctl(socket_, SIO_GET_EXTENSION_FUNCTION_POINTER, &guid, sizeof(guid),
+                 static_cast<void*>(&wsaSendMsg_), sizeof(wsaSendMsg_), &bytes, nullptr, nullptr);
+    if (extRc != 0 || wsaSendMsg_ == nullptr) {
+        wsaSendMsg_ = nullptr;
+        return;
+    }
+    DWORD currentSize = 0;
+    int optLen = static_cast<int>(sizeof(currentSize));
+    if (getsockopt(socket_, IPPROTO_UDP, UDP_SEND_MSG_SIZE, reinterpret_cast<char*>(&currentSize),
+                   &optLen) == 0) {
+        usoEnabled_ = true;
+    }
+}
+
+UdpMediaSocket::UsoResult UdpMediaSocket::sendBatchUso(std::span<const OutgoingDatagram> batchRun,
+                                                       const UdpSendRun& batch) noexcept {
+    std::array<WSABUF, MAX_USO_SEGMENTS> buffers{};
+    for (size_t i = 0; i < batch.count; ++i) {
+        buffers[i].buf = const_cast<CHAR*>(reinterpret_cast<const CHAR*>(batchRun[i].bytes.data()));
+        buffers[i].len = static_cast<ULONG>(batchRun[i].bytes.size());
+    }
+
+    sockaddr_in to = socketAddress(batchRun[0].to);
+    alignas(WSACMSGHDR) std::array<char, WSA_CMSG_SPACE(sizeof(DWORD))> control{};
+
+    WSAMSG msg{};
+    msg.name = reinterpret_cast<LPSOCKADDR>(&to);
+    msg.namelen = static_cast<INT>(sizeof(to));
+    msg.lpBuffers = buffers.data();
+    msg.dwBufferCount = static_cast<DWORD>(batch.count);
+    msg.Control.buf = control.data();
+    msg.Control.len = static_cast<ULONG>(control.size());
+
+    LPWSACMSGHDR cmsg = WSA_CMSG_FIRSTHDR(&msg);
+    if (cmsg == nullptr) {
+        usoEnabled_ = false;
+        return UsoResult::Unsupported;
+    }
+    cmsg->cmsg_level = IPPROTO_UDP;
+    cmsg->cmsg_type = UDP_SEND_MSG_SIZE;
+    cmsg->cmsg_len = WSA_CMSG_LEN(sizeof(DWORD));
+    const auto segSize = static_cast<DWORD>(batch.segmentSize);
+    std::memcpy(WSA_CMSG_DATA(cmsg), &segSize, sizeof(segSize));
+
+    DWORD bytesSent = 0;
+    if (wsaSendMsg_(socket_, &msg, 0, &bytesSent, nullptr, nullptr) == 0) {
+        return UsoResult::Sent;
+    }
+
+    const int error = lastSocketError();
+    if (error == WSAEWOULDBLOCK || error == WSAENOBUFS) {
+        outOfBuffers_ = (error == WSAENOBUFS);
+        return UsoResult::Full;
+    }
+    // NIC/VPN/OS rejected coalesced send; fall back permanently to plain sends on this socket.
+    usoEnabled_ = false;
+    return UsoResult::Unsupported;
+}
+
+void UdpMediaSocket::clearQwaveFlows() noexcept {
+    if (!qwave_) return;
+    if (qwave_->handle != nullptr && qwave_->removeSocketFromFlow != nullptr &&
+        socket_ != INVALID_SOCKET) {
+        for (const QwaveState::Flow& flow : qwave_->flows) {
+            qwave_->removeSocketFromFlow(qwave_->handle, socket_, flow.id, 0);
+        }
+    }
+    qwave_->flows.clear();
+    if (qwave_->handle != nullptr && qwave_->closeHandle != nullptr) {
+        qwave_->closeHandle(qwave_->handle);
+        qwave_->handle = nullptr;
+    }
+}
+
+#endif
+
+#ifdef _WIN32
+UdpMediaSocket::UdpMediaSocket(ILogPort* log) noexcept : log_(log) {}
+#else
+UdpMediaSocket::UdpMediaSocket(ILogPort* /*log*/) noexcept {}
+#endif
+
+UdpMediaSocket::~UdpMediaSocket() { UdpMediaSocket::close(); }
+
 bool UdpMediaSocket::open(uint16_t port, std::string& error) {
     close();
     const auto failed = [&](const char* step) {
@@ -91,6 +275,7 @@ bool UdpMediaSocket::open(uint16_t port, std::string& error) {
 #ifdef _WIN32
     // There is no flag for one call. receive() waits for a datagram by itself.
     if (!netSetNonBlocking(socket_, true)) return failed("non-blocking");
+    probeUso();
 #endif
     socklen_t length = sizeof(address);
     if (getsockname(socket_, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
@@ -113,6 +298,11 @@ void UdpMediaSocket::close() {
     port_.store(0, std::memory_order_release);
     sendBuffer_.store(0, std::memory_order_relaxed);
     wake_.disarm();
+#ifdef _WIN32
+    clearQwaveFlows();
+    usoEnabled_ = false;
+    wsaSendMsg_ = nullptr;
+#endif
     if (socket_ != INVALID_SOCKET) closesocket(socket_);
     socket_ = INVALID_SOCKET;
 }
@@ -217,18 +407,118 @@ SendOutcome UdpMediaSocket::send(std::span<const OutgoingDatagram> run) noexcept
         offset++;
     }
 #else
-    for (const OutgoingDatagram& datagram : run) {
-        const SendOne one = sendOne(datagram);
+    size_t index = 0;
+    while (index < run.size()) {
+#ifdef _WIN32
+        if (usoEnabled_) {
+            const UdpSendRun batch =
+                planUdpSendRun(run, index, MAX_USO_SEGMENTS, MAX_USO_TOTAL_BYTES);
+            if (batch.count >= 2) {
+                const UsoResult uso = sendBatchUso(run.subspan(index, batch.count), batch);
+                if (uso == UsoResult::Sent) {
+                    out.taken += batch.count;
+                    index += batch.count;
+                    continue;
+                }
+                if (uso == UsoResult::Full) {
+                    out.full = true;
+                    break;
+                }
+            }
+        }
+#endif
+        const SendOne one = sendOne(run[index]);
         if (one == SendOne::Full) {
             out.full = true;
             break;
         }
         if (one == SendOne::Failed) out.failed++;
         out.taken++;
+        index++;
     }
 #endif
     return out;
 }
+
+#ifdef _WIN32
+void UdpMediaSocket::setDestinations(std::span<const MediaAddress> to) {
+    if (socket_ == INVALID_SOCKET) return;
+    if (to.empty()) {
+        if (qwave_ && qwave_->handle != nullptr && qwave_->removeSocketFromFlow != nullptr) {
+            for (const QwaveState::Flow& flow : qwave_->flows) {
+                qwave_->removeSocketFromFlow(qwave_->handle, socket_, flow.id, 0);
+            }
+            qwave_->flows.clear();
+        }
+        return;
+    }
+
+    if (!qwave_) qwave_ = std::make_unique<QwaveState>();
+    if (qwave_->unavailable) return;
+
+    if (qwave_->handle == nullptr) {
+        DWORD err = 0;
+        if (!qwave_->ensureLoaded(err)) {
+            qwave_->unavailable = true;
+            noteOnce(qwave_->unavailableLogged, LogLevel::INFO,
+                     "qWave (qwave.dll) unavailable (error " + std::to_string(err) +
+                         "); media datagrams will be sent unmarked");
+            return;
+        }
+        QOS_VERSION version{1, 0};
+        if (qwave_->createHandle(&version, &qwave_->handle) == 0 || qwave_->handle == nullptr) {
+            const DWORD createErr = GetLastError();
+            qwave_->handle = nullptr;
+            qwave_->unavailable = true;
+            noteOnce(qwave_->unavailableLogged, LogLevel::INFO,
+                     "qWave QoS service unavailable (error " + std::to_string(createErr) +
+                         "); media datagrams will be sent unmarked");
+            return;
+        }
+    }
+
+    // Remove flows whose destination left the active set.
+    auto it = qwave_->flows.begin();
+    while (it != qwave_->flows.end()) {
+        const bool stillWanted = std::find(to.begin(), to.end(), it->address) != to.end();
+        if (!stillWanted) {
+            qwave_->removeSocketFromFlow(qwave_->handle, socket_, it->id, 0);
+            it = qwave_->flows.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    // Add flows for newly proven destinations (marks CS5 / DSCP 40 via AudioVideo traffic type).
+    for (const MediaAddress& addr : to) {
+        const auto already =
+            std::find_if(qwave_->flows.begin(), qwave_->flows.end(),
+                         [&addr](const QwaveState::Flow& f) { return f.address == addr; });
+        if (already != qwave_->flows.end()) continue;
+
+        sockaddr_in dest = socketAddress(addr);
+        QOS_FLOWID flowId = 0;
+        const BOOL ok =
+            qwave_->addSocketToFlow(qwave_->handle, socket_, reinterpret_cast<PSOCKADDR>(&dest),
+                                    QOSTrafficTypeAudioVideo, QOS_NON_ADAPTIVE_FLOW, &flowId);
+        if (ok != 0 && flowId != 0) {
+            qwave_->flows.push_back(QwaveState::Flow{addr, flowId});
+            continue;
+        }
+        const DWORD addErr = GetLastError();
+        noteOnce(qwave_->flowErrorLogged, LogLevel::INFO,
+                 "qWave could not mark a media flow (error " + std::to_string(addErr) +
+                     "); sending unmarked");
+        if (addErr == ERROR_SERVICE_NOT_ACTIVE) {
+            clearQwaveFlows();
+            qwave_->unavailable = true;
+            break;
+        }
+    }
+}
+#else
+void UdpMediaSocket::setDestinations(std::span<const MediaAddress> /*to*/) {}
+#endif
 
 bool UdpMediaSocket::waitForRoom(std::chrono::microseconds limit) noexcept {
     if (outOfBuffers_) {

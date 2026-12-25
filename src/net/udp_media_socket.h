@@ -3,9 +3,15 @@
 // The media lane's socket on every platform's sockets API.
 #pragma once
 
+#include "core/ports.h"
 #include "core/screen/media_socket_port.h"
 #include "net/net_compat.h"
 #include "net/receive_wake.h"
+
+#ifdef _WIN32
+#include <mswsock.h>
+#include <memory>
+#endif
 
 #include <atomic>
 #include <cstdint>
@@ -13,10 +19,14 @@
 
 namespace satellite::screen {
 
+#ifdef _WIN32
+struct UdpSendRun;
+#endif
+
 class UdpMediaSocket final : public IMediaSocket {
   public:
-    UdpMediaSocket() = default;
-    ~UdpMediaSocket() override { UdpMediaSocket::close(); }
+    explicit UdpMediaSocket(ILogPort* log = nullptr) noexcept;
+    ~UdpMediaSocket() override;
     UdpMediaSocket(const UdpMediaSocket&) = delete;
     UdpMediaSocket& operator=(const UdpMediaSocket&) = delete;
 
@@ -27,10 +37,7 @@ class UdpMediaSocket final : public IMediaSocket {
     ReceiveOutcome receive(std::span<uint8_t> into, IncomingDatagram& out) noexcept override;
     SendOutcome send(std::span<const OutgoingDatagram> run) noexcept override;
     bool waitForRoom(std::chrono::microseconds limit) noexcept override;
-    // The whole socket is marked when it opens, except on Windows, where IP_TOS does
-    // nothing and marking is asked for by destination, from the system's quality-of-service
-    // interface. That is not done, so a PC with Windows sends unmarked.
-    void setDestinations(std::span<const MediaAddress> /*to*/) override {}
+    void setDestinations(std::span<const MediaAddress> to) override;
     void setSendBuffer(size_t bytes) noexcept override;
     size_t sendBufferBytes() const noexcept override {
         return sendBuffer_.load(std::memory_order_relaxed);
@@ -40,6 +47,22 @@ class UdpMediaSocket final : public IMediaSocket {
 #ifndef __linux__
     enum class SendOne : uint8_t { Sent, Failed, Full };
     SendOne sendOne(const OutgoingDatagram& datagram) noexcept;
+#endif
+
+#ifdef _WIN32
+    enum class UsoResult : uint8_t { Sent, Full, Unsupported };
+    struct QwaveState;
+
+    void probeUso() noexcept;
+    UsoResult sendBatchUso(std::span<const OutgoingDatagram> batchRun,
+                           const UdpSendRun& batch) noexcept;
+    void clearQwaveFlows() noexcept;
+    void noteOnce(bool& logged, LogLevel level, const std::string& message);
+
+    ILogPort* log_ = nullptr;
+    LPFN_WSASENDMSG wsaSendMsg_ = nullptr;
+    bool usoEnabled_ = false; // set in open(), read/cleared on the send thread
+    std::unique_ptr<QwaveState> qwave_;
 #endif
 
     SOCKET socket_ = INVALID_SOCKET;
