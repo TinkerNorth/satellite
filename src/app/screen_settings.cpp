@@ -8,7 +8,7 @@
 bool screenAllowedFromConfig() { return g_configStore ? g_configStore->allowScreen() : false; }
 
 uint16_t screenPortFromConfig() {
-    return static_cast<uint16_t>(g_configStore->current()->screenPort);
+    return g_configStore ? g_configStore->screenPort() : static_cast<uint16_t>(DEFAULT_SCREEN_PORT);
 }
 
 uint32_t screenEpochStart() { return std::random_device{}(); }

@@ -48,7 +48,8 @@ struct CastLaneSetup {
     uint32_t audioSsrc = 0;
     std::string audioMid = "1";
     uint32_t audioPtimeMs = 20;
-    cast::RtpExtensionIds extensions;
+    cast::RtpExtensionIds videoExtensions;
+    cast::RtpExtensionIds audioExtensions;
     std::string cname = "satellite-cast";
     uint64_t ntpEpochAtStartUs = 0;
     bool sound = false;
@@ -84,9 +85,9 @@ struct CastSendState {
     };
 
     explicit CastSendState(const CastLaneSetup& setup) noexcept
-        : videoPkt({setup.videoPt, setup.videoSsrc, setup.extensions, setup.videoMid,
+        : videoPkt({setup.videoPt, setup.videoSsrc, setup.videoExtensions, setup.videoMid,
                     cast::RTP_MAX_PACKET_BYTES, setup.videoStartSeq, setup.videoStartTs}),
-          audioPkt({setup.audioPt, setup.audioSsrc, setup.extensions, setup.audioMid,
+          audioPkt({setup.audioPt, setup.audioSsrc, setup.audioExtensions, setup.audioMid,
                     setup.audioPtimeMs, setup.audioStartSeq, setup.audioStartTs}),
           feedback(setup.videoSsrc, 16'667), schedule(defaultCastLimits(), 0, {}) {}
 

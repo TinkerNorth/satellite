@@ -89,13 +89,14 @@ std::optional<EphemeralDtlsIdentity> EphemeralDtlsIdentity::generate() {
         return std::nullopt;
     }
 
-    X509_NAME* name = X509_get_subject_name(cert.get());
-    if (name == nullptr) return std::nullopt;
+    X509NameHandle name(X509_NAME_new());
+    if (!name) return std::nullopt;
     const auto* cn = reinterpret_cast<const unsigned char*>("satellite-cast");
-    if (X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, cn, -1, -1, 0) != 1) {
+    if (X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC, cn, -1, -1, 0) != 1) {
         return std::nullopt;
     }
-    if (X509_set_issuer_name(cert.get(), name) != 1) return std::nullopt;
+    if (X509_set_subject_name(cert.get(), name.get()) != 1) return std::nullopt;
+    if (X509_set_issuer_name(cert.get(), name.get()) != 1) return std::nullopt;
     if (X509_set_pubkey(cert.get(), key.get()) != 1) return std::nullopt;
     if (X509_sign(cert.get(), key.get(), EVP_sha256()) <= 0) return std::nullopt;
 

@@ -246,7 +246,7 @@ a third-party WebRTC or SCTP library:
 - **SRTP/SRTCP replay and nonce protection:** same-SSRC NACK retransmissions resend the
   exact already-protected SRTP bytes (RFC 7714 §9.1) so an AES-GCM `(SSRC, ROC, seq)`
   nonce is never reused with modified AAD; outbound SRTCP refuses 31-bit index wrap;
-  inbound SRTCP enforces a 64-packet replay window. All four Cast media wire parsers
+  inbound SRTP and SRTCP enforce a per-SSRC 16,384-packet replay window. All four Cast media wire parsers
   (`fuzz_webrtc_sdp`, `fuzz_stun_wire`, `fuzz_rtcp_wire`, `fuzz_srtp_unprotect`) run in
   the Linux libFuzzer CI job.
 

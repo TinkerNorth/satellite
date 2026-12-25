@@ -890,7 +890,10 @@ void testSenderFlightAndSocketRules() {
             }
         });
         sendBig = true;
-        EXPECT(waitUntil([&] { return s.framesSent() >= 2 && soundSent.load(); }));
+        EXPECT(waitUntil([&] {
+            return s.framesSent() >= 2 && soundSent.load() &&
+                   largeBeforeSound + largeAfterSound >= 32;
+        }));
         EXPECT_TELLING(largeBeforeSound == 0, largeBeforeSound << " parity shards beat sound");
         EXPECT_TELLING(largeAfterSound >= 32,
                        "only " << largeAfterSound << " parity shards followed sound");
@@ -947,7 +950,10 @@ void testSenderFlightAndSocketRules() {
         gap.neededCount = 1;
         gap.needed[0] = 60;
         s.viewerSocket.sendTo(s.lanes.port(), s.viewer->sealReport(gap));
-        EXPECT(waitUntil([&] { return s.lanes.counters().repairShardsSent >= 60 && soundSent; }));
+        EXPECT(waitUntil([&] {
+            return s.lanes.counters().repairShardsSent >= 60 && soundSent.load() &&
+                   largeBeforeSound + largeAfterSound >= 28;
+        }));
         EXPECT_TELLING(largeBeforeSound == 0, largeBeforeSound << " repair shards beat sound");
         EXPECT_TELLING(largeAfterSound >= 20,
                        "only " << largeAfterSound << " repair shards followed sound");

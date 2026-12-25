@@ -22,6 +22,7 @@ template <auto FREE> struct OpensslFree {
 template <typename T, auto FREE> using OpensslHandle = std::unique_ptr<T, OpensslFree<FREE>>;
 
 using X509Handle = OpensslHandle<X509, X509_free>;
+using X509NameHandle = OpensslHandle<X509_NAME, X509_NAME_free>;
 using KeyHandle = OpensslHandle<EVP_PKEY, EVP_PKEY_free>;
 using KeyContextHandle = OpensslHandle<EVP_PKEY_CTX, EVP_PKEY_CTX_free>;
 using BioHandle = OpensslHandle<BIO, BIO_free_all>;

@@ -138,7 +138,7 @@ void ScreenSender::serveOthers(const ScreenLane* flyingNative,
     }
     if (CastLane* cast = shared_.cast.load(std::memory_order_seq_cst)) {
         sendCastDtls(*cast);
-        net::SrtpSession* sealer = cast->srtpSealer.load(std::memory_order_acquire);
+        net::SrtpSession* sealer = cast->srtpSealer.load(std::memory_order_seq_cst);
         const MediaAddress to = cast->nominated.load(std::memory_order_acquire);
         if (sealer != nullptr && to.port != 0 && !cast->lost.load(std::memory_order_relaxed)) {
             sendCastSound(*cast, *sealer, to);
@@ -317,7 +317,7 @@ void ScreenSender::turnCast(CastLane& lane) noexcept {
         }
     }
 
-    net::SrtpSession* sealer = lane.srtpSealer.load(std::memory_order_acquire);
+    net::SrtpSession* sealer = lane.srtpSealer.load(std::memory_order_seq_cst);
     const MediaAddress to = lane.nominated.load(std::memory_order_acquire);
     send.askAgainUs.reset();
     if (sealer != nullptr && to.port != 0 && !lane.lost.load(std::memory_order_relaxed)) {
@@ -596,6 +596,7 @@ void ScreenSender::answerPicture(ScreenLane& lane, LanePicture& picture) noexcep
     case PictureLink::Answer::None:
         return;
     case PictureLink::Answer::Cannot:
+        send.orderedFrame = 0;
         send.schedule.controller().restart();
         return;
     case PictureLink::Answer::TooLarge:
@@ -619,6 +620,7 @@ void ScreenSender::answerPicture(ScreenLane& lane, LanePicture& picture) noexcep
         sendFrame(lane, picture, *cell);
         return;
     }
+    send.orderedFrame = 0;
     count(shared_.counters.framesSkipped);
     lane.status.encodeUs.store(cell->encodeUs, std::memory_order_relaxed);
     picture.link.ring().take();
@@ -631,6 +633,7 @@ void ScreenSender::continueFlight(ScreenLane& lane, LanePicture& picture) noexce
     if (cell == nullptr || send.life.state() != LifeState::Live || !send.address.proven()) {
         send.pacedFlight.reset();
         send.deferredReport.reset();
+        send.orderedFrame = 0;
         if (cell != nullptr) picture.link.ring().take();
         count(shared_.counters.framesSkipped);
         return;
@@ -670,6 +673,7 @@ void ScreenSender::answerCastPicture(CastLane& lane, LanePicture& picture, net::
     case PictureLink::Answer::None:
         return;
     case PictureLink::Answer::Cannot:
+        send.orderedFrame = 0;
         send.schedule.controller().restart();
         return;
     case PictureLink::Answer::TooLarge:
@@ -738,16 +742,20 @@ void ScreenSender::orderCastPicture(CastLane& lane, LanePicture& picture) noexce
 
 void ScreenSender::refuse(ScreenLane& lane, LanePicture& picture,
                           SendController::Refused why) noexcept {
-    SendController& controller = lane.send.get().schedule.controller();
+    LaneSendState& send = lane.send.get();
+    SendController& controller = send.schedule.controller();
     controller.onFrameRefused(why, lane.clockUs(Clock::now()));
+    send.orderedFrame = 0;
     count(shared_.counters.framesSkipped);
     if (controller.encoderFailed()) picture.link.giveUp();
 }
 
 void ScreenSender::refuseCast(CastLane& lane, LanePicture& picture,
                               SendController::Refused why) noexcept {
-    SendController& controller = lane.send.get().schedule.controller();
+    CastSendState& send = lane.send.get();
+    SendController& controller = send.schedule.controller();
     controller.onFrameRefused(why, lane.clockUs(Clock::now()));
+    send.orderedFrame = 0;
     count(shared_.counters.framesSkipped);
     if (controller.encoderFailed()) picture.link.giveUp();
 }
@@ -998,15 +1006,21 @@ void ScreenSender::sendRepair(ScreenLane& lane, const RepairOrder& order) noexce
         flags = bits::lowByte(bits::u32(VIDEO_FLAG_REPAIR) | VIDEO_FLAG_KEYFRAME);
     }
     const Flight flight{*cell, order.flight.plan, order.flight.parityShards, flags};
+    uint32_t pendingRepairs = 0;
     for (uint32_t block = 0; block < flight.plan.blocks; block++) {
         const ParityRun& run = order.blocks[block];
         for (uint32_t i = 0; i < run.count; i++) {
             addParity(lane, flight, block, run.firstRow + i);
-            count(shared_.counters.repairShardsSent);
-            if (batched_ == 0) serveOthers(&lane, nullptr);
+            pendingRepairs++;
+            if (batched_ == 0) {
+                count(shared_.counters.repairShardsSent, pendingRepairs);
+                pendingRepairs = 0;
+                serveOthers(&lane, nullptr);
+            }
         }
     }
     flush();
+    count(shared_.counters.repairShardsSent, pendingRepairs);
 }
 
 size_t ScreenSender::encodeShardHeader(const ScreenLane& lane, const Flight& flight,

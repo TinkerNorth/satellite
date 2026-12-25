@@ -694,8 +694,8 @@ std::optional<std::vector<uint8_t>> patchH264SpsLowLatency(std::span<const uint8
     writer.writeUe(state.maxBitsPerMbDenom);
     writer.writeUe(state.log2MaxMvLengthH);
     writer.writeUe(state.log2MaxMvLengthV);
-    writer.writeUe(0U);                                              // max_num_reorder_frames = 0
-    writer.writeUe(std::min<uint32_t>(1U, state.info.maxRefFrames)); // <= max_num_ref_frames
+    writer.writeUe(0U);                      // max_num_reorder_frames = 0
+    writer.writeUe(state.info.maxRefFrames); // H.264 Annex E.2.1: >= max_num_ref_frames
     writer.writeRbspTrailingBits();
 
     const std::vector<uint8_t> escaped = rbspToNal(writer.bytes());

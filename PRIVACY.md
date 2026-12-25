@@ -54,7 +54,9 @@ port, the screen port, autostart, discovery broadcast, the network interface,
 the controller audio switches, the *Allow screen and sound* switch, the
 *Share crash reports* switch, update preferences) and the list of paired Dish
 clients: each one's name, its public key and the pairing secret Satellite
-derived with it. Nothing in it is uploaded anywhere.
+derived with it. On Linux Wayland, it also keeps the system's screen-picker
+restore token (`screenRestoreToken`) so your desktop does not have to ask which
+display to share every time. Nothing in it is uploaded anywhere.
 
 **Logs.** A rolling log of what Satellite is doing (pairings, sessions,
 errors, and that a picture or a sound began or ended, never what was in it or
@@ -133,10 +135,6 @@ the sound, the tray and the Dashboard name it, and the tray posts a
 notification when it begins. *Stop*, in either place, ends both everywhere.
 So does turning the switch off, which also refuses the next request.
 Unpairing a device ends what it has and lets it ask no more.
-
-**Not in this version.** On Linux Satellite can send neither the screen nor
-the sound, and the switch stays off there. It cannot put the picture on a TV
-with Google Cast. This policy changes before either does.
 
 **Cast devices.** While a paired Dish app looks for a TV, and while a picture is
 on one, Satellite asks your network which Cast devices it has (mDNS). It stops a
@@ -278,8 +276,10 @@ last output a game sent), the connected Dish apps as "Host 1", "Host 2" with
 their protocol version and link state, the counters the Debug page shows, the
 backends' status, your settings, and the last 500 log lines.
 
-**What it never holds:** pairing keys, pairing secrets or PINs (a pairing key
-in a log line is replaced by "[redacted]"), IP addresses (log lines have IPv4
+**What it never holds:** pairing keys, pairing secrets, PINs or the Linux
+Wayland screen-picker restore token (`screenRestoreToken`) (each is omitted
+from the exported settings, and any occurrence in a log line is replaced by
+"[redacted]"), IP addresses (log lines have IPv4
 and IPv6 addresses masked), the network interface you chose, the names of your
 Cast devices (no log line has them), the names or ids
 of your Dish apps and devices (log lines have them replaced by "Host 1",

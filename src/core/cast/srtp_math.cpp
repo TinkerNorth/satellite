@@ -38,7 +38,7 @@ EstimatedSrtpIndex estimateSrtpIndex(uint16_t seq, uint32_t roc, uint16_t sL) no
     const auto sLSigned = static_cast<int32_t>(sL);
     uint32_t v = roc;
     if (sLSigned < 32768) {
-        if (seqSigned - sLSigned > 32768) v = roc - 1U;
+        if (seqSigned - sLSigned > 32768 && roc > 0) v = roc - 1U;
     } else {
         if (sLSigned - 32768 > seqSigned) v = roc + 1U;
     }

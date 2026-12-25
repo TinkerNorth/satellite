@@ -121,6 +121,12 @@ class CastFeedbackAdapter {
     uint8_t lastFirSeq_ = 0;
     bool pendingKeyframe_ = false;
 
+    // Constant peer-TWCC-to-host clock shift and RR baseline so RR and TWCC
+    // feed PathWait in one wrap-safe clock domain with zero domain jumps.
+    std::optional<uint32_t> twccClockShift_;
+    std::optional<uint32_t> rrBaselineRtt_;
+    bool twccCameFirst_ = false;
+
     // Receiver-reported decoder pace state (from STREAM_METRICS).
     bool draining_ = false;
     uint64_t drainUntilUs_ = 0;

@@ -45,6 +45,8 @@ class CastWebRtcPeer {
     static constexpr uint8_t TWCC_EXT_ID = 5;
     static constexpr uint8_t PLAYOUT_EXT_ID = 6;
     static constexpr uint8_t MID_EXT_ID = 3;
+    static constexpr uint8_t AUDIO_TWCC_EXT_ID = 7;
+    static constexpr uint8_t AUDIO_MID_EXT_ID = 4;
 
     CastWebRtcPeer() {
         auto id = net::EphemeralDtlsIdentity::generate();
@@ -92,6 +94,8 @@ class CastWebRtcPeer {
     std::atomic<uint32_t> idrKeyframes{0};
     std::atomic<uint32_t> keyframesWithParamSets{0};
     std::atomic<uint32_t> audioPackets{0};
+    std::atomic<uint32_t> audioExtMatches{0};
+    std::atomic<uint32_t> audioExtMismatches{0};
     std::atomic<uint32_t> senderReports{0};
     std::atomic<uint32_t> nackRepaired{0};
     std::atomic<uint32_t> nackDuplicateArrivals{0};
@@ -156,10 +160,10 @@ class CastWebRtcPeer {
                "\r\n"
                "a=setup:actpass\r\n"
                "a=mid:1\r\n"
-               "a=extmap:5 " +
+               "a=extmap:7 " +
                std::string(EXT_URI_TWCC) +
                "\r\n"
-               "a=extmap:3 " +
+               "a=extmap:4 " +
                std::string(EXT_URI_MID) +
                "\r\n"
                "a=recvonly\r\n"
@@ -593,7 +597,8 @@ class CastWebRtcPeer {
             if (hLen == 0 || hLen >= plainLen) continue;
 
             // Extract TWCC sequence number from RFC 8285 1-byte header extension if present.
-            if (const auto twcc = extractTwccSeq(std::span(*pkt).first(hLen))) {
+            const uint8_t expectedTwccId = ptRaw == AUDIO_PT ? AUDIO_TWCC_EXT_ID : TWCC_EXT_ID;
+            if (const auto twcc = extractTwccSeq(std::span(*pkt).first(hLen), expectedTwccId)) {
                 const int64_t arrivalUs =
                     std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - startClock)
                         .count();
@@ -626,12 +631,47 @@ class CastWebRtcPeer {
                 }
                 if (((*pkt)[1] & 0x80U) != 0U) videoFrames++;
             } else if (ptRaw == AUDIO_PT) {
+                if (hasExactAudioExtensions(std::span(*pkt).first(hLen))) {
+                    audioExtMatches++;
+                } else {
+                    audioExtMismatches++;
+                }
                 audioPackets++;
             }
         }
     }
 
-    static std::optional<uint16_t> extractTwccSeq(std::span<const uint8_t> hdr) noexcept {
+    static bool hasExactAudioExtensions(std::span<const uint8_t> hdr) noexcept {
+        if (hdr.size() < 16 || (hdr[0] & 0x10U) == 0U) return false;
+        const size_t csrcBytes = (static_cast<size_t>(hdr[0]) & 0x0FU) * 4U;
+        size_t pos = 12 + csrcBytes;
+        if (pos + 4 > hdr.size()) return false;
+        if (bits::loadBe16(hdr.data() + pos) != 0xBEDEU) return false;
+        const size_t extEnd =
+            pos + 4 + static_cast<size_t>(bits::loadBe16(hdr.data() + pos + 2)) * 4U;
+        pos += 4;
+        bool sawTwcc = false;
+        bool sawMid = false;
+        while (pos < extEnd && pos < hdr.size()) {
+            const uint8_t b = hdr[pos++];
+            if (b == 0) continue;
+            const auto id = static_cast<uint8_t>(b >> 4U);
+            const size_t len = (static_cast<size_t>(b) & 0x0FU) + 1U;
+            if (pos + len > hdr.size()) return false;
+            if (id == AUDIO_TWCC_EXT_ID && len == 2) {
+                sawTwcc = true;
+            } else if (id == AUDIO_MID_EXT_ID) {
+                sawMid = true;
+            } else {
+                return false;
+            }
+            pos += len;
+        }
+        return sawTwcc && sawMid;
+    }
+
+    static std::optional<uint16_t> extractTwccSeq(std::span<const uint8_t> hdr,
+                                                  uint8_t twccExtId) noexcept {
         if (hdr.size() < 16 || (hdr[0] & 0x10U) == 0U) return std::nullopt;
         const size_t csrcBytes = (static_cast<size_t>(hdr[0]) & 0x0FU) * 4U;
         size_t pos = 12 + csrcBytes;
@@ -646,7 +686,7 @@ class CastWebRtcPeer {
             const auto id = static_cast<uint8_t>(b >> 4U);
             const size_t len = (static_cast<size_t>(b) & 0x0FU) + 1U;
             if (pos + len > hdr.size()) break;
-            if (id == TWCC_EXT_ID && len == 2) return bits::loadBe16(hdr.data() + pos);
+            if (id == twccExtId && len == 2) return bits::loadBe16(hdr.data() + pos);
             pos += len;
         }
         return std::nullopt;

@@ -149,7 +149,7 @@ void ScreenReceiver::takeCastSrtcp(std::span<uint8_t> datagram, const MediaAddre
     CastLane* lane = shared_.cast.load(std::memory_order_seq_cst);
     if (lane == nullptr) return count(shared_.counters.refusedUnknownStream);
     if (!lane->ice.get().acceptsPeer(from)) return count(shared_.counters.refusedUnknownStream);
-    net::SrtpSession* opener = lane->srtcpOpener.load(std::memory_order_acquire);
+    net::SrtpSession* opener = lane->srtcpOpener.load(std::memory_order_seq_cst);
     if (opener == nullptr) return count(shared_.counters.refusedTag);
     const size_t plainLen = opener->unprotectRtcp(datagram, datagram.size());
     if (plainLen == 0) return count(shared_.counters.refusedTag);

@@ -361,6 +361,21 @@ void testConsentAndChangeCallback() {
     EXPECT_EQ(host.picture.consentCalls.load(), 2U);
     EXPECT_TELLING(checked.ok(), checkStepName(checked.failedStep) << ": " << checked.detail);
 
+    TEST("check waits past checkAnswersWithin while interactive consent dialog is open");
+    {
+        ScreenWaits waits;
+        waits.checkAnswersWithin = 3s;
+        waits.consentAnswersWithin = 10s;
+        ScreenHostFixture slowConsentHost({}, waits);
+        slowConsentHost.picture.notPermitted = true;
+        slowConsentHost.picture.consentDelayMs = 3300;
+        slowConsentHost.screen.start();
+        const ScreenCheck slowChecked = slowConsentHost.screen.check();
+        EXPECT_EQ(slowConsentHost.picture.consentCalls.load(), 1U);
+        EXPECT_TELLING(slowChecked.ok(), checkStepName(slowChecked.failedStep)
+                                             << ": " << slowChecked.reason);
+    }
+
     ScreenDevice phone(host, "a");
     const uint32_t before = changes.load();
     EXPECT(phone.play() == ScreenAnswer::Ok);

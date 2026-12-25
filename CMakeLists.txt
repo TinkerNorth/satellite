@@ -187,6 +187,20 @@ set(SATELLITE_SCREEN_LANE_SOURCES
     src/net/udp_media_socket.cpp
 )
 
+# Cast WebRTC media subset referenced directly by screen_lanes / screen_sender /
+# screen_receiver (kept separate so standalone lockstats targets compiling
+# SATELLITE_SCREEN_LANE_SOURCES without satellite_test_shared link cleanly).
+set(SATELLITE_CAST_MEDIA_SOURCES
+    src/core/cast/cast_feedback.cpp
+    src/core/cast/ice_lite.cpp
+    src/core/cast/rtcp_wire.cpp
+    src/core/cast/rtp_packetizer.cpp
+    src/core/cast/sha1_hmac.cpp
+    src/core/cast/srtp_math.cpp
+    src/core/cast/stun_wire.cpp
+    src/net/srtp_session.cpp
+)
+
 # Currently-shared infrastructure (to be ported to POSIX in Stage 3).
 set(SATELLITE_NET_SOURCES
     src/net/receiver.cpp
@@ -1882,6 +1896,7 @@ if(WIN32)
             src/app/audio_settings.cpp
             src/app/screen_settings.cpp
             ${SATELLITE_SCREEN_LANE_SOURCES}
+            ${SATELLITE_CAST_MEDIA_SOURCES}
             ${SATELLITE_SCREEN_ADAPTER_SOURCES}
             ${SATELLITE_SCREEN_CORE_SOURCES}
             src/adapters/screen/gf_kernel.cpp
@@ -2770,19 +2785,13 @@ endif()
 # measures the locks. Where there is no app nothing has looked for OpenSSL.
 if(TARGET satellite)
     set(SATELLITE_CAST_SOURCES
+        ${SATELLITE_CAST_MEDIA_SOURCES}
         src/core/cast/proto_wire.cpp
-        src/core/cast/cast_feedback.cpp
         src/core/cast/cast_message.cpp
         src/core/cast/cast_session.cpp
         src/core/cast/device_auth.cpp
-        src/core/cast/ice_lite.cpp
         src/core/cast/platform_messages.cpp
         src/core/cast/receiver_messages.cpp
-        src/core/cast/rtcp_wire.cpp
-        src/core/cast/rtp_packetizer.cpp
-        src/core/cast/sha1_hmac.cpp
-        src/core/cast/srtp_math.cpp
-        src/core/cast/stun_wire.cpp
         src/core/cast/webrtc_sdp.cpp
         src/net/cast_certificates.cpp
         src/net/cast_development.cpp
@@ -2797,7 +2806,6 @@ if(TARGET satellite)
         src/net/dtls_transport.cpp
         src/net/mdns_records.cpp
         src/net/socket_wait.cpp
-        src/net/srtp_session.cpp
         src/adapters/cast/cast_control.cpp
     )
     target_sources(satellite PRIVATE ${SATELLITE_CAST_SOURCES} src/app/cast_host.cpp)

@@ -195,6 +195,18 @@ SrtpSession::~SrtpSession() {
     OPENSSL_cleanse(rtcpSalt_.data(), rtcpSalt_.size());
 }
 
+SrtpSession::SsrcState* SrtpSession::findSsrc(uint32_t ssrc) noexcept {
+    for (SsrcState& slot : ssrcs_) {
+        if (slot.active && slot.ssrc == ssrc) return &slot;
+    }
+    return nullptr;
+}
+
+bool SrtpSession::hasFreeSsrcSlot() const noexcept {
+    return std::any_of(ssrcs_.begin(), ssrcs_.end(),
+                       [](const SsrcState& slot) { return !slot.active; });
+}
+
 SrtpSession::SsrcState* SrtpSession::findOrCreateSsrc(uint32_t ssrc) noexcept {
     SsrcState* empty = nullptr;
     for (SsrcState& slot : ssrcs_) {
@@ -207,6 +219,7 @@ SrtpSession::SsrcState* SrtpSession::findOrCreateSsrc(uint32_t ssrc) noexcept {
     empty->highestSeq = 0;
     empty->active = true;
     empty->replay = {};
+    empty->rtcpReplay = {};
     return empty;
 }
 
@@ -312,13 +325,13 @@ size_t SrtpSession::unprotectRtp(std::span<uint8_t> buf, size_t packetLen) noexc
 
     const uint16_t seq = bits::loadBe16(buf.data() + 2);
     const uint32_t ssrc = bits::loadBe32(buf.data() + 8);
-    SsrcState* st = findOrCreateSsrc(ssrc);
-    if (st == nullptr) return 0;
+    SsrcState* st = findSsrc(ssrc);
+    if (st == nullptr && !hasFreeSsrcSlot()) return 0;
 
-    const cast::EstimatedSrtpIndex est = st->replay.any()
+    const cast::EstimatedSrtpIndex est = (st != nullptr && st->replay.any())
                                              ? cast::estimateSrtpIndex(seq, st->roc, st->highestSeq)
                                              : cast::EstimatedSrtpIndex{0, seq};
-    if (!st->replay.fresh(est.index)) return 0;
+    if (st != nullptr && !st->replay.fresh(est.index)) return 0;
 
     if (isGcm(profile_)) {
         const auto iv = cast::buildGcmSrtpIv(std::span<const uint8_t, cast::SRTP_GCM_SALT_BYTES>(
@@ -370,6 +383,10 @@ size_t SrtpSession::unprotectRtp(std::span<uint8_t> buf, size_t packetLen) noexc
         }
     }
 
+    if (st == nullptr) {
+        st = findOrCreateSsrc(ssrc);
+        if (st == nullptr) return 0;
+    }
     if (!st->replay.any() || est.index > ((uint64_t{st->roc} << 16U) | st->highestSeq)) {
         st->roc = est.roc;
         st->highestSeq = seq;
@@ -487,7 +504,9 @@ size_t SrtpSession::unprotectRtcp(std::span<uint8_t> buf, size_t packetLen) noex
         const bool encrypted = bits::anySet(esrtcp, cast::SRTCP_ENCRYPT_BIT);
         const uint32_t index31 = esrtcp & cast::SRTCP_INDEX_MASK;
 
-        if (!rxRtcpReplay_.fresh(index31)) return 0;
+        SsrcState* st = findSsrc(ssrc);
+        if (st == nullptr && !hasFreeSsrcSlot()) return 0;
+        if (st != nullptr && !st->rtcpReplay.fresh(index31)) return 0;
 
         const auto iv = cast::buildGcmSrtcpIv(std::span<const uint8_t, cast::SRTP_GCM_SALT_BYTES>(
                                                   rtcpSalt_.data(), cast::SRTP_GCM_SALT_BYTES),
@@ -524,7 +543,11 @@ size_t SrtpSession::unprotectRtcp(std::span<uint8_t> buf, size_t packetLen) noex
         }
         int finalLen = 0;
         if (EVP_DecryptFinal_ex(rtcpCtx_.get(), buf.data() + plainLen, &finalLen) != 1) return 0;
-        rxRtcpReplay_.accept(index31);
+        if (st == nullptr) {
+            st = findOrCreateSsrc(ssrc);
+            if (st == nullptr) return 0;
+        }
+        st->rtcpReplay.accept(index31);
         return plainLen;
     }
 
@@ -538,7 +561,9 @@ size_t SrtpSession::unprotectRtcp(std::span<uint8_t> buf, size_t packetLen) noex
     const bool encrypted = bits::anySet(esrtcp, cast::SRTCP_ENCRYPT_BIT);
     const uint32_t index31 = esrtcp & cast::SRTCP_INDEX_MASK;
 
-    if (!rxRtcpReplay_.fresh(index31)) return 0;
+    SsrcState* st = findSsrc(ssrc);
+    if (st == nullptr && !hasFreeSsrcSlot()) return 0;
+    if (st != nullptr && !st->rtcpReplay.fresh(index31)) return 0;
 
     const std::array<uint8_t, cast::SHA1_DIGEST_BYTES> mac = rtcpAuth_.mac(buf.first(authEnd));
     if (!cast::constantTimeEqual(std::span(mac).first(cast::SRTP_CM_TAG_BYTES),
@@ -566,7 +591,11 @@ size_t SrtpSession::unprotectRtcp(std::span<uint8_t> buf, size_t packetLen) noex
             }
         }
     }
-    rxRtcpReplay_.accept(index31);
+    if (st == nullptr) {
+        st = findOrCreateSsrc(ssrc);
+        if (st == nullptr) return 0;
+    }
+    st->rtcpReplay.accept(index31);
     return plainLen;
 }
 

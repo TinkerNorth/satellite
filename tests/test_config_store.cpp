@@ -452,10 +452,16 @@ void test_theAudioPolicyFollowsUpdates() {
     EXPECT(store.audioPolicy().speaker);
     EXPECT(!store.audioPolicy().haptics);
 
-    TEST("the receive port follows updates too");
+    TEST("the receive and screen ports follow updates too");
     EXPECT_EQ(store.udpPort(), DEFAULT_UDP_PORT);
+    EXPECT_EQ(store.screenPort(), static_cast<uint16_t>(DEFAULT_SCREEN_PORT));
     store.update(SetCounter{CHANGED_PORT});
     EXPECT_EQ(store.udpPort(), CHANGED_PORT);
+    store.update([](Config& cfg) {
+        cfg.screenPort = CHANGED_PORT + 4;
+        return true;
+    });
+    EXPECT_EQ(store.screenPort(), static_cast<uint16_t>(CHANGED_PORT + 4));
 }
 
 void test_stopFlushesThenJoins() {
@@ -528,8 +534,12 @@ void test_theHotFieldsTakeNoLockAndASnapshotTakesOnlyTheSnapshotLock() {
         ScopedThreadRole role(ThreadRole::Receive);
         const ControllerAudioPolicy policy = store.audioPolicy();
         const int port = store.udpPort();
+        const uint16_t screenPort = store.screenPort();
+        const bool allowScreen = store.allowScreen();
         EXPECT(policy.mic);
         EXPECT_EQ(port, DEFAULT_UDP_PORT);
+        EXPECT_EQ(screenPort, static_cast<uint16_t>(DEFAULT_SCREEN_PORT));
+        EXPECT(!allowScreen);
     }
     EXPECT(locksTakenByReceive().empty());
     {

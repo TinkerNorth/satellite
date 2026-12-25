@@ -153,6 +153,7 @@ class BreakablePicture final : public IPicturePort {
     std::atomic<uint32_t> starts{0};
     std::atomic<uint32_t> supportReads{0};
     std::atomic<uint32_t> consentCalls{0};
+    std::atomic<uint32_t> consentDelayMs{0};
     SyntheticPicture inner;
 
     PictureSupport support() override {
@@ -172,6 +173,8 @@ class BreakablePicture final : public IPicturePort {
     }
     PictureSupport requestConsent() override {
         consentCalls++;
+        const uint32_t delay = consentDelayMs.load();
+        if (delay > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
         notPermitted = false;
         return support();
     }

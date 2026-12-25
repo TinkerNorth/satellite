@@ -677,6 +677,12 @@ int main() {
             EXPECT(ask && ask->status == 200);
             logMsg(LogLevel::INFO, "client", "Key check for " + devId + " beside CANARY-STRANGER");
             logMsg(LogLevel::INFO, "client", "Key check for " + devId + " from fe80::1%en0");
+            g_configStore->update([](Config& cfg) {
+                cfg.screenRestoreToken = "canary-restore-token-client-diag";
+                return true;
+            });
+            logMsg(LogLevel::INFO, "client",
+                   "Screen restore for " + devId + " token=canary-restore-token-client-diag");
             EXPECT(logWriter().flush(LOG_FLUSH_DEADLINE));
             auto again = cli.Get(path, auth);
             EXPECT(again && again->status == 200);
@@ -687,6 +693,10 @@ int main() {
                 TEST("GET /api/connections/:id/diagnostics: an IPv6 address is masked");
                 EXPECT(again->body.find("fe80::1") == std::string::npos);
                 EXPECT(again->body.find("en0") == std::string::npos);
+
+                TEST("GET /api/connections/:id/diagnostics: screenRestoreToken is redacted");
+                EXPECT(again->body.find("canary-restore-token-client-diag") == std::string::npos);
+                EXPECT(again->body.find("token=[redacted]") != std::string::npos);
             }
         }
         {

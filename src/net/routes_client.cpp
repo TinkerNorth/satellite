@@ -622,6 +622,7 @@ static void readOtherClients(const SessionService::ConnectionsSnapshot& snap,
         in.secrets.push_back(d.sharedKeyHex);
         if (d.id != in.self.deviceId) in.others.push_back({d.id, d.name, d.lastIP});
     }
+    if (!cfg->screenRestoreToken.empty()) in.secrets.push_back(cfg->screenRestoreToken);
     for (const PairRequestView& pending : pendingPairRequests()) {
         if (pending.deviceId != in.self.deviceId) {
             in.others.push_back({pending.deviceId, pending.deviceName, pending.clientIP});

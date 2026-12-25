@@ -222,6 +222,144 @@ void testSlowReceiverMetricsDriveViewerPace() {
     EXPECT(schedule.pace().intervalUs() >= 35'000U);
 }
 
+void testRtcp32BitWrapAndMixedClockDomainPathWait() {
+    TEST("rr_and_twcc_32bit_wrap_does_not_stall_path_wait");
+    constexpr uint32_t SSRC = 0x22334455U;
+    // Peer TWCC monotonic clock starts 5 hours ahead of host stream clock.
+    constexpr int64_t PEER_OFFSET_US = 18'000'000'000LL;
+    constexpr uint32_t RTT_US = 20'000U;
+    constexpr uint32_t OWD_US = 10'000U;
+    ReportWatch watch;
+    watch.start(0, RTT_US);
+    FrameSchedule schedule(castLimits(), 0, watch);
+    CastFeedbackAdapter fb(SSRC, 16'667);
+
+    uint16_t seq = 1;
+    uint32_t frame = 1;
+    const auto sendAndAck = [&](uint64_t sendUs, bool withRr, bool withTwcc,
+                                uint32_t extraQueueUs) {
+        const uint16_t first = seq;
+        for (uint16_t i = 0; i < 6; ++i) { fb.onPacketSent(seq++, frame, true, 1180, sendUs); }
+        SentFlight fl;
+        fl.frame = frame;
+        fl.refFrame = frame == 1 ? 0 : frame - 1;
+        fl.plan = planFrame(6'600, 1100);
+        fl.firstSendUs = sendUs;
+        fl.lastPacketNumber = static_cast<uint16_t>(seq - 1U);
+        schedule.onFrameSent(fl, true, sendUs, sendUs);
+        fb.onFrameFinished(frame, 6, static_cast<uint16_t>(seq - 1U), frame == 1, sendUs);
+        frame++;
+
+        const uint64_t rttNow = RTT_US + extraQueueUs;
+        const uint64_t nowUs = sendUs + rttNow + 5'000ULL;
+        const uint64_t srNtp = unixUsToNtp(10'000'000ULL + sendUs);
+        const uint64_t nowNtp = unixUsToNtp(10'000'000ULL + nowUs);
+        const auto dlsr = static_cast<uint32_t>((5'000ULL << 16U) / 1'000'000ULL);
+        RtcpInbound rtcp;
+        if (withRr) {
+            rtcp.reportCount = 1;
+            rtcp.reports[0] = {SSRC, 0, 0, seq, 0, ntpCompact(srNtp), dlsr};
+        }
+        if (withTwcc) {
+            rtcp.twcc.present = true;
+            rtcp.twcc.baseSeq = first;
+            rtcp.twcc.packetStatusCount = 6;
+            rtcp.twcc.count = 6;
+            for (size_t i = 0; i < 6; ++i) {
+                rtcp.twcc.packets[i] = {static_cast<uint16_t>(first + i), true,
+                                        PEER_OFFSET_US + static_cast<int64_t>(sendUs) + OWD_US +
+                                            static_cast<int64_t>(extraQueueUs) +
+                                            static_cast<int64_t>(i * 100)};
+            }
+        }
+        fb.onRtcp(rtcp, nowUs, nowNtp, schedule);
+    };
+
+    // Walk across 35.8 min (2^31 us) and 71.6 min (2^32 us) with mixed compound,
+    // TWCC-only, and RR-only reports; uncongested path must never spike lateUs or stall.
+    const std::array<uint64_t, 8> timestampsUs = {
+        100'000ULL,
+        1'000'000ULL,
+        (1ULL << 31U) - 500'000ULL,
+        (1ULL << 31U) + 100'000ULL,
+        (1ULL << 31U) + 1'000'000ULL,
+        (1ULL << 32U) - 500'000ULL,
+        (1ULL << 32U) + 100'000ULL,
+        (1ULL << 32U) + 1'000'000ULL,
+    };
+    for (size_t i = 0; i < timestampsUs.size(); ++i) {
+        const bool withRr = (i % 3U) != 1U;
+        const bool withTwcc = (i % 3U) != 2U;
+        sendAndAck(timestampsUs[i], withRr, withTwcc, 0);
+        EXPECT(!schedule.pathWait().full());
+        EXPECT_TELLING(schedule.pathWait().lateUs() <= 2'000U,
+                       "false lateUs=" << schedule.pathWait().lateUs() << " at step " << i);
+    }
+    EXPECT(schedule.controller().roundTripUs().has_value());
+    if (const auto rtt = schedule.controller().roundTripUs()) {
+        EXPECT(*rtt >= 19'000U && *rtt <= 21'000U);
+    }
+
+    TEST("twcc_only_queuing_delay_drives_path_wait_without_polluting_rtt");
+    ReportWatch twccWatch;
+    twccWatch.start(0, RTT_US);
+    FrameSchedule twccSched(castLimits(), 0, twccWatch);
+    CastFeedbackAdapter twccFb(SSRC, 16'667);
+
+    // Send 3 flights of 20 packets with TWCC-only (no RR blocks).
+    uint16_t tseq = 1;
+    for (uint32_t f = 1; f <= 3; ++f) {
+        const uint64_t sendUs = uint64_t{f} * 20'000ULL;
+        const uint16_t startSeq = tseq;
+        for (uint16_t i = 0; i < 20; ++i) { twccFb.onPacketSent(tseq++, f, true, 1180, sendUs); }
+        SentFlight fl;
+        fl.frame = f;
+        fl.refFrame = f == 1 ? 0 : f - 1;
+        fl.plan = planFrame(22'000, 1100);
+        fl.firstSendUs = sendUs;
+        fl.lastPacketNumber = static_cast<uint16_t>(tseq - 1U);
+        twccSched.onFrameSent(fl, true, sendUs, sendUs);
+        twccFb.onFrameFinished(f, 20, static_cast<uint16_t>(tseq - 1U), f == 1, sendUs);
+
+        // Flight 1 baseline (0 ms queue), flight 2 +25 ms queue, flight 3 +50 ms queue
+        // while leaving flight 3 only half acknowledged so !allArrived and Rule A triggers.
+        RtcpInbound rtcp;
+        rtcp.twcc.present = true;
+        rtcp.twcc.baseSeq = startSeq;
+        const size_t ackCount = f < 3 ? 20U : 10U;
+        rtcp.twcc.packetStatusCount = static_cast<uint16_t>(ackCount);
+        rtcp.twcc.count = ackCount;
+        const int64_t queueUs = f == 1 ? 0 : (f == 2 ? 25'000 : 50'000);
+        const int64_t perPktUs = f == 1 ? 50 : 1'050; // flight 2 span ~20 ms (> 0.9 * 16.7 ms)
+        for (size_t i = 0; i < ackCount; ++i) {
+            rtcp.twcc.packets[i] = {static_cast<uint16_t>(startSeq + i), true,
+                                    PEER_OFFSET_US + static_cast<int64_t>(sendUs) + queueUs +
+                                        static_cast<int64_t>(i) * perPktUs};
+        }
+        twccFb.onRtcp(rtcp, sendUs + static_cast<uint64_t>(queueUs) + 25'000ULL,
+                      unixUsToNtp(10'000'000ULL + sendUs), twccSched);
+    }
+    EXPECT(twccSched.pathWait().lateUs() >= 40'000U);
+    EXPECT(twccSched.pathWait().full());
+    EXPECT(!twccSched.controller().roundTripUs().has_value());
+
+    // Now deliver an RR-only report after TWCC established the baseline -> no jump!
+    const uint64_t rrSendUs = 120'000ULL;
+    const uint64_t rrNowUs = rrSendUs + RTT_US + 5'000ULL;
+    RtcpInbound rrOnly;
+    rrOnly.reportCount = 1;
+    rrOnly.reports[0] = {SSRC,
+                         0,
+                         0,
+                         tseq,
+                         0,
+                         ntpCompact(unixUsToNtp(10'000'000ULL + rrSendUs)),
+                         static_cast<uint32_t>((5'000ULL << 16U) / 1'000'000ULL)};
+    twccFb.onRtcp(rrOnly, rrNowUs, unixUsToNtp(10'000'000ULL + rrNowUs), twccSched);
+    EXPECT(twccSched.controller().roundTripUs().has_value());
+    EXPECT_EQ(twccSched.pathWait().lateUs(), uint64_t{0});
+}
+
 } // namespace
 
 int main() {
@@ -230,5 +368,6 @@ int main() {
         testParityDisabledOnCastController();
         testTwccRttPliFirAndKeepalive();
         testSlowReceiverMetricsDriveViewerPace();
+        testRtcp32BitWrapAndMixedClockDomainPathWait();
     });
 }

@@ -46,6 +46,7 @@ class CastVisit {
     bool isOver() const { return session_.idle(); }
     const CastSession& session() const noexcept { return session_; }
 
+    bool hasPending() const noexcept { return link_.hasPending(); }
     std::optional<net::SocketWatch> watch() const { return link_.watch(); }
     TimeMs wakeAt() const;
 

@@ -66,8 +66,20 @@ void testLiveWebRtcSharedPortNackPliAndKeepalive() {
                peer.senderReports.load() >= 1;
     }));
     EXPECT_EQ(peer.unprotectFailures.load(), 0U);
+    EXPECT(peer.audioExtMatches.load() >= 15U);
+    EXPECT_EQ(peer.audioExtMismatches.load(), 0U);
     EXPECT(peer.idrKeyframes.load() >= 1U);
     EXPECT_EQ(peer.remotePort.load(), host.socket.port());
+
+    // Selftest ("Check now") during an active Cast stream succeeds without poisoning reason.
+    TEST("selftest succeeds cleanly while a Cast WebRTC stream is active");
+    const ScreenCheck liveCheck = host.screen.check();
+    EXPECT(liveCheck.ok());
+    EXPECT(liveCheck.frames >= 25U);
+    EXPECT(liveCheck.captured.has_value());
+    EXPECT_EQ(std::string(host.screen.overview().reason), std::string(""));
+    const uint32_t framesAfterCheck = peer.videoFrames.load();
+    EXPECT(waitUntil([&] { return peer.videoFrames.load() >= framesAfterCheck + 10; }));
 
     // Operator overview carries live sender RTCP figures alongside receiver status.
     EXPECT(waitUntil([&] {
@@ -140,6 +152,87 @@ void testLiveWebRtcSharedPortNackPliAndKeepalive() {
     peer.stop();
 }
 
+void testCastStartFailureTakeoverAndDisplayChange() {
+    TEST("cast picture start failure tears down media immediately without starting Cast sound");
+    {
+        const Keys keys;
+        const uint16_t mdnsPort = quietPort();
+        const auto bridge = std::make_shared<CastMediaBridge>();
+        CastControl control(loopbackSetup(Proof(keys).anchors(), mdnsPort, bridge));
+        ScreenHostFixture host({}, {}, &control, bridge);
+        host.picture.how = BreakablePicture::Break::Refuses;
+        host.screen.start();
+
+        CastWebRtcPeer peer;
+        Habits habits;
+        habits.offerSdp = peer.offerSdp();
+        habits.onAnswer = [&peer](const std::string& sdp) { peer.onAnswer(sdp); };
+        FakeTv tv(keys, mdnsPort, habits);
+
+        ScreenDevice controller(host, "cast-start-fail");
+        std::vector<CastDevice> found;
+        EXPECT(waitUntil([&] {
+            found = host.screen.castTargets(0).found;
+            return !found.empty();
+        }));
+        if (!found.empty()) {
+            EXPECT(controller.ask(controller.elsewhere(PictureTarget::Cast, SoundTarget::Picture,
+                                                       found[0].target)) == ScreenAnswer::Ok);
+            EXPECT(waitUntil([&] { return host.picture.starts.load() >= 1U; }, 5s));
+            EXPECT(waitUntil([&] { return tv.sawFailedStop(); }, 5s));
+            EXPECT(waitUntil([&] { return !host.screen.overview().cast.has_value(); }, 5s));
+            EXPECT_EQ(host.sound.starts.load(), 0U);
+        }
+        host.picture.how = BreakablePicture::Break::No;
+        peer.stop();
+    }
+
+    TEST("host display change restarts Cast encoder, and native takeover drops Cast synchronously");
+    {
+        const Keys keys;
+        const uint16_t mdnsPort = quietPort();
+        const auto bridge = std::make_shared<CastMediaBridge>();
+        CastControl control(loopbackSetup(Proof(keys).anchors(), mdnsPort, bridge));
+        ScreenHostFixture host({}, {}, &control, bridge);
+        host.screen.start();
+
+        CastWebRtcPeer peer;
+        Habits habits;
+        habits.offerSdp = peer.offerSdp();
+        habits.onAnswer = [&peer](const std::string& sdp) { peer.onAnswer(sdp); };
+        FakeTv tv(keys, mdnsPort, habits);
+
+        ScreenDevice controller(host, "cast-lifecycle");
+        std::vector<CastDevice> found;
+        EXPECT(waitUntil([&] {
+            found = host.screen.castTargets(0).found;
+            return !found.empty();
+        }));
+        if (!found.empty()) {
+            EXPECT(controller.ask(controller.elsewhere(PictureTarget::Cast, SoundTarget::Picture,
+                                                       found[0].target)) == ScreenAnswer::Ok);
+            EXPECT(waitUntil([&] { return peer.videoFrames.load() >= 15; }));
+
+            // Change host display geometry while Cast is active -> picture port restarts cleanly.
+            const uint32_t startsBefore = host.picture.starts.load();
+            HostScreen hd = SyntheticPicture::fullHd();
+            hd.width = 1280;
+            hd.height = 720;
+            host.picture.inner.setScreen(hd);
+            EXPECT(waitUntil([&] { return host.picture.starts.load() > startsBefore; }));
+            const uint32_t framesBefore = peer.videoFrames.load();
+            EXPECT(waitUntil([&] { return peer.videoFrames.load() >= framesBefore + 10; }));
+
+            // Native device takes over picture -> Cast stops and native device receives frames.
+            ScreenDevice nativeViewer(host, "cast-takeover");
+            EXPECT(nativeViewer.play() == ScreenAnswer::Ok);
+            EXPECT(nativeViewer.sees(10));
+            EXPECT(waitUntil([&] { return !host.screen.overview().cast.has_value(); }));
+        }
+        peer.stop();
+    }
+}
+
 void testHungPipelineSendsFailedStopToTv() {
     TEST("a hung capture/encoder pipeline during Cast sends STOP(reason:failed) within ~1.5 s");
     const Keys keys;
@@ -180,6 +273,7 @@ int main() {
     if (sodium_init() < 0 || !netInit()) return 1;
     return satellite::test::runMain("test_cast_media", [] {
         testLiveWebRtcSharedPortNackPliAndKeepalive();
+        testCastStartFailureTakeoverAndDisplayChange();
         testHungPipelineSendsFailedStopToTv();
     });
 }

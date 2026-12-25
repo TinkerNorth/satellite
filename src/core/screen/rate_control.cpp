@@ -231,7 +231,9 @@ void BitrateController::onLoss(const LossEvidence& evidence, uint32_t roundTripU
     span_.expected += evidence.expected;
     span_.lost += evidence.lost;
     span_.bytes += uint64_t{evidence.expected} * evidence.datagramBytes;
-    if (nowUs - *spanStartUs_ >= LOSS_SPAN_US) readLossSpan(roundTripUs, nowUs);
+    if (nowUs >= *spanStartUs_ && nowUs - *spanStartUs_ >= LOSS_SPAN_US) {
+        readLossSpan(roundTripUs, nowUs);
+    }
 }
 
 uint64_t BitrateController::climbCap(uint64_t nowUs) const noexcept {

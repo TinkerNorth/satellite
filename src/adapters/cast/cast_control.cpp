@@ -117,6 +117,7 @@ void CastControl::Duty::sleep() {
     std::vector<net::SocketWatch> watched;
     if (const auto watch = searcher_.watch()) watched.push_back(*watch);
     for (const auto& [device, visit] : visits_) {
+        if (visit.at.hasPending()) return;
         until = std::min(until, visit.at.wakeAt());
         if (const auto watch = visit.at.watch()) watched.push_back(*watch);
     }

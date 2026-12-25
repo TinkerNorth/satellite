@@ -13,6 +13,7 @@
 #include "adapters/screen/pc_sound_feed.h"
 #include "app/cast_media_bridge.h"
 #include "app/screen_check.h"
+#include "core/cast/receiver_messages.h"
 #include "core/ports.h"
 #include "core/screen/app_table.h"
 #include "core/screen/apps_port.h"
@@ -176,6 +177,8 @@ struct ScreenWaits {
     std::chrono::milliseconds portReturns{8000};
     std::chrono::milliseconds udpPortFrees{5000};        // between two tries of a taken one
     std::chrono::milliseconds castFailureStays{600'000}; // for the operator, as an `ended` does
+    std::chrono::milliseconds checkAnswersWithin{12'000};
+    std::chrono::milliseconds consentAnswersWithin{65'000};
 };
 
 class ScreenService final : public IScreenSessionsPort {
@@ -381,6 +384,7 @@ class ScreenService final : public IScreenSessionsPort {
     std::atomic<bool> portTaken_{false};
     std::atomic<bool> senderStuck_{false};
     std::atomic<int64_t> onPortSince_{0}; // steady clock ticks; 0: in no port
+    std::atomic<bool> waitingForConsent_{false};
     std::atomic<CheckStep> checkStep_{CheckStep::None};
     std::atomic<bool> supportChanged_{false};
     std::atomic<bool> appsChanged_{false};
@@ -410,6 +414,7 @@ class ScreenService final : public IScreenSessionsPort {
     struct ActiveCastMedia {
         CastRef device = 0;
         std::string streamId;
+        std::optional<cast::ReceiverStatus::Size> display;
         VideoParams video;
         bool hasAudio = false;
         uint32_t audioPtimeMs = 20;

@@ -32,6 +32,10 @@ class CastLink {
 
     bool isOpen() const noexcept { return stage_ == Stage::Open; }
     bool isLost() const noexcept { return stage_ == Stage::Lost; } // or was never made
+    // True when OpenSSL holds decrypted or buffered TLS bytes not yet drained by receive().
+    bool hasPending() const noexcept {
+        return isOpen() && tls_ && SSL_has_pending(tls_.get()) != 0;
+    }
     // The TLS certificate the device showed on this link, as DER; from when it is open.
     const Bytes& certificate() const noexcept { return certificate_; }
     // This PC's own address on it, network order: where the device can reach this PC.

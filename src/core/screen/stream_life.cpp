@@ -93,7 +93,7 @@ LifeEffects StreamLife::tick(uint64_t nowUs) noexcept {
         tickOpening(nowUs, out);
         break;
     case LifeState::Live:
-        if (nowUs - heardUs_ >= silence_.pausesUs) {
+        if (nowUs >= heardUs_ && nowUs - heardUs_ >= silence_.pausesUs) {
             state_ = LifeState::Paused;
             LifeEffect effect;
             effect.kind = LifeEffectKind::PauseMedia;
@@ -103,7 +103,9 @@ LifeEffects StreamLife::tick(uint64_t nowUs) noexcept {
         tickLive(nowUs, out);
         break;
     case LifeState::Paused:
-        if (nowUs - heardUs_ >= silence_.endsUs) return end(EndReason::ViewerLost, nowUs);
+        if (nowUs >= heardUs_ && nowUs - heardUs_ >= silence_.endsUs) {
+            return end(EndReason::ViewerLost, nowUs);
+        }
         break;
     case LifeState::Ending:
         tickEnding(nowUs, out);

@@ -38,7 +38,7 @@ void CastVisit::goOn(TimeMs now) {
 }
 
 TimeMs CastVisit::wakeAt() const {
-    if (link_.isLost()) return now_; // which the session has not heard yet
+    if (link_.isLost() || link_.hasPending()) return now_;
     return std::min(session_.wakeAt(), link_.wakeAt());
 }
 

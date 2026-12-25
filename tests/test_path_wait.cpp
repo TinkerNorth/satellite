@@ -811,6 +811,34 @@ void testPathWaitUnit() {
         EXPECT(tiny.onReport(tr, 240'000) == PathWait::Turn::None);
         EXPECT(tiny.full());
     }
+
+    TEST("PathWait bytesThrough handles 0x80000000U packet wrap without signed overflow");
+    {
+        PathWait wrap(16'667);
+        wrap.onFlightSent({1, 20, 1472, 20U, 0});
+        ReportMessage wr;
+        wr.receivedPackets = 20;
+        wr.highestPacket = 20U;
+        wr.echoSendTimeUs = 1'000;
+        wr.echoArrivalUs = 2'000;
+        EXPECT(wrap.onReport(wr, 2'000) == PathWait::Turn::None);
+
+        // First late report initializes begin() with fromPacket_ = 20U + 0x7FFFFFF0U.
+        wr.receivedPackets = 25;
+        wr.highestPacket = 20U + 0x7FFFFFF0U;
+        wr.echoSendTimeUs = 20'000;
+        wr.echoArrivalUs = 45'000; // late = 24 ms > intervalUs_
+        EXPECT(wrap.onReport(wr, 45'000) == PathWait::Turn::None);
+
+        // Next late report sends highestPacket == lastPacket + 0x80000000U (clockDifference ==
+        // INT32_MIN) so readDelivered() invokes bytesThrough() on the exact wrap boundary.
+        wr.receivedPackets = 35;
+        wr.highestPacket = 20U + 0x80000000U;
+        wr.echoSendTimeUs = 40'000;
+        wr.echoArrivalUs = 70'000; // tookUs = 25 ms >= intervalUs_/2, passed = 16 > 0
+        EXPECT(wrap.onReport(wr, 70'000) == PathWait::Turn::None);
+        EXPECT_EQ(wrap.deliveredBps(), 0ULL);
+    }
 }
 
 // ---- all 11 rows of brief 2e section 2.1/2.2 table -----------------------------------

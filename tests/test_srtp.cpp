@@ -398,6 +398,103 @@ void testLibsrtp2WholePacketVectors() {
         "a23ef0cfbd67be5179f071285a7e3dcb0f8077a54966525880000002");
 }
 
+void testRocZeroUnderflowPerSsrcSrtcpAndPreAuthSlotSafety() {
+    TEST("estimate_srtp_index_does_not_underflow_at_roc_zero");
+    const EstimatedSrtpIndex atZero = estimateSrtpIndex(40'000, 0, 10);
+    EXPECT_EQ(atZero.roc, uint32_t{0});
+    EXPECT_EQ(atZero.index, uint64_t{40'000});
+
+    const EstimatedSrtpIndex prevRoc = estimateSrtpIndex(65'530, 1, 10);
+    EXPECT_EQ(prevRoc.roc, uint32_t{0});
+    EXPECT_EQ(prevRoc.index, uint64_t{65'530});
+
+    const EstimatedSrtpIndex nextRoc = estimateSrtpIndex(10, 0, 65'530);
+    EXPECT_EQ(nextRoc.roc, uint32_t{1});
+    EXPECT_EQ(nextRoc.index, (uint64_t{1} << 16U) | 10U);
+
+    TEST("srtcp_replay_window_is_per_ssrc_and_forged_packets_do_not_exhaust_slots");
+    const auto key = fromHex("000102030405060708090a0b0c0d0e0f");
+    const auto salt12 = fromHex("517569642070726f2071756f");
+    const auto salt14 = fromHex("0ec675ad498afeebb6960b3aabe6");
+
+    const auto runSuite = [&](SrtpProfile profile, std::span<const uint8_t> salt) {
+        auto tx = SrtpSession::create(profile, key, salt, SrtpSession::Direction::Protect);
+        auto rx = SrtpSession::create(profile, key, salt, SrtpSession::Direction::Unprotect);
+        EXPECT(tx != nullptr && rx != nullptr);
+        if (!tx || !rx) return;
+
+        // Send 20 forged SRTP and 20 forged SRTCP packets with distinct SSRCs (> MAX_SSRCS = 8).
+        for (uint32_t i = 0; i < 20; ++i) {
+            const uint32_t fakeSsrc = 0xAA000000U + i;
+            std::array<uint8_t, 64> forgedRtp{};
+            forgedRtp[0] = 0x80;
+            forgedRtp[1] = 96;
+            satellite::bits::storeBe16(forgedRtp.data() + 2, static_cast<uint16_t>(i + 1));
+            satellite::bits::storeBe32(forgedRtp.data() + 8, fakeSsrc);
+            const size_t rtpTag =
+                profile == SrtpProfile::Aes128CmSha1_80 ? SRTP_CM_TAG_BYTES : SRTP_GCM_TAG_BYTES;
+            EXPECT_EQ(rx->unprotectRtp(forgedRtp, 16 + rtpTag), size_t{0});
+
+            std::array<uint8_t, 64> forgedRtcp{};
+            forgedRtcp[0] = 0x80;
+            forgedRtcp[1] = 200;
+            forgedRtcp[3] = 3;
+            satellite::bits::storeBe32(forgedRtcp.data() + 4, fakeSsrc);
+            const size_t rtcpOverhead = rtpTag + SRTCP_INDEX_BYTES;
+            EXPECT_EQ(rx->unprotectRtcp(forgedRtcp, 16 + rtcpOverhead), size_t{0});
+        }
+
+        // Genuine SRTP packet on a fresh SSRC must still succeed (no slots consumed by forgeries).
+        std::array<uint8_t, 64> rtp{};
+        rtp[0] = 0x80;
+        rtp[1] = 96;
+        satellite::bits::storeBe16(rtp.data() + 2, 1);
+        satellite::bits::storeBe32(rtp.data() + 8, 0x11223344U);
+        rtp[12] = 0x65;
+        rtp[13] = 0x42;
+        const size_t rtpLen = tx->protectRtp(rtp, 14);
+        EXPECT(rtpLen > 14);
+        EXPECT_EQ(rx->unprotectRtp(rtp, rtpLen), size_t{14});
+        EXPECT_EQ(rtp[13], uint8_t{0x42});
+
+        // Two distinct RTCP sender SSRCs both starting at SRTCP index 0 must both succeed,
+        // while replaying index 0 on either SSRC is rejected.
+        const auto makeRtcp = [](uint32_t ssrc, uint8_t payloadByte) {
+            std::array<uint8_t, 64> buf = {0x80,        201, 0, 3, 0, 0, 0, 0,
+                                           payloadByte, 2,   3, 4, 5, 6, 7, 8};
+            satellite::bits::storeBe32(buf.data() + 4, ssrc);
+            return buf;
+        };
+
+        auto a0 = makeRtcp(0x10101010U, 0xA0);
+        const size_t a0Len = tx->protectRtcpWithIndex(a0, 16, 0, true);
+        auto a0Replay = a0;
+        auto a1 = makeRtcp(0x10101010U, 0xA1);
+        const size_t a1Len = tx->protectRtcpWithIndex(a1, 16, 1, true);
+
+        auto b0 = makeRtcp(0x20202020U, 0xB0);
+        const size_t b0Len = tx->protectRtcpWithIndex(b0, 16, 0, true);
+        auto b0Replay = b0;
+        auto b1 = makeRtcp(0x20202020U, 0xB1);
+        const size_t b1Len = tx->protectRtcpWithIndex(b1, 16, 1, true);
+
+        EXPECT_EQ(rx->unprotectRtcp(a0, a0Len), size_t{16});
+        EXPECT_EQ(a0[8], uint8_t{0xA0});
+        EXPECT_EQ(rx->unprotectRtcp(a1, a1Len), size_t{16});
+        EXPECT_EQ(a1[8], uint8_t{0xA1});
+        EXPECT_EQ(rx->unprotectRtcp(b0, b0Len), size_t{16});
+        EXPECT_EQ(b0[8], uint8_t{0xB0});
+        EXPECT_EQ(rx->unprotectRtcp(b1, b1Len), size_t{16});
+        EXPECT_EQ(b1[8], uint8_t{0xB1});
+
+        EXPECT_EQ(rx->unprotectRtcp(a0Replay, a0Len), size_t{0});
+        EXPECT_EQ(rx->unprotectRtcp(b0Replay, b0Len), size_t{0});
+    };
+
+    runSuite(SrtpProfile::Aes128Gcm, salt12);
+    runSuite(SrtpProfile::Aes128CmSha1_80, salt14);
+}
+
 } // namespace
 
 int main() {
@@ -407,5 +504,6 @@ int main() {
         testRfc3711AppendixB2AndB3();
         testRocRolloverReplayAndForgery();
         testLibsrtp2WholePacketVectors();
+        testRocZeroUnderflowPerSsrcSrtcpAndPreAuthSlotSafety();
     });
 }

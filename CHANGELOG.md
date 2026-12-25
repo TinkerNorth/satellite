@@ -5,11 +5,10 @@ The protocol itself is specified in [`docs/contract.md`](docs/contract.md).
 
 ## [Unreleased]
 
-Protocol 6 begins here. This build settles sessions at it and answers for the
-PC's screen, with the dashboard and tray controls, macOS screen/sound/apps/keep-awake,
-and Windows PC sound/apps/keep-awake/USO/qWAVE wired in; Windows screen capture and
-Linux platform capture remain to be added. Sessions settled at protocol 1 to 5 are
-unchanged.
+Protocol 6 begins here. This build settles sessions at it and streams the PC's
+screen and sound across Windows, Linux, and macOS, with dashboard and tray
+controls, app launching, and Google Cast WebRTC streaming wired in. Sessions
+settled at protocol 1 to 5 are unchanged.
 
 ### Added
 

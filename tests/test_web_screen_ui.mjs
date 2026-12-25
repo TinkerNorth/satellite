@@ -233,7 +233,7 @@ const PORT = 'Another program uses 9880, the screen port. Close it, or choose an
 const STUCK = "This PC stopped responding to Satellite. Restart Satellite, or this PC if that " +
   "doesn't help.";
 const SCREEN_REASONS = [
-  ['notOnThisSystem', false, "Satellite can't show this PC's screen on Linux yet."],
+  ['notOnThisSystem', false, "Satellite can't show this PC's screen on this system."],
   ['noEncoder', false, 'This PC has no graphics hardware that can encode its screen.'],
   ['portInUse', true, PORT],
   ['notResponding', true, STUCK],
@@ -244,7 +244,7 @@ const SCREEN_REASONS = [
     'again.'],
 ];
 const SOUND_REASONS = [
-  ['notOnThisSystem', false, "Satellite can't play this PC's sound on Linux yet."],
+  ['notOnThisSystem', false, "Satellite can't play this PC's sound on this system."],
   ['portInUse', true, PORT],
   ['notResponding', true, STUCK],
   ['noOutput', true, 'This PC has no sound output. Connect speakers or headphones, or turn an ' +
@@ -302,8 +302,8 @@ async function testLinuxChooseScreenAndSoftwareNotes() {
   assert.ok(page.asked.includes('POST /api/screen/choose-screen {}'));
   assert.equal(page.says(LINES),
     'Screen Ready Software encoding (OpenH264) · 2560 × 1440 · 60 Hz Using software encoding. ' +
-    "This PC's graphics driver doesn't include hardware encoding codecs. Install your " +
-    'distribution\'s hardware codec package or a driver with Vulkan Video, then check again. ' +
+    "This PC's graphics driver doesn't include hardware video encoding support. Install your " +
+    "distribution's hardware video codec package, then check again. " +
     'Choose screen Sound Ready MacBook Pro Speakers');
 
   page.hear(screen({ encoder: 'Windows MFT (software)', softwareEncoder: true }));

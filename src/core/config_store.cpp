@@ -97,6 +97,10 @@ bool ConfigStore::allowScreen() const noexcept {
 
 int ConfigStore::udpPort() const noexcept { return udpPort_.load(std::memory_order_relaxed); }
 
+uint16_t ConfigStore::screenPort() const noexcept {
+    return screenPort_.load(std::memory_order_acquire);
+}
+
 bool ConfigStore::flush(std::chrono::milliseconds deadline) {
     std::unique_lock<TrackedMutex> lk(writeMtx_);
     const uint64_t wanted = generation_;
@@ -170,4 +174,5 @@ void ConfigStore::publishHotFields(const Config& cfg) noexcept {
     allowMouseControl_.store(cfg.allowMouseControl, std::memory_order_release);
     allowScreen_.store(cfg.allowScreen, std::memory_order_release);
     udpPort_.store(cfg.udpPort, std::memory_order_relaxed);
+    screenPort_.store(static_cast<uint16_t>(cfg.screenPort), std::memory_order_release);
 }

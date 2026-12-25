@@ -143,8 +143,8 @@ void ScreenLanes::installCastSrtp(std::unique_ptr<net::SrtpSession> sealer,
     if (!castOwned_.lane) return;
     std::shared_ptr<net::SrtpSession> newSealer(std::move(sealer));
     std::shared_ptr<net::SrtpSession> newOpener(std::move(opener));
-    castOwned_.lane->srtpSealer.store(newSealer.get(), std::memory_order_release);
-    castOwned_.lane->srtcpOpener.store(newOpener.get(), std::memory_order_release);
+    castOwned_.lane->srtpSealer.store(newSealer.get(), std::memory_order_seq_cst);
+    castOwned_.lane->srtcpOpener.store(newOpener.get(), std::memory_order_seq_cst);
     retire(std::exchange(castOwned_.sealer, std::move(newSealer)));
     retire(std::exchange(castOwned_.opener, std::move(newOpener)));
     senderWake_.notify();

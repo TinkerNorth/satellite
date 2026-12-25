@@ -1723,7 +1723,12 @@ void runTheScreen() {
     using namespace satellite::screen;
     using namespace satellite::screen::test;
     const ScopedThreadRole role(ThreadRole::HttpClient);
-    ScreenHostFixture host;
+    g_configStore->update([](Config& cfg) {
+        cfg.allowScreen = true;
+        cfg.screenPort = 0; // ephemeral port for the test
+        return true;
+    });
+    ScreenHostFixture host({screenAllowedFromConfig, screenPortFromConfig});
     host.screen.start();
     host.apps.set({{"playnite", "playnite", "Playnite", true}});
     ScreenDevice tv(host, "law-tv");
@@ -1750,7 +1755,11 @@ void runTheScreen() {
            ScreenAnswer::Ok);
     host.cast.fail(4, EndReason::ViewerFailed);
     EXPECT(tv.endedWith() == EndReason::ViewerFailed);
-    host.allow(false);
+    g_configStore->update([](Config& cfg) {
+        cfg.allowScreen = false;
+        return true;
+    });
+    host.sessions.notifyScreenPolicyChanged();
     EXPECT(waitUntil([&] { return host.socket.port() == 0; }));
 }
 
@@ -1851,6 +1860,10 @@ void checkTheScreenLaw(const lockstats::Snapshot& snap) {
     EXPECT(state != nullptr && state->role(ThreadRole::ScreenWorker).acquisitions > 0);
     TEST("screen law: every call on a port was made, where the blocking law sees what it holds");
     EXPECT(regionHits(snap, "screen.port") > 0);
+    TEST("screen law: screenPortFromConfig and screenAllowedFromConfig take no config lock on "
+         "ScreenWorker");
+    const lockstats::LockStats* configSnap = snap.find("config.snapshot");
+    EXPECT(configSnap == nullptr || !configSnap->role(ThreadRole::ScreenWorker).touched());
 
     TEST("screen law: no thread used what one of the lane's threads owns");
     EXPECT_EQ(satellite::foreignRoleUses.load(), uint64_t{0});
@@ -2001,6 +2014,9 @@ int main() {
         timeEndPeriod(1);
 #endif
         g_configStore.reset();
+        TEST("screen settings: null config store falls back safely");
+        EXPECT(!screenAllowedFromConfig());
+        EXPECT_EQ(screenPortFromConfig(), static_cast<uint16_t>(DEFAULT_SCREEN_PORT));
         logWriter().stop();
         const lockstats::Snapshot snap = lockstats::snapshot();
         report(snap);

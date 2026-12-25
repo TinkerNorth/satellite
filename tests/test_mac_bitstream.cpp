@@ -64,7 +64,7 @@ void testH264SpsPatchingRealMacEncoders() {
     EXPECT(after.vuiPresent);
     EXPECT(after.bitstreamRestrictionPresent);
     EXPECT_EQ(after.maxNumReorderFrames, 0U);
-    EXPECT(after.maxDecFrameBuffering <= after.maxRefFrames);
+    EXPECT_EQ(after.maxDecFrameBuffering, after.maxRefFrames);
 
     Bytes au = fromHex("00000001");
     au.insert(au.end(), patched15->begin(), patched15->end());
@@ -84,6 +84,10 @@ void testH264SpsPatchingRealMacEncoders() {
     const std::optional<Bytes> patchedSw = patchH264SpsLowLatency(macSwSps);
     EXPECT(patchedSw.has_value());
     if (!patchedSw) return;
+    H264SpsInfo swAfter{};
+    EXPECT(inspectH264Sps(*patchedSw, swAfter));
+    EXPECT_EQ(swAfter.maxNumReorderFrames, 0U);
+    EXPECT_EQ(swAfter.maxDecFrameBuffering, swAfter.maxRefFrames);
 
     Bytes swAu = fromHex("00000001");
     swAu.insert(swAu.end(), patchedSw->begin(), patchedSw->end());
@@ -96,6 +100,10 @@ void testH264SpsPatchingRealMacEncoders() {
     const std::optional<Bytes> patchedM1 = patchH264SpsLowLatency(m1HwSps);
     EXPECT(patchedM1.has_value());
     if (!patchedM1) return;
+    H264SpsInfo m1After{};
+    EXPECT(inspectH264Sps(*patchedM1, m1After));
+    EXPECT_EQ(m1After.maxNumReorderFrames, 0U);
+    EXPECT_EQ(m1After.maxDecFrameBuffering, m1After.maxRefFrames);
 
     Bytes m1Au = fromHex("00000001");
     m1Au.insert(m1Au.end(), patchedM1->begin(), patchedM1->end());

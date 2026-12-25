@@ -108,9 +108,12 @@ class SrtpSession {
         uint16_t highestSeq = 0;
         bool active = false;
         screen::ReplayWindow replay;
+        screen::ReplayWindow rtcpReplay;
     };
 
     SrtpSession() = default;
+    SsrcState* findSsrc(uint32_t ssrc) noexcept;
+    bool hasFreeSsrcSlot() const noexcept;
     SsrcState* findOrCreateSsrc(uint32_t ssrc) noexcept;
 
     SrtpProfile profile_ = SrtpProfile::Aes128Gcm;
@@ -125,7 +128,6 @@ class SrtpSession {
 
     std::array<SsrcState, MAX_SSRCS> ssrcs_{};
     uint32_t txRtcpIndex_ = 0;
-    screen::ReplayWindow rxRtcpReplay_;
 };
 
 } // namespace satellite::net

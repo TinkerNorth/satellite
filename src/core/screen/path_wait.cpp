@@ -46,9 +46,8 @@ bool PathWait::allArrived(const ReportMessage& report) const noexcept {
 std::optional<uint64_t> PathWait::bytesThrough(uint32_t packet) const noexcept {
     for (uint32_t back = 0; back < FLIGHTS && back < newest_; back++) {
         const Sent& at = sent_[(newest_ - back) % FLIGHTS];
-        const int32_t past = clockDifference(packet, at.flight.lastPacket);
-        if (past >= 0) return at.bytesThrough;
-        const auto missing = static_cast<uint32_t>(-past);
+        if (clockDifference(packet, at.flight.lastPacket) >= 0) return at.bytesThrough;
+        const uint32_t missing = at.flight.lastPacket - packet;
         if (missing < at.flight.datagrams) {
             return at.bytesThrough - uint64_t{missing} * at.flight.datagramBytes;
         }

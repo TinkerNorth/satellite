@@ -274,6 +274,20 @@ void testSilence() {
     EXPECT(d.life.state() == LifeState::Live);
     EXPECT_EQ(d.of(LifeEffectKind::StartMedia).size(), size_t{2});
 
+    TEST("silence: backward clock sample never wraps unsigned subtraction");
+    {
+        Driver back;
+        back.nowUs = 5 * SECOND;
+        back.open();
+        EXPECT(back.life.state() == LifeState::Live);
+        EXPECT(back.life.tick(4 * SECOND).empty());
+        EXPECT(back.life.state() == LifeState::Live);
+        back.runUntil(7 * SECOND);
+        EXPECT(back.life.state() == LifeState::Paused);
+        EXPECT(back.life.tick(4 * SECOND).empty());
+        EXPECT(back.life.state() == LifeState::Paused);
+    }
+
     TEST("silence: ends as viewerLost 10 s after the last datagram");
     const uint64_t heard = d.nowUs;
     d.runUntil(heard + 20 * SECOND);

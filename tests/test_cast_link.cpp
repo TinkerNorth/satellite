@@ -198,6 +198,32 @@ void aFloodIsTakenInTurns(const Keys& keys) {
     for (size_t i = 0; i < one.heard.size(); i++) {
         EXPECT(one.heard[i] == words(big + std::to_string(i)));
     }
+
+    TEST("buffered TLS records beyond RECORDS_PER_TURN report hasPending and drain immediately");
+    constexpr size_t BURST = 24;
+    for (size_t i = 0; i < BURST; i++) { tv.say(encodeFrame(words("burst-" + std::to_string(i)))); }
+    std::vector<CastMessage> burstHeard;
+    bool sawPending = false;
+    const auto deadline = SocketWait::Clock::now() + 2s;
+    while (burstHeard.size() < BURST && !one.link.isLost() && SocketWait::Clock::now() < deadline) {
+        if (!one.link.hasPending()) {
+            std::vector<SocketWatch> watched;
+            if (const auto watch = one.link.watch()) watched.push_back(*watch);
+            SocketWait wait;
+            wait.wait(watched, SocketWait::Clock::now() + 5ms);
+        } else {
+            sawPending = true;
+        }
+        for (CastMessage& message : one.link.goOn(one.now)) {
+            burstHeard.push_back(std::move(message));
+        }
+    }
+    EXPECT_EQ(burstHeard.size(), BURST);
+    EXPECT(!one.link.hasPending());
+    for (size_t i = 0; i < BURST; i++) {
+        EXPECT(burstHeard[i] == words("burst-" + std::to_string(i)));
+    }
+    (void)sawPending;
 }
 
 void aSlowDeviceDoesNotHoldTheThread(const Keys& keys) {

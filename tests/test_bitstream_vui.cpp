@@ -216,7 +216,7 @@ void testH264PatchingAndBt709() {
                 EXPECT_EQ(info.matrixCoefficients, VUI_COLOUR_BT709);
                 EXPECT(info.bitstreamRestrictionPresent);
                 EXPECT_EQ(info.maxNumReorderFrames, 0U);
-                EXPECT(info.maxDecFrameBuffering <= info.maxRefFrames);
+                EXPECT_EQ(info.maxDecFrameBuffering, info.maxRefFrames);
 
                 Bytes patchedUnit;
                 appendAnnexBNal(*patched, patchedUnit);
@@ -246,7 +246,7 @@ void testH264PatchingAndBt709() {
     EXPECT_EQ(info.transferCharacteristics, VUI_COLOUR_BT709);
     EXPECT_EQ(info.matrixCoefficients, VUI_COLOUR_BT709);
     EXPECT_EQ(info.maxNumReorderFrames, 0U);
-    EXPECT_EQ(info.maxDecFrameBuffering, 1U);
+    EXPECT_EQ(info.maxDecFrameBuffering, 2U);
 
     Bytes cleanedUnit;
     appendAnnexBNal(*cleaned, cleanedUnit);

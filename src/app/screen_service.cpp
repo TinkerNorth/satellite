@@ -33,10 +33,8 @@ constexpr auto ROOM_WAIT = 1s;
 constexpr auto ROOM_LOOK_EVERY = 5ms;
 constexpr auto CHECK_RUNS_FOR = 1s;
 constexpr auto CHECK_HEARS_WITHIN = 300ms;
-constexpr auto CHECK_ANSWERS_WITHIN = 12s;
 constexpr auto CHECK_LOOK_EVERY = 50ms;
 constexpr auto LIVE_LOOK_EVERY = 20ms;
-constexpr auto CONSENT_ANSWERS_WITHIN = 65s;
 // Native stream IDs always carry the top two bits set (>= 0xC0000000), so 1 uniquely
 // identifies an attached Cast WebRTC picture/sound pipeline without ever colliding.
 constexpr uint32_t CAST_ATTACHMENT_ID = 1;
@@ -125,6 +123,9 @@ ScreenService::ScreenService(const ScreenPorts& ports, ScreenSettings settings,
 ScreenService::~ScreenService() {
     joinWorker();
     if (castMediaBridge_) castMediaBridge_->attachWake(nullptr);
+    for (auto& [id, device] : devices_) {
+        sodium_memzero(device.pairingKey.data(), device.pairingKey.size());
+    }
 }
 
 void ScreenService::note(LogLevel level, const std::string& message) const {
@@ -612,7 +613,7 @@ ScreenOverview ScreenService::chooseScreen() {
     }
     if (!answer.valid()) return overview();
     wake_.notify();
-    answer.wait_for(CONSENT_ANSWERS_WITHIN);
+    answer.wait_for(waits_.consentAnswersWithin);
     return overview();
 }
 
@@ -634,9 +635,17 @@ ScreenCheck ScreenService::check() {
         return out;
     }
     wake_.notify();
-    const auto giveUpAt = Clock::now() + CHECK_ANSWERS_WITHIN;
+    const auto started = Clock::now();
+    const auto consentGiveUpAt = started + waits_.consentAnswersWithin;
+    auto giveUpAt = started + waits_.checkAnswersWithin;
     while (answer.wait_for(CHECK_LOOK_EVERY) != std::future_status::ready) {
-        if (!aCallHangs() && Clock::now() < giveUpAt) continue;
+        const auto now = Clock::now();
+        if (waitingForConsent_.load(std::memory_order_seq_cst)) {
+            giveUpAt = now + waits_.checkAnswersWithin;
+            if (now < consentGiveUpAt) continue;
+        } else if (!aCallHangs() && now < giveUpAt) {
+            continue;
+        }
         const CheckStep step = checkStep_.load(std::memory_order_seq_cst);
         out.fail(step == CheckStep::None ? CheckStep::Capture : step, NOT_RESPONDING);
         return out;
@@ -797,6 +806,15 @@ ScreenService::HostSupport ScreenService::refreshSupport() {
         hostScreen_ = picture.screen;
         return director_.setHostScreen(picture.screen, freshStreamIdLocked());
     });
+    if (ready && activeCast_) {
+        if (const std::optional<VideoParams> next =
+                cast::pickCastVideo(activeCast_->display, picture.screen)) {
+            activeCast_->video = *next;
+        } else {
+            failCast(EndReason::EncoderFailed, "the host can no longer encode H.264 for Cast");
+            dropActiveCastMedia(true);
+        }
+    }
     if (mediaSupport() != was) {
         sessions_.notifyScreenPolicyChanged();
         notifyChanged();
@@ -846,6 +864,7 @@ void ScreenService::runJobs() {
             onPort([&] { ports_.cast.setSound(job.cast, job.sound); });
             break;
         case ScreenEffectKind::StopCast:
+            if (activeCast_ && activeCast_->device == job.cast) dropActiveCastMedia(true);
             onPort([&] { ports_.cast.stop(job.cast, job.reason); });
             break;
         case ScreenEffectKind::MakeStream:
@@ -1025,7 +1044,8 @@ void ScreenService::handleCastOffer(CastRef device, const cast::OfferedStream& o
         laneSetup.audioMid = built->audioMid;
         laneSetup.audioPtimeMs = built->audioPtimeMs;
     }
-    laneSetup.extensions = built->videoExtensions;
+    laneSetup.videoExtensions = built->videoExtensions;
+    laneSetup.audioExtensions = built->audioExtensions;
     laneSetup.cname = cname;
     laneSetup.ntpEpochAtStartUs = unixEpochNowUs();
     laneSetup.sound = offered.sound;
@@ -1042,6 +1062,7 @@ void ScreenService::handleCastOffer(CastRef device, const cast::OfferedStream& o
     ActiveCastMedia active;
     active.device = device;
     active.streamId = offered.offer.stream;
+    active.display = offered.display;
     active.video = *video;
     active.hasAudio = built->audioAccepted;
     active.audioPtimeMs = built->audioPtimeMs;
@@ -1211,11 +1232,13 @@ void ScreenService::convergePicture() {
     const PictureStartResult started = onPort([&] { return ports_.picture.start(what, *link); });
     picture_.startedAt = Clock::now();
     if (started.started) return;
+    detachPicture();
     failPicture(started.reason, started.detail);
     const std::string detail = std::string("the ") + stageName(started.stage) + " did not start (" +
                                std::to_string(started.code) + ")";
     if (wanted == CAST_ATTACHMENT_ID) {
         failCast(reasonFor(started.stage), detail);
+        dropActiveCastMedia(true);
     } else {
         failStream(wanted, reasonFor(started.stage), detail);
     }
@@ -1531,7 +1554,9 @@ void ScreenService::answerConsent() {
     }
     if (!asked) return;
     blockingRegion("screen.consent");
+    waitingForConsent_.store(true, std::memory_order_seq_cst);
     const PictureSupport after = ports_.picture.requestConsent();
+    waitingForConsent_.store(false, std::memory_order_seq_cst);
     if (after.reason == PictureReason::None) note(LogLevel::INFO, "Screen permission granted");
     refreshSupport();
     {
@@ -1564,7 +1589,9 @@ ScreenCheck ScreenService::runCheck() {
     HostSupport host = refreshSupport();
     if (host.picture.reason == PictureReason::NotPermitted) {
         blockingRegion("screen.consent");
+        waitingForConsent_.store(true, std::memory_order_seq_cst);
         ports_.picture.requestConsent();
+        waitingForConsent_.store(false, std::memory_order_seq_cst);
         host = refreshSupport();
     }
     out.encoder = host.picture.encoderName;
@@ -1667,7 +1694,13 @@ void ScreenService::checkLivePicture(const PictureSupport& support, ScreenCheck&
     while (out.frames == 0 && Clock::now() < endsAt && !picture_.link->failure()) {
         {
             const std::lock_guard<TrackedMutex> lock(mutex_);
-            if (const ScreenLane* lane = lanes_.find(picture_.stream)) {
+            if (picture_.stream == CAST_ATTACHMENT_ID) {
+                if (const CastLane* lane = lanes_.cast()) {
+                    out.frames = static_cast<uint32_t>(
+                        lane->status.framesSent.load(std::memory_order_relaxed));
+                    out.meanEncodeUs = lane->status.encodeUs.load(std::memory_order_relaxed);
+                }
+            } else if (const ScreenLane* lane = lanes_.find(picture_.stream)) {
                 out.frames =
                     static_cast<uint32_t>(lane->status.framesSent.load(std::memory_order_relaxed));
                 out.meanEncodeUs = lane->status.encodeUs.load(std::memory_order_relaxed);
@@ -1680,6 +1713,7 @@ void ScreenService::checkLivePicture(const PictureSupport& support, ScreenCheck&
         return failPictureCheck(*broke, support, out);
     }
     out.captured = support.screen;
+    pictureWorks();
 }
 
 // The PC said that it could. Why it did not is what it says now, or the last of the reasons.

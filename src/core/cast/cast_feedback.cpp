@@ -135,14 +135,14 @@ void CastFeedbackAdapter::onRtcp(const RtcpInbound& rtcp, uint64_t nowUs, uint64
     report.decode10us = decoderDecode10us_;
 
     // 1. Round trip from RTCP Receiver Report LSR/DLSR.
+    std::optional<uint32_t> rrRtt;
     for (size_t i = 0; i < rtcp.reportCount; ++i) {
         const RtcpReportBlock& blk = rtcp.reports[i];
         if (blk.mediaSsrc != videoSsrc_) continue;
         hasReport = true;
         if (const std::optional<uint32_t> rtt = rttFromReportBlockUs(nowNtp, blk.lsr, blk.dlsr)) {
-            const uint64_t syntheticSendUs = nowUs > *rtt ? nowUs - *rtt : 0ULL;
-            report.echoSendTimeUs = low32(syntheticSendUs);
-            report.holdUs = 0;
+            rrRtt = rtt;
+            if (!rrBaselineRtt_) rrBaselineRtt_ = rtt;
         }
     }
 
@@ -164,6 +164,10 @@ void CastFeedbackAdapter::onRtcp(const RtcpInbound& rtcp, uint64_t nowUs, uint64
     report.needKeyframe = pendingKeyframe_;
 
     // 3. Transport-wide congestion control feedback: arrival timestamps, flight spans and loss.
+    bool hasTwccSample = false;
+    uint32_t newestTwccExt = 0;
+    uint64_t newestTwccSendUs = 0;
+    int64_t newestTwccArrivalUs = 0;
     if (rtcp.twcc.present && rtcp.twcc.count > 0) {
         hasReport = true;
         uint32_t maxLossRun = 0;
@@ -183,9 +187,22 @@ void CastFeedbackAdapter::onRtcp(const RtcpInbound& rtcp, uint64_t nowUs, uint64
             rxTotalReceived_++;
 
             const SentPacket& sent = packets_[ext % TWCC_RING];
-            if (!sent.valid || sent.extTwccSeq != ext || !sent.isVideo || sent.frame == 0U) {
-                continue;
+            if (!sent.valid || sent.extTwccSeq != ext) continue;
+
+            if (!twccClockShift_) {
+                if (!rrBaselineRtt_) twccCameFirst_ = true;
+                const uint32_t rawOffset =
+                    low32(static_cast<uint64_t>(pkt.arrivalUs)) - low32(sent.sendUs);
+                twccClockShift_ = rawOffset - rrBaselineRtt_.value_or(0U);
             }
+            if (!hasTwccSample || static_cast<int32_t>(ext - newestTwccExt) > 0) {
+                hasTwccSample = true;
+                newestTwccExt = ext;
+                newestTwccSendUs = sent.sendUs;
+                newestTwccArrivalUs = pkt.arrivalUs;
+            }
+
+            if (!sent.isVideo || sent.frame == 0U) continue;
             FrameTrack& track = frames_[sent.frame % FRAME_RING];
             if (track.frame != sent.frame) continue;
             track.receivedPackets++;
@@ -212,12 +229,13 @@ void CastFeedbackAdapter::onRtcp(const RtcpInbound& rtcp, uint64_t nowUs, uint64
         }
 
         // ReportMessage::timing is newest-first (matches SendController::readTimings).
+        const uint32_t arrivalShift = twccClockShift_.value_or(0U);
         for (size_t i = completedCount; i-- > 0;) {
             const FrameTrack& track = frames_[completedFrames[i] % FRAME_RING];
             const int64_t span = std::max<int64_t>(track.lastArrivalUs - track.firstArrivalUs, 0);
             screen::FrameTiming& dst = report.timing[report.timingCount++];
             dst.frame = track.frame;
-            dst.firstArrivalUs = static_cast<uint32_t>(static_cast<uint64_t>(track.firstArrivalUs));
+            dst.firstArrivalUs = low32(static_cast<uint64_t>(track.firstArrivalUs)) - arrivalShift;
             dst.spanUs =
                 static_cast<uint16_t>(std::min<int64_t>(span, screen::REPORT_FIELD_SATURATED));
             dst.packets =
@@ -233,6 +251,33 @@ void CastFeedbackAdapter::onRtcp(const RtcpInbound& rtcp, uint64_t nowUs, uint64
     }
 
     if (!hasReport) return;
+
+    // Populate echo timing in one shared clock domain so PathEstimator measures exact
+    // RR RTT while PathWait tracks wrap-safe queuing delay from both TWCC and RR.
+    if (rrRtt) {
+        report.echoSendTimeUs = low32(nowUs) - *rrRtt;
+        report.holdUs = 0;
+        if (hasTwccSample) {
+            const uint32_t normArrival =
+                low32(static_cast<uint64_t>(newestTwccArrivalUs)) - *twccClockShift_;
+            const uint32_t twccOffset = normArrival - low32(newestTwccSendUs);
+            report.echoArrivalUs = report.echoSendTimeUs + twccOffset;
+        } else {
+            const uint32_t rrOffset = twccCameFirst_ ? (*rrRtt - *rrBaselineRtt_) : *rrRtt;
+            report.echoArrivalUs = report.echoSendTimeUs + rrOffset;
+        }
+    } else if (hasTwccSample) {
+        const uint32_t normArrival =
+            low32(static_cast<uint64_t>(newestTwccArrivalUs)) - *twccClockShift_;
+        report.echoSendTimeUs = low32(newestTwccSendUs);
+        report.echoArrivalUs = normArrival;
+        // Leave holdUs saturated so TWCC-only packets drive PathWait without feeding
+        // unknown receiver feedback-batching delay into PathEstimator::readRoundTrip.
+        if (report.echoArrivalUs == 0U) {
+            report.echoArrivalUs = 1U;
+            report.echoSendTimeUs += 1U;
+        }
+    }
 
     report.highestPacket = rxStarted_ ? rxExtHigh_ : 0U;
     report.receivedPackets = rxTotalReceived_;
