@@ -30,8 +30,8 @@ enum class MediaFault : uint8_t {
 // What a pipeline can do, or why it can do nothing.
 struct PictureSupport {
     MediaFault fault = MediaFault::NotSupported;
-    std::string detail; // for the log: the platform's own error
-    int64_t code = 0;   // and its number, for the operator's check
+    std::string detail; // the platform's own words, for the operator
+    int64_t code = 0;   // and its number, for the log and the operator's check
     // The display's size, the rate frames can come at (the lower of the display's
     // and the encoder's), and each codec with its largest picture. `hasAes` is
     // the owner's to fill in.
@@ -105,7 +105,7 @@ class IPictureSink {
 struct PictureStartResult {
     bool started = false;
     PictureStage stage = PictureStage::Capture; // where it failed
-    std::string detail;                         // for the log
+    std::string detail;                         // for the operator's check
     int64_t code = 0;                           // the platform's
 };
 

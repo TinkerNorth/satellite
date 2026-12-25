@@ -76,23 +76,31 @@ void testPingPong() {
 void testProbe() {
     TEST("PROBE: unpadded and padded to 1,472");
     for (const auto& [name, id, bytes] :
-         {std::tuple{"probe-small", 0, size_t{4}}, std::tuple{"probe-1472", 7, size_t{1444}}}) {
+         {std::tuple{"probe-small", 0, size_t{12}}, std::tuple{"probe-1472", 7, size_t{1444}}}) {
         const Bytes probe = innerNamed(name);
         EXPECT_EQ(probe.size(), bytes);
         const auto p = need(decodeProbe(probe));
         EXPECT_EQ(int{p.probeId}, id);
+        EXPECT(std::equal(p.token.begin(), p.token.end(), probe.begin() + 4));
+        EXPECT(p.token != ProbeToken{});
         EXPECT(encoded([&](auto out) { return encodeProbe(p, probe.size(), out); }) == probe);
     }
     refusesEveryPrefix(innerNamed("probe-small"), decodeProbe);
     Bytes out(2000);
-    EXPECT_EQ(encodeProbe({1}, MEDIA_INNER_MAX_BYTES + 1, out), size_t{0});
-    EXPECT_EQ(encodeProbe({1}, 3, out), size_t{0});
+    ProbeMessage unsent;
+    EXPECT_EQ(encodeProbe(unsent, MEDIA_INNER_MAX_BYTES + 1, out), size_t{0});
+    EXPECT_EQ(encodeProbe(unsent, PROBE_MIN_BYTES - 1, out), size_t{0});
 
     TEST("PROBE_ACK: the vector both ways, and bytes after its fields are ignored");
+    const auto small = need(decodeProbeAck(innerNamed("probe-ack-small")));
+    EXPECT_EQ(int{small.probeId}, 0);
+    EXPECT_EQ(int{small.datagramBytes}, 40);
+    EXPECT(small.token == need(decodeProbe(innerNamed("probe-small"))).token);
     const Bytes ack = innerNamed("probe-ack");
     const auto a = need(decodeProbeAck(ack));
     EXPECT_EQ(int{a.probeId}, 7);
     EXPECT_EQ(int{a.datagramBytes}, 1472);
+    EXPECT(a.token == need(decodeProbe(innerNamed("probe-1472"))).token);
     EXPECT(encoded([&](auto o) { return encodeProbeAck(a, o); }) == ack);
     refusesEveryPrefix(ack, decodeProbeAck);
     Bytes longer = ack;
@@ -192,7 +200,7 @@ void testReport() {
     TEST("REPORT: every field of the plain vector");
     const Bytes plain = innerNamed("report");
     const auto r = need(decodeReport(plain));
-    EXPECT(!r.gap && !r.needKeyframe);
+    EXPECT(!r.gap && !r.needKeyframe && !r.behind);
     EXPECT_EQ(r.ackFrame, 1200U);
     EXPECT_EQ(r.ackMask, 0xFFFFFFFFU);
     EXPECT_EQ(r.highestFrame, 1200U);
@@ -220,8 +228,16 @@ void testReport() {
     EXPECT_EQ(unseen.gapFrame, 1U);
     EXPECT_EQ(int{unseen.neededCount}, 0);
 
+    TEST("REPORT: one with nothing to echo, and one of a viewer that is behind");
+    const auto nothing = need(decodeReport(innerNamed("report-nothing-to-echo")));
+    EXPECT_EQ(int{nothing.holdUs}, int{REPORT_FIELD_SATURATED});
+    EXPECT_EQ(nothing.echoSendTimeUs, 0U);
+    EXPECT(!nothing.behind);
+    EXPECT(need(decodeReport(innerNamed("report-behind"))).behind);
+
     TEST("REPORT: each vector encodes back, refuses every prefix, ignores a longer tail");
-    for (const char* name : {"report", "report-gap", "report-gap-unseen"}) {
+    for (const char* name :
+         {"report", "report-gap", "report-gap-unseen", "report-nothing-to-echo", "report-behind"}) {
         const Bytes inner = innerNamed(name);
         const auto report = decodeReport(inner);
         EXPECT(encoded([&](auto out) { return encodeReport(*report, out); }) == inner);

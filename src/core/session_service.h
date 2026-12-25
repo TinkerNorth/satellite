@@ -77,7 +77,11 @@ class SessionService {
     HostMediaSupport hostMediaSupport() const;
     bool isScreenAllowed() const;
     // Whether this device has a session now that may see the screen.
-    bool holdsScreenGrant(const std::string& deviceId) const;
+    bool holdsScreenGrant(const std::string& deviceId) const {
+        return screenGrantOf(deviceId) != 0;
+    }
+    // The number of the grant it holds, or 0; see EndedSession.
+    uint64_t screenGrantOf(const std::string& deviceId) const;
     // What the host can or may show changed (the allowScreen switch, an encoder
     // that came or went): every session that asked for the screen is decided
     // again, and its epoch moves so its client reads the grant.
@@ -466,7 +470,10 @@ class SessionService {
     // The switch as the sessions were last decided by it. Guarded by mtx_.
     bool lastScreenAllowed_ = false;
     HostMediaSupport lastScreenSupport_;
-    void tellSessionsEnded(const std::vector<std::string>& deviceIds, SessionEnding how) const;
+    void tellSessionsEnded(const std::vector<EndedSession>& ended, SessionEnding how) const;
+    // For these devices, less the ones that still have a session with the grant.
+    std::vector<EndedSession> endedSessionsLocked(const std::vector<std::string>& deviceIds) const;
+    uint64_t screenGrantOfLocked(const std::string& deviceId) const;
     void answerHeartbeat(uint32_t token, const uint32_t* clientScreenEpoch);
 
     struct AudioCounters {
@@ -682,7 +689,8 @@ class SessionService {
     ControllerApplyResult applyResultLocked(const Connection& conn, const PadChange& pad) const;
     void publishSessionLocked(Connection& conn, std::chrono::steady_clock::time_point now);
     void publishControllersLocked(Connection& conn);
-    void decideScreenLocked(Connection& conn) const;
+    void decideScreenLocked(Connection& conn);
+    uint64_t screenGrantsMade_ = 0; // under mtx_
     // True when the switch or what this PC can show changed since the last call.
     bool redecideScreenGrants();
     void retireConnectionLocked(Connection& conn, std::vector<RetiredSerial>& retired);

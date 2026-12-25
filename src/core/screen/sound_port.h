@@ -32,7 +32,14 @@ class ISoundSink {
 
 struct SoundSupport {
     MediaFault fault = MediaFault::NotSupported;
-    std::string detail;
+    std::string detail; // the platform's own words, for the operator
+    int64_t code = 0;   // and its number, for the log
+};
+
+struct SoundStartResult {
+    bool started = false;
+    std::string detail; // as in SoundSupport
+    int64_t code = 0;
 };
 
 // Control calls only, one thread at a time.
@@ -40,8 +47,7 @@ class ISoundPort {
   public:
     virtual ~ISoundPort() = default;
     virtual SoundSupport support() = 0;
-    // False with a reason for the log.
-    virtual bool start(ISoundSink& sink, std::string& error) = 0;
+    virtual SoundStartResult start(ISoundSink& sink) = 0;
     // The sink is not called again once this returns. Harmless when not started.
     virtual void stop() = 0;
 };

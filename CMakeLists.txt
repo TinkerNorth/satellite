@@ -133,7 +133,10 @@ set(SATELLITE_SCREEN_CORE_SOURCES
     src/core/screen/path_estimator.cpp
     src/core/screen/rate_control.cpp
     src/core/screen/send_controller.cpp
+    src/core/screen/frame_schedule.cpp
     src/core/screen/stream_life.cpp
+    src/core/screen/proven_address.cpp
+    src/core/screen/viewer_pace.cpp
     src/core/screen/stream_params.cpp
     src/core/screen/screen_director.cpp
     src/core/screen/app_table.cpp
@@ -1242,9 +1245,16 @@ satellite_add_pure_test(test_send_controller tests/test_send_controller.cpp
     src/core/screen/frame_parity.cpp
     src/core/screen/path_estimator.cpp
     src/core/screen/rate_control.cpp
-    src/core/screen/send_controller.cpp)
+    src/core/screen/send_controller.cpp
+    src/core/screen/viewer_pace.cpp
+    src/core/screen/frame_schedule.cpp)
 satellite_add_pure_test(test_stream_life tests/test_stream_life.cpp
     src/core/screen/stream_life.cpp)
+satellite_add_pure_test(test_sound_route tests/test_sound_route.cpp)
+satellite_add_pure_test(test_proven_address tests/test_proven_address.cpp
+    src/core/screen/proven_address.cpp)
+satellite_add_pure_test(test_frame_pace tests/test_frame_pace.cpp
+    src/core/screen/viewer_pace.cpp)
 satellite_add_pure_test(test_picture_link tests/test_picture_link.cpp
     src/core/screen/picture_link.cpp)
 satellite_add_pure_test(test_stream_headers tests/test_stream_headers.cpp
@@ -1409,6 +1419,9 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         src/adapters/screen/gf_kernel.cpp
         src/core/screen/media_wire.cpp
         src/core/screen/frame_parity.cpp
+        src/core/screen/path_estimator.cpp
+        src/core/screen/rate_control.cpp
+        src/core/screen/send_controller.cpp
     )
     satellite_link_sodium(test_media_crypto)
     satellite_add_pure_test(test_frame_parity
@@ -1469,21 +1482,24 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(test_client_adapter PRIVATE ws2_32)
     endif()
 
-    # The lane over real sockets on loopback, with its real threads.
-    satellite_add_pure_test(test_screen_lanes
-        tests/test_screen_lanes.cpp
-        ${SATELLITE_SCREEN_LANE_SOURCES}
-        ${SATELLITE_SCREEN_ADAPTER_SOURCES}
-        src/net/receive_wake.cpp
-        src/net/media_crypto.cpp
-        src/adapters/audio/opus_codec.cpp
-        src/adapters/screen/gf_kernel.cpp
-        ${SATELLITE_CORE_SOURCES}
-    )
-    satellite_use_platform_headers(test_screen_lanes)
-    satellite_link_opus(test_screen_lanes)
-    satellite_link_sodium(test_screen_lanes)
-    target_link_libraries(test_screen_lanes PRIVATE Threads::Threads)
+    # The lane over real sockets on loopback, with its real threads, and its send thread
+    # on a socket whose network the test holds.
+    foreach(lane_test IN ITEMS test_screen_lanes test_screen_sender)
+        satellite_add_pure_test(${lane_test}
+            tests/${lane_test}.cpp
+            ${SATELLITE_SCREEN_LANE_SOURCES}
+            ${SATELLITE_SCREEN_ADAPTER_SOURCES}
+            src/net/receive_wake.cpp
+            src/net/media_crypto.cpp
+            src/adapters/audio/opus_codec.cpp
+            src/adapters/screen/gf_kernel.cpp
+            ${SATELLITE_CORE_SOURCES}
+        )
+        satellite_use_platform_headers(${lane_test})
+        satellite_link_opus(${lane_test})
+        satellite_link_sodium(${lane_test})
+        target_link_libraries(${lane_test} PRIVATE Threads::Threads)
+    endforeach()
 
     # The screen's owner over the same lane, with the real session service.
     satellite_add_pure_test(test_screen_service
@@ -2427,10 +2443,12 @@ if(SATELLITE_FUZZ)
     satellite_link_sodium(fuzz_media_open)
     satellite_add_media_fuzz(fuzz_media_ping ping src/core/screen/media_wire.cpp)
     satellite_add_media_fuzz(fuzz_media_probe_ack probe_ack
-        src/core/screen/media_wire.cpp src/core/screen/stream_life.cpp)
+        src/core/screen/media_wire.cpp src/core/screen/stream_life.cpp
+        src/core/screen/proven_address.cpp)
     satellite_add_media_fuzz(fuzz_media_report report
         src/core/screen/media_wire.cpp src/core/screen/path_estimator.cpp
-        src/core/screen/rate_control.cpp src/core/screen/send_controller.cpp)
+        src/core/screen/rate_control.cpp src/core/screen/send_controller.cpp
+        src/core/screen/viewer_pace.cpp src/core/screen/frame_schedule.cpp)
     # Not a peer's bytes but an encoder's, read by the picture adapters' tests.
     satellite_add_media_fuzz(fuzz_media_headers headers src/core/screen/stream_headers.cpp)
 endif()

@@ -4,6 +4,7 @@
 #include "core/screen/stream_life.h"
 #include "test_util.h"
 
+#include <algorithm>
 #include <vector>
 
 using namespace satellite::screen;
@@ -21,20 +22,26 @@ struct Happened {
 
 class Driver {
   public:
-    explicit Driver(bool picture = true) : life(picture, INTERVAL_US) {}
+    // `lateUs`: how late the owner's thread may wake, a different amount each time.
+    explicit Driver(bool picture = true, uint64_t lateUs = 0)
+        : life(picture, INTERVAL_US), lateUs_(lateUs) {}
 
-    // Sleeps exactly as the owner will: until nextDueUs, never on a grid.
+    // Sleeps as the owner will: until nextDueUs or a little past it, never on a grid.
     void runUntil(uint64_t untilUs) {
         while (const auto due = life.nextDueUs()) {
-            if (*due > untilUs) break;
-            EXPECT(*due >= nowUs);
-            nowUs = *due;
+            const uint64_t wakesUs =
+                std::max(*due, nowUs) + (lateUs_ == 0 ? 0 : random_() % lateUs_);
+            if (wakesUs > untilUs) break;
+            nowUs = wakesUs;
             const size_t before = log.size();
             const LifeState stateBefore = life.state();
             take(life.tick(nowUs));
-            // A due time that does nothing would spin the owner's thread.
-            EXPECT(log.size() > before || life.state() != stateBefore);
-            if (log.size() == before && life.state() == stateBefore) return;
+            // Woken on time there is always something to do.
+            EXPECT(lateUs_ != 0 || log.size() > before || life.state() != stateBefore);
+            // A due time that is past when the turn is over spins the owner's thread.
+            const auto next = life.nextDueUs();
+            EXPECT(!next || *next > nowUs);
+            if (next && *next <= nowUs) return;
         }
         nowUs = untilUs;
     }
@@ -58,32 +65,60 @@ class Driver {
         return out;
     }
 
+    // The viewer is heard, and what it says proves its address.
+    void open() {
+        life.onDatagram(nowUs);
+        take(life.onProven(nowUs));
+    }
+
     StreamLife life;
     uint64_t nowUs = 0;
     std::vector<Happened> log;
+
+  private:
+    uint64_t lateUs_;
+    satellite::test::SplitMix64 random_{0x1A7E};
 };
 
 void testOpening() {
-    TEST("opening: a probe with no padding every 50 ms for 5 s, then the stream ends at 10 s");
+    TEST("opening: a probe with no padding every 50 ms for 5 s, then it ends at 10 s without END");
     Driver d;
     d.runUntil(11 * SECOND);
     const auto probes = d.of(LifeEffectKind::SendProbe);
     EXPECT_EQ(probes.size(), size_t{100});
     for (size_t i = 0; i < probes.size(); i++) {
         EXPECT_EQ(probes[i].atUs, i * 50 * MS);
-        EXPECT_EQ(int{probes[i].effect.datagramBytes}, 32);
+        EXPECT_EQ(int{probes[i].effect.datagramBytes}, 40);
     }
-    const auto ends = d.of(LifeEffectKind::SendEnd);
-    EXPECT_EQ(ends.size(), size_t{3});
-    EXPECT_EQ(ends[0].atUs, 10 * SECOND);
-    EXPECT(ends[0].effect.reason == EndReason::ViewerLost);
-    EXPECT_EQ(d.of(LifeEffectKind::Closed).size(), size_t{1});
+    EXPECT(d.of(LifeEffectKind::SendEnd).empty());
+    const auto closed = d.of(LifeEffectKind::Closed);
+    EXPECT_EQ(closed.size(), size_t{1});
+    EXPECT_EQ(closed[0].atUs, 10 * SECOND);
+    EXPECT(closed[0].effect.reason == EndReason::ViewerLost);
+    EXPECT(d.life.state() == LifeState::Ended);
     EXPECT(d.of(LifeEffectKind::StartMedia).empty());
 
-    TEST("opening: the first authenticated datagram stops the knocking and starts the media");
+    TEST("opening: the owner's thread wakes late by any amount, and never spins");
+    for (int i = 0; i < 200; i++) {
+        Driver late(true, 1 + static_cast<uint64_t>(i) * 997);
+        late.runUntil(12 * SECOND);
+        EXPECT_EQ(late.of(LifeEffectKind::Closed).size(), size_t{1});
+        Driver opened(true, 1 + static_cast<uint64_t>(i) * 997);
+        opened.open();
+        opened.runUntil(12 * SECOND);
+        EXPECT(opened.life.state() != LifeState::Live);
+    }
+
+    TEST("opening: a datagram alone opens nothing: the knocking goes on until the address is "
+         "proven");
     Driver o;
-    o.runUntil(120 * MS);
+    o.runUntil(80 * MS);
     o.take(o.life.onDatagram(o.nowUs));
+    EXPECT(o.life.state() == LifeState::Opening);
+    EXPECT(o.of(LifeEffectKind::StartMedia).empty());
+    o.runUntil(120 * MS);
+    EXPECT_EQ(o.of(LifeEffectKind::SendProbe).back().atUs, 100 * MS);
+    o.open();
     EXPECT(o.life.state() == LifeState::Live);
     EXPECT_EQ(o.of(LifeEffectKind::StartMedia).size(), size_t{1});
     o.hearEvery(SECOND, 4 * SECOND);
@@ -95,7 +130,7 @@ void testOpening() {
 void testPathProbing() {
     TEST("path size: 1,472 a few times in the first second, and the limit follows the answer");
     Driver d;
-    d.take(d.life.onDatagram(0));
+    d.open();
     EXPECT_EQ(d.life.datagramLimit(), 1200U);
     d.hearEvery(500 * MS, 3 * SECOND);
     auto probes = d.of(LifeEffectKind::SendProbe);
@@ -103,20 +138,20 @@ void testPathProbing() {
     EXPECT(probes.back().atUs < SECOND);
     EXPECT_EQ(d.life.datagramLimit(), 1200U);
     const uint16_t id = probes[2].effect.probeId;
-    d.life.onProbeAck({static_cast<uint16_t>(id + 40), 1472});
+    d.life.onProbeAck(static_cast<uint16_t>(id + 40), 1472);
     EXPECT_EQ(d.life.datagramLimit(), 1200U);
-    d.life.onProbeAck({id, 1473});
+    d.life.onProbeAck(id, 1473);
     EXPECT_EQ(d.life.datagramLimit(), 1200U);
-    d.life.onProbeAck({id, 1472});
+    d.life.onProbeAck(id, 1472);
     EXPECT_EQ(d.life.datagramLimit(), 1472U);
-    d.life.onProbeAck({id, 100});
+    d.life.onProbeAck(id, 100);
     EXPECT_EQ(d.life.datagramLimit(), 1472U);
 
     TEST("path size: an answer stops the series");
     Driver quick;
-    quick.take(quick.life.onDatagram(0));
+    quick.open();
     quick.runUntil(1 * MS);
-    quick.life.onProbeAck({quick.log.back().effect.probeId, 1472});
+    quick.life.onProbeAck(quick.log.back().effect.probeId, 1472);
     quick.hearEvery(500 * MS, 2 * SECOND);
     EXPECT_EQ(quick.of(LifeEffectKind::SendProbe).size(), size_t{1});
 
@@ -124,19 +159,27 @@ void testPathProbing() {
     d.life.onLargeDatagramsVanish(d.nowUs);
     const uint64_t fellUs = d.nowUs;
     EXPECT_EQ(d.life.datagramLimit(), 1200U);
-    d.life.onProbeAck({id, 1472}); // an answer from before the fall
+    d.life.onProbeAck(id, 1472); // an answer from before the fall
     EXPECT_EQ(d.life.datagramLimit(), 1200U);
     d.life.onLargeDatagramsVanish(d.nowUs + 1); // already back: the wait does not start over
     d.hearEvery(500 * MS, fellUs + 8 * SECOND);
     probes = d.of(LifeEffectKind::SendProbe);
     EXPECT_EQ(probes.size(), size_t{8});
     EXPECT_EQ(probes[4].atUs, fellUs + 5 * SECOND);
-    d.life.onProbeAck({probes[7].effect.probeId, 1472});
+    d.life.onProbeAck(probes[7].effect.probeId, 1472);
     EXPECT_EQ(d.life.datagramLimit(), 1472U);
+
+    TEST("path size: another address is another path, and is probed from the start");
+    d.take(d.life.onProven(d.nowUs));
+    EXPECT_EQ(d.life.datagramLimit(), 1200U);
+    EXPECT_EQ(d.of(LifeEffectKind::StartMedia).size(), size_t{1});
+    const size_t probed = d.of(LifeEffectKind::SendProbe).size();
+    d.hearEvery(500 * MS, d.nowUs + 2 * SECOND);
+    EXPECT_EQ(d.of(LifeEffectKind::SendProbe).size(), probed + 4);
 
     TEST("path size: a sound-only stream probes nothing until it gains a picture");
     Driver sound(false);
-    sound.take(sound.life.onDatagram(0));
+    sound.open();
     sound.hearEvery(SECOND, 5 * SECOND);
     EXPECT(sound.of(LifeEffectKind::SendProbe).empty());
     sound.life.setPicture(true, INTERVAL_US, sound.nowUs);
@@ -148,7 +191,7 @@ void testPathProbing() {
 void testIdle() {
     TEST("idle: one frame interval after the last frame, then every 100 ms, and none between");
     Driver d;
-    d.take(d.life.onDatagram(0));
+    d.open();
     for (uint64_t t = 0; t < 500 * MS; t += 16 * MS) {
         d.runUntil(t);
         d.life.onFrameSent(d.nowUs);
@@ -164,7 +207,7 @@ void testIdle() {
 
     TEST("idle: a stream with no picture gets one every 100 ms for as long as it lives");
     Driver sound(false);
-    sound.take(sound.life.onDatagram(0));
+    sound.open();
     sound.hearEvery(SECOND, 3 * SECOND);
     const auto alive = sound.of(LifeEffectKind::SendIdle);
     EXPECT_EQ(alive.size(), size_t{30});
@@ -187,7 +230,7 @@ void testIdle() {
 void testSilence() {
     TEST("silence: pauses at 2 s, sends nothing, and a datagram starts the media again");
     Driver d;
-    d.take(d.life.onDatagram(0));
+    d.open();
     d.runUntil(1999 * MS);
     EXPECT(d.life.state() == LifeState::Live);
     d.runUntil(2 * SECOND);
@@ -212,7 +255,7 @@ void testSilence() {
 void testEnding() {
     TEST("ending: END three times 20 ms apart, the first at once, and then it is closed");
     Driver d;
-    d.take(d.life.onDatagram(0));
+    d.open();
     d.runUntil(300 * MS);
     d.take(d.life.end(EndReason::TakenOver, d.nowUs));
     EXPECT(!d.life.accepts());

@@ -26,14 +26,22 @@ class UdpMediaSocket final : public IMediaSocket {
     void close() override;
     ReceiveOutcome receive(std::span<uint8_t> into, IncomingDatagram& out) noexcept override;
     SendOutcome send(std::span<const OutgoingDatagram> run) noexcept override;
+    bool waitForRoom(std::chrono::microseconds limit) noexcept override;
+    std::optional<size_t> unsentBytes() const noexcept override;
+    void setSendBuffer(size_t bytes) noexcept override;
+    size_t sendBufferBytes() const noexcept override {
+        return sendBuffer_.load(std::memory_order_relaxed);
+    }
 
   private:
     enum class SendOne : uint8_t { Sent, Failed, Full };
-    SendOne sendOne(const OutgoingDatagram& datagram) const noexcept;
+    SendOne sendOne(const OutgoingDatagram& datagram) noexcept;
 
     SOCKET socket_ = INVALID_SOCKET;
     std::atomic<uint16_t> port_{0};
     std::atomic<bool> closing_{false};
+    std::atomic<size_t> sendBuffer_{0};
+    bool outOfBuffers_ = false; // the send thread's own
     ReceiveWake wake_;
     uint32_t errorsInARow_ = 0; // the receive thread's own
 };

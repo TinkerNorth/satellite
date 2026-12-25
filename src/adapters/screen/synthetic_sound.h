@@ -19,8 +19,8 @@ class SyntheticSound final : public ISoundPort {
     SyntheticSound(const SyntheticSound&) = delete;
     SyntheticSound& operator=(const SyntheticSound&) = delete;
 
-    SoundSupport support() override { return {MediaFault::None, {}}; }
-    bool start(ISoundSink& sink, std::string& error) override;
+    SoundSupport support() override { return {MediaFault::None, {}, 0}; }
+    SoundStartResult start(ISoundSink& sink) override;
     void stop() override;
 
     void setSilent(bool silent) noexcept { silent_.store(silent, std::memory_order_seq_cst); }

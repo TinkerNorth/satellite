@@ -5601,12 +5601,20 @@ struct ScreenSessionsProbe : IScreenSessionsPort {
     std::vector<std::string> ungranted;
     int policyChanges = 0;
 
-    void onSessionsEnded(const std::vector<std::string>& deviceIds, SessionEnding how) override {
-        for (const std::string& id : deviceIds) ended.emplace_back(id, how);
+    std::vector<uint64_t> grants;
+
+    void onSessionsEnded(const std::vector<EndedSession>& sessions, SessionEnding how) override {
+        for (const EndedSession& session : sessions) {
+            ended.emplace_back(session.deviceId, how);
+            grants.push_back(session.grant);
+        }
         // Would never return under the state lock.
-        EXPECT(!svc->holdsScreenGrant(deviceIds.front()));
+        EXPECT(!svc->holdsScreenGrant(sessions.front().deviceId));
     }
-    void onScreenGrantLost(const std::string& deviceId) override { ungranted.push_back(deviceId); }
+    void onScreenGrantLost(const EndedSession& session) override {
+        ungranted.push_back(session.deviceId);
+        grants.push_back(session.grant);
+    }
     void onScreenPolicyChanged() override {
         policyChanges++;
         svc->notifyScreenEpochMoved();
@@ -5631,6 +5639,7 @@ static void test_screenSessions_everyEndIsTold() {
 
     const auto a = upsertScreen(svc, "a");
     EXPECT(svc.holdsScreenGrant("a") && !svc.holdsScreenGrant("b"));
+    const uint64_t first = svc.screenGrantOf("a");
     svc.closeSessionById(a.connectionId, "a", CLOSE_REASON_REPLACED, false);
     EXPECT(probe.lastWas("a", SessionEnding::Closed));
     EXPECT_EQ(svc.closeSessionById(a.connectionId, "a", CLOSE_REASON_KICKED, true), -1);
@@ -5667,6 +5676,14 @@ static void test_screenSessions_everyEndIsTold() {
     EXPECT(probe.ungranted.empty());
     upsertScreen(svc, "f", PROTOCOL_VERSION, false);
     EXPECT(probe.ungranted == std::vector<std::string>{"f"});
+
+    TEST("screen sessions: a session's end names no grant made after it");
+    const uint64_t lost = probe.grants.back();
+    upsertScreen(svc, "f");
+    EXPECT(svc.screenGrantOf("f") > lost && lost >= first);
+    const uint64_t held = svc.screenGrantOf("f");
+    upsertScreen(svc, "f");
+    EXPECT_EQ(svc.screenGrantOf("f"), held);
 
     TEST("screen sessions: the switch and the encoder are told once for each change");
     const int before = probe.policyChanges;

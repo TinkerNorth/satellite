@@ -21,6 +21,7 @@
 #include <optional>
 #include <set>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifndef _WIN32
@@ -217,7 +218,8 @@ struct StreamOffer {
     uint32_t id = 0;
     MediaCipher cipher = MediaCipher::ChaCha20Poly1305;
     MediaKeyBytes pairingKey{};
-    std::array<uint8_t, STREAM_SALT_BYTES> salt{};
+    StreamSalt salt{};
+    ViewerSalt viewerSalt{};
     uint32_t reportEveryFrames = 1;
 };
 
@@ -227,14 +229,14 @@ class LaneViewer {
     LaneViewer(const StreamOffer& offer, TestSocket& socket, uint16_t sendToPort,
                std::function<Bytes(const VideoHeader&)> sentFrame = {})
         : offer_(offer), socket_(socket), sendToPort_(sendToPort), model_(offer.reportEveryFrames),
-          sealer_(
-              offer.cipher,
-              deriveMediaKey(offer.pairingKey, offer.salt, MediaDirection::ClientToHost, offer.id),
-              offer.id),
-          opener_(
-              offer.cipher,
-              deriveMediaKey(offer.pairingKey, offer.salt, MediaDirection::HostToClient, offer.id),
-              offer.id) {
+          sealer_(offer.cipher,
+                  deriveMediaKey(offer.pairingKey, offer.salt, offer.viewerSalt,
+                                 MediaDirection::ClientToHost, offer.id),
+                  offer.id),
+          opener_(offer.cipher,
+                  deriveMediaKey(offer.pairingKey, offer.salt, offer.viewerSalt,
+                                 MediaDirection::HostToClient, offer.id),
+                  offer.id) {
         model_.sentFrame = std::move(sentFrame);
         thread_ = std::thread([this] { run(); });
     }
@@ -248,6 +250,12 @@ class LaneViewer {
     }
 
     std::atomic<bool> quiet{false}; // sends nothing: a viewer that went away
+    std::atomic<bool> neverReports{false};
+    std::atomic<uint64_t> decodeTakesUs{3'000};
+    std::atomic<uint32_t> waiting{0};        // the most in the decoder as a picture left it,
+                                             // since the test last wrote 0 here
+    std::atomic<uint32_t> keyframesAsked{0}; // reports that asked for one
+    std::atomic<uint32_t> smallest{UINT32_MAX};
     std::atomic<uint32_t> frames{0};
     std::atomic<uint32_t> newestFrame{0};
     std::atomic<uint32_t> wrongFrames{0};
@@ -301,6 +309,7 @@ class LaneViewer {
     void run() {
         uint64_t pingDueUs = 0;
         while (!stopping_) {
+            model_.decodeUs = decodeTakesUs;
             for (int i = 0; i < 64; i++) {
                 std::optional<Bytes> datagram = socket_.receive();
                 if (!datagram) break;
@@ -319,7 +328,10 @@ class LaneViewer {
 
     void reportIfDue() {
         if (ends != 0) return;
-        if (const auto report = model_.tick(nowUs())) {
+        const auto report = model_.tick(nowUs());
+        waiting = std::max<uint32_t>(waiting, std::exchange(model_.mostWaitingAsOneLeft, 0));
+        if (report && !neverReports) {
+            if (report->needKeyframe) keyframesAsked++;
             std::array<uint8_t, REPORT_MAX_BYTES> inner{};
             const size_t bytes = encodeReport(*report, inner);
             send({inner.data(), bytes});
@@ -336,6 +348,7 @@ class LaneViewer {
         if (!numbers_.insert(opened->packetNumber).second) repeatedNumbers++;
         datagrams++;
         largest = std::max<uint32_t>(largest, static_cast<uint32_t>(datagram.size()));
+        smallest = std::min<uint32_t>(smallest, static_cast<uint32_t>(datagram.size()));
         const Bytes inner(opened->inner.begin(), opened->inner.end());
         model_.onDatagram(nowUs(), opened->packetNumber, inner);
         frames = static_cast<uint32_t>(model_.decodedCount());
@@ -364,8 +377,8 @@ class LaneViewer {
             endReason = end->reason;
         } else if (const auto probe = decodeProbe(inner)) {
             std::array<uint8_t, PROBE_ACK_BYTES> ack{};
-            const size_t bytes =
-                encodeProbeAck({probe->probeId, static_cast<uint16_t>(datagram.size())}, ack);
+            const size_t bytes = encodeProbeAck(
+                {probe->probeId, static_cast<uint16_t>(datagram.size()), probe->token}, ack);
             send({ack.data(), bytes});
         }
     }

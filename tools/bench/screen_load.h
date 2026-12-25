@@ -47,13 +47,14 @@ class ScreenLoad {
         offer.id = STREAM_ID;
         randombytes_buf(offer.pairingKey.data(), offer.pairingKey.size());
         randombytes_buf(offer.salt.data(), offer.salt.size());
+        randombytes_buf(offer.viewerSalt.data(), offer.viewerSalt.size());
         LaneSetup setup;
         setup.streamId = offer.id;
         setup.cipher = offer.cipher;
         setup.hostToClient =
-            deriveMediaKey(offer.pairingKey, offer.salt, MediaDirection::HostToClient, offer.id);
+            deriveMediaKey(offer.pairingKey, offer.salt, offer.viewerSalt, MediaDirection::HostToClient, offer.id);
         setup.clientToHost =
-            deriveMediaKey(offer.pairingKey, offer.salt, MediaDirection::ClientToHost, offer.id);
+            deriveMediaKey(offer.pairingKey, offer.salt, offer.viewerSalt, MediaDirection::ClientToHost, offer.id);
         setup.viewer = viewing::loopback(socket_.port());
         setup.wireless = false;
         ScreenLane* lane = lanes_.open(setup);
@@ -78,7 +79,7 @@ class ScreenLoad {
         picture_.start({PICTURE, BITS_PER_SECOND, STREAM_MAX_FRAME_BYTES}, *link);
         feed_.emplace(std::move(*encoder), lane->sound, lanes_.senderWake());
         lanes_.setSound(STREAM_ID, true);
-        if (!sound_.start(*feed_, error)) return false;
+        sound_.start(*feed_);
         if (viewing::waitUntil([this] { return viewer_->frames > 0 && viewer_->sounds > 0; })) {
             return true;
         }

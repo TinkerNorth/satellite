@@ -44,15 +44,27 @@ class ScreenSender {
     std::optional<Clock::time_point> pass() noexcept;
     ScreenLane* laneOf(uint32_t streamId) const noexcept;
 
-    void takeInbound() noexcept;
+    // At most `limit` datagrams. True when there are more.
+    bool takeInbound(size_t limit) noexcept;
+    bool hearsNow(const LaneInbound& in) const noexcept;
+    // What must not wait for the rest of a flight: every stream's sound, and what the
+    // viewers said.
+    void serveOthers(const ScreenLane& flying) noexcept;
     void hear(ScreenLane& lane, const LaneInbound& in) noexcept;
     void turn(ScreenLane& lane) noexcept;
     void obey(ScreenLane& lane) noexcept;
     void apply(ScreenLane& lane, const LifeEffects& effects) noexcept;
+    void prove(ScreenLane& lane, const LaneInbound& in, bool newest) noexcept;
+    void sendProbe(ScreenLane& lane, const MediaAddress& to, uint16_t probeId,
+                   size_t datagramBytes) noexcept;
     void sendSound(ScreenLane& lane) noexcept;
     void answerPicture(ScreenLane& lane, LanePicture& picture) noexcept;
     void orderPicture(ScreenLane& lane, LanePicture& picture) noexcept;
-    void sendFrame(ScreenLane& lane, const PictureRing::Cell& cell) noexcept;
+    void refuse(ScreenLane& lane, LanePicture& picture, SendController::Refused why) noexcept;
+    // The flight before is with the network, as far as the system can say.
+    bool flightLeft(LaneSendState& send) noexcept;
+    void sizeSendBuffer() noexcept;
+    void sendFrame(ScreenLane& lane, LanePicture& picture, const PictureRing::Cell& cell) noexcept;
     void sendRepair(ScreenLane& lane, const RepairOrder& order) noexcept;
     void addData(ScreenLane& lane, const Flight& flight, uint32_t shard) noexcept;
     void addParity(ScreenLane& lane, const Flight& flight, uint32_t block, uint32_t row) noexcept;
@@ -61,11 +73,19 @@ class ScreenSender {
     // The batch: `message` is where the next datagram's message goes, `add` seals it
     // as `messageBytes` long, and a full batch leaves by itself.
     std::span<uint8_t> message() noexcept;
-    void add(ScreenLane& lane, size_t messageBytes) noexcept;
+    void add(ScreenLane& lane, size_t messageBytes) noexcept; // to the proven address
+    void addTo(ScreenLane& lane, const MediaAddress& to, size_t messageBytes) noexcept;
     void flush() noexcept;
     size_t encodeShardHeader(const ScreenLane& lane, const Flight& flight, uint32_t shard) noexcept;
 
     static constexpr size_t BATCH = 32;
+    static constexpr size_t INBOUND_IN_A_PASS = 64;
+    static constexpr size_t INBOUND_IN_A_FLIGHT = 16; // after each batch of it
+    // Until the network has the flight before, no frame is ordered. No system tells
+    // when that is, so it is asked.
+    static constexpr uint64_t FLIGHT_CHECK_US = 2'000;
+    // What all streams together ask the system for at least.
+    static constexpr size_t SEND_BUFFER_MIN = size_t{128} * 1024;
     // More than any frame's interval worth waiting for: what is left then is given
     // up as lost, and parity or a report answers it.
     static constexpr std::chrono::milliseconds NO_ROOM_LIMIT{10};
@@ -76,8 +96,10 @@ class ScreenSender {
     std::array<std::array<uint8_t, MEDIA_DATAGRAM_MAX_BYTES>, BATCH> buffers_{};
     std::array<OutgoingDatagram, BATCH> batch_{};
     size_t batched_ = 0;
-    bool stuck_ = false; // the socket had no room for as long as a flight waits
-    uint64_t lastPacketNumber_ = 0;
+    bool stuck_ = false;    // the socket had no room for as long as a flight waits
+    uint64_t accepted_ = 0; // bytes the socket was given, ever
+    size_t sendBufferAsked_ = 0;
+    const ScreenLane* flying_ = nullptr; // whose flight is between two batches
 };
 
 } // namespace satellite::screen

@@ -127,6 +127,10 @@ struct Pc {
         const ScreenView view = director.view(device);
         return view.ended && view.ended->reason == reason;
     }
+    bool endedAs(DeviceRef device, EndReason reason, EndedWhat what) const {
+        return endedAs(device, reason) && director.view(device).ended->what == what;
+    }
+    SoundRouteKind route() const { return director.view(PHONE).soundRoute; }
 };
 
 void testAppTable() {
@@ -473,14 +477,18 @@ void testTakeOver() {
     EXPECT(!pc.director.view(PHONE).ended);
     EXPECT(pc.endedAs(TV, EndReason::TakenOver));
 
-    TEST("taking only the picture leaves the sound on the first, on its stream");
-    const uint32_t before = pc.streamOf(PHONE);
+    TEST("other, when no device holds the sound for itself: it goes with the picture");
     pc.put(TV, play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Other));
+    EXPECT(pc.endedAs(PHONE, EndReason::TakenOver));
+    EXPECT(pc.isAt(TV, Where::Self, Where::Self));
+
+    TEST("a device that holds the sound keeps it, on its stream, as the picture moves");
+    pc.put(PHONE, play(DESKTOP_APP, PictureTarget::Other, SoundTarget::Self));
+    const uint32_t before = pc.streamOf(PHONE);
+    pc.put(TABLET, play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Other));
     EXPECT_EQ(pc.streamOf(PHONE), before);
-    EXPECT(pc.effect(ScreenEffectKind::SetPicture) != nullptr);
-    EXPECT(!pc.paramsOf(PHONE).video);
-    EXPECT(pc.paramsOf(PHONE).audioChannels == 2);
     EXPECT(pc.isAt(PHONE, Where::Other, Where::Self));
+    EXPECT(pc.isAt(TABLET, Where::Self, Where::Other));
 }
 
 void testSound() {
@@ -508,7 +516,7 @@ void testSound() {
     EXPECT(pc.ended(second, EndReason::TakenOver));
     EXPECT_EQ(pc.streamOf(TV), tv);
 
-    TEST("other with no other device there settles as none");
+    TEST("other with nothing anywhere is nothing anywhere");
     Pc alone;
     EXPECT(alone.put(PHONE, play(DESKTOP_APP, PictureTarget::Other, SoundTarget::Other)) ==
            PutResult::Ok);
@@ -539,18 +547,34 @@ void testKeep() {
     EXPECT(pc.effect(ScreenEffectKind::MakeStream) == nullptr);
     EXPECT(!pc.effect(ScreenEffectKind::SetSound)->sound);
 
-    TEST("keep: viewer is ignored");
+    TEST("keep: the same port and salt are the same viewer, and the rest of it is ignored");
     mute.viewer = blindViewer();
     mute.audio = SoundTarget::Picture;
     EXPECT(pc.put(PHONE, mute) == PutResult::Ok);
     EXPECT_EQ(pc.streamOf(PHONE), id);
 
+    TEST("keep: another port or another salt is another viewer, and replaces the stream");
+    for (const bool port : {true, false}) {
+        ScreenPut other = play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture);
+        other.keep = pc.streamOf(PHONE);
+        other.viewer = need(mute.viewer);
+        other.viewer->videoCount = 2;
+        if (port) other.viewer->port++;
+        if (!port) other.viewer->salt[3] ^= 1;
+        EXPECT(pc.put(PHONE, other) == PutResult::Ok);
+        EXPECT(pc.ended(other.keep, EndReason::Restarted));
+        const ScreenEffect* made = pc.effect(ScreenEffectKind::MakeStream);
+        EXPECT(made != nullptr && made->viewerSalt == other.viewer->salt);
+        mute.viewer = other.viewer;
+    }
+    const uint32_t last = pc.streamOf(PHONE);
+
     TEST("keep: an id that is not the caller's live stream makes a new one");
     ScreenPut stale = play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture);
-    stale.keep = id + 500;
+    stale.keep = last + 500;
     pc.put(PHONE, stale);
-    EXPECT(pc.streamOf(PHONE) != id);
-    EXPECT(pc.ended(id, EndReason::Restarted));
+    EXPECT(pc.streamOf(PHONE) != last);
+    EXPECT(pc.ended(last, EndReason::Restarted));
     const uint32_t phones = pc.streamOf(PHONE);
     ScreenPut thief = play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture);
     thief.keep = phones;
@@ -594,6 +618,15 @@ void testRefusals() {
             PutResult::NothingPlayable);
     refused(play(DESKTOP_APP, PictureTarget::Other, SoundTarget::Self, silentViewer()),
             PutResult::NothingPlayable);
+
+    TEST("a kept stream whose viewer plays no sound cannot be left with the sound alone");
+    pc.put(PHONE, play(DESKTOP_APP, PictureTarget::Self, SoundTarget::Picture, silentViewer()));
+    const uint32_t own = pc.streamOf(PHONE);
+    ScreenPut alone = play(DESKTOP_APP, PictureTarget::None, SoundTarget::Self);
+    alone.keep = own;
+    alone.viewer.reset();
+    EXPECT(pc.put(PHONE, alone) == PutResult::NothingPlayable);
+    EXPECT_EQ(pc.streamOf(PHONE), own);
 }
 
 void testStops() {
@@ -793,58 +826,168 @@ void testCloseAnApp() {
     EXPECT(!held.isClosing(TERMINAL) && !held.director.names(TERMINAL));
 }
 
-void testLostDeviceHandsTheSoundBack() {
-    const auto phoneHasTheSound = [](Pc& pc, const ViewerDescriptor& tv) {
-        pc.put(TV, play(STEAM, PictureTarget::Self, SoundTarget::Picture, tv));
+void testLostDeviceKeepsQuiet() {
+    const auto phoneHasTheSound = [](Pc& pc) {
+        pc.put(TV, play(STEAM, PictureTarget::Self, SoundTarget::Picture));
         pc.put(PHONE, play(STEAM, PictureTarget::Other, SoundTarget::Self));
         EXPECT(pc.isAt(PHONE, Where::Other, Where::Self));
+        EXPECT(pc.route() == SoundRouteKind::Device);
     };
-    TEST("the device that has the sound is lost: the sound returns to the picture's stream");
-    for (const bool streamOnly : {true, false}) {
+    TEST("the device that has the sound is lost, however: nothing starts to play aloud");
+    for (const EndReason reason :
+         {EndReason::ViewerLost, EndReason::SessionClosed, EndReason::Shutdown}) {
         Pc pc(true);
-        phoneHasTheSound(pc, viewerAt(1));
+        phoneHasTheSound(pc);
         const uint32_t tv = pc.streamOf(TV);
         const uint32_t phone = pc.streamOf(PHONE);
-        const EndReason reason = streamOnly ? EndReason::ViewerLost : EndReason::SessionClosed;
-        pc.last = streamOnly ? pc.director.streamFailed(phone, reason)
-                             : pc.director.sessionEnded(PHONE, reason);
-        EXPECT(pc.ended(phone, reason) && pc.endedAs(PHONE, reason));
+        pc.last = reason == EndReason::ViewerLost ? pc.director.streamFailed(phone, reason)
+                                                  : pc.director.sessionEnded(PHONE, reason);
+        EXPECT(pc.ended(phone, reason) && pc.endedAs(PHONE, reason, EndedWhat::Sound));
+        EXPECT(pc.effect(ScreenEffectKind::SetSound) == nullptr);
+        EXPECT_EQ(pc.streamOf(TV), tv);
+        EXPECT(pc.isAt(TV, Where::Self, Where::None));
+        EXPECT(pc.route() == SoundRouteKind::None);
+
+        TEST("and one write of picture, from any client, starts it");
+        pc.put(TABLET, play(STEAM, PictureTarget::Other, SoundTarget::Picture));
         const ScreenEffect* on = pc.effect(ScreenEffectKind::SetSound);
         EXPECT(on != nullptr && on->stream == tv && on->sound);
-        EXPECT_EQ(pc.streamOf(TV), tv);
         EXPECT(pc.isAt(TV, Where::Self, Where::Self));
-        EXPECT_EQ(int{pc.paramsOf(TV).audioChannels}, 2);
+        EXPECT(pc.route() == SoundRouteKind::Picture);
     }
 
     TEST("the operator removes it: the same");
     Pc removed(true);
-    phoneHasTheSound(removed, viewerAt(1));
+    phoneHasTheSound(removed);
     removed.director.deviceRemoved(PHONE);
-    EXPECT(removed.isAt(TV, Where::Self, Where::Self));
-    EXPECT(removed.endedAs(PHONE, EndReason::SessionClosed));
+    EXPECT(removed.isAt(TV, Where::Self, Where::None));
+    EXPECT(removed.route() == SoundRouteKind::None);
+    EXPECT(removed.endedAs(PHONE, EndReason::SessionClosed, EndedWhat::Sound));
 
-    TEST("the picture's viewer plays no sound, or there is no picture: the sound stops");
-    Pc silent(true);
-    phoneHasTheSound(silent, silentViewer());
-    silent.director.sessionEnded(PHONE, EndReason::SessionClosed);
-    EXPECT(silent.isAt(TV, Where::Self, Where::None));
+    TEST("it is lost with no picture anywhere: the next app played has its sound");
     Pc alone(true);
     alone.put(PHONE, play(STEAM, PictureTarget::None, SoundTarget::Self));
     EXPECT(alone.isAt(PHONE, Where::None, Where::Self));
     alone.director.sessionEnded(PHONE, EndReason::SessionClosed);
     EXPECT(alone.isAt(TV, Where::None, Where::None));
-
-    TEST("a device that asks for no sound gets silence: that is asking, not loss");
-    Pc asks(true);
-    phoneHasTheSound(asks, viewerAt(1));
-    asks.put(PHONE, play(STEAM, PictureTarget::Other, SoundTarget::None));
-    EXPECT(asks.isAt(TV, Where::Self, Where::None));
+    EXPECT(alone.route() == SoundRouteKind::Picture);
 
     TEST("the device with the picture is lost: the sound stays on the other");
     Pc picture(true);
-    phoneHasTheSound(picture, viewerAt(1));
+    phoneHasTheSound(picture);
     picture.director.sessionEnded(TV, EndReason::SessionClosed);
     EXPECT(picture.isAt(PHONE, Where::None, Where::Self));
+    EXPECT(picture.route() == SoundRouteKind::Device);
+
+    TEST("the picture stops while the sound is off: the next one has its sound");
+    Pc off(true);
+    off.put(TV, play(STEAM, PictureTarget::Self, SoundTarget::None));
+    EXPECT(off.route() == SoundRouteKind::None);
+    off.director.streamFailed(off.streamOf(TV), EndReason::ViewerLost);
+    EXPECT(off.route() == SoundRouteKind::Picture);
+
+    TEST("everything stops while a device holds the sound: the route starts over");
+    Pc all(true);
+    phoneHasTheSound(all);
+    all.director.stopEverywhere(EndReason::Stopped);
+    EXPECT(all.route() == SoundRouteKind::Picture);
+    EXPECT(all.endedAs(PHONE, EndReason::Stopped, EndedWhat::Sound));
+    EXPECT(all.endedAs(TV, EndReason::Stopped, EndedWhat::Picture));
+}
+
+void testWhatEnded() {
+    ScreenPut quiet = play(STEAM, PictureTarget::Other, SoundTarget::None);
+    quiet.viewer.reset();
+    Pc pc(true);
+    pc.put(TV, play(STEAM, PictureTarget::Self, SoundTarget::Picture));
+
+    TEST("ended: the sound a device held alone went to another one: takenOver, sound");
+    pc.put(PHONE, play(STEAM, PictureTarget::Other, SoundTarget::Self));
+    pc.put(TABLET, play(STEAM, PictureTarget::Other, SoundTarget::Self));
+    EXPECT(pc.endedAs(PHONE, EndReason::TakenOver, EndedWhat::Sound));
+
+    TEST("ended: or back to the device with the picture: the same");
+    pc.put(PHONE, play(STEAM, PictureTarget::Other, SoundTarget::Picture));
+    EXPECT(pc.endedAs(TABLET, EndReason::TakenOver, EndedWhat::Sound));
+
+    TEST("ended: another device's write turned it off: stopped, sound");
+    pc.put(PHONE, play(STEAM, PictureTarget::Other, SoundTarget::Self));
+    pc.put(TABLET, quiet);
+    EXPECT(pc.endedAs(PHONE, EndReason::Stopped, EndedWhat::Sound));
+
+    TEST("ended: a picture's ending is a picture's, with or without its sound");
+    for (const SoundTarget audio : {SoundTarget::Picture, SoundTarget::None}) {
+        pc.put(TV, play(STEAM, PictureTarget::Self, audio));
+        pc.put(PHONE, play(STEAM, PictureTarget::Self, audio));
+        EXPECT(pc.endedAs(TV, EndReason::TakenOver, EndedWhat::Picture));
+    }
+
+    TEST("ended: a device has one, the newest");
+    pc.put(TV, play(STEAM, PictureTarget::Other, SoundTarget::Self));
+    pc.put(TABLET, play(STEAM, PictureTarget::Other, SoundTarget::Self));
+    EXPECT(pc.endedAs(TV, EndReason::TakenOver, EndedWhat::Sound));
+
+    TEST("ended: one that loses the sound it held and the picture it sent reads the picture's");
+    ScreenPut cast = play(STEAM, PictureTarget::Cast, SoundTarget::Self);
+    cast.cast = CAST;
+    pc.put(PHONE, cast);
+    pc.director.stopEverywhere(EndReason::Stopped);
+    EXPECT(pc.endedAs(PHONE, EndReason::Stopped, EndedWhat::Picture));
+}
+
+void testSoundThatFails() {
+    TEST("the PC's sound fails: the picture goes on, the sound is nowhere, the route stays");
+    Pc pc(true);
+    pc.put(TV, play(STEAM, PictureTarget::Self, SoundTarget::Picture));
+    const uint32_t tv = pc.streamOf(TV);
+    const uint32_t before = pc.epoch.current();
+    pc.last = pc.director.soundFailed();
+    const ScreenEffect* off = pc.effect(ScreenEffectKind::SetSound);
+    EXPECT(off != nullptr && off->stream == tv && !off->sound);
+    EXPECT(pc.isAt(TV, Where::Self, Where::None));
+    EXPECT(pc.route() == SoundRouteKind::Picture);
+    EXPECT(pc.epoch.current() != before);
+    EXPECT(pc.director.soundFailed().empty());
+
+    TEST("the next write that asks for the sound tries again, on the stream there is");
+    ScreenPut again = play(STEAM, PictureTarget::Self, SoundTarget::None);
+    again.keep = tv;
+    pc.put(TV, again);
+    EXPECT(pc.isAt(TV, Where::Self, Where::None));
+    again.audio = SoundTarget::Picture;
+    pc.put(TV, again);
+    EXPECT_EQ(pc.streamOf(TV), tv);
+    EXPECT(pc.isAt(TV, Where::Self, Where::Self));
+
+    TEST("a refused write tries nothing");
+    pc.director.soundFailed();
+    EXPECT(pc.put(PHONE, play(STEAM, PictureTarget::Self, SoundTarget::Picture, blindViewer())) ==
+           PutResult::NothingPlayable);
+    again.audio = SoundTarget::Other; // which asks for nothing
+    pc.put(TV, again);
+    EXPECT(pc.isAt(TV, Where::Self, Where::None));
+
+    TEST("a device that held the sound alone has nothing left: captureFailed, sound");
+    pc.put(PHONE, play(STEAM, PictureTarget::Other, SoundTarget::Self));
+    const uint32_t phone = pc.streamOf(PHONE);
+    pc.last = pc.director.soundFailed();
+    EXPECT(pc.ended(phone, EndReason::CaptureFailed));
+    EXPECT(pc.endedAs(PHONE, EndReason::CaptureFailed, EndedWhat::Sound));
+    EXPECT(pc.isAt(TV, Where::Self, Where::None));
+
+    TEST("a PC with no sound to give: its picture is silent, and its sound alone is nothing");
+    Pc mute(true);
+    EXPECT(mute.director.setHostSound(false).empty());
+    mute.put(TV, play(STEAM, PictureTarget::Self, SoundTarget::Picture));
+    EXPECT(mute.isAt(TV, Where::Self, Where::None));
+    EXPECT(mute.route() == SoundRouteKind::Picture);
+    EXPECT(mute.put(PHONE, play(STEAM, PictureTarget::Other, SoundTarget::Self)) ==
+           PutResult::NothingPlayable);
+    ScreenPut cast = play(STEAM, PictureTarget::Cast, SoundTarget::Picture);
+    cast.cast = CAST;
+    mute.put(TV, cast);
+    EXPECT(!mute.effect(ScreenEffectKind::StartCast)->sound);
+    EXPECT(mute.isAt(TV, Where::Cast, Where::None));
 }
 
 void testEndingsLapse() {
@@ -1062,21 +1205,21 @@ void testWhoseCastItIs() {
     removed.director.deviceRemoved(PHONE);
     EXPECT(removed.isAt(TV, Where::None, Where::Self));
 
-    TEST("a phone that has the sound of a Cast picture is lost: the TV gets it back");
+    TEST("a phone that has the sound of a Cast picture is lost: the TV stays silent");
     Pc back(true);
     back.put(PHONE, castTo(CAST, SoundTarget::Self));
     back.last = back.director.streamFailed(back.streamOf(PHONE), EndReason::ViewerLost);
-    const ScreenEffect* on = back.effect(ScreenEffectKind::SetCastSound);
-    EXPECT(on != nullptr && on->sound);
-    EXPECT(back.isAt(PHONE, Where::Cast, Where::Cast));
-    EXPECT(back.endedAs(PHONE, EndReason::ViewerLost));
+    EXPECT(back.effect(ScreenEffectKind::SetCastSound) == nullptr);
+    EXPECT(back.isAt(PHONE, Where::Cast, Where::None));
+    EXPECT(back.endedAs(PHONE, EndReason::ViewerLost, EndedWhat::Sound));
 
     TEST("the TV fails while its sender has the sound: it hears on, and reads why the TV stopped");
     Pc hears(true);
     hears.put(PHONE, castTo(CAST, SoundTarget::Self));
     hears.director.castFailed(CAST, EndReason::ViewerFailed);
     EXPECT(hears.isAt(PHONE, Where::None, Where::Self));
-    EXPECT(hears.endedAs(PHONE, EndReason::ViewerFailed));
+    EXPECT(hears.endedAs(PHONE, EndReason::ViewerFailed, EndedWhat::Picture));
+    EXPECT(hears.streamOf(PHONE) != 0);
 
     TEST("and once it stops that sound itself, it reads no ending");
     hears.put(PHONE, none);
@@ -1136,18 +1279,22 @@ void testAnySequence() {
                           v.appStarting,
                           v.video,
                           v.audio,
+                          v.soundRoute,
                           v.cast,
                           v.apps,
                           v.closing,
                           v.stream ? v.stream->id : 0U,
                           v.stream ? v.stream->params : StreamParams{},
-                          v.ended ? v.ended->reason : EndReason::None};
+                          v.ended ? v.ended->reason : EndReason::None,
+                          v.ended ? v.ended->what : EndedWhat::Picture};
     };
     for (int step = 0; step < 30000; step++) {
         const uint32_t epoch = pc.epoch.current();
         const std::array before{summary(PHONE), summary(TV), summary(TABLET)};
         const DeviceRef device = devices[random() % 3];
-        switch (random() % 11) {
+        const Where soundBefore = pc.director.view(device).audio;
+        const auto event = random() % 13;
+        switch (event) {
         case 0:
         case 1:
         case 2:
@@ -1189,12 +1336,33 @@ void testAnySequence() {
             if (sound == Where::Other) EXPECT(pc.director.view(device).audio == Where::Other);
             break;
         }
+        case 10:
+            pc.director.soundFailed();
+            break;
+        case 11:
+            pc.director.setHostSound(random() % 4 != 0);
+            break;
         default: {
             HostScreen host = host1080();
             host.width = random() % 2 == 0 ? 1920 : 1280;
             pc.director.setHostScreen(host, pc.nextStream++);
             break;
         }
+        }
+        const ScreenView now = pc.director.view(device);
+        // Only a write puts the sound somewhere.
+        if (event > 3 && soundBefore == Where::None) EXPECT(now.audio == Where::None);
+        switch (now.soundRoute) {
+        case SoundRouteKind::Picture:
+            EXPECT(now.audio == Where::None || now.audio == now.video);
+            break;
+        case SoundRouteKind::Device:
+            EXPECT(now.audio == Where::Self || now.audio == Where::Other);
+            EXPECT(now.audio != now.video || now.audio == Where::Other);
+            break;
+        case SoundRouteKind::None:
+            EXPECT(now.audio == Where::None && now.video != Where::None);
+            break;
         }
         int pictures = 0;
         int sounds = 0;
@@ -1240,7 +1408,9 @@ int main() {
         testStops();
         testOwnEndings();
         testCloseAnApp();
-        testLostDeviceHandsTheSoundBack();
+        testLostDeviceKeepsQuiet();
+        testWhatEnded();
+        testSoundThatFails();
         testEndingsLapse();
         testCast();
         testWhoseCastItIs();

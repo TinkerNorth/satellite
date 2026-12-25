@@ -9,6 +9,9 @@ namespace satellite::screen {
 
 namespace {
 
+constexpr std::ptrdiff_t PROBE_TOKEN_AT = 4;
+constexpr std::ptrdiff_t PROBE_ACK_TOKEN_AT = 6;
+
 bool isKind(std::span<const uint8_t> inner, MediaKind kind, size_t minBytes) noexcept {
     return inner.size() >= minBytes && inner[0] == static_cast<uint8_t>(kind);
 }
@@ -180,12 +183,16 @@ size_t encodeProbe(const ProbeMessage& probe, size_t innerBytes, std::span<uint8
     if (innerBytes < PROBE_MIN_BYTES || innerBytes > MEDIA_INNER_MAX_BYTES) return 0;
     if (!begin(out, MediaKind::Probe, innerBytes)) return 0;
     bits::storeBe16(out.data() + 2, probe.probeId);
+    std::copy(probe.token.begin(), probe.token.end(), out.begin() + PROBE_TOKEN_AT);
     return innerBytes;
 }
 
 std::optional<ProbeMessage> decodeProbe(std::span<const uint8_t> inner) noexcept {
     if (!isKind(inner, MediaKind::Probe, PROBE_MIN_BYTES)) return std::nullopt;
-    return ProbeMessage{bits::loadBe16(inner.data() + 2)};
+    ProbeMessage out;
+    out.probeId = bits::loadBe16(inner.data() + 2);
+    std::copy_n(inner.begin() + PROBE_TOKEN_AT, PROBE_TOKEN_BYTES, out.token.begin());
+    return out;
 }
 
 size_t encodePong(const PongMessage& pong, std::span<uint8_t> out) noexcept {
@@ -245,12 +252,17 @@ size_t encodeProbeAck(const ProbeAckMessage& ack, std::span<uint8_t> out) noexce
     if (!begin(out, MediaKind::ProbeAck, PROBE_ACK_BYTES)) return 0;
     bits::storeBe16(out.data() + 2, ack.probeId);
     bits::storeBe16(out.data() + 4, ack.datagramBytes);
+    std::copy(ack.token.begin(), ack.token.end(), out.begin() + PROBE_ACK_TOKEN_AT);
     return PROBE_ACK_BYTES;
 }
 
 std::optional<ProbeAckMessage> decodeProbeAck(std::span<const uint8_t> inner) noexcept {
     if (!isKind(inner, MediaKind::ProbeAck, PROBE_ACK_BYTES)) return std::nullopt;
-    return ProbeAckMessage{bits::loadBe16(inner.data() + 2), bits::loadBe16(inner.data() + 4)};
+    ProbeAckMessage out;
+    out.probeId = bits::loadBe16(inner.data() + 2);
+    out.datagramBytes = bits::loadBe16(inner.data() + 4);
+    std::copy_n(inner.begin() + PROBE_ACK_TOKEN_AT, PROBE_TOKEN_BYTES, out.token.begin());
+    return out;
 }
 
 size_t encodeReport(const ReportMessage& report, std::span<uint8_t> out) noexcept {
@@ -259,7 +271,8 @@ size_t encodeReport(const ReportMessage& report, std::span<uint8_t> out) noexcep
     if (!begin(out, MediaKind::Report, bytes)) return 0;
     uint8_t* p = out.data();
     p[1] = bits::lowByte((report.gap ? bits::u32(REPORT_FLAG_GAP) : 0U) |
-                         (report.needKeyframe ? bits::u32(REPORT_FLAG_NEED_KEYFRAME) : 0U));
+                         (report.needKeyframe ? bits::u32(REPORT_FLAG_NEED_KEYFRAME) : 0U) |
+                         (report.behind ? bits::u32(REPORT_FLAG_BEHIND) : 0U));
     p[2] = report.timingCount;
     p[3] = report.neededCount;
     bits::storeBe32(p + 4, report.ackFrame);
@@ -291,6 +304,7 @@ std::optional<ReportMessage> decodeReport(std::span<const uint8_t> inner) noexce
     ReportMessage out;
     out.gap = (bits::u32(p[1]) & REPORT_FLAG_GAP) != 0;
     out.needKeyframe = (bits::u32(p[1]) & REPORT_FLAG_NEED_KEYFRAME) != 0;
+    out.behind = (bits::u32(p[1]) & REPORT_FLAG_BEHIND) != 0;
     out.timingCount = p[2];
     out.neededCount = p[3];
     if (!reportCountsValid(out) || inner.size() < reportBytes(out)) return std::nullopt;

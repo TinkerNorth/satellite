@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <optional>
@@ -105,7 +106,19 @@ class ViewerModel {
     static constexpr uint64_t LATE_AFTER_US = 1'000;
     static constexpr uint64_t REPORT_AT_LEAST_US = 100'000;
 
-    uint64_t decodeUs = 3'000;
+    static constexpr uint32_t WAIT_AS_ONE_LEAVES = 2;
+    static constexpr uint32_t WAIT_AT_ANY_TIME = 4;
+    static constexpr uint64_t BEHIND_AT_MOST_US = 100'000;
+
+    uint64_t decodeUs = 3'000; // one picture; the next waits for it
+    bool decodes = true;       // false: frames arrive and nothing ever leaves
+
+    // A decoder that returns a picture only once so many later frames were given. A
+    // viewer that knows it does not count them as waiting; one that does not finds out.
+    void holdBack(uint32_t frames, bool known) {
+        holdsBack_ = frames;
+        keepsUpWith_ = known ? frames : 0;
+    }
 
     void onDatagram(uint64_t nowUs, uint64_t number, const Bytes& inner) {
         countPacket(nowUs, number);
@@ -148,6 +161,7 @@ class ViewerModel {
                                              saturated(nowUs - frame.firstArrivalUs),
                                              static_cast<uint16_t>(frame.packets)});
             if (timing_.size() > REPORT_MAX_TIMINGS) timing_.pop_back();
+            letLeave(nowUs);
             decodeWhatCan(nowUs);
             if (completedSinceReport_ >= reportEveryFrames_) reportDue_ = true;
         }
@@ -155,6 +169,8 @@ class ViewerModel {
 
     // A report when one is due now.
     std::optional<ReportMessage> tick(uint64_t nowUs) {
+        letLeave(nowUs);
+        followBehind(nowUs);
         const std::optional<uint32_t> late = oldestLate(nowUs);
         if (late && *late != lastGap_) reportDue_ = true;
         lastGap_ = late.value_or(0);
@@ -171,6 +187,8 @@ class ViewerModel {
     void loseDecoder() {
         needKeyframe_ = true;
         decoded_.clear();
+        inside_.clear();
+        behind_ = false;
     }
 
     bool hasDecoded(uint32_t frame) const { return decodedAt_.contains(frame); }
@@ -181,6 +199,17 @@ class ViewerModel {
         return it == decodedAt_.end() ? std::nullopt : std::optional(it->second);
     }
 
+    bool behind() const { return behind_; }
+    // Frames in the decoder beyond what it holds when it keeps up.
+    uint32_t waiting() const {
+        const auto inside = static_cast<uint32_t>(inside_.size());
+        return anyLeft_ && inside > keepsUpWith_ ? inside - keepsUpWith_ : 0;
+    }
+    uint32_t newestLeft() const { return left_.empty() ? 0 : left_.back().first; }
+    // Every picture that left the decoder, and when.
+    const std::vector<std::pair<uint32_t, uint64_t>>& left() const { return left_; }
+
+    uint32_t mostWaitingAsOneLeft = 0;
     uint32_t repairShards = 0;
     uint32_t wrongFrames = 0; // rebuilt bytes that are not the frame that was sent
     std::function<Bytes(const VideoHeader&)> sentFrame;
@@ -231,6 +260,7 @@ class ViewerModel {
     void echo(uint64_t nowUs, uint32_t sendTimeUs) {
         echoSendTimeUs_ = sendTimeUs;
         echoAtUs_ = nowUs;
+        echoed_ = true;
     }
 
     void sawFrame(uint64_t nowUs, uint32_t frame) {
@@ -264,11 +294,47 @@ class ViewerModel {
             if (keyframe) needKeyframe_ = false;
             decoded_.insert(number);
             decodedAt_[number] = nowUs;
+            if (decodes) give(number, nowUs);
             newestDecodedNow_ = number;
             droppedThrough_ = number;
             frames_.erase(frames_.begin(), std::next(it));
             it = frames_.begin();
         }
+    }
+
+    struct Inside {
+        uint32_t frame = 0;
+        uint64_t doneUs = 0;
+    };
+
+    void give(uint32_t frame, uint64_t nowUs) {
+        freeAtUs_ = std::max(freeAtUs_, nowUs) + decodeUs;
+        inside_.push_back({frame, freeAtUs_});
+        if (waiting() >= WAIT_AT_ANY_TIME) turnBehind(true);
+    }
+
+    void turnBehind(bool behind) {
+        if (behind_ != behind) reportDue_ = true;
+        behind_ = behind;
+    }
+
+    void letLeave(uint64_t nowUs) {
+        while (inside_.size() > holdsBack_ && inside_[holdsBack_].doneUs <= nowUs) {
+            leftUs_ = std::max(leftUs_, inside_[holdsBack_].doneUs);
+            left_.emplace_back(inside_.front().frame, leftUs_);
+            inside_.pop_front();
+            anyLeft_ = true;
+            if (behind_) reportDue_ = true;
+            mostWaitingAsOneLeft = std::max(mostWaitingAsOneLeft, waiting());
+            turnBehind(waiting() >= WAIT_AS_ONE_LEAVES);
+        }
+    }
+
+    // A decoder that returns nothing for so long is not slow: it holds what it holds.
+    void followBehind(uint64_t nowUs) {
+        if (!behind_ || nowUs - leftUs_ <= BEHIND_AT_MOST_US) return;
+        keepsUpWith_ = static_cast<uint32_t>(inside_.size());
+        turnBehind(false);
     }
 
     void check(const Frame& frame) {
@@ -292,17 +358,18 @@ class ViewerModel {
 
     ReportMessage report(uint64_t nowUs, const std::optional<uint32_t>& late) {
         ReportMessage out;
-        for (const auto& [frame, at] : decodedAt_) {
-            if (at + decodeUs <= nowUs) out.ackFrame = frame;
+        out.ackFrame = newestLeft();
+        for (const auto& [frame, at] : left_) {
+            const uint32_t back = out.ackFrame - frame;
+            if (back >= 1 && back <= 32) out.ackMask |= 1U << (back - 1);
         }
-        for (uint32_t i = 0; i < 32 && out.ackFrame > i + 1; i++) {
-            if (hasDecoded(out.ackFrame - 1 - i)) out.ackMask |= 1U << i;
-        }
+        out.behind = behind_;
         out.highestFrame = highestFrame_;
         out.highestPacket = static_cast<uint32_t>(highestPacket_ & UINT32_MAX);
         out.receivedPackets = accepted_;
         out.echoSendTimeUs = echoSendTimeUs_;
-        out.holdUs = saturated(nowUs - echoAtUs_);
+        // Nothing that carries a time arrived yet: the field's end says so.
+        out.holdUs = echoed_ ? saturated(nowUs - echoAtUs_) : REPORT_FIELD_SATURATED;
         uint64_t longest = 0;
         for (const auto& run : runs_) longest = std::max(longest, run.second);
         out.maxLossRun = saturated(longest);
@@ -343,6 +410,16 @@ class ViewerModel {
     bool needKeyframe_ = true;
     bool toldNeedKeyframe_ = false;
     bool reportDue_ = false;
+    bool echoed_ = false;
+
+    std::deque<Inside> inside_; // the decoder: given and not returned
+    std::vector<std::pair<uint32_t, uint64_t>> left_;
+    uint64_t freeAtUs_ = 0;
+    uint64_t leftUs_ = 0;
+    uint32_t holdsBack_ = 0;
+    uint32_t keepsUpWith_ = 0;
+    bool anyLeft_ = false;
+    bool behind_ = false;
 };
 
 } // namespace satellite::screen::test

@@ -12,6 +12,7 @@
 #include "core/screen/effect_list.h"
 #include "core/screen/media_wire.h"
 #include "core/screen/screen_epoch.h"
+#include "core/screen/sound_route.h"
 #include "core/screen/stream_params.h"
 
 #include <array>
@@ -37,11 +38,9 @@ struct AppPresence {
 using AppPresences = std::array<AppPresence, MAX_APPS>;
 using AppFlags = std::array<bool, MAX_APPS>;
 
-using DeviceRef = uint32_t; // 0 is no device
-using CastRef = uint32_t;   // 0 is no Cast device
+using CastRef = uint32_t; // 0 is no Cast device
 
 enum class PictureTarget : uint8_t { None, Self, Other, Cast };
-enum class SoundTarget : uint8_t { None, Self, Other, Picture };
 
 struct ScreenPut {
     std::optional<AppRef> app; // nothing: an id the host does not list
@@ -89,11 +88,15 @@ struct ScreenEffect {
     bool sound = false;
     EndReason reason = EndReason::None;
     StreamParams params;
+    ViewerSalt viewerSalt{}; // MakeStream's
 };
 
 using ScreenEffects = EffectList<ScreenEffect, 10>;
 
 enum class Where : uint8_t { None, Self, Other, Cast };
+
+// What an ending was. `Sound`: one the device held alone.
+enum class EndedWhat : uint8_t { Picture, Sound };
 
 struct ScreenView {
     struct Stream {
@@ -102,6 +105,7 @@ struct ScreenView {
     };
     struct Ended {
         EndReason reason = EndReason::None;
+        EndedWhat what = EndedWhat::Picture;
         std::optional<AppRef> app;
         uint32_t epoch = 0;
     };
@@ -113,6 +117,7 @@ struct ScreenView {
     bool appStarting = false;
     Where video = Where::None;
     Where audio = Where::None;
+    SoundRouteKind soundRoute = SoundRouteKind::Picture;
     CastRef cast = 0; // when either is on a Cast device
     std::optional<Stream> stream;
     std::optional<Ended> ended;
@@ -159,8 +164,13 @@ class ScreenDirector {
     ScreenEffects setHostScreen(const HostScreen& host, uint32_t freshStreamId) noexcept;
     ScreenEffects streamFailed(uint32_t stream, EndReason reason) noexcept;
     ScreenEffects castFailed(CastRef cast, EndReason reason) noexcept;
+    // The PC's sound can or cannot be taken now. Without it no stream carries sound,
+    // and a write for the sound alone has nothing to play.
+    ScreenEffects setHostSound(bool available) noexcept;
+    // It could not be captured or encoded: it is nowhere until a write asks for it.
+    ScreenEffects soundFailed() noexcept;
     // A device is gone and did not ask to stop: its streams end, and a sound it had
-    // taken returns to the picture. A picture it sent to a Cast device plays on.
+    // taken goes nowhere. A picture it sent to a Cast device plays on.
     ScreenEffects sessionEnded(DeviceRef device, EndReason reason) noexcept;
     // The operator took it off this PC: its Cast picture stops too.
     ScreenEffects deviceRemoved(DeviceRef device) noexcept;
@@ -186,15 +196,6 @@ class ScreenDirector {
     static constexpr size_t MAX_STREAMS = 2;
     static constexpr size_t MAX_ENDED = 32;
 
-    struct Place {
-        enum class Kind : uint8_t { None, Device, Cast };
-        Kind kind = Kind::None;
-        uint32_t ref = 0;
-        bool operator==(const Place&) const = default;
-        bool isDevice(DeviceRef device) const noexcept {
-            return kind == Kind::Device && ref == device;
-        }
-    };
     struct Stream {
         uint32_t id = 0; // 0: the slot is free
         DeviceRef device = 0;
@@ -205,13 +206,14 @@ class ScreenDirector {
     struct Ended {
         DeviceRef device = 0; // 0: the slot is free
         EndReason reason = EndReason::None;
+        EndedWhat what = EndedWhat::Picture;
         std::optional<AppRef> app;
         uint32_t epoch = 0;      // 0 until the move that shows it
         uint64_t lapsesAtUs = 0; // 0 until a tick
         // No view shows when it lapses, so giving it a time moves no epoch.
         bool operator==(const Ended& other) const noexcept {
-            return device == other.device && reason == other.reason && app == other.app &&
-                   epoch == other.epoch;
+            return device == other.device && reason == other.reason && what == other.what &&
+                   app == other.app && epoch == other.epoch;
         }
     };
     // What a view shows and what cannot change without it, so comparing two says
@@ -224,14 +226,16 @@ class ScreenDirector {
         bool starting = false;
         Place picture;
         DeviceRef castSender = 0; // whose viewing a Cast picture is; 0 when there is none
-        Place sound;
+        SoundRoute route;
+        Place sound; // where the route leads, or nowhere when it cannot play there
         std::array<Stream, MAX_STREAMS> streams{};
         std::array<Ended, MAX_ENDED> ended{};
         bool operator==(const State&) const = default;
     };
     struct Move {
         Place picture;
-        Place sound;
+        SoundRoute route;
+        Place sound;                            // relocate's own, from the two above
         EndReason reason = EndReason::None;     // None: a PUT, where each device's differs
         EndReason castReason = EndReason::None; // for a Cast picture, where it is another
         DeviceRef actor = 0; // the device that asked; its own ending is not recorded
@@ -239,23 +243,23 @@ class ScreenDirector {
     };
 
     Place resolvePicture(DeviceRef caller, const ScreenPut& write) const noexcept;
-    Place resolveSound(DeviceRef caller, const ScreenPut& write,
-                       const Place& picture) const noexcept;
     Stream* streamOf(DeviceRef device) noexcept;
     const Stream* streamOf(DeviceRef device) const noexcept;
-    bool canKeep(const Stream* stream, uint32_t keep, bool picture) const noexcept;
+    bool canKeep(const Stream* stream, const ScreenPut& write, bool picture) const noexcept;
     PutResult buildStream(const std::optional<ViewerDescriptor>& viewer, DeviceRef device,
                           uint32_t id, bool picture, bool sound, Stream& out) const noexcept;
 
-    bool playsSound(const Move& move) const noexcept;
+    bool soundPlays() const noexcept { return hostSound_ && !soundFailed_; }
+    uint8_t soundChannels(const ViewerDescriptor& viewer) const noexcept;
+    bool playsSound(const Move& move, const Place& sound) const noexcept;
 
     void makeCurrent(AppRef app, uint64_t nowUs, ScreenEffects& out) noexcept;
-    void relocate(const Move& move, ScreenEffects& out) noexcept;
+    void relocate(Move move, ScreenEffects& out) noexcept;
     EndReason reasonFor(DeviceRef device, const Move& move) const noexcept;
     void moveCast(const Move& move, ScreenEffects& out) noexcept;
     void adjustStream(Stream& stream, const Move& move, ScreenEffects& out) noexcept;
     static void endStream(Stream& stream, EndReason reason, ScreenEffects& out) noexcept;
-    void recordEnded(DeviceRef device, EndReason reason) noexcept;
+    void recordEnded(DeviceRef device, EndReason reason, EndedWhat what) noexcept;
     void clearEnded(DeviceRef device) noexcept;
     void stopAll(EndReason reason, ScreenEffects& out, DeviceRef actor = 0) noexcept;
     ScreenEffects loseDevice(DeviceRef device, EndReason reason, bool castToo) noexcept;
@@ -266,6 +270,8 @@ class ScreenDirector {
     ScreenEpoch& epoch_;
     const uint64_t closeWaitUs_;
     HostScreen host_;
+    bool hostSound_ = true;
+    bool soundFailed_ = false; // until a write asks for the sound
     State state_;
     uint64_t startDeadlineUs_ = 0;
     std::array<uint64_t, MAX_APPS> closeDeadlinesUs_{}; // for an app that is closing

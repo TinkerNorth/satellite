@@ -63,6 +63,8 @@ class LossWindow {
 class CapacityEstimate {
   public:
     void add(uint64_t bitsPerSecond) noexcept;
+    // The path carries at most this much: it can lower the estimate and never raise it.
+    void addAtMost(uint64_t bitsPerSecond) noexcept;
     std::optional<uint64_t> bitsPerSecond() const noexcept;
 
   private:
@@ -94,6 +96,7 @@ class PathEstimator {
     struct FrameReading {
         uint32_t queueUs = 0;                // in front of this frame, over the baseline
         std::optional<uint64_t> capacityBps; // this frame's own sample
+        bool capacityAtMost = false;         // its span stopped at the field's end
     };
     FrameReading onFrameTiming(const FrameTiming& timing, const FlightTiming& flight,
                                uint64_t nowUs) noexcept;

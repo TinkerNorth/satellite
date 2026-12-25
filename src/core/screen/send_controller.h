@@ -27,8 +27,9 @@ struct SendLimits {
 };
 
 enum class FrameKind : uint8_t {
-    Skip,      // encode nothing: the flight before has not left the socket
+    Skip,      // encode nothing now
     Predicted, // from the frame before
+    Again,     // from the frame before: the same picture once more
     Repair,    // from an older frame the viewer decoded
     Keyframe,
 };
@@ -40,8 +41,10 @@ struct FrameOrder {
     // The budget of an average frame at the current rate. A keyframe's halves each
     // time the one before never arrived: a path may carry frames and not that burst.
     uint32_t targetBytes = 0;
-    uint32_t maxBytes = 0; // a larger frame is not sent: see onFrameTooLarge
+    uint32_t maxBytes = 0; // a larger frame is not sent: see onFrameRefused
     uint32_t shardLimit = SHARD_LIMIT_START;
+    // Of a Skip that time alone ends; nothing when the flight before has to leave.
+    std::optional<uint64_t> notBeforeUs = std::nullopt;
 };
 
 struct SentFlight {
@@ -80,17 +83,32 @@ class SendController {
     // The order's frame became this flight; the next frame waits for onFlightLeft.
     void onFlightStarted(const SentFlight& flight) noexcept;
     void onFlightLeft() noexcept { flightInSocket_ = false; }
-    // The encoder returned more than `maxBytes`. Nothing was sent, so nothing may
-    // predict from that frame: the next is a keyframe of at most half the size.
-    void onFrameTooLarge() noexcept;
+    // The encoder's output cannot be sent: more than `maxBytes`, or nothing at all.
+    // Nothing may predict from that frame, so the next is a keyframe, a little later
+    // each time, and after one that was too large it aims at half the size.
+    enum class Refused : uint8_t { TooLarge, Empty };
+    void onFrameRefused(Refused why, uint64_t nowUs) noexcept;
+    // So many in a row that another would be no better.
+    static constexpr uint32_t REFUSED_MAX = 8;
+    bool encoderFailed() const noexcept { return refused_ >= REFUSED_MAX; }
     // A viewer that comes back starts at a keyframe.
     void restart() noexcept { keyframeOwed_ = true; }
+    // Frames go on after a time without reports: the first one predicts from a frame
+    // the newest report says was decoded, or is a keyframe.
+    void resume() noexcept { resuming_ = true; }
 
     // `packetNumber` orders the reports: one that arrives after a newer one says
     // nothing.
+    bool isNews(uint64_t packetNumber) const noexcept {
+        return !lastReport_ || packetNumber > *lastReport_;
+    }
     std::optional<RepairOrder> onReport(const ReportMessage& report, uint64_t packetNumber,
                                         uint64_t nowUs) noexcept;
 
+    // The newest frame the viewer reported out of its decoder; 0: none.
+    uint32_t ackFrame() const noexcept { return ackFrame_; }
+    // The newest report says NEED_KEYFRAME and no keyframe answered it yet.
+    bool keyframeAsked() const noexcept { return keyframeAsked_; }
     uint64_t bitsPerSecond() const noexcept { return bitrate_.bitsPerSecond(); }
     std::optional<uint32_t> roundTripUs() const noexcept { return path_.roundTripUs(); }
     std::optional<uint64_t> capacityBps() const noexcept { return path_.capacityBps(); }
@@ -112,6 +130,7 @@ class SendController {
 
     Record* recordOf(uint32_t frame) noexcept;
     ParityNeeds parityNeeds(uint64_t nowUs) const noexcept;
+    uint32_t behindOwnKeyframeUs(const SentFlight& flight) noexcept;
     void readTimings(const ReportMessage& report, bool loss, uint64_t nowUs) noexcept;
     void readLoss(const ReportMessage& report, const std::optional<LossSample>& sample,
                   uint64_t nowUs) noexcept;
@@ -121,6 +140,7 @@ class SendController {
     std::optional<RepairOrder> freshParity(Record& record, const ReportMessage& report,
                                            uint64_t nowUs) noexcept;
     uint32_t keyframesLost() const noexcept;
+    bool sawKeyframe(const ReportMessage& report) noexcept;
     std::optional<uint32_t> decodedReference(uint32_t frame) const noexcept;
 
     SendLimits limits_;
@@ -142,6 +162,9 @@ class SendController {
     uint32_t lastTimedFrame_ = 0;
     uint32_t ackFrame_ = 0;
     uint32_t maxFrameBytes_;
+    uint32_t refused_ = 0;  // encoder outputs in a row that could not be sent
+    uint32_t tooLarge_ = 0; // of those, the ones that were too large
+    uint64_t retryUs_ = 0;  // no order before
     uint32_t largeFlightsUnfinished_ = 0;
     uint32_t largeCountedFrom_ = 0;
     uint32_t keyframesLost_ = 0; // in a row, before the newest one
@@ -149,6 +172,7 @@ class SendController {
     bool keyframeOwed_ = true;
     bool keyframeAsked_ = false;
     bool chainBroken_ = false;
+    bool resuming_ = false;
 };
 
 } // namespace satellite::screen

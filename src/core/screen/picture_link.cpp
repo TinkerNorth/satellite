@@ -96,12 +96,15 @@ std::optional<PictureOrder> PictureLink::takeOrder(bool fresh) noexcept {
     const std::optional<PictureOrder> order = orders_.take(fresh);
     if (!order) return order;
     orderMaxBytes_ = std::min(order->maxBytes, ring_.maxFrameBytes());
+    orderFresh_ = fresh;
     takenAt_.store(ticksNow(), std::memory_order_release);
     return order;
 }
 
 void PictureLink::give(Answer answer) noexcept {
-    keyframeAskedAt_.store(0, std::memory_order_release);
+    // A keyframe that cannot be sent is owed still, or an encoder that only ever gives
+    // such ones would never be found out.
+    if (answer == Answer::Picture) keyframeAskedAt_.store(0, std::memory_order_release);
     takenAt_.store(0, std::memory_order_release);
     answer_.store(static_cast<uint8_t>(answer), std::memory_order_seq_cst);
     if (sender_.wake != nullptr) sender_.wake(sender_.target);
@@ -111,7 +114,11 @@ void PictureLink::onPicture(const EncodedPicture& picture) noexcept {
     if (!orders_.out()) return;
     // The sender takes a frame before it gives the next order, so a cell is free.
     PictureRing::Cell* cell = ring_.claim();
-    if (picture.annexB.empty() || picture.annexB.size() > orderMaxBytes_ || cell == nullptr) {
+    if (picture.annexB.empty()) {
+        give(Answer::Empty);
+        return;
+    }
+    if (picture.annexB.size() > orderMaxBytes_ || cell == nullptr) {
         give(Answer::TooLarge);
         return;
     }
@@ -120,6 +127,7 @@ void PictureLink::onPicture(const EncodedPicture& picture) noexcept {
     cell->frame = picture.frame;
     cell->refFrame = picture.refFrame;
     cell->encodeUs = picture.encodeUs;
+    cell->changed = orderFresh_;
     cell->capturedAt = picture.capturedAt;
     ring_.publish();
     give(Answer::Picture);
@@ -131,8 +139,13 @@ void PictureLink::onCannot() noexcept {
 
 void PictureLink::onBlocked(bool blocked) noexcept {
     // The time the screen was blocked is not time the pipeline owed.
-    const bool asked = keyframeAskedAt_.load(std::memory_order_acquire) != 0;
-    if (!blocked && asked) keyframeAskedAt_.store(ticksNow(), std::memory_order_release);
+    int64_t askedAt = keyframeAskedAt_.load(std::memory_order_acquire);
+    // Only over the time it was: the sender may have withdrawn the order in between,
+    // and a time put back then would be owed by nobody.
+    if (!blocked && askedAt != 0) {
+        keyframeAskedAt_.compare_exchange_strong(askedAt, ticksNow(), std::memory_order_acq_rel,
+                                                 std::memory_order_relaxed);
+    }
     if (blocked_.exchange(blocked, std::memory_order_seq_cst) == blocked) return;
     if (sender_.wake != nullptr) sender_.wake(sender_.target);
 }
@@ -156,11 +169,11 @@ PictureLink::Answer PictureLink::answer() noexcept {
 void PictureLink::offer(const PictureOrder& order) noexcept {
     if (standing_ && order == offered_) return;
     const bool keyframe = order.kind == PictureOrderKind::Keyframe;
-    const bool asked = standing_ && offered_.kind == PictureOrderKind::Keyframe;
     // Before the order stands: its answer may come before offer returns.
-    if (keyframe && !asked) keyframeAskedAt_.store(ticksNow(), std::memory_order_release);
+    const bool asks = keyframe && keyframeAskedAt_.load(std::memory_order_acquire) == 0;
+    if (asks) keyframeAskedAt_.store(ticksNow(), std::memory_order_release);
     if (!orders_.offer(order)) {
-        if (keyframe && !asked) keyframeAskedAt_.store(0, std::memory_order_release);
+        if (asks) keyframeAskedAt_.store(0, std::memory_order_release);
         return;
     }
     if (!keyframe) keyframeAskedAt_.store(0, std::memory_order_release);
@@ -169,19 +182,26 @@ void PictureLink::offer(const PictureOrder& order) noexcept {
     port_.orderChanged();
 }
 
-void PictureLink::withdraw() noexcept {
-    if (!standing_ || !orders_.withdraw()) return;
+bool PictureLink::withdraw() noexcept {
+    if (!standing_) return true;
+    if (!orders_.withdraw()) return false;
     standing_ = false;
     keyframeAskedAt_.store(0, std::memory_order_release);
+    return true;
 }
+
+void PictureLink::giveUp() noexcept { gaveUp_.store(true, std::memory_order_release); }
 
 // ---- the watcher's side ------------------------------------------------------------
 
 std::optional<PictureLink::Failure> PictureLink::failure() const noexcept {
     const uint8_t stage = failedStage_.load(std::memory_order_acquire);
-    if (stage == 0) return std::nullopt;
-    return Failure{static_cast<PictureStage>(stage - 1),
-                   failedCode_.load(std::memory_order_relaxed)};
+    if (stage != 0) {
+        return Failure{static_cast<PictureStage>(stage - 1),
+                       failedCode_.load(std::memory_order_relaxed), false};
+    }
+    if (gaveUp_.load(std::memory_order_acquire)) return Failure{PictureStage::Encode, 0, true};
+    return std::nullopt;
 }
 
 std::optional<PictureLink::Owed> PictureLink::owed(Clock::time_point now) const noexcept {

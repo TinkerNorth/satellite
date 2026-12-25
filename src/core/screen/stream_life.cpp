@@ -18,8 +18,6 @@ constexpr uint32_t PATH_PROBES = 4;
 constexpr uint64_t PATH_PROBE_EVERY_US = 250'000;
 constexpr uint64_t PATH_PROBE_AGAIN_US = 5'000'000;
 
-constexpr size_t UNPADDED_PROBE_BYTES = MEDIA_OVERHEAD_BYTES + PROBE_MIN_BYTES;
-
 } // namespace
 
 void StreamLife::sendProbe(size_t datagramBytes, LifeEffects& out) noexcept {
@@ -40,7 +38,11 @@ bool StreamLife::pathProbesLeft() const noexcept {
 }
 
 void StreamLife::tickOpening(uint64_t nowUs, LifeEffects& out) noexcept {
-    if (nowUs < KNOCK_FOR_US && nowUs >= probeDueUs_) {
+    if (nowUs >= KNOCK_FOR_US) {
+        // The last knock may be due just before this and its thread wake just after:
+        // left as it was, that time would be past for ever.
+        probeDueUs_ = UNOPENED_ENDS_US;
+    } else if (nowUs >= probeDueUs_) {
         sendProbe(UNPADDED_PROBE_BYTES, out);
         probeDueUs_ = nowUs + KNOCK_EVERY_US;
     }
@@ -49,6 +51,7 @@ void StreamLife::tickOpening(uint64_t nowUs, LifeEffects& out) noexcept {
 void StreamLife::tickLive(uint64_t nowUs, LifeEffects& out) noexcept {
     if (pathProbesLeft() && nowUs >= probeDueUs_) {
         if (pathProbesSent_ == 0) firstPathProbeId_ = nextProbeId_;
+        lastPathProbeId_ = nextProbeId_;
         pathProbesSent_++;
         sendProbe(MEDIA_DATAGRAM_MAX_BYTES, out);
         probeDueUs_ = nowUs + PATH_PROBE_EVERY_US;
@@ -108,22 +111,34 @@ LifeEffects StreamLife::onDatagram(uint64_t nowUs) noexcept {
     LifeEffects out;
     if (!accepts()) return out;
     heardUs_ = nowUs;
-    if (state_ == LifeState::Live) return out;
-    if (state_ == LifeState::Opening) startPathProbes(nowUs);
+    if (state_ == LifeState::Paused) startMedia(nowUs, out);
+    return out;
+}
+
+void StreamLife::startMedia(uint64_t nowUs, LifeEffects& out) noexcept {
     state_ = LifeState::Live;
     idleDueUs_ = nowUs + frameIntervalUs_;
     LifeEffect effect;
     effect.kind = LifeEffectKind::StartMedia;
     out.add(effect);
+}
+
+LifeEffects StreamLife::onProven(uint64_t nowUs) noexcept {
+    LifeEffects out;
+    if (!accepts()) return out;
+    // What the path to another address carried says nothing about this one.
+    datagramLimit_ = MEDIA_DATAGRAM_START_BYTES;
+    startPathProbes(nowUs);
+    if (state_ == LifeState::Opening) startMedia(nowUs, out);
     return out;
 }
 
-void StreamLife::onProbeAck(const ProbeAckMessage& ack) noexcept {
-    if (!accepts() || ack.datagramBytes > MEDIA_DATAGRAM_MAX_BYTES) return;
+void StreamLife::onProbeAck(uint16_t probeId, uint16_t datagramBytes) noexcept {
+    if (!accepts() || datagramBytes > MEDIA_DATAGRAM_MAX_BYTES || pathProbesSent_ == 0) return;
     // Only an answer to this series: one from before a fall back says nothing now.
-    const auto index = static_cast<uint16_t>(ack.probeId - firstPathProbeId_);
-    if (index >= pathProbesSent_) return;
-    datagramLimit_ = std::max<uint32_t>(datagramLimit_, ack.datagramBytes);
+    const auto index = static_cast<uint16_t>(probeId - firstPathProbeId_);
+    if (index > static_cast<uint16_t>(lastPathProbeId_ - firstPathProbeId_)) return;
+    datagramLimit_ = std::max<uint32_t>(datagramLimit_, datagramBytes);
 }
 
 void StreamLife::onLargeDatagramsVanish(uint64_t nowUs) noexcept {
@@ -146,6 +161,14 @@ void StreamLife::setPicture(bool picture, uint32_t frameIntervalUs, uint64_t now
 LifeEffects StreamLife::end(EndReason reason, uint64_t nowUs) noexcept {
     LifeEffects out;
     if (!accepts()) return out;
+    if (state_ == LifeState::Opening) {
+        state_ = LifeState::Ended;
+        LifeEffect effect;
+        effect.kind = LifeEffectKind::Closed;
+        effect.reason = reason;
+        out.add(effect);
+        return out;
+    }
     state_ = LifeState::Ending;
     reason_ = reason;
     endsLeft_ = END_TIMES;

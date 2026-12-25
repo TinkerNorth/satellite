@@ -112,11 +112,30 @@ void testOtherAnswers() {
     link.onCannot();
     EXPECT(link.answer() == PictureLink::Answer::Cannot);
 
+    TEST("an encoder that gave nothing is not one that gave too much");
+    link.offer(orderFor(1, PictureOrderKind::Keyframe));
+    link.onPicture(encoded(need(link.takeOrder(true)), Bytes()));
+    EXPECT(link.answer() == PictureLink::Answer::Empty);
+    EXPECT(link.ring().next() == nullptr);
+
     TEST("a pipeline that stopped by itself says where and why");
     EXPECT(!link.failure());
     link.onFailed(PictureStage::Encode, -17);
     const std::optional<PictureLink::Failure> failure = link.failure();
     EXPECT(failure && failure->stage == PictureStage::Encode && failure->code == -17);
+}
+
+void testChanged() {
+    TEST("a frame says whether it shows what no frame before it did");
+    QuietPort port;
+    PictureLink link(MAX_BYTES, port, {});
+    for (const bool fresh : {true, false, true}) {
+        link.offer(orderFor(1, PictureOrderKind::Again));
+        link.onPicture(encoded(need(link.takeOrder(fresh)), Bytes(10)));
+        EXPECT(link.answer() == PictureLink::Answer::Picture);
+        EXPECT_EQ(link.ring().next()->changed, fresh);
+        link.ring().take();
+    }
 }
 
 void testKeptFrames() {
@@ -200,6 +219,54 @@ void testWhatIsOwed() {
     EXPECT(owed && owed->waited <= PictureLink::Clock::now() - unblockedAt);
 }
 
+void testOwedThroughRefusals() {
+    TEST("owed: an answer that cannot be sent leaves the keyframe owed, since it was first asked");
+    QuietPort port;
+    PictureLink link(MAX_BYTES, port, {});
+    const auto askedAt = PictureLink::Clock::now();
+    for (const size_t bytes : {size_t{0}, size_t{MAX_BYTES + 1}, size_t{0}}) {
+        link.offer(orderFor(1, PictureOrderKind::Keyframe));
+        link.onPicture(encoded(need(link.takeOrder(true)), Bytes(bytes)));
+        EXPECT(link.answer() != PictureLink::Answer::Picture);
+        std::this_thread::sleep_for(10ms);
+        link.offer(orderFor(1, PictureOrderKind::Keyframe));
+        const auto now = PictureLink::Clock::now();
+        const auto owed = link.owed(now);
+        EXPECT(owed && owed->waited >= 10ms && owed->waited <= now - askedAt);
+        link.onPicture(encoded(need(link.takeOrder(true)), Bytes(bytes)));
+        EXPECT(link.answer() != PictureLink::Answer::Picture);
+    }
+    const auto owed = link.owed(PictureLink::Clock::now());
+    EXPECT(owed && owed->waited >= 30ms);
+}
+
+void testUnblockedWhileWithdrawn() {
+    TEST("owed: a screen unblocked as the order is withdrawn owes nothing afterwards");
+    QuietPort port;
+    PictureLink link(MAX_BYTES, port, {});
+    std::atomic<uint32_t> turns{0};
+    std::atomic<bool> stop{false};
+    std::thread pipeline([&] {
+        while (!stop.load(std::memory_order_acquire)) {
+            link.onBlocked(false);
+            turns.fetch_add(1, std::memory_order_acq_rel);
+        }
+    });
+    uint32_t owedAfter = 0;
+    for (int i = 0; i < 200'000; i++) {
+        link.offer(orderFor(1, PictureOrderKind::Keyframe));
+        link.withdraw();
+        if (i % 64 != 0) continue;
+        // One whole call that began after the order had gone.
+        const uint32_t seen = turns.load(std::memory_order_acquire);
+        while (turns.load(std::memory_order_acquire) - seen < 2) std::this_thread::yield();
+        if (link.owed(PictureLink::Clock::now() + 2s)) owedAfter++;
+    }
+    stop.store(true, std::memory_order_release);
+    pipeline.join();
+    EXPECT_EQ(owedAfter, 0U);
+}
+
 void testTwoThreads() {
     TEST("two threads: every frame ordered arrives once, whole, whatever is offered meanwhile");
     constexpr uint32_t FRAMES = 20000;
@@ -248,8 +315,11 @@ int main() {
     return satellite::test::runMain("test_picture_link", [] {
         testOneOrderAtATime();
         testOtherAnswers();
+        testChanged();
         testKeptFrames();
         testWhatIsOwed();
+        testOwedThroughRefusals();
+        testUnblockedWhileWithdrawn();
         testTwoThreads();
     });
 }

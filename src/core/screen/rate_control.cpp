@@ -13,6 +13,7 @@ namespace {
 constexpr uint32_t LATE_QUEUE_MIN_US = 5'000;
 constexpr uint32_t LATE_FRAMES_TO_CUT = 2;
 constexpr uint32_t DRAINING_DIVISOR = 4;
+constexpr uint64_t CONGESTION_LASTS_US = 250'000;
 constexpr uint64_t CUT_KEEPS_PERCENT = 85;
 constexpr uint64_t CUT_OF_CAPACITY_PERCENT = 90;
 constexpr uint32_t SLOW_SAMPLES_TO_CUT = 2;
@@ -38,8 +39,12 @@ BitrateController::BitrateController(const BitrateLimits& limits) noexcept
     : limits_(limits), bitsPerSecond_(std::clamp(limits.startBps, limits.floorBps,
                                                  std::max(limits.floorBps, limits.capBps))) {}
 
+bool BitrateController::congested(uint64_t nowUs) const noexcept {
+    return congestedUs_ && nowUs - *congestedUs_ < CONGESTION_LASTS_US;
+}
+
 // Whether this frame completes the evidence for a cut.
-bool BitrateController::readEvidence(const FrameEvidence& evidence) noexcept {
+bool BitrateController::readEvidence(const FrameEvidence& evidence, uint64_t nowUs) noexcept {
     const uint32_t lateUs = std::max(limits_.frameIntervalUs / 2, LATE_QUEUE_MIN_US);
     const uint32_t before = previous_ ? previous_->queueUs : 0;
     const uint64_t sinceUs = previous_ ? evidence.sendUs - previous_->sendUs : 0;
@@ -53,7 +58,7 @@ bool BitrateController::readEvidence(const FrameEvidence& evidence) noexcept {
     lateRun_ = late && !draining ? lateRun_ + 1 : 0;
 
     const bool rising = evidence.queueUs > lateUs / 2 && evidence.queueUs > before;
-    congested_ = late || rising;
+    congestedUs_ = late || rising ? std::optional(nowUs) : std::nullopt;
     return lateRun_ >= LATE_FRAMES_TO_CUT || (evidence.loss && rising);
 }
 
@@ -82,7 +87,11 @@ void BitrateController::cut(std::optional<uint64_t> capacityBps, uint32_t roundT
 bool BitrateController::underMeasuredCapacity(const FrameEvidence& evidence,
                                               std::optional<uint64_t> capacityBps) noexcept {
     if (evidence.capacitySampleBps) {
-        slowRun_ = *evidence.capacitySampleBps < bitsPerSecond_ ? slowRun_ + 1 : 0;
+        if (*evidence.capacitySampleBps < bitsPerSecond_) {
+            slowRun_++;
+        } else if (!evidence.capacityAtMost) {
+            slowRun_ = 0;
+        }
     }
     return slowRun_ >= SLOW_SAMPLES_TO_CUT && capacityBps && *capacityBps < bitsPerSecond_;
 }
@@ -153,12 +162,17 @@ void BitrateController::climb(std::optional<uint64_t> capacityBps, uint64_t nowU
 
 void BitrateController::onFrame(const FrameEvidence& evidence, std::optional<uint64_t> capacityBps,
                                 uint32_t roundTripUs, uint64_t nowUs) noexcept {
+    // "At most" is reason enough to go down to it and none to go up.
+    if (evidence.capacityAtMost && evidence.capacitySampleBps &&
+        (!capacityBps || *evidence.capacitySampleBps < *capacityBps)) {
+        capacityBps = evidence.capacitySampleBps;
+    }
     const bool slow = underMeasuredCapacity(evidence, capacityBps);
-    if (readEvidence(evidence)) {
+    if (readEvidence(evidence, nowUs)) {
         cut(capacityBps, roundTripUs, nowUs);
     } else if (slow && capacityBps) {
         lowerTo(*capacityBps * CUT_OF_CAPACITY_PERCENT / PERCENT, roundTripUs, nowUs);
-    } else if (!congested_) {
+    } else if (!congestedUs_ && !evidence.capacityAtMost) {
         climb(capacityBps, nowUs);
     }
     lastFrameUs_ = nowUs;
@@ -170,7 +184,7 @@ void BitrateController::onUntimedLoss(uint32_t roundTripExcessUs,
     // A flight the path keeps up with is through within its frame interval, and its
     // last datagram's round trip holds no more than that.
     if (roundTripExcessUs <= limits_.frameIntervalUs) return;
-    congested_ = true;
+    congestedUs_ = nowUs;
     cut(capacityBps, roundTripUs, nowUs);
 }
 

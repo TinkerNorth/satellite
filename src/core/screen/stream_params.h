@@ -29,12 +29,17 @@ struct ViewerVideo {
     bool operator==(const ViewerVideo&) const = default;
 };
 
+inline constexpr size_t VIEWER_SALT_BYTES = 16;
+using ViewerSalt = std::array<uint8_t, VIEWER_SALT_BYTES>;
+
 // The PUT's `viewer`. Codecs the host does not know are left out by whoever reads
 // the JSON; the order of the rest is the viewer's preference.
 struct ViewerDescriptor {
     static constexpr size_t MAX_VIDEO = 8;
 
     uint16_t port = 0;
+    // The viewer's half of its streams' keys. No view of the state holds it.
+    ViewerSalt salt{};
     uint8_t videoCount = 0;
     std::array<ViewerVideo, MAX_VIDEO> video{};
     uint32_t displayWidth = 0;

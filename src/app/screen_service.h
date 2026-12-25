@@ -96,7 +96,8 @@ struct ScreenDocument {
     std::optional<FoundApp> app;
     std::optional<CastDevice> cast;
     std::string endedApp; // the id, for view.ended
-    std::array<uint8_t, STREAM_SALT_BYTES> salt{};
+    StreamSalt salt{};
+    ViewerTag viewerTag{};
     uint16_t port = 0;
 };
 
@@ -114,13 +115,18 @@ struct ScreenOverview {
         uint64_t framesSent = 0;
         uint64_t bytesSent = 0;
         uint32_t encodeUs = 0;
+        uint32_t sentFps = 0;    // measured: the frames sent in the last second
+        uint32_t orderedFps = 0; // the most the PC orders now
+        bool behind = false;
     };
     bool allowed = false;
     HostMediaSupport support;
     HostScreen screen;
     std::string encoder;
-    std::string unavailable; // why, in the platform's words
+    std::string unavailable;      // why, in the platform's words
+    std::string soundUnavailable; // the same of the sound
     uint16_t port = 0;
+    size_t sendBufferBytes = 0; // the socket's room, as the system gave it
     std::vector<ShownApp> apps;
     std::optional<FoundApp> app;
     bool appStarting = false;
@@ -141,6 +147,7 @@ struct ScreenCheck {
     VideoCodec codec = VideoCodec::H264;
     uint32_t frames = 0;
     uint32_t meanEncodeUs = 0;
+    size_t sendBufferBytes = 0; // 0 while the lane is down
 };
 
 // How long the service gives the others. The contract's numbers and its own; only a
@@ -183,12 +190,13 @@ class ScreenService final : public IScreenSessionsPort {
     ScreenCheck check();
     const LaneCounters& counters() const noexcept { return lanes_.counters(); }
     size_t streamCount();
+    size_t sendBufferBytes() const noexcept { return ports_.socket.sendBufferBytes(); }
 
     // The port in the settings may be another one now.
     void settingsChanged();
 
-    void onSessionsEnded(const std::vector<std::string>& deviceIds, SessionEnding how) override;
-    void onScreenGrantLost(const std::string& deviceId) override;
+    void onSessionsEnded(const std::vector<EndedSession>& ended, SessionEnding how) override;
+    void onScreenGrantLost(const EndedSession& session) override;
     void onScreenPolicyChanged() override;
 
   private:
@@ -199,11 +207,13 @@ class ScreenService final : public IScreenSessionsPort {
         std::string name;
         CryptoKey pairingKey{};
         uint32_t ipv4 = 0;
+        uint64_t grant = 0; // of its newest write that was taken
     };
     struct Stream {
         DeviceRef device = 0;
         StreamParams params;
-        std::array<uint8_t, STREAM_SALT_BYTES> salt{};
+        StreamSalt salt{};
+        ViewerTag viewerTag{};
     };
     struct Job {
         ScreenEffectKind kind = ScreenEffectKind::StartApp;
@@ -222,6 +232,7 @@ class ScreenService final : public IScreenSessionsPort {
     void makeStreamLocked(const ScreenEffect& effect);
     bool asksForSoundItCannotPlayLocked(DeviceRef caller, const ScreenRequest& request) const;
     ScreenPut resolveLocked(const ScreenRequest& request) const;
+    ScreenEffects endSessionLocked(const EndedSession& session, SessionEnding how);
     bool hasRoomLocked() const;
     std::vector<ShownApp> shownAppsLocked(const ScreenView& view) const;
 
@@ -251,7 +262,7 @@ class ScreenService final : public IScreenSessionsPort {
     void watchSound();
     void answerCheck();
     ScreenCheck runCheck();
-    void failSound(const std::string& why);
+    void failSound(int64_t code, const std::string& detail);
     void failStream(uint32_t stream, EndReason reason, const std::string& why);
     std::optional<Clock::time_point> nextLook();
     // Every call on a port goes through here, so one that never returns shows.
@@ -280,6 +291,7 @@ class ScreenService final : public IScreenSessionsPort {
     HostScreen hostScreen_;
     std::string encoderName_;
     std::string unavailable_;
+    std::string soundUnavailable_;
     bool lanesUp_ = false;
     DeviceRef nextDevice_ = 1;
     std::shared_ptr<std::promise<ScreenCheck>> check_;
@@ -289,6 +301,7 @@ class ScreenService final : public IScreenSessionsPort {
     std::atomic<bool> pictureReady_{false};
     std::atomic<bool> soundSupported_{false};
     std::atomic<bool> soundReady_{false};
+    std::atomic<bool> soundFailed_{false}; // until a write asks for the sound again
     std::atomic<bool> portTaken_{false};
     std::atomic<bool> senderStuck_{false};
     std::atomic<int64_t> onPortSince_{0}; // steady clock ticks; 0: in no port

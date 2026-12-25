@@ -3,9 +3,11 @@
 
 #include "core/hex.h"
 
+#include <charconv>
 #include <limits>
 #include <optional>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 namespace satellite::screen {
@@ -46,6 +48,28 @@ const char* whereName(Where where) {
         return "other";
     case Where::Cast:
         return "cast";
+    }
+    return "";
+}
+
+const char* routeName(SoundRouteKind route) {
+    switch (route) {
+    case SoundRouteKind::Picture:
+        return "picture";
+    case SoundRouteKind::Device:
+        return "device";
+    case SoundRouteKind::None:
+        return "none";
+    }
+    return "";
+}
+
+const char* endedWhatName(EndedWhat what) {
+    switch (what) {
+    case EndedWhat::Picture:
+        return "picture";
+    case EndedWhat::Sound:
+        return "sound";
     }
     return "";
 }
@@ -107,8 +131,20 @@ bool readVideo(const Json& list, ViewerDescriptor& out) {
     return true;
 }
 
+bool readSalt(const Json& from, ViewerSalt& out) {
+    const std::string text = jsonStr(from, "salt");
+    if (text.size() != 2 * out.size()) return false;
+    for (size_t i = 0; i < out.size(); i++) {
+        const char* const pair = text.data() + 2 * i;
+        const auto [end, error] = std::from_chars(pair, pair + 2, out[i], 16);
+        if (error != std::errc{} || end != pair + 2) return false;
+    }
+    return true;
+}
+
 bool readViewer(const Json& from, ViewerDescriptor& out) {
     if (!from.is_object() || !readNumber(from, "port", MAX_PORT, out.port)) return false;
+    if (!readSalt(from, out.salt)) return false;
     const auto video = from.find("video");
     if (video != from.end() && !readVideo(*video, out)) return false;
     const Json display = jsonObject(from, "display");
@@ -195,6 +231,7 @@ JsonOut streamJson(const ScreenDocument& document) {
     j["id"] = document.view.stream->id;
     j["port"] = document.port;
     j["salt"] = hexEncode(document.salt.data(), document.salt.size());
+    j["viewerTag"] = hexEncode(document.viewerTag.data(), document.viewerTag.size());
     j["aead"] = cipherName(params.cipher);
     if (params.video) j["video"] = videoJson(*params.video);
     if (params.audioChannels != 0) j["audio"] = audioJson(params.audioChannels);
@@ -207,6 +244,7 @@ JsonOut endedJson(const ScreenDocument& document) {
     if (!document.view.ended) return nullptr;
     JsonOut j;
     j["reason"] = endReasonName(document.view.ended->reason);
+    j["what"] = endedWhatName(document.view.ended->what);
     j["app"] = nullptr;
     if (!document.endedApp.empty()) j["app"] = document.endedApp;
     j["epoch"] = document.view.ended->epoch;
@@ -242,6 +280,9 @@ JsonOut streamFiguresJson(const ScreenOverview::Viewer& viewer) {
     j["framesSent"] = viewer.framesSent;
     j["bytesSent"] = viewer.bytesSent;
     j["encodeUs"] = viewer.encodeUs;
+    j["sentFps"] = viewer.sentFps;
+    j["orderedFps"] = viewer.orderedFps;
+    j["behind"] = viewer.behind;
     return j;
 }
 
@@ -274,6 +315,7 @@ JsonOut laneCountersJson(const LaneCounters& counters) {
     j["refusedReplay"] = read(counters.refusedReplay);
     j["refusedTag"] = read(counters.refusedTag);
     j["refusedNoRoom"] = read(counters.refusedNoRoom);
+    j["pingsUnanswered"] = read(counters.pingsUnanswered);
     return j;
 }
 
@@ -310,6 +352,7 @@ JsonOut screenStateJson(const ScreenDocument& document, const std::string& deskt
     j["app"] = currentAppJson(document.app, view.appStarting);
     j["video"] = placeJson(view.video, document.cast);
     j["audio"] = placeJson(view.audio, document.cast);
+    j["audio"]["route"] = routeName(view.soundRoute);
     if (view.stream) j["stream"] = streamJson(document);
     j["ended"] = endedJson(document);
     return j;
@@ -331,7 +374,9 @@ JsonOut screenOverviewJson(const ScreenOverview& overview) {
     j["soundSupported"] = overview.support.soundSupported;
     j["soundAvailable"] = overview.support.soundAvailable;
     j["unavailable"] = overview.unavailable;
+    j["soundUnavailable"] = overview.soundUnavailable;
     j["port"] = overview.port;
+    j["sendBufferBytes"] = overview.sendBufferBytes;
     j["source"] = sourceJson(overview.screen);
     j["encoder"] = overview.encoder;
     j["apps"] = appsJson(overview.apps, {});
@@ -354,6 +399,7 @@ JsonOut screenCheckJson(const ScreenCheck& check) {
     j["codec"] = codecName(check.codec);
     j["frames"] = check.frames;
     j["meanEncodeUs"] = check.meanEncodeUs;
+    j["sendBufferBytes"] = check.sendBufferBytes;
     if (!check.ok) {
         j["failedStep"] = check.failedStep;
         j["detail"] = check.detail;
@@ -367,6 +413,7 @@ JsonOut screenDebugJson(ScreenService& screen) {
     JsonOut j;
     j["available"] = support.screenAvailable;
     j["soundAvailable"] = support.soundAvailable;
+    j["sendBufferBytes"] = screen.sendBufferBytes();
     j["streams"] = JsonOut::array();
     for (const ScreenOverview::Viewer& viewer : screen.overview().viewers) {
         j["streams"].push_back(streamFiguresJson(viewer));

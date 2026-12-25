@@ -3,18 +3,16 @@
 // The one UDP socket of the media lane, as the two lane threads use it.
 #pragma once
 
+#include "core/screen/media_address.h"
+
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 
 namespace satellite::screen {
-
-struct MediaAddress {
-    uint32_t ipv4 = 0; // network byte order, as the socket API has it
-    uint16_t port = 0; // host byte order
-    bool operator==(const MediaAddress&) const = default;
-};
 
 struct OutgoingDatagram {
     MediaAddress to;
@@ -42,8 +40,8 @@ class IMediaSocket {
   public:
     virtual ~IMediaSocket() = default;
 
-    // Binds the port on every IPv4 address, with don't-fragment, the lane's DSCP
-    // class and room for a keyframe's flight. 0 lets the system choose. False with
+    // Binds the port on every IPv4 address, with don't-fragment and the lane's DSCP
+    // class. 0 lets the system choose. False with
     // a reason for the log when the port cannot be had. Control thread.
     virtual bool open(uint16_t port, std::string& error) = 0;
     // 0 while closed. Any thread.
@@ -60,6 +58,18 @@ class IMediaSocket {
     // implementation may hand the system many at once. Send thread; takes no lock
     // and allocates nothing.
     virtual SendOutcome send(std::span<const OutgoingDatagram> run) noexcept = 0;
+
+    // After a send that was full: waits in the system until there may be room, no
+    // longer than `limit`. True when there may be. Send thread.
+    virtual bool waitForRoom(std::chrono::microseconds limit) noexcept = 0;
+    // What the system took and has not handed to the network yet, by its own count,
+    // which may include what a datagram costs it. Nothing where it keeps no count.
+    // Send thread.
+    virtual std::optional<size_t> unsentBytes() const noexcept = 0;
+    // Asks for room for so many bytes. The system decides. Send thread.
+    virtual void setSendBuffer(size_t bytes) noexcept = 0;
+    // What the system says the room is; 0 while closed. Any thread.
+    virtual size_t sendBufferBytes() const noexcept = 0;
 };
 
 } // namespace satellite::screen

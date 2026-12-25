@@ -29,7 +29,6 @@ to 5 are unchanged.
   counters in `/api/debug` for the operator.
 - Closing an app asks it and leaves the picture on until the app has gone, so what
   it asks before it closes can be seen and answered.
-- When a device that took the sound is lost, the sound returns to where the picture is.
 - A development build started with `SATELLITE_SCREEN_SOURCE=synthetic` shows a
   synthetic picture and sound, for clients to be tested against.
 - The screen state notice: a heartbeat may carry the screen epoch the client last

@@ -14,6 +14,8 @@ namespace satellite::screen {
 namespace {
 
 constexpr std::string_view MEDIA_KEY_LABEL = "satellite-media-v1";
+constexpr std::string_view VIEWER_TAG_LABEL = "satellite-viewer-tag";
+static_assert(PROBE_TOKEN_BYTES == crypto_shorthash_BYTES);
 constexpr size_t NONCE_BYTES = crypto_aead_chacha20poly1305_ietf_NPUBBYTES;
 static_assert(NONCE_BYTES == crypto_aead_aes256gcm_NPUBBYTES);
 static_assert(MEDIA_TAG_BYTES == crypto_aead_chacha20poly1305_ietf_ABYTES);
@@ -46,6 +48,7 @@ bool isMediaDatagram(std::span<const uint8_t> datagram) noexcept {
 
 MediaKeyBytes deriveMediaKey(std::span<const uint8_t, CRYPTO_KEY_SIZE> pairingKey,
                              std::span<const uint8_t, STREAM_SALT_BYTES> streamSalt,
+                             std::span<const uint8_t, VIEWER_SALT_BYTES> viewerSalt,
                              MediaDirection direction, uint32_t streamId) noexcept {
     // RFC 5869 with one 32-byte output block: OKM = HMAC(HMAC(salt, ikm), info || 0x01).
     std::array<uint8_t, MEDIA_KEY_LABEL.size() + 1 + 4 + 1> info{};
@@ -54,11 +57,35 @@ MediaKeyBytes deriveMediaKey(std::span<const uint8_t, CRYPTO_KEY_SIZE> pairingKe
     bits::storeBe32(info.data() + MEDIA_KEY_LABEL.size() + 1, streamId);
     info.back() = 0x01;
 
-    Mac prk = hmacSha256(streamSalt, pairingKey);
+    std::array<uint8_t, STREAM_SALT_BYTES + VIEWER_SALT_BYTES> salt{};
+    std::copy(streamSalt.begin(), streamSalt.end(), salt.begin());
+    std::copy(viewerSalt.begin(), viewerSalt.end(), salt.begin() + STREAM_SALT_BYTES);
+    Mac prk = hmacSha256(salt, pairingKey);
+    sodium_memzero(salt.data(), salt.size());
     const Mac okm = hmacSha256(prk, info);
     sodium_memzero(prk.data(), prk.size());
     static_assert(std::is_same_v<Mac, MediaKeyBytes>, "one HKDF block fills the key");
     return okm;
+}
+
+ViewerTag viewerTag(std::span<const uint8_t, VIEWER_SALT_BYTES> viewerSalt) noexcept {
+    std::array<uint8_t, VIEWER_TAG_LABEL.size() + VIEWER_SALT_BYTES> input{};
+    std::copy(viewerSalt.begin(), viewerSalt.end(),
+              std::copy(VIEWER_TAG_LABEL.begin(), VIEWER_TAG_LABEL.end(), input.begin()));
+    std::array<uint8_t, crypto_hash_sha256_BYTES> hash{};
+    crypto_hash_sha256(hash.data(), input.data(), input.size());
+    sodium_memzero(input.data(), input.size());
+    ViewerTag tag{};
+    std::copy_n(hash.begin(), tag.size(), tag.begin());
+    return tag;
+}
+
+ProbeToken ProbeTokens::next() noexcept {
+    std::array<uint8_t, sizeof(uint64_t)> message{};
+    bits::storeBe64(message.data(), ++made_);
+    ProbeToken out{};
+    crypto_shorthash(out.data(), message.data(), message.size(), key_.data());
+    return out;
 }
 
 bool aes256GcmAvailable() noexcept { return crypto_aead_aes256gcm_is_available() != 0; }

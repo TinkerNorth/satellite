@@ -6,11 +6,14 @@
 #include "adapters/screen/gf_kernel.h"
 #include "core/hex.h"
 #include "core/screen/media_wire.h"
+#include "core/screen/send_controller.h"
 #include "fixtures/screen-vectors/screen_vectors.h"
 #include "net/media_crypto.h"
 #include "test_util.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <set>
 #include <string>
 #include <string_view>
 
@@ -22,8 +25,10 @@ namespace {
 MediaKeyBytes keyOf(MediaDirection direction, uint32_t streamId = screen_vectors::kStreamId) {
     const Bytes pairing = fromHex(screen_vectors::kPairingKey);
     const Bytes salt = fromHex(screen_vectors::kStreamSalt);
+    const Bytes viewer = fromHex(screen_vectors::kViewerSalt);
     return deriveMediaKey(std::span(pairing).first<CRYPTO_KEY_SIZE>(),
-                          std::span(salt).first<STREAM_SALT_BYTES>(), direction, streamId);
+                          std::span(salt).first<STREAM_SALT_BYTES>(),
+                          std::span(viewer).first<VIEWER_SALT_BYTES>(), direction, streamId);
 }
 
 std::string sha256(const Bytes& bytes) {
@@ -56,6 +61,28 @@ void testKeys() {
     EXPECT_EQ(hexEncode(up.data(), up.size()), std::string(screen_vectors::kUpKey));
     EXPECT_EQ(hexEncode(down.data(), down.size()), std::string(screen_vectors::kDownKey));
     EXPECT(keyOf(MediaDirection::ClientToHost, screen_vectors::kStreamId + 1) != up);
+    const MediaKeyBytes pairing{1};
+    const StreamSalt stream{2};
+    const auto up3 = [&](const ViewerSalt& viewer) {
+        return deriveMediaKey(pairing, stream, viewer, MediaDirection::ClientToHost, 3);
+    };
+    EXPECT(up3({4}) != up3({5}));
+
+    TEST("viewerTag: the vector, and another viewer's is another");
+    const Bytes salt = fromHex(screen_vectors::kViewerSalt);
+    const ViewerTag tag = viewerTag(std::span(salt).first<VIEWER_SALT_BYTES>());
+    EXPECT_EQ(hexEncode(tag.data(), tag.size()), std::string(screen_vectors::kViewerTag));
+    EXPECT(viewerTag(ViewerSalt{4}) != viewerTag(ViewerSalt{5}));
+
+    TEST("probe tokens: never the same twice, and another stream's are others");
+    ProbeTokens tokens;
+    ProbeTokens others;
+    std::set<ProbeToken> seen;
+    for (int i = 0; i < 1000; i++) {
+        seen.insert(tokens.next());
+        seen.insert(others.next());
+    }
+    EXPECT_EQ(seen.size(), size_t{2000});
 }
 
 void testDatagramVectors() {
@@ -142,6 +169,88 @@ void testFlightVectors() {
                               shards[n].end()));
         }
         EXPECT_EQ(sha256(all), std::string(v.datagramsSha256));
+    }
+}
+
+Bytes shardOf(const ShardPlan& plan, const Bytes& frame, uint32_t shard) {
+    Bytes bytes(plan.shardBytes);
+    const std::array<std::span<uint8_t>, 1> row{std::span(bytes)};
+    EXPECT(writeParityRows(plan, plan.blockOf(shard), plan.rowOf(shard), frame, row,
+                           fastestGfKernel().multiplyAdd));
+    return bytes;
+}
+
+const screen_vectors::Flight& flightNamed(std::string_view name) {
+    for (const screen_vectors::Flight& flight : screen_vectors::kFlights) {
+        if (name == flight.name) return flight;
+    }
+    EXPECT(false);
+    return screen_vectors::kFlights[0];
+}
+
+void testRepairVectors() {
+    TEST("every repair vector: the report asks, and the controller answers with those shards");
+    for (const screen_vectors::Repair& v : screen_vectors::kRepairs) {
+        const screen_vectors::Flight& f = flightNamed(v.flight);
+        const ShardPlan plan = planFrame(f.frameBytes, f.shardLimit);
+        const MediaCipher cipher = cipherNamed(v.aead);
+        if (cannotRun(cipher)) continue;
+
+        MediaOpener up(cipher, keyOf(MediaDirection::ClientToHost), screen_vectors::kStreamId);
+        Bytes asked = fromHex(v.reportDatagram);
+        const auto opened = need(up.open(asked));
+        EXPECT_EQ(opened.packetNumber, v.reportPacketNumber);
+        EXPECT(Bytes(opened.inner.begin(), opened.inner.end()) == fromHex(v.report));
+        const ReportMessage report = need(decodeReport(opened.inner));
+
+        SendLimits limits;
+        limits.bitrate = {33'333, 20'000'000, 1'000'000, 60'000'000};
+        SendController controller(limits, f.frame - 1);
+        SentFlight sent;
+        sent.frame = f.frame;
+        sent.refFrame = f.refFrame;
+        sent.plan = plan;
+        sent.parityShards = f.parityShards;
+        sent.firstSendUs = f.sendTimeUsBase;
+        controller.onFlightStarted(sent);
+        // The report tells a round trip of a millisecond, which leaves time to repair.
+        const uint64_t nowUs = uint64_t{report.echoSendTimeUs} + report.holdUs + 1'000;
+        const auto order = need(controller.onReport(report, v.reportPacketNumber, nowUs));
+
+        const Bytes frame = pattern(f.frameBytes, f.seed);
+        const MediaKey key(cipher, keyOf(MediaDirection::HostToClient));
+        size_t n = 0;
+        for (uint32_t block = 0; block < plan.blocks; block++) {
+            for (uint32_t i = 0; i < order.blocks[block].count; i++, n++) {
+                EXPECT(n < v.shards.size());
+                if (n >= v.shards.size()) return;
+                const uint32_t row = order.blocks[block].firstRow + i;
+                const uint32_t shard = plan.parityShardAt(block, row);
+                EXPECT_EQ(shard, v.shards[n].shard);
+                EXPECT_EQ(block, v.shards[n].block);
+                EXPECT_EQ(row, v.shards[n].row);
+                VideoHeader header;
+                header.flags = v.flags;
+                header.frame = f.frame;
+                header.refFrame = f.refFrame;
+                header.frameBytes = f.frameBytes;
+                header.dataShards = static_cast<uint16_t>(f.dataShards);
+                header.parityShards = static_cast<uint16_t>(f.parityShards);
+                header.shard = static_cast<uint16_t>(shard);
+                header.sendTimeUs = v.sendTimeUsBase + static_cast<uint32_t>(n) * v.sendTimeUsStep;
+                header.captureAgeUs = v.captureAgeUs;
+                Bytes inner(VIDEO_HEADER_BYTES);
+                EXPECT_EQ(encodeVideoHeader(header, inner), VIDEO_HEADER_BYTES);
+                const Bytes parity = shardOf(plan, frame, shard);
+                inner.insert(inner.end(), parity.begin(), parity.end());
+                Bytes datagram = framed(inner);
+                const uint64_t number = v.firstPacketNumber + n;
+                EXPECT(encodeClearHeader({screen_vectors::kStreamId, number}, datagram));
+                EXPECT(key.seal(number, datagram));
+                EXPECT(datagram == fromHex(v.shards[n].datagram));
+            }
+        }
+        EXPECT_EQ(n, v.shards.size());
     }
 }
 
@@ -238,12 +347,17 @@ void testReplayWindow() {
 int main() {
     return satellite::test::runMain("test_media_crypto", [] {
         if (sodium_init() < 0) return 1;
+        // A lane whose runner has AES says so, and then a skip is a failure.
+        const char* const mustRunAes = std::getenv("SATELLITE_TEST_CPU_HAS_AES");
+        TEST("AES-256-GCM runs wherever the runner is said to have it");
+        EXPECT(aes256GcmAvailable() || mustRunAes == nullptr || *mustRunAes == '\0');
         if (!aes256GcmAvailable()) {
             std::printf("  AES-256-GCM: not on this CPU, so its vectors are skipped\n");
         }
         testKeys();
         testDatagramVectors();
         testFlightVectors();
+        testRepairVectors();
         testOpenRefusals();
         testReplayWindow();
         return 0;

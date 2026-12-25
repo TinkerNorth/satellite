@@ -6,6 +6,7 @@
 #pragma once
 
 #include "core/screen/media_wire.h"
+#include "core/screen/stream_params.h"
 #include "core/screen/replay_window.h"
 #include "core/types.h"
 
@@ -22,11 +23,34 @@ namespace satellite::screen {
 enum class MediaDirection : uint8_t { ClientToHost = 0x00, HostToClient = 0x01 };
 
 inline constexpr size_t STREAM_SALT_BYTES = 16;
+inline constexpr size_t VIEWER_TAG_BYTES = 8;
+using StreamSalt = std::array<uint8_t, STREAM_SALT_BYTES>;
+using ViewerTag = std::array<uint8_t, VIEWER_TAG_BYTES>;
 using MediaKeyBytes = std::array<uint8_t, CRYPTO_KEY_SIZE>;
 
 MediaKeyBytes deriveMediaKey(std::span<const uint8_t, CRYPTO_KEY_SIZE> pairingKey,
                              std::span<const uint8_t, STREAM_SALT_BYTES> streamSalt,
+                             std::span<const uint8_t, VIEWER_SALT_BYTES> viewerSalt,
                              MediaDirection direction, uint32_t streamId) noexcept;
+
+// Which viewer a stream was made for, without giving its salt back.
+ViewerTag viewerTag(std::span<const uint8_t, VIEWER_SALT_BYTES> viewerSalt) noexcept;
+
+// A stream's probe tokens: nobody who has not opened the PROBE can tell the next one.
+// A keyed hash of a count, because the send thread asks the system for nothing.
+class ProbeTokens {
+  public:
+    ProbeTokens() noexcept { randombytes_buf(key_.data(), key_.size()); }
+    ~ProbeTokens() { sodium_memzero(key_.data(), key_.size()); }
+    ProbeTokens(const ProbeTokens&) = delete;
+    ProbeTokens& operator=(const ProbeTokens&) = delete;
+
+    ProbeToken next() noexcept;
+
+  private:
+    std::array<uint8_t, crypto_shorthash_KEYBYTES> key_{};
+    uint64_t made_ = 0;
+};
 
 // Whether this CPU runs AES-256-GCM. Needs a sodium_init() that already happened.
 bool aes256GcmAvailable() noexcept;

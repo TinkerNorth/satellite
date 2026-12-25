@@ -3,7 +3,15 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <thread>
+
+#ifndef _WIN32
+#include <poll.h>
+#endif
+#ifdef __linux__
+#include <linux/sockios.h>
+#endif
 
 namespace satellite::screen {
 
@@ -11,14 +19,15 @@ namespace {
 
 // DSCP AF41 (34) << 2: Wi-Fi maps it to its video class.
 constexpr int TOS_VIDEO = 0x88;
-// A 4K keyframe is a megabyte or two, and it is offered in one burst. A system
-// that caps the size is asked for less until it agrees.
-constexpr int SEND_BUFFER_BYTES = 8 * 1024 * 1024;
-constexpr int SMALLEST_SEND_BUFFER_BYTES = 256 * 1024;
+// What a stream has room for until its rate says otherwise.
+constexpr size_t FIRST_SEND_BUFFER_BYTES = size_t{128} * 1024;
 constexpr int RECEIVE_BUFFER_BYTES = 1024 * 1024;
 
 constexpr uint32_t ERRORS_BEFORE_BACK_OFF = 16;
 constexpr auto ERROR_BACK_OFF = std::chrono::milliseconds(10);
+// A system whose network card is behind says so and calls the socket writable all the
+// same, so there is nothing to wait on.
+constexpr auto OUT_OF_BUFFERS_WAIT = std::chrono::microseconds(500);
 
 bool setOption(SOCKET sock, int level, int name, int value) {
     return setsockopt(sock, level, name, reinterpret_cast<const char*>(&value), sizeof(value)) == 0;
@@ -76,16 +85,18 @@ bool UdpMediaSocket::open(uint16_t port, std::string& error) {
     // Best effort, both: nothing on the lane depends on the class or on the room.
     setOption(socket_, IPPROTO_IP, IP_TOS, TOS_VIDEO);
     setOption(socket_, SOL_SOCKET, SO_RCVBUF, RECEIVE_BUFFER_BYTES);
-    int room = SEND_BUFFER_BYTES;
-    while (!setOption(socket_, SOL_SOCKET, SO_SNDBUF, room) && room > SMALLEST_SEND_BUFFER_BYTES) {
-        room /= 2;
-    }
+    setSendBuffer(FIRST_SEND_BUFFER_BYTES);
+#ifdef _WIN32
+    // There is no flag for one call. receive() waits for a datagram by itself.
+    if (!netSetNonBlocking(socket_, true)) return failed("non-blocking");
+#endif
     socklen_t length = sizeof(address);
     if (getsockname(socket_, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
         return failed("getsockname");
     }
     closing_.store(false, std::memory_order_seq_cst);
     errorsInARow_ = 0;
+    outOfBuffers_ = false;
     wake_.arm(socket_, ntohs(address.sin_port));
     port_.store(ntohs(address.sin_port), std::memory_order_release);
     return true;
@@ -98,6 +109,7 @@ void UdpMediaSocket::stopReceiving() {
 
 void UdpMediaSocket::close() {
     port_.store(0, std::memory_order_release);
+    sendBuffer_.store(0, std::memory_order_relaxed);
     wake_.disarm();
     if (socket_ != INVALID_SOCKET) closesocket(socket_);
     socket_ = INVALID_SOCKET;
@@ -120,16 +132,23 @@ ReceiveOutcome UdpMediaSocket::receive(std::span<uint8_t> into, IncomingDatagram
         out.bytes = static_cast<size_t>(received);
         return ReceiveOutcome::Datagram;
     }
+#ifdef _WIN32
+    if (lastSocketError() == WSAEWOULDBLOCK) {
+        WSAPOLLFD waited{socket_, POLLRDNORM, 0};
+        if (WSAPoll(&waited, 1, -1) != SOCKET_ERROR) {
+            errorsInARow_ = 0;
+            return ReceiveOutcome::Nothing;
+        }
+    }
+#endif
     // A socket that only fails must not turn this thread into a spinning one.
     if (++errorsInARow_ > ERRORS_BEFORE_BACK_OFF) std::this_thread::sleep_for(ERROR_BACK_OFF);
     return ReceiveOutcome::Nothing;
 }
 
-UdpMediaSocket::SendOne UdpMediaSocket::sendOne(const OutgoingDatagram& datagram) const noexcept {
+UdpMediaSocket::SendOne UdpMediaSocket::sendOne(const OutgoingDatagram& datagram) noexcept {
     const sockaddr_in to = socketAddress(datagram.to);
 #ifdef _WIN32
-    // Left blocking: a Windows socket copies what it is given and returns, and a
-    // full one waits for room, which is what the caller would do.
     constexpr int FLAGS = 0;
 #else
     constexpr int FLAGS = MSG_DONTWAIT;
@@ -140,11 +159,13 @@ UdpMediaSocket::SendOne UdpMediaSocket::sendOne(const OutgoingDatagram& datagram
     if (sent >= 0) return SendOne::Sent;
     const int error = lastSocketError();
 #ifdef _WIN32
-    const bool full = error == WSAEWOULDBLOCK || error == WSAENOBUFS;
+    const bool full = error == WSAEWOULDBLOCK;
+    outOfBuffers_ = error == WSAENOBUFS;
 #else
-    const bool full = error == EAGAIN || error == EWOULDBLOCK || error == ENOBUFS;
+    const bool full = error == EAGAIN || error == EWOULDBLOCK;
+    outOfBuffers_ = error == ENOBUFS;
 #endif
-    return full ? SendOne::Full : SendOne::Failed;
+    return full || outOfBuffers_ ? SendOne::Full : SendOne::Failed;
 }
 
 SendOutcome UdpMediaSocket::send(std::span<const OutgoingDatagram> run) noexcept {
@@ -159,6 +180,56 @@ SendOutcome UdpMediaSocket::send(std::span<const OutgoingDatagram> run) noexcept
         out.taken++;
     }
     return out;
+}
+
+bool UdpMediaSocket::waitForRoom(std::chrono::microseconds limit) noexcept {
+    if (outOfBuffers_) {
+        outOfBuffers_ = false;
+        if (limit <= std::chrono::microseconds::zero()) return false;
+        std::this_thread::sleep_for(std::min(limit, OUT_OF_BUFFERS_WAIT));
+        return true;
+    }
+    const auto ms = static_cast<int>(std::chrono::ceil<std::chrono::milliseconds>(limit).count());
+#ifdef _WIN32
+    WSAPOLLFD waited{socket_, POLLWRNORM, 0};
+    return WSAPoll(&waited, 1, ms) > 0;
+#else
+    pollfd waited{socket_, POLLOUT, 0};
+    return poll(&waited, 1, ms) > 0;
+#endif
+}
+
+std::optional<size_t> UdpMediaSocket::unsentBytes() const noexcept {
+#if defined(__linux__)
+    int bytes = 0;
+    if (ioctl(socket_, SIOCOUTQ, &bytes) != 0 || bytes < 0) return std::nullopt;
+    return static_cast<size_t>(bytes);
+#elif defined(__APPLE__)
+    int bytes = 0;
+    socklen_t length = sizeof(bytes);
+    if (getsockopt(socket_, SOL_SOCKET, SO_NWRITE, &bytes, &length) != 0 || bytes < 0) {
+        return std::nullopt;
+    }
+    return static_cast<size_t>(bytes);
+#else
+    return std::nullopt;
+#endif
+}
+
+void UdpMediaSocket::setSendBuffer(size_t bytes) noexcept {
+    size_t room = std::min(bytes, static_cast<size_t>(std::numeric_limits<int>::max()));
+    // One that caps the size by refusing is asked for less until it agrees.
+    while (!setOption(socket_, SOL_SOCKET, SO_SNDBUF, static_cast<int>(room)) &&
+           room > FIRST_SEND_BUFFER_BYTES) {
+        room /= 2;
+    }
+    int granted = 0;
+    socklen_t length = sizeof(granted);
+    if (getsockopt(socket_, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<char*>(&granted), &length) ==
+            0 &&
+        granted > 0) {
+        sendBuffer_.store(static_cast<size_t>(granted), std::memory_order_relaxed);
+    }
 }
 
 } // namespace satellite::screen

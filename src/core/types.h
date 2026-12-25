@@ -1124,6 +1124,7 @@ struct Connection {
     // grant follows the host's switch while the session lives.
     bool screenRequested = false;
     ScreenGrant screen;
+    uint64_t screenGrant = 0; // its number, while the session holds it
     // The version this session settled on (the client's in-range offer). Echoed
     // in responses and surfaced to the dashboard so an old client is visibly
     // "works, but update for the full feature set".

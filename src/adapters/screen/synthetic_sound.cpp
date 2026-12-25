@@ -14,12 +14,11 @@ constexpr double LEVEL = 0.25;
 
 } // namespace
 
-bool SyntheticSound::start(ISoundSink& sink, std::string& error) {
+SoundStartResult SyntheticSound::start(ISoundSink& sink) {
     stop();
-    error.clear();
     stopping_.store(false, std::memory_order_seq_cst);
     thread_ = std::thread([this, &sink] { run(sink); });
-    return true;
+    return {true, {}, 0};
 }
 
 void SyntheticSound::stop() {

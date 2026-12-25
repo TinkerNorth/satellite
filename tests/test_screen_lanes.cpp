@@ -14,6 +14,8 @@
 #include <sodium.h>
 
 #include <climits>
+#include <cstdlib>
+#include <iostream>
 
 using namespace satellite::screen;
 using namespace satellite::screen::test;
@@ -62,19 +64,21 @@ struct Host {
         out.id = id;
         randombytes_buf(out.pairingKey.data(), out.pairingKey.size());
         randombytes_buf(out.salt.data(), out.salt.size());
+        randombytes_buf(out.viewerSalt.data(), out.viewerSalt.size());
         out.reportEveryFrames = wireless ? 4 : 1;
         return out;
     }
-    ScreenLane* open(const StreamOffer& offer, uint16_t viewerPort) {
+    ScreenLane* open(const StreamOffer& offer, uint16_t viewerPort, SilenceLimits silence = {}) {
         LaneSetup setup;
         setup.streamId = offer.id;
         setup.cipher = offer.cipher;
-        setup.hostToClient =
-            deriveMediaKey(offer.pairingKey, offer.salt, MediaDirection::HostToClient, offer.id);
-        setup.clientToHost =
-            deriveMediaKey(offer.pairingKey, offer.salt, MediaDirection::ClientToHost, offer.id);
+        setup.hostToClient = deriveMediaKey(offer.pairingKey, offer.salt, offer.viewerSalt,
+                                            MediaDirection::HostToClient, offer.id);
+        setup.clientToHost = deriveMediaKey(offer.pairingKey, offer.salt, offer.viewerSalt,
+                                            MediaDirection::ClientToHost, offer.id);
         setup.viewer = loopback(viewerPort);
         setup.wireless = offer.reportEveryFrames > 1;
+        setup.silence = silence;
         return lanes.open(setup);
     }
     void show(uint32_t stream, uint64_t startBps = 10'000'000) {
@@ -94,8 +98,7 @@ struct Host {
         if (!encoder) return;
         feed.emplace(std::move(*encoder), lane.sound, lanes.senderWake());
         lanes.setSound(lane.streamId, true);
-        std::string error;
-        EXPECT(sound.start(*feed, error));
+        EXPECT(sound.start(*feed).started);
     }
 };
 
@@ -204,10 +207,117 @@ void testKnock() {
     EXPECT(knocks <= 1);
     EXPECT(waitUntil([&] { return !host.collect().empty(); }));
 
-    TEST("either end's knock opens the stream: here only the viewer's arrive");
+    TEST("what a viewer sends opens nothing: its address has to answer a PROBE");
     Watched w(host, 8);
     w.relay.cutDown = true;
-    EXPECT(waitUntil([&] { return w.lane->status.opened.load(); }));
+    host.show(8);
+    const uint64_t heard = host.lanes.counters().datagramsReceived;
+    EXPECT(waitUntil([&] { return host.lanes.counters().datagramsReceived >= heard + 5; }));
+    EXPECT(!w.lane->status.opened);
+    EXPECT_EQ(w.lane->status.framesSent.load(), 0U);
+    w.relay.cutDown = false;
+    EXPECT(waitUntil([&] { return w.lane->status.opened && w.viewer.frames >= 5; }));
+
+    TEST("a stream whose address is never proven ends as viewerLost, without END");
+    TestSocket mute;
+    ScreenLane* lost = host.open(Host::offer(9), mute.port(), {100'000, 400'000});
+    EXPECT(lost != nullptr);
+    std::vector<ScreenLanes::Closed> closed;
+    largest = 0;
+    EXPECT(waitUntil([&] {
+        while (const auto bytes = mute.receive()) largest = std::max(largest, bytes->size());
+        closed = host.collect();
+        return !closed.empty();
+    }));
+    EXPECT(closed.size() == 1 && closed[0].streamId == 9 &&
+           closed[0].reason == EndReason::ViewerLost);
+    while (const auto bytes = mute.receive()) largest = std::max(largest, bytes->size());
+    EXPECT_EQ(largest, UNPADDED_PROBE_BYTES);
+}
+
+void testStrangeAddress() {
+    TEST("a good datagram from a third address gets one unpadded PROBE there and moves nothing");
+    Host host;
+    Watched w(host, 71);
+    host.show(71);
+    EXPECT(waitUntil([&] { return w.viewer.frames >= 10; }));
+    TestSocket third;
+    third.sendTo(host.lanes.port(), w.viewer.sealPing());
+    std::optional<Bytes> answer;
+    EXPECT(waitUntil([&] { return (answer = third.receive()).has_value(); }));
+    EXPECT(answer && answer->size() == UNPADDED_PROBE_BYTES);
+    const uint32_t frames = w.viewer.frames;
+    EXPECT(waitUntil([&] { return w.viewer.frames >= frames + 20; }));
+    EXPECT(!third.receive());
+
+    TEST("PINGs as fast as they can be sent get at most 25 PONGs in any second");
+    const uint32_t pongs = w.viewer.pongs;
+    const auto since = SteadyClock::now();
+    const uint64_t unanswered = host.lanes.counters().pingsUnanswered;
+    TestSocket& viewer = w.socket;
+    EXPECT(waitUntil([&] {
+        for (int i = 0; i < 10; i++) viewer.sendTo(w.relay.viewerSide(), w.viewer.sealPing());
+        return host.lanes.counters().pingsUnanswered >= unanswered + 100;
+    }));
+    const auto seconds =
+        std::chrono::duration_cast<std::chrono::seconds>(SteadyClock::now() - since).count();
+    EXPECT_TELLING(w.viewer.pongs - pongs <= 25U * (static_cast<uint32_t>(seconds) + 2),
+                   w.viewer.pongs - pongs << " in " << seconds << " whole seconds");
+}
+
+void testNoReports() {
+    TEST("a viewer that only PINGs gets IDLE and sound, and no frames; a report brings them back");
+    Host host;
+    Watched w(host, 81);
+    if (w.lane == nullptr) return;
+    host.show(81);
+    host.play(*w.lane);
+    EXPECT(waitUntil([&] { return w.viewer.frames >= 30; }));
+    const uint32_t asked = w.viewer.keyframesAsked; // the first report asks, before a frame
+    w.viewer.neverReports = true;
+    EXPECT(settles(w.viewer.frames, 200ms));
+    const uint32_t frames = w.viewer.frames;
+    const uint32_t idles = w.viewer.idles;
+    const uint32_t sounds = w.viewer.sounds;
+    EXPECT(waitUntil([&] { return w.viewer.idles >= idles + 10; }));
+    EXPECT_EQ(w.viewer.frames.load(), frames);
+    EXPECT(w.viewer.sounds > sounds);
+    EXPECT(w.lane->status.opened);
+    w.viewer.neverReports = false;
+    EXPECT(waitUntil([&] { return w.viewer.frames >= frames + 30; }));
+    EXPECT_EQ(w.viewer.keyframesAsked.load(), asked);
+}
+
+void testSlowViewer() {
+    TEST("a decoder slower than the stream: frames come at its own rate and do not pile up");
+    Host host;
+    Watched w(host, 91);
+    host.show(91);
+    EXPECT(waitUntil([&] { return w.viewer.frames >= 30; }));
+    EXPECT_EQ(w.lane->status.orderedFps.load(), 60U);
+    const uint32_t asked = w.viewer.keyframesAsked;
+    w.viewer.decodeTakesUs = 22'000; // 45 a second
+    EXPECT(waitUntil([&] {
+        const uint32_t fps = w.lane->status.orderedFps;
+        return fps >= 30 && fps <= 45;
+    }));
+    // Whole stretches of it. A machine that kept a thread waiting makes a new try.
+    EXPECT_TELLING(waitUntil([&] {
+                       w.viewer.waiting = 0;
+                       const uint32_t from = w.viewer.frames;
+                       return waitUntil([&] { return w.viewer.frames >= from + 40; }) &&
+                              w.viewer.waiting <= 2;
+                   }),
+                   "waiting " << w.viewer.waiting << " at " << w.lane->status.orderedFps);
+    EXPECT_EQ(host.lanes.counters().framesSkipped.load(), 0U);
+    EXPECT_EQ(w.viewer.keyframesAsked.load(), asked);
+    EXPECT_EQ(w.viewer.keyframes.load(), 1U);
+
+    TEST("a decoder that is fast again gets the stream's own rate back");
+    w.viewer.decodeTakesUs = 3'000;
+    EXPECT(waitUntil([&] { return w.lane->status.orderedFps == 60; }, 120s));
+    EXPECT(!w.lane->status.behind);
+    EXPECT_EQ(w.viewer.wrongFrames.load(), 0U);
 }
 
 void testLoss() {
@@ -389,6 +499,45 @@ void testPortAlone() {
     EXPECT(error.starts_with("bind failed with error "));
 }
 
+void testRealSocketNeverBlocks() {
+    TEST("a real socket with little room and nobody reading is offered far more, and never blocks");
+    UdpMediaSocket ours;
+    std::string error;
+    EXPECT(ours.open(0, error));
+    EXPECT(ours.sendBufferBytes() >= 128U * 1024);
+    ours.setSendBuffer(8 * 1024);
+    EXPECT_TELLING(ours.sendBufferBytes() < 128U * 1024, ours.sendBufferBytes());
+    // A machine of the test's own network that is not there, where one is known: the
+    // only receiver behind which a system keeps what it was given. On loopback the
+    // datagrams are the receiver's the moment they are sent, and are dropped there.
+    const char* absent = std::getenv("SATELLITE_TEST_ABSENT_NEIGHBOUR");
+    const TestSocket deaf;
+    MediaAddress to = loopback(deaf.port());
+    if (absent != nullptr) to.ipv4 = inet_addr(absent);
+    const Bytes payload(1'200, 7);
+    std::vector<OutgoingDatagram> run(32, OutgoingDatagram{to, payload});
+    bool full = false;
+    size_t mostUnsent = 0;
+    auto longest = SteadyClock::duration::zero();
+    for (int i = 0; i < 100 && !full; i++) {
+        const auto from = SteadyClock::now();
+        full = ours.send(run).full;
+        longest = std::max(longest, SteadyClock::now() - from);
+        mostUnsent = std::max(mostUnsent, ours.unsentBytes().value_or(0));
+    }
+    std::cout << "    room " << ours.sendBufferBytes() << ", full " << full << ", unsent at most "
+              << mostUnsent << (ours.unsentBytes() ? "" : " (no count here)") << "\n";
+    EXPECT(longest < 1s);
+    if (absent != nullptr) {
+        EXPECT(full);
+        EXPECT(mostUnsent > 0);
+        EXPECT(!ours.waitForRoom(0us));
+    }
+    EXPECT(
+        waitUntil([&] { return ours.waitForRoom(100ms) && ours.unsentBytes().value_or(0) == 0; }));
+    EXPECT(!ours.send(std::span(run).first(1)).full);
+}
+
 void testTable() {
     TEST("four streams at most, and an ended one makes room");
     Host host;
@@ -414,8 +563,12 @@ int main() {
         testNarrowPath();
         testSilence();
         testAddress();
+        testStrangeAddress();
+        testNoReports();
+        testSlowViewer();
         testSound();
         testTable();
         testPortAlone();
+        testRealSocketNeverBlocks();
     });
 }

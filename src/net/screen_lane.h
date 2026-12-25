@@ -6,14 +6,18 @@
 #pragma once
 
 #include "core/role_owned.h"
+#include "core/screen/frame_schedule.h"
 #include "core/screen/media_socket_port.h"
 #include "core/screen/picture_link.h"
+#include "core/screen/proven_address.h"
 #include "core/screen/send_controller.h"
+#include "core/screen/sent_frames.h"
 #include "core/screen/stream_life.h"
 #include "core/screen/stream_params.h"
 #include "core/spsc_ring.h"
 #include "net/media_crypto.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -51,7 +55,8 @@ struct LaneCounters {
     Counter refusedUnknownStream{0};
     Counter refusedReplay{0};
     Counter refusedTag{0};
-    Counter refusedNoRoom{0}; // the sender was too far behind to be told
+    Counter refusedNoRoom{0};   // the sender was too far behind to be told
+    Counter pingsUnanswered{0}; // over PongLimit
 };
 inline void count(LaneCounters::Counter& counter, uint64_t by = 1) noexcept {
     counter.fetch_add(by, std::memory_order_relaxed);
@@ -59,13 +64,16 @@ inline void count(LaneCounters::Counter& counter, uint64_t by = 1) noexcept {
 
 // How one stream does, written by the send thread and read by anyone.
 struct LaneStatus {
-    std::atomic<bool> opened{false}; // the viewer was heard
+    std::atomic<bool> opened{false}; // an address is proven
     std::atomic<uint64_t> bitsPerSecond{0};
     std::atomic<uint32_t> roundTripUs{0}; // 0: not measured
     std::atomic<uint32_t> lossPerMillion{0};
     std::atomic<uint64_t> framesSent{0};
     std::atomic<uint64_t> bytesSent{0};
-    std::atomic<uint32_t> encodeUs{0}; // of the newest frame
+    std::atomic<uint32_t> encodeUs{0};   // of the newest frame
+    std::atomic<uint32_t> orderedFps{0}; // the most ordered now; 0 without a picture
+    SentFrames sentFrames;               // on the lane's clock
+    std::atomic<bool> behind{false};     // the viewer's decoder is
     // An EndReason once the last END left; the stream can be forgotten.
     std::atomic<uint8_t> closed{0};
 };
@@ -75,7 +83,7 @@ struct LaneSetup {
     MediaCipher cipher = MediaCipher::ChaCha20Poly1305;
     MediaKeyBytes hostToClient{};
     MediaKeyBytes clientToHost{};
-    MediaAddress viewer; // where the PUT came from, and the port it named
+    MediaAddress viewer; // where the PUT came from, and the port it named: not proven yet
     bool wireless = true;
     bool sound = false;
     SilenceLimits silence;
@@ -93,13 +101,30 @@ struct LanePicture {
         : link(maxFrameBytes, port, sender), limits(sendLimits), serial(number) {}
 };
 
+// At most so many PONGs in any second: a viewer asks for one a second, and whoever has
+// its keys must not make the host send as fast as they do.
+class PongLimit {
+  public:
+    static constexpr size_t IN_A_SECOND = 25;
+    bool allows(uint64_t nowUs) noexcept {
+        std::optional<uint64_t>& oldest = sentUs_[next_];
+        if (oldest && nowUs - *oldest < 1'000'000) return false;
+        oldest = nowUs;
+        next_ = (next_ + 1) % IN_A_SECOND;
+        return true;
+    }
+
+  private:
+    std::array<std::optional<uint64_t>, IN_A_SECOND> sentUs_{};
+    size_t next_ = 0;
+};
+
 // The send thread's half: everything a flight reads or numbers.
 struct LaneSendState {
     explicit LaneSendState(const LaneSetup& setup)
         : sealer(setup.cipher, setup.hostToClient, setup.streamId),
           life(false, SOUND_ONLY_INTERVAL_US, setup.silence),
-          controller(soundOnlyLimits(setup.wireless)), viewer(setup.viewer),
-          wireless(setup.wireless) {}
+          schedule(soundOnlyLimits(setup.wireless), 0, {}), address(setup.viewer) {}
 
     // IDLE's first gap on a stream with no frames to space.
     static constexpr uint32_t SOUND_ONLY_INTERVAL_US = 100'000;
@@ -112,14 +137,23 @@ struct LaneSendState {
 
     MediaSealer sealer;
     StreamLife life;
-    SendController controller;
-    MediaAddress viewer;
+    FrameSchedule schedule;
+    ProvenAddress address;
+    ProbeTokens tokens;
+    PongLimit pongs;
     std::optional<uint64_t> newestHeard; // packet number: orders the addresses
-    uint32_t pictureSerial = 0;          // 0: none
+    std::optional<uint64_t> askAgainUs;  // when time alone may make a frame due
+    // Of the flight the socket still holds: ScreenSender::accepted_ after its last byte.
+    std::optional<uint64_t> flightEnds;
+    std::optional<RepairOrder> repair; // asked for while another flight was leaving
+    uint32_t orderedFrame = 0;         // the order that stands, or was taken; 0: none
+    uint64_t orderedUs = 0;            // and since when
+    size_t flightBytes = 0;            // of a frame at the present rate
+    uint64_t lastPacketNumber = 0;
+    uint32_t pictureSerial = 0; // 0: none
     uint32_t lastFrame = 0;
     uint32_t soundSeq = 0;
     SoundPacket previousSound;
-    bool wireless;
 };
 
 class ScreenLane {
@@ -135,6 +169,12 @@ class ScreenLane {
     uint64_t clockUs(Clock::time_point at) const noexcept {
         const auto since = std::chrono::duration_cast<std::chrono::microseconds>(at - startedAt);
         return since.count() > 0 ? static_cast<uint64_t>(since.count()) : 0;
+    }
+    // How old something captured then is. Never below 0: a capture clock can run ahead.
+    uint32_t ageUs(Clock::time_point capturedAt, uint64_t nowUs) const noexcept {
+        const uint64_t capturedUs = clockUs(capturedAt);
+        if (capturedUs >= nowUs) return 0;
+        return static_cast<uint32_t>(std::min<uint64_t>(nowUs - capturedUs, UINT32_MAX));
     }
 
     const uint32_t streamId;
@@ -159,6 +199,7 @@ struct LaneInbound {
     uint64_t packetNumber = 0;
     ScreenLane::Clock::time_point arrivedAt;
     MediaAddress from;
+    size_t datagramBytes = 0;
     PingMessage ping;
     ProbeAckMessage probeAck;
     ReportMessage report;

@@ -141,7 +141,7 @@ HostMediaSupport ScreenService::mediaSupport() const noexcept {
     out.screenSupported = is(pictureSupported_);
     out.screenAvailable = is(pictureReady_) && lane;
     out.soundSupported = is(soundSupported_);
-    out.soundAvailable = is(soundReady_) && lane;
+    out.soundAvailable = is(soundReady_) && !is(soundFailed_) && lane;
     return out;
 }
 
@@ -223,8 +223,10 @@ void ScreenService::makeStreamLocked(const ScreenEffect& effect) {
     randombytes_buf(stream.salt.data(), stream.salt.size());
     const Device* device = deviceOfLocked(effect.device);
     if (device == nullptr) return; // a device that asked has a record until it is unpaired
+    stream.viewerTag = viewerTag(effect.viewerSalt);
     const auto key = [&](MediaDirection direction) {
-        return deriveMediaKey(device->pairingKey, stream.salt, direction, effect.stream);
+        return deriveMediaKey(device->pairingKey, stream.salt, effect.viewerSalt, direction,
+                              effect.stream);
     };
     LaneSetup setup;
     setup.streamId = effect.stream;
@@ -269,7 +271,9 @@ ScreenDocument ScreenService::view(const std::string& deviceId) {
     const auto cast = castKnown_.find(out.view.cast);
     if (cast != castKnown_.end()) out.cast = cast->second;
     if (out.view.stream) {
-        out.salt = streams_[out.view.stream->id].salt;
+        const Stream& stream = streams_[out.view.stream->id];
+        out.salt = stream.salt;
+        out.viewerTag = stream.viewerTag;
         out.port = lanes_.port();
     }
     return out;
@@ -297,18 +301,17 @@ ScreenPut ScreenService::resolveLocked(const ScreenRequest& request) const {
     write.audio = request.audio;
     write.keep = request.keep;
     write.viewer = request.viewer;
-    if (write.viewer && !soundReady_.load(std::memory_order_seq_cst)) {
-        write.viewer->maxAudioChannels = 0; // nothing on this PC to hear
-    }
     return write;
 }
 
 ScreenAnswer ScreenService::put(const ScreenCaller& caller, const ScreenRequest& request) {
-    if (!sessions_.holdsScreenGrant(caller.deviceId)) return ScreenAnswer::NotGranted;
+    const uint64_t grant = sessions_.screenGrantOf(caller.deviceId);
+    if (grant == 0) return ScreenAnswer::NotGranted;
     const bool views = request.video == PictureTarget::Self || request.audio == SoundTarget::Self;
     const auto giveUpAt = Clock::now() + ROOM_WAIT;
     PutResult result = PutResult::Ok;
     bool written = false;
+    bool soundIsBack = false;
     const auto write = [&]() -> ScreenEffects {
         // Streams that are saying END hold their places for a moment.
         if (views && !hasRoomLocked()) return {};
@@ -329,6 +332,16 @@ ScreenAnswer ScreenService::put(const ScreenCaller& caller, const ScreenRequest&
         const ScreenDirector::PutOutcome outcome =
             director_.put(ref, resolved, freshStreamIdLocked(), nowUs());
         result = outcome.result;
+        if (result == PutResult::Ok) {
+            device.grant = grant;
+            // It tries again, whatever it was that failed.
+            const bool asks =
+                request.audio == SoundTarget::Picture || request.audio == SoundTarget::Self;
+            if (asks && soundFailed_.exchange(false, std::memory_order_seq_cst)) {
+                soundUnavailable_.clear();
+                soundIsBack = true;
+            }
+        }
         return outcome.effects;
     };
     change(write);
@@ -342,10 +355,11 @@ ScreenAnswer ScreenService::put(const ScreenCaller& caller, const ScreenRequest&
     // either, whoever ended the session.
     if (!sessions_.holdsScreenGrant(caller.deviceId)) {
         const bool sentToTv = request.video == PictureTarget::Cast;
-        onSessionsEnded({caller.deviceId},
+        onSessionsEnded({{caller.deviceId, grant}},
                         sentToTv ? SessionEnding::Kicked : SessionEnding::Closed);
         return ScreenAnswer::NotGranted;
     }
+    if (soundIsBack) sessions_.notifyScreenPolicyChanged();
     switch (result) {
     case PutResult::Ok:
         break;
@@ -404,6 +418,8 @@ ScreenOverview ScreenService::overview() {
     out.screen = hostScreen_;
     out.encoder = encoderName_;
     out.unavailable = unavailable_;
+    out.soundUnavailable = soundUnavailable_;
+    out.sendBufferBytes = sendBufferBytes();
     out.port = lanes_.port();
     const ScreenView state = director_.view(0);
     out.apps = shownAppsLocked(state);
@@ -428,6 +444,13 @@ ScreenOverview ScreenService::overview() {
             viewer.framesSent = lane->status.framesSent.load(std::memory_order_relaxed);
             viewer.bytesSent = lane->status.bytesSent.load(std::memory_order_relaxed);
             viewer.encodeUs = lane->status.encodeUs.load(std::memory_order_relaxed);
+            viewer.sentFps = lane->status.sentFrames.inLastSecond(
+                lane->clockUs(std::chrono::steady_clock::now()));
+            viewer.orderedFps = lane->status.orderedFps.load(std::memory_order_relaxed);
+            if (stream.params.video) {
+                viewer.orderedFps = std::min(viewer.orderedFps, stream.params.video->fps);
+            }
+            viewer.behind = lane->status.behind.load(std::memory_order_relaxed);
         }
         out.viewers.push_back(std::move(viewer));
     }
@@ -463,35 +486,40 @@ ScreenCheck ScreenService::check() {
 
 // ---- what the sessions tell ----------------------------------------------------------
 
-void ScreenService::onSessionsEnded(const std::vector<std::string>& deviceIds, SessionEnding how) {
-    for (const std::string& deviceId : deviceIds) {
-        change([&]() -> ScreenEffects {
-            const auto known = devices_.find(deviceId);
-            if (known == devices_.end()) return {};
-            const DeviceRef ref = known->second.ref;
-            switch (how) {
-            case SessionEnding::Shutdown:
-                return director_.sessionEnded(ref, EndReason::Shutdown);
-            case SessionEnding::Closed:
-            case SessionEnding::TimedOut:
-                break;
-            case SessionEnding::Kicked:
-                return director_.deviceRemoved(ref);
-            case SessionEnding::Unpaired: {
-                const ScreenEffects effects = director_.deviceRemoved(ref);
-                director_.forgetDevice(ref);
-                sodium_memzero(known->second.pairingKey.data(), known->second.pairingKey.size());
-                devices_.erase(known);
-                return effects;
-            }
-            }
-            return director_.sessionEnded(ref, EndReason::SessionClosed);
-        });
+ScreenEffects ScreenService::endSessionLocked(const EndedSession& session, SessionEnding how) {
+    const auto known = devices_.find(session.deviceId);
+    if (known == devices_.end()) return {};
+    // The news can come after the device opened another session and viewed again: what
+    // it has now is that one's.
+    if (known->second.grant > session.grant) return {};
+    const DeviceRef ref = known->second.ref;
+    switch (how) {
+    case SessionEnding::Shutdown:
+        return director_.sessionEnded(ref, EndReason::Shutdown);
+    case SessionEnding::Closed:
+    case SessionEnding::TimedOut:
+        break;
+    case SessionEnding::Kicked:
+        return director_.deviceRemoved(ref);
+    case SessionEnding::Unpaired: {
+        const ScreenEffects effects = director_.deviceRemoved(ref);
+        director_.forgetDevice(ref);
+        sodium_memzero(known->second.pairingKey.data(), known->second.pairingKey.size());
+        devices_.erase(known);
+        return effects;
+    }
+    }
+    return director_.sessionEnded(ref, EndReason::SessionClosed);
+}
+
+void ScreenService::onSessionsEnded(const std::vector<EndedSession>& ended, SessionEnding how) {
+    for (const EndedSession& session : ended) {
+        change([&] { return endSessionLocked(session, how); });
     }
 }
 
-void ScreenService::onScreenGrantLost(const std::string& deviceId) {
-    onSessionsEnded({deviceId}, SessionEnding::Closed);
+void ScreenService::onScreenGrantLost(const EndedSession& session) {
+    onSessionsEnded({session}, SessionEnding::Closed);
 }
 
 void ScreenService::onScreenPolicyChanged() {
@@ -555,14 +583,20 @@ void ScreenService::refreshSupport() {
     soundSupported_.store(sound.fault != MediaFault::NotSupported, std::memory_order_seq_cst);
     soundReady_.store(sound.fault == MediaFault::None, std::memory_order_seq_cst);
     if (picture.fault == MediaFault::BackendUnavailable) {
-        note(LogLevel::WARN, "The screen cannot be shown now: " + picture.detail + " (" +
-                                 std::to_string(picture.code) + ")");
+        note(LogLevel::WARN,
+             "The screen cannot be shown now (" + std::to_string(picture.code) + ")");
     }
     if (sound.fault == MediaFault::BackendUnavailable) {
-        note(LogLevel::WARN, "The PC's sound cannot be taken now: " + sound.detail);
+        note(LogLevel::WARN,
+             "The PC's sound cannot be taken now (" + std::to_string(sound.code) + ")");
     }
+    change([&] { return director_.setHostSound(sound.fault == MediaFault::None); });
     change([&]() -> ScreenEffects {
         unavailable_ = picture.detail;
+        // What made the last start fail says more than that one could be tried.
+        if (sound.fault != MediaFault::None || !soundFailed_.load(std::memory_order_seq_cst)) {
+            soundUnavailable_ = sound.detail;
+        }
         encoderName_ = picture.encoderName;
         if (!ready) return {};
         hostScreen_ = picture.screen;
@@ -593,9 +627,10 @@ void ScreenService::runJobs() {
     for (const Job& job : jobs) {
         switch (job.kind) {
         case ScreenEffectKind::StartApp: {
-            std::string error;
-            if (onPort([&] { return ports_.apps.start(job.appId, error); })) break;
-            note(LogLevel::WARN, "An app could not be started: " + error);
+            const std::optional<int64_t> failed =
+                onPort([&] { return ports_.apps.start(job.appId); });
+            if (!failed) break;
+            note(LogLevel::WARN, "An app could not be started (" + std::to_string(*failed) + ")");
             change([&] { return director_.appStartFailed(job.app); });
             break;
         }
@@ -709,8 +744,8 @@ void ScreenService::convergePicture() {
     picture_.startedAt = Clock::now();
     if (started.started) return;
     failStream(wanted, reasonFor(started.stage),
-               std::string("the ") + stageName(started.stage) +
-                   " did not start: " + started.detail + " (" + std::to_string(started.code) + ")");
+               std::string("the ") + stageName(started.stage) + " did not start (" +
+                   std::to_string(started.code) + ")");
 }
 
 void ScreenService::detachSound() {
@@ -741,25 +776,25 @@ void ScreenService::convergeSound() {
     // The lane is this thread's to forget, so the ring stays while the feed fills it.
     soundStream_ = wanted;
     std::optional<PcSoundEncoder> encoder = PcSoundEncoder::create(channels);
-    std::string error = "the encoder could not be made";
-    if (encoder) {
-        soundFeed_ = std::make_unique<PcSoundFeed>(std::move(*encoder), *ring, lanes_.senderWake());
-        if (onPort([&] { return ports_.sound.start(*soundFeed_, error); })) return;
-    }
-    soundFeed_ = nullptr;
-    failSound(error);
+    if (!encoder) return failSound(0, "the encoder could not be made");
+    soundFeed_ = std::make_unique<PcSoundFeed>(std::move(*encoder), *ring, lanes_.senderWake());
+    const SoundStartResult started = onPort([&] { return ports_.sound.start(*soundFeed_); });
+    if (!started.started) failSound(started.code, started.detail);
 }
 
-// A picture goes on without its sound; a stream that is only sound has nothing left.
-void ScreenService::failSound(const std::string& why) {
-    note(LogLevel::WARN, "The PC's sound stopped: " + why);
-    bool alone = false;
-    {
-        const std::lock_guard<TrackedMutex> lock(mutex_);
-        const auto stream = streams_.find(soundStream_);
-        alone = stream != streams_.end() && !stream->second.params.video;
-    }
-    if (alone) failStream(soundStream_, EndReason::CaptureFailed, why);
+// A picture goes on without its sound; a stream that is only sound has nothing left. The
+// next write that asks for the sound tries again.
+void ScreenService::failSound(int64_t code, const std::string& detail) {
+    soundFeed_.reset();
+    soundStream_ = 0;
+    soundChannels_ = 0;
+    note(LogLevel::WARN, "The PC's sound stopped (" + std::to_string(code) + ")");
+    change([&] {
+        soundUnavailable_ = detail;
+        soundFailed_.store(true, std::memory_order_seq_cst);
+        return director_.soundFailed();
+    });
+    sessions_.notifyScreenPolicyChanged();
 }
 
 void ScreenService::convergeKeepAwake() {
@@ -869,8 +904,11 @@ void ScreenService::watchPicture() {
     if (picture_.stream == 0) return;
     if (const std::optional<PictureLink::Failure> failure = picture_.link->failure()) {
         failStream(picture_.stream, reasonFor(failure->stage),
-                   std::string("the ") + stageName(failure->stage) + " stopped by itself (" +
-                       std::to_string(failure->code) + ")");
+                   failure->unusable
+                       ? std::string("the encoder gave no frame that can be sent, ") +
+                             std::to_string(SendController::REFUSED_MAX) + " times in a row"
+                       : std::string("the ") + stageName(failure->stage) + " stopped by itself (" +
+                             std::to_string(failure->code) + ")");
         convergePicture();
         return;
     }
@@ -888,8 +926,7 @@ void ScreenService::watchSound() {
     const std::optional<int64_t> failure = soundFeed_->failure();
     if (!failure) return;
     onPort([this] { ports_.sound.stop(); });
-    soundFeed_.reset();
-    failSound("the capture stopped by itself (" + std::to_string(*failure) + ")");
+    failSound(*failure, "the capture stopped by itself");
 }
 
 // ---- the operator's check ------------------------------------------------------------------
@@ -921,6 +958,7 @@ ScreenCheck ScreenService::runCheck() {
     const PictureSupport support = onPort([this] { return ports_.picture.support(); });
     out.screen = support.screen;
     out.encoder = support.encoderName;
+    out.sendBufferBytes = sendBufferBytes();
     if (support.fault != MediaFault::None || support.screen.encoderCount == 0) {
         return failed("support", support.detail, support.code);
     }

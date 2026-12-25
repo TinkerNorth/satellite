@@ -77,6 +77,9 @@ struct KeptNotices : IScreenNoticePort {
     }
 };
 
+// What a platform says, and could say of the PC it runs on. Never in a log.
+inline constexpr const char* PLATFORM_WORDS = "canary words of the platform";
+
 // The synthetic picture, and what a driver can do wrong.
 class BreakablePicture final : public IPicturePort {
   public:
@@ -94,7 +97,8 @@ class BreakablePicture final : public IPicturePort {
         PictureSupport out = inner.support();
         if (unavailable) {
             out.fault = MediaFault::BackendUnavailable;
-            out.detail = "no encoder";
+            out.detail = PLATFORM_WORDS;
+            out.code = -12908;
         }
         return out;
     }
@@ -107,7 +111,7 @@ class BreakablePicture final : public IPicturePort {
             PictureStartResult out;
             out.stage = PictureStage::Encode;
             out.code = -12903;
-            out.detail = "refused";
+            out.detail = PLATFORM_WORDS;
             return out;
         }
         case Break::HangsInStart:
@@ -142,6 +146,37 @@ class BreakablePicture final : public IPicturePort {
     std::function<void()> changed_;
 };
 
+class BreakableSound final : public ISoundPort {
+  public:
+    enum class Break : uint8_t { No, Refuses, FailsLater };
+
+    std::atomic<Break> how{Break::No};
+    std::atomic<bool> unavailable{false};
+    std::atomic<uint32_t> starts{0};
+
+    SoundSupport support() override {
+        if (unavailable) return {MediaFault::BackendUnavailable, PLATFORM_WORDS, -10875};
+        return inner_.support();
+    }
+    SoundStartResult start(ISoundSink& sink) override {
+        starts++;
+        switch (how.load()) {
+        case Break::No:
+            break;
+        case Break::Refuses:
+            return {false, PLATFORM_WORDS, -10863};
+        case Break::FailsLater:
+            sink.onSoundFailed(-66748);
+            return {true, {}, 0};
+        }
+        return inner_.start(sink);
+    }
+    void stop() override { inner_.stop(); }
+
+  private:
+    SyntheticSound inner_;
+};
+
 class ListedApps final : public IAppsPort {
   public:
     std::atomic<bool> refuses{false};
@@ -161,10 +196,9 @@ class ListedApps final : public IAppsPort {
         const std::lock_guard<std::mutex> lock(mutex_);
         return apps_;
     }
-    bool start(const std::string& id, std::string& error) override {
+    std::optional<int64_t> start(const std::string& id) override {
         note("start " + id);
-        error = "refused";
-        return !refuses;
+        return refuses ? std::optional<int64_t>(-10814) : std::nullopt;
     }
     void bringForward(const std::string& id) override { note("forward " + id); }
     void askToClose(const std::string& id) override { note("close " + id); }
@@ -241,7 +275,7 @@ struct ScreenHostFixture {
     KeptNotices notices;
     SessionService sessions;
     BreakablePicture picture;
-    SyntheticSound sound;
+    BreakableSound sound;
     ListedApps apps;
     ListedCast cast;
     HeldAwake keepAwake;
@@ -322,12 +356,14 @@ struct ScreenDevice {
     std::unique_ptr<LossyRelay> relay;
     std::unique_ptr<LaneViewer> viewer;
     uint32_t stream = 0;
+    ViewerSalt salt{};
 
     ScreenDevice(ScreenHostFixture& h, const std::string& id) : host(h) {
         caller.deviceId = id;
         caller.name = "Phone " + id;
         randombytes_buf(caller.pairingKey.data(), caller.pairingKey.size());
         caller.ipv4 = htonl(INADDR_LOOPBACK);
+        randombytes_buf(salt.data(), salt.size());
         connect();
     }
     ~ScreenDevice() { viewer.reset(); }
@@ -370,6 +406,7 @@ struct ScreenDevice {
         out.audio = audio;
         out.keep = stream;
         out.viewer = phone(relayPort());
+        out.viewer->salt = salt;
         return out;
     }
     // Asks, and opens the stream the answer offers when it is another one.
@@ -392,6 +429,7 @@ struct ScreenDevice {
         offer.cipher = offered.params.cipher;
         offer.pairingKey = caller.pairingKey;
         offer.salt = now.salt;
+        offer.viewerSalt = salt;
         offer.reportEveryFrames = offered.params.reportEveryFrames;
         viewer.reset();
         viewer = std::make_unique<LaneViewer>(offer, socket, relay->viewerSide(), syntheticFrame);

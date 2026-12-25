@@ -9,9 +9,16 @@ namespace {
 
 constexpr uint64_t KEYFRAME_SPACING_US = 250'000;
 constexpr uint32_t KEYFRAME_HALVINGS_MAX = 5;
+constexpr uint32_t RETRY_DOUBLINGS_MAX = 8; // far past the spacing it is held to
 constexpr uint32_t REPAIR_MARGIN_US = 2'000;
 constexpr uint64_t LOSS_RUN_MEMORY_US = 1'000'000; // the span a report's maxLossRun covers
 constexpr uint32_t LARGE_FLIGHTS_VANISHED = 3;
+constexpr uint64_t BITS_PER_BYTE = 8;
+constexpr uint64_t US_PER_SECOND = 1'000'000;
+
+uint32_t datagramBytesOf(const ShardPlan& plan) noexcept {
+    return plan.shardBytes + static_cast<uint32_t>(MEDIA_OVERHEAD_BYTES + VIDEO_HEADER_BYTES);
+}
 
 } // namespace
 
@@ -50,6 +57,12 @@ uint32_t SendController::keyframesLost() const noexcept {
 FrameOrder SendController::nextFrame(uint32_t datagramLimit, uint64_t nowUs) const noexcept {
     if (flightInSocket_) return {};
     FrameOrder order;
+    const auto skipUntil = [](uint64_t us) {
+        FrameOrder skip;
+        skip.notBeforeUs = us;
+        return skip;
+    };
+    if (nowUs < retryUs_) return skipUntil(retryUs_);
     order.frame = lastFrame_ + 1;
     order.shardLimit = std::clamp(datagramLimit, uint32_t{MEDIA_DATAGRAM_START_BYTES},
                                   uint32_t{MEDIA_DATAGRAM_MAX_BYTES}) -
@@ -60,7 +73,8 @@ FrameOrder SendController::nextFrame(uint32_t datagramLimit, uint64_t nowUs) con
                                   order.shardLimit, parityNeeds(nowUs)),
                  maxFrameBytes_);
 
-    if (!keyframeOwed_ && !keyframeAsked_ && !chainBroken_) {
+    const bool unsure = chainBroken_ || (resuming_ && ackFrame_ != lastFrame_);
+    if (!keyframeOwed_ && !keyframeAsked_ && !unsure) {
         order.kind = FrameKind::Predicted;
         order.refFrame = lastFrame_;
         return order;
@@ -72,15 +86,17 @@ FrameOrder SendController::nextFrame(uint32_t datagramLimit, uint64_t nowUs) con
             return order;
         }
     }
-    const bool spaced = !lastKeyframeUs_ || nowUs - *lastKeyframeUs_ >= KEYFRAME_SPACING_US;
-    if (spaced) {
+    const uint64_t spacedUs = lastKeyframeUs_ ? *lastKeyframeUs_ + KEYFRAME_SPACING_US : 0;
+    if (nowUs >= spacedUs) {
         order.kind = FrameKind::Keyframe;
-        const uint32_t halved = order.targetBytes >> keyframesLost();
+        const uint32_t halved =
+            order.targetBytes >> std::min(keyframesLost() + tooLarge_, KEYFRAME_HALVINGS_MAX);
         order.targetBytes = std::max(halved, std::min(order.targetBytes, SHARD_LIMIT_START));
         return order;
     }
-    // A frame the encoder made and nobody sent leaves nothing to predict from.
-    if (keyframeOwed_) return {};
+    // A frame the encoder made and nobody sent leaves nothing to predict from, and
+    // after a time without reports nobody knows what does.
+    if (keyframeOwed_ || resuming_) return skipUntil(spacedUs);
     order.kind = FrameKind::Predicted;
     order.refFrame = lastFrame_;
     return order;
@@ -91,6 +107,10 @@ void SendController::onFlightStarted(const SentFlight& flight) noexcept {
     records_[flight.frame % RECORDS] = {flight, std::nullopt};
     const bool chainStart = flight.refFrame + 1 != flight.frame || flight.refFrame == 0;
     lastFrame_ = flight.frame;
+    refused_ = 0;
+    tooLarge_ = 0;
+    retryUs_ = 0;
+    if (flight.refFrame <= ackFrame_) resuming_ = false; // a keyframe's is 0
     if (chainStart) {
         lastChainStart_ = flight.frame;
         chainBroken_ = false;
@@ -101,23 +121,42 @@ void SendController::onFlightStarted(const SentFlight& flight) noexcept {
         lastKeyframeUs_ = flight.firstSendUs;
         keyframeOwed_ = false;
         keyframeAsked_ = false;
-        maxFrameBytes_ = std::min(limits_.maxFrameBytes, MAX_FRAME_BYTES);
     }
 }
 
-void SendController::onFrameTooLarge() noexcept {
+void SendController::onFrameRefused(Refused why, uint64_t nowUs) noexcept {
     keyframeOwed_ = true;
-    maxFrameBytes_ = std::max(maxFrameBytes_ / 2, SHARD_LIMIT_START);
+    const uint64_t wait = uint64_t{limits_.bitrate.frameIntervalUs}
+                          << std::min(refused_, RETRY_DOUBLINGS_MAX);
+    retryUs_ = nowUs + std::min(wait, KEYFRAME_SPACING_US);
+    refused_++;
+    if (why == Refused::TooLarge) tooLarge_++;
 }
 
 void SendController::readLoss(const ReportMessage& report, const std::optional<LossSample>& sample,
                               uint64_t nowUs) noexcept {
     longestLossRun_ = report.maxLossRun;
-    if (bitrate_.congested()) {
+    if (bitrate_.congested(nowUs)) {
         congestedUs_ = nowUs;
     } else if (sample) {
         loss_.add(sample->expected, sample->lost, nowUs);
     }
+}
+
+// How long a frame waits behind a keyframe that was sent just before it, on a path as
+// fast as it was measured: the keyframe's size says nothing about the path.
+uint32_t SendController::behindOwnKeyframeUs(const SentFlight& flight) noexcept {
+    const Record* before = recordOf(flight.frame - 1);
+    const std::optional<uint64_t> capacityBps = path_.capacityBps();
+    if (before == nullptr || before->flight.refFrame != 0 || !capacityBps) return 0;
+    const SentFlight& keyframe = before->flight;
+    const uint64_t bits = uint64_t{keyframe.plan.dataShards + keyframe.parityShards} *
+                          datagramBytesOf(keyframe.plan) * BITS_PER_BYTE;
+    const uint64_t tookUs = bits * US_PER_SECOND / std::max<uint64_t>(*capacityBps, 1);
+    const uint64_t sinceUs = flight.firstSendUs - keyframe.firstSendUs;
+    return tookUs > sinceUs
+               ? static_cast<uint32_t>(std::min<uint64_t>(tookUs - sinceUs, UINT32_MAX))
+               : 0;
 }
 
 void SendController::readTimings(const ReportMessage& report, bool loss, uint64_t nowUs) noexcept {
@@ -129,16 +168,17 @@ void SendController::readTimings(const ReportMessage& report, bool loss, uint64_
         if (record == nullptr) continue;
         lastTimedFrame_ = timing.frame;
         const SentFlight& flight = record->flight;
-        const uint32_t datagramBytes =
-            flight.plan.shardBytes +
-            static_cast<uint32_t>(MEDIA_OVERHEAD_BYTES + VIDEO_HEADER_BYTES);
+        const uint32_t datagramBytes = datagramBytesOf(flight.plan);
         const PathEstimator::FrameReading reading =
             path_.onFrameTiming(timing,
                                 {flight.firstSendUs, flight.plan.dataShards, datagramBytes,
                                  record->repairedUs.has_value()},
                                 nowUs);
-        bitrate_.onFrame({flight.firstSendUs, reading.queueUs, loss, reading.capacityBps},
-                         path_.capacityBps(), path_.roundTripUs().value_or(0), nowUs);
+        const uint32_t ownUs = behindOwnKeyframeUs(flight);
+        const uint32_t queueUs = reading.queueUs > ownUs ? reading.queueUs - ownUs : 0;
+        bitrate_.onFrame(
+            {flight.firstSendUs, queueUs, loss, reading.capacityBps, reading.capacityAtMost},
+            path_.capacityBps(), path_.roundTripUs().value_or(0), nowUs);
     }
 }
 
@@ -227,10 +267,20 @@ std::optional<RepairOrder> SendController::readGap(const ReportMessage& report,
     return order;
 }
 
+// Whether the report was written after the whole of the newest keyframe could have
+// arrived: a viewer that has half of it says truthfully that it needs one.
+bool SendController::sawKeyframe(const ReportMessage& report) noexcept {
+    if (report.highestFrame < lastKeyframe_) return false;
+    const Record* record = recordOf(lastKeyframe_);
+    if (record == nullptr) return true;
+    const auto last = static_cast<uint32_t>(record->flight.lastPacketNumber & UINT32_MAX);
+    return clockDifference(report.highestPacket, last) >= 0;
+}
+
 std::optional<RepairOrder> SendController::onReport(const ReportMessage& report,
                                                     uint64_t packetNumber,
                                                     uint64_t nowUs) noexcept {
-    if (lastReport_ && packetNumber <= *lastReport_) return std::nullopt;
+    if (!isNews(packetNumber)) return std::nullopt;
     lastReport_ = packetNumber;
     const std::optional<LossSample> sample = path_.onReport(report, nowUs);
     const bool loss = sample && sample->lost > 0;
@@ -251,7 +301,7 @@ std::optional<RepairOrder> SendController::onReport(const ReportMessage& report,
     }
     readLargeDatagrams(report, sample);
     if (report.ackFrame <= lastFrame_) ackFrame_ = report.ackFrame;
-    if (report.highestFrame >= lastKeyframe_) keyframeAsked_ = report.needKeyframe;
+    if (sawKeyframe(report)) keyframeAsked_ = report.needKeyframe;
     return readGap(report, nowUs);
 }
 

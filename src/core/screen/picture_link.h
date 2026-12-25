@@ -32,6 +32,7 @@ class PictureRing {
         uint32_t frame = 0;
         uint32_t refFrame = 0;
         uint32_t encodeUs = 0;
+        bool changed = false; // it shows what no frame before it did
         std::chrono::steady_clock::time_point capturedAt;
 
         std::span<const uint8_t> annexB() const noexcept { return {bytes.get(), size}; }
@@ -116,11 +117,15 @@ class PictureLink final : public IPictureSink {
         Picture,  // ring().next()
         Cannot,   // the encoder cannot predict from that frame
         TooLarge, // larger than the order allowed; dropped
+        Empty,    // the encoder gave no bytes
     };
     Answer answer() noexcept;
     bool answered() const noexcept { return answer_.load(std::memory_order_acquire) != 0; }
     void offer(const PictureOrder& order) noexcept;
-    void withdraw() noexcept;
+    // False when the pipeline has the order: its answer will come.
+    bool withdraw() noexcept;
+    // Nothing it makes can be sent, so nothing more is ordered.
+    void giveUp() noexcept;
     PictureRing& ring() noexcept { return ring_; }
     bool blocked() const noexcept { return blocked_.load(std::memory_order_acquire); }
 
@@ -128,11 +133,13 @@ class PictureLink final : public IPictureSink {
     struct Failure {
         PictureStage stage = PictureStage::Capture;
         int64_t code = 0;
+        bool unusable = false; // it runs, and giveUp was called
     };
     std::optional<Failure> failure() const noexcept;
-    // How long the pipeline has owed an answer: since it took an order, which it
-    // does to encode, or since a keyframe was asked for, which it need not wait for
-    // the screen to make. Nothing while neither is so or the screen is blocked.
+    // How long the pipeline has owed an answer: since it took an order, which it does
+    // to encode, or since a keyframe was asked for that could be sent, which it need
+    // not wait for the screen to make. Nothing while neither is so or the screen is
+    // blocked.
     struct Owed {
         Clock::duration waited{};
         PictureStage stage = PictureStage::Capture;
@@ -152,7 +159,9 @@ class PictureLink final : public IPictureSink {
     std::atomic<int64_t> takenAt_{0};         // of the order the pipeline holds; 0: none
     std::atomic<uint8_t> failedStage_{0};     // PictureStage + 1; 0: it has not
     std::atomic<int64_t> failedCode_{0};
+    std::atomic<bool> gaveUp_{false};
     uint32_t orderMaxBytes_ = 0; // the pipeline's own, of the order it holds
+    bool orderFresh_ = false;    // the pipeline's own too
     PictureOrder offered_;       // the sender's own copy of what stands
     bool standing_ = false;
 };

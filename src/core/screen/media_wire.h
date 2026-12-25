@@ -25,12 +25,13 @@ inline constexpr size_t MEDIA_INNER_MAX_BYTES = MEDIA_DATAGRAM_MAX_BYTES - MEDIA
 
 inline constexpr size_t VIDEO_HEADER_BYTES = 32;
 inline constexpr size_t AUDIO_HEADER_BYTES = 16;
-inline constexpr size_t PROBE_MIN_BYTES = 4;
+inline constexpr size_t PROBE_TOKEN_BYTES = 8;
+inline constexpr size_t PROBE_MIN_BYTES = 4 + PROBE_TOKEN_BYTES;
 inline constexpr size_t PONG_BYTES = 32;
 inline constexpr size_t IDLE_BYTES = 12;
 inline constexpr size_t END_BYTES = 4;
 inline constexpr size_t PING_BYTES = 16;
-inline constexpr size_t PROBE_ACK_BYTES = 6;
+inline constexpr size_t PROBE_ACK_BYTES = 6 + PROBE_TOKEN_BYTES;
 inline constexpr size_t REPORT_FIXED_BYTES = 36;
 inline constexpr size_t REPORT_TIMING_BYTES = 12;
 inline constexpr size_t REPORT_GAP_BYTES = 4;
@@ -63,6 +64,9 @@ inline constexpr uint8_t VIDEO_FLAG_REPAIR = 0x02;
 inline constexpr uint8_t AUDIO_FLAG_REDUNDANT = 0x01;
 inline constexpr uint8_t REPORT_FLAG_GAP = 0x01;
 inline constexpr uint8_t REPORT_FLAG_NEED_KEYFRAME = 0x02;
+inline constexpr uint8_t REPORT_FLAG_BEHIND = 0x04;
+// holdUs, maxLossRun, pipelineUs and spanUs stop here: "at least this much".
+inline constexpr uint16_t REPORT_FIELD_SATURATED = UINT16_MAX;
 inline constexpr uint8_t IDLE_STATE_UNCHANGED = 0;
 inline constexpr uint8_t IDLE_STATE_BLOCKED = 1;
 
@@ -126,8 +130,13 @@ struct AudioMessage {
     std::span<const uint8_t> previous; // empty without REDUNDANT
 };
 
+// What proves that a datagram reached the address it was sent to: only who opened
+// the PROBE can say it.
+using ProbeToken = std::array<uint8_t, PROBE_TOKEN_BYTES>;
+
 struct ProbeMessage {
     uint16_t probeId = 0;
+    ProbeToken token{};
 };
 
 struct PongMessage {
@@ -155,6 +164,7 @@ struct PingMessage {
 struct ProbeAckMessage {
     uint16_t probeId = 0;
     uint16_t datagramBytes = 0;
+    ProbeToken token{}; // of the PROBE it answers
 };
 
 struct FrameTiming {
@@ -167,6 +177,7 @@ struct FrameTiming {
 struct ReportMessage {
     bool gap = false;
     bool needKeyframe = false;
+    bool behind = false; // frames wait in the viewer's decoder
     uint8_t timingCount = 0;
     uint8_t neededCount = 0;
     uint32_t ackFrame = 0;

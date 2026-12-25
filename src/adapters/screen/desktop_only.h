@@ -29,10 +29,7 @@ class NoPicture final : public IPicturePort {
 class NoSound final : public ISoundPort {
   public:
     SoundSupport support() override { return {}; }
-    bool start(ISoundSink& /*sink*/, std::string& error) override {
-        error = "not supported";
-        return false;
-    }
+    SoundStartResult start(ISoundSink& /*sink*/) override { return {}; }
     void stop() override {}
 };
 
@@ -40,7 +37,7 @@ class NoSound final : public ISoundPort {
 class DesktopOnly final : public IAppsPort {
   public:
     std::vector<FoundApp> list() override { return {}; }
-    bool start(const std::string& /*id*/, std::string& /*error*/) override { return false; }
+    std::optional<int64_t> start(const std::string& /*id*/) override { return 0; }
     void bringForward(const std::string& /*id*/) override {}
     void askToClose(const std::string& /*id*/) override {}
     void setChangeCallback(std::function<void()> /*changed*/) override {}

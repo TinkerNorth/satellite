@@ -56,6 +56,7 @@ void ScreenReceiver::take(std::span<uint8_t> datagram, const MediaAddress& from)
     cell->packetNumber = opened->packetNumber;
     cell->arrivedAt = arrivedAt;
     cell->from = from;
+    cell->datagramBytes = datagram.size();
     read(opened->inner, *cell);
     shared_.inbound.publish();
     shared_.sender.notify();

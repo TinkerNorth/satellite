@@ -27,6 +27,7 @@ struct FrameEvidence {
     bool loss = false; // the report that timed this frame counted lost datagrams
     // What this one frame measured of the path, if it could.
     std::optional<uint64_t> capacitySampleBps = std::nullopt;
+    bool capacityAtMost = false; // the path carries that much or less
 };
 
 // What one report counted since the one before it.
@@ -55,12 +56,13 @@ class BitrateController {
     void onLoss(const LossEvidence& evidence, uint32_t roundTripUs, uint64_t nowUs) noexcept;
 
     uint64_t bitsPerSecond() const noexcept { return bitsPerSecond_; }
-    // Whether the newest frame showed a queue: loss that comes with one is the
-    // path's queue overflowing, which parity cannot repair.
-    bool congested() const noexcept { return congested_; }
+    // Whether the path showed a queue a moment ago: loss that comes with one is the
+    // path's queue overflowing, which parity cannot repair. It ends by itself, because
+    // the frame that would show the queue gone may need the parity to complete.
+    bool congested(uint64_t nowUs) const noexcept;
 
   private:
-    bool readEvidence(const FrameEvidence& evidence) noexcept;
+    bool readEvidence(const FrameEvidence& evidence, uint64_t nowUs) noexcept;
     // One stretch of reports: long enough that chance does not decide its loss.
     struct LossSpan {
         uint64_t expected = 0;
@@ -89,7 +91,7 @@ class BitrateController {
     size_t spanCount_ = 0;
     uint32_t lateRun_ = 0;
     uint32_t slowRun_ = 0;
-    bool congested_ = false;
+    std::optional<uint64_t> congestedUs_; // when the newest sign of a queue was read
 };
 
 struct ParityNeeds {
