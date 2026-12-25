@@ -401,8 +401,7 @@ void aListThatDoesNotHoldIsNoList(const Keys& keys) {
          [](ListRecipe& l, const Keys&) { l.signer.dates = {NOW - 9 * DAY, NOW - 1}; }},
         {"signer not begun",
          [](ListRecipe& l, const Keys&) { l.signer.dates = {NOW + 1, NOW + DAY}; }},
-        {"signer nobody knows",
-         [](ListRecipe& l, const Keys& k) { l.rootKey = k.stranger.get(); }},
+        {"signer nobody knows", [](ListRecipe& l, const Keys& k) { l.rootKey = k.stranger.get(); }},
         {"signer that is an authority for devices",
          [](ListRecipe& l, const Keys& k) {
              l.root.name = "Test Root";
