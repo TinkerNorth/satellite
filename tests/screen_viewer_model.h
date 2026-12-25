@@ -369,6 +369,7 @@ class ViewerModel {
         out.receivedPackets = accepted_;
         out.echoSendTimeUs = echoSendTimeUs_;
         // Nothing that carries a time arrived yet: the field's end says so.
+        out.echoArrivalUs = echoed_ ? clock(echoAtUs_) : 0;
         out.holdUs = echoed_ ? saturated(nowUs - echoAtUs_) : REPORT_FIELD_SATURATED;
         uint64_t longest = 0;
         for (const auto& run : runs_) longest = std::max(longest, run.second);

@@ -207,9 +207,11 @@ void testReport() {
     EXPECT_EQ(r.highestPacket, 0x10U);
     EXPECT_EQ(r.receivedPackets, 3U);
     EXPECT_EQ(r.echoSendTimeUs, 5000000U);
+    EXPECT_EQ(r.echoArrivalUs, 20000603U);
     EXPECT_EQ(int{r.holdUs}, 350);
     EXPECT_EQ(int{r.maxLossRun}, 0);
     EXPECT_EQ(int{r.pipelineUs}, 4200);
+    EXPECT_EQ(int{r.decode10us}, 0);
     EXPECT_EQ(int{r.timingCount}, 2);
     EXPECT_EQ(r.timing[0].frame, 1200U);
     EXPECT_EQ(r.timing[0].firstArrivalUs, 20000123U);
@@ -232,12 +234,19 @@ void testReport() {
     const auto nothing = need(decodeReport(innerNamed("report-nothing-to-echo")));
     EXPECT_EQ(int{nothing.holdUs}, int{REPORT_FIELD_SATURATED});
     EXPECT_EQ(nothing.echoSendTimeUs, 0U);
+    EXPECT_EQ(nothing.echoArrivalUs, 0U);
     EXPECT(!nothing.behind);
-    EXPECT(need(decodeReport(innerNamed("report-behind"))).behind);
+    const auto behind = need(decodeReport(innerNamed("report-behind")));
+    EXPECT(behind.behind);
+    EXPECT_EQ(int{behind.decode10us}, 2150);
+
+    TEST("REPORT: a decode time past the field's end stands at the end");
+    EXPECT_EQ(int{need(decodeReport(innerNamed("report-slowest-decode"))).decode10us},
+              int{REPORT_FIELD_SATURATED});
 
     TEST("REPORT: each vector encodes back, refuses every prefix, ignores a longer tail");
-    for (const char* name :
-         {"report", "report-gap", "report-gap-unseen", "report-nothing-to-echo", "report-behind"}) {
+    for (const char* name : {"report", "report-gap", "report-gap-unseen", "report-nothing-to-echo",
+                             "report-behind", "report-slowest-decode"}) {
         const Bytes inner = innerNamed(name);
         const auto report = decodeReport(inner);
         EXPECT(encoded([&](auto out) { return encodeReport(*report, out); }) == inner);

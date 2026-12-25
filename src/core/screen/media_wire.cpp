@@ -281,9 +281,11 @@ size_t encodeReport(const ReportMessage& report, std::span<uint8_t> out) noexcep
     bits::storeBe32(p + 16, report.highestPacket);
     bits::storeBe32(p + 20, report.receivedPackets);
     bits::storeBe32(p + 24, report.echoSendTimeUs);
-    bits::storeBe16(p + 28, report.holdUs);
-    bits::storeBe16(p + 30, report.maxLossRun);
-    bits::storeBe16(p + 32, report.pipelineUs);
+    bits::storeBe32(p + 28, report.echoArrivalUs);
+    bits::storeBe16(p + 32, report.holdUs);
+    bits::storeBe16(p + 34, report.maxLossRun);
+    bits::storeBe16(p + 36, report.pipelineUs);
+    bits::storeBe16(p + 38, report.decode10us);
     p += REPORT_FIXED_BYTES;
     for (size_t i = 0; i < report.timingCount; i++, p += REPORT_TIMING_BYTES) {
         bits::storeBe32(p, report.timing[i].frame);
@@ -314,9 +316,11 @@ std::optional<ReportMessage> decodeReport(std::span<const uint8_t> inner) noexce
     out.highestPacket = bits::loadBe32(p + 16);
     out.receivedPackets = bits::loadBe32(p + 20);
     out.echoSendTimeUs = bits::loadBe32(p + 24);
-    out.holdUs = bits::loadBe16(p + 28);
-    out.maxLossRun = bits::loadBe16(p + 30);
-    out.pipelineUs = bits::loadBe16(p + 32);
+    out.echoArrivalUs = bits::loadBe32(p + 28);
+    out.holdUs = bits::loadBe16(p + 32);
+    out.maxLossRun = bits::loadBe16(p + 34);
+    out.pipelineUs = bits::loadBe16(p + 36);
+    out.decode10us = bits::loadBe16(p + 38);
     p += REPORT_FIXED_BYTES;
     for (size_t i = 0; i < out.timingCount; i++, p += REPORT_TIMING_BYTES) {
         out.timing[i] = {bits::loadBe32(p), bits::loadBe32(p + 4), bits::loadBe16(p + 8),

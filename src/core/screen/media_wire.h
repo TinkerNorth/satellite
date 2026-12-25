@@ -32,7 +32,7 @@ inline constexpr size_t IDLE_BYTES = 12;
 inline constexpr size_t END_BYTES = 4;
 inline constexpr size_t PING_BYTES = 16;
 inline constexpr size_t PROBE_ACK_BYTES = 6 + PROBE_TOKEN_BYTES;
-inline constexpr size_t REPORT_FIXED_BYTES = 36;
+inline constexpr size_t REPORT_FIXED_BYTES = 40;
 inline constexpr size_t REPORT_TIMING_BYTES = 12;
 inline constexpr size_t REPORT_GAP_BYTES = 4;
 inline constexpr size_t REPORT_MAX_TIMINGS = 4;
@@ -65,7 +65,7 @@ inline constexpr uint8_t AUDIO_FLAG_REDUNDANT = 0x01;
 inline constexpr uint8_t REPORT_FLAG_GAP = 0x01;
 inline constexpr uint8_t REPORT_FLAG_NEED_KEYFRAME = 0x02;
 inline constexpr uint8_t REPORT_FLAG_BEHIND = 0x04;
-// holdUs, maxLossRun, pipelineUs and spanUs stop here: "at least this much".
+// holdUs, maxLossRun, pipelineUs, decode10us and spanUs stop here: "at least this much".
 inline constexpr uint16_t REPORT_FIELD_SATURATED = UINT16_MAX;
 inline constexpr uint8_t IDLE_STATE_UNCHANGED = 0;
 inline constexpr uint8_t IDLE_STATE_BLOCKED = 1;
@@ -186,9 +186,11 @@ struct ReportMessage {
     uint32_t highestPacket = 0;
     uint32_t receivedPackets = 0;
     uint32_t echoSendTimeUs = 0;
+    uint32_t echoArrivalUs = 0; // on the client's stream clock
     uint16_t holdUs = 0;
     uint16_t maxLossRun = 0;
     uint16_t pipelineUs = 0;
+    uint16_t decode10us = 0; // of one picture, in units of 10 us; 0 when not measured
     std::array<FrameTiming, REPORT_MAX_TIMINGS> timing{};
     uint32_t gapFrame = 0;
     std::array<uint8_t, REPORT_MAX_NEEDED> needed{};
