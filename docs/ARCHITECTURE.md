@@ -1294,7 +1294,7 @@ under a stable name: `service.state`, `service.topology`, `config.snapshot`,
 `config.write`, `config.effects`, `events.broadcast`, `vigem.bus`,
 `hidmaestro.bus`, `hidmaestro.helper`, `audio.guard`, `update.state`,
 `pairing.requests`, `pairing.pin`, `machine.id`, `screen.state`,
-`uinput.devices` and `machid.devices`. Logging takes none (see
+`receive.wake`, `uinput.devices` and `machid.devices`. Logging takes none (see
 "Logging Infrastructure"). A normal build compiles it to a `std::mutex` and a
 name pointer, and the thread roles and blocking markers below to nothing. A
 build with `SATELLITE_LOCK_STATS` (the lock tests and
@@ -2209,15 +2209,25 @@ holds the count at zero (see "Lock laws").
 Neither lane thread allocates, logs or takes a lock for a frame or a datagram. A
 refused datagram is counted by reason. With no stream both block in the system, the
 send thread without a time limit. While a stream is live the send thread sleeps until
-the next thing that is due, for 500 ms at most so the watch can see it turn. A flight
-leaves in one burst, data first, in batches of 32 datagrams. `test_screen_hot_threads`
-counts every allocation, every release and every log line on the two threads while a
-picture, sound, loss and repairs are in full flow, and holds the count at zero.
+the next thing that is due, for 500 ms at most so the watch can see it turn. Flights of
+up to 32 datagrams — and any flight before a capacity sample exists — leave in one
+burst, data first, in batches of 32 datagrams; longer flights once peak capacity is
+known send the first 32 datagrams in one burst and pace datagrams 33 and up in
+16-datagram bursts at 1.25× the largest recent capacity sample. Linux submits each
+batch in one `sendmmsg` call. The socket never blocks; its send buffer asks for two
+flights of the current size per stream (128 KB at least, resized when too small or four
+times too large; `sendBufferBytes` in `GET /api/screen` reports what the system
+granted). When the socket has no room it waits up to 10 ms (resetting the 10 ms on each
+datagram taken); after a wait in vain, the rest of the flight is dropped without waiting
+again and counted in `datagramsNotSent`. `test_screen_hot_threads` counts every
+allocation, every release and every log line on the two threads while a picture, sound,
+loss and repairs are in full flow, and holds the count at zero.
 
-Sound and what the viewers said are served between two batches of a flight, 16 messages
-at most each time, and 64 at most in a pass, so one viewer that floods the lane does not
-hold up the others. A sound packet therefore waits for one batch of 32 datagrams, plus
-10 ms at most when the socket has no room.
+Sound and what the viewers said are served between two batches or paced bursts of a
+flight, 16 messages at most each time, and 64 at most in a pass, so one viewer that
+floods the lane does not hold up the others. A sound packet therefore waits for one
+batch of at most 32 datagrams (or 16 during a paced tail), plus 10 ms at most when the
+socket has no room.
 
 ### The stream table
 
@@ -2231,31 +2241,16 @@ run share.
 A stream sends to its proven address and to no other. `ProvenAddress` holds the
 contract's rule: an address is proven when a PROBE_ACK comes from it with the token of
 a PROBE that was sent there in the last 2 s, and each token counts once. Until then the
-only thing sent is the unpadded PROBE of 40 bytes: to the address the PUT came from
+only thing sent is the unpadded PROBE of 40 bytes: to the address the POST came from
 every 50 ms for 5 s, and to any other address one for an authenticated datagram that is
 the newest and at least as large, every 50 ms at most, so an address that proves nothing
-is never sent more bytes than came from it. A viewer whose address changes is followed
-as soon as the new one answers; the size of the path is then probed again.
+is never sent more bytes than came from it. Once an address is proven, only datagrams
+from it count against silence. A viewer whose address changes is followed as soon as the
+new one answers; the path's estimates and queue-wait state are reset and the path's size
+is probed again.
 
 The tokens are a keyed hash of a counter under a key drawn for the stream, so the send
 thread makes one without a call to the system's random source.
-
-### Leaving the socket
-
-The controller orders the next frame only when the flight before has left the PC, and
-only the socket can say so. Each system says it in its own way:
-
-| System | A flight has left when | Seen |
-|---|---|---|
-| Linux | `SIOCOUTQ` is down to what was given to the socket after it. The count includes the kernel's overhead for each datagram, so it errs towards waiting | In a run against an address of the network that nobody has |
-| macOS | `SO_NWRITE`, read the same way | On loopback, which never fills |
-| Windows | The socket can be written to: Winsock has no count for UDP, and a full buffer answers `WSAEWOULDBLOCK` | On loopback |
-
-While it has not left, the send thread looks again every 2 ms. The socket never blocks.
-Its send buffer follows the streams: two flights of the current size each, 128 KB at
-least, asked for again when it is too small or four times too large. A buffer that is
-full for 10 ms drops the rest of the batch and counts it in `datagramsNotSent`.
-`sendBufferBytes` in `GET /api/screen` is what the system granted.
 
 ### The service
 
@@ -2329,9 +2324,10 @@ one owner at a time.
 | `net/media_crypto`, `core/screen/replay_window.h` | Both directions' keys, the seals under both ciphers, which packet numbers are fresh |
 | `core/screen/shard_plan.h`, `core/screen/frame_parity`, `core/screen/gf256.h` | How a frame is cut, and the parity over it |
 | `core/screen/path_estimator` | What the viewer's reports say about the path |
+| `core/screen/path_wait` | Whether the path holds a queue of our making or another's, and when frames wait for it |
 | `core/screen/rate_control` | The bitrate, and the parity in a flight |
 | `core/screen/send_controller` | What the next frame is, and what answers a gap |
-| `core/screen/frame_schedule` | When a frame may be ordered: `report_watch`, `viewer_pace`, `decoder_start` and `still_picture` over the controller |
+| `core/screen/frame_schedule` | When a frame may be ordered: `report_watch`, `path_wait`, `viewer_pace`, `decoder_start` and `still_picture` over the controller |
 | `core/screen/proven_address` | Where a stream may be sent, and which address gets a PROBE |
 | `core/screen/sound_route.h` | Where the sound goes when the picture moves, stops or is lost |
 | `core/screen/stream_life` | One stream from its offer to its last END |
@@ -2376,15 +2372,16 @@ even when no frame completes to say so.
 
 ### When a frame is ordered
 
-`FrameSchedule` asks five rules in this order, and the first that says no wins:
+`FrameSchedule` asks six rules in this order, and the first that says no wins:
 
 | Rule | Numbers | Reason |
 |---|---|---|
-| Reports come | none for 250 ms and a round trip: no frame is ordered. The first report after that brings a frame that predicts from one the viewer has, or a keyframe | Without reports nobody knows what the path does. Until a report measured the round trip, the proof of the address did |
-| The viewer keeps up | none while BEHIND is on. After it the interval is what the viewer says one decode takes and a tenth, never under the stream's own, and after 1 s in time the stream's own is tried again. BEHIND within 5 s of that doubles the wait, to 32 s at most | A decoder slower than the stream collects frames, and each one it holds is delay. Most are slow for a moment, so the way back is one step; a slow one for good fails a try about every 32 s. Where nothing was measured after a failed try, the try goes on |
+| Reports come | none for 250 ms and a round trip: no frame is ordered. The first report after that calls `resume()`, bringing a frame that predicts from one the viewer has, or a keyframe | Without reports nobody knows what the path does. Until a report measured the round trip, the proof of the address did |
+| The path keeps up | while `path_wait` sees a queue of our making (`full`), no frame is ordered until the queue empties (under half the hold threshold, or all sent packets arrived), a flight arrives in under half an interval (`widened`), or 2 s pass (`FULL_MAX_US`) | Stops a collapsing path or deep bottleneck buffer from piling up seconds of stale video without depending on OS socket queue queries |
+| The controller has one | its spacing of keyframes (250 ms) and refused frames; after silence nothing predicts until `ackFrame` or a keyframe | Asked before `viewer_pace` so a keyframe the viewer asked for can pass BEHIND |
+| The viewer keeps up | none while BEHIND is on, except a keyframe the viewer asked for (which passes BEHIND, decoder start and pace). After BEHIND the interval is the viewer's own `decode10us` plus a tenth, never under the stream's own, and after 1 s in time the stream's own is tried again. BEHIND within 5 s of that doubles the wait, to 32 s at most | A decoder slower than the stream collects frames, and each one it holds is delay. Reading the decode time directly from the viewer keeps network jitter from masquerading as a slow decoder |
 | The decoder has started | from the picture's first frame, and from a keyframe the viewer asked for, until `ackFrame` reaches it: eight frames as usual, then one each 50 ms | A decoder can take 400 ms for its first picture, and says nothing meanwhile. Not eight and then none: one that holds more by its nature would never return any |
-| The controller has one | its spacing of keyframes and refused frames | See above |
-| The picture is still | the same picture again until `ackFrame` reaches the frame that showed the last change, 16 times at most. The first comes after one and a half intervals, and not before an ordinary order has stood for half of one | A decoder may hold a picture until later ones arrive. Half an interval more, so that a frame a little late is not held up by a repeat, and a picture that moves is not sent as one because its frames are far apart |
+| The picture is still | the same picture again until `ackFrame` reaches the frame that showed the last change, 16 times at most (restarted on every change or keyframe), suppressed while the PC shows a blocked screen. The first comes after one and a half intervals, and not before an ordinary order has stood for half of one | A decoder may hold a picture until later ones arrive. Restarting on every keyframe keeps a paused picture from freezing black after a cut or reconnect; half an interval more keeps a slightly late or moving picture from triggering an `Again` |
 
 An encoder that returns nothing, or a frame too large to send, is asked for a keyframe
 again, a little later each time and, when it was too large, at half the size. After 8 in
@@ -2402,23 +2399,28 @@ that sends nothing for 2 s has failed.
 
 The rate counts whole flights, with headers and parity, because that is what the
 path carries; `frameBudgetBytes` takes the parity and the headers out again for the
-encoder.
+encoder. Round-trip time is measured from when a report arrived on the receive thread
+(`in.arrivedAt`), not when the send thread heard it, so waiting behind a flight does
+not inflate the estimate.
 
 | Number | Value | Reason |
 |---|---|---|
-| Delay baseline | smallest of the last 10 s | The clocks have an unknown offset, so only the excess over the smallest delay is a queue. Ten seconds outlasts a bad moment and still follows two clocks that drift apart |
+| Delay baseline | smallest of the last 10 s, reset when an idle gap between frames exceeds `2 * tailUs + 2 ms` | The clocks have an unknown offset, so only the excess over the smallest delay is a queue. Resetting after an idle gap stops an empty path after a burst from carrying a poisoned zero |
 | Late | a queue over half a frame interval, or 5 ms if larger | Half an interval is the point where the next frame starts to suffer; under 5 ms it is Wi-Fi's ordinary jitter |
 | Evidence for a cut | 2 late frames in a row, or loss with a rising queue over half of "late" | One late frame can be a radio gap |
 | Draining | the queue fell by a quarter of the time between the two sends | Frames held by one gap arrive together, so each waited an interval less than the one before. A queue the rate feeds does not empty like that, so draining frames are no evidence |
-| Loss with no frame timed | a cut, when the round trip is a frame interval over its shortest | A path that collapsed completes no frame, so there is no timing to read. A flight the path keeps up with is through within its interval |
+| Path wait hold (`Full`) | delay grew past 2 intervals (25 ms min) and the flight takes > 90% of an interval | Distinguishes a bottleneck queue of our making from a standing foreign queue or a fast path that briefly jittered; holds frames until delay halves, all sent packets arrive, a flight takes < 50% of an interval (`Widened`), or 2 s pass (`FULL_MAX_US`). While held, the rate tracks the carried delivery rate |
+| Crowded path (`Crowded` / `Ours` / `Foreign`) | delay grew past 6 intervals (100 ms min, doubled per patience step up to 3× for 10 s) and delivered flight takes > 110% of an interval: eases to 80% for 250 ms + delay | Tests whether the queue is ours or another sender's. If delay halves (`Ours`), sets a ceiling at 85% of delivered rate for 10 s (doubling on repeat up to 80 s); if not (`Foreign`), restores rate, re-zeros delay and widens patience so another sender's standing queue does not starve this stream |
+| Loss with no frame timed | a cut, when the peak round-trip excess since the last completed frame exceeds a frame interval | A path that collapsed completes no frame, so there is no timing to read; remembering the peak excess across split viewer reports catches shallow tail-drop queues without counting them as parity loss |
 | Slow path with no delay | the capacity and the last 2 samples are under the rate: a cut to 90% of the capacity | A buffer about a frame long empties between frames, so its delay never rises. Two samples, because one can be a radio gap inside a frame |
 | Loss that stays | 10% over a second, and at least 5% in each eighth of it: a cut to 85%, again after each further second | Parity answers loss first; this is for a path parity cannot make whole. One outage is not in every eighth, so it cuts nothing |
 | Loss of whole flights | 25% in 2 spans of 125 ms, sending near the full rate: a cut to 90% of the share that arrived | A buffer shorter than a flight completes no frame, so there is no sample to read; what arrived is the measure |
 | A cut goes to | the lower of 85% of the rate and 90% of the capacity | A step that empties a small queue in a few frames, and straight under the capacity when that is known to be lower |
 | Between cuts | a round trip and a frame | The effect of a cut is in no report before that |
-| Capacity | the 25th percentile of the last 16 samples, from frames of 8 datagrams or more | Wi-Fi delivers aggregated bursts, so one sample can be far too high; 4 low samples are enough to follow a drop |
-| Climb | 4% a second | Slow enough that the queue shows before the rate is far over the path |
-| Climb limit | 60% of the capacity | A flight then takes at most 60% of its interval, which leaves room for a repair and for sound |
+| Capacity | the 25th percentile of the last 16 samples, from frames of 8 datagrams or more; peak capacity is the largest of the 16 | Wi-Fi delivers aggregated bursts, so one sample can be far too high for the rate controller (25th percentile follows a drop in 4 samples), while multi-burst pacing uses the peak so a bursty radio is never needlessly slowed |
+| Multi-burst flight pacing | first 32 datagrams in one burst; datagrams 33+ in 16-datagram bursts at 1.25× peak capacity (skipped when no sample exists) | Prevents large keyframes from overflowing shallow switch buffers (e.g., 128 KB at 100 Mbit/s) while keeping small flights at zero pacing delay. Paced flights whose arrival matches their pace report "at least this much" (`capacityAtLeast`), may lift peak by 25%, and never count as slow |
+| Climb | 4% a second normally; 50% a second starting 1 s after a cut up to 85% of the pre-cut rate (unless held by a `Crowded` ceiling) | Normal climb stays slow enough that queues show early; fast recovery reclaims bandwidth quickly after a temporary outage or crowd leaves |
+| Climb limit | flight duration under 60% of the frame interval (`flightUs < 60%`) and 60% of capacity | Keeps room in each frame interval for a repair and for sound, and prevents climbing when flights are already filling the interval |
 
 The rate does not climb before the first capacity sample, nor for time in which no
 frame was sent. A frame whose arrival took longer than a report can say gives no
@@ -2427,12 +2429,16 @@ the stream's own keyframe in the socket is not late.
 
 ### A stream's life
 
-The contract gives the opening, silence and END times. Two numbers are Satellite's:
-the path is probed with 1,472 bytes 4 times, 250 ms apart, once the stream is live;
-after a fall back to 1,200 bytes the next series waits 5 s, so a path that carries
-large datagrams only some of the time is not tried again at every loss. It falls
-back when 3 flights of larger datagrams were reported past and none was completed,
-at least half the datagrams since were lost, and something still arrived.
+The contract gives the opening, silence and END times: silence is counted on
+authenticated datagrams from the proven address once one exists, pausing media after
+2 s (resuming with a keyframe at the next REPORT) and ending the stream after 10 s.
+Two numbers are Satellite's: the path is probed with 1,472 bytes 4 times, 250 ms apart,
+once the stream is live; if all four go unanswered, or after falling back to 1,200
+bytes, the next series waits 5 s, doubling on each unanswered series up to 60 s at
+most, so a path that carries large datagrams only some of the time is not probed
+ceaselessly and one whose first probes were lost is retried. It falls back when 3
+flights of larger datagrams were reported past and none was completed, at least half
+the datagrams since were lost, and something still arrived.
 
 ## Updater
 
