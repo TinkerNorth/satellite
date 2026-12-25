@@ -199,7 +199,7 @@ void testPitchAndAntiAliasing() {
     }
 
     TEST("anti-aliasing stops tones above 24 kHz Nyquist when decimating 96 kHz and 192 kHz");
-    for (const auto [rate, highHz] :
+    for (const auto& [rate, highHz] :
          std::array<std::pair<uint32_t, double>, 2>{{{96'000, 35'000.0}, {192'000, 70'000.0}}}) {
         PcmToStereo48k conv;
         EXPECT(conv.configure(rate, {ChannelLayout::Stereo}));
