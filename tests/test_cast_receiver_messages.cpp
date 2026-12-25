@@ -165,10 +165,10 @@ void figuresAreReadWhereThereAreAny() {
 
     const auto some = heard<StreamFigures>(
         R"({"metrics":{"codec":"video/H264","decodeMs":4.25,"fps":59.9,"frameHeight":1080,)"
-        R"("framesDropped":3,"frameWidth":1920,"jbDelayMs":12,"rttMs":2.5},"requestId":"11",)"
-        R"("type":"STREAM_METRICS"})",
+        R"("framesDecoded":1200,"framesDropped":3,"frameWidth":1920,"jbDelayMs":12,"rttMs":2.5},)"
+        R"("requestId":"11","type":"STREAM_METRICS"})",
         11);
-    const StreamFigures expected{59.9, 4.25, 12, 2.5, 3, 1920, 1080, "video/H264"};
+    const StreamFigures expected{59.9, 4.25, 12, 2.5, 3, 1920, 1080, "video/H264", 1200};
     EXPECT(some == expected);
 }
 

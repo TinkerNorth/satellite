@@ -179,7 +179,8 @@ void CastControl::Duty::report() {
     for (const auto& [device, visit] : visits_) {
         const CastSession& session = visit.at.session();
         if (session.standing() == CastStanding::Off) continue;
-        report.pictures[device] = {session.standing(), session.display(), session.figures()};
+        report.pictures[device] = {session.standing(), session.display(), session.figures(),
+                                   std::nullopt};
     }
     owner_.publish(std::move(report));
     for (const CastEnding& ending : std::exchange(endings_, {})) owner_.failed_(ending);

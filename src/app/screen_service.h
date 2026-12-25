@@ -11,6 +11,7 @@
 #pragma once
 
 #include "adapters/screen/pc_sound_feed.h"
+#include "app/cast_media_bridge.h"
 #include "app/screen_check.h"
 #include "core/ports.h"
 #include "core/screen/app_table.h"
@@ -24,6 +25,7 @@
 #include "core/screen/screen_epoch.h"
 #include "core/screen/sound_port.h"
 #include "core/tracked_mutex.h"
+#include "net/dtls_transport.h"
 #include "net/screen_lanes.h"
 #include "net/timed_wake.h"
 
@@ -177,7 +179,8 @@ class ScreenService final : public IScreenSessionsPort {
   public:
     ScreenService(const ScreenPorts& ports, ScreenSettings settings, SessionService& sessions,
                   ScreenEpoch& epoch, ILogPort& log, GfMultiplyAdd parityKernel,
-                  const ScreenWaits& waits = {});
+                  const ScreenWaits& waits = {},
+                  std::shared_ptr<cast::CastMediaBridge> castMedia = nullptr);
     ~ScreenService() override;
     ScreenService(const ScreenService&) = delete;
     ScreenService& operator=(const ScreenService&) = delete;
@@ -279,6 +282,10 @@ class ScreenService final : public IScreenSessionsPort {
     void refreshApps();
     bool leaveLanes(bool forAnotherPort);
     void convergeLanes();
+    void convergeCastMedia();
+    void handleCastOffer(CastRef device, const cast::OfferedStream& offered);
+    void stepCastDtls();
+    void dropActiveCastMedia(bool sendCloseNotify);
     void convergePicture();
     void detachPicture();
     void convergeSound();
@@ -310,6 +317,7 @@ class ScreenService final : public IScreenSessionsPort {
     void takeSoundAway(SoundReason reason, const std::string& detail);
     void giveSoundBack();
     void failStream(uint32_t stream, EndReason reason, const std::string& why);
+    void failCast(EndReason reason, const std::string& why);
     std::optional<Clock::time_point> nextLook();
     // The Cast port's thread: a picture there ended by itself.
     void endCast(const CastEnding& ending);
@@ -326,6 +334,7 @@ class ScreenService final : public IScreenSessionsPort {
     ScreenEpoch& epoch_;
     ILogPort& log_;
     satellite::TimedWake wake_;
+    std::shared_ptr<cast::CastMediaBridge> castMediaBridge_;
     ScreenLanes lanes_; // its control calls are made under the lock while lanesUp_
     const Clock::time_point startedAt_ = Clock::now();
 
@@ -391,6 +400,23 @@ class ScreenService final : public IScreenSessionsPort {
     uint64_t lastTurns_ = 0;
     Clock::time_point lastTurnAt_ = Clock::now();
     uint32_t maxReferenceDistance_ = 1;
+
+    struct ActiveCastMedia {
+        CastRef device = 0;
+        std::string streamId;
+        VideoParams video;
+        bool hasAudio = false;
+        uint32_t audioPtimeMs = 20;
+        bool audioInbandFec = false;
+        bool soundWanted = false;
+        bool srtpReady = false;
+        std::unique_ptr<net::DtlsTransport> dtls;
+        std::optional<Clock::time_point> dtlsTimeoutAt;
+    };
+    std::optional<ActiveCastMedia> activeCast_;
+    uint64_t nextCastLaneId_ = 1;
+    std::optional<cast::StreamFigures> lastCastFigures_;
+    uint32_t soundPtimeMs_ = 5;
 
     std::thread worker_;
 };

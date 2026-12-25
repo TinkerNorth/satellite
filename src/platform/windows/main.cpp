@@ -418,12 +418,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
                        processbarrier::flushWriteBuffers);
     svc.setAudioPolicy(audioPolicyFromConfig);
     svc.setMousePolicy(mouseControlAllowedFromConfig);
+    auto castMedia = std::make_shared<satellite::cast::CastMediaBridge>();
     const satellite::screen::ScreenHostPorts screenPorts =
         satellite::screen::ScreenHostPorts::forThisRun(
-            satellite::cast::castPort(SATELLITE_VERSION), &logAdapter);
+            satellite::cast::castPort(SATELLITE_VERSION, castMedia), &logAdapter);
     satellite::screen::ScreenService screen(
         screenPorts.refs(), {screenAllowedFromConfig, screenPortFromConfig}, svc, screenEpoch,
-        logAdapter, satellite::screen::fastestGfKernel().multiplyAdd);
+        logAdapter, satellite::screen::fastestGfKernel().multiplyAdd, {}, castMedia);
     svc.setScreenHost({[&screen] { return screen.mediaSupport(); }, screenAllowedFromConfig,
                        &screenEpoch, &clientAdapter, &screen});
     svc.setSessionWakeCallback(wakeMaintenance);

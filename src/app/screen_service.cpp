@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "app/screen_service.h"
 
+#include "core/cast/cast_feedback.h"
+#include "core/cast/webrtc_sdp.h"
 #include "core/session_service.h"
 #include "net/media_crypto.h"
+#include "net/srtp_session.h"
 
 #include <sodium.h>
 
 #include <algorithm>
+#include <array>
 #include <mutex>
 #include <type_traits>
 #include <utility>
@@ -33,6 +37,10 @@ constexpr auto CHECK_ANSWERS_WITHIN = 12s;
 constexpr auto CHECK_LOOK_EVERY = 50ms;
 constexpr auto LIVE_LOOK_EVERY = 20ms;
 constexpr auto CONSENT_ANSWERS_WITHIN = 65s;
+// Native stream IDs always carry the top two bits set (>= 0xC0000000), so 1 uniquely
+// identifies an attached Cast WebRTC picture/sound pipeline without ever colliding.
+constexpr uint32_t CAST_ATTACHMENT_ID = 1;
+constexpr uint32_t LOOPBACK_IPV4_NBO = 0x0100007FU;
 
 SendLimits limitsFor(const VideoParams& video, uint8_t reportEveryFrames,
                      uint32_t maxReferenceDistance) {
@@ -44,6 +52,34 @@ SendLimits limitsFor(const VideoParams& video, uint8_t reportEveryFrames,
     limits.maxReferenceDistance = maxReferenceDistance;
     limits.wireless = reportEveryFrames > 1;
     return limits;
+}
+
+SendLimits castLimitsFor(const VideoParams& video, uint32_t maxReferenceDistance) {
+    SendLimits limits = limitsFor(video, 2, maxReferenceDistance);
+    limits.parityEnabled = false;
+    return limits;
+}
+
+std::string randomIceToken(size_t length) {
+    static constexpr std::string_view ALPHABET =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out(length, 'A');
+    std::vector<uint8_t> raw(length, 0);
+    randombytes_buf(raw.data(), raw.size());
+    for (size_t i = 0; i < length; ++i) out[i] = ALPHABET[raw[i] & 0x3FU];
+    return out;
+}
+
+uint32_t randomNonZero32() {
+    uint32_t value = 0;
+    while (value == 0) value = randombytes_random();
+    return value;
+}
+
+uint64_t unixEpochNowUs() noexcept {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                     std::chrono::system_clock::now().time_since_epoch())
+                                     .count());
 }
 
 EndReason reasonFor(PictureStage stage) {
@@ -75,15 +111,21 @@ std::optional<ScreenService::PictureBreak> ScreenService::whatBroke(const Pictur
 
 ScreenService::ScreenService(const ScreenPorts& ports, ScreenSettings settings,
                              SessionService& sessions, ScreenEpoch& epoch, ILogPort& log,
-                             GfMultiplyAdd parityKernel, const ScreenWaits& waits)
+                             GfMultiplyAdd parityKernel, const ScreenWaits& waits,
+                             std::shared_ptr<cast::CastMediaBridge> castMedia)
     : ports_(ports), settings_(std::move(settings)), waits_(waits), sessions_(sessions),
-      epoch_(epoch), log_(log),
+      epoch_(epoch), log_(log), castMediaBridge_(std::move(castMedia)),
       lanes_(ports.socket, parityKernel,
              {[](void* wake) noexcept { static_cast<satellite::TimedWake*>(wake)->notify(); },
               &wake_}),
-      director_(epoch, static_cast<uint64_t>(waits.appCloses.count())) {}
+      director_(epoch, static_cast<uint64_t>(waits.appCloses.count())) {
+    if (castMediaBridge_) castMediaBridge_->attachWake(&wake_);
+}
 
-ScreenService::~ScreenService() { joinWorker(); }
+ScreenService::~ScreenService() {
+    joinWorker();
+    if (castMediaBridge_) castMediaBridge_->attachWake(nullptr);
+}
 
 void ScreenService::note(LogLevel level, const std::string& message) const {
     log_.logMsg(level, "screen", message);
@@ -232,7 +274,7 @@ const std::string* ScreenService::idOfLocked(DeviceRef ref) const {
 uint32_t ScreenService::freshStreamIdLocked() const {
     uint32_t id = 0;
     while (id == 0 || lanes_.find(id) != nullptr || streams_.contains(id)) {
-        id = randombytes_random();
+        id = nativeStreamId(randombytes_random());
     }
     return id;
 }
@@ -530,7 +572,22 @@ ScreenOverview ScreenService::overview() {
     const auto cast = castKnown_.find(state.cast);
     if (cast != castKnown_.end()) {
         out.cast = cast->second;
-        out.castPicture = castPicture_.value_or(CastPicture{});
+        CastPicture pic = castPicture_.value_or(CastPicture{});
+        if (const CastLane* lane = lanes_.cast()) {
+            CastSenderFigures sender;
+            sender.bitsPerSecond = lane->status.bitsPerSecond.load(std::memory_order_relaxed);
+            sender.roundTripUs = lane->status.roundTripUs.load(std::memory_order_relaxed);
+            sender.lossPerMillion = lane->status.lossPerMillion.load(std::memory_order_relaxed);
+            sender.framesSent = lane->status.framesSent.load(std::memory_order_relaxed);
+            sender.bytesSent = lane->status.bytesSent.load(std::memory_order_relaxed);
+            sender.encodeUs = lane->status.encodeUs.load(std::memory_order_relaxed);
+            sender.sentFps = lane->status.sentFrames.inLastSecond(
+                lane->clockUs(std::chrono::steady_clock::now()));
+            sender.orderedFps = lane->status.orderedFps.load(std::memory_order_relaxed);
+            sender.behind = lane->status.behind.load(std::memory_order_relaxed);
+            pic.sender = sender;
+        }
+        out.castPicture = std::move(pic);
     }
     out.castDevices = castSearch_;
     if (Clock::now() - castFailedAt_ < waits_.castFailureStays) out.castFailure = castFailure_;
@@ -659,6 +716,7 @@ void ScreenService::run() {
         if (appsChanged_.exchange(false, std::memory_order_seq_cst)) refreshApps();
         change([this] { return director_.tick(nowUs()); });
         runJobs();
+        convergeCastMedia();
         convergePicture();
         convergeSound();
         convergeKeepAwake();
@@ -681,8 +739,9 @@ std::optional<ScreenService::Clock::time_point> ScreenService::nextLook() {
     if (lanes_.retiredCount() != 0) by(now + RECLAIM_AGAIN_AFTER);
     if (bindAgainAt_) by(*bindAgainAt_);
     if (stopBy_) by(*stopBy_);
+    if (activeCast_ && activeCast_->dtlsTimeoutAt) by(*activeCast_->dtlsTimeoutAt);
     const std::lock_guard<TrackedMutex> lock(mutex_);
-    if (lanes_.liveCount() != 0 || !streams_.empty()) by(now + LOOK_EVERY);
+    if (lanes_.liveCount() != 0 || lanes_.hasCast() || !streams_.empty()) by(now + LOOK_EVERY);
     if (const std::optional<uint64_t> due = director_.nextDueUs()) {
         by(startedAt_ + std::chrono::microseconds(*due));
     }
@@ -805,6 +864,7 @@ bool ScreenService::leaveLanes(bool forAnotherPort) {
     }
     detachPicture();
     detachSound();
+    dropActiveCastMedia(true);
     lanes_.stop();
     toldDestinations_.clear(); // the next socket has been told nothing
     const std::lock_guard<TrackedMutex> lock(mutex_);
@@ -853,45 +913,303 @@ void ScreenService::convergeLanes() {
     }
 }
 
+void ScreenService::dropActiveCastMedia(bool sendCloseNotify) {
+    if (!activeCast_) return;
+    if (sendCloseNotify && activeCast_->dtls) {
+        activeCast_->dtls->shutdown();
+        if (CastLane* lane = lanes_.cast()) {
+            std::array<uint8_t, net::DtlsTransport::MAX_DATAGRAM_BYTES> out{};
+            size_t n = 0;
+            while ((n = activeCast_->dtls->pollOutgoing(out)) > 0) {
+                DtlsDatagram* cell = lane->dtlsOutbound.claim();
+                if (cell == nullptr) break;
+                std::copy_n(out.begin(), n, cell->bytes.begin());
+                cell->size = static_cast<uint16_t>(n);
+                lane->dtlsOutbound.publish();
+            }
+            lanes_.wakeSender();
+        }
+    }
+    if (picture_.stream == CAST_ATTACHMENT_ID) detachPicture();
+    if (soundStream_ == CAST_ATTACHMENT_ID) detachSound();
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        lanes_.dropCast();
+    }
+    activeCast_.reset();
+    lastCastFigures_.reset();
+}
+
+void ScreenService::handleCastOffer(CastRef device, const cast::OfferedStream& offered) {
+    dropActiveCastMedia(false);
+    if (!lanes_.running()) convergeLanes();
+    if (!lanes_.running()) {
+        castMediaBridge_->sendLoseStream(device, offered.offer.stream);
+        return;
+    }
+
+    HostScreen host{};
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        host = hostScreen_;
+    }
+    const std::optional<VideoParams> video = cast::pickCastVideo(offered.display, host);
+    if (!video) {
+        note(LogLevel::WARN, "Cast offer declined: host cannot encode H.264");
+        castMediaBridge_->sendLoseStream(device, offered.offer.stream);
+        return;
+    }
+    const std::optional<cast::ParsedSdpOffer> parsed = cast::parseOfferSdp(offered.offer.sdp);
+    if (!parsed) {
+        note(LogLevel::WARN, "Cast offer declined: unreadable or incompatible WebRTC SDP");
+        castMediaBridge_->sendLoseStream(device, offered.offer.stream);
+        return;
+    }
+    const std::optional<net::EphemeralDtlsIdentity> id = net::EphemeralDtlsIdentity::generate();
+    if (!id) {
+        castMediaBridge_->sendLoseStream(device, offered.offer.stream);
+        return;
+    }
+
+    const std::string localUfrag = randomIceToken(8);
+    const std::string localPwd = randomIceToken(24);
+    const std::string cname = "satellite-" + randomIceToken(8);
+    const uint32_t videoSsrc = randomNonZero32();
+    const uint32_t audioSsrc = randomNonZero32();
+
+    cast::SdpAnswerConfig answerConfig;
+    answerConfig.localUfrag = localUfrag;
+    answerConfig.localPwd = localPwd;
+    answerConfig.localFingerprint = id->fingerprint;
+    answerConfig.cname = cname;
+    answerConfig.videoSsrc = videoSsrc;
+    answerConfig.audioSsrc = audioSsrc;
+    answerConfig.wantAudio =
+        offered.sound && soundReason_.load(std::memory_order_seq_cst) == SoundReason::None;
+    answerConfig.port = lanes_.port();
+    answerConfig.candidateIpv4s = {offered.ownAddress != 0 ? offered.ownAddress
+                                                           : LOOPBACK_IPV4_NBO};
+    const std::optional<cast::BuiltSdpAnswer> built = cast::buildAnswerSdp(*parsed, answerConfig);
+    if (!built) {
+        note(LogLevel::WARN, "Cast offer declined: no usable H.264/ICE/DTLS parameters");
+        castMediaBridge_->sendLoseStream(device, offered.offer.stream);
+        return;
+    }
+    auto dtls = net::DtlsTransport::createServer(*id, built->remoteFingerprint);
+    if (!dtls) {
+        castMediaBridge_->sendLoseStream(device, offered.offer.stream);
+        return;
+    }
+
+    CastLaneSetup laneSetup;
+    laneSetup.id = nextCastLaneId_++;
+    laneSetup.localUfrag = localUfrag;
+    laneSetup.localPwd = localPwd;
+    laneSetup.remoteUfrag = built->remoteUfrag;
+    laneSetup.videoPt = built->videoPayloadType;
+    laneSetup.videoSsrc = videoSsrc;
+    laneSetup.videoMid = built->videoMid;
+    laneSetup.hasAudio = built->audioAccepted;
+    if (built->audioAccepted) {
+        laneSetup.audioPt = built->audioPayloadType;
+        laneSetup.audioSsrc = audioSsrc;
+        laneSetup.audioMid = built->audioMid;
+        laneSetup.audioPtimeMs = built->audioPtimeMs;
+    }
+    laneSetup.extensions = built->videoExtensions;
+    laneSetup.cname = cname;
+    laneSetup.ntpEpochAtStartUs = unixEpochNowUs();
+    laneSetup.sound = offered.sound;
+    laneSetup.videoStartSeq = static_cast<uint16_t>(randombytes_random() & 0xFFFFU);
+    laneSetup.videoStartTs = randombytes_random();
+    laneSetup.audioStartSeq = static_cast<uint16_t>(randombytes_random() & 0xFFFFU);
+    laneSetup.audioStartTs = randombytes_random();
+
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        lanes_.openCast(laneSetup);
+    }
+
+    ActiveCastMedia active;
+    active.device = device;
+    active.streamId = offered.offer.stream;
+    active.video = *video;
+    active.hasAudio = built->audioAccepted;
+    active.audioPtimeMs = built->audioPtimeMs;
+    active.audioInbandFec = built->audioInbandFec;
+    active.soundWanted = offered.sound;
+    active.dtls = std::move(dtls);
+    activeCast_ = std::move(active);
+    lastCastFigures_.reset();
+
+    castMediaBridge_->sendAnswer(device, offered.offer.stream, built->sdp);
+}
+
+void ScreenService::stepCastDtls() {
+    if (!activeCast_ || !activeCast_->dtls) return;
+    CastLane* lane = lanes_.cast();
+    if (lane == nullptr) {
+        dropActiveCastMedia(false);
+        return;
+    }
+
+    // 1. Feed any incoming DTLS datagrams from ScreenReceive.
+    while (const DtlsDatagram* pkt = lane->dtlsInbound.front()) {
+        activeCast_->dtls->feed(pkt->span());
+        lane->dtlsInbound.release();
+    }
+
+    // 2. Drive OpenSSL DTLS retransmission timeout when armed and due.
+    const auto now = Clock::now();
+    if (activeCast_->dtlsTimeoutAt && now >= *activeCast_->dtlsTimeoutAt) {
+        activeCast_->dtlsTimeoutAt.reset();
+        activeCast_->dtls->handleTimeout();
+    }
+    if (const std::optional<uint32_t> timeoutMs = activeCast_->dtls->nextTimeoutMs()) {
+        activeCast_->dtlsTimeoutAt = now + std::chrono::milliseconds(*timeoutMs);
+    } else {
+        activeCast_->dtlsTimeoutAt.reset();
+    }
+
+    // 3. Queue any outgoing DTLS flight packets onto ScreenSend.
+    bool sentAny = false;
+    std::array<uint8_t, net::DtlsTransport::MAX_DATAGRAM_BYTES> out{};
+    size_t n = 0;
+    while ((n = activeCast_->dtls->pollOutgoing(out)) > 0) {
+        DtlsDatagram* cell = lane->dtlsOutbound.claim();
+        if (cell == nullptr) break;
+        std::copy_n(out.begin(), n, cell->bytes.begin());
+        cell->size = static_cast<uint16_t>(n);
+        lane->dtlsOutbound.publish();
+        sentAny = true;
+    }
+    if (sentAny) lanes_.wakeSender();
+
+    // 4. Transition to SRTP once DTLS completes, or report failure/close.
+    const net::DtlsTransport::State st = activeCast_->dtls->state();
+    if (st == net::DtlsTransport::State::Established && !activeCast_->srtpReady) {
+        const std::optional<net::SrtpKeyMaterial>& keys = activeCast_->dtls->srtpKeys();
+        if (!keys) {
+            const CastRef dev = activeCast_->device;
+            const std::string sid = activeCast_->streamId;
+            dropActiveCastMedia(false);
+            castMediaBridge_->sendLoseStream(dev, sid);
+            return;
+        }
+        auto sealer = net::SrtpSession::create(
+            keys->profile, std::span(keys->localOutbound.key).first(keys->localOutbound.keyLen),
+            std::span(keys->localOutbound.salt).first(keys->localOutbound.saltLen),
+            net::SrtpSession::Direction::Protect);
+        auto opener = net::SrtpSession::create(
+            keys->profile, std::span(keys->remoteInbound.key).first(keys->remoteInbound.keyLen),
+            std::span(keys->remoteInbound.salt).first(keys->remoteInbound.saltLen),
+            net::SrtpSession::Direction::Unprotect);
+        if (!sealer || !opener) {
+            const CastRef dev = activeCast_->device;
+            const std::string sid = activeCast_->streamId;
+            dropActiveCastMedia(false);
+            castMediaBridge_->sendLoseStream(dev, sid);
+            return;
+        }
+        {
+            const std::lock_guard<TrackedMutex> lock(mutex_);
+            lanes_.installCastSrtp(std::move(sealer), std::move(opener));
+        }
+        activeCast_->srtpReady = true;
+        return;
+    }
+
+    if (st == net::DtlsTransport::State::Failed || st == net::DtlsTransport::State::Closed ||
+        lane->lost.load(std::memory_order_acquire)) {
+        const CastRef dev = activeCast_->device;
+        const std::string sid = activeCast_->streamId;
+        dropActiveCastMedia(false);
+        castMediaBridge_->sendLoseStream(dev, sid);
+    }
+}
+
+void ScreenService::convergeCastMedia() {
+    if (!castMediaBridge_) return;
+    if (stopping_.load(std::memory_order_seq_cst)) {
+        dropActiveCastMedia(true);
+        return;
+    }
+    const std::vector<cast::CastMediaBridge::Command> cmds = castMediaBridge_->takeCommands();
+    for (const cast::CastMediaBridge::Command& cmd : cmds) {
+        switch (cmd.kind) {
+        case cast::CastMediaBridge::CommandKind::TakeOffer:
+            handleCastOffer(cmd.device, cmd.offered);
+            break;
+        case cast::CastMediaBridge::CommandKind::SetSound:
+            if (activeCast_ && activeCast_->device == cmd.device) {
+                activeCast_->soundWanted = cmd.sound;
+                const std::lock_guard<TrackedMutex> lock(mutex_);
+                lanes_.setCastSound(cmd.sound);
+            }
+            break;
+        case cast::CastMediaBridge::CommandKind::Drop:
+            if (activeCast_ && activeCast_->device == cmd.device) { dropActiveCastMedia(true); }
+            break;
+        }
+    }
+    stepCastDtls();
+}
+
 void ScreenService::detachPicture() {
     if (picture_.stream == 0) return;
     onPort([this] { ports_.picture.stop(); });
     const std::lock_guard<TrackedMutex> lock(mutex_);
-    lanes_.clearPicture(picture_.stream);
+    if (picture_.stream == CAST_ATTACHMENT_ID) {
+        lanes_.clearCastPicture();
+    } else {
+        lanes_.clearPicture(picture_.stream);
+    }
     picture_ = {};
 }
 
 void ScreenService::convergePicture() {
     uint32_t wanted = 0;
     StreamParams params;
-    {
+    VideoParams wantedVideo;
+    if (activeCast_ && activeCast_->srtpReady) {
+        wanted = CAST_ATTACHMENT_ID;
+        wantedVideo = activeCast_->video;
+    } else {
         const std::lock_guard<TrackedMutex> lock(mutex_);
         for (const auto& [id, stream] : streams_) {
             if (!stream.params.video || lanes_.find(id) == nullptr) continue;
             wanted = id;
             params = stream.params;
+            wantedVideo = *stream.params.video;
         }
     }
-    const VideoParams video = params.video.value_or(VideoParams{});
-    if (wanted == picture_.stream && video == picture_.video) return;
+    if (wanted == picture_.stream && wantedVideo == picture_.video) return;
     detachPicture();
     if (wanted == 0) return;
-    const SendLimits limits = limitsFor(video, params.reportEveryFrames, maxReferenceDistance_);
+    const SendLimits limits =
+        wanted == CAST_ATTACHMENT_ID
+            ? castLimitsFor(wantedVideo, maxReferenceDistance_)
+            : limitsFor(wantedVideo, params.reportEveryFrames, maxReferenceDistance_);
     PictureLink* link = nullptr;
     {
         const std::lock_guard<TrackedMutex> lock(mutex_);
-        link = lanes_.setPicture(wanted, ports_.picture, limits);
+        link = wanted == CAST_ATTACHMENT_ID ? lanes_.setCastPicture(ports_.picture, limits)
+                                            : lanes_.setPicture(wanted, ports_.picture, limits);
     }
     if (link == nullptr) return;
-    picture_ = {wanted, video, link, Clock::now()};
-    const PictureStart what{video, limits.bitrate.startBps, limits.maxFrameBytes};
+    picture_ = {wanted, wantedVideo, link, Clock::now()};
+    const PictureStart what{wantedVideo, limits.bitrate.startBps, limits.maxFrameBytes};
     const PictureStartResult started = onPort([&] { return ports_.picture.start(what, *link); });
     picture_.startedAt = Clock::now();
     if (started.started) return;
     failPicture(started.reason, started.detail);
-    failStream(wanted, reasonFor(started.stage),
-               std::string("the ") + stageName(started.stage) + " did not start (" +
-                   std::to_string(started.code) + ")");
+    const std::string detail = std::string("the ") + stageName(started.stage) + " did not start (" +
+                               std::to_string(started.code) + ")";
+    if (wanted == CAST_ATTACHMENT_ID) {
+        failCast(reasonFor(started.stage), detail);
+    } else {
+        failStream(wanted, reasonFor(started.stage), detail);
+    }
 }
 
 void ScreenService::detachSound() {
@@ -899,33 +1217,53 @@ void ScreenService::detachSound() {
     onPort([this] { ports_.sound.stop(); });
     soundFeed_.reset();
     soundStream_ = 0;
+    soundPtimeMs_ = 5;
 }
 
 void ScreenService::convergeSound() {
     uint32_t wanted = 0;
     uint8_t channels = 0;
+    uint32_t ptimeMs = 5;
+    bool inbandFec = false;
     SoundRing* ring = nullptr;
-    {
+    if (activeCast_ && activeCast_->srtpReady && activeCast_->hasAudio &&
+        activeCast_->soundWanted &&
+        soundReason_.load(std::memory_order_seq_cst) == SoundReason::None &&
+        soundFailure_.load(std::memory_order_seq_cst) == SoundReason::None) {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        if (CastLane* cast = lanes_.cast()) {
+            wanted = CAST_ATTACHMENT_ID;
+            channels = 2;
+            ptimeMs = activeCast_->audioPtimeMs;
+            inbandFec = activeCast_->audioInbandFec;
+            ring = &cast->sound;
+        }
+    }
+    if (wanted == 0) {
         const std::lock_guard<TrackedMutex> lock(mutex_);
         for (const auto& [id, stream] : streams_) {
             ScreenLane* lane = lanes_.find(id);
             if (stream.params.audioChannels == 0 || lane == nullptr) continue;
             wanted = id;
             channels = stream.params.audioChannels;
+            ptimeMs = 5;
+            inbandFec = false;
             ring = &lane->sound;
         }
     }
-    if (wanted == soundStream_ && channels == soundChannels_) return;
+    if (wanted == soundStream_ && channels == soundChannels_ && ptimeMs == soundPtimeMs_) return;
     detachSound();
     soundChannels_ = channels;
-    if (wanted == 0) return;
+    soundPtimeMs_ = ptimeMs;
+    if (wanted == 0 || ring == nullptr) return;
     // The lane is this thread's to forget, so the ring stays while the feed fills it.
     soundStream_ = wanted;
-    std::optional<PcSoundEncoder> encoder = PcSoundEncoder::create(channels);
+    std::optional<PcSoundEncoder> encoder = PcSoundEncoder::create(channels, ptimeMs, inbandFec);
     if (!encoder) {
         return failSound(SoundReason::CaptureFailed, 0, "the encoder could not be made");
     }
-    soundFeed_ = std::make_unique<PcSoundFeed>(std::move(*encoder), *ring, lanes_.senderWake());
+    soundFeed_ =
+        std::make_unique<PcSoundFeed>(std::move(*encoder), *ring, lanes_.senderWake(), ptimeMs);
     const SoundStartResult started = onPort([&] { return ports_.sound.start(*soundFeed_); });
     if (!started.started) failSound(started.reason, started.code, started.detail);
 }
@@ -987,7 +1325,22 @@ void ScreenService::convergeCast() {
     bool newlyBlocked = false;
     {
         const std::lock_guard<TrackedMutex> lock(mutex_);
-        if (play == castPlay_) castPicture_ = picture;
+        if (play == castPlay_) {
+            castPicture_ = picture;
+            if (picture && lanes_.hasCast() &&
+                (!lastCastFigures_ || *lastCastFigures_ != picture->figures)) {
+                lastCastFigures_ = picture->figures;
+                const cast::StreamFigures& f = picture->figures;
+                const auto decodeUs =
+                    static_cast<uint32_t>(std::max(0.0, f.decodeMs.value_or(0.0)) * 1000.0);
+                const auto bufferUs =
+                    static_cast<uint32_t>(std::max(0.0, f.bufferMs.value_or(0.0)) * 1000.0);
+                const auto fpsMilli =
+                    static_cast<uint32_t>(std::max(0.0, f.framesPerSecond.value_or(0.0)) * 1000.0);
+                const uint64_t dropped = f.framesDropped.value_or(0);
+                lanes_.updateCastMetrics(decodeUs, bufferUs, fpsMilli, dropped);
+            }
+        }
         const CastRef inUse = director_.view(0).cast;
         std::erase_if(castKnown_, [inUse](const auto& known) { return known.first != inUse; });
         for (const CastDevice& device : found.found) castKnown_[device.ref] = device;
@@ -1060,6 +1413,19 @@ void ScreenService::failStream(uint32_t stream, EndReason reason, const std::str
     wake_.notify();
 }
 
+void ScreenService::failCast(EndReason reason, const std::string& why) {
+    CastRef device = 0;
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        device = director_.view(0).cast;
+    }
+    if (device == 0) return;
+    note(LogLevel::ERR, "Cast media failed: " + why);
+    change([&] { return director_.castFailed(device, reason); });
+    supportChanged_.store(true, std::memory_order_seq_cst);
+    wake_.notify();
+}
+
 void ScreenService::watch() {
     watchSender();
     watchPicture();
@@ -1081,12 +1447,14 @@ void ScreenService::watchSender() {
     const uint64_t turns = lanes_.senderTurns();
     std::vector<uint32_t> streams;
     size_t live = 0;
+    bool hasCast = false;
     {
         const std::lock_guard<TrackedMutex> lock(mutex_);
         live = lanes_.liveCount();
+        hasCast = lanes_.hasCast();
         for (const auto& [id, stream] : streams_) streams.push_back(id);
     }
-    if (turns != lastTurns_ || live == 0) {
+    if (turns != lastTurns_ || (live == 0 && !hasCast)) {
         lastTurns_ = turns;
         lastTurnAt_ = now;
         if (senderStuck_.exchange(false, std::memory_order_seq_cst)) {
@@ -1100,6 +1468,7 @@ void ScreenService::watchSender() {
     for (const uint32_t id : streams) {
         failStream(id, EndReason::EncoderFailed, "the send thread stopped turning");
     }
+    if (hasCast) failCast(EndReason::EncoderFailed, "the send thread stopped turning");
     sessions_.notifyScreenPolicyChanged();
 }
 
@@ -1107,7 +1476,12 @@ void ScreenService::watchPicture() {
     if (picture_.stream == 0) return;
     const auto failed = [this](PictureStage stage, const std::string& why) {
         failPicture(PictureReason::GraphicsFailed, why);
-        failStream(picture_.stream, reasonFor(stage), why);
+        if (picture_.stream == CAST_ATTACHMENT_ID) {
+            failCast(reasonFor(stage), why);
+            dropActiveCastMedia(true);
+        } else {
+            failStream(picture_.stream, reasonFor(stage), why);
+        }
         convergePicture();
     };
     if (const std::optional<PictureLink::Failure> failure = picture_.link->failure()) {

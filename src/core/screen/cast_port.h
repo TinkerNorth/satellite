@@ -45,11 +45,26 @@ inline std::vector<CastDevice> withoutAsker(std::vector<CastDevice> devices, uin
     return devices;
 }
 
+// Sender-side RTCP/controller figures for a live Cast WebRTC stream.
+struct CastSenderFigures {
+    uint64_t bitsPerSecond = 0;
+    uint32_t roundTripUs = 0;
+    uint32_t lossPerMillion = 0;
+    uint64_t framesSent = 0;
+    uint64_t bytesSent = 0;
+    uint32_t encodeUs = 0;
+    uint32_t sentFps = 0;
+    uint32_t orderedFps = 0;
+    bool behind = false;
+    bool operator==(const CastSenderFigures&) const = default;
+};
+
 // How a picture on a Cast device goes, for the operator.
 struct CastPicture {
     cast::CastStanding standing = cast::CastStanding::Starting;
     std::optional<cast::ReceiverStatus::Size> display; // of the device, where it can say
     cast::StreamFigures figures;
+    std::optional<CastSenderFigures> sender;
     bool operator==(const CastPicture&) const = default;
 };
 

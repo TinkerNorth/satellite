@@ -41,6 +41,15 @@ inline constexpr size_t REPORT_MAX_BYTES = REPORT_FIXED_BYTES +
                                            REPORT_MAX_TIMINGS * REPORT_TIMING_BYTES +
                                            REPORT_GAP_BYTES + REPORT_MAX_NEEDED;
 
+// Native media-lane stream IDs always carry the top two bits set (0xC0000000..0xFFFFFFFF),
+// so their first big-endian wire byte is 192..255 and never collides with RFC 7983
+// STUN (0..3), DTLS (20..63), or RTP/RTCP (128..191) sharing the same UDP port.
+inline constexpr uint32_t NATIVE_STREAM_ID_MASK = 0xC0000000U;
+constexpr uint32_t nativeStreamId(uint32_t raw) noexcept { return raw | NATIVE_STREAM_ID_MASK; }
+constexpr bool isNativeStreamId(uint32_t id) noexcept {
+    return (id & NATIVE_STREAM_ID_MASK) == NATIVE_STREAM_ID_MASK;
+}
+
 static_assert(MEDIA_OVERHEAD_BYTES + VIDEO_HEADER_BYTES + SHARD_LIMIT_START ==
               MEDIA_DATAGRAM_START_BYTES);
 static_assert(MEDIA_OVERHEAD_BYTES + VIDEO_HEADER_BYTES + SHARD_LIMIT_PROBED ==

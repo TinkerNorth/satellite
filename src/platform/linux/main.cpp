@@ -367,12 +367,14 @@ int main() {
             return true;
         });
     };
+    auto castMedia = std::make_shared<satellite::cast::CastMediaBridge>();
     const satellite::screen::ScreenHostPorts screenPorts =
         satellite::screen::ScreenHostPorts::forThisRun(
-            satellite::cast::castPort(SATELLITE_VERSION), &logAdapter, std::move(screenCallbacks));
+            satellite::cast::castPort(SATELLITE_VERSION, castMedia), &logAdapter,
+            std::move(screenCallbacks));
     satellite::screen::ScreenService screen(
         screenPorts.refs(), {screenAllowedFromConfig, screenPortFromConfig}, svc, screenEpoch,
-        logAdapter, satellite::screen::fastestGfKernel().multiplyAdd);
+        logAdapter, satellite::screen::fastestGfKernel().multiplyAdd, {}, castMedia);
     std::string screenSignIcon = "dish-satellite-symbolic";
     if (!g_webDir.empty()) {
         struct stat iconSt{};

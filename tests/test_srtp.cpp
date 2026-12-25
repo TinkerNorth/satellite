@@ -318,6 +318,86 @@ void testRocRolloverReplayAndForgery() {
     runSuite(SrtpProfile::Aes128CmSha1_80, salt14);
 }
 
+void testLibsrtp2WholePacketVectors() {
+    TEST("libsrtp2_2_7_0_whole_packet_master_key_vectors");
+    const auto rtpPlain = fromHex("8040f17b8041f8d35501a0b247616c6c696120657374206f6d6e69732064"
+                                  "697669736120696e207061727465732074726573");
+    const auto rtcpPlain = fromHex("81c8000d4d6172734e5450314e545032525450200000042a0000e9304c75"
+                                   "6e61deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
+
+    const auto verifySuite = [&](SrtpProfile profile, std::string_view keyHex,
+                                 std::string_view saltHex, std::string_view expSrtpHex,
+                                 std::string_view expSrtcp1Hex, std::string_view expSrtcp2Hex) {
+        const auto mk = fromHex(keyHex);
+        const auto ms = fromHex(saltHex);
+        const auto expSrtp = fromHex(expSrtpHex);
+        const auto expSrtcp1 = fromHex(expSrtcp1Hex);
+        const auto expSrtcp2 = fromHex(expSrtcp2Hex);
+
+        auto tx = SrtpSession::create(profile, mk, ms, SrtpSession::Direction::Protect);
+        auto rx = SrtpSession::create(profile, mk, ms, SrtpSession::Direction::Unprotect);
+        EXPECT(tx != nullptr && rx != nullptr);
+        if (!tx || !rx) return;
+
+        std::vector<uint8_t> buf(rtpPlain.size() + SrtpSession::MAX_SRTP_OVERHEAD_BYTES, 0);
+        std::copy(rtpPlain.begin(), rtpPlain.end(), buf.begin());
+        const size_t nRtp = tx->protectRtp(buf, rtpPlain.size());
+        EXPECT_EQ(nRtp, expSrtp.size());
+        buf.resize(nRtp);
+        EXPECT(buf == expSrtp);
+        EXPECT_EQ(rx->unprotectRtp(buf, nRtp), rtpPlain.size());
+        EXPECT(std::equal(rtpPlain.begin(), rtpPlain.end(), buf.begin()));
+
+        std::vector<uint8_t> rbuf(rtcpPlain.size() + SrtpSession::MAX_SRTCP_OVERHEAD_BYTES, 0);
+        std::copy(rtcpPlain.begin(), rtcpPlain.end(), rbuf.begin());
+        const size_t n1 = tx->protectRtcpWithIndex(rbuf, rtcpPlain.size(), 1, true);
+        EXPECT_EQ(n1, expSrtcp1.size());
+        rbuf.resize(n1);
+        EXPECT(rbuf == expSrtcp1);
+        EXPECT_EQ(rx->unprotectRtcp(rbuf, n1), rtcpPlain.size());
+        EXPECT(std::equal(rtcpPlain.begin(), rtcpPlain.end(), rbuf.begin()));
+
+        rbuf.assign(rtcpPlain.size() + SrtpSession::MAX_SRTCP_OVERHEAD_BYTES, 0);
+        std::copy(rtcpPlain.begin(), rtcpPlain.end(), rbuf.begin());
+        const size_t n2 = tx->protectRtcpWithIndex(rbuf, rtcpPlain.size(), 2, true);
+        EXPECT_EQ(n2, expSrtcp2.size());
+        rbuf.resize(n2);
+        EXPECT(rbuf == expSrtcp2);
+        EXPECT_EQ(rx->unprotectRtcp(rbuf, n2), rtcpPlain.size());
+        EXPECT(std::equal(rtcpPlain.begin(), rtcpPlain.end(), rbuf.begin()));
+    };
+
+    // Vectors from tests/fixtures/cast/srtp_libsrtp2_vectors.txt (libsrtp2 2.7.0).
+    verifySuite(
+        SrtpProfile::Aes128CmSha1_80, "e1f97a0d3e018be0d64fa32c06de4139",
+        "0ec675ad498afeebb6960b3aabe6",
+        "8040f17b8041f8d35501a0b246be74509aaa5ce4310b26d95e135249979cd7bc38109ee071f7bf3aa8495d6d"
+        "d41778d02641cbe126523e4fe97e1d91",
+        "81c8000d4d617273f2bb7b81f9b988034c297110352c53781268f3d76040350f49086b0a2297239aeebaf47f"
+        "1a17638ae7a25bc880000001432cfe93cba0c4783d44",
+        "81c8000d4d617273d18aeaa49b7d2328af0ca469937de516d9129776085ed80b12b5eaaf4a18a5056a234d35"
+        "a1db7361880012058000000248ba2dd5b213f1ded8b4");
+
+    verifySuite(
+        SrtpProfile::Aes128Gcm, "000102030405060708090a0b0c0d0e0f", "517569642070726f2071756f",
+        "8040f17b8041f8d35501a0b292cb0ecff0a0db188f7bff6b523933aacef8ae9585ed378a627836cb2d6a731d"
+        "6c3490d925387db18c0661762d59e50ad553d241535a",
+        "81c8000d4d6172736e525f96a03f0774056b3c595dc5fc69f9f17ef57a412beed41b52140f81a7b04c2c30f3"
+        "a32afc8021dfbd46339c88a7f76cae84d03f3da7e4e1053a80000001",
+        "81c8000d4d6172732a48d2aeafafdcf1cf025144a7338b55553b6e0811080effe35abcd0c12c3da3699ff54e"
+        "8575bb1451b69854d2b2abbe8146b51518622d15bbb751ce80000002");
+
+    verifySuite(
+        SrtpProfile::Aes256Gcm, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "517569642070726f2071756f",
+        "8040f17b8041f8d35501a0b2df5b1e1f065082d0567f12496f9de28ac7f237738c1577d4f1a9f1b89420cd94"
+        "a57fec994be3e31c8ef3a25e1890b801251d3e1293c7",
+        "81c8000d4d61727382e8741a30d28f9fb257d16c53ce11eaa47d257c0ae25eb5f20e89591d532df8ecd98a53"
+        "91cc446edd535fb3d8a79b042381a9af6ed2150d2665604380000001",
+        "81c8000d4d6172731a793b93d6c51ee3c5c2da9c1a8845eab50432d6340d54148df3d1bcd5f2549efb370079"
+        "a23ef0cfbd67be5179f071285a7e3dcb0f8077a54966525880000002");
+}
+
 } // namespace
 
 int main() {
@@ -326,5 +406,6 @@ int main() {
         testRfc7714SrtcpVectors();
         testRfc3711AppendixB2AndB3();
         testRocRolloverReplayAndForgery();
+        testLibsrtp2WholePacketVectors();
     });
 }

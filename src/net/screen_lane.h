@@ -5,6 +5,8 @@
 // everything else is an atomic with one kind of writer.
 #pragma once
 
+#include "core/cast/rtcp_wire.h"
+#include "core/cast/stun_wire.h"
 #include "core/role_owned.h"
 #include "core/screen/frame_schedule.h"
 #include "core/screen/media_socket_port.h"
@@ -29,7 +31,7 @@
 namespace satellite::screen {
 
 struct SoundPacket {
-    static constexpr size_t MAX_BYTES = 400;
+    static constexpr size_t MAX_BYTES = 1200;
     std::array<uint8_t, MAX_BYTES> bytes{};
     uint16_t size = 0;
     std::chrono::steady_clock::time_point capturedAt;
@@ -216,9 +218,14 @@ class ScreenLane {
     RoleOwned<MediaOpener, ThreadRole::ScreenReceive> opener;
 };
 
-// What the receive thread hands the send thread: an authenticated datagram, read.
+enum class LaneInboundKind : uint8_t { Native, CastStunReply, CastRtcp };
+
+// What the receive thread hands the send thread: an authenticated native datagram,
+// an authenticated Cast STUN reply to send, or a decrypted/parsed Cast compound RTCP packet.
 struct LaneInbound {
+    LaneInboundKind inboundKind = LaneInboundKind::Native;
     uint32_t streamId = 0;
+    uint64_t castId = 0;
     MediaKind kind = MediaKind::Unknown;
     uint64_t packetNumber = 0;
     ScreenLane::Clock::time_point arrivedAt;
@@ -227,6 +234,9 @@ struct LaneInbound {
     PingMessage ping;
     ProbeAckMessage probeAck;
     ReportMessage report;
+    std::array<uint8_t, cast::STUN_RESPONSE_MAX_BYTES> stunReply{};
+    size_t stunReplyBytes = 0;
+    cast::RtcpInbound rtcp;
 };
 using LaneInboundRing = SpscRing<LaneInbound, 256>;
 

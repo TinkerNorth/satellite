@@ -407,7 +407,7 @@ void testScreenThreadsBlockWithNoStream() {
     EXPECT_EQ(lanes.senderTurns(), turns);
 
     LaneSetup setup;
-    setup.streamId = 1;
+    setup.streamId = nativeStreamId(1);
     setup.viewer = {htonl(INADDR_LOOPBACK), 9};
     EXPECT(lanes.open(setup) != nullptr);
     EXPECT(waitFor([&] { return lanes.senderTurns() > turns; })); // it slept with no end
@@ -419,9 +419,9 @@ void testScreenThreadsBlockWithNoStream() {
     const auto knocks = static_cast<uint64_t>((Clock::now() - from) / 50ms) + 1;
     EXPECT_TELLING(turned <= 2 * knocks + 6, turned << " turns, " << knocks << " knocks");
 
-    lanes.end(1, EndReason::Stopped);
+    lanes.end(nativeStreamId(1), EndReason::Stopped);
     EXPECT(waitFor([&] { return !lanes.closed().empty(); }));
-    lanes.forget(1);
+    lanes.forget(nativeStreamId(1));
     std::this_thread::sleep_for(100ms);
     turns = lanes.senderTurns();
     std::this_thread::sleep_for(700ms);

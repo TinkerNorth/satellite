@@ -63,7 +63,7 @@ struct Host {
 
     static StreamOffer offer(uint32_t id, bool wireless = false) {
         StreamOffer out;
-        out.id = id;
+        out.id = nativeStreamId(id);
         randombytes_buf(out.pairingKey.data(), out.pairingKey.size());
         randombytes_buf(out.salt.data(), out.salt.size());
         randombytes_buf(out.viewerSalt.data(), out.viewerSalt.size());
@@ -90,7 +90,7 @@ struct Host {
         limits.maxFrameBytes = STREAM_MAX_FRAME_BYTES;
         limits.maxReferenceDistance = picture.support().maxReferenceDistance;
         limits.wireless = false;
-        PictureLink* link = lanes.setPicture(stream, picture, limits);
+        PictureLink* link = lanes.setPicture(nativeStreamId(stream), picture, limits);
         EXPECT(link != nullptr);
         if (link != nullptr) picture.start({video, startBps, STREAM_MAX_FRAME_BYTES}, *link);
     }
@@ -167,7 +167,7 @@ void testFramesArrive() {
     EXPECT(waitUntil([&] { return w.viewer.frames > before + 5; }));
 
     TEST("END says why, three times, and the stream leaves the table");
-    host.lanes.end(101, EndReason::TakenOver);
+    host.lanes.end(nativeStreamId(101), EndReason::TakenOver);
     EXPECT(waitUntil([&] { return w.viewer.ends == 3; }));
     EXPECT_EQ(w.viewer.endReason.load(), uint32_t{5});
     host.picture.stop();
@@ -176,7 +176,7 @@ void testFramesArrive() {
         closed = host.collect();
         return !closed.empty();
     }));
-    EXPECT(closed.size() == 1 && closed[0].streamId == 101 &&
+    EXPECT(closed.size() == 1 && closed[0].streamId == nativeStreamId(101) &&
            closed[0].reason == EndReason::TakenOver);
     EXPECT_EQ(host.lanes.liveCount(), size_t{0});
 }
@@ -206,7 +206,7 @@ void testKnock() {
     EXPECT(SteadyClock::now() - opened >= 245ms);
     EXPECT_EQ(largest, MEDIA_OVERHEAD_BYTES + PROBE_MIN_BYTES);
     knocks = 0;
-    host.lanes.end(7, EndReason::Stopped);
+    host.lanes.end(nativeStreamId(7), EndReason::Stopped);
     listen(100ms);
     EXPECT(knocks <= 1);
     EXPECT(waitUntil([&] { return !host.collect().empty(); }));
@@ -232,7 +232,7 @@ void testKnock() {
         closed = host.collect();
         return !closed.empty();
     }));
-    EXPECT(closed.size() == 1 && closed[0].streamId == 9 &&
+    EXPECT(closed.size() == 1 && closed[0].streamId == nativeStreamId(9) &&
            closed[0].reason == EndReason::ViewerLost);
     while (const auto bytes = mute.receive()) largest = std::max(largest, bytes->size());
     EXPECT_EQ(largest, UNPADDED_PROBE_BYTES);
@@ -667,7 +667,7 @@ void testSound() {
     host.show(61);
     EXPECT(waitUntil([&] { return w.viewer.frames >= 30; }));
     host.picture.stop();
-    host.lanes.clearPicture(61);
+    host.lanes.clearPicture(nativeStreamId(61));
     EXPECT(waitUntil([&] { return w.viewer.idleFrame == 0 && w.viewer.idles > idles + 5; }));
     const uint32_t newest = w.viewer.newestFrame;
     host.show(61);
@@ -779,9 +779,19 @@ void testTable() {
         EXPECT(host.open(Host::offer(id), nobody.port()) != nullptr);
     }
     EXPECT(host.open(Host::offer(5), nobody.port()) == nullptr);
-    host.lanes.end(2, EndReason::Stopped);
+    host.lanes.end(nativeStreamId(2), EndReason::Stopped);
     EXPECT(waitUntil([&] { return !host.collect().empty(); }));
     EXPECT(host.open(Host::offer(5), nobody.port()) != nullptr);
+}
+
+void testNativeStreamIdRange() {
+    TEST("native stream IDs always carry the top two bits set for RFC 7983 demux");
+    for (int i = 0; i < 10'000; ++i) {
+        const uint32_t id = nativeStreamId(randombytes_random());
+        EXPECT(isNativeStreamId(id));
+        const auto firstWireByte = static_cast<uint8_t>(id >> 24U);
+        EXPECT(firstWireByte >= 192U);
+    }
 }
 
 } // namespace
@@ -803,6 +813,7 @@ int main() {
         testStillPicture();
         testSound();
         testTable();
+        testNativeStreamIdRange();
         testPortAlone();
         testPortIsHeld();
         testRealSocketNeverBlocks();

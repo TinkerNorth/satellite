@@ -225,7 +225,7 @@ struct Stage {
     explicit Stage(size_t capacity, SilenceLimits silence = {}) : socket(capacity) {
         std::string error;
         EXPECT(lanes.start(0, error));
-        offer.id = 5;
+        offer.id = nativeStreamId(5);
         randombytes_buf(offer.pairingKey.data(), offer.pairingKey.size());
         LaneSetup setup;
         setup.streamId = offer.id;

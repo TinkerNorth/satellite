@@ -93,6 +93,7 @@ struct StreamFigures {
     std::optional<uint32_t> width;
     std::optional<uint32_t> height;
     std::string codec;
+    std::optional<uint64_t> framesDecoded;
     bool operator==(const StreamFigures&) const = default;
 };
 

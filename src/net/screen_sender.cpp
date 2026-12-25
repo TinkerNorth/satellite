@@ -13,6 +13,7 @@ namespace {
 
 constexpr double MILLION = 1'000'000.0;
 constexpr uint32_t SECOND_US = 1'000'000;
+constexpr uint32_t CAST_INITIAL_RTT_US = 20'000;
 
 uint32_t lowClock(uint64_t us) noexcept { return static_cast<uint32_t>(us & UINT32_MAX); }
 
@@ -69,6 +70,14 @@ std::optional<ScreenSender::Clock::time_point> ScreenSender::pass() noexcept {
         if (send.pacedFlight) due = std::min(due, send.pacedFlight->nextBurstAt);
         next = next ? std::min(*next, due) : due;
     }
+    if (CastLane* cast = shared_.cast.load(std::memory_order_seq_cst)) {
+        turnCast(*cast);
+        Clock::time_point due = Clock::now() + LONGEST_WAIT;
+        if (const std::optional<uint64_t> askUs = cast->send.get().askAgainUs) {
+            due = std::min(due, cast->startedAt + std::chrono::microseconds(*askUs));
+        }
+        next = next ? std::min(*next, due) : due;
+    }
     sizeSendBuffer();
     if (more) return Clock::now();
     return next;
@@ -85,6 +94,10 @@ ScreenLane* ScreenSender::laneOf(uint32_t streamId) const noexcept {
 // ---- what the viewer said ---------------------------------------------------------
 
 bool ScreenSender::hearsNow(const LaneInbound& in) const noexcept {
+    if (in.inboundKind == LaneInboundKind::CastRtcp) {
+        return flyingCast_ == nullptr || flyingCast_->id != in.castId;
+    }
+    if (in.inboundKind == LaneInboundKind::CastStunReply) return true;
     if (flying_ == nullptr || in.kind != MediaKind::Report) return true;
     // The controller learns of a flight when the whole of it was sent, so a report
     // that may speak of this one waits; and a repair is a flight of its own.
@@ -99,19 +112,40 @@ bool ScreenSender::takeInbound(size_t limit) noexcept {
         // Released before it is heard: a repair it asks for serves the others too.
         const LaneInbound in = *front;
         shared_.inbound.release();
-        if (ScreenLane* lane = laneOf(in.streamId)) hear(*lane, in);
+        if (in.inboundKind == LaneInboundKind::CastStunReply) {
+            CastLane* cast = shared_.cast.load(std::memory_order_seq_cst);
+            if (cast != nullptr && cast->id == in.castId && in.stunReplyBytes > 0) {
+                addRaw(in.from, std::span(in.stunReply).first(in.stunReplyBytes), cast);
+            }
+        } else if (in.inboundKind == LaneInboundKind::CastRtcp) {
+            CastLane* cast = shared_.cast.load(std::memory_order_seq_cst);
+            if (cast != nullptr && cast->id == in.castId) hearCastRtcp(*cast, in);
+        } else if (ScreenLane* lane = laneOf(in.streamId)) {
+            hear(*lane, in);
+        }
     }
     flush();
     return shared_.inbound.front() != nullptr;
 }
 
-void ScreenSender::serveOthers(const ScreenLane& flying) noexcept {
-    flying_ = &flying;
+void ScreenSender::serveOthers(const ScreenLane* flyingNative,
+                               const CastLane* flyingCast) noexcept {
+    flying_ = flyingNative;
+    flyingCast_ = flyingCast;
     takeInbound(INBOUND_IN_A_FLIGHT);
     for (const auto& slot : shared_.table) {
         if (ScreenLane* lane = slot.load(std::memory_order_seq_cst)) sendSound(*lane);
     }
+    if (CastLane* cast = shared_.cast.load(std::memory_order_seq_cst)) {
+        sendCastDtls(*cast);
+        net::SrtpSession* sealer = cast->srtpSealer.load(std::memory_order_acquire);
+        const MediaAddress to = cast->nominated.load(std::memory_order_acquire);
+        if (sealer != nullptr && to.port != 0 && !cast->lost.load(std::memory_order_relaxed)) {
+            sendCastSound(*cast, *sealer, to);
+        }
+    }
     flying_ = nullptr;
+    flyingCast_ = nullptr;
 }
 
 void ScreenSender::hear(ScreenLane& lane, const LaneInbound& in) noexcept {
@@ -168,6 +202,63 @@ void ScreenSender::handleReport(ScreenLane& lane, const ReportMessage& report,
     }
 }
 
+void ScreenSender::hearCastRtcp(CastLane& lane, const LaneInbound& in) noexcept {
+    CastSendState& send = lane.send.get();
+    if (lane.lost.load(std::memory_order_relaxed)) return;
+    count(shared_.counters.reportsReceived);
+    if (in.rtcp.bye) {
+        lane.lost.store(true, std::memory_order_release);
+        if (shared_.changed.wake != nullptr) shared_.changed.wake(shared_.changed.target);
+        return;
+    }
+
+    const uint64_t nowUs = lane.clockUs(in.arrivedAt);
+    const uint64_t nowNtp = cast::unixUsToNtp(lane.ntpEpochAtStartUs + nowUs);
+
+    // Answer NACKs from the recent-packet ring: at most once per packet and only while
+    // the retransmit can still arrive in time.
+    net::SrtpSession* sealer = lane.srtpSealer.load(std::memory_order_acquire);
+    const MediaAddress to = lane.nominated.load(std::memory_order_acquire);
+    if (sealer != nullptr && to.port != 0 && in.rtcp.nackCount > 0 &&
+        (in.rtcp.nackMediaSsrc == 0U || in.rtcp.nackMediaSsrc == lane.videoSsrc)) {
+        const uint32_t rttUs =
+            send.schedule.controller().roundTripUs().value_or(CAST_INITIAL_RTT_US);
+        const uint64_t maxAgeUs = std::clamp<uint64_t>(uint64_t{rttUs} * 3ULL, CAST_NACK_MIN_AGE_US,
+                                                       CAST_NACK_MAX_AGE_US);
+        for (size_t i = 0; i < in.rtcp.nackCount; ++i) {
+            const uint16_t seq = in.rtcp.nackSeqs[i];
+            CastSendState::RetransmitSlot& slot =
+                send.retransmit[seq % CastSendState::RETRANSMIT_RING];
+            if (!slot.valid || slot.rtpSeq != seq || slot.retransmitted) continue;
+            if (nowUs > slot.sentAtUs && nowUs - slot.sentAtUs > maxAgeUs) continue;
+            slot.retransmitted = true;
+
+            std::span<uint8_t> outBuf(buffers_[batched_]);
+            if (slot.plainLen + net::SrtpSession::MAX_SRTP_OVERHEAD_BYTES > outBuf.size()) continue;
+            std::copy_n(slot.plain.begin(), slot.plainLen, outBuf.begin());
+            const uint16_t newTwcc = send.twccSeq++;
+            if (slot.twccOffset > 0 && static_cast<size_t>(slot.twccOffset) + 2U <= slot.plainLen) {
+                bits::storeBe16(outBuf.data() + slot.twccOffset, newTwcc);
+            }
+            const size_t sealedLen = sealer->protectRtpWithRoc(outBuf, slot.plainLen, slot.roc);
+            if (sealedLen == 0) {
+                count(shared_.counters.datagramsNotSent);
+                continue;
+            }
+            send.feedback.onPacketSent(newTwcc, 0, true, static_cast<uint32_t>(sealedLen), nowUs,
+                                       true);
+            batch_[batched_] = {to, outBuf.first(sealedLen)};
+            batched_++;
+            lane.status.bytesSent.fetch_add(sealedLen, std::memory_order_relaxed);
+            count(shared_.counters.bytesSent, sealedLen);
+            count(shared_.counters.repairShardsSent);
+            if (batched_ == BATCH) flush();
+        }
+    }
+
+    send.feedback.onRtcp(in.rtcp, nowUs, nowNtp, send.schedule);
+}
+
 void ScreenSender::prove(ScreenLane& lane, const LaneInbound& in, bool newest) noexcept {
     LaneSendState& send = lane.send.get();
     // A delayed answer from the address before must not pull the stream back.
@@ -222,6 +313,38 @@ void ScreenSender::turn(ScreenLane& lane) noexcept {
     publishStatus(lane);
 }
 
+void ScreenSender::turnCast(CastLane& lane) noexcept {
+    CastSendState& send = lane.send.get();
+    sendCastDtls(lane);
+
+    const uint64_t nowUs = lane.clockUs(Clock::now());
+    // RFC 7675 consent freshness: drop the stream if valid STUN checks stop for 30 s.
+    const uint64_t lastStun = lane.lastStunUs.load(std::memory_order_acquire);
+    if (lastStun != 0 && nowUs > lastStun &&
+        nowUs - lastStun >= cast::IceLite::CONSENT_TIMEOUT_US) {
+        if (!lane.lost.exchange(true, std::memory_order_release)) {
+            if (shared_.changed.wake != nullptr) shared_.changed.wake(shared_.changed.target);
+        }
+    }
+
+    net::SrtpSession* sealer = lane.srtpSealer.load(std::memory_order_acquire);
+    const MediaAddress to = lane.nominated.load(std::memory_order_acquire);
+    send.askAgainUs.reset();
+    if (sealer != nullptr && to.port != 0 && !lane.lost.load(std::memory_order_relaxed)) {
+        obeyCast(lane, nowUs);
+        sendCastSr(lane, *sealer, to, nowUs);
+        sendCastSound(lane, *sealer, to);
+        if (LanePicture* picture = lane.picture.load(std::memory_order_seq_cst)) {
+            if (picture->serial == send.pictureSerial) {
+                answerCastPicture(lane, *picture, *sealer, to);
+                orderCastPicture(lane, *picture);
+            }
+        }
+    }
+    flush();
+    publishCastStatus(lane);
+}
+
 void ScreenSender::obey(ScreenLane& lane) noexcept {
     LaneSendState& send = lane.send.get();
     const uint64_t nowUs = lane.clockUs(Clock::now());
@@ -244,6 +367,41 @@ void ScreenSender::obey(ScreenLane& lane) noexcept {
     if (picture != nullptr) send.life.setPictureBlocked(picture->link.blocked());
     const uint8_t reason = lane.endReason.load(std::memory_order_seq_cst);
     if (reason != 0) apply(lane, send.life.end(static_cast<EndReason>(reason), nowUs));
+}
+
+void ScreenSender::obeyCast(CastLane& lane, uint64_t nowUs) noexcept {
+    CastSendState& send = lane.send.get();
+    LanePicture* picture = lane.picture.load(std::memory_order_seq_cst);
+    const uint32_t serial = picture != nullptr ? picture->serial : 0;
+    if (serial != send.pictureSerial) {
+        send.pictureSerial = serial;
+        send.orderedFrame = 0;
+        send.flightBytes = 0;
+        if (picture != nullptr) {
+            ReportWatch freshWatch;
+            freshWatch.start(nowUs, CAST_INITIAL_RTT_US);
+            send.schedule = FrameSchedule(picture->limits, send.lastFrame, freshWatch);
+            send.feedback =
+                cast::CastFeedbackAdapter(lane.videoSsrc, picture->limits.bitrate.frameIntervalUs);
+            send.mediaStarted = true;
+        }
+    } else if (!send.mediaStarted) {
+        send.schedule.start(nowUs, CAST_INITIAL_RTT_US);
+        send.mediaStarted = true;
+    }
+
+    const uint32_t gen = lane.metrics.generation.load(std::memory_order_acquire);
+    if (gen != 0 && gen != send.lastMetricsGen) {
+        send.lastMetricsGen = gen;
+        cast::ReceiverPaceReading reading;
+        reading.decodeUs = lane.metrics.decodeUs.load(std::memory_order_relaxed);
+        reading.bufferUs = lane.metrics.bufferUs.load(std::memory_order_relaxed);
+        reading.fpsMilli = lane.metrics.fpsMilli.load(std::memory_order_relaxed);
+        reading.framesDropped = lane.metrics.framesDropped.load(std::memory_order_relaxed);
+        reading.generation = gen;
+        const uint32_t sentFps = lane.status.sentFrames.inLastSecond(nowUs);
+        send.feedback.onReceiverMetrics(reading, sentFps, nowUs, send.schedule);
+    }
 }
 
 void ScreenSender::apply(ScreenLane& lane, const LifeEffects& effects) noexcept {
@@ -301,6 +459,73 @@ void ScreenSender::publishStatus(ScreenLane& lane) noexcept {
     lane.status.behind.store(send.pictureSerial != 0 && pace.slowed(), std::memory_order_relaxed);
 }
 
+void ScreenSender::publishCastStatus(CastLane& lane) noexcept {
+    const CastSendState& send = lane.send.get();
+    const uint64_t nowUs = lane.clockUs(Clock::now());
+    lane.status.bitsPerSecond.store(
+        send.pictureSerial != 0 ? send.schedule.controller().bitsPerSecond() : 0,
+        std::memory_order_relaxed);
+    lane.status.roundTripUs.store(send.schedule.controller().roundTripUs().value_or(0),
+                                  std::memory_order_relaxed);
+    lane.status.lossPerMillion.store(
+        static_cast<uint32_t>(send.schedule.controller().lossRate(nowUs) * MILLION),
+        std::memory_order_relaxed);
+    const ViewerPace& pace = send.schedule.pace();
+    const uint32_t intervalUs = pace.intervalUs();
+    lane.status.orderedFps.store(send.pictureSerial != 0 ? (SECOND_US + intervalUs / 2) / intervalUs
+                                                         : 0,
+                                 std::memory_order_relaxed);
+    lane.status.behind.store(send.pictureSerial != 0 && pace.slowed(), std::memory_order_relaxed);
+}
+
+// ---- Cast DTLS & RTCP SR -----------------------------------------------------------
+
+void ScreenSender::sendCastDtls(CastLane& lane) noexcept {
+    const MediaAddress to = lane.nominated.load(std::memory_order_acquire);
+    while (const DtlsDatagram* pkt = lane.dtlsOutbound.front()) {
+        if (to.port != 0 && pkt->size > 0 && pkt->size <= MEDIA_DATAGRAM_MAX_BYTES) {
+            addRaw(to, pkt->span(), &lane);
+        }
+        lane.dtlsOutbound.release();
+    }
+    flush();
+}
+
+void ScreenSender::sendCastSr(CastLane& lane, net::SrtpSession& sealer, const MediaAddress& to,
+                              uint64_t nowUs) noexcept {
+    CastSendState& send = lane.send.get();
+    if (send.lastSrUs != 0 && nowUs < send.lastSrUs + CAST_SR_INTERVAL_US) return;
+    send.lastSrUs = nowUs;
+
+    const auto emitSr = [&](uint32_t ssrc, uint32_t rtpTs, uint32_t pkts, uint32_t octets) {
+        std::span<uint8_t> outBuf(buffers_[batched_]);
+        cast::SenderReportInfo info;
+        info.ssrc = ssrc;
+        info.ntpTime = cast::unixUsToNtp(lane.ntpEpochAtStartUs + nowUs);
+        info.rtpTimestamp = rtpTs;
+        info.packetCount = pkts;
+        info.octetCount = octets;
+        info.cname = lane.cname;
+        const size_t plainLen = cast::encodeSenderReportWithSdes(
+            info, outBuf.first(outBuf.size() - net::SrtpSession::MAX_SRTCP_OVERHEAD_BYTES));
+        if (plainLen == 0) return;
+        const size_t sealedLen = sealer.protectRtcp(outBuf, plainLen);
+        if (sealedLen == 0) return;
+        batch_[batched_] = {to, outBuf.first(sealedLen)};
+        batched_++;
+        lane.status.bytesSent.fetch_add(sealedLen, std::memory_order_relaxed);
+        count(shared_.counters.bytesSent, sealedLen);
+        if (batched_ == BATCH) flush();
+    };
+
+    emitSr(lane.videoSsrc, send.videoPkt.rtpTimestampFor(nowUs), send.videoPkt.packetsSent(),
+           send.videoPkt.octetsSent());
+    if (lane.hasAudio && send.hasAudioSent) {
+        emitSr(lane.audioSsrc, send.audioPkt.rtpTimestampFor(nowUs), send.audioPkt.packetsSent(),
+               send.audioPkt.octetsSent());
+    }
+}
+
 // ---- sound -------------------------------------------------------------------------
 
 void ScreenSender::sendSound(ScreenLane& lane) noexcept {
@@ -324,6 +549,45 @@ void ScreenSender::sendSound(ScreenLane& lane) noexcept {
                 send.soundSeq++;
                 send.previousSound = *packet;
                 count(shared_.counters.soundPacketsSent);
+            }
+        }
+        lane.sound.release();
+    }
+    flush();
+}
+
+void ScreenSender::sendCastSound(CastLane& lane, net::SrtpSession& sealer,
+                                 const MediaAddress& to) noexcept {
+    CastSendState& send = lane.send.get();
+    const bool wanted = lane.hasAudio && lane.soundOn.load(std::memory_order_seq_cst);
+    while (const SoundPacket* packet = lane.sound.front()) {
+        if (wanted) {
+            const uint64_t nowUs = lane.clockUs(Clock::now());
+            const uint64_t captureUs = lane.clockUs(packet->capturedAt);
+            const bool talkspurt =
+                !send.hasAudioSent ||
+                (nowUs > send.lastAudioSendUs + uint64_t{lane.audioPtimeMs} * 2500ULL);
+            std::span<uint8_t> outBuf(buffers_[batched_]);
+            const uint16_t twccBefore = send.twccSeq;
+            const size_t plainLen = send.audioPkt.packetize(
+                packet->packet(), captureUs, talkspurt, send.twccSeq,
+                outBuf.first(outBuf.size() - net::SrtpSession::MAX_SRTP_OVERHEAD_BYTES));
+            if (plainLen > 0) {
+                const size_t sealedLen = sealer.protectRtp(outBuf, plainLen);
+                if (sealedLen > 0) {
+                    send.feedback.onPacketSent(twccBefore, 0, false,
+                                               static_cast<uint32_t>(sealedLen), nowUs);
+                    send.hasAudioSent = true;
+                    send.lastAudioSendUs = nowUs;
+                    batch_[batched_] = {to, outBuf.first(sealedLen)};
+                    batched_++;
+                    lane.status.bytesSent.fetch_add(sealedLen, std::memory_order_relaxed);
+                    count(shared_.counters.bytesSent, sealedLen);
+                    count(shared_.counters.soundPacketsSent);
+                    if (batched_ == BATCH) flush();
+                } else {
+                    count(shared_.counters.datagramsNotSent);
+                }
             }
         }
         lane.sound.release();
@@ -403,8 +667,36 @@ void ScreenSender::continueFlight(ScreenLane& lane, LanePicture& picture) noexce
         }
         pf.nextBurstAt = pf.startAt + std::chrono::microseconds(
                                           SendController::flightOffsetUs(pf.bytesSent, pf.paceBps));
-        serveOthers(lane);
+        serveOthers(&lane, nullptr);
     }
+}
+
+void ScreenSender::answerCastPicture(CastLane& lane, LanePicture& picture, net::SrtpSession& sealer,
+                                     const MediaAddress& to) noexcept {
+    CastSendState& send = lane.send.get();
+    switch (picture.link.answer()) {
+    case PictureLink::Answer::None:
+        return;
+    case PictureLink::Answer::Cannot:
+        send.schedule.controller().restart();
+        return;
+    case PictureLink::Answer::TooLarge:
+        refuseCast(lane, picture, SendController::Refused::TooLarge);
+        return;
+    case PictureLink::Answer::Empty:
+        refuseCast(lane, picture, SendController::Refused::Empty);
+        return;
+    case PictureLink::Answer::LeftOut:
+        leaveOutCast(lane, picture);
+        return;
+    case PictureLink::Answer::Picture:
+        break;
+    }
+    const PictureRing::Cell* cell = picture.link.ring().next();
+    if (cell == nullptr) return;
+    sendCastFrame(lane, picture, *cell, sealer, to);
+    lane.status.encodeUs.store(cell->encodeUs, std::memory_order_relaxed);
+    picture.link.ring().take();
 }
 
 void ScreenSender::orderPicture(ScreenLane& lane, LanePicture& picture) noexcept {
@@ -431,8 +723,37 @@ void ScreenSender::orderPicture(ScreenLane& lane, LanePicture& picture) noexcept
     picture.link.offer(orderFrom(order, send.schedule.controller().bitsPerSecond()));
 }
 
+void ScreenSender::orderCastPicture(CastLane& lane, LanePicture& picture) noexcept {
+    CastSendState& send = lane.send.get();
+    const auto none = [&] {
+        if (picture.link.withdraw()) send.orderedFrame = 0;
+    };
+    if (send.schedule.controller().encoderFailed()) return none();
+    const uint64_t nowUs = lane.clockUs(Clock::now());
+    const FrameSchedule::Due due =
+        send.feedback.nextDue(send.schedule, static_cast<uint32_t>(cast::RTP_MAX_DATAGRAM_BYTES),
+                              picture.link.blocked(), nowUs);
+    send.askAgainUs = due.askAgainUs;
+    const FrameOrder& order = due.order;
+    if (order.kind == FrameKind::Skip) return none();
+    if (order.frame != send.orderedFrame) {
+        send.orderedFrame = order.frame;
+        send.orderedUs = nowUs;
+    }
+    send.flightBytes = order.targetBytes + order.targetBytes / 8;
+    picture.link.offer(orderFrom(order, send.schedule.controller().bitsPerSecond()));
+}
+
 void ScreenSender::refuse(ScreenLane& lane, LanePicture& picture,
                           SendController::Refused why) noexcept {
+    SendController& controller = lane.send.get().schedule.controller();
+    controller.onFrameRefused(why, lane.clockUs(Clock::now()));
+    count(shared_.counters.framesSkipped);
+    if (controller.encoderFailed()) picture.link.giveUp();
+}
+
+void ScreenSender::refuseCast(CastLane& lane, LanePicture& picture,
+                              SendController::Refused why) noexcept {
     SendController& controller = lane.send.get().schedule.controller();
     controller.onFrameRefused(why, lane.clockUs(Clock::now()));
     count(shared_.counters.framesSkipped);
@@ -447,11 +768,21 @@ void ScreenSender::leaveOut(ScreenLane& lane, LanePicture& picture) noexcept {
     if (send.schedule.controller().encoderFailed()) picture.link.giveUp();
 }
 
+void ScreenSender::leaveOutCast(CastLane& lane, LanePicture& picture) noexcept {
+    CastSendState& send = lane.send.get();
+    send.schedule.onFrameLeftOut(lane.clockUs(Clock::now()));
+    send.orderedFrame = 0;
+    count(shared_.counters.framesSkipped);
+    if (send.schedule.controller().encoderFailed()) picture.link.giveUp();
+}
 void ScreenSender::sizeSendBuffer() noexcept {
     size_t wanted = 0;
     for (const auto& slot : shared_.table) {
         ScreenLane* lane = slot.load(std::memory_order_seq_cst);
         if (lane != nullptr) wanted += 2 * lane->send.get().flightBytes;
+    }
+    if (CastLane* cast = shared_.cast.load(std::memory_order_seq_cst)) {
+        wanted += 2 * cast->send.get().flightBytes;
     }
     wanted = std::max(wanted, SEND_BUFFER_MIN);
     // Rates move all the time; the system is asked when it matters.
@@ -524,7 +855,7 @@ void ScreenSender::sendFrame(ScreenLane& lane, LanePicture& picture,
         for (uint32_t shard = 0; shard < totalShards; shard++) {
             sendShard(lane, flight, shard);
             lastOfFlight = send.lastPacketNumber;
-            if (batched_ == 0) serveOthers(lane);
+            if (batched_ == 0) serveOthers(&lane, nullptr);
         }
         flush();
         finishFlight(lane, picture, cell, flight.plan, flight.parityShards, startUs, lastOfFlight,
@@ -555,8 +886,107 @@ void ScreenSender::sendFrame(ScreenLane& lane, LanePicture& picture,
         startAt + std::chrono::microseconds(SendController::flightOffsetUs(bytesSent, paceBps));
     paced.lastPacketNumber = lastOfFlight;
     send.pacedFlight = paced;
-    serveOthers(lane);
+    serveOthers(&lane, nullptr);
     continueFlight(lane, picture);
+}
+
+void ScreenSender::sendCastFrame(CastLane& lane, LanePicture& picture,
+                                 const PictureRing::Cell& cell, net::SrtpSession& sealer,
+                                 const MediaAddress& to) noexcept {
+    CastSendState& send = lane.send.get();
+    const uint64_t startUs = lane.clockUs(Clock::now());
+    const uint64_t captureUs = lane.clockUs(cell.capturedAt);
+    const bool keyframe = cell.refFrame == 0;
+
+    struct EmitCtx {
+        ScreenSender* self;
+        CastLane* lane;
+        CastSendState* send;
+        net::SrtpSession* sealer;
+        MediaAddress to;
+        uint32_t frame;
+        uint64_t startUs;
+        uint32_t totalWireBytes = 0;
+        uint16_t lastTwcc = 0;
+        uint32_t sentCount = 0;
+    };
+    EmitCtx ctx{this, &lane, &send, &sealer, to, cell.frame, startUs};
+
+    const auto onPacket = [](void* rawCtx, const cast::EmittedRtpPacket& packet) noexcept {
+        auto* c = static_cast<EmitCtx*>(rawCtx);
+        std::span<uint8_t> outBuf(c->self->buffers_[c->self->batched_]);
+        if (packet.bytes.size() + net::SrtpSession::MAX_SRTP_OVERHEAD_BYTES > outBuf.size()) {
+            count(c->self->shared_.counters.datagramsNotSent);
+            return;
+        }
+        std::copy(packet.bytes.begin(), packet.bytes.end(), outBuf.begin());
+        uint32_t roc = 0;
+        const size_t sealedLen = c->sealer->protectRtp(outBuf, packet.bytes.size(), &roc);
+        if (sealedLen == 0) {
+            count(c->self->shared_.counters.datagramsNotSent);
+            return;
+        }
+
+        // Save unprotected RTP packet + ROC for at-most-once NACK retransmission.
+        CastSendState::RetransmitSlot& slot =
+            c->send->retransmit[packet.rtpSeq % CastSendState::RETRANSMIT_RING];
+        std::copy(packet.bytes.begin(), packet.bytes.end(), slot.plain.begin());
+        slot.plainLen = static_cast<uint16_t>(packet.bytes.size());
+        slot.rtpSeq = packet.rtpSeq;
+        slot.twccOffset = static_cast<uint16_t>(packet.twccOffset);
+        slot.roc = roc;
+        slot.sentAtUs = c->startUs;
+        slot.valid = true;
+        slot.retransmitted = false;
+
+        c->send->feedback.onPacketSent(packet.twccSeq, c->frame, true,
+                                       static_cast<uint32_t>(sealedLen), c->startUs);
+        c->totalWireBytes += static_cast<uint32_t>(sealedLen);
+        c->lastTwcc = packet.twccSeq;
+        c->sentCount++;
+
+        c->self->batch_[c->self->batched_] = {c->to, outBuf.first(sealedLen)};
+        c->self->batched_++;
+        c->lane->status.bytesSent.fetch_add(sealedLen, std::memory_order_relaxed);
+        count(c->self->shared_.counters.bytesSent, sealedLen);
+        if (c->self->batched_ == BATCH) {
+            c->self->flush();
+            c->self->serveOthers(nullptr, c->lane);
+        }
+    };
+
+    const uint32_t emitted = send.videoPkt.packetize(cell.annexB(), captureUs, send.twccSeq,
+                                                     send.rtpScratch, onPacket, &ctx);
+    flush();
+    if (emitted == 0 || ctx.sentCount == 0) {
+        refuseCast(lane, picture, SendController::Refused::Empty);
+        return;
+    }
+
+    // Build SentFlight with average wire datagram size so PathEstimator measures real
+    // WebRTC wire capacity accurately.
+    const uint32_t avgWire = ctx.totalWireBytes / ctx.sentCount;
+    const auto overhead = static_cast<uint32_t>(MEDIA_OVERHEAD_BYTES + VIDEO_HEADER_BYTES);
+    SentFlight sent;
+    sent.frame = cell.frame;
+    sent.refFrame = cell.refFrame;
+    sent.plan.frameBytes = ctx.totalWireBytes;
+    sent.plan.dataShards = ctx.sentCount;
+    sent.plan.shardBytes = avgWire > overhead ? avgWire - overhead : avgWire;
+    sent.plan.blocks = 1;
+    sent.parityShards = 0;
+    sent.firstSendUs = startUs;
+    sent.lastPacketNumber = ctx.lastTwcc;
+
+    send.schedule.onFrameSent(sent, cell.changed, send.orderedUs, captureUs);
+    send.feedback.onFrameFinished(cell.frame, ctx.sentCount, ctx.lastTwcc, keyframe, startUs);
+    send.lastFrame = cell.frame;
+    const uint64_t sentUs = lane.clockUs(Clock::now());
+    lane.status.sentFrames.onFrameSent(sentUs, ctx.totalWireBytes);
+
+    count(shared_.counters.framesSent);
+    if (keyframe) count(shared_.counters.keyframesSent);
+    lane.status.framesSent.fetch_add(1, std::memory_order_relaxed);
 }
 
 void ScreenSender::sendRepair(ScreenLane& lane, const RepairOrder& order) noexcept {
@@ -579,7 +1009,7 @@ void ScreenSender::sendRepair(ScreenLane& lane, const RepairOrder& order) noexce
         for (uint32_t i = 0; i < run.count; i++) {
             addParity(lane, flight, block, run.firstRow + i);
             count(shared_.counters.repairShardsSent);
-            if (batched_ == 0) serveOthers(lane);
+            if (batched_ == 0) serveOthers(&lane, nullptr);
         }
     }
     flush();
@@ -646,6 +1076,19 @@ void ScreenSender::addTo(ScreenLane& lane, const MediaAddress& to, size_t messag
     batch_[batched_] = {to, datagram};
     batched_++;
     lane.status.bytesSent.fetch_add(datagram.size(), std::memory_order_relaxed);
+    count(shared_.counters.bytesSent, datagram.size());
+    if (batched_ == BATCH) flush();
+}
+
+void ScreenSender::addRaw(const MediaAddress& to, std::span<const uint8_t> datagram,
+                          CastLane* castStatusLane) noexcept {
+    if (datagram.empty() || datagram.size() > MEDIA_DATAGRAM_MAX_BYTES) return;
+    std::copy(datagram.begin(), datagram.end(), buffers_[batched_].begin());
+    batch_[batched_] = {to, std::span(buffers_[batched_]).first(datagram.size())};
+    batched_++;
+    if (castStatusLane != nullptr) {
+        castStatusLane->status.bytesSent.fetch_add(datagram.size(), std::memory_order_relaxed);
+    }
     count(shared_.counters.bytesSent, datagram.size());
     if (batched_ == BATCH) flush();
 }

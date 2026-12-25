@@ -34,6 +34,8 @@ struct Habits {
     bool launches = true;
     bool offers = true;
     bool oldTls = false; // 1.2, which can change certificates on a link that is up
+    std::string offerSdp = "v=0 from the TV";
+    std::function<void(const std::string&)> onAnswer;
 };
 
 class FakeTv {
@@ -54,10 +56,12 @@ class FakeTv {
     void cutLink();  // once what it says is out
     void goSilent(); // the link stays, and nothing more is heard or said
     void say(Bytes raw);
+    void sendMetrics(std::string metricsJson);
     void renegotiate();
 
     // What it was told, in order: "platform:LAUNCH", "dish:STREAM_START".
     std::vector<std::string> told() const;
+    bool sawFailedStop() const noexcept { return sawFailedStop_.load(); }
     int questions() const noexcept { return questions_.load(); } // who is there, on mDNS
     int links() const noexcept { return links_.load(); }
     int hellos() const noexcept { return hellos_.load(); } // handshakes a link began
@@ -84,7 +88,8 @@ class FakeTv {
 
     void hear(const CastMessage& message);
     void hearPlatform(const std::string& type, const std::string& request);
-    void hearReceiver(const std::string& type, const std::string& request, bool failed);
+    void hearReceiver(const std::string& type, const std::string& request, const std::string& sdp,
+                      bool failed);
     void prove(ByteView challenge);
     void start(const std::string& request);
     void endStream(const std::string& reason);
@@ -117,6 +122,7 @@ class FakeTv {
     std::atomic<int> questions_{0};
     std::atomic<int> links_{0};
     std::atomic<int> hellos_{0};
+    std::atomic<bool> sawFailedStop_{false};
     mutable std::mutex mutex_;
     std::vector<std::function<void()>> jobs_;
     std::vector<std::string> told_;

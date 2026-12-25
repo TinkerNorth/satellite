@@ -2,6 +2,9 @@
 // The two threads of the media lane allocate nothing, free nothing and log nothing
 // while a stream is in full flow: counted, on those threads, under the whole of the
 // screen's host with real sockets, loss, repairs and sound.
+#include "app/cast_media_bridge.h"
+#include "cast_loopback.h"
+#include "cast_webrtc_peer.h"
 #include "screen_host_fixture.h"
 
 #include <cstdlib>
@@ -302,6 +305,64 @@ void testFullFlow() {
     EXPECT_EQ(tv.viewer->wrongFrames.load(), 0U);
 }
 
+void testCastWebRtcFlow() {
+    TEST("live Cast WebRTC flow (SRTP H.264 + Opus + RTCP TWCC/NACK/PLI): zero heap calls on "
+         "hot threads");
+    using namespace satellite::cast;
+    using namespace satellite::cast::test;
+    const Keys keys;
+    const uint16_t mdnsPort = quietPort();
+    const auto bridge = std::make_shared<CastMediaBridge>();
+    CastControl control(loopbackSetup(Proof(keys).anchors(), mdnsPort, bridge));
+    ScreenHostFixture host({}, {}, &control, bridge);
+    host.screen.start();
+
+    CastWebRtcPeer peer;
+    Habits habits;
+    habits.offerSdp = peer.offerSdp();
+    habits.onAnswer = [&peer](const std::string& sdp) { peer.onAnswer(sdp); };
+    FakeTv tv(keys, mdnsPort, habits);
+
+    ScreenDevice controller(host, "hot-cast");
+    std::vector<CastDevice> found;
+    EXPECT(waitUntil([&] {
+        found = host.screen.castTargets(0).found;
+        return !found.empty();
+    }));
+    if (found.empty()) return;
+    EXPECT(controller.ask(controller.elsewhere(PictureTarget::Cast, SoundTarget::Picture,
+                                               found[0].target)) == ScreenAnswer::Ok);
+    EXPECT(waitUntil([&] {
+        return peer.dtlsEstablished.load() && peer.videoFrames.load() >= 15 &&
+               peer.audioPackets.load() >= 10;
+    }));
+
+    const uint32_t framesBefore = peer.videoFrames.load();
+    const uint32_t audioBefore = peer.audioPackets.load();
+    host.socket.sends = 0;
+    host.socket.receives = 0;
+    heapCalls = 0;
+    host.log.fromTheLane = 0;
+    counting = true;
+
+    peer.triggerDropAndNack(false);
+    peer.triggerPli();
+    EXPECT(waitUntil([&] {
+        return peer.videoFrames.load() >= framesBefore + 60 &&
+               peer.audioPackets.load() >= audioBefore + 30 && peer.nackRepaired.load() >= 1;
+    }));
+
+    counting = false;
+    EXPECT_TELLING(heapCalls == 0, heapCalls << " calls during Cast WebRTC in " << host.socket.sends
+                                             << " sends and " << host.socket.receives
+                                             << " receives");
+    EXPECT_EQ(host.log.fromTheLane.load(), 0U);
+    EXPECT_EQ(peer.unprotectFailures.load(), 0U);
+    EXPECT(host.socket.sends > 60 && host.socket.receives > 10);
+    host.screen.stopShowing();
+    peer.stop();
+}
+
 } // namespace
 
 int main() {
@@ -309,5 +370,6 @@ int main() {
     return satellite::test::runMain("test_screen_hot_threads", [] {
         testTheCount();
         testFullFlow();
+        testCastWebRtcFlow();
     });
 }

@@ -141,7 +141,8 @@ StreamFigures readFigures(const Json& said) {
             wholeNumber<uint64_t>(metrics, "framesDropped"),
             wholeNumber<uint32_t>(metrics, "frameWidth"),
             wholeNumber<uint32_t>(metrics, "frameHeight"),
-            jsonStr(metrics, "codec")};
+            jsonStr(metrics, "codec"),
+            wholeNumber<uint64_t>(metrics, "framesDecoded")};
 }
 
 template <typename What>

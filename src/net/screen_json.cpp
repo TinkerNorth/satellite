@@ -348,6 +348,7 @@ JsonOut castFiguresJson(const cast::StreamFigures& figures) {
     putKnown(j, "bufferMs", figures.bufferMs);
     putKnown(j, "roundTripMs", figures.roundTripMs);
     putKnown(j, "framesDropped", figures.framesDropped);
+    putKnown(j, "framesDecoded", figures.framesDecoded);
     putKnown(j, "width", figures.width);
     putKnown(j, "height", figures.height);
     return j;
@@ -360,7 +361,20 @@ JsonOut castPictureJson(const CastPicture& picture) {
         j["display"]["width"] = picture.display->width;
         j["display"]["height"] = picture.display->height;
     }
-    j["figures"] = castFiguresJson(picture.figures);
+    JsonOut figures = castFiguresJson(picture.figures);
+    if (picture.sender) {
+        const CastSenderFigures& s = *picture.sender;
+        figures["bitsPerSecond"] = s.bitsPerSecond;
+        figures["roundTripUs"] = s.roundTripUs;
+        figures["lossPerMillion"] = s.lossPerMillion;
+        figures["framesSent"] = s.framesSent;
+        figures["bytesSent"] = s.bytesSent;
+        figures["encodeUs"] = s.encodeUs;
+        figures["sentFps"] = s.sentFps;
+        figures["orderedFps"] = s.orderedFps;
+        figures["behind"] = s.behind;
+    }
+    j["figures"] = std::move(figures);
     return j;
 }
 

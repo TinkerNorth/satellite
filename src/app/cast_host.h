@@ -4,6 +4,7 @@
 // behind adapters/cast/cast_control.h.
 #pragma once
 
+#include "core/cast/cast_media_port.h"
 #include "core/screen/cast_port.h"
 
 #include <memory>
@@ -11,7 +12,9 @@
 
 namespace satellite::cast {
 
-// Null where this version has none.
-std::unique_ptr<screen::ICastPort> castPort(std::string_view version);
+// Null where no media sender is wired. `media` is the shared WebRTC media sender
+// (CastMediaBridge) connected to ScreenService's shared UDP lane.
+std::unique_ptr<screen::ICastPort> castPort(std::string_view version,
+                                            std::shared_ptr<ICastMedia> media = nullptr);
 
 } // namespace satellite::cast

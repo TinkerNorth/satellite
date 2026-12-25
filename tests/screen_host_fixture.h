@@ -431,10 +431,12 @@ struct ScreenHostFixture {
     ScreenService screen;
 
     explicit ScreenHostFixture(const ScreenSettings& settings = {}, const ScreenWaits& waits = {},
-                               ICastPort* realCast = nullptr)
+                               ICastPort* realCast = nullptr,
+                               std::shared_ptr<cast::CastMediaBridge> castMedia = nullptr)
         : sessions(gamepad, client, log),
           screen({picture, sound, apps, realCast != nullptr ? *realCast : cast, keepAwake, socket},
-                 orOwn(settings), sessions, epoch, log, fastestGfKernel().multiplyAdd, waits) {
+                 orOwn(settings), sessions, epoch, log, fastestGfKernel().multiplyAdd, waits,
+                 std::move(castMedia)) {
         SessionService::ScreenHost host;
         host.support = [this] { return screen.mediaSupport(); };
         host.allowed = orOwn(settings).allowed;

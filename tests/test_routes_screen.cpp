@@ -408,7 +408,7 @@ void testCastForTheOperator() {
     picture.figures.framesDropped = 0;
     pc.host.cast.show(picture);
     operatorReads(tv + R"("stalled","figures":{"framesPerSecond":59.5,"framesDropped":0}},)");
-    picture.figures = {30.0, 4.25, 12.5, 8.0, 7, 1920, 1080, "canary/codec"};
+    picture.figures = {30.0, 4.25, 12.5, 8.0, 7, 1920, 1080, "canary/codec", std::nullopt};
     pc.host.cast.show(picture);
     const std::string numbers = R"("framesPerSecond":30.0,"decodeMs":4.25,"bufferMs":12.5,)"
                                 R"("roundTripMs":8.0,"framesDropped":7,"width":1920,)"

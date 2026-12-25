@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 // The media lane in motion: one socket, a send thread, a receive thread and the
-// fixed table of streams both read without a lock. One control thread at a time
-// opens, changes and closes streams; docs/ARCHITECTURE.md, "Screen", says who owns
-// each object.
+// fixed table of streams (plus an optional active Cast WebRTC lane) both read
+// without a lock. One control thread at a time opens, changes and closes streams;
+// docs/ARCHITECTURE.md, "Screen", says who owns each object.
 #pragma once
 
 #include "core/screen/gf256.h"
+#include "net/cast_lane.h"
 #include "net/screen_lane.h"
 #include "net/timed_wake.h"
 
@@ -40,8 +41,8 @@ using LaneTable = std::array<std::atomic<ScreenLane*>, MAX_LANES>;
 
 class ScreenLanes {
   public:
-    // `changed` runs on the send thread when a stream closed or sends to another
-    // address: it signals.
+    // `changed` runs on the hot threads when a stream closed, sends to another
+    // address, or has incoming Cast DTLS bytes: it only signals.
     ScreenLanes(IMediaSocket& socket, GfMultiplyAdd parityKernel, PictureLink::Wake changed);
     ~ScreenLanes();
     ScreenLanes(const ScreenLanes&) = delete;
@@ -67,13 +68,26 @@ class ScreenLanes {
     PictureLink* setPicture(uint32_t streamId, IPicturePort& port, const SendLimits& limits);
     void clearPicture(uint32_t streamId);
 
+    // ---- Cast WebRTC lane sharing the same UDP port ----------------------------
+    CastLane* openCast(const CastLaneSetup& setup);
+    CastLane* cast() const noexcept { return castOwned_.lane.get(); }
+    bool hasCast() const noexcept { return castOwned_.lane != nullptr; }
+    void installCastSrtp(std::unique_ptr<net::SrtpSession> sealer,
+                         std::unique_ptr<net::SrtpSession> opener);
+    PictureLink* setCastPicture(IPicturePort& port, const SendLimits& limits);
+    void clearCastPicture();
+    void setCastSound(bool on) noexcept;
+    void updateCastMetrics(uint32_t decodeUs, uint32_t bufferUs, uint32_t fpsMilli,
+                           uint64_t framesDropped) noexcept;
+    void dropCast();
+
     struct Closed {
         uint32_t streamId = 0;
         EndReason reason = EndReason::None;
     };
     // The streams that closed and were not forgotten yet.
     std::vector<Closed> closed() const;
-    // The proven addresses of the streams in the table.
+    // The proven addresses of the streams in the table (including Cast nominated peer).
     std::vector<MediaAddress> destinations() const;
     // Takes a stream out of the table, closed or not. Whatever fills it, a picture
     // pipeline or a sound feed, was stopped before.
@@ -103,6 +117,12 @@ class ScreenLanes {
         std::shared_ptr<ScreenLane> lane;
         std::shared_ptr<LanePicture> picture;
     };
+    struct OwnedCast {
+        std::shared_ptr<CastLane> lane;
+        std::shared_ptr<LanePicture> picture;
+        std::shared_ptr<net::SrtpSession> sealer;
+        std::shared_ptr<net::SrtpSession> opener;
+    };
     Owned* ownedOf(uint32_t streamId) noexcept;
 
     IMediaSocket& socket_;
@@ -110,7 +130,8 @@ class ScreenLanes {
     PictureLink::Wake changed_;
 
     LaneTable table_{};
-    LaneInboundRing inbound_;
+    std::atomic<CastLane*> castLane_{nullptr};
+    std::unique_ptr<LaneInboundRing> inbound_;
     LaneCounters counters_;
     TimedWake senderWake_;
     PassCount senderPass_;
@@ -119,6 +140,7 @@ class ScreenLanes {
 
     // The control thread's own.
     std::array<Owned, MAX_LANES> owned_;
+    OwnedCast castOwned_;
     std::vector<Retired> retired_;
     uint32_t nextSerial_ = 1;
 

@@ -168,6 +168,9 @@ void FakeTv::say(Bytes raw) {
         send();
     });
 }
+void FakeTv::sendMetrics(std::string metricsJson) {
+    post([this, body = std::move(metricsJson)] { sayToAll(transport(), DISH_NAMESPACE, body); });
+}
 void FakeTv::renegotiate() {
     post([this] {
         if (!link_) return;
@@ -315,7 +318,7 @@ void FakeTv::hear(const CastMessage& message) {
     } else if (message.nameSpace == PLATFORM_NAMESPACE) {
         hearPlatform(type, id.dump());
     } else if (message.nameSpace == DISH_NAMESPACE && message.destination == transport()) {
-        hearReceiver(type, id.dump(), jsonStr(body, "reason") == "failed");
+        hearReceiver(type, id.dump(), jsonStr(body, "sdp"), jsonStr(body, "reason") == "failed");
     }
 }
 
@@ -351,12 +354,14 @@ void FakeTv::hearPlatform(const std::string& type, const std::string& request) {
     }
 }
 
-void FakeTv::hearReceiver(const std::string& type, const std::string& request, bool failed) {
+void FakeTv::hearReceiver(const std::string& type, const std::string& request,
+                          const std::string& sdp, bool failed) {
     if (type == "PING") {
         sayReceiverStatus();
     } else if (type == "STREAM_START") {
         start(request);
     } else if (type == "STREAM_ANSWER") {
+        if (habits_.onAnswer) habits_.onAnswer(sdp);
         stage_ = "live";
         sayReceiverStatus();
     } else if (type == "STREAM_STATS") {
@@ -364,6 +369,7 @@ void FakeTv::hearReceiver(const std::string& type, const std::string& request, b
                  R"({"type":"STREAM_METRICS","requestId":)" + request +
                      R"(,"metrics":{"fps":59.9,"width":1920,"height":1080,"codec":"video/H264"}})");
     } else if (type == "STOP" && failed) {
+        sawFailedStop_.store(true);
         endStream("sender-failed");
     } else if (type == "STOP") {
         closeApp();
@@ -377,8 +383,10 @@ void FakeTv::start(const std::string& request) {
     sayReceiverStatus();
     if (!habits_.offers) return;
     sayToAll(transport(), DISH_NAMESPACE,
-             R"({"type":"STREAM_OFFER","sdp":"v=0 from the TV","sessionId":")" + stream_ +
-                 R"(","requestId":)" + request + "}");
+             jsonDump({{"type", "STREAM_OFFER"},
+                       {"sdp", habits_.offerSdp},
+                       {"sessionId", stream_},
+                       {"requestId", Json::parse(request, nullptr, false)}}));
     sayToAll(transport(), DISH_NAMESPACE,
              R"({"type":"STREAM_ICE","candidate":"candidate:1","sdpMid":"0","sessionId":")" +
                  stream_ + R"("})");

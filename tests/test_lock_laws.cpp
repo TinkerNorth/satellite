@@ -63,8 +63,10 @@
 #include <utility>
 #include <vector>
 
-#include "core/role_owned.h"
+#include "app/cast_media_bridge.h"
 #include "cast_loopback.h"
+#include "cast_webrtc_peer.h"
+#include "core/role_owned.h"
 #include "screen_host_fixture.h"
 #include "test_util.h"
 
@@ -1752,8 +1754,9 @@ void runTheScreen() {
     EXPECT(waitUntil([&] { return host.socket.port() == 0; }));
 }
 
-// The same screen with the real Cast port: a TV is found and proves what it is, a picture
-// goes there, its sound is turned off, and the TV is cut off.
+// The same screen with the real Cast port and real WebRTC media sender: a TV is found
+// and proves what it is, live SRTP video & Opus audio flow over shared UDP 9880 with RTCP
+// feedback, sound is turned off, and the TV is cut off.
 void runTheCastSender() {
     using namespace satellite::cast;
     using namespace satellite::cast::test;
@@ -1762,14 +1765,20 @@ void runTheCastSender() {
     const ScopedThreadRole starter(ThreadRole::Gui); // it stops the service as well
     const Keys keys;
     const uint16_t mdnsPort = quietPort();
-    const auto media = std::make_shared<RecordedMedia>();
+    const auto media = std::make_shared<CastMediaBridge>();
     CastControl control(loopbackSetup(Proof(keys).anchors(), mdnsPort, media));
-    ScreenHostFixture host({}, {}, &control);
+    ScreenHostFixture host({}, {}, &control, media);
     host.screen.start();
-    FakeTv tv(keys, mdnsPort);
+
+    CastWebRtcPeer peer;
+    Habits habits;
+    habits.offerSdp = peer.offerSdp();
+    habits.onAnswer = [&peer](const std::string& sdp) { peer.onAnswer(sdp); };
+    FakeTv tv(keys, mdnsPort, habits);
+
     const ScopedThreadRole role(ThreadRole::HttpClient);
     ScreenDevice phone(host, "law-sender");
-    TEST("cast law: a TV is found, shows the picture, and is lost");
+    TEST("cast law: a TV is found, streams live WebRTC video/audio, and is lost");
     std::vector<CastDevice> found;
     EXPECT(waitUntil([&] {
         found = host.screen.castTargets(0).found;
@@ -1781,17 +1790,18 @@ void runTheCastSender() {
                ScreenAnswer::Ok;
     };
     EXPECT(show(SoundTarget::Picture));
-    EXPECT(waitUntil([&] { return media->given().size() == 2; }));
-    const auto answer = [&] { media->listener()->answer(found[0].ref, "s-1", "v=0 from the PC"); };
-    std::thread(answer).join(); // on a thread of the media's, as it will come
     EXPECT(waitUntil([&] {
         const std::optional<CastPicture> picture = host.screen.overview().castPicture;
-        return picture && picture->standing == CastStanding::Showing;
+        return picture && picture->standing == CastStanding::Showing &&
+               peer.videoFrames.load() >= 15 && peer.audioPackets.load() >= 10;
     }));
+    peer.triggerDropAndNack(false);
+    peer.triggerPli();
+    EXPECT(waitUntil([&] { return peer.nackRepaired.load() >= 1; }));
     EXPECT(show(SoundTarget::None));
-    EXPECT(waitUntil([&] { return media->given().size() == 3; }));
     tv.cutLink();
     EXPECT(waitUntil([&] { return phone.endedWith() == EndReason::ViewerLost; }));
+    peer.stop();
 }
 
 void expectTheRoleTakesNoLock(const lockstats::Snapshot& snap, ThreadRole role, const char* law,
@@ -1860,6 +1870,13 @@ void checkTheCastLaw(const lockstats::Snapshot& snap) {
     EXPECT(words != nullptr && words->role(ThreadRole::ScreenWorker).acquisitions > 0);
     EXPECT(words != nullptr && words->role(ThreadRole::CastControl).acquisitions > 0);
     EXPECT(words != nullptr && !words->role(ThreadRole::HttpClient).touched());
+    TEST("cast law: cast.media is a leaf lock untouched by hot threads and routes");
+    const lockstats::LockStats* mediaLock = snap.find("cast.media");
+    EXPECT(mediaLock != nullptr && mediaLock->role(ThreadRole::ScreenWorker).acquisitions > 0);
+    EXPECT(mediaLock != nullptr && mediaLock->role(ThreadRole::CastControl).acquisitions > 0);
+    EXPECT(mediaLock != nullptr && !mediaLock->role(ThreadRole::ScreenSend).touched());
+    EXPECT(mediaLock != nullptr && !mediaLock->role(ThreadRole::ScreenReceive).touched());
+    EXPECT(mediaLock != nullptr && !mediaLock->role(ThreadRole::HttpClient).touched());
 }
 
 #ifdef _WIN32

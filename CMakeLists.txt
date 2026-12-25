@@ -217,6 +217,7 @@ set(SATELLITE_NET_SOURCES
 
 set(SATELLITE_APP_SOURCES
     src/app/audio_settings.cpp
+    src/app/cast_media_bridge.cpp
     src/app/screen_host.cpp
     src/app/screen_service.cpp
     src/app/screen_settings.cpp
@@ -1674,7 +1675,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         satellite_use_platform_headers(${lane_test})
         satellite_link_opus(${lane_test})
         satellite_link_sodium(${lane_test})
-        target_link_libraries(${lane_test} PRIVATE Threads::Threads)
+        target_link_libraries(${lane_test} PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
         if(WIN32)
             target_link_libraries(${lane_test} PRIVATE winmm)
         endif()
@@ -1685,6 +1686,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     foreach(service_test IN ITEMS test_screen_service test_screen_hot_threads)
         satellite_add_pure_test(${service_test}
             tests/${service_test}.cpp
+            src/app/cast_media_bridge.cpp
             src/app/screen_host.cpp
             src/app/screen_service.cpp
             ${SATELLITE_SESSION_SOURCES}
@@ -1709,7 +1711,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         satellite_use_platform_headers(${service_test})
         satellite_link_opus(${service_test})
         satellite_link_sodium(${service_test})
-        target_link_libraries(${service_test} PRIVATE Threads::Threads)
+        target_link_libraries(${service_test} PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
     endforeach()
     target_sources(test_screen_service PRIVATE src/app/tray_screen.cpp)
 
@@ -1793,6 +1795,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         src/net/pairing.cpp
         src/net/pairing_service.cpp
         src/net/session_crypto.cpp
+        src/app/cast_media_bridge.cpp
         src/app/screen_service.cpp
         src/net/receive_wake.cpp
         src/net/media_crypto.cpp
@@ -1926,6 +1929,8 @@ if(WIN32)
             setupapi
             shell32
             ole32
+            OpenSSL::SSL
+            OpenSSL::Crypto
         )
         satellite_test_target(${name})
         satellite_link_sodium(${name})
@@ -1990,6 +1995,7 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         src/adapters/crash_adapter.cpp
         # The screen's routes, and the service and the lane behind them.
         src/net/screen_json.cpp
+        src/app/cast_media_bridge.cpp
         src/app/screen_service.cpp
     )
     if(APPLE)
@@ -2044,7 +2050,7 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         satellite_link_sodium(${name})
         satellite_link_opus(${name})
         find_package(Threads REQUIRED)
-        target_link_libraries(${name} PRIVATE Threads::Threads)
+        target_link_libraries(${name} PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
         if(APPLE)
             # probeBackend -> MacHidGamepadAdapter (IOHIDUserDevice probe).
             target_link_libraries(${name} PRIVATE
@@ -2813,20 +2819,23 @@ if(TARGET satellite)
         satellite_add_pure_test(${cast_test} tests/${cast_test}.cpp)
         satellite_use_platform_headers(${cast_test})
     endforeach()
-    target_sources(test_cast_host PRIVATE src/app/cast_host.cpp)
+    target_sources(test_cast_host PRIVATE src/app/cast_host.cpp src/app/cast_media_bridge.cpp)
     # The screen's owner with this port, as test_screen_service has it with the others.
-    satellite_add_pure_test(test_screen_cast tests/test_screen_cast.cpp
-        src/app/screen_service.cpp ${SATELLITE_SESSION_SOURCES})
-    satellite_use_platform_headers(test_screen_cast)
-    satellite_link_opus(test_screen_cast)
-    satellite_link_sodium(test_screen_cast)
+    foreach(cast_svc_test IN ITEMS test_screen_cast test_cast_media)
+        satellite_add_pure_test(${cast_svc_test} tests/${cast_svc_test}.cpp
+            src/app/cast_media_bridge.cpp src/app/screen_service.cpp ${SATELLITE_SESSION_SOURCES})
+        satellite_use_platform_headers(${cast_svc_test})
+        satellite_link_opus(${cast_svc_test})
+        satellite_link_sodium(${cast_svc_test})
+    endforeach()
     foreach(cast_test IN LISTS SATELLITE_CAST_TESTS
-            ITEMS test_screen_cast test_lock_laws test_idle_wakeups)
+            ITEMS test_screen_cast test_cast_media test_lock_laws test_idle_wakeups)
         target_link_libraries(${cast_test} PRIVATE
             OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
     endforeach()
     foreach(cast_test IN ITEMS test_cast_search test_cast_link test_cast_visit test_cast_control
-            test_screen_cast test_lock_laws test_idle_wakeups)
+            test_screen_cast test_cast_media test_lock_laws test_idle_wakeups
+            test_screen_hot_threads)
         target_sources(${cast_test} PRIVATE tests/fake_cast_device.cpp)
     endforeach()
     foreach(cast_test IN ITEMS test_cast_certificates test_mdns_records test_cast_directory
