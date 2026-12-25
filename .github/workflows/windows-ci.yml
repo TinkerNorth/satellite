@@ -85,6 +85,11 @@ jobs:
         shell: msys2 {0}
         run: cmake --build --preset windows-mingw -j "$(nproc)"
 
+      # Libraries and compilers choose code by processor, and runs land on different ones.
+      - name: Name the processor
+        shell: pwsh
+        run: (Get-CimInstance Win32_Processor).Name
+
       - name: Run tests
         # The runner has AES, so a skipped AES-256-GCM vector fails the run.
         env:

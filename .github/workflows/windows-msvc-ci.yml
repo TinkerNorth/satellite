@@ -84,6 +84,11 @@ jobs:
         shell: pwsh
         run: cmake --build --preset windows-msvc
 
+      # Libraries and compilers choose code by processor, and runs land on different ones.
+      - name: Name the processor
+        shell: pwsh
+        run: (Get-CimInstance Win32_Processor).Name
+
       - name: Test
         # The runner has AES, so a skipped AES-256-GCM vector fails the run.
         env:

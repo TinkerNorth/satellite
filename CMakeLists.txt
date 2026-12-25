@@ -1080,16 +1080,34 @@ endif()
 # Tests (portable, core-only).
 enable_testing()
 
+# What a stuck test says before it is ended (tests/test_watch.h). On its own, so that no
+# test includes the system headers it needs.
+find_package(Threads REQUIRED)
+add_library(satellite_test_watch STATIC tests/test_watch.cpp)
+target_link_libraries(satellite_test_watch PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+if(WIN32)
+    target_link_libraries(satellite_test_watch PUBLIC dbghelp)
+endif()
+
 # Every first-party test compiles at the app's warning level on every lane:
 # -Wall -Wextra for GCC and clang (Linux and macOS included, not only MinGW),
-# /W4 for MSVC. Warnings-as-errors comes from the presets, as for the app.
-function(satellite_test_warnings name)
+# /W4 for MSVC. Warnings-as-errors comes from the presets, as for the app. With MSVC it
+# has a PDB beside it, for the watch to name functions and lines; /OPT keeps what the
+# linker does without /DEBUG.
+function(satellite_test_target name)
     if(MSVC)
-        target_compile_options(${name} PRIVATE /W4)
+        target_compile_options(${name} PRIVATE /W4 /Zi)
+        target_link_options(${name} PRIVATE /DEBUG:FULL /OPT:REF /OPT:ICF)
     else()
         target_compile_options(${name} PRIVATE -Wall -Wextra)
     endif()
+    target_link_libraries(${name} PRIVATE satellite_test_watch)
 endfunction()
+if(MSVC)
+    target_compile_options(satellite_test_watch PRIVATE /W4 /Zi)
+else()
+    target_compile_options(satellite_test_watch PRIVATE -Wall -Wextra)
+endif()
 
 # The real Opus codec rides along (adapters/audio/opus_codec.cpp): the audio
 # suites decode actual encoder output through the service rather than asserting
@@ -1106,7 +1124,7 @@ target_include_directories(test_session_service PRIVATE
 target_compile_definitions(test_session_service PRIVATE SATELLITE_BUILD_TESTS)
 satellite_link_opus(test_session_service)
 
-satellite_test_warnings(test_session_service)
+satellite_test_target(test_session_service)
 
 
 add_test(NAME session_service COMMAND test_session_service)
@@ -1121,7 +1139,7 @@ target_include_directories(test_session_hot_path PRIVATE
 target_compile_definitions(test_session_hot_path PRIVATE SATELLITE_BUILD_TESTS)
 find_package(Threads REQUIRED)
 target_link_libraries(test_session_hot_path PRIVATE Threads::Threads)
-satellite_test_warnings(test_session_hot_path)
+satellite_test_target(test_session_hot_path)
 add_test(NAME session_hot_path COMMAND test_session_hot_path)
 
 add_executable(test_session_topology
@@ -1133,7 +1151,7 @@ target_include_directories(test_session_topology PRIVATE
 )
 target_compile_definitions(test_session_topology PRIVATE SATELLITE_BUILD_TESTS)
 target_link_libraries(test_session_topology PRIVATE Threads::Threads)
-satellite_test_warnings(test_session_topology)
+satellite_test_target(test_session_topology)
 add_test(NAME session_topology COMMAND test_session_topology)
 
 # Exercises net/inner_dispatch.cpp: the per-message length guards that reject
@@ -1149,7 +1167,7 @@ target_include_directories(test_receiver PRIVATE
 )
 target_compile_definitions(test_receiver PRIVATE SATELLITE_BUILD_TESTS)
 target_link_libraries(test_receiver PRIVATE Threads::Threads)
-satellite_test_warnings(test_receiver)
+satellite_test_target(test_receiver)
 add_test(NAME receiver COMMAND test_receiver)
 
 # INPUT (MSG_GAMEPAD_DATA) and its protocol-4 extended-buttons tail, from the
@@ -1166,7 +1184,7 @@ target_include_directories(test_input_report PRIVATE
 target_compile_definitions(test_input_report PRIVATE
     CONTRACT_MD="${CMAKE_CURRENT_SOURCE_DIR}/docs/contract.md"
 )
-satellite_test_warnings(test_input_report)
+satellite_test_target(test_input_report)
 add_test(NAME input_report COMMAND test_input_report)
 
 add_executable(test_mdns_protocol
@@ -1176,7 +1194,7 @@ add_executable(test_mdns_protocol
 target_include_directories(test_mdns_protocol PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-satellite_test_warnings(test_mdns_protocol)
+satellite_test_target(test_mdns_protocol)
 add_test(NAME mdns_protocol COMMAND test_mdns_protocol)
 
 # Exercises net/pairing.cpp: the Path-B (dish shows PIN, operator accepts)
@@ -1190,7 +1208,7 @@ add_executable(test_pairing
 target_include_directories(test_pairing PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-satellite_test_warnings(test_pairing)
+satellite_test_target(test_pairing)
 add_test(NAME pairing COMMAND test_pairing)
 
 # Each pairs a pure unit (codec / parser / predicate) with its own test binary,
@@ -1198,7 +1216,7 @@ add_test(NAME pairing COMMAND test_pairing)
 function(satellite_add_pure_test name)
     add_executable(${name} ${ARGN})
     target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    satellite_test_warnings(${name})
+    satellite_test_target(${name})
     if(WIN32 AND MINGW)
         target_link_options(${name} PRIVATE -static)
     endif()
@@ -1233,6 +1251,31 @@ function(satellite_link_sodium name)
             "or set -DSODIUM_ROOT=<prefix>.")
     endif()
 endfunction()
+
+# Two tests that never end: the watch names the case and the function, and the exit code is
+# a failure. MinGW has no PDB, so there the stack is offsets and only the case is held.
+add_executable(test_stuck_on_purpose tests/test_stuck_on_purpose.cpp)
+satellite_test_target(test_stuck_on_purpose)
+if(MINGW)
+    target_link_options(test_stuck_on_purpose PRIVATE -static)
+endif()
+foreach(stuck IN ITEMS computes waits)
+    set(stuck_argument "")
+    if(stuck STREQUAL "waits")
+        set(stuck_argument --waiting)
+    endif()
+    add_test(NAME stuck_test_${stuck}_says_where COMMAND test_stuck_on_purpose ${stuck_argument})
+    add_test(NAME stuck_test_${stuck}_fails COMMAND test_stuck_on_purpose ${stuck_argument})
+    set(stuck_says "STUCK after 300 ms in .a case that never ends.")
+    if(NOT MINGW)
+        string(APPEND stuck_says ".*${stuck}ForEver.*3 of 3.*${stuck}ForEver")
+    endif()
+    set_tests_properties(stuck_test_${stuck}_says_where PROPERTIES
+        PASS_REGULAR_EXPRESSION "${stuck_says}")
+    set_tests_properties(stuck_test_${stuck}_fails PROPERTIES WILL_FAIL TRUE)
+    set_tests_properties(stuck_test_${stuck}_says_where stuck_test_${stuck}_fails PROPERTIES
+        ENVIRONMENT "SATELLITE_TEST_STUCK_AFTER_MS=300")
+endforeach()
 
 satellite_add_pure_test(test_pointer_frame tests/test_pointer_frame.cpp)
 satellite_add_pure_test(test_tray_status tests/test_tray_status.cpp)
@@ -1572,7 +1615,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             SATELLITE_BUILD_TESTS
         )
     endif()
-    satellite_test_warnings(test_idle_wakeups)
+    satellite_test_target(test_idle_wakeups)
     satellite_link_sodium(test_idle_wakeups)
     find_package(Threads REQUIRED)
     target_link_libraries(test_idle_wakeups PRIVATE Threads::Threads)
@@ -1661,7 +1704,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         SATELLITE_BUILD_TESTS
         SATELLITE_LOCK_STATS
     )
-    satellite_test_warnings(test_lock_laws)
+    satellite_test_target(test_lock_laws)
     satellite_link_sodium(test_lock_laws)
     satellite_link_opus(test_lock_laws)
     find_package(Threads REQUIRED)
@@ -1726,7 +1769,7 @@ if(WIN32)
             shell32
             ole32
         )
-        satellite_test_warnings(${name})
+        satellite_test_target(${name})
         satellite_link_sodium(${name})
         satellite_link_opus(${name})
         if(MINGW)
@@ -1747,7 +1790,7 @@ if(WIN32)
         ${CMAKE_CURRENT_SOURCE_DIR}/tools/bench
     )
     target_compile_definitions(xinput_monitor PRIVATE _WIN32_WINNT=0x0A00)
-    satellite_test_warnings(xinput_monitor)
+    satellite_test_target(xinput_monitor)
     if(MINGW)
         target_link_options(xinput_monitor PRIVATE -static)
     endif()
@@ -1845,7 +1888,7 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             SATELLITE_BUILD_TESTS
             WEB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/web"
         )
-        satellite_test_warnings(${name})
+        satellite_test_target(${name})
         satellite_link_sodium(${name})
         satellite_link_opus(${name})
         find_package(Threads REQUIRED)
@@ -1982,7 +2025,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         CPPHTTPLIB_NO_EXCEPTIONS
         SATELLITE_BUILD_TESTS
     )
-    satellite_test_warnings(test_linux_platform)
+    satellite_test_target(test_linux_platform)
     find_package(Threads REQUIRED)
     target_link_libraries(test_linux_platform PRIVATE Threads::Threads)
     add_test(NAME linux_platform COMMAND test_linux_platform)
@@ -2003,7 +2046,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             ${APPINDICATOR_LIBRARY_DIRS} ${GTK3_LIBRARY_DIRS})
         target_link_libraries(test_tray_indicator PRIVATE
             ${APPINDICATOR_LIBRARIES} ${GTK3_LIBRARIES})
-        satellite_test_warnings(test_tray_indicator)
+        satellite_test_target(test_tray_indicator)
         add_test(NAME tray_indicator COMMAND test_tray_indicator)
     endif()
 
@@ -2035,7 +2078,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         CPPHTTPLIB_NO_EXCEPTIONS
         SATELLITE_BUILD_TESTS
     )
-    satellite_test_warnings(test_uinput_smoke)
+    satellite_test_target(test_uinput_smoke)
     target_link_libraries(test_uinput_smoke PRIVATE Threads::Threads)
     add_test(NAME uinput_smoke COMMAND test_uinput_smoke)
     set_tests_properties(uinput_smoke PROPERTIES SKIP_RETURN_CODE 77)
@@ -2075,7 +2118,7 @@ if(APPLE)
         SATELLITE_BUILD_TESTS
         MACOS_INFO_PLIST_IN="${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/Info.plist.in"
     )
-    satellite_test_warnings(test_macos_platform)
+    satellite_test_target(test_macos_platform)
     satellite_link_sodium(test_macos_platform)
     find_package(Threads REQUIRED)
     target_link_libraries(test_macos_platform PRIVATE Threads::Threads)
@@ -2101,7 +2144,7 @@ if(APPLE)
     )
     # Gates the injectOutputReportForTest seam, like the linux platform suite.
     target_compile_definitions(test_mac_hid_smoke PRIVATE SATELLITE_BUILD_TESTS)
-    satellite_test_warnings(test_mac_hid_smoke)
+    satellite_test_target(test_mac_hid_smoke)
     target_link_libraries(test_mac_hid_smoke PRIVATE
         "-framework IOKit"
         "-framework CoreFoundation"
@@ -2124,7 +2167,7 @@ if(APPLE)
         SATELLITE_BUILD_TESTS
         SATELLITE_LOCK_STATS
     )
-    satellite_test_warnings(test_mac_hid_lockfree)
+    satellite_test_target(test_mac_hid_lockfree)
     find_package(Threads REQUIRED)
     target_link_libraries(test_mac_hid_lockfree PRIVATE
         Threads::Threads
@@ -2176,7 +2219,7 @@ if(WIN32)
         winmm
         dbghelp
     )
-    satellite_test_warnings(test_windows_platform)
+    satellite_test_target(test_windows_platform)
     if(MINGW)
         target_link_options(test_windows_platform PRIVATE -static)
         target_include_directories(test_windows_platform SYSTEM PRIVATE
@@ -2210,7 +2253,7 @@ if(WIN32)
         user32
         Threads::Threads
     )
-    satellite_test_warnings(test_single_instance)
+    satellite_test_target(test_single_instance)
     if(MINGW)
         target_link_options(test_single_instance PRIVATE -static)
     endif()
@@ -2243,7 +2286,7 @@ if(WIN32)
         user32
         setupapi
     )
-    satellite_test_warnings(test_vigem_adapter)
+    satellite_test_target(test_vigem_adapter)
     if(MINGW)
         target_link_options(test_vigem_adapter PRIVATE -static)
     endif()
@@ -2278,7 +2321,7 @@ if(WIN32)
         ws2_32
         user32
     )
-    satellite_test_warnings(test_hidmaestro_adapter)
+    satellite_test_target(test_hidmaestro_adapter)
     if(MINGW)
         target_link_options(test_hidmaestro_adapter PRIVATE -static)
     endif()
@@ -2310,7 +2353,7 @@ if(WIN32)
         advapi32
         Threads::Threads
     )
-    satellite_test_warnings(test_hidmaestro_helper_client)
+    satellite_test_target(test_hidmaestro_helper_client)
     if(MINGW)
         target_link_options(test_hidmaestro_helper_client PRIVATE -static)
     endif()
@@ -2343,7 +2386,7 @@ if(WIN32)
         ws2_32
         winmm
     )
-    satellite_test_warnings(test_udp_receive)
+    satellite_test_target(test_udp_receive)
     if(MINGW)
         target_link_options(test_udp_receive PRIVATE -static)
     endif()
