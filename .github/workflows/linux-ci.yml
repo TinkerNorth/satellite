@@ -17,7 +17,9 @@ jobs:
   ci:
     name: Build, test, lint, format (linux)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Runners differ. December 2026: 15 and 25 minutes for two runs on main, of which the
+    # build 8 and 14 and clang-tidy 6 and 11.
+    timeout-minutes: 40
 
     steps:
       - name: Checkout code
@@ -108,7 +110,8 @@ jobs:
   headless:
     name: Verify headless fallback build
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # December 2026: 11 and 14 minutes for two runs on main.
+    timeout-minutes: 25
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
