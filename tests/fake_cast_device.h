@@ -110,7 +110,7 @@ class FakeTv {
     std::string stream_;
     std::string stage_;
     std::string failure_;
-    bool silent_ = false;
+    std::atomic<bool> silent_{false};
     bool cutting_ = false;
 
     std::atomic<bool> over_{false};

@@ -158,7 +158,8 @@ void FakeTv::cutLink() {
     post([this] { cutting_ = true; });
 }
 void FakeTv::goSilent() {
-    post([this] { silent_ = true; });
+    silent_.store(true);
+    wait_.wake();
 }
 void FakeTv::say(Bytes raw) {
     post([this, raw = std::move(raw)] {
@@ -185,12 +186,12 @@ std::vector<std::string> FakeTv::told() const {
 void FakeTv::run() {
     while (!over_.load()) {
         std::vector<net::SocketWatch> watched = {{listener_}, {group_.socket()}};
-        if (link_) watched.push_back({link_->socket, !link_->out.empty()});
+        if (link_ && !silent_.load()) watched.push_back({link_->socket, !link_->out.empty()});
         wait_.wait(watched, std::nullopt);
         runJobs();
         answerQuestions();
         if (!link_) accept();
-        if (link_ && !silent_) goOn();
+        if (link_ && !silent_.load()) goOn();
         if (cutting_ && link_ && link_->secured && link_->out.empty()) {
             link_.reset();
             cutting_ = false;
@@ -240,7 +241,7 @@ void FakeTv::accept() {
     link_->socket = taken;
     link_->tls.reset(SSL_new(context_.get()));
     must(SSL_set_fd(link_->tls.get(), static_cast<int>(taken)) == 1);
-    silent_ = false;
+    silent_.store(false);
     links_++;
 }
 
@@ -260,7 +261,7 @@ void FakeTv::goOn() {
     }
     send();
     std::array<uint8_t, 16384> bytes{};
-    while (link_) {
+    while (link_ && !silent_.load()) {
         size_t size = 0;
         const int done = SSL_read_ex(link_->tls.get(), bytes.data(), bytes.size(), &size);
         if (done != 1) {
@@ -268,7 +269,7 @@ void FakeTv::goOn() {
             return;
         }
         ByteView left = ByteView(bytes).first(size);
-        while (link_) {
+        while (link_ && !silent_.load()) {
             const auto message = link_->frames.next(left);
             if (!message) break;
             hear(*message);

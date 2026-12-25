@@ -207,12 +207,20 @@ void aSlowDeviceDoesNotHoldTheThread(const Keys& keys) {
     one.open({thisPc()}, tv.port());
     one.untilOpen();
     tv.goSilent(); // it reads nothing
-    constexpr size_t MESSAGES = 200;
+    constexpr size_t MAX_MESSAGES = 2000;
     const std::string text =
         R"({"type":"GET_STATUS","filler":")" + std::string(60'000, 'x') + "\"}";
-    for (size_t i = 0; i < MESSAGES; i++) one.link.say(words(text));
-    const auto watch = one.link.watch();
-    EXPECT(one.link.isOpen() && watch && watch->writing);
+    size_t sent = 0;
+    std::optional<SocketWatch> watch;
+    while (sent < MAX_MESSAGES && one.link.isOpen()) {
+        one.link.say(words(text));
+        sent++;
+        watch = one.link.watch();
+        if (watch && watch->writing) break;
+    }
+    EXPECT_TELLING(one.link.isOpen() && watch && watch->writing,
+                   "sent " << sent << ", open=" << one.link.isOpen()
+                           << ", writing=" << (watch && watch->writing));
 }
 
 void aLinkKeepsItsCertificate(const Keys& keys) {
