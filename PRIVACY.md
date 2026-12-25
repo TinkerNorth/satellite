@@ -138,6 +138,17 @@ Unpairing a device ends what it has and lets it ask no more.
 the sound, and the switch stays off there. It cannot put the picture on a TV
 with Google Cast. This policy changes before either does.
 
+**Cast devices.** While a paired Dish app looks for a TV, and while a picture is
+on one, Satellite asks your network which Cast devices it has (mDNS). It stops a
+few seconds after the app does, or with the picture. It connects to a device only
+when a paired Dish app picks it. The device first proves that it is a genuine
+Cast device; this PC checks that by itself, and neither Google nor TinkerNorth is
+asked or told. Satellite then has the device open the Dish receiver, a page the
+device fetches from the internet by itself, as it does for every Cast app; the
+[receiver's own policy](https://github.com/TinkerNorth/dish-chromecast/blob/main/PRIVACY.md)
+covers that. Paired Dish apps get a device's name and model, and in place of its
+own identifier one that Satellite made. Satellite writes none of this to disk.
+
 ---
 
 ## 4. Update check (GitHub)
@@ -269,7 +280,8 @@ backends' status, your settings, and the last 500 log lines.
 
 **What it never holds:** pairing keys, pairing secrets or PINs (a pairing key
 in a log line is replaced by "[redacted]"), IP addresses (log lines have IPv4
-and IPv6 addresses masked), the network interface you chose, the names or ids
+and IPv6 addresses masked), the network interface you chose, the names of your
+Cast devices (no log line has them), the names or ids
 of your Dish apps and devices (log lines have them replaced by "Host 1",
 "Host 2": every device connected or paired, and every one that asked to pair
 or opened a session since Satellite started, paired now or not), this PC's
