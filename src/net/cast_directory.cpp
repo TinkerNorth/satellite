@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <charconv>
-#include <limits>
 #include <numeric>
 #include <set>
 #include <string_view>
@@ -22,9 +21,6 @@ using mdns::TextData;
 using mdns::WireName;
 
 namespace {
-
-constexpr TimeMs SECOND = 1000;
-constexpr TimeMs NEVER = std::numeric_limits<TimeMs>::max();
 
 // RFC 6762, section 5.2: a question goes out within this time, so that not everybody asks
 // at once; then after a second, and each time after twice the wait, up to an hour.

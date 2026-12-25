@@ -5,6 +5,7 @@
 // socket and no clock: net/cast_querier.h carries the packets.
 #pragma once
 
+#include "core/cast/cast_clock.h"
 #include "net/mdns_records.h"
 
 #include <cstddef>
@@ -18,8 +19,6 @@
 #include <vector>
 
 namespace satellite::cast {
-
-using TimeMs = int64_t; // on a clock that only goes forward
 
 struct AnnouncedDevice {
     std::string id; // the device's own identifier, which never leaves this PC

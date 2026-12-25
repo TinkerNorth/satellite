@@ -17,11 +17,11 @@
 using namespace satellite::test;
 using satellite::cast::AnnouncedDevice;
 using satellite::cast::CastDirectory;
+using satellite::cast::SECOND;
 using satellite::cast::TimeMs;
 
 namespace {
 
-constexpr TimeMs SECOND = 1000;
 constexpr TimeMs HOUR = 3600 * SECOND;
 
 // A device as it announces itself.
