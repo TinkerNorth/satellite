@@ -75,13 +75,16 @@ unchanged.
   or PulseAudio; launches/watches Steam Big Picture cleanly; inhibits sleep/screensaver
   via D-Bus; and shows a persistent resident notification with a Stop action plus
   `org.freedesktop.portal.Background` status on tray-less Linux desktops.
-- **Cast devices:** Satellite looks for the Cast devices on the PC's network while a
-  Dish app asks for them. The one that is picked has to prove that it is a genuine Cast
-  device before anything is started on it, and no setting turns that off
-  ([`SECURITY.md`](SECURITY.md) has the rules). Satellite then starts the Dish receiver
-  there and speaks its protocol.
+- **Cast devices:** Satellite looks for Cast devices on the PC's network while a Dish
+  app asks for them, verifies device authenticity before starting anything on them
+  ([`SECURITY.md`](SECURITY.md)), starts the Dish receiver, and streams H.264 video
+  (capped at 1920×1080 @ 60 fps) and Opus audio over a built-in WebRTC media sender
+  (ICE-lite, passive OpenSSL DTLS-SRTP, own SRTP/SRTCP, RTCP SR/RR/NACK/PLI/FIR/TWCC,
+  1 Hz still-frame keepalive, and hang watchdogs) sharing the screen UDP port via
+  RFC 7983 demux.
 - The screen's state says whether this device or another sent the picture to a Cast
-  device (`sentBy`). The operator's view says how the picture does there (`cast`), how
+  device (`sentBy`). The operator's view says how the picture does there (`cast`,
+  combining receiver `STREAM_METRICS` with sender RTCP/controller figures), how
   the last one ended (`castEnded`), and that this PC could not ask its network for Cast
   devices (`castBlocked`).
 - The screen state notice: a heartbeat may carry the screen epoch the client last

@@ -84,8 +84,9 @@ In scope:
   that such a device sends to a Cast device is sent by the PC and outlives the
   session; it stops when the operator stops it, kicks or unpairs the device
   that sent it, or turns the screen off. Before the PC starts anything on a Cast
-  device it makes the device prove itself (see "Cast devices"). A release reaches
-  none yet, because nothing sends a picture there.
+  device it makes the device prove itself (see "Cast devices"), and then sends
+  WebRTC media over the same UDP `:9880` socket (demuxed per RFC 7983 from native
+  streams whose stream ids have their top two bits set).
 - The pairing flow (PIN paths A/B on `:9443`) + the loopback-only admin
   HTTP/SSE web UI exposed by `satellite`.
 
@@ -219,6 +220,35 @@ own (`src/core/cast/device_auth.cpp`, `src/net/cast_certificates.cpp`,
 A build whose version ends in `-dev` takes one authority more, the certificate in the
 file that `SATELLITE_CAST_DEV_ROOT` names, so that a developer's stand-in device can be
 used. A release does not read the variable; `test_cast_development` holds it to that.
+
+### Cast WebRTC media transport
+
+Once device authentication passes and the receiver sends an SDP offer, Satellite
+establishes a lean WebRTC media session over the shared screen UDP port without linking
+a third-party WebRTC or SCTP library:
+
+- **Ephemeral DTLS identity:** each Cast stream generates a fresh ECDSA P-256 key pair
+  and self-signed certificate in memory (`src/net/dtls_transport.cpp`); the private key
+  is never written to disk or reused across streams.
+- **Constant-time peer fingerprint verification:** Satellite runs DTLS passively
+  (`a=setup:passive`) over OpenSSL memory BIOs on `ScreenWorker`, requires a peer
+  certificate, and compares its SHA-256 digest against the offer's `a=fingerprint:sha-256`
+  in constant time before marking the transport established or exporting keys.
+- **RFC 5764 SRTP key export and hygiene:** keying material is exported via
+  `EXTRACTOR-dtls_srtp` for `SRTP_AEAD_AES_128_GCM`, `SRTP_AEAD_AES_256_GCM`, or
+  `SRTP_AES128_CM_SHA1_80`; intermediate key buffers and session salts are wiped with
+  `OPENSSL_cleanse`.
+- **ICE-lite nomination and RFC 7675 consent:** only STUN Binding requests carrying a
+  valid `MESSAGE-INTEGRITY` (HMAC-SHA1 over the negotiated ICE password) and
+  `FINGERPRINT` are answered, and non-STUN datagrams (DTLS and SRTCP) are refused unless
+  their source address matches the ICE-nominated peer. If valid STUN checks stop for 30 s,
+  the stream is dropped.
+- **SRTP/SRTCP replay and nonce protection:** same-SSRC NACK retransmissions resend the
+  exact already-protected SRTP bytes (RFC 7714 §9.1) so an AES-GCM `(SSRC, ROC, seq)`
+  nonce is never reused with modified AAD; outbound SRTCP refuses 31-bit index wrap;
+  inbound SRTCP enforces a 64-packet replay window. All four Cast media wire parsers
+  (`fuzz_webrtc_sdp`, `fuzz_stun_wire`, `fuzz_rtcp_wire`, `fuzz_srtp_unprotect`) run in
+  the Linux libFuzzer CI job.
 
 ---
 

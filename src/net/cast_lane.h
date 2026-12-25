@@ -71,11 +71,13 @@ struct CastSendState {
     static constexpr size_t RETRANSMIT_RING = 512;
 
     struct RetransmitSlot {
-        std::array<uint8_t, cast::RTP_MAX_PACKET_BYTES> plain{};
-        uint16_t plainLen = 0;
+        // Stores the already-protected SRTP packet so same-SSRC NACK retransmission
+        // resends byte-identical ciphertext and AAD without reusing a GCM IV/nonce
+        // (RFC 7714 §9.1).
+        std::array<uint8_t, cast::RTP_MAX_PACKET_BYTES + net::SrtpSession::MAX_SRTP_OVERHEAD_BYTES>
+            sealed{};
+        uint16_t sealedLen = 0;
         uint16_t rtpSeq = 0;
-        uint16_t twccOffset = 0;
-        uint32_t roc = 0;
         uint64_t sentAtUs = 0;
         bool valid = false;
         bool retransmitted = false;

@@ -223,10 +223,11 @@ and a thin I/O shell, so the format is unit-testable without a socket or driver:
 | `core/ds4_report.h` (DS4 v2 pack/parse/descriptor; shared by two shells) | `platform/macos/mac_hid_gamepad_adapter.cpp` (IOHIDUserDevice), `platform/windows/hidmaestro_adapter.cpp` |
 | `platform/windows/hidmaestro_wire.{h,cpp}` (seqlock frames + output ring) | `platform/windows/hidmaestro_adapter.cpp` (mapped sections, doorbells) |
 | `platform/windows/hidmaestro_report.h` (per-profile packers + output decode) | `platform/windows/hidmaestro_adapter.cpp` |
-| `core/screen/media_wire.{h,cpp}`, `net/media_crypto.{h,cpp}` (the media lane's messages, keys and seals) | `net/screen_sender.cpp`, `net/screen_receiver.cpp` (the lane's two threads), `net/udp_media_socket.cpp` |
+| `core/screen/media_wire.{h,cpp}`, `net/media_crypto.{h,cpp}` (the media lane's messages, keys and seals) | `net/screen_sender.cpp`, `net/screen_receiver.cpp`, `net/udp_media_socket.cpp` (UDP `:9880`, shared with Cast via RFC 7983) |
 | `core/screen/frame_parity.{h,cpp}` (shard plan, parity rows) | `adapters/screen/gf_kernel.cpp` (the CPU's fastest kernel) |
 | `core/cast/cast_message.{h,cpp}`, `platform_messages.{h,cpp}`, `receiver_messages.{h,cpp}`, `cast_session.{h,cpp}` (what is said to a Cast device, and when) | `net/cast_link.cpp` (TLS), `net/cast_visit.cpp` |
 | `core/cast/device_auth.{h,cpp}`, `net/cast_certificates.{h,cpp}`, `net/cast_device_auth.{h,cpp}` (a Cast device's proof) | None: `net/cast_visit.cpp` hands over the bytes and the time |
+| `core/cast/webrtc_sdp.{h,cpp}`, `stun_wire.{h,cpp}`, `ice_lite.{h,cpp}`, `rtp_packetizer.{h,cpp}`, `rtcp_wire.{h,cpp}`, `cast_feedback.{h,cpp}`, `srtp_math.{h,cpp}` (Cast WebRTC offer/answer, STUN/ICE-lite, H.264/Opus RTP, RTCP feedback, SRTP key/IV/index math) | `net/dtls_transport.cpp` (passive OpenSSL DTLS on `ScreenWorker`), `net/srtp_session.cpp`, `net/screen_sender.cpp`, `net/screen_receiver.cpp` |
 | `net/mdns_records.{h,cpp}`, `net/cast_directory.{h,cpp}` (who announces a Cast device, when to ask) | `net/cast_querier.cpp` (multicast sockets) |
 | `core/audio/audio_jitter.h` (u16 reorder window, gap/late decisions) | `adapters/audio/opus_codec.cpp` (libopus), `core/mic_worker.cpp` |
 | `platform/windows/screen/win_pcm_convert.{h,cpp}` (ITU-R BS.775 downmix, float32 polyphase resampler, 240-frame chunker) | `platform/windows/screen/wasapi_sound.cpp` (WASAPI loopback) |
@@ -256,9 +257,9 @@ Linux-only suites build only there).
 |---|---|
 | Sessions and the hot path | `session_service`, `session_hot_path`, `session_topology`, `hot_table`, `lock_laws`, `tracked_mutex`, `gamepad_mux`, `receiver`, `udp_receive`, `idle_wakeups`, `input_report`, `pointer_frame`, `unknown_token_log`, `wire_stats` |
 | Wire and crypto | `session_crypto`, `pairing`, `pin_rotation`, `byte_order`, `byte_boundaries`, `hex`, `codecs`, `sony_buttons`, `descriptor_json`, `origin_guard` |
-| The PC's screen | `media_wire`, `media_crypto`, `frame_parity`, `send_controller`, `stream_life`, `screen_director`, `picture_link`, `screen_lanes`, `screen_service`, `media_reasons`, `routes_screen`, `screen_sign`, `screen_words`, `web_screen_ui`, `mac_bitstream`, `mac_pattern`, `mac_sound_resampler`, `mac_screen_ports`, `win_picture_policy`, `win_vpl_lookup`, `win_color_math`, `win_bitstream`, `win_pcm_convert`, `win_apps_decision`, `udp_send_batch`, `win_udp_socket`, `win_screen_ports`, `linux_picture_policy`, `linux_apps_policy`, `linux_bitstream`, `linux_pixel_convert`, `linux_screen_runtime` |
-| Cast devices | `cast_message`, `cast_auth_messages`, `cast_certificates`, `cast_device_auth`, `cast_platform_messages`, `cast_receiver_messages`, `cast_session`, `mdns_records`, `cast_directory`, `cast_roster`, `socket_wait`, `cast_querier`, `cast_search`, `cast_link`, `cast_visit`, `cast_control`, `cast_development`, `cast_host`, `screen_cast` |
+| The PC's screen | `media_wire`, `media_crypto`, `frame_parity`, `send_controller`, `frame_pace`, `stream_life`, `screen_director`, `picture_link`, `screen_lanes`, `screen_sender`, `screen_hot_threads`, `screen_service`, `media_reasons`, `routes_screen`, `screen_sign`, `screen_words`, `web_screen_ui`, `mac_bitstream`, `mac_pattern`, `mac_sound_resampler`, `mac_screen_ports`, `win_picture_policy`, `win_vpl_lookup`, `win_color_math`, `win_bitstream`, `win_pcm_convert`, `win_apps_decision`, `udp_send_batch`, `win_udp_socket`, `win_screen_ports`, `linux_picture_policy`, `linux_apps_policy`, `linux_bitstream`, `linux_pixel_convert`, `linux_screen_runtime` |
 | Discovery and identity | `mdns_protocol`, `mdns_rejoin`, `discovery`, `machine_id`, `network_info`, `ipv4_util`, `single_instance` |
+| Cast devices | `cast_message`, `cast_auth_messages`, `cast_certificates`, `cast_device_auth`, `cast_platform_messages`, `cast_receiver_messages`, `cast_session`, `mdns_records`, `cast_directory`, `cast_roster`, `socket_wait`, `cast_querier`, `cast_search`, `cast_link`, `cast_visit`, `cast_control`, `cast_development`, `cast_host`, `screen_cast`, `webrtc_sdp`, `stun_ice`, `rtp_packetizer`, `rtcp_wire`, `cast_feedback`, `dtls_transport`, `srtp`, `cast_media` |
 | Routes and the dashboard | `routes_client`, `routes_admin`, `catalog`, `status_json`, `event_stream`, `event_broadcaster`, `dashboard_contract`, `debug_ui_contract`, `update_ui_contract`, `web_ui_perf`, `httplib_idle` |
 | Configuration and logging | `config_json`, `config_store`, `config_patch`, `config_effects`, `json`, `log_queue`, `log_ring`, `log_writer`, `crash_reporting` |
 | Controller database and diagnostics | `controller_db`, `controller_db_adapter`, `controller_db_service`, `controller_db_future`, `controller_activity`, `connection_diagnostics`, `diagnostics_bundle`, `firewall_status` |
@@ -2531,20 +2532,22 @@ shared-library package dependencies.
 
 ## The Cast sender
 
-The PC can send its picture to a Cast device by itself: it finds the device, has it
-prove what it is, starts the Dish receiver on it and speaks the receiver's protocol
-("Custom Cast protocol" in dish-chromecast's README, mode `webrtc-media`). Nothing
-answers the receiver's offer yet. So a release has no Cast port and lists no TV, and a
-build whose version ends in `-dev` goes as far as the offer (`app/cast_host.cpp`).
+The PC sends its picture and sound directly to a Cast device: it finds the device, has it
+prove what it is, starts the Dish receiver on it, speaks the receiver's protocol ("Custom
+Cast protocol" in dish-chromecast's README, mode `webrtc-media`), answers the receiver's
+WebRTC SDP offer, and streams H.264 video (capped at 1920×1080 @ 60 fps) and Opus audio
+over the shared screen UDP port (`screenPort`, default 9880).
 
 ```
  ScreenService ── ICastPort ──► CastControl, one thread
    worker         start, stop     ├─ CastSearcher ─ CastDirectory ──► CastQuerier ──► UDP 5353
-              ◄── endings,        └─ CastVisit, one for each TV in use
-                  changes              ├─ CastSession: what to say, and when
-                                       ├─ CastLink ──► TLS, TCP 8009 of the device
-                                       └─ judgeDevice: is it a genuine Cast device?
-                                  ICastMedia: takes the offer, sends the picture (none yet)
+   (DTLS step)◄── endings,        └─ CastVisit, one for each TV in use
+     │            changes              ├─ CastSession: what to say, and when
+     │                                 ├─ CastLink ──► TLS, TCP 8009 of the device
+     │                                 └─ judgeDevice: is it a genuine Cast device?
+     └─ CastMediaBridge (ICastMedia) ──► CastLane on ScreenLanes (shared UDP 9880)
+          ├─ ScreenReceive: RFC 7983 demux (0..3 STUN, 20..63 DTLS, 128..191 SRTCP, 192..255 native)
+          └─ ScreenSend: STUN replies, DTLS out, SRTP H.264/Opus, SRTCP SR+SDES, NACK/PLI/TWCC
 ```
 
 | Part | Where |
@@ -2557,11 +2560,47 @@ build whose version ends in `-dev` goes as far as the offer (`app/cast_host.cpp`
 | The device's proof | `core/cast/device_auth` (messages, dates), `net/cast_certificates`, `net/cast_device_auth`, `net/cast_roots`; [SECURITY.md](../SECURITY.md) has the rules |
 | The TLS link | `net/cast_link` |
 | All of that at one device | `net/cast_visit` |
-| The thread | `adapters/cast/cast_control` |
-| Whoever sends the picture | `core/cast/cast_media_port.h`, a port nothing implements yet |
+| The control thread | `adapters/cast/cast_control` |
+| Lean WebRTC media sender | `core/cast/webrtc_sdp`, `stun_wire`, `ice_lite`, `rtp_packetizer`, `rtcp_wire`, `cast_feedback`, `srtp_math`; `net/dtls_transport`, `net/srtp_session`, `net/cast_lane.h`, `app/cast_media_bridge` |
 
-The verifier is outside the core because it needs OpenSSL. It is still a function of the
-bytes, the trust anchors and the time it is given.
+The verifier, DTLS and SRTP ciphers live outside `core/` because they call OpenSSL (already
+linked for the HTTPS client API and Cast TLS); no WebRTC or SCTP third-party library is linked.
+
+### Sharing UDP 9880 and the Cast media lane
+
+Native Protocol 6 streams and Cast WebRTC share the single UDP socket (`screenPort`, default
+9880) and the existing `ScreenSend` and `ScreenReceive` hot threads:
+
+- **Native stream ids** are drawn with their top two bits set (`0xC0000000`..`0xFFFFFFFF`,
+  first wire byte 192..255).
+- **`ScreenReceive` demuxes by first byte per RFC 7983:** `0..3` STUN Binding requests
+  (verified by ICE-lite HMAC-SHA1/FINGERPRINT, producing a reply queued to `ScreenSend` and
+  nominating the peer on `USE-CANDIDATE`), `20..63` DTLS records (accepted only from the
+  nominated address and handed through an SPSC ring to `ScreenWorker`), `128..191` SRTCP
+  (accepted only from the nominated address, unprotected with `SrtpSession`, decoded into
+  `RtcpInbound`, and handed through the existing `LaneInboundRing`), and `192..255` native
+  Protocol 6 datagrams.
+- **Passive OpenSSL DTLS** runs on `ScreenWorker` over memory BIOs with an ephemeral ECDSA
+  P-256 certificate per stream, verifies the peer certificate's SHA-256 fingerprint in
+  constant time against the SDP offer, drives OpenSSL's retransmit timer, and exports RFC 5764
+  SRTP keying material (`AEAD_AES_128_GCM`, `AEAD_AES_256_GCM`, or `AES_128_CM_HMAC_SHA1_80`).
+  The resulting sealer and opener `SrtpSession` objects are published to `ScreenSend` and
+  `ScreenReceive` through atomics and retired via `PassCount`.
+- **`ScreenSend`** packetizes H.264 Annex B (RFC 6184 mode 1, single-NAL and FU-A, prepending
+  cached SPS/PPS before every IDR, with RFC 8285 one-byte TWCC, `mid`, and zero playout-delay
+  extensions) and negotiated Opus (`ptime` 10/20/40/60 ms, optional in-band FEC), seals them
+  with SRTP, emits compound RTCP SR+SDES every second, answers NACKs at most once from a
+  512-slot ring of already-protected SRTP packets (RFC 7714 §9.1, no AES-GCM nonce reuse),
+  and feeds TWCC, RR, PLI, FIR and receiver `STREAM_METRICS` into the same `FrameSchedule`,
+  `SendController`, `PathEstimator`, `BitrateController`, and `ViewerPace` used by native
+  streams (`SendLimits::parityEnabled = false`).
+- **Keepalive and hang watchdogs:** `STREAM_START` carries `frameKeepalive: true`, and
+  `CastFeedbackAdapter::nextDue` requests a repeat frame at ~1 Hz while the screen is still so
+  the TV distinguishes a static desktop from a silent sender. If capture, encoding, or the send
+  thread stalls, `ScreenService`'s watchdogs fail the Cast session and `CastControl` sends
+  `STOP(reason:"failed")` so the TV shows an error instead of a frozen picture.
+- **No locks, allocations, or logging on `ScreenSend` and `ScreenReceive`:** held by
+  `test_lock_laws` and `test_screen_hot_threads` (including Linux glibc malloc interposition).
 
 ### Finding devices
 
@@ -2629,9 +2668,11 @@ that is over does not end the one that followed it on the same device.
 ### What the operator reads
 
 `cast` in the operator's `GET /api/screen` is the device in use with its `state`
-(`starting`, `showing`, `stalled`), the size of its display and what the receiver measured.
-`castEnded` is the last picture that ended by itself, for ten minutes or until the next one:
-the device, the END reason, a `cause` and a `detail` in words.
+(`starting`, `showing`, `stalled`), the size of its display, what the receiver measured
+(`STREAM_METRICS`), and the sender's own RTCP/controller figures (`bitsPerSecond`,
+`roundTripUs`, `lossPerMillion`, `framesSent`, `bytesSent`, `sentFps`, `orderedFps`,
+`behind`). `castEnded` is the last picture that ended by itself, for ten minutes or until the
+next one: the device, the END reason, a `cause` and a `detail` in words.
 
 | `cause` | What happened |
 |---|---|
@@ -2671,8 +2712,8 @@ device in a Dish app:
 1. A device that shows pictures is in the list by its own name. A speaker is not.
 2. The Dish receiver opens on it. In Satellite's log there is no line "The Cast device did
    not prove that it is one"; if there is, it names the rule that failed.
-3. Nothing sends the picture yet, so the receiver says after about 25 s that the screen
-   could not be shown, and closes 30 s later. A stop before that closes it at once.
+3. The Dish receiver negotiates ICE-lite and DTLS-SRTP over UDP `screenPort` and displays
+   the live stream with audio; stopping it closes the receiver at once.
 4. Leaving the receiver with the TV's own remote ends the picture with `stopped`.
 5. A device that asks somebody in the room first: a yes goes on, a no ends it with
    `stopped`.

@@ -216,10 +216,11 @@ void ScreenSender::hearCastRtcp(CastLane& lane, const LaneInbound& in) noexcept 
     const uint64_t nowNtp = cast::unixUsToNtp(lane.ntpEpochAtStartUs + nowUs);
 
     // Answer NACKs from the recent-packet ring: at most once per packet and only while
-    // the retransmit can still arrive in time.
-    net::SrtpSession* sealer = lane.srtpSealer.load(std::memory_order_acquire);
+    // the retransmit can still arrive in time. Resend the already-protected SRTP bytes
+    // verbatim (RFC 7714 §9.1) so AES-GCM never reuses a (SSRC, ROC, seq) nonce with
+    // modified AAD.
     const MediaAddress to = lane.nominated.load(std::memory_order_acquire);
-    if (sealer != nullptr && to.port != 0 && in.rtcp.nackCount > 0 &&
+    if (to.port != 0 && in.rtcp.nackCount > 0 &&
         (in.rtcp.nackMediaSsrc == 0U || in.rtcp.nackMediaSsrc == lane.videoSsrc)) {
         const uint32_t rttUs =
             send.schedule.controller().roundTripUs().value_or(CAST_INITIAL_RTT_US);
@@ -234,23 +235,12 @@ void ScreenSender::hearCastRtcp(CastLane& lane, const LaneInbound& in) noexcept 
             slot.retransmitted = true;
 
             std::span<uint8_t> outBuf(buffers_[batched_]);
-            if (slot.plainLen + net::SrtpSession::MAX_SRTP_OVERHEAD_BYTES > outBuf.size()) continue;
-            std::copy_n(slot.plain.begin(), slot.plainLen, outBuf.begin());
-            const uint16_t newTwcc = send.twccSeq++;
-            if (slot.twccOffset > 0 && static_cast<size_t>(slot.twccOffset) + 2U <= slot.plainLen) {
-                bits::storeBe16(outBuf.data() + slot.twccOffset, newTwcc);
-            }
-            const size_t sealedLen = sealer->protectRtpWithRoc(outBuf, slot.plainLen, slot.roc);
-            if (sealedLen == 0) {
-                count(shared_.counters.datagramsNotSent);
-                continue;
-            }
-            send.feedback.onPacketSent(newTwcc, 0, true, static_cast<uint32_t>(sealedLen), nowUs,
-                                       true);
-            batch_[batched_] = {to, outBuf.first(sealedLen)};
+            if (slot.sealedLen == 0 || slot.sealedLen > outBuf.size()) continue;
+            std::copy_n(slot.sealed.begin(), slot.sealedLen, outBuf.begin());
+            batch_[batched_] = {to, outBuf.first(slot.sealedLen)};
             batched_++;
-            lane.status.bytesSent.fetch_add(sealedLen, std::memory_order_relaxed);
-            count(shared_.counters.bytesSent, sealedLen);
+            lane.status.bytesSent.fetch_add(slot.sealedLen, std::memory_order_relaxed);
+            count(shared_.counters.bytesSent, slot.sealedLen);
             count(shared_.counters.repairShardsSent);
             if (batched_ == BATCH) flush();
         }
@@ -920,24 +910,26 @@ void ScreenSender::sendCastFrame(CastLane& lane, LanePicture& picture,
             return;
         }
         std::copy(packet.bytes.begin(), packet.bytes.end(), outBuf.begin());
-        uint32_t roc = 0;
-        const size_t sealedLen = c->sealer->protectRtp(outBuf, packet.bytes.size(), &roc);
+        const size_t sealedLen = c->sealer->protectRtp(outBuf, packet.bytes.size());
         if (sealedLen == 0) {
             count(c->self->shared_.counters.datagramsNotSent);
             return;
         }
 
-        // Save unprotected RTP packet + ROC for at-most-once NACK retransmission.
+        // Save already-protected SRTP packet for RFC 7714 §9.1-safe at-most-once NACK
+        // retransmission.
         CastSendState::RetransmitSlot& slot =
             c->send->retransmit[packet.rtpSeq % CastSendState::RETRANSMIT_RING];
-        std::copy(packet.bytes.begin(), packet.bytes.end(), slot.plain.begin());
-        slot.plainLen = static_cast<uint16_t>(packet.bytes.size());
-        slot.rtpSeq = packet.rtpSeq;
-        slot.twccOffset = static_cast<uint16_t>(packet.twccOffset);
-        slot.roc = roc;
-        slot.sentAtUs = c->startUs;
-        slot.valid = true;
-        slot.retransmitted = false;
+        if (sealedLen <= slot.sealed.size()) {
+            std::copy_n(outBuf.begin(), sealedLen, slot.sealed.begin());
+            slot.sealedLen = static_cast<uint16_t>(sealedLen);
+            slot.rtpSeq = packet.rtpSeq;
+            slot.sentAtUs = c->startUs;
+            slot.valid = true;
+            slot.retransmitted = false;
+        } else {
+            slot.valid = false;
+        }
 
         c->send->feedback.onPacketSent(packet.twccSeq, c->frame, true,
                                        static_cast<uint32_t>(sealedLen), c->startUs);
