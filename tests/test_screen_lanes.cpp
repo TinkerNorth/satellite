@@ -359,6 +359,12 @@ void testStillPicture() {
     blind.viewer.neverDecodes = true;
     host.show(96);
     EXPECT(waitUntil([&] { return blind.viewer.frames >= 30; }));
+    // A picture that comes late is repeated until it is there, on a slow machine at any
+    // time and here on purpose; the one that then comes has sixteen of its own.
+    host.picture.setStill(true);
+    EXPECT(waitUntil([&] { return blind.viewer.repeats >= 3; }));
+    host.picture.setStill(false);
+    EXPECT(waitUntil([&] { return blind.viewer.repeats == 0; }));
     host.picture.setStill(true);
     EXPECT(waitUntil([&] { return blind.viewer.repeats >= 16; }));
     EXPECT(settles(blind.viewer.frames, 200ms));

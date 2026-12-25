@@ -1134,6 +1134,20 @@ void testStillPicture() {
     deaf.run(2 * SECOND_US);
     EXPECT_EQ(deaf.repeats, 32U);
 
+    TEST("a picture that comes late is repeated, and the one after it has sixteen of its own");
+    Simulation late(limitsAt(60, 30 * MBPS), PathShape{});
+    late.viewer.decodes = false;
+    late.run(SECOND_US);
+    late.picturesChange = false;
+    late.run(100'000);
+    const uint32_t whileLate = late.repeats;
+    EXPECT(whileLate >= 3 && whileLate < 16);
+    late.picturesChange = true;
+    late.run(16'700);
+    late.picturesChange = false;
+    late.run(2 * SECOND_US);
+    EXPECT_EQ(late.repeats, whileLate + 16);
+
     TEST("no repeat once reports have stopped");
     Simulation cut(limitsAt(60, 30 * MBPS), PathShape{});
     cut.viewer.decodes = false;

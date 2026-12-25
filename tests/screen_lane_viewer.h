@@ -254,10 +254,10 @@ class LaneViewer {
     std::atomic<uint64_t> decodeTakesUs{3'000};
     std::atomic<uint32_t> holdsBack{0}; // pictures its decoder returns only as later ones come
     std::atomic<bool> neverDecodes{false};
-    std::atomic<uint32_t> shown{0};          // the newest picture that left the decoder
-    std::atomic<uint32_t> repeats{0};        // frames too small to show a change
-    std::atomic<uint32_t> waiting{0};        // the most in the decoder as a picture left it,
-                                             // since the test last wrote 0 here
+    std::atomic<uint32_t> shown{0};   // the newest picture that left the decoder
+    std::atomic<uint32_t> repeats{0}; // of the newest picture: small frames since a large one
+    std::atomic<uint32_t> waiting{0}; // the most in the decoder as a picture left it,
+                                      // since the test last wrote 0 here
     std::atomic<uint32_t> keyframesAsked{0}; // reports that asked for one
     std::atomic<uint32_t> smallest{UINT32_MAX};
     std::atomic<uint32_t> frames{0};
@@ -367,7 +367,9 @@ class LaneViewer {
             if ((video->header.flags & VIDEO_FLAG_KEYFRAME) != 0 && video->header.shard == 0) {
                 keyframes++;
             }
-            if (video->header.frameBytes < 2'000 && video->header.shard == 0) repeats++;
+            if (video->header.shard == 0) {
+                repeats = video->header.frameBytes < 2'000 ? repeats + 1 : 0;
+            }
         } else if (const auto audio = decodeAudio(inner)) {
             if (soundSeq_ != 0 && audio->header.seq != soundSeq_ + 1) soundGaps++;
             soundSeq_ = audio->header.seq;
