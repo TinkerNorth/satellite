@@ -179,12 +179,12 @@ static void joinWorkers(Workers& w) {
 
 // The AppKit run loop on the main thread, as an accessory (no Dock icon), until
 // applicationShouldTerminate: has flipped the flags.
-static void runApp(SatelliteAppDelegate* delegate, UpdateService& updates,
-                   SessionService& sessions) {
+static void runApp(SatelliteAppDelegate* delegate, UpdateService& updates, SessionService& sessions,
+                   satellite::screen::ScreenService& screen) {
     NSApplication* app = [NSApplication sharedApplication];
     [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
     [app setDelegate:delegate];
-    addTrayIcon(updates, sessions);
+    addTrayIcon(updates, sessions, screen);
     // Reverse-pairing: a dish request raises a native notification +
     // Accept/Decline alert so the operator never needs the web UI.
     setPairRequestListener(notifyPairRequestMac);
@@ -278,11 +278,12 @@ static int runSatellite() {
         const RouteServices services{svc,           pins,    &updateService,
                                      &controllerDb, &screen, openScreenPermission};
         HttpServers servers;
+        screen.setChangeCallback(requestTrayRefresh);
         screen.start();
         openClientServer(servers);
         Workers workers = startWorkers(svc, clientAdapter, servers, services);
         SatelliteAppDelegate* delegate = [[SatelliteAppDelegate alloc] initWithServers:&servers];
-        runApp(delegate, updateService, svc);
+        runApp(delegate, updateService, svc, screen);
 
         // applicationShouldTerminate: has already flipped the flags; wake all
         // blocking worker threads defensively in case the run loop exited early.

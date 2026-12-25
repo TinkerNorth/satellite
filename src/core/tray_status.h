@@ -6,18 +6,39 @@
 #include <algorithm>
 #include <cstddef>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace satellite::tray {
 
 inline constexpr const char* kMiddleDot = " \xC2\xB7 ";
+
+// Win32's szTip without its closing zero, in the UTF-16 units it is counted in.
+inline constexpr size_t TOOLTIP_UNITS = 127;
+
+// Where the first `units` UTF-16 units of UTF-8 text end, never inside a character.
+inline size_t endOfUnits(std::string_view text, size_t units) {
+    const auto byteAt = [text](size_t at) { return static_cast<unsigned char>(text[at]); };
+    size_t end = 0;
+    while (end < text.size()) {
+        const size_t takes = byteAt(end) >= 0xF0U ? 2 : 1;
+        if (takes > units) break;
+        units -= takes;
+        end++;
+        while (end < text.size() && (byteAt(end) & 0xC0U) == 0x80U) end++;
+    }
+    return end;
+}
 
 struct TrayStatusInput {
     bool listening = false;
     int activeControllers = 0;
     int maxControllers = MAX_BACKEND_CONTROLLERS;
     int udpPort = DEFAULT_UDP_PORT;
+    int screenPort = DEFAULT_SCREEN_PORT;
     int clientPort = DEFAULT_CLIENT_PORT;
     int webPort = DEFAULT_WEB_PORT;
+    std::vector<std::string> screenRows; // core/screen_sign.h's tooltipRows
     size_t pendingPairRequests = 0;
     bool updateReady = false;
 };
@@ -59,28 +80,30 @@ inline std::string formatTrayStatusLine(const TrayStatusInput& in) {
 }
 
 // Live hover tooltip shared across Windows, macOS, and Linux trays:
-//   Satellite · 2 / 16 · UDP :9876, API :9443, Web :9877
-//   Satellite · idle · UDP :9876, API :9443, Web :9877
-//   Satellite · Stopped · UDP :9876, API :9443, Web :9877
+//   Satellite · 2 / 16 · UDP :9876, Screen :9880, API :9443, Web :9877
+//   Satellite · idle · UDP :9876, Screen :9880, API :9443, Web :9877
+//   Satellite · Stopped · UDP :9876, Screen :9880, API :9443, Web :9877
+//   Satellite · Screen on Living room TV · idle · UDP :9876, Screen :9880, ...
+// The parts stand in the order of their weight; one that has no room is left out whole.
 inline std::string formatTrayTooltip(const TrayStatusInput& in) {
     const int maxSlots = in.maxControllers > 0 ? in.maxControllers : MAX_BACKEND_CONTROLLERS;
     const int active = std::clamp(in.activeControllers, 0, maxSlots);
     std::string tip = "Satellite";
-    tip += kMiddleDot;
+    const auto add = [&tip](const std::string& part) {
+        const std::string longer = tip + kMiddleDot + part;
+        if (endOfUnits(longer, TOOLTIP_UNITS) == longer.size()) tip = longer;
+    };
+    for (const std::string& row : in.screenRows) add(row);
     if (!in.listening) {
-        tip += "Stopped";
+        add("Stopped");
     } else if (active <= 0) {
-        tip += "idle";
+        add("idle");
     } else {
-        tip += std::to_string(active) + " / " + std::to_string(maxSlots);
+        add(std::to_string(active) + " / " + std::to_string(maxSlots));
     }
-    if (in.pendingPairRequests > 0) {
-        tip += kMiddleDot;
-        tip += std::to_string(in.pendingPairRequests) + " pairing";
-    }
-    tip += kMiddleDot;
-    tip += "UDP :" + std::to_string(in.udpPort) + ", API :" + std::to_string(in.clientPort) +
-           ", Web :" + std::to_string(in.webPort);
+    if (in.pendingPairRequests > 0) add(std::to_string(in.pendingPairRequests) + " pairing");
+    add("UDP :" + std::to_string(in.udpPort) + ", Screen :" + std::to_string(in.screenPort) +
+        ", API :" + std::to_string(in.clientPort) + ", Web :" + std::to_string(in.webPort));
     return tip;
 }
 

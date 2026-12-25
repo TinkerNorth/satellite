@@ -4,11 +4,13 @@
 // breaks or hangs under a stream is silent, and that a PC with nothing to show runs
 // nothing.
 #include "app/screen_host.h"
+#include "app/tray_screen.h"
 #include "screen_host_fixture.h"
 
 using namespace satellite::screen;
 using namespace satellite::screen::test;
 using namespace std::chrono_literals;
+using satellite::tray::TrayScreen;
 
 namespace {
 
@@ -36,6 +38,19 @@ std::string told(const ScreenCheck& check) {
     if (check.captured) out += ", captured";
     if (check.meanEncodeUs) out += ", encoded";
     if (check.heard) out += ", heard";
+    return out;
+}
+
+// What a tray shows under its status row: a row for each place, and the item that stops it.
+std::string menuOf(const TrayScreen& tray) {
+    std::string out;
+    for (const std::string& row : tray.rows()) out += row + " | ";
+    return out + "[" + tray.stopItem() + "]";
+}
+
+std::string posted(TrayScreen& tray) {
+    std::string out;
+    for (const satellite::tray::ScreenNotice& notice : tray.refresh()) out += notice.text + ";";
     return out;
 }
 
@@ -300,6 +315,12 @@ void testNothingToShow() {
     std::this_thread::sleep_for(30ms);
     EXPECT_EQ(socket.port(), uint16_t{0});
     EXPECT_EQ(told(screen.check()), std::string("capture: notOnThisSystem"));
+
+    TEST("and its tray's switch is off and cannot be turned on, whatever the settings say");
+    TrayScreen tray(screen, {});
+    EXPECT_EQ(posted(tray), std::string());
+    EXPECT(!tray.switchWorks() && !tray.switchOn());
+    EXPECT_EQ(menuOf(tray), std::string("[]"));
     screen.stop();
 }
 
@@ -447,6 +468,60 @@ void testCastOwner() {
         const bool kicked = reason == CLOSE_REASON_KICKED;
         EXPECT(phone.endedWith() == (kicked ? EndReason::Stopped : EndReason::None));
     }
+}
+
+void testTheTray() {
+    TEST("a device that shows the screen is in the tray as soon as it asked, and is said once");
+    ScreenHostFixture host;
+    std::atomic<int> told{0};
+    host.screen.setChangeCallback([&] {
+        host.screen.overview(); // takes the lock, so none is held here
+        told++;
+    });
+    addTv(host);
+    TrayScreen tray(host.screen, {});
+    EXPECT_EQ(posted(tray), std::string());
+    EXPECT_EQ(menuOf(tray), std::string("[]"));
+    ScreenDevice phone(host, "a");
+    ScreenDevice tablet(host, "b");
+    int before = told;
+    EXPECT(phone.play() == ScreenAnswer::Ok);
+    EXPECT(told > before);
+    EXPECT_EQ(posted(tray), std::string("Phone a is showing this PC's screen;"));
+    EXPECT_EQ(posted(tray), std::string());
+    EXPECT_EQ(menuOf(tray), std::string("Screen on Phone a | [Stop showing the screen]"));
+
+    TEST("another device takes the sound alone: a row and a notification of its own");
+    before = told;
+    EXPECT(tablet.ask(tablet.request(std::nullopt, SoundTarget::Self)) == ScreenAnswer::Ok);
+    EXPECT(told > before);
+    EXPECT_EQ(posted(tray), std::string("Phone b is playing this PC's sound;"));
+    EXPECT_EQ(menuOf(tray), std::string("Screen on Phone a | Sound on Phone b | "
+                                        "[Stop showing the screen]"));
+
+    TEST("the one item ends both, everywhere, and says nothing of it");
+    EXPECT(phone.sees() && tablet.hears());
+    before = told;
+    tray.stopEverything();
+    EXPECT(told > before);
+    EXPECT(phone.wasTold(EndReason::Stopped) && tablet.wasTold(EndReason::Stopped));
+    EXPECT_EQ(posted(tray), std::string());
+    EXPECT_EQ(menuOf(tray), std::string("[]"));
+
+    TEST("a TV goes by its own name, not by its sender's");
+    EXPECT(phone.ask(phone.elsewhere(PictureTarget::Cast, SoundTarget::Picture, "cast:4")) ==
+           ScreenAnswer::Ok);
+    EXPECT_EQ(posted(tray), std::string("Living room TV is showing this PC's screen;"));
+    EXPECT_EQ(menuOf(tray), std::string("Screen on Living room TV | [Stop showing the screen]"));
+
+    TEST("the switch follows the setting, and the tray hears that the PC can do less");
+    EXPECT(tray.switchWorks() && tray.switchOn());
+    host.allowed = false;
+    EXPECT_EQ(posted(tray), std::string());
+    EXPECT(tray.switchWorks() && !tray.switchOn());
+    before = told;
+    host.picture.setUnavailable(true);
+    EXPECT(waitUntil([&] { return told > before; }));
 }
 
 void testKickedDuringAWrite() {
@@ -963,6 +1038,7 @@ int main() {
         testApps();
         testCloseAnApp();
         testCastOwner();
+        testTheTray();
         testKickedDuringAWrite();
         testLostSoundStaysQuiet();
         testSoundThatFails();

@@ -288,8 +288,9 @@ static void joinWorkers(Workers& w) {
 // The tray-driven GTK loop on the main thread. False when the tray could not
 // come up (no display server, GTK init failure, a build without
 // SATELLITE_HAS_TRAY), in which case the headless loop runs instead.
-static bool runTrayLoop(UpdateService& updates, SessionService& sessions) {
-    if (!addTrayIcon(updates, sessions)) return false;
+static bool runTrayLoop(UpdateService& updates, SessionService& sessions,
+                        satellite::screen::ScreenService& screen) {
+    if (!addTrayIcon(updates, sessions, screen)) return false;
 #ifdef SATELLITE_HAS_TRAY
     // Ignore SIGPIPE (httplib disconnects); bridge SIGINT/SIGTERM to GTK.
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
@@ -400,6 +401,7 @@ int main() {
     PinRotation pins;
     const RouteServices services{svc, pins, &updateService, &controllerDb, &screen};
     HttpServers servers;
+    screen.setChangeCallback(requestTrayRefresh);
     screen.start();
     openClientServer(servers);
     openNetlinkWakePipe();
@@ -407,7 +409,7 @@ int main() {
     satellite::io::stderrWritten(std::fprintf(stderr, "%s running; web UI at http://localhost:%d\n",
                                               APP_TITLE, g_configStore->current()->webPort));
 
-    if (!runTrayLoop(updateService, svc)) runHeadlessLoop();
+    if (!runTrayLoop(updateService, svc, screen)) runHeadlessLoop();
 
     stopServers(servers);
     updateService.stop();

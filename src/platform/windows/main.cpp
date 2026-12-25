@@ -457,7 +457,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
         onUpdateStatus(updateToastGate, snap);
     });
 
-    TrayServices trayServices{updateService, svc};
+    g_webDir = getExeDir() + "\\web";
+    satellite::tray::TrayScreen trayScreen(
+        screen, satellite::tray::loadScreenWords(g_webDir, systemLanguages(),
+                                                 satellite::tray::MenuCase::Sentence));
+    TrayServices trayServices{updateService, svc, trayScreen};
     g_hwnd = createTrayWindow(hInst, trayServices);
     HPOWERNOTIFY powerNotify =
         RegisterSuspendResumeNotification(g_hwnd, DEVICE_NOTIFY_WINDOW_HANDLE);
@@ -471,8 +475,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
     registerPairProtocol();
     // Jump list must come after AUMID + COM init; CommitList is idempotent.
     shell_integration::refreshJumpList();
-
-    g_webDir = getExeDir() + "\\web";
 
     updateService.start(); // spawns worker + timer threads internally
 
@@ -488,6 +490,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
     PinRotation pins;
     const RouteServices services{svc, pins, &updateService, &controllerDb, &screen};
     HttpServers servers;
+    screen.setChangeCallback(notifyScreenChangedWindows);
     screen.start();
     openClientServer(servers);
     g_addrWatcherStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);

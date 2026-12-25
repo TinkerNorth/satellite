@@ -16,7 +16,8 @@ to 5 are unchanged.
   the answer says whether it is granted or why not. The capabilities and catalog
   responses list `screen` and `sound`.
 - **Allow screen and sound** (`allowScreen`), in the settings and every tray menu, off
-  until you turn it on. Turning it either way reaches connected clients at once.
+  until you turn it on. Turning it either way reaches connected clients at once. Where
+  Satellite cannot show the screen it stays off.
 - **Settings, Screen and sound:** the switch, the apps Satellite looks for and whether it
   found them, and what this PC can do. A screen or a sound that cannot be had says why and
   what to do about it, in one line. **Check now** captures, encodes, listens and tries the
@@ -25,6 +26,9 @@ to 5 are unchanged.
   app, where each of the two is, the picture's size, frames, bitrate and loss as they are
   now, and **Stop**. A paired device that may see the screen has a `Screen` chip, and says
   beside **Disconnect** what a disconnect would stop.
+- **The tray says when a device shows the PC's screen or plays its sound:** the menu and
+  the tooltip name the device, one item stops both everywhere, and a notification says when
+  it begins. These lines are in the PC's language. The tooltip names the screen port too.
 - **The screen port** (`screenPort`, UDP 9880 by default), next to the UDP port in
   the settings. It is open only while the screen is allowed and this PC can show it.
   A port that Satellite or another program already uses is refused, and the settings say

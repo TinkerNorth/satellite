@@ -189,7 +189,9 @@ void ScreenService::change(const std::function<ScreenEffects()>& make) {
         work = moved || !effects.empty();
     }
     if (work) wake_.notify();
-    if (moved) sessions_.notifyScreenEpochMoved();
+    if (!moved) return;
+    sessions_.notifyScreenEpochMoved();
+    changed_();
 }
 
 DeviceRef ScreenService::refOfLocked(const std::string& deviceId) {
@@ -660,7 +662,10 @@ ScreenService::HostSupport ScreenService::refreshSupport() {
         hostScreen_ = picture.screen;
         return director_.setHostScreen(picture.screen, freshStreamIdLocked());
     });
-    if (mediaSupport() != was) sessions_.notifyScreenPolicyChanged();
+    if (mediaSupport() != was) {
+        sessions_.notifyScreenPolicyChanged();
+        changed_();
+    }
     return {std::move(picture), sound};
 }
 

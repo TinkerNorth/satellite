@@ -15,6 +15,7 @@ A row changes in the same pull request as the code that changes it.
 | Casting the picture | Not implemented: the list is empty | Not implemented | Not implemented |
 | Keeping the PC awake while its picture is shown | Not implemented | Not implemented | Not implemented |
 | Tray | Yes | libayatana-appindicator when present at build time; a headless loop otherwise | Yes |
+| The tray says which device shows the PC's screen or plays its sound, in the menu and the tooltip, has one item that stops both, and posts a notification when it begins | Yes; a balloon where the toast is refused | As on Windows, where there is a tray; the notification needs libnotify at build time. Without a tray only the dashboard says it | Yes |
 | Crash reporting (sentry-native) | Crashpad, with `crashpad_wer.dll` for fast-fail crashes, in a release build with a DSN | inproc backend, in a release build with a DSN | Compiled in only where a sentry-native package is found at configure time; the release's macOS job installs none, so the stub ships without it |
 | Keyboard injection | Not implemented (`keyboardControl.supported` is false) | Not implemented | Not implemented |
 

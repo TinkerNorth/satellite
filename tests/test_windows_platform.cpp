@@ -537,6 +537,81 @@ static void testUpdateMenuItem() {
     EXPECT(idle.label == L"Check for Updates...");
 }
 
+static std::string narrow(const std::wstring& w) {
+    const int size = static_cast<int>(w.size());
+    std::string out(static_cast<size_t>(WideCharToMultiByte(CP_UTF8, 0, w.data(), size, nullptr, 0,
+                                                            nullptr, nullptr)),
+                    '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), size, out.data(), static_cast<int>(out.size()),
+                        nullptr, nullptr);
+    return out;
+}
+
+// Every item of a menu with its command, a line each: "-" before one that cannot be chosen,
+// "*" before a ticked one.
+static std::wstring readMenu(HMENU menu) {
+    std::wstring out;
+    for (int i = 0; i < GetMenuItemCount(menu); i++) {
+        const UINT at = static_cast<UINT>(i);
+        std::wstring label(static_cast<size_t>(GetMenuStringW(menu, at, nullptr, 0, MF_BYPOSITION)),
+                           L'\0');
+        GetMenuStringW(menu, at, label.data(), static_cast<int>(label.size()) + 1, MF_BYPOSITION);
+        const UINT state = GetMenuState(menu, at, MF_BYPOSITION);
+        if ((state & GRAYED) != 0) out += L'-';
+        if ((state & MF_CHECKED) != 0) out += L'*';
+        out += label + L" " + std::to_wstring(GetMenuItemID(menu, i)) + L"\n";
+    }
+    return out;
+}
+
+static void testScreenItems() {
+    using satellite::tray::appendScreenItems;
+    using satellite::tray::appendScreenSwitch;
+    const auto expect = [](HMENU menu, const std::wstring& wanted) {
+        const std::wstring seen = readMenu(menu);
+        EXPECT_TELLING(seen == wanted, narrow(seen));
+        DestroyMenu(menu);
+    };
+
+    TEST("the tray's sign: a row for each place, that cannot be chosen, and one item to stop it");
+    HMENU menu = CreatePopupMenu();
+    appendScreenItems(menu, {"Screen on Living room TV", "Sound on Pixel 9"},
+                      "Stop showing the screen");
+    expect(menu, L"-Screen on Living room TV 0\n-Sound on Pixel 9 0\n"
+                 L"Stop showing the screen 1012\n");
+
+    TEST("the tray's sign: nothing is on, and the menu has nothing of it");
+    menu = CreatePopupMenu();
+    appendScreenItems(menu, {}, "");
+    expect(menu, L"");
+
+    TEST("the tray's sign: an ampersand in a name is one on the screen, and other letters stand");
+    menu = CreatePopupMenu();
+    appendScreenItems(menu, {"Sound on Tom & J\xC3\xBCrgen"}, "");
+    expect(menu, L"-Sound on Tom && J\u00FCrgen 0\n"); // as AppendMenuW has it: two are one drawn
+
+    TEST("the switch: ticked when it is on, and greyed where the screen cannot be shown");
+    menu = CreatePopupMenu();
+    appendScreenSwitch(menu, "Allow screen and sound", true, true);
+    appendScreenSwitch(menu, "Allow screen and sound", true, false);
+    appendScreenSwitch(menu, "Allow screen and sound", false, false);
+    expect(menu, L"*Allow screen and sound 1011\nAllow screen and sound 1011\n"
+                 L"-Allow screen and sound 1011\n");
+}
+
+static void testSystemLanguages() {
+    TEST("the languages Windows speaks are named as the web UI's files are: \"de\", \"pt-BR\"");
+    std::string all;
+    bool named = true;
+    for (const std::string& language : systemLanguages()) {
+        const size_t primary =
+            language.find('-') == std::string::npos ? language.size() : language.find('-');
+        named = named && (primary == 2 || primary == 3);
+        all += language + " ";
+    }
+    EXPECT_TELLING(named && !all.empty(), "GetUserPreferredUILanguages said: " << all);
+}
+
 static void testInstallerLaunchError() {
     using satellite::updater::installerLaunchError;
 
@@ -947,6 +1022,8 @@ int main() {
         testResolvePairingSharedKey();
         testRunEntryRule();
         testUpdateMenuItem();
+        testScreenItems();
+        testSystemLanguages();
         testPairProtocolUri();
         testInstallerLaunchError();
         testUpdateToast();

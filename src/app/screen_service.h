@@ -198,6 +198,9 @@ class ScreenService final : public IScreenSessionsPort {
 
     // The port in the settings may be another one now.
     void settingsChanged();
+    // Called on any thread, with no lock held, when `overview` may say something else of the
+    // picture, the sound or what the PC can do. Set before `start`.
+    void setChangeCallback(std::function<void()> changed) { changed_ = std::move(changed); }
 
     void onSessionsEnded(const std::vector<EndedSession>& ended, SessionEnding how) override;
     void onScreenGrantLost(const EndedSession& session) override;
@@ -302,6 +305,7 @@ class ScreenService final : public IScreenSessionsPort {
     SessionService& sessions_;
     ScreenEpoch& epoch_;
     ILogPort& log_;
+    std::function<void()> changed_ = [] {};
     satellite::TimedWake wake_;
     ScreenLanes lanes_; // its control calls are made under the lock while lanesUp_
     const Clock::time_point startedAt_ = Clock::now();

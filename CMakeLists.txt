@@ -170,6 +170,7 @@ set(SATELLITE_CORE_SOURCES
     src/core/log_writer.cpp
     src/core/event_broadcaster.cpp
     src/core/audio/pcm_convert.cpp
+    src/core/screen_sign.cpp
 )
 
 # The media lane in motion. Its receive_wake.cpp is the 9876 lane's too.
@@ -213,6 +214,7 @@ set(SATELLITE_APP_SOURCES
     src/app/screen_host.cpp
     src/app/screen_service.cpp
     src/app/screen_settings.cpp
+    src/app/tray_screen.cpp
 )
 
 set(SATELLITE_SCREEN_ADAPTER_SOURCES
@@ -1333,6 +1335,10 @@ set_tests_properties(stuck_test_counts_from_case_start PROPERTIES
 
 satellite_add_pure_test(test_pointer_frame tests/test_pointer_frame.cpp)
 satellite_add_pure_test(test_tray_status tests/test_tray_status.cpp)
+satellite_add_pure_test(test_screen_sign tests/test_screen_sign.cpp)
+target_compile_definitions(test_screen_sign PRIVATE
+    WEB_LANG_DIR="${CMAKE_CURRENT_SOURCE_DIR}/web/lang"
+)
 satellite_add_pure_test(test_media_wire tests/test_media_wire.cpp)
 # The sender's decisions against a viewer that follows the contract, over a
 # simulated path (tests/screen_viewer_model.h).
@@ -1573,6 +1579,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         satellite_link_sodium(${service_test})
         target_link_libraries(${service_test} PRIVATE Threads::Threads)
     endforeach()
+    target_sources(test_screen_service PRIVATE src/app/tray_screen.cpp)
 
     add_executable(test_idle_wakeups
         tests/test_idle_wakeups.cpp

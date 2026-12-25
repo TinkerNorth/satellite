@@ -3,6 +3,7 @@
 // the switch is called the same wherever a person is sent to look for it, and every
 // document that names Satellite's ports names the lane's.
 #include "../src/core/json.h"
+#include "../src/core/screen_sign.h"
 #include "../src/core/types.h"
 #include "test_util.h"
 
@@ -15,6 +16,9 @@
 using satellite::Json;
 using satellite::jsonParse;
 using satellite::jsonStr;
+using satellite::tray::MenuCase;
+using satellite::tray::ScreenWords;
+using satellite::tray::screenWordsIn;
 
 namespace {
 
@@ -54,12 +58,17 @@ void testTheSwitchHasOneName() {
     const std::string label = "Allow screen and sound";
     EXPECT_EQ(english("settings.screen.label"), label);
     for (const char* path :
-         {"web/index.html", "src/platform/windows/tray.cpp", "src/platform/linux/tray.cpp",
-          "PRIVACY.md", "README.md", "docs/WINDOWS.md", "CHANGELOG.md"}) {
+         {"web/index.html", "PRIVACY.md", "README.md", "docs/WINDOWS.md", "CHANGELOG.md"}) {
         EXPECT_TELLING(has(textOf(path), label), path);
     }
+    EXPECT_EQ(ScreenWords{}.allow, label);
     // Title case, as in every menu of a Mac.
-    EXPECT(has(fileOf("src/platform/macos/tray.mm"), "Allow Screen and Sound"));
+    EXPECT_EQ(screenWordsIn("en", "", MenuCase::Title).allow,
+              std::string("Allow Screen and Sound"));
+    for (const char* tray : {"src/platform/windows/tray.cpp", "src/platform/linux/tray.cpp",
+                             "src/platform/macos/tray.mm"}) {
+        EXPECT_TELLING(has(fileOf(tray), "switchLabel()"), tray);
+    }
 }
 
 void testTheDocumentsNameThePort() {

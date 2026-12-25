@@ -66,8 +66,10 @@ static void testTooltip() {
     active.udpPort = 9876;
     active.clientPort = 9443;
     active.webPort = 9877;
+    active.screenPort = 9880;
     EXPECT_EQ(formatTrayTooltip(active),
-              std::string("Satellite \xC2\xB7 2 / 16 \xC2\xB7 UDP :9876, API :9443, Web :9877"));
+              std::string("Satellite \xC2\xB7 2 / 16 \xC2\xB7 UDP :9876, "
+                          "Screen :9880, API :9443, Web :9877"));
 
     TEST("tray tooltip: idle listening with custom ports");
     TrayStatusInput idle;
@@ -76,8 +78,9 @@ static void testTooltip() {
     idle.udpPort = 12345;
     idle.clientPort = 9555;
     idle.webPort = 8080;
-    EXPECT_EQ(formatTrayTooltip(idle),
-              std::string("Satellite \xC2\xB7 idle \xC2\xB7 UDP :12345, API :9555, Web :8080"));
+    idle.screenPort = 12346;
+    EXPECT_EQ(formatTrayTooltip(idle), std::string("Satellite \xC2\xB7 idle \xC2\xB7 UDP :12345, "
+                                                   "Screen :12346, API :9555, Web :8080"));
 
     TEST("tray tooltip: stopped state");
     TrayStatusInput stopped;
@@ -85,15 +88,39 @@ static void testTooltip() {
     stopped.udpPort = 9876;
     stopped.webPort = 9877;
     EXPECT_EQ(formatTrayTooltip(stopped),
-              std::string("Satellite \xC2\xB7 Stopped \xC2\xB7 UDP :9876, API :9443, Web :9877"));
+              std::string("Satellite \xC2\xB7 Stopped \xC2\xB7 UDP :9876, "
+                          "Screen :9880, API :9443, Web :9877"));
 
     TEST("tray tooltip: includes pending pairing count and stays within Win32 szTip limit");
     TrayStatusInput pairing = active;
     pairing.pendingPairRequests = 2;
     const std::string tip = formatTrayTooltip(pairing);
     EXPECT_EQ(tip, std::string("Satellite \xC2\xB7 2 / 16 \xC2\xB7 2 pairing \xC2\xB7 UDP :9876, "
-                               "API :9443, Web :9877"));
+                               "Screen :9880, API :9443, Web :9877"));
     EXPECT(tip.size() < 127);
+
+    TEST("tray tooltip: what a device shows or plays comes first");
+    TrayStatusInput shown = pairing;
+    shown.screenRows = {"Screen on TV", "Sound on Phone"};
+    EXPECT_EQ(
+        formatTrayTooltip(shown),
+        std::string("Satellite \xC2\xB7 Screen on TV \xC2\xB7 Sound on Phone \xC2\xB7 2 / 16 "
+                    "\xC2\xB7 2 pairing \xC2\xB7 UDP :9876, Screen :9880, API :9443, Web :9877"));
+
+    TEST("tray tooltip: a part that has no room is left out whole, and a shorter one still stands");
+    shown.screenRows = {std::string(100, 'n')};
+    EXPECT_EQ(formatTrayTooltip(shown),
+              "Satellite \xC2\xB7 " + std::string(100, 'n') + " \xC2\xB7 2 / 16");
+    shown.screenRows = {std::string(200, 'n')};
+    EXPECT_EQ(formatTrayTooltip(shown), formatTrayTooltip(pairing));
+
+    TEST("tray tooltip: the room is szTip's, in UTF-16 units");
+    const std::string twoUnits = "\xF0\x9F\x93\xBA";
+    std::string row(113, 'n'); // 9 for the name, 3 for the dot, 2 for the character: 127
+    shown.screenRows = {row + twoUnits};
+    EXPECT_EQ(formatTrayTooltip(shown), "Satellite \xC2\xB7 " + row + twoUnits);
+    shown.screenRows = {row + "n" + twoUnits};
+    EXPECT_EQ(formatTrayTooltip(shown), formatTrayTooltip(pairing));
 }
 
 static void testAttentionIndicator() {

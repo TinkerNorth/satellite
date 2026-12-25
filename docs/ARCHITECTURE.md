@@ -250,7 +250,7 @@ Linux-only suites build only there).
 |---|---|
 | Sessions and the hot path | `session_service`, `session_hot_path`, `session_topology`, `hot_table`, `lock_laws`, `tracked_mutex`, `gamepad_mux`, `receiver`, `udp_receive`, `idle_wakeups`, `input_report`, `pointer_frame`, `unknown_token_log`, `wire_stats` |
 | Wire and crypto | `session_crypto`, `pairing`, `pin_rotation`, `byte_order`, `byte_boundaries`, `hex`, `codecs`, `sony_buttons`, `descriptor_json`, `origin_guard` |
-| The PC's screen | `media_wire`, `media_crypto`, `frame_parity`, `send_controller`, `stream_life`, `screen_director`, `picture_link`, `screen_lanes`, `screen_service`, `routes_screen` |
+| The PC's screen | `media_wire`, `media_crypto`, `frame_parity`, `send_controller`, `stream_life`, `screen_director`, `picture_link`, `screen_lanes`, `screen_service`, `media_reasons`, `routes_screen`, `screen_sign`, `screen_words`, `web_screen_ui` |
 | Discovery and identity | `mdns_protocol`, `mdns_rejoin`, `discovery`, `machine_id`, `network_info`, `ipv4_util`, `single_instance` |
 | Routes and the dashboard | `routes_client`, `routes_admin`, `catalog`, `status_json`, `event_stream`, `event_broadcaster`, `dashboard_contract`, `debug_ui_contract`, `update_ui_contract`, `web_ui_perf`, `httplib_idle` |
 | Configuration and logging | `config_json`, `config_store`, `config_patch`, `config_effects`, `json`, `log_queue`, `log_ring`, `log_writer`, `crash_reporting` |
@@ -571,7 +571,8 @@ every long-lived thread obeys an event-driven near-0 Hz idle discipline:
   (`WaitForMultipleObjects(..., INFINITE)`) on Windows and
   `[netlinkFd, wakePipe]` (`poll(..., -1)`) on Linux (0 Hz idle).
 - **Native system trays (`platform/*/tray*`)**: driven by state-change
-  notifications (`ConfigStore`, `SessionService`, `UpdateService`, pairing,
+  notifications (`ConfigStore`, `SessionService`, `ScreenService`,
+  `UpdateService`, pairing,
   listening state, and Windows `WM_SETTINGCHANGE`), with zero periodic timers
   while idle (a temporary 2 s countdown timer runs only while a pairing prompt
   is actively pending).
@@ -2194,6 +2195,7 @@ that was given no release version) reads it (`app/screen_host.cpp`).
 | The socket, POSIX and Winsock | `net/udp_media_socket` |
 | The owner of the state | `app/screen_service` |
 | JSON in and out | `net/screen_json` |
+| What the three trays show of it: which device has the screen or the sound, the item that stops both, the switch | `app/tray_screen`, `core/screen_sign` |
 | What a platform without the feature answers, and the synthetic picture and sound | `adapters/screen` |
 
 ### Who owns what
@@ -2261,8 +2263,10 @@ thread makes one without a call to the system's random source.
 `ScreenService` keeps the only `ScreenDirector`. A change runs the director under
 `screen.state`, turns its effects into changes of the table and work for the worker,
 and moves the screen epoch. The notice to the clients goes out after the lock is
-released. A write carries only what a person changed; the director keeps the rest from
-its own state, so a client that read an older one undoes nothing.
+released, and so does the one to the tray (`setChangeCallback`). The tray then reads on
+its own thread who has the screen and the sound, and posts a notification for each that
+began since it last read. A write carries only what a person changed; the director keeps
+the rest from its own state, so a client that read an older one undoes nothing.
 
 It implements `IScreenSessionsPort`, through which `SessionService` tells it, outside
 its own locks, that sessions ended or a grant was lost. Every way a session ends

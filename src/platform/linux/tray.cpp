@@ -5,6 +5,7 @@
 
 #ifdef SATELLITE_HAS_TRAY
 
+#include "app/tray_screen.h"
 #include "config.h"
 #include "core/checked_io.h"
 #include "core/session_service.h"
@@ -23,6 +24,7 @@
 
 #include <sys/stat.h>
 
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -38,12 +40,16 @@
 struct TrayContext {
     UpdateService* updates = nullptr;
     SessionService* sessions = nullptr;
+    std::unique_ptr<satellite::tray::TrayScreen> screen;
 };
 
 static TrayContext g_trayCtx{};
 static AppIndicator* g_indicator = nullptr;
 static GtkWidget* g_menu = nullptr;
 static GtkWidget* g_statusItem = nullptr;
+// What a device shows and what one plays, and the item that ends both; hidden while nothing is.
+static std::array<GtkWidget*, 2> g_screenRows{};
+static GtkWidget* g_stopScreenItem = nullptr;
 static GtkWidget* g_updateItem = nullptr;
 static GtkWidget* g_mouseControlItem = nullptr;
 static GtkWidget* g_screenItem = nullptr;
@@ -80,6 +86,8 @@ struct ActivePairNotif {
 };
 
 static std::unordered_map<std::string, ActivePairNotif> g_activePairNotifs;
+// The last one of each kind, by SignOf; whoever takes the screen over replaces the one before.
+static std::array<NotifyNotification*, 2> g_screenNotifs{};
 
 static void closePairNotificationById(const std::string& deviceId) {
     const auto it = g_activePairNotifs.find(deviceId);
@@ -140,6 +148,11 @@ static void onOpenUI(GtkMenuItem*, gpointer) { openLocalUrl("/dashboard"); }
 static void onDiagnostics(GtkMenuItem*, gpointer) { openLocalUrl("/diagnostics"); }
 
 static void onSupportDish(GtkMenuItem*, gpointer) { openLocalUrl("/support"); }
+
+static void onStopShowing(GtkMenuItem*, gpointer) {
+    logMsg(LogLevel::INFO, "tray", "The operator stopped the picture and the sound");
+    g_trayCtx.screen->stopEverything();
+}
 
 static void onToggleMouseControl(GtkCheckMenuItem* item, gpointer data) {
     if (g_syncingMouseItem) return;
@@ -251,7 +264,8 @@ static void syncPairMenuItems(const std::vector<PairRequestView>& reqs) {
     if (reqs.empty()) return;
 
     auto* shell = gobjectCast<GtkMenuShell>(g_menu, GTK_TYPE_MENU_SHELL);
-    gint insertPos = 2; // 0 = status item, 1 = status separator
+    // The status row, the screen's items and their separator stand above.
+    gint insertPos = static_cast<gint>(g_screenRows.size()) + 3;
     for (const auto& r : reqs) {
         const std::string label = "Pairing: " + (r.deviceName.empty() ? r.clientIP : r.deviceName) +
                                   " (" + r.clientIP + ")\xE2\x80\xA6";
@@ -297,15 +311,34 @@ buildTrayStatus(const TrayContext& ctx, const std::vector<PairRequestView>& pair
     if (g_configStore) {
         const std::shared_ptr<const Config> cfg = g_configStore->current();
         in.udpPort = cfg->udpPort;
+        in.screenPort = cfg->screenPort;
         in.clientPort = DEFAULT_CLIENT_PORT;
         in.webPort = cfg->webPort;
     }
+    in.screenRows = ctx.screen->tooltipRows();
     in.pendingPairRequests = pairReqs.size();
     in.updateReady = (upd.state == UpdateState::Downloaded && upd.info.available);
     return in;
 }
 
 static gboolean syncMenuState(gpointer data);
+static void postScreenNotice(const satellite::tray::ScreenNotice& notice);
+
+static void showLabelled(GtkWidget* item, const std::string& label) {
+    if (!label.empty()) {
+        gtk_menu_item_set_label(gobjectCast<GtkMenuItem>(item, GTK_TYPE_MENU_ITEM), label.c_str());
+    }
+    gtk_widget_set_visible(item, static_cast<gboolean>(!label.empty()));
+}
+
+static void syncScreenItems(const satellite::tray::TrayScreen& screen) {
+    const std::vector<std::string> rows = screen.rows();
+    for (size_t i = 0; i < g_screenRows.size(); i++) {
+        showLabelled(g_screenRows[i], i < rows.size() ? rows[i] : std::string());
+    }
+    showLabelled(g_stopScreenItem, screen.stopItem());
+    gtk_widget_set_sensitive(g_screenItem, static_cast<gboolean>(screen.switchWorks()));
+}
 
 static gboolean pollPairExpiry(gpointer data) {
     syncMenuState(data);
@@ -315,6 +348,10 @@ static gboolean pollPairExpiry(gpointer data) {
 static gboolean syncMenuState(gpointer data) {
     const auto* const ctx = static_cast<const TrayContext*>(data);
     if (!g_trayActive.load(std::memory_order_acquire) || ctx == nullptr) return G_SOURCE_REMOVE;
+    for (const satellite::tray::ScreenNotice& notice : ctx->screen->refresh()) {
+        postScreenNotice(notice);
+    }
+    syncScreenItems(*ctx->screen);
     const std::vector<PairRequestView> pairReqs = pendingPairRequests();
     const UpdateStatusSnapshot upd =
         ctx->updates != nullptr ? ctx->updates->snapshot() : UpdateStatusSnapshot{};
@@ -372,7 +409,7 @@ static gboolean syncMenuState(gpointer data) {
         }
     }
     if (g_screenItem != nullptr) {
-        const bool allow = cfg->allowScreen;
+        const bool allow = ctx->screen->switchOn();
         if (allow != g_lastAllowScreen) {
             g_lastAllowScreen = allow;
             g_syncingScreenItem = true;
@@ -494,6 +531,32 @@ static void onPairDefaultAction(NotifyNotification*, char* /*action*/, gpointer)
     openLocalUrl("/dashboard");
 }
 
+static void postScreenNotice(const satellite::tray::ScreenNotice& notice) {
+    NotifyNotification*& last = g_screenNotifs[static_cast<size_t>(notice.of)];
+    const std::string icon = pairingNotificationIcon();
+    if (last != nullptr) {
+        notify_notification_update(last, notice.text.c_str(), nullptr, icon.c_str());
+    } else {
+        last = notify_notification_new(notice.text.c_str(), nullptr, icon.c_str());
+        if (notifyServerSupportsActions()) {
+            notify_notification_add_action(last, "default", "Open Dashboard", onPairDefaultAction,
+                                           nullptr, nullptr);
+        }
+    }
+    GError* err = nullptr;
+    if (notify_notification_show(last, &err) == FALSE) { g_clear_error(&err); }
+}
+
+static void closeScreenNotices() {
+    for (NotifyNotification*& notif : g_screenNotifs) {
+        if (notif == nullptr) continue;
+        GError* err = nullptr;
+        if (notify_notification_close(notif, &err) == FALSE) { g_clear_error(&err); }
+        g_object_unref(notif);
+        notif = nullptr;
+    }
+}
+
 static void onPairAccept(NotifyNotification*, char* /*action*/, gpointer user_data) {
     const auto* id = static_cast<const char*>(user_data);
     if (id != nullptr) confirmPairing(id);
@@ -563,10 +626,30 @@ void notifyPairRequestLinux(const std::string& deviceId) {
     g_idle_add(showPairPromptIdle, new std::string(deviceId));
 }
 #else
+static void postScreenNotice(const satellite::tray::ScreenNotice&) {}
 void notifyPairRequestLinux(const std::string&) {}
 #endif
 
-bool addTrayIcon(UpdateService& updates, SessionService& sessions) {
+// GLib reads LANGUAGE, LC_ALL, LC_MESSAGES and LANG, as every GTK program does.
+static satellite::tray::ScreenWords screenWords() {
+    std::vector<std::string> languages;
+    for (const gchar* const* name = g_get_language_names(); *name != nullptr; name++) {
+        languages.emplace_back(*name);
+    }
+    return satellite::tray::loadScreenWords(g_webDir, languages,
+                                            satellite::tray::MenuCase::Sentence);
+}
+
+// Never by gtk_widget_show_all: syncScreenItems shows them while they have something to say.
+static GtkWidget* newHiddenItem(GtkMenuShell* shell) {
+    GtkWidget* item = gtk_menu_item_new_with_label("");
+    gtk_widget_set_no_show_all(item, TRUE);
+    gtk_menu_shell_append(shell, item);
+    return item;
+}
+
+bool addTrayIcon(UpdateService& updates, SessionService& sessions,
+                 satellite::screen::ScreenService& screen) {
     if (getenv("DISPLAY") == nullptr && getenv("WAYLAND_DISPLAY") == nullptr) { return false; }
     int argc = 0;
     char** argv = nullptr;
@@ -575,7 +658,8 @@ bool addTrayIcon(UpdateService& updates, SessionService& sessions) {
     notify_init(APP_TITLE);
 #endif
 
-    g_trayCtx = TrayContext{&updates, &sessions};
+    g_trayCtx = TrayContext{&updates, &sessions,
+                            std::make_unique<satellite::tray::TrayScreen>(screen, screenWords())};
 
     g_indicator = newStatusIndicator("satellite", "input-gaming");
     if (g_indicator == nullptr) {
@@ -596,6 +680,12 @@ bool addTrayIcon(UpdateService& updates, SessionService& sessions) {
     g_statusItem = gtk_menu_item_new_with_label(g_lastStatusLine.c_str());
     gtk_widget_set_sensitive(g_statusItem, FALSE);
     gtk_menu_shell_append(shell, g_statusItem);
+    for (GtkWidget*& row : g_screenRows) {
+        row = newHiddenItem(shell);
+        gtk_widget_set_sensitive(row, FALSE);
+    }
+    g_stopScreenItem = newHiddenItem(shell);
+    g_signal_connect(g_stopScreenItem, "activate", G_CALLBACK(onStopShowing), nullptr);
     gtk_menu_shell_append(shell, gtk_separator_menu_item_new());
 
     GtkWidget* openItem = gtk_menu_item_new_with_label("Open Dashboard");
@@ -613,13 +703,8 @@ bool addTrayIcon(UpdateService& updates, SessionService& sessions) {
     g_signal_connect(g_mouseControlItem, "toggled", G_CALLBACK(onToggleMouseControl), &sessions);
     gtk_menu_shell_append(shell, g_mouseControlItem);
 
-    g_screenItem = gtk_check_menu_item_new_with_label("Allow screen and sound");
-    g_lastAllowScreen = cfg->allowScreen;
-    g_syncingScreenItem = true;
-    gtk_check_menu_item_set_active(
-        gobjectCast<GtkCheckMenuItem>(g_screenItem, GTK_TYPE_CHECK_MENU_ITEM),
-        static_cast<gboolean>(g_lastAllowScreen));
-    g_syncingScreenItem = false;
+    g_screenItem = gtk_check_menu_item_new_with_label(g_trayCtx.screen->switchLabel().c_str());
+    g_lastAllowScreen = false; // as it is made; the first syncMenuState sets it
     g_signal_connect(g_screenItem, "toggled", G_CALLBACK(onToggleScreenViewing), &sessions);
     gtk_menu_shell_append(shell, g_screenItem);
 
@@ -674,6 +759,7 @@ void removeTrayIcon() {
     }
 #ifdef SATELLITE_HAS_LIBNOTIFY
     closeAllPairNotifications();
+    closeScreenNotices();
 #endif
     if (g_indicator != nullptr) {
         app_indicator_set_status(g_indicator, APP_INDICATOR_STATUS_PASSIVE);
@@ -687,6 +773,8 @@ void removeTrayIcon() {
     g_lastAttention = false;
     g_menu = nullptr;
     g_statusItem = nullptr;
+    g_screenRows = {};
+    g_stopScreenItem = nullptr;
     g_updateItem = nullptr;
     g_mouseControlItem = nullptr;
     g_screenItem = nullptr;
@@ -699,7 +787,9 @@ void removeTrayIcon() {
 
 #else // SATELLITE_HAS_TRAY
 
-bool addTrayIcon(UpdateService&, SessionService&) { return false; }
+bool addTrayIcon(UpdateService&, SessionService&, satellite::screen::ScreenService&) {
+    return false;
+}
 void removeTrayIcon() {}
 void requestTrayRefresh() {}
 void notifyPairRequestLinux(const std::string&) {}
