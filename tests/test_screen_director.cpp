@@ -1407,13 +1407,48 @@ void testWhoseCastItIs() {
     EXPECT(!same.director.view(TV).ended);
     EXPECT(same.isAt(TV, Where::None, Where::Self));
 
+    TEST("each device reads whether it sent the picture there; the operator sent none");
+    const auto isOwn = [](const Pc& pc, DeviceRef device) {
+        return pc.director.view(device).castIsOwn;
+    };
+    Pc sent(true);
+    EXPECT(!isOwn(sent, PHONE));
+    sent.put(PHONE, castTo(CAST));
+    EXPECT(isOwn(sent, PHONE) && !isOwn(sent, TV) && !isOwn(sent, 0));
+
+    TEST("another app or another sound there, from another device: it stays its sender's");
+    ScreenPut tile = castTo(CAST);
+    tile.app = DESKTOP_APP;
+    EXPECT(sent.put(TV, tile) == PutResult::Ok);
+    EXPECT(isOwn(sent, PHONE) && !isOwn(sent, TV));
+    tile.audio = SoundTarget::None;
+    EXPECT(sent.put(TV, tile) == PutResult::Ok);
+    EXPECT(isOwn(sent, PHONE) && !isOwn(sent, TV));
+
+    TEST("the same once more, which is what sending it there reads as: it is that device's now");
+    const uint32_t shown = sent.epoch.current();
+    sent.put(PHONE, tile);
+    EXPECT_EQ(sent.epoch.current(), shown);
+    sent.put(TV, tile);
+    EXPECT(sent.last.empty()); // the TV itself is asked for nothing
+    EXPECT(isOwn(sent, TV) && !isOwn(sent, PHONE));
+    EXPECT(sent.epoch.current() != shown);
+    EXPECT(!sent.director.view(PHONE).ended); // nothing has
+
+    TEST("and so is its end");
+    EXPECT(sent.director.deviceRemoved(PHONE).empty());
+    sent.director.castFailed(CAST, EndReason::ViewerLost);
+    EXPECT(sent.endedAs(TV, EndReason::ViewerLost));
+    EXPECT(!sent.director.view(PHONE).ended);
+    EXPECT(!isOwn(sent, TV));
+
     TEST("the sender's session ends: the TV keeps playing, and it is still that device's");
     Pc leaves(true);
     leaves.put(PHONE, castTo(CAST));
     const uint32_t before = leaves.epoch.current();
     EXPECT(leaves.director.sessionEnded(PHONE, EndReason::SessionClosed).empty());
     EXPECT_EQ(leaves.epoch.current(), before);
-    EXPECT(leaves.isAt(PHONE, Where::Cast, Where::Cast));
+    EXPECT(leaves.isAt(PHONE, Where::Cast, Where::Cast) && isOwn(leaves, PHONE));
     leaves.director.castFailed(CAST, EndReason::Stopped);
     EXPECT(leaves.endedAs(PHONE, EndReason::Stopped));
 
@@ -1541,6 +1576,7 @@ void testAnySequence() {
                           v.audio,
                           v.soundRoute,
                           v.cast,
+                          v.castIsOwn,
                           v.apps,
                           v.closing,
                           v.stream ? v.stream->id : 0U,
@@ -1646,10 +1682,12 @@ void testAnySequence() {
         }
         int pictures = 0;
         int sounds = 0;
+        int senders = 0;
         for (const DeviceRef d : devices) {
             const ScreenView v = pc.director.view(d);
             pictures += v.video == Where::Self ? 1 : 0;
             sounds += v.audio == Where::Self ? 1 : 0;
+            senders += v.castIsOwn ? 1 : 0;
             EXPECT_EQ(v.stream.has_value(), v.video == Where::Self || v.audio == Where::Self);
             if (v.stream) {
                 EXPECT_EQ(v.stream->params.video.has_value(), v.video == Where::Self);
@@ -1670,6 +1708,7 @@ void testAnySequence() {
             }
         }
         EXPECT(pictures <= 1 && sounds <= 1);
+        EXPECT_EQ(senders, now.video == Where::Cast ? 1 : 0);
         const std::array after{summary(PHONE), summary(TV), summary(TABLET)};
         if (before != after) EXPECT(pc.epoch.current() != epoch);
     }

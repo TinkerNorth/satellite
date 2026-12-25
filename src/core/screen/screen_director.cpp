@@ -320,6 +320,12 @@ ScreenDirector::PutOutcome ScreenDirector::put(DeviceRef caller, const ScreenPut
     }
 
     const State before = state_;
+    // Sent to the TV it is on, with the app and the sound as they are: that is another
+    // device asking for the very picture there is, and from here on it is that one's.
+    const bool sentAgain = move.picture.kind == Place::Kind::Cast &&
+                           move.picture == state_.picture && move.route == state_.route &&
+                           write.app == state_.app;
+    if (sentAgain) state_.castSender = caller;
     relocate(move, out.effects);
     if (write.app) makeCurrent(*write.app, nowUs, out.effects);
     settle(before);
@@ -559,6 +565,7 @@ ScreenView ScreenDirector::view(DeviceRef caller) const noexcept {
     out.audio = where(state_.sound);
     out.soundRoute = state_.route.kind;
     if (state_.picture.kind == Place::Kind::Cast) out.cast = state_.picture.ref;
+    out.castIsOwn = caller != 0 && caller == state_.castSender;
     if (const Stream* stream = streamOf(caller)) out.stream = {stream->id, stream->params};
     for (const Ended& ended : state_.ended) {
         if (ended.device != caller || caller == 0) continue;
