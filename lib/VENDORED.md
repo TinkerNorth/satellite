@@ -321,3 +321,29 @@ the 90-day freshness window.
   hardened DriverStore registry loader (`src/core/screen/win_vpl_lookup.h`),
   which never searches `PATH`, the working directory or user environment
   variables.
+
+## Google's Cast certificates (`src/net/cast_roots.cpp`)
+
+- Component: chromium/openscreen
+- Upstream: https://github.com/chromium/openscreen
+- Pinned-commit: dd93959109fdb354d6dc247a5a3fe988344c5fb6
+- Last-vendored: 2026-12-24
+- License: BSD-3-Clause
+- Notes: data that a Cast device's proof is judged by, and no code. The three
+  certificates are the bytes of upstream's arrays under
+  `cast/common/certificate/`, written as PEM: Cast Root CA
+  (`cast_root_ca_cert_der-inc.h`, ends 2034-03-28), Eureka Root CA
+  (`eureka_root_ca_der-inc.h`, ends 2032-12-12) and Cast CRL Root CA
+  (`cast_crl_root_ca_cert_der-inc.h`, ends 2036-07-27). openscreen carries no
+  revocation list, so the one beside them is Chromium's `kCastFallbackCRLs`
+  (`components/media_router/common/providers/cast/certificate/cast_fallback_crl.h`
+  at chromium/src 4d1ae855ba7a2d148afa6a8817976c6efa641f18, also
+  `BSD-3-Clause`), byte for byte: Google signed it on 2023-08-04, it names 13
+  keys and 2 ranges of serial numbers, and Satellite goes on applying it.
+  `tests/fixtures/cast/` holds three device chains from
+  `test/data/cast/common/certificate/certificates/`, unchanged.
+  `test_cast_device_auth` pins the SHA-256 of each certificate, holds the list
+  to Google's signature, and fails from 2031-12-13 on, a year before the first
+  certificate ends. A re-check compares the three arrays and the list with
+  upstream's newest and takes over what is new there: a further root is a
+  device this program would refuse, a longer list a device it would trust.

@@ -2765,6 +2765,9 @@ if(TARGET satellite)
         src/core/cast/proto_wire.cpp
         src/core/cast/cast_message.cpp
         src/core/cast/device_auth.cpp
+        src/net/cast_certificates.cpp
+        src/net/cast_device_auth.cpp
+        src/net/cast_roots.cpp
     )
     target_include_directories(satellite_cast PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     satellite_use_platform_headers(satellite_cast)
@@ -2773,17 +2776,23 @@ if(TARGET satellite)
     target_link_libraries(satellite_cast PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
     target_link_libraries(satellite PRIVATE satellite_cast)
 
-    foreach(cast_test IN ITEMS test_cast_message test_cast_auth_messages)
+    foreach(cast_test IN ITEMS test_cast_message test_cast_auth_messages
+            test_cast_certificates test_cast_device_auth)
         satellite_add_pure_test(${cast_test} tests/${cast_test}.cpp)
         satellite_use_platform_headers(${cast_test})
         target_link_libraries(${cast_test} PRIVATE satellite_cast)
     endforeach()
+    target_compile_definitions(test_cast_certificates PRIVATE
+        CAST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/cast")
 endif()
-if(SATELLITE_FUZZ)
+if(SATELLITE_FUZZ AND TARGET satellite_cast)
     satellite_add_media_fuzz(fuzz_cast_message ../cast_corpus/message
         src/core/cast/proto_wire.cpp src/core/cast/cast_message.cpp)
-    foreach(cast_fuzz IN ITEMS fuzz_cast_message)
+    satellite_add_media_fuzz(fuzz_cast_auth ../cast_corpus/auth
+        src/core/cast/proto_wire.cpp src/core/cast/device_auth.cpp
+        src/net/cast_certificates.cpp src/net/cast_device_auth.cpp src/net/cast_roots.cpp)
+    foreach(cast_fuzz IN ITEMS fuzz_cast_message fuzz_cast_auth)
         # The standalone driver's main runs under the tests' watch.
-        target_link_libraries(${cast_fuzz} PRIVATE satellite_test_watch)
+        target_link_libraries(${cast_fuzz} PRIVATE satellite_test_watch OpenSSL::Crypto)
     endforeach()
 endif()
