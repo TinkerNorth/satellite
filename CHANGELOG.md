@@ -64,6 +64,17 @@ unchanged.
   discovery (plus `-dev`-only `SATELLITE_SCREEN_SOURCE=pattern`,
   `SATELLITE_SCREEN_DEV_APPS` and the `screen_viewer` CLI reference viewer), and
   `IOPMAssertion` display keep-awake.
+- **Linux host screen, sound, Steam Big Picture, keep-awake, and tray-less sign:**
+  all media/GPU/display/D-Bus libraries are loaded at runtime via `dlopen` (zero new
+  link-time dependencies; headless builds remain unaffected). Captures via Wayland
+  `xdg-desktop-portal` ScreenCast + PipeWire (with persisted `screenRestoreToken`
+  redacted from diagnostics, and explicit operator `POST /api/screen/choose-screen`
+  consent) or X11 MIT-SHM/XDamage/XFixes/XRandR; encodes via NVENC, VA-API (zero-copy
+  DMA-BUF VPP, Fedora stock-Mesa detection), Vulkan Video probing, and OpenH264
+  software fallback with zero-reordering SPS headers; captures system audio via PipeWire
+  or PulseAudio; launches/watches Steam Big Picture cleanly; inhibits sleep/screensaver
+  via D-Bus; and shows a persistent resident notification with a Stop action plus
+  `org.freedesktop.portal.Background` status on tray-less Linux desktops.
 - The screen state notice: a heartbeat may carry the screen epoch the client last
   read, and `SCREEN_STATE` (`0x0018`) names the PC's. Both are counted in Debug.
 - **Windows PC sound, apps, keep-awake and media socket:** event-driven WASAPI

@@ -253,7 +253,7 @@ Linux-only suites build only there).
 |---|---|
 | Sessions and the hot path | `session_service`, `session_hot_path`, `session_topology`, `hot_table`, `lock_laws`, `tracked_mutex`, `gamepad_mux`, `receiver`, `udp_receive`, `idle_wakeups`, `input_report`, `pointer_frame`, `unknown_token_log`, `wire_stats` |
 | Wire and crypto | `session_crypto`, `pairing`, `pin_rotation`, `byte_order`, `byte_boundaries`, `hex`, `codecs`, `sony_buttons`, `descriptor_json`, `origin_guard` |
-| The PC's screen | `media_wire`, `media_crypto`, `frame_parity`, `send_controller`, `stream_life`, `screen_director`, `picture_link`, `screen_lanes`, `screen_service`, `media_reasons`, `routes_screen`, `screen_sign`, `screen_words`, `web_screen_ui`, `mac_bitstream`, `mac_pattern`, `mac_sound_resampler`, `mac_screen_ports`, `win_pcm_convert`, `win_apps_decision`, `udp_send_batch`, `win_udp_socket`, `win_screen_ports` |
+| The PC's screen | `media_wire`, `media_crypto`, `frame_parity`, `send_controller`, `stream_life`, `screen_director`, `picture_link`, `screen_lanes`, `screen_service`, `media_reasons`, `routes_screen`, `screen_sign`, `screen_words`, `web_screen_ui`, `mac_bitstream`, `mac_pattern`, `mac_sound_resampler`, `mac_screen_ports`, `win_picture_policy`, `win_vpl_lookup`, `win_color_math`, `win_bitstream`, `win_pcm_convert`, `win_apps_decision`, `udp_send_batch`, `win_udp_socket`, `win_screen_ports`, `linux_picture_policy`, `linux_apps_policy`, `linux_bitstream`, `linux_pixel_convert`, `linux_screen_runtime` |
 | Discovery and identity | `mdns_protocol`, `mdns_rejoin`, `discovery`, `machine_id`, `network_info`, `ipv4_util`, `single_instance` |
 | Routes and the dashboard | `routes_client`, `routes_admin`, `catalog`, `status_json`, `event_stream`, `event_broadcaster`, `dashboard_contract`, `debug_ui_contract`, `update_ui_contract`, `web_ui_perf`, `httplib_idle` |
 | Configuration and logging | `config_json`, `config_store`, `config_patch`, `config_effects`, `json`, `log_queue`, `log_ring`, `log_writer`, `crash_reporting` |
@@ -2480,6 +2480,35 @@ most, so a path that carries large datagrams only some of the time is not probed
 ceaselessly and one whose first probes were lost is retried. It falls back when 3
 flights of larger datagrams were reported past and none was completed, at least half
 the datagrams since were lost, and something still arrived.
+
+### Linux screen, sound, apps, keep-awake, and tray-less sign
+
+All Linux media, display, GPU, and D-Bus libraries (`libpipewire-0.3`, `libpulse`,
+`libva`, `libva-drm`, `libnvidia-encode`, `libcuda`, `libvulkan`, `libX11`,
+`libXext`, `libXdamage`, `libXfixes`, `libXrandr`, `libopenh264`, `libdbus-1`) are
+loaded exclusively at runtime via `dlopen` (`src/platform/linux/screen/dl_loader.h`),
+so one Linux binary runs on desktop, Wayland, X11, and headless servers without new
+shared-library package dependencies.
+
+- **Pure decision policy & bitstream utilities:** `src/core/screen/linux_picture_policy.{h,cpp}`
+  decides capture backend (`WaylandPortalPipeWire` -> `X11Shm`), encoder cascade
+  (`NVENC` -> `VA-API` -> `VulkanVideo` -> `OpenH264` with Fedora stock-Mesa codec
+  detection), and sound backend (`PipeWire` -> `PulseAudio`). `src/core/screen/linux_apps_policy.{h,cpp}`
+  handles Steam Big Picture discovery, AppImage `LD_LIBRARY_PATH`/`APPDIR` scrubbing,
+  and `/proc` parsing. `src/platform/linux/screen/linux_bitstream.{h,cpp}` strips filler
+  NALUs and patches H.264/HEVC SPS headers to guarantee `whatReordering() == Reordering::SaysNone`.
+- **Wayland consent & restore token:** `PortalPipeWireCapture` uses
+  `org.freedesktop.portal.ScreenCast` (`source_type=1`, `cursor_mode=2`, `persist_mode=2`)
+  and persists the opaque `screenRestoreToken` in `config.json` (redacted from logs and
+  in `DIAGNOSTICS_FORBIDDEN_KEYS`). Interactive portal consent runs only on explicit
+  operator action (`POST /api/screen/choose-screen` or `POST /api/screen/selftest` when
+  `NotPermitted`), never on unsolicited client connections.
+- **Persistent tray-less sign:** `LinuxScreenSign` detects whether a StatusNotifierItem
+  tray host is active (`org.kde.StatusNotifierWatcher`). When no tray host renders an
+  indicator (for example vanilla GNOME or headless builds), it posts a persistent resident
+  desktop notification naming the watching/listening device with a live `Stop` action and
+  updates `org.freedesktop.portal.Background` `SetStatus` so GNOME Quick Settings retains
+  the live sign.
 
 ## Updater
 

@@ -36,11 +36,21 @@ finish-args:
   - --share=ipc
   - --socket=wayland
   - --socket=fallback-x11
+  # PipeWire for Wayland ScreenCast video and desktop sound capture, with
+  # PulseAudio fallback for older desktops.
+  - --filesystem=xdg-run/pipewire-0
+  - --socket=pulseaudio
+  # XDG Desktop Portals for Wayland ScreenCast consent, keep-awake Inhibit,
+  # and GNOME Shell Background status.
+  - --talk-name=org.freedesktop.portal.Desktop
+  - --talk-name=org.freedesktop.portal.ScreenCast
+  - --talk-name=org.freedesktop.portal.Inhibit
+  - --talk-name=org.freedesktop.portal.Background
   # Tray icon via libayatana-appindicator -> StatusNotifierItem.
   - --talk-name=org.kde.StatusNotifierWatcher
   - --talk-name=com.canonical.AppMenu.Registrar
   - --talk-name=org.ayatana.indicator.application
-  # libnotify talks to the notification service directly, not via a portal.
+  # Desktop notifications (pairing requests and persistent tray-less screen sign).
   - --talk-name=org.freedesktop.Notifications
 
 cleanup:
