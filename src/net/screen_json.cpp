@@ -441,15 +441,19 @@ JsonOut screenOverviewJson(const ScreenOverview& overview) {
 
 JsonOut screenCheckJson(const ScreenCheck& check) {
     JsonOut j;
-    j["ok"] = check.ok;
-    j["source"] = sourceJson(check.screen);
+    j["ok"] = check.ok();
+    if (check.captured) j["source"] = sourceJson(*check.captured);
     j["encoder"] = check.encoder;
-    j["codec"] = codecName(check.codec);
+    if (check.codec) j["codec"] = codecName(*check.codec);
     j["frames"] = check.frames;
-    j["meanEncodeUs"] = check.meanEncodeUs;
+    if (check.meanEncodeUs) j["meanEncodeUs"] = *check.meanEncodeUs;
+    if (check.heard) {
+        j["sound"] = {{"sampleRate", AUDIO_SAMPLE_RATE}, {"channels", PC_SOUND_CHANNELS}};
+    }
     j["sendBufferBytes"] = check.sendBufferBytes;
-    if (!check.ok) {
-        j["failedStep"] = check.failedStep;
+    if (!check.ok()) {
+        j["failedStep"] = checkStepName(check.failedStep);
+        j["reason"] = check.reason;
         j["detail"] = check.detail;
         j["code"] = check.code;
     }

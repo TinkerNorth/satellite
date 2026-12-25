@@ -202,10 +202,11 @@ class BreakablePicture final : public IPicturePort {
 
 class BreakableSound final : public ISoundPort {
   public:
-    enum class Break : uint8_t { No, Refuses, FailsLater };
+    enum class Break : uint8_t { No, Refuses, FailsLater, HangsInStart, GivesNothing };
 
     std::atomic<Break> how{Break::No};
     std::atomic<bool> unavailable{false};
+    std::atomic<bool> letGo{false};
     std::atomic<uint32_t> starts{0};
 
     SoundSupport support() override {
@@ -223,6 +224,11 @@ class BreakableSound final : public ISoundPort {
             return {false, SoundReason::CaptureFailed, PLATFORM_WORDS, -10863};
         case Break::FailsLater:
             sink.onSoundFailed(-66748);
+            return {true, SoundReason::None, {}, 0};
+        case Break::HangsInStart:
+            while (!letGo) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            break;
+        case Break::GivesNothing: // as some systems do while nothing plays
             return {true, SoundReason::None, {}, 0};
         }
         return inner_.start(sink);
@@ -365,6 +371,7 @@ struct ScreenHostFixture {
     }
     ~ScreenHostFixture() {
         picture.letGo = true;
+        sound.letGo = true;
         apps.hangs = false;
         screen.stop();
     }

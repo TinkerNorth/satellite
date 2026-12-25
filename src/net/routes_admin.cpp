@@ -687,18 +687,13 @@ static void stopScreenRoute(satellite::screen::ScreenService* screen, Response& 
     replyScreenOverview(*screen, res);
 }
 
-// A failed check is an answer, not an error: 200 with the step and its number.
+// A failed check is an answer, not an error: 200 with the step, why, and its number.
 static void checkScreenRoute(satellite::screen::ScreenService* screen, Response& res) {
     if (screen == nullptr) {
         replyNoScreen(res);
         return;
     }
-    const satellite::screen::ScreenCheck check = screen->check();
-    if (check.failedStep == satellite::screen::CHECK_IN_USE) {
-        replyError(res, 409, "screenInUse");
-        return;
-    }
-    replyJson(res, jsonDump(satellite::screen::screenCheckJson(check)));
+    replyJson(res, jsonDump(satellite::screen::screenCheckJson(screen->check())));
 }
 
 static void connectionsRoute(SessionService& svc, const Request&, Response& res) {

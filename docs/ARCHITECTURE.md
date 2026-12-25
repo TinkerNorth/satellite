@@ -30,7 +30,7 @@ pairing port, and the admin UI on 9877 is loopback-only and never advertised.
 |-------|-------------------------------------------|-----------------|
 | 9876  | UDP data streams                          | `udpPort`       |
 | 9877  | Admin web UI + admin API (loopback only)  | `webPort`       |
-| 9880  | Media lane: the PC's screen and sound (UDP; bound while the operator allows the screen and this PC can show it) | `screenPort` |
+| 9880  | Media lane: the PC's screen and sound (UDP; bound while the operator allows the screen and this PC can show it, and for a moment by the operator's check) | `screenPort` |
 | 9443  | HTTPS client API (pairing, sessions, catalog) | (fixed `DEFAULT_CLIENT_PORT`) |
 | 9879  | UDP discovery (legacy beacon)             | `discPort`      |
 | 5353  | mDNS (`_satellite._udp.local.`)           | (RFC 6762 fixed)|
@@ -2299,6 +2299,12 @@ words, which can name an app or a file.
 The operator's stop, the `allowScreen` switch and the end of the service stop
 everything wherever it is, with `stopped`, `disabledByHost` and `shutdown`. So does
 another screen port, with `stopped`: a stream cannot follow to it.
+
+The operator's check (`app/screen_check.h`) runs on the worker, so what a viewer asks for
+meanwhile waits for its end: a second of the picture and at most 300 ms for the sound.
+It reads again what the ports say, and what it finds becomes the reason the operator
+reads, so the two never disagree. Its last step is the port: the lane has it while the
+switch is on, and otherwise the socket is opened for a moment and closed.
 
 Closing an app is a question put to it: the director marks the app as closing for
 10 s, the worker asks, and nothing else moves until `IAppsPort` lists it as not

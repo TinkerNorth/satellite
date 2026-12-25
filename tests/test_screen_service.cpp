@@ -28,6 +28,17 @@ std::string lines(ScreenHostFixture& host) {
     return std::string(now.reason) + "/" + now.soundReason;
 }
 
+// What a check says: the first step that failed and why, or "worked", then the figures of
+// the steps that did.
+std::string told(const ScreenCheck& check) {
+    std::string out = "worked";
+    if (!check.ok()) out = std::string(checkStepName(check.failedStep)) + ": " + check.reason;
+    if (check.captured) out += ", captured";
+    if (check.meanEncodeUs) out += ", encoded";
+    if (check.heard) out += ", heard";
+    return out;
+}
+
 void testPlayAndStop() {
     TEST("a device that plays sees the picture and hears the sound, and the PC stays awake");
     ScreenHostFixture host;
@@ -288,9 +299,7 @@ void testNothingToShow() {
     EXPECT_EQ(std::string(seen.soundReason), std::string("notOnThisSystem"));
     std::this_thread::sleep_for(30ms);
     EXPECT_EQ(socket.port(), uint16_t{0});
-    const ScreenCheck check = screen.check();
-    EXPECT(!check.ok);
-    EXPECT_EQ(check.failedStep, std::string("support"));
+    EXPECT_EQ(told(screen.check()), std::string("capture: notOnThisSystem"));
     screen.stop();
 }
 
@@ -804,35 +813,138 @@ void testEncoderGoes() {
     EXPECT_EQ(lines(host), std::string("/"));
 }
 
+constexpr std::string_view ALL_WORKED = "worked, captured, encoded, heard";
+
 void testCheck() {
-    TEST("the check captures and encodes for a second and says what it used");
+    TEST("the check captures and encodes for a second, hears the sound and says what it used");
     ScreenHostFixture host;
     host.screen.start();
+    EXPECT(waitUntil([&] { return host.socket.port() != 0; }));
     const auto askedAt = SteadyClock::now();
     const ScreenCheck check = host.screen.check();
-    EXPECT_TELLING(check.ok, check.failedStep << ": " << check.detail << ", " << check.code);
-    EXPECT_EQ(check.failedStep, std::string());
+    EXPECT_EQ(told(check), ALL_WORKED);
     // More than the first: how many is the machine's affair.
     EXPECT_TELLING(check.frames > 1 && check.frames <= 61, "frames " << check.frames);
     EXPECT(SteadyClock::now() - askedAt >= 1s);
-    EXPECT_EQ(check.screen.width, 1920U);
+    EXPECT(check.captured && check.captured->width == 1920 && check.captured->refreshHz == 60);
+    EXPECT(check.codec == VideoCodec::H264);
+    EXPECT(check.sendBufferBytes > 0);
 
-    TEST("a check that fails names the step and the platform's number");
+    TEST("and nothing leaves the PC for it");
+    EXPECT_EQ(host.socket.sends.load(), uint64_t{0});
+
+    TEST("a check that fails names the step, why, and the platform's number; the line agrees");
     host.picture.how = Break::Refuses;
     const ScreenCheck refused = host.screen.check();
-    EXPECT(!refused.ok);
-    EXPECT_EQ(refused.failedStep, std::string("encode"));
+    EXPECT_EQ(told(refused), std::string("encode: graphicsFailed, heard"));
     EXPECT_EQ(refused.code, int64_t{-12903});
+    EXPECT_EQ(refused.detail, std::string(PLATFORM_WORDS));
+    EXPECT_EQ(lines(host), std::string("graphicsFailed/"));
+    EXPECT(!host.log.has(PLATFORM_WORDS));
     host.picture.how = Break::GoesDeaf;
-    const ScreenCheck deaf = host.screen.check();
-    EXPECT_EQ(deaf.failedStep, std::string("capture"));
+    EXPECT_EQ(told(host.screen.check()), std::string("capture: graphicsFailed, heard"));
+    host.picture.how = Break::FailsLater;
+    EXPECT_EQ(told(host.screen.check()), std::string("capture: graphicsFailed, heard"));
 
-    TEST("a check never takes the picture from a viewer");
+    TEST("one that works clears the line");
     host.picture.how = Break::No;
+    EXPECT_EQ(told(host.screen.check()), ALL_WORKED);
+    EXPECT_EQ(lines(host), std::string("/"));
+
+    TEST("what the PC says of itself is read again for a check");
+    host.picture.unavailable = true; // and nobody was told
+    EXPECT_EQ(told(host.screen.check()), std::string("encode: graphicsFailed, heard"));
+    EXPECT(!host.screen.mediaSupport().screenAvailable);
+    host.picture.unavailable = false;
+    EXPECT_EQ(told(host.screen.check()), ALL_WORKED);
+    EXPECT(host.screen.mediaSupport().screenAvailable);
+}
+
+void testCheckOfTheSound() {
+    TEST("a sound that fails after a picture that worked says both, and the line agrees");
+    ScreenHostFixture host;
+    host.screen.start();
+    host.sound.how = BreakableSound::Break::Refuses;
+    const ScreenCheck refused = host.screen.check();
+    EXPECT_EQ(told(refused), std::string("sound: captureFailed, captured, encoded"));
+    EXPECT_EQ(refused.code, int64_t{-10863});
+    EXPECT_EQ(lines(host), std::string("/captureFailed"));
+    EXPECT(!host.screen.mediaSupport().soundAvailable);
+    host.sound.how = BreakableSound::Break::FailsLater;
+    EXPECT_EQ(told(host.screen.check()), std::string("sound: captureFailed, captured, encoded"));
+
+    TEST("one that works gives the sound back");
+    host.sound.how = BreakableSound::Break::No;
+    EXPECT_EQ(told(host.screen.check()), ALL_WORKED);
+    EXPECT_EQ(lines(host), std::string("/"));
+    EXPECT(host.screen.mediaSupport().soundAvailable);
+
+    TEST("a source that gives nothing while nothing plays has not failed");
+    host.sound.how = BreakableSound::Break::GivesNothing;
+    EXPECT_EQ(told(host.screen.check()), ALL_WORKED);
+
+    TEST("a PC with nothing to play on");
+    host.sound.setUnavailable(true);
+    EXPECT_EQ(told(host.screen.check()), std::string("sound: noOutput, captured, encoded"));
+}
+
+void testCheckOfThePort() {
+    TEST("a port another program holds fails the last step alone, and the lane opens with it");
+    ScreenHostFixture host; // which tries a taken port again after 5 s
+    std::optional<TestSocket> squatter(std::in_place);
+    host.port = squatter->port();
+    host.screen.start();
+    EXPECT(waitUntil([&] { return lines(host) == "portInUse/portInUse"; }));
+    const std::string taken = "send: portInUse, captured, encoded, heard";
+    EXPECT_EQ(told(host.screen.check()), taken);
+    squatter.reset();
+    EXPECT_EQ(told(host.screen.check()), ALL_WORKED);
+    EXPECT_EQ(lines(host), std::string("/"));
+    EXPECT_EQ(host.socket.port(), host.port.load());
+
+    TEST("with the switch off it is opened for a moment, and closed");
+    host.allow(false);
+    EXPECT(waitUntil([&] { return host.socket.port() == 0; }));
+    EXPECT_EQ(told(host.screen.check()), ALL_WORKED);
+    EXPECT_EQ(host.socket.port(), uint16_t{0});
+    squatter.emplace();
+    host.port = squatter->port();
+    EXPECT_EQ(told(host.screen.check()), taken);
+    EXPECT_EQ(host.socket.sends.load(), uint64_t{0});
+}
+
+void testCheckWhileViewing() {
+    TEST("a check while a device sees and hears the PC takes nothing from it");
+    ScreenHostFixture host;
+    host.screen.start();
     ScreenDevice phone(host, "a");
-    EXPECT(phone.play() == ScreenAnswer::Ok && phone.sees());
-    EXPECT_EQ(host.screen.check().failedStep, std::string("inUse"));
+    EXPECT(phone.play() == ScreenAnswer::Ok);
+    const ScreenCheck check = host.screen.check(); // also before the first frame
+    EXPECT_EQ(told(check), ALL_WORKED);
+    EXPECT(check.captured && check.captured->width == 1920);
+    EXPECT(phone.sees() && phone.hears());
+    EXPECT_EQ(told(host.screen.check()), ALL_WORKED);
+    EXPECT_EQ(host.picture.starts.load(), 1U);
+    EXPECT_EQ(host.sound.starts.load(), 1U);
     EXPECT_EQ(phone.viewer->ends.load(), 0U);
+}
+
+void testCheckThatHangs() {
+    TEST("a call that never comes back: the check says so with its step, and does not wait");
+    ScreenHostFixture host({}, shortWaits());
+    host.screen.start();
+    host.sound.how = BreakableSound::Break::HangsInStart;
+    const auto askedAt = SteadyClock::now();
+    EXPECT_EQ(told(host.screen.check()), std::string("sound: notResponding"));
+    EXPECT(SteadyClock::now() - askedAt < 10s); // the longest a check may take is 12
+    EXPECT_EQ(lines(host), std::string("notResponding/notResponding"));
+    EXPECT_EQ(told(host.screen.check()), std::string("sound: notResponding"));
+
+    TEST("and works again when it comes back after all");
+    host.sound.how = BreakableSound::Break::No;
+    host.sound.letGo = true;
+    EXPECT(waitUntil([&] { return lines(host) == "/"; }));
+    EXPECT_EQ(told(host.screen.check()), ALL_WORKED);
 }
 
 } // namespace
@@ -866,5 +978,9 @@ int main() {
         testLostViewer();
         testEncoderGoes();
         testCheck();
+        testCheckOfTheSound();
+        testCheckOfThePort();
+        testCheckWhileViewing();
+        testCheckThatHangs();
     });
 }

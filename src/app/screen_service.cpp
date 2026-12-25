@@ -29,7 +29,10 @@ constexpr auto LAST_WORDS = 300ms;
 constexpr auto ROOM_WAIT = 1s;
 constexpr auto ROOM_LOOK_EVERY = 5ms;
 constexpr auto CHECK_RUNS_FOR = 1s;
+constexpr auto CHECK_HEARS_WITHIN = 300ms;
 constexpr auto CHECK_ANSWERS_WITHIN = 12s;
+constexpr auto CHECK_LOOK_EVERY = 50ms;
+constexpr auto LIVE_LOOK_EVERY = 20ms;
 
 SendLimits limitsFor(const VideoParams& video, uint8_t reportEveryFrames,
                      uint32_t maxReferenceDistance) {
@@ -52,6 +55,23 @@ const char* stageName(PictureStage stage) {
 }
 
 } // namespace
+
+// Why a pipeline that was started has given nothing, or no more.
+struct ScreenService::PictureBreak {
+    PictureStage stage = PictureStage::Capture;
+    std::string words;
+    int64_t code = 0;
+};
+
+std::optional<ScreenService::PictureBreak> ScreenService::whatBroke(const PictureLink& link,
+                                                                    uint32_t frames) {
+    if (const std::optional<PictureLink::Failure> failure = link.failure()) {
+        return PictureBreak{failure->stage, "it stopped by itself", failure->code};
+    }
+    if (frames != 0) return std::nullopt;
+    const std::optional<PictureLink::Owed> owed = link.owed(Clock::now());
+    return PictureBreak{owed ? owed->stage : PictureStage::Capture, "no frame came", 0};
+}
 
 ScreenService::ScreenService(const ScreenPorts& ports, ScreenSettings settings,
                              SessionService& sessions, ScreenEpoch& epoch, ILogPort& log,
@@ -496,16 +516,20 @@ ScreenCheck ScreenService::check() {
     }
     ScreenCheck out;
     if (!answer.valid()) {
+        const PictureReason why = pictureReason_.load(std::memory_order_seq_cst);
         const std::lock_guard<TrackedMutex> lock(mutex_);
-        out.failedStep = "support";
-        out.detail = unavailable_;
+        out.fail(stepOf(why), reasonName(why), unavailable_);
         return out;
     }
     wake_.notify();
-    if (answer.wait_for(CHECK_ANSWERS_WITHIN) == std::future_status::ready) return answer.get();
-    out.failedStep = "capture";
-    out.detail = "no answer";
-    return out;
+    const auto giveUpAt = Clock::now() + CHECK_ANSWERS_WITHIN;
+    while (answer.wait_for(CHECK_LOOK_EVERY) != std::future_status::ready) {
+        if (!aCallHangs() && Clock::now() < giveUpAt) continue;
+        const CheckStep step = checkStep_.load(std::memory_order_seq_cst);
+        out.fail(step == CheckStep::None ? CheckStep::Capture : step, NOT_RESPONDING);
+        return out;
+    }
+    return answer.get();
 }
 
 // ---- what the sessions tell ----------------------------------------------------------
@@ -596,7 +620,7 @@ std::optional<ScreenService::Clock::time_point> ScreenService::nextLook() {
     return next;
 }
 
-void ScreenService::refreshSupport() {
+ScreenService::HostSupport ScreenService::refreshSupport() {
     PictureSupport picture = onPort([this] { return ports_.picture.support(); });
     const SoundSupport sound = onPort([this] { return ports_.sound.support(); });
     const HostMediaSupport was = mediaSupport();
@@ -637,6 +661,7 @@ void ScreenService::refreshSupport() {
         return director_.setHostScreen(picture.screen, freshStreamIdLocked());
     });
     if (mediaSupport() != was) sessions_.notifyScreenPolicyChanged();
+    return {std::move(picture), sound};
 }
 
 void ScreenService::refreshApps() {
@@ -840,11 +865,26 @@ void ScreenService::failSound(SoundReason reason, int64_t code, const std::strin
     soundStream_ = 0;
     soundChannels_ = 0;
     note(LogLevel::WARN, "The PC's sound stopped (" + std::to_string(code) + ")");
+    takeSoundAway(reason, detail);
+}
+
+void ScreenService::takeSoundAway(SoundReason reason, const std::string& detail) {
     change([&] {
         soundUnavailable_ = detail;
         soundFailure_.store(reason, std::memory_order_seq_cst);
         return director_.soundFailed();
     });
+    sessions_.notifyScreenPolicyChanged();
+}
+
+void ScreenService::giveSoundBack() {
+    if (soundFailure_.exchange(SoundReason::None, std::memory_order_seq_cst) == SoundReason::None) {
+        return;
+    }
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        soundUnavailable_.clear();
+    }
     sessions_.notifyScreenPolicyChanged();
 }
 
@@ -1032,22 +1072,41 @@ void ScreenService::answerCheck() {
 
 ScreenCheck ScreenService::runCheck() {
     ScreenCheck out;
-    const auto failed = [&out](std::string step, std::string detail, int64_t code) {
-        out.ok = false;
-        out.failedStep = std::move(step);
-        out.detail = std::move(detail);
-        out.code = code;
-        return out;
-    };
-    const PictureSupport support = onPort([this] { return ports_.picture.support(); });
-    out.screen = support.screen;
-    out.encoder = support.encoderName;
-    out.sendBufferBytes = sendBufferBytes();
-    if (support.reason != PictureReason::None || support.screen.encoderCount == 0) {
-        return failed("support", support.detail, support.code);
+    const auto step = [this](CheckStep now) { checkStep_.store(now, std::memory_order_seq_cst); };
+    step(CheckStep::Capture);
+    // Read again, so the lines beside the button say what the check does.
+    const HostSupport host = refreshSupport();
+    out.encoder = host.picture.encoderName;
+    if (picture_.stream != 0) {
+        checkLivePicture(host.picture, out);
+    } else {
+        checkPicture(host.picture, out);
     }
-    if (picture_.stream != 0) return failed(CHECK_IN_USE, "a device is showing the screen", 0);
+    step(CheckStep::Sound);
+    checkSound(host.sound, out);
+    step(CheckStep::Send);
+    checkPort(out);
+    step(CheckStep::None);
+    out.sendBufferBytes = sendBufferBytes();
+    wake_.notify(); // whatever came in while this used the wake
+    if (out.ok()) {
+        note(LogLevel::INFO, "The check of the screen and the sound worked");
+    } else {
+        note(LogLevel::WARN, std::string("The check of the screen and the sound failed: ") +
+                                 checkStepName(out.failedStep) + ", " + out.reason + " (" +
+                                 std::to_string(out.code) + ")");
+    }
+    return out;
+}
 
+void ScreenService::checkPicture(const PictureSupport& support, ScreenCheck& out) {
+    const bool encodes = support.screen.encoderCount != 0;
+    if (support.reason != PictureReason::None || !encodes) {
+        const PictureReason why =
+            support.reason != PictureReason::None ? support.reason : PictureReason::NoEncoder;
+        out.fail(stepOf(why), reasonName(why), support.detail, support.code);
+        return;
+    }
     const HostEncoder& encoder = support.screen.encoders[0];
     out.codec = encoder.codec;
     const auto even = [](uint32_t size) { return size - size % 2; };
@@ -1062,8 +1121,23 @@ ScreenCheck ScreenService::runCheck() {
     const PictureStartResult started = onPort([&] {
         return ports_.picture.start({video, limits.bitrate.startBps, limits.maxFrameBytes}, link);
     });
-    if (!started.started) return failed(stageName(started.stage), started.detail, started.code);
+    if (!started.started) {
+        out.fail(stepOf(started.stage), reasonName(started.reason), started.detail, started.code);
+        failPicture(started.reason, started.detail);
+        return;
+    }
+    const uint32_t meanEncodeUs = runPicture(link, video, limits, out);
+    const std::optional<PictureBreak> broke = whatBroke(link, out.frames);
+    onPort([this] { ports_.picture.stop(); });
+    if (broke) return failPictureCheck(*broke, support, out);
+    out.captured = support.screen;
+    out.meanEncodeUs = meanEncodeUs;
+    pictureWorks();
+}
 
+// One frame after another for a second, as a stream asks for them. The mean time to encode one.
+uint32_t ScreenService::runPicture(PictureLink& link, const VideoParams& video,
+                                   const SendLimits& limits, ScreenCheck& out) {
     const auto frameTime = std::chrono::microseconds(limits.bitrate.frameIntervalUs);
     const auto endsAt = Clock::now() + CHECK_RUNS_FOR;
     auto nextAt = Clock::now();
@@ -1091,17 +1165,86 @@ ScreenCheck ScreenService::runCheck() {
             link.ring().take();
         }
     }
-    const std::optional<PictureLink::Failure> failure = link.failure();
-    const std::optional<PictureLink::Owed> owed = link.owed(Clock::now());
-    onPort([this] { ports_.picture.stop(); });
-    wake_.notify(); // whatever came in while this used the wake
-    if (failure) return failed(stageName(failure->stage), "it stopped by itself", failure->code);
-    if (out.frames == 0) {
-        return failed(stageName(owed ? owed->stage : PictureStage::Capture), "no frame came", 0);
+    return out.frames == 0 ? 0 : static_cast<uint32_t>(encodeUs / out.frames);
+}
+
+// What a device is being shown proves it, and is left alone.
+void ScreenService::checkLivePicture(const PictureSupport& support, ScreenCheck& out) {
+    out.codec = picture_.video.codec;
+    const auto endsAt = Clock::now() + CHECK_RUNS_FOR;
+    while (out.frames == 0 && Clock::now() < endsAt && !picture_.link->failure()) {
+        {
+            const std::lock_guard<TrackedMutex> lock(mutex_);
+            if (const ScreenLane* lane = lanes_.find(picture_.stream)) {
+                out.frames =
+                    static_cast<uint32_t>(lane->status.framesSent.load(std::memory_order_relaxed));
+                out.meanEncodeUs = lane->status.encodeUs.load(std::memory_order_relaxed);
+            }
+        }
+        if (out.frames == 0) wake_.wait(Clock::now() + LIVE_LOOK_EVERY);
     }
-    out.ok = true;
-    out.meanEncodeUs = static_cast<uint32_t>(encodeUs / out.frames);
-    return out;
+    if (const std::optional<PictureBreak> broke = whatBroke(*picture_.link, out.frames)) {
+        out.meanEncodeUs.reset();
+        return failPictureCheck(*broke, support, out);
+    }
+    out.captured = support.screen;
+}
+
+// The PC said that it could. Why it did not is what it says now, or the last of the reasons.
+void ScreenService::failPictureCheck(const PictureBreak& broke, const PictureSupport& support,
+                                     ScreenCheck& out) {
+    PictureReason why = refreshSupport().picture.reason;
+    if (why == PictureReason::None) {
+        why = PictureReason::GraphicsFailed;
+        failPicture(why, broke.words);
+    }
+    if (broke.stage == PictureStage::Encode) out.captured = support.screen;
+    out.fail(stepOf(broke.stage), reasonName(why), broke.words, broke.code);
+}
+
+void ScreenService::checkSound(const SoundSupport& support, ScreenCheck& out) {
+    const auto failed = [&](SoundReason why, const std::string& words, int64_t code) {
+        out.fail(CheckStep::Sound, reasonName(why), words, code);
+    };
+    if (soundFeed_) { // a device is being played it, which is left alone too
+        const std::optional<int64_t> code = soundFeed_->failure();
+        if (code) return failed(SoundReason::CaptureFailed, "it stopped by itself", *code);
+        out.heard = true;
+        return;
+    }
+    if (support.reason != SoundReason::None) {
+        return failed(support.reason, support.detail, support.code);
+    }
+    FirstSound sound(wake_);
+    const SoundStartResult started = onPort([&] { return ports_.sound.start(sound); });
+    if (!started.started) {
+        takeSoundAway(started.reason, started.detail);
+        return failed(started.reason, started.detail, started.code);
+    }
+    // A source that gives nothing while nothing plays on the PC has not failed.
+    const auto endsAt = Clock::now() + CHECK_HEARS_WITHIN;
+    while (!sound.isOver() && Clock::now() < endsAt) wake_.wait(endsAt);
+    onPort([this] { ports_.sound.stop(); });
+    if (const std::optional<int64_t> code = sound.failure()) {
+        takeSoundAway(SoundReason::CaptureFailed, "it stopped by itself");
+        return failed(SoundReason::CaptureFailed, "it stopped by itself", *code);
+    }
+    out.heard = true;
+    giveSoundBack();
+}
+
+// Whether the port is free. The lane has it while the switch is on; otherwise it is opened
+// for a moment, and nothing is sent.
+void ScreenService::checkPort(ScreenCheck& out) {
+    if (trouble().stoppedResponding) return out.fail(CheckStep::Send, NOT_RESPONDING);
+    bindAgainAt_.reset(); // now, and not when it was due
+    convergeLanes();
+    if (lanes_.running()) return;
+    std::string error;
+    const bool isFree = !portTaken_.load(std::memory_order_seq_cst) &&
+                        onPort([&] { return ports_.socket.open(settings_.port(), error); });
+    ports_.socket.close();
+    if (!isFree) out.fail(CheckStep::Send, PORT_IN_USE, error);
 }
 
 } // namespace satellite::screen

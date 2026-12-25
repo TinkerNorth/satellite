@@ -11,6 +11,7 @@
 #pragma once
 
 #include "adapters/screen/pc_sound_feed.h"
+#include "app/screen_check.h"
 #include "core/ports.h"
 #include "core/screen/app_table.h"
 #include "core/screen/apps_port.h"
@@ -151,21 +152,6 @@ struct ScreenOverview {
     CastSearch castDevices;
 };
 
-inline constexpr const char* CHECK_IN_USE = "inUse";
-
-struct ScreenCheck {
-    bool ok = false;
-    std::string failedStep; // support, capture, encode, or CHECK_IN_USE
-    std::string detail;     // the platform's words
-    int64_t code = 0;       // and its number
-    HostScreen screen;
-    std::string encoder;
-    VideoCodec codec = VideoCodec::H264;
-    uint32_t frames = 0;
-    uint32_t meanEncodeUs = 0;
-    size_t sendBufferBytes = 0; // 0 while the lane is down
-};
-
 // How long the service gives the others. The contract's numbers and its own; only a
 // test that would sleep through one gives another.
 struct ScreenWaits {
@@ -263,7 +249,11 @@ class ScreenService final : public IScreenSessionsPort {
     // The worker's.
     void run();
     void runJobs();
-    void refreshSupport();
+    struct HostSupport {
+        PictureSupport picture;
+        SoundSupport sound;
+    };
+    HostSupport refreshSupport();
     void refreshApps();
     bool leaveLanes(bool forAnotherPort);
     void convergeLanes();
@@ -281,9 +271,21 @@ class ScreenService final : public IScreenSessionsPort {
     void watchSound();
     void answerCheck();
     ScreenCheck runCheck();
+    struct PictureBreak;
+    static std::optional<PictureBreak> whatBroke(const PictureLink& link, uint32_t frames);
+    void checkPicture(const PictureSupport& support, ScreenCheck& out);
+    uint32_t runPicture(PictureLink& link, const VideoParams& video, const SendLimits& limits,
+                        ScreenCheck& out);
+    void checkLivePicture(const PictureSupport& support, ScreenCheck& out);
+    void failPictureCheck(const PictureBreak& broke, const PictureSupport& support,
+                          ScreenCheck& out);
+    void checkSound(const SoundSupport& support, ScreenCheck& out);
+    void checkPort(ScreenCheck& out);
     void failPicture(PictureReason reason, const std::string& detail);
     void pictureWorks();
     void failSound(SoundReason reason, int64_t code, const std::string& detail);
+    void takeSoundAway(SoundReason reason, const std::string& detail);
+    void giveSoundBack();
     void failStream(uint32_t stream, EndReason reason, const std::string& why);
     std::optional<Clock::time_point> nextLook();
     // Every call on a port goes through here, so one that never returns shows.
@@ -331,6 +333,7 @@ class ScreenService final : public IScreenSessionsPort {
     std::atomic<bool> portTaken_{false};
     std::atomic<bool> senderStuck_{false};
     std::atomic<int64_t> onPortSince_{0}; // steady clock ticks; 0: in no port
+    std::atomic<CheckStep> checkStep_{CheckStep::None};
     std::atomic<bool> supportChanged_{false};
     std::atomic<bool> appsChanged_{false};
     std::atomic<bool> stopping_{false};

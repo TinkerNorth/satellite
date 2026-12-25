@@ -744,24 +744,28 @@ void testTheOperator() {
     EXPECT(!has(diag.body, viewerSaltHex));
     EXPECT(!has(events, viewerSaltHex));
 
-    TEST("a check while a device is viewing: 409, and the viewer keeps its picture");
-    const Answer busy = pc.adminPost("/api/screen/selftest");
-    EXPECT_EQ(busy.status, 409);
-    EXPECT_EQ(jsonStr(busy.json, "error"), std::string("screenInUse"));
+    TEST("a check while a device is viewing answers, and the viewer keeps its picture");
+    EXPECT(jsonBool(pc.adminPost("/api/screen/selftest").json, "ok"));
     EXPECT_EQ(phone.viewer->ends.load(), 0U);
 
-    TEST("the check answers what it used, or the step that failed with its number");
+    TEST("the check answers what it used, or the step that failed, why, and its number");
     phone.stop();
     const Answer check = pc.adminPost("/api/screen/selftest");
     EXPECT_EQ(check.status, 200);
     EXPECT_TELLING(jsonBool(check.json, "ok") && jsonInt(check.json, "frames") > 1, check.body);
     EXPECT(has(check.body, R"("source":{"width":1920,"height":1080,"refreshHz":60})"));
+    EXPECT(has(check.body, R"("sound":{"sampleRate":48000,"channels":2})"));
+    EXPECT(check.json.contains("meanEncodeUs") && !check.json.contains("failedStep"));
     pc.host.picture.how = BreakablePicture::Break::Refuses;
     const Answer failed = pc.adminPost("/api/screen/selftest");
     EXPECT_EQ(failed.status, 200);
     EXPECT(!jsonBool(failed.json, "ok", true));
     EXPECT_EQ(jsonStr(failed.json, "failedStep"), std::string("encode"));
+    EXPECT_EQ(jsonStr(failed.json, "reason"), std::string("graphicsFailed"));
     EXPECT_EQ(jsonInt(failed.json, "code"), -12903L);
+    // What did not work has no figure.
+    EXPECT(!failed.json.contains("source") && !failed.json.contains("meanEncodeUs"));
+    EXPECT(failed.json.contains("sound"));
 }
 
 } // namespace

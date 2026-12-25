@@ -1740,7 +1740,7 @@ void runTheScreen() {
     host.sessions.closeSessionsForDevice("law-phone", CLOSE_REASON_KICKED);
     EXPECT(phone.wasTold(EndReason::SessionClosed));
     EXPECT(waitUntil([&] { return !host.keepAwake.awake; }));
-    EXPECT(host.screen.check().ok);
+    EXPECT(host.screen.check().ok());
     host.cast.set({{4, "cast:4", "TV", "Chromecast"}});
     EXPECT(waitUntil([&] { return !host.screen.castTargets().found.empty(); }));
     EXPECT(tv.ask(tv.elsewhere(PictureTarget::Cast, SoundTarget::Picture, "cast:4")) ==
