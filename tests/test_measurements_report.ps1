@@ -988,9 +988,9 @@ function TestRealBenchSchema {
             $run = Read-BenchFile $json
             ExpectEq $run.Target $target 'target from the lockStats flag'
             ExpectEq $run.Variant 'default' 'variant from micHz'
-            ExpectEq $run.Rows.Count 30 'S1 once and S2 to S8 for two dishes, on each of the two smoke backends'
+            ExpectEq $run.Rows.Count 34 'S1 once and S2 to S9 for two dishes, on each of the two smoke backends'
             $mockGate = @($run.Rows | Where-Object { $_.dish -eq 'A' -and $_.backend -eq 'mock' -and $_.scenario -in $StallScenarios })
-            ExpectEq $mockGate.Count 5 'every PUT scenario has a dish A row'
+            ExpectEq $mockGate.Count 6 'S4 to S9, every scenario with a PUT, have a dish A row'
             Expect (@($run.Rows | Where-Object { $_.longestGapMs -le 0 -or $_.p999Us -le 0 }).Count -eq 0) 'every figure the report reads is filled in'
             $wantLocks = $target -eq 'bench_frame_path_lockstats'
             ExpectEq ($run.Locks.Count -gt 0) $wantLocks 'lock rows exist exactly in the stats build'

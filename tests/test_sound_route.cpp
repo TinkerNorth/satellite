@@ -3,7 +3,7 @@
 #include "core/screen/sound_route.h"
 #include "test_util.h"
 
-#include <initializer_list>
+#include <array>
 
 using namespace satellite::screen;
 
@@ -20,9 +20,8 @@ constexpr SoundRoute WITH_PICTURE{};
 constexpr SoundRoute OFF{SoundRouteKind::None, 0};
 constexpr SoundRoute heldBy(DeviceRef device) { return {SoundRouteKind::Device, device}; }
 
-const std::initializer_list<SoundRoute> ROUTES{WITH_PICTURE, OFF, heldBy(PHONE), heldBy(TV),
-                                               heldBy(TABLET)};
-const std::initializer_list<Place> PLACES{NOWHERE, ON_PHONE, ON_TV, ON_CAST};
+constexpr std::array ROUTES{WITH_PICTURE, OFF, heldBy(PHONE), heldBy(TV), heldBy(TABLET)};
+constexpr std::array PLACES{NOWHERE, ON_PHONE, ON_TV, ON_CAST};
 
 void testWhereItIs() {
     TEST("route picture: the sound is where the picture is");

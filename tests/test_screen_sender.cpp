@@ -167,7 +167,7 @@ struct Stage {
     TestSocket viewerSocket;
     StreamOffer offer;
     ScreenLane* lane = nullptr;
-    std::optional<LaneViewer> viewer;
+    std::unique_ptr<LaneViewer> viewer;
 
     explicit Stage(size_t capacity, bool counts = true) : socket(capacity, counts) {
         std::string error;
@@ -184,7 +184,7 @@ struct Stage {
         setup.viewer = loopback(viewerSocket.port());
         lane = lanes.open(setup);
         EXPECT(lane != nullptr);
-        viewer.emplace(offer, viewerSocket, lanes.port());
+        viewer = std::make_unique<LaneViewer>(offer, viewerSocket, lanes.port());
     }
     ~Stage() {
         socket.hold(false);
@@ -207,16 +207,28 @@ struct Stage {
 void testFlightInTheSocket(bool counts) {
     TEST(counts ? "no frame is ordered while the system still holds the flight before"
                 : "where the system keeps no count, a full socket is what says so");
-    // Room for many flights with a count, and for hardly one without.
+    // Room for many flights with a count, and for one or two without: more when a slow
+    // machine lowered the rate, so there the frames have to stop, whatever their number.
     Stage s(counts ? size_t{4} * 1024 * 1024 : size_t{64} * 1024, counts);
     s.show(s.picture, limitsFor(20'000'000));
     EXPECT(waitUntil([&] { return s.viewer->frames >= 30; }));
     s.socket.hold(true);
     EXPECT(waitUntil([&] { return s.socket.queued() > 0; }));
-    const uint64_t atMost = s.framesSent() + (counts ? 1 : 64 / 40 + 1);
+    const uint64_t atMost = s.framesSent() + 1;
     const auto turns = s.lanes.senderTurns();
-    std::this_thread::sleep_for(300ms);
-    EXPECT_TELLING(s.framesSent() <= atMost, s.framesSent() << " sent, " << atMost << " at most");
+    if (counts) {
+        std::this_thread::sleep_for(300ms);
+        EXPECT_TELLING(s.framesSent() <= atMost, s.framesSent()
+                                                     << " sent, " << atMost << " at most");
+    } else {
+        uint64_t was = s.framesSent();
+        auto since = SteadyClock::now();
+        EXPECT(waitUntil([&] {
+            const uint64_t is = s.framesSent();
+            if (std::exchange(was, is) != is) since = SteadyClock::now();
+            return SteadyClock::now() - since >= 300ms;
+        }));
+    }
 
     TEST("and meanwhile the thread neither blocks nor spins");
     EXPECT(waitUntil([&] { return s.lanes.senderTurns() > turns + 10; }));
@@ -254,7 +266,7 @@ void testNoRoom() {
 void testRoomFollowsTheRate() {
     TEST("the room asked for is about two flights at the present rate, and never too little");
     Stage s(size_t{4} * 1024 * 1024);
-    EXPECT(waitUntil([&] { return s.socket.bufferAsked >= 128U * 1024; }));
+    EXPECT(waitUntil([&] { return s.socket.bufferAsked >= size_t{128} * 1024; }));
     s.show(s.picture, limitsFor(50'000'000));
     // 104,000 bytes a frame.
     EXPECT_TELLING(waitUntil([&] { return s.socket.bufferAsked >= 200'000; }),
@@ -288,7 +300,7 @@ void testSoundInsideAFlight() {
         SoundPacket* packet = s.lane->sound.claim();
         if (packet == nullptr) return;
         packet->size = 100;
-        packet->capturedAt = SteadyClock::now() + 1s; // and a clock ahead gives no huge age
+        packet->capturedAt = SteadyClock::now() + 1h; // a capture clock that runs ahead
         s.lane->sound.publish();
         captured++;
         waiting = true;
@@ -297,6 +309,8 @@ void testSoundInsideAFlight() {
     s.show(s.picture, limitsFor(50'000'000));
     EXPECT(waitUntil([&] { return captured >= 50 && s.viewer->sounds >= 50; }));
     EXPECT_EQ(late.load(), 0U);
+    TEST("something captured later than now is 0 old");
+    EXPECT_EQ(s.viewer->oldestSoundUs.load(), 0U);
     s.picture.stop();
     s.lanes.stop();
     s.socket.sent = {};

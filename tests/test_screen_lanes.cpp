@@ -549,9 +549,9 @@ void testRealSocketNeverBlocks() {
     UdpMediaSocket ours;
     std::string error;
     EXPECT(ours.open(0, error));
-    EXPECT(ours.sendBufferBytes() >= 128U * 1024);
-    ours.setSendBuffer(8 * 1024);
-    EXPECT_TELLING(ours.sendBufferBytes() < 128U * 1024, ours.sendBufferBytes());
+    EXPECT(ours.sendBufferBytes() >= size_t{128} * 1024);
+    ours.setSendBuffer(size_t{8} * 1024);
+    EXPECT_TELLING(ours.sendBufferBytes() < size_t{128} * 1024, ours.sendBufferBytes());
     // A machine of the test's own network that is not there, where one is known: the
     // only receiver behind which a system keeps what it was given. On loopback the
     // datagrams are the receiver's the moment they are sent, and are dropped there.

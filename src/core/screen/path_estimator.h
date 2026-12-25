@@ -64,7 +64,7 @@ class CapacityEstimate {
   public:
     void add(uint64_t bitsPerSecond) noexcept;
     // The path carries at most this much: it can lower the estimate and never raise it.
-    void addAtMost(uint64_t bitsPerSecond) noexcept;
+    void addAtMost(uint64_t atMost) noexcept;
     std::optional<uint64_t> bitsPerSecond() const noexcept;
 
   private:

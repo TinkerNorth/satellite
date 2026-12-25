@@ -717,8 +717,9 @@ void testBitrateEvidence() {
     TEST("a queue stops the climb before it is evidence for a cut");
     const BitrateController late = after({{0, 0, false}, {0, 9'000, false}});
     EXPECT_EQ(late.bitsPerSecond(), 30 * MBPS);
-    EXPECT(late.congested(2 * limits.frameIntervalUs));
-    EXPECT(!after({{0, 0, false}, {0, 1'000, false}}).congested(2 * limits.frameIntervalUs));
+    const uint64_t soon = uint64_t{2} * limits.frameIntervalUs;
+    EXPECT(late.congested(soon));
+    EXPECT(!after({{0, 0, false}, {0, 1'000, false}}).congested(soon));
 
     TEST("two late frames in a row cut to the lower of 85% and 90% of the capacity");
     EXPECT_EQ(after({{0, 9'000, false}, {0, 9'000, false}}).bitsPerSecond(), 30 * MBPS * 85 / 100);
@@ -900,8 +901,9 @@ void testSaturatedFields() {
     for (uint32_t i = 0; i < 4; i++) path.onFrameTiming(saturated, flight, 6'000);
     EXPECT(need(path.capacityBps()) < 9 * MBPS);
     PathEstimator slow;
-    for (uint32_t i = 0; i < 16; i++)
+    for (uint32_t i = 0; i < 16; i++) {
         slow.onFrameTiming({2, 5'000, 60'000, 8}, {1'000, 8, 1'200, false}, 6'000);
+    }
     const uint64_t before = need(slow.capacityBps());
     for (uint32_t i = 0; i < 16; i++) slow.onFrameTiming(saturated, flight, 6'000);
     EXPECT(slow.capacityBps() == before);
@@ -1010,7 +1012,7 @@ void testViewerBehind() {
     const size_t pictures = left.size() - learned;
     std::printf("  slow decoder: %zu pictures in 20 s, longest gap %llu us, most waiting %u\n",
                 pictures, static_cast<unsigned long long>(longest), waiting);
-    EXPECT(pictures >= 20 * 33); // of 40 a second at the very most
+    EXPECT(pictures >= size_t{20} * 33); // of 40 a second at the very most
     EXPECT(longest <= 60'000);
 
     TEST("frames that are fewer are not larger");
@@ -1188,11 +1190,19 @@ void testHostileReports() {
     SendController fresh(limitsAt(60, 30 * MBPS));
     ReportMessage newer;
     newer.receivedPackets = 1;
-    newer.echoSendTimeUs = 0;
-    fresh.onReport(newer, 5, 1'000);
+    newer.echoSendTimeUs = 5'000;
+    fresh.onReport(newer, 5, 6'000);
     EXPECT(fresh.roundTripUs() == 1'000U);
     fresh.onReport(newer, 4, 900'000);
     EXPECT(fresh.roundTripUs() == 1'000U);
+
+    TEST("nor does the first one, of its round trip, when it has nothing to echo");
+    SendController first(limitsAt(60, 30 * MBPS));
+    ReportMessage empty;
+    empty.receivedPackets = 1;
+    empty.holdUs = UINT16_MAX;
+    first.onReport(empty, 1, 900'000);
+    EXPECT(!first.roundTripUs().has_value());
 }
 
 // To stderr, which holds nothing back: when a limit kills the run, the log of a machine

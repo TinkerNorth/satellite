@@ -191,7 +191,7 @@ void testOrders() {
     ViewerPace pace(INTERVAL_US);
     Decoder d{pace};
     d.behindFor(3, 25 * MS);
-    uint64_t ordered = 60 * INTERVAL_US;
+    uint64_t ordered = uint64_t{60} * INTERVAL_US;
     const uint64_t first = ordered;
     uint64_t before = 0;
     int frames = 0;

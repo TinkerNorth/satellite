@@ -52,9 +52,13 @@ void* orThrow(void* memory) {
     return memory;
 }
 
+// These two are the pair: new is malloc here, so delete is free. Called where the
+// compiler cannot look inside, or it sees a new meet a free and calls it a mistake.
+void (*volatile const giveBack)(void*) = std::free;
+
 void freePlain(void* memory) noexcept {
     if (memory != nullptr) countHeap();
-    std::free(memory);
+    giveBack(memory);
 }
 
 void freeAligned(void* memory) noexcept {

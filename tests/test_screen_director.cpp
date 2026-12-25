@@ -128,7 +128,8 @@ struct Pc {
         return view.ended && view.ended->reason == reason;
     }
     bool endedAs(DeviceRef device, EndReason reason, EndedWhat what) const {
-        return endedAs(device, reason) && director.view(device).ended->what == what;
+        const ScreenView view = director.view(device);
+        return view.ended && view.ended->reason == reason && view.ended->what == what;
     }
     SoundRouteKind route() const { return director.view(PHONE).soundRoute; }
 };
@@ -560,7 +561,7 @@ void testKeep() {
         other.viewer = need(mute.viewer);
         other.viewer->videoCount = 2;
         if (port) other.viewer->port++;
-        if (!port) other.viewer->salt[3] ^= 1;
+        if (!port) other.viewer->salt[3]++;
         EXPECT(pc.put(PHONE, other) == PutResult::Ok);
         EXPECT(pc.ended(other.keep, EndReason::Restarted));
         const ScreenEffect* made = pc.effect(ScreenEffectKind::MakeStream);

@@ -22,7 +22,11 @@ to 5 are unchanged.
   A port Satellite already uses is refused. The Windows installer adds a firewall
   rule for it, "Satellite Screen".
 - **The media lane:** the picture and the sound as sealed UDP, each stream under keys
-  of its own, with parity against loss and a bitrate that follows the path.
+  of its own, with parity against loss and a bitrate that follows the path. A stream
+  goes only to an address that answered a probe. Without reports from the viewer no
+  frame is sent, and a viewer whose decoder is slower gets as many as it can show.
+- When the device that plays the PC's sound disconnects, the sound stops. It starts on
+  another device only when somebody asks for it there.
 - **The screen API:** `GET` and `PUT /api/screen`, `DELETE /api/screen/apps/{id}`
   and `GET /api/screen/targets` for paired devices with the grant; `GET /api/screen`,
   `POST /api/screen/stop`, `POST /api/screen/selftest`, a `screen` event and screen

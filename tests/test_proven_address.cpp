@@ -101,9 +101,13 @@ void testToken() {
     sizes.onProbeSent(PUT_FROM, probe(1), UNPADDED_PROBE_BYTES, 0);
     sizes.onProbeSent(PUT_FROM, probe(2), 1472, 0);
     sizes.onProbeSent(PUT_FROM, probe(3), 1472, 0);
-    EXPECT_EQ(int{sizes.onProbeAck(PUT_FROM, answer(1, 1472), MS)->datagramBytes}, 40);
-    EXPECT_EQ(int{sizes.onProbeAck(PUT_FROM, answer(2, 1472), MS)->datagramBytes}, 1472);
-    EXPECT_EQ(int{sizes.onProbeAck(PUT_FROM, answer(3, 1300), MS)->datagramBytes}, 1300);
+    const auto told = [&](uint16_t id, uint16_t bytes) {
+        const auto proof = sizes.onProbeAck(PUT_FROM, answer(id, bytes), MS);
+        return proof ? int{proof->datagramBytes} : -1;
+    };
+    EXPECT_EQ(told(1, 1472), 40);
+    EXPECT_EQ(told(2, 1472), 1472);
+    EXPECT_EQ(told(3, 1300), 1300);
 }
 
 void testMoving() {

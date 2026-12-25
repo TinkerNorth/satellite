@@ -19,7 +19,9 @@ struct Place {
     Kind kind = Kind::None;
     uint32_t ref = 0; // a DeviceRef or a CastRef
     bool operator==(const Place&) const = default;
-    bool isDevice(DeviceRef device) const noexcept { return kind == Kind::Device && ref == device; }
+    constexpr bool isDevice(DeviceRef device) const noexcept {
+        return kind == Kind::Device && ref == device;
+    }
 };
 
 enum class SoundRouteKind : uint8_t {
@@ -32,7 +34,7 @@ struct SoundRoute {
     SoundRouteKind kind = SoundRouteKind::Picture;
     DeviceRef holder = 0;
     bool operator==(const SoundRoute&) const = default;
-    bool isHeldBy(DeviceRef device) const noexcept {
+    constexpr bool isHeldBy(DeviceRef device) const noexcept {
         return kind == SoundRouteKind::Device && holder == device;
     }
 };

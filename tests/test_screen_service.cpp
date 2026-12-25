@@ -525,7 +525,7 @@ void testAnotherViewer() {
     EXPECT(phone.play() == ScreenAnswer::Ok && phone.sees());
     const uint32_t before = phone.stream;
     const ViewerTag tag = phone.read().viewerTag;
-    phone.salt[0] ^= 1;
+    phone.salt[0]++;
     EXPECT(phone.play() == ScreenAnswer::Ok);
     EXPECT(phone.stream != before && phone.sees());
     EXPECT(phone.read().viewerTag != tag);

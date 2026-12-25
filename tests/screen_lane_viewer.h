@@ -273,6 +273,7 @@ class LaneViewer {
     std::atomic<uint32_t> reports{0};
     std::atomic<uint32_t> sounds{0};
     std::atomic<uint32_t> soundGaps{0};
+    std::atomic<uint32_t> oldestSoundUs{0}; // the largest captureAgeUs
     std::atomic<uint32_t> redundantSounds{0};
     std::atomic<uint32_t> endReason{0};
     std::atomic<uint32_t> ends{0};
@@ -370,6 +371,7 @@ class LaneViewer {
         } else if (const auto audio = decodeAudio(inner)) {
             if (soundSeq_ != 0 && audio->header.seq != soundSeq_ + 1) soundGaps++;
             soundSeq_ = audio->header.seq;
+            oldestSoundUs = std::max(oldestSoundUs.load(), audio->header.captureAgeUs);
             sounds++;
             if (!audio->previous.empty()) redundantSounds++;
         } else if (const auto idle = decodeIdle(inner)) {
