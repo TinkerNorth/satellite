@@ -337,6 +337,7 @@ void stopListening(SessionService& svc, ClientAdapter& client, SOCKET sock, std:
     svc.closeAllSessions(CLOSE_REASON_SHUTDOWN);
     client.setSocket(INVALID_SOCKET);
     closesocket(sock);
+    g_listeningPort = 0;
     wakeMaintenance();
     blockingRegion("thread.join");
     reaper.join();
@@ -364,6 +365,7 @@ void receiverThread(SessionService& svc, ClientAdapter& client) {
         }
         client.setSocket(sock);
         g_receiveWake.arm(sock, static_cast<uint16_t>(port));
+        g_listeningPort = static_cast<uint16_t>(port);
         logMsg(LogLevel::INFO, "receiver", "Listening on UDP port " + std::to_string(port));
         g_listening = true;
         notifyListeningStateChanged();

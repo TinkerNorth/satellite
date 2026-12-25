@@ -13,6 +13,8 @@ using satellite::applyConfigPatch;
 using satellite::configPatchLogLine;
 using satellite::ConfigPatchOutcome;
 using satellite::Json;
+using satellite::PortRefusal;
+using satellite::refusalName;
 
 namespace {
 
@@ -70,14 +72,14 @@ int main() {
             const ConfigPatchOutcome out = applyConfigPatch(body("{}"), cfg);
             EXPECT_EQ(cfg.udpPort, 4321);
             EXPECT_EQ(cfg.networkInterface, std::string("eth9"));
-            EXPECT(!out.udpPortRejected);
+            EXPECT(!out.udpPort && !out.screenPort);
         }
         {
             TEST("udpPort at either end of the unprivileged range is applied");
             Config cfg;
-            EXPECT(!applyConfigPatch(body(R"({"udpPort":1024})"), cfg).udpPortRejected);
+            EXPECT(!applyConfigPatch(body(R"({"udpPort":1024})"), cfg).udpPort);
             EXPECT_EQ(cfg.udpPort, 1024);
-            EXPECT(!applyConfigPatch(body(R"({"udpPort":65535})"), cfg).udpPortRejected);
+            EXPECT(!applyConfigPatch(body(R"({"udpPort":65535})"), cfg).udpPort);
             EXPECT_EQ(cfg.udpPort, 65535);
         }
         {
@@ -86,7 +88,7 @@ int main() {
                                      R"({"udpPort":0})", R"({"udpPort":-5})"}) {
                 Config cfg;
                 cfg.udpPort = 9876;
-                EXPECT(applyConfigPatch(body(text), cfg).udpPortRejected);
+                EXPECT(applyConfigPatch(body(text), cfg).udpPort == PortRefusal::OutOfRange);
                 EXPECT_EQ(cfg.udpPort, 9876);
             }
         }
@@ -94,45 +96,83 @@ int main() {
             TEST("a wrong-typed udpPort is ignored like an absent one");
             Config cfg;
             cfg.udpPort = 9876;
-            EXPECT(!applyConfigPatch(body(R"({"udpPort":"1234"})"), cfg).udpPortRejected);
+            EXPECT(!applyConfigPatch(body(R"({"udpPort":"1234"})"), cfg).udpPort);
             EXPECT_EQ(cfg.udpPort, 9876);
         }
         {
             TEST("screenPort: in range and free it is applied; out of range it is refused");
             Config cfg;
-            EXPECT(!applyConfigPatch(body(R"({"screenPort":1024})"), cfg).screenPortRejected);
+            EXPECT(!applyConfigPatch(body(R"({"screenPort":1024})"), cfg).screenPort);
             EXPECT_EQ(cfg.screenPort, 1024);
             for (const char* text : {R"({"screenPort":1023})", R"({"screenPort":65536})",
                                      R"({"screenPort":0})", R"({"screenPort":-5})"}) {
-                EXPECT(applyConfigPatch(body(text), cfg).screenPortRejected);
+                EXPECT(applyConfigPatch(body(text), cfg).screenPort == PortRefusal::OutOfRange);
                 EXPECT_EQ(cfg.screenPort, 1024);
             }
-            EXPECT(!applyConfigPatch(body(R"({"screenPort":"1234"})"), cfg).screenPortRejected);
+            EXPECT(!applyConfigPatch(body(R"({"screenPort":"1234"})"), cfg).screenPort);
             EXPECT_EQ(cfg.screenPort, 1024);
         }
         {
             TEST("screenPort: every port another listener here uses is refused");
             for (const char* port : {"9876", "9877", "9878", "9879", "9443", "5353"}) {
                 Config cfg;
-                EXPECT(applyConfigPatch(body(oneKey("screenPort", port)), cfg).screenPortRejected);
+                const ConfigPatchOutcome out =
+                    applyConfigPatch(body(oneKey("screenPort", port)), cfg);
+                EXPECT(out.screenPort == PortRefusal::OwnPort);
                 EXPECT_EQ(cfg.screenPort, DEFAULT_SCREEN_PORT);
             }
         }
         {
-            TEST("udpPort: the screen port is refused, and both may change or swap in one POST");
+            TEST("udpPort: the screen port and mDNS's are refused; both may swap in one POST");
             Config cfg;
-            EXPECT(applyConfigPatch(body(R"({"udpPort":9880})"), cfg).udpPortRejected);
-            EXPECT_EQ(cfg.udpPort, 9876);
+            for (const char* text : {R"({"udpPort":9880})", R"({"udpPort":5353})"}) {
+                EXPECT(applyConfigPatch(body(text), cfg).udpPort == PortRefusal::OwnPort);
+                EXPECT_EQ(cfg.udpPort, 9876);
+            }
             const ConfigPatchOutcome swap =
                 applyConfigPatch(body(R"({"udpPort":9880,"screenPort":9876})"), cfg);
-            EXPECT(!swap.udpPortRejected && !swap.screenPortRejected);
+            EXPECT(!swap.udpPort && !swap.screenPort);
             EXPECT_EQ(cfg.udpPort, 9880);
             EXPECT_EQ(cfg.screenPort, 9876);
             const ConfigPatchOutcome same =
                 applyConfigPatch(body(R"({"udpPort":7000,"screenPort":7000})"), cfg);
-            EXPECT(!same.udpPortRejected && same.screenPortRejected);
+            EXPECT(!same.udpPort && same.screenPort == PortRefusal::OwnPort);
             EXPECT_EQ(cfg.udpPort, 7000);
             EXPECT_EQ(cfg.screenPort, 9876);
+        }
+        {
+            TEST("a port another program holds is refused, whichever it was for");
+            Config cfg;
+            const auto held = [](long port) { return port == 7000; };
+            EXPECT(applyConfigPatch(body(R"({"screenPort":7000})"), cfg, held).screenPort ==
+                   PortRefusal::OtherProgram);
+            EXPECT(applyConfigPatch(body(R"({"udpPort":7000})"), cfg, held).udpPort ==
+                   PortRefusal::OtherProgram);
+            EXPECT_EQ(cfg.udpPort, 9876);
+            EXPECT_EQ(cfg.screenPort, DEFAULT_SCREEN_PORT);
+            EXPECT(!applyConfigPatch(body(R"({"screenPort":7001})"), cfg, held).screenPort);
+            EXPECT_EQ(cfg.screenPort, 7001);
+
+            TEST("and nobody is asked about a port the rules refuse, or one of the two in use");
+            std::string asked;
+            const auto record = [&asked](long port) {
+                asked += std::to_string(port) + " ";
+                return true;
+            };
+            for (const char* text : {R"({"screenPort":80})", R"({"screenPort":9877})",
+                                     R"({"screenPort":7001,"udpPort":9876})",
+                                     R"({"screenPort":9876,"udpPort":7001})"}) {
+                applyConfigPatch(body(text), cfg, record);
+            }
+            EXPECT_EQ(asked, std::string());
+        }
+        {
+            TEST("each refusal has the name the dashboard finds its words by, and none has none");
+            EXPECT_EQ(std::string(refusalName(std::nullopt)), std::string());
+            EXPECT_EQ(std::string(refusalName(PortRefusal::OutOfRange)), std::string("outOfRange"));
+            EXPECT_EQ(std::string(refusalName(PortRefusal::OwnPort)), std::string("ownPort"));
+            EXPECT_EQ(std::string(refusalName(PortRefusal::OtherProgram)),
+                      std::string("otherProgram"));
         }
         {
             TEST("each boolean key flips only its own field, and only when present");
@@ -194,9 +234,9 @@ int main() {
                                         "screenPort=9990 broadcast=false "
                                         "controllerAudio=true mic=false speaker=true haptics=false "
                                         "controllerDbUpdates=false"));
-            EXPECT_EQ(configPatchLogLine(cfg, {.udpPortRejected = true}),
+            EXPECT_EQ(configPatchLogLine(cfg, {.udpPort = PortRefusal::OwnPort}),
                       line + " (udpPort refused, ignored)");
-            EXPECT_EQ(configPatchLogLine(cfg, {.screenPortRejected = true}),
+            EXPECT_EQ(configPatchLogLine(cfg, {.screenPort = PortRefusal::OtherProgram}),
                       line + " (screenPort refused, ignored)");
         }
     });

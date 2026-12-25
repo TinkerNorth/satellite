@@ -6,6 +6,7 @@
 #include "routes_admin.h"
 #include "admin_json.h"
 #include "event_stream.h"
+#include "net_compat.h"
 #include "routes_common.h"
 #include "screen_json.h"
 #include "crypto.h"
@@ -40,6 +41,8 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <string>
 
 using satellite::applyConfigPatch;
@@ -58,6 +61,8 @@ using satellite::jsonBool;
 using satellite::jsonDump;
 using satellite::JsonOut;
 using satellite::jsonStr;
+using satellite::PortRefusal;
+using satellite::refusalName;
 using satellite::senderIpLabel;
 using satellite::serveEventStreams;
 using satellite::sseEvent;
@@ -301,9 +306,27 @@ static void allowPublicRoute(const Request&, Response& res) {
     replyJson(res, jsonDump(resp));
 }
 
-static bool patchConfig(Config& cfg, const Json& body, ConfigPatchOutcome& outcome) {
-    outcome = applyConfigPatch(body, cfg);
-    return true;
+// The ports a patch asks for that another program holds. Found before the settings are
+// locked, because it takes a socket; Satellite's own, which it may be about to leave, are
+// none of these.
+static std::set<long> portsOfOtherPrograms(const RouteServices& services, const Json& body) {
+    const long screenPort = services.screen != nullptr ? services.screen->port() : 0;
+    std::set<long> out;
+    Config tried = *g_configStore->current();
+    applyConfigPatch(body, tried, [&](long port) {
+        if (port == g_listeningPort.load() || port == screenPort) return false;
+        const bool held = netUdpPortIsHeld(static_cast<uint16_t>(port));
+        if (held) out.insert(port);
+        return held;
+    });
+    return out;
+}
+
+static void echoPort(JsonOut& reply, const std::string& key, int port,
+                     const std::optional<PortRefusal>& refusal) {
+    reply[key] = port;
+    reply[key + "Rejected"] = refusal.has_value();
+    if (refusal) reply[key + "Reason"] = refusalName(refusal);
 }
 
 // The form's patch, published in one update so a concurrent reader never sees
@@ -312,9 +335,12 @@ static bool patchConfig(Config& cfg, const Json& body, ConfigPatchOutcome& outco
 static void configRoute(const RouteServices& services, ConfigEffects& effects, const Request& req,
                         Response& res) {
     const Json body = parseBody(req.body);
+    const std::set<long> held = portsOfOtherPrograms(services, body);
     ConfigPatchOutcome patch;
-    const std::shared_ptr<const Config> cfg =
-        g_configStore->update([&](Config& next) { return patchConfig(next, body, patch); });
+    const std::shared_ptr<const Config> cfg = g_configStore->update([&](Config& next) {
+        patch = applyConfigPatch(body, next, [&](long port) { return held.contains(port); });
+        return true;
+    });
     services.svc.notifyMousePolicyChanged();
     services.svc.notifyScreenPolicyChanged();
     if (services.screen != nullptr) services.screen->settingsChanged();
@@ -322,10 +348,8 @@ static void configRoute(const RouteServices& services, ConfigEffects& effects, c
     logMsg(LogLevel::INFO, "web", configPatchLogLine(*cfg, patch));
     JsonOut resp;
     resp["ok"] = true;
-    resp["udpPort"] = cfg->udpPort;
-    resp["udpPortRejected"] = patch.udpPortRejected;
-    resp["screenPort"] = cfg->screenPort;
-    resp["screenPortRejected"] = patch.screenPortRejected;
+    echoPort(resp, "udpPort", cfg->udpPort, patch.udpPort);
+    echoPort(resp, "screenPort", cfg->screenPort, patch.screenPort);
     replyJson(res, jsonDump(resp));
 }
 

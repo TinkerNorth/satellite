@@ -5,35 +5,72 @@
 #include "core/json.h"
 #include "core/types.h"
 
+#include <cstdint>
+#include <functional>
+#include <optional>
 #include <string>
 
 namespace satellite {
 
-struct ConfigPatchOutcome {
-    bool udpPortRejected = false;
-    bool screenPortRejected = false;
+// Why a port was not taken into the settings.
+enum class PortRefusal : uint8_t {
+    OutOfRange,   // outside the unprivileged range
+    OwnPort,      // another of Satellite's
+    OtherProgram, // another program holds it
 };
+
+// What the dashboard finds its words by.
+constexpr const char* refusalName(const std::optional<PortRefusal>& refusal) noexcept {
+    if (!refusal) return "";
+    switch (*refusal) {
+    case PortRefusal::OutOfRange:
+        return "outOfRange";
+    case PortRefusal::OwnPort:
+        return "ownPort";
+    case PortRefusal::OtherProgram:
+        return "otherProgram";
+    }
+    return "";
+}
+
+struct ConfigPatchOutcome {
+    std::optional<PortRefusal> udpPort{};
+    std::optional<PortRefusal> screenPort{};
+};
+
+// Whether another program holds a port. Asked only of one that the rules allow and
+// that is neither of the two in the settings.
+using PortIsHeld = std::function<bool(long port)>;
+
+inline std::optional<PortRefusal> refusalOf(const Config& cfg, long port, bool isReserved,
+                                            const PortIsHeld& isHeld) {
+    if (!isUnprivilegedPort(port)) return PortRefusal::OutOfRange;
+    if (isReserved) return PortRefusal::OwnPort;
+    if (port == cfg.udpPort || port == cfg.screenPort || !isHeld) return std::nullopt;
+    return isHeld(port) ? std::optional(PortRefusal::OtherProgram) : std::nullopt;
+}
 
 // The two ports together, so one POST can swap them. A pair that ends up on one
 // number keeps the stored screen port first, then the stored UDP port.
-inline void applyPortPatch(const Json& body, Config& cfg, ConfigPatchOutcome& out) {
+inline void applyPortPatch(const Json& body, Config& cfg, const PortIsHeld& isHeld,
+                           ConfigPatchOutcome& out) {
     long udp = cfg.udpPort;
     long screen = cfg.screenPort;
     long port = 0;
     if (jsonTryInt(body, "udpPort", port)) {
-        out.udpPortRejected = !isUnprivilegedPort(port);
-        if (!out.udpPortRejected) udp = port;
+        out.udpPort = refusalOf(cfg, port, port == MDNS_PORT, isHeld);
+        if (!out.udpPort) udp = port;
     }
     if (jsonTryInt(body, "screenPort", port)) {
-        out.screenPortRejected = !isUnprivilegedPort(port) || isPortReservedFromScreen(cfg, port);
-        if (!out.screenPortRejected) screen = port;
+        out.screenPort = refusalOf(cfg, port, isPortReservedFromScreen(cfg, port), isHeld);
+        if (!out.screenPort) screen = port;
     }
     if (udp == screen && screen != cfg.screenPort) {
-        out.screenPortRejected = true;
+        out.screenPort = PortRefusal::OwnPort;
         screen = cfg.screenPort;
     }
     if (udp == screen && udp != cfg.udpPort) {
-        out.udpPortRejected = true;
+        out.udpPort = PortRefusal::OwnPort;
         udp = cfg.udpPort;
     }
     cfg.udpPort = static_cast<int>(udp);
@@ -43,10 +80,11 @@ inline void applyPortPatch(const Json& body, Config& cfg, ConfigPatchOutcome& ou
 // The admin form's POST body applied to `cfg`. Every key is present-only, so
 // a partial POST leaves what it does not name untouched; the caller echoes the
 // port in force, which after a rejection is the one that was already stored.
-inline ConfigPatchOutcome applyConfigPatch(const Json& body, Config& cfg) {
+inline ConfigPatchOutcome applyConfigPatch(const Json& body, Config& cfg,
+                                           const PortIsHeld& isHeld = {}) {
     ConfigPatchOutcome out;
 
-    applyPortPatch(body, cfg, out);
+    applyPortPatch(body, cfg, isHeld, out);
 
     bool flag = false;
     if (jsonTryBool(body, "autoStart", flag)) cfg.autoStart = flag;
@@ -92,8 +130,8 @@ inline std::string configPatchLogLine(const Config& cfg, const ConfigPatchOutcom
     line += std::string(" speaker=") + boolWord(cfg.controllerAudioSpeaker);
     line += std::string(" haptics=") + boolWord(cfg.controllerAudioHaptics);
     line += std::string(" controllerDbUpdates=") + boolWord(cfg.controllerDbUpdates);
-    if (outcome.udpPortRejected) line += " (udpPort refused, ignored)";
-    if (outcome.screenPortRejected) line += " (screenPort refused, ignored)";
+    if (outcome.udpPort) line += " (udpPort refused, ignored)";
+    if (outcome.screenPort) line += " (screenPort refused, ignored)";
     return line;
 }
 

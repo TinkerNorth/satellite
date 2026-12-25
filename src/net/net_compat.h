@@ -95,6 +95,29 @@ inline bool netClaimPortAlone(SOCKET s) {
 inline bool netClaimPortAlone(SOCKET /*s*/) { return true; }
 #endif
 
+// Whether somebody holds a UDP port, found by taking it for a moment as the listeners do.
+// A bind that fails for any other reason says nothing about the port.
+inline bool netUdpPortIsHeld(uint16_t port) {
+    const SOCKET probe = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (probe == INVALID_SOCKET) return false;
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    address.sin_addr.s_addr = INADDR_ANY;
+    const bool bound =
+        netClaimPortAlone(probe) &&
+        ::bind(probe, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != SOCKET_ERROR;
+#ifdef _WIN32
+    // The second is Winsock's answer for one held with exclusive use, or set aside by Windows.
+    const int why = bound ? 0 : WSAGetLastError();
+    const bool held = why == WSAEADDRINUSE || why == WSAEACCES;
+#else
+    const bool held = !bound && errno == EADDRINUSE;
+#endif
+    closesocket(probe);
+    return held;
+}
+
 // Suppress Winsock's "connection reset" errors on UDP recvfrom following an
 // ICMP Port Unreachable reply from a downed peer. No-op on POSIX, where
 // recvfrom() is not affected by that quirk.

@@ -193,6 +193,8 @@ class ScreenService final : public IScreenSessionsPort {
     const LaneCounters& counters() const noexcept { return lanes_.counters(); }
     size_t streamCount();
     size_t sendBufferBytes() const noexcept { return ports_.socket.sendBufferBytes(); }
+    // The one that is bound; 0: none.
+    uint16_t port() const noexcept { return lanes_.port(); }
 
     // The port in the settings may be another one now.
     void settingsChanged();

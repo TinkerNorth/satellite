@@ -30,13 +30,15 @@ pairing port, and the admin UI on 9877 is loopback-only and never advertised.
 |-------|-------------------------------------------|-----------------|
 | 9876  | UDP data streams                          | `udpPort`       |
 | 9877  | Admin web UI + admin API (loopback only)  | `webPort`       |
-| 9880  | Media lane: the PC's screen and sound (UDP; bound while the operator allows the screen and this PC can show it, and for a moment by the operator's check) | `screenPort` |
+| 9880  | Media lane: the PC's screen and sound (UDP; bound while the operator allows the screen and this PC can show it, and for a moment by the operator's check and before it becomes the port in the settings) | `screenPort` |
 | 9443  | HTTPS client API (pairing, sessions, catalog) | (fixed `DEFAULT_CLIENT_PORT`) |
 | 9879  | UDP discovery (legacy beacon)             | `discPort`      |
 | 5353  | mDNS (`_satellite._udp.local.`)           | (RFC 6762 fixed)|
 
 `screenPort` is refused when it equals any other port in this table, or 9878,
-the retired pairing port. A config that already used 9880 for something else
+the retired pairing port, and `udpPort` when it equals `screenPort` or 5353.
+Both are refused while another program holds the number: the settings take it
+for a moment to find out. A config that already used 9880 for something else
 keeps that port and gets the next free one as its screen port.
 
 ## mDNS / Bonjour Service Discovery
