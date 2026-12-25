@@ -112,9 +112,11 @@ struct Watched {
     ScreenLane* lane;
     LaneViewer viewer;
 
-    Watched(Host& host, uint32_t id, bool wireless = false, SilenceLimits silence = {})
+    Watched(Host& host, uint32_t id, bool wireless = false, SilenceLimits silence = {},
+            bool startCutDown = false)
         : offer(Host::offer(id, wireless)), relay(host.lanes.port()),
-          lane((relay.setViewerPort(socket.port()), host.open(offer, relay.hostSide(), silence))),
+          lane((relay.cutDown = startCutDown, relay.setViewerPort(socket.port()),
+                host.open(offer, relay.hostSide(), silence))),
           viewer(offer, socket, relay.viewerSide(), syntheticFrame) {
         EXPECT(lane != nullptr);
     }
@@ -210,8 +212,7 @@ void testKnock() {
     EXPECT(waitUntil([&] { return !host.collect().empty(); }));
 
     TEST("what a viewer sends opens nothing: its address has to answer a PROBE");
-    Watched w(host, 8);
-    w.relay.cutDown = true;
+    Watched w(host, 8, false, {}, true);
     host.show(8);
     const uint64_t heard = host.lanes.counters().datagramsReceived;
     EXPECT(waitUntil([&] { return host.lanes.counters().datagramsReceived >= heard + 5; }));
@@ -264,10 +265,17 @@ void testStrangeAddress() {
     host.show(71);
     EXPECT(waitUntil([&] { return w.viewer.frames >= 10; }));
     TestSocket third;
+    const uint64_t receivedBefore = host.lanes.counters().datagramsReceived;
     third.sendTo(host.lanes.port(), w.viewer.sealPing());
     std::optional<Bytes> answer;
     EXPECT(waitUntil([&] { return (answer = third.receive()).has_value(); }));
     EXPECT(answer && answer->size() == UNPADDED_PROBE_BYTES);
+    // A second PING from the same unproven address within 50 ms gets no PONG (and no PROBE).
+    third.sendTo(host.lanes.port(), w.viewer.sealPing());
+    EXPECT(
+        waitUntil([&] { return host.lanes.counters().datagramsReceived >= receivedBefore + 2; }));
+    std::this_thread::sleep_for(25ms);
+    EXPECT(!third.receive());
     const uint32_t frames = w.viewer.frames;
     EXPECT(waitUntil([&] { return w.viewer.frames >= frames + 20; }));
     EXPECT(!third.receive());
@@ -480,6 +488,132 @@ void testAddress() {
     uint32_t moved = w.relay.arrivedAtMoved;
     EXPECT(waitUntil([&] { return w.relay.arrivedAtMoved > moved + 100; }));
     EXPECT(!old.receive());
+
+    TEST("a late PROBE_ACK from the address before does not pull the stream back");
+    {
+        Host lateHost;
+        const StreamOffer offer = Host::offer(52);
+        const MediaKeyBytes h2c = deriveMediaKey(offer.pairingKey, offer.salt, offer.viewerSalt,
+                                                 MediaDirection::HostToClient, offer.id);
+        const MediaKeyBytes c2h = deriveMediaKey(offer.pairingKey, offer.salt, offer.viewerSalt,
+                                                 MediaDirection::ClientToHost, offer.id);
+        MediaOpener opener(offer.cipher, h2c, offer.id);
+        MediaSealer sealer(offer.cipher, c2h, offer.id);
+        const auto sealInner = [&](std::span<const uint8_t> inner) {
+            Bytes d(inner.size() + MEDIA_OVERHEAD_BYTES);
+            std::copy(inner.begin(), inner.end(), d.begin() + MEDIA_CLEAR_HEADER_BYTES);
+            EXPECT(sealer.seal(d).has_value());
+            return d;
+        };
+        const auto readProbe =
+            [&](TestSocket& sock) -> std::optional<std::pair<ProbeMessage, size_t>> {
+            std::optional<std::pair<ProbeMessage, size_t>> found;
+            waitUntil([&] {
+                while (auto pkt = sock.receive()) {
+                    const size_t sz = pkt->size();
+                    const auto open = opener.open(*pkt);
+                    if (!open) continue;
+                    if (const auto probe = decodeProbe(open->inner)) {
+                        found = {*probe, sz};
+                        return true;
+                    }
+                }
+                return false;
+            });
+            return found;
+        };
+        TestSocket sockA;
+        TestSocket sockB;
+        ScreenLane* lane = lateHost.open(offer, sockA.port());
+        EXPECT(lane != nullptr);
+        // Prove address A first.
+        const auto probeA = readProbe(sockA);
+        EXPECT(probeA.has_value());
+        if (!probeA) return;
+        std::array<uint8_t, PROBE_ACK_BYTES> ackBuf{};
+        size_t ackLen = encodeProbeAck(
+            {probeA->first.probeId, static_cast<uint16_t>(probeA->second), probeA->first.token},
+            ackBuf);
+        sockA.sendTo(lateHost.lanes.port(), sealInner({ackBuf.data(), ackLen}));
+        EXPECT(waitUntil([&] { return lane->status.sendsTo.load().port == sockA.port(); }));
+        // Trigger a second probe to A and pre-seal its PROBE_ACK (older packet number),
+        // then prove address B with a newer packet number, and only afterwards deliver A's ack.
+        lateHost.show(52);
+        const auto paddedA = readProbe(sockA);
+        EXPECT(paddedA.has_value());
+        if (!paddedA) return;
+        ackLen = encodeProbeAck(
+            {paddedA->first.probeId, static_cast<uint16_t>(paddedA->second), paddedA->first.token},
+            ackBuf);
+        const Bytes staleAckFromA = sealInner({ackBuf.data(), ackLen});
+        // Now move to B with a newer packet number.
+        std::array<uint8_t, 64> pingBuf{};
+        const size_t pingLen = encodePing({1, 1}, pingBuf);
+        sockB.sendTo(lateHost.lanes.port(), sealInner({pingBuf.data(), pingLen}));
+        const auto probeB = readProbe(sockB);
+        EXPECT(probeB.has_value());
+        if (!probeB) return;
+        ackLen = encodeProbeAck(
+            {probeB->first.probeId, static_cast<uint16_t>(probeB->second), probeB->first.token},
+            ackBuf);
+        sockB.sendTo(lateHost.lanes.port(), sealInner({ackBuf.data(), ackLen}));
+        EXPECT(waitUntil([&] { return lane->status.sendsTo.load().port == sockB.port(); }));
+        // Deliver A's older PROBE_ACK: stream must stay at B!
+        const uint64_t recvBefore = lateHost.lanes.counters().datagramsReceived;
+        sockA.sendTo(lateHost.lanes.port(), staleAckFromA);
+        EXPECT(waitUntil([&] { return lateHost.lanes.counters().datagramsReceived > recvBefore; }));
+        std::this_thread::sleep_for(50ms);
+        EXPECT_EQ(lane->status.sendsTo.load().port, sockB.port());
+    }
+
+    TEST("until a report measures it, the proof time is the round trip for ReportWatch");
+    {
+        Host farHost;
+        const StreamOffer offer = Host::offer(53);
+        const MediaKeyBytes h2c = deriveMediaKey(offer.pairingKey, offer.salt, offer.viewerSalt,
+                                                 MediaDirection::HostToClient, offer.id);
+        const MediaKeyBytes c2h = deriveMediaKey(offer.pairingKey, offer.salt, offer.viewerSalt,
+                                                 MediaDirection::ClientToHost, offer.id);
+        MediaOpener opener(offer.cipher, h2c, offer.id);
+        MediaSealer sealer(offer.cipher, c2h, offer.id);
+        TestSocket viewerSock;
+        ScreenLane* lane = farHost.open(offer, viewerSock.port());
+        EXPECT(lane != nullptr);
+        farHost.show(53);
+        // Catch the first knock, hold 400 ms before answering so proof took >= 400 ms.
+        std::optional<std::pair<ProbeMessage, size_t>> knock;
+        EXPECT(waitUntil([&] {
+            while (auto pkt = viewerSock.receive()) {
+                const size_t sz = pkt->size();
+                if (const auto open = opener.open(*pkt)) {
+                    if (const auto p = decodeProbe(open->inner)) {
+                        knock = {*p, sz};
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }));
+        EXPECT(knock.has_value());
+        if (!knock) return;
+        std::this_thread::sleep_for(400ms);
+        std::array<uint8_t, PROBE_ACK_BYTES> ackBuf{};
+        const size_t ackLen = encodeProbeAck(
+            {knock->first.probeId, static_cast<uint16_t>(knock->second), knock->first.token},
+            ackBuf);
+        Bytes ack(ackLen + MEDIA_OVERHEAD_BYTES);
+        std::copy_n(ackBuf.begin(), ackLen, ack.begin() + MEDIA_CLEAR_HEADER_BYTES);
+        EXPECT(sealer.seal(ack).has_value());
+        viewerSock.sendTo(farHost.lanes.port(), ack);
+        EXPECT(waitUntil([&] { return lane->status.opened.load(); }));
+        // Send NO reports. With proofTookUs >= 400 ms, frames must keep going past 250 ms
+        // (up to ~650 ms), whereas without proofTookUs they would stop at 250 ms.
+        std::this_thread::sleep_for(320ms);
+        const uint64_t at320ms = lane->status.framesSent.load();
+        std::this_thread::sleep_for(150ms);
+        EXPECT_TELLING(lane->status.framesSent.load() > at320ms,
+                       "frames stopped at " << at320ms << " instead of continuing past 250 ms");
+    }
 
     TEST("a forged or repeated datagram from a third address moves nothing, and is counted");
     TestSocket third;

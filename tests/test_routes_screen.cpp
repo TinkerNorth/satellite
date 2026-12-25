@@ -677,9 +677,12 @@ void testTheOperator() {
     EXPECT_EQ(view.status, 200);
     EXPECT(jsonBool(view.json, "allowScreen") && jsonBool(view.json, "available"));
     EXPECT(has(view.body, R"("deviceId":"canary-device")"));
+    const std::string viewerSaltHex = hexEncode(phone.salt.data(), phone.salt.size());
     EXPECT(has(view.body, R"("video":{"codec":"h264","width":1280,"height":720,"fps":60})"));
     EXPECT(has(view.body, R"("app":{"id":"desktop","state":"running"})"));
     EXPECT(!has(view.body, "salt"));
+    EXPECT(!has(view.body, viewerSaltHex));
+    EXPECT(!pc.host.log.has(viewerSaltHex));
     const Json viewer = view.json["viewers"][0];
     EXPECT(jsonInt(viewer, "sentFps") > 0);
     EXPECT_EQ(jsonInt(viewer, "orderedFps"), 60L);
@@ -704,7 +707,11 @@ void testTheOperator() {
         EXPECT_TELLING(screen["streams"][0].contains(figure), figure);
     }
     EXPECT(!has(debug.body, "canary-device"));
-    EXPECT(!has(pc.adminGet("/api/diagnostics").body, "canary-device"));
+    EXPECT(!has(debug.body, viewerSaltHex));
+    const Answer diag = pc.adminGet("/api/diagnostics");
+    EXPECT(!has(diag.body, "canary-device"));
+    EXPECT(!has(diag.body, viewerSaltHex));
+    EXPECT(!has(events, viewerSaltHex));
 
     TEST("a check while a device is viewing: 409, and the viewer keeps its picture");
     const Answer busy = pc.adminPost("/api/screen/selftest");

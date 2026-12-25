@@ -3,6 +3,7 @@
 // changing, and reports that stopped. A case for each sentence of the contract.
 #include "screen_test_support.h"
 
+#include "core/screen/frame_schedule.h"
 #include "core/screen/media_wire.h"
 #include "core/screen/report_watch.h"
 #include "core/screen/sent_frames.h"
@@ -336,6 +337,111 @@ void testSentInTheLastSecond() {
     EXPECT_EQ(sent.inLastSecond(nowUs + 2 * SECOND - 1), 1U);
 }
 
+void testScheduleRules() {
+    SendLimits limits;
+    limits.bitrate = {INTERVAL_US, 20'000'000, 2'000'000, 60'000'000};
+    limits.maxFrameBytes = MAX_FRAME_BYTES;
+    limits.maxReferenceDistance = 1;
+
+    const auto sent = [](uint32_t frame, uint32_t ref, uint64_t atUs, uint64_t lastPkt) {
+        SentFlight f;
+        f.frame = frame;
+        f.refFrame = ref;
+        f.plan = planFrame(8'000, SHARD_LIMIT_START);
+        f.parityShards = 2;
+        f.firstSendUs = atUs;
+        f.lastPacketNumber = lastPkt;
+        return f;
+    };
+
+    TEST("schedule: asks to be woken when reports will be overdue, with nothing else due");
+    {
+        ReportWatch w;
+        w.start(SECOND, 20 * MS);
+        FrameSchedule schedule(limits, 0, w);
+        const FrameSchedule::Due d = schedule.due(1200, false, SECOND + 10 * MS);
+        EXPECT(d.order.kind == FrameKind::Keyframe);
+        EXPECT(d.askAgainUs == w.stopsUs(std::nullopt) + 1);
+    }
+
+    TEST("schedule: spaces frames for a viewer that was behind");
+    {
+        ReportWatch w;
+        w.start(SECOND, 2 * MS);
+        FrameSchedule schedule(limits, 0, w);
+        schedule.onFrameSent(sent(1, 0, SECOND, 10), true, SECOND, SECOND);
+        ReportMessage r;
+        r.receivedPackets = 10;
+        r.highestFrame = 1;
+        r.highestPacket = 10;
+        r.ackFrame = 1;
+        r.behind = true;
+        r.decode10us = 2500; // 25 ms -> 27.5 ms with a tenth
+        r.holdUs = REPORT_FIELD_SATURATED;
+        schedule.onReport(r, 1, SECOND + 20 * MS);
+        r.behind = false;
+        schedule.onReport(r, 2, SECOND + 40 * MS);
+        // Send frame 2 at t = 1.040 s -> frame 3 must wait until 1.040 s + 27.5 ms = 1.0675 s
+        const uint64_t f2Us = SECOND + 40 * MS;
+        schedule.onFrameSent(sent(2, 1, f2Us, 20), true, f2Us, f2Us);
+        const FrameSchedule::Due early = schedule.due(1200, false, f2Us + 20 * MS);
+        EXPECT(early.order.kind == FrameKind::Skip);
+        EXPECT(early.askAgainUs == f2Us + 27'500);
+        const FrameSchedule::Due ready = schedule.due(1200, false, f2Us + 27'500);
+        EXPECT(ready.order.kind == FrameKind::Predicted);
+    }
+
+    TEST("schedule: while BEHIND, only a keyframe the viewer asked for is ordered");
+    {
+        ReportWatch w;
+        w.start(SECOND, 2 * MS);
+        FrameSchedule schedule(limits, 0, w);
+        schedule.onFrameSent(sent(1, 0, SECOND, 10), true, SECOND, SECOND);
+        ReportMessage r;
+        r.receivedPackets = 10;
+        r.highestFrame = 1;
+        r.highestPacket = 10;
+        r.ackFrame = 1;
+        r.behind = true;
+        r.holdUs = REPORT_FIELD_SATURATED;
+        schedule.onReport(r, 1, SECOND + 20 * MS);
+        // Empty encoder output owes a keyframe, NOT asked by the viewer: must stay Skip.
+        schedule.controller().onFrameRefused(SendController::Refused::Empty, SECOND + 20 * MS);
+        EXPECT(schedule.due(1200, false, SECOND + 300 * MS).order.kind == FrameKind::Skip);
+        // Once the viewer itself asks for a keyframe, it passes BEHIND.
+        r.needKeyframe = true;
+        schedule.onReport(r, 2, SECOND + 300 * MS);
+        EXPECT(schedule.due(1200, false, SECOND + 300 * MS).order.kind == FrameKind::Keyframe);
+    }
+
+    TEST("schedule: no repeats while the PC shows a blocked screen");
+    {
+        ReportWatch w;
+        w.start(SECOND, 2 * MS);
+        FrameSchedule schedule(limits, 0, w);
+        schedule.onFrameSent(sent(1, 0, SECOND, 10), true, SECOND, SECOND);
+        ReportMessage r;
+        r.receivedPackets = 10;
+        r.highestFrame = 1;
+        r.highestPacket = 10;
+        r.ackFrame = 1;
+        r.holdUs = REPORT_FIELD_SATURATED;
+        schedule.onReport(r, 1, SECOND + 5 * MS);
+        // Frame 2 is changed and unshown -> StillPicture wants a repeat once due.
+        schedule.onFrameSent(sent(2, 1, SECOND + 20 * MS, 10), true, SECOND + 20 * MS,
+                             SECOND + 20 * MS);
+        r.highestFrame = 2;
+        r.highestPacket = 20;
+        r.receivedPackets = 20;
+        schedule.onReport(r, 2, SECOND + 25 * MS);
+        // Establish nextSinceUs_ while unblocked, then advance past the repeat due time.
+        EXPECT(schedule.due(1200, false, SECOND + 25 * MS).order.kind == FrameKind::Predicted);
+        const uint64_t laterUs = SECOND + 100 * MS;
+        EXPECT(schedule.due(1200, true, laterUs).order.kind == FrameKind::Predicted);
+        EXPECT(schedule.due(1200, false, laterUs).order.kind == FrameKind::Again);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -347,5 +453,6 @@ int main() {
         testStill();
         testReports();
         testSentInTheLastSecond();
+        testScheduleRules();
     });
 }

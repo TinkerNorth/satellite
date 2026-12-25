@@ -7,12 +7,16 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
+#include <io.h>
 #include <windows.h>
 
 #include <dbghelp.h>
@@ -43,6 +47,10 @@ constexpr auto STUCK_AFTER = std::chrono::milliseconds(90'000);
 // One stack shows where a wait is; several tell it from a loop, and where the loop goes.
 constexpr int STACKS = 3;
 constexpr auto BETWEEN_STACKS = std::chrono::milliseconds(200);
+// Hard ceiling once STUCK fires, even if symbol lookup or fflush(stdout) blocks on a lock
+// held by the stuck thread.
+constexpr auto HARD_KILL_AFTER = std::chrono::seconds(5);
+constexpr auto FLUSH_KILL_AFTER = std::chrono::milliseconds(500);
 constexpr size_t FRAMES_MAX = 48;
 constexpr size_t NAME_MAX_BYTES = 256;
 
@@ -53,6 +61,28 @@ std::atomic<int64_t> caseSinceMs{0};
 int64_t nowMs() noexcept {
     return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch())
         .count();
+}
+
+// Writes straight to fd 2 so a stuck thread holding FILE* stderr cannot block STUCK output.
+void writeStderr(const char* data, size_t size) noexcept {
+    while (size > 0) {
+#ifdef _WIN32
+        const int wrote = ::_write(2, data, static_cast<unsigned int>(size));
+#else
+        const ssize_t wrote = ::write(STDERR_FILENO, data, size);
+#endif
+        if (wrote <= 0) return;
+        data += wrote;
+        size -= static_cast<size_t>(wrote);
+    }
+}
+
+template <typename... Args> void writeStderrLine(const char* format, Args... args) noexcept {
+    std::array<char, 1024> line{};
+    const int n = std::snprintf(line.data(), line.size(), format, args...);
+    if (n <= 0) return;
+    const size_t bytes = std::min(static_cast<size_t>(n), line.size() - 1);
+    writeStderr(line.data(), bytes);
 }
 
 struct Frames {
@@ -136,10 +166,10 @@ void printFrames(const Frames& frames) {
         line.SizeOfStruct = sizeof(line);
         DWORD column = 0;
         const bool lined = ready && SymGetLineFromAddr64(process, at, &column, &line) != 0;
-        io::stderrWritten(std::fprintf(
-            stderr, "    #%-2zu %s+0x%llx %s %s:%lu\n", i, file.c_str(),
-            static_cast<unsigned long long>(at - reinterpret_cast<uintptr_t>(base)),
-            named ? symbol->Name : "?", lined ? line.FileName : "?", lined ? line.LineNumber : 0));
+        writeStderrLine("    #%-2zu %s+0x%llx %s %s:%lu\n", i, file.c_str(),
+                        static_cast<unsigned long long>(at - reinterpret_cast<uintptr_t>(base)),
+                        named ? symbol->Name : "?", lined ? line.FileName : "?",
+                        lined ? line.LineNumber : 0);
     }
 }
 
@@ -253,7 +283,7 @@ void printFrames(const Frames& frames) {
         const uintptr_t at = frames.at[i] - (i == 0 ? 0 : 1);
         Dl_info info{};
         if (dladdr(reinterpret_cast<const void*>(at), &info) == 0) {
-            io::stderrWritten(std::fprintf(stderr, "    #%-2zu 0x%zx\n", i, size_t{at}));
+            writeStderrLine("    #%-2zu 0x%zx\n", i, size_t{at});
             continue;
         }
         const uintptr_t offset = at - reinterpret_cast<uintptr_t>(info.dli_fbase);
@@ -265,9 +295,8 @@ void printFrames(const Frames& frames) {
                                  : info.dli_sname != nullptr ? info.dli_sname
                                                              : "?";
         const std::string path = info.dli_fname != nullptr ? info.dli_fname : "?";
-        io::stderrWritten(std::fprintf(stderr, "    #%-2zu %s+0x%zx %s\n", i,
-                                       path.substr(path.find_last_of('/') + 1).c_str(),
-                                       size_t{offset}, name));
+        writeStderrLine("    #%-2zu %s+0x%zx %s\n", i,
+                        path.substr(path.find_last_of('/') + 1).c_str(), size_t{offset}, name);
         std::free(plain);
         if (knowsItself && info.dli_fbase == own.dli_fbase) {
             std::array<char, 32> hex{};
@@ -287,19 +316,43 @@ void printFrames(const Frames& frames) {
 
 #endif
 
+void armHardKill(std::chrono::milliseconds after) noexcept {
+    try {
+        std::thread([after] {
+            std::this_thread::sleep_for(after);
+            endAsFailure();
+        }).detach();
+    } catch (...) {
+        constexpr std::string_view note = "STUCK: hard-kill timer could not start\n";
+        writeStderr(note.data(), note.size());
+    }
+}
+
 std::chrono::milliseconds limitFromEnvironment() {
     const std::optional<std::string> said = environmentValue("SATELLITE_TEST_STUCK_AFTER_MS");
     if (!said) return STUCK_AFTER;
-    return std::chrono::milliseconds(std::max(0L, std::strtol(said->c_str(), nullptr, 10)));
+    return parseStuckAfterMs(*said);
 }
 
 } // namespace
+
+std::chrono::milliseconds parseStuckAfterMs(std::optional<std::string_view> value) noexcept {
+    if (!value || value->empty()) return STUCK_AFTER;
+    uint64_t parsed = 0;
+    for (const char ch : *value) {
+        if (ch < '0' || ch > '9') return STUCK_AFTER;
+        constexpr uint64_t MAX_MS = 86'400'000;
+        parsed = parsed * 10 + static_cast<uint64_t>(ch - '0');
+        if (parsed > MAX_MS) return std::chrono::milliseconds(MAX_MS);
+    }
+    return std::chrono::milliseconds(parsed);
+}
 
 void caseStarted(const std::string& name) noexcept {
     const size_t bytes = std::min(name.size(), caseName.size() - 1);
     for (size_t i = 0; i < bytes; i++) caseName[i].store(name[i], std::memory_order_relaxed);
     caseName[bytes].store('\0', std::memory_order_relaxed);
-    caseSinceMs.store(nowMs(), std::memory_order_relaxed);
+    caseSinceMs.store(nowMs(), std::memory_order_release);
 }
 
 Watch::Watch(const char* testName) : testName_(testName) {
@@ -322,26 +375,36 @@ Watch::~Watch() {
 void Watch::run(std::chrono::milliseconds limit) {
     {
         std::unique_lock<std::mutex> lock(mutex_);
-        if (over_.wait_for(lock, limit, [this] { return isOver_; })) return;
+        while (!isOver_) {
+            const int64_t elapsed = nowMs() - caseSinceMs.load(std::memory_order_acquire);
+            if (elapsed >= limit.count()) break;
+            const auto remaining =
+                std::chrono::milliseconds(std::max<int64_t>(1, limit.count() - elapsed));
+            over_.wait_for(lock, remaining, [this] { return isOver_; });
+        }
+        if (isOver_) return;
     }
+    armHardKill(HARD_KILL_AFTER);
     std::string name;
     for (const std::atomic<char>& letter : caseName) {
         const char is = letter.load(std::memory_order_relaxed);
         if (is == '\0') break;
         name += is;
     }
-    io::stderrWritten(std::fprintf(
-        stderr, "%s: STUCK after %lld ms in [%s], which began %lld ms ago\n", testName_,
-        static_cast<long long>(limit.count()), name.c_str(),
-        static_cast<long long>(nowMs() - caseSinceMs.load(std::memory_order_relaxed))));
+    const int64_t ago = nowMs() - caseSinceMs.load(std::memory_order_acquire);
+    writeStderrLine("%s: STUCK after %lld ms in [%s], which began %lld ms ago\n", testName_,
+                    static_cast<long long>(limit.count()), name.c_str(),
+                    static_cast<long long>(ago));
     for (int i = 0; i < STACKS; i++) {
         if (i != 0) std::this_thread::sleep_for(BETWEEN_STACKS);
         const Frames frames = framesOfWatched();
-        io::stderrWritten(std::fprintf(stderr, "  the main thread's stack, %d of %d:%s\n", i + 1,
-                                       STACKS, frames.count == 0 ? " none" : ""));
+        writeStderrLine("  the main thread's stack, %d of %d:%s\n", i + 1, STACKS,
+                        frames.count == 0 ? " none" : "");
         printFrames(frames);
     }
-    // Last, because the stuck thread may hold the stream: what it printed before.
+    // Last, because the stuck thread may hold stdout's lock: give flush half a second,
+    // then hard-kill so the process never hangs on a locked stream.
+    armHardKill(FLUSH_KILL_AFTER);
     io::written(stdout, std::fflush(stdout));
     endAsFailure();
 }

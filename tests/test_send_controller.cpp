@@ -1560,6 +1560,195 @@ void testHostileReports() {
     EXPECT(!first.roundTripUs().has_value());
 }
 
+void testGuardedCoreRules() {
+    const auto makeFlight = [](uint32_t frame, uint32_t ref, uint64_t atUs, uint64_t lastPkt,
+                               uint32_t shardLimit = SHARD_LIMIT_START) {
+        SentFlight f;
+        f.frame = frame;
+        f.refFrame = ref;
+        f.plan = planFrame(8'000, shardLimit);
+        f.parityShards = 2;
+        f.firstSendUs = atUs;
+        f.lastPacketNumber = lastPkt;
+        return f;
+    };
+
+    TEST("after a silence, the first report without GAP calls resume and repairs or sends a "
+         "keyframe");
+    {
+        SendLimits limits = limitsAt(60, 20 * MBPS);
+        limits.maxReferenceDistance = 4;
+        FrameSchedule sched(limits, 0, Simulation::watchFrom(0, 2'000));
+        sched.onFrameSent(makeFlight(1, 0, 1'000, 10), true, 1'000, 1'000);
+        sched.onFrameSent(makeFlight(2, 1, 17'000, 20), true, 17'000, 17'000);
+        sched.onFrameSent(makeFlight(3, 2, 34'000, 30), true, 34'000, 34'000);
+        // Silence > 250 ms + RTT: reports stop.
+        EXPECT(sched.due(1200, false, 400'000).order.kind == FrameKind::Skip);
+        // First report after silence has NO GAP, but ackFrame is 1 (< lastFrame 3).
+        ReportMessage r;
+        r.receivedPackets = 10;
+        r.highestFrame = 1;
+        r.highestPacket = 10;
+        r.ackFrame = 1;
+        r.holdUs = REPORT_FIELD_SATURATED;
+        sched.onReport(r, 1, 400'000);
+        const FrameOrder next = sched.due(1200, false, 400'000).order;
+        EXPECT(next.kind == FrameKind::Repair);
+        EXPECT_EQ(next.refFrame, 1U);
+    }
+
+    TEST("after a silence with maxReferenceDistance 1, nothing is predicted before keyframe "
+         "spacing");
+    {
+        SendLimits limits = limitsAt(60, 20 * MBPS);
+        limits.maxReferenceDistance = 1;
+        SendController ctrl(limits);
+        ctrl.onFlightStarted(makeFlight(1, 0, 100'000, 10));
+        ctrl.onFlightStarted(makeFlight(2, 1, 117'000, 20));
+        ctrl.onFlightStarted(makeFlight(3, 2, 134'000, 30));
+        ctrl.resume();
+        ReportMessage r;
+        r.receivedPackets = 10;
+        r.highestFrame = 1;
+        r.highestPacket = 10;
+        r.ackFrame = 1;
+        r.holdUs = REPORT_FIELD_SATURATED;
+        ctrl.onReport(r, 1, 200'000);
+        // Inside 250 ms of keyframe at 100 ms: must Skip until 350 ms, NOT predict from lost 3.
+        const FrameOrder early = ctrl.nextFrame(1200, 200'000);
+        EXPECT(early.kind == FrameKind::Skip);
+        EXPECT(early.notBeforeUs == uint64_t{350'000});
+        EXPECT(ctrl.nextFrame(1200, 350'000).kind == FrameKind::Keyframe);
+    }
+
+    TEST("an ackFrame that was never sent is not believed");
+    {
+        SendController ctrl(limitsAt(60, 20 * MBPS));
+        ctrl.onFlightStarted(makeFlight(1, 0, 1'000, 10));
+        ReportMessage r;
+        r.receivedPackets = 10;
+        r.highestFrame = 1;
+        r.highestPacket = 10;
+        r.ackFrame = 1;
+        r.holdUs = REPORT_FIELD_SATURATED;
+        ctrl.onReport(r, 1, 20'000);
+        EXPECT_EQ(ctrl.ackFrame(), 1U);
+        r.ackFrame = 6; // never sent
+        ctrl.onReport(r, 2, 40'000);
+        EXPECT_EQ(ctrl.ackFrame(), 1U);
+    }
+
+    TEST("large datagrams vanish only when small ones still arrive");
+    {
+        SendController ctrl(limitsAt(60, 20 * MBPS));
+        uint64_t pkt = 0;
+        for (uint32_t f = 1; f <= 4; f++) {
+            pkt += 10;
+            ctrl.onFlightStarted(
+                makeFlight(f, f == 1 ? 0 : f - 1, f * 16'666ULL, pkt, SHARD_LIMIT_PROBED));
+        }
+        ReportMessage base;
+        base.receivedPackets = 1;
+        base.highestPacket = 1;
+        base.holdUs = REPORT_FIELD_SATURATED;
+        ctrl.onReport(base, 1, 100'000);
+        // Everything lost (0 new received packets): largeLost == largeExpected -> NOT vanish!
+        ReportMessage allLost = base;
+        allLost.highestPacket = static_cast<uint32_t>(pkt);
+        ctrl.onReport(allLost, 2, 120'000);
+        EXPECT(!ctrl.largeDatagramsVanish());
+        // Now one small datagram arrives while >50% lost -> largeDatagramsVanish turns true.
+        ReportMessage oneSmall = allLost;
+        oneSmall.highestPacket = static_cast<uint32_t>(pkt + 1);
+        oneSmall.receivedPackets = 2;
+        ctrl.onReport(oneSmall, 3, 140'000);
+        EXPECT(ctrl.largeDatagramsVanish());
+    }
+
+    TEST("one outage is not loss that stays");
+    {
+        const BitrateLimits limits{16'666, 30 * MBPS, 2 * MBPS, 150 * MBPS};
+        BitrateController bc(limits);
+        // 2 spans of 100% loss at low rate (300 ms outage) + 6 clean spans: 25% total over 1 s,
+        // NOT present in every eighth -> no cut.
+        uint64_t t = 0;
+        bc.onLoss({10, 0, 1200}, 2'000, t);
+        for (int i = 0; i < 8; i++) {
+            t += 130'000;
+            const int32_t lost = i < 2 ? 10 : 0;
+            bc.onLoss({10, lost, 1200}, 2'000, t);
+        }
+        EXPECT_EQ(bc.bitsPerSecond(), 30 * MBPS);
+    }
+
+    TEST("overflow loss cut holds only when sending near the full rate");
+    {
+        const BitrateLimits limits{16'666, 30 * MBPS, 2 * MBPS, 150 * MBPS};
+        BitrateController bc(limits);
+        // 40% loss across 2 spans while sending only ~1 Mbit/s (nearly still picture) -> no cut.
+        bc.onLoss({10, 4, 1200}, 2'000, 0);
+        bc.onLoss({10, 4, 1200}, 2'000, 130'000);
+        bc.onLoss({10, 4, 1200}, 2'000, 260'000);
+        EXPECT_EQ(bc.bitsPerSecond(), 30 * MBPS);
+    }
+
+    TEST("time without frames is not climbed for: 60 s still climbs by at most 0.1 s");
+    {
+        const BitrateLimits limits{16'666, 30 * MBPS, 2 * MBPS, 150 * MBPS};
+        BitrateController bc(limits);
+        bc.onFrame({1'000, 0, false, 100 * MBPS, false, false, 2'000}, 100 * MBPS, 2'000, 1'000);
+        const uint64_t before = bc.bitsPerSecond();
+        bc.onFrame({60 * SECOND_US, 0, false, 100 * MBPS, false, false, 2'000}, 100 * MBPS, 2'000,
+                   60 * SECOND_US);
+        const uint64_t gained = bc.bitsPerSecond() - before;
+        // 4%/s * 0.1 s = 0.4% of 30 Mbit/s = 120 kbit/s (NOT 60 s = 72 Mbit/s).
+        EXPECT(gained > 0 && gained <= 200'000);
+    }
+
+    TEST("only the last four frames are repaired; a gap five frames back yields no REPAIR");
+    {
+        SendLimits limits = limitsAt(60, 20 * MBPS);
+        limits.maxReferenceDistance = 1;
+        SendController ctrl(limits);
+        uint64_t pkt = 0;
+        for (uint32_t f = 1; f <= 6; f++) {
+            pkt += 10;
+            ctrl.onFlightStarted(makeFlight(f, f == 1 ? 0 : f - 1, f * 16'666ULL, pkt));
+        }
+        ReportMessage r;
+        r.receivedPackets = static_cast<uint32_t>(pkt - 2);
+        r.highestFrame = 6;
+        r.highestPacket = static_cast<uint32_t>(pkt);
+        r.ackFrame = 1;
+        r.echoSendTimeUs = 6 * 16'666;
+        r.holdUs = 0;
+        r.gap = true;
+        r.gapFrame = 2; // 6 - 2 == 4 >= REPAIRABLE_FRAMES (4)
+        r.neededCount = 1;
+        r.needed[0] = 1;
+        const auto order = ctrl.onReport(r, 1, 6 * 16'666 + 2'000);
+        EXPECT(!order.has_value());
+        EXPECT(ctrl.nextFrame(1200, 400'000).kind == FrameKind::Keyframe);
+    }
+
+    TEST("a round trip over 5 s is ignored and leaves the estimate unchanged");
+    {
+        PathEstimator path;
+        ReportMessage old;
+        old.receivedPackets = 1;
+        old.echoSendTimeUs = 1'000;
+        old.holdUs = 0;
+        path.onReport(old, 6'001'001); // 6.000001 s > 5 s
+        EXPECT(!path.roundTripUs().has_value());
+        old.echoSendTimeUs = 6'000'000;
+        path.onReport(old, 6'005'000); // 5 ms
+        EXPECT(path.roundTripUs() == 5'000U);
+        old.echoSendTimeUs = 1'000;
+        path.onReport(old, 6'002'000); // 6.001 s -> ignored
+        EXPECT(path.roundTripUs() == 5'000U);
+    }
+}
+
 // To stderr, which holds nothing back: when a limit kills the run, the log of a machine
 // nobody can reach still names the case it was in.
 void step(const char* name, void (*run)()) {
@@ -1601,6 +1790,7 @@ int main() {
         step("testLargeDatagramsVanish", testLargeDatagramsVanish);
         step("testWirelessReports", testWirelessReports);
         step("testHostileReports", testHostileReports);
+        step("testGuardedCoreRules", testGuardedCoreRules);
         step("testLossAfterCongestion", testLossAfterCongestion);
         step("testSaturatedFields", testSaturatedFields);
         step("testNoReportsNoFrames", testNoReportsNoFrames);

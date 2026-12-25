@@ -290,6 +290,12 @@ class LaneViewer {
         const size_t bytes = encodePing({++pingSeq_, 1}, inner);
         return sealed({inner.data(), bytes});
     }
+    Bytes sealReport(const ReportMessage& report) {
+        const std::lock_guard<std::mutex> lock(sealing_);
+        std::array<uint8_t, REPORT_MAX_BYTES> inner{};
+        const size_t bytes = encodeReport(report, inner);
+        return sealed({inner.data(), bytes});
+    }
 
   private:
     uint64_t nowUs() const {

@@ -7,10 +7,16 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 
 namespace satellite::test {
+
+// Parses SATELLITE_TEST_STUCK_AFTER_MS: non-negative decimal milliseconds, 0 for no watch,
+// and the default (90 s) for absent or non-numeric values.
+std::chrono::milliseconds parseStuckAfterMs(std::optional<std::string_view> value) noexcept;
 
 // Which case runs now, and since when. Any thread, and no lock: the watch reads it while
 // the test goes on.

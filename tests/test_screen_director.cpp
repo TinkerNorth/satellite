@@ -948,6 +948,20 @@ void testWhatEnded() {
     pc.put(TABLET, quiet);
     EXPECT(pc.endedAs(PHONE, EndReason::Stopped, EndedWhat::Sound));
 
+    TEST("ended: who stops the Cast picture it sent itself reads no ending");
+    {
+        Pc castPc(true);
+        ScreenPut cast = play(STEAM, PictureTarget::Cast, SoundTarget::Picture);
+        cast.cast = CAST;
+        cast.viewer.reset();
+        castPc.put(PHONE, cast);
+        EXPECT(castPc.isAt(PHONE, Where::Cast, Where::Cast));
+        ScreenPut stopPic;
+        stopPic.video = PictureTarget::None;
+        castPc.put(PHONE, stopPic);
+        EXPECT(!castPc.director.view(PHONE).ended.has_value());
+    }
+
     TEST("ended: a picture's ending is a picture's, with or without its sound");
     for (const SoundTarget audio : {SoundTarget::Picture, SoundTarget::None}) {
         pc.put(TV, play(STEAM, PictureTarget::Self, audio));

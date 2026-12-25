@@ -143,6 +143,36 @@ if have cmake; then
   step "Run tests"
   ctest --preset release
 
+  # ThreadSanitizer lane (linux-ci.yml tsan job), wherever the toolchain ships it.
+  tsan_cc=""
+  tsan_cxx=""
+  if command -v clang >/dev/null 2>&1 && command -v clang++ >/dev/null 2>&1; then
+    tsan_cc="clang"
+    tsan_cxx="clang++"
+  elif command -v gcc >/dev/null 2>&1 && command -v g++ >/dev/null 2>&1; then
+    tsan_cc="gcc"
+    tsan_cxx="g++"
+  fi
+  tsan_probe="$(mktemp)"
+  if [ -n "${tsan_cxx}" ] && printf 'int main(){return 0;}\n' | "${tsan_cxx}" -x c++ -fsanitize=thread -o "${tsan_probe}" - >/dev/null 2>&1; then
+    rm -rf "${tsan_probe}" "${tsan_probe}.dSYM"
+    step "ThreadSanitizer (screen lanes, sender, service, picture link, wakes)"
+    CC="${tsan_cc}" CXX="${tsan_cxx}" cmake -S . -B build-tsan \
+      -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+      -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+      -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
+      -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+    cmake --build build-tsan -j "${jobs}" --target \
+      test_screen_lanes test_screen_sender test_screen_service \
+      test_picture_link test_idle_wakeups
+    TSAN_OPTIONS="halt_on_error=1" SATELLITE_TEST_STUCK_AFTER_MS=180000 \
+      ctest --test-dir build-tsan --output-on-failure \
+        -R '^(test_screen_lanes|test_screen_sender|test_screen_service|test_picture_link|idle_wakeups)$'
+  else
+    rm -rf "${tsan_probe}" "${tsan_probe}.dSYM"
+    echo "::notice:: ThreadSanitizer runtime not available on this toolchain; skipping TSan lane."
+  fi
+
   if [ "$os" = "macos" ]; then
     step "Bundle layout and smoke (macos-ci.yml)"
     test -x satellite.app/Contents/MacOS/satellite

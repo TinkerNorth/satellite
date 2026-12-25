@@ -197,6 +197,46 @@ jobs:
               "/tmp/fuzz-media-${target}" "tests/fuzz/media_corpus/${target}"
           done
 
+  tsan:
+    name: Thread sanitizer (screen lanes, sender, service, picture link, wakes)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies (clang + TSan runtime)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config clang libclang-rt-18-dev \
+            libsodium-dev libssl-dev libcurl4-openssl-dev libopus-dev
+
+      - name: Configure (clang, ThreadSanitizer)
+        run: |
+          CC=clang CXX=clang++ cmake -S . -B build-tsan \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+
+      - name: Build TSan targets
+        run: |
+          cmake --build build-tsan -j "$(nproc)" --target \
+            test_screen_lanes test_screen_sender test_screen_service \
+            test_picture_link test_idle_wakeups
+
+      - name: Run under ThreadSanitizer
+        env:
+          TSAN_OPTIONS: "halt_on_error=1"
+          SATELLITE_TEST_STUCK_AFTER_MS: "180000"
+          SATELLITE_TEST_CPU_HAS_AES: "1"
+        run: |
+          ctest --test-dir build-tsan --output-on-failure \
+            -R '^(test_screen_lanes|test_screen_sender|test_screen_service|test_picture_link|idle_wakeups)$'
+
   reproducibility:
     name: Build reproducibility
     runs-on: ubuntu-24.04

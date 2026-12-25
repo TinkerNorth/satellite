@@ -359,24 +359,33 @@ void testCastOwner() {
 }
 
 void testKickedDuringAWrite() {
-    TEST("a device kicked while its write waits: refused, and nothing it asked for plays");
-    ScreenHostFixture host;
-    host.allowed = false;
-    addTv(host);
-    std::this_thread::sleep_for(200ms); // the worker is asleep
-    host.allowed = true;                // and nobody tells the worker, so the lane is not up yet
-    const ScreenDevice phone(host, "a");
-    ScreenRequest write = phone.elsewhere(PictureTarget::Cast, SoundTarget::Self, "cast:4");
-    write.viewer = satellite::screen::test::phone(5000);
-    ScreenAnswer answer = ScreenAnswer::Ok;
-    std::thread writer([&] { answer = host.screen.put(phone.caller, write); });
-    std::this_thread::sleep_for(100ms);
-    host.sessions.closeSessionsForDevice("a", CLOSE_REASON_KICKED);
-    host.screen.settingsChanged();
-    writer.join();
-    EXPECT_EQ(static_cast<int>(answer), static_cast<int>(ScreenAnswer::NotGranted));
-    EXPECT_EQ(host.screen.streamCount(), size_t{0});
-    EXPECT(host.screen.view("b").view.video == Where::None);
+    for (const bool toCast : {true, false}) {
+        TEST(toCast ? "a device kicked while its Cast write waits: refused, nothing plays"
+                    : "a device kicked while its stream write waits: refused, no stream left");
+        ScreenHostFixture host;
+        host.allowed = false;
+        addTv(host);
+        std::this_thread::sleep_for(200ms); // the worker is asleep
+        host.allowed = true; // and nobody tells the worker, so the lane is not up yet
+        // Cycle one earlier session so the caller's grant number is > 1.
+        const ScreenDevice earlier(host, "z");
+        host.sessions.closeSessionsForDevice("z", CLOSE_REASON_KICKED);
+        const ScreenDevice phone(host, "a");
+        EXPECT(host.sessions.screenGrantOf("a") > 1);
+        ScreenRequest write =
+            toCast ? phone.elsewhere(PictureTarget::Cast, SoundTarget::Self, "cast:4")
+                   : phone.elsewhere(PictureTarget::Self, SoundTarget::Picture);
+        write.viewer = satellite::screen::test::phone(5000);
+        ScreenAnswer answer = ScreenAnswer::Ok;
+        std::thread writer([&] { answer = host.screen.put(phone.caller, write); });
+        std::this_thread::sleep_for(100ms);
+        host.sessions.closeSessionsForDevice("a", CLOSE_REASON_KICKED);
+        host.screen.settingsChanged();
+        writer.join();
+        EXPECT_EQ(static_cast<int>(answer), static_cast<int>(ScreenAnswer::NotGranted));
+        EXPECT_EQ(host.screen.streamCount(), size_t{0});
+        EXPECT(host.screen.view("b").view.video == Where::None);
+    }
 }
 
 // Nothing starts to play aloud because something else ended.

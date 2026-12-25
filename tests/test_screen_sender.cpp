@@ -49,6 +49,7 @@ class HeldSocket final : public IMediaSocket {
     std::atomic<uint32_t> sends{0};
     std::atomic<uint32_t> asked{0}; // for room
     std::atomic<size_t> bufferAsked{0};
+    std::atomic<uint32_t> dripDelayMs{0}; // when > 0, drains one datagram each dripDelayMs
 
     bool open(uint16_t port, std::string& error) override { return real_.open(port, error); }
     uint16_t port() const noexcept override { return real_.port(); }
@@ -119,6 +120,14 @@ class HeldSocket final : public IMediaSocket {
         while (true) {
             moved_.wait(lock, [this] { return stopping_ || (!held_ && !queue_.empty()); });
             if (stopping_) return;
+            const uint32_t drip = dripDelayMs.load();
+            if (drip > 0) {
+                lock.unlock();
+                std::this_thread::sleep_for(std::chrono::milliseconds(drip));
+                lock.lock();
+                if (stopping_) return;
+                if (held_ || queue_.empty()) continue;
+            }
             const Waiting next = std::move(queue_.front());
             queue_.pop_front();
             const std::array<OutgoingDatagram, 1> one{{{next.to, next.bytes}}};
@@ -182,7 +191,7 @@ struct Stage {
     ScreenLane* lane = nullptr;
     std::unique_ptr<LaneViewer> viewer;
 
-    explicit Stage(size_t capacity) : socket(capacity) {
+    explicit Stage(size_t capacity, SilenceLimits silence = {}) : socket(capacity) {
         std::string error;
         EXPECT(lanes.start(0, error));
         offer.id = 5;
@@ -195,6 +204,7 @@ struct Stage {
         setup.clientToHost = deriveMediaKey(offer.pairingKey, offer.salt, offer.viewerSalt,
                                             MediaDirection::ClientToHost, offer.id);
         setup.viewer = loopback(viewerSocket.port());
+        setup.silence = silence;
         lane = lanes.open(setup);
         EXPECT(lane != nullptr);
         viewer = std::make_unique<LaneViewer>(offer, viewerSocket, lanes.port());
@@ -380,6 +390,8 @@ class StubbornEncoder final : public IPicturePort {
                     out.frame = order->frame;
                     out.refFrame = order->refFrame;
                     out.capturedAt = SteadyClock::now();
+                    if (beforeDeliver) beforeDeliver(*order);
+                    if (stopping_) break;
                     if (frameGap.count() > 0) std::this_thread::sleep_for(frameGap);
                     if (leavesOut && leavesOut(*order)) {
                         sink.onLeftOut();
@@ -404,6 +416,7 @@ class StubbornEncoder final : public IPicturePort {
 
     std::function<size_t(const PictureOrder&)> sizeFor;
     std::function<bool(const PictureOrder&)> leavesOut;
+    std::function<void(const PictureOrder&)> beforeDeliver;
     std::chrono::milliseconds frameGap{0};
     std::vector<PictureOrder> orders() const {
         const std::lock_guard<std::mutex> lock(mutex_);
@@ -658,6 +671,348 @@ void testEncoderThatLeavesFramesOut() {
     encoder.stop();
 }
 
+void testSenderFlightAndSocketRules() {
+    // Rule #3: a report for the stream whose flight is leaving waits until onFlightStarted.
+    TEST("a report naming a frame still in flight waits until the flight finishes and repairs it");
+    {
+        Stage s(size_t{8} * 1024 * 1024);
+        StubbornEncoder encoder;
+        std::atomic<bool> sendBig{false};
+        encoder.sizeFor = [&](const PictureOrder& order) {
+            if (order.frame == 1) return size_t{3'000}; // < 8 shards: measures RTT, not capacity
+            if (order.frame == 2) return size_t{64} * SHARD_LIMIT_PROBED;
+            return size_t{3'000};
+        };
+        encoder.beforeDeliver = [&](const PictureOrder& order) {
+            if (order.frame == 2) {
+                waitUntil([&] { return sendBig.load(); });
+            } else if (order.frame > 2) {
+                std::this_thread::sleep_for(50ms);
+            }
+        };
+        s.show(encoder, limitsFor(20'000'000));
+        EXPECT(waitUntil([&] { return s.viewer->frames >= 1 && s.lane->status.roundTripUs > 0; }));
+        s.viewer->neverReports = true;
+        std::atomic<bool> injected{false};
+        s.socket.setSent([&](const std::vector<size_t>& sizes) {
+            if (injected || sizes.size() != 32 || sizes.back() <= SMALL) return;
+            injected = true;
+            ReportMessage report;
+            report.ackFrame = 1;
+            report.highestFrame = 2;
+            report.gap = true;
+            report.gapFrame = 2;
+            report.neededCount = 1;
+            report.needed[0] = 2;
+            const uint64_t before = s.lanes.counters().datagramsReceived;
+            s.viewerSocket.sendTo(s.lanes.port(), s.viewer->sealReport(report));
+            waitUntil([&] { return s.lanes.counters().datagramsReceived > before; });
+        });
+        sendBig = true;
+        EXPECT(waitUntil([&] { return injected.load(); }));
+        EXPECT(waitUntil([&] { return s.lanes.counters().repairShardsSent >= 2; }));
+        encoder.stop();
+        s.lanes.stop();
+        s.socket.setSent({});
+    }
+
+    // Rules #4 and #27: another viewer's PING is answered inside a flight, and two GAP
+    // reports for a second stream during the first stream's flight both produce repairs.
+    TEST("inside one stream's flight, another stream's PING is answered and two GAPs both repair");
+    {
+        Stage s(size_t{8} * 1024 * 1024);
+        TestSocket viewerSocketB;
+        StreamOffer offerB;
+        offerB.id = 6;
+        randombytes_buf(offerB.pairingKey.data(), offerB.pairingKey.size());
+        LaneSetup setupB;
+        setupB.streamId = offerB.id;
+        setupB.cipher = offerB.cipher;
+        setupB.hostToClient = deriveMediaKey(offerB.pairingKey, offerB.salt, offerB.viewerSalt,
+                                             MediaDirection::HostToClient, offerB.id);
+        setupB.clientToHost = deriveMediaKey(offerB.pairingKey, offerB.salt, offerB.viewerSalt,
+                                             MediaDirection::ClientToHost, offerB.id);
+        setupB.viewer = loopback(viewerSocketB.port());
+        ScreenLane* laneB = s.lanes.open(setupB);
+        EXPECT(laneB != nullptr);
+        LaneViewer viewerB(offerB, viewerSocketB, s.lanes.port());
+
+        StubbornEncoder encB;
+        std::atomic<bool> stopB{false};
+        encB.sizeFor = [](const PictureOrder&) { return size_t{3'000}; };
+        encB.beforeDeliver = [&](const PictureOrder& order) {
+            if (order.frame > 3) waitUntil([&] { return stopB.load(); });
+        };
+        PictureLink* linkB = s.lanes.setPicture(offerB.id, encB, limitsFor(20'000'000));
+        EXPECT(linkB != nullptr);
+        encB.start({{VideoCodec::H264, 1280, 720, 60}, 20'000'000, STREAM_MAX_FRAME_BYTES}, *linkB);
+        EXPECT(waitUntil([&] {
+            return viewerB.frames >= 3 && laneB->status.roundTripUs > 0 && s.lane->status.opened;
+        }));
+        viewerB.neverReports = true;
+        viewerB.quiet = true;
+        s.viewer->neverReports = true;
+        const uint32_t pongsBefore = viewerB.pongs;
+
+        StubbornEncoder encA;
+        encA.sizeFor = [](const PictureOrder& order) {
+            return order.frame == 1 ? size_t{128} * SHARD_LIMIT_START : size_t{3'000};
+        };
+        encA.beforeDeliver = [&](const PictureOrder& order) {
+            if (order.frame > 1) std::this_thread::sleep_for(50ms);
+        };
+        std::atomic<bool> injected{false};
+        std::atomic<bool> pongDuringFlight{false};
+        std::atomic<uint32_t> largeSent{0};
+        s.socket.setSent([&](const std::vector<size_t>& sizes) {
+            for (const size_t n : sizes) {
+                if (n > SMALL) {
+                    largeSent++;
+                } else if (injected && largeSent < 128) {
+                    pongDuringFlight = true;
+                }
+            }
+            if (injected || sizes.size() != 32 || sizes.back() <= SMALL) return;
+            injected = true;
+            // Send a PING + two GAP reports for stream B while stream A's 128-shard flight runs.
+            ReportMessage gap2;
+            gap2.ackFrame = 1;
+            gap2.highestFrame = 3;
+            gap2.gap = true;
+            gap2.gapFrame = 2;
+            gap2.neededCount = 1;
+            gap2.needed[0] = 2;
+            ReportMessage gap3 = gap2;
+            gap3.gapFrame = 3;
+            gap3.needed[0] = 3;
+            const uint64_t before = s.lanes.counters().datagramsReceived;
+            viewerSocketB.sendTo(s.lanes.port(), viewerB.sealPing());
+            viewerSocketB.sendTo(s.lanes.port(), viewerB.sealReport(gap2));
+            viewerSocketB.sendTo(s.lanes.port(), viewerB.sealReport(gap3));
+            waitUntil([&] { return s.lanes.counters().datagramsReceived >= before + 3; });
+        });
+        s.show(encA, limitsFor(20'000'000));
+        EXPECT(waitUntil([&] { return s.lanes.counters().repairShardsSent >= 5; }));
+        EXPECT(waitUntil([&] { return viewerB.pongs > pongsBefore; }));
+        EXPECT(pongDuringFlight.load());
+        EXPECT_EQ(s.lanes.counters().repairShardsSent.load(), 5U);
+        stopB = true;
+        encA.stop();
+        encB.stop();
+        viewerB.stop();
+        s.lanes.stop();
+        s.socket.setSent({});
+    }
+
+    // Rule #5: sound queued during a >32-shard parity run leaves after that batch, not at the end.
+    TEST("sound is served between batches of a parity run over 32 shards");
+    {
+        Stage s(size_t{8} * 1024 * 1024);
+        s.lanes.setSound(s.offer.id, true);
+        StubbornEncoder encoder;
+        std::atomic<bool> sendBig{false};
+        encoder.sizeFor = [](const PictureOrder& order) {
+            // Frame 1 is small (<8 shards) so no capacity sample -> unpaced.
+            // Frame 2 is 128 data shards (4 batches of 32); maxLossRun=64 yields 64 parity shards
+            // (2 batches of 32).
+            return order.frame == 2 ? size_t{128} * SHARD_LIMIT_PROBED : size_t{3'000};
+        };
+        encoder.beforeDeliver = [&](const PictureOrder& order) {
+            if (order.frame == 2) waitUntil([&] { return sendBig.load(); });
+            if (order.frame > 2) std::this_thread::sleep_for(50ms);
+        };
+        s.show(encoder, limitsFor(20'000'000));
+        EXPECT(waitUntil([&] { return s.viewer->frames >= 1 && s.lane->status.roundTripUs > 0; }));
+        s.viewer->neverReports = true;
+        // Inject a report with maxLossRun = 64 so frame 2 carries 64 parity shards.
+        ReportMessage runReport;
+        runReport.ackFrame = 1;
+        runReport.highestFrame = 1;
+        runReport.maxLossRun = 64;
+        const uint64_t reportsBefore = s.lanes.counters().reportsReceived;
+        s.viewerSocket.sendTo(s.lanes.port(), s.viewer->sealReport(runReport));
+        EXPECT(waitUntil([&] { return s.lanes.counters().reportsReceived > reportsBefore; }));
+
+        std::atomic<uint32_t> largeSent{0};
+        std::atomic<bool> soundQueued{false};
+        std::atomic<bool> soundSent{false};
+        std::atomic<uint32_t> largeBeforeSound{0};
+        std::atomic<uint32_t> largeAfterSound{0};
+        s.socket.setSent([&](const std::vector<size_t>& sizes) {
+            for (const size_t n : sizes) {
+                if (n > SMALL) {
+                    largeSent++;
+                    if (soundQueued && !soundSent) largeBeforeSound++;
+                    if (soundSent) largeAfterSound++;
+                } else if (soundQueued && !soundSent) {
+                    soundSent = true;
+                }
+            }
+            // Batch 5 (shards 128..159) is the first batch of 32 parity shards.
+            if (!soundQueued && largeSent >= 160 && sizes.size() == 32 && sizes.back() > SMALL) {
+                if (SoundPacket* pkt = s.lane->sound.claim()) {
+                    pkt->size = 100;
+                    pkt->capturedAt = SteadyClock::now();
+                    s.lane->sound.publish();
+                    soundQueued = true;
+                }
+            }
+        });
+        sendBig = true;
+        EXPECT(waitUntil([&] { return s.framesSent() >= 2 && soundSent.load(); }));
+        EXPECT_TELLING(largeBeforeSound == 0, largeBeforeSound << " parity shards beat sound");
+        EXPECT_TELLING(largeAfterSound >= 32,
+                       "only " << largeAfterSound << " parity shards followed sound");
+        encoder.stop();
+        s.lanes.stop();
+        s.socket.setSent({});
+    }
+
+    // Rule #6: sound queued during a >32-shard repair leaves after batch 1 of the repair.
+    TEST("sound is served between batches of a repair over 32 shards");
+    {
+        Stage s(size_t{8} * 1024 * 1024);
+        s.lanes.setSound(s.offer.id, true);
+        StubbornEncoder encoder;
+        encoder.sizeFor = [](const PictureOrder& order) {
+            return order.frame == 2 ? size_t{100} * SHARD_LIMIT_PROBED : size_t{3'000};
+        };
+        encoder.beforeDeliver = [&](const PictureOrder& order) {
+            if (order.frame > 2) std::this_thread::sleep_for(50ms);
+        };
+        s.show(encoder, limitsFor(20'000'000));
+        EXPECT(waitUntil([&] {
+            return s.framesSent() >= 2 && s.viewer->frames >= 1 && s.lane->status.roundTripUs > 0;
+        }));
+        s.viewer->neverReports = true;
+        std::atomic<bool> soundQueued{false};
+        std::atomic<bool> soundSent{false};
+        std::atomic<uint32_t> largeBeforeSound{0};
+        std::atomic<uint32_t> largeAfterSound{0};
+        s.socket.setSent([&](const std::vector<size_t>& sizes) {
+            for (const size_t n : sizes) {
+                if (n > SMALL) {
+                    if (soundQueued && !soundSent) largeBeforeSound++;
+                    if (soundSent) largeAfterSound++;
+                } else if (soundQueued && !soundSent) {
+                    soundSent = true;
+                }
+            }
+            if (!soundQueued && sizes.size() == 32 && sizes.back() > SMALL) {
+                if (SoundPacket* pkt = s.lane->sound.claim()) {
+                    pkt->size = 100;
+                    pkt->capturedAt = SteadyClock::now();
+                    s.lane->sound.publish();
+                    soundQueued = true;
+                }
+            }
+        });
+        // Frame 2 is 100 data shards (1 block, up to 156 parity rows): ask for 60 repair shards.
+        ReportMessage gap;
+        gap.ackFrame = 1;
+        gap.highestFrame = 2;
+        gap.gap = true;
+        gap.gapFrame = 2;
+        gap.neededCount = 1;
+        gap.needed[0] = 60;
+        s.viewerSocket.sendTo(s.lanes.port(), s.viewer->sealReport(gap));
+        EXPECT(waitUntil([&] { return s.lanes.counters().repairShardsSent >= 60 && soundSent; }));
+        EXPECT_TELLING(largeBeforeSound == 0, largeBeforeSound << " repair shards beat sound");
+        EXPECT_TELLING(largeAfterSound >= 20,
+                       "only " << largeAfterSound << " repair shards followed sound");
+        encoder.stop();
+        s.lanes.stop();
+        s.socket.setSent({});
+    }
+
+    // Rule #7: after one 10 ms wait in vain, the rest of a 200-datagram flight does not wait.
+    TEST("a full socket costs one 10 ms wait for a 200-datagram flight, not one per batch");
+    {
+        Stage s(size_t{2} * 1024);
+        EXPECT(waitUntil([&] { return s.lane->status.opened.load(); }));
+        s.viewer->neverReports = true;
+        s.socket.hold(true);
+        const uint32_t askedBefore = s.socket.asked;
+        const uint64_t notSentBefore = s.lanes.counters().datagramsNotSent;
+        StubbornEncoder encoder;
+        encoder.sizeFor = [](const PictureOrder& order) {
+            return order.frame == 1 ? size_t{200} * SHARD_LIMIT_START : size_t{3'000};
+        };
+        encoder.beforeDeliver = [&](const PictureOrder& order) {
+            if (order.frame > 1) std::this_thread::sleep_for(50ms);
+        };
+        s.show(encoder, limitsFor(20'000'000));
+        EXPECT(waitUntil([&] { return s.framesSent() >= 1; }));
+        const uint32_t askedDelta = s.socket.asked - askedBefore;
+        const uint64_t dropped = s.lanes.counters().datagramsNotSent - notSentBefore;
+        EXPECT_TELLING(dropped >= 190, "dropped " << dropped);
+        // 200 datagrams is 7 batches: stuck_ means only batch 1 calls waitForRoom (1..2 calls,
+        // not >= 7).
+        EXPECT_TELLING(askedDelta <= 3, "waitForRoom called " << askedDelta << " times");
+        encoder.stop();
+        s.socket.hold(false);
+        s.lanes.stop();
+    }
+
+    // Rule #8: each datagram taken resets the 10 ms NO_ROOM_LIMIT so a slow-draining flight
+    // finishes without dropping.
+    TEST("a socket that takes one datagram every 2 ms sends a 16-datagram flight without loss");
+    {
+        Stage s(size_t{1'600});
+        EXPECT(waitUntil([&] { return s.lane->status.opened.load(); }));
+        s.viewer->neverReports = true;
+        s.socket.dripDelayMs = 2;
+        const uint64_t notSentBefore = s.lanes.counters().datagramsNotSent;
+        StubbornEncoder encoder;
+        encoder.sizeFor = [](const PictureOrder& order) {
+            return order.frame == 1 ? size_t{16} * SHARD_LIMIT_START : size_t{3'000};
+        };
+        encoder.beforeDeliver = [&](const PictureOrder& order) {
+            if (order.frame > 1) std::this_thread::sleep_for(100ms);
+        };
+        s.show(encoder, limitsFor(20'000'000));
+        EXPECT(waitUntil([&] { return s.framesSent() >= 1; }));
+        EXPECT_EQ(s.lanes.counters().datagramsNotSent - notSentBefore, 0ULL);
+        s.socket.dripDelayMs = 0;
+        encoder.stop();
+        s.lanes.stop();
+    }
+
+    // Rule #9: a picture delivered while the stream is paused is dropped and counts as skipped.
+    TEST("a picture delivered after the stream paused is dropped, not sent");
+    {
+        Stage s(size_t{4} * 1024 * 1024, {150'000, 5'000'000});
+        StubbornEncoder encoder;
+        std::atomic<bool> tookSecond{false};
+        std::atomic<bool> deliverSecond{false};
+        encoder.sizeFor = [](const PictureOrder&) { return size_t{3'000}; };
+        encoder.beforeDeliver = [&](const PictureOrder& order) {
+            if (order.frame == 2) {
+                tookSecond = true;
+                waitUntil([&] { return deliverSecond.load(); });
+            } else if (order.frame > 2) {
+                std::this_thread::sleep_for(50ms);
+            }
+        };
+        s.show(encoder, limitsFor(20'000'000));
+        EXPECT(waitUntil([&] { return tookSecond.load() && s.framesSent() >= 1; }));
+        s.viewer->quiet = true;
+        // Wait past silence.pausesUs (150 ms) and one full sender pass so StreamLife is Paused.
+        std::this_thread::sleep_for(220ms);
+        const uint64_t turns = s.lanes.senderTurns();
+        s.lanes.wakeSender();
+        EXPECT(waitUntil([&] { return s.lanes.senderTurns() >= turns + 2; }));
+        EXPECT_EQ(s.lane->status.closed.load(), 0U);
+        const uint64_t sentBefore = s.framesSent();
+        const uint64_t skippedBefore = s.lanes.counters().framesSkipped;
+        deliverSecond = true;
+        EXPECT(waitUntil([&] { return s.lanes.counters().framesSkipped > skippedBefore; }));
+        EXPECT_EQ(s.framesSent(), sentBefore);
+        encoder.stop();
+        s.lanes.stop();
+    }
+}
+
 } // namespace
 
 int main() {
@@ -671,5 +1026,6 @@ int main() {
         testInboundInsideAFlight();
         testUnusableEncoder();
         testEncoderThatLeavesFramesOut();
+        testSenderFlightAndSocketRules();
     });
 }
