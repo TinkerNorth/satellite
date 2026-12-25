@@ -5,11 +5,25 @@
 
 #include "core/screen/app_table.h"
 
+#include <array>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace satellite::screen {
+
+// What Satellite looks for besides the desktop, by the contract's `kind`, in the order the
+// dashboard lists it. One that IAppsPort::list leaves out is `Not found` there, which is all
+// the design says of an app that cannot be had.
+struct LookedForApp {
+    std::string_view kind;
+    std::string_view name;
+};
+inline constexpr std::array LOOKED_FOR_APPS{
+    LookedForApp{"steamBigPicture", "Steam Big Picture"},
+    LookedForApp{"playnite", "Playnite"},
+};
 
 // Control calls only, one thread at a time.
 class IAppsPort {

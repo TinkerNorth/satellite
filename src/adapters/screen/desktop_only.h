@@ -31,6 +31,7 @@ class NoSound final : public ISoundPort {
     SoundSupport support() override { return {}; }
     SoundStartResult start(ISoundSink& /*sink*/) override { return {}; }
     void stop() override {}
+    void setChangeCallback(std::function<void()> /*changed*/) override {}
 };
 
 // The PC as it is, and nothing to start.

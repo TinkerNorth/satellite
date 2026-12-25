@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 
@@ -30,15 +31,58 @@ class ISoundSink {
     virtual void onSoundFailed(int64_t code) noexcept = 0;
 };
 
+// Why the PC's sound cannot be taken, as PictureReason says it of the screen.
+enum class SoundReason : uint8_t {
+    None,
+    NotOnThisSystem, // Satellite has no capture of this system's sound yet
+    NoOutput,        // the PC has nothing on to play a sound on
+    NotPermitted,    // the system has not let Satellite record the sound
+    CaptureFailed,   // it should work, and did not
+};
+
+constexpr MediaFault faultOf(SoundReason reason) noexcept {
+    switch (reason) {
+    case SoundReason::None:
+        return MediaFault::None;
+    case SoundReason::NotOnThisSystem:
+        return MediaFault::NotSupported;
+    case SoundReason::NoOutput:
+    case SoundReason::NotPermitted:
+    case SoundReason::CaptureFailed:
+        break;
+    }
+    return MediaFault::BackendUnavailable;
+}
+
+constexpr const char* reasonName(SoundReason reason) noexcept {
+    switch (reason) {
+    case SoundReason::None:
+        break;
+    case SoundReason::NotOnThisSystem:
+        return "notOnThisSystem";
+    case SoundReason::NoOutput:
+        return "noOutput";
+    case SoundReason::NotPermitted:
+        return "notPermitted";
+    case SoundReason::CaptureFailed:
+        return "captureFailed";
+    }
+    return "";
+}
+
 struct SoundSupport {
-    MediaFault fault = MediaFault::NotSupported;
-    std::string detail; // the platform's own words, for the operator
+    SoundReason reason = SoundReason::NotOnThisSystem;
+    std::string detail; // the platform's own words, for whoever reads the JSON
     int64_t code = 0;   // and its number, for the log
+    // The device the PC plays on, by the name its owner sees. People name these after
+    // themselves: it is for the dashboard, never for a log or the diagnostics file.
+    std::string outputName;
 };
 
 struct SoundStartResult {
     bool started = false;
-    std::string detail; // as in SoundSupport
+    SoundReason reason = SoundReason::CaptureFailed; // why not
+    std::string detail;                              // as in SoundSupport
     int64_t code = 0;
 };
 
@@ -50,6 +94,9 @@ class ISoundPort {
     virtual SoundStartResult start(ISoundSink& sink) = 0;
     // The sink is not called again once this returns. Harmless when not started.
     virtual void stop() = 0;
+    // Runs on any thread whenever `support` would answer differently: an output came or
+    // went. Set once, before the first call; it only signals.
+    virtual void setChangeCallback(std::function<void()> changed) = 0;
 };
 
 } // namespace satellite::screen

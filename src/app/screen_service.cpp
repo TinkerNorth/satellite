@@ -100,6 +100,7 @@ void ScreenService::start() {
         };
     };
     ports_.picture.setChangeCallback(wakeFor(supportChanged_));
+    ports_.sound.setChangeCallback(wakeFor(supportChanged_));
     ports_.apps.setChangeCallback(wakeFor(appsChanged_));
     ports_.cast.setFailedCallback([this](CastRef device, EndReason reason) {
         change([&] { return director_.castFailed(device, reason); });
@@ -554,27 +555,29 @@ std::optional<ScreenService::Clock::time_point> ScreenService::nextLook() {
 void ScreenService::refreshSupport() {
     PictureSupport picture = onPort([this] { return ports_.picture.support(); });
     const SoundSupport sound = onPort([this] { return ports_.sound.support(); });
-    const bool was = pictureReady_.load(std::memory_order_seq_cst);
-    const bool ready = picture.fault == MediaFault::None;
+    const HostMediaSupport was = mediaSupport();
+    const MediaFault pictureFault = faultOf(picture.reason);
+    const MediaFault soundFault = faultOf(sound.reason);
+    const bool ready = pictureFault == MediaFault::None;
     picture.screen.hasAes = aes256GcmAvailable();
     maxReferenceDistance_ = picture.maxReferenceDistance;
-    pictureSupported_.store(picture.fault != MediaFault::NotSupported, std::memory_order_seq_cst);
+    pictureSupported_.store(pictureFault != MediaFault::NotSupported, std::memory_order_seq_cst);
     pictureReady_.store(ready, std::memory_order_seq_cst);
-    soundSupported_.store(sound.fault != MediaFault::NotSupported, std::memory_order_seq_cst);
-    soundReady_.store(sound.fault == MediaFault::None, std::memory_order_seq_cst);
-    if (picture.fault == MediaFault::BackendUnavailable) {
+    soundSupported_.store(soundFault != MediaFault::NotSupported, std::memory_order_seq_cst);
+    soundReady_.store(soundFault == MediaFault::None, std::memory_order_seq_cst);
+    if (pictureFault == MediaFault::BackendUnavailable) {
         note(LogLevel::WARN,
              "The screen cannot be shown now (" + std::to_string(picture.code) + ")");
     }
-    if (sound.fault == MediaFault::BackendUnavailable) {
+    if (soundFault == MediaFault::BackendUnavailable) {
         note(LogLevel::WARN,
              "The PC's sound cannot be taken now (" + std::to_string(sound.code) + ")");
     }
-    change([&] { return director_.setHostSound(sound.fault == MediaFault::None); });
+    change([&] { return director_.setHostSound(soundFault == MediaFault::None); });
     change([&]() -> ScreenEffects {
         unavailable_ = picture.detail;
         // What made the last start fail says more than that one could be tried.
-        if (sound.fault != MediaFault::None || !soundFailed_.load(std::memory_order_seq_cst)) {
+        if (soundFault != MediaFault::None || !soundFailed_.load(std::memory_order_seq_cst)) {
             soundUnavailable_ = sound.detail;
         }
         encoderName_ = picture.encoderName;
@@ -582,7 +585,7 @@ void ScreenService::refreshSupport() {
         hostScreen_ = picture.screen;
         return director_.setHostScreen(picture.screen, freshStreamIdLocked());
     });
-    if (was != ready) sessions_.notifyScreenPolicyChanged();
+    if (mediaSupport() != was) sessions_.notifyScreenPolicyChanged();
 }
 
 void ScreenService::refreshApps() {
@@ -950,7 +953,7 @@ ScreenCheck ScreenService::runCheck() {
     out.screen = support.screen;
     out.encoder = support.encoderName;
     out.sendBufferBytes = sendBufferBytes();
-    if (support.fault != MediaFault::None || support.screen.encoderCount == 0) {
+    if (support.reason != PictureReason::None || support.screen.encoderCount == 0) {
         return failed("support", support.detail, support.code);
     }
     if (picture_.stream != 0) return failed(CHECK_IN_USE, "a device is showing the screen", 0);

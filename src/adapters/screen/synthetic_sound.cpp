@@ -18,7 +18,7 @@ SoundStartResult SyntheticSound::start(ISoundSink& sink) {
     stop();
     stopping_.store(false, std::memory_order_seq_cst);
     thread_ = std::thread([this, &sink] { run(sink); });
-    return {true, {}, 0};
+    return {true, SoundReason::None, {}, 0};
 }
 
 void SyntheticSound::stop() {

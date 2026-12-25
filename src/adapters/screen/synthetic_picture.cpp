@@ -44,7 +44,7 @@ HostScreen SyntheticPicture::fullHd() {
 PictureSupport SyntheticPicture::support() {
     const std::lock_guard<std::mutex> lock(screenMutex_);
     PictureSupport out;
-    out.fault = MediaFault::None;
+    out.reason = PictureReason::None;
     out.screen = screen_;
     out.encoderName = "synthetic";
     out.maxReferenceDistance = REFERENCES;

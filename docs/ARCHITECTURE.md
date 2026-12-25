@@ -2272,6 +2272,12 @@ news travels outside the locks, so it can arrive after the same device has opene
 session and a new stream; news of a grant older than the one the device holds changes
 nothing.
 
+Why the screen or the sound cannot be had is a code of the port's, `PictureReason` and
+`SoundReason`, and `faultOf` says whether that is for good (`notSupported`) or for now
+(`backendUnavailable`). There is one code for each reason the design has words for, in the
+order an adapter looks for them. A port that would answer differently says so
+(`setChangeCallback`), and the worker asks again.
+
 A sound that cannot be captured ends a stream that carries sound alone with
 `captureFailed`. A stream with a picture keeps it, and the state says that no sound
 plays. The next write that asks for sound tries again. Why it failed is in

@@ -27,15 +27,62 @@ enum class MediaFault : uint8_t {
     BackendUnavailable, // it could, and something is in the way now
 };
 
+// Why the PC's screen cannot be shown: a code for each row of the design's table, in the
+// order to look for them. An adapter gives the first that holds, and the last for an error
+// of its platform that is none of the others. The words a person reads are the dashboard's,
+// found by the code's name.
+enum class PictureReason : uint8_t {
+    None,
+    NotOnThisSystem, // Satellite has no capture for this system yet
+    NoEncoder,       // no graphics hardware of this PC encodes video
+    NoDisplay,       // no display is on
+    NotPermitted,    // the system has not let Satellite record the screen
+    GraphicsFailed,  // the graphics hardware did not start
+};
+
+constexpr MediaFault faultOf(PictureReason reason) noexcept {
+    switch (reason) {
+    case PictureReason::None:
+        return MediaFault::None;
+    case PictureReason::NotOnThisSystem:
+    case PictureReason::NoEncoder:
+        return MediaFault::NotSupported;
+    case PictureReason::NoDisplay:
+    case PictureReason::NotPermitted:
+    case PictureReason::GraphicsFailed:
+        break;
+    }
+    return MediaFault::BackendUnavailable;
+}
+
+constexpr const char* reasonName(PictureReason reason) noexcept {
+    switch (reason) {
+    case PictureReason::None:
+        break;
+    case PictureReason::NotOnThisSystem:
+        return "notOnThisSystem";
+    case PictureReason::NoEncoder:
+        return "noEncoder";
+    case PictureReason::NoDisplay:
+        return "noDisplay";
+    case PictureReason::NotPermitted:
+        return "notPermitted";
+    case PictureReason::GraphicsFailed:
+        return "graphicsFailed";
+    }
+    return "";
+}
+
 // What a pipeline can do, or why it can do nothing.
 struct PictureSupport {
-    MediaFault fault = MediaFault::NotSupported;
-    std::string detail; // the platform's own words, for the operator
+    PictureReason reason = PictureReason::NotOnThisSystem;
+    std::string detail; // the platform's own words, for whoever reads the JSON
     int64_t code = 0;   // and its number, for the log and the operator's check
     // The display's size, the rate frames can come at (the lower of the display's
     // and the encoder's), and each codec with its largest picture. `hasAes` is
     // the owner's to fill in.
     HostScreen screen;
+    // The graphics hardware that encodes, by the name its owner knows it by.
     std::string encoderName;
     // Frames back an encoder can predict from; 1 is only the frame before.
     uint32_t maxReferenceDistance = 1;
@@ -119,9 +166,10 @@ class IPictureSink {
 
 struct PictureStartResult {
     bool started = false;
-    PictureStage stage = PictureStage::Capture; // where it failed
-    std::string detail;                         // for the operator's check
-    int64_t code = 0;                           // the platform's
+    PictureStage stage = PictureStage::Capture;           // where it failed
+    PictureReason reason = PictureReason::GraphicsFailed; // and why
+    std::string detail;                                   // as in PictureSupport
+    int64_t code = 0;
 };
 
 class IPicturePort {

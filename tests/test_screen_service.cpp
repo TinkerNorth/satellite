@@ -224,11 +224,11 @@ void testSyntheticSource() {
     EXPECT(!usesSyntheticScreen("2.5.0-dev", "SYNTHETIC"));
     EXPECT(!usesSyntheticScreen("2.5.0", "synthetic"));
     EXPECT(!usesSyntheticScreen("2.5.0-rc.1", "synthetic"));
-    const auto faultOf = [](bool synthetic) {
-        return ScreenHostPorts::make(synthetic).refs().picture.support().fault;
+    const auto reasonOf = [](bool synthetic) {
+        return ScreenHostPorts::make(synthetic).refs().picture.support().reason;
     };
-    EXPECT(faultOf(true) == MediaFault::None);
-    EXPECT(faultOf(false) == MediaFault::NotSupported);
+    EXPECT(reasonOf(true) == PictureReason::None);
+    EXPECT(reasonOf(false) == PictureReason::NotOnThisSystem);
 }
 
 void testApps() {
@@ -473,6 +473,25 @@ void testSoundThatFails() {
     }
 }
 
+void testSoundOutputGoes() {
+    TEST("the PC's last sound output goes: the sound cannot be had, and the picture goes on");
+    ScreenHostFixture host;
+    host.screen.start();
+    ScreenDevice phone(host, "a");
+    EXPECT(phone.play() == ScreenAnswer::Ok && phone.sees() && phone.hears());
+    host.sound.setUnavailable(true);
+    EXPECT(waitUntil([&] { return !host.screen.mediaSupport().soundAvailable; }));
+    EXPECT(host.screen.mediaSupport().soundSupported);
+    EXPECT(host.screen.mediaSupport().screenAvailable);
+    const uint32_t frames = phone.viewer->frames;
+    EXPECT(waitUntil([&] { return phone.viewer->frames > frames + 5; }));
+    EXPECT_EQ(phone.viewer->ends.load(), 0U);
+
+    TEST("one is connected: the sound can be had again, with nobody asking");
+    host.sound.setUnavailable(false);
+    EXPECT(waitUntil([&] { return host.screen.mediaSupport().soundAvailable; }));
+}
+
 void testPlatformWordsStayOut() {
     TEST("what a platform says when something fails is in no log line, whatever failed");
     ScreenHostFixture host;
@@ -708,6 +727,7 @@ int main() {
         testKickedDuringAWrite();
         testLostSoundStaysQuiet();
         testSoundThatFails();
+        testSoundOutputGoes();
         testPlatformWordsStayOut();
         testLateNews();
         testDestinations();

@@ -147,7 +147,7 @@ class BreakablePicture final : public IPicturePort {
         supportReads++;
         PictureSupport out = inner.support();
         if (unavailable) {
-            out.fault = MediaFault::BackendUnavailable;
+            out.reason = PictureReason::GraphicsFailed;
             out.detail = PLATFORM_WORDS;
             out.code = -12908;
         }
@@ -206,7 +206,7 @@ class BreakableSound final : public ISoundPort {
     std::atomic<uint32_t> starts{0};
 
     SoundSupport support() override {
-        if (unavailable) return {MediaFault::BackendUnavailable, PLATFORM_WORDS, -10875};
+        if (unavailable) return {SoundReason::NoOutput, PLATFORM_WORDS, -10875, {}};
         return inner_.support();
     }
     SoundStartResult start(ISoundSink& sink) override {
@@ -215,17 +215,25 @@ class BreakableSound final : public ISoundPort {
         case Break::No:
             break;
         case Break::Refuses:
-            return {false, PLATFORM_WORDS, -10863};
+            return {false, SoundReason::CaptureFailed, PLATFORM_WORDS, -10863};
         case Break::FailsLater:
             sink.onSoundFailed(-66748);
-            return {true, {}, 0};
+            return {true, SoundReason::None, {}, 0};
         }
         return inner_.start(sink);
     }
     void stop() override { inner_.stop(); }
+    void setChangeCallback(std::function<void()> changed) override {
+        changed_ = std::move(changed);
+    }
+    void setUnavailable(bool gone) {
+        unavailable = gone;
+        changed_();
+    }
 
   private:
     SyntheticSound inner_;
+    std::function<void()> changed_;
 };
 
 class ListedApps final : public IAppsPort {

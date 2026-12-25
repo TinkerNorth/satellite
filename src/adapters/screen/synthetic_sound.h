@@ -7,6 +7,7 @@
 #include "core/screen/sound_port.h"
 
 #include <atomic>
+#include <functional>
 #include <string>
 #include <thread>
 
@@ -19,9 +20,10 @@ class SyntheticSound final : public ISoundPort {
     SyntheticSound(const SyntheticSound&) = delete;
     SyntheticSound& operator=(const SyntheticSound&) = delete;
 
-    SoundSupport support() override { return {MediaFault::None, {}, 0}; }
+    SoundSupport support() override { return {SoundReason::None, {}, 0, "synthetic"}; }
     SoundStartResult start(ISoundSink& sink) override;
     void stop() override;
+    void setChangeCallback(std::function<void()> /*changed*/) override {} // it never does
 
     void setSilent(bool silent) noexcept { silent_.store(silent, std::memory_order_seq_cst); }
 
