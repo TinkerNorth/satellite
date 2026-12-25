@@ -407,6 +407,7 @@ void CastSession::followStream(const ReceiverStatus& status) {
     if (stream_.empty()) return; // the offer that names it is on its way
     if (!status.stream || status.stream->name != stream_) {
         end(EndReason::ViewerLost, CastTrouble::StreamFailed);
+        noteOther(status); // one that took its place is not this PC's to stop
         stopApp();
         return;
     }

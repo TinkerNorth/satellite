@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <initializer_list>
+#include <random>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -732,12 +733,14 @@ void aReceiverThatNeverSaysAnythingIsGivenUp() {
 }
 
 void aStreamThatIsGoneIsLost() {
-    TEST("a stream the receiver no longer knows is lost");
-    for (const std::string& on : {std::string(NONE), stream("s-9", "live")}) {
-        Story story;
-        story.to(Place::Live);
-        EXPECT_EQ(story.on(status(on)).substr(0, 16), std::string("ended:viewerLost"));
-    }
+    TEST("a stream the receiver no longer knows is lost, and one that took its place left alone");
+    Story gone;
+    gone.to(Place::Live);
+    EXPECT_EQ(gone.on(status()), std::string("ended:viewerLost drop web-1:STOP tv:STOP"));
+    Story replaced;
+    replaced.to(Place::Live);
+    EXPECT_EQ(replaced.on(status(stream("s-9", "live"))),
+              std::string("ended:viewerLost drop web-1:CLOSE tv:CLOSE close"));
 }
 
 struct TroubleRow {
@@ -1087,6 +1090,275 @@ void whatIsIdleStaysIdle() {
     }
 }
 
+// ---- Whatever happens ---------------------------------------------------------------
+
+// What holds of everything this PC does, in whatever order things happen.
+class Rules {
+  public:
+    void follow(const CastEvent& event, const std::vector<CastEffect>& did,
+                const CastSession& session) {
+        if (std::holds_alternative<PlayAsked>(event)) wanted_ = true;
+        if (std::holds_alternative<StopAsked>(event)) wanted_ = false;
+        if (std::holds_alternative<LinkUp>(event)) up_ = true;
+        if (const auto* const judged = std::get_if<ProofJudged>(&event)) {
+            judging_ = false;
+            proven_ = judged->fault == AuthFault::None;
+        }
+        for (const CastEffect& effect : did) {
+            std::visit([this](const auto& what) { check(what); }, effect);
+        }
+        rule(session.idle() == !open_, "it is idle exactly while no link is open");
+        rule(session.idle() == (session.wakeAt() == NEVER), "it has a time to wake unless idle");
+        rule(wanted_ || session.standing() == CastStanding::Off, "nothing plays unasked");
+        rule(!wanted_ || !session.idle(), "a picture that is wanted does not end without a word");
+    }
+
+    bool isOpen() const { return open_; }
+    bool isUp() const { return up_; }
+    bool isJudging() const { return judging_; }
+    const std::string& broken() const { return broken_; }
+
+  private:
+    void rule(bool holds, const char* what) {
+        if (!holds && broken_.empty()) broken_ = what;
+    }
+
+    void check(const OpenLink&) {
+        rule(!open_, "one link at a time");
+        open_ = true;
+        up_ = proven_ = judging_ = false;
+    }
+    void check(const CloseLink&) {
+        rule(open_ && !stream_, "a link is closed once, and its stream was dropped before");
+        open_ = up_ = false;
+    }
+    void check(const ChallengeDevice&) { rule(up_ && !proven_, "each link is challenged once"); }
+    void check(const JudgeProof&) {
+        rule(up_ && !proven_ && !judging_, "each link's proof is judged once");
+        judging_ = true;
+    }
+    void check(const Say& say) {
+        const bool pong = *say.message.text() == std::string(PONG);
+        rule(up_ && (proven_ || pong), "a device that has proven nothing is told nothing");
+    }
+    void check(const TakeOffer&) {
+        rule(!stream_, "one stream at a time");
+        stream_ = true;
+    }
+    void check(const DropStream&) {
+        rule(stream_, "a stream is dropped once");
+        stream_ = false;
+    }
+    void check(const TakeCandidate&) { rule(stream_, "a candidate is for a stream"); }
+    void check(const SetStreamSound&) { rule(stream_, "a sound is set for a stream"); }
+    void check(const ReportEnd&) {
+        rule(wanted_, "an end is reported once, and only of a picture that is wanted");
+        wanted_ = false;
+    }
+
+    bool open_ = false;
+    bool up_ = false;
+    bool judging_ = false;
+    bool proven_ = false;
+    bool stream_ = false;
+    bool wanted_ = false;
+    std::string broken_;
+};
+
+// A course of things drawn by lot. The device does what it is asked more often than not, or
+// nothing would get far.
+class Walk {
+  public:
+    explicit Walk(uint32_t seed) : random_(seed) {}
+
+    void go() {
+        constexpr int STEPS = 80;
+        for (int i = 0; i < STEPS && rules_.broken().empty(); i++) step();
+    }
+    void stop() { on("stop", StopAsked{}); }
+    // The device says nothing more, or no more than that it is there. Whether all is over
+    // within that time, or a picture shows.
+    enum class Device : uint8_t { Silent, OnlyThere };
+    bool isOverWithin(TimeMs time, Device device = Device::Silent) {
+        const TimeMs end = now_ + time;
+        while (session_.wakeAt() <= end) {
+            now_ = std::max(now_, session_.wakeAt());
+            on("time", TimePassed{});
+            if (session_.wakeAt() <= now_) return false; // it would wake on for ever
+            if (device == Device::OnlyThere && rules_.isUp()) {
+                on("pong", fromTv(HEARTBEAT_NAMESPACE, std::string(PONG)));
+            }
+        }
+        const bool shows = session_.standing() == CastStanding::Showing ||
+                           session_.standing() == CastStanding::Stalled;
+        return (session_.idle() || shows) && isSound();
+    }
+    // Everything that happened, with what was done about it, for one that fails.
+    std::string story() const { return rules_.broken() + '\n' + story_; }
+    bool isSound() const { return rules_.broken().empty(); }
+
+  private:
+    uint32_t draw(uint32_t below) { return random_() % below; }
+    bool rarely() { return draw(8) == 0; }
+    bool sometimes() { return draw(3) == 0; }
+
+    void on(const std::string& what, const CastEvent& event) {
+        const auto did = session_.on(event, now_);
+        story_ += what + ':';
+        for (const CastEffect& effect : did) {
+            story_ += ' ' + std::visit(Words{}, effect);
+            note(effect);
+        }
+        story_ += '\n';
+        rules_.follow(event, did, session_);
+    }
+    void note(const CastEffect& effect) {
+        if (std::holds_alternative<OpenLink>(effect)) asked_.clear();
+        if (std::holds_alternative<DropStream>(effect)) stream_.clear();
+        if (const auto* const taken = std::get_if<TakeOffer>(&effect)) {
+            stream_ = taken->offer.stream;
+            asked_ = "a picture";
+        }
+        const auto* const say = std::get_if<Say>(&effect);
+        if (say == nullptr || say->message.nameSpace == HEARTBEAT_NAMESPACE) return;
+        const Json body = Json::parse(*say->message.text(), nullptr, false);
+        asked_ = jsonStr(body, "type");
+        if (asked_ == "STREAM_START") startId_ = jsonStr(body, "requestId");
+        if (asked_ == "STREAM_ANSWER") answerId_ = jsonStr(body, "requestId");
+    }
+
+    void step() {
+        now_ += rarely() ? draw(6 * SECOND) : draw(50);
+        if (session_.wakeAt() <= now_) on("time", TimePassed{});
+        if (rules_.isJudging()) {
+            on("judged", ProofJudged{rarely() ? AuthFault::Revoked : AuthFault::None});
+        } else if (!rules_.isOpen() || rarely()) {
+            somebodyAsks();
+        } else if (!rules_.isUp()) {
+            on("link", rarely() ? CastEvent(LinkDown{}) : CastEvent(LinkUp{}));
+        } else if (sometimes()) {
+            anythingComes();
+        } else {
+            theDeviceAnswers();
+        }
+    }
+
+    void somebodyAsks() {
+        const CastEvent asked[] = {
+            PlayAsked{sometimes()},           PlayAsked{sometimes()}, SoundAsked{sometimes()},
+            StreamAnswered{someStream(), ""}, StopAsked{sometimes()}, StreamBroken{someStream()},
+        };
+        on("asked", asked[draw(std::size(asked))]);
+    }
+
+    void theDeviceAnswers() {
+        if (asked_.empty()) {
+            on("proof", proof());
+        } else if (asked_ == "GET_STATUS" || asked_ == "LAUNCH") {
+            on("runs", sometimes() ? nothingRuns() : dishRuns(someApp()));
+        } else if (asked_ == "STREAM_START") {
+            on("offer", offer());
+        } else if (asked_ == "STOP") {
+            on("runs", nothingRuns());
+        } else {
+            on("says", says());
+        }
+    }
+
+    void anythingComes() {
+        const CastEvent any[] = {
+            proof(),
+            dishRuns(app_, sometimes()),
+            nothingRuns(),
+            anotherAppRuns(),
+            fromTv(PLATFORM_NAMESPACE, R"({"type":"LAUNCH_ERROR"})"),
+            fromTv(PLATFORM_NAMESPACE, R"({"type":"INVALID_REQUEST"})"),
+            fromTv(HEARTBEAT_NAMESPACE, std::string(PING)),
+            appCloses(),
+            offer(),
+            refuses(startId_),
+            refuses(answerId_),
+            says(),
+            says(),
+            LinkDown{},
+        };
+        on("comes", any[draw(std::size(any))]);
+    }
+
+    std::string someApp() { return rarely() ? app_ = std::to_string(1 + draw(3)) : app_; }
+    std::string someStream() {
+        return stream_.empty() || rarely() ? "s-" + std::to_string(1 + draw(3)) : stream_;
+    }
+    static CastEvent proof() {
+        return Heard{{std::string(PLATFORM), "sender-0", std::string(AUTH_NAMESPACE), Bytes{1}}};
+    }
+    CastEvent offer() {
+        return fromApp(DISH_NAMESPACE,
+                       R"({"type":"STREAM_OFFER","sdp":"v=0","sessionId":")" + someStream() +
+                           R"(","requestId":")" + startId_ + R"("})",
+                       "web-" + app_);
+    }
+    CastEvent refuses(const std::string& requestId) {
+        constexpr const char* CODES[] = {"unsupported", "start-failed", "not-owner",
+                                         "inactive-session", "engine-error"};
+        return fromApp(DISH_NAMESPACE,
+                       R"({"type":"ERROR","message":"","code":")" +
+                           std::string(CODES[draw(std::size(CODES))]) + R"(","requestId":")" +
+                           requestId + R"("})",
+                       "web-" + app_);
+    }
+    CastEvent says() {
+        constexpr const char* STAGES[] = {"starting", "live", "live", "stalled"};
+        constexpr const char* FAULTS[] = {"start-timeout", "connection-failed", "decoder-failed"};
+        const bool shows = stream_.empty() ? rarely() : !rarely();
+        const std::string on =
+            shows ? stream(someStream(), STAGES[draw(std::size(STAGES))]) : std::string(NONE);
+        const std::string failed =
+            rarely() ? failure(someStream(), FAULTS[draw(std::size(FAULTS))]) : std::string(NONE);
+        CastEvent out = status(on, failed, rarely() ? "0" : "1");
+        std::get<Heard>(out).message.source = "web-" + app_;
+        return out;
+    }
+
+    std::minstd_rand random_;
+    CastSession session_{"sender-7"};
+    Rules rules_;
+    TimeMs now_ = 100 * SECOND;
+    // What the device knows: what it was asked last, and for what.
+    std::string asked_;
+    std::string startId_;
+    std::string answerId_;
+    std::string stream_;
+    std::string app_ = "1";
+    std::string story_;
+};
+
+// What went wrong on one walk, or from where it ended: there a device that falls silent is
+// given up in time, one that does nothing a little later, and one that is stopped at once.
+std::string wrongOnWalk(uint32_t seed) {
+    const std::string which = "walk " + std::to_string(seed);
+    Walk walk(seed);
+    walk.go();
+    if (!walk.isSound()) return which + ", " + walk.story();
+    Walk silent = walk;
+    if (!silent.isOverWithin(25 * SECOND)) return which + ", then silent, " + silent.story();
+    Walk useless = walk;
+    if (!useless.isOverWithin(120 * SECOND, Walk::Device::OnlyThere)) {
+        return which + ", then useless, " + useless.story();
+    }
+    walk.stop();
+    const bool left = walk.isOverWithin(10 * SECOND, Walk::Device::OnlyThere);
+    return left ? "" : which + ", then stopped, " + walk.story();
+}
+
+void whateverHappensTheRulesHold() {
+    TEST("in whatever order things happen, a link, a stream and an end keep to their rules");
+    constexpr uint32_t WALKS = 2000;
+    std::string wrong;
+    for (uint32_t seed = 1; seed <= WALKS && wrong.empty(); seed++) wrong = wrongOnWalk(seed);
+    EXPECT_EQ(wrong, std::string());
+}
+
 } // namespace
 
 int main() {
@@ -1133,5 +1405,6 @@ int main() {
         aNewPictureTakesThePlaceOfTheOneThatPlays();
         strangersAreNotHeard();
         whatIsIdleStaysIdle();
+        whateverHappensTheRulesHold();
     });
 }
