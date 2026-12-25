@@ -753,7 +753,7 @@ struct MacPicturePort::Impl {
         while (!stopping.load(std::memory_order_acquire)) {
             if (source == MacPictureSource::Pattern) {
                 const auto now = Clock::now();
-                if (now >= nextPatternAt) {
+                if (!fresh && now >= nextPatternAt) {
                     if (!still.load(std::memory_order_acquire)) {
                         ++patternIndex;
                         const auto elapsedMs = static_cast<uint64_t>(
@@ -903,7 +903,8 @@ struct MacPicturePort::Impl {
                 continue;
             }
 
-            if (source == MacPictureSource::Pattern && !still.load(std::memory_order_acquire)) {
+            if (source == MacPictureSource::Pattern && !fresh &&
+                !still.load(std::memory_order_acquire)) {
                 wake.wait(nextPatternAt);
             } else {
                 wake.wait(std::nullopt);

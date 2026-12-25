@@ -13,6 +13,7 @@
 #include "adapters/screen/mac_bitstream.h"
 #include "adapters/screen/mac_pattern.h"
 #include "core/bits.h"
+#include "core/byte_order.h"
 #include "core/hex.h"
 #include "core/json.h"
 #include "core/screen/apps_port.h"
@@ -89,6 +90,7 @@ bool decodeHexBytes(std::string_view hex, uint8_t* out, size_t len) noexcept {
 struct Options {
     std::string host = "127.0.0.1";
     int clientPort = DEFAULT_CLIENT_PORT;
+    uint16_t udpPort = static_cast<uint16_t>(DEFAULT_UDP_PORT);
     std::string deviceId = "screen-viewer-1";
     std::string deviceName = "Screen Reference Viewer";
     std::string pin;
@@ -117,6 +119,7 @@ void printUsage(const char* argv0) {
         << "Usage: " << argv0 << " [options]\n"
         << "  --host <ip>              Satellite host (default 127.0.0.1)\n"
         << "  --client-port <port>     Satellite HTTPS client port (default 9443)\n"
+        << "  --udp-port <port>        Satellite UDP control port (default 9876)\n"
         << "  --device-id <id>         Device ID (default screen-viewer-1)\n"
         << "  --device-name <name>     Device display name\n"
         << "  --pin <4-digit>          Pair using Satellite PIN before starting\n"
@@ -180,6 +183,8 @@ bool parseArgs(int argc, char** argv, Options& opt) {
             opt.host = val;
         } else if (arg == "--client-port") {
             opt.clientPort = static_cast<int>(std::strtol(val, nullptr, 10));
+        } else if (arg == "--udp-port") {
+            opt.udpPort = static_cast<uint16_t>(std::strtoul(val, nullptr, 10));
         } else if (arg == "--device-id") {
             opt.deviceId = val;
         } else if (arg == "--device-name") {
@@ -805,8 +810,14 @@ bool pairWithSatellite(httplib::SSLClient& client, const Options& opt, MediaKeyB
     return true;
 }
 
+struct SessionInfo {
+    std::string connectionId;
+    uint32_t token = 0U;
+    std::array<uint8_t, CRYPTO_KEY_SIZE> sessionKey{};
+};
+
 bool openProtocol6Session(httplib::SSLClient& client, const Options& opt,
-                          const MediaKeyBytes& pairingKey, std::string& outConnectionId) {
+                          const MediaKeyBytes& pairingKey, SessionInfo& outSession) {
     satellite::JsonOut req;
     req["deviceName"] = opt.deviceName;
     req["protocolVersion"] = PROTOCOL_VERSION;
@@ -828,16 +839,45 @@ bool openProtocol6Session(httplib::SSLClient& client, const Options& opt,
         std::cerr << "PUT /api/connections invalid JSON\n";
         return false;
     }
-    outConnectionId = satellite::jsonStr(body, "connectionId");
+    outSession.connectionId = satellite::jsonStr(body, "connectionId");
+    const std::string tokenHex = satellite::jsonStr(body, "token");
+    const std::string saltHex = satellite::jsonStr(body, "sessionSalt");
+    std::array<uint8_t, 4> tokenBytes{};
+    std::array<uint8_t, SESSION_SALT_SIZE> sessionSalt{};
+    if (!decodeHexBytes(tokenHex, tokenBytes.data(), tokenBytes.size()) ||
+        !decodeHexBytes(saltHex, sessionSalt.data(), sessionSalt.size())) {
+        std::cerr << "PUT /api/connections missing token/sessionSalt\n";
+        return false;
+    }
+    outSession.token = satellite::readBE32(tokenBytes.data());
+    deriveSessionKey(pairingKey.data(), sessionSalt.data(), outSession.token,
+                     outSession.sessionKey.data());
+
     const satellite::Json hf = satellite::jsonObject(body, "hostFeatures");
     const satellite::Json scr = satellite::jsonObject(hf, "screen");
     if (!satellite::jsonBool(scr, "granted")) {
         std::cerr << "Screen grant denied: " << satellite::jsonStr(scr, "reason") << "\n";
         return false;
     }
-    std::cout << "Session opened connectionId=" << outConnectionId
+    std::cout << "Session opened connectionId=" << outSession.connectionId
               << " protocol=" << PROTOCOL_VERSION << " screenGranted=true\n";
     return true;
+}
+
+void sendControlHeartbeat(const UdpSocket& udp, const Options& opt, const SessionInfo& session,
+                          uint32_t& counter) {
+    std::array<uint8_t, INNER_HEADER_SIZE> pt{};
+    satellite::writeBE16(pt.data(), MSG_HEARTBEAT_PING);
+    satellite::writeBE16(pt.data() + 2, 0U);
+    std::array<uint8_t, HEADER_SIZE + INNER_HEADER_SIZE + AUTH_TAG_SIZE> pkt{};
+    const uint32_t seq = ++counter;
+    satellite::writeBE32(pkt.data(), session.token);
+    satellite::writeBE32(pkt.data() + 4, seq);
+    unsigned long long ctLen = 0ULL;
+    if (encryptPacket(session.sessionKey.data(), CRYPTO_DIR_CLIENT_TO_SERVER, seq, session.token,
+                      pt.data(), pt.size(), pkt.data() + HEADER_SIZE, &ctLen)) {
+        udp.sendTo(opt.host, opt.udpPort, {pkt.data(), HEADER_SIZE + static_cast<size_t>(ctLen)});
+    }
 }
 
 bool startScreenStream(httplib::SSLClient& client, const Options& opt,
@@ -995,8 +1035,8 @@ int runViewerMain(int argc, char** argv) {
         return 2;
     }
 
-    std::string connectionId;
-    if (!openProtocol6Session(client, opt, pairingKey, connectionId)) {
+    SessionInfo session;
+    if (!openProtocol6Session(client, opt, pairingKey, session)) {
         netShutdown();
         return 1;
     }
@@ -1017,7 +1057,9 @@ int runViewerMain(int argc, char** argv) {
     StreamInfo stream;
     Clock::time_point postStart{};
     if (!startScreenStream(client, opt, pairingKey, udp.port(), viewerSalt, stream, postStart)) {
-        client.Delete("/api/connections/" + connectionId, authHeaders(opt.deviceId, pairingKey));
+        client.Delete("/api/connections/" + session.connectionId,
+                      authHeaders(opt.deviceId, pairingKey));
+        sodium_memzero(session.sessionKey.data(), session.sessionKey.size());
         netShutdown();
         return 1;
     }
@@ -1049,6 +1091,8 @@ int runViewerMain(int argc, char** argv) {
     };
 
     uint64_t nextPingUs = 0ULL;
+    uint64_t nextHeartbeatUs = 0ULL;
+    uint32_t heartbeatCounter = 0U;
     uint64_t nextLineUs = 1'000'000ULL;
     const uint64_t stopAtUs =
         opt.durationSec > 0.0 ? static_cast<uint64_t>(opt.durationSec * 1'000'000.0) : 0ULL;
@@ -1059,6 +1103,11 @@ int runViewerMain(int argc, char** argv) {
     while (!gStopSignal.load(std::memory_order_relaxed) && !rx.stats().ended) {
         const uint64_t now = nowUs();
         if (stopAtUs > 0ULL && now >= stopAtUs) break;
+
+        if (now >= nextHeartbeatUs) {
+            sendControlHeartbeat(udp, opt, session, heartbeatCounter);
+            nextHeartbeatUs = now + 2'000'000ULL;
+        }
 
         if (now >= nextPingUs) {
             std::array<uint8_t, PING_BYTES> pingBuf{};
@@ -1188,8 +1237,10 @@ int runViewerMain(int argc, char** argv) {
         client.Post("/api/screen", authHeaders(opt.deviceId, pairingKey),
                     satellite::jsonDump(stopReq), "application/json");
     }
-    client.Delete("/api/connections/" + connectionId, authHeaders(opt.deviceId, pairingKey));
+    client.Delete("/api/connections/" + session.connectionId,
+                  authHeaders(opt.deviceId, pairingKey));
 
+    sodium_memzero(session.sessionKey.data(), session.sessionKey.size());
     sodium_memzero(pairingKey.data(), pairingKey.size());
     netShutdown();
 
