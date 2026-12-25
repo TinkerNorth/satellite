@@ -8,7 +8,10 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <span>
 
 namespace satellite::net {
 
@@ -28,5 +31,16 @@ using NameConstraintsHandle = OpensslHandle<NAME_CONSTRAINTS, NAME_CONSTRAINTS_f
 using PoliciesHandle = OpensslHandle<CERTIFICATEPOLICIES, CERTIFICATEPOLICIES_free>;
 using SslContextHandle = OpensslHandle<SSL_CTX, SSL_CTX_free>;
 using SslHandle = OpensslHandle<SSL, SSL_free>;
+
+// What an ASN.1 string holds. The call for its length has another name since OpenSSL 4.1,
+// which warns of the old one.
+inline std::span<const uint8_t> contentOf(const ASN1_STRING* string) noexcept {
+#if OPENSSL_VERSION_PREREQ(4, 1)
+    const size_t size = ASN1_STRING_get_length(string);
+#else
+    const auto size = static_cast<size_t>(ASN1_STRING_length(string));
+#endif
+    return {ASN1_STRING_get0_data(string), size};
+}
 
 } // namespace satellite::net

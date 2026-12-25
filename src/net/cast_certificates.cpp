@@ -20,6 +20,7 @@ namespace satellite::cast {
 
 using net::BasicConstraintsHandle;
 using net::BioHandle;
+using net::contentOf;
 using net::KeyContextHandle;
 using net::NameConstraintsHandle;
 using net::ObjectHandle;
@@ -209,8 +210,7 @@ bool hasCommonName(const X509* certificate) {
     const auto* name = X509_get_subject_name(certificate);
     const int at = X509_NAME_get_index_by_NID(name, NID_commonName, -1);
     if (at < 0) return false;
-    const auto* value = X509_NAME_ENTRY_get_data(X509_NAME_get_entry(name, at));
-    return ASN1_STRING_length(value) > 0;
+    return !contentOf(X509_NAME_ENTRY_get_data(X509_NAME_get_entry(name, at))).empty();
 }
 
 bool isADevice(X509* certificate) {
@@ -345,9 +345,7 @@ class ChainSearch {
             std::find_if(DIGESTS.begin(), DIGESTS.end(),
                          [&](const Digest& one) { return one.certificateNid == algorithm; });
         return digest != DIGESTS.end() &&
-               holds(issuer.x509.get(), *digest, subject.signedPart,
-                     {ASN1_STRING_get0_data(signature),
-                      static_cast<size_t>(ASN1_STRING_length(signature))});
+               holds(issuer.x509.get(), *digest, subject.signedPart, contentOf(signature));
     }
 
     const CertificateUse use_;
