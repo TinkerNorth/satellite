@@ -39,7 +39,8 @@ class CastQuerier {
     bool isOpen() const noexcept { return socket_ != INVALID_SOCKET; }
     SOCKET socket() const noexcept { return socket_; }
 
-    void ask(const mdns::Packet& question) const;
+    // False when no interface took it.
+    bool ask(const mdns::Packet& question) const;
     // The next datagram, without waiting, or nothing when none is left. It is empty when it
     // was not sent to the group: RFC 6762, section 11, takes answers only from the local
     // network, and what is sent to the group cannot come from any other.

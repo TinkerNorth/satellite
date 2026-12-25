@@ -206,20 +206,23 @@ void CastQuerier::leave(uint32_t address) const {
     setOption(socket_, IPPROTO_IP, IP_DROP_MEMBERSHIP, membership(group_, address));
 }
 
-void CastQuerier::ask(const mdns::Packet& question) const {
+bool CastQuerier::ask(const mdns::Packet& question) const {
     sockaddr_in group{};
     group.sin_family = AF_INET;
     group.sin_addr.s_addr = group_;
     group.sin_port = htons(port_);
+    bool taken = false;
     for (const uint32_t address : joined_) {
         in_addr from{};
         from.s_addr = address;
         if (!setOption(socket_, IPPROTO_IP, IP_MULTICAST_IF, from)) continue;
         // One that is lost is asked again, as any question is.
-        ::sendto(socket_, reinterpret_cast<const char*>(question.data()),
-                 static_cast<int>(question.size()), 0, reinterpret_cast<const sockaddr*>(&group),
-                 sizeof(group));
+        const auto sent = ::sendto(socket_, reinterpret_cast<const char*>(question.data()),
+                                   static_cast<int>(question.size()), 0,
+                                   reinterpret_cast<const sockaddr*>(&group), sizeof(group));
+        taken = taken || sent >= 0;
     }
+    return taken;
 }
 
 std::optional<std::span<const uint8_t>> CastQuerier::hear() {

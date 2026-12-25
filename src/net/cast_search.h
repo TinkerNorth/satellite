@@ -38,7 +38,8 @@ class CastSearcher {
     std::optional<net::SocketWatch> watch() const;
 
     bool isLooking() const noexcept { return querier_.isOpen(); }
-    // The system refused the port or the group when it was last asked for them.
+    // The last question went nowhere: the system refused it, or the socket for it, or there
+    // is no network.
     bool isBlocked() const noexcept { return blocked_; }
     std::vector<AnnouncedDevice> devices() const { return directory_.devices(); }
 
@@ -46,6 +47,7 @@ class CastSearcher {
     void begin(TimeMs now);
     void end();
     void hear(TimeMs now);
+    void ask(const std::vector<mdns::Packet>& questions);
 
     CastSearchSetup setup_;
     CastDirectory directory_;

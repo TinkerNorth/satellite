@@ -134,6 +134,18 @@ void whatItAsksReachesTheGroup() {
     EXPECT_EQ(heardBy(asks, waits, 60s).value_or("nothing"), question);
 }
 
+void aQuestionThatGoesNowhereIsTold() {
+    TEST("a question is told to have gone out only when an interface took it");
+    CastQuerier querier(freePort());
+    const mdns::Packet question = {'?'};
+    EXPECT(querier.open({thisPc()}));
+    EXPECT(querier.ask(question));
+    constexpr size_t MORE_THAN_A_DATAGRAM_HOLDS = 70'000;
+    EXPECT(!querier.ask(mdns::Packet(MORE_THAN_A_DATAGRAM_HOLDS))); // the system refuses it
+    querier.moveTo({});
+    EXPECT(!querier.ask(question)); // there is none
+}
+
 void aPacketThatIsTooLongIsNotRead() {
     TEST("a packet longer than any may be is left out, not cut");
     const uint16_t port = freePort();
@@ -169,6 +181,7 @@ int main() {
         theSearchAsksOnTheRightInterfaces();
         whatTheGroupHearsIsHeard();
         whatItAsksReachesTheGroup();
+        aQuestionThatGoesNowhereIsTold();
         aPacketThatIsTooLongIsNotRead();
         interfacesComeAndGo();
     });

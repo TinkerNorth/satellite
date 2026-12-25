@@ -105,13 +105,13 @@ void testTheSearch() {
     untilTargets(host, "cast:4 ");
     EXPECT(waitUntil([&] { return host.cast.searches > searches; }));
 
-    TEST("a system that does not let this PC ask: no search runs, and the log says so once");
+    TEST("a PC that cannot ask the network: no search runs, and the log says so once");
     host.cast.blocked = true;
     host.cast.set({});
     EXPECT(waitUntil([&] { return !host.screen.castTargets(0).searching; }));
     host.cast.set({});
     untilTargets(host, "");
-    const std::string said = "The system does not let Satellite look for Cast devices";
+    const std::string said = "Satellite cannot ask the network for Cast devices";
     EXPECT_EQ(host.log.count(said), 1);
     host.cast.blocked = false;
     host.cast.set({livingRoom()});

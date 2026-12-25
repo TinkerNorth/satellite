@@ -29,7 +29,7 @@ struct CastDevice {
 struct CastSearch {
     bool searching = false;
     std::vector<CastDevice> found;
-    bool blocked = false; // the system did not let this PC ask the network
+    bool blocked = false; // the network could not be asked: the system refuses, or there is none
     bool operator==(const CastSearch&) const = default;
 };
 

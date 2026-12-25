@@ -2643,8 +2643,9 @@ the device, the END reason, a `cause` and a `detail` in words.
 | `inUse`, `leftAtTv` | Another sender's picture is on it, or somebody left the receiver at the TV |
 | `streamFailed` | The receiver could not play the stream, or lost it |
 
-`castBlocked` says that the system refuses the search its socket. Names of devices stay on
-these surfaces: the log and `/api/debug` say "the Cast device".
+`castBlocked` says that this PC could not ask for them: the system refuses it, as macOS does
+to a program that may not use the local network, or there is no network. Names of devices stay
+on these surfaces: the log and `/api/debug` say "the Cast device".
 
 ### Against a stand-in
 

@@ -994,9 +994,7 @@ void ScreenService::convergeCast() {
         newlyBlocked = found.blocked && !castSearch_.blocked;
         castSearch_ = std::move(found);
     }
-    if (newlyBlocked) {
-        note(LogLevel::WARN, "The system does not let Satellite look for Cast devices");
-    }
+    if (newlyBlocked) { note(LogLevel::WARN, "Satellite cannot ask the network for Cast devices"); }
 }
 
 void ScreenService::collectClosed() {

@@ -161,10 +161,23 @@ void theNetworkChanges(const Keys& keys) {
     one.ask();
     EXPECT_EQ(one.looks, 2);
 
-    TEST("one that is new is asked on at once");
+    TEST("with none left a question goes nowhere, which is told, and every read asks again");
     one.where.clear();
     one.later(5 * SECOND);
-    one.ask(); // on none
+    one.ask();
+    EXPECT(!one.search.isBlocked()); // none was due yet
+    one.busy = true;
+    while (!one.search.isBlocked()) one.later(one.search.wakeAt() - one.now);
+    one.busy = false;
+    EXPECT(one.search.isLooking());
+    for (int reads = 0; reads < 3; reads++) {
+        one.ask();
+        EXPECT(one.search.wakeAt() <= one.now + AT_ONCE);
+        one.later(2 * SECOND);
+        EXPECT(one.search.isBlocked());
+    }
+
+    TEST("one that is new is asked on at once");
     const FakeTv late(keys, port);
     one.where = {parseIPv4Nbo("127.0.0.1")};
     one.later(5 * SECOND);
@@ -172,6 +185,7 @@ void theNetworkChanges(const Keys& keys) {
     one.ask();
     EXPECT(one.search.wakeAt() <= one.now + AT_ONCE);
     one.untilHeard(late, 1);
+    EXPECT(!one.search.isBlocked());
 }
 
 void theSystemRefuses(const Keys& keys) {

@@ -432,7 +432,7 @@ void testCastForTheOperator() {
         EXPECT_TELLING(!has(pc.adminGet(path).body, "anary"), path);
     }
 
-    TEST("a system that does not let this PC look for them");
+    TEST("a PC that cannot ask the network for them");
     pc.host.cast.blocked = true;
     pc.host.cast.set({});
     operatorReads(R"("castBlocked":true,"castDevices":[])");

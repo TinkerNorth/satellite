@@ -30,7 +30,7 @@ void CastSearcher::askedFor(TimeMs now) {
         lookedAt_ = now;
         moved = querier_.moveTo(setup_.where());
     }
-    if (anew || moved) directory_.lookAgain(now);
+    if (anew || moved || blocked_) directory_.lookAgain(now);
 }
 
 void CastSearcher::goOn(TimeMs now, bool busy) {
@@ -39,7 +39,7 @@ void CastSearcher::goOn(TimeMs now, bool busy) {
     if (!wanted_ && isLooking()) end();
     if (wanted_ && !isLooking() && now >= tryAgainAt_) begin(now);
     if (isLooking()) hear(now);
-    for (const mdns::Packet& question : directory_.questions(now)) querier_.ask(question);
+    ask(directory_.questions(now));
 }
 
 void CastSearcher::begin(TimeMs now) {
@@ -67,6 +67,14 @@ void CastSearcher::hear(TimeMs now) {
     // It failed too often to be of any use.
     end();
     tryAgainAt_ = now + TRY_AGAIN_AFTER;
+}
+
+void CastSearcher::ask(const std::vector<mdns::Packet>& questions) {
+    if (questions.empty()) return;
+    blocked_ = true;
+    for (const mdns::Packet& question : questions) {
+        if (querier_.ask(question)) blocked_ = false;
+    }
 }
 
 TimeMs CastSearcher::wakeAt() const {
