@@ -2806,7 +2806,11 @@ if(SATELLITE_FUZZ AND TARGET satellite_cast)
         src/net/cast_certificates.cpp src/net/cast_device_auth.cpp src/net/cast_roots.cpp)
     satellite_add_media_fuzz(fuzz_cast_records ../cast_corpus/records
         src/net/cast_directory.cpp src/net/mdns_protocol.cpp src/net/mdns_records.cpp)
-    foreach(cast_fuzz IN ITEMS fuzz_cast_message fuzz_cast_auth fuzz_cast_records)
+    satellite_add_media_fuzz(fuzz_cast_words ../cast_corpus/words
+        src/core/cast/proto_wire.cpp src/core/cast/cast_message.cpp src/core/cast/device_auth.cpp
+        src/core/cast/platform_messages.cpp src/core/cast/receiver_messages.cpp
+        src/core/cast/cast_session.cpp)
+    foreach(cast_fuzz IN ITEMS fuzz_cast_message fuzz_cast_auth fuzz_cast_records fuzz_cast_words)
         # The standalone driver's main runs under the tests' watch.
         target_link_libraries(${cast_fuzz} PRIVATE satellite_test_watch OpenSSL::Crypto)
     endforeach()
