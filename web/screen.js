@@ -81,9 +81,21 @@ function screenHardware(s) {
   return [s.encoder].concat(display).filter(Boolean).join(' · ');
 }
 
+function screenIsSoftwareEncoder(s) {
+  return Boolean(s && (s.softwareEncoder === true || /\bsoftware\b/i.test(s.encoder || '')));
+}
+
 function screenLines(s) {
   return [
-    { line: 'screen', supported: s.supported, reason: s.reason, ready: screenHardware(s) },
+    {
+      line: 'screen',
+      supported: s.supported,
+      reason: s.reason,
+      ready: screenHardware(s),
+      canChooseScreen: s.canChooseScreen === true,
+      software: screenIsSoftwareEncoder(s),
+      fedoraStockMesa: s.fedoraStockMesa === true,
+    },
     { line: 'sound', supported: s.soundSupported, reason: s.soundReason, ready: s.soundOutput },
   ];
 }
@@ -94,9 +106,27 @@ function screenLineState(entry) {
   return entry.supported ? 'unavailable' : 'unsupported';
 }
 
+function chooseScreenButtonHTML() {
+  return '<button class="btn btn-undo btn-compact" type="button" data-act="choose-screen">' +
+    esc(t('settings.screen.choose-screen')) + '</button>';
+}
+
 function screenLineDetail(entry) {
   if (!entry.reason) {
-    return entry.ready ? '<p class="screen-figures">' + esc(entry.ready) + '</p>' : '';
+    let html = entry.ready ? '<p class="screen-figures">' + esc(entry.ready) + '</p>' : '';
+    if (entry.line === 'screen' && entry.software) {
+      const noteKey = entry.fedoraStockMesa
+        ? 'settings.screen.software-note.fedora-mesa'
+        : 'settings.screen.software-note';
+      html += '<p class="screen-detail">' + esc(t(noteKey)) + '</p>';
+    }
+    if (entry.line === 'screen' && entry.canChooseScreen) html += chooseScreenButtonHTML();
+    return html;
+  }
+  if (entry.line === 'screen' && entry.reason === 'notPermitted' && entry.canChooseScreen) {
+    return '<p class="screen-detail">' +
+      esc(t('settings.screen.reason.screen.notPermitted.wayland')) + '</p>' +
+      chooseScreenButtonHTML();
   }
   const words = '<p class="screen-detail">' + esc(screenReasonText(entry.line, entry.reason)) + '</p>';
   if (entry.reason !== 'notPermitted') return words;
@@ -150,8 +180,14 @@ function renderScreenCard() {
 }
 
 async function handleScreenLineClick(e) {
-  const btn = e.target.closest('[data-act="open-system-settings"]');
+  const btn = e.target.closest('[data-act="open-system-settings"], [data-act="choose-screen"]');
   if (!btn) return;
+  if (btn.dataset.act === 'choose-screen') {
+    const res = await apiPostQuiet('/api/screen/choose-screen', {}, 70000);
+    if (res.ok) updateScreen(res.data);
+    else showToast(res.data.error, 'error');
+    return;
+  }
   const res = await apiPostQuiet('/api/screen/open-system-settings', {}, 5000);
   if (!res.ok) showToast(res.data.error, 'error');
 }
@@ -170,7 +206,10 @@ function screenCheckFigures(check) {
                    [check.source.width, check.source.height, check.source.refreshHz]));
   }
   if (typeof check.meanEncodeUs === 'number') {
-    figures.push(t('settings.screen.figure.encode', [screenNumber(check.meanEncodeUs / 1000, 1)]));
+    const encodeKey = screenIsSoftwareEncoder(check)
+      ? 'settings.screen.figure.encode-software'
+      : 'settings.screen.figure.encode';
+    figures.push(t(encodeKey, [screenNumber(check.meanEncodeUs / 1000, 1)]));
   }
   if (check.sound) {
     figures.push(t('settings.screen.figure.sound', [screenNumber(check.sound.sampleRate / 1000, 0)]));
@@ -208,6 +247,29 @@ async function checkScreen() {
 
 // Of the picture, and each left out until something measured it.
 function screenPictureFigures(s) {
+  if (s.video.on === 'cast' && s.cast) {
+    const f = s.cast.figures || {};
+    const figures = [];
+    if (typeof f.width === 'number' && typeof f.height === 'number' && f.width > 0 && f.height > 0) {
+      figures.push(screenSize(f));
+    } else if (s.cast.display && s.cast.display.width > 0 && s.cast.display.height > 0) {
+      figures.push(screenSize(s.cast.display));
+    }
+    if (typeof f.sentFps === 'number') {
+      figures.push(t('dashboard.screen.rate', [f.sentFps]));
+    } else if (typeof f.framesPerSecond === 'number') {
+      figures.push(t('dashboard.screen.rate', [Math.round(f.framesPerSecond)]));
+    }
+    const bps = typeof f.sentBitsPerSecond === 'number' ? f.sentBitsPerSecond : f.bitsPerSecond;
+    if (typeof bps === 'number' && bps > 0) {
+      const mbps = bps / 1000000;
+      figures.push(t('dashboard.screen.bitrate', [screenNumber(mbps, mbps < 10 ? 1 : 0)]));
+    }
+    if (typeof f.lossPerMillion === 'number') {
+      figures.push(t('dashboard.screen.loss', [screenNumber(f.lossPerMillion / 10000, 1)]));
+    }
+    return { text: figures.join(' · '), behind: f.behind === true };
+  }
   const viewer = s.viewers.find((v) => v.video && s.video.on === 'device' && v.deviceId === s.video.deviceId);
   if (!viewer) return { text: '', behind: false };
   const figures = [screenSize(viewer.video)];

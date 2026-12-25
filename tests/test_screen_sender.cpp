@@ -586,7 +586,7 @@ void testFlightBurstPacing() {
         std::string error;
         EXPECT(lanes.start(0, error));
         StreamOffer offer;
-        offer.id = 9;
+        offer.id = nativeStreamId(9);
         randombytes_buf(offer.pairingKey.data(), offer.pairingKey.size());
         LossyRelay relay(lanes.port());
         TestSocket viewerSock;
@@ -754,7 +754,7 @@ void testSenderFlightAndSocketRules() {
         Stage s(size_t{8} * 1024 * 1024);
         TestSocket viewerSocketB;
         StreamOffer offerB;
-        offerB.id = 6;
+        offerB.id = nativeStreamId(6);
         randombytes_buf(offerB.pairingKey.data(), offerB.pairingKey.size());
         LaneSetup setupB;
         setupB.streamId = offerB.id;

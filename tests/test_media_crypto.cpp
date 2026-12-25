@@ -49,9 +49,8 @@ bool cannotRun(MediaCipher cipher) {
 
 // Room for the header and the tag around the message.
 Bytes framed(const Bytes& inner) {
-    Bytes datagram(MEDIA_CLEAR_HEADER_BYTES, 0);
-    datagram.insert(datagram.end(), inner.begin(), inner.end());
-    datagram.resize(datagram.size() + MEDIA_TAG_BYTES, 0);
+    Bytes datagram(MEDIA_CLEAR_HEADER_BYTES + inner.size() + MEDIA_TAG_BYTES, 0);
+    std::copy(inner.begin(), inner.end(), datagram.begin() + MEDIA_CLEAR_HEADER_BYTES);
     return datagram;
 }
 
@@ -153,9 +152,10 @@ void testFlightVectors() {
             header.shard = static_cast<uint16_t>(n);
             header.sendTimeUs = v.sendTimeUsBase + n * v.sendTimeUsStep;
             header.captureAgeUs = v.captureAgeUs;
-            Bytes inner(VIDEO_HEADER_BYTES);
-            EXPECT_EQ(encodeVideoHeader(header, inner), VIDEO_HEADER_BYTES);
-            inner.insert(inner.end(), shards[n].begin(), shards[n].end());
+            Bytes inner(VIDEO_HEADER_BYTES + shards[n].size());
+            EXPECT_EQ(encodeVideoHeader(header, std::span(inner).first(VIDEO_HEADER_BYTES)),
+                      VIDEO_HEADER_BYTES);
+            std::copy(shards[n].begin(), shards[n].end(), inner.begin() + VIDEO_HEADER_BYTES);
             Bytes datagram = framed(inner);
             const uint64_t number = v.firstPacketNumber + n;
             EXPECT(encodeClearHeader({screen_vectors::kStreamId, number}, datagram));
@@ -240,10 +240,11 @@ void testRepairVectors() {
                 header.shard = static_cast<uint16_t>(shard);
                 header.sendTimeUs = v.sendTimeUsBase + static_cast<uint32_t>(n) * v.sendTimeUsStep;
                 header.captureAgeUs = v.captureAgeUs;
-                Bytes inner(VIDEO_HEADER_BYTES);
-                EXPECT_EQ(encodeVideoHeader(header, inner), VIDEO_HEADER_BYTES);
                 const Bytes parity = shardOf(plan, frame, shard);
-                inner.insert(inner.end(), parity.begin(), parity.end());
+                Bytes inner(VIDEO_HEADER_BYTES + parity.size());
+                EXPECT_EQ(encodeVideoHeader(header, std::span(inner).first(VIDEO_HEADER_BYTES)),
+                          VIDEO_HEADER_BYTES);
+                std::copy(parity.begin(), parity.end(), inner.begin() + VIDEO_HEADER_BYTES);
                 Bytes datagram = framed(inner);
                 const uint64_t number = v.firstPacketNumber + n;
                 EXPECT(encodeClearHeader({screen_vectors::kStreamId, number}, datagram));

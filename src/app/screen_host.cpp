@@ -45,8 +45,9 @@ bool usesPatternScreen(std::string_view version, std::string_view source) noexce
 
 ScreenHostPorts ScreenHostPorts::forThisRun(std::unique_ptr<ICastPort> cast, ILogPort* log,
                                             ScreenHostCallbacks callbacks) {
-    ScreenHostPorts out = make(usesSyntheticScreen(SATELLITE_VERSION, screenSourceFromEnvironment()),
-                               log, std::move(callbacks));
+    ScreenHostPorts out =
+        make(usesSyntheticScreen(SATELLITE_VERSION, screenSourceFromEnvironment()), log,
+             std::move(callbacks));
     if (cast) out.cast_ = std::move(cast);
     return out;
 }

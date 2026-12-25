@@ -231,6 +231,7 @@ PictureSupport WindowsPicturePort::support() {
     out.detail = probe.choice.detail;
     out.code = probe.choice.code;
     out.encoderName = probe.choice.encoderName;
+    out.softwareEncoder = probe.choice.isSoftware;
     out.maxReferenceDistance = 1;
 
     if (probe.display.hasDisplay) {

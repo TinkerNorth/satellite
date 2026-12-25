@@ -891,9 +891,9 @@ void testTheOperator() {
         cfg.screenRestoreToken = "canary-restore-token-9999";
         return true;
     });
-    const Answer diag = pc.adminGet("/api/diagnostics");
-    EXPECT_EQ(diag.status, 200);
-    EXPECT(!has(diag.body, "canary-restore-token-9999"));
+    const Answer diagAfterToken = pc.adminGet("/api/diagnostics");
+    EXPECT_EQ(diagAfterToken.status, 200);
+    EXPECT(!has(diagAfterToken.body, "canary-restore-token-9999"));
 }
 
 void testTheRecordingPermission() {

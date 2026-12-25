@@ -49,7 +49,8 @@ void testCapsAndEdgeCases() {
     const std::array<uint8_t, 1200> full{};
 
     TEST("respects maxSegments and maxTotalBytes caps");
-    const std::vector<OutgoingDatagram> many(10, OutgoingDatagram{a, full});
+    std::array<OutgoingDatagram, 10> many{};
+    many.fill(OutgoingDatagram{a, full});
     const UdpSendRun segCap = planUdpSendRun(many, 2, 4, 60000);
     EXPECT_EQ(segCap.count, size_t{4});
     EXPECT_EQ(segCap.totalBytes, size_t{4800});

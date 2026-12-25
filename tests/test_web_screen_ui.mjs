@@ -286,6 +286,38 @@ async function testOpenSystemSettings() {
   assert.ok(page.asked.includes('POST /api/screen/open-system-settings {}'));
 }
 
+async function testLinuxChooseScreenAndSoftwareNotes() {
+  const afterGrant = screen({
+    encoder: 'Software encoding (OpenH264)',
+    softwareEncoder: true,
+    fedoraStockMesa: true,
+    canChooseScreen: true,
+  });
+  const page = await settings({ answers: { 'POST /api/screen/choose-screen': afterGrant } });
+  page.hear(screen({ reason: 'notPermitted', canChooseScreen: true }));
+  assert.equal(page.says(LINES),
+    "Screen Not available Satellite needs permission to capture this PC's screen. Choose screen " +
+    'Sound Ready MacBook Pro Speakers');
+  await page.el(LINES).clickInside('choose-screen');
+  assert.ok(page.asked.includes('POST /api/screen/choose-screen {}'));
+  assert.equal(page.says(LINES),
+    'Screen Ready Software encoding (OpenH264) · 2560 × 1440 · 60 Hz Using software encoding. ' +
+    "This PC's graphics driver doesn't include hardware encoding codecs. Install your " +
+    'distribution\'s hardware codec package or a driver with Vulkan Video, then check again. ' +
+    'Choose screen Sound Ready MacBook Pro Speakers');
+
+  page.hear(screen({ encoder: 'Windows MFT (software)', softwareEncoder: true }));
+  assert.equal(page.says(LINES),
+    'Screen Ready Windows MFT (software) · 2560 × 1440 · 60 Hz Using software encoding because ' +
+    'no hardware encoder was found. CPU use is higher and frame rate may be lower. Sound Ready ' +
+    'MacBook Pro Speakers');
+
+  const swCheck = await checkResult({ ...WORKED, encoder: 'OpenH264 (software)',
+    softwareEncoder: true, meanEncodeUs: 9840 });
+  assert.equal(swCheck.says(RESULT),
+    'Everything worked Capture 2560 × 1440 at 60 Hz Encode 9.8 ms (software) Sound 48 kHz stereo');
+}
+
 async function testTheSwitchIsNotMovedWhileItIsSaved() {
   let reply;
   const page = await settings({
@@ -480,6 +512,30 @@ async function testTheSection() {
   const soundOnly = { deviceId: 'pixel', name: 'Pixel 9', opened: true, sentFps: 0, behind: false };
   page.hear(playing(TV, TV));
   assert.deepEqual(sectionSays(page), [app, 'Living room TV']);
+  page.hear(screen({
+    app: { id: 'steam', state: 'running' },
+    video: TV,
+    audio: TV,
+    cast: {
+      id: 'cast:1', kind: 'cast', name: 'Living room TV', model: 'Chromecast', state: 'showing',
+      display: { width: 1920, height: 1080 },
+      figures: { sentFps: 60, sentBitsPerSecond: 8_500_000, behind: false },
+    },
+  }));
+  assert.deepEqual(sectionSays(page), [app, 'Living room TV', '1920 × 1080 · 60 fps · 8.5 Mbps']);
+  page.hear(screen({
+    app: { id: 'steam', state: 'running' },
+    video: TV,
+    audio: TV,
+    cast: {
+      id: 'cast:1', kind: 'cast', name: 'Living room TV', model: 'Chromecast', state: 'showing',
+      figures: { width: 1920, height: 1080, sentFps: 45, sentBitsPerSecond: 6_200_000,
+        lossPerMillion: 5_000, behind: true },
+    },
+  }));
+  assert.deepEqual(sectionSays(page), [app, 'Living room TV',
+    '1920 × 1080 · 45 fps · 6.2 Mbps · 0.5% loss',
+    "The device can't keep up, so fewer frames are sent."]);
   page.hear(playing(TV, PIXEL, [soundOnly]));
   assert.deepEqual(sectionSays(page), [app, 'Living room TV', 'Sound on Pixel 9']);
   page.hear(playing(NOWHERE, PIXEL, [soundOnly]));
@@ -549,6 +605,7 @@ async function testASecondIsNotARebuild() {
 await testReady();
 await testEveryReasonHasItsWords();
 await testOpenSystemSettings();
+await testLinuxChooseScreenAndSoftwareNotes();
 await testTheSwitchIsNotMovedWhileItIsSaved();
 await testTheCheck();
 await testTheCheckWhileItRuns();

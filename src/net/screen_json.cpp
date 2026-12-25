@@ -365,8 +365,9 @@ JsonOut castPictureJson(const CastPicture& picture) {
     if (picture.sender) {
         const CastSenderFigures& s = *picture.sender;
         figures["bitsPerSecond"] = s.bitsPerSecond;
+        figures["sentBitsPerSecond"] = s.sentBitsPerSecond;
         figures["roundTripUs"] = s.roundTripUs;
-        figures["lossPerMillion"] = s.lossPerMillion;
+        if (s.lossPerMillion) figures["lossPerMillion"] = *s.lossPerMillion;
         figures["framesSent"] = s.framesSent;
         figures["bytesSent"] = s.bytesSent;
         figures["encodeUs"] = s.encodeUs;
@@ -532,6 +533,9 @@ JsonOut screenOverviewJson(const ScreenOverview& overview) {
     j["sendBufferBytes"] = overview.sendBufferBytes;
     j["source"] = sourceJson(overview.screen);
     j["encoder"] = overview.encoder;
+    j["softwareEncoder"] = overview.softwareEncoder;
+    j["fedoraStockMesa"] = overview.fedoraStockMesa;
+    j["canChooseScreen"] = overview.canChooseScreen;
     j["apps"] = appsJson(overview.apps, {});
     j["lookedFor"] = lookedForJson(overview.apps);
     j["app"] = currentAppJson(overview.app, overview.appStarting);
@@ -558,6 +562,7 @@ JsonOut screenCheckJson(const ScreenCheck& check) {
     j["ok"] = check.ok();
     if (check.captured) j["source"] = sourceJson(*check.captured);
     j["encoder"] = check.encoder;
+    if (check.softwareEncoder) j["softwareEncoder"] = true;
     if (check.codec) j["codec"] = codecName(*check.codec);
     j["frames"] = check.frames;
     if (check.meanEncodeUs) j["meanEncodeUs"] = *check.meanEncodeUs;

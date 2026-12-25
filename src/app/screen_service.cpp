@@ -528,6 +528,9 @@ ScreenOverview ScreenService::overview() {
     const std::lock_guard<TrackedMutex> lock(mutex_);
     out.screen = hostScreen_;
     out.encoder = encoderName_;
+    out.softwareEncoder = softwareEncoder_;
+    out.fedoraStockMesa = fedoraStockMesa_;
+    out.canChooseScreen = canChooseScreen_;
     out.unavailable = unavailable_;
     out.soundUnavailable = soundUnavailable_;
     out.soundOutput = soundOutput_;
@@ -575,14 +578,17 @@ ScreenOverview ScreenService::overview() {
         CastPicture pic = castPicture_.value_or(CastPicture{});
         if (const CastLane* lane = lanes_.cast()) {
             CastSenderFigures sender;
+            const uint64_t laneUs = lane->clockUs(std::chrono::steady_clock::now());
             sender.bitsPerSecond = lane->status.bitsPerSecond.load(std::memory_order_relaxed);
+            sender.sentBitsPerSecond = lane->status.sentFrames.bitsInLastSecond(laneUs);
             sender.roundTripUs = lane->status.roundTripUs.load(std::memory_order_relaxed);
-            sender.lossPerMillion = lane->status.lossPerMillion.load(std::memory_order_relaxed);
+            if (lane->status.lossMeasured.load(std::memory_order_relaxed)) {
+                sender.lossPerMillion = lane->status.lossPerMillion.load(std::memory_order_relaxed);
+            }
             sender.framesSent = lane->status.framesSent.load(std::memory_order_relaxed);
             sender.bytesSent = lane->status.bytesSent.load(std::memory_order_relaxed);
             sender.encodeUs = lane->status.encodeUs.load(std::memory_order_relaxed);
-            sender.sentFps = lane->status.sentFrames.inLastSecond(
-                lane->clockUs(std::chrono::steady_clock::now()));
+            sender.sentFps = lane->status.sentFrames.inLastSecond(laneUs);
             sender.orderedFps = lane->status.orderedFps.load(std::memory_order_relaxed);
             sender.behind = lane->status.behind.load(std::memory_order_relaxed);
             pic.sender = sender;
@@ -784,6 +790,9 @@ ScreenService::HostSupport ScreenService::refreshSupport() {
         }
         soundOutput_ = sound.outputName;
         encoderName_ = picture.encoderName;
+        softwareEncoder_ = picture.softwareEncoder;
+        fedoraStockMesa_ = picture.fedoraStockMesa;
+        canChooseScreen_ = picture.canChooseScreen;
         if (!ready) return {};
         hostScreen_ = picture.screen;
         return director_.setHostScreen(picture.screen, freshStreamIdLocked());
@@ -1559,6 +1568,7 @@ ScreenCheck ScreenService::runCheck() {
         host = refreshSupport();
     }
     out.encoder = host.picture.encoderName;
+    out.softwareEncoder = host.picture.softwareEncoder;
     if (picture_.stream != 0) {
         checkLivePicture(host.picture, out);
     } else {

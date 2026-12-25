@@ -84,6 +84,9 @@ struct PictureSupport {
     HostScreen screen;
     // The graphics hardware that encodes, by the name its owner knows it by.
     std::string encoderName;
+    bool softwareEncoder = false; // calm software fallback (OpenH264 / MFT SW / VideoToolbox SW)
+    bool fedoraStockMesa = false; // Linux Mesa lacks H.264/HEVC VA-API encode codecs
+    bool canChooseScreen = false; // Linux Wayland xdg-desktop-portal interactive picker available
     // Frames back an encoder can predict from; 1 is only the frame before.
     uint32_t maxReferenceDistance = 1;
 };

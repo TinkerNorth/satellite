@@ -52,6 +52,12 @@ class LinuxScreenSign {
 
     // Non-blocking: records desired state and wakes the background D-Bus worker.
     void sync(const ActiveScreenSign& sign);
+    // When the SNI tray already posts localized one-shot start notices via libnotify,
+    // suppress duplicate D-Bus one-shot notices while keeping resident tray-less notices
+    // and Background portal status active.
+    void setTrayNotifies(bool enabled) noexcept {
+        trayNotifies_.store(enabled, std::memory_order_release);
+    }
 
   private:
     void run();
@@ -71,6 +77,7 @@ class LinuxScreenSign {
     bool dirty_ = false;
 
     satellite::TimedWake wake_;
+    std::atomic<bool> trayNotifies_{false};
     std::atomic<bool> stopping_{false};
     std::thread worker_;
 };

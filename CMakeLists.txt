@@ -2195,7 +2195,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         ${SATELLITE_LINUX_SCREEN_SOURCES}
     )
     satellite_use_platform_headers(test_linux_screen_runtime)
-    target_link_libraries(test_linux_screen_runtime PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+    target_link_libraries(test_linux_screen_runtime PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads ${CMAKE_DL_LIBS})
 
     # The tray's indicator factory, built only where the tray is: it is the one
     # place the AppIndicator constructor is named, so a library whose
@@ -2364,6 +2364,8 @@ if(APPLE)
     satellite_link_opus(test_mac_screen_ports)
     satellite_link_sodium(test_mac_screen_ports)
     target_link_libraries(test_mac_screen_ports PRIVATE
+        OpenSSL::SSL
+        OpenSSL::Crypto
         Threads::Threads
         "-framework AppKit"
         "-framework Foundation"

@@ -48,8 +48,9 @@ inline std::vector<CastDevice> withoutAsker(std::vector<CastDevice> devices, uin
 // Sender-side RTCP/controller figures for a live Cast WebRTC stream.
 struct CastSenderFigures {
     uint64_t bitsPerSecond = 0;
+    uint64_t sentBitsPerSecond = 0;
     uint32_t roundTripUs = 0;
-    uint32_t lossPerMillion = 0;
+    std::optional<uint32_t> lossPerMillion; // nothing until RTCP/TWCC measured it
     uint64_t framesSent = 0;
     uint64_t bytesSent = 0;
     uint32_t encodeUs = 0;

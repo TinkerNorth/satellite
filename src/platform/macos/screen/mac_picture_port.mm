@@ -933,6 +933,7 @@ PictureSupport MacPicturePort::support() {
     const MacEncoderProbe probe = probeMacVideoEncoders(impl_->encoderMode);
     fillEncoders(probe, out.screen);
     out.encoderName = probe.encoderName;
+    out.softwareEncoder = probe.usingSoftware;
     if (out.screen.encoderCount == 0U) {
         out.reason = PictureReason::NoEncoder;
         out.detail = "no VideoToolbox H.264 or HEVC encoder found";

@@ -245,6 +245,11 @@ static void test_the_screens_codes_have_words() {
     for (const std::string& code : screen) {
         expectInEveryLocale("settings.screen.reason.screen." + code);
     }
+    expectInEveryLocale("settings.screen.reason.screen.notPermitted.wayland");
+    expectInEveryLocale("settings.screen.choose-screen");
+    expectInEveryLocale("settings.screen.software-note");
+    expectInEveryLocale("settings.screen.software-note.fedora-mesa");
+    expectInEveryLocale("settings.screen.figure.encode-software");
     for (const std::string& code : sound) {
         expectInEveryLocale("settings.screen.reason.sound." + code);
     }

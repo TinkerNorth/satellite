@@ -44,29 +44,40 @@ WinInstalledProduct makePlayniteProduct(WinInstallSource source = WinInstallSour
 
 void testPathHelpers() {
     TEST("path containment is case-insensitive, normalizes slashes and enforces folder boundaries");
-    EXPECT(winPathIsUnderDirectory(
-        R"(C:\Program Files (x86)\Steam\bin\cef\cef.win7x64\steamwebhelper.exe)",
-        R"(C:/Program Files (x86)/Steam)"));
-    EXPECT(winPathIsUnderDirectory(R"(c:\steam\steamwebhelper.exe)", R"(C:\Steam\)"));
-    EXPECT(!winPathIsUnderDirectory(R"(C:\SteamExtra\steamwebhelper.exe)", R"(C:\Steam)"));
-    EXPECT(!winPathIsUnderDirectory(R"(C:\Steam)", R"(C:\Steam)"));
-    EXPECT(!winPathIsUnderDirectory("", R"(C:\Steam)"));
-    EXPECT(!winPathIsUnderDirectory(R"(C:\Steam\a.exe)", ""));
+    const std::string steamHelper =
+        R"(C:\Program Files (x86)\Steam\bin\cef\cef.win7x64\steamwebhelper.exe)";
+    const std::string steamDirSlash = "C:/Program Files (x86)/Steam";
+    const std::string steamLowerExe = R"(c:\steam\steamwebhelper.exe)";
+    const std::string steamDirTrail = R"(C:\Steam\)";
+    const std::string steamExtraExe = R"(C:\SteamExtra\steamwebhelper.exe)";
+    const std::string steamDir = R"(C:\Steam)";
+    const std::string steamSubExe = R"(C:\Steam\a.exe)";
+    EXPECT(winPathIsUnderDirectory(steamHelper, steamDirSlash));
+    EXPECT(winPathIsUnderDirectory(steamLowerExe, steamDirTrail));
+    EXPECT(!winPathIsUnderDirectory(steamExtraExe, steamDir));
+    EXPECT(!winPathIsUnderDirectory(steamDir, steamDir));
+    EXPECT(!winPathIsUnderDirectory("", steamDir));
+    EXPECT(!winPathIsUnderDirectory(steamSubExe, ""));
 
     TEST("file name and directory extraction handle both slash styles");
-    EXPECT_EQ(std::string(winPathFileName(R"(C:\Steam\bin\steamwebhelper.exe)")),
-              std::string("steamwebhelper.exe"));
+    const std::string steamBinExe = R"(C:\Steam\bin\steamwebhelper.exe)";
+    const std::string playniteMeExe =
+        R"(C:\Users\me\AppData\Local\Playnite\Playnite.DesktopApp.exe)";
+    const std::string playniteMeDir = R"(C:\Users\me\AppData\Local\Playnite)";
+    EXPECT_EQ(std::string(winPathFileName(steamBinExe)), std::string("steamwebhelper.exe"));
     EXPECT_EQ(std::string(winPathFileName("D:/Games/Playnite.FullscreenApp.exe")),
               std::string("Playnite.FullscreenApp.exe"));
-    EXPECT_EQ(winPathDirectory(R"(C:\Users\me\AppData\Local\Playnite\Playnite.DesktopApp.exe)"),
-              std::string(R"(C:\Users\me\AppData\Local\Playnite)"));
+    EXPECT_EQ(winPathDirectory(playniteMeExe), playniteMeDir);
 
     TEST("command line extraction handles quoted paths, bare paths and arguments");
-    EXPECT_EQ(extractWinExePathFromCommandLine(
-                  R"("C:\Users\alice\AppData\Local\Playnite\Playnite.DesktopApp.exe" --uri "%1")"),
-              std::string(R"(C:\Users\alice\AppData\Local\Playnite\Playnite.DesktopApp.exe)"));
-    EXPECT_EQ(extractWinExePathFromCommandLine(R"(D:\Playnite\Playnite.DesktopApp.exe %1)"),
-              std::string(R"(D:\Playnite\Playnite.DesktopApp.exe)"));
+    const std::string quotedCmd =
+        R"("C:\Users\alice\AppData\Local\Playnite\Playnite.DesktopApp.exe" --uri "%1")";
+    const std::string expectedAlice =
+        R"(C:\Users\alice\AppData\Local\Playnite\Playnite.DesktopApp.exe)";
+    const std::string bareCmd = R"(D:\Playnite\Playnite.DesktopApp.exe %1)";
+    const std::string expectedBare = R"(D:\Playnite\Playnite.DesktopApp.exe)";
+    EXPECT_EQ(extractWinExePathFromCommandLine(quotedCmd), expectedAlice);
+    EXPECT_EQ(extractWinExePathFromCommandLine(bareCmd), expectedBare);
     EXPECT_EQ(extractWinExePathFromCommandLine("   "), std::string());
 }
 

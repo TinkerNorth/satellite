@@ -8,6 +8,7 @@
 
 #include "core/screen/media_socket_port.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <span>
 
@@ -23,7 +24,8 @@ inline UdpSendRun planUdpSendRun(std::span<const OutgoingDatagram> run, size_t s
                                  size_t maxSegments, size_t maxTotalBytes) noexcept {
     UdpSendRun out;
     if (startIndex >= run.size() || maxSegments == 0) return out;
-    const OutgoingDatagram& first = run[startIndex];
+    const auto tail = run.subspan(startIndex);
+    const OutgoingDatagram& first = tail[0];
     const size_t segSize = first.bytes.size();
     if (segSize == 0 || segSize > maxTotalBytes) return out;
 
@@ -31,8 +33,9 @@ inline UdpSendRun planUdpSendRun(std::span<const OutgoingDatagram> run, size_t s
     out.segmentSize = segSize;
     out.totalBytes = segSize;
 
-    for (size_t i = startIndex + 1; i < run.size() && out.count < maxSegments; ++i) {
-        const OutgoingDatagram& next = run[i];
+    const size_t limit = std::min(tail.size(), maxSegments);
+    for (size_t i = 1; i < limit; ++i) {
+        const OutgoingDatagram& next = tail[i];
         const size_t nextSize = next.bytes.size();
         if (next.to != first.to) break;
         if (nextSize == 0 || nextSize > segSize) break;

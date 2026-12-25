@@ -258,7 +258,8 @@ void LinuxScreenSign::run() {
                 const bool soloSoundStarted = next.screenDevice.empty() &&
                                               !next.soundDevice.empty() &&
                                               next.soundDevice != applied.soundDevice;
-                if (screenStarted || soloSoundStarted) {
+                if ((screenStarted || soloSoundStarted) &&
+                    !trayNotifies_.load(std::memory_order_acquire)) {
                     const std::string summary = satellite::tray::formatResidentSignSummary(in);
                     const std::string body = satellite::tray::formatResidentSignBody(in);
                     postNotification(bus, 0U, summary, body, /*resident=*/false);

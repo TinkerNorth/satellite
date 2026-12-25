@@ -135,6 +135,9 @@ struct ScreenOverview {
     HostMediaSupport support;
     HostScreen screen;
     std::string encoder;
+    bool softwareEncoder = false;
+    bool fedoraStockMesa = false;
+    bool canChooseScreen = false;
     std::string unavailable;      // why, in the platform's words
     std::string soundUnavailable; // the same of the sound
     const char* reason = "";      // why, by the code the dashboard has words for
@@ -354,6 +357,9 @@ class ScreenService final : public IScreenSessionsPort {
     Clock::time_point castFailedAt_;
     HostScreen hostScreen_;
     std::string encoderName_;
+    bool softwareEncoder_ = false;
+    bool fedoraStockMesa_ = false;
+    bool canChooseScreen_ = false;
     std::string unavailable_;
     std::string soundUnavailable_;
     std::string soundOutput_;

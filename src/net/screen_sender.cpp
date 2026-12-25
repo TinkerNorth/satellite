@@ -460,6 +460,8 @@ void ScreenSender::publishCastStatus(CastLane& lane) noexcept {
     lane.status.lossPerMillion.store(
         static_cast<uint32_t>(send.schedule.controller().lossRate(nowUs) * MILLION),
         std::memory_order_relaxed);
+    lane.status.lossMeasured.store(send.schedule.controller().lossMeasured(nowUs),
+                                   std::memory_order_relaxed);
     const ViewerPace& pace = send.schedule.pace();
     const uint32_t intervalUs = pace.intervalUs();
     lane.status.orderedFps.store(send.pictureSerial != 0 ? (SECOND_US + intervalUs / 2) / intervalUs

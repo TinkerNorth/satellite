@@ -282,6 +282,9 @@ LinuxPictureDecision evaluateLinuxPictureSupport(const LinuxSessionProbe& sessio
 
     PictureSupport& support = out.support;
     support.encoderName = out.encoder.encoderName;
+    support.softwareEncoder = out.encoder.isSoftware;
+    support.fedoraStockMesa = out.encoder.fedoraStockMesaDetected;
+    support.canChooseScreen = out.capture.canPromptInteractive;
     support.maxReferenceDistance = out.encoder.maxReferenceDistance;
     support.screen.encoderCount = out.encoder.encoderCount;
     support.screen.encoders = out.encoder.encoders;

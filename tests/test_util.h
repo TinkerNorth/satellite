@@ -4,6 +4,7 @@
 #include "../src/core/checked_io.h"
 #include "test_watch.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
@@ -14,8 +15,8 @@
 #include <type_traits>
 #include <utility>
 
-static int g_pass = 0;
-static int g_fail = 0;
+static std::atomic<int> g_pass{0};
+static std::atomic<int> g_fail{0};
 static std::string g_currentTest;
 
 namespace satellite::test {
@@ -63,7 +64,7 @@ template <typename Body> int runMain(const char* name, Body&& body) noexcept {
         satellite::io::stderrWritten(
             std::fprintf(stderr, "  FAIL [%s] uncaught exception\n", g_currentTest.c_str()));
     }
-    std::printf("%s: %d passed, %d failed\n", name, g_pass, g_fail);
+    std::printf("%s: %d passed, %d failed\n", name, g_pass.load(), g_fail.load());
     return g_fail == 0 ? 0 : 1;
 }
 

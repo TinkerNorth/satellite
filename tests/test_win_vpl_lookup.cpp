@@ -27,9 +27,12 @@ void testParseIntelDeviceInstanceId() {
     }
 
     TEST("rejects non-Intel GPUs and malformed instance IDs");
-    EXPECT(!parseIntelDeviceInstanceId(R"(PCI\VEN_10DE&DEV_2684&SUBSYS_00000000)").has_value());
-    EXPECT(!parseIntelDeviceInstanceId(R"(PCI\VEN_1002&DEV_744C)").has_value());
-    EXPECT(!parseIntelDeviceInstanceId(R"(PCI\VEN_8086&DEV_ZZZZ)").has_value());
+    const std::string nvId = R"(PCI\VEN_10DE&DEV_2684&SUBSYS_00000000)";
+    const std::string amdId = R"(PCI\VEN_1002&DEV_744C)";
+    const std::string badId = R"(PCI\VEN_8086&DEV_ZZZZ)";
+    EXPECT(!parseIntelDeviceInstanceId(nvId).has_value());
+    EXPECT(!parseIntelDeviceInstanceId(amdId).has_value());
+    EXPECT(!parseIntelDeviceInstanceId(badId).has_value());
     EXPECT(!parseIntelDeviceInstanceId("").has_value());
 }
 
@@ -37,26 +40,37 @@ void testTrustedIntelDriverDir() {
     const std::string win = R"(C:\Windows)";
 
     TEST("accepts DriverStore FileRepository and System32 paths case-insensitively");
-    EXPECT(isTrustedIntelDriverDir(
-        R"(C:\Windows\System32\DriverStore\FileRepository\iigd_dch.inf_amd64_a1b2c3d4)", win));
-    EXPECT(isTrustedIntelDriverDir(
-        R"(c:/windows/system32/driverstore/filerepository/iigd_dch.inf_amd64_9999/)", win));
-    EXPECT(isTrustedIntelDriverDir(R"(C:\Windows\System32)", win));
-    EXPECT(isTrustedIntelDriverDir(R"(C:\Windows\System32\)", win));
+    const std::string goodRepo =
+        R"(C:\Windows\System32\DriverStore\FileRepository\iigd_dch.inf_amd64_a1b2c3d4)";
+    const std::string goodRepoSlash =
+        "c:/windows/system32/driverstore/filerepository/iigd_dch.inf_amd64_9999/";
+    const std::string sys32 = R"(C:\Windows\System32)";
+    const std::string sys32Trail = R"(C:\Windows\System32\)";
+    EXPECT(isTrustedIntelDriverDir(goodRepo, win));
+    EXPECT(isTrustedIntelDriverDir(goodRepoSlash, win));
+    EXPECT(isTrustedIntelDriverDir(sys32, win));
+    EXPECT(isTrustedIntelDriverDir(sys32Trail, win));
 
     TEST("rejects CWD, relative paths, UNC paths, traversal segments, and untrusted folders");
+    const std::string relRepo = R"(DriverStore\FileRepository\iigd)";
+    const std::string uncShare = R"(\\attacker\share\driver)";
+    const std::string uncDevice = R"(\\?\UNC\attacker\share)";
+    const std::string traversalRepo =
+        R"(C:\Windows\System32\DriverStore\FileRepository\..\..\Temp\evil)";
+    const std::string usersPublic = R"(C:\Users\Public\Downloads)";
+    const std::string sys32Evil = R"(C:\Windows\System32Evil\foo)";
+    const std::string repoEvil = R"(C:\Windows\System32\DriverStore\FileRepositoryEvil\x)";
+    const std::string repoRoot = R"(C:\Windows\System32\DriverStore\FileRepository)";
     EXPECT(!isTrustedIntelDriverDir("", win));
     EXPECT(!isTrustedIntelDriverDir(".", win));
-    EXPECT(!isTrustedIntelDriverDir(R"(DriverStore\FileRepository\iigd)", win));
-    EXPECT(!isTrustedIntelDriverDir(R"(\\attacker\share\driver)", win));
-    EXPECT(!isTrustedIntelDriverDir(R"(\\?\UNC\attacker\share)", win));
-    EXPECT(!isTrustedIntelDriverDir(
-        R"(C:\Windows\System32\DriverStore\FileRepository\..\..\Temp\evil)", win));
-    EXPECT(!isTrustedIntelDriverDir(R"(C:\Users\Public\Downloads)", win));
-    EXPECT(!isTrustedIntelDriverDir(R"(C:\Windows\System32Evil\foo)", win));
-    EXPECT(
-        !isTrustedIntelDriverDir(R"(C:\Windows\System32\DriverStore\FileRepositoryEvil\x)", win));
-    EXPECT(!isTrustedIntelDriverDir(R"(C:\Windows\System32\DriverStore\FileRepository)", win));
+    EXPECT(!isTrustedIntelDriverDir(relRepo, win));
+    EXPECT(!isTrustedIntelDriverDir(uncShare, win));
+    EXPECT(!isTrustedIntelDriverDir(uncDevice, win));
+    EXPECT(!isTrustedIntelDriverDir(traversalRepo, win));
+    EXPECT(!isTrustedIntelDriverDir(usersPublic, win));
+    EXPECT(!isTrustedIntelDriverDir(sys32Evil, win));
+    EXPECT(!isTrustedIntelDriverDir(repoEvil, win));
+    EXPECT(!isTrustedIntelDriverDir(repoRoot, win));
 }
 
 void testSelectIntelRuntimeDll() {
@@ -83,10 +97,11 @@ void testSelectIntelRuntimeDll() {
     EXPECT(!selectIntelRuntimeDll(traversal).has_value());
 
     TEST("joinWindowsPath produces a single separator");
-    EXPECT_EQ(joinWindowsPath(R"(C:\Windows\System32\)", "libmfx64-gen.dll"),
-              std::string(R"(C:\Windows\System32\libmfx64-gen.dll)"));
-    EXPECT_EQ(joinWindowsPath(R"(C:\Windows\System32)", "libmfx64-gen.dll"),
-              std::string(R"(C:\Windows\System32\libmfx64-gen.dll)"));
+    const std::string sys32Trail = R"(C:\Windows\System32\)";
+    const std::string sys32 = R"(C:\Windows\System32)";
+    const std::string joinedExpected = R"(C:\Windows\System32\libmfx64-gen.dll)";
+    EXPECT_EQ(joinWindowsPath(sys32Trail, "libmfx64-gen.dll"), joinedExpected);
+    EXPECT_EQ(joinWindowsPath(sys32, "libmfx64-gen.dll"), joinedExpected);
 }
 
 } // namespace

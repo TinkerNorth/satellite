@@ -28,6 +28,7 @@ struct ScreenCheck {
     // What the steps that worked gave.
     std::optional<HostScreen> captured;
     std::string encoder;
+    bool softwareEncoder = false;
     std::optional<VideoCodec> codec;
     uint32_t frames = 0;
     std::optional<uint32_t> meanEncodeUs;

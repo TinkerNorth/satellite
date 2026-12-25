@@ -105,7 +105,6 @@ void testTwccRttPliFirAndKeepalive() {
     fl1.firstSendUs = 0;
     fl1.lastPacketNumber = 6;
     schedule.onFrameSent(fl1, true, 0, 0);
-    schedule.controller().onFlightLeft();
     fb.onFrameFinished(1, 6, 6, true, 0);
     EXPECT(fb.awaitingFeedback());
 
@@ -170,7 +169,6 @@ void testTwccRttPliFirAndKeepalive() {
     fl2.firstSendUs = 960'000;
     fl2.lastPacketNumber = 7;
     schedule.onFrameSent(fl2, true, 960'000, 960'000);
-    schedule.controller().onFlightLeft();
     fb.onFrameFinished(2, 1, 7, true, 960'000);
 
     RtcpInbound fir;
@@ -184,7 +182,6 @@ void testTwccRttPliFirAndKeepalive() {
     fl3.frame = 3;
     fl3.firstSendUs = 1'300'000;
     schedule.onFrameSent(fl3, true, 1'300'000, 1'300'000);
-    schedule.controller().onFlightLeft();
 
     // Repeated FIR with the same seqNr=1 must NOT force another keyframe.
     fb.onRtcp(fir, 1'600'000, unixUsToNtp(2'600'000), schedule);

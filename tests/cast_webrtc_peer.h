@@ -292,7 +292,7 @@ class CastWebRtcPeer {
     void runMedia() {
         using Clock = std::chrono::steady_clock;
         const uint16_t dstPort = remotePort.load();
-        screen::test::TestSocket sock;
+        screen::test::TestSocket& sock = sock_;
 
         const auto recvWait =
             [&](std::chrono::milliseconds limit) -> std::optional<screen::test::Bytes> {
@@ -663,6 +663,7 @@ class CastWebRtcPeer {
         out.push_back(static_cast<uint8_t>(v & 0xFFU));
     }
 
+    screen::test::TestSocket sock_;
     net::EphemeralDtlsIdentity identity_;
     std::string offerSdp_;
     mutable std::mutex mutex_;
