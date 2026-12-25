@@ -4,6 +4,7 @@
 // apps (Steam Big Picture across native, Flatpak, Snap, and SteamOS/Gamescope).
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>

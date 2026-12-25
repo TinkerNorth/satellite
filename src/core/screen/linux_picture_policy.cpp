@@ -47,10 +47,24 @@ std::string toLowerAscii(std::string_view input) {
     return out;
 }
 
-bool containsIgnoreCase(std::string_view haystack, std::string_view needle) {
-    const std::string lowerHay = toLowerAscii(haystack);
-    const std::string lowerNeedle = toLowerAscii(needle);
-    return lowerHay.find(lowerNeedle) != std::string::npos;
+char lowerAsciiChar(char ch) noexcept {
+    return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+}
+
+bool containsIgnoreCase(std::string_view haystack, std::string_view needle) noexcept {
+    if (needle.empty()) return true;
+    if (needle.size() > haystack.size()) return false;
+    for (size_t i = 0; i + needle.size() <= haystack.size(); i++) {
+        bool match = true;
+        for (size_t j = 0; j < needle.size(); j++) {
+            if (lowerAsciiChar(haystack[i + j]) != lowerAsciiChar(needle[j])) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
 }
 
 uint32_t evenOrDefault(uint32_t value, uint32_t fallback) noexcept {

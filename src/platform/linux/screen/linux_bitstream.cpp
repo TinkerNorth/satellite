@@ -30,8 +30,7 @@ Rbsp decodeRbsp(Unit payload) {
     Rbsp out;
     out.bytes.reserve(payload.size());
     uint32_t zeros = 0;
-    for (size_t i = 0; i < payload.size(); i++) {
-        const uint8_t b = payload[i];
+    for (const uint8_t b : payload) {
         if (zeros == 2 && b == EPB_BYTE) {
             zeros = 0;
             continue;

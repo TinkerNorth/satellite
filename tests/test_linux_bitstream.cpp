@@ -97,7 +97,7 @@ void testHevcPatchingAndFillerStripping() {
     bool sawIdr = false;
     for (size_t i = 0; i + 5 < patched.size(); i++) {
         if (patched[i] == 0 && patched[i + 1] == 0 && patched[i + 2] == 0 && patched[i + 3] == 1) {
-            const uint8_t type = static_cast<uint8_t>((patched[i + 4] >> 1U) & 0x3FU);
+            const auto type = static_cast<uint8_t>((uint32_t{patched[i + 4]} >> 1U) & 0x3FU);
             if (type == 38) sawFiller = true;
             if (type == 19) sawIdr = true;
         }

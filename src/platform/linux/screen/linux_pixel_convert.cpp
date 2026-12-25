@@ -93,7 +93,8 @@ bool isSupportedRgbFormat(uint32_t drmFormat) noexcept {
 bool validRgbSource(const PixelSource& src) noexcept {
     if (src.data == nullptr || src.width == 0 || src.height == 0) return false;
     if (src.stride < src.width * 4U) return false;
-    const size_t minBytes = static_cast<size_t>(src.height - 1U) * src.stride + src.width * 4U;
+    const size_t minBytes =
+        static_cast<size_t>(src.height - 1U) * src.stride + size_t{src.width} * 4U;
     return src.dataSize >= minBytes;
 }
 
@@ -128,24 +129,24 @@ bool scaleNv12ToNv12(const PixelSource& src, const Nv12Dest& dst) noexcept {
         return true;
     }
     for (uint32_t dy = 0; dy < dst.height; dy++) {
-        const uint32_t sy = static_cast<uint32_t>((uint64_t{dy} * src.height) / dst.height);
+        const auto sy = static_cast<uint32_t>((uint64_t{dy} * src.height) / dst.height);
         const uint8_t* const sRow = src.data + size_t{sy} * src.stride;
         uint8_t* const dRow = dst.yPlane + size_t{dy} * dst.yStride;
         for (uint32_t dx = 0; dx < dst.width; dx++) {
-            const uint32_t sx = static_cast<uint32_t>((uint64_t{dx} * src.width) / dst.width);
+            const auto sx = static_cast<uint32_t>((uint64_t{dx} * src.width) / dst.width);
             dRow[dx] = sRow[sx];
         }
     }
     const uint32_t cH = dst.height / 2U;
     const uint32_t cW = dst.width / 2U;
     for (uint32_t cy = 0; cy < cH; cy++) {
-        const uint32_t sy = static_cast<uint32_t>((uint64_t{cy} * (src.height / 2U)) / cH);
+        const auto sy = static_cast<uint32_t>((uint64_t{cy} * (src.height / 2U)) / cH);
         const uint8_t* const sRow = srcUv + size_t{sy} * srcUvStride;
         uint8_t* const dRow = dst.uvPlane + size_t{cy} * dst.uvStride;
         for (uint32_t cx = 0; cx < cW; cx++) {
-            const uint32_t sx = static_cast<uint32_t>((uint64_t{cx} * (src.width / 2U)) / cW);
-            dRow[cx * 2U] = sRow[sx * 2U];
-            dRow[cx * 2U + 1U] = sRow[sx * 2U + 1U];
+            const auto sx = static_cast<uint32_t>((uint64_t{cx} * (src.width / 2U)) / cW);
+            dRow[size_t{cx} * 2U] = sRow[size_t{sx} * 2U];
+            dRow[size_t{cx} * 2U + 1U] = sRow[size_t{sx} * 2U + 1U];
         }
     }
     return true;
@@ -156,14 +157,14 @@ bool scaleNv12ToI420(const PixelSource& src, const I420Dest& dst) noexcept {
         src.uvData != nullptr ? src.uvData : src.data + size_t{src.stride} * src.height;
     const uint32_t srcUvStride = src.uvStride > 0 ? src.uvStride : src.stride;
     for (uint32_t dy = 0; dy < dst.height; dy++) {
-        const uint32_t sy = static_cast<uint32_t>((uint64_t{dy} * src.height) / dst.height);
+        const auto sy = static_cast<uint32_t>((uint64_t{dy} * src.height) / dst.height);
         const uint8_t* const sRow = src.data + size_t{sy} * src.stride;
         uint8_t* const dRow = dst.yPlane + size_t{dy} * dst.yStride;
         if (src.width == dst.width) {
             std::memcpy(dRow, sRow, dst.width);
         } else {
             for (uint32_t dx = 0; dx < dst.width; dx++) {
-                const uint32_t sx = static_cast<uint32_t>((uint64_t{dx} * src.width) / dst.width);
+                const auto sx = static_cast<uint32_t>((uint64_t{dx} * src.width) / dst.width);
                 dRow[dx] = sRow[sx];
             }
         }
@@ -171,14 +172,14 @@ bool scaleNv12ToI420(const PixelSource& src, const I420Dest& dst) noexcept {
     const uint32_t cH = dst.height / 2U;
     const uint32_t cW = dst.width / 2U;
     for (uint32_t cy = 0; cy < cH; cy++) {
-        const uint32_t sy = static_cast<uint32_t>((uint64_t{cy} * (src.height / 2U)) / cH);
+        const auto sy = static_cast<uint32_t>((uint64_t{cy} * (src.height / 2U)) / cH);
         const uint8_t* const sRow = srcUv + size_t{sy} * srcUvStride;
         uint8_t* const dU = dst.uPlane + size_t{cy} * dst.uStride;
         uint8_t* const dV = dst.vPlane + size_t{cy} * dst.vStride;
         for (uint32_t cx = 0; cx < cW; cx++) {
-            const uint32_t sx = static_cast<uint32_t>((uint64_t{cx} * (src.width / 2U)) / cW);
-            dU[cx] = sRow[sx * 2U];
-            dV[cx] = sRow[sx * 2U + 1U];
+            const auto sx = static_cast<uint32_t>((uint64_t{cx} * (src.width / 2U)) / cW);
+            dU[cx] = sRow[size_t{sx} * 2U];
+            dV[cx] = sRow[size_t{sx} * 2U + 1U];
         }
     }
     return true;
@@ -197,8 +198,8 @@ bool convertToNv12Bt709(const PixelSource& src, const Nv12Dest& dst) noexcept {
     if (!isSupportedRgbFormat(src.drmFormat) || !validRgbSource(src)) return false;
 
     for (uint32_t dy = 0; dy < dst.height; dy += 2U) {
-        const uint32_t sy0 = static_cast<uint32_t>((uint64_t{dy} * src.height) / dst.height);
-        const uint32_t sy1 = static_cast<uint32_t>((uint64_t{dy + 1U} * src.height) / dst.height);
+        const auto sy0 = static_cast<uint32_t>((uint64_t{dy} * src.height) / dst.height);
+        const auto sy1 = static_cast<uint32_t>((uint64_t{dy + 1U} * src.height) / dst.height);
         const uint8_t* const row0 = src.data + size_t{sy0} * src.stride;
         const uint8_t* const row1 = src.data + size_t{sy1} * src.stride;
         uint8_t* const yRow0 = dst.yPlane + size_t{dy} * dst.yStride;
@@ -206,8 +207,8 @@ bool convertToNv12Bt709(const PixelSource& src, const Nv12Dest& dst) noexcept {
         uint8_t* const uvRow = dst.uvPlane + size_t{dy / 2U} * dst.uvStride;
 
         for (uint32_t dx = 0; dx < dst.width; dx += 2U) {
-            const uint32_t sx0 = static_cast<uint32_t>((uint64_t{dx} * src.width) / dst.width);
-            const uint32_t sx1 = static_cast<uint32_t>((uint64_t{dx + 1U} * src.width) / dst.width);
+            const auto sx0 = static_cast<uint32_t>((uint64_t{dx} * src.width) / dst.width);
+            const auto sx1 = static_cast<uint32_t>((uint64_t{dx + 1U} * src.width) / dst.width);
             const Rgb8 c00 = readRgbPixel(row0 + size_t{sx0} * 4U, src.drmFormat);
             const Rgb8 c01 = readRgbPixel(row0 + size_t{sx1} * 4U, src.drmFormat);
             const Rgb8 c10 = readRgbPixel(row1 + size_t{sx0} * 4U, src.drmFormat);
@@ -240,8 +241,8 @@ bool convertToI420Bt709(const PixelSource& src, const I420Dest& dst) noexcept {
     if (!isSupportedRgbFormat(src.drmFormat) || !validRgbSource(src)) return false;
 
     for (uint32_t dy = 0; dy < dst.height; dy += 2U) {
-        const uint32_t sy0 = static_cast<uint32_t>((uint64_t{dy} * src.height) / dst.height);
-        const uint32_t sy1 = static_cast<uint32_t>((uint64_t{dy + 1U} * src.height) / dst.height);
+        const auto sy0 = static_cast<uint32_t>((uint64_t{dy} * src.height) / dst.height);
+        const auto sy1 = static_cast<uint32_t>((uint64_t{dy + 1U} * src.height) / dst.height);
         const uint8_t* const row0 = src.data + size_t{sy0} * src.stride;
         const uint8_t* const row1 = src.data + size_t{sy1} * src.stride;
         uint8_t* const yRow0 = dst.yPlane + size_t{dy} * dst.yStride;
@@ -250,8 +251,8 @@ bool convertToI420Bt709(const PixelSource& src, const I420Dest& dst) noexcept {
         uint8_t* const vRow = dst.vPlane + size_t{dy / 2U} * dst.vStride;
 
         for (uint32_t dx = 0; dx < dst.width; dx += 2U) {
-            const uint32_t sx0 = static_cast<uint32_t>((uint64_t{dx} * src.width) / dst.width);
-            const uint32_t sx1 = static_cast<uint32_t>((uint64_t{dx + 1U} * src.width) / dst.width);
+            const auto sx0 = static_cast<uint32_t>((uint64_t{dx} * src.width) / dst.width);
+            const auto sx1 = static_cast<uint32_t>((uint64_t{dx + 1U} * src.width) / dst.width);
             const Rgb8 c00 = readRgbPixel(row0 + size_t{sx0} * 4U, src.drmFormat);
             const Rgb8 c01 = readRgbPixel(row0 + size_t{sx1} * 4U, src.drmFormat);
             const Rgb8 c10 = readRgbPixel(row1 + size_t{sx0} * 4U, src.drmFormat);
