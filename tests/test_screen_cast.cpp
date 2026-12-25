@@ -159,12 +159,12 @@ void testWhoSentIt() {
     EXPECT(phone.ask(to(phone, "cast:4")) == ScreenAnswer::Ok);
     EXPECT(phone.read().view.castIsOwn && !tablet.read().view.castIsOwn);
 
-    TEST("the other sends it there once more: from then on it is that one's");
+    TEST("the other sends it there once more: it stays the first one's, and so does its end");
     EXPECT(tablet.ask(to(tablet, "cast:4")) == ScreenAnswer::Ok);
-    EXPECT(!phone.read().view.castIsOwn && tablet.read().view.castIsOwn);
+    EXPECT(phone.read().view.castIsOwn && !tablet.read().view.castIsOwn);
     host.cast.fail(LIVING_ROOM, EndReason::ViewerLost);
-    EXPECT(tablet.endedWith() == EndReason::ViewerLost);
-    EXPECT(phone.endedWith() == EndReason::None);
+    EXPECT(phone.endedWith() == EndReason::ViewerLost);
+    EXPECT(tablet.endedWith() == EndReason::None);
 }
 
 void testTheRightPicture() {

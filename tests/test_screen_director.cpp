@@ -1425,22 +1425,19 @@ void testWhoseCastItIs() {
     EXPECT(sent.put(TV, tile) == PutResult::Ok);
     EXPECT(isOwn(sent, PHONE) && !isOwn(sent, TV));
 
-    TEST("the same once more, which is what sending it there reads as: it is that device's now");
+    TEST("so it does when that device sends it there again, which changes nothing");
     const uint32_t shown = sent.epoch.current();
-    sent.put(PHONE, tile);
-    EXPECT_EQ(sent.epoch.current(), shown);
-    sent.put(TV, tile);
+    EXPECT(sent.put(TV, tile) == PutResult::Ok);
     EXPECT(sent.last.empty()); // the TV itself is asked for nothing
-    EXPECT(isOwn(sent, TV) && !isOwn(sent, PHONE));
-    EXPECT(sent.epoch.current() != shown);
-    EXPECT(!sent.director.view(PHONE).ended); // nothing has
+    EXPECT_EQ(sent.epoch.current(), shown);
+    EXPECT(isOwn(sent, PHONE) && !isOwn(sent, TV));
 
-    TEST("and so is its end");
-    EXPECT(sent.director.deviceRemoved(PHONE).empty());
+    TEST("and its end is its sender's too");
+    EXPECT(sent.director.deviceRemoved(TV).empty());
     sent.director.castFailed(CAST, EndReason::ViewerLost);
-    EXPECT(sent.endedAs(TV, EndReason::ViewerLost));
-    EXPECT(!sent.director.view(PHONE).ended);
-    EXPECT(!isOwn(sent, TV));
+    EXPECT(sent.endedAs(PHONE, EndReason::ViewerLost));
+    EXPECT(!sent.director.view(TV).ended);
+    EXPECT(!isOwn(sent, PHONE));
 
     TEST("the sender's session ends: the TV keeps playing, and it is still that device's");
     Pc leaves(true);

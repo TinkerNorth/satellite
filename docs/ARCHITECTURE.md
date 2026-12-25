@@ -2399,9 +2399,8 @@ list of fixed capacity. The director knows devices as numbers its owner hands ou
 no name or id string enters it, and a view says only `self`, `other`, `cast` or
 `none`, so it has nothing to leak about another client. An ending is recorded only
 for a device that did not ask for it, and lapses after 10 minutes. A picture on a
-Cast device belongs to the device that sent it there, which reads its ending. A write
-that sends it there again and changes neither the app nor the sound makes it the writer's;
-one that changes either leaves it whose it was. The
+Cast device belongs to the device that sent it there, which reads its ending; another
+that names the Cast device it is on already changes nothing of that. The
 sound of a device that is lost returns to the picture. The 10 minutes, the 10 s of an
 app that is closing and the 120 s of one that starts are all the director's `tick`,
 and `nextDueUs` says when the next is due.

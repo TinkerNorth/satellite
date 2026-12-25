@@ -320,12 +320,6 @@ ScreenDirector::PutOutcome ScreenDirector::put(DeviceRef caller, const ScreenPut
     }
 
     const State before = state_;
-    // Sent to the TV it is on, with the app and the sound as they are: that is another
-    // device asking for the very picture there is, and from here on it is that one's.
-    const bool sentAgain = move.picture.kind == Place::Kind::Cast &&
-                           move.picture == state_.picture && move.route == state_.route &&
-                           write.app == state_.app;
-    if (sentAgain) state_.castSender = caller;
     relocate(move, out.effects);
     if (write.app) makeCurrent(*write.app, nowUs, out.effects);
     settle(before);

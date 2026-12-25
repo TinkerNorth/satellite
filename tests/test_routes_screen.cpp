@@ -363,17 +363,16 @@ void testCastDevices() {
                byOther));
     EXPECT(has(phone.get().body, bySelf));
 
-    TEST("it sends the picture there itself: now it is");
-    EXPECT(
-        has(tablet.put(R"({"app":"dev:editor","video":"cast:4","audio":"picture"})").body, bySelf));
-    EXPECT(has(phone.get().body, byOther));
-    EXPECT(has(phone.get().body, R"("ended":null)"));
+    TEST("nor is it when it sends the picture where it is already");
+    EXPECT(has(tablet.put(R"({"app":"dev:editor","video":"cast:4","audio":"picture"})").body,
+               byOther));
+    EXPECT(has(phone.get().body, bySelf));
 
     TEST("one that cannot prove itself: its sender reads viewerFailed, and nobody else does");
     pc.host.cast.fail(4, EndReason::ViewerFailed, satellite::cast::CastTrouble::NotProven);
-    EXPECT(has(tablet.get().body, R"("ended":{"reason":"viewerFailed","what":"picture",)"));
-    EXPECT(has(phone.get().body, R"("video":{"on":"none"},)"));
-    EXPECT(has(phone.get().body, R"("ended":null)"));
+    EXPECT(has(phone.get().body, R"("ended":{"reason":"viewerFailed","what":"picture",)"));
+    EXPECT(has(tablet.get().body, R"("video":{"on":"none"},)"));
+    EXPECT(has(tablet.get().body, R"("ended":null)"));
 
     TEST("one that is not seen any more is no target: 404");
     pc.host.cast.set({});
