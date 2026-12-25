@@ -40,9 +40,9 @@ class IMediaSocket {
   public:
     virtual ~IMediaSocket() = default;
 
-    // Binds the port on every IPv4 address, with don't-fragment and the lane's DSCP
-    // class. 0 lets the system choose. False with
-    // a reason for the log when the port cannot be had. Control thread.
+    // Binds the port on every IPv4 address, with don't-fragment and, where a program may
+    // set it on a socket, the lane's DSCP class. 0 lets the system choose. False with a
+    // reason for the log when the port cannot be had. Control thread.
     virtual bool open(uint16_t port, std::string& error) = 0;
     // 0 while closed. Any thread.
     virtual uint16_t port() const noexcept = 0;
@@ -66,6 +66,9 @@ class IMediaSocket {
     // which may include what a datagram costs it. Nothing where it keeps no count.
     // Send thread.
     virtual std::optional<size_t> unsentBytes() const noexcept = 0;
+    // The proven addresses of the streams there are, each time they change: for a system
+    // that marks datagrams by where they go. Control thread; it may take its time.
+    virtual void setDestinations(std::span<const MediaAddress> to) = 0;
     // Asks for room for so many bytes. The system decides. Send thread.
     virtual void setSendBuffer(size_t bytes) noexcept = 0;
     // What the system says the room is; 0 while closed. Any thread.

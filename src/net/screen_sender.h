@@ -24,7 +24,7 @@ class ScreenSender {
         PassCount& pass;
         const std::atomic<bool>& stopping;
         GfMultiplyAdd parityKernel;
-        PictureLink::Wake closed;
+        PictureLink::Wake changed;
     };
     explicit ScreenSender(const Shared& shared) : shared_(shared) {}
 

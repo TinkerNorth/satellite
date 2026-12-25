@@ -83,7 +83,9 @@ bool UdpMediaSocket::open(uint16_t port, std::string& error) {
     }
     if (!forbidFragments(socket_)) return failed("don't-fragment");
     // Best effort, both: nothing on the lane depends on the class or on the room.
-    setOption(socket_, IPPROTO_IP, IP_TOS, TOS_VIDEO);
+#ifndef _WIN32
+    setOption(socket_, IPPROTO_IP, IP_TOS, TOS_VIDEO); // see setDestinations
+#endif
     setOption(socket_, SOL_SOCKET, SO_RCVBUF, RECEIVE_BUFFER_BYTES);
     setSendBuffer(FIRST_SEND_BUFFER_BYTES);
 #ifdef _WIN32

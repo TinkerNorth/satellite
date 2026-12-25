@@ -17,6 +17,7 @@ constexpr uint64_t END_EVERY_US = 20'000;
 constexpr uint32_t PATH_PROBES = 4;
 constexpr uint64_t PATH_PROBE_EVERY_US = 250'000;
 constexpr uint64_t PATH_PROBE_AGAIN_US = 5'000'000;
+constexpr uint64_t PATH_PROBE_LONGEST_US = 60'000'000;
 
 } // namespace
 
@@ -30,11 +31,12 @@ void StreamLife::sendProbe(size_t datagramBytes, LifeEffects& out) noexcept {
 
 void StreamLife::startPathProbes(uint64_t atUs) noexcept {
     pathProbesSent_ = 0;
+    probesAgainUs_ = PATH_PROBE_AGAIN_US;
     probeDueUs_ = atUs;
 }
 
-bool StreamLife::pathProbesLeft() const noexcept {
-    return picture_ && datagramLimit_ < MEDIA_DATAGRAM_MAX_BYTES && pathProbesSent_ < PATH_PROBES;
+bool StreamLife::probesPath() const noexcept {
+    return picture_ && datagramLimit_ < MEDIA_DATAGRAM_MAX_BYTES;
 }
 
 void StreamLife::tickOpening(uint64_t nowUs, LifeEffects& out) noexcept {
@@ -49,12 +51,17 @@ void StreamLife::tickOpening(uint64_t nowUs, LifeEffects& out) noexcept {
 }
 
 void StreamLife::tickLive(uint64_t nowUs, LifeEffects& out) noexcept {
-    if (pathProbesLeft() && nowUs >= probeDueUs_) {
+    if (probesPath() && nowUs >= probeDueUs_) {
+        if (pathProbesSent_ == PATH_PROBES) pathProbesSent_ = 0; // none of them was answered
         if (pathProbesSent_ == 0) firstPathProbeId_ = nextProbeId_;
         lastPathProbeId_ = nextProbeId_;
         pathProbesSent_++;
         sendProbe(MEDIA_DATAGRAM_MAX_BYTES, out);
         probeDueUs_ = nowUs + PATH_PROBE_EVERY_US;
+        if (pathProbesSent_ == PATH_PROBES) {
+            probeDueUs_ = nowUs + probesAgainUs_;
+            probesAgainUs_ = std::min(probesAgainUs_ * 2, PATH_PROBE_LONGEST_US);
+        }
     }
     if (nowUs >= idleDueUs_) {
         LifeEffect effect;
@@ -183,7 +190,7 @@ std::optional<uint64_t> StreamLife::nextDueUs() const noexcept {
         return probeDueUs_ < KNOCK_FOR_US ? probeDueUs_ : UNOPENED_ENDS_US;
     case LifeState::Live: {
         uint64_t due = std::min(heardUs_ + silence_.pausesUs, idleDueUs_);
-        if (pathProbesLeft()) due = std::min(due, probeDueUs_);
+        if (probesPath()) due = std::min(due, probeDueUs_);
         return due;
     }
     case LifeState::Paused:

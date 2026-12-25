@@ -79,6 +79,7 @@ class HeldSocket final : public IMediaSocket {
     }
     void setSendBuffer(size_t bytes) noexcept override { bufferAsked = bytes; }
     size_t sendBufferBytes() const noexcept override { return bufferAsked; }
+    void setDestinations(std::span<const MediaAddress> /*to*/) override {}
 
   private:
     struct Waiting {

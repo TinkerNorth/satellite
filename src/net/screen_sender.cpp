@@ -122,7 +122,12 @@ void ScreenSender::hear(ScreenLane& lane, const LaneInbound& in) noexcept {
     if (newest) send.newestHeard = in.packetNumber;
     const uint64_t nowUs = lane.clockUs(Clock::now());
     if (in.kind == MediaKind::ProbeAck) prove(lane, in, newest);
-    apply(lane, send.life.onDatagram(lane.clockUs(in.arrivedAt)));
+    // One that can send from elsewhere and never answers there receives nothing, so it
+    // must not keep the stream alive.
+    const std::optional<MediaAddress>& proven = send.address.proven();
+    if (!proven || proven == in.from) {
+        apply(lane, send.life.onDatagram(lane.clockUs(in.arrivedAt)));
+    }
     // One the network delayed says nothing about where the viewer is.
     if (newest && send.address.onDatagram(in.from, in.datagramBytes, nowUs)) {
         sendProbe(lane, in.from, send.life.takeProbeId(), UNPADDED_PROBE_BYTES);
@@ -159,7 +164,11 @@ void ScreenSender::prove(ScreenLane& lane, const LaneInbound& in, bool newest) n
     const auto proof = send.address.onProbeAck(in.from, in.probeAck, nowUs);
     if (!proof) return;
     if (first) send.schedule.start(nowUs, proof->tookUs);
-    if (proof->moved) apply(lane, send.life.onProven(nowUs));
+    if (proof->moved) {
+        apply(lane, send.life.onProven(nowUs));
+        lane.status.sendsTo.store(in.from, std::memory_order_release);
+        if (shared_.changed.wake != nullptr) shared_.changed.wake(shared_.changed.target);
+    }
     if (proof->datagramBytes > UNPADDED_PROBE_BYTES) {
         send.life.onProbeAck(proof->probeId, proof->datagramBytes);
     }
@@ -249,7 +258,7 @@ void ScreenSender::apply(ScreenLane& lane, const LifeEffects& effects) noexcept 
             flush();
             lane.status.closed.store(static_cast<uint8_t>(effect.reason),
                                      std::memory_order_release);
-            if (shared_.closed.wake != nullptr) shared_.closed.wake(shared_.closed.target);
+            if (shared_.changed.wake != nullptr) shared_.changed.wake(shared_.changed.target);
             break;
         }
     }

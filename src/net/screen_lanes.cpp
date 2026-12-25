@@ -138,6 +138,16 @@ std::vector<ScreenLanes::Closed> ScreenLanes::closed() const {
     return out;
 }
 
+std::vector<MediaAddress> ScreenLanes::destinations() const {
+    std::vector<MediaAddress> out;
+    for (const Owned& owned : owned_) {
+        if (!owned.lane) continue;
+        const MediaAddress to = owned.lane->status.sendsTo.load(std::memory_order_acquire);
+        if (to.port != 0) out.push_back(to);
+    }
+    return out;
+}
+
 void ScreenLanes::forget(uint32_t streamId) {
     for (size_t i = 0; i < MAX_LANES; i++) {
         if (!owned_[i].lane || owned_[i].lane->streamId != streamId) continue;

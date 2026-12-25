@@ -256,6 +256,7 @@ class ScreenService final : public IScreenSessionsPort {
     void convergeKeepAwake();
     void convergeCastSearch();
     void collectClosed();
+    void tellDestinations();
     void watch();
     void watchSender();
     void watchPicture();
@@ -324,6 +325,7 @@ class ScreenService final : public IScreenSessionsPort {
     uint16_t portAsked_ = 0;
     std::optional<Clock::time_point> bindAgainAt_;
     std::optional<Clock::time_point> stopBy_;
+    std::vector<MediaAddress> toldDestinations_;
     uint64_t lastTurns_ = 0;
     Clock::time_point lastTurnAt_ = Clock::now();
     uint32_t maxReferenceDistance_ = 1;

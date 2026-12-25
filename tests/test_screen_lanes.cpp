@@ -112,9 +112,9 @@ struct Watched {
     ScreenLane* lane;
     LaneViewer viewer;
 
-    Watched(Host& host, uint32_t id, bool wireless = false)
+    Watched(Host& host, uint32_t id, bool wireless = false, SilenceLimits silence = {})
         : offer(Host::offer(id, wireless)), relay(host.lanes.port()),
-          lane((relay.setViewerPort(socket.port()), host.open(offer, relay.hostSide()))),
+          lane((relay.setViewerPort(socket.port()), host.open(offer, relay.hostSide(), silence))),
           viewer(offer, socket, relay.viewerSide(), syntheticFrame) {
         EXPECT(lane != nullptr);
     }
@@ -235,6 +235,26 @@ void testKnock() {
            closed[0].reason == EndReason::ViewerLost);
     while (const auto bytes = mute.receive()) largest = std::max(largest, bytes->size());
     EXPECT_EQ(largest, UNPADDED_PROBE_BYTES);
+}
+
+void testSilentAtTheProvenAddress() {
+    TEST("a viewer that sends from a new address and never answers there keeps nothing alive");
+    Host host;
+    Watched w(host, 72, false, {200'000, 600'000});
+    host.show(72);
+    EXPECT(waitUntil([&] { return w.viewer.frames >= 10; }));
+    TestSocket third;
+    w.relay.cutUp = true;
+    std::vector<ScreenLanes::Closed> closed;
+    uint32_t asked = 0;
+    EXPECT(waitUntil([&] {
+        third.sendTo(host.lanes.port(), w.viewer.sealPing());
+        while (third.receive()) asked++;
+        closed = host.collect();
+        return !closed.empty();
+    }));
+    EXPECT(asked > 0);
+    EXPECT(closed.size() == 1 && closed[0].reason == EndReason::ViewerLost);
 }
 
 void testStrangeAddress() {
@@ -618,6 +638,7 @@ int main() {
         testSilence();
         testAddress();
         testStrangeAddress();
+        testSilentAtTheProvenAddress();
         testNoReports();
         testSlowViewer();
         testStillDuty();

@@ -548,6 +548,7 @@ void ScreenService::run() {
         convergeCastSearch();
         watch();
         collectClosed();
+        tellDestinations();
         convergeLanes();
         answerCheck();
         if (stopping && !lanes_.running()) return;
@@ -676,6 +677,7 @@ void ScreenService::convergeLanes() {
         detachPicture();
         detachSound();
         lanes_.stop();
+        toldDestinations_.clear(); // the next socket has been told nothing
         const std::lock_guard<TrackedMutex> lock(mutex_);
         lanes_.clear();
         stopBy_.reset();
@@ -845,6 +847,17 @@ void ScreenService::collectClosed() {
         }
     }
     lanes_.reclaim();
+}
+
+void ScreenService::tellDestinations() {
+    std::vector<MediaAddress> to;
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        to = lanes_.destinations();
+    }
+    if (to == toldDestinations_) return;
+    onPort([&] { ports_.socket.setDestinations(to); });
+    toldDestinations_ = std::move(to);
 }
 
 // ---- nothing freezes silently ------------------------------------------------------------

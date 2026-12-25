@@ -64,7 +64,8 @@ inline void count(LaneCounters::Counter& counter, uint64_t by = 1) noexcept {
 
 // How one stream does, written by the send thread and read by anyone.
 struct LaneStatus {
-    std::atomic<bool> opened{false}; // an address is proven
+    std::atomic<bool> opened{false};     // an address is proven
+    std::atomic<MediaAddress> sendsTo{}; // that address; port 0 before
     std::atomic<uint64_t> bitsPerSecond{0};
     std::atomic<uint32_t> roundTripUs{0}; // 0: not measured
     std::atomic<uint32_t> lossPerMillion{0};
@@ -77,6 +78,8 @@ struct LaneStatus {
     // An EndReason once the last END left; the stream can be forgotten.
     std::atomic<uint8_t> closed{0};
 };
+
+static_assert(std::atomic<MediaAddress>::is_always_lock_free);
 
 struct LaneSetup {
     uint32_t streamId = 0;

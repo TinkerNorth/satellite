@@ -517,6 +517,24 @@ void testLateNews() {
     EXPECT(phone.wasTold(EndReason::SessionClosed));
 }
 
+void testDestinations() {
+    TEST("the socket is told where the lane sends: once proven, when it moves and when it ends");
+    ScreenHostFixture host;
+    host.screen.start();
+    ScreenDevice phone(host, "a");
+    EXPECT(phone.play() == ScreenAnswer::Ok && phone.sees());
+    const auto sendsTo = [&](uint16_t port) {
+        const std::vector<MediaAddress> to = host.socket.destinations();
+        return to.size() == 1 && to[0].port == port && to[0].ipv4 == htonl(INADDR_LOOPBACK);
+    };
+    EXPECT(waitUntil([&] { return sendsTo(phone.relay->hostSide()); }));
+    phone.relay->sendFromMoved = true;
+    EXPECT(waitUntil([&] { return sendsTo(phone.relay->movedHostSide()); }));
+    host.screen.stopShowing();
+    EXPECT(waitUntil([&] { return host.socket.destinations().empty(); }));
+    EXPECT(!host.socket.toldOnALaneThread);
+}
+
 void testAnotherViewer() {
     TEST("a write that keeps the stream and names another salt replaces it, and it opens");
     ScreenHostFixture host;
@@ -686,6 +704,7 @@ int main() {
         testSoundThatFails();
         testPlatformWordsStayOut();
         testLateNews();
+        testDestinations();
         testAnotherViewer();
         testShapeChange();
         testBrokenPictures();

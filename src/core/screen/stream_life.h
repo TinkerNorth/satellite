@@ -56,7 +56,8 @@ class StreamLife {
         : silence_(silence), frameIntervalUs_(frameIntervalUs), picture_(picture) {}
 
     LifeEffects tick(uint64_t nowUs) noexcept;
-    // An authenticated datagram arrived, whatever is in it.
+    // An authenticated datagram arrived, whatever is in it: from the proven address, once
+    // there is one.
     LifeEffects onDatagram(uint64_t nowUs) noexcept;
     // The stream has a proven address, its first or another one.
     LifeEffects onProven(uint64_t nowUs) noexcept;
@@ -90,11 +91,12 @@ class StreamLife {
     void sendProbe(size_t datagramBytes, LifeEffects& out) noexcept;
     void startMedia(uint64_t nowUs, LifeEffects& out) noexcept;
     void startPathProbes(uint64_t atUs) noexcept;
-    bool pathProbesLeft() const noexcept;
+    bool probesPath() const noexcept;
 
     SilenceLimits silence_;
     uint64_t heardUs_ = 0;
     uint64_t probeDueUs_ = 0;
+    uint64_t probesAgainUs_ = 0; // how long after a series that none answered
     uint64_t idleDueUs_ = 0;
     uint64_t endDueUs_ = 0;
     uint32_t frameIntervalUs_;

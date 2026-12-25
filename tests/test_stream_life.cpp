@@ -155,6 +155,37 @@ void testPathProbing() {
     quick.hearEvery(500 * MS, 2 * SECOND);
     EXPECT_EQ(quick.of(LifeEffectKind::SendProbe).size(), size_t{1});
 
+    TEST("path size: a series that none answers is sent again after 5 s, 10, 20, 40, and each 60");
+    Driver deaf;
+    deaf.open();
+    deaf.hearEvery(500 * MS, 220 * SECOND);
+    const auto tried = deaf.of(LifeEffectKind::SendProbe);
+    uint64_t startsUs = 0;
+    size_t probe = 0;
+    for (const uint64_t wait : {5, 10, 20, 40, 60, 60}) {
+        for (uint64_t i = 0; i < 4 && probe < tried.size(); i++, probe++) {
+            EXPECT_EQ(tried[probe].atUs, startsUs + i * 250 * MS);
+        }
+        startsUs += 750 * MS + wait * SECOND;
+    }
+    EXPECT_EQ(probe, size_t{24});
+
+    TEST("path size: one of a later series that is answered opens the path and ends them");
+    deaf.life.onProbeAck(tried[4].effect.probeId, 1472); // a series that is over
+    EXPECT_EQ(deaf.life.datagramLimit(), 1200U);
+    deaf.life.onProbeAck(tried.back().effect.probeId, 1472);
+    EXPECT_EQ(deaf.life.datagramLimit(), 1472U);
+    deaf.hearEvery(500 * MS, 400 * SECOND);
+    EXPECT_EQ(deaf.of(LifeEffectKind::SendProbe).size(), tried.size());
+
+    TEST("path size: another address is waited for from 5 s again");
+    deaf.take(deaf.life.onProven(deaf.nowUs));
+    const uint64_t movedUs = deaf.nowUs;
+    deaf.hearEvery(500 * MS, movedUs + 7 * SECOND);
+    const auto there = deaf.of(LifeEffectKind::SendProbe);
+    EXPECT_EQ(there.size(), tried.size() + 8);
+    EXPECT_EQ(there[tried.size() + 4].atUs, movedUs + 5'750 * MS);
+
     TEST("path size: falls back when large datagrams vanish, and probes again later");
     d.life.onLargeDatagramsVanish(d.nowUs);
     const uint64_t fellUs = d.nowUs;

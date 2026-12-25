@@ -172,7 +172,7 @@ struct Phone {
         if (stream != 0) out += R"("keep":)" + std::to_string(stream) + ",";
         return out + R"("viewer":{"port":)" + std::to_string(relay->hostSide()) + R"(,"salt":")" +
                hexEncode(salt.data(), salt.size()) + R"(")" +
-               R"(,"video":[{"codec":"av1","maxWidth":4096,"maxHeight":4096,"maxFps":240},)"
+               R"(,"video":[{"codec":"av1","profiles":["main"],"maxFps":"any"},)"
                R"({"codec":"h264","maxWidth":1280,"maxHeight":720,"maxFps":60}],)"
                R"("display":{"width":1920,"height":1080,"refreshHz":120},)"
                R"("audio":{"codecs":["opus"],"maxChannels":2},)"

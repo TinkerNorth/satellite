@@ -40,7 +40,8 @@ using LaneTable = std::array<std::atomic<ScreenLane*>, MAX_LANES>;
 
 class ScreenLanes {
   public:
-    // `changed` runs on the send thread when a stream closed: it signals.
+    // `changed` runs on the send thread when a stream closed or sends to another
+    // address: it signals.
     ScreenLanes(IMediaSocket& socket, GfMultiplyAdd parityKernel, PictureLink::Wake changed);
     ~ScreenLanes();
     ScreenLanes(const ScreenLanes&) = delete;
@@ -72,6 +73,8 @@ class ScreenLanes {
     };
     // The streams that closed and were not forgotten yet.
     std::vector<Closed> closed() const;
+    // The proven addresses of the streams in the table.
+    std::vector<MediaAddress> destinations() const;
     // Takes a stream out of the table, closed or not. Whatever fills it, a picture
     // pipeline or a sound feed, was stopped before.
     void forget(uint32_t streamId);

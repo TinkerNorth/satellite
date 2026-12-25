@@ -83,9 +83,23 @@ class MarkingSocket final : public IMediaSocket {
     std::optional<size_t> unsentBytes() const noexcept override { return inner_.unsentBytes(); }
     void setSendBuffer(size_t bytes) noexcept override { inner_.setSendBuffer(bytes); }
     size_t sendBufferBytes() const noexcept override { return inner_.sendBufferBytes(); }
+    void setDestinations(std::span<const MediaAddress> to) override {
+        if (laneThread != LaneThread::None) toldOnALaneThread = true;
+        inner_.setDestinations(to);
+        const std::lock_guard<std::mutex> lock(mutex_);
+        destinations_.assign(to.begin(), to.end());
+    }
+
+    std::atomic<bool> toldOnALaneThread{false};
+    std::vector<MediaAddress> destinations() const {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return destinations_;
+    }
 
   private:
     UdpMediaSocket inner_;
+    mutable std::mutex mutex_;
+    std::vector<MediaAddress> destinations_;
 };
 
 struct KeptLog : ILogPort {

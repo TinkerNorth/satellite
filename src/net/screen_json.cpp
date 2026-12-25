@@ -115,16 +115,16 @@ bool readVideo(const Json& list, ViewerDescriptor& out) {
     for (const Json& entry : list) {
         if (!entry.is_object()) return false;
         ViewerVideo video;
-        if (!readNumber(entry, "maxWidth", MAX_SIDE, video.maxWidth) ||
-            !readNumber(entry, "maxHeight", MAX_SIDE, video.maxHeight) ||
-            !readNumber(entry, "maxFps", MAX_SIDE, video.maxFps)) {
-            return false;
-        }
         const std::string codec = jsonStr(entry, "codec");
         if (codec == "hevc") {
             video.codec = VideoCodec::Hevc;
         } else if (codec != "h264") {
-            continue; // a newer viewer's
+            continue; // a newer viewer's, whatever else it says
+        }
+        if (!readNumber(entry, "maxWidth", MAX_SIDE, video.maxWidth) ||
+            !readNumber(entry, "maxHeight", MAX_SIDE, video.maxHeight) ||
+            !readNumber(entry, "maxFps", MAX_SIDE, video.maxFps)) {
+            return false;
         }
         if (out.videoCount < ViewerDescriptor::MAX_VIDEO) out.video[out.videoCount++] = video;
     }
