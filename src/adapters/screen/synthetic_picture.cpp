@@ -14,6 +14,7 @@ namespace {
 constexpr uint32_t REFERENCES = 4;
 constexpr uint32_t KEYFRAME_TIMES = 3; // the target of an ordinary frame
 constexpr uint32_t SMALLEST_FRAME = 64;
+constexpr uint32_t UNCHANGED_FRAME = 1'200; // the target at most, as the rest is
 constexpr std::array<uint8_t, 5> KEYFRAME_START{0, 0, 0, 1, 0x65}; // an H.264 IDR slice
 constexpr std::array<uint8_t, 5> FRAME_START{0, 0, 0, 1, 0x41};
 
@@ -21,7 +22,8 @@ uint32_t sizeOf(const PictureOrder& order) {
     // An encoder holds its target on average and never exactly.
     const uint32_t wander = 80 + order.frame * 7 % 41; // 80 to 120 percent
     const bool keyframe = order.kind == PictureOrderKind::Keyframe;
-    const uint64_t target = uint64_t{order.targetBytes} * (keyframe ? KEYFRAME_TIMES : 1);
+    uint64_t target = uint64_t{order.targetBytes} * (keyframe ? KEYFRAME_TIMES : 1);
+    if (order.kind == PictureOrderKind::Again) target = std::min<uint64_t>(target, UNCHANGED_FRAME);
     const uint64_t bytes = std::max<uint64_t>(target * wander / 100, SMALLEST_FRAME);
     return static_cast<uint32_t>(std::min<uint64_t>(bytes, order.maxBytes));
 }

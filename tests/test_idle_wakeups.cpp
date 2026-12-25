@@ -9,7 +9,10 @@
 //   3. DatagramReceiver::wake() immediately unblocks a long (30 s) receive().
 //   4. ReceiveWake::wake() immediately unblocks a blocking recvfrom() with no
 //      SO_RCVTIMEO on POSIX (and on Windows).
-//   5. The screen's two threads block with no stream, wake at once for one, block
+//   5. The controller port is its own: nobody binds it beside us on any address, and
+//      one that another program holds on one address is taken, said to be, and bound
+//      once it is free.
+//   6. The screen's two threads block with no stream, wake at once for one, block
 //      again when it is gone, and stop promptly.
 #include "adapters/client_adapter.h"
 #include "app/app_state.h"
@@ -308,6 +311,84 @@ void testReceiveWakeUnblocksBlockingRecvfrom() {
     if (sock != INVALID_SOCKET) closesocket(sock);
 }
 
+void testControllerPortAlone() {
+    TEST("the controller port is its own: no other socket takes it, on any address");
+    clearLogs();
+    uint16_t taken = 0;
+    const SOCKET squatter = bindLoopbackUdp(taken);
+    uint16_t ours = 0;
+    closesocket(bindLoopbackUdp(ours));
+    Config config;
+    config.udpPort = ours;
+    g_configStore = std::make_unique<ConfigStore>(config, nullptr);
+    CountingGamepad gamepad;
+    ClientAdapter client;
+    CaptureLog log;
+    SessionService svc(gamepad, client, log);
+    g_appRunning.store(true, std::memory_order_seq_cst);
+    std::thread receiver([&] { receiverThread(svc, client); });
+    EXPECT(waitFor([] { return g_listening.load(); }, 30s));
+    const auto takes = [ours](uint32_t address, bool reuse) {
+        const SOCKET other = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        const int on = reuse ? 1 : 0;
+        setsockopt(other, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&on), sizeof(on));
+        sockaddr_in to{};
+        to.sin_family = AF_INET;
+        to.sin_addr.s_addr = htonl(address);
+        to.sin_port = htons(ours);
+        const bool bound = bind(other, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == 0;
+        closesocket(other);
+        return bound;
+    };
+    EXPECT_TELLING(!takes(INADDR_LOOPBACK, false), "port " << ours);
+    EXPECT_TELLING(!takes(INADDR_ANY, false), "port " << ours);
+#ifdef _WIN32
+    // Where a socket that asks for reuse needs nobody's leave.
+    EXPECT_TELLING(!takes(INADDR_LOOPBACK, true), "port " << ours);
+    EXPECT_TELLING(!takes(INADDR_ANY, true), "port " << ours);
+#endif
+
+    const auto stop = [&receiver] {
+        g_appRunning.store(false, std::memory_order_seq_cst);
+        wakeReceiver();
+        receiver.join();
+    };
+    stop();
+
+    TEST("a port somebody holds on one address is taken, and said to be");
+    const auto set = [](uint16_t port) {
+        g_configStore->update([port](Config& c) {
+            c.udpPort = port;
+            return true;
+        });
+    };
+    set(taken);
+    g_appRunning.store(true, std::memory_order_seq_cst);
+    receiver = std::thread([&] { receiverThread(svc, client); });
+    const std::string said = "Failed to bind UDP port " + std::to_string(taken) + "; retrying";
+    EXPECT_TELLING(waitFor([&] { return logsContain(said); }, 30s),
+                   "listening " << g_listening.load() << " on " << taken);
+    EXPECT(!g_listening);
+
+    TEST("another port set meanwhile is bound without a restart");
+    clearLogs();
+    set(ours);
+    EXPECT(waitFor([] { return g_listening.load(); }, 30s));
+    EXPECT(logsContain("Listening on UDP port " + std::to_string(ours)));
+    stop();
+    set(taken);
+    g_appRunning.store(true, std::memory_order_seq_cst);
+    receiver = std::thread([&] { receiverThread(svc, client); });
+    EXPECT(waitFor([&] { return logsContain(said); }, 30s));
+
+    TEST("and it is bound once that program is gone");
+    closesocket(squatter);
+    EXPECT(waitFor([] { return g_listening.load(); }, 30s));
+    EXPECT(logsContain("Listening on UDP port " + std::to_string(taken)));
+    stop();
+    g_configStore.reset();
+}
+
 void testScreenThreadsBlockWithNoStream() {
     TEST("the screen's threads block with no stream, wake at once for one, and stop promptly");
     using namespace satellite::screen;
@@ -366,6 +447,7 @@ int main() {
         testDiscoveryIdleAndToggleWake();
         testDatagramReceiverWakeFromLongWait();
         testReceiveWakeUnblocksBlockingRecvfrom();
+        testControllerPortAlone();
         testScreenThreadsBlockWithNoStream();
         netShutdown();
         return 0;

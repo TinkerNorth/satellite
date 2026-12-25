@@ -170,11 +170,14 @@ SOCKET openReceiverSocket(int port, bool& bindErrorLogged) {
     }
     netDisableUdpConnReset(sock);
 
+    // Every path that binds the port comes here: the start, and each new try while another
+    // program holds it, which takes the port the dashboard says by then.
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(static_cast<uint16_t>(port));
     addr.sin_addr.s_addr = INADDR_ANY;
-    if (bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
+    if (!netClaimPortAlone(sock) ||
+        bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
         if (!bindErrorLogged) {
             logMsg(LogLevel::ERR, "receiver",
                    "Failed to bind UDP port " + std::to_string(port) + "; retrying");

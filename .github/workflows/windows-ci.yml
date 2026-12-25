@@ -13,9 +13,14 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# The build with its tests and clang-tidy run beside each other, because one after the
+# other they left a slow runner no room. The run of 24 December 2026 that the 45 minutes
+# cut: build 21.0 minutes, clang-tidy 20.6, and the tests stopped after 2.5. The steps
+# after the tests take 2 on any run. Apart, a runner as slow as that one takes about 30
+# minutes for the first job and 23 for the second.
 jobs:
-  ci:
-    name: Build, test, lint, format (windows)
+  build:
+    name: Build and test (windows)
     runs-on: windows-2022
     timeout-minutes: 45
 
@@ -31,18 +36,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-
-      # The gate lives in scripts/check-format.sh, which installs the
-      # clang-format scripts/tools.sh pins (hash-checked PyPI wheels), so the
-      # three CI workflows and both ci-local scripts run one formatter over
-      # one file set.
-      - name: clang-format (check only)
-        run: bash scripts/check-format.sh
 
       # MinGW-w64 toolchain (matches the local build documented in
       # docs/ARCHITECTURE.md and the -mwindows / -static link flags in
@@ -92,23 +85,10 @@ jobs:
         shell: msys2 {0}
         run: cmake --build --preset windows-mingw -j "$(nproc)"
 
-      # clang-tidy 23.1.4 (pinned in scripts/tools.sh) with the shared
-      # .clang-tidy over every first-party translation unit this lane
-      # configured; any finding fails the job.
-      - name: clang-tidy
-        env:
-          TIDY_EXPORT_FIXES: ${{ runner.temp }}/tidy-fixes
-        run: bash scripts/check-tidy.sh build
-
-      - name: Upload clang-tidy's suggested fixes
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: tidy-fixes-windows
-          path: ${{ runner.temp }}/tidy-fixes
-          retention-days: 7
-
       - name: Run tests
+        # The runner has AES, so a skipped AES-256-GCM vector fails the run.
+        env:
+          SATELLITE_TEST_CPU_HAS_AES: "1"
         shell: msys2 {0}
         run: ctest --preset windows-mingw
 
@@ -167,3 +147,82 @@ jobs:
           retention-days: 14
           # A missing binary is a failed lane, not a warning annotation.
           if-no-files-found: error
+
+  # clang-tidy reads the compile database and the response files that configuring
+  # writes, and nothing the build makes.
+  lint:
+    name: Lint and format (windows)
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # The gate lives in scripts/check-format.sh, which installs the
+      # clang-format scripts/tools.sh pins (hash-checked PyPI wheels), so the
+      # three CI workflows and both ci-local scripts run one formatter over
+      # one file set.
+      - name: clang-format (check only)
+        run: bash scripts/check-format.sh
+
+      # As in the build above, so both read the same compiler and headers.
+      - name: Set up MSYS2 / MinGW-w64
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-make
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-openssl
+            mingw-w64-x86_64-opus
+
+      - name: Configure (Release, preset windows-mingw)
+        shell: msys2 {0}
+        run: cmake --preset windows-mingw
+
+      # clang-tidy 23.1.4 (pinned in scripts/tools.sh) with the shared
+      # .clang-tidy over every first-party translation unit this lane
+      # configured; any finding fails the job.
+      - name: clang-tidy
+        env:
+          TIDY_EXPORT_FIXES: ${{ runner.temp }}/tidy-fixes
+        run: bash scripts/check-tidy.sh build
+
+      - name: Upload clang-tidy's suggested fixes
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tidy-fixes-windows
+          path: ${{ runner.temp }}/tidy-fixes
+          retention-days: 7
+
+  # The check main's protection asks for by name: both jobs above, and neither skipped.
+  ci:
+    name: Build, test, lint, format (windows)
+    needs: [build, lint]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Both jobs passed
+        env:
+          BUILD: ${{ needs.build.result }}
+          LINT: ${{ needs.lint.result }}
+        run: |
+          echo "build and test: ${BUILD}; lint and format: ${LINT}"
+          test "${BUILD}" = success && test "${LINT}" = success

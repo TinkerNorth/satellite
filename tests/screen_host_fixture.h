@@ -53,8 +53,46 @@ struct QuietClient : IClientPort {
     void sendPointerRefused(const SessionEndpoint&, uint8_t) override {}
 };
 
+// Which of the media lane's two threads this is, known by what only they call.
+enum class LaneThread : uint8_t { None, Sender, Receiver };
+inline thread_local LaneThread laneThread = LaneThread::None;
+
+// The real socket, which marks the threads that use it.
+class MarkingSocket final : public IMediaSocket {
+  public:
+    std::atomic<uint64_t> sends{0};
+    std::atomic<uint64_t> receives{0};
+
+    bool open(uint16_t port, std::string& error) override { return inner_.open(port, error); }
+    uint16_t port() const noexcept override { return inner_.port(); }
+    void stopReceiving() override { inner_.stopReceiving(); }
+    void close() override { inner_.close(); }
+    ReceiveOutcome receive(std::span<uint8_t> into, IncomingDatagram& out) noexcept override {
+        laneThread = LaneThread::Receiver;
+        receives++;
+        return inner_.receive(into, out);
+    }
+    SendOutcome send(std::span<const OutgoingDatagram> run) noexcept override {
+        laneThread = LaneThread::Sender;
+        sends++;
+        return inner_.send(run);
+    }
+    bool waitForRoom(std::chrono::microseconds limit) noexcept override {
+        return inner_.waitForRoom(limit);
+    }
+    std::optional<size_t> unsentBytes() const noexcept override { return inner_.unsentBytes(); }
+    void setSendBuffer(size_t bytes) noexcept override { inner_.setSendBuffer(bytes); }
+    size_t sendBufferBytes() const noexcept override { return inner_.sendBufferBytes(); }
+
+  private:
+    UdpMediaSocket inner_;
+};
+
 struct KeptLog : ILogPort {
+    std::atomic<uint32_t> fromTheLane{0};
+
     void logMsg(LogLevel, const std::string&, const std::string& message) override {
+        if (laneThread != LaneThread::None) fromTheLane++;
         const std::lock_guard<std::mutex> lock(mutex_);
         lines_ += message + '\n';
     }
@@ -279,7 +317,7 @@ struct ScreenHostFixture {
     ListedApps apps;
     ListedCast cast;
     HeldAwake keepAwake;
-    UdpMediaSocket socket;
+    MarkingSocket socket;
     ScreenEpoch epoch{41};
     std::atomic<bool> allowed{true};
     std::atomic<uint16_t> port{0};

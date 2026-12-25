@@ -67,11 +67,17 @@ In scope:
   are never the session's keys. One thread numbers and seals everything a
   stream sends, so a nonce is never used twice under a key. A datagram is read
   only after its stream id, its replay window and its tag were checked, and
-  what fails is counted and dropped with no answer. A forged or replayed
-  datagram cannot move a stream to another address: only the newest
-  authenticated one does. Until such a datagram arrived, the only thing sent is
-  a knock of 32 bytes, for 5 seconds, to the address the authenticated request
-  came from, so the lane is no use for amplification. A stream needs a paired
+  what fails is counted and dropped with no answer. Picture, sound and every
+  answer go only to an address that proved it receives: it returned the
+  unguessable token of a probe that was sent to it in the last two seconds,
+  inside a sealed datagram. So neither a forged or replayed datagram, nor a genuine one sent on
+  from another address, nor a paired device that forges its own source address
+  can turn a stream on somebody else. Before the proof the only thing sent is a
+  probe of 40 bytes: to the address the authenticated request came from, for 5
+  seconds, and to any other address never more bytes than an authenticated
+  datagram brought from it, so the lane is no use for amplification. Someone who
+  can read and send on the path itself can still pass on the sealed datagrams, as
+  any router does, and can stop them. A stream needs a paired
   device with a session that was granted the screen, and ends with it. A picture
   that such a device sends to a Cast device is sent by the PC and outlives the
   session; it stops when the operator stops it, kicks or unpairs the device

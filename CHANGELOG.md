@@ -39,6 +39,13 @@ to 5 are unchanged.
 - A device that pairs again through the operator's approval loses the session it had
   under its old key when it collects the new one, as it already did with the PIN.
 
+### Fixed
+
+- **Windows: the controller port is Satellite's alone.** A program that already held
+  the UDP port (9876 by default) on one of the PC's addresses kept it beside Satellite
+  and could receive the controllers' packets. Satellite now treats the port as taken,
+  shows that it is not listening, and binds it once it is free.
+
 ### Clarified
 
 - The heartbeat reports whether the virtual controller bus is open. With no active

@@ -1453,7 +1453,7 @@ or encoder fails, the TV is lost or says it cannot play, or the person at the TV
 leaves the receiver (`stopped`). The device being removed ends it too (`stopped`):
 the operator disconnects or unpairs it, or it unpairs itself. A stream of its own ends
 `sessionClosed` then, and `ended` says `stopped`, for the picture on the Cast device.
-Every other way its session ends, a rebind of UDP 9876 included, leaves the TV
+Every other way its session ends leaves the TV
 playing.
 
 A write that names the Cast device the picture is already on leaves it there, and it
@@ -1866,9 +1866,9 @@ lane test against this one file, so two implementations that pass agree byte for
 - HTTPS requests do NOT refresh UDP liveness (they prove the wrong path).
 - A stream on the screen port has its own liveness and never refreshes the session's:
   the session lives by its heartbeats on 9876, with or without a picture. A session
-  that ends by any door (DELETE, kick, unpair, replacement, reap, shutdown, a rebind
-  of the UDP port) ends the streams it was viewing, reason `sessionClosed` or
-  `shutdown`; the app keeps running.
+  that ends by any door (DELETE, kick, unpair, replacement, reap, shutdown) ends
+  the streams it was viewing, reason `sessionClosed` or `shutdown`; the app keeps
+  running.
 
 ## Admin API (loopback 9877, no auth, operator surface)
 

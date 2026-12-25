@@ -51,7 +51,15 @@ enum class PictureOrderKind : uint8_t {
     Next,     // predicts from the frame before; waits for the picture to change
     Repair,   // predicts from `refFrame`; made at once
     Keyframe, // made at once
-    Again,    // predicts from the frame before; made at once, changed or not
+    // The last picture once more, as a new frame that predicts everything from the
+    // frame before it. A decoder that returns a picture only when later ones come needs
+    // it to show the last change of a screen that stopped, so a pipeline keeps what it
+    // last captured for as long as it runs and gives it whenever this is asked, at once,
+    // whatever the screen does. `capturedAt` stays that picture's. Where nothing moved
+    // the frame is a few datagrams: an encoder that would refine a still picture with
+    // the bits it is allowed is held back from it. tests/picture_port_duties.h holds
+    // every adapter to this.
+    Again,
 };
 
 struct PictureOrder {

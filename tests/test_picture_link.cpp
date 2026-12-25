@@ -238,6 +238,16 @@ void testOwedThroughRefusals() {
     }
     const auto owed = link.owed(PictureLink::Clock::now());
     EXPECT(owed && owed->waited >= 30ms);
+
+    TEST("owed: it is the encoder that answered so, and a keyframe asked later is the screen's");
+    EXPECT(owed && owed->stage == PictureStage::Encode);
+    link.offer(orderFor(1, PictureOrderKind::Keyframe));
+    link.onPicture(encoded(need(link.takeOrder(true)), Bytes(10)));
+    EXPECT(link.answer() == PictureLink::Answer::Picture);
+    EXPECT(!link.owed(PictureLink::Clock::now()));
+    link.offer(orderFor(2, PictureOrderKind::Keyframe));
+    const auto next = link.owed(PictureLink::Clock::now());
+    EXPECT(next && next->stage == PictureStage::Capture);
 }
 
 void testUnblockedWhileWithdrawn() {

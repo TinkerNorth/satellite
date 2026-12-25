@@ -76,6 +76,9 @@ jobs:
         run: bash scripts/check-tidy.sh build
 
       - name: Run tests
+        # The runner has AES, so a skipped AES-256-GCM vector fails the run.
+        env:
+          SATELLITE_TEST_CPU_HAS_AES: "1"
         run: ctest --preset release
 
       # The unprivileged ctest pass above skips uinput_smoke (it cannot open
@@ -129,6 +132,9 @@ jobs:
         run: cmake --build --preset release -j "$(nproc)"
 
       - name: Run tests
+        # The runner has AES, so a skipped AES-256-GCM vector fails the run.
+        env:
+          SATELLITE_TEST_CPU_HAS_AES: "1"
         run: ctest --preset release
 
   fuzz:

@@ -105,6 +105,7 @@ void PictureLink::give(Answer answer) noexcept {
     // A keyframe that cannot be sent is owed still, or an encoder that only ever gives
     // such ones would never be found out.
     if (answer == Answer::Picture) keyframeAskedAt_.store(0, std::memory_order_release);
+    keyframeRefused_.store(answer != Answer::Picture, std::memory_order_release);
     takenAt_.store(0, std::memory_order_release);
     answer_.store(static_cast<uint8_t>(answer), std::memory_order_seq_cst);
     if (sender_.wake != nullptr) sender_.wake(sender_.target);
@@ -171,7 +172,10 @@ void PictureLink::offer(const PictureOrder& order) noexcept {
     const bool keyframe = order.kind == PictureOrderKind::Keyframe;
     // Before the order stands: its answer may come before offer returns.
     const bool asks = keyframe && keyframeAskedAt_.load(std::memory_order_acquire) == 0;
-    if (asks) keyframeAskedAt_.store(ticksNow(), std::memory_order_release);
+    if (asks) {
+        keyframeRefused_.store(false, std::memory_order_release);
+        keyframeAskedAt_.store(ticksNow(), std::memory_order_release);
+    }
     if (!orders_.offer(order)) {
         if (asks) keyframeAskedAt_.store(0, std::memory_order_release);
         return;
@@ -212,7 +216,9 @@ std::optional<PictureLink::Owed> PictureLink::owed(Clock::time_point now) const 
     }
     const int64_t askedAt = keyframeAskedAt_.load(std::memory_order_acquire);
     if (askedAt == 0) return std::nullopt;
-    return Owed{now - Clock::time_point{Clock::duration(askedAt)}, PictureStage::Capture};
+    const bool refused = keyframeRefused_.load(std::memory_order_acquire);
+    return Owed{now - Clock::time_point{Clock::duration(askedAt)},
+                refused ? PictureStage::Encode : PictureStage::Capture};
 }
 
 } // namespace satellite::screen

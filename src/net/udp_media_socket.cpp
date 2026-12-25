@@ -123,7 +123,7 @@ ReceiveOutcome UdpMediaSocket::receive(std::span<uint8_t> into, IncomingDatagram
                  reinterpret_cast<sockaddr*>(&from), &length);
     if (closing_.load(std::memory_order_seq_cst)) {
         // stopReceiving waits for this, and this thread touches the socket no more.
-        wake_.disarm();
+        wake_.leave();
         return ReceiveOutcome::Closing;
     }
     if (received >= 0) {

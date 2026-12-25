@@ -117,7 +117,7 @@ inline void netSleepMs(unsigned ms) { std::this_thread::sleep_for(std::chrono::m
 // Fill `buf` with this host's short name. Returns true on success.
 inline bool netGetHostname(char* buf, std::size_t len) {
 #ifdef _WIN32
-    DWORD sz = static_cast<DWORD>(len);
+    auto sz = static_cast<DWORD>(len);
     return ::GetComputerNameA(buf, &sz) != 0;
 #else
     return ::gethostname(buf, len) == 0;

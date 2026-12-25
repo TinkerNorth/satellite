@@ -51,6 +51,8 @@ Json configFixture() {
                    {"list", {{{"senderIP", SECRETS[3]}, {"kept", 1}}}},
                    {"hmacProof", SECRETS[6]}};
     for (const char* key : DIAGNOSTICS_FORBIDDEN_KEYS) j["everyKey"][key] = SECRETS[6];
+    // As a write of the screen holds it.
+    j["everyKey"]["viewer"] = {{"port", 40000}, {"salt", SECRETS[6]}};
     return j;
 }
 

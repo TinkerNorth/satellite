@@ -1501,23 +1501,26 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(${lane_test} PRIVATE Threads::Threads)
     endforeach()
 
-    # The screen's owner over the same lane, with the real session service.
-    satellite_add_pure_test(test_screen_service
-        tests/test_screen_service.cpp
-        src/app/screen_host.cpp
-        src/app/screen_service.cpp
-        ${SATELLITE_SCREEN_LANE_SOURCES}
-        ${SATELLITE_SCREEN_ADAPTER_SOURCES}
-        src/net/receive_wake.cpp
-        src/net/media_crypto.cpp
-        src/adapters/audio/opus_codec.cpp
-        src/adapters/screen/gf_kernel.cpp
-        ${SATELLITE_CORE_SOURCES}
-    )
-    satellite_use_platform_headers(test_screen_service)
-    satellite_link_opus(test_screen_service)
-    satellite_link_sodium(test_screen_service)
-    target_link_libraries(test_screen_service PRIVATE Threads::Threads)
+    # The screen's owner over the same lane, with the real session service; and the lane's
+    # two threads under it, counted.
+    foreach(service_test IN ITEMS test_screen_service test_screen_hot_threads)
+        satellite_add_pure_test(${service_test}
+            tests/${service_test}.cpp
+            src/app/screen_host.cpp
+            src/app/screen_service.cpp
+            ${SATELLITE_SCREEN_LANE_SOURCES}
+            ${SATELLITE_SCREEN_ADAPTER_SOURCES}
+            src/net/receive_wake.cpp
+            src/net/media_crypto.cpp
+            src/adapters/audio/opus_codec.cpp
+            src/adapters/screen/gf_kernel.cpp
+            ${SATELLITE_CORE_SOURCES}
+        )
+        satellite_use_platform_headers(${service_test})
+        satellite_link_opus(${service_test})
+        satellite_link_sodium(${service_test})
+        target_link_libraries(${service_test} PRIVATE Threads::Threads)
+    endforeach()
 
     add_executable(test_idle_wakeups
         tests/test_idle_wakeups.cpp

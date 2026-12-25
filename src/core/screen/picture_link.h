@@ -138,7 +138,8 @@ class PictureLink final : public IPictureSink {
     std::optional<Failure> failure() const noexcept;
     // How long the pipeline has owed an answer: since it took an order, which it does
     // to encode, or since a keyframe was asked for that could be sent, which it need
-    // not wait for the screen to make. Nothing while neither is so or the screen is
+    // not wait for the screen to make: the encoder's if it answered, with what cannot be
+    // sent, and the capture's until then. Nothing while neither is so or the screen is
     // blocked.
     struct Owed {
         Clock::duration waited{};
@@ -155,9 +156,10 @@ class PictureLink final : public IPictureSink {
     Wake sender_;
     std::atomic<uint8_t> answer_{0};
     std::atomic<bool> blocked_{false};
-    std::atomic<int64_t> keyframeAskedAt_{0}; // steady clock ticks; 0: none is asked for
-    std::atomic<int64_t> takenAt_{0};         // of the order the pipeline holds; 0: none
-    std::atomic<uint8_t> failedStage_{0};     // PictureStage + 1; 0: it has not
+    std::atomic<int64_t> keyframeAskedAt_{0};  // steady clock ticks; 0: none is asked for
+    std::atomic<bool> keyframeRefused_{false}; // it was answered, with one that cannot be sent
+    std::atomic<int64_t> takenAt_{0};          // of the order the pipeline holds; 0: none
+    std::atomic<uint8_t> failedStage_{0};      // PictureStage + 1; 0: it has not
     std::atomic<int64_t> failedCode_{0};
     std::atomic<bool> gaveUp_{false};
     uint32_t orderMaxBytes_ = 0; // the pipeline's own, of the order it holds

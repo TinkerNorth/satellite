@@ -8,6 +8,7 @@
 #include "adapters/screen/synthetic_sound.h"
 #include "net/screen_lanes.h"
 #include "net/udp_media_socket.h"
+#include "picture_port_duties.h"
 #include "screen_lane_viewer.h"
 #include "test_util.h"
 
@@ -320,6 +321,50 @@ void testSlowViewer() {
     EXPECT_EQ(w.viewer.wrongFrames.load(), 0U);
 }
 
+void testStillDuty() {
+    TEST("the synthetic picture gives its last picture again, small and from the frame before");
+    SyntheticPicture picture;
+    picture.setStill(true);
+    OneOrderSink sink;
+    EXPECT(picture.start({{VideoCodec::H264, 1280, 720, 60}, 30'000'000, 4 * 1024 * 1024}, sink)
+               .started);
+    expectTheLastPictureAgain(picture, sink);
+    picture.stop();
+}
+
+void testStillPicture() {
+    TEST("a decoder that holds two pictures back shows the last change of a screen that stops");
+    Host host;
+    Watched w(host, 95);
+    w.viewer.holdsBack = 2;
+    host.show(95);
+    EXPECT(waitUntil([&] { return w.viewer.frames >= 30; }));
+    host.picture.setStill(true);
+    // The PC goes still only when the picture left the decoder, so IDLE is the proof.
+    const uint32_t idles = w.viewer.idles;
+    EXPECT(waitUntil([&] { return w.viewer.idles >= idles + 5; }));
+    const uint32_t newest = w.viewer.newestFrame;
+    EXPECT_TELLING(w.viewer.shown + 2 >= newest && w.viewer.shown > 0,
+                   w.viewer.shown << " shown of " << newest);
+    EXPECT_EQ(w.viewer.idleFrame.load(), newest);
+    EXPECT_EQ(w.viewer.wrongFrames.load(), 0U);
+
+    TEST("a viewer with no decoder at all is sent sixteen repeats, and then IDLE");
+    Watched blind(host, 96);
+    host.picture.stop();
+    host.picture.setStill(false);
+    blind.viewer.neverDecodes = true;
+    host.show(96);
+    EXPECT(waitUntil([&] { return blind.viewer.frames >= 30; }));
+    host.picture.setStill(true);
+    EXPECT(waitUntil([&] { return blind.viewer.repeats >= 16; }));
+    EXPECT(settles(blind.viewer.frames, 200ms));
+    EXPECT_EQ(blind.viewer.repeats.load(), 16U);
+    const uint32_t after = blind.viewer.idles;
+    EXPECT(waitUntil([&] { return blind.viewer.idles >= after + 3; }));
+    host.picture.stop();
+}
+
 void testLoss() {
     TEST("light loss: parity rebuilds frames and nothing wrong is shown");
     Host host;
@@ -566,6 +611,8 @@ int main() {
         testStrangeAddress();
         testNoReports();
         testSlowViewer();
+        testStillDuty();
+        testStillPicture();
         testSound();
         testTable();
         testPortAlone();

@@ -116,7 +116,7 @@ Outside what the cold path changes under `service.state` (its own state and what
 | Topology | Reserved; no thread has it | | |
 | Other | A thread that names no role: the test harness's main thread, the bench's setup | | |
 
-Law 1 covers the datagram steps. The receive thread's setup and teardown are outside it: `receiverThread` arms `ReceiveWake` (an [untracked mutex](#untracked-mutexes)) around the loop, and when the loop ends at shutdown `stopListening` calls `closeAllSessions`, which is a topology change that takes `service.topology` and `service.state`, and joins the maintenance thread.
+Law 1 covers the datagram steps. The receive thread's setup and teardown are outside it: `receiverThread` arms `ReceiveWake` (`receive.wake`) around the loop, and when the loop ends at shutdown `stopListening` calls `closeAllSessions`, which is a topology change that takes `service.topology` and `service.state`, and joins the maintenance thread.
 
 The HIDMaestro helper is a process of its own, outside these roles. Its device watch runs two threads there, one that looks at each pad's devnodes every 500 ms and one that beats each pad's heartbeat every 250 ms with no Plug and Play call, so a watcher stuck in one is not taken for a dead helper; a look that has not finished for 1.5 s is not trusted. satellite.exe shares nothing with them but each pad's block, which it maps read-only and reads on the maintenance tick as a seqlock copy, without a lock. The helper also removes each unplugged controller on a thread of its own and answers the unplug at once, so a removal that Windows makes wait holds up no other request. See [The device watch](ARCHITECTURE.md#the-device-watch).
 
@@ -143,6 +143,7 @@ Every lock the process shares is a `TrackedMutex` (`core/tracked_mutex.h`) under
 | `pairing.requests` | `net/pairing.cpp` | The pending pair requests | Short sections; the new-request listener runs outside it | HttpClient (submit, poll), HttpAdmin (list, accept, deny), Background (the dashboard tick), Gui (announce) |
 | `pairing.pin` | `net/pin_rotation.cpp` | The current and previous PIN, the rotation time, the failure count | PIN compare and rotation | HttpClient (verify), HttpAdmin (the PIN status route), Background (the dashboard tick) |
 | `screen.state` | `ScreenService::mutex_` (`app/screen_service.cpp`) | The screen's state, the streams' table, the apps' and devices' numbers, the worker's queue | Short sections. Never a port's call, a join, a send or a call into `SessionService` | HttpClient and HttpAdmin (the screen routes and every way a session ends), ScreenWorker, Maintenance (a reaped session), and the shutdown path. Not ScreenSend, ScreenReceive or Receive. |
+| `receive.wake` | `ReceiveWake::mtx_` (`net/receive_wake.cpp`), one for each of the two UDP sockets | The socket a stop pokes to get its receive thread out of the system | The pokes, for a second at most, until the thread says it has left; it says so through a semaphore, without the lock | The controller port's receive thread, to arm and disarm around its loop; the shutdown path; ScreenWorker, which opens and closes the screen's socket. Not ScreenReceive. |
 | `machine.id` | `net/machine_id.cpp` | The cached machine id | The file read or write of the first call, once per process | Background (the discovery beacon and the mDNS responder) |
 | `uinput.devices` | Linux `GamepadAdapter::mtx_` | The worker maps, the callbacks, lifecycle bookkeeping | Short sections; device creation and destruction and the reader's join run outside it | Whoever holds `service.topology` while plugging, and the reader threads, to copy the rumble callback |
 | `machid.devices` | macOS `MacHidGamepadAdapter::mtx_` | Slot lifecycle bookkeeping (plug/unplug/quarantine); hot-path submits read the fixed `SlotTable` with atomics and take no lock (pinned by `tests/test_mac_hid_lockfree.cpp`) | Short lifecycle sections only | Whoever holds `service.topology` |
@@ -157,7 +158,6 @@ A few small mutexes are plain `std::mutex` and are not in the statistics. Each g
 
 | mutex | guards | taken by |
 | --- | --- | --- |
-| `ReceiveWake::mtx_` (`net/receive_wake.cpp`) | The socket the shutdown path pokes to wake the receive loop | The receive thread, to arm and disarm around the loop; the thread that stops the app, to wake it |
 | `UpdateService::timerMtx_` | The update timer's interruptible sleep | The update timer and `stop()` |
 | `ControllerDbService::wakeMtx_` | The controller database worker's interruptible wait and its "check now" flag | The worker, `requestCheck()` and `stop()` |
 | `GuardWorker::mtx_` (`audio_guard_worker.h`) | The snapshot request and reply between the plug thread and the guard's worker | The plug thread, which waits at most 2 s on its condition, and the worker |

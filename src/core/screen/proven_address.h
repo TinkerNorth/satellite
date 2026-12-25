@@ -64,7 +64,7 @@ class ProvenAddress {
     };
     // Every PROBE that can be answered still: a knock every 50 ms and an answer every
     // 50 ms, for as long as a token lasts, and two series of path probes.
-    static constexpr size_t TOKENS = 2 * TOKEN_LASTS_US / PROBE_EVERY_US + 2 + 2 * 4;
+    static constexpr size_t TOKENS = 2 * TOKEN_LASTS_US / PROBE_EVERY_US + 2 + size_t{2} * 4;
 
     MediaAddress offered_;
     std::optional<MediaAddress> proven_;

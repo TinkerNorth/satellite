@@ -81,6 +81,9 @@ jobs:
         run: bash scripts/check-tidy.sh build
 
       - name: Run tests
+        # The runner has AES, so a skipped AES-256-GCM vector fails the run.
+        env:
+          SATELLITE_TEST_CPU_HAS_AES: "1"
         run: ctest --preset release
 
       - name: Verify .app bundle layout

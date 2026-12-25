@@ -252,6 +252,10 @@ class LaneViewer {
     std::atomic<bool> quiet{false}; // sends nothing: a viewer that went away
     std::atomic<bool> neverReports{false};
     std::atomic<uint64_t> decodeTakesUs{3'000};
+    std::atomic<uint32_t> holdsBack{0}; // pictures its decoder returns only as later ones come
+    std::atomic<bool> neverDecodes{false};
+    std::atomic<uint32_t> shown{0};          // the newest picture that left the decoder
+    std::atomic<uint32_t> repeats{0};        // frames too small to show a change
     std::atomic<uint32_t> waiting{0};        // the most in the decoder as a picture left it,
                                              // since the test last wrote 0 here
     std::atomic<uint32_t> keyframesAsked{0}; // reports that asked for one
@@ -310,6 +314,8 @@ class LaneViewer {
         uint64_t pingDueUs = 0;
         while (!stopping_) {
             model_.decodeUs = decodeTakesUs;
+            model_.holdBack(holdsBack, true);
+            model_.decodes = !neverDecodes;
             for (int i = 0; i < 64; i++) {
                 std::optional<Bytes> datagram = socket_.receive();
                 if (!datagram) break;
@@ -329,6 +335,7 @@ class LaneViewer {
     void reportIfDue() {
         if (ends != 0) return;
         const auto report = model_.tick(nowUs());
+        shown = model_.newestLeft();
         waiting = std::max<uint32_t>(waiting, std::exchange(model_.mostWaitingAsOneLeft, 0));
         if (report && !neverReports) {
             if (report->needKeyframe) keyframesAsked++;
@@ -359,6 +366,7 @@ class LaneViewer {
             if ((video->header.flags & VIDEO_FLAG_KEYFRAME) != 0 && video->header.shard == 0) {
                 keyframes++;
             }
+            if (video->header.frameBytes < 2'000 && video->header.shard == 0) repeats++;
         } else if (const auto audio = decodeAudio(inner)) {
             if (soundSeq_ != 0 && audio->header.seq != soundSeq_ + 1) soundGaps++;
             soundSeq_ = audio->header.seq;

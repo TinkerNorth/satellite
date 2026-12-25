@@ -2210,7 +2210,14 @@ Neither lane thread allocates, logs or takes a lock for a frame or a datagram. A
 refused datagram is counted by reason. With no stream both block in the system, the
 send thread without a time limit. While a stream is live the send thread sleeps until
 the next thing that is due, for 500 ms at most so the watch can see it turn. A flight
-leaves in one burst, data first, in batches of 32 datagrams.
+leaves in one burst, data first, in batches of 32 datagrams. `test_screen_hot_threads`
+counts every allocation, every release and every log line on the two threads while a
+picture, sound, loss and repairs are in full flow, and holds the count at zero.
+
+Sound and what the viewers said are served between two batches of a flight, 16 messages
+at most each time, and 64 at most in a pass, so one viewer that floods the lane does not
+hold up the others. A sound packet therefore waits for one batch of 32 datagrams, plus
+10 ms at most when the socket has no room.
 
 ### The stream table
 
@@ -2221,10 +2228,34 @@ were in (`PassCount`), checked on the worker's next look, so nothing ever waits 
 them. The send thread finds a new picture by its serial, which no two pictures of a
 run share.
 
-A stream sends to the address of the authenticated datagram with the highest packet
-number. The receive thread passes the address with each datagram it opened, and the
-send thread takes it only with a number above the newest it has seen. Until there is
-one, the only thing sent is the small knock, to the address the PUT came from.
+A stream sends to its proven address and to no other. `ProvenAddress` holds the
+contract's rule: an address is proven when a PROBE_ACK comes from it with the token of
+a PROBE that was sent there in the last 2 s, and each token counts once. Until then the
+only thing sent is the unpadded PROBE of 40 bytes: to the address the PUT came from
+every 50 ms for 5 s, and to any other address one for an authenticated datagram that is
+the newest and at least as large, every 50 ms at most, so an address that proves nothing
+is never sent more bytes than came from it. A viewer whose address changes is followed
+as soon as the new one answers; the size of the path is then probed again.
+
+The tokens are a keyed hash of a counter under a key drawn for the stream, so the send
+thread makes one without a call to the system's random source.
+
+### Leaving the socket
+
+The controller orders the next frame only when the flight before has left the PC, and
+only the socket can say so. Each system says it in its own way:
+
+| System | A flight has left when | Seen |
+|---|---|---|
+| Linux | `SIOCOUTQ` is down to what was given to the socket after it. The count includes the kernel's overhead for each datagram, so it errs towards waiting | In a run against an address of the network that nobody has |
+| macOS | `SO_NWRITE`, read the same way | On loopback, which never fills |
+| Windows | The socket can be written to: Winsock has no count for UDP, and a full buffer answers `WSAEWOULDBLOCK` | On loopback |
+
+While it has not left, the send thread looks again every 2 ms. The socket never blocks.
+Its send buffer follows the streams: two flights of the current size each, 128 KB at
+least, asked for again when it is too small or four times too large. A buffer that is
+full for 10 ms drops the rest of the batch and counts it in `datagramsNotSent`.
+`sendBufferBytes` in `GET /api/screen` is what the system granted.
 
 ### The service
 
@@ -2236,15 +2267,26 @@ released.
 It implements `IScreenSessionsPort`, through which `SessionService` tells it, outside
 its own locks, that sessions ended or a grant was lost. Every way a session ends
 arrives there: its own DELETE, a kick, an unpair from either side, a new pairing, a
-replacement without the screen, the reaper, a rebind of the UDP port and shutdown.
+replacement without the screen, the reaper and shutdown.
 `SessionEnding` says which. It is the port's own word and not a close reason of the
 wire, which has none for a device that went silent.
+
+Each grant of the screen has a number, and the news of an ended session carries it. The
+news travels outside the locks, so it can arrive after the same device has opened a new
+session and a new stream; news of a grant older than the one the device holds changes
+nothing.
+
+A sound that cannot be captured ends a stream that carries sound alone with
+`captureFailed`. A stream with a picture keeps it, and the state says that no sound
+plays. The next write that asks for sound tries again. Why it failed is in
+`soundUnavailable` for the operator; the log gets the platform's code and none of its
+words, which can name an app or a file.
 
 | How the session ended | Its streams | A picture it sent to a Cast device |
 |---|---|---|
 | Closed or replaced, paired again, timed out, the grant lost | END `sessionClosed` | Plays on: the PC is its sender |
 | Kicked by the operator, or unpaired from either side | END `sessionClosed` | Stops with `stopped` |
-| All at once: shutdown, or a rebind of the UDP port | END `shutdown` | Plays on, until the service itself stops |
+| All at once, at shutdown | END `shutdown` | Plays on, until the service itself stops |
 
 The operator's stop, the `allowScreen` switch and the end of the service stop
 everything wherever it is, with `stopped`, `disabledByHost` and `shutdown`.
@@ -2288,6 +2330,9 @@ one owner at a time.
 | `core/screen/path_estimator` | What the viewer's reports say about the path |
 | `core/screen/rate_control` | The bitrate, and the parity in a flight |
 | `core/screen/send_controller` | What the next frame is, and what answers a gap |
+| `core/screen/frame_schedule` | When a frame may be ordered: `report_watch`, `viewer_pace` and `still_picture` over the controller |
+| `core/screen/proven_address` | Where a stream may be sent, and which address gets a PROBE |
+| `core/screen/sound_route.h` | Where the sound goes when the picture moves, stops or is lost |
 | `core/screen/stream_life` | One stream from its offer to its last END |
 | `core/screen/stream_params` | Codec, size, rate, cipher and report interval for a viewer |
 | `core/screen/stream_headers` | Whether a keyframe says that no picture is reordered; for the picture adapters and their tests, never on the lane |
@@ -2324,7 +2369,25 @@ each tail.
 | A keyframe that never arrived | the next one gets half the bytes, down to a 32nd | A buffer that carries every ordinary frame can be too short for a keyframe's burst, and the same burst again would be lost again |
 
 A loss reported while the path shows a queue is that queue overflowing. It lowers
-the bitrate and is not counted for parity.
+the bitrate and is not counted for parity. What a queue explained is forgotten 250 ms
+after it was last seen, so loss that stays when the queue is gone is answered by parity
+even when no frame completes to say so.
+
+### When a frame is ordered
+
+`FrameSchedule` asks four rules in this order, and the first that says no wins:
+
+| Rule | Numbers | Reason |
+|---|---|---|
+| Reports come | none for 250 ms and a round trip: no frame is ordered. The first report after that brings a frame that predicts from one the viewer has, or a keyframe | Without reports nobody knows what the path does. Until a report measured the round trip, the proof of the address did |
+| The viewer keeps up | none while BEHIND is on. After it the interval is what the decoder took, a frame a second at the slowest, and it comes a tenth closer to the stream's own after 2 s in time; a step that turns BEHIND on again is taken back, and the wait doubles to 32 s at most | A decoder slower than the stream collects frames, and each one it holds is delay |
+| The controller has one | its spacing of keyframes and refused frames | See above |
+| The picture is still | the same picture again until `ackFrame` reaches the frame that showed the last change, 16 times at most. The first comes after one and a half intervals | A decoder may hold a picture until later ones arrive. Half an interval more, so that a frame a little late is not held up by a repeat |
+
+An encoder that returns nothing, or a frame too large to send, is asked for a keyframe
+again, a little later each time and, when it was too large, at half the size. After 8 in
+a row the stream ends with `encoderFailed`. What a frame may measure at most never
+moves: only the size asked for does.
 
 ### Bitrate
 
@@ -2349,7 +2412,9 @@ encoder.
 | Climb limit | 60% of the capacity | A flight then takes at most 60% of its interval, which leaves room for a repair and for sound |
 
 The rate does not climb before the first capacity sample, nor for time in which no
-frame was sent.
+frame was sent. A frame whose arrival took longer than a report can say gives no
+capacity: the largest value of the field means "at least". A frame that waited behind
+the stream's own keyframe in the socket is not late.
 
 ### A stream's life
 

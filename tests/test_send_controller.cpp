@@ -1195,34 +1195,41 @@ void testHostileReports() {
     EXPECT(fresh.roundTripUs() == 1'000U);
 }
 
+// To stderr, which holds nothing back: when a limit kills the run, the log of a machine
+// nobody can reach still names the case it was in.
+void step(const char* name, void (*run)()) {
+    satellite::io::stderrWritten(std::fprintf(stderr, "  %s\n", name));
+    run();
+}
+
 } // namespace
 
 int main() {
     return satellite::test::runMain("test_send_controller", [] {
-        testEstimators();
-        testBitrateEvidence();
-        testLateReportsOfAKeyframe();
-        testParityNumbers();
-        testSteadyPath();
-        testCapacityHalves();
-        testCapacityBoundsTheRate();
-        testShallowBuffer();
-        testLossThatStays();
-        testRadioGap();
-        testSlowLeak();
-        testRandomLoss();
-        testBurstLoss();
-        testReordering();
-        testFreshParity();
-        testChainRepair();
-        testSkipAndTooLarge();
-        testLargeDatagramsVanish();
-        testWirelessReports();
-        testHostileReports();
-        testLossAfterCongestion();
-        testSaturatedFields();
-        testNoReportsNoFrames();
-        testViewerBehind();
-        testStillPicture();
+        step("testEstimators", testEstimators);
+        step("testBitrateEvidence", testBitrateEvidence);
+        step("testLateReportsOfAKeyframe", testLateReportsOfAKeyframe);
+        step("testParityNumbers", testParityNumbers);
+        step("testSteadyPath", testSteadyPath);
+        step("testCapacityHalves", testCapacityHalves);
+        step("testCapacityBoundsTheRate", testCapacityBoundsTheRate);
+        step("testShallowBuffer", testShallowBuffer);
+        step("testLossThatStays", testLossThatStays);
+        step("testRadioGap", testRadioGap);
+        step("testSlowLeak", testSlowLeak);
+        step("testRandomLoss", testRandomLoss);
+        step("testBurstLoss", testBurstLoss);
+        step("testReordering", testReordering);
+        step("testFreshParity", testFreshParity);
+        step("testChainRepair", testChainRepair);
+        step("testSkipAndTooLarge", testSkipAndTooLarge);
+        step("testLargeDatagramsVanish", testLargeDatagramsVanish);
+        step("testWirelessReports", testWirelessReports);
+        step("testHostileReports", testHostileReports);
+        step("testLossAfterCongestion", testLossAfterCongestion);
+        step("testSaturatedFields", testSaturatedFields);
+        step("testNoReportsNoFrames", testNoReportsNoFrames);
+        step("testViewerBehind", testViewerBehind);
+        step("testStillPicture", testStillPicture);
     });
 }
