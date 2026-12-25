@@ -143,6 +143,7 @@ set(SATELLITE_SCREEN_CORE_SOURCES
     src/core/screen/app_table.cpp
     src/core/screen/picture_link.cpp
     src/core/screen/stream_headers.cpp
+    src/core/screen/bitstream_vui.cpp
 )
 
 # Core domain (portable, no OS deps). The session's three have members of their own for
@@ -168,6 +169,7 @@ set(SATELLITE_CORE_SOURCES
     src/core/crash_reporting.cpp
     src/core/log_writer.cpp
     src/core/event_broadcaster.cpp
+    src/core/audio/pcm_convert.cpp
 )
 
 # The media lane in motion. Its receive_wake.cpp is the 9876 lane's too.
@@ -1342,6 +1344,7 @@ satellite_add_pure_test(test_proven_address tests/test_proven_address.cpp)
 satellite_add_pure_test(test_frame_pace tests/test_frame_pace.cpp)
 satellite_add_pure_test(test_picture_link tests/test_picture_link.cpp)
 satellite_add_pure_test(test_stream_headers tests/test_stream_headers.cpp)
+satellite_add_pure_test(test_bitstream_vui tests/test_bitstream_vui.cpp)
 satellite_add_pure_test(test_screen_director tests/test_screen_director.cpp)
 satellite_add_pure_test(test_ipv4_util tests/test_ipv4_util.cpp)
 satellite_add_pure_test(test_semver tests/test_semver.cpp)
@@ -1425,6 +1428,7 @@ satellite_add_pure_test(test_audio_jitter tests/test_audio_jitter.cpp)
 # that is subtly wrong sounds like a chipmunk or an aliasing mess rather than
 # failing, so the suite asserts spectral behaviour and not just sample counts.
 satellite_add_pure_test(test_audio_resampler tests/test_audio_resampler.cpp)
+satellite_add_pure_test(test_pcm_convert tests/test_pcm_convert.cpp)
 
 # The haptic-waveform-to-motor-strength reduction (core/audio/haptic_envelope.h),
 # header-only. It is what a client with plain motors feels from a game that only
@@ -2436,6 +2440,7 @@ if(SATELLITE_FUZZ)
             -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined)
         target_link_options(fuzz_receiver_dispatch PRIVATE
             -fsanitize=address,undefined)
+        target_link_libraries(fuzz_receiver_dispatch PRIVATE satellite_test_watch)
     endif()
 
     # Corpus regression rides ctest whenever the harness is configured:
@@ -2463,6 +2468,7 @@ if(SATELLITE_FUZZ)
             target_compile_definitions(${name} PRIVATE SATELLITE_FUZZ_STANDALONE)
             target_compile_options(${name} PRIVATE -fsanitize=address,undefined)
             target_link_options(${name} PRIVATE -fsanitize=address,undefined)
+            target_link_libraries(${name} PRIVATE satellite_test_watch)
             set(replay_once "")
         endif()
         add_test(NAME ${name}_corpus COMMAND ${name} ${replay_once}
@@ -2481,5 +2487,6 @@ if(SATELLITE_FUZZ)
         src/core/screen/send_controller.cpp src/core/screen/viewer_pace.cpp
         src/core/screen/frame_schedule.cpp)
     # Not a peer's bytes but an encoder's, read by the picture adapters' tests.
-    satellite_add_media_fuzz(fuzz_media_headers headers src/core/screen/stream_headers.cpp)
+    satellite_add_media_fuzz(fuzz_media_headers headers
+        src/core/screen/stream_headers.cpp src/core/screen/bitstream_vui.cpp)
 endif()
