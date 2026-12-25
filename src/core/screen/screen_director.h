@@ -120,7 +120,7 @@ struct ScreenView {
     Where video = Where::None;
     Where audio = Where::None;
     SoundRouteKind soundRoute = SoundRouteKind::Picture;
-    CastRef cast = 0; // when either is on a Cast device
+    CastRef cast = 0;       // when either is on a Cast device
     bool castIsOwn = false; // and this device sent it there
     std::optional<Stream> stream;
     std::optional<Ended> ended;
