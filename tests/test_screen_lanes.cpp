@@ -707,6 +707,35 @@ void testPortAlone() {
     EXPECT(error.starts_with("bind failed with error "));
 }
 
+void testPortIsHeld() {
+    TEST("a port is said to be held, whoever holds it and however, until it is let go");
+    const auto expectHeld = [](uint16_t port) {
+        EXPECT_TELLING(netUdpPortIsHeld(port), "taking it gave error " << netTryUdpPort(port));
+    };
+    const TestSocket onOneAddress;
+    expectHeld(onOneAddress.port());
+
+    const SOCKET shared = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    const int on = 1;
+    setsockopt(shared, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&on), sizeof(on));
+    sockaddr_in any{};
+    any.sin_family = AF_INET;
+    socklen_t length = sizeof(any);
+    EXPECT(bind(shared, reinterpret_cast<sockaddr*>(&any), sizeof(any)) == 0);
+    EXPECT(getsockname(shared, reinterpret_cast<sockaddr*>(&any), &length) == 0);
+    expectHeld(ntohs(any.sin_port));
+    closesocket(shared);
+
+    UdpMediaSocket alone;
+    std::string error;
+    EXPECT(alone.open(0, error));
+    const uint16_t port = alone.port();
+    expectHeld(port);
+    alone.close();
+    EXPECT_TELLING(!netUdpPortIsHeld(port), "taking it gave error " << netTryUdpPort(port));
+    EXPECT_TELLING(alone.open(port, error), error); // the looks kept nothing
+}
+
 void testRealSocketNeverBlocks() {
     TEST("a real socket with little room and nobody reading is offered far more, and never blocks");
     UdpMediaSocket ours;
@@ -775,6 +804,7 @@ int main() {
         testSound();
         testTable();
         testPortAlone();
+        testPortIsHeld();
         testRealSocketNeverBlocks();
     });
 }

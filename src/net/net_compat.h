@@ -95,27 +95,34 @@ inline bool netClaimPortAlone(SOCKET s) {
 inline bool netClaimPortAlone(SOCKET /*s*/) { return true; }
 #endif
 
-// Whether somebody holds a UDP port, found by taking it for a moment as the listeners do.
-// A bind that fails for any other reason says nothing about the port.
-inline bool netUdpPortIsHeld(uint16_t port) {
+// Takes a UDP port for a moment, as the listeners take theirs. The system's error; 0: none.
+inline int netTryUdpPort(uint16_t port) {
     const SOCKET probe = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (probe == INVALID_SOCKET) return false;
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(port);
     address.sin_addr.s_addr = INADDR_ANY;
-    const bool bound =
-        netClaimPortAlone(probe) &&
+    const bool taken =
+        probe != INVALID_SOCKET && netClaimPortAlone(probe) &&
         ::bind(probe, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != SOCKET_ERROR;
 #ifdef _WIN32
-    // The second is Winsock's answer for one held with exclusive use, or set aside by Windows.
-    const int why = bound ? 0 : WSAGetLastError();
-    const bool held = why == WSAEADDRINUSE || why == WSAEACCES;
+    const int error = taken ? 0 : WSAGetLastError();
 #else
-    const bool held = !bound && errno == EADDRINUSE;
+    const int error = taken ? 0 : errno;
 #endif
-    closesocket(probe);
-    return held;
+    if (probe != INVALID_SOCKET) closesocket(probe);
+    return error;
+}
+
+// Whether somebody holds a UDP port. Any other error says nothing about the port.
+inline bool netUdpPortIsHeld(uint16_t port) {
+    const int error = netTryUdpPort(port);
+#ifdef _WIN32
+    // The second is Winsock's answer for one held with exclusive use, or set aside by Windows.
+    return error == WSAEADDRINUSE || error == WSAEACCES;
+#else
+    return error == EADDRINUSE;
+#endif
 }
 
 // Suppress Winsock's "connection reset" errors on UDP recvfrom following an
