@@ -1968,6 +1968,8 @@ find_program(SATELLITE_NODE node)
 if(SATELLITE_NODE)
     add_test(NAME web_ui_perf
              COMMAND ${SATELLITE_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_web_ui_perf.mjs)
+    add_test(NAME web_screen_ui
+             COMMAND ${SATELLITE_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_web_screen_ui.mjs)
 endif()
 
 satellite_add_pure_test(test_httplib_idle tests/test_httplib_idle.cpp)

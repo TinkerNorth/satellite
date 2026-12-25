@@ -18,12 +18,15 @@ const SETTINGS_AUDIO_KEYS = [
 // predates them, or one that never answered, must not be shown as opted in.
 const SETTINGS_OPTIN_KEYS = ['crashReporting', 'allowScreen'];
 
-// The ports that share one Save and one Undo: DOM id, saved-config key and POST
-// key are the same string, and the reply names a refused one `<key>Rejected`.
+// The ports, each with a Save and an Undo of its own: DOM id, saved-config key and
+// POST key are the same string, and the reply says why it refused one in
+// `<key>Reason`. The words are for one that is no port or out of range.
 const SETTINGS_PORTS = {
-  udpPort: { error: 'settings.udp-port.error', rejected: 'settings.udp-port.rejected' },
-  screenPort: { error: 'settings.screen-port.error', rejected: 'settings.screen-port.rejected' },
+  udpPort: 'settings.udp-port.error',
+  screenPort: 'settings.screen-port.error',
 };
+const MIN_PORT = 1024;
+const MAX_PORT = 65535;
 
 let settingsListenersWired = false;
 
@@ -39,63 +42,91 @@ function settingsApplyAudioSubState() {
   sub.classList.toggle('is-dimmed', off);
 }
 
-function settingsPortEl(key) { return document.getElementById('settings-' + key); }
-
-function settingsPortDirty() {
-  return Object.keys(SETTINGS_PORTS).some((key) => {
-    const el = settingsPortEl(key);
-    return !!el && el.value.trim() !== String(settingsSavedConfig[key]);
-  });
+function settingsPortEl(key, part) {
+  return document.getElementById('settings-' + key + (part ? '-' + part : ''));
 }
 
-function settingsClearPortErrors() {
-  Object.keys(SETTINGS_PORTS).forEach((key) => settingsSetPortError(key, ''));
+function settingsPortDirty(key) {
+  const el = settingsPortEl(key);
+  return !!el && el.value.trim() !== String(settingsSavedConfig[key]);
 }
 
-function settingsCheckDirty() {
-  const dirty = settingsPortDirty();
-  const saveBtn = document.getElementById('settings-btnSave');
-  const undoBtn = document.getElementById('settings-btnUndo');
-  if (saveBtn) saveBtn.disabled = !dirty;
-  if (undoBtn) undoBtn.disabled = !dirty;
-  if (dirty) {
-    settingsClearPortErrors();
-    settingsSetSaveStatus('', false);
-  }
+function settingsAnyPortDirty() { return Object.keys(SETTINGS_PORTS).some(settingsPortDirty); }
+
+// The number in the field, or null for what is no port.
+function settingsPortTyped(key) {
+  const port = Number(settingsPortEl(key).value);
+  return Number.isInteger(port) && port >= MIN_PORT && port <= MAX_PORT ? port : null;
 }
 
-function settingsUndo() {
-  Object.keys(SETTINGS_PORTS).forEach((key) => {
-    const el = settingsPortEl(key);
-    if (el) el.value = settingsSavedConfig[key];
-  });
-  settingsClearPortErrors();
-  settingsSetSaveStatus('', false);
-  settingsCheckDirty();
+function settingsRenderPort(key) {
+  const input = settingsPortEl(key);
+  if (!input) return;
+  const dirty = settingsPortDirty(key);
+  settingsPortEl(key, 'save').disabled = !dirty;
+  settingsPortEl(key, 'undo').disabled = !dirty;
+  input.setAttribute('aria-invalid', settingsPortTyped(key) === null ? 'true' : 'false');
+  settingsRenderPortStops();
+}
+
+// Another screen port ends the picture and the sound, which Save says beforehand.
+function settingsRenderPortStops() {
+  const places = settingsPortDirty('screenPort') ? screenPlaces(lastScreen) : [];
+  setText('settings-screenPort-stops',
+          places.map((place) => t('settings.screen-port.stops-' + place.what, [place.name])).join(' '));
+}
+
+function settingsClearPortWords(key) {
+  settingsSetPortError(key, '');
+  settingsSetPortStatus(key, '', false);
+}
+
+function settingsPortEdited(key) {
+  settingsClearPortWords(key);
+  settingsRenderPort(key);
+}
+
+function settingsShowSavedPort(key) {
+  const el = settingsPortEl(key);
+  if (el) el.value = settingsSavedConfig[key];
+  settingsRenderPort(key);
+}
+
+function settingsUndoPort(key) {
+  settingsClearPortWords(key);
+  settingsShowSavedPort(key);
 }
 
 function settingsSetPortError(key, msg) {
-  const el = document.getElementById('settings-' + key + '-error');
-  if (el) el.textContent = msg || '';
-  const input = settingsPortEl(key);
-  if (input) input.setAttribute('aria-invalid', msg ? 'true' : 'false');
+  const el = settingsPortEl(key, 'error');
+  if (el) el.textContent = msg;
 }
 
-function settingsSetSaveStatus(msg, ok) {
-  const el = document.getElementById('settings-save-status');
+function settingsSetPortStatus(key, msg, ok) {
+  const el = settingsPortEl(key, 'status');
   if (!el) return;
-  el.textContent = msg || '';
-  el.classList.toggle('ok', !!ok);
+  el.textContent = msg;
+  el.classList.toggle('ok', ok);
+}
+
+// A refused port is never kept: the field shows the one in use, and the line under it why.
+function settingsRefusePort(key, reason, asked) {
+  settingsShowSavedPort(key);
+  settingsSetPortError(key, reason === 'outOfRange'
+    ? t(SETTINGS_PORTS[key])
+    : t('settings.port.refused.' + reason, [asked, settingsSavedConfig[key]]));
 }
 
 async function settingsSaveImmediateToggle(el, savedKey, postKey, opts = {}) {
   if (!el) return;
   const nextVal = !!el.checked;
   el.disabled = true;
+  el.setAttribute('aria-busy', 'true');
   const payload = {};
   payload[postKey] = nextVal;
   const res = await apiPostQuiet('/api/config', payload, 5000);
   el.disabled = false;
+  el.removeAttribute('aria-busy');
 
   if (!res.ok) {
     el.checked = !!settingsSavedConfig[savedKey];
@@ -128,34 +159,22 @@ async function settingsRefreshCrashStatus() {
   } catch (e) { /* ignore */ }
 }
 
-async function settingsSave() {
-  settingsSetSaveStatus('', false);
-  settingsClearPortErrors();
+async function settingsSavePort(key) {
+  settingsClearPortWords(key);
 
-  // Client-side range check: the server refuses a port outside 1024-65535 and
-  // still returns ok:true, so without this the user gets no feedback before
-  // the round trip.
-  const ports = {};
-  let valid = true;
-  Object.keys(SETTINGS_PORTS).forEach((key) => {
-    const el = settingsPortEl(key);
-    if (!el) return;
-    const port = parseInt(el.value, 10);
-    if (Number.isInteger(port) && port >= 1024 && port <= 65535) {
-      ports[key] = port;
-    } else {
-      valid = false;
-      settingsSetPortError(key, t(SETTINGS_PORTS[key].error));
-    }
-  });
-  if (!valid) return;
+  // The server takes nothing but a number, and an empty field is none.
+  const asked = settingsPortTyped(key);
+  if (asked === null) {
+    settingsRefusePort(key, 'outOfRange', asked);
+    return;
+  }
 
-  const res = await apiPost('/api/config', ports);
+  const res = await apiPost('/api/config', { [key]: asked });
 
   // Only commit saved-state when the server confirmed the write, else a
   // failed POST would clear the dirty flag and look like a success.
   if (!res.ok) {
-    settingsSetSaveStatus(
+    settingsSetPortStatus(key,
       res.status === 0
         ? t('settings.save.unreachable')
         : t('settings.save.failed', [(res.data && res.data.error) || t('settings.save.server-error')]),
@@ -163,25 +182,17 @@ async function settingsSave() {
     return;
   }
 
-  // The server owns what it accepts, so re-seed each field from its echoed
+  // The server owns what it accepts, so re-seed the field from its echoed
   // port rather than assuming our request stuck verbatim.
   const reply = res.data || {};
-  Object.keys(ports).forEach((key) => {
-    const effective = typeof reply[key] === 'number' ? reply[key] : ports[key];
-    settingsSavedConfig[key] = effective;
-    settingsPortEl(key).value = effective;
-  });
-  settingsCheckDirty();
-
-  // If the server reports it refused a port, say so rather than claiming
-  // success with a value that didn't take.
-  const refused = Object.keys(ports).filter((key) => reply[key + 'Rejected']);
-  refused.forEach((key) => {
-    settingsSetPortError(key, t(SETTINGS_PORTS[key].rejected, [settingsSavedConfig[key]]));
-  });
-  if (refused.length > 0) return;
-  settingsSetSaveStatus(t('settings.udp-port.saved'), true);
-  if (typeof showToast === 'function') showToast(t('settings.udp-port.saved'), 'ok');
+  settingsSavedConfig[key] = typeof reply[key] === 'number' ? reply[key] : asked;
+  if (reply[key + 'Rejected']) {
+    settingsRefusePort(key, reply[key + 'Reason'], asked);
+    return;
+  }
+  settingsShowSavedPort(key);
+  settingsSetPortStatus(key, t('settings.port.saved'), true);
+  if (typeof showToast === 'function') showToast(t('settings.port.saved'), 'ok');
   initNetworkSettings();
 }
 
@@ -208,15 +219,13 @@ function wireSettingsListenersOnce() {
   }
 
   Object.keys(SETTINGS_PORTS).forEach((key) => {
-    const el = settingsPortEl(key);
-    if (el) el.addEventListener('input', settingsCheckDirty);
+    settingsPortEl(key).addEventListener('input', () => settingsPortEdited(key));
+    settingsPortEl(key, 'save').addEventListener('click', () => settingsSavePort(key));
+    settingsPortEl(key, 'undo').addEventListener('click', () => settingsUndoPort(key));
   });
 
-  const saveBtn = document.getElementById('settings-btnSave');
-  if (saveBtn) saveBtn.addEventListener('click', settingsSave);
-
-  const undoBtn = document.getElementById('settings-btnUndo');
-  if (undoBtn) undoBtn.addEventListener('click', settingsUndo);
+  document.getElementById('settings-btnScreenCheck').addEventListener('click', checkScreen);
+  document.getElementById('settings-screen-lines').addEventListener('click', handleScreenLineClick);
 
   const cdbToggle = document.getElementById('settings-controllerDbUpdates');
   if (cdbToggle) cdbToggle.addEventListener('change', controllerDbToggle);
@@ -271,7 +280,7 @@ function wireSettingsListenersOnce() {
   if (ifaceSel) ifaceSel.addEventListener('change', settingsInterfaceChange);
 
   window.addEventListener('beforeunload', (e) => {
-    if (typeof activeViewId !== 'undefined' && activeViewId === 'view-settings' && settingsPortDirty()) {
+    if (typeof activeViewId !== 'undefined' && activeViewId === 'view-settings' && settingsAnyPortDirty()) {
       e.preventDefault();
       e.returnValue = '';
     }
@@ -296,8 +305,6 @@ async function initSettings() {
     const d = await r.json();
     Object.keys(SETTINGS_PORTS).forEach((key) => {
       if (typeof d[key] === 'number') settingsSavedConfig[key] = d[key];
-      const el = settingsPortEl(key);
-      if (el) el.value = settingsSavedConfig[key];
     });
     settingsSavedConfig.autoStart = d.autoStart;
     settingsSavedConfig.allowMouseControl = d.allowMouseControl !== false;
@@ -310,8 +317,6 @@ async function initSettings() {
     // says nothing, which is the reverse of every switch above.
     SETTINGS_OPTIN_KEYS.forEach((k) => { settingsSavedConfig[k] = d[k] === true; });
 
-    const noScreen = document.getElementById('settings-screen-unsupported');
-    if (noScreen) noScreen.hidden = d.screenSupported === true;
     const autoEl = document.getElementById('settings-autoStart');
     if (autoEl) autoEl.checked = d.autoStart;
     const mouseEl = document.getElementById('settings-allowMouseControl');
@@ -334,7 +339,8 @@ async function initSettings() {
     settingsRenderMdnsStatus(d.mdnsResponderActive === true);
   } catch (e) { /* ignore */ }
 
-  settingsCheckDirty();
+  Object.keys(SETTINGS_PORTS).forEach(settingsUndoPort);
+  renderScreenCard();
 
   // "Start with Windows" reads odd on Mac/Linux, so adapt the label per OS.
   try {
@@ -442,8 +448,9 @@ function settingsRenderCrashReportingHint(active, wanted) {
 if (typeof registerView === 'function') {
   registerView('view-settings', {
     enter: initSettings,
-    canLeave: () => !settingsPortDirty(),
-    discard: settingsUndo,
+    leave: () => setScreenCheckResult(''),
+    canLeave: () => !settingsAnyPortDirty(),
+    discard: () => Object.keys(SETTINGS_PORTS).forEach(settingsUndoPort),
   });
 }
 

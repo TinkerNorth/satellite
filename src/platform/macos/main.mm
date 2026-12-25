@@ -97,6 +97,16 @@ static void logBackendAvailability() {
     }
 }
 
+// Screen & System Audio Recording, in the Privacy & Security page of System Settings.
+// From a route's thread, and AppKit is the main thread's.
+static void openScreenPermission() {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      NSString* const page =
+          @"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+      [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:page]];
+    });
+}
+
 static bool startNetwork() {
     if (netInit()) return true;
     satellite::io::stderrWritten(std::fprintf(stderr, "Failed to initialize network subsystem\n"));
@@ -265,7 +275,8 @@ static int runSatellite() {
         // The routes and the servers they are registered on, here for the
         // whole run: the server threads are joined before any of these goes.
         PinRotation pins;
-        const RouteServices services{svc, pins, &updateService, &controllerDb, &screen};
+        const RouteServices services{svc,           pins,    &updateService,
+                                     &controllerDb, &screen, openScreenPermission};
         HttpServers servers;
         screen.start();
         openClientServer(servers);

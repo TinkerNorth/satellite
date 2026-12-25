@@ -17,10 +17,18 @@ to 5 are unchanged.
   responses list `screen` and `sound`.
 - **Allow screen and sound** (`allowScreen`), in the settings and every tray menu, off
   until you turn it on. Turning it either way reaches connected clients at once.
+- **Settings, Screen and sound:** the switch, the apps Satellite looks for and whether it
+  found them, and what this PC can do. A screen or a sound that cannot be had says why and
+  what to do about it, in one line. **Check now** captures, encodes, listens and tries the
+  screen port for a moment, sends nothing, and says what worked with its figures.
+- **Dashboard, Screen:** while an app is in use or a device has the screen or the sound, the
+  app, where each of the two is, the picture's size, frames, bitrate and loss as they are
+  now, and **Stop**. A paired device that may see the screen has a `Screen` chip, and says
+  beside **Disconnect** what a disconnect would stop.
 - **The screen port** (`screenPort`, UDP 9880 by default), next to the UDP port in
   the settings. It is open only while the screen is allowed and this PC can show it.
-  A port Satellite already uses is refused. The Windows installer adds a firewall
-  rule for it, "Satellite Screen".
+  A port that Satellite or another program already uses is refused, and the settings say
+  which of the two. The Windows installer adds a firewall rule for it, "Satellite Screen".
 - **The media lane:** the picture and the sound as sealed UDP, each stream under keys
   of its own, with parity against loss, multi-burst pacing on large flights, and a
   bitrate and queue-wait controller that follows the path. A stream goes only to an
@@ -41,6 +49,8 @@ to 5 are unchanged.
 
 ### Changed
 
+- Each port in the settings has a **Save** and an **Undo** of its own, and saving another
+  screen port says beforehand whose picture or sound it stops.
 - **The privacy policy** ([`PRIVACY.md`](PRIVACY.md)) says what becomes of the PC's screen
   and sound: both are off until you turn them on, go straight to a device you paired, and
   are never recorded. The Windows installer's Privacy page names all three things Satellite

@@ -720,6 +720,17 @@ static void checkScreenRoute(satellite::screen::ScreenService* screen, Response&
     replyJson(res, jsonDump(satellite::screen::screenCheckJson(screen->check())));
 }
 
+static void openScreenPermissionRoute(void (*open)(), Response& res) {
+    if (open == nullptr) {
+        replyError(res, 503, "system settings unavailable");
+        return;
+    }
+    open();
+    JsonOut ok;
+    ok["ok"] = true;
+    replyJson(res, jsonDump(ok));
+}
+
 static void connectionsRoute(SessionService& svc, const Request&, Response& res) {
     replyJson(res, buildConnectionsJson(svc));
 }
@@ -887,6 +898,10 @@ void registerAdminRoutes(httplib::Server& server, const RouteServices& services,
                 [screen](const Request&, Response& res) { stopScreenRoute(screen, res); });
     server.Post("/api/screen/selftest",
                 [screen](const Request&, Response& res) { checkScreenRoute(screen, res); });
+    server.Post("/api/screen/open-system-settings",
+                [open = services.openScreenPermission](const Request&, Response& res) {
+                    openScreenPermissionRoute(open, res);
+                });
     server.Get("/api/logs", logsRoute);
     serveEventStreams(server, "/api/events", streams);
 }

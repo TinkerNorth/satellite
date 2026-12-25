@@ -13,6 +13,7 @@
 #include <set>
 #include <string>
 #include <system_error>
+#include <vector>
 
 #include "test_util.h"
 
@@ -261,7 +262,10 @@ static void test_controls_meter_and_themes_wired() {
 
     for (const char* id :
          {"id=\"settings-allowScreen\"", "id=\"settings-screenPort\"",
-          "id=\"settings-screenPort-error\"", "id=\"settings-screen-unsupported\""}) {
+          "id=\"settings-screenPort-error\" role=\"alert\"", "id=\"settings-screen-hint\"",
+          "id=\"settings-screen-apps\"", "id=\"settings-screen-lines\"",
+          "id=\"settings-btnScreenCheck\"", "id=\"settings-screen-result\" role=\"status\"",
+          "id=\"screen-section\" hidden", "id=\"screen-stop\""}) {
         EXPECT(html.find(id) != std::string::npos);
     }
     EXPECT(html.find("id=\"settings-allowScreen\" checked") == std::string::npos);
@@ -280,10 +284,12 @@ static void test_controls_meter_and_themes_wired() {
                  "settings.mouse.label",
                  "settings.screen.label",
                  "settings.screen.hint",
-                 "settings.screen.unsupported",
+                 "settings.screen.check",
                  "settings.screen-port.label",
                  "settings.screen-port.error",
-                 "settings.screen-port.rejected",
+                 "settings.port.refused.ownPort",
+                 "settings.port.refused.otherProgram",
+                 "netinfo.port.screen",
                  "debug.rx.screen-heartbeat",
                  "debug.tx.screen-state",
                  "settings.theme.label",
@@ -326,6 +332,46 @@ static void test_controls_meter_and_themes_wired() {
         if (retPos != std::string::npos) {
             const std::string branchBody = dashboardJs.substr(zeroBranch, retPos - zeroBranch);
             EXPECT(branchBody.find("updateSlotMeter(0,") != std::string::npos);
+        }
+    }
+}
+
+// The heading keys of the Settings page's cards, from the top.
+static std::vector<std::string> settingsCards(const std::string& html) {
+    std::vector<std::string> titles;
+    const std::regex card("<section class=\"surface-card settings-card\"[^>]*>\\s*"
+                          "<h2 class=\"section-title\" data-i18n=\"([a-z0-9.-]+)\"");
+    for (std::sregex_iterator it(html.begin(), html.end(), card), end; it != end; ++it) {
+        titles.push_back((*it)[1].str());
+    }
+    return titles;
+}
+
+static void test_settings_cards_and_scoped_ports() {
+    TEST("web tokens contract: the Settings cards stand in the design's order, the screen's and "
+         "the sound's third");
+    const std::string html = readFileAll(webPath("index.html"));
+    const std::vector<std::string> cards = settingsCards(html);
+    const std::vector<std::string> expected = {
+        "settings.appearance.title",      "settings.input-audio.title", "settings.screen.title",
+        "settings.network-startup.title", "settings.discovery.title",   "settings.updates.title",
+        "settings.controller-db.title",   "settings.privacy.title",
+    };
+    EXPECT(cards == expected);
+
+    TEST("web tokens contract: each port has a Save, an Undo, an alert and a status of its own, "
+         "each button named after its field");
+    for (const char* field : {"settings-udpPort", "settings-screenPort"}) {
+        const std::string id = field;
+        for (const std::string& part :
+             {id + "-save", id + "-undo", id + "-error", id + "-status", id + "-label"}) {
+            EXPECT(html.find("id=\"" + part + "\"") != std::string::npos);
+        }
+        for (const char* button : {"-save", "-undo"}) {
+            std::string named = "aria-labelledby=\"" + id;
+            named += button;
+            named += " " + id + "-label\"";
+            EXPECT(html.find(named) != std::string::npos);
         }
     }
 }
@@ -663,9 +709,9 @@ static void test_translucent_tint_contrast_guardrails() {
 
     EXPECT(commonJs.find("navigate(dest, () => target.focus());") != std::string::npos);
 
-    for (const char* file :
-         {"theme-init.js", "common.js", "dashboard.js", "settings.js", "debug.js", "diagnostics.js",
-          "logs.js", "updates.js", "donate.js", "loaders.js", "index.html", "style.css"}) {
+    for (const char* file : {"theme-init.js", "common.js", "dashboard.js", "screen.js",
+                             "settings.js", "debug.js", "diagnostics.js", "logs.js", "updates.js",
+                             "donate.js", "loaders.js", "index.html", "style.css"}) {
         const std::string content = readFileAll(webPath(file));
         const bool hasEmDash = content.find("\xE2\x80\x94") != std::string::npos;
         if (hasEmDash) { std::cerr << "    forbidden em dash in web/" << file << "\n"; }
@@ -949,6 +995,7 @@ int main() {
         test_persistent_app_shell_and_support_dish();
         test_stale_support_claims_removed();
         test_controls_meter_and_themes_wired();
+        test_settings_cards_and_scoped_ports();
         test_pairing_modals_and_driver_banner_contracts();
         test_d080_and_d081_responsive_layout_and_touch_contracts();
         test_translucent_tint_contrast_guardrails();

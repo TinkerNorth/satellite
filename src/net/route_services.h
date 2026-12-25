@@ -23,4 +23,7 @@ struct RouteServices {
     satellite::ControllerDbService* controllerDb = nullptr;
     // Null where nothing can show the screen; its client routes then refuse everyone.
     satellite::screen::ScreenService* screen = nullptr;
+    // Opens the system's own page where recording the screen and the sound is permitted.
+    // Null where the system asks for no such permission; the route then answers 503.
+    void (*openScreenPermission)() = nullptr;
 };

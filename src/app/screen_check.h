@@ -3,6 +3,7 @@
 // What the operator's check asks of the screen and the sound, and what it found.
 #pragma once
 
+#include "core/screen/check_step.h"
 #include "core/screen/picture_port.h"
 #include "core/screen/sound_port.h"
 #include "core/screen/stream_params.h"
@@ -17,44 +18,6 @@
 #include <utility>
 
 namespace satellite::screen {
-
-// The steps, in their order.
-enum class CheckStep : uint8_t { None, Capture, Encode, Sound, Send };
-
-constexpr const char* checkStepName(CheckStep step) noexcept {
-    switch (step) {
-    case CheckStep::None:
-        break;
-    case CheckStep::Capture:
-        return "capture";
-    case CheckStep::Encode:
-        return "encode";
-    case CheckStep::Sound:
-        return "sound";
-    case CheckStep::Send:
-        return "send";
-    }
-    return "";
-}
-
-constexpr CheckStep stepOf(PictureStage stage) noexcept {
-    return stage == PictureStage::Capture ? CheckStep::Capture : CheckStep::Encode;
-}
-
-// Where a PC that says beforehand why it cannot would have failed.
-constexpr CheckStep stepOf(PictureReason reason) noexcept {
-    switch (reason) {
-    case PictureReason::NoEncoder:
-    case PictureReason::GraphicsFailed:
-        return CheckStep::Encode;
-    case PictureReason::None:
-    case PictureReason::NotOnThisSystem:
-    case PictureReason::NoDisplay:
-    case PictureReason::NotPermitted:
-        break;
-    }
-    return CheckStep::Capture;
-}
 
 struct ScreenCheck {
     // The first that failed, and why: one of the codes the dashboard has words for.

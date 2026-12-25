@@ -475,6 +475,28 @@ textarea:focus-visible,
 
 .tone-success { color: var(--success); }
 .tone-warning { color: var(--warning); }
+.tone-error { color: var(--error); }
+.tone-primary { color: var(--primary); }
+.tone-muted { color: var(--text-muted); }
+
+/* A status is a mark, its words and a tone, always together. The marks are the
+   design's six shapes, 12 px where the dot and the ring are 8. */
+.status-line {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--dish-s3);
+  font-family: var(--font-sans);
+  font-size: var(--dish-type-detail-size);
+  line-height: var(--dish-type-detail-line);
+  font-weight: 600;
+}
+
+.status-mark {
+  width: calc(var(--dish-size-status-dot) * 1.5);
+  height: calc(var(--dish-size-status-dot) * 1.5);
+  flex-shrink: 0;
+  fill: currentColor;
+}
 
 .emoji-icon {
   width: 1em;
@@ -917,10 +939,15 @@ textarea.form-input {
 }
 
 .dashboard-section-requests    { order: 1; }
-.dashboard-section-controllers { order: 2; }
-.dashboard-section-devices     { order: 3; }
-.dashboard-section-pairing     { order: 4; }
-.dashboard-section-host        { order: 5; }
+.dashboard-section-screen      { order: 2; }
+.dashboard-section-controllers { order: 3; }
+.dashboard-section-devices     { order: 4; }
+.dashboard-section-pairing     { order: 5; }
+.dashboard-section-host        { order: 6; }
+
+.dashboard-section-screen [hidden] {
+  display: none;
+}
 
 .pin-row {
   display: grid;
@@ -1393,6 +1420,11 @@ textarea.form-input {
   flex-shrink: 1;
 }
 
+.device-ends {
+  flex: 1 1 100%;
+  text-align: right;
+}
+
 .ctrl-item {
   display: flex;
   flex-wrap: wrap;
@@ -1682,6 +1714,7 @@ textarea.form-input {
 
 .state-linking,
 .state-mouse,
+.state-screen,
 .state-registering,
 .state-allocating,
 .state-detached {
@@ -1712,7 +1745,7 @@ textarea.form-input {
   border-color: var(--dish-error-outline);
 }
 
-/* ── Settings 7-Card Stack ───────────────────────────────────────────────── */
+/* ── Settings 8-Card Stack ───────────────────────────────────────────────── */
 
 .settings-stack,
 .support-stack,
@@ -1760,6 +1793,49 @@ textarea.form-input {
 
 .settings-update-slot {
   margin-top: var(--dish-s6);
+}
+
+/* ── The PC's screen and sound: the card and the Dashboard's section ─────── */
+
+.screen-line {
+  padding: var(--dish-s4) 0;
+  border-bottom: 1px solid var(--dish-outline-subtle);
+}
+
+.screen-line:last-child {
+  border-bottom: none;
+}
+
+.screen-line-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--dish-s2) var(--dish-s6);
+}
+
+.screen-line .btn {
+  margin-top: var(--dish-s4);
+}
+
+.screen-detail {
+  font-size: var(--dish-type-detail-size);
+  line-height: var(--dish-type-detail-line);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.screen-figures {
+  font-family: var(--font-mono);
+  font-size: var(--dish-type-mono-detail-size);
+  line-height: var(--dish-type-mono-detail-line);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.screen-result:not(:empty) {
+  margin-top: var(--dish-s4);
 }
 
 /* ── Debug Telemetry ─────────────────────────────────────────────────────── */
@@ -2953,6 +3029,7 @@ textarea.form-input {
     min-width: 0;
   }
   .dashboard-section-requests,
+  .dashboard-section-screen,
   .dashboard-section-controllers,
   .dashboard-section-devices,
   .dashboard-section-pairing,

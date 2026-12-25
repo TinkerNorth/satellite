@@ -75,6 +75,8 @@ uint16_t freePort() {
     return probe.port();
 }
 
+std::atomic<int> permissionPagesOpened{0};
+
 // Both route tables over one screen.
 struct Pc {
     ScreenHostFixture host{
@@ -93,6 +95,7 @@ struct Pc {
         });
         RouteServices services{host.sessions, pins};
         services.screen = &host.screen;
+        services.openScreenPermission = [] { permissionPagesOpened++; };
         registerClientRoutes(client.server, services);
         registerAdminRoutes(admin.server, services, nullptr);
         host.screen.start();
@@ -768,6 +771,21 @@ void testTheOperator() {
     EXPECT(failed.json.contains("sound"));
 }
 
+void testTheRecordingPermission() {
+    TEST("the system's page where recording is permitted opens on the PC");
+    Pc pc;
+    const int before = permissionPagesOpened;
+    EXPECT_EQ(pc.adminPost("/api/screen/open-system-settings").status, 200);
+    EXPECT_EQ(permissionPagesOpened.load(), before + 1);
+
+    TEST("a system that asks for no such permission has no page to open");
+    satellite::test::LoopbackServer bare;
+    registerAdminRoutes(bare.server, RouteServices{pc.host.sessions, pc.pins}, nullptr);
+    EXPECT(bare.start());
+    EXPECT_EQ(read(bare.client().Post("/api/screen/open-system-settings", "{}", JSON_TYPE)).status,
+              503);
+}
+
 } // namespace
 
 int main() {
@@ -795,6 +813,7 @@ int main() {
         testUnmeasured();
         testPortChange();
         testTheOperator();
+        testTheRecordingPermission();
         logWriter().stop();
         g_configStore.reset();
         satellite::test::removeTestDir(home);

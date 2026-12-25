@@ -5,11 +5,14 @@
 // wire cap names, and every string the new surfaces look up against all six
 // locales, including the names the server sends (lastGameOutput kinds, check
 // results, database sources).
+#include "../src/core/config_patch.h"
 #include "../src/core/controller_db_service.h"
 #include "../src/core/descriptor_json.h"
 #include "../src/core/diagnostics_bundle.h"
 #include "../src/core/feedback_test.h"
 #include "../src/core/json.h"
+#include "../src/core/screen/check_step.h"
+#include "../src/core/screen/media_reasons.h"
 #include "../src/core/types.h"
 
 #include <fstream>
@@ -221,6 +224,86 @@ static void test_new_surfaces_are_translated() {
     }
 }
 
+// The names of an enum's values, which stand from 1 without a gap: up to the first number
+// that has none, so a value added later is held to its words too.
+template <typename Code, typename Name> static std::vector<std::string> namesOf(Name name) {
+    std::vector<std::string> out;
+    for (uint8_t code = 1; *name(static_cast<Code>(code)) != '\0'; code++) {
+        out.emplace_back(name(static_cast<Code>(code)));
+    }
+    return out;
+}
+
+static void test_the_screens_codes_have_words() {
+    using namespace satellite::screen;
+    TEST("every reason the screen or the sound cannot be had has its words in all six locales");
+    const auto screen =
+        namesOf<PictureReason>([](PictureReason reason) { return reasonName(reason); });
+    const auto sound = namesOf<SoundReason>([](SoundReason reason) { return reasonName(reason); });
+    EXPECT_EQ(screen.size(), size_t{5});
+    EXPECT_EQ(sound.size(), size_t{4});
+    for (const std::string& code : screen) {
+        expectInEveryLocale("settings.screen.reason.screen." + code);
+    }
+    for (const std::string& code : sound) {
+        expectInEveryLocale("settings.screen.reason.sound." + code);
+    }
+
+    TEST("Satellite's own two reasons are the page's two, with one sentence for both lines");
+    const std::string own = std::string("['") + PORT_IN_USE + "', '" + NOT_RESPONDING + "']";
+    EXPECT(web("screen.js").find("const SCREEN_LANE_REASONS = " + own + ";") != std::string::npos);
+    for (const char* code : {PORT_IN_USE, NOT_RESPONDING}) {
+        expectInEveryLocale(std::string("settings.screen.reason.") + code);
+    }
+
+    TEST("every step of the check that can fail has its words in all six locales");
+    const auto steps = namesOf<CheckStep>(checkStepName);
+    EXPECT_EQ(steps.size(), size_t{4});
+    for (const std::string& step : steps) expectInEveryLocale("settings.screen.failed." + step);
+
+    TEST("every way a port is refused has its words in all six locales");
+    for (const PortRefusal refusal : {PortRefusal::OwnPort, PortRefusal::OtherProgram}) {
+        expectInEveryLocale(std::string("settings.port.refused.") + refusalName(refusal));
+    }
+    EXPECT(web("settings.js")
+               .find(std::string("reason === '") + refusalName(PortRefusal::OutOfRange) + "'") !=
+           std::string::npos);
+}
+
+static void test_the_screens_surfaces_are_translated() {
+    TEST("every string the screen's card, its section and its ports name is in all six locales");
+    std::vector<std::string> keys = literalKeys(web("screen.js"));
+    EXPECT(keys.size() >= 12);
+    for (const char* state : {"ready", "unsupported", "unavailable"}) {
+        keys.push_back(std::string("settings.screen.state.") + state);
+    }
+    for (const char* found : {"found", "not-found"}) {
+        keys.push_back(std::string("settings.screen.app.") + found);
+    }
+    for (const char* what : {"screen", "sound"}) {
+        for (const char* prefix : {"settings.screen.line.", "settings.screen-port.stops-",
+                                   "devices.disconnect.stops-"}) {
+            keys.push_back(std::string(prefix) + what);
+        }
+    }
+    const std::string html = web("index.html");
+    const std::regex attr(
+        "data-i18n=\"((?:settings\\.(?:screen|port)|dashboard\\.screen|modal\\.leave)[a-z.-]*)\"");
+    for (std::sregex_iterator it(html.begin(), html.end(), attr), end; it != end; ++it) {
+        keys.push_back((*it)[1].str());
+    }
+    for (const std::string& key : keys) expectInEveryLocale(key);
+
+    TEST("the words that send the owner to a card call it what its heading does, in each language");
+    for (const char* name : LOCALES) {
+        const Json words = locale(name);
+        const std::string card = jsonStr(words, "settings.network-startup.title");
+        const std::string reason = jsonStr(words, "settings.screen.reason.portInUse");
+        EXPECT_TELLING(!card.empty() && reason.find(card) != std::string::npos,
+                       name << " says: " << reason << " and the card is " << card);
+    }
+}
+
 static void test_check_now_follows_the_switch() {
     TEST("Settings disables Check now while the automatic check is off, and while one runs");
     const std::string js = web("settings.js");
@@ -236,6 +319,8 @@ int main() {
         test_check_now_follows_the_switch();
         test_test_lanes_match_the_server();
         test_server_names_have_strings();
+        test_the_screens_codes_have_words();
+        test_the_screens_surfaces_are_translated();
         test_new_surfaces_are_translated();
         test_report_categories_match_the_contract();
     });
