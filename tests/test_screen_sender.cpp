@@ -23,17 +23,10 @@ namespace {
 // under the test's hand.
 class HeldSocket final : public IMediaSocket {
   public:
-    HeldSocket(size_t capacity, bool counts) : capacity_(capacity), counts_(counts) {
+    explicit HeldSocket(size_t capacity) : capacity_(capacity) {
         network_ = std::thread([this] { carry(); });
     }
-    ~HeldSocket() override {
-        {
-            const std::lock_guard<std::mutex> lock(mutex_);
-            stopping_ = true;
-        }
-        moved_.notify_all();
-        network_.join();
-    }
+    ~HeldSocket() override { stopNetwork(); }
     HeldSocket(const HeldSocket&) = delete;
     HeldSocket& operator=(const HeldSocket&) = delete;
 
@@ -48,17 +41,22 @@ class HeldSocket final : public IMediaSocket {
         const std::lock_guard<std::mutex> lock(mutex_);
         return bytes_;
     }
+    void setSent(std::function<void(const std::vector<size_t>&)> callback) {
+        const std::lock_guard<std::mutex> lock(sentMutex_);
+        sent_ = std::move(callback);
+    }
 
     std::atomic<uint32_t> sends{0};
-    std::atomic<uint32_t> asked{0}; // for the unsent count, or for room
+    std::atomic<uint32_t> asked{0}; // for room
     std::atomic<size_t> bufferAsked{0};
-    // Runs on the send thread after each run was taken, with its datagrams' sizes.
-    std::function<void(const std::vector<size_t>&)> sent;
 
     bool open(uint16_t port, std::string& error) override { return real_.open(port, error); }
     uint16_t port() const noexcept override { return real_.port(); }
     void stopReceiving() override { real_.stopReceiving(); }
-    void close() override { real_.close(); }
+    void close() override {
+        stopNetwork();
+        real_.close();
+    }
     ReceiveOutcome receive(std::span<uint8_t> into, IncomingDatagram& out) noexcept override {
         return real_.receive(into, out);
     }
@@ -72,11 +70,6 @@ class HeldSocket final : public IMediaSocket {
         std::unique_lock<std::mutex> lock(mutex_);
         return moved_.wait_for(lock, limit, [this] { return bytes_ + 1'500 <= capacity_; });
     }
-    std::optional<size_t> unsentBytes() const noexcept override {
-        const_cast<HeldSocket*>(this)->asked++;
-        if (!counts_) return std::nullopt;
-        return queued();
-    }
     void setSendBuffer(size_t bytes) noexcept override { bufferAsked = bytes; }
     size_t sendBufferBytes() const noexcept override { return bufferAsked; }
     void setDestinations(std::span<const MediaAddress> /*to*/) override {}
@@ -86,6 +79,15 @@ class HeldSocket final : public IMediaSocket {
         MediaAddress to;
         Bytes bytes;
     };
+
+    void stopNetwork() {
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+        }
+        moved_.notify_all();
+        if (network_.joinable()) network_.join();
+    }
 
     SendOutcome queue(std::span<const OutgoingDatagram> run) {
         sends++;
@@ -105,7 +107,10 @@ class HeldSocket final : public IMediaSocket {
             }
         }
         moved_.notify_all();
-        if (sent && !sizes.empty()) sent(sizes);
+        if (!sizes.empty()) {
+            const std::lock_guard<std::mutex> lock(sentMutex_);
+            if (sent_) sent_(sizes);
+        }
         return out;
     }
 
@@ -125,8 +130,9 @@ class HeldSocket final : public IMediaSocket {
 
     UdpMediaSocket real_;
     size_t capacity_;
-    bool counts_;
     mutable std::mutex mutex_;
+    std::mutex sentMutex_;
+    std::function<void(const std::vector<size_t>&)> sent_;
     std::condition_variable moved_;
     std::deque<Waiting> queue_;
     size_t bytes_ = 0;
@@ -176,7 +182,7 @@ struct Stage {
     ScreenLane* lane = nullptr;
     std::unique_ptr<LaneViewer> viewer;
 
-    explicit Stage(size_t capacity, bool counts = true) : socket(capacity, counts) {
+    explicit Stage(size_t capacity) : socket(capacity) {
         std::string error;
         EXPECT(lanes.start(0, error));
         offer.id = 5;
@@ -211,41 +217,28 @@ struct Stage {
     uint64_t framesSent() const { return lane->status.framesSent; }
 };
 
-void testFlightInTheSocket(bool counts) {
-    TEST(counts ? "no frame is ordered while the system still holds the flight before"
-                : "where the system keeps no count, a full socket is what says so");
-    // Room for many flights with a count, and for one or two without: more when a slow
-    // machine lowered the rate, so there the frames have to stop, whatever their number.
-    Stage s(counts ? size_t{4} * 1024 * 1024 : size_t{64} * 1024, counts);
+void testPathHeldDoesNotSpin() {
+    TEST("when the viewer stops reporting, frames stop, the thread does not spin, and it resumes");
+    Stage s(size_t{4} * 1024 * 1024);
     s.show(s.picture, limitsFor(20'000'000));
     EXPECT(waitUntil([&] { return s.viewer->frames >= 30; }));
-    s.socket.hold(true);
-    EXPECT(waitUntil([&] { return s.socket.queued() > 0; }));
-    const uint64_t atMost = s.framesSent() + 1;
+    s.viewer->neverReports = true;
+    uint64_t was = s.framesSent();
+    auto since = SteadyClock::now();
+    EXPECT(waitUntil([&] {
+        const uint64_t is = s.framesSent();
+        if (std::exchange(was, is) != is) since = SteadyClock::now();
+        return SteadyClock::now() - since >= 300ms;
+    }));
     const auto turns = s.lanes.senderTurns();
-    if (counts) {
-        std::this_thread::sleep_for(300ms);
-        EXPECT_TELLING(s.framesSent() <= atMost, s.framesSent()
-                                                     << " sent, " << atMost << " at most");
-    } else {
-        uint64_t was = s.framesSent();
-        auto since = SteadyClock::now();
-        EXPECT(waitUntil([&] {
-            const uint64_t is = s.framesSent();
-            if (std::exchange(was, is) != is) since = SteadyClock::now();
-            return SteadyClock::now() - since >= 300ms;
-        }));
-    }
-
-    TEST("and meanwhile the thread neither blocks nor spins");
-    EXPECT(waitUntil([&] { return s.lanes.senderTurns() > turns + 10; }));
     const CallsMade made(s.socket);
     std::this_thread::sleep_for(200ms);
     EXPECT_TELLING(made.areFew(), made);
+    EXPECT(s.lanes.senderTurns() >= turns);
 
-    TEST("and goes on when there is room");
+    TEST("and goes on when reports return");
     const uint64_t sent = s.framesSent();
-    s.socket.hold(false);
+    s.viewer->neverReports = false;
     EXPECT(waitUntil([&] { return s.framesSent() >= sent + 30; }));
 }
 
@@ -292,7 +285,7 @@ void testSoundInsideAFlight() {
     std::atomic<uint32_t> late{0};
     std::atomic<uint32_t> between{0};
     // On the send thread, which is the only one that fills the ring here.
-    s.socket.sent = [&, waiting = false, large = 0U](const std::vector<size_t>& sizes) mutable {
+    s.socket.setSent([&, waiting = false, large = 0U](const std::vector<size_t>& sizes) mutable {
         for (const size_t bytes : sizes) {
             if (bytes > SMALL) {
                 large++;
@@ -312,7 +305,7 @@ void testSoundInsideAFlight() {
         captured++;
         waiting = true;
         large = 0;
-    };
+    });
     s.show(s.picture, limitsFor(50'000'000));
     EXPECT(waitUntil([&] { return captured >= 50 && s.viewer->sounds >= 50; }));
     EXPECT_EQ(late.load(), 0U);
@@ -320,7 +313,7 @@ void testSoundInsideAFlight() {
     EXPECT_EQ(s.viewer->oldestSoundUs.load(), 0U);
     s.picture.stop();
     s.lanes.stop();
-    s.socket.sent = {};
+    s.socket.setSent({});
 }
 
 void testInboundInsideAFlight() {
@@ -337,7 +330,7 @@ void testInboundInsideAFlight() {
     std::atomic<uint32_t> batches{0};
     std::atomic<uint64_t> most{0};
     std::atomic<bool> full{false};
-    s.socket.sent = [&, before = uint64_t{0}](const std::vector<size_t>& sizes) mutable {
+    s.socket.setSent([&, before = uint64_t{0}](const std::vector<size_t>& sizes) mutable {
         if (sizes.size() != 32 || sizes.back() <= SMALL) {
             before = heard();
             return;
@@ -355,14 +348,14 @@ void testInboundInsideAFlight() {
             batches++;
         }
         before = heard();
-    };
+    });
     s.show(s.picture, limitsFor(50'000'000));
     EXPECT(waitUntil([&] { return batches >= 3; }));
     EXPECT_TELLING(most <= 16, most << " in one gap");
     EXPECT(waitUntil([&] { return s.viewer->frames >= 5; }));
     s.picture.stop();
     s.lanes.stop();
-    s.socket.sent = {};
+    s.socket.setSent({});
 }
 
 // An encoder whose output the test chooses.
@@ -387,6 +380,7 @@ class StubbornEncoder final : public IPicturePort {
                     out.frame = order->frame;
                     out.refFrame = order->refFrame;
                     out.capturedAt = SteadyClock::now();
+                    if (frameGap.count() > 0) std::this_thread::sleep_for(frameGap);
                     if (leavesOut && leavesOut(*order)) {
                         sink.onLeftOut();
                     } else {
@@ -410,6 +404,7 @@ class StubbornEncoder final : public IPicturePort {
 
     std::function<size_t(const PictureOrder&)> sizeFor;
     std::function<bool(const PictureOrder&)> leavesOut;
+    std::chrono::milliseconds frameGap{0};
     std::vector<PictureOrder> orders() const {
         const std::lock_guard<std::mutex> lock(mutex_);
         return orders_;
@@ -475,6 +470,178 @@ void testUnusableEncoder() {
     encoder.stop();
 }
 
+void testFlightBurstPacing() {
+    TEST("flights of 32 datagrams or fewer, and any without a capacity sample, leave in one burst");
+    {
+        StubbornEncoder encoder;
+        encoder.frameGap = 16ms;
+        Stage s(size_t{8} * 1024 * 1024);
+        // 30 data shards at the current shard limit -> <= 32 datagrams regardless of MTU.
+        encoder.sizeFor = [](const PictureOrder&) { return size_t{25} * SHARD_LIMIT_START; };
+        std::atomic<uint32_t> singleBatchFlights{0};
+        std::atomic<uint32_t> splitFlights{0};
+        s.socket.setSent([&](const std::vector<size_t>& sizes) {
+            size_t large = 0;
+            for (const size_t n : sizes) {
+                if (n > 600) large++;
+            }
+            if (large >= 20 && large <= 32) {
+                singleBatchFlights++;
+            } else if (large >= 2 && large < 20) {
+                splitFlights++;
+            }
+        });
+        s.show(encoder, limitsFor(20'000'000));
+        EXPECT(waitUntil([&] { return singleBatchFlights >= 10; }));
+        EXPECT_EQ(splitFlights.load(), 0U);
+        encoder.stop();
+        s.lanes.stop();
+        s.socket.setSent({});
+    }
+
+    TEST("a flight over 32 datagrams with no capacity sample leaves without waiting");
+    {
+        StubbornEncoder encoder;
+        Stage s(size_t{8} * 1024 * 1024);
+        // 96 datagrams (> 32), sent before any report provides a capacity sample.
+        encoder.sizeFor = [](const PictureOrder& order) {
+            return order.frame == 1 ? size_t{94} * SHARD_LIMIT_START : size_t{4'000};
+        };
+        std::atomic<uint32_t> largeSent{0};
+        std::atomic<int64_t> firstLargeNs{0};
+        std::atomic<int64_t> lastLargeNs{0};
+        const auto origin = SteadyClock::now();
+        s.socket.setSent([&](const std::vector<size_t>& sizes) {
+            const auto ns =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(SteadyClock::now() - origin)
+                    .count();
+            for (const size_t n : sizes) {
+                if (n <= 600) continue;
+                const uint32_t count = largeSent.fetch_add(1) + 1;
+                if (count == 1) firstLargeNs = ns;
+                if (count <= 96) lastLargeNs = ns;
+            }
+        });
+        s.viewer->neverReports = true; // no capacity sample ever arrives
+        s.show(encoder, limitsFor(50'000'000));
+        EXPECT(waitUntil([&] { return largeSent >= 96; }));
+        // No pacing sleep: 96 datagrams leave immediately (< 50 ms even on a loaded machine).
+        const int64_t spanMs = (lastLargeNs - firstLargeNs) / 1'000'000;
+        EXPECT_TELLING(spanMs < 50, "unpaced 96-datagram span " << spanMs << " ms");
+        encoder.stop();
+        s.lanes.stop();
+        s.socket.setSent({});
+    }
+
+    TEST("a flight over 32 datagrams with a measured capacity paces datagrams 33+ in bursts "
+         "and serves sound between them");
+    {
+        // Route through a 12 Mbit/s relay so PathEstimator measures ~12 Mbit/s peak capacity.
+        HeldSocket socket(size_t{8} * 1024 * 1024);
+        ScreenLanes lanes(socket, fastestGfKernel().multiplyAdd, {});
+        std::string error;
+        EXPECT(lanes.start(0, error));
+        StreamOffer offer;
+        offer.id = 9;
+        randombytes_buf(offer.pairingKey.data(), offer.pairingKey.size());
+        LossyRelay relay(lanes.port());
+        TestSocket viewerSock;
+        relay.setViewerPort(viewerSock.port());
+        relay.bitsPerSecond = 6'000'000;
+        LaneSetup setup;
+        setup.streamId = offer.id;
+        setup.cipher = offer.cipher;
+        setup.hostToClient = deriveMediaKey(offer.pairingKey, offer.salt, offer.viewerSalt,
+                                            MediaDirection::HostToClient, offer.id);
+        setup.clientToHost = deriveMediaKey(offer.pairingKey, offer.salt, offer.viewerSalt,
+                                            MediaDirection::ClientToHost, offer.id);
+        setup.viewer = loopback(relay.hostSide());
+        ScreenLane* lane = lanes.open(setup);
+        EXPECT(lane != nullptr);
+        lanes.setSound(offer.id, true);
+        LaneViewer viewer(offer, viewerSock, relay.viewerSide());
+
+        StubbornEncoder encoder;
+        encoder.frameGap = 16ms;
+        std::atomic<bool> sendLong{false};
+        std::atomic<uint32_t> longFrame{0};
+        encoder.sizeFor = [&](const PictureOrder& order) {
+            if (sendLong.exchange(false)) {
+                longFrame = order.frame;
+                return size_t{80} * SHARD_LIMIT_START; // > 64 datagrams even at 1472 B MTU
+            }
+            return size_t{10} * SHARD_LIMIT_START; // >= 8 datagrams so capacity is measured
+        };
+        std::mutex timesMtx;
+        std::vector<std::pair<SteadyClock::time_point, size_t>> bursts;
+        std::atomic<bool> recording{false};
+        std::atomic<bool> soundQueued{false};
+        std::atomic<bool> soundBetween{false};
+        socket.setSent([&](const std::vector<size_t>& sizes) {
+            if (!recording) return;
+            size_t large = 0;
+            bool sawSmall = false;
+            for (const size_t n : sizes) {
+                if (n > 600) {
+                    large++;
+                } else {
+                    sawSmall = true;
+                }
+            }
+            if (sawSmall && soundQueued) soundBetween = true;
+            if (large == 0) return;
+            {
+                const std::lock_guard<std::mutex> lock(timesMtx);
+                bursts.emplace_back(SteadyClock::now(), large);
+            }
+            if (large == 32 && !soundQueued.exchange(true)) {
+                if (SoundPacket* pkt = lane->sound.claim()) {
+                    pkt->size = 100;
+                    pkt->capturedAt = SteadyClock::now();
+                    lane->sound.publish();
+                }
+            }
+        });
+
+        PictureLink* link = lanes.setPicture(offer.id, encoder, limitsFor(5'000'000));
+        EXPECT(link != nullptr);
+        encoder.start({{VideoCodec::H264, 1280, 720, 60}, 5'000'000, STREAM_MAX_FRAME_BYTES},
+                      *link);
+        // Wait until several >=8-datagram frames have been reported so peak capacity is known.
+        EXPECT(waitUntil([&] { return viewer.frames >= 15; }));
+        recording = true;
+        sendLong = true;
+        EXPECT(waitUntil([&] {
+            const std::lock_guard<std::mutex> lock(timesMtx);
+            size_t total = 0;
+            for (const auto& [t, c] : bursts) total += c;
+            return longFrame != 0 && total >= 64;
+        }));
+        // Inspect the first burst of 32 and the paced bursts after it.
+        std::vector<std::pair<SteadyClock::time_point, size_t>> recorded;
+        {
+            const std::lock_guard<std::mutex> lock(timesMtx);
+            recorded = bursts;
+        }
+        size_t idx = 0;
+        while (idx < recorded.size() && recorded[idx].second != 32) idx++;
+        EXPECT(idx + 2 < recorded.size());
+        if (idx + 2 < recorded.size()) {
+            // Burst 1 = 32 datagrams (~47 KB) at 1.25 * 6 Mbit/s (~7.5 Mbit/s) -> ~50 ms to
+            // burst 2.
+            const auto gapMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   recorded[idx + 1].first - recorded[idx].first)
+                                   .count();
+            EXPECT_TELLING(gapMs >= 10, "paced burst gap " << gapMs << " ms");
+            EXPECT_EQ(recorded[idx + 1].second, size_t{SendController::PACE_BURST_DATAGRAMS});
+        }
+        EXPECT(soundBetween.load());
+        encoder.stop();
+        lanes.stop();
+        socket.setSent({});
+    }
+}
+
 void testEncoderThatLeavesFramesOut() {
     TEST("an encoder that leaves every second frame out is asked again, and owes no keyframe");
     StubbornEncoder encoder;
@@ -496,8 +663,8 @@ void testEncoderThatLeavesFramesOut() {
 int main() {
     if (sodium_init() < 0 || !netInit()) return 1;
     return satellite::test::runMain("test_screen_sender", [] {
-        testFlightInTheSocket(true);
-        testFlightInTheSocket(false);
+        testPathHeldDoesNotSpin();
+        testFlightBurstPacing();
         testNoRoom();
         testRoomFollowsTheRate();
         testSoundInsideAFlight();

@@ -54,6 +54,7 @@ struct SentFlight {
     uint32_t parityShards = 0;
     uint64_t firstSendUs = 0;
     uint64_t lastPacketNumber = 0;
+    uint64_t paceBps = 0; // 0: left in one burst; otherwise datagrams 33+ paced at this rate
 };
 
 struct ParityRun {
@@ -71,6 +72,9 @@ class SendController {
   public:
     // Frames a repair can still be asked for: the bytes the sender has to keep.
     static constexpr uint32_t REPAIRABLE_FRAMES = 4;
+    // First burst of every flight leaves unpaced; datagrams beyond it pace in bursts.
+    static constexpr uint32_t FIRST_BURST_DATAGRAMS = 32;
+    static constexpr uint32_t PACE_BURST_DATAGRAMS = 16;
 
     // `lastFrame` is the last one the stream carried before this controller: frame
     // numbers go on for the life of a stream.
@@ -79,10 +83,33 @@ class SendController {
     // `datagramLimit` is the largest datagram the path is known to carry.
     FrameOrder nextFrame(uint32_t datagramLimit, uint64_t nowUs) const noexcept;
     uint32_t parityShards(const ShardPlan& plan, uint64_t nowUs) const noexcept;
+    // Pacing rate for datagrams beyond FIRST_BURST_DATAGRAMS; 0 means send in one burst.
+    uint64_t flightPaceBps(uint32_t datagrams) const noexcept;
+    // Microseconds from flight start until the next burst after `bytesSent` bytes left.
+    static uint64_t flightOffsetUs(uint64_t bytesSent, uint64_t paceBps) noexcept;
 
-    // The order's frame became this flight; the next frame waits for onFlightLeft.
+    // The order's frame became this flight.
     void onFlightStarted(const SentFlight& flight) noexcept;
-    void onFlightLeft() noexcept { flightInSocket_ = false; }
+    void onPathFull() noexcept { bitrate_.onPathFull(); }
+    void onPathCarried(uint64_t bitsPerSecond, uint64_t nowUs) noexcept {
+        bitrate_.onPathCarried(bitsPerSecond, nowUs);
+    }
+    void onPathEmptied() noexcept { bitrate_.onPathEmptied(); }
+    void onPathWidened(uint64_t bitsPerSecond) noexcept { bitrate_.onPathWidened(bitsPerSecond); }
+    void onPathCrowded(uint64_t deliveredBps, uint64_t nowUs) noexcept {
+        bitrate_.onPathCrowded(deliveredBps, nowUs);
+    }
+    void onPathOurs(uint64_t deliveredBps, uint64_t nowUs) noexcept {
+        bitrate_.onPathOurs(deliveredBps, nowUs);
+    }
+    void onPathForeign() noexcept {
+        path_.resetBaseline();
+        bitrate_.onPathForeign();
+    }
+    void onAddressMoved() noexcept {
+        path_.resetPath();
+        bitrate_.onPathReset();
+    }
     // The encoder's output cannot be sent: more than `maxBytes`, or nothing at all.
     // Nothing may predict from that frame, so the next is a keyframe, a little later
     // each time, and after one that was too large it aims at half the size.
@@ -121,6 +148,7 @@ class SendController {
     uint64_t bitsPerSecond() const noexcept { return bitrate_.bitsPerSecond(); }
     std::optional<uint32_t> roundTripUs() const noexcept { return path_.roundTripUs(); }
     std::optional<uint64_t> capacityBps() const noexcept { return path_.capacityBps(); }
+    std::optional<uint64_t> peakCapacityBps() const noexcept { return path_.peakCapacityBps(); }
     double lossRate(uint64_t nowUs) const noexcept { return loss_.rate(nowUs); }
     bool redundantSound(uint64_t nowUs) const noexcept {
         return limits_.wireless || loss_.rate(nowUs) > 0.0;
@@ -170,6 +198,7 @@ class SendController {
     uint32_t lastKeyframe_ = 0;
     uint32_t lastChainStart_ = 0; // the newest keyframe or repair frame
     uint32_t lastTimedFrame_ = 0;
+    uint32_t untimedPeakExcessUs_ = 0;
     uint32_t ackFrame_ = 0;
     uint32_t maxFrameBytes_;
     uint32_t refused_ = 0;  // encoder outputs in a row that could not be sent
@@ -183,7 +212,6 @@ class SendController {
     uint32_t largeFlightsUnfinished_ = 0;
     uint32_t largeCountedFrom_ = 0;
     uint32_t keyframesLost_ = 0; // in a row, before the newest one
-    bool flightInSocket_ = false;
     bool mostlyEmpty_ = false;
     bool leavesAllOut_ = false;
     bool keyframeOwed_ = true;

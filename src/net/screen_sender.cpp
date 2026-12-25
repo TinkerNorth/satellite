@@ -66,6 +66,7 @@ std::optional<ScreenSender::Clock::time_point> ScreenSender::pass() noexcept {
         for (const std::optional<uint64_t>& dueUs : {send.life.nextDueUs(), send.askAgainUs}) {
             if (dueUs) due = std::min(due, lane->startedAt + std::chrono::microseconds(*dueUs));
         }
+        if (send.pacedFlight) due = std::min(due, send.pacedFlight->nextBurstAt);
         next = next ? std::min(*next, due) : due;
     }
     sizeSendBuffer();
@@ -121,13 +122,12 @@ void ScreenSender::hear(ScreenLane& lane, const LaneInbound& in) noexcept {
     const bool newest = !send.newestHeard || in.packetNumber > *send.newestHeard;
     if (newest) send.newestHeard = in.packetNumber;
     const uint64_t nowUs = lane.clockUs(Clock::now());
+    const uint64_t arrivedUs = lane.clockUs(in.arrivedAt);
     if (in.kind == MediaKind::ProbeAck) prove(lane, in, newest);
     // One that can send from elsewhere and never answers there receives nothing, so it
     // must not keep the stream alive.
     const std::optional<MediaAddress>& proven = send.address.proven();
-    if (!proven || proven == in.from) {
-        apply(lane, send.life.onDatagram(lane.clockUs(in.arrivedAt)));
-    }
+    if (!proven || proven == in.from) { apply(lane, send.life.onDatagram(arrivedUs)); }
     // One the network delayed says nothing about where the viewer is.
     if (newest && send.address.onDatagram(in.from, in.datagramBytes, nowUs)) {
         sendProbe(lane, in.from, send.life.takeProbeId(), UNPADDED_PROBE_BYTES);
@@ -137,21 +137,34 @@ void ScreenSender::hear(ScreenLane& lane, const LaneInbound& in) noexcept {
         PongMessage pong;
         pong.seq = in.ping.seq;
         pong.clientTimeUs = in.ping.clientTimeUs;
-        pong.hostReceiveUs = lane.clockUs(in.arrivedAt);
+        pong.hostReceiveUs = arrivedUs;
         pong.hostSendUs = lane.clockUs(Clock::now());
         add(lane, encodePong(pong, message()));
     } else if (in.kind == MediaKind::Report) {
-        count(shared_.counters.reportsReceived);
-        const auto repair = send.schedule.onReport(in.report, in.packetNumber, nowUs);
-        if (send.schedule.controller().largeDatagramsVanish()) {
-            send.life.onLargeDatagramsVanish(nowUs);
+        if (send.pacedFlight) {
+            if (!send.deferredReport || in.packetNumber > send.deferredReport->packetNumber) {
+                send.deferredReport = {in.report, in.packetNumber, in.arrivedAt};
+            }
+            return;
         }
-        if (!repair) return;
-        if (flying_ == nullptr) {
-            sendRepair(lane, *repair);
-        } else {
-            send.repair = repair;
-        }
+        handleReport(lane, in.report, in.packetNumber, in.arrivedAt);
+    }
+}
+
+void ScreenSender::handleReport(ScreenLane& lane, const ReportMessage& report,
+                                uint64_t packetNumber, Clock::time_point arrivedAt) noexcept {
+    LaneSendState& send = lane.send.get();
+    count(shared_.counters.reportsReceived);
+    const uint64_t arrivedUs = lane.clockUs(arrivedAt);
+    const auto repair = send.schedule.onReport(report, packetNumber, arrivedUs);
+    if (send.schedule.controller().largeDatagramsVanish()) {
+        send.life.onLargeDatagramsVanish(lane.clockUs(Clock::now()));
+    }
+    if (!repair) return;
+    if (flying_ == nullptr) {
+        sendRepair(lane, *repair);
+    } else {
+        send.repair = repair;
     }
 }
 
@@ -159,13 +172,14 @@ void ScreenSender::prove(ScreenLane& lane, const LaneInbound& in, bool newest) n
     LaneSendState& send = lane.send.get();
     // A delayed answer from the address before must not pull the stream back.
     if (!newest && send.address.proven() && send.address.proven() != in.from) return;
-    const uint64_t nowUs = lane.clockUs(Clock::now());
+    const uint64_t arrivedUs = lane.clockUs(in.arrivedAt);
     const bool first = !send.address.proven();
-    const auto proof = send.address.onProbeAck(in.from, in.probeAck, nowUs);
+    const auto proof = send.address.onProbeAck(in.from, in.probeAck, arrivedUs);
     if (!proof) return;
-    if (first) send.schedule.start(nowUs, proof->tookUs);
+    if (first) send.schedule.start(arrivedUs, proof->tookUs);
     if (proof->moved) {
-        apply(lane, send.life.onProven(nowUs));
+        if (!first) send.schedule.onAddressMoved();
+        apply(lane, send.life.onProven(lane.clockUs(Clock::now())));
         lane.status.sendsTo.store(in.from, std::memory_order_release);
         if (shared_.changed.wake != nullptr) shared_.changed.wake(shared_.changed.target);
     }
@@ -199,6 +213,7 @@ void ScreenSender::turn(ScreenLane& lane) noexcept {
         // obey() ran before this load, so a picture that came in between is taken up
         // at the next turn, which its notify already asked for.
         if (picture->serial == send.pictureSerial) {
+            continueFlight(lane, *picture);
             answerPicture(lane, *picture);
             orderPicture(lane, *picture);
         }
@@ -214,7 +229,8 @@ void ScreenSender::obey(ScreenLane& lane) noexcept {
     const uint32_t serial = picture != nullptr ? picture->serial : 0;
     if (serial != send.pictureSerial) {
         send.pictureSerial = serial;
-        send.flightEnds.reset();
+        send.pacedFlight.reset();
+        send.deferredReport.reset();
         send.repair.reset();
         send.orderedFrame = 0;
         send.flightBytes = 0;
@@ -317,6 +333,7 @@ void ScreenSender::sendSound(ScreenLane& lane) noexcept {
 
 void ScreenSender::answerPicture(ScreenLane& lane, LanePicture& picture) noexcept {
     LaneSendState& send = lane.send.get();
+    if (send.pacedFlight) return;
     switch (picture.link.answer()) {
     case PictureLink::Answer::None:
         return;
@@ -340,12 +357,52 @@ void ScreenSender::answerPicture(ScreenLane& lane, LanePicture& picture) noexcep
     // One that arrives while nothing may be sent is dropped; its number is used
     // again, by the keyframe the viewer comes back to.
     if (send.life.state() == LifeState::Live && send.address.proven()) {
+        lane.status.encodeUs.store(cell->encodeUs, std::memory_order_relaxed);
         sendFrame(lane, picture, *cell);
-    } else {
-        count(shared_.counters.framesSkipped);
+        return;
     }
+    count(shared_.counters.framesSkipped);
     lane.status.encodeUs.store(cell->encodeUs, std::memory_order_relaxed);
     picture.link.ring().take();
+}
+
+void ScreenSender::continueFlight(ScreenLane& lane, LanePicture& picture) noexcept {
+    LaneSendState& send = lane.send.get();
+    if (!send.pacedFlight) return;
+    const PictureRing::Cell* cell = picture.link.ring().next();
+    if (cell == nullptr || send.life.state() != LifeState::Live || !send.address.proven()) {
+        send.pacedFlight.reset();
+        send.deferredReport.reset();
+        if (cell != nullptr) picture.link.ring().take();
+        count(shared_.counters.framesSkipped);
+        return;
+    }
+    while (send.pacedFlight && Clock::now() >= send.pacedFlight->nextBurstAt) {
+        LaneSendState::PacedFlight& pf = *send.pacedFlight;
+        const Flight flight{*cell, pf.plan, pf.parityShards, pf.flags};
+        const uint32_t totalShards = pf.plan.dataShards + pf.parityShards;
+        const uint32_t burstEnd =
+            std::min(pf.nextShard + SendController::PACE_BURST_DATAGRAMS, totalShards);
+        for (; pf.nextShard < burstEnd; pf.nextShard++) {
+            sendShard(lane, flight, pf.nextShard);
+            pf.lastPacketNumber = send.lastPacketNumber;
+            const uint32_t payload = pf.nextShard < pf.plan.dataShards
+                                         ? pf.plan.bytesOf(pf.nextShard)
+                                         : pf.plan.shardBytes;
+            pf.bytesSent += payload + MEDIA_OVERHEAD_BYTES + VIDEO_HEADER_BYTES;
+        }
+        flush();
+        if (pf.nextShard >= totalShards) {
+            const LaneSendState::PacedFlight done = pf;
+            send.pacedFlight.reset();
+            finishFlight(lane, picture, *cell, done.plan, done.parityShards, done.startUs,
+                         done.lastPacketNumber, done.paceBps);
+            return;
+        }
+        pf.nextBurstAt = pf.startAt + std::chrono::microseconds(
+                                          SendController::flightOffsetUs(pf.bytesSent, pf.paceBps));
+        serveOthers(lane);
+    }
 }
 
 void ScreenSender::orderPicture(ScreenLane& lane, LanePicture& picture) noexcept {
@@ -353,14 +410,11 @@ void ScreenSender::orderPicture(ScreenLane& lane, LanePicture& picture) noexcept
     const auto none = [&] {
         if (picture.link.withdraw()) send.orderedFrame = 0;
     };
-    if (send.life.state() != LifeState::Live || send.schedule.controller().encoderFailed()) {
+    if (send.life.state() != LifeState::Live || send.schedule.controller().encoderFailed() ||
+        send.pacedFlight) {
         return none();
     }
     const uint64_t nowUs = lane.clockUs(Clock::now());
-    if (!flightLeft(send)) {
-        send.askAgainUs = nowUs + FLIGHT_CHECK_US;
-        return none();
-    }
     const FrameSchedule::Due due =
         send.schedule.due(send.life.datagramLimit(), picture.link.blocked(), nowUs);
     send.askAgainUs = due.askAgainUs;
@@ -391,19 +445,6 @@ void ScreenSender::leaveOut(ScreenLane& lane, LanePicture& picture) noexcept {
     if (send.schedule.controller().encoderFailed()) picture.link.giveUp();
 }
 
-bool ScreenSender::flightLeft(LaneSendState& send) noexcept {
-    if (!send.flightEnds) return true;
-    if (const std::optional<size_t> unsent = shared_.socket.unsentBytes()) {
-        // What was given to the socket after the flight leaves after it.
-        if (*unsent > accepted_ - *send.flightEnds) return false;
-    } else if (!shared_.socket.waitForRoom(std::chrono::microseconds::zero())) {
-        return false;
-    }
-    send.flightEnds.reset();
-    send.schedule.controller().onFlightLeft();
-    return true;
-}
-
 void ScreenSender::sizeSendBuffer() noexcept {
     size_t wanted = 0;
     for (const auto& slot : shared_.table) {
@@ -417,52 +458,100 @@ void ScreenSender::sizeSendBuffer() noexcept {
     shared_.socket.setSendBuffer(sendBufferAsked_);
 }
 
-void ScreenSender::sendFrame(ScreenLane& lane, LanePicture& picture,
-                             const PictureRing::Cell& cell) noexcept {
-    LaneSendState& send = lane.send.get();
-    const auto shardLimit = static_cast<uint32_t>(send.life.datagramLimit() - MEDIA_OVERHEAD_BYTES -
-                                                  VIDEO_HEADER_BYTES);
-    const uint64_t startUs = lane.clockUs(Clock::now());
-    const bool keyframe = cell.refFrame == 0;
-    Flight flight{cell, planFrame(cell.size, shardLimit), 0,
-                  keyframe ? VIDEO_FLAG_KEYFRAME : uint8_t{0}};
-    if (!flight.plan.valid()) {
-        refuse(lane, picture, SendController::Refused::TooLarge);
-        return;
-    }
-    flight.parityShards = send.schedule.controller().parityShards(flight.plan, startUs);
-    uint64_t lastOfFlight = 0;
-    for (uint32_t shard = 0; shard < flight.plan.dataShards; shard++) {
+void ScreenSender::sendShard(ScreenLane& lane, const Flight& flight, uint32_t shard) noexcept {
+    if (shard < flight.plan.dataShards) {
         addData(lane, flight, shard);
-        lastOfFlight = send.lastPacketNumber;
-        if (batched_ == 0) serveOthers(lane);
-    }
-    for (uint32_t p = 0; p < flight.parityShards; p++) {
-        const uint32_t shard = flight.plan.dataShards + p;
+    } else {
         addParity(lane, flight, flight.plan.blockOf(shard), flight.plan.rowOf(shard));
-        lastOfFlight = send.lastPacketNumber;
-        if (batched_ == 0) serveOthers(lane);
     }
-    flush();
+}
 
+void ScreenSender::finishFlight(ScreenLane& lane, LanePicture& picture,
+                                const PictureRing::Cell& cell, const ShardPlan& plan,
+                                uint32_t parityShards, uint64_t startUs, uint64_t lastPacketNumber,
+                                uint64_t paceBps) noexcept {
+    LaneSendState& send = lane.send.get();
     SentFlight sent;
     sent.frame = cell.frame;
     sent.refFrame = cell.refFrame;
-    sent.plan = flight.plan;
-    sent.parityShards = flight.parityShards;
+    sent.plan = plan;
+    sent.parityShards = parityShards;
     sent.firstSendUs = startUs;
-    sent.lastPacketNumber = lastOfFlight;
+    sent.lastPacketNumber = lastPacketNumber;
+    sent.paceBps = paceBps;
     send.schedule.onFrameSent(sent, cell.changed, send.orderedUs, lane.clockUs(cell.capturedAt));
-    send.flightEnds = accepted_;
     send.lastFrame = cell.frame;
     const uint64_t sentUs = lane.clockUs(Clock::now());
     send.life.onFrameSent(sentUs);
     lane.status.sentFrames.onFrameSent(sentUs);
 
     count(shared_.counters.framesSent);
-    count(shared_.counters.parityShardsSent, flight.parityShards);
-    if (keyframe) count(shared_.counters.keyframesSent);
+    count(shared_.counters.parityShardsSent, parityShards);
+    if (cell.refFrame == 0) count(shared_.counters.keyframesSent);
     lane.status.framesSent.fetch_add(1, std::memory_order_relaxed);
+    picture.link.ring().take();
+
+    if (const auto deferred = std::exchange(send.deferredReport, std::nullopt)) {
+        handleReport(lane, deferred->report, deferred->packetNumber, deferred->arrivedAt);
+    }
+}
+
+void ScreenSender::sendFrame(ScreenLane& lane, LanePicture& picture,
+                             const PictureRing::Cell& cell) noexcept {
+    LaneSendState& send = lane.send.get();
+    const auto shardLimit = static_cast<uint32_t>(send.life.datagramLimit() - MEDIA_OVERHEAD_BYTES -
+                                                  VIDEO_HEADER_BYTES);
+    const auto startAt = Clock::now();
+    const uint64_t startUs = lane.clockUs(startAt);
+    const bool keyframe = cell.refFrame == 0;
+    Flight flight{cell, planFrame(cell.size, shardLimit), 0,
+                  keyframe ? VIDEO_FLAG_KEYFRAME : uint8_t{0}};
+    if (!flight.plan.valid()) {
+        refuse(lane, picture, SendController::Refused::TooLarge);
+        picture.link.ring().take();
+        return;
+    }
+    flight.parityShards = send.schedule.controller().parityShards(flight.plan, startUs);
+    const uint32_t totalShards = flight.plan.dataShards + flight.parityShards;
+    const uint64_t paceBps = send.schedule.controller().flightPaceBps(totalShards);
+    if (paceBps == 0) {
+        uint64_t lastOfFlight = 0;
+        for (uint32_t shard = 0; shard < totalShards; shard++) {
+            sendShard(lane, flight, shard);
+            lastOfFlight = send.lastPacketNumber;
+            if (batched_ == 0) serveOthers(lane);
+        }
+        flush();
+        finishFlight(lane, picture, cell, flight.plan, flight.parityShards, startUs, lastOfFlight,
+                     0);
+        return;
+    }
+    uint64_t bytesSent = 0;
+    uint64_t lastOfFlight = 0;
+    const uint32_t firstBurst = std::min(SendController::FIRST_BURST_DATAGRAMS, totalShards);
+    for (uint32_t shard = 0; shard < firstBurst; shard++) {
+        sendShard(lane, flight, shard);
+        lastOfFlight = send.lastPacketNumber;
+        const uint32_t payload =
+            shard < flight.plan.dataShards ? flight.plan.bytesOf(shard) : flight.plan.shardBytes;
+        bytesSent += payload + MEDIA_OVERHEAD_BYTES + VIDEO_HEADER_BYTES;
+    }
+    flush();
+    LaneSendState::PacedFlight paced;
+    paced.plan = flight.plan;
+    paced.parityShards = flight.parityShards;
+    paced.flags = flight.flags;
+    paced.nextShard = firstBurst;
+    paced.bytesSent = bytesSent;
+    paced.paceBps = paceBps;
+    paced.startUs = startUs;
+    paced.startAt = startAt;
+    paced.nextBurstAt =
+        startAt + std::chrono::microseconds(SendController::flightOffsetUs(bytesSent, paceBps));
+    paced.lastPacketNumber = lastOfFlight;
+    send.pacedFlight = paced;
+    serveOthers(lane);
+    continueFlight(lane, picture);
 }
 
 void ScreenSender::sendRepair(ScreenLane& lane, const RepairOrder& order) noexcept {
@@ -562,9 +651,6 @@ void ScreenSender::flush() noexcept {
     while (done < batched_) {
         const auto rest = std::span(batch_).subspan(done, batched_ - done);
         const SendOutcome outcome = shared_.socket.send(rest);
-        for (const OutgoingDatagram& datagram : rest.first(outcome.taken)) {
-            accepted_ += datagram.bytes.size();
-        }
         done += outcome.taken;
         if (outcome.taken != 0) stuck_ = false;
         count(shared_.counters.datagramsSent, outcome.taken - outcome.failed);

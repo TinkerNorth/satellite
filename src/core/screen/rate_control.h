@@ -27,7 +27,9 @@ struct FrameEvidence {
     bool loss = false; // the report that timed this frame counted lost datagrams
     // What this one frame measured of the path, if it could.
     std::optional<uint64_t> capacitySampleBps = std::nullopt;
-    bool capacityAtMost = false; // the path carries that much or less
+    bool capacityAtMost = false;                     // the path carries that much or less
+    bool capacityAtLeast = false;                    // paced in bursts: arrived as fast as it left
+    std::optional<uint32_t> flightUs = std::nullopt; // time the path needs for a whole flight
 };
 
 // What one report counted since the one before it.
@@ -55,6 +57,16 @@ class BitrateController {
     // interval drops what it cannot carry before any delay shows.
     void onLoss(const LossEvidence& evidence, uint32_t roundTripUs, uint64_t nowUs) noexcept;
 
+    // Decisions from PathWait (docs/ARCHITECTURE.md, "Screen").
+    void onPathFull() noexcept;
+    void onPathCarried(uint64_t bitsPerSecond, uint64_t nowUs) noexcept;
+    void onPathEmptied() noexcept { behind_ = false; }
+    void onPathWidened(uint64_t bitsPerSecond) noexcept;
+    void onPathCrowded(uint64_t deliveredBps, uint64_t nowUs) noexcept;
+    void onPathOurs(uint64_t deliveredBps, uint64_t nowUs) noexcept;
+    void onPathForeign() noexcept;
+    void onPathReset() noexcept;
+
     uint64_t bitsPerSecond() const noexcept { return bitsPerSecond_; }
     // Whether the path showed a queue a moment ago: loss that comes with one is the
     // path's queue overflowing, which parity cannot repair. It ends by itself, because
@@ -79,9 +91,20 @@ class BitrateController {
     void cut(std::optional<uint64_t> capacityBps, uint32_t roundTripUs, uint64_t nowUs) noexcept;
     void lowerTo(uint64_t bitsPerSecond, uint32_t roundTripUs, uint64_t nowUs) noexcept;
     void climb(std::optional<uint64_t> capacityBps, uint64_t nowUs) noexcept;
+    void climbByFlight(uint32_t flightUs, std::optional<uint64_t> frameCapacityBps,
+                       uint64_t nowUs) noexcept;
+    uint64_t climbCap(uint64_t nowUs) const noexcept;
 
     BitrateLimits limits_;
     uint64_t bitsPerSecond_;
+    uint64_t beforeHoldBps_ = 0;
+    uint64_t beforeCutBps_ = 0; // before cuts the rate has not returned from yet
+    uint64_t ceilingBps_ = 0;   // of a crowded radio
+    uint64_t ceilingUntilUs_ = 0;
+    uint64_t ceilingLastsUs_ = 0;
+    std::array<uint64_t, 2> heldSamples_{};
+    uint32_t heldSampleCount_ = 0;
+    bool behind_ = false;
     std::optional<FrameEvidence> previous_;
     std::optional<uint64_t> lastCutUs_;
     std::optional<uint64_t> lastFrameUs_;

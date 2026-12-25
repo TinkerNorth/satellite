@@ -80,7 +80,6 @@ class MarkingSocket final : public IMediaSocket {
     bool waitForRoom(std::chrono::microseconds limit) noexcept override {
         return inner_.waitForRoom(limit);
     }
-    std::optional<size_t> unsentBytes() const noexcept override { return inner_.unsentBytes(); }
     void setSendBuffer(size_t bytes) noexcept override { inner_.setSendBuffer(bytes); }
     size_t sendBufferBytes() const noexcept override { return inner_.sendBufferBytes(); }
     void setDestinations(std::span<const MediaAddress> to) override {

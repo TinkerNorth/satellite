@@ -14,6 +14,31 @@ std::optional<RepairOrder> FrameSchedule::onReport(const ReportMessage& report,
     const std::optional<RepairOrder> repair = controller_.onReport(report, packetNumber, nowUs);
     start_.onReport(controller_.ackFrame());
     pace_.onReport(report.behind, report.decode10us, nowUs);
+    switch (wait_.onReport(report, nowUs)) {
+    case PathWait::Turn::None:
+        break;
+    case PathWait::Turn::Full:
+        controller_.onPathFull();
+        break;
+    case PathWait::Turn::Emptied:
+        controller_.onPathEmptied();
+        break;
+    case PathWait::Turn::Widened:
+        controller_.onPathWidened(wait_.carriedBps());
+        break;
+    case PathWait::Turn::Crowded:
+        controller_.onPathCrowded(wait_.deliveredBps(), nowUs);
+        break;
+    case PathWait::Turn::Ours:
+        controller_.onPathOurs(wait_.deliveredBps(), nowUs);
+        break;
+    case PathWait::Turn::Foreign:
+        controller_.onPathForeign();
+        break;
+    }
+    if (wait_.full() && wait_.carriedBps() != 0) {
+        controller_.onPathCarried(wait_.carriedBps(), nowUs);
+    }
     return repair;
 }
 
@@ -24,6 +49,10 @@ void FrameSchedule::onFrameSent(const SentFlight& flight, bool changed, uint64_t
     const bool asked = flight.refFrame == 0 && controller_.keyframeAsked();
     start_.onFrameSent(flight.frame, asked || !std::exchange(anySent_, true), orderedUs);
     controller_.onFlightStarted(flight);
+    wait_.onFlightSent(
+        {flight.frame, flight.plan.dataShards + flight.parityShards,
+         flight.plan.shardBytes + static_cast<uint32_t>(MEDIA_OVERHEAD_BYTES + VIDEO_HEADER_BYTES),
+         static_cast<uint32_t>(flight.lastPacketNumber & UINT32_MAX), flight.paceBps});
     pace_.onFrameSent(orderedUs, capturedUs);
     still_.onFrameSent({flight.frame, flight.refFrame}, changed, flight.firstSendUs);
     leftOutUs_.reset();
@@ -51,6 +80,7 @@ FrameSchedule::Due FrameSchedule::decide(uint32_t datagramLimit, bool blocked,
     const std::optional<uint32_t> roundTripUs = controller_.roundTripUs();
     if (watch_.stopped(nowUs, roundTripUs)) return out;
     askAt(watch_.stopsUs(roundTripUs) + 1);
+    if (wait_.full()) return out;
 
     FrameOrder order = controller_.nextFrame(datagramLimit, nowUs);
     if (order.kind == FrameKind::Skip) {

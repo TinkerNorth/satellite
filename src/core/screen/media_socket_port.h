@@ -62,10 +62,6 @@ class IMediaSocket {
     // After a send that was full: waits in the system until there may be room, no
     // longer than `limit`. True when there may be. Send thread.
     virtual bool waitForRoom(std::chrono::microseconds limit) noexcept = 0;
-    // What the system took and has not handed to the network yet, by its own count,
-    // which may include what a datagram costs it. Nothing where it keeps no count.
-    // Send thread.
-    virtual std::optional<size_t> unsentBytes() const noexcept = 0;
     // The proven addresses of the streams there are, each time they change: for a system
     // that marks datagrams by where they go. Control thread; it may take its time.
     virtual void setDestinations(std::span<const MediaAddress> to) = 0;

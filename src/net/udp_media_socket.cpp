@@ -2,6 +2,7 @@
 #include "net/udp_media_socket.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <limits>
 #include <thread>
@@ -9,16 +10,15 @@
 #ifndef _WIN32
 #include <poll.h>
 #endif
-#ifdef __linux__
-#include <linux/sockios.h>
-#endif
 
 namespace satellite::screen {
 
 namespace {
 
+#ifndef _WIN32
 // DSCP AF41 (34) << 2: Wi-Fi maps it to its video class.
 constexpr int TOS_VIDEO = 0x88;
+#endif
 // What a stream has room for until its rate says otherwise.
 constexpr size_t FIRST_SEND_BUFFER_BYTES = size_t{128} * 1024;
 constexpr int RECEIVE_BUFFER_BYTES = 1024 * 1024;
@@ -148,6 +148,7 @@ ReceiveOutcome UdpMediaSocket::receive(std::span<uint8_t> into, IncomingDatagram
     return ReceiveOutcome::Nothing;
 }
 
+#ifndef __linux__
 UdpMediaSocket::SendOne UdpMediaSocket::sendOne(const OutgoingDatagram& datagram) noexcept {
     const sockaddr_in to = socketAddress(datagram.to);
 #ifdef _WIN32
@@ -169,9 +170,53 @@ UdpMediaSocket::SendOne UdpMediaSocket::sendOne(const OutgoingDatagram& datagram
 #endif
     return full || outOfBuffers_ ? SendOne::Full : SendOne::Failed;
 }
+#endif
 
 SendOutcome UdpMediaSocket::send(std::span<const OutgoingDatagram> run) noexcept {
     SendOutcome out;
+#ifdef __linux__
+    constexpr size_t BATCH = 32;
+    std::array<mmsghdr, BATCH> headers{};
+    std::array<iovec, BATCH> iovs{};
+    std::array<sockaddr_in, BATCH> addrs{};
+    size_t offset = 0;
+    while (offset < run.size()) {
+        const size_t count = std::min(BATCH, run.size() - offset);
+        for (size_t i = 0; i < count; i++) {
+            const OutgoingDatagram& datagram = run[offset + i];
+            addrs[i] = socketAddress(datagram.to);
+            iovs[i].iov_base = const_cast<uint8_t*>(datagram.bytes.data());
+            iovs[i].iov_len = datagram.bytes.size();
+            headers[i] = {};
+            headers[i].msg_hdr.msg_name = &addrs[i];
+            headers[i].msg_hdr.msg_namelen = sizeof(addrs[i]);
+            headers[i].msg_hdr.msg_iov = &iovs[i];
+            headers[i].msg_hdr.msg_iovlen = 1;
+        }
+        const int sent =
+            sendmmsg(socket_, headers.data(), static_cast<unsigned int>(count), MSG_DONTWAIT);
+        if (sent > 0) {
+            out.taken += static_cast<size_t>(sent);
+            offset += static_cast<size_t>(sent);
+            continue;
+        }
+        if (sent == 0) {
+            out.full = true;
+            break;
+        }
+        const int error = errno;
+        if (error == EINTR) continue;
+        const bool full = error == EAGAIN || error == EWOULDBLOCK;
+        outOfBuffers_ = error == ENOBUFS;
+        if (full || outOfBuffers_) {
+            out.full = true;
+            break;
+        }
+        out.failed++;
+        out.taken++;
+        offset++;
+    }
+#else
     for (const OutgoingDatagram& datagram : run) {
         const SendOne one = sendOne(datagram);
         if (one == SendOne::Full) {
@@ -181,6 +226,7 @@ SendOutcome UdpMediaSocket::send(std::span<const OutgoingDatagram> run) noexcept
         if (one == SendOne::Failed) out.failed++;
         out.taken++;
     }
+#endif
     return out;
 }
 
@@ -198,23 +244,6 @@ bool UdpMediaSocket::waitForRoom(std::chrono::microseconds limit) noexcept {
 #else
     pollfd waited{socket_, POLLOUT, 0};
     return poll(&waited, 1, ms) > 0;
-#endif
-}
-
-std::optional<size_t> UdpMediaSocket::unsentBytes() const noexcept {
-#if defined(__linux__)
-    int bytes = 0;
-    if (ioctl(socket_, SIOCOUTQ, &bytes) != 0 || bytes < 0) return std::nullopt;
-    return static_cast<size_t>(bytes);
-#elif defined(__APPLE__)
-    int bytes = 0;
-    socklen_t length = sizeof(bytes);
-    if (getsockopt(socket_, SOL_SOCKET, SO_NWRITE, &bytes, &length) != 0 || bytes < 0) {
-        return std::nullopt;
-    }
-    return static_cast<size_t>(bytes);
-#else
-    return std::nullopt;
 #endif
 }
 

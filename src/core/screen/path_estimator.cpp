@@ -12,6 +12,9 @@ namespace {
 constexpr int32_t ROUND_TRIP_MAX_US = 5'000'000;
 constexpr int64_t ROUND_TRIP_SMOOTHING = 8;
 constexpr uint32_t CAPACITY_MIN_DATAGRAMS = 8;
+constexpr int64_t IDLE_GAP_MIN_US = 2'000;
+constexpr uint64_t PACED_AT_LEAST_PERCENT = 90;
+constexpr uint64_t PERCENT = 100;
 constexpr uint64_t BITS_PER_BYTE_US = 8'000'000; // bytes per microsecond to bits per second
 
 uint32_t low32(uint64_t us) noexcept { return static_cast<uint32_t>(us & UINT32_MAX); }
@@ -80,6 +83,24 @@ std::optional<uint64_t> CapacityEstimate::bitsPerSecond() const noexcept {
     return *low;
 }
 
+std::optional<uint64_t> CapacityEstimate::peakBitsPerSecond() const noexcept {
+    if (count_ == 0) return std::nullopt;
+    const auto end = samples_.begin() + static_cast<std::ptrdiff_t>(count_);
+    return *std::max_element(samples_.begin(), end);
+}
+
+void PathEstimator::resetPath() noexcept {
+    capacity_ = {};
+    baseline_ = {};
+    shortestRoundTrip_ = {};
+    roundTripUs_.reset();
+    clockOffset_.reset();
+    roundTripExcessUs_ = 0;
+    endFrame_ = 0;
+    endUs_ = 0;
+    tailUs_ = 0;
+}
+
 void PathEstimator::readRoundTrip(const ReportMessage& report, uint64_t nowUs) noexcept {
     // A saturated hold says only "at least this long", or that nothing was there to echo.
     if (report.receivedPackets == 0 || report.holdUs == REPORT_FIELD_SATURATED) return;
@@ -122,6 +143,17 @@ PathEstimator::FrameReading PathEstimator::onFrameTiming(const FrameTiming& timi
     const uint32_t offset = timing.firstArrivalUs - low32(flight.firstSendUs);
     if (!clockOffset_) clockOffset_ = offset;
     const int64_t delay = clockDifference(offset, *clockOffset_);
+    // A frame that arrived after the previous one's parity had long gone did not wait
+    // behind our own datagrams: its delay is the new zero.
+    if (endFrame_ != 0 && timing.frame == endFrame_ + 1) {
+        const int64_t gap = clockDifference(timing.firstArrivalUs, endUs_);
+        if (gap > static_cast<int64_t>(tailUs_ * 2) + IDLE_GAP_MIN_US) baseline_ = {};
+    }
+    endFrame_ = timing.spanUs == REPORT_FIELD_SATURATED ? 0 : timing.frame;
+    endUs_ = timing.firstArrivalUs + timing.spanUs;
+    tailUs_ = timing.packets > 1
+                  ? uint64_t{timing.spanUs} * flight.parityShards / (timing.packets - 1U)
+                  : 0;
     baseline_.add(delay, nowUs);
 
     // Until a frame is complete it took at most its data shards to complete it;
@@ -130,13 +162,26 @@ PathEstimator::FrameReading PathEstimator::onFrameTiming(const FrameTiming& timi
     const uint32_t datagrams = std::min<uint32_t>(timing.packets, flight.dataShards);
     if (datagrams >= CAPACITY_MIN_DATAGRAMS && timing.spanUs != 0 && !flight.repaired) {
         const uint64_t bytes = uint64_t{datagrams - 1} * flight.datagramBytes;
-        out.capacityBps = bytes * BITS_PER_BYTE_US / timing.spanUs;
+        const uint64_t rawBps = bytes * BITS_PER_BYTE_US / timing.spanUs;
         out.capacityAtMost = timing.spanUs == REPORT_FIELD_SATURATED;
+        out.capacityAtLeast = !out.capacityAtMost && flight.paceBps != 0 &&
+                              rawBps * PERCENT >= flight.paceBps * PACED_AT_LEAST_PERCENT;
         if (out.capacityAtMost) {
-            capacity_.addAtMost(*out.capacityBps);
-        } else {
+            out.capacityBps = rawBps;
+            capacity_.addAtMost(rawBps);
+        } else if (out.capacityAtLeast) {
+            out.capacityBps = std::min(rawBps, flight.paceBps);
             capacity_.add(*out.capacityBps);
+        } else {
+            out.capacityBps = rawBps;
+            capacity_.add(rawBps);
         }
+    }
+    if (timing.packets >= 2 && !flight.repaired && timing.spanUs != REPORT_FIELD_SATURATED &&
+        !out.capacityAtLeast) {
+        const uint64_t wholeUs = uint64_t{timing.spanUs} *
+                                 (flight.dataShards + flight.parityShards) / (timing.packets - 1U);
+        out.flightUs = static_cast<uint32_t>(std::min<uint64_t>(wholeUs, UINT32_MAX));
     }
     const int64_t queue = delay - baseline_.value(nowUs).value_or(delay);
     out.queueUs = static_cast<uint32_t>(std::max<int64_t>(queue, 0));

@@ -131,6 +131,7 @@ set(SATELLITE_SCREEN_CORE_SOURCES
     src/core/screen/media_wire.cpp
     src/core/screen/frame_parity.cpp
     src/core/screen/path_estimator.cpp
+    src/core/screen/path_wait.cpp
     src/core/screen/rate_control.cpp
     src/core/screen/send_controller.cpp
     src/core/screen/frame_schedule.cpp
@@ -1327,6 +1328,7 @@ satellite_add_pure_test(test_media_wire tests/test_media_wire.cpp)
 # The sender's decisions against a viewer that follows the contract, over a
 # simulated path (tests/screen_viewer_model.h).
 satellite_add_pure_test(test_send_controller tests/test_send_controller.cpp)
+satellite_add_pure_test(test_path_wait tests/test_path_wait.cpp)
 satellite_add_pure_test(test_stream_life tests/test_stream_life.cpp)
 satellite_add_pure_test(test_sound_route tests/test_sound_route.cpp)
 satellite_add_pure_test(test_proven_address tests/test_proven_address.cpp)
@@ -2468,8 +2470,9 @@ if(SATELLITE_FUZZ)
         src/core/screen/proven_address.cpp)
     satellite_add_media_fuzz(fuzz_media_report report
         src/core/screen/media_wire.cpp src/core/screen/path_estimator.cpp
-        src/core/screen/rate_control.cpp src/core/screen/send_controller.cpp
-        src/core/screen/viewer_pace.cpp src/core/screen/frame_schedule.cpp)
+        src/core/screen/path_wait.cpp src/core/screen/rate_control.cpp
+        src/core/screen/send_controller.cpp src/core/screen/viewer_pace.cpp
+        src/core/screen/frame_schedule.cpp)
     # Not a peer's bytes but an encoder's, read by the picture adapters' tests.
     satellite_add_media_fuzz(fuzz_media_headers headers src/core/screen/stream_headers.cpp)
 endif()

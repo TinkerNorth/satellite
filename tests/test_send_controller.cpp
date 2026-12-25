@@ -38,7 +38,8 @@ class Simulation {
     Simulation(const SendLimits& limits, const PathShape& shape, uint32_t reportEveryFrames = 1)
         : schedule(limits, 0, watchFrom(1'000, 2 * shape.delayUs)),
           controller(schedule.controller()), down(shape, 11), up(shape, 12),
-          viewer(reportEveryFrames), intervalUs_(limits.bitrate.frameIntervalUs) {
+          viewer(reportEveryFrames, limits.bitrate.frameIntervalUs),
+          intervalUs_(limits.bitrate.frameIntervalUs) {
         up.shape.loss = 0;
         up.shape.bitsPerSecond = 1'000 * MBPS;
         viewer.sentFrame = [this](const VideoHeader& frame) { return contentOf(frame.frame); };
@@ -88,7 +89,6 @@ class Simulation {
 
     uint64_t nowUs = 1'000;
     bool picturesChange = true;
-    bool socketBlocked = false;
     enum class Made : uint8_t { Frame, LeftOut, Empty };
     std::function<Made(const FrameOrder&)> encode; // nothing: a frame each time
     double keyframeCost = 3.0;                     // a keyframe's bytes against an average frame's
@@ -197,7 +197,6 @@ class Simulation {
         frameBytes_[order.frame] = bytes;
         const bool changed = std::exchange(unshown_, false);
         schedule.onFrameSent(flight, changed, orderedUs_, capturedUs_);
-        if (!socketBlocked) controller.onFlightLeft();
         if (order.kind == FrameKind::Again) (changed ? newAsAgain : repeats)++;
         if (changed) newestChange = order.frame;
         if (!keyframe) largestTarget = std::max(largestTarget, order.targetBytes);
@@ -517,7 +516,7 @@ void testChainRepair() {
 }
 
 void testSkipAndTooLarge() {
-    TEST("no frame while the flight before is still in the socket, and no number is spent");
+    TEST("the first frame is a keyframe, and the next predicts from it");
     SendController controller(limitsAt(60, 30 * MBPS));
     const FrameOrder first = controller.nextFrame(1200, 1'000);
     EXPECT(first.kind == FrameKind::Keyframe);
@@ -528,8 +527,6 @@ void testSkipAndTooLarge() {
     flight.parityShards = 2;
     flight.firstSendUs = 1'000;
     controller.onFlightStarted(flight);
-    EXPECT(controller.nextFrame(1200, 17'000).kind == FrameKind::Skip);
-    controller.onFlightLeft();
     const FrameOrder second = controller.nextFrame(1200, 33'000);
     EXPECT(second.kind == FrameKind::Predicted);
     EXPECT_EQ(second.frame, 2U);
@@ -551,7 +548,6 @@ void testSkipAndTooLarge() {
     flight.frame = 2;
     flight.firstSendUs = 251'000;
     controller.onFlightStarted(flight);
-    controller.onFlightLeft();
     EXPECT_EQ(controller.nextFrame(1200, 270'000).targetBytes, second.targetBytes);
 
     TEST("an encoder that gives nothing sendable is asked later each time, and given up on");
@@ -579,7 +575,6 @@ void testSkipAndTooLarge() {
         for (int bad = 0; bad < 7; bad++) recovers.onFrameRefused(Refused::TooLarge, 1'000);
         flight.frame = static_cast<uint32_t>(i + 1);
         recovers.onFlightStarted(flight);
-        recovers.onFlightLeft();
     }
     EXPECT(!recovers.encoderFailed());
 
@@ -886,7 +881,6 @@ void testKeyframeLostBeforeAStillPicture() {
         packet += flight.plan.dataShards + flight.parityShards;
         flight.lastPacketNumber = packet;
         controller.onFlightStarted(flight);
-        controller.onFlightLeft();
     };
     send(1, 0, 1'000);
     send(2, 1, 17'000);
@@ -1324,7 +1318,6 @@ void testDecoderStarts() {
             flight.firstSendUs = uint64_t{frame} * 16'666;
             flight.lastPacketNumber = uint64_t{frame} * 10;
             schedule.onFrameSent(flight, true, flight.firstSendUs, flight.firstSendUs);
-            schedule.controller().onFlightLeft();
         }
         return schedule;
     };
@@ -1359,7 +1352,6 @@ void testDecoderStarts() {
             flight.firstSendUs = atUs;
             flight.lastPacketNumber = uint64_t{frame} * 10;
             schedule.onFrameSent(flight, true, atUs, atUs);
-            schedule.controller().onFlightLeft();
             frame++;
         };
         EXPECT(schedule.due(1200, false, 300'000).order.kind == FrameKind::Keyframe);

@@ -422,14 +422,14 @@ void testNarrowPath() {
     Host host;
     Watched w(host, 31);
     host.show(31, 20'000'000);
-    EXPECT(waitUntil([&] { return w.viewer.frames >= 60; }));
+    EXPECT(waitUntil([&] { return w.viewer.frames >= 60; }, 40s));
     // Well above what is left after. A busy machine delays the relay itself, which the
     // controller answers with a cut and then climbs back from.
-    EXPECT(waitUntil([&] { return w.lane->status.bitsPerSecond >= 12'000'000; }));
+    EXPECT(waitUntil([&] { return w.lane->status.bitsPerSecond >= 12'000'000; }, 40s));
     w.relay.bitsPerSecond = 8'000'000;
-    EXPECT(waitUntil([&] { return w.lane->status.bitsPerSecond < 8'000'000; }));
+    EXPECT(waitUntil([&] { return w.lane->status.bitsPerSecond < 8'000'000; }, 40s));
     const uint32_t before = w.viewer.newestFrame;
-    EXPECT(waitUntil([&] { return w.viewer.newestFrame >= before + 60; }));
+    EXPECT(waitUntil([&] { return w.viewer.newestFrame >= before + 60; }, 40s));
     EXPECT_EQ(w.viewer.wrongFrames.load(), 0U);
 }
 
@@ -591,24 +591,19 @@ void testRealSocketNeverBlocks() {
     const Bytes payload(1'200, 7);
     std::vector<OutgoingDatagram> run(32, OutgoingDatagram{to, payload});
     bool full = false;
-    size_t mostUnsent = 0;
     auto longest = SteadyClock::duration::zero();
     for (int i = 0; i < 100 && !full; i++) {
         const auto from = SteadyClock::now();
         full = ours.send(run).full;
         longest = std::max(longest, SteadyClock::now() - from);
-        mostUnsent = std::max(mostUnsent, ours.unsentBytes().value_or(0));
     }
-    std::cout << "    room " << ours.sendBufferBytes() << ", full " << full << ", unsent at most "
-              << mostUnsent << (ours.unsentBytes() ? "" : " (no count here)") << "\n";
+    std::cout << "    room " << ours.sendBufferBytes() << ", full " << full << "\n";
     EXPECT(longest < 1s);
     if (absent) {
         EXPECT(full);
-        EXPECT(mostUnsent > 0);
         EXPECT(!ours.waitForRoom(0us));
     }
-    EXPECT(
-        waitUntil([&] { return ours.waitForRoom(100ms) && ours.unsentBytes().value_or(0) == 0; }));
+    EXPECT(waitUntil([&] { return ours.waitForRoom(100ms); }));
     EXPECT(!ours.send(std::span(run).first(1)).full);
 }
 

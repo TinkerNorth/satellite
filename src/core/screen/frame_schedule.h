@@ -7,6 +7,7 @@
 #pragma once
 
 #include "core/screen/decoder_start.h"
+#include "core/screen/path_wait.h"
 #include "core/screen/report_watch.h"
 #include "core/screen/send_controller.h"
 #include "core/screen/still_picture.h"
@@ -21,17 +22,23 @@ class FrameSchedule {
   public:
     // `watch` goes on: a stream that gains a picture was reporting before it.
     FrameSchedule(const SendLimits& limits, uint32_t lastFrame, const ReportWatch& watch) noexcept
-        : controller_(limits, lastFrame), pace_(limits.bitrate.frameIntervalUs),
-          still_(limits.bitrate.frameIntervalUs), watch_(watch),
-          intervalUs_(limits.bitrate.frameIntervalUs) {}
+        : controller_(limits, lastFrame), wait_(limits.bitrate.frameIntervalUs),
+          pace_(limits.bitrate.frameIntervalUs), still_(limits.bitrate.frameIntervalUs),
+          watch_(watch), intervalUs_(limits.bitrate.frameIntervalUs) {}
 
     SendController& controller() noexcept { return controller_; }
     const SendController& controller() const noexcept { return controller_; }
+    const PathWait& pathWait() const noexcept { return wait_; }
     const ReportWatch& watch() const noexcept { return watch_; }
     const ViewerPace& pace() const noexcept { return pace_; }
 
     // The stream's address is proven.
     void start(uint64_t nowUs, uint32_t proofTookUs) noexcept { watch_.start(nowUs, proofTookUs); }
+    // The stream's proven address moved to another path.
+    void onAddressMoved() noexcept {
+        controller_.onAddressMoved();
+        wait_ = PathWait(intervalUs_);
+    }
     std::optional<RepairOrder> onReport(const ReportMessage& report, uint64_t packetNumber,
                                         uint64_t nowUs) noexcept;
     // `changed`: it shows what no frame before it did.
@@ -53,6 +60,7 @@ class FrameSchedule {
     Due decide(uint32_t datagramLimit, bool blocked, uint64_t nowUs) noexcept;
 
     SendController controller_;
+    PathWait wait_;
     ViewerPace pace_;
     DecoderStart start_;
     StillPicture still_;

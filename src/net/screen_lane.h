@@ -138,6 +138,26 @@ struct LaneSendState {
         return limits;
     }
 
+    // A long flight (> 32 datagrams) paced in bursts so a small switch buffer does not
+    // overflow while other streams and sound are served between bursts.
+    struct PacedFlight {
+        ShardPlan plan;
+        uint32_t parityShards = 0;
+        uint8_t flags = 0;
+        uint32_t nextShard = 0;
+        uint64_t bytesSent = 0;
+        uint64_t paceBps = 0;
+        uint64_t startUs = 0;
+        std::chrono::steady_clock::time_point startAt;
+        std::chrono::steady_clock::time_point nextBurstAt;
+        uint64_t lastPacketNumber = 0;
+    };
+    struct DeferredReport {
+        ReportMessage report;
+        uint64_t packetNumber = 0;
+        std::chrono::steady_clock::time_point arrivedAt;
+    };
+
     MediaSealer sealer;
     StreamLife life;
     FrameSchedule schedule;
@@ -146,8 +166,8 @@ struct LaneSendState {
     PongLimit pongs;
     std::optional<uint64_t> newestHeard; // packet number: orders the addresses
     std::optional<uint64_t> askAgainUs;  // when time alone may make a frame due
-    // Of the flight the socket still holds: ScreenSender::accepted_ after its last byte.
-    std::optional<uint64_t> flightEnds;
+    std::optional<PacedFlight> pacedFlight;
+    std::optional<DeferredReport> deferredReport;
     std::optional<RepairOrder> repair; // asked for while another flight was leaving
     uint32_t orderedFrame = 0;         // the order that stands, or was taken; 0: none
     uint64_t orderedUs = 0;            // and since when

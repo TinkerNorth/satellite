@@ -46,6 +46,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     SendController& controller = schedule.controller();
     uint64_t nowUs = 0;
     schedule.start(nowUs, 1'000);
+    uint64_t packet = 0;
     for (uint32_t frame = 1; frame <= FRAMES_SENT; frame++, nowUs += FRAME_INTERVAL_US) {
         SentFlight flight;
         flight.frame = frame;
@@ -53,9 +54,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         flight.plan = planFrame(FRAME_BYTES, SHARD_LIMIT_START);
         flight.parityShards = controller.parityShards(flight.plan, nowUs);
         flight.firstSendUs = nowUs;
+        packet += flight.plan.dataShards + flight.parityShards;
+        flight.lastPacketNumber = packet;
         // The last two show no change, as on a screen that stops.
         schedule.onFrameSent(flight, frame + 2 <= FRAMES_SENT, nowUs, nowUs);
-        controller.onFlightLeft();
     }
     // Twice: the second is measured against the first, and may find a repair late.
     for (uint64_t number = 0; number < 2; number++, nowUs += FRAME_INTERVAL_US) {

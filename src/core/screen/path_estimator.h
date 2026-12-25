@@ -66,6 +66,9 @@ class CapacityEstimate {
     // The path carries at most this much: it can lower the estimate and never raise it.
     void addAtMost(uint64_t atMost) noexcept;
     std::optional<uint64_t> bitsPerSecond() const noexcept;
+    // The largest of the recent samples, for pacing long flights without under-shooting
+    // on a radio whose low percentile is lower than its bursts.
+    std::optional<uint64_t> peakBitsPerSecond() const noexcept;
 
   private:
     static constexpr size_t SAMPLES = 16;
@@ -81,6 +84,8 @@ struct FlightTiming {
     uint32_t dataShards = 0;
     uint32_t datagramBytes = 0;
     bool repaired = false;
+    uint32_t parityShards = 0;
+    uint64_t paceBps = 0; // 0: left in one burst; otherwise paced at this rate
 };
 
 struct LossSample {
@@ -97,15 +102,28 @@ class PathEstimator {
         uint32_t queueUs = 0;                // in front of this frame, over the baseline
         std::optional<uint64_t> capacityBps; // this frame's own sample
         bool capacityAtMost = false;         // its span stopped at the field's end
+        bool capacityAtLeast = false;        // a paced flight that arrived as fast as it left
+        std::optional<uint32_t> flightUs;    // time the path needs for a whole such flight
     };
     FrameReading onFrameTiming(const FrameTiming& timing, const FlightTiming& flight,
                                uint64_t nowUs) noexcept;
+
+    // A wait that belonged to somebody else: the current delay is the new zero.
+    void resetBaseline() noexcept {
+        baseline_ = {};
+        shortestRoundTrip_ = {};
+    }
+    // The viewer moved to another address: forget the old path while keeping packet counts.
+    void resetPath() noexcept;
 
     std::optional<uint32_t> roundTripUs() const noexcept { return roundTripUs_; }
     // The newest round trip over the shortest of the last 10 s: the queue as a
     // report shows it when no frame was completed to time.
     uint32_t roundTripExcessUs() const noexcept { return roundTripExcessUs_; }
     std::optional<uint64_t> capacityBps() const noexcept { return capacity_.bitsPerSecond(); }
+    std::optional<uint64_t> peakCapacityBps() const noexcept {
+        return capacity_.peakBitsPerSecond();
+    }
 
   private:
     void readRoundTrip(const ReportMessage& report, uint64_t nowUs) noexcept;
@@ -119,6 +137,9 @@ class PathEstimator {
     uint32_t lastHighestPacket_ = 0;
     uint32_t lastReceivedPackets_ = 0;
     bool counted_ = false;
+    uint32_t endFrame_ = 0;
+    uint32_t endUs_ = 0;
+    uint64_t tailUs_ = 0;
 };
 
 } // namespace satellite::screen

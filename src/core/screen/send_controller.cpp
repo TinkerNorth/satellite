@@ -14,6 +14,8 @@ constexpr uint32_t RETRY_DOUBLINGS_MAX = 8; // far past the spacing it is held t
 constexpr uint32_t REPAIR_MARGIN_US = 2'000;
 constexpr uint64_t LOSS_RUN_MEMORY_US = 1'000'000; // the span a report's maxLossRun covers
 constexpr uint32_t LARGE_FLIGHTS_VANISHED = 3;
+constexpr uint64_t PACE_OVER_PEAK_PERCENT = 125;
+constexpr uint64_t PERCENT = 100;
 constexpr uint64_t BITS_PER_BYTE = 8;
 constexpr uint64_t US_PER_SECOND = 1'000'000;
 
@@ -42,6 +44,18 @@ uint32_t SendController::parityShards(const ShardPlan& plan, uint64_t nowUs) con
     return parityShardsFor(plan, parityNeeds(nowUs));
 }
 
+uint64_t SendController::flightPaceBps(uint32_t datagrams) const noexcept {
+    if (datagrams <= FIRST_BURST_DATAGRAMS) return 0;
+    const std::optional<uint64_t> peak = path_.peakCapacityBps();
+    if (!peak || *peak == 0) return 0;
+    return *peak * PACE_OVER_PEAK_PERCENT / PERCENT;
+}
+
+uint64_t SendController::flightOffsetUs(uint64_t bytesSent, uint64_t paceBps) noexcept {
+    if (paceBps == 0) return 0;
+    return bytesSent * BITS_PER_BYTE * US_PER_SECOND / paceBps;
+}
+
 // The newest frame the viewer reported decoded that the encoder can still predict from.
 std::optional<uint32_t> SendController::decodedReference(uint32_t frame) const noexcept {
     if (ackFrame_ == 0 || ackFrame_ >= frame) return std::nullopt;
@@ -56,7 +70,6 @@ uint32_t SendController::keyframesLost() const noexcept {
 }
 
 FrameOrder SendController::nextFrame(uint32_t datagramLimit, uint64_t nowUs) const noexcept {
-    if (flightInSocket_) return {};
     FrameOrder order;
     const auto skipUntil = [](uint64_t us) {
         FrameOrder skip;
@@ -104,7 +117,6 @@ FrameOrder SendController::nextFrame(uint32_t datagramLimit, uint64_t nowUs) con
 }
 
 void SendController::onFlightStarted(const SentFlight& flight) noexcept {
-    flightInSocket_ = true;
     records_[flight.frame % RECORDS] = {flight, std::nullopt};
     const bool chainStart = flight.refFrame + 1 != flight.frame || flight.refFrame == 0;
     lastFrame_ = flight.frame;
@@ -196,16 +208,16 @@ void SendController::readTimings(const ReportMessage& report, bool loss, uint64_
         lastTimedFrame_ = timing.frame;
         const SentFlight& flight = record->flight;
         const uint32_t datagramBytes = datagramBytesOf(flight.plan);
-        const PathEstimator::FrameReading reading =
-            path_.onFrameTiming(timing,
-                                {flight.firstSendUs, flight.plan.dataShards, datagramBytes,
-                                 record->repairedUs.has_value()},
-                                nowUs);
+        const PathEstimator::FrameReading reading = path_.onFrameTiming(
+            timing,
+            {flight.firstSendUs, flight.plan.dataShards, datagramBytes,
+             record->repairedUs.has_value(), flight.parityShards, flight.paceBps},
+            nowUs);
         const uint32_t ownUs = behindOwnKeyframeUs(flight);
         const uint32_t queueUs = reading.queueUs > ownUs ? reading.queueUs - ownUs : 0;
-        bitrate_.onFrame(
-            {flight.firstSendUs, queueUs, loss, reading.capacityBps, reading.capacityAtMost},
-            path_.capacityBps(), path_.roundTripUs().value_or(0), nowUs);
+        bitrate_.onFrame({flight.firstSendUs, queueUs, loss, reading.capacityBps,
+                          reading.capacityAtMost, reading.capacityAtLeast, reading.flightUs},
+                         path_.capacityBps(), path_.roundTripUs().value_or(0), nowUs);
     }
 }
 
@@ -312,9 +324,14 @@ std::optional<RepairOrder> SendController::onReport(const ReportMessage& report,
     const bool loss = sample && sample->lost > 0;
     const uint32_t timedBefore = lastTimedFrame_;
     readTimings(report, loss, nowUs);
-    if (loss && lastTimedFrame_ == timedBefore) {
-        bitrate_.onUntimedLoss(path_.roundTripExcessUs(), path_.capacityBps(),
-                               path_.roundTripUs().value_or(0), nowUs);
+    if (lastTimedFrame_ != timedBefore) {
+        untimedPeakExcessUs_ = 0;
+    } else {
+        untimedPeakExcessUs_ = std::max(untimedPeakExcessUs_, path_.roundTripExcessUs());
+        if (loss) {
+            bitrate_.onUntimedLoss(untimedPeakExcessUs_, path_.capacityBps(),
+                                   path_.roundTripUs().value_or(0), nowUs);
+        }
     }
     readLoss(report, sample, nowUs);
     if (sample) {

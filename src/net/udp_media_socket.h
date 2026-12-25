@@ -27,7 +27,6 @@ class UdpMediaSocket final : public IMediaSocket {
     ReceiveOutcome receive(std::span<uint8_t> into, IncomingDatagram& out) noexcept override;
     SendOutcome send(std::span<const OutgoingDatagram> run) noexcept override;
     bool waitForRoom(std::chrono::microseconds limit) noexcept override;
-    std::optional<size_t> unsentBytes() const noexcept override;
     // The whole socket is marked when it opens, except on Windows, where IP_TOS does
     // nothing and marking is asked for by destination, from the system's quality-of-service
     // interface. That is not done, so a PC with Windows sends unmarked.
@@ -38,8 +37,10 @@ class UdpMediaSocket final : public IMediaSocket {
     }
 
   private:
+#ifndef __linux__
     enum class SendOne : uint8_t { Sent, Failed, Full };
     SendOne sendOne(const OutgoingDatagram& datagram) noexcept;
+#endif
 
     SOCKET socket_ = INVALID_SOCKET;
     std::atomic<uint16_t> port_{0};

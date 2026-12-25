@@ -19,6 +19,13 @@ constexpr uint64_t CUT_OF_CAPACITY_PERCENT = 90;
 constexpr uint32_t SLOW_SAMPLES_TO_CUT = 2;
 constexpr uint64_t CLIMB_LIMIT_OF_CAPACITY_PERCENT = 60;
 constexpr uint64_t CLIMB_PERCENT_PER_SECOND = 4;
+constexpr uint64_t RETURN_PERCENT_PER_SECOND = 50;
+constexpr uint64_t RETURN_TARGET_PERCENT = 85;
+constexpr uint64_t RETURN_AFTER_CUT_US = 1'000'000;
+constexpr uint64_t CROWDED_SETTLE_PERCENT = 80;
+constexpr uint64_t CROWDED_CEILING_PERCENT = 85;
+constexpr uint64_t CEILING_MIN_US = 10'000'000;
+constexpr uint64_t CEILING_MAX_US = 80'000'000;
 constexpr uint64_t CLIMB_STEP_MAX_US = 100'000;
 constexpr uint64_t US_PER_SECOND = 1'000'000;
 constexpr uint64_t PERCENT = 100;
@@ -66,13 +73,81 @@ void BitrateController::lowerTo(uint64_t bitsPerSecond, uint32_t roundTripUs,
                                 uint64_t nowUs) noexcept {
     // The effect of a cut is not in a report before then.
     const uint64_t settleUs = uint64_t{roundTripUs} + limits_.frameIntervalUs;
-    if (lastCutUs_ && nowUs - *lastCutUs_ < settleUs) return;
+    if (lastCutUs_ && nowUs >= *lastCutUs_ && nowUs - *lastCutUs_ < settleUs) return;
     lastCutUs_ = nowUs;
+    beforeCutBps_ = std::max(beforeCutBps_, bitsPerSecond_);
     bitsPerSecond_ = std::max(std::min(bitsPerSecond, bitsPerSecond_), limits_.floorBps);
     // What was lost at the rate before says nothing about this one.
     spanCount_ = 0;
     span_ = {};
     spanStartUs_ = nowUs;
+}
+
+void BitrateController::onPathFull() noexcept {
+    behind_ = true;
+    beforeHoldBps_ = bitsPerSecond_;
+    heldSampleCount_ = 0;
+}
+
+void BitrateController::onPathCarried(uint64_t bitsPerSecond, uint64_t nowUs) noexcept {
+    congestedUs_ = nowUs;
+    const uint64_t to =
+        std::max(bitsPerSecond * CUT_OF_CAPACITY_PERCENT / PERCENT, limits_.floorBps);
+    if (to >= bitsPerSecond_) return;
+    beforeCutBps_ = std::max(beforeCutBps_, bitsPerSecond_);
+    bitsPerSecond_ = to;
+    lastCutUs_ = nowUs;
+}
+
+void BitrateController::onPathWidened(uint64_t bitsPerSecond) noexcept {
+    behind_ = false;
+    const uint64_t cap = std::max(limits_.floorBps, limits_.capBps);
+    const uint64_t target =
+        std::min(beforeHoldBps_, bitsPerSecond * CLIMB_LIMIT_OF_CAPACITY_PERCENT / PERCENT);
+    bitsPerSecond_ = std::clamp(std::max(bitsPerSecond_, target), limits_.floorBps, cap);
+}
+
+void BitrateController::onPathCrowded(uint64_t deliveredBps, uint64_t nowUs) noexcept {
+    behind_ = true;
+    beforeHoldBps_ = bitsPerSecond_;
+    heldSampleCount_ = 0;
+    const uint64_t to = std::max(deliveredBps / 2, limits_.floorBps);
+    if (to >= bitsPerSecond_) return;
+    beforeCutBps_ = std::max(beforeCutBps_, bitsPerSecond_);
+    bitsPerSecond_ = to;
+    lastCutUs_ = nowUs;
+}
+
+void BitrateController::onPathOurs(uint64_t deliveredBps, uint64_t nowUs) noexcept {
+    behind_ = false;
+    const uint64_t cap = std::max(limits_.floorBps, limits_.capBps);
+    const uint64_t target =
+        std::min(beforeHoldBps_, deliveredBps * CROWDED_SETTLE_PERCENT / PERCENT);
+    bitsPerSecond_ = std::clamp(target, limits_.floorBps, cap);
+    beforeCutBps_ = 0; // this is what the path gave us, not a brief dip
+    const bool again = ceilingUntilUs_ != 0 && nowUs < ceilingUntilUs_ + ceilingLastsUs_;
+    ceilingLastsUs_ = again ? std::min(ceilingLastsUs_ * 2, CEILING_MAX_US) : CEILING_MIN_US;
+    ceilingUntilUs_ = nowUs + ceilingLastsUs_;
+    ceilingBps_ = deliveredBps * CROWDED_CEILING_PERCENT / PERCENT;
+}
+
+void BitrateController::onPathForeign() noexcept {
+    behind_ = false;
+    lateRun_ = 0;
+    previous_.reset();
+    congestedUs_.reset();
+    const uint64_t cap = std::max(limits_.floorBps, limits_.capBps);
+    bitsPerSecond_ = std::clamp(std::max(bitsPerSecond_, beforeHoldBps_), limits_.floorBps, cap);
+}
+
+void BitrateController::onPathReset() noexcept {
+    behind_ = false;
+    ceilingUntilUs_ = 0;
+    ceilingLastsUs_ = 0;
+    lateRun_ = 0;
+    slowRun_ = 0;
+    previous_.reset();
+    congestedUs_.reset();
 }
 
 void BitrateController::cut(std::optional<uint64_t> capacityBps, uint32_t roundTripUs,
@@ -86,6 +161,10 @@ void BitrateController::cut(std::optional<uint64_t> capacityBps, uint32_t roundT
 // says that the slow moment it remembers has passed.
 bool BitrateController::underMeasuredCapacity(const FrameEvidence& evidence,
                                               std::optional<uint64_t> capacityBps) noexcept {
+    if (evidence.capacityAtLeast) {
+        slowRun_ = 0;
+        return false;
+    }
     if (evidence.capacitySampleBps) {
         if (*evidence.capacitySampleBps < bitsPerSecond_) {
             slowRun_++;
@@ -148,16 +227,43 @@ void BitrateController::onLoss(const LossEvidence& evidence, uint32_t roundTripU
     if (nowUs - *spanStartUs_ >= LOSS_SPAN_US) readLossSpan(roundTripUs, nowUs);
 }
 
+uint64_t BitrateController::climbCap(uint64_t nowUs) const noexcept {
+    return nowUs < ceilingUntilUs_ ? std::min(limits_.capBps, ceilingBps_) : limits_.capBps;
+}
+
 void BitrateController::climb(std::optional<uint64_t> capacityBps, uint64_t nowUs) noexcept {
-    if (!capacityBps || !lastFrameUs_) return;
+    if (!capacityBps || !lastFrameUs_ || nowUs < *lastFrameUs_) return;
     const uint64_t limit =
-        std::min(limits_.capBps, *capacityBps * CLIMB_LIMIT_OF_CAPACITY_PERCENT / PERCENT);
+        std::min(climbCap(nowUs), *capacityBps * CLIMB_LIMIT_OF_CAPACITY_PERCENT / PERCENT);
     if (bitsPerSecond_ >= limit) return;
     // A still picture sends no frames; the time it lasted proves nothing.
     const uint64_t elapsedUs = std::min(nowUs - *lastFrameUs_, CLIMB_STEP_MAX_US);
     const uint64_t step =
         bitsPerSecond_ / PERCENT * CLIMB_PERCENT_PER_SECOND * elapsedUs / US_PER_SECOND;
     bitsPerSecond_ = std::min(bitsPerSecond_ + step, limit);
+}
+
+// Room is what a flight leaves of the time between two. It says so at any rate, also
+// where a flight is too small to measure what the path carries.
+void BitrateController::climbByFlight(uint32_t flightUs, std::optional<uint64_t> frameCapacityBps,
+                                      uint64_t nowUs) noexcept {
+    uint64_t cap = climbCap(nowUs);
+    if (frameCapacityBps) {
+        cap = std::min(cap, *frameCapacityBps * CLIMB_LIMIT_OF_CAPACITY_PERCENT / PERCENT);
+    }
+    if (!lastFrameUs_ || nowUs < *lastFrameUs_ || bitsPerSecond_ >= cap) return;
+    if (uint64_t{flightUs} * PERCENT >=
+        uint64_t{limits_.frameIntervalUs} * CLIMB_LIMIT_OF_CAPACITY_PERCENT) {
+        return;
+    }
+    const uint64_t back = beforeCutBps_ * RETURN_TARGET_PERCENT / PERCENT;
+    const bool returning = bitsPerSecond_ < back && lastCutUs_ && nowUs > *lastCutUs_ &&
+                           nowUs - *lastCutUs_ > RETURN_AFTER_CUT_US;
+    if (bitsPerSecond_ >= back) beforeCutBps_ = 0;
+    const uint64_t perSecond = returning ? RETURN_PERCENT_PER_SECOND : CLIMB_PERCENT_PER_SECOND;
+    const uint64_t elapsedUs = std::min(nowUs - *lastFrameUs_, CLIMB_STEP_MAX_US);
+    const uint64_t step = bitsPerSecond_ / PERCENT * perSecond * elapsedUs / US_PER_SECOND;
+    bitsPerSecond_ = std::min(bitsPerSecond_ + step, returning ? std::min(back, cap) : cap);
 }
 
 void BitrateController::onFrame(const FrameEvidence& evidence, std::optional<uint64_t> capacityBps,
@@ -167,11 +273,29 @@ void BitrateController::onFrame(const FrameEvidence& evidence, std::optional<uin
         (!capacityBps || *evidence.capacitySampleBps < *capacityBps)) {
         capacityBps = evidence.capacitySampleBps;
     }
+    if (evidence.capacitySampleBps && !evidence.capacityAtLeast) {
+        heldSamples_[1] = heldSamples_[0];
+        heldSamples_[0] = *evidence.capacitySampleBps;
+        heldSampleCount_++;
+        if (behind_ && heldSampleCount_ >= 2) {
+            const uint64_t carried = std::max(heldSamples_[0], heldSamples_[1]);
+            if (carried < bitsPerSecond_) {
+                beforeCutBps_ = std::max(beforeCutBps_, bitsPerSecond_);
+                bitsPerSecond_ =
+                    std::max(carried * CUT_OF_CAPACITY_PERCENT / PERCENT, limits_.floorBps);
+                lastCutUs_ = nowUs;
+            }
+        }
+    }
     const bool slow = underMeasuredCapacity(evidence, capacityBps);
     if (readEvidence(evidence, nowUs)) {
         cut(capacityBps, roundTripUs, nowUs);
     } else if (slow && capacityBps) {
         lowerTo(*capacityBps * CUT_OF_CAPACITY_PERCENT / PERCENT, roundTripUs, nowUs);
+    } else if (!congestedUs_ && evidence.flightUs) {
+        const std::optional<uint64_t> frameCap =
+            evidence.capacityAtLeast ? std::nullopt : evidence.capacitySampleBps;
+        climbByFlight(*evidence.flightUs, frameCap, nowUs);
     } else if (!congestedUs_ && !evidence.capacityAtMost) {
         climb(capacityBps, nowUs);
     }

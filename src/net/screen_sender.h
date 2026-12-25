@@ -51,6 +51,8 @@ class ScreenSender {
     // viewers said.
     void serveOthers(const ScreenLane& flying) noexcept;
     void hear(ScreenLane& lane, const LaneInbound& in) noexcept;
+    void handleReport(ScreenLane& lane, const ReportMessage& report, uint64_t packetNumber,
+                      Clock::time_point arrivedAt) noexcept;
     void turn(ScreenLane& lane) noexcept;
     void obey(ScreenLane& lane) noexcept;
     void apply(ScreenLane& lane, const LifeEffects& effects) noexcept;
@@ -59,13 +61,16 @@ class ScreenSender {
                    size_t datagramBytes) noexcept;
     void sendSound(ScreenLane& lane) noexcept;
     void answerPicture(ScreenLane& lane, LanePicture& picture) noexcept;
+    void continueFlight(ScreenLane& lane, LanePicture& picture) noexcept;
     void orderPicture(ScreenLane& lane, LanePicture& picture) noexcept;
     void refuse(ScreenLane& lane, LanePicture& picture, SendController::Refused why) noexcept;
     void leaveOut(ScreenLane& lane, LanePicture& picture) noexcept;
-    // The flight before is with the network, as far as the system can say.
-    bool flightLeft(LaneSendState& send) noexcept;
     void sizeSendBuffer() noexcept;
     void sendFrame(ScreenLane& lane, LanePicture& picture, const PictureRing::Cell& cell) noexcept;
+    void finishFlight(ScreenLane& lane, LanePicture& picture, const PictureRing::Cell& cell,
+                      const ShardPlan& plan, uint32_t parityShards, uint64_t startUs,
+                      uint64_t lastPacketNumber, uint64_t paceBps) noexcept;
+    void sendShard(ScreenLane& lane, const Flight& flight, uint32_t shard) noexcept;
     void sendRepair(ScreenLane& lane, const RepairOrder& order) noexcept;
     void addData(ScreenLane& lane, const Flight& flight, uint32_t shard) noexcept;
     void addParity(ScreenLane& lane, const Flight& flight, uint32_t block, uint32_t row) noexcept;
@@ -82,9 +87,6 @@ class ScreenSender {
     static constexpr size_t BATCH = 32;
     static constexpr size_t INBOUND_IN_A_PASS = 64;
     static constexpr size_t INBOUND_IN_A_FLIGHT = 16; // after each batch of it
-    // Until the network has the flight before, no frame is ordered. No system tells
-    // when that is, so it is asked.
-    static constexpr uint64_t FLIGHT_CHECK_US = 2'000;
     // What all streams together ask the system for at least.
     static constexpr size_t SEND_BUFFER_MIN = size_t{128} * 1024;
     // More than any frame's interval worth waiting for: what is left then is given
@@ -97,8 +99,7 @@ class ScreenSender {
     std::array<std::array<uint8_t, MEDIA_DATAGRAM_MAX_BYTES>, BATCH> buffers_{};
     std::array<OutgoingDatagram, BATCH> batch_{};
     size_t batched_ = 0;
-    bool stuck_ = false;    // the socket had no room for as long as a flight waits
-    uint64_t accepted_ = 0; // bytes the socket was given, ever
+    bool stuck_ = false; // the socket had no room for as long as a flight waits
     size_t sendBufferAsked_ = 0;
     const ScreenLane* flying_ = nullptr; // whose flight is between two batches
 };

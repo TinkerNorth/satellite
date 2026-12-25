@@ -6,6 +6,7 @@
 #pragma once
 
 #include "core/screen/media_wire.h"
+#include "core/screen/path_estimator.h"
 #include "screen_test_support.h"
 #include "test_util.h"
 
@@ -101,7 +102,8 @@ class SimulatedPath {
 
 class ViewerModel {
   public:
-    explicit ViewerModel(uint32_t reportEveryFrames) : reportEveryFrames_(reportEveryFrames) {}
+    explicit ViewerModel(uint32_t reportEveryFrames, uint32_t frameIntervalUs = 16'667)
+        : reportEveryFrames_(reportEveryFrames), frameIntervalUs_(frameIntervalUs) {}
 
     // The viewer's stream clock starts elsewhere than the host's: nothing on the
     // lane may need the two to agree.
@@ -172,7 +174,8 @@ class ViewerModel {
             if (timing_.size() > REPORT_MAX_TIMINGS) timing_.pop_back();
             letLeave(nowUs);
             decodeWhatCan(nowUs);
-            if (completedSinceReport_ >= reportEveryFrames_) reportDue_ = true;
+            const uint32_t every = lateNow_ ? 1 : reportEveryFrames_;
+            if (completedSinceReport_ >= every) reportDue_ = true;
         }
     }
 
@@ -226,6 +229,7 @@ class ViewerModel {
     uint32_t mostInside = 0; // given to the decoder and not returned
     uint32_t repairShards = 0;
     uint32_t wrongFrames = 0; // rebuilt bytes that are not the frame that was sent
+    uint64_t longestWaitUs = 0;
     std::function<Bytes(const VideoHeader&)> sentFrame;
 
   private:
@@ -275,6 +279,21 @@ class ViewerModel {
         echoSendTimeUs_ = sendTimeUs;
         echoAtUs_ = nowUs;
         echoed_ = true;
+        const uint32_t offset = clock(nowUs) - sendTimeUs;
+        if (!delayZero_) delayZero_ = offset;
+        const int64_t delay = clockDifference(offset, *delayZero_);
+        quickest_.add(delay, nowUs);
+        const auto late = static_cast<uint64_t>(
+            std::max<int64_t>(delay - quickest_.value(nowUs).value_or(delay), 0));
+        longestWaitUs = std::max(longestWaitUs, late);
+        const uint64_t limit = std::max<uint64_t>(frameIntervalUs_, 10'000);
+        if (late > limit) {
+            if (!lateNow_ || nowUs >= lastReportUs_ + frameIntervalUs_) reportDue_ = true;
+            lateNow_ = true;
+        } else if (lateNow_) {
+            lateNow_ = false;
+            reportDue_ = true;
+        }
     }
 
     void sawFrame(uint64_t nowUs, uint32_t frame) {
@@ -442,6 +461,10 @@ class ViewerModel {
     }
 
     uint32_t reportEveryFrames_;
+    uint32_t frameIntervalUs_;
+    WindowedMinimum quickest_;
+    std::optional<uint32_t> delayZero_;
+    bool lateNow_ = false;
     std::map<uint32_t, Frame> frames_; // neither decoded nor dropped
     std::set<uint32_t> decoded_;       // what the decoder can still predict from
     std::map<uint32_t, uint64_t> decodedAt_;
