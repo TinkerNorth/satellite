@@ -218,6 +218,53 @@ void testSwitch() {
     EXPECT_EQ(lines(host), std::string("/"));
 }
 
+uint16_t freePort() {
+    const TestSocket probe;
+    return probe.port();
+}
+
+void testPortChange() {
+    TEST("another port ends the picture and the sound with stopped, and the lane is up on it");
+    ScreenHostFixture host({}, shortWaits());
+    host.screen.start();
+    const std::string app = "dev:editor";
+    host.apps.set({{app, "dev", "Editor", true}});
+    ScreenDevice shows(host, "a");
+    ScreenDevice hears(host, "b");
+    EXPECT(waitUntil([&] { return shows.read().apps.size() == 2; }));
+    EXPECT(shows.ask(shows.request(PictureTarget::Self, SoundTarget::Picture, app)) ==
+           ScreenAnswer::Ok);
+    EXPECT(hears.ask(hears.request(std::nullopt, SoundTarget::Self, app)) == ScreenAnswer::Ok);
+    EXPECT(shows.sees());
+    EXPECT(hears.hears());
+    const auto moveTo = [&](uint16_t port) {
+        host.port = port;
+        host.screen.settingsChanged();
+        return waitUntil([&] { return host.socket.port() == port; });
+    };
+    const uint16_t next = freePort();
+    EXPECT_TELLING(moveTo(next), "asked for " << next << ", on " << host.socket.port());
+    EXPECT(shows.wasTold(EndReason::Stopped) && hears.wasTold(EndReason::Stopped));
+    EXPECT(shows.endedWith() == EndReason::Stopped);
+    const ScreenOverview after = host.screen.overview();
+    EXPECT(isNowhere(after.picture) && isNowhere(after.sound));
+    EXPECT(after.app && after.app->id == app); // it keeps running
+
+    TEST("and the same device can play there");
+    shows.relay.reset();
+    EXPECT(shows.play() == ScreenAnswer::Ok && shows.sees());
+    EXPECT_EQ(shows.read().port, next);
+
+    TEST("a taken port says so, and one that is free is tried at once, not when that was due");
+    const TestSocket squatter;
+    host.port = squatter.port();
+    host.screen.settingsChanged();
+    EXPECT(waitUntil([&] { return lines(host) == "portInUse/portInUse"; }));
+    const uint16_t free = freePort();
+    EXPECT(moveTo(free));
+    EXPECT(waitUntil([&] { return lines(host) == "/"; }));
+}
+
 void testNothingToShow() {
     TEST("a PC with nothing to show answers notSupported and runs nothing");
     NoPicture picture;
@@ -798,6 +845,7 @@ int main() {
         testRefusals();
         testEverySessionEnd();
         testSwitch();
+        testPortChange();
         testNothingToShow();
         testSyntheticSource();
         testApps();

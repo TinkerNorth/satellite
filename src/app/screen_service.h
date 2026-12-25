@@ -265,6 +265,7 @@ class ScreenService final : public IScreenSessionsPort {
     void runJobs();
     void refreshSupport();
     void refreshApps();
+    bool leaveLanes(bool forAnotherPort);
     void convergeLanes();
     void convergePicture();
     void detachPicture();

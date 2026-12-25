@@ -671,7 +671,7 @@ void testUnmeasured() {
 }
 
 void testPortChange() {
-    TEST("another port waits for the stream on the old one, and is then the one offered");
+    TEST("another port ends the stream on the old one, and is then the one offered");
     Pc pc;
     Phone phone(pc, "a");
     EXPECT(phone.shows());
@@ -680,10 +680,7 @@ void testPortChange() {
     const Answer set =
         pc.adminPost("/api/config", R"({"screenPort":)" + std::to_string(next) + "}");
     EXPECT(!jsonBool(set.json, "screenPortRejected", true));
-    std::this_thread::sleep_for(300ms);
-    EXPECT_EQ(pc.host.socket.port(), old);
-    EXPECT_EQ(phone.viewer->ends.load(), 0U);
-    EXPECT_EQ(phone.stop().status, 200);
+    EXPECT(phone.wasTold(EndReason::Stopped));
     EXPECT_TELLING(waitUntil([&] { return pc.host.socket.port() == next; }),
                    "asked for " << next << " after " << old << ", on " << pc.host.socket.port()
                                 << (pc.host.log.has("cannot be opened for the screen")

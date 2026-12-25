@@ -2297,7 +2297,8 @@ words, which can name an app or a file.
 | All at once, at shutdown | END `shutdown` | Plays on, until the service itself stops |
 
 The operator's stop, the `allowScreen` switch and the end of the service stop
-everything wherever it is, with `stopped`, `disabledByHost` and `shutdown`.
+everything wherever it is, with `stopped`, `disabledByHost` and `shutdown`. So does
+another screen port, with `stopped`: a stream cannot follow to it.
 
 Closing an app is a question put to it: the director marks the app as closing for
 10 s, the worker asks, and nothing else moves until `IAppsPort` lists it as not
@@ -2310,7 +2311,7 @@ running.
 | A keyframe or a first picture is owed | 1 s: `captureFailed` before the first frame, `encoderFailed` after | A pipeline answers from the picture it holds, also when the screen is still |
 | A call on a port has not returned | 8 s: the screen is reported unavailable | Starting a capture may ask the system something; the routes keep answering meanwhile |
 | The port could not be bound | again after 5 s | Another program may let it go |
-| Last words | 300 ms | At shutdown, for the three ENDs |
+| Last words | 300 ms | At shutdown and before another port, for the three ENDs |
 
 When the send thread itself hangs nothing can send END; the viewer learns of it from
 SCREEN_STATE and `GET /api/screen`.

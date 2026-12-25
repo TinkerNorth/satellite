@@ -692,36 +692,49 @@ void ScreenService::runJobs() {
     }
 }
 
+// The lanes stop when nothing wants them any more, or for another port, which nothing that
+// plays can follow: it ends, and says so on the old one. False while they are saying it.
+bool ScreenService::leaveLanes(bool forAnotherPort) {
+    if (!stopBy_) {
+        if (forAnotherPort) {
+            change([this] { return director_.stopEverywhere(EndReason::Stopped); });
+        }
+        stopBy_ = Clock::now() + LAST_WORDS;
+    }
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        lanesUp_ = false; // a write waits for them
+        if (lanes_.liveCount() != 0 && Clock::now() < *stopBy_) return false;
+    }
+    detachPicture();
+    detachSound();
+    lanes_.stop();
+    toldDestinations_.clear(); // the next socket has been told nothing
+    const std::lock_guard<TrackedMutex> lock(mutex_);
+    lanes_.clear();
+    stopBy_.reset();
+    return true;
+}
+
 void ScreenService::convergeLanes() {
     const bool wanted = !stopping_.load(std::memory_order_seq_cst) && settings_.allowed() &&
                         pictureReason_.load(std::memory_order_seq_cst) == PictureReason::None;
     const uint16_t port = settings_.port();
-    if (lanes_.running() && (!wanted || port != portAsked_)) {
-        const auto now = Clock::now();
-        if (!wanted && !stopBy_) stopBy_ = now + LAST_WORDS;
-        {
-            const std::lock_guard<TrackedMutex> lock(mutex_);
-            const bool said = lanes_.liveCount() == 0;
-            const bool late = stopBy_ && now >= *stopBy_;
-            // A port that changed waits for the streams on the old one.
-            if (!said && !late) return;
-            lanesUp_ = false;
-        }
-        detachPicture();
-        detachSound();
-        lanes_.stop();
-        toldDestinations_.clear(); // the next socket has been told nothing
-        const std::lock_guard<TrackedMutex> lock(mutex_);
-        lanes_.clear();
-        stopBy_.reset();
-    }
+    const bool moves = port != portAsked_;
+    if (lanes_.running() && (!wanted || moves) && !leaveLanes(wanted)) return;
     if (!wanted) {
         bindAgainAt_.reset();
         portTaken_.store(false, std::memory_order_seq_cst);
         return;
     }
     stopBy_.reset();
-    if (lanes_.running() || (bindAgainAt_ && Clock::now() < *bindAgainAt_)) return;
+    if (lanes_.running()) {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        lanesUp_ = true; // wanted again before they stopped
+        return;
+    }
+    // Another port is tried at once: the wait is for the one that is taken.
+    if (!moves && bindAgainAt_ && Clock::now() < *bindAgainAt_) return;
     std::string error;
     portAsked_ = port;
     if (lanes_.start(port, error)) {
@@ -732,7 +745,7 @@ void ScreenService::convergeLanes() {
         lanesUp_ = true;
     } else {
         bindAgainAt_ = Clock::now() + waits_.udpPortFrees;
-        if (!portTaken_.load(std::memory_order_seq_cst)) {
+        if (moves || !portTaken_.load(std::memory_order_seq_cst)) {
             note(LogLevel::ERR,
                  "UDP port " + std::to_string(port) + " cannot be opened for the screen: " + error);
         }
