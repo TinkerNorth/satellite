@@ -2773,6 +2773,7 @@ if(TARGET satellite)
         src/core/cast/rtcp_wire.cpp
         src/core/cast/rtp_packetizer.cpp
         src/core/cast/sha1_hmac.cpp
+        src/core/cast/srtp_math.cpp
         src/core/cast/stun_wire.cpp
         src/core/cast/webrtc_sdp.cpp
         src/net/cast_certificates.cpp
@@ -2785,8 +2786,10 @@ if(TARGET satellite)
         src/net/cast_roster.cpp
         src/net/cast_search.cpp
         src/net/cast_visit.cpp
+        src/net/dtls_transport.cpp
         src/net/mdns_records.cpp
         src/net/socket_wait.cpp
+        src/net/srtp_session.cpp
         src/adapters/cast/cast_control.cpp
     )
     target_sources(satellite PRIVATE ${SATELLITE_CAST_SOURCES} src/app/cast_host.cpp)
@@ -2804,7 +2807,7 @@ if(TARGET satellite)
         test_cast_platform_messages test_cast_receiver_messages test_cast_session
         test_socket_wait test_cast_querier test_cast_search test_cast_link test_cast_visit
         test_cast_control test_cast_host test_webrtc_sdp test_stun_ice
-        test_rtp_packetizer test_rtcp_wire test_cast_feedback
+        test_rtp_packetizer test_rtcp_wire test_cast_feedback test_srtp test_dtls_transport
     )
     foreach(cast_test IN LISTS SATELLITE_CAST_TESTS)
         satellite_add_pure_test(${cast_test} tests/${cast_test}.cpp)
@@ -2850,8 +2853,11 @@ if(SATELLITE_FUZZ AND TARGET satellite)
         src/core/cast/sha1_hmac.cpp src/core/cast/stun_wire.cpp src/core/cast/ice_lite.cpp)
     satellite_add_media_fuzz(fuzz_rtcp_wire ../cast_corpus/rtcp
         src/core/cast/rtcp_wire.cpp)
+    satellite_add_media_fuzz(fuzz_srtp_unprotect ../cast_corpus/srtp
+        src/core/cast/rtcp_wire.cpp src/core/cast/sha1_hmac.cpp
+        src/core/cast/srtp_math.cpp src/net/srtp_session.cpp)
     foreach(cast_fuzz IN ITEMS fuzz_cast_message fuzz_cast_auth fuzz_cast_records fuzz_cast_words
-            fuzz_webrtc_sdp fuzz_stun_wire fuzz_rtcp_wire)
+            fuzz_webrtc_sdp fuzz_stun_wire fuzz_rtcp_wire fuzz_srtp_unprotect)
         # The standalone driver's main runs under the tests' watch.
         target_link_libraries(${cast_fuzz} PRIVATE satellite_test_watch OpenSSL::Crypto)
     endforeach()
