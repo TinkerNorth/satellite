@@ -771,6 +771,46 @@ void testPathWaitUnit() {
     EXPECT(rPaced.capacityAtLeast);
     EXPECT(!rPaced.flightUs.has_value());
     EXPECT_EQ(need(est.peakCapacityBps()), pace);
+
+    TEST("PathWait Rule A: a 2-packet timing with a short tail shard does not falsely widen or "
+         "block a hold");
+    {
+        PathWait tiny(16'667);
+        tiny.onFlightSent({1, 20, 1472, 20, 0});
+        tiny.onFlightSent({2, 20, 1472, 40, 0});
+        ReportMessage tr;
+        tr.receivedPackets = 20;
+        tr.highestPacket = 20;
+        tr.echoSendTimeUs = 1'000;
+        tr.echoArrivalUs = 2'000;
+        EXPECT(tiny.onReport(tr, 2'000) == PathWait::Turn::None);
+
+        // Queue builds on a 1 Mbit/s path and enters Full.
+        tr.receivedPackets = 30;
+        tr.highestPacket = 30;
+        tr.echoSendTimeUs = 20'000;
+        tr.echoArrivalUs = 40'000;
+        EXPECT(tiny.onReport(tr, 40'000) == PathWait::Turn::None);
+        tiny.onFlightSent({3, 4, 872, 44, 0});
+        tiny.onFlightSent({4, 4, 872, 48, 0});
+        tr.receivedPackets = 38;
+        tr.highestPacket = 38;
+        tr.echoSendTimeUs = 40'000;
+        tr.echoArrivalUs = 100'000; // late = 59 ms, delivered ~ 1.5 Mbit/s
+        EXPECT(tiny.onReport(tr, 100'000) == PathWait::Turn::Full);
+        EXPECT(tiny.full());
+
+        // Frame 3 had 2 data shards + 2 parity (4 datagrams total); shard 2 was a tiny tail so
+        // spanUs between the 2 data packets was only 50 us. That must NOT declare Widened!
+        tr.receivedPackets = 42;
+        tr.highestPacket = 42;
+        tr.echoSendTimeUs = 60'000;
+        tr.echoArrivalUs = 240'000; // late = 179 ms, still heavily queued
+        tr.timingCount = 1;
+        tr.timing[0] = {3, 239'950, 50, 2};
+        EXPECT(tiny.onReport(tr, 240'000) == PathWait::Turn::None);
+        EXPECT(tiny.full());
+    }
 }
 
 // ---- all 11 rows of brief 2e section 2.1/2.2 table -----------------------------------

@@ -17,6 +17,7 @@ constexpr uint64_t CROWDED_FLIGHT_PERCENT = 110;
 constexpr uint64_t EASING_US = 250'000;
 constexpr uint32_t PATIENCE_MAX = 3;
 constexpr uint64_t PATIENCE_LASTS_US = 10'000'000;
+constexpr uint16_t FLIGHT_MIN_PACKETS = 4;
 constexpr uint64_t PERCENT = 100;
 constexpr uint64_t BITS_PER_BYTE_US = 8'000'000; // bytes per microsecond to bits per second
 
@@ -94,7 +95,9 @@ void PathWait::readFlights(const ReportMessage& report) noexcept {
     for (uint32_t i = 0; i < report.timingCount; i++) {
         const FrameTiming& timing = report.timing[i];
         if (clockDifference(timing.firstArrivalUs + timing.spanUs, fromArrivalUs_) < 0) continue;
-        if (timing.packets < 2) continue;
+        // Two or three timed packets are dominated by a short tail shard or a single receive
+        // batch; require at least four before trusting one flight's span over deliveredBps_.
+        if (timing.packets < FLIGHT_MIN_PACKETS) continue;
         for (uint32_t back = 0; back < FLIGHTS && back < newest_; back++) {
             const PathFlight& flight = sent_[(newest_ - back) % FLIGHTS].flight;
             if (flight.frame != timing.frame) continue;
