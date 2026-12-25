@@ -10,6 +10,7 @@
 // Gets a thread out of a blocking receive on a socket, whose only end is a datagram.
 class ReceiveWake {
   public:
+    ReceiveWake() noexcept = default;
     void arm(SOCKET sock, uint16_t port);
     // The receiving thread touches the socket no more. It takes no lock; whoever closes
     // the socket calls disarm first, unless it is the thread that called wake.

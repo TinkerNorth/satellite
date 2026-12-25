@@ -63,6 +63,30 @@ class HeldSocket final : public IMediaSocket {
         return real_.receive(into, out);
     }
     SendOutcome send(std::span<const OutgoingDatagram> run) noexcept override {
+        try {
+            return queue(run);
+        } catch (...) { std::abort(); }
+    }
+    bool waitForRoom(std::chrono::microseconds limit) noexcept override {
+        asked++;
+        std::unique_lock<std::mutex> lock(mutex_);
+        return moved_.wait_for(lock, limit, [this] { return bytes_ + 1'500 <= capacity_; });
+    }
+    std::optional<size_t> unsentBytes() const noexcept override {
+        const_cast<HeldSocket*>(this)->asked++;
+        if (!counts_) return std::nullopt;
+        return queued();
+    }
+    void setSendBuffer(size_t bytes) noexcept override { bufferAsked = bytes; }
+    size_t sendBufferBytes() const noexcept override { return bufferAsked; }
+
+  private:
+    struct Waiting {
+        MediaAddress to;
+        Bytes bytes;
+    };
+
+    SendOutcome queue(std::span<const OutgoingDatagram> run) {
         sends++;
         SendOutcome out;
         std::vector<size_t> sizes;
@@ -83,24 +107,6 @@ class HeldSocket final : public IMediaSocket {
         if (sent && !sizes.empty()) sent(sizes);
         return out;
     }
-    bool waitForRoom(std::chrono::microseconds limit) noexcept override {
-        asked++;
-        std::unique_lock<std::mutex> lock(mutex_);
-        return moved_.wait_for(lock, limit, [this] { return bytes_ + 1'500 <= capacity_; });
-    }
-    std::optional<size_t> unsentBytes() const noexcept override {
-        const_cast<HeldSocket*>(this)->asked++;
-        if (!counts_) return std::nullopt;
-        return queued();
-    }
-    void setSendBuffer(size_t bytes) noexcept override { bufferAsked = bytes; }
-    size_t sendBufferBytes() const noexcept override { return bufferAsked; }
-
-  private:
-    struct Waiting {
-        MediaAddress to;
-        Bytes bytes;
-    };
 
     void carry() {
         std::unique_lock<std::mutex> lock(mutex_);

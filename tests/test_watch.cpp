@@ -106,7 +106,7 @@ Frames framesOfWatched() noexcept {
     return out;
 }
 
-void printFrames(const Frames& frames) noexcept {
+void printFrames(const Frames& frames) {
     const HANDLE process = GetCurrentProcess();
     static const bool ready = [process] {
         SymSetOptions(SYMOPT_UNDNAME | SYMOPT_LOAD_LINES);
@@ -223,7 +223,7 @@ Frames framesOfWatched() noexcept { return {}; }
 #ifdef __linux__
 // The dynamic table names no function of the test itself; its symbol table does, and the
 // tool that reads one comes with the compiler. Without the tool the offsets are there.
-void nameWithAddr2line(const char* program, const std::vector<std::string>& offsets) {
+void nameWithAddr2line(const std::string& program, const std::vector<std::string>& offsets) {
     if (offsets.empty()) return;
     std::vector<std::string> words{"addr2line", "-C", "-f", "-p", "-i", "-e", program};
     words.insert(words.end(), offsets.begin(), offsets.end());
@@ -243,7 +243,7 @@ void nameWithAddr2line(const char* program, const std::vector<std::string>& offs
 }
 #endif
 
-void printFrames(const Frames& frames) noexcept {
+void printFrames(const Frames& frames) {
     std::vector<std::string> ownOffsets;
     Dl_info own{};
     const bool knowsItself = dladdr(reinterpret_cast<const void*>(&caseStarted), &own) != 0;
@@ -277,7 +277,8 @@ void printFrames(const Frames& frames) noexcept {
         }
     }
 #ifdef __linux__
-    if (knowsItself) nameWithAddr2line("/proc/self/exe", ownOffsets);
+    // By number: in the tool, "self" would be the tool.
+    if (knowsItself) nameWithAddr2line("/proc/" + std::to_string(getpid()) + "/exe", ownOffsets);
 #endif
 }
 

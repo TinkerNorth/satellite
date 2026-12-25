@@ -73,17 +73,17 @@ void freeAligned(void* memory) noexcept {
 } // namespace
 
 // Every form the language has: what is left out here is a call nobody counts.
-void* operator new(size_t n) { return orThrow(plain(n)); }
-void* operator new[](size_t n) { return orThrow(plain(n)); }
-void* operator new(size_t n, const std::nothrow_t&) noexcept { return plain(n); }
-void* operator new[](size_t n, const std::nothrow_t&) noexcept { return plain(n); }
-void* operator new(size_t n, std::align_val_t a) { return orThrow(aligned(n, a)); }
-void* operator new[](size_t n, std::align_val_t a) { return orThrow(aligned(n, a)); }
-void* operator new(size_t n, std::align_val_t a, const std::nothrow_t&) noexcept {
-    return aligned(n, a);
+void* operator new(size_t sz) { return orThrow(plain(sz)); }
+void* operator new[](size_t sz) { return orThrow(plain(sz)); }
+void* operator new(size_t sz, const std::nothrow_t&) noexcept { return plain(sz); }
+void* operator new[](size_t sz, const std::nothrow_t&) noexcept { return plain(sz); }
+void* operator new(size_t sz, std::align_val_t a) { return orThrow(aligned(sz, a)); }
+void* operator new[](size_t sz, std::align_val_t a) { return orThrow(aligned(sz, a)); }
+void* operator new(size_t sz, std::align_val_t a, const std::nothrow_t&) noexcept {
+    return aligned(sz, a);
 }
-void* operator new[](size_t n, std::align_val_t a, const std::nothrow_t&) noexcept {
-    return aligned(n, a);
+void* operator new[](size_t sz, std::align_val_t a, const std::nothrow_t&) noexcept {
+    return aligned(sz, a);
 }
 void operator delete(void* p) noexcept { freePlain(p); }
 void operator delete[](void* p) noexcept { freePlain(p); }
