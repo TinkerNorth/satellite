@@ -13,6 +13,7 @@
 #include <chrono>
 #include <climits>
 #include <ctime>
+#include <iterator>
 #include <span>
 #include <utility>
 
@@ -56,12 +57,12 @@ constexpr std::array<uint8_t, 19> SHA512_PREFIX = {0x30, 0x51, 0x30, 0x0D, 0x06,
                                                    0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
                                                    0x03, 0x05, 0x00, 0x04, 0x40};
 
-constexpr std::array<Digest, 4> DIGESTS = {{
+constexpr Digest DIGESTS[] = {
     {NID_sha1WithRSAEncryption, EVP_sha1, SHA1_PREFIX},
     {NID_sha256WithRSAEncryption, EVP_sha256, SHA256_PREFIX},
     {NID_sha384WithRSAEncryption, EVP_sha384, SHA384_PREFIX},
     {NID_sha512WithRSAEncryption, EVP_sha512, SHA512_PREFIX},
-}};
+};
 
 const Digest& digestOf(SignatureHash hash) noexcept {
     return hash == SignatureHash::Sha1 ? DIGESTS[0] : DIGESTS[1];
@@ -342,9 +343,9 @@ class ChainSearch {
         X509_get0_signature(&signature, nullptr, subject.x509.get());
         const int algorithm = X509_get_signature_nid(subject.x509.get());
         const auto* const digest =
-            std::find_if(DIGESTS.begin(), DIGESTS.end(),
+            std::find_if(std::begin(DIGESTS), std::end(DIGESTS),
                          [&](const Digest& one) { return one.certificateNid == algorithm; });
-        return digest != DIGESTS.end() &&
+        return digest != std::end(DIGESTS) &&
                holds(issuer.x509.get(), *digest, subject.signedPart, contentOf(signature));
     }
 
