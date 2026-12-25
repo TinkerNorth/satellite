@@ -218,6 +218,9 @@ set(SATELLITE_APP_SOURCES
 )
 
 set(SATELLITE_SCREEN_ADAPTER_SOURCES
+    src/adapters/screen/mac_bitstream.cpp
+    src/adapters/screen/mac_pattern.cpp
+    src/adapters/screen/mac_sound_resampler.cpp
     src/adapters/screen/pc_sound_encoder.cpp
     src/adapters/screen/pc_sound_feed.cpp
     src/adapters/screen/synthetic_picture.cpp
@@ -1352,6 +1355,9 @@ satellite_add_pure_test(test_frame_pace tests/test_frame_pace.cpp)
 satellite_add_pure_test(test_picture_link tests/test_picture_link.cpp)
 satellite_add_pure_test(test_stream_headers tests/test_stream_headers.cpp)
 satellite_add_pure_test(test_bitstream_vui tests/test_bitstream_vui.cpp)
+satellite_add_pure_test(test_mac_bitstream tests/test_mac_bitstream.cpp)
+satellite_add_pure_test(test_mac_pattern tests/test_mac_pattern.cpp)
+satellite_add_pure_test(test_mac_sound_resampler tests/test_mac_sound_resampler.cpp)
 satellite_add_pure_test(test_screen_director tests/test_screen_director.cpp)
 satellite_add_pure_test(test_ipv4_util tests/test_ipv4_util.cpp)
 satellite_add_pure_test(test_semver tests/test_semver.cpp)
