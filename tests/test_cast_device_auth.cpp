@@ -402,14 +402,14 @@ void aListThatDoesNotHoldIsNoList(const Keys& keys) {
         {"signer not begun",
          [](ListRecipe& l, const Keys&) { l.signer.dates = {NOW + 1, NOW + DAY}; }},
         {"signer nobody knows",
-         [](ListRecipe& l, const Keys& keys) { l.rootKey = keys.stranger.get(); }},
+         [](ListRecipe& l, const Keys& k) { l.rootKey = k.stranger.get(); }},
         {"signer that is an authority for devices",
-         [](ListRecipe& l, const Keys& keys) {
+         [](ListRecipe& l, const Keys& k) {
              l.root.name = "Test Root";
-             l.rootKey = keys.root.get();
+             l.rootKey = k.root.get();
          }},
         {"signature of another",
-         [](ListRecipe& l, const Keys& keys) { l.signingKey = keys.stranger.get(); }},
+         [](ListRecipe& l, const Keys& k) { l.signingKey = k.stranger.get(); }},
         {"signature with SHA-1", [](ListRecipe& l, const Keys&) { l.digest = EVP_sha1; }},
     };
     for (const auto& row : rows) {
