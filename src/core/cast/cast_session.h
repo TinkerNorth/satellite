@@ -180,6 +180,7 @@ class CastSession {
     void runOut();
 
     void enter(Phase phase, TimeMs forMs);
+    void noteAlive();
     void askStatus();
     void dropStream();
     void end(screen::EndReason reason, CastTrouble trouble, const char* why = nullptr);

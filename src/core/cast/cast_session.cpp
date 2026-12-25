@@ -166,9 +166,7 @@ void CastSession::take(const StopAsked& asked) {
 
 void CastSession::take(const LinkUp&) {
     if (phase_ != Phase::Connecting) return;
-    phase_ = Phase::Proving; // within the same limit
-    pingAt_ = now_ + PING_AFTER;
-    silentAt_ = now_ + SILENT_AFTER;
+    phase_ = Phase::Proving; // within the same limit, and no other
     out_.emplace_back(ChallengeDevice{});
 }
 
@@ -184,6 +182,7 @@ void CastSession::take(const ProofJudged& judged) {
         return;
     }
     connected_ = true;
+    noteAlive();
     sayToTv(CONNECTION_NAMESPACE, std::string(CONNECT));
     lookForApp();
 }
@@ -191,8 +190,7 @@ void CastSession::take(const ProofJudged& judged) {
 void CastSession::take(const Heard& heard) {
     if (!linked()) return;
     const CastMessage& message = heard.message;
-    pingAt_ = now_ + PING_AFTER;
-    silentAt_ = now_ + SILENT_AFTER;
+    if (phase_ != Phase::Proving) noteAlive();
     if (message.nameSpace == HEARTBEAT_NAMESPACE) {
         if (message.text() != nullptr && isOfType(*message.text(), "PING")) sayAlive(PONG);
         return;
@@ -210,6 +208,11 @@ void CastSession::take(const Heard& heard) {
     } else if (app_ && message.source == app_->transportId) {
         hearApp(message);
     }
+}
+
+void CastSession::noteAlive() {
+    pingAt_ = now_ + PING_AFTER;
+    silentAt_ = now_ + SILENT_AFTER;
 }
 
 void CastSession::take(const TimePassed&) {

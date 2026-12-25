@@ -320,7 +320,8 @@ void aStallIsShownAndForgiven() {
 // ---- The proof ----------------------------------------------------------------------
 
 void nothingIsSaidToADeviceThatIsNotProven() {
-    TEST("until a device has proven what it is, it is told nothing but that the link lives");
+    TEST("until a device has proven what it is, it is told nothing but that this PC lives, and "
+         "only when it asks");
     Story story;
     story.to(Place::Proving);
     for (const CastEvent& event :
@@ -347,12 +348,22 @@ void nothingIsSaidToADeviceThatIsNotProven() {
 }
 
 void aDeviceThatDoesNotAnswerIsNotProven() {
-    TEST("a device that does not answer the challenge within ten seconds has not proven it");
-    Story story;
-    story.to(Place::Proving);
-    EXPECT_EQ(story.wait(6 * SECOND), std::string("tv:PING"));
-    story.on(fromTv(HEARTBEAT_NAMESPACE, std::string(PONG)));
-    EXPECT_EQ(story.wait(4 * SECOND), std::string("ended:viewerFailed close"));
+    TEST("a device that does not answer the challenge within ten seconds has not proven it, "
+         "silent or not");
+    for (const bool talks : {false, true}) {
+        Story story;
+        story.to(Place::Proving);
+        if (talks) story.on(fromTv(HEARTBEAT_NAMESPACE, std::string(PING)));
+        EXPECT_EQ(story.wait((10 * SECOND) - 1), std::string());
+        EXPECT_EQ(story.wait(1), std::string("ended:viewerFailed close"));
+    }
+
+    TEST("once it has proven it, it is asked whether it lives like any other");
+    Story proven;
+    proven.to(Place::Looking);
+    EXPECT_EQ(proven.wait((5 * SECOND) - 1), std::string());
+    EXPECT_EQ(proven.wait(1), std::string("tv:PING"));
+    EXPECT_EQ(proven.wait(5 * SECOND), std::string("ended:viewerLost close"));
 }
 
 // ---- The link -----------------------------------------------------------------------
