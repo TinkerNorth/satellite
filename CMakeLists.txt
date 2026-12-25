@@ -2764,6 +2764,7 @@ if(TARGET satellite)
     add_library(satellite_cast STATIC
         src/core/cast/proto_wire.cpp
         src/core/cast/cast_message.cpp
+        src/core/cast/device_auth.cpp
     )
     target_include_directories(satellite_cast PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     satellite_use_platform_headers(satellite_cast)
@@ -2772,7 +2773,7 @@ if(TARGET satellite)
     target_link_libraries(satellite_cast PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
     target_link_libraries(satellite PRIVATE satellite_cast)
 
-    foreach(cast_test IN ITEMS test_cast_message)
+    foreach(cast_test IN ITEMS test_cast_message test_cast_auth_messages)
         satellite_add_pure_test(${cast_test} tests/${cast_test}.cpp)
         satellite_use_platform_headers(${cast_test})
         target_link_libraries(${cast_test} PRIVATE satellite_cast)
