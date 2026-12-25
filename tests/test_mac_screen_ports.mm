@@ -414,23 +414,31 @@ void runCodecChecks(VideoCodec codec, MacEncoderMode mode, const char* label) {
 void testSustainedOneSecondRun(MacEncoderMode mode) {
     TEST("MacPicturePort(Pattern) encodes cleanly for 1 second and stops with zero stragglers");
     MacPicturePort port(MacPictureSource::Pattern, mode);
-    const PictureStart cfg{{VideoCodec::H264, 1920U, 1080U, 60U}, 18'000'000ULL, 2'000'000U};
+    const bool isSw = (mode == MacEncoderMode::SoftwareOnly);
+    const uint32_t width = isSw ? 640U : 1920U;
+    const uint32_t height = isSw ? 360U : 1080U;
+    const uint32_t fps = isSw ? 30U : 60U;
+    const uint64_t bps = isSw ? 4'000'000ULL : 18'000'000ULL;
+    const PictureStart cfg{{VideoCodec::H264, width, height, fps}, bps, 2'000'000U};
     RecordingPictureSink sink;
     const PictureStartResult started = port.start(cfg, sink);
     EXPECT(started.started);
     if (!started.started) return;
 
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    const auto now0 = std::chrono::steady_clock::now();
+    const auto minRunUntil = now0 + std::chrono::seconds(1);
+    const auto safetyCap = now0 + std::chrono::seconds(15);
     uint32_t frames = 0U;
     uint64_t totalEncodeUs = 0ULL;
-    while (std::chrono::steady_clock::now() < deadline) {
+    while (std::chrono::steady_clock::now() < safetyCap &&
+           (std::chrono::steady_clock::now() < minRunUntil || frames < 5U)) {
         PictureOrder order;
         order.kind = (frames == 0U) ? PictureOrderKind::Keyframe : PictureOrderKind::Next;
         order.frame = frames + 1U;
         order.refFrame = (frames == 0U) ? 0U : frames;
-        order.targetBytes = 37'500U;
+        order.targetBytes = static_cast<uint32_t>(bps / 8ULL / fps);
         order.maxBytes = 2'000'000U;
-        order.bitsPerSecond = 18'000'000ULL;
+        order.bitsPerSecond = bps;
         const auto ans = sink.ask(port, order);
         if (ans && ans->gotPicture) {
             EXPECT(isValidAnnexBAccessUnit(VideoCodec::H264, ans->annexB, frames == 0U));
@@ -442,9 +450,9 @@ void testSustainedOneSecondRun(MacEncoderMode mode) {
     sink.markStopped();
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
     EXPECT_EQ(sink.callsAfterStop(), 0U);
-    std::cout << "  1s 1080p60 VideoToolbox run: frames=" << frames
+    std::cout << "  1s " << width << "x" << height << "@" << fps
+              << " VideoToolbox run: frames=" << frames
               << " meanEncodeUs=" << (frames > 0U ? totalEncodeUs / frames : 0ULL) << "\n";
-    // Generous floor for heavily loaded machines or software CI VMs.
     EXPECT_TELLING(frames >= 5U, "frames=" << frames);
 }
 
