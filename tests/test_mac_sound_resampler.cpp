@@ -43,7 +43,7 @@ void testPassthrough48kReblocking() {
     }
 
     // Feed in uneven chunks (137, 200, 663) totaling 1000 frames -> 4 full 240-frame blocks (960).
-    for (const std::pair<size_t, size_t> span :
+    for (const std::pair<size_t, size_t>& span :
          {std::pair<size_t, size_t>{0U, 137U}, {137U, 200U}, {337U, 663U}}) {
         resampler.pushInterleaved(
             input.data() + span.first * 2U, span.second,
