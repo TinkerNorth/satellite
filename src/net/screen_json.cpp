@@ -168,6 +168,7 @@ bool readVideo(const Json& list, ViewerDescriptor& out) {
             !readNumber(entry, "maxFps", MAX_SIDE, video.maxFps)) {
             return false;
         }
+        video.hdr10 = jsonBool(entry, "hdr10", false);
         if (out.videoCount < ViewerDescriptor::MAX_VIDEO) out.video[out.videoCount++] = video;
     }
     return true;
@@ -195,6 +196,12 @@ bool readViewer(const Json& from, ViewerDescriptor& out) {
         !readNumber(display, "refreshHz", MAX_SIDE, out.displayRefreshHz)) {
         return false;
     }
+    out.displayHdr10 = jsonBool(display, "hdr10", false);
+    long maxNits = 0;
+    if (jsonTryInt(display, "maxLuminanceNits", maxNits) && maxNits > 0 && maxNits <= 10000) {
+        out.displayMaxLuminanceNits = static_cast<uint32_t>(maxNits);
+    }
+    out.cursor = jsonBool(from, "cursor", false);
     const Json audio = jsonObject(from, "audio");
     if (lists(audio, "codecs", "opus")) {
         constexpr long MOST = std::numeric_limits<uint8_t>::max();
@@ -287,15 +294,96 @@ JsonOut videoJson(const VideoParams& video) {
     j["width"] = video.width;
     j["height"] = video.height;
     j["fps"] = video.fps;
+    j["hdr"] = hdrDynamicRangeName(video.hdr10);
+    j["bitDepth"] = video.bitDepth;
+    j["colorSpace"] = videoColorSpaceName(video.hdr10);
+    j["displayMode"] = displayStrategyName(video.displayMode);
+    j["virtualRefreshHz"] = video.virtualRefreshHz;
+    j["cursorChannel"] = video.cursorChannel;
     return j;
 }
 
-JsonOut audioJson(uint8_t channels) {
+JsonOut audioJson(uint8_t channels, std::optional<SoundStrategy> soundStrategy = std::nullopt) {
     JsonOut j;
     j["codec"] = "opus";
     j["channels"] = channels;
     j["sampleRate"] = AUDIO_SAMPLE_RATE;
     j["frameUs"] = AUDIO_FRAME_US;
+    if (soundStrategy) j["soundStrategy"] = soundStrategyName(*soundStrategy);
+    return j;
+}
+
+JsonOut telemetryJson(const StreamTelemetry& tel) {
+    JsonOut j;
+    j["captureUs"] = tel.captureUs;
+    j["encodeUs"] = tel.encodeUs;
+    j["hostQueueUs"] = tel.hostQueueUs;
+    j["networkRttUs"] = tel.networkRttUs;
+    j["clientDecodeUs"] = tel.clientDecodeUs;
+    j["clientPipelineUs"] = tel.clientPipelineUs;
+    j["fps"] = tel.fps;
+    j["bitrateBps"] = tel.bitrateBps;
+    j["targetBitrateBps"] = tel.targetBitrateBps;
+    if (tel.lossPerMillion) {
+        j["lossPerMillion"] = *tel.lossPerMillion;
+    } else {
+        j["lossPerMillion"] = nullptr;
+    }
+    j["codec"] = codecName(tel.codec);
+    j["hdr"] = hdrDynamicRangeName(tel.hdr10);
+    j["displayMode"] = displayStrategyName(tel.displayMode);
+    j["strategyActive"] = displayStrategyName(tel.strategyActive);
+    j["soundStrategyActive"] = soundStrategyName(tel.soundStrategyActive);
+    j["encoderName"] = tel.encoderName;
+    j["softwareEncoder"] = tel.softwareEncoder;
+    return j;
+}
+
+JsonOut strategyOptionJson(const StrategyOptionStatus& opt) {
+    JsonOut j;
+    j["id"] = opt.id != nullptr ? opt.id : "";
+    j["supported"] = opt.supported;
+    j["available"] = opt.available;
+    if (opt.reason == StrategyReason::None) {
+        j["reason"] = nullptr;
+    } else {
+        j["reason"] = strategyReasonName(opt.reason);
+    }
+    return j;
+}
+
+JsonOut vdisplayDriverJson(const VirtualDisplayDriverInfo& driver) {
+    JsonOut j;
+    j["id"] = virtualDisplayDriverIdName(driver.id);
+    j["installed"] = driver.installed;
+    if (driver.version.empty()) {
+        j["version"] = nullptr;
+    } else {
+        j["version"] = driver.version;
+    }
+    if (driver.bundledVersion.empty()) {
+        j["bundledVersion"] = nullptr;
+    } else {
+        j["bundledVersion"] = driver.bundledVersion;
+    }
+    j["versionState"] = driverVersionStateName(driver.versionState);
+    j["inDriverEncode"] = driver.inDriverEncode;
+    j["maxRefreshHz"] = driver.maxRefreshHz;
+    return j;
+}
+
+JsonOut ownerDisplayJson(const DisplayDescriptor& display, size_t index) {
+    JsonOut j;
+    j["id"] = display.id;
+    j["label"] = display.label.empty() ? ("Display " + std::to_string(index + 1)) : display.label;
+    j["friendlyName"] =
+        display.friendlyName.empty() ? j["label"].get<std::string>() : display.friendlyName;
+    j["width"] = display.width;
+    j["height"] = display.height;
+    j["refreshHz"] = display.refreshHz;
+    j["hdr10"] = display.hdr10;
+    j["primary"] = display.primary;
+    j["virtual"] = display.isVirtual;
     return j;
 }
 
@@ -309,9 +397,12 @@ JsonOut streamJson(const ScreenDocument& document) {
     j["viewerTag"] = hexEncode(document.viewerTag.data(), document.viewerTag.size());
     j["aead"] = cipherName(params.cipher);
     if (params.video) j["video"] = videoJson(*params.video);
-    if (params.audioChannels != 0) j["audio"] = audioJson(params.audioChannels);
+    if (params.audioChannels != 0) {
+        j["audio"] = audioJson(params.audioChannels, document.soundStrategyActive);
+    }
     j["reportEveryFrames"] = params.reportEveryFrames;
     j["maxFrameBytes"] = STREAM_MAX_FRAME_BYTES;
+    if (document.telemetry) j["telemetry"] = telemetryJson(*document.telemetry);
     return j;
 }
 
@@ -413,14 +504,26 @@ JsonOut streamFiguresJson(const ScreenOverview::Viewer& viewer) {
     JsonOut j;
     j["opened"] = viewer.opened;
     j["aead"] = cipherName(viewer.params.cipher);
-    if (viewer.params.video) j["video"] = videoJson(*viewer.params.video);
-    if (viewer.params.audioChannels != 0) j["audio"] = audioJson(viewer.params.audioChannels);
+    if (viewer.params.video) {
+        j["video"] = videoJson(*viewer.params.video);
+        j["hdr"] = hdrDynamicRangeName(viewer.params.video->hdr10);
+        j["displayMode"] = displayStrategyName(viewer.params.video->displayMode);
+    }
+    if (viewer.params.audioChannels != 0) {
+        j["audio"] = audioJson(viewer.params.audioChannels, viewer.soundStrategyActive);
+    }
+    j["strategyActive"] = displayStrategyName(viewer.strategyActive);
+    j["soundStrategyActive"] = soundStrategyName(viewer.soundStrategyActive);
     j["bitsPerSecond"] = viewer.bitsPerSecond;
     j["roundTripUs"] = viewer.roundTripUs;
     if (viewer.lossPerMillion) j["lossPerMillion"] = *viewer.lossPerMillion;
     j["framesSent"] = viewer.framesSent;
     j["bytesSent"] = viewer.bytesSent;
+    j["captureUs"] = viewer.captureUs;
     j["encodeUs"] = viewer.encodeUs;
+    j["hostQueueUs"] = viewer.hostQueueUs;
+    j["clientDecodeUs"] = viewer.clientDecodeUs;
+    j["clientPipelineUs"] = viewer.clientPipelineUs;
     j["sentFps"] = viewer.sentFps;
     j["sentBitsPerSecond"] = viewer.sentBitsPerSecond;
     j["orderedFps"] = viewer.orderedFps;
@@ -528,6 +631,39 @@ JsonOut screenOverviewJson(const ScreenOverview& overview) {
     j["reason"] = overview.reason;
     j["soundReason"] = overview.soundReason;
     j["soundOutput"] = overview.soundOutput;
+    j["displayStrategyConfigured"] = displayStrategyName(overview.displayStrategyConfigured);
+    j["displayStrategyActive"] = displayStrategyName(overview.displayStrategyActive);
+    JsonOut strategies = JsonOut::array();
+    for (const auto& opt : overview.strategies) {
+        if (opt.id != nullptr && opt.id[0] != '\0') strategies.push_back(strategyOptionJson(opt));
+    }
+    j["strategies"] = std::move(strategies);
+    j["virtualDisplayDriver"] = vdisplayDriverJson(overview.virtualDisplayDriver);
+    j["matchClientMode"] = overview.matchClientMode;
+    j["refreshMultiplier"] = refreshMultiplierName(overview.refreshMultiplier);
+    j["blankPhysicalSupported"] = overview.blankPhysicalSupported;
+    j["blankPhysicalEnabled"] = overview.blankPhysicalEnabled;
+    j["physicalMonitorsBlanked"] = overview.physicalMonitorsBlanked;
+    j["blankConfirmPending"] = overview.blankConfirmPending;
+    j["blankConfirmRemainingMs"] = overview.blankConfirmRemainingMs;
+    j["hdrMode"] = hdrModeName(overview.hdrMode);
+    j["hdr10Supported"] = overview.hdr10Supported;
+    j["physicalDisplayId"] = overview.physicalDisplayId;
+    JsonOut displays = JsonOut::array();
+    for (size_t i = 0; i < overview.displays.size(); ++i) {
+        displays.push_back(ownerDisplayJson(overview.displays[i], i));
+    }
+    j["displays"] = std::move(displays);
+    j["soundStrategyConfigured"] = soundStrategyName(overview.soundStrategyConfigured);
+    j["soundStrategyActive"] = soundStrategyName(overview.soundStrategyActive);
+    JsonOut soundStrategies = JsonOut::array();
+    for (const auto& opt : overview.soundStrategies) {
+        if (opt.id != nullptr && opt.id[0] != '\0') {
+            soundStrategies.push_back(strategyOptionJson(opt));
+        }
+    }
+    j["soundStrategies"] = std::move(soundStrategies);
+    j["soundPeriodMs"] = overview.soundPeriodMs;
     j["port"] = overview.port;
     j["portInSettings"] = overview.portInSettings;
     j["sendBufferBytes"] = overview.sendBufferBytes;

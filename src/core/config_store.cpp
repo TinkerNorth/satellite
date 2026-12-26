@@ -101,6 +101,30 @@ uint16_t ConfigStore::screenPort() const noexcept {
     return screenPort_.load(std::memory_order_acquire);
 }
 
+satellite::screen::DisplayStrategy ConfigStore::screenDisplayStrategy() const noexcept {
+    return screenDisplayStrategy_.load(std::memory_order_acquire);
+}
+
+bool ConfigStore::screenMatchClientMode() const noexcept {
+    return screenMatchClientMode_.load(std::memory_order_acquire);
+}
+
+satellite::screen::RefreshMultiplier ConfigStore::screenRefreshMultiplier() const noexcept {
+    return screenRefreshMultiplier_.load(std::memory_order_acquire);
+}
+
+bool ConfigStore::screenBlankPhysicalMonitors() const noexcept {
+    return screenBlankPhysicalMonitors_.load(std::memory_order_acquire);
+}
+
+satellite::screen::HdrMode ConfigStore::screenHdrMode() const noexcept {
+    return screenHdrMode_.load(std::memory_order_acquire);
+}
+
+satellite::screen::SoundStrategy ConfigStore::screenSoundStrategy() const noexcept {
+    return screenSoundStrategy_.load(std::memory_order_acquire);
+}
+
 bool ConfigStore::flush(std::chrono::milliseconds deadline) {
     std::unique_lock<TrackedMutex> lk(writeMtx_);
     const uint64_t wanted = generation_;
@@ -175,4 +199,19 @@ void ConfigStore::publishHotFields(const Config& cfg) noexcept {
     allowScreen_.store(cfg.allowScreen, std::memory_order_release);
     udpPort_.store(cfg.udpPort, std::memory_order_relaxed);
     screenPort_.store(static_cast<uint16_t>(cfg.screenPort), std::memory_order_release);
+    screenDisplayStrategy_.store(satellite::screen::parseDisplayStrategy(cfg.screenDisplayStrategy)
+                                     .value_or(satellite::screen::DisplayStrategy::Auto),
+                                 std::memory_order_release);
+    screenMatchClientMode_.store(cfg.screenMatchClientMode, std::memory_order_release);
+    screenRefreshMultiplier_.store(
+        satellite::screen::parseRefreshMultiplier(cfg.screenRefreshMultiplier)
+            .value_or(satellite::screen::RefreshMultiplier::X2),
+        std::memory_order_release);
+    screenBlankPhysicalMonitors_.store(cfg.screenBlankPhysicalMonitors, std::memory_order_release);
+    screenHdrMode_.store(satellite::screen::parseHdrMode(cfg.screenHdrMode)
+                             .value_or(satellite::screen::HdrMode::Auto),
+                         std::memory_order_release);
+    screenSoundStrategy_.store(satellite::screen::parseSoundStrategy(cfg.screenSoundStrategy)
+                                   .value_or(satellite::screen::SoundStrategy::Auto),
+                               std::memory_order_release);
 }

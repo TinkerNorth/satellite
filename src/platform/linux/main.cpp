@@ -379,8 +379,8 @@ int main() {
             satellite::cast::castPort(SATELLITE_VERSION, castMedia), &logAdapter,
             std::move(screenCallbacks));
     satellite::screen::ScreenService screen(
-        screenPorts.refs(), {screenAllowedFromConfig, screenPortFromConfig}, svc, screenEpoch,
-        logAdapter, satellite::screen::fastestGfKernel().multiplyAdd, {}, castMedia);
+        screenPorts.refs(), screenSettingsFromConfig(), svc, screenEpoch, logAdapter,
+        satellite::screen::fastestGfKernel().multiplyAdd, {}, castMedia);
     std::string screenSignIcon = "dish-satellite-symbolic";
     if (!g_webDir.empty()) {
         struct stat iconSt{};

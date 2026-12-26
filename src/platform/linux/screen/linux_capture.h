@@ -31,9 +31,21 @@ struct CapturedFrame {
     std::array<int, 4> dmaBufFd = {-1, -1, -1, -1};
     std::array<uint32_t, 4> planeOffset{};
     std::array<uint32_t, 4> planeStride{};
-    // Keeps the underlying PipeWire DMA-BUF buffer dequeued until the consumer
-    // finishes GPU import/encoding (prevents compositor overwrite races).
-    std::shared_ptr<void> bufferHold;
+    // Zero-allocation return hook for held PipeWire DMA-BUF PwBuffer* pointers
+    // (replaces per-frame shared_ptr<void>).
+    using BufferReturnFn = void (*)(void* ctx, void* token) noexcept;
+    BufferReturnFn bufferReturnFn = nullptr;
+    void* bufferReturnCtx = nullptr;
+    void* bufferReturnToken = nullptr;
+
+    void releaseBuffer() noexcept {
+        if (bufferReturnFn != nullptr && bufferReturnToken != nullptr) {
+            bufferReturnFn(bufferReturnCtx, bufferReturnToken);
+        }
+        bufferReturnFn = nullptr;
+        bufferReturnCtx = nullptr;
+        bufferReturnToken = nullptr;
+    }
 
     // CPU-accessible frame data (MemFd/MemPtr/X11 SHM/XGetImage).
     const uint8_t* data = nullptr;

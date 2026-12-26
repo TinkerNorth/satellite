@@ -12,6 +12,7 @@
 #include "platform/linux/screen/portal_pipewire_capture.h"
 #include "platform/linux/screen/x11_capture.h"
 
+#include <array>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -46,7 +47,18 @@ class LinuxPicturePort final : public IPicturePort {
                                                              uint32_t srcW, uint32_t srcH,
                                                              PictureStartResult& outRes);
     void runPipeline(IPictureSink& sink);
-    void releaseLatestDmaBufLocked() noexcept;
+
+    // Lock-free 3-slot triple buffer between single capture producer and
+    // single encode consumer (zero mutex, single CPU copy, zero second fcntl).
+    struct FrameSlot {
+        CapturedFrame frame;
+        std::vector<uint8_t> cpuBytes;
+
+        void releaseDmaBuf() noexcept;
+    };
+    static constexpr uint32_t SLOT_FRESH_BIT = 0x80U;
+    static constexpr uint32_t SLOT_POPULATED_BIT = 0x40U;
+    static constexpr uint32_t SLOT_INDEX_MASK = 0x03U;
 
     LoadTokenFn loadToken_;
     SaveTokenFn saveToken_;
@@ -62,12 +74,11 @@ class LinuxPicturePort final : public IPicturePort {
     std::atomic<bool> captureFailed_{false};
     std::atomic<int64_t> captureErrorCode_{0};
 
-    // Frame handoff between capture callback and encode thread (single-slot latest-wins).
-    std::mutex frameMtx_;
-    std::vector<uint8_t> latestCpuBytes_;
-    CapturedFrame latestFrame_;
-    bool hasFrame_ = false;
-    bool freshFrame_ = false;
+    std::array<FrameSlot, 3> slots_{};
+    uint32_t writeSlot_ = 0U;             // capture thread only
+    uint32_t readSlot_ = 2U;              // encode thread only
+    std::atomic<uint32_t> readySlot_{1U}; // shared atomic swap slot + flags
+    bool activeHdr10_ = false;
 
     ILinuxCapture* activeCapture_ = nullptr;
     std::unique_ptr<ILinuxVideoEncoder> activeEncoder_;

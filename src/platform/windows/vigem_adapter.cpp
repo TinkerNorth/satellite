@@ -374,11 +374,13 @@ bool ViGEmAdapter::submitDS4(uint32_t serial, HANDLE bus) {
 void ViGEmAdapter::setRumbleCallback(RumbleCallback cb) {
     std::lock_guard<TrackedMutex> lk(busMtx_);
     rumbleCb_ = std::move(cb);
+    cbGen_.fetch_add(1, std::memory_order_release);
 }
 
 void ViGEmAdapter::setLightbarCallback(const LightbarCallback& cb) {
     std::lock_guard<TrackedMutex> lk(busMtx_);
     lightbarCb_ = cb;
+    cbGen_.fetch_add(1, std::memory_order_release);
 }
 
 // Caller holds busMtx_.
@@ -412,6 +414,19 @@ void ViGEmAdapter::notificationLoop(uint32_t serial, bool isDS4, HANDLE cancel) 
     const HANDLE bus = busHandle_.load(std::memory_order_acquire);
     if (bus == INVALID_HANDLE_VALUE) return;
 
+    RumbleCallback cachedRumble;
+    LightbarCallback cachedLightbar;
+    uint64_t cachedGen = 0;
+    const auto refreshCallbacks = [&] {
+        const uint64_t gen = cbGen_.load(std::memory_order_acquire);
+        if (gen == cachedGen) return;
+        std::lock_guard<TrackedMutex> lk(busMtx_);
+        cachedRumble = rumbleCb_;
+        cachedLightbar = lightbarCb_;
+        cachedGen = cbGen_.load(std::memory_order_acquire);
+    };
+    refreshCallbacks();
+
     while (true) {
         if (isDS4) {
             DS4_REQUEST_NOTIFICATION n{};
@@ -419,27 +434,20 @@ void ViGEmAdapter::notificationLoop(uint32_t serial, bool isDS4, HANDLE cancel) 
             RumbleReport rr{};
             rr.strongMagnitude = static_cast<uint16_t>(n.LargeMotor) * 257;
             rr.weakMagnitude = static_cast<uint16_t>(n.SmallMotor) * 257;
-            RumbleCallback rcb;
-            LightbarCallback lcb;
-            {
-                std::lock_guard<TrackedMutex> lk(busMtx_);
-                rcb = rumbleCb_;
-                lcb = lightbarCb_;
+            refreshCallbacks();
+            if (cachedRumble) cachedRumble(serial, rr);
+            if (cachedLightbar) {
+                cachedLightbar(serial, n.LightbarColor.Red, n.LightbarColor.Green,
+                               n.LightbarColor.Blue);
             }
-            if (rcb) rcb(serial, rr);
-            if (lcb) lcb(serial, n.LightbarColor.Red, n.LightbarColor.Green, n.LightbarColor.Blue);
         } else {
             XUSB_REQUEST_NOTIFICATION n{};
             if (!waitNextXusbNotification(bus, (unsigned long)serial, cancel, n)) return;
             RumbleReport rr{};
             rr.strongMagnitude = static_cast<uint16_t>(n.LargeMotor) * 257;
             rr.weakMagnitude = static_cast<uint16_t>(n.SmallMotor) * 257;
-            RumbleCallback cb;
-            {
-                std::lock_guard<TrackedMutex> lk(busMtx_);
-                cb = rumbleCb_;
-            }
-            if (cb) cb(serial, rr);
+            refreshCallbacks();
+            if (cachedRumble) cachedRumble(serial, rr);
         }
     }
 }

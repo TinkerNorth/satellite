@@ -87,7 +87,8 @@ satellite::CatalogBackendTraits catalogBackendTraits() {
 
 // GET /api/server/capabilities: CURRENT dynamic state (the static
 // what-exists layer is /api/catalog).
-std::string buildCapabilitiesJson(const HostMediaSupport& media) {
+std::string buildCapabilitiesJson(const HostMediaSupport& media,
+                                  const satellite::HostMediaCapabilities* mediaCaps) {
     // Enumerate ONCE and thread it: backend/backends/motion/host must agree
     // within one response, so they can't each re-probe and race a driver
     // unplug mid-build. The singular `backend` object keeps the legacy shape.
@@ -104,9 +105,9 @@ std::string buildCapabilitiesJson(const HostMediaSupport& media) {
     JsonOut motion;
     motion["available"] = (s.available && traits.ds4MotionSupported);
     j["motion"] = std::move(motion);
-    j["host"] = JsonOut::parse(satellite::buildHostBlockJson(traits, s.available,
-                                                             g_configStore->allowMouseControl(),
-                                                             media, g_configStore->allowScreen()));
+    j["host"] = JsonOut::parse(
+        satellite::buildHostBlockJson(traits, s.available, g_configStore->allowMouseControl(),
+                                      media, g_configStore->allowScreen(), mediaCaps));
     // What will ACTUALLY flow, which is why this ANDs in backend capability
     // that the raw setting does not: a host whose only backend cannot carry
     // audio streams nothing however the switches are set. The per-backend

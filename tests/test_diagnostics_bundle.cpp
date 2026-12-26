@@ -24,12 +24,16 @@ const char* const SECRETS[] = {
     "482913",
     "c0ffee00c0ffee00c0ffee00c0ffee00",
     "xdg-portal-restore-token-secret-998877",
+    "DISPLAY\\DELL_U2723QE\\SECRET-SERIAL",
+    "Emir's Desk Speakers",
+    "Dell U2723QE (Desk)",
 };
 
 Config configWithEverySecret() {
     Config cfg;
     cfg.networkInterface = SECRETS[4];
     cfg.screenRestoreToken = SECRETS[7];
+    cfg.screenPhysicalDisplayId = SECRETS[8];
     PairedDevice d;
     d.id = SECRETS[1];
     d.name = SECRETS[2];
@@ -140,15 +144,29 @@ static void test_redact_config() {
     EXPECT(!holdsAnySecret(out.dump()));
     EXPECT(!holdsAnyForbiddenKey(out));
 
-    TEST("redactConfigForDiagnostics: the paired list becomes a count, the interface a flag");
+    TEST("redactConfigForDiagnostics: the paired list becomes a count, the interface and display "
+         "id become flags");
     EXPECT_EQ(jsonInt(out, "pairedDeviceCount", -1), 2L);
     EXPECT(jsonBool(out, "networkInterfaceChosen", false));
+    EXPECT(jsonBool(out, "screenPhysicalDisplayChosen", false));
     Config automatic;
     Json plain;
     jsonParse(serializeConfig(automatic), plain);
     const Json plainOut = redactConfigForDiagnostics(plain);
     EXPECT_EQ(jsonInt(plainOut, "pairedDeviceCount", -1), 0L);
     EXPECT(!jsonBool(plainOut, "networkInterfaceChosen", true));
+    EXPECT(!jsonBool(plainOut, "screenPhysicalDisplayChosen", true));
+
+    TEST("redactForDiagnostics strips soundOutput and friendlyName everywhere");
+    Json screenDiag;
+    jsonParse(
+        R"json({"soundOutput":"Emir's Desk Speakers","displays":[{"id":"d1","label":"Display 1","friendlyName":"Dell U2723QE (Desk)"}]})json",
+        screenDiag);
+    const Json scrubbed = redactForDiagnostics(screenDiag);
+    EXPECT(!holdsAnySecret(scrubbed.dump()));
+    EXPECT(scrubbed.find("soundOutput") == scrubbed.end());
+    EXPECT(scrubbed["displays"][0].find("friendlyName") == scrubbed["displays"][0].end());
+    EXPECT_EQ(jsonStr(scrubbed["displays"][0], "label"), std::string("Display 1"));
 
     TEST("redactConfigForDiagnostics: every other setting is kept as it was");
     EXPECT_EQ(jsonInt(out, "udpPort"), static_cast<long>(DEFAULT_UDP_PORT));

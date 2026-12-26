@@ -335,6 +335,7 @@ void stopListening(SessionService& svc, ClientAdapter& client, SOCKET sock, std:
     g_listening = false;
     notifyListeningStateChanged();
     svc.closeAllSessions(CLOSE_REASON_SHUTDOWN);
+    client.flush();
     client.setSocket(INVALID_SOCKET);
     closesocket(sock);
     g_listeningPort = 0;

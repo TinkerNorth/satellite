@@ -153,6 +153,14 @@ set(SATELLITE_SCREEN_CORE_SOURCES
     src/core/screen/win_color_math.cpp
     src/core/screen/linux_picture_policy.cpp
     src/core/screen/linux_apps_policy.cpp
+    src/core/screen/display_strategy_policy.cpp
+    src/core/screen/vdisplay_mode_policy.cpp
+    src/core/screen/vdisplay_wire.cpp
+    src/core/screen/vdisplay_recovery.cpp
+    src/core/screen/display_topology_journal.cpp
+    src/core/screen/linux_vdisplay_policy.cpp
+    src/core/screen/linux_zerocopy_ladder.cpp
+    src/core/screen/mac_vdisplay_policy.cpp
 )
 
 # Core domain (portable, no OS deps). The session's three have members of their own for
@@ -1602,6 +1610,13 @@ satellite_add_pure_test(test_mac_sound_resampler tests/test_mac_sound_resampler.
 satellite_add_pure_test(test_win_picture_policy tests/test_win_picture_policy.cpp)
 satellite_add_pure_test(test_win_vpl_lookup tests/test_win_vpl_lookup.cpp)
 satellite_add_pure_test(test_win_color_math tests/test_win_color_math.cpp)
+satellite_add_pure_test(test_display_strategy_policy tests/test_display_strategy_policy.cpp)
+satellite_add_pure_test(test_vdisplay_mode_policy tests/test_vdisplay_mode_policy.cpp)
+satellite_add_pure_test(test_vdisplay_wire tests/test_vdisplay_wire.cpp)
+satellite_add_pure_test(test_vdisplay_recovery tests/test_vdisplay_recovery.cpp)
+satellite_add_pure_test(test_display_topology_journal tests/test_display_topology_journal.cpp)
+satellite_add_pure_test(test_linux_vdisplay_policy tests/test_linux_vdisplay_policy.cpp)
+satellite_add_pure_test(test_mac_vdisplay_policy tests/test_mac_vdisplay_policy.cpp)
 satellite_add_pure_test(test_win_bitstream tests/test_win_bitstream.cpp)
 if(WIN32)
     target_link_libraries(test_win_bitstream PRIVATE satellite_test_win_screen)
@@ -1657,13 +1672,15 @@ satellite_measure_locks(test_tracked_mutex)
 target_link_libraries(test_tracked_mutex PRIVATE Threads::Threads)
 satellite_add_pure_test(test_tracked_mutex_plain tests/test_tracked_mutex.cpp)
 target_link_libraries(test_tracked_mutex_plain PRIVATE Threads::Threads)
-satellite_add_pure_test(test_config_store tests/test_config_store.cpp src/core/config_store.cpp)
+satellite_add_pure_test(test_config_store tests/test_config_store.cpp src/core/config_store.cpp
+                        src/core/screen/display_strategy_policy.cpp)
 satellite_measure_locks(test_config_store)
 target_link_libraries(test_config_store PRIVATE Threads::Threads)
 satellite_add_pure_test(test_config_store_plain tests/test_config_store.cpp)
 target_link_libraries(test_config_store_plain PRIVATE Threads::Threads)
 satellite_add_pure_test(test_config_effects tests/test_config_effects.cpp
-                        src/core/config_store.cpp)
+                        src/core/config_store.cpp
+                        src/core/screen/display_strategy_policy.cpp)
 satellite_measure_locks(test_config_effects)
 target_link_libraries(test_config_effects PRIVATE Threads::Threads)
 satellite_add_pure_test(test_config_effects_plain tests/test_config_effects.cpp)
@@ -1802,6 +1819,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     satellite_add_pure_test(test_client_adapter
         tests/test_client_adapter.cpp
     )
+    satellite_use_platform_headers(test_client_adapter)
     satellite_link_sodium(test_client_adapter)
     find_package(Threads REQUIRED)
     target_link_libraries(test_client_adapter PRIVATE Threads::Threads)
@@ -2043,6 +2061,25 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             ${SATELLITE_LOCK_LAW_SOURCES}
             ${SATELLITE_LOCK_LAW_EXTRA_SOURCES}
         )
+        if(APPLE)
+            target_sources(test_lock_laws PRIVATE
+                src/platform/macos/screen/mac_picture_port.mm
+            )
+            set_source_files_properties(
+                src/platform/macos/screen/mac_picture_port.mm
+                PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
+            )
+            target_link_libraries(test_lock_laws PRIVATE
+                "-framework AppKit"
+                "-framework Foundation"
+                "-framework CoreFoundation"
+                "-framework ScreenCaptureKit"
+                "-framework VideoToolbox"
+                "-framework CoreMedia"
+                "-framework CoreVideo"
+                "-framework CoreGraphics"
+            )
+        endif()
         target_include_directories(test_lock_laws PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src
             ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/${SATELLITE_LOCK_LAW_PLATFORM}
@@ -2826,6 +2863,7 @@ if(SATELLITE_FUZZ)
         src/net/inner_dispatch.cpp
         src/net/session_crypto.cpp
         src/adapters/audio/opus_codec.cpp
+        src/core/screen/display_strategy_policy.cpp
         ${SATELLITE_CORE_SOURCES}
     )
     target_include_directories(fuzz_receiver_dispatch PRIVATE

@@ -195,6 +195,7 @@ struct X11ErrorEvent {
 using XErrorHandlerFn = int (*)(XDisplay*, X11ErrorEvent*);
 
 std::mutex g_x11ErrMtx;
+int g_x11ErrInstallCount = 0;
 std::atomic<XDisplay*> g_trappedDisplay{nullptr};
 std::atomic<XErrorHandlerFn> g_prevX11Handler{nullptr};
 std::atomic<int> g_lastX11Error{0};
@@ -380,28 +381,37 @@ struct X11Api {
     }
 };
 
+// Installs scopedX11ErrorHandler once per session (refcounted under g_x11ErrMtx
+// only at session start/stop), avoiding mutex locks and XSetErrorHandler on every frame.
 class ScopedX11ErrorTrap {
   public:
-    ScopedX11ErrorTrap(const X11Api& api, XDisplay* dpy) : lock_(g_x11ErrMtx), api_(api) {
+    ScopedX11ErrorTrap(const X11Api& api, XDisplay* dpy) : api_(api) {
+        const std::lock_guard<std::mutex> lock(g_x11ErrMtx);
         g_lastX11Error.store(0, std::memory_order_relaxed);
-        g_trappedDisplay.store(dpy, std::memory_order_release);
-        prev_ = api_.setErrorHandler(scopedX11ErrorHandler);
-        g_prevX11Handler.store(prev_, std::memory_order_release);
+        prevDisplay_ = g_trappedDisplay.exchange(dpy, std::memory_order_acq_rel);
+        if (g_x11ErrInstallCount++ == 0) {
+            const XErrorHandlerFn prev = api_.setErrorHandler(scopedX11ErrorHandler);
+            g_prevX11Handler.store(prev, std::memory_order_release);
+        }
     }
     ~ScopedX11ErrorTrap() {
-        g_trappedDisplay.store(nullptr, std::memory_order_release);
-        api_.setErrorHandler(prev_);
-        g_prevX11Handler.store(nullptr, std::memory_order_release);
+        const std::lock_guard<std::mutex> lock(g_x11ErrMtx);
+        g_trappedDisplay.store(prevDisplay_, std::memory_order_release);
+        if (--g_x11ErrInstallCount == 0) {
+            const XErrorHandlerFn prev =
+                g_prevX11Handler.exchange(nullptr, std::memory_order_acq_rel);
+            api_.setErrorHandler(prev);
+        }
     }
     ScopedX11ErrorTrap(const ScopedX11ErrorTrap&) = delete;
     ScopedX11ErrorTrap& operator=(const ScopedX11ErrorTrap&) = delete;
 
+    static void resetError() noexcept { g_lastX11Error.store(0, std::memory_order_relaxed); }
     static int lastError() noexcept { return g_lastX11Error.load(std::memory_order_relaxed); }
 
   private:
-    std::unique_lock<std::mutex> lock_;
     const X11Api& api_;
-    XErrorHandlerFn prev_ = nullptr;
+    XDisplay* prevDisplay_ = nullptr;
 };
 
 struct MonitorRect {
@@ -666,6 +676,9 @@ struct X11Capture::Impl {
         short lastCursorY = -32768;
         unsigned long lastCursorSerial = 0;
 
+        // Install the X11 error handler once for the entire capture session.
+        const ScopedX11ErrorTrap sessionErrorTrap(api, display);
+
         while (!stopping.load(std::memory_order_acquire)) {
             const int minIntervalMs =
                 std::max(4, static_cast<int>(1000U / std::max(monitor.refreshHz, 30U)));
@@ -678,14 +691,10 @@ struct X11Capture::Impl {
                 size_t frameBytes = 0;
 
                 if (useShm && shmImage != nullptr) {
-                    int ok = 0;
-                    int err = 0;
-                    {
-                        const ScopedX11ErrorTrap trap(api, display);
-                        ok = api.shmGetImage(display, root, shmImage, monitor.x, monitor.y,
-                                             X11_ALL_PLANES);
-                        err = ScopedX11ErrorTrap::lastError();
-                    }
+                    ScopedX11ErrorTrap::resetError();
+                    const int ok = api.shmGetImage(display, root, shmImage, monitor.x, monitor.y,
+                                                   X11_ALL_PLANES);
+                    const int err = ScopedX11ErrorTrap::lastError();
                     if (ok != 0 && err == 0) {
                         framePixels = reinterpret_cast<uint8_t*>(shmImage->data);
                         frameStride = static_cast<uint32_t>(shmImage->bytesPerLine);
@@ -697,7 +706,7 @@ struct X11Capture::Impl {
                         continue;
                     }
                 } else {
-                    const ScopedX11ErrorTrap trap(api, display);
+                    ScopedX11ErrorTrap::resetError();
                     fallbackImg = api.getImage(display, root, monitor.x, monitor.y, monitor.width,
                                                monitor.height, X11_ALL_PLANES, X11_ZPIXMAP);
                     if (fallbackImg != nullptr && fallbackImg->bitsPerPixel == 32 &&

@@ -7,11 +7,11 @@
 #include "core/ports.h"
 #include "core/tracked_mutex.h"
 
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <string>
 #include <thread>
-#include <unordered_map>
 #include <utility>
 
 class GamepadAdapter : public IGamepadPort {
@@ -87,13 +87,16 @@ class GamepadAdapter : public IGamepadPort {
         int wakePipeRead = -1;
         int wakePipeWrite = -1;
 
-        // kernel effect-id to magnitudes from the latest UI_FF_UPLOAD. EV_FF
-        // value>0 plays at these; value==0 stops (re-emit zeros to the dish).
-        struct EffectMags {
+        // Fixed 16-entry effect table matching usetup.ff_effects_max = 16
+        // (zero heap allocations on UI_FF_UPLOAD / UI_FF_ERASE / EV_FF).
+        struct EffectEntry {
+            bool active = false;
+            int id = -1;
             uint16_t strong = 0;
             uint16_t weak = 0;
         };
-        std::unordered_map<int, EffectMags> effects;
+        static constexpr size_t MAX_FF_EFFECTS = 16;
+        std::array<EffectEntry, MAX_FF_EFFECTS> effects{};
 
         // Fresh touchTrackingId per touch-down so consumers see discrete
         // contacts; touchSlotId holds the live id per slot (-1 = lifted).
@@ -120,7 +123,8 @@ class GamepadAdapter : public IGamepadPort {
     // readerLoop's three kernel requests.
     void onFfUpload(uint32_t serial, int fd, int requestId);
     void onFfErase(uint32_t serial, int fd, int requestId);
-    void onFfPlay(uint32_t serial, int effectId, int playValue);
+    void onFfPlay(uint32_t serial, int effectId, int playValue, RumbleCallback& cachedCb,
+                  uint64_t& cachedGen);
 
     // Switch Pro has a distinct evdev layout (Nintendo A/B + X/Y swap, ZL/ZR as
     // buttons).
@@ -131,9 +135,10 @@ class GamepadAdapter : public IGamepadPort {
     std::atomic<bool> hasPendingBattery_{false};
     Device devices_[MAX_BACKEND_CONTROLLERS + 1];
 
-    // Copied under mtx_ before each call so the reader doesn't hold the lock
-    // across the user-supplied callback.
+    // Cached per reader thread via atomic generation so steady-state EV_FF
+    // rumble notifications acquire zero locks.
     RumbleCallback rumbleCb_;
+    std::atomic<uint64_t> rumbleCbGen_{1};
 
     LightbarCallback lightbarCb_;
 

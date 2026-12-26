@@ -16,9 +16,10 @@
 // point this way.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <vector>
+#include <cstring>
 
 // Two frames = 40 ms of tolerance. A frame arriving this far ahead of the one
 // we are waiting for is proof that the missing one is lost rather than merely
@@ -130,19 +131,22 @@ class AudioJitterWindow {
         }
         slot->used = true;
         slot->seq = seq;
-        slot->bytes.assign(data, data + len);
+        slot->len = len;
+        std::memcpy(slot->bytes.data(), data, len);
 
         drain(r);
         return r;
     }
 
-    // Fresh pad, fresh stream. Keeps the slots' allocations so a replug does
-    // not re-enter the allocator on its first frame.
+    // Fresh pad, fresh stream. Fixed-capacity slots never touch the heap.
     void reset() {
         primed_ = false;
         next_ = 0;
         consecutiveGaps_ = 0;
-        for (Slot& s : slots_) s.used = false;
+        for (Slot& s : slots_) {
+            s.used = false;
+            s.len = 0;
+        }
     }
 
     bool primed() const { return primed_; }
@@ -154,7 +158,8 @@ class AudioJitterWindow {
     struct Slot {
         bool used = false;
         uint16_t seq = 0;
-        std::vector<uint8_t> bytes;
+        size_t len = 0;
+        std::array<uint8_t, static_cast<size_t>(AUDIO_JITTER_MAX_PACKET_BYTES)> bytes{};
     };
 
     // Sized by the invariant, not by guesswork: when drain() returns, every
@@ -239,7 +244,7 @@ class AudioJitterWindow {
             if (due != nullptr) {
                 // Released, not cleared: the event points into these bytes and
                 // the slot cannot be reused before the next push().
-                emitPacket(r, due->seq, due->bytes.data(), due->bytes.size());
+                emitPacket(r, due->seq, due->bytes.data(), due->len);
                 due->used = false;
                 next_ = static_cast<uint16_t>(next_ + 1);
                 consecutiveGaps_ = 0;
@@ -265,7 +270,7 @@ class AudioJitterWindow {
             e.seq = next_;
             if (carrier != nullptr) {
                 e.fecCarrier = carrier->bytes.data();
-                e.fecCarrierLen = carrier->bytes.size();
+                e.fecCarrierLen = carrier->len;
             }
             next_ = static_cast<uint16_t>(next_ + 1);
             consecutiveGaps_++;

@@ -39,6 +39,10 @@
 #include <unistd.h>
 #endif
 
+#ifdef __APPLE__
+#include "platform/macos/screen/mac_picture_port.h"
+#endif
+
 #include <sodium.h>
 
 #include <algorithm>
@@ -411,6 +415,8 @@ class LawBackend : public IGamepadPort {
         return plug(serial);
     }
 
+    bool supportsIdentity(GamepadIdentity) const override { return true; }
+
     bool pluginDevicePreferring(uint32_t serial, GamepadIdentity, const std::string&) override {
         watch_.check("mock pluginDevicePreferring", true);
         return plug(serial);
@@ -770,11 +776,13 @@ struct ColdTally {
     std::atomic<int> reaped{0};
     std::atomic<int> snapshots{0};
     std::atomic<int> feedback{0};
+    std::atomic<int> audioFrames{0};
     std::atomic<int> dashboardFrames{0};
 };
 
 using ColdRound = std::function<void(int round, ColdTally& tally)>;
 using FeedbackTick = std::function<void(uint16_t level)>;
+using AudioTick = std::function<void(uint32_t tick)>;
 
 void runAdmin(SessionService& svc, SettingsProbe& settings, const std::atomic<bool>& stop,
               ColdTally& tally) {
@@ -818,18 +826,30 @@ void runFeedback(const FeedbackTick& tickFeedback, const std::atomic<bool>& stop
     }
 }
 
+void runAudioWorker(const AudioTick& tickAudio, const std::atomic<bool>& stop, ColdTally& tally) {
+    ScopedThreadRole role(ThreadRole::AudioWorker);
+    for (uint32_t tick = 1; !stop.load(std::memory_order_acquire); ++tick) {
+        tickAudio(tick);
+        tally.audioFrames++;
+        std::this_thread::sleep_for(WORKER_TICK);
+    }
+}
+
 class LawRun {
   public:
     LawRun(SessionService& svc, std::vector<StreamDish> streams)
         : svc_(svc), receiver_(svc, std::move(streams)) {}
 
-    void run(const ColdRound& coldRound, const FeedbackTick& tickFeedback) {
+    void run(const ColdRound& coldRound, const FeedbackTick& tickFeedback,
+             const AudioTick& tickAudio = {}) {
         std::atomic<bool> stop{false};
         std::thread receive([&] { receiver_.run(stop); });
         std::thread admin([&] { runAdmin(svc_, settings_, stop, tally_); });
         std::thread maintenance([&] { runMaintenance(svc_, stop, tally_); });
         std::thread feedback;
         if (tickFeedback) feedback = std::thread([&] { runFeedback(tickFeedback, stop, tally_); });
+        std::thread audioWorker;
+        if (tickAudio) audioWorker = std::thread([&] { runAudioWorker(tickAudio, stop, tally_); });
         satellite::EventBroadcaster dashboard(
             [this] { return buildConnectionsJson(svc_) + buildDevicesJson(svc_); },
             satellite::EventBroadcasterOptions{DASHBOARD_STREAMS, DASHBOARD_TICK, true});
@@ -847,6 +867,7 @@ class LawRun {
             }
         }
         stop.store(true, std::memory_order_release);
+        if (audioWorker.joinable()) audioWorker.join();
         if (feedback.joinable()) feedback.join();
         maintenance.join();
         admin.join();
@@ -907,6 +928,8 @@ void runTheServiceOnTheMockBackend(LifecycleWatch& watch, const ConfigSandbox& s
 
     LawBackend backend(watch, calls);
     ClientAdapter client;
+    SOCKET txSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (txSock != INVALID_SOCKET) client.setSocket(txSock);
     LogAdapter log;
     satellite::audio::OpusCodecFactory codecs;
     SessionService svc(backend, client, log, deriveSessionKey, &codecs, productionBarrier());
@@ -918,18 +941,31 @@ void runTheServiceOnTheMockBackend(LifecycleWatch& watch, const ConfigSandbox& s
 
     TEST("mock: the streaming sessions open");
     const std::vector<ControllerDescriptor> padsA{
-        pad(0, CONTROLLER_TYPE_PLAYSTATION, CAP_MOTION, TOUCHPAD_MODE_DS4),
-        pad(1, CONTROLLER_TYPE_PLAYSTATION, 0, TOUCHPAD_MODE_MOUSE),
-        pad(2, CONTROLLER_TYPE_PLAYSTATION, CAP_MIC),
-        pad(3, CONTROLLER_TYPE_XBOX),
+        pad(0, CONTROLLER_TYPE_PLAYSTATION,
+            static_cast<uint16_t>(uint32_t{CAP_MOTION} | uint32_t{CAP_RUMBLE}), TOUCHPAD_MODE_DS4),
+        pad(1, CONTROLLER_TYPE_PLAYSTATION, CAP_RUMBLE, TOUCHPAD_MODE_MOUSE),
+        pad(2, CONTROLLER_TYPE_DUALSENSE,
+            static_cast<uint16_t>(uint32_t{CAP_MIC} | uint32_t{CAP_SPEAKER} |
+                                  uint32_t{CAP_HAPTIC_AUDIO} | uint32_t{CAP_RUMBLE})),
+        pad(3, CONTROLLER_TYPE_XBOX, CAP_RUMBLE),
     };
     const SessionUpsertResult openedA = put(svc, a, padsA, true);
     EXPECT(openedA.ok);
     EXPECT(openedA.mouseControlGranted);
-    EXPECT(put(svc, b, {pad(0, CONTROLLER_TYPE_XBOX)}).ok);
+    EXPECT(put(svc, b, {pad(0, CONTROLLER_TYPE_XBOX, CAP_RUMBLE)}).ok);
     const SessionUpsertResult openedP = put(svc, p, {}, true, true);
     EXPECT(openedP.ok);
     EXPECT(openedP.mouseControlGranted);
+
+    // Pre-build a 20 ms non-silent 48 kHz stereo PCM buffer for AudioWorker (both
+    // Opus waveform and lock-free rumble reduction fallback paths).
+    std::array<int16_t, static_cast<size_t>(AUDIO_FRAME_SAMPLES) * 2U> tonePcm{};
+    for (size_t i = 0; i < static_cast<size_t>(AUDIO_FRAME_SAMPLES); ++i) {
+        const auto s = static_cast<int16_t>(
+            12000.0 * std::sin(2.0 * PI * 180.0 * static_cast<double>(i) / 48000.0));
+        tonePcm[i * 2U] = s;
+        tonePcm[i * 2U + 1U] = s;
+    }
 
     LawRun run(svc, {{&a,
                       {{0, true, true, false},
@@ -941,7 +977,7 @@ void runTheServiceOnTheMockBackend(LifecycleWatch& watch, const ConfigSandbox& s
                      {&p, {}, true}});
     run.run(
         [&](int round, ColdTally& tally) {
-            std::vector<ControllerDescriptor> padsB{pad(0, CONTROLLER_TYPE_XBOX)};
+            std::vector<ControllerDescriptor> padsB{pad(0, CONTROLLER_TYPE_XBOX, CAP_RUMBLE)};
             if (round % 2 == 1) padsB.push_back(pad(1, CONTROLLER_TYPE_PLAYSTATION, CAP_MOTION));
             const SessionUpsertResult upserted = put(svc, b, padsB);
             if (!upserted.ok) tally.refused++;
@@ -987,11 +1023,29 @@ void runTheServiceOnTheMockBackend(LifecycleWatch& watch, const ConfigSandbox& s
             for (uint32_t serial = 1; serial <= MAX_BACKEND_CONTROLLERS; ++serial) {
                 backend.fireFeedback(serial, level);
             }
+        },
+        [&](uint32_t) {
+            for (uint32_t serial = 1; serial <= 6; ++serial) {
+                svc.handleSpeakerAudioFromBackend(serial, tonePcm.data(),
+                                                  static_cast<size_t>(AUDIO_FRAME_SAMPLES));
+                svc.handleHapticAudioFromBackend(serial, tonePcm.data(),
+                                                 static_cast<size_t>(AUDIO_FRAME_SAMPLES));
+            }
         });
     const int vacated = backend.lostUnplugs();
     TEST("mock: the screen switch moved the viewer's session epoch while it streamed");
     EXPECT(svc.getSessionView(openedP.connectionId, p.id()).epoch > openedP.epoch);
+    TEST(
+        "mock: AudioWorker drove both waveform and rumble-reduction audio paths, and ClientAdapter "
+        "dispatched packets lock-free");
+    EXPECT(run.tally().audioFrames.load() > 0);
     svc.closeAllSessions();
+    client.flush();
+    if (txSock != INVALID_SOCKET) {
+        EXPECT(client.txDispatchedCount() > 0);
+        client.setSocket(INVALID_SOCKET);
+        closesocket(txSock);
+    }
 
     expectTheRunReachedEverything("mock", run, true);
     TEST("mock: the maintenance tick unplugged the pads the backend lost, under the laws");
@@ -1839,6 +1893,70 @@ void checkThePointerLaw(const lockstats::Snapshot& snap, const RoleCalls& mouse)
     EXPECT_EQ(mouse.total(), mouse.by(ThreadRole::Pointer));
 }
 
+#ifdef __APPLE__
+void runTheMacPicturePipeline() {
+    using namespace satellite::screen;
+    struct CountingSink final : IPictureSink {
+        std::atomic<uint32_t> frames{0};
+        std::atomic<uint32_t> nextFrame{1};
+
+        std::optional<PictureOrder> takeOrder(bool fresh) noexcept override {
+            uint32_t f = nextFrame.load(std::memory_order_acquire);
+            if (f > 1 && !fresh) return std::nullopt;
+            if (!nextFrame.compare_exchange_strong(f, f + 1, std::memory_order_acq_rel)) {
+                return std::nullopt;
+            }
+            PictureOrder order;
+            order.kind = f == 1 ? PictureOrderKind::Keyframe : PictureOrderKind::Next;
+            order.frame = f;
+            order.refFrame = f > 1 ? f - 1 : 0;
+            order.bitsPerSecond = 8'000'000ULL;
+            order.targetBytes = 16'000;
+            order.maxBytes = 120'000;
+            return order;
+        }
+        void onPicture(const EncodedPicture& pic) noexcept override {
+            if (!pic.annexB.empty()) frames.fetch_add(1, std::memory_order_release);
+        }
+        void onCannot() noexcept override {}
+        void onLeftOut() noexcept override {}
+        void onBlocked(bool) noexcept override {}
+        void onFailed(PictureStage, int64_t) noexcept override {}
+    };
+
+    TEST("mac picture law: MacPicturePort encodes live VideoToolbox frames on ScreenPicture role "
+         "with zero locks");
+    MacPicturePort port(MacPictureSource::Pattern, MacEncoderMode::HardwarePreferred);
+    CountingSink sink;
+
+    PictureStart start;
+    start.video.codec = VideoCodec::H264;
+    start.video.width = 640;
+    start.video.height = 360;
+    start.video.fps = 60;
+    start.bitsPerSecond = 8'000'000ULL;
+    start.maxFrameBytes = 120'000;
+
+    const PictureStartResult res = port.start(start, sink);
+    EXPECT(res.started);
+    if (res.started) {
+        const auto deadline = Clock::now() + std::chrono::seconds(5);
+        while (sink.frames.load(std::memory_order_acquire) < 12 && Clock::now() < deadline) {
+            port.orderChanged();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        port.stop();
+        EXPECT(sink.frames.load(std::memory_order_acquire) >= 12);
+    }
+}
+#endif
+
+void checkTheAudioWorkerLaw(const lockstats::Snapshot& snap) {
+    expectTheRoleTakesNoLock(snap, ThreadRole::AudioWorker, "audio worker law",
+                             "audio worker law: speaker/haptic encode and rumble reduction take no "
+                             "lock");
+}
+
 void checkTheMicLaw(const lockstats::Snapshot& snap, const RoleCalls& mic) {
     expectTheRoleTakesNoLock(snap, ThreadRole::Mic, "mic law",
                              "mic law: the mic worker takes no lock");
@@ -2008,6 +2126,9 @@ int main() {
         runTheServiceOnTheMockBackend(watch, sandbox, calls);
         runTheScreen();
         runTheCastSender();
+#ifdef __APPLE__
+        runTheMacPicturePipeline();
+#endif
 #ifdef _WIN32
         runTheServiceOnTheWindowsBackends(watch);
         runTheTrayOnItsGuiThread();
@@ -2031,6 +2152,7 @@ int main() {
         checkTheLoggerLaw(snap);
         checkThePointerLaw(snap, calls.mouse);
         checkTheMicLaw(snap, calls.mic);
+        checkTheAudioWorkerLaw(snap);
         checkTheScreenLaw(snap);
         checkTheCastLaw(snap);
 #ifdef _WIN32

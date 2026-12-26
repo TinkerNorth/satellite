@@ -787,6 +787,52 @@ static void test_localizedCatalogsRenderLocalizedNames() {
     }
 }
 
+static void test_hostBlock_d95ScreenAndSoundCapabilities() {
+    TEST("buildHostBlockJson: D-95 host.screen and host.sound capabilities emit strategy metadata "
+         "and privacy-safe display labels only (never friendlyName)");
+    CatalogBackendTraits traits;
+    const HostMediaSupport full{true, true, true, true};
+    HostMediaCapabilities caps;
+    caps.screen.strategyConfigured = screen::DisplayStrategy::Auto;
+    caps.screen.strategyActive = screen::DisplayStrategy::VirtualDriverEncode;
+    caps.screen.strategies[0] = {"auto", true, true, screen::StrategyReason::None};
+    caps.screen.strategies[1] = {"virtual_driver_encode", true, true, screen::StrategyReason::None};
+    caps.screen.strategies[2] = {"virtual_capture", true, true, screen::StrategyReason::None};
+    caps.screen.strategies[3] = {"physical_mirror", true, true, screen::StrategyReason::None};
+    caps.screen.virtualDisplayDriver.id = screen::VirtualDisplayDriverId::Satellite;
+    caps.screen.virtualDisplayDriver.installed = true;
+    caps.screen.virtualDisplayDriver.version = "1.0.0";
+    caps.screen.virtualDisplayDriver.bundledVersion = "1.0.0";
+    caps.screen.virtualDisplayDriver.versionState = screen::DriverVersionState::Current;
+    caps.screen.virtualDisplayDriver.inDriverEncode = true;
+    caps.screen.virtualDisplayDriver.maxRefreshHz = 1000;
+    caps.screen.hdr10Supported = true;
+    caps.screen.blankPhysicalSupported = true;
+    caps.screen.matchClientMode = true;
+    caps.screen.refreshMultiplier = screen::RefreshMultiplier::X2;
+    caps.screen.hdrMode = screen::HdrMode::Auto;
+    caps.screen.displays.push_back(screen::DisplayDescriptor{
+        "disp-1", "Display 1", "CANARY-PRIVATE-MONITOR-NAME", 2560, 1440, 144, true, true, false});
+    caps.sound.strategyConfigured = screen::SoundStrategy::Auto;
+    caps.sound.strategyActive = screen::SoundStrategy::VirtualSink;
+    caps.sound.strategies[0] = {"auto", true, true, screen::StrategyReason::None};
+    caps.sound.strategies[1] = {"virtual_sink", true, true, screen::StrategyReason::None};
+    caps.sound.strategies[2] = {"loopback_shared", true, true, screen::StrategyReason::None};
+    caps.sound.periodMs = 5.0;
+
+    const std::string json =
+        buildHostBlockJson(traits, true, true, full, /*allowScreen=*/true, &caps);
+    EXPECT(json.find("\"strategyActive\":\"virtual_driver_encode\"") != std::string::npos);
+    EXPECT(json.find("\"hdr10Supported\":true") != std::string::npos);
+    EXPECT(json.find("\"blankPhysicalSupported\":true") != std::string::npos);
+    EXPECT(json.find("\"inDriverEncode\":true") != std::string::npos);
+    EXPECT(json.find("\"label\":\"Display 1\"") != std::string::npos);
+    EXPECT(json.find("CANARY-PRIVATE-MONITOR-NAME") == std::string::npos);
+    EXPECT(json.find("friendlyName") == std::string::npos);
+    EXPECT(json.find("\"strategyActive\":\"virtual_sink\"") != std::string::npos);
+    EXPECT(json.find("\"periodMs\":5") != std::string::npos);
+}
+
 int main() {
     return satellite::test::runMain("catalog", [] {
         test_resolveLocale_exactMatch();
@@ -801,6 +847,7 @@ int main() {
         test_hostBlock_liveBackend();
         test_hostBlock_supportedButDown();
         test_hostBlock_screenAndSound();
+        test_hostBlock_d95ScreenAndSoundCapabilities();
         test_hostBlock_inertBackend();
         test_catalogString_fallbackChain();
         test_resolveLocale_malformedHeaders();

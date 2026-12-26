@@ -25,6 +25,9 @@ inline constexpr size_t MEDIA_INNER_MAX_BYTES = MEDIA_DATAGRAM_MAX_BYTES - MEDIA
 
 inline constexpr size_t VIDEO_HEADER_BYTES = 32;
 inline constexpr size_t AUDIO_HEADER_BYTES = 16;
+inline constexpr size_t CURSOR_HEADER_BYTES = 12;
+inline constexpr size_t CURSOR_SHAPE_HEADER_BYTES =
+    6; // width(2) + height(2) + chunkIdx(1) + chunkTotal(1)
 inline constexpr size_t PROBE_TOKEN_BYTES = 8;
 inline constexpr size_t PROBE_MIN_BYTES = 4 + PROBE_TOKEN_BYTES;
 inline constexpr size_t PONG_BYTES = 32;
@@ -63,6 +66,7 @@ enum class MediaKind : uint8_t {
     Pong = 0x04,
     Idle = 0x05,
     End = 0x06,
+    Cursor = 0x07,
     Ping = 0x81,
     Report = 0x82,
     ProbeAck = 0x83,
@@ -70,7 +74,17 @@ enum class MediaKind : uint8_t {
 
 inline constexpr uint8_t VIDEO_FLAG_KEYFRAME = 0x01;
 inline constexpr uint8_t VIDEO_FLAG_REPAIR = 0x02;
+inline constexpr uint8_t VIDEO_FLAG_HDR10 = 0x04;
 inline constexpr uint8_t AUDIO_FLAG_REDUNDANT = 0x01;
+inline constexpr uint8_t CURSOR_FLAG_VISIBLE = 0x01;
+inline constexpr uint8_t CURSOR_FLAG_HAS_SHAPE = 0x02;
+// Convert host microsecond timing into 10 us wire units (0 = unmeasured, 65535 = saturated).
+constexpr uint16_t encodeTiming10us(uint32_t us) noexcept {
+    if (us == 0U) return 0U;
+    const uint32_t units = us / 10U;
+    if (units == 0U) return 1U;
+    return units >= UINT16_MAX ? UINT16_MAX : static_cast<uint16_t>(units);
+}
 inline constexpr uint8_t REPORT_FLAG_GAP = 0x01;
 inline constexpr uint8_t REPORT_FLAG_NEED_KEYFRAME = 0x02;
 inline constexpr uint8_t REPORT_FLAG_BEHIND = 0x04;
@@ -111,14 +125,34 @@ struct ClearHeader {
 
 struct VideoHeader {
     uint8_t flags = 0;
+    uint16_t capture10us = 0; // host capture + GPU convert/wait in 10 us units (0 = unmeasured)
     uint32_t frame = 0;
     uint32_t refFrame = 0;
     uint32_t frameBytes = 0;
     uint16_t dataShards = 0;
     uint16_t parityShards = 0;
     uint16_t shard = 0;
+    uint16_t encode10us = 0; // host encode duration in 10 us units (0 = unmeasured)
     uint32_t sendTimeUs = 0;
     uint32_t captureAgeUs = 0;
+};
+
+struct CursorHeader {
+    uint8_t flags = 0;
+    uint16_t shapeGen = 0;
+    int16_t x = 0;
+    int16_t y = 0;
+    uint16_t hotspotX = 0;
+    uint16_t hotspotY = 0;
+    uint16_t width = 0;
+    uint16_t height = 0;
+    uint8_t chunkIdx = 0;
+    uint8_t chunkTotal = 0;
+};
+
+struct CursorMessage {
+    CursorHeader header;
+    std::span<const uint8_t> shapeChunk;
 };
 
 struct VideoMessage {
@@ -234,6 +268,11 @@ std::optional<IdleMessage> decodeIdle(std::span<const uint8_t> inner) noexcept;
 
 size_t encodeEnd(const EndMessage& end, std::span<uint8_t> out) noexcept;
 std::optional<EndMessage> decodeEnd(std::span<const uint8_t> inner) noexcept;
+
+// Optional hardware cursor message (0x07), sent only when viewer.cursor == true.
+size_t encodeCursor(const CursorHeader& header, std::span<const uint8_t> shapeChunk,
+                    std::span<uint8_t> out) noexcept;
+std::optional<CursorMessage> decodeCursor(std::span<const uint8_t> inner) noexcept;
 
 size_t encodePing(const PingMessage& ping, std::span<uint8_t> out) noexcept;
 std::optional<PingMessage> decodePing(std::span<const uint8_t> inner) noexcept;

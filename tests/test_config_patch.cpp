@@ -33,6 +33,8 @@ const BoolKey BOOL_KEYS[] = {
     {"autoStart", &Config::autoStart},
     {"allowMouseControl", &Config::allowMouseControl},
     {"allowScreen", &Config::allowScreen},
+    {"screenMatchClientMode", &Config::screenMatchClientMode},
+    {"screenBlankPhysicalMonitors", &Config::screenBlankPhysicalMonitors},
     {"discoveryBroadcastEnabled", &Config::discoveryBroadcastEnabled},
     {"controllerAudio", &Config::controllerAudio},
     {"controllerAudioMic", &Config::controllerAudioMic},
@@ -215,13 +217,49 @@ int main() {
             EXPECT(cfg.pairedDevices.empty());
         }
         {
-            TEST("the log line names the settings in force, and says when a port was refused");
+            TEST("D-95 screen strategy/enum keys apply valid values and reject unknown ones");
+            Config cfg;
+            const ConfigPatchOutcome ok = applyConfigPatch(
+                body(R"({"screenDisplayStrategy":"virtual_capture","screenRefreshMultiplier":"4x",)"
+                     R"("screenHdrMode":"hdr10","screenPhysicalDisplayId":"mon-secret-1",)"
+                     R"("screenSoundStrategy":"virtual_sink"})"),
+                cfg);
+            EXPECT(!ok.screenDisplayStrategyRejected && !ok.screenRefreshMultiplierRejected &&
+                   !ok.screenHdrModeRejected && !ok.screenSoundStrategyRejected);
+            EXPECT_EQ(cfg.screenDisplayStrategy, std::string("virtual_capture"));
+            EXPECT_EQ(cfg.screenRefreshMultiplier, std::string("4x"));
+            EXPECT_EQ(cfg.screenHdrMode, std::string("hdr10"));
+            EXPECT_EQ(cfg.screenPhysicalDisplayId, std::string("mon-secret-1"));
+            EXPECT_EQ(cfg.screenSoundStrategy, std::string("virtual_sink"));
+
+            // Null clears screenPhysicalDisplayId
+            applyConfigPatch(body(R"({"screenPhysicalDisplayId":null})"), cfg);
+            EXPECT(cfg.screenPhysicalDisplayId.empty());
+
+            // Unknown enum values are rejected without clobbering existing config
+            const ConfigPatchOutcome bad = applyConfigPatch(
+                body(R"({"screenDisplayStrategy":"nope","screenRefreshMultiplier":"3x",)"
+                     R"("screenHdrMode":"dolby","screenSoundStrategy":"speakers"})"),
+                cfg);
+            EXPECT(bad.screenDisplayStrategyRejected);
+            EXPECT(bad.screenRefreshMultiplierRejected);
+            EXPECT(bad.screenHdrModeRejected);
+            EXPECT(bad.screenSoundStrategyRejected);
+            EXPECT_EQ(cfg.screenDisplayStrategy, std::string("virtual_capture"));
+            EXPECT_EQ(cfg.screenRefreshMultiplier, std::string("4x"));
+            EXPECT_EQ(cfg.screenHdrMode, std::string("hdr10"));
+            EXPECT_EQ(cfg.screenSoundStrategy, std::string("virtual_sink"));
+        }
+        {
+            TEST("the log line names the settings in force, never logs screenPhysicalDisplayId, "
+                 "and says when a port or enum was refused");
             Config cfg;
             cfg.udpPort = 9876;
             cfg.autoStart = true;
             cfg.allowMouseControl = false;
             cfg.allowScreen = true;
             cfg.screenPort = 9990;
+            cfg.screenPhysicalDisplayId = "CANARY-MONITOR-ID";
             cfg.discoveryBroadcastEnabled = false;
             cfg.controllerAudio = true;
             cfg.controllerAudioMic = false;
@@ -229,15 +267,21 @@ int main() {
             cfg.controllerAudioHaptics = false;
             cfg.controllerDbUpdates = false;
             const std::string line = configPatchLogLine(cfg, {});
+            EXPECT(line.find("CANARY-MONITOR-ID") == std::string::npos);
             EXPECT_EQ(line, std::string("Config updated: udpPort=9876 autoStart=true "
                                         "allowMouseControl=false allowScreen=true "
-                                        "screenPort=9990 broadcast=false "
+                                        "screenPort=9990 screenDisplayStrategy=auto "
+                                        "screenMatchClientMode=true screenRefreshMultiplier=2x "
+                                        "screenBlankPhysicalMonitors=false screenHdrMode=auto "
+                                        "screenSoundStrategy=auto broadcast=false "
                                         "controllerAudio=true mic=false speaker=true haptics=false "
                                         "controllerDbUpdates=false"));
             EXPECT_EQ(configPatchLogLine(cfg, {.udpPort = PortRefusal::OwnPort}),
                       line + " (udpPort refused, ignored)");
             EXPECT_EQ(configPatchLogLine(cfg, {.screenPort = PortRefusal::OtherProgram}),
                       line + " (screenPort refused, ignored)");
+            EXPECT_EQ(configPatchLogLine(cfg, {.screenDisplayStrategyRejected = true}),
+                      line + " (screenDisplayStrategy refused, ignored)");
         }
     });
 }

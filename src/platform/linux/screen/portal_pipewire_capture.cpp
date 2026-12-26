@@ -3,6 +3,7 @@
 
 #include "core/bits.h"
 #include "core/checked_io.h"
+#include "core/mpsc_queue.h"
 
 #include <fcntl.h>
 #include <poll.h>
@@ -19,7 +20,6 @@
 #include <mutex>
 #include <random>
 #include <sstream>
-#include <unordered_set>
 
 namespace satellite::screen::linuxos {
 
@@ -151,6 +151,7 @@ constexpr uint32_t SPA_VIDEO_FORMAT_XRGB_210LE = 65U;
 
 constexpr int PW_DIRECTION_INPUT = 0;
 constexpr uint32_t PW_STREAM_FLAG_AUTOCONNECT = 1U << 0U;
+constexpr uint32_t PW_STREAM_FLAG_MAP_BUFFERS = 1U << 2U;
 constexpr int PW_STREAM_STATE_ERROR = -1;
 constexpr int PW_STREAM_STATE_PAUSED = 2;
 constexpr int PW_STREAM_STATE_STREAMING = 3;
@@ -530,48 +531,64 @@ void ensurePipeWireInitialized(PipeWireApi::InitFn initFn) {
     });
 }
 
-// Coordinates safe return of held PipeWire DMA-BUF PwBuffer* pointers back to
-// the stream from either the PipeWire loop thread or the encoder thread.
+// Lock-free return path for held PipeWire DMA-BUF PwBuffer* pointers.
+// Non-loop threads push raw pointers into a bounded MPSC queue; the PipeWire
+// loop thread drains them at the start of every onProcess() and tracks removed
+// buffers in a loop-thread-private fixed array (zero mutexes, zero pw_thread_loop_lock,
+// zero per-frame shared_ptr allocations).
 struct PwBufferReturner {
     PipeWireApi* pw = nullptr;
-    PwThreadLoop* loop = nullptr;
     PwStream* stream = nullptr;
+    std::atomic<bool> active{true};
     std::atomic<std::thread::id> loopThreadId{};
+    satellite::MpscQueue<PwBuffer*, 16> returnQueue;
 
-    // Acquired ONLY by non-loop threads (encoder thread) and at the very start
-    // of stop() before locking the PipeWire thread loop. Never acquired on the
-    // PipeWire loop thread -> guarantees zero lock-order inversion.
-    std::mutex externalMtx;
-    bool active = true;
+    // Loop-thread-private removed-buffer table (max 8 negotiated PipeWire buffers).
+    std::array<PwBuffer*, 16> removed{};
+    size_t removedCount = 0U;
 
-    // Leaf mutex tracking buffers removed by PipeWire renegotiation.
-    std::mutex removedMtx;
-    std::unordered_set<PwBuffer*> removedBuffers;
-
-    void markRemoved(PwBuffer* buf) {
-        const std::lock_guard<std::mutex> lock(removedMtx);
-        removedBuffers.insert(buf);
+    bool consumeIfRemovedOnLoop(PwBuffer* buf) noexcept {
+        for (size_t i = 0U; i < removedCount; ++i) {
+            if (removed[i] == buf) {
+                removed[i] = removed[--removedCount];
+                return true;
+            }
+        }
+        return false;
     }
 
-    bool consumeIfRemoved(PwBuffer* buf) {
-        const std::lock_guard<std::mutex> lock(removedMtx);
-        return removedBuffers.erase(buf) > 0U;
-    }
-
-    void returnBuffer(PwBuffer* buf) {
+    void markRemovedOnLoop(PwBuffer* buf) noexcept {
         if (buf == nullptr) return;
-        if (consumeIfRemoved(buf)) return;
-        if (std::this_thread::get_id() == loopThreadId.load(std::memory_order_acquire)) {
-            if (active && stream != nullptr) pw->streamQueueBuffer(stream, buf);
+        drainOnLoop();
+        for (size_t i = 0U; i < removedCount; ++i) {
+            if (removed[i] == buf) return;
+        }
+        if (removedCount < removed.size()) removed[removedCount++] = buf;
+    }
+
+    void drainOnLoop() noexcept {
+        PwBuffer* buf = nullptr;
+        while (returnQueue.pop(buf)) {
+            if (buf == nullptr || consumeIfRemovedOnLoop(buf)) continue;
+            if (active.load(std::memory_order_acquire) && stream != nullptr) {
+                pw->streamQueueBuffer(stream, buf);
+            }
+        }
+    }
+
+    static void returnBufferCallback(void* ctx, void* token) noexcept {
+        auto* const self = static_cast<PwBufferReturner*>(ctx);
+        auto* const buf = static_cast<PwBuffer*>(token);
+        if (self == nullptr || buf == nullptr || !self->active.load(std::memory_order_acquire)) {
             return;
         }
-        const std::lock_guard<std::mutex> lock(externalMtx);
-        if (!active || loop == nullptr || stream == nullptr) return;
-        pw->threadLoopLock(loop);
-        if (active && stream != nullptr && !consumeIfRemoved(buf)) {
-            pw->streamQueueBuffer(stream, buf);
+        if (std::this_thread::get_id() == self->loopThreadId.load(std::memory_order_acquire)) {
+            if (!self->consumeIfRemovedOnLoop(buf) && self->stream != nullptr) {
+                self->pw->streamQueueBuffer(self->stream, buf);
+            }
+            return;
         }
-        pw->threadLoopUnlock(loop);
+        static_cast<void>(self->returnQueue.push(buf));
     }
 };
 
@@ -781,7 +798,9 @@ struct PortalPipeWireCapture::Impl {
     static void onRemoveBuffer(void* data, PwBuffer* buf) {
         auto* const self = static_cast<Impl*>(data);
         if (self != nullptr && self->returner && buf != nullptr) {
-            self->returner->markRemoved(buf);
+            self->returner->loopThreadId.store(std::this_thread::get_id(),
+                                               std::memory_order_release);
+            self->returner->markRemovedOnLoop(buf);
         }
     }
 
@@ -863,6 +882,7 @@ struct PortalPipeWireCapture::Impl {
         if (self->returner) {
             self->returner->loopThreadId.store(std::this_thread::get_id(),
                                                std::memory_order_release);
+            self->returner->drainOnLoop();
         }
         PwBuffer* const pwBuf = self->pw.streamDequeueBuffer(self->stream);
         if (pwBuf == nullptr) return;
@@ -895,11 +915,12 @@ struct PortalPipeWireCapture::Impl {
                                 : frame.width * 4U;
                     }
                 }
-                // Keep pwBuf dequeued until all frame holders finish GPU import/encode.
+                // Keep pwBuf dequeued until GPU import/encode completes using a
+                // zero-allocation lock-free return hook.
                 if (self->returner) {
-                    std::shared_ptr<PwBufferReturner> ret = self->returner;
-                    frame.bufferHold = std::shared_ptr<void>(
-                        pwBuf, [ret](void* p) { ret->returnBuffer(static_cast<PwBuffer*>(p)); });
+                    frame.bufferReturnFn = &PwBufferReturner::returnBufferCallback;
+                    frame.bufferReturnCtx = self->returner.get();
+                    frame.bufferReturnToken = pwBuf;
                     transferredDmaBufHold = true;
                 }
                 self->callbacks.onFrame(frame);
@@ -1301,7 +1322,6 @@ PictureStartResult PortalPipeWireCapture::start(const CaptureCallbacks& callback
 
     state->returner = std::make_shared<PwBufferReturner>();
     state->returner->pw = &state->pw;
-    state->returner->loop = state->loop;
     state->returner->stream = state->stream;
 
     state->events.stateChanged = &Impl::onStateChanged;
@@ -1340,7 +1360,8 @@ PictureStartResult PortalPipeWireCapture::start(const CaptureCallbacks& callback
     const uint32_t paramCount = preferDmaBuf_ ? 2U : 1U;
     const SpaPod** const paramPtr = preferDmaBuf_ ? params : &params[1];
     const int rc = state->pw.streamConnect(state->stream, PW_DIRECTION_INPUT, info.nodeId,
-                                           PW_STREAM_FLAG_AUTOCONNECT, paramPtr, paramCount);
+                                           PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS,
+                                           paramPtr, paramCount);
     if (rc < 0 || state->pw.threadLoopStart(state->loop) < 0) {
         state->pw.streamDestroy(state->stream);
         state->pw.coreDisconnect(state->core);
@@ -1364,10 +1385,7 @@ PictureStartResult PortalPipeWireCapture::start(const CaptureCallbacks& callback
 void PortalPipeWireCapture::stop() {
     if (!impl_) return;
     impl_->stopping.store(true, std::memory_order_release);
-    if (impl_->returner) {
-        const std::lock_guard<std::mutex> lock(impl_->returner->externalMtx);
-        impl_->returner->active = false;
-    }
+    if (impl_->returner) { impl_->returner->active.store(false, std::memory_order_release); }
     if (impl_->loop != nullptr) {
         impl_->pw.threadLoopLock(impl_->loop);
         if (impl_->stream != nullptr) {

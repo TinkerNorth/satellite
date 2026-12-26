@@ -127,10 +127,12 @@ class HidMaestroAdapter : public IGamepadPort {
         watchPolicyOverride_ = policy;
     }
     satellite::hidmaestro::WriteGate gateForTest(uint32_t serial) const {
-        return io_[serial].gate.load();
+        return io_[serial].gate.load(std::memory_order_acquire);
     }
-    std::atomic_flag& inputBusyForTest(uint32_t serial) { return io_[serial].inputBusy; }
-    std::atomic_flag& micBusyForTest(uint32_t serial) { return io_[serial].micBusy; }
+    std::atomic<uint32_t>& inputInFlightForTest(uint32_t serial) {
+        return io_[serial].inputInFlight;
+    }
+    std::atomic<uint32_t>& micInFlightForTest(uint32_t serial) { return io_[serial].micInFlight; }
 #endif
 
   private:
@@ -229,11 +231,16 @@ class HidMaestroAdapter : public IGamepadPort {
         std::atomic<bool> plugged{false};
         // Any audio view mapped at publish: the composite persona.
         std::atomic<bool> audioPersona{false};
-        std::atomic_flag inputBusy = ATOMIC_FLAG_INIT;
-        std::atomic_flag micBusy = ATOMIC_FLAG_INIT;
-        // What the version section allows, changed only while inputBusy and
-        // micBusy are both held: input is written while Open, held while the
-        // driver's half is still to come, and a Refused pad is inert both ways.
+        // Wait-free in-flight counters on Receive and Mic (Dekker-paired with
+        // gate/micGate so hot paths never spin-wait on Maintenance).
+        std::atomic<uint32_t> inputInFlight{0};
+        std::atomic<uint32_t> micInFlight{0};
+        // Set only by Maintenance during 100 ms Sony idle refresh after confirming
+        // Receive is quiet.
+        std::atomic<bool> idleWriter{false};
+        std::atomic<int64_t> lastSonySubmitTicks{0};
+        // What the version section allows: input is written while Open, held
+        // while the driver's half is still to come, and a Refused pad is inert.
         std::atomic<satellite::hidmaestro::WriteGate> gate{satellite::hidmaestro::WriteGate::Open};
     };
 

@@ -1067,6 +1067,52 @@ void testCheckThatHangs() {
     EXPECT_EQ(told(host.screen.check()), ALL_WORKED);
 }
 
+void testD95CapabilitiesTelemetryAndBlankingConfirm() {
+    TEST("D-95: hostCapabilities, live stream.telemetry with epoch stability, and 15s blanking "
+         "confirmation rollback");
+    std::atomic<int> rolledBack{0};
+    ScreenWaits waits = shortWaits();
+    waits.blankConfirmTimeout = 80ms;
+    ScreenSettings settings;
+    settings.onBlankMonitorsRolledBack = [&] { rolledBack++; };
+
+    ScreenHostFixture host(settings, waits);
+    host.screen.start();
+    const satellite::HostMediaCapabilities caps = host.screen.hostCapabilities();
+    EXPECT(caps.screen.strategyConfigured == DisplayStrategy::Auto);
+    EXPECT(caps.sound.strategyConfigured == SoundStrategy::Auto);
+
+    ScreenDevice phone(host, "a");
+    EXPECT(phone.play() == ScreenAnswer::Ok && phone.sees(30));
+
+    // Telemetry updates flow on GET /api/screen without bumping screenEpoch!
+    const uint32_t epochBefore = host.epoch.current();
+    const ScreenDocument doc1 = phone.read();
+    EXPECT(doc1.telemetry.has_value());
+    EXPECT(waitUntil([&] { return phone.viewer->frames >= 60; }));
+    const ScreenDocument doc2 = phone.read();
+    EXPECT(doc2.telemetry.has_value());
+    EXPECT_EQ(host.epoch.current(), epochBefore);
+
+    // Confirming within timeout succeeds and does not roll back.
+    host.screen.beginBlankMonitorsConfirmation();
+    EXPECT(host.screen.overview().blankConfirmPending);
+    const ScreenOverview confirmed = host.screen.confirmBlankMonitors();
+    EXPECT(!confirmed.blankConfirmPending);
+    EXPECT_EQ(rolledBack.load(), 0);
+
+    // Leaving unconfirmed past timeout automatically rolls back and invokes callback.
+    host.screen.beginBlankMonitorsConfirmation();
+    EXPECT(waitUntil([&] { return rolledBack.load() == 1; }));
+    EXPECT(!host.screen.overview().blankConfirmPending);
+
+    // Explicit restorePhysicalDisplays cancels any pending confirmation and returns overview.
+    host.screen.beginBlankMonitorsConfirmation();
+    const ScreenOverview restored = host.screen.restorePhysicalDisplays();
+    EXPECT(!restored.blankConfirmPending);
+    EXPECT(!restored.physicalMonitorsBlanked);
+}
+
 } // namespace
 
 int main() {
@@ -1104,5 +1150,6 @@ int main() {
         testCheckWhileViewing();
         testCheckThatHangs();
         testConsentAndChangeCallback();
+        testD95CapabilitiesTelemetryAndBlankingConfirm();
     });
 }

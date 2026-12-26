@@ -77,6 +77,16 @@ struct SoundSupport {
     // The device the PC plays on, by the name its owner sees. People name these after
     // themselves: it is for the dashboard, never for a log or the diagnostics file.
     std::string outputName;
+    // Additive D-95 sound strategy metadata.
+    bool virtualSinkSupported = false;
+    bool virtualSinkAvailable = false;
+    bool muteBreaksLoopback = false;
+    SoundStrategy strategyActive = SoundStrategy::LoopbackShared;
+    double periodMs = 5.0;
+};
+
+struct SoundStart {
+    SoundStrategy strategy = SoundStrategy::Auto;
 };
 
 struct SoundStartResult {
@@ -92,6 +102,10 @@ class ISoundPort {
     virtual ~ISoundPort() = default;
     virtual SoundSupport support() = 0;
     virtual SoundStartResult start(ISoundSink& sink) = 0;
+    // Strategy-aware start overload; defaults to start(sink) for existing ports/mocks.
+    virtual SoundStartResult start(const SoundStart& /*what*/, ISoundSink& sink) {
+        return start(sink);
+    }
     // The sink is not called again once this returns. Harmless when not started.
     virtual void stop() = 0;
     // Runs on any thread whenever `support` would answer differently: an output came or

@@ -11,10 +11,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstring>
 #include <limits>
-#include <mutex>
 #include <string>
 
 namespace satellite::screen::win {
@@ -173,82 +171,86 @@ class MftEncoder::AsyncEventPump final : public IMFAsyncCallback {
         return S_OK;
     }
 
+    AsyncEventPump() {
+        wakeEvent_ = CreateEventW(nullptr, FALSE /* auto-reset */, FALSE, nullptr);
+        drainedEvent_ = CreateEventW(nullptr, TRUE /* manual-reset */, FALSE, nullptr);
+    }
+
     HRESULT STDMETHODCALLTYPE Invoke(IMFAsyncResult* pAsyncResult) override {
-        ComPtr<IMFMediaEventGenerator> localGen;
-        {
-            const std::lock_guard<std::mutex> lock(mtx_);
-            if (stopped_ || !gen_) return S_OK;
-            localGen = gen_;
-            ++inFlight_;
+        if (stopped_.load(std::memory_order_acquire)) return S_OK;
+        inFlight_.fetch_add(1, std::memory_order_seq_cst);
+        IMFMediaEventGenerator* const localGen = gen_.get();
+        if (stopped_.load(std::memory_order_seq_cst) || localGen == nullptr) {
+            if (inFlight_.fetch_sub(1, std::memory_order_seq_cst) == 1 &&
+                stopped_.load(std::memory_order_seq_cst) && drainedEvent_ != nullptr) {
+                SetEvent(drainedEvent_);
+            }
+            return S_OK;
         }
 
         ComPtr<IMFMediaEvent> ev;
         const HRESULT endHr = localGen->EndGetEvent(pAsyncResult, ev.put());
 
         bool keepPumping = false;
-        {
-            const std::lock_guard<std::mutex> lock(mtx_);
-            if (!stopped_) {
-                if (FAILED(endHr) || !ev) {
-                    if (SUCCEEDED(errorHr_)) errorHr_ = FAILED(endHr) ? endHr : E_FAIL;
+        if (!stopped_.load(std::memory_order_acquire)) {
+            if (FAILED(endHr) || !ev) {
+                recordError(FAILED(endHr) ? endHr : E_FAIL);
+            } else {
+                MediaEventType type = MEUnknown;
+                const HRESULT typeHr = ev->GetType(&type);
+                if (FAILED(typeHr)) {
+                    recordError(typeHr);
+                } else if (type == METransformNeedInput) {
+                    needInputTokens_.fetch_add(1U, std::memory_order_release);
+                    keepPumping = true;
+                } else if (type == METransformHaveOutput) {
+                    haveOutputTokens_.fetch_add(1U, std::memory_order_release);
+                    keepPumping = true;
+                } else if (type == MEError) {
+                    HRESULT status = E_FAIL;
+                    recordError((SUCCEEDED(ev->GetStatus(&status)) && FAILED(status)) ? status
+                                                                                      : E_FAIL);
                 } else {
-                    MediaEventType type = MEUnknown;
-                    const HRESULT typeHr = ev->GetType(&type);
-                    if (FAILED(typeHr)) {
-                        if (SUCCEEDED(errorHr_)) errorHr_ = typeHr;
-                    } else if (type == METransformNeedInput) {
-                        ++needInputTokens_;
-                        keepPumping = true;
-                    } else if (type == METransformHaveOutput) {
-                        ++haveOutputTokens_;
-                        keepPumping = true;
-                    } else if (type == MEError) {
-                        HRESULT status = E_FAIL;
-                        if (SUCCEEDED(ev->GetStatus(&status)) && FAILED(status)) {
-                            errorHr_ = status;
-                        } else {
-                            errorHr_ = E_FAIL;
-                        }
-                    } else {
-                        keepPumping = true;
-                    }
+                    keepPumping = true;
                 }
             }
-            --inFlight_;
         }
-        cv_.notify_all();
+        if (wakeEvent_ != nullptr) SetEvent(wakeEvent_);
 
-        if (keepPumping) {
+        if (keepPumping && !stopped_.load(std::memory_order_acquire)) {
             const HRESULT nextHr = localGen->BeginGetEvent(this, nullptr);
-            if (FAILED(nextHr)) {
-                const std::lock_guard<std::mutex> lock(mtx_);
-                if (!stopped_ && SUCCEEDED(errorHr_)) errorHr_ = nextHr;
-                cv_.notify_all();
+            if (FAILED(nextHr) && !stopped_.load(std::memory_order_acquire)) {
+                recordError(nextHr);
+                if (wakeEvent_ != nullptr) SetEvent(wakeEvent_);
             }
+        }
+
+        if (inFlight_.fetch_sub(1, std::memory_order_seq_cst) == 1 &&
+            stopped_.load(std::memory_order_seq_cst) && drainedEvent_ != nullptr) {
+            SetEvent(drainedEvent_);
         }
         return S_OK;
     }
 
     HRESULT start(IMFMediaEventGenerator* gen) {
         if (gen == nullptr) return E_POINTER;
-        {
-            const std::lock_guard<std::mutex> lock(mtx_);
-            gen_.reset(gen);
-            gen_->AddRef();
-            stopped_ = false;
-            needInputTokens_ = 0U;
-            haveOutputTokens_ = 0U;
-            errorHr_ = S_OK;
-        }
+        gen_.reset(gen);
+        gen_->AddRef();
+        needInputTokens_.store(0U, std::memory_order_relaxed);
+        haveOutputTokens_.store(0U, std::memory_order_relaxed);
+        errorHr_.store(S_OK, std::memory_order_relaxed);
+        if (drainedEvent_ != nullptr) ResetEvent(drainedEvent_);
+        stopped_.store(false, std::memory_order_release);
         return gen->BeginGetEvent(this, nullptr);
     }
 
     void stop() noexcept {
-        std::unique_lock<std::mutex> lock(mtx_);
-        stopped_ = true;
-        gen_.reset();
-        cv_.notify_all();
-        cv_.wait_for(lock, std::chrono::milliseconds(500), [this] { return inFlight_ == 0; });
+        stopped_.store(true, std::memory_order_seq_cst);
+        if (wakeEvent_ != nullptr) SetEvent(wakeEvent_);
+        if (inFlight_.load(std::memory_order_seq_cst) > 0 && drainedEvent_ != nullptr) {
+            WaitForSingleObject(drainedEvent_, 500U);
+        }
+        if (inFlight_.load(std::memory_order_seq_cst) == 0) { gen_.reset(); }
     }
 
     enum class TokenKind : uint8_t {
@@ -260,44 +262,65 @@ class MftEncoder::AsyncEventPump final : public IMFAsyncCallback {
 
     TokenKind waitForNext(bool allowInput, std::chrono::steady_clock::time_point deadline,
                           HRESULT& outHr) {
-        std::unique_lock<std::mutex> lock(mtx_);
-        const auto ready = [&] {
-            if (stopped_ || FAILED(errorHr_)) return true;
-            if (haveOutputTokens_ > 0U) return true;
-            return allowInput && needInputTokens_ > 0U;
-        };
-        if (!cv_.wait_until(lock, deadline, ready)) { return TokenKind::Timeout; }
-        if (FAILED(errorHr_)) {
-            outHr = errorHr_;
-            return TokenKind::Error;
+        for (;;) {
+            const HRESULT err = errorHr_.load(std::memory_order_acquire);
+            if (FAILED(err)) {
+                outHr = err;
+                return TokenKind::Error;
+            }
+            if (stopped_.load(std::memory_order_acquire)) {
+                outHr = E_ABORT;
+                return TokenKind::Error;
+            }
+            if (allowInput && tryConsumeToken(needInputTokens_)) return TokenKind::NeedInput;
+            if (tryConsumeToken(haveOutputTokens_)) return TokenKind::HaveOutput;
+
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return TokenKind::Timeout;
+            const auto remainMs =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            const DWORD waitMs =
+                static_cast<DWORD>(std::clamp<int64_t>(remainMs > 0 ? remainMs : 1, 1, 500));
+            if (wakeEvent_ != nullptr) {
+                WaitForSingleObject(wakeEvent_, waitMs);
+            } else {
+                Sleep(1);
+            }
         }
-        if (stopped_) {
-            outHr = E_ABORT;
-            return TokenKind::Error;
-        }
-        if (allowInput && needInputTokens_ > 0U) {
-            --needInputTokens_;
-            return TokenKind::NeedInput;
-        }
-        if (haveOutputTokens_ > 0U) {
-            --haveOutputTokens_;
-            return TokenKind::HaveOutput;
-        }
-        return TokenKind::Timeout;
     }
 
   private:
-    ~AsyncEventPump() = default;
+    ~AsyncEventPump() {
+        if (wakeEvent_ != nullptr) CloseHandle(wakeEvent_);
+        if (drainedEvent_ != nullptr) CloseHandle(drainedEvent_);
+    }
+
+    static bool tryConsumeToken(std::atomic<uint32_t>& tokens) noexcept {
+        uint32_t cur = tokens.load(std::memory_order_acquire);
+        while (cur > 0U) {
+            if (tokens.compare_exchange_weak(cur, cur - 1U, std::memory_order_acq_rel,
+                                             std::memory_order_acquire)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void recordError(HRESULT hr) noexcept {
+        HRESULT expected = S_OK;
+        errorHr_.compare_exchange_strong(expected, hr, std::memory_order_acq_rel,
+                                         std::memory_order_acquire);
+    }
 
     std::atomic<ULONG> refCount_{1UL};
-    std::mutex mtx_;
-    std::condition_variable cv_;
+    HANDLE wakeEvent_ = nullptr;
+    HANDLE drainedEvent_ = nullptr;
     ComPtr<IMFMediaEventGenerator> gen_;
-    uint32_t needInputTokens_ = 0U;
-    uint32_t haveOutputTokens_ = 0U;
-    int inFlight_ = 0;
-    HRESULT errorHr_ = S_OK;
-    bool stopped_ = false;
+    std::atomic<uint32_t> needInputTokens_{0U};
+    std::atomic<uint32_t> haveOutputTokens_{0U};
+    std::atomic<int> inFlight_{0};
+    std::atomic<HRESULT> errorHr_{S_OK};
+    std::atomic<bool> stopped_{false};
 };
 
 namespace {

@@ -61,7 +61,12 @@ class RationalResampler {
         l_ = outRateHz / g;
         m_ = inRateHz / g;
         buildFilter();
-        hist_.assign(static_cast<size_t>(historyFrames()) * static_cast<size_t>(channels_), 0);
+        const size_t histSamples =
+            static_cast<size_t>(historyFrames()) * static_cast<size_t>(channels_);
+        hist_.assign(histSamples, 0);
+        // Pre-reserve scratch for up to 40 ms at 48 kHz + filter history so
+        // steady-state process() chunks never allocate.
+        work_.reserve(histSamples + 1920U * static_cast<size_t>(channels_));
         pos_ = static_cast<int64_t>(historyFrames()) * l_;
     }
 
@@ -120,10 +125,11 @@ class RationalResampler {
         }
 
         // Keep exactly the frames a future tap set can still reach, and rebase
-        // the phase onto the new buffer origin.
+        // the phase onto the new buffer origin. Copy in-place so hist_ never
+        // reallocates on hot chunks.
         if (histFrames > 0) {
             const size_t drop = frames * ch; // everything the new history replaces
-            hist_.assign(work_.begin() + static_cast<ptrdiff_t>(drop), work_.end());
+            std::copy(work_.begin() + static_cast<ptrdiff_t>(drop), work_.end(), hist_.begin());
         }
         pos_ -= static_cast<int64_t>(frames) * l_;
     }

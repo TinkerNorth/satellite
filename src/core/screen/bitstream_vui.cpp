@@ -417,7 +417,186 @@ struct HevcSpsParseState {
     size_t orderingEndBitPos = 0U;
     std::array<HevcOrderingLayer, MAX_HEVC_SUB_LAYERS_MINUS1 + 1U> layers{};
     size_t layerCount = 0U;
+    bool parsedThroughVuiFlag = false;
+    size_t vuiFlagBitPos = 0U;
+    bool parsedVuiSignalType = false;
+    size_t videoSignalTypeBitPos = 0U;
+    size_t videoSignalTypeEndBitPos = 0U;
 };
+
+void writeHevcVideoSignalType(BitWriter& writer, uint8_t videoFormat, ColorProfile profile) {
+    writer.writeFlag(true); // video_signal_type_present_flag
+    writer.writeBits(bits::u32(videoFormat) & 0x07U, 3U);
+    writer.writeFlag(false); // video_full_range_flag = 0 (limited range)
+    writer.writeFlag(true);  // colour_description_present_flag
+    if (profile == ColorProfile::Hdr10PqBt2020Limited) {
+        writer.writeBits(VUI_COLOUR_BT2020_PRIMARIES, 8U);
+        writer.writeBits(VUI_TRANSFER_PQ_ST2084, 8U);
+        writer.writeBits(VUI_MATRIX_BT2020_NCL, 8U);
+    } else {
+        writer.writeBits(VUI_COLOUR_BT709, 8U);
+        writer.writeBits(VUI_COLOUR_BT709, 8U);
+        writer.writeBits(VUI_COLOUR_BT709, 8U);
+    }
+}
+
+bool skipHevcScalingListData(BitReader& reader) noexcept {
+    for (uint32_t sizeId = 0U; sizeId < 4U; ++sizeId) {
+        const uint32_t step = (sizeId == 3U) ? 3U : 1U;
+        for (uint32_t matrixId = 0U; matrixId < 6U; matrixId += step) {
+            if (!reader.readFlag()) {
+                reader.skipUe(); // scaling_list_pred_matrix_id_delta
+            } else {
+                const uint32_t coefNum = std::min(64U, 1U << (4U + (sizeId << 1U)));
+                if (sizeId > 1U) reader.skipSe(); // scaling_list_dc_coef_minus8
+                for (uint32_t i = 0U; i < coefNum; ++i) reader.skipSe();
+            }
+            if (!reader.ok()) return false;
+        }
+    }
+    return reader.ok();
+}
+
+bool skipHevcShortTermRefPicSets(BitReader& reader, uint32_t numSets) noexcept {
+    constexpr uint32_t MAX_RPS = 64U;
+    if (numSets > MAX_RPS) return false;
+    std::array<uint32_t, MAX_RPS + 1U> numDeltaPocs{};
+    for (uint32_t stRpsIdx = 0U; stRpsIdx < numSets; ++stRpsIdx) {
+        const bool interPred = (stRpsIdx != 0U) && reader.readFlag();
+        if (!reader.ok()) return false;
+        if (interPred) {
+            reader.skipBits(1U); // delta_rps_sign
+            reader.skipUe();     // abs_delta_rps_minus1
+            const uint32_t refPics = numDeltaPocs[stRpsIdx - 1U] + 1U;
+            uint32_t count = 0U;
+            for (uint32_t j = 0U; j < refPics; ++j) {
+                const bool used = reader.readFlag();
+                bool useDelta = true;
+                if (!used) useDelta = reader.readFlag();
+                if (!reader.ok()) return false;
+                if (used || useDelta) ++count;
+            }
+            numDeltaPocs[stRpsIdx] = count;
+        } else {
+            const uint32_t numNeg = reader.readUe();
+            const uint32_t numPos = reader.readUe();
+            if (!reader.ok() || numNeg > 16U || numPos > 16U) return false;
+            for (uint32_t i = 0U; i < numNeg; ++i) {
+                reader.skipUe();
+                reader.skipBits(1U);
+            }
+            for (uint32_t i = 0U; i < numPos; ++i) {
+                reader.skipUe();
+                reader.skipBits(1U);
+            }
+            numDeltaPocs[stRpsIdx] = numNeg + numPos;
+        }
+        if (!reader.ok()) return false;
+    }
+    return reader.ok();
+}
+
+// Parses HEVC SPS elements past sub-layer ordering to locate vui_parameters_present_flag
+// and video_signal_type_present_flag. Returns false (leaving parsedThroughVuiFlag=false)
+// for minimal synthetic SPSs truncated before VUI while keeping prefix fields valid.
+bool parseHevcSpsTailAndVui(BitReader& reader, uint32_t log2MaxPocMinus4, HevcSpsParseState& state,
+                            size_t stopBitPos) noexcept {
+    if (reader.bitPos() >= stopBitPos) return false;
+    reader.skipUe(); // log2_min_luma_coding_block_size_minus3
+    reader.skipUe(); // log2_diff_max_min_luma_coding_block_size
+    reader.skipUe(); // log2_min_luma_transform_block_size_minus2
+    reader.skipUe(); // log2_diff_max_min_luma_transform_block_size
+    reader.skipUe(); // max_transform_hierarchy_depth_inter
+    reader.skipUe(); // max_transform_hierarchy_depth_intra
+    if (!reader.ok() || reader.bitPos() >= stopBitPos) return false;
+
+    const bool scalingListEnabled = reader.readFlag();
+    if (scalingListEnabled && reader.readFlag()) {
+        if (!skipHevcScalingListData(reader)) return false;
+    }
+    reader.skipBits(1U); // amp_enabled_flag
+    reader.skipBits(1U); // sample_adaptive_offset_enabled_flag
+    const bool pcmEnabled = reader.readFlag();
+    if (pcmEnabled) {
+        reader.skipBits(8U); // pcm_sample_bit_depth luma/chroma
+        reader.skipUe();     // log2_min_pcm_luma_coding_block_size_minus3
+        reader.skipUe();     // log2_diff_max_min_pcm_luma_coding_block_size
+        reader.skipBits(1U); // pcm_loop_filter_disabled_flag
+    }
+    if (!reader.ok() || reader.bitPos() >= stopBitPos) return false;
+
+    const uint32_t numShortTermRps = reader.readUe();
+    if (!reader.ok() || !skipHevcShortTermRefPicSets(reader, numShortTermRps)) return false;
+
+    const bool longTermRefPicsPresent = reader.readFlag();
+    if (longTermRefPicsPresent) {
+        const uint32_t numLt = reader.readUe();
+        if (!reader.ok() || numLt > 32U) return false;
+        const uint32_t pocBits = log2MaxPocMinus4 + 4U;
+        for (uint32_t i = 0U; i < numLt; ++i) {
+            reader.skipBits(pocBits);
+            reader.skipBits(1U);
+        }
+    }
+    reader.skipBits(1U); // sps_temporal_mvp_enabled_flag
+    reader.skipBits(1U); // strong_intra_smoothing_enabled_flag
+    if (!reader.ok() || reader.bitPos() >= stopBitPos) return false;
+
+    state.vuiFlagBitPos = reader.bitPos();
+    state.info.vuiPresent = reader.readFlag();
+    if (!reader.ok() || reader.bitPos() > stopBitPos) return false;
+    state.parsedThroughVuiFlag = true;
+
+    if (!state.info.vuiPresent) return true;
+
+    if (reader.readFlag()) { // aspect_ratio_info_present_flag
+        const uint32_t aspectIdc = reader.readBits(8U);
+        if (aspectIdc == H264_EXTENDED_SAR) reader.skipBits(32U);
+    }
+    if (reader.readFlag()) reader.skipBits(1U); // overscan_info_present_flag
+    if (!reader.ok() || reader.bitPos() > stopBitPos) return false;
+
+    state.videoSignalTypeBitPos = reader.bitPos();
+    state.info.videoSignalTypePresent = reader.readFlag();
+    if (state.info.videoSignalTypePresent) {
+        state.info.videoFormat = bits::lowByte(reader.readBits(3U));
+        state.info.videoFullRange = reader.readFlag();
+        state.info.colourDescriptionPresent = reader.readFlag();
+        if (state.info.colourDescriptionPresent) {
+            state.info.colourPrimaries = bits::lowByte(reader.readBits(8U));
+            state.info.transferCharacteristics = bits::lowByte(reader.readBits(8U));
+            state.info.matrixCoefficients = bits::lowByte(reader.readBits(8U));
+        }
+    }
+    state.videoSignalTypeEndBitPos = reader.bitPos();
+    if (!reader.ok() || reader.bitPos() > stopBitPos) return false;
+    state.parsedVuiSignalType = true;
+    return true;
+}
+
+void writeLeb128(uint64_t value, std::vector<uint8_t>& out) {
+    do {
+        auto byte = static_cast<uint8_t>(value & 0x7FULL);
+        value >>= 7U;
+        if (value != 0ULL) byte = bits::lowByte(bits::u32(byte) | 0x80U);
+        out.push_back(byte);
+    } while (value != 0ULL);
+}
+
+void appendAv1MetadataObu(uint8_t metadataType, std::span<const uint8_t> payload,
+                          std::vector<uint8_t>& out) {
+    // OBU header: forbidden=0, obu_type=5 (OBU_METADATA), extension=0, has_size=1, reserved=0.
+    // AV1 §5.3.1 requires trailing_bits() (trailing_one_bit=1 + 7 zero bits = 0x80) at the end
+    // of every byte-aligned non-tile OBU.
+    const uint8_t header = bits::lowByte((bits::u32(AV1_OBU_METADATA) << 3U) | 0x02U);
+    out.push_back(header);
+    std::vector<uint8_t> typeBytes;
+    writeLeb128(metadataType, typeBytes);
+    writeLeb128(typeBytes.size() + payload.size() + 1U, out);
+    out.insert(out.end(), typeBytes.begin(), typeBytes.end());
+    out.insert(out.end(), payload.begin(), payload.end());
+    out.push_back(0x80U);
+}
 
 bool isBaseLayerHevcSps(std::span<const uint8_t> nal) noexcept {
     if (nal.size() < 2U) return false;
@@ -456,7 +635,8 @@ bool parseHevcProfileTierLevel(BitReader& reader, uint8_t maxSubLayersMinus1,
     return reader.ok();
 }
 
-bool parseHevcSpsPrefix(BitReader& reader, HevcSpsParseState& state) noexcept {
+bool parseHevcSpsPrefix(BitReader& reader, HevcSpsParseState& state,
+                        uint32_t& outLog2MaxPocMinus4) noexcept {
     reader.skipBits(4U);
     state.info.subLayersMinus1 = bits::lowByte(reader.readBits(3U));
     state.info.temporalIdNested = reader.readFlag();
@@ -491,6 +671,7 @@ bool parseHevcSpsPrefix(BitReader& reader, HevcSpsParseState& state) noexcept {
         chromaMinus8 > MAX_HEVC_BIT_DEPTH_MINUS8 || log2MaxPoc > 12U) {
         return false;
     }
+    outLog2MaxPocMinus4 = log2MaxPoc;
     state.info.bitDepthLuma = 8U + lumaMinus8;
     state.info.bitDepthChroma = 8U + chromaMinus8;
 
@@ -541,8 +722,12 @@ void emitNormalizedNal(std::span<const uint8_t> nal, const NormalizeOptions& opt
                 return;
             }
         } else if (options.codec == VideoCodec::Hevc && isBaseLayerHevcSps(nal)) {
-            if (const auto patched = patchHevcSpsLowLatency(nal)) {
+            if (const auto patched = patchHevcSpsLowLatency(nal, options.colorProfile)) {
                 appendAnnexBNal(*patched, out);
+                if (options.colorProfile == ColorProfile::Hdr10PqBt2020Limited &&
+                    options.hdr10Metadata) {
+                    appendAnnexBNal(buildHevcHdr10SeiNal(*options.hdr10Metadata), out);
+                }
                 return;
             }
         }
@@ -708,14 +893,18 @@ std::optional<std::vector<uint8_t>> patchH264SpsLowLatency(std::span<const uint8
 bool inspectHevcSps(std::span<const uint8_t> spsNal, HevcSpsInfo& out) {
     if (spsNal.size() < 16U || !isBaseLayerHevcSps(spsNal)) return false;
     const std::vector<uint8_t> rbsp = nalToRbsp(spsNal.subspan(2U));
+    const std::optional<size_t> stopBitPos = findRbspStopBitPos(rbsp);
     BitReader reader(rbsp);
     HevcSpsParseState state{};
-    if (!parseHevcSpsPrefix(reader, state)) return false;
+    uint32_t log2MaxPocMinus4 = 0U;
+    if (!parseHevcSpsPrefix(reader, state, log2MaxPocMinus4)) return false;
+    if (stopBitPos) { parseHevcSpsTailAndVui(reader, log2MaxPocMinus4, state, *stopBitPos); }
     out = state.info;
     return true;
 }
 
-std::optional<std::vector<uint8_t>> patchHevcSpsLowLatency(std::span<const uint8_t> spsNal) {
+std::optional<std::vector<uint8_t>> patchHevcSpsLowLatency(std::span<const uint8_t> spsNal,
+                                                           ColorProfile profile) {
     if (spsNal.size() < 16U || !isBaseLayerHevcSps(spsNal)) return std::nullopt;
     const std::vector<uint8_t> rbsp = nalToRbsp(spsNal.subspan(2U));
     const std::optional<size_t> stopBitPos = findRbspStopBitPos(rbsp);
@@ -723,8 +912,11 @@ std::optional<std::vector<uint8_t>> patchHevcSpsLowLatency(std::span<const uint8
 
     BitReader reader(rbsp);
     HevcSpsParseState state{};
-    if (!parseHevcSpsPrefix(reader, state)) return std::nullopt;
+    uint32_t log2MaxPocMinus4 = 0U;
+    if (!parseHevcSpsPrefix(reader, state, log2MaxPocMinus4)) return std::nullopt;
     if (*stopBitPos < state.orderingEndBitPos) return std::nullopt;
+
+    parseHevcSpsTailAndVui(reader, log2MaxPocMinus4, state, *stopBitPos);
 
     BitWriter writer;
     writer.copyRangeFrom(reader, 0U, state.orderingStartBitPos);
@@ -733,7 +925,37 @@ std::optional<std::vector<uint8_t>> patchHevcSpsLowLatency(std::span<const uint8
         writer.writeUe(0U); // sps_max_num_reorder_pics = 0
         writer.writeUe(0U); // sps_max_latency_increase_plus1 = 0
     }
-    writer.copyRangeFrom(reader, state.orderingEndBitPos, *stopBitPos - state.orderingEndBitPos);
+
+    const bool rewriteVui =
+        (profile == ColorProfile::Hdr10PqBt2020Limited) && state.parsedThroughVuiFlag;
+    if (rewriteVui && !state.info.vuiPresent) {
+        writer.copyRangeFrom(reader, state.orderingEndBitPos,
+                             state.vuiFlagBitPos - state.orderingEndBitPos);
+        writer.writeFlag(true);  // vui_parameters_present_flag
+        writer.writeFlag(false); // aspect_ratio_info_present_flag
+        writer.writeFlag(false); // overscan_info_present_flag
+        writeHevcVideoSignalType(writer, VUI_VIDEO_FORMAT_UNSPECIFIED, profile);
+        writer.writeFlag(false); // chroma_loc_info_present_flag
+        writer.writeFlag(false); // neutral_chroma_indication_flag
+        writer.writeFlag(false); // field_seq_flag
+        writer.writeFlag(false); // frame_field_info_present_flag
+        writer.writeFlag(false); // default_display_window_flag
+        writer.writeFlag(false); // vui_timing_info_present_flag
+        writer.writeFlag(false); // bitstream_restriction_flag
+        writer.copyRangeFrom(reader, state.vuiFlagBitPos + 1U,
+                             *stopBitPos - (state.vuiFlagBitPos + 1U));
+    } else if (rewriteVui && state.parsedVuiSignalType) {
+        writer.copyRangeFrom(reader, state.orderingEndBitPos,
+                             state.videoSignalTypeBitPos - state.orderingEndBitPos);
+        const uint8_t format = state.info.videoSignalTypePresent ? state.info.videoFormat
+                                                                 : VUI_VIDEO_FORMAT_UNSPECIFIED;
+        writeHevcVideoSignalType(writer, format, profile);
+        writer.copyRangeFrom(reader, state.videoSignalTypeEndBitPos,
+                             *stopBitPos - state.videoSignalTypeEndBitPos);
+    } else {
+        writer.copyRangeFrom(reader, state.orderingEndBitPos,
+                             *stopBitPos - state.orderingEndBitPos);
+    }
     writer.writeRbspTrailingBits();
 
     const std::vector<uint8_t> escaped = rbspToNal(writer.bytes());
@@ -741,6 +963,95 @@ std::optional<std::vector<uint8_t>> patchHevcSpsLowLatency(std::span<const uint8
     out[0] = spsNal[0];
     out[1] = spsNal[1];
     std::copy(escaped.begin(), escaped.end(), out.begin() + 2);
+    return out;
+}
+
+std::vector<uint8_t> buildHevcHdr10SeiNal(const Hdr10MasteringMetadata& meta) {
+    // Payload 1: SEI 137 (Mastering Display Colour Volume, 24 bytes).
+    // Payload 2: SEI 144 (Content Light Level Info, 4 bytes).
+    // Plus trailing RBSP stop bit 0x80.
+    std::array<uint8_t, 33> rbsp{};
+    size_t p = 0U;
+    rbsp[p++] = HEVC_SEI_MASTERING_DISPLAY;
+    rbsp[p++] = 24U;
+    for (size_t i = 0U; i < 3U; ++i) {
+        bits::storeBe16(rbsp.data() + p, meta.displayPrimariesX[i]);
+        p += 2U;
+        bits::storeBe16(rbsp.data() + p, meta.displayPrimariesY[i]);
+        p += 2U;
+    }
+    bits::storeBe16(rbsp.data() + p, meta.whitePointX);
+    p += 2U;
+    bits::storeBe16(rbsp.data() + p, meta.whitePointY);
+    p += 2U;
+    bits::storeBe32(rbsp.data() + p, meta.maxMasteringLuminance);
+    p += 4U;
+    bits::storeBe32(rbsp.data() + p, meta.minMasteringLuminance);
+    p += 4U;
+
+    rbsp[p++] = HEVC_SEI_CONTENT_LIGHT_LEVEL;
+    rbsp[p++] = 4U;
+    bits::storeBe16(rbsp.data() + p, meta.maxContentLightLevel);
+    p += 2U;
+    bits::storeBe16(rbsp.data() + p, meta.maxFrameAverageLightLevel);
+    p += 2U;
+
+    rbsp[p++] = 0x80U; // rbsp_trailing_bits
+
+    const std::vector<uint8_t> escaped = rbspToNal(std::span<const uint8_t>(rbsp.data(), p));
+    std::vector<uint8_t> nal(2U + escaped.size());
+    nal[0] = bits::lowByte(bits::u32(HEVC_NAL_PREFIX_SEI) << 1U);
+    nal[1] = 0x01U; // nuh_temporal_id_plus1 = 1
+    std::copy(escaped.begin(), escaped.end(), nal.begin() + 2);
+    return nal;
+}
+
+Av1ColorConfig av1ColorConfigFor(ColorProfile profile) noexcept {
+    if (profile == ColorProfile::Hdr10PqBt2020Limited) {
+        return {VUI_COLOUR_BT2020_PRIMARIES, VUI_TRANSFER_PQ_ST2084, VUI_MATRIX_BT2020_NCL, false,
+                10U};
+    }
+    return {VUI_COLOUR_BT709, VUI_COLOUR_BT709, VUI_COLOUR_BT709, false, 8U};
+}
+
+std::vector<uint8_t> buildAv1Hdr10MetadataObus(const Hdr10MasteringMetadata& meta) {
+    // AV1 §6.7.4 metadata_hdr_mdcv: 3 primaries (R,G,B or G,B,R in 0.16 fixed point),
+    // white point (0.16), max luminance (24.8 fixed point), min luminance (18.14).
+    // Convert SMPTE ST 2086 units (1/50000 chromaticity, 1/10000 nits) to AV1 fixed-point.
+    const auto toChroma16 = [](uint16_t st2086) noexcept -> uint16_t {
+        const uint64_t scaled = (uint64_t{st2086} * 65536ULL + 25000ULL) / 50000ULL;
+        return static_cast<uint16_t>(std::min<uint64_t>(scaled, UINT16_MAX));
+    };
+    const uint32_t maxLum24_8 = static_cast<uint32_t>(std::min<uint64_t>(
+        (uint64_t{meta.maxMasteringLuminance} * 256ULL + 5000ULL) / 10000ULL, UINT32_MAX));
+    const uint32_t minLum18_14 = static_cast<uint32_t>(std::min<uint64_t>(
+        (uint64_t{meta.minMasteringLuminance} * 16384ULL + 5000ULL) / 10000ULL, UINT32_MAX));
+
+    std::array<uint8_t, 24> mdcv{};
+    size_t p = 0U;
+    for (size_t i = 0U; i < 3U; ++i) {
+        bits::storeBe16(mdcv.data() + p, toChroma16(meta.displayPrimariesX[i]));
+        p += 2U;
+        bits::storeBe16(mdcv.data() + p, toChroma16(meta.displayPrimariesY[i]));
+        p += 2U;
+    }
+    bits::storeBe16(mdcv.data() + p, toChroma16(meta.whitePointX));
+    p += 2U;
+    bits::storeBe16(mdcv.data() + p, toChroma16(meta.whitePointY));
+    p += 2U;
+    bits::storeBe32(mdcv.data() + p, maxLum24_8);
+    p += 4U;
+    bits::storeBe32(mdcv.data() + p, minLum18_14);
+    p += 4U;
+
+    std::array<uint8_t, 4> cll{};
+    bits::storeBe16(cll.data(), meta.maxContentLightLevel);
+    bits::storeBe16(cll.data() + 2U, meta.maxFrameAverageLightLevel);
+
+    std::vector<uint8_t> out;
+    out.reserve(40U);
+    appendAv1MetadataObu(AV1_METADATA_TYPE_HDR_MDCV, mdcv, out);
+    appendAv1MetadataObu(AV1_METADATA_TYPE_HDR_CLL, cll, out);
     return out;
 }
 
@@ -786,27 +1097,73 @@ void appendAnnexBNal(std::span<const uint8_t> nal, std::vector<uint8_t>& out) {
 bool normalizeAccessUnit(std::span<const uint8_t> input, const NormalizeOptions& options,
                          std::vector<uint8_t>& out) {
     out.clear();
-    std::vector<NalSlice> slices;
-    switch (options.inputFormat) {
-    case BitstreamFormat::AnnexB:
-        slices = splitAnnexBNals(input);
-        break;
-    case BitstreamFormat::LengthPrefixed1:
-        if (!splitLengthPrefixedNals(input, 1U, slices)) return false;
-        break;
-    case BitstreamFormat::LengthPrefixed2:
-        if (!splitLengthPrefixedNals(input, 2U, slices)) return false;
-        break;
-    case BitstreamFormat::LengthPrefixed4:
-        if (!splitLengthPrefixedNals(input, 4U, slices)) return false;
-        break;
-    }
-
     for (const std::span<const uint8_t> extra : options.prependNals) {
         emitNormalizedNal(extra, options, out);
     }
-    for (const NalSlice& slice : slices) {
-        emitNormalizedNal(input.subspan(slice.payloadOffset, slice.payloadSize), options, out);
+
+    // Stream Annex-B NALs directly without allocating a temporary NalSlice vector
+    // on the hot frame path.
+    if (options.inputFormat == BitstreamFormat::AnnexB) {
+        size_t pos = 0U;
+        while (pos < input.size()) {
+            const size_t scLen = startCodeLengthAt(input, pos);
+            if (scLen == 0U) {
+                ++pos;
+                continue;
+            }
+            const size_t payloadStart = pos + scLen;
+            size_t nextPos = payloadStart;
+            while (nextPos < input.size() && startCodeLengthAt(input, nextPos) == 0U) ++nextPos;
+            const size_t payloadSize = nextPos - payloadStart;
+            if (payloadSize > 0U) {
+                emitNormalizedNal(input.subspan(payloadStart, payloadSize), options, out);
+            }
+            pos = nextPos;
+        }
+        return true;
+    }
+
+    size_t lengthBytes = 4U;
+    switch (options.inputFormat) {
+    case BitstreamFormat::LengthPrefixed1:
+        lengthBytes = 1U;
+        break;
+    case BitstreamFormat::LengthPrefixed2:
+        lengthBytes = 2U;
+        break;
+    case BitstreamFormat::LengthPrefixed4:
+        lengthBytes = 4U;
+        break;
+    case BitstreamFormat::AnnexB:
+        break;
+    }
+    // Validate first without allocating, then emit directly into `out`.
+    size_t pos = 0U;
+    while (pos < input.size()) {
+        if (input.size() - pos < lengthBytes) {
+            out.clear();
+            return false;
+        }
+        uint32_t nalLen = 0U;
+        for (size_t i = 0U; i < lengthBytes; ++i) {
+            nalLen = (nalLen << 8U) | bits::u32(input[pos + i]);
+        }
+        const size_t payloadStart = pos + lengthBytes;
+        if (nalLen > input.size() - payloadStart) {
+            out.clear();
+            return false;
+        }
+        pos = payloadStart + nalLen;
+    }
+    pos = 0U;
+    while (pos < input.size()) {
+        uint32_t nalLen = 0U;
+        for (size_t i = 0U; i < lengthBytes; ++i) {
+            nalLen = (nalLen << 8U) | bits::u32(input[pos + i]);
+        }
+        const size_t payloadStart = pos + lengthBytes;
+        if (nalLen > 0U) { emitNormalizedNal(input.subspan(payloadStart, nalLen), options, out); }
+        pos = payloadStart + nalLen;
     }
     return true;
 }

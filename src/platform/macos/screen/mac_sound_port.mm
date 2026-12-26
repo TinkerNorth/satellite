@@ -5,6 +5,8 @@
 
 #include "platform/macos/screen/mac_sound_port.h"
 
+#include "core/tracked_mutex.h"
+
 #include "adapters/screen/mac_sound_resampler.h"
 #include "core/spsc_ring.h"
 #include "net/timed_wake.h"
@@ -576,6 +578,7 @@ bool sessionNeedsRebind(const CaptureSession& session) noexcept {
 }
 
 void runSoundWorker(const std::shared_ptr<CaptureSession>& session, ISoundSink* sink) {
+    const ScopedThreadRole role(ThreadRole::AudioWorker);
     while (!session->stopping.load(std::memory_order_acquire)) {
         if (session->rebindRequested.exchange(false, std::memory_order_acq_rel)) {
             if (sessionNeedsRebind(*session)) {

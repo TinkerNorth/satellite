@@ -10,6 +10,7 @@
 
 #include "core/screen/picture_port.h"
 #include "core/screen/win_picture_policy.h"
+#include "core/tracked_mutex.h"
 #include "platform/windows/screen/d3d11_convert.h"
 #include "platform/windows/screen/dxgi_capture.h"
 #include "platform/windows/screen/wgc_capture.h"
@@ -54,6 +55,9 @@ class WindowsPicturePort final : public IPicturePort {
     void startDisplayWatcher();
     void stopDisplayWatcher() noexcept;
     void watcherLoop();
+    static LRESULT CALLBACK displayWatcherWndProc(HWND hwnd, UINT msg, WPARAM wParam,
+                                                  LPARAM lParam);
+    void invokeChangeCallback();
     void pipelineLoop();
     bool initializePipelineOnThread(PictureStartResult& outRes);
     bool setupEncoderForChoice(const WinDisplaySnapshot& display, const WinEncoderChoice& choice,
@@ -75,6 +79,7 @@ class WindowsPicturePort final : public IPicturePort {
     std::atomic<bool> running_{false};
     std::thread pipelineThread_;
 
+    mutable TrackedMutex changeCbMtx_{"win.picture.cb"};
     std::function<void()> changeCallback_;
     std::thread watcherThread_;
     std::atomic<DWORD> watcherThreadId_{0};

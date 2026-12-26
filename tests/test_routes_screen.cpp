@@ -300,9 +300,13 @@ void testTheDocument() {
     EXPECT(has(playing.body, R"("app":{"id":"desktop","state":"running"})"));
     EXPECT(has(playing.body, R"("video":{"on":"self"},"audio":{"on":"self","route":"picture"})"));
     EXPECT(has(playing.body, R"("aead":"chacha20poly1305",)"
-                             R"("video":{"codec":"h264","width":1280,"height":720,"fps":60},)"
+                             R"("video":{"codec":"h264","width":1280,"height":720,"fps":60,)"
+                             R"("hdr":"sdr","bitDepth":8,"colorSpace":"bt709",)"
+                             R"("displayMode":"physical_mirror","virtualRefreshHz":60,)"
+                             R"("cursorChannel":false},)"
                              R"("audio":{"codec":"opus","channels":2,"sampleRate":48000,)"
-                             R"("frameUs":5000},"reportEveryFrames":1,"maxFrameBytes":4194304})"));
+                             R"("frameUs":5000,"soundStrategy":"loopback_shared"},)"
+                             R"("reportEveryFrames":1,"maxFrameBytes":4194304,"telemetry":{)"));
     const Json stream = jsonObject(playing.json, "stream");
     EXPECT_EQ(jsonInt(stream, "port"), static_cast<long>(pc.host.socket.port()));
     EXPECT_EQ(jsonStr(stream, "salt").size(), size_t{32});
@@ -811,7 +815,10 @@ void testTheOperator() {
     EXPECT(jsonBool(view.json, "allowScreen") && jsonBool(view.json, "available"));
     EXPECT(has(view.body, R"("deviceId":"canary-device")"));
     const std::string viewerSaltHex = hexEncode(phone.salt.data(), phone.salt.size());
-    EXPECT(has(view.body, R"("video":{"codec":"h264","width":1280,"height":720,"fps":60})"));
+    EXPECT(has(view.body, R"("video":{"codec":"h264","width":1280,"height":720,"fps":60,)"
+                          R"("hdr":"sdr","bitDepth":8,"colorSpace":"bt709",)"
+                          R"("displayMode":"physical_mirror","virtualRefreshHz":60,)"
+                          R"("cursorChannel":false})"));
     EXPECT(has(view.body, R"("app":{"id":"desktop","state":"running"})"));
     const std::string place = R"("on":"device","name":"Phone of canary-device",)"
                               R"("deviceId":"canary-device")";
@@ -911,6 +918,70 @@ void testTheRecordingPermission() {
               503);
 }
 
+void testD95RoutesAndTelemetry() {
+    TEST("D-95: /api/server/capabilities exposes host.screen & host.sound, /api/screen exposes "
+         "canonical 14-field stream.telemetry, and restore-displays / confirm-blanking work");
+    Pc pc;
+    Phone phone(pc, "a");
+
+    // Capabilities includes additive D-95 screen & sound capability fields
+    const Answer caps = read(pc.client.client().Get("/api/server/capabilities"));
+    EXPECT_EQ(caps.status, 200);
+    const Json hostObj = jsonObject(caps.json, "host");
+    const Json screenCaps = jsonObject(hostObj, "screen");
+    const Json soundCaps = jsonObject(hostObj, "sound");
+    EXPECT(screenCaps.contains("strategyConfigured"));
+    EXPECT(screenCaps.contains("strategyActive"));
+    EXPECT(screenCaps.contains("strategies"));
+    EXPECT(screenCaps.contains("hdr10Supported"));
+    EXPECT(screenCaps.contains("blankPhysicalSupported"));
+    EXPECT(soundCaps.contains("strategyConfigured"));
+    EXPECT(soundCaps.contains("strategyActive"));
+    EXPECT(soundCaps.contains("periodMs"));
+
+    // Live stream returns canonical 14-field stream.telemetry without bumping epoch
+    EXPECT(phone.shows());
+    const uint32_t epochBefore = pc.host.epoch.current();
+    const Answer doc = phone.get();
+    EXPECT_EQ(doc.status, 200);
+    const Json stream = jsonObject(doc.json, "stream");
+    EXPECT(stream.contains("telemetry"));
+    const Json tel = jsonObject(stream, "telemetry");
+    for (const char* field :
+         {"captureUs", "encodeUs", "hostQueueUs", "networkRttUs", "clientDecodeUs",
+          "clientPipelineUs", "fps", "bitrateBps", "lossPerMillion", "codec", "hdr", "displayMode",
+          "strategyActive", "soundStrategyActive"}) {
+        EXPECT_TELLING(tel.contains(field), "missing canonical telemetry field: " << field);
+    }
+    EXPECT_EQ(pc.host.epoch.current(), epochBefore);
+
+    // POST /api/config validates D-95 enums and arms blanking confirmation
+    const Answer badEnum =
+        pc.adminPost("/api/config", R"({"screenDisplayStrategy":"bogus","screenHdrMode":"vivid"})");
+    EXPECT_EQ(badEnum.status, 200);
+    EXPECT(jsonBool(badEnum.json, "screenDisplayStrategyRejected"));
+    EXPECT(jsonBool(badEnum.json, "screenHdrModeRejected"));
+
+    const Answer arm = pc.adminPost("/api/config", R"({"screenBlankPhysicalMonitors":true})");
+    EXPECT_EQ(arm.status, 200);
+    EXPECT(jsonBool(arm.json, "ok"));
+    EXPECT(jsonBool(pc.adminGet("/api/status").json, "screenBlankPhysicalMonitors"));
+
+    // Confirm via canonical route and alias route, and restore displays
+    const Answer confirm = pc.adminPost("/api/screen/confirm-blank-monitors");
+    EXPECT_EQ(confirm.status, 200);
+    EXPECT(!jsonBool(confirm.json, "blankConfirmPending", true));
+
+    const Answer confirmAlias = pc.adminPost("/api/screen/confirm-blanking");
+    EXPECT_EQ(confirmAlias.status, 200);
+
+    const Answer restored = pc.adminPost("/api/screen/restore-displays");
+    EXPECT_EQ(restored.status, 200);
+    EXPECT(!jsonBool(restored.json, "physicalMonitorsBlanked", true));
+    EXPECT(!jsonBool(restored.json, "blankConfirmPending", true));
+    EXPECT(!jsonBool(pc.adminGet("/api/status").json, "screenBlankPhysicalMonitors", true));
+}
+
 } // namespace
 
 int main() {
@@ -941,6 +1012,7 @@ int main() {
         testPortChange();
         testTheOperator();
         testTheRecordingPermission();
+        testD95RoutesAndTelemetry();
         logWriter().stop();
         g_configStore.reset();
         satellite::test::removeTestDir(home);

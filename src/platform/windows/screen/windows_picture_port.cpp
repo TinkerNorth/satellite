@@ -155,15 +155,6 @@ bool probeAdapterBackends(const WinAdapterInfo& adapter,
     return anyReady;
 }
 
-LRESULT CALLBACK displayWatcherWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    if (msg == WM_DISPLAYCHANGE || msg == WM_DEVICECHANGE) {
-        auto* cb = reinterpret_cast<std::function<void()>*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-        if (cb != nullptr && *cb) (*cb)();
-        return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
-}
-
 bool supportsCodec(const WinEncoderProbeResult& p, VideoCodec codec) noexcept {
     if (p.status != WinProbeStatus::Ready) return false;
     for (uint8_t i = 0; i < p.codecCount; ++i) {
@@ -187,8 +178,32 @@ WindowsPicturePort::~WindowsPicturePort() {
 
 void WindowsPicturePort::setChangeCallback(std::function<void()> changed) {
     stopDisplayWatcher();
-    changeCallback_ = std::move(changed);
-    if (changeCallback_) { startDisplayWatcher(); }
+    bool hasCallback = false;
+    {
+        const std::lock_guard<TrackedMutex> lk(changeCbMtx_);
+        changeCallback_ = std::move(changed);
+        hasCallback = static_cast<bool>(changeCallback_);
+    }
+    if (hasCallback) { startDisplayWatcher(); }
+}
+
+LRESULT CALLBACK WindowsPicturePort::displayWatcherWndProc(HWND hwnd, UINT msg, WPARAM wParam,
+                                                           LPARAM lParam) {
+    if (msg == WM_DISPLAYCHANGE || msg == WM_DEVICECHANGE) {
+        auto* port = reinterpret_cast<WindowsPicturePort*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (port != nullptr) port->invokeChangeCallback();
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void WindowsPicturePort::invokeChangeCallback() {
+    std::function<void()> cb;
+    {
+        const std::lock_guard<TrackedMutex> lk(changeCbMtx_);
+        cb = changeCallback_;
+    }
+    if (cb) cb();
 }
 
 void WindowsPicturePort::startDisplayWatcher() {
@@ -214,7 +229,7 @@ void WindowsPicturePort::watcherLoop() {
 
     static constexpr const wchar_t* CLASS_NAME = L"SatelliteDisplayWatchWindow";
     WNDCLASSW wc{};
-    wc.lpfnWndProc = &displayWatcherWndProc;
+    wc.lpfnWndProc = &WindowsPicturePort::displayWatcherWndProc;
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = CLASS_NAME;
     RegisterClassW(&wc);
@@ -224,7 +239,7 @@ void WindowsPicturePort::watcherLoop() {
     HWND hwnd = CreateWindowExW(0, CLASS_NAME, L"", WS_OVERLAPPED, 0, 0, 0, 0, nullptr, nullptr,
                                 wc.hInstance, nullptr);
     if (hwnd != nullptr) {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&changeCallback_));
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
     }
     if (watcherReadyEvent_) SetEvent(watcherReadyEvent_.get());
 
@@ -646,6 +661,9 @@ void WindowsPicturePort::pipelineLoop() {
                 encIn.maxBytes = order->maxBytes;
 
                 const auto t0 = std::chrono::steady_clock::now();
+                const auto captureWaitUs = static_cast<uint32_t>(std::max<int64_t>(
+                    0, std::chrono::duration_cast<std::chrono::microseconds>(t0 - lastCapturedAt)
+                           .count()));
                 const WinEncodeOutput encoded = encoder_->encode(encIn);
                 const auto t1 = std::chrono::steady_clock::now();
                 const uint32_t encodeUs = static_cast<uint32_t>(std::max<int64_t>(
@@ -658,7 +676,9 @@ void WindowsPicturePort::pipelineLoop() {
                     pic.refFrame =
                         (order->kind == PictureOrderKind::Keyframe) ? 0U : order->refFrame;
                     pic.capturedAt = lastCapturedAt;
+                    pic.captureWaitUs = captureWaitUs;
                     pic.encodeUs = encodeUs;
+                    pic.hdr10 = activeStart_.video.hdr10;
                     sink_->onPicture(pic);
                     fresh = false;
                 } else if (encoded.status == WinEncodeStatus::LeftOut) {
@@ -669,7 +689,9 @@ void WindowsPicturePort::pipelineLoop() {
                     pic.refFrame =
                         (order->kind == PictureOrderKind::Keyframe) ? 0U : order->refFrame;
                     pic.capturedAt = lastCapturedAt;
+                    pic.captureWaitUs = captureWaitUs;
                     pic.encodeUs = encodeUs;
+                    pic.hdr10 = activeStart_.video.hdr10;
                     sink_->onPicture(pic);
                     fresh = false;
                 } else {
@@ -714,7 +736,7 @@ void WindowsPicturePort::pipelineLoop() {
         const DxgiAcquiredFrame acq = dxgi_.acquire(16U);
         const DxgiRecoveryDecision dec = recovery.onEvent(acq.event);
         if (dec.blockedChanged) { sink_->onBlocked(dec.blocked); }
-        if (dec.supportChanged && changeCallback_) { changeCallback_(); }
+        if (dec.supportChanged) { invokeChangeCallback(); }
 
         if (acq.event == DxgiEvent::FrameAcquired) {
             if (acq.cursorShapeChanged) {

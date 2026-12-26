@@ -87,13 +87,18 @@ ScreenHostPorts ScreenHostPorts::make(bool synthetic, ILogPort* log,
 #endif
     }
     out.socket_ = std::make_unique<UdpMediaSocket>(log);
+    out.virtualDisplay_ = std::make_unique<NullVirtualDisplayPort>();
+    out.topology_ = std::make_unique<NullDisplayTopologyPort>();
     return out;
 }
 
-ScreenHostPorts
-ScreenHostPorts::fromPorts(std::unique_ptr<IPicturePort> picture, std::unique_ptr<ISoundPort> sound,
-                           std::unique_ptr<IAppsPort> apps, std::unique_ptr<ICastPort> cast,
-                           std::unique_ptr<IKeepAwakePort> keepAwake, ILogPort* log) {
+ScreenHostPorts ScreenHostPorts::fromPorts(std::unique_ptr<IPicturePort> picture,
+                                           std::unique_ptr<ISoundPort> sound,
+                                           std::unique_ptr<IAppsPort> apps,
+                                           std::unique_ptr<ICastPort> cast,
+                                           std::unique_ptr<IKeepAwakePort> keepAwake, ILogPort* log,
+                                           std::unique_ptr<IVirtualDisplayPort> virtualDisplay,
+                                           std::unique_ptr<IDisplayTopologyPort> topology) {
     ScreenHostPorts out;
     out.picture_ = std::move(picture);
     out.sound_ = std::move(sound);
@@ -101,11 +106,15 @@ ScreenHostPorts::fromPorts(std::unique_ptr<IPicturePort> picture, std::unique_pt
     out.cast_ = std::move(cast);
     out.keepAwake_ = std::move(keepAwake);
     out.socket_ = std::make_unique<UdpMediaSocket>(log);
+    out.virtualDisplay_ =
+        virtualDisplay ? std::move(virtualDisplay) : std::make_unique<NullVirtualDisplayPort>();
+    out.topology_ = topology ? std::move(topology) : std::make_unique<NullDisplayTopologyPort>();
     return out;
 }
 
 ScreenPorts ScreenHostPorts::refs() const {
-    return {*picture_, *sound_, *apps_, *cast_, *keepAwake_, *socket_};
+    return {*picture_,      *sound_, *apps_, *cast_, *keepAwake_, *socket_, virtualDisplay_.get(),
+            topology_.get()};
 }
 
 } // namespace satellite::screen

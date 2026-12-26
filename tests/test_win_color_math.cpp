@@ -158,6 +158,49 @@ void testNv12ReferenceConversion() {
     }
 }
 
+void testBt2020PqAndP010Reference() {
+    TEST("ST.2084 PQ OETF inverts EOTF and BT.709->BT.2020 preserves D65 white");
+    EXPECT(std::abs(linearNitsToPq(0.0f)) < 1e-4f);
+    EXPECT(std::abs(linearNitsToPq(10000.0f) - 1.0f) < 1e-4f);
+    const float pq203 = linearNitsToPq(203.0f);
+    EXPECT(std::abs(pq203 - 0.58068888f) < 1e-3f);
+    EXPECT(std::abs(pqToLinearNits(pq203) - 203.0f) < 0.5f);
+
+    const RgbFloat w2020 = bt709ToBt2020Linear({1.0f, 1.0f, 1.0f});
+    EXPECT(std::abs(w2020.r - 1.0f) < 1e-3f);
+    EXPECT(std::abs(w2020.g - 1.0f) < 1e-3f);
+    EXPECT(std::abs(w2020.b - 1.0f) < 1e-3f);
+
+    TEST("BT.2020 10-bit limited-range YCbCr maps black/white to 64/940 and P010 left-shifts by 6");
+    const Yuv10 black = rgbToBt2020PqLimited10({0.0f, 0.0f, 0.0f});
+    EXPECT_EQ(black.y, LIMITED_Y10_BLACK);
+    EXPECT_EQ(black.u, LIMITED_UV10_NEUTRAL);
+    EXPECT_EQ(black.v, LIMITED_UV10_NEUTRAL);
+    EXPECT_EQ(black.p010Y(), static_cast<uint16_t>(64U << 6U));
+
+    const Yuv10 white = rgbToBt2020PqLimited10({1.0f, 1.0f, 1.0f});
+    EXPECT_EQ(white.y, LIMITED_Y10_WHITE);
+    EXPECT_EQ(white.u, LIMITED_UV10_NEUTRAL);
+    EXPECT_EQ(white.v, LIMITED_UV10_NEUTRAL);
+
+    // scRGB 125.0 = 10000 nits peak white -> PQ 1.0 -> Y10 = 940
+    const Yuv10 scPeak = scRgbToBt2020PqLimited10({125.0f, 125.0f, 125.0f});
+    EXPECT_EQ(scPeak.y, LIMITED_Y10_WHITE);
+    EXPECT(nearInt(scPeak.u, LIMITED_UV10_NEUTRAL, 1));
+    EXPECT(nearInt(scPeak.v, LIMITED_UV10_NEUTRAL, 1));
+
+    std::vector<RgbFloat> frame(16, {1.0f, 1.0f, 1.0f});
+    std::vector<uint16_t> yPlane;
+    std::vector<uint16_t> uvPlane;
+    convertPqRgbFloatToP010Reference(frame, 4, 4, yPlane, uvPlane);
+    EXPECT_EQ(yPlane.size(), size_t{16});
+    EXPECT_EQ(uvPlane.size(), size_t{8});
+    for (const uint16_t y : yPlane) EXPECT_EQ(y, static_cast<uint16_t>(LIMITED_Y10_WHITE << 6U));
+    for (const uint16_t uv : uvPlane) {
+        EXPECT_EQ(uv, static_cast<uint16_t>(LIMITED_UV10_NEUTRAL << 6U));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -167,5 +210,6 @@ int main() {
         testRotationAndAspectFit();
         testCursorBlendingAllThreeShapes();
         testNv12ReferenceConversion();
+        testBt2020PqAndP010Reference();
     });
 }

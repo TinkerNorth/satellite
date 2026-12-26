@@ -9,6 +9,7 @@
 #pragma once
 
 #include "core/screen/stream_params.h"
+#include "core/screen/win_color_math.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -28,9 +29,34 @@ inline constexpr uint8_t HEVC_NAL_SPS = 33U;
 inline constexpr uint8_t HEVC_NAL_PPS = 34U;
 inline constexpr uint8_t HEVC_NAL_AUD = 35U;
 inline constexpr uint8_t HEVC_NAL_FILLER = 38U;
+inline constexpr uint8_t HEVC_NAL_PREFIX_SEI = 39U;
+
+inline constexpr uint8_t HEVC_SEI_MASTERING_DISPLAY = 137U;
+inline constexpr uint8_t HEVC_SEI_CONTENT_LIGHT_LEVEL = 144U;
 
 inline constexpr uint8_t VUI_VIDEO_FORMAT_UNSPECIFIED = 5U;
 inline constexpr uint8_t VUI_COLOUR_BT709 = 1U;
+inline constexpr uint8_t VUI_COLOUR_BT2020_PRIMARIES = 9U;
+inline constexpr uint8_t VUI_TRANSFER_PQ_ST2084 = 16U;
+inline constexpr uint8_t VUI_MATRIX_BT2020_NCL = 9U;
+
+inline constexpr uint8_t AV1_OBU_METADATA = 5U;
+inline constexpr uint8_t AV1_METADATA_TYPE_HDR_CLL = 1U;
+inline constexpr uint8_t AV1_METADATA_TYPE_HDR_MDCV = 2U;
+
+enum class ColorProfile : uint8_t {
+    SdrBt709Limited = 0,
+    Hdr10PqBt2020Limited = 1,
+};
+
+struct Av1ColorConfig {
+    uint8_t colorPrimaries = VUI_COLOUR_BT709;
+    uint8_t transferCharacteristics = VUI_COLOUR_BT709;
+    uint8_t matrixCoefficients = VUI_COLOUR_BT709;
+    bool colorRangeFull = false;
+    uint8_t bitDepth = 8U;
+    bool operator==(const Av1ColorConfig&) const = default;
+};
 
 struct NalSlice {
     size_t startCodeOffset = 0U;
@@ -78,6 +104,14 @@ struct HevcSpsInfo {
     uint32_t maxDecPicBufferingMinus1 = 0U;
     uint32_t maxNumReorderPics = 0U;
     bool allLayersZeroReorder = false;
+    bool vuiPresent = false;
+    bool videoSignalTypePresent = false;
+    uint8_t videoFormat = VUI_VIDEO_FORMAT_UNSPECIFIED;
+    bool videoFullRange = false;
+    bool colourDescriptionPresent = false;
+    uint8_t colourPrimaries = 0U;
+    uint8_t transferCharacteristics = 0U;
+    uint8_t matrixCoefficients = 0U;
 };
 
 struct H264ParameterSets {
@@ -103,6 +137,10 @@ struct NormalizeOptions {
     BitstreamFormat inputFormat = BitstreamFormat::AnnexB;
     bool stripAudAndFiller = true;
     bool patchSps = true;
+    ColorProfile colorProfile = ColorProfile::SdrBt709Limited;
+    // Optional HDR10 SEI metadata injected right after an HEVC SPS when
+    // colorProfile == Hdr10PqBt2020Limited.
+    std::optional<Hdr10MasteringMetadata> hdr10Metadata{};
     // Optional out-of-band NAL units (without start codes) emitted in front of the
     // access unit (for encoders that supply SPS/PPS/VPS out-of-band).
     std::span<const std::span<const uint8_t>> prependNals{};
@@ -135,8 +173,24 @@ bool inspectHevcSps(std::span<const uint8_t> spsNal, HevcSpsInfo& out);
 
 // Rewrites a base-layer HEVC SPS NAL (without start code) so every temporal sub-layer
 // declares sps_max_num_reorder_pics=0 and sps_max_latency_increase_plus1=0 while
-// keeping each layer's sps_max_dec_pic_buffering_minus1 intact.
-std::optional<std::vector<uint8_t>> patchHevcSpsLowLatency(std::span<const uint8_t> spsNal);
+// keeping each layer's sps_max_dec_pic_buffering_minus1 intact. When `profile` is
+// Hdr10PqBt2020Limited (or when VUI syntax is present), rewrites the VUI color
+// description to match `profile` (BT.709 limited or BT.2020 PQ limited).
+std::optional<std::vector<uint8_t>>
+patchHevcSpsLowLatency(std::span<const uint8_t> spsNal,
+                       ColorProfile profile = ColorProfile::SdrBt709Limited);
+
+// Builds an HEVC PREFIX_SEI_NUT (type 39) containing Mastering Display Colour
+// Volume (SEI 137) and Content Light Level Info (SEI 144), escaped to NAL bytes
+// without an Annex-B start code.
+std::vector<uint8_t> buildHevcHdr10SeiNal(const Hdr10MasteringMetadata& meta);
+
+// Returns the ITU-T H.273 / AV1 color_config values for `profile`.
+Av1ColorConfig av1ColorConfigFor(ColorProfile profile) noexcept;
+
+// Builds two length-delimited AV1 OBU_METADATA OBUs carrying HDR_MDCV (type 2)
+// and HDR_CLL (type 1) per AV1 specification §6.7.
+std::vector<uint8_t> buildAv1Hdr10MetadataObus(const Hdr10MasteringMetadata& meta);
 
 bool extractH264SpsPps(std::span<const uint8_t> annexB, H264ParameterSets& out);
 bool extractHevcVpsSpsPps(std::span<const uint8_t> annexB, HevcParameterSets& out);

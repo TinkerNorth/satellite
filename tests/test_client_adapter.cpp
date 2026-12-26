@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -110,8 +111,9 @@ struct Session {
     }
 };
 
-void test_aDeferredAckLeavesRightAfterTheSendHoldingTheGate() {
-    TEST("client adapter: a heartbeat ack never waits for a send in progress");
+void test_lockFreeEnqueueDeliversInOrder() {
+    TEST("client adapter: lock-free enqueue delivers heartbeat ack, rumble, and endpoint rumble in "
+         "strict counter order");
     Loopback loop;
     EXPECT(loop.ready());
     if (!loop.ready()) return;
@@ -119,23 +121,18 @@ void test_aDeferredAckLeavesRightAfterTheSendHoldingTheGate() {
     client.setSocket(loop.sender());
     Session session(loop.clientAddr());
 
-    session.slot.txGate.store(1);
     client.sendHeartbeatAck(session.endpoint, true, 3, 0x1234, 0x0005);
-    Packet packet;
-    EXPECT(!loop.receive(session.conn.sessionKey, packet));
-    EXPECT_EQ(session.slot.txCounter.load(), 0u);
-
-    TEST("client adapter: the deferred ack goes out right after the send that held the gate");
-    session.slot.txGate.store(0);
     RumbleReport rumble{};
     rumble.strongMagnitude = 0x2222;
+    rumble.weakMagnitude = 0x4444;
     client.sendRumble(session.conn, 1, rumble);
-    EXPECT(loop.receive(session.conn.sessionKey, packet));
-    EXPECT_EQ(packet.msgType, MSG_RUMBLE);
-    EXPECT_EQ(packet.counter, 1u);
+    client.sendRumbleEndpoint(session.endpoint, 2, rumble);
+    client.flush();
+
+    Packet packet;
     EXPECT(loop.receive(session.conn.sessionKey, packet));
     EXPECT_EQ(packet.msgType, MSG_HEARTBEAT_ACK);
-    EXPECT_EQ(packet.counter, 2u);
+    EXPECT_EQ(packet.counter, 1u);
     EXPECT_EQ(packet.token, TOKEN);
     EXPECT_EQ(packet.payload.size(), size_t{6});
     if (packet.payload.size() == 6) {
@@ -144,18 +141,24 @@ void test_aDeferredAckLeavesRightAfterTheSendHoldingTheGate() {
         EXPECT_EQ(satellite::readBE16(packet.payload.data() + 2), (uint16_t)0x1234);
         EXPECT_EQ(satellite::readBE16(packet.payload.data() + 4), (uint16_t)0x0005);
     }
-    EXPECT_EQ(session.slot.txGate.load(), 0u);
-    EXPECT_EQ(session.slot.txDeferredAck.load(), 0u);
 
-    TEST("client adapter: an ack with the gate free goes out at once");
-    client.sendHeartbeatAck(session.endpoint, false, 0, 7, 0);
     EXPECT(loop.receive(session.conn.sessionKey, packet));
-    EXPECT_EQ(packet.msgType, MSG_HEARTBEAT_ACK);
+    EXPECT_EQ(packet.msgType, MSG_RUMBLE);
+    EXPECT_EQ(packet.counter, 2u);
+    EXPECT_EQ(packet.payload.size(), size_t{7});
+    if (packet.payload.size() == 7) EXPECT_EQ((int)packet.payload[0], 1);
+
+    EXPECT(loop.receive(session.conn.sessionKey, packet));
+    EXPECT_EQ(packet.msgType, MSG_RUMBLE);
     EXPECT_EQ(packet.counter, 3u);
+    EXPECT_EQ(packet.payload.size(), size_t{7});
+    if (packet.payload.size() == 7) EXPECT_EQ((int)packet.payload[0], 2);
+
+    EXPECT_EQ(client.txDispatchedCount(), uint64_t{3});
 }
 
 void test_sendersOnSeveralThreadsReachTheClientInCounterOrder() {
-    TEST("client adapter: senders on three threads reach the client in counter order");
+    TEST("client adapter: senders on three threads reach the client in monotonic counter order");
     Loopback loop;
     EXPECT(loop.ready());
     if (!loop.ready()) return;
@@ -195,6 +198,7 @@ void test_sendersOnSeveralThreadsReachTheClientInCounterOrder() {
     acks.join();
     rumbles.join();
     lightbars.join();
+    client.flush();
     sendersDone.store(true);
     receiver.join();
 
@@ -213,11 +217,8 @@ void test_sendersOnSeveralThreadsReachTheClientInCounterOrder() {
     EXPECT_EQ(outOfOrder, 0);
     EXPECT_EQ(rumbleCount, SENDS_PER_THREAD);
     EXPECT_EQ(lightbarCount, SENDS_PER_THREAD);
-    EXPECT(ackCount > 0);
-    EXPECT(ackCount <= SENDS_PER_THREAD);
-    EXPECT_EQ(static_cast<size_t>(session.slot.txCounter.load()), received.size());
-    EXPECT_EQ(session.slot.txGate.load(), 0u);
-    EXPECT_EQ(session.slot.txDeferredAck.load(), 0u);
+    EXPECT_EQ(ackCount, SENDS_PER_THREAD);
+    EXPECT_EQ(static_cast<uint64_t>(received.size()), client.txDispatchedCount());
     std::cout << "  ordering: " << received.size() << " packets (" << ackCount << " acks, "
               << rumbleCount << " rumbles, " << lightbarCount << " light bars), " << outOfOrder
               << " out of order\n";
@@ -233,13 +234,15 @@ void test_sendPointerRefused_wireFormat() {
     Session session(loop.clientAddr());
 
     client.sendPointerRefused(session.endpoint, POINTER_REFUSED_ACTIVE);
+    client.sendPointerRefused(session.endpoint, POINTER_REFUSED_CLEARED);
+    client.flush();
+
     Packet packet;
     EXPECT(loop.receive(session.conn.sessionKey, packet));
     EXPECT_EQ(packet.msgType, MSG_POINTER_REFUSED);
     EXPECT_EQ(packet.payload.size(), size_t{1});
     if (packet.payload.size() == 1) EXPECT_EQ((int)packet.payload[0], (int)POINTER_REFUSED_ACTIVE);
 
-    client.sendPointerRefused(session.endpoint, POINTER_REFUSED_CLEARED);
     EXPECT(loop.receive(session.conn.sessionKey, packet));
     EXPECT_EQ(packet.msgType, MSG_POINTER_REFUSED);
     EXPECT_EQ(packet.payload.size(), size_t{1});
@@ -255,83 +258,39 @@ void test_sendScreenState_wireFormat() {
     client.setSocket(loop.sender());
     Session session(loop.clientAddr());
     client.sendScreenState(session.endpoint, 0x01020304u);
+    client.flush();
     Packet packet;
     EXPECT(loop.receive(session.conn.sessionKey, packet));
     EXPECT_EQ(packet.msgType, MSG_SCREEN_STATE);
     EXPECT(packet.payload == (std::vector<uint8_t>{1, 2, 3, 4}));
 }
 
-void test_aDeferredScreenNoticeFollowsTheAck() {
-    TEST("client adapter: a screen notice never waits, and the newest epoch goes out once");
+void test_sessionDestroyedBeforeTxDrainsHasNoUseAfterFree() {
+    TEST("client adapter: queued packets hold self-contained snapshots (no HotSlot* deref on TX "
+         "thread)");
     Loopback loop;
     EXPECT(loop.ready());
     if (!loop.ready()) return;
     ClientAdapter client;
     client.setSocket(loop.sender());
-    Session session(loop.clientAddr());
-    session.slot.txGate.store(1);
-    client.sendScreenState(session.endpoint, 7);
-    client.sendScreenState(session.endpoint, 0);
-    client.sendHeartbeatAck(session.endpoint, true, 0, 1, 0);
-    EXPECT_EQ(session.slot.txCounter.load(), 0u);
 
-    session.slot.txGate.store(0);
-    client.sendMicLed(session.conn, 0, MIC_LED_STATE_OFF);
-    Packet packet;
-    EXPECT(loop.receive(session.conn.sessionKey, packet));
-    EXPECT_EQ(packet.msgType, MSG_MIC_LED);
-    EXPECT(loop.receive(session.conn.sessionKey, packet));
-    EXPECT_EQ(packet.msgType, MSG_HEARTBEAT_ACK);
-    EXPECT(loop.receive(session.conn.sessionKey, packet));
-    EXPECT_EQ(packet.msgType, MSG_SCREEN_STATE);
-    EXPECT(packet.payload == (std::vector<uint8_t>{0, 0, 0, 0}));
-    EXPECT_EQ(session.slot.txCounter.load(), 3u);
-    EXPECT_EQ(session.slot.txDeferredScreen.load(), 0u);
-}
-
-// A notice stored while the send that holds the gate is letting go of it: the one
-// letting go must look again, or the notice waits for some later send. Two threads
-// meet at each round; whoever is last must have left nothing behind. A round offers a
-// bounded number of notices, another one each time, so their last falls all over the
-// send. Offering them until the gate is seen free has no end: a sender that finds a new
-// notice takes the gate again at once, and a processor that owns the cache line may
-// never show another one the moment between.
-void test_aScreenNoticeIsNeverLeftBehindByTheSendLettingGo() {
-    TEST("client adapter: a notice that lands while a send lets the gate go is not left behind");
-    constexpr int ROUNDS = 40000;
-    constexpr int MOST_NOTICES = 64;
-    constexpr int LOOKS_BEFORE_YIELD = 2000; // on one processor the other needs its turn
-    Loopback loop;
-    EXPECT(loop.ready());
-    if (!loop.ready()) return;
-    ClientAdapter client;
-    client.setSocket(loop.sender());
-    Session session(loop.clientAddr());
-    std::atomic<int> started{0};
-    std::atomic<int> finished{0};
-    std::thread lights([&] {
-        for (int round = 1; round <= ROUNDS; round++) {
-            while (started.load() < round) std::this_thread::yield();
-            client.sendMicLed(session.conn, 0, MIC_LED_STATE_OFF);
-            finished.store(round);
+    uint8_t savedKey[CRYPTO_KEY_SIZE]{};
+    {
+        auto ephemeral = std::make_unique<Session>(loop.clientAddr());
+        std::memcpy(savedKey, ephemeral->conn.sessionKey, CRYPTO_KEY_SIZE);
+        for (int i = 0; i < 64; ++i) {
+            client.sendScreenState(ephemeral->endpoint, static_cast<uint32_t>(i + 1));
         }
-    });
-    int leftBehind = 0;
-    for (int round = 1; round <= ROUNDS; round++) {
-        started.store(round);
-        for (int looks = 0; session.slot.txGate.load() == 0 && finished.load() < round; looks++) {
-            if (looks >= LOOKS_BEFORE_YIELD) std::this_thread::yield();
-        }
-        const int notices = 1 + round % MOST_NOTICES;
-        for (int i = 0; i < notices && session.slot.txGate.load() != 0; i++) {
-            client.sendScreenState(session.endpoint, static_cast<uint32_t>(round));
-        }
-        while (finished.load() < round) std::this_thread::yield();
-        if (session.slot.txDeferredScreen.load() != 0) leftBehind++;
-        session.slot.txDeferredScreen.store(0);
+        // Destroy Session & HotSlot immediately while TX thread is draining.
     }
-    lights.join();
-    EXPECT_EQ(leftBehind, 0);
+    client.flush();
+
+    int count = 0;
+    Packet packet;
+    while (loop.receive(savedKey, packet)) {
+        if (packet.msgType == MSG_SCREEN_STATE) count++;
+    }
+    EXPECT_EQ(count, 64);
 }
 
 } // namespace
@@ -342,12 +301,11 @@ int main() {
             std::cerr << "init failed\n";
             return 1;
         }
-        test_aDeferredAckLeavesRightAfterTheSendHoldingTheGate();
+        test_lockFreeEnqueueDeliversInOrder();
         test_sendersOnSeveralThreadsReachTheClientInCounterOrder();
         test_sendPointerRefused_wireFormat();
         test_sendScreenState_wireFormat();
-        test_aDeferredScreenNoticeFollowsTheAck();
-        test_aScreenNoticeIsNeverLeftBehindByTheSendLettingGo();
+        test_sessionDestroyedBeforeTxDrainsHasNoUseAfterFree();
         netShutdown();
         return 0;
     });

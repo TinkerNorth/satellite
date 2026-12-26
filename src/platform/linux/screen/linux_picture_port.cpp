@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "platform/linux/screen/linux_picture_port.h"
 
+#include "core/tracked_mutex.h"
 #include "platform/linux/screen/nvenc_linux_encoder.h"
 #include "platform/linux/screen/openh264_linux_encoder.h"
 #include "platform/linux/screen/vaapi_encoder.h"
@@ -9,6 +10,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -180,36 +182,36 @@ PictureStartResult LinuxPicturePort::start(const PictureStart& what, IPictureSin
     blocked_.store(false, std::memory_order_release);
     captureFailed_.store(false, std::memory_order_release);
     captureErrorCode_.store(0, std::memory_order_relaxed);
-    {
-        const std::lock_guard<std::mutex> lock(frameMtx_);
-        hasFrame_ = false;
-        freshFrame_ = false;
-        latestFrame_ = {};
+    activeHdr10_ = what.video.hdr10;
+    for (FrameSlot& slot : slots_) {
+        slot.releaseDmaBuf();
+        slot.frame = {};
     }
+    writeSlot_ = 0U;
+    readSlot_ = 2U;
+    readySlot_.store(1U, std::memory_order_release);
 
     CaptureCallbacks cbs;
     cbs.onFrame = [this](const CapturedFrame& frame) {
-        std::shared_ptr<void> replacedHold;
-        {
-            const std::lock_guard<std::mutex> lock(frameMtx_);
-            replacedHold = std::move(latestFrame_.bufferHold);
-            releaseLatestDmaBufLocked();
-            latestFrame_ = frame;
-            if (frame.isDmaBuf) {
-                for (uint32_t i = 0; i < frame.numPlanes && i < 4U; i++) {
-                    latestFrame_.dmaBufFd[i] = frame.dmaBufFd[i] >= 0
-                                                   ? ::fcntl(frame.dmaBufFd[i], F_DUPFD_CLOEXEC, 0)
-                                                   : -1;
-                }
-            } else if (frame.data != nullptr && frame.dataSize > 0) {
-                latestCpuBytes_.assign(frame.data, frame.data + frame.dataSize);
-                latestFrame_.data = latestCpuBytes_.data();
-                latestFrame_.dataSize = latestCpuBytes_.size();
+        FrameSlot& slot = slots_[writeSlot_];
+        slot.releaseDmaBuf();
+        slot.frame = frame;
+        if (frame.isDmaBuf) {
+            for (uint32_t i = 0; i < frame.numPlanes && i < 4U; i++) {
+                slot.frame.dmaBufFd[i] =
+                    frame.dmaBufFd[i] >= 0 ? ::fcntl(frame.dmaBufFd[i], F_DUPFD_CLOEXEC, 0) : -1;
             }
-            hasFrame_ = true;
-            freshFrame_ = true;
+        } else if (frame.data != nullptr && frame.dataSize > 0) {
+            // Single copy into pre-allocated triple-buffer slot; encode thread reads
+            // directly from this slot with zero mutex and zero second memcpy.
+            slot.cpuBytes.resize(frame.dataSize);
+            std::memcpy(slot.cpuBytes.data(), frame.data, frame.dataSize);
+            slot.frame.data = slot.cpuBytes.data();
+            slot.frame.dataSize = slot.cpuBytes.size();
         }
-        replacedHold.reset();
+        const uint32_t prev = readySlot_.exchange(writeSlot_ | SLOT_FRESH_BIT | SLOT_POPULATED_BIT,
+                                                  std::memory_order_acq_rel);
+        writeSlot_ = prev & SLOT_INDEX_MASK;
         wake_.notify();
     };
     cbs.onBlocked = [this](bool blocked) {
@@ -250,9 +252,10 @@ PictureStartResult LinuxPicturePort::start(const PictureStart& what, IPictureSin
     return res;
 }
 
-void LinuxPicturePort::releaseLatestDmaBufLocked() noexcept {
-    if (!latestFrame_.isDmaBuf) return;
-    for (int& fd : latestFrame_.dmaBufFd) {
+void LinuxPicturePort::FrameSlot::releaseDmaBuf() noexcept {
+    frame.releaseBuffer();
+    if (!frame.isDmaBuf) return;
+    for (int& fd : frame.dmaBufFd) {
         if (fd >= 0) {
             ::close(fd);
             fd = -1;
@@ -261,25 +264,14 @@ void LinuxPicturePort::releaseLatestDmaBufLocked() noexcept {
 }
 
 void LinuxPicturePort::runPipeline(IPictureSink& sink) {
+    const ScopedThreadRole role(ThreadRole::ScreenPicture);
     using Clock = std::chrono::steady_clock;
-    std::vector<uint8_t> localCpuCopy;
-    CapturedFrame localFrame{};
     bool lastBlocked = false;
-
-    const auto closeLocalDmaBuf = [&localFrame] {
-        localFrame.bufferHold.reset();
-        if (!localFrame.isDmaBuf) return;
-        for (int& fd : localFrame.dmaBufFd) {
-            if (fd >= 0) {
-                ::close(fd);
-                fd = -1;
-            }
-        }
-    };
+    bool hasReadFrame = false;
 
     while (!stopping_.load(std::memory_order_acquire)) {
         if (captureFailed_.load(std::memory_order_acquire)) {
-            closeLocalDmaBuf();
+            slots_[readSlot_].releaseDmaBuf();
             sink.onFailed(PictureStage::Capture, captureErrorCode_.load(std::memory_order_relaxed));
             return;
         }
@@ -290,13 +282,9 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
             sink.onBlocked(blocked);
         }
 
-        bool havePicture = false;
-        bool fresh = false;
-        {
-            const std::lock_guard<std::mutex> lock(frameMtx_);
-            havePicture = hasFrame_;
-            fresh = freshFrame_;
-        }
+        const uint32_t readyState = readySlot_.load(std::memory_order_acquire);
+        const bool fresh = (readyState & SLOT_FRESH_BIT) != 0U;
+        const bool havePicture = hasReadFrame || ((readyState & SLOT_POPULATED_BIT) != 0U);
 
         if (blocked || !havePicture) {
             wake_.wait(std::nullopt);
@@ -313,35 +301,26 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
             continue;
         }
 
-        closeLocalDmaBuf();
-        {
-            const std::lock_guard<std::mutex> lock(frameMtx_);
-            localFrame = latestFrame_;
-            if (localFrame.isDmaBuf) {
-                for (uint32_t i = 0; i < localFrame.numPlanes && i < 4U; i++) {
-                    localFrame.dmaBufFd[i] =
-                        latestFrame_.dmaBufFd[i] >= 0
-                            ? ::fcntl(latestFrame_.dmaBufFd[i], F_DUPFD_CLOEXEC, 0)
-                            : -1;
-                }
-            } else if (!latestCpuBytes_.empty()) {
-                localCpuCopy = latestCpuBytes_;
-                localFrame.data = localCpuCopy.data();
-                localFrame.dataSize = localCpuCopy.size();
-            }
-            freshFrame_ = false;
+        if ((readySlot_.load(std::memory_order_acquire) & SLOT_FRESH_BIT) != 0U) {
+            const uint32_t prev = readySlot_.exchange(readSlot_, std::memory_order_acq_rel);
+            readSlot_ = prev & SLOT_INDEX_MASK;
+            hasReadFrame = true;
         }
 
+        FrameSlot& current = slots_[readSlot_];
         const Clock::time_point t0 = Clock::now();
+        const auto captureWaitUs = static_cast<uint32_t>(std::max<int64_t>(
+            0, std::chrono::duration_cast<std::chrono::microseconds>(t0 - current.frame.capturedAt)
+                   .count()));
         const LinuxEncodeRequest encReq{
-            localFrame,
+            current.frame,
             *order,
             order->kind == PictureOrderKind::Keyframe,
             order->kind == PictureOrderKind::Again,
         };
         const LinuxEncodeResult encRes = activeEncoder_->encode(encReq);
         // Release the PipeWire DMA-BUF buffer as soon as GPU import/encode completes.
-        closeLocalDmaBuf();
+        current.releaseDmaBuf();
         const auto encodeUs = static_cast<uint32_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count());
 
@@ -351,8 +330,10 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
             pic.annexB = encRes.annexB;
             pic.frame = order->frame;
             pic.refFrame = order->kind == PictureOrderKind::Keyframe ? 0U : order->refFrame;
-            pic.capturedAt = localFrame.capturedAt;
+            pic.capturedAt = current.frame.capturedAt;
+            pic.captureWaitUs = captureWaitUs;
             pic.encodeUs = encodeUs;
+            pic.hdr10 = activeHdr10_;
             sink.onPicture(pic);
             break;
         }
@@ -367,25 +348,20 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
             return;
         }
     }
-    closeLocalDmaBuf();
+    slots_[readSlot_].releaseDmaBuf();
 }
 
 void LinuxPicturePort::stop() {
     stopping_.store(true, std::memory_order_release);
     wake_.notify();
     if (encodeThread_.joinable()) encodeThread_.join();
-    std::shared_ptr<void> held;
-    {
-        const std::lock_guard<std::mutex> lock(frameMtx_);
-        held = std::move(latestFrame_.bufferHold);
-        releaseLatestDmaBufLocked();
-        hasFrame_ = false;
-        freshFrame_ = false;
-    }
-    held.reset();
     if (activeCapture_ != nullptr) {
         activeCapture_->stop();
         activeCapture_ = nullptr;
+    }
+    for (FrameSlot& slot : slots_) {
+        slot.releaseDmaBuf();
+        slot.frame = {};
     }
     if (activeEncoder_) {
         activeEncoder_->stop();

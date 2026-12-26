@@ -97,6 +97,7 @@ class ViGEmAdapter : public IGamepadPort {
 
     RumbleCallback rumbleCb_;
     LightbarCallback lightbarCb_;
+    std::atomic<uint64_t> cbGen_{1};
 
     RelMouseButtonState relMouseBtns_;
 

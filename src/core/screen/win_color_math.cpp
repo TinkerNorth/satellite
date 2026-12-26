@@ -18,7 +18,15 @@ constexpr float CR_R = 0.5f;
 constexpr float CR_G = -0.454152908f;
 constexpr float CR_B = -0.045847092f;
 
-// SMPTE ST.2084 PQ EOTF constants.
+// ITU-R BT.2020 NCL limited-range matrix constants (matching HLSL P010 shader).
+constexpr float BT2020_CB_R = -0.139630062f;
+constexpr float BT2020_CB_G = -0.360369938f;
+constexpr float BT2020_CB_B = 0.5f;
+constexpr float BT2020_CR_R = 0.5f;
+constexpr float BT2020_CR_G = -0.459785705f;
+constexpr float BT2020_CR_B = -0.040214295f;
+
+// SMPTE ST.2084 PQ EOTF/OETF constants.
 constexpr float PQ_M1 = 2610.0f / 16384.0f;
 constexpr float PQ_M2 = (2523.0f / 4096.0f) * 128.0f;
 constexpr float PQ_C1 = 3424.0f / 4096.0f;
@@ -32,6 +40,11 @@ float clamp01(float value) noexcept { return std::clamp(value, 0.0f, 1.0f); }
 uint8_t roundClamp(float value, uint8_t low, uint8_t high) noexcept {
     const float clamped = std::clamp(value, static_cast<float>(low), static_cast<float>(high));
     return static_cast<uint8_t>(std::lround(clamped));
+}
+
+uint16_t roundClamp10(float value, uint16_t low, uint16_t high) noexcept {
+    const float clamped = std::clamp(value, static_cast<float>(low), static_cast<float>(high));
+    return static_cast<uint16_t>(std::lround(clamped));
 }
 
 float linearToSrgb(float linear) noexcept {
@@ -89,11 +102,116 @@ float pqToLinearNits(float pq) noexcept {
     return std::pow(num / den, 1.0f / PQ_M1) * PQ_MAX_NITS;
 }
 
+float linearNitsToPq(float nits) noexcept {
+    const float y = clamp01(nits / PQ_MAX_NITS);
+    if (y <= 0.0f) return 0.0f;
+    const float yp = std::pow(y, PQ_M1);
+    const float num = PQ_C1 + PQ_C2 * yp;
+    const float den = 1.0f + PQ_C3 * yp;
+    return clamp01(std::pow(num / den, PQ_M2));
+}
+
 RgbFloat bt2020ToBt709Linear(RgbFloat rgb2020) noexcept {
     const float r = 1.6604910f * rgb2020.r - 0.5876411f * rgb2020.g - 0.0728499f * rgb2020.b;
     const float g = -0.1245505f * rgb2020.r + 1.1328999f * rgb2020.g - 0.0083494f * rgb2020.b;
     const float b = -0.0181508f * rgb2020.r - 0.1005789f * rgb2020.g + 1.1187297f * rgb2020.b;
     return {std::max(r, 0.0f), std::max(g, 0.0f), std::max(b, 0.0f)};
+}
+
+RgbFloat bt709ToBt2020Linear(RgbFloat rgb709) noexcept {
+    const float r = 0.6274040f * rgb709.r + 0.3292820f * rgb709.g + 0.0433136f * rgb709.b;
+    const float g = 0.0690970f * rgb709.r + 0.9195400f * rgb709.g + 0.0113612f * rgb709.b;
+    const float b = 0.0163916f * rgb709.r + 0.0880132f * rgb709.g + 0.8955950f * rgb709.b;
+    return {std::max(r, 0.0f), std::max(g, 0.0f), std::max(b, 0.0f)};
+}
+
+uint16_t rgbToBt2020Limited10Y(RgbFloat pqBt2020) noexcept {
+    const float r = clamp01(pqBt2020.r);
+    const float g = clamp01(pqBt2020.g);
+    const float b = clamp01(pqBt2020.b);
+    const float luma = BT2020_KR * r + BT2020_KG * g + BT2020_KB * b;
+    return roundClamp10(64.0f + 876.0f * luma, LIMITED_Y10_BLACK, LIMITED_Y10_WHITE);
+}
+
+void rgbToBt2020Limited10Uv(RgbFloat pqBt2020, uint16_t& outU, uint16_t& outV) noexcept {
+    const float r = clamp01(pqBt2020.r);
+    const float g = clamp01(pqBt2020.g);
+    const float b = clamp01(pqBt2020.b);
+    const float cb = BT2020_CB_R * r + BT2020_CB_G * g + BT2020_CB_B * b;
+    const float cr = BT2020_CR_R * r + BT2020_CR_G * g + BT2020_CR_B * b;
+    outU = roundClamp10(512.0f + 896.0f * cb, LIMITED_UV10_MIN, LIMITED_UV10_MAX);
+    outV = roundClamp10(512.0f + 896.0f * cr, LIMITED_UV10_MIN, LIMITED_UV10_MAX);
+}
+
+Yuv10 rgbToBt2020PqLimited10(RgbFloat pqBt2020) noexcept {
+    Yuv10 out;
+    out.y = rgbToBt2020Limited10Y(pqBt2020);
+    rgbToBt2020Limited10Uv(pqBt2020, out.u, out.v);
+    return out;
+}
+
+Yuv10 scRgbToBt2020PqLimited10(RgbFloat scRgb) noexcept {
+    const RgbFloat linear709Nits = {std::max(scRgb.r, 0.0f) * SCRGB_WHITE_NITS,
+                                    std::max(scRgb.g, 0.0f) * SCRGB_WHITE_NITS,
+                                    std::max(scRgb.b, 0.0f) * SCRGB_WHITE_NITS};
+    const RgbFloat linear2020Nits = bt709ToBt2020Linear(linear709Nits);
+    const RgbFloat pq = {linearNitsToPq(linear2020Nits.r), linearNitsToPq(linear2020Nits.g),
+                         linearNitsToPq(linear2020Nits.b)};
+    return rgbToBt2020PqLimited10(pq);
+}
+
+void convertPqRgbFloatToP010Reference(std::span<const RgbFloat> pqRgb, uint32_t width,
+                                      uint32_t height, std::vector<uint16_t>& outY,
+                                      std::vector<uint16_t>& outUv) {
+    outY.clear();
+    outUv.clear();
+    if (width < 2U || height < 2U || (width % 2U) != 0U || (height % 2U) != 0U) return;
+    if (pqRgb.size() < static_cast<size_t>(width) * height) return;
+
+    const auto sample = [&](uint32_t x, uint32_t y) noexcept -> RgbFloat {
+        const uint32_t cx = std::min(x, width - 1U);
+        const uint32_t cy = std::min(y, height - 1U);
+        return pqRgb[static_cast<size_t>(cy) * width + cx];
+    };
+
+    outY.resize(static_cast<size_t>(width) * height);
+    outUv.resize(static_cast<size_t>(width) * height / 2U);
+
+    for (uint32_t y = 0U; y < height; ++y) {
+        for (uint32_t x = 0U; x < width; ++x) {
+            const uint16_t y10 = rgbToBt2020Limited10Y(sample(x, y));
+            outY[static_cast<size_t>(y) * width + x] = static_cast<uint16_t>(y10 << 6U);
+        }
+    }
+
+    const uint32_t chromaW = width / 2U;
+    const uint32_t chromaH = height / 2U;
+    for (uint32_t v = 0U; v < chromaH; ++v) {
+        const uint32_t y0 = v * 2U;
+        const uint32_t y1 = y0 + 1U;
+        for (uint32_t u = 0U; u < chromaW; ++u) {
+            const uint32_t xc = u * 2U;
+            const uint32_t xl = xc > 0U ? xc - 1U : 0U;
+            const uint32_t xr = std::min(xc + 1U, width - 1U);
+            const RgbFloat t0 = sample(xl, y0);
+            const RgbFloat t1 = sample(xc, y0);
+            const RgbFloat t2 = sample(xr, y0);
+            const RgbFloat b0 = sample(xl, y1);
+            const RgbFloat b1 = sample(xc, y1);
+            const RgbFloat b2 = sample(xr, y1);
+            const RgbFloat avg = {
+                0.125f * (t0.r + t2.r + b0.r + b2.r) + 0.25f * (t1.r + b1.r),
+                0.125f * (t0.g + t2.g + b0.g + b2.g) + 0.25f * (t1.g + b1.g),
+                0.125f * (t0.b + t2.b + b0.b + b2.b) + 0.25f * (t1.b + b1.b),
+            };
+            uint16_t u10 = LIMITED_UV10_NEUTRAL;
+            uint16_t v10 = LIMITED_UV10_NEUTRAL;
+            rgbToBt2020Limited10Uv(avg, u10, v10);
+            const size_t uvIdx = (static_cast<size_t>(v) * chromaW + u) * 2U;
+            outUv[uvIdx] = static_cast<uint16_t>(u10 << 6U);
+            outUv[uvIdx + 1U] = static_cast<uint16_t>(v10 << 6U);
+        }
+    }
 }
 
 RgbFloat tonemapHdrNitsToSdr(RgbFloat linearBt709Nits, float sdrWhiteNits,

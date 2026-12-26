@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "platform/linux/screen/linux_sound.h"
 
+#include "core/spsc_ring.h"
+#include "core/tracked_mutex.h"
+#include "net/timed_wake.h"
 #include "platform/linux/screen/dl_loader.h"
 
 #include <algorithm>
@@ -11,6 +14,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace satellite::screen::linuxos {
@@ -527,9 +531,23 @@ struct LinuxSoundPort::WatchImpl {
 };
 
 struct LinuxSoundPort::Impl {
+    // Raw PCM chunk transferred lock-free out of PipeWire's SCHED_FIFO RT
+    // callback (or PulseAudio's mainloop callback) onto a dedicated non-RT
+    // AudioWorker thread that runs BlockAccumulator + Opus encoding.
+    static constexpr size_t CHUNK_CAPACITY_BYTES = 8192U;
+    struct CapturedChunk {
+        std::array<uint8_t, CHUNK_CAPACITY_BYTES> bytes{};
+        size_t size = 0U;
+        std::chrono::steady_clock::time_point capturedAt{};
+    };
+
     LinuxSoundBackend backend = LinuxSoundBackend::None;
     ISoundSink* sink = nullptr;
     std::atomic<bool> stopping{false};
+    std::atomic<int64_t> streamError{0};
+    satellite::SpscRing<CapturedChunk, 64> ring;
+    satellite::TimedWake workerWake;
+    std::thread worker;
     BlockAccumulator accum;
 
     // PipeWire state
@@ -551,11 +569,66 @@ struct LinuxSoundPort::Impl {
     bool paReady = false;
     bool paFailed = false;
 
+    void enqueuePcm(const uint8_t* raw, size_t totalBytes,
+                    std::chrono::steady_clock::time_point capturedAt) noexcept {
+        constexpr size_t FRAME_BYTES = sizeof(float) * PC_SOUND_CHANNELS;
+        constexpr size_t MAX_ALIGNED = (CHUNK_CAPACITY_BYTES / FRAME_BYTES) * FRAME_BYTES;
+        size_t offset = 0U;
+        bool pushedAny = false;
+        while (offset + FRAME_BYTES <= totalBytes) {
+            const size_t avail = totalBytes - offset;
+            const size_t aligned =
+                ((avail < MAX_ALIGNED ? avail : MAX_ALIGNED) / FRAME_BYTES) * FRAME_BYTES;
+            CapturedChunk* const cell = ring.claim();
+            if (cell == nullptr) break;
+            std::memcpy(cell->bytes.data(), raw + offset, aligned);
+            cell->size = aligned;
+            cell->capturedAt = capturedAt;
+            ring.publish();
+            pushedAny = true;
+            offset += aligned;
+        }
+        if (pushedAny) workerWake.notify();
+    }
+
+    void startWorker() {
+        worker = std::thread([this] { runWorker(); });
+    }
+
+    void stopWorker() noexcept {
+        stopping.store(true, std::memory_order_release);
+        workerWake.notify();
+        if (worker.joinable()) worker.join();
+    }
+
+    void runWorker() {
+        const ScopedThreadRole role(ThreadRole::AudioWorker);
+        while (!stopping.load(std::memory_order_acquire)) {
+            bool drained = false;
+            while (const CapturedChunk* const chunk = ring.front()) {
+                drained = true;
+                if (sink != nullptr && !stopping.load(std::memory_order_acquire)) {
+                    accum.pushBytes(chunk->bytes.data(), chunk->size, *sink, chunk->capturedAt);
+                }
+                ring.release();
+            }
+            const int64_t err = streamError.exchange(0, std::memory_order_acq_rel);
+            if (err != 0 && sink != nullptr && !stopping.load(std::memory_order_acquire)) {
+                sink->onSoundFailed(err);
+                return;
+            }
+            if (!drained && !stopping.load(std::memory_order_acquire)) {
+                workerWake.wait(std::nullopt);
+            }
+        }
+    }
+
     static void onPwStateChanged(void* data, int /*old*/, int state, const char* /*err*/) {
         auto* const self = static_cast<Impl*>(data);
         if (self == nullptr || self->stopping.load(std::memory_order_acquire)) return;
-        if (state == PW_STREAM_STATE_ERROR && self->sink != nullptr) {
-            self->sink->onSoundFailed(-5);
+        if (state == PW_STREAM_STATE_ERROR) {
+            self->streamError.store(-5, std::memory_order_release);
+            self->workerWake.notify();
         }
     }
 
@@ -576,8 +649,7 @@ struct LinuxSoundPort::Impl {
             if (d.data != nullptr && d.chunk != nullptr && inBounds &&
                 d.chunk->size >= FRAME_BYTES) {
                 const auto* const raw = static_cast<const uint8_t*>(d.data) + d.chunk->offset;
-                self->accum.pushBytes(raw, d.chunk->size, *self->sink,
-                                      std::chrono::steady_clock::now());
+                self->enqueuePcm(raw, d.chunk->size, std::chrono::steady_clock::now());
             }
         }
         self->pw.streamQueueBuffer(self->pwStream, b);
@@ -616,8 +688,9 @@ struct LinuxSoundPort::Impl {
                 self->paFailed = true;
             }
             self->paCv.notify_all();
-            if (!self->stopping.load(std::memory_order_acquire) && self->sink != nullptr) {
-                self->sink->onSoundFailed(-5);
+            if (!self->stopping.load(std::memory_order_acquire)) {
+                self->streamError.store(-5, std::memory_order_release);
+                self->workerWake.notify();
             }
         }
     }
@@ -633,8 +706,8 @@ struct LinuxSoundPort::Impl {
         constexpr size_t FRAME_BYTES = sizeof(float) * PC_SOUND_CHANNELS;
         while (self->pa.streamPeek(stream, &ptr, &len) == 0 && len > 0) {
             if (ptr != nullptr && len >= FRAME_BYTES) {
-                self->accum.pushBytes(static_cast<const uint8_t*>(ptr), len, *self->sink,
-                                      std::chrono::steady_clock::now());
+                self->enqueuePcm(static_cast<const uint8_t*>(ptr), len,
+                                 std::chrono::steady_clock::now());
             }
             self->pa.streamDrop(stream);
         }
@@ -872,9 +945,11 @@ bool LinuxSoundPort::startPipeWire(ISoundSink& sink, std::string& errDetail, int
     const SpaPod* params[1] = {reinterpret_cast<const SpaPod*>(podBytes.data())};
     const uint32_t flags =
         PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS;
+    st->startWorker();
     const int rc =
         st->pw.streamConnect(st->pwStream, PW_DIRECTION_INPUT, PW_ID_ANY, flags, params, 1);
     if (rc < 0 || st->pw.threadLoopStart(st->pwLoop) < 0) {
+        st->stopWorker();
         st->pw.streamDestroy(st->pwStream);
         st->pw.coreDisconnect(st->pwCore);
         st->pw.contextDestroy(st->pwContext);
@@ -960,6 +1035,7 @@ bool LinuxSoundPort::startPulseAudio(ISoundSink& sink, std::string& errDetail, i
 
     const PaBufferAttr attr{UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
                             static_cast<uint32_t>(PC_SOUND_BLOCK_SAMPLES * sizeof(float))};
+    st->startWorker();
     const int rc = st->pa.streamConnectRecord(st->paStream, "@DEFAULT_MONITOR@", &attr,
                                               PA_STREAM_ADJUST_LATENCY);
     st->pa.mlUnlock(st->paMl);
@@ -979,6 +1055,7 @@ bool LinuxSoundPort::startPulseAudio(ISoundSink& sink, std::string& errDetail, i
         st->pa.ctxDisconnect(st->paCtx);
         st->pa.mlUnlock(st->paMl);
         st->pa.mlStop(st->paMl);
+        st->stopWorker();
         st->pa.streamUnref(st->paStream);
         st->pa.ctxUnref(st->paCtx);
         st->pa.mlFree(st->paMl);
@@ -1064,6 +1141,7 @@ void LinuxSoundPort::stop() {
             impl_->paMl = nullptr;
         }
     }
+    impl_->stopWorker();
     impl_.reset();
 }
 

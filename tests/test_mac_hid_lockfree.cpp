@@ -16,18 +16,20 @@
 
 namespace {
 
-bool waitFor(const std::atomic<bool>& flag, int deadlineMs) {
+template <typename Pred> bool waitFor(Pred&& pred, int deadlineMs) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(deadlineMs);
     while (std::chrono::steady_clock::now() < deadline) {
-        if (flag.load(std::memory_order_acquire)) return true;
+        if (pred()) return true;
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    return flag.load(std::memory_order_acquire);
+    return pred();
 }
 
 void testHotPathAcquiresZeroLocks() {
-    TEST("macOS adapter: submit and query paths acquire zero tracked locks on Receive role");
+    TEST("macOS adapter: submit and query paths acquire zero tracked locks on Receive role "
+         "(unplugged and plugged fake slot)");
     MacHidGamepadAdapter adapter;
+    adapter.plugFakeSlotForTest(1, true);
 
     lockstats::reset();
     {
@@ -44,11 +46,14 @@ void testHotPathAcquiresZeroLocks() {
                                     static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS + 1),
                                     999999};
         for (const uint32_t serial : serials) {
-            EXPECT(!adapter.submitReport(serial, report));
-            EXPECT(!adapter.submitMotion(serial, motion));
-            EXPECT(!adapter.submitBattery(serial, battery));
-            EXPECT(!adapter.submitTouchpad(serial, touch));
-            EXPECT(!adapter.isDevicePlugged(serial));
+            const bool plugged = (serial == 1);
+            EXPECT_EQ(adapter.isDevicePlugged(serial), plugged);
+            // Fake slot exercises the full lock-free slot-read + DS4 report packing path and
+            // returns true without touching IOKit; unplugged serials return false.
+            EXPECT_EQ(adapter.submitReport(serial, report), plugged);
+            EXPECT_EQ(adapter.submitMotion(serial, motion), plugged);
+            EXPECT_EQ(adapter.submitBattery(serial, battery), plugged);
+            EXPECT_EQ(adapter.submitTouchpad(serial, touch), plugged);
             EXPECT(adapter.motionBackendOk(serial));
         }
     }
@@ -63,14 +68,15 @@ void testHotPathAcquiresZeroLocks() {
 
 #if SATELLITE_HAS_IOHIDUSERDEVICE
 void testOutputFanoutWithoutEntitlement() {
-    TEST("macOS adapter: output report fan-out stays functional with the flat slot table");
+    TEST("macOS adapter: steady-state output report fan-out takes zero tracked locks on "
+         "BackendWorker role");
     MacHidGamepadAdapter adapter;
-    std::atomic<bool> sawRumble{false};
+    std::atomic<int> rumbleHits{0};
     std::atomic<uint16_t> strong{0};
     adapter.setRumbleCallback([&](uint32_t serial, const RumbleReport& r) {
         if (serial != 3) return;
         strong.store(r.strongMagnitude, std::memory_order_release);
-        sawRumble.store(true, std::memory_order_release);
+        rumbleHits.fetch_add(1, std::memory_order_release);
     });
 
     uint8_t out[32] = {};
@@ -78,9 +84,24 @@ void testOutputFanoutWithoutEntitlement() {
     out[1] = 0x01; // motors only
     out[4] = 0x10;
     out[5] = 0x80;
+    // Warm the callback cache on first report (1 cold acquisition of machid.callbacks).
     adapter.injectOutputReportForTest(3, out, sizeof(out));
-    EXPECT(waitFor(sawRumble, 1000));
+    EXPECT(waitFor([&] { return rumbleHits.load(std::memory_order_acquire) >= 1; }, 1000));
     EXPECT_EQ(strong.load(std::memory_order_acquire), static_cast<uint16_t>(0x80 * 257));
+
+    // Steady-state reports with unchanged callbacks must acquire ZERO tracked locks!
+    lockstats::reset();
+    for (int i = 0; i < 64; ++i) {
+        ScopedThreadRole role(ThreadRole::BackendWorker);
+        adapter.injectOutputReportForTest(3, out, sizeof(out));
+    }
+    EXPECT(waitFor([&] { return rumbleHits.load(std::memory_order_acquire) >= 65; }, 1000));
+    const lockstats::Snapshot snap = lockstats::snapshot();
+    uint64_t backendAcquisitions = 0;
+    for (const lockstats::LockStats& lock : snap.locks) {
+        backendAcquisitions += lock.role(ThreadRole::BackendWorker).acquisitions;
+    }
+    EXPECT_EQ(backendAcquisitions, uint64_t{0});
 }
 #endif
 

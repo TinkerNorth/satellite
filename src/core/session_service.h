@@ -534,6 +534,19 @@ class SessionService {
     void notifySessionWake();
     void notifyBackendFailure();
     std::array<std::atomic<uint32_t>, MAX_BACKEND_CONTROLLERS + 1> hidMotors_{};
+    // Per-serial lock-free rumble/haptic mixing mailbox so AudioWorker's
+    // reduceHapticWindow never takes service.state (mtx_).
+    struct alignas(64) RumbleHotState {
+        std::atomic<uint32_t> gen{0};
+        std::atomic<uint32_t> hidLevel{0};
+        std::atomic<uint32_t> hapticLevel{0};
+        std::atomic<int64_t> hapticExpiresTicks{0};
+        std::atomic<int64_t> hapticSentTicks{0};
+        std::atomic<uint32_t> lastSentLevel{0};
+        std::atomic<int64_t> lastSentExpiresTicks{0};
+        std::atomic<bool> lastSentValid{false};
+    };
+    std::array<RumbleHotState, MAX_BACKEND_CONTROLLERS + 1> rumbleHot_{};
 #ifdef SATELLITE_BUILD_TESTS
     std::atomic<std::thread::id> rxOwnerForTest_{};
     std::atomic<uint64_t> foreignRxWrites_{0};
@@ -609,10 +622,13 @@ class SessionService {
     // The two outbound lanes share one shape (stereo, 20 ms, own seq) and one
     // code path; this picks the encoder, the counters and the wire message.
     enum class OutboundAudioLane : uint8_t { Speaker, Haptic };
+    static constexpr size_t AUDIO_LANE_FRAME_SAMPLES =
+        static_cast<size_t>(AUDIO_FRAME_SAMPLES) * AUDIO_SPEAKER_CHANNELS;
     struct AudioLane {
         uint32_t gen = 0;
         std::unique_ptr<IAudioEncoder> encoder;
-        std::vector<int16_t> pending;
+        std::array<int16_t, AUDIO_LANE_FRAME_SAMPLES> pending{};
+        size_t pendingCount = 0;
         uint16_t seq = 0;
     };
     struct AudioTarget {

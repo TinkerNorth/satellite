@@ -1017,16 +1017,17 @@ LinuxEncodeResult VaapiEncoder::encode(const LinuxEncodeRequest& req) {
     const VASurfaceID curRecon = impl_->reconSurfaces[impl_->reconIdx & 1U];
     const VASurfaceID refRecon = impl_->reconSurfaces[(impl_->reconIdx + 1U) & 1U];
 
-    std::vector<VABufferID> bufs;
-    bufs.reserve(10);
+    std::array<VABufferID, 12> bufs{};
+    size_t bufCount = 0U;
 
     const auto addBuf = [&](int type, uint32_t size, void* data) -> bool {
+        if (bufCount >= bufs.size()) return false;
         VABufferID id = VA_INVALID_ID;
         if (impl_->api.createBuffer(impl_->dpy, impl_->encCtx, type, size, 1, data, &id) !=
             VA_STATUS_SUCCESS) {
             return false;
         }
-        bufs.push_back(id);
+        bufs[bufCount++] = id;
         return true;
     };
 
@@ -1126,12 +1127,12 @@ LinuxEncodeResult VaapiEncoder::encode(const LinuxEncodeRequest& req) {
     const VAStatus beg = impl_->api.beginPicture(impl_->dpy, impl_->encCtx, impl_->inputSurface);
     const VAStatus rnd = beg == VA_STATUS_SUCCESS
                              ? impl_->api.renderPicture(impl_->dpy, impl_->encCtx, bufs.data(),
-                                                        static_cast<int>(bufs.size()))
+                                                        static_cast<int>(bufCount))
                              : beg;
     const VAStatus end =
         rnd == VA_STATUS_SUCCESS ? impl_->api.endPicture(impl_->dpy, impl_->encCtx) : rnd;
 
-    for (const VABufferID b : bufs) impl_->api.destroyBuffer(impl_->dpy, b);
+    for (size_t i = 0U; i < bufCount; ++i) impl_->api.destroyBuffer(impl_->dpy, bufs[i]);
 
     if (end != VA_STATUS_SUCCESS ||
         impl_->api.syncSurface(impl_->dpy, impl_->inputSurface) != VA_STATUS_SUCCESS) {

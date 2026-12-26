@@ -536,12 +536,39 @@ void test_theHotFieldsTakeNoLockAndASnapshotTakesOnlyTheSnapshotLock() {
         const int port = store.udpPort();
         const uint16_t screenPort = store.screenPort();
         const bool allowScreen = store.allowScreen();
+        const auto strategy = store.screenDisplayStrategy();
+        const bool matchClient = store.screenMatchClientMode();
+        const auto mult = store.screenRefreshMultiplier();
+        const bool blank = store.screenBlankPhysicalMonitors();
+        const auto hdr = store.screenHdrMode();
+        const auto soundStrat = store.screenSoundStrategy();
         EXPECT(policy.mic);
         EXPECT_EQ(port, DEFAULT_UDP_PORT);
         EXPECT_EQ(screenPort, static_cast<uint16_t>(DEFAULT_SCREEN_PORT));
         EXPECT(!allowScreen);
+        EXPECT(strategy == satellite::screen::DisplayStrategy::Auto);
+        EXPECT(matchClient);
+        EXPECT(mult == satellite::screen::RefreshMultiplier::X2);
+        EXPECT(!blank);
+        EXPECT(hdr == satellite::screen::HdrMode::Auto);
+        EXPECT(soundStrat == satellite::screen::SoundStrategy::Auto);
     }
     EXPECT(locksTakenByReceive().empty());
+    store.update([](Config& cfg) {
+        cfg.screenDisplayStrategy = "virtual_capture";
+        cfg.screenMatchClientMode = false;
+        cfg.screenRefreshMultiplier = "4x";
+        cfg.screenBlankPhysicalMonitors = true;
+        cfg.screenHdrMode = "hdr10";
+        cfg.screenSoundStrategy = "virtual_sink";
+        return true;
+    });
+    EXPECT(store.screenDisplayStrategy() == satellite::screen::DisplayStrategy::VirtualCapture);
+    EXPECT(!store.screenMatchClientMode());
+    EXPECT(store.screenRefreshMultiplier() == satellite::screen::RefreshMultiplier::X4);
+    EXPECT(store.screenBlankPhysicalMonitors());
+    EXPECT(store.screenHdrMode() == satellite::screen::HdrMode::Hdr10);
+    EXPECT(store.screenSoundStrategy() == satellite::screen::SoundStrategy::VirtualSink);
     {
         ScopedThreadRole role(ThreadRole::Receive);
         const std::shared_ptr<const Config> snapshot = store.current();

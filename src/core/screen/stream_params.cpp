@@ -33,13 +33,14 @@ Size fitInside(const Size& source, const Size& box) noexcept {
     return {scaledEven(source.width, height, source.height), scaledEven(height, 1, 1)};
 }
 
-bool canEncode(const HostScreen& host, const VideoParams& video) noexcept {
+const HostEncoder* findEncoder(const HostScreen& host, VideoCodec codec, uint32_t width,
+                               uint32_t height) noexcept {
     const std::span<const HostEncoder> encoders =
         std::span(host.encoders).first(std::min<size_t>(host.encoderCount, host.encoders.size()));
-    return std::any_of(encoders.begin(), encoders.end(), [&video](const HostEncoder& encoder) {
-        return encoder.codec == video.codec && video.width <= encoder.maxWidth &&
-               video.height <= encoder.maxHeight;
+    const auto it = std::find_if(encoders.begin(), encoders.end(), [&](const HostEncoder& encoder) {
+        return encoder.codec == codec && width <= encoder.maxWidth && height <= encoder.maxHeight;
     });
+    return it != encoders.end() ? &(*it) : nullptr;
 }
 
 } // namespace
@@ -67,8 +68,22 @@ std::optional<VideoParams> pickVideo(const ViewerDescriptor& viewer,
         const uint32_t fps = std::min({host.refreshHz, entry.maxFps, viewer.displayRefreshHz});
         if (std::min(box.width, box.height) < SMALLEST_SIDE || fps == 0) continue;
         const Size size = fitInside(source, box);
-        const VideoParams video{entry.codec, size.width, size.height, fps};
-        if (canEncode(host, video)) return video;
+        const HostEncoder* const encoder = findEncoder(host, entry.codec, size.width, size.height);
+        if (encoder == nullptr) continue;
+
+        const bool hdr10 = host.hdrMode != HdrMode::Sdr && host.hdr10 && encoder->hdr10 &&
+                           entry.hdr10 && entry.codec == VideoCodec::Hevc;
+        VideoParams video;
+        video.codec = entry.codec;
+        video.width = size.width;
+        video.height = size.height;
+        video.fps = fps;
+        video.hdr10 = hdr10;
+        video.bitDepth = hdr10 ? 10U : 8U;
+        video.displayMode = host.displayMode;
+        video.virtualRefreshHz = host.virtualRefreshHz;
+        video.cursorChannel = viewer.cursor && host.cursorChannel;
+        return video;
     }
     return std::nullopt;
 }

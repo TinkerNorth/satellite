@@ -5,6 +5,8 @@
 #include "app/cast_media_bridge.h"
 #include "cast_loopback.h"
 #include "cast_webrtc_peer.h"
+#include "core/audio/audio_jitter.h"
+#include "core/audio/audio_resampler.h"
 #include "screen_host_fixture.h"
 
 #include <cstdlib>
@@ -363,12 +365,55 @@ void testCastWebRtcFlow() {
     peer.stop();
 }
 
+void testAudioJitterAndResamplerZeroAlloc() {
+    TEST("AudioJitterWindow out-of-order reordering and RationalResampler steady-state chunking "
+         "allocate zero heap bytes");
+    AudioJitterWindow jitter;
+    std::array<uint8_t, 128> pkt{};
+    pkt.fill(0x5A);
+
+    satellite::audio::RationalResampler up32to48;
+    up32to48.configure(32000, 48000, 2);
+    satellite::audio::RationalResampler down48to16;
+    down48to16.configure(48000, 16000, 1);
+
+    std::vector<int16_t> in32(size_t{640} * 2U, 1200);
+    std::vector<int16_t> in48(960, -900);
+    std::vector<int16_t> outStereo;
+    outStereo.reserve(4096);
+    std::vector<int16_t> outMono;
+    outMono.reserve(2048);
+
+    heapCalls = 0;
+    laneThread = LaneThread::Sender;
+    counting = true;
+    // Exercise in-order, out-of-order, gap concealment, and late packets
+    for (uint16_t base = 0; base < 200; base = static_cast<uint16_t>(base + 4)) {
+        (void)jitter.push(static_cast<uint16_t>(base + 1), pkt.data(), pkt.size());
+        (void)jitter.push(base, pkt.data(), pkt.size());
+        (void)jitter.push(static_cast<uint16_t>(base + 3), pkt.data(), pkt.size()); // gap at base+2
+        (void)jitter.push(static_cast<uint16_t>(base + 2), pkt.data(), pkt.size()); // late or fills
+    }
+    for (int i = 0; i < 100; ++i) {
+        outStereo.clear();
+        up32to48.process(in32.data(), 640, outStereo);
+        outMono.clear();
+        down48to16.process(in48.data(), 960, outMono);
+    }
+    counting = false;
+    laneThread = LaneThread::None;
+    EXPECT_TELLING(heapCalls == 0,
+                   heapCalls << " heap calls in AudioJitterWindow/RationalResampler");
+    EXPECT(!outStereo.empty() && !outMono.empty());
+}
+
 } // namespace
 
 int main() {
     if (sodium_init() < 0 || !netInit()) return 1;
     return satellite::test::runMain("test_screen_hot_threads", [] {
         testTheCount();
+        testAudioJitterAndResamplerZeroAlloc();
         testFullFlow();
         testCastWebRtcFlow();
     });
