@@ -486,7 +486,10 @@ if(WIN32)
                        "must be Authenticode-signed and installed under Program Files, or "
                        "Windows will not start it")
     endif()
-    set_source_files_properties(${SATELLITE_RC} PROPERTIES OBJECT_DEPENDS ${SATELLITE_MANIFEST})
+    set_source_files_properties(${SATELLITE_RC} PROPERTIES
+        OBJECT_DEPENDS ${SATELLITE_MANIFEST}
+        INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
 
     add_executable(satellite WIN32
         ${SATELLITE_CORE_SOURCES}
@@ -502,7 +505,6 @@ if(WIN32)
     # resolved via bare includes; add the windows platform dir to the search
     # path so net/*.cpp and adapters/*.cpp stay OS-agnostic.
     target_include_directories(satellite PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/windows
         ${CMAKE_CURRENT_BINARY_DIR}/generated
