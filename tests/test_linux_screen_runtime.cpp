@@ -258,7 +258,7 @@ void testVerifiedProcessSignalEscalation() {
     const pid_t child = ::fork();
     EXPECT(child >= 0);
     if (child == 0) {
-        ::signal(SIGTERM, SIG_IGN);
+        if (::signal(SIGTERM, SIG_IGN) == SIG_ERR) ::_exit(126);
         for (int i = 0; i < 600; ++i) ::pause();
         ::_exit(0);
     }
@@ -289,9 +289,10 @@ void testVerifiedProcessSignalEscalation() {
         EXPECT(sendVerifiedSignalToProcess(static_cast<int>(child), *startTicks, comm, SIGKILL));
         EXPECT_EQ(::waitpid(child, &status, 0), child);
     } else {
-        ::kill(child, SIGKILL);
-        int status = 0;
-        ::waitpid(child, &status, 0);
+        if (::kill(child, SIGKILL) == 0) {
+            int status = 0;
+            EXPECT_EQ(::waitpid(child, &status, 0), child);
+        }
     }
 }
 
