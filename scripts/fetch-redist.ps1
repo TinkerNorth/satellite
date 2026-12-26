@@ -89,12 +89,28 @@ foreach ($Item in $Redistributables) {
 
     Write-Host "[INFO] Downloading $($Item.Name)..."
     Write-Host "       $($Item.Url)"
-    try {
+    $MaxAttempts = 4
+    $DelaySec = 2
+    for ($Attempt = 1; $Attempt -le $MaxAttempts; $Attempt++) {
         $OldPref = $ProgressPreference
-        $ProgressPreference = 'SilentlyContinue'
-        Invoke-WebRequest -Uri $Item.Url -OutFile $Path -UseBasicParsing
-    } finally {
-        $ProgressPreference = $OldPref
+        try {
+            $ProgressPreference = 'SilentlyContinue'
+            Invoke-WebRequest -Uri $Item.Url -OutFile $Path -UseBasicParsing
+            break
+        } catch {
+            Remove-Item $Path -ErrorAction SilentlyContinue
+            $StatusCode = $null
+            if ($_.Exception.Response) {
+                try { $StatusCode = [int]$_.Exception.Response.StatusCode } catch {}
+            }
+            $PermanentClientError = ($null -ne $StatusCode) -and ($StatusCode -ge 400) -and ($StatusCode -lt 500) -and ($StatusCode -ne 408) -and ($StatusCode -ne 429)
+            if ($PermanentClientError -or $Attempt -eq $MaxAttempts) { throw }
+            Write-Host "[WARN] Download attempt $Attempt/$MaxAttempts failed ($($_.Exception.Message)); retrying in ${DelaySec}s..."
+            Start-Sleep -Seconds $DelaySec
+            $DelaySec *= 2
+        } finally {
+            $ProgressPreference = $OldPref
+        }
     }
 
     $Actual = (Get-FileHash $Path -Algorithm SHA256).Hash.ToLower()

@@ -1054,8 +1054,8 @@ static void test_motion_support_matrix() {
 static void test_rumble_worker_xbox() {
     TEST("output worker — XUSB SET_STATE packets surface as rumble callbacks");
     FakeProvisioner prov;
-    HidMaestroAdapter adapter(prov, prov.log);
     CallbackSink sink;
+    HidMaestroAdapter adapter(prov, prov.log);
     sink.install(adapter);
     EXPECT(adapter.ensureBusOpen());
     EXPECT(adapter.pluginDevice(1, GamepadIdentity::Xbox));
@@ -1076,8 +1076,8 @@ static void test_rumble_worker_xbox() {
 static void test_rumble_and_lightbar_worker_ds4() {
     TEST("output worker — DS4 0x05 packets surface rumble + lightbar");
     FakeProvisioner prov;
-    HidMaestroAdapter adapter(prov, prov.log);
     CallbackSink sink;
+    HidMaestroAdapter adapter(prov, prov.log);
     sink.install(adapter);
     EXPECT(adapter.ensureBusOpen());
     EXPECT(adapter.pluginDevice(2, GamepadIdentity::DS4));
@@ -1177,8 +1177,8 @@ static void test_composite_plug_hooks() {
     TEST("composite plug hooks fire once, in order, for an audio persona");
     {
         FakeProvisioner prov;
-        HidMaestroAdapter adapter(prov, prov.log, audioOn());
         std::vector<std::string> events;
+        HidMaestroAdapter adapter(prov, prov.log, audioOn());
         adapter.setCompositePlugHooks([&] { events.push_back("before"); },
                                       [&] { events.push_back("after"); });
         EXPECT(adapter.ensureBusOpen());
@@ -1193,8 +1193,8 @@ static void test_composite_plug_hooks() {
     TEST("no hooks for an identity that has no audio persona");
     {
         FakeProvisioner prov;
-        HidMaestroAdapter adapter(prov, prov.log, audioOn());
         int calls = 0;
+        HidMaestroAdapter adapter(prov, prov.log, audioOn());
         adapter.setCompositePlugHooks([&] { calls++; }, [&] { calls++; });
         EXPECT(adapter.ensureBusOpen());
         EXPECT(adapter.pluginDevice(1, GamepadIdentity::Xbox));
@@ -1205,8 +1205,8 @@ static void test_composite_plug_hooks() {
     TEST("no hooks when the audio setting is off");
     {
         FakeProvisioner prov;
-        HidMaestroAdapter adapter(prov, prov.log, [] { return false; });
         int calls = 0;
+        HidMaestroAdapter adapter(prov, prov.log, [] { return false; });
         adapter.setCompositePlugHooks([&] { calls++; }, [&] { calls++; });
         EXPECT(adapter.ensureBusOpen());
         EXPECT(adapter.pluginDevice(1, GamepadIdentity::DualSense));
@@ -1220,9 +1220,9 @@ static void test_composite_plug_hooks() {
         // the watch would have it restore against a device that never moved.
         FakeProvisioner prov;
         prov.failAudioProvision = true;
-        HidMaestroAdapter adapter(prov, prov.log, audioOn());
         int before = 0;
         int after = 0;
+        HidMaestroAdapter adapter(prov, prov.log, audioOn());
         adapter.setCompositePlugHooks([&] { before++; }, [&] { after++; });
         EXPECT(adapter.ensureBusOpen());
         EXPECT(adapter.pluginDevice(1, GamepadIdentity::DualSense));
@@ -1276,8 +1276,8 @@ static void test_audio_provision_failure_falls_back() {
 static void test_speaker_ring_to_callback() {
     TEST("speaker ring -> backend callback: PCM arrives with the frames intact");
     FakeProvisioner prov;
-    HidMaestroAdapter adapter(prov, prov.log, audioOn());
     AudioSink sink;
+    HidMaestroAdapter adapter(prov, prov.log, audioOn());
     sink.install(adapter);
     EXPECT(adapter.ensureBusOpen());
     EXPECT(adapter.pluginDevice(1, GamepadIdentity::DualSense));
@@ -1310,8 +1310,8 @@ static void test_speaker_ring_to_callback() {
 static void test_haptic_ring_to_callback() {
     TEST("haptic ring -> its own callback: the lanes arrive intact and apart from the speaker");
     FakeProvisioner prov;
-    HidMaestroAdapter adapter(prov, prov.log, audioOn());
     AudioSink sink;
+    HidMaestroAdapter adapter(prov, prov.log, audioOn());
     sink.install(adapter);
     EXPECT(adapter.ensureBusOpen());
     EXPECT(adapter.pluginDevice(1, GamepadIdentity::DualSense));
@@ -1363,8 +1363,8 @@ static void test_speaker_rate_conversion() {
     TEST("a 32 kHz persona is resampled to the wire rate before the callback");
     FakeProvisioner prov;
     prov.speakerRateHz = 32000;
-    HidMaestroAdapter adapter(prov, prov.log, audioOn());
     AudioSink sink;
+    HidMaestroAdapter adapter(prov, prov.log, audioOn());
     sink.install(adapter);
     EXPECT(adapter.ensureBusOpen());
     EXPECT(adapter.pluginDevice(1, GamepadIdentity::DS4));
@@ -1462,8 +1462,8 @@ static void test_mic_rate_conversion() {
 static void test_mic_led_from_output_ring() {
     TEST("output worker — a DS5 mute-lamp write surfaces as a mic-LED callback");
     FakeProvisioner prov;
-    HidMaestroAdapter adapter(prov, prov.log, audioOn());
     AudioSink sink;
+    HidMaestroAdapter adapter(prov, prov.log, audioOn());
     sink.install(adapter);
     EXPECT(adapter.ensureBusOpen());
     EXPECT(adapter.pluginDevice(3, GamepadIdentity::DualSense));
@@ -1507,10 +1507,10 @@ static void test_mic_led_from_output_ring() {
 static void test_speaker_ring_concurrent_producer() {
     TEST("a concurrent producer never yields a torn batch to the drain worker");
     FakeProvisioner prov;
-    HidMaestroAdapter adapter(prov, prov.log, audioOn());
-
     std::atomic<int> torn{0};
     std::atomic<int> seen{0};
+    HidMaestroAdapter adapter(prov, prov.log, audioOn());
+
     adapter.setSpeakerAudioCallback([&](uint32_t, const int16_t* pcm, size_t frames) {
         // Every batch is written as a constant value repeated, so a torn read
         // shows up as two different values inside one callback.
@@ -1549,8 +1549,8 @@ static void test_speaker_ring_concurrent_producer() {
 static void test_audio_workers_stop_with_the_pad() {
     TEST("unplug tears down the audio worker and forgets the endpoints");
     FakeProvisioner prov;
-    HidMaestroAdapter adapter(prov, prov.log, audioOn());
     AudioSink sink;
+    HidMaestroAdapter adapter(prov, prov.log, audioOn());
     sink.install(adapter);
     EXPECT(adapter.ensureBusOpen());
     EXPECT(adapter.pluginDevice(1, GamepadIdentity::DualSense));
@@ -2134,8 +2134,8 @@ static void test_a_refused_pad_relays_nothing_from_its_rings() {
     TEST("version: a refused pad's output ring reaches the client no more: rumble published "
          "after the refusal is not delivered");
     FakeProvisioner prov;
-    HidMaestroAdapter adapter(prov, prov.log);
     CallbackSink sink;
+    HidMaestroAdapter adapter(prov, prov.log);
     sink.install(adapter);
     EXPECT(adapter.ensureBusOpen());
     EXPECT(adapter.pluginDevice(1, GamepadIdentity::Xbox));
@@ -2148,8 +2148,8 @@ static void test_a_refused_pad_relays_nothing_from_its_rings() {
 
     TEST("version: a refused composite pad's speaker ring reaches the client no more");
     FakeProvisioner audioProv;
-    HidMaestroAdapter audioAdapter(audioProv, audioProv.log, audioOn());
     AudioSink audio;
+    HidMaestroAdapter audioAdapter(audioProv, audioProv.log, audioOn());
     audio.install(audioAdapter);
     EXPECT(audioAdapter.ensureBusOpen());
     EXPECT(audioAdapter.pluginDevice(1, GamepadIdentity::DualSense));
@@ -2273,9 +2273,9 @@ static void test_a_composite_refused_at_plug_still_restores_the_default_endpoint
     prov.editVersion = [](fx::VersionImage& image) {
         fx::putU64(image, VERSION_IDENTITY_TAG_OFFSET, FOREIGN_TAG);
     };
-    HidMaestroAdapter adapter(prov, prov.log, audioOn());
     int before = 0;
     int after = 0;
+    HidMaestroAdapter adapter(prov, prov.log, audioOn());
     adapter.setCompositePlugHooks([&] { before++; }, [&] { after++; });
     EXPECT(adapter.ensureBusOpen());
     EXPECT(!adapter.pluginDevice(1, GamepadIdentity::DualSense));
@@ -2287,8 +2287,8 @@ static void test_a_held_pad_still_delivers_its_output() {
     TEST("version: a held pad's section is still its own, so its rumble is delivered");
     FakeProvisioner prov;
     prov.editVersion = [](fx::VersionImage& image) { fx::eraseDriverHalf(image); };
-    HidMaestroAdapter adapter(prov, prov.log);
     CallbackSink sink;
+    HidMaestroAdapter adapter(prov, prov.log);
     sink.install(adapter);
     EXPECT(adapter.ensureBusOpen());
     EXPECT(adapter.pluginDevice(1, GamepadIdentity::Xbox));
