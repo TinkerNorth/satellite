@@ -45,7 +45,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake pkg-config \
+            build-essential cmake ninja-build pkg-config \
             libsodium-dev libcurl4-openssl-dev libopus-dev \
             libayatana-appindicator3-dev libgtk-3-dev
 
@@ -61,16 +61,20 @@ jobs:
           # why, are in the config file.
           config-file: ./.github/codeql/codeql-config.yml
 
-      # The release preset every Linux lane builds with. Bound `-j`: CodeQL's
-      # extractor multiplies per-compile memory, and an unbounded `-j` reads
-      # the host core count rather than the runner's share and OOM-kills it
-      # (SIGTERM / exit 143). Only the `satellite` target: it compiles every
-      # core/net/adapters/platform source CodeQL analyzes, without the test
-      # executables that compile those sources again.
+      # CodeQL extracts the C++ AST during compilation and does not analyze
+      # backend optimization or LTO machine code. Keeping -DNDEBUG preserves
+      # the exact Release preprocessor graph while -O0 and IPO=OFF avoid GCC
+      # optimization/LTO memory spikes, letting the extractor safely use all
+      # runner cores without ccache (which would hide compilations from CodeQL).
+      # Only the `satellite` target: it compiles every core/net/adapters/platform
+      # source CodeQL analyzes, without the test executables that compile those
+      # sources again.
       - name: Build (preset release, tray enabled)
         run: |
-          cmake --preset release
-          cmake --build --preset release --target satellite -j 2
+          cmake --preset release -G Ninja \
+            -DSATELLITE_ENABLE_IPO=OFF \
+            -DCMAKE_CXX_FLAGS_RELEASE="-O0 -DNDEBUG"
+          cmake --build --preset release --target satellite -j "$(nproc)"
 
       # Analysed in full, uploaded filtered: CodeQL ignores paths-ignore for a
       # compiled language, so the vendored components' results are dropped

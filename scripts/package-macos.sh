@@ -32,8 +32,18 @@ build() {
     if [ -n "${SATELLITE_VERSION:-}" ]; then
         release_args=(-DSATELLITE_RELEASE_VERSION="${SATELLITE_VERSION#v}")
     fi
+    local launcher_args=()
+    if [ -n "${CMAKE_C_COMPILER_LAUNCHER:-}" ]; then
+        launcher_args+=(-DCMAKE_C_COMPILER_LAUNCHER="${CMAKE_C_COMPILER_LAUNCHER}")
+    fi
+    if [ -n "${CMAKE_CXX_COMPILER_LAUNCHER:-}" ]; then
+        launcher_args+=(-DCMAKE_CXX_COMPILER_LAUNCHER="${CMAKE_CXX_COMPILER_LAUNCHER}")
+    fi
+    if [ -n "${CMAKE_OBJCXX_COMPILER_LAUNCHER:-}" ]; then
+        launcher_args+=(-DCMAKE_OBJCXX_COMPILER_LAUNCHER="${CMAKE_OBJCXX_COMPILER_LAUNCHER}")
+    fi
     echo "=== Configure (preset package) ==="
-    cmake --preset package "${release_args[@]+"${release_args[@]}"}" \
+    cmake --preset package "${release_args[@]+"${release_args[@]}"}" "${launcher_args[@]+"${launcher_args[@]}"}" \
         -DSATELLITE_SENTRY_DSN="${SATELLITE_SENTRY_DSN:-}"
     echo "=== Build ==="
     cmake --build --preset package --target satellite -j "$(sysctl -n hw.ncpu)"

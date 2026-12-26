@@ -41,18 +41,46 @@ command -v python3 >/dev/null 2>&1 || python=python
 tidydb="${build}/tidy"
 mkdir -p "${tidydb}"
 files="$("${python}" scripts/tidy-db.py "${db}" "${tidydb}/compile_commands.json")"
-count="$(printf '%s\n' "${files}" | grep -c .)"
+if [ -n "${TIDY_SHARD:-}" ]; then
+    files="$(printf '%s\n' "${files}" | "${python}" scripts/tidy-cache.py shard "${TIDY_SHARD}")"
+fi
+total="$(printf '%s\n' "${files}" | grep -c . || true)"
 jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
-echo "clang-tidy ${got} over ${count} translation units (${jobs} at a time)"
+
+plan_json=""
+to_check="${files}"
+if [ -n "${TIDY_CACHE_DIR:-}" ] && [ "${total}" -gt 0 ]; then
+    mkdir -p "${TIDY_CACHE_DIR}"
+    plan_json="${tidydb}/cache-plan.json"
+    to_check="$(printf '%s\n' "${files}" | "${python}" scripts/tidy-cache.py plan \
+        "${db}" "${tidydb}/compile_commands.json" "${TIDY_CACHE_DIR}" \
+        "${got}" "${extra[*]+"${extra[*]}"}" "${jobs}" "${plan_json}")"
+fi
+count="$(printf '%s\n' "${to_check}" | grep -c . || true)"
+cached=$((total - count))
+shard_note=""
+if [ -n "${TIDY_SHARD:-}" ]; then
+    shard_note=" [shard ${TIDY_SHARD}]"
+fi
+if [ -n "${TIDY_CACHE_DIR:-}" ]; then
+    echo "clang-tidy ${got}${shard_note}: ${total} translation units (${cached} cached, ${count} to check, ${jobs} at a time)"
+else
+    echo "clang-tidy ${got}${shard_note} over ${count} translation units (${jobs} at a time)"
+fi
 # TIDY_EXPORT_FIXES=<dir> also writes each unit's suggested fixes there, as
 # clang-apply-replacements reads them.
-if [ -n "${TIDY_EXPORT_FIXES:-}" ]; then
-    mkdir -p "${TIDY_EXPORT_FIXES}"
-    export TIDY_EXPORT_FIXES TIDYDB="${tidydb}" TIDY_EXTRA="${extra[*]+"${extra[*]}"}"
-    printf '%s\n' "${files}" | tr '\n' '\0' | xargs -0 -P "${jobs}" -n 1 sh -c \
-        'clang-tidy -p "${TIDYDB}" --quiet --warnings-as-errors="*" --export-fixes="${TIDY_EXPORT_FIXES}/$(echo "$1" | tr / _).yaml" ${TIDY_EXTRA} "$1"' _
-else
-    printf '%s\n' "${files}" | tr '\n' '\0' | xargs -0 -P "${jobs}" -n 1 \
-        clang-tidy -p "${tidydb}" --quiet --warnings-as-errors='*' "${extra[@]+"${extra[@]}"}"
+if [ "${count}" -gt 0 ]; then
+    if [ -n "${TIDY_EXPORT_FIXES:-}" ]; then
+        mkdir -p "${TIDY_EXPORT_FIXES}"
+        export TIDY_EXPORT_FIXES TIDYDB="${tidydb}" TIDY_EXTRA="${extra[*]+"${extra[*]}"}"
+        printf '%s\n' "${to_check}" | tr '\n' '\0' | xargs -0 -P "${jobs}" -n 1 sh -c \
+            'clang-tidy -p "${TIDYDB}" --quiet --warnings-as-errors="*" --export-fixes="${TIDY_EXPORT_FIXES}/$(echo "$1" | tr / _).yaml" ${TIDY_EXTRA} "$1"' _
+    else
+        printf '%s\n' "${to_check}" | tr '\n' '\0' | xargs -0 -P "${jobs}" -n 1 \
+            clang-tidy -p "${tidydb}" --quiet --warnings-as-errors='*' "${extra[@]+"${extra[@]}"}"
+    fi
 fi
-echo "clang-tidy ${got}: OK"
+if [ -n "${plan_json}" ]; then
+    "${python}" scripts/tidy-cache.py record "${TIDY_CACHE_DIR}" "${plan_json}"
+fi
+echo "clang-tidy ${got}${shard_note}: OK"

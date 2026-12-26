@@ -1,9 +1,9 @@
 name: Windows MSVC CI
 
 # The shipping Windows build, on every pull request: what release.yml's
-# windows job builds and packages, through the same preset and the same
-# scripts, minus the signing secrets. MSVC unlocks control-flow-integrity
-# mitigations GCC/binutils MinGW cannot emit:
+# windows job builds and packages, through the same hardened MSVC + vcpkg
+# configuration and the same scripts, minus the signing secrets. MSVC unlocks
+# control-flow-integrity mitigations GCC/binutils MinGW cannot emit:
 #   /guard:cf   Control Flow Guard      (forward-edge CFI: validates indirect calls)
 #   /CETCOMPAT  Intel CET shadow stack  (backward-edge CFI: validates returns / ROP)
 #   /Qspectre   Spectre v1 mitigations
@@ -11,11 +11,11 @@ name: Windows MSVC CI
 # builtin-baseline, so their CRT linkage matches the app's /MT
 # (MSVC_RUNTIME_LIBRARY MultiThreaded in CMakeLists.txt).
 #
-# After the build and its checks, the installer job compiles
-# SatelliteSetup.exe with scripts/build-installer.ps1 and runs the silent
-# install, launch, repair and uninstall round-trip on it, then rebuilds
+# After the build and its checks, the installer steps compile
+# SatelliteSetup.exe with scripts/build-installer.ps1 and run the silent
+# install, launch, repair and uninstall round-trip on it, then rebuild
 # satellite.exe with -DSATELLITE_UIACCESS=ON (what a signed release ships)
-# and compiles that installer too, to inspect: an unsigned uiAccess
+# and compile that installer too, to inspect: an unsigned uiAccess
 # executable does not start, so that one is checked, not run.
 
 on:
@@ -41,11 +41,19 @@ jobs:
       # warm run restores static OpenSSL and sentry-native instead of
       # building them from source.
       VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}\vcpkg-bincache,readwrite
+      CCACHE_MAXSIZE: 300M
+      CCACHE_COMPRESSION: "true"
+      CCACHE_NOHASHDIR: "true"
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Set up MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
 
       # ImageVersion is in the cache key because a runner-image update can
       # bump MSVC, which changes vcpkg's ABI hashes: under a fixed key the
@@ -53,11 +61,14 @@ jobs:
       # never saved, since actions/cache does not update an existing key).
       # vcpkg.json carries the baseline, so a baseline bump changes the key
       # too. The directory must exist before vcpkg first writes into it.
-      - name: Prepare vcpkg binary cache
+      - name: Prepare caches
         shell: pwsh
         run: |
+          $ccacheDir = Join-Path $env:RUNNER_TEMP "ccache"
           New-Item -ItemType Directory -Force vcpkg-bincache | Out-Null
+          New-Item -ItemType Directory -Force $ccacheDir | Out-Null
           Add-Content $env:GITHUB_ENV "IMAGE_VERSION=$env:ImageVersion"
+          Add-Content $env:GITHUB_ENV "CCACHE_DIR=$ccacheDir"
 
       - name: Restore vcpkg binary cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -70,19 +81,50 @@ jobs:
           restore-keys: |
             vcpkg-bin-${{ runner.os }}-
 
+      - name: Restore ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\ccache
+          key: ccache-msvc-${{ env.IMAGE_VERSION }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'vcpkg.json', 'src/**', 'tests/**', 'tools/**') }}
+          restore-keys: |
+            ccache-msvc-${{ env.IMAGE_VERSION }}-
+
+      - name: Install checksummed ccache
+        shell: pwsh
+        env:
+          CCACHE_VERSION: "4.14.4"
+          # ccache-4.14.4-windows-x86_64.zip, from GitHub release v4.14.4.
+          CCACHE_SHA256: "e3084bd3660319dd27d561edb95e33a926b11ca1617985ea50ed8a2ec24fe80e"
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = Join-Path $env:RUNNER_TEMP "ccache.zip"
+          $dir = Join-Path $env:RUNNER_TEMP "ccache-bin"
+          Invoke-WebRequest -Uri "https://github.com/ccache/ccache/releases/download/v$($env:CCACHE_VERSION)/ccache-$($env:CCACHE_VERSION)-windows-x86_64.zip" -OutFile $zip
+          $got = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+          if ($got -ne $env:CCACHE_SHA256) { throw "ccache SHA-256 mismatch: got $got, expected $($env:CCACHE_SHA256)" }
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          $exeDir = (Get-ChildItem -Path $dir -Filter ccache.exe -Recurse | Select-Object -First 1).DirectoryName
+          if (-not $exeDir) { throw "ccache.exe not found in extracted archive" }
+          Add-Content -Path $env:GITHUB_PATH -Value $exeDir
+          & (Join-Path $exeDir "ccache.exe") --version | Select-Object -First 1
+
       - name: Check out vcpkg at the manifest's baseline
         shell: pwsh
         run: ./scripts/setup-vcpkg.ps1
 
-      - name: Configure (MSVC + vcpkg static, hardened release)
+      - name: Configure (MSVC + vcpkg static + Ninja, hardened release)
         shell: pwsh
         run: |
-          $generator = ./scripts/windows-vs-generator.ps1
-          cmake --preset windows-msvc -G $generator
+          cmake --preset windows-msvc-ninja `
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache `
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
       - name: Build (Release + LTCG)
         shell: pwsh
-        run: cmake --build --preset windows-msvc
+        run: |
+          ccache -z
+          cmake --build --preset windows-msvc-ninja -j $env:NUMBER_OF_PROCESSORS
+          ccache -s
 
       # Libraries and compilers choose code by processor, and runs land on different ones.
       - name: Name the processor
@@ -94,7 +136,7 @@ jobs:
         env:
           SATELLITE_TEST_CPU_HAS_AES: "1"
         shell: pwsh
-        run: ctest --preset windows-msvc
+        run: ctest --preset windows-msvc-ninja -j $env:NUMBER_OF_PROCESSORS
 
       - name: Verify satellite.exe was produced
         shell: pwsh
@@ -182,15 +224,17 @@ jobs:
           if-no-files-found: error
 
       # What a signed release builds: satellite.exe requesting uiAccess and
-      # the installer compiled with /DUiAccess=1. Only the link of
-      # satellite.exe reruns. Neither can run unsigned, so the check is that
-      # both build and that the executable carries the request.
+      # the installer compiled with /DUiAccess=1. Only the manifest/resource
+      # and link of satellite.exe rerun. Neither can run unsigned, so the check
+      # is that both build and that the executable carries the request.
       - name: Rebuild satellite.exe with SATELLITE_UIACCESS=ON
         shell: pwsh
         run: |
-          $generator = ./scripts/windows-vs-generator.ps1
-          cmake --preset windows-msvc -G $generator -DSATELLITE_UIACCESS=ON
-          cmake --build --preset windows-msvc --target satellite
+          cmake --preset windows-msvc-ninja `
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache `
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache `
+            -DSATELLITE_UIACCESS=ON
+          cmake --build --preset windows-msvc-ninja --target satellite -j $env:NUMBER_OF_PROCESSORS
           $exe = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path satellite.exe).Path))
           if (-not $exe.Contains('uiAccess="true"')) { throw 'satellite.exe does not carry uiAccess="true"' }
 

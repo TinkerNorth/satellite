@@ -104,8 +104,19 @@ if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
 foreach ($stale in @('helper/hidmaestro/bin', 'helper/hidmaestro/obj')) {
     if (Test-Path $stale) { Remove-Item -Recurse -Force $stale }
 }
-& dotnet publish helper/hidmaestro/satellite-hm-helper.csproj -c Release
-if ($LASTEXITCODE -ne 0) { throw 'dotnet publish helper\hidmaestro failed' }
+# Visual Studio developer shells (vcvars / ilammy/msvc-dev-cmd) export
+# Platform=x64, which MSBuild picks up and uses to move the publish tree
+# under bin/x64/Release/... instead of bin/Release/... (where this script,
+# verify-helper-sdk.ps1 and installer.iss expect it).
+$hadPlatform = Test-Path Env:Platform
+$savedPlatform = $env:Platform
+try {
+    Remove-Item Env:Platform -ErrorAction SilentlyContinue
+    & dotnet publish helper/hidmaestro/satellite-hm-helper.csproj -c Release
+    if ($LASTEXITCODE -ne 0) { throw 'dotnet publish helper\hidmaestro failed' }
+} finally {
+    if ($hadPlatform) { $env:Platform = $savedPlatform }
+}
 if (-not (Test-Path 'helper/hidmaestro/bin/Release/net10.0-windows10.0.26100.0/win-x64/publish/satellite-hm-helper.exe')) {
     throw 'dotnet publish did not produce satellite-hm-helper.exe'
 }

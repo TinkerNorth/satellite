@@ -19,7 +19,7 @@ case "${1:-}" in
         apt-get update
         apt-get install -y --no-install-recommends \
             git ca-certificates \
-            build-essential cmake pkg-config curl \
+            build-essential cmake ninja-build ccache pkg-config curl \
             libsodium-dev libssl-dev libcurl4-openssl-dev libopus-dev \
             libayatana-appindicator3-dev libgtk-3-dev libnotify-dev \
             dpkg-dev fakeroot file gzip lintian python3
@@ -27,10 +27,10 @@ case "${1:-}" in
     rpm)
         dnf -y install --setopt=install_weak_deps=False \
             git-core ca-certificates \
-            gcc-c++ cmake make pkgconf-pkg-config rpm-build \
+            gcc-c++ cmake ninja-build ccache make pkgconf-pkg-config rpm-build \
             libsodium-devel openssl-devel libcurl-devel opus-devel \
             gtk3-devel libayatana-appindicator-gtk3-devel libnotify-devel \
-            gzip cpio gawk diffutils procps-ng python3
+            gzip tar cpio gawk diffutils procps-ng python3
         dnf -y install --allowerasing curl
         ;;
     appimage)
@@ -41,7 +41,7 @@ case "${1:-}" in
         "${sudo_cmd[@]}" apt-get update
         "${sudo_cmd[@]}" apt-get install -y --no-install-recommends \
             git ca-certificates \
-            build-essential cmake pkg-config curl \
+            build-essential cmake ninja-build ccache pkg-config curl \
             libsodium-dev libssl-dev libcurl4-openssl-dev libopus-dev \
             libayatana-appindicator3-dev libgtk-3-dev libnotify-dev \
             file imagemagick python3

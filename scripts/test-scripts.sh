@@ -10,4 +10,5 @@ cd "$(dirname "$0")/.."
 # No __pycache__ beside the scripts: the source tree stays clean.
 export PYTHONDONTWRITEBYTECODE=1
 python3 -m unittest discover -s scripts -p 'filter_sarif_test.py' -t scripts
+python3 -m unittest discover -s scripts -p 'tidy_cache_test.py' -t scripts
 bash scripts/test-tools.sh

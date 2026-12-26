@@ -46,7 +46,16 @@ echo "==> satellite ${version} AppImage (x86_64)"
 # builds with. SATELLITE_SENTRY_DSN is empty unless release.yml exported it
 # from the repository secret, so a hand-run produces a build that cannot
 # transmit.
-cmake --preset package "${release_args[@]}" -DSATELLITE_PACKAGE_FORMAT= \
+launcher_args=()
+if [ -n "${CMAKE_C_COMPILER_LAUNCHER:-}" ]; then
+    launcher_args+=(-DCMAKE_C_COMPILER_LAUNCHER="${CMAKE_C_COMPILER_LAUNCHER}")
+fi
+if [ -n "${CMAKE_CXX_COMPILER_LAUNCHER:-}" ]; then
+    launcher_args+=(-DCMAKE_CXX_COMPILER_LAUNCHER="${CMAKE_CXX_COMPILER_LAUNCHER}")
+fi
+
+cmake --preset package "${release_args[@]+"${release_args[@]}"}" "${launcher_args[@]+"${launcher_args[@]}"}" \
+    -DSATELLITE_PACKAGE_FORMAT= \
     -DSATELLITE_SENTRY_DSN="${SATELLITE_SENTRY_DSN:-}"
 cmake --build --preset package --target satellite -j "${SATELLITE_JOBS:-$(nproc)}"
 

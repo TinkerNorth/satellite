@@ -92,6 +92,20 @@
         "VCPKG_TARGET_TRIPLET": "x64-windows-static",
         "VCPKG_INSTALLED_DIR": "${sourceDir}/build-msvc/vcpkg_installed"
       }
+    },
+    {
+      "name": "windows-msvc-ninja",
+      "displayName": "Windows (MSVC + vcpkg + Ninja, hardened release)",
+      "description": "The same hardened MSVC + vcpkg static Release configuration as windows-msvc, driven through Ninja so CI builds across all cores without MSBuild per-project overhead and caches non-LTCG objects with ccache. Run inside an x64 Visual Studio developer shell.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-msvc",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_COMPILE_WARNING_AS_ERROR": "ON",
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_TARGET_TRIPLET": "x64-windows-static",
+        "VCPKG_INSTALLED_DIR": "${sourceDir}/build-msvc/vcpkg_installed"
+      }
     }
   ],
   "buildPresets": [
@@ -124,6 +138,10 @@
       "name": "windows-msvc",
       "configurePreset": "windows-msvc",
       "configuration": "Release"
+    },
+    {
+      "name": "windows-msvc-ninja",
+      "configurePreset": "windows-msvc-ninja"
     }
   ],
   "testPresets": [
@@ -175,6 +193,16 @@
       "name": "windows-msvc",
       "configurePreset": "windows-msvc",
       "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "timeout": 120
+      }
+    },
+    {
+      "name": "windows-msvc-ninja",
+      "configurePreset": "windows-msvc-ninja",
       "output": {
         "outputOnFailure": true
       },

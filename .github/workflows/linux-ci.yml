@@ -14,12 +14,14 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  ci:
-    name: Build, test, lint, format (linux)
+  build:
+    name: Build and test (linux)
     runs-on: ubuntu-24.04
-    # Runners differ. December 2026: 15 and 25 minutes for two runs on main, of which the
-    # build 8 and 14 and clang-tidy 6 and 11.
     timeout-minutes: 40
+    env:
+      CCACHE_MAXSIZE: 250M
+      CCACHE_COMPRESSION: "true"
+      CCACHE_NOHASHDIR: "true"
 
     steps:
       - name: Checkout code
@@ -29,59 +31,52 @@ jobs:
 
       - name: Install dependencies
         run: |
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake pkg-config \
+            build-essential cmake ninja-build ccache pkg-config \
             libsodium-dev libssl-dev libcurl4-openssl-dev libopus-dev \
             libayatana-appindicator3-dev libgtk-3-dev libnotify-dev
+
+      - name: Restore ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-linux-ubuntu24-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'src/**', 'tests/**', 'tools/**') }}
+          restore-keys: |
+            ccache-linux-ubuntu24-
 
       - name: Tool versions
         run: |
           cmake --version
           g++ --version | head -1
+          ccache --version | head -1
           pkg-config --modversion libsodium
           pkg-config --modversion opus
           pkg-config --modversion ayatana-appindicator3-0.1
           pkg-config --modversion gtk+-3.0
 
-      # The gate lives in scripts/check-format.sh, which installs the
-      # clang-format scripts/tools.sh pins (hash-checked PyPI wheels), so the
-      # three CI workflows and both ci-local scripts run one formatter over
-      # one file set.
-      - name: clang-format (check only)
-        run: bash scripts/check-format.sh
-
-      # Compiler-independent architecture gate: src/core stays std+intra-core+
-      # nlohmann-only, and net/adapters never name a platform/<os>/ path.
-      - name: Core purity gate
-        run: bash scripts/check_core_purity.sh
-
-      # The scripts' own unit tests (the shared SARIF filter's), as
-      # scripts/ci-local.sh runs them.
-      - name: Script tests
-        run: bash scripts/test-scripts.sh
-
       # The configure line (Release + warnings-as-errors) lives in
       # CMakePresets.json (preset release) so this workflow, macos-ci.yml,
       # scripts/build.sh and scripts/ci-local.sh run the identical build.
-      - name: Configure (preset release, tray enabled)
-        run: cmake --preset release
+      - name: Configure (preset release + Ninja, tray enabled)
+        run: |
+          cmake --preset release -G Ninja \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
       # Bound -j: bare `-j` oversubscribes and OOM-kills hosted runners (exit 143).
       - name: Build (tray enabled)
-        run: cmake --build --preset release -j "$(nproc)"
-
-      # clang-tidy 23.1.4 (pinned in scripts/tools.sh) with the shared
-      # .clang-tidy over every first-party translation unit this lane
-      # configured; any finding fails the job.
-      - name: clang-tidy
-        run: bash scripts/check-tidy.sh build
+        run: |
+          ccache -z
+          cmake --build --preset release -j "$(nproc)"
+          ccache -s
 
       - name: Run tests
         # The runner has AES, so a skipped AES-256-GCM vector fails the run.
         env:
           SATELLITE_TEST_CPU_HAS_AES: "1"
-        run: ctest --preset release
+        run: ctest --preset release -j "$(nproc)"
 
       # The unprivileged ctest pass above skips uinput_smoke (it cannot open
       # the event nodes it creates). This lane runs the binary directly as
@@ -107,11 +102,105 @@ jobs:
           # A missing binary is a failed lane, not a warning annotation.
           if-no-files-found: error
 
+  # Runs beside the build, like windows-ci.yml: clang-tidy reads only the
+  # compile database that configure writes. Sharded 2-way with a dependency-
+  # hashed per-TU pass cache.
+  lint:
+    name: Lint and format (linux, ${{ matrix.shard }}/2)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Record runner image version
+        run: echo "IMAGE_VERSION=${ImageVersion:-ubuntu-24.04}" >> "$GITHUB_ENV"
+
+      - name: Restore pinned tool venvs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/tools
+          key: tools-${{ runner.os }}-${{ env.IMAGE_VERSION }}-${{ hashFiles('scripts/tools.sh') }}
+
+      # The gate lives in scripts/check-format.sh, which installs the
+      # clang-format scripts/tools.sh pins (hash-checked PyPI wheels), so the
+      # three CI workflows and both ci-local scripts run one formatter over
+      # one file set.
+      - name: clang-format (check only)
+        if: matrix.shard == 1
+        run: bash scripts/check-format.sh
+
+      # Compiler-independent architecture gate: src/core stays std+intra-core+
+      # nlohmann-only, and net/adapters never name a platform/<os>/ path.
+      - name: Core purity gate
+        if: matrix.shard == 1
+        run: bash scripts/check_core_purity.sh
+
+      # The scripts' own unit tests (the shared SARIF filter's and tidy cache's),
+      # as scripts/ci-local.sh runs them.
+      - name: Script tests
+        if: matrix.shard == 1
+        run: bash scripts/test-scripts.sh
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config \
+            libsodium-dev libssl-dev libcurl4-openssl-dev libopus-dev \
+            libayatana-appindicator3-dev libgtk-3-dev libnotify-dev
+
+      - name: Configure (preset release + Ninja, tray enabled)
+        run: cmake --preset release -G Ninja
+
+      - name: Restore clang-tidy pass cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/tidy-cache
+          key: tidy-linux-s${{ matrix.shard }}-${{ hashFiles('.clang-tidy', 'scripts/tools.sh', 'CMakeLists.txt', 'src/**', 'tests/**', 'tools/**') }}
+          restore-keys: |
+            tidy-linux-s${{ matrix.shard }}-
+
+      # clang-tidy 23.1.4 (pinned in scripts/tools.sh) with the shared
+      # .clang-tidy over every first-party translation unit this lane
+      # configured; any finding fails the job.
+      - name: clang-tidy (shard ${{ matrix.shard }}/2)
+        env:
+          TIDY_SHARD: "${{ matrix.shard }}/2"
+          TIDY_CACHE_DIR: ${{ runner.temp }}/tidy-cache
+        run: bash scripts/check-tidy.sh build
+
+  # The check main's protection asks for by name: both jobs above, and neither skipped.
+  ci:
+    name: Build, test, lint, format (linux)
+    needs: [build, lint]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Both jobs passed
+        env:
+          BUILD: ${{ needs.build.result }}
+          LINT: ${{ needs.lint.result }}
+        run: |
+          echo "build and test: ${BUILD}; lint and format: ${LINT}"
+          test "${BUILD}" = success && test "${LINT}" = success
+
   headless:
     name: Verify headless fallback build
     runs-on: ubuntu-24.04
-    # December 2026: 11 and 14 minutes for two runs on main.
     timeout-minutes: 25
+    env:
+      CCACHE_MAXSIZE: 250M
+      CCACHE_COMPRESSION: "true"
+      CCACHE_NOHASHDIR: "true"
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -120,30 +209,49 @@ jobs:
 
       - name: Install dependencies (no tray)
         run: |
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake pkg-config libsodium-dev libssl-dev \
+            build-essential cmake ninja-build ccache pkg-config libsodium-dev libssl-dev \
             libcurl4-openssl-dev libopus-dev
 
-      - name: Configure (preset release, no tray) and confirm tray is disabled
+      - name: Restore ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-linux-ubuntu24-headless-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'src/**', 'tests/**', 'tools/**') }}
+          restore-keys: |
+            ccache-linux-ubuntu24-headless-
+            ccache-linux-ubuntu24-
+
+      - name: Configure (preset release + Ninja, no tray) and confirm tray is disabled
         run: |
-          cmake --preset release 2>&1 | tee cmake-configure.log
+          cmake --preset release -G Ninja \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache 2>&1 | tee cmake-configure.log
           grep -q 'libayatana-appindicator not found' cmake-configure.log \
             || (echo "expected headless fallback message in cmake output" && exit 1)
 
       - name: Build (headless)
-        run: cmake --build --preset release -j "$(nproc)"
+        run: |
+          ccache -z
+          cmake --build --preset release -j "$(nproc)"
+          ccache -s
 
       - name: Run tests
         # The runner has AES, so a skipped AES-256-GCM vector fails the run.
         env:
           SATELLITE_TEST_CPU_HAS_AES: "1"
-        run: ctest --preset release
+        run: ctest --preset release -j "$(nproc)"
 
   fuzz:
     name: Fuzz smoke (decrypt->dispatch robustness, bounded)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      CCACHE_MAXSIZE: 250M
+      CCACHE_COMPRESSION: "true"
+      CCACHE_NOHASHDIR: "true"
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -152,19 +260,30 @@ jobs:
 
       - name: Install dependencies (clang + libFuzzer runtime)
         run: |
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake pkg-config clang libclang-rt-18-dev \
+            build-essential cmake ninja-build ccache pkg-config clang libclang-rt-18-dev \
             libsodium-dev libssl-dev libcurl4-openssl-dev libopus-dev
+
+      - name: Restore ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-linux-fuzz-${{ hashFiles('CMakeLists.txt', 'src/**', 'tests/fuzz/**') }}
+          restore-keys: |
+            ccache-linux-fuzz-
 
       # Not a preset: the fuzz target needs clang, RelWithDebInfo and the
       # sanitizers, a toolchain no other lane uses. Warnings-as-errors as on
       # every preset.
-      - name: Configure (clang, SATELLITE_FUZZ=ON)
+      - name: Configure (clang + Ninja, SATELLITE_FUZZ=ON)
         run: |
-          CC=clang CXX=clang++ cmake -S . -B build-fuzz \
+          CC=clang CXX=clang++ cmake -S . -B build-fuzz -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSATELLITE_FUZZ=ON \
-            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           # The lane exists to run the REAL fuzzer; fail loudly if configure
           # fell back to the standalone driver instead of libFuzzer.
           grep -q "^SATELLITE_HAVE_LIBFUZZER:INTERNAL=1$" build-fuzz/CMakeCache.txt \
@@ -172,11 +291,13 @@ jobs:
 
       - name: Build fuzz targets
         run: |
+          ccache -z
           cmake --build build-fuzz -j "$(nproc)" --target fuzz_receiver_dispatch \
             fuzz_media_open fuzz_media_ping fuzz_media_probe_ack fuzz_media_report \
             fuzz_media_headers fuzz_cast_message fuzz_cast_auth fuzz_cast_records \
             fuzz_cast_words fuzz_webrtc_sdp fuzz_stun_wire fuzz_rtcp_wire \
             fuzz_srtp_unprotect
+          ccache -s
 
       - name: Corpus regression (each committed seed exactly once)
         run: |
@@ -193,35 +314,41 @@ jobs:
           build-fuzz/fuzz_srtp_unprotect -runs=0 tests/fuzz/cast_corpus/srtp
 
       # Short bounded run so the lane gates on "malformed datagrams never
-      # crash or read out of bounds" without meaningful CI time. New inputs
-      # go to a scratch dir; the committed seeds stay read-only.
-      - name: Bounded fuzz (10 s wall clock for each target)
+      # crash or read out of bounds" without meaningful CI time. Each target
+      # gets its full 10 s wall-clock budget, run in parallel across runner
+      # cores. New inputs go to a scratch dir; committed seeds stay read-only.
+      - name: Bounded fuzz (10 s wall clock for each target, parallel)
         run: |
-          mkdir -p /tmp/fuzz-corpus
-          build-fuzz/fuzz_receiver_dispatch -max_total_time=10 -timeout=5 -rss_limit_mb=2048 \
-            /tmp/fuzz-corpus tests/fuzz/corpus
-          for target in open ping probe_ack report headers; do
-            mkdir -p "/tmp/fuzz-media-${target}"
-            "build-fuzz/fuzz_media_${target}" -max_total_time=10 -timeout=5 -rss_limit_mb=2048 \
-              "/tmp/fuzz-media-${target}" "tests/fuzz/media_corpus/${target}"
-          done
-          for target in message auth records words; do
-            mkdir -p "/tmp/fuzz-cast-${target}"
-            "build-fuzz/fuzz_cast_${target}" -max_total_time=10 -timeout=5 -rss_limit_mb=2048 \
-              "/tmp/fuzz-cast-${target}" "tests/fuzz/cast_corpus/${target}"
-          done
-          for pair in "webrtc_sdp:sdp" "stun_wire:stun" "rtcp_wire:rtcp" "srtp_unprotect:srtp"; do
-            bin="${pair%%:*}"
-            corpus="${pair##*:}"
-            mkdir -p "/tmp/fuzz-${bin}"
-            "build-fuzz/fuzz_${bin}" -max_total_time=10 -timeout=5 -rss_limit_mb=2048 \
-              "/tmp/fuzz-${bin}" "tests/fuzz/cast_corpus/${corpus}"
-          done
+          set -euo pipefail
+          printf '%s\n' \
+            "fuzz_receiver_dispatch:/tmp/fuzz-corpus:tests/fuzz/corpus" \
+            "fuzz_media_open:/tmp/fuzz-media-open:tests/fuzz/media_corpus/open" \
+            "fuzz_media_ping:/tmp/fuzz-media-ping:tests/fuzz/media_corpus/ping" \
+            "fuzz_media_probe_ack:/tmp/fuzz-media-probe_ack:tests/fuzz/media_corpus/probe_ack" \
+            "fuzz_media_report:/tmp/fuzz-media-report:tests/fuzz/media_corpus/report" \
+            "fuzz_media_headers:/tmp/fuzz-media-headers:tests/fuzz/media_corpus/headers" \
+            "fuzz_cast_message:/tmp/fuzz-cast-message:tests/fuzz/cast_corpus/message" \
+            "fuzz_cast_auth:/tmp/fuzz-cast-auth:tests/fuzz/cast_corpus/auth" \
+            "fuzz_cast_records:/tmp/fuzz-cast-records:tests/fuzz/cast_corpus/records" \
+            "fuzz_cast_words:/tmp/fuzz-cast-words:tests/fuzz/cast_corpus/words" \
+            "fuzz_webrtc_sdp:/tmp/fuzz-webrtc_sdp:tests/fuzz/cast_corpus/sdp" \
+            "fuzz_stun_wire:/tmp/fuzz-stun_wire:tests/fuzz/cast_corpus/stun" \
+            "fuzz_rtcp_wire:/tmp/fuzz-rtcp_wire:tests/fuzz/cast_corpus/rtcp" \
+            "fuzz_srtp_unprotect:/tmp/fuzz-srtp_unprotect:tests/fuzz/cast_corpus/srtp" \
+          | xargs -P "$(nproc)" -I{} bash -euo pipefail -c '
+              IFS=: read -r bin scratch corpus <<< "$1"
+              mkdir -p "${scratch}"
+              "build-fuzz/${bin}" -max_total_time=10 -timeout=5 -rss_limit_mb=2048 "${scratch}" "${corpus}"
+            ' _ {}
 
   tsan:
     name: Thread sanitizer (screen lanes, sender, service, picture link, wakes)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    env:
+      CCACHE_MAXSIZE: 250M
+      CCACHE_COMPRESSION: "true"
+      CCACHE_NOHASHDIR: "true"
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -230,24 +357,37 @@ jobs:
 
       - name: Install dependencies (clang + TSan runtime)
         run: |
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake pkg-config clang libclang-rt-18-dev \
+            build-essential cmake ninja-build ccache pkg-config clang libclang-rt-18-dev \
             libsodium-dev libssl-dev libcurl4-openssl-dev libopus-dev
 
-      - name: Configure (clang, ThreadSanitizer)
+      - name: Restore ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-linux-tsan-${{ hashFiles('CMakeLists.txt', 'src/**', 'tests/**') }}
+          restore-keys: |
+            ccache-linux-tsan-
+
+      - name: Configure (clang + Ninja, ThreadSanitizer)
         run: |
-          CC=clang CXX=clang++ cmake -S . -B build-tsan \
+          CC=clang CXX=clang++ cmake -S . -B build-tsan -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
 
       - name: Build TSan targets
         run: |
+          ccache -z
           cmake --build build-tsan -j "$(nproc)" --target \
             test_screen_lanes test_screen_sender test_screen_service \
             test_picture_link test_idle_wakeups
+          ccache -s
 
       - name: Run under ThreadSanitizer
         env:
@@ -255,7 +395,7 @@ jobs:
           SATELLITE_TEST_STUCK_AFTER_MS: "180000"
           SATELLITE_TEST_CPU_HAS_AES: "1"
         run: |
-          ctest --test-dir build-tsan --output-on-failure \
+          ctest --test-dir build-tsan --output-on-failure -j 2 \
             -R '^(test_screen_lanes|test_screen_sender|test_screen_service|test_picture_link|idle_wakeups)$'
 
   reproducibility:
@@ -266,7 +406,8 @@ jobs:
     # the package preset (the one every Linux artifact ships from), from
     # differently named build directories, must produce the same satellite
     # binary. Drift is a failure with the diffoscope report in the log, not a
-    # summary line nobody reads.
+    # summary line nobody reads. Deliberately runs without ccache so both
+    # builds compile genuinely from scratch.
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -277,7 +418,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake pkg-config libsodium-dev libssl-dev \
+            build-essential cmake ninja-build pkg-config libsodium-dev libssl-dev \
             libcurl4-openssl-dev libopus-dev \
             libayatana-appindicator3-dev libgtk-3-dev libnotify-dev diffoscope
 
@@ -292,7 +433,7 @@ jobs:
         run: |
           set -euo pipefail
           for run in A B; do
-            cmake --preset package -B "build-${run}"
+            cmake --preset package -G Ninja -B "build-${run}"
             cmake --build "build-${run}" --target satellite -j "$(nproc)"
             mv satellite "satellite-${run}"
             rm -rf "build-${run}"
@@ -316,6 +457,10 @@ jobs:
     name: Build with the Sentry SDK (dummy DSN)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      CCACHE_MAXSIZE: 250M
+      CCACHE_COMPRESSION: "true"
+      CCACHE_NOHASHDIR: "true"
 
     steps:
       - name: Checkout code
@@ -325,22 +470,37 @@ jobs:
 
       - name: Install dependencies
         run: |
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake pkg-config \
+            build-essential cmake ninja-build ccache pkg-config \
             libsodium-dev libssl-dev libcurl4-openssl-dev libopus-dev \
             libayatana-appindicator3-dev libgtk-3-dev libnotify-dev
+
+      - name: Restore ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-linux-sentry-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'src/**') }}
+          restore-keys: |
+            ccache-linux-sentry-
+            ccache-linux-ubuntu24-
 
       # The package preset, as the release configures it; CMakeLists.txt
       # scopes warnings-as-errors to this repository's targets, so the SDK's
       # own build keeps its own policy.
       - name: Configure with a DSN that resolves nowhere
         run: |
-          cmake --preset package -B build-sentry \
+          cmake --preset package -G Ninja -B build-sentry \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DSATELLITE_SENTRY_DSN="https://public@o0.ingest.sentry.invalid/0"
 
       - name: Build
-        run: cmake --build build-sentry --target satellite -j "$(nproc)"
+        run: |
+          ccache -z
+          cmake --build build-sentry --target satellite -j "$(nproc)"
+          ccache -s
 
       - name: Verify the SDK is linked and the binary carries debug info
         run: |
@@ -362,6 +522,14 @@ jobs:
     timeout-minutes: 30
     outputs:
       built: ${{ steps.handed.outcome == 'success' }}
+    env:
+      CMAKE_GENERATOR: Ninja
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CCACHE_DIR: /tmp/ccache
+      CCACHE_MAXSIZE: 250M
+      CCACHE_COMPRESSION: "true"
+      CCACHE_NOHASHDIR: "true"
     # A container job's default shell is `sh`; every step here assumes bash.
     defaults:
       run:
@@ -375,8 +543,19 @@ jobs:
       - name: Install build and packaging dependencies
         run: bash scripts/install-package-deps.sh deb
 
+      - name: Restore ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/ccache
+          key: ccache-linux-deb-trixie-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'src/**', 'tests/**', 'tools/**') }}
+          restore-keys: |
+            ccache-linux-deb-trixie-
+
       - name: Build the .deb
-        run: bash scripts/build-deb.sh
+        run: |
+          ccache -z
+          bash scripts/build-deb.sh
+          ccache -s
 
       # Before the checks, so the hardening dry run gets the package the
       # build produced whatever the checks then find; the job still fails.
@@ -399,6 +578,14 @@ jobs:
     runs-on: ubuntu-24.04
     container: fedora:44
     timeout-minutes: 30
+    env:
+      CMAKE_GENERATOR: Ninja
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CCACHE_DIR: /tmp/ccache
+      CCACHE_MAXSIZE: 250M
+      CCACHE_COMPRESSION: "true"
+      CCACHE_NOHASHDIR: "true"
     defaults:
       run:
         shell: bash
@@ -411,8 +598,19 @@ jobs:
       - name: Install build and packaging dependencies
         run: bash scripts/install-package-deps.sh rpm
 
+      - name: Restore ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/ccache
+          key: ccache-linux-rpm-fedora44-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'src/**', 'tests/**', 'tools/**') }}
+          restore-keys: |
+            ccache-linux-rpm-fedora44-
+
       - name: Build the .rpm
-        run: bash scripts/build-rpm.sh
+        run: |
+          ccache -z
+          bash scripts/build-rpm.sh
+          ccache -s
 
       - name: Check, install and launch the .rpm
         run: bash scripts/check-package.sh rpm "$(ls dist/satellite-*.rpm)"
@@ -493,6 +691,13 @@ jobs:
     # against, and 22.04's 2.35 covers every supported desktop.
     runs-on: ubuntu-22.04
     timeout-minutes: 30
+    env:
+      CMAKE_GENERATOR: Ninja
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CCACHE_MAXSIZE: 250M
+      CCACHE_COMPRESSION: "true"
+      CCACHE_NOHASHDIR: "true"
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -500,10 +705,23 @@ jobs:
           persist-credentials: false
 
       - name: Install dependencies
-        run: bash scripts/install-package-deps.sh appimage
+        run: |
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
+          bash scripts/install-package-deps.sh appimage
+
+      - name: Restore ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-linux-appimage-ubuntu22-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'src/**') }}
+          restore-keys: |
+            ccache-linux-appimage-ubuntu22-
 
       - name: Build the AppImage and assert its content
-        run: bash scripts/build-appimage.sh
+        run: |
+          ccache -z
+          bash scripts/build-appimage.sh
+          ccache -s
 
       - name: The AppImage stays up headless
         run: bash scripts/smoke-alive.sh "${RUNNER_TEMP}/appimage-content/squashfs-root/AppRun" 45
