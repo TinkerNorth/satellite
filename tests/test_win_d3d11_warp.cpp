@@ -424,7 +424,7 @@ int main() {
             EXPECT(conv.convert(req));
             EXPECT(readbackNv12(dev.get(), ctx.get(), conv, gpuY, gpuUv));
             const auto expectedMono =
-                blendCursorPixel({100U, 100U, 100U}, CursorShapeKind::Monochrome, {}, 1U, 1U);
+                blendCursorPixel({100U, 100U, 100U}, CursorShapeKind::Monochrome, {}, 0xFFU, 0xFFU);
             EXPECT(std::abs(static_cast<int>(gpuY[static_cast<size_t>(21U) * W + 21U]) -
                             static_cast<int>(rgb8ToY(expectedMono))) <= 1);
 
