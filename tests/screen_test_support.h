@@ -50,9 +50,10 @@ inline Bytes pattern(size_t length, uint32_t seed) {
 // Rebuilds a block of `dataShards` from any that many of its shards, by Gaussian
 // elimination over the rows that stand in for the missing data. Every shard given
 // is `shardBytes` long. Nothing when there are too few.
-inline std::optional<std::vector<Bytes>> rebuildBlock(uint32_t dataShards, uint32_t shardBytes,
-                                                      const std::map<uint32_t, Bytes>& data,
-                                                      const std::map<uint32_t, Bytes>& parity) {
+inline std::optional<std::vector<Bytes>>
+rebuildBlock(uint32_t dataShards, uint32_t shardBytes, const std::map<uint32_t, Bytes>& data,
+             const std::map<uint32_t, Bytes>& parity,
+             GfMultiplyAdd multiplyAdd = gfMultiplyAddScalar) {
     std::vector<uint32_t> missing;
     for (uint32_t p = 0; p < dataShards; p++) {
         if (!data.contains(p)) missing.push_back(p);
@@ -66,8 +67,7 @@ inline std::optional<std::vector<Bytes>> rebuildBlock(uint32_t dataShards, uint3
         if (rows.size() == missing.size()) break;
         Bytes right = shard;
         for (const auto& [position, known] : data) {
-            gfMultiplyAddScalar(right.data(), known.data(), shardBytes,
-                                parityCoefficient(row, position));
+            multiplyAdd(right.data(), known.data(), shardBytes, parityCoefficient(row, position));
         }
         Bytes left;
         for (const uint32_t p : missing) left.push_back(parityCoefficient(row, p));
@@ -88,10 +88,8 @@ inline std::optional<std::vector<Bytes>> rebuildBlock(uint32_t dataShards, uint3
         for (size_t other = 0; other < rows.size(); other++) {
             const uint8_t factor = rows[other].first[pivot];
             if (other == pivot || factor == 0) continue;
-            gfMultiplyAddScalar(rows[other].first.data(), rows[pivot].first.data(), missing.size(),
-                                factor);
-            gfMultiplyAddScalar(rows[other].second.data(), rows[pivot].second.data(), shardBytes,
-                                factor);
+            multiplyAdd(rows[other].first.data(), rows[pivot].first.data(), missing.size(), factor);
+            multiplyAdd(rows[other].second.data(), rows[pivot].second.data(), shardBytes, factor);
         }
     }
 

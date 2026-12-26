@@ -4,10 +4,13 @@
 // every decoded frame is compared with the one that was sent.
 #include "screen_viewer_model.h"
 
+#include "adapters/screen/gf_kernel.h"
 #include "core/screen/frame_parity.h"
 #include "core/screen/frame_schedule.h"
 #include "core/screen/send_controller.h"
 #include "test_util.h"
+
+#include <sodium.h>
 
 #include <cstdio>
 #include <string>
@@ -42,6 +45,7 @@ class Simulation {
           intervalUs_(limits.bitrate.frameIntervalUs) {
         up.shape.loss = 0;
         up.shape.bitsPerSecond = 1'000 * MBPS;
+        viewer.parityKernel = fastestGfKernel().multiplyAdd;
         viewer.sentFrame = [this](const VideoHeader& frame) { return contentOf(frame.frame); };
     }
 
@@ -130,7 +134,7 @@ class Simulation {
         } else {
             const std::array<std::span<uint8_t>, 1> row{std::span(payload)};
             EXPECT(writeParityRows(plan, plan.blockOf(shard), plan.rowOf(shard), content, row,
-                                   gfMultiplyAddScalar));
+                                   fastestGfKernel().multiplyAdd));
         }
         VideoHeader header;
         header.flags =
@@ -1798,6 +1802,7 @@ void step(const char* name, void (*run)()) {
 
 int main() {
     return satellite::test::runMain("test_send_controller", [] {
+        EXPECT(sodium_init() >= 0);
         step("testEstimators", testEstimators);
         step("testBitrateEvidence", testBitrateEvidence);
         step("testLateReportsOfAKeyframe", testLateReportsOfAKeyframe);

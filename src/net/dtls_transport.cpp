@@ -118,7 +118,10 @@ DtlsTransport::createServer(const EphemeralDtlsIdentity& identity,
 
     SslContextHandle ctx(SSL_CTX_new(DTLS_server_method()));
     if (!ctx) return nullptr;
+    // WebRTC DTLS-SRTP (RFC 5764 / RFC 8827) runs over DTLS 1.2 13-byte records; cap
+    // max version so OpenSSL 4.1+ does not negotiate DTLS 1.3 short-header records.
     if (SSL_CTX_set_min_proto_version(ctx.get(), DTLS1_2_VERSION) != 1) return nullptr;
+    if (SSL_CTX_set_max_proto_version(ctx.get(), DTLS1_2_VERSION) != 1) return nullptr;
     SSL_CTX_set_read_ahead(ctx.get(), 1);
     if (SSL_CTX_use_certificate(ctx.get(), identity.cert.get()) != 1) return nullptr;
     if (SSL_CTX_use_PrivateKey(ctx.get(), identity.key.get()) != 1) return nullptr;

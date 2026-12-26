@@ -282,12 +282,16 @@ WinDisplaySnapshot probePrimaryDisplay() {
     return snap;
 }
 
-bool createD3D11DeviceForAdapterLuid(uint32_t luidLow, int32_t luidHigh,
+bool createD3D11DeviceForAdapterLuid(uint32_t luidLow, int32_t luidHigh, UniqueModule& outD3D11Mod,
                                      ComPtr<ID3D11Device>& outDevice,
                                      ComPtr<ID3D11DeviceContext>& outContext,
                                      std::string& errorDetail, int64_t& errorCode) {
+    outContext.reset();
+    outDevice.reset();
+    outD3D11Mod.reset();
+
     const UniqueModule dxgiMod = loadSystem32Dll(L"dxgi.dll");
-    const UniqueModule d3d11Mod = loadSystem32Dll(L"d3d11.dll");
+    UniqueModule d3d11Mod = loadSystem32Dll(L"d3d11.dll");
     if (!dxgiMod || !d3d11Mod) {
         errorDetail = "dxgi.dll or d3d11.dll could not be loaded from System32";
         errorCode = static_cast<int64_t>(GetLastError());
@@ -318,8 +322,12 @@ bool createD3D11DeviceForAdapterLuid(uint32_t luidLow, int32_t luidHigh,
         if (FAILED(adapter->GetDesc1(&desc))) continue;
         if (static_cast<uint32_t>(desc.AdapterLuid.LowPart) == luidLow &&
             static_cast<int32_t>(desc.AdapterLuid.HighPart) == luidHigh) {
-            return createDeviceOnAdapter(d3d11Mod.get(), adapter.get(), outDevice, outContext,
-                                         errorDetail, errorCode);
+            if (!createDeviceOnAdapter(d3d11Mod.get(), adapter.get(), outDevice, outContext,
+                                       errorDetail, errorCode)) {
+                return false;
+            }
+            outD3D11Mod = std::move(d3d11Mod);
+            return true;
         }
     }
     errorDetail = "requested DXGI adapter LUID not found";

@@ -230,6 +230,7 @@ class ViewerModel {
     uint32_t repairShards = 0;
     uint32_t wrongFrames = 0; // rebuilt bytes that are not the frame that was sent
     uint64_t longestWaitUs = 0;
+    GfMultiplyAdd parityKernel = gfMultiplyAddScalar;
     std::function<Bytes(const VideoHeader&)> sentFrame;
 
   private:
@@ -410,7 +411,7 @@ class ViewerModel {
         Bytes out(size_t{frame.plan.dataShards} * frame.plan.shardBytes);
         for (uint32_t b = 0; b < frame.plan.blocks; b++) {
             const auto block = rebuildBlock(frame.plan.blockDataShards(b), frame.plan.shardBytes,
-                                            frame.data[b], frame.parity[b]);
+                                            frame.data[b], frame.parity[b], parityKernel);
             if (!block) {
                 wrongFrames++;
                 return;

@@ -1450,8 +1450,11 @@ target_compile_definitions(test_screen_sign PRIVATE
 )
 satellite_add_pure_test(test_media_wire tests/test_media_wire.cpp)
 # The sender's decisions against a viewer that follows the contract, over a
-# simulated path (tests/screen_viewer_model.h).
+# simulated path (tests/screen_viewer_model.h). Uses the SIMD parity kernel from
+# satellite_test_shared so MSVC /Qspectre builds do not spend minutes on scalar
+# table lookups.
 satellite_add_pure_test(test_send_controller tests/test_send_controller.cpp)
+satellite_link_sodium(test_send_controller)
 satellite_add_pure_test(test_path_wait tests/test_path_wait.cpp)
 satellite_add_pure_test(test_stream_life tests/test_stream_life.cpp)
 satellite_add_pure_test(test_sound_route tests/test_sound_route.cpp)

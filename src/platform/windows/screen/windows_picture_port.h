@@ -89,10 +89,12 @@ class WindowsPicturePort final : public IPicturePort {
     bool usingCrossAdapter_ = false;
     DxgiCapture dxgi_;
     WgcCapture wgc_;
+    UniqueModule fallbackD3D11Mod_;
     ComPtr<ID3D11Device> fallbackDevice_;
     ComPtr<ID3D11DeviceContext> fallbackContext_;
     D3D11Converter converter_;
 
+    UniqueModule encodeD3D11Mod_;
     ComPtr<ID3D11Device> encodeDevice_;
     ComPtr<ID3D11DeviceContext> encodeContext_;
     ComPtr<ID3D11Texture2D> crossStageRead_;

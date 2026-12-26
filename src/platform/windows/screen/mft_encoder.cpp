@@ -531,10 +531,13 @@ WinEncoderProbeResult probeMftSoftwareEncoder() {
     const HRESULT createHr =
         CoCreateInstance(K_CLSID_CMSH264_ENCODER_MFT, nullptr, CLSCTX_INPROC_SERVER,
                          __uuidof(IMFTransform), mft.vput());
+    const bool created = SUCCEEDED(createHr) && static_cast<bool>(mft);
+    // Release the COM object before tearing down Media Foundation and COM.
+    mft.reset();
     api.shutdown();
     if (comOwned) CoUninitialize();
 
-    if (FAILED(createHr) || !mft) {
+    if (!created) {
         out.status = WinProbeStatus::NotPresent;
         out.code = static_cast<int64_t>(createHr);
         out.detail = "Built-in Windows H.264 encoder unavailable (" + hrHex(createHr) + ")";

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // Passive DTLS-SRTP transport tests: AEAD-GCM & AES-CM negotiation, peer SHA-256
 // fingerprint verification/rejection, retransmission timeout recovery, and close_notify.
+#include "core/bits.h"
 #include "net/dtls_transport.h"
 #include "net/srtp_session.h"
 #include "test_util.h"
@@ -59,14 +60,32 @@ struct TestDtlsClient {
         return SSL_do_handshake(ssl.get());
     }
 
-    std::vector<uint8_t> drainOut() const {
-        std::vector<uint8_t> out;
-        const size_t pending = BIO_ctrl_pending(wbio);
-        if (pending == 0) return out;
-        out.resize(pending);
-        const int n = BIO_read(wbio, out.data(), static_cast<int>(pending));
-        out.resize(n > 0 ? static_cast<size_t>(n) : 0);
-        return out;
+    std::vector<std::vector<uint8_t>> drainDatagrams() const {
+        std::vector<uint8_t> raw;
+        while (const size_t pending = BIO_ctrl_pending(wbio)) {
+            const size_t prev = raw.size();
+            raw.resize(prev + pending);
+            const int n = BIO_read(wbio, raw.data() + prev, static_cast<int>(pending));
+            if (n <= 0) {
+                raw.resize(prev);
+                break;
+            }
+            raw.resize(prev + static_cast<size_t>(n));
+        }
+        std::vector<std::vector<uint8_t>> packets;
+        size_t pos = 0;
+        while (pos + 13U <= raw.size()) {
+            const uint16_t fragLen = satellite::bits::loadBe16(raw.data() + pos + 11U);
+            const size_t recLen = 13U + fragLen;
+            if (pos + recLen > raw.size()) break;
+            packets.emplace_back(raw.begin() + static_cast<std::ptrdiff_t>(pos),
+                                 raw.begin() + static_cast<std::ptrdiff_t>(pos + recLen));
+            pos += recLen;
+        }
+        if (pos < raw.size()) {
+            packets.emplace_back(raw.begin() + static_cast<std::ptrdiff_t>(pos), raw.end());
+        }
+        return packets;
     }
 
     void feed(std::span<const uint8_t> d) const {
@@ -130,8 +149,7 @@ void pumpHandshake(TestDtlsClient& client, DtlsTransport& server, bool dropFirst
             const int err = SSL_get_error(client.ssl.get(), rc);
             if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) break;
         }
-        const auto c2s = client.drainOut();
-        if (!c2s.empty()) server.feed(c2s);
+        for (const auto& pkt : client.drainDatagrams()) { server.feed(pkt); }
 
         size_t n = 0;
         bool hadServerPkt = false;
@@ -218,9 +236,9 @@ void testHandshakeGcmAndSrtpInterop() {
     // Post-handshake close_notify from client moves server to Closed.
     const int sd = SSL_shutdown(client->ssl.get());
     EXPECT(sd >= 0);
-    const auto alert = client->drainOut();
-    EXPECT(!alert.empty());
-    server->feed(alert);
+    const auto alerts = client->drainDatagrams();
+    EXPECT(!alerts.empty());
+    for (const auto& alert : alerts) server->feed(alert);
     EXPECT(server->state() == DtlsTransport::State::Closed);
 }
 

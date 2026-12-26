@@ -12,6 +12,7 @@
 #include "adapters/screen/pc_sound_feed.h"
 #include "adapters/screen/synthetic_picture.h"
 #include "adapters/screen/synthetic_sound.h"
+#include "core/screen/media_wire.h"
 #include "net/screen_lanes.h"
 #include "net/udp_media_socket.h"
 
@@ -51,10 +52,10 @@ class ScreenLoad {
         LaneSetup setup;
         setup.streamId = offer.id;
         setup.cipher = offer.cipher;
-        setup.hostToClient =
-            deriveMediaKey(offer.pairingKey, offer.salt, offer.viewerSalt, MediaDirection::HostToClient, offer.id);
-        setup.clientToHost =
-            deriveMediaKey(offer.pairingKey, offer.salt, offer.viewerSalt, MediaDirection::ClientToHost, offer.id);
+        setup.hostToClient = deriveMediaKey(offer.pairingKey, offer.salt, offer.viewerSalt,
+                                            MediaDirection::HostToClient, offer.id);
+        setup.clientToHost = deriveMediaKey(offer.pairingKey, offer.salt, offer.viewerSalt,
+                                            MediaDirection::ClientToHost, offer.id);
         setup.viewer = viewing::loopback(socket_.port());
         setup.wireless = false;
         ScreenLane* lane = lanes_.open(setup);
@@ -90,7 +91,7 @@ class ScreenLoad {
     uint32_t frames() const { return viewer_ ? viewer_->frames.load() : 0; }
 
   private:
-    static constexpr uint32_t STREAM_ID = 1;
+    static constexpr uint32_t STREAM_ID = screen::nativeStreamId(1);
     static constexpr uint64_t BITS_PER_SECOND = 40'000'000;
     static constexpr screen::VideoParams PICTURE{screen::VideoCodec::H264, 1920, 1080, 120};
 

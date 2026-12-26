@@ -123,12 +123,13 @@ std::unique_ptr<IWinVideoEncoder> createEncoderInstance(WinEncoderBackend backen
 bool probeAdapterBackends(const WinAdapterInfo& adapter,
                           std::vector<WinEncoderProbeResult>& probes) {
     if (adapter.isSoftwareAdapter) return false;
+    UniqueModule d3d11Mod;
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
     std::string devErr;
     int64_t devCode = 0;
-    if (!createD3D11DeviceForAdapterLuid(adapter.luidLow, adapter.luidHigh, dev, ctx, devErr,
-                                         devCode)) {
+    if (!createD3D11DeviceForAdapterLuid(adapter.luidLow, adapter.luidHigh, d3d11Mod, dev, ctx,
+                                         devErr, devCode)) {
         return false;
     }
 
@@ -299,8 +300,8 @@ ID3D11DeviceContext* WindowsPicturePort::activeCaptureContext() const noexcept {
 bool WindowsPicturePort::initCrossAdapterTransfer(uint32_t targetLuidLow, int32_t targetLuidHigh,
                                                   uint32_t width, uint32_t height,
                                                   std::string& errorDetail, int64_t& errorCode) {
-    if (!createD3D11DeviceForAdapterLuid(targetLuidLow, targetLuidHigh, encodeDevice_,
-                                         encodeContext_, errorDetail, errorCode)) {
+    if (!createD3D11DeviceForAdapterLuid(targetLuidLow, targetLuidHigh, encodeD3D11Mod_,
+                                         encodeDevice_, encodeContext_, errorDetail, errorCode)) {
         return false;
     }
 
@@ -400,10 +401,11 @@ bool WindowsPicturePort::setupEncoderForChoice(const WinDisplaySnapshot& display
     }
 
     for (const auto& cand : candidates) {
-        encodeDevice_.reset();
-        encodeContext_.reset();
-        crossStageRead_.reset();
         crossEncodeNv12_.reset();
+        crossStageRead_.reset();
+        encodeContext_.reset();
+        encodeDevice_.reset();
+        encodeD3D11Mod_.reset();
         usingCrossAdapter_ = false;
 
         ID3D11Device* encDev = capDev;
@@ -471,7 +473,7 @@ bool WindowsPicturePort::initializePipelineOnThread(PictureStartResult& outRes) 
             probe.display.monitor != nullptr) {
             if (!createD3D11DeviceForAdapterLuid(
                     probe.display.displayAdapter.luidLow, probe.display.displayAdapter.luidHigh,
-                    fallbackDevice_, fallbackContext_, errDetail, errCode) ||
+                    fallbackD3D11Mod_, fallbackDevice_, fallbackContext_, errDetail, errCode) ||
                 !wgc_.initialize(fallbackDevice_.get(), fallbackContext_.get(),
                                  probe.display.monitor, probe.display.width, probe.display.height,
                                  errDetail, errCode)) {
@@ -589,10 +591,12 @@ void WindowsPicturePort::cleanupPipeline() noexcept {
     crossStageRead_.reset();
     encodeContext_.reset();
     encodeDevice_.reset();
+    encodeD3D11Mod_.reset();
     converter_.shutdown();
     wgc_.shutdown();
     fallbackContext_.reset();
     fallbackDevice_.reset();
+    fallbackD3D11Mod_.reset();
     dxgi_.shutdown();
     usingWgc_ = false;
     usingCrossAdapter_ = false;
@@ -786,6 +790,7 @@ void WindowsPicturePort::pipelineLoop() {
             crossStageRead_.reset();
             encodeContext_.reset();
             encodeDevice_.reset();
+            encodeD3D11Mod_.reset();
             usingCrossAdapter_ = false;
             converter_.shutdown();
             if (!dxgi_.recreateDevice(err, code) ||

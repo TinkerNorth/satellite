@@ -216,12 +216,19 @@ struct alignas(16) ConvertCb {
 static_assert(sizeof(ConvertCb) % 16U == 0U);
 
 bool compileShaderEntry(D3DCompileFn compileFn, const char* entry, const char* target,
-                        ComPtr<ID3DBlob>& outBlob, std::string& errorDetail, int64_t& errorCode) {
+                        std::vector<uint8_t>& outBytecode, std::string& errorDetail,
+                        int64_t& errorCode) {
+    ComPtr<ID3DBlob> blob;
     ComPtr<ID3DBlob> errors;
     const HRESULT hr =
         compileFn(kConvertHlsl, std::strlen(kConvertHlsl), "convert_nv12.hlsl", nullptr, nullptr,
-                  entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, outBlob.put(), errors.put());
-    if (SUCCEEDED(hr) && outBlob) return true;
+                  entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, blob.put(), errors.put());
+    if (SUCCEEDED(hr) && blob && blob->GetBufferPointer() != nullptr &&
+        blob->GetBufferSize() > 0U) {
+        const auto* data = static_cast<const uint8_t*>(blob->GetBufferPointer());
+        outBytecode.assign(data, data + blob->GetBufferSize());
+        return true;
+    }
     errorCode = static_cast<int64_t>(hr);
     if (errors && errors->GetBufferPointer() != nullptr && errors->GetBufferSize() > 0U) {
         errorDetail.assign(static_cast<const char*>(errors->GetBufferPointer()),
@@ -232,8 +239,9 @@ bool compileShaderEntry(D3DCompileFn compileFn, const char* entry, const char* t
     return false;
 }
 
-bool compileAllShaders(ComPtr<ID3DBlob>& vsBlob, ComPtr<ID3DBlob>& psYBlob,
-                       ComPtr<ID3DBlob>& psUvBlob, std::string& errorDetail, int64_t& errorCode) {
+bool compileAllShaders(std::vector<uint8_t>& vsBytecode, std::vector<uint8_t>& psYBytecode,
+                       std::vector<uint8_t>& psUvBytecode, std::string& errorDetail,
+                       int64_t& errorCode) {
     const UniqueModule compilerMod = loadSystem32Dll(L"d3dcompiler_47.dll");
     if (!compilerMod) {
         errorCode = static_cast<int64_t>(GetLastError());
@@ -246,19 +254,19 @@ bool compileAllShaders(ComPtr<ID3DBlob>& vsBlob, ComPtr<ID3DBlob>& psYBlob,
         errorDetail = "D3DCompile entry point missing from d3dcompiler_47.dll";
         return false;
     }
-    return compileShaderEntry(compileFn, "VS_FullScreen", "vs_5_0", vsBlob, errorDetail,
+    return compileShaderEntry(compileFn, "VS_FullScreen", "vs_5_0", vsBytecode, errorDetail,
                               errorCode) &&
-           compileShaderEntry(compileFn, "PS_Y", "ps_5_0", psYBlob, errorDetail, errorCode) &&
-           compileShaderEntry(compileFn, "PS_UV", "ps_5_0", psUvBlob, errorDetail, errorCode);
+           compileShaderEntry(compileFn, "PS_Y", "ps_5_0", psYBytecode, errorDetail, errorCode) &&
+           compileShaderEntry(compileFn, "PS_UV", "ps_5_0", psUvBytecode, errorDetail, errorCode);
 }
 
 } // namespace
 
 bool D3D11Converter::probeShaders(std::string& errorDetail, int64_t& errorCode) {
-    ComPtr<ID3DBlob> vsBlob;
-    ComPtr<ID3DBlob> psYBlob;
-    ComPtr<ID3DBlob> psUvBlob;
-    return compileAllShaders(vsBlob, psYBlob, psUvBlob, errorDetail, errorCode);
+    std::vector<uint8_t> vsBytecode;
+    std::vector<uint8_t> psYBytecode;
+    std::vector<uint8_t> psUvBytecode;
+    return compileAllShaders(vsBytecode, psYBytecode, psUvBytecode, errorDetail, errorCode);
 }
 
 bool D3D11Converter::initialize(ID3D11Device* device, ID3D11DeviceContext* context,
@@ -279,32 +287,30 @@ bool D3D11Converter::initialize(ID3D11Device* device, ID3D11DeviceContext* conte
     outWidth_ = outWidth;
     outHeight_ = outHeight;
 
-    ComPtr<ID3DBlob> vsBlob;
-    ComPtr<ID3DBlob> psYBlob;
-    ComPtr<ID3DBlob> psUvBlob;
-    if (!compileAllShaders(vsBlob, psYBlob, psUvBlob, errorDetail, errorCode)) {
+    std::vector<uint8_t> vsBytecode;
+    std::vector<uint8_t> psYBytecode;
+    std::vector<uint8_t> psUvBytecode;
+    if (!compileAllShaders(vsBytecode, psYBytecode, psUvBytecode, errorDetail, errorCode)) {
         shutdown();
         return false;
     }
 
-    HRESULT hr = device_->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(),
-                                             nullptr, vs_.put());
+    HRESULT hr =
+        device_->CreateVertexShader(vsBytecode.data(), vsBytecode.size(), nullptr, vs_.put());
     if (FAILED(hr)) {
         errorDetail = "CreateVertexShader failed (" + hrHex(hr) + ")";
         errorCode = static_cast<int64_t>(hr);
         shutdown();
         return false;
     }
-    hr = device_->CreatePixelShader(psYBlob->GetBufferPointer(), psYBlob->GetBufferSize(), nullptr,
-                                    psY_.put());
+    hr = device_->CreatePixelShader(psYBytecode.data(), psYBytecode.size(), nullptr, psY_.put());
     if (FAILED(hr)) {
         errorDetail = "CreatePixelShader(PS_Y) failed (" + hrHex(hr) + ")";
         errorCode = static_cast<int64_t>(hr);
         shutdown();
         return false;
     }
-    hr = device_->CreatePixelShader(psUvBlob->GetBufferPointer(), psUvBlob->GetBufferSize(),
-                                    nullptr, psUv_.put());
+    hr = device_->CreatePixelShader(psUvBytecode.data(), psUvBytecode.size(), nullptr, psUv_.put());
     if (FAILED(hr)) {
         errorDetail = "CreatePixelShader(PS_UV) failed (" + hrHex(hr) + ")";
         errorCode = static_cast<int64_t>(hr);

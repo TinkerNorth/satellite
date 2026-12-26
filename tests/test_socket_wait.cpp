@@ -128,6 +128,33 @@ void aWakeEndsOneWaitOnly() {
     EXPECT_TELLING(waited < 10, "it returned " << waited << " times");
 }
 
+void failedNonBlockingConnectEndsTheWait() {
+    TEST("a refused non-blocking TCP connect ends an infinite wait instead of hanging");
+    const SOCKET probe = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    EXPECT(probe != INVALID_SOCKET);
+    if (probe == INVALID_SOCKET) return;
+    sockaddr_in closed{};
+    closed.sin_family = AF_INET;
+    closed.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof(closed);
+    EXPECT(::bind(probe, reinterpret_cast<sockaddr*>(&closed), sizeof(closed)) == 0);
+    EXPECT(::getsockname(probe, reinterpret_cast<sockaddr*>(&closed), &len) == 0);
+    closesocket(probe);
+
+    const SOCKET client = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    EXPECT(client != INVALID_SOCKET);
+    if (client == INVALID_SOCKET) return;
+    EXPECT(netSetNonBlocking(client, true));
+    const int rc = ::connect(client, reinterpret_cast<const sockaddr*>(&closed), sizeof(closed));
+    if (rc != 0) {
+        SocketWait waits;
+        std::array<SocketWatch, 1> watched = {SocketWatch{client, true}};
+        waits.wait(watched, std::nullopt);
+        EXPECT(watched[0].ready);
+    }
+    closesocket(client);
+}
+
 } // namespace
 
 int main() {
@@ -138,5 +165,6 @@ int main() {
         aTimeEndsTheWait();
         anotherThreadEndsTheWait();
         aWakeEndsOneWaitOnly();
+        failedNonBlockingConnectEndsTheWait();
     });
 }

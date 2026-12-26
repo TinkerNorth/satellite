@@ -10,31 +10,26 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#ifndef _WIN32
 #include <vector>
+#endif
 
 namespace satellite::net {
 
 namespace {
 
-#ifdef _WIN32
-using PollEntry = WSAPOLLFD;
-constexpr SHORT TO_READ = POLLRDNORM;
-constexpr SHORT TO_WRITE = POLLWRNORM;
-int pollAll(std::vector<PollEntry>& entries, int ms) {
-    return WSAPoll(entries.data(), static_cast<ULONG>(entries.size()), ms);
-}
-#else
-using PollEntry = pollfd;
-constexpr short TO_READ = POLLIN;
-constexpr short TO_WRITE = POLLOUT;
-int pollAll(std::vector<PollEntry>& entries, int ms) {
-    return ::poll(entries.data(), static_cast<nfds_t>(entries.size()), ms);
-}
-#endif
-
 // Without its bell, which a system out of sockets can deny, it looks up this often.
 constexpr int LOOK_UP_MS = 100;
 constexpr int FOREVER = -1;
+
+#ifndef _WIN32
+using PollEntry = pollfd;
+constexpr short TO_READ = POLLIN;
+constexpr short TO_WRITE = POLLOUT;
+
+int pollAll(std::vector<PollEntry>& entries, int ms) {
+    return ::poll(entries.data(), static_cast<nfds_t>(entries.size()), ms);
+}
 
 PollEntry entryFor(SOCKET socket, bool writing) {
     PollEntry entry{};
@@ -42,6 +37,7 @@ PollEntry entryFor(SOCKET socket, bool writing) {
     entry.events = writing ? static_cast<short>(TO_READ + TO_WRITE) : TO_READ;
     return entry;
 }
+#endif
 
 int msUntil(std::optional<SocketWait::Clock::time_point> until) {
     if (!until) return FOREVER;
@@ -95,6 +91,55 @@ void SocketWait::hush() noexcept {
 }
 
 void SocketWait::wait(std::span<SocketWatch> sockets, std::optional<Clock::time_point> until) {
+#ifdef _WIN32
+    // Winsock WSAPoll() never signals POLLOUT or POLLERR when a non-blocking TCP connect()
+    // fails (e.g. WSAECONNREFUSED), hanging forever with an infinite timeout. select()
+    // reports completed connects in writefds and failed connects in exceptfds.
+    fd_set readSet{};
+    fd_set writeSet{};
+    fd_set exceptSet{};
+    FD_ZERO(&readSet);
+    FD_ZERO(&writeSet);
+    FD_ZERO(&exceptSet);
+    for (SocketWatch& watch : sockets) {
+        watch.ready = false;
+        if (watch.socket == INVALID_SOCKET) continue;
+        FD_SET(watch.socket, &readSet);
+        if (watch.writing) {
+            FD_SET(watch.socket, &writeSet);
+            FD_SET(watch.socket, &exceptSet);
+        }
+    }
+    int ms = msUntil(until);
+    if (bell_ != INVALID_SOCKET) {
+        FD_SET(bell_, &readSet);
+    } else {
+        rung_.store(false, std::memory_order_release);
+        ms = ms == FOREVER ? LOOK_UP_MS : std::min(ms, LOOK_UP_MS);
+    }
+    if (readSet.fd_count == 0 && writeSet.fd_count == 0 && exceptSet.fd_count == 0) {
+        if (ms > 0) Sleep(static_cast<DWORD>(ms));
+        return;
+    }
+    timeval tv{};
+    timeval* tvPtr = nullptr;
+    if (ms != FOREVER) {
+        tv.tv_sec = ms / 1000;
+        tv.tv_usec = (ms % 1000) * 1000;
+        tvPtr = &tv;
+    }
+    const int ready = ::select(0, readSet.fd_count > 0 ? &readSet : nullptr,
+                               writeSet.fd_count > 0 ? &writeSet : nullptr,
+                               exceptSet.fd_count > 0 ? &exceptSet : nullptr, tvPtr);
+    if (ready <= 0) return;
+    for (SocketWatch& watch : sockets) {
+        if (watch.socket == INVALID_SOCKET) continue;
+        watch.ready = FD_ISSET(watch.socket, &readSet) != 0 ||
+                      (watch.writing && (FD_ISSET(watch.socket, &writeSet) != 0 ||
+                                         FD_ISSET(watch.socket, &exceptSet) != 0));
+    }
+    if (bell_ != INVALID_SOCKET && FD_ISSET(bell_, &readSet) != 0) hush();
+#else
     std::vector<PollEntry> entries;
     entries.reserve(sockets.size() + 1);
     for (SocketWatch& watch : sockets) {
@@ -111,6 +156,7 @@ void SocketWait::wait(std::span<SocketWatch> sockets, std::optional<Clock::time_
     if (pollAll(entries, ms) <= 0) return;
     for (size_t i = 0; i < sockets.size(); i++) sockets[i].ready = entries[i].revents != 0;
     if (bell_ != INVALID_SOCKET && entries.back().revents != 0) hush();
+#endif
 }
 
 } // namespace satellite::net

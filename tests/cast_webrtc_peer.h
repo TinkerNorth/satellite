@@ -330,6 +330,7 @@ class CastWebRtcPeer {
         net::SslContextHandle ctx(SSL_CTX_new(DTLS_client_method()));
         if (!ctx) return;
         SSL_CTX_set_min_proto_version(ctx.get(), DTLS1_2_VERSION);
+        SSL_CTX_set_max_proto_version(ctx.get(), DTLS1_2_VERSION);
         SSL_CTX_set_read_ahead(ctx.get(), 1);
         SSL_CTX_use_certificate(ctx.get(), identity_.cert.get());
         SSL_CTX_use_PrivateKey(ctx.get(), identity_.key.get());

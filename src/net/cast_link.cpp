@@ -124,6 +124,28 @@ bool CastLink::connectTo(uint32_t address) {
 
 // False when this address leads nowhere.
 bool CastLink::finishConnecting() {
+#ifdef _WIN32
+    // On Windows, getpeername() can succeed before a non-blocking connect() finishes,
+    // and WSAPoll() never signals failed connects; select() reports completion in
+    // writefds and refusal/failure in exceptfds.
+    fd_set writeSet{};
+    fd_set exceptSet{};
+    FD_ZERO(&writeSet);
+    FD_ZERO(&exceptSet);
+    FD_SET(socket_, &writeSet);
+    FD_SET(socket_, &exceptSet);
+    timeval immediate{0, 0};
+    const int ready = ::select(0, nullptr, &writeSet, &exceptSet, &immediate);
+    if (ready < 0) return false;
+    if (ready == 0) return true;
+    int error = 0;
+    socklen_t size = sizeof(error);
+    if (::getsockopt(socket_, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &size) != 0 ||
+        error != 0) {
+        return false;
+    }
+    if (FD_ISSET(socket_, &exceptSet) != 0 && FD_ISSET(socket_, &writeSet) == 0) return false;
+#else
     int error = 0;
     socklen_t size = sizeof(error);
     if (::getsockopt(socket_, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &size) != 0 ||
@@ -133,9 +155,10 @@ bool CastLink::finishConnecting() {
     sockaddr_in device{};
     socklen_t length = sizeof(device);
     if (::getpeername(socket_, reinterpret_cast<sockaddr*>(&device), &length) != 0) return true;
+#endif
     sockaddr_in own{};
-    length = sizeof(own);
-    if (::getsockname(socket_, reinterpret_cast<sockaddr*>(&own), &length) != 0) return false;
+    socklen_t ownLength = sizeof(own);
+    if (::getsockname(socket_, reinterpret_cast<sockaddr*>(&own), &ownLength) != 0) return false;
     ownAddress_ = own.sin_addr.s_addr;
     if (context_) tls_.reset(SSL_new(context_.get()));
     // OpenSSL takes a socket as an int, on Windows too, where every handle fits one.

@@ -65,7 +65,9 @@ struct DxgiAcquiredFrame {
 WinDisplaySnapshot probePrimaryDisplay();
 
 // Creates a multithread-protected D3D11 hardware device on the adapter matching the given LUID.
-bool createD3D11DeviceForAdapterLuid(uint32_t luidLow, int32_t luidHigh,
+// `outD3D11Mod` must outlive `outDevice` and `outContext` so d3d11.dll stays loaded until they
+// are released.
+bool createD3D11DeviceForAdapterLuid(uint32_t luidLow, int32_t luidHigh, UniqueModule& outD3D11Mod,
                                      ComPtr<ID3D11Device>& outDevice,
                                      ComPtr<ID3D11DeviceContext>& outContext,
                                      std::string& errorDetail, int64_t& errorCode);
