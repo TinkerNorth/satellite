@@ -21,14 +21,17 @@ concurrency:
 # image default: 16.4 is the toolchain 2.3.0 shipped from (SDK 15.5).
 env:
   DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+  HOMEBREW_NO_AUTO_UPDATE: "1"
 
 jobs:
-  ci:
-    name: Build, test, lint, format (macos)
+  build:
+    name: Build and test (macos)
     runs-on: macos-15
-    # Build (~11 min) + clang-tidy (~15 min) + 165 tests (~5 min) + smoke (~1 min)
-    # exceeded 30 minutes on hosted macos-15 runners.
-    timeout-minutes: 50
+    timeout-minutes: 45
+    env:
+      CCACHE_MAXSIZE: 250M
+      CCACHE_COMPRESSION: "true"
+      CCACHE_NOHASHDIR: "true"
 
     steps:
       - name: Checkout code
@@ -38,37 +41,46 @@ jobs:
 
       - name: Install dependencies
         run: |
-          brew update
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
           # The runner image ships some of these already, and `brew install`
           # of a present formula prints a warning; install only the missing.
-          for formula in cmake pkg-config libsodium opus; do
+          for formula in cmake pkg-config libsodium opus ccache; do
             brew list --versions "$formula" > /dev/null 2>&1 || brew install "$formula"
           done
+
+      - name: Restore ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-macos15-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'src/**', 'tests/**', 'tools/**') }}
+          restore-keys: |
+            ccache-macos15-
 
       - name: Tool versions
         run: |
           xcodebuild -version
           cmake --version
           clang++ --version
+          ccache --version | head -1
           pkg-config --modversion libsodium
           pkg-config --modversion opus
-
-      # The gate lives in scripts/check-format.sh, which installs the
-      # clang-format scripts/tools.sh pins (hash-checked PyPI wheels), so the
-      # three CI workflows and both ci-local scripts run one formatter over
-      # one file set.
-      - name: clang-format (check only)
-        run: bash scripts/check-format.sh
 
       # The configure line (Release + warnings-as-errors) lives in
       # CMakePresets.json (preset release) so this workflow, linux-ci.yml,
       # scripts/build.sh and scripts/ci-local.sh run the identical build.
-      - name: Configure (preset release)
-        run: cmake --preset release
+      - name: Configure (preset release + Ninja)
+        run: |
+          cmake --preset release -G Ninja \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache
 
       # Bound -j: bare `-j` makes macOS runners swap into a multi-hour hang.
       - name: Build
-        run: cmake --build --preset release -j "$(sysctl -n hw.ncpu)"
+        run: |
+          ccache -z
+          cmake --build --preset release -j "$(sysctl -n hw.ncpu)"
+          ccache -s
 
       # Runs every suite, including test_macos_ds4_report (pure DS4 codec)
       # and mac_hid_smoke. The smoke test needs the
@@ -76,17 +88,11 @@ jobs:
       # kernel devices; GitHub runners are unentitled, so it asserts the
       # probe-fallback contract and then exits 77, which SKIP_RETURN_CODE
       # maps to "Skipped" (never a failure, never a silent pass).
-      # clang-tidy 23.1.4 (pinned in scripts/tools.sh) with the shared
-      # .clang-tidy over every first-party translation unit this lane
-      # configured; any finding fails the job.
-      - name: clang-tidy
-        run: bash scripts/check-tidy.sh build
-
       - name: Run tests
         # The runner has AES, so a skipped AES-256-GCM vector fails the run.
         env:
           SATELLITE_TEST_CPU_HAS_AES: "1"
-        run: ctest --preset release
+        run: ctest --preset release -j "$(sysctl -n hw.ncpu)"
 
       - name: Verify .app bundle layout
         run: |
@@ -113,8 +119,85 @@ jobs:
           name: satellite-macos-stub.app
           path: satellite.app
           retention-days: 14
-          # A missing bundle is a failed lane, not a warning annotation.
+          # A missing binary is a failed lane, not a warning annotation.
           if-no-files-found: error
+
+  # Runs beside the build, like windows-ci.yml and linux-ci.yml: clang-tidy
+  # reads only the compile database that configure writes. Sharded 2-way with
+  # a dependency-hashed per-TU pass cache.
+  lint:
+    name: Lint and format (macos, ${{ matrix.shard }}/2)
+    runs-on: macos-15
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Record runner image version
+        run: echo "IMAGE_VERSION=${ImageVersion:-macos-15}" >> "$GITHUB_ENV"
+
+      - name: Restore pinned tool venvs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/tools
+          key: tools-${{ runner.os }}-${{ env.IMAGE_VERSION }}-${{ hashFiles('scripts/tools.sh') }}
+
+      # The gate lives in scripts/check-format.sh, which installs the
+      # clang-format scripts/tools.sh pins (hash-checked PyPI wheels), so the
+      # three CI workflows and both ci-local scripts run one formatter over
+      # one file set.
+      - name: clang-format (check only)
+        if: matrix.shard == 1
+        run: bash scripts/check-format.sh
+
+      - name: Install dependencies
+        run: |
+          for formula in cmake pkg-config libsodium opus; do
+            brew list --versions "$formula" > /dev/null 2>&1 || brew install "$formula"
+          done
+
+      - name: Configure (preset release + Ninja)
+        run: cmake --preset release -G Ninja
+
+      - name: Restore clang-tidy pass cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/tidy-cache
+          key: tidy-macos15-s${{ matrix.shard }}-${{ hashFiles('.clang-tidy', 'scripts/tools.sh', 'CMakeLists.txt', 'src/**', 'tests/**', 'tools/**') }}
+          restore-keys: |
+            tidy-macos15-s${{ matrix.shard }}-
+
+      # clang-tidy 23.1.4 (pinned in scripts/tools.sh) with the shared
+      # .clang-tidy over every first-party translation unit this lane
+      # configured; any finding fails the job.
+      - name: clang-tidy (shard ${{ matrix.shard }}/2)
+        env:
+          TIDY_SHARD: "${{ matrix.shard }}/2"
+          TIDY_CACHE_DIR: ${{ runner.temp }}/tidy-cache
+        run: bash scripts/check-tidy.sh build
+
+  # The check main's protection asks for by name: both jobs above, and neither skipped.
+  ci:
+    name: Build, test, lint, format (macos)
+    needs: [build, lint]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Both jobs passed
+        env:
+          BUILD: ${{ needs.build.result }}
+          LINT: ${{ needs.lint.result }}
+        run: |
+          echo "build and test: ${BUILD}; lint and format: ${LINT}"
+          test "${BUILD}" = success && test "${LINT}" = success
 
   # The release's macos job on every pull request, minus what needs the
   # Developer ID secrets (signing, notarization, stapling): the same
@@ -124,6 +207,14 @@ jobs:
     name: macOS bundle (as the release builds it, unsigned)
     runs-on: macos-15
     timeout-minutes: 30
+    env:
+      CMAKE_GENERATOR: Ninja
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CMAKE_OBJCXX_COMPILER_LAUNCHER: ccache
+      CCACHE_MAXSIZE: 250M
+      CCACHE_COMPRESSION: "true"
+      CCACHE_NOHASHDIR: "true"
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -132,13 +223,25 @@ jobs:
 
       - name: Install dependencies
         run: |
-          brew update
-          for formula in cmake pkg-config libsodium opus create-dmg; do
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
+          for formula in cmake pkg-config libsodium opus create-dmg ccache; do
             brew list --versions "$formula" > /dev/null 2>&1 || brew install "$formula"
           done
 
+      - name: Restore ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-macos15-bundle-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'src/**') }}
+          restore-keys: |
+            ccache-macos15-bundle-
+            ccache-macos15-
+
       - name: Build satellite.app (preset package)
-        run: bash scripts/package-macos.sh build
+        run: |
+          ccache -z
+          bash scripts/package-macos.sh build
+          ccache -s
 
       - name: Stage the .dmg and .zip
         run: bash scripts/package-macos.sh stage "$(tr -d '[:space:]' < VERSION)-dev" -unsigned

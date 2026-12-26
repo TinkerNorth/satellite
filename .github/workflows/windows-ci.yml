@@ -13,16 +13,17 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# The build with its tests and clang-tidy run beside each other, because one after the
-# other they left a slow runner no room. The run of 24 December 2026 that the 45 minutes
-# cut: build 21.0 minutes, clang-tidy 20.6, and the tests stopped after 2.5. The steps
-# after the tests take 2 on any run. Apart, a runner as slow as that one takes about 30
-# minutes for the first job and 23 for the second.
+# The build with its tests and sharded clang-tidy run beside each other, backed
+# by ccache and content-addressed clang-tidy caches.
 jobs:
   build:
     name: Build and test (windows)
     runs-on: windows-2022
     timeout-minutes: 45
+    env:
+      CCACHE_MAXSIZE: 300M
+      CCACHE_COMPRESSION: "true"
+      CCACHE_NOHASHDIR: "true"
 
     # Default to git-bash so the find / xargs / test pipelines match the
     # Linux and macOS workflows verbatim. Build / test steps explicitly
@@ -57,16 +58,30 @@ jobs:
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-cmake
             mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-ccache
             mingw-w64-x86_64-make
             mingw-w64-x86_64-pkgconf
             mingw-w64-x86_64-openssl
             mingw-w64-x86_64-opus
+
+      - name: Restore ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\ccache
+          key: ccache-mingw-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'src/**', 'tests/**', 'tools/**') }}
+          restore-keys: |
+            ccache-mingw-
+
+      - name: Export ccache dir
+        shell: pwsh
+        run: Add-Content $env:GITHUB_ENV "CCACHE_DIR=$(Join-Path $env:RUNNER_TEMP 'ccache')"
 
       - name: Tool versions
         shell: msys2 {0}
         run: |
           cmake --version
           g++ --version | head -1
+          ccache --version | head -1
           # MSYS2 is a rolling repository, so this is whatever OpenSSL it
           # ships today (4.x since 2026). Deliberately unpinned: this lane
           # proves the MinGW toolchain builds and tests, and ships nothing;
@@ -75,15 +90,21 @@ jobs:
           openssl version
 
       # The configure line lives in CMakePresets.json (preset windows-mingw:
-      # MinGW Makefiles, Release, warnings-as-errors) so this workflow and
-      # scripts/build.ps1 / scripts/ci-local.ps1 run the identical build.
-      - name: Configure (Release, preset windows-mingw)
+      # Release, warnings-as-errors); Ninja avoids mingw32-make overhead while
+      # compiling the identical MinGW toolchain and flags.
+      - name: Configure (Release, preset windows-mingw + Ninja)
         shell: msys2 {0}
-        run: cmake --preset windows-mingw
+        run: |
+          cmake --preset windows-mingw -G Ninja \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
       - name: Build
         shell: msys2 {0}
-        run: cmake --build --preset windows-mingw -j "$(nproc)"
+        run: |
+          ccache -z
+          cmake --build --preset windows-mingw -j "$(nproc)"
+          ccache -s
 
       # Libraries and compilers choose code by processor, and runs land on different ones.
       - name: Name the processor
@@ -96,7 +117,7 @@ jobs:
         # says on every processor that it has no AES-256-GCM. The MSVC lane, which builds
         # what people install, runs those vectors on Windows.
         shell: msys2 {0}
-        run: ctest --preset windows-mingw
+        run: ctest --preset windows-mingw -j "$(nproc)"
 
       - name: Verify satellite.exe was produced
         run: |
@@ -154,12 +175,17 @@ jobs:
           # A missing binary is a failed lane, not a warning annotation.
           if-no-files-found: error
 
-  # clang-tidy reads the compile database and the response files that configuring
-  # writes, and nothing the build makes.
+  # clang-tidy reads the compile database that configuring writes, and nothing
+  # the build makes. Sharded 2-way so even a cold run finishes in half the time,
+  # and backed by a dependency-hashed per-TU pass cache.
   lint:
-    name: Lint and format (windows)
+    name: Lint and format (windows, ${{ matrix.shard }}/2)
     runs-on: windows-2022
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     defaults:
       run:
         shell: bash
@@ -171,15 +197,23 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python
+        id: py
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+
+      - name: Restore pinned tool venvs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\tools
+          key: tools-${{ runner.os }}-py${{ steps.py.outputs.python-version }}-${{ hashFiles('scripts/tools.sh') }}
 
       # The gate lives in scripts/check-format.sh, which installs the
       # clang-format scripts/tools.sh pins (hash-checked PyPI wheels), so the
       # three CI workflows and both ci-local scripts run one formatter over
       # one file set.
       - name: clang-format (check only)
+        if: matrix.shard == 1
         run: bash scripts/check-format.sh
 
       # As in the build above, so both read the same compiler and headers.
@@ -197,15 +231,25 @@ jobs:
             mingw-w64-x86_64-openssl
             mingw-w64-x86_64-opus
 
-      - name: Configure (Release, preset windows-mingw)
+      - name: Configure (Release, preset windows-mingw + Ninja)
         shell: msys2 {0}
-        run: cmake --preset windows-mingw
+        run: cmake --preset windows-mingw -G Ninja
+
+      - name: Restore clang-tidy pass cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\tidy-cache
+          key: tidy-windows-s${{ matrix.shard }}-${{ hashFiles('.clang-tidy', 'scripts/tools.sh', 'CMakeLists.txt', 'src/**', 'tests/**', 'tools/**') }}
+          restore-keys: |
+            tidy-windows-s${{ matrix.shard }}-
 
       # clang-tidy 23.1.4 (pinned in scripts/tools.sh) with the shared
       # .clang-tidy over every first-party translation unit this lane
       # configured; any finding fails the job.
-      - name: clang-tidy
+      - name: clang-tidy (shard ${{ matrix.shard }}/2)
         env:
+          TIDY_SHARD: "${{ matrix.shard }}/2"
+          TIDY_CACHE_DIR: ${{ runner.temp }}\tidy-cache
           TIDY_EXPORT_FIXES: ${{ runner.temp }}/tidy-fixes
         run: bash scripts/check-tidy.sh build
 
@@ -213,7 +257,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: tidy-fixes-windows
+          name: tidy-fixes-windows-${{ matrix.shard }}
           path: ${{ runner.temp }}/tidy-fixes
           retention-days: 7
 

@@ -202,6 +202,7 @@ jobs:
     runs-on: windows-2022
     env:
       WIN_SIGN_CERT_BASE64: ${{ secrets.WIN_SIGN_CERT_BASE64 }}
+      VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}\vcpkg-bincache,readwrite
     defaults:
       run:
         shell: bash
@@ -211,6 +212,20 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
+
+      - name: Prepare vcpkg binary cache
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force vcpkg-bincache | Out-Null
+          Add-Content $env:GITHUB_ENV "IMAGE_VERSION=$env:ImageVersion"
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vcpkg-bincache
+          key: vcpkg-bin-${{ runner.os }}-${{ env.IMAGE_VERSION }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg/ports/**') }}
+          restore-keys: |
+            vcpkg-bin-${{ runner.os }}-
 
       - name: Check out vcpkg at the manifest's baseline
         shell: pwsh
@@ -231,7 +246,7 @@ jobs:
           $uiAccess = @()
           if ($env:WIN_SIGN_CERT_BASE64) { $uiAccess = @('-DSATELLITE_UIACCESS=ON') }
           cmake --preset windows-msvc -G $generator -DSATELLITE_RELEASE_VERSION="$display" -DSATELLITE_SENTRY_DSN="$env:SATELLITE_SENTRY_DSN" @uiAccess
-          cmake --build --preset windows-msvc --target satellite
+          cmake --build --preset windows-msvc --target satellite -j $env:NUMBER_OF_PROCESSORS
           if (-not (Test-Path satellite.exe)) { throw "MSVC build did not produce satellite.exe at repo root" }
           if (-not (Test-Path crashpad_handler.exe)) { throw "crashpad_handler.exe was not staged beside satellite.exe" }
           if (-not (Test-Path crashpad_wer.dll)) { throw "crashpad_wer.dll was not staged beside satellite.exe" }

@@ -55,6 +55,9 @@ jobs:
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     env:
       VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}\vcpkg-bincache,readwrite
+      CCACHE_MAXSIZE: 300M
+      CCACHE_COMPRESSION: "true"
+      CCACHE_NOHASHDIR: "true"
     steps:
       - name: Check the inputs
         shell: pwsh
@@ -80,11 +83,19 @@ jobs:
           if ($version -notmatch '^[0-9A-Za-z][0-9A-Za-z._+-]*$') { throw "version label '$version' may only hold letters, digits, '.', '_', '+' and '-'" }
           Add-Content -Path $env:GITHUB_ENV -Value "MEASURE_VERSION=$version"
 
-      - name: Prepare vcpkg binary cache
+      - name: Set up MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: Prepare caches
         shell: pwsh
         run: |
+          $ccacheDir = Join-Path $env:RUNNER_TEMP "ccache"
           New-Item -ItemType Directory -Force vcpkg-bincache | Out-Null
+          New-Item -ItemType Directory -Force $ccacheDir | Out-Null
           Add-Content $env:GITHUB_ENV "IMAGE_VERSION=$env:ImageVersion"
+          Add-Content $env:GITHUB_ENV "CCACHE_DIR=$ccacheDir"
 
       - name: Restore vcpkg binary cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -94,23 +105,55 @@ jobs:
           restore-keys: |
             vcpkg-bin-${{ runner.os }}-
 
+      - name: Restore ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\ccache
+          key: ccache-msvc-bench-${{ env.IMAGE_VERSION }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'vcpkg.json', 'src/**', 'tests/test_lock_laws.cpp', 'tools/bench/**') }}
+          restore-keys: |
+            ccache-msvc-bench-${{ env.IMAGE_VERSION }}-
+            ccache-msvc-${{ env.IMAGE_VERSION }}-
+
+      - name: Install checksummed ccache
+        shell: pwsh
+        env:
+          CCACHE_VERSION: "4.14.4"
+          # ccache-4.14.4-windows-x86_64.zip, from GitHub release v4.14.4.
+          CCACHE_SHA256: "e3084bd3660319dd27d561edb95e33a926b11ca1617985ea50ed8a2ec24fe80e"
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = Join-Path $env:RUNNER_TEMP "ccache.zip"
+          $dir = Join-Path $env:RUNNER_TEMP "ccache-bin"
+          Invoke-WebRequest -Uri "https://github.com/ccache/ccache/releases/download/v$($env:CCACHE_VERSION)/ccache-$($env:CCACHE_VERSION)-windows-x86_64.zip" -OutFile $zip
+          $got = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+          if ($got -ne $env:CCACHE_SHA256) { throw "ccache SHA-256 mismatch: got $got, expected $($env:CCACHE_SHA256)" }
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          $exeDir = (Get-ChildItem -Path $dir -Filter ccache.exe -Recurse | Select-Object -First 1).DirectoryName
+          if (-not $exeDir) { throw "ccache.exe not found in extracted archive" }
+          Add-Content -Path $env:GITHUB_PATH -Value $exeDir
+          & (Join-Path $exeDir "ccache.exe") --version | Select-Object -First 1
+
       - name: Check out vcpkg at the manifest's baseline
         shell: pwsh
         run: ./scripts/setup-vcpkg.ps1
 
-      - name: Configure (MSVC + vcpkg static, Release)
+      - name: Configure (MSVC + vcpkg static + Ninja, Release)
         shell: pwsh
         run: |
-          $generator = ./scripts/windows-vs-generator.ps1
-          cmake --preset windows-msvc -G $generator
+          cmake --preset windows-msvc-ninja `
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache `
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
       - name: Build the benchmarks and the lock-law test
         shell: pwsh
-        run: cmake --build --preset windows-msvc --target bench_frame_path bench_frame_path_lockstats test_lock_laws
+        run: |
+          ccache -z
+          cmake --build --preset windows-msvc-ninja --target bench_frame_path bench_frame_path_lockstats test_lock_laws -j $env:NUMBER_OF_PROCESSORS
+          ccache -s
 
       - name: Lock laws
         shell: pwsh
-        run: ctest --preset windows-msvc -R '^lock_laws$'
+        run: ctest --preset windows-msvc-ninja -R '^lock_laws$'
 
       - name: Fetch the previous release's measurements
         shell: pwsh
