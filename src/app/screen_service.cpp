@@ -524,9 +524,9 @@ ScreenOverview ScreenService::overview() {
         return reason != decltype(reason){} ? reason : failure.load(std::memory_order_seq_cst);
     };
     const LaneTrouble now = trouble();
+    const std::lock_guard<TrackedMutex> lock(mutex_);
     out.reason = lineReason(orFailure(pictureReason_, pictureFailure_), now);
     out.soundReason = lineReason(orFailure(soundReason_, soundFailure_), now);
-    const std::lock_guard<TrackedMutex> lock(mutex_);
     out.screen = hostScreen_;
     out.encoder = encoderName_;
     out.softwareEncoder = softwareEncoder_;
@@ -772,13 +772,6 @@ ScreenService::HostSupport ScreenService::refreshSupport() {
     const bool ready = pictureFault == MediaFault::None;
     picture.screen.hasAes = aes256GcmAvailable();
     maxReferenceDistance_ = picture.maxReferenceDistance;
-    // What failed before this changed may work now.
-    if (pictureReason_.exchange(picture.reason, std::memory_order_seq_cst) != picture.reason) {
-        pictureFailure_.store(PictureReason::None, std::memory_order_seq_cst);
-    }
-    if (soundReason_.exchange(sound.reason, std::memory_order_seq_cst) != sound.reason) {
-        soundFailure_.store(SoundReason::None, std::memory_order_seq_cst);
-    }
     if (pictureFault == MediaFault::BackendUnavailable) {
         note(LogLevel::WARN,
              "The screen cannot be shown now (" + std::to_string(picture.code) + ")");
@@ -789,6 +782,12 @@ ScreenService::HostSupport ScreenService::refreshSupport() {
     }
     change([&] { return director_.setHostSound(soundFault == MediaFault::None); });
     change([&]() -> ScreenEffects {
+        // What failed before this changed may work now.
+        const bool pictureChanged =
+            pictureReason_.load(std::memory_order_seq_cst) != picture.reason;
+        const bool soundChanged = soundReason_.load(std::memory_order_seq_cst) != sound.reason;
+        if (pictureChanged) pictureFailure_.store(PictureReason::None, std::memory_order_seq_cst);
+        if (soundChanged) soundFailure_.store(SoundReason::None, std::memory_order_seq_cst);
         // What made the last start fail says more than that one could be tried.
         if (!ready || pictureFailure_.load(std::memory_order_seq_cst) == PictureReason::None) {
             unavailable_ = picture.detail;
@@ -802,6 +801,11 @@ ScreenService::HostSupport ScreenService::refreshSupport() {
         softwareEncoder_ = picture.softwareEncoder;
         fedoraStockMesa_ = picture.fedoraStockMesa;
         canChooseScreen_ = picture.canChooseScreen;
+        // Publish the reason atomics after all overview fields are updated under
+        // mutex_ so callers polling mediaSupport() never observe a new reason
+        // before soundOutput_, unavailable_, and soundUnavailable_ match.
+        pictureReason_.store(picture.reason, std::memory_order_seq_cst);
+        soundReason_.store(sound.reason, std::memory_order_seq_cst);
         if (!ready) return {};
         hostScreen_ = picture.screen;
         return director_.setHostScreen(picture.screen, freshStreamIdLocked());

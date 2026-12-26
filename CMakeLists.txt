@@ -415,9 +415,13 @@ function(satellite_use_platform_headers name)
 endfunction()
 
 function(satellite_link_opus name)
+    set(scope PRIVATE)
+    if(ARGC GREATER 1)
+        set(scope "${ARGV1}")
+    endif()
     if(MSVC)
         find_package(Opus CONFIG REQUIRED)
-        target_link_libraries(${name} PRIVATE Opus::opus)
+        target_link_libraries(${name} ${scope} Opus::opus)
         return()
     endif()
     find_package(PkgConfig QUIET)
@@ -426,8 +430,8 @@ function(satellite_link_opus name)
     endif()
     if(OPUS_FOUND)
         target_include_directories(${name} SYSTEM PRIVATE ${OPUS_INCLUDE_DIRS})
-        target_link_directories(${name} PRIVATE ${OPUS_LIBRARY_DIRS})
-        target_link_libraries(${name} PRIVATE ${OPUS_LIBRARIES})
+        target_link_directories(${name} ${scope} ${OPUS_LIBRARY_DIRS})
+        target_link_libraries(${name} ${scope} ${OPUS_LIBRARIES})
         return()
     endif()
     # No pkg-config: search for the header at both spellings so a manual
@@ -449,7 +453,7 @@ function(satellite_link_opus name)
             "and set -DOPUS_ROOT=<prefix>.")
     endif()
     target_include_directories(${name} SYSTEM PRIVATE ${OPUS_INCLUDE_DIR})
-    target_link_libraries(${name} PRIVATE ${OPUS_LIBRARY})
+    target_link_libraries(${name} ${scope} ${OPUS_LIBRARY})
 endfunction()
 
 if(WIN32)
@@ -1373,22 +1377,26 @@ endfunction()
 # find_library fallback) on Linux/macOS. The POSIX branches reuse the
 # SODIUM_* variables the satellite block above already resolved.
 function(satellite_link_sodium name)
+    set(scope PRIVATE)
+    if(ARGC GREATER 1)
+        set(scope "${ARGV1}")
+    endif()
     if(MINGW)
         target_include_directories(${name} SYSTEM PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/lib/libsodium/libsodium-win64/include)
-        target_link_directories(${name} PRIVATE
+        target_link_directories(${name} ${scope}
             ${CMAKE_CURRENT_SOURCE_DIR}/lib/libsodium/libsodium-win64/lib)
-        target_link_libraries(${name} PRIVATE sodium)
+        target_link_libraries(${name} ${scope} sodium)
     elseif(MSVC)
         find_package(unofficial-sodium CONFIG REQUIRED)
-        target_link_libraries(${name} PRIVATE unofficial-sodium::sodium)
+        target_link_libraries(${name} ${scope} unofficial-sodium::sodium)
     elseif(SODIUM_FOUND)
         target_include_directories(${name} SYSTEM PRIVATE ${SODIUM_INCLUDE_DIRS})
-        target_link_directories(${name} PRIVATE ${SODIUM_LIBRARY_DIRS})
-        target_link_libraries(${name} PRIVATE ${SODIUM_LIBRARIES})
+        target_link_directories(${name} ${scope} ${SODIUM_LIBRARY_DIRS})
+        target_link_libraries(${name} ${scope} ${SODIUM_LIBRARIES})
     elseif(SODIUM_INCLUDE_DIR AND SODIUM_LIBRARY)
         target_include_directories(${name} SYSTEM PRIVATE ${SODIUM_INCLUDE_DIR})
-        target_link_libraries(${name} PRIVATE ${SODIUM_LIBRARY})
+        target_link_libraries(${name} ${scope} ${SODIUM_LIBRARY})
     else()
         message(FATAL_ERROR
             "libsodium not resolved for ${name}; install libsodium (dev headers) "
@@ -1398,9 +1406,9 @@ endfunction()
 
 # What the tests share, compiled once for all of them: the core but for the session's
 # three, and where there is a libsodium recipe the screen's lane in motion with its
-# synthetic ends. satellite_test_target links it into every test, which takes only the
-# objects it uses; so a test of the core needs neither libsodium nor Opus, and one that
-# reaches them links them itself.
+# synthetic ends. Transitive library dependencies are declared PUBLIC so GNU ld on
+# Linux and MinGW always places third-party/system libs after every static archive
+# that references them, while unreferenced libs stay discarded by the linker.
 set(SATELLITE_TEST_SHARED_SOURCES
     ${SATELLITE_CORE_SOURCES}
     ${SATELLITE_SCREEN_CORE_SOURCES}
@@ -1430,12 +1438,11 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         src/app/screen_settings.cpp
     )
     satellite_use_platform_headers(satellite_test_shared)
-    satellite_link_opus(satellite_test_shared)
-    satellite_link_sodium(satellite_test_shared)
-    # Their headers are for this library; what a test links is the test's own.
-    set_property(TARGET satellite_test_shared PROPERTY INTERFACE_LINK_LIBRARIES "")
+    satellite_link_opus(satellite_test_shared PUBLIC)
+    satellite_link_sodium(satellite_test_shared PUBLIC)
+    target_link_libraries(satellite_test_shared PUBLIC Threads::Threads)
     if(WIN32)
-        target_link_libraries(satellite_test_shared INTERFACE ws2_32 avrt)
+        target_link_libraries(satellite_test_shared PUBLIC ws2_32 avrt winmm)
     endif()
 endif()
 
@@ -1455,7 +1462,6 @@ if(TARGET satellite)
     satellite_link_sodium(satellite_test_session_plain)
     target_include_directories(satellite_test_session_plain SYSTEM PRIVATE
         $<TARGET_PROPERTY:OpenSSL::SSL,INTERFACE_INCLUDE_DIRECTORIES>)
-    set_property(TARGET satellite_test_session_plain PROPERTY INTERFACE_LINK_LIBRARIES "")
 endif()
 if(NOT APPLE)
     target_link_libraries(satellite_test_session_plain INTERFACE satellite_test_shared)
@@ -1478,7 +1484,6 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_include_directories(satellite_test_session_seams SYSTEM PRIVATE
             $<TARGET_PROPERTY:OpenSSL::SSL,INTERFACE_INCLUDE_DIRECTORIES>)
     endif()
-    set_property(TARGET satellite_test_session_seams PROPERTY INTERFACE_LINK_LIBRARIES "")
 endif()
 if(NOT APPLE)
     target_link_libraries(satellite_test_session_seams INTERFACE satellite_test_shared)
@@ -1493,8 +1498,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_include_directories(satellite_test_linux_screen SYSTEM PRIVATE
             $<TARGET_PROPERTY:OpenSSL::SSL,INTERFACE_INCLUDE_DIRECTORIES>)
     endif()
-    set_property(TARGET satellite_test_linux_screen PROPERTY INTERFACE_LINK_LIBRARIES "")
-    target_link_libraries(satellite_test_linux_screen INTERFACE satellite_test_shared)
+    target_link_libraries(satellite_test_linux_screen PUBLIC satellite_test_shared ${CMAKE_DL_LIBS})
 elseif(WIN32)
     add_library(satellite_test_win_screen STATIC
         ${SATELLITE_WIN_PICTURE_SOURCES}
@@ -1507,8 +1511,21 @@ elseif(WIN32)
     satellite_use_platform_headers(satellite_test_win_screen)
     satellite_link_win_picture(satellite_test_win_screen)
     satellite_test_warnings(satellite_test_win_screen)
-    set_property(TARGET satellite_test_win_screen PROPERTY INTERFACE_LINK_LIBRARIES "")
-    target_link_libraries(satellite_test_win_screen INTERFACE satellite_test_shared)
+    target_link_libraries(satellite_test_win_screen PUBLIC
+        satellite_test_shared
+        mfuuid
+        runtimeobject
+        ole32
+        oleaut32
+        advapi32
+        user32
+        avrt
+        cfgmgr32
+        shell32
+        propsys
+        uuid
+        ws2_32
+    )
 endif()
 
 # Two tests that never end: the watch names the case and the function, and the exit code is
@@ -1937,9 +1954,21 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         )
         satellite_measure_locks(satellite_test_lockstats_shared)
         satellite_test_warnings(satellite_test_lockstats_shared)
-        satellite_link_sodium(satellite_test_lockstats_shared)
-        satellite_link_opus(satellite_test_lockstats_shared)
-        set_property(TARGET satellite_test_lockstats_shared PROPERTY INTERFACE_LINK_LIBRARIES "")
+        satellite_link_sodium(satellite_test_lockstats_shared PUBLIC)
+        satellite_link_opus(satellite_test_lockstats_shared PUBLIC)
+        target_link_libraries(satellite_test_lockstats_shared PUBLIC
+            OpenSSL::SSL
+            OpenSSL::Crypto
+            Threads::Threads
+            ws2_32
+            avrt
+            advapi32
+            user32
+            setupapi
+            shell32
+            ole32
+            winmm
+        )
     endif()
 
     set(SATELLITE_LOCK_LAW_SOURCES
@@ -2179,17 +2208,24 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         SATELLITE_BUILD_TESTS
     )
     satellite_test_warnings(satellite_test_route_common)
-    satellite_link_sodium(satellite_test_route_common)
-    satellite_link_opus(satellite_test_route_common)
-    set_property(TARGET satellite_test_route_common PROPERTY INTERFACE_LINK_LIBRARIES "")
+    satellite_link_sodium(satellite_test_route_common PUBLIC)
+    satellite_link_opus(satellite_test_route_common PUBLIC)
     if(APPLE)
-        target_link_libraries(satellite_test_route_common INTERFACE
+        target_link_libraries(satellite_test_route_common PUBLIC
             satellite_test_session_seams
+            OpenSSL::SSL
+            OpenSSL::Crypto
+            Threads::Threads
+            "-framework IOKit"
+            "-framework CoreFoundation"
         )
     else()
-        target_link_libraries(satellite_test_route_common INTERFACE
+        target_link_libraries(satellite_test_route_common PUBLIC
             satellite_test_session_seams
             satellite_test_shared
+            OpenSSL::SSL
+            OpenSSL::Crypto
+            Threads::Threads
         )
     endif()
 
@@ -2944,9 +2980,7 @@ if(TARGET satellite)
         src/app/cast_media_bridge.cpp
         src/app/screen_host.cpp
     )
-    # The headers alone: what a test links is the test's own.
-    target_include_directories(satellite_test_shared SYSTEM PRIVATE
-        $<TARGET_PROPERTY:OpenSSL::SSL,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_link_libraries(satellite_test_shared PUBLIC OpenSSL::SSL OpenSSL::Crypto)
     if(WIN32)
         # SATELLITE_CAST_MEDIA_SOURCES are already compiled into
         # satellite_test_lockstats_shared; compile only the remaining Cast
@@ -2965,15 +2999,23 @@ if(TARGET satellite)
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/tests
     )
-    target_include_directories(satellite_test_fake_cast SYSTEM PRIVATE
-        $<TARGET_PROPERTY:OpenSSL::SSL,INTERFACE_INCLUDE_DIRECTORIES>
-    )
     satellite_use_platform_headers(satellite_test_fake_cast)
     satellite_test_warnings(satellite_test_fake_cast)
-    set_property(TARGET satellite_test_fake_cast PROPERTY INTERFACE_LINK_LIBRARIES "")
     if(NOT APPLE)
         target_link_libraries(satellite_test_fake_cast INTERFACE
             $<$<NOT:$<BOOL:$<TARGET_PROPERTY:SATELLITE_MEASURES_LOCKS>>>:satellite_test_shared>)
+        if(WIN32)
+            target_link_libraries(satellite_test_fake_cast INTERFACE
+                $<$<BOOL:$<TARGET_PROPERTY:SATELLITE_MEASURES_LOCKS>>:satellite_test_lockstats_shared>)
+        endif()
+    endif()
+    target_link_libraries(satellite_test_fake_cast PUBLIC
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        Threads::Threads
+    )
+    if(WIN32)
+        target_link_libraries(satellite_test_fake_cast PUBLIC ws2_32)
     endif()
 
     set(SATELLITE_CAST_TESTS
