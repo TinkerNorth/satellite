@@ -29,6 +29,8 @@ static void test_full_round_trip() {
     in.networkInterface = "eth0";
     in.allowPublicNetwork = true;
     in.allowMouseControl = false;
+    in.allowScreen = true;
+    in.screenPort = 9990;
     in.controllerAudio = false;
     in.installDefaultsStamp = "20261018-1";
     in.controllerAudioMic = false;
@@ -73,6 +75,8 @@ static void test_full_round_trip() {
     EXPECT_EQ(out.networkInterface, in.networkInterface);
     EXPECT_EQ(out.allowPublicNetwork, in.allowPublicNetwork);
     EXPECT_EQ(out.allowMouseControl, in.allowMouseControl);
+    EXPECT_EQ(out.allowScreen, in.allowScreen);
+    EXPECT_EQ(out.screenPort, in.screenPort);
     EXPECT_EQ(out.controllerAudio, in.controllerAudio);
     EXPECT_EQ(out.controllerAudioMic, in.controllerAudioMic);
     EXPECT_EQ(out.controllerAudioSpeaker, in.controllerAudioSpeaker);
@@ -249,6 +253,63 @@ static void test_allow_mouse_control_default_and_persistence() {
     Config junk;
     parseConfigInto(R"({"allowMouseControl":"no"})", junk);
     EXPECT(junk.allowMouseControl);
+}
+
+static void test_allow_screen_default_and_persistence() {
+    TEST("allowScreen: off by default, absent or wrong-typed reads as off, explicit true persists");
+    EXPECT(!Config{}.allowScreen);
+    Config legacy;
+    parseConfigInto(R"({"udpPort":9876,"allowMouseControl":true})", legacy);
+    EXPECT(!legacy.allowScreen);
+    Config junk;
+    parseConfigInto(R"({"allowScreen":1})", junk);
+    EXPECT(!junk.allowScreen);
+    Config on;
+    on.allowScreen = true;
+    Config out;
+    parseConfigInto(serializeConfig(on), out);
+    EXPECT(out.allowScreen);
+}
+
+static void test_screen_restore_token_default_and_persistence() {
+    TEST("screenRestoreToken: empty by default, absent reads empty, opaque token round-trips");
+    EXPECT(Config{}.screenRestoreToken.empty());
+    Config legacy;
+    parseConfigInto(R"({"udpPort":9876,"allowScreen":true})", legacy);
+    EXPECT(legacy.screenRestoreToken.empty());
+
+    Config in;
+    in.screenRestoreToken = "portal-restore-token-opaque-7a9b";
+    const std::string text = serializeConfig(in);
+    EXPECT(text.find("\"screenRestoreToken\"") != std::string::npos);
+    Config out;
+    parseConfigInto(text, out);
+    EXPECT_EQ(out.screenRestoreToken, in.screenRestoreToken);
+}
+
+static int screenPortFrom(const char* text) {
+    Config cfg;
+    parseConfigInto(text, cfg);
+    return cfg.screenPort;
+}
+
+static void test_screen_port_loads_and_settles() {
+    TEST("screenPort: 9880 by default, a stored one is read, one out of range is not");
+    EXPECT_EQ(Config{}.screenPort, 9880);
+    EXPECT_EQ(screenPortFrom("{}"), 9880);
+    EXPECT_EQ(screenPortFrom(R"({"screenPort":20000})"), 20000);
+    EXPECT_EQ(screenPortFrom(R"({"screenPort":80})"), 9880);
+    EXPECT_EQ(screenPortFrom(R"({"screenPort":70000})"), 9880);
+
+    TEST("screenPort: a config whose own ports hold it moves the screen port, never the others");
+    Config cfg;
+    parseConfigInto(R"({"udpPort":9880})", cfg);
+    EXPECT_EQ(cfg.udpPort, 9880);
+    EXPECT_EQ(cfg.screenPort, 9881);
+    EXPECT_EQ(screenPortFrom(R"({"udpPort":9880,"webPort":9881,"discPort":9882})"), 9883);
+    EXPECT_EQ(screenPortFrom(R"({"screenPort":9443})"), 9444);
+    EXPECT_EQ(screenPortFrom(R"({"screenPort":9878})"), 9880);
+    EXPECT_EQ(screenPortFrom(R"({"udpPort":65535,"screenPort":65535})"), 9880);
 }
 
 static void test_install_defaults_apply_once_per_stamp() {
@@ -437,5 +498,8 @@ int main() {
         test_last_check_epoch_64bit();
         test_controller_db_updates_default_and_persistence();
         test_allow_mouse_control_default_and_persistence();
+        test_allow_screen_default_and_persistence();
+        test_screen_restore_token_default_and_persistence();
+        test_screen_port_loads_and_settles();
     });
 }

@@ -26,6 +26,10 @@ to the files that pin them.
 | [HIDMaestro](https://github.com/hifihedgehog/HIDMaestro) | 2.3.0 | `MIT` | Windows only. `HIDMaestro.Core.dll` (the SDK release zip, hash-pinned in `redist/SHA256SUMS`) inside the published `satellite-hm-helper.exe`, plus seven profile copies cut from its catalog files. The SDK embeds its UMDF2 driver (release 2.1.0, INF 2.1.0.1716) and usbip-win2 0.9.8.1's host-controller package, installed on the user's machine by the helper. | Keep the copyright and permission notice; usbip-win2 (`BSD-2-Clause`) carries its own notice inside the SDK |
 | [ViGEmBus](https://github.com/nefarius/ViGEmBus) | 1.22.0 | `BSD-3-Clause` | Windows only. The upstream installer, unchanged, bundled by the Inno Setup installer and run once at machine scope. Upstream is archived. | Keep the copyright notice and conditions |
 | [ViGEm client headers](https://github.com/ViGEm/ViGEmClient) | v1.21.222.0 | `MIT` | Windows only. A hand-maintained subset of the IOCTL definitions under `vigem/include/ViGEm/`, compiled in, with local corrections (`lib/VENDORED.md`). | Keep the copyright and permission notice below |
+| [nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers) | 11.1.5.4 | `MIT` | Windows only. Official NVIDIA Video Codec SDK C header `lib/nvenc/nvEncodeAPI.h`, compiled in to call System32 `nvEncodeAPI64.dll` at runtime. | Keep the copyright and permission notice below |
+| [AMD AMF](https://github.com/GPUOpen-LibrariesAndSDKs/AMF) | 1.5.3 | `MIT` | Windows only. Official Advanced Media Framework headers under `lib/amf/`, compiled in to call System32 `amfrt64.dll` at runtime. | Keep the copyright and permission notice below |
+| [Intel libvpl](https://github.com/intel/libvpl) | 2.18.0 | `MIT` | Windows only. Official Intel Video Processing Library C API headers under `lib/vpl/`, compiled in to call the driver-registered Quick Sync runtime DLL at runtime. | Keep the copyright and permission notice below |
+| [openscreen](https://github.com/chromium/openscreen)'s Cast certificates | dd93959109fdb354d6dc247a5a3fe988344c5fb6 | `BSD-3-Clause` | Compiled in on every platform as data (`src/net/cast_roots.cpp`), no code: the three certificates of Google's that a Cast device's proof ends at, which run out on 2032-12-12, 2034-03-28 and 2036-07-27, and the revocation list Google signed for Chromium. Three device chains serve the tests alone. Sources in `lib/VENDORED.md`. | Keep the copyright notice and conditions below |
 | Linux system libraries: libcurl, GTK 3, libayatana-appindicator, libnotify | the distribution's | `curl`, `LGPL-2.1-or-later`, `LGPL-3.0-only` / `LGPL-2.1-only`, `LGPL-2.1-or-later` | Linked dynamically from the user's distribution (the AppImage carries the copies linuxdeploy bundles). The tray libraries are optional at build time. | None beyond the libraries' own terms for a dynamic link |
 | [Kenney Input Prompts](https://kenney.nl/assets/input-prompts) | the pack as vendored | `CC0-1.0` | The controller artwork under `web/img/icons/ctrl-*.svg` and `web/img/catalog/`, recolored. See [`DESIGN.md`](DESIGN.md). | None (public domain dedication) |
 | [Inter](https://rsms.me/inter/) via Google Fonts | served by Google | `OFL-1.1` | Not shipped. `web/style.css` imports it from `fonts.googleapis.com` when the dashboard is opened in a browser that can reach it; otherwise the system font is used. | None for redistributors |
@@ -71,6 +75,11 @@ an upstream source file:
   which `src/platform/linux/gamepad_adapter.cpp` follows so SDL numbers the
   virtual pad's buttons the way it numbers a real one. A device fact, not
   SDL code.
+- **Google Cast's protocol between a sender and a device**: the messages and
+  their framing, the namespaces, and the rules by which a device's proof is
+  judged (`src/core/cast/`, `src/net/cast_*`), from Google's Cast
+  documentation and from openscreen's and Chromium's sources, which are named
+  in `SECURITY.md` rule by rule.
 
 ## 3. Notices
 
@@ -131,8 +140,45 @@ Copyright (c) 2016-2023 Nefarius Software Solutions e.U. and Contributors
 
 MIT, as stated at the top of each file under `vigem/include/ViGEm/`.
 
+### openscreen and Chromium
+
+```
+Copyright 2018 The Chromium Authors
+```
+
+BSD-3-Clause; the full text is openscreen's `LICENSE`
+(<https://chromium.googlesource.com/openscreen/+/HEAD/LICENSE>).
+
 ### HIDMaestro and ViGEmBus
 
 Both ship as their upstream release files with their own `LICENSE`
 (HIDMaestro: MIT, including `THIRD-PARTY-NOTICES.txt` in the release zip;
 ViGEmBus: BSD-3-Clause), installed unchanged.
+
+### nv-codec-headers (`nvEncodeAPI.h`)
+
+```
+Copyright (c) 2010-2021 NVIDIA Corporation
+MIT License
+```
+
+The full MIT permission notice is at the top of `lib/nvenc/nvEncodeAPI.h`.
+
+### AMD AMF
+
+```
+Copyright (c) 2016-2018 Advanced Micro Devices, Inc. All rights reserved.
+MIT License
+```
+
+The full MIT permission notice is at the top of each header under `lib/amf/`.
+
+### Intel libvpl
+
+```
+Copyright (c) 2020 Intel Corporation
+SPDX-License-Identifier: MIT
+```
+
+The full MIT text is Intel libvpl's `LICENSE`
+(<https://github.com/intel/libvpl/blob/master/LICENSE>).

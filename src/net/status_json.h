@@ -19,6 +19,11 @@ struct StatusFields {
     int webPort = 0;
     bool autoStart = false;
     bool allowMouseControl = true;
+    bool allowScreen = false;
+    int screenPort = 0;
+    // Whether this build can show the screen at all, so the settings page can
+    // say what the switch amounts to here.
+    bool screenSupported = false;
     bool discoveryBroadcastEnabled = false;
     bool controllerAudio = true;
     bool controllerAudioMic = true;
@@ -53,6 +58,7 @@ struct StatusFields {
     uint64_t authBadProof = 0;
     uint64_t sessionsReaped = 0;
     JsonOut backend;
+    JsonOut screen; // the media lane's counters; null where nothing can show it
 };
 
 inline std::string buildStatusJson(const StatusFields& f) {
@@ -64,6 +70,9 @@ inline std::string buildStatusJson(const StatusFields& f) {
     j["webPort"] = f.webPort;
     j["autoStart"] = f.autoStart;
     j["allowMouseControl"] = f.allowMouseControl;
+    j["allowScreen"] = f.allowScreen;
+    j["screenPort"] = f.screenPort;
+    j["screenSupported"] = f.screenSupported;
     j["discoveryBroadcastEnabled"] = f.discoveryBroadcastEnabled;
     j["controllerAudio"] = f.controllerAudio;
     j["controllerAudioMic"] = f.controllerAudioMic;
@@ -82,6 +91,7 @@ inline JsonOut rxCountsJson(const RxCounts& rx) {
     JsonOut j;
     j["input"] = rx.input;
     j["heartbeat"] = rx.heartbeat;
+    j["screenHeartbeat"] = rx.screenHeartbeat;
     j["motion"] = rx.motion;
     j["battery"] = rx.battery;
     j["pointer"] = rx.pointer;
@@ -106,6 +116,7 @@ inline JsonOut txCountsJson(const TxCounts& tx) {
     j["hapticAudio"] = tx.hapticAudio;
     j["micLed"] = tx.micLed;
     j["pointerRefused"] = tx.pointerRefused;
+    j["screenState"] = tx.screenState;
     j["sessionClose"] = tx.sessionClose;
     j["unroutable"] = tx.unroutable;
     j["encryptFailed"] = tx.encryptFailed;
@@ -172,6 +183,7 @@ inline std::string buildDebugJson(const StatusFields& f) {
     j["auth"] = std::move(auth);
 
     j["sessionsReaped"] = f.sessionsReaped;
+    j["screen"] = f.screen;
     return jsonDump(j);
 }
 

@@ -280,6 +280,53 @@ class IClientPort {
     virtual void sendPointerRefused(const SessionEndpoint& to, uint8_t state) = 0;
 };
 
+// The screen state notice (0x0018, protocol 6), payload: screenEpoch u32 BE.
+// Its own port, so a client port without a screen lane stays as it is. Called on
+// the receive thread at a heartbeat and on whichever thread moved the epoch, so
+// an implementation never waits: a notice behind a send in progress goes out
+// right after it, and a newer epoch replaces one still waiting.
+class IScreenNoticePort {
+  public:
+    virtual ~IScreenNoticePort() = default;
+
+    virtual void sendScreenState(const SessionEndpoint& to, uint32_t screenEpoch) = 0;
+};
+
+// How a session ended, as the screen's owner needs to know it. Not on the wire: a
+// device is told a CLOSE_REASON_*, and one that went silent is told nothing.
+enum class SessionEnding : uint8_t {
+    Shutdown,
+    Closed,   // the device closed it, or paired again
+    TimedOut, // the device went silent
+    Kicked,   // the operator did
+    Unpaired, // the operator or the device itself removed the pairing
+};
+
+// The grants of the screen are numbered as they are made. `grant` is the newest one
+// when the session ended: a stream made under a later one is not this session's, however
+// late the news of its end comes.
+struct EndedSession {
+    std::string deviceId;
+    uint64_t grant = 0;
+    bool operator==(const EndedSession&) const = default;
+};
+
+// The other way round: what the sessions tell the owner of the screen's streams.
+// Every way a session ends comes through here, so no stream outlives the session
+// that was allowed it. Called outside every lock of the session service.
+class IScreenSessionsPort {
+  public:
+    virtual ~IScreenSessionsPort() = default;
+
+    // A device whose last session with the screen grant ended. An unpaired one is told
+    // of even when it had none.
+    virtual void onSessionsEnded(const std::vector<EndedSession>& ended, SessionEnding how) = 0;
+    // The session lives on without the screen grant.
+    virtual void onScreenGrantLost(const EndedSession& session) = 0;
+    // The switch, or what this PC can show, changed.
+    virtual void onScreenPolicyChanged() = 0;
+};
+
 class ILogPort {
   public:
     virtual ~ILogPort() = default;

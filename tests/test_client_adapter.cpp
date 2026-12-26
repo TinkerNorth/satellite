@@ -246,6 +246,94 @@ void test_sendPointerRefused_wireFormat() {
     if (packet.payload.size() == 1) EXPECT_EQ((int)packet.payload[0], (int)POINTER_REFUSED_CLEARED);
 }
 
+void test_sendScreenState_wireFormat() {
+    TEST("client adapter: sendScreenState emits 0x0018 with the epoch, big endian");
+    Loopback loop;
+    EXPECT(loop.ready());
+    if (!loop.ready()) return;
+    ClientAdapter client;
+    client.setSocket(loop.sender());
+    Session session(loop.clientAddr());
+    client.sendScreenState(session.endpoint, 0x01020304u);
+    Packet packet;
+    EXPECT(loop.receive(session.conn.sessionKey, packet));
+    EXPECT_EQ(packet.msgType, MSG_SCREEN_STATE);
+    EXPECT(packet.payload == (std::vector<uint8_t>{1, 2, 3, 4}));
+}
+
+void test_aDeferredScreenNoticeFollowsTheAck() {
+    TEST("client adapter: a screen notice never waits, and the newest epoch goes out once");
+    Loopback loop;
+    EXPECT(loop.ready());
+    if (!loop.ready()) return;
+    ClientAdapter client;
+    client.setSocket(loop.sender());
+    Session session(loop.clientAddr());
+    session.slot.txGate.store(1);
+    client.sendScreenState(session.endpoint, 7);
+    client.sendScreenState(session.endpoint, 0);
+    client.sendHeartbeatAck(session.endpoint, true, 0, 1, 0);
+    EXPECT_EQ(session.slot.txCounter.load(), 0u);
+
+    session.slot.txGate.store(0);
+    client.sendMicLed(session.conn, 0, MIC_LED_STATE_OFF);
+    Packet packet;
+    EXPECT(loop.receive(session.conn.sessionKey, packet));
+    EXPECT_EQ(packet.msgType, MSG_MIC_LED);
+    EXPECT(loop.receive(session.conn.sessionKey, packet));
+    EXPECT_EQ(packet.msgType, MSG_HEARTBEAT_ACK);
+    EXPECT(loop.receive(session.conn.sessionKey, packet));
+    EXPECT_EQ(packet.msgType, MSG_SCREEN_STATE);
+    EXPECT(packet.payload == (std::vector<uint8_t>{0, 0, 0, 0}));
+    EXPECT_EQ(session.slot.txCounter.load(), 3u);
+    EXPECT_EQ(session.slot.txDeferredScreen.load(), 0u);
+}
+
+// A notice stored while the send that holds the gate is letting go of it: the one
+// letting go must look again, or the notice waits for some later send. Two threads
+// meet at each round; whoever is last must have left nothing behind. A round offers a
+// bounded number of notices, another one each time, so their last falls all over the
+// send. Offering them until the gate is seen free has no end: a sender that finds a new
+// notice takes the gate again at once, and a processor that owns the cache line may
+// never show another one the moment between.
+void test_aScreenNoticeIsNeverLeftBehindByTheSendLettingGo() {
+    TEST("client adapter: a notice that lands while a send lets the gate go is not left behind");
+    constexpr int ROUNDS = 40000;
+    constexpr int MOST_NOTICES = 64;
+    constexpr int LOOKS_BEFORE_YIELD = 2000; // on one processor the other needs its turn
+    Loopback loop;
+    EXPECT(loop.ready());
+    if (!loop.ready()) return;
+    ClientAdapter client;
+    client.setSocket(loop.sender());
+    Session session(loop.clientAddr());
+    std::atomic<int> started{0};
+    std::atomic<int> finished{0};
+    std::thread lights([&] {
+        for (int round = 1; round <= ROUNDS; round++) {
+            while (started.load() < round) std::this_thread::yield();
+            client.sendMicLed(session.conn, 0, MIC_LED_STATE_OFF);
+            finished.store(round);
+        }
+    });
+    int leftBehind = 0;
+    for (int round = 1; round <= ROUNDS; round++) {
+        started.store(round);
+        for (int looks = 0; session.slot.txGate.load() == 0 && finished.load() < round; looks++) {
+            if (looks >= LOOKS_BEFORE_YIELD) std::this_thread::yield();
+        }
+        const int notices = 1 + round % MOST_NOTICES;
+        for (int i = 0; i < notices && session.slot.txGate.load() != 0; i++) {
+            client.sendScreenState(session.endpoint, static_cast<uint32_t>(round));
+        }
+        while (finished.load() < round) std::this_thread::yield();
+        if (session.slot.txDeferredScreen.load() != 0) leftBehind++;
+        session.slot.txDeferredScreen.store(0);
+    }
+    lights.join();
+    EXPECT_EQ(leftBehind, 0);
+}
+
 } // namespace
 
 int main() {
@@ -257,6 +345,9 @@ int main() {
         test_aDeferredAckLeavesRightAfterTheSendHoldingTheGate();
         test_sendersOnSeveralThreadsReachTheClientInCounterOrder();
         test_sendPointerRefused_wireFormat();
+        test_sendScreenState_wireFormat();
+        test_aDeferredScreenNoticeFollowsTheAck();
+        test_aScreenNoticeIsNeverLeftBehindByTheSendLettingGo();
         netShutdown();
         return 0;
     });

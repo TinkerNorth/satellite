@@ -31,6 +31,8 @@ static const UINT WM_OPEN_DASHBOARD = WM_USER + 102;
 static const UINT WM_UPDATE_NOTIFY = WM_USER + 103;
 static const UINT WM_PAIR_REVIEW = WM_USER + 104;
 static const UINT WM_OPEN_SETTINGS = WM_USER + 105;
+// What a device shows or plays changed. Any thread posts it; the GUI thread asks what.
+static const UINT WM_SCREEN_CHANGED = WM_USER + 106;
 
 // index to deviceId for tray-menu pairing items. GUI-thread only; no lock.
 static std::vector<std::string> g_menuPairIds;
@@ -47,14 +49,7 @@ static std::vector<std::string> g_incoming;
 static std::mutex g_updateNotifyMtx;
 static std::vector<std::string> g_pendingUpdateVersions;
 
-static std::wstring toWide(const std::string& s) {
-    if (s.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
-}
+using satellite::tray::toWide;
 
 // The TrayServices createTrayWindow passed as the creation parameter, kept
 // with the window at WM_NCCREATE; it outlives the message loop.
@@ -77,9 +72,11 @@ static satellite::tray::TrayStatusInput currentTrayStatus(const TrayServices& se
     if (g_configStore) {
         const std::shared_ptr<const Config> cfg = g_configStore->current();
         in.udpPort = cfg->udpPort;
+        in.screenPort = cfg->screenPort;
         in.clientPort = DEFAULT_CLIENT_PORT;
         in.webPort = cfg->webPort;
     }
+    in.screenRows = services.screen.tooltipRows();
     in.pendingPairRequests = pendingPairRequests().size();
     const UpdateStatusSnapshot upd = services.updates.snapshot();
     in.updateReady = (upd.state == UpdateState::Downloaded && upd.info.available);
@@ -119,6 +116,18 @@ static void appendPairRequestItems(HMENU menu) {
     if (!g_menuPairIds.empty()) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 }
 
+void notifyScreenChangedWindows() {
+    if (g_hwnd != nullptr) PostMessageW(g_hwnd, WM_SCREEN_CHANGED, 0, 0);
+}
+
+// Reads what the devices have now, and says what began since the last time.
+static void refreshScreen(HWND hwnd) {
+    for (const satellite::tray::ScreenNotice& notice : trayServices(hwnd).screen.refresh()) {
+        if (!showScreenToast(notice.text)) shell_integration::showToast("", notice.text);
+    }
+    updateTrayTooltip();
+}
+
 // Rebuilt each open so the label reflects the current update state.
 static void appendUpdateItem(HWND hwnd, HMENU menu) {
     const UpdateStatusSnapshot snap = trayUpdates(hwnd).snapshot();
@@ -132,9 +141,12 @@ void showTrayMenu(HWND hwnd) {
     GetCursorPos(&pt);
     HMENU menu = CreatePopupMenu();
 
+    refreshScreen(hwnd);
+    const satellite::tray::TrayScreen& screen = trayServices(hwnd).screen;
     const satellite::tray::TrayStatusInput status = currentTrayStatus(trayServices(hwnd));
     const std::wstring statusLabel = toWide(satellite::tray::formatTrayStatusLine(status));
     AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, statusLabel.c_str());
+    satellite::tray::appendScreenItems(menu, screen.rows(), screen.stopItem());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     appendPairRequestItems(menu);
@@ -142,6 +154,8 @@ void showTrayMenu(HWND hwnd) {
     const std::shared_ptr<const Config> cfg = g_configStore->current();
     const UINT mouseFlags = MF_STRING | (cfg->allowMouseControl ? MF_CHECKED : MF_UNCHECKED);
     AppendMenuW(menu, mouseFlags, IDM_ALLOW_MOUSE_CONTROL, L"Allow mouse control");
+    satellite::tray::appendScreenSwitch(menu, screen.switchLabel(), screen.switchWorks(),
+                                        screen.switchOn());
     const UINT autoStartFlags = MF_STRING | (cfg->autoStart ? MF_CHECKED : MF_UNCHECKED);
     AppendMenuW(menu, autoStartFlags, IDM_AUTO_START, L"Start with Windows");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -394,6 +408,20 @@ static void onMenuCommand(HWND hwnd, UINT cmd) {
                    (next->allowMouseControl ? "on" : "off"));
         break;
     }
+    case IDM_ALLOW_SCREEN: {
+        const std::shared_ptr<const Config> next = g_configStore->update([](Config& cfg) {
+            cfg.allowScreen = !cfg.allowScreen;
+            return true;
+        });
+        trayServices(hwnd).sessions.notifyScreenPolicyChanged();
+        logMsg(LogLevel::INFO, "tray",
+               std::string("Allow screen and sound set to ") + (next->allowScreen ? "on" : "off"));
+        break;
+    }
+    case IDM_STOP_SCREEN:
+        logMsg(LogLevel::INFO, "tray", "The operator stopped the picture and the sound");
+        trayServices(hwnd).screen.stopEverything();
+        break;
     case IDM_AUTO_START: {
         const std::shared_ptr<const Config> next = g_configStore->update([](Config& cfg) {
             cfg.autoStart = !cfg.autoStart;
@@ -483,6 +511,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_UPDATE_NOTIFY:
         onUpdateNotify();
+        return 0;
+    case WM_SCREEN_CHANGED:
+        refreshScreen(hwnd);
         return 0;
     case WM_COMMAND:
         onMenuCommand(hwnd, LOWORD(wp));

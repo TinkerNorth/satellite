@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+
+// Hardened DLL loader for the Windows screen pipeline. Loads system and GPU runtime
+// libraries strictly by full path from System32 or a validated DriverStore registration,
+// preserving hardenDllSearchPath() and never searching CWD or PATH.
+#pragma once
+
+#ifdef _WIN32
+
+#include "platform/windows/screen/win_com.h"
+
+#include <string>
+#include <string_view>
+
+namespace satellite::screen::win {
+
+class UniqueModule {
+  public:
+    UniqueModule() noexcept = default;
+    explicit UniqueModule(HMODULE module) noexcept : module_(module) {}
+    ~UniqueModule() { reset(); }
+    UniqueModule(const UniqueModule&) = delete;
+    UniqueModule& operator=(const UniqueModule&) = delete;
+    UniqueModule(UniqueModule&& other) noexcept : module_(other.module_) {
+        other.module_ = nullptr;
+    }
+    UniqueModule& operator=(UniqueModule&& other) noexcept {
+        if (this == &other) return *this;
+        reset();
+        module_ = other.module_;
+        other.module_ = nullptr;
+        return *this;
+    }
+
+    void reset(HMODULE module = nullptr) noexcept {
+        if (module_ != nullptr) FreeLibrary(module_);
+        module_ = module;
+    }
+    HMODULE get() const noexcept { return module_; }
+    explicit operator bool() const noexcept { return module_ != nullptr; }
+
+  private:
+    HMODULE module_ = nullptr;
+};
+
+// Loads `<System32>\<dllName>` with LOAD_LIBRARY_SEARCH_SYSTEM32. Rejects names with
+// path separators.
+UniqueModule loadSystem32Dll(std::wstring_view dllName);
+
+// Loads an Intel DriverStore or System32 runtime DLL after verifying its parent directory
+// against `isTrustedIntelDriverDir`, using LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+// LOAD_LIBRARY_SEARCH_SYSTEM32 so sibling driver binaries resolve without loosening the
+// process search path.
+UniqueModule loadVerifiedDriverDll(const std::wstring& fullPath);
+
+// Returns `%SystemRoot%` (e.g. `C:\Windows`) in UTF-8.
+std::string windowsRootDirUtf8();
+
+// `-Wcast-function-type`-clean GetProcAddress wrapper matching app_lifecycle.cpp.
+template <typename Fn> Fn procAddress(HMODULE module, const char* symbol) noexcept {
+    if (module == nullptr || symbol == nullptr) return nullptr;
+    using Anything = void (*)();
+    return reinterpret_cast<Fn>(reinterpret_cast<Anything>(GetProcAddress(module, symbol)));
+}
+
+} // namespace satellite::screen::win
+
+#endif

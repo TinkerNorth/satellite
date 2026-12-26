@@ -347,6 +347,7 @@ function makeSandbox(opts = {}) {
   env.ctx.getNetInfo = async () => null;
   vm.runInContext(readWeb('updates.js'), env.ctx, { filename: 'updates.js' });
   vm.runInContext(readWeb('dashboard.js'), env.ctx, { filename: 'dashboard.js' });
+  vm.runInContext(readWeb('screen.js'), env.ctx, { filename: 'screen.js' });
 
   const dashHooks = views.get('view-dashboard');
   assert.ok(dashHooks && typeof dashHooks.enter === 'function' && typeof dashHooks.leave === 'function',

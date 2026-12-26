@@ -17,7 +17,9 @@ jobs:
   ci:
     name: Build, test, lint, format (linux)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Runners differ. December 2026: 15 and 25 minutes for two runs on main, of which the
+    # build 8 and 14 and clang-tidy 6 and 11.
+    timeout-minutes: 40
 
     steps:
       - name: Checkout code
@@ -76,6 +78,9 @@ jobs:
         run: bash scripts/check-tidy.sh build
 
       - name: Run tests
+        # The runner has AES, so a skipped AES-256-GCM vector fails the run.
+        env:
+          SATELLITE_TEST_CPU_HAS_AES: "1"
         run: ctest --preset release
 
       # The unprivileged ctest pass above skips uinput_smoke (it cannot open
@@ -105,7 +110,8 @@ jobs:
   headless:
     name: Verify headless fallback build
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # December 2026: 11 and 14 minutes for two runs on main.
+    timeout-minutes: 25
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -129,6 +135,9 @@ jobs:
         run: cmake --build --preset release -j "$(nproc)"
 
       - name: Run tests
+        # The runner has AES, so a skipped AES-256-GCM vector fails the run.
+        env:
+          SATELLITE_TEST_CPU_HAS_AES: "1"
         run: ctest --preset release
 
   fuzz:
@@ -161,20 +170,93 @@ jobs:
           grep -q "^SATELLITE_HAVE_LIBFUZZER:INTERNAL=1$" build-fuzz/CMakeCache.txt \
             || (echo "libFuzzer runtime not detected on the CI toolchain" && exit 1)
 
-      - name: Build fuzz target
-        run: cmake --build build-fuzz --target fuzz_receiver_dispatch -j "$(nproc)"
+      - name: Build fuzz targets
+        run: |
+          cmake --build build-fuzz -j "$(nproc)" --target fuzz_receiver_dispatch \
+            fuzz_media_open fuzz_media_ping fuzz_media_probe_ack fuzz_media_report \
+            fuzz_media_headers fuzz_cast_message fuzz_cast_auth fuzz_cast_records \
+            fuzz_cast_words fuzz_webrtc_sdp fuzz_stun_wire fuzz_rtcp_wire \
+            fuzz_srtp_unprotect
 
       - name: Corpus regression (each committed seed exactly once)
-        run: build-fuzz/fuzz_receiver_dispatch -runs=0 tests/fuzz/corpus
+        run: |
+          build-fuzz/fuzz_receiver_dispatch -runs=0 tests/fuzz/corpus
+          for target in open ping probe_ack report headers; do
+            "build-fuzz/fuzz_media_${target}" -runs=0 "tests/fuzz/media_corpus/${target}"
+          done
+          for target in message auth records words; do
+            "build-fuzz/fuzz_cast_${target}" -runs=0 "tests/fuzz/cast_corpus/${target}"
+          done
+          build-fuzz/fuzz_webrtc_sdp -runs=0 tests/fuzz/cast_corpus/sdp
+          build-fuzz/fuzz_stun_wire -runs=0 tests/fuzz/cast_corpus/stun
+          build-fuzz/fuzz_rtcp_wire -runs=0 tests/fuzz/cast_corpus/rtcp
+          build-fuzz/fuzz_srtp_unprotect -runs=0 tests/fuzz/cast_corpus/srtp
 
       # Short bounded run so the lane gates on "malformed datagrams never
       # crash or read out of bounds" without meaningful CI time. New inputs
       # go to a scratch dir; the committed seeds stay read-only.
-      - name: Bounded fuzz (10 s wall clock)
+      - name: Bounded fuzz (10 s wall clock for each target)
         run: |
           mkdir -p /tmp/fuzz-corpus
           build-fuzz/fuzz_receiver_dispatch -max_total_time=10 -timeout=5 -rss_limit_mb=2048 \
             /tmp/fuzz-corpus tests/fuzz/corpus
+          for target in open ping probe_ack report headers; do
+            mkdir -p "/tmp/fuzz-media-${target}"
+            "build-fuzz/fuzz_media_${target}" -max_total_time=10 -timeout=5 -rss_limit_mb=2048 \
+              "/tmp/fuzz-media-${target}" "tests/fuzz/media_corpus/${target}"
+          done
+          for target in message auth records words; do
+            mkdir -p "/tmp/fuzz-cast-${target}"
+            "build-fuzz/fuzz_cast_${target}" -max_total_time=10 -timeout=5 -rss_limit_mb=2048 \
+              "/tmp/fuzz-cast-${target}" "tests/fuzz/cast_corpus/${target}"
+          done
+          for pair in "webrtc_sdp:sdp" "stun_wire:stun" "rtcp_wire:rtcp" "srtp_unprotect:srtp"; do
+            bin="${pair%%:*}"
+            corpus="${pair##*:}"
+            mkdir -p "/tmp/fuzz-${bin}"
+            "build-fuzz/fuzz_${bin}" -max_total_time=10 -timeout=5 -rss_limit_mb=2048 \
+              "/tmp/fuzz-${bin}" "tests/fuzz/cast_corpus/${corpus}"
+          done
+
+  tsan:
+    name: Thread sanitizer (screen lanes, sender, service, picture link, wakes)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies (clang + TSan runtime)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config clang libclang-rt-18-dev \
+            libsodium-dev libssl-dev libcurl4-openssl-dev libopus-dev
+
+      - name: Configure (clang, ThreadSanitizer)
+        run: |
+          CC=clang CXX=clang++ cmake -S . -B build-tsan \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+
+      - name: Build TSan targets
+        run: |
+          cmake --build build-tsan -j "$(nproc)" --target \
+            test_screen_lanes test_screen_sender test_screen_service \
+            test_picture_link test_idle_wakeups
+
+      - name: Run under ThreadSanitizer
+        env:
+          TSAN_OPTIONS: "halt_on_error=1"
+          SATELLITE_TEST_STUCK_AFTER_MS: "180000"
+          SATELLITE_TEST_CPU_HAS_AES: "1"
+        run: |
+          ctest --test-dir build-tsan --output-on-failure \
+            -R '^(test_screen_lanes|test_screen_sender|test_screen_service|test_picture_link|idle_wakeups)$'
 
   reproducibility:
     name: Build reproducibility

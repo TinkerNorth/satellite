@@ -19,6 +19,7 @@ struct NetworkInfo {
     std::string selected;
     bool allowPublic = false;
     int udpPort = 0;
+    int screenPort = 0;
     int webPort = 0;
     int discPort = 0;
     int clientPort = 0;

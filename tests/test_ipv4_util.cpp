@@ -47,6 +47,16 @@ static void test_round_trip() {
     for (const char* s : samples) { EXPECT_EQ(formatIPv4Nbo(parseIPv4Nbo(s)), std::string(s)); }
 }
 
+static void test_loopback() {
+    TEST("isLoopbackNbo: all of 127.0.0.0/8, and nothing beside it");
+    for (const char* own : {"127.0.0.1", "127.0.0.0", "127.255.255.255"}) {
+        EXPECT(satellite::isLoopbackNbo(parseIPv4Nbo(own)));
+    }
+    for (const char* other : {"126.255.255.255", "128.0.0.1", "10.0.0.127", "0.0.0.0"}) {
+        EXPECT(!satellite::isLoopbackNbo(parseIPv4Nbo(other)));
+    }
+}
+
 int main() {
     return satellite::test::runMain("test_ipv4_util", [] {
         std::cout << "Running ipv4_util tests...\n\n";
@@ -54,5 +64,6 @@ int main() {
         test_parse_malformed_returns_zero();
         test_format();
         test_round_trip();
+        test_loopback();
     });
 }

@@ -179,6 +179,15 @@ bool showActionableUpdateToast(const std::string& version) {
     return showToastXml(xml);
 }
 
+bool showScreenToast(const std::string& sentence) {
+    return showToastXml(L"<toast activationType=\"protocol\" launch=\"satellite-pair:open\">"
+                        L"<visual><binding template=\"ToastGeneric\">"
+                        L"<text>" +
+                        xmlEscape(toWide(sentence)) +
+                        L"</text>"
+                        L"</binding></visual></toast>");
+}
+
 void registerPairProtocol() {
     wchar_t exePath[MAX_PATH]{};
     if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) return;

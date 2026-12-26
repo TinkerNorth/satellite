@@ -81,6 +81,50 @@ inline void netSetRecvTimeoutMs(SOCKET s, unsigned ms) {
 #endif
 }
 
+// Before the bind. Windows otherwise lets a wildcard bind stand beside another
+// program's bind of the same port on one address, and that program gets the
+// datagrams; and lets a later program do the same to this one. POSIX refuses both
+// as it is, unless a socket asks for reuse.
+#ifdef _WIN32
+inline bool netClaimPortAlone(SOCKET s) {
+    const BOOL alone = TRUE;
+    return ::setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&alone),
+                        sizeof(alone)) == 0;
+}
+#else
+inline bool netClaimPortAlone(SOCKET /*s*/) { return true; }
+#endif
+
+// Takes a UDP port for a moment, as the listeners take theirs. The system's error; 0: none.
+inline int netTryUdpPort(uint16_t port) {
+    const SOCKET probe = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    address.sin_addr.s_addr = INADDR_ANY;
+    const bool taken =
+        probe != INVALID_SOCKET && netClaimPortAlone(probe) &&
+        ::bind(probe, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != SOCKET_ERROR;
+#ifdef _WIN32
+    const int error = taken ? 0 : WSAGetLastError();
+#else
+    const int error = taken ? 0 : errno;
+#endif
+    if (probe != INVALID_SOCKET) closesocket(probe);
+    return error;
+}
+
+// Whether somebody holds a UDP port. Any other error says nothing about the port.
+inline bool netUdpPortIsHeld(uint16_t port) {
+    const int error = netTryUdpPort(port);
+#ifdef _WIN32
+    // The second is Winsock's answer for one held with exclusive use, or set aside by Windows.
+    return error == WSAEADDRINUSE || error == WSAEACCES;
+#else
+    return error == EADDRINUSE;
+#endif
+}
+
 // Suppress Winsock's "connection reset" errors on UDP recvfrom following an
 // ICMP Port Unreachable reply from a downed peer. No-op on POSIX, where
 // recvfrom() is not affected by that quirk.
@@ -103,7 +147,7 @@ inline void netSleepMs(unsigned ms) { std::this_thread::sleep_for(std::chrono::m
 // Fill `buf` with this host's short name. Returns true on success.
 inline bool netGetHostname(char* buf, std::size_t len) {
 #ifdef _WIN32
-    DWORD sz = static_cast<DWORD>(len);
+    auto sz = static_cast<DWORD>(len);
     return ::GetComputerNameA(buf, &sz) != 0;
 #else
     return ::gethostname(buf, len) == 0;

@@ -2,6 +2,7 @@
 #include "net/receive_wake.h"
 
 #include <chrono>
+#include <mutex>
 
 namespace {
 
@@ -11,21 +12,20 @@ constexpr auto WAKE_RETRY = std::chrono::milliseconds(10);
 } // namespace
 
 void ReceiveWake::arm(SOCKET sock, uint16_t port) {
-    std::lock_guard<std::mutex> lk(mtx_);
+    const std::lock_guard<TrackedMutex> lk(mtx_);
+    while (left_.try_acquire()) {} // of the socket before
     sock_ = sock;
     port_ = port;
 }
 
 void ReceiveWake::disarm() {
-    {
-        std::lock_guard<std::mutex> lk(mtx_);
-        sock_ = INVALID_SOCKET;
-    }
-    disarmed_.notify_all();
+    leave();
+    const std::lock_guard<TrackedMutex> lk(mtx_);
+    sock_ = INVALID_SOCKET;
 }
 
 void ReceiveWake::wake() {
-    std::unique_lock<std::mutex> lk(mtx_);
+    const std::lock_guard<TrackedMutex> lk(mtx_);
     if (sock_ == INVALID_SOCKET) return;
     sockaddr_in self{};
     self.sin_family = AF_INET;
@@ -33,7 +33,10 @@ void ReceiveWake::wake() {
     self.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     sendto(sock_, "", 0, 0, reinterpret_cast<const sockaddr*>(&self), sizeof(self));
     for (int attempt = 0; attempt < WAKE_ATTEMPTS; ++attempt) {
-        if (disarmed_.wait_for(lk, WAKE_RETRY, [this] { return sock_ == INVALID_SOCKET; })) return;
+        if (left_.try_acquire_for(WAKE_RETRY)) {
+            sock_ = INVALID_SOCKET;
+            return;
+        }
 #ifdef _WIN32
         CancelIoEx(reinterpret_cast<HANDLE>(sock_), nullptr);
 #else

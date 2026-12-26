@@ -7,6 +7,7 @@
 #pragma once
 
 #include "controller_db.h"
+#include "types.h"
 
 #include <cstdint>
 #include <string>
@@ -109,7 +110,8 @@ std::string catalogString(const std::string& langJson, const std::string& enJson
 // active controller database, which the `emulates.usb` lists are read from.
 std::string buildCatalogJson(const std::string& locale, const std::string& langJson,
                              const std::string& enJson, const std::string& serverVersion,
-                             const CatalogBackendTraits& traits, const ControllerDb& controllers);
+                             const CatalogBackendTraits& traits, const ControllerDb& controllers,
+                             const HostMediaSupport& media = {});
 
 // A type's `emulates.usb`: of the ids the type stands for, in that order, the
 // ones a record of the type's physical twin family carries. Records can drop
@@ -121,9 +123,11 @@ std::vector<std::string> catalogEmulatedUsb(const std::string& slug,
 // mirrors the catalog hostFeatures; `available` reflects live pointer/rumble
 // availability (decoupling OS pointer injection from gamepad bus availability
 // when `mouseControlRequiresBus == false`) and the host's `allowMouseControl`
-// switch.
+// switch. `screen` and `sound` come from `media` and share the `allowScreen`
+// switch: the PC's sound travels with its screen.
 std::string buildHostBlockJson(const CatalogBackendTraits& traits, bool backendAvailable,
-                               bool allowMouseControl = true);
+                               bool allowMouseControl = true, const HostMediaSupport& media = {},
+                               bool allowScreen = false);
 
 // Catalog ETag: content varies by server version, locale and the active
 // controller database's dbVersion.

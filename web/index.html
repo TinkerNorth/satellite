@@ -105,11 +105,11 @@
 
   <div class="modal-overlay" id="leave-guard-modal" role="dialog" aria-modal="true" aria-labelledby="leave-modal-title" style="display:none">
     <div class="modal-card">
-      <h2 class="section-title" id="leave-modal-title" data-i18n="modal.leave.title">Unsaved UDP port change</h2>
-      <p class="modal-body" id="leave-modal-body" data-i18n="modal.leave.body">You edited the UDP port without saving. Leave this page and discard the change?</p>
+      <h2 class="section-title" id="leave-modal-title" data-i18n="modal.leave.title">Leave without saving?</h2>
+      <p class="modal-body" id="leave-modal-body" data-i18n="modal.leave.body">Changes to Satellite's settings haven't been saved yet.</p>
       <div class="btn-row modal-actions">
-        <button class="btn btn-undo" id="leave-modal-stay" type="button" data-i18n="modal.leave.stay">Stay</button>
-        <button class="btn btn-danger" id="leave-modal-discard" type="button" data-i18n="modal.leave.discard">Discard &amp; leave</button>
+        <button class="btn btn-undo" id="leave-modal-stay" type="button" data-i18n="modal.leave.stay">Keep editing</button>
+        <button class="btn btn-danger" id="leave-modal-discard" type="button" data-i18n="modal.leave.discard">Discard</button>
       </div>
     </div>
   </div>
@@ -173,6 +173,25 @@
 
       <div class="dashboard-grid">
         <div class="dashboard-primary">
+          <section class="surface-card dashboard-section-screen" id="screen-section" hidden>
+            <div class="card-header">
+              <h2 class="section-title">
+                <img src="img/icons/monitor.svg" alt="" class="emoji-icon section-glyph">
+                <span data-i18n="dashboard.screen.title">Screen</span>
+              </h2>
+              <button class="btn btn-undo btn-compact" id="screen-stop" type="button" data-i18n="dashboard.screen.stop">Stop</button>
+            </div>
+            <div class="device-item">
+              <div class="device-info">
+                <span class="device-name"><span class="ctrl-dot ok" id="screen-dot" aria-hidden="true"></span><span id="screen-app"></span></span>
+                <span class="screen-detail" id="screen-place"></span>
+                <span class="screen-detail" id="screen-sound"></span>
+                <span class="screen-figures" id="screen-figures"></span>
+                <span class="screen-detail" id="screen-behind" data-i18n="dashboard.screen.behind">The device can't keep up, so fewer frames are sent.</span>
+              </div>
+            </div>
+          </section>
+
           <section class="surface-card dashboard-section-controllers">
             <div class="card-header">
               <h2 class="section-title">
@@ -316,7 +335,31 @@
           </div>
         </section>
 
-        <!-- 3. Network & Startup -->
+        <!-- 3. Screen and sound -->
+        <section class="surface-card settings-card">
+          <h2 class="section-title" data-i18n="settings.screen.title">Screen and sound</h2>
+          <div class="toggle-row">
+            <label for="settings-allowScreen" data-i18n="settings.screen.label">Allow screen and sound</label>
+            <label class="switch"><input type="checkbox" id="settings-allowScreen" aria-describedby="settings-screen-hint"><span class="slider"></span></label>
+          </div>
+          <p class="hint" id="settings-screen-hint" data-i18n="settings.screen.hint">Paired devices can see this PC's screen, hear its sound and start the apps listed here.</p>
+
+          <div class="settings-divider"></div>
+
+          <h3 class="section-subtitle" data-i18n="settings.screen.apps">Apps</h3>
+          <div id="settings-screen-apps"></div>
+
+          <div class="settings-divider"></div>
+
+          <h3 class="section-subtitle" data-i18n="settings.screen.pc">This PC</h3>
+          <div id="settings-screen-lines"></div>
+          <div class="btn-row">
+            <button class="btn btn-save" id="settings-btnScreenCheck" type="button" data-i18n="settings.screen.check" disabled>Check now</button>
+          </div>
+          <div class="screen-result" id="settings-screen-result" role="status"></div>
+        </section>
+
+        <!-- 4. Network & Startup -->
         <section class="surface-card settings-card">
           <h2 class="section-title" data-i18n="settings.network-startup.title">Network &amp; Startup</h2>
           <div class="dash-notice" id="settings-net-warning" role="alert"></div>
@@ -333,21 +376,33 @@
           <div class="settings-divider"></div>
 
           <div class="row">
-            <label for="settings-udpPort" data-i18n="settings.udp-port.label">UDP Port</label>
+            <label for="settings-udpPort" id="settings-udpPort-label" data-i18n="settings.udp-port.label">UDP Port</label>
             <input type="number" id="settings-udpPort" min="1024" max="65535" value="9876" aria-describedby="settings-udpPort-error" aria-invalid="false">
           </div>
           <p class="error-msg" id="settings-udpPort-error" role="alert"></p>
           <div class="btn-row">
-            <button class="btn btn-save" id="settings-btnSave" type="button" data-i18n="settings.udp-port.save" disabled>Save port</button>
-            <button class="btn btn-undo" id="settings-btnUndo" type="button" data-i18n="settings.undo" disabled>Undo</button>
+            <button class="btn btn-save" id="settings-udpPort-save" type="button" data-i18n="settings.port.save" aria-labelledby="settings-udpPort-save settings-udpPort-label" disabled>Save</button>
+            <button class="btn btn-undo" id="settings-udpPort-undo" type="button" data-i18n="settings.undo" aria-labelledby="settings-udpPort-undo settings-udpPort-label" disabled>Undo</button>
           </div>
-          <p class="settings-save-status" id="settings-save-status" role="status"></p>
+          <p class="settings-save-status" id="settings-udpPort-status" role="status"></p>
+
+          <div class="row">
+            <label for="settings-screenPort" id="settings-screenPort-label" data-i18n="settings.screen-port.label">Screen port</label>
+            <input type="number" id="settings-screenPort" min="1024" max="65535" value="9880" aria-describedby="settings-screenPort-error" aria-invalid="false">
+          </div>
+          <p class="error-msg" id="settings-screenPort-error" role="alert"></p>
+          <div class="btn-row">
+            <button class="btn btn-save" id="settings-screenPort-save" type="button" data-i18n="settings.port.save" aria-labelledby="settings-screenPort-save settings-screenPort-label" aria-describedby="settings-screenPort-stops" disabled>Save</button>
+            <button class="btn btn-undo" id="settings-screenPort-undo" type="button" data-i18n="settings.undo" aria-labelledby="settings-screenPort-undo settings-screenPort-label" disabled>Undo</button>
+            <span class="screen-detail" id="settings-screenPort-stops"></span>
+          </div>
+          <p class="settings-save-status" id="settings-screenPort-status" role="status"></p>
           <p class="hint">
             <a href="/diagnostics" class="btn-link" data-nav="/diagnostics" data-i18n="settings.network.diagnostics-link">View full network and ports table in Diagnostics</a>
           </p>
         </section>
 
-        <!-- 4. Discovery -->
+        <!-- 5. Discovery -->
         <section class="surface-card settings-card">
           <h2 class="section-title" data-i18n="settings.discovery.title">Discovery</h2>
           <div class="stat">
@@ -361,7 +416,7 @@
           <p class="hint" data-i18n="settings.discovery.hint">mDNS / Bonjour is the modern discovery path and works on subnets that drop broadcast. The legacy UDP beacon stays on as a fallback for senders that predate the mDNS responder. Turn it off only on a network where every sender supports mDNS.</p>
         </section>
 
-        <!-- 5. Updates -->
+        <!-- 6. Updates -->
         <section class="surface-card settings-card">
           <h2 class="section-title" data-i18n="settings.updates.title">Updates</h2>
           <div class="stat">
@@ -407,7 +462,7 @@
           <p class="settings-save-status" id="settings-update-prefs-status" role="status"></p>
         </section>
 
-        <!-- 6. Controller Database -->
+        <!-- 7. Controller Database -->
         <section class="surface-card settings-card">
           <h2 class="section-title" data-i18n="settings.controller-db.title">Controller database</h2>
           <div class="stat">
@@ -428,7 +483,7 @@
           </div>
         </section>
 
-        <!-- 7. Diagnostics & Privacy -->
+        <!-- 8. Diagnostics & Privacy -->
         <section class="surface-card settings-card">
           <h2 class="section-title" data-i18n="settings.privacy.title">Diagnostics &amp; Privacy</h2>
           <div class="toggle-row">
@@ -583,7 +638,7 @@
           <section class="surface-card">
             <h2 class="section-title" data-i18n="diagnostics.netinfo.title">Network &amp; Ports</h2>
             <div id="logs-netinfo"></div>
-            <p class="hint" data-i18n="netinfo.hint">Ports and addresses this PC uses on the LAN. Only the UDP input port is configurable; the rest are shown for reference.</p>
+            <p class="hint" data-i18n="netinfo.hint">Ports and addresses this PC uses on the LAN. The UDP input port and the screen port are set in Settings; the rest are shown for reference.</p>
           </section>
         </div>
       </div>
@@ -701,6 +756,7 @@
   <script src="loaders.js"></script>
   <script src="updates.js"></script>
   <script src="dashboard.js"></script>
+  <script src="screen.js"></script>
   <script src="settings.js"></script>
   <script src="debug.js"></script>
   <script src="diagnostics.js"></script>

@@ -1,7 +1,9 @@
 # Satellite design tokens (local web UI)
 
-All theme colors for the Satellite local admin page live in
-[web/style.css](web/style.css) as CSS custom properties on `:root`.
+The colors of the Satellite local admin page come from the Dish design system
+as [web/dish-tokens.css](web/dish-tokens.css), which is generated and never
+edited by hand. [web/style.css](web/style.css) gives them the names below, as
+CSS custom properties on `:root`.
 
 Token names follow the TinkerNorth cross-repo schema. The schema has no
 document of its own (no `BRAND.md` exists in any TinkerNorth repository); the

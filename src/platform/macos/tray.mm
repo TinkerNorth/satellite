@@ -7,6 +7,7 @@
 #endif
 
 #include "tray.h"
+#include "app/tray_screen.h"
 #include "config.h"
 #include "core/checked_io.h"
 #include "core/session_service.h"
@@ -22,17 +23,23 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <optional>
 #include <string>
+#include <vector>
 
 static NSString* const kPairCategoryId = @"com.tinkernorth.satellite.pair";
 static NSString* const kPairAcceptActionId = @"com.tinkernorth.satellite.pair.accept";
 static NSString* const kPairDeclineActionId = @"com.tinkernorth.satellite.pair.decline";
 
 @interface SatelliteTrayTarget : NSObject <NSMenuDelegate, UNUserNotificationCenterDelegate>
-// `updates` and `sessions` back the menu items and outlive the run loop.
-- (instancetype)initWithUpdates:(UpdateService*)updates sessions:(SessionService*)sessions;
+// The services back the menu items and outlive the run loop.
+- (instancetype)initWithUpdates:(UpdateService*)updates
+                       sessions:(SessionService*)sessions
+                         screen:(satellite::screen::ScreenService*)screen;
 - (void)openUI:(id)sender;
+- (void)stopShowing:(id)sender;
 - (void)toggleMouseControl:(id)sender;
+- (void)toggleScreenViewing:(id)sender;
 - (void)toggleAutoStart:(id)sender;
 - (void)openDiagnostics:(id)sender;
 - (void)supportDish:(id)sender;
@@ -149,12 +156,48 @@ static UNUserNotificationCenter* notificationCenter() {
         if (!reported) {
             reported = true;
             satellite::io::stderrWritten(
-                std::fprintf(stderr, "[satellite] no bundle identifier: pairing requests will not "
-                                     "raise notifications (use the web UI)\n"));
+                std::fprintf(stderr, "[satellite] no bundle identifier: no notifications will be "
+                                     "raised (use the web UI)\n"));
         }
         return nil;
     }
     return [UNUserNotificationCenter currentNotificationCenter];
+}
+
+// No trigger: delivered now. `what` names it when it is not.
+static void deliver(UNUserNotificationCenter* center, NSString* identifier,
+                    UNNotificationContent* content, const char* what) {
+    UNNotificationRequest* request = [UNNotificationRequest requestWithIdentifier:identifier
+                                                                          content:content
+                                                                          trigger:nil];
+    [center addNotificationRequest:request
+             withCompletionHandler:^(NSError* error) {
+               if (error == nil) return;
+               satellite::io::stderrWritten(
+                   std::fprintf(stderr, "[satellite] %s notification not delivered: %s\n", what,
+                                error.localizedDescription.UTF8String));
+             }];
+}
+
+// One of each kind stands: whoever takes the screen over replaces the one before. It has no
+// deviceId, so a click opens the dashboard.
+static void postScreenNotice(const satellite::tray::ScreenNotice& notice) {
+    UNUserNotificationCenter* center = notificationCenter();
+    if (center == nil) return;
+    UNMutableNotificationContent* content = [[UNMutableNotificationContent alloc] init];
+    content.title = [NSString stringWithUTF8String:notice.text.c_str()];
+    const bool ofScreen = notice.of == satellite::tray::SignOf::Screen;
+    deliver(center,
+            ofScreen ? @"com.tinkernorth.satellite.screen" : @"com.tinkernorth.satellite.sound",
+            content, ofScreen ? "screen" : "sound");
+}
+
+static satellite::tray::ScreenWords screenWords() {
+    std::vector<std::string> languages;
+    for (NSString* language in [NSLocale preferredLanguages]) {
+        languages.emplace_back(language.UTF8String);
+    }
+    return satellite::tray::loadScreenWords(g_webDir, languages, satellite::tray::MenuCase::Title);
 }
 
 // The Accept/Decline alert shows the dish's PIN so the operator confirms it
@@ -200,15 +243,19 @@ static void promptForPairing(const std::string& deviceId) {
 @implementation SatelliteTrayTarget {
     UpdateService* updates_;
     SessionService* sessions_;
+    std::optional<satellite::tray::TrayScreen> screen_;
     bool lastAttention_;
     std::string lastTooltip_;
 }
 
-- (instancetype)initWithUpdates:(UpdateService*)updates sessions:(SessionService*)sessions {
+- (instancetype)initWithUpdates:(UpdateService*)updates
+                       sessions:(SessionService*)sessions
+                         screen:(satellite::screen::ScreenService*)screen {
     self = [super init];
     if (self != nil) {
         updates_ = updates;
         sessions_ = sessions;
+        screen_.emplace(*screen, screenWords());
         lastAttention_ = false;
     }
     return self;
@@ -222,9 +269,11 @@ static void promptForPairing(const std::string& deviceId) {
     if (g_configStore) {
         const std::shared_ptr<const Config> cfg = g_configStore->current();
         in.udpPort = cfg->udpPort;
+        in.screenPort = cfg->screenPort;
         in.clientPort = DEFAULT_CLIENT_PORT;
         in.webPort = cfg->webPort;
     }
+    in.screenRows = screen_->tooltipRows();
     in.pendingPairRequests = pendingPairRequests().size();
     if (updates_ != nullptr) {
         const UpdateStatusSnapshot snap = updates_->snapshot();
@@ -238,6 +287,9 @@ static void promptForPairing(const std::string& deviceId) {
     NSStatusBarButton* btn = [g_statusItem button];
     if (btn == nil) return;
 
+    for (const satellite::tray::ScreenNotice& notice : screen_->refresh()) {
+        postScreenNotice(notice);
+    }
     const satellite::tray::TrayStatusInput st = [self currentStatus];
     const std::string tip = satellite::tray::formatTrayTooltip(st);
     if (tip != lastTooltip_) {
@@ -282,6 +334,12 @@ static void promptForPairing(const std::string& deviceId) {
     [self openLocalPath:@"/dashboard"];
 }
 
+- (void)stopShowing:(id)sender {
+    (void)sender;
+    logMsg(LogLevel::INFO, "tray", "The operator stopped the picture and the sound");
+    screen_->stopEverything();
+}
+
 - (void)toggleMouseControl:(id)sender {
     (void)sender;
     const std::shared_ptr<const Config> next = g_configStore->update([](Config& cfg) {
@@ -291,6 +349,17 @@ static void promptForPairing(const std::string& deviceId) {
     if (sessions_ != nullptr) sessions_->notifyMousePolicyChanged();
     logMsg(LogLevel::INFO, "tray",
            std::string("Allow mouse control set to ") + (next->allowMouseControl ? "on" : "off"));
+}
+
+- (void)toggleScreenViewing:(id)sender {
+    (void)sender;
+    const std::shared_ptr<const Config> next = g_configStore->update([](Config& cfg) {
+        cfg.allowScreen = !cfg.allowScreen;
+        return true;
+    });
+    if (sessions_ != nullptr) sessions_->notifyScreenPolicyChanged();
+    logMsg(LogLevel::INFO, "tray",
+           std::string("Allow screen and sound set to ") + (next->allowScreen ? "on" : "off"));
 }
 
 - (void)toggleAutoStart:(id)sender {
@@ -356,6 +425,7 @@ static void promptForPairing(const std::string& deviceId) {
                             keyEquivalent:@""];
     [statusItem setEnabled:NO];
     [menu addItem:statusItem];
+    [self addScreenItemsTo:menu];
     [menu addItem:[NSMenuItem separatorItem]];
 
     const auto pairReqs = pendingPairRequests();
@@ -389,6 +459,15 @@ static void promptForPairing(const std::string& deviceId) {
     [mouseItem setTarget:self];
     [mouseItem setState:cfg->allowMouseControl ? NSControlStateValueOn : NSControlStateValueOff];
     [menu addItem:mouseItem];
+
+    NSString* const screenLabel = [NSString stringWithUTF8String:screen_->switchLabel().c_str()];
+    NSMenuItem* screenItem = [[NSMenuItem alloc] initWithTitle:screenLabel
+                                                        action:@selector(toggleScreenViewing:)
+                                                 keyEquivalent:@""];
+    [screenItem setTarget:self];
+    [screenItem setEnabled:screen_->switchWorks()];
+    [screenItem setState:screen_->switchOn() ? NSControlStateValueOn : NSControlStateValueOff];
+    [menu addItem:screenItem];
 
     NSMenuItem* loginItem = [[NSMenuItem alloc] initWithTitle:@"Launch at Login"
                                                        action:@selector(toggleAutoStart:)
@@ -442,6 +521,26 @@ static void promptForPairing(const std::string& deviceId) {
                                                keyEquivalent:@"q"];
     [quitItem setTarget:self];
     [menu addItem:quitItem];
+}
+
+// What a device shows or plays, a row each, and the one item that ends it.
+- (void)addScreenItemsTo:(NSMenu*)menu {
+    for (const std::string& row : screen_->rows()) {
+        NSMenuItem* rowItem =
+            [[NSMenuItem alloc] initWithTitle:[NSString stringWithUTF8String:row.c_str()]
+                                       action:nil
+                                keyEquivalent:@""];
+        [rowItem setEnabled:NO];
+        [menu addItem:rowItem];
+    }
+    const std::string stop = screen_->stopItem();
+    if (stop.empty()) return;
+    NSMenuItem* stopItem =
+        [[NSMenuItem alloc] initWithTitle:[NSString stringWithUTF8String:stop.c_str()]
+                                   action:@selector(stopShowing:)
+                            keyEquivalent:@""];
+    [stopItem setTarget:self];
+    [menu addItem:stopItem];
 }
 
 // Always present: the app is an accessory item, never frontmost, so this
@@ -500,7 +599,8 @@ static void promptForPairing(const std::string& deviceId) {
 
 @end
 
-void addTrayIcon(UpdateService& updates, SessionService& sessions) {
+void addTrayIcon(UpdateService& updates, SessionService& sessions,
+                 satellite::screen::ScreenService& screen) {
     g_statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     NSStatusBarButton* btn = [g_statusItem button];
     [btn setTitle:@""];
@@ -508,7 +608,9 @@ void addTrayIcon(UpdateService& updates, SessionService& sessions) {
     [btn setImagePosition:NSImageOnly];
     [btn setToolTip:@(APP_TITLE)];
 
-    g_target = [[SatelliteTrayTarget alloc] initWithUpdates:&updates sessions:&sessions];
+    g_target = [[SatelliteTrayTarget alloc] initWithUpdates:&updates
+                                                   sessions:&sessions
+                                                     screen:&screen];
     NSMenu* menu = [[NSMenu alloc] initWithTitle:@""];
     [menu setAutoenablesItems:NO];
     [menu setDelegate:g_target];
@@ -517,6 +619,7 @@ void addTrayIcon(UpdateService& updates, SessionService& sessions) {
     [g_statusItem setMenu:menu];
     g_trayRefreshPending.store(false, std::memory_order_release);
     g_trayActive.store(true, std::memory_order_release);
+    requestTrayRefresh(); // for what changed before anyone was listening
 
     UNUserNotificationCenter* center = notificationCenter();
     if (center == nil) return;
@@ -575,18 +678,7 @@ void notifyPairRequestMac(const std::string& deviceId) {
                            name.empty() ? "A device" : name.c_str(), ip.c_str(), pin.c_str()];
       content.categoryIdentifier = kPairCategoryId;
       content.userInfo = @{@"deviceId" : devId};
-      // No trigger: deliver now.
-      UNNotificationRequest* request =
-          [UNNotificationRequest requestWithIdentifier:pairNotificationIdentifier(devCopy)
-                                               content:content
-                                               trigger:nil];
-      [center addNotificationRequest:request
-               withCompletionHandler:^(NSError* error) {
-                 if (error == nil) return;
-                 satellite::io::stderrWritten(
-                     std::fprintf(stderr, "[satellite] pairing notification not delivered: %s\n",
-                                  error.localizedDescription.UTF8String));
-               }];
+      deliver(center, pairNotificationIdentifier(devCopy), content, "pairing");
     });
 }
 

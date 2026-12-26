@@ -7,7 +7,7 @@
 
 #include <atomic>
 
-class ClientAdapter : public IClientPort {
+class ClientAdapter : public IClientPort, public IScreenNoticePort {
   public:
     // Borrows the receiver's UDP socket; call after bind.
     void setSocket(SOCKET sock);
@@ -29,6 +29,7 @@ class ClientAdapter : public IClientPort {
                          const uint8_t* opus, size_t opusLen) override;
     void sendMicLed(const Connection& conn, uint8_t ctrlIdx, uint8_t state) override;
     void sendPointerRefused(const SessionEndpoint& to, uint8_t state) override;
+    void sendScreenState(const SessionEndpoint& to, uint32_t screenEpoch) override;
     void sendLightbar(const Connection& conn, uint8_t ctrlIdx, uint8_t r, uint8_t g,
                       uint8_t b) override;
 
@@ -40,6 +41,8 @@ class ClientAdapter : public IClientPort {
                     size_t innerLen);
     void sealAndSend(uint32_t token, const uint8_t* key, HotSlot& slot, const uint8_t* inner,
                      size_t innerLen);
+    void sendDeferredAck(uint32_t token, const uint8_t* key, HotSlot& slot);
+    void sendDeferredScreen(uint32_t token, const uint8_t* key, HotSlot& slot);
     void releaseGate(uint32_t token, const uint8_t* key, HotSlot& slot);
     // Shared body of the outbound audio lanes (speaker, haptics).
     void sendAudioMessage(const SessionEndpoint& to, uint16_t msgType, uint8_t ctrlIdx,

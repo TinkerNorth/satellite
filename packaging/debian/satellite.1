@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: LGPL-3.0-or-later
-.TH SATELLITE 1 "2026-11-23" "Satellite" "User Commands"
+.TH SATELLITE 1 "2026-12-25" "Satellite" "User Commands"
 .SH NAME
 satellite \- receive game controllers from Dish clients over the network
 .SH SYNOPSIS
@@ -21,7 +21,8 @@ which only this machine can reach.
 .SH NETWORK
 UDP port 9876 carries the encrypted controller stream, TCP port 9443 the
 pairing and session API over TLS, and mDNS on UDP 5353 (with a legacy beacon on
-UDP 9879) lets clients find the receiver.
+UDP 9879) lets clients find the receiver. UDP port 9880 is for this machine's
+screen and sound, which Satellite cannot send on Linux yet, so it stays closed.
 .SH ENVIRONMENT
 .TP
 .B SATELLITE_CONFIG_DIR

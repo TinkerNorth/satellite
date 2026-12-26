@@ -35,3 +35,8 @@ jobs:
 
       - name: Compare every repeated fact with its source
         run: bash scripts/check-version-consistency.sh
+
+      # The media lane's vectors, which every client pins too: the committed
+      # files are what the reference implementation writes.
+      - name: Compare the screen vectors with their reference
+        run: python3 -I tools/screen-reference/screen_reference.py --check

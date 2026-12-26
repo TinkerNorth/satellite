@@ -107,6 +107,7 @@ const std::vector<std::string>& catalogStringKeys() {
         "catalog.type.dualsenseedge.name",
         "catalog.type.dualsenseedge.shortName",
         "catalog.type.dualsenseedge.description",
+        "catalog.app.desktop.name",
     };
     return keys;
 }
@@ -218,7 +219,8 @@ JsonOut typeJson(int id, const std::string& slug, const Json& lang, const Json& 
 
 std::string buildCatalogJson(const std::string& locale, const std::string& langJson,
                              const std::string& enJson, const std::string& serverVersion,
-                             const CatalogBackendTraits& traits, const ControllerDb& controllers) {
+                             const CatalogBackendTraits& traits, const ControllerDb& controllers,
+                             const HostMediaSupport& media) {
     Json lang, en;
     if (!jsonParse(langJson, lang)) lang = Json::object();
     if (!jsonParse(enJson, en)) en = Json::object();
@@ -336,6 +338,8 @@ std::string buildCatalogJson(const std::string& locale, const std::string& langJ
     host["mouseControl"] = std::move(mouseControl);
     host["keyboardControl"] = std::move(keyboardControl);
     host["rumble"] = std::move(rumble);
+    host["screen"]["supported"] = media.screenSupported;
+    host["sound"]["supported"] = media.soundSupported;
     j["hostFeatures"] = std::move(host);
     return jsonDump(j);
 }
@@ -373,7 +377,8 @@ std::vector<std::string> catalogEmulatedUsb(const std::string& slug,
 }
 
 std::string buildHostBlockJson(const CatalogBackendTraits& traits, bool backendAvailable,
-                               bool allowMouseControl) {
+                               bool allowMouseControl, const HostMediaSupport& media,
+                               bool allowScreen) {
     // Pointer injection on platforms like Windows (SendInput) does not depend
     // on virtual gamepad bus availability; Linux uinput shares /dev/uinput.
     // macOS machid/none has mouseControlSupported == false.
@@ -398,6 +403,10 @@ std::string buildHostBlockJson(const CatalogBackendTraits& traits, bool backendA
     j["mouseControl"] = std::move(mouseControl);
     j["keyboardControl"] = std::move(keyboardControl);
     j["rumble"] = std::move(rumble);
+    j["screen"]["supported"] = media.screenSupported;
+    j["screen"]["available"] = media.screenSupported && media.screenAvailable && allowScreen;
+    j["sound"]["supported"] = media.soundSupported;
+    j["sound"]["available"] = media.soundSupported && media.soundAvailable && allowScreen;
     return jsonDump(j);
 }
 

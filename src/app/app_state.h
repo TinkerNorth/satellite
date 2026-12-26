@@ -32,6 +32,8 @@ extern std::unique_ptr<ConfigStore> g_configStore;
 
 extern std::atomic<bool> g_appRunning;
 extern std::atomic<bool> g_listening;
+// The input port that is bound, which is not the settings' until the next start; 0: none.
+extern std::atomic<uint16_t> g_listeningPort;
 
 // True while the mDNS responder thread holds its multicast socket; false when
 // bind/join failed or the thread exited. Surfaced read-only in the web UI.

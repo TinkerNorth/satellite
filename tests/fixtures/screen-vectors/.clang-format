@@ -1,0 +1,3 @@
+# screen_vectors.h is written by tools/screen-reference/screen_reference.py, whose --check
+# compares it byte for byte.
+DisableFormat: true

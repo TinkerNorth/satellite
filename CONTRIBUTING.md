@@ -30,7 +30,10 @@ are built from), and, where the toolchain differs, `windows-mingw`,
 `windows-mingw-debug` and `windows-msvc` (the hardened MSVC + vcpkg build the
 release ships; `scripts/setup-vcpkg.ps1` checks vcpkg out at the commit
 `vcpkg.json`'s `builtin-baseline` names). Every preset sets warnings as
-errors. Add `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON` on top of a preset if you
+errors. The test presets stop a test that runs for two minutes and name it.
+After 90 seconds the test itself says which case it is in and where its main
+thread is, and fails (`tests/test_watch.h`); under a tool that slows it down,
+set `SATELLITE_TEST_STUCK_AFTER_MS` to more, or to 0 for no limit. Add `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON` on top of a preset if you
 want `compile_commands.json` for clangd.
 
 `scripts/ci-local.sh` (Linux and macOS) runs what the main CI jobs run:
@@ -295,10 +298,12 @@ Every pull request runs these; a failure blocks the merge.
 | `macos-ci.yml` | `Build, test, lint, format (macos)` | On macos-15 with Xcode 16.4: the format check, preset `release` build and ctest, the `.app` layout, a 45 s alive smoke, uploads `satellite-macos-stub.app` |
 | | `macOS bundle (as the release builds it, unsigned)` | `scripts/package-macos.sh build`, `stage` and `check`: the release's `.dmg` and `.zip`, the `.dmg` mounted and its app run |
 | | `Release hardening, dry run (macos)` | The same over the .dmg and .zip |
-| `windows-ci.yml` | `Build, test, lint, format (windows)` | MSYS2 MINGW64: the format check, preset `windows-mingw` build and ctest, the redist and measurements script tests, the HIDMaestro helper's tests and publish held to `driver_pins.h` |
+| `windows-ci.yml` | `Build, test, lint, format (windows)` | Passes when the two jobs below did; the name main's protection asks for |
+| | `Lint and format (windows)` | The format check, and clang-tidy over what preset `windows-mingw` configures (it needs no build) |
+| | `Build and test (windows)` | MSYS2 MINGW64: preset `windows-mingw` build and ctest, the redist and measurements script tests, the HIDMaestro helper's tests and publish held to `driver_pins.h` |
 | `windows-msvc-ci.yml` | `Build, test (MSVC + vcpkg, hardened)` | The shipping build: vcpkg at the manifest's baseline (`scripts/setup-vcpkg.ps1`), preset `windows-msvc`, ctest, the app smoke, the CFG and CET bits read back with dumpbin, then `scripts/build-installer.ps1` (unsigned) and the installer's silent install, launch, repair and uninstall round-trip, then a `-DSATELLITE_UIACCESS=ON` rebuild and its installer compiled to inspect (an unsigned UIAccess build cannot start) |
 | | `Release hardening, dry run (windows)` | The same over the installer |
-| `version-consistency.yml` | `Version, pins and documented facts agree` | `scripts/check-version-consistency.sh`: the version and its mirrors, the CHANGELOG heading, the driver pins, every repeated tool and dependency pin, the protocol number and C++ standard the documents name |
+| `version-consistency.yml` | `Version, pins and documented facts agree` | `scripts/check-version-consistency.sh`: the version and its mirrors, the CHANGELOG heading, the driver pins, every repeated tool and dependency pin, the protocol number and C++ standard the documents name; and the media lane's vectors against `tools/screen-reference/` |
 | `security.yml` | `shared / ...` (action-pin lint, allowlist expiry, OSV-Scanner, dependency review, gitleaks) | The shared `_security.yml` gates; OSV-Scanner reads the upstream commit each `lib/VENDORED.md` pin names (`scripts/vendored-osv-lockfile.sh`) |
 | | `Vendored components <= 90 days old` | `scripts/check-vendored-freshness.sh` |
 | `codeql.yml` | `Analyze (cpp)` | CodeQL `security-extended` and `security-and-quality` over the preset `release` build; blocking, results uploaded to code scanning. First-party code only: `.github/codeql/codeql-config.yml` leaves out the byte-identical vendored components, which OSV-Scanner and the freshness gate watch |
@@ -511,10 +516,11 @@ traffic:
 - Packet layout: `token(4) | counter(4) | ciphertext+tag`, with the
   4-byte big-endian token as AAD.
 - XUSB report: 12 bytes, little-endian.
-- Ports: streaming UDP 9876, HTTPS client API (pairing + sessions) 9443,
-  discovery via mDNS on 5353 with a legacy UDP beacon on 9879. The admin
-  HTTP UI on 9877 is loopback-only and not part of the wire contract. See
-  [`docs/contract.md`](docs/contract.md) for the authoritative port map.
+- Ports: streaming UDP 9876, the PC's screen and sound UDP 9880, HTTPS client
+  API (pairing + sessions) 9443, discovery via mDNS on 5353 with a legacy UDP
+  beacon on 9879. The admin HTTP UI on 9877 is loopback-only and not part of
+  the wire contract. See [`docs/contract.md`](docs/contract.md) for the
+  authoritative port map.
 
 Any change here must be coordinated with `dish-android`, `dish-ios`,
 `dish-mac`, `dish-windows` and `dish-linux` in the same release cycle.

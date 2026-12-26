@@ -67,6 +67,17 @@ static void test_inboundTypeMapping() {
     }
 }
 
+static void test_screenHeartbeatCountsBesideTheHeartbeat() {
+    TEST("recordScreenHeartbeat: its own slot, carried into the snapshot");
+    WireStats w;
+    w.recordInbound(MSG_HEARTBEAT_PING, true);
+    w.recordScreenHeartbeat();
+    w.recordInbound(MSG_HEARTBEAT_PING, true);
+    EXPECT_EQ(w.snapshot().rx.heartbeat, (uint64_t)2);
+    EXPECT_EQ(w.snapshot().rx.screenHeartbeat, (uint64_t)1);
+    EXPECT_EQ(totalOf(w), (uint64_t)3);
+}
+
 static void test_inboundGamepadIsLeftToTheHotPath() {
     TEST("recordInbound: accepted input frames move nothing (submitOk/submitFail own them)");
     WireStats w;
@@ -113,6 +124,7 @@ static void test_outboundTypeMapping() {
         {MSG_HAPTIC_AUDIO, "hapticAudio", &WireStats::txHapticAudio},
         {MSG_MIC_LED, "micLed", &WireStats::txMicLed},
         {MSG_POINTER_REFUSED, "pointerRefused", &WireStats::txPointerRefused},
+        {MSG_SCREEN_STATE, "screenState", &WireStats::txScreenState},
         {MSG_SESSION_CLOSE, "sessionClose", &WireStats::txSessionClose},
     };
     for (const auto& c : cases) {
@@ -226,16 +238,17 @@ static void test_outboundClassification() {
         {MSG_HAPTIC_AUDIO, OutboundMessage::HapticAudio},
         {MSG_MIC_LED, OutboundMessage::MicLed},
         {MSG_POINTER_REFUSED, OutboundMessage::PointerRefused},
+        {MSG_SCREEN_STATE, OutboundMessage::ScreenState},
         {MSG_SESSION_CLOSE, OutboundMessage::SessionClose},
     };
     for (const auto& c : cases) EXPECT(classifyOutbound(c.wire) == c.message);
 
-    TEST("classifyOutbound: of all 65536 wire values, only those ten are known");
+    TEST("classifyOutbound: of all 65536 wire values, only those eleven are known");
     int known = 0;
     for (uint32_t v = 0; v <= 0xFFFFU; v++) {
         if (classifyOutbound(static_cast<uint16_t>(v)) != OutboundMessage::Unknown) known++;
     }
-    EXPECT_EQ(known, 10);
+    EXPECT_EQ(known, 11);
 
     TEST("recordOutbound: a type with no slot counts its packet and bytes only");
     WireStats w;
@@ -252,6 +265,7 @@ int main() {
         test_inboundClassification();
         test_outboundClassification();
         test_inboundTypeMapping();
+        test_screenHeartbeatCountsBesideTheHeartbeat();
         test_inboundGamepadIsLeftToTheHotPath();
         test_inboundRejectionSplit();
         test_outboundTypeMapping();

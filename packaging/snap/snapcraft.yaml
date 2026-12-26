@@ -58,7 +58,14 @@ apps:
     command: usr/bin/satellite
     extensions: [gnome]
     desktop: usr/share/applications/satellite.desktop
-    plugs: [network, network-bind, uinput]
+    plugs:
+      - network
+      - network-bind
+      - uinput
+      - audio-playback
+      - audio-record
+      - opengl
+      - screencast-legacy
 
   # A `daemon:` app would run as root, and root owns /dev/uinput -- so it would
   # work with no host udev rule at all. It is deliberately NOT defined here.

@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include "adapters/screen/pc_sound_encoder.h"
+
+#include <opus.h>
+
+#include <array>
+
+namespace satellite::screen {
+
+namespace {
+
+// Music and speech are transparent here at 5 ms, and the packet is 80 bytes: two of
+// them, with the copy that covers a loss, stay a fraction of one datagram.
+constexpr int STEREO_BITS_PER_SECOND = 128'000;
+constexpr int MONO_BITS_PER_SECOND = 80'000;
+constexpr int CAST_EXPECTED_LOSS_PERCENT = 5;
+
+bool configure(::OpusEncoder* encoder, int channels, uint32_t ptimeMs, bool inbandFec) {
+    const int bitrate = channels == 1 ? MONO_BITS_PER_SECOND : STEREO_BITS_PER_SECOND;
+    if (opus_encoder_ctl(encoder, OPUS_SET_BITRATE(bitrate)) != OPUS_OK) return false;
+    if (ptimeMs <= 5) { return opus_encoder_ctl(encoder, OPUS_SET_VBR(0)) == OPUS_OK; }
+    if (inbandFec) {
+        if (opus_encoder_ctl(encoder, OPUS_SET_INBAND_FEC(1)) != OPUS_OK ||
+            opus_encoder_ctl(encoder, OPUS_SET_PACKET_LOSS_PERC(CAST_EXPECTED_LOSS_PERCENT)) !=
+                OPUS_OK) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+std::optional<PcSoundEncoder> PcSoundEncoder::create(int channels, uint32_t ptimeMs,
+                                                     bool inbandFec) {
+    int error = OPUS_OK;
+    // Restricted low-delay disables SILK in-band FEC; Cast (>= 10 ms) uses AUDIO when FEC
+    // or >= 20 ms framing is requested so music and speech keep full fidelity and FEC works.
+    const int application = (ptimeMs <= 5 || (ptimeMs < 20 && !inbandFec))
+                                ? OPUS_APPLICATION_RESTRICTED_LOWDELAY
+                                : OPUS_APPLICATION_AUDIO;
+    std::unique_ptr<::OpusEncoder, audio::OpusEncoderDeleter> encoder(opus_encoder_create(
+        static_cast<opus_int32>(AUDIO_SAMPLE_RATE), channels, application, &error));
+    if (!encoder || error != OPUS_OK || !configure(encoder.get(), channels, ptimeMs, inbandFec)) {
+        return std::nullopt;
+    }
+    return PcSoundEncoder(std::move(encoder), channels);
+}
+
+size_t PcSoundEncoder::encode(PcSoundBlock block, std::span<uint8_t> out) noexcept {
+    return encodeFrames(block, PC_SOUND_BLOCK_FRAMES, out);
+}
+
+size_t PcSoundEncoder::encodeFrames(std::span<const float> interleavedStereo, size_t frames,
+                                    std::span<uint8_t> out) noexcept {
+    if (frames == 0 || frames > MAX_FRAME_SAMPLES || interleavedStereo.size() < frames * 2) {
+        return 0;
+    }
+    std::array<float, MAX_FRAME_SAMPLES> mono{};
+    const float* samples = interleavedStereo.data();
+    if (channels_ == 1) {
+        for (size_t i = 0; i < frames; i++) {
+            mono[i] = (interleavedStereo[2 * i] + interleavedStereo[2 * i + 1]) / 2.0F;
+        }
+        samples = mono.data();
+    }
+    const int bytes = opus_encode_float(encoder_.get(), samples, static_cast<int>(frames),
+                                        out.data(), static_cast<opus_int32>(out.size()));
+    return bytes > 0 ? static_cast<size_t>(bytes) : 0;
+}
+
+} // namespace satellite::screen

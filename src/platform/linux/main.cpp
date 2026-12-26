@@ -23,7 +23,13 @@
 #include "adapters/client_adapter.h"
 #include "adapters/log_adapter.h"
 #include "adapters/audio/opus_codec.h"
+#include "adapters/screen/gf_kernel.h"
 #include "app/audio_settings.h"
+#include "app/cast_host.h"
+#include "app/screen_host.h"
+#include "app/screen_settings.h"
+#include "platform/linux/screen/linux_screen_sign.h"
+#include "platform/linux/screen/x11_capture.h"
 
 #include "core/session_service.h"
 #include "core/update_service.h"
@@ -285,8 +291,11 @@ static void joinWorkers(Workers& w) {
 // The tray-driven GTK loop on the main thread. False when the tray could not
 // come up (no display server, GTK init failure, a build without
 // SATELLITE_HAS_TRAY), in which case the headless loop runs instead.
-static bool runTrayLoop(UpdateService& updates, SessionService& sessions) {
-    if (!addTrayIcon(updates, sessions)) return false;
+static bool runTrayLoop(UpdateService& updates, SessionService& sessions,
+                        satellite::screen::ScreenService& screen,
+                        satellite::screen::linuxos::LinuxScreenSign& screenSign) {
+    static_cast<void>(screenSign);
+    if (!addTrayIcon(updates, sessions, screen)) return false;
 #ifdef SATELLITE_HAS_TRAY
     // Ignore SIGPIPE (httplib disconnects); bridge SIGINT/SIGTERM to GTK.
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
@@ -303,6 +312,7 @@ static bool runTrayLoop(UpdateService& updates, SessionService& sessions) {
     removeTrayIcon();
     return true;
 #else
+    static_cast<void>(screenSign);
     return false;
 #endif
 }
@@ -324,6 +334,8 @@ static void runHeadlessLoop() {
 // that order; a helper per step would move the lifetimes out of sight.
 int main() {
     ScopedThreadRole role(ThreadRole::Gui);
+    // Initialize Xlib thread safety before GTK3 or X11 capture opens any display.
+    satellite::screen::linuxos::ensureX11ThreadsInitialized();
     if (!startNetwork() || !startCrypto()) return 1;
     LogAdapter logAdapter;
     // Before the config is read: a release before 2.4.0 left it readable by
@@ -342,6 +354,7 @@ int main() {
 
     GamepadAdapter gamepadAdapter;
     ClientAdapter clientAdapter;
+    satellite::screen::ScreenEpoch screenEpoch(screenEpochStart());
     // See the Windows main for why the codec is injected rather than built
     // into the core. uinput has no audio endpoint to feed today, but the
     // service's audio paths are platform-neutral and stay wired the same way.
@@ -350,6 +363,39 @@ int main() {
                        processbarrier::registerPrivateExpedited());
     svc.setAudioPolicy(audioPolicyFromConfig);
     svc.setMousePolicy(mouseControlAllowedFromConfig);
+    g_webDir = resolveWebDir();
+    satellite::screen::ScreenHostCallbacks screenCallbacks;
+    screenCallbacks.loadRestoreToken = [] { return g_configStore->current()->screenRestoreToken; };
+    screenCallbacks.saveRestoreToken = [](const std::string& token) {
+        g_configStore->update([&token](Config& cfg) {
+            if (cfg.screenRestoreToken == token) return false;
+            cfg.screenRestoreToken = token;
+            return true;
+        });
+    };
+    auto castMedia = std::make_shared<satellite::cast::CastMediaBridge>();
+    const satellite::screen::ScreenHostPorts screenPorts =
+        satellite::screen::ScreenHostPorts::forThisRun(
+            satellite::cast::castPort(SATELLITE_VERSION, castMedia), &logAdapter,
+            std::move(screenCallbacks));
+    satellite::screen::ScreenService screen(
+        screenPorts.refs(), {screenAllowedFromConfig, screenPortFromConfig}, svc, screenEpoch,
+        logAdapter, satellite::screen::fastestGfKernel().multiplyAdd, {}, castMedia);
+    std::string screenSignIcon = "dish-satellite-symbolic";
+    if (!g_webDir.empty()) {
+        struct stat iconSt{};
+        const std::string bundled = g_webDir + "/dish-satellite-symbolic.svg";
+        if (stat(bundled.c_str(), &iconSt) == 0) screenSignIcon = bundled;
+    }
+    satellite::screen::linuxos::LinuxScreenSign screenSign(
+        [&screen] { screen.stopShowing(); }, [] { return g_configStore->current()->webPort; },
+        std::move(screenSignIcon));
+    screen.setChangeCallback([&screen, &screenSign] {
+        requestTrayRefresh();
+        screenSign.sync(satellite::screen::linuxos::activeSignFromOverview(screen.overview()));
+    });
+    svc.setScreenHost({[&screen] { return screen.mediaSupport(); }, screenAllowedFromConfig,
+                       &screenEpoch, &clientAdapter, &screen});
     svc.setSessionWakeCallback(wakeMaintenance);
     svc.setActivePadsCallback([](int) { requestTrayRefresh(); });
     setListeningStateCallback(requestTrayRefresh);
@@ -374,7 +420,6 @@ int main() {
     LinuxUpdaterAdapter updaterAdapter("TinkerNorth", "satellite");
     UpdateService updateService(updaterAdapter, logAdapter, *g_configStore);
     updateService.setStatusCallback([](const UpdateStatusSnapshot&) { requestTrayRefresh(); });
-    g_webDir = resolveWebDir();
     updateService.start();
 
     ControllerDbAdapter controllerDbAdapter(g_webDir + "/controllers/v1",
@@ -387,19 +432,24 @@ int main() {
     // The routes and the servers they are registered on, here for the whole
     // run: the server threads are joined before any of these goes.
     PinRotation pins;
-    const RouteServices services{svc, pins, &updateService, &controllerDb};
+    const RouteServices services{svc, pins, &updateService, &controllerDb, &screen};
     HttpServers servers;
+    screenSign.start();
+    screen.start();
     openClientServer(servers);
     openNetlinkWakePipe();
     Workers workers = startWorkers(svc, clientAdapter, servers, services);
     satellite::io::stderrWritten(std::fprintf(stderr, "%s running; web UI at http://localhost:%d\n",
                                               APP_TITLE, g_configStore->current()->webPort));
 
-    if (!runTrayLoop(updateService, svc)) runHeadlessLoop();
+    if (!runTrayLoop(updateService, svc, screen, screenSign)) runHeadlessLoop();
 
     stopServers(servers);
     updateService.stop();
     joinWorkers(workers);
+    screen.setChangeCallback({});
+    screen.stop();
+    screenSign.stop();
     closeNetlinkWakePipe();
     controllerDb.stop();
 

@@ -45,6 +45,12 @@ inline uint32_t parseIPv4Nbo(const std::string& s) {
            (static_cast<uint32_t>(parts[2]) << 16U) | (static_cast<uint32_t>(parts[3]) << 24U);
 }
 
+// Whether it is one of the addresses a machine has for itself, 127.0.0.0/8.
+inline bool isLoopbackNbo(uint32_t nbo) {
+    constexpr uint8_t THIS_MACHINE = 127;
+    return bits::byteOf(nbo, 0U) == THIS_MACHINE;
+}
+
 // Format a NETWORK-byte-order uint32 as "a.b.c.d". <=15 chars, so SSO means no
 // heap touch.
 inline std::string formatIPv4Nbo(uint32_t nbo) {

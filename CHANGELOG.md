@@ -5,6 +5,115 @@ The protocol itself is specified in [`docs/contract.md`](docs/contract.md).
 
 ## [Unreleased]
 
+Protocol 6 begins here. This build settles sessions at it and streams the PC's
+screen and sound across Windows, Linux, and macOS, with dashboard and tray
+controls, app launching, and Google Cast WebRTC streaming wired in. Sessions
+settled at protocol 1 to 5 are unchanged.
+
+### Added
+
+- **Windows screen capture and all-GPU video encoding:** captures the primary
+  desktop on the GPU via DXGI Desktop Duplication (with `Windows.Graphics.Capture`
+  fallback on hybrid/virtual displays), converts SDR, HDR10, and scRGB frames
+  with rotation, aspect-fit scaling, and hardware cursor compositing in custom
+  HLSL shaders, and encodes H.264 or HEVC directly through NVIDIA NVENC, AMD AMF,
+  Intel Quick Sync / oneVPL, Media Foundation hardware encoders (including
+  Qualcomm Adreno on ARM64), or Windows' built-in software H.264 encoder when no
+  hardware encoder is present.
+- **The screen grant:** a protocol 6 session can ask for `hostFeatures.screen`, and
+  the answer says whether it is granted or why not. The capabilities and catalog
+  responses list `screen` and `sound`.
+- **Allow screen and sound** (`allowScreen`), in the settings and every tray menu, off
+  until you turn it on. Turning it either way reaches connected clients at once. Where
+  Satellite cannot show the screen it stays off.
+- **Settings, Screen and sound:** the switch, the apps Satellite looks for and whether it
+  found them, and what this PC can do. A screen or a sound that cannot be had says why and
+  what to do about it, in one line. **Check now** captures, encodes, listens and tries the
+  screen port for a moment, sends nothing, and says what worked with its figures.
+- **Dashboard, Screen:** while an app is in use or a device has the screen or the sound, the
+  app, where each of the two is, the picture's size, frames, bitrate and loss as they are
+  now, and **Stop**. A paired device that may see the screen has a `Screen` chip, and says
+  beside **Disconnect** what a disconnect would stop.
+- **The tray says when a device shows the PC's screen or plays its sound:** the menu and
+  the tooltip name the device, one item stops both everywhere, and a notification says when
+  it begins. These lines are in the PC's language. The tooltip names the screen port too.
+- **The screen port** (`screenPort`, UDP 9880 by default), next to the UDP port in
+  the settings. It is open only while the screen is allowed and this PC can show it.
+  A port that Satellite or another program already uses is refused, and the settings say
+  which of the two. The Windows installer adds a firewall rule for it, "Satellite Screen".
+- **The media lane:** the picture and the sound as sealed UDP, each stream under keys
+  of its own, with parity against loss, multi-burst pacing on large flights, and a
+  bitrate and queue-wait controller that follows the path. A stream goes only to an
+  address that answered a probe. Without reports from the viewer no frame is sent, and
+  a viewer whose decoder is slower gets as many as it can show.
+- When the device that plays the PC's sound disconnects, the sound stops. It starts on
+  another device only when somebody asks for it there.
+- **The screen API:** `GET` and `POST /api/screen`, `DELETE /api/screen/apps/{id}`
+  and `GET /api/screen/targets` for paired devices with the grant; `GET /api/screen`,
+  `POST /api/screen/stop`, `POST /api/screen/selftest`, a `screen` event and screen
+  counters in `/api/debug` for the operator.
+- Closing an app asks it and leaves the picture on until the app has gone, so what
+  it asks before it closes can be seen and answered.
+- A development build started with `SATELLITE_SCREEN_SOURCE=synthetic` shows a
+  synthetic picture and sound, for clients to be tested against.
+- **macOS screen, sound, apps and keep-awake (development platform):** ScreenCaptureKit
+  display capture with VideoToolbox H.264/HEVC encoding (including low-latency
+  no-reorder parameter sets and software fallback when no hardware encoder exists),
+  CoreAudio Process Tap system audio excluding Satellite, `desktop` and Steam app
+  discovery (plus `-dev`-only `SATELLITE_SCREEN_SOURCE=pattern`,
+  `SATELLITE_SCREEN_DEV_APPS` and the `screen_viewer` CLI reference viewer), and
+  `IOPMAssertion` display keep-awake.
+- **Linux host screen, sound, Steam Big Picture, keep-awake, and tray-less sign:**
+  all media/GPU/display/D-Bus libraries are loaded at runtime via `dlopen` (zero new
+  link-time dependencies; headless builds remain unaffected). Captures via Wayland
+  `xdg-desktop-portal` ScreenCast + PipeWire (with persisted `screenRestoreToken`
+  redacted from diagnostics, and explicit operator `POST /api/screen/choose-screen`
+  consent) or X11 MIT-SHM/XDamage/XFixes/XRandR; encodes via NVENC, VA-API (zero-copy
+  DMA-BUF VPP, Fedora stock-Mesa detection), Vulkan Video probing, and OpenH264
+  software fallback with zero-reordering SPS headers; captures system audio via PipeWire
+  or PulseAudio; launches/watches Steam Big Picture cleanly; inhibits sleep/screensaver
+  via D-Bus; and shows a persistent resident notification with a Stop action plus
+  `org.freedesktop.portal.Background` status on tray-less Linux desktops.
+- **Cast devices:** Satellite looks for Cast devices on the PC's network while a Dish
+  app asks for them, verifies device authenticity before starting anything on them
+  ([`SECURITY.md`](SECURITY.md)), starts the Dish receiver, and streams H.264 video
+  (capped at 1920×1080 @ 60 fps) and Opus audio over a built-in WebRTC media sender
+  (ICE-lite, passive OpenSSL DTLS-SRTP, own SRTP/SRTCP, RTCP SR/RR/NACK/PLI/FIR/TWCC,
+  1 Hz still-frame keepalive, and hang watchdogs) sharing the screen UDP port via
+  RFC 7983 demux.
+- The screen's state says whether this device or another sent the picture to a Cast
+  device (`sentBy`). The operator's view says how the picture does there (`cast`,
+  combining receiver `STREAM_METRICS` with sender RTCP/controller figures), how
+  the last one ended (`castEnded`), and that this PC could not ask its network for Cast
+  devices (`castBlocked`).
+- The screen state notice: a heartbeat may carry the screen epoch the client last
+  read, and `SCREEN_STATE` (`0x0018`) names the PC's. Both are counted in Debug.
+- **Windows PC sound, apps, keep-awake and media socket:** event-driven WASAPI
+  loopback capture (following default-device switches, skipping Satellite's own
+  virtual pad endpoints, downmixing mono/5.1/7.1 and resampling to 48 kHz stereo
+  in 5 ms blocks), Desktop / Steam Big Picture / Playnite detection, launch and
+  gentle close, `PowerCreateRequest` keep-awake while showing the screen, and
+  Windows UDP Segmentation Offload (`UDP_SEND_MSG_SIZE`) plus System32 qWAVE
+  DSCP CS5 marking per viewer address.
+
+### Changed
+
+- Each port in the settings has a **Save** and an **Undo** of its own, and saving another
+  screen port says beforehand whose picture or sound it stops.
+- **The privacy policy** ([`PRIVACY.md`](PRIVACY.md)) says what becomes of the PC's screen
+  and sound: both are off until you turn them on, go straight to a device you paired, and
+  are never recorded. The Windows installer's Privacy page names all three things Satellite
+  sends to the internet; it left out the check for a newer controller list.
+- A device that pairs again through the operator's approval loses the session it had
+  under its old key when it collects the new one, as it already did with the PIN.
+
+### Fixed
+
+- **Windows: the controller port is Satellite's alone.** A program that already held
+  the UDP port (9876 by default) on one of the PC's addresses kept it beside Satellite
+  and could receive the controllers' packets. Satellite now treats the port as taken,
+  shows that it is not listening, and binds it once it is free.
+
 ### Clarified
 
 - The heartbeat reports whether the virtual controller bus is open. With no active

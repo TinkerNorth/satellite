@@ -30,9 +30,16 @@ pairing port, and the admin UI on 9877 is loopback-only and never advertised.
 |-------|-------------------------------------------|-----------------|
 | 9876  | UDP data streams                          | `udpPort`       |
 | 9877  | Admin web UI + admin API (loopback only)  | `webPort`       |
+| 9880  | Media lane: the PC's screen and sound (UDP; bound while the operator allows the screen and this PC can show it, and for a moment by the operator's check and before it becomes the port in the settings) | `screenPort` |
 | 9443  | HTTPS client API (pairing, sessions, catalog) | (fixed `DEFAULT_CLIENT_PORT`) |
 | 9879  | UDP discovery (legacy beacon)             | `discPort`      |
 | 5353  | mDNS (`_satellite._udp.local.`)           | (RFC 6762 fixed)|
+
+`screenPort` is refused when it equals any other port in this table, or 9878,
+the retired pairing port, and `udpPort` when it equals `screenPort` or 5353.
+Both are refused while another program holds the number: the settings take it
+for a moment to find out. A config that already used 9880 for something else
+keeps that port and gets the next free one as its screen port.
 
 ## mDNS / Bonjour Service Discovery
 
@@ -135,10 +142,13 @@ derive from.
 │   │                  scripts/check_core_purity.sh)
 │   ├── net/           the shared transport: the UDP receiver and inner
 │   │                  dispatch, the HTTPS client API and the loopback admin
-│   │                  server and their routes, session crypto, pairing,
+│   │                  server and their routes, the media lane, session
+│   │                  crypto, pairing,
 │   │                  mDNS and the legacy beacon
+│   ├── app/           what wires the core to the ports for all three mains,
+│   │                  the owner of the PC's screen among it
 │   ├── adapters/      portable adapters (the encrypted downstream, logging,
-│   │                  audio, crash reporting)
+│   │                  audio, crash reporting, the synthetic screen)
 │   └── platform/
 │       ├── windows/   main, tray, config, the ViGEm and HIDMaestro backends
 │       ├── linux/     main, tray, config, the uinput backend, the updater
@@ -148,6 +158,8 @@ derive from.
 │                      service, C#), its core library and its tests
 ├── tests/             one self-contained suite per area, no framework
 ├── tools/bench/       the frame-path benchmarks and the XInput monitor
+├── tools/screen-reference/  the media lane's reference, which writes the
+│                      vectors in tests/fixtures/screen-vectors
 ├── docs/              ARCHITECTURE.md (this file), contract.md, threading.md,
 │                      PACKAGING.md, WINDOWS.md
 ├── packaging/         Debian/RPM files, the pacman PKGBUILD, the APT, DNF
@@ -177,7 +189,8 @@ derive from.
 
 A port exists for what the domain core needs, not for every piece of
 infrastructure. `SessionService` needs gamepad, client, and log I/O, so those
-are ports (`IGamepadPort` / `IClientPort` / `ILogPort`); `UpdateService` adds
+are ports (`IGamepadPort` / `IClientPort` / `ILogPort`, and `IScreenNoticePort`
+for the one message the screen lane sends down the control lane); `UpdateService` adds
 `IUpdaterPort`, and `ControllerDbService` adds `IControllerDbPort`. Configuration is not a port: the core never reads it. The
 webserver and `UpdateService` are themselves adapters/infrastructure and touch
 `g_configStore` (plus `loadConfig`/`saveConfig`) directly. Inverting that behind a
@@ -210,7 +223,16 @@ and a thin I/O shell, so the format is unit-testable without a socket or driver:
 | `core/ds4_report.h` (DS4 v2 pack/parse/descriptor; shared by two shells) | `platform/macos/mac_hid_gamepad_adapter.cpp` (IOHIDUserDevice), `platform/windows/hidmaestro_adapter.cpp` |
 | `platform/windows/hidmaestro_wire.{h,cpp}` (seqlock frames + output ring) | `platform/windows/hidmaestro_adapter.cpp` (mapped sections, doorbells) |
 | `platform/windows/hidmaestro_report.h` (per-profile packers + output decode) | `platform/windows/hidmaestro_adapter.cpp` |
+| `core/screen/media_wire.{h,cpp}`, `net/media_crypto.{h,cpp}` (the media lane's messages, keys and seals) | `net/screen_sender.cpp`, `net/screen_receiver.cpp`, `net/udp_media_socket.cpp` (UDP `:9880`, shared with Cast via RFC 7983) |
+| `core/screen/frame_parity.{h,cpp}` (shard plan, parity rows) | `adapters/screen/gf_kernel.cpp` (the CPU's fastest kernel) |
+| `core/cast/cast_message.{h,cpp}`, `platform_messages.{h,cpp}`, `receiver_messages.{h,cpp}`, `cast_session.{h,cpp}` (what is said to a Cast device, and when) | `net/cast_link.cpp` (TLS), `net/cast_visit.cpp` |
+| `core/cast/device_auth.{h,cpp}`, `net/cast_certificates.{h,cpp}`, `net/cast_device_auth.{h,cpp}` (a Cast device's proof) | None: `net/cast_visit.cpp` hands over the bytes and the time |
+| `core/cast/webrtc_sdp.{h,cpp}`, `stun_wire.{h,cpp}`, `ice_lite.{h,cpp}`, `rtp_packetizer.{h,cpp}`, `rtcp_wire.{h,cpp}`, `cast_feedback.{h,cpp}`, `srtp_math.{h,cpp}` (Cast WebRTC offer/answer, STUN/ICE-lite, H.264/Opus RTP, RTCP feedback, SRTP key/IV/index math) | `net/dtls_transport.cpp` (passive OpenSSL DTLS on `ScreenWorker`), `net/srtp_session.cpp`, `net/screen_sender.cpp`, `net/screen_receiver.cpp` |
+| `net/mdns_records.{h,cpp}`, `net/cast_directory.{h,cpp}` (who announces a Cast device, when to ask) | `net/cast_querier.cpp` (multicast sockets) |
 | `core/audio/audio_jitter.h` (u16 reorder window, gap/late decisions) | `adapters/audio/opus_codec.cpp` (libopus), `core/mic_worker.cpp` |
+| `platform/windows/screen/win_pcm_convert.{h,cpp}` (ITU-R BS.775 downmix, float32 polyphase resampler, 240-frame chunker) | `platform/windows/screen/wasapi_sound.cpp` (WASAPI loopback) |
+| `core/screen/win_apps_decision.{h,cpp}` (snapshot offer/running table, Steam localization parser, hysteresis) | `platform/windows/screen/win_apps_port.cpp` (`SetWinEventHook`, registry, process watch) |
+| `net/udp_send_batch.h` (equal-size USO run planner) | `net/udp_media_socket.cpp` (`WSASendMsg` USO, System32 `qwave.dll`) |
 
 When adding a wire format, follow this split: put the byte-shaping in a pure
 function and give it a `tests/test_*.cpp` suite.
@@ -235,7 +257,9 @@ Linux-only suites build only there).
 |---|---|
 | Sessions and the hot path | `session_service`, `session_hot_path`, `session_topology`, `hot_table`, `lock_laws`, `tracked_mutex`, `gamepad_mux`, `receiver`, `udp_receive`, `idle_wakeups`, `input_report`, `pointer_frame`, `unknown_token_log`, `wire_stats` |
 | Wire and crypto | `session_crypto`, `pairing`, `pin_rotation`, `byte_order`, `byte_boundaries`, `hex`, `codecs`, `sony_buttons`, `descriptor_json`, `origin_guard` |
+| The PC's screen | `media_wire`, `media_crypto`, `frame_parity`, `send_controller`, `frame_pace`, `stream_life`, `screen_director`, `picture_link`, `screen_lanes`, `screen_sender`, `screen_hot_threads`, `screen_service`, `media_reasons`, `routes_screen`, `screen_sign`, `screen_words`, `web_screen_ui`, `mac_bitstream`, `mac_pattern`, `mac_sound_resampler`, `mac_screen_ports`, `win_picture_policy`, `win_vpl_lookup`, `win_color_math`, `win_bitstream`, `win_pcm_convert`, `win_apps_decision`, `udp_send_batch`, `win_udp_socket`, `win_screen_ports`, `linux_picture_policy`, `linux_apps_policy`, `linux_bitstream`, `linux_pixel_convert`, `linux_screen_runtime` |
 | Discovery and identity | `mdns_protocol`, `mdns_rejoin`, `discovery`, `machine_id`, `network_info`, `ipv4_util`, `single_instance` |
+| Cast devices | `cast_message`, `cast_auth_messages`, `cast_certificates`, `cast_device_auth`, `cast_platform_messages`, `cast_receiver_messages`, `cast_session`, `mdns_records`, `cast_directory`, `cast_roster`, `socket_wait`, `cast_querier`, `cast_search`, `cast_link`, `cast_visit`, `cast_control`, `cast_development`, `cast_host`, `screen_cast`, `webrtc_sdp`, `stun_ice`, `rtp_packetizer`, `rtcp_wire`, `cast_feedback`, `dtls_transport`, `srtp`, `cast_media` |
 | Routes and the dashboard | `routes_client`, `routes_admin`, `catalog`, `status_json`, `event_stream`, `event_broadcaster`, `dashboard_contract`, `debug_ui_contract`, `update_ui_contract`, `web_ui_perf`, `httplib_idle` |
 | Configuration and logging | `config_json`, `config_store`, `config_patch`, `config_effects`, `json`, `log_queue`, `log_ring`, `log_writer`, `crash_reporting` |
 | Controller database and diagnostics | `controller_db`, `controller_db_adapter`, `controller_db_service`, `controller_db_future`, `controller_activity`, `connection_diagnostics`, `diagnostics_bundle`, `firewall_status` |
@@ -292,6 +316,8 @@ struct Connection {
     std::chrono::steady_clock::time_point graceUntil; // REST-open liveness grace
     std::array<Controller, 16> controllers;
     bool mouseControlGranted = false;
+    bool screenRequested = false; // only ever at protocol 6 or later
+    ScreenGrant screen;           // granted, or the reason it is not
 };
 ```
 
@@ -334,7 +360,9 @@ and runs a `recvfrom` loop. It delegates all business logic to
 TCP's reliability guarantees cause head-of-line blocking: if one packet is
 lost, every later packet waits until it is retransmitted. For controller
 input only the latest state matters, so a lost packet is better than a late
-one. Moonlight, Parsec and Steam Remote Play make the same choice.
+one. A picture is the same: the media lane covers a loss with parity, sends a
+piece again only while it can still arrive in time, and goes on with the next
+picture otherwise. Moonlight, Parsec and Steam Remote Play make the same choice.
 
 ### Packet Processing Pipeline
 
@@ -541,12 +569,21 @@ every long-lived thread obeys an event-driven near-0 Hz idle discipline:
   waits on socket + wake-pipe/event with timeout set to the next 30 s rejoin
   deadline (~0.03 Hz idle), caching the resolved local IPv4 until rejoin or
   network change.
+- **The screen's threads (`net/screen_sender.cpp`, `net/screen_receiver.cpp`,
+  `app/screen_service.cpp`)**: with no stream the send thread and the worker
+  block with no time limit and the receive thread blocks in the socket. While
+  the screen is not allowed or not supported the port is closed and the two lane
+  threads do not run.
+- **The Cast sender (`adapters/cast/cast_control.cpp`)**: has no thread before the
+  first question for TVs. A few seconds after the last one, with no picture on a
+  TV, it closes its sockets and blocks with no time limit.
 - **Network-change watchers (`platform/windows/main.cpp`,
   `platform/linux/main.cpp`)**: block indefinitely on `[ov.hEvent, stopEvent]`
   (`WaitForMultipleObjects(..., INFINITE)`) on Windows and
   `[netlinkFd, wakePipe]` (`poll(..., -1)`) on Linux (0 Hz idle).
 - **Native system trays (`platform/*/tray*`)**: driven by state-change
-  notifications (`ConfigStore`, `SessionService`, `UpdateService`, pairing,
+  notifications (`ConfigStore`, `SessionService`, `ScreenService`,
+  `UpdateService`, pairing,
   listening state, and Windows `WM_SETTINGCHANGE`), with zero periodic timers
   while idle (a temporary 2 s countdown timer runs only while a pairing prompt
   is actively pending).
@@ -602,9 +639,11 @@ exactly one thread that writes it.
 
 | Thread | Owns | Takes |
 | --- | --- | --- |
-| Receive (`receiver.cpp`, or a test) | The receive-owned slot fields (see "The hot table"), and the receive pad state: per serial, the stream caches the dashboard shows and the mic rate window; per slot, the mic drop-log flags (see "Receive-owned pad state"). It is the only producer of the pointer and mic rings, and it sends the heartbeat ack. | No lock |
+| Receive (`receiver.cpp`, or a test) | The receive-owned slot fields (see "The hot table"), and the receive pad state: per serial, the stream caches the dashboard shows and the mic rate window; per slot, the mic drop-log flags (see "Receive-owned pad state"). It is the only producer of the pointer and mic rings, and it sends the heartbeat ack and, for a heartbeat that names another screen epoch, the screen state notice. | No lock |
 | Pointer (`core/pointer_worker.cpp`) | All pointer state: per serial, the held buttons, the last touchpad sample and the sub-pixel remainder; per session, the refusal run and its log lines; and the retry a refused injection leaves. It is the only caller of `submitRelativeMouse`. | No lock |
 | Mic (`core/mic_worker.cpp`) | Per serial, the reorder window and the Opus decoder, with its FEC and concealment; per session, the missing-endpoint log line. It is the only caller of `submitMicAudioPcm`. | No lock |
+| Screen send, screen receive, screen worker | See "Screen", "Who owns what". | No lock for the two lane threads; `screen.state` for the worker |
+| Cast control | The search for Cast devices and the links to them (see "The Cast sender"). | `cast.control`, to take a message or leave a report |
 | Backend audio workers (HIDMaestro's speaker and haptic drains, one per pad and lane) | Per serial and lane, the outbound lane: its encoder, its partial window and its `seq` (`speakerLanes_`, `hapticLanes_`). | `mtx_`, only to mix a haptic window into rumble |
 | Cold: HTTP, maintenance, backend callbacks, the dashboard broadcaster | The cold state, under `mtx_`; topology changes, under `topoMtx_`. | `topoMtx_`, `mtx_` |
 
@@ -646,7 +685,7 @@ write; read by the receive thread and the workers.
 | `padInfo[16]` | Per controller index: the caps word (bits 0-15), the controller type (16-23) and the touchpad mode (24-31). |
 | `padGen[16]` | Per controller index: the pad's plug generation (see "Receive-owned pad state"). |
 | `padStamp[16]` | Per controller index: the pointer stamp, renewed whenever the pad's held buttons must be let go (see "The rest of the cold path"). |
-| `session` | The session's topology epoch (bits 0-15) and its mouse grant (bit 16). |
+| `session` | The session's topology epoch (bits 0-15), its mouse grant (bit 16), whether it settled at protocol 5 or later (bit 17) and its screen grant (bit 18). |
 | `row` | The number the session's row took when it was created, kept across re-PUTs, so a worker's per-session state can tell the next session in the slot from this one. |
 | `name[16]`, `nameLength` | The device name, cut at 128 bytes on a UTF-8 boundary, for the lines the workers log. |
 
@@ -677,6 +716,7 @@ Send gate: taken by every sender to the session (see "Sending").
 | --- | --- |
 | `txGate` | Held by one sender at a time, from claiming a counter to its `sendto`, so the session's datagrams leave in counter order. |
 | `txDeferredAck` | A heartbeat ack the receive thread left because the gate was taken: the ack's six bytes and a present bit (bit 63). Whoever holds the gate sends it before letting go. |
+| `txDeferredScreen` | The same for a screen state notice: the epoch and a present bit (bit 63). It goes out after the ack, and a newer epoch replaces one still waiting. |
 
 ### Seqlock
 
@@ -806,7 +846,8 @@ workers), so a sender holds the slot's send gate from claiming its
 counter to its `sendto`, and the session's datagrams leave in counter
 order. A sender that finds the gate taken yields until it is free, except
 the receive thread: it stores the ack in `txDeferredAck` and moves on, and
-the holder sends that ack before it releases the gate.
+the holder sends that ack before it releases the gate. A screen state
+notice always takes that way (`txDeferredScreen`), whoever sends it.
 
 The cold path sends from the `Connection` under `mtx_`. The receive thread
 and the audio workers send from a `SessionEndpoint`: the token, the key
@@ -939,6 +980,14 @@ serials are unreachable but stay allocated until phase 5, so none is
 reused while its unplug is still in flight. Between phases 5 and 6 an
 idle bus is still open.
 
+One thing moves a session's epoch without being a topology change:
+`notifyScreenPolicyChanged`, when the `allowScreen` switch or the encoder
+behind it changes. It holds `mtx_` alone, decides the grant of every
+session that asked for the screen again, bumps those epochs and publishes
+each slot in one seqlock write. It plugs, unplugs and retires nothing, so
+it needs no `topoMtx_`, and a topology change running beside it bumps the
+same counter under the same lock.
+
 ### A session during its own change
 
 A session's existing pads keep receiving frames through its own plug: the
@@ -1037,8 +1086,9 @@ it is held across the registry write and the crash toggle by design, because
 both can wait on the OS. A mutation that changes nothing, such as
 `refreshPairedDeviceIdentity` on an ordinary reconnect, returns false and
 publishes and saves nothing. The receive thread takes no config lock at all:
-the three audio-policy flags and the UDP port are also published as atomics
-(`audioPolicy()`, `udpPort()`) on every publish.
+the three audio-policy flags, the mouse and screen switches and the UDP port are
+also published as atomics (`audioPolicy()`, `allowMouseControl()`, `allowScreen()`,
+`udpPort()`) on every publish.
 
 Saving belongs to the saver thread (`ConfigSaver`). It wakes on a newer
 generation, gives a burst of updates 200 ms to settle, then calls the persist
@@ -1260,8 +1310,8 @@ Every lock the process shares is a `TrackedMutex` (`core/tracked_mutex.h`)
 under a stable name: `service.state`, `service.topology`, `config.snapshot`,
 `config.write`, `config.effects`, `events.broadcast`, `vigem.bus`,
 `hidmaestro.bus`, `hidmaestro.helper`, `audio.guard`, `update.state`,
-`pairing.requests`, `pairing.pin`, `machine.id`,
-`uinput.devices` and `machid.devices`. Logging takes none (see
+`pairing.requests`, `pairing.pin`, `machine.id`, `screen.state`,
+`receive.wake`, `cast.control`, `uinput.devices` and `machid.devices`. Logging takes none (see
 "Logging Infrastructure"). A normal build compiles it to a `std::mutex` and a
 name pointer, and the thread roles and blocking markers below to nothing. A
 build with `SATELLITE_LOCK_STATS` (the lock tests and
@@ -1276,7 +1326,9 @@ the locks the thread holds there.
 Each long-lived thread names its role at entry with `ScopedThreadRole`:
 Receive, Maintenance, BackendWorker (ViGEm notification, HIDMaestro output and
 uinput reader threads), AudioWorker (HIDMaestro speaker and haptic drains),
-Logger, Pointer (the service's pointer thread), Mic (its mic worker), Update,
+Logger, Pointer (the service's pointer thread), Mic (its mic worker),
+ScreenSend, ScreenReceive and ScreenWorker (the PC's screen), CastControl (the
+search for Cast devices and the links to them), Update,
 Background (discovery, mDNS, the address watchers, the audio guard's worker,
 the helper client's connect to the broker, the dashboard broadcaster) and Gui,
 the Windows message loop. The HTTP servers' pool threads take HttpAdmin or
@@ -1289,8 +1341,9 @@ SDK's arm and disarm), `log.write` (the log writer's sink write and flush),
 (`Shell_NotifyIconW`), `audio.com` (the audio guard's COM calls, and the plug
 thread's wait for the snapshot), `backend.lifecycle` (every lifecycle call the
 service makes), `thread.join` (the joins in the receiver, the update service,
-the config store, the dashboard broadcaster and the adapters) and `vigem.pnp`
-(the ViGEm bus open, plug and unplug waits).
+the config store, the dashboard broadcaster and the adapters), `screen.port`
+(every call on one of the screen's ports), `cast.wait` (the one place the Cast
+thread waits in) and `vigem.pnp` (the ViGEm bus open, plug and unplug waits).
 
 The tray has no lock, because the Gui thread owns it. `trayicon`
 (`tray_icon.cpp`) keeps the icon's state, and only its message handler
@@ -1367,7 +1420,11 @@ through the helper. The config lives in a temporary directory named by
 `SATELLITE_CONFIG_DIR`. On Windows a last run puts the real tray unit
 on a thread with the Gui role, over a stand-in for the shell call that counts
 its callers by role, while a Background thread asks for tooltip refreshes and an
-Update thread raises balloons. The test then checks nine laws:
+Update thread raises balloons. A
+run of the screen shows a synthetic picture and sound to two viewers through a relay
+that loses datagrams, moves them between the two, and takes the grant and the switch
+away. Another finds a stand-in Cast device on this PC, sends the picture there and is cut
+off from it. The test then checks eleven laws:
 
 1. Receive: the locks a thread with the Receive role takes, which is none.
 2. Lifecycle: every backend lifecycle call (the mock's, the fake ViGEm
@@ -1390,8 +1447,16 @@ Update thread raises balloons. The test then checks nine laws:
    mouse, and no other thread did.
 8. Mic: the mic worker takes no lock at all, and it submitted the decoded
    mic audio, and no other thread did.
-9. Tray: the Gui role made every `Shell_NotifyIconW` call, and no other
+9. Screen: the thread that sends the picture and the thread that hears the
+   viewers take no lock at all; `screen.state` was taken by the routes and by
+   the worker; every call on a port passed the `screen.port` marker, where the
+   blocking law sees that nothing is held; and no thread used what one of the
+   two lane threads owns.
+10. Tray: the Gui role made every `Shell_NotifyIconW` call, and no other
    thread did.
+11. Cast: the Cast thread waited at `cast.wait`, where the blocking law sees
+   that nothing is held; the screen's worker and that thread leave word for
+   each other under `cast.control`, and no route took it.
 
 Each list is exactly what today's code does. The test fails when a lock, a
 pair or an edge appears that is not on its list, and also when one on the list
@@ -2117,6 +2182,545 @@ colour, and the set-report path fans it out when the colour-valid flag is set
 channel (`EV_LED` is single-bit), so it never emits LIGHTBAR, and the backend
 registry advertises `lightbar: false` for its Sony types. The wire formats are
 in [contract.md](contract.md) (RUMBLE 0x0009, LIGHTBAR 0x000D).
+
+## Screen
+
+The PC's screen and sound ([contract.md](contract.md), "Screen, sound and apps") run
+The PC's screen and sound ([contract.md](contract.md), "Screen, sound and apps") run
+end to end across Windows, Linux and macOS. On Windows, DXGI Desktop Duplication / WGC
+capture, GPU HLSL BT.709/HDR→SDR conversion, NVENC/AMF/oneVPL/MFT encoding, WASAPI
+loopback PC sound, Steam Big Picture and Playnite apps, `PowerCreateRequest` keep-awake,
+and UDP USO/qWAVE live under `platform/windows/screen/` and `net/udp_media_socket.cpp`.
+On Linux, runtime-loaded Wayland Portal/PipeWire and X11 capture, NVENC/VA-API/Vulkan
+Video/OpenH264 encoding, PipeWire/PulseAudio sound, Steam Big Picture, D-Bus keep-awake,
+and tray-less persistent sign live under `platform/linux/screen/`. On macOS, the picture,
+sound, app and keep-awake ports live under `platform/macos/screen/` (ScreenCaptureKit,
+VideoToolbox H.264/HEVC with automatic software fallback, CoreAudio Process Tap excluding
+Satellite, `NSWorkspace` and `IOPMAssertion`); the Mac build remains a development platform
+without virtual controllers. `SATELLITE_SCREEN_SOURCE=synthetic` puts the synthetic picture
+and sound in their place; on macOS, `SATELLITE_SCREEN_SOURCE=pattern` feeds a moving barcode
+test pattern through the real VideoToolbox encoder and `SATELLITE_SCREEN_DEV_APPS` lists
+colon-separated `.app` bundles (`kind: "dev"`). Only a build whose version ends in `-dev`
+reads those environment variables (`app/screen_host.cpp`) or builds the command-line
+reference viewer (`tools/screen_viewer/`).
+
+### The parts
+
+```
+ capture and encoder ── IPicturePort ──► PictureLink ring ─┐
+ PC sound ── ISoundPort ─► PcSoundFeed (Opus) ─► SoundRing ┤
+                                                           ▼
+ HTTPS and admin routes ─► ScreenService ─► ScreenLanes: send thread ──► UDP 9880
+ session ends, settings ─►  (ScreenDirector,             ▲ ring
+                             worker thread)              receive thread ◄── UDP 9880
+```
+
+| Part | Where |
+|---|---|
+| The ports: picture (capture, scale and encode as one), sound, apps, keep awake, Cast, the media socket | `core/screen/*_port.h` |
+| The encoded frames on their way from the pipeline to the send thread, and the requests on their way back | `core/screen/picture_link` |
+| The apps the owner lists, and their numbers | `core/screen/app_table` |
+| The stream table and the two threads | `net/screen_lanes`, `net/screen_sender`, `net/screen_receiver`, `net/screen_lane.h` |
+| The socket, POSIX and Winsock | `net/udp_media_socket` |
+| The owner of the state | `app/screen_service` |
+| JSON in and out | `net/screen_json` |
+| What the three trays show of it: which device has the screen or the sound, the item that stops both, the switch | `app/tray_screen`, `core/screen_sign` |
+| What a platform without the feature answers, and the synthetic picture and sound | `adapters/screen` |
+| macOS picture, sound, apps and keep-awake ports | `platform/macos/screen` |
+| Windows screen capture (DXGI DD / WGC), GPU HLSL colour/HDR→SDR/cursor converter, all-GPU encoders (NVENC, AMF, oneVPL, Media Foundation HW & SW), WASAPI loopback sound, apps and keep-awake ports | `platform/windows/screen`, `core/screen/win_*` |
+| Linux runtime-loaded screen capture, encoders, sound, apps, keep-awake, and tray-less sign | `platform/linux/screen`, `core/screen/linux_*` |
+| The Cast port | `adapters/cast`, see "The Cast sender" |
+
+### Who owns what
+
+| Thread | Owns | Takes |
+|---|---|---|
+| Screen send (`ScreenSend`) | Every stream's sending half (`LaneSendState`): the `MediaSealer`, the `StreamLife`, the `SendController`, the address the stream goes to, the frame and sound numbers. It is the only thread that seals, PONG and PROBE included, so a packet number is never used twice under a key. It empties the frame rings and the sound ring | No lock |
+| Screen receive (`ScreenReceive`) | Every stream's `MediaOpener` with its replay window. It hands what it opened to the send thread through one ring of 256 | No lock |
+| Screen worker (`ScreenWorker`) | Every call on a port, what is attached to which stream, and the watch over progress | `screen.state`, never across a port's call |
+| The pipeline's and the sound port's own threads (`ScreenPicture` on Windows) | The producer ends of the frame ring and the sound ring; on Windows, the active DXGI/WGC capture, D3D11 converter, and encoder (with OS-level `ID3D10Multithread` inside D3D11 only) | No lock of Satellite's |
+| Routes, session events, settings | Nothing. They change the state and the table under `screen.state` and return | `screen.state` |
+
+The two halves of a stream are `RoleOwned<T, ThreadRole>` (`core/role_owned.h`): in a
+build with lock statistics every use from another role is counted, and the screen law
+holds the count at zero (see "Lock laws").
+
+Neither lane thread allocates, logs or takes a lock for a frame or a datagram. A
+refused datagram is counted by reason. With no stream both block in the system, the
+send thread without a time limit. While a stream is live the send thread sleeps until
+the next thing that is due, for 500 ms at most so the watch can see it turn. Flights of
+up to 32 datagrams — and any flight before a capacity sample exists — leave in one
+burst, data first, in batches of 32 datagrams; longer flights once peak capacity is
+known send the first 32 datagrams in one burst and pace datagrams 33 and up in
+16-datagram bursts at 1.25× the largest recent capacity sample. Linux submits each
+batch in one `sendmmsg` call. The socket never blocks; its send buffer asks for two
+flights of the current size per stream (128 KB at least, resized when too small or four
+times too large; `sendBufferBytes` in `GET /api/screen` reports what the system
+granted). When the socket has no room it waits up to 10 ms (resetting the 10 ms on each
+datagram taken); after a wait in vain, the rest of the flight is dropped without waiting
+again and counted in `datagramsNotSent`. `test_screen_hot_threads` counts every
+allocation, every release and every log line on the two threads while a picture, sound,
+loss and repairs are in full flow, and holds the count at zero.
+
+Sound and what the viewers said are served between two batches or paced bursts of a
+flight, 16 messages at most each time, and 64 at most in a pass, so one viewer that
+floods the lane does not hold up the others. A sound packet therefore waits for one
+batch of at most 32 datagrams (or 16 during a paced tail), plus 10 ms at most when the
+socket has no room.
+
+### The stream table
+
+`ScreenLanes` holds 4 streams in a fixed array of atomic pointers that both threads
+read without a lock. Whoever holds `screen.state` changes it. A stream or a picture
+that leaves the table is freed only after both threads have finished the pass they
+were in (`PassCount`), checked on the worker's next look, so nothing ever waits for
+them. The send thread finds a new picture by its serial, which no two pictures of a
+run share.
+
+A stream sends to its proven address and to no other. `ProvenAddress` holds the
+contract's rule: an address is proven when a PROBE_ACK comes from it with the token of
+a PROBE that was sent there in the last 2 s, and each token counts once. Until then the
+only thing sent is the unpadded PROBE of 40 bytes: to the address the POST came from
+every 50 ms for 5 s, and to any other address one for an authenticated datagram that is
+the newest and at least as large, every 50 ms at most, so an address that proves nothing
+is never sent more bytes than came from it. Once an address is proven, only datagrams
+from it count against silence. A viewer whose address changes is followed as soon as the
+new one answers; the path's estimates and queue-wait state are reset and the path's size
+is probed again.
+
+The tokens are a keyed hash of a counter under a key drawn for the stream, so the send
+thread makes one without a call to the system's random source.
+
+### The service
+
+`ScreenService` keeps the only `ScreenDirector`. A change runs the director under
+`screen.state`, turns its effects into changes of the table and work for the worker,
+and moves the screen epoch. The notice to the clients goes out after the lock is
+released, and so does the one to the tray (`setChangeCallback`). The tray then reads on
+its own thread who has the screen and the sound, and posts a notification for each that
+began since it last read. A write carries only what a person changed; the director keeps
+the rest from its own state, so a client that read an older one undoes nothing.
+
+It implements `IScreenSessionsPort`, through which `SessionService` tells it, outside
+its own locks, that sessions ended or a grant was lost. Every way a session ends
+arrives there: its own DELETE, a kick, an unpair from either side, a new pairing, a
+replacement without the screen, the reaper and shutdown.
+`SessionEnding` says which. It is the port's own word and not a close reason of the
+wire, which has none for a device that went silent.
+
+Each grant of the screen has a number, and the news of an ended session carries it. The
+news travels outside the locks, so it can arrive after the same device has opened a new
+session and a new stream; news of a grant older than the one the device holds changes
+nothing.
+
+Why the screen or the sound cannot be had is a code of the port's, `PictureReason` and
+`SoundReason`, and `faultOf` says whether that is for good (`notSupported`) or for now
+(`backendUnavailable`). There is one code for each reason the design has words for, in the
+order an adapter looks for them. A port that would answer differently says so
+(`setChangeCallback`), and the worker asks again. The operator reads one reason for the
+screen and one for the sound, the first that holds (`core/screen/media_reasons.h`):
+between what is for good and what an adapter says stand two of the service's own, that
+another program holds the port and that a call on a port has not come back.
+A picture that failed to start or stopped by itself is told to the operator as the
+reason of the screen until one has run for a second; no device loses its grant for it,
+or none could try again.
+
+A sound that cannot be captured ends a stream that carries sound alone with
+`captureFailed`. A stream with a picture keeps it, and the state says that no sound
+plays. The next write that asks for sound tries again. Why it failed is in
+`soundUnavailable` for the operator; the log gets the platform's code and none of its
+words, which can name an app or a file.
+
+| How the session ended | Its streams | A picture it sent to a Cast device |
+|---|---|---|
+| Closed or replaced, paired again, timed out, the grant lost | END `sessionClosed` | Plays on: the PC is its sender |
+| Kicked by the operator, or unpaired from either side | END `sessionClosed` | Stops with `stopped` |
+| All at once, at shutdown | END `shutdown` | Plays on, until the service itself stops |
+
+The operator's stop, the `allowScreen` switch and the end of the service stop
+everything wherever it is, with `stopped`, `disabledByHost` and `shutdown`. So does
+another screen port, with `stopped`: a stream cannot follow to it.
+
+The operator's check (`app/screen_check.h`) runs on the worker, so what a viewer asks for
+meanwhile waits for its end: a second of the picture and at most 300 ms for the sound.
+It reads again what the ports say, and what it finds becomes the reason the operator
+reads, so the two never disagree. Its last step is the port: the lane has it while the
+switch is on, and otherwise the socket is opened for a moment and closed.
+
+Closing an app is a question put to it: the director marks the app as closing for
+10 s, the worker asks, and nothing else moves until `IAppsPort` lists it as not
+running.
+
+| The worker's number | Value | Reason |
+|---|---|---|
+| A look at everything | every 250 ms while something plays | Finds a stop within the times below |
+| The send thread has not turned | 2 s: every stream ends with `encoderFailed` | It turns at least every 500 ms |
+| A keyframe or a first picture is owed | 1 s: `captureFailed` before the first frame, `encoderFailed` after | A pipeline answers from the picture it holds, also when the screen is still |
+| A call on a port has not returned | 8 s: the screen is reported unavailable | Starting a capture may ask the system something; the routes keep answering meanwhile |
+| The port could not be bound | again after 5 s | Another program may let it go |
+| Last words | 300 ms | At shutdown and before another port, for the three ENDs |
+
+When the send thread itself hangs nothing can send END; the viewer learns of it from
+SCREEN_STATE and `GET /api/screen`.
+
+### The apps
+
+The director knows apps by number, and an app's id is whatever its adapter calls it.
+`AppTable` maps ids to numbers, 16 at most with `desktop`; what does not fit is left
+out and counted in the log, without a name. A number is given to another app only
+when the app that had it is no longer listed and the director no longer names it as
+the current app, in a view or in an ending, so a late answer never points at another
+app.
+
+### What decides
+
+`core/screen` holds the rules, without a thread, a socket or a clock. Everything in it
+takes the time as an argument, allocates nothing on a stream's path and is called by
+one owner at a time.
+
+| Unit | What it decides |
+|---|---|
+| `core/screen/media_wire` | The bytes of every message, and which bytes are refused |
+| `net/media_crypto`, `core/screen/replay_window.h` | Both directions' keys, the seals under both ciphers, which packet numbers are fresh |
+| `core/screen/shard_plan.h`, `core/screen/frame_parity`, `core/screen/gf256.h` | How a frame is cut, and the parity over it |
+| `core/screen/path_estimator` | What the viewer's reports say about the path |
+| `core/screen/path_wait` | Whether the path holds a queue of our making or another's, and when frames wait for it |
+| `core/screen/rate_control` | The bitrate, and the parity in a flight |
+| `core/screen/send_controller` | What the next frame is, and what answers a gap |
+| `core/screen/frame_schedule` | When a frame may be ordered: `report_watch`, `path_wait`, `viewer_pace`, `decoder_start` and `still_picture` over the controller |
+| `core/screen/proven_address` | Where a stream may be sent, and which address gets a PROBE |
+| `core/screen/sound_route.h` | Where the sound goes when the picture moves, stops or is lost |
+| `core/screen/stream_life` | One stream from its offer to its last END |
+| `core/screen/stream_params` | Codec, size, rate, cipher and report interval for a viewer |
+| `core/screen/stream_headers` | Whether a keyframe says that no picture is reordered; for the picture adapters and their tests, never on the lane |
+| `core/screen/screen_director` | The current app, where the picture and the sound are, whose streams carry them |
+
+`stream_life` and `screen_director` return their effects as data, in order, in a
+list of fixed capacity. The director knows devices as numbers its owner hands out:
+no name or id string enters it, and a view says only `self`, `other`, `cast` or
+`none`, so it has nothing to leak about another client. An ending is recorded only
+for a device that did not ask for it, and lapses after 10 minutes. A picture on a
+Cast device belongs to the device that sent it there, which reads its ending; another
+that names the Cast device it is on already changes nothing of that. The
+sound of a device that is lost returns to the picture. The 10 minutes, the 10 s of an
+app that is closing and the 120 s of one that starts are all the director's `tick`,
+and `nextDueUs` says when the next is due.
+
+The parity kernel has a portable form in the core and SSSE3, AVX2 and NEON forms in
+`adapters/screen/gf_kernel.cpp`. `fastestGfKernel()` picks one at start, after
+`sodium_init()`; libsodium reads the CPU's features. `test_frame_parity` holds every
+form the machine runs to the field's own multiplication, for each coefficient and
+each tail.
+
+### Parity and repair
+
+| Number | Value | Reason |
+|---|---|---|
+| Parity per block, at least | 2 shards | Most losses on a home network are one or two datagrams; the contract's floor |
+| For the measured loss | twice the expected losses of a block, over the 2 | A block's losses scatter around the expected number; twice it leaves few blocks short |
+| For runs | the longest run of the last second over the blocks | Consecutive shards sit in different blocks, so a run divides among them |
+| Parity per block, at most | its data shards, or 2 where that is more | The contract's limit. A frame of one shard, the common case on a still desktop, keeps its floor of 2 |
+| Loss window | 2 s | Long enough to count a 1% loss, short enough to forget a passing one |
+| Repair margin | 2 ms | The contract's: the viewer needs 1 ms to call a frame late, and the shards have to be made and decoded |
+| Frames that can be repaired | 4 | A repair that fits in a frame interval is for a frame at most this old. It is also how many frames' bytes the sender keeps |
+| Keyframe spacing | 250 ms | The contract's |
+| A keyframe that never arrived | the next one gets half the bytes, down to a 32nd | A buffer that carries every ordinary frame can be too short for a keyframe's burst, and the same burst again would be lost again |
+
+A loss reported while the path shows a queue is that queue overflowing. It lowers
+the bitrate and is not counted for parity. What a queue explained is forgotten 250 ms
+after it was last seen, so loss that stays when the queue is gone is answered by parity
+even when no frame completes to say so.
+
+### When a frame is ordered
+
+`FrameSchedule` asks six rules in this order, and the first that says no wins:
+
+| Rule | Numbers | Reason |
+|---|---|---|
+| Reports come | none for 250 ms and a round trip: no frame is ordered. The first report after that calls `resume()`, bringing a frame that predicts from one the viewer has, or a keyframe | Without reports nobody knows what the path does. Until a report measured the round trip, the proof of the address did |
+| The path keeps up | while `path_wait` sees a queue of our making (`full`), no frame is ordered until the queue empties (under half the hold threshold, or all sent packets arrived), a flight arrives in under half an interval (`widened`), or 2 s pass (`FULL_MAX_US`) | Stops a collapsing path or deep bottleneck buffer from piling up seconds of stale video without depending on OS socket queue queries |
+| The controller has one | its spacing of keyframes (250 ms) and refused frames; after silence nothing predicts until `ackFrame` or a keyframe | Asked before `viewer_pace` so a keyframe the viewer asked for can pass BEHIND |
+| The viewer keeps up | none while BEHIND is on, except a keyframe the viewer asked for (which passes BEHIND, decoder start and pace). After BEHIND the interval is the viewer's own `decode10us` plus a tenth, never under the stream's own, and after 1 s in time the stream's own is tried again. BEHIND within 5 s of that doubles the wait, to 32 s at most | A decoder slower than the stream collects frames, and each one it holds is delay. Reading the decode time directly from the viewer keeps network jitter from masquerading as a slow decoder |
+| The decoder has started | from the picture's first frame, and from a keyframe the viewer asked for, until `ackFrame` reaches it: eight frames as usual, then one each 50 ms | A decoder can take 400 ms for its first picture, and says nothing meanwhile. Not eight and then none: one that holds more by its nature would never return any |
+| The picture is still | the same picture again until `ackFrame` reaches the frame that showed the last change, 16 times at most (restarted on every change or keyframe), suppressed while the PC shows a blocked screen. The first comes after one and a half intervals, and not before an ordinary order has stood for half of one | A decoder may hold a picture until later ones arrive. Restarting on every keyframe keeps a paused picture from freezing black after a cut or reconnect; half an interval more keeps a slightly late or moving picture from triggering an `Again` |
+
+An encoder that returns nothing, or a frame too large to send, is asked for a keyframe
+again, a little later each time and, when it was too large, at half the size. After 8 in
+a row the stream ends with `encoderFailed`, and so it does when half of the last 12
+answers were nothing and all 12 came within 2 s: each costs a keyframe, and keyframes are
+250 ms apart, so such a picture would stand at four frames a second. What a frame may
+measure at most never moves: only the size asked for does.
+
+An encoder that says it left one frame out, to keep to its rate, breaks nothing: its next
+one predicts from the frame before. The same frame is ordered again, with the next picture
+or, when none comes within one and a half intervals, from the last one. Only an encoder
+that sends nothing for 2 s has failed.
+
+### Bitrate
+
+The rate counts whole flights, with headers and parity, because that is what the
+path carries; `frameBudgetBytes` takes the parity and the headers out again for the
+encoder. Round-trip time is measured from when a report arrived on the receive thread
+(`in.arrivedAt`), not when the send thread heard it, so waiting behind a flight does
+not inflate the estimate.
+
+| Number | Value | Reason |
+|---|---|---|
+| Delay baseline | smallest of the last 10 s, reset when an idle gap between frames exceeds `2 * tailUs + 2 ms` | The clocks have an unknown offset, so only the excess over the smallest delay is a queue. Resetting after an idle gap stops an empty path after a burst from carrying a poisoned zero |
+| Late | a queue over half a frame interval, or 5 ms if larger | Half an interval is the point where the next frame starts to suffer; under 5 ms it is Wi-Fi's ordinary jitter |
+| Evidence for a cut | 2 late frames in a row, or loss with a rising queue over half of "late" | One late frame can be a radio gap |
+| Draining | the queue fell by a quarter of the time between the two sends | Frames held by one gap arrive together, so each waited an interval less than the one before. A queue the rate feeds does not empty like that, so draining frames are no evidence |
+| Path wait hold (`Full`) | delay grew past 2 intervals (25 ms min) and the flight takes > 90% of an interval | Distinguishes a bottleneck queue of our making from a standing foreign queue or a fast path that briefly jittered; holds frames until delay halves, all sent packets arrive, a flight takes < 50% of an interval (`Widened`), or 2 s pass (`FULL_MAX_US`). While held, the rate tracks the carried delivery rate |
+| Crowded path (`Crowded` / `Ours` / `Foreign`) | delay grew past 6 intervals (100 ms min, doubled per patience step up to 3× for 10 s) and delivered flight takes > 110% of an interval: eases to 80% for 250 ms + delay | Tests whether the queue is ours or another sender's. If delay halves (`Ours`), sets a ceiling at 85% of delivered rate for 10 s (doubling on repeat up to 80 s); if not (`Foreign`), restores rate, re-zeros delay and widens patience so another sender's standing queue does not starve this stream |
+| Loss with no frame timed | a cut, when the peak round-trip excess since the last completed frame exceeds a frame interval | A path that collapsed completes no frame, so there is no timing to read; remembering the peak excess across split viewer reports catches shallow tail-drop queues without counting them as parity loss |
+| Slow path with no delay | the capacity and the last 2 samples are under the rate: a cut to 90% of the capacity | A buffer about a frame long empties between frames, so its delay never rises. Two samples, because one can be a radio gap inside a frame |
+| Loss that stays | 10% over a second, and at least 5% in each eighth of it: a cut to 85%, again after each further second | Parity answers loss first; this is for a path parity cannot make whole. One outage is not in every eighth, so it cuts nothing |
+| Loss of whole flights | 25% in 2 spans of 125 ms, sending near the full rate: a cut to 90% of the share that arrived | A buffer shorter than a flight completes no frame, so there is no sample to read; what arrived is the measure |
+| A cut goes to | the lower of 85% of the rate and 90% of the capacity | A step that empties a small queue in a few frames, and straight under the capacity when that is known to be lower |
+| Between cuts | a round trip and a frame | The effect of a cut is in no report before that |
+| Capacity | the 25th percentile of the last 16 samples, from frames of 8 datagrams or more; peak capacity is the largest of the 16 | Wi-Fi delivers aggregated bursts, so one sample can be far too high for the rate controller (25th percentile follows a drop in 4 samples), while multi-burst pacing uses the peak so a bursty radio is never needlessly slowed |
+| Multi-burst flight pacing | first 32 datagrams in one burst; datagrams 33+ in 16-datagram bursts at 1.25× peak capacity (skipped when no sample exists) | Prevents large keyframes from overflowing shallow switch buffers (e.g., 128 KB at 100 Mbit/s) while keeping small flights at zero pacing delay. Paced flights whose arrival matches their pace report "at least this much" (`capacityAtLeast`), may lift peak by 25%, and never count as slow |
+| Climb | 4% a second normally; 50% a second starting 1 s after a cut up to 85% of the pre-cut rate (unless held by a `Crowded` ceiling) | Normal climb stays slow enough that queues show early; fast recovery reclaims bandwidth quickly after a temporary outage or crowd leaves |
+| Climb limit | flight duration under 60% of the frame interval (`flightUs < 60%`) and 60% of capacity | Keeps room in each frame interval for a repair and for sound, and prevents climbing when flights are already filling the interval |
+
+The rate does not climb before the first capacity sample, nor for time in which no
+frame was sent. A frame whose arrival took longer than a report can say gives no
+capacity: the largest value of the field means "at least". A frame that waited behind
+the stream's own keyframe in the socket is not late.
+
+### A stream's life
+
+The contract gives the opening, silence and END times: silence is counted on
+authenticated datagrams from the proven address once one exists, pausing media after
+2 s (resuming with a keyframe at the next REPORT) and ending the stream after 10 s.
+Two numbers are Satellite's: the path is probed with 1,472 bytes 4 times, 250 ms apart,
+once the stream is live; if all four go unanswered, or after falling back to 1,200
+bytes, the next series waits 5 s, doubling on each unanswered series up to 60 s at
+most, so a path that carries large datagrams only some of the time is not probed
+ceaselessly and one whose first probes were lost is retried. It falls back when 3
+flights of larger datagrams were reported past and none was completed, at least half
+the datagrams since were lost, and something still arrived.
+
+### Linux screen, sound, apps, keep-awake, and tray-less sign
+
+All Linux media, display, GPU, and D-Bus libraries (`libpipewire-0.3`, `libpulse`,
+`libva`, `libva-drm`, `libnvidia-encode`, `libcuda`, `libvulkan`, `libX11`,
+`libXext`, `libXdamage`, `libXfixes`, `libXrandr`, `libopenh264`, `libdbus-1`) are
+loaded exclusively at runtime via `dlopen` (`src/platform/linux/screen/dl_loader.h`),
+so one Linux binary runs on desktop, Wayland, X11, and headless servers without new
+shared-library package dependencies.
+
+- **Pure decision policy & bitstream utilities:** `src/core/screen/linux_picture_policy.{h,cpp}`
+  decides capture backend (`WaylandPortalPipeWire` -> `X11Shm`), encoder cascade
+  (`NVENC` -> `VA-API` -> `VulkanVideo` -> `OpenH264` with Fedora stock-Mesa codec
+  detection), and sound backend (`PipeWire` -> `PulseAudio`). `src/core/screen/linux_apps_policy.{h,cpp}`
+  handles Steam Big Picture discovery, AppImage `LD_LIBRARY_PATH`/`APPDIR` scrubbing,
+  and `/proc` parsing. `src/platform/linux/screen/linux_bitstream.{h,cpp}` strips filler
+  NALUs and patches H.264/HEVC SPS headers to guarantee `whatReordering() == Reordering::SaysNone`.
+- **Wayland consent & restore token:** `PortalPipeWireCapture` uses
+  `org.freedesktop.portal.ScreenCast` (`source_type=1`, `cursor_mode=2`, `persist_mode=2`)
+  and persists the opaque `screenRestoreToken` in `config.json` (redacted from logs and
+  in `DIAGNOSTICS_FORBIDDEN_KEYS`). Interactive portal consent runs only on explicit
+  operator action (`POST /api/screen/choose-screen` or `POST /api/screen/selftest` when
+  `NotPermitted`), never on unsolicited client connections.
+- **Persistent tray-less sign:** `LinuxScreenSign` detects whether a StatusNotifierItem
+  tray host is active (`org.kde.StatusNotifierWatcher`). When no tray host renders an
+  indicator (for example vanilla GNOME or headless builds), it posts a persistent resident
+  desktop notification naming the watching/listening device with a live `Stop` action and
+  updates `org.freedesktop.portal.Background` `SetStatus` so GNOME Quick Settings retains
+  the live sign.
+
+## The Cast sender
+
+The PC sends its picture and sound directly to a Cast device: it finds the device, has it
+prove what it is, starts the Dish receiver on it, speaks the receiver's protocol ("Custom
+Cast protocol" in dish-chromecast's README, mode `webrtc-media`), answers the receiver's
+WebRTC SDP offer, and streams H.264 video (capped at 1920×1080 @ 60 fps) and Opus audio
+over the shared screen UDP port (`screenPort`, default 9880).
+
+```
+ ScreenService ── ICastPort ──► CastControl, one thread
+   worker         start, stop     ├─ CastSearcher ─ CastDirectory ──► CastQuerier ──► UDP 5353
+   (DTLS step)◄── endings,        └─ CastVisit, one for each TV in use
+     │            changes              ├─ CastSession: what to say, and when
+     │                                 ├─ CastLink ──► TLS, TCP 8009 of the device
+     │                                 └─ judgeDevice: is it a genuine Cast device?
+     └─ CastMediaBridge (ICastMedia) ──► CastLane on ScreenLanes (shared UDP 9880)
+          ├─ ScreenReceive: RFC 7983 demux (0..3 STUN, 20..63 DTLS, 128..191 SRTCP, 192..255 native)
+          └─ ScreenSend: STUN replies, DTLS out, SRTP H.264/Opus, SRTCP SR+SDES, NACK/PLI/TWCC
+```
+
+| Part | Where |
+|---|---|
+| Who announces itself, and when to ask again | `net/mdns_records`, `net/cast_directory`, without a socket |
+| When to look at all, and the sockets it takes | `net/cast_search`, `net/cast_querier` |
+| What the rest of the program knows a device by | `net/cast_roster` |
+| The messages of a link, the platform's words and the receiver's | `core/cast/proto_wire`, `cast_message`, `platform_messages`, `receiver_messages` |
+| What to say and when, from the first connection to the last word | `core/cast/cast_session`: events in, effects out, no clock and no socket |
+| The device's proof | `core/cast/device_auth` (messages, dates), `net/cast_certificates`, `net/cast_device_auth`, `net/cast_roots`; [SECURITY.md](../SECURITY.md) has the rules |
+| The TLS link | `net/cast_link` |
+| All of that at one device | `net/cast_visit` |
+| The control thread | `adapters/cast/cast_control` |
+| Lean WebRTC media sender | `core/cast/webrtc_sdp`, `stun_wire`, `ice_lite`, `rtp_packetizer`, `rtcp_wire`, `cast_feedback`, `srtp_math`; `net/dtls_transport`, `net/srtp_session`, `net/cast_lane.h`, `app/cast_media_bridge` |
+
+The verifier, DTLS and SRTP ciphers live outside `core/` because they call OpenSSL (already
+linked for the HTTPS client API and Cast TLS); no WebRTC or SCTP third-party library is linked.
+
+### Sharing UDP 9880 and the Cast media lane
+
+Native Protocol 6 streams and Cast WebRTC share the single UDP socket (`screenPort`, default
+9880) and the existing `ScreenSend` and `ScreenReceive` hot threads:
+
+- **Native stream ids** are drawn with their top two bits set (`0xC0000000`..`0xFFFFFFFF`,
+  first wire byte 192..255).
+- **`ScreenReceive` demuxes by first byte per RFC 7983:** `0..3` STUN Binding requests
+  (verified by ICE-lite HMAC-SHA1/FINGERPRINT, producing a reply queued to `ScreenSend` and
+  nominating the peer on `USE-CANDIDATE`), `20..63` DTLS records (accepted only from the
+  nominated address and handed through an SPSC ring to `ScreenWorker`), `128..191` SRTCP
+  (accepted only from the nominated address, unprotected with `SrtpSession`, decoded into
+  `RtcpInbound`, and handed through the existing `LaneInboundRing`), and `192..255` native
+  Protocol 6 datagrams.
+- **Passive OpenSSL DTLS** runs on `ScreenWorker` over memory BIOs with an ephemeral ECDSA
+  P-256 certificate per stream, verifies the peer certificate's SHA-256 fingerprint in
+  constant time against the SDP offer, drives OpenSSL's retransmit timer, and exports RFC 5764
+  SRTP keying material (`AEAD_AES_128_GCM`, `AEAD_AES_256_GCM`, or `AES_128_CM_HMAC_SHA1_80`).
+  The resulting sealer and opener `SrtpSession` objects are published to `ScreenSend` and
+  `ScreenReceive` through atomics and retired via `PassCount`.
+- **`ScreenSend`** packetizes H.264 Annex B (RFC 6184 mode 1, single-NAL and FU-A, prepending
+  cached SPS/PPS before every IDR, with RFC 8285 one-byte TWCC, `mid`, and zero playout-delay
+  extensions) and negotiated Opus (`ptime` 10/20/40/60 ms, optional in-band FEC), seals them
+  with SRTP, emits compound RTCP SR+SDES every second, answers NACKs at most once from a
+  512-slot ring of already-protected SRTP packets (RFC 7714 §9.1, no AES-GCM nonce reuse),
+  and feeds TWCC, RR, PLI, FIR and receiver `STREAM_METRICS` into the same `FrameSchedule`,
+  `SendController`, `PathEstimator`, `BitrateController`, and `ViewerPace` used by native
+  streams (`SendLimits::parityEnabled = false`).
+- **Keepalive and hang watchdogs:** `STREAM_START` carries `frameKeepalive: true`, and
+  `CastFeedbackAdapter::nextDue` requests a repeat frame at ~1 Hz while the screen is still so
+  the TV distinguishes a static desktop from a silent sender. If capture, encoding, or the send
+  thread stalls, `ScreenService`'s watchdogs fail the Cast session and `CastControl` sends
+  `STOP(reason:"failed")` so the TV shows an error instead of a frozen picture.
+- **No locks, allocations, or logging on `ScreenSend` and `ScreenReceive`:** held by
+  `test_lock_laws` and `test_screen_hot_threads` (including Linux glibc malloc interposition).
+
+### Finding devices
+
+Satellite asks (`_googlecast._tcp.local`) while somebody reads the list, for 6 s past the
+last question, and while a picture is up. The rest of the time it has no socket open and
+keeps nothing but the records whose time has not run out. It asks on the interface the
+operator chose, or on each one that is up, and joins the group there; it asks as RFC 6762
+wants it: after 20 to 120 ms, then 1 s, 2 s, 4 s and so on apart, with what it knows
+already in the question, and at 80, 85, 90 and 95% of a record's time for the record alone.
+A device counts when it says that it can show a picture and gives an identifier, a name
+and an address of the local network. Its name keeps whole letters only and one line.
+
+The target a client gets is `cast:` and 16 digits of a hash over this PC's machine id and
+the device's identifier. It is the same on every run, differs from PC to PC, and does not
+give the identifier away. A client is never shown the device it runs on: one at the
+address its question came from is left out. A program on this PC runs on no such device
+and is shown them all.
+
+### Leading a picture
+
+| Step | It is given | When it runs out |
+|---|---|---|
+| Connect, and prove | 10 s together, 3 s for each address | `viewerLost`, or `viewerFailed` when it connected and did not answer the challenge |
+| Look whether the receiver runs, and start it if not | 30 s, or 60 s from when the device asks somebody at the TV | `viewerFailed`; one that comes up within 10 s after that is stopped |
+| First word of the receiver | 10 s | `viewerFailed` |
+| The receiver's offer and its picture | 15 s; the receiver itself gives up after 12 s and says so | `viewerFailed` |
+| Another sender's start that is under way | 13 s | `viewerFailed` |
+| A stop | 2 s | The link is closed all the same |
+
+Until the proof is accepted nothing is said but the challenge and an answer to a ping. The
+first word after it asks what runs, so a receiver that is up already is joined and not
+started again. A link is asked for a sign of life after 5 s of silence and given up after
+10 s, as Chrome does it.
+
+An app that ends by itself before it offered anything is started once more: a receiver
+closes 30 s after a failure, and may just have been on its way out. What fails after that
+ends the picture, with one more try by itself only where the way to the device failed:
+
+| What the receiver or the link says | The picture ends with | Again by itself |
+|---|---|---|
+| `start-timeout` | `viewerFailed` | Once |
+| `connection-failed` | `viewerLost` | Once |
+| `stall-timeout` | `viewerLost` | No |
+| `unsupported`, `start-failed`, `decoder-failed`, `sender-failed` | `viewerFailed` | No |
+| The link is gone | `viewerLost` | No |
+| Another sender's picture is on it | `viewerFailed`, and its receiver is left alone | No |
+| The receiver was left at the TV, another app was started there, or the start was refused there | `stopped` | No |
+
+After a failure the receiver stays for 30 s, so that whoever is at the TV can read what it
+says; then it is stopped. A stop that somebody asked for closes it at once. When Satellite
+ends it stops the receiver first, and waits 2.5 s for that at most.
+
+### The thread
+
+`CastControl` has one thread, from the first question on. It owns everything above and
+waits in one place, on its sockets and on one that wakes it, until the next thing is due
+(`net/socket_wait`). Whoever calls the port leaves a message under `cast.control` and goes
+on. What the thread has to say it leaves there too, and then calls the service with no lock
+held. The media side is called from this thread and must not wait; its own answers come
+from any thread. The picture never passes here.
+
+The service gives each start a number, and an ending names it, so the news of a picture
+that is over does not end the one that followed it on the same device.
+
+### What the operator reads
+
+`cast` in the operator's `GET /api/screen` is the device in use with its `state`
+(`starting`, `showing`, `stalled`), the size of its display, what the receiver measured
+(`STREAM_METRICS`), and the sender's own RTCP/controller figures (`bitsPerSecond`,
+`roundTripUs`, `lossPerMillion`, `framesSent`, `bytesSent`, `sentFps`, `orderedFps`,
+`behind`). `castEnded` is the last picture that ended by itself, for ten minutes or until the
+next one: the device, the END reason, a `cause` and a `detail` in words.
+
+| `cause` | What happened |
+|---|---|
+| `unreachable`, `linkLost` | No connection could be made, or it is gone |
+| `notProven` | It did not prove that it is a Cast device; `detail` has the rule that failed |
+| `launchRefused`, `launchFailed` | Somebody at the TV said no, or the receiver did not start |
+| `receiverSilent`, `receiverTooOld`, `receiverClosed` | It does not answer, speaks no protocol this version knows, or closed before it had anything to show |
+| `inUse`, `leftAtTv` | Another sender's picture is on it, or somebody left the receiver at the TV |
+| `streamFailed` | The receiver could not play the stream, or lost it |
+
+`castBlocked` says that this PC could not ask for them: the system refuses it, as macOS does
+to a program that may not use the local network, or there is no network. Names of devices stay
+on these surfaces: the log and `/api/debug` say "the Cast device".
+
+### Against a stand-in
+
+Two variables, read by a build whose version ends in `-dev` and by no other
+(`net/cast_development.cpp`), let the sender be tried without a TV:
+
+| Variable | Effect |
+|---|---|
+| `SATELLITE_CAST_DEV_ROOT` | The certificate in this file counts as one more authority for Cast devices |
+| `SATELLITE_CAST_SEARCH=loopback` | The search stays on this PC |
+
+The receiver's repository has a stand-in device that runs the real receiver
+(`tools/cast-bridge`) and prints the certificate's path. Such a build also looks for
+devices on the PC itself, which a release never does.
+
+### With a real device
+
+A stand-in cannot show whether a genuine device passes: its certificates are its own. The
+rules are held to certificates of three real models and to Chromium's test chains, and no
+genuine device has been asked yet. To try one, start a development build with
+`SATELLITE_SCREEN_SOURCE=synthetic` and without the two variables above, and pick the
+device in a Dish app:
+
+1. A device that shows pictures is in the list by its own name. A speaker is not.
+2. The Dish receiver opens on it. In Satellite's log there is no line "The Cast device did
+   not prove that it is one"; if there is, it names the rule that failed.
+3. The Dish receiver negotiates ICE-lite and DTLS-SRTP over UDP `screenPort` and displays
+   the live stream with audio; stopping it closes the receiver at once.
+4. Leaving the receiver with the TV's own remote ends the picture with `stopped`.
+5. A device that asks somebody in the room first: a yes goes on, a no ends it with
+   `stopped`.
+6. A device that loses its power ends the picture with `viewerLost` within 10 s.
+
+Each model with other certificates is a case of its own: an old Chromecast, a new one, a TV
+with Cast built in.
 
 ## Updater
 

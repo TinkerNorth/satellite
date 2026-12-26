@@ -26,7 +26,9 @@ jobs:
   ci:
     name: Build, test, lint, format (macos)
     runs-on: macos-15
-    timeout-minutes: 30
+    # Build (~11 min) + clang-tidy (~15 min) + 165 tests (~5 min) + smoke (~1 min)
+    # exceeded 30 minutes on hosted macos-15 runners.
+    timeout-minutes: 50
 
     steps:
       - name: Checkout code
@@ -81,6 +83,9 @@ jobs:
         run: bash scripts/check-tidy.sh build
 
       - name: Run tests
+        # The runner has AES, so a skipped AES-256-GCM vector fails the run.
+        env:
+          SATELLITE_TEST_CPU_HAS_AES: "1"
         run: ctest --preset release
 
       - name: Verify .app bundle layout

@@ -28,7 +28,12 @@
 #include "adapters/client_adapter.h"
 #include "adapters/log_adapter.h"
 #include "adapters/audio/opus_codec.h"
+#include "adapters/screen/gf_kernel.h"
 #include "app/audio_settings.h"
+#include "app/cast_host.h"
+#include "app/screen_host.h"
+#include "app/screen_settings.h"
+#include "platform/macos/screen/mac_screen_host.h"
 
 #include "core/session_service.h"
 #include "core/update_service.h"
@@ -92,6 +97,16 @@ static void logBackendAvailability() {
             std::fprintf(stderr, "[satellite] macOS stub build: virtual gamepads disabled "
                                  "(controller descriptors will apply as backendUnavailable).\n"));
     }
+}
+
+// Screen & System Audio Recording, in the Privacy & Security page of System Settings.
+// From a route's thread, and AppKit is the main thread's.
+static void openScreenPermission() {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      NSString* const page =
+          @"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+      [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:page]];
+    });
 }
 
 static bool startNetwork() {
@@ -166,12 +181,12 @@ static void joinWorkers(Workers& w) {
 
 // The AppKit run loop on the main thread, as an accessory (no Dock icon), until
 // applicationShouldTerminate: has flipped the flags.
-static void runApp(SatelliteAppDelegate* delegate, UpdateService& updates,
-                   SessionService& sessions) {
+static void runApp(SatelliteAppDelegate* delegate, UpdateService& updates, SessionService& sessions,
+                   satellite::screen::ScreenService& screen) {
     NSApplication* app = [NSApplication sharedApplication];
     [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
     [app setDelegate:delegate];
-    addTrayIcon(updates, sessions);
+    addTrayIcon(updates, sessions, screen);
     // Reverse-pairing: a dish request raises a native notification +
     // Accept/Decline alert so the operator never needs the web UI.
     setPairRequestListener(notifyPairRequestMac);
@@ -207,6 +222,7 @@ static int runSatellite() {
 
         MacHidGamepadAdapter gamepadAdapter;
         ClientAdapter clientAdapter;
+        satellite::screen::ScreenEpoch screenEpoch(screenEpochStart());
         // See the Windows main for why the codec is injected rather than built
         // into the core. IOHIDUserDevice has no audio endpoint to feed today,
         // but the service's audio paths are platform-neutral and stay wired
@@ -216,6 +232,15 @@ static int runSatellite() {
                            &audioCodecs);
         svc.setAudioPolicy(audioPolicyFromConfig);
         svc.setMousePolicy(mouseControlAllowedFromConfig);
+        auto castMedia = std::make_shared<satellite::cast::CastMediaBridge>();
+        const satellite::screen::ScreenHostPorts screenPorts =
+            satellite::screen::makeMacScreenHostPorts(
+                satellite::cast::castPort(SATELLITE_VERSION, castMedia), &logAdapter);
+        satellite::screen::ScreenService screen(
+            screenPorts.refs(), {screenAllowedFromConfig, screenPortFromConfig}, svc, screenEpoch,
+            logAdapter, satellite::screen::fastestGfKernel().multiplyAdd, {}, castMedia);
+        svc.setScreenHost({[&screen] { return screen.mediaSupport(); }, screenAllowedFromConfig,
+                           &screenEpoch, &clientAdapter, &screen});
         svc.setSessionWakeCallback(wakeMaintenance);
         svc.setActivePadsCallback([](int) { requestTrayRefresh(); });
         setListeningStateCallback(requestTrayRefresh);
@@ -254,12 +279,15 @@ static int runSatellite() {
         // The routes and the servers they are registered on, here for the
         // whole run: the server threads are joined before any of these goes.
         PinRotation pins;
-        const RouteServices services{svc, pins, &updateService, &controllerDb};
+        const RouteServices services{svc,           pins,    &updateService,
+                                     &controllerDb, &screen, openScreenPermission};
         HttpServers servers;
+        screen.setChangeCallback(requestTrayRefresh);
+        screen.start();
         openClientServer(servers);
         Workers workers = startWorkers(svc, clientAdapter, servers, services);
         SatelliteAppDelegate* delegate = [[SatelliteAppDelegate alloc] initWithServers:&servers];
-        runApp(delegate, updateService, svc);
+        runApp(delegate, updateService, svc, screen);
 
         // applicationShouldTerminate: has already flipped the flags; wake all
         // blocking worker threads defensively in case the run loop exited early.
@@ -269,6 +297,7 @@ static int runSatellite() {
         wakeMdnsResponder();
         updateService.stop();
         joinWorkers(workers);
+        screen.stop();
         controllerDb.stop();
 
         svc.closeAllSessions();

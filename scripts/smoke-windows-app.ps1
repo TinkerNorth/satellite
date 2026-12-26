@@ -3,6 +3,7 @@ param(
     [string]$Exe = '',
     [int]$StaySecs = 45,
     [int]$UdpPort = 9876,
+    [int]$ScreenPort = 9880,
     [int]$WebPort = 9877,
     [int]$ReadySecs = 20,
     [int]$ExitSecs = 20
@@ -148,7 +149,7 @@ function Find-WarningLines([string[]]$Lines) {
 }
 
 function Invoke-AppSmoke {
-    param([string]$Exe, [int]$StaySecs, [int]$UdpPort, [int]$WebPort, [int]$ReadySecs, [int]$ExitSecs)
+    param([string]$Exe, [int]$StaySecs, [int]$UdpPort, [int]$ScreenPort, [int]$WebPort, [int]$ReadySecs, [int]$ExitSecs)
 
     $running = @(Get-RunningSatellites)
     if ($running.Count -gt 0) {
@@ -190,6 +191,16 @@ function Invoke-AppSmoke {
                 if ($status.listening -eq $true) { Write-Host '  ok: /api/status reports the receiver listening' } else { $problems.Add("/api/status reports listening = $($status.listening)") }
                 if ($status.udpPort -ne $UdpPort -or $status.webPort -ne $WebPort) {
                     $problems.Add("/api/status reports ports $($status.udpPort) and $($status.webPort), expected $UdpPort and $WebPort")
+                }
+
+                # The screen is off until the operator switches it on, and off means no socket.
+                $screenOwners = @(Get-NetUDPEndpoint -LocalPort $ScreenPort -ErrorAction SilentlyContinue | Where-Object { $_.OwningProcess -eq $process.Id })
+                if ($status.screenPort -ne $ScreenPort) {
+                    $problems.Add("/api/status reports the screen port $($status.screenPort), expected $ScreenPort")
+                } elseif ($status.allowScreen -or $screenOwners.Count -gt 0) {
+                    $problems.Add("a fresh config has allowScreen = $($status.allowScreen) and $($screenOwners.Count) sockets on UDP $ScreenPort, expected false and none")
+                } else {
+                    Write-Host "  ok: the screen is switched off and UDP $ScreenPort is closed"
                 }
 
                 $before = Get-UnknownTokenCount $WebPort
@@ -258,7 +269,7 @@ function Invoke-AppSmoke {
 if ($MyInvocation.InvocationName -ne '.') {
     $exitCode = $FailedExit
     try {
-        $result = @(Invoke-AppSmoke -Exe $Exe -StaySecs $StaySecs -UdpPort $UdpPort -WebPort $WebPort -ReadySecs $ReadySecs -ExitSecs $ExitSecs)
+        $result = @(Invoke-AppSmoke -Exe $Exe -StaySecs $StaySecs -UdpPort $UdpPort -ScreenPort $ScreenPort -WebPort $WebPort -ReadySecs $ReadySecs -ExitSecs $ExitSecs)
         $exitCode = [int]$result[-1]
     } catch {
         Write-Host "Smoke test could not run: $($_.Exception.Message)"

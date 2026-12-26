@@ -26,6 +26,10 @@ bool showActionablePairToast(const std::string& deviceId, const std::string& dev
 // Returns false if the WinRT toast API was unavailable; caller falls back to a balloon.
 bool showActionableUpdateToast(const std::string& version);
 
+// One sentence; a click opens the dashboard. Returns false if the WinRT toast API was
+// unavailable; caller falls back to a balloon.
+bool showScreenToast(const std::string& sentence);
+
 // Register the `satellite-pair:` URL scheme (HKCU). Idempotent; call once at startup.
 void registerPairProtocol();
 
