@@ -1,0 +1,132 @@
+name: Windows Virtual Display Driver CI
+
+# Builds and verifies the clean-room SatelliteVDisplay UMDF2 IddCx 1.9/1.10
+# indirect display driver in isolation so normal PR CI lanes carry zero WDK
+# download or build bloat. Uses the Microsoft.Windows.WDK.x64 NuGet package
+# (zero manual GUI installer), compiles with /guard:cf /CETCOMPAT /W4 /WX,
+# runs InfVerif /v /u on SatelliteVDisplay.inf, and uploads the unsigned
+# staging package (release builds submit the CAB for Microsoft Partner Center
+# Attestation Signing).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'drivers/vdisplay/**'
+      - 'src/core/screen/vdisplay_wire.*'
+      - 'src/core/screen/vdisplay_mode_policy.*'
+      - 'src/core/screen/display_strategy_policy.*'
+      - '.github/workflows/windows-driver-ci.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'drivers/vdisplay/**'
+      - 'src/core/screen/vdisplay_wire.*'
+      - 'src/core/screen/vdisplay_mode_policy.*'
+      - 'src/core/screen/display_strategy_policy.*'
+      - '.github/workflows/windows-driver-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-driver:
+    name: Build SatelliteVDisplay (UMDF2 IddCx 1.10 + InfVerif)
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      WDK_NUGET_VERSION: "10.0.26100.2454"
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: Cache NuGet WDK packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\wdk-nuget
+          key: wdk-nuget-${{ runner.os }}-${{ env.WDK_NUGET_VERSION }}
+
+      - name: Install Windows Driver Kit (WDK) via NuGet
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkgDir = Join-Path $env:RUNNER_TEMP 'wdk-nuget'
+          New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+          $wdkPkg = Join-Path $pkgDir "Microsoft.Windows.WDK.x64.$($env:WDK_NUGET_VERSION)"
+          if (-not (Test-Path $wdkPkg)) {
+            nuget install Microsoft.Windows.WDK.x64 -Version $env:WDK_NUGET_VERSION -OutputDirectory $pkgDir -NonInteractive
+            if ($LASTEXITCODE -ne 0) { throw "nuget install Microsoft.Windows.WDK.x64 failed" }
+          }
+          $wdkContent = Join-Path $wdkPkg 'c'
+          if (-not (Test-Path (Join-Path $wdkContent 'Include\um\iddcx\1.10\iddcx.h'))) {
+            $found = Get-ChildItem -Path $wdkPkg -Filter iddcx.h -Recurse | Select-Object -First 1
+            if (-not $found) { throw "iddcx.h not found in WDK NuGet package under $wdkPkg" }
+            $wdkContent = Split-Path (Split-Path (Split-Path (Split-Path $found.FullName)))
+          }
+          Write-Host "WDKContentRoot=$wdkContent"
+          Add-Content -Path $env:GITHUB_ENV -Value "WDKContentRoot=$wdkContent"
+
+      - name: Configure and build SatelliteVDisplay.dll (CMake + MSVC hardened)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S drivers/vdisplay -B drivers/vdisplay/build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DWDK_ROOT="$env:WDKContentRoot" `
+            -DWDK_VERSION="10.0.26100.0"
+          cmake --build drivers/vdisplay/build -j $env:NUMBER_OF_PROCESSORS
+          $dll = 'drivers/vdisplay/build/SatelliteVDisplay.dll'
+          if (-not (Test-Path $dll)) { throw "SatelliteVDisplay.dll was not built" }
+          Get-Item $dll | Format-List Name, Length, LastWriteTime
+
+      - name: Verify CFG / CET hardening on SatelliteVDisplay.dll
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $headers = & dumpbin /headers drivers/vdisplay/build/SatelliteVDisplay.dll | Out-String
+          $loadcfg = & dumpbin /loadconfig drivers/vdisplay/build/SatelliteVDisplay.dll | Out-String
+          if ($headers -notmatch 'Control Flow Guard') { throw 'SatelliteVDisplay.dll missing /GUARD:CF' }
+          if ($loadcfg -notmatch 'CF instrumented') { throw 'SatelliteVDisplay.dll missing /guard:cf load config' }
+          if ($headers -notmatch 'CET compatible') { throw 'SatelliteVDisplay.dll missing /CETCOMPAT' }
+
+      - name: Run InfVerif on SatelliteVDisplay.inf
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $infVerif = Get-ChildItem -Path $env:WDKContentRoot -Filter infverif.exe -Recurse |
+            Where-Object { $_.FullName -match 'x64' } |
+            Select-Object -First 1
+          if (-not $infVerif) { throw "infverif.exe not found under $env:WDKContentRoot" }
+          Write-Host "Running $($infVerif.FullName) /v /u drivers/vdisplay/SatelliteVDisplay.inf"
+          & $infVerif.FullName /v /u drivers/vdisplay/SatelliteVDisplay.inf
+          if ($LASTEXITCODE -ne 0) { throw "InfVerif failed with exit code $LASTEXITCODE" }
+
+      - name: Stage unsigned driver package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = 'drivers/vdisplay/stage'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item drivers/vdisplay/build/SatelliteVDisplay.dll $stage
+          Copy-Item drivers/vdisplay/SatelliteVDisplay.inf $stage
+          Copy-Item drivers/vdisplay/README.md $stage
+
+      - name: Upload SatelliteVDisplay staging artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: satellite-vdisplay-driver-x64
+          path: drivers/vdisplay/stage
+          retention-days: 14
+          if-no-files-found: error

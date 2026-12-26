@@ -1,26 +1,34 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
-// Windows IPicturePort implementation uniting DXGI Desktop Duplication (with WGC
-// fallback), GPU HLSL colour/HDR->SDR/rotation/cursor conversion, and all-GPU video
-// encoding (NVIDIA NVENC, AMD AMF, Intel oneVPL, Media Foundation Hardware MFT, and
-// built-in Windows Software H.264 MFT fallback).
+// Windows IPicturePort implementation uniting SatelliteVDisplay in-driver encode
+// (IddCx 1.9/1.10 + LocalSystem broker), signed 3rd-party VDDs, DXGI Desktop
+// Duplication (with WGC fallback), GPU HLSL 8-bit NV12 / 10-bit P010 HDR10
+// colour/rotation/cursor conversion, all-GPU video encoding (NVENC, AMF, Intel
+// oneVPL, Media Foundation HW/SW MFT), Layer 1-4 zero-black-screen topology
+// safety, and the Ctrl+Alt+Shift+R emergency restore hotkey.
 #pragma once
 
 #ifdef _WIN32
 
+#include "core/screen/display_strategy_policy.h"
 #include "core/screen/picture_port.h"
 #include "core/screen/win_picture_policy.h"
 #include "core/tracked_mutex.h"
 #include "platform/windows/screen/d3d11_convert.h"
 #include "platform/windows/screen/dxgi_capture.h"
+#include "platform/windows/screen/vdisplay_broker_client.h"
+#include "platform/windows/screen/vdisplay_picture_adapter.h"
 #include "platform/windows/screen/wgc_capture.h"
 #include "platform/windows/screen/win_com.h"
+#include "platform/windows/screen/win_display_topology.h"
 #include "platform/windows/screen/win_video_encoder.h"
 
 #include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -33,7 +41,8 @@ constexpr bool canPollWinPictureOrder(bool hasConvertedFrame) noexcept { return 
 
 class WindowsPicturePort final : public IPicturePort {
   public:
-    WindowsPicturePort();
+    explicit WindowsPicturePort(std::shared_ptr<WindowsVirtualDisplayPort> vdisplay = nullptr,
+                                std::shared_ptr<WindowsDisplayTopologyPort> topology = nullptr);
     ~WindowsPicturePort() override;
     WindowsPicturePort(const WindowsPicturePort&) = delete;
     WindowsPicturePort& operator=(const WindowsPicturePort&) = delete;
@@ -43,15 +52,19 @@ class WindowsPicturePort final : public IPicturePort {
     void stop() override;
     void setChangeCallback(std::function<void()> changed) override;
     void orderChanged() noexcept override;
+    bool restorePhysicalDisplays() override;
 
   private:
     struct ProbeOutcome {
         WinDisplaySnapshot display;
         WinEncoderChoice choice;
         std::vector<WinEncoderProbeResult> probes;
+        VirtualDisplayDriverInfo vddInfo;
+        std::vector<DisplayDescriptor> displays;
+        uint32_t windowsBuild = 0U;
     };
 
-    ProbeOutcome probeSystem();
+    ProbeOutcome probeSystem(std::string_view targetDisplayId = {});
     void startDisplayWatcher();
     void stopDisplayWatcher() noexcept;
     void watcherLoop();
@@ -60,23 +73,33 @@ class WindowsPicturePort final : public IPicturePort {
     void invokeChangeCallback();
     void pipelineLoop();
     bool initializePipelineOnThread(PictureStartResult& outRes);
+    bool initDxgiCaptureAndEncodePipeline(const ProbeOutcome& probe,
+                                          std::string_view targetDisplayId,
+                                          PictureStartResult& outRes);
     bool setupEncoderForChoice(const WinDisplaySnapshot& display, const WinEncoderChoice& choice,
                                const std::vector<WinEncoderProbeResult>& probes,
-                               const PictureStart& what, std::string& errorDetail,
+                               const PictureStart& what, bool useHdr10, std::string& errorDetail,
                                int64_t& errorCode);
     bool initCrossAdapterTransfer(uint32_t targetLuidLow, int32_t targetLuidHigh, uint32_t width,
-                                  uint32_t height, std::string& errorDetail, int64_t& errorCode);
-    bool copyNv12AcrossAdapters();
+                                  uint32_t height, bool p010, std::string& errorDetail,
+                                  int64_t& errorCode);
+    bool copyYuvAcrossAdapters();
+    void maybeApplyLayer1PhysicalBlanking(uint64_t virtualFramesDelivered, bool& blankAttempted);
     ID3D11Device* activeCaptureDevice() const noexcept;
     ID3D11DeviceContext* activeCaptureContext() const noexcept;
-    void cleanupPipeline() noexcept;
+    void cleanupCaptureAndEncodeOnly() noexcept;
+    void cleanupPipeline();
     bool sleepInterruptible(uint32_t ms) noexcept;
+
+    std::shared_ptr<WindowsVirtualDisplayPort> vdisplay_;
+    std::shared_ptr<WindowsDisplayTopologyPort> topology_;
 
     UniqueHandle orderEvent_;
     UniqueHandle startDoneEvent_;
     PictureStartResult startResult_{};
     std::atomic<bool> stopRequested_{false};
     std::atomic<bool> running_{false};
+    std::atomic<bool> physicalRestoreOverride_{false};
     std::thread pipelineThread_;
 
     mutable TrackedMutex changeCbMtx_{"win.picture.cb"};
@@ -90,6 +113,14 @@ class WindowsPicturePort final : public IPicturePort {
     IPictureSink* sink_ = nullptr;
     PictureStart activeStart_{};
     WinEncoderChoice activeChoice_{};
+    DisplayStrategy activeStrategy_ = DisplayStrategy::PhysicalMirror;
+    bool inDriverEncodeActive_ = false;
+    bool usingVirtualDisplay_ = false;
+    bool activeHdr10_ = false;
+    std::string activeVirtualDisplayId_;
+    std::string activeCaptureTargetId_;
+    VDisplayPictureAdapter vdisplayAdapter_;
+
     bool usingWgc_ = false;
     bool usingCrossAdapter_ = false;
     DxgiCapture dxgi_;
@@ -103,7 +134,7 @@ class WindowsPicturePort final : public IPicturePort {
     ComPtr<ID3D11Device> encodeDevice_;
     ComPtr<ID3D11DeviceContext> encodeContext_;
     ComPtr<ID3D11Texture2D> crossStageRead_;
-    ComPtr<ID3D11Texture2D> crossEncodeNv12_;
+    ComPtr<ID3D11Texture2D> crossEncodeYuv_;
 
     std::unique_ptr<IWinVideoEncoder> encoder_;
     std::atomic<bool> shadersVerified_{false};

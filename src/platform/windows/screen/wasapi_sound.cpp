@@ -4,6 +4,7 @@
 #include "core/checked_io.h"
 #include "core/tracked_mutex.h"
 #include "platform/windows/audio_default_guard.h"
+#include "platform/windows/screen/win_virtual_audio.h"
 
 #include <audioclient.h>
 #include <avrt.h>
@@ -50,6 +51,10 @@ const IID kMMNotificationClientIid = {
     0x7991EEC9, 0x7E89, 0x4D85, {0x83, 0x90, 0x6C, 0x70, 0x3C, 0xEC, 0x60, 0xC0}};
 const IID kAudioClientIid = {
     0x1CB9AD4C, 0xDBFA, 0x4C32, {0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2}};
+#ifdef __IAudioClient3_INTERFACE_DEFINED__
+const IID kAudioClient3Iid = {
+    0x7ED4EE07, 0x8E67, 0x4CD4, {0x8C, 0x1A, 0x2B, 0x7A, 0x59, 0x87, 0xAD, 0x42}};
+#endif
 const IID kAudioCaptureClientIid = {
     0xC8ADBD64, 0xE71E, 0x48A0, {0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17}};
 const GUID kSubTypePcm = {
@@ -438,6 +443,7 @@ struct ActiveLoopback {
     std::string endpointId;
     WinPcmFormat format{};
     bool eventDriven = false;
+    double periodMs = 5.0;
 
     void close() noexcept {
         if (audioClient != nullptr) audioClient->Stop();
@@ -455,9 +461,90 @@ struct ActiveLoopback {
         }
         endpointId.clear();
         eventDriven = false;
+        periodMs = 5.0;
     }
 
     ~ActiveLoopback() { close(); }
+};
+
+double queryPeriodMsForDevice(IMMDevice* device, IAudioClient* fallbackClient,
+                              const WAVEFORMATEX* wfx) noexcept {
+#ifdef __IAudioClient3_INTERFACE_DEFINED__
+    if (device != nullptr && wfx != nullptr && wfx->nSamplesPerSec > 0U) {
+        IAudioClient3* client3 = nullptr;
+        if (SUCCEEDED(device->Activate(kAudioClient3Iid, CLSCTX_ALL, nullptr,
+                                       reinterpret_cast<void**>(&client3))) &&
+            client3 != nullptr) {
+            UINT32 defaultPeriod = 0U;
+            UINT32 fundamentalPeriod = 0U;
+            UINT32 minPeriod = 0U;
+            UINT32 maxPeriod = 0U;
+            const HRESULT pHr = client3->GetSharedModeEnginePeriod(
+                wfx, &defaultPeriod, &fundamentalPeriod, &minPeriod, &maxPeriod);
+            client3->Release();
+            if (SUCCEEDED(pHr) && minPeriod > 0U) {
+                return (static_cast<double>(minPeriod) * 1000.0) /
+                       static_cast<double>(wfx->nSamplesPerSec);
+            }
+        }
+    }
+#else
+    (void)device;
+    (void)wfx;
+#endif
+    if (fallbackClient != nullptr) {
+        REFERENCE_TIME defPeriod = 0;
+        REFERENCE_TIME minPeriod = 0;
+        if (SUCCEEDED(fallbackClient->GetDevicePeriod(&defPeriod, &minPeriod)) && defPeriod > 0) {
+            return static_cast<double>(defPeriod) / 10'000.0;
+        }
+    }
+    return 5.0;
+}
+
+// Stack-allocated zero-allocation wrapper around ISoundSink that drives the
+// 100 ms verified-loopback mute guard on the AudioWorker thread.
+class MuteGuardSink final : public ISoundSink {
+  public:
+    MuteGuardSink(ISoundSink& downstream, win::LoopbackContinuityProbe& probe,
+                  bool observe) noexcept
+        : downstream_(downstream), probe_(probe), observe_(observe) {}
+
+    void onSound(PcSoundBlock block, SteadyClock::time_point capturedAt) noexcept override {
+        if (observe_) {
+            const auto nowUs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(capturedAt.time_since_epoch())
+                    .count());
+            const win::MuteGuardState st = probe_.state();
+            if (st == win::MuteGuardState::ObservingPreMute) {
+                if (probe_.onPreMuteBlock(block, false)) { shouldArmMute_ = true; }
+            } else if (st == win::MuteGuardState::WaitingPostMute) {
+                const win::MuteGuardState next = probe_.onPostMuteBlock(block, false, nowUs);
+                if (next == win::MuteGuardState::MuteBreaksLoopback) { shouldRollbackMute_ = true; }
+            }
+        }
+        downstream_.onSound(block, capturedAt);
+    }
+
+    void onSoundFailed(int64_t code) noexcept override { downstream_.onSoundFailed(code); }
+
+    bool takeShouldArmMute() noexcept {
+        const bool v = shouldArmMute_;
+        shouldArmMute_ = false;
+        return v;
+    }
+    bool takeShouldRollbackMute() noexcept {
+        const bool v = shouldRollbackMute_;
+        shouldRollbackMute_ = false;
+        return v;
+    }
+
+  private:
+    ISoundSink& downstream_;
+    win::LoopbackContinuityProbe& probe_;
+    bool observe_ = false;
+    bool shouldArmMute_ = false;
+    bool shouldRollbackMute_ = false;
 };
 
 } // namespace
@@ -538,6 +625,10 @@ void WasapiSoundPort::notifyWatcherLoop() {
 }
 
 SoundSupport WasapiSoundPort::support() {
+    if (!recoveredJournalOnStartup_.exchange(true, std::memory_order_acq_rel)) {
+        win::WinVirtualAudioManager::recoverDirtyJournalOnStartup();
+    }
+
     WinSoundProbeInfo info;
     const ComScope com;
     if (!com.usable()) {
@@ -552,6 +643,10 @@ SoundSupport WasapiSoundPort::support() {
             info.code = static_cast<int64_t>(hr);
             info.detail = "MMDeviceEnumerator unavailable (" + hrHex(hr) + ")";
         } else {
+            const win::VirtualAudioEndpointInfo vSink =
+                win::WinVirtualAudioManager::findVirtualRenderEndpoint(enumerator);
+            info.dedicatedVirtualSinkPresent = vSink.present;
+
             IMMDevice* device = nullptr;
             std::string endpointId;
             if (!selectRenderEndpoint(enumerator, &device, endpointId, info.skippedVirtualEndpoint,
@@ -583,6 +678,8 @@ SoundSupport WasapiSoundPort::support() {
                             info.code = 0;
                             info.detail.clear();
                             info.formatValid = true;
+                            info.periodMs = queryPeriodMsForDevice(device, audioClient, wfx);
+                            activePeriodMs_.store(info.periodMs, std::memory_order_release);
                         } else {
                             info.reason = SoundReason::CaptureFailed;
                             info.code = static_cast<int64_t>(AUDCLNT_E_UNSUPPORTED_FORMAT);
@@ -603,15 +700,27 @@ SoundSupport WasapiSoundPort::support() {
         lastProbe_ = info;
     }
 
+    const bool muteBroken = muteBreaksLoopback_.load(std::memory_order_acquire);
     SoundSupport out;
     out.reason = info.reason;
     out.detail = info.detail;
     out.code = info.code;
     out.outputName = info.outputName;
+    out.virtualSinkSupported = true;
+    out.virtualSinkAvailable =
+        (info.reason == SoundReason::None) && (info.dedicatedVirtualSinkPresent || !muteBroken);
+    out.muteBreaksLoopback = !info.dedicatedVirtualSinkPresent && muteBroken;
+    out.strategyActive = activeStrategy_.load(std::memory_order_acquire);
+    out.periodMs = info.periodMs;
     return out;
 }
 
-SoundStartResult WasapiSoundPort::start(ISoundSink& sink) {
+SoundStartResult WasapiSoundPort::start(ISoundSink& sink) { return start(SoundStart{}, sink); }
+
+SoundStartResult WasapiSoundPort::start(const SoundStart& what, ISoundSink& sink) {
+    if (!recoveredJournalOnStartup_.exchange(true, std::memory_order_acq_rel)) {
+        win::WinVirtualAudioManager::recoverDirtyJournalOnStartup();
+    }
     stop();
     stopping_.store(false, std::memory_order_seq_cst);
     captureStopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -627,7 +736,8 @@ SoundStartResult WasapiSoundPort::start(ISoundSink& sink) {
     }
 
     StartHandshake handshake;
-    captureThread_ = std::thread([this, &sink, &handshake] { captureLoop(sink, handshake); });
+    captureThread_ =
+        std::thread([this, what, &sink, &handshake] { captureLoop(what, sink, handshake); });
 
     std::unique_lock<std::mutex> lock(handshake.mtx);
     const bool answered = handshake.cv.wait_for(lock, START_HANDSHAKE_TIMEOUT,
@@ -662,7 +772,8 @@ void WasapiSoundPort::stopCapture() {
     if (toClose != nullptr) CloseHandle(toClose);
 }
 
-void WasapiSoundPort::captureLoop(ISoundSink& sink, StartHandshake& handshake) {
+void WasapiSoundPort::captureLoop(const SoundStart& what, ISoundSink& sink,
+                                  StartHandshake& handshake) {
     const ScopedThreadRole role(ThreadRole::AudioWorker);
     const ComScope com;
 
@@ -706,15 +817,55 @@ void WasapiSoundPort::captureLoop(ISoundSink& sink, StartHandshake& handshake) {
         return;
     }
 
+    win::WinVirtualAudioManager virtualAudio;
+    struct AudioRestoreGuard {
+        win::WinVirtualAudioManager* mgr = nullptr;
+        IMMDeviceEnumerator* enumerator = nullptr;
+        ~AudioRestoreGuard() {
+            if (mgr != nullptr) mgr->restoreAll(enumerator);
+        }
+    } restoreGuard{&virtualAudio, enumerator};
+
+    const bool wantSilentSpeakers =
+        (what.strategy == SoundStrategy::Auto || what.strategy == SoundStrategy::VirtualSink);
+    bool usingDedicatedVirtualSink = false;
+    if (wantSilentSpeakers) {
+        const win::VirtualAudioEndpointInfo vSink =
+            win::WinVirtualAudioManager::findVirtualRenderEndpoint(enumerator);
+        std::string vErr;
+        if (vSink.present && virtualAudio.activateVirtualSink(enumerator, vSink, vErr)) {
+            usingDedicatedVirtualSink = true;
+            activeStrategy_.store(SoundStrategy::VirtualSink, std::memory_order_release);
+        }
+    }
+
     WinPcmPipeline pipeline;
+    win::LoopbackContinuityProbe continuityProbe;
     int consecutiveOpenFailures = 0;
 
     while (!stopping_.load(std::memory_order_acquire)) {
         ActiveLoopback active;
         HRESULT hr = S_OK;
         bool skippedVirtual = false;
-        if (!selectRenderEndpoint(enumerator, &active.device, active.endpointId, skippedVirtual,
-                                  hr)) {
+        bool selected = false;
+        if (usingDedicatedVirtualSink && !virtualAudio.activeVirtualSinkId().empty()) {
+            const std::wstring vIdW = utf8ToWide(virtualAudio.activeVirtualSinkId());
+            hr = enumerator->GetDevice(vIdW.c_str(), &active.device);
+            if (SUCCEEDED(hr) && active.device != nullptr) {
+                active.endpointId = virtualAudio.activeVirtualSinkId();
+                selected = true;
+            } else {
+                // Dedicated virtual sink disappeared: restore defaults and fall back.
+                virtualAudio.restoreAll(enumerator);
+                usingDedicatedVirtualSink = false;
+            }
+        }
+        if (!selected) {
+            selected = selectRenderEndpoint(enumerator, &active.device, active.endpointId,
+                                            skippedVirtual, hr);
+        }
+
+        if (!selected) {
             if (!handshakeDelivered) {
                 finishHandshake({false, reasonForHr(hr), "no active render audio output",
                                  static_cast<int64_t>(hr)});
@@ -732,6 +883,8 @@ void WasapiSoundPort::captureLoop(ISoundSink& sink, StartHandshake& handshake) {
             continue;
         }
 
+        // Probe mix format and attempt IAudioClient3 low-latency minimal-period
+        // initialization first, cleanly falling back to IAudioClient::Initialize.
         hr = active.device->Activate(kAudioClientIid, CLSCTX_ALL, nullptr,
                                      reinterpret_cast<void**>(&active.audioClient));
         if (FAILED(hr) || active.audioClient == nullptr) {
@@ -771,20 +924,59 @@ void WasapiSoundPort::captureLoop(ISoundSink& sink, StartHandshake& handshake) {
 
         const DWORD eventFlags = static_cast<DWORD>(AUDCLNT_STREAMFLAGS_LOOPBACK) |
                                  static_cast<DWORD>(AUDCLNT_STREAMFLAGS_EVENTCALLBACK);
-        hr = active.audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, eventFlags,
-                                            LOOPBACK_BUFFER_DURATION_100NS, 0, wfx, nullptr);
-        if (SUCCEEDED(hr)) {
-            hr = active.audioClient->SetEventHandle(audioEvent);
-            active.eventDriven = SUCCEEDED(hr);
-        } else if (hr == E_INVALIDARG) {
-            // Rare fallback for drivers refusing EVENTCALLBACK with LOOPBACK.
-            hr = active.audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED,
-                                                AUDCLNT_STREAMFLAGS_LOOPBACK,
+        bool initializedWithClient3 = false;
+#ifdef __IAudioClient3_INTERFACE_DEFINED__
+        {
+            IAudioClient3* client3 = nullptr;
+            if (SUCCEEDED(active.device->Activate(kAudioClient3Iid, CLSCTX_ALL, nullptr,
+                                                  reinterpret_cast<void**>(&client3))) &&
+                client3 != nullptr) {
+                UINT32 defPeriod = 0U;
+                UINT32 fundPeriod = 0U;
+                UINT32 minPeriod = 0U;
+                UINT32 maxPeriod = 0U;
+                if (SUCCEEDED(client3->GetSharedModeEnginePeriod(wfx, &defPeriod, &fundPeriod,
+                                                                 &minPeriod, &maxPeriod)) &&
+                    minPeriod > 0U) {
+                    const HRESULT c3Hr =
+                        client3->InitializeSharedAudioStream(eventFlags, minPeriod, wfx, nullptr);
+                    if (SUCCEEDED(c3Hr)) {
+                        const HRESULT evHr = client3->SetEventHandle(audioEvent);
+                        if (SUCCEEDED(evHr)) {
+                            active.audioClient->Release();
+                            active.audioClient = client3;
+                            client3 = nullptr;
+                            active.eventDriven = true;
+                            active.periodMs =
+                                (static_cast<double>(minPeriod) * 1000.0) /
+                                static_cast<double>(std::max<uint32_t>(wfx->nSamplesPerSec, 1U));
+                            initializedWithClient3 = true;
+                            hr = S_OK;
+                        }
+                    }
+                }
+                if (client3 != nullptr) client3->Release();
+            }
+        }
+#endif
+
+        if (!initializedWithClient3) {
+            active.periodMs = queryPeriodMsForDevice(active.device, active.audioClient, wfx);
+            hr = active.audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, eventFlags,
                                                 LOOPBACK_BUFFER_DURATION_100NS, 0, wfx, nullptr);
-            active.eventDriven = false;
             if (SUCCEEDED(hr)) {
-                noteOnce(eventFallbackLogged_, LogLevel::INFO,
-                         "WASAPI loopback fell back to timer-paced capture on this driver");
+                hr = active.audioClient->SetEventHandle(audioEvent);
+                active.eventDriven = SUCCEEDED(hr);
+            } else if (hr == E_INVALIDARG) {
+                // Rare fallback for drivers refusing EVENTCALLBACK with LOOPBACK.
+                hr = active.audioClient->Initialize(
+                    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    LOOPBACK_BUFFER_DURATION_100NS, 0, wfx, nullptr);
+                active.eventDriven = false;
+                if (SUCCEEDED(hr)) {
+                    noteOnce(eventFallbackLogged_, LogLevel::INFO,
+                             "WASAPI loopback fell back to timer-paced capture on this driver");
+                }
             }
         }
         CoTaskMemFree(wfx);
@@ -811,6 +1003,18 @@ void WasapiSoundPort::captureLoop(ISoundSink& sink, StartHandshake& handshake) {
         }
 
         consecutiveOpenFailures = 0;
+        activePeriodMs_.store(active.periodMs, std::memory_order_release);
+        const bool tierBMuteGuard = wantSilentSpeakers && !usingDedicatedVirtualSink &&
+                                    !muteBreaksLoopback_.load(std::memory_order_acquire);
+        continuityProbe.reset();
+        if (tierBMuteGuard) {
+            continuityProbe.beginObserving();
+            activeStrategy_.store(SoundStrategy::VirtualSink, std::memory_order_release);
+        } else if (!usingDedicatedVirtualSink) {
+            activeStrategy_.store(SoundStrategy::LoopbackShared, std::memory_order_release);
+        }
+
+        MuteGuardSink guardedSink(sink, continuityProbe, tierBMuteGuard);
         ResetEvent(audioEvent);
         finishHandshake({true, SoundReason::None, {}, 0});
 
@@ -830,31 +1034,44 @@ void WasapiSoundPort::captureLoop(ISoundSink& sink, StartHandshake& handshake) {
             if (waitRes == WAIT_OBJECT_0) break;
 
             if (waitRes == WAIT_OBJECT_0 + 1) {
-                // Verify whether the target device or its mix format actually changed.
-                IMMDevice* probeDev = nullptr;
-                std::string nextId;
-                bool probeSkipped = false;
-                HRESULT probeHr = S_OK;
-                bool changed =
-                    !selectRenderEndpoint(enumerator, &probeDev, nextId, probeSkipped, probeHr) ||
-                    !satellite::audioguard::deviceIdsEqual(nextId, active.endpointId);
-                if (!changed && probeDev != nullptr) {
-                    IAudioClient* probeClient = nullptr;
-                    if (SUCCEEDED(probeDev->Activate(kAudioClientIid, CLSCTX_ALL, nullptr,
-                                                     reinterpret_cast<void**>(&probeClient))) &&
-                        probeClient != nullptr) {
-                        WAVEFORMATEX* probeWfx = nullptr;
-                        if (SUCCEEDED(probeClient->GetMixFormat(&probeWfx)) &&
-                            probeWfx != nullptr) {
-                            WinPcmFormat nextFmt{};
-                            changed =
-                                !parseWaveFormat(probeWfx, nextFmt) || nextFmt != active.format;
-                            CoTaskMemFree(probeWfx);
-                        }
-                        probeClient->Release();
+                bool changed = false;
+                if (usingDedicatedVirtualSink) {
+                    IMMDevice* vDev = nullptr;
+                    DWORD state = 0;
+                    if (FAILED(enumerator->GetDevice(
+                            utf8ToWide(virtualAudio.activeVirtualSinkId()).c_str(), &vDev)) ||
+                        vDev == nullptr || FAILED(vDev->GetState(&state)) ||
+                        state != DEVICE_STATE_ACTIVE) {
+                        changed = true;
                     }
+                    if (vDev != nullptr) vDev->Release();
+                } else {
+                    // Verify whether the target device or its mix format actually changed.
+                    IMMDevice* probeDev = nullptr;
+                    std::string nextId;
+                    bool probeSkipped = false;
+                    HRESULT probeHr = S_OK;
+                    changed = !selectRenderEndpoint(enumerator, &probeDev, nextId, probeSkipped,
+                                                    probeHr) ||
+                              !satellite::audioguard::deviceIdsEqual(nextId, active.endpointId);
+                    if (!changed && probeDev != nullptr) {
+                        IAudioClient* probeClient = nullptr;
+                        if (SUCCEEDED(probeDev->Activate(kAudioClientIid, CLSCTX_ALL, nullptr,
+                                                         reinterpret_cast<void**>(&probeClient))) &&
+                            probeClient != nullptr) {
+                            WAVEFORMATEX* probeWfx = nullptr;
+                            if (SUCCEEDED(probeClient->GetMixFormat(&probeWfx)) &&
+                                probeWfx != nullptr) {
+                                WinPcmFormat nextFmt{};
+                                changed =
+                                    !parseWaveFormat(probeWfx, nextFmt) || nextFmt != active.format;
+                                CoTaskMemFree(probeWfx);
+                            }
+                            probeClient->Release();
+                        }
+                    }
+                    if (probeDev != nullptr) probeDev->Release();
                 }
-                if (probeDev != nullptr) probeDev->Release();
                 if (changed) {
                     needReopen = true;
                     break;
@@ -863,7 +1080,7 @@ void WasapiSoundPort::captureLoop(ISoundSink& sink, StartHandshake& handshake) {
 
             if (active.eventDriven && waitRes == WAIT_TIMEOUT) {
                 if (pipeline.hasPendingAudio()) {
-                    pipeline.flushSilenceTail(SILENCE_TAIL_BLOCKS, SteadyClock::now(), sink);
+                    pipeline.flushSilenceTail(SILENCE_TAIL_BLOCKS, SteadyClock::now(), guardedSink);
                 }
                 continue;
             }
@@ -896,11 +1113,34 @@ void WasapiSoundPort::captureLoop(ISoundSink& sink, StartHandshake& handshake) {
                         (flags & static_cast<DWORD>(AUDCLNT_BUFFERFLAGS_SILENT)) != 0U;
                     const SteadyClock::time_point capturedAt = captureTimeFromQpc(
                         qpcPos, flags, qpcFreq, numFrames, active.format.sampleRateHz);
-                    pipeline.push(data, numFrames, silent, capturedAt, sink);
+                    pipeline.push(data, numFrames, silent, capturedAt, guardedSink);
                 }
                 active.captureClient->ReleaseBuffer(numFrames);
             }
+
+            // Cold one-shot transitions for Tier-B verified-loopback mute guard.
+            if (guardedSink.takeShouldArmMute()) {
+                std::string muteErr;
+                if (virtualAudio.muteEndpointWithJournal(active.device, active.endpointId,
+                                                         muteErr)) {
+                    const auto nowUs =
+                        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                  SteadyClock::now().time_since_epoch())
+                                                  .count());
+                    continuityProbe.armMuteVerification(nowUs);
+                } else {
+                    continuityProbe.reset();
+                    activeStrategy_.store(SoundStrategy::LoopbackShared, std::memory_order_release);
+                }
+            }
+            if (guardedSink.takeShouldRollbackMute()) {
+                virtualAudio.unmuteEndpoint(enumerator);
+                muteBreaksLoopback_.store(true, std::memory_order_release);
+                activeStrategy_.store(SoundStrategy::LoopbackShared, std::memory_order_release);
+                onEndpointNotification(false);
+            }
         }
+        virtualAudio.unmuteEndpoint(enumerator);
         active.close();
         pipeline.reset();
     }

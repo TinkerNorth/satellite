@@ -419,8 +419,13 @@ bool openVplSessionForAdapter(const VplEncoder::RuntimeApi& api, uint32_t luidLo
                         if (codec.CodecID != fourcc) continue;
                         uint32_t maxW = 0;
                         uint32_t maxH = 0;
+                        bool supportsMain10 = false;
                         for (mfxU16 p = 0; p < codec.NumProfiles; ++p) {
                             const auto& prof = codec.Profiles[p];
+                            if (vc == VideoCodec::Hevc &&
+                                prof.Profile == static_cast<mfxU32>(MFX_PROFILE_HEVC_MAIN10)) {
+                                supportsMain10 = true;
+                            }
                             for (mfxU16 m = 0; m < prof.NumMemTypes; ++m) {
                                 const auto& mem = prof.MemDesc[m];
                                 if (mem.MemHandleType == MFX_RESOURCE_DX11_TEXTURE || maxW == 0U) {
@@ -435,6 +440,7 @@ bool openVplSessionForAdapter(const VplEncoder::RuntimeApi& api, uint32_t luidLo
                         enc.codec = vc;
                         enc.maxWidth = maxW;
                         enc.maxHeight = maxH;
+                        enc.hdr10 = supportsMain10;
                         (*outCodecs)[(*outCodecCount)++] = enc;
                         return;
                     }
@@ -569,11 +575,11 @@ WinEncoderProbeResult probeVplEncoder(const WinAdapterInfo& adapter, ID3D11Devic
     // Legacy Media SDK DLLs do not return capability lists from MFXQueryImplsDescription.
     if (out.codecCount == 0U) {
         if (probeLegacyCodec(api, session, MFX_CODEC_AVC)) {
-            out.codecs[out.codecCount++] = {VideoCodec::H264, 4096U, 4096U};
+            out.codecs[out.codecCount++] = {VideoCodec::H264, 4096U, 4096U, false};
         }
         if (out.codecCount < HostScreen::MAX_ENCODERS &&
             probeLegacyCodec(api, session, MFX_CODEC_HEVC)) {
-            out.codecs[out.codecCount++] = {VideoCodec::Hevc, 4096U, 4096U};
+            out.codecs[out.codecCount++] = {VideoCodec::Hevc, 4096U, 4096U, false};
         }
     }
 
@@ -656,6 +662,12 @@ bool VplEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
     }
 
     codec_ = cfg.codec;
+    hdr10_ = cfg.hdr10 && (codec_ == VideoCodec::Hevc);
+    hdr10Metadata_ = cfg.hdr10Metadata;
+    ltrEnabled_ = cfg.enableLtr;
+    nextLtrSlot_ = 0U;
+    framesSinceLtrMark_ = 0U;
+    ltrEntries_ = {};
     width_ = cfg.width;
     height_ = cfg.height;
     fps_ = std::max<uint32_t>(cfg.fps, 1U);
@@ -675,7 +687,7 @@ bool VplEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
         alignedDesc.Height = alignedH;
         alignedDesc.MipLevels = 1U;
         alignedDesc.ArraySize = 1U;
-        alignedDesc.Format = DXGI_FORMAT_NV12;
+        alignedDesc.Format = hdr10_ ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
         alignedDesc.SampleDesc.Count = 1U;
         alignedDesc.Usage = D3D11_USAGE_DEFAULT;
         alignedDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -683,7 +695,7 @@ bool VplEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
             device_->CreateTexture2D(&alignedDesc, nullptr, alignedNv12Tex_.put());
         if (FAILED(texHr) || !alignedNv12Tex_) {
             errorCode = static_cast<int64_t>(texHr);
-            errorDetail = "CreateTexture2D(oneVPL aligned NV12) failed (" + hrHex(texHr) + ")";
+            errorDetail = "CreateTexture2D(oneVPL aligned YUV) failed (" + hrHex(texHr) + ")";
             shutdown();
             return false;
         }
@@ -694,14 +706,17 @@ bool VplEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
     params_.AsyncDepth = 1;
     params_.IOPattern = MFX_IOPATTERN_IN_VIDEO_MEMORY;
     params_.mfx.CodecId = (codec_ == VideoCodec::Hevc) ? MFX_CODEC_HEVC : MFX_CODEC_AVC;
-    params_.mfx.CodecProfile = (codec_ == VideoCodec::Hevc)
-                                   ? static_cast<mfxU16>(MFX_PROFILE_HEVC_MAIN)
-                                   : static_cast<mfxU16>(MFX_PROFILE_AVC_HIGH);
+    if (codec_ == VideoCodec::Hevc) {
+        params_.mfx.CodecProfile = hdr10_ ? static_cast<mfxU16>(MFX_PROFILE_HEVC_MAIN10)
+                                          : static_cast<mfxU16>(MFX_PROFILE_HEVC_MAIN);
+    } else {
+        params_.mfx.CodecProfile = static_cast<mfxU16>(MFX_PROFILE_AVC_HIGH);
+    }
     params_.mfx.TargetUsage = MFX_TARGETUSAGE_BEST_SPEED;
     params_.mfx.GopPicSize = 0xFFFFU;
     params_.mfx.GopRefDist = 1; // 0 B-frames
     params_.mfx.IdrInterval = (codec_ == VideoCodec::Hevc) ? 0U : 0xFFFFU;
-    params_.mfx.NumRefFrame = 1;
+    params_.mfx.NumRefFrame = ltrEnabled_ ? 4U : 1U;
     params_.mfx.NumSlice = 1;
     params_.mfx.LowPower = MFX_CODINGOPTION_ON;
     params_.mfx.RateControlMethod = MFX_RATECONTROL_CBR;
@@ -709,10 +724,11 @@ bool VplEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
                      params_.mfx.BufferSizeInKB, params_.mfx.InitialDelayInKB,
                      params_.mfx.BRCParamMultiplier);
 
-    params_.mfx.FrameInfo.FourCC = MFX_FOURCC_NV12;
+    params_.mfx.FrameInfo.FourCC = hdr10_ ? MFX_FOURCC_P010 : MFX_FOURCC_NV12;
     params_.mfx.FrameInfo.ChromaFormat = MFX_CHROMAFORMAT_YUV420;
-    params_.mfx.FrameInfo.BitDepthLuma = 8;
-    params_.mfx.FrameInfo.BitDepthChroma = 8;
+    params_.mfx.FrameInfo.BitDepthLuma = hdr10_ ? 10U : 8U;
+    params_.mfx.FrameInfo.BitDepthChroma = hdr10_ ? 10U : 8U;
+    params_.mfx.FrameInfo.Shift = hdr10_ ? 1U : 0U;
     params_.mfx.FrameInfo.Width = alignedW;
     params_.mfx.FrameInfo.Height = alignedH;
     params_.mfx.FrameInfo.CropX = 0;
@@ -733,7 +749,7 @@ bool VplEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
     co1_.AUDelimiter = MFX_CODINGOPTION_OFF;
     co1_.VuiNalHrdParameters = MFX_CODINGOPTION_OFF;
     co1_.SingleSeiNalUnit = MFX_CODINGOPTION_OFF;
-    co1_.MaxDecFrameBuffering = 1;
+    co1_.MaxDecFrameBuffering = ltrEnabled_ ? 4U : 1U;
 
     std::memset(&co2_, 0, sizeof(co2_));
     co2_.Header.BufferId = MFX_EXTBUFF_CODING_OPTION2;
@@ -744,6 +760,10 @@ bool VplEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
     co2_.AdaptiveB = MFX_CODINGOPTION_OFF;
     co2_.LookAheadDepth = 0;
     co2_.BRefType = MFX_B_REF_OFF;
+    if (cfg.maxFrameBytes > 0U) {
+        // Cap peak frame size to prevent Intel QSV CBR 4x P-frame bursts.
+        co2_.MaxFrameSize = cfg.maxFrameBytes;
+    }
 
     std::memset(&co3_, 0, sizeof(co3_));
     co3_.Header.BufferId = MFX_EXTBUFF_CODING_OPTION3;
@@ -760,16 +780,43 @@ bool VplEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
     vsi_.VideoFormat = 5;
     vsi_.VideoFullRange = 0;
     vsi_.ColourDescriptionPresent = 1;
-    vsi_.ColourPrimaries = 1;
-    vsi_.TransferCharacteristics = 1;
-    vsi_.MatrixCoefficients = 1;
+    vsi_.ColourPrimaries = hdr10_ ? VUI_COLOUR_BT2020_PRIMARIES : VUI_COLOUR_BT709;
+    vsi_.TransferCharacteristics = hdr10_ ? VUI_TRANSFER_PQ_ST2084 : VUI_COLOUR_BT709;
+    vsi_.MatrixCoefficients = hdr10_ ? VUI_MATRIX_BT2020_NCL : VUI_COLOUR_BT709;
 
-    extBufs_[0] = &co1_.Header;
-    extBufs_[1] = &co2_.Header;
-    extBufs_[2] = &co3_.Header;
-    extBufs_[3] = &vsi_.Header;
+    mfxU16 numExt = 0U;
+    extBufs_[numExt++] = &co1_.Header;
+    extBufs_[numExt++] = &co2_.Header;
+    extBufs_[numExt++] = &co3_.Header;
+    extBufs_[numExt++] = &vsi_.Header;
+
+    if (hdr10_) {
+        std::memset(&mdcv_, 0, sizeof(mdcv_));
+        mdcv_.Header.BufferId = MFX_EXTBUFF_MASTERING_DISPLAY_COLOUR_VOLUME;
+        mdcv_.Header.BufferSz = sizeof(mdcv_);
+        mdcv_.InsertPayloadToggle = MFX_PAYLOAD_IDR;
+        for (size_t i = 0U; i < 3U; ++i) {
+            mdcv_.DisplayPrimariesX[i] = hdr10Metadata_.displayPrimariesX[i];
+            mdcv_.DisplayPrimariesY[i] = hdr10Metadata_.displayPrimariesY[i];
+        }
+        mdcv_.WhitePointX = hdr10Metadata_.whitePointX;
+        mdcv_.WhitePointY = hdr10Metadata_.whitePointY;
+        mdcv_.MaxDisplayMasteringLuminance = hdr10Metadata_.maxMasteringLuminance;
+        mdcv_.MinDisplayMasteringLuminance = hdr10Metadata_.minMasteringLuminance;
+
+        std::memset(&clli_, 0, sizeof(clli_));
+        clli_.Header.BufferId = MFX_EXTBUFF_CONTENT_LIGHT_LEVEL_INFO;
+        clli_.Header.BufferSz = sizeof(clli_);
+        clli_.InsertPayloadToggle = MFX_PAYLOAD_IDR;
+        clli_.MaxContentLightLevel = hdr10Metadata_.maxContentLightLevel;
+        clli_.MaxPicAverageLightLevel = hdr10Metadata_.maxFrameAverageLightLevel;
+
+        extBufs_[numExt++] = &mdcv_.Header;
+        extBufs_[numExt++] = &clli_.Header;
+    }
+
     params_.ExtParam = extBufs_;
-    params_.NumExtParam = 4;
+    params_.NumExtParam = numExt;
 
     st = api_->encodeQuery(session_, &params_, &params_);
     if (st < MFX_ERR_NONE) {
@@ -820,14 +867,31 @@ bool VplEncoder::applyDynamicBitrate(uint64_t bitsPerSecond) {
     return false;
 }
 
+int VplEncoder::findLtrEntryForFrame(uint32_t refFrame) const noexcept {
+    if (!ltrEnabled_ || refFrame == 0U) return -1;
+    for (size_t i = 0U; i < MAX_VPL_LTR_ENTRIES; ++i) {
+        if (ltrEntries_[i].valid && ltrEntries_[i].frame == refFrame) return static_cast<int>(i);
+    }
+    return -1;
+}
+
 WinEncodeOutput VplEncoder::encode(const WinEncodeInput& in) {
     WinEncodeOutput out;
     if (!encoderInitialized_ || session_ == nullptr || api_ == nullptr ||
         in.nv12Texture == nullptr) {
         out.status = WinEncodeStatus::Failed;
-        out.errorDetail = "Intel oneVPL encoder not initialized or missing NV12 texture";
+        out.errorDetail = "Intel oneVPL encoder not initialized or missing YUV texture";
         out.errorCode = E_UNEXPECTED;
         return out;
+    }
+
+    int repairIdx = -1;
+    if (in.isRepair && !in.forceKeyframe) {
+        repairIdx = findLtrEntryForFrame(in.refFrame);
+        if (repairIdx < 0) {
+            out.status = WinEncodeStatus::CannotPredict;
+            return out;
+        }
     }
 
     if (!in.isAgain && in.bitsPerSecond > 0ULL && in.bitsPerSecond != currentBitrate_) {
@@ -838,7 +902,7 @@ WinEncodeOutput VplEncoder::encode(const WinEncodeInput& in) {
     if (alignedNv12Tex_) {
         if (!context_) {
             out.status = WinEncodeStatus::Failed;
-            out.errorDetail = "Intel oneVPL missing D3D11 context for aligned NV12 copy";
+            out.errorDetail = "Intel oneVPL missing D3D11 context for aligned YUV copy";
             out.errorCode = E_UNEXPECTED;
             return out;
         }
@@ -853,20 +917,63 @@ WinEncodeOutput VplEncoder::encode(const WinEncodeInput& in) {
     api_->allocCtx.externalSlot.externalTex = submitTex;
     api_->allocCtx.externalSlot.subresource = 0U;
 
+    const auto currentFrameOrder = static_cast<mfxU32>(frameIndex_);
     mfxFrameSurface1 surface{};
     surface.Info = params_.mfx.FrameInfo;
     surface.Data.MemId = &api_->allocCtx.externalSlot;
+    surface.Data.FrameOrder = currentFrameOrder;
     surface.Data.TimeStamp = (frameIndex_ * 90'000ULL) / static_cast<uint64_t>(fps_);
     ++frameIndex_;
 
     mfxEncodeCtrl ctrl{};
+    mfxExtAVCRefListCtrl refCtrl{};
+    mfxExtBuffer* ctrlExts[1]{};
     mfxEncodeCtrl* ctrlPtr = nullptr;
     const bool keyframe = in.forceKeyframe || needFirstKeyframe_;
+    bool markedLtrThisFrame = false;
+    uint32_t markedSlotIdx = 0U;
+
     if (keyframe) {
+        ltrEntries_ = {};
+        nextLtrSlot_ = 0U;
+        framesSinceLtrMark_ = 0U;
         ctrl.FrameType = static_cast<mfxU16>(static_cast<uint32_t>(MFX_FRAMETYPE_I) |
                                              static_cast<uint32_t>(MFX_FRAMETYPE_REF) |
                                              static_cast<uint32_t>(MFX_FRAMETYPE_IDR));
         ctrlPtr = &ctrl;
+    }
+
+    if (ltrEnabled_) {
+        const bool shouldMark = !in.isAgain && in.frame != 0U &&
+                                (keyframe || repairIdx >= 0 || framesSinceLtrMark_ >= 8U);
+        if (repairIdx >= 0 || shouldMark) {
+            std::memset(&refCtrl, 0, sizeof(refCtrl));
+            refCtrl.Header.BufferId = (codec_ == VideoCodec::Hevc) ? MFX_EXTBUFF_HEVC_REFLIST_CTRL
+                                                                   : MFX_EXTBUFF_AVC_REFLIST_CTRL;
+            refCtrl.Header.BufferSz = sizeof(refCtrl);
+            for (auto& e : refCtrl.PreferredRefList) e.FrameOrder = MFX_FRAMEORDER_UNKNOWN;
+            for (auto& e : refCtrl.RejectedRefList) e.FrameOrder = MFX_FRAMEORDER_UNKNOWN;
+            for (auto& e : refCtrl.LongTermRefList) e.FrameOrder = MFX_FRAMEORDER_UNKNOWN;
+
+            if (repairIdx >= 0) {
+                refCtrl.NumRefIdxL0Active = 1U;
+                refCtrl.PreferredRefList[0].FrameOrder =
+                    ltrEntries_[static_cast<size_t>(repairIdx)].frameOrder;
+                refCtrl.PreferredRefList[0].PicStruct = MFX_PICSTRUCT_PROGRESSIVE;
+            }
+            if (shouldMark) {
+                markedLtrThisFrame = true;
+                markedSlotIdx = nextLtrSlot_ % static_cast<uint32_t>(MAX_VPL_LTR_ENTRIES);
+                refCtrl.LongTermRefList[0].FrameOrder = currentFrameOrder;
+                refCtrl.LongTermRefList[0].PicStruct = MFX_PICSTRUCT_PROGRESSIVE;
+                refCtrl.LongTermRefList[0].LongTermIdx = static_cast<mfxU16>(markedSlotIdx);
+                refCtrl.ApplyLongTermIdx = 1U;
+            }
+            ctrlExts[0] = &refCtrl.Header;
+            ctrl.ExtParam = ctrlExts;
+            ctrl.NumExtParam = 1U;
+            ctrlPtr = &ctrl;
+        }
     }
 
     mfxBitstream bs{};
@@ -914,12 +1021,23 @@ WinEncodeOutput VplEncoder::encode(const WinEncodeInput& in) {
     }
 
     const std::span<const uint8_t> raw(bs.Data + bs.DataOffset, bs.DataLength);
-    out.annexB = sanitizeWindowsAnnexB(codec_, raw, sanitizedBuf_);
+    const ColorProfile profile =
+        hdr10_ ? ColorProfile::Hdr10PqBt2020Limited : ColorProfile::SdrBt709Limited;
+    const std::optional<Hdr10MasteringMetadata> meta =
+        hdr10_ ? std::optional<Hdr10MasteringMetadata>(hdr10Metadata_) : std::nullopt;
+    out.annexB = sanitizeWindowsAnnexB(codec_, raw, sanitizedBuf_, profile, meta);
     if (out.annexB.empty()) {
         out.status = WinEncodeStatus::Empty;
     } else {
         out.status = WinEncodeStatus::Ok;
         needFirstKeyframe_ = false;
+        if (markedLtrThisFrame) {
+            ltrEntries_[markedSlotIdx] = {true, in.frame, currentFrameOrder};
+            nextLtrSlot_ = (markedSlotIdx + 1U) % static_cast<uint32_t>(MAX_VPL_LTR_ENTRIES);
+            framesSinceLtrMark_ = 0U;
+        } else if (ltrEnabled_) {
+            ++framesSinceLtrMark_;
+        }
     }
     return out;
 }

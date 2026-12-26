@@ -270,10 +270,15 @@ set(SATELLITE_ADAPTER_SOURCES
     ${SATELLITE_SCREEN_ADAPTER_SOURCES}
 )
 
-# Windows screen capture, GPU conversion, and vendor-direct / MFT video encoders.
+# Windows screen capture, GPU conversion, virtual display, and vendor-direct / MFT video encoders.
 set(SATELLITE_WIN_PICTURE_SOURCES
     src/platform/windows/screen/win_bitstream.cpp
     src/platform/windows/screen/win_dll_loader.cpp
+    src/platform/windows/screen/win_display_enum.cpp
+    src/platform/windows/screen/third_party_vdd.cpp
+    src/platform/windows/screen/vdisplay_broker_client.cpp
+    src/platform/windows/screen/vdisplay_picture_adapter.cpp
+    src/platform/windows/screen/win_display_topology.cpp
     src/platform/windows/screen/d3d11_convert.cpp
     src/platform/windows/screen/dxgi_capture.cpp
     src/platform/windows/screen/wgc_capture.cpp
@@ -282,10 +287,15 @@ set(SATELLITE_WIN_PICTURE_SOURCES
     src/platform/windows/screen/vpl_encoder.cpp
     src/platform/windows/screen/mft_encoder.cpp
     src/platform/windows/screen/windows_picture_port.cpp
+    helper/vdisplay-broker/broker_protocol.cpp
 )
 
 function(satellite_link_win_picture name)
     if(WIN32)
+        target_include_directories(${name} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/helper/vdisplay-broker
+            ${CMAKE_CURRENT_SOURCE_DIR}/drivers/vdisplay
+        )
         target_include_directories(${name} SYSTEM PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/lib
             ${CMAKE_CURRENT_SOURCE_DIR}/lib/vpl
@@ -301,6 +311,11 @@ function(satellite_link_win_picture name)
             advapi32
             user32
             avrt
+            setupapi
+            cfgmgr32
+            shell32
+            propsys
+            uuid
         )
     endif()
 endfunction()
@@ -331,6 +346,7 @@ set(SATELLITE_WIN_SOURCES
     src/platform/windows/file_log.cpp
     src/platform/windows/shell_integration.cpp
     src/platform/windows/screen/win_pcm_convert.cpp
+    src/platform/windows/screen/win_virtual_audio.cpp
     src/platform/windows/screen/wasapi_sound.cpp
     src/platform/windows/screen/win_apps_port.cpp
     src/platform/windows/screen/win_keep_awake.cpp
@@ -653,6 +669,9 @@ if(WIN32)
         RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}
         RUNTIME_OUTPUT_DIRECTORY_DEBUG ${CMAKE_CURRENT_SOURCE_DIR}
     )
+
+    # Native C++20 LocalSystem virtual display broker service (zero .NET dependency).
+    add_subdirectory(helper/vdisplay-broker)
 
 elseif(APPLE)
     enable_language(OBJCXX)
@@ -1511,6 +1530,7 @@ elseif(WIN32)
     add_library(satellite_test_win_screen STATIC
         ${SATELLITE_WIN_PICTURE_SOURCES}
         src/platform/windows/screen/win_pcm_convert.cpp
+        src/platform/windows/screen/win_virtual_audio.cpp
         src/platform/windows/screen/wasapi_sound.cpp
         src/platform/windows/screen/win_apps_port.cpp
         src/platform/windows/screen/win_keep_awake.cpp
@@ -1622,6 +1642,21 @@ if(WIN32)
     target_link_libraries(test_win_bitstream PRIVATE satellite_test_win_screen)
 else()
     target_sources(test_win_bitstream PRIVATE src/platform/windows/screen/win_bitstream.cpp)
+endif()
+
+satellite_add_pure_test(test_vdisplay_broker_protocol tests/test_vdisplay_broker_protocol.cpp)
+target_include_directories(test_vdisplay_broker_protocol PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/helper/vdisplay-broker
+)
+if(WIN32)
+    target_link_libraries(test_vdisplay_broker_protocol PRIVATE satellite_test_win_screen)
+else()
+    target_sources(test_vdisplay_broker_protocol PRIVATE
+        helper/vdisplay-broker/broker_protocol.cpp
+        src/platform/windows/screen/win_display_enum.cpp
+        src/platform/windows/screen/third_party_vdd.cpp
+        src/platform/windows/screen/win_virtual_audio.cpp
+    )
 endif()
 satellite_add_pure_test(test_screen_director tests/test_screen_director.cpp)
 satellite_add_pure_test(test_ipv4_util tests/test_ipv4_util.cpp)
@@ -1874,6 +1909,13 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(test_win_d3d11_warp PRIVATE satellite_test_win_screen)
         satellite_use_platform_headers(test_win_d3d11_warp)
         satellite_link_win_picture(test_win_d3d11_warp)
+
+        satellite_add_pure_test(test_vdisplay_adapter
+            tests/test_vdisplay_adapter.cpp
+        )
+        target_link_libraries(test_vdisplay_adapter PRIVATE satellite_test_win_screen)
+        satellite_use_platform_headers(test_vdisplay_adapter)
+        satellite_link_win_picture(test_vdisplay_adapter)
     endif()
 
     add_executable(test_idle_wakeups

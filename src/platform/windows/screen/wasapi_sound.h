@@ -30,6 +30,8 @@ struct WinSoundProbeInfo {
     WinPcmFormat format{};
     bool formatValid = false;
     bool skippedVirtualEndpoint = false;
+    bool dedicatedVirtualSinkPresent = false;
+    double periodMs = 5.0;
 };
 
 class WasapiSoundPort final : public ISoundPort {
@@ -41,6 +43,7 @@ class WasapiSoundPort final : public ISoundPort {
 
     SoundSupport support() override;
     SoundStartResult start(ISoundSink& sink) override;
+    SoundStartResult start(const SoundStart& what, ISoundSink& sink) override;
     void stop() override;
     void setChangeCallback(std::function<void()> changed) override;
 
@@ -62,7 +65,7 @@ class WasapiSoundPort final : public ISoundPort {
     void stopNotifyWatcher();
     void stopCapture();
     void notifyWatcherLoop();
-    void captureLoop(ISoundSink& sink, StartHandshake& handshake);
+    void captureLoop(const SoundStart& what, ISoundSink& sink, StartHandshake& handshake);
     void noteOnce(bool& logged, LogLevel level, const std::string& message);
 
     ILogPort* log_ = nullptr;
@@ -79,6 +82,10 @@ class WasapiSoundPort final : public ISoundPort {
     HANDLE captureStopEvent_ = nullptr;
     HANDLE reopenEvent_ = nullptr;
     std::atomic<bool> stopping_{false};
+    std::atomic<bool> recoveredJournalOnStartup_{false};
+    std::atomic<bool> muteBreaksLoopback_{false};
+    std::atomic<SoundStrategy> activeStrategy_{SoundStrategy::LoopbackShared};
+    std::atomic<double> activePeriodMs_{5.0};
     std::thread captureThread_;
     bool eventFallbackLogged_ = false;
 };

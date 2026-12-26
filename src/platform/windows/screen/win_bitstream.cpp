@@ -19,7 +19,7 @@ constexpr uint32_t H264_NAL_FILLER = 12U;
 constexpr uint32_t HEVC_NAL_SPS = 33U;
 constexpr uint32_t HEVC_NAL_FILLER = 38U;
 
-struct NalSlice {
+struct WinNalSlice {
     size_t startCodeOffset = 0;
     size_t startCodeSize = 0;
     size_t payloadOffset = 0;
@@ -43,7 +43,7 @@ bool findNextStartCode(Bytes data, size_t from, size_t& outOffset, size_t& outSi
     return false;
 }
 
-bool nextNal(Bytes data, size_t& cursor, NalSlice& out) noexcept {
+bool nextNal(Bytes data, size_t& cursor, WinNalSlice& out) noexcept {
     size_t scOffset = 0;
     size_t scSize = 0;
     if (!findNextStartCode(data, cursor, scOffset, scSize)) return false;
@@ -436,7 +436,7 @@ void stripFillerNalus(VideoCodec codec, std::span<const uint8_t> annexB,
                       std::vector<uint8_t>& out) {
     out.clear();
     size_t cursor = 0;
-    NalSlice nal;
+    WinNalSlice nal;
     while (nextNal(annexB, cursor, nal)) {
         const Bytes payload = annexB.subspan(nal.payloadOffset, nal.payloadSize);
         if (isFillerNal(codec, payload)) continue;
@@ -446,13 +446,27 @@ void stripFillerNalus(VideoCodec codec, std::span<const uint8_t> annexB,
     }
 }
 
-std::span<const uint8_t> sanitizeWindowsAnnexB(VideoCodec codec, std::span<const uint8_t> annexB,
-                                               std::vector<uint8_t>& out) {
+std::span<const uint8_t>
+sanitizeWindowsAnnexB(VideoCodec codec, std::span<const uint8_t> annexB, std::vector<uint8_t>& out,
+                      ColorProfile colorProfile,
+                      std::optional<Hdr10MasteringMetadata> hdr10Metadata) {
     out.clear();
     if (annexB.empty()) return out;
 
+    if (codec == VideoCodec::Hevc && colorProfile == ColorProfile::Hdr10PqBt2020Limited) {
+        NormalizeOptions opts{};
+        opts.codec = VideoCodec::Hevc;
+        opts.inputFormat = BitstreamFormat::AnnexB;
+        opts.stripAudAndFiller = true;
+        opts.patchSps = true;
+        opts.colorProfile = ColorProfile::Hdr10PqBt2020Limited;
+        opts.hdr10Metadata = hdr10Metadata;
+        if (normalizeAccessUnit(annexB, opts, out) && !out.empty()) { return out; }
+        out.clear();
+    }
+
     size_t cursor = 0;
-    NalSlice nal;
+    WinNalSlice nal;
     bool anyNal = false;
     while (nextNal(annexB, cursor, nal)) {
         anyNal = true;

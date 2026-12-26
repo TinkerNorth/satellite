@@ -36,6 +36,7 @@ class MftEncoder final : public IWinVideoEncoder {
     WinEncoderBackend backend() const noexcept override {
         return hardwareMode_ ? WinEncoderBackend::MftHardware : WinEncoderBackend::MftSoftware;
     }
+    bool isHdr10() const noexcept override { return hdr10_; }
     bool initialize(const WinEncoderConfig& cfg, std::string& errorDetail,
                     int64_t& errorCode) override;
     WinEncodeOutput encode(const WinEncodeInput& in) override;
@@ -83,6 +84,8 @@ class MftEncoder final : public IWinVideoEncoder {
     uint32_t stagingH_ = 0;
 
     VideoCodec codec_ = VideoCodec::H264;
+    bool hdr10_ = false;
+    Hdr10MasteringMetadata hdr10Metadata_{};
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     uint32_t fps_ = 60;

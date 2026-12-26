@@ -3,10 +3,13 @@
 
 #include "platform/windows/screen/dxgi_capture.h"
 
+#include "platform/windows/screen/win_display_enum.h"
+
 #include <d3d10.h>
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <cwchar>
 
@@ -167,11 +170,28 @@ bool createDeviceOnAdapter(HMODULE d3d11Module, IDXGIAdapter1* adapter,
     return true;
 }
 
-bool findPrimaryOutput(IDXGIFactory1* factory, ComPtr<IDXGIAdapter1>& outAdapter,
-                       ComPtr<IDXGIOutput>& outOutput, WinDisplaySnapshot& outSnap) {
+bool findTargetOutput(IDXGIFactory1* factory, std::string_view targetDisplayId,
+                      ComPtr<IDXGIAdapter1>& outAdapter, ComPtr<IDXGIOutput>& outOutput,
+                      WinDisplaySnapshot& outSnap) {
     outSnap = {};
+    ComPtr<IDXGIAdapter1> primaryAdapter;
+    ComPtr<IDXGIOutput> primaryOutput;
     ComPtr<IDXGIAdapter1> fallbackAdapter;
     ComPtr<IDXGIOutput> fallbackOutput;
+
+    std::wstring desiredGdiName;
+    if (!targetDisplayId.empty()) {
+        if (targetDisplayId.starts_with(R"(\\.\)")) {
+            desiredGdiName = utf8ToWide(targetDisplayId);
+        } else {
+            for (const auto& d : enumerateWindowsDisplays()) {
+                if (d.descriptor.id == targetDisplayId) {
+                    desiredGdiName = d.gdiDeviceName;
+                    break;
+                }
+            }
+        }
+    }
 
     for (UINT ai = 0; true; ai++) {
         ComPtr<IDXGIAdapter1> adapter;
@@ -188,36 +208,43 @@ bool findPrimaryOutput(IDXGIFactory1* factory, ComPtr<IDXGIAdapter1>& outAdapter
             DXGI_OUTPUT_DESC desc{};
             if (FAILED(output->GetDesc(&desc)) || desc.AttachedToDesktop == FALSE) continue;
 
+            if (!outOutput && !desiredGdiName.empty() && desiredGdiName == desc.DeviceName) {
+                outAdapter = adapter;
+                outOutput = output;
+                outSnap.allAdapters.back().isDisplayOwner = true;
+                outSnap.displayAdapter = outSnap.allAdapters.back();
+            }
+
             const bool isPrimary =
                 desc.DesktopCoordinates.left <= 0 && desc.DesktopCoordinates.right > 0 &&
                 desc.DesktopCoordinates.top <= 0 && desc.DesktopCoordinates.bottom > 0;
-            if (isPrimary) {
-                outAdapter = std::move(adapter);
-                outOutput = std::move(output);
-                outSnap.allAdapters.back().isDisplayOwner = true;
-                outSnap.displayAdapter = outSnap.allAdapters.back();
-                break;
+            if (isPrimary && !primaryOutput) {
+                primaryAdapter = adapter;
+                primaryOutput = output;
             }
             if (!fallbackOutput) {
                 fallbackAdapter = adapter;
                 fallbackOutput = output;
             }
         }
-        if (outOutput) break;
     }
 
-    if (!outOutput && fallbackOutput) {
+    if (!outOutput && primaryOutput) {
+        outAdapter = std::move(primaryAdapter);
+        outOutput = std::move(primaryOutput);
+    } else if (!outOutput && fallbackOutput) {
         outAdapter = std::move(fallbackAdapter);
         outOutput = std::move(fallbackOutput);
-        outSnap.displayAdapter = describeAdapter(outAdapter.get(), true);
-        for (WinAdapterInfo& entry : outSnap.allAdapters) {
-            if (entry.luidLow == outSnap.displayAdapter.luidLow &&
-                entry.luidHigh == outSnap.displayAdapter.luidHigh) {
-                entry.isDisplayOwner = true;
-            }
+    }
+    if (!outOutput || !outAdapter) return false;
+
+    outSnap.displayAdapter = describeAdapter(outAdapter.get(), true);
+    for (WinAdapterInfo& entry : outSnap.allAdapters) {
+        if (entry.luidLow == outSnap.displayAdapter.luidLow &&
+            entry.luidHigh == outSnap.displayAdapter.luidHigh) {
+            entry.isDisplayOwner = true;
         }
     }
-    if (!outOutput) return false;
 
     DXGI_OUTPUT_DESC desc{};
     if (FAILED(outOutput->GetDesc(&desc))) return false;
@@ -227,6 +254,18 @@ bool findPrimaryOutput(IDXGIFactory1* factory, ComPtr<IDXGIAdapter1>& outAdapter
 
     outSnap.hasDisplay = true;
     outSnap.monitor = desc.Monitor;
+    outSnap.gdiDeviceName = desc.DeviceName;
+    for (const auto& d : enumerateWindowsDisplays()) {
+        if (d.gdiDeviceName == desc.DeviceName) {
+            outSnap.displayId = d.descriptor.id;
+            break;
+        }
+    }
+    if (outSnap.displayId.empty()) {
+        outSnap.displayId =
+            computeStableDisplayId(outSnap.displayAdapter.luidLow, outSnap.displayAdapter.luidHigh,
+                                   0U, wideToUtf8(desc.DeviceName));
+    }
     outSnap.width = static_cast<uint32_t>(rawW);
     outSnap.height = static_cast<uint32_t>(rawH);
     outSnap.refreshHz = queryMonitorRefreshHz(desc.DeviceName);
@@ -239,11 +278,24 @@ bool findPrimaryOutput(IDXGIFactory1* factory, ComPtr<IDXGIAdapter1>& outAdapter
         if (SUCCEEDED(output6->GetDesc1(&desc1))) {
             if (desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
                 outSnap.colorSpace = CaptureColorSpace::Hdr10PqBt2020;
+                outSnap.hdr10Supported = true;
             } else if (desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
                 outSnap.colorSpace = CaptureColorSpace::ScRgbLinearFp16;
+                outSnap.hdr10Supported = true;
+            } else if (desc1.BitsPerColor >= 10U) {
+                outSnap.hdr10Supported = true;
             }
             if (desc1.MaxLuminance >= 250.0f && desc1.MaxLuminance <= 10000.0f) {
                 outSnap.peakNits = desc1.MaxLuminance;
+                outSnap.masteringMetadata.maxMasteringLuminance =
+                    static_cast<uint32_t>(std::lround(desc1.MaxLuminance * 10000.0f));
+                outSnap.masteringMetadata.maxContentLightLevel = static_cast<uint16_t>(
+                    std::clamp<int>(static_cast<int>(std::lround(desc1.MaxLuminance)), 100, 10000));
+            }
+            if (desc1.MaxFullFrameLuminance >= 100.0f && desc1.MaxFullFrameLuminance <= 10000.0f) {
+                outSnap.masteringMetadata.maxFrameAverageLightLevel =
+                    static_cast<uint16_t>(std::clamp<int>(
+                        static_cast<int>(std::lround(desc1.MaxFullFrameLuminance)), 100, 10000));
             }
         }
     }
@@ -265,7 +317,7 @@ CursorShapeKind cursorKindFromDxgi(UINT type) noexcept {
 
 } // namespace
 
-WinDisplaySnapshot probePrimaryDisplay() {
+WinDisplaySnapshot probeDisplayById(std::string_view targetDisplayId) {
     WinDisplaySnapshot snap;
     const UniqueModule dxgiMod = loadSystem32Dll(L"dxgi.dll");
     if (!dxgiMod) return snap;
@@ -278,9 +330,11 @@ WinDisplaySnapshot probePrimaryDisplay() {
 
     ComPtr<IDXGIAdapter1> adapter;
     ComPtr<IDXGIOutput> output;
-    findPrimaryOutput(factory.get(), adapter, output, snap);
+    findTargetOutput(factory.get(), targetDisplayId, adapter, output, snap);
     return snap;
 }
+
+WinDisplaySnapshot probePrimaryDisplay() { return probeDisplayById({}); }
 
 bool createD3D11DeviceForAdapterLuid(uint32_t luidLow, int32_t luidHigh, UniqueModule& outD3D11Mod,
                                      ComPtr<ID3D11Device>& outDevice,
@@ -335,8 +389,10 @@ bool createD3D11DeviceForAdapterLuid(uint32_t luidLow, int32_t luidHigh, UniqueM
     return false;
 }
 
-bool DxgiCapture::initialize(std::string& errorDetail, int64_t& errorCode) {
+bool DxgiCapture::initialize(std::string& errorDetail, int64_t& errorCode,
+                             std::string_view targetDisplayId) {
     shutdown();
+    targetDisplayId_ = std::string(targetDisplayId);
     dxgiMod_ = loadSystem32Dll(L"dxgi.dll");
     d3d11Mod_ = loadSystem32Dll(L"d3d11.dll");
     if (!dxgiMod_ || !d3d11Mod_) {
@@ -363,7 +419,7 @@ bool DxgiCapture::initialize(std::string& errorDetail, int64_t& errorCode) {
 
     ComPtr<IDXGIAdapter1> adapter;
     ComPtr<IDXGIOutput> output;
-    if (!findPrimaryOutput(factory.get(), adapter, output, display_)) {
+    if (!findTargetOutput(factory.get(), targetDisplayId_, adapter, output, display_)) {
         errorDetail = "no active desktop display found";
         errorCode = static_cast<int64_t>(DXGI_ERROR_NOT_FOUND);
         return false;
@@ -468,7 +524,7 @@ DxgiAcquiredFrame DxgiCapture::acquire(uint32_t timeoutMs) {
         return out;
     }
     if (hr == DXGI_ERROR_ACCESS_LOST) {
-        const WinDisplaySnapshot refreshed = probePrimaryDisplay();
+        const WinDisplaySnapshot refreshed = probeDisplayById(targetDisplayId_);
         const bool geometryChanged =
             refreshed.hasDisplay &&
             (refreshed.width != display_.width || refreshed.height != display_.height ||
@@ -596,7 +652,7 @@ bool DxgiCapture::reacquireDuplication(std::string& errorDetail, int64_t& errorC
     ComPtr<IDXGIAdapter1> adapter;
     ComPtr<IDXGIOutput> output;
     WinDisplaySnapshot refreshed;
-    if (!findPrimaryOutput(factory.get(), adapter, output, refreshed)) {
+    if (!findTargetOutput(factory.get(), targetDisplayId_, adapter, output, refreshed)) {
         errorDetail = "no active desktop display found during reacquire";
         errorCode = static_cast<int64_t>(DXGI_ERROR_NOT_FOUND);
         return false;
@@ -606,9 +662,9 @@ bool DxgiCapture::reacquireDuplication(std::string& errorDetail, int64_t& errorC
 
     if (!device_ || display_.displayAdapter.luidLow != oldLuidLow ||
         display_.displayAdapter.luidHigh != oldLuidHigh) {
-        // Primary display moved to a different GPU adapter: signal device recreation
+        // Target display moved to a different GPU adapter: signal device recreation
         // so the D3D11 device, converter, and encoder rebuild on the new adapter.
-        errorDetail = "primary display adapter changed during reacquire";
+        errorDetail = "target display adapter changed during reacquire";
         errorCode = static_cast<int64_t>(DXGI_ERROR_DEVICE_REMOVED);
         return false;
     }
@@ -623,7 +679,8 @@ bool DxgiCapture::reacquireDuplication(std::string& errorDetail, int64_t& errorC
 }
 
 bool DxgiCapture::recreateDevice(std::string& errorDetail, int64_t& errorCode) {
-    return initialize(errorDetail, errorCode);
+    const std::string savedTarget = targetDisplayId_;
+    return initialize(errorDetail, errorCode, savedTarget);
 }
 
 void DxgiCapture::shutdown() noexcept {
