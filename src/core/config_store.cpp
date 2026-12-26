@@ -91,7 +91,15 @@ bool ConfigStore::allowMouseControl() const noexcept {
     return allowMouseControl_.load(std::memory_order_acquire);
 }
 
+bool ConfigStore::allowScreen() const noexcept {
+    return allowScreen_.load(std::memory_order_acquire);
+}
+
 int ConfigStore::udpPort() const noexcept { return udpPort_.load(std::memory_order_relaxed); }
+
+uint16_t ConfigStore::screenPort() const noexcept {
+    return screenPort_.load(std::memory_order_acquire);
+}
 
 bool ConfigStore::flush(std::chrono::milliseconds deadline) {
     std::unique_lock<TrackedMutex> lk(writeMtx_);
@@ -164,5 +172,7 @@ void ConfigStore::publishHotFields(const Config& cfg) noexcept {
     audioSpeaker_.store(cfg.controllerAudioSpeaker, std::memory_order_relaxed);
     audioHaptics_.store(cfg.controllerAudioHaptics, std::memory_order_relaxed);
     allowMouseControl_.store(cfg.allowMouseControl, std::memory_order_release);
+    allowScreen_.store(cfg.allowScreen, std::memory_order_release);
     udpPort_.store(cfg.udpPort, std::memory_order_relaxed);
+    screenPort_.store(static_cast<uint16_t>(cfg.screenPort), std::memory_order_release);
 }

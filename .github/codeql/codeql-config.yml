@@ -16,3 +16,6 @@ paths-ignore:
   - lib/httplib.h
   - lib/nlohmann/json.hpp
   - lib/libsodium
+  - lib/nvenc/nvEncodeAPI.h
+  - lib/amf
+  - lib/vpl

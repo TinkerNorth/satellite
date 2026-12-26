@@ -170,11 +170,14 @@ SOCKET openReceiverSocket(int port, bool& bindErrorLogged) {
     }
     netDisableUdpConnReset(sock);
 
+    // Every path that binds the port comes here: the start, and each new try while another
+    // program holds it, which takes the port the dashboard says by then.
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(static_cast<uint16_t>(port));
     addr.sin_addr.s_addr = INADDR_ANY;
-    if (bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
+    if (!netClaimPortAlone(sock) ||
+        bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
         if (!bindErrorLogged) {
             logMsg(LogLevel::ERR, "receiver",
                    "Failed to bind UDP port " + std::to_string(port) + "; retrying");
@@ -292,6 +295,7 @@ inline void handleDatagram(SessionService& svc, uint8_t* buf, int n, const socka
         svc.updatePostDecryptV4(token, counter, senderIPv4, senderPort, slotHint, t0);
         dr = dispatchInnerMessage(svc, token, inner.msgType, payload, inner.msgLen);
         g_wire.recordInbound(inner.msgType, dr.handled);
+        if (dr.carriedScreenEpoch) g_wire.recordScreenHeartbeat();
     }
     if (dr.wasGamepadData) recordGamepadLoop(t0, dr.gamepadOk, localMaxUs);
 
@@ -333,6 +337,7 @@ void stopListening(SessionService& svc, ClientAdapter& client, SOCKET sock, std:
     svc.closeAllSessions(CLOSE_REASON_SHUTDOWN);
     client.setSocket(INVALID_SOCKET);
     closesocket(sock);
+    g_listeningPort = 0;
     wakeMaintenance();
     blockingRegion("thread.join");
     reaper.join();
@@ -360,6 +365,7 @@ void receiverThread(SessionService& svc, ClientAdapter& client) {
         }
         client.setSocket(sock);
         g_receiveWake.arm(sock, static_cast<uint16_t>(port));
+        g_listeningPort = static_cast<uint16_t>(port);
         logMsg(LogLevel::INFO, "receiver", "Listening on UDP port " + std::to_string(port));
         g_listening = true;
         notifyListeningStateChanged();

@@ -35,6 +35,7 @@ enum class OutboundMessage : uint8_t {
     HapticAudio,
     MicLed,
     PointerRefused,
+    ScreenState,
     SessionClose,
     Unknown,
 };
@@ -61,7 +62,7 @@ inline constexpr std::array<InboundMessageType, 7> INBOUND_MESSAGES{{
     {MSG_MIC_AUDIO, InboundMessage::MicAudio},
 }};
 
-inline constexpr std::array<OutboundMessageType, 10> OUTBOUND_MESSAGES{{
+inline constexpr std::array<OutboundMessageType, 11> OUTBOUND_MESSAGES{{
     {MSG_HEARTBEAT_ACK, OutboundMessage::HeartbeatAck},
     {MSG_RUMBLE, OutboundMessage::Rumble},
     {MSG_LIGHTBAR, OutboundMessage::Lightbar},
@@ -71,6 +72,7 @@ inline constexpr std::array<OutboundMessageType, 10> OUTBOUND_MESSAGES{{
     {MSG_HAPTIC_AUDIO, OutboundMessage::HapticAudio},
     {MSG_MIC_LED, OutboundMessage::MicLed},
     {MSG_POINTER_REFUSED, OutboundMessage::PointerRefused},
+    {MSG_SCREEN_STATE, OutboundMessage::ScreenState},
     {MSG_SESSION_CLOSE, OutboundMessage::SessionClose},
 }};
 

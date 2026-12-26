@@ -5,6 +5,7 @@
 #include "adapters/client_adapter.h"
 #include "adapters/log_adapter.h"
 #include "app/audio_settings.h"
+#include "app/screen_settings.h"
 #include "core/byte_order.h"
 #include "core/hidmaestro_device_watch.h"
 #include "core/config_effects.h"
@@ -62,6 +63,11 @@
 #include <utility>
 #include <vector>
 
+#include "app/cast_media_bridge.h"
+#include "cast_loopback.h"
+#include "cast_webrtc_peer.h"
+#include "core/role_owned.h"
+#include "screen_host_fixture.h"
 #include "test_util.h"
 
 namespace {
@@ -298,9 +304,11 @@ ControllerDescriptor pad(uint8_t index, uint8_t type, uint16_t caps = 0,
 }
 
 SessionUpsertResult put(SessionService& svc, Dish& dish,
-                        const std::vector<ControllerDescriptor>& pads, bool mouse = false) {
+                        const std::vector<ControllerDescriptor>& pads, bool mouse = false,
+                        bool screen = false) {
     const SessionUpsertResult result =
-        svc.upsertSession(dish.id(), dish.name(), dish.ip(), dish.pairingKey(), pads, mouse);
+        svc.upsertSession(dish.id(), dish.name(), dish.ip(), dish.pairingKey(), pads, mouse,
+                          PROTOCOL_VERSION, screen);
     dish.adopt(result);
     return result;
 }
@@ -654,7 +662,13 @@ class ReceiveDriver {
         if (stream.pointer && tick % TOUCHPAD_EVERY == 0) {
             send(dish, MSG_POINTER, pointerPayload(tick / TOUCHPAD_EVERY));
         }
-        if (tick % HEARTBEAT_EVERY == 0) send(dish, MSG_HEARTBEAT_PING, {});
+        // A client that never reads its epoch: every heartbeat that names one is
+        // answered on this thread.
+        if (tick % HEARTBEAT_EVERY == 0) {
+            send(dish, MSG_HEARTBEAT_PING,
+                 stream.pointer ? std::vector<uint8_t>(HEARTBEAT_SCREEN_EPOCH_BYTES)
+                                : std::vector<uint8_t>{});
+        }
         if (!stream.pads.empty() && tick % BATTERY_EVERY == 0) {
             send(dish, MSG_BATTERY, batteryPayload(0));
         }
@@ -898,6 +912,9 @@ void runTheServiceOnTheMockBackend(LifecycleWatch& watch, const ConfigSandbox& s
     SessionService svc(backend, client, log, deriveSessionKey, &codecs, productionBarrier());
     svc.setAudioPolicy(audioPolicyFromConfig);
     svc.setMousePolicy(mouseControlAllowedFromConfig);
+    satellite::screen::ScreenEpoch screenEpoch;
+    svc.setScreenHost({[] { return HostMediaSupport{true, true, true, true}; },
+                       screenAllowedFromConfig, &screenEpoch, &client});
 
     TEST("mock: the streaming sessions open");
     const std::vector<ControllerDescriptor> padsA{
@@ -910,7 +927,7 @@ void runTheServiceOnTheMockBackend(LifecycleWatch& watch, const ConfigSandbox& s
     EXPECT(openedA.ok);
     EXPECT(openedA.mouseControlGranted);
     EXPECT(put(svc, b, {pad(0, CONTROLLER_TYPE_XBOX)}).ok);
-    const SessionUpsertResult openedP = put(svc, p, {}, true);
+    const SessionUpsertResult openedP = put(svc, p, {}, true, true);
     EXPECT(openedP.ok);
     EXPECT(openedP.mouseControlGranted);
 
@@ -956,6 +973,14 @@ void runTheServiceOnTheMockBackend(LifecycleWatch& watch, const ConfigSandbox& s
             // up; the next round's re-PUT plugs it again, as the dish's
             // reconcile loop would.
             putOrRefuse(svc, l, {pad(0, CONTROLLER_TYPE_XBOX)}, tally);
+
+            g_configStore->update([round](Config& cfg) {
+                cfg.allowScreen = round % 4 != 0;
+                return true;
+            });
+            svc.notifyScreenPolicyChanged();
+            screenEpoch.move();
+            svc.notifyScreenEpochMoved();
             backend.lose(firstPadOf(svc, l));
         },
         [&](uint16_t level) {
@@ -964,6 +989,8 @@ void runTheServiceOnTheMockBackend(LifecycleWatch& watch, const ConfigSandbox& s
             }
         });
     const int vacated = backend.lostUnplugs();
+    TEST("mock: the screen switch moved the viewer's session epoch while it streamed");
+    EXPECT(svc.getSessionView(openedP.connectionId, p.id()).epoch > openedP.epoch);
     svc.closeAllSessions();
 
     expectTheRunReachedEverything("mock", run, true);
@@ -1327,6 +1354,9 @@ void runTheServiceOnTheWindowsBackends(LifecycleWatch& watch) {
         SessionService svc(mux, client, log, deriveSessionKey, &codecs, productionBarrier());
         svc.setAudioPolicy(audioPolicyFromConfig);
         svc.setMousePolicy(mouseControlAllowedFromConfig);
+        satellite::screen::ScreenEpoch screenEpoch;
+        svc.setScreenHost(
+            {[] { return HostMediaSupport{}; }, screenAllowedFromConfig, &screenEpoch, &client});
 
         TEST("windows: the streaming sessions open on both backends");
         EXPECT(put(svc, w1, {pad(0, CONTROLLER_TYPE_XBOX)}, true).ok);
@@ -1686,6 +1716,103 @@ void checkTheDashboardLaw(const lockstats::Snapshot& snap) {
     EXPECT(frame != nullptr && frame->role(ThreadRole::HttpAdmin).acquisitions > 0);
 }
 
+// Two devices, the sound moving between them, loss on the way, an app opened and
+// closed, a TV reached by Cast, the switch, the check and a session's end: every path
+// the screen's threads have.
+void runTheScreen() {
+    using namespace satellite::screen;
+    using namespace satellite::screen::test;
+    const ScopedThreadRole role(ThreadRole::HttpClient);
+    g_configStore->update([](Config& cfg) {
+        cfg.allowScreen = true;
+        cfg.screenPort = 0; // ephemeral port for the test
+        return true;
+    });
+    ScreenHostFixture host({screenAllowedFromConfig, screenPortFromConfig});
+    host.screen.start();
+    host.apps.set({{"playnite", "playnite", "Playnite", true}});
+    ScreenDevice tv(host, "law-tv");
+    ScreenDevice phone(host, "law-phone");
+    TEST("screen law: the picture and the sound reach viewers through loss, and move");
+    EXPECT(tv.play() == ScreenAnswer::Ok && tv.sees(30) && tv.hears());
+    tv.relay->loseDownPercent = 5;
+    const uint32_t seen = tv.viewer->frames;
+    EXPECT(waitUntil([&] { return tv.viewer->frames >= seen + 30; }));
+    EXPECT(phone.ask(phone.request(std::nullopt, SoundTarget::Self)) == ScreenAnswer::Ok);
+    EXPECT(phone.hears());
+    EXPECT(phone.ask(phone.request(PictureTarget::Self, SoundTarget::Picture, "playnite")) ==
+           ScreenAnswer::Ok);
+    EXPECT(phone.sees());
+    host.screen.overview();
+    EXPECT(host.screen.closeApp("law-phone", "playnite") == CloseResult::Ok);
+    host.sessions.closeSessionsForDevice("law-phone", CLOSE_REASON_KICKED);
+    EXPECT(phone.wasTold(EndReason::SessionClosed));
+    EXPECT(waitUntil([&] { return !host.keepAwake.awake; }));
+    EXPECT(host.screen.check().ok());
+    host.cast.set({{4, "cast:4", "TV", "Chromecast"}});
+    EXPECT(waitUntil([&] { return !host.screen.castTargets(0).found.empty(); }));
+    EXPECT(tv.ask(tv.elsewhere(PictureTarget::Cast, SoundTarget::Picture, "cast:4")) ==
+           ScreenAnswer::Ok);
+    host.cast.fail(4, EndReason::ViewerFailed);
+    EXPECT(tv.endedWith() == EndReason::ViewerFailed);
+    g_configStore->update([](Config& cfg) {
+        cfg.allowScreen = false;
+        return true;
+    });
+    host.sessions.notifyScreenPolicyChanged();
+    EXPECT(waitUntil([&] { return host.socket.port() == 0; }));
+}
+
+// The same screen with the real Cast port and real WebRTC media sender: a TV is found
+// and proves what it is, live SRTP video & Opus audio flow over shared UDP 9880 with RTCP
+// feedback, sound is turned off, and the TV is cut off.
+void runTheCastSender() {
+    using namespace satellite::cast;
+    using namespace satellite::cast::test;
+    using namespace satellite::screen;
+    using namespace satellite::screen::test;
+    const ScopedThreadRole starter(ThreadRole::Gui); // it stops the service as well
+    const Keys keys;
+    const uint16_t mdnsPort = quietPort();
+    const auto media = std::make_shared<CastMediaBridge>();
+    CastControl control(loopbackSetup(Proof(keys).anchors(), mdnsPort, media));
+    ScreenHostFixture host({}, {}, &control, media);
+    host.screen.start();
+
+    CastWebRtcPeer peer;
+    Habits habits;
+    habits.offerSdp = peer.offerSdp();
+    habits.onAnswer = [&peer](const std::string& sdp) { peer.onAnswer(sdp); };
+    FakeTv tv(keys, mdnsPort, habits);
+
+    const ScopedThreadRole role(ThreadRole::HttpClient);
+    ScreenDevice phone(host, "law-sender");
+    TEST("cast law: a TV is found, streams live WebRTC video/audio, and is lost");
+    std::vector<CastDevice> found;
+    EXPECT(waitUntil([&] {
+        found = host.screen.castTargets(0).found;
+        return !found.empty();
+    }));
+    if (found.empty()) return;
+    const auto show = [&](SoundTarget sound) {
+        return phone.ask(phone.elsewhere(PictureTarget::Cast, sound, found[0].target)) ==
+               ScreenAnswer::Ok;
+    };
+    EXPECT(show(SoundTarget::Picture));
+    EXPECT(waitUntil([&] {
+        const std::optional<CastPicture> picture = host.screen.overview().castPicture;
+        return picture && picture->standing == CastStanding::Showing &&
+               peer.videoFrames.load() >= 15 && peer.audioPackets.load() >= 10;
+    }));
+    peer.triggerDropAndNack(false);
+    peer.triggerPli();
+    EXPECT(waitUntil([&] { return peer.nackRepaired.load() >= 1; }));
+    EXPECT(show(SoundTarget::None));
+    tv.cutLink();
+    EXPECT(waitUntil([&] { return phone.endedWith() == EndReason::ViewerLost; }));
+    peer.stop();
+}
+
 void expectTheRoleTakesNoLock(const lockstats::Snapshot& snap, ThreadRole role, const char* law,
                               const std::string& name) {
     TEST(name);
@@ -1718,6 +1845,51 @@ void checkTheMicLaw(const lockstats::Snapshot& snap, const RoleCalls& mic) {
     TEST("mic law: the mic worker submitted the decoded audio, and no other thread did");
     EXPECT(mic.by(ThreadRole::Mic) > 0);
     EXPECT_EQ(mic.total(), mic.by(ThreadRole::Mic));
+}
+
+void checkTheScreenLaw(const lockstats::Snapshot& snap) {
+    expectTheRoleTakesNoLock(snap, ThreadRole::ScreenSend, "screen law",
+                             "screen law: the thread that sends the picture takes no lock");
+    expectTheRoleTakesNoLock(snap, ThreadRole::ScreenReceive, "screen law",
+                             "screen law: the thread that hears the viewers takes no lock");
+    expectTheRoleTakesNoLock(snap, ThreadRole::ScreenPicture, "screen law",
+                             "screen law: the Windows picture pipeline thread takes no lock");
+    TEST("screen law: the state is changed by routes and by the worker, under one lock");
+    const lockstats::LockStats* state = snap.find("screen.state");
+    EXPECT(state != nullptr && state->role(ThreadRole::HttpClient).acquisitions > 0);
+    EXPECT(state != nullptr && state->role(ThreadRole::ScreenWorker).acquisitions > 0);
+    TEST("screen law: every call on a port was made, where the blocking law sees what it holds");
+    EXPECT(regionHits(snap, "screen.port") > 0);
+    TEST("screen law: screenPortFromConfig and screenAllowedFromConfig take no config lock on "
+         "ScreenWorker");
+    const lockstats::LockStats* configSnap = snap.find("config.snapshot");
+    EXPECT(configSnap == nullptr || !configSnap->role(ThreadRole::ScreenWorker).touched());
+
+    TEST("screen law: no thread used what one of the lane's threads owns");
+    EXPECT_EQ(satellite::foreignRoleUses.load(), uint64_t{0});
+    TEST("screen law: a use from another role is counted");
+    satellite::RoleOwned<int, ThreadRole::ScreenSend> owned(std::in_place, 1);
+    owned.get() = 2;
+    EXPECT_EQ(satellite::foreignRoleUses.load(), uint64_t{1});
+}
+
+void checkTheCastLaw(const lockstats::Snapshot& snap) {
+    TEST("cast law: the thread that leads the pictures on TVs waits in one place, where the "
+         "blocking law sees what it holds");
+    EXPECT(regionHits(snap, "cast.wait") > 0);
+    TEST("cast law: the screen's worker and that thread leave word for each other under one "
+         "lock, and no route waits for it");
+    const lockstats::LockStats* words = snap.find("cast.control");
+    EXPECT(words != nullptr && words->role(ThreadRole::ScreenWorker).acquisitions > 0);
+    EXPECT(words != nullptr && words->role(ThreadRole::CastControl).acquisitions > 0);
+    EXPECT(words != nullptr && !words->role(ThreadRole::HttpClient).touched());
+    TEST("cast law: cast.media is a leaf lock untouched by hot threads and routes");
+    const lockstats::LockStats* mediaLock = snap.find("cast.media");
+    EXPECT(mediaLock != nullptr && mediaLock->role(ThreadRole::ScreenWorker).acquisitions > 0);
+    EXPECT(mediaLock != nullptr && mediaLock->role(ThreadRole::CastControl).acquisitions > 0);
+    EXPECT(mediaLock != nullptr && !mediaLock->role(ThreadRole::ScreenSend).touched());
+    EXPECT(mediaLock != nullptr && !mediaLock->role(ThreadRole::ScreenReceive).touched());
+    EXPECT(mediaLock != nullptr && !mediaLock->role(ThreadRole::HttpClient).touched());
 }
 
 #ifdef _WIN32
@@ -1834,12 +2006,17 @@ int main() {
         timeBeginPeriod(1);
 #endif
         runTheServiceOnTheMockBackend(watch, sandbox, calls);
+        runTheScreen();
+        runTheCastSender();
 #ifdef _WIN32
         runTheServiceOnTheWindowsBackends(watch);
         runTheTrayOnItsGuiThread();
         timeEndPeriod(1);
 #endif
         g_configStore.reset();
+        TEST("screen settings: null config store falls back safely");
+        EXPECT(!screenAllowedFromConfig());
+        EXPECT_EQ(screenPortFromConfig(), static_cast<uint16_t>(DEFAULT_SCREEN_PORT));
         logWriter().stop();
         const lockstats::Snapshot snap = lockstats::snapshot();
         report(snap);
@@ -1854,6 +2031,8 @@ int main() {
         checkTheLoggerLaw(snap);
         checkThePointerLaw(snap, calls.mouse);
         checkTheMicLaw(snap, calls.mic);
+        checkTheScreenLaw(snap);
+        checkTheCastLaw(snap);
 #ifdef _WIN32
         checkTheTrayLaw();
 #endif

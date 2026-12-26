@@ -29,7 +29,11 @@
 #include "adapters/log_adapter.h"
 #include "adapters/crash_adapter.h"
 #include "adapters/audio/opus_codec.h"
+#include "adapters/screen/gf_kernel.h"
 #include "app/audio_settings.h"
+#include "app/cast_host.h"
+#include "app/screen_host.h"
+#include "app/screen_settings.h"
 
 #include "core/gamepad_backend.h"
 #include "core/gamepad_mux.h"
@@ -404,6 +408,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
         logMsg(LogLevel::WARN, "pointer", detail);
     };
     ClientAdapter clientAdapter;
+    satellite::screen::ScreenEpoch screenEpoch(screenEpochStart());
     // Controller audio's Opus codec, injected for the same reason as the key
     // deriver above: the core owns the stream shapes, not the library that
     // codes them. Stateless and scoped to main, so it outlives the service.
@@ -413,6 +418,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
                        processbarrier::flushWriteBuffers);
     svc.setAudioPolicy(audioPolicyFromConfig);
     svc.setMousePolicy(mouseControlAllowedFromConfig);
+    auto castMedia = std::make_shared<satellite::cast::CastMediaBridge>();
+    const satellite::screen::ScreenHostPorts screenPorts =
+        satellite::screen::ScreenHostPorts::forThisRun(
+            satellite::cast::castPort(SATELLITE_VERSION, castMedia), &logAdapter);
+    satellite::screen::ScreenService screen(
+        screenPorts.refs(), {screenAllowedFromConfig, screenPortFromConfig}, svc, screenEpoch,
+        logAdapter, satellite::screen::fastestGfKernel().multiplyAdd, {}, castMedia);
+    svc.setScreenHost({[&screen] { return screen.mediaSupport(); }, screenAllowedFromConfig,
+                       &screenEpoch, &clientAdapter, &screen});
     svc.setSessionWakeCallback(wakeMaintenance);
     svc.setBackendFailureCallback(invalidateBackendStatusCache);
     svc.setActivePadsCallback([&highResTimer](int activePads) {
@@ -446,7 +460,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
         onUpdateStatus(updateToastGate, snap);
     });
 
-    TrayServices trayServices{updateService, svc};
+    g_webDir = getExeDir() + "\\web";
+    satellite::tray::TrayScreen trayScreen(
+        screen, satellite::tray::loadScreenWords(g_webDir, systemLanguages(),
+                                                 satellite::tray::MenuCase::Sentence));
+    TrayServices trayServices{updateService, svc, trayScreen};
     g_hwnd = createTrayWindow(hInst, trayServices);
     HPOWERNOTIFY powerNotify =
         RegisterSuspendResumeNotification(g_hwnd, DEVICE_NOTIFY_WINDOW_HANDLE);
@@ -461,8 +479,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
     // Jump list must come after AUMID + COM init; CommitList is idempotent.
     shell_integration::refreshJumpList();
 
-    g_webDir = getExeDir() + "\\web";
-
     updateService.start(); // spawns worker + timer threads internally
 
     ControllerDbAdapter controllerDbAdapter(g_webDir + "\\controllers\\v1",
@@ -475,8 +491,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
     // The routes and the servers they are registered on, here for the whole
     // run: the server threads are joined before any of these goes.
     PinRotation pins;
-    const RouteServices services{svc, pins, &updateService, &controllerDb};
+    const RouteServices services{svc, pins, &updateService, &controllerDb, &screen};
     HttpServers servers;
+    screen.setChangeCallback(notifyScreenChangedWindows);
+    screen.start();
     openClientServer(servers);
     g_addrWatcherStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     Workers workers = startWorkers(svc, clientAdapter, servers, services);
@@ -488,6 +506,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
     if (powerNotify != nullptr) UnregisterSuspendResumeNotification(powerNotify);
     stopServers(servers, updateService);
     joinWorkers(workers);
+    screen.stop();
     if (g_addrWatcherStopEvent != nullptr) {
         CloseHandle(g_addrWatcherStopEvent);
         g_addrWatcherStopEvent = nullptr;

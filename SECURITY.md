@@ -54,11 +54,39 @@ In scope:
 
 - All six repos above.
 - Release artifacts attached to GitHub Releases for any of the six repos.
-- The wire protocol (protocol 5; the single source of truth is
+- The wire protocol (protocol 6; the single source of truth is
   [`docs/contract.md`](docs/contract.md)): the HTTPS `:9443` control plane
   (TOFU-pinned self-signed TLS, HMAC proof-of-key headers, declarative
   session PUT) and the UDP `:9876` data plane (ChaCha20-Poly1305-IETF under
   per-session HKDF keys, per-direction counters, replay guard).
+- The media lane on UDP `:9880`, bound only while the operator allows the
+  screen and this PC can show it. The operator's check and a new port in the
+  settings open it for a moment, send nothing and close it. No other program
+  can hold the port next to Satellite: on Windows, where that has to be asked
+  for, the socket asks for it.
+  A port that is taken is not offered. Each stream has its own two keys, one per
+  direction, from the device's pairing key and a random salt per stream; they
+  are never the session's keys. One thread numbers and seals everything a
+  stream sends, so a nonce is never used twice under a key. A datagram is read
+  only after its stream id, its replay window and its tag were checked, and
+  what fails is counted and dropped with no answer. Picture, sound and every
+  answer go only to an address that proved it receives: it returned the
+  unguessable token of a probe that was sent to it in the last two seconds,
+  inside a sealed datagram. So neither a forged or replayed datagram, nor a genuine one sent on
+  from another address, nor a paired device that forges its own source address
+  can turn a stream on somebody else. Before the proof the only thing sent is a
+  probe of 40 bytes: to the address the authenticated request came from, for 5
+  seconds, and to any other address never more bytes than an authenticated
+  datagram brought from it, so the lane is no use for amplification. Someone who
+  can read and send on the path itself can still pass on the sealed datagrams, as
+  any router does, and can stop them. A stream needs a paired
+  device with a session that was granted the screen, and ends with it. A picture
+  that such a device sends to a Cast device is sent by the PC and outlives the
+  session; it stops when the operator stops it, kicks or unpairs the device
+  that sent it, or turns the screen off. Before the PC starts anything on a Cast
+  device it makes the device prove itself (see "Cast devices"), and then sends
+  WebRTC media over the same UDP `:9880` socket (demuxed per RFC 7983 from native
+  streams whose stream ids have their top two bits set).
 - The pairing flow (PIN paths A/B on `:9443`) + the loopback-only admin
   HTTP/SSE web UI exposed by `satellite`.
 
@@ -139,6 +167,88 @@ PINs gate the LAN-facing pairing flow and are hardened accordingly:
   after 5 failed guesses, so the 4-digit space is not online-brute-forceable.
 - The rotating PINs are echoed only on the loopback-bound admin surface
   (dashboard SSE / status endpoint), never on the LAN-facing client API.
+
+---
+
+## Cast devices
+
+A paired device can ask Satellite to show the PC's screen on a Cast device, and
+any machine on the network can say that it is the living room TV. So on every
+connection, before anything else, Satellite makes the device prove that it is a
+genuine Cast device: Google's Cast device authentication, which Chrome asks for
+too. A device that fails is sent the challenge, an answer if it asks for a sign of
+life, and nothing else. Nothing is started on it, no offer is taken from it, the
+picture ends with `viewerFailed`, and the operator reads which device it was. No
+setting turns the check off, and nobody is asked whether to go on without it. The
+check needs no server: Satellite carries Google's three certificates
+(`src/net/cast_roots.cpp`).
+
+**What it proves.** Whoever is at the other end of this very connection has a key
+that Google's authorities certified for a Cast device that can show a picture, and
+that key is on no list of revoked ones Satellite knows. The signature covers the
+connection's own certificate, so a machine that hands on the answer a genuine device
+gave on another connection does not pass.
+
+**What it does not prove.** Which device it is. A genuine Cast device on this
+network is still any genuine Cast device on this network. Its name and its model are
+what it says of itself, and the person picks it by name: a Cast device somebody
+brought along, given the name of yours, passes. The check says nothing either about
+who can see the TV.
+
+The rules, and where each was read. `cast/` is
+[openscreen](https://github.com/chromium/openscreen) at `dd93959`, and `providers/cast/`
+is `components/media_router/common/providers/cast/` in
+[Chromium](https://github.com/chromium/chromium) at `4d1ae85`. The code is Satellite's
+own (`src/core/cast/device_auth.cpp`, `src/net/cast_certificates.cpp`,
+`src/net/cast_device_auth.cpp`).
+
+| Rule | Read in |
+|---|---|
+| The challenge is 16 random bytes, new for each connection, and the first thing said on it | `cast/sender/channel/cast_auth_util.cc`, `message_util.cc`, `sender_socket_factory.cc` |
+| The answer is one message that can be read whole, reports no error and has a signature and a certificate. A certificate in it that cannot be read refuses all of it | `cast_auth_util.cc`, `cast/common/channel/proto/cast_channel.proto`; `providers/cast/certificate/cast_cert_validator.cc` |
+| The signature is RSASSA-PKCS1-v1_5, by the key in the device's certificate, over the challenge followed by the certificate of this connection. With SHA-256, or with SHA-1, which Chrome and openscreen take as well | `cast_auth_util.cc`, `cast/common/certificate/cast_cert_validator.cc` |
+| The answer repeats the challenge. Chrome only counts an answer that does not; Satellite refuses it | `cast_auth_util.cc`; `providers/cast/channel/cast_auth_util.cc` |
+| The connection's certificate is one the device made for itself. Nobody vouches for it but the signature, so its dates are the signature's: it is valid now, and for no more than four days from now | `cast_auth_util.cc` |
+| The device's certificate leads to Cast Root CA or Eureka Root CA, through others the device sent, in any order; through three at most, which is Satellite's bound | `cast/common/certificate/boringssl_trust_store.cc`; `providers/cast/certificate/cast_trust_store.cc` |
+| Each certificate on the way has an RSA key of 2,048 bits or more, is signed by the next, is valid now, may be used by a client, and has no critical extension Satellite does not know. The device's own may sign, and names the device | both validators |
+| Each authority says that it is one and may sign certificates, and its limits on the length of the way and on names hold. The dates of the two roots themselves do not count | both validators and trust stores |
+| A way that ran out is judged as of a week before the first certificate on it ended, when each was made for more than five years, for up to fifteen years after the device's own ended. Nothing can renew these devices: an authority above the second-generation Chromecast ended on 2025-03-09. A revocation counts as of now all the same | both validators |
+| A device that is certified to play sound and nothing else is refused | `cast/common/certificate/cast_cert_validator.cc` |
+| A revoked key or serial number anywhere on the way refuses the device. Two lists count: the one Google signed for Chrome, which Satellite carries and applies for good, and the one the device sends, when Google signed it and it is in force. A device that sends none, or one that is not good, is judged by the first alone; openscreen asks for none either | `cast/common/certificate/cast_crl.cc`; `providers/cast/certificate/cast_crl.cc`, `cast_fallback_crl.h` |
+| The certificate that was judged stays the connection's: no renegotiation, and no session taken up again | Satellite's own rule |
+
+A build whose version ends in `-dev` takes one authority more, the certificate in the
+file that `SATELLITE_CAST_DEV_ROOT` names, so that a developer's stand-in device can be
+used. A release does not read the variable; `test_cast_development` holds it to that.
+
+### Cast WebRTC media transport
+
+Once device authentication passes and the receiver sends an SDP offer, Satellite
+establishes a lean WebRTC media session over the shared screen UDP port without linking
+a third-party WebRTC or SCTP library:
+
+- **Ephemeral DTLS identity:** each Cast stream generates a fresh ECDSA P-256 key pair
+  and self-signed certificate in memory (`src/net/dtls_transport.cpp`); the private key
+  is never written to disk or reused across streams.
+- **Constant-time peer fingerprint verification:** Satellite runs DTLS passively
+  (`a=setup:passive`) over OpenSSL memory BIOs on `ScreenWorker`, requires a peer
+  certificate, and compares its SHA-256 digest against the offer's `a=fingerprint:sha-256`
+  in constant time before marking the transport established or exporting keys.
+- **RFC 5764 SRTP key export and hygiene:** keying material is exported via
+  `EXTRACTOR-dtls_srtp` for `SRTP_AEAD_AES_128_GCM`, `SRTP_AEAD_AES_256_GCM`, or
+  `SRTP_AES128_CM_SHA1_80`; intermediate key buffers and session salts are wiped with
+  `OPENSSL_cleanse`.
+- **ICE-lite nomination and RFC 7675 consent:** only STUN Binding requests carrying a
+  valid `MESSAGE-INTEGRITY` (HMAC-SHA1 over the negotiated ICE password) and
+  `FINGERPRINT` are answered, and non-STUN datagrams (DTLS and SRTCP) are refused unless
+  their source address matches the ICE-nominated peer. If valid STUN checks stop for 30 s,
+  the stream is dropped.
+- **SRTP/SRTCP replay and nonce protection:** same-SSRC NACK retransmissions resend the
+  exact already-protected SRTP bytes (RFC 7714 §9.1) so an AES-GCM `(SSRC, ROC, seq)`
+  nonce is never reused with modified AAD; outbound SRTCP refuses 31-bit index wrap;
+  inbound SRTP and SRTCP enforce a per-SSRC 16,384-packet replay window. All four Cast media wire parsers
+  (`fuzz_webrtc_sdp`, `fuzz_stun_wire`, `fuzz_rtcp_wire`, `fuzz_srtp_unprotect`) run in
+  the Linux libFuzzer CI job.
 
 ---
 

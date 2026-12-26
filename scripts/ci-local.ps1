@@ -81,6 +81,15 @@ if (Have 'bash') {
     if ($LASTEXITCODE -ne 0) { throw 'version consistency failed' }
 }
 
+Step 'Screen vectors match their reference (version-consistency.yml)'
+# "python" is Windows' own name for it; MSYS2 installs both.
+$python = Get-Command python3, python -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $python) { [void](Have 'python') }
+else {
+    & $python.Source -I tools/screen-reference/screen_reference.py --check
+    if ($LASTEXITCODE -ne 0) { throw 'screen vectors differ from their reference' }
+}
+
 Step 'Vendored components <= 90 days old (security.yml)'
 if (Have 'bash') {
     & bash scripts/check-vendored-freshness.sh

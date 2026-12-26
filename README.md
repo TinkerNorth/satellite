@@ -1,6 +1,6 @@
 # Satellite
 
-Satellite runs on your gaming PC and lets the Dish apps on your phone, tablet or other computer act as wireless controllers for it.
+Satellite runs on your gaming PC and lets the Dish apps on your phone, tablet or other computer act as wireless controllers for it. If you allow it, it also sends them the PC's screen and sound.
 
 Dish is made of two parts. The Dish apps run on the device that holds your controller, or that is the controller: Dish for Android, Dish for iOS, Dish for macOS, Dish for Windows and Dish for Linux. Satellite is the small server on the PC you play on, and it makes each Dish controller look to your games like a controller plugged into that PC. You need one of each. Everything is free and open source, the website is [dish.tinkernorth.com](https://dish.tinkernorth.com), and I maintain all of it on my own.
 
@@ -91,7 +91,7 @@ Games that vibrate a DualSense through Sony's own library send that vibration as
 
 Each controller card on the dashboard has a Test button. It sends that controller a short rumble, a white light bar, the first player LED and a light trigger resistance, each only where the controller has it, then puts back whatever the game had set after two seconds. The card also shows the last thing the game sent to that controller and when, so between the two you can tell whether a missing rumble starts in the game or further along.
 
-Satellite doesn't stream video. If you stream your games with Moonlight from Sunshine or Apollo, Satellite runs beside it and carries the controller. Dish for Android can also be a controller for a Sunshine, Apollo or Wolf host directly, without Satellite.
+Satellite can also send the PC's screen and sound to a Dish app that can play them, and start Steam Big Picture or Playnite from there. This is off until you turn on Allow screen and sound under Settings, Screen and sound, and that card says what your PC can do. On Linux it can't do this yet. If you'd rather stream your games with Moonlight from Sunshine or Apollo, Satellite runs beside it and carries the controller. Dish for Android can also be a controller for a Sunshine, Apollo or Wolf host directly, without Satellite.
 
 ## Requirements
 
@@ -101,7 +101,7 @@ Because the firewall rules leave public networks out, Dish can't find the PC whi
 
 Linux: an x86_64 machine with the kernel's `uinput` module, which every mainline kernel has. The .deb is built on Debian 13, the .rpm on Fedora. The tray icon uses AppIndicator, so stock GNOME shows no icon without its AppIndicator extension; the dashboard at http://localhost:9877 works either way.
 
-Network: the PC and the Dish device on the same local network. Satellite listens on UDP 9876 for input, TCP 9443 for pairing, UDP 5353 for discovery (mDNS) and UDP 9879 for an older discovery beacon. The dashboard on port 9877 answers only on the PC itself.
+Network: the PC and the Dish device on the same local network. Satellite listens on UDP 9876 for input, TCP 9443 for pairing, UDP 5353 for discovery (mDNS) and UDP 9879 for an older discovery beacon. While you allow the screen, UDP 9880 carries it and the sound. The dashboard on port 9877 answers only on the PC itself.
 
 macOS: not supported. Creating a virtual controller on a Mac needs an entitlement from Apple that no Satellite build has. The release page carries a macOS build, but it is a stub: it runs the dashboard, creates no controllers, and needs Homebrew's libsodium, OpenSSL and opus installed to start.
 
@@ -117,7 +117,7 @@ On Windows, `Get-FileHash .\SatelliteSetup.exe` in PowerShell gives the hash to 
 
 The Windows installer is not code-signed yet. I don't have a certificate, so 2.5.0 ships unsigned (the versioned copy on the release page is named `SatelliteSetup-2.5.0-unsigned.exe`), and SmartScreen will say the publisher is unknown. The checksum and its signature are how you can tell it came from this repository's release.
 
-Satellite works on your own network and has no account, no analytics and no ads. Three things can leave your PC, and each has a switch in Settings: a daily check for a new version against GitHub, a check for a newer controller database at dish.tinkernorth.com, and, if Satellite crashes, one crash report to Sentry. Crash reports are off by default (opt-in), and the Windows installer asks about them and the update check. Controller input and audio never leave your network. The diagnostics file on the Diagnostics page is something you save and send yourself; Satellite never sends it. [PRIVACY.md](PRIVACY.md) says exactly what is stored and sent.
+Satellite works on your own network and has no account, no analytics and no ads. It sends three things to the internet, and each has a switch in Settings: a daily check for a new version against GitHub, a check for a newer controller database at dish.tinkernorth.com, and, if Satellite crashes, one crash report to Sentry. Crash reports are off by default (opt-in), and the Windows installer asks about them and the update check. Controller input and audio never leave your network. The PC's screen and sound go straight to a device you've paired, encrypted, only while you allow it, and nothing is recorded. The diagnostics file on the Diagnostics page is something you save and send yourself; Satellite never sends it. [PRIVACY.md](PRIVACY.md) says exactly what is stored and sent.
 
 Satellite is licensed under the GNU Lesser General Public License v3.0 or later ([LICENSE](LICENSE), with [COPYING.GPL3](COPYING.GPL3)). The third-party components and their licences are in [THIRD_PARTY.md](THIRD_PARTY.md).
 

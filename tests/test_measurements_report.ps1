@@ -15,7 +15,7 @@ $script:pass = 0
 $script:fail = 0
 $script:current = ''
 $utf8 = New-Object System.Text.UTF8Encoding($false)
-$scenarioIds = @('S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7', 'S8')
+$scenarioIds = @('S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7', 'S8', 'S9')
 $targets = @('bench_frame_path', 'bench_frame_path_lockstats')
 $backends = @('mock', 'vigem')
 
@@ -248,7 +248,7 @@ function TestReadBenchFile {
         $run = Read-BenchFile (Join-Path $dir 'bench_frame_path-mock.json')
         ExpectEq $run.Target 'bench_frame_path' 'target'
         ExpectEq $run.Variant 'default' 'variant'
-        ExpectEq $run.Rows.Count 15 'S1 has dish A alone, S2 to S8 have both dishes'
+        ExpectEq $run.Rows.Count 17 'S1 has dish A alone, S2 to S9 have both dishes'
         ExpectEq $run.Locks.Count 0 'no lock rows without the stats build'
         ExpectEq $run.Cpu 'Test CPU 9000' 'cpu'
         ExpectEq $run.Rows[0].plugMs 500 'every row carries the plug of its run'
@@ -327,7 +327,7 @@ function TestMerge {
         ExpectEq $merged.schema 2 'schema'
         ExpectEq $merged.version '9.9.9' 'version'
         ExpectEq $merged.sources.Count 8 'eight sources'
-        ExpectEq $merged.latency.Count 68 '4 default runs of 15 rows plus 4 mic runs of 2 rows'
+        ExpectEq $merged.latency.Count 76 '4 default runs of 17 rows plus 4 mic runs of 2 rows'
         ExpectEq $merged.locks.Count 24 '2 stats runs of 9 default lock rows plus 2 of 3 mic lock rows'
         ExpectEq $merged.machine.cpu 'Test CPU 9000' 'machine'
         ExpectEq $merged.settings.micHz 50 'settings come from a default run'
@@ -356,7 +356,7 @@ function TestGate {
         $gate = Get-StallGate $rows 0.5 $true
         ExpectEq $gate.passed $true 'passed'
         ExpectEq $gate.failures.Count 0 'no failures'
-        ExpectEq $gate.results.Count 24 '4 runs x S4..S8 plus 4 mic runs x S6'
+        ExpectEq $gate.results.Count 28 '4 runs x S4..S9 plus 4 mic runs x S6'
         ExpectEq $gate.runs.Count 8 'one summary for each of the 8 runs'
         ExpectEq $gate.results[0].plugMs 500 'the plug of the run'
         ExpectEq $gate.results[0].limitMs 250 'half of it'
@@ -464,7 +464,7 @@ function TestGate {
         ExpectEq $gate.passed $false 'failed'
         ExpectEq $gate.failures.Count 1 'one failure'
         Expect ($gate.failures[0] -like 'bench_frame_path mock default ran with a plug of 0 ms*') 'says why'
-        ExpectEq $gate.results.Count 19 'the other 19 results are still there'
+        ExpectEq $gate.results.Count 22 'the other 22 results are still there'
 
         Test 'Get-StallGate: the fraction moves the limit'
         $half = @{ (ChangeKey 'bench_frame_path' 'mock' 50 'S4' 'A') = @{ longestGapMs = 300.0 } }
@@ -705,7 +705,7 @@ function TestMarkdown {
         Expect ($md -like '*| run | mode | longest gap with a PUT ms | limit ms | runner noise floor ms |*') 'gate table headers'
         Expect ($md -like '*| bench_frame_path | mock | 0.200 (S4) | 250 | 0.200 (S2) |*') 'a gate row, with the runner noise floor beside it'
         Expect ($md -like '*| bench_frame_path (mic 1000 Hz) | vigem | 0.200 (S6) | 250 | - |*') 'a mic run has no floor'
-        Expect ($md -like '*## Lock law gate*PASS: the Receive, Pointer and Mic roles took no lock in any scenario (24 lock rows checked).*') 'lock gate verdict'
+        Expect ($md -like '*## Lock law gate*PASS: the Receive, Pointer, Mic, ScreenSend and ScreenReceive roles took no lock in any scenario (24 lock rows checked).*') 'lock gate verdict'
         Expect ($md -like '*No earlier release carries measurements*') 'no previous release'
         Expect ($md -like '*| scenario | mode | rate Hz | frames | p50 us | p99 us | p99.9 us | max us | over 1 ms | longest gap ms | drops |*') 'latency headers'
         Expect ($md -like '*| S5 | vigem | 8000 | 24000 | 15.4 | 15.9 | 17.7 | 60.5 | 0 | 0.200 | 0 |*') 'a latency row'
@@ -719,10 +719,10 @@ function TestMarkdown {
         Expect ($md -like '*simulated 15 us driver submit and a 500 ms plug*') 'the settings in words'
         Expect ($md -like '*- **Added latency per input** (vigem adapter path, S2 at 8000 Hz): 15.4 us at the median and 15.9 us at the 99th percentile, and the best of 3 reps puts the 99.9th percentile at 17.4 us. The median is 0.4% of a 240 Hz frame and 0.1% of a 60 Hz frame.*') 'added latency line'
         Expect ($md -like '*- **Input cadence:** 8000 updates a second sustained for 3 s with 0 drops.*') 'cadence line'
-        Expect ($md -like '*- **While another player connects** (S4 to S8, both adapters): the first player''s input paused at most 0.200 ms (mock S4), 4.8% of a 240 Hz frame and 1.2% of a 60 Hz frame; the worst single rep across those scenarios was 0.250 ms. A receive thread that waited out the plug would pause 500 ms, 30.0 frames at 60 Hz.*') 'connect pause line'
+        Expect ($md -like '*- **While another player connects** (S4 to S9, both adapters): the first player''s input paused at most 0.200 ms (mock S4), 4.8% of a 240 Hz frame and 1.2% of a 60 Hz frame; the worst single rep across those scenarios was 0.250 ms. A receive thread that waited out the plug would pause 500 ms, 30.0 frames at 60 Hz.*') 'connect pause line'
         Expect ($md -like '*- **Runner noise floor:** with no plug in play the runner itself paused the harness up to 0.200 ms (mock S2); a gap under that line is the machine, not Satellite.*') 'noise floor line'
         Expect ($md -like '*## What we hold ourselves to*') 'lock heading'
-        Expect ($md -like '*- **Locks on the input path:** 0. The Receive, Pointer and Mic threads acquired that many locks across 24 lock rows (lock law gate PASS).*') 'locks line'
+        Expect ($md -like '*- **Locks on the input path:** 0. The Receive, Pointer, Mic, ScreenSend and ScreenReceive threads acquired that many locks across 24 lock rows (lock law gate PASS).*') 'locks line'
         Expect ($md -like '*- **Longest hold of a short lock:** 60.7 us, config.write by ConfigSaver in mock S6.*') 'longest short hold line'
         Expect ($md -like '*- **Longest hold of a transaction lock, held across the plug by design:** 515.3 ms, service.topology by HttpClient in mock S6, for a 500 ms plug.*') 'transaction hold line'
         Expect ($md -like '*- **Longest wait for a lock by any thread:** 4.5 us, ConfigSaver on config.write in mock S6.*') 'longest wait line'
@@ -738,7 +738,7 @@ function TestMarkdown {
         ExpectEq $json.headline.inputCost.bestP999Us 17.4 'headline best p99.9 in the JSON'
         ExpectEq $json.headline.connectPause.worstAcrossRepsMs 0.25 'headline worst rep gap in the JSON'
         ExpectEq $json.headline.locks.inputPathAcquisitions 0 'headline input-path acquisitions'
-        ExpectEq @($json.reps).Count (4 * 15 * 3 + 4 * 2 * 3) 'rep rows kept: 15 rows times 3 reps in each default run, 2 rows times 3 in each mic run'
+        ExpectEq @($json.reps).Count (4 * 17 * 3 + 4 * 2 * 3) 'rep rows kept: 17 rows times 3 reps in each default run, 2 rows times 3 in each mic run'
 
         Test 'bench files without per-rep rows still report, with the reported rep standing alone'
         WriteFullSet (Join-Path $dir 'single') @{ noReps = $true }
@@ -751,7 +751,7 @@ function TestMarkdown {
 
         Test 'the dish A table keeps scenario order, mock before vigem, the mic variant last'
         $order = [regex]::Matches($md, '(?m)^\| (S\d(?: \(mic 1000 Hz\))?) \| (mock|vigem) \| \d+ \| 24000|^\| (S1) \| (mock|vigem) \| 1000 \|') | ForEach-Object { ($_.Value -split '\|')[1].Trim() + ' ' + ($_.Value -split '\|')[2].Trim() }
-        ExpectEq ($order -join ',') 'S1 mock,S1 vigem,S2 mock,S2 vigem,S3 mock,S3 vigem,S4 mock,S4 vigem,S5 mock,S5 vigem,S6 mock,S6 vigem,S7 mock,S7 vigem,S8 mock,S8 vigem,S6 (mic 1000 Hz) mock,S6 (mic 1000 Hz) vigem' 'row order'
+        ExpectEq ($order -join ',') 'S1 mock,S1 vigem,S2 mock,S2 vigem,S3 mock,S3 vigem,S4 mock,S4 vigem,S5 mock,S5 vigem,S6 mock,S6 vigem,S7 mock,S7 vigem,S8 mock,S8 vigem,S9 mock,S9 vigem,S6 (mic 1000 Hz) mock,S6 (mic 1000 Hz) vigem' 'row order'
 
         Test 'with a previous release the table gains its two columns and the note names it'
         $previousDoc = New-Measurements @(Read-BenchDirectory $in) '9.9.8' '' 'then'
@@ -784,7 +784,7 @@ function TestMarkdown {
         ExpectEq $code 1 'exit code'
         $md = [IO.File]::ReadAllText((Join-Path $dir 'out4\measurements-9.9.9.md'))
         Expect ($md -like '*PASS: dish A''s longest gap stays under half of the plug*') 'the stall gate still passes'
-        Expect ($md -like '*FAIL: the Receive, Pointer and Mic roles must take no lock in any scenario.*') 'verdict'
+        Expect ($md -like '*FAIL: the Receive, Pointer, Mic, ScreenSend and ScreenReceive roles must take no lock in any scenario.*') 'verdict'
         Expect ($md -like '*- bench_frame_path_lockstats vigem default S7: the Receive role acquired service.state 3 times*') 'bullet'
         $json = ReadJson (Join-Path $dir 'out4\measurements-9.9.9.json')
         ExpectEq $json.lockGate.passed $false 'lockGate.passed'
@@ -816,7 +816,7 @@ function TestOutputFiles {
         ExpectEq $json.lockGate.passed $true 'lock gate'
         ExpectEq $json.lockGate.checked 24 'lock rows checked'
         ExpectEq $json.latency[0].plugMs 500 'each row carries its plug'
-        ExpectEq $json.latency.Count 68 'rows'
+        ExpectEq $json.latency.Count 76 'rows'
         ExpectEq $json.locks.Count 24 'lock rows'
         ExpectEq $json.trend.warnings.Count 0 'trend recorded'
         Expect (([IO.File]::ReadAllBytes((Join-Path $dir 'nested\out\measurements-2.1.9.json')))[0] -ne 0xEF) 'no byte order mark'
@@ -988,9 +988,9 @@ function TestRealBenchSchema {
             $run = Read-BenchFile $json
             ExpectEq $run.Target $target 'target from the lockStats flag'
             ExpectEq $run.Variant 'default' 'variant from micHz'
-            ExpectEq $run.Rows.Count 30 'S1 once and S2 to S8 for two dishes, on each of the two smoke backends'
+            ExpectEq $run.Rows.Count 34 'S1 once and S2 to S9 for two dishes, on each of the two smoke backends'
             $mockGate = @($run.Rows | Where-Object { $_.dish -eq 'A' -and $_.backend -eq 'mock' -and $_.scenario -in $StallScenarios })
-            ExpectEq $mockGate.Count 5 'every PUT scenario has a dish A row'
+            ExpectEq $mockGate.Count 6 'S4 to S9, every scenario with a PUT, have a dish A row'
             Expect (@($run.Rows | Where-Object { $_.longestGapMs -le 0 -or $_.p999Us -le 0 }).Count -eq 0) 'every figure the report reads is filled in'
             $wantLocks = $target -eq 'bench_frame_path_lockstats'
             ExpectEq ($run.Locks.Count -gt 0) $wantLocks 'lock rows exist exactly in the stats build'

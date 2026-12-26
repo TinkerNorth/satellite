@@ -69,6 +69,9 @@ constexpr std::uint32_t loadLe32(const std::uint8_t* p) noexcept {
 constexpr std::uint32_t loadBe32(const std::uint8_t* p) noexcept {
     return (u32(p[0]) << 24U) | (u32(p[1]) << 16U) | (u32(p[2]) << 8U) | u32(p[3]);
 }
+constexpr std::uint64_t loadBe64(const std::uint8_t* p) noexcept {
+    return (u64(loadBe32(p)) << 32U) | u64(loadBe32(p + 4));
+}
 
 // Two 12-bit fields packed into three bytes, as HID touch points and the Switch sticks carry
 // them: the low field is p[0] with the low nibble of p[1] above it, the high field the high
@@ -93,6 +96,10 @@ constexpr void storeLe32(std::uint8_t* p, std::uint32_t v) noexcept {
 }
 constexpr void storeBe32(std::uint8_t* p, std::uint32_t v) noexcept {
     for (unsigned i = 0; i < 4U; ++i) { p[i] = byteOf(v, 3U - i); }
+}
+constexpr void storeBe64(std::uint8_t* p, std::uint64_t v) noexcept {
+    storeBe32(p, static_cast<std::uint32_t>(v >> 32U));
+    storeBe32(p + 4, static_cast<std::uint32_t>(v & 0xFFFFFFFFU));
 }
 
 constexpr std::int16_t asInt16(std::uint16_t v) noexcept { return std::bit_cast<std::int16_t>(v); }

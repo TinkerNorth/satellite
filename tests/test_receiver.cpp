@@ -599,6 +599,41 @@ static void test_dispatch_pointer_v5_zeroPadSession() {
     EXPECT_EQ(gp.lastRelWheel, 120);
 }
 
+static void test_dispatch_heartbeatReadByLength() {
+    TEST("dispatchInnerMessage: HEARTBEAT is read by length, and any length is a heartbeat");
+    StubGamepad gp;
+    StubClient cl;
+    StubLog lg;
+    SessionService svc(gp, cl, lg);
+    struct Notices : IScreenNoticePort {
+        std::vector<uint32_t> sent;
+        void sendScreenState(const SessionEndpoint&, uint32_t epoch) override {
+            sent.push_back(epoch);
+        }
+    } notices;
+    const satellite::screen::ScreenEpoch epoch(0x01020304u);
+    svc.setScreenHost({[] { return HostMediaSupport{true, true, true, true}; }, [] { return true; },
+                       &epoch, &notices});
+    CryptoKey key = {};
+    const auto opened = svc.upsertSession("dev-v6", "Viewer", "192.168.1.61", key, {}, false,
+                                          PROTOCOL_VERSION, /*requestScreen=*/true);
+    EXPECT(opened.screen.granted);
+    for (int len = 0; len < HEARTBEAT_SCREEN_EPOCH_BYTES; ++len) {
+        const DispatchResult dr =
+            dispatchTight(svc, opened.token, MSG_HEARTBEAT_PING,
+                          std::vector<uint8_t>(static_cast<size_t>(len), 0xFF));
+        EXPECT(dr.handled);
+        EXPECT(!dr.carriedScreenEpoch);
+    }
+    EXPECT(notices.sent.empty());
+    DispatchResult dr = dispatchTight(svc, opened.token, MSG_HEARTBEAT_PING, {1, 2, 3, 4});
+    EXPECT(dr.handled && dr.carriedScreenEpoch);
+    EXPECT(notices.sent.empty());
+    dr = dispatchTight(svc, opened.token, MSG_HEARTBEAT_PING, {0, 0, 0, 0});
+    EXPECT(dr.handled && dr.carriedScreenEpoch);
+    EXPECT(notices.sent == std::vector<uint32_t>{0x01020304u});
+}
+
 static void test_dispatch_gamepad_truncatedRejected() {
     TEST("dispatchInnerMessage: truncated MSG_GAMEPAD_DATA is rejected");
     StubGamepad gp;
@@ -774,6 +809,7 @@ int main() {
         test_dispatch_touchpad_exactLengthAccepted();
         test_dispatch_pointer_v5_zeroPadSession();
 
+        test_dispatch_heartbeatReadByLength();
         test_dispatch_gamepad_truncatedRejected();
         test_dispatch_gamepad_exactLengthAccepted();
 

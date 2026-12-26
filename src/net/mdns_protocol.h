@@ -184,4 +184,10 @@ size_t writeDnsName(uint8_t* out, size_t outCap, const std::string& dottedName);
 // consumed in the source, or 0 on malformed input.
 size_t readDnsName(const uint8_t* packet, size_t packetLen, size_t offset, std::string& outName);
 
+// The same, kept as a packet has it: each label behind its length, uncompressed,
+// up to the empty one. The dotted spelling loses where a label with a dot in it
+// ends. 0 also for a name longer than DNS allows.
+inline constexpr size_t MAX_WIRE_NAME = 255;
+size_t readWireName(const uint8_t* packet, size_t packetLen, size_t offset, std::string& outName);
+
 } // namespace mdns

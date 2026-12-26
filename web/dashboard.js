@@ -509,10 +509,13 @@ function initDashboard() {
     if (forgetCancel) forgetCancel.addEventListener('click', () => closeModal('forget-device-modal'));
     const forgetConfirm = document.getElementById('forget-modal-confirm');
     if (forgetConfirm) forgetConfirm.addEventListener('click', confirmForgetDevice);
+    const stopBtn = document.getElementById('screen-stop');
+    if (stopBtn) stopBtn.addEventListener('click', stopScreen);
     dashboardListenersWired = true;
   }
   dashboardActive = true;
   ensureSSE();
+  renderScreenSection();
   if (lastConnections) updateConnections(lastConnections);
   if (g_lastDevices) renderDeviceList();
   if (lastPinState) updatePinPanel(lastPinState);
@@ -654,6 +657,13 @@ function startSSE() {
     try {
       const d = JSON.parse(e.data);
       if (typeof updatesHandleSSE === 'function') updatesHandleSSE(d);
+    } catch (err) { /* ignore */ }
+  });
+
+  eventSource.addEventListener('screen', (e) => {
+    onAnyMessage();
+    try {
+      updateScreen(JSON.parse(e.data));
     } catch (err) { /* ignore */ }
   });
 
@@ -1022,6 +1032,12 @@ function renderDeviceList() {
     const mouseChip = (conn && conn.mouseControlGranted === true)
       ? ` <span class="device-state state-mouse" title="${esc(t('devices.mouse.tip'))}">${esc(t('devices.mouse.badge'))}</span>`
       : '';
+    const screenChip = (conn && conn.screenGranted === true)
+      ? ` <span class="device-state state-screen">${esc(t('devices.screen.badge'))}</span>`
+      : '';
+    // What goes with it when the operator disconnects it, under the button that does.
+    const endsHTML = (conn ? screenEndsWith(d.id) : [])
+      .map((words) => `<p class="screen-detail device-ends">${esc(words)}</p>`).join('');
     // An in-range but older session still works; the chip says an app update
     // gets it the newest features (mirror of the app's satellite-update chip).
     const updateChip = (conn && conn.protocolVersion && conn.protocolCurrent &&
@@ -1032,13 +1048,14 @@ function renderDeviceList() {
     <div class="device-item">
       <img class="device-glyph" src="img/icons/${esc(stateIcon)}" alt="">
       <div class="device-info">
-        <span class="device-name">${esc(d.name)} <span class="device-state state-${esc(stateKey)}">${esc(stateText)}</span>${mouseChip}${updateChip}</span>
+        <span class="device-name">${esc(d.name)} <span class="device-state state-${esc(stateKey)}">${esc(stateText)}</span>${mouseChip}${screenChip}${updateChip}</span>
         <span class="device-meta">${meta}</span>
       </div>
       <div class="device-actions">
         ${kickBtn}
         <button class="btn btn-danger btn-compact" type="button" data-act="forget-device" data-id="${esc(d.id)}" data-name="${esc(d.name)}" data-live="${conn ? '1' : '0'}">${esc(forgetLb)}</button>
       </div>
+      ${endsHTML}
     </div>`;
   }).join(''));
 }

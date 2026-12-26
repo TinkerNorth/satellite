@@ -32,5 +32,7 @@
 	<true/>
 	<key>NSHumanReadableCopyright</key>
 	<string>${MACOSX_BUNDLE_COPYRIGHT}</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Satellite captures this Mac's system audio to stream it to your paired Dish device.</string>
 </dict>
 </plist>

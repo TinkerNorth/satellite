@@ -7,9 +7,13 @@
 
 class SessionService;
 class UpdateService;
+namespace satellite::screen {
+class ScreenService;
+}
 
-// `updates` and `sessions` back the menu items and must outlive the run loop.
-void addTrayIcon(UpdateService& updates, SessionService& sessions);
+// The services back the menu items and must outlive the run loop.
+void addTrayIcon(UpdateService& updates, SessionService& sessions,
+                 satellite::screen::ScreenService& screen);
 void removeTrayIcon();
 void requestTrayRefresh();
 void notifyPairRequestMac(const std::string& deviceId);

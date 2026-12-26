@@ -30,11 +30,14 @@ NAMES = {
     "sentry-native": "sentry-native",
     "HIDMaestro": "HIDMaestro",
     "ViGEmBus": "ViGEmBus",
+    "nv-codec-headers": "nv-codec-headers",
+    "AMD AMF": "AMD-AMF",
+    "Intel libvpl": "intel-libvpl",
 }
 
 EVERY_LANE = ["cpp-httplib", "nlohmann-json"]
 LANE = {
-    "windows": ["libsodium", "openssl", "opus", "sentry-native", "HIDMaestro", "ViGEmBus", "usbip-win2", "ViGEmClient"],
+    "windows": ["libsodium", "openssl", "opus", "sentry-native", "HIDMaestro", "ViGEmBus", "usbip-win2", "ViGEmClient", "nv-codec-headers", "AMD-AMF", "intel-libvpl"],
     "appimage": [],
     "deb": [],
     "rpm": [],

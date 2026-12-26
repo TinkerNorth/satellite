@@ -275,3 +275,75 @@ the 90-day freshness window.
   bundled USB transport for the composite personas is usbip-win2 0.9.8.1
   (was 0.9.7.5), the client speaks the 0.9.7.x, 0.9.8.0 and 0.9.8.1 request
   formats, and the SDK's own driver INF is 1.8.1.2248 (`driver_pins.h`).
+
+## nv-codec-headers (`lib/nvenc/nvEncodeAPI.h`)
+
+- Component: FFmpeg/nv-codec-headers (NVIDIA Video Codec SDK C header)
+- Upstream: https://github.com/FFmpeg/nv-codec-headers
+- Pinned-commit: n11.1.5.4
+- Last-vendored: 2026-12-25
+- License: MIT
+- Notes: vendored as `include/ffnvcodec/nvEncodeAPI.h`, byte-identical to the
+  `n11.1.5.4` tag (commit `85f332a190555b56a1d5d4c070a076c871c0dcea`). No local
+  modifications. Used on Windows by `src/platform/windows/screen/nvenc_encoder.cpp`
+  to load `nvEncodeAPI64.dll` from System32 at runtime. API 11.1 is the oldest
+  NVENC interface carrying P1-P7 presets, ultra-low-latency tuning,
+  `enableFillerDataInsertion`, `zeroReorderDelay`, `repeatSPSPPS`, VUI colour
+  fields and `NvEncReconfigureEncoder`, targeting NVIDIA Windows driver 471.41
+  and newer.
+
+## AMD AMF (`lib/amf/`)
+
+- Component: GPUOpen-LibrariesAndSDKs/AMF (Advanced Media Framework C++ headers)
+- Upstream: https://github.com/GPUOpen-LibrariesAndSDKs/AMF
+- Pinned-commit: v1.5.3
+- Last-vendored: 2026-12-25
+- License: MIT
+- Notes: vendored subset of `amf/public/include/core/` and
+  `amf/public/include/components/` (`ColorSpace.h`, `Component.h`,
+  `ComponentCaps.h`, `PreAnalysis.h`, `VideoEncoderHEVC.h`, `VideoEncoderVCE.h`
+  and their 18 transitive core headers), each file byte-identical to the `v1.5.3`
+  tag (commit `57ee0cfb0e1a08d9041f77435653794c1b012be0`). No FFmpeg wrapper
+  headers are included and no local modifications exist. Used on Windows by
+  `src/platform/windows/screen/amf_encoder.cpp` against System32 `amfrt64.dll`.
+
+## Intel libvpl (`lib/vpl/`)
+
+- Component: intel/libvpl (Intel Video Processing Library C API headers)
+- Upstream: https://github.com/intel/libvpl
+- Pinned-commit: v2.18.0
+- Last-vendored: 2026-12-25
+- License: MIT
+- Notes: vendored `api/vpl/*.h` C headers under `lib/vpl/vpl/`, byte-identical
+  to the `v2.18.0` tag (commit `614c133fb0996eb3058af8ad297cbe7c8db01b31`). No
+  local modifications. Used on Windows by
+  `src/platform/windows/screen/vpl_encoder.cpp` together with Satellite's own
+  hardened DriverStore registry loader (`src/core/screen/win_vpl_lookup.h`),
+  which never searches `PATH`, the working directory or user environment
+  variables.
+
+## Google's Cast certificates (`src/net/cast_roots.cpp`)
+
+- Component: chromium/openscreen
+- Upstream: https://github.com/chromium/openscreen
+- Pinned-commit: dd93959109fdb354d6dc247a5a3fe988344c5fb6
+- Last-vendored: 2026-12-24
+- License: BSD-3-Clause
+- Notes: data that a Cast device's proof is judged by, and no code. The three
+  certificates are the bytes of upstream's arrays under
+  `cast/common/certificate/`, written as PEM: Cast Root CA
+  (`cast_root_ca_cert_der-inc.h`, ends 2034-03-28), Eureka Root CA
+  (`eureka_root_ca_der-inc.h`, ends 2032-12-12) and Cast CRL Root CA
+  (`cast_crl_root_ca_cert_der-inc.h`, ends 2036-07-27). openscreen carries no
+  revocation list, so the one beside them is Chromium's `kCastFallbackCRLs`
+  (`components/media_router/common/providers/cast/certificate/cast_fallback_crl.h`
+  at chromium/src 4d1ae855ba7a2d148afa6a8817976c6efa641f18, also
+  `BSD-3-Clause`), byte for byte: Google signed it on 2023-08-04, it names 13
+  keys and 2 ranges of serial numbers, and Satellite goes on applying it.
+  `tests/fixtures/cast/` holds three device chains from
+  `test/data/cast/common/certificate/certificates/`, unchanged.
+  `test_cast_device_auth` pins the SHA-256 of each certificate, holds the list
+  to Google's signature, and fails from 2031-12-13 on, a year before the first
+  certificate ends. A re-check compares the three arrays and the list with
+  upstream's newest and takes over what is new there: a further root is a
+  device this program would refuse, a longer list a device it would trust.

@@ -1,0 +1,1108 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// The owner of the screen, whole: the state, the lane, the ports and the sessions,
+// with viewers on real sockets. What each way of ending says, that nothing which
+// breaks or hangs under a stream is silent, and that a PC with nothing to show runs
+// nothing.
+#include "app/screen_host.h"
+#include "app/tray_screen.h"
+#include "screen_host_fixture.h"
+
+using namespace satellite::screen;
+using namespace satellite::screen::test;
+using namespace std::chrono_literals;
+using satellite::tray::TrayScreen;
+
+namespace {
+
+using Break = BreakablePicture::Break;
+
+bool isNowhere(const ScreenOverview::Spot& spot) {
+    return spot.on == Place::Kind::None && spot.name.empty() && spot.deviceId.empty();
+}
+
+bool isOnDevice(const ScreenOverview::Spot& spot, const std::string& id) {
+    return spot.on == Place::Kind::Device && spot.deviceId == id && spot.name == "Phone " + id;
+}
+
+// The codes of the two lines the dashboard shows, the screen's first; none when it is ready.
+std::string lines(ScreenHostFixture& host) {
+    const ScreenOverview now = host.screen.overview();
+    return std::string(now.reason) + "/" + now.soundReason;
+}
+
+// What a check says: the first step that failed and why, or "worked", then the figures of
+// the steps that did.
+std::string told(const ScreenCheck& check) {
+    std::string out = "worked";
+    if (!check.ok()) out = std::string(checkStepName(check.failedStep)) + ": " + check.reason;
+    if (check.captured) out += ", captured";
+    if (check.meanEncodeUs) out += ", encoded";
+    if (check.heard) out += ", heard";
+    return out;
+}
+
+// What a tray shows under its status row: a row for each place, and the item that stops it.
+std::string menuOf(const TrayScreen& tray) {
+    std::string out;
+    for (const std::string& row : tray.rows()) out += row + " | ";
+    return out + "[" + tray.stopItem() + "]";
+}
+
+std::string posted(TrayScreen& tray) {
+    std::string out;
+    for (const satellite::tray::ScreenNotice& notice : tray.refresh()) out += notice.text + ";";
+    return out;
+}
+
+void testPlayAndStop() {
+    TEST("a device that plays sees the picture and hears the sound, and the PC stays awake");
+    ScreenHostFixture host;
+    host.screen.start();
+    ScreenDevice phone(host, "a");
+    const uint32_t before = host.epoch.current();
+    EXPECT(phone.play() == ScreenAnswer::Ok);
+    EXPECT(phone.sees(30));
+    EXPECT(phone.hears());
+    EXPECT_EQ(phone.viewer->wrongFrames.load(), 0U);
+    EXPECT(host.keepAwake.awake);
+    EXPECT(host.epoch.current() != before);
+    EXPECT(waitUntil([&] { return host.notices.lastEpoch == host.epoch.current(); }));
+
+    TEST("the operator's view names the device and what its stream does");
+    const ScreenOverview seen = host.screen.overview();
+    EXPECT_EQ(seen.viewers.size(), size_t{1});
+    if (!seen.viewers.empty()) {
+        EXPECT_EQ(seen.viewers[0].name, std::string("Phone a"));
+        EXPECT(seen.viewers[0].opened && seen.viewers[0].framesSent > 0);
+        EXPECT(seen.viewers[0].sentFps > 0 && seen.viewers[0].sentBitsPerSecond > 0);
+    }
+    EXPECT(seen.app && seen.app->id == "desktop");
+    EXPECT(isOnDevice(seen.picture, "a") && isOnDevice(seen.sound, "a"));
+    EXPECT(seen.soundRoute == SoundRouteKind::Picture);
+    EXPECT_EQ(seen.soundOutput, std::string(OUTPUT_NAME));
+    EXPECT_EQ(lines(host), std::string("/"));
+
+    TEST("the operator's stop ends it with its reason, and the pipeline and the hold go");
+    host.screen.stopShowing();
+    EXPECT(phone.wasTold(EndReason::Stopped));
+    EXPECT(phone.endedWith() == EndReason::Stopped);
+    EXPECT(waitUntil([&] { return !host.keepAwake.awake; }));
+    const ScreenOverview after = host.screen.overview();
+    EXPECT(isNowhere(after.picture) && isNowhere(after.sound));
+
+    TEST("it plays again under another stream");
+    const uint32_t old = phone.stream;
+    phone.follow();
+    EXPECT(phone.play() == ScreenAnswer::Ok);
+    EXPECT(phone.stream != 0 && phone.stream != old);
+    EXPECT(phone.sees());
+
+    TEST("stopping the program says so");
+    host.screen.stop();
+    EXPECT(phone.wasTold(EndReason::Shutdown));
+    EXPECT_EQ(host.socket.port(), uint16_t{0});
+}
+
+void testTakeOver() {
+    TEST("another device takes the picture over: the first is told, the second sees it");
+    ScreenHostFixture host;
+    host.screen.start();
+    ScreenDevice first(host, "a");
+    ScreenDevice second(host, "b");
+    EXPECT(first.play() == ScreenAnswer::Ok && first.sees());
+    EXPECT(second.play() == ScreenAnswer::Ok && second.sees());
+    EXPECT(first.wasTold(EndReason::TakenOver));
+    EXPECT(first.endedWith() == EndReason::TakenOver);
+    EXPECT(first.read().view.video == Where::Other);
+
+    TEST("the first takes only the sound: both streams live, the picture's is the same one");
+    const uint32_t shown = second.stream;
+    first.follow();
+    EXPECT(first.ask(first.request(std::nullopt, SoundTarget::Self)) == ScreenAnswer::Ok);
+    EXPECT(first.hears());
+    const ScreenDocument kept = second.read();
+    EXPECT(kept.view.stream && kept.view.stream->id == shown);
+    EXPECT_EQ(second.viewer->ends.load(), 0U);
+    const ScreenOverview apart = host.screen.overview();
+    EXPECT(isOnDevice(apart.picture, "b") && isOnDevice(apart.sound, "a"));
+    EXPECT(apart.soundRoute == SoundRouteKind::Device);
+    EXPECT(settles(second.viewer->sounds, 200ms));
+    const uint32_t heard = second.viewer->sounds;
+
+    TEST("and hands it back: the sound returns on the kept stream");
+    EXPECT(first.ask(first.request(std::nullopt, SoundTarget::Picture)) == ScreenAnswer::Ok);
+    EXPECT(waitUntil([&] { return second.viewer->sounds > heard + 20; }));
+    EXPECT_EQ(second.viewer->ends.load(), 0U);
+
+    TEST("a write that keeps its stream keeps it; one that does not gets another");
+    EXPECT(second.play() == ScreenAnswer::Ok);
+    EXPECT_EQ(second.stream, shown);
+    ScreenRequest fresh = second.request();
+    fresh.keep = 0;
+    EXPECT(second.ask(fresh) == ScreenAnswer::Ok);
+    EXPECT(second.stream != shown && second.sees());
+}
+
+void testRefusals() {
+    TEST("a write that cannot be served says which part, and changes nothing");
+    ScreenHostFixture host;
+    host.screen.start();
+    ScreenDevice phone(host, "a");
+    ScreenRequest write = phone.request();
+    const uint32_t before = host.epoch.current();
+    write.app = "nothing";
+    EXPECT(phone.ask(write) == ScreenAnswer::UnknownApp);
+    write = phone.request(PictureTarget::Cast);
+    write.castTarget = "cast:1";
+    EXPECT(phone.ask(write) == ScreenAnswer::UnknownTarget);
+    write = phone.request();
+    write.viewer.reset();
+    EXPECT(phone.ask(write) == ScreenAnswer::ViewerNeeded);
+    write = phone.request();
+    if (write.viewer) write.viewer->videoCount = 0;
+    EXPECT(phone.ask(write) == ScreenAnswer::NothingPlayable);
+    EXPECT_EQ(host.epoch.current(), before);
+    EXPECT_EQ(host.screen.streamCount(), size_t{0});
+
+    TEST("a device with no session that may see the screen is refused");
+    host.sessions.closeSessionsForDevice("a", CLOSE_REASON_KICKED);
+    EXPECT(phone.play() == ScreenAnswer::NotGranted);
+    EXPECT_EQ(host.screen.streamCount(), size_t{0});
+}
+
+void testEverySessionEnd() {
+    TEST("every way a session ends takes its stream with it");
+    ScreenHostFixture host;
+    host.screen.start();
+    ScreenDevice phone(host, "a");
+    const auto played = [&] {
+        phone.connect();
+        phone.follow();
+        return phone.play() == ScreenAnswer::Ok && phone.sees();
+    };
+    const auto endsWith = [&](EndReason reason) {
+        const bool told = phone.wasTold(reason);
+        return told && host.screen.streamCount() == 0;
+    };
+    EXPECT(played());
+    host.sessions.closeSessionById(phone.connectionId, "a", CLOSE_REASON_REPLACED, false);
+    EXPECT(endsWith(EndReason::SessionClosed));
+    EXPECT(phone.endedWith() == EndReason::SessionClosed);
+
+    EXPECT(played());
+    host.sessions.closeSessionsForDevice("a", CLOSE_REASON_KICKED);
+    EXPECT(endsWith(EndReason::SessionClosed));
+
+    EXPECT(played());
+    host.sessions.closeSessionsForDevice("a", CLOSE_REASON_UNPAIRED);
+    EXPECT(endsWith(EndReason::SessionClosed));
+    EXPECT(phone.endedWith() == EndReason::None); // its record went with the pairing
+
+    EXPECT(played());
+    host.sessions.closeAllSessions(CLOSE_REASON_SHUTDOWN);
+    EXPECT(endsWith(EndReason::Shutdown));
+
+    TEST("a session that lives on without the grant loses its stream too");
+    EXPECT(played());
+    host.sessions.upsertSession("a", "Phone a", "127.0.0.1", phone.caller.pairingKey, {}, false,
+                                PROTOCOL_VERSION, false);
+    EXPECT(endsWith(EndReason::SessionClosed));
+}
+
+void testSwitch() {
+    TEST("switched off: no socket. On: it is bound. Off again: viewers are told, it is closed");
+    ScreenHostFixture host({}, shortWaits());
+    host.allowed = false;
+    host.screen.start();
+    std::this_thread::sleep_for(50ms);
+    EXPECT_EQ(host.socket.port(), uint16_t{0});
+    host.allow(true);
+    EXPECT(waitUntil([&] { return host.socket.port() != 0; }));
+    host.allow(false); // with nobody viewing
+    EXPECT(waitUntil([&] { return host.socket.port() == 0; }));
+    host.allow(true);
+    EXPECT(waitUntil([&] { return host.socket.port() != 0; }));
+    ScreenDevice phone(host, "a");
+    EXPECT(phone.play() == ScreenAnswer::Ok && phone.sees());
+    host.allow(false);
+    EXPECT(phone.wasTold(EndReason::DisabledByHost));
+    EXPECT(waitUntil([&] { return host.socket.port() == 0; }));
+
+    TEST("a taken port is told once, takes the grant away, and is tried again");
+    const TestSocket squatter;
+    host.port = squatter.port();
+    host.allow(true);
+    EXPECT(waitUntil([&] { return !host.screen.mediaSupport().screenAvailable; }));
+    EXPECT(host.log.has("cannot be opened"));
+    EXPECT_EQ(lines(host), std::string("portInUse/portInUse"));
+    EXPECT_EQ(host.screen.overview().portInSettings, squatter.port());
+    phone.connect();
+    EXPECT(phone.host.screen.put(phone.caller, phone.request()) == ScreenAnswer::NotGranted);
+    host.port = 0;
+    host.screen.settingsChanged();
+    EXPECT(waitUntil([&] { return host.screen.mediaSupport().screenAvailable; }));
+    EXPECT_EQ(lines(host), std::string("/"));
+}
+
+uint16_t freePort() {
+    const TestSocket probe;
+    return probe.port();
+}
+
+void testPortChange() {
+    TEST("another port ends the picture and the sound with stopped, and the lane is up on it");
+    ScreenHostFixture host({}, shortWaits());
+    host.screen.start();
+    const std::string app = "dev:editor";
+    host.apps.set({{app, "dev", "Editor", true}});
+    ScreenDevice shows(host, "a");
+    ScreenDevice hears(host, "b");
+    EXPECT(waitUntil([&] { return shows.read().apps.size() == 2; }));
+    EXPECT(shows.ask(shows.request(PictureTarget::Self, SoundTarget::Picture, app)) ==
+           ScreenAnswer::Ok);
+    EXPECT(hears.ask(hears.request(std::nullopt, SoundTarget::Self, app)) == ScreenAnswer::Ok);
+    EXPECT(shows.sees());
+    EXPECT(hears.hears());
+    const auto moveTo = [&](uint16_t port) {
+        host.port = port;
+        host.screen.settingsChanged();
+        return waitUntil([&] { return host.socket.port() == port; });
+    };
+    const uint16_t next = freePort();
+    EXPECT_TELLING(moveTo(next), "asked for " << next << ", on " << host.socket.port());
+    EXPECT(shows.wasTold(EndReason::Stopped) && hears.wasTold(EndReason::Stopped));
+    EXPECT(shows.endedWith() == EndReason::Stopped);
+    const ScreenOverview after = host.screen.overview();
+    EXPECT(isNowhere(after.picture) && isNowhere(after.sound));
+    EXPECT(after.app && after.app->id == app); // it keeps running
+
+    TEST("and the same device can play there");
+    shows.relay.reset();
+    EXPECT(shows.play() == ScreenAnswer::Ok && shows.sees());
+    EXPECT_EQ(shows.read().port, next);
+
+    TEST("a taken port says so, and one that is free is tried at once, not when that was due");
+    const TestSocket squatter;
+    host.port = squatter.port();
+    host.screen.settingsChanged();
+    EXPECT(waitUntil([&] { return lines(host) == "portInUse/portInUse"; }));
+    const uint16_t free = freePort();
+    EXPECT(moveTo(free));
+    EXPECT(waitUntil([&] { return lines(host) == "/"; }));
+}
+
+void testNothingToShow() {
+    TEST("a PC with nothing to show answers notSupported and runs nothing");
+    NoPicture picture;
+    NoSound sound;
+    DesktopOnly apps;
+    NoCast cast;
+    NoKeepAwake keepAwake;
+    UdpMediaSocket socket;
+    QuietGamepad gamepad;
+    QuietClient client;
+    KeptLog log;
+    ScreenEpoch epoch{1};
+    SessionService sessions(gamepad, client, log);
+    ScreenService screen({picture, sound, apps, cast, keepAwake, socket},
+                         {[] { return true; }, [] { return uint16_t{0}; }}, sessions, epoch, log,
+                         fastestGfKernel().multiplyAdd);
+    screen.start();
+    EXPECT(screen.mediaSupport() == HostMediaSupport{});
+    const ScreenOverview seen = screen.overview();
+    EXPECT_EQ(std::string(seen.reason), std::string("notOnThisSystem"));
+    EXPECT_EQ(std::string(seen.soundReason), std::string("notOnThisSystem"));
+    std::this_thread::sleep_for(30ms);
+    EXPECT_EQ(socket.port(), uint16_t{0});
+    EXPECT_EQ(told(screen.check()), std::string("capture: notOnThisSystem"));
+
+    TEST("and its tray's switch is off and cannot be turned on, whatever the settings say");
+    TrayScreen tray(screen, {});
+    EXPECT_EQ(posted(tray), std::string());
+    EXPECT(!tray.switchWorks() && !tray.switchOn());
+    EXPECT_EQ(menuOf(tray), std::string("[]"));
+    screen.stop();
+}
+
+void testSyntheticSource() {
+    TEST("the synthetic screen: a development build asked for it, and never a release");
+    EXPECT(usesSyntheticScreen("2.5.0-dev", "synthetic"));
+    EXPECT(!usesSyntheticScreen("2.5.0-dev", ""));
+    EXPECT(!usesSyntheticScreen("2.5.0-dev", "SYNTHETIC"));
+    EXPECT(!usesSyntheticScreen("2.5.0", "synthetic"));
+    EXPECT(!usesSyntheticScreen("2.5.0-rc.1", "synthetic"));
+    const auto reasonOf = [](bool synthetic) {
+        return ScreenHostPorts::make(synthetic).refs().picture.support().reason;
+    };
+    EXPECT(reasonOf(true) == PictureReason::None);
+#if defined(_WIN32) || defined(__linux__)
+    EXPECT(reasonOf(false) != PictureReason::NotOnThisSystem);
+#else
+    EXPECT(reasonOf(false) == PictureReason::NotOnThisSystem);
+#endif
+}
+
+void testConsentAndChangeCallback() {
+    TEST("chooseScreen and Check now trigger interactive consent when permission is missing");
+    ScreenHostFixture host;
+    host.picture.notPermitted = true;
+    std::atomic<uint32_t> changes{0};
+    host.screen.setChangeCallback([&] { changes++; });
+    host.screen.start();
+    EXPECT(host.screen.mediaSupport().screenSupported);
+    EXPECT(!host.screen.mediaSupport().screenAvailable);
+
+    const ScreenOverview afterChoose = host.screen.chooseScreen();
+    EXPECT_EQ(host.picture.consentCalls.load(), 1U);
+    EXPECT(afterChoose.support.screenAvailable);
+
+    host.picture.notPermitted = true;
+    const ScreenCheck checked = host.screen.check();
+    EXPECT_EQ(host.picture.consentCalls.load(), 2U);
+    EXPECT_TELLING(checked.ok(), checkStepName(checked.failedStep) << ": " << checked.detail);
+
+    TEST("check waits past checkAnswersWithin while interactive consent dialog is open");
+    {
+        ScreenWaits waits;
+        waits.checkAnswersWithin = 3s;
+        waits.consentAnswersWithin = 10s;
+        ScreenHostFixture slowConsentHost({}, waits);
+        slowConsentHost.picture.notPermitted = true;
+        slowConsentHost.picture.consentDelayMs = 3300;
+        slowConsentHost.screen.start();
+        const ScreenCheck slowChecked = slowConsentHost.screen.check();
+        EXPECT_EQ(slowConsentHost.picture.consentCalls.load(), 1U);
+        EXPECT_TELLING(slowChecked.ok(), checkStepName(slowChecked.failedStep)
+                                             << ": " << slowChecked.reason);
+    }
+
+    ScreenDevice phone(host, "a");
+    const uint32_t before = changes.load();
+    EXPECT(phone.play() == ScreenAnswer::Ok);
+    EXPECT(changes.load() > before);
+    host.screen.setChangeCallback({});
+}
+
+void testApps() {
+    TEST("an app is started, waited for, and its exit takes the picture off");
+    ScreenHostFixture host;
+    host.screen.start();
+    const FoundApp game{"playnite", "playnite", "Playnite", false};
+    host.apps.set({game});
+    ScreenDevice phone(host, "a");
+    EXPECT(waitUntil([&] { return phone.read().apps.size() == 2; }));
+    EXPECT(phone.ask(phone.request(PictureTarget::Self, SoundTarget::Picture, "playnite")) ==
+           ScreenAnswer::Ok);
+    EXPECT(phone.read().view.appStarting);
+    EXPECT(phone.sees());
+    EXPECT(waitUntil([&] { return host.apps.calls() == "start playnite;"; }));
+    host.apps.set({{"playnite", "playnite", "Playnite", true}});
+    EXPECT(waitUntil([&] { return !phone.read().view.appStarting; }));
+    host.apps.set({game});
+    EXPECT(phone.wasTold(EndReason::AppExited));
+    EXPECT_EQ(phone.read().endedApp, std::string("playnite"));
+
+    TEST("one that cannot be started ends the picture, and no log names it");
+    host.apps.refuses = true;
+    phone.follow();
+    EXPECT(phone.ask(phone.request(PictureTarget::Self, SoundTarget::Picture, "playnite")) ==
+           ScreenAnswer::Ok);
+    EXPECT(waitUntil([&] { return phone.endedWith() == EndReason::LaunchFailed; }));
+    EXPECT(!host.log.has("laynite"));
+}
+
+void testCloseAnApp() {
+    TEST("closing asks the app, says so, and leaves the picture until the app has gone");
+    ScreenHostFixture host({}, shortWaits());
+    host.screen.start();
+    const FoundApp game{"playnite", "playnite", "Playnite", true};
+    host.apps.set({game});
+    ScreenDevice phone(host, "a");
+    const auto isClosing = [&phone] {
+        const ScreenDocument now = phone.read();
+        return now.apps.size() == 2 && now.apps[1].closing && now.apps[1].app.running;
+    };
+    EXPECT(waitUntil([&] { return phone.read().apps.size() == 2; }));
+    EXPECT(phone.ask(phone.request(PictureTarget::Self, SoundTarget::Picture, "playnite")) ==
+           ScreenAnswer::Ok);
+    EXPECT(phone.sees());
+    EXPECT(host.screen.closeApp("a", "playnite") == CloseResult::Ok);
+    EXPECT(waitUntil([&] { return host.apps.calls().ends_with("close playnite;"); }));
+    EXPECT(isClosing());
+    const ScreenOverview seen = host.screen.overview();
+    EXPECT(seen.apps.size() == 2 && seen.apps[1].closing && !seen.apps[0].closing);
+    EXPECT(waitUntil([&] { return host.notices.lastEpoch == host.epoch.current(); }));
+    EXPECT(phone.sees(phone.viewer->frames + 10));
+    EXPECT_EQ(phone.viewer->ends.load(), 0U);
+
+    TEST("it has gone: the device that asked is told, and reads why");
+    host.apps.set({{"playnite", "playnite", "Playnite", false}});
+    EXPECT(phone.wasTold(EndReason::AppExited));
+    EXPECT(phone.endedWith() == EndReason::AppExited);
+    EXPECT(!isClosing());
+
+    TEST("one that stays open: after the wait it is not closing any more, with nobody asking");
+    host.apps.set({game});
+    EXPECT(waitUntil([&] { return phone.read().apps[1].app.running; }));
+    const auto askedAt = SteadyClock::now();
+    EXPECT(host.screen.closeApp("b", "playnite") == CloseResult::Ok);
+    const uint32_t asked = host.epoch.current();
+    EXPECT(waitUntil([&] { return !isClosing(); }));
+    EXPECT(SteadyClock::now() - askedAt >= shortWaits().appCloses - 1ms);
+    EXPECT(host.epoch.current() != asked);
+    EXPECT(waitUntil([&] { return host.notices.lastEpoch == host.epoch.current(); }));
+
+    TEST("the desktop, and an app that is not there");
+    EXPECT(host.screen.closeApp("a", "desktop") == CloseResult::NotClosable);
+    EXPECT(host.screen.closeApp("a", "nothing") == CloseResult::UnknownApp);
+}
+
+constexpr CastRef LIVING_ROOM = 4;
+
+// A fixture with a Cast device its clients can name.
+void addTv(ScreenHostFixture& host) {
+    host.cast.set({{LIVING_ROOM, "cast:4", "Living room TV", "Chromecast"}});
+    host.screen.start();
+    EXPECT(waitUntil([&] { return !host.screen.castTargets(0).found.empty(); }));
+}
+
+void testCastOwner() {
+    TEST("the device that sent the picture to a TV leaves: the TV plays on");
+    ScreenHostFixture host;
+    addTv(host);
+    ScreenDevice phone(host, "a");
+    const ScreenDevice watcher(host, "b");
+    const ScreenRequest toTv = phone.elsewhere(PictureTarget::Cast, SoundTarget::Picture, "cast:4");
+    const auto onTv = [&host] { return host.screen.view("b").view.video == Where::Cast; };
+    EXPECT(phone.ask(toTv) == ScreenAnswer::Ok);
+    EXPECT(waitUntil([&] { return host.cast.calls() == "start 4 with sound;"; }));
+    EXPECT(waitUntil([&] { return host.keepAwake.awake.load(); }));
+    const ScreenOverview seen = host.screen.overview();
+    for (const ScreenOverview::Spot& spot : {seen.picture, seen.sound}) {
+        EXPECT(spot.on == Place::Kind::Cast && spot.name == "Living room TV");
+        EXPECT_EQ(spot.deviceId, std::string("a")); // whose viewing it is
+    }
+    host.sessions.closeSessionById(phone.connectionId, "a", CLOSE_REASON_REPLACED, false);
+    EXPECT(onTv());
+    phone.connect();
+    host.sessions.upsertSession("a", "Phone a", "127.0.0.1", phone.caller.pairingKey, {}, false,
+                                PROTOCOL_VERSION, false); // the session lives on, ungranted
+    EXPECT(onTv());
+
+    TEST("what the TV says ends it is what that device reads when it is back");
+    for (const EndReason reason :
+         {EndReason::ViewerFailed, EndReason::ViewerLost, EndReason::Stopped}) {
+        phone.connect();
+        EXPECT(phone.ask(toTv) == ScreenAnswer::Ok);
+        EXPECT(onTv() && phone.endedWith() == EndReason::None);
+        host.cast.fail(LIVING_ROOM, reason);
+        EXPECT(!onTv());
+        EXPECT(phone.endedWith() == reason);
+        EXPECT(!host.screen.view("b").view.ended);
+    }
+    EXPECT(waitUntil([&] { return !host.keepAwake.awake; }));
+
+    TEST("the operator kicks it, or it is unpaired: the TV stops, as stopped");
+    for (const uint8_t reason : {CLOSE_REASON_KICKED, CLOSE_REASON_UNPAIRED}) {
+        phone.connect();
+        EXPECT(phone.ask(toTv) == ScreenAnswer::Ok);
+        EXPECT(waitUntil([&] { return host.cast.calls().ends_with("start 4 with sound;"); }));
+        host.sessions.closeSessionsForDevice("a", reason);
+        EXPECT(!onTv());
+        EXPECT(waitUntil([&] { return host.cast.calls().ends_with("stop 4 stopped;"); }));
+        const bool kicked = reason == CLOSE_REASON_KICKED;
+        EXPECT(phone.endedWith() == (kicked ? EndReason::Stopped : EndReason::None));
+    }
+}
+
+void testTheTray() {
+    TEST("a device that shows the screen is in the tray as soon as it asked, and is said once");
+    ScreenHostFixture host;
+    std::atomic<int> told{0};
+    host.screen.setChangeCallback([&] {
+        host.screen.overview(); // takes the lock, so none is held here
+        told++;
+    });
+    addTv(host);
+    TrayScreen tray(host.screen, {});
+    EXPECT_EQ(posted(tray), std::string());
+    EXPECT_EQ(menuOf(tray), std::string("[]"));
+    ScreenDevice phone(host, "a");
+    ScreenDevice tablet(host, "b");
+    int before = told;
+    EXPECT(phone.play() == ScreenAnswer::Ok);
+    EXPECT(told > before);
+    EXPECT_EQ(posted(tray), std::string("Phone a is showing this PC's screen;"));
+    EXPECT_EQ(posted(tray), std::string());
+    EXPECT_EQ(menuOf(tray), std::string("Screen on Phone a | [Stop showing the screen]"));
+
+    TEST("another device takes the sound alone: a row and a notification of its own");
+    before = told;
+    EXPECT(tablet.ask(tablet.request(std::nullopt, SoundTarget::Self)) == ScreenAnswer::Ok);
+    EXPECT(told > before);
+    EXPECT_EQ(posted(tray), std::string("Phone b is playing this PC's sound;"));
+    EXPECT_EQ(menuOf(tray), std::string("Screen on Phone a | Sound on Phone b | "
+                                        "[Stop showing the screen]"));
+
+    TEST("the one item ends both, everywhere, and says nothing of it");
+    EXPECT(phone.sees() && tablet.hears());
+    before = told;
+    tray.stopEverything();
+    EXPECT(told > before);
+    EXPECT(phone.wasTold(EndReason::Stopped) && tablet.wasTold(EndReason::Stopped));
+    EXPECT_EQ(posted(tray), std::string());
+    EXPECT_EQ(menuOf(tray), std::string("[]"));
+
+    TEST("a TV goes by its own name, not by its sender's");
+    EXPECT(phone.ask(phone.elsewhere(PictureTarget::Cast, SoundTarget::Picture, "cast:4")) ==
+           ScreenAnswer::Ok);
+    EXPECT_EQ(posted(tray), std::string("Living room TV is showing this PC's screen;"));
+    EXPECT_EQ(menuOf(tray), std::string("Screen on Living room TV | [Stop showing the screen]"));
+
+    TEST("the switch follows the setting, and the tray hears that the PC can do less");
+    EXPECT(tray.switchWorks() && tray.switchOn());
+    host.allowed = false;
+    EXPECT_EQ(posted(tray), std::string());
+    EXPECT(tray.switchWorks() && !tray.switchOn());
+    before = told;
+    host.picture.setUnavailable(true);
+    EXPECT(waitUntil([&] { return told > before; }));
+}
+
+void testKickedDuringAWrite() {
+    for (const bool toCast : {true, false}) {
+        TEST(toCast ? "a device kicked while its Cast write waits: refused, nothing plays"
+                    : "a device kicked while its stream write waits: refused, no stream left");
+        ScreenHostFixture host;
+        host.allowed = false;
+        addTv(host);
+        std::this_thread::sleep_for(200ms); // the worker is asleep
+        host.allowed = true; // and nobody tells the worker, so the lane is not up yet
+        // Cycle one earlier session so the caller's grant number is > 1.
+        const ScreenDevice earlier(host, "z");
+        host.sessions.closeSessionsForDevice("z", CLOSE_REASON_KICKED);
+        const ScreenDevice phone(host, "a");
+        EXPECT(host.sessions.screenGrantOf("a") > 1);
+        ScreenRequest write =
+            toCast ? phone.elsewhere(PictureTarget::Cast, SoundTarget::Self, "cast:4")
+                   : phone.elsewhere(PictureTarget::Self, SoundTarget::Picture);
+        write.viewer = satellite::screen::test::phone(5000);
+        ScreenAnswer answer = ScreenAnswer::Ok;
+        std::thread writer([&] { answer = host.screen.put(phone.caller, write); });
+        std::this_thread::sleep_for(100ms);
+        host.sessions.closeSessionsForDevice("a", CLOSE_REASON_KICKED);
+        host.screen.settingsChanged();
+        writer.join();
+        EXPECT_EQ(static_cast<int>(answer), static_cast<int>(ScreenAnswer::NotGranted));
+        EXPECT_EQ(host.screen.streamCount(), size_t{0});
+        EXPECT(host.screen.view("b").view.video == Where::None);
+    }
+}
+
+// Nothing starts to play aloud because something else ended.
+void testLostSoundStaysQuiet() {
+    ScreenHostFixture host({}, shortWaits());
+    addTv(host);
+    ScreenDevice tv(host, "a");
+    EXPECT(tv.play() == ScreenAnswer::Ok && tv.sees() && tv.hears());
+    const auto quiet = [&tv] {
+        const uint32_t frames = tv.viewer->frames;
+        EXPECT(settles(tv.viewer->sounds, 200ms));
+        EXPECT(waitUntil([&] { return tv.viewer->frames > frames + 5; }));
+        EXPECT_EQ(tv.viewer->ends.load(), 0U);
+        const ScreenDocument now = tv.read();
+        EXPECT(now.view.audio == Where::None && now.view.soundRoute == SoundRouteKind::None);
+        EXPECT(now.view.stream && now.view.stream->params.audioChannels == 0);
+    };
+    for (const bool kicked : {true, false}) {
+        TEST(kicked ? "a phone that had taken a TV's sound is kicked: the TV gains none"
+                    : "it goes silent instead: the same");
+        ScreenDevice phone(host, "b");
+        EXPECT(phone.ask(phone.request(std::nullopt, SoundTarget::Self)) == ScreenAnswer::Ok);
+        EXPECT(phone.hears());
+        if (kicked) {
+            host.sessions.closeSessionsForDevice("b", CLOSE_REASON_KICKED);
+            EXPECT(phone.wasTold(EndReason::SessionClosed));
+        } else {
+            phone.viewer->quiet = true;
+            EXPECT(waitUntil([&] { return phone.endedWith() == EndReason::ViewerLost; }));
+        }
+        quiet();
+
+        TEST("a write of picture from any client then starts it");
+        phone.connect();
+        const uint32_t heard = tv.viewer->sounds;
+        EXPECT(host.screen.put(phone.caller, phone.elsewhere(std::nullopt, SoundTarget::Picture)) ==
+               ScreenAnswer::Ok);
+        EXPECT(waitUntil([&] { return tv.viewer->sounds > heard + 20; }));
+        EXPECT(tv.read().view.audio == Where::Self);
+    }
+
+    TEST("a TV that Cast reaches stays silent too");
+    ScreenDevice phone(host, "c");
+    ScreenRequest listen = phone.request(PictureTarget::Cast, SoundTarget::Self);
+    listen.castTarget = "cast:4";
+    EXPECT(phone.ask(listen) == ScreenAnswer::Ok);
+    EXPECT(phone.hears());
+    phone.viewer->quiet = true;
+    EXPECT(waitUntil([&] { return phone.endedWith() == EndReason::ViewerLost; }));
+    EXPECT(phone.read().view.audio == Where::None);
+    EXPECT(host.cast.calls().find("sound 4 on") == std::string::npos);
+}
+
+void testSoundThatFails() {
+    using SoundBreak = BreakableSound::Break;
+    for (const SoundBreak how : {SoundBreak::Refuses, SoundBreak::FailsLater}) {
+        TEST(how == SoundBreak::Refuses
+                 ? "sound that cannot start: the picture goes on, and the state and the operator "
+                   "know"
+                 : "sound that stops by itself: the same");
+        ScreenHostFixture host;
+        host.sound.how = how;
+        host.screen.start();
+        ScreenDevice phone(host, "a");
+        EXPECT(phone.play() == ScreenAnswer::Ok && phone.sees());
+        EXPECT(waitUntil([&] { return phone.read().view.audio == Where::None; }));
+        EXPECT(phone.read().view.soundRoute == SoundRouteKind::Picture);
+        EXPECT(waitUntil([&] { return !host.screen.mediaSupport().soundAvailable; }));
+        EXPECT(host.sessions.holdsScreenGrant("a"));
+        EXPECT(!host.screen.overview().soundUnavailable.empty());
+        EXPECT_EQ(lines(host), std::string("/captureFailed"));
+        EXPECT_EQ(phone.viewer->ends.load(), 0U);
+
+        TEST("the next write that asks for it tries again");
+        const uint32_t tried = host.sound.starts;
+        host.sound.how = SoundBreak::No;
+        EXPECT(phone.play() == ScreenAnswer::Ok);
+        EXPECT(phone.hears());
+        EXPECT(host.sound.starts > tried);
+        EXPECT(host.screen.mediaSupport().soundAvailable);
+        EXPECT(host.screen.overview().soundUnavailable.empty());
+        EXPECT_EQ(lines(host), std::string("/"));
+
+        TEST("the log has the platform's number and none of its words");
+        EXPECT(host.log.has(how == SoundBreak::Refuses ? "(-10863)" : "(-66748)"));
+        EXPECT(!host.log.has("canary"));
+    }
+}
+
+void testSoundOutputGoes() {
+    TEST("the PC's last sound output goes: the sound cannot be had, and the picture goes on");
+    ScreenHostFixture host;
+    host.screen.start();
+    ScreenDevice phone(host, "a");
+    EXPECT(phone.play() == ScreenAnswer::Ok && phone.sees() && phone.hears());
+    host.sound.setUnavailable(true);
+    EXPECT(waitUntil([&] { return !host.screen.mediaSupport().soundAvailable; }));
+    EXPECT(host.screen.mediaSupport().soundSupported);
+    EXPECT(host.screen.mediaSupport().screenAvailable);
+    EXPECT_EQ(lines(host), std::string("/noOutput"));
+    EXPECT(host.screen.overview().soundOutput.empty());
+    const uint32_t frames = phone.viewer->frames;
+    EXPECT(waitUntil([&] { return phone.viewer->frames > frames + 5; }));
+    EXPECT_EQ(phone.viewer->ends.load(), 0U);
+
+    TEST("one is connected: the sound can be had again, with nobody asking");
+    host.sound.setUnavailable(false);
+    EXPECT(waitUntil([&] { return host.screen.mediaSupport().soundAvailable; }));
+    EXPECT_EQ(lines(host), std::string("/"));
+
+    TEST("a sound that failed and whose output then went can be had when one is back, too");
+    host.sound.how = BreakableSound::Break::Refuses;
+    ScreenRequest fresh = phone.request();
+    fresh.keep = 0;
+    EXPECT(phone.ask(fresh) == ScreenAnswer::Ok);
+    EXPECT(waitUntil([&] { return lines(host) == "/captureFailed"; }));
+    host.sound.setUnavailable(true);
+    EXPECT(waitUntil([&] { return lines(host) == "/noOutput"; }));
+    host.sound.how = BreakableSound::Break::No;
+    host.sound.setUnavailable(false);
+    EXPECT(waitUntil([&] { return lines(host) == "/"; }));
+    EXPECT(host.screen.mediaSupport().soundAvailable);
+}
+
+void testPlatformWordsStayOut() {
+    TEST("what a platform says when something fails is in no log line, whatever failed");
+    ScreenHostFixture host;
+    host.apps.refuses = true;
+    host.sound.unavailable = true;
+    host.screen.start();
+    host.apps.set({{"canary-app", "dev", "Canary app", false}});
+    ScreenDevice phone(host, "a");
+    EXPECT(waitUntil([&] { return phone.read().apps.size() > 1; }));
+    phone.ask(phone.request(PictureTarget::Self, SoundTarget::Picture, "canary-app"));
+    EXPECT(waitUntil([&] { return host.log.has("could not be started (-10814)"); }));
+    EXPECT(waitUntil([&] { return host.log.has("cannot be taken now (-10875)"); }));
+    host.picture.how = Break::Refuses;
+    phone.follow();
+    ScreenRequest fresh = phone.request();
+    fresh.keep = 0;
+    phone.ask(fresh);
+    EXPECT(waitUntil([&] { return host.log.has("did not start (-12903)"); }));
+    host.picture.setUnavailable(true);
+    EXPECT(waitUntil([&] { return host.log.has("cannot be shown now (-12908)"); }));
+    EXPECT(!host.log.has("anary"));
+    EXPECT(host.screen.overview().unavailable == PLATFORM_WORDS);
+}
+
+void testLateNews() {
+    TEST("the end of a session the device has replaced ends nothing of the new one");
+    ScreenHostFixture host;
+    host.screen.start();
+    ScreenDevice phone(host, "a");
+    EXPECT(phone.play() == ScreenAnswer::Ok && phone.sees());
+    const uint64_t first = host.sessions.screenGrantOf("a");
+    host.sessions.closeSessionsForDevice("a", CLOSE_REASON_KICKED);
+    phone.follow();
+    phone.connect();
+    EXPECT(phone.play() == ScreenAnswer::Ok && phone.sees());
+    const uint32_t stream = phone.stream;
+    // The same news again, as a thread that was held up brings it.
+    host.screen.onSessionsEnded({{"a", first}}, SessionEnding::TimedOut);
+    host.screen.onScreenGrantLost({"a", first});
+    phone.follow();
+    EXPECT_EQ(phone.stream, stream);
+    const uint32_t frames = phone.viewer->frames;
+    EXPECT(waitUntil([&] { return phone.viewer->frames > frames + 5; }));
+    EXPECT_EQ(phone.viewer->ends.load(), 0U);
+
+    TEST("and its own end still does");
+    host.screen.onSessionsEnded({{"a", host.sessions.screenGrantOf("a")}}, SessionEnding::TimedOut);
+    EXPECT(phone.wasTold(EndReason::SessionClosed));
+}
+
+void testDestinations() {
+    TEST("the socket is told where the lane sends: once proven, when it moves and when it ends");
+    ScreenHostFixture host;
+    host.screen.start();
+    ScreenDevice phone(host, "a");
+    EXPECT(phone.play() == ScreenAnswer::Ok && phone.sees());
+    const auto sendsTo = [&](uint16_t port) {
+        const std::vector<MediaAddress> to = host.socket.destinations();
+        return to.size() == 1 && to[0].port == port && to[0].ipv4 == htonl(INADDR_LOOPBACK);
+    };
+    EXPECT(waitUntil([&] { return sendsTo(phone.relay->hostSide()); }));
+    phone.relay->sendFromMoved = true;
+    EXPECT(waitUntil([&] { return sendsTo(phone.relay->movedHostSide()); }));
+    host.screen.stopShowing();
+    EXPECT(waitUntil([&] { return host.socket.destinations().empty(); }));
+    EXPECT(!host.socket.toldOnALaneThread);
+}
+
+void testAnotherViewer() {
+    TEST("a write that keeps the stream and names another salt replaces it, and it opens");
+    ScreenHostFixture host;
+    host.screen.start();
+    ScreenDevice phone(host, "a");
+    EXPECT(phone.play() == ScreenAnswer::Ok && phone.sees());
+    const uint32_t before = phone.stream;
+    const ViewerTag tag = phone.read().viewerTag;
+    phone.salt[0]++;
+    EXPECT(phone.play() == ScreenAnswer::Ok);
+    EXPECT(phone.stream != before && phone.sees());
+    EXPECT(phone.read().viewerTag != tag);
+
+    TEST("a stream made anew for the same viewer keeps its tag");
+    const ViewerTag mine = phone.read().viewerTag;
+    ScreenRequest fresh = phone.request();
+    fresh.keep = 0;
+    EXPECT(phone.ask(fresh) == ScreenAnswer::Ok && phone.sees());
+    EXPECT(phone.read().viewerTag == mine);
+}
+
+void testShapeChange() {
+    TEST("the display changes shape: the stream ends restarted and the state offers another");
+    ScreenHostFixture host;
+    host.screen.start();
+    ScreenDevice phone(host, "a");
+    EXPECT(phone.play() == ScreenAnswer::Ok && phone.sees());
+    const uint32_t old = phone.stream;
+    HostScreen square = SyntheticPicture::fullHd();
+    square.width = 1280;
+    square.height = 1024;
+    host.picture.inner.setScreen(square);
+    EXPECT(phone.wasTold(EndReason::Restarted));
+    phone.follow();
+    EXPECT(phone.stream != 0 && phone.stream != old);
+    EXPECT(phone.sees());
+}
+
+void testBrokenPictures() {
+    const auto endsFor = [](Break how, EndReason reason) {
+        ScreenHostFixture host;
+        host.picture.how = how;
+        host.screen.start();
+        ScreenDevice phone(host, "a");
+        EXPECT(phone.play() == ScreenAnswer::Ok);
+        EXPECT(waitUntil([&] { return phone.endedWith() != EndReason::None; }));
+        EXPECT(phone.endedWith() == reason);
+        // One that breaks before the viewer was heard has nobody to send END to; the
+        // state and its notice say it.
+        EXPECT(host.notices.lastEpoch == host.epoch.current());
+        if (how == Break::GoesDeaf) EXPECT(phone.wasTold(reason));
+        // The operator reads it of the last try. No device loses its permission for it, or
+        // nobody could try again.
+        EXPECT(waitUntil([&] { return lines(host) == "graphicsFailed/"; }));
+        EXPECT(host.screen.mediaSupport().screenAvailable);
+        // It works again: so does the next stream, and the operator reads that too.
+        host.picture.how = Break::No;
+        phone.follow();
+        EXPECT(phone.play() == ScreenAnswer::Ok && phone.sees());
+        EXPECT(waitUntil([&] { return lines(host) == "/"; }));
+    };
+    TEST("a pipeline that refuses to start ends the stream");
+    endsFor(Break::Refuses, EndReason::EncoderFailed);
+    TEST("a capture that stops by itself ends the stream");
+    endsFor(Break::FailsLater, EndReason::CaptureFailed);
+    TEST("a pipeline that takes no order ends the stream");
+    endsFor(Break::GoesDeaf, EndReason::CaptureFailed);
+}
+
+void testHungDriver() {
+    TEST("a driver that never returns: the state answers, the grant goes, the stream ends");
+    ScreenHostFixture host({}, shortWaits());
+    host.picture.how = Break::HangsInStart;
+    host.screen.start();
+    ScreenDevice phone(host, "a");
+    EXPECT(phone.play() == ScreenAnswer::Ok);
+    EXPECT(waitUntil([&] { return host.picture.starts == 1; }));
+    phone.read(); // the driver is let go only below: these return, or the test does not
+    host.screen.overview();
+    // As the maintenance thread does, ten times a second.
+    EXPECT(waitUntil([&] {
+        host.sessions.notifyScreenPolicyChanged();
+        return phone.endedWith() == EndReason::EncoderFailed;
+    }));
+    EXPECT(phone.wasTold(EndReason::EncoderFailed));
+    EXPECT(!host.sessions.holdsScreenGrant("a"));
+    EXPECT_EQ(lines(host), std::string("notResponding/notResponding"));
+
+    TEST("and when it returns after all, the screen can be shown again");
+    host.picture.how = Break::No;
+    host.picture.letGo = true;
+    EXPECT(waitUntil([&] {
+        host.sessions.notifyScreenPolicyChanged();
+        return host.sessions.holdsScreenGrant("a");
+    }));
+    phone.follow();
+    EXPECT(phone.play() == ScreenAnswer::Ok && phone.sees());
+    EXPECT_EQ(lines(host), std::string("/"));
+}
+
+void testHungAppStart() {
+    TEST("any call into the system that never returns reads the same, an app's start as well");
+    ScreenHostFixture host({}, shortWaits());
+    host.apps.hangs = true;
+    host.screen.start();
+    host.apps.set({{"playnite", "playnite", "Playnite", false}});
+    ScreenDevice phone(host, "a");
+    EXPECT(waitUntil([&] { return phone.read().apps.size() == 2; }));
+    EXPECT(phone.ask(phone.request(PictureTarget::Self, SoundTarget::Picture, "playnite")) ==
+           ScreenAnswer::Ok);
+    EXPECT(waitUntil([&] { return lines(host) == "notResponding/notResponding"; }));
+
+    TEST("and the lines clear by themselves when it comes back after all");
+    host.apps.hangs = false;
+    EXPECT(waitUntil([&] { return lines(host) == "/"; }));
+}
+
+void testLostViewer() {
+    TEST("a viewer that goes silent is given up, and its place is free");
+    ScreenHostFixture host({}, shortWaits());
+    host.screen.start();
+    ScreenDevice phone(host, "a");
+    EXPECT(phone.play() == ScreenAnswer::Ok && phone.sees());
+    phone.viewer->quiet = true;
+    EXPECT(waitUntil([&] { return phone.endedWith() == EndReason::ViewerLost; }));
+    phone.follow();
+    EXPECT(phone.play() == ScreenAnswer::Ok && phone.sees());
+}
+
+void testEncoderGoes() {
+    TEST("an encoder that goes away ends the stream; one that comes back gives the grant back");
+    ScreenHostFixture host;
+    host.screen.start();
+    ScreenDevice phone(host, "a");
+    EXPECT(phone.play() == ScreenAnswer::Ok && phone.sees());
+    host.picture.setUnavailable(true);
+    EXPECT(phone.wasTold(EndReason::EncoderFailed));
+    EXPECT(waitUntil([&] { return !host.sessions.holdsScreenGrant("a"); }));
+    EXPECT_EQ(lines(host), std::string("graphicsFailed/"));
+    host.picture.setUnavailable(false);
+    EXPECT(waitUntil([&] { return host.sessions.holdsScreenGrant("a"); }));
+    EXPECT_EQ(lines(host), std::string("/"));
+}
+
+constexpr std::string_view ALL_WORKED = "worked, captured, encoded, heard";
+
+void testCheck() {
+    TEST("the check captures and encodes for a second, hears the sound and says what it used");
+    ScreenHostFixture host;
+    host.screen.start();
+    EXPECT(waitUntil([&] { return host.socket.port() != 0; }));
+    const auto askedAt = SteadyClock::now();
+    const ScreenCheck check = host.screen.check();
+    EXPECT_EQ(told(check), ALL_WORKED);
+    // More than the first: how many is the machine's affair.
+    EXPECT_TELLING(check.frames > 1 && check.frames <= 61, "frames " << check.frames);
+    EXPECT(SteadyClock::now() - askedAt >= 1s);
+    EXPECT(check.captured && check.captured->width == 1920 && check.captured->refreshHz == 60);
+    EXPECT(check.codec == VideoCodec::H264);
+    EXPECT(check.sendBufferBytes > 0);
+
+    TEST("and nothing leaves the PC for it");
+    EXPECT_EQ(host.socket.sends.load(), uint64_t{0});
+
+    TEST("a check that fails names the step, why, and the platform's number; the line agrees");
+    host.picture.how = Break::Refuses;
+    const ScreenCheck refused = host.screen.check();
+    EXPECT_EQ(told(refused), std::string("encode: graphicsFailed, heard"));
+    EXPECT_EQ(refused.code, int64_t{-12903});
+    EXPECT_EQ(refused.detail, std::string(PLATFORM_WORDS));
+    EXPECT_EQ(lines(host), std::string("graphicsFailed/"));
+    EXPECT(!host.log.has(PLATFORM_WORDS));
+    host.picture.how = Break::GoesDeaf;
+    EXPECT_EQ(told(host.screen.check()), std::string("capture: graphicsFailed, heard"));
+    host.picture.how = Break::FailsLater;
+    EXPECT_EQ(told(host.screen.check()), std::string("capture: graphicsFailed, heard"));
+
+    TEST("one that works clears the line");
+    host.picture.how = Break::No;
+    EXPECT_EQ(told(host.screen.check()), ALL_WORKED);
+    EXPECT_EQ(lines(host), std::string("/"));
+
+    TEST("what the PC says of itself is read again for a check");
+    host.picture.unavailable = true; // and nobody was told
+    EXPECT_EQ(told(host.screen.check()), std::string("encode: graphicsFailed, heard"));
+    EXPECT(!host.screen.mediaSupport().screenAvailable);
+    host.picture.unavailable = false;
+    EXPECT_EQ(told(host.screen.check()), ALL_WORKED);
+    EXPECT(host.screen.mediaSupport().screenAvailable);
+}
+
+void testCheckOfTheSound() {
+    TEST("a sound that fails after a picture that worked says both, and the line agrees");
+    ScreenHostFixture host;
+    host.screen.start();
+    host.sound.how = BreakableSound::Break::Refuses;
+    const ScreenCheck refused = host.screen.check();
+    EXPECT_EQ(told(refused), std::string("sound: captureFailed, captured, encoded"));
+    EXPECT_EQ(refused.code, int64_t{-10863});
+    EXPECT_EQ(lines(host), std::string("/captureFailed"));
+    EXPECT(!host.screen.mediaSupport().soundAvailable);
+    host.sound.how = BreakableSound::Break::FailsLater;
+    EXPECT_EQ(told(host.screen.check()), std::string("sound: captureFailed, captured, encoded"));
+
+    TEST("one that works gives the sound back");
+    host.sound.how = BreakableSound::Break::No;
+    EXPECT_EQ(told(host.screen.check()), ALL_WORKED);
+    EXPECT_EQ(lines(host), std::string("/"));
+    EXPECT(host.screen.mediaSupport().soundAvailable);
+
+    TEST("a source that gives nothing while nothing plays has not failed");
+    host.sound.how = BreakableSound::Break::GivesNothing;
+    EXPECT_EQ(told(host.screen.check()), ALL_WORKED);
+
+    TEST("a PC with nothing to play on");
+    host.sound.setUnavailable(true);
+    EXPECT_EQ(told(host.screen.check()), std::string("sound: noOutput, captured, encoded"));
+}
+
+void testCheckOfThePort() {
+    TEST("a port another program holds fails the last step alone, and the lane opens with it");
+    ScreenHostFixture host; // which tries a taken port again after 5 s
+    std::optional<TestSocket> squatter(std::in_place);
+    host.port = squatter->port();
+    host.screen.start();
+    EXPECT(waitUntil([&] { return lines(host) == "portInUse/portInUse"; }));
+    const std::string taken = "send: portInUse, captured, encoded, heard";
+    EXPECT_EQ(told(host.screen.check()), taken);
+    squatter.reset();
+    EXPECT_EQ(told(host.screen.check()), ALL_WORKED);
+    EXPECT_EQ(lines(host), std::string("/"));
+    EXPECT_EQ(host.socket.port(), host.port.load());
+
+    TEST("with the switch off it is opened for a moment, and closed");
+    host.allow(false);
+    EXPECT(waitUntil([&] { return host.socket.port() == 0; }));
+    EXPECT_EQ(told(host.screen.check()), ALL_WORKED);
+    EXPECT_EQ(host.socket.port(), uint16_t{0});
+    squatter.emplace();
+    host.port = squatter->port();
+    EXPECT_EQ(told(host.screen.check()), taken);
+    EXPECT_EQ(host.socket.sends.load(), uint64_t{0});
+}
+
+void testCheckWhileViewing() {
+    TEST("a check while a device sees and hears the PC takes nothing from it");
+    ScreenHostFixture host;
+    host.screen.start();
+    ScreenDevice phone(host, "a");
+    EXPECT(phone.play() == ScreenAnswer::Ok);
+    const ScreenCheck check = host.screen.check(); // also before the first frame
+    EXPECT_EQ(told(check), ALL_WORKED);
+    EXPECT(check.captured && check.captured->width == 1920);
+    EXPECT(phone.sees() && phone.hears());
+    EXPECT_EQ(told(host.screen.check()), ALL_WORKED);
+    EXPECT_EQ(host.picture.starts.load(), 1U);
+    EXPECT_EQ(host.sound.starts.load(), 1U);
+    EXPECT_EQ(phone.viewer->ends.load(), 0U);
+}
+
+void testCheckThatHangs() {
+    TEST("a call that never comes back: the check says so with its step, and does not wait");
+    ScreenHostFixture host({}, shortWaits());
+    host.screen.start();
+    host.sound.how = BreakableSound::Break::HangsInStart;
+    const auto askedAt = SteadyClock::now();
+    EXPECT_EQ(told(host.screen.check()), std::string("sound: notResponding"));
+    EXPECT(SteadyClock::now() - askedAt < 10s); // the longest a check may take is 12
+    EXPECT_EQ(lines(host), std::string("notResponding/notResponding"));
+    EXPECT_EQ(told(host.screen.check()), std::string("sound: notResponding"));
+
+    TEST("and works again when it comes back after all");
+    host.sound.how = BreakableSound::Break::No;
+    host.sound.letGo = true;
+    EXPECT(waitUntil([&] { return lines(host) == "/"; }));
+    EXPECT_EQ(told(host.screen.check()), ALL_WORKED);
+}
+
+} // namespace
+
+int main() {
+    if (sodium_init() < 0 || !netInit()) return 1;
+    return satellite::test::runMain("test_screen_service", [] {
+        testPlayAndStop();
+        testTakeOver();
+        testRefusals();
+        testEverySessionEnd();
+        testSwitch();
+        testPortChange();
+        testNothingToShow();
+        testSyntheticSource();
+        testApps();
+        testCloseAnApp();
+        testCastOwner();
+        testTheTray();
+        testKickedDuringAWrite();
+        testLostSoundStaysQuiet();
+        testSoundThatFails();
+        testSoundOutputGoes();
+        testPlatformWordsStayOut();
+        testLateNews();
+        testDestinations();
+        testAnotherViewer();
+        testShapeChange();
+        testBrokenPictures();
+        testHungDriver();
+        testHungAppStart();
+        testLostViewer();
+        testEncoderGoes();
+        testCheck();
+        testCheckOfTheSound();
+        testCheckOfThePort();
+        testCheckWhileViewing();
+        testCheckThatHangs();
+        testConsentAndChangeCallback();
+    });
+}

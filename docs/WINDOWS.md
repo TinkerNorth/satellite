@@ -174,7 +174,8 @@ That, and not the feature itself, is what makes controller audio look like it
 forwards everything: every sound on the desktop is being rendered into the
 pad's endpoint. With this on, Satellite puts the previous default back
 afterwards; turn it off to let the pad become the default the way Windows
-intended.
+intended. The PC's own sound reaches a device only through another switch,
+*Allow screen and sound*, which is off until you turn it on.
 
 A key missing from `config.json` reads as its default, so a config written
 before the switch was split keeps behaving exactly as it did. The live state
@@ -183,6 +184,157 @@ backend, and additively a top-level `controllerAudio` object whose `enabled` /
 `mic` / `speaker` / `hapticAudio` say what will actually flow; `GET /api/status`
 carries all five settings.
 
+## Screen capture and video encoding
+
+Satellite captures the primary Windows desktop directly on the GPU and encodes
+H.264 or HEVC into the screen media lane (`UDP 9880` by default). All system and
+driver libraries (`d3d11.dll`, `dxgi.dll`, `d3dcompiler_47.dll`,
+`nvEncodeAPI64.dll`, `amfrt64.dll`, `mfplat.dll`, `cfgmgr32.dll`, and Intel's
+DriverStore oneVPL runtime) are loaded by full path from `System32` or the
+adapter's verified DriverStore registration — never from `PATH` or the current
+working directory.
+
+### Capture, colour conversion, and HDR
+
+- **Primary capture:** DXGI Desktop Duplication (`IDXGIOutput5::DuplicateOutput1`
+  with `IDXGIOutput1::DuplicateOutput` fallback), zero CPU readback, with
+  hardware cursor shape compositing (colour, masked-colour, and monochrome) and
+  0° / 90° / 180° / 270° display rotation.
+- **Hybrid-GPU / virtual display fallback:** When Desktop Duplication reports
+  `DXGI_ERROR_UNSUPPORTED`, Satellite automatically switches to
+  `Windows.Graphics.Capture` (WGC) on the same D3D11 device.
+- **GPU colour & HDR→SDR pass:** Custom HLSL pixel shaders convert BGRA8 SDR,
+  HDR10 (`R10G10B10A2_UNORM` PQ BT.2020), and scRGB (`R16G16B16A16_FLOAT`) into
+  BT.709 limited-range NV12 with aspect-fit letterboxing/pillarboxing (`Y=16`,
+  `U=V=128`) and MPEG-2 / H.264 type-0 chroma siting.
+- **Secure desktop & UAC:** When Windows switches to the lock screen or a UAC
+  prompt (`E_ACCESSDENIED`), capture pauses cleanly, signals viewers that the
+  screen is temporarily blocked, and resumes automatically once the desktop
+  returns.
+
+### Encoder selection and vendor settings
+
+Satellite selects the best encoder on the adapter that owns the primary display
+(zero-copy D3D11 NV12). If that adapter has no hardware encoder, Satellite checks
+other hardware GPUs in the PC (cross-adapter NV12 transfer), and falls back to
+Windows' built-in software H.264 encoder when no hardware encoder is available
+(such as basic display adapters or virtual machines). Every emitted keyframe is
+verified to advertise zero picture reordering (`max_num_reorder_frames = 0`) and
+zero filler NALUs so still frames stay compact.
+
+| Backend | Target GPUs / Runtime | Min driver / version | Codecs | Low-latency & rate-control profile | Dynamic bitrate & `onLeftOut` |
+|---|---|---|---|---|---|
+| **NVIDIA NVENC** (`nvEncodeAPI64.dll`) | NVIDIA GeForce / RTX / Quadro (`0x10DE`) | Driver 471.41+ (NVENC API 11.1) | H.264, HEVC | Preset P1 + `ULTRA_LOW_LATENCY`, CBR, 1-frame VBV, `frameIntervalP=1` (0 B-frames), infinite GOP, `zeroReorderDelay=1`, `repeatSPSPPS=1`, `enableFillerDataInsertion=0`, `maxNumRefFrames=1`, BT.709 limited VUI | `NvEncReconfigureEncoder` (`resetEncoder=0`, `forceIDR=0`); NVENC with CBR/no-skip never drops frames silently |
+| **AMD AMF** (`amfrt64.dll`) | AMD Radeon / Ryzen iGPU (`0x1002`) | AMF runtime 1.4.24.0+ | H.264, HEVC | `USAGE_ULTRA_LOW_LATENCY`, `QUALITY_PRESET_SPEED`, CBR, 1-frame VBV, 0 B-frames, `LOWLATENCY_MODE=true`, `FILLER_DATA_ENABLE=false`, `RATE_CONTROL_SKIP_FRAME_ENABLE=false`, `MAX_NUM_REFRAMES=1`, infinite GOP, IDR-aligned headers, BT.709 limited | Dynamic `TargetBitrate`/`PeakBitrate`/`VBVBufferSize` without reset; frame skip disabled |
+| **Intel oneVPL / Quick Sync** (DriverStore `libmfx64-gen.dll` / `libmfxhw64.dll`) | Intel Arc, Xe, UHD / Iris (`0x8086`), bound by exact adapter LUID | Windows Intel Graphics DCH driver (DriverStore registered) | H.264, HEVC | `LowPower=ON` (auto-falls back to `OFF` if unsupported), `AsyncDepth=1`, `BEST_SPEED`, `GopRefDist=1` (0 B-frames), `NumRefFrame=1`, CBR + `BRCParamMultiplier`, `SkipFrame=NO_SKIP`, `RepeatPPS=ON`, `GPB=OFF`, `BitstreamRestriction=ON`, `LowDelayHrd=ON`, `GAME_STREAMING`, BT.709 limited | `MFXVideoENCODE_Reset` on bitrate change; `SkipFrame=NO_SKIP` keeps reference chain intact |
+| **Media Foundation Hardware MFT** (`mfplat.dll`) | Qualcomm Adreno (ARM64) and any GPU exposing a D3D11 hardware MFT | Windows 10/11 Media Foundation + vendor MFT | H.264, HEVC | `IMFDXGIDeviceManager` zero-copy D3D11 NV12, `AVLowLatencyMode=true`, CBR, 1-frame buffer, `DefaultBPictureCount=0`, `QualityVsSpeed=0`, sync & async MFT event loop, BT.709 limited + Annex-B VUI/filler sanitizer | Live `AVEncCommonMeanBitRate` update via `ICodecAPI`; empty outputs surfaced explicitly |
+| **Windows Software H.264 MFT** (`CLSID_CMSH264EncoderMFT`) | Built-in calm fallback on any Windows 10/11 PC / VM without hardware encode | Built into Windows 10/11 (`mfplat.dll`) | H.264 | Reusable NV12 staging readback, `AVLowLatencyMode=true`, CBR, 0 B-frames, `QualityVsSpeed=0`, Annex-B VUI/filler sanitizer | Live `AVEncCommonMeanBitRate` update; tagged `(software)` in `Check now` / dashboard |
+
+### Owner hardware verification checklist (`Check now`)
+
+Use **Check now** in the Dashboard (`POST /api/screen/selftest`) to verify a
+Windows host before streaming:
+
+1. **Capabilities & encoder probe:** Confirm `Check now` reports `supported: true`,
+   names the expected GPU and backend tag (e.g. `NVIDIA GeForce ... (NVENC)`,
+   `AMD Radeon ... (AMF)`, `Intel ... (Quick Sync)`, `Qualcomm ... (Media
+   Foundation)`, or `Windows H.264 (software)` on a VM/basic adapter), and lists
+   H.264 / HEVC with the display resolution and refresh rate.
+2. **Driver version check:** If `Check now` reports a driver-too-old message
+   (NVIDIA < 471.41 or AMD AMF < 1.4.24.0), update the GPU driver and run
+   **Check now** again.
+3. **SDR & HDR desktop:** Toggle Windows **Use HDR** on and off while streaming;
+   verify SDR desktop colours remain crisp and HDR content tonemaps smoothly
+   without blown highlights or crushed blacks.
+4. **Display rotation & aspect fit:** Rotate the display to 90° / 180° / 270° and
+   verify the viewer receives an upright, aspect-fitted image with clean black
+   bars.
+5. **Hardware cursors:** Move over text (monochrome I-beam), standard arrow
+   (colour), and inverted/masked cursor shapes and verify the cursor renders at
+   the exact hotspot.
+6. **UAC / Lock screen recovery:** Trigger a UAC prompt or press `Win+L`, confirm
+   the stream pauses cleanly without dropping the session, and resumes as soon as
+   the desktop returns.
+7. **Still screen & slow viewer:** Leave the desktop completely idle and verify
+   bitrate drops sharply (compact still frames, zero filler bloat); verify
+   smooth pacing when the viewer reports `BEHIND`.
+
+## PC sound, apps and keep-awake
+
+When screen viewing is enabled, Satellite on Windows provides three host
+adapters alongside the media socket:
+
+- **PC sound (`WasapiSoundPort`)**: captures the default Windows playback
+  device (`eRender`, `eConsole`) through event-driven shared-mode WASAPI
+  loopback on an MMCSS `"Pro Audio"` thread, downmixes mono and surround
+  (5.1 / 7.1, ITU-R BS.775) to stereo float32, resamples to 48 kHz and delivers
+  5 ms (`240`-frame) blocks to the Opus feed. Satellite's own HIDMaestro
+  virtual pad endpoints are skipped via their PnP parent chain so desktop audio
+  is never mirrored from a virtual controller. Default-device switches and
+  format changes are followed through `IMMNotificationClient`. The PC's own
+  speakers keep playing; muting them while streaming is deferred (see
+  [PARITY.md](../tests/PARITY.md)).
+- **Apps (`WinAppsPort`)**: offers Desktop (always running), Steam Big Picture
+  and Playnite when detected, watching changes through `SetWinEventHook`,
+  process handles and a 5 s watchdog backstop. App names, window titles and
+  install paths are never logged.
+  - **Steam Big Picture**: detected from `HKCU\Software\Valve\Steam\SteamPath`,
+    launched and brought forward with `steam://open/bigpicture`, asked to close
+    with `steam://close/bigpicture`. Running means a top-level `SDL_app` window
+    owned by `steamwebhelper.exe` under Steam's folder whose title matches
+    `Steam Big Picture Mode` (or `SP_WindowTitle_BigPicture` read from
+    `steamui\localization\steamui_<lang>-json.js`) or whose rectangle covers a
+    monitor; a hidden window still counts behind a game. Entering is confirmed
+    after 750 ms and leaving after 2.5 s.
+  - **Playnite**: detected from a running Playnite process, the registered
+    `Playnite` URI handler, the Uninstall registry or `%LOCALAPPDATA%\Playnite`.
+    Launched with `Playnite.FullscreenApp.exe --startfullscreen --hidesplashscreen --nolibupdate`,
+    reported running while `Playnite.FullscreenApp.exe` is alive, and asked to
+    close with `--shutdown`.
+- **Keep-awake (`WinKeepAwakePort`)**: holds `PowerRequestDisplayRequired` and
+  `PowerRequestSystemRequired` via `PowerCreateRequest` while a picture is
+  shown and clears both when viewing stops.
+- **Media socket (`UdpMediaSocket`)**: uses runtime-probed `UDP_SEND_MSG_SIZE`
+  (Windows USO via `WSASendMsg`) for runs of equal-size datagrams with
+  automatic fallback to plain `sendto`, and runtime-loaded System32
+  `qwave.dll` (`QOSAddSocketToFlow` with `QOSTrafficTypeAudioVideo`, marking
+  CS5 / DSCP 40) per proven viewer address on the control thread. If the qWAVE
+  service is absent, datagrams are sent unmarked and a single notice is logged.
+
+### Real-PC verification checklist
+
+The Steam, Playnite, WASAPI loopback, qWAVE and USO paths cannot be executed on
+non-Windows build hosts. Verify these first on a real Windows 10/11 machine:
+
+1. **Sound output and hot-switch**: open **Settings → Screen and sound** and
+   confirm `Sound` shows `Ready` with the default playback device's friendly
+   name (or `No sound output` when all outputs are disabled). Switch the
+   Windows default playback device to headphones and back while streaming;
+   confirm audio follows without restarting the stream and silence sends no
+   audio packets. Test with a 44.1 kHz, 48 kHz, 96 kHz and 5.1/7.1 output
+   format, and verify a composite HIDMaestro pad endpoint is ignored.
+2. **Steam Big Picture**: confirm Steam Big Picture appears as `Found` when
+   Steam is installed. Launch it from a Dish client (`steam://open/bigpicture`),
+   verify it transitions to `running` after ~750 ms, launch a game so Big
+   Picture hides behind it and confirm it stays `running`, test with a
+   non-English Steam UI language to confirm `SP_WindowTitle_BigPicture`
+   parsing, and close it (`steam://close/bigpicture`) to verify it exits after
+   ~2.5 s without killing Steam.
+3. **Playnite**: confirm Playnite appears as `Found` across standard and
+   portable installs, launches in fullscreen with splash and library update
+   suppressed, stays `running` while `Playnite.FullscreenApp.exe` lives (and
+   not when only `Playnite.DesktopApp.exe` runs), and closes cleanly via
+   `--shutdown`.
+4. **Concurrent apps and privacy**: run Steam Big Picture and Playnite at the
+   same time and verify both report `running` independently; inspect
+   `%LOCALAPPDATA%\TinkerNorth\Satellite\logs\` and `GET /api/diagnostics` to
+   confirm no audio device name, app name, window title or install path appears.
+5. **Keep-awake and socket marking**: run `powercfg /requests` while a picture
+   is shown (confirm `DISPLAY` and `SYSTEM` requests for `satellite.exe`) and
+   after stopping (confirm both clear). On a LAN capture, confirm USO coalescing
+   delivers frames cleanly and qWAVE marks outgoing packets CS5 (DSCP 40) when
+   the `QWAVE` service is running.
+
 ## Uninstalling
 
 Use **Settings → Apps → Installed Apps → Satellite → Uninstall**, or run
@@ -190,10 +342,10 @@ the uninstaller from the Start Menu. The uninstaller will:
 
 - Stop `satellite.exe` if it's running.
 - Remove the Windows Firewall rules the installer added (UDP input 9876,
-  discovery 9879, mDNS 5353, HTTPS client API 9443), plus the stale
-  "Satellite HTTP" (TCP 9877; the admin server binds loopback, so no rule
-  is added anymore) and "Satellite Pairing" (TCP 9878) rules if an older
-  install left them behind.
+  screen and sound 9880, discovery 9879, mDNS 5353, HTTPS client API 9443),
+  plus the stale "Satellite HTTP" (TCP 9877; the admin server binds loopback,
+  so no rule is added anymore) and "Satellite Pairing" (TCP 9878) rules if an
+  older install left them behind.
 - Delete the program files, Start Menu and Desktop shortcuts, and the
   HKCU "Run at login" registry entry.
 - Ask whether to also uninstall the ViGEmBus driver. The default is

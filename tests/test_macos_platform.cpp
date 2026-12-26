@@ -710,11 +710,13 @@ static void testAutoStartLegacyPlistUpgradeWithManagedLoginItem() {
 
 static void testBundleInfoPlistTemplate() {
     const std::string plist = slurp(MACOS_INFO_PLIST_IN);
-    TEST("macOS Info.plist template: declares LSUIElement=true and NSHumanReadableCopyright");
+    TEST("macOS Info.plist template: declares LSUIElement=true, copyright, and audio capture "
+         "usage");
     EXPECT(!plist.empty());
     EXPECT(plist.find("<key>LSUIElement</key>") != std::string::npos);
     EXPECT(plist.find("<true/>") != std::string::npos);
     EXPECT(plist.find("<key>NSHumanReadableCopyright</key>") != std::string::npos);
+    EXPECT(plist.find("<key>NSAudioCaptureUsageDescription</key>") != std::string::npos);
 }
 
 int main() {

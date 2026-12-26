@@ -9,6 +9,13 @@
 //   3. DatagramReceiver::wake() immediately unblocks a long (30 s) receive().
 //   4. ReceiveWake::wake() immediately unblocks a blocking recvfrom() with no
 //      SO_RCVTIMEO on POSIX (and on Windows).
+//   5. The controller port is its own: nobody binds it beside us on any address, and
+//      one that another program holds on one address is taken, said to be, and bound
+//      once it is free.
+//   6. The screen's two threads block with no stream, wake at once for one, block
+//      again when it is gone, and stop promptly.
+//   7. The thread that searches for TVs starts with the first question, and sleeps with
+//      no end once nobody asks any more.
 #include "adapters/client_adapter.h"
 #include "app/app_state.h"
 #include "app/wire_stats.h"
@@ -21,6 +28,8 @@
 #include "net/net_compat.h"
 #include "net/receive_wake.h"
 #include "net/receiver.h"
+#include "net/screen_lanes.h"
+#include "net/udp_media_socket.h"
 
 #include <sodium.h>
 
@@ -33,6 +42,7 @@
 #include <thread>
 #include <vector>
 
+#include "cast_loopback.h"
 #include "test_util.h"
 
 using namespace std::chrono_literals;
@@ -42,6 +52,7 @@ using Clock = std::chrono::steady_clock;
 std::unique_ptr<ConfigStore> g_configStore;
 std::atomic<bool> g_appRunning{true};
 std::atomic<bool> g_listening{false};
+std::atomic<uint16_t> g_listeningPort{0};
 std::atomic<bool> g_mdnsResponderActive{false};
 std::atomic<bool> g_uiAccess{false};
 std::atomic<uint64_t> g_packetCount{0};
@@ -181,7 +192,8 @@ void testMaintenanceIdleSleepAndImmediateWake() {
         svc.upsertSession("dev-1", "Test Dish", "127.0.0.1", pairingKey, ctrls, false);
     EXPECT(!up.connectionId.empty());
     EXPECT(waitFor([&] { return gamepad.idleInputCalls.load() > 0; }, 1000ms));
-    EXPECT(gamepad.recheckCalls.load() > 0);
+    // The loop does this after that, so seeing the one says nothing of the other yet.
+    EXPECT(waitFor([&] { return gamepad.recheckCalls.load() > 0; }, 1000ms));
 
     // Closing all sessions returns maintenance to 0 Hz sleep once the current
     // tick finishes.
@@ -304,6 +316,149 @@ void testReceiveWakeUnblocksBlockingRecvfrom() {
     if (sock != INVALID_SOCKET) closesocket(sock);
 }
 
+void testControllerPortAlone() {
+    TEST("the controller port is its own: no other socket takes it, on any address");
+    clearLogs();
+    uint16_t taken = 0;
+    const SOCKET squatter = bindLoopbackUdp(taken);
+    uint16_t ours = 0;
+    closesocket(bindLoopbackUdp(ours));
+    Config config;
+    config.udpPort = ours;
+    g_configStore = std::make_unique<ConfigStore>(config, nullptr);
+    CountingGamepad gamepad;
+    ClientAdapter client;
+    CaptureLog log;
+    SessionService svc(gamepad, client, log);
+    g_appRunning.store(true, std::memory_order_seq_cst);
+    std::thread receiver([&] { receiverThread(svc, client); });
+    EXPECT(waitFor([] { return g_listening.load(); }, 30s));
+    const auto takes = [ours](uint32_t address, bool reuse) {
+        const SOCKET other = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        const int on = reuse ? 1 : 0;
+        setsockopt(other, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&on), sizeof(on));
+        sockaddr_in to{};
+        to.sin_family = AF_INET;
+        to.sin_addr.s_addr = htonl(address);
+        to.sin_port = htons(ours);
+        const bool bound = bind(other, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == 0;
+        closesocket(other);
+        return bound;
+    };
+    EXPECT_TELLING(!takes(INADDR_LOOPBACK, false), "port " << ours);
+    EXPECT_TELLING(!takes(INADDR_ANY, false), "port " << ours);
+#ifdef _WIN32
+    // Where a socket that asks for reuse needs nobody's leave.
+    EXPECT_TELLING(!takes(INADDR_LOOPBACK, true), "port " << ours);
+    EXPECT_TELLING(!takes(INADDR_ANY, true), "port " << ours);
+#endif
+
+    const auto stop = [&receiver] {
+        g_appRunning.store(false, std::memory_order_seq_cst);
+        wakeReceiver();
+        receiver.join();
+    };
+    stop();
+
+    TEST("a port somebody holds on one address is taken, and said to be");
+    const auto set = [](uint16_t port) {
+        g_configStore->update([port](Config& c) {
+            c.udpPort = port;
+            return true;
+        });
+    };
+    set(taken);
+    g_appRunning.store(true, std::memory_order_seq_cst);
+    receiver = std::thread([&] { receiverThread(svc, client); });
+    const std::string said = "Failed to bind UDP port " + std::to_string(taken) + "; retrying";
+    EXPECT_TELLING(waitFor([&] { return logsContain(said); }, 30s),
+                   "listening " << g_listening.load() << " on " << taken);
+    EXPECT(!g_listening);
+
+    TEST("another port set meanwhile is bound without a restart");
+    clearLogs();
+    set(ours);
+    EXPECT(waitFor([] { return g_listening.load(); }, 30s));
+    EXPECT(logsContain("Listening on UDP port " + std::to_string(ours)));
+    stop();
+    set(taken);
+    g_appRunning.store(true, std::memory_order_seq_cst);
+    receiver = std::thread([&] { receiverThread(svc, client); });
+    EXPECT(waitFor([&] { return logsContain(said); }, 30s));
+
+    TEST("and it is bound once that program is gone");
+    closesocket(squatter);
+    EXPECT(waitFor([] { return g_listening.load(); }, 30s));
+    EXPECT(logsContain("Listening on UDP port " + std::to_string(taken)));
+    stop();
+    g_configStore.reset();
+}
+
+void testScreenThreadsBlockWithNoStream() {
+    TEST("the screen's threads block with no stream, wake at once for one, and stop promptly");
+    using namespace satellite::screen;
+    UdpMediaSocket socket;
+    ScreenLanes lanes(socket, gfMultiplyAddScalar, {});
+    std::string error;
+    EXPECT(lanes.start(0, error));
+    std::this_thread::sleep_for(100ms);
+    uint64_t turns = lanes.senderTurns();
+    std::this_thread::sleep_for(700ms);
+    EXPECT_EQ(lanes.senderTurns(), turns);
+
+    LaneSetup setup;
+    setup.streamId = nativeStreamId(1);
+    setup.viewer = {htonl(INADDR_LOOPBACK), 9};
+    EXPECT(lanes.open(setup) != nullptr);
+    EXPECT(waitFor([&] { return lanes.senderTurns() > turns; })); // it slept with no end
+    // Two loops a pass: a stream nobody answers knocks every 50 ms and no more.
+    turns = lanes.senderTurns();
+    const Clock::time_point from = Clock::now();
+    std::this_thread::sleep_for(500ms);
+    const uint64_t turned = lanes.senderTurns() - turns;
+    const auto knocks = static_cast<uint64_t>((Clock::now() - from) / 50ms) + 1;
+    EXPECT_TELLING(turned <= 2 * knocks + 6, turned << " turns, " << knocks << " knocks");
+
+    lanes.end(nativeStreamId(1), EndReason::Stopped);
+    EXPECT(waitFor([&] { return !lanes.closed().empty(); }));
+    lanes.forget(nativeStreamId(1));
+    std::this_thread::sleep_for(100ms);
+    turns = lanes.senderTurns();
+    std::this_thread::sleep_for(700ms);
+    EXPECT(lanes.senderTurns() - turns <= 2);
+    const uint64_t settled = lanes.senderTurns();
+    std::this_thread::sleep_for(700ms);
+    EXPECT_EQ(lanes.senderTurns(), settled);
+
+    const Clock::time_point t0 = Clock::now();
+    lanes.stop();
+    EXPECT(Clock::now() - t0 < 5s);
+}
+
+void testCastControlSleepsWhenNobodyAsks() {
+    TEST("the search for TVs has no thread before the first question, and sleeps after the last");
+    using namespace satellite::cast;
+    using namespace satellite::cast::test;
+    CastControl control(loopbackSetup({}, quietPort(), std::make_shared<RecordedMedia>()));
+    control.setChangeCallback([] {});
+    std::this_thread::sleep_for(50ms);
+    EXPECT_EQ(control.turns(), uint64_t{0});
+
+    control.search();
+    EXPECT(waitFor([&] { return control.found().searching; }, 30s));
+    EXPECT(waitFor([&] { return !control.found().searching; }, 30s));
+    std::this_thread::sleep_for(100ms);
+    const uint64_t turns = control.turns();
+    std::this_thread::sleep_for(700ms);
+    EXPECT_EQ(control.turns(), turns);
+
+    control.search();
+    EXPECT(waitFor([&] { return control.found().searching; }, 30s)); // it slept with no end
+    const Clock::time_point t0 = Clock::now();
+    control.close();
+    EXPECT(Clock::now() - t0 < 5s);
+}
+
 } // namespace
 
 void logMsg(LogLevel, const std::string&, const std::string& message) {
@@ -321,6 +476,9 @@ int main() {
         testDiscoveryIdleAndToggleWake();
         testDatagramReceiverWakeFromLongWait();
         testReceiveWakeUnblocksBlockingRecvfrom();
+        testControllerPortAlone();
+        testScreenThreadsBlockWithNoStream();
+        testCastControlSleepsWhenNobodyAsks();
         netShutdown();
         return 0;
     });

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <string_view>
 
 namespace bits = satellite::bits;
 
@@ -36,8 +37,12 @@ size_t writeDnsName(uint8_t* out, size_t outCap, const std::string& dottedName) 
     return pos;
 }
 
-size_t readDnsName(const uint8_t* packet, size_t packetLen, size_t offset, std::string& outName) {
-    outName.clear();
+namespace {
+
+// Hands each label of the name at `offset` to `label`, through its compression
+// pointers. Returns bytes consumed in the source, or 0 on malformed input.
+template <typename Label>
+size_t walkDnsName(const uint8_t* packet, size_t packetLen, size_t offset, const Label& label) {
     if (packet == nullptr) return 0;
     size_t pos = offset;
     size_t consumedBeforeJump = 0; // bytes consumed before any compression jump
@@ -71,11 +76,30 @@ size_t readDnsName(const uint8_t* packet, size_t packetLen, size_t offset, std::
         if (bits::anySet(b, 0xC0U)) return 0; // reserved bits set
         const size_t labelLen = b;
         if (pos + 1 + labelLen > packetLen) return 0;
-        outName.append(reinterpret_cast<const char*>(packet + pos + 1), labelLen);
-        outName.push_back('.');
+        label(std::string_view(reinterpret_cast<const char*>(packet + pos + 1), labelLen));
         pos += 1 + labelLen;
     }
     return 0;
+}
+
+} // namespace
+
+size_t readDnsName(const uint8_t* packet, size_t packetLen, size_t offset, std::string& outName) {
+    outName.clear();
+    return walkDnsName(packet, packetLen, offset, [&](std::string_view label) {
+        outName.append(label);
+        outName.push_back('.');
+    });
+}
+
+size_t readWireName(const uint8_t* packet, size_t packetLen, size_t offset, std::string& outName) {
+    outName.clear();
+    const size_t consumed = walkDnsName(packet, packetLen, offset, [&](std::string_view label) {
+        outName.push_back(static_cast<char>(label.size()));
+        outName.append(label);
+    });
+    outName.push_back('\0');
+    return outName.size() <= MAX_WIRE_NAME ? consumed : 0;
 }
 
 namespace {

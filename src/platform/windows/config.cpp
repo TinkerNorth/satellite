@@ -173,3 +173,19 @@ std::string getCurrentDate() {
     const size_t n = strftime(buf, sizeof(buf), "%Y-%m-%d", &tm);
     return {buf, n};
 }
+
+std::vector<std::string> systemLanguages() {
+    ULONG count = 0;
+    ULONG size = 0;
+    if (GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &count, nullptr, &size) == 0) return {};
+    // Each name ends in a zero, and the list in one more.
+    std::wstring names(size, L'\0');
+    if (GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &count, names.data(), &size) == 0) return {};
+    std::vector<std::string> out;
+    for (size_t at = 0; at < names.size() && names[at] != L'\0';) {
+        const std::wstring name(names.c_str() + at);
+        out.push_back(narrowPath(name));
+        at += name.size() + 1;
+    }
+    return out;
+}

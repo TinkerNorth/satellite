@@ -28,6 +28,11 @@ enum class ThreadRole : uint8_t {
     Gui,
     Pointer,
     Mic,
+    ScreenSend,
+    ScreenReceive,
+    ScreenWorker,
+    ScreenPicture,
+    CastControl,
     Other,
 };
 
@@ -63,6 +68,16 @@ constexpr const char* threadRoleName(ThreadRole role) {
         return "Pointer";
     case ThreadRole::Mic:
         return "Mic";
+    case ThreadRole::ScreenSend:
+        return "ScreenSend";
+    case ThreadRole::ScreenReceive:
+        return "ScreenReceive";
+    case ThreadRole::ScreenWorker:
+        return "ScreenWorker";
+    case ThreadRole::ScreenPicture:
+        return "ScreenPicture";
+    case ThreadRole::CastControl:
+        return "CastControl";
     case ThreadRole::Other:
         return "Other";
     }

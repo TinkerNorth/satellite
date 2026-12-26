@@ -611,6 +611,7 @@ function renderNetInfoPanel(containerId, d) {
     }
   }
   html += netInfoRow(t('netinfo.port.udp'), port(p.udp));
+  html += netInfoRow(t('netinfo.port.screen'), port(p.screen));
   html += netInfoRow(t('netinfo.port.web'), port(p.web));
   html += netInfoRow(t('netinfo.port.client'), port(p.client));
   html += netInfoRow(t('netinfo.port.discovery'), port(p.discovery));

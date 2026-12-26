@@ -23,11 +23,13 @@ const char* const SECRETS[] = {
     "Kitchen Wi-Fi",
     "482913",
     "c0ffee00c0ffee00c0ffee00c0ffee00",
+    "xdg-portal-restore-token-secret-998877",
 };
 
 Config configWithEverySecret() {
     Config cfg;
     cfg.networkInterface = SECRETS[4];
+    cfg.screenRestoreToken = SECRETS[7];
     PairedDevice d;
     d.id = SECRETS[1];
     d.name = SECRETS[2];
@@ -51,6 +53,8 @@ Json configFixture() {
                    {"list", {{{"senderIP", SECRETS[3]}, {"kept", 1}}}},
                    {"hmacProof", SECRETS[6]}};
     for (const char* key : DIAGNOSTICS_FORBIDDEN_KEYS) j["everyKey"][key] = SECRETS[6];
+    // As a write of the screen holds it.
+    j["everyKey"]["viewer"] = {{"port", 40000}, {"salt", SECRETS[6]}};
     return j;
 }
 

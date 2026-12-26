@@ -23,10 +23,18 @@ DispatchResult dispatchInnerMessage(SessionService& svc, uint32_t token, uint16_
         result.handled = true;
         break;
     }
-    case satellite::InboundMessage::HeartbeatPing:
-        svc.handleHeartbeat(token);
+    case satellite::InboundMessage::HeartbeatPing: {
+        // Any payload is a heartbeat, as it always was; four bytes or more
+        // start with the client's screen epoch.
+        result.carriedScreenEpoch = msgLen >= HEARTBEAT_SCREEN_EPOCH_BYTES;
+        if (result.carriedScreenEpoch) {
+            svc.handleHeartbeat(token, satellite::readBE32(payload));
+        } else {
+            svc.handleHeartbeat(token);
+        }
         result.handled = true;
         break;
+    }
     case satellite::InboundMessage::Motion: {
         // ctrlIdx(1) + MOTION_WIRE_PAYLOAD_BYTES(16) = 17 bytes. Explicit LE
         // shifts (not a struct memcpy) keep the wire byte-order-independent.

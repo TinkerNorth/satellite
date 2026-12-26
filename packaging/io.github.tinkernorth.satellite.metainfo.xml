@@ -45,6 +45,7 @@
     <p>Features:</p>
     <ul>
       <li>Virtual Xbox 360 gamepad created through the kernel uinput device</li>
+      <li>Low-latency Linux screen and desktop sound streaming via Wayland Portal/PipeWire or X11 with NVENC, VA-API, and OpenH264 encoding</li>
       <li>PIN based pairing with per-session encryption keys</li>
       <li>Automatic discovery of hosts on the local network</li>
       <li>Multiple controllers forwarded to a single host</li>

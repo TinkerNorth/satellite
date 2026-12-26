@@ -1,6 +1,6 @@
 # Dish ↔ Satellite protocol contract
 
-Version: protocol 5 · 2026-12-13. This document is the single source of truth for the
+Version: protocol 6 · 2026-12-25. This document is the single source of truth for the
 client ↔ server contract. It replaces the former `protocol.md`, `connection-api.md`
 (this repo) and `wire-format.md` (dish-android). Both ends implement against this file.
 
@@ -12,7 +12,10 @@ Principle: **control plane and data plane are split.**
 - Data = UDP streams on **9876**: input, heartbeat, motion, battery, touchpad,
   session pointer, controller mic audio up; heartbeat ack, rumble, lightbar,
   trigger effects, player LEDs, controller speaker audio, mic LED, controller
-  haptic audio, pointer refusal status, session-close notify down.
+  haptic audio, pointer refusal status, screen state notice, session-close notify down.
+- Media = UDP on the **screen port** (default **9880**): the PC's picture and sound
+  down, reports and clock probes up. Its own socket, keys, packet numbers and replay
+  window; nothing of the 9876 lane is reused. See Screen, sound and apps.
 
 One user action = one call. Partial success rides in the response body (per-controller
 results), never in HTTP error codes.
@@ -24,10 +27,12 @@ results), never in HTTP error codes.
 | 9443 | HTTPS (TOFU-pinned self-signed TLS) | LAN clients | Pairing, sessions, controllers, catalog, capabilities |
 | 9876 | UDP (ChaCha20-Poly1305) | LAN clients | Input/telemetry streams + authenticated notifications |
 | 9877 | HTTP, loopback only | Operator | Admin web UI + admin API (never client-facing) |
+| 9880 | UDP (AES-256-GCM or ChaCha20-Poly1305) | LAN clients | The PC's picture and sound (`screenPort`, configurable; the stream offer names it) |
 | 9879 | UDP broadcast | LAN clients | Legacy discovery beacon (fallback; passive on the client) |
 | 5353 | mDNS `_satellite._udp` | LAN clients | Primary discovery; TXT carries `mid` (machineId), `pair` (9443) |
 
 There is no client-facing TCP pairing port and no client-facing HTTP API on 9877.
+Port 9878 was the protocol-0 pairing listener and is never reused.
 
 ## Identity
 
@@ -174,7 +179,7 @@ Request:
       "preferredBackend": null
     }
   ],
-  "hostFeatures": { "mouseControl": true }
+  "hostFeatures": { "mouseControl": true, "screen": true }
 }
 ```
 
@@ -209,7 +214,8 @@ Response (200):
     }
   ],
   "hostFeatures": {
-    "mouseControl": { "granted": true }
+    "mouseControl": { "granted": true },
+    "screen": { "granted": false, "reason": "disabledByHost" }
   }
 }
 ```
@@ -231,6 +237,20 @@ PC). Satellite exposes an explicit host `"allowMouseControl"` toggle (default `t
 turning it off immediately stops live pointer injection and denies `mouseControl`
 requests with `"disabledByHost"`, distinct from `"notSupported"` on platforms without
 relative mouse injection (such as macOS).
+
+`screen` (protocol 6) is the larger step: a device that holds it can see the PC's
+screen, hear its sound and start the apps the PC lists. Satellite exposes an explicit
+host `"allowScreen"` toggle, **default `false`**: a pairing made for controllers does
+not gain the screen until the operator turns it on. Off, a `screen` request is denied
+with `"disabledByHost"`; a platform with no capture or encoder built in, or a PC with no
+graphics card that can encode, answers `"notSupported"`, since neither passes by itself;
+one whose capture or encoder cannot run now (a driver that failed, no display, a locked
+session, a missing screen-recording permission) answers `"backendUnavailable"`.
+Turning the toggle either way moves the `epoch` of every session that asked for
+`screen`, and the reconcile read reports the grant as it stands, so a client follows
+the change within one heartbeat without a new PUT. A client asks for `screen` only
+while the PC's capabilities say `host.screen.supported`, and treats a denial as
+settled: it never re-PUTs a session to ask again. See Screen, sound and apps.
 
 Descriptor rules:
 
@@ -396,7 +416,9 @@ caller's own session.
     "catalog": { "supported": true },
     "mouseControl": { "supported": true, "available": true },
     "keyboardControl": { "supported": false },
-    "rumble": { "supported": true, "available": true }
+    "rumble": { "supported": true, "available": true },
+    "screen": { "supported": true, "available": true },
+    "sound": { "supported": true, "available": true }
   },
   "controllerAudio": { "enabled": true, "mic": true, "speaker": true, "hapticAudio": true }
 }
@@ -490,7 +512,12 @@ missing). `catalog.supported` is the presence signal: a server emitting `host` a
 sets it true, so a client treats its absence as "older satellite, fall back to the
 default". The block is additive: an older server omits it and the client degrades
 gracefully. (`host.rumble` is the host return-channel; the per-type `rumble` feature
-is a different layer, whether the emulated pad has a motor.)
+is a different layer, whether the emulated pad has a motor.) For `host.screen` and
+`host.sound` a client offers what is `supported` and never disables anything because
+`available` is false: the operator's switch, an unplugged speaker and a failure a minute
+ago all read so, and nothing says when that changes. The session's grant alone says
+whether it may see the screen, and a write that asks for a sound the PC cannot give is
+answered (see Write).
 
 #### Submit-path latency
 
@@ -603,7 +630,9 @@ to present it (static, localized) → **capabilities** = what is true right now
   "hostFeatures": {
     "mouseControl": { "supported": true, "modes": ["off", "ds4", "mouse"] },
     "keyboardControl": { "supported": false },
-    "rumble": { "supported": true }
+    "rumble": { "supported": true },
+    "screen": { "supported": true },
+    "sound": { "supported": true }
   }
 }
 ```
@@ -665,8 +694,10 @@ to present it (static, localized) → **capabilities** = what is true right now
 - `hostFeatures` is PURE capability data: what the HOST can be driven to do,
   independent of any controller slot. Inventory: `mouseControl` (the touchpad
   relative-mouse path; `modes` enumerates valid descriptor `touchpadMode` values),
-  `keyboardControl` (host keystroke injection, SEND), and `rumble` (the host streams
-  feedback back to the client, RECEIVE). A feature the backend cannot do reports
+  `keyboardControl` (host keystroke injection, SEND), `rumble` (the host streams
+  feedback back to the client, RECEIVE), and from protocol 6 `screen` (the PC's
+  picture, with its apps) and `sound` (the PC's own sound, which rides the screen
+  grant). A feature the backend cannot do reports
   `supported: false` (e.g. `keyboardControl` until an injection backend ships) and the
   client leaves it unoffered. Future slugs when implemented: `mediaKeys`, …
 - Scope: the catalog describes what the SATELLITE can create or do on the host. Which
@@ -784,7 +815,7 @@ Up (client → server):
 |--------|------|---------|
 | 0x0001 | INPUT (v1, 13B) | ctrlIdx(1) + GamepadReport(12, XUSB layout, LE) |
 | 0x0001 | INPUT (v4, 17B) | ctrlIdx(1) + GamepadReport(12, XUSB layout, LE) + extButtons(u32 LE). See Extended buttons. |
-| 0x0002 | HEARTBEAT | empty |
+| 0x0002 | HEARTBEAT | empty. A session settled at protocol 6 that holds the `screen` grant sends `screenEpoch(u32 BE)` instead: the screen epoch its client last read, 0 before its first read. The receiver reads HEARTBEAT by length. See Screen state notice. |
 | 0x000A | MOTION | ctrlIdx(1) + gyroX/Y/Z(3×i16 LE) + accelX/Y/Z(3×i16 LE) + timestampDeltaUs(u32 LE) |
 | 0x000B | BATTERY | ctrlIdx(1) + level(1: 0..100 or 0xFF unknown) + status(1: 0 unknown,1 discharging,2 charging,3 full,4 wired) |
 | 0x000C | TOUCHPAD (v1, 16B) | ctrlIdx(1) + flags(1: b0 f0 active, b1 f1 active, b2 button) + f0 id(1)+x(i16 LE)+y(i16 LE) + f1 id(1)+x(i16 LE)+y(i16 LE) + eventTimeMs(u32 LE) |
@@ -811,6 +842,8 @@ Down (server → client):
 | 0x0014 | MIC_LED | ctrlIdx(1) + state(1: 0 off, 1 on, 2 pulse): the mic-mute lamp state the game asked for. Coalesced last-value-wins like LIGHTBAR. Sent only to senders whose descriptor advertised `mic` (a mute lamp with no microphone behind it has nothing to report). |
 | 0x0015 | HAPTIC_AUDIO | ctrlIdx(1) + seq(u16 BE) + opusPacket(rest, >= 1 byte): one 20 ms Opus packet of the DualSense HD-haptics lanes, stereo 48 kHz, left actuator on channel 1. Own `seq`, independent of SPEAKER_AUDIO. Sent only to senders whose descriptor advertised `hapticAudio`; a sender with `rumble` but not `hapticAudio` gets the same windows reduced to RUMBLE 0x0009 instead. Protocol 3. See Controller haptics. |
 | 0x0017 | POINTER_REFUSED | state(1: 1 = refused by OS/UIPI, 0 = cleared / injection succeeded again). Edge-triggered on transition (`0 -> 1` and `1 -> 0`) with a rate-limited resend every 2 seconds while refusal persists so clients surface a calm UIPI banner immediately and clear it automatically when focus leaves an elevated window. Sent only to sessions settled at protocol 5 or later. Protocol 5. |
+
+| 0x0018 | SCREEN_STATE | screenEpoch(u32 BE): the PC's screen epoch now. Sent to sessions that hold the `screen` grant when the epoch moves, and in answer to a HEARTBEAT that carried another epoch. The client reads `GET /api/screen`. Protocol 6. See Screen state notice. |
 
 Opcodes 0x0004 (ADD), 0x0005 (REMOVE), 0x0006 (ACK), 0x0007 (SERVER_STATUS) and
 0x0008 (TYPE), 0x000E (CAPS_UPDATE) are **deleted**: topology mutation is REST-only,
@@ -973,8 +1006,12 @@ Controller" in their place; the DualShock 4 v2 composite carries the plain "Wire
 Controller" string, and its out terminal is a headset rather than a speaker, so
 Windows may not label it "Speakers" at all. Whatever a game writes to that speaker
 endpoint rides 0x0013 to the client; whatever the client's microphone captures rides
-0x0012 back into that mic endpoint. General audio streaming is out of scope and
-always will be.
+0x0012 back into that mic endpoint. The PC's own sound, what its speakers play, is a
+different thing on a different lane: it rides the screen port under the `screen`
+grant (see Screen, sound and apps) and never these three messages. Until protocol 6
+this section said the PC's sound was out of scope for good; it is in scope now, and
+the two stay separate so that a pad's speaker never carries the game's mix and the
+PC's sound never needs a pad.
 
 These three messages extended protocol 2 in place before it shipped (see Versioning);
 every one is caps-gated, so a client that advertises neither audio cap sees exactly
@@ -1148,6 +1185,798 @@ and follow the loss-safety rule: state that must not stick goes FULL-STATE per f
 benign (mouse moves, audio frames). Streams are valid only for session-granted
 hostFeatures; the server drops streams for ungranted features.
 
+## Screen, sound and apps (protocol 6)
+
+A PC can show its screen and play its sound on one device at a time, and start an app
+first. Three things belong to the PC and to no controller: its **apps**, its **screen**
+(the picture) and its **sound**. A controller has no relationship with any of them:
+controllers and viewers meet at the PC, so a phone can carry the controllers while a
+TV shows the picture, and neither knows the other.
+
+- Control stays on HTTPS 9443: reading the apps, starting one, choosing where the
+  picture and the sound go, stopping. All of it needs a live session that holds the
+  `screen` grant (see the session PUT); without one every route here answers 403.
+- The picture and the sound ride the **media lane**: sealed UDP on the screen port.
+- One device shows the picture at a time. A second device that asks takes it over;
+  the first is told why it stopped.
+- No route here names another paired device. A client learns only whether the
+  picture is on itself, on another device, on a Cast device (named, because the PC
+  found it on the network and it is not a paired Dish device), or nowhere.
+
+### Read: `GET /api/screen`
+
+```json
+{
+  "epoch": 41,
+  "apps": [
+    { "id": "desktop", "kind": "desktop", "name": "Desktop", "running": true },
+    { "id": "steamBigPicture", "kind": "steamBigPicture", "name": "Steam Big Picture", "running": false },
+    { "id": "playnite", "kind": "playnite", "name": "Playnite", "running": false }
+  ],
+  "app": { "id": "steamBigPicture", "state": "running" },
+  "video": { "on": "self" },
+  "audio": { "on": "self", "route": "picture" },
+  "stream": {
+    "id": 2915131307,
+    "port": 9880,
+    "salt": "<32 hex (16 bytes)>",
+    "viewerTag": "<16 hex (8 bytes)>",
+    "aead": "aes256gcm",
+    "video": { "codec": "hevc", "width": 1920, "height": 1080, "fps": 60 },
+    "audio": { "codec": "opus", "channels": 2, "sampleRate": 48000, "frameUs": 5000 },
+    "reportEveryFrames": 1,
+    "maxFrameBytes": 4194304
+  },
+  "ended": null
+}
+```
+
+- `epoch` (u32) moves on every change to anything in this document. It is the PC's
+  screen epoch, one number for every client; it is not the session `epoch`.
+- `apps` is what this PC can start now, in the order to show them. `id` is opaque
+  and is the only thing a client sends back; a path or a command line never crosses
+  the wire in either direction. `kind` is a protocol constant that picks the client's
+  glyph and its own word where it has one: `desktop` (the PC as it is; nothing is
+  started and nothing can exit), `steamBigPicture`, `playnite`. An app of a `kind` the
+  client does not know is still offered, under `name` with a plain glyph: this is a
+  list of things to start, not a feature the client must understand. `name` is the
+  host's display text, localized with `Accept-Language` where it is a common word;
+  product names are never translated. `running` is true while the PC sees that app
+  running, whoever started it. `closing` is true while the PC has asked that app to
+  close and waits for it to exit, at most 10 s; it is left out otherwise. `desktop`
+  is always listed and always running; the other two are listed only while the PC
+  finds them installed.
+- `app` is the **current app**: the one the picture follows, or `null`. `state` is
+  `starting` (asked to start, not seen running yet) or `running`. When the current
+  app exits, the picture and the sound stop on every device, `app` becomes `null`
+  and the epoch moves. `desktop` never exits; it stops being current when the last
+  viewer leaves.
+- `video.on` and `audio.on` say where the picture and the sound are: `none`, `self`
+  (this device), `other` (another paired device, never named) or `cast` (a Cast
+  device, with `target` and `name`: `{ "on": "cast", "target": "cast:8f3a", "name":
+  "Living room TV", "sentBy": "self" }`). The sound is `cast` only together with the
+  picture.
+- `video.sentBy` is there only while `video.on` is `cast`: `self` when the picture on the
+  Cast device is the viewing of the device that asks, `other` when another device sent it
+  there. It names nobody. Unpairing the device that sent it ends the picture, and
+  unpairing any other does not, so a client needs it to say truthfully what forgetting
+  this PC does. A client that finds no `sentBy` beside `cast` reads `other`.
+- `audio.route` is what a person last chose for the sound; see The sound's route.
+- `stream` is present only while this device is where the picture or the sound is. It
+  carries `video` only for the picture and `audio` only for the sound. `viewerTag` says
+  which viewer the stream was made for, so a client knows from any read whether it is
+  the viewer it holds; see Keys.
+- `ended` says how this device's last viewing ended when the device did not end it
+  itself, or `null`: `{ "reason": "takenOver", "what": "sound", "app": "playnite",
+  "epoch": 40 }`. `what` says what ended: `picture` when this device showed the picture,
+  with or without its sound, or had sent it to a Cast device; `sound` when it was a
+  sound this device held alone and no picture of its own ended with it. A client
+  explains a picture's ending where it explains pictures and a sound's where it explains
+  sounds, and never one as the other. A device has one `ended`, the newest. `epoch` is
+  the screen epoch at which the state first showed that ending. It is cleared when this
+  device views again, and it lapses 10 minutes after the ending, which moves the epoch
+  as any change does: a client shows what it reads and never has to judge an ending's
+  age. An ending the device asked for is not recorded for it: when its own write leaves
+  neither the picture nor the sound on it, or its own `DELETE` stops an app that was
+  still starting, its `ended` stays `null`, so no client has to tell its own stop from
+  another's. Reasons are the END reasons below, as strings. `disabledByHost`, read while
+  the session holds the `screen` grant again, is an ending like `stopped`: only a
+  refused grant says that the operator has the screen off.
+- A client reads a value it does not know as if the field were absent: `video.on`,
+  `audio.route`, `audio.on`, `ended.what`, and any `reason`, which then reads as
+  `stopped`. A PC may add a value without a new protocol number, so a client never fails
+  on one.
+
+### Write: `POST /api/screen`
+
+One user action is one call: play an app here, move the sound, take the picture over,
+stop the picture. A write carries what the person changed and nothing else, because what
+a client last read may be old by the time it writes. Playing an app on this device:
+
+```json
+{
+  "app": "steamBigPicture",
+  "video": "self",
+  "keep": 2915131307,
+  "viewer": {
+    "port": 50734,
+    "salt": "<32 hex (16 bytes)>",
+    "video": [
+      { "codec": "hevc", "maxWidth": 3840, "maxHeight": 2160, "maxFps": 120 },
+      { "codec": "h264", "maxWidth": 1920, "maxHeight": 1080, "maxFps": 60 }
+    ],
+    "display": { "width": 2400, "height": 1080, "refreshHz": 120 },
+    "audio": { "codecs": ["opus"], "maxChannels": 2 },
+    "aead": ["aes256gcm", "chacha20poly1305"],
+    "link": "wifi"
+  }
+}
+```
+
+| Field | Present | Left out |
+|---|---|---|
+| `app` | The app the person picked. It is started, or brought forward when it already runs, and becomes the current app. Picking another app does not close the previous one: starting is additive and closing is its own action (DELETE) | Nothing is started, nothing is brought forward, and the current app stays |
+| `video` | Where the picture goes: `self`, `none` or `cast:<id>` from the targets list | The picture stays where it is |
+| `audio` | The sound's new route: `picture` (wherever the picture is), `self` or `none` | The route stays, by the rules of The sound's route |
+
+Each of the three is optional and at least one is there. A write that names none of them,
+or gives one a value this contract does not list, is 400. What a person does, and what
+the client writes:
+
+| Action | Write |
+|---|---|
+| A tile, while the picture shows somewhere | `{"app":"playnite"}` |
+| A tile, while the picture is nowhere | `{"app":"playnite","video":"self","viewer":{…}}` |
+| Show it here | `{"video":"self","viewer":{…}}` |
+| Show it on a TV | `{"video":"cast:8f3a"}` |
+| Mute | `{"audio":"none"}` |
+| The sound of a TV's picture on this device | `{"audio":"self","viewer":{…}}` |
+| And back to the TV | `{"audio":"picture"}` |
+| Stop | `{"video":"none"}`, with `"audio":"none"` only when a sound this device held for itself is to stop as well |
+
+- **No current app, and none named.** When the last app has just exited, or nobody views
+  anything, there is nothing whose picture or sound could go anywhere. Such a write
+  changes nothing, does not move the epoch, and is answered 200 with the state, whose
+  `ended` says what happened. A client that starts from nothing therefore names an app;
+  `desktop` is the PC as it is.
+- **A route of `none` lasts until the picture stops, or until a person brings the picture
+  to the device in front of them.** So a write that brings the picture to the device that
+  writes it adds `"audio":"picture"` when the client read the route `none`. No other write
+  says anything about a sound the person did not touch.
+- A device shows one PC's picture and plays one PC's sound at a time. When a person starts
+  another PC's picture or sound on it, the client stops the first PC's: `"video":"none"`
+  for a picture it showed, and `"audio":"none"`, never `picture`, for a sound it held
+  alone.
+- A viewer that cannot go on, because no decoder takes the stream, writes
+  `"video":"none"` as for any other stop and says why on its own screen. The host is not
+  told the reason, since it would do nothing else with it.
+- `viewer` describes this device as a viewer. A write that asks for the picture or the
+  sound with `self` carries it, unless `keep` names the stream this device has. `port`
+  is the UDP port its media socket is bound to. `salt` is the viewer salt: 16 random
+  bytes the client mints for this viewer, this one UDP socket, and keeps only in memory;
+  see Keys. Every write from the same viewer carries the same one. The host never gives
+  it back: no answer, log, diagnostics file or debug output holds a viewer salt. `video`
+  lists what it can decode in its own order of preference: `codec` is `hevc` or `h264`,
+  with the largest picture and rate its decoder takes. `display` is its panel in pixels
+  and its refresh rate. `aead` lists the ciphers it can run; it lists `aes256gcm` only
+  when its CPU has AES instructions. `link` is `wifi`, `ethernet` or `usb`; a host
+  treats a value it does not know as `wifi`.
+- `keep` (optional) is the id of the caller's current stream. With it, a write that
+  leaves this device viewing keeps that stream, same id, keys and packet numbers, if the
+  write names no viewer or the one the stream was made for: the same `port` and the same
+  `salt`; the rest of `viewer` is then ignored. Another viewer replaces the stream: the
+  host makes a new one and ends the old one with END `restarted`, and so does a `viewer`
+  without `keep`, or with an id that is not the caller's live stream. A client that lost
+  its packet numbers (a restart) therefore omits `keep`, and a retried write is always
+  safe.
+- A write that carries no `viewer` and asks for nothing with `self` never replaces a
+  stream: the one this device has goes on, with `keep` or without, for as long as the
+  picture or the sound is here. So a mute, a stop and a tile need no viewer.
+
+An entry of `viewer.video` with a `codec` the host does not know is passed over, whatever
+else it holds, and does not make the viewer malformed. A write that asks for the picture
+or the sound with `self`, without `viewer` and without the `keep` of this device's
+stream, or that names a `port` without a well-formed `salt`, is 400. An app or a Cast
+device the PC does not list is 404 `{"error":"unknownApp"}` or
+`{"error":"unknownTarget"}`. 422 `{"error":"nothingPlayable"}` is a write whose `viewer`
+the host cannot serve: it can encode none of the listed codecs at a size that viewer
+takes, or the write would leave this device with the sound alone and `opus` is not listed
+or the PC has no sound to give. The host looks for its sound again whenever its sound
+devices change and at every write that asks for the sound, so the same press can work a
+moment later. A write that brings the picture to another place asks for the sound that
+goes with it, whether it says so or not. A write that shows the picture on this device is served without a sound, and
+its answer then has `audio.on` `none`. A refused write changes nothing.
+
+The answer is 200 with the state as `GET` writes it. The host converges before it
+answers in every respect but two that take time: an app that is starting shows
+`"state": "starting"`, and the picture arrives on the media lane, where the viewer
+watches the app come up. If the PC cannot start the app at all, the picture and the
+sound stop with reason `launchFailed`. An app that was asked to start and is not
+seen running within 120 s is no longer waited for: `desktop` becomes the current
+app and the picture stays, since what is on the screen says why better than an
+error would.
+
+What the host picks for a stream, from `viewer` and what it can encode:
+
+- **Codec:** the first entry of `viewer.video` the host can encode.
+- **Size:** the PC's picture scaled down to fit inside both that entry's
+  `maxWidth` × `maxHeight` and `display`, aspect ratio kept, both sides even, never
+  scaled up. A viewer letterboxes what does not fill its panel.
+- **Rate:** the lowest of the PC's refresh rate, the entry's `maxFps` and
+  `display.refreshHz`.
+- **Colour:** 8 bits, 4:2:0, BT.709, limited range. Nothing else in this version.
+- **Cipher:** `aes256gcm` when the viewer lists it and the host's CPU has AES
+  instructions, otherwise `chacha20poly1305`.
+
+A stream has one picture for its whole life: its codec, size and rate never change. When
+the PC's picture changes shape (a game switches the display mode), the host ends the
+stream with END `restarted` and offers a new one in the state; the client reads it and
+opens it. A stream does gain or lose its sound as the sound moves between devices: the
+host starts or stops AUDIO on it, and `stream.audio` in the state says which. In the same
+way a stream gives its picture away and takes it back. One made for the sound alone takes
+its codec, size and rate when it first gains a picture, from the `viewer` it was made
+with; one that would take back a picture of another codec, size or rate is replaced, as
+for any other change of shape.
+
+### The sound's route
+
+The sound has a **route**: what a person last chose for it. Only a person's choice in
+a client moves the sound onto a device. A loss, an error or another device leaving
+never does, so a TV does not start to play aloud because a phone's battery died.
+
+| `audio.route` | Means | `audio.on` is |
+|---|---|---|
+| `picture` | The sound goes where the picture is. The route a PC starts with | Where the picture is: `none`, `self`, `other` or `cast` |
+| `device` | A device took the sound for itself and the picture is not on it | `self` or `other`, never `none` |
+| `none` | Off while a picture shows | `none` |
+
+A write sets it:
+
+| `audio` in the write | The route becomes |
+|---|---|
+| `picture` | `picture` |
+| `self` | `picture` when the same write leaves the picture on this device, where the two are one thing; otherwise `device`, this device |
+| `none` | `none` when the write leaves the picture showing somewhere; otherwise `picture`, since there is nothing to silence |
+| left out | What it was, but for the three cases below |
+
+It moves by itself in three cases, and never onto a device:
+
+- The picture stops everywhere while the route is `none`: `picture`, so the next app
+  played has its sound.
+- The device that holds the sound for itself loses it without asking, whatever the
+  reason (`viewerLost`, its session ends, the operator disconnects or removes it):
+  `none` while a picture shows somewhere, `picture` when none does. A person puts the
+  sound back with one write of `picture` or `self`, from any client.
+- The picture comes to the device that holds the sound for itself: `picture`.
+
+When the PC cannot capture or encode its sound, `host.sound` in capabilities says
+`"available": false`, and the next write that asks for the sound tries again. With the
+route `picture`, `audio.on` is then `none`, the route stays, and the picture goes on
+silent; `audio.on` is `none` in the same way while the picture's viewer cannot play
+sound. With the route `device`, the device that held the sound has lost it, as in any
+other loss: it reads `ended` with `"what": "sound"` and `captureFailed` or
+`encoderFailed`, and the route moves as above. So a route of `device` always has a device
+that hears it.
+
+A device whose viewing another device ended reads why: `takenOver` when what it had went
+to another device, `stopped` when it was turned off. A device that showed the picture is
+`stopped` when another device stops the picture, also when that device takes or keeps the
+sound: nobody has the picture. A device that held the sound alone reads the same with
+`"what": "sound"`, and `stopped` too when the operator turned it off.
+
+A client that stops playing the PC's sound for a reason that is not a choice in its
+own screens (headphones unplugged, another app took the device's sound for good, the
+system's media controls) writes `none`, never `picture`, which could start another
+device.
+
+### Close an app: `DELETE /api/screen/apps/{id}`
+
+Asks that app to close. 200 with the state. Nothing else changes: the picture and the
+sound stay where they are, so a person can see and answer what the app asks before it
+goes. The app is asked, never killed. While the PC waits for it the app's entry carries
+`"closing": true`; one that is still running 10 s later loses the flag and stays
+`running`, and may be asked again. Asking while it is closing changes nothing and does
+not move the epoch, so the 10 s run from the first ask. When the app exits, what follows
+is what follows any exit: if it was the current app, the picture and the sound stop on
+every device (END `appExited`), the asking device included.
+
+An app that is still `starting` stops being the current app at once, and the picture
+and the sound stop (END `closed`); nothing is recorded for the device that asked.
+Closing an app that is not running changes nothing. An id the PC does not list is 404
+`{"error":"unknownApp"}`, which is checked first; `desktop` is always listed and cannot
+be closed: 400.
+
+### Cast devices: `GET /api/screen/targets`
+
+```json
+{ "searching": true,
+  "targets": [ { "id": "cast:8f3a", "kind": "cast", "name": "Living room TV", "model": "Chromecast" } ] }
+```
+
+The Cast devices the PC sees on its network. The PC looks only while asked: each read
+starts or extends a search of a few seconds, and `searching` says whether one is
+running, so a picker reads again every 2 s while it is open. `id` is opaque and
+stable for a device. The PC is the Cast sender: it starts the Dish Cast receiver on
+the device and sends the picture to it. A client only names the target.
+
+The list leaves out a Cast device whose address is the asking device's own. A TV with
+Dish on it is often a Cast device as well, and its own page would otherwise offer one
+screen twice. Every other device finds it in the list, because choosing it there is how
+the picture gets to it. The list is a courtesy, not a check: a write from that TV that
+names it is served as from any other device.
+
+Before it starts anything on a device, the PC makes it prove that it is a genuine
+Cast device (Cast device authentication). One that cannot is sent nothing, and the
+picture ends with `viewerFailed`.
+
+A picture on a Cast device is the viewing of the device that sent it there. When it
+ends for a reason that device did not ask for, that device's `ended` says so, by the
+rules of a viewing of its own: nothing is recorded for an ending the device asked
+for, the record is cleared when the device views again, and it lapses after 10
+minutes. The picture does not depend on that device's session: the PC is the sender,
+so the device may sleep, roam or leave and the TV keeps playing, until the app
+exits, a device or the operator stops the picture or takes it over, the PC's capture
+or encoder fails, the TV is lost or says it cannot play, or the person at the TV
+leaves the receiver (`stopped`). The device being removed ends it too (`stopped`):
+the operator disconnects or unpairs it, or it unpairs itself. A stream of its own ends
+`sessionClosed` then, and `ended` says `stopped`, for the picture on the Cast device.
+Every other way its session ends leaves the TV
+playing.
+
+A write that names the Cast device the picture is already on leaves it there, and it
+stays the viewing of the device that sent it. When a picture on a Cast device ends
+while the device that sent it still holds the sound, that device reads `ended`, with
+`"what": "picture"`, beside its live `stream`.
+
+### Screen state notice (0x0018) and the heartbeat
+
+A client learns that the screen changed (an app exited, another device took the
+picture, a stream was offered or ended) in two ways, both on the session's 9876 lane:
+
+- **At once:** when the screen epoch moves, the host sends SCREEN_STATE with the new
+  epoch to every session that holds the `screen` grant. Best effort, like every
+  notice.
+- **Within one heartbeat:** such a session's HEARTBEAT carries the epoch its client
+  last read. When that differs from the PC's, the host answers the usual
+  HEARTBEAT_ACK and one SCREEN_STATE. A lost notice therefore heals in at most 2 s.
+
+On an epoch it has not read, the client reads `GET /api/screen`. REST is the truth;
+the notice only says when to read it.
+
+### The media lane
+
+One UDP socket on the screen port serves every stream. A stream is one viewer's
+picture, sound, or both. Everything below is per stream.
+
+**Opening.** The client binds a UDP socket, names its port in `viewer.port`, and on
+the answer derives the keys and sends PING to the host's address and `stream.port`
+every 50 ms until the first datagram arrives, then every second. The host, from the
+moment it offers the stream, sends PROBE with no padding to the address the write came
+from and `viewer.port` every 50 ms, for at most 5 s or until an address is proven.
+Both ends send first so that a firewall that blocks unsolicited packets on either side
+still lets the answer through. The viewer answers every PROBE at once with PROBE_ACK,
+from the socket it receives on. A stream with no proven address within 10 s ends
+(`viewerLost`).
+
+**The proven address.** An address is proven for a stream when a PROBE_ACK arrives from
+it that carries the token of a PROBE the host sent to that address. Picture, sound,
+PONG, IDLE, END and padded PROBEs go only to the stream's proven address. To any other
+address the host sends nothing but an unpadded PROBE, so a stream cannot be pointed at a
+machine that does not hold its keys.
+
+- A token is 8 random bytes, fresh for each PROBE. The host accepts one once, from the
+  address it sent that PROBE to, for 2 s after sending it.
+- The address the write came from is the only one the host sends to unasked: the write's
+  own connection vouches for it.
+- When an authenticated datagram arrives from an address that is not the proven one,
+  the host answers it with at most one unpadded PROBE to that address, and never sends
+  more bytes there than came from there. It remembers only the newest such address.
+- When that address proves itself, it becomes the proven one and the stream moves;
+  until then everything keeps going to the address proven before. A viewer whose
+  address changes is therefore followed after one round trip.
+
+**Keys.** One key for each direction, derived on both ends, with fresh randomness
+from each:
+
+```
+streamSalt = 16 random bytes, minted by the host for each stream (hex in the offer)
+viewerSalt = 16 random bytes, minted by the client for each viewer (hex in the write)
+mediaKey(dir) = HKDF-SHA256( ikm  = pairingKey,
+                             salt = streamSalt || viewerSalt      (32 bytes),
+                             info = "satellite-media-v1" || dir(1) || streamId(4 BE) )
+   dir = 0x00 client → host, 0x01 host → client; one 32-byte output block
+viewerTag  = the first 8 bytes of SHA-256( "satellite-viewer-tag" || viewerSalt )
+```
+
+The viewer salt never leaves the one viewer it was minted for, so no other process of
+the same device, and no later one, can derive the keys of a stream offered to it.
+
+- The host uses the salt of the viewer's write for every stream it offers that viewer, a
+  replacement after `restarted` included.
+- A client opens an offered stream only when its `viewerTag` is that of its own
+  viewer, and a viewer opens a stream at most once. Nothing else decides it, and both
+  are checked where the keys are derived.
+- A viewer that must send from another socket, because its network changed, goes on
+  numbering where it was, or the client makes a new viewer, with a new salt, and gets
+  a new stream. It never opens the old stream a second time.
+- A state that puts the picture or the sound on this device for a viewer the client
+  does not hold (an earlier process of the app held it) is put right by the client: with
+  no write of its own in flight, it writes `{"video":"none"}`, `{"audio":"none"}` or both,
+  for what the state has on this device. With the route `picture` that is `video` alone.
+
+The session key and its counters are never used here, and a session PUT, which
+rotates them, does not touch a stream.
+
+**Datagram.**
+
+```
+cleartext header : streamId(4 BE) | packetNumber(8 BE)
+ciphertext       : AEAD( mediaKey(dir), nonce, AAD = the 12 header bytes ), tag 16 bytes
+nonce (12 bytes) : 0×4 | packetNumber(8 BE)
+AEAD             : AES-256-GCM or ChaCha20-Poly1305-IETF, as `stream.aead` says
+```
+
+- Each direction numbers its datagrams from 0, by one, for the life of the stream,
+  whatever socket sends them. A number is never used twice under a key and never
+  wraps: 2^64 is out of reach.
+- **Replay window:** the receiver keeps the highest number it accepted and a window
+  of the 16,384 below it. It drops a datagram numbered below the window or already
+  marked in it, and marks a number only after its tag verified. Reordering inside
+  the window is therefore harmless, which the 9876 lane's rule is not.
+- A datagram is at most 1,472 bytes of UDP payload and is sent with don't-fragment.
+  Overhead is 12 + 16 bytes, plus the message header inside.
+- All integers are big-endian. A receiver ignores a message kind it does not know,
+  flag bits it does not know, and bytes after the fields it knows in PING, PONG,
+  REPORT, IDLE, END and PROBE_ACK.
+- Only IPv4, as everywhere in this contract.
+
+**Messages.** The first byte inside is the kind; the high bit marks client → host.
+
+| Kind | Name | Direction | Layout after the kind byte |
+|------|------|-----------|----------------------------|
+| 0x01 | VIDEO | down | flags(1) + 0(2) + frame(u32) + refFrame(u32) + frameBytes(u32) + dataShards(u16) + parityShards(u16) + shard(u16) + 0(2) + sendTimeUs(u32) + captureAgeUs(u32) + shard bytes. 32 bytes before the shard |
+| 0x02 | AUDIO | down | flags(1) + primaryBytes(u16) + seq(u32) + sendTimeUs(u32) + captureAgeUs(u32) + primary packet + optional copy of the packet before it. 16 bytes before the packets |
+| 0x03 | PROBE | down | 0(1) + probeId(u16) + token(8 bytes) + zero padding up to the size probed. 40 bytes of UDP payload with none |
+| 0x04 | PONG | down | 0(3) + seq(u32) + clientTimeUs(u64) + hostReceiveUs(u64) + hostSendUs(u64) |
+| 0x05 | IDLE | down | state(1: 0 nothing new to show, 1 the PC is showing a screen that cannot be captured) + 0(2) + newestFrame(u32) + sendTimeUs(u32) |
+| 0x06 | END | down | reason(1) + 0(2) |
+| 0x81 | PING | up | 0(3) + seq(u32) + clientTimeUs(u64) |
+| 0x82 | REPORT | up | see Reports |
+| 0x83 | PROBE_ACK | up | 0(1) + probeId(u16) + datagramBytes(u16) + token(8 bytes): the token of the PROBE it answers |
+
+VIDEO flags: `0x01` KEYFRAME, `0x02` REPAIR. AUDIO flags: `0x01` REDUNDANT.
+
+**Clocks.** Each end has a stream clock: microseconds since it made the stream, 64-bit,
+from a steady clock. A 32-bit `…Us` field carries the low 32 bits and is compared only
+by difference modulo 2^32. `captureAgeUs` is how long before `sendTimeUs` the frame or
+the sound was captured, so the capture time is one subtraction away. PING and PONG give
+the client the offset between the two clocks (it keeps the exchange with the shortest
+round trip); nothing on the lane needs the clocks to agree. The host answers at most 25
+PINGs a second on a stream and drops the rest.
+
+**Frames, shards and parity.** A frame is one encoded picture: an Annex B byte stream
+for both codecs, with its parameter sets in front of every keyframe, no B-frames and no
+reordering, so decode order is display order. The stream says so itself, because a
+decoder that is not told holds pictures back: an H.264 sequence parameter set carries
+bitstream restrictions with `max_num_reorder_frames` 0 and `max_dec_frame_buffering` no
+larger than the reference frames in use, which is the set's own `max_num_ref_frames`,
+and an HEVC one carries `sps_max_num_reorder_pics` 0. What counts is the parameter sets
+in front of the picture, and for HEVC those of the base layer. A viewer may rely on it.
+`frame` starts at 1 and rises by one for each frame sent. The host cuts a frame into
+`dataShards` equal shards and adds parity shards computed over them:
+
+```
+S = the sender's shard limit: 1,140 at first, up to 1,412 once the path is probed
+K = dataShards   = ceil(frameBytes / S)            1 <= K <= 4096
+s = shard size   = ceil(frameBytes / K)
+data shard i     = bytes [i·s, min((i+1)·s, frameBytes))       only shard K-1 may be short
+B = blocks       = ceil(K / 128)
+data shard i     → block i mod B, position i div B
+parity shard K+p → block p mod B, row p div B                   p = 0, 1, 2, …
+```
+
+Parity is Reed-Solomon over GF(2^8) with the polynomial x^8+x^4+x^3+x^2+1 (0x11D).
+For a block of k data shards D_0 … D_(k-1), each padded with zeros to s bytes, row r is
+
+```
+P_r[x] = XOR over i of  D_i[x] · inverse( (255 - r) XOR i )       0 <= r <= 255 - k
+```
+
+Any k shards of a block rebuild it, whichever they are. `parityShards` is how many
+parity shards the first flight carries; the receiver needs it only to know when the
+flight is over. A parity shard is always s bytes; a data shard is s bytes except the
+last. The shard's length is the datagram's length minus 60, and a datagram whose
+length does not fit `frameBytes` and `dataShards` is dropped.
+
+The host sends a frame as one flight, data shards in order and then parity, and finishes
+it before the next frame's flight starts. The first 32 datagrams of a flight leave in
+one burst. What follows them leaves no faster than a quarter more than the most the path
+was seen to carry lately, so that a switch with a small buffer in front of a slower port
+does not overflow; where nothing was measured, or the path is as fast as the PC's own
+port, the whole flight is one burst. Consecutive shards sit in different blocks, so a
+run of lost datagrams spreads over the blocks. `refFrame` is the frame this one needs:
+`frame - 1` in the usual chain, 0 on a KEYFRAME, or an older frame the client reported
+decoded when the host repairs the chain without a keyframe.
+
+**What a viewer does with frames.** These rules are the contract; how it is built is
+not.
+
+1. A frame is **complete** when every block holds enough shards. It is **decodable**
+   when it is complete and it is a KEYFRAME or `refFrame` was decoded.
+2. A decodable frame goes to the decoder at once, in frame order. A viewer never
+   holds a decodable frame back, for another frame or for anything else, and shows
+   each picture as soon as the decoder returns it. Between pictures it keeps
+   showing the last one.
+3. A frame is **late** when it is still not complete at least 1,000 µs after a
+   datagram of a newer frame arrived, or after an IDLE arrived that names that frame
+   or a newer one: an IDLE says every datagram of the frames up to the one it names
+   has left the host, so the lost tail of the last frame before a still picture is
+   late too. The viewer then reports the gap at once (see Reports) and goes on
+   reporting it while it blocks.
+4. When a KEYFRAME, or any frame whose `refFrame` was decoded, becomes decodable,
+   every older frame that is not decoded is dropped.
+5. A viewer whose decoder holds nothing it can predict from (at the start, after a
+   decoder error or reset) says so in every report until it decodes a KEYFRAME.
+6. A viewer whose decoder is slower than the stream says that it is **behind** (see
+   below), so that it loses frames before it loses time.
+7. A decoder that was given a frame and has returned no picture for 2 s since has
+   stopped: that is a decoder error, and the viewer starts it again. The 2 s run from
+   the first frame given after the last picture left, or after the decoder started.
+
+**A viewer that is behind.** Frames **wait** when the decoder holds more of them than
+it holds when it keeps up; the frames waiting are that many more. A decoder that
+returns each picture before the next frame arrives holds none when it keeps up. One
+that needs later frames before it returns a picture holds those, and they do not wait.
+What a decoder holds when it keeps up is the smallest number of frames seen in it just
+after a picture left, since it started. Until it has returned its first picture nothing
+waits in it.
+
+- A viewer turns behind when two frames wait as a picture leaves the decoder, or when
+  four wait at any time. It stops being behind when at most one waits as a picture
+  leaves the decoder.
+- A viewer is never behind for longer than 100 ms without a picture leaving its
+  decoder. When that happens the viewer takes what the decoder holds then as what it
+  holds when it keeps up, and is not behind. That number is a guess, and is given up when
+  a picture leaves a decoder that was given nothing new in the meantime: it was slow, not
+  holding back.
+- Every report says BEHIND while it is.
+- The viewer measures how long its decoder takes for one picture, because only it sees
+  the decoder. When a picture leaves and a frame was already waiting as the picture
+  before it left, the time between the two is what one picture takes. `decode10us` is
+  the mean of the last four such times, each forgotten after 2 s.
+
+What the host does about it:
+
+- While the newest report says BEHIND it orders no frame and sends IDLE as for a still
+  picture. Frames already sent stand, a repair of one is still sent, and
+  NEED_KEYFRAME is still answered.
+- When BEHIND is off again it orders frames no closer together than the newest
+  `decode10us` other than 0 that a report gave since BEHIND came on, plus a tenth, and
+  never closer than the stream's own frame interval. When no report gave one it orders as
+  before. Each frame keeps the budget of a frame at the stream's rate: fewer frames are
+  not larger ones.
+- It tries the stream's own interval again once BEHIND has been off for a wait, because
+  a decoder is more often slow for a moment than for good. The wait is 1 s at first.
+  When BEHIND returns within 5 s of a try, the next wait is twice as long, up to 32 s;
+  when it does not, the next wait is 1 s again. When BEHIND returns before the try, the
+  wait starts again at the same length.
+
+`fps` in the state does not change: it is the most the host sends.
+
+**A decoder that is starting** says nothing about waiting until its first picture leaves,
+and that can take it 400 ms. A decoder is starting from the stream's first frame until a
+report's `ackFrame` reaches it, and from a KEYFRAME that answers NEED_KEYFRAME until
+`ackFrame` reaches that KEYFRAME. Meanwhile the host orders eight frames as it otherwise
+would, that first one among them, and each one after them no sooner than 50 ms after the
+one before. A decoder that holds pictures back therefore still gets what it needs, and
+one that is slow to start does not begin with a pile of old pictures. A KEYFRAME for any
+other reason starts nothing, since the decoder runs. The viewer does nothing for this.
+
+**A path that is behind.** A frame that would wait behind others on the way is better not
+sent: the next one shows a newer picture. How **late** a datagram is: its arrival on the
+client's stream clock less its `sendTimeUs`, over the smallest such difference of the last
+10 s. That is how long it waited on the way.
+
+- A viewer of a stream with a picture reports at once when a datagram arrives that is
+  late by more than a frame interval and by more than 10 ms. From then on it reports with
+  each frame it completes, and with a datagram that arrives that late a frame interval or
+  more after its last report; and at once with the first one that is no longer that late.
+- The host orders no frame, a KEYFRAME included, while the reports show that its own
+  datagrams queue on the way because the path is slower than the stream. It goes on as
+  soon as they no longer do, or as soon as everything it sent has arrived. Meanwhile it
+  sends IDLE as for a still picture. Sound is not held.
+- A wait that is not of the host's making (another access point, another route, somebody
+  else's download) holds no frame back. The host tells the two apart by how long the path
+  takes for one flight, which `timing` says, and by whether the wait goes when it sends
+  less.
+
+**Whether a frame may go** the host decides in this order: reports come (see below); the
+path keeps up; the viewer keeps up, which a KEYFRAME that was asked for passes; the
+spacing for a decoder that is starting or slower than the stream; the spacing of
+KEYFRAMEs; whether a still picture is due again.
+
+**What the host does about loss.**
+
+- It answers a reported gap at most once per frame, and only while the measured
+  round trip plus 2 ms fits inside one frame interval, with fresh parity: REPAIR
+  shards on rows never sent before, as many per block as the report asked for. They
+  are useful whichever datagrams were lost, so nothing is identified or resent. A
+  REPAIR shard carries the frame's own fields: KEYFRAME beside REPAIR when the frame is
+  one, `parityShards` of the first flight, unchanged, and for row r of block b the
+  shard number K + r·B + b. The rows of block b begin after those the first flight
+  carried.
+- An encoder that can predict from an older frame makes the next frame a repair:
+  `refFrame` names a frame the client reported decoded. One that cannot sends a
+  KEYFRAME, when the repair did not arrive in time or could not be sent.
+- It sends a KEYFRAME when a report asks for one, never more often than every
+  250 ms, and never repeats one for reports that have not yet seen it
+  (`highestFrame` below that keyframe).
+- It sizes parity from what reports measure: at least 2 shards per block, at least
+  the longest run of lost datagrams divided by the blocks, and more as the loss rate
+  rises. When loss comes with rising delay it lowers the bitrate instead: parity
+  cannot repair a link that is too slow. It lowers the bitrate as well when loss
+  stays high with no delay to show for it, because a path whose buffer is shorter
+  than a frame shows that it is too slow only as loss.
+- The frame number rises only for frames it sends.
+- **No reports, no frames.** When it has accepted no REPORT for 250 ms plus the
+  measured round trip (250 ms while none is measured), it orders no more frames for
+  that stream and sends IDLE as for a still picture. It orders again at the next
+  REPORT, predicting from a frame that report says was decoded, or with a KEYFRAME
+  when it holds none of them. Sound is not held. Before a stream's first REPORT the
+  same clock runs from the moment its address is proven.
+
+**Sound.** `opus`, 48 kHz, restricted low delay, constant bitrate, one AUDIO
+datagram for each `frameUs` (5,000 µs). `seq` starts at 1 and rises by one for each
+datagram sent. With REDUNDANT, the packet of `seq - 1` follows the primary and fills
+the rest of the datagram; the host adds it on `wifi` and when reports show loss. A
+viewer plays the primary packet whatever follows it: bytes after the primary without
+REDUNDANT are ignored, and REDUNDANT with nothing after the primary is the primary
+alone. The
+host sends nothing while the PC is silent: a pause in AUDIO is silence, and only a
+jump in `seq` is loss. The viewer plays sound as it arrives through a short buffer
+and never delays a picture to match it. The PC's own speakers keep playing.
+
+**Reports.** REPORT is everything the host learns about the path and the decoder.
+Each one stands alone and repeats what matters, so a lost report costs nothing and
+nothing about a report is ever resent.
+
+```
+off  size  field
+0    1     kind = 0x82
+1    1     flags: 0x01 GAP, 0x02 NEED_KEYFRAME, 0x04 BEHIND
+2    1     timingCount (0..4)
+3    1     neededCount (0..32; 0 unless GAP)
+4    4     ackFrame: the newest frame whose picture left the decoder, 0 for none
+8    4     ackMask: bit i set = frame (ackFrame - 1 - i) left the decoder too
+12   4     highestFrame: the newest frame number seen in a VIDEO or IDLE
+16   4     highestPacket: low 32 bits of the highest packet number accepted
+20   4     receivedPackets: datagrams accepted so far, modulo 2^32
+24   4     echoSendTimeUs: sendTimeUs of the VIDEO, AUDIO or IDLE accepted most recently
+28   4     echoArrivalUs: when that datagram arrived, on the client's stream clock
+32   2     holdUs: time from its arrival to sending this report
+34   2     maxLossRun: the longest run of missing packet numbers in the last second
+36   2     pipelineUs: for the newest decoded frame, from complete to picture shown; 0 for
+           not measured yet
+38   2     decode10us: how long the decoder takes for one picture, in units of 10 µs; 0
+           for not measured, as when nothing waited in the last 2 s
+40   12×   timing[timingCount]: frame(u32) + firstArrivalUs(u32) + spanUs(u16) + packets(u16)
+..   4+n   only with GAP: gapFrame(u32) + needed[neededCount] (one byte per block)
+```
+
+- `holdUs`, `maxLossRun`, `pipelineUs`, `decode10us` and `spanUs` stop at 65,535. At
+  that value a field is a bound, "at least this much", and the host never reads it as a
+  measurement: a saturated `spanUs` may lower its estimate of the path's capacity and
+  never raises it.
+- A viewer that has accepted no VIDEO, AUDIO or IDLE yet has nothing to echo and sends
+  `echoSendTimeUs` 0, `echoArrivalUs` 0 and `holdUs` 65,535. The host takes neither a
+  round trip nor a delay from a report with that `holdUs` and an `echoArrivalUs` of 0. One
+  that held its echo for so long gives no round trip, and its delay counts.
+- `echoArrivalUs` less `echoSendTimeUs` moves with the delay of the newest datagram one
+  way, without the way back, and also when no frame is ever completed.
+- From a `pipelineUs` or a `decode10us` of 0 the host takes no estimate and no pace.
+- `timing` lists the frames completed most recently, newest first, at most 4:
+  when the first datagram of the frame arrived (client stream clock), how long until
+  it was complete, and how many of its datagrams arrived. The host reads delay from
+  how `firstArrivalUs` moves against its own send times, and the path's capacity
+  from `spanUs`: the first 32 datagrams of a flight leave together, and what follows them
+  leaves faster than the path was seen to carry.
+- With GAP, `gapFrame` is the oldest late frame and `needed[b]` is how many more
+  shards block b needs. `neededCount` 0 with GAP means the viewer saw no datagram of
+  that frame and does not know its blocks: it needs all of it.
+- The host derives the round trip from `echoSendTimeUs` and `holdUs`, and loss from
+  `highestPacket` and `receivedPackets` between two reports.
+- **When:** after every `reportEveryFrames`-th completed frame (the host sets 1 on
+  `ethernet` and `usb` and 4 on `wifi`, where each report costs air time the picture
+  needs), at once when a frame turns late or NEED_KEYFRAME turns on, at once when BEHIND
+  turns on or off and, while it is on, each time a picture leaves the decoder, while
+  datagrams arrive late as "A path that is behind" says, and at least every 100 ms. A
+  sound-only stream reports every 100 ms with the frame fields 0.
+
+**Path size.** Every datagram is at most 1,200 bytes until the path is probed. The host
+sends PROBE padded to 1,472 bytes, a few times in the first second after the address is
+proven; the client answers each with PROBE_ACK naming the size that arrived, and the
+host may then send datagrams up to the largest size acknowledged. A series that none
+answers is sent again after 5 s, then after twice as long each time, up to 60 s. When
+reports show full-size datagrams vanishing while small ones arrive, it falls back to
+1,200 and probes again. A viewer accepts any size up to 1,472 at any time.
+
+**Quiet and silence.**
+
+- When the PC's picture stops changing, the host goes still once the viewer has the
+  last picture out of its decoder. Until a report says that the frame with the last
+  change left it (`ackFrame` is that frame or a later one), the host sends the same
+  picture again as a new frame at each frame interval, at most 16 times for each time the
+  viewer's chain starts; such a frame predicts everything from the one before it and is a
+  few datagrams. The count starts again with the next change, and with every KEYFRAME or
+  frame whose `refFrame` is older than `frame - 1`. A decoder that returns a picture only
+  when later frames arrive therefore still shows the last one, also after it started
+  over. This says which frame is due; whether one is ordered at all is decided first (see
+  "Whether a frame may go").
+- A still host sends no frames. From one frame interval after its last frame it sends
+  IDLE every 100 ms, naming the newest frame, so a viewer notices a lost tail and knows
+  the stream is alive. IDLE state 1 says the PC is showing a screen that cannot be
+  captured (a secure desktop or a lock screen); the picture returns by itself.
+- A stream that carries no picture is sent IDLE every 100 ms for its whole life,
+  with `newestFrame` 0: the PC's silence sends nothing, and a viewer must still be
+  able to tell silence from a stream that has stopped.
+- A viewer that accepted nothing for 1 s treats the stream as stalled and says so;
+  after 5 s it reads `GET /api/screen`.
+- A host that accepted nothing from the viewer's proven address for 2 s stops sending and
+  encoding for it, and starts again with a KEYFRAME at the next REPORT; after 10 s it
+  ends the stream (`viewerLost`). A viewer that can send from a new address and never
+  answers there does not keep a stream alive that nobody receives. Before an address is
+  proven, any datagram of the viewer's counts for the 2 s.
+
+**Ending.** The host sends END three times, 20 ms apart, to the proven address, and
+accepts nothing more on that stream. A stream that never had a proven address ends
+without END. REST is the truth: `ended` in the state carries the same reason, except
+on the device that asked for the ending, where it stays `null`.
+
+| Reason | String | Meaning |
+|--------|--------|---------|
+| 1 | `appExited` | The current app exited |
+| 2 | `launchFailed` | The app could not be started |
+| 3 | `closed` | A device closed the app before it had started |
+| 4 | `stopped` | A device or the operator stopped the picture or the sound |
+| 5 | `takenOver` | Another device took it |
+| 6 | `disabledByHost` | The operator turned `allowScreen` off |
+| 7 | `captureFailed` | The PC could not capture its screen or its sound |
+| 8 | `encoderFailed` | The PC's encoder failed |
+| 9 | `viewerLost` | The host stopped hearing the viewer, or it never opened the stream |
+| 10 | `sessionClosed` | The viewer's session ended |
+| 11 | `shutdown` | Satellite is shutting down |
+| 12 | `restarted` | The stream was replaced; the state holds the new one |
+| 13 | `viewerFailed` | The viewer said it cannot play the picture, or a Cast device did not prove it is one |
+
+A client that meets a reason it does not know treats it as `stopped`.
+
+**Limits.** `frameBytes` is at most `stream.maxFrameBytes`, which is at most
+4,669,440 (4096 shards of 1,140 bytes); a frame the encoder returns larger is not
+sent, and the host asks for a smaller keyframe. The first flight carries at most as
+many parity shards as data shards, or 2 for each block where that is more: a frame
+of one shard travels with two more that each rebuild it. At most 4 streams are live
+on a host: in this version one picture, and one sound that plays elsewhere.
+
+**Marking.** A client, and a host with macOS or Linux, marks the lane's datagrams DSCP
+AF41 (TOS 0x88). Windows gives a program no such option: there the host asks the system's
+own quality-of-service interface for the class of video, which marks CS5 (DSCP 40). Wi-Fi
+puts both in its video class. The 9876 lane keeps EF. Marking is best effort and nothing
+depends on it.
+
+### Test vectors
+
+`tests/fixtures/screen-vectors/screen-v1.json` holds the lane's bytes for fixed inputs:
+both keys from a pairing key, the two salts and a stream id; sealed PING, PONG, PROBE,
+PROBE_ACK, IDLE, END, AUDIO and REPORT datagrams under both ciphers, a report with
+nothing to echo, one with BEHIND and a decode time, and one whose decode time stands at
+the field's end among them; the tag of the viewer salt; the shard
+plan (K, s, B, each block's shards) for a range of frame sizes; parity rows for fixed
+blocks; whole VIDEO flights; a repair, from the report that asks for it to the REPAIR
+shards that answer; and rebuilt blocks after chosen losses. `tools/screen-reference/`
+holds the reference that wrote them, in plain Python with no dependency, and `--check`
+proves the file is what the reference writes. Satellite and every client that speaks the
+lane test against this one file, so two implementations that pass agree byte for byte.
+
 ## Liveness
 
 - A fresh/rotated session has a **REST-open grace window of 15 s**: the PUT counts as
@@ -1157,6 +1986,11 @@ hostFeatures; the server drops streams for ungranted features.
   packet (2 heartbeat intervals) and reaped after 10 s (5 intervals). Reaping unplugs
   the session's pads (epoch/bitmap of other sessions unaffected).
 - HTTPS requests do NOT refresh UDP liveness (they prove the wrong path).
+- A stream on the screen port has its own liveness and never refreshes the session's:
+  the session lives by its heartbeats on 9876, with or without a picture. A session
+  that ends by any door (DELETE, kick, unpair, replacement, reap, shutdown) ends
+  the streams it was viewing, reason `sessionClosed` or `shutdown`; the app keeps
+  running.
 
 ## Admin API (loopback 9877, no auth, operator surface)
 
@@ -1164,7 +1998,7 @@ hostFeatures; the server drops streams for ungranted features.
 |-------|---------|
 | `GET /api/devices` | Paired devices with link state (`paired` / `active` / `notResponding`) |
 | `DELETE /api/devices/{deviceId}` | Unpair; closes any live session (notify `unpaired`) |
-| `GET /api/connections` | Live sessions + per-controller truth (`pluggedIn` reflects the adapter, not `serialNo > 0`) |
+| `GET /api/connections` | Live sessions + per-controller truth (`pluggedIn` reflects the adapter, not `serialNo > 0`), and what each session may use now (`mouseControlGranted`, `screenGranted`) |
 | `DELETE /api/connections/{connectionId}` | Kick (notify `kicked`); transient, client may reconnect |
 | `GET /api/backend/status` | Preferred backend plus the per-host `backends` array (identity, availability, driver/bundled version, lifecycle) |
 | `GET /api/debug` | Wire, audio and host telemetry for the diagnostics page |
@@ -1173,6 +2007,10 @@ hostFeatures; the server drops streams for ungranted features.
 | `GET /api/controller-db/status` | Bundled and active controller database versions, source, the switch, and the last check's time and result |
 | `POST /api/controller-db/check` | "Check now": wakes the check (nothing is sent while `controllerDbUpdates` is off) and answers with the status at once |
 | `GET /api/version` | `{version, platformId}` |
+| `GET /api/screen` | Operator view of the screen: the `allowScreen` switch, the current app, who is viewing (devices by name: this is the operator's own PC), codec, size, rate and loss of each stream, `sentFps`, `sentBitsPerSecond`, `orderedFps` and `behind` as in the `screen` entry of `/api/debug`, where the picture and the sound are (`video` and `audio`: `on` `none`, `device` or `cast`, with the device's or the Cast device's `name`, the `deviceId` it is on or was sent by, and for the sound its `route`), `reason` and `soundReason` (why the screen or the sound cannot be had now, or how the last start failed, as one code each; empty when nothing is in the way: `notOnThisSystem`, `noEncoder`, `portInUse`, `notResponding`, `noDisplay`, `notPermitted`, `graphicsFailed` of the screen, and `notOnThisSystem`, `portInUse`, `notResponding`, `noOutput`, `notPermitted`, `captureFailed` of the sound), `unavailable` and `soundUnavailable` (the same in the platform's own words), `soundOutput` (the device the PC plays its sound on), `portInSettings`, `lookedFor` (the apps Satellite looks for and whether each was found), `sendBufferBytes`, Cast devices found |
+| `POST /api/screen/stop` | Stop the picture and the sound on every device (END `stopped`); the app keeps running |
+| `POST /api/screen/selftest` | Run capture and encode for one second with no viewer, listen for the first of the PC's sound, and ask whether the screen port is free. The answer is what worked: `ok`, `source` (size and rate), `encoder`, `codec`, `frames`, `meanEncodeUs`, `sound` (`sampleRate`, `channels`) and `sendBufferBytes`; and of the first step that did not, `failedStep` (`capture`, `encode`, `sound` or `send`), its `reason` as in `GET /api/screen`, and the platform's words and error code. What did not work has no figure. A picture or a sound that a device has now is taken as it is and left alone. While a call into the system does not come back the answer is `notResponding` at once. Nothing leaves the PC |
+| `POST /api/screen/open-system-settings` | Open, on the PC, the system's own page where recording its screen and sound is permitted, which is what `notPermitted` needs (macOS; 503 where the system asks for no such permission) |
 | `GET /api/updates/status` | The updater's full `UpdateStatusSnapshot` |
 | `POST /api/updates/check` | Check for a new release now |
 | `POST /api/updates/download` | Fetch the artifact |
@@ -1259,6 +2097,7 @@ controllers — and `backend` — probed driver availability) it carries:
 | `rx` | Accepted inbound messages by type (`input` = `submitOk + submitFail`, `heartbeat`, `motion`, `battery`, `pointer`, `micAudio`) and the rejections that never reached a decoder (`malformed` = known opcode whose length guard failed, `unknownType`, `runt` = datagram under 28 bytes, `unknownToken`) |
 | `tx` | Outbound datagrams (`packets`, `bytes`) and their split by message (`heartbeatAck`, `rumble`, `lightbar`, `triggerEffects`, `playerLeds`, `speakerAudio`, `hapticAudio`, `micLed`, `pointerRefused`, `sessionClose`), plus the four send failures (`unroutable`, `encryptFailed`, `oversize`, `sendFailed`) |
 | `audio` | Controller-audio stream health: `micAccepted` / `micLate` / `micDropped` partition every inbound frame, `micDecoded` + `micFecRecovered` + `micConcealed` count what reached the pad, `speakerSent` / `speakerSilenceSuppressed` / `speakerEncodeFailed` / `speakerLockContended` the speaker lane, and `hapticSent` / `hapticSilenceSuppressed` / `hapticEncodeFailed` / `hapticLockContended` the haptic lane plus `hapticReducedToRumble` for the windows that went out as RUMBLE instead; `speakerLockContended` and `hapticLockContended` stay in the object for compatibility and are always 0, since neither lane takes a lock to send |
+| `screen` | The PC's screen: `available` and `soundAvailable` (what capabilities answers now); `streams`, one entry per live stream with `opened` (an address is proven), `aead`, `video` and `audio` as in the screen state (each left out when the stream does not carry it), `bitsPerSecond` (the rate it is held to), `roundTripUs` (0 until measured), `lossPerMillion` (left out until a report measured it), `framesSent`, `bytesSent` and `encodeUs` (the newest frame's), `sentFps` (measured: the frames of this stream sent in the last second, which falls by itself while the screen is still), `sentBitsPerSecond` (measured: the bits of those frames, their parity and headers with them), `orderedFps` (not measured: the most frames a second the PC orders now, which is the stream's own `fps` unless it spaces them out for a viewer that was behind; 0 without a picture) and `behind` (the viewer's decoder is slower than the stream: true from when the PC spaces frames out for it until the stream's own interval was tried again and kept for 5 s, so a single stall that spaced nothing out is not behind), and never a device's id or name; and `lane`, the counters of all streams since Satellite started: `framesSent`, `keyframesSent`, `bytesSent`, `datagramsSent`, `datagramsNotSent` (the system did not take them), `parityShardsSent`, `repairShardsSent`, `framesSkipped` (encoded and not sent), `soundPacketsSent`, `reportsReceived`, `datagramsReceived`, and why a datagram was refused: `refusedMalformed`, `refusedUnknownStream`, `refusedReplay`, `refusedTag`, `refusedNoRoom` (the send thread was too far behind), and `pingsUnanswered` (over the 25 PONGs a stream sends in a second); and `sendBufferBytes`, the room for unsent datagrams the system gave the lane's socket (0 while it is closed) |
 | `pointer` | Host pointer injection for `TOUCHPAD_MODE_MOUSE` sessions: `injected` frames the OS accepted, `refused` frames it dropped. Windows refuses injected input while the foreground window belongs to a process with higher privileges than Satellite; the log names that window once per refusal run, and again when injection recovers |
 | `auth` | Client-API 401s, split `notPaired` / `badProof` |
 | `peakLoopUs` | True hot-path peak. `maxLoopUs` keeps its read-and-zero window semantics for benchmark tooling and reads 0 unless a new all-time record was set since the last read |
@@ -1272,18 +2111,19 @@ relative)**, not Unix epoch.
 
 ## Versioning
 
-`protocolVersion` (integer, currently **5**) rides in every pairing/session request and
+`protocolVersion` (integer, currently **6**) rides in every pairing/session request and
 response. The server ACCEPTS the whole `[supportedMin, supported]` range (currently
-**[1, 5]**), settles each session on the client's offer, and echoes that settled
+**[1, 6]**), settles each session on the client's offer, and echoes that settled
 version in the pairing/session responses; absent means 1 (a pre-versioning client).
 The settled version keys the session's wire frames: a v1 session streams the 16-byte
 TOUCHPAD frame, a v2 session the 19-byte POINTER frame, a v4 session the 17-byte
 INPUT frame, and a v5 session can also send session-scoped 18-byte POINTER frames
-(`0x0016`) and receive UIPI `POINTER_REFUSED` (`0x0017`) notices (the receiver also
-disambiguates by length, so mixed generations coexist).
+(`0x0016`) and receive UIPI `POINTER_REFUSED` (`0x0017`) notices, and a v6 session can
+ask for the `screen` grant, send the 4-byte HEARTBEAT and receive `SCREEN_STATE`
+(`0x0018`) (the receiver also disambiguates by length, so mixed generations coexist).
 
 An offer OUTSIDE the range is rejected with 409
-`{"error":"protocol version unsupported","supported":5,"supportedMin":1}`. `supported`
+`{"error":"protocol version unsupported","supported":6,"supportedMin":1}`. `supported`
 is the newest version the server speaks: a client seeing `supported` above its own
 current version must tell the user to update the app; below its own minimum, to update
 the satellite. Version negotiation happens ONLY on pairing and the session PUT;
@@ -1329,13 +2169,32 @@ Version history:
   edge-triggered plus 2 s rate-limited resend while refused, sent only to protocol 5+
   sessions), and the explicit host `allowMouseControl` toggle with deny reason
   `"disabledByHost"`. Sessions settled at 1..4 see byte-identical traffic.
+- **6**: The PC's screen, sound and apps (see Screen, sound and apps): the
+  `hostFeatures.screen` request and grant with the host `allowScreen` toggle (default
+  off), `host.screen` and `host.sound` in capabilities and the catalog, the routes
+  `GET`/`POST /api/screen`, `DELETE /api/screen/apps/{id}` and
+  `GET /api/screen/targets`, the 403 answer, the
+  media lane on the screen port (default 9880) with its own keys and packet format,
+  HEARTBEAT 0x0002 carrying the client's screen epoch for sessions that hold the
+  grant, and SCREEN_STATE 0x0018. Nothing a session at 1..5 sends or receives changed:
+  a session that never asks for `screen` sees byte-identical traffic, and the bump
+  exists so the host knows which sessions read the new notice. Protocol 5 had not
+  shipped when 6 was written, so the two reach the first clients together.
 
 ## Error model
 
 - 400 malformed request (missing/invalid fields).
 - 401 `{"error":"unauthorized","code":"NOT_PAIRED"|"BAD_PROOF"}`: terminal; re-pair.
-- 404 unknown resource (or a session that isn't yours).
+- 403 `{"error":"forbidden","code":"SCREEN_NOT_GRANTED"}` from the `/api/screen`
+  routes when the caller has no live session holding the `screen` grant. Not terminal:
+  the session PUT's grant names the reason, and the grant can change.
+- 404 unknown resource (or a session that isn't yours). `/api/screen` answers
+  `{"error":"unknownApp"}` or `{"error":"unknownTarget"}` for an id it does not list.
 - 409 protocol version mismatch.
+- 422 `{"error":"nothingPlayable"}` from `POST /api/screen` when the host can serve
+  nothing the `viewer` it was given can play, or has no sound for a write that would leave
+  the device with the sound alone. Not terminal: another description may
+  be served.
 - 503 shutting down; retry later.
 - 503 `{"error":"tooManySessions"}` from `PUT /api/connections` when the host already
   holds 32 sessions and the caller has none of them; retry later.

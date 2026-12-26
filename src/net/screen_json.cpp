@@ -1,0 +1,599 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include "net/screen_json.h"
+
+#include "core/hex.h"
+
+#include <algorithm>
+#include <charconv>
+#include <limits>
+#include <optional>
+#include <string_view>
+#include <system_error>
+#include <utility>
+
+namespace satellite::screen {
+
+namespace {
+
+constexpr std::string_view CAST_PREFIX = "cast:";
+constexpr long MAX_PORT = 65535;
+constexpr long MAX_SIDE = 65535; // also of a rate
+
+const char* codecName(VideoCodec codec) {
+    switch (codec) {
+    case VideoCodec::H264:
+        return "h264";
+    case VideoCodec::Hevc:
+        return "hevc";
+    }
+    return "";
+}
+
+const char* cipherName(MediaCipher cipher) {
+    switch (cipher) {
+    case MediaCipher::Aes256Gcm:
+        return "aes256gcm";
+    case MediaCipher::ChaCha20Poly1305:
+        return "chacha20poly1305";
+    }
+    return "";
+}
+
+const char* whereName(Where where) {
+    switch (where) {
+    case Where::None:
+        return "none";
+    case Where::Self:
+        return "self";
+    case Where::Other:
+        return "other";
+    case Where::Cast:
+        return "cast";
+    }
+    return "";
+}
+
+const char* routeName(SoundRouteKind route) {
+    switch (route) {
+    case SoundRouteKind::Picture:
+        return "picture";
+    case SoundRouteKind::Device:
+        return "device";
+    case SoundRouteKind::None:
+        return "none";
+    }
+    return "";
+}
+
+const char* endedWhatName(EndedWhat what) {
+    switch (what) {
+    case EndedWhat::Picture:
+        return "picture";
+    case EndedWhat::Sound:
+        return "sound";
+    }
+    return "";
+}
+
+const char* standingName(cast::CastStanding standing) {
+    switch (standing) {
+    case cast::CastStanding::Off:
+        return "off";
+    case cast::CastStanding::Starting:
+        return "starting";
+    case cast::CastStanding::Showing:
+        return "showing";
+    case cast::CastStanding::Stalled:
+        return "stalled";
+    }
+    return "";
+}
+
+// The code a page finds its words by.
+const char* troubleName(cast::CastTrouble trouble) {
+    switch (trouble) {
+    case cast::CastTrouble::Unreachable:
+        return "unreachable";
+    case cast::CastTrouble::LinkLost:
+        return "linkLost";
+    case cast::CastTrouble::NotProven:
+        return "notProven";
+    case cast::CastTrouble::LaunchRefused:
+        return "launchRefused";
+    case cast::CastTrouble::LaunchFailed:
+        return "launchFailed";
+    case cast::CastTrouble::ReceiverSilent:
+        return "receiverSilent";
+    case cast::CastTrouble::ReceiverTooOld:
+        return "receiverTooOld";
+    case cast::CastTrouble::ReceiverClosed:
+        return "receiverClosed";
+    case cast::CastTrouble::InUse:
+        return "inUse";
+    case cast::CastTrouble::LeftAtTv:
+        return "leftAtTv";
+    case cast::CastTrouble::StreamFailed:
+        return "streamFailed";
+    }
+    return "";
+}
+
+// ---- the request -------------------------------------------------------------
+
+template <typename Number>
+bool readNumber(const Json& from, const char* key, long max, Number& out) {
+    long value = 0;
+    if (!jsonTryInt(from, key, value) || value < 1 || value > max) return false;
+    out = static_cast<Number>(value);
+    return true;
+}
+
+std::optional<PictureTarget> readPictureTarget(const std::string& text, std::string& cast) {
+    if (text == "none") return PictureTarget::None;
+    if (text == "self") return PictureTarget::Self;
+    if (!text.starts_with(CAST_PREFIX)) return std::nullopt;
+    cast = text;
+    return PictureTarget::Cast;
+}
+
+std::optional<SoundTarget> readSoundTarget(const std::string& text) {
+    if (text == "none") return SoundTarget::None;
+    if (text == "self") return SoundTarget::Self;
+    if (text == "picture") return SoundTarget::Picture;
+    return std::nullopt;
+}
+
+bool lists(const Json& from, const char* key, std::string_view wanted) {
+    const auto list = from.find(key);
+    if (list == from.end() || !list->is_array()) return false;
+    for (const Json& entry : *list) {
+        if (entry.is_string() && entry.get_ref<const std::string&>() == wanted) return true;
+    }
+    return false;
+}
+
+bool readVideo(const Json& list, ViewerDescriptor& out) {
+    if (!list.is_array()) return false;
+    for (const Json& entry : list) {
+        if (!entry.is_object()) return false;
+        ViewerVideo video;
+        const std::string codec = jsonStr(entry, "codec");
+        if (codec == "hevc") {
+            video.codec = VideoCodec::Hevc;
+        } else if (codec != "h264") {
+            continue; // a newer viewer's, whatever else it says
+        }
+        if (!readNumber(entry, "maxWidth", MAX_SIDE, video.maxWidth) ||
+            !readNumber(entry, "maxHeight", MAX_SIDE, video.maxHeight) ||
+            !readNumber(entry, "maxFps", MAX_SIDE, video.maxFps)) {
+            return false;
+        }
+        if (out.videoCount < ViewerDescriptor::MAX_VIDEO) out.video[out.videoCount++] = video;
+    }
+    return true;
+}
+
+bool readSalt(const Json& from, ViewerSalt& out) {
+    const std::string text = jsonStr(from, "salt");
+    if (text.size() != 2 * out.size()) return false;
+    for (size_t i = 0; i < out.size(); i++) {
+        const char* const pair = text.data() + 2 * i;
+        const auto [end, error] = std::from_chars(pair, pair + 2, out[i], 16);
+        if (error != std::errc{} || end != pair + 2) return false;
+    }
+    return true;
+}
+
+bool readViewer(const Json& from, ViewerDescriptor& out) {
+    if (!from.is_object() || !readNumber(from, "port", MAX_PORT, out.port)) return false;
+    if (!readSalt(from, out.salt)) return false;
+    const auto video = from.find("video");
+    if (video != from.end() && !readVideo(*video, out)) return false;
+    const Json display = jsonObject(from, "display");
+    if (!readNumber(display, "width", MAX_SIDE, out.displayWidth) ||
+        !readNumber(display, "height", MAX_SIDE, out.displayHeight) ||
+        !readNumber(display, "refreshHz", MAX_SIDE, out.displayRefreshHz)) {
+        return false;
+    }
+    const Json audio = jsonObject(from, "audio");
+    if (lists(audio, "codecs", "opus")) {
+        constexpr long MOST = std::numeric_limits<uint8_t>::max();
+        if (!readNumber(audio, "maxChannels", MOST, out.maxAudioChannels)) return false;
+    }
+    out.runsAes256Gcm = lists(from, "aead", "aes256gcm");
+    const std::string link = jsonStr(from, "link");
+    if (link == "ethernet") out.link = ViewerLink::Ethernet;
+    if (link == "usb") out.link = ViewerLink::Usb;
+    return true;
+}
+
+// ---- the state -----------------------------------------------------------------
+
+JsonOut appJson(const FoundApp& app, const std::string& desktopName) {
+    JsonOut j;
+    j["id"] = app.id;
+    j["kind"] = app.kind;
+    j["name"] = app.id == DESKTOP_APP_ID && !desktopName.empty() ? desktopName : app.name;
+    j["running"] = app.running;
+    return j;
+}
+
+JsonOut shownAppJson(const ShownApp& shown, const std::string& desktopName) {
+    JsonOut j = appJson(shown.app, desktopName);
+    if (shown.closing) j["closing"] = true;
+    return j;
+}
+
+JsonOut appsJson(const std::vector<ShownApp>& apps, const std::string& desktopName) {
+    JsonOut j = JsonOut::array();
+    for (const ShownApp& shown : apps) j.push_back(shownAppJson(shown, desktopName));
+    return j;
+}
+
+JsonOut currentAppJson(const std::optional<FoundApp>& app, bool starting) {
+    if (!app) return nullptr;
+    JsonOut j;
+    j["id"] = app->id;
+    j["state"] = starting ? "starting" : "running";
+    return j;
+}
+
+JsonOut placeJson(Where where, const std::optional<CastDevice>& cast) {
+    JsonOut j;
+    j["on"] = whereName(where);
+    if (where == Where::Cast && cast) {
+        j["target"] = cast->target;
+        j["name"] = cast->name;
+    }
+    return j;
+}
+
+// For the operator, who may read which device it is.
+JsonOut spotJson(const ScreenOverview::Spot& spot) {
+    JsonOut j;
+    switch (spot.on) {
+    case Place::Kind::None:
+        j["on"] = "none";
+        return j;
+    case Place::Kind::Device:
+        j["on"] = "device";
+        break;
+    case Place::Kind::Cast:
+        j["on"] = "cast";
+        break;
+    }
+    j["name"] = spot.name;
+    j["deviceId"] = spot.deviceId;
+    return j;
+}
+
+JsonOut lookedForJson(const std::vector<ShownApp>& listed) {
+    JsonOut j = JsonOut::array();
+    for (const LookedForApp& app : LOOKED_FOR_APPS) {
+        JsonOut entry;
+        entry["kind"] = app.kind;
+        entry["name"] = app.name;
+        entry["found"] = std::any_of(listed.begin(), listed.end(), [&app](const ShownApp& shown) {
+            return shown.app.kind == app.kind;
+        });
+        j.push_back(std::move(entry));
+    }
+    return j;
+}
+
+JsonOut videoJson(const VideoParams& video) {
+    JsonOut j;
+    j["codec"] = codecName(video.codec);
+    j["width"] = video.width;
+    j["height"] = video.height;
+    j["fps"] = video.fps;
+    return j;
+}
+
+JsonOut audioJson(uint8_t channels) {
+    JsonOut j;
+    j["codec"] = "opus";
+    j["channels"] = channels;
+    j["sampleRate"] = AUDIO_SAMPLE_RATE;
+    j["frameUs"] = AUDIO_FRAME_US;
+    return j;
+}
+
+JsonOut streamJson(const ScreenDocument& document) {
+    if (!document.view.stream) return nullptr;
+    const StreamParams& params = document.view.stream->params;
+    JsonOut j;
+    j["id"] = document.view.stream->id;
+    j["port"] = document.port;
+    j["salt"] = hexEncode(document.salt.data(), document.salt.size());
+    j["viewerTag"] = hexEncode(document.viewerTag.data(), document.viewerTag.size());
+    j["aead"] = cipherName(params.cipher);
+    if (params.video) j["video"] = videoJson(*params.video);
+    if (params.audioChannels != 0) j["audio"] = audioJson(params.audioChannels);
+    j["reportEveryFrames"] = params.reportEveryFrames;
+    j["maxFrameBytes"] = STREAM_MAX_FRAME_BYTES;
+    return j;
+}
+
+JsonOut endedJson(const ScreenDocument& document) {
+    if (!document.view.ended) return nullptr;
+    JsonOut j;
+    j["reason"] = endReasonName(document.view.ended->reason);
+    j["what"] = endedWhatName(document.view.ended->what);
+    j["app"] = nullptr;
+    if (!document.endedApp.empty()) j["app"] = document.endedApp;
+    j["epoch"] = document.view.ended->epoch;
+    return j;
+}
+
+JsonOut castDeviceJson(const CastDevice& device) {
+    JsonOut j;
+    j["id"] = device.target;
+    j["kind"] = "cast";
+    j["name"] = device.name;
+    j["model"] = device.model;
+    return j;
+}
+
+template <typename Number>
+void putKnown(JsonOut& into, const char* key, const std::optional<Number>& figure) {
+    if (figure) into[key] = *figure;
+}
+
+// Only what the receiver has measured, and only the numbers.
+JsonOut castFiguresJson(const cast::StreamFigures& figures) {
+    JsonOut j = JsonOut::object();
+    putKnown(j, "framesPerSecond", figures.framesPerSecond);
+    putKnown(j, "decodeMs", figures.decodeMs);
+    putKnown(j, "bufferMs", figures.bufferMs);
+    putKnown(j, "roundTripMs", figures.roundTripMs);
+    putKnown(j, "framesDropped", figures.framesDropped);
+    putKnown(j, "framesDecoded", figures.framesDecoded);
+    putKnown(j, "width", figures.width);
+    putKnown(j, "height", figures.height);
+    return j;
+}
+
+JsonOut castPictureJson(const CastPicture& picture) {
+    JsonOut j;
+    j["state"] = standingName(picture.standing);
+    if (picture.display) {
+        j["display"]["width"] = picture.display->width;
+        j["display"]["height"] = picture.display->height;
+    }
+    JsonOut figures = castFiguresJson(picture.figures);
+    if (picture.sender) {
+        const CastSenderFigures& s = *picture.sender;
+        figures["bitsPerSecond"] = s.bitsPerSecond;
+        figures["sentBitsPerSecond"] = s.sentBitsPerSecond;
+        figures["roundTripUs"] = s.roundTripUs;
+        if (s.lossPerMillion) figures["lossPerMillion"] = *s.lossPerMillion;
+        figures["framesSent"] = s.framesSent;
+        figures["bytesSent"] = s.bytesSent;
+        figures["encodeUs"] = s.encodeUs;
+        figures["sentFps"] = s.sentFps;
+        figures["orderedFps"] = s.orderedFps;
+        figures["behind"] = s.behind;
+    }
+    j["figures"] = std::move(figures);
+    return j;
+}
+
+JsonOut castInUseJson(const CastDevice& device, const CastPicture& picture) {
+    JsonOut j = castDeviceJson(device);
+    j.update(castPictureJson(picture));
+    if (!picture.figures.codec.empty()) j["figures"]["codec"] = picture.figures.codec;
+    return j;
+}
+
+JsonOut castEndedJson(const ScreenOverview::CastFailure& failure) {
+    JsonOut j;
+    j["reason"] = endReasonName(failure.reason);
+    j["cause"] = troubleName(failure.trouble);
+    return j;
+}
+
+JsonOut namedCastEndedJson(const ScreenOverview::CastFailure& failure) {
+    JsonOut j;
+    j["name"] = failure.name;
+    j.update(castEndedJson(failure));
+    j["detail"] = failure.why;
+    return j;
+}
+
+JsonOut sourceJson(const HostScreen& screen) {
+    JsonOut j;
+    j["width"] = screen.width;
+    j["height"] = screen.height;
+    j["refreshHz"] = screen.refreshHz;
+    return j;
+}
+
+JsonOut streamFiguresJson(const ScreenOverview::Viewer& viewer) {
+    JsonOut j;
+    j["opened"] = viewer.opened;
+    j["aead"] = cipherName(viewer.params.cipher);
+    if (viewer.params.video) j["video"] = videoJson(*viewer.params.video);
+    if (viewer.params.audioChannels != 0) j["audio"] = audioJson(viewer.params.audioChannels);
+    j["bitsPerSecond"] = viewer.bitsPerSecond;
+    j["roundTripUs"] = viewer.roundTripUs;
+    if (viewer.lossPerMillion) j["lossPerMillion"] = *viewer.lossPerMillion;
+    j["framesSent"] = viewer.framesSent;
+    j["bytesSent"] = viewer.bytesSent;
+    j["encodeUs"] = viewer.encodeUs;
+    j["sentFps"] = viewer.sentFps;
+    j["sentBitsPerSecond"] = viewer.sentBitsPerSecond;
+    j["orderedFps"] = viewer.orderedFps;
+    j["behind"] = viewer.behind;
+    return j;
+}
+
+JsonOut viewerJson(const ScreenOverview::Viewer& viewer) {
+    JsonOut j;
+    j["deviceId"] = viewer.deviceId;
+    j["name"] = viewer.name;
+    j.update(streamFiguresJson(viewer));
+    return j;
+}
+
+JsonOut laneCountersJson(const LaneCounters& counters) {
+    const auto read = [](const LaneCounters::Counter& counter) {
+        return counter.load(std::memory_order_relaxed);
+    };
+    JsonOut j;
+    j["framesSent"] = read(counters.framesSent);
+    j["keyframesSent"] = read(counters.keyframesSent);
+    j["bytesSent"] = read(counters.bytesSent);
+    j["datagramsSent"] = read(counters.datagramsSent);
+    j["datagramsNotSent"] = read(counters.datagramsNotSent);
+    j["parityShardsSent"] = read(counters.parityShardsSent);
+    j["repairShardsSent"] = read(counters.repairShardsSent);
+    j["framesSkipped"] = read(counters.framesSkipped);
+    j["soundPacketsSent"] = read(counters.soundPacketsSent);
+    j["reportsReceived"] = read(counters.reportsReceived);
+    j["datagramsReceived"] = read(counters.datagramsReceived);
+    j["refusedMalformed"] = read(counters.refusedMalformed);
+    j["refusedUnknownStream"] = read(counters.refusedUnknownStream);
+    j["refusedReplay"] = read(counters.refusedReplay);
+    j["refusedTag"] = read(counters.refusedTag);
+    j["refusedNoRoom"] = read(counters.refusedNoRoom);
+    j["pingsUnanswered"] = read(counters.pingsUnanswered);
+    return j;
+}
+
+} // namespace
+
+bool parseScreenRequest(const Json& body, ScreenRequest& out) {
+    out = {};
+    // A value of another type reads as an empty string, which none of the three takes.
+    if (body.contains("app")) {
+        out.app = jsonStr(body, "app");
+        if (out.app->empty()) return false;
+    }
+    if (body.contains("video")) {
+        out.video = readPictureTarget(jsonStr(body, "video"), out.castTarget);
+        if (!out.video) return false;
+    }
+    if (body.contains("audio")) {
+        out.audio = readSoundTarget(jsonStr(body, "audio"));
+        if (!out.audio) return false;
+    }
+    if (!out.app && !out.video && !out.audio) return false;
+    if (const auto keep = body.find("keep"); keep != body.end() && !keep->is_null()) {
+        // Any other number is an id that is not live, which is not an error.
+        if (!keep->is_number_unsigned()) return false;
+        const uint64_t id = keep->get<uint64_t>();
+        out.keep = id <= std::numeric_limits<uint32_t>::max() ? static_cast<uint32_t>(id) : 0;
+    }
+    if (const auto viewer = body.find("viewer"); viewer != body.end() && !viewer->is_null()) {
+        ViewerDescriptor descriptor;
+        if (!readViewer(*viewer, descriptor)) return false;
+        out.viewer = descriptor;
+    }
+    return true;
+}
+
+JsonOut screenStateJson(const ScreenDocument& document, const std::string& desktopName) {
+    const ScreenView& view = document.view;
+    JsonOut j;
+    j["epoch"] = view.epoch;
+    j["apps"] = appsJson(document.apps, desktopName);
+    j["app"] = currentAppJson(document.app, view.appStarting);
+    j["video"] = placeJson(view.video, document.cast);
+    if (view.video == Where::Cast) j["video"]["sentBy"] = view.castIsOwn ? "self" : "other";
+    j["audio"] = placeJson(view.audio, document.cast);
+    j["audio"]["route"] = routeName(view.soundRoute);
+    if (view.stream) j["stream"] = streamJson(document);
+    j["ended"] = endedJson(document);
+    return j;
+}
+
+JsonOut castTargetsJson(const CastSearch& search) {
+    JsonOut j;
+    j["searching"] = search.searching;
+    j["targets"] = JsonOut::array();
+    for (const CastDevice& device : search.found) j["targets"].push_back(castDeviceJson(device));
+    return j;
+}
+
+JsonOut screenOverviewJson(const ScreenOverview& overview) {
+    JsonOut j;
+    j["allowScreen"] = overview.allowed;
+    j["supported"] = overview.support.screenSupported;
+    j["available"] = overview.support.screenAvailable;
+    j["soundSupported"] = overview.support.soundSupported;
+    j["soundAvailable"] = overview.support.soundAvailable;
+    j["unavailable"] = overview.unavailable;
+    j["soundUnavailable"] = overview.soundUnavailable;
+    j["reason"] = overview.reason;
+    j["soundReason"] = overview.soundReason;
+    j["soundOutput"] = overview.soundOutput;
+    j["port"] = overview.port;
+    j["portInSettings"] = overview.portInSettings;
+    j["sendBufferBytes"] = overview.sendBufferBytes;
+    j["source"] = sourceJson(overview.screen);
+    j["encoder"] = overview.encoder;
+    j["softwareEncoder"] = overview.softwareEncoder;
+    j["fedoraStockMesa"] = overview.fedoraStockMesa;
+    j["canChooseScreen"] = overview.canChooseScreen;
+    j["apps"] = appsJson(overview.apps, {});
+    j["lookedFor"] = lookedForJson(overview.apps);
+    j["app"] = currentAppJson(overview.app, overview.appStarting);
+    j["video"] = spotJson(overview.picture);
+    j["audio"] = spotJson(overview.sound);
+    j["audio"]["route"] = routeName(overview.soundRoute);
+    j["viewers"] = JsonOut::array();
+    for (const ScreenOverview::Viewer& viewer : overview.viewers) {
+        j["viewers"].push_back(viewerJson(viewer));
+    }
+    j["cast"] = nullptr;
+    if (overview.cast && overview.castPicture) {
+        j["cast"] = castInUseJson(*overview.cast, *overview.castPicture);
+    }
+    j["castEnded"] = nullptr;
+    if (overview.castFailure) j["castEnded"] = namedCastEndedJson(*overview.castFailure);
+    j["castBlocked"] = overview.castDevices.blocked;
+    j["castDevices"] = castTargetsJson(overview.castDevices)["targets"];
+    return j;
+}
+
+JsonOut screenCheckJson(const ScreenCheck& check) {
+    JsonOut j;
+    j["ok"] = check.ok();
+    if (check.captured) j["source"] = sourceJson(*check.captured);
+    j["encoder"] = check.encoder;
+    if (check.softwareEncoder) j["softwareEncoder"] = true;
+    if (check.codec) j["codec"] = codecName(*check.codec);
+    j["frames"] = check.frames;
+    if (check.meanEncodeUs) j["meanEncodeUs"] = *check.meanEncodeUs;
+    if (check.heard) {
+        j["sound"] = {{"sampleRate", AUDIO_SAMPLE_RATE}, {"channels", PC_SOUND_CHANNELS}};
+    }
+    j["sendBufferBytes"] = check.sendBufferBytes;
+    if (!check.ok()) {
+        j["failedStep"] = checkStepName(check.failedStep);
+        j["reason"] = check.reason;
+        j["detail"] = check.detail;
+        j["code"] = check.code;
+    }
+    return j;
+}
+
+JsonOut screenDebugJson(ScreenService& screen) {
+    const HostMediaSupport support = screen.mediaSupport();
+    JsonOut j;
+    j["available"] = support.screenAvailable;
+    j["soundAvailable"] = support.soundAvailable;
+    j["sendBufferBytes"] = screen.sendBufferBytes();
+    const ScreenOverview overview = screen.overview();
+    j["streams"] = JsonOut::array();
+    for (const ScreenOverview::Viewer& viewer : overview.viewers) {
+        j["streams"].push_back(streamFiguresJson(viewer));
+    }
+    if (overview.castPicture) j["cast"] = castPictureJson(*overview.castPicture);
+    if (overview.castFailure) j["castEnded"] = castEndedJson(*overview.castFailure);
+    j["lane"] = laneCountersJson(screen.counters());
+    return j;
+}
+
+} // namespace satellite::screen

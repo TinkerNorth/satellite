@@ -94,6 +94,30 @@ try {
             publisher = 'hifihedgehog'
             licenses  = @(@{ license = @{ id = 'MIT' } })
             description = 'SDK embedded in the bundled satellite-hm-helper.exe; deploys the UMDF2 driver for virtual DualSense / Switch Pro / DualShock 4 / Xbox 360 pads.'
+        },
+        @{
+            type      = 'library'
+            'bom-ref' = 'pkg:github/FFmpeg/nv-codec-headers@n11.1.5.4'
+            name      = 'nv-codec-headers'
+            version   = '11.1.5.4'
+            licenses  = @(@{ license = @{ id = 'MIT' } })
+            description = 'NVIDIA Video Codec SDK C header vendored under lib/nvenc/.'
+        },
+        @{
+            type      = 'library'
+            'bom-ref' = 'pkg:github/GPUOpen-LibrariesAndSDKs/AMF@v1.5.3'
+            name      = 'AMD AMF'
+            version   = '1.5.3'
+            licenses  = @(@{ license = @{ id = 'MIT' } })
+            description = 'AMD Advanced Media Framework headers vendored under lib/amf/.'
+        },
+        @{
+            type      = 'library'
+            'bom-ref' = 'pkg:github/intel/libvpl@v2.18.0'
+            name      = 'Intel libvpl'
+            version   = '2.18.0'
+            licenses  = @(@{ license = @{ id = 'MIT' } })
+            description = 'Intel Video Processing Library C headers vendored under lib/vpl/.'
         }
     )
 

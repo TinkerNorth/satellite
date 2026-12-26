@@ -30,7 +30,12 @@ inline const char* SATELLITE_VERSION = SATELLITE_VERSION_STRING;
 inline const int DEFAULT_UDP_PORT = 9876;
 inline const int DEFAULT_WEB_PORT = 9877;
 // 9878 was the protocol-0 plaintext pairing listener; deleted, never reuse.
+inline const int RETIRED_PAIRING_PORT = 9878;
 inline const int DEFAULT_DISC_PORT = 9879;
+// The media lane (the PC's picture and sound), its own UDP socket.
+inline const int DEFAULT_SCREEN_PORT = 9880;
+// RFC 6762: every mDNS responder binds it, so no other listener here may.
+inline const int MDNS_PORT = 5353;
 // Sender-facing API (pairing + connections), HTTPS on 0.0.0.0: the only TCP
 // port a LAN sender connects to. The admin UI on DEFAULT_WEB_PORT is 127.0.0.1.
 inline const int DEFAULT_CLIENT_PORT = 9443;
@@ -169,14 +174,20 @@ inline std::vector<const char*> disabledInWindows(const HostDisabled& d) {
 // v5 added session-scoped MSG_POINTER (0x0016, 18-byte v2 pointer payload
 // without ctrlIdx), MSG_POINTER_REFUSED (0x0017, 1-byte UIPI status), and the
 // explicit allowMouseControl host policy (deny reason "disabledByHost").
-inline const int PROTOCOL_VERSION = 5;
+// v6 added the PC's screen, sound and apps: the hostFeatures.screen grant, the
+// media lane on its own port, the 4-byte MSG_HEARTBEAT_PING and MSG_SCREEN_STATE.
+inline const int PROTOCOL_VERSION = 6;
 inline const int PROTOCOL_VERSION_MIN = 1;
 inline const int PROTOCOL_VERSION_POINTER_V5 = 5;
+inline const int PROTOCOL_VERSION_SCREEN = 6;
 
 // Protocol message types (UDP streams + authenticated notifications only;
 // topology mutation is REST-only per docs/contract.md).
 inline const uint16_t MSG_GAMEPAD_DATA = 0x0001;
+// Empty, or screenEpoch(u32 BE) from a protocol 6 session that holds the screen
+// grant: read by length.
 inline const uint16_t MSG_HEARTBEAT_PING = 0x0002;
+inline const int HEARTBEAT_SCREEN_EPOCH_BYTES = 4;
 // Enriched ack: backendAvailable(1) + totalActiveControllers(1) + epoch(u16 BE)
 // + active-controller bitmap(u16 BE). Byte 0 (`backendAvailable`) carries the
 // lazy bus-open state (`isBusOpen()`), so 0 with totalActiveControllers == 0
@@ -237,6 +248,12 @@ inline const uint16_t MSG_POINTER_REFUSED = 0x0017;
 inline const int POINTER_REFUSED_WIRE_PAYLOAD_BYTES = 1;
 inline const uint8_t POINTER_REFUSED_CLEARED = 0;
 inline const uint8_t POINTER_REFUSED_ACTIVE = 1;
+
+// The PC's screen epoch now (server to client, protocol 6): screenEpoch(u32 BE).
+// Only for sessions that hold the screen grant; the client then reads
+// GET /api/screen.
+inline const uint16_t MSG_SCREEN_STATE = 0x0018;
+inline const int SCREEN_STATE_WIRE_PAYLOAD_BYTES = 4;
 
 // MSG_SESSION_CLOSE reason byte.
 inline const uint8_t CLOSE_REASON_SHUTDOWN = 0;
@@ -1056,6 +1073,22 @@ struct Controller {
     GameOutputRecord output;
 };
 
+// What this PC can capture and encode. `supported` is the static fact of the
+// build and the platform, `available` whether it can run now. Each main passes
+// the function that answers it.
+struct HostMediaSupport {
+    bool screenSupported = false;
+    bool screenAvailable = false;
+    bool soundSupported = false;
+    bool soundAvailable = false;
+    bool operator==(const HostMediaSupport&) const = default;
+};
+
+struct ScreenGrant {
+    bool granted = false;
+    const char* denyReason = ""; // HOST_FEATURE_DENY_*, empty when granted or never asked
+};
+
 struct HotSlot;
 
 // Per paired client session. Keyed on deviceId and STABLE across reconnects: a
@@ -1087,6 +1120,11 @@ struct Connection {
     // features are dropped.
     bool mouseControlRequested = false;
     bool mouseControlGranted = false;
+    // Only ever set on a session settled at PROTOCOL_VERSION_SCREEN or later. The
+    // grant follows the host's switch while the session lives.
+    bool screenRequested = false;
+    ScreenGrant screen;
+    uint64_t screenGrant = 0; // its number, while the session holds it
     // The version this session settled on (the client's in-range offer). Echoed
     // in responses and surfaced to the dashboard so an old client is visibly
     // "works, but update for the full feature set".
@@ -1150,6 +1188,14 @@ struct Config {
     // stops pointer injection on live sessions and denies new mouseControl
     // requests with HOST_FEATURE_DENY_DISABLED_BY_HOST ("disabledByHost").
     bool allowMouseControl = true;
+    // Whether paired devices may see this PC's screen, hear its sound and start
+    // its apps. Off by default: a pairing made for controllers does not gain it.
+    bool allowScreen = false;
+    int screenPort = DEFAULT_SCREEN_PORT;
+    // Opaque xdg-desktop-portal ScreenCast restore_token (persist_mode = 2) on
+    // Wayland so interactive consent is asked once on the PC. Never logged and
+    // always scrubbed from diagnostics.
+    std::string screenRestoreToken;
 
     // Controller audio (the emulated pad's own mic/speaker endpoints). On by
     // default because a DualSense that presents no audio endpoints is not the
@@ -1199,6 +1245,15 @@ inline const char* HOST_FEATURE_DENY_NOT_SUPPORTED = "notSupported";
 inline const char* HOST_FEATURE_DENY_BACKEND_UNAVAILABLE = "backendUnavailable";
 inline const char* HOST_FEATURE_DENY_DISABLED_BY_HOST = "disabledByHost";
 
+// A platform with nothing built in says so whatever the switch is, so a client
+// never asks the operator to turn on something that cannot work.
+inline ScreenGrant decideScreenGrant(const HostMediaSupport& support, bool allowed) {
+    if (!support.screenSupported) return {false, HOST_FEATURE_DENY_NOT_SUPPORTED};
+    if (!allowed) return {false, HOST_FEATURE_DENY_DISABLED_BY_HOST};
+    if (!support.screenAvailable) return {false, HOST_FEATURE_DENY_BACKEND_UNAVAILABLE};
+    return {true, ""};
+}
+
 inline const char* UPSERT_ERROR_TOO_MANY_SESSIONS = "tooManySessions";
 
 // Outcome of the declarative session upsert (PUT /api/connections).
@@ -1213,5 +1268,7 @@ struct SessionUpsertResult {
     std::vector<ControllerApplyResult> controllers;
     bool mouseControlGranted = false;
     std::string mouseControlDenyReason; // empty when granted
+    bool screenRequested = false;
+    ScreenGrant screen;
     int protocolVersion = PROTOCOL_VERSION;
 };

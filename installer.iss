@@ -287,6 +287,11 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Satellite UDP"""; Flags: runhidden; StatusMsg: "Resetting firewall (UDP)..."
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Satellite UDP"" dir=in action=allow protocol=UDP localport=9876 program=""{app}\{#MyAppExeName}"" profile=private,domain"; Flags: runhidden; StatusMsg: "Configuring firewall (UDP)..."
 
+; The screen and its sound. The app opens the port only while the operator allows
+; the screen, which is off until they switch it on.
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Satellite Screen"""; Flags: runhidden; StatusMsg: "Resetting firewall (Screen)..."
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Satellite Screen"" dir=in action=allow protocol=UDP localport=9880 program=""{app}\{#MyAppExeName}"" profile=private,domain"; Flags: runhidden; StatusMsg: "Configuring firewall (Screen)..."
+
 ; Protocol-0's plaintext pairing listener (TCP 9878) is gone — pairing rides
 ; the HTTPS client API (9443) — so no rule is ADDED for it anymore. The delete
 ; stays: upgrades over pre-protocol-1 installs must close the stale hole.
@@ -321,6 +326,7 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#MyAppExeName}"; Flags: run
 
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Satellite HTTP"""; Flags: runhidden; RunOnceId: "FwHTTP"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Satellite UDP"""; Flags: runhidden; RunOnceId: "FwUDP"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Satellite Screen"""; Flags: runhidden; RunOnceId: "FwScreen"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Satellite Pairing"""; Flags: runhidden; RunOnceId: "FwPair"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Satellite Discovery"""; Flags: runhidden; RunOnceId: "FwDisc"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Satellite mDNS"""; Flags: runhidden; RunOnceId: "FwMDNS"
@@ -569,8 +575,10 @@ end;
 procedure CreatePrivacyPage;
 begin
     PrivacyPage := CreateInputOptionPage(wpSelectTasks, 'Privacy', 'What leaves this PC',
-        'Satellite runs on this PC and talks to your own Dish devices over your own network; TinkerNorth operates no server for it. '
-        + 'Two things can leave this PC, and you can turn each off here and later in Settings: a check against GitHub Releases for new versions, '
+        'Satellite runs on this PC and talks to your own Dish devices over your own network. '
+        + 'It sends them this PC''s screen and sound only if you turn that on later in Settings. '
+        + 'It sends three things to the internet, and you can turn each off in Settings: a check against GitHub Releases for new versions, '
+        + 'a check at dish.tinkernorth.com for a newer controller list, '
         + 'and, when Satellite crashes, one crash report to Sentry carrying the stack trace and the Satellite and Windows versions. '
         + 'Nothing else is sent: no telemetry, no analytics, no account.',
         False, False);

@@ -170,6 +170,13 @@ json="$(define NLOHMANN_JSON_VERSION_MAJOR lib/nlohmann/json.hpp).$(define NLOHM
 expect "lib/VENDORED.md nlohmann/json Pinned-commit" "$(vendored_pin nlohmann/json)" "v$json"
 sodium="$(quoted '#define SODIUM_VERSION_STRING' lib/libsodium/libsodium-win64/include/sodium/version.h)"
 expect "lib/VENDORED.md libsodium Pinned-commit" "$(vendored_pin libsodium)" "$sodium-RELEASE"
+nvenc_api="$(define NVENCAPI_MAJOR_VERSION lib/nvenc/nvEncodeAPI.h).$(define NVENCAPI_MINOR_VERSION lib/nvenc/nvEncodeAPI.h)"
+nvenc_pin="$(vendored_pin nv-codec-headers)"
+[[ "$nvenc_pin" == n"${nvenc_api}".* ]] || err "lib/VENDORED.md nv-codec-headers Pinned-commit is '${nvenc_pin}', expected 'n${nvenc_api}.*'"
+amf="$(define AMF_VERSION_MAJOR lib/amf/core/Version.h).$(define AMF_VERSION_MINOR lib/amf/core/Version.h).$(define AMF_VERSION_RELEASE lib/amf/core/Version.h)"
+expect "lib/VENDORED.md AMD AMF Pinned-commit" "$(vendored_pin 'AMD AMF')" "v$amf"
+vpl="$(define MFX_VERSION_MAJOR lib/vpl/vpl/mfxdefs.h).$(define MFX_VERSION_MINOR lib/vpl/vpl/mfxdefs.h).0"
+expect "lib/VENDORED.md Intel libvpl Pinned-commit" "$(vendored_pin 'Intel libvpl')" "v$vpl"
 
 # ── CodeQL's ignore list names only vendored components ───────────────
 while IFS= read -r ignored; do
@@ -195,6 +202,9 @@ else
   expect "THIRD_PARTY.md cpp-httplib" "$(third_party cpp-httplib)" "$httplib"
   expect "THIRD_PARTY.md nlohmann/json" "$(third_party nlohmann/json)" "$json"
   expect "THIRD_PARTY.md libsodium" "$(third_party libsodium)" "$sodium"
+  expect "THIRD_PARTY.md nv-codec-headers" "$(third_party nv-codec-headers)" "${nvenc_pin#n}"
+  expect "THIRD_PARTY.md AMD AMF" "$(third_party 'AMD AMF')" "$amf"
+  expect "THIRD_PARTY.md Intel libvpl" "$(third_party 'Intel libvpl')" "$vpl"
   expect "THIRD_PARTY.md sentry-native" "$(third_party sentry-native)" "$sentry_port"
   expect "THIRD_PARTY.md HIDMaestro" "$(third_party HIDMaestro)" "$hm"
   expect "THIRD_PARTY.md ViGEmBus" "$(third_party ViGEmBus)" "$(define SATELLITE_VIGEMBUS_BUNDLED_VERSION "$pins")"

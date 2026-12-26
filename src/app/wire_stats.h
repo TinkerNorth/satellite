@@ -13,6 +13,7 @@ namespace satellite {
 struct RxCounts {
     uint64_t input = 0;
     uint64_t heartbeat = 0;
+    uint64_t screenHeartbeat = 0;
     uint64_t motion = 0;
     uint64_t battery = 0;
     uint64_t pointer = 0;
@@ -35,6 +36,7 @@ struct TxCounts {
     uint64_t hapticAudio = 0;
     uint64_t micLed = 0;
     uint64_t pointerRefused = 0;
+    uint64_t screenState = 0;
     uint64_t sessionClose = 0;
     uint64_t unroutable = 0;
     uint64_t encryptFailed = 0;
@@ -52,6 +54,7 @@ struct WireCounts {
 
 struct WireStats {
     std::atomic<uint64_t> rxHeartbeat{0};
+    std::atomic<uint64_t> rxScreenHeartbeat{0};
     std::atomic<uint64_t> rxMotion{0};
     std::atomic<uint64_t> rxBattery{0};
     std::atomic<uint64_t> rxPointer{0};
@@ -73,6 +76,7 @@ struct WireStats {
     std::atomic<uint64_t> txHapticAudio{0};
     std::atomic<uint64_t> txMicLed{0};
     std::atomic<uint64_t> txPointerRefused{0};
+    std::atomic<uint64_t> txScreenState{0};
     std::atomic<uint64_t> txSessionClose{0};
     std::atomic<uint64_t> txUnroutable{0};
     std::atomic<uint64_t> txEncryptFailed{0};
@@ -95,6 +99,9 @@ struct WireStats {
         recordHandled(message);
     }
 
+    // Beside the heartbeat's own count: how many of them carried a screen epoch.
+    void recordScreenHeartbeat() { bump(rxScreenHeartbeat); }
+
     void recordOutbound(uint16_t msgType, size_t datagramBytes) {
         bump(txPackets);
         txBytes.fetch_add(static_cast<uint64_t>(datagramBytes), std::memory_order_relaxed);
@@ -104,6 +111,7 @@ struct WireStats {
     WireCounts snapshot() const {
         WireCounts c;
         c.rx.heartbeat = read(rxHeartbeat);
+        c.rx.screenHeartbeat = read(rxScreenHeartbeat);
         c.rx.motion = read(rxMotion);
         c.rx.battery = read(rxBattery);
         c.rx.pointer = read(rxPointer);
@@ -123,6 +131,7 @@ struct WireStats {
         c.tx.hapticAudio = read(txHapticAudio);
         c.tx.micLed = read(txMicLed);
         c.tx.pointerRefused = read(txPointerRefused);
+        c.tx.screenState = read(txScreenState);
         c.tx.sessionClose = read(txSessionClose);
         c.tx.unroutable = read(txUnroutable);
         c.tx.encryptFailed = read(txEncryptFailed);
@@ -143,6 +152,7 @@ struct WireStats {
 
     template <typename Fn> void forEachCounter(Fn&& fn) {
         fn(rxHeartbeat);
+        fn(rxScreenHeartbeat);
         fn(rxMotion);
         fn(rxBattery);
         fn(rxPointer);
@@ -162,6 +172,7 @@ struct WireStats {
         fn(txHapticAudio);
         fn(txMicLed);
         fn(txPointerRefused);
+        fn(txScreenState);
         fn(txSessionClose);
         fn(txUnroutable);
         fn(txEncryptFailed);
@@ -232,6 +243,9 @@ struct WireStats {
             break;
         case OutboundMessage::PointerRefused:
             bump(txPointerRefused);
+            break;
+        case OutboundMessage::ScreenState:
+            bump(txScreenState);
             break;
         case OutboundMessage::SessionClose:
             bump(txSessionClose);

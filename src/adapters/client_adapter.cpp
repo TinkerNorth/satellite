@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 #include "client_adapter.h"
+#include "core/bits.h"
 #include "core/byte_order.h"
 #include "core/hot_table.h"
 
@@ -20,6 +21,7 @@ void ClientAdapter::removeClientAddr(uint32_t) {}
 namespace {
 
 constexpr uint64_t ACK_PRESENT = uint64_t{1} << 63U;
+constexpr uint64_t SCREEN_PRESENT = uint64_t{1} << 63U;
 constexpr size_t ACK_PAYLOAD_BYTES = 6;
 
 uint64_t packAck(bool backendAvailable, uint8_t totalActiveControllers, uint16_t epoch,
@@ -52,25 +54,48 @@ void ClientAdapter::sendSealed(uint32_t token, const uint8_t* key, HotSlot& slot
     releaseGate(token, key, slot);
 }
 
+void ClientAdapter::sendDeferredAck(uint32_t token, const uint8_t* key, HotSlot& slot) {
+    const uint64_t ack = slot.txDeferredAck.exchange(0, std::memory_order_seq_cst);
+    if (ack == 0) return;
+    uint8_t inner[INNER_HEADER_SIZE + ACK_PAYLOAD_BYTES];
+    inner[0] = (uint8_t)(MSG_HEARTBEAT_ACK >> 8U);
+    inner[1] = (uint8_t)(MSG_HEARTBEAT_ACK);
+    inner[2] = 0;
+    inner[3] = (uint8_t)ACK_PAYLOAD_BYTES;
+    inner[4] = (uint8_t)(ack & 1u);
+    inner[5] = (uint8_t)(ack >> 8U);
+    inner[6] = (uint8_t)(ack >> 24U);
+    inner[7] = (uint8_t)(ack >> 16U);
+    inner[8] = (uint8_t)(ack >> 40U);
+    inner[9] = (uint8_t)(ack >> 32U);
+    sealAndSend(token, key, slot, inner, sizeof(inner));
+}
+
+void ClientAdapter::sendDeferredScreen(uint32_t token, const uint8_t* key, HotSlot& slot) {
+    const uint64_t notice = slot.txDeferredScreen.exchange(0, std::memory_order_seq_cst);
+    if (notice == 0) return;
+    // Wire: screenEpoch(u32 BE).
+    uint8_t inner[INNER_HEADER_SIZE + SCREEN_STATE_WIRE_PAYLOAD_BYTES];
+    inner[0] = (uint8_t)(MSG_SCREEN_STATE >> 8U);
+    inner[1] = (uint8_t)(MSG_SCREEN_STATE);
+    inner[2] = 0;
+    inner[3] = (uint8_t)SCREEN_STATE_WIRE_PAYLOAD_BYTES;
+    satellite::bits::storeBe32(inner + INNER_HEADER_SIZE, static_cast<uint32_t>(notice));
+    sealAndSend(token, key, slot, inner, sizeof(inner));
+}
+
 void ClientAdapter::releaseGate(uint32_t token, const uint8_t* key, HotSlot& slot) {
+    // No bound on the turns, on purpose: giving up with something waiting would leave
+    // it there until the next send. Each turn sends what waited, a slot holds one of
+    // each kind, and a new one comes from a heartbeat or from the screen's epoch.
     for (;;) {
-        const uint64_t ack = slot.txDeferredAck.exchange(0, std::memory_order_seq_cst);
-        if (ack != 0) {
-            uint8_t inner[INNER_HEADER_SIZE + ACK_PAYLOAD_BYTES];
-            inner[0] = (uint8_t)(MSG_HEARTBEAT_ACK >> 8U);
-            inner[1] = (uint8_t)(MSG_HEARTBEAT_ACK);
-            inner[2] = 0;
-            inner[3] = (uint8_t)ACK_PAYLOAD_BYTES;
-            inner[4] = (uint8_t)(ack & 1u);
-            inner[5] = (uint8_t)(ack >> 8U);
-            inner[6] = (uint8_t)(ack >> 24U);
-            inner[7] = (uint8_t)(ack >> 16U);
-            inner[8] = (uint8_t)(ack >> 40U);
-            inner[9] = (uint8_t)(ack >> 32U);
-            sealAndSend(token, key, slot, inner, sizeof(inner));
-        }
+        sendDeferredAck(token, key, slot);
+        sendDeferredScreen(token, key, slot);
         slot.txGate.store(0, std::memory_order_seq_cst);
-        if (slot.txDeferredAck.load(std::memory_order_seq_cst) == 0) return;
+        if (slot.txDeferredAck.load(std::memory_order_seq_cst) == 0 &&
+            slot.txDeferredScreen.load(std::memory_order_seq_cst) == 0) {
+            return;
+        }
         if (!tryHoldGate(slot)) return;
     }
 }
@@ -280,4 +305,11 @@ void ClientAdapter::sendPointerRefused(const SessionEndpoint& to, uint8_t state)
     inner[3] = (uint8_t)POINTER_REFUSED_WIRE_PAYLOAD_BYTES;
     inner[INNER_HEADER_SIZE] = state;
     sendSealed(to.token, to.key, *to.slot, inner, sizeof(inner));
+}
+
+void ClientAdapter::sendScreenState(const SessionEndpoint& to, uint32_t screenEpoch) {
+    if (to.slot == nullptr) return;
+    HotSlot& slot = *to.slot;
+    slot.txDeferredScreen.store(SCREEN_PRESENT | screenEpoch, std::memory_order_seq_cst);
+    if (tryHoldGate(slot)) releaseGate(to.token, to.key, slot);
 }
