@@ -105,8 +105,15 @@ ReceiverStatus readStatus(const Json& said) {
 
     const Json stream = jsonObject(said, "stream");
     if (!stream.empty()) {
+        std::optional<StreamOverlayMode> overlayMode =
+            parseStreamOverlayMode(jsonStr(stream, "overlayMode"));
+        std::optional<screen::CaptureStrategy> strategy;
+        const std::string stratText = jsonStr(stream, "captureStrategy");
+        if (stratText == "mirror") strategy = screen::CaptureStrategy::Mirror;
+        if (stratText == "virtual") strategy = screen::CaptureStrategy::Virtual;
         out.stream = {jsonStr(stream, "sessionId"),
-                      valueOf(STAGES, jsonStr(stream, "stage"), StreamStage::Live)};
+                      valueOf(STAGES, jsonStr(stream, "stage"), StreamStage::Live), overlayMode,
+                      strategy};
     }
     const Json failure = jsonObject(said, "streamFailure");
     if (!failure.empty()) {
@@ -153,6 +160,13 @@ std::optional<ReceiverSaid> toldOf(const Json& said, std::optional<What> what) {
 
 } // namespace
 
+std::optional<StreamOverlayMode> parseStreamOverlayMode(std::string_view text) noexcept {
+    if (text == "off") return StreamOverlayMode::Off;
+    if (text == "intro") return StreamOverlayMode::Intro;
+    if (text == "pinned") return StreamOverlayMode::Pinned;
+    return std::nullopt;
+}
+
 const char* streamFaultText(StreamFault fault) noexcept { return textOf(STREAM_FAULTS, fault); }
 
 const char* receiverFaultText(ReceiverFault fault) noexcept {
@@ -182,14 +196,23 @@ std::string statusRequest(uint32_t requestId) {
 
 // `frameKeepalive` promises a new frame at least once a second, also of a still picture, so
 // that the TV can tell a still picture from a sender that has stopped.
-std::string startRequest(uint32_t requestId, bool sound) {
-    return jsonDump({{"type", "STREAM_START"},
-                     {"mode", "webrtc-media"},
-                     {"audio", sound},
-                     {"hintMs", 0},
-                     {"overlay", "off"},
-                     {"videoSyncDelayMs", 0},
-                     {"frameKeepalive", true},
+std::string startRequest(uint32_t requestId, bool sound, StreamOverlayMode overlay,
+                         std::optional<screen::CaptureStrategy> captureStrategy) {
+    JsonOut out = {{"type", "STREAM_START"},
+                   {"mode", "webrtc-media"},
+                   {"audio", sound},
+                   {"hintMs", 0},
+                   {"overlay", streamOverlayModeName(overlay)},
+                   {"videoSyncDelayMs", 0},
+                   {"frameKeepalive", true},
+                   {"requestId", std::to_string(requestId)}};
+    if (captureStrategy) { out["captureStrategy"] = screen::captureStrategyName(*captureStrategy); }
+    return jsonDump(out);
+}
+
+std::string overlayRequest(uint32_t requestId, StreamOverlayMode overlay) {
+    return jsonDump({{"type", "STREAM_OVERLAY"},
+                     {"overlay", streamOverlayModeName(overlay)},
                      {"requestId", std::to_string(requestId)}});
 }
 
@@ -215,9 +238,13 @@ std::string figuresRequest(uint32_t requestId) {
     return jsonDump({{"type", "STREAM_STATS"}, {"requestId", std::to_string(requestId)}});
 }
 
+std::string stopNotice(StopReason reason) {
+    if (reason == StopReason::None) return jsonDump({{"type", "STOP"}});
+    return jsonDump({{"type", "STOP"}, {"reason", stopReasonName(reason)}});
+}
+
 std::string stopNotice(bool failed) {
-    if (failed) return jsonDump({{"type", "STOP"}, {"reason", "failed"}});
-    return jsonDump({{"type", "STOP"}});
+    return stopNotice(failed ? StopReason::Failed : StopReason::None);
 }
 
 } // namespace satellite::cast

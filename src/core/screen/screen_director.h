@@ -9,6 +9,7 @@
 // `none`, so nothing it returns can tell one client about another.
 #pragma once
 
+#include "core/screen/app_close_policy.h"
 #include "core/screen/effect_list.h"
 #include "core/screen/media_wire.h"
 #include "core/screen/screen_epoch.h"
@@ -38,6 +39,7 @@ struct AppPresence {
 // Indexed by AppRef. Whatever a detector says, the desktop is installed and running.
 using AppPresences = std::array<AppPresence, MAX_APPS>;
 using AppFlags = std::array<bool, MAX_APPS>;
+using AppCloseStates = std::array<AppCloseState, MAX_APPS>;
 
 using CastRef = uint32_t; // 0 is no Cast device
 
@@ -70,7 +72,8 @@ enum class CloseResult : uint8_t {
 enum class ScreenEffectKind : uint8_t {
     StartApp,        // app
     BringAppForward, // app
-    AskAppToClose,   // app
+    AskAppToClose,   // app, force
+    CancelAppStart,  // app, force
     MakeStream,      // stream, device, params; replaces: the stream it follows, or 0
     EndStream,       // stream, reason
     SetSound,        // stream, params: AUDIO starts or stops on it
@@ -88,6 +91,7 @@ struct ScreenEffect {
     DeviceRef device = 0;
     CastRef cast = 0;
     bool sound = false;
+    bool force = false; // AskAppToClose / CancelAppStart
     EndReason reason = EndReason::None;
     StreamParams params;
     ViewerSalt viewerSalt{}; // MakeStream's
@@ -115,6 +119,7 @@ struct ScreenView {
     uint32_t epoch = 0;
     AppPresences apps{};
     AppFlags closing{}; // asked to close, and still running
+    AppCloseStates closeState{};
     std::optional<AppRef> app;
     bool appStarting = false;
     Where video = Where::None;
@@ -135,8 +140,9 @@ struct ScreenPlaces {
     bool operator==(const ScreenPlaces&) const = default;
 };
 
-// The contract's: how long an app that was asked to close is said to be closing.
-inline constexpr uint64_t APP_CLOSE_WAIT_US = 10'000'000;
+// The contract's: how long an app that was asked to close is said to be closing
+// before transitioning to `stillRunning` for Force close escalation (D-96).
+inline constexpr uint64_t APP_CLOSE_WAIT_US = APP_CLOSE_GRACE_US;
 
 // Not thread-safe: its owner calls it under one lock. The epoch moves after the
 // state it stands for changed, and only when something a view shows changed.
@@ -163,9 +169,14 @@ class ScreenDirector {
         ScreenEffects effects;
     };
     // Asks a running app to close and changes nothing else: what stops, stops when
-    // the app has gone. One that is closing already is not asked again. One that is current and
-    // still starting stops being current, and everything stops with `Closed`.
-    CloseOutcome closeApp(DeviceRef caller, std::optional<AppRef> app, uint64_t nowUs) noexcept;
+    // the app has gone. Graceful requests deduplicate during `closeWaitUs_`;
+    // `force == true` always escalates immediately. One that is current and still
+    // starting stops being current, emits `CancelAppStart`, and ends streams with `Closed`.
+    CloseOutcome closeApp(DeviceRef caller, std::optional<AppRef> app, uint64_t nowUs,
+                          bool force = false) noexcept;
+    // Platform port reported immediate refusal/failure to close a running app:
+    // transitions `Closing` -> `StillRunning` without waiting out the grace window.
+    ScreenEffects appCloseRefused(AppRef app) noexcept;
 
     // An app that is no longer installed has exited, as far as the screen goes.
     // `revision` differs when the list reads differently in a way the presences do
@@ -240,6 +251,7 @@ class ScreenDirector {
     struct State {
         AppPresences apps{};
         AppFlags closing{};
+        AppCloseStates closeState{};
         uint32_t appsRevision = 0;
         std::optional<AppRef> app;
         bool starting = false;

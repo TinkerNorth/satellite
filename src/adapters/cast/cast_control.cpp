@@ -34,29 +34,6 @@ std::optional<net::SocketWait::Clock::time_point> timeOf(TimeMs at) {
 
 uint32_t randomNumber() { return std::random_device{}(); }
 
-// Whether the TV is to say that something went wrong.
-bool isFailure(EndReason reason) {
-    switch (reason) {
-    case EndReason::CaptureFailed:
-    case EndReason::EncoderFailed:
-    case EndReason::ViewerLost:
-    case EndReason::ViewerFailed:
-        return true;
-    case EndReason::None:
-    case EndReason::AppExited:
-    case EndReason::LaunchFailed:
-    case EndReason::Closed:
-    case EndReason::Stopped:
-    case EndReason::TakenOver:
-    case EndReason::DisabledByHost:
-    case EndReason::SessionClosed:
-    case EndReason::Shutdown:
-    case EndReason::Restarted:
-        return false;
-    }
-    return false;
-}
-
 } // namespace
 
 // What the thread has in hand while it runs.
@@ -157,7 +134,9 @@ void CastControl::Duty::play(const Order& order) {
 
 void CastControl::Duty::close() {
     closeBy_ = now_ + CLOSE_LIMIT;
-    for (auto& [device, visit] : visits_) visit.at.tell(StopAsked{}, now_);
+    for (auto& [device, visit] : visits_) {
+        visit.at.tell(StopAsked{false, StopReason::Stopped}, now_);
+    }
 }
 
 void CastControl::Duty::lookAround() {
@@ -218,12 +197,20 @@ CastSearch CastControl::found() const {
 }
 
 void CastControl::start(CastRef device, uint32_t play, bool sound) {
+    startWith(device, play, sound, StreamOverlayMode::Off, std::nullopt);
+}
+void CastControl::startWith(CastRef device, uint32_t play, bool sound, StreamOverlayMode overlay,
+                            std::optional<screen::CaptureStrategy> captureStrategy) {
     begin();
-    post({device, PlayAsked{sound}, play});
+    post({device, PlayAsked{sound, overlay, captureStrategy}, play});
 }
 void CastControl::setSound(CastRef device, bool sound) { post({device, SoundAsked{sound}}); }
+void CastControl::setOverlay(CastRef device, StreamOverlayMode overlay) {
+    post({device, OverlayAsked{overlay}});
+}
 void CastControl::stop(CastRef device, EndReason reason) {
-    post({device, StopAsked{isFailure(reason)}});
+    const StopReason stopReason = stopReasonFor(reason);
+    post({device, StopAsked{stopReason == StopReason::Failed, stopReason}});
 }
 
 std::optional<screen::CastPicture> CastControl::picture(CastRef device) const {

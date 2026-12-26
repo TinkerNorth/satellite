@@ -221,6 +221,9 @@ JsonOut appJson(const FoundApp& app, const std::string& desktopName) {
 JsonOut shownAppJson(const ShownApp& shown, const std::string& desktopName) {
     JsonOut j = appJson(shown.app, desktopName);
     if (shown.closing) j["closing"] = true;
+    if (shown.closeState != AppCloseState::None) {
+        j["closeState"] = appCloseStateName(shown.closeState);
+    }
     return j;
 }
 
@@ -312,6 +315,9 @@ JsonOut streamJson(const ScreenDocument& document) {
     if (params.audioChannels != 0) j["audio"] = audioJson(params.audioChannels);
     j["reportEveryFrames"] = params.reportEveryFrames;
     j["maxFrameBytes"] = STREAM_MAX_FRAME_BYTES;
+    if (params.video && document.captureStrategy) {
+        j["captureStrategy"] = captureStrategyName(*document.captureStrategy);
+    }
     return j;
 }
 
@@ -493,6 +499,17 @@ bool parseScreenRequest(const Json& body, ScreenRequest& out) {
     return true;
 }
 
+bool parseOverlayRequest(const Json& body, cast::StreamOverlayMode& out) {
+    if (!body.is_object()) return false;
+    const auto field = body.contains("overlay") ? body.find("overlay") : body.find("overlayMode");
+    if (field == body.end() || !field->is_string()) return false;
+    const std::optional<cast::StreamOverlayMode> parsed =
+        cast::parseStreamOverlayMode(field->get_ref<const std::string&>());
+    if (!parsed) return false;
+    out = *parsed;
+    return true;
+}
+
 JsonOut screenStateJson(const ScreenDocument& document, const std::string& desktopName) {
     const ScreenView& view = document.view;
     JsonOut j;
@@ -533,6 +550,7 @@ JsonOut screenOverviewJson(const ScreenOverview& overview) {
     j["sendBufferBytes"] = overview.sendBufferBytes;
     j["source"] = sourceJson(overview.screen);
     j["encoder"] = overview.encoder;
+    j["captureStrategy"] = captureStrategyName(overview.captureStrategy);
     j["softwareEncoder"] = overview.softwareEncoder;
     j["fedoraStockMesa"] = overview.fedoraStockMesa;
     j["canChooseScreen"] = overview.canChooseScreen;

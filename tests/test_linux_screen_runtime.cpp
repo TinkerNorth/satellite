@@ -19,11 +19,17 @@
 #include "test_util.h"
 
 #include <nvenc/nvEncodeAPI.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
+#include <string>
+#include <thread>
 #include <vector>
 
 using namespace satellite::screen;
@@ -120,6 +126,9 @@ void testHeadlessProbingIsSafe() {
     const std::vector<FoundApp> found = apps.list();
     EXPECT(found.size() <= 1U);
     EXPECT(apps.start("unknown-app").has_value());
+    EXPECT(apps.askToClose("desktop", true) == AppCloseAttempt::Refused);
+    EXPECT(apps.askToClose("systemd", true) == AppCloseAttempt::Refused);
+    EXPECT(apps.askToClose("kwin_wayland", true) == AppCloseAttempt::Refused);
 
     // Keep-awake hold/release is safe without a session/system bus.
     LinuxKeepAwakePort keepAwake;
@@ -238,6 +247,54 @@ void testNvencAndVaapiAbiContracts() {
     EXPECT_EQ(swEnc.maxReferenceDistance(), 1U);
 }
 
+void testVerifiedProcessSignalEscalation() {
+    TEST("sendVerifiedSignalToProcess refuses PID 1, self PID, denylist, and wrong startTime, "
+         "and force-kills a SIGTERM-trapping subprocess");
+    const int selfPid = static_cast<int>(::getpid());
+    EXPECT(!sendVerifiedSignalToProcess(1, 0U, "systemd", SIGTERM));
+    EXPECT(!sendVerifiedSignalToProcess(selfPid, 0U, "test_linux_screen_runtime", SIGKILL));
+    EXPECT(!sendVerifiedSignalToProcess(selfPid, 0U, "gnome-shell", SIGKILL));
+
+    const pid_t child = ::fork();
+    EXPECT(child >= 0);
+    if (child == 0) {
+        ::signal(SIGTERM, SIG_IGN);
+        for (int i = 0; i < 600; ++i) ::pause();
+        ::_exit(0);
+    }
+    if (child <= 0) return;
+
+    // Wait briefly for child to install SIG_IGN and read its real /proc/<pid>/stat.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::ifstream statFile("/proc/" + std::to_string(child) + "/stat");
+    std::string statLine;
+    EXPECT(static_cast<bool>(std::getline(statFile, statLine)));
+    const std::optional<uint64_t> startTicks = parseProcStatStartTime(statLine);
+    EXPECT(startTicks.has_value());
+
+    std::ifstream commFile("/proc/" + std::to_string(child) + "/comm");
+    std::string comm;
+    EXPECT(static_cast<bool>(std::getline(commFile, comm)));
+
+    if (startTicks) {
+        // Mismatched startTime (PID reuse protection) must refuse to signal.
+        EXPECT(!sendVerifiedSignalToProcess(static_cast<int>(child), *startTicks + 1ULL, comm,
+                                            SIGKILL));
+        // SIGTERM is delivered cleanly, and the child ignores it.
+        EXPECT(sendVerifiedSignalToProcess(static_cast<int>(child), *startTicks, comm, SIGTERM));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        int status = 0;
+        EXPECT_EQ(::waitpid(child, &status, WNOHANG), 0);
+        // Verified SIGKILL terminates the stubborn child cleanly.
+        EXPECT(sendVerifiedSignalToProcess(static_cast<int>(child), *startTicks, comm, SIGKILL));
+        EXPECT_EQ(::waitpid(child, &status, 0), child);
+    } else {
+        ::kill(child, SIGKILL);
+        int status = 0;
+        ::waitpid(child, &status, 0);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -248,5 +305,6 @@ int main() {
         testNvencAndVaapiAbiContracts();
         testHeadlessProbingIsSafe();
         testOpenH264LiveEncodeIfPresent();
+        testVerifiedProcessSignalEscalation();
     });
 }

@@ -311,13 +311,23 @@ void testAPictureOnATv(const on_tv::Keys& keys) {
     EXPECT(waitUntil([&] { return pc.standing() == CastStanding::Starting; }));
     EXPECT(waitUntil([&] { return pc.host.keepAwake.awake.load(); }));
 
-    TEST("the picture shows there once the media side has answered");
+    TEST("the picture shows there once the media side has answered, starting with overlay off");
     pc.media->listener()->answer(read.view.cast, "s-1", "v=0 from the PC");
     EXPECT(waitUntil([&] { return pc.standing() == CastStanding::Showing; }));
+    EXPECT_EQ(tv.lastStartOverlay(), std::string("off"));
+    EXPECT_EQ(tv.lastStartCaptureStrategy(), std::string("mirror"));
 
-    TEST("the program ends: the receiver is closed before it has");
+    TEST("toggling Telemetry HUD live reaches Chromecast with STREAM_OVERLAY");
+    EXPECT(pc.host.screen.setCastOverlay(satellite::cast::StreamOverlayMode::Pinned));
+    EXPECT(waitUntil([&] { return tv.lastOverlayMode() == "pinned"; }));
+    EXPECT(pc.host.screen.setCastOverlay(satellite::cast::StreamOverlayMode::Off));
+    EXPECT(waitUntil([&] { return tv.lastOverlayMode() == "off"; }));
+
+    TEST("the program ends: the receiver is closed cleanly before it has");
     pc.host.screen.stop();
     EXPECT(wasTold(tv, "dish:STOP"));
+    EXPECT_EQ(tv.lastStopReason(), std::string("stopped"));
+    EXPECT(!tv.sawFailedStop());
 }
 
 struct OtherEnding {
@@ -365,6 +375,12 @@ void testEveryOtherEnding(const on_tv::Keys& keys) {
         EXPECT(waitUntil([&] { return pc.media->given().size() == 2; }));
         row.act(pc, phone);
         EXPECT(waitUntil([&] { return wasTold(tv, "dish:STOP"); }));
+        EXPECT(!tv.sawFailedStop());
+        if (row.read == EndReason::AppExited) {
+            EXPECT_EQ(tv.lastStopReason(), std::string("appExited"));
+        } else {
+            EXPECT_EQ(tv.lastStopReason(), std::string("stopped"));
+        }
         EXPECT(phone.endedWith() == row.read);
         EXPECT(!pc.host.screen.overview().castFailure);
     }

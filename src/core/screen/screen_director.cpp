@@ -260,6 +260,9 @@ void ScreenDirector::makeCurrent(AppRef app, uint64_t nowUs, ScreenEffects& out)
     const bool running = state_.apps[app].running;
     state_.app = app;
     state_.starting = !running;
+    if (running && state_.closeState[app] == AppCloseState::StillRunning) {
+        state_.closeState[app] = AppCloseState::None;
+    }
     if (app == DESKTOP_APP || (wasStarting && !running)) return;
     if (!running) startDeadlineUs_ = nowUs + START_WAIT_US;
     ScreenEffect effect;
@@ -328,7 +331,7 @@ ScreenDirector::PutOutcome ScreenDirector::put(DeviceRef caller, const ScreenPut
 }
 
 ScreenDirector::CloseOutcome ScreenDirector::closeApp(DeviceRef caller, std::optional<AppRef> app,
-                                                      uint64_t nowUs) noexcept {
+                                                      uint64_t nowUs, bool force) noexcept {
     CloseOutcome out;
     if (!app || *app >= MAX_APPS || !state_.apps[*app].installed) {
         out.result = CloseResult::UnknownApp;
@@ -338,25 +341,40 @@ ScreenDirector::CloseOutcome ScreenDirector::closeApp(DeviceRef caller, std::opt
         out.result = CloseResult::NotClosable;
         return out;
     }
-    // Asked, and it still has time: a person who presses again makes it no longer.
-    if (state_.closing[*app] && nowUs < closeDeadlinesUs_[*app]) return out;
+    // Graceful requests deduplicate during the grace window; `force` always escalates.
+    if (!force && state_.closing[*app] && nowUs < closeDeadlinesUs_[*app]) return out;
     const State before = state_;
     if (state_.apps[*app].running) {
         ScreenEffect effect;
         effect.kind = ScreenEffectKind::AskAppToClose;
         effect.app = *app;
+        effect.force = force;
         out.effects.add(effect);
         state_.closing[*app] = true;
+        state_.closeState[*app] = AppCloseState::Closing;
         closeDeadlinesUs_[*app] = nowUs + closeWaitUs_;
     } else if (state_.app == *app) {
-        // Still starting, and nothing can undo that: it may come up later, as an app
-        // nobody is viewing.
         stopAll(EndReason::Closed, out.effects, caller);
         state_.app.reset();
         state_.starting = false;
+        ScreenEffect cancel;
+        cancel.kind = ScreenEffectKind::CancelAppStart;
+        cancel.app = *app;
+        cancel.force = force;
+        out.effects.add(cancel);
     }
     settle(before);
     return out;
+}
+
+ScreenEffects ScreenDirector::appCloseRefused(AppRef app) noexcept {
+    if (app >= MAX_APPS || app == DESKTOP_APP) return {};
+    if (!state_.apps[app].running || state_.closeState[app] != AppCloseState::Closing) return {};
+    const State before = state_;
+    state_.closing[app] = false;
+    state_.closeState[app] = AppCloseState::StillRunning;
+    settle(before);
+    return {};
 }
 
 ScreenEffects ScreenDirector::setApps(const AppPresences& apps, uint32_t revision) noexcept {
@@ -367,7 +385,10 @@ ScreenEffects ScreenDirector::setApps(const AppPresences& apps, uint32_t revisio
     state_.apps[DESKTOP_APP] = {true, true};
     for (AppPresence& app : state_.apps) app.running = app.running && app.installed;
     for (size_t app = 0; app < MAX_APPS; app++) {
-        state_.closing[app] = state_.closing[app] && state_.apps[app].running;
+        if (!state_.apps[app].running) {
+            state_.closing[app] = false;
+            state_.closeState[app] = AppCloseState::None;
+        }
     }
     if (state_.app) {
         const AppPresence& current = state_.apps[*state_.app];
@@ -384,7 +405,9 @@ ScreenEffects ScreenDirector::setApps(const AppPresences& apps, uint32_t revisio
 }
 
 bool ScreenDirector::names(AppRef app) const noexcept {
-    return state_.app == app || (app < MAX_APPS && state_.closing[app]) ||
+    return state_.app == app ||
+           (app < MAX_APPS &&
+            (state_.closing[app] || state_.closeState[app] != AppCloseState::None)) ||
            std::any_of(state_.ended.begin(), state_.ended.end(),
                        [app](const Ended& e) { return e.device != 0 && e.app == app; });
 }
@@ -505,7 +528,11 @@ ScreenEffects ScreenDirector::tick(uint64_t nowUs) noexcept {
         state_.starting = false;
     }
     for (size_t app = 0; app < MAX_APPS; app++) {
-        if (nowUs >= closeDeadlinesUs_[app]) state_.closing[app] = false;
+        if (state_.closing[app] && nowUs >= closeDeadlinesUs_[app]) {
+            state_.closing[app] = false;
+            state_.closeState[app] =
+                state_.apps[app].running ? AppCloseState::StillRunning : AppCloseState::None;
+        }
     }
     for (Ended& ended : state_.ended) {
         if (ended.device != 0 && ended.lapsesAtUs == 0) ended.lapsesAtUs = nowUs + ENDED_FOR_US;
@@ -553,6 +580,7 @@ ScreenView ScreenDirector::view(DeviceRef caller) const noexcept {
     out.epoch = epoch_.current();
     out.apps = state_.apps;
     out.closing = state_.closing;
+    out.closeState = state_.closeState;
     out.app = state_.app;
     out.appStarting = state_.starting;
     out.video = where(state_.picture);

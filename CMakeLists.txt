@@ -144,6 +144,7 @@ set(SATELLITE_SCREEN_CORE_SOURCES
     src/core/screen/stream_params.cpp
     src/core/screen/screen_director.cpp
     src/core/screen/app_table.cpp
+    src/core/screen/app_close_policy.cpp
     src/core/screen/picture_link.cpp
     src/core/screen/stream_headers.cpp
     src/core/screen/bitstream_vui.cpp
@@ -1609,6 +1610,7 @@ else()
     target_sources(test_win_bitstream PRIVATE src/platform/windows/screen/win_bitstream.cpp)
 endif()
 satellite_add_pure_test(test_screen_director tests/test_screen_director.cpp)
+satellite_add_pure_test(test_screen_app_close_reliability tests/test_screen_app_close_reliability.cpp)
 satellite_add_pure_test(test_ipv4_util tests/test_ipv4_util.cpp)
 satellite_add_pure_test(test_semver tests/test_semver.cpp)
 satellite_add_pure_test(test_mdns_rejoin tests/test_mdns_rejoin.cpp)

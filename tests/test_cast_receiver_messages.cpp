@@ -30,6 +30,22 @@ void whatIsSaidIsWhatTheReceiverReads() {
         {startRequest(9, false),
          R"({"type":"STREAM_START","mode":"webrtc-media","audio":false,"hintMs":0,"overlay":"off",)"
          R"("videoSyncDelayMs":0,"frameKeepalive":true,"requestId":"9"})"},
+        {startRequest(12, true, StreamOverlayMode::Off,
+                      satellite::screen::CaptureStrategy::Virtual),
+         R"({"type":"STREAM_START","mode":"webrtc-media","audio":true,"hintMs":0,"overlay":"off",)"
+         R"("videoSyncDelayMs":0,"frameKeepalive":true,"requestId":"12",)"
+         R"("captureStrategy":"virtual"})"},
+        {startRequest(13, false, StreamOverlayMode::Pinned,
+                      satellite::screen::CaptureStrategy::Mirror),
+         R"({"type":"STREAM_START","mode":"webrtc-media","audio":false,"hintMs":0,)"
+         R"("overlay":"pinned","videoSyncDelayMs":0,"frameKeepalive":true,"requestId":"13",)"
+         R"("captureStrategy":"mirror"})"},
+        {overlayRequest(14, StreamOverlayMode::Pinned),
+         R"({"type":"STREAM_OVERLAY","overlay":"pinned","requestId":"14"})"},
+        {overlayRequest(15, StreamOverlayMode::Intro),
+         R"({"type":"STREAM_OVERLAY","overlay":"intro","requestId":"15"})"},
+        {overlayRequest(16, StreamOverlayMode::Off),
+         R"({"type":"STREAM_OVERLAY","overlay":"off","requestId":"16"})"},
         {answerRequest(10, "s-1", "v=0\r\n"),
          R"({"type":"STREAM_ANSWER","sessionId":"s-1","sdp":"v=0\r\n","requestId":"10"})"},
         {candidateNotice("s-1", {"candidate:1 1 udp 2 192.0.2.7 9 typ host", "0", uint16_t{0}}),
@@ -41,11 +57,28 @@ void whatIsSaidIsWhatTheReceiverReads() {
         {figuresRequest(11), R"({"type":"STREAM_STATS","requestId":"11"})"},
         {stopNotice(false), R"({"type":"STOP"})"},
         {stopNotice(true), R"({"type":"STOP","reason":"failed"})"},
+        {stopNotice(StopReason::AppExited), R"({"type":"STOP","reason":"appExited"})"},
+        {stopNotice(StopReason::Closed), R"({"type":"STOP","reason":"closed"})"},
+        {stopNotice(StopReason::Stopped), R"({"type":"STOP","reason":"stopped"})"},
+        {stopNotice(StopReason::Failed), R"({"type":"STOP","reason":"failed"})"},
     };
     for (const auto& row : rows) {
         EXPECT_TELLING(Json::parse(row.said, nullptr, false) == Json::parse(row.expected),
                        row.said);
     }
+
+    TEST("stopReasonFor maps host EndReason cleanly between error and non-error Cast STOP reasons");
+    EXPECT(stopReasonFor(satellite::screen::EndReason::AppExited) == StopReason::AppExited);
+    EXPECT(stopReasonFor(satellite::screen::EndReason::Closed) == StopReason::Closed);
+    EXPECT(stopReasonFor(satellite::screen::EndReason::Stopped) == StopReason::Stopped);
+    EXPECT(stopReasonFor(satellite::screen::EndReason::TakenOver) == StopReason::Stopped);
+    EXPECT(stopReasonFor(satellite::screen::EndReason::CaptureFailed) == StopReason::Failed);
+    EXPECT(stopReasonFor(satellite::screen::EndReason::EncoderFailed) == StopReason::Failed);
+    EXPECT(stopReasonFor(satellite::screen::EndReason::ViewerFailed) == StopReason::Failed);
+    EXPECT(parseStreamOverlayMode("off") == StreamOverlayMode::Off);
+    EXPECT(parseStreamOverlayMode("intro") == StreamOverlayMode::Intro);
+    EXPECT(parseStreamOverlayMode("pinned") == StreamOverlayMode::Pinned);
+    EXPECT(!parseStreamOverlayMode("unknown").has_value());
 }
 
 template <typename What>

@@ -304,19 +304,35 @@ void ScreenService::applyLocked(const ScreenEffects& effects) {
         case ScreenEffectKind::StartApp:
         case ScreenEffectKind::BringAppForward:
         case ScreenEffectKind::AskAppToClose:
+        case ScreenEffectKind::CancelAppStart:
         case ScreenEffectKind::StartCast:
         case ScreenEffectKind::SetCastSound:
-        case ScreenEffectKind::StopCast:
+        case ScreenEffectKind::StopCast: {
             countCastLocked(effect.kind);
-            jobs_.push_back({effect.kind, effect.app, apps_.entry(effect.app).id, effect.cast,
-                             effect.sound, effect.reason, castPlay_});
+            Job job;
+            job.jobKind = Job::Kind::DirectorEffect;
+            job.kind = effect.kind;
+            job.app = effect.app;
+            job.appId = apps_.entry(effect.app).id;
+            job.cast = effect.cast;
+            job.sound = effect.sound;
+            job.force = effect.force;
+            job.reason = effect.reason;
+            job.castPlay = castPlay_;
+            job.overlay = castOverlay_;
+            job.captureStrategy = captureStrategy_;
+            jobs_.push_back(std::move(job));
             break;
+        }
         }
     }
 }
 
 void ScreenService::countCastLocked(ScreenEffectKind effect) {
-    if (effect == ScreenEffectKind::StopCast) castPlay_ = 0;
+    if (effect == ScreenEffectKind::StopCast) {
+        castPlay_ = 0;
+        castOverlay_ = cast::StreamOverlayMode::Off;
+    }
     if (effect != ScreenEffectKind::StartCast) return;
     castPlay_ = ++castPlays_;
     castPicture_.reset();
@@ -357,7 +373,7 @@ void ScreenService::makeStreamLocked(const ScreenEffect& effect) {
 std::vector<ShownApp> ScreenService::shownAppsLocked(const ScreenView& view) const {
     std::vector<ShownApp> out;
     for (const AppRef app : apps_.shown()) {
-        ShownApp shown{apps_.entry(app), view.closing[app]};
+        ShownApp shown{apps_.entry(app), view.closing[app], view.closeState[app]};
         shown.app.running = view.apps[app].running;
         out.push_back(std::move(shown));
     }
@@ -382,6 +398,7 @@ ScreenDocument ScreenService::view(const std::string& deviceId) {
         out.salt = stream.salt;
         out.viewerTag = stream.viewerTag;
         out.port = lanes_.port();
+        if (out.view.stream->params.video) out.captureStrategy = captureStrategy_;
     }
     return out;
 }
@@ -463,17 +480,47 @@ ScreenAnswer ScreenService::put(const ScreenCaller& caller, const ScreenRequest&
     return ScreenAnswer::Ok;
 }
 
-CloseResult ScreenService::closeApp(const std::string& deviceId, const std::string& appId) {
+CloseResult ScreenService::closeApp(const std::string& deviceId, const std::string& appId,
+                                    bool force) {
+    if (isAppIdDenylisted(appId)) return CloseResult::NotClosable;
     CloseResult result = CloseResult::Ok;
-    change([&] {
+    change([&]() -> ScreenEffects {
+        const std::optional<AppRef> found = apps_.find(appId);
+        if (found) {
+            const FoundApp& entry = apps_.entry(*found);
+            if (*found == DESKTOP_APP || isAppIdDenylisted(entry.id) ||
+                isProcessNameDenylisted(entry.name)) {
+                result = CloseResult::NotClosable;
+                return {};
+            }
+        }
         // One with no record never viewed, so it has no ending to leave out.
         const auto known = devices_.find(deviceId);
         const DeviceRef caller = known != devices_.end() ? known->second.ref : 0;
-        const auto outcome = director_.closeApp(caller, apps_.find(appId), nowUs());
+        const auto outcome = director_.closeApp(caller, found, nowUs(), force);
         result = outcome.result;
         return outcome.effects;
     });
     return result;
+}
+
+bool ScreenService::setCastOverlay(cast::StreamOverlayMode overlay) {
+    bool appliedToCast = false;
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        castOverlay_ = overlay;
+        const CastRef cast = director_.view(0).cast;
+        if (cast != 0) {
+            Job job;
+            job.jobKind = Job::Kind::SetCastOverlay;
+            job.cast = cast;
+            job.overlay = overlay;
+            jobs_.push_back(std::move(job));
+            appliedToCast = true;
+        }
+    }
+    if (appliedToCast) wake_.notify();
+    return appliedToCast;
 }
 
 void ScreenService::stopShowing() {
@@ -529,6 +576,7 @@ ScreenOverview ScreenService::overview() {
     out.soundReason = lineReason(orFailure(soundReason_, soundFailure_), now);
     out.screen = hostScreen_;
     out.encoder = encoderName_;
+    out.captureStrategy = captureStrategy_;
     out.softwareEncoder = softwareEncoder_;
     out.fedoraStockMesa = fedoraStockMesa_;
     out.canChooseScreen = canChooseScreen_;
@@ -709,6 +757,7 @@ void ScreenService::endCast(const CastEnding& ending) {
     change([&]() -> ScreenEffects {
         isThere = ending.play == castPlay_;
         if (!isThere) return {};
+        castOverlay_ = cast::StreamOverlayMode::Off;
         castFailure_ = {castKnown_[ending.device].name, ending.reason, ending.trouble, ending.why};
         castFailedAt_ = Clock::now();
         return director_.castFailed(ending.device, ending.reason);
@@ -798,6 +847,7 @@ ScreenService::HostSupport ScreenService::refreshSupport() {
         }
         soundOutput_ = sound.outputName;
         encoderName_ = picture.encoderName;
+        captureStrategy_ = picture.captureStrategy;
         softwareEncoder_ = picture.softwareEncoder;
         fedoraStockMesa_ = picture.fedoraStockMesa;
         canChooseScreen_ = picture.canChooseScreen;
@@ -846,6 +896,10 @@ void ScreenService::runJobs() {
         jobs.swap(jobs_);
     }
     for (const Job& job : jobs) {
+        if (job.jobKind == Job::Kind::SetCastOverlay) {
+            onPort([&] { ports_.cast.setOverlay(job.cast, job.overlay); });
+            continue;
+        }
         switch (job.kind) {
         case ScreenEffectKind::StartApp: {
             const std::optional<int64_t> failed =
@@ -858,11 +912,24 @@ void ScreenService::runJobs() {
         case ScreenEffectKind::BringAppForward:
             onPort([&] { ports_.apps.bringForward(job.appId); });
             break;
-        case ScreenEffectKind::AskAppToClose:
-            onPort([&] { ports_.apps.askToClose(job.appId); });
+        case ScreenEffectKind::AskAppToClose: {
+            const AppCloseAttempt attempt =
+                onPort([&] { return ports_.apps.askToClose(job.appId, job.force); });
+            if (attempt == AppCloseAttempt::Refused) {
+                change([&] { return director_.appCloseRefused(job.app); });
+            } else if (attempt == AppCloseAttempt::AlreadyStopped) {
+                refreshApps();
+            }
+            break;
+        }
+        case ScreenEffectKind::CancelAppStart:
+            onPort([&] { ports_.apps.cancelStart(job.appId, job.force); });
             break;
         case ScreenEffectKind::StartCast:
-            onPort([&] { ports_.cast.start(job.cast, job.castPlay, job.sound); });
+            onPort([&] {
+                ports_.cast.startWith(job.cast, job.castPlay, job.sound, job.overlay,
+                                      job.captureStrategy);
+            });
             break;
         case ScreenEffectKind::SetCastSound:
             onPort([&] { ports_.cast.setSound(job.cast, job.sound); });

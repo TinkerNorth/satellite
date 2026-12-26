@@ -93,6 +93,7 @@ enum class ScreenAnswer : uint8_t {
 struct ShownApp {
     FoundApp app;
     bool closing = false; // asked to close, and still running
+    AppCloseState closeState = AppCloseState::None;
 };
 
 // What one device may read of the state, with the strings the state does not hold.
@@ -105,6 +106,7 @@ struct ScreenDocument {
     StreamSalt salt{};
     ViewerTag viewerTag{};
     uint16_t port = 0;
+    std::optional<CaptureStrategy> captureStrategy = std::nullopt;
 };
 
 // What the operator reads: their own PC, so devices and apps are named.
@@ -136,6 +138,7 @@ struct ScreenOverview {
     HostMediaSupport support;
     HostScreen screen;
     std::string encoder;
+    CaptureStrategy captureStrategy = CaptureStrategy::Mirror;
     bool softwareEncoder = false;
     bool fedoraStockMesa = false;
     bool canChooseScreen = false;
@@ -202,7 +205,10 @@ class ScreenService final : public IScreenSessionsPort {
 
     ScreenDocument view(const std::string& deviceId);
     ScreenAnswer put(const ScreenCaller& caller, const ScreenRequest& request);
-    CloseResult closeApp(const std::string& deviceId, const std::string& appId);
+    CloseResult closeApp(const std::string& deviceId, const std::string& appId, bool force = false);
+    // Toggles the Cast receiver's Telemetry HUD live (`off`, `intro`, or `pinned`).
+    // Returns true when a Cast device is currently showing and was sent the update.
+    bool setCastOverlay(cast::StreamOverlayMode overlay);
     // What the asking device can send the picture to; the search goes on for it.
     CastSearch castTargets(uint32_t askerIpv4);
 
@@ -246,13 +252,18 @@ class ScreenService final : public IScreenSessionsPort {
         ViewerTag viewerTag{};
     };
     struct Job {
+        enum class Kind : uint8_t { DirectorEffect, SetCastOverlay };
+        Kind jobKind = Kind::DirectorEffect;
         ScreenEffectKind kind = ScreenEffectKind::StartApp;
         AppRef app = DESKTOP_APP;
         std::string appId;
         CastRef cast = 0;
         bool sound = false;
+        bool force = false;
         EndReason reason = EndReason::None;
         uint32_t castPlay = 0;
+        cast::StreamOverlayMode overlay = cast::StreamOverlayMode::Off;
+        std::optional<CaptureStrategy> captureStrategy = std::nullopt;
     };
 
     // Under the lock.
@@ -355,10 +366,12 @@ class ScreenService final : public IScreenSessionsPort {
     bool castAsked_ = false;
     uint32_t castPlays_ = 0; // counts the pictures sent to Cast devices
     uint32_t castPlay_ = 0;  // the one that is there; 0: none
+    cast::StreamOverlayMode castOverlay_ = cast::StreamOverlayMode::Off;
     std::optional<CastPicture> castPicture_;
     std::optional<ScreenOverview::CastFailure> castFailure_;
     Clock::time_point castFailedAt_;
     HostScreen hostScreen_;
+    CaptureStrategy captureStrategy_ = CaptureStrategy::Mirror;
     std::string encoderName_;
     bool softwareEncoder_ = false;
     bool fedoraStockMesa_ = false;

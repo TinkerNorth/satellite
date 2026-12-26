@@ -61,6 +61,10 @@ class FakeTv {
 
     // What it was told, in order: "platform:LAUNCH", "dish:STREAM_START".
     std::vector<std::string> told() const;
+    std::string lastStopReason() const;
+    std::string lastStartOverlay() const;
+    std::string lastStartCaptureStrategy() const;
+    std::string lastOverlayMode() const;
     bool sawFailedStop() const noexcept { return sawFailedStop_.load(); }
     int questions() const noexcept { return questions_.load(); } // who is there, on mDNS
     int links() const noexcept { return links_.load(); }
@@ -89,7 +93,8 @@ class FakeTv {
     void hear(const CastMessage& message);
     void hearPlatform(const std::string& type, const std::string& request);
     void hearReceiver(const std::string& type, const std::string& request, const std::string& sdp,
-                      bool failed);
+                      const std::string& reason, const std::string& overlay,
+                      const std::string& captureStrategy);
     void prove(ByteView challenge);
     void start(const std::string& request);
     void endStream(const std::string& reason);
@@ -126,6 +131,10 @@ class FakeTv {
     mutable std::mutex mutex_;
     std::vector<std::function<void()>> jobs_;
     std::vector<std::string> told_;
+    std::string lastStopReason_;
+    std::string lastStartOverlay_;
+    std::string lastStartCaptureStrategy_;
+    std::string lastOverlayMode_;
     std::thread thread_;
 };
 

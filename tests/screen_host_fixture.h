@@ -150,6 +150,7 @@ class BreakablePicture final : public IPicturePort {
     std::atomic<bool> unavailable{false};
     std::atomic<bool> notPermitted{false};
     std::atomic<bool> letGo{false};
+    std::atomic<CaptureStrategy> strategy{CaptureStrategy::Mirror};
     std::atomic<uint32_t> starts{0};
     std::atomic<uint32_t> supportReads{0};
     std::atomic<uint32_t> consentCalls{0};
@@ -159,6 +160,7 @@ class BreakablePicture final : public IPicturePort {
     PictureSupport support() override {
         supportReads++;
         PictureSupport out = inner.support();
+        out.captureStrategy = strategy.load();
         if (notPermitted) {
             out.reason = PictureReason::NotPermitted;
             out.detail = "consent needed";
@@ -273,6 +275,7 @@ class ListedApps final : public IAppsPort {
   public:
     std::atomic<bool> refuses{false};
     std::atomic<bool> hangs{false}; // in start(), for as long as it is set
+    std::atomic<AppCloseAttempt> closeResult{AppCloseAttempt::Requested};
 
     void set(std::vector<FoundApp> apps) {
         {
@@ -295,7 +298,13 @@ class ListedApps final : public IAppsPort {
         return refuses ? std::optional<int64_t>(-10814) : std::nullopt;
     }
     void bringForward(const std::string& id) override { note("forward " + id); }
-    void askToClose(const std::string& id) override { note("close " + id); }
+    AppCloseAttempt askToClose(const std::string& id, bool force) override {
+        note(std::string(force ? "force-close " : "close ") + id);
+        return closeResult.load();
+    }
+    void cancelStart(const std::string& id, bool force) override {
+        note(std::string(force ? "force-cancel " : "cancel ") + id);
+    }
     void setChangeCallback(std::function<void()> changed) override {
         changed_ = std::move(changed);
     }
@@ -375,8 +384,34 @@ class ListedCast final : public ICastPort {
         }
         changed_(); // how it goes there can be read from now on
     }
+    void startWith(CastRef device, uint32_t play, bool sound, cast::StreamOverlayMode overlay,
+                   std::optional<CaptureStrategy> captureStrategy) override {
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            lastStartOverlay_ = overlay;
+            lastCaptureStrategy_ = captureStrategy;
+        }
+        start(device, play, sound);
+    }
     void setSound(CastRef device, bool sound) override {
         note("sound " + std::to_string(device) + (sound ? " on" : " off"));
+    }
+    void setOverlay(CastRef device, cast::StreamOverlayMode overlay) override {
+        note("overlay " + std::to_string(device) + " " + cast::streamOverlayModeName(overlay));
+        const std::lock_guard<std::mutex> lock(mutex_);
+        lastOverlay_ = overlay;
+    }
+    cast::StreamOverlayMode lastStartOverlay() const {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return lastStartOverlay_;
+    }
+    std::optional<CaptureStrategy> lastCaptureStrategy() const {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return lastCaptureStrategy_;
+    }
+    std::optional<cast::StreamOverlayMode> lastOverlay() const {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return lastOverlay_;
     }
     void stop(CastRef device, EndReason reason) override {
         note("stop " + std::to_string(device) + " " + endReasonName(reason));
@@ -405,6 +440,9 @@ class ListedCast final : public ICastPort {
     std::vector<CastDevice> devices_;
     std::map<CastRef, uint32_t> plays_;
     std::optional<CastPicture> picture_;
+    cast::StreamOverlayMode lastStartOverlay_ = cast::StreamOverlayMode::Off;
+    std::optional<CaptureStrategy> lastCaptureStrategy_;
+    std::optional<cast::StreamOverlayMode> lastOverlay_;
     std::string calls_;
     FailedCallback failed_;
     std::function<void()> changed_;

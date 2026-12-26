@@ -23,6 +23,11 @@ constexpr DWORD WIN_EVENT_COALESCE_MS = 50;
 constexpr int64_t WIN_EVENT_MAX_DEFER_MS = 250;
 constexpr size_t MAX_LOCALIZATION_BYTES = size_t{4} * 1024 * 1024;
 constexpr size_t MAX_TRACKED_PROCESSES = 4;
+constexpr DWORD DWM_ATTR_CLOAKED = 14U;
+constexpr int64_t GRACEFUL_URI_WAIT_MS = 1500;
+constexpr int64_t FORCE_WM_CLOSE_GRACE_MS = 500;
+constexpr int64_t CLOSE_POLL_STEP_MS = 100;
+constexpr DWORD TERMINATE_WAIT_MS = 1000;
 
 // Thread-local hook owner strictly scoped to each watcher thread's lifetime (no singleton).
 thread_local WinAppsPort* t_watcherOwner = nullptr;
@@ -165,6 +170,7 @@ BOOL CALLBACK enumMonitorProc(HMONITOR monitor, HDC /*hdc*/, LPRECT /*clip*/, LP
 struct WindowCollectCtx {
     const std::set<uint32_t>* steamPids = nullptr;
     std::vector<WinWindowInfo>* out = nullptr;
+    HRESULT(WINAPI* dwmGetAttr)(HWND, DWORD, PVOID, DWORD) = nullptr;
 };
 
 BOOL CALLBACK enumWindowProc(HWND hwnd, LPARAM lParam) {
@@ -184,6 +190,13 @@ BOOL CALLBACK enumWindowProc(HWND hwnd, LPARAM lParam) {
     RECT rc{};
     GetWindowRect(hwnd, &rc);
 
+    DWORD cloakedVal = 0;
+    bool cloaked = false;
+    if (ctx->dwmGetAttr != nullptr &&
+        SUCCEEDED(ctx->dwmGetAttr(hwnd, DWM_ATTR_CLOAKED, &cloakedVal, sizeof(cloakedVal)))) {
+        cloaked = cloakedVal != 0U;
+    }
+
     WinWindowInfo win;
     win.hwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
     win.ownerPid = static_cast<uint32_t>(pid);
@@ -191,8 +204,139 @@ BOOL CALLBACK enumWindowProc(HWND hwnd, LPARAM lParam) {
     if (titleLen > 0) win.title = wideToUtf8(titleBuf, static_cast<size_t>(titleLen));
     win.visible = IsWindowVisible(hwnd) != 0;
     win.rect = {rc.left, rc.top, rc.right, rc.bottom};
+    win.cloaked = cloaked;
     ctx->out->push_back(std::move(win));
     return TRUE;
+}
+
+uint64_t packFileTime(const FILETIME& ft) noexcept {
+    return (static_cast<uint64_t>(ft.dwHighDateTime) << 32U) |
+           static_cast<uint64_t>(ft.dwLowDateTime);
+}
+
+std::optional<WinProcessIdentity> queryIdentityFromHandle(HANDLE proc, uint32_t pid) {
+    DWORD exitCode = 0;
+    if (GetExitCodeProcess(proc, &exitCode) == 0 || exitCode != STILL_ACTIVE) return std::nullopt;
+    FILETIME createTime{};
+    FILETIME exitTime{};
+    FILETIME kernelTime{};
+    FILETIME userTime{};
+    if (GetProcessTimes(proc, &createTime, &exitTime, &kernelTime, &userTime) == 0) {
+        return std::nullopt;
+    }
+    wchar_t pathBuf[1024] = {};
+    auto pathLen = static_cast<DWORD>(std::size(pathBuf));
+    if (QueryFullProcessImageNameW(proc, 0, pathBuf, &pathLen) == 0 || pathLen == 0U) {
+        return std::nullopt;
+    }
+    WinProcessIdentity id;
+    id.pid = pid;
+    id.createTime100ns = packFileTime(createTime);
+    id.imagePath = wideToUtf8(pathBuf, pathLen);
+    return id;
+}
+
+std::optional<WinProcessIdentity> queryProcessIdentity(uint32_t pid) {
+    if (pid <= 1U) return std::nullopt;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+    if (proc == nullptr) return std::nullopt;
+    std::optional<WinProcessIdentity> id = queryIdentityFromHandle(proc, pid);
+    CloseHandle(proc);
+    return id;
+}
+
+std::vector<WinProcessIdentity> collectVerifiedProcesses(std::string_view expectedExe,
+                                                         std::string_view expectedDir) {
+    std::vector<WinProcessIdentity> out;
+    const auto selfPid = static_cast<uint32_t>(GetCurrentProcessId());
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return out;
+
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    if (Process32FirstW(snap, &entry) != 0) {
+        do {
+            if (entry.cntThreads == 0U) continue;
+            const std::string exeName = wideToUtf8(entry.szExeFile, wcslen(entry.szExeFile));
+            if (!asciiEqualCi(exeName, expectedExe)) continue;
+            const std::optional<WinProcessIdentity> id =
+                queryProcessIdentity(static_cast<uint32_t>(entry.th32ProcessID));
+            if (id && isWinProcessTargetSafe(*id, selfPid, expectedExe, expectedDir)) {
+                out.push_back(*id);
+            }
+        } while (Process32NextW(snap, &entry) != 0);
+    }
+    CloseHandle(snap);
+    return out;
+}
+
+struct PostCloseCtx {
+    const std::vector<WinProcessIdentity>* targets = nullptr;
+    std::string_view requiredClass;
+    uint32_t selfPid = 0;
+    size_t posted = 0;
+};
+
+BOOL CALLBACK postCloseWindowProc(HWND hwnd, LPARAM lParam) {
+    auto* ctx = reinterpret_cast<PostCloseCtx*>(lParam);
+    if (IsWindowVisible(hwnd) == 0) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    const auto matched = std::find_if(ctx->targets->begin(), ctx->targets->end(),
+                                      [pid](const WinProcessIdentity& t) { return t.pid == pid; });
+    if (matched == ctx->targets->end()) return TRUE;
+
+    if (!ctx->requiredClass.empty()) {
+        wchar_t classBuf[128] = {};
+        const int classLen = GetClassNameW(hwnd, classBuf, static_cast<int>(std::size(classBuf)));
+        if (classLen <= 0 || !asciiEqualCi(wideToUtf8(classBuf, static_cast<size_t>(classLen)),
+                                           ctx->requiredClass)) {
+            return TRUE;
+        }
+    }
+
+    const std::optional<WinProcessIdentity> live = queryProcessIdentity(static_cast<uint32_t>(pid));
+    if (!live || !winProcessIdentityMatches(*matched, *live) ||
+        !isProcessKillSafe(live->pid, ctx->selfPid, live->imagePath)) {
+        return TRUE;
+    }
+    if (PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0) ++ctx->posted;
+    return TRUE;
+}
+
+size_t postCloseToVerifiedWindows(const std::vector<WinProcessIdentity>& targets,
+                                  std::string_view requiredClass) {
+    if (targets.empty()) return 0;
+    PostCloseCtx ctx;
+    ctx.targets = &targets;
+    ctx.requiredClass = requiredClass;
+    ctx.selfPid = static_cast<uint32_t>(GetCurrentProcessId());
+    EnumWindows(postCloseWindowProc, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.posted;
+}
+
+bool terminateVerifiedProcess(const WinProcessIdentity& target, std::string_view expectedExe,
+                              std::string_view expectedDir) {
+    const auto selfPid = static_cast<uint32_t>(GetCurrentProcessId());
+    if (!isWinProcessTargetSafe(target, selfPid, expectedExe, expectedDir)) return false;
+
+    HANDLE proc = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                              FALSE, static_cast<DWORD>(target.pid));
+    if (proc == nullptr) return false;
+
+    // Re-verify process creation time and full image path on the opened handle itself
+    // to close the PID-reuse TOCTOU race before calling TerminateProcess.
+    const std::optional<WinProcessIdentity> live = queryIdentityFromHandle(proc, target.pid);
+    bool terminated = false;
+    if (live && winProcessIdentityMatches(target, *live) &&
+        isWinProcessTargetSafe(*live, selfPid, expectedExe, expectedDir)) {
+        if (TerminateProcess(proc, 1U) != 0) {
+            terminated = true;
+            WaitForSingleObject(proc, TERMINATE_WAIT_MS);
+        }
+    }
+    CloseHandle(proc);
+    return terminated;
 }
 
 bool isInterestingProcessName(std::string_view exeName) noexcept {
@@ -302,6 +446,11 @@ bool isSafeSteamLanguageToken(std::string_view lang) noexcept {
 
 } // namespace
 
+WinAppsPort::WinAppsPort() : dwmMod_(win::loadSystem32Dll(L"dwmapi.dll")) {
+    dwmGetWindowAttr_ =
+        win::procAddress<DwmGetWindowAttributeFn>(dwmMod_.get(), "DwmGetWindowAttribute");
+}
+
 WinAppsPort::~WinAppsPort() { stopWatcher(); }
 
 void WinAppsPort::onWindowEvent(HWND /*hwnd*/) noexcept {
@@ -315,10 +464,18 @@ WinAppsEvaluation WinAppsPort::lastEvaluation() const {
 
 std::vector<FoundApp> WinAppsPort::list() {
     const WinAppsSnapshot snapshot = collectSnapshot();
+    const int64_t nowMs = steadyNowMs();
+    const bool closingSteam = closingSteam_.load(std::memory_order_acquire) &&
+                              nowMs < fastPollUntilMs_.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> lock(mtx_);
     const bool seed = !seeded_;
     seeded_ = true;
-    lastEval_ = evaluateWinAppsSnapshot(snapshot, steamHysteresis_, steadyNowMs(), seed);
+    lastEval_ = evaluateWinAppsSnapshot(snapshot, steamHysteresis_, nowMs, seed, closingSteam);
+    for (const WinAppEvaluation& app : lastEval_.details) {
+        if (app.id == STEAM_APP_ID && !app.running) {
+            closingSteam_.store(false, std::memory_order_release);
+        }
+    }
     return lastEval_.listed;
 }
 
@@ -337,7 +494,18 @@ void WinAppsPort::setChangeCallback(std::function<void()> changed) {
 void WinAppsPort::startWatcher() {
     if (watcherThread_.joinable()) return;
     stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (stopEvent_ == nullptr) return;
+    wakeEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (stopEvent_ == nullptr || wakeEvent_ == nullptr) {
+        if (stopEvent_ != nullptr) {
+            CloseHandle(stopEvent_);
+            stopEvent_ = nullptr;
+        }
+        if (wakeEvent_ != nullptr) {
+            CloseHandle(wakeEvent_);
+            wakeEvent_ = nullptr;
+        }
+        return;
+    }
     watcherThread_ = std::thread([this] { watcherLoop(); });
 }
 
@@ -350,6 +518,16 @@ void WinAppsPort::stopWatcher() {
         CloseHandle(stopEvent_);
         stopEvent_ = nullptr;
     }
+    if (wakeEvent_ != nullptr) {
+        CloseHandle(wakeEvent_);
+        wakeEvent_ = nullptr;
+    }
+}
+
+void WinAppsPort::armFastPoll(bool steamClosing) {
+    fastPollUntilMs_.store(steadyNowMs() + WIN_APPS_FAST_POLL_WINDOW_MS, std::memory_order_release);
+    if (steamClosing) closingSteam_.store(true, std::memory_order_release);
+    if (wakeEvent_ != nullptr) SetEvent(wakeEvent_);
 }
 
 std::vector<std::string> WinAppsPort::loadSteamLocalizedTitles(const std::string& steamDir,
@@ -493,11 +671,45 @@ WinAppsSnapshot WinAppsPort::collectSnapshot() {
         }
     }
     if (!steamPids.empty()) {
-        WindowCollectCtx ctx{&steamPids, &snapshot.topLevelWindows};
+        WindowCollectCtx ctx{&steamPids, &snapshot.topLevelWindows, dwmGetWindowAttr_};
         EnumWindows(enumWindowProc, reinterpret_cast<LPARAM>(&ctx));
     }
 
     return snapshot;
+}
+
+std::string WinAppsPort::resolveSteamDir() {
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        for (const WinAppEvaluation& app : lastEval_.details) {
+            if (app.id == STEAM_APP_ID && app.offered && directoryExists(app.detectedPath)) {
+                return app.detectedPath;
+            }
+        }
+    }
+    const std::wstring steamKeyW = utf8ToWide(STEAM_REG_SUBKEY);
+    const std::string raw = readRegistryString(HKEY_CURRENT_USER, steamKeyW.c_str(), L"SteamPath");
+    const std::string norm = normalizeBackslashes(raw);
+    return directoryExists(norm) ? norm : std::string();
+}
+
+bool WinAppsPort::isAppRunningNow(const std::string& id) {
+    const WinAppsSnapshot snap = collectSnapshot();
+    HysteresisState immediate;
+    const WinAppsEvaluation eval = evaluateWinAppsSnapshot(snap, immediate, steadyNowMs(), true);
+    for (const WinAppEvaluation& app : eval.details) {
+        if (app.id == id) return app.rawRunning;
+    }
+    return false;
+}
+
+bool WinAppsPort::waitForAppExit(const std::string& id, int64_t timeoutMs) {
+    const int64_t deadline = steadyNowMs() + timeoutMs;
+    while (steadyNowMs() < deadline) {
+        if (!isAppRunningNow(id)) return true;
+        Sleep(static_cast<DWORD>(CLOSE_POLL_STEP_MS));
+    }
+    return !isAppRunningNow(id);
 }
 
 std::string WinAppsPort::resolvePlayniteExe() {
@@ -520,6 +732,7 @@ std::optional<int64_t> WinAppsPort::start(const std::string& id) {
     if (id == DESKTOP_APP_ID) return std::nullopt;
     DWORD err = 0;
     if (id == STEAM_APP_ID) {
+        closingSteam_.store(false, std::memory_order_release);
         if (tryOpenShellUri(utf8ToWide(STEAM_OPEN_URI).c_str(), err)) return std::nullopt;
         return static_cast<int64_t>(err);
     }
@@ -534,6 +747,7 @@ void WinAppsPort::bringForward(const std::string& id) {
     if (id == DESKTOP_APP_ID) return;
     DWORD err = 0;
     if (id == STEAM_APP_ID) {
+        closingSteam_.store(false, std::memory_order_release);
         uint64_t hwndVal = 0;
         uint32_t expectedPid = 0;
         {
@@ -573,24 +787,126 @@ void WinAppsPort::bringForward(const std::string& id) {
     }
 }
 
-void WinAppsPort::askToClose(const std::string& id) {
-    if (id == DESKTOP_APP_ID) return;
+AppCloseAttempt WinAppsPort::askToClose(const std::string& id, bool force) {
+    if (isAppIdDenylisted(id) || id == DESKTOP_APP_ID) return AppCloseAttempt::Refused;
     DWORD err = 0;
+
     if (id == STEAM_APP_ID) {
-        if (!tryOpenShellUri(utf8ToWide(STEAM_CLOSE_URI).c_str(), err)) return;
-        return;
+        const std::string steamDir = resolveSteamDir();
+        if (!isAppRunningNow(id)) {
+            armFastPoll(true);
+            return AppCloseAttempt::AlreadyStopped;
+        }
+        const std::vector<WinProcessIdentity> helpers =
+            collectVerifiedProcesses(STEAM_HELPER_EXE, steamDir);
+        if (!force) {
+            const bool uriOk = tryOpenShellUri(utf8ToWide(STEAM_CLOSE_URI).c_str(), err);
+            if (uriOk && waitForAppExit(id, GRACEFUL_URI_WAIT_MS)) {
+                armFastPoll(true);
+                return AppCloseAttempt::AlreadyStopped;
+            }
+            const size_t closedWindows = postCloseToVerifiedWindows(helpers, STEAM_BP_WINDOW_CLASS);
+            armFastPoll(true);
+            if (!isAppRunningNow(id)) return AppCloseAttempt::AlreadyStopped;
+            return (uriOk || closedWindows > 0U) ? AppCloseAttempt::Requested
+                                                 : AppCloseAttempt::Refused;
+        }
+
+        // Force close: WM_CLOSE with brief grace -> steam.exe -shutdown -> verified
+        // TerminateProcess.
+        const size_t closedWindows = postCloseToVerifiedWindows(helpers, STEAM_BP_WINDOW_CLASS);
+        if (closedWindows > 0U && waitForAppExit(id, FORCE_WM_CLOSE_GRACE_MS)) {
+            armFastPoll(true);
+            return AppCloseAttempt::AlreadyStopped;
+        }
+        if (!steamDir.empty()) {
+            const std::string steamExe = steamDir + "\\" + std::string(STEAM_MAIN_EXE);
+            if (tryLaunchProcess(steamExe, STEAM_SHUTDOWN_ARGS, err) &&
+                waitForAppExit(id, GRACEFUL_URI_WAIT_MS)) {
+                armFastPoll(true);
+                return AppCloseAttempt::AlreadyStopped;
+            }
+        }
+        bool anyTerminated = false;
+        for (const WinProcessIdentity& helper :
+             collectVerifiedProcesses(STEAM_HELPER_EXE, steamDir)) {
+            if (terminateVerifiedProcess(helper, STEAM_HELPER_EXE, steamDir)) anyTerminated = true;
+        }
+        if (isAppRunningNow(id)) {
+            for (const WinProcessIdentity& mainSteam :
+                 collectVerifiedProcesses(STEAM_MAIN_EXE, steamDir)) {
+                if (terminateVerifiedProcess(mainSteam, STEAM_MAIN_EXE, steamDir)) {
+                    anyTerminated = true;
+                }
+            }
+        }
+        armFastPoll(true);
+        if (!isAppRunningNow(id)) return AppCloseAttempt::AlreadyStopped;
+        return anyTerminated ? AppCloseAttempt::Requested : AppCloseAttempt::Refused;
     }
+
     if (id == PLAYNITE_APP_ID) {
-        if (!tryLaunchProcess(resolvePlayniteExe(), PLAYNITE_SHUTDOWN_ARGS, err)) return;
+        if (!isAppRunningNow(id)) {
+            armFastPoll(false);
+            return AppCloseAttempt::AlreadyStopped;
+        }
+        const std::string playniteExe = resolvePlayniteExe();
+        const std::string playniteDir = winPathDirectory(playniteExe);
+        const std::vector<WinProcessIdentity> targets =
+            collectVerifiedProcesses(PLAYNITE_FULLSCREEN_EXE, playniteDir);
+        if (!force) {
+            const bool shutdownOk = tryLaunchProcess(playniteExe, PLAYNITE_SHUTDOWN_ARGS, err);
+            if (shutdownOk && waitForAppExit(id, GRACEFUL_URI_WAIT_MS)) {
+                armFastPoll(false);
+                return AppCloseAttempt::AlreadyStopped;
+            }
+            const size_t closedWindows = postCloseToVerifiedWindows(targets, {});
+            armFastPoll(false);
+            if (!isAppRunningNow(id)) return AppCloseAttempt::AlreadyStopped;
+            return (shutdownOk || closedWindows > 0U) ? AppCloseAttempt::Requested
+                                                      : AppCloseAttempt::Refused;
+        }
+
+        // Force close: brief WM_CLOSE grace -> verified TerminateProcess.
+        const size_t closedWindows = postCloseToVerifiedWindows(targets, {});
+        if (closedWindows > 0U && waitForAppExit(id, FORCE_WM_CLOSE_GRACE_MS)) {
+            armFastPoll(false);
+            return AppCloseAttempt::AlreadyStopped;
+        }
+        bool anyTerminated = false;
+        for (const WinProcessIdentity& target :
+             collectVerifiedProcesses(PLAYNITE_FULLSCREEN_EXE, playniteDir)) {
+            if (terminateVerifiedProcess(target, PLAYNITE_FULLSCREEN_EXE, playniteDir)) {
+                anyTerminated = true;
+            }
+        }
+        armFastPoll(false);
+        if (!isAppRunningNow(id)) return AppCloseAttempt::AlreadyStopped;
+        return anyTerminated ? AppCloseAttempt::Requested : AppCloseAttempt::Refused;
     }
+
+    return AppCloseAttempt::Refused;
+}
+
+void WinAppsPort::cancelStart(const std::string& id, bool force) {
+    if (isAppIdDenylisted(id) || id == DESKTOP_APP_ID) return;
+    if (askToClose(id, force) == AppCloseAttempt::Refused) armFastPoll(id == STEAM_APP_ID);
 }
 
 WinAppsEvaluation WinAppsPort::refreshLocked(bool seedInitial) {
     const WinAppsSnapshot snap = collectSnapshot();
+    const int64_t nowMs = steadyNowMs();
+    const bool closingSteam = closingSteam_.load(std::memory_order_acquire) &&
+                              nowMs < fastPollUntilMs_.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> lock(mtx_);
     const bool seed = seedInitial && !seeded_;
     seeded_ = true;
-    lastEval_ = evaluateWinAppsSnapshot(snap, steamHysteresis_, steadyNowMs(), seed);
+    lastEval_ = evaluateWinAppsSnapshot(snap, steamHysteresis_, nowMs, seed, closingSteam);
+    for (const WinAppEvaluation& app : lastEval_.details) {
+        if (app.id == STEAM_APP_ID && !app.running) {
+            closingSteam_.store(false, std::memory_order_release);
+        }
+    }
     return lastEval_;
 }
 
@@ -672,27 +988,34 @@ void WinAppsPort::watcherLoop() {
         const bool burstExpired = hasEvents && (nowMs - burstStartedAtMs >= WIN_EVENT_MAX_DEFER_MS);
 
         if (!burstExpired) {
-            DWORD waitMs = WIN_APPS_WATCHDOG_POLL_MS;
+            const bool inFastPoll = nowMs < fastPollUntilMs_.load(std::memory_order_acquire);
+            const bool closingSteam = closingSteam_.load(std::memory_order_acquire) && inFastPoll;
+            DWORD waitMs = inFastPoll ? WIN_APPS_FAST_POLL_MS : WIN_APPS_WATCHDOG_POLL_MS;
             if (hasEvents) {
                 waitMs = WIN_EVENT_COALESCE_MS;
             } else {
                 std::optional<int64_t> nextTransition;
+                const int64_t leaveMs =
+                    closingSteam ? STEAM_CLOSING_LEAVE_HYSTERESIS_MS : STEAM_LEAVE_HYSTERESIS_MS;
                 {
                     std::lock_guard<std::mutex> lock(mtx_);
-                    nextTransition = hysteresisNextTransitionMs(
-                        steamHysteresis_, STEAM_ENTER_HYSTERESIS_MS, STEAM_LEAVE_HYSTERESIS_MS);
+                    nextTransition = hysteresisNextTransitionMs(steamHysteresis_,
+                                                                STEAM_ENTER_HYSTERESIS_MS, leaveMs);
                 }
                 if (nextTransition) {
                     const int64_t remaining = *nextTransition - nowMs;
-                    waitMs = remaining <= 1 ? 1U
-                                            : static_cast<DWORD>(std::min<int64_t>(
-                                                  remaining, WIN_APPS_WATCHDOG_POLL_MS));
+                    const DWORD maxWait =
+                        inFastPoll ? WIN_APPS_FAST_POLL_MS : WIN_APPS_WATCHDOG_POLL_MS;
+                    waitMs = remaining <= 1
+                                 ? 1U
+                                 : static_cast<DWORD>(std::min<int64_t>(remaining, maxWait));
                 }
             }
 
-            HANDLE handles[1 + MAX_TRACKED_PROCESSES] = {};
+            HANDLE handles[2 + MAX_TRACKED_PROCESSES] = {};
             DWORD handleCount = 0;
             handles[handleCount++] = stopEvent_;
+            handles[handleCount++] = wakeEvent_;
             for (const TrackedProcess& tp : tracked) {
                 if (handleCount < static_cast<DWORD>(std::size(handles))) {
                     handles[handleCount++] = tp.handle;
@@ -702,14 +1025,15 @@ void WinAppsPort::watcherLoop() {
             const DWORD waitRes =
                 MsgWaitForMultipleObjects(handleCount, handles, FALSE, waitMs, QS_ALLINPUT);
             if (waitRes == WAIT_OBJECT_0) break;
+            if (waitRes == WAIT_OBJECT_0 + 1U) ResetEvent(wakeEvent_);
 
             // Hook messages arrived: loop back to drain and coalesce before re-scanning.
             if (waitRes == WAIT_OBJECT_0 + handleCount) continue;
 
             // Immediately close and drop any signaled exited process handle so a
             // zombie process still visible in a snapshot can never busy-spin the loop.
-            if (waitRes >= WAIT_OBJECT_0 + 1U && waitRes < WAIT_OBJECT_0 + handleCount) {
-                const auto idx = static_cast<size_t>(waitRes - (WAIT_OBJECT_0 + 1U));
+            if (waitRes >= WAIT_OBJECT_0 + 2U && waitRes < WAIT_OBJECT_0 + handleCount) {
+                const auto idx = static_cast<size_t>(waitRes - (WAIT_OBJECT_0 + 2U));
                 if (idx < tracked.size()) {
                     if (tracked[idx].handle != nullptr) CloseHandle(tracked[idx].handle);
                     tracked.erase(tracked.begin() + static_cast<std::ptrdiff_t>(idx));

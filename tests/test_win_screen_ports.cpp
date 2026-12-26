@@ -87,6 +87,11 @@ void testWinAppsPortListAndWatcher() {
     EXPECT_TELLING(eval.details.size() == 3, "details.size()=" << eval.details.size());
     EXPECT(!apps.start(std::string(DESKTOP_APP_ID)).has_value());
     EXPECT(apps.start("nonexistent-app-id").has_value());
+    EXPECT(apps.askToClose(std::string(DESKTOP_APP_ID), false) == AppCloseAttempt::Refused);
+    EXPECT(apps.askToClose(std::string(DESKTOP_APP_ID), true) == AppCloseAttempt::Refused);
+    EXPECT(apps.askToClose("explorer.exe", true) == AppCloseAttempt::Refused);
+    EXPECT(apps.askToClose("dwm.exe", true) == AppCloseAttempt::Refused);
+    EXPECT(apps.askToClose("satellite.exe", true) == AppCloseAttempt::Refused);
 
     apps.setChangeCallback({});
 }

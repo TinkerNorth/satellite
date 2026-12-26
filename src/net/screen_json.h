@@ -14,6 +14,7 @@ namespace satellite::screen {
 // False when a field is missing or is not what the contract says; `out` is then
 // not to be used.
 bool parseScreenRequest(const Json& body, ScreenRequest& out);
+bool parseOverlayRequest(const Json& body, cast::StreamOverlayMode& out);
 
 // `desktopName` is the reader's word for the PC as it is.
 JsonOut screenStateJson(const ScreenDocument& document, const std::string& desktopName);

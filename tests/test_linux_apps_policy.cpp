@@ -61,6 +61,9 @@ void testSteamInstallPriority() {
     EXPECT_EQ(flatpak.closeBigPicture.args,
               (std::vector<std::string>{"flatpak", "run", "com.valvesoftware.Steam",
                                         "steam://close/bigpicture"}));
+    EXPECT_EQ(flatpak.forceKillCommand.program, std::string("flatpak"));
+    EXPECT_EQ(flatpak.forceKillCommand.args,
+              (std::vector<std::string>{"flatpak", "kill", "com.valvesoftware.Steam"}));
 
     TEST("Snap Steam is used when native and Flatpak are absent");
     probe.hasFlatpakSteam = false;
@@ -142,6 +145,67 @@ void testProcDetection() {
     EXPECT(findSteamProcessPid({{100, "bash", {"bash"}}}) == std::nullopt);
     EXPECT(findSteamProcessPid({{100, "bash", {"bash"}}, {555, "steam", {"/usr/bin/steam"}}}) ==
            std::optional<int>(555));
+
+    TEST("parseProcStatStartTime and parseProcStatPpid handle spaces and parens in comm");
+    const std::string statLine =
+        "1234 (steam (beta) ui) S 987 1234 1234 0 -1 4194304 100 0 0 0 5 2 0 0 20 0 4 0 55667788 "
+        "123456 100";
+    EXPECT(parseProcStatPpid(statLine) == std::optional<int>(987));
+    EXPECT(parseProcStatStartTime(statLine) == std::optional<uint64_t>(55667788ULL));
+    EXPECT(!parseProcStatStartTime("bad stat line").has_value());
+
+    TEST("immutable -gamepadui cmdline does NOT keep running=true when X11 BP window is closed");
+    LinuxSteamRuntimeSnapshot snap;
+    snap.processes = {{200, "steam", {"/usr/bin/steam", "-gamepadui"}, 1001ULL, 1},
+                      {201, "steamwebhelper", {"steamwebhelper"}, 1002ULL, 200}};
+    snap.windowProbeAvailable = true;
+    // Desktop Steam window only — Big Picture window closed.
+    snap.windows = {{"Steam", "steamwebhelper", 201, true}};
+    EXPECT(!evaluateLinuxSteamRunning(snap));
+
+    // Unmapped/withdrawn Big Picture window does not count as running.
+    snap.windows.push_back({"Steam Big Picture Mode", "SDL_app", 201, false});
+    EXPECT(!evaluateLinuxSteamRunning(snap));
+
+    // Mapped Big Picture window reports running=true.
+    snap.windows.back().mapped = true;
+    EXPECT(evaluateLinuxSteamRunning(snap));
+
+    TEST("without X11 window probe, bigPictureClosedSignal prevents immutable parent cmdline pin");
+    snap.windowProbeAvailable = false;
+    snap.windows.clear();
+    snap.bigPictureClosedSignal = true;
+    EXPECT(!evaluateLinuxSteamRunning(snap));
+    // A live steamwebhelper explicitly carrying -gamepadui still counts.
+    snap.processes[1].argv.push_back("-gamepadui");
+    EXPECT(evaluateLinuxSteamRunning(snap));
+
+    TEST("findSteamCloseTargets honors OS-shell denylist, PID 1, self, and gamescope-session");
+    const std::vector<LinuxProcEntry> mixed = {
+        {1, "systemd", {"/sbin/init"}, 1ULL, 0},
+        {50, "kwin_wayland", {"/usr/bin/kwin_wayland"}, 10ULL, 1},
+        {51, "gnome-shell", {"/usr/bin/gnome-shell"}, 11ULL, 1},
+        {52, "sway", {"/usr/bin/sway"}, 12ULL, 1},
+        {53, "Hyprland", {"/usr/bin/Hyprland"}, 13ULL, 1},
+        {54, "Xorg", {"/usr/lib/Xorg"}, 14ULL, 1},
+        {55, "satellite", {"/usr/bin/satellite"}, 15ULL, 1},
+        {60, "gamescope-sessi", {"/usr/bin/gamescope-session"}, 16ULL, 1},
+        {200, "steam", {"/usr/bin/steam", "-gamepadui"}, 1001ULL, 1},
+        {201, "steamwebhelper", {"steamwebhelper"}, 1002ULL, 200},
+        {202, "reaper", {"reaper", "SteamLaunch"}, 1003ULL, 200},
+    };
+    const auto desktopTargets = findSteamCloseTargets(mixed, 55, false);
+    EXPECT_EQ(desktopTargets.size(), size_t{3});
+    EXPECT_EQ(desktopTargets[0].pid, 200);
+    EXPECT_EQ(desktopTargets[1].pid, 201);
+    EXPECT_EQ(desktopTargets[2].pid, 202);
+
+    // Under SteamOS Gamescope Gaming Mode, NEVER kill steam or gamescope-session; only reaper
+    // games.
+    const auto deckTargets = findSteamCloseTargets(mixed, 55, true);
+    EXPECT_EQ(deckTargets.size(), size_t{1});
+    EXPECT_EQ(deckTargets[0].pid, 202);
+    EXPECT_EQ(deckTargets[0].comm, std::string("reaper"));
 }
 
 } // namespace

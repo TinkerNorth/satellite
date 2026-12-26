@@ -844,7 +844,10 @@ static void closeAppRoute(const RouteServices& services, const Request& req, Res
     using satellite::screen::CloseResult;
     ClientAuth auth;
     if (!screenAuthed(services, req, res, auth)) return;
-    switch (services.screen->closeApp(auth.deviceId, req.matches[1])) {
+    const std::string appId = req.matches[1];
+    const bool force = req.has_param("force") &&
+                       satellite::screen::parseForceQueryParam(req.get_param_value("force"));
+    switch (services.screen->closeApp(auth.deviceId, appId, force)) {
     case CloseResult::Ok:
         replyScreenState(*services.screen, auth.deviceId, req, res);
         return;
@@ -852,9 +855,32 @@ static void closeAppRoute(const RouteServices& services, const Request& req, Res
         replyError(res, 404, "unknownApp");
         return;
     case CloseResult::NotClosable:
-        replyError(res, 400, "the desktop cannot be closed");
+        replyError(res, 400,
+                   appId == satellite::screen::DESKTOP_APP_ID ? "the desktop cannot be closed"
+                                                              : "this system app cannot be closed");
         return;
     }
+}
+
+static void overlayScreenRoute(const RouteServices& services, const Request& req, Response& res) {
+    if (!g_appRunning) {
+        replyError(res, 503, "shutting down");
+        return;
+    }
+    ClientAuth auth;
+    if (!screenAuthed(services, req, res, auth)) return;
+    Json body;
+    satellite::cast::StreamOverlayMode mode = satellite::cast::StreamOverlayMode::Off;
+    if (!jsonRequestBody(req.body, body) || !satellite::screen::parseOverlayRequest(body, mode)) {
+        replyError(res, 400, "overlay must be off, intro or pinned");
+        return;
+    }
+    const bool appliedToCast = services.screen->setCastOverlay(mode);
+    JsonOut out;
+    out["ok"] = true;
+    out["overlay"] = satellite::cast::streamOverlayModeName(mode);
+    out["appliedToCast"] = appliedToCast;
+    replyJson(res, jsonDump(out));
 }
 
 static void castTargetsRoute(const RouteServices& services, const Request& req, Response& res) {
@@ -871,6 +897,9 @@ static void registerScreenRoutes(httplib::Server& server, const RouteServices& s
     });
     server.Post("/api/screen", [services](const Request& req, Response& res) {
         writeScreenRoute(services, req, res);
+    });
+    server.Post("/api/screen/overlay", [services](const Request& req, Response& res) {
+        overlayScreenRoute(services, req, res);
     });
     server.Delete(R"(/api/screen/apps/([^/]+))", [services](const Request& req, Response& res) {
         closeAppRoute(services, req, res);

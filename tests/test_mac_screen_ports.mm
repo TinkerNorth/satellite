@@ -18,12 +18,15 @@
 
 #import <CoreFoundation/CoreFoundation.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <mutex>
 #include <optional>
@@ -247,6 +250,83 @@ void testMacAppsPort() {
     TEST("MacAppsPort lists no dev apps in a release version");
     MacAppsPort releasePort("2.5.0", "/System/Applications/Calculator.app");
     for (const FoundApp& app : releasePort.list()) { EXPECT(app.kind != "dev"); }
+
+    TEST("MacAppsPort refuses desktop and denylisted system bundles even with force=true");
+    EXPECT(devPort.askToClose("desktop", true) == AppCloseAttempt::Refused);
+    EXPECT(devPort.askToClose("com.apple.finder", true) == AppCloseAttempt::Refused);
+    MacAppsPort finderPort("2.5.0-dev", "/System/Library/CoreServices/Finder.app");
+    EXPECT(finderPort.askToClose("dev:com.apple.finder", true) == AppCloseAttempt::Refused);
+
+    TEST("MacAppsPort force-terminates a stub .app that ignores SIGTERM (polite terminate)");
+    const std::filesystem::path tempRoot =
+        std::filesystem::temp_directory_path() /
+        ("satellite-mac-close-test-" + std::to_string(static_cast<long>(::getpid())));
+    const std::filesystem::path appBundle = tempRoot / "StubStubborn.app";
+    const std::filesystem::path macOsDir = appBundle / "Contents" / "MacOS";
+    std::error_code ec;
+    std::filesystem::remove_all(tempRoot, ec);
+    std::filesystem::create_directories(macOsDir, ec);
+    EXPECT(!ec);
+
+    const std::filesystem::path plistPath = appBundle / "Contents" / "Info.plist";
+    {
+        std::ofstream plist(plistPath);
+        plist << R"(<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.tinkernorth.test.stubborn</string>
+  <key>CFBundleName</key>
+  <string>StubStubborn</string>
+  <key>CFBundleExecutable</key>
+  <string>StubStubborn</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>LSBackgroundOnly</key>
+  <true/>
+</dict>
+</plist>
+)";
+    }
+    const std::filesystem::path execPath = macOsDir / "StubStubborn";
+    {
+        std::ofstream script(execPath);
+        script << "#!/bin/sh\ntrap '' TERM\nsleep 30\n";
+    }
+    EXPECT_EQ(::chmod(execPath.c_str(), 0755), 0);
+
+    MacAppsPort stubPort("2.5.0-dev", appBundle.string());
+    const std::string stubId = "dev:com.tinkernorth.test.stubborn";
+    const auto isStubRunning = [&stubPort, &stubId] {
+        for (const FoundApp& app : stubPort.list()) {
+            if (app.id == stubId) return app.running;
+        }
+        return false;
+    };
+    const std::optional<int64_t> launchErr = stubPort.start(stubId);
+    EXPECT_TELLING(!launchErr.has_value(),
+                   "launch failed with code " << (launchErr ? *launchErr : 0));
+    if (!launchErr.has_value()) {
+        const auto waitRunning = [&](bool want, std::chrono::milliseconds limit) {
+            const auto deadline = std::chrono::steady_clock::now() + limit;
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (isStubRunning() == want) return true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            return isStubRunning() == want;
+        };
+        EXPECT(waitRunning(true, std::chrono::milliseconds(3000)));
+        // Polite close (`force=false`) sends terminate, which the stub traps and stays alive.
+        const AppCloseAttempt polite = stubPort.askToClose(stubId, false);
+        EXPECT(polite == AppCloseAttempt::Requested || polite == AppCloseAttempt::Refused);
+        EXPECT(isStubRunning());
+        // Escalated force close (`force=true`) MUST terminate it cleanly.
+        const AppCloseAttempt forced = stubPort.askToClose(stubId, true);
+        EXPECT(forced == AppCloseAttempt::AlreadyStopped || forced == AppCloseAttempt::Requested);
+        EXPECT(waitRunning(false, std::chrono::milliseconds(2000)));
+    }
+    std::filesystem::remove_all(tempRoot, ec);
 }
 
 void testMacSoundPortSupport() {

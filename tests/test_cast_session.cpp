@@ -94,9 +94,12 @@ struct Words {
         const bool beats = message.nameSpace == HEARTBEAT_NAMESPACE;
         EXPECT_EQ(message.source, std::string(beats ? "sender-0" : "sender-7"));
         if (message.destination != PLATFORM) {
+            const std::string reason = jsonStr(body, "reason");
+            const std::string overlay = jsonStr(body, "overlay");
             return message.destination + ":" + type +
                    (satellite::jsonBool(body, "audio") ? "+sound" : "") +
-                   (jsonStr(body, "reason") == "failed" ? "+failed" : "");
+                   (type == "STREAM_OVERLAY" && !overlay.empty() ? "=" + overlay : "") +
+                   (!reason.empty() ? "+" + reason : "");
         }
         return "tv:" + type;
     }
@@ -592,6 +595,21 @@ void aReceiverThatClosesOnThePictureEndsIt() {
 // ---- Stopping -----------------------------------------------------------------------
 
 void aStopLeavesTheTvAsItWas() {
+    TEST("it is stopped with clean reasons: appExited, closed, stopped, without lingering");
+    for (const auto& [reason, word] : std::vector<std::pair<StopReason, std::string>>{
+             {StopReason::AppExited, "appExited"},
+             {StopReason::Closed, "closed"},
+             {StopReason::Stopped, "stopped"},
+         }) {
+        Story clean;
+        clean.to(Place::Live);
+        EXPECT_EQ(clean.on(OverlayAsked{StreamOverlayMode::Pinned}),
+                  std::string("web-1:STREAM_OVERLAY=pinned"));
+        EXPECT_EQ(clean.on(OverlayAsked{StreamOverlayMode::Off}),
+                  std::string("web-1:STREAM_OVERLAY=off"));
+        EXPECT_EQ(clean.on(StopAsked{false, reason}), "drop web-1:STOP+" + word + " tv:STOP");
+    }
+
     TEST("a stop closes the receiver and the link, and reports nothing");
     const char* const stop = "web-1:STOP tv:STOP";
     const char* const drop = "drop web-1:STOP tv:STOP";

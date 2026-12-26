@@ -152,11 +152,16 @@ void testSteamDetectionMatrix() {
          {{1, 101, "SDL_app", "Steam Big Picture Mode", true, {0, 0, 1280, 720}}},
          true,
          WinMatchReason::WindowTitleMatch},
-        {"hidden SDL_app matching English title still counts (hidden behind game)",
+        {"hidden SDL_app matching English title does not count (D-96 visibility guard)",
          {},
          {{2, 101, "SDL_app", "Steam Big Picture Mode", false, {-32000, -32000, -31000, -31000}}},
-         true,
-         WinMatchReason::WindowTitleMatch},
+         false,
+         WinMatchReason::None},
+        {"DWM-cloaked SDL_app does not count even when visible flag is true",
+         {},
+         {{10, 101, "SDL_app", "Steam Big Picture Mode", true, {0, 0, 1920, 1080}, true}},
+         false,
+         WinMatchReason::None},
         {"localized title from Steam localization file matches",
          {"Steam Big Picture-Modus"},
          {{3, 101, "SDL_app", "Steam Big Picture-Modus", true, {0, 0, 1280, 720}}},
@@ -167,9 +172,14 @@ void testSteamDetectionMatrix() {
          {{4, 101, "SDL_app", "Unrecognized Locale Title", true, {0, 0, 1920, 1080}}},
          true,
          WinMatchReason::WindowCoversMonitor},
-        {"hidden SDL_app covering secondary monitor within tolerance still counts",
+        {"hidden SDL_app covering secondary monitor does not count",
          {},
          {{5, 101, "SDL_app", "", false, {1922, 2, 4478, 1438}}},
+         false,
+         WinMatchReason::None},
+        {"visible SDL_app covering secondary monitor within tolerance counts",
+         {},
+         {{11, 101, "SDL_app", "", true, {1922, 2, 4478, 1438}}},
          true,
          WinMatchReason::WindowCoversMonitor},
         {"small helper SDL_app with unrelated title does not match",
@@ -273,7 +283,7 @@ void testPlayniteAndConcurrentApps() {
     snap.processes.push_back(
         {402, R"(C:\Users\alice\AppData\Local\Playnite\Playnite.FullscreenApp.exe)"});
     snap.topLevelWindows.push_back(
-        {55, 101, "SDL_app", "Steam Big Picture Mode", false, {0, 0, 1920, 1080}});
+        {55, 101, "SDL_app", "Steam Big Picture Mode", true, {0, 0, 1920, 1080}});
 
     const WinAppsEvaluation both = evaluateWinAppsSnapshot(snap, hyst, 5000, true);
     EXPECT_EQ(both.listed.size(), size_t{3});
@@ -288,6 +298,50 @@ void testPlayniteAndConcurrentApps() {
            pFull->matchedPid == 402U);
 }
 
+void testClosingHysteresisAndProcessTargetSafety() {
+    TEST("closingSteam shortens Steam leave hysteresis to 500 ms");
+    WinAppsSnapshot openSnap;
+    openSnap.installedProducts.push_back(makeSteamProduct());
+    openSnap.monitors.push_back({{0, 0, 1920, 1080}, true});
+    openSnap.processes.push_back(
+        {101, R"(C:\Program Files (x86)\Steam\bin\cef\steamwebhelper.exe)"});
+    openSnap.topLevelWindows.push_back(
+        {1, 101, "SDL_app", "Steam Big Picture Mode", true, {0, 0, 1920, 1080}});
+
+    HysteresisState hyst;
+    EXPECT(findListed(evaluateWinAppsSnapshot(openSnap, hyst, 1000, true), STEAM_APP_ID)->running);
+
+    WinAppsSnapshot closedSnap = openSnap;
+    closedSnap.topLevelWindows[0].visible = false;
+    EXPECT(findListed(evaluateWinAppsSnapshot(closedSnap, hyst, 2000, false, true), STEAM_APP_ID)
+               ->running);
+    EXPECT(findListed(evaluateWinAppsSnapshot(closedSnap, hyst, 2499, false, true), STEAM_APP_ID)
+               ->running);
+    EXPECT(!findListed(evaluateWinAppsSnapshot(closedSnap, hyst, 2500, false, true), STEAM_APP_ID)
+                ->running);
+
+    TEST("isWinProcessTargetSafe and winProcessIdentityMatches enforce denylist, dir, and times");
+    const std::string steamDir = R"(C:\Program Files (x86)\Steam)";
+    const WinProcessIdentity helper{444, 99887766ULL,
+                                    R"(C:\Program Files (x86)\Steam\bin\cef\steamwebhelper.exe)"};
+    EXPECT(isWinProcessTargetSafe(helper, 999, STEAM_HELPER_EXE, steamDir));
+    EXPECT(!isWinProcessTargetSafe(helper, 444, STEAM_HELPER_EXE, steamDir));
+    EXPECT(!isWinProcessTargetSafe({444, 99887766ULL, R"(D:\Other\steamwebhelper.exe)"}, 999,
+                                   STEAM_HELPER_EXE, steamDir));
+    EXPECT(!isWinProcessTargetSafe({500, 12345ULL, R"(C:\Windows\explorer.exe)"}, 999,
+                                   "explorer.exe", {}));
+    EXPECT(!isWinProcessTargetSafe({501, 12345ULL, R"(C:\Windows\System32\dwm.exe)"}, 999,
+                                   "dwm.exe", {}));
+    EXPECT(!isWinProcessTargetSafe({502, 12345ULL, R"(C:\Program Files\Satellite\satellite.exe)"},
+                                   999, "satellite.exe", {}));
+
+    const WinProcessIdentity reused{444, 99887799ULL,
+                                    R"(C:\Program Files (x86)\Steam\bin\cef\steamwebhelper.exe)"};
+    EXPECT(winProcessIdentityMatches(helper, helper));
+    EXPECT(!winProcessIdentityMatches(helper, reused));
+    EXPECT(!winProcessIdentityMatches(WinProcessIdentity{444, 0ULL, helper.imagePath}, helper));
+}
+
 } // namespace
 
 int main() {
@@ -298,5 +352,6 @@ int main() {
         testSteamDetectionMatrix();
         testSteamHysteresis();
         testPlayniteAndConcurrentApps();
+        testClosingHysteresisAndProcessTargetSafety();
     });
 }
