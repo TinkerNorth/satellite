@@ -368,29 +368,37 @@ set(SATELLITE_MAC_SOURCES
     src/platform/macos/mac_hid_gamepad_adapter.cpp
     src/platform/macos/updater_adapter.mm
     src/platform/macos/screen/mac_apps_port.mm
+    src/platform/macos/screen/mac_display_topology.mm
     src/platform/macos/screen/mac_keep_awake_port.cpp
     src/platform/macos/screen/mac_picture_port.mm
     src/platform/macos/screen/mac_screen_host.mm
     src/platform/macos/screen/mac_sound_port.mm
+    src/platform/macos/screen/mac_vdisplay.mm
 )
 
 # Linux screen, sound, apps, keep-awake, and tray-less sign (100% runtime dlopen
-# for PipeWire, PulseAudio, VA-API, NVENC/CUDA, Vulkan, X11, OpenH264, and D-Bus).
+# for PipeWire, PulseAudio, VA-API, NVENC/CUDA, Vulkan, X11, Wayland, OpenH264, and D-Bus).
 set(SATELLITE_LINUX_SCREEN_SOURCES
     src/platform/linux/screen/dbus_runtime.cpp
+    src/platform/linux/screen/dmabuf_fence.cpp
     src/platform/linux/screen/linux_apps.cpp
     src/platform/linux/screen/linux_bitstream.cpp
+    src/platform/linux/screen/linux_display_topology.cpp
+    src/platform/linux/screen/linux_gamescope_host.cpp
     src/platform/linux/screen/linux_keep_awake.cpp
     src/platform/linux/screen/linux_picture_port.cpp
     src/platform/linux/screen/linux_pixel_convert.cpp
     src/platform/linux/screen/linux_screen_host.cpp
     src/platform/linux/screen/linux_screen_sign.cpp
     src/platform/linux/screen/linux_sound.cpp
+    src/platform/linux/screen/linux_vdisplay.cpp
+    src/platform/linux/screen/linux_virtual_audio.cpp
     src/platform/linux/screen/nvenc_linux_encoder.cpp
     src/platform/linux/screen/openh264_linux_encoder.cpp
     src/platform/linux/screen/portal_pipewire_capture.cpp
     src/platform/linux/screen/vaapi_encoder.cpp
     src/platform/linux/screen/vulkan_video_encoder.cpp
+    src/platform/linux/screen/wayland_image_copy_capture.cpp
     src/platform/linux/screen/x11_capture.cpp
 )
 
@@ -695,9 +703,11 @@ elseif(APPLE)
         src/platform/macos/tray.mm
         src/platform/macos/updater_adapter.mm
         src/platform/macos/screen/mac_apps_port.mm
+        src/platform/macos/screen/mac_display_topology.mm
         src/platform/macos/screen/mac_picture_port.mm
         src/platform/macos/screen/mac_screen_host.mm
         src/platform/macos/screen/mac_sound_port.mm
+        src/platform/macos/screen/mac_vdisplay.mm
         PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
     )
 
@@ -2105,10 +2115,14 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         )
         if(APPLE)
             target_sources(test_lock_laws PRIVATE
+                src/platform/macos/screen/mac_display_topology.mm
                 src/platform/macos/screen/mac_picture_port.mm
+                src/platform/macos/screen/mac_vdisplay.mm
             )
             set_source_files_properties(
+                src/platform/macos/screen/mac_display_topology.mm
                 src/platform/macos/screen/mac_picture_port.mm
+                src/platform/macos/screen/mac_vdisplay.mm
                 PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
             )
             target_link_libraries(test_lock_laws PRIVATE
@@ -2477,6 +2491,15 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     satellite_use_platform_headers(test_linux_screen_runtime)
     target_link_libraries(test_linux_screen_runtime PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads ${CMAKE_DL_LIBS})
 
+    # Linux virtual display, topology journal recovery, DMA-BUF fence, gamescope,
+    # ext-image-copy-capture-v1, and PipeWire 5 ms null-sink test suite.
+    satellite_add_pure_test(test_linux_vdisplay
+        tests/test_linux_vdisplay.cpp
+    )
+    target_link_libraries(test_linux_vdisplay PRIVATE satellite_test_linux_screen)
+    satellite_use_platform_headers(test_linux_vdisplay)
+    target_link_libraries(test_linux_vdisplay PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads ${CMAKE_DL_LIBS})
+
     # The tray's indicator factory, built only where the tray is: it is the one
     # place the AppIndicator constructor is named, so a library whose
     # constructor is deprecated fails this target under -Werror.
@@ -2612,15 +2635,19 @@ if(APPLE)
     add_executable(test_mac_screen_ports
         tests/test_mac_screen_ports.mm
         src/platform/macos/screen/mac_apps_port.mm
+        src/platform/macos/screen/mac_display_topology.mm
         src/platform/macos/screen/mac_keep_awake_port.cpp
         src/platform/macos/screen/mac_picture_port.mm
         src/platform/macos/screen/mac_sound_port.mm
+        src/platform/macos/screen/mac_vdisplay.mm
     )
     set_source_files_properties(
         tests/test_mac_screen_ports.mm
         src/platform/macos/screen/mac_apps_port.mm
+        src/platform/macos/screen/mac_display_topology.mm
         src/platform/macos/screen/mac_picture_port.mm
         src/platform/macos/screen/mac_sound_port.mm
+        src/platform/macos/screen/mac_vdisplay.mm
         PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
     )
     target_include_directories(test_mac_screen_ports PRIVATE
@@ -2647,6 +2674,45 @@ if(APPLE)
         "-framework CoreGraphics"
     )
     add_test(NAME mac_screen_ports COMMAND test_mac_screen_ports)
+
+    add_executable(test_mac_vdisplay
+        tests/test_mac_vdisplay.mm
+        src/platform/macos/screen/mac_display_topology.mm
+        src/platform/macos/screen/mac_picture_port.mm
+        src/platform/macos/screen/mac_sound_port.mm
+        src/platform/macos/screen/mac_vdisplay.mm
+    )
+    set_source_files_properties(
+        tests/test_mac_vdisplay.mm
+        src/platform/macos/screen/mac_display_topology.mm
+        src/platform/macos/screen/mac_picture_port.mm
+        src/platform/macos/screen/mac_sound_port.mm
+        src/platform/macos/screen/mac_vdisplay.mm
+        PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
+    )
+    target_include_directories(test_mac_vdisplay PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/macos
+    )
+    satellite_test_target(test_mac_vdisplay)
+    satellite_link_opus(test_mac_vdisplay)
+    satellite_link_sodium(test_mac_vdisplay)
+    target_link_libraries(test_mac_vdisplay PRIVATE
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        Threads::Threads
+        "-framework AppKit"
+        "-framework Foundation"
+        "-framework CoreFoundation"
+        "-framework ScreenCaptureKit"
+        "-framework VideoToolbox"
+        "-framework CoreMedia"
+        "-framework CoreVideo"
+        "-framework CoreAudio"
+        "-framework AudioToolbox"
+        "-framework CoreGraphics"
+    )
+    add_test(NAME mac_vdisplay COMMAND test_mac_vdisplay)
 endif()
 
 # Exercises the Windows-only adapters that don't need a desktop session,

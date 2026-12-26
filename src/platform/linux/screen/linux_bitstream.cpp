@@ -453,9 +453,23 @@ bool isBaseLayerSps(VideoCodec codec, Unit unit) noexcept {
 
 } // namespace
 
-bool sanitizeAnnexB(VideoCodec codec, std::span<const uint8_t> annexB, std::vector<uint8_t>& out) {
+bool sanitizeAnnexB(VideoCodec codec, std::span<const uint8_t> annexB, std::vector<uint8_t>& out,
+                    ColorProfile colorProfile,
+                    std::optional<Hdr10MasteringMetadata> hdr10Metadata) {
     out.clear();
     if (annexB.empty()) return false;
+
+    if (codec == VideoCodec::Hevc && colorProfile == ColorProfile::Hdr10PqBt2020Limited) {
+        NormalizeOptions opts{};
+        opts.codec = VideoCodec::Hevc;
+        opts.inputFormat = BitstreamFormat::AnnexB;
+        opts.stripAudAndFiller = true;
+        opts.patchSps = true;
+        opts.colorProfile = ColorProfile::Hdr10PqBt2020Limited;
+        opts.hdr10Metadata = hdr10Metadata;
+        if (normalizeAccessUnit(annexB, opts, out) && !out.empty()) return true;
+        out.clear();
+    }
 
     Unit cursor = annexB;
     bool wroteAny = false;
@@ -569,11 +583,13 @@ std::vector<uint8_t> buildHevcVpsNal(const PackedHeaderParams& params) {
     w.u(3, 0); // vps_max_sub_layers_minus1
     w.u(1, 1); // vps_temporal_id_nesting_flag
     w.u(16, 0xFFFF);
-    // profile_tier_level (Main profile, progressive, levelIdc)
+    // profile_tier_level (Main = 1, Main10 = 2, progressive, levelIdc)
+    const uint32_t hevcProfileIdc = params.hdr10 ? 2U : 1U;
+    const uint64_t profileCompat = params.hdr10 ? 0x20000000ULL : 0x60000000ULL;
     w.u(2, 0); // general_profile_space
     w.u(1, 0); // general_tier_flag
-    w.u(5, 1); // general_profile_idc = Main
-    w.u(32, 0x60000000ULL);
+    w.u(5, hevcProfileIdc);
+    w.u(32, profileCompat);
     w.u(48, 0x900000000000ULL);
     w.u(8, params.levelIdc);
     w.u(1, 0); // vps_sub_layer_ordering_info_present_flag
@@ -605,11 +621,13 @@ std::vector<uint8_t> buildHevcSpsNal(const PackedHeaderParams& params) {
     w.u(4, 0); // sps_video_parameter_set_id
     w.u(3, 0); // sps_max_sub_layers_minus1
     w.u(1, 1); // sps_temporal_id_nesting_flag
-    // profile_tier_level (Main profile)
+    // profile_tier_level (Main = 1, Main10 = 2)
+    const uint32_t hevcProfileIdc = params.hdr10 ? 2U : 1U;
+    const uint64_t profileCompat = params.hdr10 ? 0x20000000ULL : 0x60000000ULL;
     w.u(2, 0);
     w.u(1, 0);
-    w.u(5, 1);
-    w.u(32, 0x60000000ULL);
+    w.u(5, hevcProfileIdc);
+    w.u(32, profileCompat);
     w.u(48, 0x900000000000ULL);
     w.u(8, params.levelIdc);
     w.ue(0); // sps_seq_parameter_set_id
@@ -624,10 +642,11 @@ std::vector<uint8_t> buildHevcSpsNal(const PackedHeaderParams& params) {
         w.ue(0);
         w.ue((alignedH - height) / 2U);
     }
-    w.ue(0);   // bit_depth_luma_minus8
-    w.ue(0);   // bit_depth_chroma_minus8
-    w.ue(4);   // log2_max_pic_order_cnt_lsb_minus4
-    w.u(1, 0); // sps_sub_layer_ordering_info_present_flag
+    const uint32_t bitDepthMinus8 = params.hdr10 ? 2U : 0U;
+    w.ue(bitDepthMinus8); // bit_depth_luma_minus8
+    w.ue(bitDepthMinus8); // bit_depth_chroma_minus8
+    w.ue(4);              // log2_max_pic_order_cnt_lsb_minus4
+    w.u(1, 0);            // sps_sub_layer_ordering_info_present_flag
     w.ue(refs);
     w.ue(0);   // sps_max_num_reorder_pics = 0
     w.ue(0);   // sps_max_latency_increase_plus1
@@ -652,9 +671,9 @@ std::vector<uint8_t> buildHevcSpsNal(const PackedHeaderParams& params) {
     w.u(3, 5); // video_format = unspecified
     w.u(1, 0); // video_full_range_flag = 0 (limited range)
     w.u(1, 1); // colour_description_present_flag
-    w.u(8, 1); // BT.709 primaries
-    w.u(8, 1); // BT.709 transfer
-    w.u(8, 1); // BT.709 matrix
+    w.u(8, params.hdr10 ? VUI_COLOUR_BT2020_PRIMARIES : VUI_COLOUR_BT709);
+    w.u(8, params.hdr10 ? VUI_TRANSFER_PQ_ST2084 : VUI_COLOUR_BT709);
+    w.u(8, params.hdr10 ? VUI_MATRIX_BT2020_NCL : VUI_COLOUR_BT709);
     w.u(1, 0); // chroma_loc_info_present_flag
     w.u(1, 0); // neutral_chroma_indication_flag
     w.u(1, 0); // field_seq_flag

@@ -4,6 +4,7 @@
 #include "core/bits.h"
 #include "core/checked_io.h"
 #include "core/mpsc_queue.h"
+#include "platform/linux/screen/dmabuf_fence.h"
 
 #include <fcntl.h>
 #include <poll.h>
@@ -147,6 +148,7 @@ constexpr uint32_t SPA_VIDEO_FORMAT_BGRA = 12U;
 constexpr uint32_t SPA_VIDEO_FORMAT_ARGB = 13U;
 constexpr uint32_t SPA_VIDEO_FORMAT_ABGR = 14U;
 constexpr uint32_t SPA_VIDEO_FORMAT_NV12 = 23U;
+constexpr uint32_t SPA_VIDEO_FORMAT_P010_LE = 62U;
 constexpr uint32_t SPA_VIDEO_FORMAT_XRGB_210LE = 65U;
 
 constexpr int PW_DIRECTION_INPUT = 0;
@@ -167,6 +169,7 @@ struct PipeWireApi {
     using ThreadLoopGetLoopFn = PwLoop* (*)(PwThreadLoop*);
     using ContextNewFn = PwContext* (*)(PwLoop*, PwProperties*, size_t);
     using ContextDestroyFn = void (*)(PwContext*);
+    using ContextConnectFn = PwCore* (*)(PwContext*, PwProperties*, size_t);
     using ContextConnectFdFn = PwCore* (*)(PwContext*, int, PwProperties*, size_t);
     using CoreDisconnectFn = int (*)(PwCore*);
     using PropertiesNewFn = PwProperties* (*)(const char*, ...);
@@ -189,6 +192,7 @@ struct PipeWireApi {
     ThreadLoopGetLoopFn threadLoopGetLoop = nullptr;
     ContextNewFn contextNew = nullptr;
     ContextDestroyFn contextDestroy = nullptr;
+    ContextConnectFn contextConnect = nullptr;
     ContextConnectFdFn contextConnectFd = nullptr;
     CoreDisconnectFn coreDisconnect = nullptr;
     PropertiesNewFn propertiesNew = nullptr;
@@ -215,6 +219,7 @@ struct PipeWireApi {
             lib.load("pw_thread_loop_get_loop", threadLoopGetLoop) &&
             lib.load("pw_context_new", contextNew) &&
             lib.load("pw_context_destroy", contextDestroy) &&
+            lib.load("pw_context_connect", contextConnect) &&
             lib.load("pw_context_connect_fd", contextConnectFd) &&
             lib.load("pw_core_disconnect", coreDisconnect) &&
             lib.load("pw_properties_new", propertiesNew) && lib.load("pw_stream_new", streamNew) &&
@@ -422,6 +427,8 @@ uint32_t spaVideoFormatToFourCc(uint32_t spaFormat) noexcept {
         return FOURCC_RGBA8888;
     case SPA_VIDEO_FORMAT_NV12:
         return FOURCC_NV12;
+    case SPA_VIDEO_FORMAT_P010_LE:
+        return FOURCC_P010;
     case SPA_VIDEO_FORMAT_XRGB_210LE:
         return FOURCC_XRGB2101010;
     default:
@@ -903,6 +910,7 @@ struct PortalPipeWireCapture::Impl {
             frame.sequence = self->sequence.fetch_add(1, std::memory_order_relaxed) + 1;
 
             if (d0.type == SPA_DATA_DMABUF && d0.fd >= 0) {
+                static_cast<void>(synchronizeDmaBufForRead(static_cast<int>(d0.fd)));
                 frame.isDmaBuf = true;
                 frame.numPlanes = std::min<uint32_t>(sb->nDatas, 4U);
                 for (uint32_t i = 0; i < frame.numPlanes; i++) {
@@ -1377,6 +1385,118 @@ PictureStartResult PortalPipeWireCapture::start(const CaptureCallbacks& callback
     impl_ = std::move(state);
     impl_->monitorThread = std::thread([this] { runSessionMonitor(); });
 
+    res.started = true;
+    res.reason = PictureReason::None;
+    return res;
+}
+
+PictureStartResult PortalPipeWireCapture::startWithDirectNode(uint32_t nodeId, uint32_t hintWidth,
+                                                              uint32_t hintHeight,
+                                                              const CaptureCallbacks& callbacks) {
+    stop();
+    PictureStartResult res;
+    res.stage = PictureStage::Capture;
+    if (nodeId == 0U) {
+        res.detail = "Invalid direct PipeWire node ID (0).";
+        return res;
+    }
+
+    auto state = std::make_unique<Impl>();
+    if (!state->pw.load()) {
+        res.detail = "libpipewire-0.3.so.0 could not be loaded.";
+        return res;
+    }
+    state->callbacks = callbacks;
+    state->preferDmaBuf = preferDmaBuf_;
+    state->format.width = hintWidth;
+    state->format.height = hintHeight;
+
+    ensurePipeWireInitialized(state->pw.init);
+    state->loop = state->pw.threadLoopNew("satellite-pw-vdisplay", nullptr);
+    if (state->loop == nullptr) {
+        res.detail = "Failed to create PipeWire thread loop.";
+        return res;
+    }
+    state->context = state->pw.contextNew(state->pw.threadLoopGetLoop(state->loop), nullptr, 0);
+    if (state->context == nullptr) {
+        state->pw.threadLoopDestroy(state->loop);
+        res.detail = "Failed to create PipeWire context.";
+        return res;
+    }
+    state->core = state->pw.contextConnect(state->context, nullptr, 0);
+    if (state->core == nullptr) {
+        state->pw.contextDestroy(state->context);
+        state->pw.threadLoopDestroy(state->loop);
+        res.detail = "Failed to connect to PipeWire daemon for virtual display node.";
+        return res;
+    }
+
+    PwProperties* const props = state->pw.propertiesNew("media.type", "Video", "media.category",
+                                                        "Capture", "media.role", "Screen", nullptr);
+    state->stream = state->pw.streamNew(state->core, "Satellite Virtual Display", props);
+    if (state->stream == nullptr) {
+        state->pw.coreDisconnect(state->core);
+        state->pw.contextDestroy(state->context);
+        state->pw.threadLoopDestroy(state->loop);
+        res.detail = "Failed to create PipeWire virtual display stream.";
+        return res;
+    }
+
+    state->returner = std::make_shared<PwBufferReturner>();
+    state->returner->pw = &state->pw;
+    state->returner->stream = state->stream;
+
+    state->events.stateChanged = &Impl::onStateChanged;
+    state->events.paramChanged = &Impl::onParamChanged;
+    state->events.removeBuffer = &Impl::onRemoveBuffer;
+    state->events.process = &Impl::onProcess;
+    state->pw.streamAddListener(state->stream, &state->streamListener, &state->events, state.get());
+
+    constexpr std::array<uint32_t, 7> FORMATS = {
+        SPA_VIDEO_FORMAT_BGRX,       SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_RGBX,
+        SPA_VIDEO_FORMAT_RGBA,       SPA_VIDEO_FORMAT_NV12, SPA_VIDEO_FORMAT_P010_LE,
+        SPA_VIDEO_FORMAT_XRGB_210LE,
+    };
+    constexpr std::array<uint64_t, 2> MODIFIERS = {DRM_MODIFIER_LINEAR, DRM_MODIFIER_INVALID};
+
+    PodWriter dmabufPod;
+    const size_t o1 = dmabufPod.beginObject(SPA_TYPE_OBJECT_FORMAT, SPA_PARAM_ENUM_FORMAT);
+    dmabufPod.addPropId(SPA_FORMAT_MEDIA_TYPE, SPA_MEDIA_TYPE_VIDEO);
+    dmabufPod.addPropId(SPA_FORMAT_MEDIA_SUBTYPE, SPA_MEDIA_SUBTYPE_RAW);
+    dmabufPod.addPropChoiceIds(SPA_FORMAT_VIDEO_FORMAT, FORMATS);
+    dmabufPod.addPropChoiceModifiers(SPA_FORMAT_VIDEO_MODIFIER, MODIFIERS);
+    dmabufPod.addPropChoiceRect(SPA_FORMAT_VIDEO_SIZE, hintWidth > 0 ? hintWidth : 1920,
+                                hintHeight > 0 ? hintHeight : 1080, 1, 1, 8192, 8192);
+    dmabufPod.addPropChoiceFraction(SPA_FORMAT_VIDEO_FRAMERATE, 60, 1, 0, 1, 500, 1);
+    dmabufPod.endObject(o1);
+
+    PodWriter shmPod;
+    const size_t o2 = shmPod.beginObject(SPA_TYPE_OBJECT_FORMAT, SPA_PARAM_ENUM_FORMAT);
+    shmPod.addPropId(SPA_FORMAT_MEDIA_TYPE, SPA_MEDIA_TYPE_VIDEO);
+    shmPod.addPropId(SPA_FORMAT_MEDIA_SUBTYPE, SPA_MEDIA_SUBTYPE_RAW);
+    shmPod.addPropChoiceIds(SPA_FORMAT_VIDEO_FORMAT, FORMATS);
+    shmPod.addPropChoiceRect(SPA_FORMAT_VIDEO_SIZE, hintWidth > 0 ? hintWidth : 1920,
+                             hintHeight > 0 ? hintHeight : 1080, 1, 1, 8192, 8192);
+    shmPod.addPropChoiceFraction(SPA_FORMAT_VIDEO_FRAMERATE, 60, 1, 0, 1, 500, 1);
+    shmPod.endObject(o2);
+
+    const SpaPod* params[2] = {dmabufPod.pod(), shmPod.pod()};
+    const uint32_t paramCount = preferDmaBuf_ ? 2U : 1U;
+    const SpaPod** const paramPtr = preferDmaBuf_ ? params : &params[1];
+    const int rc = state->pw.streamConnect(state->stream, PW_DIRECTION_INPUT, nodeId,
+                                           PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS,
+                                           paramPtr, paramCount);
+    if (rc < 0 || state->pw.threadLoopStart(state->loop) < 0) {
+        state->pw.streamDestroy(state->stream);
+        state->pw.coreDisconnect(state->core);
+        state->pw.contextDestroy(state->context);
+        state->pw.threadLoopDestroy(state->loop);
+        res.detail = "Failed to connect direct PipeWire virtual display stream.";
+        res.code = rc;
+        return res;
+    }
+
+    impl_ = std::move(state);
     res.started = true;
     res.reason = PictureReason::None;
     return res;

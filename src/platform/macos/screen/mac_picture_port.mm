@@ -7,6 +7,9 @@
 
 #include "adapters/screen/mac_bitstream.h"
 #include "adapters/screen/mac_pattern.h"
+#include "core/screen/display_strategy_policy.h"
+#include "core/screen/vdisplay_mode_policy.h"
+#include "core/screen/win_color_math.h"
 #include "core/tracked_mutex.h"
 #include "net/timed_wake.h"
 
@@ -102,13 +105,19 @@ void fillEncoders(const MacEncoderProbe& probe, HostScreen& screen) {
     const bool hasH264 = probe.usingSoftware ? probe.hasH264Software : probe.hasH264Hardware;
     const bool hasHevc = probe.usingSoftware ? probe.hasHevcSoftware : probe.hasHevcHardware;
     if (hasH264 && screen.encoderCount < HostScreen::MAX_ENCODERS) {
-        screen.encoders[screen.encoderCount++] = {VideoCodec::H264, H264_MAX_SIDE, H264_MAX_SIDE};
+        screen.encoders[screen.encoderCount++] = {VideoCodec::H264, H264_MAX_SIDE, H264_MAX_SIDE,
+                                                  false};
     }
     if (hasHevc && screen.encoderCount < HostScreen::MAX_ENCODERS) {
         const uint32_t maxW = probe.usingSoftware ? HEVC_SW_MAX_WIDTH : HEVC_HW_MAX_SIDE;
         const uint32_t maxH = probe.usingSoftware ? HEVC_SW_MAX_HEIGHT : HEVC_HW_MAX_SIDE;
-        screen.encoders[screen.encoderCount++] = {VideoCodec::Hevc, maxW, maxH};
+        const bool hdr10 = !probe.usingSoftware && probe.hasHevcMain10Hardware;
+        screen.encoders[screen.encoderCount++] = {VideoCodec::Hevc, maxW, maxH, hdr10};
     }
+}
+
+bool wantsHdr10Encode(const PictureStart& what) noexcept {
+    return what.video.hdr10 && what.video.codec == VideoCodec::Hevc && what.hdrMode != HdrMode::Sdr;
 }
 
 CMVideoCodecType toCmCodec(VideoCodec codec) noexcept {
@@ -169,6 +178,8 @@ void applyBitrate(VTCompressionSessionRef session, uint64_t bps, uint32_t fps) {
 
 struct VtCallbackContext {
     VideoCodec codec = VideoCodec::H264;
+    bool hdr10 = false;
+    Hdr10MasteringMetadata hdr10Meta{};
     dispatch_semaphore_t doneSem = nullptr;
     std::atomic<uint64_t> activeGen{0};
     std::atomic<bool> completed{false};
@@ -186,7 +197,8 @@ struct VtCallbackContext {
 };
 
 bool isSampleKeyframe(CMSampleBufferRef sampleBuffer) noexcept;
-bool extractEncodedSample(VideoCodec codec, CMSampleBufferRef sampleBuffer, bool isKeyframe,
+bool extractEncodedSample(VideoCodec codec, bool hdr10, const Hdr10MasteringMetadata& hdr10Meta,
+                          CMSampleBufferRef sampleBuffer, bool isKeyframe,
                           std::vector<uint8_t>& avccScratch, std::vector<uint8_t>& annexBOut);
 
 void vtOutputCallback(void* outputCallbackRefCon, void* sourceFrameRefCon, OSStatus status,
@@ -202,8 +214,8 @@ void vtOutputCallback(void* outputCallbackRefCon, void* sourceFrameRefCon, OSSta
     if (status == noErr && (infoFlags & kVTEncodeInfo_FrameDropped) == 0U &&
         sampleBuffer != nullptr) {
         ctx->isKeyframe = isSampleKeyframe(sampleBuffer);
-        ctx->gotBytes = extractEncodedSample(ctx->codec, sampleBuffer, ctx->isKeyframe,
-                                             ctx->avccScratch, ctx->annexB);
+        ctx->gotBytes = extractEncodedSample(ctx->codec, ctx->hdr10, ctx->hdr10Meta, sampleBuffer,
+                                             ctx->isKeyframe, ctx->avccScratch, ctx->annexB);
     }
     ctx->completed.store(true, std::memory_order_release);
     dispatch_semaphore_signal(ctx->doneSem);
@@ -212,20 +224,27 @@ void vtOutputCallback(void* outputCallbackRefCon, void* sourceFrameRefCon, OSSta
 struct VtSessionHandle {
     VTCompressionSessionRef session = nullptr;
     bool usingSoftware = false;
+    bool hdr10Active = false;
     OSStatus lastStatus = noErr;
 };
 
 VtSessionHandle createVtSession(const PictureStart& what, MacEncoderMode mode,
                                 VtCallbackContext* cbCtx) {
     VtSessionHandle out;
-    if (cbCtx != nullptr) cbCtx->codec = what.video.codec;
+    const bool useHdr10 = wantsHdr10Encode(what);
+    if (cbCtx != nullptr) {
+        cbCtx->codec = what.video.codec;
+        cbCtx->hdr10 = useHdr10;
+        cbCtx->hdr10Meta = Hdr10MasteringMetadata{};
+    }
     const CMVideoCodecType codec = toCmCodec(what.video.codec);
     const auto width = static_cast<int32_t>(what.video.width);
     const auto height = static_cast<int32_t>(what.video.height);
+    const OSType pixelFmt = useHdr10 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                                     : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 
     NSDictionary* const srcAttrs = @{
-        (__bridge NSString*)
-        kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+        (__bridge NSString*)kCVPixelBufferPixelFormatTypeKey : @(pixelFmt),
         (__bridge NSString*)kCVPixelBufferWidthKey : @(width),
         (__bridge NSString*)kCVPixelBufferHeightKey : @(height),
         (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey : @{},
@@ -277,16 +296,21 @@ VtSessionHandle createVtSession(const PictureStart& what, MacEncoderMode mode,
     setVtInt64(out.session, kVTCompressionPropertyKey_ExpectedFrameRate,
                static_cast<int64_t>(std::max(what.video.fps, 1U)));
 
-    const OSStatus p1 = VTSessionSetProperty(out.session, kVTCompressionPropertyKey_ColorPrimaries,
-                                             kCVImageBufferColorPrimaries_ITU_R_709_2);
+    const CFStringRef primaries = useHdr10 ? kCVImageBufferColorPrimaries_ITU_R_2020
+                                           : kCVImageBufferColorPrimaries_ITU_R_709_2;
+    const CFStringRef transfer = useHdr10 ? kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ
+                                          : kCVImageBufferTransferFunction_ITU_R_709_2;
+    const CFStringRef matrix =
+        useHdr10 ? kCVImageBufferYCbCrMatrix_ITU_R_2020 : kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+    const OSStatus p1 =
+        VTSessionSetProperty(out.session, kVTCompressionPropertyKey_ColorPrimaries, primaries);
     const OSStatus p2 =
-        VTSessionSetProperty(out.session, kVTCompressionPropertyKey_TransferFunction,
-                             kCVImageBufferTransferFunction_ITU_R_709_2);
-    const OSStatus p3 = VTSessionSetProperty(out.session, kVTCompressionPropertyKey_YCbCrMatrix,
-                                             kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+        VTSessionSetProperty(out.session, kVTCompressionPropertyKey_TransferFunction, transfer);
+    const OSStatus p3 =
+        VTSessionSetProperty(out.session, kVTCompressionPropertyKey_YCbCrMatrix, matrix);
     if (p1 == kVTPropertyNotSupportedErr && p2 == kVTPropertyNotSupportedErr &&
         p3 == kVTPropertyNotSupportedErr) {
-        // Software encoders may omit color property overrides; stream still encodes NV12 BT.709.
+        // Software encoders may omit color property overrides; bitstream VUI carries color tags.
     }
 
     if (what.video.codec == VideoCodec::H264) {
@@ -296,6 +320,12 @@ VtSessionHandle createVtSession(const PictureStart& what, MacEncoderMode mode,
         const OSStatus entSt = VTSessionSetProperty(
             out.session, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CABAC);
         if (profSt == kVTPropertyNotSupportedErr && entSt == kVTPropertyNotSupportedErr) {}
+    } else if (useHdr10) {
+        const OSStatus profSt =
+            VTSessionSetProperty(out.session, kVTCompressionPropertyKey_ProfileLevel,
+                                 kVTProfileLevel_HEVC_Main10_AutoLevel);
+        out.hdr10Active = (profSt == noErr);
+        if (cbCtx != nullptr) cbCtx->hdr10 = out.hdr10Active;
     } else {
         const OSStatus profSt =
             VTSessionSetProperty(out.session, kVTCompressionPropertyKey_ProfileLevel,
@@ -313,13 +343,14 @@ VtSessionHandle createVtSession(const PictureStart& what, MacEncoderMode mode,
     return out;
 }
 
-CVPixelBufferPoolRef createPatternPool(uint32_t width, uint32_t height) {
+CVPixelBufferPoolRef createPatternPool(uint32_t width, uint32_t height, bool hdr10) {
+    const OSType pixelFmt = hdr10 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                                  : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     NSDictionary* const poolAttrs = @{
         (__bridge NSString*)kCVPixelBufferPoolMinimumBufferCountKey : @4,
     };
     NSDictionary* const pbAttrs = @{
-        (__bridge NSString*)
-        kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+        (__bridge NSString*)kCVPixelBufferPixelFormatTypeKey : @(pixelFmt),
         (__bridge NSString*)kCVPixelBufferWidthKey : @(width),
         (__bridge NSString*)kCVPixelBufferHeightKey : @(height),
         (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey : @{},
@@ -332,7 +363,7 @@ CVPixelBufferPoolRef createPatternPool(uint32_t width, uint32_t height) {
 }
 
 CVPixelBufferRef renderPooledPatternFrame(CVPixelBufferPoolRef pool,
-                                          const PatternRenderParams& params) {
+                                          const PatternRenderParams& params, bool hdr10) {
     if (pool == nullptr) return nullptr;
     CVPixelBufferRef pb = nullptr;
     if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb) != kCVReturnSuccess ||
@@ -340,24 +371,62 @@ CVPixelBufferRef renderPooledPatternFrame(CVPixelBufferPoolRef pool,
         return nullptr;
     }
     CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey,
-                          kCVImageBufferColorPrimaries_ITU_R_709_2,
+                          hdr10 ? kCVImageBufferColorPrimaries_ITU_R_2020
+                                : kCVImageBufferColorPrimaries_ITU_R_709_2,
                           kCVAttachmentMode_ShouldPropagate);
     CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey,
-                          kCVImageBufferTransferFunction_ITU_R_709_2,
+                          hdr10 ? kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ
+                                : kCVImageBufferTransferFunction_ITU_R_709_2,
                           kCVAttachmentMode_ShouldPropagate);
-    CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+    CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey,
+                          hdr10 ? kCVImageBufferYCbCrMatrix_ITU_R_2020
+                                : kCVImageBufferYCbCrMatrix_ITU_R_709_2,
                           kCVAttachmentMode_ShouldPropagate);
 
     if (CVPixelBufferLockBaseAddress(pb, 0U) != kCVReturnSuccess) {
         CVPixelBufferRelease(pb);
         return nullptr;
     }
-    Nv12Surface surface;
-    surface.yPlane = static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 0U));
-    surface.yStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0U);
-    surface.uvPlane = static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 1U));
-    surface.uvStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1U);
-    const bool rendered = renderPatternNv12(params, surface);
+    bool rendered = false;
+    if (!hdr10) {
+        Nv12Surface surface;
+        surface.yPlane = static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 0U));
+        surface.yStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0U);
+        surface.uvPlane = static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 1U));
+        surface.uvStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1U);
+        rendered = renderPatternNv12(params, surface);
+    } else {
+        auto* const yBytes = static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 0U));
+        const size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0U);
+        auto* const uvBytes = static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 1U));
+        const size_t uvStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1U);
+        if (yBytes != nullptr && uvBytes != nullptr && params.width >= 2U && params.height >= 2U) {
+            const uint32_t barShift =
+                static_cast<uint32_t>((params.frameIndex * 16U) % std::max(params.width, 1U));
+            for (uint32_t y = 0U; y < params.height; ++y) {
+                auto* const yRow = reinterpret_cast<uint16_t*>(yBytes + size_t{y} * yStride);
+                for (uint32_t x = 0U; x < params.width; ++x) {
+                    const uint32_t band = (((x + barShift) * 8U) / params.width) & 7U;
+                    // 10-bit PQ BT.2020 limited luma steps (64..940) shifted into P010 MSBs.
+                    const auto y10 = static_cast<uint16_t>(64U + band * 120U);
+                    yRow[x] = static_cast<uint16_t>(y10 << 6U);
+                }
+            }
+            const uint32_t uvH = params.height / 2U;
+            const uint32_t uvW = params.width / 2U;
+            for (uint32_t cy = 0U; cy < uvH; ++cy) {
+                auto* const uvRow = reinterpret_cast<uint16_t*>(uvBytes + size_t{cy} * uvStride);
+                for (uint32_t cx = 0U; cx < uvW; ++cx) {
+                    const uint32_t band = (((cx * 2U + barShift) * 8U) / params.width) & 7U;
+                    const auto u10 = static_cast<uint16_t>(band % 2U == 0U ? 512U : 448U);
+                    const auto v10 = static_cast<uint16_t>(band % 3U == 0U ? 576U : 512U);
+                    uvRow[size_t{cx} * 2U] = static_cast<uint16_t>(u10 << 6U);
+                    uvRow[size_t{cx} * 2U + 1U] = static_cast<uint16_t>(v10 << 6U);
+                }
+            }
+            rendered = true;
+        }
+    }
     CVPixelBufferUnlockBaseAddress(pb, 0U);
     if (!rendered) {
         CVPixelBufferRelease(pb);
@@ -430,7 +499,8 @@ bool isSampleKeyframe(CMSampleBufferRef sampleBuffer) noexcept {
     return notSync == nullptr || CFBooleanGetValue(notSync) == 0;
 }
 
-bool extractEncodedSample(VideoCodec codec, CMSampleBufferRef sampleBuffer, bool isKeyframe,
+bool extractEncodedSample(VideoCodec codec, bool hdr10, const Hdr10MasteringMetadata& hdr10Meta,
+                          CMSampleBufferRef sampleBuffer, bool isKeyframe,
                           std::vector<uint8_t>& avccScratch, std::vector<uint8_t>& annexBOut) {
     CMFormatDescriptionRef const fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
     CMBlockBufferRef const block = CMSampleBufferGetDataBuffer(sampleBuffer);
@@ -479,10 +549,17 @@ bool extractEncodedSample(VideoCodec codec, CMSampleBufferRef sampleBuffer, bool
         return false;
     }
 
+    const ColorProfile profile = (codec == VideoCodec::Hevc && hdr10)
+                                     ? ColorProfile::Hdr10PqBt2020Limited
+                                     : ColorProfile::SdrBt709Limited;
+    const std::optional<Hdr10MasteringMetadata> seiMeta =
+        (profile == ColorProfile::Hdr10PqBt2020Limited)
+            ? std::optional<Hdr10MasteringMetadata>{hdr10Meta}
+            : std::nullopt;
     return convertLengthPrefixedToAnnexB(
         codec, avccScratch, static_cast<uint32_t>(nalLenSize),
-        std::span<const std::span<const uint8_t>>(params.data(), paramCount), isKeyframe,
-        annexBOut);
+        std::span<const std::span<const uint8_t>>(params.data(), paramCount), isKeyframe, annexBOut,
+        profile, seiMeta);
 }
 
 uint64_t effectiveOrderBitrate(const PictureOrder& order, uint32_t fps,
@@ -605,6 +682,7 @@ MacEncoderProbe probeMacVideoEncoders(MacEncoderMode mode) {
 
     const bool hasAnyHw = probe.hasH264Hardware || probe.hasHevcHardware;
     const bool hasAnySw = probe.hasH264Software || probe.hasHevcSoftware;
+    probe.hasHevcMain10Hardware = probe.hasHevcHardware && isAppleSiliconMac();
     if (mode == MacEncoderMode::HardwarePreferred && hasAnyHw) {
         probe.usingSoftware = false;
         probe.encoderName = chipDisplayName();
@@ -620,6 +698,8 @@ bool preflightMacScreenCaptureAccess() noexcept { return CGPreflightScreenCaptur
 struct MacPicturePort::Impl {
     const MacPictureSource source;
     const MacEncoderMode encoderMode;
+    std::shared_ptr<MacVirtualDisplayPort> vdisplay;
+    std::shared_ptr<MacDisplayTopologyPort> topology;
 
     std::mutex callbackMutex;
     std::function<void()> changed;
@@ -637,11 +717,17 @@ struct MacPicturePort::Impl {
     std::unique_ptr<VtCallbackContext> vtCtx;
     VTCompressionSessionRef vtSession = nullptr;
     bool vtUsingSoftware = false;
+    bool activeHdr10 = false;
+    bool ownsVirtualDisplay = false;
     CVPixelBufferPoolRef patternPool = nullptr;
     std::thread encodeThread;
     PictureStart activeStart;
 
-    Impl(MacPictureSource src, MacEncoderMode mode) : source(src), encoderMode(mode) {}
+    Impl(MacPictureSource src, MacEncoderMode mode, std::shared_ptr<MacVirtualDisplayPort> vd,
+         std::shared_ptr<MacDisplayTopologyPort> topo)
+        : source(src), encoderMode(mode),
+          vdisplay(vd ? std::move(vd) : std::make_shared<MacVirtualDisplayPort>()),
+          topology(topo ? std::move(topo) : std::make_shared<MacDisplayTopologyPort>(vdisplay)) {}
 
     void signalChanged() {
         std::function<void()> cb;
@@ -703,61 +789,144 @@ struct MacPicturePort::Impl {
             CVPixelBufferPoolRelease(patternPool);
             patternPool = nullptr;
         }
+        if (ownsVirtualDisplay && vdisplay) {
+            vdisplay->stopVirtualDisplay();
+            ownsVirtualDisplay = false;
+        }
+        activeHdr10 = false;
         mailbox.reset();
     }
 
-    PictureStartResult startDisplayCapture(const PictureStart& what) {
+    PictureStartResult startDisplayCapture(const PictureStart& what, bool useHdr10) {
         @autoreleasepool {
             if (!preflightMacScreenCaptureAccess()) {
                 return {false, PictureStage::Capture, PictureReason::NotPermitted,
                         "screen recording permission not granted", 0};
             }
 
-            const CGDirectDisplayID mainDisplayId = CGMainDisplayID();
-            if (mainDisplayId == kCGNullDirectDisplay) {
+            CGDirectDisplayID desiredDisplayId = kCGNullDirectDisplay;
+            const VirtualDisplayDriverInfo vdInfo =
+                vdisplay ? vdisplay->probeDriver() : VirtualDisplayDriverInfo{};
+            const bool wantVirtual =
+                what.displayStrategy == DisplayStrategy::VirtualCapture ||
+                (what.displayStrategy == DisplayStrategy::Auto && vdInfo.installed);
+
+            if (wantVirtual && vdisplay) {
+                VirtualDisplayStartSpec vspec;
+                vspec.strategy = what.displayStrategy;
+                vspec.clientIdentitySlot = what.clientIdentitySlot;
+                vspec.clientSerial = vdisplayEdidSerial(what.clientIdentitySlot);
+                vspec.cursorSeparate = what.cursorChannel;
+
+                VirtualDisplayModeRequest mreq;
+                mreq.platform = HostPlatform::MacOS;
+                mreq.driverId = VirtualDisplayDriverId::CgVirtualDisplay;
+                mreq.macMaxRefreshHz =
+                    vdInfo.maxRefreshHz > 0U ? vdInfo.maxRefreshHz : VDISPLAY_MAC_DEFAULT_MAX_HZ;
+                mreq.viewerDisplayWidth = what.video.width;
+                mreq.viewerDisplayHeight = what.video.height;
+                mreq.viewerDisplayRefreshHz = what.video.fps;
+                mreq.viewerCodecMaxWidth = what.video.width;
+                mreq.viewerCodecMaxHeight = what.video.height;
+                mreq.viewerCodecMaxFps = what.video.fps;
+                mreq.hostEncoderMaxWidth = HEVC_HW_MAX_SIDE;
+                mreq.hostEncoderMaxHeight = HEVC_HW_MAX_SIDE;
+                mreq.hostEncoderMaxFps = mreq.macMaxRefreshHz;
+                mreq.refreshMultiplier = what.refreshMultiplier;
+                mreq.hdr10Requested = useHdr10;
+                mreq.hdr10Supported = isAppleSiliconMac();
+                vspec.mode = computeVirtualDisplayMode(mreq);
+
+                std::string vdErr;
+                const VirtualDisplayState vdState = vdisplay->startVirtualDisplay(vspec, vdErr);
+                if (vdState.active && vdisplay->activeDisplayId() != kCGNullDirectDisplay) {
+                    desiredDisplayId = vdisplay->activeDisplayId();
+                    ownsVirtualDisplay = true;
+                } else if (what.displayStrategy == DisplayStrategy::VirtualCapture) {
+                    return {false, PictureStage::Capture, PictureReason::GraphicsFailed,
+                            vdErr.empty() ? "CGVirtualDisplay failed to start" : vdErr, 0};
+                }
+            }
+
+            if (desiredDisplayId == kCGNullDirectDisplay && !what.physicalDisplayId.empty()) {
+                if (const std::optional<uint32_t> resolved =
+                        findMacDisplayByOpaqueId(what.physicalDisplayId)) {
+                    desiredDisplayId = static_cast<CGDirectDisplayID>(*resolved);
+                }
+            }
+            if (desiredDisplayId == kCGNullDirectDisplay) { desiredDisplayId = CGMainDisplayID(); }
+            if (desiredDisplayId == kCGNullDirectDisplay) {
+                if (ownsVirtualDisplay && vdisplay) {
+                    vdisplay->stopVirtualDisplay();
+                    ownsVirtualDisplay = false;
+                }
                 return {false, PictureStage::Capture, PictureReason::NoDisplay,
                         "no active display found", 0};
             }
 
-            __block SCShareableContent* content = nil;
-            __block NSError* contentError = nil;
-            dispatch_semaphore_t contentSem = dispatch_semaphore_create(0);
-            [SCShareableContent
-                getShareableContentExcludingDesktopWindows:NO
-                                       onScreenWindowsOnly:YES
-                                         completionHandler:^(SCShareableContent* found,
-                                                             NSError* err) {
-                                           content = found;
-                                           contentError = err;
-                                           dispatch_semaphore_signal(contentSem);
-                                         }];
-            const dispatch_time_t contentDeadline =
-                dispatch_time(DISPATCH_TIME_NOW, CAPTURE_SETUP_WAIT_SEC * NSEC_PER_SEC);
-            if (dispatch_semaphore_wait(contentSem, contentDeadline) != 0) {
-                return {false, PictureStage::Capture, PictureReason::GraphicsFailed,
-                        "ScreenCaptureKit shareable content timed out", 0};
+            SCDisplay* targetDisplay = nil;
+            const int maxAttempts = ownsVirtualDisplay ? 10 : 1;
+            int64_t lastContentErr = 0;
+            bool contentFailed = false;
+            for (int attempt = 0; attempt < maxAttempts && targetDisplay == nil; ++attempt) {
+                __block SCShareableContent* content = nil;
+                __block NSError* contentError = nil;
+                dispatch_semaphore_t contentSem = dispatch_semaphore_create(0);
+                [SCShareableContent
+                    getShareableContentExcludingDesktopWindows:NO
+                                           onScreenWindowsOnly:YES
+                                             completionHandler:^(SCShareableContent* found,
+                                                                 NSError* err) {
+                                               content = found;
+                                               contentError = err;
+                                               dispatch_semaphore_signal(contentSem);
+                                             }];
+                const dispatch_time_t contentDeadline =
+                    dispatch_time(DISPATCH_TIME_NOW, CAPTURE_SETUP_WAIT_SEC * NSEC_PER_SEC);
+                if (dispatch_semaphore_wait(contentSem, contentDeadline) != 0) {
+                    if (ownsVirtualDisplay && vdisplay) {
+                        vdisplay->stopVirtualDisplay();
+                        ownsVirtualDisplay = false;
+                    }
+                    return {false, PictureStage::Capture, PictureReason::GraphicsFailed,
+                            "ScreenCaptureKit shareable content timed out", 0};
+                }
+                if (contentError != nil || content == nil) {
+                    lastContentErr =
+                        contentError != nil ? static_cast<int64_t>(contentError.code) : 0;
+                    contentFailed = true;
+                    break;
+                }
+                for (SCDisplay* disp in content.displays) {
+                    if (disp.displayID == desiredDisplayId) {
+                        targetDisplay = disp;
+                        break;
+                    }
+                }
+                if (targetDisplay == nil && !ownsVirtualDisplay && content.displays.count > 0U) {
+                    targetDisplay = content.displays.firstObject;
+                }
+                if (targetDisplay == nil && attempt + 1 < maxAttempts) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
             }
-            if (contentError != nil || content == nil) {
-                const int64_t errCode =
-                    contentError != nil ? static_cast<int64_t>(contentError.code) : 0;
+
+            if (contentFailed) {
+                if (ownsVirtualDisplay && vdisplay) {
+                    vdisplay->stopVirtualDisplay();
+                    ownsVirtualDisplay = false;
+                }
                 const PictureReason reason = preflightMacScreenCaptureAccess()
                                                  ? PictureReason::GraphicsFailed
                                                  : PictureReason::NotPermitted;
                 return {false, PictureStage::Capture, reason,
-                        "ScreenCaptureKit shareable content failed", errCode};
-            }
-
-            SCDisplay* targetDisplay = nil;
-            for (SCDisplay* disp in content.displays) {
-                if (disp.displayID == mainDisplayId) {
-                    targetDisplay = disp;
-                    break;
-                }
-            }
-            if (targetDisplay == nil && content.displays.count > 0U) {
-                targetDisplay = content.displays.firstObject;
+                        "ScreenCaptureKit shareable content failed", lastContentErr};
             }
             if (targetDisplay == nil) {
+                if (ownsVirtualDisplay && vdisplay) {
+                    vdisplay->stopVirtualDisplay();
+                    ownsVirtualDisplay = false;
+                }
                 return {false, PictureStage::Capture, PictureReason::NoDisplay,
                         "no shareable display found", 0};
             }
@@ -767,16 +936,27 @@ struct MacPicturePort::Impl {
             SCStreamConfiguration* const cfg = [[SCStreamConfiguration alloc] init];
             cfg.width = what.video.width;
             cfg.height = what.video.height;
-            cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-            cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
-            cfg.colorSpaceName = kCGColorSpaceITUR_709;
-            cfg.showsCursor = YES;
+            if (useHdr10) {
+                cfg.pixelFormat = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+                cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020;
+                cfg.colorSpaceName = kCGColorSpaceITUR_2100_PQ;
+                if (@available(macOS 15.0, *)) {
+                    cfg.captureDynamicRange = SCCaptureDynamicRangeHDRCanonicalDisplay;
+                }
+            } else {
+                cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+                cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+                cfg.colorSpaceName = kCGColorSpaceITUR_709;
+                if (@available(macOS 15.0, *)) {
+                    cfg.captureDynamicRange = SCCaptureDynamicRangeSDR;
+                }
+            }
+            cfg.showsCursor = what.cursorChannel ? NO : YES;
             cfg.scalesToFit = YES;
             cfg.queueDepth = 2;
             cfg.minimumFrameInterval =
                 CMTimeMake(1, static_cast<int32_t>(std::max(what.video.fps, 1U)));
             cfg.capturesAudio = NO;
-            if (@available(macOS 15.0, *)) { cfg.captureDynamicRange = SCCaptureDynamicRangeSDR; }
 
             auto box = std::make_shared<FrameMailbox>();
             box->wake = wake.get();
@@ -853,7 +1033,8 @@ struct MacPicturePort::Impl {
         if (source == MacPictureSource::Pattern) {
             ++patternIndex;
             lastBuffer = renderPooledPatternFrame(
-                patternPool, {what.video.width, what.video.height, patternIndex, 0ULL, fps});
+                patternPool, {what.video.width, what.video.height, patternIndex, 0ULL, fps},
+                activeHdr10);
             lastBufferOwned = (lastBuffer != nullptr);
             lastCapturedAt = patternStart;
             fresh = (lastBuffer != nullptr);
@@ -871,8 +1052,9 @@ struct MacPicturePort::Impl {
                                                                                       patternStart)
                                     .count());
                             CVPixelBufferRef const nextBuf = renderPooledPatternFrame(
-                                patternPool, {what.video.width, what.video.height, patternIndex,
-                                              elapsedMs, fps});
+                                patternPool,
+                                {what.video.width, what.video.height, patternIndex, elapsedMs, fps},
+                                activeHdr10);
                             if (nextBuf != nullptr) {
                                 if (lastBuffer != nullptr && lastBufferOwned) {
                                     CVPixelBufferRelease(lastBuffer);
@@ -1003,6 +1185,7 @@ struct MacPicturePort::Impl {
                             if (rebuilt.session != nullptr) {
                                 vtSession = rebuilt.session;
                                 vtUsingSoftware = rebuilt.usingSoftware;
+                                activeHdr10 = rebuilt.hdr10Active;
                                 currentBps = what.bitsPerSecond;
                                 applyBitrate(vtSession, desiredBps, fps);
                                 currentBps = desiredBps;
@@ -1049,7 +1232,7 @@ struct MacPicturePort::Impl {
                     pic.capturedAt = lastCapturedAt;
                     pic.captureWaitUs = captureWaitUs;
                     pic.encodeUs = encodeUs;
-                    pic.hdr10 = what.video.hdr10;
+                    pic.hdr10 = activeHdr10;
                     sink->onPicture(pic);
                     fresh = false;
                     continue;
@@ -1072,8 +1255,11 @@ struct MacPicturePort::Impl {
     }
 };
 
-MacPicturePort::MacPicturePort(MacPictureSource source, MacEncoderMode encoderMode)
-    : impl_(std::make_shared<Impl>(source, encoderMode)) {}
+MacPicturePort::MacPicturePort(MacPictureSource source, MacEncoderMode encoderMode,
+                               std::shared_ptr<MacVirtualDisplayPort> vdisplay,
+                               std::shared_ptr<MacDisplayTopologyPort> topology)
+    : impl_(std::make_shared<Impl>(source, encoderMode, std::move(vdisplay), std::move(topology))) {
+}
 
 MacPicturePort::~MacPicturePort() {
     impl_->unregisterDisplayCallback();
@@ -1083,11 +1269,15 @@ MacPicturePort::~MacPicturePort() {
 PictureSupport MacPicturePort::support() {
     PictureSupport out;
     out.maxReferenceDistance = 1U;
+    out.blankPhysicalSupported = false;
+    out.physicalMonitorsBlanked = false;
 
     const MacEncoderProbe probe = probeMacVideoEncoders(impl_->encoderMode);
     fillEncoders(probe, out.screen);
     out.encoderName = probe.encoderName;
     out.softwareEncoder = probe.usingSoftware;
+    out.hdr10Supported = !probe.usingSoftware && probe.hasHevcMain10Hardware;
+    out.screen.hdr10 = out.hdr10Supported;
     if (out.screen.encoderCount == 0U) {
         out.reason = PictureReason::NoEncoder;
         out.detail = "no VideoToolbox H.264 or HEVC encoder found";
@@ -1101,6 +1291,9 @@ PictureSupport MacPicturePort::support() {
         out.screen.refreshHz = PATTERN_FPS;
         return out;
     }
+
+    if (impl_->vdisplay) out.virtualDisplayDriver = impl_->vdisplay->probeDriver();
+    if (impl_->topology) out.displays = impl_->topology->listDisplays();
 
     const DisplayGeometry display = queryMainDisplayGeometry();
     if (!display.found) {
@@ -1129,11 +1322,12 @@ PictureStartResult MacPicturePort::start(const PictureStart& what, IPictureSink&
                 "invalid video dimensions or frame rate", 0};
     }
 
+    const bool useHdr10 = wantsHdr10Encode(what);
     if (impl_->source == MacPictureSource::Display) {
-        const PictureStartResult cap = impl_->startDisplayCapture(what);
+        const PictureStartResult cap = impl_->startDisplayCapture(what, useHdr10);
         if (!cap.started) return cap;
     } else {
-        impl_->patternPool = createPatternPool(what.video.width, what.video.height);
+        impl_->patternPool = createPatternPool(what.video.width, what.video.height, useHdr10);
         if (impl_->patternPool == nullptr) {
             return {false, PictureStage::Capture, PictureReason::GraphicsFailed,
                     "CVPixelBufferPoolCreate failed", 0};
@@ -1152,6 +1346,7 @@ PictureStartResult MacPicturePort::start(const PictureStart& what, IPictureSink&
     }
     impl_->vtSession = vt.session;
     impl_->vtUsingSoftware = vt.usingSoftware;
+    impl_->activeHdr10 = vt.hdr10Active;
     impl_->stopping.store(false, std::memory_order_release);
 
     impl_->activeStart = what;

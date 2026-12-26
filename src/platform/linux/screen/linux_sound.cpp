@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "platform/linux/screen/linux_sound.h"
 
+#include "core/screen/linux_vdisplay_policy.h"
 #include "core/spsc_ring.h"
 #include "core/tracked_mutex.h"
 #include "net/timed_wake.h"
@@ -714,7 +715,11 @@ struct LinuxSoundPort::Impl {
     }
 };
 
-LinuxSoundPort::LinuxSoundPort() = default;
+LinuxSoundPort::LinuxSoundPort() {
+    std::string ignoredErr;
+    static_cast<void>(virtualSink_.recoverFromDirtyJournalOnStartup(ignoredErr));
+}
+
 LinuxSoundPort::~LinuxSoundPort() {
     stopWatcher();
     LinuxSoundPort::stop();
@@ -894,9 +899,24 @@ LinuxSoundProbe LinuxSoundPort::probeBackends() const {
     return probe;
 }
 
-SoundSupport LinuxSoundPort::support() { return selectLinuxSound(probeBackends()).support; }
+SoundSupport LinuxSoundPort::support() {
+    const LinuxSoundProbe probe = probeBackends();
+    SoundSupport sup = selectLinuxSound(probe).support;
+    const bool pwReachable = probe.pipeWireLibAvailable && probe.pipeWireDaemonReachable;
+    sup.virtualSinkSupported = pwReachable;
+    sup.virtualSinkAvailable = pwReachable && sup.reason == SoundReason::None;
+    sup.muteBreaksLoopback = false;
+    sup.periodMs = LINUX_PW_VIRTUAL_SINK_PERIOD_MS;
+    sup.strategyActive =
+        virtualSink_.active()
+            ? SoundStrategy::VirtualSink
+            : (sup.virtualSinkAvailable ? activeStrategy_.load(std::memory_order_acquire)
+                                        : SoundStrategy::LoopbackShared);
+    return sup;
+}
 
-bool LinuxSoundPort::startPipeWire(ISoundSink& sink, std::string& errDetail, int64_t& errCode) {
+bool LinuxSoundPort::startPipeWire(ISoundSink& sink, const std::string& targetSinkName,
+                                   std::string& errDetail, int64_t& errCode) {
     auto st = std::make_unique<Impl>();
     if (!st->pw.load()) {
         errDetail = "libpipewire-0.3.so.0 unavailable.";
@@ -925,9 +945,18 @@ bool LinuxSoundPort::startPipeWire(ISoundSink& sink, std::string& errDetail, int
         return false;
     }
 
-    PwProperties* const props = st->pw.propertiesNew(
-        "media.type", "Audio", "media.category", "Capture", "media.role", "Screen",
-        "stream.capture.sink", "true", "node.latency", "240/48000", nullptr);
+    PwProperties* props = nullptr;
+    if (!targetSinkName.empty()) {
+        props = st->pw.propertiesNew("media.type", "Audio", "media.category", "Capture",
+                                     "media.role", "Screen", "stream.capture.sink", "true",
+                                     "target.object", targetSinkName.c_str(), "node.force-quantum",
+                                     "240", "node.latency", "240/48000", nullptr);
+    } else {
+        props =
+            st->pw.propertiesNew("media.type", "Audio", "media.category", "Capture", "media.role",
+                                 "Screen", "stream.capture.sink", "true", "node.force-quantum",
+                                 "240", "node.latency", "240/48000", nullptr);
+    }
     st->pwStream = st->pw.streamNew(st->pwCore, "Satellite Sound", props);
     if (st->pwStream == nullptr) {
         st->pw.coreDisconnect(st->pwCore);
@@ -1068,9 +1097,14 @@ bool LinuxSoundPort::startPulseAudio(ISoundSink& sink, std::string& errDetail, i
 }
 
 SoundStartResult LinuxSoundPort::start(ISoundSink& sink) {
+    return start(SoundStart{SoundStrategy::Auto}, sink);
+}
+
+SoundStartResult LinuxSoundPort::start(const SoundStart& what, ISoundSink& sink) {
     stop();
     SoundStartResult res;
-    const LinuxSoundDecision dec = selectLinuxSound(probeBackends());
+    const LinuxSoundProbe probe = probeBackends();
+    const LinuxSoundDecision dec = selectLinuxSound(probe);
     if (dec.support.reason != SoundReason::None) {
         res.started = false;
         res.reason = dec.support.reason;
@@ -1078,14 +1112,44 @@ SoundStartResult LinuxSoundPort::start(ISoundSink& sink) {
         return res;
     }
 
+    const bool pwReachable = probe.pipeWireLibAvailable && probe.pipeWireDaemonReachable;
+    const bool paReachable = probe.pulseLibAvailable && probe.pulseDaemonReachable;
+    const LinuxAudioStrategyDecision stratDec =
+        selectLinuxAudioStrategy(what.strategy, pwReachable, paReachable);
+
     std::string detail;
     int64_t code = 0;
-    if (dec.backend == LinuxSoundBackend::PipeWire && startPipeWire(sink, detail, code)) {
+    if (stratDec.createPipeWireNullSink) {
+        std::string sinkErr;
+        if (virtualSink_.activate(sinkErr)) {
+            if (startPipeWire(sink, virtualSink_.sinkName(), detail, code)) {
+                activeStrategy_.store(SoundStrategy::VirtualSink, std::memory_order_release);
+                res.started = true;
+                res.reason = SoundReason::None;
+                return res;
+            }
+            virtualSink_.deactivate();
+        } else {
+            detail = sinkErr;
+        }
+        if (what.strategy == SoundStrategy::VirtualSink) {
+            res.started = false;
+            res.reason = SoundReason::CaptureFailed;
+            res.detail =
+                detail.empty() ? "Failed to create PipeWire 5 ms virtual audio sink." : detail;
+            res.code = code;
+            return res;
+        }
+    }
+
+    if (dec.backend == LinuxSoundBackend::PipeWire && startPipeWire(sink, {}, detail, code)) {
+        activeStrategy_.store(SoundStrategy::LoopbackShared, std::memory_order_release);
         res.started = true;
         res.reason = SoundReason::None;
         return res;
     }
     if (startPulseAudio(sink, detail, code)) {
+        activeStrategy_.store(SoundStrategy::LoopbackShared, std::memory_order_release);
         res.started = true;
         res.reason = SoundReason::None;
         return res;
@@ -1099,50 +1163,52 @@ SoundStartResult LinuxSoundPort::start(ISoundSink& sink) {
 }
 
 void LinuxSoundPort::stop() {
-    if (!impl_) return;
-    impl_->stopping.store(true, std::memory_order_release);
-    if (impl_->backend == LinuxSoundBackend::PipeWire) {
-        if (impl_->pwLoop != nullptr) {
-            impl_->pw.threadLoopLock(impl_->pwLoop);
-            if (impl_->pwStream != nullptr) {
-                impl_->pw.streamDisconnect(impl_->pwStream);
-                impl_->pw.streamDestroy(impl_->pwStream);
-                impl_->pwStream = nullptr;
+    if (impl_) {
+        impl_->stopping.store(true, std::memory_order_release);
+        if (impl_->backend == LinuxSoundBackend::PipeWire) {
+            if (impl_->pwLoop != nullptr) {
+                impl_->pw.threadLoopLock(impl_->pwLoop);
+                if (impl_->pwStream != nullptr) {
+                    impl_->pw.streamDisconnect(impl_->pwStream);
+                    impl_->pw.streamDestroy(impl_->pwStream);
+                    impl_->pwStream = nullptr;
+                }
+                impl_->pw.threadLoopUnlock(impl_->pwLoop);
+                impl_->pw.threadLoopStop(impl_->pwLoop);
             }
-            impl_->pw.threadLoopUnlock(impl_->pwLoop);
-            impl_->pw.threadLoopStop(impl_->pwLoop);
+            if (impl_->pwCore != nullptr) impl_->pw.coreDisconnect(impl_->pwCore);
+            if (impl_->pwContext != nullptr) impl_->pw.contextDestroy(impl_->pwContext);
+            if (impl_->pwLoop != nullptr) impl_->pw.threadLoopDestroy(impl_->pwLoop);
+        } else if (impl_->backend == LinuxSoundBackend::PulseAudio) {
+            if (impl_->paMl != nullptr) {
+                impl_->pa.mlLock(impl_->paMl);
+                if (impl_->paStream != nullptr) {
+                    impl_->pa.streamSetReadCb(impl_->paStream, nullptr, nullptr);
+                    impl_->pa.streamSetStateCb(impl_->paStream, nullptr, nullptr);
+                    impl_->pa.streamDisconnect(impl_->paStream);
+                }
+                if (impl_->paCtx != nullptr) {
+                    impl_->pa.ctxSetStateCb(impl_->paCtx, nullptr, nullptr);
+                    impl_->pa.ctxDisconnect(impl_->paCtx);
+                }
+                impl_->pa.mlUnlock(impl_->paMl);
+                impl_->pa.mlStop(impl_->paMl);
+                if (impl_->paStream != nullptr) {
+                    impl_->pa.streamUnref(impl_->paStream);
+                    impl_->paStream = nullptr;
+                }
+                if (impl_->paCtx != nullptr) {
+                    impl_->pa.ctxUnref(impl_->paCtx);
+                    impl_->paCtx = nullptr;
+                }
+                impl_->pa.mlFree(impl_->paMl);
+                impl_->paMl = nullptr;
+            }
         }
-        if (impl_->pwCore != nullptr) impl_->pw.coreDisconnect(impl_->pwCore);
-        if (impl_->pwContext != nullptr) impl_->pw.contextDestroy(impl_->pwContext);
-        if (impl_->pwLoop != nullptr) impl_->pw.threadLoopDestroy(impl_->pwLoop);
-    } else if (impl_->backend == LinuxSoundBackend::PulseAudio) {
-        if (impl_->paMl != nullptr) {
-            impl_->pa.mlLock(impl_->paMl);
-            if (impl_->paStream != nullptr) {
-                impl_->pa.streamSetReadCb(impl_->paStream, nullptr, nullptr);
-                impl_->pa.streamSetStateCb(impl_->paStream, nullptr, nullptr);
-                impl_->pa.streamDisconnect(impl_->paStream);
-            }
-            if (impl_->paCtx != nullptr) {
-                impl_->pa.ctxSetStateCb(impl_->paCtx, nullptr, nullptr);
-                impl_->pa.ctxDisconnect(impl_->paCtx);
-            }
-            impl_->pa.mlUnlock(impl_->paMl);
-            impl_->pa.mlStop(impl_->paMl);
-            if (impl_->paStream != nullptr) {
-                impl_->pa.streamUnref(impl_->paStream);
-                impl_->paStream = nullptr;
-            }
-            if (impl_->paCtx != nullptr) {
-                impl_->pa.ctxUnref(impl_->paCtx);
-                impl_->paCtx = nullptr;
-            }
-            impl_->pa.mlFree(impl_->paMl);
-            impl_->paMl = nullptr;
-        }
+        impl_->stopWorker();
+        impl_.reset();
     }
-    impl_->stopWorker();
-    impl_.reset();
+    virtualSink_.deactivate();
 }
 
 } // namespace satellite::screen::linuxos

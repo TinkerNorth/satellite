@@ -5,12 +5,18 @@
 // active ScreenCaptureKit video stream.
 #pragma once
 
+#include "core/screen/mac_vdisplay_policy.h"
 #include "core/screen/sound_port.h"
 
 #include <functional>
 #include <memory>
 
 namespace satellite::screen {
+
+// Resolves macOS CoreAudio Process Tap mute behavior (`CATapMutedWhenTapped` vs
+// `CATapUnmuted`) for `configured` on the current macOS version.
+MacAudioStrategyDecision resolveMacSoundStrategy(SoundStrategy configured,
+                                                 bool hasOutputDevice = true) noexcept;
 
 class MacSoundPort final : public ISoundPort {
   public:
@@ -21,6 +27,7 @@ class MacSoundPort final : public ISoundPort {
 
     SoundSupport support() override;
     SoundStartResult start(ISoundSink& sink) override;
+    SoundStartResult start(const SoundStart& what, ISoundSink& sink) override;
     void stop() override;
     void setChangeCallback(std::function<void()> changed) override;
 

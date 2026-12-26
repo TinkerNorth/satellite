@@ -169,6 +169,37 @@ void testLengthPrefixedConversionAndFillerStrip() {
     const Bytes truncated = {0x00U, 0x00U, 0x00U, 0x10U, 0x65U, 0x88U};
     EXPECT(!convertLengthPrefixedToAnnexB(VideoCodec::H264, truncated, 4U, params, true, out));
     EXPECT(!convertLengthPrefixedToAnnexB(VideoCodec::H264, avcc, 3U, params, true, out));
+
+    TEST("HVCC HDR10 Main10 keyframe patches SPS to BT.2020 PQ limited and injects SEI 137/144");
+    const Bytes hevcSps = fromHex("420101016000000300900000030000030078a00280802d165959a4932bc05"
+                                  "a020000030002000003007810");
+    const Bytes hevcIdr = fromHex("2601af0921");
+    const Bytes hvccHdr = makeLengthPrefixed({hevcIdr}, 4U);
+    const std::array<std::span<const uint8_t>, 1> hdrParams = {hevcSps};
+    Hdr10MasteringMetadata meta{};
+    EXPECT(convertLengthPrefixedToAnnexB(VideoCodec::Hevc, hvccHdr, 4U, hdrParams, true, out,
+                                         ColorProfile::Hdr10PqBt2020Limited, meta));
+    EXPECT(whatReordering(VideoCodec::Hevc, out) == Reordering::SaysNone);
+    bool sawHdrSps = false;
+    bool sawPrefixSei = false;
+    for (const AnnexBNalSlice& s : splitAnnexBNals(out)) {
+        const std::span<const uint8_t> nal(out.data() + s.payloadOffset, s.payloadSize);
+        if (nal.size() < 2U) continue;
+        const auto t = static_cast<uint8_t>((satellite::bits::u32(nal[0]) >> 1U) & 0x3FU);
+        if (t == HEVC_NAL_SPS) {
+            HevcSpsInfo info{};
+            if (inspectHevcSps(nal, info)) {
+                sawHdrSps = (info.colourPrimaries == VUI_COLOUR_BT2020_PRIMARIES &&
+                             info.transferCharacteristics == VUI_TRANSFER_PQ_ST2084 &&
+                             info.matrixCoefficients == VUI_MATRIX_BT2020_NCL &&
+                             !info.videoFullRange && info.maxNumReorderPics == 0U);
+            }
+        } else if (t == HEVC_NAL_PREFIX_SEI) {
+            sawPrefixSei = true;
+        }
+    }
+    EXPECT(sawHdrSps);
+    EXPECT(sawPrefixSei);
 }
 
 } // namespace

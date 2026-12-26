@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "platform/linux/screen/linux_picture_port.h"
 
+#include "core/screen/display_strategy_policy.h"
+#include "core/screen/vdisplay_mode_policy.h"
 #include "core/tracked_mutex.h"
 #include "platform/linux/screen/nvenc_linux_encoder.h"
 #include "platform/linux/screen/openh264_linux_encoder.h"
@@ -32,13 +34,11 @@ LinuxEncoderInventory probeEncoders(std::string_view captureRenderNode) {
     inv.nvencGpuName = nv.gpuName;
     inv.nvencH264 = nv.supportsH264;
     inv.nvencHevc = nv.supportsHevc;
+    inv.nvencHdr10 = nv.supportsHevcMain10;
     inv.nvencMaxWidth = nv.maxWidth;
     inv.nvencMaxHeight = nv.maxHeight;
 
     inv.vaapiNodes = probeVaapiNodes(captureRenderNode);
-    // VaapiEncoder currently packs and submits H.264 slices only; never
-    // advertise HEVC on VA-API nodes until VA-API HEVC slice packing is live.
-    for (LinuxRenderNodeProbe& node : inv.vaapiNodes) { node.vaapiHasHevcEncode = false; }
 
     const VulkanVideoProbeInfo vk = probeVulkanVideoLinux();
     // Probe Vulkan Video capabilities cleanly, but keep runtime encoder selection
@@ -56,8 +56,13 @@ LinuxEncoderInventory probeEncoders(std::string_view captureRenderNode) {
 
 } // namespace
 
-LinuxPicturePort::LinuxPicturePort(LoadTokenFn loadToken, SaveTokenFn saveToken)
+LinuxPicturePort::LinuxPicturePort(LoadTokenFn loadToken, SaveTokenFn saveToken,
+                                   std::shared_ptr<LinuxVirtualDisplayPort> vdisplay,
+                                   std::shared_ptr<LinuxDisplayTopologyPort> topology)
     : loadToken_(std::move(loadToken)), saveToken_(std::move(saveToken)),
+      vdisplay_(vdisplay ? std::move(vdisplay) : std::make_shared<LinuxVirtualDisplayPort>()),
+      topology_(topology ? std::move(topology)
+                         : std::make_shared<LinuxDisplayTopologyPort>(vdisplay_)),
       portalCapture_(loadToken_, saveToken_) {}
 
 void LinuxPicturePort::setChangeCallback(std::function<void()> changed) {
@@ -96,10 +101,46 @@ LinuxPictureDecision LinuxPicturePort::probeInternal() const {
     }
 
     const LinuxEncoderInventory encoders = probeEncoders(captureRenderNode);
-    return evaluateLinuxPictureSupport(session, encoders);
+    LinuxPictureDecision out = evaluateLinuxPictureSupport(session, encoders);
+
+    if (vdisplay_) {
+        const LinuxVirtualDisplayDecision vdDec = vdisplay_->probeDecision(1U);
+        out.support.virtualDisplayDriver = vdisplay_->probeDriver();
+        if (vdDec.available && !vdDec.hdr10Supported) {
+            // Compositors like Mutter/KWin/Sway virtual outputs are currently 8-bit SDR.
+            out.support.hdr10Supported = out.support.hdr10Supported && vdDec.hdr10Supported;
+            out.support.screen.hdr10 = out.support.hdr10Supported;
+        }
+        // When a compositor virtual display (or ext-image-copy-capture-v1) is ready
+        // and no portal restore_token exists yet, streaming can still start cleanly
+        // via virtual_capture without waiting on portal consent.
+        if (vdDec.available && out.encoder.reason == PictureReason::None &&
+            (out.support.reason == PictureReason::NotPermitted ||
+             out.support.reason == PictureReason::NoDisplay)) {
+            out.support.reason = PictureReason::None;
+            out.support.detail = out.encoder.detail;
+            if (out.support.screen.width == 0U) out.support.screen.width = 1920U;
+            if (out.support.screen.height == 0U) out.support.screen.height = 1080U;
+            if (out.support.screen.refreshHz == 0U) {
+                out.support.screen.refreshHz = std::min(vdDec.maxRefreshHz, 120U);
+            }
+        }
+    }
+    if (topology_) {
+        out.support.displays = topology_->listDisplays();
+        out.support.blankPhysicalSupported = topology_->supportsBlankingPhysical();
+        out.support.physicalMonitorsBlanked = topology_->physicalMonitorsBlanked();
+    }
+    return out;
 }
 
 PictureSupport LinuxPicturePort::support() { return probeInternal().support; }
+
+bool LinuxPicturePort::restorePhysicalDisplays() {
+    if (!topology_) return true;
+    std::string err;
+    return topology_->restorePhysicalMonitors(err);
+}
 
 PictureSupport LinuxPicturePort::requestConsent() {
     const LinuxPictureDecision before = probeInternal();
@@ -182,7 +223,13 @@ PictureStartResult LinuxPicturePort::start(const PictureStart& what, IPictureSin
     blocked_.store(false, std::memory_order_release);
     captureFailed_.store(false, std::memory_order_release);
     captureErrorCode_.store(0, std::memory_order_relaxed);
-    activeHdr10_ = what.video.hdr10;
+    activeHdr10_ =
+        what.video.hdr10 && what.video.codec == VideoCodec::Hevc && what.hdrMode != HdrMode::Sdr;
+    usingVirtualDisplay_ = false;
+    blankPhysicalRequested_ = what.blankPhysicalMonitors;
+    blankPhysicalSupported_ = topology_ && topology_->supportsBlankingPhysical();
+    activeVirtualDisplayId_.clear();
+    if (topology_) topology_->setVirtualFramesDelivered(0ULL);
     for (FrameSlot& slot : slots_) {
         slot.releaseDmaBuf();
         slot.frame = {};
@@ -190,6 +237,66 @@ PictureStartResult LinuxPicturePort::start(const PictureStart& what, IPictureSin
     writeSlot_ = 0U;
     readSlot_ = 2U;
     readySlot_.store(1U, std::memory_order_release);
+
+    // Resolve and optionally start a compositor virtual output (KWin / Mutter /
+    // Hyprland / Sway / Gamescope) when Auto or VirtualCapture is active.
+    const LinuxVirtualDisplayDecision vdDec =
+        vdisplay_ ? vdisplay_->probeDecision(what.clientIdentitySlot)
+                  : LinuxVirtualDisplayDecision{};
+    const bool wantVirtual = what.displayStrategy == DisplayStrategy::VirtualCapture ||
+                             (what.displayStrategy == DisplayStrategy::Auto && vdDec.available);
+
+    uint32_t directPipeWireNodeId = 0U;
+    std::string targetOutputName;
+    if (wantVirtual && vdisplay_) {
+        VirtualDisplayModeRequest mreq;
+        mreq.platform = HostPlatform::Linux;
+        mreq.driverId = vdDec.driverId;
+        mreq.viewerDisplayWidth = what.video.width;
+        mreq.viewerDisplayHeight = what.video.height;
+        mreq.viewerDisplayRefreshHz = what.video.fps;
+        mreq.viewerCodecMaxWidth = what.video.width;
+        mreq.viewerCodecMaxHeight = what.video.height;
+        mreq.viewerCodecMaxFps = what.video.fps;
+        mreq.hostEncoderMaxWidth = 4096U;
+        mreq.hostEncoderMaxHeight = 2160U;
+        mreq.hostEncoderMaxFps = vdDec.maxRefreshHz > 0U ? vdDec.maxRefreshHz : 60U;
+        mreq.refreshMultiplier = what.refreshMultiplier;
+        mreq.hdr10Requested = activeHdr10_;
+        mreq.hdr10Supported = vdDec.hdr10Supported;
+
+        VirtualDisplayStartSpec vspec;
+        vspec.strategy = what.displayStrategy;
+        vspec.mode = computeVirtualDisplayMode(mreq);
+        vspec.clientIdentitySlot = what.clientIdentitySlot;
+        vspec.clientSerial = vdisplayEdidSerial(what.clientIdentitySlot);
+        vspec.cursorSeparate = what.cursorChannel;
+
+        std::string vdErr;
+        const VirtualDisplayState vdState = vdisplay_->startVirtualDisplay(vspec, vdErr);
+        if (vdState.active) {
+            usingVirtualDisplay_ = true;
+            activeVirtualDisplayId_ = vdState.displayId;
+            directPipeWireNodeId = vdisplay_->activePipeWireNodeId();
+            targetOutputName = vdisplay_->activeOutputName();
+            if (!vdState.hdr10) activeHdr10_ = false;
+        } else if (what.displayStrategy == DisplayStrategy::VirtualCapture) {
+            activeEncoder_->stop();
+            activeEncoder_.reset();
+            res.started = false;
+            res.stage = PictureStage::Capture;
+            res.reason = PictureReason::GraphicsFailed;
+            res.detail = vdErr.empty() ? "Virtual display failed to start" : vdErr;
+            return res;
+        }
+    }
+
+    if (!usingVirtualDisplay_ && !what.physicalDisplayId.empty() && topology_) {
+        if (const std::optional<std::string> resolved =
+                topology_->resolveOutputName(what.physicalDisplayId)) {
+            targetOutputName = *resolved;
+        }
+    }
 
     CaptureCallbacks cbs;
     cbs.onFrame = [this](const CapturedFrame& frame) {
@@ -232,13 +339,57 @@ PictureStartResult LinuxPicturePort::start(const PictureStart& what, IPictureSin
         if (cb) cb();
     };
 
-    portalCapture_.setPreferDmaBuf(activeEncoder_->supportsDmaBuf());
-    ILinuxCapture* const capture = dec.capture.backend == LinuxCaptureBackend::WaylandPortalPipeWire
-                                       ? static_cast<ILinuxCapture*>(&portalCapture_)
-                                       : static_cast<ILinuxCapture*>(&x11Capture_);
+    const bool encSupportsDmaBuf = activeEncoder_->supportsDmaBuf();
+    const WaylandImageCopyProbe wlProbe = !envStr("WAYLAND_DISPLAY").empty()
+                                              ? probeWaylandExtImageCopyCapture()
+                                              : WaylandImageCopyProbe{};
+    LinuxZeroCopyCapabilities zcCaps;
+    zcCaps.hasExtImageCopy = wlProbe.supported;
+    zcCaps.hasDmaBuf =
+        wlProbe.hasDmaBuf || dec.capture.backend == LinuxCaptureBackend::WaylandPortalPipeWire;
+    zcCaps.hasExplicitSyncObj = wlProbe.hasExplicitSyncObj;
+    zcCaps.hasImplicitSyncFile = true;
+    zcCaps.hasPipeWireDmaBuf = true;
+    zcCaps.hasPipeWireMemFd = true;
+    zcCaps.hasShm = wlProbe.hasShm || dec.capture.backend == LinuxCaptureBackend::X11Shm;
+    zcCaps.encoderSupportsDmaBuf = encSupportsDmaBuf;
+    zeroCopyLadder_.reset(zcCaps);
 
-    PictureStartResult capRes = capture->start(cbs);
-    if (!capRes.started) {
+    PictureStartResult capRes;
+    ILinuxCapture* capture = nullptr;
+    portalCapture_.setPreferDmaBuf(encSupportsDmaBuf);
+
+    // 1. Direct PipeWire node from KWin StreamVirtualOutput / Mutter RecordVirtual.
+    if (directPipeWireNodeId > 0U) {
+        capRes = portalCapture_.startWithDirectNode(directPipeWireNodeId, what.video.width,
+                                                    what.video.height, cbs);
+        if (capRes.started) capture = &portalCapture_;
+    }
+
+    // 2. Direct ext-image-copy-capture-v1 (Hyprland / Sway / KWin).
+    if (capture == nullptr && wlProbe.supported) {
+        waylandCapture_.setTargetOutputName(targetOutputName);
+        waylandCapture_.setPreferDmaBuf(encSupportsDmaBuf);
+        waylandCapture_.setIncludeCursor(!what.cursorChannel);
+        capRes = waylandCapture_.start(cbs);
+        if (capRes.started) capture = &waylandCapture_;
+    }
+
+    // 3. Portal + PipeWire or X11 MIT-SHM fallback.
+    if (capture == nullptr) {
+        ILinuxCapture* const fallback =
+            dec.capture.backend == LinuxCaptureBackend::WaylandPortalPipeWire
+                ? static_cast<ILinuxCapture*>(&portalCapture_)
+                : static_cast<ILinuxCapture*>(&x11Capture_);
+        capRes = fallback->start(cbs);
+        if (capRes.started) capture = fallback;
+    }
+
+    if (capture == nullptr) {
+        if (usingVirtualDisplay_ && vdisplay_) {
+            vdisplay_->stopVirtualDisplay();
+            usingVirtualDisplay_ = false;
+        }
         activeEncoder_->stop();
         activeEncoder_.reset();
         return capRes;
@@ -268,6 +419,8 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
     using Clock = std::chrono::steady_clock;
     bool lastBlocked = false;
     bool hasReadFrame = false;
+    uint64_t virtualFramesDelivered = 0ULL;
+    bool blankAttempted = false;
 
     while (!stopping_.load(std::memory_order_acquire)) {
         if (captureFailed_.load(std::memory_order_acquire)) {
@@ -296,7 +449,8 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
             wake_.wait(std::nullopt);
             continue;
         }
-        if (order->kind == PictureOrderKind::Repair) {
+        if (order->kind == PictureOrderKind::Repair &&
+            activeEncoder_->maxReferenceDistance() <= 1U) {
             sink.onCannot();
             continue;
         }
@@ -308,6 +462,7 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
         }
 
         FrameSlot& current = slots_[readSlot_];
+        const bool wasDmaBuf = current.frame.isDmaBuf;
         const Clock::time_point t0 = Clock::now();
         const auto captureWaitUs = static_cast<uint32_t>(std::max<int64_t>(
             0, std::chrono::duration_cast<std::chrono::microseconds>(t0 - current.frame.capturedAt)
@@ -326,6 +481,8 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
 
         switch (encRes.status) {
         case LinuxEncodeStatus::Ok: {
+            zeroCopyLadder_.recordSuccess();
+            if (activeCapture_ == &waylandCapture_) waylandCapture_.notifyFrameSuccess();
             EncodedPicture pic;
             pic.annexB = encRes.annexB;
             pic.frame = order->frame;
@@ -335,6 +492,26 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
             pic.encodeUs = encodeUs;
             pic.hdr10 = activeHdr10_;
             sink.onPicture(pic);
+            if (usingVirtualDisplay_) {
+                ++virtualFramesDelivered;
+                if (topology_) {
+                    topology_->setVirtualFramesDelivered(virtualFramesDelivered);
+                    if (!blankAttempted && blankPhysicalRequested_ &&
+                        canBlankPhysicalMonitors(blankPhysicalRequested_, blankPhysicalSupported_,
+                                                 true, !activeVirtualDisplayId_.empty(),
+                                                 virtualFramesDelivered)) {
+                        blankAttempted = true;
+                        // Dispatch Layer-2 atomic journal write + compositor IPC off
+                        // the ScreenPicture thread so ScreenPicture takes zero locks.
+                        const std::shared_ptr<LinuxDisplayTopologyPort> topo = topology_;
+                        const std::string vdId = activeVirtualDisplayId_;
+                        blankThread_ = std::thread([topo, vdId] {
+                            std::string blankErr;
+                            static_cast<void>(topo->blankPhysicalMonitors(vdId, blankErr));
+                        });
+                    }
+                }
+            }
             break;
         }
         case LinuxEncodeStatus::LeftOut:
@@ -344,6 +521,13 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
             sink.onCannot();
             break;
         case LinuxEncodeStatus::Failed:
+            if (wasDmaBuf && zeroCopyLadder_.recordFailure()) {
+                if (activeCapture_ == &waylandCapture_) {
+                    static_cast<void>(waylandCapture_.notifyDmaBufImportFailure());
+                }
+                sink.onLeftOut();
+                break;
+            }
             sink.onFailed(PictureStage::Encode, encRes.code);
             return;
         }
@@ -355,6 +539,7 @@ void LinuxPicturePort::stop() {
     stopping_.store(true, std::memory_order_release);
     wake_.notify();
     if (encodeThread_.joinable()) encodeThread_.join();
+    if (blankThread_.joinable()) blankThread_.join();
     if (activeCapture_ != nullptr) {
         activeCapture_->stop();
         activeCapture_ = nullptr;
@@ -367,6 +552,17 @@ void LinuxPicturePort::stop() {
         activeEncoder_->stop();
         activeEncoder_.reset();
     }
+    if (topology_) {
+        topology_->setVirtualFramesDelivered(0ULL);
+        if (topology_->physicalMonitorsBlanked()) {
+            std::string err;
+            static_cast<void>(topology_->restorePhysicalMonitors(err));
+        }
+    }
+    if (usingVirtualDisplay_ && vdisplay_) { vdisplay_->stopVirtualDisplay(); }
+    usingVirtualDisplay_ = false;
+    blankPhysicalRequested_ = false;
+    activeVirtualDisplayId_.clear();
 }
 
 } // namespace satellite::screen::linuxos

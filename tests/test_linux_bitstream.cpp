@@ -136,6 +136,44 @@ void testPackedVaapiHeaders() {
     const Bytes au = concat({vps, sps, pps, fromHex("000000012601af0921")});
     EXPECT_EQ(std::string(reorderingName(whatReordering(VideoCodec::Hevc, au))),
               std::string(reorderingName(Reordering::SaysNone)));
+
+    TEST("VA-API packed HEVC Main10 HDR10 VPS/SPS/PPS declare 10-bit BT.2020 PQ and SaysNone");
+    PackedHeaderParams hdrParams = p;
+    hdrParams.hdr10 = true;
+    const Bytes hdrVps = buildHevcVpsNal(hdrParams);
+    const Bytes hdrSps = buildHevcSpsNal(hdrParams);
+    const Bytes hdrPps = buildHevcPpsNal(hdrParams);
+    const Bytes hdrAu = concat({hdrVps, hdrSps, hdrPps, fromHex("000000012601af0921")});
+    EXPECT_EQ(std::string(reorderingName(whatReordering(VideoCodec::Hevc, hdrAu))),
+              std::string(reorderingName(Reordering::SaysNone)));
+
+    std::vector<uint8_t> sanitizedHdr;
+    Hdr10MasteringMetadata meta{};
+    EXPECT(sanitizeAnnexB(VideoCodec::Hevc, hdrAu, sanitizedHdr, ColorProfile::Hdr10PqBt2020Limited,
+                          meta));
+    EXPECT_EQ(std::string(reorderingName(whatReordering(VideoCodec::Hevc, sanitizedHdr))),
+              std::string(reorderingName(Reordering::SaysNone)));
+    bool sawMain10Sps = false;
+    bool sawPrefixSei = false;
+    for (const NalSlice& slice : splitAnnexBNals(sanitizedHdr)) {
+        const std::span<const uint8_t> nal(sanitizedHdr.data() + slice.payloadOffset,
+                                           slice.payloadSize);
+        if (nal.size() < 2U) continue;
+        const auto nalType = static_cast<uint8_t>((uint32_t{nal[0]} >> 1U) & 0x3FU);
+        if (nalType == HEVC_NAL_SPS) {
+            HevcSpsInfo info{};
+            if (inspectHevcSps(nal, info)) {
+                sawMain10Sps = (info.generalProfileIdc == 2U && info.bitDepthLuma == 10U &&
+                                info.colourPrimaries == VUI_COLOUR_BT2020_PRIMARIES &&
+                                info.transferCharacteristics == VUI_TRANSFER_PQ_ST2084 &&
+                                info.matrixCoefficients == VUI_MATRIX_BT2020_NCL);
+            }
+        } else if (nalType == HEVC_NAL_PREFIX_SEI) {
+            sawPrefixSei = true;
+        }
+    }
+    EXPECT(sawMain10Sps);
+    EXPECT(sawPrefixSei);
 }
 
 } // namespace

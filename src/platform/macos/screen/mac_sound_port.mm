@@ -10,6 +10,7 @@
 #include "adapters/screen/mac_sound_resampler.h"
 #include "core/spsc_ring.h"
 #include "net/timed_wake.h"
+#include "platform/macos/screen/mac_vdisplay.h"
 
 #import <CoreAudio/AudioHardwareTapping.h>
 #import <CoreAudio/CATapDescription.h>
@@ -261,6 +262,7 @@ size_t copyBufferListToStereoFloat(const AudioBufferList* list,
 }
 
 struct CaptureSession {
+    MacAudioTapBehavior tapBehavior = MacAudioTapBehavior::MutedWhenTapped;
     AudioDeviceID boundOutputDevice = kAudioObjectUnknown;
     std::string boundOutputUid;
     uint32_t boundSampleRateHz = AUDIO_SAMPLE_RATE;
@@ -404,7 +406,12 @@ bool openHalCapture(const std::shared_ptr<CaptureSession>& session, SoundStartRe
                 [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:excluded];
             tapDesc.UUID = [NSUUID UUID];
             tapDesc.name = @"Satellite System Audio Tap";
-            tapDesc.muteBehavior = CATapUnmuted;
+            // CATapMutedWhenTapped mutes local Mac speakers inside the CoreAudio HAL
+            // graph while delivering full-scale PCM to Satellite, and auto-unmutes
+            // immediately if the tap is destroyed or Satellite crashes.
+            tapDesc.muteBehavior = (session->tapBehavior == MacAudioTapBehavior::MutedWhenTapped)
+                                       ? CATapMutedWhenTapped
+                                       : CATapUnmuted;
             tapDesc.privateTap = YES;
 
             const OSStatus tapStatus = AudioHardwareCreateProcessTap(tapDesc, &session->tapId);
@@ -630,6 +637,11 @@ void teardownCaptureSession(std::shared_ptr<CaptureSession>& session) {
 
 } // namespace
 
+MacAudioStrategyDecision resolveMacSoundStrategy(SoundStrategy configured,
+                                                 bool hasOutputDevice) noexcept {
+    return selectMacAudioStrategy(currentMacOsVersion(), configured, true, hasOutputDevice);
+}
+
 struct MacSoundPort::Impl {
     std::mutex mutex;
     std::function<void()> changed;
@@ -638,6 +650,7 @@ struct MacSoundPort::Impl {
     AudioObjectPropertyListenerBlock defaultDeviceListener = nil;
     AudioObjectPropertyListenerBlock devicesListener = nil;
     std::shared_ptr<CaptureSession> capture;
+    std::atomic<SoundStrategy> activeStrategy{SoundStrategy::VirtualSink};
 
     void signalChanged() {
         if (!alive.load(std::memory_order_acquire)) return;
@@ -695,23 +708,52 @@ SoundSupport MacSoundPort::support() {
         AudioDeviceID outputDevice = kAudioObjectUnknown;
         const OSStatus status = queryDefaultOutputDevice(outputDevice);
         if (status != noErr || outputDevice == kAudioObjectUnknown) {
-            return {SoundReason::NoOutput, "no default audio output device", status, {}};
+            SoundSupport out;
+            out.reason = SoundReason::NoOutput;
+            out.detail = "no default audio output device";
+            out.code = status;
+            out.virtualSinkSupported = true;
+            out.virtualSinkAvailable = false;
+            out.muteBreaksLoopback = false;
+            out.strategyActive = SoundStrategy::LoopbackShared;
+            out.periodMs = 5.0;
+            return out;
         }
         const std::string outputName =
             queryAudioObjectString(outputDevice, kAudioObjectPropertyName);
-        return {SoundReason::None, {}, 0, outputName};
+        SoundSupport out;
+        out.reason = SoundReason::None;
+        out.outputName = outputName;
+        out.virtualSinkSupported = true;
+        out.virtualSinkAvailable = true;
+        out.muteBreaksLoopback = false;
+        out.strategyActive = impl_->activeStrategy.load(std::memory_order_acquire);
+        out.periodMs = 5.0;
+        return out;
     }
-    return {
-        SoundReason::NotOnThisSystem, "System audio capture requires macOS 14.2 or later", 0, {}};
+    SoundSupport out;
+    out.reason = SoundReason::NotOnThisSystem;
+    out.detail = "System audio capture requires macOS 14.2 or later";
+    out.virtualSinkSupported = false;
+    out.virtualSinkAvailable = false;
+    out.periodMs = 5.0;
+    return out;
 }
 
 SoundStartResult MacSoundPort::start(ISoundSink& sink) {
+    return start(SoundStart{SoundStrategy::Auto}, sink);
+}
+
+SoundStartResult MacSoundPort::start(const SoundStart& what, ISoundSink& sink) {
     stop();
     if (@available(macOS 14.2, *)) {
+        const MacAudioStrategyDecision decision = resolveMacSoundStrategy(what.strategy, true);
         auto session = std::make_shared<CaptureSession>();
+        session->tapBehavior = decision.tapBehavior;
         SoundStartResult result;
         if (!openHalCapture(session, result)) return result;
 
+        impl_->activeStrategy.store(decision.active, std::memory_order_release);
         ISoundSink* const rawSink = &sink;
         session->worker = std::thread(runSoundWorker, session, rawSink);
         impl_->capture = std::move(session);
