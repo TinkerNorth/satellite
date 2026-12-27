@@ -306,7 +306,7 @@ std::string renderMacAppIconPng(NSString* appPath) {
         if (icon == nil) return {};
         constexpr NSInteger SIZE = 512;
         NSBitmapImageRep* const rep =
-            [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+            [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr
                                                     pixelsWide:SIZE
                                                     pixelsHigh:SIZE
                                                  bitsPerSample:8
@@ -334,7 +334,7 @@ std::string renderMacAppIconPng(NSString* appPath) {
         if (pngData == nil || pngData.length == 0U || pngData.length > MAX_ART_FILE_BYTES) {
             return {};
         }
-        return std::string(static_cast<const char*>(pngData.bytes), pngData.length);
+        return {static_cast<const char*>(pngData.bytes), pngData.length};
     }
 }
 
@@ -595,8 +595,12 @@ struct MacAppsPort::Impl {
                 return managed;
             }
 
-            // Share one cached LibraryIndexService snapshot across list() and library() (fixes B2).
-            const auto libSnap = libraryIndex->ensureInitialScan();
+            // Share one cached LibraryIndexService snapshot across list() and library() without
+            // blocking ScreenWorker inside onPort(); background scan notifies changed_ when ready.
+            const auto libSnap = libraryIndex->snapshot();
+            if (!libSnap || libSnap->catalogVersion == 0U) {
+                libraryIndex->requestRefresh(/*immediate=*/true);
+            }
             std::vector<FoundApp> games = libSnap ? libSnap->apps : std::vector<FoundApp>{};
 
             if (!games.empty()) {
@@ -809,6 +813,7 @@ MacAppsPort::MacAppsPort(std::string_view version, std::string_view devAppsEnv)
         },
         std::move(idxCfg));
     impl_->libraryIndex->start();
+    impl_->libraryIndex->requestRefresh(/*immediate=*/true);
 }
 
 MacAppsPort::~MacAppsPort() { impl_->teardown(); }
@@ -837,7 +842,6 @@ std::optional<AppArtFile> MacAppsPort::appArt(const std::string& id, std::string
 ArtLookupResult MacAppsPort::lookupArt(const std::string& id, std::string_view variant,
                                        std::string_view ifNoneMatch) {
     if (!impl_->libraryIndex) return {ArtLookupStatus::NotFound, std::nullopt, {}};
-    (void)impl_->libraryIndex->ensureInitialScan();
     return impl_->libraryIndex->getArt(id, variant, ifNoneMatch);
 }
 
@@ -866,7 +870,6 @@ std::optional<int64_t> MacAppsPort::start(const std::string& id) {
         }
         const std::optional<ManagedApp> app = impl_->findById(id);
         if (!app) {
-            if (impl_->libraryIndex) (void)impl_->libraryIndex->ensureInitialScan();
             std::string uri;
             std::string bundlePath;
             {
@@ -973,7 +976,6 @@ AppCloseAttempt MacAppsPort::askToClose(const std::string& id, bool force) {
         if (isAppIdDenylisted(id) || id == DESKTOP_APP_ID) return AppCloseAttempt::Refused;
         std::optional<ManagedApp> app = impl_->findById(id);
         if (!app) {
-            if (impl_->libraryIndex) (void)impl_->libraryIndex->ensureInitialScan();
             std::string dirPrefix;
             std::string bundlePath;
             std::string bundleId;

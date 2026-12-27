@@ -363,10 +363,9 @@ void ScreenSender::obey(ScreenLane& lane) noexcept {
         const uint32_t gen = picture->tuningGen.load(std::memory_order_acquire);
         if (gen != send.tuningGen) {
             send.tuningGen = gen;
-            const uint64_t userCap = picture->userCapBps.load(std::memory_order_relaxed);
-            const auto mode =
-                static_cast<PacingMode>(picture->pacingMode.load(std::memory_order_relaxed));
-            send.schedule.setRateTuning(userCap, mode);
+            const uint64_t packed = picture->rateTuningPacked.load(std::memory_order_acquire);
+            send.schedule.setRateTuning(LanePicture::unpackUserCapBps(packed),
+                                        LanePicture::unpackPacingMode(packed));
         }
         send.life.setPictureBlocked(picture->link.blocked());
     }

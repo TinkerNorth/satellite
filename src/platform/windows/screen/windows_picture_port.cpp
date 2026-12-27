@@ -855,13 +855,24 @@ bool WindowsPicturePort::initializePipelineOnThread(PictureStartResult& outRes) 
         activeVirtualDisplayId_.clear();
     }
 
+    // Safety invariant (Level 6): NEVER unplug a virtual display while physical monitors
+    // remain blanked; restore physical monitors first on every failure or downgrade branch.
+    const auto teardownVirtualDisplaySafely = [&]() {
+        if (topology_) {
+            topology_->setVirtualFramesDelivered(0ULL);
+            if (topology_->physicalMonitorsBlanked()) {
+                std::string restoreErr;
+                (void)topology_->restorePhysicalMonitors(restoreErr);
+            }
+        }
+        if (vdisplay_) vdisplay_->stopVirtualDisplay();
+        usingVirtualDisplay_ = false;
+        activeVirtualDisplayId_.clear();
+    };
+
     const ProbeOutcome probe = probeSystem(activeStart_.physicalDisplayId);
     if (probe.choice.reason != PictureReason::None) {
-        if (preservingVdisplay && vdisplay_) {
-            vdisplay_->stopVirtualDisplay();
-            usingVirtualDisplay_ = false;
-            activeVirtualDisplayId_.clear();
-        }
+        if (preservingVdisplay) teardownVirtualDisplaySafely();
         outRes.started = false;
         outRes.stage = (probe.choice.reason == PictureReason::NoDisplay) ? PictureStage::Capture
                                                                          : PictureStage::Encode;
@@ -902,11 +913,7 @@ bool WindowsPicturePort::initializePipelineOnThread(PictureStartResult& outRes) 
 
     const DisplayStrategyDecision decision = resolveDisplayStrategy(sp, sr);
     if (decision.failed) {
-        if (preservingVdisplay && vdisplay_) {
-            vdisplay_->stopVirtualDisplay();
-            usingVirtualDisplay_ = false;
-            activeVirtualDisplayId_.clear();
-        }
+        if (preservingVdisplay) teardownVirtualDisplaySafely();
         outRes.started = false;
         outRes.stage = PictureStage::Capture;
         outRes.reason =
@@ -944,15 +951,11 @@ bool WindowsPicturePort::initializePipelineOnThread(PictureStartResult& outRes) 
                 return true;
             }
         }
-        // In-place mode update could not be reused cleanly: unplug once and fall through
-        // to the standard fresh start path so reconfigure never leaves a broken display.
-        vdisplay_->stopVirtualDisplay();
-        usingVirtualDisplay_ = false;
-        activeVirtualDisplayId_.clear();
-    } else if (preservingVdisplay && vdisplay_) {
-        vdisplay_->stopVirtualDisplay();
-        usingVirtualDisplay_ = false;
-        activeVirtualDisplayId_.clear();
+        // In-place mode update could not be reused cleanly: restore physical monitors before
+        // unplugging, then fall through to the standard fresh start path.
+        teardownVirtualDisplaySafely();
+    } else if (preservingVdisplay) {
+        teardownVirtualDisplaySafely();
     }
 
     // Path A: SatelliteVDisplay in-driver zero-copy encode.
@@ -972,7 +975,7 @@ bool WindowsPicturePort::initializePipelineOnThread(PictureStartResult& outRes) 
             outRes.reason = PictureReason::None;
             return true;
         }
-        vdisplay_->stopVirtualDisplay();
+        teardownVirtualDisplaySafely();
         if (activeStart_.displayStrategy == DisplayStrategy::VirtualDriverEncode) {
             outRes.started = false;
             outRes.stage = PictureStage::Capture;
@@ -1000,9 +1003,7 @@ bool WindowsPicturePort::initializePipelineOnThread(PictureStartResult& outRes) 
             if (initDxgiCaptureAndEncodePipeline(probe, activeVirtualDisplayId_, outRes)) {
                 return true;
             }
-            vdisplay_->stopVirtualDisplay();
-            usingVirtualDisplay_ = false;
-            activeVirtualDisplayId_.clear();
+            teardownVirtualDisplaySafely();
         } else {
             outRes.detail = vErr;
         }

@@ -157,8 +157,10 @@ struct XdgDesktopGameEntry {
 std::string_view sniffImageContentType(std::span<const uint8_t> bytes) noexcept;
 std::string_view sniffImageContentType(std::string_view bytes) noexcept;
 
-// True when `value` starts with a remote or non-local URI scheme (http://, https://,
-// ftp://, data:). Used to enforce D-104's strictly offline artwork law.
+// True when `value` starts with any URI scheme (http://, https://, ftp://, file://,
+// smb://, data:, file:, etc.) or a Windows UNC/SMB share (`\\...`, `//...`, `\\?\UNC\...`),
+// while still allowing local Windows drive-letter paths (`C:\...`, `C:/...`).
+// Used to enforce D-104's strictly offline & local-path artwork law.
 bool isRemoteUrl(std::string_view value) noexcept;
 
 // Pure FIPS 180-4 SHA-256 lowercase 64-char hex digest (zero external deps).
@@ -189,7 +191,7 @@ uint64_t computeSteamShortcutId64(uint32_t appId32) noexcept;
 
 // Computes Steam's legacy CRC-32-based 32-bit shortcut AppID when a shortcut
 // record lacks an explicit `appid` field.
-uint32_t computeSteamShortcutLegacyAppId32(std::string_view exe, std::string_view appName) noexcept;
+uint32_t computeSteamShortcutLegacyAppId32(std::string_view exe, std::string_view appName);
 
 // Parses binary `<steam>/userdata/<uid>/config/shortcuts.vdf` safely with strict
 // bounds and depth checks.

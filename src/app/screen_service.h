@@ -455,6 +455,7 @@ class ScreenService final : public IScreenSessionsPort {
     DisplayStrategy
     effectiveDisplayStrategyForLocked(std::optional<DisplayStrategyPreference> pref) const;
     HostScreen effectiveHostScreenForLocked(DisplayStrategy activeStrategy) const;
+    bool hasActiveVideoDisplayOverrideLocked() const;
 
     // The worker's.
     void run();

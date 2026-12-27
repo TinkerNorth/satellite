@@ -552,6 +552,16 @@ uint32_t ScreenService::freshStreamIdLocked() const {
 
 bool ScreenService::hasRoomLocked() const { return lanesUp_ && lanes_.liveCount() < MAX_LANES; }
 
+bool ScreenService::hasActiveVideoDisplayOverrideLocked() const {
+    for (const auto& [sid, stream] : streams_) {
+        (void)sid;
+        if (stream.params.video.has_value() && stream.quickSettings.displayStrategy.has_value()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void ScreenService::applyLocked(const ScreenEffects& effects) {
     for (const ScreenEffect& effect : effects) {
         switch (effect.kind) {
@@ -561,7 +571,9 @@ void ScreenService::applyLocked(const ScreenEffects& effects) {
         case ScreenEffectKind::EndStream:
             lanes_.end(effect.stream, effect.reason);
             streams_.erase(effect.stream);
-            if (streams_.empty()) director_.updateHostScreenInPlace(hostScreen_);
+            if (!hasActiveVideoDisplayOverrideLocked() && director_.hostScreen() != hostScreen_) {
+                director_.updateHostScreenInPlace(hostScreen_);
+            }
             note(LogLevel::INFO, "Stream " + std::to_string(effect.stream) +
                                      " ended: " + endReasonName(effect.reason));
             break;
@@ -571,10 +583,19 @@ void ScreenService::applyLocked(const ScreenEffects& effects) {
             break;
         case ScreenEffectKind::SetPicture:
             streams_[effect.stream].params = effect.params;
+            if (!effect.params.video.has_value()) {
+                streams_[effect.stream].quickSettings.displayStrategy.reset();
+            }
+            if (!hasActiveVideoDisplayOverrideLocked() && director_.hostScreen() != hostScreen_) {
+                director_.updateHostScreenInPlace(hostScreen_);
+            }
             break;
         case ScreenEffectKind::UpdatePicture:
             streams_[effect.stream].params = effect.params;
             streams_[effect.stream].quickSettings = effect.quickSettings;
+            if (!hasActiveVideoDisplayOverrideLocked() && director_.hostScreen() != hostScreen_) {
+                director_.updateHostScreenInPlace(hostScreen_);
+            }
             break;
         case ScreenEffectKind::StartApp:
         case ScreenEffectKind::BringAppForward:
@@ -808,9 +829,10 @@ ScreenAnswer ScreenService::put(const ScreenCaller& caller, const ScreenRequest&
         device.pairingKey = caller.pairingKey;
         device.ipv4 = caller.ipv4;
 
-        // If quickSettings updates displayStrategy (bounded by owner policy), update
-        // ScreenDirector's effective HostScreen envelope before put() so UpdatePicture
-        // renegotiates cleanly in place on the same streamId.
+        // Synchronize ScreenDirector's effective HostScreen envelope before put() so
+        // displayStrategy quickSettings renegotiate in place on the same streamId AND a
+        // new viewer / takeover / stream without a displayStrategy override never inherits
+        // a prior viewer's PhysicalMirror clamp.
         const HostScreen prevDirectorHost = director_.hostScreen();
         bool updatedDirectorHost = false;
         if (request.quickSettings && request.quickSettings->displayStrategy) {
@@ -819,6 +841,17 @@ ScreenAnswer ScreenService::put(const ScreenCaller& caller, const ScreenRequest&
             const HostScreen targetHost = effectiveHostScreenForLocked(targetStrategy);
             if (targetHost != prevDirectorHost) {
                 director_.updateHostScreenInPlace(targetHost);
+                updatedDirectorHost = true;
+            }
+        } else {
+            const uint32_t callerSid = director_.activeStreamOf(ref);
+            const bool negotiatingVideo =
+                request.viewer.has_value() || request.video == PictureTarget::Self;
+            const bool resetToDefault = !hasActiveVideoDisplayOverrideLocked() ||
+                                        request.viewer.has_value() ||
+                                        (callerSid == 0U && negotiatingVideo);
+            if (resetToDefault && prevDirectorHost != hostScreen_) {
+                director_.updateHostScreenInPlace(hostScreen_);
                 updatedDirectorHost = true;
             }
         }

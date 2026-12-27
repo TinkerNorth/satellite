@@ -209,10 +209,13 @@ std::array<std::optional<ArtCandidate>, APP_ART_VARIANT_COUNT>
 resolveSteamArtCandidates(const std::filesystem::path& steamRoot, uint64_t appId,
                           const std::vector<std::filesystem::path>& userGridDirs);
 
-// Resolves artwork for a non-Steam shortcut (`grid/<u32_appid>*` + local shortcut icon).
+// Resolves artwork for a non-Steam shortcut (`grid/<u32_appid>*` + local shortcut icon
+// strictly contained inside `steamRoot`, `userGridDirs`, or `appTrustedRoots`).
 std::array<std::optional<ArtCandidate>, APP_ART_VARIANT_COUNT>
 resolveSteamShortcutArtCandidates(uint32_t appId32, const std::string& shortcutIconPath,
-                                  const std::vector<std::filesystem::path>& userGridDirs);
+                                  const std::vector<std::filesystem::path>& userGridDirs,
+                                  const std::filesystem::path& steamRoot = {},
+                                  const std::vector<std::filesystem::path>& appTrustedRoots = {});
 
 // Scans a Steam root directory: libraryfolders.vdf, appmanifest_*.acf,
 // userdata/*/config/localconfig.vdf, userdata/*/config/shortcuts.vdf, and all 4 art variants.

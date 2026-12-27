@@ -5,8 +5,10 @@
 #include "test_util.h"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -52,6 +54,14 @@ struct BsonBuilder {
         body.push_back(0x08U);
         binAppendStr(body, key);
         body.push_back(val ? 1U : 0U);
+    }
+
+    void addDouble(std::string_view key, double val) {
+        body.push_back(0x01U);
+        binAppendStr(body, key);
+        uint8_t raw[8] = {};
+        std::memcpy(raw, &val, sizeof(val));
+        body.insert(body.end(), raw, raw + 8U);
     }
 
     void addInt32(std::string_view key, int32_t val) {
@@ -130,7 +140,7 @@ struct LiteDbBuilder {
                        uint32_t nextPageId, uint8_t nextSlotIdx, std::span<const uint8_t> payload) {
         const size_t start = static_cast<size_t>(pageId) * TEST_LITEDB_PAGE_SIZE;
         uint8_t* page = bytes.data() + start;
-        const uint16_t blockLen = static_cast<uint16_t>(6U + payload.size());
+        const auto blockLen = static_cast<uint16_t>(6U + payload.size());
         page[pos] = extend ? 1U : 0U;
         writeLE32(page + pos + 1U, nextPageId);
         page[pos + 5U] = nextSlotIdx;
@@ -161,12 +171,23 @@ void testMagicSnifferAndCryptoHelpers() {
     EXPECT(sniffImageContentType(std::string_view("\x89PNG")).empty());
     EXPECT(sniffImageContentType(std::string_view("")).empty());
 
-    TEST("isRemoteUrl rejects http/https/ftp/data schemes and allows local paths");
+    TEST("isRemoteUrl rejects URI schemes, file://, data:, and UNC/SMB shares while allowing local "
+         "drive paths");
     EXPECT(isRemoteUrl("https://cdn.example.com/cover.jpg"));
     EXPECT(isRemoteUrl("  HTTP://127.0.0.1/img.png"));
+    EXPECT(isRemoteUrl("ftp://files.example/art.png"));
+    EXPECT(isRemoteUrl("file:///etc/passwd"));
+    EXPECT(isRemoteUrl("FILE://localhost/C:/secret.png"));
+    EXPECT(isRemoteUrl("file:C:/secret.png"));
+    EXPECT(isRemoteUrl("smb://attacker/share/art.png"));
+    EXPECT(isRemoteUrl("custom+scheme-1.0://host/img.png"));
     EXPECT(isRemoteUrl("data:image/png;base64,AAAA"));
+    EXPECT(isRemoteUrl("\\\\attacker\\share\\cover.png"));
+    EXPECT(isRemoteUrl("\\\\?\\UNC\\attacker\\share\\cover.png"));
+    EXPECT(isRemoteUrl("//attacker/share/cover.png"));
     EXPECT(!isRemoteUrl("a1b2c3/cover.jpg"));
     EXPECT(!isRemoteUrl("C:\\Games\\cover.png"));
+    EXPECT(!isRemoteUrl("C:/Games/cover.png"));
     EXPECT(!isRemoteUrl("/home/user/art/cover.png"));
 
     TEST("sha256HexLower matches FIPS 180-4 vectors and heroicImageCacheFilename");
@@ -413,6 +434,88 @@ void testPlayniteLiteDbV5AndPlaynite8() {
     // Fuzz/corrupt LiteDB buffer safety check
     std::vector<uint8_t> corrupt(TEST_LITEDB_PAGE_SIZE * 2U, 0xAAU);
     EXPECT(parsePlayniteLiteDbGames(corrupt).empty());
+
+    TEST("LiteDB v5 handles NaN/Inf/huge Playtime doubles safely without UB and blocks duplicate "
+         "slot amplification + non-extend continuation segments");
+    {
+        const std::array<uint8_t, 16> gNan = {0x01U, 0x02U, 0x03U, 0x04U, 0x05U, 0x06U,
+                                              0x07U, 0x08U, 0x09U, 0x0AU, 0x0BU, 0x0CU,
+                                              0x0DU, 0x0EU, 0x0FU, 0x10U};
+        const std::array<uint8_t, 16> gInf = {0x02U, 0x02U, 0x03U, 0x04U, 0x05U, 0x06U,
+                                              0x07U, 0x08U, 0x09U, 0x0AU, 0x0BU, 0x0CU,
+                                              0x0DU, 0x0EU, 0x0FU, 0x11U};
+        const std::array<uint8_t, 16> gHuge = {0x03U, 0x02U, 0x03U, 0x04U, 0x05U, 0x06U,
+                                               0x07U, 0x08U, 0x09U, 0x0AU, 0x0BU, 0x0CU,
+                                               0x0DU, 0x0EU, 0x0FU, 0x12U};
+        const std::array<uint8_t, 16> gBadExt = {0x04U, 0x02U, 0x03U, 0x04U, 0x05U, 0x06U,
+                                                 0x07U, 0x08U, 0x09U, 0x0AU, 0x0BU, 0x0CU,
+                                                 0x0DU, 0x0EU, 0x0FU, 0x13U};
+        BsonBuilder docNan;
+        docNan.addGuid("_id", gNan, 0x04U);
+        docNan.addString("Name", "NaN Playtime");
+        docNan.addBool("IsInstalled", true);
+        docNan.addDouble("Playtime", std::numeric_limits<double>::quiet_NaN());
+
+        BsonBuilder docInf;
+        docInf.addGuid("_id", gInf, 0x04U);
+        docInf.addString("Name", "Inf Playtime");
+        docInf.addBool("IsInstalled", true);
+        docInf.addDouble("Playtime", std::numeric_limits<double>::infinity());
+
+        BsonBuilder docHuge;
+        docHuge.addGuid("_id", gHuge, 0x04U);
+        docHuge.addString("Name", "Huge Playtime");
+        docHuge.addBool("IsInstalled", true);
+        docHuge.addDouble("Playtime", 1e30);
+        docHuge.addString("CoverImage", "\\\\attacker\\share\\cover.jpg");
+        docHuge.addString("Icon", "file:///etc/passwd");
+
+        BsonBuilder docBadExt;
+        docBadExt.addGuid("_id", gBadExt, 0x04U);
+        docBadExt.addString("Name", "Bad Extend");
+        docBadExt.addBool("IsInstalled", true);
+        const auto badExtBytes = docBadExt.finish();
+
+        LiteDbBuilder hostileDb;
+        const uint32_t hp1 = hostileDb.addDataPage();
+        const uint32_t hp2 = hostileDb.addDataPage();
+        const auto nanBytes = docNan.finish();
+        const auto infBytes = docInf.finish();
+        const auto hugeBytes = docHuge.finish();
+        hostileDb.writeBlock(hp1, 0, 32, false, 0xFFFFFFFFU, 0, nanBytes);
+        hostileDb.writeBlock(hp1, 1, 256, false, 0xFFFFFFFFU, 0, infBytes);
+        hostileDb.writeBlock(hp1, 2, 512, false, 0xFFFFFFFFU, 0, hugeBytes);
+
+        // Alias slots 3..199 to the exact same byte offset (512) as slot 2 to simulate
+        // hostile footer-slot amplification; deduplication must prevent repeated chain walks.
+        uint8_t* const page1 =
+            hostileDb.bytes.data() + static_cast<size_t>(hp1) * TEST_LITEDB_PAGE_SIZE;
+        const auto hugeLen = static_cast<uint16_t>(6U + hugeBytes.size());
+        for (unsigned slot = 3U; slot < 200U; ++slot) {
+            const size_t footerRel = TEST_LITEDB_PAGE_SIZE - (size_t{slot} + 1U) * 4U;
+            writeLE16(page1 + footerRel, hugeLen);
+            writeLE16(page1 + footerRel + 2U, 512U);
+        }
+        page1[30U] = 199U;
+
+        // Multi-block chain whose continuation block lacks Extend == 1 must be rejected.
+        const size_t half = badExtBytes.size() / 2U;
+        hostileDb.writeBlock(hp2, 0, 32, false, hp2, 1,
+                             std::span<const uint8_t>(badExtBytes.data(), half));
+        hostileDb.writeBlock(
+            hp2, 1, 256, /*extend=*/false, 0xFFFFFFFFU, 0,
+            std::span<const uint8_t>(badExtBytes.data() + half, badExtBytes.size() - half));
+
+        const auto parsed = parsePlayniteLiteDbGames(hostileDb.bytes);
+        EXPECT_EQ(parsed.size(), size_t{3});
+        if (parsed.size() == 3U) {
+            EXPECT_EQ(parsed[0].playtimeMinutes, uint32_t{0});
+            EXPECT_EQ(parsed[1].playtimeMinutes, uint32_t{0});
+            EXPECT_EQ(parsed[2].playtimeMinutes, std::numeric_limits<uint32_t>::max());
+            EXPECT(parsed[2].coverImage.empty());
+            EXPECT(parsed[2].iconImage.empty());
+        }
+    }
 
     TEST("Playnite 8 JSON fallback extracts metadata and strips remote art URLs");
     const auto p8 = parsePlayniteGameJson(

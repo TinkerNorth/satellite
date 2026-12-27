@@ -125,6 +125,7 @@ class GameStreamSatelliteAdapter final : public satellite::IGameStreamHostPort,
                                                             const RtspSessionParams* rtsp,
                                                             const std::string& resolvedAppId) const;
     std::string resolveAppIdString(uint32_t appId) const;
+    void emitHdrModePacket(uint8_t hdrPush) noexcept;
     void flushPendingHdrPush() noexcept;
     void enqueueSlotPlug(uint8_t slot, GamepadIdentity identity) noexcept;
     void startPlugWorker();

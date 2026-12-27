@@ -767,7 +767,7 @@ bool parseScreenRequest(const Json& body, ScreenRequest& out) {
         }
         const std::string pacing = jsonStr(q, "pacingMode");
         if (const std::optional<PacingMode> parsedPacing = parsePacingMode(pacing)) {
-            qs.pacingMode = *parsedPacing;
+            qs.pacingMode = parsedPacing;
         }
         const std::string displayStrategy = jsonStr(q, "displayStrategy");
         if (displayStrategy == "auto") {
@@ -777,6 +777,12 @@ bool parseScreenRequest(const Json& body, ScreenRequest& out) {
             qs.displayStrategy = DisplayStrategyPreference::Virtual;
         } else if (displayStrategy == "physical" || displayStrategy == "physical_mirror") {
             qs.displayStrategy = DisplayStrategyPreference::Physical;
+        }
+        if (!out.sessionMode && q.contains("sessionMode")) {
+            const std::string sm = jsonStr(q, "sessionMode");
+            if (sm == "auto" || sm == "game" || sm == "desktop") {
+                out.sessionMode = parseSessionModeKind(sm);
+            }
         }
         out.quickSettings = std::move(qs);
     }

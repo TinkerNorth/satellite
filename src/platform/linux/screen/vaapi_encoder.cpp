@@ -1461,6 +1461,8 @@ LinuxEncodeResult VaapiEncoder::encode(const LinuxEncodeRequest& req) {
     return out;
 }
 
+bool VaapiEncoder::isHdr10Active() const noexcept { return impl_ && impl_->isHdr10; }
+
 bool VaapiEncoder::reconfigureBitrate(uint64_t bitsPerSecond) {
     if (!impl_) return false;
     impl_->currentBps =

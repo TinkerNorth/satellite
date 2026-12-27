@@ -557,7 +557,7 @@ GameStreamSatelliteAdapter::buildExternalRequestLocked(const LaunchRequest& laun
         req.video.width = rtsp->clientViewportWd > 0U ? rtsp->clientViewportWd : launch.width;
         req.video.height = rtsp->clientViewportHt > 0U ? rtsp->clientViewportHt : launch.height;
         req.video.fps = rtsp->maxFps > 0U ? rtsp->maxFps : launch.fps;
-        req.video.hdr10 = (rtsp->dynamicRangeMode != 0U) || launch.hdrMode;
+        req.video.hdr10 = (rtsp->dynamicRangeMode != 0U);
         req.video.bitDepth = req.video.hdr10 ? 10U : 8U;
         req.video.chroma = (rtsp->chromaSamplingType != 0U) ? screen::ChromaSubsampling::Yuv444
                                                             : screen::ChromaSubsampling::Yuv420;
@@ -616,9 +616,12 @@ bool GameStreamSatelliteAdapter::startSession(const LaunchRequest& request) {
             std::lock_guard<TrackedMutex> lock(stateMutex_);
             activeLaunch_ = request;
             activeLaunch_.appId = effectiveAppId;
+            // Clear stale prior RTSP params so /resume query parameters (mode=, hdrMode=)
+            // take effect cleanly until the new RTSP ANNOUNCE arrives.
+            hasRtspParams_ = false;
+            activeRtsp_ = RtspSessionParams{};
             if (request.fps > 0U) { activeFps_.store(request.fps, std::memory_order_release); }
-            extReq = buildExternalRequestLocked(activeLaunch_,
-                                                hasRtspParams_ ? &activeRtsp_ : nullptr, appIdStr);
+            extReq = buildExternalRequestLocked(activeLaunch_, nullptr, appIdStr);
             extReq.launchApp = false;
         }
         if (screen_ != nullptr) { (void)screen_->updateExternalMedia(extReq); }
@@ -665,8 +668,7 @@ void GameStreamSatelliteAdapter::stopMediaCapture() {
     }
 }
 
-void GameStreamSatelliteAdapter::flushPendingHdrPush() noexcept {
-    const uint8_t hdrPush = pendingHdrPush_.exchange(0U, std::memory_order_acq_rel);
+void GameStreamSatelliteAdapter::emitHdrModePacket(uint8_t hdrPush) noexcept {
     if (hdrPush == 1U) {
         HdrMetadata meta;
         meta.maxDisplayLuminance = 1000U;
@@ -678,6 +680,10 @@ void GameStreamSatelliteAdapter::flushPendingHdrPush() noexcept {
         // Zero one-way HDR10 latch: explicitly signal SDR transition over ENet control channel.
         (void)host_.pushHdrMode(false, HdrMetadata{});
     }
+}
+
+void GameStreamSatelliteAdapter::flushPendingHdrPush() noexcept {
+    emitHdrModePacket(pendingHdrPush_.exchange(0U, std::memory_order_acq_rel));
 }
 
 bool GameStreamSatelliteAdapter::beginStreaming(const RtspSessionParams& params) {
@@ -772,8 +778,13 @@ void GameStreamSatelliteAdapter::onExternalVideoFrame(
         const uint16_t latencyTenthsMs =
             static_cast<uint16_t>(std::min<uint64_t>(latencyUs / 100ULL, 65535ULL));
 
-        if (picture.refFrame == 0U && pendingHdrPush_.load(std::memory_order_acquire) != 0U) {
-            flushPendingHdrPush();
+        const uint8_t desiredPush = pendingHdrPush_.load(std::memory_order_acquire);
+        if (picture.refFrame == 0U && desiredPush != 0U && picture.hdr10 == (desiredPush == 1U)) {
+            uint8_t expected = desiredPush;
+            if (pendingHdrPush_.compare_exchange_strong(expected, 0U, std::memory_order_acq_rel,
+                                                        std::memory_order_acquire)) {
+                emitHdrModePacket(desiredPush);
+            }
         }
         (void)host_.sendVideoFrame(picture.frame, rtpTs, picture.annexB.data(),
                                    picture.annexB.size(), picture.refFrame == 0U, latencyTenthsMs);

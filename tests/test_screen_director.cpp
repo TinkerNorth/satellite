@@ -1810,14 +1810,18 @@ void testD103QuickSettingsAndLiveReconfigure() {
     EXPECT(!need(pickVideo(supersampled, hostSdrLocked)).hdr10);
 
     // Zero one-way HDR10 latch: hdr=Sdr clears hdr10 and bitDepth -> 8; hdr=Auto restores base.
-    QuickSettings sdrQs = mergeQuickSettings(qs, QuickSettings{.hdr = HdrMode::Sdr});
+    QuickSettings sdrPatch;
+    sdrPatch.hdr = HdrMode::Sdr;
+    QuickSettings sdrQs = mergeQuickSettings(qs, sdrPatch);
     const VideoParams sdrVideo = need(pickVideo(applyQuickSettings(client4k, sdrQs, true), vhost));
     EXPECT(!sdrVideo.hdr10);
     EXPECT_EQ(int{sdrVideo.bitDepth}, 8);
-    QuickSettings autoQs = mergeQuickSettings(sdrQs, QuickSettings{.targetWidth = 0U,
-                                                                   .targetHeight = 0U,
-                                                                   .maxBitrateKbps = 0U,
-                                                                   .hdr = HdrMode::Auto});
+    QuickSettings autoPatch;
+    autoPatch.targetWidth = 0U;
+    autoPatch.targetHeight = 0U;
+    autoPatch.maxBitrateKbps = 0U;
+    autoPatch.hdr = HdrMode::Auto;
+    QuickSettings autoQs = mergeQuickSettings(sdrQs, autoPatch);
     EXPECT(!autoQs.targetWidth.has_value());
     EXPECT(!autoQs.targetHeight.has_value());
     EXPECT(!autoQs.maxBitrateKbps.has_value());
@@ -1825,7 +1829,8 @@ void testD103QuickSettingsAndLiveReconfigure() {
     const VideoParams restored = need(pickVideo(applyQuickSettings(client4k, autoQs, true), vhost));
     EXPECT(restored == native4k);
 
-    TEST("D-103 Fast Path 1: BitrateController & FrameSchedule live cap + Auto reset + pacing");
+    TEST("D-103 Fast Path 1: BitrateController & FrameSchedule live cap + Auto reset + pacing + "
+         "congestion ceiling");
     SendLimits limits;
     limits.bitrate = {16'666, 25'000'000, 2'000'000, 120'000'000};
     limits.initialUserCapBps = 15'000'000;
@@ -1845,6 +1850,19 @@ void testD103QuickSettingsAndLiveReconfigure() {
     EXPECT(schedule.controller().bitsPerSecond() >= 25'000'000ULL);
     EXPECT(schedule.pathWait().fullAboveUs() > balancedFullUs);
 
+    // Active congestion ceiling (from onPathOurs) caps BOTH manual setUserCapBps() increases
+    // and Auto resets so neither jumps into a crowded radio.
+    {
+        BitrateController ctrl(limits.bitrate);
+        ctrl.onPathCrowded(10'000'000ULL, 1'000'000ULL);
+        ctrl.onPathOurs(10'000'000ULL, 1'200'000ULL); // ceilingBps_ = 8.5 Mbps, rate = 8.0 Mbps
+        EXPECT(ctrl.bitsPerSecond() <= 8'500'000ULL);
+        ctrl.setUserCapBps(20'000'000ULL);
+        EXPECT(ctrl.bitsPerSecond() <= 8'500'000ULL);
+        ctrl.setUserCapBps(0ULL);
+        EXPECT(ctrl.bitsPerSecond() <= 8'500'000ULL);
+    }
+
     TEST("D-103 ScreenDirector: Fast Path 1 rate tuning emits zero effects & preserves streamId");
     Pc pc(true);
     pc.director.setHostScreen(vhost, pc.nextStream++);
@@ -1857,8 +1875,10 @@ void testD103QuickSettingsAndLiveReconfigure() {
     const uint32_t epochBeforeRate = pc.epoch.current();
     ScreenPut rateOnly;
     rateOnly.keep = streamId;
-    rateOnly.quickSettings =
-        QuickSettings{.maxBitrateKbps = 25'000U, .pacingMode = PacingMode::LowestLatency};
+    QuickSettings rateOnlyQs;
+    rateOnlyQs.maxBitrateKbps = 25'000U;
+    rateOnlyQs.pacingMode = PacingMode::LowestLatency;
+    rateOnly.quickSettings = rateOnlyQs;
     EXPECT(pc.put(PHONE, rateOnly) == PutResult::Ok);
     EXPECT_EQ(pc.streamOf(PHONE), streamId);
     EXPECT(pc.last.empty());
@@ -1868,7 +1888,10 @@ void testD103QuickSettingsAndLiveReconfigure() {
     // Clearing bitrate back to Auto via explicit 0.
     ScreenPut rateAuto;
     rateAuto.keep = streamId;
-    rateAuto.quickSettings = QuickSettings{.maxBitrateKbps = 0U, .pacingMode = PacingMode::Smooth};
+    QuickSettings rateAutoQs;
+    rateAutoQs.maxBitrateKbps = 0U;
+    rateAutoQs.pacingMode = PacingMode::Smooth;
+    rateAuto.quickSettings = rateAutoQs;
     EXPECT(pc.put(PHONE, rateAuto) == PutResult::Ok);
     EXPECT_EQ(pc.streamOf(PHONE), streamId);
     EXPECT(pc.last.empty());
@@ -1880,8 +1903,12 @@ void testD103QuickSettingsAndLiveReconfigure() {
     const uint32_t epochBeforeFast2 = pc.epoch.current();
     ScreenPut dropTo1080Sdr;
     dropTo1080Sdr.keep = streamId;
-    dropTo1080Sdr.quickSettings =
-        QuickSettings{.maxWidth = 1920U, .maxHeight = 1080U, .maxFps = 60U, .hdr = HdrMode::Sdr};
+    QuickSettings dropQs;
+    dropQs.maxWidth = 1920U;
+    dropQs.maxHeight = 1080U;
+    dropQs.maxFps = 60U;
+    dropQs.hdr = HdrMode::Sdr;
+    dropTo1080Sdr.quickSettings = dropQs;
     EXPECT(pc.put(PHONE, dropTo1080Sdr) == PutResult::Ok);
     EXPECT_EQ(pc.streamOf(PHONE), streamId);
     EXPECT(pc.effect(ScreenEffectKind::EndStream) == nullptr);
@@ -1899,8 +1926,12 @@ void testD103QuickSettingsAndLiveReconfigure() {
     // Reverting every knob back to Auto restores baseViewer's full 4K 240 Hz HDR10 on same id!
     ScreenPut backToAuto;
     backToAuto.keep = streamId;
-    backToAuto.quickSettings =
-        QuickSettings{.maxWidth = 0U, .maxHeight = 0U, .maxFps = 0U, .hdr = HdrMode::Auto};
+    QuickSettings backToAutoQs;
+    backToAutoQs.maxWidth = 0U;
+    backToAutoQs.maxHeight = 0U;
+    backToAutoQs.maxFps = 0U;
+    backToAutoQs.hdr = HdrMode::Auto;
+    backToAuto.quickSettings = backToAutoQs;
     EXPECT(pc.put(PHONE, backToAuto) == PutResult::Ok);
     EXPECT_EQ(pc.streamOf(PHONE), streamId);
     EXPECT(pc.effect(ScreenEffectKind::UpdatePicture) != nullptr);
@@ -1916,7 +1947,9 @@ void testD103QuickSettingsAndLiveReconfigure() {
     // Legacy viewer (liveCodecSwitch == false): HEVC -> H.264 replaces stream without stopping app.
     ScreenPut toH264;
     toH264.keep = streamId;
-    toH264.quickSettings = QuickSettings{.codec = CodecPreference::H264};
+    QuickSettings toH264Qs;
+    toH264Qs.codec = CodecPreference::H264;
+    toH264.quickSettings = toH264Qs;
     EXPECT(pc.put(PHONE, toH264) == PutResult::Ok);
     EXPECT(pc.ended(streamId, EndReason::Restarted));
     EXPECT(pc.effect(ScreenEffectKind::AskAppToClose) == nullptr);
@@ -1932,7 +1965,9 @@ void testD103QuickSettingsAndLiveReconfigure() {
     EXPECT(need(pc.paramsOf(TV).video).codec == VideoCodec::Hevc);
     ScreenPut liveH264;
     liveH264.keep = modernId;
-    liveH264.quickSettings = QuickSettings{.codec = CodecPreference::H264};
+    QuickSettings liveH264Qs;
+    liveH264Qs.codec = CodecPreference::H264;
+    liveH264.quickSettings = liveH264Qs;
     EXPECT(pc.put(TV, liveH264) == PutResult::Ok);
     EXPECT_EQ(pc.streamOf(TV), modernId);
     EXPECT(pc.effect(ScreenEffectKind::UpdatePicture) != nullptr);

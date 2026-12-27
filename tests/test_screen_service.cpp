@@ -1169,30 +1169,39 @@ void testD103LiveReconfigureAndVirtualCeiling() {
     // 4K 240 Hz HDR10 client gets full 3840x2160 @ 240 Hz HDR10 despite 1080p 60 Hz physical.
     ScreenDevice client(host, "a");
     ScreenRequest req = client.request();
-    req.viewer->videoCount = 2;
-    req.viewer->video[0] = {VideoCodec::Hevc, 3840, 2160, 240, true, true};
-    req.viewer->video[1] = {VideoCodec::H264, 3840, 2160, 120, false, false};
-    req.viewer->displayWidth = 3840;
-    req.viewer->displayHeight = 2160;
-    req.viewer->displayRefreshHz = 240;
-    req.viewer->displayHdr10 = true;
+    EXPECT(req.viewer.has_value());
+    if (req.viewer) {
+        ViewerDescriptor& v = *req.viewer;
+        v.videoCount = 2;
+        v.video[0] = {VideoCodec::Hevc, 3840, 2160, 240, true, true};
+        v.video[1] = {VideoCodec::H264, 3840, 2160, 120, false, false};
+        v.displayWidth = 3840;
+        v.displayHeight = 2160;
+        v.displayRefreshHz = 240;
+        v.displayHdr10 = true;
+    }
     EXPECT(client.ask(req) == ScreenAnswer::Ok);
     EXPECT(client.sees(5));
     const uint32_t streamId = client.stream;
     const ScreenDocument docInitial = client.read();
     EXPECT(docInitial.view.stream.has_value() && docInitial.view.stream->params.video.has_value());
-    EXPECT_EQ(docInitial.view.stream->params.video->width, 3840U);
-    EXPECT_EQ(docInitial.view.stream->params.video->height, 2160U);
-    EXPECT_EQ(docInitial.view.stream->params.video->fps, 240U);
-    EXPECT(docInitial.view.stream->params.video->hdr10);
+    if (docInitial.view.stream && docInitial.view.stream->params.video) {
+        const VideoParams& v = *docInitial.view.stream->params.video;
+        EXPECT_EQ(v.width, 3840U);
+        EXPECT_EQ(v.height, 2160U);
+        EXPECT_EQ(v.fps, 240U);
+        EXPECT(v.hdr10);
+    }
     EXPECT_EQ(host.picture.starts.load(), 1U);
     EXPECT_EQ(host.picture.reconfigures.load(), 0U);
 
     TEST("D-103 Fast Path 1: lock-free bitrate cap & Auto reset + pacing triggers 0 restarts");
     ScreenRequest capReq;
     capReq.keep = streamId;
-    capReq.quickSettings =
-        QuickSettings{.maxBitrateKbps = 10'000U, .pacingMode = PacingMode::LowestLatency};
+    QuickSettings capQs;
+    capQs.maxBitrateKbps = 10'000U;
+    capQs.pacingMode = PacingMode::LowestLatency;
+    capReq.quickSettings = capQs;
     EXPECT(client.ask(capReq) == ScreenAnswer::Ok);
     EXPECT_EQ(client.stream, streamId);
     EXPECT(waitUntil([&] {
@@ -1207,8 +1216,10 @@ void testD103LiveReconfigureAndVirtualCeiling() {
     // Explicit maxBitrateKbps: 0 clears cap back to Auto (> 10 Mbps) with 0 restarts.
     ScreenRequest autoCapReq;
     autoCapReq.keep = streamId;
-    autoCapReq.quickSettings =
-        QuickSettings{.maxBitrateKbps = 0U, .pacingMode = PacingMode::Smooth};
+    QuickSettings autoCapQs;
+    autoCapQs.maxBitrateKbps = 0U;
+    autoCapQs.pacingMode = PacingMode::Smooth;
+    autoCapReq.quickSettings = autoCapQs;
     EXPECT(client.ask(autoCapReq) == ScreenAnswer::Ok);
     EXPECT_EQ(client.stream, streamId);
     EXPECT(waitUntil([&] {
@@ -1225,8 +1236,12 @@ void testD103LiveReconfigureAndVirtualCeiling() {
     const uint32_t framesBefore = client.viewer->frames.load();
     ScreenRequest liveSdr;
     liveSdr.keep = streamId;
-    liveSdr.quickSettings =
-        QuickSettings{.maxWidth = 1920U, .maxHeight = 1080U, .maxFps = 60U, .hdr = HdrMode::Sdr};
+    QuickSettings liveSdrQs;
+    liveSdrQs.maxWidth = 1920U;
+    liveSdrQs.maxHeight = 1080U;
+    liveSdrQs.maxFps = 60U;
+    liveSdrQs.hdr = HdrMode::Sdr;
+    liveSdr.quickSettings = liveSdrQs;
     EXPECT(client.ask(liveSdr) == ScreenAnswer::Ok);
     EXPECT_EQ(client.stream, streamId);
     EXPECT(waitUntil([&] { return host.picture.reconfigures.load() == 1U; }));
@@ -1237,42 +1252,88 @@ void testD103LiveReconfigureAndVirtualCeiling() {
     {
         const std::lock_guard<std::mutex> lk(host.picture.stateMutex);
         EXPECT(host.picture.lastStart.has_value());
-        EXPECT_EQ(host.picture.lastStart->video.width, 1920U);
-        EXPECT_EQ(host.picture.lastStart->video.height, 1080U);
-        EXPECT_EQ(host.picture.lastStart->video.fps, 60U);
-        EXPECT(!host.picture.lastStart->video.hdr10);
-        EXPECT(host.picture.lastStart->hdrMode == HdrMode::Sdr);
+        if (host.picture.lastStart) {
+            const PictureStart& ls = *host.picture.lastStart;
+            EXPECT_EQ(ls.video.width, 1920U);
+            EXPECT_EQ(ls.video.height, 1080U);
+            EXPECT_EQ(ls.video.fps, 60U);
+            EXPECT(!ls.video.hdr10);
+            EXPECT(ls.hdrMode == HdrMode::Sdr);
+        }
     }
 
     // Revert back to Auto -> restores 4K 240 Hz HDR10 via in-place reconfigure on same streamId.
     ScreenRequest liveAuto;
     liveAuto.keep = streamId;
-    liveAuto.quickSettings =
-        QuickSettings{.maxWidth = 0U, .maxHeight = 0U, .maxFps = 0U, .hdr = HdrMode::Auto};
+    QuickSettings liveAutoQs;
+    liveAutoQs.maxWidth = 0U;
+    liveAutoQs.maxHeight = 0U;
+    liveAutoQs.maxFps = 0U;
+    liveAutoQs.hdr = HdrMode::Auto;
+    liveAuto.quickSettings = liveAutoQs;
     EXPECT(client.ask(liveAuto) == ScreenAnswer::Ok);
     EXPECT_EQ(client.stream, streamId);
     EXPECT(waitUntil([&] { return host.picture.reconfigures.load() == 2U; }));
     EXPECT_EQ(client.viewer->ends.load(), 0U);
     {
         const std::lock_guard<std::mutex> lk(host.picture.stateMutex);
-        EXPECT_EQ(host.picture.lastStart->video.width, 3840U);
-        EXPECT_EQ(host.picture.lastStart->video.height, 2160U);
-        EXPECT_EQ(host.picture.lastStart->video.fps, 240U);
-        EXPECT(host.picture.lastStart->video.hdr10);
+        EXPECT(host.picture.lastStart.has_value());
+        if (host.picture.lastStart) {
+            const PictureStart& ls = *host.picture.lastStart;
+            EXPECT_EQ(ls.video.width, 3840U);
+            EXPECT_EQ(ls.video.height, 2160U);
+            EXPECT_EQ(ls.video.fps, 240U);
+            EXPECT(ls.video.hdr10);
+        }
     }
 
     TEST("D-103: client displayStrategy=physical switches live to 1080p 60 Hz when owner is Auto, "
-         "and owner PhysicalMirror enforces physical 1080p 60 Hz ceiling");
+         "takeover viewer never inherits stale Physical clamp, and owner PhysicalMirror enforces "
+         "physical 1080p 60 Hz ceiling");
     ScreenRequest livePhys;
     livePhys.keep = streamId;
-    livePhys.quickSettings = QuickSettings{.displayStrategy = DisplayStrategyPreference::Physical};
+    QuickSettings livePhysQs;
+    livePhysQs.displayStrategy = DisplayStrategyPreference::Physical;
+    livePhys.quickSettings = livePhysQs;
     EXPECT(client.ask(livePhys) == ScreenAnswer::Ok);
     EXPECT_EQ(client.stream, streamId);
     EXPECT(waitUntil([&] { return host.picture.reconfigures.load() == 3U; }));
     const ScreenDocument docPhys = client.read();
-    EXPECT_EQ(docPhys.view.stream->params.video->width, 1920U);
-    EXPECT_EQ(docPhys.view.stream->params.video->height, 1080U);
-    EXPECT_EQ(docPhys.view.stream->params.video->fps, 60U);
+    EXPECT(docPhys.view.stream.has_value() && docPhys.view.stream->params.video.has_value());
+    if (docPhys.view.stream && docPhys.view.stream->params.video) {
+        const VideoParams& v = *docPhys.view.stream->params.video;
+        EXPECT_EQ(v.width, 1920U);
+        EXPECT_EQ(v.height, 1080U);
+        EXPECT_EQ(v.fps, 60U);
+    }
+
+    // Viewer 2 takes over with NO displayStrategy override -> must reset director_.hostScreen()
+    // back to the host default (4K 240 Hz HDR10) instead of inheriting Viewer 1's Physical clamp!
+    ScreenDevice takeoverClient(host, "b");
+    ScreenRequest takeoverReq = takeoverClient.request();
+    EXPECT(takeoverReq.viewer.has_value());
+    if (takeoverReq.viewer) {
+        ViewerDescriptor& v = *takeoverReq.viewer;
+        v.videoCount = 2;
+        v.video[0] = {VideoCodec::Hevc, 3840, 2160, 240, true, true};
+        v.video[1] = {VideoCodec::H264, 3840, 2160, 120, false, false};
+        v.displayWidth = 3840;
+        v.displayHeight = 2160;
+        v.displayRefreshHz = 240;
+        v.displayHdr10 = true;
+    }
+    EXPECT(takeoverClient.ask(takeoverReq) == ScreenAnswer::Ok);
+    EXPECT(takeoverClient.sees(5));
+    const ScreenDocument docTakeover = takeoverClient.read();
+    EXPECT(docTakeover.view.stream.has_value() &&
+           docTakeover.view.stream->params.video.has_value());
+    if (docTakeover.view.stream && docTakeover.view.stream->params.video) {
+        const VideoParams& v = *docTakeover.view.stream->params.video;
+        EXPECT_EQ(v.width, 3840U);
+        EXPECT_EQ(v.height, 2160U);
+        EXPECT_EQ(v.fps, 240U);
+        EXPECT(v.hdr10);
+    }
 
     // Owner pins PhysicalMirror -> client displayStrategy=virtual cannot override owner policy.
     ownerStrategy.store(DisplayStrategy::PhysicalMirror);
@@ -1281,13 +1342,19 @@ void testD103LiveReconfigureAndVirtualCeiling() {
         return host.screen.overview().displayStrategyActive == DisplayStrategy::PhysicalMirror;
     }));
     ScreenRequest tryVirtual;
-    tryVirtual.keep = client.stream;
-    tryVirtual.quickSettings = QuickSettings{.displayStrategy = DisplayStrategyPreference::Virtual};
-    EXPECT(client.ask(tryVirtual) == ScreenAnswer::Ok);
-    const ScreenDocument docPinned = client.read();
-    EXPECT_EQ(docPinned.view.stream->params.video->width, 1920U);
-    EXPECT_EQ(docPinned.view.stream->params.video->height, 1080U);
-    EXPECT_EQ(docPinned.view.stream->params.video->fps, 60U);
+    tryVirtual.keep = takeoverClient.stream;
+    QuickSettings tryVirtualQs;
+    tryVirtualQs.displayStrategy = DisplayStrategyPreference::Virtual;
+    tryVirtual.quickSettings = tryVirtualQs;
+    EXPECT(takeoverClient.ask(tryVirtual) == ScreenAnswer::Ok);
+    const ScreenDocument docPinned = takeoverClient.read();
+    EXPECT(docPinned.view.stream.has_value() && docPinned.view.stream->params.video.has_value());
+    if (docPinned.view.stream && docPinned.view.stream->params.video) {
+        const VideoParams& v = *docPinned.view.stream->params.video;
+        EXPECT_EQ(v.width, 1920U);
+        EXPECT_EQ(v.height, 1080U);
+        EXPECT_EQ(v.fps, 60U);
+    }
 }
 
 void testD104ConcurrentLookupArtDecoupledFromWatchdog() {
@@ -1310,6 +1377,7 @@ void testD104ConcurrentLookupArtDecoupledFromWatchdog() {
     std::atomic<bool> failed{false};
     std::atomic<bool> sawNotResponding{false};
     std::vector<std::thread> readers;
+    readers.reserve(4U);
     for (int t = 0; t < 4; ++t) {
         readers.emplace_back([&, t] {
             for (int iter = 0; iter < 2; ++iter) {

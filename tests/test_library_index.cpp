@@ -121,11 +121,62 @@ void testSecurityInvariants(const std::filesystem::path& tmpRoot) {
         !validateArtCandidate(ArtCandidate{bogusPng, trustedRoot, {}, {}}, AppArtVariant::Capsule)
              .has_value());
 
+    // Direct isCanonicalPathWithinRoot() hardening: rejects ".." anywhere in the suffix even if
+    // called without weakly_canonical(), and rejects "." referring to the root itself.
+    EXPECT(!isCanonicalPathWithinRoot(trustedRoot / "sub" / ".." / ".." / "outside" / "secret.png",
+                                      trustedRoot));
+    EXPECT(!isCanonicalPathWithinRoot(trustedRoot / ".", trustedRoot));
+    EXPECT(isCanonicalPathWithinRoot(trustedRoot / "sub" / "good.png", trustedRoot));
+
     // Inline bytes also enforce <= 4 MiB and magic-byte sniffing.
     EXPECT(!validateArtCandidate(ArtCandidate{{}, {}, "not-image-bytes", {}}, AppArtVariant::Icon)
                 .has_value());
     EXPECT(validateArtCandidate(ArtCandidate{{}, {}, makeFakePng(64), {}}, AppArtVariant::Icon)
                .has_value());
+
+    TEST("Steam shortcut icons & Heroic sideload art reject arbitrary paths outside explicit "
+         "trusted roots (zero parent_path bypass)");
+    const std::filesystem::path appDir = tmpRoot / "game_install";
+    const std::filesystem::path appIcon = appDir / "game_icon.png";
+    const std::filesystem::path appCover = appDir / "cover.png";
+    const std::filesystem::path appExe = appDir / "game.bin";
+    writeFile(appIcon, makeFakePng(64));
+    writeFile(appCover, makeFakePng(64));
+    writeFile(appExe, "binary");
+
+    // Steam shortcut icon pointing outside steamRoot/appDir is rejected; inside appDir passes.
+    const auto blockedShortcut = resolveSteamShortcutArtCandidates(0x80000001U, outsidePng.string(),
+                                                                   {}, trustedRoot, {appDir});
+    EXPECT(!blockedShortcut[appArtVariantIndex(AppArtVariant::Icon)].has_value());
+    const auto allowedShortcut =
+        resolveSteamShortcutArtCandidates(0x80000001U, appIcon.string(), {}, trustedRoot, {appDir});
+    EXPECT(allowedShortcut[appArtVariantIndex(AppArtVariant::Icon)].has_value());
+    if (const auto& cand = allowedShortcut[appArtVariantIndex(AppArtVariant::Icon)]) {
+        EXPECT(validateArtCandidate(*cand, AppArtVariant::Icon).has_value());
+    }
+
+    // Heroic sideload art pointing outside heroicRoot and install dir is rejected; inside appDir
+    // passes cleanly.
+    const std::filesystem::path heroicSec = tmpRoot / "heroic_sec";
+    writeFile(
+        heroicSec / "sideload_apps" / "library.json",
+        std::string(
+            R"({"games":[{"app_name":"bad","title":"Evil Sideload","install":{"executable":")") +
+            appExe.generic_string() + R"("},"art_cover":")" + outsidePng.generic_string() +
+            R"(","art_square":"\\\\smb\\share\\leak.png"},{"app_name":"good","title":"Good Sideload","install":{"executable":")" +
+            appExe.generic_string() + R"("},"art_cover":")" + appCover.generic_string() +
+            R"("}]})");
+    LauncherScanContext secCtx;
+    scanHeroicConfigDirectory(heroicSec, secCtx);
+    LibraryIndexService secSvc([&]() {
+        LibraryScanResult res;
+        res.entries = secCtx.entries;
+        return res;
+    });
+    (void)secSvc.scanNow();
+    EXPECT(secSvc.getArt("heroic:bad", AppArtVariant::Capsule).status == ArtLookupStatus::NotFound);
+    EXPECT(secSvc.getArt("heroic:bad", AppArtVariant::Hero).status == ArtLookupStatus::NotFound);
+    EXPECT(secSvc.getArt("heroic:good", AppArtVariant::Capsule).status == ArtLookupStatus::Found);
 }
 
 void testLruCacheEvictionAndEtag304(const std::filesystem::path& tmpRoot) {
@@ -385,6 +436,7 @@ void testDebouncedBackgroundAndConcurrentReads(const std::filesystem::path& tmpR
     // Hammer concurrent getArt() across 8 threads while triggering refreshes!
     std::atomic<bool> failed{false};
     std::vector<std::thread> readers;
+    readers.reserve(8U);
     for (int t = 0; t < 8; ++t) {
         readers.emplace_back([&]() {
             for (int iter = 0; iter < 50; ++iter) {
@@ -408,9 +460,9 @@ void testDebouncedBackgroundAndConcurrentReads(const std::filesystem::path& tmpR
 int main() {
     return satellite::test::runMain("test_library_index", [] {
 #ifdef _WIN32
-        const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+        const auto pid = static_cast<unsigned long>(GetCurrentProcessId());
 #else
-        const unsigned long pid = static_cast<unsigned long>(::getpid());
+        const auto pid = static_cast<unsigned long>(::getpid());
 #endif
         const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
         const auto tmpRoot =

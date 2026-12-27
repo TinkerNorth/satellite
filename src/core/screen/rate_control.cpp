@@ -55,15 +55,21 @@ void BitrateController::setUserCapBps(uint64_t userCapBps) noexcept {
     limits_.capBps = effectiveCap;
     if (bitsPerSecond_ > effectiveCap) {
         bitsPerSecond_ = effectiveCap;
-    } else if (userCapBps == 0ULL && !behind_ && bitsPerSecond_ < limits_.startBps) {
-        const uint64_t target = std::min(limits_.startBps, effectiveCap);
-        if (ceilingUntilUs_ == 0 || target <= ceilingBps_) {
-            bitsPerSecond_ = std::max(bitsPerSecond_, target);
-        }
-    } else if (userCapBps != 0ULL && !behind_ && bitsPerSecond_ < effectiveCap &&
-               effectiveCap <= limits_.startBps) {
-        bitsPerSecond_ = std::max(bitsPerSecond_, effectiveCap);
+        return;
     }
+    if (behind_) return;
+
+    uint64_t target = 0ULL;
+    if (userCapBps == 0ULL) {
+        if (bitsPerSecond_ < limits_.startBps) target = std::min(limits_.startBps, effectiveCap);
+    } else if (bitsPerSecond_ < effectiveCap && effectiveCap <= limits_.startBps) {
+        target = effectiveCap;
+    }
+    if (target == 0ULL) return;
+    if (ceilingUntilUs_ != 0ULL) {
+        target = std::min(target, std::max(ceilingBps_, limits_.floorBps));
+    }
+    bitsPerSecond_ = std::max(bitsPerSecond_, target);
 }
 
 uint64_t BitrateController::climbLimitOfCapacityPercent() const noexcept {

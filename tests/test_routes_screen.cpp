@@ -1136,6 +1136,16 @@ void testD103QuickSettingsAndProbedCapabilities() {
     EXPECT_EQ(sm.status, 200);
     EXPECT_EQ(jsonStr(sm.json, "sessionMode"), std::string("game"));
 
+    // Optional quickSettings.sessionMode fallback when top-level sessionMode is absent,
+    // and top-level sessionMode wins when both are present.
+    const Answer smFallback = phone.write(R"({"quickSettings":{"sessionMode":"desktop"}})");
+    EXPECT_EQ(smFallback.status, 200);
+    EXPECT_EQ(jsonStr(smFallback.json, "sessionMode"), std::string("desktop"));
+    const Answer smTopWins =
+        phone.write(R"({"sessionMode":"game","quickSettings":{"sessionMode":"desktop"}})");
+    EXPECT_EQ(smTopWins.status, 200);
+    EXPECT_EQ(jsonStr(smTopWins.json, "sessionMode"), std::string("game"));
+
     // Fast Path 2: live resolution/FPS change via quickSettings-only preserves streamId.
     const Answer lowRes = phone.write(R"({"keep":)" + std::to_string(streamId) +
                                       R"(,"quickSettings":{"maxWidth":640,"maxHeight":360,)"

@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -347,8 +348,8 @@ struct Sqlite3Stmt;
 
 constexpr int SQLITE_OK_CODE = 0;
 constexpr int SQLITE_ROW_CODE = 100;
-constexpr int SQLITE_OPEN_READONLY_FLAG = 0x00000001;
-constexpr int SQLITE_OPEN_URI_FLAG = 0x00000040;
+constexpr unsigned int SQLITE_OPEN_READONLY_FLAG = 0x00000001U;
+constexpr unsigned int SQLITE_OPEN_URI_FLAG = 0x00000040U;
 
 void scanLutrisSqliteDb(const std::filesystem::path& dbPath, const std::filesystem::path& cacheDir,
                         const std::filesystem::path& hicolorIconsDir, LauncherScanContext& ctx,
@@ -382,8 +383,8 @@ void scanLutrisSqliteDb(const std::filesystem::path& dbPath, const std::filesyst
 
     const std::string uri = "file:" + dbPath.string() + "?immutable=1";
     Sqlite3Db* db = nullptr;
-    if (openV2(uri.c_str(), &db, SQLITE_OPEN_READONLY_FLAG | SQLITE_OPEN_URI_FLAG, nullptr) !=
-            SQLITE_OK_CODE ||
+    if (openV2(uri.c_str(), &db, static_cast<int>(SQLITE_OPEN_READONLY_FLAG | SQLITE_OPEN_URI_FLAG),
+               nullptr) != SQLITE_OK_CODE ||
         db == nullptr) {
         if (db != nullptr) closeV2(db);
         return;
@@ -424,7 +425,7 @@ void scanLutrisSqliteDb(const std::filesystem::path& dbPath, const std::filesyst
             scanned.app.closable = true;
             scanned.app.sessionModeHint = "game";
             if (lastPlayed > 0) scanned.app.lastPlayed = static_cast<uint64_t>(lastPlayed);
-            if (playtimeHours > 0.0) {
+            if (std::isfinite(playtimeHours) && playtimeHours > 0.0) {
                 const double minutes = playtimeHours * 60.0;
                 const double capped =
                     std::min(minutes, static_cast<double>(std::numeric_limits<uint32_t>::max()));
@@ -512,14 +513,61 @@ LinuxCommand parseXdgExecCommand(std::string_view execLine) {
     return cmd;
 }
 
-std::optional<ArtCandidate> findLinuxThemeIcon(const std::string& iconName,
-                                               const std::string& home) {
+bool isSafeLinuxAppIconRoot(const std::filesystem::path& dir, const std::string& home) {
+    if (dir.empty()) return false;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec) || ec) return false;
+    const std::filesystem::path canon = std::filesystem::weakly_canonical(dir, ec);
+    if (ec || canon.empty()) return false;
+    const std::string s = canon.string();
+    // Never treat broad system or user home directories as a blanket app icon root.
+    if (s == "/" || s == "/bin" || s == "/sbin" || s == "/usr" || s == "/usr/bin" ||
+        s == "/usr/local" || s == "/usr/local/bin" || s == "/etc" || s == "/var" || s == "/tmp" ||
+        s == "/home") {
+        return false;
+    }
+    if (!home.empty()) {
+        const std::filesystem::path canonHome = std::filesystem::weakly_canonical(home, ec);
+        if (!ec && canon == canonHome) return false;
+    }
+    return true;
+}
+
+std::optional<ArtCandidate>
+findLinuxThemeIcon(const std::string& iconName, const std::string& home,
+                   const std::vector<std::filesystem::path>& appTrustedRoots) {
     if (iconName.empty() || isRemoteUrl(iconName)) return std::nullopt;
     std::error_code ec;
     const std::filesystem::path direct(iconName);
-    if (direct.is_absolute() && std::filesystem::is_regular_file(direct, ec) &&
-        direct.has_parent_path()) {
-        return ArtCandidate{direct, direct.parent_path(), {}, {}};
+    if (direct.is_absolute()) {
+        const std::filesystem::path canonDirect = std::filesystem::weakly_canonical(direct, ec);
+        if (ec || canonDirect.empty() || !std::filesystem::is_regular_file(canonDirect, ec) || ec) {
+            return std::nullopt;
+        }
+        std::vector<std::filesystem::path> allowedRoots = {
+            "/usr/share/icons",
+            "/usr/share/pixmaps",
+            "/usr/local/share/icons",
+            "/usr/local/share/pixmaps",
+            "/var/lib/flatpak/exports/share/icons",
+        };
+        allowedRoots.reserve(allowedRoots.size() + appTrustedRoots.size() + 2U);
+        if (!home.empty()) {
+            allowedRoots.emplace_back(home + "/.local/share/icons");
+            allowedRoots.emplace_back(home + "/.local/share/flatpak/exports/share/icons");
+        }
+        for (const auto& r : appTrustedRoots) {
+            if (isSafeLinuxAppIconRoot(r, home)) allowedRoots.push_back(r);
+        }
+        for (const auto& root : allowedRoots) {
+            if (!dirExists(root)) continue;
+            const std::filesystem::path canonRoot = std::filesystem::weakly_canonical(root, ec);
+            if (ec || canonRoot.empty()) continue;
+            if (isCanonicalPathWithinRoot(canonDirect, canonRoot)) {
+                return ArtCandidate{direct, root, {}, {}};
+            }
+        }
+        return std::nullopt;
     }
     std::vector<std::filesystem::path> roots;
     if (!home.empty()) {
@@ -589,7 +637,18 @@ void scanLinuxXdgDesktopGames(const std::string& home, LauncherScanContext& ctx,
             scanned.app.closable = true;
             scanned.app.sessionModeHint = "game";
 
-            if (auto icon = findLinuxThemeIcon(parsed->iconName, home)) {
+            std::vector<std::filesystem::path> appIconRoots;
+            if (!parsed->workingDir.empty() && !isRemoteUrl(parsed->workingDir)) {
+                appIconRoots.emplace_back(parsed->workingDir);
+            }
+            if (!cmd.program.empty() && !isRemoteUrl(cmd.program)) {
+                const std::filesystem::path progPath(cmd.program);
+                if (progPath.is_absolute() && std::filesystem::is_regular_file(progPath, ec) &&
+                    progPath.has_parent_path()) {
+                    appIconRoots.push_back(progPath.parent_path());
+                }
+            }
+            if (auto icon = findLinuxThemeIcon(parsed->iconName, home, appIconRoots)) {
                 scanned.artCandidates[appArtVariantIndex(AppArtVariant::Icon)] = icon;
                 scanned.artCandidates[appArtVariantIndex(AppArtVariant::Capsule)] = std::move(icon);
             }
@@ -674,6 +733,7 @@ LinuxAppsPort::LinuxAppsPort() {
     libraryIndex_ = std::make_unique<LibraryIndexService>(
         [this]() { return scanLocalGamesCatalog(); }, std::move(idxCfg));
     libraryIndex_->start();
+    libraryIndex_->requestRefresh(/*immediate=*/true);
     watcher_ = std::thread([this] { watchLoop(); });
 }
 
@@ -954,8 +1014,12 @@ std::vector<FoundApp> LinuxAppsPort::buildMergedCatalog(bool capToMaxApps) {
     }
 
     if (discoverLocalGames_.load(std::memory_order_acquire) && libraryIndex_) {
-        // Share one cached LibraryIndexService snapshot across list() and library() (fixes B2).
-        const auto libSnap = libraryIndex_->ensureInitialScan();
+        // Share one cached LibraryIndexService snapshot across list() and library() without
+        // blocking ScreenWorker inside onPort(); background scan notifies changed_ when ready.
+        const auto libSnap = libraryIndex_->snapshot();
+        if (!libSnap || libSnap->catalogVersion == 0U) {
+            libraryIndex_->requestRefresh(/*immediate=*/true);
+        }
         std::vector<FoundApp> games = libSnap ? libSnap->apps : std::vector<FoundApp>{};
         if (!games.empty()) {
             const auto runningSteamIds = collectRunningLinuxSteamAppIds(snap.processes);
@@ -1004,7 +1068,6 @@ std::optional<AppArtFile> LinuxAppsPort::appArt(const std::string& id, std::stri
 ArtLookupResult LinuxAppsPort::lookupArt(const std::string& id, std::string_view variant,
                                          std::string_view ifNoneMatch) {
     if (!libraryIndex_) return {ArtLookupStatus::NotFound, std::nullopt, {}};
-    (void)libraryIndex_->ensureInitialScan();
     return libraryIndex_->getArt(id, variant, ifNoneMatch);
 }
 
@@ -1032,7 +1095,6 @@ std::optional<int64_t> LinuxAppsPort::start(const std::string& id) {
         return err;
     }
     if (id != STEAM_APP_ID) {
-        if (libraryIndex_) (void)libraryIndex_->ensureInitialScan();
         std::optional<LinuxCommand> cmd;
         {
             const std::lock_guard<std::mutex> lock(metaMtx_);
@@ -1092,7 +1154,6 @@ AppCloseAttempt LinuxAppsPort::askToClose(const std::string& id, bool force) {
         return signaled ? AppCloseAttempt::Requested : AppCloseAttempt::Refused;
     }
     if (id != STEAM_APP_ID) {
-        if (libraryIndex_) (void)libraryIndex_->ensureInitialScan();
         std::string installDir;
         {
             const std::lock_guard<std::mutex> lock(metaMtx_);

@@ -30,7 +30,7 @@ void testFoundAppDefaultsAndVariants() {
     EXPECT(!minimal.art.icon.available);
 
     TEST("AppArtVariant preserves Capsule alias for Cover and adds Logo");
-    EXPECT(AppArtVariant::Cover == AppArtVariant::Capsule);
+    static_assert(AppArtVariant::Cover == AppArtVariant::Capsule);
     EXPECT(parseAppArtVariant("cover") == AppArtVariant::Capsule);
     EXPECT(parseAppArtVariant("CAPSULE") == AppArtVariant::Capsule);
     EXPECT(parseAppArtVariant("hero") == AppArtVariant::Hero);

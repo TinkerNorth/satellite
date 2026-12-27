@@ -124,8 +124,8 @@ bool ScreenLanes::setPictureRateTuning(uint32_t streamId, uint64_t userCapBps,
                                        PacingMode pacingMode) noexcept {
     Owned* owned = ownedOf(streamId);
     if (owned == nullptr || !owned->picture) return false;
-    owned->picture->userCapBps.store(userCapBps, std::memory_order_relaxed);
-    owned->picture->pacingMode.store(static_cast<uint8_t>(pacingMode), std::memory_order_relaxed);
+    owned->picture->rateTuningPacked.store(LanePicture::packRateTuning(userCapBps, pacingMode),
+                                           std::memory_order_release);
     owned->picture->tuningGen.fetch_add(1U, std::memory_order_release);
     senderWake_.notify();
     return true;

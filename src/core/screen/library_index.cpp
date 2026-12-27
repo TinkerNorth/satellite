@@ -61,7 +61,7 @@ std::string makeFileArtEtag(AppArtVariant variant, const std::filesystem::path& 
     return out;
 }
 
-bool ifNoneMatchMatches(std::string_view header, std::string_view etag) noexcept {
+bool ifNoneMatchMatches(std::string_view header, std::string_view etag) {
     if (header.empty() || etag.empty()) return false;
     size_t pos = 0;
     while (pos < header.size()) {
@@ -116,7 +116,7 @@ firstExistingRegularFile(const std::filesystem::path& baseDir,
     std::error_code ec;
     if (!std::filesystem::is_directory(baseDir, ec)) return std::nullopt;
     for (const std::string& rel : relativeNames) {
-        const std::filesystem::path cand = baseDir / rel;
+        std::filesystem::path cand = baseDir / rel;
         if (std::filesystem::is_regular_file(cand, ec)) return cand;
     }
     return std::nullopt;
@@ -173,6 +173,70 @@ std::filesystem::path joinRelativeNormalized(const std::filesystem::path& root,
     return root / norm;
 }
 
+bool pathComponentEqual(const std::filesystem::path& a, const std::filesystem::path& b) {
+#ifdef _WIN32
+    const std::wstring& sa = a.native();
+    const std::wstring& sb = b.native();
+    if (sa.size() != sb.size()) return false;
+    for (size_t i = 0; i < sa.size(); ++i) {
+        wchar_t ca = sa[i];
+        wchar_t cb = sb[i];
+        if (ca == L'/') ca = L'\\';
+        if (cb == L'/') cb = L'\\';
+        if (ca >= L'A' && ca <= L'Z') ca = static_cast<wchar_t>(ca - L'A' + L'a');
+        if (cb >= L'A' && cb <= L'Z') cb = static_cast<wchar_t>(cb - L'A' + L'a');
+        if (ca != cb) return false;
+    }
+    return true;
+#else
+    return a == b;
+#endif
+}
+
+std::string stripOuterQuotes(std::string_view raw) {
+    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.front())) != 0) {
+        raw.remove_prefix(1U);
+    }
+    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back())) != 0) {
+        raw.remove_suffix(1U);
+    }
+    if (raw.size() >= 2U && ((raw.front() == '"' && raw.back() == '"') ||
+                             (raw.front() == '\'' && raw.back() == '\''))) {
+        raw.remove_prefix(1U);
+        raw.remove_suffix(1U);
+    }
+    return std::string(raw);
+}
+
+bool isSafeNonRootTrustedDirectory(const std::filesystem::path& dir) {
+    if (dir.empty()) return false;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec) || ec) return false;
+    const std::filesystem::path canon = std::filesystem::weakly_canonical(dir, ec);
+    if (ec || canon.empty()) return false;
+    return canon != canon.root_path();
+}
+
+std::optional<ArtCandidate>
+resolveContainedArtCandidate(const std::filesystem::path& candidatePath,
+                             const std::vector<std::filesystem::path>& trustedRoots) {
+    if (candidatePath.empty()) return std::nullopt;
+    std::error_code ec;
+    const std::filesystem::path canonFile = std::filesystem::weakly_canonical(candidatePath, ec);
+    if (ec || canonFile.empty() || !std::filesystem::is_regular_file(canonFile, ec) || ec) {
+        return std::nullopt;
+    }
+    for (const std::filesystem::path& root : trustedRoots) {
+        if (!isSafeNonRootTrustedDirectory(root)) continue;
+        const std::filesystem::path canonRoot = std::filesystem::weakly_canonical(root, ec);
+        if (ec || canonRoot.empty()) continue;
+        if (isCanonicalPathWithinRoot(canonFile, canonRoot)) {
+            return ArtCandidate{candidatePath, root, {}, {}};
+        }
+    }
+    return std::nullopt;
+}
+
 } // namespace
 
 std::string readBoundedFile(const std::filesystem::path& path, size_t maxBytes) {
@@ -202,13 +266,22 @@ bool isCanonicalPathWithinRoot(const std::filesystem::path& canonicalPath,
             ++rootIt;
             continue;
         }
-        if (pathIt == pathEnd || *pathIt != *rootIt) return false;
+        if (*rootIt == "..") return false;
+        if (pathIt == pathEnd || *pathIt == ".." || !pathComponentEqual(*pathIt, *rootIt)) {
+            return false;
+        }
         ++rootIt;
         ++pathIt;
     }
-    // Must refer to a descendant strictly inside canonicalRoot, not canonicalRoot itself.
-    while (pathIt != pathEnd && pathIt->empty()) ++pathIt;
-    return pathIt != pathEnd;
+    // Must refer to a descendant strictly inside canonicalRoot, with zero ".." traversal
+    // tokens anywhere in the remaining suffix (even if called without weakly_canonical).
+    bool hasDescendant = false;
+    for (; pathIt != pathEnd; ++pathIt) {
+        if (pathIt->empty() || *pathIt == ".") continue;
+        if (*pathIt == "..") return false;
+        hasDescendant = true;
+    }
+    return hasDescendant;
 }
 
 std::optional<IndexedArtSlot> validateArtCandidate(const ArtCandidate& candidate,
@@ -339,9 +412,10 @@ LibraryIndexService::buildSnapshot(LibraryScanResult&& raw, uint64_t nextVersion
         IndexedArtEntry artEntry;
         bool anyArt = false;
         for (size_t i = 0; i < APP_ART_VARIANT_COUNT; ++i) {
-            if (!entry.artCandidates[i]) continue;
+            const auto& cand = entry.artCandidates[i];
+            if (!cand.has_value()) continue;
             const auto variant = static_cast<AppArtVariant>(i);
-            if (auto validated = validateArtCandidate(*entry.artCandidates[i], variant)) {
+            if (auto validated = validateArtCandidate(*cand, variant)) {
                 artEntry.variants[i] = std::move(*validated);
                 anyArt = true;
             }
@@ -549,7 +623,9 @@ resolveSteamArtCandidates(const std::filesystem::path& steamRoot, uint64_t appId
 
 std::array<std::optional<ArtCandidate>, APP_ART_VARIANT_COUNT>
 resolveSteamShortcutArtCandidates(uint32_t appId32, const std::string& shortcutIconPath,
-                                  const std::vector<std::filesystem::path>& userGridDirs) {
+                                  const std::vector<std::filesystem::path>& userGridDirs,
+                                  const std::filesystem::path& steamRoot,
+                                  const std::vector<std::filesystem::path>& appTrustedRoots) {
     std::array<std::optional<ArtCandidate>, APP_ART_VARIANT_COUNT> out;
     constexpr std::array<AppArtVariant, APP_ART_VARIANT_COUNT> VARIANTS = {
         AppArtVariant::Capsule,
@@ -568,12 +644,14 @@ resolveSteamShortcutArtCandidates(uint32_t appId32, const std::string& shortcutI
         }
     }
     const size_t iconIdx = appArtVariantIndex(AppArtVariant::Icon);
-    if (!out[iconIdx] && !shortcutIconPath.empty() && !isRemoteUrl(shortcutIconPath)) {
-        const std::filesystem::path iconPath(shortcutIconPath);
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(iconPath, ec) && iconPath.has_parent_path()) {
-            out[iconIdx] = ArtCandidate{iconPath, iconPath.parent_path(), {}, {}};
-        }
+    const std::string cleanIcon = stripOuterQuotes(shortcutIconPath);
+    if (!out[iconIdx] && !cleanIcon.empty() && !isRemoteUrl(cleanIcon)) {
+        std::vector<std::filesystem::path> trustedRoots;
+        trustedRoots.reserve(userGridDirs.size() + appTrustedRoots.size() + 1U);
+        if (!steamRoot.empty()) trustedRoots.push_back(steamRoot);
+        for (const auto& g : userGridDirs) trustedRoots.push_back(g);
+        for (const auto& r : appTrustedRoots) trustedRoots.push_back(r);
+        out[iconIdx] = resolveContainedArtCandidate(std::filesystem::path(cleanIcon), trustedRoots);
     }
     return out;
 }
@@ -697,13 +775,27 @@ void scanSteamRootDirectory(const std::filesystem::path& steamRoot, LauncherScan
         scanned.app.sessionModeHint = "game";
         scanned.app.lastPlayed = sc.lastPlayTime;
         scanned.app.genres = sc.tags;
-        scanned.artCandidates =
-            resolveSteamShortcutArtCandidates(sc.appId32, sc.icon, userGridDirs);
+        std::vector<std::filesystem::path> shortcutTrustedRoots;
+        const std::string cleanStartDir = stripOuterQuotes(sc.startDir);
+        if (!cleanStartDir.empty() && !isRemoteUrl(cleanStartDir)) {
+            const std::filesystem::path startPath(cleanStartDir);
+            if (isSafeNonRootTrustedDirectory(startPath)) shortcutTrustedRoots.push_back(startPath);
+        }
+        const std::string cleanExe = stripOuterQuotes(sc.exe);
+        if (!cleanExe.empty() && !isRemoteUrl(cleanExe)) {
+            const std::filesystem::path exePath(cleanExe);
+            if (std::filesystem::is_regular_file(exePath, ec) && exePath.has_parent_path() &&
+                isSafeNonRootTrustedDirectory(exePath.parent_path())) {
+                shortcutTrustedRoots.push_back(exePath.parent_path());
+            }
+        }
+        scanned.artCandidates = resolveSteamShortcutArtCandidates(sc.appId32, sc.icon, userGridDirs,
+                                                                  steamRoot, shortcutTrustedRoots);
 
-        if (!sc.startDir.empty()) {
-            ctx.installDirs[id] = sc.startDir;
-        } else if (!sc.exe.empty()) {
-            const std::filesystem::path exePath(sc.exe);
+        if (!cleanStartDir.empty()) {
+            ctx.installDirs[id] = cleanStartDir;
+        } else if (!cleanExe.empty()) {
+            const std::filesystem::path exePath(cleanExe);
             if (exePath.has_parent_path()) ctx.installDirs[id] = exePath.parent_path().string();
         }
         ctx.entries.push_back(std::move(scanned));
@@ -904,22 +996,32 @@ void scanHeroicConfigDirectory(const std::filesystem::path& heroicRoot, Launcher
                 tryCacheHash(m.squareCacheHash, AppArtVariant::Icon);
             }
 
-            // Local sideload artwork files (strictly non-URL paths).
-            if (!g.artPath.empty() &&
-                !scanned.artCandidates[appArtVariantIndex(AppArtVariant::Capsule)]) {
-                const std::filesystem::path p(g.artPath);
-                if (std::filesystem::is_regular_file(p, ec) && p.has_parent_path()) {
-                    scanned.artCandidates[appArtVariantIndex(AppArtVariant::Capsule)] =
-                        ArtCandidate{p, p.parent_path(), {}, {}};
+            // Local sideload artwork files: strictly restricted to heroicRoot (including
+            // images-cache) or this sideload app's own verified local install/executable dir.
+            std::vector<std::filesystem::path> sideloadTrustedRoots;
+            sideloadTrustedRoots.push_back(heroicRoot);
+            if (!g.installDir.empty() && !isRemoteUrl(g.installDir)) {
+                const std::filesystem::path instDir(g.installDir);
+                if (isSafeNonRootTrustedDirectory(instDir)) sideloadTrustedRoots.push_back(instDir);
+            }
+            if (!g.executable.empty() && !isRemoteUrl(g.executable)) {
+                const std::filesystem::path exePath(g.executable);
+                if (std::filesystem::is_regular_file(exePath, ec) && exePath.has_parent_path() &&
+                    isSafeNonRootTrustedDirectory(exePath.parent_path())) {
+                    sideloadTrustedRoots.push_back(exePath.parent_path());
                 }
             }
-            if (!g.heroArtPath.empty() &&
+            if (!g.artPath.empty() && !isRemoteUrl(g.artPath) &&
+                !scanned.artCandidates[appArtVariantIndex(AppArtVariant::Capsule)]) {
+                scanned.artCandidates[appArtVariantIndex(AppArtVariant::Capsule)] =
+                    resolveContainedArtCandidate(std::filesystem::path(g.artPath),
+                                                 sideloadTrustedRoots);
+            }
+            if (!g.heroArtPath.empty() && !isRemoteUrl(g.heroArtPath) &&
                 !scanned.artCandidates[appArtVariantIndex(AppArtVariant::Hero)]) {
-                const std::filesystem::path p(g.heroArtPath);
-                if (std::filesystem::is_regular_file(p, ec) && p.has_parent_path()) {
-                    scanned.artCandidates[appArtVariantIndex(AppArtVariant::Hero)] =
-                        ArtCandidate{p, p.parent_path(), {}, {}};
-                }
+                scanned.artCandidates[appArtVariantIndex(AppArtVariant::Hero)] =
+                    resolveContainedArtCandidate(std::filesystem::path(g.heroArtPath),
+                                                 sideloadTrustedRoots);
             }
 
             if (!g.installDir.empty()) ctx.installDirs[g.id] = g.installDir;

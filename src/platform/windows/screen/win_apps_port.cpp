@@ -519,6 +519,7 @@ WinAppsPort::WinAppsPort() : dwmMod_(win::loadSystem32Dll(L"dwmapi.dll")) {
     libraryIndex_ = std::make_unique<LibraryIndexService>(
         [this]() { return scanLocalGamesCatalog(); }, std::move(idxCfg));
     libraryIndex_->start();
+    libraryIndex_->requestRefresh(/*immediate=*/true);
 }
 
 WinAppsPort::~WinAppsPort() {
@@ -796,8 +797,12 @@ std::vector<FoundApp> WinAppsPort::buildMergedCatalog(bool capToMaxApps) {
         return launchers;
     }
 
-    // Share one cached LibraryIndexService snapshot between list() and library() (fixes B2).
-    const auto libSnap = libraryIndex_->ensureInitialScan();
+    // Share one cached LibraryIndexService snapshot between list() and library() without
+    // blocking ScreenWorker inside onPort(); background scan notifies onChanged_ when ready.
+    const auto libSnap = libraryIndex_->snapshot();
+    if (!libSnap || libSnap->catalogVersion == 0U) {
+        libraryIndex_->requestRefresh(/*immediate=*/true);
+    }
     std::vector<FoundApp> games = libSnap ? libSnap->apps : std::vector<FoundApp>{};
 
     if (!games.empty()) {
@@ -846,7 +851,6 @@ std::optional<AppArtFile> WinAppsPort::appArt(const std::string& id, std::string
 ArtLookupResult WinAppsPort::lookupArt(const std::string& id, std::string_view variant,
                                        std::string_view ifNoneMatch) {
     if (!libraryIndex_) return {ArtLookupStatus::NotFound, std::nullopt, {}};
-    (void)libraryIndex_->ensureInitialScan();
     return libraryIndex_->getArt(id, variant, ifNoneMatch);
 }
 
@@ -1130,7 +1134,6 @@ std::optional<int64_t> WinAppsPort::start(const std::string& id) {
         return static_cast<int64_t>(err);
     }
 
-    if (libraryIndex_) (void)libraryIndex_->ensureInitialScan();
     std::string uri;
     std::string aumid;
     std::string exe;
@@ -1216,7 +1219,6 @@ AppCloseAttempt WinAppsPort::askToClose(const std::string& id, bool force) {
     DWORD err = 0;
 
     if (id != STEAM_APP_ID && id != PLAYNITE_APP_ID) {
-        if (libraryIndex_) (void)libraryIndex_->ensureInitialScan();
         std::string dirLower;
         {
             std::lock_guard<std::mutex> lock(metaMtx_);

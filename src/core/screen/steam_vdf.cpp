@@ -9,6 +9,7 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <set>
@@ -101,7 +102,7 @@ uint16_t utcYearFromEpochSeconds(int64_t epochSec) noexcept {
     return static_cast<uint16_t>(y);
 }
 
-uint16_t extractLeadingYear(std::string_view text) noexcept {
+uint16_t extractLeadingYear(std::string_view text) {
     text = trimSv(text);
     if (text.size() < 4U) return 0;
     uint64_t year = 0;
@@ -112,7 +113,7 @@ uint16_t extractLeadingYear(std::string_view text) noexcept {
     return static_cast<uint16_t>(year);
 }
 
-uint64_t parseIso8601UtcEpochSeconds(std::string_view text) noexcept {
+uint64_t parseIso8601UtcEpochSeconds(std::string_view text) {
     text = trimSv(text);
     if (text.empty()) return 0;
     if (const auto rawNum = parseU64(text)) {
@@ -148,7 +149,7 @@ uint64_t parseIso8601UtcEpochSeconds(std::string_view text) noexcept {
     return static_cast<uint64_t>(days) * 86400ULL + hour * 3600ULL + minute * 60ULL + second;
 }
 
-bool hasPathTraversalToken(std::string_view path) noexcept {
+bool hasPathTraversalToken(std::string_view path) {
     size_t pos = 0;
     while (pos <= path.size()) {
         size_t sep = path.find_first_of("/\\", pos);
@@ -509,6 +510,8 @@ constexpr uint32_t LITEDB_EMPTY_PAGE_ID = 0xFFFFFFFFU;
 constexpr std::string_view LITEDB_HEADER_MAGIC = "** This is a LiteDB file **";
 constexpr size_t LITEDB_MAX_CHAIN_HOPS = 64U;
 constexpr size_t LITEDB_MAX_DOC_BYTES = size_t{2} * 1024U * 1024U;
+constexpr size_t LITEDB_MAX_TOTAL_DOCS = 32768U;
+constexpr size_t LITEDB_MAX_TOTAL_ASSEMBLED_BYTES = size_t{64} * 1024U * 1024U;
 constexpr int MAX_BSON_DEPTH = 12;
 
 int64_t readLE64s(const uint8_t* p) noexcept {
@@ -554,7 +557,7 @@ bool isValidLiteDbV5Header(std::span<const uint8_t> dbBytes) noexcept {
 }
 
 bool readLiteDbSlot(std::span<const uint8_t> dbBytes, uint32_t pageId, uint8_t slotIdx,
-                    std::span<const uint8_t>& outBlock) noexcept {
+                    std::span<const uint8_t>& outBlock, uint16_t& outSlotPos) noexcept {
     const size_t pageCount = dbBytes.size() / LITEDB_V5_PAGE_SIZE;
     if (pageId >= pageCount) return false;
     const size_t pageStart = static_cast<size_t>(pageId) * LITEDB_V5_PAGE_SIZE;
@@ -567,6 +570,7 @@ bool readLiteDbSlot(std::span<const uint8_t> dbBytes, uint32_t pageId, uint8_t s
     if (slotLen < LITEDB_DATA_BLOCK_HEADER || slotPos < LITEDB_PAGE_HEADER_SIZE) return false;
     if (static_cast<size_t>(slotPos) + static_cast<size_t>(slotLen) > footerRel) return false;
     outBlock = std::span<const uint8_t>(page + slotPos, slotLen);
+    outSlotPos = slotPos;
     return true;
 }
 
@@ -575,6 +579,9 @@ void forEachLiteDbBsonDocument(std::span<const uint8_t> dbBytes, Callback&& onDo
     if (!isValidLiteDbV5Header(dbBytes)) return;
     const size_t pageCount = dbBytes.size() / LITEDB_V5_PAGE_SIZE;
     std::vector<uint8_t> assembled;
+    std::set<std::pair<uint32_t, uint16_t>> seenHeads;
+    size_t totalDocs = 0U;
+    size_t totalAssembledBytes = 0U;
 
     for (size_t pageId = 1U; pageId < pageCount; ++pageId) {
         const size_t pageStart = pageId * LITEDB_V5_PAGE_SIZE;
@@ -584,37 +591,58 @@ void forEachLiteDbBsonDocument(std::span<const uint8_t> dbBytes, Callback&& onDo
         if (highestIndex == 0xFFU) continue;
 
         for (unsigned slot = 0U; slot <= static_cast<unsigned>(highestIndex); ++slot) {
+            if (totalDocs >= LITEDB_MAX_TOTAL_DOCS ||
+                totalAssembledBytes >= LITEDB_MAX_TOTAL_ASSEMBLED_BYTES) {
+                return;
+            }
             std::span<const uint8_t> head;
+            uint16_t headPos = 0U;
             if (!readLiteDbSlot(dbBytes, static_cast<uint32_t>(pageId), static_cast<uint8_t>(slot),
-                                head)) {
+                                head, headPos)) {
                 continue;
             }
             // Only assemble starting from non-extend head blocks (Extend == 0).
             if (head[0] != 0U) continue;
+            // Deduplicate aliased footer slots pointing at the same (pageId, byteOffset) head
+            // to prevent 255x per-page chain-walk CPU amplification on hostile databases.
+            if (!seenHeads.insert({static_cast<uint32_t>(pageId), headPos}).second) continue;
 
             uint32_t nextPage = readLE32(head.data() + 1U);
             uint8_t nextSlot = head[5U];
 
             if (nextPage == LITEDB_EMPTY_PAGE_ID) {
-                onDoc(head.subspan(LITEDB_DATA_BLOCK_HEADER));
+                const auto payload = head.subspan(LITEDB_DATA_BLOCK_HEADER);
+                if (payload.size() > LITEDB_MAX_TOTAL_ASSEMBLED_BYTES - totalAssembledBytes) {
+                    return;
+                }
+                totalAssembledBytes += payload.size();
+                ++totalDocs;
+                onDoc(payload);
                 continue;
             }
 
             assembled.clear();
             const auto firstPayload = head.subspan(LITEDB_DATA_BLOCK_HEADER);
+            if (firstPayload.size() > LITEDB_MAX_DOC_BYTES ||
+                firstPayload.size() > LITEDB_MAX_TOTAL_ASSEMBLED_BYTES - totalAssembledBytes) {
+                return;
+            }
             assembled.insert(assembled.end(), firstPayload.begin(), firstPayload.end());
+            totalAssembledBytes += firstPayload.size();
 
-            std::set<std::pair<uint32_t, uint8_t>> visited;
-            visited.insert({static_cast<uint32_t>(pageId), static_cast<uint8_t>(slot)});
+            std::set<std::pair<uint32_t, uint16_t>> visited;
+            visited.insert({static_cast<uint32_t>(pageId), headPos});
             bool chainOk = true;
             for (size_t hop = 0; hop < LITEDB_MAX_CHAIN_HOPS && nextPage != LITEDB_EMPTY_PAGE_ID;
                  ++hop) {
-                if (!visited.insert({nextPage, nextSlot}).second) {
+                std::span<const uint8_t> seg;
+                uint16_t segPos = 0U;
+                if (!readLiteDbSlot(dbBytes, nextPage, nextSlot, seg, segPos)) {
                     chainOk = false;
                     break;
                 }
-                std::span<const uint8_t> seg;
-                if (!readLiteDbSlot(dbBytes, nextPage, nextSlot, seg)) {
+                // Continuation segments must carry Extend == 1 and be distinct blocks.
+                if (seg[0] != 1U || !visited.insert({nextPage, segPos}).second) {
                     chainOk = false;
                     break;
                 }
@@ -623,11 +651,16 @@ void forEachLiteDbBsonDocument(std::span<const uint8_t> dbBytes, Callback&& onDo
                     chainOk = false;
                     break;
                 }
+                if (segPayload.size() > LITEDB_MAX_TOTAL_ASSEMBLED_BYTES - totalAssembledBytes) {
+                    return;
+                }
                 assembled.insert(assembled.end(), segPayload.begin(), segPayload.end());
+                totalAssembledBytes += segPayload.size();
                 nextPage = readLE32(seg.data() + 1U);
                 nextSlot = seg[5U];
             }
             if (chainOk && nextPage == LITEDB_EMPTY_PAGE_ID) {
+                ++totalDocs;
                 onDoc(std::span<const uint8_t>(assembled.data(), assembled.size()));
             }
         }
@@ -648,9 +681,9 @@ struct BsonField {
 template <typename OnField>
 bool walkBsonDocument(std::span<const uint8_t> doc, int depth, OnField&& onField) {
     if (depth > MAX_BSON_DEPTH || doc.size() < 5U) return false;
-    const int32_t declaredLen = static_cast<int32_t>(readLE32(doc.data()));
+    const auto declaredLen = static_cast<int32_t>(readLE32(doc.data()));
     if (declaredLen < 5 || static_cast<size_t>(declaredLen) > doc.size()) return false;
-    const size_t end = static_cast<size_t>(declaredLen);
+    const auto end = static_cast<size_t>(declaredLen);
     if (doc[end - 1U] != 0U) return false;
 
     size_t pos = 4U;
@@ -680,7 +713,7 @@ bool walkBsonDocument(std::span<const uint8_t> doc, int depth, OnField&& onField
         case 0x02U:
         case 0x0DU: { // UTF-8 string or JS code
             if (pos + 4U > end) return false;
-            const int32_t slen = static_cast<int32_t>(readLE32(doc.data() + pos));
+            const auto slen = static_cast<int32_t>(readLE32(doc.data() + pos));
             pos += 4U;
             if (slen < 1 || pos + static_cast<size_t>(slen) > end) return false;
             field.strVal = std::string_view(reinterpret_cast<const char*>(doc.data() + pos),
@@ -691,7 +724,7 @@ bool walkBsonDocument(std::span<const uint8_t> doc, int depth, OnField&& onField
         case 0x03U:
         case 0x04U: { // embedded document / array
             if (pos + 4U > end) return false;
-            const int32_t subLen = static_cast<int32_t>(readLE32(doc.data() + pos));
+            const auto subLen = static_cast<int32_t>(readLE32(doc.data() + pos));
             if (subLen < 5 || pos + static_cast<size_t>(subLen) > end) return false;
             field.raw = doc.subspan(pos, static_cast<size_t>(subLen));
             pos += static_cast<size_t>(subLen);
@@ -699,7 +732,7 @@ bool walkBsonDocument(std::span<const uint8_t> doc, int depth, OnField&& onField
         }
         case 0x05U: { // binary
             if (pos + 5U > end) return false;
-            const int32_t blen = static_cast<int32_t>(readLE32(doc.data() + pos));
+            const auto blen = static_cast<int32_t>(readLE32(doc.data() + pos));
             const uint8_t subtype = doc[pos + 4U];
             pos += 5U;
             if (blen < 0 || pos + static_cast<size_t>(blen) > end) return false;
@@ -885,8 +918,30 @@ std::string_view sniffImageContentType(std::string_view bytes) noexcept {
 
 bool isRemoteUrl(std::string_view value) noexcept {
     const std::string_view t = trimSv(value);
-    return startsWithCi(t, "http://") || startsWithCi(t, "https://") || startsWithCi(t, "ftp://") ||
-           startsWithCi(t, "data:");
+    if (t.empty()) return false;
+    // Reject Windows UNC/SMB shares (`\\server\share`, `//server/share`, `\\?\UNC\...`, etc.).
+    if (t.size() >= 2U && ((t[0] == '\\' && t[1] == '\\') || (t[0] == '/' && t[1] == '/'))) {
+        return true;
+    }
+    // Reject `data:` and `file:` URIs (with or without `//`).
+    if (startsWithCi(t, "data:") || startsWithCi(t, "file:")) return true;
+    // Reject any RFC 3986 URI scheme `^[A-Za-z][A-Za-z0-9+.-]*://` while allowing
+    // Windows drive letters like `C:\...` or `C:/...` (single ASCII alpha + `:` not followed by
+    // `//`).
+    const auto isAsciiAlpha = [](char c) noexcept {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    };
+    const auto isSchemeChar = [&](char c) noexcept {
+        return isAsciiAlpha(c) || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.';
+    };
+    if (isAsciiAlpha(t[0])) {
+        size_t i = 1U;
+        while (i < t.size() && isSchemeChar(t[i])) ++i;
+        if (i + 2U < t.size() && t[i] == ':' && t[i + 1U] == '/' && t[i + 2U] == '/') {
+            return true;
+        }
+    }
+    return false;
 }
 
 std::string sha256HexLower(std::string_view input) {
@@ -1058,8 +1113,7 @@ uint64_t computeSteamShortcutId64(uint32_t appId32) noexcept {
     return (static_cast<uint64_t>(appId32) << 32ULL) | 0x02000000ULL;
 }
 
-uint32_t computeSteamShortcutLegacyAppId32(std::string_view exe,
-                                           std::string_view appName) noexcept {
+uint32_t computeSteamShortcutLegacyAppId32(std::string_view exe, std::string_view appName) {
     std::string combined;
     combined.reserve(exe.size() + appName.size());
     combined.append(exe);
@@ -1212,7 +1266,14 @@ steamArtCandidateRelativePaths(uint64_t appId, std::string_view variant,
     for (const std::string& sub : hashedSubdirs) {
         if (!isSteamHashedCacheSubdirName(sub)) continue;
         for (const std::string& fname : hashedFiles) {
-            out.push_back(id + "/" + sub + "/" + fname);
+            std::string rel;
+            rel.reserve(id.size() + 1U + sub.size() + 1U + fname.size());
+            rel.append(id);
+            rel.push_back('/');
+            rel.append(sub);
+            rel.push_back('/');
+            rel.append(fname);
+            out.push_back(std::move(rel));
         }
     }
     auto legacy = steamArtCandidateRelativePaths(appId, variant);
@@ -1257,7 +1318,7 @@ std::optional<uint64_t> parseProcEnvironSteamAppId(std::string_view environBytes
 std::optional<std::string> parsePlayniteConfigDatabasePath(std::string_view configJsonText) {
     Json root;
     if (!jsonParse(std::string(configJsonText), root) || !root.is_object()) return std::nullopt;
-    const std::string dbPath = jsonStr(root, "DatabasePath");
+    std::string dbPath = jsonStr(root, "DatabasePath");
     if (dbPath.empty() || isRemoteUrl(dbPath)) return std::nullopt;
     return dbPath;
 }
@@ -1298,8 +1359,11 @@ std::vector<PlayniteGameRecord> parsePlayniteLiteDbGames(std::span<const uint8_t
                 uint64_t secs = 0;
                 if ((f.type == 0x10U || f.type == 0x12U) && f.intVal > 0) {
                     secs = static_cast<uint64_t>(f.intVal);
-                } else if (f.type == 0x01U && f.doubleVal > 0.0) {
-                    secs = static_cast<uint64_t>(f.doubleVal);
+                } else if (f.type == 0x01U && std::isfinite(f.doubleVal) && f.doubleVal > 0.0) {
+                    constexpr double MAX_SECS =
+                        static_cast<double>(std::numeric_limits<uint32_t>::max()) * 60.0;
+                    const double clamped = std::min(f.doubleVal, MAX_SECS);
+                    secs = static_cast<uint64_t>(clamped);
                 }
                 rec.playtimeMinutes = static_cast<uint32_t>(
                     std::min<uint64_t>(secs / 60ULL, std::numeric_limits<uint32_t>::max()));

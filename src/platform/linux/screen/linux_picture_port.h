@@ -88,6 +88,7 @@ class LinuxPicturePort final : public IPicturePort {
     std::array<FrameSlot, 3> slots_{};
     uint32_t writeSlot_ = 0U;             // capture thread only
     uint32_t readSlot_ = 2U;              // encode thread only
+    bool hasReadFrame_ = false;           // preserved across in-place reconfigure
     std::atomic<uint32_t> readySlot_{1U}; // shared atomic swap slot + flags
     bool activeHdr10_ = false;
     bool usingVirtualDisplay_ = false;

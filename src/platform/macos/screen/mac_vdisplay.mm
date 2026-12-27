@@ -427,6 +427,13 @@ bool MacVirtualDisplayPort::updateVirtualDisplayMode(const VirtualDisplayStartSp
         errorDetail = "Requested mode exceeds CGVirtualDisplay descriptor bounds";
         return false;
     }
+    const bool desiredHdr10 = spec.mode.hdr10 && policy.hdr10Supported;
+    if (desiredHdr10 != impl_->state.hdr10) {
+        // CGVirtualDisplayDescriptor color primaries (BT.2020 vs BT.709) are fixed at creation
+        // time and cannot be updated via applySettings:; caller must recreate the virtual display.
+        errorDetail = "HDR10 <-> SDR transition requires CGVirtualDisplay recreation";
+        return false;
+    }
 
     @autoreleasepool {
         NSMutableArray* const modeList = [NSMutableArray arrayWithCapacity:3U];

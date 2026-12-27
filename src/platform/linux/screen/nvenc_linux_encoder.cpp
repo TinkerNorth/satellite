@@ -915,6 +915,8 @@ bool NvencLinuxEncoder::supportsDmaBuf() const noexcept {
            impl_->cuda.destroyExtMem != nullptr;
 }
 
+bool NvencLinuxEncoder::isHdr10Active() const noexcept { return impl_ && impl_->hdr10; }
+
 uint32_t NvencLinuxEncoder::maxReferenceDistance() const noexcept {
     return (impl_ && impl_->ltrEnabled) ? NVENC_LINUX_LTR_MAX_REF_DISTANCE : 1U;
 }

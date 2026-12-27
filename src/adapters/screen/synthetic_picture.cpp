@@ -127,6 +127,7 @@ void SyntheticPicture::run(const PictureStart& what, IPictureSink& sink) noexcep
             picture.capturedAt = picturedAt;
             picture.encodeUs = static_cast<uint32_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - now).count());
+            picture.hdr10 = what.video.hdr10 && what.hdrMode != HdrMode::Sdr;
             sink.onPicture(picture);
             fresh = false;
             continue;

@@ -231,7 +231,7 @@ PictureStartResult LinuxPicturePort::start(const PictureStart& what, IPictureSin
     blocked_.store(false, std::memory_order_release);
     captureFailed_.store(false, std::memory_order_release);
     captureErrorCode_.store(0, std::memory_order_relaxed);
-    activeHdr10_ = what.video.hdr10 &&
+    activeHdr10_ = activeEncoder_->isHdr10Active() && what.video.hdr10 &&
                    (what.video.codec == VideoCodec::Hevc || what.video.codec == VideoCodec::Av1) &&
                    what.hdrMode != HdrMode::Sdr;
     activeStart_ = what;
@@ -246,6 +246,7 @@ PictureStartResult LinuxPicturePort::start(const PictureStart& what, IPictureSin
     }
     writeSlot_ = 0U;
     readSlot_ = 2U;
+    hasReadFrame_ = false;
     readySlot_.store(1U, std::memory_order_release);
 
     // Resolve and optionally start a compositor virtual output (KWin / Mutter /
@@ -459,12 +460,16 @@ PictureStartResult LinuxPicturePort::start(const PictureStart& what, IPictureSin
 
 PictureStartResult LinuxPicturePort::reconfigure(const PictureStart& next, IPictureSink& sink) {
     // Keep capture + virtual display mounted when only encoder/HDR/fps parameters change
-    // on the same virtual display geometry (or physical capture).
-    const bool strategyKept = usingVirtualDisplay_
-                                  ? (next.displayStrategy == DisplayStrategy::Auto ||
-                                     isVirtualDisplayStrategy(next.displayStrategy))
-                                  : (next.displayStrategy == DisplayStrategy::PhysicalMirror ||
-                                     next.displayStrategy == DisplayStrategy::Auto);
+    // on the same virtual display geometry (or same physical display).
+    const LinuxVirtualDisplayDecision vdDec =
+        vdisplay_ ? vdisplay_->probeDecision(next.clientIdentitySlot)
+                  : LinuxVirtualDisplayDecision{};
+    const bool nextWantsVirtual =
+        next.displayStrategy == DisplayStrategy::VirtualCapture ||
+        (next.displayStrategy == DisplayStrategy::Auto && vdDec.available);
+    const bool strategyKept = (nextWantsVirtual == usingVirtualDisplay_);
+    const bool physicalTargetUnchanged =
+        usingVirtualDisplay_ || (next.physicalDisplayId == activeStart_.physicalDisplayId);
     const bool virtualGeometryUnchanged =
         !usingVirtualDisplay_ || (next.video.width == activeStart_.video.width &&
                                   next.video.height == activeStart_.video.height &&
@@ -472,10 +477,12 @@ PictureStartResult LinuxPicturePort::reconfigure(const PictureStart& next, IPict
                                   next.refreshMultiplier == activeStart_.refreshMultiplier &&
                                   next.video.hdr10 == activeStart_.video.hdr10);
     if (activeCapture_ == nullptr || !activeEncoder_ || !encodeThread_.joinable() ||
-        !strategyKept || !virtualGeometryUnchanged) {
+        !strategyKept || !physicalTargetUnchanged || !virtualGeometryUnchanged) {
         stop();
         return start(next, sink);
     }
+
+    const bool prevSupportsDmaBuf = activeEncoder_->supportsDmaBuf();
 
     stopping_.store(true, std::memory_order_release);
     wake_.notify();
@@ -499,8 +506,16 @@ PictureStartResult LinuxPicturePort::reconfigure(const PictureStart& next, IPict
         return res;
     }
 
-    // Zero one-way HDR10 latch: explicitly reset activeHdr10_ from the new PictureStart.
-    activeHdr10_ = next.video.hdr10 &&
+    // If the encoder changed DMA-BUF capability (e.g. hardware <-> OpenH264), rebuild capture
+    // so PipeWire/Wayland negotiates matching buffer memory and slots_ never hold stale fds.
+    if (activeEncoder_->supportsDmaBuf() != prevSupportsDmaBuf) {
+        stop();
+        return start(next, sink);
+    }
+
+    // Zero one-way HDR10 latch: explicitly verify the active encoder actually supports HDR10
+    // (never claim HDR10 on an 8-bit OpenH264 fallback) and reset from the new PictureStart.
+    activeHdr10_ = activeEncoder_->isHdr10Active() && next.video.hdr10 &&
                    (next.video.codec == VideoCodec::Hevc || next.video.codec == VideoCodec::Av1) &&
                    next.hdrMode != HdrMode::Sdr;
     if (usingVirtualDisplay_ && vdisplay_ && !vdisplay_->currentState().hdr10) {
@@ -530,13 +545,13 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
     const HotThreadPriority hotPriority(L"Games");
     using Clock = std::chrono::steady_clock;
     bool lastBlocked = false;
-    bool hasReadFrame = false;
     uint64_t virtualFramesDelivered = 0ULL;
     bool blankAttempted = false;
 
     while (!stopping_.load(std::memory_order_acquire)) {
         if (captureFailed_.load(std::memory_order_acquire)) {
             slots_[readSlot_].releaseDmaBuf();
+            hasReadFrame_ = false;
             sink.onFailed(PictureStage::Capture, captureErrorCode_.load(std::memory_order_relaxed));
             return;
         }
@@ -549,7 +564,7 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
 
         const uint32_t readyState = readySlot_.load(std::memory_order_acquire);
         const bool fresh = (readyState & SLOT_FRESH_BIT) != 0U;
-        const bool havePicture = hasReadFrame || ((readyState & SLOT_POPULATED_BIT) != 0U);
+        const bool havePicture = hasReadFrame_ || ((readyState & SLOT_POPULATED_BIT) != 0U);
 
         if (blocked || !havePicture) {
             wake_.wait(std::nullopt);
@@ -570,7 +585,7 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
         if ((readySlot_.load(std::memory_order_acquire) & SLOT_FRESH_BIT) != 0U) {
             const uint32_t prev = readySlot_.exchange(readSlot_, std::memory_order_acq_rel);
             readSlot_ = prev & SLOT_INDEX_MASK;
-            hasReadFrame = true;
+            hasReadFrame_ = true;
         }
 
         FrameSlot& current = slots_[readSlot_];
@@ -643,7 +658,9 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
             return;
         }
     }
-    slots_[readSlot_].releaseDmaBuf();
+    // Note: keep slots_[readSlot_] intact when stopping for in-place reconfigure so a static
+    // desktop can immediately answer the opening keyframe without waiting for a new capture;
+    // stop() releases all three slots unconditionally after joining encodeThread_.
 }
 
 void LinuxPicturePort::stop() {
@@ -656,6 +673,7 @@ void LinuxPicturePort::stop() {
     if (encodeThread_.joinable()) encodeThread_.join();
     // 3. Release all held DMA-BUF fds and buffer return tokens while returners
     //    are still alive (avoids dangling PwBufferReturner / SlotReturner UAF).
+    hasReadFrame_ = false;
     for (FrameSlot& slot : slots_) {
         slot.releaseDmaBuf();
         slot.frame = {};

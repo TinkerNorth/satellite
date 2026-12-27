@@ -3022,6 +3022,7 @@ if(SATELLITE_FUZZ)
         src/net/session_crypto.cpp
         src/adapters/audio/opus_codec.cpp
         src/core/screen/display_strategy_policy.cpp
+        src/core/screen/stream_params.cpp
         ${SATELLITE_CORE_SOURCES}
     )
     target_include_directories(fuzz_receiver_dispatch PRIVATE

@@ -223,6 +223,73 @@ class TrackingKeepAwakePort final : public IKeepAwakePort {
     std::atomic<bool> awake_{false};
 };
 
+class ControlledPicturePort final : public IPicturePort {
+  public:
+    PictureSupport support() override {
+        PictureSupport out;
+        out.reason = PictureReason::None;
+        out.screen = SyntheticPicture::fullHd();
+        out.screen.hdr10 = true;
+        out.screen.encoders[1].hdr10 = true;
+        out.hdr10Supported = true;
+        out.encoderName = "controlled";
+        out.maxReferenceDistance = 4U;
+        return out;
+    }
+    PictureStartResult start(const PictureStart& what, IPictureSink& sink) override {
+        const std::lock_guard<std::mutex> lk(mtx_);
+        lastStart_ = what;
+        sink_ = &sink;
+        ++starts_;
+        PictureStartResult out;
+        out.started = true;
+        return out;
+    }
+    PictureStartResult reconfigure(const PictureStart& next, IPictureSink& sink) override {
+        const std::lock_guard<std::mutex> lk(mtx_);
+        lastStart_ = next;
+        sink_ = &sink;
+        ++reconfigures_;
+        PictureStartResult out;
+        out.started = true;
+        return out;
+    }
+    void stop() override {
+        const std::lock_guard<std::mutex> lk(mtx_);
+        sink_ = nullptr;
+    }
+    void setChangeCallback(std::function<void()>) override {}
+    void orderChanged() noexcept override {}
+
+    void emitKeyframe(bool hdr10) {
+        IPictureSink* target = nullptr;
+        {
+            const std::lock_guard<std::mutex> lk(mtx_);
+            target = sink_;
+        }
+        if (target == nullptr) return;
+        const std::array<uint8_t, 5> idrBytes = {0, 0, 0, 1, 0x65};
+        EncodedPicture pic;
+        pic.annexB = idrBytes;
+        pic.frame = nextFrame_.fetch_add(1U, std::memory_order_relaxed);
+        pic.refFrame = 0U;
+        pic.hdr10 = hdr10;
+        target->onPicture(pic);
+    }
+
+    PictureStart lastStart() const {
+        const std::lock_guard<std::mutex> lk(mtx_);
+        return lastStart_;
+    }
+
+    mutable std::mutex mtx_;
+    PictureStart lastStart_{};
+    IPictureSink* sink_ = nullptr;
+    std::atomic<uint32_t> starts_{0U};
+    std::atomic<uint32_t> reconfigures_{0U};
+    std::atomic<uint32_t> nextFrame_{1U};
+};
+
 class CatalogAppsPort final : public IAppsPort {
   public:
     std::vector<FoundApp> list() override { return library(); }
@@ -718,6 +785,175 @@ int main() {
         }
 
         screen.stop();
+
+        {
+            TEST("GameStream /resume clears stale RTSP params, RTSP dynamicRangeMode=0 overrides "
+                 "launch hdrMode=1, and stale-IDR frames cannot prematurely emit PKT_HDR_MODE");
+            ControlledPicturePort ctrlPic;
+            SyntheticSound ctrlSound;
+            CatalogAppsPort ctrlApps;
+            QuietCastPort ctrlCast;
+            TrackingKeepAwakePort ctrlAwake;
+            UdpMediaSocket ctrlSock;
+            ScreenEpoch ctrlEpoch(1U);
+            ScreenPorts ctrlPorts{ctrlPic, ctrlSound, ctrlApps, ctrlCast, ctrlAwake, ctrlSock};
+            ScreenService ctrlScreen(ctrlPorts, settings, sessions, ctrlEpoch, log,
+                                     fastestGfKernel().multiplyAdd);
+            ctrlScreen.start();
+
+            GameStreamSatelliteOptions ctrlOpts;
+            ctrlOpts.bindHost = "127.0.0.1";
+            ctrlOpts.hostName = "Satellite-HDR-Guard";
+            ctrlOpts.uniqueId = "abcdef0123456789abcdef0123456789";
+            ctrlOpts.macAddress = "11:22:33:44:55:67";
+            ctrlOpts.localIp = "127.0.0.1";
+            ctrlOpts.enableMdns = false;
+            ctrlOpts.useEphemeralPortsForTest = true;
+            GameStreamSatelliteAdapter ctrlAdapter(std::move(ctrlOpts), sessions, &ctrlScreen,
+                                                   &log);
+            EXPECT(ctrlAdapter.start(0U, true));
+            const auto cst = ctrlAdapter.status();
+            EXPECT(cst.running);
+            EXPECT(cliId.has_value());
+            if (cliId) {
+                EXPECT(ctrlAdapter.host()
+                           .trustStore()
+                           .addOrUpdateClient("client-uuid-hdr", "Deck", cliId->certPem)
+                           .has_value());
+            }
+
+            httplib::SSLClient cHttps("127.0.0.1", static_cast<int>(cst.httpsPort),
+                                      cliCertPath.string(), cliKeyPath.string());
+            cHttps.enable_server_certificate_verification(false);
+            const auto al = cHttps.Get("/applist");
+            EXPECT(al && al->status == 200);
+            const std::string idStr = extractXmlTag(al->body, "ID");
+            EXPECT(!idStr.empty());
+            const auto appNum = static_cast<uint32_t>(std::stoul(idStr));
+
+            std::atomic<uint32_t> hdrPktCount{0U};
+            ctrlAdapter.host().controlSession().setPacketSink(
+                [](void* u, const uint8_t* data, size_t len) noexcept {
+                    if (data != nullptr && len >= 4U) {
+                        static_cast<std::atomic<uint32_t>*>(u)->fetch_add(
+                            1U, std::memory_order_relaxed);
+                    }
+                },
+                &hdrPktCount);
+
+            // 1. Launch HDR10 + RTSP ANNOUNCE dynamicRangeMode:1 + PLAY.
+            const auto lHdr = cHttps.Get(
+                "/launch?appid=" + std::to_string(appNum) +
+                "&mode=1920x1080x60&hdrMode=1&rikey=00112233445566778899AABBCCDDEEFF&rikeyid=1");
+            EXPECT(lHdr && lHdr->status == 200);
+            EXPECT(ctrlAdapter.host()
+                       .rtspHandler()
+                       .handleRequest("ANNOUNCE streamid=control/13/0 RTSP/1.0\r\nCSeq: 1\r\n"
+                                      "Content-type: application/sdp\r\n\r\n"
+                                      "a=x-nv-video[0].clientViewportWd:1920\r\n"
+                                      "a=x-nv-video[0].clientViewportHt:1080\r\n"
+                                      "a=x-nv-video[0].maxFPS:60\r\n"
+                                      "a=x-nv-video[0].dynamicRangeMode:1\r\n"
+                                      "a=x-nv-vqos[0].bitStreamFormat:1\r\n"
+                                      "a=x-ml-video.configuredBitrateKbps:25000\r\n"
+                                      "a=x-nv-audio.surround.numChannels:2\r\n"
+                                      "a=x-ss-general.encryptionEnabled:1\r\n")
+                       .find("200 OK") != std::string::npos);
+            EXPECT(ctrlAdapter.host()
+                       .rtspHandler()
+                       .handleRequest("PLAY streamid=video/0/0 RTSP/1.0\r\nCSeq: 2\r\n\r\n")
+                       .find("200 OK") != std::string::npos);
+            EXPECT(waitUntil([&] { return ctrlPic.starts_.load() >= 1U; }));
+            EXPECT(ctrlPic.lastStart().video.hdr10);
+
+            // Stale SDR keyframe MUST NOT consume pendingHdrPush_ == 1U (HDR10)!
+            ctrlPic.emitKeyframe(/*hdr10=*/false);
+            EXPECT_EQ(ctrlAdapter.host().controlSession().drainOutbound(), size_t{0});
+            EXPECT_EQ(hdrPktCount.load(), 0U);
+            // Matching HDR10 keyframe consumes pendingHdrPush_ == 1U cleanly!
+            ctrlPic.emitKeyframe(/*hdr10=*/true);
+            EXPECT_EQ(ctrlAdapter.host().controlSession().drainOutbound(), size_t{1});
+            EXPECT_EQ(hdrPktCount.load(), 1U);
+
+            // 2. /resume?mode=1280x720x60&hdrMode=0 MUST clear stale activeRtsp_ immediately
+            //    so updateExternalMedia switches to 1280x720 SDR even before the new ANNOUNCE!
+            const uint32_t reconfigsBeforeResume = ctrlPic.reconfigures_.load();
+            const auto rSdr = cHttps.Get(
+                "/resume?appid=" + std::to_string(appNum) +
+                "&mode=1280x720x60&hdrMode=0&rikey=00112233445566778899AABBCCDDEEFF&rikeyid=2");
+            EXPECT(rSdr && rSdr->status == 200);
+            EXPECT(waitUntil([&] { return ctrlPic.reconfigures_.load() > reconfigsBeforeResume; }));
+            const PictureStart afterResume = ctrlPic.lastStart();
+            EXPECT_EQ(afterResume.video.width, 1280U);
+            EXPECT_EQ(afterResume.video.height, 720U);
+            EXPECT(!afterResume.video.hdr10);
+
+            // 3. RTSP ANNOUNCE dynamicRangeMode:0 + PLAY -> stale HDR10 keyframe MUST NOT emit
+            //    PKT_HDR_MODE(false); only matching SDR keyframe emits it!
+            EXPECT(ctrlAdapter.host()
+                       .rtspHandler()
+                       .handleRequest("ANNOUNCE streamid=control/13/0 RTSP/1.0\r\nCSeq: 3\r\n"
+                                      "Content-type: application/sdp\r\n\r\n"
+                                      "a=x-nv-video[0].clientViewportWd:1280\r\n"
+                                      "a=x-nv-video[0].clientViewportHt:720\r\n"
+                                      "a=x-nv-video[0].maxFPS:60\r\n"
+                                      "a=x-nv-video[0].dynamicRangeMode:0\r\n"
+                                      "a=x-nv-vqos[0].bitStreamFormat:0\r\n"
+                                      "a=x-ml-video.configuredBitrateKbps:15000\r\n"
+                                      "a=x-nv-audio.surround.numChannels:2\r\n"
+                                      "a=x-ss-general.encryptionEnabled:1\r\n")
+                       .find("200 OK") != std::string::npos);
+            EXPECT(ctrlAdapter.host()
+                       .rtspHandler()
+                       .handleRequest("PLAY streamid=video/0/0 RTSP/1.0\r\nCSeq: 4\r\n\r\n")
+                       .find("200 OK") != std::string::npos);
+            EXPECT(!ctrlPic.lastStart().video.hdr10);
+
+            // Pre-reconfigure HDR10 keyframe MUST NOT consume pendingHdrPush_ == 2U (SDR)!
+            ctrlPic.emitKeyframe(/*hdr10=*/true);
+            EXPECT_EQ(ctrlAdapter.host().controlSession().drainOutbound(), size_t{0});
+            EXPECT_EQ(hdrPktCount.load(), 1U);
+            // Matching SDR keyframe emits PKT_HDR_MODE(false) cleanly!
+            ctrlPic.emitKeyframe(/*hdr10=*/false);
+            EXPECT_EQ(ctrlAdapter.host().controlSession().drainOutbound(), size_t{1});
+            EXPECT_EQ(hdrPktCount.load(), 2U);
+
+            // 4. Resume with hdrMode=1 then ANNOUNCE dynamicRangeMode:0 -> SDR wins (no || latch).
+            const uint32_t reconfigsBeforeHdrResume = ctrlPic.reconfigures_.load();
+            const auto lHdrThenSdr = cHttps.Get(
+                "/resume?appid=" + std::to_string(appNum) +
+                "&mode=1920x1080x60&hdrMode=1&rikey=00112233445566778899AABBCCDDEEFF&rikeyid=3");
+            EXPECT(lHdrThenSdr && lHdrThenSdr->status == 200);
+            EXPECT(
+                waitUntil([&] { return ctrlPic.reconfigures_.load() > reconfigsBeforeHdrResume; }));
+            EXPECT(ctrlPic.lastStart().video.hdr10);
+            const uint32_t reconfigsBeforeOverridePlay = ctrlPic.reconfigures_.load();
+            EXPECT(ctrlAdapter.host()
+                       .rtspHandler()
+                       .handleRequest("ANNOUNCE streamid=control/13/0 RTSP/1.0\r\nCSeq: 5\r\n"
+                                      "Content-type: application/sdp\r\n\r\n"
+                                      "a=x-nv-video[0].clientViewportWd:1920\r\n"
+                                      "a=x-nv-video[0].clientViewportHt:1080\r\n"
+                                      "a=x-nv-video[0].maxFPS:60\r\n"
+                                      "a=x-nv-video[0].dynamicRangeMode:0\r\n"
+                                      "a=x-nv-vqos[0].bitStreamFormat:0\r\n"
+                                      "a=x-ml-video.configuredBitrateKbps:15000\r\n"
+                                      "a=x-nv-audio.surround.numChannels:2\r\n"
+                                      "a=x-ss-general.encryptionEnabled:1\r\n")
+                       .find("200 OK") != std::string::npos);
+            EXPECT(ctrlAdapter.host()
+                       .rtspHandler()
+                       .handleRequest("PLAY streamid=video/0/0 RTSP/1.0\r\nCSeq: 6\r\n\r\n")
+                       .find("200 OK") != std::string::npos);
+            EXPECT(waitUntil(
+                [&] { return ctrlPic.reconfigures_.load() > reconfigsBeforeOverridePlay; }));
+            EXPECT(!ctrlPic.lastStart().video.hdr10);
+
+            ctrlAdapter.host().controlSession().setPacketSink(nullptr, nullptr);
+            ctrlAdapter.stop();
+            ctrlScreen.stop();
+        }
+
         satellite::test::removeTestDir(tmpDir);
     });
 }

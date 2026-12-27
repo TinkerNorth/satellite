@@ -474,10 +474,52 @@ struct FrameMailbox {
     uint8_t writeIdx = 0U;             // producer-only (captureQueue)
     uint8_t readIdx = 2U;              // consumer-only (encodeThread)
     std::atomic<uint8_t> readyIdx{1U}; // shared swap slot + FRESH_BIT
+    std::atomic<uint32_t> expectedPixelFormat{0U};
+    std::atomic<uint32_t> expectedWidth{0U};
+    std::atomic<uint32_t> expectedHeight{0U};
     std::atomic<bool> blocked{false};
     std::atomic<bool> captureFailed{false};
     std::atomic<int64_t> captureErrorCode{0};
     std::shared_ptr<satellite::TimedWake> wake;
+
+    void setExpectedFormat(OSType pixelFmt, uint32_t width, uint32_t height) noexcept {
+        expectedPixelFormat.store(static_cast<uint32_t>(pixelFmt), std::memory_order_release);
+        expectedWidth.store(width, std::memory_order_release);
+        expectedHeight.store(height, std::memory_order_release);
+    }
+
+    bool matchesExpectedFormat(CVPixelBufferRef image) const noexcept {
+        if (image == nullptr) return false;
+        const uint32_t wantFmt = expectedPixelFormat.load(std::memory_order_acquire);
+        const uint32_t wantW = expectedWidth.load(std::memory_order_acquire);
+        const uint32_t wantH = expectedHeight.load(std::memory_order_acquire);
+        if (wantFmt != 0U &&
+            static_cast<uint32_t>(CVPixelBufferGetPixelFormatType(image)) != wantFmt) {
+            return false;
+        }
+        if (wantW != 0U && static_cast<uint32_t>(CVPixelBufferGetWidth(image)) != wantW) {
+            return false;
+        }
+        if (wantH != 0U && static_cast<uint32_t>(CVPixelBufferGetHeight(image)) != wantH) {
+            return false;
+        }
+        return true;
+    }
+
+    // Must only be called when both captureQueue (via dispatch_sync) and encodeThread (joined)
+    // are quiescent, so no producer or consumer is accessing slots.
+    void flush() noexcept {
+        for (Slot& slot : slots) {
+            if (slot.buffer != nullptr) {
+                CVPixelBufferRelease(slot.buffer);
+                slot.buffer = nullptr;
+            }
+            slot.capturedAt = {};
+        }
+        writeIdx = 0U;
+        readIdx = 2U;
+        readyIdx.store(1U, std::memory_order_release);
+    }
 
     void publish(CVPixelBufferRef image, std::chrono::steady_clock::time_point at) noexcept {
         Slot& slot = slots[writeIdx];
@@ -659,6 +701,9 @@ uint64_t effectiveOrderBitrate(const PictureOrder& order, uint32_t fps,
 
         CVImageBufferRef const image = CMSampleBufferGetImageBuffer(sampleBuffer);
         if (image == nullptr) return;
+        // Drop stale pre-reconfigure buffers whose pixel format or dimensions no longer match
+        // the newly configured SCStream / VTCompressionSession.
+        if (!box->matchesExpectedFormat(image)) return;
         CVPixelBufferRetain(image);
         box->publish(image, std::chrono::steady_clock::now());
         box->blocked.store(false, std::memory_order_release);
@@ -1030,6 +1075,9 @@ struct MacPicturePort::Impl {
 
             auto box = std::make_shared<FrameMailbox>();
             box->wake = wake;
+            box->setExpectedFormat(useHdr10 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                                            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                   what.video.width, what.video.height);
             SatelliteMacStreamDelegate* const delegate =
                 [[SatelliteMacStreamDelegate alloc] initWithMailbox:box];
             SCStream* const scStream = [[SCStream alloc] initWithFilter:filter
@@ -1155,10 +1203,23 @@ struct MacPicturePort::Impl {
                     CVPixelBufferRef incoming = nullptr;
                     Clock::time_point incomingAt{};
                     if (mailbox->consume(incoming, incomingAt)) {
-                        lastBuffer = incoming;
-                        lastBufferOwned = false;
-                        lastCapturedAt = incomingAt;
-                        fresh = true;
+                        const OSType wantFmt =
+                            wantsHdr10Encode(what)
+                                ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                                : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+                        const bool formatOk =
+                            incoming != nullptr &&
+                            CVPixelBufferGetPixelFormatType(incoming) == wantFmt &&
+                            static_cast<uint32_t>(CVPixelBufferGetWidth(incoming)) ==
+                                what.video.width &&
+                            static_cast<uint32_t>(CVPixelBufferGetHeight(incoming)) ==
+                                what.video.height;
+                        if (formatOk) {
+                            lastBuffer = incoming;
+                            lastBufferOwned = false;
+                            lastCapturedAt = incomingAt;
+                            fresh = true;
+                        }
                     }
                 }
 
@@ -1467,6 +1528,7 @@ PictureStartResult MacPicturePort::start(const PictureStart& what, IPictureSink&
 
 PictureStartResult MacPicturePort::reconfigure(const PictureStart& next, IPictureSink& sink) {
     if (next.video.width < 2U || next.video.height < 2U || next.video.fps == 0U) {
+        stop();
         return {false, PictureStage::Encode, PictureReason::GraphicsFailed,
                 "invalid video dimensions or frame rate", 0};
     }
@@ -1479,10 +1541,18 @@ PictureStartResult MacPicturePort::reconfigure(const PictureStart& next, IPictur
 
     const bool useHdr10 = wantsHdr10Encode(next);
     if (impl_->source == MacPictureSource::Display) {
+        const VirtualDisplayDriverInfo vdInfo =
+            impl_->vdisplay ? impl_->vdisplay->probeDriver() : VirtualDisplayDriverInfo{};
         const bool nextWantsVirtual =
             next.displayStrategy == DisplayStrategy::VirtualCapture ||
-            (next.displayStrategy == DisplayStrategy::Auto && impl_->ownsVirtualDisplay);
-        if (nextWantsVirtual != impl_->ownsVirtualDisplay) {
+            (next.displayStrategy == DisplayStrategy::Auto && vdInfo.installed);
+        const bool hdrChangedOnVirtual =
+            impl_->ownsVirtualDisplay && (useHdr10 != impl_->activeHdr10);
+        const bool physicalTargetChanged =
+            !impl_->ownsVirtualDisplay &&
+            (next.physicalDisplayId != impl_->activeStart.physicalDisplayId);
+        if (nextWantsVirtual != impl_->ownsVirtualDisplay || hdrChangedOnVirtual ||
+            physicalTargetChanged) {
             stop();
             return start(next, sink);
         }
@@ -1497,6 +1567,25 @@ PictureStartResult MacPicturePort::reconfigure(const PictureStart& next, IPictur
         if (!impl_->updateDisplayCaptureInPlace(next, useHdr10)) {
             stop();
             return start(next, sink);
+        }
+        // Drain captureQueue, flush any pre-switch CVPixelBuffers in the mailbox, and update
+        // expected pixel format/dimensions so a stale 10-bit PQ or old-resolution buffer can
+        // never enter the newly created VTCompressionSession.
+        const OSType nextPixelFmt = useHdr10 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                                             : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        if (impl_->captureQueue != nullptr) {
+            auto box = impl_->mailbox;
+            const uint32_t nextW = next.video.width;
+            const uint32_t nextH = next.video.height;
+            dispatch_sync(impl_->captureQueue, ^{
+              if (box) {
+                  box->setExpectedFormat(nextPixelFmt, nextW, nextH);
+                  box->flush();
+              }
+            });
+        } else if (impl_->mailbox) {
+            impl_->mailbox->setExpectedFormat(nextPixelFmt, next.video.width, next.video.height);
+            impl_->mailbox->flush();
         }
     } else {
         CVPixelBufferPoolRef const nextPool =
