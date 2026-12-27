@@ -252,10 +252,12 @@ class HidMaestroAdapter : public IGamepadPort {
         std::atomic<uint32_t> inputInFlight{0};
         std::atomic<uint32_t> micInFlight{0};
         // Wait-free try-only owner flag for slot.inputView writes (0=Free,
-        // 1=Receive, 2=Maintenance) paired with framePending so Receive never
-        // spins on Maintenance.
+        // 1=Receive, 2=Maintenance) paired with pendingReceiveWrites and
+        // idleRefreshRequested so Receive never spins on Maintenance and every
+        // submitReport / due idle tick lands cleanly with zero torn frames.
         std::atomic<uint32_t> viewOwner{0};
-        std::atomic<bool> framePending{false};
+        std::atomic<uint32_t> pendingReceiveWrites{0};
+        std::atomic<bool> idleRefreshRequested{false};
         std::atomic<int64_t> lastSonySubmitTicks{0};
         // What the version section allows: input is written while Open, held
         // while the driver's half is still to come, and a Refused pad is inert.
@@ -336,8 +338,9 @@ class HidMaestroAdapter : public IGamepadPort {
     // Advance the Sony free-running clocks from wall time, pack the slot's
     // merged state for its identity, publish to latestFrame, and wait-free drain.
     bool packAndWrite(IoSlot& slot);
-    // Wait-free try-only drain of latestFrame into slot.inputView (zero spin).
-    static bool drainPendingFrameWaitFree(IoSlot& slot, uint32_t ownerTag) noexcept;
+    // Wait-free try-only drain of pending writes into slot.inputView (zero spin).
+    bool drainPendingWritesWaitFree(IoSlot& slot, uint32_t ownerTag);
+    static void waitSlotQuiescent(const IoSlot& slot) noexcept;
     static bool readLatestFrameSnapshot(const IoSlot& slot, uint8_t* outPayload, uint8_t* outGip,
                                         uint16_t& outLen, int64_t& outSubmitTicks,
                                         uint64_t& outSeq) noexcept;

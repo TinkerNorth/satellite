@@ -124,6 +124,7 @@ class WindowsPicturePort final : public IPicturePort {
     std::function<void()> changeCallback_;
     std::thread watcherThread_;
     std::atomic<DWORD> watcherThreadId_{0};
+    std::atomic<bool> watcherStop_{false};
     UniqueHandle watcherReadyEvent_;
 
     // Pipeline state initialized, used, and torn down exclusively on pipelineThread_

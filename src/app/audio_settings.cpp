@@ -3,7 +3,9 @@
 
 #include "app/app_state.h"
 
-ControllerAudioPolicy audioPolicyFromConfig() { return g_configStore->audioPolicy(); }
+ControllerAudioPolicy audioPolicyFromConfig() {
+    return g_configStore ? g_configStore->audioPolicy() : ControllerAudioPolicy{};
+}
 
 bool controllerAudioEnabled() { return g_configStore->current()->controllerAudio; }
 

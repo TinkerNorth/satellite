@@ -307,15 +307,20 @@ void WindowsPicturePort::invokeChangeCallback() {
 void WindowsPicturePort::startDisplayWatcher() {
     if (!watcherReadyEvent_) return;
     ResetEvent(watcherReadyEvent_.get());
+    watcherStop_.store(false, std::memory_order_release);
     watcherThreadId_.store(0, std::memory_order_release);
     watcherThread_ = std::thread([this]() { watcherLoop(); });
     WaitForSingleObject(watcherReadyEvent_.get(), 2000);
 }
 
 void WindowsPicturePort::stopDisplayWatcher() noexcept {
-    const DWORD tid = watcherThreadId_.load(std::memory_order_acquire);
-    if (tid != 0U) { PostThreadMessageW(tid, WM_QUIT, 0, 0); }
-    if (watcherThread_.joinable()) { watcherThread_.join(); }
+    watcherStop_.store(true, std::memory_order_release);
+    if (watcherThread_.joinable()) {
+        if (watcherReadyEvent_) WaitForSingleObject(watcherReadyEvent_.get(), 2000);
+        const DWORD tid = watcherThreadId_.load(std::memory_order_acquire);
+        if (tid != 0U) { PostThreadMessageW(tid, WM_QUIT, 0, 0); }
+        watcherThread_.join();
+    }
     watcherThreadId_.store(0, std::memory_order_release);
 }
 
@@ -342,7 +347,7 @@ void WindowsPicturePort::watcherLoop() {
     if (watcherReadyEvent_) SetEvent(watcherReadyEvent_.get());
 
     MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    while (!watcherStop_.load(std::memory_order_acquire) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

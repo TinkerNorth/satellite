@@ -818,19 +818,19 @@ SoundStartResult WasapiSoundPort::start(const SoundStart& what, ISoundSink& sink
                 static_cast<int64_t>(GetLastError())};
     }
 
-    StartHandshake handshake;
+    auto handshake = std::make_shared<StartHandshake>();
     captureThread_ =
-        std::thread([this, what, &sink, &handshake] { captureLoop(what, sink, handshake); });
+        std::thread([this, what, &sink, handshake] { captureLoop(what, sink, handshake); });
 
-    std::unique_lock<std::mutex> lock(handshake.mtx);
-    const bool answered = handshake.cv.wait_for(lock, START_HANDSHAKE_TIMEOUT,
-                                                [&handshake] { return handshake.ready; });
+    std::unique_lock<std::mutex> lock(handshake->mtx);
+    const bool answered = handshake->cv.wait_for(lock, START_HANDSHAKE_TIMEOUT,
+                                                 [&handshake] { return handshake->ready; });
     if (!answered) {
         lock.unlock();
         stop();
         return {false, SoundReason::CaptureFailed, "WASAPI loopback start timed out", 0};
     }
-    const SoundStartResult result = handshake.result;
+    const SoundStartResult result = handshake->result;
     lock.unlock();
     if (!result.started) stop();
     return result;
@@ -863,20 +863,20 @@ void WasapiSoundPort::stopCapture() {
 }
 
 void WasapiSoundPort::captureLoop(const SoundStart& what, ISoundSink& sink,
-                                  StartHandshake& handshake) {
+                                  const std::shared_ptr<StartHandshake>& handshake) {
     const ScopedThreadRole role(ThreadRole::AudioWorker);
     const ComScope com;
 
     bool handshakeDelivered = false;
     const auto finishHandshake = [&](const SoundStartResult& res) {
-        if (handshakeDelivered) return;
+        if (handshakeDelivered || !handshake) return;
         handshakeDelivered = true;
         {
-            std::lock_guard<std::mutex> lock(handshake.mtx);
-            handshake.result = res;
-            handshake.ready = true;
+            std::lock_guard<std::mutex> lock(handshake->mtx);
+            handshake->result = res;
+            handshake->ready = true;
+            handshake->cv.notify_one();
         }
-        handshake.cv.notify_one();
     };
 
     if (!com.usable()) {
@@ -898,12 +898,20 @@ void WasapiSoundPort::captureLoop(const SoundStart& what, ISoundSink& sink,
 
     HRESULT enumeratorHr = S_OK;
     IMMDeviceEnumerator* enumerator = createDeviceEnumerator(enumeratorHr);
+    struct LoopResourcesGuard {
+        IMMDeviceEnumerator* enumerator = nullptr;
+        HANDLE audioEvent = nullptr;
+        HANDLE mmcssHandle = nullptr;
+        ~LoopResourcesGuard() {
+            if (enumerator != nullptr) enumerator->Release();
+            if (audioEvent != nullptr) CloseHandle(audioEvent);
+            if (mmcssHandle != nullptr) AvRevertMmThreadCharacteristics(mmcssHandle);
+        }
+    } resourcesGuard{enumerator, audioEvent, mmcssHandle};
+
     if (audioEvent == nullptr || enumerator == nullptr) {
         finishHandshake({false, SoundReason::CaptureFailed, "MMDeviceEnumerator unavailable",
                          static_cast<int64_t>(enumeratorHr)});
-        if (audioEvent != nullptr) CloseHandle(audioEvent);
-        if (enumerator != nullptr) enumerator->Release();
-        if (mmcssHandle != nullptr) AvRevertMmThreadCharacteristics(mmcssHandle);
         return;
     }
 
@@ -1240,10 +1248,6 @@ void WasapiSoundPort::captureLoop(const SoundStart& what, ISoundSink& sink,
         active.close();
         pipeline.reset();
     }
-
-    enumerator->Release();
-    CloseHandle(audioEvent);
-    if (mmcssHandle != nullptr) AvRevertMmThreadCharacteristics(mmcssHandle);
 }
 
 } // namespace satellite::screen

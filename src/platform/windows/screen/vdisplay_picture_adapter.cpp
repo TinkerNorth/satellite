@@ -143,7 +143,11 @@ VDisplayLoopOutcome VDisplayPictureAdapter::runLoop(WindowsVirtualDisplayPort& b
                 static_cast<uint32_t>(satellite::vdisplay::VDisplayResetKind::SwitchToCaptureOnly));
             return VDisplayLoopOutcome::DowngradeToVirtualCapture;
         case VDisplayRecoveryAction::RecycleSoftwareDevice:
-            return VDisplayLoopOutcome::DowngradeToVirtualCapture;
+            dispatchReset(static_cast<uint32_t>(
+                satellite::vdisplay::VDisplayResetKind::RecycleSwapChainPool));
+            dispatchRecommit();
+            orderInFlight = false;
+            return VDisplayLoopOutcome::Stopped;
         case VDisplayRecoveryAction::FallbackToPhysicalMirror:
             return VDisplayLoopOutcome::FallbackToPhysicalMirror;
         case VDisplayRecoveryAction::FailStream:

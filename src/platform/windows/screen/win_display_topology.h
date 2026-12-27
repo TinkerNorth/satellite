@@ -83,6 +83,7 @@ class WindowsDisplayTopologyPort final : public IDisplayTopologyPort {
 
     std::thread hotkeyThread_;
     std::atomic<DWORD> hotkeyThreadId_{0U};
+    std::atomic<bool> hotkeyStop_{false};
     std::atomic<bool> hotkeyRegistered_{false};
     UniqueHandle hotkeyReadyEvent_;
 };

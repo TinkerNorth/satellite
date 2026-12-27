@@ -6,6 +6,7 @@
 #include "core/screen/win_vpl_lookup.h"
 
 #include <array>
+#include <cwctype>
 
 namespace satellite::screen::win {
 
@@ -13,6 +14,24 @@ namespace {
 
 constexpr DWORD SEARCH_SYSTEM32 = 0x00000800U;
 constexpr DWORD SEARCH_DLL_LOAD_DIR = 0x00000100U;
+constexpr DWORD PIN_MODULE = 0x00000001U;
+
+bool equalsIgnoreCase(std::wstring_view a, std::wstring_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0U; i < a.size(); ++i) {
+        if (std::towlower(a[i]) != std::towlower(b[i])) return false;
+    }
+    return true;
+}
+
+// Media Foundation (RTWorkQ), D3D11/WARP, and DXGI spawn internal OS threadpool
+// workers whose shutdown runs asynchronously after MFShutdown / Release. Pinning
+// these core System32 DLLs prevents FreeLibrary from unmapping them out from
+// under an exiting OS worker thread (intermittent 0xC0000005 on Windows).
+bool shouldPinSystemDll(std::wstring_view dllName) noexcept {
+    return equalsIgnoreCase(dllName, L"mfplat.dll") || equalsIgnoreCase(dllName, L"d3d11.dll") ||
+           equalsIgnoreCase(dllName, L"dxgi.dll");
+}
 
 bool hasDisallowedChars(std::wstring_view name) noexcept {
     if (name.empty()) return true;
@@ -39,7 +58,12 @@ UniqueModule loadSystem32Dll(std::wstring_view dllName) {
     std::wstring fullPath(sysDir.data(), len);
     if (!fullPath.empty() && fullPath.back() != L'\\') fullPath.push_back(L'\\');
     fullPath.append(dllName.data(), dllName.size());
-    return UniqueModule(LoadLibraryExW(fullPath.c_str(), nullptr, SEARCH_SYSTEM32));
+    HMODULE mod = LoadLibraryExW(fullPath.c_str(), nullptr, SEARCH_SYSTEM32);
+    if (mod != nullptr && shouldPinSystemDll(dllName)) {
+        HMODULE pinned = nullptr;
+        (void)GetModuleHandleExW(PIN_MODULE, fullPath.c_str(), &pinned);
+    }
+    return UniqueModule(mod);
 }
 
 UniqueModule loadVerifiedDriverDll(const std::wstring& fullPath) {

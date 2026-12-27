@@ -150,6 +150,7 @@ target_link_libraries(SatelliteVDisplay PRIVATE
     IddCxStub
     WdfDriverStubUm
     dxguid
+    ntdll
     onecoreuap
 )
 target_link_options(SatelliteVDisplay PRIVATE

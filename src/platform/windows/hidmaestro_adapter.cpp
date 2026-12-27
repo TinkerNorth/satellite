@@ -44,10 +44,13 @@ constexpr uint32_t VIEW_OWNER_FREE = 0U;
 constexpr uint32_t VIEW_OWNER_RECEIVE = 1U;
 constexpr uint32_t VIEW_OWNER_MAINTENANCE = 2U;
 
-void writeRawInputAndRing(uint8_t* inputView, const uint8_t* payload, uint16_t len, bool companion,
-                          const uint8_t* gip, HANDLE inputEvent, HANDLE companionEvent) noexcept {
-    if (inputView == nullptr || len == 0U) return;
-    if (!hm::writeInputFrame(inputView, payload, len, companion ? gip : nullptr)) return;
+bool writeInputSectionOnly(uint8_t* inputView, const uint8_t* payload, uint16_t len, bool companion,
+                           const uint8_t* gip) noexcept {
+    if (inputView == nullptr || len == 0U) return false;
+    return hm::writeInputFrame(inputView, payload, len, companion ? gip : nullptr);
+}
+
+void ringInputDoorbell(HANDLE inputEvent, bool companion, HANDLE companionEvent) noexcept {
     if (inputEvent != nullptr) SetEvent(inputEvent);
     if (companion && (companionEvent != nullptr)) SetEvent(companionEvent);
 }
@@ -122,6 +125,8 @@ void HidMaestroAdapter::closeBus() {
             if (slot.plugged.load(std::memory_order_acquire)) {
                 provisioned[provisionedCount++] = {s, teardownFor(slot)};
             }
+            slot.plugged.store(false, std::memory_order_seq_cst);
+            waitSlotQuiescent(slot);
             releaseSlotLocked(slot);
         }
     }
@@ -185,7 +190,8 @@ void HidMaestroAdapter::releaseSlotLocked(IoSlot& slot) {
     slot.idleBumpCount = 0;
     slot.idleLastTicks = 0;
     slot.viewOwner.store(VIEW_OWNER_FREE, std::memory_order_relaxed);
-    slot.framePending.store(false, std::memory_order_relaxed);
+    slot.pendingReceiveWrites.store(0U, std::memory_order_relaxed);
+    slot.idleRefreshRequested.store(false, std::memory_order_relaxed);
     slot.versionView = nullptr;
     slot.versionSection = nullptr;
     slot.versionExpectation = {};
@@ -466,10 +472,11 @@ bool HidMaestroAdapter::unplugDevice(uint32_t serial) {
         IoSlot& slot = io_[serial];
         wasPlugged = slot.plugged.load(std::memory_order_acquire);
         why = teardownFor(slot);
-        slot.plugged.store(false, std::memory_order_release);
+        slot.plugged.store(false, std::memory_order_seq_cst);
         stopOutputWorker(serial);
         stopAudioWorker(serial, AudioLane::Speaker);
         stopAudioWorker(serial, AudioLane::Haptic);
+        waitSlotQuiescent(slot);
         releaseSlotLocked(slot);
     }
     if (!wasPlugged) return true;
@@ -616,6 +623,14 @@ uint16_t HidMaestroAdapter::packFrame(IoSlot& slot) {
     return 0;
 }
 
+void HidMaestroAdapter::waitSlotQuiescent(const IoSlot& slot) noexcept {
+    while (slot.inputInFlight.load(std::memory_order_seq_cst) != 0U ||
+           slot.micInFlight.load(std::memory_order_seq_cst) != 0U ||
+           slot.viewOwner.load(std::memory_order_seq_cst) != VIEW_OWNER_FREE) {
+        std::this_thread::yield();
+    }
+}
+
 bool HidMaestroAdapter::readLatestFrameSnapshot(const IoSlot& slot, uint8_t* outPayload,
                                                 uint8_t* outGip, uint16_t& outLen,
                                                 int64_t& outSubmitTicks,
@@ -635,42 +650,100 @@ bool HidMaestroAdapter::readLatestFrameSnapshot(const IoSlot& slot, uint8_t* out
     return true;
 }
 
-bool HidMaestroAdapter::drainPendingFrameWaitFree(IoSlot& slot, uint32_t ownerTag) noexcept {
+bool HidMaestroAdapter::drainPendingWritesWaitFree(IoSlot& slot, uint32_t ownerTag) {
     uint32_t expected = VIEW_OWNER_FREE;
-    if (!slot.viewOwner.compare_exchange_strong(expected, ownerTag, std::memory_order_acq_rel,
+    if (!slot.viewOwner.compare_exchange_strong(expected, ownerTag, std::memory_order_seq_cst,
                                                 std::memory_order_acquire)) {
-        // Another writer currently holds inputView and will drain framePending before releasing.
+        // Another writer currently holds inputView (~20 ns memcpy) and will drain
+        // pendingReceiveWrites before releasing.
         return slot.gate.load(std::memory_order_seq_cst) == hm::WriteGate::Open;
     }
 
-    bool wrote = false;
+    bool wroteAny = false;
+    bool openAtEnd = true;
     while (true) {
-        while (slot.framePending.exchange(false, std::memory_order_acq_rel)) {
+        const uint32_t pending = slot.pendingReceiveWrites.exchange(0U, std::memory_order_acq_rel);
+        if (pending > 0U) {
             if (slot.gate.load(std::memory_order_seq_cst) != hm::WriteGate::Open ||
                 slot.inputView == nullptr) {
-                wrote = false;
-                continue;
-            }
-            uint8_t buf[hm::INPUT_DATA_CAPACITY]{};
-            uint8_t gip[hm::INPUT_GIP_LENGTH]{};
-            uint16_t len = 0U;
-            int64_t submitTicks = 0;
-            uint64_t seq = 0ULL;
-            if (readLatestFrameSnapshot(slot, buf, gip, len, submitTicks, seq)) {
-                writeRawInputAndRing(slot.inputView, buf, len, slot.companion, gip, slot.inputEvent,
-                                     slot.companionEvent);
-                wrote = true;
+                openAtEnd = false;
+            } else if (ownerTag == VIEW_OWNER_RECEIVE) {
+                const uint16_t len = slot.latestFrame.len;
+                for (uint32_t i = 0U; i < pending; ++i) {
+                    if (writeInputSectionOnly(slot.inputView, slot.payload, len, slot.companion,
+                                              slot.gip)) {
+                        wroteAny = true;
+                    }
+                }
+            } else {
+                uint8_t buf[hm::INPUT_DATA_CAPACITY]{};
+                uint8_t gip[hm::INPUT_GIP_LENGTH]{};
+                uint16_t len = 0U;
+                int64_t submitTicks = 0;
+                uint64_t seq = 0ULL;
+                for (uint32_t i = 0U; i < pending; ++i) {
+                    if (slot.gate.load(std::memory_order_seq_cst) != hm::WriteGate::Open ||
+                        slot.inputView == nullptr) {
+                        openAtEnd = false;
+                        break;
+                    }
+                    if (!readLatestFrameSnapshot(slot, buf, gip, len, submitTicks, seq)) {
+                        // Receive is actively mid-write on latestFrame: hand the remaining
+                        // writes back so Receive drains them right after closing latestFrame.
+                        slot.pendingReceiveWrites.fetch_add(pending - i, std::memory_order_seq_cst);
+                        break;
+                    }
+                    if (writeInputSectionOnly(slot.inputView, buf, len, slot.companion, gip)) {
+                        wroteAny = true;
+                    }
+                }
             }
         }
-        slot.viewOwner.store(VIEW_OWNER_FREE, std::memory_order_release);
-        if (!slot.framePending.load(std::memory_order_acquire)) break;
+
+        if (ownerTag == VIEW_OWNER_RECEIVE &&
+            slot.idleRefreshRequested.exchange(false, std::memory_order_acq_rel)) {
+            if (hm::identityIsSonyPersona(slot.identity) &&
+                slot.gate.load(std::memory_order_seq_cst) == hm::WriteGate::Open &&
+                slot.inputView != nullptr) {
+                const uint16_t idleLen = packFrame(slot);
+                if (idleLen > 0U) {
+                    const int64_t nowTicks =
+                        std::chrono::steady_clock::now().time_since_epoch().count();
+                    const uint64_t seq = slot.latestFrame.seq.load(std::memory_order_relaxed);
+                    slot.latestFrame.seq.store(seq + 1ULL, std::memory_order_release);
+                    std::memcpy(slot.latestFrame.payload, slot.payload, idleLen);
+                    if (slot.companion) {
+                        std::memcpy(slot.latestFrame.gip, slot.gip, hm::INPUT_GIP_LENGTH);
+                    }
+                    slot.latestFrame.len = idleLen;
+                    slot.latestFrame.submitTicks = nowTicks;
+                    slot.latestFrame.seq.store(seq + 2ULL, std::memory_order_release);
+                    if (writeInputSectionOnly(slot.inputView, slot.payload, idleLen, slot.companion,
+                                              slot.gip)) {
+                        wroteAny = true;
+                    }
+                }
+            }
+        }
+
+        slot.viewOwner.store(VIEW_OWNER_FREE, std::memory_order_seq_cst);
+        const bool morePending = slot.pendingReceiveWrites.load(std::memory_order_seq_cst) != 0U;
+        const bool moreIdle = (ownerTag == VIEW_OWNER_RECEIVE) &&
+                              slot.idleRefreshRequested.load(std::memory_order_seq_cst);
+        if (!morePending && !moreIdle) break;
+        if (ownerTag == VIEW_OWNER_MAINTENANCE &&
+            (slot.latestFrame.seq.load(std::memory_order_acquire) & 1ULL) != 0ULL) {
+            break;
+        }
         expected = VIEW_OWNER_FREE;
-        if (!slot.viewOwner.compare_exchange_strong(expected, ownerTag, std::memory_order_acq_rel,
+        if (!slot.viewOwner.compare_exchange_strong(expected, ownerTag, std::memory_order_seq_cst,
                                                     std::memory_order_acquire)) {
             break;
         }
     }
-    return wrote;
+
+    if (wroteAny) { ringInputDoorbell(slot.inputEvent, slot.companion, slot.companionEvent); }
+    return wroteAny && openAtEnd;
 }
 
 bool HidMaestroAdapter::packAndWrite(IoSlot& slot) {
@@ -689,8 +762,8 @@ bool HidMaestroAdapter::packAndWrite(IoSlot& slot) {
         slot.gate.load(std::memory_order_seq_cst) != hm::WriteGate::Open) {
         return false;
     }
-    slot.framePending.store(true, std::memory_order_release);
-    return drainPendingFrameWaitFree(slot, VIEW_OWNER_RECEIVE);
+    slot.pendingReceiveWrites.fetch_add(1U, std::memory_order_seq_cst);
+    return drainPendingWritesWaitFree(slot, VIEW_OWNER_RECEIVE);
 }
 
 bool HidMaestroAdapter::submitReport(uint32_t serial, const GamepadReport& report) {
@@ -702,8 +775,8 @@ bool HidMaestroAdapter::submitReport(uint32_t serial, const GamepadReport& repor
 bool HidMaestroAdapter::submitInput(uint32_t serial, const InputReport& input) {
     if (!isValidSerial(serial)) return false;
     IoSlot& slot = io_[serial];
-    if (!slot.plugged.load(std::memory_order_acquire)) return false;
     const InFlightGuard guard(slot.inputInFlight);
+    if (!slot.plugged.load(std::memory_order_seq_cst)) return false;
 
     switch (slot.identity) {
     case GamepadIdentity::Xbox:
@@ -739,69 +812,94 @@ void HidMaestroAdapter::refreshIdleInput() {
             std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(lastTicks));
         if (now - lastAt < idleReportInterval_) continue;
 
-        // Non-blocking claim of slot.inputView: if Receive is actively writing,
-        // the pad is not idle — skip this tick with zero spinning.
+        // Non-blocking claim of slot.inputView: if Receive currently holds it,
+        // flag idleRefreshRequested so Receive emits the extra Sony tick before
+        // releasing (zero spinning on Receive, guaranteed idle delivery).
         uint32_t expected = VIEW_OWNER_FREE;
         if (!slot.viewOwner.compare_exchange_strong(expected, VIEW_OWNER_MAINTENANCE,
-                                                    std::memory_order_acq_rel,
+                                                    std::memory_order_seq_cst,
                                                     std::memory_order_acquire)) {
-            continue;
+            slot.idleRefreshRequested.store(true, std::memory_order_seq_cst);
+            expected = VIEW_OWNER_FREE;
+            if (!slot.viewOwner.compare_exchange_strong(expected, VIEW_OWNER_MAINTENANCE,
+                                                        std::memory_order_seq_cst,
+                                                        std::memory_order_acquire)) {
+                continue;
+            }
         }
 
+        bool wroteAny = false;
         uint8_t buf[hm::INPUT_DATA_CAPACITY]{};
         uint8_t gip[hm::INPUT_GIP_LENGTH]{};
         uint16_t len = 0U;
         int64_t snapTicks = 0;
         uint64_t snapSeq = 0ULL;
-        const bool haveSnap = slot.gate.load(std::memory_order_seq_cst) == hm::WriteGate::Open &&
-                              !slot.framePending.load(std::memory_order_acquire) &&
-                              readLatestFrameSnapshot(slot, buf, gip, len, snapTicks, snapSeq);
-        if (haveSnap) {
-            if (snapSeq != slot.idleBaseSeq) {
-                slot.idleBaseSeq = snapSeq;
-                slot.idleBumpCount = 0U;
-                slot.idleLastTicks = snapTicks;
-            }
-            const auto prevAt = std::chrono::steady_clock::time_point(
-                std::chrono::steady_clock::duration(slot.idleLastTicks));
-            if (now - prevAt >= idleReportInterval_) {
-                ++slot.idleBumpCount;
-                const int64_t elapsedUs = std::max<int64_t>(
-                    0, std::chrono::duration_cast<std::chrono::microseconds>(
-                           now - std::chrono::steady_clock::time_point(
-                                     std::chrono::steady_clock::duration(snapTicks)))
-                           .count());
-                if (slot.identity == GamepadIdentity::DS4 && len >= hm::DS4_PAYLOAD_BYTES) {
-                    const uint32_t baseCtr = (bits::u32(buf[6]) >> 2U) & 0x3FU;
-                    const uint32_t nextCtr = (baseCtr + slot.idleBumpCount) & 0x3FU;
-                    buf[6] = bits::lowByte((bits::u32(buf[6]) & 0x03U) | (nextCtr << 2U));
-                    const uint16_t baseTs = bits::loadLe16(buf + 9);
-                    const auto nextTs =
-                        static_cast<uint16_t>(baseTs + static_cast<uint16_t>((elapsedUs * 3) / 16));
-                    satellite::writeLE16(buf + 9, nextTs);
-                } else if (len >= hm::DS5_PAYLOAD_BYTES) {
-                    buf[6] = static_cast<uint8_t>(buf[6] + slot.idleBumpCount);
-                    const uint32_t baseTs = bits::loadLe32(buf + 27);
-                    satellite::writeLE32(buf + 27, baseTs + static_cast<uint32_t>(elapsedUs * 3));
+        const bool gateOpen = slot.gate.load(std::memory_order_seq_cst) == hm::WriteGate::Open &&
+                              slot.inputView != nullptr;
+        if (gateOpen) {
+            const bool haveSnap = readLatestFrameSnapshot(slot, buf, gip, len, snapTicks, snapSeq);
+            if (!haveSnap) {
+                // Receive is mid-write on latestFrame: let Receive emit the idle refresh.
+                slot.idleRefreshRequested.store(true, std::memory_order_seq_cst);
+            } else {
+                slot.idleRefreshRequested.store(false, std::memory_order_relaxed);
+                if (snapSeq != slot.idleBaseSeq) {
+                    slot.idleBaseSeq = snapSeq;
+                    slot.idleBumpCount = 0U;
+                    slot.idleLastTicks = snapTicks;
                 }
-                writeRawInputAndRing(slot.inputView, buf, len, slot.companion, gip, slot.inputEvent,
-                                     slot.companionEvent);
-                slot.idleLastTicks = nowTicks;
-                slot.lastSonySubmitTicks.store(nowTicks, std::memory_order_release);
+                const auto prevAt = std::chrono::steady_clock::time_point(
+                    std::chrono::steady_clock::duration(slot.idleLastTicks));
+                if (now - prevAt >= idleReportInterval_) {
+                    ++slot.idleBumpCount;
+                    const int64_t elapsedUs = std::max<int64_t>(
+                        0, std::chrono::duration_cast<std::chrono::microseconds>(
+                               now - std::chrono::steady_clock::time_point(
+                                         std::chrono::steady_clock::duration(snapTicks)))
+                               .count());
+                    if (slot.identity == GamepadIdentity::DS4 && len >= hm::DS4_PAYLOAD_BYTES) {
+                        const uint32_t baseCtr = (bits::u32(buf[6]) >> 2U) & 0x3FU;
+                        const uint32_t nextCtr = (baseCtr + slot.idleBumpCount) & 0x3FU;
+                        buf[6] = bits::lowByte((bits::u32(buf[6]) & 0x03U) | (nextCtr << 2U));
+                        const uint16_t baseTs = bits::loadLe16(buf + 9);
+                        const auto nextTs = static_cast<uint16_t>(
+                            baseTs + static_cast<uint16_t>((elapsedUs * 3) / 16));
+                        satellite::writeLE16(buf + 9, nextTs);
+                    } else if (len >= hm::DS5_PAYLOAD_BYTES) {
+                        buf[6] = static_cast<uint8_t>(buf[6] + slot.idleBumpCount);
+                        const uint32_t baseTs = bits::loadLe32(buf + 27);
+                        satellite::writeLE32(buf + 27,
+                                             baseTs + static_cast<uint32_t>(elapsedUs * 3));
+                    }
+                    if (writeInputSectionOnly(slot.inputView, buf, len, slot.companion, gip)) {
+                        wroteAny = true;
+                        slot.idleLastTicks = nowTicks;
+                        slot.lastSonySubmitTicks.store(nowTicks, std::memory_order_release);
+                    }
+                }
             }
         }
 
-        // Drain any Receive frame published while Maintenance held inputView.
-        while (slot.framePending.exchange(false, std::memory_order_acq_rel)) {
-            if (slot.gate.load(std::memory_order_seq_cst) == hm::WriteGate::Open &&
-                readLatestFrameSnapshot(slot, buf, gip, len, snapTicks, snapSeq)) {
-                writeRawInputAndRing(slot.inputView, buf, len, slot.companion, gip, slot.inputEvent,
-                                     slot.companionEvent);
+        // Drain any Receive frames published while Maintenance held inputView.
+        const uint32_t pending = slot.pendingReceiveWrites.exchange(0U, std::memory_order_acq_rel);
+        for (uint32_t i = 0U; i < pending; ++i) {
+            if (slot.gate.load(std::memory_order_seq_cst) != hm::WriteGate::Open ||
+                slot.inputView == nullptr) {
+                break;
+            }
+            if (!readLatestFrameSnapshot(slot, buf, gip, len, snapTicks, snapSeq)) {
+                slot.pendingReceiveWrites.fetch_add(pending - i, std::memory_order_seq_cst);
+                break;
+            }
+            if (writeInputSectionOnly(slot.inputView, buf, len, slot.companion, gip)) {
+                wroteAny = true;
             }
         }
-        slot.viewOwner.store(VIEW_OWNER_FREE, std::memory_order_release);
-        if (slot.framePending.load(std::memory_order_acquire)) {
-            static_cast<void>(drainPendingFrameWaitFree(slot, VIEW_OWNER_MAINTENANCE));
+
+        slot.viewOwner.store(VIEW_OWNER_FREE, std::memory_order_seq_cst);
+        if (wroteAny) { ringInputDoorbell(slot.inputEvent, slot.companion, slot.companionEvent); }
+        if (slot.pendingReceiveWrites.load(std::memory_order_seq_cst) != 0U) {
+            static_cast<void>(drainPendingWritesWaitFree(slot, VIEW_OWNER_MAINTENANCE));
         }
     }
 }
@@ -885,18 +983,16 @@ bool HidMaestroAdapter::changeGateLocked(IoSlot& slot, hm::WriteGate input, hm::
     slot.micGate.store(mic, std::memory_order_seq_cst);
 
     if (opens) {
-        slot.framePending.store(true, std::memory_order_release);
-        static_cast<void>(drainPendingFrameWaitFree(slot, VIEW_OWNER_MAINTENANCE));
+        slot.pendingReceiveWrites.fetch_add(1U, std::memory_order_seq_cst);
+        static_cast<void>(drainPendingWritesWaitFree(slot, VIEW_OWNER_MAINTENANCE));
         return true;
     }
 
     // Quiescent wait for any writer that entered in the nanosecond window
     // between the pre-check and the gate store (no rollback, zero dropped opens).
-    while (slot.inputInFlight.load(std::memory_order_seq_cst) != 0U ||
-           slot.micInFlight.load(std::memory_order_seq_cst) != 0U ||
-           slot.viewOwner.load(std::memory_order_seq_cst) != VIEW_OWNER_FREE) {
-        std::this_thread::yield();
-    }
+    waitSlotQuiescent(slot);
+    slot.pendingReceiveWrites.store(0U, std::memory_order_release);
+    slot.idleRefreshRequested.store(false, std::memory_order_release);
     return true;
 }
 
@@ -936,8 +1032,8 @@ void HidMaestroAdapter::noteVersionGateLocked(uint32_t serial, IoSlot& slot,
 bool HidMaestroAdapter::submitMotion(uint32_t serial, const MotionReport& report) {
     if (!isValidSerial(serial)) return false;
     IoSlot& slot = io_[serial];
-    if (!slot.plugged.load(std::memory_order_acquire)) return false;
     const InFlightGuard guard(slot.inputInFlight);
+    if (!slot.plugged.load(std::memory_order_seq_cst)) return false;
 
     switch (slot.identity) {
     case GamepadIdentity::DS4:
@@ -959,8 +1055,8 @@ bool HidMaestroAdapter::submitMotion(uint32_t serial, const MotionReport& report
 bool HidMaestroAdapter::submitBattery(uint32_t serial, const BatteryReport& report) {
     if (!isValidSerial(serial)) return false;
     IoSlot& slot = io_[serial];
-    if (!slot.plugged.load(std::memory_order_acquire)) return false;
     const InFlightGuard guard(slot.inputInFlight);
+    if (!slot.plugged.load(std::memory_order_seq_cst)) return false;
 
     switch (slot.identity) {
     case GamepadIdentity::DS4:
@@ -981,9 +1077,9 @@ bool HidMaestroAdapter::submitBattery(uint32_t serial, const BatteryReport& repo
 bool HidMaestroAdapter::submitTouchpad(uint32_t serial, const TouchpadReport& report) {
     if (!isValidSerial(serial)) return false;
     IoSlot& slot = io_[serial];
-    if (!slot.plugged.load(std::memory_order_acquire)) return false;
-    if (!hm::identityIsSonyPersona(slot.identity)) return false;
     const InFlightGuard guard(slot.inputInFlight);
+    if (!slot.plugged.load(std::memory_order_seq_cst)) return false;
+    if (!hm::identityIsSonyPersona(slot.identity)) return false;
 
     // Bump tracking id on up->down so a consumer reads a new contact, not a
     // teleporting drag.
@@ -1109,8 +1205,8 @@ bool HidMaestroAdapter::hasMicEndpoint(uint32_t serial) const {
 bool HidMaestroAdapter::submitMicAudioPcm(uint32_t serial, const int16_t* mono48k, size_t samples) {
     if (!isValidSerial(serial) || mono48k == nullptr || samples == 0) return false;
     IoSlot& slot = io_[serial];
-    if (!slot.plugged.load(std::memory_order_acquire) || slot.micView == nullptr) return false;
     const InFlightGuard guard(slot.micInFlight);
+    if (!slot.plugged.load(std::memory_order_seq_cst) || slot.micView == nullptr) return false;
     if (slot.micGate.load(std::memory_order_seq_cst) != hm::WriteGate::Open) return false;
 
     slot.micScratch.clear();

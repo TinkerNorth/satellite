@@ -439,15 +439,20 @@ bool WindowsDisplayTopologyPort::restorePhysicalMonitors(std::string& errorDetai
 void WindowsDisplayTopologyPort::startRestoreHotkeyWatcher() {
     if (!hotkeyReadyEvent_) return;
     ResetEvent(hotkeyReadyEvent_.get());
+    hotkeyStop_.store(false, std::memory_order_release);
     hotkeyThreadId_.store(0U, std::memory_order_release);
     hotkeyThread_ = std::thread([this]() { hotkeyThreadLoop(); });
     WaitForSingleObject(hotkeyReadyEvent_.get(), 2000U);
 }
 
 void WindowsDisplayTopologyPort::stopRestoreHotkeyWatcher() noexcept {
-    const DWORD tid = hotkeyThreadId_.load(std::memory_order_acquire);
-    if (tid != 0U) { PostThreadMessageW(tid, WM_QUIT, 0, 0); }
-    if (hotkeyThread_.joinable()) hotkeyThread_.join();
+    hotkeyStop_.store(true, std::memory_order_release);
+    if (hotkeyThread_.joinable()) {
+        if (hotkeyReadyEvent_) WaitForSingleObject(hotkeyReadyEvent_.get(), 2000U);
+        const DWORD tid = hotkeyThreadId_.load(std::memory_order_acquire);
+        if (tid != 0U) { PostThreadMessageW(tid, WM_QUIT, 0, 0); }
+        hotkeyThread_.join();
+    }
     hotkeyThreadId_.store(0U, std::memory_order_release);
     hotkeyRegistered_.store(false, std::memory_order_release);
 }
@@ -475,7 +480,7 @@ void WindowsDisplayTopologyPort::hotkeyThreadLoop() {
     if (hotkeyReadyEvent_) SetEvent(hotkeyReadyEvent_.get());
 
     MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    while (!hotkeyStop_.load(std::memory_order_acquire) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (msg.message == WM_HOTKEY && msg.wParam == static_cast<WPARAM>(RESTORE_HOTKEY_ID)) {
             handleEmergencyHotkey();
         }

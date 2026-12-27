@@ -15,6 +15,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -66,7 +67,8 @@ class WasapiSoundPort final : public ISoundPort {
     void stopNotifyWatcher();
     void stopCapture();
     void notifyWatcherLoop();
-    void captureLoop(const SoundStart& what, ISoundSink& sink, StartHandshake& handshake);
+    void captureLoop(const SoundStart& what, ISoundSink& sink,
+                     const std::shared_ptr<StartHandshake>& handshake);
     void noteOnce(bool& logged, LogLevel level, const std::string& message);
 
     ILogPort* log_ = nullptr;
