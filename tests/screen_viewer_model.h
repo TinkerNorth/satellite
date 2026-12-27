@@ -17,6 +17,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <vector>
 
 namespace satellite::screen::test {
@@ -43,29 +44,41 @@ class SimulatedPath {
   public:
     SimulatedPath(const PathShape& shape, uint64_t seed) : shape(shape), random_{seed} {}
 
-    void send(uint64_t nowUs, uint64_t number, const Bytes& inner) {
+    void send(uint64_t nowUs, uint64_t number, Bytes inner) {
         const size_t bytes = inner.size() + MEDIA_OVERHEAD_BYTES;
-        if (bytes > shape.largestDatagram) return;
+        if (bytes > shape.largestDatagram) {
+            recycle(std::move(inner));
+            return;
+        }
         if (nowUs < outageUntilUs_ && nowUs >= outageFromUs_) freeAtUs_ = outageUntilUs_;
         const uint64_t start = std::max(nowUs, freeAtUs_);
-        if (start - nowUs > shape.queueLimitUs && start != outageUntilUs_) return;
+        if (start - nowUs > shape.queueLimitUs && start != outageUntilUs_) {
+            recycle(std::move(inner));
+            return;
+        }
         serviceNs_ += bytes * 8'000'000'000ULL / shape.bitsPerSecond;
         const uint64_t serviceUs = serviceNs_ / 1000;
         serviceNs_ %= 1000;
         freeAtUs_ = start + serviceUs;
         if (lostInBurst_ > 0) {
             lostInBurst_--;
+            recycle(std::move(inner));
             return;
         }
         if (chance(shape.loss / shape.lossBurst)) {
             lostInBurst_ = shape.lossBurst - 1;
+            recycle(std::move(inner));
             return;
         }
         uint64_t arrive = freeAtUs_ + shape.delayUs;
         if (chance(shape.reorder)) arrive += shape.reorderUs;
-        const auto later = [](uint64_t at, const InFlight& d) { return at < d.arriveUs; };
-        inFlight_.insert(std::upper_bound(inFlight_.begin(), inFlight_.end(), arrive, later),
-                         {arrive, number, inner});
+        if (inFlight_.empty() || arrive >= inFlight_.back().arriveUs) {
+            inFlight_.push_back({arrive, number, std::move(inner)});
+        } else {
+            const auto later = [](uint64_t at, const InFlight& d) { return at < d.arriveUs; };
+            inFlight_.insert(std::upper_bound(inFlight_.begin(), inFlight_.end(), arrive, later),
+                             {arrive, number, std::move(inner)});
+        }
     }
 
     // Nothing gets through between the two times; what is sent meanwhile waits.
@@ -80,8 +93,25 @@ class SimulatedPath {
     std::optional<InFlight> arrivedBy(uint64_t nowUs) {
         if (inFlight_.empty() || inFlight_.front().arriveUs > nowUs) return std::nullopt;
         InFlight out = std::move(inFlight_.front());
-        inFlight_.erase(inFlight_.begin());
+        inFlight_.pop_front();
         return out;
+    }
+
+    Bytes takeBuffer(size_t size) {
+        Bytes out;
+        if (!freeBuffers_.empty()) {
+            out = std::move(freeBuffers_.back());
+            freeBuffers_.pop_back();
+        }
+        out.resize(size);
+        return out;
+    }
+
+    void recycle(Bytes&& buf) {
+        if (freeBuffers_.size() < 2048) {
+            buf.clear();
+            freeBuffers_.push_back(std::move(buf));
+        }
     }
 
     PathShape shape;
@@ -92,7 +122,8 @@ class SimulatedPath {
     }
 
     satellite::test::SplitMix64 random_;
-    std::vector<InFlight> inFlight_;
+    std::deque<InFlight> inFlight_;
+    std::vector<Bytes> freeBuffers_;
     uint64_t freeAtUs_ = 0;
     uint64_t serviceNs_ = 0;
     uint64_t outageFromUs_ = 0;
@@ -152,20 +183,31 @@ class ViewerModel {
             frame.header = video->header;
             frame.plan = video->plan;
             frame.firstArrivalUs = nowUs;
-            frame.data.resize(video->plan.blocks);
+            if (!freeDataBufs_.empty()) {
+                frame.dataBuf = std::move(freeDataBufs_.back());
+                freeDataBufs_.pop_back();
+            }
+            frame.dataBuf.assign(size_t{video->plan.dataShards} * video->plan.shardBytes, 0);
+            frame.dataPresent.assign(video->plan.dataShards, 0);
+            frame.dataHave.assign(video->plan.blocks, 0);
             frame.parity.resize(video->plan.blocks);
         }
         frame.packets++;
         const uint32_t shard = video->header.shard;
         const uint32_t block = frame.plan.blockOf(shard);
-        Bytes bytes(video->shard.begin(), video->shard.end());
-        bytes.resize(frame.plan.shardBytes, 0);
         if (shard < frame.plan.dataShards) {
-            frame.data[block][frame.plan.positionOf(shard)] = std::move(bytes);
-        } else {
+            if (frame.dataPresent[shard] == 0) {
+                frame.dataPresent[shard] = 1;
+                frame.dataHave[block]++;
+                const auto dst = static_cast<std::ptrdiff_t>(frame.plan.offsetOf(shard));
+                std::copy(video->shard.begin(), video->shard.end(), frame.dataBuf.begin() + dst);
+            }
+        } else if (!frame.complete) {
+            Bytes bytes(video->shard.begin(), video->shard.end());
+            bytes.resize(frame.plan.shardBytes, 0);
             frame.parity[block][frame.plan.rowOf(shard)] = std::move(bytes);
         }
-        if (!frame.complete && missing(frame).second == 0) {
+        if (!frame.complete && isComplete(frame)) {
             frame.complete = true;
             completedSinceReport_++;
             timing_.insert(timing_.begin(), {number32, clock(frame.firstArrivalUs),
@@ -232,6 +274,7 @@ class ViewerModel {
     uint64_t longestWaitUs = 0;
     GfMultiplyAdd parityKernel = gfMultiplyAddScalar;
     std::function<Bytes(const VideoHeader&)> sentFrame;
+    std::function<bool(const VideoHeader&, std::span<const uint8_t>)> matchesSentFrame;
 
   private:
     struct Frame {
@@ -240,7 +283,9 @@ class ViewerModel {
         uint64_t firstArrivalUs = 0;
         uint32_t packets = 0;
         bool complete = false;
-        std::vector<std::map<uint32_t, Bytes>> data;
+        Bytes dataBuf;
+        std::vector<uint8_t> dataPresent;
+        std::vector<uint32_t> dataHave;
         std::vector<std::map<uint32_t, Bytes>> parity;
     };
 
@@ -251,11 +296,20 @@ class ViewerModel {
         return static_cast<uint16_t>(std::min<uint64_t>(value, UINT16_MAX));
     }
 
+    static bool isComplete(const Frame& frame) {
+        for (uint32_t b = 0; b < frame.plan.blocks; b++) {
+            const size_t have = frame.dataHave[b] + frame.parity[b].size();
+            if (have < frame.plan.blockDataShards(b)) return false;
+        }
+        return true;
+    }
+
     static std::pair<std::vector<uint8_t>, uint32_t> missing(const Frame& frame) {
         std::vector<uint8_t> perBlock;
+        perBlock.reserve(frame.plan.blocks);
         uint32_t total = 0;
         for (uint32_t b = 0; b < frame.plan.blocks; b++) {
-            const size_t have = frame.data[b].size() + frame.parity[b].size();
+            const size_t have = frame.dataHave[b] + frame.parity[b].size();
             const uint32_t need = frame.plan.blockDataShards(b);
             perBlock.push_back(static_cast<uint8_t>(have < need ? need - have : 0));
             total += perBlock.back();
@@ -331,6 +385,11 @@ class ViewerModel {
             if (decodes) give(number, nowUs);
             newestDecodedNow_ = number;
             droppedThrough_ = number;
+            for (auto drop = frames_.begin(); drop != std::next(it); ++drop) {
+                if (freeDataBufs_.size() < 16 && !drop->second.dataBuf.empty()) {
+                    freeDataBufs_.push_back(std::move(drop->second.dataBuf));
+                }
+            }
             frames_.erase(frames_.begin(), std::next(it));
             it = frames_.begin();
         }
@@ -407,22 +466,53 @@ class ViewerModel {
     }
 
     void check(const Frame& frame) {
-        if (!sentFrame) return;
-        Bytes out(size_t{frame.plan.dataShards} * frame.plan.shardBytes);
+        if (!matchesSentFrame && !sentFrame) return;
+        const auto verify = [&](std::span<const uint8_t> actual) {
+            if (matchesSentFrame) {
+                if (!matchesSentFrame(frame.header, actual)) wrongFrames++;
+                return;
+            }
+            const Bytes expected = sentFrame(frame.header);
+            if (expected.size() != actual.size() ||
+                !std::equal(expected.begin(), expected.end(), actual.begin())) {
+                wrongFrames++;
+            }
+        };
+        bool allData = true;
         for (uint32_t b = 0; b < frame.plan.blocks; b++) {
-            const auto block = rebuildBlock(frame.plan.blockDataShards(b), frame.plan.shardBytes,
-                                            frame.data[b], frame.parity[b], parityKernel);
+            if (frame.dataHave[b] < frame.plan.blockDataShards(b)) {
+                allData = false;
+                break;
+            }
+        }
+        if (allData) {
+            verify(std::span<const uint8_t>(frame.dataBuf.data(), frame.plan.frameBytes));
+            return;
+        }
+        checkOut_.assign(frame.dataBuf.begin(), frame.dataBuf.end());
+        for (uint32_t b = 0; b < frame.plan.blocks; b++) {
+            const uint32_t blockShards = frame.plan.blockDataShards(b);
+            if (frame.dataHave[b] == blockShards) continue;
+            std::map<uint32_t, Bytes> dataMap;
+            for (uint32_t p = 0; p < blockShards; p++) {
+                const uint32_t s = frame.plan.dataShardAt(b, p);
+                if (frame.dataPresent[s] == 0) continue;
+                const auto begin =
+                    frame.dataBuf.begin() + static_cast<std::ptrdiff_t>(frame.plan.offsetOf(s));
+                dataMap.emplace(p, Bytes(begin, begin + frame.plan.shardBytes));
+            }
+            const auto block = rebuildBlock(blockShards, frame.plan.shardBytes, dataMap,
+                                            frame.parity[b], parityKernel);
             if (!block) {
                 wrongFrames++;
                 return;
             }
             for (uint32_t p = 0; p < block->size(); p++) {
                 std::copy((*block)[p].begin(), (*block)[p].end(),
-                          out.begin() + frame.plan.offsetOf(frame.plan.dataShardAt(b, p)));
+                          checkOut_.begin() + frame.plan.offsetOf(frame.plan.dataShardAt(b, p)));
             }
         }
-        out.resize(frame.plan.frameBytes);
-        if (out != sentFrame(frame.header)) wrongFrames++;
+        verify(std::span<const uint8_t>(checkOut_.data(), frame.plan.frameBytes));
     }
 
     ReportMessage report(uint64_t nowUs, const std::optional<uint32_t>& late) {
@@ -501,6 +591,8 @@ class ViewerModel {
     bool anyLeft_ = false;
     bool isNew_ = true;
     bool behind_ = false;
+    std::vector<Bytes> freeDataBufs_;
+    Bytes checkOut_;
 };
 
 } // namespace satellite::screen::test
