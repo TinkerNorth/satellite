@@ -1176,14 +1176,22 @@ int main() {
             sHttps.enable_server_certificate_verification(false);
 
             std::array<uint8_t, 16> riKey{};
-            for (size_t i = 0U; i < 16U; ++i) { riKey[i] = static_cast<uint8_t>(i * 0x11U); }
+            std::string riKeyHex;
+            riKeyHex.reserve(32U);
+            constexpr std::string_view kHexDigits = "0123456789ABCDEF";
+            for (size_t i = 0U; i < 16U; ++i) {
+                riKey[i] = static_cast<uint8_t>(i * 0x11U);
+                const auto hi = (static_cast<uint32_t>(riKey[i]) >> 4U) & 0x0FU;
+                const auto lo = static_cast<uint32_t>(riKey[i]) & 0x0FU;
+                riKeyHex.push_back(kHexDigits[hi]);
+                riKeyHex.push_back(kHexDigits[lo]);
+            }
 
             // 1. Hammer live videoSender/audioSender setPacketSink attach/detach with stack-local
             //    counters while SyntheticPicture + SyntheticSound stream at 60 FPS + 5 ms audio,
             //    simultaneously alternating /resume HDR10 <-> SDR + RTSP ANNOUNCE/PLAY!
-            const auto l0 =
-                sHttps.Get("/launch?appid=1&mode=1280x720x60&rikey=00112233445566778899AABBCCDDEEFF"
-                           "&rikeyid=1&surroundAudioInfo=196610");
+            const auto l0 = sHttps.Get("/launch?appid=1&mode=1280x720x60&rikey=" + riKeyHex +
+                                       "&rikeyid=1&surroundAudioInfo=196610");
             EXPECT(l0 && l0->status == 200);
             EXPECT(stressAdapter.host()
                        .rtspHandler()
@@ -1242,7 +1250,9 @@ int main() {
                 resumeUrl += mode;
                 resumeUrl += "&hdrMode=";
                 resumeUrl += dr;
-                resumeUrl += "&rikey=00112233445566778899AABBCCDDEEFF&rikeyid=";
+                resumeUrl += "&rikey=";
+                resumeUrl += riKeyHex;
+                resumeUrl += "&rikeyid=";
                 resumeUrl += std::to_string(iter + 10);
                 const auto r = sHttps.Get(resumeUrl);
                 EXPECT(r && r->status == 200);
@@ -1321,9 +1331,8 @@ int main() {
                 httplib::SSLClient cycHttps("127.0.0.1", static_cast<int>(cst2.httpsPort),
                                             cliCertPath.string(), cliKeyPath.string());
                 cycHttps.enable_server_certificate_verification(false);
-                const auto cl = cycHttps.Get(
-                    "/launch?appid=1&mode=1280x720x60&rikey=00112233445566778899AABBCCDDEEFF"
-                    "&rikeyid=1&surroundAudioInfo=196610");
+                const auto cl = cycHttps.Get("/launch?appid=1&mode=1280x720x60&rikey=" + riKeyHex +
+                                             "&rikeyid=1&surroundAudioInfo=196610");
                 EXPECT(cl && cl->status == 200);
                 EXPECT(cycAdapter.host()
                            .rtspHandler()
