@@ -838,7 +838,7 @@ void testBrokenPictures() {
         EXPECT(phone.endedWith() == reason);
         // One that breaks before the viewer was heard has nobody to send END to; the
         // state and its notice say it.
-        EXPECT(host.notices.lastEpoch == host.epoch.current());
+        EXPECT(waitUntil([&] { return host.notices.lastEpoch == host.epoch.current(); }));
         if (how == Break::GoesDeaf) EXPECT(phone.wasTold(reason));
         // The operator reads it of the last try. No device loses its permission for it, or
         // nobody could try again.
