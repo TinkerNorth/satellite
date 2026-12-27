@@ -141,10 +141,18 @@ bool GameStreamHost::bindListenersLocked() {
 }
 
 void GameStreamHost::stopListenersUnlocked(bool hadSession) {
-    if (hadSession && mediaBridge_ != nullptr) { mediaBridge_->stopSession(); }
+    // Stop inbound network servers first so no concurrent /launch, /resume, or
+    // RTSP PLAY can restart external capture after teardown begins.
     mdnsAdvertiser_.stop();
     httpServer_.stop();
     rtspServer_.stop();
+    if (mediaBridge_ != nullptr) {
+        if (hadSession) {
+            mediaBridge_->stopSession();
+        } else {
+            mediaBridge_->stopMediaCapture();
+        }
+    }
     controlServer_.stop();
     videoSender_.closeUdpSocket();
     audioSender_.closeUdpSocket();

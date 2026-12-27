@@ -204,19 +204,23 @@ bool ControlSession::configure(const ControlSessionConfig& config) {
 }
 
 void ControlSession::setPacketSink(RawPacketSinkFn sink, void* user) noexcept {
-    sinkUser_ = user;
-    sinkFn_ = sink;
+    sinkFn_.store(nullptr, std::memory_order_seq_cst);
+    while (sinkInFlight_.load(std::memory_order_seq_cst) != 0U) { std::this_thread::yield(); }
+    sinkUser_.store(user, std::memory_order_relaxed);
+    if (sink != nullptr) { sinkFn_.store(sink, std::memory_order_seq_cst); }
 }
 
 void ControlSession::setWakeCallback(WakeFn wake, void* user) noexcept {
-    wakeUser_ = user;
-    wakeFn_.store(wake, std::memory_order_seq_cst);
+    wakeFn_.store(nullptr, std::memory_order_seq_cst);
+    while (wakeInFlight_.load(std::memory_order_seq_cst) != 0U) { std::this_thread::yield(); }
+    wakeUser_.store(user, std::memory_order_relaxed);
+    if (wake != nullptr) { wakeFn_.store(wake, std::memory_order_seq_cst); }
 }
 
 void ControlSession::clearWakeCallback() noexcept {
     wakeFn_.store(nullptr, std::memory_order_seq_cst);
     while (wakeInFlight_.load(std::memory_order_seq_cst) != 0U) { std::this_thread::yield(); }
-    wakeUser_ = nullptr;
+    wakeUser_.store(nullptr, std::memory_order_relaxed);
 }
 
 bool ControlSession::checkPermission(uint32_t perms, uint32_t required) noexcept {
@@ -230,13 +234,21 @@ bool ControlSession::checkPermission(uint32_t perms, uint32_t required) noexcept
 bool ControlSession::enqueueOutbound(const OutboundMsg& msg) noexcept {
     if (!outboundRing_.push(msg)) { return false; }
     wakeInFlight_.fetch_add(1U, std::memory_order_seq_cst);
-    if (const WakeFn fn = wakeFn_.load(std::memory_order_seq_cst); fn != nullptr) { fn(wakeUser_); }
+    if (const WakeFn fn = wakeFn_.load(std::memory_order_seq_cst); fn != nullptr) {
+        fn(wakeUser_.load(std::memory_order_relaxed));
+    }
     wakeInFlight_.fetch_sub(1U, std::memory_order_seq_cst);
     return true;
 }
 
 void ControlSession::emitRaw(const uint8_t* data, size_t len) noexcept {
-    if (sinkFn_ != nullptr) { sinkFn_(sinkUser_, data, len); }
+    if (sinkFn_.load(std::memory_order_acquire) != nullptr) {
+        sinkInFlight_.fetch_add(1U, std::memory_order_seq_cst);
+        if (const RawPacketSinkFn fn = sinkFn_.load(std::memory_order_seq_cst); fn != nullptr) {
+            fn(sinkUser_.load(std::memory_order_relaxed), data, len);
+        }
+        sinkInFlight_.fetch_sub(1U, std::memory_order_seq_cst);
+    }
 }
 
 void ControlSession::sendEnetAck(uint8_t channelId, uint16_t relSeq, uint16_t sentTime) noexcept {
@@ -963,7 +975,10 @@ void GameStreamControlServer::wakeLoop() noexcept {
 
 void GameStreamControlServer::drainPendingConfigs() {
     ControlSessionConfig cfg;
-    while (pendingConfigs_.pop(cfg)) { (void)session_.configure(cfg); }
+    while (pendingConfigs_.pop(cfg)) {
+        (void)session_.configure(cfg);
+        configAppliedCount_.fetch_add(1U, std::memory_order_release);
+    }
 }
 
 void GameStreamControlServer::enqueueConfigure(const ControlSessionConfig& config) {
@@ -972,10 +987,23 @@ void GameStreamControlServer::enqueueConfigure(const ControlSessionConfig& confi
         return;
     }
     while (!pendingConfigs_.push(config)) {
+        if (!running_.load(std::memory_order_acquire) ||
+            stopRequested_.load(std::memory_order_acquire)) {
+            return;
+        }
         wakeLoop();
         std::this_thread::yield();
     }
+    const uint64_t target = pendingConfigs_.enqueued();
     wakeLoop();
+    // Wait synchronously for the control worker thread to apply the new session
+    // key/tokens before returning so subsequent beginStreaming() / PKT_HDR_MODE
+    // writes and immediate client ENet CONNECTs never race with session_.configure().
+    while (running_.load(std::memory_order_acquire) &&
+           !stopRequested_.load(std::memory_order_acquire) &&
+           configAppliedCount_.load(std::memory_order_acquire) < target) {
+        std::this_thread::yield();
+    }
 }
 
 void GameStreamControlServer::sendToPeer(const uint8_t* data, size_t len) noexcept {
@@ -1155,8 +1183,11 @@ void GameStreamControlServer::runLoop() {
             session_.handleEnetDatagram(rxBuf.data(), static_cast<size_t>(n));
         }
 
-        // Immediately drain outbound haptics / adaptive triggers / HDR metadata.
-        if (hasPeer_.load(std::memory_order_acquire)) { session_.drainOutbound(); }
+        // Immediately drain outbound haptics / adaptive triggers / HDR metadata
+        // once an active ENet peer has completed the session handshake.
+        if (hasPeer_.load(std::memory_order_acquire) && session_.isEnetConnected()) {
+            session_.drainOutbound();
+        }
     }
 }
 

@@ -699,6 +699,8 @@ class ScreenService final : public IScreenSessionsPort {
     };
     std::optional<ActiveExternalMedia> externalMedia_;
     uint64_t externalGen_ = 0U;
+    uint64_t externalPictureGen_ = 0U;
+    uint64_t externalSoundGen_ = 0U;
     bool externalPictureActive_ = false;
     bool externalSoundActive_ = false;
     std::condition_variable_any externalStopCv_;

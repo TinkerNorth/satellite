@@ -432,25 +432,23 @@ bool GameStreamSatelliteAdapter::start(uint16_t httpPort, bool allowDoubleRefres
 }
 
 void GameStreamSatelliteAdapter::stop() {
-    streamingReady_.store(false, std::memory_order_seq_cst);
-    while (mediaCallbackInFlight_.load(std::memory_order_seq_cst) != 0U) {
-        std::this_thread::yield();
-    }
-    pendingHdrPush_.store(0U, std::memory_order_release);
-    if (lastHdrEnabled_.exchange(false, std::memory_order_acq_rel)) {
-        (void)host_.pushHdrMode(false, HdrMetadata{});
-    }
-    externalMediaStarted_.store(false, std::memory_order_release);
-    activeAppId_.store(0U, std::memory_order_release);
     const bool wasRunning = host_.isEnabled();
     // Perform all host/media teardown and thread joins strictly outside stateMutex_.
+    // Stopping the host first joins HTTP/HTTPS/RTSP threads and tears down any
+    // active session before stopping external media, preventing a concurrent
+    // RTSP PLAY from re-enabling streamingReady_ after drain.
     host_.setEnabled(false);
     host_.stop();
+    stopMediaCapture();
+    pendingHdrPush_.store(0U, std::memory_order_release);
+    lastHdrEnabled_.store(false, std::memory_order_release);
+    externalMediaStarted_.store(false, std::memory_order_release);
+    activeAppId_.store(0U, std::memory_order_release);
     if (screen_ != nullptr) { screen_->stopExternalMedia(); }
     stopPlugWorker();
     releaseAllVirtualControllers();
     sessions_.gamepadBackend().releaseAllKeys();
-    mouseButtons_ = MouseButtons{};
+    mouseButtonsMask_.store(0U, std::memory_order_release);
     if (wasRunning) { note(LogLevel::INFO, "GameStream host stopped"); }
 }
 
@@ -728,7 +726,7 @@ void GameStreamSatelliteAdapter::stopSession() {
     if (screen_ != nullptr) { screen_->stopExternalMedia(); }
     releaseAllVirtualControllers();
     sessions_.gamepadBackend().releaseAllKeys();
-    mouseButtons_ = MouseButtons{};
+    mouseButtonsMask_.store(0U, std::memory_order_release);
 }
 
 uint32_t GameStreamSatelliteAdapter::currentAppId() const {
@@ -1055,8 +1053,20 @@ void GameStreamSatelliteAdapter::onUtf8Text(const Utf8TextEvent& event) noexcept
     (void)sessions_.gamepadBackend().submitText(std::string_view(event.bytes.data(), event.length));
 }
 
+MouseButtons GameStreamSatelliteAdapter::mouseButtonsSnapshot() const noexcept {
+    const uint8_t mask = mouseButtonsMask_.load(std::memory_order_acquire);
+    MouseButtons buttons{};
+    buttons.left = (mask & 0x01U) != 0U;
+    buttons.middle = (mask & 0x02U) != 0U;
+    buttons.right = (mask & 0x04U) != 0U;
+    buttons.back = (mask & 0x08U) != 0U;
+    buttons.forward = (mask & 0x10U) != 0U;
+    return buttons;
+}
+
 void GameStreamSatelliteAdapter::onRelativeMouse(const RelativeMouseEvent& event) noexcept {
-    (void)sessions_.gamepadBackend().submitRelativeMouseEx(event.dx, event.dy, mouseButtons_, 0, 0);
+    (void)sessions_.gamepadBackend().submitRelativeMouseEx(event.dx, event.dy,
+                                                           mouseButtonsSnapshot(), 0, 0);
 }
 
 void GameStreamSatelliteAdapter::onAbsoluteMouse(const AbsoluteMouseEvent& event) noexcept {
@@ -1066,37 +1076,44 @@ void GameStreamSatelliteAdapter::onAbsoluteMouse(const AbsoluteMouseEvent& event
     const uint16_t yNorm = clampNormalizedU16(static_cast<float>(event.y) / refH);
     const auto flags =
         static_cast<uint8_t>(POINTER_ABS_FLAG_HAS_MOVE | POINTER_ABS_FLAG_HAS_BUTTONS);
-    (void)sessions_.gamepadBackend().submitAbsolutePointer(xNorm, yNorm, mouseButtons_, flags, 0,
-                                                           0);
+    (void)sessions_.gamepadBackend().submitAbsolutePointer(xNorm, yNorm, mouseButtonsSnapshot(),
+                                                           flags, 0, 0);
 }
 
 void GameStreamSatelliteAdapter::onMouseButton(const MouseButtonEvent& event) noexcept {
+    uint8_t bit = 0U;
     switch (event.button) {
     case 1U:
-        mouseButtons_.left = event.down;
+        bit = 0x01U;
         break;
     case 2U:
-        mouseButtons_.middle = event.down;
+        bit = 0x02U;
         break;
     case 3U:
-        mouseButtons_.right = event.down;
+        bit = 0x04U;
         break;
     case 4U:
-        mouseButtons_.back = event.down;
+        bit = 0x08U;
         break;
     case 5U:
-        mouseButtons_.forward = event.down;
+        bit = 0x10U;
         break;
     default:
         return;
     }
-    (void)sessions_.gamepadBackend().submitRelativeMouseEx(0, 0, mouseButtons_, 0, 0);
+    if (event.down) {
+        mouseButtonsMask_.fetch_or(bit, std::memory_order_acq_rel);
+    } else {
+        mouseButtonsMask_.fetch_and(static_cast<uint8_t>(~bit), std::memory_order_acq_rel);
+    }
+    (void)sessions_.gamepadBackend().submitRelativeMouseEx(0, 0, mouseButtonsSnapshot(), 0, 0);
 }
 
 void GameStreamSatelliteAdapter::onMouseScroll(const MouseScrollEvent& event) noexcept {
     const int wheelV = event.horizontal ? 0 : static_cast<int>(event.delta);
     const int wheelH = event.horizontal ? static_cast<int>(event.delta) : 0;
-    (void)sessions_.gamepadBackend().submitRelativeMouseEx(0, 0, mouseButtons_, wheelV, wheelH);
+    (void)sessions_.gamepadBackend().submitRelativeMouseEx(0, 0, mouseButtonsSnapshot(), wheelV,
+                                                           wheelH);
 }
 
 void GameStreamSatelliteAdapter::onTouch(const TouchEvent& event) noexcept {

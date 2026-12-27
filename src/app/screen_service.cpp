@@ -2133,7 +2133,10 @@ void ScreenService::detachPicture() {
         } else if (picture_.stream != GAMESTREAM_ATTACHMENT_ID) {
             lanes_.clearPicture(picture_.stream);
         }
-        if (wasExternal) externalPictureActive_ = false;
+        if (wasExternal) {
+            externalPictureActive_ = false;
+            externalPictureGen_ = 0U;
+        }
         picture_ = {};
     }
     if (wasExternal) externalStopCv_.notify_all();
@@ -2191,32 +2194,44 @@ void ScreenService::convergePicture() {
         wantedStrategy == picture_.strategy && wantedMatchMode == picture_.matchClientMode &&
         wantedMult == picture_.refreshMultiplier && wantedBlank == picture_.blankPhysicalMonitors &&
         wantedHdrMode == picture_.hdrMode && wantedPhysicalDisplayId == picture_.physicalDisplayId;
-    if (wanted == picture_.stream && wantedVideo == picture_.video && sameConfig) return;
+    const bool sameExternalGen =
+        (wanted != GAMESTREAM_ATTACHMENT_ID || externalPictureGen_ == externalGen);
+    if (wanted == picture_.stream && wantedVideo == picture_.video && sameConfig &&
+        sameExternalGen) {
+        return;
+    }
 
     // Fast Path 2: same active streamId with updated VideoParams or display/HDR config ->
     // reconfigure in place via IPicturePort::reconfigure() without unplugging virtual displays
-    // or tearing down the UDP lane / AEAD keys.
-    const bool inPlaceReconfigure = (picture_.stream != 0U && wanted == picture_.stream);
+    // or tearing down the UDP lane / AEAD keys. For external media, require matching generation
+    // so a fresh startExternalMedia() resets the sink cleanly rather than reusing a detached sink.
+    const bool inPlaceReconfigure =
+        (picture_.stream != 0U && wanted == picture_.stream &&
+         (wanted != GAMESTREAM_ATTACHMENT_ID || externalPictureGen_ == externalGen));
     if (!inPlaceReconfigure) {
         detachPicture();
         if (wanted == 0) return;
     }
 
     if (wanted == GAMESTREAM_ATTACHMENT_ID) {
+        bool staleExternal = false;
         {
             const std::lock_guard<TrackedMutex> lock(mutex_);
             if (!externalMedia_ || externalGen_ != externalGen || externalMedia_->sink == nullptr) {
-                if (inPlaceReconfigure) detachPicture();
-                return;
-            }
-            if (inPlaceReconfigure) {
+                staleExternal = true;
+            } else if (inPlaceReconfigure) {
                 externalPictureSink_.reconfigure(externalBitrateBps, wantedVideo.fps,
                                                  STREAM_MAX_FRAME_BYTES);
             } else {
                 externalPictureSink_.reset(externalMedia_->sink, externalBitrateBps,
                                            wantedVideo.fps, STREAM_MAX_FRAME_BYTES);
                 externalPictureActive_ = true;
+                externalPictureGen_ = externalGen;
             }
+        }
+        if (staleExternal) {
+            if (inPlaceReconfigure) detachPicture();
+            return;
         }
         picture_ = {wanted,          wantedVideo, wantedStrategy, wantedHdrMode,
                     wantedMatchMode, wantedMult,  wantedBlank,    wantedPhysicalDisplayId,
@@ -2304,6 +2319,7 @@ void ScreenService::detachSound() {
         {
             const std::lock_guard<TrackedMutex> lock(mutex_);
             externalSoundActive_ = false;
+            externalSoundGen_ = 0U;
         }
         externalStopCv_.notify_all();
     }
@@ -2351,8 +2367,10 @@ void ScreenService::convergeSound() {
         }
     }
     const SoundStrategy wantedSoundStrategy = configuredSoundStrategy();
+    const bool sameExternalSoundGen =
+        (wanted != GAMESTREAM_ATTACHMENT_ID || externalSoundGen_ == externalGen);
     if (wanted == soundStream_ && channels == soundChannels_ && ptimeMs == soundPtimeMs_ &&
-        wantedSoundStrategy == soundStrategyStarted_) {
+        wantedSoundStrategy == soundStrategyStarted_ && sameExternalSoundGen) {
         return;
     }
     detachSound();
@@ -2369,6 +2387,7 @@ void ScreenService::convergeSound() {
             }
             externalSoundSink_.reset(externalMedia_->sink, channels);
             externalSoundActive_ = true;
+            externalSoundGen_ = externalGen;
         }
         soundStream_ = wanted;
         const SoundStart soundWhat{wantedSoundStrategy};
@@ -2380,6 +2399,7 @@ void ScreenService::convergeSound() {
             {
                 const std::lock_guard<TrackedMutex> lock(mutex_);
                 externalSoundActive_ = false;
+                externalSoundGen_ = 0U;
             }
             externalStopCv_.notify_all();
             failSound(started.reason, started.code, started.detail);

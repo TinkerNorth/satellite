@@ -55,10 +55,7 @@ class GameStreamAudioSender {
     uint16_t boundPort() const noexcept { return boundPort_.load(std::memory_order_acquire); }
     bool hasPeer() const noexcept { return hasPeer_.load(std::memory_order_acquire); }
 
-    void setPacketSink(RawPacketSinkFn sink, void* user) noexcept {
-        sinkUser_ = user;
-        sinkFn_ = sink;
-    }
+    void setPacketSink(RawPacketSinkFn sink, void* user) noexcept;
 
     bool pollClientPing() noexcept;
     bool acceptPingPayload(const uint8_t* data, size_t len) const noexcept;
@@ -103,8 +100,9 @@ class GameStreamAudioSender {
     std::array<uint8_t, AUDIO_RTP_HEADER_BYTES + AUDIO_FEC_HEADER_BYTES + AUDIO_MAX_WIRE_PAYLOAD>
         txBuf_{};
 
-    RawPacketSinkFn sinkFn_ = nullptr;
-    void* sinkUser_ = nullptr;
+    std::atomic<RawPacketSinkFn> sinkFn_{nullptr};
+    std::atomic<void*> sinkUser_{nullptr};
+    std::atomic<uint32_t> sinkInFlight_{0U};
 
     std::atomic<intptr_t> udpSock_{-1};
     std::atomic<uint16_t> boundPort_{0};
