@@ -2101,10 +2101,10 @@ void runTheWindowsScreenPorts() {
     };
 
     TEST("windows picture law: WindowsPicturePort probes and runs without locking ScreenPicture");
+    NullPictureSink picSink;
     WindowsPicturePort picture;
     picture.setChangeCallback([] {});
     (void)picture.support();
-    NullPictureSink picSink;
     PictureStart picStart;
     picStart.video.codec = VideoCodec::H264;
     picStart.video.width = 640;
@@ -2116,10 +2116,10 @@ void runTheWindowsScreenPorts() {
     }
 
     TEST("windows sound law: WasapiSoundPort probes and runs without locking AudioWorker");
+    NullSoundSink sndSink;
     WasapiSoundPort sound;
     sound.setChangeCallback([] {});
     (void)sound.support();
-    NullSoundSink sndSink;
     if (sound.start(sndSink).started) {
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
         sound.stop();

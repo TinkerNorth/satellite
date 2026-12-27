@@ -12,9 +12,10 @@ namespace satellite::screen::win {
 
 namespace {
 
-constexpr DWORD SEARCH_SYSTEM32 = 0x00000800U;
-constexpr DWORD SEARCH_DLL_LOAD_DIR = 0x00000100U;
-constexpr DWORD PIN_MODULE = 0x00000001U;
+constexpr DWORD SEARCH_SYSTEM32 = 0x00000800UL;
+constexpr DWORD SEARCH_DLL_LOAD_DIR = 0x00000100UL;
+constexpr DWORD PIN_MODULE = 0x00000001UL;
+constexpr DWORD PIN_MODULE_FROM_ADDRESS = 0x00000005UL;
 
 bool equalsIgnoreCase(std::wstring_view a, std::wstring_view b) noexcept {
     if (a.size() != b.size()) return false;
@@ -24,14 +25,17 @@ bool equalsIgnoreCase(std::wstring_view a, std::wstring_view b) noexcept {
     return true;
 }
 
-// Media Foundation (RTWorkQ), D3D11/WARP, and DXGI spawn internal OS threadpool
-// workers whose shutdown runs asynchronously after MFShutdown / Release. Pinning
-// these core System32 DLLs prevents FreeLibrary from unmapping them out from
-// under an exiting OS worker thread (intermittent 0xC0000005 on Windows).
+// Media Foundation (RTWorkQ), D3D11/WARP, DXGI, and WinRT Graphics Capture
+// spawn internal OS threadpool workers whose shutdown runs asynchronously
+// after Release / MFShutdown / RoUninitialize. Pinning these core System32
+// DLLs prevents FreeLibrary from unmapping them beneath exiting OS workers.
 bool shouldPinSystemDll(std::wstring_view dllName) noexcept {
     return equalsIgnoreCase(dllName, L"mfplat.dll") || equalsIgnoreCase(dllName, L"d3d11.dll") ||
            equalsIgnoreCase(dllName, L"dxgi.dll") ||
-           equalsIgnoreCase(dllName, L"d3dcompiler_47.dll");
+           equalsIgnoreCase(dllName, L"d3dcompiler_47.dll") ||
+           equalsIgnoreCase(dllName, L"d3d10warp.dll") ||
+           equalsIgnoreCase(dllName, L"combase.dll") ||
+           equalsIgnoreCase(dllName, L"windows.graphics.capture.dll");
 }
 
 bool hasDisallowedChars(std::wstring_view name) noexcept {
@@ -62,9 +66,15 @@ UniqueModule loadSystem32Dll(std::wstring_view dllName) {
     HMODULE mod = LoadLibraryExW(fullPath.c_str(), nullptr, SEARCH_SYSTEM32);
     if (mod != nullptr && shouldPinSystemDll(dllName)) {
         HMODULE pinned = nullptr;
-        (void)GetModuleHandleExW(PIN_MODULE, fullPath.c_str(), &pinned);
+        (void)GetModuleHandleExW(PIN_MODULE_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(mod), &pinned);
     }
     return UniqueModule(mod);
+}
+
+void pinLoadedSystemDll(const wchar_t* dllName) noexcept {
+    if (dllName == nullptr || dllName[0] == L'\0') return;
+    HMODULE pinned = nullptr;
+    (void)GetModuleHandleExW(PIN_MODULE, dllName, &pinned);
 }
 
 UniqueModule loadVerifiedDriverDll(const std::wstring& fullPath) {

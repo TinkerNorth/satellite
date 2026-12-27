@@ -166,6 +166,9 @@ bool createDeviceOnAdapter(HMODULE d3d11Module, IDXGIAdapter1* adapter,
         errorCode = static_cast<int64_t>(hr);
         return false;
     }
+    // Pin transitive software rasterizer (d3d10warp.dll) when loaded on Basic
+    // Display / headless VMs so its worker pool never runs after FreeLibrary.
+    pinLoadedSystemDll(L"d3d10warp.dll");
     enableD3D11Multithread(outDevice.get());
     return true;
 }
@@ -393,6 +396,17 @@ bool DxgiCapture::initialize(std::string& errorDetail, int64_t& errorCode,
                              std::string_view targetDisplayId) {
     shutdown();
     targetDisplayId_ = std::string(targetDisplayId);
+
+    // Declared before local COM objects so any failure releases factory/adapter/
+    // output strictly before shutdown() unloads dxgiMod_ / d3d11Mod_.
+    struct RollbackGuard {
+        DxgiCapture* self = nullptr;
+        ~RollbackGuard() {
+            if (self != nullptr) self->shutdown();
+        }
+        void dismiss() noexcept { self = nullptr; }
+    } rollback{this};
+
     dxgiMod_ = loadSystem32Dll(L"dxgi.dll");
     d3d11Mod_ = loadSystem32Dll(L"d3d11.dll");
     if (!dxgiMod_ || !d3d11Mod_) {
@@ -409,40 +423,41 @@ bool DxgiCapture::initialize(std::string& errorDetail, int64_t& errorCode,
         return false;
     }
 
-    ComPtr<IDXGIFactory1> factory;
-    const HRESULT fhr = createFactory(__uuidof(IDXGIFactory1), factory.vput());
-    if (FAILED(fhr) || !factory) {
-        errorDetail = "CreateDXGIFactory1 failed (" + hrHex(fhr) + ")";
-        errorCode = static_cast<int64_t>(fhr);
-        return false;
-    }
+    {
+        ComPtr<IDXGIFactory1> factory;
+        const HRESULT fhr = createFactory(__uuidof(IDXGIFactory1), factory.vput());
+        if (FAILED(fhr) || !factory) {
+            errorDetail = "CreateDXGIFactory1 failed (" + hrHex(fhr) + ")";
+            errorCode = static_cast<int64_t>(fhr);
+            return false;
+        }
 
-    ComPtr<IDXGIAdapter1> adapter;
-    ComPtr<IDXGIOutput> output;
-    if (!findTargetOutput(factory.get(), targetDisplayId_, adapter, output, display_)) {
-        errorDetail = "no active desktop display found";
-        errorCode = static_cast<int64_t>(DXGI_ERROR_NOT_FOUND);
-        return false;
-    }
+        ComPtr<IDXGIAdapter1> adapter;
+        ComPtr<IDXGIOutput> output;
+        if (!findTargetOutput(factory.get(), targetDisplayId_, adapter, output, display_)) {
+            errorDetail = "no active desktop display found";
+            errorCode = static_cast<int64_t>(DXGI_ERROR_NOT_FOUND);
+            return false;
+        }
 
-    if (!createDeviceOnAdapter(d3d11Mod_.get(), adapter.get(), device_, context_, errorDetail,
-                               errorCode)) {
-        shutdown();
-        return false;
-    }
+        if (!createDeviceOnAdapter(d3d11Mod_.get(), adapter.get(), device_, context_, errorDetail,
+                                   errorCode)) {
+            return false;
+        }
 
-    const HRESULT ohr = output->QueryInterface(__uuidof(IDXGIOutput1), output1_.vput());
-    if (FAILED(ohr) || !output1_) {
-        errorDetail = "IDXGIOutput1 unavailable (" + hrHex(ohr) + ")";
-        errorCode = static_cast<int64_t>(ohr);
-        shutdown();
-        return false;
+        const HRESULT ohr = output->QueryInterface(__uuidof(IDXGIOutput1), output1_.vput());
+        if (FAILED(ohr) || !output1_) {
+            errorDetail = "IDXGIOutput1 unavailable (" + hrHex(ohr) + ")";
+            errorCode = static_cast<int64_t>(ohr);
+            return false;
+        }
     }
 
     activeColorSpace_ = display_.colorSpace;
     // Pre-reserve 256x256 RGBA cursor shape buffer once on cold init.
     pointerShapeBuf_.reserve(size_t{256} * size_t{256} * size_t{4});
     // Keep device_ alive when DXGI DD fails with UNSUPPORTED so WGC fallback can reuse it.
+    rollback.dismiss();
     return openDuplication(errorDetail, errorCode);
 }
 

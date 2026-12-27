@@ -132,6 +132,17 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
         return false;
     }
 
+    // Declared first so on any early error return, every local ComPtr and
+    // ScopedHString destructs strictly BEFORE shutdown() calls RoUninitialize()
+    // or releases d3d11Mod_.
+    struct RollbackGuard {
+        WgcCapture* self = nullptr;
+        ~RollbackGuard() {
+            if (self != nullptr) self->shutdown();
+        }
+        void dismiss() noexcept { self = nullptr; }
+    } rollback{this};
+
     const HRESULT roHr = RoInitialize(RO_INIT_MULTITHREADED);
     if (SUCCEEDED(roHr)) {
         roInitialized_ = true;
@@ -140,12 +151,12 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
         errorCode = static_cast<int64_t>(roHr);
         return false;
     }
+    pinLoadedSystemDll(L"combase.dll");
 
     d3d11Mod_ = loadSystem32Dll(L"d3d11.dll");
     if (!d3d11Mod_) {
         errorDetail = "d3d11.dll could not be loaded from System32";
         errorCode = static_cast<int64_t>(GetLastError());
-        shutdown();
         return false;
     }
     const auto createWinrtDevice = procAddress<CreateDirect3D11DeviceFromDXGIDeviceFn>(
@@ -153,7 +164,6 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
     if (createWinrtDevice == nullptr) {
         errorDetail = "CreateDirect3D11DeviceFromDXGIDevice unavailable on this Windows version";
         errorCode = ERROR_PROC_NOT_FOUND;
-        shutdown();
         return false;
     }
 
@@ -167,7 +177,6 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
     if (FAILED(hr) || !dxgiDevice) {
         errorDetail = "IDXGIDevice query failed (" + hrHex(hr) + ")";
         errorCode = static_cast<int64_t>(hr);
-        shutdown();
         return false;
     }
 
@@ -176,7 +185,6 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
     if (FAILED(hr) || !d3dWinrtInspectable) {
         errorDetail = "CreateDirect3D11DeviceFromDXGIDevice failed (" + hrHex(hr) + ")";
         errorCode = static_cast<int64_t>(hr);
-        shutdown();
         return false;
     }
     ComPtr<IInspectable> d3dWinrtDevice;
@@ -184,7 +192,6 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
     if (FAILED(hr) || !d3dWinrtDevice) {
         errorDetail = "IDirect3DDevice query failed (" + hrHex(hr) + ")";
         errorCode = static_cast<int64_t>(hr);
-        shutdown();
         return false;
     }
     winrtDevice_.reset(d3dWinrtDevice.get());
@@ -194,10 +201,11 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
     ComPtr<IGraphicsCaptureItemInteropAbi> itemInterop;
     hr = RoGetActivationFactory(itemClass.get(), IID_IGraphicsCaptureItemInteropAbi,
                                 itemInterop.vput());
+    pinLoadedSystemDll(L"windows.graphics.capture.dll");
+    pinLoadedSystemDll(L"d3d10warp.dll");
     if (FAILED(hr) || !itemInterop) {
         errorDetail = "IGraphicsCaptureItemInterop unavailable (" + hrHex(hr) + ")";
         errorCode = static_cast<int64_t>(hr);
-        shutdown();
         return false;
     }
 
@@ -206,7 +214,6 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
     if (FAILED(hr) || !item) {
         errorDetail = "CreateForMonitor failed (" + hrHex(hr) + ")";
         errorCode = static_cast<int64_t>(hr);
-        shutdown();
         return false;
     }
     captureItem_.reset(item.get());
@@ -219,7 +226,6 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
     if (FAILED(hr) || !poolStatics) {
         errorDetail = "Direct3D11CaptureFramePoolStatics2 unavailable (" + hrHex(hr) + ")";
         errorCode = static_cast<int64_t>(hr);
-        shutdown();
         return false;
     }
 
@@ -230,7 +236,6 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
     if (FAILED(hr) || !pool) {
         errorDetail = "CreateFreeThreaded failed (" + hrHex(hr) + ")";
         errorCode = static_cast<int64_t>(hr);
-        shutdown();
         return false;
     }
     framePool_.reset(pool.get());
@@ -243,7 +248,6 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
     if (FAILED(hr) || !sess) {
         errorDetail = "CreateCaptureSession failed (" + hrHex(hr) + ")";
         errorCode = static_cast<int64_t>(hr);
-        shutdown();
         return false;
     }
     session_.reset(sess.get());
@@ -263,9 +267,9 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
     if (FAILED(hr)) {
         errorDetail = "StartCapture failed (" + hrHex(hr) + ")";
         errorCode = static_cast<int64_t>(hr);
-        shutdown();
         return false;
     }
+    rollback.dismiss();
     return true;
 }
 

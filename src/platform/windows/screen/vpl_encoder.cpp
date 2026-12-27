@@ -624,9 +624,11 @@ bool VplEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
     }
     api_->allocCtx.device = device_;
 
-    ComPtr<ID3D10Multithread> mt;
-    if (SUCCEEDED(device_->QueryInterface(__uuidof(ID3D10Multithread), mt.vput())) && mt) {
-        mt->SetMultithreadProtected(TRUE);
+    {
+        ComPtr<ID3D10Multithread> mt;
+        if (SUCCEEDED(device_->QueryInterface(__uuidof(ID3D10Multithread), mt.vput())) && mt) {
+            mt->SetMultithreadProtected(TRUE);
+        }
     }
 
     std::string runtimeVer;

@@ -700,12 +700,28 @@ bool WindowsPicturePort::initDxgiCaptureAndEncodePipeline(const ProbeOutcome& pr
     if (!dxgiOk) {
         if (errCode == static_cast<int64_t>(DXGI_ERROR_UNSUPPORTED) &&
             probe.display.monitor != nullptr) {
-            if (!createD3D11DeviceForAdapterLuid(
-                    probe.display.displayAdapter.luidLow, probe.display.displayAdapter.luidHigh,
-                    fallbackD3D11Mod_, fallbackDevice_, fallbackContext_, errDetail, errCode) ||
-                !wgc_.initialize(fallbackDevice_.get(), fallbackContext_.get(),
-                                 probe.display.monitor, probe.display.width, probe.display.height,
-                                 errDetail, errCode)) {
+            // Reuse the D3D11 device DxgiCapture kept alive instead of creating a
+            // second concurrent Basic-Display / WARP device on the same adapter.
+            ID3D11Device* wgcDevice = dxgi_.device();
+            ID3D11DeviceContext* wgcContext = dxgi_.context();
+            if (wgcDevice == nullptr || wgcContext == nullptr) {
+                dxgi_.shutdown();
+                if (!createD3D11DeviceForAdapterLuid(
+                        probe.display.displayAdapter.luidLow, probe.display.displayAdapter.luidHigh,
+                        fallbackD3D11Mod_, fallbackDevice_, fallbackContext_, errDetail, errCode)) {
+                    cleanupCaptureAndEncodeOnly();
+                    outRes.started = false;
+                    outRes.stage = PictureStage::Capture;
+                    outRes.reason = PictureReason::GraphicsFailed;
+                    outRes.detail = errDetail;
+                    outRes.code = errCode;
+                    return false;
+                }
+                wgcDevice = fallbackDevice_.get();
+                wgcContext = fallbackContext_.get();
+            }
+            if (!wgc_.initialize(wgcDevice, wgcContext, probe.display.monitor, probe.display.width,
+                                 probe.display.height, errDetail, errCode)) {
                 cleanupCaptureAndEncodeOnly();
                 outRes.started = false;
                 outRes.stage = PictureStage::Capture;

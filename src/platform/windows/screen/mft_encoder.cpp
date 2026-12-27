@@ -648,11 +648,18 @@ bool MftEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
         return false;
     }
 
+    // Ensure any local ComPtr (such as attrs below) releases strictly before
+    // shutdown() calls MFShutdown() and CoUninitialize().
+    struct RollbackGuard {
+        MftEncoder* self = nullptr;
+        ~RollbackGuard() {
+            if (self != nullptr) self->shutdown();
+        }
+        void dismiss() noexcept { self = nullptr; }
+    } rollback{this};
+
     api_ = new MfApi();
-    if (!loadMfPlat(mfplatMod_, *api_, errorDetail, errorCode)) {
-        shutdown();
-        return false;
-    }
+    if (!loadMfPlat(mfplatMod_, *api_, errorDetail, errorCode)) { return false; }
 
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     comInitialized_ = SUCCEEDED(comHr);
@@ -661,7 +668,6 @@ bool MftEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
     if (FAILED(mfHr)) {
         errorCode = static_cast<int64_t>(mfHr);
         errorDetail = "MFStartup failed (" + hrHex(mfHr) + ")";
-        shutdown();
         return false;
     }
     mfStarted_ = true;
@@ -693,7 +699,6 @@ bool MftEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
             errorCode = static_cast<int64_t>(actHr);
             errorDetail = "No Media Foundation hardware encoder accepted target D3D11 adapter (" +
                           hrHex(actHr) + ")";
-            shutdown();
             return false;
         }
     } else {
@@ -703,30 +708,29 @@ bool MftEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
         if (FAILED(createHr) || !transform_) {
             errorCode = static_cast<int64_t>(createHr);
             errorDetail = "Failed to create built-in Windows H.264 MFT (" + hrHex(createHr) + ")";
-            shutdown();
             return false;
         }
     }
 
-    ComPtr<IMFAttributes> attrs;
-    if (SUCCEEDED(transform_->GetAttributes(attrs.put())) && attrs) {
-        UINT32 asyncFlag = 0;
-        if (SUCCEEDED(attrs->GetUINT32(MF_TRANSFORM_ASYNC, &asyncFlag)) && asyncFlag != 0U) {
-            isAsync_ = true;
-            const HRESULT unlockHr = attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
-            if (FAILED(unlockHr)) {
-                errorCode = static_cast<int64_t>(unlockHr);
-                errorDetail = "Failed to unlock async MFT (" + hrHex(unlockHr) + ")";
-                shutdown();
-                return false;
-            }
-            const HRESULT egHr =
-                transform_->QueryInterface(__uuidof(IMFMediaEventGenerator), eventGen_.vput());
-            if (FAILED(egHr) || !eventGen_) {
-                errorCode = static_cast<int64_t>(egHr);
-                errorDetail = "Async MFT missing IMFMediaEventGenerator (" + hrHex(egHr) + ")";
-                shutdown();
-                return false;
+    {
+        ComPtr<IMFAttributes> attrs;
+        if (SUCCEEDED(transform_->GetAttributes(attrs.put())) && attrs) {
+            UINT32 asyncFlag = 0;
+            if (SUCCEEDED(attrs->GetUINT32(MF_TRANSFORM_ASYNC, &asyncFlag)) && asyncFlag != 0U) {
+                isAsync_ = true;
+                const HRESULT unlockHr = attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+                if (FAILED(unlockHr)) {
+                    errorCode = static_cast<int64_t>(unlockHr);
+                    errorDetail = "Failed to unlock async MFT (" + hrHex(unlockHr) + ")";
+                    return false;
+                }
+                const HRESULT egHr =
+                    transform_->QueryInterface(__uuidof(IMFMediaEventGenerator), eventGen_.vput());
+                if (FAILED(egHr) || !eventGen_) {
+                    errorCode = static_cast<int64_t>(egHr);
+                    errorDetail = "Async MFT missing IMFMediaEventGenerator (" + hrHex(egHr) + ")";
+                    return false;
+                }
             }
         }
     }
@@ -745,10 +749,7 @@ bool MftEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
         configureCodecApi(currentBitrate_, fps_);
     }
 
-    if (!configureTypes(errorDetail, errorCode)) {
-        shutdown();
-        return false;
-    }
+    if (!configureTypes(errorDetail, errorCode)) { return false; }
 
     // Re-apply key ICodecAPI knobs after SetInputType (some MFTs reset defaults on type change).
     if (codecApi_) { configureCodecApi(currentBitrate_, fps_); }
@@ -765,7 +766,6 @@ bool MftEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
                 FAILED(reusableOutputSample_->AddBuffer(reusableOutputBuf_.get()))) {
                 errorCode = E_OUTOFMEMORY;
                 errorDetail = "Failed to allocate MFT output sample";
-                shutdown();
                 return false;
             }
         }
@@ -779,7 +779,6 @@ bool MftEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
         if (FAILED(bufHr) || !reusableCpuBuf_) {
             errorCode = static_cast<int64_t>(bufHr);
             errorDetail = "Failed to allocate MFT input YUV buffer (" + hrHex(bufHr) + ")";
-            shutdown();
             return false;
         }
     }
@@ -788,14 +787,12 @@ bool MftEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
     if (FAILED(beginHr)) {
         errorCode = static_cast<int64_t>(beginHr);
         errorDetail = "MFT_MESSAGE_NOTIFY_BEGIN_STREAMING failed (" + hrHex(beginHr) + ")";
-        shutdown();
         return false;
     }
     const HRESULT startHr = transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
     if (FAILED(startHr)) {
         errorCode = static_cast<int64_t>(startHr);
         errorDetail = "MFT_MESSAGE_NOTIFY_START_OF_STREAM failed (" + hrHex(startHr) + ")";
-        shutdown();
         return false;
     }
 
@@ -805,7 +802,6 @@ bool MftEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
         if (FAILED(pumpHr)) {
             errorCode = static_cast<int64_t>(pumpHr);
             errorDetail = "Async MFT BeginGetEvent failed (" + hrHex(pumpHr) + ")";
-            shutdown();
             return false;
         }
     }
@@ -815,6 +811,7 @@ bool MftEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
     rawOutBuf_.reserve(reserveBytes);
     sanitizedBuf_.reserve(reserveBytes);
     hasUploadedCpuFrame_ = false;
+    rollback.dismiss();
     return true;
 }
 

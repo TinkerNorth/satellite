@@ -47,6 +47,11 @@ class UniqueModule {
 // path separators.
 UniqueModule loadSystem32Dll(std::wstring_view dllName);
 
+// Pins a System32 DLL already loaded in this process (e.g. transitive WARP or
+// WinRT dependencies) so its module image cannot be unmapped beneath OS worker
+// threads during teardown. No-op if the DLL is not currently loaded.
+void pinLoadedSystemDll(const wchar_t* dllName) noexcept;
+
 // Loads an Intel DriverStore or System32 runtime DLL after verifying its parent directory
 // against `isTrustedIntelDriverDir`, using LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
 // LOAD_LIBRARY_SEARCH_SYSTEM32 so sibling driver binaries resolve without loosening the

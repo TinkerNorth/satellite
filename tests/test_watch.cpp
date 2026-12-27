@@ -16,7 +16,6 @@
 #include <vector>
 
 #ifdef _WIN32
-#include <io.h>
 #include <windows.h>
 
 #include <dbghelp.h>
@@ -63,18 +62,28 @@ int64_t nowMs() noexcept {
         .count();
 }
 
-// Writes straight to fd 2 so a stuck thread holding FILE* stderr cannot block STUCK output.
+// Writes straight to the OS stderr handle / fd 2 so a stuck or crashing thread holding
+// FILE* stderr or UCRT lowio locks cannot block STUCK or CRASH output.
 void writeStderr(const char* data, size_t size) noexcept {
-    while (size > 0) {
 #ifdef _WIN32
-        const int wrote = ::_write(2, data, static_cast<unsigned int>(size));
+    const HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+    if (err == nullptr || err == INVALID_HANDLE_VALUE) return;
+    while (size > 0) {
+        DWORD wrote = 0;
+        if (WriteFile(err, data, static_cast<DWORD>(size), &wrote, nullptr) == 0 || wrote == 0) {
+            return;
+        }
+        data += wrote;
+        size -= static_cast<size_t>(wrote);
+    }
 #else
+    while (size > 0) {
         const ssize_t wrote = ::write(STDERR_FILENO, data, size);
-#endif
         if (wrote <= 0) return;
         data += wrote;
         size -= static_cast<size_t>(wrote);
     }
+#endif
 }
 
 template <typename... Args> void writeStderrLine(const char* format, Args... args) noexcept {
@@ -94,7 +103,33 @@ struct Frames {
 
 HANDLE watched = nullptr;
 std::atomic<const char*> watchedTestName{nullptr};
-std::atomic_flag crashReported{};
+std::atomic<int> crashReports{0};
+
+constexpr int MAX_CRASH_REPORTS = 4;
+// Architectural Windows NTSTATUS fault codes spelled without MinGW
+// __MSABI_LONG lowercase-l macro expansions.
+constexpr DWORD FAULT_ACCESS_VIOLATION = 0xC0000005UL;
+constexpr DWORD FAULT_IN_PAGE_ERROR = 0xC0000006UL;
+constexpr DWORD FAULT_ILLEGAL_INSTRUCTION = 0xC000001DUL;
+constexpr DWORD FAULT_ARRAY_BOUNDS = 0xC000008CUL;
+constexpr DWORD FAULT_INT_DIVIDE_BY_ZERO = 0xC0000094UL;
+constexpr DWORD FAULT_PRIV_INSTRUCTION = 0xC0000096UL;
+constexpr DWORD FAULT_STACK_OVERFLOW = 0xC00000FDUL;
+
+bool isFatalHardwareFault(DWORD code) noexcept {
+    switch (code) {
+    case FAULT_ACCESS_VIOLATION:
+    case FAULT_IN_PAGE_ERROR:
+    case FAULT_ILLEGAL_INSTRUCTION:
+    case FAULT_ARRAY_BOUNDS:
+    case FAULT_INT_DIVIDE_BY_ZERO:
+    case FAULT_PRIV_INSTRUCTION:
+    case FAULT_STACK_OVERFLOW:
+        return true;
+    default:
+        return false;
+    }
+}
 
 #if defined(_M_X64) || defined(__x86_64__)
 Frames unwindFromContext(CONTEXT context) noexcept {
@@ -128,8 +163,16 @@ Frames unwindFromContext(CONTEXT context) noexcept {
 
 void printFrames(const Frames& frames) noexcept;
 
-LONG WINAPI onUnhandledException(EXCEPTION_POINTERS* info) noexcept {
-    if (crashReported.test_and_set(std::memory_order_acq_rel)) { return EXCEPTION_CONTINUE_SEARCH; }
+void reportCrash(const char* stage, EXCEPTION_POINTERS* info) noexcept {
+    static thread_local bool inHandler = false;
+    static thread_local const EXCEPTION_RECORD* lastRecord = nullptr;
+    if (inHandler) return;
+    const EXCEPTION_RECORD* const rec = info != nullptr ? info->ExceptionRecord : nullptr;
+    if (rec != nullptr && rec == lastRecord) return;
+    if (crashReports.fetch_add(1, std::memory_order_acq_rel) >= MAX_CRASH_REPORTS) return;
+    inHandler = true;
+    lastRecord = rec;
+
     std::array<char, NAME_MAX_BYTES> name{};
     for (size_t i = 0; i + 1 < name.size(); ++i) {
         const char ch = caseName[i].load(std::memory_order_relaxed);
@@ -137,18 +180,34 @@ LONG WINAPI onUnhandledException(EXCEPTION_POINTERS* info) noexcept {
         if (ch == '\0') break;
     }
     const char* const test = watchedTestName.load(std::memory_order_acquire);
-    const unsigned long code =
-        (info != nullptr && info->ExceptionRecord != nullptr)
-            ? static_cast<unsigned long>(info->ExceptionRecord->ExceptionCode)
-            : 0UL;
-    const unsigned long long addr =
-        (info != nullptr && info->ExceptionRecord != nullptr)
-            ? static_cast<unsigned long long>(
-                  reinterpret_cast<uintptr_t>(info->ExceptionRecord->ExceptionAddress))
+    const auto code = rec != nullptr ? static_cast<unsigned long>(rec->ExceptionCode) : 0UL;
+    const auto addr =
+        rec != nullptr
+            ? static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(rec->ExceptionAddress))
             : 0ULL;
-    const unsigned long tid = static_cast<unsigned long>(GetCurrentThreadId());
-    writeStderrLine("%s: CRASH code=0x%08lx addr=0x%llx tid=%lu in [%s]\n",
-                    test != nullptr ? test : "test", code, addr, tid, name.data());
+    const auto op = (rec != nullptr && rec->NumberParameters >= 1U)
+                        ? static_cast<unsigned long long>(rec->ExceptionInformation[0])
+                        : 0ULL;
+    const auto faultAddr = (rec != nullptr && rec->NumberParameters >= 2U)
+                               ? static_cast<unsigned long long>(rec->ExceptionInformation[1])
+                               : 0ULL;
+    const auto tid = static_cast<unsigned long>(GetCurrentThreadId());
+#if defined(_M_X64) || defined(__x86_64__)
+    const auto rip = (info != nullptr && info->ContextRecord != nullptr)
+                         ? static_cast<unsigned long long>(info->ContextRecord->Rip)
+                         : 0ULL;
+    const auto rsp = (info != nullptr && info->ContextRecord != nullptr)
+                         ? static_cast<unsigned long long>(info->ContextRecord->Rsp)
+                         : 0ULL;
+#else
+    const unsigned long long rip = 0ULL;
+    const unsigned long long rsp = 0ULL;
+#endif
+    writeStderrLine(
+        "%s: CRASH(%s) code=0x%08lx addr=0x%llx op=%llu fault=0x%llx rip=0x%llx rsp=0x%llx "
+        "tid=%lu in [%s]\n",
+        test != nullptr ? test : "test", stage, code, addr, op, faultAddr, rip, rsp, tid,
+        name.data());
 #if defined(_M_X64) || defined(__x86_64__)
     if (info != nullptr && info->ContextRecord != nullptr) {
         const Frames frames = unwindFromContext(*info->ContextRecord);
@@ -156,6 +215,19 @@ LONG WINAPI onUnhandledException(EXCEPTION_POINTERS* info) noexcept {
         printFrames(frames);
     }
 #endif
+    inHandler = false;
+}
+
+LONG WINAPI onVectoredException(EXCEPTION_POINTERS* info) noexcept {
+    if (info != nullptr && info->ExceptionRecord != nullptr &&
+        isFatalHardwareFault(info->ExceptionRecord->ExceptionCode)) {
+        reportCrash("VEH", info);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+LONG WINAPI onUnhandledException(EXCEPTION_POINTERS* info) noexcept {
+    reportCrash("UEF", info);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -164,7 +236,10 @@ void watchThisThread() noexcept {
 #ifdef _MSC_VER
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
-    SetUnhandledExceptionFilter(onUnhandledException);
+    ULONG guaranteeBytes = 32U * 1024U;
+    (void)SetThreadStackGuarantee(&guaranteeBytes);
+    (void)AddVectoredExceptionHandler(1U, onVectoredException);
+    (void)SetUnhandledExceptionFilter(onUnhandledException);
     if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &watched, 0,
                         FALSE, DUPLICATE_SAME_ACCESS) == 0) {
         watched = nullptr;
