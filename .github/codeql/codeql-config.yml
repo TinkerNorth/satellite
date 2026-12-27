@@ -19,3 +19,17 @@ paths-ignore:
   - lib/nvenc/nvEncodeAPI.h
   - lib/amf
   - lib/vpl
+
+# One C++ quality rule is left out by exact id:
+#
+# - cpp/poorly-documented-function: flags functions over ~100 lines whose
+#   comment ratio is under 2%. CONTRIBUTING.md mandates "Prefer a test to a
+#   comment" and "Comments: why, not what", so padding functions with narration
+#   comments to hit a ratio conflicts directly with this repository's rules.
+#
+# scripts/check-version-consistency.sh holds this list to this exact id, never
+# by tag, severity, or kind.
+query-filters:
+  - exclude:
+      id:
+        - cpp/poorly-documented-function

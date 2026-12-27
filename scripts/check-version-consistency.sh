@@ -179,15 +179,41 @@ expect "lib/VENDORED.md AMD AMF Pinned-commit" "$(vendored_pin 'AMD AMF')" "v$am
 vpl="$(define MFX_VERSION_MAJOR lib/vpl/vpl/mfxdefs.h).$(define MFX_VERSION_MINOR lib/vpl/vpl/mfxdefs.h).0"
 expect "lib/VENDORED.md Intel libvpl Pinned-commit" "$(vendored_pin 'Intel libvpl')" "v$vpl"
 
-# ── CodeQL's ignore list names only vendored components ───────────────
-while IFS= read -r ignored; do
-  if ! grep -qE "^## .*\(\`${ignored}/?\`\)" lib/VENDORED.md; then
-    err ".github/codeql/codeql-config.yml ignores '${ignored}', which is not a component lib/VENDORED.md names"
-  fi
-  case "${ignored}" in
-    src/* | tests/* | web/* | helper/* | tools/*) err ".github/codeql/codeql-config.yml ignores first-party '${ignored}'" ;;
-  esac
-done < <(sed -nE 's/^[[:space:]]+- ([^[:space:]#]+).*/\1/p' .github/codeql/codeql-config.yml)
+# ── CodeQL's ignore list names only vendored components & exact rule ids ──
+codeql_config_out=$(python3 - <<'PY'
+import importlib.util, re
+
+spec = importlib.util.spec_from_file_location("filter_sarif", "scripts/filter-sarif.py")
+filter_sarif = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(filter_sarif)
+
+config = open(".github/codeql/codeql-config.yml", encoding="utf-8").read()
+vendored = open("lib/VENDORED.md", encoding="utf-8").read()
+problems = []
+
+for ignored in filter_sarif.ignored_paths(config):
+    if not re.search(rf"^## .*\(`{re.escape(ignored)}/?`\)", vendored, re.MULTILINE):
+        problems.append(f".github/codeql/codeql-config.yml ignores '{ignored}', which is not a component lib/VENDORED.md names")
+    if ignored.startswith(("src/", "tests/", "web/", "helper/", "tools/")):
+        problems.append(f".github/codeql/codeql-config.yml ignores first-party '{ignored}'")
+
+block = re.search(r"^query-filters:\n((?:[ \t].*\n|\n)*)", config + "\n", re.MULTILINE)
+qf_lines = [line for line in (block.group(1).splitlines() if block else []) if line.strip() and not line.lstrip().startswith("#")]
+qf_text = "\n".join(qf_lines)
+qf_keys = set(re.findall(r"^\s*(?:-\s+)?([A-Za-z.\-]+):", qf_text, re.MULTILINE))
+qf_ids = sorted(re.findall(r"^\s+-\s+([a-z]+/[\w/-]+)\s*$", qf_text, re.MULTILINE))
+expected_ids = ["cpp/poorly-documented-function"]
+if qf_keys != {"exclude", "id"}:
+    problems.append(f".github/codeql/codeql-config.yml query-filters keys are {sorted(qf_keys)}; only exclude/id are allowed")
+if qf_ids != expected_ids:
+    problems.append(f".github/codeql/codeql-config.yml query-filters ids are {qf_ids}; expected {expected_ids}")
+
+print("\n".join(problems))
+PY
+)
+while IFS= read -r line; do
+  [ -n "${line}" ] && err "${line}"
+done <<<"${codeql_config_out}"
 
 # ── Flatpak sources ──────────────────────────────────────────────────────
 flatpak=packaging/flatpak/io.github.tinkernorth.satellite.yml
