@@ -26,7 +26,11 @@ class TrayScreen {
 
     std::vector<std::string> rows() const;
     std::vector<std::string> tooltipRows() const;
-    std::string stopItem() const; // empty: there is nothing to stop
+    std::string restoreDisplaysItem() const; // empty: no physical displays to restore
+    std::string stopItem() const;            // empty: there is nothing to stop
+    bool physicalMonitorsBlanked() const { return physicalMonitorsBlanked_; }
+    // Restores blanked physical monitors immediately (D-95 escape hatch).
+    void restorePhysicalDisplays();
     // Ends the picture and the sound on every device, as Stop on the dashboard does.
     void stopEverything();
 
@@ -41,6 +45,8 @@ class TrayScreen {
     ScreenSign sign_;
     bool switchWorks_ = false;
     bool switchOn_ = false;
+    bool canRestoreDisplays_ = false;
+    bool physicalMonitorsBlanked_ = false;
 };
 
 // The words in the first of the person's `languages` that `webDir` has a file for.

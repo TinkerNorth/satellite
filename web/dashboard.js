@@ -511,6 +511,8 @@ function initDashboard() {
     if (forgetConfirm) forgetConfirm.addEventListener('click', confirmForgetDevice);
     const stopBtn = document.getElementById('screen-stop');
     if (stopBtn) stopBtn.addEventListener('click', stopScreen);
+    const restoreBtn = document.getElementById('screen-restore-displays');
+    if (restoreBtn) restoreBtn.addEventListener('click', restorePhysicalDisplays);
     dashboardListenersWired = true;
   }
   dashboardActive = true;

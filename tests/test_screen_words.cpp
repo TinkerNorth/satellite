@@ -68,7 +68,17 @@ void testTheSwitchHasOneName() {
     for (const char* tray : {"src/platform/windows/tray.cpp", "src/platform/linux/tray.cpp",
                              "src/platform/macos/tray.mm"}) {
         EXPECT_TELLING(has(fileOf(tray), "switchLabel()"), tray);
+        EXPECT_TELLING(has(fileOf(tray), "restoreDisplaysItem()"), tray);
+        EXPECT_TELLING(has(fileOf(tray), "restorePhysicalDisplays()"), tray);
     }
+
+    TEST("Restore physical displays has one name across web UI, English tray and Mac title case");
+    const std::string restore = "Restore physical displays";
+    EXPECT_EQ(english("dashboard.screen.restore-displays"), restore);
+    EXPECT_EQ(english("tray.restore-displays"), restore);
+    EXPECT_EQ(ScreenWords{}.restoreDisplays, restore);
+    EXPECT_EQ(screenWordsIn("en", "", MenuCase::Title).restoreDisplays,
+              std::string("Restore Physical Displays"));
 }
 
 void testTheDocumentsNameThePort() {

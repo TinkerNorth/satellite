@@ -32,6 +32,7 @@ class PageElement {
     this.markup = '';
     this.markupWrites = 0;
     this.text = '';
+    this.options = [];
     const classes = new Set((this.attributes.get('class') || '').split(' '));
     this.classList = {
       add: (...names) => names.forEach((name) => classes.add(name)),
@@ -61,6 +62,10 @@ class PageElement {
   addEventListener(type, listener) {
     this.listeners.set(type, [...(this.listeners.get(type) || []), listener]);
   }
+  removeEventListener(type, listener) {
+    this.listeners.set(type, (this.listeners.get(type) || []).filter((fn) => fn !== listener));
+  }
+  focus() {}
   async fire(type, event = {}) {
     for (const listener of this.listeners.get(type) || []) await listener(event);
   }
@@ -82,10 +87,18 @@ function wordsOf(markup) {
 
 function elementsOf(html) {
   const elements = [];
-  for (const [, tag, rest] of html.matchAll(/<([a-z][a-z0-9]*)((?:\s+[a-z0-9-]+(?:="[^"]*")?)*)\s*\/?>/g)) {
+  let currentSelect = null;
+  for (const [, closeSlash, tag, rest] of html.matchAll(/<(\/?)([a-z][a-z0-9]*)((?:\s+[a-z0-9-]+(?:="[^"]*")?)*)\s*\/?>/g)) {
+    if (closeSlash) {
+      if (tag === 'select') currentSelect = null;
+      continue;
+    }
     const attributes = [...rest.matchAll(/([a-z0-9-]+)(?:="([^"]*)")?/g)]
       .map(([, name, value]) => [name, value ?? '']);
-    elements.push(new PageElement(tag, attributes));
+    const el = new PageElement(tag, attributes);
+    elements.push(el);
+    if (tag === 'select') currentSelect = el;
+    else if (tag === 'option' && currentSelect) currentSelect.options.push(el);
   }
   return elements;
 }
@@ -160,6 +173,14 @@ async function openPage({ at, language = 'en', answers = {} }) {
     async type(id, value) {
       page.el(id).value = value;
       await page.el(id).fire('input');
+    },
+    async select(id, value) {
+      page.el(id).value = value;
+      await page.el(id).fire('change');
+    },
+    async toggle(id, checked) {
+      page.el(id).checked = checked;
+      await page.el(id).fire('change');
     },
     click: (id) => page.el(id).fire('click'),
   };
@@ -602,6 +623,297 @@ async function testASecondIsNotARebuild() {
   assert.match(page.says('screen-figures'), /39 fps/);
 }
 
+async function testD95SettingsAndCapabilities() {
+  const winScreen = screen({
+    displayStrategyConfigured: 'auto',
+    displayStrategyActive: 'virtual_capture',
+    strategies: [
+      { id: 'auto', supported: true, available: true, reason: null },
+      { id: 'virtual_driver_encode', supported: true, available: false, reason: 'vdisplayNotInstalled' },
+      { id: 'virtual_capture', supported: true, available: true, reason: null },
+      { id: 'physical_mirror', supported: true, available: true, reason: null },
+    ],
+    virtualDisplayDriver: { id: 'sudovda', installed: true, version: '1.0', inDriverEncode: false, maxRefreshHz: 240 },
+    matchClientMode: true,
+    refreshMultiplier: '2x',
+    blankPhysicalSupported: true,
+    blankPhysicalEnabled: false,
+    physicalMonitorsBlanked: false,
+    blankConfirmPending: false,
+    blankConfirmRemainingMs: 0,
+    hdrMode: 'auto',
+    hdr10Supported: true,
+    physicalDisplayId: '',
+    displays: [
+      { id: 'disp:1', label: 'Display 1', friendlyName: 'LG ULTRAGEAR (DP-1)', width: 2560, height: 1440, refreshHz: 144, hdr10: true, primary: true, virtual: false },
+      { id: 'disp:2', label: 'Display 2', friendlyName: 'DELL U2723QE (HDMI-1)', width: 3840, height: 2160, refreshHz: 60, hdr10: false, primary: false, virtual: false },
+    ],
+    soundStrategyConfigured: 'auto',
+    soundStrategyActive: 'loopback_shared',
+    soundStrategies: [
+      { id: 'auto', supported: true, available: true, reason: null },
+      { id: 'virtual_sink', supported: true, available: false, reason: 'soundVirtualUnavailable' },
+      { id: 'loopback_shared', supported: true, available: true, reason: null },
+    ],
+    soundFallbackFromMuteGuard: true,
+    soundPeriodMs: 5.0,
+  });
+
+  const page = await settings({
+    answers: {
+      'GET /api/version': { version: '2.5.0', platformId: 'windows' },
+      'POST /api/config': { ok: true },
+    },
+  });
+  page.hear(winScreen);
+
+  assert.equal(page.says('settings-screenDisplayStrategy-active'),
+    'Active: Virtual display (capture) · SudoVDA');
+  assert.equal(page.says('settings-screenDisplayStrategy-note'),
+    "Virtual display driver isn't installed.");
+  const stratOpts = page.el('settings-screenDisplayStrategy').options;
+  assert.equal(stratOpts.find((o) => o.value === 'virtual_driver_encode').disabled, true,
+    'unavailable driver option is disabled');
+  assert.equal(stratOpts.find((o) => o.value === 'virtual_capture').disabled, false);
+  assert.equal(page.el('settings-screen-virtual-options').hidden, false);
+  assert.equal(page.el('settings-screen-physical-row').hidden, true);
+  assert.equal(page.el('settings-screen-blank-control').hidden, false);
+  assert.equal(page.el('settings-screen-blank-macos-note').hidden, true);
+  assert.equal(page.says('settings-screenHdrMode-status'), 'HDR10 ready');
+  assert.equal(page.says('settings-screenSoundStrategy-status'), 'Active: Shared speakers · 5.0 ms');
+  assert.equal(page.says('settings-screenSoundStrategy-note'),
+    'This sound driver silences capture when muted, so Satellite switched to Shared speakers.');
+
+  // Selecting each of the 7 D-95 host settings posts cleanly to POST /api/config.
+  await page.select('settings-screenDisplayStrategy', 'physical_mirror');
+  assert.ok(page.asked.includes('POST /api/config {"screenDisplayStrategy":"physical_mirror"}'));
+  page.hear({ ...winScreen, displayStrategyConfigured: 'physical_mirror', displayStrategyActive: 'physical_mirror' });
+  assert.equal(page.el('settings-screen-physical-row').hidden, false);
+  assert.equal(page.el('settings-screen-virtual-options').hidden, true);
+  assert.match(page.el('settings-screenPhysicalDisplayId').innerHTML, /LG ULTRAGEAR \(DP-1\)/);
+
+  await page.select('settings-screenPhysicalDisplayId', 'disp:2');
+  assert.ok(page.asked.includes('POST /api/config {"screenPhysicalDisplayId":"disp:2"}'));
+
+  page.hear(winScreen);
+  await page.toggle('settings-screenMatchClientMode', false);
+  assert.ok(page.asked.includes('POST /api/config {"screenMatchClientMode":false}'));
+
+  await page.select('settings-screenRefreshMultiplier', '4x');
+  assert.ok(page.asked.includes('POST /api/config {"screenRefreshMultiplier":"4x"}'));
+
+  await page.select('settings-screenHdrMode', 'sdr');
+  assert.ok(page.asked.includes('POST /api/config {"screenHdrMode":"sdr"}'));
+
+  await page.select('settings-screenSoundStrategy', 'loopback_shared');
+  assert.ok(page.asked.includes('POST /api/config {"screenSoundStrategy":"loopback_shared"}'));
+
+  // macOS honesty: blankPhysicalSupported === false hides the toggle and shows macOS note.
+  const macPage = await settings({
+    answers: { 'GET /api/version': { version: '2.5.0', platformId: 'macos' } },
+  });
+  macPage.hear({
+    ...winScreen,
+    displayStrategyActive: 'virtual_capture',
+    strategies: [
+      { id: 'auto', supported: true, available: true, reason: null },
+      { id: 'virtual_driver_encode', supported: false, available: false, reason: 'notOnThisSystem' },
+      { id: 'virtual_capture', supported: true, available: true, reason: null },
+      { id: 'physical_mirror', supported: true, available: true, reason: null },
+    ],
+    virtualDisplayDriver: { id: 'cgvirtualdisplay', installed: true, inDriverEncode: false, maxRefreshHz: 120 },
+    blankPhysicalSupported: false,
+    hdr10Supported: false,
+  });
+  assert.equal(macPage.el('settings-screen-blank-control').hidden, true);
+  assert.equal(macPage.el('settings-screen-blank-macos-note').hidden, false);
+  assert.equal(macPage.says('settings-screenHdrMode-status'),
+    "HDR10 isn't supported on this graphics hardware or compositor.");
+  assert.equal(
+    macPage.el('settings-screenHdrMode').options.find((o) => o.value === 'hdr10').disabled,
+    true,
+  );
+}
+
+async function testD95BlankingRollbackModalAndRestore() {
+  const pendingState = screen({
+    displayStrategyConfigured: 'auto',
+    displayStrategyActive: 'virtual_driver_encode',
+    virtualDisplayDriver: { id: 'satellite', installed: true, inDriverEncode: true, maxRefreshHz: 1000 },
+    blankPhysicalSupported: true,
+    blankPhysicalEnabled: true,
+    physicalMonitorsBlanked: true,
+    blankConfirmPending: true,
+    blankConfirmRemainingMs: 14_200,
+  });
+  const confirmedState = { ...pendingState, blankConfirmPending: false, blankConfirmRemainingMs: 0 };
+  const restoredState = {
+    ...confirmedState,
+    blankPhysicalEnabled: false,
+    physicalMonitorsBlanked: false,
+  };
+
+  const page = await settings({
+    answers: {
+      'POST /api/config': { ok: true },
+      'GET /api/screen': pendingState,
+      'POST /api/screen/confirm-blank-monitors': confirmedState,
+      'POST /api/screen/restore-displays': restoredState,
+    },
+  });
+  page.hear({ ...pendingState, blankPhysicalEnabled: false, physicalMonitorsBlanked: false, blankConfirmPending: false });
+  await page.toggle('settings-screenBlankPhysicalMonitors', true);
+  assert.ok(page.asked.includes('POST /api/config {"screenBlankPhysicalMonitors":true}'));
+  assert.equal(page.el('blank-confirm-modal').style.display, 'flex');
+  assert.equal(page.el('settings-screen-blank-confirm').hidden, false);
+  assert.equal(page.says('blank-confirm-modal-body'),
+    'Keep physical monitors blanked? Restoring automatically in 15 s.');
+
+  await page.click('blank-confirm-keep');
+  assert.ok(page.asked.includes('POST /api/screen/confirm-blank-monitors {}'));
+  assert.equal(page.el('blank-confirm-modal').style.display, 'none');
+  assert.equal(page.el('settings-screen-blank-confirm').hidden, true);
+  assert.equal(page.el('settings-screen-restore-row').hidden, false);
+
+  await page.click('settings-btnRestoreDisplays');
+  assert.ok(page.asked.includes('POST /api/screen/restore-displays {}'));
+  assert.equal(page.says('settings-screen-restore-status'), 'Physical displays restored.');
+  assert.equal(page.el('settings-screen-restore-row').hidden, true);
+}
+
+async function testD95DashboardTelemetryAndRestore() {
+  const viewerWithTelemetry = {
+    ...FIGURES,
+    video: { codec: 'hevc', width: 2560, height: 1440, fps: 120, hdr: 'hdr10', virtualRefreshHz: 240 },
+    sentFps: 120,
+    sentBitsPerSecond: 42_000_000,
+    telemetry: {
+      captureUs: 600,
+      encodeUs: 1200,
+      hostQueueUs: 200,
+      networkRttUs: 600,
+      clientDecodeUs: 1800,
+      clientPipelineUs: 2400,
+      fps: 120,
+      bitrateBps: 42_000_000,
+      lossPerMillion: 0,
+      codec: 'hevc',
+      hdr: 'hdr10',
+      displayMode: 'virtual_driver_encode',
+      strategyActive: 'virtual_driver_encode',
+      soundStrategyActive: 'virtual_sink',
+      encoderName: 'NVIDIA RTX 4090 (NVENC)',
+      softwareEncoder: false,
+    },
+  };
+  const live = screen({
+    app: { id: 'steam', state: 'running' },
+    video: PIXEL,
+    audio: PIXEL,
+    blankPhysicalSupported: true,
+    blankPhysicalEnabled: true,
+    physicalMonitorsBlanked: true,
+    viewers: [viewerWithTelemetry],
+  });
+  const afterRestore = { ...live, blankPhysicalEnabled: false, physicalMonitorsBlanked: false };
+  const page = await dashboard({
+    answers: { 'POST /api/screen/restore-displays': afterRestore },
+  });
+  page.hear(live);
+
+  assert.equal(page.el('screen-pipeline').hidden, false);
+  assert.equal(page.says('screen-pipeline'),
+    'Virtual display (in-driver) · HDR10 · 240 Hz · NVIDIA RTX 4090 (NVENC) · Virtual sound');
+  assert.equal(page.el('screen-telemetry').hidden, false);
+  assert.equal(page.says('screen-telemetry'),
+    'Cap 0.6 ms · Enc 1.2 ms · Queue 0.2 ms · Net 0.6 ms · Dec 1.8 ms · Total 4.7 ms');
+  assert.equal(page.el('screen-restore-displays').hidden, false);
+
+  // Unmeasured (0) telemetry stages are omitted rather than drawn as 0.0 ms.
+  page.hear({
+    ...live,
+    viewers: [{
+      ...viewerWithTelemetry,
+      telemetry: { ...viewerWithTelemetry.telemetry, captureUs: 0, hostQueueUs: 0, clientDecodeUs: 0, clientPipelineUs: 0 },
+    }],
+  });
+  assert.equal(page.says('screen-telemetry'), 'Enc 1.2 ms · Net 0.6 ms · Total 1.5 ms');
+
+  await page.click('screen-restore-displays');
+  assert.ok(page.asked.includes('POST /api/screen/restore-displays {}'));
+  assert.equal(page.el('screen-restore-displays').hidden, true);
+
+  // Ticking telemetry figures patch in place with zero DOM rebuilds.
+  page.hear(live);
+  const beforeWrites = ['screen-pipeline', 'screen-telemetry', 'screen-figures']
+    .reduce((sum, id) => sum + page.el(id).markupWrites, 0);
+  for (let enc = 1100; enc <= 1500; enc += 100) {
+    page.hear({
+      ...live,
+      viewers: [{
+        ...viewerWithTelemetry,
+        telemetry: { ...viewerWithTelemetry.telemetry, encodeUs: enc },
+      }],
+    });
+  }
+  const afterWrites = ['screen-pipeline', 'screen-telemetry', 'screen-figures']
+    .reduce((sum, id) => sum + page.el(id).markupWrites, 0);
+  assert.equal(afterWrites, beforeWrites, 'ticking telemetry does not rebuild DOM');
+  assert.match(page.says('screen-telemetry'), /Enc 1\.5 ms/);
+}
+
+async function testD95AllSixLocalesAndCapabilitiesHydration() {
+  for (const loc of ['en', 'bs', 'de', 'es', 'fr', 'pt-BR']) {
+    const page = await settings({
+      language: loc,
+      answers: {
+        'GET /api/screen': {
+          ...screen(),
+          // Omit strategies so refreshScreenOverview merges /api/server/capabilities.
+        },
+        'GET /api/server/capabilities': {
+          host: {
+            screen: {
+              strategyConfigured: 'auto',
+              strategyActive: 'virtual_capture',
+              strategies: [
+                { id: 'auto', supported: true, available: true, reason: null },
+                { id: 'virtual_driver_encode', supported: false, available: false, reason: 'notOnThisSystem' },
+                { id: 'virtual_capture', supported: true, available: true, reason: null },
+                { id: 'physical_mirror', supported: true, available: true, reason: null },
+              ],
+              matchClientMode: true,
+              refreshMultiplier: '2x',
+              blankPhysicalSupported: true,
+              blankPhysicalEnabled: false,
+              hdrMode: 'auto',
+              hdr10Supported: true,
+            },
+            sound: {
+              strategyConfigured: 'auto',
+              strategyActive: 'virtual_sink',
+              strategies: [
+                { id: 'auto', supported: true, available: true, reason: null },
+                { id: 'virtual_sink', supported: true, available: true, reason: null },
+                { id: 'loopback_shared', supported: true, available: true, reason: null },
+              ],
+              periodMs: 5.0,
+            },
+          },
+        },
+      },
+    });
+    assert.ok(page.says('settings-screenDisplayStrategy-active').length > 0, loc);
+    assert.ok(page.says('settings-screenHdrMode-status').length > 0, loc);
+    assert.ok(page.says('settings-screenSoundStrategy-status').length > 0, loc);
+    assert.equal(
+      page.el('settings-screenDisplayStrategy').options.find((o) => o.value === 'virtual_driver_encode').disabled,
+      true,
+      loc,
+    );
+  }
+}
+
 await testReady();
 await testEveryReasonHasItsWords();
 await testOpenSystemSettings();
@@ -617,5 +929,9 @@ await testStop();
 await testOtherLanguages();
 await testAPairedDevice();
 await testASecondIsNotARebuild();
+await testD95SettingsAndCapabilities();
+await testD95BlankingRollbackModalAndRestore();
+await testD95DashboardTelemetryAndRestore();
+await testD95AllSixLocalesAndCapabilitiesHydration();
 
 console.log('test_web_screen_ui: ALL PASS');

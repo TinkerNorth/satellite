@@ -210,6 +210,7 @@ struct ScreenOverview {
     SoundStrategy soundStrategyConfigured = SoundStrategy::Auto;
     SoundStrategy soundStrategyActive = SoundStrategy::LoopbackShared;
     std::array<StrategyOptionStatus, 3> soundStrategies{};
+    bool soundFallbackFromMuteGuard = false;
     double soundPeriodMs = 5.0;
     uint16_t port = 0;
     uint16_t portInSettings = 0; // which another program may hold

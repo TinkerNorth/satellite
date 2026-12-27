@@ -31,17 +31,19 @@ struct ScreenWords {
     std::string soundOn = "Sound on %1$s";
     std::string stopScreen = "Stop showing the screen";
     std::string stopSound = "Stop playing the sound";
+    std::string restoreDisplays = "Restore physical displays";
     std::string screenStarted = "%1$s is showing this PC's screen";
     std::string soundStarted = "%1$s is playing this PC's sound";
 };
 
 // Each under its key in web/lang.
-inline constexpr std::array<std::pair<const char*, std::string ScreenWords::*>, 7> SCREEN_WORDS{{
+inline constexpr std::array<std::pair<const char*, std::string ScreenWords::*>, 8> SCREEN_WORDS{{
     {"settings.screen.label", &ScreenWords::allow},
     {"tray.screen-on", &ScreenWords::screenOn},
     {"tray.sound-on", &ScreenWords::soundOn},
     {"tray.stop-screen", &ScreenWords::stopScreen},
     {"tray.stop-sound", &ScreenWords::stopSound},
+    {"tray.restore-displays", &ScreenWords::restoreDisplays},
     {"tray.notify.screen", &ScreenWords::screenStarted},
     {"tray.notify.sound", &ScreenWords::soundStarted},
 }};
@@ -65,6 +67,8 @@ std::vector<std::string> signRows(const ScreenSign& sign, const ScreenWords& wor
 std::vector<std::string> tooltipRows(const ScreenSign& sign, const ScreenWords& words);
 // Empty: there is nothing to stop.
 std::string stopItem(const ScreenSign& sign, const ScreenWords& words);
+// Empty: no physical displays need restoring.
+std::string restoreDisplaysItem(bool show, const ScreenWords& words);
 
 // For a menu that takes `mark` for the sign of a mnemonic, as Windows takes "&" and GTK "_":
 // one that stands in a name is doubled, which draws it once.

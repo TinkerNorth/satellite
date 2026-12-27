@@ -12,6 +12,7 @@
 #include "../src/core/feedback_test.h"
 #include "../src/core/json.h"
 #include "../src/core/screen/check_step.h"
+#include "../src/core/screen/display_strategy_policy.h"
 #include "../src/core/screen/media_reasons.h"
 #include "../src/core/types.h"
 
@@ -293,7 +294,8 @@ static void test_the_screens_surfaces_are_translated() {
     }
     const std::string html = web("index.html");
     const std::regex attr(
-        "data-i18n=\"((?:settings\\.(?:screen|port)|dashboard\\.screen|modal\\.leave)[a-z.-]*)\"");
+        "data-i18n=\"((?:settings\\.(?:screen|port)|dashboard\\.screen|modal\\.leave)[a-z0-9.-]*)"
+        "\"");
     for (std::sregex_iterator it(html.begin(), html.end(), attr), end; it != end; ++it) {
         keys.push_back((*it)[1].str());
     }
@@ -319,6 +321,119 @@ static void test_check_now_follows_the_switch() {
     EXPECT(html.find("id=\"settings-controllerDbUpdates\"") != std::string::npos);
 }
 
+static void test_d95_strategies_telemetry_and_rollback_contract() {
+    using namespace satellite::screen;
+    TEST("D-95: every strategy, HDR, refresh, blanking, telemetry and tray key is in all 6 "
+         "locales");
+    for (const char* key : {
+             "settings.screen.display-strategy.label",
+             "settings.screen.display-strategy.auto",
+             "settings.screen.display-strategy.virtual-driver",
+             "settings.screen.display-strategy.virtual-capture",
+             "settings.screen.display-strategy.physical",
+             "settings.screen.display-strategy.active",
+             "settings.screen.display-strategy.reason.not-installed",
+             "settings.screen.display-strategy.reason.os-too-old",
+             "settings.screen.display-strategy.reason.driver-error",
+             "settings.screen.display-strategy.reason.not-on-system",
+             "settings.screen.physical-monitor.label",
+             "settings.screen.physical-monitor.primary",
+             "settings.screen.match-client.label",
+             "settings.screen.match-client.hint",
+             "settings.screen.refresh-multiplier.label",
+             "settings.screen.refresh-multiplier.1x",
+             "settings.screen.refresh-multiplier.2x",
+             "settings.screen.refresh-multiplier.4x",
+             "settings.screen.refresh-multiplier.max",
+             "settings.screen.blank-physical.label",
+             "settings.screen.blank-physical.hint",
+             "settings.screen.blank-physical.confirm-body",
+             "settings.screen.blank-physical.confirm-keep",
+             "settings.screen.blank-physical.confirm-restore",
+             "settings.screen.blank-physical.macos-note",
+             "settings.screen.hdr.label",
+             "settings.screen.hdr.auto",
+             "settings.screen.hdr.sdr",
+             "settings.screen.hdr.hdr10",
+             "settings.screen.hdr.ready",
+             "settings.screen.hdr.unavailable",
+             "settings.screen.sound-strategy.label",
+             "settings.screen.sound-strategy.auto",
+             "settings.screen.sound-strategy.virtual",
+             "settings.screen.sound-strategy.shared",
+             "settings.screen.sound-strategy.mute-guard-note",
+             "dashboard.screen.restore-displays",
+             "dashboard.screen.displays-restored",
+             "dashboard.screen.stage.capture",
+             "dashboard.screen.stage.encode",
+             "dashboard.screen.stage.queue",
+             "dashboard.screen.stage.network",
+             "dashboard.screen.stage.decode",
+             "dashboard.screen.stage.total",
+             "tray.restore-displays",
+             "client.detail.host-pipeline",
+             "client.detail.virtual-display",
+             "client.detail.physical-monitor",
+             "client.detail.virtual-sound",
+             "client.detail.shared-speakers",
+             "client.detail.software-encoding",
+             "client.detail.software-encoding-note",
+         }) {
+        expectInEveryLocale(key);
+    }
+
+    TEST("D-95: all 7 host settings, 15s rollback modal, restore action, and per-stage telemetry "
+         "are wired across index.html, screen.js, and settings.js");
+    const std::string html = web("index.html");
+    const std::string screenJs = web("screen.js");
+    const std::string settingsJs = web("settings.js");
+    for (const char* id : {
+             "id=\"settings-screenDisplayStrategy\"",
+             "id=\"settings-screenPhysicalDisplayId\"",
+             "id=\"settings-screenMatchClientMode\"",
+             "id=\"settings-screenRefreshMultiplier\"",
+             "id=\"settings-screenBlankPhysicalMonitors\"",
+             "id=\"settings-screenHdrMode\"",
+             "id=\"settings-screenSoundStrategy\"",
+             "id=\"settings-screen-blank-confirm\"",
+             "id=\"settings-btnRestoreDisplays\"",
+             "id=\"blank-confirm-modal\"",
+             "id=\"blank-confirm-restore\"",
+             "id=\"blank-confirm-keep\"",
+             "id=\"screen-restore-displays\"",
+             "id=\"screen-pipeline\"",
+             "id=\"screen-telemetry\"",
+         }) {
+        EXPECT_TELLING(html.find(id) != std::string::npos, "missing in index.html: " << id);
+    }
+    for (const DisplayStrategy st :
+         {DisplayStrategy::Auto, DisplayStrategy::VirtualDriverEncode,
+          DisplayStrategy::VirtualCapture, DisplayStrategy::PhysicalMirror}) {
+        const std::string val = std::string("value=\"") + displayStrategyName(st) + "\"";
+        EXPECT_TELLING(html.find(val) != std::string::npos, "missing display strategy: " << val);
+    }
+    for (const RefreshMultiplier m : {RefreshMultiplier::X1, RefreshMultiplier::X2,
+                                      RefreshMultiplier::X4, RefreshMultiplier::Max}) {
+        const std::string val = std::string("value=\"") + refreshMultiplierName(m) + "\"";
+        EXPECT_TELLING(html.find(val) != std::string::npos, "missing refresh multiplier: " << val);
+    }
+    for (const HdrMode h : {HdrMode::Auto, HdrMode::Sdr, HdrMode::Hdr10}) {
+        const std::string val = std::string("value=\"") + hdrModeName(h) + "\"";
+        EXPECT_TELLING(html.find(val) != std::string::npos, "missing HDR mode: " << val);
+    }
+    for (const SoundStrategy ss :
+         {SoundStrategy::Auto, SoundStrategy::VirtualSink, SoundStrategy::LoopbackShared}) {
+        const std::string val = std::string("value=\"") + soundStrategyName(ss) + "\"";
+        EXPECT_TELLING(html.find(val) != std::string::npos, "missing sound strategy: " << val);
+    }
+    EXPECT(screenJs.find("/api/screen/confirm-blank-monitors") != std::string::npos);
+    EXPECT(screenJs.find("/api/screen/restore-displays") != std::string::npos);
+    EXPECT(screenJs.find("/api/server/capabilities") != std::string::npos);
+    EXPECT(settingsJs.find("screenDisplayStrategy") != std::string::npos);
+    EXPECT(settingsJs.find("screenBlankPhysicalMonitors") != std::string::npos);
+    EXPECT(settingsJs.find("screenSoundStrategy") != std::string::npos);
+}
+
 int main() {
     return satellite::test::runMain("dashboard_contract", [] {
         test_check_now_follows_the_switch();
@@ -326,6 +441,7 @@ int main() {
         test_server_names_have_strings();
         test_the_screens_codes_have_words();
         test_the_screens_surfaces_are_translated();
+        test_d95_strategies_telemetry_and_rollback_contract();
         test_new_surfaces_are_translated();
         test_report_categories_match_the_contract();
     });

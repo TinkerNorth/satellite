@@ -1108,7 +1108,13 @@ void testD95CapabilitiesTelemetryAndBlankingConfirm() {
 
     // Explicit restorePhysicalDisplays cancels any pending confirmation and returns overview.
     host.screen.beginBlankMonitorsConfirmation();
-    const ScreenOverview restored = host.screen.restorePhysicalDisplays();
+    TrayScreen tray(host.screen, {});
+    static_cast<void>(tray.refresh());
+    EXPECT_EQ(tray.restoreDisplaysItem(), std::string("Restore physical displays"));
+    tray.restorePhysicalDisplays();
+    static_cast<void>(tray.refresh());
+    EXPECT(tray.restoreDisplaysItem().empty());
+    const ScreenOverview restored = host.screen.overview();
     EXPECT(!restored.blankConfirmPending);
     EXPECT(!restored.physicalMonitorsBlanked);
 }

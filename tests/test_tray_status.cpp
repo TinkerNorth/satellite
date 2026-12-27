@@ -192,8 +192,15 @@ static void testScreenAndTrayLessSign() {
     TrayStatusInput idle;
     idle.listening = true;
     EXPECT(satellite::tray::formatTrayStopScreenLabel(idle).empty());
+    EXPECT(satellite::tray::formatTrayRestoreDisplaysLabel(idle).empty());
     EXPECT(satellite::tray::formatBackgroundPortalStatus(idle).empty());
     EXPECT(satellite::tray::formatResidentSignSummary(idle).empty());
+
+    TEST("tray restore physical displays label follows D-95 blanking state");
+    TrayStatusInput blanked = screenOnly;
+    blanked.physicalMonitorsBlanked = true;
+    EXPECT_EQ(satellite::tray::formatTrayRestoreDisplaysLabel(blanked),
+              std::string("Restore physical displays"));
 }
 
 int main() {

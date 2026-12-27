@@ -95,6 +95,32 @@ settled at protocol 1 to 5 are unchanged.
   gentle close, `PowerCreateRequest` keep-awake while showing the screen, and
   Windows UDP Segmentation Offload (`UDP_SEND_MSG_SIZE`) plus System32 qWAVE
   DSCP CS5 marking per viewer address.
+- **Virtual display strategies, HDR10, virtual audio sinks, and per-stage telemetry (D-95):**
+  - User-selectable host settings in **Settings > Screen and sound** (`screenDisplayStrategy`,
+    `screenMatchClientMode`, `screenRefreshMultiplier`, `screenBlankPhysicalMonitors`,
+    `screenHdrMode`, `screenPhysicalDisplayId`, `screenSoundStrategy`), synced across all
+    six shipped locales (`en`, `bs`, `de`, `es`, `fr`, `pt-BR`).
+  - Windows `SatelliteVDisplay` (`IddCx` 1.9/1.10 UMDF2 driver + native C++20
+    `SatelliteVDisplayBroker` service + unnamed lock-free shared-memory IPC) and signed
+    third-party virtual display fallback (`SudoVDA` / `MttVDD`), Linux compositor virtual
+    outputs (KWin, Mutter, Hyprland, Sway, headless `gamescope`, direct
+    `ext-image-copy-capture-v1` with DMA-BUF fence waits), and macOS runtime-probed
+    `CGVirtualDisplay` with zero private framework linkage.
+  - 10-bit PQ BT.2020 HEVC Main10 HDR10 pipelines across Windows (P010 HLSL + NVENC,
+    AMF, oneVPL), Linux (VA-API, NVENC), and macOS (ScreenCaptureKit + VideoToolbox),
+    plus NVENC/AMF/oneVPL Long-Term Reference repair and NVENC split-frame encoding.
+  - Virtual sound strategies: Windows virtual render endpoint + `IAudioClient3` minimal
+    period with verified loopback-continuity guard, Linux 5.0 ms PipeWire null sink, and
+    macOS CoreAudio Process Tap `CATapMutedWhenTapped`.
+  - Four-layer zero-lockout recovery stack for blanking physical monitors: driver/process
+    watchdogs, atomic pre-change `display_topology_journal.json` crash recovery, global
+    `Ctrl+Alt+Shift+R` hotkey + native tray and Dashboard **Restore physical displays**
+    actions (`POST /api/screen/restore-displays`), and a 15-second confirmation rollback
+    modal (`POST /api/screen/confirm-blank-monitors`).
+  - Additive Protocol 6 `VIDEO` per-frame `capture10us`/`encode10us`/`VIDEO_FLAG_HDR10`
+    fields, opt-in `0x07 CURSOR` codec, canonical 14-field `stream.telemetry` on
+    `GET /api/screen` without bumping `screenEpoch`, and live per-stage latency telemetry
+    on the Dashboard's Screen section.
 
 ### Changed
 

@@ -793,6 +793,7 @@ ScreenOverview ScreenService::overview() {
     out.soundStrategyConfigured = soundDecision.configured;
     out.soundStrategyActive = soundDecision.active;
     out.soundStrategies = soundDecision.strategies;
+    out.soundFallbackFromMuteGuard = soundDecision.fallbackFromMuteGuard;
     out.soundPeriodMs = soundDecision.periodMs;
     out.sendBufferBytes = sendBufferBytes();
     out.port = lanes_.port();

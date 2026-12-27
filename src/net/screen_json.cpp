@@ -313,7 +313,7 @@ JsonOut audioJson(uint8_t channels, std::optional<SoundStrategy> soundStrategy =
     return j;
 }
 
-JsonOut telemetryJson(const StreamTelemetry& tel) {
+JsonOut telemetryJson(const StreamTelemetry& tel, bool omitNullLoss = false) {
     JsonOut j;
     j["captureUs"] = tel.captureUs;
     j["encodeUs"] = tel.encodeUs;
@@ -326,7 +326,7 @@ JsonOut telemetryJson(const StreamTelemetry& tel) {
     j["targetBitrateBps"] = tel.targetBitrateBps;
     if (tel.lossPerMillion) {
         j["lossPerMillion"] = *tel.lossPerMillion;
-    } else {
+    } else if (!omitNullLoss) {
         j["lossPerMillion"] = nullptr;
     }
     j["codec"] = codecName(tel.codec);
@@ -531,11 +531,35 @@ JsonOut streamFiguresJson(const ScreenOverview::Viewer& viewer) {
     return j;
 }
 
-JsonOut viewerJson(const ScreenOverview::Viewer& viewer) {
+JsonOut viewerJson(const ScreenOverview::Viewer& viewer, const std::string& encoderName,
+                   bool softwareEncoder) {
     JsonOut j;
     j["deviceId"] = viewer.deviceId;
     j["name"] = viewer.name;
     j.update(streamFiguresJson(viewer));
+    StreamTelemetry tel;
+    tel.captureUs = viewer.captureUs;
+    tel.encodeUs = viewer.encodeUs;
+    tel.hostQueueUs = viewer.hostQueueUs;
+    tel.networkRttUs = viewer.roundTripUs;
+    tel.clientDecodeUs = viewer.clientDecodeUs;
+    tel.clientPipelineUs = viewer.clientPipelineUs;
+    tel.fps = viewer.sentFps;
+    tel.bitrateBps = viewer.sentBitsPerSecond;
+    tel.targetBitrateBps = viewer.bitsPerSecond;
+    tel.lossPerMillion = viewer.lossPerMillion;
+    if (viewer.params.video) {
+        tel.codec = viewer.params.video->codec;
+        tel.hdr10 = viewer.params.video->hdr10;
+        tel.displayMode = viewer.params.video->displayMode;
+    } else {
+        tel.displayMode = viewer.strategyActive;
+    }
+    tel.strategyActive = viewer.strategyActive;
+    tel.soundStrategyActive = viewer.soundStrategyActive;
+    tel.encoderName = encoderName;
+    tel.softwareEncoder = softwareEncoder;
+    j["telemetry"] = telemetryJson(tel, /*omitNullLoss=*/true);
     return j;
 }
 
@@ -663,6 +687,7 @@ JsonOut screenOverviewJson(const ScreenOverview& overview) {
         }
     }
     j["soundStrategies"] = std::move(soundStrategies);
+    j["soundFallbackFromMuteGuard"] = overview.soundFallbackFromMuteGuard;
     j["soundPeriodMs"] = overview.soundPeriodMs;
     j["port"] = overview.port;
     j["portInSettings"] = overview.portInSettings;
@@ -680,7 +705,7 @@ JsonOut screenOverviewJson(const ScreenOverview& overview) {
     j["audio"]["route"] = routeName(overview.soundRoute);
     j["viewers"] = JsonOut::array();
     for (const ScreenOverview::Viewer& viewer : overview.viewers) {
-        j["viewers"].push_back(viewerJson(viewer));
+        j["viewers"].push_back(viewerJson(viewer, overview.encoder, overview.softwareEncoder));
     }
     j["cast"] = nullptr;
     if (overview.cast && overview.castPicture) {
