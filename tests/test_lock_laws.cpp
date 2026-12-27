@@ -2014,16 +2014,27 @@ void runTheMacSoundPipeline() {
     };
 
     TEST("mac sound law: MacSoundPort probes and runs cleanly without locking AudioWorker");
-    MacSoundPort sound;
+    MacSoundPort systemProbe(MacSoundSource::System);
+    (void)systemProbe.support();
+
+    // Use the deterministic pattern source so headless CI runners never block on a
+    // CoreAudio Process Tap TCC dialog while still exercising the live AudioWorker
+    // SPSC ring, MacSoundResampler, and ISoundSink::onSound path.
+    MacSoundPort sound(MacSoundSource::Pattern);
     sound.setChangeCallback([] {});
     (void)sound.support();
     CountingSoundSink sink;
     SoundStart start;
     start.strategy = SoundStrategy::LoopbackShared;
     const SoundStartResult res = sound.start(start, sink);
+    EXPECT(res.started);
     if (res.started) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        const auto deadline = Clock::now() + std::chrono::seconds(5);
+        while (sink.blocks.load(std::memory_order_acquire) < 12U && Clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
         sound.stop();
+        EXPECT(sink.blocks.load(std::memory_order_acquire) >= 12U);
     }
 }
 #endif

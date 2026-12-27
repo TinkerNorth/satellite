@@ -401,7 +401,9 @@ PictureStartResult LinuxPicturePort::start(const PictureStart& what, IPictureSin
     activeCapture_ = capture;
     // Pre-reserve CPU triple-buffer slots on cold start to avoid hot-path allocations.
     if (!encSupportsDmaBuf) {
-        const size_t reserveBytes = size_t{srcW} * size_t{srcH} * 4U;
+        const size_t reserveW = what.video.width > 0U ? size_t{what.video.width} : size_t{1920U};
+        const size_t reserveH = what.video.height > 0U ? size_t{what.video.height} : size_t{1080U};
+        const size_t reserveBytes = reserveW * reserveH * 4U;
         for (FrameSlot& slot : slots_) slot.cpuBytes.reserve(reserveBytes);
     }
     // Pre-spawn cold blanking worker when physical blanking is requested so

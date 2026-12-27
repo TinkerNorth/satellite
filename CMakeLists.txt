@@ -2055,6 +2055,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(test_lock_laws
             ${SATELLITE_LOCK_LAW_SOURCES}
             ${SATELLITE_WIN_PICTURE_SOURCES}
+            src/platform/windows/audio_default_guard.cpp
             src/platform/windows/screen/win_pcm_convert.cpp
             src/platform/windows/screen/win_virtual_audio.cpp
             src/platform/windows/screen/wasapi_sound.cpp

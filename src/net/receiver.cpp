@@ -326,7 +326,7 @@ void receiveLoop(SessionService& svc, SOCKET sock) {
             if (!g_appRunning) break;
             continue;
         }
-        if ((pfd.revents & POLLNVAL) != 0) break;
+        if ((static_cast<unsigned>(pfd.revents) & static_cast<unsigned>(POLLNVAL)) != 0U) break;
         while (g_appRunning) {
             sockaddr_in sender{};
             socklen_t slen = sizeof(sender);

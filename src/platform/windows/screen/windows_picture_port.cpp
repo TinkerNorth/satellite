@@ -476,12 +476,19 @@ bool WindowsPicturePort::initCrossAdapterTransfer(uint32_t targetLuidLow, int32_
         ComPtr<IDXGIKeyedMutex> dstMutex;
         HANDLE rawHandle = nullptr;
 
-        if (SUCCEEDED(capDev->CreateTexture2D(&sharedDesc, nullptr, sharedSrc.put())) &&
-            sharedSrc &&
-            SUCCEEDED(sharedSrc->QueryInterface(__uuidof(IDXGIResource1), dxgiRes.vput())) &&
-            dxgiRes &&
-            SUCCEEDED(dxgiRes->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &rawHandle)) &&
-            rawHandle != nullptr &&
+        // Same numeric value as GENERIC_ALL (0x10000000), spelled without MinGW's
+        // __MSABI_LONG lowercase-l token paste inside SUCCEEDED().
+        constexpr DWORD SHARED_HANDLE_ALL_ACCESS = 0x10000000UL;
+        const HRESULT createSrcHr = capDev->CreateTexture2D(&sharedDesc, nullptr, sharedSrc.put());
+        const HRESULT qiResHr =
+            (SUCCEEDED(createSrcHr) && sharedSrc)
+                ? sharedSrc->QueryInterface(__uuidof(IDXGIResource1), dxgiRes.vput())
+                : E_FAIL;
+        const HRESULT shareHr = (SUCCEEDED(qiResHr) && dxgiRes)
+                                    ? dxgiRes->CreateSharedHandle(nullptr, SHARED_HANDLE_ALL_ACCESS,
+                                                                  nullptr, &rawHandle)
+                                    : E_FAIL;
+        if (SUCCEEDED(shareHr) && rawHandle != nullptr &&
             SUCCEEDED(encodeDevice_->QueryInterface(__uuidof(ID3D11Device1), encDev1.vput())) &&
             encDev1 &&
             SUCCEEDED(encDev1->OpenSharedResource1(rawHandle, __uuidof(ID3D11Texture2D),

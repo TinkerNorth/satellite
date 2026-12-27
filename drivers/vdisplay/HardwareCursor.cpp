@@ -140,7 +140,7 @@ void HardwareCursorChannel::cursorLoop() {
                                          queryShapeBuf_.size());
         }
 
-        const auto kind = mapCursorType(queryOut.CursorShapeInfo.Type);
+        const auto kind = mapCursorType(queryOut.CursorShapeInfo.CursorType);
         if (separateChannel_.load(std::memory_order_acquire)) {
             if (ctx_ != nullptr && ctx_->bridge && ctx_->bridge->attached()) {
                 satellite::screen::VDisplayCursorSnapshot snap{};

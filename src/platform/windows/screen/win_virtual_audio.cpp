@@ -230,7 +230,11 @@ std::wstring utf8ToWide(std::string_view s) {
 std::string readEndpointProp(IMMDevice* device, const PROPERTYKEY& key) {
     if (device == nullptr) return {};
     IPropertyStore* store = nullptr;
-    if (FAILED(device->OpenPropertyStore(STGM_READ, &store)) || store == nullptr) return {};
+    // Same numeric value as STGM_READ (0x00000000), spelled without MinGW's
+    // __MSABI_LONG lowercase-l token paste inside FAILED().
+    constexpr DWORD STGM_READ_ACCESS = 0x00000000UL;
+    const HRESULT openHr = device->OpenPropertyStore(STGM_READ_ACCESS, &store);
+    if (FAILED(openHr) || store == nullptr) return {};
     std::string out;
     PROPVARIANT pv;
     PropVariantInit(&pv);
@@ -465,10 +469,8 @@ WinVirtualAudioManager::findVirtualRenderEndpoint(IMMDeviceEnumerator* enumerato
     if (enumerator == nullptr) return out;
 
     IMMDeviceCollection* col = nullptr;
-    if (FAILED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &col)) ||
-        col == nullptr) {
-        return out;
-    }
+    const HRESULT enumHr = enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &col);
+    if (FAILED(enumHr) || col == nullptr) { return out; }
     UINT count = 0;
     if (SUCCEEDED(col->GetCount(&count))) {
         for (UINT i = 0; i < count; ++i) {
@@ -505,10 +507,10 @@ void WinVirtualAudioManager::recoverDirtyJournalOnStartup() {
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool comOwned = SUCCEEDED(comHr);
     IMMDeviceEnumerator* enumerator = nullptr;
-    if (SUCCEEDED(CoCreateInstance(kMMDeviceEnumeratorClsid, nullptr, CLSCTX_INPROC_SERVER,
-                                   kMMDeviceEnumeratorIid,
-                                   reinterpret_cast<void**>(&enumerator))) &&
-        enumerator != nullptr) {
+    const HRESULT enumCreateHr =
+        CoCreateInstance(kMMDeviceEnumeratorClsid, nullptr, CLSCTX_INPROC_SERVER,
+                         kMMDeviceEnumeratorIid, reinterpret_cast<void**>(&enumerator));
+    if (SUCCEEDED(enumCreateHr) && enumerator != nullptr) {
         std::string probeId;
         readDefaultEndpointId(enumerator, static_cast<int>(eConsole), probeId);
         if (!probeId.empty()) {

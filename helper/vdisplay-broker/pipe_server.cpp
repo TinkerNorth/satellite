@@ -4,6 +4,8 @@
 
 #include "pipe_server.h"
 
+#include "core/screen/vdisplay_wire.h"
+
 #include <sddl.h>
 
 #include <cstring>

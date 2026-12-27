@@ -8,10 +8,16 @@
 #include "core/screen/mac_vdisplay_policy.h"
 #include "core/screen/sound_port.h"
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 
 namespace satellite::screen {
+
+enum class MacSoundSource : uint8_t {
+    System,
+    Pattern,
+};
 
 // Resolves macOS CoreAudio Process Tap mute behavior (`CATapMutedWhenTapped` vs
 // `CATapUnmuted`) for `configured` on the current macOS version.
@@ -20,7 +26,7 @@ MacAudioStrategyDecision resolveMacSoundStrategy(SoundStrategy configured,
 
 class MacSoundPort final : public ISoundPort {
   public:
-    MacSoundPort();
+    explicit MacSoundPort(MacSoundSource source = MacSoundSource::System);
     ~MacSoundPort() override;
     MacSoundPort(const MacSoundPort&) = delete;
     MacSoundPort& operator=(const MacSoundPort&) = delete;

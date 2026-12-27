@@ -23,7 +23,7 @@
 namespace satellite::screen::win {
 
 inline constexpr uint64_t MUTE_VERIFY_WINDOW_US = 100'000ULL;
-inline constexpr float LOOPBACK_SIGNAL_THRESHOLD = 1.0e-4f;
+inline constexpr float LOOPBACK_SIGNAL_THRESHOLD = 1.0e-4F;
 
 // Classifies whether a Windows render endpoint belongs to a known dedicated
 // virtual audio sink (SatelliteVAudio, VB-Audio Virtual Cable, Steam Streaming

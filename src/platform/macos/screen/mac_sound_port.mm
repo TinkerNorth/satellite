@@ -283,6 +283,7 @@ struct CaptureSession {
     std::atomic<bool> stopping{false};
     std::atomic<bool> rebindRequested{false};
     MacSoundResampler resampler;
+    std::thread patternProducer;
     std::thread worker;
 };
 
@@ -623,10 +624,30 @@ void runSoundWorker(const std::shared_ptr<CaptureSession>& session, ISoundSink* 
     closeHalCapture(*session);
 }
 
+void runPatternProducer(const std::shared_ptr<CaptureSession>& session) {
+    const ScopedThreadRole role(ThreadRole::Background);
+    uint64_t sampleIndex = 0ULL;
+    while (!session->stopping.load(std::memory_order_acquire)) {
+        if (CapturedChunk* const slot = session->ring.claim()) {
+            slot->capturedAt = std::chrono::steady_clock::now();
+            slot->frames = PC_SOUND_BLOCK_FRAMES;
+            for (size_t i = 0U; i < PC_SOUND_BLOCK_FRAMES; ++i) {
+                const float v = ((sampleIndex++ & 15ULL) < 8ULL) ? 0.15F : -0.15F;
+                slot->samples[2U * i] = v;
+                slot->samples[2U * i + 1U] = v;
+            }
+            session->ring.publish();
+            session->wake.notify();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+}
+
 void teardownCaptureSession(std::shared_ptr<CaptureSession>& session) {
     if (!session) return;
     session->stopping.store(true, std::memory_order_release);
     session->wake.notify();
+    if (session->patternProducer.joinable()) { session->patternProducer.join(); }
     if (session->worker.joinable()) {
         session->worker.join();
     } else {
@@ -643,6 +664,7 @@ MacAudioStrategyDecision resolveMacSoundStrategy(SoundStrategy configured,
 }
 
 struct MacSoundPort::Impl {
+    MacSoundSource source = MacSoundSource::System;
     std::mutex mutex;
     std::function<void()> changed;
     std::atomic<bool> alive{true};
@@ -695,7 +717,9 @@ struct MacSoundPort::Impl {
     }
 };
 
-MacSoundPort::MacSoundPort() : impl_(std::make_shared<Impl>()) {}
+MacSoundPort::MacSoundPort(MacSoundSource source) : impl_(std::make_shared<Impl>()) {
+    impl_->source = source;
+}
 
 MacSoundPort::~MacSoundPort() {
     impl_->alive.store(false, std::memory_order_release);
@@ -704,6 +728,17 @@ MacSoundPort::~MacSoundPort() {
 }
 
 SoundSupport MacSoundPort::support() {
+    if (impl_->source == MacSoundSource::Pattern) {
+        SoundSupport out;
+        out.reason = SoundReason::None;
+        out.outputName = "Pattern Audio";
+        out.virtualSinkSupported = true;
+        out.virtualSinkAvailable = true;
+        out.muteBreaksLoopback = false;
+        out.strategyActive = impl_->activeStrategy.load(std::memory_order_acquire);
+        out.periodMs = 5.0;
+        return out;
+    }
     if (@available(macOS 14.2, *)) {
         AudioDeviceID outputDevice = kAudioObjectUnknown;
         const OSStatus status = queryDefaultOutputDevice(outputDevice);
@@ -746,6 +781,16 @@ SoundStartResult MacSoundPort::start(ISoundSink& sink) {
 
 SoundStartResult MacSoundPort::start(const SoundStart& what, ISoundSink& sink) {
     stop();
+    if (impl_->source == MacSoundSource::Pattern) {
+        auto session = std::make_shared<CaptureSession>();
+        session->resampler.configure(AUDIO_SAMPLE_RATE, PC_SOUND_CHANNELS, MAX_AUDIO_CHUNK_FRAMES);
+        impl_->activeStrategy.store(SoundStrategy::LoopbackShared, std::memory_order_release);
+        ISoundSink* const rawSink = &sink;
+        session->worker = std::thread(runSoundWorker, session, rawSink);
+        session->patternProducer = std::thread(runPatternProducer, session);
+        impl_->capture = std::move(session);
+        return {true, SoundReason::None, {}, 0};
+    }
     if (@available(macOS 14.2, *)) {
         const MacAudioStrategyDecision decision = resolveMacSoundStrategy(what.strategy, true);
         auto session = std::make_shared<CaptureSession>();
