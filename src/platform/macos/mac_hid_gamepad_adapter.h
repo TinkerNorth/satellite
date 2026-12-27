@@ -130,6 +130,10 @@ class MacHidGamepadAdapter : public IGamepadPort {
     // The liveness token the kernel blocks capture weakly; tests pin that it
     // expires with the adapter (a quarantined device's late block no-ops).
     std::weak_ptr<void> callbackHubForTest() const;
+
+    // Marks a slot plugged without opening an IOHIDUserDevice so lock-free
+    // hot-path submit tests exercise full report packing even on unentitled CI.
+    void plugFakeSlotForTest(uint32_t serial, bool isDS4);
 #endif
 
   private:

@@ -76,6 +76,24 @@ public sealed class IlScanTests
         Assert.False(IlScan.BuildsFrom(typeof(BuildsInOneMethod), typeof(Factory), "Create", @"SWD\OTHER\"));
     }
 
+    private sealed class MonitorLockedCallback
+    {
+        private readonly object _gate = new();
+        private int _count;
+
+        public int OnFrames()
+        {
+            lock (_gate) return ++_count;
+        }
+    }
+
+    private sealed class LockFreeCallback
+    {
+        private int _count;
+
+        public int OnFrames() => Interlocked.Increment(ref _count);
+    }
+
     [Fact]
     public void TheWalkStepsOverWideOperands()
     {
@@ -86,5 +104,14 @@ public sealed class IlScanTests
         Assert.Contains(OpCodes.Ldc_R8, codes);
         Assert.Equal(OpCodes.Ret, codes[^1]);
         Assert.True(IlScan.BuildsFrom(typeof(BuildsAfterWideOperands), typeof(Factory), "Create", Prefix));
+    }
+
+    [Fact]
+    public void UsesMonitorLockDetectsCSharpLockAndAllowsLockFreeMethods()
+    {
+        var locked = typeof(MonitorLockedCallback).GetMethod(nameof(MonitorLockedCallback.OnFrames))!;
+        var lockFree = typeof(LockFreeCallback).GetMethod(nameof(LockFreeCallback.OnFrames))!;
+        Assert.True(IlScan.UsesMonitorLock(locked));
+        Assert.False(IlScan.UsesMonitorLock(lockFree));
     }
 }

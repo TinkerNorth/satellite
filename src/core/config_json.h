@@ -3,6 +3,7 @@
 
 #include "core/config_ports.h"
 #include "core/json.h"
+#include "core/screen/display_strategy_policy.h"
 #include "core/types.h"
 
 #include <string>
@@ -31,6 +32,13 @@ inline std::string serializeConfig(const Config& cfg) {
     j["allowScreen"] = cfg.allowScreen;
     j["screenPort"] = cfg.screenPort;
     j["screenRestoreToken"] = cfg.screenRestoreToken;
+    j["screenDisplayStrategy"] = cfg.screenDisplayStrategy;
+    j["screenMatchClientMode"] = cfg.screenMatchClientMode;
+    j["screenRefreshMultiplier"] = cfg.screenRefreshMultiplier;
+    j["screenBlankPhysicalMonitors"] = cfg.screenBlankPhysicalMonitors;
+    j["screenHdrMode"] = cfg.screenHdrMode;
+    j["screenPhysicalDisplayId"] = cfg.screenPhysicalDisplayId;
+    j["screenSoundStrategy"] = cfg.screenSoundStrategy;
     j["controllerAudio"] = cfg.controllerAudio;
     j["controllerAudioMic"] = cfg.controllerAudioMic;
     j["controllerAudioSpeaker"] = cfg.controllerAudioSpeaker;
@@ -117,6 +125,22 @@ inline void parseConfigInto(const std::string& text, Config& cfg) {
     }
     settleScreenPort(cfg);
     cfg.screenRestoreToken = jsonStr(j, "screenRestoreToken");
+    if (const auto parsed = screen::parseDisplayStrategy(jsonStr(j, "screenDisplayStrategy"))) {
+        cfg.screenDisplayStrategy = screen::displayStrategyName(*parsed);
+    }
+    cfg.screenMatchClientMode = jsonBool(j, "screenMatchClientMode", cfg.screenMatchClientMode);
+    if (const auto parsed = screen::parseRefreshMultiplier(jsonStr(j, "screenRefreshMultiplier"))) {
+        cfg.screenRefreshMultiplier = screen::refreshMultiplierName(*parsed);
+    }
+    cfg.screenBlankPhysicalMonitors =
+        jsonBool(j, "screenBlankPhysicalMonitors", cfg.screenBlankPhysicalMonitors);
+    if (const auto parsed = screen::parseHdrMode(jsonStr(j, "screenHdrMode"))) {
+        cfg.screenHdrMode = screen::hdrModeName(*parsed);
+    }
+    cfg.screenPhysicalDisplayId = jsonStr(j, "screenPhysicalDisplayId");
+    if (const auto parsed = screen::parseSoundStrategy(jsonStr(j, "screenSoundStrategy"))) {
+        cfg.screenSoundStrategy = screen::soundStrategyName(*parsed);
+    }
     // Absent in configs written before controller audio existed, which must
     // read as the default (on) rather than as an explicit opt-out.
     cfg.controllerAudio = jsonBool(j, "controllerAudio", cfg.controllerAudio);

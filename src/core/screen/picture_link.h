@@ -31,7 +31,9 @@ class PictureRing {
         uint32_t size = 0;
         uint32_t frame = 0;
         uint32_t refFrame = 0;
+        uint32_t captureWaitUs = 0;
         uint32_t encodeUs = 0;
+        bool hdr10 = false;
         bool changed = false; // it shows what no frame before it did
         std::chrono::steady_clock::time_point capturedAt;
 

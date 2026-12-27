@@ -66,6 +66,8 @@ struct LinuxRenderNodeProbe {
     bool vaapiDriverLoaded = false;
     bool vaapiHasH264Encode = false;
     bool vaapiHasHevcEncode = false;
+    bool vaapiHasHevcMain10Encode = false;
+    bool vaapiHasAv1Encode = false;
     bool vaapiHasLowPowerH264 = false;
     bool vaapiHasLowPowerHevc = false;
     bool vaapiHasDecodeOrVpp = false;
@@ -78,6 +80,7 @@ struct LinuxEncoderInventory {
     std::string nvencGpuName;
     bool nvencH264 = false;
     bool nvencHevc = false;
+    bool nvencHdr10 = false;
     uint32_t nvencMaxWidth = 0;
     uint32_t nvencMaxHeight = 0;
     bool nvencMatchesCaptureGpu = false;
@@ -107,6 +110,7 @@ struct LinuxEncoderDecision {
     std::string detail; // calm software notice or failure reason
     uint8_t encoderCount = 0;
     std::array<HostEncoder, HostScreen::MAX_ENCODERS> encoders{};
+    bool hdr10Supported = false;
     uint32_t maxReferenceDistance = 1;
 };
 

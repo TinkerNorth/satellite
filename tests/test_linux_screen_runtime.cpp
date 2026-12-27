@@ -108,11 +108,13 @@ void testHeadlessProbingIsSafe() {
                ps.reason == PictureReason::GraphicsFailed);
     }
     picture.stop();
+    EXPECT(picture.restorePhysicalDisplays());
 
     // Sound port probes cleanly without crashing when no daemon is running.
     LinuxSoundPort sound;
     const SoundSupport ss = sound.support();
     EXPECT(ss.reason != SoundReason::NotOnThisSystem);
+    EXPECT_EQ(ss.periodMs, 5.0);
     sound.stop();
 
     // Apps port lists cleanly and handles unknown app IDs safely.

@@ -148,6 +148,86 @@ bool readbackNv12(ID3D11Device* dev, ID3D11DeviceContext* ctx, const D3D11Conver
     return false;
 }
 
+bool readbackP010(ID3D11Device* dev, ID3D11DeviceContext* ctx, const D3D11Converter& conv,
+                  std::vector<uint16_t>& outY, std::vector<uint16_t>& outUv) {
+    const uint32_t w = conv.outputWidth();
+    const uint32_t h = conv.outputHeight();
+    outY.assign(static_cast<size_t>(w) * h, 0U);
+    outUv.assign(static_cast<size_t>(w) * (h / 2U), 0U);
+
+    if (conv.usingNv12Target() && conv.p010Texture() != nullptr) {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = w;
+        desc.Height = h;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_P010;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> stage;
+        if (FAILED(dev->CreateTexture2D(&desc, nullptr, stage.put()))) return false;
+        ctx->CopyResource(stage.get(), conv.p010Texture());
+        D3D11_MAPPED_SUBRESOURCE map{};
+        if (FAILED(ctx->Map(stage.get(), 0, D3D11_MAP_READ, 0, &map))) return false;
+        const auto* src = static_cast<const uint8_t*>(map.pData);
+        for (uint32_t y = 0; y < h; ++y) {
+            std::memcpy(outY.data() + static_cast<size_t>(y) * w,
+                        src + static_cast<size_t>(y) * map.RowPitch, static_cast<size_t>(w) * 2U);
+        }
+        const uint8_t* srcUv = src + static_cast<size_t>(h) * map.RowPitch;
+        for (uint32_t y = 0; y < h / 2U; ++y) {
+            std::memcpy(outUv.data() + static_cast<size_t>(y) * w,
+                        srcUv + static_cast<size_t>(y) * map.RowPitch, static_cast<size_t>(w) * 2U);
+        }
+        ctx->Unmap(stage.get(), 0);
+        return true;
+    }
+
+    if (conv.splitYTexture() != nullptr && conv.splitUvTexture() != nullptr) {
+        D3D11_TEXTURE2D_DESC yDesc{};
+        yDesc.Width = w;
+        yDesc.Height = h;
+        yDesc.MipLevels = 1;
+        yDesc.ArraySize = 1;
+        yDesc.Format = DXGI_FORMAT_R16_UNORM;
+        yDesc.SampleDesc.Count = 1;
+        yDesc.Usage = D3D11_USAGE_STAGING;
+        yDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> stageY;
+        if (FAILED(dev->CreateTexture2D(&yDesc, nullptr, stageY.put()))) return false;
+        ctx->CopyResource(stageY.get(), conv.splitYTexture());
+        D3D11_MAPPED_SUBRESOURCE mapY{};
+        if (FAILED(ctx->Map(stageY.get(), 0, D3D11_MAP_READ, 0, &mapY))) return false;
+        const auto* srcY = static_cast<const uint8_t*>(mapY.pData);
+        for (uint32_t y = 0; y < h; ++y) {
+            std::memcpy(outY.data() + static_cast<size_t>(y) * w,
+                        srcY + static_cast<size_t>(y) * mapY.RowPitch, static_cast<size_t>(w) * 2U);
+        }
+        ctx->Unmap(stageY.get(), 0);
+
+        D3D11_TEXTURE2D_DESC uvDesc = yDesc;
+        uvDesc.Width = w / 2U;
+        uvDesc.Height = h / 2U;
+        uvDesc.Format = DXGI_FORMAT_R16G16_UNORM;
+        ComPtr<ID3D11Texture2D> stageUv;
+        if (FAILED(dev->CreateTexture2D(&uvDesc, nullptr, stageUv.put()))) return false;
+        ctx->CopyResource(stageUv.get(), conv.splitUvTexture());
+        D3D11_MAPPED_SUBRESOURCE mapUv{};
+        if (FAILED(ctx->Map(stageUv.get(), 0, D3D11_MAP_READ, 0, &mapUv))) return false;
+        const auto* srcUv = static_cast<const uint8_t*>(mapUv.pData);
+        for (uint32_t y = 0; y < h / 2U; ++y) {
+            std::memcpy(outUv.data() + static_cast<size_t>(y) * w,
+                        srcUv + static_cast<size_t>(y) * mapUv.RowPitch,
+                        static_cast<size_t>(w) * 2U);
+        }
+        ctx->Unmap(stageUv.get(), 0);
+        return true;
+    }
+
+    return false;
+}
+
 ComPtr<ID3D11Texture2D> makeTexture(ID3D11Device* dev, uint32_t w, uint32_t h, DXGI_FORMAT fmt,
                                     const void* initData, uint32_t rowPitch) {
     D3D11_TEXTURE2D_DESC desc{};
@@ -494,6 +574,72 @@ int main() {
                 rgbToBt709Limited(scRgbToSdr({2.5f, 2.5f, 2.5f}, 203.0f, 1000.0f));
             EXPECT(std::abs(static_cast<int>(gpuY[static_cast<size_t>(32U) * W + 32U]) -
                             static_cast<int>(expectedSc.y)) <= 1);
+        }
+
+        // 5b. 10-bit P010 HDR10 BT.2020 PQ shader accuracy against pure CPU reference.
+        TEST("WARP 10-bit P010 HDR10 PQ BT.2020 and scRGB shaders match CPU reference within +/-2");
+        {
+            D3D11Converter p010Conv;
+            const bool p010Ok =
+                p010Conv.initialize(dev.get(), ctx.get(), W, H, errDetail, errCode, true);
+            EXPECT(p010Ok);
+            if (p010Ok) {
+                EXPECT(p010Conv.isP010Output());
+
+                // HDR10 R10G10B10A2 PQ input -> P010 limited BT.2020.
+                const uint32_t pqRed = packR10G10B10A2(0.7518f, 0.2500f, 0.1250f);
+                std::vector<uint32_t> pqPixels(static_cast<size_t>(W) * H, pqRed);
+                auto pqTex = makeTexture(dev.get(), W, H, DXGI_FORMAT_R10G10B10A2_UNORM,
+                                         pqPixels.data(), W * 4U);
+                ConvertRequest req;
+                req.sourceTexture = pqTex.get();
+                req.sourceWidth = W;
+                req.sourceHeight = H;
+                req.colorSpace = CaptureColorSpace::Hdr10PqBt2020;
+                EXPECT(p010Conv.convert(req));
+
+                std::vector<uint16_t> gpuY;
+                std::vector<uint16_t> gpuUv;
+                EXPECT(readbackP010(dev.get(), ctx.get(), p010Conv, gpuY, gpuUv));
+
+                const float qr = static_cast<float>(std::lround(0.7518f * 1023.0f)) / 1023.0f;
+                const float qg = static_cast<float>(std::lround(0.2500f * 1023.0f)) / 1023.0f;
+                const float qb = static_cast<float>(std::lround(0.1250f * 1023.0f)) / 1023.0f;
+                const Yuv10 expectedPq = rgbToBt2020PqLimited10({qr, qg, qb});
+                const auto gotY10 = static_cast<uint16_t>(
+                    static_cast<unsigned>(gpuY[static_cast<size_t>(32U) * W + 32U]) >> 6U);
+                const auto gotU10 = static_cast<uint16_t>(
+                    static_cast<unsigned>(gpuUv[static_cast<size_t>(16U) * W + 32U]) >> 6U);
+                const auto gotV10 = static_cast<uint16_t>(
+                    static_cast<unsigned>(gpuUv[static_cast<size_t>(16U) * W + 33U]) >> 6U);
+                EXPECT(std::abs(static_cast<int>(gotY10) - static_cast<int>(expectedPq.y)) <= 2);
+                EXPECT(std::abs(static_cast<int>(gotU10) - static_cast<int>(expectedPq.u)) <= 2);
+                EXPECT(std::abs(static_cast<int>(gotV10) - static_cast<int>(expectedPq.v)) <= 2);
+
+                // scRGB FP16 (2.5 -> 200 nits) -> P010 BT.2020 PQ.
+                const uint16_t h25 = floatToHalf(2.5f);
+                const uint16_t h1 = floatToHalf(1.0f);
+                std::vector<uint16_t> scPixels(static_cast<size_t>(W) * H * 4U);
+                for (size_t i = 0; i < static_cast<size_t>(W) * H; ++i) {
+                    scPixels[i * 4U + 0U] = h25;
+                    scPixels[i * 4U + 1U] = h25;
+                    scPixels[i * 4U + 2U] = h25;
+                    scPixels[i * 4U + 3U] = h1;
+                }
+                auto scTex = makeTexture(dev.get(), W, H, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                         scPixels.data(), W * 8U);
+                req.sourceTexture = scTex.get();
+                req.colorSpace = CaptureColorSpace::ScRgbLinearFp16;
+                EXPECT(p010Conv.convert(req));
+                EXPECT(readbackP010(dev.get(), ctx.get(), p010Conv, gpuY, gpuUv));
+
+                const Yuv10 expectedSc10 = scRgbToBt2020PqLimited10({2.5f, 2.5f, 2.5f});
+                const auto gotScY10 = static_cast<uint16_t>(
+                    static_cast<unsigned>(gpuY[static_cast<size_t>(32U) * W + 32U]) >> 6U);
+                EXPECT(std::abs(static_cast<int>(gotScY10) - static_cast<int>(expectedSc10.y)) <=
+                       2);
+                p010Conv.shutdown();
+            }
         }
 
         // 6. Real built-in Media Foundation Software H.264 MFT encode on WARP NV12 output.

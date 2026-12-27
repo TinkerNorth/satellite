@@ -33,6 +33,9 @@ std::vector<ScreenNotice> TrayScreen::refresh() {
     const screen::ScreenOverview now = screen_.overview();
     switchWorks_ = now.support.screenSupported;
     switchOn_ = switchWorks_ && now.allowed;
+    physicalMonitorsBlanked_ = now.physicalMonitorsBlanked;
+    canRestoreDisplays_ = now.physicalMonitorsBlanked || now.blankConfirmPending ||
+                          (now.blankPhysicalSupported && now.blankPhysicalEnabled);
     const ScreenSign before =
         std::exchange(sign_, signOf(placeOf(now.picture), placeOf(now.sound)));
     return noticesSince(before, sign_, words_);
@@ -44,7 +47,16 @@ std::vector<std::string> TrayScreen::tooltipRows() const {
     return satellite::tray::tooltipRows(sign_, words_);
 }
 
+std::string TrayScreen::restoreDisplaysItem() const {
+    return satellite::tray::restoreDisplaysItem(canRestoreDisplays_, words_);
+}
+
 std::string TrayScreen::stopItem() const { return satellite::tray::stopItem(sign_, words_); }
+
+void TrayScreen::restorePhysicalDisplays() {
+    static_cast<void>(screen_.restorePhysicalDisplays());
+    screen_.settingsChanged();
+}
 
 void TrayScreen::stopEverything() { screen_.stopShowing(); }
 

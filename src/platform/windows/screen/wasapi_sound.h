@@ -15,6 +15,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -30,6 +31,8 @@ struct WinSoundProbeInfo {
     WinPcmFormat format{};
     bool formatValid = false;
     bool skippedVirtualEndpoint = false;
+    bool dedicatedVirtualSinkPresent = false;
+    double periodMs = 5.0;
 };
 
 class WasapiSoundPort final : public ISoundPort {
@@ -41,6 +44,7 @@ class WasapiSoundPort final : public ISoundPort {
 
     SoundSupport support() override;
     SoundStartResult start(ISoundSink& sink) override;
+    SoundStartResult start(const SoundStart& what, ISoundSink& sink) override;
     void stop() override;
     void setChangeCallback(std::function<void()> changed) override;
 
@@ -48,7 +52,8 @@ class WasapiSoundPort final : public ISoundPort {
     WinSoundProbeInfo probeInfo() const;
 
     // Called from the IMMNotificationClient implementation.
-    void onEndpointNotification(bool defaultOrFormatChanged);
+    void onEndpointNotification(bool defaultOrFormatChanged, LPCWSTR deviceId = nullptr,
+                                bool isDefaultDeviceEvent = false);
 
   private:
     struct StartHandshake {
@@ -62,7 +67,8 @@ class WasapiSoundPort final : public ISoundPort {
     void stopNotifyWatcher();
     void stopCapture();
     void notifyWatcherLoop();
-    void captureLoop(ISoundSink& sink, StartHandshake& handshake);
+    void captureLoop(const SoundStart& what, ISoundSink& sink,
+                     const std::shared_ptr<StartHandshake>& handshake);
     void noteOnce(bool& logged, LogLevel level, const std::string& message);
 
     ILogPort* log_ = nullptr;
@@ -72,13 +78,24 @@ class WasapiSoundPort final : public ISoundPort {
 
     mutable std::mutex probeMtx_;
     WinSoundProbeInfo lastProbe_;
+    std::string activeEndpointId_;
 
     HANDLE notifyStopEvent_ = nullptr;
+    HANDLE bgTaskEvent_ = nullptr;
+    std::atomic<bool> bgArmMute_{false};
+    std::atomic<bool> bgUnmute_{false};
+    std::atomic<bool> bgNotifyChanged_{false};
+    std::atomic<uint64_t> muteArmedUs_{0ULL};
+    std::atomic<bool> muteArmFailed_{false};
     std::thread notifyThread_;
 
     HANDLE captureStopEvent_ = nullptr;
     HANDLE reopenEvent_ = nullptr;
     std::atomic<bool> stopping_{false};
+    std::atomic<bool> recoveredJournalOnStartup_{false};
+    std::atomic<bool> muteBreaksLoopback_{false};
+    std::atomic<SoundStrategy> activeStrategy_{SoundStrategy::LoopbackShared};
+    std::atomic<double> activePeriodMs_{5.0};
     std::thread captureThread_;
     bool eventFallbackLogged_ = false;
 };

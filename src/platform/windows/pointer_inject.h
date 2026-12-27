@@ -22,6 +22,14 @@ struct RelMouseButtonState {
     std::atomic<bool> refusedRun{false};
 };
 
+struct PendingPointerRefusal {
+    std::atomic<bool> pending{false};
+    std::atomic<unsigned> requested{0U};
+    std::atomic<unsigned> injected{0U};
+    std::atomic<unsigned long> error{0UL};
+};
+
+inline PendingPointerRefusal g_pendingPointerRefusal;
 inline std::function<void(const std::string&)> g_pointerInjectDiagnostic;
 
 inline std::string pointerRefusalMessage(unsigned requested, unsigned injected, unsigned long error,
@@ -73,6 +81,18 @@ inline std::string describeForegroundWindowOwner() {
     return owner;
 }
 
+// Invoked on ThreadRole::Maintenance (never on ThreadRole::Pointer) so
+// OpenProcess / GetWindowTextW / string formatting stay off the pointer hot path.
+inline void flushPointerInjectDiagnostic() {
+    if (!g_pendingPointerRefusal.pending.exchange(false, std::memory_order_acq_rel)) return;
+    if (!g_pointerInjectDiagnostic) return;
+    const unsigned requested = g_pendingPointerRefusal.requested.load(std::memory_order_acquire);
+    const unsigned injected = g_pendingPointerRefusal.injected.load(std::memory_order_acquire);
+    const unsigned long error = g_pendingPointerRefusal.error.load(std::memory_order_acquire);
+    g_pointerInjectDiagnostic(
+        pointerRefusalMessage(requested, injected, error, describeForegroundWindowOwner()));
+}
+
 inline INPUT pointerInput(const satellite::PointerEvent& event) {
     INPUT input{};
     input.type = INPUT_MOUSE;
@@ -117,9 +137,12 @@ inline bool injectRelativeMouse(RelMouseButtonState& state, const int dx, const 
         state.refusedRun.store(false, std::memory_order_relaxed);
         return true;
     }
-    if (!state.refusedRun.exchange(true, std::memory_order_relaxed) && g_pointerInjectDiagnostic) {
-        g_pointerInjectDiagnostic(
-            pointerRefusalMessage(requested, injected, error, describeForegroundWindowOwner()));
+    // Defer Win32 foreground-window inspection and logging to Maintenance.
+    if (!state.refusedRun.exchange(true, std::memory_order_relaxed)) {
+        g_pendingPointerRefusal.requested.store(requested, std::memory_order_relaxed);
+        g_pendingPointerRefusal.injected.store(injected, std::memory_order_relaxed);
+        g_pendingPointerRefusal.error.store(error, std::memory_order_relaxed);
+        g_pendingPointerRefusal.pending.store(true, std::memory_order_release);
     }
     return false;
 }

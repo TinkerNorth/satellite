@@ -45,6 +45,8 @@ struct TrayStatusInput {
     // tray-less resident notification / Background portal status (D-93).
     std::string screenDevice;
     std::string soundDevice;
+    // True while physical monitors are blanked for a virtual display session (D-95).
+    bool physicalMonitorsBlanked = false;
 };
 
 inline bool trayHasDistinctSound(const TrayStatusInput& in) {
@@ -60,6 +62,11 @@ inline std::string formatTrayStopScreenLabel(const TrayStatusInput& in) {
     if (!in.screenDevice.empty()) return "Stop showing the screen";
     if (!in.soundDevice.empty()) return "Stop playing the sound";
     return {};
+}
+
+// Menu item label that restores blanked physical monitors immediately (D-95).
+inline std::string formatTrayRestoreDisplaysLabel(const TrayStatusInput& in) {
+    return in.physicalMonitorsBlanked ? "Restore physical displays" : std::string{};
 }
 
 // Status string passed to org.freedesktop.portal.Background SetStatus on Linux

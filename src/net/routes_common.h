@@ -54,7 +54,8 @@ satellite::CatalogBackendTraits catalogBackendTraits();
 // GET /api/server/capabilities: CURRENT dynamic state (the static
 // what-exists layer is /api/catalog). Served by both the admin and the
 // client API servers.
-std::string buildCapabilitiesJson(const HostMediaSupport& media);
+std::string buildCapabilitiesJson(const HostMediaSupport& media,
+                                  const satellite::HostMediaCapabilities* mediaCaps = nullptr);
 
 // The active controller database, or an empty one before it is loaded.
 std::shared_ptr<const satellite::ControllerDbSnapshot>

@@ -16,6 +16,8 @@ struct LinuxOwnedScreenPorts {
     std::unique_ptr<IAppsPort> apps;
     std::unique_ptr<ICastPort> cast;
     std::unique_ptr<IKeepAwakePort> keepAwake;
+    std::unique_ptr<IVirtualDisplayPort> virtualDisplay;
+    std::unique_ptr<IDisplayTopologyPort> topology;
 };
 
 LinuxOwnedScreenPorts makeLinuxScreenPorts(ScreenHostCallbacks callbacks);

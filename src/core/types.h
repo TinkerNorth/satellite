@@ -1197,6 +1197,17 @@ struct Config {
     // always scrubbed from diagnostics.
     std::string screenRestoreToken;
 
+    // D-95 virtual display, HDR10, physical monitor blanking, and sound
+    // strategy preferences. Every key is optional in config.json with safe
+    // backward-compatible defaults.
+    std::string screenDisplayStrategy = "auto";
+    bool screenMatchClientMode = true;
+    std::string screenRefreshMultiplier = "2x";
+    bool screenBlankPhysicalMonitors = false;
+    std::string screenHdrMode = "auto";
+    std::string screenPhysicalDisplayId;
+    std::string screenSoundStrategy = "auto";
+
     // Controller audio (the emulated pad's own mic/speaker endpoints). On by
     // default because a DualSense that presents no audio endpoints is not the
     // pad the game expects. The off switch is not cosmetic: materializing an

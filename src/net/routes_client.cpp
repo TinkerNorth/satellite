@@ -522,8 +522,11 @@ static void deleteControllerRoute(SessionService& svc, const Request& req, Respo
     replyJson(res, jsonDump(ok));
 }
 
-static void capabilitiesRoute(const SessionService& svc, const Request&, Response& res) {
-    replyJson(res, buildCapabilitiesJson(svc.hostMediaSupport()));
+static void capabilitiesRoute(const RouteServices& services, const Request&, Response& res) {
+    std::optional<satellite::HostMediaCapabilities> mediaCaps;
+    if (services.screen != nullptr) mediaCaps = services.screen->hostCapabilities();
+    replyJson(res, buildCapabilitiesJson(services.svc.hostMediaSupport(),
+                                         mediaCaps ? &*mediaCaps : nullptr));
 }
 
 static const char* platformSlug() {
@@ -919,8 +922,9 @@ void registerClientRoutes(httplib::Server& server, const RouteServices& services
         [&svc](const Request& req, Response& res) { deleteControllerRoute(svc, req, res); });
 
     // No auth on the read-only info surface: the client UI renders BEFORE pairing.
-    server.Get("/api/server/capabilities",
-               [&svc](const Request& req, Response& res) { capabilitiesRoute(svc, req, res); });
+    server.Get("/api/server/capabilities", [services](const Request& req, Response& res) {
+        capabilitiesRoute(services, req, res);
+    });
     server.Get("/api/catalog", [&svc, controllerDb](const Request& req, Response& res) {
         catalogRoute(svc, controllerDb, req, res);
     });

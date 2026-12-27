@@ -2,6 +2,7 @@
 #pragma once
 
 #include "core/ports.h"
+#include "core/screen/display_strategy_policy.h"
 #include "core/tracked_mutex.h"
 #include "core/types.h"
 
@@ -36,6 +37,12 @@ class ConfigStore {
     bool allowScreen() const noexcept;
     int udpPort() const noexcept;
     uint16_t screenPort() const noexcept;
+    satellite::screen::DisplayStrategy screenDisplayStrategy() const noexcept;
+    bool screenMatchClientMode() const noexcept;
+    satellite::screen::RefreshMultiplier screenRefreshMultiplier() const noexcept;
+    bool screenBlankPhysicalMonitors() const noexcept;
+    satellite::screen::HdrMode screenHdrMode() const noexcept;
+    satellite::screen::SoundStrategy screenSoundStrategy() const noexcept;
 
     bool flush(std::chrono::milliseconds deadline);
     void stop();
@@ -66,5 +73,14 @@ class ConfigStore {
     std::atomic<bool> allowScreen_{false};
     std::atomic<int> udpPort_{DEFAULT_UDP_PORT};
     std::atomic<uint16_t> screenPort_{static_cast<uint16_t>(DEFAULT_SCREEN_PORT)};
+    std::atomic<satellite::screen::DisplayStrategy> screenDisplayStrategy_{
+        satellite::screen::DisplayStrategy::Auto};
+    std::atomic<bool> screenMatchClientMode_{true};
+    std::atomic<satellite::screen::RefreshMultiplier> screenRefreshMultiplier_{
+        satellite::screen::RefreshMultiplier::X2};
+    std::atomic<bool> screenBlankPhysicalMonitors_{false};
+    std::atomic<satellite::screen::HdrMode> screenHdrMode_{satellite::screen::HdrMode::Auto};
+    std::atomic<satellite::screen::SoundStrategy> screenSoundStrategy_{
+        satellite::screen::SoundStrategy::Auto};
     ChangeCallback onChanged_;
 };

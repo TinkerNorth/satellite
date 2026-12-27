@@ -5,8 +5,18 @@
 #include "app/cast_media_bridge.h"
 #include "cast_loopback.h"
 #include "cast_webrtc_peer.h"
+#include "core/audio/audio_jitter.h"
+#include "core/audio/audio_resampler.h"
+#include "core/screen/bitstream_vui.h"
 #include "screen_host_fixture.h"
 
+#ifdef _WIN32
+#include "platform/windows/screen/win_bitstream.h"
+#elif defined(__linux__)
+#include "platform/linux/screen/linux_bitstream.h"
+#endif
+
+#include <cmath>
 #include <cstdlib>
 #include <new>
 
@@ -363,12 +373,317 @@ void testCastWebRtcFlow() {
     peer.stop();
 }
 
+void testAudioJitterAndResamplerZeroAlloc() {
+    TEST("AudioJitterWindow out-of-order reordering and RationalResampler steady-state chunking "
+         "allocate zero heap bytes");
+    AudioJitterWindow jitter;
+    std::array<uint8_t, 128> pkt{};
+    pkt.fill(0x5A);
+
+    satellite::audio::RationalResampler up32to48;
+    up32to48.configure(32000, 48000, 2);
+    satellite::audio::RationalResampler down48to16;
+    down48to16.configure(48000, 16000, 1);
+
+    std::vector<int16_t> in32(size_t{640} * 2U, 1200);
+    std::vector<int16_t> in48(960, -900);
+    std::vector<int16_t> outStereo;
+    outStereo.reserve(4096);
+    std::vector<int16_t> outMono;
+    outMono.reserve(2048);
+
+    heapCalls = 0;
+    laneThread = LaneThread::Sender;
+    counting = true;
+    // Exercise in-order, out-of-order, gap concealment, and late packets
+    for (uint16_t base = 0; base < 200; base = static_cast<uint16_t>(base + 4)) {
+        (void)jitter.push(static_cast<uint16_t>(base + 1), pkt.data(), pkt.size());
+        (void)jitter.push(base, pkt.data(), pkt.size());
+        (void)jitter.push(static_cast<uint16_t>(base + 3), pkt.data(), pkt.size()); // gap at base+2
+        (void)jitter.push(static_cast<uint16_t>(base + 2), pkt.data(), pkt.size()); // late or fills
+    }
+    for (int i = 0; i < 100; ++i) {
+        outStereo.clear();
+        up32to48.process(in32.data(), 640, outStereo);
+        outMono.clear();
+        down48to16.process(in48.data(), 960, outMono);
+    }
+    counting = false;
+    laneThread = LaneThread::None;
+    EXPECT_TELLING(heapCalls == 0,
+                   heapCalls << " heap calls in AudioJitterWindow/RationalResampler");
+    EXPECT(!outStereo.empty() && !outMono.empty());
+}
+
+void testBitstreamSanitizersZeroAlloc() {
+    TEST("bitstream sanitizers (H.264/HEVC SDR + HDR10 SEI) allocate zero heap bytes");
+    // Build a syntactically valid H.264 SPS (no VUI) and HEVC Main10 SPS (reorder=2)
+    // before enabling heap counting so the hot-path patcher actually parses and
+    // rewrites every SPS + injects HDR10 SEI with zero allocations.
+    struct BitPack {
+        std::vector<bool> bits;
+        void u(uint32_t count, uint64_t val) {
+            for (uint32_t i = count; i > 0U; --i) {
+                bits.push_back(((val >> (i - 1U)) & 1ULL) != 0ULL);
+            }
+        }
+        void ue(uint32_t val) {
+            const uint64_t coded = uint64_t{val} + 1ULL;
+            uint32_t len = 0U;
+            while ((coded >> (len + 1U)) != 0ULL) ++len;
+            u(len, 0U);
+            u(len + 1U, coded);
+        }
+        std::vector<uint8_t> rbsp() const {
+            std::vector<bool> all = bits;
+            all.push_back(true);
+            while (all.size() % 8U != 0U) all.push_back(false);
+            std::vector<uint8_t> bytes(all.size() / 8U, 0U);
+            for (size_t i = 0U; i < all.size(); ++i) {
+                if (all[i]) {
+                    bytes[i / 8U] = static_cast<uint8_t>(bytes[i / 8U] | (1U << (7U - (i % 8U))));
+                }
+            }
+            return bytes;
+        }
+    };
+
+    BitPack h264SpsBits;
+    h264SpsBits.u(8, 100); // High profile
+    h264SpsBits.u(8, 0);
+    h264SpsBits.u(8, 41);
+    h264SpsBits.ue(0); // sps_id
+    h264SpsBits.ue(1); // chroma 4:2:0
+    h264SpsBits.ue(0); // bit_depth_luma_minus8
+    h264SpsBits.ue(0); // bit_depth_chroma_minus8
+    h264SpsBits.u(1, 0);
+    h264SpsBits.u(1, 0);
+    h264SpsBits.ue(4); // log2_max_frame_num_minus4
+    h264SpsBits.ue(0); // poc_type = 0
+    h264SpsBits.ue(4); // log2_max_poc_lsb_minus4
+    h264SpsBits.ue(2); // max_num_ref_frames
+    h264SpsBits.u(1, 0);
+    h264SpsBits.ue(119); // 1920
+    h264SpsBits.ue(67);  // 1088
+    h264SpsBits.u(1, 1); // frame_mbs_only
+    h264SpsBits.u(1, 1); // direct_8x8
+    h264SpsBits.u(1, 0); // crop
+    h264SpsBits.u(1, 0); // vui_present = 0
+    const std::vector<uint8_t> h264Esc = rbspToNal(h264SpsBits.rbsp());
+    std::vector<uint8_t> h264Au = {0x00, 0x00, 0x00, 0x01, 0x67};
+    h264Au.insert(h264Au.end(), h264Esc.begin(), h264Esc.end());
+    const std::array<uint8_t, 20> h264Tail = {
+        0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x38, 0x80, 0x00, 0x00,
+        0x00, 0x01, 0x0C, 0xFF, 0xFF, 0x80, 0x00, 0x00, 0x00, 0x01,
+    };
+    h264Au.insert(h264Au.end(), h264Tail.begin(), h264Tail.end());
+    h264Au.push_back(0x65);
+
+    BitPack hevcSpsBits;
+    hevcSpsBits.u(4, 0); // vps_id
+    hevcSpsBits.u(3, 0); // max_sub_layers_minus1
+    hevcSpsBits.u(1, 1); // temporal_id_nesting
+    hevcSpsBits.u(8, 2); // Main10 profile
+    hevcSpsBits.u(32, 0x20000000U);
+    hevcSpsBits.u(48, 0x900000000000ULL);
+    hevcSpsBits.u(8, 120);
+    hevcSpsBits.ue(0); // sps_id
+    hevcSpsBits.ue(1); // chroma 4:2:0
+    hevcSpsBits.ue(1920);
+    hevcSpsBits.ue(1088);
+    hevcSpsBits.u(1, 0); // crop
+    hevcSpsBits.ue(2);   // 10-bit luma
+    hevcSpsBits.ue(2);   // 10-bit chroma
+    hevcSpsBits.ue(4);   // log2_max_poc_lsb_minus4
+    hevcSpsBits.u(1, 0); // sub_layer_ordering
+    hevcSpsBits.ue(4);   // max_dec_pic_buffering_minus1
+    hevcSpsBits.ue(2);   // max_num_reorder_pics = 2 (must be patched to 0)
+    hevcSpsBits.ue(2);   // max_latency_increase_plus1
+    hevcSpsBits.ue(0);   // log2_min_luma_cb_size_minus3
+    hevcSpsBits.ue(3);
+    hevcSpsBits.ue(0);
+    hevcSpsBits.ue(3);
+    hevcSpsBits.ue(0);
+    hevcSpsBits.ue(0);
+    hevcSpsBits.u(1, 0); // scaling_list
+    hevcSpsBits.u(1, 0); // amp
+    hevcSpsBits.u(1, 0); // sao
+    hevcSpsBits.u(1, 0); // pcm
+    hevcSpsBits.ue(0);   // num_short_term_ref_pic_sets
+    hevcSpsBits.u(1, 0); // long_term_ref_pics
+    hevcSpsBits.u(1, 0); // temporal_mvp
+    hevcSpsBits.u(1, 0); // strong_intra_smoothing
+    hevcSpsBits.u(1, 0); // vui_parameters_present_flag = 0 (will be rewritten to HDR10)
+    hevcSpsBits.u(1, 0); // sps_extension_present_flag
+    const std::vector<uint8_t> hevcEsc = rbspToNal(hevcSpsBits.rbsp());
+    std::vector<uint8_t> hevcAu = {0x00, 0x00, 0x00, 0x01, 0x42, 0x01};
+    hevcAu.insert(hevcAu.end(), hevcEsc.begin(), hevcEsc.end());
+    const std::array<uint8_t, 17> hevcTail = {
+        0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC1, 0x73, 0xD1,
+        0x89, 0x00, 0x00, 0x00, 0x01, 0x4C, 0x01, 0x80,
+    };
+    hevcAu.insert(hevcAu.end(), hevcTail.begin(), hevcTail.end());
+
+    std::vector<uint8_t> outH264;
+    outH264.reserve(4096);
+    std::vector<uint8_t> outHevc;
+    outHevc.reserve(4096);
+
+    NormalizeOptions h264Opts{};
+    h264Opts.codec = VideoCodec::H264;
+    h264Opts.inputFormat = BitstreamFormat::AnnexB;
+    h264Opts.stripAudAndFiller = true;
+    h264Opts.patchSps = true;
+
+    NormalizeOptions hevcHdrOpts{};
+    hevcHdrOpts.codec = VideoCodec::Hevc;
+    hevcHdrOpts.inputFormat = BitstreamFormat::AnnexB;
+    hevcHdrOpts.stripAudAndFiller = true;
+    hevcHdrOpts.patchSps = true;
+    hevcHdrOpts.colorProfile = ColorProfile::Hdr10PqBt2020Limited;
+    hevcHdrOpts.hdr10Metadata = Hdr10MasteringMetadata{};
+
+    heapCalls = 0;
+    laneThread = LaneThread::Sender;
+    counting = true;
+    for (int i = 0; i < 64; ++i) {
+        (void)normalizeAccessUnit(h264Au, h264Opts, outH264);
+        (void)normalizeAccessUnit(hevcAu, hevcHdrOpts, outHevc);
+#ifdef _WIN32
+        (void)sanitizeWindowsAnnexB(VideoCodec::H264, h264Au, outH264);
+        (void)sanitizeWindowsAnnexB(VideoCodec::Hevc, hevcAu, outHevc,
+                                    ColorProfile::Hdr10PqBt2020Limited, Hdr10MasteringMetadata{});
+#elif defined(__linux__)
+        (void)linuxos::sanitizeAnnexB(VideoCodec::H264, h264Au, outH264);
+        (void)linuxos::sanitizeAnnexB(VideoCodec::Hevc, hevcAu, outHevc,
+                                      ColorProfile::Hdr10PqBt2020Limited, Hdr10MasteringMetadata{});
+#endif
+    }
+    counting = false;
+    laneThread = LaneThread::None;
+    EXPECT_TELLING(heapCalls == 0, heapCalls << " heap calls in bitstream sanitizers");
+    EXPECT(!outH264.empty() && !outHevc.empty());
+    // Confirm the SPS was genuinely rewritten (VUI present, zero reorder, HDR10 PQ BT.2020).
+    H264ParameterSets h264Params;
+    EXPECT(extractH264SpsPps(outH264, h264Params));
+    H264SpsInfo h264Info{};
+    EXPECT(inspectH264Sps(h264Params.sps, h264Info));
+    EXPECT(h264Info.vuiPresent && h264Info.maxNumReorderFrames == 0U &&
+           h264Info.colourPrimaries == VUI_COLOUR_BT709);
+
+    HevcSpsInfo hevcInfo{};
+    const auto hevcSlices = splitAnnexBNals(outHevc);
+    bool sawPatchedHevcSps = false;
+    bool sawHdr10Sei = false;
+    for (const NalSlice& sl : hevcSlices) {
+        const auto nal =
+            std::span<const uint8_t>(outHevc).subspan(sl.payloadOffset, sl.payloadSize);
+        if (nal.size() >= 2U) {
+            const uint32_t nalType = (satellite::bits::u32(nal[0]) >> 1U) & 0x3FU;
+            if (nalType == HEVC_NAL_SPS && inspectHevcSps(nal, hevcInfo)) {
+                sawPatchedHevcSps = hevcInfo.allLayersZeroReorder &&
+                                    hevcInfo.colourPrimaries == VUI_COLOUR_BT2020_PRIMARIES &&
+                                    hevcInfo.transferCharacteristics == VUI_TRANSFER_PQ_ST2084;
+            } else if (nalType == HEVC_NAL_PREFIX_SEI) {
+                sawHdr10Sei = true;
+            }
+        }
+    }
+    EXPECT(sawPatchedHevcSps && sawHdr10Sei);
+}
+
+void testRumbleHotStateReduceHapticZeroAlloc() {
+    TEST("RumbleHotState / SessionService::reduceHapticWindow allocates zero heap bytes");
+    struct NoAllocGamepad final : IGamepadPort {
+        bool busOpen = false;
+        bool ensureBusOpen() override {
+            busOpen = true;
+            return true;
+        }
+        bool isBusOpen() const override { return busOpen; }
+        void closeBus() override { busOpen = false; }
+        bool pluginDevice(uint32_t, GamepadIdentity) override { return true; }
+        bool unplugDevice(uint32_t) override { return true; }
+        bool isDevicePlugged(uint32_t) const override { return true; }
+        bool submitReport(uint32_t, const GamepadReport&) override { return true; }
+        void setRumbleCallback(RumbleCallback) override {}
+    };
+    struct NoAllocClient final : IClientPort {
+        std::atomic<uint64_t> rumbles{0};
+        void updateClientAddr(uint32_t, const std::string&, uint16_t) override {}
+        void removeClientAddr(uint32_t) override {}
+        void sendHeartbeatAck(const SessionEndpoint&, bool, uint8_t, uint16_t, uint16_t) override {}
+        void sendSessionClose(const Connection&, uint8_t) override {}
+        void sendRumble(const Connection&, uint8_t, const RumbleReport&) override {
+            rumbles.fetch_add(1, std::memory_order_relaxed);
+        }
+        void sendRumbleEndpoint(const SessionEndpoint&, uint8_t, const RumbleReport&) override {
+            rumbles.fetch_add(1, std::memory_order_relaxed);
+        }
+        void sendLightbar(const Connection&, uint8_t, uint8_t, uint8_t, uint8_t) override {}
+        void sendTriggerEffects(const Connection&, uint8_t, const TriggerEffectsReport&) override {}
+        void sendPlayerLeds(const Connection&, uint8_t, uint8_t) override {}
+        void sendMicLed(const Connection&, uint8_t, uint8_t) override {}
+        void sendPointerRefused(const SessionEndpoint&, uint8_t) override {}
+        void sendSpeakerAudio(const SessionEndpoint&, uint8_t, uint16_t, const uint8_t*,
+                              size_t) override {}
+        void sendHapticAudio(const SessionEndpoint&, uint8_t, uint16_t, const uint8_t*,
+                             size_t) override {}
+    };
+    struct NullLog final : ILogPort {
+        void logMsg(LogLevel, const std::string&, const std::string&) override {}
+    };
+
+    NoAllocGamepad pad;
+    NoAllocClient client;
+    NullLog log;
+    SessionService svc(pad, client, log);
+    CryptoKey pairingKey{};
+    pairingKey.fill(0x2A);
+    ControllerDescriptor desc;
+    desc.ctrlIdx = 0;
+    desc.type = CONTROLLER_TYPE_XBOX;
+    desc.caps = CAP_RUMBLE;
+    const SessionUpsertResult res = svc.upsertSession("hot-rumble-dev", "Hot", "127.0.0.1",
+                                                      pairingKey, {desc}, false, 5, false);
+    EXPECT(res.ok);
+    const auto snap = svc.getConnectionsSnapshot();
+    EXPECT(!snap.connections.empty() && !snap.connections[0].controllers.empty());
+    const uint32_t serial = snap.connections[0].controllers[0].serial;
+
+    constexpr size_t HAPTIC_SAMPLES =
+        static_cast<size_t>(AUDIO_FRAME_SAMPLES) * static_cast<size_t>(AUDIO_HAPTIC_CHANNELS);
+    std::array<int16_t, HAPTIC_SAMPLES> loud{};
+    std::array<int16_t, HAPTIC_SAMPLES> silent{};
+    for (int i = 0; i < AUDIO_FRAME_SAMPLES; ++i) {
+        const double phase = 2.0 * 3.141592653589793 * 120.0 * static_cast<double>(i) / 48000.0;
+        const auto sample = static_cast<int16_t>(24000.0 * std::sin(phase));
+        loud[static_cast<size_t>(i) * 2U] = sample;
+        loud[static_cast<size_t>(i) * 2U + 1U] = sample;
+    }
+
+    heapCalls = 0;
+    laneThread = LaneThread::Sender;
+    counting = true;
+    for (uint32_t i = 0U; i < 64U; ++i) {
+        const int16_t* pcm = ((i & 1U) == 0U) ? loud.data() : silent.data();
+        (void)svc.handleHapticAudioFromBackend(serial, pcm, AUDIO_FRAME_SAMPLES);
+    }
+    counting = false;
+    laneThread = LaneThread::None;
+    EXPECT_TELLING(heapCalls == 0, heapCalls << " heap calls in reduceHapticWindow/RumbleHotState");
+    EXPECT(client.rumbles.load(std::memory_order_relaxed) >= 64U);
+}
+
 } // namespace
 
 int main() {
     if (sodium_init() < 0 || !netInit()) return 1;
     return satellite::test::runMain("test_screen_hot_threads", [] {
         testTheCount();
+        testAudioJitterAndResamplerZeroAlloc();
+        testBitstreamSanitizersZeroAlloc();
+        testRumbleHotStateReduceHapticZeroAlloc();
         testFullFlow();
         testCastWebRtcFlow();
     });

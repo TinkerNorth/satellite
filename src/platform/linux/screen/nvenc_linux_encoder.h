@@ -22,6 +22,9 @@ struct NvencProbeInfo {
     std::string gpuName;
     bool supportsH264 = false;
     bool supportsHevc = false;
+    bool supportsHevcMain10 = false;
+    bool supportsAv1_10Bit = false;
+    uint32_t maxLtrFrames = 0;
     uint32_t maxWidth = 4096;
     uint32_t maxHeight = 4096;
 };
@@ -43,7 +46,7 @@ class NvencLinuxEncoder final : public ILinuxVideoEncoder {
     // PipeWire delivers tiled BGRx DMA-BUFs on Wayland; request mappable
     // MemFd/MemPtr buffers so NVENC never receives an unmappable tiled surface.
     bool supportsDmaBuf() const noexcept override { return false; }
-    uint32_t maxReferenceDistance() const noexcept override { return 1; }
+    uint32_t maxReferenceDistance() const noexcept override;
 
   private:
     struct Impl;

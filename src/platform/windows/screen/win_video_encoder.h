@@ -7,6 +7,7 @@
 #ifdef _WIN32
 
 #include "core/screen/stream_params.h"
+#include "core/screen/win_color_math.h"
 #include "core/screen/win_picture_policy.h"
 
 #include <d3d11.h>
@@ -24,9 +25,13 @@ struct WinEncoderConfig {
     uint32_t fps = 60;
     uint64_t bitsPerSecond = 0;
     uint32_t maxFrameBytes = 0;
+    bool hdr10 = false;
+    Hdr10MasteringMetadata hdr10Metadata{};
+    bool enableLtr = true;
     ID3D11Device* device = nullptr;
     ID3D11DeviceContext* context = nullptr;
-    // Persistent NV12 GPU surface owned by D3D11Converter (null when using split R8/R8G8 fallback).
+    // Persistent NV12 (8-bit SDR) or P010 (10-bit HDR10) GPU surface owned by D3D11Converter
+    // (null when using split R8/R8G8 or R16/R16G16 fallback).
     ID3D11Texture2D* nv12Texture = nullptr;
     ID3D11Texture2D* splitYTexture = nullptr;
     ID3D11Texture2D* splitUvTexture = nullptr;
@@ -39,7 +44,10 @@ struct WinEncodeInput {
     ID3D11Texture2D* nv12Texture = nullptr;
     ID3D11Texture2D* splitYTexture = nullptr;
     ID3D11Texture2D* splitUvTexture = nullptr;
+    uint32_t frame = 0;
+    uint32_t refFrame = 0;
     bool forceKeyframe = false;
+    bool isRepair = false;
     bool isAgain = false;
     uint64_t bitsPerSecond = 0;
     uint32_t targetBytes = 0;
@@ -50,6 +58,7 @@ enum class WinEncodeStatus : uint8_t {
     Ok,
     LeftOut,
     Empty,
+    CannotPredict,
     Failed,
 };
 
@@ -66,6 +75,8 @@ class IWinVideoEncoder {
     virtual ~IWinVideoEncoder() = default;
 
     virtual WinEncoderBackend backend() const noexcept = 0;
+    virtual uint32_t maxReferenceDistance() const noexcept { return 1U; }
+    virtual bool isHdr10() const noexcept { return false; }
     virtual bool initialize(const WinEncoderConfig& cfg, std::string& errorDetail,
                             int64_t& errorCode) = 0;
     virtual WinEncodeOutput encode(const WinEncodeInput& in) = 0;

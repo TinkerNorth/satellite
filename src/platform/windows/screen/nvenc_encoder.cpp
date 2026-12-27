@@ -178,6 +178,12 @@ WinEncoderProbeResult probeNvencEncoder(const WinAdapterInfo& adapter, ID3D11Dev
                 enc.codec = codec;
                 enc.maxWidth = static_cast<uint32_t>(maxW);
                 enc.maxHeight = static_cast<uint32_t>(maxH);
+                if (codec == VideoCodec::Hevc) {
+                    int cap10 = 0;
+                    enc.hdr10 = queryEncodeCap(api, encoder, guid, NV_ENC_CAPS_SUPPORT_10BIT_ENCODE,
+                                               cap10) &&
+                                cap10 != 0;
+                }
                 out.codecs[out.codecCount++] = enc;
             };
             addCodec(VideoCodec::H264, NV_ENC_CODEC_H264_GUID);
@@ -218,6 +224,8 @@ bool NvencEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDet
     device_.reset(cfg.device);
     device_->AddRef();
     codec_ = cfg.codec;
+    hdr10_ = cfg.hdr10 && (codec_ == VideoCodec::Hevc);
+    hdr10Metadata_ = cfg.hdr10Metadata;
     encodeGuid_ = (codec_ == VideoCodec::Hevc) ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
     width_ = cfg.width;
     height_ = cfg.height;
@@ -225,6 +233,11 @@ bool NvencEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDet
     currentBitrate_ = clampBitrate32(cfg.bitsPerSecond);
     currentMaxBytes_ = cfg.maxFrameBytes;
     frameIndex_ = 0;
+    ltrEnabled_ = false;
+    ltrSlotCount_ = 0U;
+    nextLtrSlot_ = 0U;
+    framesSinceLtrMark_ = 0U;
+    ltrSlots_ = {};
     needFirstKeyframe_ = true;
 
     NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS openParams{};
@@ -241,10 +254,38 @@ bool NvencEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDet
         return false;
     }
 
+    if (hdr10_) {
+        int cap10 = 0;
+        if (!queryEncodeCap(api_, encoder_, encodeGuid_, NV_ENC_CAPS_SUPPORT_10BIT_ENCODE, cap10) ||
+            cap10 == 0) {
+            errorCode = static_cast<int64_t>(NV_ENC_ERR_UNSUPPORTED_PARAM);
+            errorDetail = "NVIDIA GPU does not support 10-bit HEVC Main10 encoding";
+            shutdown();
+            return false;
+        }
+    }
+
     int dynBitrateCap = 0;
     supportsDynBitrate_ = queryEncodeCap(api_, encoder_, encodeGuid_,
                                          NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE, dynBitrateCap) &&
                           dynBitrateCap != 0;
+
+    if (cfg.enableLtr) {
+        int maxLtr = 0;
+        if (queryEncodeCap(api_, encoder_, encodeGuid_, NV_ENC_CAPS_NUM_MAX_LTR_FRAMES, maxLtr) &&
+            maxLtr >= 2) {
+            ltrEnabled_ = true;
+            ltrSlotCount_ =
+                static_cast<uint32_t>(std::min<int>(maxLtr, static_cast<int>(MAX_LTR_SLOTS)));
+        }
+    }
+
+    // High-throughput dual-strip encoding on NVENC 12.2+ multi-NVENC GPUs (Ada/Blackwell)
+    // at >= 950 Mpixel/s (e.g. 4K@120Hz) to halve frame encode time while keeping API 11.1 ABI
+    // clean.
+    const uint64_t pixelsPerSec = static_cast<uint64_t>(width_) * static_cast<uint64_t>(height_) *
+                                  static_cast<uint64_t>(fps_);
+    const bool dualStripEncode = (maxVer >= ((12U << 4U) | 2U)) && (pixelsPerSec >= 950'000'000ULL);
 
     NV_ENC_PRESET_CONFIG presetCfg;
     std::memset(&presetCfg, 0, sizeof(presetCfg));
@@ -282,15 +323,20 @@ bool NvencEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDet
         encodeConfig_.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
         auto& h = encodeConfig_.encodeCodecConfig.h264Config;
         h.idrPeriod = NVENC_INFINITE_GOPLENGTH;
-        h.maxNumRefFrames = 1;
+        h.maxNumRefFrames = ltrEnabled_ ? 5U : 1U;
+        if (ltrEnabled_) {
+            h.enableLTR = 1U;
+            h.ltrTrustMode = 0U;
+            h.ltrNumFrames = ltrSlotCount_;
+        }
         h.repeatSPSPPS = 1;
         h.disableSPSPPS = 0;
         h.enableFillerDataInsertion = 0;
         h.outputPictureTimingSEI = 0;
         h.outputBufferingPeriodSEI = 0;
         h.outputAUD = 0;
-        h.sliceMode = 0;
-        h.sliceModeData = 0;
+        h.sliceMode = dualStripEncode ? 3U : 0U;
+        h.sliceModeData = dualStripEncode ? 2U : 0U;
         h.chromaFormatIDC = 1;
         h.h264VUIParameters.videoSignalTypePresentFlag = 1;
         h.h264VUIParameters.videoFormat = 5;        // unspecified
@@ -304,27 +350,35 @@ bool NvencEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDet
         h.h264VUIParameters.chromaSampleLocationBot = 0;
         h.h264VUIParameters.bitstreamRestrictionFlag = 1;
     } else {
-        encodeConfig_.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
+        encodeConfig_.profileGUID =
+            hdr10_ ? NV_ENC_HEVC_PROFILE_MAIN10_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
         auto& h = encodeConfig_.encodeCodecConfig.hevcConfig;
         h.idrPeriod = NVENC_INFINITE_GOPLENGTH;
-        h.maxNumRefFramesInDPB = 1;
+        h.maxNumRefFramesInDPB = ltrEnabled_ ? 5U : 1U;
+        if (ltrEnabled_) {
+            h.enableLTR = 1U;
+            h.ltrTrustMode = 0U;
+            h.ltrNumFrames = ltrSlotCount_;
+        }
         h.repeatSPSPPS = 1;
         h.disableSPSPPS = 0;
         h.enableFillerDataInsertion = 0;
         h.outputPictureTimingSEI = 0;
         h.outputBufferingPeriodSEI = 0;
         h.outputAUD = 0;
-        h.sliceMode = 0;
-        h.sliceModeData = 0;
+        h.sliceMode = dualStripEncode ? 3U : 0U;
+        h.sliceModeData = dualStripEncode ? 2U : 0U;
         h.chromaFormatIDC = 1;
-        h.pixelBitDepthMinus8 = 0;
+        h.pixelBitDepthMinus8 = hdr10_ ? 2U : 0U;
         h.hevcVUIParameters.videoSignalTypePresentFlag = 1;
         h.hevcVUIParameters.videoFormat = 5;
         h.hevcVUIParameters.videoFullRangeFlag = 0;
         h.hevcVUIParameters.colourDescriptionPresentFlag = 1;
-        h.hevcVUIParameters.colourPrimaries = 1;
-        h.hevcVUIParameters.transferCharacteristics = 1;
-        h.hevcVUIParameters.colourMatrix = 1;
+        h.hevcVUIParameters.colourPrimaries =
+            hdr10_ ? VUI_COLOUR_BT2020_PRIMARIES : VUI_COLOUR_BT709;
+        h.hevcVUIParameters.transferCharacteristics =
+            hdr10_ ? VUI_TRANSFER_PQ_ST2084 : VUI_COLOUR_BT709;
+        h.hevcVUIParameters.colourMatrix = hdr10_ ? VUI_MATRIX_BT2020_NCL : VUI_COLOUR_BT709;
         h.hevcVUIParameters.chromaSampleLocationFlag = 1;
         h.hevcVUIParameters.chromaSampleLocationTop = 0;
         h.hevcVUIParameters.chromaSampleLocationBot = 0;
@@ -373,6 +427,9 @@ bool NvencEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDet
         return false;
     }
 
+    const size_t reserveBytes =
+        std::max<size_t>(static_cast<size_t>(width_) * height_ * 2U, size_t{2} * 1024U * 1024U);
+    sanitizedBuf_.reserve(reserveBytes);
     return true;
 }
 
@@ -393,7 +450,7 @@ bool NvencEncoder::ensureRegisteredSurface(ID3D11Texture2D* texture, std::string
     reg.height = height_;
     reg.pitch = 0;
     reg.resourceToRegister = texture;
-    reg.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
+    reg.bufferFormat = hdr10_ ? NV_ENC_BUFFER_FORMAT_YUV420_10BIT : NV_ENC_BUFFER_FORMAT_NV12;
     reg.bufferUsage = NV_ENC_INPUT_IMAGE;
 
     const NVENCSTATUS st = api_.nvEncRegisterResource(encoder_, &reg);
@@ -445,6 +502,14 @@ bool NvencEncoder::reconfigureBitrate(uint64_t bitsPerSecond, uint32_t maxFrameB
     return false;
 }
 
+int NvencEncoder::findLtrSlotForFrame(uint32_t refFrame) const noexcept {
+    if (!ltrEnabled_ || refFrame == 0U) return -1;
+    for (uint32_t i = 0U; i < ltrSlotCount_; ++i) {
+        if (ltrSlots_[i].valid && ltrSlots_[i].frame == refFrame) { return static_cast<int>(i); }
+    }
+    return -1;
+}
+
 WinEncodeOutput NvencEncoder::encode(const WinEncodeInput& in) {
     WinEncodeOutput out;
     if (encoder_ == nullptr || bitstreamBuf_ == nullptr) {
@@ -452,6 +517,15 @@ WinEncodeOutput NvencEncoder::encode(const WinEncodeInput& in) {
         out.errorDetail = "NVENC encoder not initialized";
         out.errorCode = E_UNEXPECTED;
         return out;
+    }
+
+    int repairLtrSlot = -1;
+    if (in.isRepair && !in.forceKeyframe) {
+        repairLtrSlot = findLtrSlotForFrame(in.refFrame);
+        if (repairLtrSlot < 0) {
+            out.status = WinEncodeStatus::CannotPredict;
+            return out;
+        }
     }
 
     if (!ensureRegisteredSurface(in.nv12Texture, out.errorDetail, out.errorCode)) {
@@ -476,21 +550,62 @@ WinEncodeOutput NvencEncoder::encode(const WinEncodeInput& in) {
     }
 
     const bool keyframe = in.forceKeyframe || needFirstKeyframe_;
+    const uint64_t picTimestamp = frameIndex_;
     NV_ENC_PIC_PARAMS pic;
     std::memset(&pic, 0, sizeof(pic));
     pic.version = NV_ENC_PIC_PARAMS_VER;
     pic.inputWidth = width_;
     pic.inputHeight = height_;
     pic.inputPitch = width_;
-    pic.encodePicFlags = keyframe ? (NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS) : 0U;
+    pic.encodePicFlags = keyframe ? (static_cast<uint32_t>(NV_ENC_PIC_FLAG_FORCEIDR) |
+                                     static_cast<uint32_t>(NV_ENC_PIC_FLAG_OUTPUT_SPSPPS))
+                                  : 0U;
     pic.frameIdx = static_cast<uint32_t>(frameIndex_);
-    pic.inputTimeStamp = frameIndex_;
+    pic.inputTimeStamp = picTimestamp;
     pic.inputDuration = 1;
     pic.inputBuffer = map.mappedResource;
     pic.outputBitstream = bitstreamBuf_;
     pic.bufferFmt = map.mappedBufferFmt;
     pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
     pic.pictureType = keyframe ? NV_ENC_PIC_TYPE_IDR : NV_ENC_PIC_TYPE_P;
+
+    bool markedLtrThisFrame = false;
+    uint32_t markedSlotIdx = 0U;
+    if (ltrEnabled_) {
+        if (keyframe) {
+            ltrSlots_ = {};
+            nextLtrSlot_ = 0U;
+            framesSinceLtrMark_ = 0U;
+        }
+        const bool shouldMarkLtr = !in.isAgain && in.frame != 0U &&
+                                   (keyframe || repairLtrSlot >= 0 || framesSinceLtrMark_ >= 8U);
+        if (repairLtrSlot >= 0) {
+            // Invalidate any short-term frames newer than the client-acknowledged LTR anchor.
+            if (api_.nvEncInvalidateRefFrames != nullptr) {
+                (void)api_.nvEncInvalidateRefFrames(
+                    encoder_, ltrSlots_[static_cast<size_t>(repairLtrSlot)].timestamp + 1ULL);
+            }
+            const uint32_t useMask = 1U << static_cast<uint32_t>(repairLtrSlot);
+            if (codec_ == VideoCodec::H264) {
+                pic.codecPicParams.h264PicParams.ltrUseFrames = 1U;
+                pic.codecPicParams.h264PicParams.ltrUseFrameBitmap = useMask;
+            } else {
+                pic.codecPicParams.hevcPicParams.ltrUseFrames = 1U;
+                pic.codecPicParams.hevcPicParams.ltrUseFrameBitmap = useMask;
+            }
+        }
+        if (shouldMarkLtr && ltrSlotCount_ > 0U) {
+            markedLtrThisFrame = true;
+            markedSlotIdx = nextLtrSlot_ % ltrSlotCount_;
+            if (codec_ == VideoCodec::H264) {
+                pic.codecPicParams.h264PicParams.ltrMarkFrame = 1U;
+                pic.codecPicParams.h264PicParams.ltrMarkFrameIdx = markedSlotIdx;
+            } else {
+                pic.codecPicParams.hevcPicParams.ltrMarkFrame = 1U;
+                pic.codecPicParams.hevcPicParams.ltrMarkFrameIdx = markedSlotIdx;
+            }
+        }
+    }
     ++frameIndex_;
 
     st = api_.nvEncEncodePicture(encoder_, &pic);
@@ -527,9 +642,20 @@ WinEncodeOutput NvencEncoder::encode(const WinEncodeInput& in) {
     }
 
     if (!raw.empty()) {
-        out.annexB = sanitizeWindowsAnnexB(codec_, raw, sanitizedBuf_);
+        const ColorProfile profile =
+            hdr10_ ? ColorProfile::Hdr10PqBt2020Limited : ColorProfile::SdrBt709Limited;
+        const std::optional<Hdr10MasteringMetadata> meta =
+            hdr10_ ? std::optional<Hdr10MasteringMetadata>(hdr10Metadata_) : std::nullopt;
+        out.annexB = sanitizeWindowsAnnexB(codec_, raw, sanitizedBuf_, profile, meta);
         out.status = out.annexB.empty() ? WinEncodeStatus::Empty : WinEncodeStatus::Ok;
         needFirstKeyframe_ = false;
+        if (markedLtrThisFrame && out.status == WinEncodeStatus::Ok) {
+            ltrSlots_[markedSlotIdx] = {true, in.frame, picTimestamp};
+            nextLtrSlot_ = (markedSlotIdx + 1U) % ltrSlotCount_;
+            framesSinceLtrMark_ = 0U;
+        } else if (ltrEnabled_) {
+            ++framesSinceLtrMark_;
+        }
     } else {
         out.status = WinEncodeStatus::Empty;
     }

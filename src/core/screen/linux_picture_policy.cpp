@@ -78,16 +78,17 @@ std::string formatHardwareEncoderName(std::string_view gpuName, std::string_view
 }
 
 void addCodecEntries(LinuxEncoderDecision& out, bool hasHevc, bool hasH264, uint32_t maxW,
-                     uint32_t maxH) noexcept {
+                     uint32_t maxH, bool hevcHdr10 = false) noexcept {
     const uint32_t w = evenOrDefault(maxW, DEFAULT_HW_MAX_WIDTH);
     const uint32_t h = evenOrDefault(maxH, DEFAULT_HW_MAX_HEIGHT);
     out.encoderCount = 0;
     if (hasHevc && out.encoderCount < HostScreen::MAX_ENCODERS) {
-        out.encoders[out.encoderCount++] = {VideoCodec::Hevc, w, h};
+        out.encoders[out.encoderCount++] = {VideoCodec::Hevc, w, h, hevcHdr10};
     }
     if (hasH264 && out.encoderCount < HostScreen::MAX_ENCODERS) {
-        out.encoders[out.encoderCount++] = {VideoCodec::H264, w, h};
+        out.encoders[out.encoderCount++] = {VideoCodec::H264, w, h, false};
     }
+    out.hdr10Supported = hasHevc && hevcHdr10;
 }
 
 int scoreVaapiNode(const LinuxRenderNodeProbe& node) noexcept {
@@ -215,7 +216,7 @@ LinuxEncoderDecision selectLinuxEncoder(const LinuxEncoderInventory& inventory) 
         out.reason = PictureReason::None;
         out.encoderName = formatHardwareEncoderName(inventory.nvencGpuName, "NVENC");
         addCodecEntries(out, inventory.nvencHevc, inventory.nvencH264, inventory.nvencMaxWidth,
-                        inventory.nvencMaxHeight);
+                        inventory.nvencMaxHeight, inventory.nvencHdr10);
         out.maxReferenceDistance = 1;
         return out;
     }
@@ -236,7 +237,8 @@ LinuxEncoderDecision selectLinuxEncoder(const LinuxEncoderInventory& inventory) 
         out.selectedDevicePath = bestVaapi->devicePath;
         out.encoderName = formatHardwareEncoderName(bestVaapi->gpuName, "VA-API");
         addCodecEntries(out, bestVaapi->vaapiHasHevcEncode, bestVaapi->vaapiHasH264Encode,
-                        bestVaapi->maxWidth, bestVaapi->maxHeight);
+                        bestVaapi->maxWidth, bestVaapi->maxHeight,
+                        bestVaapi->vaapiHasHevcMain10Encode);
         out.maxReferenceDistance = 1;
         return out;
     }
@@ -286,6 +288,8 @@ LinuxPictureDecision evaluateLinuxPictureSupport(const LinuxSessionProbe& sessio
     support.fedoraStockMesa = out.encoder.fedoraStockMesaDetected;
     support.canChooseScreen = out.capture.canPromptInteractive;
     support.maxReferenceDistance = out.encoder.maxReferenceDistance;
+    support.hdr10Supported = out.encoder.hdr10Supported;
+    support.screen.hdr10 = out.encoder.hdr10Supported;
     support.screen.encoderCount = out.encoder.encoderCount;
     support.screen.encoders = out.encoder.encoders;
 

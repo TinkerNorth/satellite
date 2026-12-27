@@ -62,6 +62,13 @@ class PortalPipeWireCapture final : public ILinuxCapture {
     void setPreferDmaBuf(bool prefer) noexcept { preferDmaBuf_ = prefer; }
 
     PictureStartResult start(const CaptureCallbacks& callbacks) override;
+
+    // Connects directly to a PipeWire ScreenCast node ID created by a
+    // compositor virtual display (KWin StreamVirtualOutput / Mutter RecordVirtual)
+    // without opening an xdg-desktop-portal session.
+    PictureStartResult startWithDirectNode(uint32_t nodeId, uint32_t hintWidth, uint32_t hintHeight,
+                                           const CaptureCallbacks& callbacks);
+    void stopProduction() override;
     void stop() override;
 
   private:

@@ -1,5 +1,8 @@
 ﻿let settingsSavedConfig = {
   udpPort: 9876, screenPort: 9880, allowScreen: false, autoStart: false, allowMouseControl: true, discoveryBroadcast: true,
+  screenDisplayStrategy: 'auto', screenMatchClientMode: true, screenRefreshMultiplier: '2x',
+  screenBlankPhysicalMonitors: false, screenHdrMode: 'auto', screenPhysicalDisplayId: '',
+  screenSoundStrategy: 'auto',
   controllerAudio: true, controllerAudioMic: true, controllerAudioSpeaker: true,
   controllerAudioHaptics: true, controllerAudioKeepDefaultDevice: true,
   crashReporting: false,
@@ -144,6 +147,34 @@ async function settingsSaveImmediateToggle(el, savedKey, postKey, opts = {}) {
   if (opts.refreshCrashStatus) {
     await settingsRefreshCrashStatus();
   }
+  if (opts.refreshScreen && typeof refreshScreenOverview === 'function') {
+    await refreshScreenOverview();
+  }
+}
+
+async function settingsSaveImmediateSelect(el, savedKey, postKey) {
+  if (!el) return;
+  const nextVal = el.value;
+  el.disabled = true;
+  el.setAttribute('aria-busy', 'true');
+  const payload = {};
+  payload[postKey] = nextVal;
+  const res = await apiPostQuiet('/api/config', payload, 5000);
+  el.disabled = false;
+  el.removeAttribute('aria-busy');
+
+  const rejected = Boolean(res.data && res.data[postKey + 'Rejected']);
+  if (!res.ok || rejected) {
+    el.value = settingsSavedConfig[savedKey];
+    if (typeof showToast === 'function') {
+      showToast(res.status === 0 ? t('settings.save.unreachable') : t('settings.toast.failed'), 'error');
+    }
+    return;
+  }
+
+  settingsSavedConfig[savedKey] = nextVal;
+  if (typeof showToast === 'function') showToast(t('settings.toast.saved'), 'ok');
+  if (typeof refreshScreenOverview === 'function') await refreshScreenOverview();
 }
 
 async function settingsRefreshCrashStatus() {
@@ -227,6 +258,36 @@ function wireSettingsListenersOnce() {
   document.getElementById('settings-btnScreenCheck').addEventListener('click', checkScreen);
   document.getElementById('settings-screen-lines').addEventListener('click', handleScreenLineClick);
 
+  [
+    'screenDisplayStrategy',
+    'screenPhysicalDisplayId',
+    'screenRefreshMultiplier',
+    'screenHdrMode',
+    'screenSoundStrategy',
+  ].forEach((k) => {
+    const sel = document.getElementById('settings-' + k);
+    if (sel) sel.addEventListener('change', () => settingsSaveImmediateSelect(sel, k, k));
+  });
+
+  const matchClientEl = document.getElementById('settings-screenMatchClientMode');
+  if (matchClientEl) {
+    matchClientEl.addEventListener('change', () =>
+      settingsSaveImmediateToggle(matchClientEl, 'screenMatchClientMode', 'screenMatchClientMode', {
+        refreshScreen: true,
+      }));
+  }
+
+  const blankMonitorsEl = document.getElementById('settings-screenBlankPhysicalMonitors');
+  if (blankMonitorsEl) {
+    blankMonitorsEl.addEventListener('change', () =>
+      settingsSaveImmediateToggle(
+        blankMonitorsEl, 'screenBlankPhysicalMonitors', 'screenBlankPhysicalMonitors', {
+          refreshScreen: true,
+        }));
+  }
+
+  if (typeof wireBlankConfirmButtonsOnce === 'function') wireBlankConfirmButtonsOnce();
+
   const cdbToggle = document.getElementById('settings-controllerDbUpdates');
   if (cdbToggle) cdbToggle.addEventListener('change', controllerDbToggle);
 
@@ -308,6 +369,27 @@ async function initSettings() {
     });
     settingsSavedConfig.autoStart = d.autoStart;
     settingsSavedConfig.allowMouseControl = d.allowMouseControl !== false;
+    if (typeof d.screenDisplayStrategy === 'string') {
+      settingsSavedConfig.screenDisplayStrategy = d.screenDisplayStrategy;
+    }
+    if (typeof d.screenMatchClientMode === 'boolean') {
+      settingsSavedConfig.screenMatchClientMode = d.screenMatchClientMode;
+    }
+    if (typeof d.screenRefreshMultiplier === 'string') {
+      settingsSavedConfig.screenRefreshMultiplier = d.screenRefreshMultiplier;
+    }
+    if (typeof d.screenBlankPhysicalMonitors === 'boolean') {
+      settingsSavedConfig.screenBlankPhysicalMonitors = d.screenBlankPhysicalMonitors;
+    }
+    if (typeof d.screenHdrMode === 'string') {
+      settingsSavedConfig.screenHdrMode = d.screenHdrMode;
+    }
+    if (typeof d.screenPhysicalDisplayId === 'string') {
+      settingsSavedConfig.screenPhysicalDisplayId = d.screenPhysicalDisplayId;
+    }
+    if (typeof d.screenSoundStrategy === 'string') {
+      settingsSavedConfig.screenSoundStrategy = d.screenSoundStrategy;
+    }
     // Absent key (pre-1.6 server) defaults to on, matching the config default.
     settingsSavedConfig.discoveryBroadcast = d.discoveryBroadcastEnabled !== false;
     // Same rule for a server that predates controller audio: absent is on.
@@ -340,6 +422,9 @@ async function initSettings() {
   } catch (e) { /* ignore */ }
 
   Object.keys(SETTINGS_PORTS).forEach(settingsUndoPort);
+  if (!lastScreen && typeof refreshScreenOverview === 'function') {
+    await refreshScreenOverview();
+  }
   renderScreenCard();
 
   // "Start with Windows" reads odd on Mac/Linux, so adapt the label per OS.
@@ -347,6 +432,7 @@ async function initSettings() {
     const vr = await fetch('/api/version');
     if (vr.ok) {
       const v = await vr.json();
+      if (typeof setScreenHostPlatform === 'function') setScreenHostPlatform(v.platformId || '');
       const lbl = document.getElementById('settings-autoStart-label');
       if (lbl) {
         switch (v.platformId) {
@@ -448,7 +534,10 @@ function settingsRenderCrashReportingHint(active, wanted) {
 if (typeof registerView === 'function') {
   registerView('view-settings', {
     enter: initSettings,
-    leave: () => setScreenCheckResult(''),
+    leave: () => {
+      setScreenCheckResult('');
+      setText('settings-screen-restore-status', '');
+    },
     canLeave: () => !settingsAnyPortDirty(),
     discard: () => Object.keys(SETTINGS_PORTS).forEach(settingsUndoPort),
   });

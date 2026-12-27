@@ -63,7 +63,11 @@ internal sealed unsafe class AudioBridge : IDisposable
     private readonly uint _serial;
     private readonly HMAudioOutput _output;
     private readonly HMMicrophoneInput _microphone;
-    private readonly object _speakerLock = new();
+    // Lock-free callback lifecycle guard: OnOutputFrames runs on the single
+    // SDK audio pump thread, and Dispose drains any active callback before
+    // unmapping the shared views (zero Monitor lock at 1 kHz).
+    private int _activeCallbacks;
+    private int _disposedFlag;
 
     private MemoryMappedFile? _speakerMap;
     private MemoryMappedFile? _hapticMap;
@@ -101,8 +105,6 @@ internal sealed unsafe class AudioBridge : IDisposable
     private ulong _hapticEventHandle;
     private ulong _micHandle;
     private ulong _micEventHandle;
-
-    private volatile bool _disposed;
 
     private AudioBridge(uint serial, HMUsbAudio audio)
     {
@@ -206,6 +208,13 @@ internal sealed unsafe class AudioBridge : IDisposable
             }
         }
 
+        // Pre-size mic byte staging buffer for the endpoint's exact channel count
+        // so SubmitMic never allocates on the hot path.
+        int micChannels = Math.Max(1, _microphone.Channels);
+        int micCapacityBytes = SlotSampleCapacity * micChannels * 2;
+        if (_micBytes.Length < micCapacityBytes)
+            _micBytes = new byte[micCapacityBytes];
+
         _output.FramesReceived += OnOutputFrames;
 
         // Background so a wedged drain can never hold the process open, and
@@ -255,16 +264,17 @@ internal sealed unsafe class AudioBridge : IDisposable
     // audio pump thread.
     private void OnOutputFrames(HMAudioOutput source, ReadOnlyMemory<byte> pcm)
     {
-        if (_disposed) return;
+        if (Volatile.Read(ref _disposedFlag) != 0) return;
         int channels = source.Channels;
         if (channels < WireSpeakerChannels || source.BitsPerSample != 16) return;
 
-        ReadOnlySpan<byte> bytes = pcm.Span;
-        int stride = channels * 2;
-        int frames = bytes.Length / stride;
-        lock (_speakerLock)
+        Interlocked.Increment(ref _activeCallbacks);
+        try
         {
-            if (_disposed) return;
+            if (Volatile.Read(ref _disposedFlag) != 0) return;
+            ReadOnlySpan<byte> bytes = pcm.Span;
+            int stride = channels * 2;
+            int frames = bytes.Length / stride;
             bool haptics = _hapticPtr != null && channels >= HapticSourceChannels;
             for (int f = 0; f < frames; f++)
             {
@@ -282,14 +292,18 @@ internal sealed unsafe class AudioBridge : IDisposable
                 }
                 if (_speakerPendingFrames >= SpeakerFlushFrames)
                 {
-                    FlushSpeakerLocked();
-                    FlushHapticLocked();
+                    FlushSpeaker();
+                    FlushHaptic();
                 }
             }
         }
+        finally
+        {
+            Interlocked.Decrement(ref _activeCallbacks);
+        }
     }
 
-    private void FlushSpeakerLocked()
+    private void FlushSpeaker()
     {
         if (_speakerPendingFrames <= 0 || _speakerPtr == null) return;
         int sampleCount = _speakerPendingFrames * WireSpeakerChannels;
@@ -311,7 +325,7 @@ internal sealed unsafe class AudioBridge : IDisposable
         _speakerDoorbell?.Set();
     }
 
-    private void FlushHapticLocked()
+    private void FlushHaptic()
     {
         if (_hapticPendingFrames <= 0 || _hapticPtr == null) return;
         int sampleCount = _hapticPendingFrames * WireHapticChannels;
@@ -333,11 +347,11 @@ internal sealed unsafe class AudioBridge : IDisposable
     private void MicLoop()
     {
         WaitHandle[] waits = { _cancel!, _micDoorbell! };
-        while (!_disposed)
+        while (Volatile.Read(ref _disposedFlag) == 0)
         {
             int rc = WaitHandle.WaitAny(waits, DoorbellTimeoutMs);
             if (rc == 0) return; // cancelled
-            if (_disposed) return;
+            if (Volatile.Read(ref _disposedFlag) != 0) return;
 
             byte* micPtr = _micPtr;
             if (micPtr == null) return;
@@ -386,11 +400,11 @@ internal sealed unsafe class AudioBridge : IDisposable
                                   short[] pcm, int sampleCount)
     {
         if (sampleCount > SlotSampleCapacity) return;
-        uint next = *(uint*)basePtr + 1;
-        *(uint*)basePtr = next;
+        uint next = Volatile.Read(ref *(uint*)basePtr) + 1;
+        Volatile.Write(ref *(uint*)basePtr, next);
 
         byte* slot = basePtr + RingHeaderSize + (long)((next - 1) % RingSlots) * SlotSize;
-        *(uint*)(slot + SlotSeqNoOffset) = 0;
+        Volatile.Write(ref *(uint*)(slot + SlotSeqNoOffset), 0u);
         Thread.MemoryBarrier();
 
         *(uint*)(slot + SlotSerialOffset) = serial;
@@ -406,7 +420,7 @@ internal sealed unsafe class AudioBridge : IDisposable
         }
 
         Thread.MemoryBarrier();
-        *(uint*)(slot + SlotSeqNoOffset) = next;
+        Volatile.Write(ref *(uint*)(slot + SlotSeqNoOffset), next);
     }
 
     // Ring consumer, the mirror of readNextAudioSlot: lap-skip to the
@@ -416,7 +430,7 @@ internal sealed unsafe class AudioBridge : IDisposable
     {
         serial = 0;
         sampleCount = 0;
-        uint head = *(uint*)basePtr;
+        uint head = Volatile.Read(ref *(uint*)basePtr);
         if (head == lastSeq) return false;
 
         uint nextSeq = lastSeq + 1;
@@ -425,7 +439,7 @@ internal sealed unsafe class AudioBridge : IDisposable
 
         for (int retries = 0; retries < 4; retries++)
         {
-            uint before = *(uint*)(slot + SlotSeqNoOffset);
+            uint before = Volatile.Read(ref *(uint*)(slot + SlotSeqNoOffset));
             if (before != nextSeq) return false;
             Thread.MemoryBarrier();
 
@@ -443,7 +457,7 @@ internal sealed unsafe class AudioBridge : IDisposable
             }
 
             Thread.MemoryBarrier();
-            if (*(uint*)(slot + SlotSeqNoOffset) == before)
+            if (Volatile.Read(ref *(uint*)(slot + SlotSeqNoOffset)) == before)
             {
                 lastSeq = nextSeq;
                 serial = slotSerial;
@@ -456,28 +470,26 @@ internal sealed unsafe class AudioBridge : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposedFlag, 1) != 0) return;
 
         try { _output.FramesReceived -= OnOutputFrames; }
         catch { /* the controller may already be torn down */ }
 
-        // _disposed is already set, so taking the lock waits out an
-        // in-flight frame handler and guarantees no later one runs: the
-        // view must not be unmapped underneath a memcpy.
-        lock (_speakerLock)
-        {
-            ReleaseView(ref _speakerView, ref _speakerPtr);
-            _speakerMap?.Dispose();
-            _speakerMap = null;
-            _speakerDoorbell?.Dispose();
-            _speakerDoorbell = null;
-            ReleaseView(ref _hapticView, ref _hapticPtr);
-            _hapticMap?.Dispose();
-            _hapticMap = null;
-            _hapticDoorbell?.Dispose();
-            _hapticDoorbell = null;
-        }
+        // Drain any in-flight OnOutputFrames callback before unmapping views
+        // (zero lock on the 1 kHz audio pump callback).
+        var spin = new SpinWait();
+        while (Volatile.Read(ref _activeCallbacks) != 0) spin.SpinOnce();
+
+        ReleaseView(ref _speakerView, ref _speakerPtr);
+        _speakerMap?.Dispose();
+        _speakerMap = null;
+        _speakerDoorbell?.Dispose();
+        _speakerDoorbell = null;
+        ReleaseView(ref _hapticView, ref _hapticPtr);
+        _hapticMap?.Dispose();
+        _hapticMap = null;
+        _hapticDoorbell?.Dispose();
+        _hapticDoorbell = null;
 
         _cancel?.Set();
         bool joined = true;

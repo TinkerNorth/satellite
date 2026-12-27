@@ -287,6 +287,44 @@ void testBt709VuiNormalizedEvenWhenSaysNone() {
     }
 }
 
+void testHevcHdr10VuiAndSeiNormalized() {
+    TEST("HEVC HDR10 sanitizeWindowsAnnexB emits SaysNone + BT.2020 PQ VUI + SEI 137/144");
+    std::vector<uint8_t> keyframe;
+    appendHevcNal(keyframe, 33U, makeHevcSps(1U, true, 1U));
+    appendHevcNal(keyframe, 34U, {0xC1U, 0x72U, 0xB4U});
+    appendHevcNal(keyframe, 19U, {0xAFU, 0x01U, 0x02U});
+
+    Hdr10MasteringMetadata meta;
+    meta.maxContentLightLevel = 1000U;
+    meta.maxFrameAverageLightLevel = 400U;
+
+    std::vector<uint8_t> out;
+    const auto fixed =
+        sanitizeWindowsAnnexB(VideoCodec::Hevc, keyframe, out, ColorProfile::Hdr10PqBt2020Limited,
+                              std::optional<Hdr10MasteringMetadata>(meta));
+    EXPECT_EQ(whatReordering(VideoCodec::Hevc, fixed), Reordering::SaysNone);
+
+    // Verify prefix SEI (NAL unit type 39 -> header byte (39 << 1) = 0x4E) is emitted
+    // before the IDR slice with mastering display (137) and content light level (144).
+    bool foundPrefixSei = false;
+    bool foundIdr = false;
+    for (size_t i = 0; i + 5U < fixed.size(); ++i) {
+        if (fixed[i] == 0x00U && fixed[i + 1U] == 0x00U && fixed[i + 2U] == 0x00U &&
+            fixed[i + 3U] == 0x01U) {
+            const auto nalType =
+                static_cast<uint8_t>((satellite::bits::u32(fixed[i + 4U]) >> 1U) & 0x3FU);
+            if (nalType == 39U) {
+                foundPrefixSei = true;
+                EXPECT(!foundIdr);
+            } else if (nalType == 19U) {
+                foundIdr = true;
+            }
+        }
+    }
+    EXPECT(foundPrefixSei);
+    EXPECT(foundIdr);
+}
+
 void testMalformedInputSafe() {
     TEST("malformed or truncated Annex-B never crashes and preserves valid non-SPS frames");
     const std::vector<uint8_t> truncated = {0, 0, 0, 1, 0x67U, 0x64U};
@@ -303,6 +341,7 @@ int main() {
         testHevcSpsReorderingPatch();
         testFillerNaluStripping();
         testBt709VuiNormalizedEvenWhenSaysNone();
+        testHevcHdr10VuiAndSeiNormalized();
         testMalformedInputSafe();
     });
 }

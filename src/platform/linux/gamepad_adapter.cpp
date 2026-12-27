@@ -161,6 +161,9 @@ GamepadAdapter::~GamepadAdapter() {
 bool GamepadAdapter::ensureBusOpen() {
     // "Bus" here is just the uinput node; per-device fds open per plugin.
     if (::access("/dev/uinput", W_OK) != 0) return false;
+    // Pre-open the relative-pointer uinput node on cold open so submitRelativeMouse()
+    // on ThreadRole::Pointer never invokes open("/dev/uinput") + UI_DEV_CREATE.
+    if (relMouseFd_ < 0) relMouseFd_ = openRelMouseUinputDevice();
     busOpen_.store(true, std::memory_order_release);
     return true;
 }
@@ -462,7 +465,7 @@ bool GamepadAdapter::unplugDevice(uint32_t serial) {
     dev.fd = -1;
     dev.motionFd = -1;
     dev.touchFd = -1;
-    dev.effects.clear();
+    dev.effects.fill({});
     dev.pendingBattery.store(0, std::memory_order_relaxed);
     dev.lastWrittenBattery.store(0, std::memory_order_release);
     // close(fd) destroys a uinput device synchronously even if UI_DEV_DESTROY
@@ -716,8 +719,7 @@ bool GamepadAdapter::submitTouchpad(uint32_t serial, const TouchpadReport& repor
 }
 
 bool GamepadAdapter::submitRelativeMouse(int dx, int dy, const MouseButtons& buttons, int wheelV) {
-    // Pointer node is host-global, created lazily by the first sample.
-    if (relMouseFd_ < 0) relMouseFd_ = openRelMouseUinputDevice();
+    // Pointer node is pre-opened on cold ensureBusOpen() (never lazily opened on Pointer).
     if (relMouseFd_ < 0) return false;
     const int fd = relMouseFd_;
 
@@ -871,6 +873,7 @@ void GamepadAdapter::setLightbarCallback(const LightbarCallback& cb) {
 void GamepadAdapter::setRumbleCallback(RumbleCallback cb) {
     std::lock_guard<TrackedMutex> lk(mtx_);
     rumbleCb_ = std::move(cb);
+    rumbleCbGen_.fetch_add(1, std::memory_order_release);
 }
 
 void GamepadAdapter::startReader(uint32_t serial, Device& dev) {
@@ -916,19 +919,29 @@ void GamepadAdapter::stopReader(uint32_t serial, Device& dev) {
 }
 
 // UI_FF_UPLOAD registers an effect: its magnitudes are cached under the
-// kernel's effect id, then the request is acked (the kernel keeps it pending
-// until then).
+// kernel's effect id in the fixed 16-slot array (zero heap allocs), then the
+// request is acked (the kernel keeps it pending until then).
 void GamepadAdapter::onFfUpload(uint32_t serial, int fd, int requestId) {
     struct uinput_ff_upload upload{};
     upload.request_id = requestId;
     if (::ioctl(fd, UI_BEGIN_FF_UPLOAD, &upload) != 0) return;
     upload.retval = 0;
     if (upload.effect.type == FF_RUMBLE) {
-        const Device::EffectMags m{
-            upload.effect.u.rumble.strong_magnitude,
-            upload.effect.u.rumble.weak_magnitude,
-        };
-        devices_[serial].effects[upload.effect.id] = m;
+        auto& table = devices_[serial].effects;
+        Device::EffectEntry* target = nullptr;
+        for (Device::EffectEntry& entry : table) {
+            if (entry.active && entry.id == upload.effect.id) {
+                target = &entry;
+                break;
+            }
+            if (!entry.active && target == nullptr) target = &entry;
+        }
+        if (target != nullptr) {
+            target->active = true;
+            target->id = upload.effect.id;
+            target->strong = upload.effect.u.rumble.strong_magnitude;
+            target->weak = upload.effect.u.rumble.weak_magnitude;
+        }
     }
     endFfRequest(fd, UI_END_FF_UPLOAD, &upload, "UI_END_FF_UPLOAD", serial);
 }
@@ -939,26 +952,36 @@ void GamepadAdapter::onFfErase(uint32_t serial, int fd, int requestId) {
     erase.request_id = requestId;
     if (::ioctl(fd, UI_BEGIN_FF_ERASE, &erase) != 0) return;
     erase.retval = 0;
-    devices_[serial].effects.erase(erase.effect_id);
+    for (Device::EffectEntry& entry : devices_[serial].effects) {
+        if (entry.active && entry.id == static_cast<int>(erase.effect_id)) {
+            entry = {};
+            break;
+        }
+    }
     endFfRequest(fd, UI_END_FF_ERASE, &erase, "UI_END_FF_ERASE", serial);
 }
 
 // EV_FF plays (value > 0) or stops (value == 0) a registered effect. A stop, or
 // an effect the kernel never uploaded, reaches the dish as zero magnitudes.
-void GamepadAdapter::onFfPlay(uint32_t serial, int effectId, int playValue) {
+void GamepadAdapter::onFfPlay(uint32_t serial, int effectId, int playValue,
+                              RumbleCallback& cachedCb, uint64_t& cachedGen) {
     RumbleReport rr{};
-    const Device& dev = devices_[serial];
-    auto eit = dev.effects.find(effectId);
-    if (playValue > 0 && eit != dev.effects.end()) {
-        rr.strongMagnitude = eit->second.strong;
-        rr.weakMagnitude = eit->second.weak;
+    if (playValue > 0) {
+        for (const Device::EffectEntry& entry : devices_[serial].effects) {
+            if (entry.active && entry.id == effectId) {
+                rr.strongMagnitude = entry.strong;
+                rr.weakMagnitude = entry.weak;
+                break;
+            }
+        }
     }
-    RumbleCallback cb;
-    {
+    const uint64_t gen = rumbleCbGen_.load(std::memory_order_acquire);
+    if (gen != cachedGen) {
         std::lock_guard<TrackedMutex> lk(mtx_);
-        cb = rumbleCb_;
+        cachedCb = rumbleCb_;
+        cachedGen = rumbleCbGen_.load(std::memory_order_acquire);
     }
-    if (cb) cb(serial, rr);
+    if (cachedCb) cachedCb(serial, rr);
 }
 
 // The loop is profile-agnostic: FF_RUMBLE has the same shape on every
@@ -966,6 +989,13 @@ void GamepadAdapter::onFfPlay(uint32_t serial, int effectId, int playValue) {
 // one it serves.
 void GamepadAdapter::readerLoop(uint32_t serial, int fd, int wakeFd) {
     ScopedThreadRole role(ThreadRole::BackendWorker);
+    RumbleCallback cachedCb;
+    uint64_t cachedGen = 0;
+    {
+        std::lock_guard<TrackedMutex> lk(mtx_);
+        cachedCb = rumbleCb_;
+        cachedGen = rumbleCbGen_.load(std::memory_order_acquire);
+    }
     while (true) {
         struct pollfd pfds[2]{};
         pfds[0].fd = fd;
@@ -995,7 +1025,7 @@ void GamepadAdapter::readerLoop(uint32_t serial, int fd, int wakeFd) {
         } else if (ev.type == EV_UINPUT && ev.code == UI_FF_ERASE) {
             onFfErase(serial, fd, ev.value);
         } else if (ev.type == EV_FF) {
-            onFfPlay(serial, ev.code, ev.value);
+            onFfPlay(serial, ev.code, ev.value, cachedCb, cachedGen);
         }
     }
 }

@@ -43,6 +43,7 @@ class ViGEmAdapter : public IGamepadPort {
     bool submitBattery(uint32_t serial, const BatteryReport& report) override;
     bool submitTouchpad(uint32_t serial, const TouchpadReport& report) override;
     bool submitRelativeMouse(int dx, int dy, const MouseButtons& buttons, int wheelV) override;
+    void refreshIdleInput() override { flushPointerInjectDiagnostic(); }
     bool supportsRelativeMouse() const override { return true; }
     bool supportsMotionForType(uint8_t controllerType) const override;
     bool motionBackendOk(uint32_t serial) const override;
@@ -97,6 +98,7 @@ class ViGEmAdapter : public IGamepadPort {
 
     RumbleCallback rumbleCb_;
     LightbarCallback lightbarCb_;
+    std::atomic<uint64_t> cbGen_{1};
 
     RelMouseButtonState relMouseBtns_;
 

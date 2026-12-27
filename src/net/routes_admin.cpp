@@ -114,6 +114,13 @@ static void readConfigStatus(StatusFields& f) {
     f.allowMouseControl = cfg->allowMouseControl;
     f.allowScreen = cfg->allowScreen;
     f.screenPort = cfg->screenPort;
+    f.screenDisplayStrategy = cfg->screenDisplayStrategy;
+    f.screenMatchClientMode = cfg->screenMatchClientMode;
+    f.screenRefreshMultiplier = cfg->screenRefreshMultiplier;
+    f.screenBlankPhysicalMonitors = cfg->screenBlankPhysicalMonitors;
+    f.screenHdrMode = cfg->screenHdrMode;
+    f.screenPhysicalDisplayId = cfg->screenPhysicalDisplayId;
+    f.screenSoundStrategy = cfg->screenSoundStrategy;
     f.discoveryBroadcastEnabled = cfg->discoveryBroadcastEnabled;
     f.controllerAudio = cfg->controllerAudio;
     f.controllerAudioMic = cfg->controllerAudioMic;
@@ -336,20 +343,33 @@ static void configRoute(const RouteServices& services, ConfigEffects& effects, c
                         Response& res) {
     const Json body = parseBody(req.body);
     const std::set<long> held = portsOfOtherPrograms(services, body);
+    const bool wasBlanking = g_configStore->screenBlankPhysicalMonitors();
     ConfigPatchOutcome patch;
     const std::shared_ptr<const Config> cfg = g_configStore->update([&](Config& next) {
         patch = applyConfigPatch(body, next, [&](long port) { return held.contains(port); });
         return true;
     });
+    services.svc.notifyAudioPolicyChanged();
     services.svc.notifyMousePolicyChanged();
     services.svc.notifyScreenPolicyChanged();
-    if (services.screen != nullptr) services.screen->settingsChanged();
+    if (services.screen != nullptr) {
+        if (!wasBlanking && cfg->screenBlankPhysicalMonitors) {
+            services.screen->beginBlankMonitorsConfirmation();
+        } else if (wasBlanking && !cfg->screenBlankPhysicalMonitors) {
+            services.screen->restorePhysicalDisplays();
+        }
+        services.screen->settingsChanged();
+    }
     effects.apply(*g_configStore);
     logMsg(LogLevel::INFO, "web", configPatchLogLine(*cfg, patch));
     JsonOut resp;
     resp["ok"] = true;
     echoPort(resp, "udpPort", cfg->udpPort, patch.udpPort);
     echoPort(resp, "screenPort", cfg->screenPort, patch.screenPort);
+    if (patch.screenDisplayStrategyRejected) resp["screenDisplayStrategyRejected"] = true;
+    if (patch.screenRefreshMultiplierRejected) resp["screenRefreshMultiplierRejected"] = true;
+    if (patch.screenHdrModeRejected) resp["screenHdrModeRejected"] = true;
+    if (patch.screenSoundStrategyRejected) resp["screenSoundStrategyRejected"] = true;
     replyJson(res, jsonDump(resp));
 }
 
@@ -508,8 +528,11 @@ static void unpairDeviceRoute(SessionService& svc, const Request& req, Response&
     replyJson(res, jsonDump(ok));
 }
 
-static void capabilitiesRoute(const SessionService& svc, const Request&, Response& res) {
-    replyJson(res, buildCapabilitiesJson(svc.hostMediaSupport()));
+static void capabilitiesRoute(const RouteServices& services, const Request&, Response& res) {
+    std::optional<satellite::HostMediaCapabilities> mediaCaps;
+    if (services.screen != nullptr) mediaCaps = services.screen->hostCapabilities();
+    replyJson(res, buildCapabilitiesJson(services.svc.hostMediaSupport(),
+                                         mediaCaps ? &*mediaCaps : nullptr));
 }
 
 // The /api/debug fields. `maxUs` is the loop figure the caller read; the
@@ -712,6 +735,32 @@ static void stopScreenRoute(satellite::screen::ScreenService* screen, Response& 
     replyScreenOverview(*screen, res);
 }
 
+static void restoreDisplaysRoute(satellite::screen::ScreenService* screen, Response& res) {
+    if (screen == nullptr) {
+        replyNoScreen(res);
+        return;
+    }
+    if (g_configStore) {
+        g_configStore->update([](Config& cfg) {
+            if (!cfg.screenBlankPhysicalMonitors) return false;
+            cfg.screenBlankPhysicalMonitors = false;
+            return true;
+        });
+    }
+    const satellite::screen::ScreenOverview ov = screen->restorePhysicalDisplays();
+    screen->settingsChanged();
+    logMsg(LogLevel::INFO, "screen", "The operator restored physical displays");
+    replyJson(res, jsonDump(satellite::screen::screenOverviewJson(ov)));
+}
+
+static void confirmBlankMonitorsRoute(satellite::screen::ScreenService* screen, Response& res) {
+    if (screen == nullptr) {
+        replyNoScreen(res);
+        return;
+    }
+    replyJson(res, jsonDump(satellite::screen::screenOverviewJson(screen->confirmBlankMonitors())));
+}
+
 static void chooseScreenRoute(satellite::screen::ScreenService* screen, Response& res) {
     if (screen == nullptr) {
         replyNoScreen(res);
@@ -879,8 +928,9 @@ void registerAdminRoutes(httplib::Server& server, const RouteServices& services,
                [&svc](const Request& req, Response& res) { devicesRoute(svc, req, res); });
     server.Delete(R"(/api/devices/([^/]+))",
                   [&svc](const Request& req, Response& res) { unpairDeviceRoute(svc, req, res); });
-    server.Get("/api/server/capabilities",
-               [&svc](const Request& req, Response& res) { capabilitiesRoute(svc, req, res); });
+    server.Get("/api/server/capabilities", [services](const Request& req, Response& res) {
+        capabilitiesRoute(services, req, res);
+    });
     server.Get("/api/debug", [services, clientApi](const Request& req, Response& res) {
         debugRoute(services, clientApi, req, res);
     });
@@ -905,6 +955,14 @@ void registerAdminRoutes(httplib::Server& server, const RouteServices& services,
                [screen](const Request&, Response& res) { screenRoute(screen, res); });
     server.Post("/api/screen/stop",
                 [screen](const Request&, Response& res) { stopScreenRoute(screen, res); });
+    server.Post("/api/screen/restore-displays",
+                [screen](const Request&, Response& res) { restoreDisplaysRoute(screen, res); });
+    server.Post("/api/screen/confirm-blank-monitors", [screen](const Request&, Response& res) {
+        confirmBlankMonitorsRoute(screen, res);
+    });
+    server.Post("/api/screen/confirm-blanking", [screen](const Request&, Response& res) {
+        confirmBlankMonitorsRoute(screen, res);
+    });
     server.Post("/api/screen/choose-screen",
                 [screen](const Request&, Response& res) { chooseScreenRoute(screen, res); });
     server.Post("/api/screen/selftest",

@@ -7,8 +7,10 @@
 #pragma once
 
 #include "controller_db.h"
+#include "core/screen/display_strategy_policy.h"
 #include "types.h"
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -119,15 +121,47 @@ std::string buildCatalogJson(const std::string& locale, const std::string& langJ
 std::vector<std::string> catalogEmulatedUsb(const std::string& slug,
                                             const ControllerDb& controllers);
 
+// Additive D-95 screen and sound strategy capability inventory attached to
+// GET /api/server/capabilities under host.screen and host.sound.
+struct HostScreenCapabilities {
+    screen::DisplayStrategy strategyConfigured = screen::DisplayStrategy::Auto;
+    screen::DisplayStrategy strategyActive = screen::DisplayStrategy::PhysicalMirror;
+    std::array<screen::StrategyOptionStatus, 4> strategies{};
+    screen::VirtualDisplayDriverInfo virtualDisplayDriver;
+    screen::HdrMode hdrMode = screen::HdrMode::Auto;
+    bool hdr10Supported = false;
+    bool matchClientMode = true;
+    screen::RefreshMultiplier refreshMultiplier = screen::RefreshMultiplier::X2;
+    bool blankPhysicalSupported = false;
+    bool blankPhysicalEnabled = false;
+    std::string encoderName;
+    bool softwareEncoder = false;
+    std::vector<screen::DisplayDescriptor> displays;
+};
+
+struct HostSoundCapabilities {
+    screen::SoundStrategy strategyConfigured = screen::SoundStrategy::Auto;
+    screen::SoundStrategy strategyActive = screen::SoundStrategy::LoopbackShared;
+    std::array<screen::StrategyOptionStatus, 3> strategies{};
+    double periodMs = 5.0;
+};
+
+struct HostMediaCapabilities {
+    HostScreenCapabilities screen;
+    HostSoundCapabilities sound;
+};
+
 // The /api/server/capabilities `host` block, readable pre-pairing. `supported`
 // mirrors the catalog hostFeatures; `available` reflects live pointer/rumble
 // availability (decoupling OS pointer injection from gamepad bus availability
 // when `mouseControlRequiresBus == false`) and the host's `allowMouseControl`
 // switch. `screen` and `sound` come from `media` and share the `allowScreen`
-// switch: the PC's sound travels with its screen.
+// switch: the PC's sound travels with its screen. When `mediaCaps` is non-null,
+// the additive D-95 strategy/display/HDR/sound fields are attached as well.
 std::string buildHostBlockJson(const CatalogBackendTraits& traits, bool backendAvailable,
                                bool allowMouseControl = true, const HostMediaSupport& media = {},
-                               bool allowScreen = false);
+                               bool allowScreen = false,
+                               const HostMediaCapabilities* mediaCaps = nullptr);
 
 // Catalog ETag: content varies by server version, locale and the active
 // controller database's dbVersion.

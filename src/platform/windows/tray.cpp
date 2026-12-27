@@ -77,6 +77,7 @@ static satellite::tray::TrayStatusInput currentTrayStatus(const TrayServices& se
         in.webPort = cfg->webPort;
     }
     in.screenRows = services.screen.tooltipRows();
+    in.physicalMonitorsBlanked = services.screen.physicalMonitorsBlanked();
     in.pendingPairRequests = pendingPairRequests().size();
     const UpdateStatusSnapshot upd = services.updates.snapshot();
     in.updateReady = (upd.state == UpdateState::Downloaded && upd.info.available);
@@ -146,7 +147,8 @@ void showTrayMenu(HWND hwnd) {
     const satellite::tray::TrayStatusInput status = currentTrayStatus(trayServices(hwnd));
     const std::wstring statusLabel = toWide(satellite::tray::formatTrayStatusLine(status));
     AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, statusLabel.c_str());
-    satellite::tray::appendScreenItems(menu, screen.rows(), screen.stopItem());
+    satellite::tray::appendScreenItems(menu, screen.rows(), screen.stopItem(),
+                                       screen.restoreDisplaysItem());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     appendPairRequestItems(menu);
@@ -421,6 +423,18 @@ static void onMenuCommand(HWND hwnd, UINT cmd) {
     case IDM_STOP_SCREEN:
         logMsg(LogLevel::INFO, "tray", "The operator stopped the picture and the sound");
         trayServices(hwnd).screen.stopEverything();
+        break;
+    case IDM_RESTORE_DISPLAYS:
+        if (g_configStore) {
+            g_configStore->update([](Config& cfg) {
+                if (!cfg.screenBlankPhysicalMonitors) return false;
+                cfg.screenBlankPhysicalMonitors = false;
+                return true;
+            });
+        }
+        logMsg(LogLevel::INFO, "tray", "The operator restored physical displays");
+        trayServices(hwnd).screen.restorePhysicalDisplays();
+        refreshScreen(hwnd);
         break;
     case IDM_AUTO_START: {
         const std::shared_ptr<const Config> next = g_configStore->update([](Config& cfg) {

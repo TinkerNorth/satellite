@@ -192,6 +192,11 @@ SOCKET openReceiverSocket(int port, bool& bindErrorLogged) {
     setsockopt(sock, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcvBuf), sizeof(rcvBuf));
     const int tos = TOS_EXPEDITED;
     setsockopt(sock, IPPROTO_IP, IP_TOS, reinterpret_cast<const char*>(&tos), sizeof(tos));
+#ifdef _WIN32
+    // Non-blocking UDP socket so outbound sendto() on ClientTx never blocks when
+    // the kernel send buffer fills; receiveLoop uses WSAPoll for idle blocking.
+    (void)netSetNonBlocking(sock, true);
+#endif
     return sock;
 }
 
@@ -312,6 +317,36 @@ inline void handleDatagram(SessionService& svc, uint8_t* buf, int n, const socka
 void receiveLoop(SessionService& svc, SOCKET sock) {
     uint64_t localMaxUs = 0;
     while (g_appRunning) {
+#ifdef _WIN32
+        WSAPOLLFD pfd{};
+        pfd.fd = sock;
+        pfd.events = POLLIN;
+        const int ready = WSAPoll(&pfd, 1U, 100);
+        if (ready <= 0) {
+            if (!g_appRunning) break;
+            continue;
+        }
+        if ((static_cast<unsigned>(pfd.revents) & static_cast<unsigned>(POLLNVAL)) != 0U) break;
+        while (g_appRunning) {
+            sockaddr_in sender{};
+            socklen_t slen = sizeof(sender);
+            uint8_t buf[UDP_DATAGRAM_MAX_BYTES];
+            const int n =
+                static_cast<int>(recvfrom(sock, reinterpret_cast<char*>(buf), sizeof(buf), 0,
+                                          reinterpret_cast<sockaddr*>(&sender), &slen));
+            if (n < MIN_DATAGRAM_BYTES) {
+                if (!g_appRunning) break;
+                if (n < 0) {
+                    const int err = WSAGetLastError();
+                    if (err == WSAEWOULDBLOCK) break;
+                    continue;
+                }
+                g_wire.rxRunt.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            handleDatagram(svc, buf, n, sender, localMaxUs);
+        }
+#else
         sockaddr_in sender{};
         socklen_t slen = sizeof(sender);
         uint8_t buf[UDP_DATAGRAM_MAX_BYTES];
@@ -326,6 +361,7 @@ void receiveLoop(SessionService& svc, SOCKET sock) {
             continue;
         }
         handleDatagram(svc, buf, n, sender, localMaxUs);
+#endif
     }
 }
 
@@ -335,6 +371,7 @@ void stopListening(SessionService& svc, ClientAdapter& client, SOCKET sock, std:
     g_listening = false;
     notifyListeningStateChanged();
     svc.closeAllSessions(CLOSE_REASON_SHUTDOWN);
+    client.flush();
     client.setSocket(INVALID_SOCKET);
     closesocket(sock);
     g_listeningPort = 0;

@@ -189,6 +189,9 @@ void ScreenSender::handleReport(ScreenLane& lane, const ReportMessage& report,
                                 uint64_t packetNumber, Clock::time_point arrivedAt) noexcept {
     LaneSendState& send = lane.send.get();
     count(shared_.counters.reportsReceived);
+    lane.status.clientDecodeUs.store(static_cast<uint32_t>(report.decode10us) * 10U,
+                                     std::memory_order_relaxed);
+    lane.status.clientPipelineUs.store(report.pipelineUs, std::memory_order_relaxed);
     const uint64_t arrivedUs = lane.clockUs(arrivedAt);
     const auto repair = send.schedule.onReport(report, packetNumber, arrivedUs);
     if (send.schedule.controller().largeDatagramsVanish()) {
@@ -616,13 +619,17 @@ void ScreenSender::answerPicture(ScreenLane& lane, LanePicture& picture) noexcep
     // One that arrives while nothing may be sent is dropped; its number is used
     // again, by the keyframe the viewer comes back to.
     if (send.life.state() == LifeState::Live && send.address.proven()) {
+        lane.status.captureUs.store(cell->captureWaitUs, std::memory_order_relaxed);
         lane.status.encodeUs.store(cell->encodeUs, std::memory_order_relaxed);
+        lane.status.hdr10.store(cell->hdr10, std::memory_order_relaxed);
         sendFrame(lane, picture, *cell);
         return;
     }
     send.orderedFrame = 0;
     count(shared_.counters.framesSkipped);
+    lane.status.captureUs.store(cell->captureWaitUs, std::memory_order_relaxed);
     lane.status.encodeUs.store(cell->encodeUs, std::memory_order_relaxed);
+    lane.status.hdr10.store(cell->hdr10, std::memory_order_relaxed);
     picture.link.ring().take();
 }
 
@@ -839,9 +846,17 @@ void ScreenSender::sendFrame(ScreenLane& lane, LanePicture& picture,
                                                   VIDEO_HEADER_BYTES);
     const auto startAt = Clock::now();
     const uint64_t startUs = lane.clockUs(startAt);
+    const uint32_t captureAgeUs = lane.ageUs(cell.capturedAt, startUs);
+    const uint64_t measuredStagesUs =
+        static_cast<uint64_t>(cell.captureWaitUs) + static_cast<uint64_t>(cell.encodeUs);
+    const uint32_t hostQueueUs = captureAgeUs > measuredStagesUs
+                                     ? static_cast<uint32_t>(captureAgeUs - measuredStagesUs)
+                                     : 0U;
+    lane.status.hostQueueUs.store(hostQueueUs, std::memory_order_relaxed);
     const bool keyframe = cell.refFrame == 0;
-    Flight flight{cell, planFrame(cell.size, shardLimit), 0,
-                  keyframe ? VIDEO_FLAG_KEYFRAME : uint8_t{0}};
+    const uint32_t flagBits = (keyframe ? bits::u32(VIDEO_FLAG_KEYFRAME) : 0U) |
+                              (cell.hdr10 ? bits::u32(VIDEO_FLAG_HDR10) : 0U);
+    Flight flight{cell, planFrame(cell.size, shardLimit), 0, bits::lowByte(flagBits)};
     if (!flight.plan.valid()) {
         refuse(lane, picture, SendController::Refused::TooLarge);
         picture.link.ring().take();
@@ -1001,10 +1016,10 @@ void ScreenSender::sendRepair(ScreenLane& lane, const RepairOrder& order) noexce
         send.schedule.controller().restart();
         return;
     }
-    uint8_t flags = VIDEO_FLAG_REPAIR;
-    if (cell->refFrame == 0) {
-        flags = bits::lowByte(bits::u32(VIDEO_FLAG_REPAIR) | VIDEO_FLAG_KEYFRAME);
-    }
+    uint32_t flagBits = bits::u32(VIDEO_FLAG_REPAIR);
+    if (cell->refFrame == 0) flagBits |= bits::u32(VIDEO_FLAG_KEYFRAME);
+    if (cell->hdr10) flagBits |= bits::u32(VIDEO_FLAG_HDR10);
+    const uint8_t flags = bits::lowByte(flagBits);
     const Flight flight{*cell, order.flight.plan, order.flight.parityShards, flags};
     uint32_t pendingRepairs = 0;
     for (uint32_t block = 0; block < flight.plan.blocks; block++) {
@@ -1028,12 +1043,14 @@ size_t ScreenSender::encodeShardHeader(const ScreenLane& lane, const Flight& fli
     const uint64_t nowUs = lane.clockUs(Clock::now());
     VideoHeader header;
     header.flags = flight.flags;
+    header.capture10us = encodeTiming10us(flight.cell.captureWaitUs);
     header.frame = flight.cell.frame;
     header.refFrame = flight.cell.refFrame;
     header.frameBytes = flight.plan.frameBytes;
     header.dataShards = static_cast<uint16_t>(flight.plan.dataShards);
     header.parityShards = static_cast<uint16_t>(flight.parityShards);
     header.shard = static_cast<uint16_t>(shard);
+    header.encode10us = encodeTiming10us(flight.cell.encodeUs);
     header.sendTimeUs = lowClock(nowUs);
     header.captureAgeUs = lane.ageUs(flight.cell.capturedAt, nowUs);
     return encodeVideoHeader(header, message());

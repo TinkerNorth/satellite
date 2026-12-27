@@ -102,16 +102,27 @@ bool probeAmfCodec(amf::AMFFactory* factory, amf::AMFContext* context, const wch
     amf_int32 maxW = 4096;
     amf_int32 minH = 0;
     amf_int32 maxH = 4096;
+    bool supportsP010 = false;
     if (caps->GetInputCaps(&inCaps) == AMF_OK && inCaps != nullptr) {
         inCaps->GetWidthRange(&minW, &maxW);
         inCaps->GetHeightRange(&minH, &maxH);
         if (maxW <= 0) maxW = 4096;
         if (maxH <= 0) maxH = 4096;
+        const amf_int32 numFormats = inCaps->GetNumOfFormats();
+        for (amf_int32 fi = 0; fi < numFormats; ++fi) {
+            amf::AMF_SURFACE_FORMAT fmt = amf::AMF_SURFACE_UNKNOWN;
+            amf_bool native = false;
+            if (inCaps->GetFormatAt(fi, &fmt, &native) == AMF_OK && fmt == amf::AMF_SURFACE_P010) {
+                supportsP010 = true;
+                break;
+            }
+        }
     }
 
     outEnc.codec = codec;
     outEnc.maxWidth = static_cast<uint32_t>(maxW);
     outEnc.maxHeight = static_cast<uint32_t>(maxH);
+    outEnc.hdr10 = (codec == VideoCodec::Hevc) && supportsP010;
     return true;
 }
 
@@ -201,12 +212,18 @@ bool AmfEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
     device_.reset(cfg.device);
     device_->AddRef();
     codec_ = cfg.codec;
+    hdr10_ = cfg.hdr10 && (codec_ == VideoCodec::Hevc);
+    hdr10Metadata_ = cfg.hdr10Metadata;
     width_ = cfg.width;
     height_ = cfg.height;
     fps_ = std::max<uint32_t>(cfg.fps, 1U);
     currentBitrate_ = static_cast<uint64_t>(clampAmfBitrate(cfg.bitsPerSecond));
     currentMaxBytes_ = cfg.maxFrameBytes;
     frameIndex_ = 0;
+    ltrEnabled_ = false;
+    nextLtrSlot_ = 0U;
+    framesSinceLtrMark_ = 0U;
+    ltrSlots_ = {};
     needFirstKeyframe_ = true;
 
     AMF_RESULT res = factory_->CreateContext(&context_);
@@ -242,7 +259,7 @@ bool AmfEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
     const AMFRate frameRate = AMFConstructRate(fps_, 1U);
 
     // Non-fatal optional properties are checked silently; core setup properties must hold.
-    auto setProp = [this](const wchar_t* name, auto value) {
+    auto setProp = [this](const wchar_t* name, const auto& value) {
         const AMF_RESULT propRes = component_->SetProperty(name, value);
         return propRes == AMF_OK;
     };
@@ -275,7 +292,13 @@ bool AmfEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
         setProp(AMF_VIDEO_ENCODER_MAX_CONSECUTIVE_BPICTURES, static_cast<amf_int64>(0));
         setProp(AMF_VIDEO_ENCODER_ADAPTIVE_MINIGOP, false);
         setProp(AMF_VIDEO_ENCODER_B_REFERENCE_ENABLE, false);
-        setProp(AMF_VIDEO_ENCODER_MAX_NUM_REFRAMES, static_cast<amf_int64>(1));
+        if (cfg.enableLtr &&
+            setProp(AMF_VIDEO_ENCODER_MAX_LTR_FRAMES, static_cast<amf_int64>(MAX_AMF_LTR_SLOTS))) {
+            ltrEnabled_ = true;
+            setProp(AMF_VIDEO_ENCODER_MAX_NUM_REFRAMES, static_cast<amf_int64>(4));
+        } else {
+            setProp(AMF_VIDEO_ENCODER_MAX_NUM_REFRAMES, static_cast<amf_int64>(1));
+        }
         setProp(AMF_VIDEO_ENCODER_IDR_PERIOD, static_cast<amf_int64>(0));
         setProp(AMF_VIDEO_ENCODER_INTRA_PERIOD, static_cast<amf_int64>(0));
         setProp(AMF_VIDEO_ENCODER_HEADER_INSERTION_SPACING, static_cast<amf_int64>(0));
@@ -308,7 +331,10 @@ bool AmfEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
         setProp(AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET,
                 static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_SPEED));
         setProp(AMF_VIDEO_ENCODER_HEVC_PROFILE,
-                static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN));
+                static_cast<amf_int64>(hdr10_ ? AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN_10
+                                              : AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN));
+        setProp(AMF_VIDEO_ENCODER_HEVC_COLOR_BIT_DEPTH,
+                static_cast<amf_int64>(hdr10_ ? AMF_COLOR_BIT_DEPTH_10 : AMF_COLOR_BIT_DEPTH_8));
         setProp(AMF_VIDEO_ENCODER_HEVC_TIER,
                 static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_TIER_MAIN));
         setProp(AMF_VIDEO_ENCODER_HEVC_FRAMESIZE, frameSize);
@@ -325,7 +351,15 @@ bool AmfEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
         setProp(AMF_VIDEO_ENCODER_HEVC_LOWLATENCY_MODE, true);
         setProp(AMF_VIDEO_ENCODER_HEVC_PRE_ANALYSIS_ENABLE, false);
         setProp(AMF_VIDEO_ENCODER_HEVC_PREENCODE_ENABLE, false);
-        setProp(AMF_VIDEO_ENCODER_HEVC_MAX_NUM_REFRAMES, static_cast<amf_int64>(1));
+        if (cfg.enableLtr && setProp(AMF_VIDEO_ENCODER_HEVC_MAX_LTR_FRAMES,
+                                     static_cast<amf_int64>(MAX_AMF_LTR_SLOTS))) {
+            ltrEnabled_ = true;
+            setProp(AMF_VIDEO_ENCODER_HEVC_MAX_NUM_REFRAMES, static_cast<amf_int64>(4));
+        } else {
+            setProp(AMF_VIDEO_ENCODER_HEVC_MAX_NUM_REFRAMES, static_cast<amf_int64>(1));
+        }
+        // Opportunistically enable SmartAccess Video dual-engine on RDNA4 APUs/GPUs (non-fatal).
+        setProp(AMF_VIDEO_ENCODER_HEVC_ENABLE_SMART_ACCESS_VIDEO, true);
         setProp(AMF_VIDEO_ENCODER_HEVC_NUM_GOPS_PER_IDR, static_cast<amf_int64>(0));
         setProp(AMF_VIDEO_ENCODER_HEVC_GOP_SIZE, static_cast<amf_int64>(0));
         setProp(AMF_VIDEO_ENCODER_HEVC_HEADER_INSERTION_MODE,
@@ -335,26 +369,68 @@ bool AmfEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
         setProp(AMF_VIDEO_ENCODER_HEVC_INPUT_FULL_RANGE_COLOR, false);
         setProp(AMF_VIDEO_ENCODER_HEVC_OUTPUT_FULL_RANGE_COLOR,
                 static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE_STUDIO));
-        setProp(AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PROFILE,
-                static_cast<amf_int64>(AMF_VIDEO_CONVERTER_COLOR_PROFILE_709));
-        setProp(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE,
-                static_cast<amf_int64>(AMF_VIDEO_CONVERTER_COLOR_PROFILE_709));
-        setProp(AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PRIMARIES,
-                static_cast<amf_int64>(AMF_COLOR_PRIMARIES_BT709));
-        setProp(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES,
-                static_cast<amf_int64>(AMF_COLOR_PRIMARIES_BT709));
-        setProp(AMF_VIDEO_ENCODER_HEVC_INPUT_TRANSFER_CHARACTERISTIC,
-                static_cast<amf_int64>(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709));
-        setProp(AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC,
-                static_cast<amf_int64>(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709));
-        setProp(AMF_VIDEO_ENCODER_HEVC_INPUT_MATRIX_COEFF,
-                static_cast<amf_int64>(AMF_COLOR_MATRIX_COEFF_BT_709));
-        setProp(AMF_VIDEO_ENCODER_HEVC_OUTPUT_MATRIX_COEFF,
-                static_cast<amf_int64>(AMF_COLOR_MATRIX_COEFF_BT_709));
+        if (hdr10_) {
+            setProp(AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PROFILE,
+                    static_cast<amf_int64>(AMF_VIDEO_CONVERTER_COLOR_PROFILE_2020));
+            setProp(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE,
+                    static_cast<amf_int64>(AMF_VIDEO_CONVERTER_COLOR_PROFILE_2020));
+            setProp(AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PRIMARIES,
+                    static_cast<amf_int64>(AMF_COLOR_PRIMARIES_BT2020));
+            setProp(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES,
+                    static_cast<amf_int64>(AMF_COLOR_PRIMARIES_BT2020));
+            setProp(AMF_VIDEO_ENCODER_HEVC_INPUT_TRANSFER_CHARACTERISTIC,
+                    static_cast<amf_int64>(AMF_COLOR_TRANSFER_CHARACTERISTIC_SMPTE2084));
+            setProp(AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC,
+                    static_cast<amf_int64>(AMF_COLOR_TRANSFER_CHARACTERISTIC_SMPTE2084));
+            setProp(AMF_VIDEO_ENCODER_HEVC_INPUT_MATRIX_COEFF,
+                    static_cast<amf_int64>(AMF_COLOR_MATRIX_COEFF_BT_2020_NCL));
+            setProp(AMF_VIDEO_ENCODER_HEVC_OUTPUT_MATRIX_COEFF,
+                    static_cast<amf_int64>(AMF_COLOR_MATRIX_COEFF_BT_2020_NCL));
+
+            amf::AMFBufferPtr hdrBuf;
+            if (context_->AllocBuffer(amf::AMF_MEMORY_HOST, sizeof(AMFHDRMetadata), &hdrBuf) ==
+                    AMF_OK &&
+                hdrBuf != nullptr) {
+                auto* dst = static_cast<AMFHDRMetadata*>(hdrBuf->GetNative());
+                if (dst != nullptr) {
+                    dst->greenPrimary[0] = hdr10Metadata_.displayPrimariesX[0];
+                    dst->greenPrimary[1] = hdr10Metadata_.displayPrimariesY[0];
+                    dst->bluePrimary[0] = hdr10Metadata_.displayPrimariesX[1];
+                    dst->bluePrimary[1] = hdr10Metadata_.displayPrimariesY[1];
+                    dst->redPrimary[0] = hdr10Metadata_.displayPrimariesX[2];
+                    dst->redPrimary[1] = hdr10Metadata_.displayPrimariesY[2];
+                    dst->whitePoint[0] = hdr10Metadata_.whitePointX;
+                    dst->whitePoint[1] = hdr10Metadata_.whitePointY;
+                    dst->maxMasteringLuminance = hdr10Metadata_.maxMasteringLuminance;
+                    dst->minMasteringLuminance = hdr10Metadata_.minMasteringLuminance;
+                    dst->maxContentLightLevel = hdr10Metadata_.maxContentLightLevel;
+                    dst->maxFrameAverageLightLevel = hdr10Metadata_.maxFrameAverageLightLevel;
+                    setProp(AMF_VIDEO_ENCODER_HEVC_INPUT_HDR_METADATA, hdrBuf);
+                }
+            }
+        } else {
+            setProp(AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PROFILE,
+                    static_cast<amf_int64>(AMF_VIDEO_CONVERTER_COLOR_PROFILE_709));
+            setProp(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE,
+                    static_cast<amf_int64>(AMF_VIDEO_CONVERTER_COLOR_PROFILE_709));
+            setProp(AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PRIMARIES,
+                    static_cast<amf_int64>(AMF_COLOR_PRIMARIES_BT709));
+            setProp(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES,
+                    static_cast<amf_int64>(AMF_COLOR_PRIMARIES_BT709));
+            setProp(AMF_VIDEO_ENCODER_HEVC_INPUT_TRANSFER_CHARACTERISTIC,
+                    static_cast<amf_int64>(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709));
+            setProp(AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC,
+                    static_cast<amf_int64>(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709));
+            setProp(AMF_VIDEO_ENCODER_HEVC_INPUT_MATRIX_COEFF,
+                    static_cast<amf_int64>(AMF_COLOR_MATRIX_COEFF_BT_709));
+            setProp(AMF_VIDEO_ENCODER_HEVC_OUTPUT_MATRIX_COEFF,
+                    static_cast<amf_int64>(AMF_COLOR_MATRIX_COEFF_BT_709));
+        }
     }
 
-    res = component_->Init(amf::AMF_SURFACE_NV12, static_cast<amf_int32>(width_),
-                           static_cast<amf_int32>(height_));
+    const amf::AMF_SURFACE_FORMAT surfFmt = hdr10_ ? amf::AMF_SURFACE_P010 : amf::AMF_SURFACE_NV12;
+    res =
+        component_->Init(surfFmt, static_cast<amf_int32>(width_), static_cast<amf_int32>(height_));
     if (res != AMF_OK) {
         errorCode = static_cast<int64_t>(res);
         errorDetail = "AMF encoder Init failed (" + amfResultText(res) + ")";
@@ -362,6 +438,9 @@ bool AmfEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
         return false;
     }
 
+    const size_t reserveBytes =
+        std::max<size_t>(static_cast<size_t>(width_) * height_ * 2U, size_t{2} * 1024U * 1024U);
+    sanitizedBuf_.reserve(reserveBytes);
     return true;
 }
 
@@ -392,13 +471,30 @@ bool AmfEncoder::applyDynamicBitrate(uint64_t bitsPerSecond, uint32_t maxFrameBy
     return false;
 }
 
+int AmfEncoder::findLtrSlotForFrame(uint32_t refFrame) const noexcept {
+    if (!ltrEnabled_ || refFrame == 0U) return -1;
+    for (size_t i = 0U; i < MAX_AMF_LTR_SLOTS; ++i) {
+        if (ltrSlots_[i].valid && ltrSlots_[i].frame == refFrame) return static_cast<int>(i);
+    }
+    return -1;
+}
+
 WinEncodeOutput AmfEncoder::encode(const WinEncodeInput& in) {
     WinEncodeOutput out;
     if (component_ == nullptr || context_ == nullptr || in.nv12Texture == nullptr) {
         out.status = WinEncodeStatus::Failed;
-        out.errorDetail = "AMF encoder not ready or missing NV12 texture";
+        out.errorDetail = "AMF encoder not ready or missing GPU texture";
         out.errorCode = E_UNEXPECTED;
         return out;
+    }
+
+    int repairLtrSlot = -1;
+    if (in.isRepair && !in.forceKeyframe) {
+        repairLtrSlot = findLtrSlotForFrame(in.refFrame);
+        if (repairLtrSlot < 0) {
+            out.status = WinEncodeStatus::CannotPredict;
+            return out;
+        }
     }
 
     if (!in.isAgain && in.bitsPerSecond > 0ULL) {
@@ -427,7 +523,13 @@ WinEncodeOutput AmfEncoder::encode(const WinEncodeInput& in) {
     ++frameIndex_;
 
     const bool keyframe = in.forceKeyframe || needFirstKeyframe_;
+    bool markedLtrThisFrame = false;
+    uint32_t markedSlotIdx = 0U;
+
     if (keyframe) {
+        ltrSlots_ = {};
+        nextLtrSlot_ = 0U;
+        framesSinceLtrMark_ = 0U;
         if (codec_ == VideoCodec::H264) {
             const AMF_RESULT p1 =
                 surface->SetProperty(AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE,
@@ -454,6 +556,31 @@ WinEncodeOutput AmfEncoder::encode(const WinEncodeInput& in) {
             surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_FORCE_PICTURE_TYPE,
                                  static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_PICTURE_TYPE_NONE));
             surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_INSERT_HEADER, false);
+        }
+    }
+
+    if (ltrEnabled_) {
+        const wchar_t* forceRefProp = (codec_ == VideoCodec::Hevc)
+                                          ? AMF_VIDEO_ENCODER_HEVC_FORCE_LTR_REFERENCE_BITFIELD
+                                          : AMF_VIDEO_ENCODER_FORCE_LTR_REFERENCE_BITFIELD;
+        const wchar_t* markIdxProp = (codec_ == VideoCodec::Hevc)
+                                         ? AMF_VIDEO_ENCODER_HEVC_MARK_CURRENT_WITH_LTR_INDEX
+                                         : AMF_VIDEO_ENCODER_MARK_CURRENT_WITH_LTR_INDEX;
+        if (repairLtrSlot >= 0) {
+            surface->SetProperty(
+                forceRefProp, static_cast<amf_int64>(1ULL << static_cast<uint32_t>(repairLtrSlot)));
+        } else {
+            surface->SetProperty(forceRefProp, static_cast<amf_int64>(0));
+        }
+
+        const bool shouldMark = !in.isAgain && in.frame != 0U &&
+                                (keyframe || repairLtrSlot >= 0 || framesSinceLtrMark_ >= 8U);
+        if (shouldMark) {
+            markedLtrThisFrame = true;
+            markedSlotIdx = nextLtrSlot_ % static_cast<uint32_t>(MAX_AMF_LTR_SLOTS);
+            surface->SetProperty(markIdxProp, static_cast<amf_int64>(markedSlotIdx));
+        } else {
+            surface->SetProperty(markIdxProp, static_cast<amf_int64>(-1));
         }
     }
 
@@ -499,12 +626,23 @@ WinEncodeOutput AmfEncoder::encode(const WinEncodeInput& in) {
 
     const std::span<const uint8_t> raw(static_cast<const uint8_t*>(buffer->GetNative()),
                                        buffer->GetSize());
-    out.annexB = sanitizeWindowsAnnexB(codec_, raw, sanitizedBuf_);
+    const ColorProfile profile =
+        hdr10_ ? ColorProfile::Hdr10PqBt2020Limited : ColorProfile::SdrBt709Limited;
+    const std::optional<Hdr10MasteringMetadata> meta =
+        hdr10_ ? std::optional<Hdr10MasteringMetadata>(hdr10Metadata_) : std::nullopt;
+    out.annexB = sanitizeWindowsAnnexB(codec_, raw, sanitizedBuf_, profile, meta);
     if (out.annexB.empty()) {
         out.status = WinEncodeStatus::Empty;
     } else {
         out.status = WinEncodeStatus::Ok;
         needFirstKeyframe_ = false;
+        if (markedLtrThisFrame) {
+            ltrSlots_[markedSlotIdx] = {true, in.frame};
+            nextLtrSlot_ = (markedSlotIdx + 1U) % static_cast<uint32_t>(MAX_AMF_LTR_SLOTS);
+            framesSinceLtrMark_ = 0U;
+        } else if (ltrEnabled_) {
+            ++framesSinceLtrMark_;
+        }
     }
     return out;
 }

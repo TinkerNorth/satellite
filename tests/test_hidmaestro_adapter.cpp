@@ -2323,15 +2323,15 @@ static void test_the_recheck_passes_over_a_busy_pad() {
     EXPECT(adapter.ensureBusOpen());
     EXPECT(adapter.pluginDevice(1, GamepadIdentity::DS4));
     prov.writeVersion(1, fx::pinnedDriverImage(FOREIGN_TAG, false));
-    std::atomic_flag& busy = adapter.inputBusyForTest(1);
-    EXPECT(!busy.test_and_set(std::memory_order_acquire));
+    std::atomic<uint32_t>& busy = adapter.inputInFlightForTest(1);
+    busy.fetch_add(1U, std::memory_order_seq_cst);
     std::future<void> recheck =
         std::async(std::launch::async, [&adapter] { adapter.recheckDrivers(); });
     const bool returned =
         recheck.wait_for(std::chrono::milliseconds(1000)) == std::future_status::ready;
     EXPECT(returned);
     EXPECT(adapter.gateForTest(1) == WriteGate::Open);
-    busy.clear(std::memory_order_release);
+    busy.fetch_sub(1U, std::memory_order_release);
     recheck.wait();
     adapter.recheckDrivers();
     EXPECT(adapter.gateForTest(1) == WriteGate::Refused);
@@ -2342,11 +2342,11 @@ static void test_the_recheck_passes_over_a_busy_pad() {
     EXPECT(audioAdapter.ensureBusOpen());
     EXPECT(audioAdapter.pluginDevice(1, GamepadIdentity::DualSense));
     audioProv.writeVersion(1, fx::pinnedDriverImage(FOREIGN_TAG, false));
-    std::atomic_flag& micBusy = audioAdapter.micBusyForTest(1);
-    EXPECT(!micBusy.test_and_set(std::memory_order_acquire));
+    std::atomic<uint32_t>& micBusy = audioAdapter.micInFlightForTest(1);
+    micBusy.fetch_add(1U, std::memory_order_seq_cst);
     audioAdapter.recheckDrivers();
     EXPECT(audioAdapter.gateForTest(1) == WriteGate::Open);
-    micBusy.clear(std::memory_order_release);
+    micBusy.fetch_sub(1U, std::memory_order_release);
     audioAdapter.recheckDrivers();
     EXPECT(audioAdapter.gateForTest(1) == WriteGate::Refused);
 }
@@ -2893,15 +2893,15 @@ static void test_a_disable_waits_for_a_busy_pad() {
     adapter.setWatchPolicyForTest(SHORT_WATCH);
     plugWatched(prov, adapter, 1, GamepadIdentity::DS4);
     prov.watchSays(1, WATCH_CONDITION_DISABLED, WATCH_DEVNODE_HID_COLLECTION, 22);
-    std::atomic_flag& busy = adapter.inputBusyForTest(1);
-    EXPECT(!busy.test_and_set(std::memory_order_acquire));
+    std::atomic<uint32_t>& busy = adapter.inputInFlightForTest(1);
+    busy.fetch_add(1U, std::memory_order_seq_cst);
     std::future<void> recheck = std::async(std::launch::async, [&] { tick(prov, adapter); });
     const bool returned =
         recheck.wait_for(std::chrono::milliseconds(1000)) == std::future_status::ready;
     EXPECT(returned);
     EXPECT(adapter.gateForTest(1) == WriteGate::Open);
     EXPECT(adapter.hostDisabled(1).input);
-    busy.clear(std::memory_order_release);
+    busy.fetch_sub(1U, std::memory_order_release);
     recheck.wait();
     tick(prov, adapter);
     EXPECT(adapter.gateForTest(1) == WriteGate::Held);

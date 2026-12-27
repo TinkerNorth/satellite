@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace satellite::screen::win {
@@ -29,11 +30,15 @@ namespace satellite::screen::win {
 struct WinDisplaySnapshot {
     bool hasDisplay = false;
     HMONITOR monitor = nullptr;
+    std::string displayId;
+    std::wstring gdiDeviceName;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t refreshHz = 60;
     DisplayRotation rotation = DisplayRotation::Identity;
     CaptureColorSpace colorSpace = CaptureColorSpace::SdrBgra8;
+    bool hdr10Supported = false;
+    Hdr10MasteringMetadata masteringMetadata{};
     float sdrWhiteNits = DEFAULT_SDR_WHITE_NITS;
     float peakNits = DEFAULT_HDR_PEAK_NITS;
     WinAdapterInfo displayAdapter;
@@ -61,7 +66,10 @@ struct DxgiAcquiredFrame {
     int64_t errorCode = 0;
 };
 
-// Enumerates all DXGI adapters and finds the primary active desktop display.
+// Enumerates all DXGI adapters and finds the requested display (`targetDisplayId`
+// matching an opaque disp:<hash> ID or GDI device name), falling back to the primary
+// active desktop display when empty or not found.
+WinDisplaySnapshot probeDisplayById(std::string_view targetDisplayId);
 WinDisplaySnapshot probePrimaryDisplay();
 
 // Creates a multithread-protected D3D11 hardware device on the adapter matching the given LUID.
@@ -79,8 +87,10 @@ class DxgiCapture {
     DxgiCapture(const DxgiCapture&) = delete;
     DxgiCapture& operator=(const DxgiCapture&) = delete;
 
-    // Creates the D3D11 device on the primary display's adapter and opens Desktop Duplication.
-    bool initialize(std::string& errorDetail, int64_t& errorCode);
+    // Creates the D3D11 device on the selected display's adapter and opens Desktop Duplication.
+    // Empty `targetDisplayId` targets the primary display.
+    bool initialize(std::string& errorDetail, int64_t& errorCode,
+                    std::string_view targetDisplayId = {});
 
     // Blocks up to `timeoutMs` in AcquireNextFrame and copies any updated desktop texture to
     // the owned GPU-only surface before immediately releasing the duplication frame.
@@ -110,6 +120,7 @@ class DxgiCapture {
     D3D11_TEXTURE2D_DESC gpuCopyDesc_{};
 
     WinDisplaySnapshot display_;
+    std::string targetDisplayId_;
     CursorOverlay cursor_;
     std::vector<uint8_t> pointerShapeBuf_;
     uint32_t pointerShapePitch_ = 0;

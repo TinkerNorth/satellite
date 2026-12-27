@@ -140,12 +140,24 @@ static void test_status_exact_shape() {
                R"({"listening":true,"packets":12345,"senderIP":"192.168.1.42","udpPort":9876,)"
                R"("webPort":9871,"autoStart":true,"allowMouseControl":true,)"
                R"("allowScreen":true,"screenPort":9880,"screenSupported":false,)"
-               R"("discoveryBroadcastEnabled":false,)"
+               R"("screenDisplayStrategy":"auto","screenMatchClientMode":true,)"
+               R"("screenRefreshMultiplier":"2x","screenBlankPhysicalMonitors":false,)"
+               R"("screenHdrMode":"auto","screenPhysicalDisplayId":"",)"
+               R"("screenSoundStrategy":"auto","discoveryBroadcastEnabled":false,)"
                R"("controllerAudio":false,"controllerAudioMic":true,"controllerAudioSpeaker":true,)"
                R"("controllerAudioHaptics":true,"controllerAudioKeepDefaultDevice":true,)"
                R"("crashReporting":false,"crashReportingActive":false,)"
                R"("mdnsResponderActive":true,"backendAvailable":true,)"
                R"("backend":{"kind":"vigem","available":true}})"));
+
+    TEST("D-95 screen strategy preferences ride /api/status only, never SSE or /api/debug");
+    const StatusFields f = makeFields();
+    for (const char* key : {"screenDisplayStrategy", "screenMatchClientMode",
+                            "screenRefreshMultiplier", "screenBlankPhysicalMonitors",
+                            "screenHdrMode", "screenPhysicalDisplayId", "screenSoundStrategy"}) {
+        EXPECT(buildDebugJson(f).find(key) == std::string::npos);
+        EXPECT(jsonDump(buildSseStatusObject(f)).find(key) == std::string::npos);
+    }
 }
 
 // The dashboard seeds its toggle from /api/status and treats an absent key as

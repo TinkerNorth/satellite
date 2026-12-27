@@ -109,6 +109,37 @@ void testNv12ToI420() {
     EXPECT_EQ(vPlane[0], uint8_t{200});
 }
 
+void testRgb2101010ToP010Bt2020Pq() {
+    TEST("XRGB2101010 converts to BT.2020 PQ limited-range P010 (Y=64..940 << 6, UV=512 << 6)");
+    const uint32_t w = 4U;
+    const uint32_t h = 4U;
+    const size_t pixels = size_t{w} * h;
+    std::vector<uint8_t> src(pixels * 4U, 0U);
+    const uint32_t white10 = (0x3FFU << 20U) | (0x3FFU << 10U) | 0x3FFU;
+    for (uint32_t y = 0U; y < h; ++y) {
+        for (uint32_t x = 2U; x < w; ++x) {
+            const size_t off = (size_t{y} * w + x) * 4U;
+            src[off + 0U] = static_cast<uint8_t>(white10 & 0xFFU);
+            src[off + 1U] = static_cast<uint8_t>((white10 >> 8U) & 0xFFU);
+            src[off + 2U] = static_cast<uint8_t>((white10 >> 16U) & 0xFFU);
+            src[off + 3U] = static_cast<uint8_t>((white10 >> 24U) & 0xFFU);
+        }
+    }
+
+    std::vector<uint16_t> yPlane(pixels, 0U);
+    std::vector<uint16_t> uvPlane(size_t{w} * (h / 2U), 0U);
+    const PixelSource ps{src.data(), src.size(), w, h, w * 4U, FOURCC_XRGB2101010};
+    const P010Dest dst{yPlane.data(), w * 2U, uvPlane.data(), w * 2U, w, h};
+    EXPECT(convertToP010Bt2020Pq(ps, dst));
+
+    EXPECT_EQ(static_cast<uint16_t>(yPlane[0] >> 6U), uint16_t{64});
+    EXPECT_EQ(static_cast<uint16_t>(yPlane[2] >> 6U), uint16_t{940});
+    EXPECT_EQ(static_cast<uint16_t>(uvPlane[0] >> 6U), uint16_t{512});
+    EXPECT_EQ(static_cast<uint16_t>(uvPlane[1] >> 6U), uint16_t{512});
+    EXPECT_EQ(static_cast<uint16_t>(uvPlane[2] >> 6U), uint16_t{512});
+    EXPECT_EQ(static_cast<uint16_t>(uvPlane[3] >> 6U), uint16_t{512});
+}
+
 } // namespace
 
 int main() {
@@ -116,5 +147,6 @@ int main() {
         testXrgbToNv12Colors();
         testXrgb2101010AndI420Downscale();
         testNv12ToI420();
+        testRgb2101010ToP010Bt2020Pq();
     });
 }

@@ -15,6 +15,7 @@
 #include <vpl/mfxstructures.h>
 #include <vpl/mfxvideo.h>
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -30,6 +31,8 @@ class VplEncoder final : public IWinVideoEncoder {
     VplEncoder& operator=(const VplEncoder&) = delete;
 
     WinEncoderBackend backend() const noexcept override { return WinEncoderBackend::OneVpl; }
+    uint32_t maxReferenceDistance() const noexcept override { return ltrEnabled_ ? 16U : 1U; }
+    bool isHdr10() const noexcept override { return hdr10_; }
     bool initialize(const WinEncoderConfig& cfg, std::string& errorDetail,
                     int64_t& errorCode) override;
     WinEncodeOutput encode(const WinEncodeInput& in) override;
@@ -38,7 +41,15 @@ class VplEncoder final : public IWinVideoEncoder {
     struct RuntimeApi;
 
   private:
+    struct LtrEntry {
+        bool valid = false;
+        uint32_t frame = 0U;
+        uint32_t frameOrder = 0U;
+    };
+    static constexpr size_t MAX_VPL_LTR_ENTRIES = 3U;
+
     bool applyDynamicBitrate(uint64_t bitsPerSecond);
+    int findLtrEntryForFrame(uint32_t refFrame) const noexcept;
 
     UniqueModule runtimeMod_;
     RuntimeApi* api_ = nullptr;
@@ -55,9 +66,17 @@ class VplEncoder final : public IWinVideoEncoder {
     mfxExtCodingOption2 co2_{};
     mfxExtCodingOption3 co3_{};
     mfxExtVideoSignalInfo vsi_{};
-    mfxExtBuffer* extBufs_[4]{};
+    mfxExtMasteringDisplayColourVolume mdcv_{};
+    mfxExtContentLightLevelInfo clli_{};
+    mfxExtBuffer* extBufs_[6]{};
 
     VideoCodec codec_ = VideoCodec::H264;
+    bool hdr10_ = false;
+    Hdr10MasteringMetadata hdr10Metadata_{};
+    bool ltrEnabled_ = false;
+    uint32_t nextLtrSlot_ = 0U;
+    uint32_t framesSinceLtrMark_ = 0U;
+    std::array<LtrEntry, MAX_VPL_LTR_ENTRIES> ltrEntries_{};
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     uint32_t fps_ = 60;
@@ -67,6 +86,7 @@ class VplEncoder final : public IWinVideoEncoder {
 
     std::vector<uint8_t> bitstreamStorage_;
     std::vector<uint8_t> sanitizedBuf_;
+    UniqueHandle busyTimer_;
 };
 
 } // namespace satellite::screen::win

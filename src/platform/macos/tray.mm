@@ -37,6 +37,7 @@ static NSString* const kPairDeclineActionId = @"com.tinkernorth.satellite.pair.d
                        sessions:(SessionService*)sessions
                          screen:(satellite::screen::ScreenService*)screen;
 - (void)openUI:(id)sender;
+- (void)restoreDisplays:(id)sender;
 - (void)stopShowing:(id)sender;
 - (void)toggleMouseControl:(id)sender;
 - (void)toggleScreenViewing:(id)sender;
@@ -274,6 +275,7 @@ static void promptForPairing(const std::string& deviceId) {
         in.webPort = cfg->webPort;
     }
     in.screenRows = screen_->tooltipRows();
+    in.physicalMonitorsBlanked = screen_->physicalMonitorsBlanked();
     in.pendingPairRequests = pendingPairRequests().size();
     if (updates_ != nullptr) {
         const UpdateStatusSnapshot snap = updates_->snapshot();
@@ -332,6 +334,20 @@ static void promptForPairing(const std::string& deviceId) {
 - (void)openUI:(id)sender {
     (void)sender;
     [self openLocalPath:@"/dashboard"];
+}
+
+- (void)restoreDisplays:(id)sender {
+    (void)sender;
+    if (g_configStore) {
+        g_configStore->update([](Config& cfg) {
+            if (!cfg.screenBlankPhysicalMonitors) return false;
+            cfg.screenBlankPhysicalMonitors = false;
+            return true;
+        });
+    }
+    logMsg(LogLevel::INFO, "tray", "The operator restored physical displays");
+    screen_->restorePhysicalDisplays();
+    [self refreshStatusItem];
 }
 
 - (void)stopShowing:(id)sender {
@@ -523,7 +539,8 @@ static void promptForPairing(const std::string& deviceId) {
     [menu addItem:quitItem];
 }
 
-// What a device shows or plays, a row each, and the one item that ends it.
+// What a device shows or plays, a row each, optional physical-display restore, and the one item
+// that ends viewing.
 - (void)addScreenItemsTo:(NSMenu*)menu {
     for (const std::string& row : screen_->rows()) {
         NSMenuItem* rowItem =
@@ -532,6 +549,15 @@ static void promptForPairing(const std::string& deviceId) {
                                 keyEquivalent:@""];
         [rowItem setEnabled:NO];
         [menu addItem:rowItem];
+    }
+    const std::string restore = screen_->restoreDisplaysItem();
+    if (!restore.empty()) {
+        NSMenuItem* restoreItem =
+            [[NSMenuItem alloc] initWithTitle:[NSString stringWithUTF8String:restore.c_str()]
+                                       action:@selector(restoreDisplays:)
+                                keyEquivalent:@""];
+        [restoreItem setTarget:self];
+        [menu addItem:restoreItem];
     }
     const std::string stop = screen_->stopItem();
     if (stop.empty()) return;

@@ -102,6 +102,10 @@ void testTheMenu() {
     TEST("a TV's name comes from the network: bytes that are no UTF-8 read as on the dashboard");
     EXPECT_EQ(menu(signOf({"tv/x", "Wohnzimmer \xE4 TV"}, nowhere())),
               std::string("Screen on Wohnzimmer \xEF\xBF\xBD TV | [Stop showing the screen]"));
+
+    TEST("restoreDisplaysItem is present only when physical monitors need restoring");
+    EXPECT_EQ(restoreDisplaysItem(false, {}), std::string());
+    EXPECT_EQ(restoreDisplaysItem(true, {}), std::string("Restore physical displays"));
 }
 
 // "&" in a Windows menu and "_" in a GTK one mark the letter after them; two are one drawn.
@@ -192,6 +196,7 @@ void testTheMacsMenus() {
               std::string("Screen on Living room TV | [Stop Showing the Screen]"));
     EXPECT_EQ(menu(signOf(nowhere(), pixel()), mac),
               std::string("Sound on Pixel 9 | [Stop Playing the Sound]"));
+    EXPECT_EQ(restoreDisplaysItem(true, mac), std::string("Restore Physical Displays"));
     EXPECT_EQ(mac.screenStarted, ScreenWords{}.screenStarted);
     EXPECT_EQ(mac.soundStarted, ScreenWords{}.soundStarted);
 

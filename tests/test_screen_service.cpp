@@ -838,7 +838,7 @@ void testBrokenPictures() {
         EXPECT(phone.endedWith() == reason);
         // One that breaks before the viewer was heard has nobody to send END to; the
         // state and its notice say it.
-        EXPECT(host.notices.lastEpoch == host.epoch.current());
+        EXPECT(waitUntil([&] { return host.notices.lastEpoch == host.epoch.current(); }));
         if (how == Break::GoesDeaf) EXPECT(phone.wasTold(reason));
         // The operator reads it of the last try. No device loses its permission for it, or
         // nobody could try again.
@@ -1067,6 +1067,58 @@ void testCheckThatHangs() {
     EXPECT_EQ(told(host.screen.check()), ALL_WORKED);
 }
 
+void testD95CapabilitiesTelemetryAndBlankingConfirm() {
+    TEST("D-95: hostCapabilities, live stream.telemetry with epoch stability, and 15s blanking "
+         "confirmation rollback");
+    std::atomic<int> rolledBack{0};
+    ScreenWaits waits = shortWaits();
+    waits.blankConfirmTimeout = 80ms;
+    ScreenSettings settings;
+    settings.onBlankMonitorsRolledBack = [&] { rolledBack++; };
+
+    ScreenHostFixture host(settings, waits);
+    host.screen.start();
+    const satellite::HostMediaCapabilities caps = host.screen.hostCapabilities();
+    EXPECT(caps.screen.strategyConfigured == DisplayStrategy::Auto);
+    EXPECT(caps.sound.strategyConfigured == SoundStrategy::Auto);
+
+    ScreenDevice phone(host, "a");
+    EXPECT(phone.play() == ScreenAnswer::Ok && phone.sees(30));
+
+    // Telemetry updates flow on GET /api/screen without bumping screenEpoch!
+    const uint32_t epochBefore = host.epoch.current();
+    const ScreenDocument doc1 = phone.read();
+    EXPECT(doc1.telemetry.has_value());
+    EXPECT(waitUntil([&] { return phone.viewer->frames >= 60; }));
+    const ScreenDocument doc2 = phone.read();
+    EXPECT(doc2.telemetry.has_value());
+    EXPECT_EQ(host.epoch.current(), epochBefore);
+
+    // Confirming within timeout succeeds and does not roll back.
+    host.screen.beginBlankMonitorsConfirmation();
+    EXPECT(host.screen.overview().blankConfirmPending);
+    const ScreenOverview confirmed = host.screen.confirmBlankMonitors();
+    EXPECT(!confirmed.blankConfirmPending);
+    EXPECT_EQ(rolledBack.load(), 0);
+
+    // Leaving unconfirmed past timeout automatically rolls back and invokes callback.
+    host.screen.beginBlankMonitorsConfirmation();
+    EXPECT(waitUntil([&] { return rolledBack.load() == 1; }));
+    EXPECT(!host.screen.overview().blankConfirmPending);
+
+    // Explicit restorePhysicalDisplays cancels any pending confirmation and returns overview.
+    host.screen.beginBlankMonitorsConfirmation();
+    TrayScreen tray(host.screen, {});
+    static_cast<void>(tray.refresh());
+    EXPECT_EQ(tray.restoreDisplaysItem(), std::string("Restore physical displays"));
+    tray.restorePhysicalDisplays();
+    static_cast<void>(tray.refresh());
+    EXPECT(tray.restoreDisplaysItem().empty());
+    const ScreenOverview restored = host.screen.overview();
+    EXPECT(!restored.blankConfirmPending);
+    EXPECT(!restored.physicalMonitorsBlanked);
+}
+
 } // namespace
 
 int main() {
@@ -1104,5 +1156,6 @@ int main() {
         testCheckWhileViewing();
         testCheckThatHangs();
         testConsentAndChangeCallback();
+        testD95CapabilitiesTelemetryAndBlankingConfirm();
     });
 }

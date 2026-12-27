@@ -346,6 +346,95 @@ void testNormalizeAndStripAudFiller() {
     EXPECT(hps.pps == hevcPps);
 }
 
+void testHdr10HevcAndAv1Builders() {
+    TEST("HEVC SPS with HDR10 profile gets BT.2020 PQ VUI + zero reorder + SEI 137/144");
+    // Build a complete minimal HEVC SPS (including scaling/amp/sao/pcm/rps/lt/tmvp/strong/vui=0)
+    BitPacker b;
+    b.u(4, 0).u(3, 0).u(1, 1); // vps_id, max_sub_layers_minus1=0, temporal_id_nesting=1
+    b.u(8, 2).u(32, 0x20000000U).u(48, 0x900000000000ULL).u(8, 150); // Main10
+    b.ue(0).ue(1).ue(3840).ue(2160).u(1, 0);                         // sps_id, 4:2:0, 4K, no crop
+    b.ue(2).ue(2).ue(4);                                             // 10-bit luma/chroma, poc
+    b.u(1, 1).ue(4).ue(2).ue(1);                                     // reorder=2 (dirty)
+    b.ue(0).ue(3).ue(0).ue(3).ue(0).ue(0);                           // cb/tb sizes & depth
+    b.u(1, 0).u(1, 1).u(1, 1).u(1, 0); // scaling=0, amp=1, sao=1, pcm=0
+    b.ue(0).u(1, 0).u(1, 1).u(1, 1);   // st_rps=0, lt=0, tmvp=1, strong=1
+    b.u(1, 0).u(1, 0);                 // vui_present=0, ext=0
+    const Bytes escaped = rbspToNal(b.rbsp());
+    Bytes hdrSps;
+    hdrSps.push_back(satellite::bits::lowByte(satellite::bits::u32(HEVC_NAL_SPS) << 1U));
+    hdrSps.push_back(0x01U);
+    hdrSps.insert(hdrSps.end(), escaped.begin(), escaped.end());
+
+    const auto patched = patchHevcSpsLowLatency(hdrSps, ColorProfile::Hdr10PqBt2020Limited);
+    EXPECT(patched.has_value());
+    if (patched) {
+        HevcSpsInfo info{};
+        EXPECT(inspectHevcSps(*patched, info));
+        EXPECT_EQ(info.bitDepthLuma, 10U);
+        EXPECT(info.allLayersZeroReorder);
+        EXPECT(info.vuiPresent);
+        EXPECT(info.videoSignalTypePresent);
+        EXPECT(!info.videoFullRange);
+        EXPECT(info.colourDescriptionPresent);
+        EXPECT_EQ(info.colourPrimaries, VUI_COLOUR_BT2020_PRIMARIES);
+        EXPECT_EQ(info.transferCharacteristics, VUI_TRANSFER_PQ_ST2084);
+        EXPECT_EQ(info.matrixCoefficients, VUI_MATRIX_BT2020_NCL);
+    }
+
+    const Hdr10MasteringMetadata meta;
+    const Bytes sei = buildHevcHdr10SeiNal(meta);
+    EXPECT(sei.size() > 30U);
+    EXPECT_EQ(static_cast<uint8_t>((satellite::bits::u32(sei[0]) >> 1U) & 0x3FU),
+              HEVC_NAL_PREFIX_SEI);
+    const Bytes seiRbsp = nalToRbsp(std::span<const uint8_t>(sei).subspan(2));
+    EXPECT_EQ(seiRbsp[0], HEVC_SEI_MASTERING_DISPLAY);
+    EXPECT_EQ(seiRbsp[1], uint8_t{24});
+    EXPECT_EQ(seiRbsp[26], HEVC_SEI_CONTENT_LIGHT_LEVEL);
+    EXPECT_EQ(seiRbsp[27], uint8_t{4});
+
+    TEST("normalizeAccessUnit injects HDR10 SEI right after HEVC SPS when requested");
+    NormalizeOptions opts;
+    opts.codec = VideoCodec::Hevc;
+    opts.inputFormat = BitstreamFormat::AnnexB;
+    opts.patchSps = true;
+    opts.colorProfile = ColorProfile::Hdr10PqBt2020Limited;
+    opts.hdr10Metadata = meta;
+    Bytes inAu;
+    appendAnnexBNal(hdrSps, inAu);
+    appendAnnexBNal(Bytes{0x26, 0x01, 0xAF}, inAu);
+    Bytes outAu;
+    EXPECT(normalizeAccessUnit(inAu, opts, outAu));
+    const auto outNals = splitAnnexBNals(outAu);
+    EXPECT_EQ(outNals.size(), size_t{3}); // SPS, PREFIX_SEI, IDR
+    if (outNals.size() == 3U) {
+        const auto secondType = static_cast<uint8_t>(
+            (satellite::bits::u32(outAu[outNals[1].payloadOffset]) >> 1U) & 0x3FU);
+        EXPECT_EQ(secondType, HEVC_NAL_PREFIX_SEI);
+    }
+
+    TEST("AV1 color_config and HDR10 MDCV/CLL metadata OBUs match ITU-T H.273 / AV1 6.7");
+    const Av1ColorConfig sdr = av1ColorConfigFor(ColorProfile::SdrBt709Limited);
+    EXPECT_EQ(sdr.bitDepth, uint8_t{8});
+    EXPECT_EQ(sdr.colorPrimaries, VUI_COLOUR_BT709);
+    const Av1ColorConfig hdr = av1ColorConfigFor(ColorProfile::Hdr10PqBt2020Limited);
+    EXPECT_EQ(hdr.bitDepth, uint8_t{10});
+    EXPECT_EQ(hdr.colorPrimaries, VUI_COLOUR_BT2020_PRIMARIES);
+    EXPECT_EQ(hdr.transferCharacteristics, VUI_TRANSFER_PQ_ST2084);
+    EXPECT_EQ(hdr.matrixCoefficients, VUI_MATRIX_BT2020_NCL);
+    EXPECT(!hdr.colorRangeFull);
+
+    const Bytes obus = buildAv1Hdr10MetadataObus(meta);
+    // OBU 1: header(1) + size(1, value 26) + type(1, MDCV=2) + 24 bytes + trailing(1) = 28 bytes
+    // OBU 2: header(1) + size(1, value 6) + type(1, CLL=1) + 4 bytes + trailing(1) = 8 bytes
+    EXPECT_EQ(obus.size(), size_t{36});
+    EXPECT_EQ(static_cast<uint8_t>((satellite::bits::u32(obus[0]) >> 3U) & 0x0FU),
+              AV1_OBU_METADATA);
+    EXPECT_EQ(obus[2], AV1_METADATA_TYPE_HDR_MDCV);
+    EXPECT_EQ(static_cast<uint8_t>((satellite::bits::u32(obus[28]) >> 3U) & 0x0FU),
+              AV1_OBU_METADATA);
+    EXPECT_EQ(obus[30], AV1_METADATA_TYPE_HDR_CLL);
+}
+
 } // namespace
 
 int main() {
@@ -354,5 +443,6 @@ int main() {
         testH264PatchingAndBt709();
         testHevcInspectionAndPatching();
         testNormalizeAndStripAudFiller();
+        testHdr10HevcAndAv1Builders();
     });
 }

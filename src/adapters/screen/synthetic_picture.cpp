@@ -73,8 +73,9 @@ void SyntheticPicture::fill(std::span<uint8_t> out, uint32_t frame, bool keyfram
 PictureStartResult SyntheticPicture::start(const PictureStart& what, IPictureSink& sink) {
     stop();
     stopping_.store(false, std::memory_order_seq_cst);
+    activeStart_ = what;
     frame_.assign(what.maxFrameBytes, 0);
-    thread_ = std::thread([this, what, &sink] { run(what, sink); });
+    thread_ = std::thread([this, &sink] { run(activeStart_, sink); });
     PictureStartResult out;
     out.started = true;
     return out;
