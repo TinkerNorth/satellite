@@ -375,7 +375,12 @@ SteadyClock::time_point captureTimeFromQpc(UINT64 qpcPos100ns, DWORD flags, uint
 
 class EndpointNotificationClient final : public IMMNotificationClient {
   public:
-    explicit EndpointNotificationClient(WasapiSoundPort& owner) noexcept : owner_(owner) {}
+    explicit EndpointNotificationClient(WasapiSoundPort& owner) noexcept : owner_(&owner) {}
+
+    void detach() noexcept {
+        std::lock_guard<std::mutex> lock(ownerMtx_);
+        owner_ = nullptr;
+    }
 
     ULONG STDMETHODCALLTYPE AddRef() override {
         return refCount_.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -401,40 +406,46 @@ class EndpointNotificationClient final : public IMMNotificationClient {
 
     HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR pwstrDeviceId,
                                                    DWORD /*dwNewState*/) override {
-        owner_.onEndpointNotification(true, pwstrDeviceId, false);
+        notify(true, pwstrDeviceId, false);
         return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR pwstrDeviceId) override {
-        owner_.onEndpointNotification(false, pwstrDeviceId, false);
+        notify(false, pwstrDeviceId, false);
         return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR pwstrDeviceId) override {
-        owner_.onEndpointNotification(true, pwstrDeviceId, false);
+        notify(true, pwstrDeviceId, false);
         return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role,
                                                      LPCWSTR pwstrDefaultDeviceId) override {
-        if (flow == eRender && role == eConsole) {
-            owner_.onEndpointNotification(true, pwstrDefaultDeviceId, true);
-        }
+        if (flow == eRender && role == eConsole) { notify(true, pwstrDefaultDeviceId, true); }
         return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR pwstrDeviceId,
                                                      const PROPERTYKEY key) override {
         if (samePropertyKey(key, kPkeyDeviceFriendlyName)) {
-            owner_.onEndpointNotification(false, pwstrDeviceId, false);
+            notify(false, pwstrDeviceId, false);
         } else if (samePropertyKey(key, kPkeyAudioEngineDeviceFormat)) {
-            owner_.onEndpointNotification(true, pwstrDeviceId, false);
+            notify(true, pwstrDeviceId, false);
         }
         return S_OK;
     }
 
   private:
-    WasapiSoundPort& owner_;
+    void notify(bool defaultOrFormatChanged, LPCWSTR deviceId, bool isDefaultDeviceEvent) {
+        std::lock_guard<std::mutex> lock(ownerMtx_);
+        if (owner_ != nullptr) {
+            owner_->onEndpointNotification(defaultOrFormatChanged, deviceId, isDefaultDeviceEvent);
+        }
+    }
+
+    std::mutex ownerMtx_;
+    WasapiSoundPort* owner_ = nullptr;
     std::atomic<ULONG> refCount_{1};
 };
 
@@ -696,6 +707,7 @@ void WasapiSoundPort::notifyWatcherLoop() {
         }
     }
     bgVirtualAudio.unmuteEndpoint(enumerator);
+    client->detach();
     if (SUCCEEDED(regHr)) { enumerator->UnregisterEndpointNotificationCallback(client); }
     client->Release();
     enumerator->Release();

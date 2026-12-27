@@ -30,7 +30,8 @@ bool equalsIgnoreCase(std::wstring_view a, std::wstring_view b) noexcept {
 // under an exiting OS worker thread (intermittent 0xC0000005 on Windows).
 bool shouldPinSystemDll(std::wstring_view dllName) noexcept {
     return equalsIgnoreCase(dllName, L"mfplat.dll") || equalsIgnoreCase(dllName, L"d3d11.dll") ||
-           equalsIgnoreCase(dllName, L"dxgi.dll");
+           equalsIgnoreCase(dllName, L"dxgi.dll") ||
+           equalsIgnoreCase(dllName, L"d3dcompiler_47.dll");
 }
 
 bool hasDisallowedChars(std::wstring_view name) noexcept {

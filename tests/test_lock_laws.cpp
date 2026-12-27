@@ -2100,8 +2100,7 @@ void runTheWindowsScreenPorts() {
         void onSoundFailed(int64_t) noexcept override {}
     };
 
-    TEST("windows screen law: WindowsPicturePort and WasapiSoundPort probe and run without "
-         "violating ScreenPicture or AudioWorker lock laws");
+    TEST("windows picture law: WindowsPicturePort probes and runs without locking ScreenPicture");
     WindowsPicturePort picture;
     picture.setChangeCallback([] {});
     (void)picture.support();
@@ -2116,6 +2115,7 @@ void runTheWindowsScreenPorts() {
         picture.stop();
     }
 
+    TEST("windows sound law: WasapiSoundPort probes and runs without locking AudioWorker");
     WasapiSoundPort sound;
     sound.setChangeCallback([] {});
     (void)sound.support();

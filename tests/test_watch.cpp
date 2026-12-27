@@ -93,12 +93,78 @@ struct Frames {
 #ifdef _WIN32
 
 HANDLE watched = nullptr;
+std::atomic<const char*> watchedTestName{nullptr};
+std::atomic_flag crashReported{};
+
+#if defined(_M_X64) || defined(__x86_64__)
+Frames unwindFromContext(CONTEXT context) noexcept {
+    Frames out;
+    if (context.Rip == 0 && context.Rsp >= 0x10000ULL) {
+        // Capture the caller when a null function pointer call faults at RIP == 0.
+        out.at[out.count++] = 0;
+        context.Rip = *reinterpret_cast<const DWORD64*>(context.Rsp);
+        context.Rsp += sizeof(DWORD64);
+    }
+    while (out.count < out.at.size() && context.Rip != 0) {
+        out.at[out.count++] = context.Rip;
+        DWORD64 base = 0;
+        auto* const function = RtlLookupFunctionEntry(context.Rip, &base, nullptr);
+        if (function != nullptr) {
+            void* handler = nullptr;
+            DWORD64 frame = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, context.Rip, function, &context, &handler,
+                             &frame, nullptr);
+        } else if (out.count == 1 && context.Rsp >= 0x10000ULL) {
+            // Only a function that calls none has no entry: its caller is on top.
+            context.Rip = *reinterpret_cast<const DWORD64*>(context.Rsp);
+            context.Rsp += sizeof(DWORD64);
+        } else {
+            break;
+        }
+    }
+    return out;
+}
+#endif
+
+void printFrames(const Frames& frames) noexcept;
+
+LONG WINAPI onUnhandledException(EXCEPTION_POINTERS* info) noexcept {
+    if (crashReported.test_and_set(std::memory_order_acq_rel)) { return EXCEPTION_CONTINUE_SEARCH; }
+    std::array<char, NAME_MAX_BYTES> name{};
+    for (size_t i = 0; i + 1 < name.size(); ++i) {
+        const char ch = caseName[i].load(std::memory_order_relaxed);
+        name[i] = ch;
+        if (ch == '\0') break;
+    }
+    const char* const test = watchedTestName.load(std::memory_order_acquire);
+    const unsigned long code =
+        (info != nullptr && info->ExceptionRecord != nullptr)
+            ? static_cast<unsigned long>(info->ExceptionRecord->ExceptionCode)
+            : 0UL;
+    const unsigned long long addr =
+        (info != nullptr && info->ExceptionRecord != nullptr)
+            ? static_cast<unsigned long long>(
+                  reinterpret_cast<uintptr_t>(info->ExceptionRecord->ExceptionAddress))
+            : 0ULL;
+    const unsigned long tid = static_cast<unsigned long>(GetCurrentThreadId());
+    writeStderrLine("%s: CRASH code=0x%08lx addr=0x%llx tid=%lu in [%s]\n",
+                    test != nullptr ? test : "test", code, addr, tid, name.data());
+#if defined(_M_X64) || defined(__x86_64__)
+    if (info != nullptr && info->ContextRecord != nullptr) {
+        const Frames frames = unwindFromContext(*info->ContextRecord);
+        writeStderrLine("  crashing thread's stack:%s\n", frames.count == 0 ? " none" : "");
+        printFrames(frames);
+    }
+#endif
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 
 void watchThisThread() noexcept {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
 #ifdef _MSC_VER
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
+    SetUnhandledExceptionFilter(onUnhandledException);
     if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &watched, 0,
                         FALSE, DUPLICATE_SAME_ACCESS) == 0) {
         watched = nullptr;
@@ -113,31 +179,13 @@ Frames framesOfWatched() noexcept {
     if (watched == nullptr || SuspendThread(watched) == static_cast<DWORD>(-1)) return out;
     CONTEXT context{};
     context.ContextFlags = CONTEXT_FULL;
-    if (GetThreadContext(watched, &context) != 0) {
-        while (out.count < out.at.size() && context.Rip != 0) {
-            out.at[out.count++] = context.Rip;
-            DWORD64 base = 0;
-            auto* const function = RtlLookupFunctionEntry(context.Rip, &base, nullptr);
-            if (function != nullptr) {
-                void* handler = nullptr;
-                DWORD64 frame = 0;
-                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, context.Rip, function, &context, &handler,
-                                 &frame, nullptr);
-            } else if (out.count == 1) {
-                // Only a function that calls none has no entry: its caller is on top.
-                context.Rip = *reinterpret_cast<const DWORD64*>(context.Rsp);
-                context.Rsp += sizeof(DWORD64);
-            } else {
-                break;
-            }
-        }
-    }
+    if (GetThreadContext(watched, &context) != 0) { out = unwindFromContext(context); }
     ResumeThread(watched);
 #endif
     return out;
 }
 
-void printFrames(const Frames& frames) {
+void printFrames(const Frames& frames) noexcept {
     const HANDLE process = GetCurrentProcess();
     static const bool ready = [process] {
         SymSetOptions(SYMOPT_UNDNAME | SYMOPT_LOAD_LINES);
@@ -146,27 +194,28 @@ void printFrames(const Frames& frames) {
     constexpr size_t SYMBOL_NAME_MAX = 512;
     for (size_t i = 0; i < frames.count; i++) {
         // A return address is behind the call, which can be the last thing of its line.
-        const DWORD64 at = frames.at[i] - (i == 0 ? 0 : 1);
+        const DWORD64 at = frames.at[i] - (i == 0 || frames.at[i] == 0 ? 0 : 1);
         std::array<char, MAX_PATH> module{};
         HMODULE base = nullptr;
-        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               reinterpret_cast<const char*>(at), &base) != 0) {
+        if (at != 0 && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                          reinterpret_cast<const char*>(at), &base) != 0) {
             GetModuleFileNameA(base, module.data(), static_cast<DWORD>(module.size() - 1));
         }
-        const std::string path = module.data();
-        const std::string file = path.substr(path.find_last_of('\\') + 1);
+        const char* const slash = std::strrchr(module.data(), '\\');
+        const char* const file = slash != nullptr ? slash + 1 : module.data();
         alignas(SYMBOL_INFO) std::array<char, sizeof(SYMBOL_INFO) + SYMBOL_NAME_MAX> room{};
         auto* const symbol = reinterpret_cast<SYMBOL_INFO*>(room.data());
         symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
         symbol->MaxNameLen = SYMBOL_NAME_MAX - 1;
         DWORD64 into = 0;
-        const bool named = ready && SymFromAddr(process, at, &into, symbol) != 0;
+        const bool named = ready && at != 0 && SymFromAddr(process, at, &into, symbol) != 0;
         IMAGEHLP_LINE64 line{};
         line.SizeOfStruct = sizeof(line);
         DWORD column = 0;
-        const bool lined = ready && SymGetLineFromAddr64(process, at, &column, &line) != 0;
-        writeStderrLine("    #%-2zu %s+0x%llx %s %s:%lu\n", i, file.c_str(),
+        const bool lined =
+            ready && at != 0 && SymGetLineFromAddr64(process, at, &column, &line) != 0;
+        writeStderrLine("    #%-2zu %s+0x%llx %s %s:%lu\n", i, file,
                         static_cast<unsigned long long>(at - reinterpret_cast<uintptr_t>(base)),
                         named ? symbol->Name : "?", lined ? line.FileName : "?",
                         lined ? line.LineNumber : 0);
@@ -356,6 +405,9 @@ void caseStarted(const std::string& name) noexcept {
 }
 
 Watch::Watch(const char* testName) : testName_(testName) {
+#ifdef _WIN32
+    watchedTestName.store(testName, std::memory_order_release);
+#endif
     watchThisThread();
     caseStarted("before the first case");
     const std::chrono::milliseconds limit = limitFromEnvironment();

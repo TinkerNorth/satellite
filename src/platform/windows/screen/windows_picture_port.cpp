@@ -351,7 +351,10 @@ void WindowsPicturePort::watcherLoop() {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    if (hwnd != nullptr) { DestroyWindow(hwnd); }
+    if (hwnd != nullptr) {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        DestroyWindow(hwnd);
+    }
 }
 
 WindowsPicturePort::ProbeOutcome WindowsPicturePort::probeSystem(std::string_view targetDisplayId) {
