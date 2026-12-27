@@ -74,6 +74,7 @@ std::string buildBackendStatusJson() {
     JsonOut j = backendJsonObj(probeBackend());
     j["backends"] =
         JsonOut::parse(satellite::buildBackendsJson(enumerateBackends(), controllerAudioEnabled()));
+    j["driverInstallInFlight"] = isDriverInstallInFlight();
     return jsonDump(j);
 }
 

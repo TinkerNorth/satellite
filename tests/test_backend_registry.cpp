@@ -763,22 +763,19 @@ static void test_driverVersionState_derivation() {
 static void test_bundled_pins_are_the_driver_binaries_not_the_installers() {
     TEST("driver_pins.h: the versions the banner compares are the driver binaries' own");
     EXPECT_EQ(std::string(SATELLITE_VIGEMBUS_BUNDLED_DRIVER_VERSION), std::string("1.21.442.0"));
-    EXPECT_EQ(std::string(SATELLITE_HIDMAESTRO_BUNDLED_DRIVER_VERSION), std::string("2.1.0.1716"));
+    EXPECT_EQ(std::string(SATELLITE_HIDMAESTRO_BUNDLED_DRIVER_VERSION), std::string("2.4.3.2031"));
 
     TEST("driver_pins.h: the release versions are separate and are not compared");
     EXPECT_EQ(std::string(SATELLITE_VIGEMBUS_BUNDLED_VERSION), std::string("1.22.0"));
-    EXPECT_EQ(std::string(SATELLITE_HIDMAESTRO_SDK_VERSION), std::string("2.3.0"));
+    EXPECT_EQ(std::string(SATELLITE_HIDMAESTRO_SDK_VERSION), std::string("2.4.3"));
     EXPECT_EQ(
         std::string(driverVersionState("1.21.442.0", SATELLITE_VIGEMBUS_BUNDLED_DRIVER_VERSION)),
         std::string(DRIVER_VERSION_STATE_CURRENT));
     EXPECT_EQ(
-        std::string(driverVersionState("2.1.0.1716", SATELLITE_HIDMAESTRO_BUNDLED_DRIVER_VERSION)),
+        std::string(driverVersionState("2.4.3.2031", SATELLITE_HIDMAESTRO_BUNDLED_DRIVER_VERSION)),
         std::string(DRIVER_VERSION_STATE_CURRENT));
-    // The drivers the 1.7.0 SDK (1.4.7.12), the 1.9.0 SDK (1.8.1.958), the
-    // 1.9.2 SDK (1.8.1.2248) and the 2.0.x SDKs (2.0.0.2201) laid down read as
-    // outdated against this pin: that is the banner a machine sees until the
-    // installer's helper upgrades the driver, and the reason the pin is the
-    // INF version, not the SDK's.
+    // Older driver versions (1.x, 2.0.x, 2.1.0, 2.4.0..2.4.2) read as outdated
+    // against the bundled 2.4.3.2031 INF version.
     EXPECT_EQ(
         std::string(driverVersionState("1.4.7.12", SATELLITE_HIDMAESTRO_BUNDLED_DRIVER_VERSION)),
         std::string(DRIVER_VERSION_STATE_OUTDATED));
@@ -792,16 +789,25 @@ static void test_bundled_pins_are_the_driver_binaries_not_the_installers() {
         std::string(driverVersionState("2.0.0.2201", SATELLITE_HIDMAESTRO_BUNDLED_DRIVER_VERSION)),
         std::string(DRIVER_VERSION_STATE_OUTDATED));
     EXPECT_EQ(
-        std::string(driverVersionState("2.2.0.1", SATELLITE_HIDMAESTRO_BUNDLED_DRIVER_VERSION)),
+        std::string(driverVersionState("2.1.0.1716", SATELLITE_HIDMAESTRO_BUNDLED_DRIVER_VERSION)),
+        std::string(DRIVER_VERSION_STATE_OUTDATED));
+    EXPECT_EQ(
+        std::string(driverVersionState("2.4.0.100", SATELLITE_HIDMAESTRO_BUNDLED_DRIVER_VERSION)),
+        std::string(DRIVER_VERSION_STATE_OUTDATED));
+    EXPECT_EQ(
+        std::string(driverVersionState("2.4.2.100", SATELLITE_HIDMAESTRO_BUNDLED_DRIVER_VERSION)),
+        std::string(DRIVER_VERSION_STATE_OUTDATED));
+    EXPECT_EQ(
+        std::string(driverVersionState("2.5.0.1", SATELLITE_HIDMAESTRO_BUNDLED_DRIVER_VERSION)),
         std::string(DRIVER_VERSION_STATE_NEWER));
 }
 
 static void test_buildBackendsJson_driver_version_fields() {
-    TEST("buildBackendsJson: driverVersion/bundledVersion/versionState/restartPending ride each "
-         "entry");
+    TEST("buildBackendsJson: driverVersion/bundledVersion/versionState/restartPending/"
+         "runningDriverVersion/upgradeRequired ride each entry");
     std::vector<BackendRuntimeStatus> statuses = {
         {BACKEND_ID_VIGEM, true, "", "1.19.144.0", "1.21.442.0", true},
-        {BACKEND_ID_HIDMAESTRO, true, "", "1.4.7.12", "1.4.7.12", false},
+        {BACKEND_ID_HIDMAESTRO, true, "", "2.4.3.2031", "2.4.3.2031", false, "2.1.0", false},
     };
     Json j = Json::parse(buildBackendsJson(statuses, true));
     EXPECT(j.is_array() && j.size() == 2);
@@ -810,10 +816,21 @@ static void test_buildBackendsJson_driver_version_fields() {
     EXPECT_EQ(v["bundledVersion"].get<std::string>(), std::string("1.21.442.0"));
     EXPECT_EQ(v["versionState"].get<std::string>(), std::string("outdated"));
     EXPECT_EQ(v["restartPending"].get<bool>(), true);
+    EXPECT(v["runningDriverVersion"].is_null());
+    EXPECT_EQ(v["upgradeRequired"].get<bool>(), false);
     const Json& hm = j[1];
-    EXPECT_EQ(hm["driverVersion"].get<std::string>(), std::string("1.4.7.12"));
+    EXPECT_EQ(hm["driverVersion"].get<std::string>(), std::string("2.4.3.2031"));
     EXPECT_EQ(hm["versionState"].get<std::string>(), std::string("current"));
     EXPECT_EQ(hm["restartPending"].get<bool>(), false);
+    EXPECT_EQ(hm["runningDriverVersion"].get<std::string>(), std::string("2.1.0"));
+    EXPECT_EQ(hm["upgradeRequired"].get<bool>(), false);
+
+    TEST("buildBackendsJson: protocol-incompatible 1.x HIDMaestro sets upgradeRequired");
+    Json legacy = Json::parse(buildBackendsJson(
+        {{BACKEND_ID_HIDMAESTRO, true, "", "1.8.1.2248", "2.4.3.2031", false, "", true}}, true));
+    EXPECT_EQ(legacy[0]["versionState"].get<std::string>(), std::string("outdated"));
+    EXPECT_EQ(legacy[0]["upgradeRequired"].get<bool>(), true);
+    EXPECT(legacy[0]["runningDriverVersion"].is_null());
 
     TEST("buildBackendsJson: a host that read nothing reports nulls and unknown");
     Json u = Json::parse(buildBackendsJson({{BACKEND_ID_UINPUT, true, ""}}, true));
@@ -821,6 +838,8 @@ static void test_buildBackendsJson_driver_version_fields() {
     EXPECT(u[0]["bundledVersion"].is_null());
     EXPECT_EQ(u[0]["versionState"].get<std::string>(), std::string("unknown"));
     EXPECT_EQ(u[0]["restartPending"].get<bool>(), false);
+    EXPECT(u[0]["runningDriverVersion"].is_null());
+    EXPECT_EQ(u[0]["upgradeRequired"].get<bool>(), false);
 
     TEST("buildBackendsJson: a missing driver still carries the bundled version it would get");
     Json m = Json::parse(buildBackendsJson(
@@ -829,6 +848,8 @@ static void test_buildBackendsJson_driver_version_fields() {
     EXPECT_EQ(m[0]["bundledVersion"].get<std::string>(), std::string("1.21.442.0"));
     EXPECT_EQ(m[0]["versionState"].get<std::string>(), std::string("unknown"));
     EXPECT_EQ(m[0]["errorCode"].get<std::string>(), std::string("DRIVER_MISSING"));
+    EXPECT(m[0]["runningDriverVersion"].is_null());
+    EXPECT_EQ(m[0]["upgradeRequired"].get<bool>(), false);
 }
 
 int main() {

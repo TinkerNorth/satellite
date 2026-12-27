@@ -20,7 +20,7 @@ namespace Satellite.HmHelper;
 //   {"op":"plug","serial":N,"profile":"<catalog id>"}
 //     -> {"ok":true,"index":N,"transportIndex":T,"input":H,"inputEvent":H,
 //         "companionEvent":H,"output":H,"outputEvent":H,
-//         "version":H,"identityTag":U,"usbip":B,"companion":B,"timeoutScale":F,
+//         "version":H,"signal":H,"identityTag":U,"usbip":B,"companion":B,"timeoutScale":F,
 //         "speakerAudio":H,"speakerAudioEvent":H,"micAudio":H,"micAudioEvent":H,
 //         "speakerChannels":N,"speakerRateHz":N,"micChannels":N,"micRateHz":N,
 //         "hapticAudio":H,"hapticAudioEvent":H,"hapticChannels":N}
@@ -33,7 +33,10 @@ namespace Satellite.HmHelper;
 // profile whose reports the SDK builds itself (hidmaestro_wire.h pins the
 // layout; FrameMailbox mirrors it). `version` is the controller's version
 // section, opened FILE_MAP_READ alone so satellite can read it and never
-// write it; `identityTag` is the tag the SDK writes there for the
+// write it; `signal` is Global\HIDMaestroSignal<T>, opened read-write for
+// UMDF2 profiles satellite writes directly (0 for USB/IP composites,
+// FrameRelay profiles, or when absent, falling back to unconditional
+// SetEvent); `identityTag` is the tag the SDK writes there for the
 // controller's identity key, and `usbip` says the SDK's USB/IP device serves a
 // composite persona, which writes no driver half. `companion` says the profile
 // reaches XInput through an XUSB companion, which writes its own pair, and
@@ -132,10 +135,12 @@ internal sealed class Session : IDisposable
         try
         {
             HMController controller = plugged.Controller;
+            bool bluetooth = string.Equals(profile.Connection, "bluetooth", StringComparison.OrdinalIgnoreCase);
             PadDevnodes devnodes = DevnodeIds.For(profile.VendorId, profile.ProductId, companion,
                                                   profile.RequiresUsbipBackend,
                                                   IdentityTags.TokenOf(controller.IdentityKey),
-                                                  audio: controller.UsbAudio != null);
+                                                  audio: controller.UsbAudio != null,
+                                                  bluetooth: bluetooth);
             plugged.Devnodes = devnodes;
             ulong handle = Watch().Add(serial, devnodes, DuplicateReadOnlyForParent).Handle;
             if (handle == 0) throw new InvalidOperationException("the watch block could not be duplicated into satellite.exe");
@@ -194,7 +199,9 @@ internal sealed class Session : IDisposable
             _ctx.FinalizeNames();
             int transport = controller.TransportIndex;
             bool companion = XusbCompanion.Presents(profile.XInput?.Via, profile.RequiresUsbipBackend);
-            string? unknown = SectionNames.FirstUnknown(SectionNames.Opened(transport, companion), controller.SectionNames);
+            bool wantSignal = !profile.BuildsItsOwnReports && !profile.RequiresUsbipBackend;
+            string? unknown = SectionNames.FirstUnknown(
+                SectionNames.Opened(transport, companion, signal: wantSignal), controller.SectionNames);
             if (unknown != null)
                 throw new InvalidOperationException($"the SDK lists no {unknown} among the sections of transport index {transport}");
 
@@ -215,6 +222,7 @@ internal sealed class Session : IDisposable
             ulong output = DuplicateMapping(SectionNames.Output(transport));
             ulong outputEvent = DuplicateEvent(SectionNames.OutputEvent(transport));
             ulong version = DuplicateReadOnlyMapping(SectionNames.Version(transport));
+            ulong signal = wantSignal ? DuplicateMapping(SectionNames.Signal(transport)) : 0;
             ulong identityTag = IdentityTags.OfKey(controller.IdentityKey);
             if (input == 0 || inputEvent == 0)
                 throw new InvalidOperationException("could not duplicate the controller's shared sections");
@@ -236,6 +244,7 @@ internal sealed class Session : IDisposable
                 w.WriteNumber("output", output);
                 w.WriteNumber("outputEvent", outputEvent);
                 w.WriteNumber("version", version);
+                w.WriteNumber("signal", signal);
                 w.WriteNumber("identityTag", identityTag);
                 w.WriteBoolean("usbip", profile.RequiresUsbipBackend);
                 w.WriteBoolean("companion", companion);

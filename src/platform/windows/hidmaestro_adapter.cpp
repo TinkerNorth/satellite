@@ -45,14 +45,15 @@ constexpr uint32_t VIEW_OWNER_RECEIVE = 1U;
 constexpr uint32_t VIEW_OWNER_MAINTENANCE = 2U;
 
 bool writeInputSectionOnly(uint8_t* inputView, const uint8_t* payload, uint16_t len, bool companion,
-                           const uint8_t* gip) noexcept {
+                           const uint8_t* gip, uint32_t& outSeqNo) noexcept {
     if (inputView == nullptr || len == 0U) return false;
-    return hm::writeInputFrame(inputView, payload, len, companion ? gip : nullptr);
+    return hm::writeInputFrame(inputView, payload, len, companion ? gip : nullptr, &outSeqNo);
 }
 
-void ringInputDoorbell(HANDLE inputEvent, bool companion, HANDLE companionEvent) noexcept {
-    if (inputEvent != nullptr) SetEvent(inputEvent);
-    if (companion && (companionEvent != nullptr)) SetEvent(companionEvent);
+void ringInputDoorbell(const hm::SignalDecision& decision, HANDLE inputEvent,
+                       HANDLE companionEvent) noexcept {
+    if (decision.ringInput && (inputEvent != nullptr)) SetEvent(inputEvent);
+    if (decision.ringCompanion && (companionEvent != nullptr)) SetEvent(companionEvent);
 }
 
 // The SDK Satellite ships and the driver releases it has verified, as the
@@ -131,6 +132,7 @@ void HidMaestroAdapter::closeBus() {
         }
     }
     for (size_t i = 0; i < provisionedCount; ++i) {
+        provisioner_.onSlotReleased(provisioned[i].first);
         provisioner_.deprovision(provisioned[i].first, provisioned[i].second);
     }
     // The helper stays resident: closeBus fires every time the session goes
@@ -155,12 +157,13 @@ void HidMaestroAdapter::releaseSlotLocked(IoSlot& slot) {
     if (slot.speakerView != nullptr) UnmapViewOfFile(const_cast<uint8_t*>(slot.speakerView));
     if (slot.hapticView != nullptr) UnmapViewOfFile(const_cast<uint8_t*>(slot.hapticView));
     if (slot.micView != nullptr) UnmapViewOfFile(slot.micView);
+    if (slot.signalView != nullptr) UnmapViewOfFile(slot.signalView);
     if (slot.versionView != nullptr) UnmapViewOfFile(const_cast<uint8_t*>(slot.versionView));
     if (slot.watchView != nullptr) UnmapViewOfFile(const_cast<uint8_t*>(slot.watchView));
     for (HANDLE h : {slot.inputSection, slot.inputEvent, slot.companionEvent, slot.outputSection,
                      slot.outputEvent, slot.speakerSection, slot.speakerEvent, slot.hapticSection,
-                     slot.hapticEvent, slot.micSection, slot.micEvent, slot.versionSection,
-                     slot.watchSection}) {
+                     slot.hapticEvent, slot.micSection, slot.micEvent, slot.signalSection,
+                     slot.versionSection, slot.watchSection}) {
         if (h != nullptr) CloseHandle(h);
     }
     slot.inputView = nullptr;
@@ -168,10 +171,12 @@ void HidMaestroAdapter::releaseSlotLocked(IoSlot& slot) {
     slot.speakerView = nullptr;
     slot.hapticView = nullptr;
     slot.micView = nullptr;
+    slot.signalView = nullptr;
     slot.inputSection = slot.inputEvent = slot.companionEvent = nullptr;
     slot.outputSection = slot.outputEvent = nullptr;
     slot.speakerSection = slot.speakerEvent = slot.micSection = slot.micEvent = nullptr;
     slot.hapticSection = slot.hapticEvent = nullptr;
+    slot.signalSection = nullptr;
     slot.speakerRateHz = slot.micRateHz = 0;
     slot.micResampler = {};
     slot.micScratch.clear();
@@ -196,6 +201,7 @@ void HidMaestroAdapter::releaseSlotLocked(IoSlot& slot) {
     slot.versionSection = nullptr;
     slot.versionExpectation = {};
     slot.loggedDriver = {};
+    slot.observedDriver = {};
     slot.pendingSince = {};
     slot.halfDeadline = {};
     slot.versionReported = false;
@@ -238,11 +244,22 @@ bool HidMaestroAdapter::adoptProvisionedLocked(IoSlot& slot, const hm::Provision
     slot.companion = r.companion;
     slot.outputSection = toHandle(r.outputSection);
     slot.outputEvent = toHandle(r.outputEvent);
+    slot.signalSection = toHandle(r.signalSection);
     slot.inputView = static_cast<uint8_t*>(MapViewOfFile(
         slot.inputSection, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, hm::INPUT_SECTION_SIZE));
     if (slot.outputSection != nullptr) {
         slot.outputView = static_cast<const uint8_t*>(
             MapViewOfFile(slot.outputSection, FILE_MAP_READ, 0, 0, hm::OUTPUT_SECTION_SIZE));
+    }
+    if (slot.signalSection != nullptr) {
+        slot.signalView = static_cast<uint8_t*>(MapViewOfFile(
+            slot.signalSection, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, hm::SIGNAL_SECTION_SIZE));
+        if (slot.signalView != nullptr && !hm::isValidSignalSection(slot.signalView)) {
+            UnmapViewOfFile(slot.signalView);
+            slot.signalView = nullptr;
+            CloseHandle(slot.signalSection);
+            slot.signalSection = nullptr;
+        }
     }
     attachAudioLocked(slot, r);
     attachVersionLocked(slot, r);
@@ -264,6 +281,7 @@ void HidMaestroAdapter::attachVersionLocked(IoSlot& slot, const hm::ProvisionRes
     }
     slot.versionExpectation = expectationFor(r, versionPins_);
     slot.loggedDriver = {};
+    slot.observedDriver = {};
     slot.halfDeadline = hm::scaleHalfDeadline(versionDeadline_, r.timeoutScale);
     slot.versionReported = r.versionReported;
 }
@@ -363,9 +381,14 @@ bool HidMaestroAdapter::admitSlot(uint32_t serial) {
                     serialLabel(serial) + " " + hm::versionVerdictReason(check.verdict) +
                         "; Satellite holds its input until the half is written");
         return true;
-    case hm::WriteGate::Open:
-        noteDriver(serial, slot, check);
+    case hm::WriteGate::Open: {
+        ObservedDriverUpdate update{};
+        if (noteDriver(serial, slot, check, update)) {
+            provisioner_.onDriverVersionObserved(update.serial,
+                                                 hm::describeSectionVersion(update.version));
+        }
         return true;
+    }
     }
     return false;
 }
@@ -390,6 +413,7 @@ void HidMaestroAdapter::discardSlot(uint32_t serial) {
         std::lock_guard<TrackedMutex> lk(busMtx_);
         releaseSlotLocked(io_[serial]);
     }
+    provisioner_.onSlotReleased(serial);
     provisioner_.deprovision(serial, hm::Teardown::Requested);
 }
 
@@ -408,19 +432,31 @@ void HidMaestroAdapter::logRefusal(uint32_t serial, const IoSlot& slot,
 // One line per change of the unverified release a pad runs on, and one when
 // it is back on a verified one. loggedDriver holds the unverified release
 // last named, or nothing while the pad runs on verified ones: a change between
-// two verified releases says nothing.
-void HidMaestroAdapter::noteDriver(uint32_t serial, IoSlot& slot, const hm::VersionCheck& check) {
-    const bool unverified = check.verdict == hm::VersionVerdict::WriteUnverifiedDriver;
+// two verified releases says nothing. observedDriver tracks any valid running
+// driver release so the provisioner can be notified outside busMtx_ once per
+// change.
+bool HidMaestroAdapter::noteDriver(uint32_t serial, IoSlot& slot, const hm::VersionCheck& check,
+                                   ObservedDriverUpdate& outUpdate) {
     const hm::SectionVersion running = check.section.driverVersion;
+    bool observedChanged = false;
+    if (running.major > 0 && running != slot.observedDriver) {
+        slot.observedDriver = running;
+        outUpdate = {serial, running};
+        observedChanged = true;
+    }
+
+    const bool unverified = check.verdict == hm::VersionVerdict::WriteUnverifiedDriver;
     const hm::SectionVersion noted = unverified ? running : hm::SectionVersion{};
-    if (noted == slot.loggedDriver) return;
-    slot.loggedDriver = noted;
-    const std::string release =
-        serialLabel(serial) + " runs on HIDMaestro driver " + hm::describeSectionVersion(running);
-    log_.logMsg(unverified ? LogLevel::WARN : LogLevel::INFO, "hidmaestro",
-                unverified ? release + ", a release Satellite has not verified; it serves "
-                                       "protocol 4, so Satellite keeps writing it"
-                           : release + ", a release Satellite has verified");
+    if (noted != slot.loggedDriver) {
+        slot.loggedDriver = noted;
+        const std::string release = serialLabel(serial) + " runs on HIDMaestro driver " +
+                                    hm::describeSectionVersion(running);
+        log_.logMsg(unverified ? LogLevel::WARN : LogLevel::INFO, "hidmaestro",
+                    unverified ? release + ", a release Satellite has not verified; it serves "
+                                           "protocol 4, so Satellite keeps writing it"
+                               : release + ", a release Satellite has verified");
+    }
+    return observedChanged;
 }
 
 // Caller holds busMtx_. Every failure here degrades to "no audio on this pad"
@@ -480,6 +516,7 @@ bool HidMaestroAdapter::unplugDevice(uint32_t serial) {
         releaseSlotLocked(slot);
     }
     if (!wasPlugged) return true;
+    provisioner_.onSlotReleased(serial);
     // False (helper gone / SDK teardown failed) means target state unknown:
     // the caller quarantines the serial, exactly like an unconfirmed ViGEm
     // unplug.
@@ -660,9 +697,12 @@ bool HidMaestroAdapter::drainPendingWritesWaitFree(IoSlot& slot, uint32_t ownerT
         return slot.gate.load(std::memory_order_seq_cst) == hm::WriteGate::Open;
     }
 
-    bool wroteAny = false;
+    bool wroteEver = false;
     bool openAtEnd = true;
+    hm::SignalDecision totalDecision{};
     while (true) {
+        bool wroteThisPass = false;
+        uint32_t lastSeqNo = 0U;
         const uint32_t pending = slot.pendingReceiveWrites.exchange(0U, std::memory_order_acq_rel);
         if (pending > 0U) {
             if (slot.gate.load(std::memory_order_seq_cst) != hm::WriteGate::Open ||
@@ -672,8 +712,8 @@ bool HidMaestroAdapter::drainPendingWritesWaitFree(IoSlot& slot, uint32_t ownerT
                 const uint16_t len = slot.latestFrame.len;
                 for (uint32_t i = 0U; i < pending; ++i) {
                     if (writeInputSectionOnly(slot.inputView, slot.payload, len, slot.companion,
-                                              slot.gip)) {
-                        wroteAny = true;
+                                              slot.gip, lastSeqNo)) {
+                        wroteThisPass = true;
                     }
                 }
             } else {
@@ -694,8 +734,9 @@ bool HidMaestroAdapter::drainPendingWritesWaitFree(IoSlot& slot, uint32_t ownerT
                         slot.pendingReceiveWrites.fetch_add(pending - i, std::memory_order_seq_cst);
                         break;
                     }
-                    if (writeInputSectionOnly(slot.inputView, buf, len, slot.companion, gip)) {
-                        wroteAny = true;
+                    if (writeInputSectionOnly(slot.inputView, buf, len, slot.companion, gip,
+                                              lastSeqNo)) {
+                        wroteThisPass = true;
                     }
                 }
             }
@@ -721,11 +762,23 @@ bool HidMaestroAdapter::drainPendingWritesWaitFree(IoSlot& slot, uint32_t ownerT
                     slot.latestFrame.submitTicks = nowTicks;
                     slot.latestFrame.seq.store(seq + 2ULL, std::memory_order_release);
                     if (writeInputSectionOnly(slot.inputView, slot.payload, idleLen, slot.companion,
-                                              slot.gip)) {
-                        wroteAny = true;
+                                              slot.gip, lastSeqNo)) {
+                        wroteThisPass = true;
                     }
                 }
             }
+        }
+
+        // Evaluate the lock-free signal gate while still holding viewOwner so
+        // InputHandoff stays strictly single-writer, then issue any SetEvent
+        // syscall after releasing viewOwner.
+        if (wroteThisPass) {
+            wroteEver = true;
+            const hm::SignalDecision passDecision =
+                hm::evaluateSignalGate(slot.signalView, lastSeqNo, slot.inputEvent != nullptr,
+                                       slot.companion && (slot.companionEvent != nullptr));
+            totalDecision.ringInput = totalDecision.ringInput || passDecision.ringInput;
+            totalDecision.ringCompanion = totalDecision.ringCompanion || passDecision.ringCompanion;
         }
 
         slot.viewOwner.store(VIEW_OWNER_FREE, std::memory_order_seq_cst);
@@ -744,8 +797,8 @@ bool HidMaestroAdapter::drainPendingWritesWaitFree(IoSlot& slot, uint32_t ownerT
         }
     }
 
-    if (wroteAny) { ringInputDoorbell(slot.inputEvent, slot.companion, slot.companionEvent); }
-    return wroteAny && openAtEnd;
+    ringInputDoorbell(totalDecision, slot.inputEvent, slot.companionEvent);
+    return wroteEver && openAtEnd;
 }
 
 bool HidMaestroAdapter::packAndWrite(IoSlot& slot) {
@@ -832,6 +885,7 @@ void HidMaestroAdapter::refreshIdleInput() {
         }
 
         bool wroteAny = false;
+        uint32_t lastSeqNo = 0U;
         uint8_t buf[hm::INPUT_DATA_CAPACITY]{};
         uint8_t gip[hm::INPUT_GIP_LENGTH]{};
         uint16_t len = 0U;
@@ -874,7 +928,8 @@ void HidMaestroAdapter::refreshIdleInput() {
                         satellite::writeLE32(buf + 27,
                                              baseTs + static_cast<uint32_t>(elapsedUs * 3));
                     }
-                    if (writeInputSectionOnly(slot.inputView, buf, len, slot.companion, gip)) {
+                    if (writeInputSectionOnly(slot.inputView, buf, len, slot.companion, gip,
+                                              lastSeqNo)) {
                         wroteAny = true;
                         slot.idleLastTicks = nowTicks;
                         slot.lastSonySubmitTicks.store(nowTicks, std::memory_order_release);
@@ -894,13 +949,20 @@ void HidMaestroAdapter::refreshIdleInput() {
                 slot.pendingReceiveWrites.fetch_add(pending - i, std::memory_order_seq_cst);
                 break;
             }
-            if (writeInputSectionOnly(slot.inputView, buf, len, slot.companion, gip)) {
+            if (writeInputSectionOnly(slot.inputView, buf, len, slot.companion, gip, lastSeqNo)) {
                 wroteAny = true;
             }
         }
 
+        hm::SignalDecision decision{};
+        if (wroteAny) {
+            decision =
+                hm::evaluateSignalGate(slot.signalView, lastSeqNo, slot.inputEvent != nullptr,
+                                       slot.companion && (slot.companionEvent != nullptr));
+        }
+
         slot.viewOwner.store(VIEW_OWNER_FREE, std::memory_order_seq_cst);
-        if (wroteAny) { ringInputDoorbell(slot.inputEvent, slot.companion, slot.companionEvent); }
+        ringInputDoorbell(decision, slot.inputEvent, slot.companionEvent);
         if (slot.pendingReceiveWrites.load(std::memory_order_seq_cst) != 0U) {
             static_cast<void>(drainPendingWritesWaitFree(slot, VIEW_OWNER_MAINTENANCE));
         }
@@ -908,11 +970,21 @@ void HidMaestroAdapter::refreshIdleInput() {
 }
 
 void HidMaestroAdapter::recheckDrivers() {
-    std::lock_guard<TrackedMutex> lk(busMtx_);
-    const auto now = std::chrono::steady_clock::now();
-    for (uint32_t serial = 1; serial <= MAX_BACKEND_CONTROLLERS; serial++) {
-        IoSlot& slot = io_[serial];
-        if (slot.plugged.load(std::memory_order_relaxed)) recheckSlotLocked(serial, slot, now);
+    std::array<ObservedDriverUpdate, MAX_BACKEND_CONTROLLERS> driverUpdates{};
+    size_t driverUpdateCount = 0;
+    {
+        std::lock_guard<TrackedMutex> lk(busMtx_);
+        const auto now = std::chrono::steady_clock::now();
+        for (uint32_t serial = 1; serial <= MAX_BACKEND_CONTROLLERS; serial++) {
+            IoSlot& slot = io_[serial];
+            if (slot.plugged.load(std::memory_order_relaxed)) {
+                recheckSlotLocked(serial, slot, now, driverUpdates, driverUpdateCount);
+            }
+        }
+    }
+    for (size_t i = 0; i < driverUpdateCount; ++i) {
+        provisioner_.onDriverVersionObserved(driverUpdates[i].serial,
+                                             hm::describeSectionVersion(driverUpdates[i].version));
     }
 }
 
@@ -922,8 +994,10 @@ void HidMaestroAdapter::recheckDrivers() {
 // to the next, and the version section names its own change once the gate
 // agrees with it. A refusal is final, but the watch goes on: the pad's device
 // can still be lost, and what Windows disables of it still changes.
-void HidMaestroAdapter::recheckSlotLocked(uint32_t serial, IoSlot& slot,
-                                          std::chrono::steady_clock::time_point now) {
+void HidMaestroAdapter::recheckSlotLocked(
+    uint32_t serial, IoSlot& slot, std::chrono::steady_clock::time_point now,
+    std::array<ObservedDriverUpdate, MAX_BACKEND_CONTROLLERS>& driverUpdates,
+    size_t& driverUpdateCount) {
     const WatchHolds holds = watchSlotLocked(serial, slot);
     if (slot.gate.load(std::memory_order_relaxed) == hm::WriteGate::Refused) return;
     const hm::VersionCheck settled = settleVersionLocked(slot, now);
@@ -933,7 +1007,7 @@ void HidMaestroAdapter::recheckSlotLocked(uint32_t serial, IoSlot& slot,
     const bool moves = input != slot.gate.load(std::memory_order_relaxed) ||
                        mic != slot.micGate.load(std::memory_order_relaxed);
     if (moves && !changeGateLocked(slot, input, mic)) return;
-    noteVersionGateLocked(serial, slot, settled, holds.input);
+    noteVersionGateLocked(serial, slot, settled, holds.input, driverUpdates, driverUpdateCount);
 }
 
 // Caller holds busMtx_. A missing half is timed from the first check that
@@ -1002,8 +1076,10 @@ bool HidMaestroAdapter::changeGateLocked(IoSlot& slot, hm::WriteGate input, hm::
 // Caller holds busMtx_, and the gate already agrees with the verdict. A
 // refusal is named once, since a refused pad is not rechecked again; the state
 // a pad was held with went out as its first frame when the gate opened.
-void HidMaestroAdapter::noteVersionGateLocked(uint32_t serial, IoSlot& slot,
-                                              const hm::VersionCheck& settled, bool watchHolds) {
+void HidMaestroAdapter::noteVersionGateLocked(
+    uint32_t serial, IoSlot& slot, const hm::VersionCheck& settled, bool watchHolds,
+    std::array<ObservedDriverUpdate, MAX_BACKEND_CONTROLLERS>& driverUpdates,
+    size_t& driverUpdateCount) {
     const hm::WriteGate was = slot.versionGate;
     const hm::WriteGate now = hm::writeGateFor(settled.verdict);
     slot.versionGate = now;
@@ -1019,7 +1095,7 @@ void HidMaestroAdapter::noteVersionGateLocked(uint32_t serial, IoSlot& slot,
                     label + "'s driver half of the version section is gone; Satellite holds its "
                             "input until the driver writes it again");
         return;
-    case hm::WriteGate::Open:
+    case hm::WriteGate::Open: {
         if (was == hm::WriteGate::Held) {
             log_.logMsg(LogLevel::INFO, "hidmaestro",
                         label + "'s driver has written its half of the version section; " +
@@ -1027,8 +1103,12 @@ void HidMaestroAdapter::noteVersionGateLocked(uint32_t serial, IoSlot& slot,
                                           "again"
                                         : "Satellite writes it now"));
         }
-        noteDriver(serial, slot, settled);
+        ObservedDriverUpdate update{};
+        if (noteDriver(serial, slot, settled, update) && driverUpdateCount < driverUpdates.size()) {
+            driverUpdates[driverUpdateCount++] = update;
+        }
         return;
+    }
     }
 }
 

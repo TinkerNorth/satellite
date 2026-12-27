@@ -15,6 +15,7 @@ public sealed class SectionNamesTests
         Assert.Equal(@"Global\HIDMaestroOutput7", SectionNames.Output(7));
         Assert.Equal(@"Global\HIDMaestroOutputEvent7", SectionNames.OutputEvent(7));
         Assert.Equal(@"Global\HIDMaestroVersion7", SectionNames.Version(7));
+        Assert.Equal(@"Global\HIDMaestroSignal7", SectionNames.Signal(7));
     }
 
     [Fact]
@@ -37,6 +38,23 @@ public sealed class SectionNamesTests
                 @"Global\HIDMaestroVersion3",
             },
             SectionNames.Opened(3, companion: true));
+        Assert.Equal(
+            new[]
+            {
+                @"Global\HIDMaestroInput0", @"Global\HIDMaestroInputEvent0",
+                @"Global\HIDMaestroOutput0", @"Global\HIDMaestroOutputEvent0",
+                @"Global\HIDMaestroVersion0", @"Global\HIDMaestroSignal0",
+            },
+            SectionNames.Opened(0, companion: false, signal: true));
+        Assert.Equal(
+            new[]
+            {
+                @"Global\HIDMaestroInput3", @"Global\HIDMaestroInputEvent3",
+                @"Global\HIDMaestroCompanionInputEvent3",
+                @"Global\HIDMaestroOutput3", @"Global\HIDMaestroOutputEvent3",
+                @"Global\HIDMaestroVersion3", @"Global\HIDMaestroSignal3",
+            },
+            SectionNames.Opened(3, companion: true, signal: true));
     }
 
     [Fact]
@@ -52,10 +70,12 @@ public sealed class SectionNamesTests
         };
         string[] versionFirst = v210Order.OrderBy(name => name.Contains("Version") ? 0 : 1).ToArray();
         string[] withoutVersion = v210Order.Where(name => !name.Contains("Version")).ToArray();
+        string[] withoutSignal = v210Order.Where(name => !name.Contains("Signal")).ToArray();
 
-        Assert.Null(SectionNames.FirstUnknown(SectionNames.Opened(3, companion: true), v210Order));
+        Assert.Null(SectionNames.FirstUnknown(SectionNames.Opened(3, companion: true, signal: true), v210Order));
         Assert.Null(SectionNames.FirstUnknown(SectionNames.Opened(3, companion: true), versionFirst));
         Assert.Equal(@"Global\HIDMaestroVersion3", SectionNames.FirstUnknown(SectionNames.Opened(3, companion: false), withoutVersion));
+        Assert.Equal(@"Global\HIDMaestroSignal3", SectionNames.FirstUnknown(SectionNames.Opened(3, companion: false, signal: true), withoutSignal));
     }
 
     [Fact]
@@ -70,6 +90,7 @@ public sealed class SectionNamesTests
 
         Assert.Null(SectionNames.FirstUnknown(SectionNames.Opened(3, companion: false), sdk));
         Assert.Equal(@"Global\HIDMaestroCompanionInputEvent3", SectionNames.FirstUnknown(SectionNames.Opened(3, companion: true), sdk));
+        Assert.Equal(@"Global\HIDMaestroSignal3", SectionNames.FirstUnknown(SectionNames.Opened(3, companion: false, signal: true), sdk));
         Assert.Equal(@"Global\HIDMaestroInput4", SectionNames.FirstUnknown(SectionNames.Opened(4, companion: false), sdk));
     }
 
@@ -77,5 +98,6 @@ public sealed class SectionNamesTests
     public void ANegativeTransportIndexIsRefused()
     {
         Assert.Throws<ArgumentOutOfRangeException>(() => SectionNames.Input(-1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => SectionNames.Signal(-1));
     }
 }

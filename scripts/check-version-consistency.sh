@@ -137,6 +137,7 @@ expect "installer.iss ViGEmBusVersion" "$(define ViGEmBusVersion installer.iss)"
 expect "installer.iss ViGEmBusDriverVersion" "$(define ViGEmBusDriverVersion installer.iss)" "$(define SATELLITE_VIGEMBUS_BUNDLED_DRIVER_VERSION "$pins")"
 hm="$(define SATELLITE_HIDMAESTRO_SDK_VERSION "$pins")"
 expect "installer.iss HmVersion" "$(define HmVersion installer.iss)" "$hm"
+expect "installer.iss HmDriverVersion" "$(define HmDriverVersion installer.iss)" "$(define SATELLITE_HIDMAESTRO_BUNDLED_DRIVER_VERSION "$pins")"
 for driver in SATELLITE_VIGEMBUS_BUNDLED_DRIVER_VERSION SATELLITE_HIDMAESTRO_BUNDLED_DRIVER_VERSION; do
   [[ "$(define "$driver" "$pins")" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]] || err "$driver in $pins is not a dotted version"
 done

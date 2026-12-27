@@ -413,6 +413,8 @@ int main() {
                 EXPECT(j.contains("supported") && j["supported"].is_boolean());
                 EXPECT(j.contains("available") && j["available"].is_boolean());
                 EXPECT(j.contains("errorCode"));
+                EXPECT(j.contains("driverInstallInFlight") &&
+                       j["driverInstallInFlight"].is_boolean());
                 // Per-host option list rides alongside the legacy singular object.
                 EXPECT(j.contains("backends") && j["backends"].is_array());
                 if (j.contains("backends") && j["backends"].is_array() && !j["backends"].empty()) {
@@ -429,6 +431,8 @@ int main() {
                     EXPECT(b.contains("bundledVersion"));
                     EXPECT(b.contains("versionState") && b["versionState"].is_string());
                     EXPECT(b.contains("restartPending") && b["restartPending"].is_boolean());
+                    EXPECT(b.contains("runningDriverVersion"));
+                    EXPECT(b.contains("upgradeRequired") && b["upgradeRequired"].is_boolean());
                 }
             }
         }
@@ -436,13 +440,22 @@ int main() {
             TEST("POST /api/backend/install-driver: rejects a body with no id");
             auto res = cli.Post("/api/backend/install-driver", "{}", "application/json");
             EXPECT(res && res->status == 400);
-            if (res) EXPECT(!jsonStr(parseJson(res->body), "error").empty());
+            if (res) {
+                const Json body = parseJson(res->body);
+                EXPECT(!jsonStr(body, "error").empty());
+                EXPECT_EQ(jsonStr(body, "code"), std::string("MISSING_ID"));
+            }
 
             TEST("POST /api/backend/install-driver: rejects a backend this host cannot install");
             auto unknown = cli.Post("/api/backend/install-driver", R"({"id":"nosuchbackend"})",
                                     "application/json");
             EXPECT(unknown && unknown->status == 400);
-            if (unknown) EXPECT(!jsonStr(parseJson(unknown->body), "error").empty());
+            if (unknown) {
+                const Json body = parseJson(unknown->body);
+                EXPECT(!jsonStr(body, "error").empty());
+                EXPECT_EQ(jsonBool(body, "ok", true), false);
+                EXPECT_EQ(jsonStr(body, "code"), std::string("UNSUPPORTED_BACKEND"));
+            }
         }
         {
             TEST("GET /api/server/capabilities is served on the admin surface too");

@@ -275,17 +275,21 @@ static void backendStatusRoute(const Request& req, Response& res) {
 static void installDriverRoute(const Request& req, Response& res) {
     const std::string id = jsonStr(parseBody(req.body), "id");
     if (id.empty()) {
-        replyError(res, 400, "missing id");
+        res.status = 400;
+        JsonOut err;
+        err["error"] = "missing id";
+        err["code"] = "MISSING_ID";
+        replyJson(res, jsonDump(err));
         return;
     }
-    std::string err;
-    const bool ok = installBundledDriver(id, err);
+    const satellite::DriverInstallResult result = installBundledDriverDetailed(id);
     invalidateBackendStatusCache();
-    if (!ok) {
-        replyError(res, 400, err);
+    if (!result.ok) {
+        res.status = (result.code == "ALREADY_RUNNING") ? 409 : 400;
+        replyJson(res, satellite::buildDriverInstallResponseJson(result));
         return;
     }
-    replyOk(res);
+    replyJson(res, satellite::buildDriverInstallResponseJson(result));
 }
 
 static void statusRoute(SessionService& svc, const Request&, Response& res) {

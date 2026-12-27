@@ -419,6 +419,12 @@ function TestRepoPinsAgree {
     ExpectEq $Matches[1] $pins['SATELLITE_HIDMAESTRO_SDK_VERSION'] 'SBOM HIDMaestro version'
     Expect ($sbom -match 'pkg:generic/vigembus@(\d+\.\d+\.\d+)') 'SBOM has a ViGEmBus purl'
     ExpectEq $Matches[1] $pins['SATELLITE_VIGEMBUS_BUNDLED_VERSION'] 'SBOM ViGEmBus version'
+
+    $installer = Get-Content (Join-Path $repoRoot 'installer.iss') -Raw
+    Expect ($installer -match '(?m)^#define\s+HmVersion\s+"([^"]+)"') 'installer.iss defines HmVersion'
+    ExpectEq $Matches[1] $pins['SATELLITE_HIDMAESTRO_SDK_VERSION'] 'installer.iss HmVersion matches driver_pins.h'
+    Expect ($installer -match '(?m)^#define\s+HmDriverVersion\s+"([^"]+)"') 'installer.iss defines HmDriverVersion'
+    ExpectEq $Matches[1] $pins['SATELLITE_HIDMAESTRO_BUNDLED_DRIVER_VERSION'] 'installer.iss HmDriverVersion matches driver_pins.h'
 }
 
 function TestInstallerShipsHmLicense {

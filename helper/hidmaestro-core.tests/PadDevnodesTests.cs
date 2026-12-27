@@ -120,6 +120,49 @@ public sealed class PadDevnodesTests
     }
 
     [Fact]
+    public void AClassicBluetoothPadsParentCarriesTheHidServiceGuidAndLowercaseIds()
+    {
+        PadDevnodes switchPro = DevnodeIds.For(0x057E, 0x2009, companion: false, usbip: false, Token,
+                                               bluetooth: true);
+        Assert.Equal(@"ROOT\{00001124-0000-1000-8000-00805f9b34fb}_VID&0002057e_PID&2009\" + Token,
+                     switchPro.Device);
+        Assert.Null(switchPro.Companion);
+        Assert.False(switchPro.Usbip);
+
+        var tree = new FakeTree();
+        DevnodeState parent = Node(1, Started);
+        tree.Located[switchPro.Device] = parent;
+        tree.Child(parent, Node(2, Started));
+        Assert.Equal(new PadReport(Presents.Hid, HidPresent, default, default),
+                     PadEvaluation.Evaluate(tree, switchPro));
+    }
+
+    [Fact]
+    public void AClassicBluetoothPadCanUseBluetoothSigVendorIdSource()
+    {
+        Assert.Equal("{00001124-0000-1000-8000-00805f9b34fb}_VID&0002057e_PID&2009",
+                     DevnodeIds.ClassicBluetoothParentEnumerator(0x057E, 0x2009));
+        Assert.Equal("{00001124-0000-1000-8000-00805f9b34fb}_VID&00010171_PID&0419",
+                     DevnodeIds.ClassicBluetoothParentEnumerator(0x0171, 0x0419, bluetoothSigVendorSource: true));
+
+        PadDevnodes sigPad = DevnodeIds.For(0x0171, 0x0419, companion: false, usbip: false, Token,
+                                            bluetooth: true, bluetoothSigVendorSource: true);
+        Assert.Equal(@"ROOT\{00001124-0000-1000-8000-00805f9b34fb}_VID&00010171_PID&0419\" + Token,
+                     sigPad.Device);
+    }
+
+    [Fact]
+    public void UsbSonyPadsStayUnderRootHidClass()
+    {
+        PadDevnodes ds4 = DevnodeIds.For(0x054C, 0x09CC, companion: false, usbip: false, Token,
+                                         bluetooth: false);
+        PadDevnodes ds5Edge = DevnodeIds.For(0x054C, 0x0DF2, companion: false, usbip: false, Token,
+                                             bluetooth: false);
+        Assert.Equal(@"ROOT\HIDClass\" + Token, ds4.Device);
+        Assert.Equal(@"ROOT\HIDClass\" + Token, ds5Edge.Device);
+    }
+
+    [Fact]
     public void AnXusbCompanionPadsParentCarriesItsIdsAndItsCompanionIsSwdHidMaestro()
     {
         Assert.Equal(@"ROOT\VID_045E&PID_028E&IG_00\" + Token, Xbox.Device);

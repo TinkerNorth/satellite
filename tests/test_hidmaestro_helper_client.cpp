@@ -1404,6 +1404,115 @@ static void test_a_driver_install_starts_the_connect() {
     EXPECT_EQ(other.broker.load(), 0);
 }
 
+static void test_a_reply_hands_over_the_signal_section() {
+    TEST("plug reply: the signal section handle reaches the result when named");
+    {
+        const std::string reply =
+            R"({"ok":true,"index":3,"transportIndex":7,"input":1001,"inputEvent":1002,"signal":1007})";
+        FakeHelper fake(
+            answersHelloThen([reply](FakeHelper& helper) { helper.write(reply + "\n"); }));
+        hm::HelperClient client;
+        EXPECT(client.adoptChannelForTest(fake.connect()));
+        hm::ProvisionResult out;
+        EXPECT(client.provision(3, GamepadIdentity::DualSense, false, out));
+        EXPECT_EQ(out.signalSection, static_cast<uint64_t>(1007));
+        client.shutdown();
+    }
+
+    TEST("plug reply: a failed plug closes a duplicated signal section handle");
+    {
+        const NamedSection signal(L"signal");
+        const std::string reply = R"({"ok":true,"index":3,"transportIndex":3,"signal":)" +
+                                  std::to_string(signal.handleValue()) + "}";
+        FakeHelper fake(
+            answersHelloThen([reply](FakeHelper& helper) { helper.write(reply + "\n"); }));
+        hm::HelperClient client;
+        EXPECT(client.adoptChannelForTest(fake.connect()));
+        hm::ProvisionResult out;
+        EXPECT(!client.provision(3, GamepadIdentity::DualSense, false, out));
+        EXPECT_EQ(out.signalSection, static_cast<uint64_t>(0));
+        EXPECT(!signal.alive());
+        client.shutdown();
+    }
+}
+
+static void test_active_driver_version_tracking() {
+    TEST("driver version tracking: lowestActiveDriverVersion tracks the lowest observed slot "
+         "version and clears on release or shutdown");
+    hm::HelperClient client;
+    EXPECT_EQ(hm::lowestActiveDriverVersion(), std::string());
+    client.onDriverVersionObserved(1, "2.4.3");
+    EXPECT_EQ(hm::lowestActiveDriverVersion(), std::string("2.4.3"));
+    client.onDriverVersionObserved(2, "2.1.0");
+    EXPECT_EQ(hm::lowestActiveDriverVersion(), std::string("2.1.0"));
+    client.onSlotReleased(2);
+    EXPECT_EQ(hm::lowestActiveDriverVersion(), std::string("2.4.3"));
+    client.onSlotReleased(1);
+    EXPECT_EQ(hm::lowestActiveDriverVersion(), std::string());
+
+    client.onDriverVersionObserved(3, "2.1.0");
+    EXPECT_EQ(hm::lowestActiveDriverVersion(), std::string("2.1.0"));
+    client.shutdown();
+    EXPECT_EQ(hm::lowestActiveDriverVersion(), std::string());
+}
+
+static void test_driver_install_recycles_idle_broker_only() {
+    TEST("broker recycle: a finished driver install recycles an idle broker channel, keeps one "
+         "with active pads untouched, and recycles once pads unplug");
+    Transports calls;
+    FakeHelper first(answersEverything());
+    FakeHelper second(answersEverything());
+    FakeHelper third(answersEverything());
+    hm::HelperClient client;
+    client.setPipeWaitForTest(SHORT_WAIT_MS);
+    client.setTransportsForTest(transportsFor(calls, [&] {
+        const int n = calls.broker.load();
+        if (n == 1) return second.connect();
+        return third.connect();
+    }));
+    hm::connectBrokerWhenDriverInstalled(&client);
+
+    // 1. Live idle broker channel (0 pads plugged) -> recycled on install notification.
+    EXPECT(client.adoptChannelForTest(first.connect()));
+    const uint64_t initialGen = client.liveChannel();
+    EXPECT(initialGen != 0);
+    EXPECT_EQ(client.activePadCount(), static_cast<size_t>(0));
+    hm::notifyDriverInstalledForTest();
+    EXPECT(client.waitForBackgroundConnectForTest(WARM_LIMIT_MS));
+    EXPECT(first.idleWithin(2000));
+    EXPECT(first.closedByClient());
+    EXPECT_EQ(calls.broker.load(), 1);
+    EXPECT(client.ensureReady());
+    const uint64_t recycledGen = client.liveChannel();
+    EXPECT(recycledGen > initialGen);
+
+    // 2. Active pad plugged -> broker channel stays intact; no reconnect.
+    hm::ProvisionResult out;
+    EXPECT(client.provision(2, GamepadIdentity::DualSense, false, out));
+    EXPECT_EQ(client.activePadCount(), static_cast<size_t>(1));
+    EXPECT_EQ(hm::activeControllerCount(), static_cast<size_t>(1));
+    hm::notifyDriverInstalledForTest();
+    EXPECT(client.waitForBackgroundConnectForTest(WARM_LIMIT_MS));
+    EXPECT_EQ(calls.broker.load(), 1);
+    EXPECT_EQ(client.liveChannel(), recycledGen);
+    EXPECT(!second.closedByClient());
+
+    // 3. After unplugging the pad, the idle broker recycles cleanly.
+    EXPECT(client.deprovision(2, hm::Teardown::Requested));
+    EXPECT_EQ(client.activePadCount(), static_cast<size_t>(0));
+    EXPECT_EQ(hm::activeControllerCount(), static_cast<size_t>(0));
+    hm::notifyDriverInstalledForTest();
+    EXPECT(client.waitForBackgroundConnectForTest(WARM_LIMIT_MS));
+    EXPECT(second.idleWithin(2000));
+    EXPECT(second.closedByClient());
+    EXPECT_EQ(calls.broker.load(), 2);
+    EXPECT(client.ensureReady());
+    EXPECT(client.liveChannel() > recycledGen);
+
+    hm::connectBrokerWhenDriverInstalled(nullptr);
+    client.shutdown();
+}
+
 #ifdef SATELLITE_LOCK_STATS
 static void test_the_connect_ahead_takes_no_lock() {
     TEST("locking: the connect made ahead takes no lock, the plug path takes the helper lock");
@@ -1442,6 +1551,8 @@ int main() {
         test_a_reply_that_arrives_whole_costs_one_read();
         test_a_reply_names_where_the_frames_go();
         test_a_reply_hands_over_the_version_section();
+        test_a_reply_hands_over_the_signal_section();
+        test_active_driver_version_tracking();
         test_the_hello_offers_the_device_watch();
         test_a_plug_on_the_watch_protocol_hands_over_its_block();
         test_a_helper_that_predates_the_watch_stays_on_the_base_protocol();
@@ -1476,6 +1587,7 @@ int main() {
         test_a_connection_that_died_while_idle_is_not_used();
         test_shutdown_does_not_wait_out_a_connect_in_flight();
         test_a_driver_install_starts_the_connect();
+        test_driver_install_recycles_idle_broker_only();
 #ifdef SATELLITE_LOCK_STATS
         test_the_connect_ahead_takes_no_lock();
 #endif

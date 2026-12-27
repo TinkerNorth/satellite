@@ -148,8 +148,8 @@ the 90-day freshness window.
 
 - Component: hifihedgehog/HIDMaestro (driver shared-memory + report contracts)
 - Upstream: https://github.com/hifihedgehog/HIDMaestro
-- Pinned-commit: v2.3.0
-- Last-vendored: 2026-11-23
+- Pinned-commit: v2.4.3
+- Last-vendored: 2026-12-27
 - License: MIT
 - Notes: not copied source — a hand-written re-statement of the driver's
   shared-memory contract (`driver/driver.h` `HIDMAESTRO_SHARED_INPUT` /
@@ -182,8 +182,10 @@ the 90-day freshness window.
   in child processes under each rule, and fails when a reflection target is
   gone. The device watch restates how the SDK names every devnode a
   controller owns, names the SDK hands out nowhere (helper `DevnodeIds`): the
-  parent under `ROOT\HIDClass` or the profile's `ROOT\VID_xxxx&PID_yyyy&IG_00`
-  enumerator, the XUSB companion `SWD\HIDMAESTRO\<token>`, and a composite's
+  parent under `ROOT\HIDClass`, the profile's `ROOT\VID_xxxx&PID_yyyy&IG_00`
+  enumerator, or (for classic Bluetooth profiles such as `switch-pro`, since
+  `v2.4.2` #80) `ROOT\{00001124-0000-1000-8000-00805f9b34fb}_VID&0002<vid>_PID&<pid>\<token>`,
+  the XUSB companion `SWD\HIDMAESTRO\<token>`, and a composite's
   USB device under the serial `HM` + the token's low 48 bits
   (`DeviceIdentity.SyntheticSerial`), the one a persona without its own
   serial is served, and a composite's HID and USB-audio functions by their
@@ -202,10 +204,32 @@ the 90-day freshness window.
   once its driver diff from a listed release has been reviewed for anything
   that touches the input or output sections, their seqlock, their events,
   `SeqNo` or the signal gate, and the helper's `selftest` has passed on
-  hardware running it. The SDK's `InputAck`, `Signal` and remove events stay
-  unopened. The runtime driver itself deploys via the bundled
+  hardware running it. `Global\HIDMaestroSignal<N>` is now mapped read-write
+  on UMDF2 native-write pads for the lock-free signal gate
+  (`hidmaestro_wire.{h,cpp}`, verified against `SharedMemoryIO.cs` by
+  `check-sdk`); `InputAck` and remove events stay unopened. The runtime
+  driver itself deploys via the bundled
   `satellite-hm-helper.exe` from the hash-pinned release zip (see
   `redist/README.md`); we ship no driver code.
+  v2.3.0 -> v2.4.3 (2026-12-27), diffed tag to tag: `driver/hm_contract.h`
+  and `driver/companion.c` are untouched. `driver/driver.h` and
+  `driver/driver.c` added wide frames (`Global\HIDMaestroWideFrames<N>`,
+  `CAP_WIDE = 0x04` -> `DriverCapabilities = 0x07`), a per-ID polled
+  `IOCTL_UMDF_HID_GET_INPUT_REPORT` cache, and PID usage-page gating, with
+  zero changes to `HIDMAESTRO_SHARED_INPUT` (362 B),
+  `HIDMAESTRO_SHARED_OUTPUT` (16904 B), `HIDMAESTRO_VERSION_INFO` (64 B), or
+  `HIDMAESTRO_SIGNAL` (256 B). `driver/hidmaestro.inf` and
+  `driver/hidmaestro_xusb.inf` bumped to `2.4.3.2031` (`12/24/2026,2.4.3.2031`);
+  `SATELLITE_HIDMAESTRO_VERIFIED_DRIVER_RELEASES` is `"2.1.0,2.4.3"` so
+  machines upgrading Satellite while `2.1.0.1716` is still installed keep
+  zero-warning verified pad operation until they upgrade.
+  `PresentationPlan.cs` moved classic Bluetooth profiles (`switch-pro`) onto
+  `{00001124-0000-1000-8000-00805f9b34fb}` (#80). `TimeoutScale.cs` is
+  unchanged (the NaN guard is still required).
+  `UsbipDriverInstaller.HubFilter.cs` added scoped `usbip2_filter.sys` (#76,
+  attached only to HIDMaestro's own USB/IP root hub, never physical USB 3
+  root hubs). All seven copied catalog profiles are byte-identical to v2.3.0;
+  `xbox-360-wired.json` updated display/joystick names only.
   v2.1.0 -> v2.3.0 (2026-11-23), diffed tag to tag in a full clone:
   nothing under `driver/` changed, `driver.h`, `hm_contract.h` and both INFs
   included, so the section sizes (362 / 16904), offsets, seqlock, events

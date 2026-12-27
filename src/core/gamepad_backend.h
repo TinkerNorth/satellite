@@ -6,6 +6,7 @@
 #pragma once
 
 #include "core/backend_registry.h"
+#include "core/driver_install.h"
 
 #include <cstring>
 #include <string>
@@ -54,6 +55,8 @@ std::vector<satellite::BackendRuntimeStatus> enumerateBackends();
 void invalidateBackendStatusCache();
 
 bool installBundledDriver(const std::string& backendId, std::string& outError);
+satellite::DriverInstallResult installBundledDriverDetailed(const std::string& backendId);
+bool isDriverInstallInFlight();
 
 // Which TOUCHPAD_MODE_* values this server can honour. Clients query via GET
 // /api/server/capabilities so their mode-picker disables modes the host can't

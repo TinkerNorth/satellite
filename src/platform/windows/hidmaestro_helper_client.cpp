@@ -7,6 +7,7 @@
 #include "core/hidmaestro_device_watch.h"
 #include "core/json.h"
 #include "core/semver.h"
+#include "driver_pins.h"
 #include "hidmaestro_report.h"
 
 #include <shellapi.h>
@@ -26,6 +27,34 @@ namespace hidmaestro {
 namespace {
 
 std::atomic<HelperClient*> g_connectOnInstall{nullptr};
+std::atomic<bool> g_installInFlight{false};
+
+struct ActiveVersionRegistry {
+    std::mutex mtx;
+    std::map<const HelperClient*, std::string> perClient;
+    std::string lowest;
+};
+
+ActiveVersionRegistry& activeVersionRegistry() {
+    static ActiveVersionRegistry registry;
+    return registry;
+}
+
+void updateClientLowestDriverVersion(const HelperClient* client, const std::string& version) {
+    ActiveVersionRegistry& reg = activeVersionRegistry();
+    std::lock_guard<std::mutex> lk(reg.mtx);
+    if (version.empty()) {
+        reg.perClient.erase(client);
+    } else {
+        reg.perClient[client] = version;
+    }
+    std::string lowest;
+    for (const auto& kv : reg.perClient) {
+        if (kv.second.empty()) continue;
+        if (lowest.empty() || compareDottedVersion(kv.second, lowest) < 0) lowest = kv.second;
+    }
+    reg.lowest = std::move(lowest);
+}
 
 #ifdef SATELLITE_BUILD_TESTS
 std::atomic<uint64_t> g_pipeReads{0};
@@ -36,11 +65,12 @@ void countPipeRead() {}
 
 void notifyDriverInstalled() {
     if (HelperClient* client = g_connectOnInstall.load(std::memory_order_acquire)) {
-        client->connectBrokerInBackground();
+        client->recycleIdleBrokerInBackground();
     }
 }
 
 constexpr DWORD kInstallTimeoutMs = 120000;
+constexpr DWORD kExitRebootRequired = 3010;
 constexpr size_t kReplyLimitBytes = size_t{64} * 1024;
 constexpr const wchar_t* kBrokerServiceName = L"SatelliteHmBroker";
 constexpr const wchar_t* kBrokerPipe = L"\\\\.\\pipe\\satellite-hm-broker";
@@ -103,6 +133,19 @@ std::string readFileBytes(const std::wstring& path) {
     return {(std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()};
 }
 
+std::wstring makeInstallResultTempPath() {
+    wchar_t tempDir[MAX_PATH];
+    const DWORD n = GetTempPathW(MAX_PATH, tempDir);
+    if (n == 0 || n >= MAX_PATH) return L"";
+    std::random_device rd;
+    uint8_t randBytes[8];
+    for (uint8_t& b : randBytes) b = static_cast<uint8_t>(rd());
+    const std::string token = hexEncode(randBytes, sizeof(randBytes));
+    const std::wstring wideToken(token.begin(), token.end());
+    return std::wstring(tempDir, n) + L"satellite-hm-install-" +
+           std::to_wstring(GetCurrentProcessId()) + L"-" + wideToken + L".json";
+}
+
 } // namespace
 
 std::wstring helperBinaryPath() { return modulePathDirFile(L"satellite-hm-helper.exe"); }
@@ -150,26 +193,77 @@ std::string installedDriverVersion() {
     return best;
 }
 
-bool installDriver(std::string& outError) {
-    const std::wstring helper = helperBinaryPath();
-    if (helper.empty() || GetFileAttributesW(helper.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        outError = "satellite-hm-helper.exe is not next to satellite.exe";
+bool isDriverInstallInFlight() { return g_installInFlight.load(std::memory_order_acquire); }
+
+std::string lowestActiveDriverVersion() {
+    ActiveVersionRegistry& reg = activeVersionRegistry();
+    std::lock_guard<std::mutex> lk(reg.mtx);
+    return reg.lowest;
+}
+
+size_t activeControllerCount() {
+    if (const HelperClient* client = g_connectOnInstall.load(std::memory_order_acquire)) {
+        return client->activePadCount();
+    }
+    return 0;
+}
+
+bool installDriverDetailed(DriverInstallResult& out) {
+    out = DriverInstallResult{};
+    out.bundledVersion = SATELLITE_HIDMAESTRO_BUNDLED_DRIVER_VERSION;
+
+    bool expected = false;
+    if (!g_installInFlight.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        out.ok = false;
+        out.code = "ALREADY_RUNNING";
+        out.error = "A driver install is already in progress";
         return false;
     }
+    struct InFlightReset {
+        ~InFlightReset() { g_installInFlight.store(false, std::memory_order_release); }
+    } resetGuard;
+
+    const std::string previousVersion = installedDriverVersion();
+    out.previousVersion = previousVersion;
+
+    const std::wstring helper = helperBinaryPath();
+    if (!helperBinaryPresent()) {
+        out.ok = false;
+        out.code = "HELPER_MISSING";
+        out.error = "satellite-hm-helper.exe is not next to satellite.exe";
+        return false;
+    }
+
+    const std::wstring resultPath = makeInstallResultTempPath();
+    struct TempFileCleanup {
+        std::wstring path;
+        ~TempFileCleanup() {
+            if (!path.empty()) DeleteFileW(path.c_str());
+        }
+    } tempCleanup{resultPath};
+
+    const std::wstring params = resultPath.empty()
+                                    ? std::wstring(L"install-driver")
+                                    : (L"install-driver --result-file \"" + resultPath + L"\"");
 
     SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);
     sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
     sei.lpVerb = L"runas";
     sei.lpFile = helper.c_str();
-    sei.lpParameters = L"install-driver";
+    sei.lpParameters = params.c_str();
     sei.nShow = SW_HIDE;
     blockingRegion("helper.pipe");
     if ((ShellExecuteExW(&sei) == 0) || sei.hProcess == nullptr) {
         const DWORD err = GetLastError();
-        outError = err == ERROR_CANCELLED
-                       ? "Elevation was declined"
-                       : "Could not start the helper (error " + std::to_string(err) + ")";
+        out.ok = false;
+        if (err == ERROR_CANCELLED) {
+            out.code = "ELEVATION_DECLINED";
+            out.error = "Elevation was declined";
+        } else {
+            out.code = "FAILED";
+            out.error = "Could not start the helper (error " + std::to_string(err) + ")";
+        }
         return false;
     }
 
@@ -177,21 +271,101 @@ bool installDriver(std::string& outError) {
     DWORD exitCode = 0;
     if (waited != WAIT_OBJECT_0) {
         CloseHandle(sei.hProcess);
-        outError = "The driver install did not finish in time";
+        out.ok = false;
+        out.code = "TIMEOUT";
+        out.error = "The driver install did not finish in time";
         return false;
     }
     const bool gotExit = GetExitCodeProcess(sei.hProcess, &exitCode) != 0;
     CloseHandle(sei.hProcess);
-    if (!gotExit || exitCode != 0) {
-        outError = "The helper reported failure (exit " + std::to_string(exitCode) + ")";
+
+    const std::string resultJson = resultPath.empty() ? std::string() : readFileBytes(resultPath);
+    if (!resultPath.empty()) {
+        DeleteFileW(resultPath.c_str());
+        tempCleanup.path.clear();
+    }
+
+    DriverInstallResult parsed;
+    const bool hasParsed = !resultJson.empty() && parseHelperInstallResultJson(resultJson, parsed);
+    const bool exitSuccess = gotExit && (exitCode == 0 || exitCode == kExitRebootRequired);
+    const bool rebootFromExit = gotExit && exitCode == kExitRebootRequired;
+
+    if (hasParsed) {
+        out = std::move(parsed);
+        if (out.previousVersion.empty()) out.previousVersion = previousVersion;
+        if (out.bundledVersion.empty()) {
+            out.bundledVersion = SATELLITE_HIDMAESTRO_BUNDLED_DRIVER_VERSION;
+        }
+        if (rebootFromExit) out.restartPending = true;
+        if (!out.ok || !exitSuccess) {
+            out.ok = false;
+            if (out.code.empty()) out.code = "DEPLOY_FAILED";
+            if (out.error.empty()) {
+                out.error = "The helper reported failure (exit " + std::to_string(exitCode) + ")";
+            }
+            return false;
+        }
+    } else if (!exitSuccess) {
+        out.ok = false;
+        out.code = "DEPLOY_FAILED";
+        out.error = "The helper reported failure (exit " + std::to_string(exitCode) + ")";
+        return false;
+    } else {
+        out.ok = true;
+        out.restartPending = rebootFromExit;
+    }
+
+    const bool installedNow = driverInstalled();
+    const std::string installedNowVersion = installedDriverVersion();
+    if (!installedNowVersion.empty()) out.driverVersion = installedNowVersion;
+
+    if (!verifyDriverUpgradeResult(installedNowVersion, SATELLITE_HIDMAESTRO_BUNDLED_DRIVER_VERSION,
+                                   installedNow)) {
+        out.ok = false;
+        out.code = "VERIFY_FAILED";
+        if (!installedNow) {
+            out.error = "The helper finished but the driver is still not installed";
+        } else {
+            out.error = "Driver version after update is " + installedNowVersion + " (expected " +
+                        std::string(SATELLITE_HIDMAESTRO_BUNDLED_DRIVER_VERSION) + " or newer)";
+        }
         return false;
     }
-    if (!driverInstalled()) {
-        outError = "The helper finished but the driver is still not installed";
-        return false;
+
+    if (out.outcome == DriverInstallOutcome::Unknown) {
+        if (out.previousVersion.empty()) {
+            out.outcome = DriverInstallOutcome::Installed;
+        } else if (!out.driverVersion.empty()) {
+            const int cmpPrev = compareDottedVersion(out.driverVersion, out.previousVersion);
+            const int cmpBundled = compareDottedVersion(
+                out.driverVersion, SATELLITE_HIDMAESTRO_BUNDLED_DRIVER_VERSION);
+            if (cmpPrev > 0) {
+                out.outcome = DriverInstallOutcome::Upgraded;
+            } else if (cmpBundled > 0) {
+                out.outcome = DriverInstallOutcome::KeptNewer;
+            } else {
+                out.outcome = DriverInstallOutcome::AlreadyCurrent;
+            }
+        }
     }
+
+    const std::string runningVer = lowestActiveDriverVersion();
+    if (activeControllerCount() > 0 && isRunningDriverBehindStaged(runningVer, out.driverVersion)) {
+        out.installedBesideRunning = true;
+    }
+
+    out.ok = true;
+    out.error.clear();
+    out.code = driverInstallSuccessCode(out);
     notifyDriverInstalled();
     return true;
+}
+
+bool installDriver(std::string& outError) {
+    DriverInstallResult result;
+    const bool ok = installDriverDetailed(result);
+    outError = ok ? std::string() : result.error;
+    return ok;
 }
 
 struct HelperChannel {
@@ -429,6 +603,7 @@ HelperClient::~HelperClient() {
         std::lock_guard<TrackedMutex> lk(mtx_);
         setChannelLocked(nullptr);
     }
+    clearActiveDriverVersions();
     CloseHandle(cancel_);
     CloseHandle(connectDone_);
 }
@@ -456,37 +631,131 @@ bool HelperClient::ensureReady() {
 }
 
 void HelperClient::shutdown() {
-    SetEvent(cancel_);
-    blockingRegion("thread.join");
-    if (connectThread_.joinable()) connectThread_.join();
-    ResetEvent(cancel_);
+    {
+        std::lock_guard<std::mutex> clk(connectMtx_);
+        shuttingDown_ = true;
+        SetEvent(cancel_);
+        blockingRegion("thread.join");
+        if (connectThread_.joinable()) connectThread_.join();
+        ResetEvent(cancel_);
+        shuttingDown_ = false;
+    }
     std::lock_guard<TrackedMutex> lk(mtx_);
     delete staged_.exchange(nullptr, std::memory_order_acq_rel);
     stopLocked(true);
 }
 
-void HelperClient::connectBrokerInBackground() {
-    if (channelUp_.load(std::memory_order_acquire)) return;
-    if (staged_.load(std::memory_order_acquire) != nullptr) return;
-    bool idle = false;
-    if (!connecting_.compare_exchange_strong(idle, true, std::memory_order_acq_rel)) return;
+void HelperClient::startBackgroundConnect(std::unique_ptr<HelperChannel> recycled) {
+    std::lock_guard<std::mutex> clk(connectMtx_);
+    if (shuttingDown_) return;
+    if (recycled == nullptr && (channelUp_.load(std::memory_order_acquire) ||
+                                staged_.load(std::memory_order_acquire) != nullptr)) {
+        return;
+    }
+    if (connecting_.load(std::memory_order_acquire)) return;
+    connecting_.store(true, std::memory_order_release);
     ResetEvent(connectDone_);
-    if (connectThread_.joinable()) connectThread_.join();
-    connectThread_ = std::thread([this] { connectBrokerAhead(); });
+    if (connectThread_.joinable()) {
+        blockingRegion("thread.join");
+        connectThread_.join();
+    }
+    std::shared_ptr<HelperChannel> toClose(recycled.release());
+    connectThread_ = std::thread([this, toClose] { connectBrokerAhead(toClose); });
 }
 
-void HelperClient::connectBrokerAhead() {
+void HelperClient::connectBrokerInBackground() { startBackgroundConnect(nullptr); }
+
+void HelperClient::recycleIdleBrokerInBackground() {
+    awaitBackgroundConnect();
+    std::unique_ptr<HelperChannel> recycled;
+    {
+        std::lock_guard<TrackedMutex> lk(mtx_);
+        if (channel_ != nullptr) {
+            if (countLivePluggedLocked() > 0 || !channel_->owed.empty()) return;
+            recycled = std::move(channel_);
+            setChannelLocked(nullptr);
+        }
+        std::unique_ptr<HelperChannel> staged(staged_.exchange(nullptr, std::memory_order_acq_rel));
+        if (recycled == nullptr && staged != nullptr) recycled = std::move(staged);
+    }
+    startBackgroundConnect(std::move(recycled));
+}
+
+size_t HelperClient::activePadCount() const {
+    return activePadCount_.load(std::memory_order_acquire);
+}
+
+size_t HelperClient::countLivePluggedLocked() const {
+    if (channel_ == nullptr) return 0;
+    size_t count = 0;
+    for (const auto& kv : pluggedOn_) {
+        if (kv.second == generation_) ++count;
+    }
+    return count;
+}
+
+void HelperClient::clearActiveDriverVersions() {
+    std::lock_guard<std::mutex> lk(versionMtx_);
+    activeDriverVersions_.clear();
+    updateClientLowestDriverVersion(this, std::string());
+}
+
+void HelperClient::publishLowestDriverVersionLocked() {
+    std::string lowest;
+    for (const auto& kv : activeDriverVersions_) {
+        if (kv.second.empty()) continue;
+        if (lowest.empty() || compareDottedVersion(kv.second, lowest) < 0) lowest = kv.second;
+    }
+    updateClientLowestDriverVersion(this, lowest);
+}
+
+void HelperClient::onDriverVersionObserved(uint32_t serial, const std::string& release) {
+    std::lock_guard<std::mutex> lk(versionMtx_);
+    if (release.empty()) {
+        activeDriverVersions_.erase(serial);
+    } else {
+        activeDriverVersions_[serial] = release;
+    }
+    publishLowestDriverVersionLocked();
+}
+
+void HelperClient::onSlotReleased(uint32_t serial) {
+    std::lock_guard<std::mutex> lk(versionMtx_);
+    if (activeDriverVersions_.erase(serial) > 0) { publishLowestDriverVersionLocked(); }
+}
+
+void HelperClient::connectBrokerAhead(std::shared_ptr<HelperChannel> recycled) {
     ScopedThreadRole role(ThreadRole::Background);
+    const bool wasRecycled = recycled != nullptr;
+    if (recycled != nullptr) {
+        if (recycled->alive()) {
+            const IoBudget budget = budgetFor(waitFor(HelperRequest::Deprovision), cancel_);
+            std::string ignored;
+            if (writeLine(*recycled, "{\"op\":\"shutdown\"}", budget)) {
+                readLine(*recycled, ignored, budget);
+            }
+        }
+        if (recycled->process != nullptr) {
+            blockingRegion("helper.pipe");
+            WaitForSingleObject(recycled->process, exitWaitMs_.load());
+        }
+        recycled->close();
+        recycled.reset();
+    }
     if (installed()) {
         auto channel = std::make_unique<HelperChannel>();
-        if (connectBroker(*channel)) {
+        bool connected = connectBroker(*channel);
+        if (!connected && wasRecycled && WaitForSingleObject(cancel_, 50) == WAIT_TIMEOUT) {
+            connected = connectBroker(*channel);
+        }
+        if (connected) {
             delete staged_.exchange(channel.release(), std::memory_order_acq_rel);
             logMsg(LogLevel::INFO, "hidmaestro",
                    "Connected to the SatelliteHmBroker service ahead of the first plug");
         }
     }
-    SetEvent(connectDone_);
     connecting_.store(false, std::memory_order_release);
+    SetEvent(connectDone_);
 }
 
 void HelperClient::awaitBackgroundConnect() {
@@ -506,6 +775,8 @@ void HelperClient::setChannelLocked(std::unique_ptr<HelperChannel> channel) {
     if (channel_ != nullptr) generation_++;
     channelUp_.store(channel_ != nullptr, std::memory_order_release);
     liveGeneration_.store(channel_ != nullptr ? generation_ : 0, std::memory_order_release);
+    activePadCount_.store(countLivePluggedLocked(), std::memory_order_release);
+    if (channel_ == nullptr) clearActiveDriverVersions();
 }
 
 bool HelperClient::startLocked() {
@@ -607,10 +878,11 @@ void closeDuplicatedHandle(uint64_t handle) {
 // The helper duplicates every handle in its reply into this process, so a
 // reply the plug cannot use leaves them here to close.
 void closeDuplicatedHandles(ProvisionResult& out) {
-    for (uint64_t* handle : {&out.inputSection, &out.inputEvent, &out.companionEvent,
-                             &out.outputSection, &out.outputEvent, &out.versionSection,
-                             &out.speakerSection, &out.speakerEvent, &out.micSection, &out.micEvent,
-                             &out.hapticSection, &out.hapticEvent, &out.watchSection}) {
+    for (uint64_t* handle :
+         {&out.inputSection, &out.inputEvent, &out.companionEvent, &out.outputSection,
+          &out.outputEvent, &out.versionSection, &out.signalSection, &out.speakerSection,
+          &out.speakerEvent, &out.micSection, &out.micEvent, &out.hapticSection, &out.hapticEvent,
+          &out.watchSection}) {
         closeDuplicatedHandle(*handle);
         *handle = 0;
     }
@@ -747,8 +1019,14 @@ bool HelperClient::provision(uint32_t serial, GamepadIdentity identity, bool aud
                              ProvisionResult& out) {
     const char* profile = profileForIdentity(identity, audio);
     if (profile == nullptr) return false;
-    std::lock_guard<TrackedMutex> lk(mtx_);
+    std::unique_lock<TrackedMutex> lk(mtx_);
     adoptStagedLocked();
+    if (channel_ == nullptr && connecting_.load(std::memory_order_acquire)) {
+        lk.unlock();
+        awaitBackgroundConnect();
+        lk.lock();
+        adoptStagedLocked();
+    }
     if (channel_ == nullptr) return false;
 
     JsonOut req;
@@ -775,6 +1053,7 @@ bool HelperClient::provision(uint32_t serial, GamepadIdentity identity, bool aud
     out.outputEvent = handleField("outputEvent");
     out.versionSection = handleField("version");
     out.versionReported = j.contains("version");
+    out.signalSection = handleField("signal");
     uint64_t identityTag = 0;
     out.identityTag = jsonTryU64(j, "identityTag", identityTag) ? identityTag : 0;
     out.usbip = jsonBool(j, "usbip");
@@ -810,6 +1089,7 @@ bool HelperClient::provision(uint32_t serial, GamepadIdentity identity, bool aud
         return false;
     }
     pluggedOn_[serial] = generation_;
+    activePadCount_.store(countLivePluggedLocked(), std::memory_order_release);
     out.channel = generation_;
     logMsg(LogLevel::INFO, "hidmaestro",
            "Serial " + std::to_string(serial) + " plugged as " + profile +
@@ -873,6 +1153,8 @@ bool HelperClient::deprovision(uint32_t serial, Teardown why) {
     const auto on = pluggedOn_.find(serial);
     const uint64_t servedOn = on != pluggedOn_.end() ? on->second : generation_;
     if (on != pluggedOn_.end()) pluggedOn_.erase(on);
+    activePadCount_.store(countLivePluggedLocked(), std::memory_order_release);
+    onSlotReleased(serial);
     const bool current = channel_ != nullptr && servedOn == generation_;
     const bool confirmed = current && deprovisionLocked(serial, why);
     if (confirmed) {

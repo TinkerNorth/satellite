@@ -78,10 +78,10 @@ static void test_the_pinned_image_decodes_field_for_field() {
     EXPECT_EQ(s.layoutVersion, 1);
     EXPECT_EQ(s.sdkProtocolMin, 4);
     EXPECT_EQ(s.sdkProtocolMax, 4);
-    EXPECT(sameVersion(s.sdkVersion, 2, 3, 0, 0));
+    EXPECT(sameVersion(s.sdkVersion, 2, 4, 3, 0));
     EXPECT_EQ(s.driverProtocol, 5);
-    EXPECT(sameVersion(s.driverVersion, 2, 1, 0, 0));
-    EXPECT_EQ(s.driverCapabilities, 3);
+    EXPECT(sameVersion(s.driverVersion, 2, 4, 3, 0));
+    EXPECT_EQ(s.driverCapabilities, 7);
     EXPECT_EQ(s.driverProtocolMin, 4);
     EXPECT_EQ(s.companionProtocol, 4);
     EXPECT_EQ(s.companionProtocolMin, 4);
@@ -140,6 +140,7 @@ static void test_the_pins_are_driver_pins_h() {
     TEST("pins: a release version keeps major.minor.patch, the part the section carries");
     EXPECT(sameVersion(parseReleaseVersion("2.1.0"), 2, 1, 0, 0));
     EXPECT(sameVersion(parseReleaseVersion("2.1.0.1716"), 2, 1, 0, 0));
+    EXPECT(sameVersion(parseReleaseVersion("2.4.3.2031"), 2, 4, 3, 0));
     EXPECT(sameVersion(parseReleaseVersion("10.20.30"), 10, 20, 30, 0));
     EXPECT(sameVersion(parseReleaseVersion("2.x.0"), 2, 0, 0, 0));
 
@@ -153,6 +154,12 @@ static void test_the_pins_are_driver_pins_h() {
     const std::vector<SectionVersion> verified = shippedPins().verifiedDrivers;
     EXPECT(std::find(verified.begin(), verified.end(), bundled) != verified.end());
     EXPECT(bundled == s.driverVersion);
+
+    TEST("pins: shipped verified driver list keeps 2.1.0 alongside 2.4.3 for upgrades");
+    EXPECT(std::find(verified.begin(), verified.end(), SectionVersion{2, 1, 0, 0}) !=
+           verified.end());
+    EXPECT(std::find(verified.begin(), verified.end(), SectionVersion{2, 4, 3, 0}) !=
+           verified.end());
 
     TEST("pins: a release list reads each comma-separated release, spaces around it ignored");
     EXPECT(sameReleases(parseReleaseList("2.1.0"), {{2, 1, 0, 0}}));
@@ -192,7 +199,7 @@ static void test_an_unverified_driver_that_serves_4_is_written_with_a_warning() 
     EXPECT_EQ(judge(older, sonyPad()), VersionVerdict::WriteUnverifiedDriver);
 
     TEST("policy: every release the list names is written unflagged, not only its first");
-    const std::vector<SectionVersion> two = {{2, 1, 0, 0}, {2, 2, 0, 0}};
+    const std::vector<SectionVersion> two = {{2, 2, 0, 0}, {2, 4, 3, 0}};
     EXPECT_EQ(judge(newer, sonyPadVerifying(two)), VersionVerdict::Write);
     EXPECT_EQ(judge(sonyImage(), sonyPadVerifying(two)), VersionVerdict::Write);
     EXPECT_EQ(judge(older, sonyPadVerifying(two)), VersionVerdict::WriteUnverifiedDriver);
@@ -435,10 +442,37 @@ static void test_the_hold_lasts_as_long_as_the_sdk_would_wait() {
     EXPECT(scaleHalfDeadline(base, std::nan("")) == base);
 }
 
+static void test_shipped_driver_backwards_compatibility() {
+    TEST("compat: shipped pins accept an already-installed 2.1.0 driver without warning");
+    VersionImage prior = sonyImage();
+    putVersion(prior, VERSION_DRIVER_VERSION_OFFSET, 2, 1, 0);
+    putI32(prior, VERSION_DRIVER_CAPABILITIES_OFFSET, 3);
+    EXPECT_EQ(judge(prior, sonyPad()), VersionVerdict::Write);
+
+    VersionImage priorXbox = PINNED_XBOX_IMAGE;
+    putVersion(priorXbox, VERSION_DRIVER_VERSION_OFFSET, 2, 1, 0);
+    putI32(priorXbox, VERSION_DRIVER_CAPABILITIES_OFFSET, 3);
+    EXPECT_EQ(judge(priorXbox, xboxPad()), VersionVerdict::Write);
+
+    TEST("compat: a 2.4.2 protocol-4 driver still writes, flagged unverified");
+    VersionImage unverified242 = sonyImage();
+    putVersion(unverified242, VERSION_DRIVER_VERSION_OFFSET, 2, 4, 2);
+    EXPECT_EQ(judge(unverified242, sonyPad()), VersionVerdict::WriteUnverifiedDriver);
+    EXPECT(!versionVerdictRefuses(VersionVerdict::WriteUnverifiedDriver));
+
+    TEST("compat: a 1.8.1 driver without protocol 4 is refused cleanly");
+    VersionImage legacy181 = sonyImage();
+    putVersion(legacy181, VERSION_DRIVER_VERSION_OFFSET, 1, 8, 1);
+    putI32(legacy181, VERSION_DRIVER_PROTOCOL_MIN_OFFSET, 1);
+    putI32(legacy181, VERSION_DRIVER_PROTOCOL_OFFSET, 3);
+    EXPECT_EQ(judge(legacy181, sonyPad()), VersionVerdict::DriverProtocol);
+    EXPECT(versionVerdictRefuses(VersionVerdict::DriverProtocol));
+}
+
 static void test_the_log_names_what_the_section_holds() {
     TEST("log: a section is described by what each writer put in it");
     EXPECT_EQ(describeVersionSection(parseVersionSection(PINNED_XBOX_IMAGE.data())),
-              std::string("layout 1, SDK 2.3.0 protocols 4 to 4, driver 2.1.0 protocols 4 to 5 "
+              std::string("layout 1, SDK 2.4.3 protocols 4 to 4, driver 2.4.3 protocols 4 to 5 "
                           "error 0, companion protocols 4 to 4 error 0, tag 1fd048916b8d461f"));
 
     TEST("log: a version's fourth field shows only when it is set");
@@ -454,6 +488,7 @@ int main() {
         test_the_pins_are_driver_pins_h();
         test_the_pinned_driver_is_written();
         test_an_unverified_driver_that_serves_4_is_written_with_a_warning();
+        test_shipped_driver_backwards_compatibility();
         test_another_layout_is_refused_before_anything_else();
         test_another_controllers_section_is_refused();
         test_another_sdk_half_is_refused();

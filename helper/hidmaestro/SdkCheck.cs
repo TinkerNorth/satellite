@@ -61,12 +61,28 @@ internal static class SdkCheck
         ("VERSION_OFFSET_COMPANION_CONFIG_ERROR", "VERSION_COMPANION_CONFIG_ERROR_OFFSET", VersionSection.CompanionConfigErrorOffset),
     };
 
+    // Each SDK constant of the signal gate (SharedMemoryIO.cs:192-200) and the
+    // name hidmaestro_wire.h gives it.
+    private static readonly (string Sdk, string Header)[] SignalConstants =
+    {
+        ("SIGNAL_SIZE", "SIGNAL_SECTION_SIZE"),
+        ("SIGNAL_LAYOUT", "SIGNAL_LAYOUT"),
+        ("SIGNAL_OFFSET_LAYOUT", "SIGNAL_OFFSET_LAYOUT"),
+        ("SIGNAL_OFFSET_DRIVER_CAPS", "SIGNAL_OFFSET_DRIVER_CAPS"),
+        ("SIGNAL_OFFSET_COMPANION_CAPS", "SIGNAL_OFFSET_COMPANION_CAPS"),
+        ("SIGNAL_OFFSET_INPUT_WAITERS", "SIGNAL_OFFSET_INPUT_WAITERS"),
+        ("SIGNAL_OFFSET_INPUT_HANDOFF", "SIGNAL_OFFSET_INPUT_HANDOFF"),
+        ("SIGNAL_OFFSET_COMPANION_PARKED", "SIGNAL_OFFSET_COMPANION_PARKED"),
+        ("SIGNAL_CAP_INPUT_WAITERS", "SIGNAL_CAP_INPUT_WAITERS"),
+        ("SIGNAL_CAP_COMPANION_PARKED", "SIGNAL_CAP_COMPANION_PARKED"),
+    };
+
     // HIDMAESTRO_TIMEOUT_SCALE in each child: unset, blank, in range at both
     // ends, below and above it, not a number, comma-decimal, NaN and overflow.
     private static readonly string?[] TimeoutScaleValues =
         { null, "", "  ", "2", "2.5", "0.1", "100", "0.05", "100.5", "abc", "2,5", "NaN", "1e400" };
 
-    public static int Run(string pinsHeader, string versionHeader)
+    public static int Run(string pinsHeader, string versionHeader, string? wireHeader = null)
     {
         IReadOnlyDictionary<string, string> pins = DriverPins.Parse(File.ReadAllText(pinsHeader));
         string sdkPin = Pin(pins, DriverPins.SdkVersion, pinsHeader);
@@ -93,6 +109,8 @@ internal static class SdkCheck
         Check(written == pinned, $"the SDK writes SDK version {written} into a version section, its {SharedMemoryTypeName}'s assembly version, and driver_pins.h pins {pinned}");
 
         CheckVersionConstants(CppConstants.Parse(File.ReadAllText(versionHeader)), versionHeader, Check);
+        if (wireHeader != null)
+            CheckSignalConstants(CppConstants.Parse(File.ReadAllText(wireHeader)), wireHeader, Check);
         CheckCompanions(Check);
         CheckDevnodes(Check);
         foreach (string key in Keys())
@@ -142,6 +160,25 @@ internal static class SdkCheck
         }
         foreach (FieldInfo field in shared.GetFields(StaticMembers).Where(f => f.IsLiteral && f.Name.StartsWith("VERSION_OFFSET_", StringComparison.Ordinal)))
             check(VersionConstants.Any(c => c.Sdk == field.Name), $"the SDK's {field.Name} is a field Satellite reads");
+    }
+
+    // satellite.exe evaluates Global\HIDMaestroSignal<N> with hidmaestro_wire.h's
+    // values, so every constant matches the SDK's SharedMemoryIO and any new
+    // SIGNAL_OFFSET_* field the SDK adds fails check-sdk until reviewed.
+    private static void CheckSignalConstants(IReadOnlyDictionary<string, long> header, string headerPath,
+                                             Action<bool, string> check)
+    {
+        Type shared = SdkType(SharedMemoryTypeName);
+        foreach ((string sdkName, string headerName) in SignalConstants)
+        {
+            int sdk = IntConstant(shared, sdkName);
+            bool stated = header.TryGetValue(headerName, out long stating);
+            check(stated && stating == sdk, stated
+                ? $"{headerName} is {stating} in {headerPath}, the SDK's {sdkName} {sdk}"
+                : $"{headerPath} states no {headerName}, the SDK's {sdkName} {sdk}");
+        }
+        foreach (FieldInfo field in shared.GetFields(StaticMembers).Where(f => f.IsLiteral && f.Name.StartsWith("SIGNAL_OFFSET_", StringComparison.Ordinal)))
+            check(SignalConstants.Any(c => c.Sdk == field.Name), $"the SDK's {field.Name} is a signal field Satellite knows");
     }
 
     // The companion the helper reports at plug, read off each profile's own
@@ -203,8 +240,15 @@ internal static class SdkCheck
             object plan = of.Invoke(null, new object[] { profile })
                 ?? throw new InvalidOperationException($"{PlanTypeName}.Of returned no plan for '{id}'");
             bool companion = XusbCompanion.Presents(profile.XInput?.Via, profile.RequiresUsbipBackend);
+            bool bluetooth = string.Equals(profile.Connection, "bluetooth", StringComparison.OrdinalIgnoreCase);
+            bool bluetoothSig = bluetooth && string.Equals(profile.BluetoothVendorIdSource, "bluetooth", StringComparison.OrdinalIgnoreCase);
+            if (bluetooth)
+                check(!bluetoothSig,
+                      $"{id}: Session.WatchPad assumes USB-IF Bluetooth vendor ID source (0002), profile declares '{profile.BluetoothVendorIdSource ?? "usb"}'");
             PadDevnodes watched = DevnodeIds.For(profile.VendorId, profile.ProductId, companion,
-                                                 profile.RequiresUsbipBackend, SampleToken);
+                                                 profile.RequiresUsbipBackend, SampleToken,
+                                                 bluetooth: bluetooth,
+                                                 bluetoothSigVendorSource: bluetoothSig);
             CheckDevice(id, profile, plan, watched, check);
             bool planned = PlanValue(plan, "XusbCompanion") is true;
             string? expected = planned ? companionPrefix + SampleToken : null;

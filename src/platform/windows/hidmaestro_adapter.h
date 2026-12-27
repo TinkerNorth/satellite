@@ -204,6 +204,12 @@ class HidMaestroAdapter : public IGamepadPort {
         // companion's slice and rings its doorbell.
         bool companion = false;
 
+        // Global\HIDMaestroSignal<N>, read-write, optional. Null when the
+        // provisioner handed over no handle or LayoutVersion != SIGNAL_LAYOUT:
+        // the input hot path then falls back to unconditional SetEvent.
+        uint8_t* signalView = nullptr;
+        HANDLE signalSection = nullptr;
+
         // Global\HIDMaestroVersion<N>, read-only, and what it must hold for
         // this pad to be written. The plug's check fills the rest before the
         // pad is published, the maintenance recheck after.
@@ -211,6 +217,7 @@ class HidMaestroAdapter : public IGamepadPort {
         HANDLE versionSection = nullptr;
         satellite::hidmaestro::VersionExpectation versionExpectation{};
         satellite::hidmaestro::SectionVersion loggedDriver{};
+        satellite::hidmaestro::SectionVersion observedDriver{};
         std::chrono::steady_clock::time_point pendingSince{};
         std::chrono::milliseconds halfDeadline{0};
         bool versionReported = false;
@@ -374,8 +381,14 @@ class HidMaestroAdapter : public IGamepadPort {
     void discardSlot(uint32_t serial);
     bool deliversFrom(uint32_t serial) const;
 
-    void recheckSlotLocked(uint32_t serial, IoSlot& slot,
-                           std::chrono::steady_clock::time_point now);
+    struct ObservedDriverUpdate {
+        uint32_t serial = 0;
+        satellite::hidmaestro::SectionVersion version{};
+    };
+
+    void recheckSlotLocked(uint32_t serial, IoSlot& slot, std::chrono::steady_clock::time_point now,
+                           std::array<ObservedDriverUpdate, MAX_BACKEND_CONTROLLERS>& driverUpdates,
+                           size_t& driverUpdateCount);
     satellite::hidmaestro::VersionCheck
     settleVersionLocked(IoSlot& slot, std::chrono::steady_clock::time_point now);
     // What the watch holds of a pad this tick: its input, its microphone.
@@ -386,10 +399,13 @@ class HidMaestroAdapter : public IGamepadPort {
     WatchHolds watchSlotLocked(uint32_t serial, IoSlot& slot);
     bool changeGateLocked(IoSlot& slot, satellite::hidmaestro::WriteGate input,
                           satellite::hidmaestro::WriteGate mic);
-    void noteVersionGateLocked(uint32_t serial, IoSlot& slot,
-                               const satellite::hidmaestro::VersionCheck& settled, bool watchHolds);
-    void noteDriver(uint32_t serial, IoSlot& slot,
-                    const satellite::hidmaestro::VersionCheck& check);
+    void
+    noteVersionGateLocked(uint32_t serial, IoSlot& slot,
+                          const satellite::hidmaestro::VersionCheck& settled, bool watchHolds,
+                          std::array<ObservedDriverUpdate, MAX_BACKEND_CONTROLLERS>& driverUpdates,
+                          size_t& driverUpdateCount);
+    bool noteDriver(uint32_t serial, IoSlot& slot, const satellite::hidmaestro::VersionCheck& check,
+                    ObservedDriverUpdate& outUpdate);
     void logRefusal(uint32_t serial, const IoSlot& slot,
                     const satellite::hidmaestro::VersionCheck& check,
                     const char* consequence) const;

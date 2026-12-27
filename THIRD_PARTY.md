@@ -23,7 +23,7 @@ to the files that pin them.
 | [opus](https://opus-codec.org/) | 1.6.1 | `BSD-3-Clause` | Windows MSVC: linked statically from vcpkg at the baseline. MinGW lane: MSYS2's package. Linux: the distribution's package. macOS: Homebrew's dylib. | Keep the copyright notice and conditions below |
 | [OpenSSL](https://www.openssl.org/) | 3.6.5 (vcpkg baseline, the shipped Windows build) | `Apache-2.0` | Windows MSVC: linked statically from vcpkg. Linux and macOS: the system's or Homebrew's libssl/libcrypto, dynamically. The MinGW CI lane links MSYS2's rolling package (4.x today), which ships nothing. | Apache-2.0: keep the license and NOTICE text with a redistributed binary |
 | [sentry-native](https://github.com/getsentry/sentry-native) | 0.17.6 | `MIT` | Compiled in only when a release build carries a reporting address (`SATELLITE_SENTRY_DSN`): the vcpkg overlay port on Windows (with Crashpad, `crashpad_handler.exe` and `crashpad_wer.dll` beside `satellite.exe`), FetchContent on Linux (inproc backend). See [`PRIVACY.md`](PRIVACY.md). The SDK bundles further code under its own licenses (Crashpad and mini_chromium `BSD-3-Clause`, libunwind `MIT`, jsmn, mpack and stb_sprintf), which vcpkg's port copyright file lists. | Keep the notices below and the SDK's bundled licenses |
-| [HIDMaestro](https://github.com/hifihedgehog/HIDMaestro) | 2.3.0 | `MIT` | Windows only. `HIDMaestro.Core.dll` (the SDK release zip, hash-pinned in `redist/SHA256SUMS`) inside the published `satellite-hm-helper.exe`, plus seven profile copies cut from its catalog files. The SDK embeds its UMDF2 driver (release 2.1.0, INF 2.1.0.1716) and usbip-win2 0.9.8.1's host-controller package, installed on the user's machine by the helper. | Keep the copyright and permission notice; usbip-win2 (`BSD-2-Clause`) carries its own notice inside the SDK |
+| [HIDMaestro](https://github.com/hifihedgehog/HIDMaestro) | 2.4.3 | `MIT` | Windows only. `HIDMaestro.Core.dll` (the SDK release zip, hash-pinned in `redist/SHA256SUMS`) inside the published `satellite-hm-helper.exe`, plus seven profile copies cut from its catalog files. The SDK embeds its UMDF2 driver (release 2.4.3, INF 2.4.3.2031) and usbip-win2 0.9.8.1's host-controller (`usbip2_ude`) and scoped root-hub filter (`usbip2_filter.sys`) packages, installed on the user's machine by the helper. | Keep the copyright and permission notice; usbip-win2 (`BSD-2-Clause`) carries its own notice inside the SDK |
 | [ViGEmBus](https://github.com/nefarius/ViGEmBus) | 1.22.0 | `BSD-3-Clause` | Windows only. The upstream installer, unchanged, bundled by the Inno Setup installer and run once at machine scope. Upstream is archived. | Keep the copyright notice and conditions |
 | [ViGEm client headers](https://github.com/ViGEm/ViGEmClient) | v1.21.222.0 | `MIT` | Windows only. A hand-maintained subset of the IOCTL definitions under `vigem/include/ViGEm/`, compiled in, with local corrections (`lib/VENDORED.md`). | Keep the copyright and permission notice below |
 | [nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers) | 11.1.5.4 | `MIT` | Windows only. Official NVIDIA Video Codec SDK C header `lib/nvenc/nvEncodeAPI.h`, compiled in to call System32 `nvEncodeAPI64.dll` at runtime. | Keep the copyright and permission notice below |
@@ -62,9 +62,9 @@ an upstream source file:
   ViGEmClient and corrected against the header ViGEmBus v1.22.0 builds with
   (the notification requests and layouts `lib/VENDORED.md` records).
 - **HIDMaestro's shared-memory and report contracts**: the driver's input and
-  output section layouts, the seqlock, the output ring and its Source codes,
-  the per-controller version section, and the per-profile report byte
-  layouts (`src/platform/windows/hidmaestro_wire.h`,
+  output section layouts, the seqlock, the lock-free signal gate, the output
+  ring and its Source codes, the per-controller version section, and the
+  per-profile report byte layouts (`src/platform/windows/hidmaestro_wire.h`,
   `src/platform/windows/hidmaestro_report.h`,
   `src/core/hidmaestro_version.h`), re-stated from `driver/driver.h`,
   `driver/hm_contract.h` and `SharedMemoryIO.cs` and diffed on every bump.

@@ -193,6 +193,10 @@ std::string buildBackendsJson(const std::vector<BackendRuntimeStatus>& statuses,
         json += driverVersionState(st.driverVersion, st.bundledVersion);
         json += "\",\"restartPending\":";
         json += st.restartPending ? "true" : "false";
+        json += ",\"runningDriverVersion\":";
+        appendNullable(json, st.runningDriverVersion.c_str());
+        json += ",\"upgradeRequired\":";
+        json += st.upgradeRequired ? "true" : "false";
         json += ",\"controllers\":[";
         for (size_t i = 0; i < d->supportCount; ++i) {
             if (i != 0) json += ',';

@@ -106,7 +106,8 @@
 
 ; --- Bundled HIDMaestro helper (see redist/README.md; built by
 ;     `dotnet publish helper/hidmaestro` from the pinned SDK release) ---
-#define HmVersion "2.3.0"
+#define HmVersion "2.4.3"
+#define HmDriverVersion "2.4.3.2031"
 #define HmHelperExe "satellite-hm-helper.exe"
 #define HmHelperDir "helper\hidmaestro\bin\Release\net10.0-windows10.0.26100.0\win-x64\publish"
 #define HmHelperSource HmHelperDir + "\" + HmHelperExe
@@ -476,6 +477,7 @@ var
     VigemMode: String;          // 'auto' | 'bundled' | 'skip'
     HmMode: String;             // 'auto' | 'bundled' | 'skip'
     DetectedVigemVersion: String;
+    DetectedHmVersion: String;
     DetectedHm: Boolean;
     RebootNeeded: Boolean;
     StatusLabel: TNewStaticText;
@@ -645,9 +647,76 @@ begin
     Result := ComparePackedVersion(IP, BP);
 end;
 
-// HIDMaestro is UMDF2: no {sys}\drivers\*.sys to version-probe. The SDK
-// writes HKLM\SOFTWARE\HIDMaestro after a successful deploy, which is also
-// what satellite.exe's own probe checks.
+// HIDMaestro is UMDF2: its installed driver version lives in the DriverStore
+// INF's DriverVer line, the same source satellite.exe's probe reads.
+function ParseInfDriverVer(const InfPath: String): String;
+var
+    Lines: TArrayOfString;
+    i, j, CommaPos, StartPos, EndPos, Len: Integer;
+    Line, Tail, Ver: String;
+    PackedVer: Int64;
+begin
+    Result := '';
+    if not FileExists(InfPath) then
+        Exit;
+    if not LoadStringsFromFile(InfPath, Lines) then
+        Exit;
+    for i := 0 to GetArrayLength(Lines) - 1 do begin
+        Line := Trim(Lines[i]);
+        if (Length(Line) < 9) or (not SameText(Copy(Line, 1, 9), 'DriverVer')) then
+            Continue;
+        j := 10;
+        Len := Length(Line);
+        while (j <= Len) and ((Line[j] = ' ') or (Line[j] = #9)) do
+            Inc(j);
+        if (j > Len) or (Line[j] <> '=') then
+            Continue;
+        Tail := Copy(Line, j + 1, MaxInt);
+        CommaPos := Pos(',', Tail);
+        if CommaPos = 0 then
+            Continue;
+        StartPos := CommaPos + 1;
+        Len := Length(Tail);
+        while (StartPos <= Len) and ((Tail[StartPos] = ' ') or (Tail[StartPos] = #9)) do
+            Inc(StartPos);
+        EndPos := StartPos;
+        while (EndPos <= Len) and (((Tail[EndPos] >= '0') and (Tail[EndPos] <= '9')) or (Tail[EndPos] = '.')) do
+            Inc(EndPos);
+        if (EndPos > StartPos) and (Tail[StartPos] <> '.') then begin
+            Ver := Copy(Tail, StartPos, EndPos - StartPos);
+            if StrToVersion(Ver, PackedVer) then begin
+                Result := Ver;
+                Exit;
+            end;
+        end;
+    end;
+end;
+
+function GetInstalledHmDriverVersion: String;
+var
+    Repo, InfPath, Candidate: String;
+    FindRec: TFindRec;
+begin
+    Result := '';
+    Repo := ExpandConstant('{sys}\DriverStore\FileRepository');
+    if not FindFirst(Repo + '\hidmaestro.inf_*', FindRec) then
+        Exit;
+    try
+        repeat
+            if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then begin
+                InfPath := Repo + '\' + FindRec.Name + '\hidmaestro.inf';
+                Candidate := ParseInfDriverVer(InfPath);
+                if (Candidate <> '') and ((Result = '') or (CompareVigemVersion(Candidate, Result) > 0)) then
+                    Result := Candidate;
+            end;
+        until not FindNext(FindRec);
+    finally
+        FindClose(FindRec);
+    end;
+end;
+
+// The SDK also writes HKLM\SOFTWARE\HIDMaestro after a successful deploy,
+// which serves as a fallback presence check when no INF version is readable.
 function IsHidMaestroInstalled: Boolean;
 begin
     Result := RegKeyExists(HKEY_LOCAL_MACHINE, 'SOFTWARE\HIDMaestro');
@@ -727,11 +796,20 @@ begin
             + ' ViGEmBus is absent). No reboot needed. Setup also registers the'
             + ' Satellite Controller Broker service so no elevation prompt is'
             + ' needed when a controller connects.' + #13#10;
-    if DetectedHm then
-        Result := Result + 'Already deployed here; the bundled v' + '{#HmVersion}' + ' upgrades an older driver'
-                + ' (beside it while another program''s controllers still use it) and never downgrades a newer one.'
-    else
-        Result := Result + 'Not detected here. The bundled v' + '{#HmVersion}' + ' will be deployed.';
+    if not DetectedHm then
+        Detail := 'Not detected here. The bundled v' + '{#HmVersion}' + ' (driver v' + '{#HmDriverVersion}' + ') will be deployed.'
+    else if DetectedHmVersion <> '' then begin
+        Cmp := CompareVigemVersion(DetectedHmVersion, '{#HmDriverVersion}');
+        if Cmp < 0 then
+            Detail := 'Driver v' + DetectedHmVersion + ' detected. Will upgrade to the bundled v' + '{#HmVersion}' + ' (driver v' + '{#HmDriverVersion}' + ') without a reboot (or beside it while another program''s controllers still use it).'
+        else if Cmp = 0 then
+            Detail := 'Driver v' + DetectedHmVersion + ' already installed (the bundled v' + '{#HmVersion}' + ' carries the same).'
+        else
+            Detail := 'Driver v' + DetectedHmVersion + ' detected, newer than the bundled v' + '{#HmDriverVersion}' + '. Keeping yours.';
+    end else
+        Detail := 'Already deployed here; the bundled v' + '{#HmVersion}' + ' (driver v' + '{#HmDriverVersion}' + ') upgrades an older driver'
+                + ' (beside it while another program''s controllers still use it) and never downgrades a newer one.';
+    Result := Result + Detail;
     if HmMode = 'skip' then
         Result := Result + #13#10 + 'Override active: /HIDMAESTRO=skip. The driver will not be touched.';
     // Setup installs no kernel driver here; controller audio does, on first
@@ -842,10 +920,11 @@ begin
     VigemMode := ParseVigemSwitch;
     HmMode := ParseHmSwitch;
     DetectedVigemVersion := GetInstalledVigemVersion;
-    DetectedHm := IsHidMaestroInstalled;
+    DetectedHmVersion := GetInstalledHmDriverVersion;
+    DetectedHm := (DetectedHmVersion <> '') or IsHidMaestroInstalled;
     RebootNeeded := False;
     Log('ViGEmBus: detected driver "' + DetectedVigemVersion + '", bundled driver ' + '{#ViGEmBusDriverVersion}' + ', mode ' + VigemMode);
-    Log('HIDMaestro: deployed=' + IntToStr(Ord(DetectedHm)) + ', bundled SDK ' + '{#HmVersion}' + ', mode ' + HmMode);
+    Log('HIDMaestro: deployed=' + IntToStr(Ord(DetectedHm)) + ', detected driver "' + DetectedHmVersion + '", bundled SDK ' + '{#HmVersion}' + ' (driver ' + '{#HmDriverVersion}' + '), mode ' + HmMode);
 
     // Two driver paragraphs now share the caption; shrink the list a little
     // so the taller label still fits the components page.
@@ -956,7 +1035,9 @@ begin
         Exit;
     end;
     Log('satellite-hm-helper install-driver exit code ' + IntToStr(ResultCode));
-    if ResultCode <> 0 then
+    if ResultCode = 3010 then
+        RebootNeeded := True
+    else if ResultCode <> 0 then
         DriverNotice('HIDMaestro driver deployment returned exit code ' +
                IntToStr(ResultCode) + '. Satellite will still install; ' +
                'DualSense / Switch Pro controller types stay unavailable ' +
