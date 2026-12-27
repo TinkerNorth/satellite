@@ -1124,6 +1124,230 @@ void testD95CapabilitiesTelemetryAndBlankingConfirm() {
     EXPECT(!restored.physicalMonitorsBlanked);
 }
 
+void testD103LiveReconfigureAndVirtualCeiling() {
+    TEST("D-103: virtual display ceiling advertises 4K 240 Hz on a 1080p 60 Hz physical monitor "
+         "under virtual display and enforces 1080p 60 Hz under PhysicalMirror");
+    std::atomic<DisplayStrategy> ownerStrategy{DisplayStrategy::Auto};
+    ScreenSettings settings;
+    settings.displayStrategy = [&] { return ownerStrategy.load(); };
+    settings.matchClientMode = [] { return true; };
+
+    ScreenHostFixture host(settings);
+    HostScreen phys1080 = SyntheticPicture::fullHd(); // 1920x1080 @ 60 Hz physical
+    phys1080.encoderCount = 2;
+    phys1080.encoders[0] = {VideoCodec::H264, 4096, 4096, false, false};
+    phys1080.encoders[1] = {VideoCodec::Hevc, 8192, 8192, true, true};
+    host.picture.inner.setScreen(phys1080);
+    host.picture.hdr10Supported = true;
+    {
+        const std::lock_guard<std::mutex> lk(host.picture.stateMutex);
+#if defined(_WIN32)
+        host.picture.vddInfo.id = VirtualDisplayDriverId::Satellite;
+        host.picture.vddInfo.inDriverEncode = true;
+#elif defined(__APPLE__)
+        host.picture.vddInfo.id = VirtualDisplayDriverId::CgVirtualDisplay;
+        host.picture.vddInfo.inDriverEncode = false;
+#else
+        host.picture.vddInfo.id = VirtualDisplayDriverId::KWin;
+        host.picture.vddInfo.inDriverEncode = false;
+#endif
+        host.picture.vddInfo.installed = true;
+        host.picture.vddInfo.maxRefreshHz = 240U;
+    }
+    host.picture.customVdd = true;
+    host.screen.start();
+
+    // Probed hostCapabilities exposes real encoders, virtual ceiling, and physical 60 Hz.
+    const satellite::HostMediaCapabilities caps = host.screen.hostCapabilities();
+    EXPECT_EQ(caps.screen.encoders.size(), size_t{2});
+    EXPECT_EQ(caps.screen.virtualDisplayMaxWidth, 7680U);
+    EXPECT_EQ(caps.screen.virtualDisplayMaxHeight, 4320U);
+    EXPECT_EQ(caps.screen.virtualDisplayMaxRefreshHz, 240U);
+    EXPECT_EQ(caps.screen.physicalMaxRefreshHz, 60U);
+    EXPECT(caps.screen.liveReconfigureSupported);
+
+    // 4K 240 Hz HDR10 client gets full 3840x2160 @ 240 Hz HDR10 despite 1080p 60 Hz physical.
+    ScreenDevice client(host, "a");
+    ScreenRequest req = client.request();
+    req.viewer->videoCount = 2;
+    req.viewer->video[0] = {VideoCodec::Hevc, 3840, 2160, 240, true, true};
+    req.viewer->video[1] = {VideoCodec::H264, 3840, 2160, 120, false, false};
+    req.viewer->displayWidth = 3840;
+    req.viewer->displayHeight = 2160;
+    req.viewer->displayRefreshHz = 240;
+    req.viewer->displayHdr10 = true;
+    EXPECT(client.ask(req) == ScreenAnswer::Ok);
+    EXPECT(client.sees(5));
+    const uint32_t streamId = client.stream;
+    const ScreenDocument docInitial = client.read();
+    EXPECT(docInitial.view.stream.has_value() && docInitial.view.stream->params.video.has_value());
+    EXPECT_EQ(docInitial.view.stream->params.video->width, 3840U);
+    EXPECT_EQ(docInitial.view.stream->params.video->height, 2160U);
+    EXPECT_EQ(docInitial.view.stream->params.video->fps, 240U);
+    EXPECT(docInitial.view.stream->params.video->hdr10);
+    EXPECT_EQ(host.picture.starts.load(), 1U);
+    EXPECT_EQ(host.picture.reconfigures.load(), 0U);
+
+    TEST("D-103 Fast Path 1: lock-free bitrate cap & Auto reset + pacing triggers 0 restarts");
+    ScreenRequest capReq;
+    capReq.keep = streamId;
+    capReq.quickSettings =
+        QuickSettings{.maxBitrateKbps = 10'000U, .pacingMode = PacingMode::LowestLatency};
+    EXPECT(client.ask(capReq) == ScreenAnswer::Ok);
+    EXPECT_EQ(client.stream, streamId);
+    EXPECT(waitUntil([&] {
+        const ScreenDocument d = client.read();
+        return d.telemetry && d.telemetry->targetBitrateBps > 0 &&
+               d.telemetry->targetBitrateBps <= 10'000'000ULL;
+    }));
+    EXPECT_EQ(host.picture.starts.load(), 1U);
+    EXPECT_EQ(host.picture.reconfigures.load(), 0U);
+    EXPECT_EQ(client.viewer->ends.load(), 0U);
+
+    // Explicit maxBitrateKbps: 0 clears cap back to Auto (> 10 Mbps) with 0 restarts.
+    ScreenRequest autoCapReq;
+    autoCapReq.keep = streamId;
+    autoCapReq.quickSettings =
+        QuickSettings{.maxBitrateKbps = 0U, .pacingMode = PacingMode::Smooth};
+    EXPECT(client.ask(autoCapReq) == ScreenAnswer::Ok);
+    EXPECT_EQ(client.stream, streamId);
+    EXPECT(waitUntil([&] {
+        const ScreenDocument d = client.read();
+        return d.telemetry && d.telemetry->targetBitrateBps > 10'000'000ULL;
+    }));
+    EXPECT_EQ(host.picture.starts.load(), 1U);
+    EXPECT_EQ(host.picture.reconfigures.load(), 0U);
+    EXPECT_EQ(client.viewer->ends.load(), 0U);
+
+    TEST("D-103 Fast Path 2: live res/FPS/HDR10->SDR uses IPicturePort::reconfigure on same "
+         "streamId without stop(), and Auto restores base 4K 240 Hz HDR10");
+    const uint32_t stopsBefore = host.picture.stops.load();
+    const uint32_t framesBefore = client.viewer->frames.load();
+    ScreenRequest liveSdr;
+    liveSdr.keep = streamId;
+    liveSdr.quickSettings =
+        QuickSettings{.maxWidth = 1920U, .maxHeight = 1080U, .maxFps = 60U, .hdr = HdrMode::Sdr};
+    EXPECT(client.ask(liveSdr) == ScreenAnswer::Ok);
+    EXPECT_EQ(client.stream, streamId);
+    EXPECT(waitUntil([&] { return host.picture.reconfigures.load() == 1U; }));
+    EXPECT_EQ(host.picture.starts.load(), 1U);
+    EXPECT_EQ(host.picture.stops.load(), stopsBefore);
+    EXPECT_EQ(client.viewer->ends.load(), 0U);
+    EXPECT(waitUntil([&] { return client.viewer->frames.load() >= framesBefore + 5U; }));
+    {
+        const std::lock_guard<std::mutex> lk(host.picture.stateMutex);
+        EXPECT(host.picture.lastStart.has_value());
+        EXPECT_EQ(host.picture.lastStart->video.width, 1920U);
+        EXPECT_EQ(host.picture.lastStart->video.height, 1080U);
+        EXPECT_EQ(host.picture.lastStart->video.fps, 60U);
+        EXPECT(!host.picture.lastStart->video.hdr10);
+        EXPECT(host.picture.lastStart->hdrMode == HdrMode::Sdr);
+    }
+
+    // Revert back to Auto -> restores 4K 240 Hz HDR10 via in-place reconfigure on same streamId.
+    ScreenRequest liveAuto;
+    liveAuto.keep = streamId;
+    liveAuto.quickSettings =
+        QuickSettings{.maxWidth = 0U, .maxHeight = 0U, .maxFps = 0U, .hdr = HdrMode::Auto};
+    EXPECT(client.ask(liveAuto) == ScreenAnswer::Ok);
+    EXPECT_EQ(client.stream, streamId);
+    EXPECT(waitUntil([&] { return host.picture.reconfigures.load() == 2U; }));
+    EXPECT_EQ(client.viewer->ends.load(), 0U);
+    {
+        const std::lock_guard<std::mutex> lk(host.picture.stateMutex);
+        EXPECT_EQ(host.picture.lastStart->video.width, 3840U);
+        EXPECT_EQ(host.picture.lastStart->video.height, 2160U);
+        EXPECT_EQ(host.picture.lastStart->video.fps, 240U);
+        EXPECT(host.picture.lastStart->video.hdr10);
+    }
+
+    TEST("D-103: client displayStrategy=physical switches live to 1080p 60 Hz when owner is Auto, "
+         "and owner PhysicalMirror enforces physical 1080p 60 Hz ceiling");
+    ScreenRequest livePhys;
+    livePhys.keep = streamId;
+    livePhys.quickSettings = QuickSettings{.displayStrategy = DisplayStrategyPreference::Physical};
+    EXPECT(client.ask(livePhys) == ScreenAnswer::Ok);
+    EXPECT_EQ(client.stream, streamId);
+    EXPECT(waitUntil([&] { return host.picture.reconfigures.load() == 3U; }));
+    const ScreenDocument docPhys = client.read();
+    EXPECT_EQ(docPhys.view.stream->params.video->width, 1920U);
+    EXPECT_EQ(docPhys.view.stream->params.video->height, 1080U);
+    EXPECT_EQ(docPhys.view.stream->params.video->fps, 60U);
+
+    // Owner pins PhysicalMirror -> client displayStrategy=virtual cannot override owner policy.
+    ownerStrategy.store(DisplayStrategy::PhysicalMirror);
+    host.screen.settingsChanged();
+    EXPECT(waitUntil([&] {
+        return host.screen.overview().displayStrategyActive == DisplayStrategy::PhysicalMirror;
+    }));
+    ScreenRequest tryVirtual;
+    tryVirtual.keep = client.stream;
+    tryVirtual.quickSettings = QuickSettings{.displayStrategy = DisplayStrategyPreference::Virtual};
+    EXPECT(client.ask(tryVirtual) == ScreenAnswer::Ok);
+    const ScreenDocument docPinned = client.read();
+    EXPECT_EQ(docPinned.view.stream->params.video->width, 1920U);
+    EXPECT_EQ(docPinned.view.stream->params.video->height, 1080U);
+    EXPECT_EQ(docPinned.view.stream->params.video->fps, 60U);
+}
+
+void testD104ConcurrentLookupArtDecoupledFromWatchdog() {
+    TEST("D-104 (Bug B1): concurrent slow lookupArt() and catalogVersion() never touch "
+         "onPortSince_ or trigger stoppedResponding during live streaming");
+    ScreenWaits waits = shortWaits();
+    waits.portReturns = 120ms;
+    ScreenHostFixture host({}, waits);
+    const std::string pngBytes("\x89PNG\r\n\x1a\nARTDATA", 15);
+    host.apps.setArt("steam:42", AppArtVariant::Capsule, {"image/png", "\"c-42\"", pngBytes});
+    host.apps.setCatalogVersion(11U);
+    host.apps.artLookupDelayMs = 260U; // > waits.portReturns (120 ms)!
+    host.screen.start();
+
+    ScreenDevice phone(host, "a");
+    EXPECT(phone.play() == ScreenAnswer::Ok && phone.sees(5));
+    EXPECT_EQ(host.screen.catalogVersion(), 11ULL);
+
+    // Hammer concurrent slow lookupArt() from 4 HTTP-like threads while streaming video.
+    std::atomic<bool> failed{false};
+    std::atomic<bool> sawNotResponding{false};
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&, t] {
+            for (int iter = 0; iter < 2; ++iter) {
+                const bool want304 = ((t + iter) % 2 == 1);
+                const ArtLookupResult res = host.screen.lookupArt("steam:42", AppArtVariant::Cover,
+                                                                  want304 ? "\"c-42\"" : "");
+                if (want304) {
+                    if (res.status != ArtLookupStatus::NotModified || res.etag != "\"c-42\"") {
+                        failed.store(true, std::memory_order_release);
+                    }
+                } else {
+                    if (res.status != ArtLookupStatus::Found || !res.file ||
+                        res.file->bytes != pngBytes) {
+                        failed.store(true, std::memory_order_release);
+                    }
+                }
+            }
+        });
+    }
+
+    // Repeatedly poll mediaSupport() and overview() while slow art lookups are in flight.
+    for (int i = 0; i < 20; ++i) {
+        if (!host.screen.mediaSupport().screenAvailable || lines(host) != "/") {
+            sawNotResponding.store(true, std::memory_order_release);
+        }
+        std::this_thread::sleep_for(20ms);
+    }
+    for (auto& th : readers) th.join();
+
+    EXPECT(!failed.load(std::memory_order_acquire));
+    EXPECT(!sawNotResponding.load(std::memory_order_acquire));
+    EXPECT(host.screen.mediaSupport().screenAvailable);
+    EXPECT_EQ(lines(host), std::string("/"));
+    EXPECT_EQ(phone.viewer->ends.load(), 0U);
+    EXPECT(phone.sees(phone.viewer->frames + 5U));
+    EXPECT(host.apps.artLookups.load() >= 8U);
+}
+
 } // namespace
 
 int main() {
@@ -1162,5 +1386,7 @@ int main() {
         testCheckThatHangs();
         testConsentAndChangeCallback();
         testD95CapabilitiesTelemetryAndBlankingConfirm();
+        testD103LiveReconfigureAndVirtualCeiling();
+        testD104ConcurrentLookupArtDecoupledFromWatchdog();
     });
 }

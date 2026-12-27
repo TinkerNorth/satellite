@@ -129,7 +129,8 @@ LinuxPictureDecision LinuxPicturePort::probeInternal() const {
             if (out.support.screen.width == 0U) out.support.screen.width = 1920U;
             if (out.support.screen.height == 0U) out.support.screen.height = 1080U;
             if (out.support.screen.refreshHz == 0U) {
-                out.support.screen.refreshHz = std::min(vdDec.maxRefreshHz, 120U);
+                out.support.screen.refreshHz =
+                    vdDec.maxRefreshHz > 0U ? std::min(vdDec.maxRefreshHz, 240U) : 60U;
             }
         }
     }
@@ -230,8 +231,10 @@ PictureStartResult LinuxPicturePort::start(const PictureStart& what, IPictureSin
     blocked_.store(false, std::memory_order_release);
     captureFailed_.store(false, std::memory_order_release);
     captureErrorCode_.store(0, std::memory_order_relaxed);
-    activeHdr10_ =
-        what.video.hdr10 && what.video.codec == VideoCodec::Hevc && what.hdrMode != HdrMode::Sdr;
+    activeHdr10_ = what.video.hdr10 &&
+                   (what.video.codec == VideoCodec::Hevc || what.video.codec == VideoCodec::Av1) &&
+                   what.hdrMode != HdrMode::Sdr;
+    activeStart_ = what;
     usingVirtualDisplay_ = false;
     blankPhysicalRequested_ = what.blankPhysicalMonitors;
     blankPhysicalSupported_ = topology_ && topology_->supportsBlankingPhysical();
@@ -256,17 +259,27 @@ PictureStartResult LinuxPicturePort::start(const PictureStart& what, IPictureSin
     uint32_t directPipeWireNodeId = 0U;
     std::string targetOutputName;
     if (wantVirtual && vdisplay_) {
+        uint32_t encMaxW = 0U;
+        uint32_t encMaxH = 0U;
+        const size_t encN =
+            std::min<size_t>(dec.support.screen.encoderCount, dec.support.screen.encoders.size());
+        for (size_t i = 0U; i < encN; ++i) {
+            encMaxW = std::max(encMaxW, dec.support.screen.encoders[i].maxWidth);
+            encMaxH = std::max(encMaxH, dec.support.screen.encoders[i].maxHeight);
+        }
         VirtualDisplayModeRequest mreq;
         mreq.platform = HostPlatform::Linux;
         mreq.driverId = vdDec.driverId;
         mreq.viewerDisplayWidth = what.video.width;
         mreq.viewerDisplayHeight = what.video.height;
         mreq.viewerDisplayRefreshHz = what.video.fps;
-        mreq.viewerCodecMaxWidth = what.video.width;
-        mreq.viewerCodecMaxHeight = what.video.height;
-        mreq.viewerCodecMaxFps = what.video.fps;
-        mreq.hostEncoderMaxWidth = 4096U;
-        mreq.hostEncoderMaxHeight = 2160U;
+        mreq.viewerCodecMaxWidth = std::max(what.video.width, 3840U);
+        mreq.viewerCodecMaxHeight = std::max(what.video.height, 2160U);
+        mreq.viewerCodecMaxFps = std::max(what.video.fps, 240U);
+        mreq.hostEncoderMaxWidth =
+            encMaxW >= 2U ? std::min<uint32_t>(encMaxW, 7680U) : std::max(what.video.width, 4096U);
+        mreq.hostEncoderMaxHeight =
+            encMaxH >= 2U ? std::min<uint32_t>(encMaxH, 4320U) : std::max(what.video.height, 2160U);
         mreq.hostEncoderMaxFps = vdDec.maxRefreshHz > 0U ? vdDec.maxRefreshHz : 60U;
         mreq.refreshMultiplier = what.refreshMultiplier;
         mreq.hdr10Requested = activeHdr10_;
@@ -439,6 +452,63 @@ PictureStartResult LinuxPicturePort::start(const PictureStart& what, IPictureSin
     }
     encodeThread_ = std::thread([this, &sink] { runPipeline(sink); });
 
+    res.started = true;
+    res.reason = PictureReason::None;
+    return res;
+}
+
+PictureStartResult LinuxPicturePort::reconfigure(const PictureStart& next, IPictureSink& sink) {
+    // Keep capture + virtual display mounted when only encoder/HDR/fps parameters change
+    // on the same virtual display geometry (or physical capture).
+    const bool strategyKept = usingVirtualDisplay_
+                                  ? (next.displayStrategy == DisplayStrategy::Auto ||
+                                     isVirtualDisplayStrategy(next.displayStrategy))
+                                  : (next.displayStrategy == DisplayStrategy::PhysicalMirror ||
+                                     next.displayStrategy == DisplayStrategy::Auto);
+    const bool virtualGeometryUnchanged =
+        !usingVirtualDisplay_ || (next.video.width == activeStart_.video.width &&
+                                  next.video.height == activeStart_.video.height &&
+                                  next.video.fps == activeStart_.video.fps &&
+                                  next.refreshMultiplier == activeStart_.refreshMultiplier &&
+                                  next.video.hdr10 == activeStart_.video.hdr10);
+    if (activeCapture_ == nullptr || !activeEncoder_ || !encodeThread_.joinable() ||
+        !strategyKept || !virtualGeometryUnchanged) {
+        stop();
+        return start(next, sink);
+    }
+
+    stopping_.store(true, std::memory_order_release);
+    wake_.notify();
+    if (encodeThread_.joinable()) encodeThread_.join();
+
+    if (activeEncoder_) {
+        activeEncoder_->stop();
+        activeEncoder_.reset();
+    }
+
+    const LinuxPictureDecision dec = probeInternal();
+    const std::string captureNode = detectConnectedDrmRenderNode();
+    const LinuxEncoderInventory inv = probeEncoders(captureNode);
+    PictureStartResult res;
+    activeEncoder_ =
+        createEncoderCascade(inv, next, dec.support.screen.width, dec.support.screen.height, res);
+    if (!activeEncoder_) {
+        stop();
+        res.started = false;
+        res.stage = PictureStage::Encode;
+        return res;
+    }
+
+    // Zero one-way HDR10 latch: explicitly reset activeHdr10_ from the new PictureStart.
+    activeHdr10_ = next.video.hdr10 &&
+                   (next.video.codec == VideoCodec::Hevc || next.video.codec == VideoCodec::Av1) &&
+                   next.hdrMode != HdrMode::Sdr;
+    if (usingVirtualDisplay_ && vdisplay_ && !vdisplay_->currentState().hdr10) {
+        activeHdr10_ = false;
+    }
+    activeStart_ = next;
+    stopping_.store(false, std::memory_order_release);
+    encodeThread_ = std::thread([this, &sink] { runPipeline(sink); });
     res.started = true;
     res.reason = PictureReason::None;
     return res;

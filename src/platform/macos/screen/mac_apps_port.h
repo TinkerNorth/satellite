@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
-// macOS apps adapter: Steam Big Picture when installed, plus development-build
+// macOS apps adapter: Steam Big Picture, offline multi-launcher discovery
+// (Steam, Heroic, Epic, macOS .app game bundles) backed by LibraryIndexService
+// (ThreadRole::Background, 5 s debounce, 32 MiB LRU cache), plus development
 // apps listed in SATELLITE_SCREEN_DEV_APPS. Never logs app names or paths.
 #pragma once
 
@@ -37,6 +39,10 @@ class MacAppsPort final : public IAppsPort {
     std::vector<FoundApp> list() override;
     std::vector<FoundApp> library() override;
     std::optional<AppArtFile> appArt(const std::string& id, std::string_view variant) override;
+    ArtLookupResult lookupArt(const std::string& id, std::string_view variant,
+                              std::string_view ifNoneMatch = {}) override;
+    uint64_t catalogVersion() const override;
+    void requestLibraryRefresh(bool immediate = false) override;
     std::optional<int64_t> start(const std::string& id) override;
     void bringForward(const std::string& id) override;
     AppCloseAttempt askToClose(const std::string& id, bool force) override;

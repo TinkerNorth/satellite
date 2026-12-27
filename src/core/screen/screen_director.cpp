@@ -50,8 +50,9 @@ bool ScreenDirector::canKeep(const Stream* stream, const ScreenPut& write,
     if (stream == nullptr) return false;
     // Another viewer has another socket and cannot derive this stream's keys. One that
     // does not name the stream may have lost its packet numbers.
-    if (write.viewer && (stream->id != write.keep || write.viewer->port != stream->viewer.port ||
-                         write.viewer->salt != stream->viewer.salt)) {
+    if (write.viewer &&
+        (stream->id != write.keep || write.viewer->port != stream->baseViewer.port ||
+         write.viewer->salt != stream->baseViewer.salt)) {
         return false;
     }
     if (!picture || stream->params.video) return true;
@@ -60,19 +61,23 @@ bool ScreenDirector::canKeep(const Stream* stream, const ScreenPut& write,
     return gains && (!stream->shape || stream->shape == gains);
 }
 
-PutResult ScreenDirector::buildStream(const ViewerDescriptor& viewer, DeviceRef device, uint32_t id,
-                                      bool picture, bool sound, Stream& out) const noexcept {
-    if (viewer.port == 0) return PutResult::ViewerNeeded;
-    out = {id, device, viewer, {}, {}};
-    out.params.cipher = pickCipher(viewer, host_);
-    out.params.reportEveryFrames = pickReportEveryFrames(viewer.link);
-    out.params.viewerPort = viewer.port;
+PutResult ScreenDirector::buildStream(const ViewerDescriptor& baseViewer,
+                                      const QuickSettings& quickSettings, DeviceRef device,
+                                      uint32_t id, bool picture, bool sound,
+                                      Stream& out) const noexcept {
+    if (baseViewer.port == 0) return PutResult::ViewerNeeded;
+    const ViewerDescriptor effective =
+        applyQuickSettings(baseViewer, quickSettings, isVirtualDisplayStrategy(host_.displayMode));
+    out = {id, device, baseViewer, quickSettings, effective, {}, {}};
+    out.params.cipher = pickCipher(effective, host_);
+    out.params.reportEveryFrames = pickReportEveryFrames(effective.link);
+    out.params.viewerPort = effective.port;
     if (picture) {
-        out.params.video = pickVideo(viewer, host_);
+        out.params.video = pickVideo(effective, host_);
         if (!out.params.video) return PutResult::NothingPlayable;
         out.shape = out.params.video;
     }
-    if (sound) out.params.audioChannels = soundChannels(viewer);
+    if (sound) out.params.audioChannels = soundChannels(effective);
     // A picture without the sound its viewer cannot play is still a picture.
     if (!picture && out.params.audioChannels == 0) return PutResult::NothingPlayable;
     return PutResult::Ok;
@@ -86,8 +91,13 @@ uint8_t ScreenDirector::soundChannels(const ViewerDescriptor& viewer) const noex
 bool ScreenDirector::playsSound(const Move& move, const Place& sound) const noexcept {
     if (!soundPlays()) return false;
     if (sound.kind != Place::Kind::Device) return true;
-    const bool replaced = move.replacement != nullptr && sound.ref == move.actor;
-    const Stream* stream = replaced ? move.replacement : streamOf(sound.ref);
+    if (move.replacement != nullptr && sound.ref == move.actor) {
+        return soundChannels(move.replacement->viewer) != 0;
+    }
+    if (move.liveUpdate && sound.ref == move.actor) {
+        return soundChannels(move.liveUpdate->viewer) != 0;
+    }
+    const Stream* stream = streamOf(sound.ref);
     return stream != nullptr && soundChannels(stream->viewer) != 0;
 }
 
@@ -219,8 +229,26 @@ void ScreenDirector::relocate(Move move, ScreenEffects& out) noexcept {
         effect.stream = move.replacement->id;
         effect.device = move.replacement->device;
         effect.params = move.replacement->params;
-        effect.viewerSalt = move.replacement->viewer.salt;
+        effect.quickSettings = move.replacement->quickSettings;
+        effect.viewerSalt = move.replacement->baseViewer.salt;
         out.add(effect);
+    } else if (move.liveUpdate) {
+        if (Stream* own = streamOf(move.actor)) {
+            own->quickSettings = move.liveUpdate->quickSettings;
+            own->viewer = move.liveUpdate->viewer;
+            if (own->params.video && move.liveUpdate->video &&
+                *move.liveUpdate->video != *own->params.video) {
+                own->params.video = move.liveUpdate->video;
+                own->shape = move.liveUpdate->video;
+                ScreenEffect effect;
+                effect.kind = ScreenEffectKind::UpdatePicture;
+                effect.stream = own->id;
+                effect.device = own->device;
+                effect.params = own->params;
+                effect.quickSettings = own->quickSettings;
+                out.add(effect);
+            }
+        }
     }
     for (Stream& stream : state_.streams) {
         if (stream.id != 0) adjustStream(stream, move, out);
@@ -307,10 +335,59 @@ ScreenDirector::PutOutcome ScreenDirector::put(DeviceRef caller, const ScreenPut
     const bool asks = write.audio ? *write.audio != SoundTarget::None
                                   : bringsPicture && move.route.kind == SoundRouteKind::Picture;
     if (asks && hostSound_) soundFailed_ = false;
-    if ((picture || sound) && !canKeep(own, write, picture)) {
+    const bool matchesOwnIdentity =
+        own != nullptr &&
+        (!write.viewer || (own->id == write.keep && write.viewer->port == own->baseViewer.port &&
+                           write.viewer->salt == own->baseViewer.salt)) &&
+        (write.keep == own->id ||
+         (write.keep == 0 && !write.viewer && !write.video && !write.audio && !write.app));
+
+    if ((picture || sound) && matchesOwnIdentity && write.quickSettings) {
+        const QuickSettings mergedQs = mergeQuickSettings(own->quickSettings, *write.quickSettings);
+        const ViewerDescriptor effectiveViewer = applyQuickSettings(
+            own->baseViewer, mergedQs, isVirtualDisplayStrategy(host_.displayMode));
+        const std::optional<VideoParams> newVideo =
+            picture ? pickVideo(effectiveViewer, host_) : std::nullopt;
+        if (picture && !newVideo) {
+            soundFailed_ = failedBefore;
+            out.result = PutResult::NothingPlayable;
+            return out;
+        }
+        const uint8_t newAudio = sound ? soundChannels(effectiveViewer) : uint8_t{0};
+        if (!picture && sound && newAudio == 0) {
+            soundFailed_ = failedBefore;
+            out.result = PutResult::NothingPlayable;
+            return out;
+        }
+        bool needReplace = false;
+        if (picture && own->params.video) {
+            const bool codecOrChromaChanged = newVideo->codec != own->params.video->codec ||
+                                              newVideo->chroma != own->params.video->chroma;
+            needReplace = codecOrChromaChanged && !own->baseViewer.liveCodecSwitch;
+        } else if (picture && !own->params.video) {
+            needReplace = own->shape && *own->shape != *newVideo;
+        }
+        if (needReplace) {
+            out.result = buildStream(own->baseViewer, mergedQs, caller, freshStreamId, picture,
+                                     sound, replacement);
+            if (out.result != PutResult::Ok) {
+                soundFailed_ = failedBefore;
+                return out;
+            }
+            move.replacement = &replacement;
+        } else {
+            move.liveUpdate = Move::LiveUpdate{mergedQs, effectiveViewer, newVideo};
+        }
+    } else if ((picture || sound) && !canKeep(own, write, picture)) {
         // With no viewer named the stream is one it could have kept, but for its shape.
-        const ViewerDescriptor& viewer = write.viewer ? *write.viewer : own->viewer;
-        out.result = buildStream(viewer, caller, freshStreamId, picture, sound, replacement);
+        const ViewerDescriptor& baseViewer = write.viewer ? *write.viewer : own->baseViewer;
+        const QuickSettings qs =
+            write.quickSettings
+                ? mergeQuickSettings(write.viewer ? QuickSettings{} : own->quickSettings,
+                                     *write.quickSettings)
+                : (write.viewer ? QuickSettings{} : own->quickSettings);
+        out.result =
+            buildStream(baseViewer, qs, caller, freshStreamId, picture, sound, replacement);
         if (out.result != PutResult::Ok) {
             soundFailed_ = failedBefore;
             return out;
@@ -454,6 +531,19 @@ ScreenEffects ScreenDirector::appStartFailed(AppRef app) noexcept {
     return out;
 }
 
+std::optional<QuickSettings> ScreenDirector::streamQuickSettings(uint32_t streamId) const noexcept {
+    if (streamId == 0) return std::nullopt;
+    for (const Stream& stream : state_.streams) {
+        if (stream.id == streamId) return stream.quickSettings;
+    }
+    return std::nullopt;
+}
+
+uint32_t ScreenDirector::activeStreamOf(DeviceRef device) const noexcept {
+    const Stream* s = streamOf(device);
+    return s != nullptr ? s->id : 0U;
+}
+
 ScreenEffects ScreenDirector::setHostScreen(const HostScreen& host,
                                             uint32_t freshStreamId) noexcept {
     ScreenEffects out;
@@ -461,17 +551,18 @@ ScreenEffects ScreenDirector::setHostScreen(const HostScreen& host,
     if (state_.picture.kind != Place::Kind::Device) return out;
     const DeviceRef device = state_.picture.ref;
     const Stream* current = streamOf(device);
-    if (current == nullptr || pickVideo(current->viewer, host_) == current->params.video) {
-        return out;
-    }
+    if (current == nullptr) return out;
+    const ViewerDescriptor effectiveViewer = applyQuickSettings(
+        current->baseViewer, current->quickSettings, isVirtualDisplayStrategy(host_.displayMode));
+    if (pickVideo(effectiveViewer, host_) == current->params.video) { return out; }
     const State before = state_;
     Move move;
     move.actor = device;
     move.picture = state_.picture;
     move.route = state_.route;
     Stream replacement;
-    if (buildStream(current->viewer, device, freshStreamId, true, state_.sound.isDevice(device),
-                    replacement) == PutResult::Ok) {
+    if (buildStream(current->baseViewer, current->quickSettings, device, freshStreamId, true,
+                    state_.sound.isDevice(device), replacement) == PutResult::Ok) {
         move.replacement = &replacement;
         relocate(move, out);
         settle(before);

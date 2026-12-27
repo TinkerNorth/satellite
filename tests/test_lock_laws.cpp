@@ -63,6 +63,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iomanip>
 #include <iostream>
@@ -1985,12 +1986,59 @@ void runTheScreen() {
         return true;
     });
     ScreenHostFixture host({screenAllowedFromConfig, screenPortFromConfig});
+
+    // Exercise LibraryIndexService on ThreadRole::Background + concurrent lookupArt/library/
+    // catalogVersion from ThreadRole::HttpClient while streaming to verify library.cache is a
+    // strict leaf mutex never nested with screen.state or touched by hot threads.
+    const std::filesystem::path artTmpDir =
+        std::filesystem::temp_directory_path() /
+        ("satellite-lock-laws-art-" + std::to_string(processId()));
+    std::error_code artEc;
+    std::filesystem::remove_all(artTmpDir, artEc);
+    std::filesystem::create_directories(artTmpDir, artEc);
+    const std::filesystem::path artFile = artTmpDir / "cover.png";
+    {
+        std::ofstream f(artFile, std::ios::binary);
+        const std::string png("\x89PNG\r\n\x1a\nLOCKLAWART", 18);
+        f.write(png.data(), static_cast<std::streamsize>(png.size()));
+    }
+    LibraryIndexService::Config libCfg;
+    libCfg.scanDebounce = std::chrono::milliseconds(10);
+    LibraryIndexService libIndex(
+        [&] {
+            LibraryScanResult res;
+            ScannedAppEntry e;
+            e.app.id = "steam:42";
+            e.app.kind = "game";
+            e.app.name = "Lock Law Quest";
+            e.app.category = "game";
+            e.artCandidates[appArtVariantIndex(AppArtVariant::Capsule)] =
+                ArtCandidate{artFile, artTmpDir, {}, {}};
+            res.entries.push_back(std::move(e));
+            return res;
+        },
+        libCfg);
+    libIndex.start();
+    libIndex.requestRefresh(/*immediate=*/true);
+    EXPECT(waitUntil([&] {
+        const auto snap = libIndex.snapshot();
+        return snap && snap->catalogVersion >= 1U;
+    }));
+    host.apps.attachLibraryIndex(&libIndex);
+
     host.screen.start();
     host.apps.set({{"playnite", "playnite", "Playnite", true}});
     ScreenDevice tv(host, "law-tv");
     ScreenDevice phone(host, "law-phone");
     TEST("screen law: the picture and the sound reach viewers through loss, and move");
     EXPECT(tv.play() == ScreenAnswer::Ok && tv.sees(30) && tv.hears());
+    EXPECT(host.screen.catalogVersion() >= 1U);
+    EXPECT(!host.screen.library().apps.empty());
+    const ArtLookupResult artHit = host.screen.lookupArt("steam:42", AppArtVariant::Cover);
+    EXPECT(artHit.status == ArtLookupStatus::Found);
+    const ArtLookupResult art304 =
+        host.screen.lookupArt("steam:42", AppArtVariant::Cover, artHit.etag);
+    EXPECT(art304.status == ArtLookupStatus::NotModified);
     tv.relay->loseDownPercent = 5;
     const uint32_t seen = tv.viewer->frames;
     EXPECT(waitUntil([&] { return tv.viewer->frames >= seen + 30; }));
@@ -2017,6 +2065,9 @@ void runTheScreen() {
     });
     host.sessions.notifyScreenPolicyChanged();
     EXPECT(waitUntil([&] { return host.socket.port() == 0; }));
+    host.apps.attachLibraryIndex(nullptr);
+    libIndex.stop();
+    std::filesystem::remove_all(artTmpDir, artEc);
 }
 
 // The same screen with the real Cast port and real WebRTC media sender: a TV is found
@@ -2544,6 +2595,15 @@ void checkTheScreenLaw(const lockstats::Snapshot& snap) {
          "ScreenWorker");
     const lockstats::LockStats* configSnap = snap.find("config.snapshot");
     EXPECT(configSnap == nullptr || !configSnap->role(ThreadRole::ScreenWorker).touched());
+
+    TEST("screen law: library.cache is a leaf lock touched only by Background and HttpClient");
+    const lockstats::LockStats* libCache = snap.find("library.cache");
+    EXPECT(libCache != nullptr && libCache->role(ThreadRole::Background).acquisitions > 0);
+    EXPECT(libCache != nullptr && libCache->role(ThreadRole::HttpClient).acquisitions > 0);
+    EXPECT(libCache != nullptr && !libCache->role(ThreadRole::Receive).touched());
+    EXPECT(libCache != nullptr && !libCache->role(ThreadRole::ScreenSend).touched());
+    EXPECT(libCache != nullptr && !libCache->role(ThreadRole::ScreenReceive).touched());
+    EXPECT(libCache != nullptr && !libCache->role(ThreadRole::ScreenPicture).touched());
 
     TEST("screen law: no thread used what one of the lane's threads owns");
     EXPECT_EQ(satellite::foreignRoleUses.load(), uint64_t{0});

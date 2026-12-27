@@ -53,6 +53,7 @@ struct ScreenPut {
     std::optional<SoundTarget> audio;
     uint32_t keep = 0;
     std::optional<ViewerDescriptor> viewer;
+    std::optional<QuickSettings> quickSettings;
 };
 
 enum class PutResult : uint8_t {
@@ -78,6 +79,7 @@ enum class ScreenEffectKind : uint8_t {
     EndStream,       // stream, reason
     SetSound,        // stream, params: AUDIO starts or stops on it
     SetPicture,      // stream, params: VIDEO starts or stops on it
+    UpdatePicture,   // stream, params: live in-place VideoParams update on same streamId
     StartCast,       // cast, sound
     SetCastSound,    // cast, sound
     StopCast,        // cast, reason
@@ -94,6 +96,7 @@ struct ScreenEffect {
     bool force = false; // AskAppToClose / CancelAppStart
     EndReason reason = EndReason::None;
     StreamParams params;
+    QuickSettings quickSettings;
     ViewerSalt viewerSalt{}; // MakeStream's
 };
 
@@ -237,6 +240,12 @@ class ScreenDirector {
     // The PC's picture or what encodes it changed; a stream it no longer fits is
     // replaced by one under `freshStreamId`.
     ScreenEffects setHostScreen(const HostScreen& host, uint32_t freshStreamId) noexcept;
+    // Updates the HostScreen envelope without replacing active streams (used before a live
+    // client-initiated displayStrategy put so UpdatePicture renegotiates in place).
+    void updateHostScreenInPlace(const HostScreen& host) noexcept { host_ = host; }
+    const HostScreen& hostScreen() const noexcept { return host_; }
+    std::optional<QuickSettings> streamQuickSettings(uint32_t streamId) const noexcept;
+    uint32_t activeStreamOf(DeviceRef device) const noexcept;
     ScreenEffects streamFailed(uint32_t stream, EndReason reason) noexcept;
     ScreenEffects castFailed(CastRef cast, EndReason reason) noexcept;
     // The PC's sound can or cannot be taken now. Without it no stream carries sound,
@@ -277,12 +286,20 @@ class ScreenDirector {
     struct Stream {
         uint32_t id = 0; // 0: the slot is free
         DeviceRef device = 0;
+        // Immutable original viewer descriptor so reverting any QuickSettings knob back to Auto
+        // restores the client's full native display and codec capabilities.
+        ViewerDescriptor baseViewer;
+        QuickSettings quickSettings;
         ViewerDescriptor viewer;
         StreamParams params;
-        // The picture it was first given. It carries no other, also after a while
-        // without one.
+        // The picture it was first given, or updated to via live UpdatePicture.
         std::optional<VideoParams> shape;
-        bool operator==(const Stream&) const = default;
+        // Rate-only QuickSettings (bitrate/pacing) do not alter what a view shows, so comparing
+        // without quickSettings keeps epoch stable during Fast Path 1 lock-free tuning.
+        bool operator==(const Stream& other) const noexcept {
+            return id == other.id && device == other.device && baseViewer == other.baseViewer &&
+                   viewer == other.viewer && params == other.params && shape == other.shape;
+        }
     };
     struct Ended {
         DeviceRef device = 0; // 0: the slot is free
@@ -315,6 +332,11 @@ class ScreenDirector {
         bool operator==(const State&) const = default;
     };
     struct Move {
+        struct LiveUpdate {
+            QuickSettings quickSettings;
+            ViewerDescriptor viewer;
+            std::optional<VideoParams> video;
+        };
         Place picture;
         SoundRoute route;
         Place sound;                            // relocate's own, from the two above
@@ -322,14 +344,16 @@ class ScreenDirector {
         EndReason castReason = EndReason::None; // for a Cast picture, where it is another
         DeviceRef actor = 0; // the device that asked; its own ending is not recorded
         const Stream* replacement = nullptr; // the actor's new stream
+        std::optional<LiveUpdate> liveUpdate;
     };
 
     Place pictureAfter(DeviceRef caller, const ScreenPut& write) const noexcept;
     Stream* streamOf(DeviceRef device) noexcept;
     const Stream* streamOf(DeviceRef device) const noexcept;
     bool canKeep(const Stream* stream, const ScreenPut& write, bool picture) const noexcept;
-    PutResult buildStream(const ViewerDescriptor& viewer, DeviceRef device, uint32_t id,
-                          bool picture, bool sound, Stream& out) const noexcept;
+    PutResult buildStream(const ViewerDescriptor& baseViewer, const QuickSettings& quickSettings,
+                          DeviceRef device, uint32_t id, bool picture, bool sound,
+                          Stream& out) const noexcept;
 
     bool soundPlays() const noexcept { return hostSound_ && !soundFailed_; }
     uint8_t soundChannels(const ViewerDescriptor& viewer) const noexcept;

@@ -478,6 +478,85 @@ int main() {
             EXPECT(waitUntil([&] { return videoPackets.load() >= 3U; }, 4000));
             EXPECT(waitUntil([&] { return audioPackets.load() >= 4U; }, 4000));
 
+            // D-103: /resume live reconfigure updates mode/HDR/bitrate without relaunching app,
+            // and fires PKT_HDR_MODE cleanly on HDR10 -> SDR transitions.
+            {
+                std::atomic<uint32_t> hdrPackets{0U};
+                adapter.host().controlSession().setPacketSink(
+                    [](void* u, const uint8_t* data, size_t len) noexcept {
+                        if (data != nullptr && len >= 4U) {
+                            static_cast<std::atomic<uint32_t>*>(u)->fetch_add(
+                                1U, std::memory_order_relaxed);
+                        }
+                    },
+                    &hdrPackets);
+
+                const auto resumeHdr = httpsCli.Get("/resume?appid=" + std::to_string(portalAppId) +
+                                                    "&mode=1920x1080x60&hdrMode=1&rikey="
+                                                    "00112233445566778899AABBCCDDEEFF&rikeyid=2");
+                EXPECT(resumeHdr && resumeHdr->status == 200);
+                // App was NOT relaunched on /resume.
+                {
+                    std::lock_guard<std::mutex> lk(apps.mtx_);
+                    EXPECT_EQ(apps.startedApps_.size(), size_t{1});
+                }
+                const std::string annHdr = "ANNOUNCE streamid=control/13/0 RTSP/1.0\r\n"
+                                           "CSeq: 5\r\n"
+                                           "Content-type: application/sdp\r\n\r\n"
+                                           "a=x-nv-video[0].clientViewportWd:1920\r\n"
+                                           "a=x-nv-video[0].clientViewportHt:1080\r\n"
+                                           "a=x-nv-video[0].maxFPS:60\r\n"
+                                           "a=x-nv-video[0].dynamicRangeMode:1\r\n"
+                                           "a=x-nv-vqos[0].bitStreamFormat:1\r\n"
+                                           "a=x-ml-video.configuredBitrateKbps:25000\r\n"
+                                           "a=x-nv-audio.surround.numChannels:2\r\n"
+                                           "a=x-ss-general.encryptionEnabled:1\r\n";
+                EXPECT(adapter.host().rtspHandler().handleRequest(annHdr).find("200 OK") !=
+                       std::string::npos);
+                EXPECT(adapter.host()
+                           .rtspHandler()
+                           .handleRequest("PLAY streamid=video/0/0 RTSP/1.0\r\nCSeq: 6\r\n\r\n")
+                           .find("200 OK") != std::string::npos);
+                EXPECT(waitUntil(
+                    [&] {
+                        (void)adapter.host().controlSession().drainOutbound();
+                        return hdrPackets.load() >= 1U;
+                    },
+                    4000));
+                EXPECT_EQ(hdrPackets.load(), 1U);
+
+                // Transition HDR10 -> SDR: emits PKT_HDR_MODE(enabled=0) with zero HDR10 latch!
+                const auto resumeSdr = httpsCli.Get(
+                    "/resume?appid=" + std::to_string(portalAppId) +
+                    "&mode=1280x720x60&hdrMode=0&rikey=00112233445566778899AABBCCDDEEFF&rikeyid=3");
+                EXPECT(resumeSdr && resumeSdr->status == 200);
+                const std::string annSdr = "ANNOUNCE streamid=control/13/0 RTSP/1.0\r\n"
+                                           "CSeq: 7\r\n"
+                                           "Content-type: application/sdp\r\n\r\n"
+                                           "a=x-nv-video[0].clientViewportWd:1280\r\n"
+                                           "a=x-nv-video[0].clientViewportHt:720\r\n"
+                                           "a=x-nv-video[0].maxFPS:60\r\n"
+                                           "a=x-nv-video[0].dynamicRangeMode:0\r\n"
+                                           "a=x-nv-vqos[0].bitStreamFormat:0\r\n"
+                                           "a=x-ml-video.configuredBitrateKbps:15000\r\n"
+                                           "a=x-nv-audio.surround.numChannels:2\r\n"
+                                           "a=x-ss-general.encryptionEnabled:1\r\n";
+                EXPECT(adapter.host().rtspHandler().handleRequest(annSdr).find("200 OK") !=
+                       std::string::npos);
+                EXPECT(adapter.host()
+                           .rtspHandler()
+                           .handleRequest("PLAY streamid=video/0/0 RTSP/1.0\r\nCSeq: 8\r\n\r\n")
+                           .find("200 OK") != std::string::npos);
+                EXPECT(waitUntil(
+                    [&] {
+                        (void)adapter.host().controlSession().drainOutbound();
+                        return hdrPackets.load() >= 2U;
+                    },
+                    4000));
+                EXPECT_EQ(hdrPackets.load(), 2U);
+                adapter.host().controlSession().setPacketSink(nullptr, nullptr);
+            }
+
             adapter.host().videoSender().setPacketSink(nullptr, nullptr);
             adapter.host().audioSender().setPacketSink(nullptr, nullptr);
         }

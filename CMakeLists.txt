@@ -146,6 +146,7 @@ set(SATELLITE_SCREEN_CORE_SOURCES
     src/core/screen/app_table.cpp
     src/core/screen/app_close_policy.cpp
     src/core/screen/steam_vdf.cpp
+    src/core/screen/library_index.cpp
     src/core/screen/picture_link.cpp
     src/core/screen/stream_headers.cpp
     src/core/screen/bitstream_vui.cpp
@@ -1674,6 +1675,16 @@ else()
 endif()
 satellite_add_pure_test(test_screen_director tests/test_screen_director.cpp)
 satellite_add_pure_test(test_screen_app_close_reliability tests/test_screen_app_close_reliability.cpp)
+satellite_add_pure_test(test_app_table tests/test_app_table.cpp)
+satellite_add_pure_test(test_steam_vdf tests/test_steam_vdf.cpp)
+satellite_add_pure_test(test_library_index tests/test_library_index.cpp)
+target_link_libraries(test_library_index PRIVATE Threads::Threads)
+satellite_add_pure_test(test_library_index_lockstats tests/test_library_index.cpp
+                        src/core/screen/library_index.cpp
+                        src/core/screen/steam_vdf.cpp
+                        src/core/screen/app_table.cpp)
+satellite_measure_locks(test_library_index_lockstats)
+target_link_libraries(test_library_index_lockstats PRIVATE Threads::Threads)
 satellite_add_pure_test(test_protocol7_steamos tests/test_protocol7_steamos.cpp)
 satellite_link_opus(test_protocol7_steamos)
 satellite_add_pure_test(test_ipv4_util tests/test_ipv4_util.cpp)

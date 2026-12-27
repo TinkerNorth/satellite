@@ -33,6 +33,11 @@ class StubCatalog final : public IGameStreamAppCatalog {
 
     std::vector<uint8_t> getAppAssetPng(uint32_t appId) const override {
         if (appId == 100U) { return {0x89U, 'P', 'N', 'G', 0x0DU, 0x0AU, 0x1AU, 0x0AU}; }
+        if (appId == 200U) { return {0xFFU, 0xD8U, 0xFFU, 0xE0U, 0x00U, 0x10U}; }
+        if (appId == 300U) {
+            return {'R', 'I', 'F', 'F', 0x24U, 0x00U, 0x00U, 0x00U, 'W', 'E', 'B', 'P'};
+        }
+        if (appId == 400U) { return {'<', 'h', 't', 'm', 'l', '>'}; }
         return {};
     }
 };
@@ -131,7 +136,26 @@ int main() {
             const auto assetResp = router.handleHttps(assetReq, p1->certFingerprintSha256);
             EXPECT_EQ(assetResp.statusCode, 200);
             EXPECT_EQ(assetResp.contentType, std::string("image/png"));
+            EXPECT_EQ(assetResp.headers.at("X-Content-Type-Options"), std::string("nosniff"));
             EXPECT_EQ(assetResp.body.size(), size_t{8});
+
+            // B3 fix: JPEG bytes MUST be served as image/jpeg (never mislabeled image/png).
+            assetReq.query["appid"] = "200";
+            const auto jpegResp = router.handleHttps(assetReq, p1->certFingerprintSha256);
+            EXPECT_EQ(jpegResp.statusCode, 200);
+            EXPECT_EQ(jpegResp.contentType, std::string("image/jpeg"));
+            EXPECT_EQ(jpegResp.headers.at("X-Content-Type-Options"), std::string("nosniff"));
+            EXPECT_EQ(jpegResp.body.size(), size_t{6});
+
+            // WebP magic bytes served as image/webp; non-image bytes rejected with 404.
+            assetReq.query["appid"] = "300";
+            const auto webpResp = router.handleHttps(assetReq, p1->certFingerprintSha256);
+            EXPECT_EQ(webpResp.statusCode, 200);
+            EXPECT_EQ(webpResp.contentType, std::string("image/webp"));
+
+            assetReq.query["appid"] = "400";
+            const auto badResp = router.handleHttps(assetReq, p1->certFingerprintSha256);
+            EXPECT_EQ(badResp.statusCode, 404);
         }
 
         {

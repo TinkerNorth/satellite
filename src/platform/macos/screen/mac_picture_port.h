@@ -56,6 +56,7 @@ class MacPicturePort final : public IPicturePort {
 
     PictureSupport support() override;
     PictureStartResult start(const PictureStart& what, IPictureSink& sink) override;
+    PictureStartResult reconfigure(const PictureStart& next, IPictureSink& sink) override;
     void stop() override;
     void setChangeCallback(std::function<void()> changed) override;
     void orderChanged() noexcept override;

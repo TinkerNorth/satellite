@@ -115,11 +115,22 @@ struct LanePicture {
     PictureLink link;
     SendLimits limits;
     uint32_t serial; // never the same for two pictures of a process
+    // Lock-free Fast Path 1 live tuning (written by control thread, read on ScreenSend).
+    // userCapBps == 0 means Auto (use limits.bitrate.capBps).
+    std::atomic<uint64_t> userCapBps{0};
+    std::atomic<uint8_t> pacingMode{static_cast<uint8_t>(PacingMode::Balanced)};
+    std::atomic<uint32_t> tuningGen{0};
 
     LanePicture(uint32_t maxFrameBytes, IPicturePort& port, const PictureLink::Wake& sender,
                 const SendLimits& sendLimits, uint32_t number)
-        : link(maxFrameBytes, port, sender), limits(sendLimits), serial(number) {}
+        : link(maxFrameBytes, port, sender), limits(sendLimits), serial(number),
+          userCapBps(sendLimits.initialUserCapBps),
+          pacingMode(static_cast<uint8_t>(sendLimits.pacingMode)) {}
 };
+
+static_assert(std::atomic<uint64_t>::is_always_lock_free);
+static_assert(std::atomic<uint8_t>::is_always_lock_free);
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
 
 // At most so many PONGs in any second: a viewer asks for one a second, and whoever has
 // its keys must not make the host send as fast as they do.
@@ -192,6 +203,7 @@ struct LaneSendState {
     size_t flightBytes = 0;            // of a frame at the present rate
     uint64_t lastPacketNumber = 0;
     uint32_t pictureSerial = 0; // 0: none
+    uint32_t tuningGen = 0;
     uint32_t lastFrame = 0;
     uint32_t soundSeq = 0;
     SoundPacket previousSound;

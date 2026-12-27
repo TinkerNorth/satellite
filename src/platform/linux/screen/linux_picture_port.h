@@ -41,6 +41,7 @@ class LinuxPicturePort final : public IPicturePort {
 
     PictureSupport support() override;
     PictureStartResult start(const PictureStart& what, IPictureSink& sink) override;
+    PictureStartResult reconfigure(const PictureStart& next, IPictureSink& sink) override;
     void stop() override;
     void setChangeCallback(std::function<void()> changed) override;
     void orderChanged() noexcept override { wake_.notify(); }
@@ -92,6 +93,7 @@ class LinuxPicturePort final : public IPicturePort {
     bool usingVirtualDisplay_ = false;
     bool blankPhysicalRequested_ = false;
     bool blankPhysicalSupported_ = false;
+    PictureStart activeStart_{};
     std::string activeVirtualDisplayId_;
     LinuxZeroCopyLadder zeroCopyLadder_;
 

@@ -48,6 +48,12 @@ struct Answer {
     int status = 0;
     std::string body;
     Json json;
+    httplib::Headers headers;
+
+    std::string header(const char* key) const {
+        const auto it = headers.find(key);
+        return it != headers.end() ? it->second : std::string();
+    }
 };
 
 Answer read(const httplib::Result& result) {
@@ -56,6 +62,7 @@ Answer read(const httplib::Result& result) {
     if (!result) return out;
     out.status = result->status;
     out.body = result->body;
+    out.headers = result->headers;
     jsonParse(result->body, out.json);
     return out;
 }
@@ -158,6 +165,12 @@ struct Phone {
 
     Answer get(const char* path = "/api/screen", const char* language = "en") const {
         return read(pc.client.client().Get(path, auth(language)));
+    }
+    Answer getWith(const char* path, const httplib::Headers& extra,
+                   const char* language = "en") const {
+        httplib::Headers hdrs = auth(language);
+        for (const auto& [k, v] : extra) hdrs.emplace(k, v);
+        return read(pc.client.client().Get(path, hdrs));
     }
     Answer write(const std::string& body) const {
         return read(pc.client.client().Post("/api/screen", auth(), body, JSON_TYPE));
@@ -1071,6 +1084,237 @@ void testD95RoutesAndTelemetry() {
     EXPECT(!jsonBool(pc.adminGet("/api/status").json, "screenBlankPhysicalMonitors", true));
 }
 
+void testD103QuickSettingsAndProbedCapabilities() {
+    TEST("D-103: POST /api/screen accepts quickSettings-only & sessionMode-only payloads, "
+         "maxBitrateKbps: 0 resets to Auto, and GET /api/server/capabilities reports real probed "
+         "encoders & limits");
+    Pc pc;
+    Phone phone(pc, "a");
+
+    // Capabilities reports real probed encoders/codecs (SyntheticPicture has H.264), pacingModes,
+    // physicalMaxRefreshHz, and liveReconfigureSupported.
+    const Answer caps = read(pc.client.client().Get("/api/server/capabilities"));
+    EXPECT_EQ(caps.status, 200);
+    const Json screenCaps = jsonObject(jsonObject(caps.json, "host"), "screen");
+    EXPECT(screenCaps.contains("codecs") && screenCaps["codecs"].is_array());
+    EXPECT(screenCaps.contains("encoders") && screenCaps["encoders"].is_array());
+    EXPECT(!screenCaps["encoders"].empty());
+    EXPECT_EQ(screenCaps["encoders"][0]["codec"].get<std::string>(), std::string("h264"));
+    EXPECT(screenCaps["encoders"][0].contains("maxWidth"));
+    EXPECT(screenCaps["encoders"][0].contains("maxHeight"));
+    EXPECT(screenCaps["encoders"][0].contains("hdr10"));
+    EXPECT(screenCaps["encoders"][0].contains("chroma444"));
+    EXPECT_EQ(jsonInt(screenCaps, "physicalMaxRefreshHz"), 60L);
+    EXPECT(jsonBool(screenCaps, "liveReconfigureSupported"));
+    EXPECT(screenCaps.contains("pacingModes") && screenCaps["pacingModes"].size() == 3U);
+
+    // Start streaming, then send live quickSettings-only and sessionMode-only POST /api/screen.
+    EXPECT(phone.shows());
+    const uint32_t streamId = phone.stream;
+    const uint32_t startsBefore = pc.host.picture.starts.load();
+
+    // Fast Path 1: bitrate cap + pacingMode (zero restart, same streamId).
+    const Answer cap = phone.write(R"({"keep":)" + std::to_string(streamId) +
+                                   R"(,"quickSettings":{"maxBitrateKbps":12000,)"
+                                   R"("pacingMode":"lowest_latency"}})");
+    EXPECT_EQ(cap.status, 200);
+    EXPECT_EQ(jsonInt(jsonObject(cap.json, "stream"), "id"), static_cast<long>(streamId));
+    EXPECT_EQ(pc.host.picture.starts.load(), startsBefore);
+    EXPECT_EQ(pc.host.picture.reconfigures.load(), 0U);
+
+    // Clear bitrate override back to Auto via explicit 0 (zero restart, same streamId).
+    const Answer clearCap = phone.write(R"({"keep":)" + std::to_string(streamId) +
+                                        R"(,"quickSettings":{"maxBitrateKbps":0,)"
+                                        R"("pacingMode":"smooth"}})");
+    EXPECT_EQ(clearCap.status, 200);
+    EXPECT_EQ(jsonInt(jsonObject(clearCap.json, "stream"), "id"), static_cast<long>(streamId));
+    EXPECT_EQ(pc.host.picture.starts.load(), startsBefore);
+    EXPECT_EQ(pc.host.picture.reconfigures.load(), 0U);
+
+    // SessionMode-only live update without app/video/audio succeeds.
+    const Answer sm = phone.write(R"({"sessionMode":"game"})");
+    EXPECT_EQ(sm.status, 200);
+    EXPECT_EQ(jsonStr(sm.json, "sessionMode"), std::string("game"));
+
+    // Fast Path 2: live resolution/FPS change via quickSettings-only preserves streamId.
+    const Answer lowRes = phone.write(R"({"keep":)" + std::to_string(streamId) +
+                                      R"(,"quickSettings":{"maxWidth":640,"maxHeight":360,)"
+                                      R"("maxFps":30,"hdr":"sdr"}})");
+    EXPECT_EQ(lowRes.status, 200);
+    const Json lowVideo = jsonObject(jsonObject(lowRes.json, "stream"), "video");
+    EXPECT_EQ(jsonInt(jsonObject(lowRes.json, "stream"), "id"), static_cast<long>(streamId));
+    EXPECT_EQ(jsonInt(lowVideo, "width"), 640L);
+    EXPECT_EQ(jsonInt(lowVideo, "height"), 360L);
+    EXPECT_EQ(jsonInt(lowVideo, "fps"), 30L);
+    EXPECT_EQ(jsonStr(lowVideo, "hdr"), std::string("sdr"));
+    EXPECT(waitUntil([&] { return pc.host.picture.reconfigures.load() >= 1U; }));
+
+    // Reverting to Auto via 0 restores original negotiated 1280x720@60 on same streamId.
+    const Answer autoRes = phone.write(R"({"keep":)" + std::to_string(streamId) +
+                                       R"(,"quickSettings":{"maxWidth":0,"maxHeight":0,)"
+                                       R"("maxFps":0,"hdr":"auto"}})");
+    EXPECT_EQ(autoRes.status, 200);
+    const Json autoVideo = jsonObject(jsonObject(autoRes.json, "stream"), "video");
+    EXPECT_EQ(jsonInt(jsonObject(autoRes.json, "stream"), "id"), static_cast<long>(streamId));
+    EXPECT_EQ(jsonInt(autoVideo, "width"), 1280L);
+    EXPECT_EQ(jsonInt(autoVideo, "height"), 720L);
+    EXPECT_EQ(jsonInt(autoVideo, "fps"), 60L);
+    EXPECT_EQ(phone.viewer->ends.load(), 0U);
+}
+
+void testD104RichLibraryAndArtworkRoutes() {
+    TEST("D-104: GET /api/screen/library emits enriched metadata, catalogVersion, and ETag 304 "
+         "caching");
+    Pc pc;
+    Phone phone(pc, "a");
+
+    FoundApp game;
+    game.id = "steam:1091500";
+    game.kind = "game";
+    game.name = "Cyberpunk 2077";
+    game.sortTitle = "cyberpunk 2077";
+    game.running = false;
+    game.source = "steam";
+    game.category = "game";
+    game.steamAppId = 1091500ULL;
+    game.installed = true;
+    game.lastPlayed = 1735241200ULL;
+    game.playtimeMinutes = 4120U;
+    game.sizeOnDiskBytes = 74892140544ULL;
+    game.releaseYear = 2020U;
+    game.genres = {"RPG", "Action"};
+    game.favorite = true;
+    game.hidden = false;
+    game.hasArt = true;
+    game.artEtag = "\"c-1111\"";
+    game.art.cover = {true, "\"c-1111\"", "2:3"};
+    game.art.hero = {true, "\"h-2222\"", "16:9"};
+    game.art.logo = {true, "\"l-3333\"", ""};
+    game.art.icon = {true, "\"i-4444\"", "1:1"};
+
+    const std::string jpegBytes("\xFF\xD8\xFF\xE0"
+                                "JFIFDATA",
+                                12);
+    const std::string pngBytes("\x89PNG\r\n\x1a\nPNGDATA", 15);
+    const std::string webpBytes("RIFF\x24\x00\x00\x00WEBPVP8 ", 16);
+
+    // Intentionally supply mismatched contentType strings on the fake port to prove
+    // routes_client derives Content-Type strictly from verified magic bytes.
+    pc.host.apps.setArt(game.id, AppArtVariant::Capsule, {"image/png", "\"c-1111\"", jpegBytes});
+    pc.host.apps.setArt(game.id, AppArtVariant::Hero,
+                        {"application/octet-stream", "\"h-2222\"", webpBytes});
+    pc.host.apps.setArt(game.id, AppArtVariant::Logo, {"image/jpeg", "\"l-3333\"", pngBytes});
+    pc.host.apps.setArt(game.id, AppArtVariant::Icon, {"", "\"i-4444\"", pngBytes});
+    pc.host.apps.setArt("steam:bogus", AppArtVariant::Capsule,
+                        {"image/png", "\"c-bad\"", "<html>not-image</html>"});
+    pc.host.apps.setLibrary({game}, /*version=*/7U);
+
+    EXPECT(waitUntil([&] {
+        const Answer check = phone.get("/api/screen/library");
+        return check.status == 200 && has(check.body, "steam:1091500");
+    }));
+
+    const Answer lib = phone.get("/api/screen/library", "fr");
+    EXPECT_EQ(lib.status, 200);
+    EXPECT_EQ(lib.header("Vary"), std::string("Accept-Language"));
+    const long epoch = jsonInt(lib.json, "epoch");
+    EXPECT_EQ(jsonInt(lib.json, "catalogVersion"), 7L);
+    const std::string expectedEtag = "\"lib-7-" + std::to_string(epoch) + "-fr\"";
+    EXPECT_EQ(lib.header("ETag"), expectedEtag);
+
+    // Conditional GET with matching ETag -> 304 Not Modified.
+    const Answer lib304 =
+        phone.getWith("/api/screen/library", {{"If-None-Match", expectedEtag}}, "fr");
+    EXPECT_EQ(lib304.status, 304);
+    EXPECT_EQ(lib304.header("ETag"), expectedEtag);
+    EXPECT_EQ(lib304.header("Vary"), std::string("Accept-Language"));
+
+    // Verify all D-104 additive fields on the game entry.
+    const Json& appsArr = lib.json["apps"];
+    EXPECT(appsArr.is_array() && appsArr.size() >= 2U);
+    const Json* foundGame = nullptr;
+    for (const Json& entry : appsArr) {
+        if (jsonStr(entry, "id") == "steam:1091500") foundGame = &entry;
+    }
+    EXPECT(foundGame != nullptr);
+    if (foundGame != nullptr) {
+        EXPECT_EQ(jsonStr(*foundGame, "sortTitle"), std::string("cyberpunk 2077"));
+        EXPECT(jsonBool(*foundGame, "installed"));
+        EXPECT_EQ(foundGame->at("lastPlayed").get<uint64_t>(), 1735241200ULL);
+        EXPECT_EQ(foundGame->at("playtimeMinutes").get<uint32_t>(), 4120U);
+        EXPECT_EQ(foundGame->at("sizeOnDiskBytes").get<uint64_t>(), 74892140544ULL);
+        EXPECT_EQ(foundGame->at("releaseYear").get<uint16_t>(), 2020U);
+        EXPECT(foundGame->at("genres").is_array() && foundGame->at("genres").size() == 2U);
+        EXPECT_EQ(foundGame->at("genres")[0].get<std::string>(), std::string("RPG"));
+        EXPECT(jsonBool(*foundGame, "favorite"));
+        EXPECT(!jsonBool(*foundGame, "hidden", true));
+        const Json art = jsonObject(*foundGame, "art");
+        EXPECT(jsonBool(jsonObject(art, "cover"), "available"));
+        EXPECT_EQ(jsonStr(jsonObject(art, "cover"), "etag"), std::string("\"c-1111\""));
+        EXPECT_EQ(jsonStr(jsonObject(art, "cover"), "aspect"), std::string("2:3"));
+        EXPECT(jsonBool(jsonObject(art, "hero"), "available"));
+        EXPECT_EQ(jsonStr(jsonObject(art, "hero"), "etag"), std::string("\"h-2222\""));
+        EXPECT_EQ(jsonStr(jsonObject(art, "hero"), "aspect"), std::string("16:9"));
+        EXPECT(jsonBool(jsonObject(art, "logo"), "available"));
+        EXPECT_EQ(jsonStr(jsonObject(art, "logo"), "etag"), std::string("\"l-3333\""));
+        EXPECT(jsonObject(art, "logo").at("aspect").is_null());
+        EXPECT(jsonBool(jsonObject(art, "icon"), "available"));
+        EXPECT_EQ(jsonStr(jsonObject(art, "icon"), "etag"), std::string("\"i-4444\""));
+        EXPECT_EQ(jsonStr(jsonObject(art, "icon"), "aspect"), std::string("1:1"));
+    }
+
+    // Incrementing catalogVersion invalidates the previous library ETag cleanly.
+    pc.host.apps.setCatalogVersion(8U);
+    const Answer libUpdated =
+        phone.getWith("/api/screen/library", {{"If-None-Match", expectedEtag}}, "fr");
+    EXPECT_EQ(libUpdated.status, 200);
+    EXPECT_EQ(jsonInt(libUpdated.json, "catalogVersion"), 8L);
+    EXPECT_EQ(libUpdated.header("ETag"), "\"lib-8-" + std::to_string(epoch) + "-fr\"");
+
+    TEST("D-104: GET /api/screen/apps/{id}/art supports ?kind= and ?variant=, magic-byte "
+         "Content-Type, nosniff, Cache-Control, and 304 Not Modified");
+    constexpr const char* EXPECTED_CC = "private, max-age=86400, must-revalidate";
+
+    const Answer cover = phone.get("/api/screen/apps/steam:1091500/art?kind=cover");
+    EXPECT_EQ(cover.status, 200);
+    EXPECT_EQ(cover.header("Content-Type"), std::string("image/jpeg"));
+    EXPECT_EQ(cover.header("ETag"), std::string("\"c-1111\""));
+    EXPECT_EQ(cover.header("Cache-Control"), std::string(EXPECTED_CC));
+    EXPECT_EQ(cover.header("X-Content-Type-Options"), std::string("nosniff"));
+    EXPECT_EQ(cover.body, jpegBytes);
+
+    const Answer hero = phone.get("/api/screen/apps/steam:1091500/art?variant=hero");
+    EXPECT_EQ(hero.status, 200);
+    EXPECT_EQ(hero.header("Content-Type"), std::string("image/webp"));
+    EXPECT_EQ(hero.header("ETag"), std::string("\"h-2222\""));
+    EXPECT_EQ(hero.header("X-Content-Type-Options"), std::string("nosniff"));
+    EXPECT_EQ(hero.body, webpBytes);
+
+    const Answer logo = phone.get("/api/screen/apps/steam:1091500/artwork?kind=logo");
+    EXPECT_EQ(logo.status, 200);
+    EXPECT_EQ(logo.header("Content-Type"), std::string("image/png"));
+    EXPECT_EQ(logo.header("ETag"), std::string("\"l-3333\""));
+    EXPECT_EQ(logo.body, pngBytes);
+
+    const Answer icon = phone.get("/api/screen/apps/steam:1091500/art?kind=icon");
+    EXPECT_EQ(icon.status, 200);
+    EXPECT_EQ(icon.header("Content-Type"), std::string("image/png"));
+    EXPECT_EQ(icon.header("ETag"), std::string("\"i-4444\""));
+
+    // Conditional GET with matching ETag returns 304 + ETag + Cache-Control + nosniff.
+    const Answer art304 = phone.getWith("/api/screen/apps/steam:1091500/art?variant=hero",
+                                        {{"If-None-Match", "\"h-2222\""}});
+    EXPECT_EQ(art304.status, 304);
+    EXPECT_EQ(art304.header("ETag"), std::string("\"h-2222\""));
+    EXPECT_EQ(art304.header("Cache-Control"), std::string(EXPECTED_CC));
+    EXPECT_EQ(art304.header("X-Content-Type-Options"), std::string("nosniff"));
+    EXPECT(art304.body.empty());
+
+    // Non-image magic bytes and unknown apps return 404.
+    EXPECT_EQ(phone.get("/api/screen/apps/steam:bogus/art?kind=cover").status, 404);
+    EXPECT_EQ(phone.get("/api/screen/apps/steam:missing/art?kind=cover").status, 404);
+}
+
 } // namespace
 
 int main() {
@@ -1102,6 +1346,8 @@ int main() {
         testTheOperator();
         testTheRecordingPermission();
         testD95RoutesAndTelemetry();
+        testD103QuickSettingsAndProbedCapabilities();
+        testD104RichLibraryAndArtworkRoutes();
         logWriter().stop();
         g_configStore.reset();
         satellite::test::removeTestDir(home);

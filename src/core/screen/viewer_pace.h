@@ -5,6 +5,8 @@
 // each call, as microseconds of the host's stream clock.
 #pragma once
 
+#include "core/screen/stream_params.h"
+
 #include <cstdint>
 #include <optional>
 
@@ -19,6 +21,9 @@ class ViewerPace {
 
     explicit ViewerPace(uint32_t frameIntervalUs) noexcept
         : streamUs_(frameIntervalUs), intervalUs_(frameIntervalUs) {}
+
+    void setPacingMode(PacingMode mode) noexcept;
+    PacingMode pacingMode() const noexcept { return pacingMode_; }
 
     // `decode10us`: the report's field of that name, 0 when the viewer has measured none.
     void onReport(bool behind, uint16_t decode10us, uint64_t nowUs) noexcept;
@@ -48,6 +53,7 @@ class ViewerPace {
     uint32_t streamUs_;
     uint32_t intervalUs_;
     uint32_t decodeUs_ = 0; // the newest the viewer gave since BEHIND came on; 0: none
+    PacingMode pacingMode_ = PacingMode::Balanced;
     bool behind_ = false;
     bool slowed_ = false;
 };

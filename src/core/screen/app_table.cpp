@@ -2,12 +2,78 @@
 #include "core/screen/app_table.h"
 
 #include <algorithm>
+#include <cctype>
 
 namespace satellite::screen {
 
+namespace {
+
+int libraryRank(const FoundApp& app) noexcept {
+    if (app.id == DESKTOP_APP_ID || app.category == "desktop") return 0;
+    if (app.category == "launcher" || app.id == "steamBigPicture" || app.id == "playnite") {
+        return 1;
+    }
+    return 2;
+}
+
+} // namespace
+
+std::string normalizeSortTitle(std::string_view title) {
+    std::string out;
+    out.reserve(title.size());
+    bool pendingSpace = false;
+    for (const char ch : title) {
+        const auto uch = static_cast<unsigned char>(ch);
+        if (std::isspace(uch) != 0) {
+            if (!out.empty()) pendingSpace = true;
+            continue;
+        }
+        if (pendingSpace) {
+            out.push_back(' ');
+            pendingSpace = false;
+        }
+        if (uch >= 'A' && uch <= 'Z') {
+            out.push_back(static_cast<char>(uch - 'A' + 'a'));
+        } else {
+            out.push_back(ch);
+        }
+    }
+    return out;
+}
+
+void sortLibraryApps(std::vector<FoundApp>& apps) {
+    std::stable_sort(apps.begin(), apps.end(), [](const FoundApp& a, const FoundApp& b) {
+        const int rankA = libraryRank(a);
+        const int rankB = libraryRank(b);
+        if (rankA != rankB) return rankA < rankB;
+        if (a.running != b.running) return a.running > b.running;
+        if (rankA == 2) {
+            if (a.lastPlayed != b.lastPlayed) return a.lastPlayed > b.lastPlayed;
+            if (a.playtimeMinutes != b.playtimeMinutes) {
+                return a.playtimeMinutes > b.playtimeMinutes;
+            }
+        }
+        const std::string keyA = normalizeSortTitle(
+            a.sortTitle.empty() ? std::string_view(a.name) : std::string_view(a.sortTitle));
+        const std::string keyB = normalizeSortTitle(
+            b.sortTitle.empty() ? std::string_view(b.name) : std::string_view(b.sortTitle));
+        if (keyA != keyB) return keyA < keyB;
+        return a.id < b.id;
+    });
+}
+
 AppTable::AppTable() : shown_{DESKTOP_APP} {
-    entries_[DESKTOP_APP] = {std::string(DESKTOP_APP_ID), std::string(DESKTOP_APP_ID), "Desktop",
-                             true};
+    FoundApp desktop;
+    desktop.id = std::string(DESKTOP_APP_ID);
+    desktop.kind = std::string(DESKTOP_APP_ID);
+    desktop.name = "Desktop";
+    desktop.running = true;
+    desktop.source = "system";
+    desktop.category = "desktop";
+    desktop.closable = false;
+    desktop.sessionModeHint = "desktop";
+    desktop.sortTitle = "desktop";
+    entries_[DESKTOP_APP] = std::move(desktop);
 }
 
 bool AppTable::listed(AppRef app) const noexcept {

@@ -49,6 +49,7 @@ class WindowsPicturePort final : public IPicturePort {
 
     PictureSupport support() override;
     PictureStartResult start(const PictureStart& what, IPictureSink& sink) override;
+    PictureStartResult reconfigure(const PictureStart& next, IPictureSink& sink) override;
     void stop() override;
     void setChangeCallback(std::function<void()> changed) override;
     void orderChanged() noexcept override;
@@ -103,7 +104,9 @@ class WindowsPicturePort final : public IPicturePort {
     PictureStartResult startResult_{};
     std::atomic<bool> stopRequested_{false};
     std::atomic<bool> running_{false};
+    std::atomic<bool> preserveVirtualDisplayOnStop_{false};
     std::atomic<bool> physicalRestoreOverride_{false};
+    bool reconfigurePreserveVdisplay_ = false;
     std::thread pipelineThread_;
 
     // Pre-spawned cold control worker (ThreadRole::Background) that handles

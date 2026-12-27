@@ -203,6 +203,8 @@ struct MacVirtualDisplayPort::Impl {
     id<SatelliteCGVirtualDisplayProto> display = nil;
     dispatch_queue_t queue = nullptr;
     VirtualDisplayState state{};
+    uint32_t maxPixelsWide = 0U;
+    uint32_t maxPixelsHigh = 0U;
     std::atomic<uint32_t> activeDisplayId{0U};
 
     void releaseLocked() noexcept {
@@ -210,6 +212,8 @@ struct MacVirtualDisplayPort::Impl {
             display = nil;
         }
         state = {};
+        maxPixelsWide = 0U;
+        maxPixelsHigh = 0U;
         activeDisplayId.store(0U, std::memory_order_release);
     }
 };
@@ -292,9 +296,11 @@ VirtualDisplayState MacVirtualDisplayPort::startVirtualDisplay(const VirtualDisp
             return {};
         }
 
+        const uint32_t descriptorMaxW = std::min(std::max(width, 3840U), 7680U);
+        const uint32_t descriptorMaxH = std::min(std::max(height, 2160U), 4320U);
         [desc setName:@"Satellite Virtual Display"];
-        [desc setMaxPixelsWide:width];
-        [desc setMaxPixelsHigh:height];
+        [desc setMaxPixelsWide:descriptorMaxW];
+        [desc setMaxPixelsHigh:descriptorMaxH];
         [desc setSizeInMillimeters:CGSizeMake(widthMm, heightMm)];
         [desc setVendorID:SATELLITE_MAC_VENDOR_ID];
         [desc setProductID:productId];
@@ -369,6 +375,8 @@ VirtualDisplayState MacVirtualDisplayPort::startVirtualDisplay(const VirtualDisp
         }
 
         impl_->display = display;
+        impl_->maxPixelsWide = descriptorMaxW;
+        impl_->maxPixelsHigh = descriptorMaxH;
         impl_->activeDisplayId.store(displayId, std::memory_order_release);
         impl_->state.active = true;
         impl_->state.driverId = VirtualDisplayDriverId::CgVirtualDisplay;
@@ -378,6 +386,83 @@ VirtualDisplayState MacVirtualDisplayPort::startVirtualDisplay(const VirtualDisp
         impl_->state.refreshHz = refreshHz;
         impl_->state.hdr10 = spec.mode.hdr10 && policy.hdr10Supported;
         return impl_->state;
+    }
+}
+
+bool MacVirtualDisplayPort::updateVirtualDisplayMode(const VirtualDisplayStartSpec& spec,
+                                                     std::string& errorDetail) {
+    errorDetail.clear();
+    const MacVirtualDisplayProbe probe = probeMacVirtualDisplayRuntime(spec.mode.hdr10);
+    const MacVirtualDisplayDecision policy = evaluateMacVirtualDisplay(
+        probe, spec.mode.width > 0U ? spec.mode.width : VDISPLAY_FALLBACK_WIDTH,
+        spec.mode.height > 0U ? spec.mode.height : VDISPLAY_FALLBACK_HEIGHT,
+        spec.mode.streamFps > 0U ? spec.mode.streamFps : VDISPLAY_FALLBACK_FPS, 1.0,
+        RefreshMultiplier::X1, "satellite", std::to_string(spec.clientSerial));
+    if (!policy.available) {
+        errorDetail = "CGVirtualDisplay is unavailable on this macOS version";
+        return false;
+    }
+
+    const RuntimeClasses classes = resolveRuntimeClasses();
+    if (!classes.allRequiredSelectors) {
+        errorDetail = "CGVirtualDisplay runtime selectors are missing";
+        return false;
+    }
+
+    const uint32_t rawW = spec.mode.width >= VDISPLAY_MIN_WIDTH ? spec.mode.width : policy.width;
+    const uint32_t rawH =
+        spec.mode.height >= VDISPLAY_MIN_HEIGHT ? spec.mode.height : policy.height;
+    const uint32_t width = std::min(rawW - (rawW % 2U), 7680U);
+    const uint32_t height = std::min(rawH - (rawH % 2U), 4320U);
+    const uint32_t reqHz =
+        spec.mode.virtualRefreshHz > 0U ? spec.mode.virtualRefreshHz : policy.selectedRefreshHz;
+    const uint32_t refreshHz = snapMacRefreshHz(reqHz, policy.maxRefreshHz);
+
+    const std::lock_guard<TrackedMutex> lock(impl_->mtx);
+    if (impl_->display == nil || impl_->activeDisplayId.load(std::memory_order_acquire) == 0U) {
+        errorDetail = "No active CGVirtualDisplay to update";
+        return false;
+    }
+    if (width > impl_->maxPixelsWide || height > impl_->maxPixelsHigh) {
+        errorDetail = "Requested mode exceeds CGVirtualDisplay descriptor bounds";
+        return false;
+    }
+
+    @autoreleasepool {
+        NSMutableArray* const modeList = [NSMutableArray arrayWithCapacity:3U];
+        const auto addMode = [&](uint32_t hz) {
+            id<SatelliteCGVirtualDisplayModeProto> const modeObj =
+                static_cast<id<SatelliteCGVirtualDisplayModeProto>>(
+                    [static_cast<id<SatelliteCGVirtualDisplayModeProto>>([classes.modeClass alloc])
+                        initWithWidth:width
+                               height:height
+                          refreshRate:static_cast<double>(hz)]);
+            if (modeObj != nil) [modeList addObject:modeObj];
+        };
+        addMode(refreshHz);
+        if (refreshHz != 60U) addMode(60U);
+        if (policy.maxRefreshHz >= 120U && refreshHz != 120U) addMode(120U);
+
+        id<SatelliteCGVirtualDisplaySettingsProto> const settings =
+            static_cast<id<SatelliteCGVirtualDisplaySettingsProto>>(
+                [[classes.settingsClass alloc] init]);
+        if (settings == nil || modeList.count == 0U) {
+            errorDetail = "Failed to allocate CGVirtualDisplaySettings or modes";
+            return false;
+        }
+        [settings setHiDPI:0U];
+        [settings setModes:modeList];
+
+        if (![impl_->display applySettings:settings]) {
+            errorDetail = "CGVirtualDisplay applySettings failed during reconfigure";
+            return false;
+        }
+
+        impl_->state.width = width;
+        impl_->state.height = height;
+        impl_->state.refreshHz = refreshHz;
+        impl_->state.hdr10 = spec.mode.hdr10 && policy.hdr10Supported;
+        return true;
     }
 }
 

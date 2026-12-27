@@ -43,8 +43,40 @@ constexpr double PARITY_OVER_EXPECTED_LOSS = 2.0;
 } // namespace
 
 BitrateController::BitrateController(const BitrateLimits& limits) noexcept
-    : limits_(limits), bitsPerSecond_(std::clamp(limits.startBps, limits.floorBps,
-                                                 std::max(limits.floorBps, limits.capBps))) {}
+    : limits_(limits), defaultCapBps_(std::max(limits.floorBps, limits.capBps)),
+      bitsPerSecond_(std::clamp(limits.startBps, limits.floorBps, defaultCapBps_)) {}
+
+void BitrateController::setUserCapBps(uint64_t userCapBps) noexcept {
+    constexpr uint64_t MAX_MANUAL_CAP_BPS = 250'000'000ULL;
+    const uint64_t effectiveCap = userCapBps == 0ULL
+                                      ? defaultCapBps_
+                                      : std::clamp(userCapBps, limits_.floorBps,
+                                                   std::max(limits_.floorBps, MAX_MANUAL_CAP_BPS));
+    limits_.capBps = effectiveCap;
+    if (bitsPerSecond_ > effectiveCap) {
+        bitsPerSecond_ = effectiveCap;
+    } else if (userCapBps == 0ULL && !behind_ && bitsPerSecond_ < limits_.startBps) {
+        const uint64_t target = std::min(limits_.startBps, effectiveCap);
+        if (ceilingUntilUs_ == 0 || target <= ceilingBps_) {
+            bitsPerSecond_ = std::max(bitsPerSecond_, target);
+        }
+    } else if (userCapBps != 0ULL && !behind_ && bitsPerSecond_ < effectiveCap &&
+               effectiveCap <= limits_.startBps) {
+        bitsPerSecond_ = std::max(bitsPerSecond_, effectiveCap);
+    }
+}
+
+uint64_t BitrateController::climbLimitOfCapacityPercent() const noexcept {
+    switch (pacingMode_) {
+    case PacingMode::LowestLatency:
+        return 55;
+    case PacingMode::Smooth:
+        return 50;
+    case PacingMode::Balanced:
+        break;
+    }
+    return CLIMB_LIMIT_OF_CAPACITY_PERCENT;
+}
 
 bool BitrateController::congested(uint64_t nowUs) const noexcept {
     return congestedUs_ && nowUs - *congestedUs_ < CONGESTION_LASTS_US;
@@ -243,7 +275,7 @@ uint64_t BitrateController::climbCap(uint64_t nowUs) const noexcept {
 void BitrateController::climb(std::optional<uint64_t> capacityBps, uint64_t nowUs) noexcept {
     if (!capacityBps || !lastFrameUs_ || nowUs < *lastFrameUs_) return;
     const uint64_t limit =
-        std::min(climbCap(nowUs), *capacityBps * CLIMB_LIMIT_OF_CAPACITY_PERCENT / PERCENT);
+        std::min(climbCap(nowUs), *capacityBps * climbLimitOfCapacityPercent() / PERCENT);
     if (bitsPerSecond_ >= limit) return;
     // A still picture sends no frames; the time it lasted proves nothing.
     const uint64_t elapsedUs = std::min(nowUs - *lastFrameUs_, CLIMB_STEP_MAX_US);
@@ -256,15 +288,11 @@ void BitrateController::climb(std::optional<uint64_t> capacityBps, uint64_t nowU
 // where a flight is too small to measure what the path carries.
 void BitrateController::climbByFlight(uint32_t flightUs, std::optional<uint64_t> frameCapacityBps,
                                       uint64_t nowUs) noexcept {
+    const uint64_t climbPct = climbLimitOfCapacityPercent();
     uint64_t cap = climbCap(nowUs);
-    if (frameCapacityBps) {
-        cap = std::min(cap, *frameCapacityBps * CLIMB_LIMIT_OF_CAPACITY_PERCENT / PERCENT);
-    }
+    if (frameCapacityBps) { cap = std::min(cap, *frameCapacityBps * climbPct / PERCENT); }
     if (!lastFrameUs_ || nowUs < *lastFrameUs_ || bitsPerSecond_ >= cap) return;
-    if (uint64_t{flightUs} * PERCENT >=
-        uint64_t{limits_.frameIntervalUs} * CLIMB_LIMIT_OF_CAPACITY_PERCENT) {
-        return;
-    }
+    if (uint64_t{flightUs} * PERCENT >= uint64_t{limits_.frameIntervalUs} * climbPct) { return; }
     const uint64_t back = beforeCutBps_ * RETURN_TARGET_PERCENT / PERCENT;
     const bool returning = bitsPerSecond_ < back && lastCutUs_ && nowUs > *lastCutUs_ &&
                            nowUs - *lastCutUs_ > RETURN_AFTER_CUT_US;

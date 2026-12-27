@@ -27,6 +27,21 @@ PathWait::PathWait(uint32_t frameIntervalUs) noexcept
     : intervalUs_(std::max<uint32_t>(frameIntervalUs, 1)),
       fullAboveUs_(std::max(2 * intervalUs_, FULL_MIN_US)) {}
 
+void PathWait::setPacingMode(PacingMode mode) noexcept {
+    pacingMode_ = mode;
+    switch (mode) {
+    case PacingMode::LowestLatency:
+        fullAboveUs_ = std::max(intervalUs_ + intervalUs_ / 2, uint64_t{15'000});
+        break;
+    case PacingMode::Balanced:
+        fullAboveUs_ = std::max(2 * intervalUs_, FULL_MIN_US);
+        break;
+    case PacingMode::Smooth:
+        fullAboveUs_ = std::max(3 * intervalUs_, uint64_t{40'000});
+        break;
+    }
+}
+
 void PathWait::onFlightSent(const PathFlight& flight) noexcept {
     const uint64_t before = newest_ != 0 ? newest().bytesThrough : 0;
     newest_++;

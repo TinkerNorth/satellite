@@ -125,6 +125,7 @@ class GameStreamSatelliteAdapter final : public satellite::IGameStreamHostPort,
                                                             const RtspSessionParams* rtsp,
                                                             const std::string& resolvedAppId) const;
     std::string resolveAppIdString(uint32_t appId) const;
+    void flushPendingHdrPush() noexcept;
     void enqueueSlotPlug(uint8_t slot, GamepadIdentity identity) noexcept;
     void startPlugWorker();
     void stopPlugWorker();
@@ -152,6 +153,10 @@ class GameStreamSatelliteAdapter final : public satellite::IGameStreamHostPort,
 
     // Active media session state.
     std::atomic<bool> streamingReady_{false};
+    std::atomic<bool> externalMediaStarted_{false};
+    std::atomic<bool> lastHdrEnabled_{false};
+    std::atomic<uint8_t> pendingHdrPush_{0U}; // 0=none, 1=HDR10, 2=SDR
+    std::atomic<uint32_t> mediaCallbackInFlight_{0U};
     std::atomic<uint32_t> activeAppId_{0U};
     std::atomic<uint32_t> activeFps_{60U};
     std::atomic<uint64_t> videoFrameCounter_{0U};

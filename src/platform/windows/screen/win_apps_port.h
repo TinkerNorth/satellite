@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
-// Thin Win32 collector, launcher and event-driven watcher for Desktop, Steam
-// Big Picture and Playnite. Every offer/running decision lives in the pure
-// core/screen/win_apps_decision unit; app names, titles and paths are never
-// written to logs.
+// Thin Win32 collector, launcher, multi-launcher offline library scanner
+// (Steam, Playnite 9/10 LiteDB v5 + Playnite 8, Heroic, Epic, GOG, Xbox/GDK),
+// and event-driven watcher. Backed by LibraryIndexService (ThreadRole::Background,
+// 5 s debounce, 32 MiB LRU art cache) so list() and library() never duplicate
+// disk rescans and app names/paths are never written to logs.
 #pragma once
 
 #include "core/screen/apps_port.h"
+#include "core/screen/library_index.h"
 #include "core/screen/win_apps_decision.h"
 
 #include <winsock2.h>
@@ -16,10 +18,12 @@
 
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace satellite::screen {
@@ -35,6 +39,10 @@ class WinAppsPort final : public IAppsPort {
     std::vector<FoundApp> list() override;
     std::vector<FoundApp> library() override;
     std::optional<AppArtFile> appArt(const std::string& id, std::string_view variant) override;
+    ArtLookupResult lookupArt(const std::string& id, std::string_view variant,
+                              std::string_view ifNoneMatch = {}) override;
+    uint64_t catalogVersion() const override;
+    void requestLibraryRefresh(bool immediate = false) override;
     std::optional<int64_t> start(const std::string& id) override;
     void bringForward(const std::string& id) override;
     AppCloseAttempt askToClose(const std::string& id, bool force) override;
@@ -64,6 +72,8 @@ class WinAppsPort final : public IAppsPort {
     bool waitForAppExit(const std::string& id, int64_t timeoutMs);
     WinAppsEvaluation refreshLocked(bool seedInitial);
     WinAppsSnapshot collectSnapshot();
+    LibraryScanResult scanLocalGamesCatalog();
+    std::vector<FoundApp> buildMergedCatalog(bool capToMaxApps);
     std::vector<std::string> loadSteamLocalizedTitles(const std::string& steamDir,
                                                       const std::string& language);
     std::string resolvePlayniteExe();
@@ -78,6 +88,15 @@ class WinAppsPort final : public IAppsPort {
     WinAppsEvaluation lastEval_;
     LocalizationCache locCache_;
     std::function<void()> onChanged_;
+
+    mutable std::mutex metaMtx_;
+    std::unordered_map<std::string, std::string> installDirsLower_;
+    std::unordered_map<std::string, std::string> launchUris_;
+    std::unordered_map<std::string, std::string> launchExes_;
+    std::unordered_map<std::string, std::string> launchArgs_;
+    std::unordered_map<std::string, std::string> xboxAumids_;
+
+    std::unique_ptr<LibraryIndexService> libraryIndex_;
 
     HANDLE stopEvent_ = nullptr;
     HANDLE wakeEvent_ = nullptr;

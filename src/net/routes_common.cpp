@@ -131,9 +131,28 @@ std::string buildCapabilitiesJson(const HostMediaSupport& media,
     host["touchPen"]["available"] = pointerLive;
     host["power"]["sleepSupported"] = true;
     host["power"]["sleepAllowed"] = g_configStore->allowRemoteSleep();
-    host["screen"]["codecs"] = JsonOut::array({"hevc", "h264"});
-    host["screen"]["chroma444"] = false;
-    host["screen"]["pyrowave"] = false;
+    if (!host["screen"].contains("codecs")) { host["screen"]["codecs"] = JsonOut::array(); }
+    if (!host["screen"].contains("encoders")) { host["screen"]["encoders"] = JsonOut::array(); }
+    if (!host["screen"].contains("chroma444")) { host["screen"]["chroma444"] = false; }
+    if (!host["screen"].contains("pyrowave")) { host["screen"]["pyrowave"] = false; }
+    if (!host["screen"].contains("virtualDisplayMaxWidth")) {
+        host["screen"]["virtualDisplayMaxWidth"] = 0;
+    }
+    if (!host["screen"].contains("virtualDisplayMaxHeight")) {
+        host["screen"]["virtualDisplayMaxHeight"] = 0;
+    }
+    if (!host["screen"].contains("virtualDisplayMaxRefreshHz")) {
+        host["screen"]["virtualDisplayMaxRefreshHz"] = 0;
+    }
+    if (!host["screen"].contains("physicalMaxRefreshHz")) {
+        host["screen"]["physicalMaxRefreshHz"] = 0;
+    }
+    if (!host["screen"].contains("liveReconfigureSupported")) {
+        host["screen"]["liveReconfigureSupported"] = true;
+    }
+    if (!host["screen"].contains("pacingModes")) {
+        host["screen"]["pacingModes"] = JsonOut::array({"lowest_latency", "balanced", "smooth"});
+    }
     host["screen"]["maxAudioChannels"] = satellite::screen::AUDIO_MAX_CHANNELS;
     host["screen"]["librarySupported"] = true;
     host["screen"]["forceCloseSupported"] = true;

@@ -433,6 +433,14 @@ bool GameStreamSatelliteAdapter::start(uint16_t httpPort, bool allowDoubleRefres
 
 void GameStreamSatelliteAdapter::stop() {
     streamingReady_.store(false, std::memory_order_seq_cst);
+    while (mediaCallbackInFlight_.load(std::memory_order_seq_cst) != 0U) {
+        std::this_thread::yield();
+    }
+    pendingHdrPush_.store(0U, std::memory_order_release);
+    if (lastHdrEnabled_.exchange(false, std::memory_order_acq_rel)) {
+        (void)host_.pushHdrMode(false, HdrMetadata{});
+    }
+    externalMediaStarted_.store(false, std::memory_order_release);
     activeAppId_.store(0U, std::memory_order_release);
     const bool wasRunning = host_.isEnabled();
     // Perform all host/media teardown and thread joins strictly outside stateMutex_.
@@ -593,9 +601,33 @@ GameStreamSatelliteAdapter::buildExternalRequestLocked(const LaunchRequest& laun
 }
 
 bool GameStreamSatelliteAdapter::startSession(const LaunchRequest& request) {
-    // Stop any previous capture before preparing the new session. Capture/audio
-    // starts only after RTSP PLAY finishes configuring VideoSender & AudioSender.
-    streamingReady_.store(false, std::memory_order_seq_cst);
+    // On /resume while external media is already active, keep the virtual display and app
+    // alive and reconfigure via ScreenService::updateExternalMedia() rather than tearing down.
+    const bool resumingLive = request.resume &&
+                              externalMediaStarted_.load(std::memory_order_acquire) &&
+                              activeAppId_.load(std::memory_order_acquire) != 0U;
+    stopMediaCapture();
+    if (resumingLive) {
+        const uint32_t effectiveAppId =
+            request.appId != 0U ? request.appId : activeAppId_.load(std::memory_order_acquire);
+        const std::string appIdStr = resolveAppIdString(effectiveAppId);
+        screen::ExternalMediaRequest extReq;
+        {
+            std::lock_guard<TrackedMutex> lock(stateMutex_);
+            activeLaunch_ = request;
+            activeLaunch_.appId = effectiveAppId;
+            if (request.fps > 0U) { activeFps_.store(request.fps, std::memory_order_release); }
+            extReq = buildExternalRequestLocked(activeLaunch_,
+                                                hasRtspParams_ ? &activeRtsp_ : nullptr, appIdStr);
+            extReq.launchApp = false;
+        }
+        if (screen_ != nullptr) { (void)screen_->updateExternalMedia(extReq); }
+        return true;
+    }
+
+    externalMediaStarted_.store(false, std::memory_order_release);
+    pendingHdrPush_.store(0U, std::memory_order_release);
+    lastHdrEnabled_.store(false, std::memory_order_release);
     if (screen_ != nullptr) { screen_->stopExternalMedia(); }
 
     const std::string appIdStr = resolveAppIdString(request.appId);
@@ -613,16 +645,39 @@ bool GameStreamSatelliteAdapter::startSession(const LaunchRequest& request) {
 }
 
 bool GameStreamSatelliteAdapter::applyStreamParams(const RtspSessionParams& params) {
-    std::lock_guard<TrackedMutex> lock(stateMutex_);
-    activeRtsp_ = params;
-    hasRtspParams_ = true;
-    if (params.maxFps > 0U) { activeFps_.store(params.maxFps, std::memory_order_release); }
+    {
+        std::lock_guard<TrackedMutex> lock(stateMutex_);
+        activeRtsp_ = params;
+        hasRtspParams_ = true;
+        if (params.maxFps > 0U) { activeFps_.store(params.maxFps, std::memory_order_release); }
+    }
+    if (screen_ != nullptr && externalMediaStarted_.load(std::memory_order_acquire) &&
+        params.configuredBitrateKbps > 0U) {
+        screen_->setExternalTargetBitrateBps(uint64_t{params.configuredBitrateKbps} * 1000ULL);
+    }
     return true;
 }
 
 void GameStreamSatelliteAdapter::stopMediaCapture() {
     streamingReady_.store(false, std::memory_order_seq_cst);
-    if (screen_ != nullptr) { screen_->stopExternalMedia(); }
+    while (mediaCallbackInFlight_.load(std::memory_order_seq_cst) != 0U) {
+        std::this_thread::yield();
+    }
+}
+
+void GameStreamSatelliteAdapter::flushPendingHdrPush() noexcept {
+    const uint8_t hdrPush = pendingHdrPush_.exchange(0U, std::memory_order_acq_rel);
+    if (hdrPush == 1U) {
+        HdrMetadata meta;
+        meta.maxDisplayLuminance = 1000U;
+        meta.minDisplayLuminance = 50U;
+        meta.maxContentLightLevel = 1000U;
+        meta.maxFrameAverageLightLevel = 400U;
+        (void)host_.pushHdrMode(true, meta);
+    } else if (hdrPush == 2U) {
+        // Zero one-way HDR10 latch: explicitly signal SDR transition over ENet control channel.
+        (void)host_.pushHdrMode(false, HdrMetadata{});
+    }
 }
 
 bool GameStreamSatelliteAdapter::beginStreaming(const RtspSessionParams& params) {
@@ -640,21 +695,29 @@ bool GameStreamSatelliteAdapter::beginStreaming(const RtspSessionParams& params)
     }
     lastVideoPingPollMs_.store(0, std::memory_order_relaxed);
     lastAudioPingPollMs_.store(0, std::memory_order_relaxed);
-    if (hdrEnabled) {
-        HdrMetadata meta;
-        meta.maxDisplayLuminance = 1000U;
-        meta.minDisplayLuminance = 50U;
-        meta.maxContentLightLevel = 1000U;
-        meta.maxFrameAverageLightLevel = 400U;
-        (void)host_.pushHdrMode(true, meta);
-    }
+    const bool prevHdr = lastHdrEnabled_.exchange(hdrEnabled, std::memory_order_acq_rel);
+    const uint8_t desiredPush = hdrEnabled ? 1U : (prevHdr ? 2U : 0U);
+    pendingHdrPush_.store(desiredPush, std::memory_order_release);
     streamingReady_.store(true, std::memory_order_seq_cst);
-    if (screen_ != nullptr) { return screen_->startExternalMedia(extReq, this); }
+    if (screen_ != nullptr) {
+        if (externalMediaStarted_.load(std::memory_order_acquire)) {
+            if (screen_->updateExternalMedia(extReq)) { return true; }
+        }
+        const bool started = screen_->startExternalMedia(extReq, this);
+        externalMediaStarted_.store(started, std::memory_order_release);
+        return started;
+    }
+    flushPendingHdrPush();
     return true;
 }
 
 void GameStreamSatelliteAdapter::stopSession() {
-    streamingReady_.store(false, std::memory_order_seq_cst);
+    stopMediaCapture();
+    pendingHdrPush_.store(0U, std::memory_order_release);
+    if (lastHdrEnabled_.exchange(false, std::memory_order_acq_rel)) {
+        (void)host_.pushHdrMode(false, HdrMetadata{});
+    }
+    externalMediaStarted_.store(false, std::memory_order_release);
     activeAppId_.store(0U, std::memory_order_release);
     if (screen_ != nullptr) { screen_->stopExternalMedia(); }
     releaseAllVirtualControllers();
@@ -696,19 +759,26 @@ void GameStreamSatelliteAdapter::onVideoFeedback(const VideoFeedbackEvent& event
 void GameStreamSatelliteAdapter::onExternalVideoFrame(
     const screen::EncodedPicture& picture) noexcept {
     if (!streamingReady_.load(std::memory_order_acquire) || picture.annexB.empty()) { return; }
-    if (shouldPollPeerPing(host_.videoSender().hasPeer(), lastVideoPingPollMs_)) {
-        (void)host_.videoSender().pollClientPing();
+    mediaCallbackInFlight_.fetch_add(1U, std::memory_order_seq_cst);
+    if (streamingReady_.load(std::memory_order_seq_cst)) {
+        if (shouldPollPeerPing(host_.videoSender().hasPeer(), lastVideoPingPollMs_)) {
+            (void)host_.videoSender().pollClientPing();
+        }
+
+        const uint64_t seq = videoFrameCounter_.fetch_add(1U, std::memory_order_relaxed);
+        const uint32_t fps = std::max<uint32_t>(activeFps_.load(std::memory_order_relaxed), 1U);
+        const auto rtpTs = static_cast<uint32_t>((seq * 90000ULL) / fps);
+        const uint64_t latencyUs = uint64_t{picture.captureWaitUs} + uint64_t{picture.encodeUs};
+        const uint16_t latencyTenthsMs =
+            static_cast<uint16_t>(std::min<uint64_t>(latencyUs / 100ULL, 65535ULL));
+
+        if (picture.refFrame == 0U && pendingHdrPush_.load(std::memory_order_acquire) != 0U) {
+            flushPendingHdrPush();
+        }
+        (void)host_.sendVideoFrame(picture.frame, rtpTs, picture.annexB.data(),
+                                   picture.annexB.size(), picture.refFrame == 0U, latencyTenthsMs);
     }
-
-    const uint64_t seq = videoFrameCounter_.fetch_add(1U, std::memory_order_relaxed);
-    const uint32_t fps = std::max<uint32_t>(activeFps_.load(std::memory_order_relaxed), 1U);
-    const auto rtpTs = static_cast<uint32_t>((seq * 90000ULL) / fps);
-    const uint64_t latencyUs = uint64_t{picture.captureWaitUs} + uint64_t{picture.encodeUs};
-    const uint16_t latencyTenthsMs =
-        static_cast<uint16_t>(std::min<uint64_t>(latencyUs / 100ULL, 65535ULL));
-
-    (void)host_.sendVideoFrame(picture.frame, rtpTs, picture.annexB.data(), picture.annexB.size(),
-                               picture.refFrame == 0U, latencyTenthsMs);
+    mediaCallbackInFlight_.fetch_sub(1U, std::memory_order_seq_cst);
 }
 
 void GameStreamSatelliteAdapter::onExternalAudioPcm5ms(const float* interleavedPcm,
@@ -717,10 +787,14 @@ void GameStreamSatelliteAdapter::onExternalAudioPcm5ms(const float* interleavedP
         totalSamples == 0U) {
         return;
     }
-    if (shouldPollPeerPing(host_.audioSender().hasPeer(), lastAudioPingPollMs_)) {
-        (void)host_.audioSender().pollClientPing();
+    mediaCallbackInFlight_.fetch_add(1U, std::memory_order_seq_cst);
+    if (streamingReady_.load(std::memory_order_seq_cst)) {
+        if (shouldPollPeerPing(host_.audioSender().hasPeer(), lastAudioPingPollMs_)) {
+            (void)host_.audioSender().pollClientPing();
+        }
+        (void)host_.sendAudioPcm5ms(interleavedPcm, totalSamples);
     }
-    (void)host_.sendAudioPcm5ms(interleavedPcm, totalSamples);
+    mediaCallbackInFlight_.fetch_sub(1U, std::memory_order_seq_cst);
 }
 
 // ── Virtual controller plug worker & backend feedback thunks ─────────────────

@@ -50,6 +50,8 @@
   --dish-session-pill-fill: #22c55e29;
   --dish-session-pill-text: #e6ecff;
   --dish-mic-chip-live: #ff6b5c;
+  --dish-art-scrim: #060818cc;
+  --dish-art-on-scrim: #e6ecff;
   --dish-pulse-hover: #ff8fc5;
   --dish-pulse-on-fill: #ff8fc5;
   --dish-primary-outline: #4fe3ff59;
@@ -126,6 +128,8 @@
   --dish-session-pill-fill: #197b3929;
   --dish-session-pill-text: #0c1430;
   --dish-mic-chip-live: #9c271b;
+  --dish-art-scrim: #060818cc;
+  --dish-art-on-scrim: #e6ecff;
   --dish-pulse-hover: #9a2e62;
   --dish-pulse-on-fill: #9a2e62;
   --dish-primary-outline: #0d748e59;
@@ -203,6 +207,8 @@
     --dish-session-pill-fill: #197b3929;
     --dish-session-pill-text: #0c1430;
     --dish-mic-chip-live: #9c271b;
+    --dish-art-scrim: #060818cc;
+    --dish-art-on-scrim: #e6ecff;
     --dish-pulse-hover: #9a2e62;
     --dish-pulse-on-fill: #9a2e62;
     --dish-primary-outline: #0d748e59;
@@ -344,6 +350,8 @@
   --dish-layout-tv-safe-y-android: 27px;
   --dish-layout-tv-drawer-width: 380px;
   --dish-layout-handheld-drawer-width: 340px;
+  --dish-layout-desktop-inspector-width: 340px;
+  --dish-layout-poster-card-min-width: 156px;
   --dish-layout-satellite-rail-width: 360px;
   --dish-layout-web-max-wide: 1080px;
   --dish-duration-instant: 80ms;

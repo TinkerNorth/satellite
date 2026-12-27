@@ -43,59 +43,30 @@ constexpr uint32_t GAMESTREAM_ATTACHMENT_ID = 2;
 constexpr uint32_t LOOPBACK_IPV4_NBO = 0x0100007FU;
 
 SendLimits limitsFor(const VideoParams& video, uint8_t reportEveryFrames,
-                     uint32_t maxReferenceDistance, uint32_t maxBitrateKbpsOverride = 0) {
+                     uint32_t maxReferenceDistance,
+                     std::optional<uint32_t> maxBitrateKbpsOverride = std::nullopt,
+                     PacingMode pacingMode = PacingMode::Balanced) {
     const PictureRates rates = pickRates(video);
-    uint64_t capBps = rates.capBps;
-    uint64_t startBps = rates.startBps;
-    if (maxBitrateKbpsOverride >= 5'000U && maxBitrateKbpsOverride <= 250'000U) {
-        const uint64_t userCap = uint64_t{maxBitrateKbpsOverride} * 1'000ULL;
-        capBps = std::clamp(userCap, rates.floorBps, uint64_t{250'000'000});
-        startBps = std::min(startBps, capBps);
+    uint64_t initialUserCap = 0ULL;
+    if (maxBitrateKbpsOverride && *maxBitrateKbpsOverride >= 5'000U &&
+        *maxBitrateKbpsOverride <= 250'000U) {
+        const uint64_t userCap = uint64_t{*maxBitrateKbpsOverride} * 1'000ULL;
+        initialUserCap = std::clamp(userCap, rates.floorBps, uint64_t{250'000'000ULL});
     }
     SendLimits limits;
-    limits.bitrate = {1'000'000 / std::max(video.fps, 1U), startBps, rates.floorBps, capBps};
+    limits.bitrate = {1'000'000 / std::max(video.fps, 1U), rates.startBps, rates.floorBps,
+                      rates.capBps};
     limits.maxFrameBytes = STREAM_MAX_FRAME_BYTES;
     limits.maxReferenceDistance = maxReferenceDistance;
     limits.wireless = reportEveryFrames > 1;
+    limits.initialUserCapBps = initialUserCap;
+    limits.pacingMode = pacingMode;
     return limits;
 }
 
-ViewerDescriptor applyQuickSettings(ViewerDescriptor v, const QuickSettings& qs) {
-    if (qs.maxWidth >= 2U) {
-        v.displayWidth = v.displayWidth == 0 ? qs.maxWidth : std::min(v.displayWidth, qs.maxWidth);
-    }
-    if (qs.maxHeight >= 2U) {
-        v.displayHeight =
-            v.displayHeight == 0 ? qs.maxHeight : std::min(v.displayHeight, qs.maxHeight);
-    }
-    if (qs.maxFps >= 1U) {
-        v.displayRefreshHz =
-            v.displayRefreshHz == 0 ? qs.maxFps : std::min(v.displayRefreshHz, qs.maxFps);
-    }
-    if (qs.audioChannels > 0U && v.maxAudioChannels > 0U) {
-        v.maxAudioChannels = std::min(v.maxAudioChannels, qs.audioChannels);
-    }
-    if (qs.hdr && *qs.hdr == HdrMode::Sdr) {
-        v.displayHdr10 = false;
-        for (size_t i = 0; i < v.videoCount && i < v.video.size(); ++i) v.video[i].hdr10 = false;
-    }
-    if (qs.chroma && *qs.chroma == ChromaSubsampling::Yuv420) {
-        for (size_t i = 0; i < v.videoCount && i < v.video.size(); ++i) {
-            v.video[i].chroma444 = false;
-        }
-    }
-    if (qs.codec && v.videoCount > 1U) {
-        // Move the requested codec to index 0 when present so pickVideo prefers it.
-        const size_t n = std::min<size_t>(v.videoCount, v.video.size());
-        for (size_t i = 0; i < n; ++i) {
-            if (v.video[i].codec == *qs.codec) {
-                std::rotate(v.video.begin(), v.video.begin() + static_cast<std::ptrdiff_t>(i),
-                            v.video.begin() + static_cast<std::ptrdiff_t>(i + 1));
-                break;
-            }
-        }
-    }
-    return v;
+uint64_t userCapBpsFor(std::optional<uint32_t> maxBitrateKbps) noexcept {
+    if (!maxBitrateKbps || *maxBitrateKbps < 5'000U || *maxBitrateKbps > 250'000U) return 0ULL;
+    return uint64_t{*maxBitrateKbps} * 1'000ULL;
 }
 
 SendLimits castLimitsFor(const VideoParams& video, uint32_t maxReferenceDistance) {
@@ -286,7 +257,7 @@ void ScreenService::recomputeStrategyDecisionsLocked(DisplayStrategyDecision& di
     const PictureReason picReason = pictureReason_.load(std::memory_order_seq_cst);
     dprobe.physicalDisplayAvailable =
         picReason != PictureReason::NoDisplay && picReason != PictureReason::NotOnThisSystem;
-    dprobe.encoderAvailable = hostScreen_.encoderCount != 0 &&
+    dprobe.encoderAvailable = (rawHostScreen_.encoderCount != 0 || hostScreen_.encoderCount != 0) &&
                               picReason != PictureReason::NoEncoder &&
                               picReason != PictureReason::NotOnThisSystem;
     dprobe.hostDisplayHdr10 = hdr10Supported_;
@@ -315,6 +286,70 @@ void ScreenService::recomputeStrategyDecisionsLocked(DisplayStrategyDecision& di
     sprobe.muteBreaksLoopback = soundMuteBreaksLoopback_;
     sprobe.periodMs = soundPeriodMs_;
     soundOut = resolveSoundStrategy(sprobe, configuredSoundStrategy());
+}
+
+DisplayStrategy ScreenService::effectiveDisplayStrategyForLocked(
+    std::optional<DisplayStrategyPreference> pref) const {
+    DisplayStrategyDecision liveDisplay;
+    SoundStrategyDecision liveSound;
+    recomputeStrategyDecisionsLocked(liveDisplay, liveSound);
+    const DisplayStrategy ownerCfg = configuredDisplayStrategy();
+    if (ownerCfg != DisplayStrategy::Auto || !pref || *pref == DisplayStrategyPreference::Auto) {
+        return liveDisplay.active;
+    }
+    if (*pref == DisplayStrategyPreference::Physical) {
+        const PictureReason picReason = pictureReason_.load(std::memory_order_seq_cst);
+        const bool physicalOk = picReason != PictureReason::NoDisplay &&
+                                picReason != PictureReason::NotOnThisSystem &&
+                                physicalScreenWidth_ >= 2U && physicalScreenHeight_ >= 2U;
+        return physicalOk ? DisplayStrategy::PhysicalMirror : liveDisplay.active;
+    }
+    if (*pref == DisplayStrategyPreference::Virtual) {
+        if (isVirtualDisplayStrategy(liveDisplay.active)) return liveDisplay.active;
+        if (virtualDisplayDriver_.installed &&
+            virtualDisplayDriver_.id != VirtualDisplayDriverId::None) {
+            return virtualDisplayDriver_.inDriverEncode ? DisplayStrategy::VirtualDriverEncode
+                                                        : DisplayStrategy::VirtualCapture;
+        }
+    }
+    return liveDisplay.active;
+}
+
+HostScreen ScreenService::effectiveHostScreenForLocked(DisplayStrategy activeStrategy) const {
+    HostScreen out = rawHostScreen_;
+    out.hdr10 = hdr10Supported_;
+    out.hdrMode = configuredHdrMode();
+    out.displayMode = activeStrategy;
+    const bool virtualActive = isVirtualDisplayStrategy(activeStrategy);
+    const bool matchClient = virtualActive && configuredMatchClientMode();
+    out.matchClientMode = matchClient;
+    if (matchClient) {
+        uint32_t encMaxW = 0U;
+        uint32_t encMaxH = 0U;
+        const size_t encCount = std::min<size_t>(out.encoderCount, out.encoders.size());
+        for (size_t i = 0U; i < encCount; ++i) {
+            encMaxW = std::max(encMaxW, out.encoders[i].maxWidth);
+            encMaxH = std::max(encMaxH, out.encoders[i].maxHeight);
+        }
+        const uint32_t maxVirtualW =
+            encMaxW >= 2U ? std::min<uint32_t>(encMaxW, 7680U) : uint32_t{7680U};
+        const uint32_t maxVirtualH =
+            encMaxH >= 2U ? std::min<uint32_t>(encMaxH, 4320U) : uint32_t{4320U};
+        out.width = std::max(out.width, maxVirtualW);
+        out.height = std::max(out.height, maxVirtualH);
+        out.width -= out.width % 2U;
+        out.height -= out.height % 2U;
+        const uint32_t vddMaxHz =
+            virtualDisplayDriver_.maxRefreshHz > 0U ? virtualDisplayDriver_.maxRefreshHz : 240U;
+        out.virtualRefreshHz = vddMaxHz;
+        out.refreshHz = std::max(out.refreshHz, vddMaxHz);
+    } else if (virtualActive && virtualDisplayDriver_.maxRefreshHz > 0U) {
+        out.virtualRefreshHz = virtualDisplayDriver_.maxRefreshHz;
+        out.refreshHz = std::max(out.refreshHz, virtualDisplayDriver_.maxRefreshHz);
+    } else {
+        out.virtualRefreshHz = out.refreshHz;
+    }
+    return out;
 }
 
 template <typename Call> auto ScreenService::onPort(Call&& call) {
@@ -423,6 +458,30 @@ HostMediaCapabilities ScreenService::hostCapabilities() {
     out.screen.encoderName = encoderName_;
     out.screen.softwareEncoder = softwareEncoder_;
     out.screen.displays = displays_;
+    const size_t encCount = std::min<size_t>(hostScreen_.encoderCount, hostScreen_.encoders.size());
+    out.screen.encoders.assign(hostScreen_.encoders.begin(),
+                               hostScreen_.encoders.begin() +
+                                   static_cast<std::ptrdiff_t>(encCount));
+    uint32_t encMaxW = 0U;
+    uint32_t encMaxH = 0U;
+    for (const HostEncoder& enc : out.screen.encoders) {
+        encMaxW = std::max(encMaxW, enc.maxWidth);
+        encMaxH = std::max(encMaxH, enc.maxHeight);
+    }
+    if (virtualDisplayDriver_.installed &&
+        virtualDisplayDriver_.id != VirtualDisplayDriverId::None) {
+        out.screen.virtualDisplayMaxWidth =
+            encMaxW >= 2U ? std::min<uint32_t>(encMaxW, 7680U) : uint32_t{7680U};
+        out.screen.virtualDisplayMaxHeight =
+            encMaxH >= 2U ? std::min<uint32_t>(encMaxH, 4320U) : uint32_t{4320U};
+        out.screen.virtualDisplayMaxRefreshHz = virtualDisplayDriver_.maxRefreshHz;
+    }
+    uint32_t physMaxHz = physicalScreenRefreshHz_;
+    for (const DisplayDescriptor& disp : displays_) {
+        if (!disp.isVirtual) physMaxHz = std::max(physMaxHz, disp.refreshHz);
+    }
+    out.screen.physicalMaxRefreshHz = physMaxHz;
+    out.screen.liveReconfigureSupported = true;
 
     out.sound.strategyConfigured = soundDecision.configured;
     out.sound.strategyActive = soundDecision.active;
@@ -502,6 +561,7 @@ void ScreenService::applyLocked(const ScreenEffects& effects) {
         case ScreenEffectKind::EndStream:
             lanes_.end(effect.stream, effect.reason);
             streams_.erase(effect.stream);
+            if (streams_.empty()) director_.updateHostScreenInPlace(hostScreen_);
             note(LogLevel::INFO, "Stream " + std::to_string(effect.stream) +
                                      " ended: " + endReasonName(effect.reason));
             break;
@@ -511,6 +571,10 @@ void ScreenService::applyLocked(const ScreenEffects& effects) {
             break;
         case ScreenEffectKind::SetPicture:
             streams_[effect.stream].params = effect.params;
+            break;
+        case ScreenEffectKind::UpdatePicture:
+            streams_[effect.stream].params = effect.params;
+            streams_[effect.stream].quickSettings = effect.quickSettings;
             break;
         case ScreenEffectKind::StartApp:
         case ScreenEffectKind::BringAppForward:
@@ -554,6 +618,7 @@ void ScreenService::makeStreamLocked(const ScreenEffect& effect) {
     Stream& stream = streams_[effect.stream];
     stream.device = effect.device;
     stream.params = effect.params;
+    stream.quickSettings = effect.quickSettings;
     randombytes_buf(stream.salt.data(), stream.salt.size());
     const Device* device = deviceOfLocked(effect.device);
     if (device == nullptr) return; // a device that asked has a record until it is unpaired
@@ -650,6 +715,9 @@ ScreenDocument ScreenService::view(const std::string& deviceId) {
 
 ScreenService::LibraryDocument ScreenService::library() {
     LibraryDocument doc;
+    // Read catalogVersion outside screen.state so screen.state and library.cache
+    // are never nested in either order.
+    doc.catalogVersion = ports_.apps.catalogVersion();
     const std::lock_guard<TrackedMutex> lock(mutex_);
     doc.epoch = epoch_.current();
     if (!libraryApps_.empty()) {
@@ -660,9 +728,22 @@ ScreenService::LibraryDocument ScreenService::library() {
     return doc;
 }
 
+ArtLookupResult ScreenService::lookupArt(std::string_view appId, AppArtVariant variant,
+                                         std::string_view ifNoneMatch) {
+    // Strictly off onPort() and off screen.state so concurrent HTTP artwork fetches
+    // can never race with ScreenWorker on onPortSince_ or trigger false watchdog faults.
+    return ports_.apps.lookupArt(std::string(appId), appArtVariantName(variant), ifNoneMatch);
+}
+
+uint64_t ScreenService::catalogVersion() const { return ports_.apps.catalogVersion(); }
+
 std::optional<AppArtFile> ScreenService::appArt(const std::string& appId,
                                                 std::string_view variant) {
-    return onPort([&] { return ports_.apps.appArt(appId, variant); });
+    ArtLookupResult res = lookupArt(appId, parseAppArtVariant(variant), {});
+    if (res.status == ArtLookupStatus::Found && res.file && !res.file->bytes.empty()) {
+        return std::move(res.file);
+    }
+    return std::nullopt;
 }
 
 ScreenPut ScreenService::resolveLocked(const ScreenRequest& request) const {
@@ -675,6 +756,7 @@ ScreenPut ScreenService::resolveLocked(const ScreenRequest& request) const {
     write.audio = request.audio;
     write.keep = request.keep;
     write.viewer = request.viewer;
+    write.quickSettings = request.quickSettings;
     return write;
 }
 
@@ -691,13 +773,15 @@ ScreenAnswer ScreenService::put(const ScreenCaller& caller, const ScreenRequest&
         // Streams that are saying END hold their places for a moment.
         if (mayMakeStream && !hasRoomLocked()) return {};
         written = true;
-        if (request.sessionMode) sessionModeOverride_ = request.sessionMode;
-        if (request.onGameExit) {
+        bool metaMoved = false;
+        if (request.sessionMode && sessionModeOverride_ != request.sessionMode) {
+            sessionModeOverride_ = request.sessionMode;
+            metaMoved = true;
+        }
+        if (request.onGameExit && onGameExitOverride_ != request.onGameExit) {
             onGameExitOverride_ = request.onGameExit;
             director_.setOnGameExit(*request.onGameExit);
-        }
-        if (request.quickSettings && request.quickSettings->maxBitrateKbps != 0U) {
-            maxBitrateKbpsOverride_ = request.quickSettings->maxBitrateKbps;
+            metaMoved = true;
         }
         // Promote a library app into the top MAX_APPS slots on demand when the
         // client launches an app discovered via GET /api/screen/library.
@@ -718,21 +802,44 @@ ScreenAnswer ScreenService::put(const ScreenCaller& caller, const ScreenRequest&
                 (void)director_.setApps(apps_.presences(), apps_.revision());
             }
         }
-        ScreenRequest effectiveReq = request;
-        if (effectiveReq.viewer && effectiveReq.quickSettings) {
-            effectiveReq.viewer =
-                applyQuickSettings(*effectiveReq.viewer, *effectiveReq.quickSettings);
-        }
         const DeviceRef ref = refOfLocked(caller.deviceId);
         Device& device = devices_[caller.deviceId];
         device.name = caller.name;
         device.pairingKey = caller.pairingKey;
         device.ipv4 = caller.ipv4;
+
+        // If quickSettings updates displayStrategy (bounded by owner policy), update
+        // ScreenDirector's effective HostScreen envelope before put() so UpdatePicture
+        // renegotiates cleanly in place on the same streamId.
+        const HostScreen prevDirectorHost = director_.hostScreen();
+        bool updatedDirectorHost = false;
+        if (request.quickSettings && request.quickSettings->displayStrategy) {
+            const DisplayStrategy targetStrategy =
+                effectiveDisplayStrategyForLocked(request.quickSettings->displayStrategy);
+            const HostScreen targetHost = effectiveHostScreenForLocked(targetStrategy);
+            if (targetHost != prevDirectorHost) {
+                director_.updateHostScreenInPlace(targetHost);
+                updatedDirectorHost = true;
+            }
+        }
+
         const ScreenDirector::PutOutcome outcome =
-            director_.put(ref, resolveLocked(effectiveReq), freshStreamIdLocked(), nowUs());
+            director_.put(ref, resolveLocked(request), freshStreamIdLocked(), nowUs());
         result = outcome.result;
         if (result == PutResult::Ok) {
             device.grant = grant;
+            if (metaMoved) epoch_.move();
+            // Fast Path 1: propagate live bitrate cap (including 0 -> Auto) and pacing mode
+            // directly onto the active LanePicture lock-free atomics with zero restart.
+            if (const uint32_t sid = director_.activeStreamOf(ref); sid != 0U) {
+                const QuickSettings activeQs =
+                    director_.streamQuickSettings(sid).value_or(QuickSettings{});
+                if (const auto it = streams_.find(sid); it != streams_.end()) {
+                    it->second.quickSettings = activeQs;
+                }
+                lanes_.setPictureRateTuning(sid, userCapBpsFor(activeQs.maxBitrateKbps),
+                                            activeQs.pacingMode.value_or(PacingMode::Balanced));
+            }
             // It tries again, whatever it was that failed.
             if (outcome.asksForSound &&
                 soundFailure_.exchange(SoundReason::None, std::memory_order_seq_cst) !=
@@ -740,6 +847,8 @@ ScreenAnswer ScreenService::put(const ScreenCaller& caller, const ScreenRequest&
                 soundUnavailable_.clear();
                 soundIsBack = true;
             }
+        } else if (updatedDirectorHost) {
+            director_.updateHostScreenInPlace(prevDirectorHost);
         }
         return outcome.effects;
     };
@@ -1161,6 +1270,16 @@ void ScreenService::ExternalPictureSink::reset(IExternalMediaSink* sink, uint64_
     sink_.store(sink, std::memory_order_seq_cst);
 }
 
+void ScreenService::ExternalPictureSink::reconfigure(uint64_t targetBps, uint32_t fps,
+                                                     uint32_t maxBytes) noexcept {
+    targetBps_.store(std::max<uint64_t>(targetBps, 500'000ULL), std::memory_order_release);
+    fps_.store(std::max<uint32_t>(fps, 1U), std::memory_order_release);
+    maxBytes_.store(std::max<uint32_t>(maxBytes, 65536U), std::memory_order_release);
+    wantKeyframe_.store(true, std::memory_order_release);
+    wantRepair_.store(false, std::memory_order_release);
+    failed_.store(false, std::memory_order_release);
+}
+
 void ScreenService::ExternalPictureSink::detachSink() noexcept {
     sink_.store(nullptr, std::memory_order_seq_cst);
     while (inFlight_.load(std::memory_order_seq_cst) != 0U) { std::this_thread::yield(); }
@@ -1310,12 +1429,22 @@ bool ScreenService::startExternalMedia(const ExternalMediaRequest& req, IExterna
 }
 
 bool ScreenService::updateExternalMedia(const ExternalMediaRequest& req) {
+    bool needsImmediateKeyframe = false;
     {
         const std::lock_guard<TrackedMutex> lock(mutex_);
         if (!externalMedia_) return false;
+        const ExternalMediaRequest& prev = externalMedia_->req;
+        needsImmediateKeyframe = (prev.video == req.video && prev.hdrMode == req.hdrMode &&
+                                  prev.displayStrategy == req.displayStrategy &&
+                                  prev.matchClientMode == req.matchClientMode &&
+                                  prev.refreshMultiplier == req.refreshMultiplier);
         externalMedia_->req = req;
     }
     externalPictureSink_.setTargetBitrateBps(req.initialBitrateBps);
+    if (needsImmediateKeyframe) {
+        externalPictureSink_.requestKeyframe();
+        ports_.picture.orderChanged();
+    }
     wake_.notify();
     return true;
 }
@@ -1483,6 +1612,12 @@ ScreenService::HostSupport ScreenService::refreshSupport() {
         soundVirtualSinkAvailable_ = sound.virtualSinkAvailable;
         soundMuteBreaksLoopback_ = sound.muteBreaksLoopback;
         soundPeriodMs_ = sound.periodMs > 0.0 ? sound.periodMs : 5.0;
+        if (ready) {
+            rawHostScreen_ = picture.screen;
+            physicalScreenWidth_ = picture.screen.width;
+            physicalScreenHeight_ = picture.screen.height;
+            physicalScreenRefreshHz_ = picture.screen.refreshHz;
+        }
         // Publish the reason atomics after all overview fields are updated under
         // mutex_ so callers polling mediaSupport() never observe a new reason
         // before soundOutput_, unavailable_, and soundUnavailable_ match.
@@ -1494,18 +1629,19 @@ ScreenService::HostSupport ScreenService::refreshSupport() {
                                ? CaptureStrategy::Virtual
                                : CaptureStrategy::Mirror;
         if (!ready) return {};
-        picture.screen.hdr10 = hdr10Supported_;
-        picture.screen.hdrMode = configuredHdrMode();
-        picture.screen.displayMode = displayDecision_.active;
-        if (isVirtualDisplayStrategy(displayDecision_.active) &&
-            virtualDisplayDriver_.maxRefreshHz > 0U) {
-            picture.screen.virtualRefreshHz =
-                std::min(picture.screen.refreshHz, virtualDisplayDriver_.maxRefreshHz);
-        } else {
-            picture.screen.virtualRefreshHz = picture.screen.refreshHz;
+        hostScreen_ = effectiveHostScreenForLocked(displayDecision_.active);
+        // Preserve any active stream's client-requested displayStrategy override within
+        // owner policy when support refreshes mid-stream.
+        DisplayStrategy directorStrategy = displayDecision_.active;
+        for (const auto& [id, stream] : streams_) {
+            if (stream.params.video && stream.quickSettings.displayStrategy) {
+                directorStrategy =
+                    effectiveDisplayStrategyForLocked(stream.quickSettings.displayStrategy);
+                break;
+            }
         }
-        hostScreen_ = picture.screen;
-        return director_.setHostScreen(picture.screen, freshStreamIdLocked());
+        const HostScreen directorHost = effectiveHostScreenForLocked(directorStrategy);
+        return director_.setHostScreen(directorHost, freshStreamIdLocked());
     });
     if (ready && activeCast_) {
         if (const std::optional<VideoParams> next =
@@ -1543,6 +1679,7 @@ void ScreenService::refreshApps() {
         desktop.category = "desktop";
         desktop.closable = false;
         desktop.sessionModeHint = "desktop";
+        desktop.sortTitle = "desktop";
         fullLib.insert(fullLib.begin(), std::move(desktop));
     }
     size_t leftOut = 0;
@@ -1637,6 +1774,7 @@ void ScreenService::runJobs() {
         case ScreenEffectKind::EndStream:
         case ScreenEffectKind::SetSound:
         case ScreenEffectKind::SetPicture:
+        case ScreenEffectKind::UpdatePicture:
             break; // done where the state changed
         }
     }
@@ -1972,6 +2110,7 @@ void ScreenService::convergePicture() {
     uint32_t wanted = 0;
     StreamParams params;
     VideoParams wantedVideo;
+    QuickSettings wantedQs;
     std::string viewerDeviceId;
     DisplayStrategy wantedStrategy = configuredDisplayStrategy();
     bool wantedMatchMode = configuredMatchClientMode();
@@ -1992,7 +2131,15 @@ void ScreenService::convergePicture() {
             wanted = id;
             params = stream.params;
             wantedVideo = *stream.params.video;
+            wantedQs = stream.quickSettings;
             if (const std::string* devId = idOfLocked(stream.device)) viewerDeviceId = *devId;
+            if (stream.quickSettings.displayStrategy) {
+                wantedStrategy =
+                    effectiveDisplayStrategyForLocked(stream.quickSettings.displayStrategy);
+            }
+            if (configuredHdrMode() != HdrMode::Sdr && stream.quickSettings.hdr) {
+                wantedHdrMode = *stream.quickSettings.hdr;
+            }
         }
         if (wanted == 0 && externalMedia_ && !stopping_.load(std::memory_order_seq_cst) &&
             pictureReason_.load(std::memory_order_seq_cst) == PictureReason::None) {
@@ -2012,17 +2159,31 @@ void ScreenService::convergePicture() {
         wantedMult == picture_.refreshMultiplier && wantedBlank == picture_.blankPhysicalMonitors &&
         wantedHdrMode == picture_.hdrMode && wantedPhysicalDisplayId == picture_.physicalDisplayId;
     if (wanted == picture_.stream && wantedVideo == picture_.video && sameConfig) return;
-    detachPicture();
-    if (wanted == 0) return;
+
+    // Fast Path 2: same active streamId with updated VideoParams or display/HDR config ->
+    // reconfigure in place via IPicturePort::reconfigure() without unplugging virtual displays
+    // or tearing down the UDP lane / AEAD keys.
+    const bool inPlaceReconfigure = (picture_.stream != 0U && wanted == picture_.stream);
+    if (!inPlaceReconfigure) {
+        detachPicture();
+        if (wanted == 0) return;
+    }
+
     if (wanted == GAMESTREAM_ATTACHMENT_ID) {
         {
             const std::lock_guard<TrackedMutex> lock(mutex_);
             if (!externalMedia_ || externalGen_ != externalGen || externalMedia_->sink == nullptr) {
+                if (inPlaceReconfigure) detachPicture();
                 return;
             }
-            externalPictureSink_.reset(externalMedia_->sink, externalBitrateBps, wantedVideo.fps,
-                                       STREAM_MAX_FRAME_BYTES);
-            externalPictureActive_ = true;
+            if (inPlaceReconfigure) {
+                externalPictureSink_.reconfigure(externalBitrateBps, wantedVideo.fps,
+                                                 STREAM_MAX_FRAME_BYTES);
+            } else {
+                externalPictureSink_.reset(externalMedia_->sink, externalBitrateBps,
+                                           wantedVideo.fps, STREAM_MAX_FRAME_BYTES);
+                externalPictureActive_ = true;
+            }
         }
         picture_ = {wanted,          wantedVideo, wantedStrategy, wantedHdrMode,
                     wantedMatchMode, wantedMult,  wantedBlank,    wantedPhysicalDisplayId,
@@ -2039,35 +2200,38 @@ void ScreenService::convergePicture() {
         what.physicalDisplayId = wantedPhysicalDisplayId;
         what.clientIdentitySlot = externalSlot;
         what.cursorChannel = false;
-        const PictureStartResult started =
-            onPort([&] { return ports_.picture.start(what, externalPictureSink_); });
+        const PictureStartResult started = onPort([&] {
+            return inPlaceReconfigure ? ports_.picture.reconfigure(what, externalPictureSink_)
+                                      : ports_.picture.start(what, externalPictureSink_);
+        });
         picture_.startedAt = Clock::now();
         if (started.started) return;
         detachPicture();
         failPicture(started.reason, started.detail);
         return;
     }
-    uint32_t maxBitrateKbps = 0;
-    {
-        const std::lock_guard<TrackedMutex> lock(mutex_);
-        maxBitrateKbps = maxBitrateKbpsOverride_;
-    }
     const SendLimits limits = wanted == CAST_ATTACHMENT_ID
                                   ? castLimitsFor(wantedVideo, maxReferenceDistance_)
                                   : limitsFor(wantedVideo, params.reportEveryFrames,
-                                              maxReferenceDistance_, maxBitrateKbps);
+                                              maxReferenceDistance_, wantedQs.maxBitrateKbps,
+                                              wantedQs.pacingMode.value_or(PacingMode::Balanced));
     PictureLink* link = nullptr;
     {
         const std::lock_guard<TrackedMutex> lock(mutex_);
         link = wanted == CAST_ATTACHMENT_ID ? lanes_.setCastPicture(ports_.picture, limits)
                                             : lanes_.setPicture(wanted, ports_.picture, limits);
     }
-    if (link == nullptr) return;
+    if (link == nullptr) {
+        if (inPlaceReconfigure) detachPicture();
+        return;
+    }
     picture_ = {wanted,     wantedVideo, wantedStrategy,          wantedHdrMode, wantedMatchMode,
                 wantedMult, wantedBlank, wantedPhysicalDisplayId, link,          Clock::now()};
     PictureStart what;
     what.video = wantedVideo;
-    what.bitsPerSecond = limits.bitrate.startBps;
+    what.bitsPerSecond = limits.initialUserCapBps > 0ULL
+                             ? std::min(limits.bitrate.startBps, limits.initialUserCapBps)
+                             : limits.bitrate.startBps;
     what.maxFrameBytes = limits.maxFrameBytes;
     what.displayStrategy = wantedStrategy;
     what.matchClientMode = wantedMatchMode;
@@ -2077,7 +2241,10 @@ void ScreenService::convergePicture() {
     what.physicalDisplayId = wantedPhysicalDisplayId;
     what.clientIdentitySlot = deriveClientIdentitySlot("satellite", viewerDeviceId);
     what.cursorChannel = wantedVideo.cursorChannel;
-    const PictureStartResult started = onPort([&] { return ports_.picture.start(what, *link); });
+    const PictureStartResult started = onPort([&] {
+        return inPlaceReconfigure ? ports_.picture.reconfigure(what, *link)
+                                  : ports_.picture.start(what, *link);
+    });
     picture_.startedAt = Clock::now();
     if (started.started) return;
     detachPicture();

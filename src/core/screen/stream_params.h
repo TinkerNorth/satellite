@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string_view>
 
 namespace satellite::screen {
 
@@ -22,6 +23,71 @@ const char* videoCodecName(VideoCodec codec) noexcept;
 enum class ChromaSubsampling : uint8_t { Yuv420, Yuv444 };
 constexpr const char* chromaSubsamplingName(ChromaSubsampling chroma) noexcept {
     return chroma == ChromaSubsampling::Yuv444 ? "444" : "420";
+}
+
+enum class PacingMode : uint8_t {
+    Balanced = 0,
+    LowestLatency = 1,
+    Smooth = 2,
+};
+
+constexpr const char* pacingModeName(PacingMode mode) noexcept {
+    switch (mode) {
+    case PacingMode::LowestLatency:
+        return "lowest_latency";
+    case PacingMode::Balanced:
+        return "balanced";
+    case PacingMode::Smooth:
+        return "smooth";
+    }
+    return "balanced";
+}
+
+constexpr std::optional<PacingMode> parsePacingMode(std::string_view text) noexcept {
+    if (text == "lowest_latency") return PacingMode::LowestLatency;
+    if (text == "balanced") return PacingMode::Balanced;
+    if (text == "smooth") return PacingMode::Smooth;
+    return std::nullopt;
+}
+
+enum class CodecPreference : uint8_t {
+    Auto = 0,
+    H264 = 1,
+    Hevc = 2,
+    Av1 = 3,
+    PyroWave = 4,
+};
+
+enum class DisplayStrategyPreference : uint8_t {
+    Auto = 0,
+    Virtual = 1,
+    Physical = 2,
+};
+
+// Additive Protocol 7 / D-101 / D-103 stream quick-settings overrides on POST /api/screen.
+// std::nullopt = field omitted (preserve existing override when patching an active stream).
+// Explicit 0 / Auto clears the override back to Auto, restoring base viewer capabilities.
+struct QuickSettings {
+    std::optional<uint32_t> targetWidth;
+    std::optional<uint32_t> targetHeight;
+    std::optional<uint32_t> maxWidth;
+    std::optional<uint32_t> maxHeight;
+    std::optional<uint32_t> maxFps;
+    std::optional<uint32_t> maxBitrateKbps; // 0 = Auto (clear override), 5000..250000 = manual cap
+    std::optional<HdrMode> hdr;
+    std::optional<CodecPreference> codec;
+    std::optional<ChromaSubsampling> chroma;
+    std::optional<uint8_t> audioChannels; // 0 = Auto, 1..8 = cap
+    std::optional<PacingMode> pacingMode;
+    std::optional<DisplayStrategyPreference> displayStrategy;
+    bool operator==(const QuickSettings&) const = default;
+};
+
+constexpr bool isRateTuningOnly(const QuickSettings& patch) noexcept {
+    return !patch.targetWidth && !patch.targetHeight && !patch.maxWidth && !patch.maxHeight &&
+           !patch.maxFps && !patch.hdr && !patch.codec && !patch.chroma && !patch.audioChannels &&
+           !patch.displayStrategy &&
+           (patch.maxBitrateKbps.has_value() || patch.pacingMode.has_value());
 }
 
 // How the host produces the frames it encodes: mirroring an active desktop
@@ -75,6 +141,8 @@ struct ViewerDescriptor {
     bool displayHdr10 = false;
     uint32_t displayMaxLuminanceNits = 0;
     bool cursor = false;
+    // Additive D-103 hint: client handles live mid-stream codec/chroma switches on same streamId.
+    bool liveCodecSwitch = false;
     bool operator==(const ViewerDescriptor&) const = default;
 };
 
@@ -102,6 +170,9 @@ struct HostScreen {
     DisplayStrategy displayMode = DisplayStrategy::PhysicalMirror;
     uint32_t virtualRefreshHz = 0;
     bool cursorChannel = false;
+    // Additive D-103: true when virtual display mode matching is active so pickVideo preserves
+    // the client's native aspect ratio (including 16:10 / ultrawide) up to the virtual ceiling.
+    bool matchClientMode = false;
     bool operator==(const HostScreen&) const = default;
 };
 
@@ -155,6 +226,15 @@ struct StreamParams {
     uint16_t viewerPort = 0;
     bool operator==(const StreamParams&) const = default;
 };
+
+// Merges a sparse QuickSettings patch onto an active stream's normalized QuickSettings,
+// collapsing explicit 0 / Auto sentinels back to std::nullopt so Auto cleanly restores defaults.
+QuickSettings mergeQuickSettings(QuickSettings current, const QuickSettings& patch) noexcept;
+
+// Applies normalized QuickSettings onto an immutable base ViewerDescriptor so reverting any knob
+// back to Auto restores the client's original native display and codec capabilities.
+ViewerDescriptor applyQuickSettings(const ViewerDescriptor& base, const QuickSettings& qs,
+                                    bool virtualDisplayActive = false) noexcept;
 
 // The picture for the first of the viewer's codecs the host can encode, or nothing
 // when there is none.
