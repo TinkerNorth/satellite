@@ -80,7 +80,8 @@ class LinuxVirtualDisplayPort final : public IVirtualDisplayPort {
                          const VirtualDisplayStartSpec& spec, std::string& errorDetail);
     bool startMutterLocked(const LinuxVirtualDisplayDecision& decision,
                            const VirtualDisplayStartSpec& spec, std::string& errorDetail);
-    bool startGamescopeLocked(const VirtualDisplayStartSpec& spec, std::string& errorDetail);
+    bool startGamescopeLocked(const LinuxVirtualDisplayDecision& decision,
+                              const VirtualDisplayStartSpec& spec, std::string& errorDetail);
     void stopActiveLocked();
 
     mutable TrackedMutex mtx_{"linux.vdisplay"};

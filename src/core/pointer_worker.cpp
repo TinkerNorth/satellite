@@ -13,17 +13,26 @@ constexpr int NAME_READ_ATTEMPTS = 64;
 PointerMotion touchpadPointerMotion(const TouchpadReport& prev, bool prevValid,
                                     const TouchpadReport& report, float& remX, float& remY) {
     PointerMotion motion;
+    const bool hasMicros = (report.eventTimeUs != 0U) && (prev.eventTimeUs != 0U);
+    const int32_t dtUs =
+        hasMicros ? static_cast<int32_t>(report.eventTimeUs - prev.eventTimeUs) : 0;
+    const auto dtMs = static_cast<int32_t>(report.eventTimeMs - prev.eventTimeMs);
+    const bool timeAdvanced = hasMicros ? (dtUs > 0) : (dtMs > 0);
+    const bool gapExceeded =
+        hasMicros ? (dtUs > TOUCHPAD_MOUSE_MAX_GAP_MS * 1000) : (dtMs > TOUCHPAD_MOUSE_MAX_GAP_MS);
+
     const bool continuous = prevValid && prev.finger0.active && report.finger0.active &&
                             prev.finger0.trackingId == report.finger0.trackingId;
     if (continuous) {
-        const auto dt_ms = static_cast<int32_t>(report.eventTimeMs - prev.eventTimeMs);
-        if (dt_ms > TOUCHPAD_MOUSE_MAX_GAP_MS) {
+        if (gapExceeded) {
             remX = 0.0f;
             remY = 0.0f;
-        } else if (dt_ms > 0) {
-            // A whole millisecond above zero, so the scale is at most REFERENCE_MS.
-            const float scale =
-                static_cast<float>(TOUCHPAD_MOUSE_REFERENCE_MS) / static_cast<float>(dt_ms);
+        } else if (timeAdvanced) {
+            // Clamp effective interval to >= 1 ms so 2-8 kHz microsecond samples never
+            // divide by zero or explode acceleration while preserving every delta.
+            const float effectiveMs = hasMicros ? std::max(static_cast<float>(dtUs) / 1000.0f, 1.0f)
+                                                : static_cast<float>(dtMs);
+            const float scale = static_cast<float>(TOUCHPAD_MOUSE_REFERENCE_MS) / effectiveMs;
             const float fx = static_cast<float>(report.finger0.x - prev.finger0.x) *
                                  TOUCHPAD_MOUSE_SENSITIVITY * scale +
                              remX;
@@ -43,8 +52,10 @@ PointerMotion touchpadPointerMotion(const TouchpadReport& prev, bool prevValid,
     motion.buttons.right = report.rightPressed;
     motion.buttons.middle = report.middlePressed;
     motion.wheel = report.scrollV;
-    if (prevValid && static_cast<int32_t>(report.eventTimeMs - prev.eventTimeMs) <= 0) {
+    motion.wheelH = report.scrollH;
+    if (prevValid && !timeAdvanced) {
         motion.wheel = 0;
+        motion.wheelH = 0;
     }
     motion.buttonsChanged =
         prevValid ? (prev.buttonPressed != report.buttonPressed ||
@@ -68,21 +79,21 @@ PointerWorker::~PointerWorker() {
 }
 
 bool PointerWorker::pushFrame(const PointerFrame& frame) {
-    if (!frames_.push(frame)) return false;
+    if (!frames_->push(frame)) return false;
     wake_.notify();
     return true;
 }
 
 void PointerWorker::post(const PointerCommand& command) {
-    if (!commands_.push(command)) {
+    if (!commands_->push(command)) {
         // Never spin-yield (callers may hold service.state): escalate any
         // dropped release to ReleaseAll or record Retry in lock-free atomics.
         if (command.kind == PointerCommand::Kind::Retry) {
-            overflowRetry_.store(true, std::memory_order_release);
+            overflowRetry_.store(true, std::memory_order_seq_cst);
         } else if (command.kind == PointerCommand::Kind::Release ||
                    command.kind == PointerCommand::Kind::ReleaseSession ||
                    command.kind == PointerCommand::Kind::ReleaseAll) {
-            overflowReleaseAll_.store(true, std::memory_order_release);
+            overflowReleaseAll_.store(true, std::memory_order_seq_cst);
         }
     }
     wake_.notify();
@@ -101,13 +112,19 @@ void PointerWorker::run() {
     ScopedThreadRole role(ThreadRole::Pointer);
     for (;;) {
         bool worked = false;
+        PendingSubmit pending;
         PointerFrame frame;
-        while (frames_.pop(frame)) {
-            drainCommands();
-            process(frame);
+        while (frames_->pop(frame)) {
+            if (commands_->depth() != 0 || overflowReleaseAll_.load(std::memory_order_seq_cst) ||
+                overflowRetry_.load(std::memory_order_seq_cst)) {
+                flushPending(pending);
+                drainCommands();
+            }
+            process(frame, pending);
             framesDone_.fetch_add(1, std::memory_order_release);
             worked = true;
         }
+        flushPending(pending);
         if (drainCommands()) worked = true;
         if (worked) continue;
         if (stopping_.load(std::memory_order_seq_cst)) return;
@@ -116,28 +133,28 @@ void PointerWorker::run() {
 }
 
 bool PointerWorker::hasWork() const {
-    return !frames_.empty() || commands_.depth() != 0 ||
-           overflowReleaseAll_.load(std::memory_order_acquire) ||
-           overflowRetry_.load(std::memory_order_acquire) ||
+    return !frames_->empty() || commands_->depth() != 0 ||
+           overflowReleaseAll_.load(std::memory_order_seq_cst) ||
+           overflowRetry_.load(std::memory_order_seq_cst) ||
            stopping_.load(std::memory_order_seq_cst);
 }
 
 bool PointerWorker::drainCommands() {
     bool any = false;
     PointerCommand command;
-    while (commands_.pop(command)) {
+    while (commands_->pop(command)) {
         apply(command);
         commandsDone_.fetch_add(1, std::memory_order_release);
         any = true;
     }
-    if (overflowReleaseAll_.exchange(false, std::memory_order_acq_rel)) {
+    if (overflowReleaseAll_.exchange(false, std::memory_order_seq_cst)) {
         PointerCommand releaseAll;
         releaseAll.kind = PointerCommand::Kind::ReleaseAll;
         apply(releaseAll);
         commandsDone_.fetch_add(1, std::memory_order_release);
         any = true;
     }
-    if (overflowRetry_.exchange(false, std::memory_order_acq_rel)) {
+    if (overflowRetry_.exchange(false, std::memory_order_seq_cst)) {
         PointerCommand retry;
         retry.kind = PointerCommand::Kind::Retry;
         apply(retry);
@@ -147,24 +164,76 @@ bool PointerWorker::drainCommands() {
     return any;
 }
 
-void PointerWorker::process(const PointerFrame& frame) {
+void PointerWorker::flushPending(PendingSubmit& pending) {
+    if (!pending.active) return;
+    const bool ok = submit(pending.dx, pending.dy, pending.wheel, pending.wheelH);
+    retryPending_.store(!ok, std::memory_order_release);
+    if (pending.hadChange) { record(pending.slot, pending.row, ok); }
+    lastFrameOk_.store(ok, std::memory_order_release);
+    pending = {};
+}
+
+void PointerWorker::process(const PointerFrame& frame, PendingSubmit& pending) {
+    if (frame.kind == PointerFrame::Kind::Keyboard) {
+        flushPending(pending);
+        const bool ok = backend_.submitKeyboard(frame.keyboard.hidUsage, frame.keyboard.modifiers,
+                                                frame.keyboard.flags);
+        lastFrameOk_.store(ok, std::memory_order_release);
+        return;
+    }
+    if (frame.kind == PointerFrame::Kind::ReleaseAllKeys) {
+        flushPending(pending);
+        backend_.releaseAllKeys();
+        lastFrameOk_.store(true, std::memory_order_release);
+        return;
+    }
+    if (frame.kind == PointerFrame::Kind::Text) {
+        flushPending(pending);
+        const bool ok = backend_.submitText(frame.text.text());
+        lastFrameOk_.store(ok, std::memory_order_release);
+        return;
+    }
     if (mouseAllowed_ && !mouseAllowed_()) {
+        flushPending(pending);
         releaseAllButtons();
         lastFrameOk_.store(false, std::memory_order_release);
         return;
     }
+    if (frame.kind == PointerFrame::Kind::AbsPointer) {
+        flushPending(pending);
+        const bool ok =
+            backend_.submitAbsolutePointer(frame.abs.xNorm, frame.abs.yNorm, frame.abs.buttons,
+                                           frame.abs.flags, frame.abs.wheelV, frame.abs.wheelH);
+        lastFrameOk_.store(ok, std::memory_order_release);
+        return;
+    }
+    if (frame.kind == PointerFrame::Kind::Touch) {
+        flushPending(pending);
+        const bool ok = backend_.submitTouch(frame.touch);
+        lastFrameOk_.store(ok, std::memory_order_release);
+        return;
+    }
+    if (frame.kind == PointerFrame::Kind::Pen) {
+        flushPending(pending);
+        const bool ok = backend_.submitPen(frame.pen);
+        lastFrameOk_.store(ok, std::memory_order_release);
+        return;
+    }
     if (frame.sessionScoped) {
         if (frame.slot < 0 || static_cast<size_t>(frame.slot) >= MAX_SESSIONS) {
+            flushPending(pending);
             lastFrameOk_.store(false, std::memory_order_release);
             return;
         }
     } else if (frame.serial == 0 || frame.serial > static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) {
+        flushPending(pending);
         lastFrameOk_.store(false, std::memory_order_release);
         return;
     }
     Pad& pad =
         frame.sessionScoped ? sessionPads_[static_cast<size_t>(frame.slot)] : pads_[frame.serial];
     if (frame.stamp < pad.releaseStamp) {
+        flushPending(pending);
         lastFrameOk_.store(false, std::memory_order_release);
         return;
     }
@@ -174,25 +243,69 @@ void PointerWorker::process(const PointerFrame& frame) {
         pad.remX = 0.0f;
         pad.remY = 0.0f;
     }
-    const TouchpadReport prev = pad.prev;
-    const bool prevValid = pad.prevValid;
-    pad.prev = frame.report;
-    pad.prevValid = true;
-    const PointerMotion motion =
-        touchpadPointerMotion(prev, prevValid, frame.report, pad.remX, pad.remY);
-    pad.buttons = motion.buttons;
-    const bool ok = submit(motion.dx, motion.dy, motion.wheel);
-    retryPending_.store(!ok, std::memory_order_release);
-    if (motion.dx != 0 || motion.dy != 0 || motion.wheel != 0 || motion.buttonsChanged) {
-        record(frame.slot, frame.row, ok);
+    PointerMotion motion;
+    if (frame.kind == PointerFrame::Kind::RawRel || frame.rawRelative) {
+        motion.dx = frame.rawRel.dx;
+        motion.dy = frame.rawRel.dy;
+        motion.wheel = frame.rawRel.wheelV;
+        motion.wheelH = frame.rawRel.wheelH;
+        const bool hasButtons = (frame.rawRel.flags & POINTER_REL_FLAG_HAS_BUTTONS) != 0U;
+        motion.buttons = hasButtons ? frame.rawRel.buttons : pad.buttons;
+        motion.buttonsChanged = hasButtons && (pad.buttons.left != motion.buttons.left ||
+                                               pad.buttons.right != motion.buttons.right ||
+                                               pad.buttons.middle != motion.buttons.middle ||
+                                               pad.buttons.back != motion.buttons.back ||
+                                               pad.buttons.forward != motion.buttons.forward);
+    } else {
+        const TouchpadReport prev = pad.prev;
+        const bool prevValid = pad.prevValid;
+        pad.prev = frame.report;
+        pad.prevValid = true;
+        motion = touchpadPointerMotion(prev, prevValid, frame.report, pad.remX, pad.remY);
     }
-    lastFrameOk_.store(ok, std::memory_order_release);
+
+    // Flush any coalesced motion from a different session or before a button edge
+    // so press/release events always land at their exact cursor coordinates.
+    if (pending.active &&
+        (pending.slot != frame.slot || pending.row != frame.row || motion.buttonsChanged)) {
+        flushPending(pending);
+    }
+
+    pad.buttons = motion.buttons;
+    const bool hasChange = motion.dx != 0 || motion.dy != 0 || motion.wheel != 0 ||
+                           motion.wheelH != 0 || motion.buttonsChanged;
+
+    if (motion.buttonsChanged || frames_->empty()) {
+        pending.active = true;
+        pending.dx += motion.dx;
+        pending.dy += motion.dy;
+        pending.wheel += motion.wheel;
+        pending.wheelH += motion.wheelH;
+        pending.slot = frame.slot;
+        pending.row = frame.row;
+        pending.hadChange = pending.hadChange || hasChange;
+        flushPending(pending);
+    } else {
+        // High-polling-rate (2-8 kHz) motion coalescing: accumulate deltas while
+        // more frames are already queued in frames_ and buttons remain steady.
+        pending.active = true;
+        pending.dx += motion.dx;
+        pending.dy += motion.dy;
+        pending.wheel += motion.wheel;
+        pending.wheelH += motion.wheelH;
+        pending.slot = frame.slot;
+        pending.row = frame.row;
+        pending.hadChange = pending.hadChange || hasChange;
+    }
 }
 
 void PointerWorker::releaseAllButtons() {
     bool anyHeld = false;
     const auto clearPad = [&anyHeld](Pad& pad) {
-        if (pad.buttons.left || pad.buttons.right || pad.buttons.middle) anyHeld = true;
+        if (pad.buttons.left || pad.buttons.right || pad.buttons.middle || pad.buttons.back ||
+            pad.buttons.forward) {
+            anyHeld = true;
+        }
         pad.buttons = MouseButtons{};
         pad.prevValid = false;
         pad.remX = 0.0f;
@@ -208,7 +321,8 @@ void PointerWorker::apply(const PointerCommand& command) {
     case PointerCommand::Kind::Release: {
         Pad& pad = pads_[command.serial];
         if (command.stamp > pad.releaseStamp) pad.releaseStamp = command.stamp;
-        const bool anyHeld = pad.buttons.left || pad.buttons.right || pad.buttons.middle;
+        const bool anyHeld = pad.buttons.left || pad.buttons.right || pad.buttons.middle ||
+                             pad.buttons.back || pad.buttons.forward;
         pad.buttons = MouseButtons{};
         if (!anyHeld) return;
         retryPending_.store(!submit(0, 0, 0), std::memory_order_release);
@@ -218,7 +332,8 @@ void PointerWorker::apply(const PointerCommand& command) {
         if (command.slot < 0 || static_cast<size_t>(command.slot) >= MAX_SESSIONS) return;
         Pad& pad = sessionPads_[static_cast<size_t>(command.slot)];
         if (command.stamp > pad.releaseStamp) pad.releaseStamp = command.stamp;
-        const bool anyHeld = pad.buttons.left || pad.buttons.right || pad.buttons.middle;
+        const bool anyHeld = pad.buttons.left || pad.buttons.right || pad.buttons.middle ||
+                             pad.buttons.back || pad.buttons.forward;
         pad.buttons = MouseButtons{};
         pad.prevValid = false;
         pad.remX = 0.0f;
@@ -245,19 +360,23 @@ void PointerWorker::apply(const PointerCommand& command) {
     }
 }
 
-bool PointerWorker::submit(int dx, int dy, int wheel) {
+bool PointerWorker::submit(int dx, int dy, int wheel, int wheelH) {
     MouseButtons held;
     for (const Pad& pad : pads_) {
         held.left = held.left || pad.buttons.left;
         held.right = held.right || pad.buttons.right;
         held.middle = held.middle || pad.buttons.middle;
+        held.back = held.back || pad.buttons.back;
+        held.forward = held.forward || pad.buttons.forward;
     }
     for (const Pad& pad : sessionPads_) {
         held.left = held.left || pad.buttons.left;
         held.right = held.right || pad.buttons.right;
         held.middle = held.middle || pad.buttons.middle;
+        held.back = held.back || pad.buttons.back;
+        held.forward = held.forward || pad.buttons.forward;
     }
-    return backend_.submitRelativeMouse(dx, dy, held, wheel);
+    return backend_.submitRelativeMouseEx(dx, dy, held, wheel, wheelH);
 }
 
 PointerWorker::Session& PointerWorker::session(int slot, uint32_t row) {
@@ -361,8 +480,8 @@ void PointerWorker::record(int slot, uint32_t row, bool ok) {
 #ifdef SATELLITE_BUILD_TESTS
 bool PointerWorker::drainForTest() {
     constexpr auto DRAIN_LIMIT = std::chrono::seconds(10);
-    const uint64_t frames = frames_.pushed();
-    const uint64_t commands = commands_.enqueued();
+    const uint64_t frames = frames_->pushed();
+    const uint64_t commands = commands_->enqueued();
     wake_.notify();
     const auto deadline = std::chrono::steady_clock::now() + DRAIN_LIMIT;
     while (framesDone_.load(std::memory_order_acquire) < frames ||

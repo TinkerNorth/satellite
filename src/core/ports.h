@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstddef>
 #include <functional>
+#include <string_view>
 #include <vector>
 
 // Virtual gamepad synthesis. Windows: ViGEmAdapter (ViGEmBus). Linux:
@@ -158,10 +159,39 @@ class IGamepadPort {
         return false;
     }
 
+    // Protocol 7 extended relative mouse (5 buttons + 2D wheel). Defaults to submitRelativeMouse.
+    virtual bool submitRelativeMouseEx(int dx, int dy, const MouseButtons& buttons, int wheelV,
+                                       int /*wheelH*/) {
+        return submitRelativeMouse(dx, dy, buttons, wheelV);
+    }
+
+    // Protocol 7 absolute pointer (xNorm/yNorm in 0..65535 over active display).
+    virtual bool submitAbsolutePointer(uint16_t /*xNorm*/, uint16_t /*yNorm*/,
+                                       const MouseButtons& /*buttons*/, uint8_t /*flags*/,
+                                       int /*wheelV*/ = 0, int /*wheelH*/ = 0) {
+        return false;
+    }
+
+    // Protocol 7 keyboard injection (USB HID Usage Page 0x07).
+    virtual bool submitKeyboard(uint16_t /*hidUsage*/, uint16_t /*modifiers*/, uint8_t /*flags*/) {
+        return false;
+    }
+    virtual void releaseAllKeys() {}
+
+    // Protocol 7 UTF-8 text injection (IME / dead-key friendly).
+    virtual bool submitText(std::string_view /*utf8*/) { return false; }
+
+    // Protocol 7 multi-touch & stylus injection.
+    virtual bool submitTouch(const TouchReport& /*report*/) { return false; }
+    virtual bool submitPen(const PenReport& /*report*/) { return false; }
+
     // Whether submitRelativeMouse can reach the host. Drives the mouseControl
     // host-feature grant. Default false so inert backends deny rather than
     // silently swallow the stream.
     virtual bool supportsRelativeMouse() const { return false; }
+    virtual bool supportsKeyboard() const { return false; }
+    virtual bool supportsAbsolutePointer() const { return false; }
+    virtual bool supportsTouchPen() const { return false; }
 
     // Lightbar sink, independent of rumble, so a game that only sets colour
     // still drives the LED. Backends without one install a no-op stub.
@@ -265,13 +295,40 @@ class IClientPort {
     virtual void sendLightbar(const Connection& conn, uint8_t ctrlIdx, uint8_t r, uint8_t g,
                               uint8_t b) = 0;
 
+    virtual void sendLightbarEndpoint(const SessionEndpoint& to, uint8_t ctrlIdx, uint8_t r,
+                                      uint8_t g, uint8_t b) {
+        Connection tmp;
+        tmp.token = to.token;
+        std::memcpy(tmp.sessionKey, to.key, CRYPTO_KEY_SIZE);
+        tmp.hot = to.slot;
+        sendLightbar(tmp, ctrlIdx, r, g, b);
+    }
+
     // Trigger effects (0x0010), 23-byte payload: ctrlIdx u8, left block (11),
     // right block (11), raw DS5 bytes.
     virtual void sendTriggerEffects(const Connection& conn, uint8_t ctrlIdx,
                                     const TriggerEffectsReport& report) = 0;
 
+    virtual void sendTriggerEffectsEndpoint(const SessionEndpoint& to, uint8_t ctrlIdx,
+                                            const TriggerEffectsReport& report) {
+        Connection tmp;
+        tmp.token = to.token;
+        std::memcpy(tmp.sessionKey, to.key, CRYPTO_KEY_SIZE);
+        tmp.hot = to.slot;
+        sendTriggerEffects(tmp, ctrlIdx, report);
+    }
+
     // Player LEDs (0x0011), payload: ctrlIdx u8, ledMask u8.
     virtual void sendPlayerLeds(const Connection& conn, uint8_t ctrlIdx, uint8_t ledMask) = 0;
+
+    virtual void sendPlayerLedsEndpoint(const SessionEndpoint& to, uint8_t ctrlIdx,
+                                        uint8_t ledMask) {
+        Connection tmp;
+        tmp.token = to.token;
+        std::memcpy(tmp.sessionKey, to.key, CRYPTO_KEY_SIZE);
+        tmp.hot = to.slot;
+        sendPlayerLeds(tmp, ctrlIdx, ledMask);
+    }
 
     // Speaker audio (0x0013): ctrlIdx u8, seq u16 BE, then one 20 ms Opus
     // packet. Lossy by contract: no ack, no retransmit, no reordering on this
@@ -287,10 +344,22 @@ class IClientPort {
     // Mic-mute LED (0x0014), payload: ctrlIdx u8, state u8 (MIC_LED_STATE_*).
     virtual void sendMicLed(const Connection& conn, uint8_t ctrlIdx, uint8_t state) = 0;
 
+    virtual void sendMicLedEndpoint(const SessionEndpoint& to, uint8_t ctrlIdx, uint8_t state) {
+        Connection tmp;
+        tmp.token = to.token;
+        std::memcpy(tmp.sessionKey, to.key, CRYPTO_KEY_SIZE);
+        tmp.hot = to.slot;
+        sendMicLed(tmp, ctrlIdx, state);
+    }
+
     // Pointer refusal status (0x0017, protocol 5), payload: state u8
     // (POINTER_REFUSED_ACTIVE = 1, POINTER_REFUSED_CLEARED = 0). Lock-free
     // hot send from PointerWorker under RX_POINTER_PARTICIPANT.
     virtual void sendPointerRefused(const SessionEndpoint& to, uint8_t state) = 0;
+
+    // Protocol 7 session mode notice (0x0020, 8 bytes). Default no-op for mock ports.
+    virtual void sendSessionMode(const SessionEndpoint& /*to*/, const SessionModeMessage& /*msg*/) {
+    }
 };
 
 // The screen state notice (0x0018, protocol 6), payload: screenEpoch u32 BE.

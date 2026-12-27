@@ -10,6 +10,7 @@ struct LocalInterface {
     std::string category;
     bool physical = false;
     bool privateIp = false;
+    std::string mac = {}; // "AA:BB:CC:DD:EE:FF" when available
 };
 
 struct NetworkInfo {

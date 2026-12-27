@@ -15,6 +15,7 @@
 #include "core/log_writer.h"
 #include "core/session_service.h"
 #include "core/tracked_mutex.h"
+#include "gamestream/gs_satellite_adapter.h"
 #include "net/admin_json.h"
 #include "net/inner_dispatch.h"
 #include "net/pairing_service.h"
@@ -132,6 +133,12 @@ constexpr LockPair BLOCKING_MAY_HOLD[] = {
 constexpr LockPair ORDER_MAY_NEST[] = {
     {"config.effects", "config.snapshot", Allowance::ByDesign},
     {"config.write", "config.snapshot", Allowance::ByDesign},
+    {"gamestream.host", "gamestream.httpIdentity", Allowance::ByDesign},
+    {"gamestream.host", "gamestream.rtsp", Allowance::ByDesign},
+    {"gamestream.host", "gamestream.trustStore", Allowance::ByDesign},
+    {"gamestream.media_cfg", "gamestream.adapter", Allowance::ByDesign},
+    {"gamestream.media_cfg", "gamestream.host", Allowance::ByDesign},
+    {"gamestream.media_cfg", "screen.state", Allowance::ByDesign},
     {"service.topology", "service.state", Allowance::ByDesign},
 #ifdef _WIN32
     {"service.topology", "config.snapshot", Allowance::ByDesign},
@@ -318,10 +325,10 @@ ControllerDescriptor pad(uint8_t index, uint8_t type, uint16_t caps = 0,
 
 SessionUpsertResult put(SessionService& svc, Dish& dish,
                         const std::vector<ControllerDescriptor>& pads, bool mouse = false,
-                        bool screen = false) {
+                        bool screen = false, bool keyboard = false, bool clipboard = false) {
     const SessionUpsertResult result =
         svc.upsertSession(dish.id(), dish.name(), dish.ip(), dish.pairingKey(), pads, mouse,
-                          PROTOCOL_VERSION, screen);
+                          PROTOCOL_VERSION, screen, keyboard, clipboard);
     dish.adopt(result);
     return result;
 }
@@ -398,6 +405,7 @@ class RoleCalls {
 
 struct WorkerCalls {
     RoleCalls mouse;
+    RoleCalls p7Input;
     RoleCalls mic;
 };
 
@@ -499,6 +507,35 @@ class LawBackend : public IGamepadPort {
     }
 
     bool supportsRelativeMouse() const override { return true; }
+    bool supportsKeyboard() const override { return true; }
+    bool supportsAbsolutePointer() const override { return true; }
+    bool supportsTouchPen() const override { return true; }
+
+    bool submitKeyboard(uint16_t, uint16_t, uint8_t) override {
+        calls_.p7Input.count();
+        return true;
+    }
+
+    bool submitText(std::string_view) override {
+        calls_.p7Input.count();
+        return true;
+    }
+
+    bool submitAbsolutePointer(uint16_t, uint16_t, const MouseButtons&, uint8_t, int,
+                               int) override {
+        calls_.p7Input.count();
+        return true;
+    }
+
+    bool submitTouch(const TouchReport&) override {
+        calls_.p7Input.count();
+        return true;
+    }
+
+    bool submitPen(const PenReport&) override {
+        calls_.p7Input.count();
+        return true;
+    }
 
     bool submitMicAudioPcm(uint32_t serial, const int16_t*, size_t) override {
         calls_.mic.count();
@@ -624,6 +661,79 @@ std::vector<uint8_t> micPayload(uint8_t index, uint16_t seq, const std::vector<u
     return payload;
 }
 
+std::vector<uint8_t> keyboardPayload(uint16_t seq) {
+    std::vector<uint8_t> payload(static_cast<size_t>(KEYBOARD_WIRE_PAYLOAD_BYTES), 0);
+    satellite::writeLE16(payload.data() + 0, seq);
+    satellite::writeLE16(payload.data() + 2, 0x0004U); // HID A
+    satellite::writeLE16(payload.data() + 4, 0x0000U);
+    payload[6] = KEYBOARD_FLAG_DOWN;
+    return payload;
+}
+
+std::vector<uint8_t> textPayload(uint16_t seq) {
+    std::vector<uint8_t> payload(static_cast<size_t>(TEXT_WIRE_HEADER_BYTES) + 2U, 0);
+    satellite::writeLE16(payload.data() + 0, seq);
+    satellite::writeLE16(payload.data() + 2, 2U);
+    payload[TEXT_WIRE_HEADER_BYTES + 0] = 'o';
+    payload[TEXT_WIRE_HEADER_BYTES + 1] = 'k';
+    return payload;
+}
+
+std::vector<uint8_t> pointerAbsPayload(uint16_t seq) {
+    std::vector<uint8_t> payload(static_cast<size_t>(POINTER_ABS_WIRE_PAYLOAD_BYTES), 0);
+    satellite::writeLE16(payload.data() + 0, seq);
+    satellite::writeLE16(payload.data() + 2, 32768U);
+    satellite::writeLE16(payload.data() + 4, 32768U);
+    payload[7] = POINTER_ABS_FLAG_HAS_MOVE;
+    return payload;
+}
+
+std::vector<uint8_t> pointerRelPayload() {
+    std::vector<uint8_t> payload(static_cast<size_t>(POINTER_REL_WIRE_PAYLOAD_BYTES), 0);
+    satellite::writeLE16(payload.data() + 0, 3U);
+    satellite::writeLE16(payload.data() + 2, static_cast<uint16_t>(int16_t{-2}));
+    return payload;
+}
+
+std::vector<uint8_t> touchPayload(uint16_t seq) {
+    std::vector<uint8_t> payload(
+        static_cast<size_t>(TOUCH_WIRE_HEADER_BYTES + TOUCH_POINT_WIRE_BYTES), 0);
+    payload[0] = 1U; // contactCount
+    satellite::writeLE16(payload.data() + 2, seq);
+    uint8_t* pt = payload.data() + TOUCH_WIRE_HEADER_BYTES;
+    satellite::writeLE32(pt + 0, 1U);
+    pt[4] = 1U; // down
+    satellite::writeLE16(pt + 6, 16384U);
+    satellite::writeLE16(pt + 8, 16384U);
+    return payload;
+}
+
+std::vector<uint8_t> penPayload(uint16_t seq) {
+    std::vector<uint8_t> payload(static_cast<size_t>(PEN_WIRE_PAYLOAD_BYTES), 0);
+    satellite::writeLE16(payload.data() + 0, seq);
+    payload[2] = 1U; // down
+    satellite::writeLE16(payload.data() + 4, 20000U);
+    satellite::writeLE16(payload.data() + 6, 20000U);
+    return payload;
+}
+
+std::vector<uint8_t> clipboardPayload(uint32_t transferId) {
+    std::vector<uint8_t> payload(static_cast<size_t>(CLIPBOARD_WIRE_HEADER_BYTES) + 4U, 0);
+    satellite::writeBE32(payload.data() + 0, transferId);
+    satellite::writeBE16(payload.data() + 4, 0U);
+    satellite::writeBE16(payload.data() + 6, 1U);
+    payload[8] = 0U;
+    payload[9] = 0U;
+    std::memcpy(payload.data() + CLIPBOARD_WIRE_HEADER_BYTES, "clip", 4U);
+    return payload;
+}
+
+std::vector<uint8_t> sessionModePayload(uint8_t mode) {
+    std::vector<uint8_t> payload(static_cast<size_t>(SESSION_MODE_WIRE_PAYLOAD_BYTES), 0);
+    payload[0] = mode;
+    return payload;
+}
+
 struct StreamPad {
     uint8_t index = 0;
     bool motion = false;
@@ -635,6 +745,7 @@ struct StreamDish {
     Dish* dish = nullptr;
     std::vector<StreamPad> pads;
     bool pointer = false;
+    bool protocol7 = false;
 };
 
 class ReceiveDriver {
@@ -676,6 +787,17 @@ class ReceiveDriver {
         }
         if (stream.pointer && tick % TOUCHPAD_EVERY == 0) {
             send(dish, MSG_POINTER, pointerPayload(tick / TOUCHPAD_EVERY));
+        }
+        if (stream.protocol7 && tick % TOUCHPAD_EVERY == 0) {
+            const auto seq = static_cast<uint16_t>((tick / TOUCHPAD_EVERY) + 1U);
+            send(dish, MSG_KEYBOARD, keyboardPayload(seq));
+            send(dish, MSG_TEXT, textPayload(seq));
+            send(dish, MSG_POINTER_ABS, pointerAbsPayload(seq));
+            send(dish, MSG_POINTER_REL, pointerRelPayload());
+            send(dish, MSG_TOUCH, touchPayload(seq));
+            send(dish, MSG_PEN, penPayload(seq));
+            send(dish, MSG_CLIPBOARD, clipboardPayload(static_cast<uint32_t>(seq)));
+            send(dish, MSG_SESSION_MODE, sessionModePayload(static_cast<uint8_t>(seq & 1U)));
         }
         // A client that never reads its epoch: every heartbeat that names one is
         // answered on this thread.
@@ -901,7 +1023,8 @@ void putOrRefuse(SessionService& svc, Dish& dish, const std::vector<ControllerDe
     if (!put(svc, dish, pads).ok) tally.refused++;
 }
 
-void expectTheRunReachedEverything(const std::string& phase, const LawRun& run, bool feedback) {
+void expectTheRunReachedEverything(const std::string& phase, const LawRun& run, bool feedback,
+                                   bool checkProtocol7 = false) {
     TEST(phase + ": the receive thread handled every message kind");
     EXPECT(run.receiver().encoded());
     for (const uint16_t kind : {MSG_GAMEPAD_DATA, MSG_HEARTBEAT_PING, MSG_MOTION, MSG_BATTERY,
@@ -910,6 +1033,16 @@ void expectTheRunReachedEverything(const std::string& phase, const LawRun& run, 
             std::cerr << "  " << phase << ": no message of type " << kind << " was handled\n";
         }
         EXPECT(run.receiver().handled(kind) > 0);
+    }
+    if (checkProtocol7) {
+        for (const uint16_t kind : {MSG_KEYBOARD, MSG_TEXT, MSG_POINTER_ABS, MSG_POINTER_REL,
+                                    MSG_TOUCH, MSG_PEN, MSG_CLIPBOARD, MSG_SESSION_MODE}) {
+            if (run.receiver().handled(kind) == 0) {
+                std::cerr << "  " << phase << ": no Protocol 7 message of type " << kind
+                          << " was handled\n";
+            }
+            EXPECT(run.receiver().handled(kind) > 0);
+        }
     }
     TEST(phase + ": every cold thread ran");
     EXPECT_EQ(run.tally().rounds.load(), COLD_ROUNDS);
@@ -944,6 +1077,16 @@ void runTheServiceOnTheMockBackend(LifecycleWatch& watch, const ConfigSandbox& s
     SessionService svc(backend, client, log, deriveSessionKey, &codecs, productionBarrier());
     svc.setAudioPolicy(audioPolicyFromConfig);
     svc.setMousePolicy(mouseControlAllowedFromConfig);
+    svc.setKeyboardPolicy([] { return true; });
+    svc.setClipboardPolicy([] { return true; });
+    std::atomic<uint64_t> clipboardEvents{0U};
+    std::atomic<uint64_t> sessionModeEvents{0U};
+    svc.setClipboardCallback([&](uint32_t, const ClipboardMessage&) {
+        clipboardEvents.fetch_add(1U, std::memory_order_relaxed);
+    });
+    svc.setSessionModeCallback([&](uint32_t, const SessionModeMessage&) {
+        sessionModeEvents.fetch_add(1U, std::memory_order_relaxed);
+    });
     satellite::screen::ScreenEpoch screenEpoch;
     svc.setScreenHost({[] { return HostMediaSupport{true, true, true, true}; },
                        screenAllowedFromConfig, &screenEpoch, &client});
@@ -962,9 +1105,11 @@ void runTheServiceOnTheMockBackend(LifecycleWatch& watch, const ConfigSandbox& s
     EXPECT(openedA.ok);
     EXPECT(openedA.mouseControlGranted);
     EXPECT(put(svc, b, {pad(0, CONTROLLER_TYPE_XBOX, CAP_RUMBLE)}).ok);
-    const SessionUpsertResult openedP = put(svc, p, {}, true, true);
+    const SessionUpsertResult openedP = put(svc, p, {}, true, true, true, true);
     EXPECT(openedP.ok);
     EXPECT(openedP.mouseControlGranted);
+    EXPECT(openedP.keyboardControlGranted);
+    EXPECT(openedP.clipboardGranted);
 
     // Pre-build a 20 ms non-silent 48 kHz stereo PCM buffer for AudioWorker (both
     // Opus waveform and lock-free rumble reduction fallback paths).
@@ -981,9 +1126,10 @@ void runTheServiceOnTheMockBackend(LifecycleWatch& watch, const ConfigSandbox& s
                        {1, false, true, false},
                        {2, false, false, true},
                        {3, false, false, true}},
-                      true},
-                     {&b, {{0, false, false, true}}, false},
-                     {&p, {}, true}});
+                      true,
+                      false},
+                     {&b, {{0, false, false, true}}, false, false},
+                     {&p, {}, true, true}});
     run.run(
         [&](int round, ColdTally& tally) {
             std::vector<ControllerDescriptor> padsB{pad(0, CONTROLLER_TYPE_XBOX, CAP_RUMBLE)};
@@ -1056,7 +1202,10 @@ void runTheServiceOnTheMockBackend(LifecycleWatch& watch, const ConfigSandbox& s
         closesocket(txSock);
     }
 
-    expectTheRunReachedEverything("mock", run, true);
+    expectTheRunReachedEverything("mock", run, true, true);
+    TEST("mock: deferred clipboard and session-mode callbacks ran off the Receive thread");
+    EXPECT(clipboardEvents.load(std::memory_order_relaxed) > 0U);
+    EXPECT(sessionModeEvents.load(std::memory_order_relaxed) > 0U);
     TEST("mock: the maintenance tick unplugged the pads the backend lost, under the laws");
     EXPECT(vacated > 0);
     TEST("mock: the pairing service saved the config into the sandbox");
@@ -1938,12 +2087,244 @@ void checkTheLoggerLaw(const lockstats::Snapshot& snap) {
     EXPECT(regionHits(snap, "log.write") > 0);
 }
 
-void checkThePointerLaw(const lockstats::Snapshot& snap, const RoleCalls& mouse) {
+void checkThePointerLaw(const lockstats::Snapshot& snap, const WorkerCalls& calls) {
     expectTheRoleTakesNoLock(snap, ThreadRole::Pointer, "pointer law",
                              "pointer law: the pointer thread takes no lock");
     TEST("pointer law: the pointer thread injected the mouse, and no other thread did");
-    EXPECT(mouse.by(ThreadRole::Pointer) > 0);
-    EXPECT_EQ(mouse.total(), mouse.by(ThreadRole::Pointer));
+    EXPECT(calls.mouse.by(ThreadRole::Pointer) > 0);
+    EXPECT_EQ(calls.mouse.total(), calls.mouse.by(ThreadRole::Pointer));
+    TEST("pointer law: Protocol 7 KBM/abs-pointer/touch/pen ran exclusively on Pointer");
+    EXPECT(calls.p7Input.by(ThreadRole::Pointer) > 0);
+    EXPECT_EQ(calls.p7Input.total(), calls.p7Input.by(ThreadRole::Pointer));
+}
+
+// Live opt-in GameStream host under the lock laws: RTSP ANNOUNCE+PLAY streaming
+// via ScreenService ExternalPictureSink/ExternalSoundSink, live UDP ENet control
+// input + clipboard + ABR feedback on ThreadRole::GameStreamControl, and MPSC
+// outbound haptics.
+void runTheGameStream() {
+    using namespace satellite::gamestream;
+    using namespace satellite::screen;
+    using namespace satellite::screen::test;
+    const ScopedThreadRole role(ThreadRole::HttpClient);
+
+    g_configStore->update([](Config& cfg) {
+        cfg.allowScreen = true;
+        cfg.screenPort = 0;
+        return true;
+    });
+    ScreenHostFixture host({screenAllowedFromConfig, screenPortFromConfig});
+    host.screen.start();
+
+    GameStreamSatelliteOptions opts;
+    opts.bindHost = "127.0.0.1";
+    opts.hostName = "LockLaw-GS";
+    opts.uniqueId = "11223344556677889900aabbccddeeff";
+    opts.localIp = "127.0.0.1";
+    opts.enableMdns = false;
+    opts.useEphemeralPortsForTest = true;
+
+    GameStreamSatelliteAdapter adapter(opts, host.sessions, &host.screen, &host.log);
+    TEST("gamestream law: live GameStream host streams video/audio and services UDP control "
+         "with zero locks on hot threads");
+    EXPECT(adapter.start(0U, true));
+
+    const auto cliId = generateSelfSignedRsa2048("LockLaw-Client");
+    EXPECT(cliId.has_value());
+    if (!cliId) {
+        adapter.stop();
+        return;
+    }
+    const auto paired =
+        adapter.host().trustStore().addOrUpdateClient("gs-law-client", "Deck", cliId->certPem);
+    EXPECT(paired.has_value());
+    if (!paired) {
+        adapter.stop();
+        return;
+    }
+
+    std::atomic<uint64_t> videoPkts{0U};
+    std::atomic<uint64_t> audioPkts{0U};
+    adapter.host().videoSender().setPacketSink(
+        [](void* u, const uint8_t*, size_t len) noexcept {
+            if (len > VIDEO_RTP_HEADER_BYTES) {
+                static_cast<std::atomic<uint64_t>*>(u)->fetch_add(1U, std::memory_order_relaxed);
+            }
+        },
+        &videoPkts);
+    adapter.host().audioSender().setPacketSink(
+        [](void* u, const uint8_t*, size_t len) noexcept {
+            if (len > AUDIO_RTP_HEADER_BYTES) {
+                static_cast<std::atomic<uint64_t>*>(u)->fetch_add(1U, std::memory_order_relaxed);
+            }
+        },
+        &audioPkts);
+
+    // Launch via router (in-process HTTPS path) + negotiate RTSP ANNOUNCE + PLAY.
+    std::string testRiKeyHex;
+    testRiKeyHex.reserve(32U);
+    for (size_t i = 0U; i < 16U; ++i) {
+        static constexpr char HEX[] = "0123456789ABCDEF";
+        const auto byte = static_cast<uint8_t>(i * 0x11U);
+        testRiKeyHex.push_back(HEX[byte >> 4U]);
+        testRiKeyHex.push_back(HEX[byte & 0x0FU]);
+    }
+    GsHttpRequest launchReq;
+    launchReq.path = "/launch";
+    launchReq.remoteIp = "127.0.0.1";
+    launchReq.query = {{"appid", "1"},
+                       {"mode", "1280x720x60"},
+                       {"rikey", testRiKeyHex},
+                       {"rikeyid", "7"},
+                       {"surroundAudioInfo", "196610"}};
+    const GsHttpResponse launchResp =
+        adapter.host().httpRouter().handleHttps(launchReq, paired->certFingerprintSha256);
+    EXPECT_EQ(launchResp.statusCode, 200);
+
+    const std::string annReply =
+        adapter.host().rtspHandler().handleRequest("ANNOUNCE streamid=control/13/0 RTSP/1.0\r\n"
+                                                   "CSeq: 1\r\n"
+                                                   "Content-type: application/sdp\r\n\r\n"
+                                                   "a=x-nv-video[0].clientViewportWd:1280\r\n"
+                                                   "a=x-nv-video[0].clientViewportHt:720\r\n"
+                                                   "a=x-nv-video[0].maxFPS:60\r\n"
+                                                   "a=x-nv-vqos[0].bitStreamFormat:0\r\n"
+                                                   "a=x-ml-video.configuredBitrateKbps:15000\r\n"
+                                                   "a=x-nv-audio.surround.numChannels:2\r\n"
+                                                   "a=x-ss-general.encryptionEnabled:1\r\n");
+    EXPECT(annReply.find("200 OK") != std::string::npos);
+    const std::string playReply = adapter.host().rtspHandler().handleRequest(
+        "PLAY streamid=video/0/0 RTSP/1.0\r\nCSeq: 2\r\n\r\n");
+    EXPECT(playReply.find("200 OK") != std::string::npos);
+
+    // Exercise the live GameStreamControlServer UDP loop on ThreadRole::GameStreamControl.
+    const uint16_t ctrlPort = adapter.host().controlPort();
+    EXPECT(ctrlPort != 0U);
+    netInit();
+    const SOCKET cliSock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    EXPECT(cliSock != INVALID_SOCKET);
+    if (cliSock != INVALID_SOCKET) {
+        netSetRecvTimeoutMs(cliSock, 200U);
+        sockaddr_in dst{};
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(ctrlPort);
+        ::inet_pton(AF_INET, "127.0.0.1", &dst.sin_addr);
+
+        const auto sendUdp = [&](const uint8_t* data, size_t len) {
+            ::sendto(cliSock, reinterpret_cast<const char*>(data), static_cast<int>(len), 0,
+                     reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+        };
+
+        // 1) ENet CONNECT command (4B header + 48B CONNECT).
+        const uint32_t connectData = adapter.host().rtspHandler().setupTokens().controlConnectData;
+        std::array<uint8_t, 52> conn{};
+        satellite::writeBE16(conn.data() + 0, static_cast<uint16_t>(ENET_PEER_ID_UNALLOCATED |
+                                                                    ENET_HEADER_FLAG_SENT_TIME));
+        satellite::writeBE16(conn.data() + 2, 1U);
+        conn[4] = static_cast<uint8_t>(ENET_CMD_CONNECT | ENET_CMD_FLAG_ACKNOWLEDGE);
+        conn[5] = 0xFFU;
+        satellite::writeBE16(conn.data() + 6, 1U);
+        satellite::writeBE16(conn.data() + 8, 1U); // clientPeerId
+        satellite::writeBE32(conn.data() + 44, 0x12345678U);
+        satellite::writeBE32(conn.data() + 48, connectData);
+        sendUdp(conn.data(), conn.size());
+        EXPECT(waitUntil([&] { return adapter.host().controlSession().isEnetConnected(); }));
+
+        // 2) Encrypted control packets wrapped in ENet SEND_UNRELIABLE frames.
+        std::array<uint8_t, 16> riKey{};
+        for (size_t i = 0U; i < 16U; ++i) { riKey[i] = static_cast<uint8_t>(i * 0x11U); }
+        ControlCipher cliCipher;
+        EXPECT(cliCipher.setKey(riKey));
+        uint32_t encSeq = 1U;
+        uint16_t unrelSeq = 1U;
+        const auto sendEncryptedCtrl = [&](const uint8_t* plain, size_t plainLen) {
+            std::array<uint8_t, 512> enc{};
+            const size_t encLen = cliCipher.seal(encSeq++, 'C', ControlCipherMode::SunshineV2,
+                                                 plain, plainLen, enc.data(), enc.size());
+            if (encLen == 0U) return;
+            std::array<uint8_t, 540> enet{};
+            satellite::writeBE16(enet.data() + 0, 0U);
+            enet[2] = ENET_CMD_SEND_UNRELIABLE;
+            enet[3] = CTRL_CHANNEL_GENERIC;
+            satellite::writeBE16(enet.data() + 4, 1U);
+            satellite::writeBE16(enet.data() + 6, unrelSeq++);
+            satellite::writeBE16(enet.data() + 8, static_cast<uint16_t>(encLen));
+            std::memcpy(enet.data() + 10, enc.data(), encLen);
+            sendUdp(enet.data(), 10U + encLen);
+        };
+
+        const auto sendInput = [&](uint32_t inputType, const uint8_t* body, size_t bodyLen) {
+            std::array<uint8_t, 128> pkt{};
+            const size_t dataSize = 4U + bodyLen;
+            satellite::writeLE16(pkt.data() + 0, PKT_INPUT_DATA);
+            satellite::writeLE16(pkt.data() + 2, static_cast<uint16_t>(4U + dataSize));
+            satellite::writeBE32(pkt.data() + 4, static_cast<uint32_t>(dataSize));
+            satellite::writeLE32(pkt.data() + 8, inputType);
+            if (bodyLen > 0U) { std::memcpy(pkt.data() + 12, body, bodyLen); }
+            sendEncryptedCtrl(pkt.data(), 12U + bodyLen);
+        };
+
+        // Controller arrival + gamepad + KBM + mouse + clipboard + periodic ping + FEC status.
+        std::array<uint8_t, 8> arrival{};
+        arrival[0] = 0U;
+        arrival[1] = 2U;
+        arrival[2] = 0x40U;
+        sendInput(INPUT_CONTROLLER_ARRIVAL, arrival.data(), arrival.size());
+
+        std::array<uint8_t, 26> padBody{};
+        satellite::writeLE16(padBody.data() + 4, 1U);
+        satellite::writeLE16(padBody.data() + 8, 0x1001U);
+        sendInput(INPUT_CONTROLLER_MULTI, padBody.data(), padBody.size());
+
+        std::array<uint8_t, 4> keyBody{0U, 0x20U, 0U, 0U};
+        sendInput(INPUT_KEYBOARD_DOWN, keyBody.data(), keyBody.size());
+
+        const std::array<uint8_t, 2> textBody{'g', 's'};
+        sendInput(INPUT_UTF8_TEXT, textBody.data(), textBody.size());
+
+        std::array<uint8_t, 4> relBody{};
+        satellite::writeBE16(relBody.data() + 0, 5U);
+        satellite::writeBE16(relBody.data() + 2, static_cast<uint16_t>(int16_t{-3}));
+        sendInput(INPUT_MOUSE_MOVE_REL, relBody.data(), relBody.size());
+
+        const std::array<uint8_t, 4> clipBody{'t', 'e', 's', 't'};
+        sendInput(INPUT_CLIPBOARD_SET, clipBody.data(), clipBody.size());
+
+        std::array<uint8_t, 4> pingPkt{};
+        satellite::writeLE16(pingPkt.data() + 0, PKT_PERIODIC_PING);
+        satellite::writeLE16(pingPkt.data() + 2, 0U);
+        sendEncryptedCtrl(pingPkt.data(), pingPkt.size());
+
+        std::array<uint8_t, 25> fecPkt{};
+        satellite::writeLE16(fecPkt.data() + 0, PKT_FRAME_FEC_STATUS);
+        satellite::writeLE16(fecPkt.data() + 2, 21U);
+        satellite::writeLE32(fecPkt.data() + 4, 1U);
+        satellite::writeLE16(fecPkt.data() + 14, 10U);
+        satellite::writeLE16(fecPkt.data() + 18, 10U);
+        sendEncryptedCtrl(fecPkt.data(), fecPkt.size());
+
+        // Exercise concurrent MPSC outbound feedback + wake pipe.
+        EXPECT(adapter.host().pushRumble(RumbleFeedback{0U, 10000U, 5000U}));
+        EXPECT(adapter.host().pushRgbLed(RgbLedFeedback{0U, 10U, 20U, 30U}));
+        EXPECT(adapter.host().pushPlayerLeds(PlayerLedsFeedback{0U, 0x03U}));
+
+        EXPECT(waitUntil([&] {
+            return adapter.host().controlSession().pingCount() >= 1U &&
+                   videoPkts.load(std::memory_order_relaxed) >= 2U &&
+                   audioPkts.load(std::memory_order_relaxed) >= 4U;
+        }));
+        closesocket(cliSock);
+    }
+
+    adapter.host().videoSender().setPacketSink(nullptr, nullptr);
+    adapter.host().audioSender().setPacketSink(nullptr, nullptr);
+    adapter.stop();
+    host.screen.stop();
+}
+
+void checkTheGameStreamLaw(const lockstats::Snapshot& snap) {
+    expectTheRoleTakesNoLock(snap, ThreadRole::GameStreamControl, "gamestream law",
+                             "gamestream law: the GameStream control loop takes no lock");
 }
 
 #ifdef __APPLE__
@@ -2307,6 +2688,7 @@ int main() {
         runTheServiceOnTheMockBackend(watch, sandbox, calls);
         runTheScreen();
         runTheCastSender();
+        runTheGameStream();
 #ifdef __APPLE__
         runTheMacPicturePipeline();
         runTheMacSoundPipeline();
@@ -2336,12 +2718,13 @@ int main() {
         checkTheOrderLaw(snap);
         checkTheDashboardLaw(snap);
         checkTheLoggerLaw(snap);
-        checkThePointerLaw(snap, calls.mouse);
+        checkThePointerLaw(snap, calls);
         checkTheMicLaw(snap, calls.mic);
         checkTheAudioWorkerLaw(snap);
         checkTheClientTxLaw(snap);
         checkTheScreenLaw(snap);
         checkTheCastLaw(snap);
+        checkTheGameStreamLaw(snap);
 #ifdef _WIN32
         checkTheTrayLaw();
 #endif

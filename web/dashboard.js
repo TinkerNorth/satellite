@@ -497,6 +497,24 @@ function initDashboard() {
         if (pin && pin !== '-') copyTextWithFeedback(pin, t('pin.copied'));
       });
     }
+    const pairWindowBtn = document.getElementById('btn-pair-window');
+    if (pairWindowBtn) {
+      pairWindowBtn.addEventListener('click', async () => {
+        const isOpen = !!(lastPinState && lastPinState.windowOpen);
+        const digitsSel = document.getElementById('pin-digits');
+        const digits = digitsSel ? parseInt(digitsSel.value, 10) || 4 : 4;
+        const payload = isOpen ? { close: true } : { digits };
+        const res = await apiPostQuiet('/api/pair/window', payload, 5000);
+        if (res.ok && res.data) updatePinPanel(res.data);
+      });
+    }
+    const copyQrBtn = document.getElementById('btn-copy-qr');
+    if (copyQrBtn) {
+      copyQrBtn.addEventListener('click', () => {
+        const uri = lastPinState && lastPinState.qrUri ? lastPinState.qrUri : '';
+        if (uri) copyTextWithFeedback(uri, t('pin.qr.copied'));
+      });
+    }
     const copyLanBtn = document.getElementById('btn-copy-lan');
     if (copyLanBtn) {
       copyLanBtn.addEventListener('click', () => {
@@ -893,14 +911,33 @@ function updatePinPanel(s) {
   const cur = document.getElementById('pin-current');
   const prev = document.getElementById('pin-previous');
   const copyBtn = document.getElementById('btn-copy-pin');
+  const winBtn = document.getElementById('btn-pair-window');
+  const qrRow = document.getElementById('pin-qr-row');
+  const qrUri = document.getElementById('pin-qr-uri');
+  const windowOpen = !!(s && s.windowOpen);
   const hasPin = !!(s && s.currentPin);
   patchText(cur, hasPin ? s.currentPin : '-');
   if (copyBtn && copyBtn.disabled !== !hasPin) copyBtn.disabled = !hasPin;
   patchText(prev, (s && s.previousPin) ? s.previousPin : '-');
+  if (winBtn) patchText(winBtn, windowOpen ? t('pin.window.close') : t('pin.window.open'));
+  if (qrRow && qrUri) {
+    const uri = (windowOpen && s && s.qrUri) ? s.qrUri : '';
+    qrRow.hidden = !uri;
+    patchText(qrUri, uri);
+  }
   const hint = document.getElementById('pin-hint');
   if (!hint) return;
   if (s && s.state === 'paired') {
     patchText(hint, t('pin.hint.paired'));
+    return;
+  }
+  if (s && s.state === 'burned') {
+    const wait = Math.max(0, parseInt(s.retryAfterSec, 10) || 0);
+    patchText(hint, t('pin.hint.burned', [String(wait)]));
+    return;
+  }
+  if (!windowOpen) {
+    patchText(hint, t('pin.hint.closed'));
     return;
   }
   const secs = Math.max(0, parseInt(s && s.secondsRemaining, 10) || 0);

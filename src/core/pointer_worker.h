@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <thread>
 
@@ -20,12 +21,30 @@ inline constexpr size_t POINTER_FRAME_CAPACITY = 256;
 inline constexpr size_t POINTER_COMMAND_CAPACITY = 256;
 
 struct PointerFrame {
+    enum class Kind : uint8_t {
+        Touchpad,
+        RawRel,
+        AbsPointer,
+        Keyboard,
+        ReleaseAllKeys,
+        Text,
+        Touch,
+        Pen,
+    };
+    Kind kind = Kind::Touchpad;
     uint32_t serial = 0;
     uint32_t stamp = 0;
     int slot = -1;
     uint32_t row = 0;
     bool sessionScoped = false;
+    bool rawRelative = false;
     TouchpadReport report{};
+    PointerRelReport rawRel{};
+    PointerAbsReport abs{};
+    KeyboardReport keyboard{};
+    TextReport text{};
+    TouchReport touch{};
+    PenReport pen{};
 };
 
 struct PointerCommand {
@@ -49,6 +68,7 @@ struct PointerMotion {
     int dx = 0;
     int dy = 0;
     int wheel = 0;
+    int wheelH = 0;
     MouseButtons buttons;
     bool buttonsChanged = false;
 };
@@ -95,13 +115,25 @@ class PointerWorker {
         std::chrono::steady_clock::time_point refusedNotifiedAt{};
     };
 
+    struct PendingSubmit {
+        bool active = false;
+        int dx = 0;
+        int dy = 0;
+        int wheel = 0;
+        int wheelH = 0;
+        int slot = -1;
+        uint32_t row = 0;
+        bool hadChange = false;
+    };
+
     void run();
     bool hasWork() const;
     bool drainCommands();
-    void process(const PointerFrame& frame);
+    void process(const PointerFrame& frame, PendingSubmit& pending);
+    void flushPending(PendingSubmit& pending);
     void apply(const PointerCommand& command);
     void releaseAllButtons();
-    bool submit(int dx, int dy, int wheel);
+    bool submit(int dx, int dy, int wheel, int wheelH = 0);
     void record(int slot, uint32_t row, bool ok);
     bool sendPointerRefused(int slot, uint32_t row, uint8_t state);
     Session& session(int slot, uint32_t row);
@@ -113,8 +145,12 @@ class PointerWorker {
     RxEpoch* rx_ = nullptr;
     IClientPort* client_ = nullptr;
     MouseAllowedFn mouseAllowed_;
-    satellite::SpscRing<PointerFrame, POINTER_FRAME_CAPACITY> frames_;
-    satellite::MpscQueue<PointerCommand, POINTER_COMMAND_CAPACITY> commands_;
+    using FrameRing = satellite::SpscRing<PointerFrame, POINTER_FRAME_CAPACITY>;
+    using CommandQueue = satellite::MpscQueue<PointerCommand, POINTER_COMMAND_CAPACITY>;
+    // Allocated once on cold construction to keep SessionService compact on 1 MB
+    // Windows thread stacks while remaining strictly zero-alloc on the hot path.
+    std::unique_ptr<FrameRing> frames_{std::make_unique<FrameRing>()};
+    std::unique_ptr<CommandQueue> commands_{std::make_unique<CommandQueue>()};
     // Wait-free overflow flags so post() never spin-yields under service.state
     // even if the MPSC command ring is momentarily saturated.
     std::atomic<bool> overflowReleaseAll_{false};

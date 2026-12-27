@@ -301,14 +301,25 @@ int main() {
             if (res) EXPECT_EQ(jsonInt(parseJson(res->body), "protocolVersion"), 5L);
         }
         {
-            TEST("a protocol-7 offer gets 409 naming [1, 6]");
+            TEST("a protocol-8 offer gets 409 naming [1, 7]");
             auto res =
-                cli.Put("/api/connections", auth, R"({"protocolVersion":7})", "application/json");
+                cli.Put("/api/connections", auth, R"({"protocolVersion":8})", "application/json");
             EXPECT(res && res->status == 409);
             if (res) {
                 Json j = parseJson(res->body);
-                EXPECT_EQ(jsonInt(j, "supported"), 6L);
+                EXPECT_EQ(jsonInt(j, "supported"), 7L);
                 EXPECT_EQ(jsonInt(j, "supportedMin"), 1L);
+            }
+        }
+        {
+            TEST("a protocol-6 offer settles at 6 with an 8-byte (16-hex) sessionSalt");
+            auto res =
+                cli.Put("/api/connections", auth, R"({"protocolVersion":6})", "application/json");
+            EXPECT(res && res->status == 200);
+            if (res) {
+                Json j = parseJson(res->body);
+                EXPECT_EQ(jsonInt(j, "protocolVersion"), 6L);
+                EXPECT(isHex(jsonStr(j, "sessionSalt"), size_t{SESSION_SALT_SIZE} * 2));
             }
         }
         {
@@ -346,7 +357,7 @@ int main() {
                 connId = jsonStr(j, "connectionId");
                 EXPECT_EQ(connId.rfind("conn_", 0), size_t{0});
                 EXPECT(isHex(jsonStr(j, "token"), 8));
-                EXPECT(isHex(jsonStr(j, "sessionSalt"), size_t{SESSION_SALT_SIZE} * 2));
+                EXPECT(isHex(jsonStr(j, "sessionSalt"), size_t{SESSION_SALT_SIZE_V7} * 2));
                 EXPECT_EQ(jsonInt(j, "protocolVersion"), static_cast<long>(PROTOCOL_VERSION));
                 EXPECT_EQ(jsonInt(j, "maxControllers"), static_cast<long>(MAX_BACKEND_CONTROLLERS));
                 EXPECT(j.contains("controllers") && j["controllers"].is_array() &&
@@ -764,24 +775,42 @@ int main() {
             }
         }
         {
-            TEST("POST /api/pair with a wrong PIN: ok:false invalid/expired");
-            std::string wrong = wrongPinFor(pins.snapshot());
-            auto res =
-                cli.Post("/api/pair",
-                         std::string(R"({"protocolVersion":2,"deviceId":"dev-a-wrong","pin":")") +
-                             wrong + R"("})",
-                         "application/json");
+            TEST("POST /api/pair when window is closed: ok:false invalid/expired");
+            auto res = cli.Post("/api/pair",
+                                R"({"protocolVersion":2,"deviceId":"dev-a-closed","pin":"1234"})",
+                                "application/json");
             EXPECT(res && res->status == 200);
             if (res) {
                 Json j = parseJson(res->body);
                 EXPECT_EQ(jsonBool(j, "ok"), false);
                 EXPECT_EQ(jsonStr(j, "error"), std::string("invalid or expired PIN"));
             }
+            EXPECT_EQ(storedKeyHex("dev-a-closed"), std::string(""));
+        }
+        {
+            TEST("POST /api/pair with a wrong PIN while window is open: 429 pinBurned + backoff");
+            pins.openWindow(4);
+            std::string wrong = wrongPinFor(pins.snapshot());
+            auto res =
+                cli.Post("/api/pair",
+                         std::string(R"({"protocolVersion":2,"deviceId":"dev-a-wrong","pin":")") +
+                             wrong + R"("})",
+                         "application/json");
+            EXPECT(res && res->status == 429);
+            if (res) {
+                Json j = parseJson(res->body);
+                EXPECT_EQ(jsonBool(j, "ok"), false);
+                EXPECT_EQ(jsonStr(j, "error"), std::string("pinBurned"));
+                EXPECT(jsonInt(j, "retryAfterSec") >= 2);
+            }
             EXPECT_EQ(storedKeyHex("dev-a-wrong"), std::string(""));
+            EXPECT(!pins.isWindowOpen());
+            pins.backdateClockForTest(120); // clear backoff for subsequent cases
         }
         std::string pinPairedKeyHex;
         {
             TEST("path A: correct server PIN pairs and returns a random sharedKey");
+            pins.openWindow(4);
             std::string pin = pins.snapshot().currentPin;
             auto res = cli.Post(
                 "/api/pair",
@@ -804,6 +833,7 @@ int main() {
             TEST("path A with a client X25519 key: X25519-derived, key never on the wire");
             uint8_t clientPk[32], clientSk[32];
             crypto_kx_keypair(clientPk, clientSk);
+            pins.openWindow(4);
             std::string pin = pins.snapshot().currentPin;
             auto res =
                 cli.Post("/api/pair",
@@ -827,6 +857,7 @@ int main() {
         }
         {
             TEST("path A with an unusable client key: rejected, nothing persisted");
+            pins.openWindow(4);
             std::string pin = pins.snapshot().currentPin;
             auto res =
                 cli.Post("/api/pair",
@@ -846,6 +877,75 @@ int main() {
             EXPECT(pins.verify(pin)); // still valid; consumed here by the assertion
         }
         {
+            TEST("Protocol 7 QR secret pairing derives X25519 key and consumes the window");
+            uint8_t clientPk[32], clientSk[32];
+            crypto_kx_keypair(clientPk, clientSk);
+            const PinSnapshot snap = pins.openWindow(6);
+            EXPECT_EQ(snap.qrSecret.size(), size_t{32});
+            auto res = cli.Post(
+                "/api/pair",
+                std::string(R"({"protocolVersion":7,"deviceId":"dev-v7-qr","deviceName":"QR",)"
+                            R"("qrSecret":")") +
+                    snap.qrSecret + R"(","publicKey":")" + hexEncode(clientPk, 32) + R"("})",
+                "application/json");
+            EXPECT(res && res->status == 200);
+            if (res) {
+                Json j = parseJson(res->body);
+                EXPECT_EQ(jsonBool(j, "ok"), true);
+                EXPECT_EQ(jsonInt(j, "protocolVersion"), 7L);
+                uint8_t serverPk[32], rx[32], tx[32];
+                EXPECT(hexDecode(jsonStr(j, "serverPublicKey"), serverPk, 32));
+                EXPECT(crypto_kx_client_session_keys(rx, tx, clientPk, clientSk, serverPk) == 0);
+                EXPECT_EQ(storedKeyHex("dev-v7-qr"), hexEncode(tx, 32));
+            }
+            EXPECT(!pins.isWindowOpen());
+        }
+        {
+            TEST("Protocol 7 SPAKE2+ pairing agrees on shared key over channel binding");
+            const PinSnapshot snap = pins.openWindow(6);
+            std::string clientStateHex, msg1Hex;
+            EXPECT(pakeSpake2PlusClientInit(snap.currentPin, "", clientStateHex, msg1Hex));
+            auto res = cli.Post(
+                "/api/pair",
+                std::string(R"({"protocolVersion":7,"deviceId":"dev-v7-pake","deviceName":"PAKE",)"
+                            R"("pake":{"suite":"spake2plus-x25519","msg1":")") +
+                    msg1Hex + R"("}})",
+                "application/json");
+            EXPECT(res && res->status == 200);
+            if (res) {
+                Json j = parseJson(res->body);
+                EXPECT_EQ(jsonBool(j, "ok"), true);
+                EXPECT(j.contains("pake"));
+                std::string clientDerived;
+                EXPECT(pakeSpake2PlusClientFinish(snap.currentPin, "", clientStateHex,
+                                                  jsonStr(j["pake"], "msg2"),
+                                                  jsonStr(j["pake"], "confirm"), clientDerived));
+                EXPECT_EQ(storedKeyHex("dev-v7-pake"), clientDerived);
+            }
+        }
+        {
+            TEST("GET /api/host: compact unauthenticated LAN auto-probe response");
+            auto res = cli.Get("/api/host");
+            EXPECT(res && res->status == 200);
+            if (res) {
+                EXPECT(res->body.size() < 400);
+                Json j = parseJson(res->body);
+                EXPECT_EQ(jsonStr(j, "software"), std::string("satellite"));
+                EXPECT_EQ(jsonInt(j, "protocolVersion"), static_cast<long>(PROTOCOL_VERSION));
+                EXPECT_EQ(jsonStr(j, "machineId").size(), size_t{32});
+                EXPECT(j.contains("gamestreamHost"));
+            }
+        }
+        {
+            TEST("POST /api/host/sleep: 403 REMOTE_SLEEP_DISABLED when allowRemoteSleep is off");
+            auto res = cli.Post("/api/host/sleep", auth, "{}", "application/json");
+            EXPECT(res && res->status == 403);
+            if (res) {
+                Json j = parseJson(res->body);
+                EXPECT_EQ(jsonStr(j, "code"), std::string("REMOTE_SLEEP_DISABLED"));
+            }
+        }
+        {
             TEST("POST /api/pair beyond the range: 409 before any PIN check");
             auto res = cli.Post("/api/pair", R"({"deviceId":"dev-v9","pin":"0000",
                                 "protocolVersion":9})",
@@ -857,12 +957,10 @@ int main() {
             }
         }
         {
-            TEST("POST /api/pair from a v1 client is serviced (wrong PIN classified, not 409)");
-            std::string wrong = wrongPinFor(pins.snapshot());
-            auto res = cli.Post("/api/pair",
-                                std::string(R"({"protocolVersion":1,"deviceId":"dev-v1","pin":")") +
-                                    wrong + R"("})",
-                                "application/json");
+            TEST("POST /api/pair from a v1 client is serviced (closed/wrong PIN, not 409)");
+            auto res =
+                cli.Post("/api/pair", R"({"protocolVersion":1,"deviceId":"dev-v1","pin":"0000"})",
+                         "application/json");
             EXPECT(res && res->status == 200);
             if (res) EXPECT_EQ(jsonBool(parseJson(res->body), "ok"), false);
         }
@@ -1176,7 +1274,7 @@ int main() {
                 EXPECT(has(now, R"("screen":{"granted":true})"));
                 EXPECT_EQ(jsonInt(parseJson(now), "epoch"), epoch + 1);
                 auto caps = screenCli.Get("/api/server/capabilities");
-                EXPECT(caps && has(caps->body, R"("screen":{"supported":true,"available":true})"));
+                EXPECT(caps && has(caps->body, R"("screen":{"supported":true,"available":true)"));
                 auto catalog = screenCli.Get("/api/catalog");
                 EXPECT(catalog && has(catalog->body, R"("screen":{"supported":true})"));
 

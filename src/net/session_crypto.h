@@ -18,6 +18,10 @@ void deriveSessionKey(const uint8_t pairingKey[CRYPTO_KEY_SIZE],
                       const uint8_t sessionSalt[SESSION_SALT_SIZE], uint32_t token,
                       uint8_t outSessionKey[CRYPTO_KEY_SIZE]);
 
+// Variable-length salt variant (8 bytes for protocol 1..6, 32 bytes for protocol >= 7).
+void deriveSessionKeyEx(const uint8_t pairingKey[CRYPTO_KEY_SIZE], const uint8_t* sessionSalt,
+                        size_t saltLen, uint32_t token, uint8_t outSessionKey[CRYPTO_KEY_SIZE]);
+
 // hex( HMAC-SHA256( pairingKey, "satellite-proof:" + deviceId ) ).
 std::string computeHmacProof(const uint8_t pairingKey[CRYPTO_KEY_SIZE],
                              const std::string& deviceId);

@@ -37,6 +37,7 @@
   --dish-dim-background: #000000;
   --dish-dim-text: #8f8a80;
   --dish-dim-card: #0a0e1c;
+  --dish-picture-ground: #000000;
   --dish-pad-face-green: #7db82a;
   --dish-pad-face-red: #e8492f;
   --dish-pad-face-blue: #1e9bea;
@@ -112,6 +113,7 @@
   --dish-dim-background: #000000;
   --dish-dim-text: #8f8a80;
   --dish-dim-card: #0a0e1c;
+  --dish-picture-ground: #000000;
   --dish-pad-face-green: #7db82a;
   --dish-pad-face-red: #e8492f;
   --dish-pad-face-blue: #1e9bea;
@@ -188,6 +190,7 @@
     --dish-dim-background: #000000;
     --dish-dim-text: #8f8a80;
     --dish-dim-card: #0a0e1c;
+    --dish-picture-ground: #000000;
     --dish-pad-face-green: #7db82a;
     --dish-pad-face-red: #e8492f;
     --dish-pad-face-blue: #1e9bea;
@@ -303,7 +306,11 @@
   --dish-radius-web-panel: 16px;
   --dish-size-target-ios: 44px;
   --dish-size-target-android: 48px;
+  --dish-size-target-tvos: 66px;
   --dish-size-target-pointer: 32px;
+  --dish-size-tv-focus-ring: 3px;
+  --dish-size-handheld-nav-bar: 48px;
+  --dish-size-handheld-prompt-bar: 36px;
   --dish-size-row-pointer: 44px;
   --dish-size-status-dot: 8px;
   --dish-size-glyph-sm: 16px;
@@ -331,6 +338,12 @@
   --dish-layout-desktop-card-width: 340px;
   --dish-layout-setup-column: 600px;
   --dish-layout-floating-bar-max-width: 520px;
+  --dish-layout-tv-safe-x-apple: 90px;
+  --dish-layout-tv-safe-y-apple: 60px;
+  --dish-layout-tv-safe-x-android: 48px;
+  --dish-layout-tv-safe-y-android: 27px;
+  --dish-layout-tv-drawer-width: 380px;
+  --dish-layout-handheld-drawer-width: 340px;
   --dish-layout-satellite-rail-width: 360px;
   --dish-layout-web-max-wide: 1080px;
   --dish-duration-instant: 80ms;
@@ -348,4 +361,6 @@
   --dish-opacity-dragged: 0.16;
   --dish-opacity-disabled: 0.38;
   --dish-scale-press: 0.97;
+  --dish-scale-tv-focus: 1.07;
+  --dish-scale-handheld-focus: 1.04;
 }

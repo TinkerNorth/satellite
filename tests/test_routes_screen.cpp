@@ -147,9 +147,11 @@ struct Phone {
                 {"Accept-Language", language}};
     }
     Json connect() {
-        const Answer answer = read(pc.client.client().Put(
-            "/api/connections", auth(), R"({"protocolVersion":6,"hostFeatures":{"screen":true}})",
-            JSON_TYPE));
+        const Answer answer = read(pc.client.client().Put("/api/connections", auth(),
+                                                          std::string(R"({"protocolVersion":)") +
+                                                              std::to_string(PROTOCOL_VERSION) +
+                                                              R"(,"hostFeatures":{"screen":true}})",
+                                                          JSON_TYPE));
         connection = jsonStr(answer.json, "connectionId");
         return jsonObject(jsonObject(answer.json, "hostFeatures"), "screen");
     }
@@ -284,8 +286,12 @@ void testTheDocument() {
     Pc pc;
     Phone phone(pc, "a");
     const std::string idle = phone.get().body;
-    EXPECT(
-        has(idle, R"("apps":[{"id":"desktop","kind":"desktop","name":"Desktop","running":true}])"));
+    EXPECT(has(idle, R"("apps":[{"id":"desktop","kind":"desktop","name":"Desktop","running":true,)"
+                     R"("source":"system","category":"desktop","steamAppId":null,)"
+                     R"("hasArt":false,"artEtag":null,"closable":false,)"
+                     R"("sessionModeHint":"desktop"}])"));
+    EXPECT(has(idle, R"("sessionMode":"desktop")"));
+    EXPECT(has(idle, R"("onGameExit":"stop")"));
     EXPECT(has(idle, R"("app":null,"video":{"on":"none"},)"
                      R"("audio":{"on":"none","route":"picture"},"ended":null)"));
     const std::map<std::string, std::string> names = {{"bs", "Radna površina"},
@@ -302,15 +308,17 @@ void testTheDocument() {
     EXPECT_EQ(playing.status, 200);
     EXPECT(has(playing.body, R"("app":{"id":"desktop","state":"running"})"));
     EXPECT(has(playing.body, R"("video":{"on":"self"},"audio":{"on":"self","route":"picture"})"));
-    EXPECT(has(playing.body, R"("aead":"chacha20poly1305",)"
-                             R"("video":{"codec":"h264","width":1280,"height":720,"fps":60,)"
-                             R"("hdr":"sdr","bitDepth":8,"colorSpace":"bt709",)"
-                             R"("displayMode":"physical_mirror","virtualRefreshHz":60,)"
-                             R"("cursorChannel":false},)"
-                             R"("audio":{"codec":"opus","channels":2,"sampleRate":48000,)"
-                             R"("frameUs":5000,"soundStrategy":"loopback_shared"},)"
-                             R"("reportEveryFrames":1,"maxFrameBytes":4194304,)"
-                             R"("captureStrategy":"mirror","telemetry":{)"));
+    EXPECT(has(playing.body,
+               R"("aead":"chacha20poly1305",)"
+               R"("video":{"codec":"h264","chroma":"420","width":1280,"height":720,"fps":60,)"
+               R"("hdr":"sdr","bitDepth":8,"colorSpace":"bt709",)"
+               R"("displayMode":"physical_mirror","virtualRefreshHz":60,)"
+               R"("cursorChannel":false,"fecMode":"gf8"},)"
+               R"("audio":{"codec":"opus","channels":2,"channelLayout":"2.0",)"
+               R"("sampleRate":48000,)"
+               R"("frameUs":5000,"soundStrategy":"loopback_shared"},)"
+               R"("reportEveryFrames":1,"maxFrameBytes":4194304,)"
+               R"("captureStrategy":"mirror","telemetry":{)"));
     const Json stream = jsonObject(playing.json, "stream");
     EXPECT_EQ(jsonInt(stream, "port"), static_cast<long>(pc.host.socket.port()));
     EXPECT_EQ(jsonStr(stream, "salt").size(), size_t{32});
@@ -332,6 +340,16 @@ void testTheDocument() {
     const Answer stopped = phone.stop();
     EXPECT(has(stopped.body, R"("ended":null)"));
     EXPECT(phone.wasTold(EndReason::Stopped));
+
+    TEST("GET /api/screen/library: returns ETag-cached library and 404 for missing art");
+    const Answer lib = phone.get("/api/screen/library");
+    EXPECT_EQ(lib.status, 200);
+    EXPECT(lib.json.contains("epoch"));
+    EXPECT(lib.json.contains("apps") && lib.json["apps"].is_array());
+    const Answer noArt = phone.get("/api/screen/apps/desktop/art");
+    EXPECT_EQ(noArt.status, 404);
+    const Answer noArtAlias = phone.get("/api/screen/apps/desktop/artwork");
+    EXPECT_EQ(noArtAlias.status, 404);
 
     TEST("no Cast device is found, and none is searched for");
     EXPECT_EQ(phone.get("/api/screen/targets").body,
@@ -456,7 +474,10 @@ void testClosingAnApp() {
     play.replace(play.find("desktop"), 7, "dev:editor");
     EXPECT_EQ(phone.ask(play).status, 200);
     EXPECT(phone.sees());
-    const std::string entry = R"({"id":"dev:editor","kind":"dev","name":"Editor","running":true)";
+    const std::string entry =
+        R"({"id":"dev:editor","kind":"dev","name":"Editor","running":true,)"
+        R"("source":"system","category":"launcher","steamAppId":null,)"
+        R"("hasArt":false,"artEtag":null,"closable":true,"sessionModeHint":"game")";
     EXPECT(has(phone.get().body, entry + "}")); // left out while it is not closing
     const Answer closing = phone.close("dev:editor");
     EXPECT_EQ(closing.status, 200);
@@ -480,8 +501,10 @@ void testClosingAnApp() {
     TEST("immediate close refusal surfaces closeState stillRunning for Force close escalation");
     pc.host.apps.closeResult = AppCloseAttempt::Refused;
     EXPECT_EQ(phone.close("dev:editor", "?force=1").status, 200);
-    EXPECT(waitUntil(
-        [&] { return has(phone.get().body, entry + R"(,"closeState":"stillRunning"})"); }));
+    EXPECT(waitUntil([&] {
+        return has(phone.get().body,
+                   entry + R"(,"closeState":"stillRunning","stillRunning":true})");
+    }));
     pc.host.apps.closeResult = AppCloseAttempt::Requested;
 
     TEST("an app that does not run: 200, and nothing changes");
@@ -762,6 +785,7 @@ void testEveryDoor() {
 
     TEST("a pairing anew with the PC's PIN ends it");
     EXPECT(phone.shows());
+    pc.pins.openWindow(4);
     takeKey(read(cli.Post("/api/pair",
                           pairBody + R"("pin":")" + pc.pins.snapshot().currentPin + R"("})",
                           JSON_TYPE)));
@@ -790,9 +814,12 @@ void testEveryDoor() {
     TEST("a session replaced without the screen ends it");
     EXPECT(waitUntil([&] { return jsonBool(phone.connect(), "granted"); }));
     EXPECT(phone.shows());
-    EXPECT_EQ(read(cli.Put("/api/connections", phone.auth(), R"({"protocolVersion":6})", JSON_TYPE))
-                  .status,
-              200);
+    EXPECT_EQ(
+        read(cli.Put("/api/connections", phone.auth(),
+                     std::string(R"({"protocolVersion":)") + std::to_string(PROTOCOL_VERSION) + "}",
+                     JSON_TYPE))
+            .status,
+        200);
     ends(EndReason::SessionClosed);
 
     TEST("the program's end ends it");
@@ -821,7 +848,8 @@ void testAppsStayPrivate() {
     }
     for (const char* path : {"/api/debug", "/api/diagnostics", "/api/logs"}) {
         const std::string body = pc.adminGet(path).body;
-        EXPECT(!has(body, "canary") && !has(body, "Canary"));
+        EXPECT_TELLING(!has(body, "canary") && !has(body, "Canary"),
+                       std::string(path) + " leaked canary: " + body.substr(0, 600));
     }
     EXPECT(!pc.host.log.has("anary"));
 
@@ -875,10 +903,11 @@ void testTheOperator() {
     EXPECT(jsonBool(view.json, "allowScreen") && jsonBool(view.json, "available"));
     EXPECT(has(view.body, R"("deviceId":"canary-device")"));
     const std::string viewerSaltHex = hexEncode(phone.salt.data(), phone.salt.size());
-    EXPECT(has(view.body, R"("video":{"codec":"h264","width":1280,"height":720,"fps":60,)"
-                          R"("hdr":"sdr","bitDepth":8,"colorSpace":"bt709",)"
-                          R"("displayMode":"physical_mirror","virtualRefreshHz":60,)"
-                          R"("cursorChannel":false})"));
+    EXPECT(has(view.body,
+               R"("video":{"codec":"h264","chroma":"420","width":1280,"height":720,"fps":60,)"
+               R"("hdr":"sdr","bitDepth":8,"colorSpace":"bt709",)"
+               R"("displayMode":"physical_mirror","virtualRefreshHz":60,)"
+               R"("cursorChannel":false,"fecMode":"gf8"})"));
     EXPECT(has(view.body, R"("app":{"id":"desktop","state":"running"})"));
     const std::string place = R"("on":"device","name":"Phone of canary-device",)"
                               R"("deviceId":"canary-device")";

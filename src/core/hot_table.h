@@ -24,6 +24,8 @@ inline constexpr size_t HOT_NAME_BYTES = HOT_NAME_WORDS * sizeof(uint64_t);
 inline constexpr uint32_t HOT_SESSION_MOUSE = 0x00010000u;
 inline constexpr uint32_t HOT_SESSION_V5_POINTER = 0x00020000u;
 inline constexpr uint32_t HOT_SESSION_SCREEN = 0x00040000u;
+inline constexpr uint32_t HOT_SESSION_KEYBOARD = 0x00080000u;
+inline constexpr uint32_t HOT_SESSION_CLIPBOARD = 0x00100000u;
 
 inline constexpr uint32_t hotCtrlWord(bool active, uint32_t serial) {
     return active ? HOT_CTRL_ACTIVE | (serial & HOT_CTRL_SERIAL_MASK) : 0u;
@@ -41,9 +43,12 @@ inline constexpr uint8_t hotPadType(uint32_t info) { return static_cast<uint8_t>
 inline constexpr uint8_t hotPadMode(uint32_t info) { return static_cast<uint8_t>(info >> 24U); }
 
 inline constexpr uint32_t hotSessionWord(uint16_t epoch, bool mouseGranted, bool v5Pointer = false,
-                                         bool screenGranted = false) {
+                                         bool screenGranted = false, bool keyboardGranted = false,
+                                         bool clipboardGranted = false) {
     return static_cast<uint32_t>(epoch) | (mouseGranted ? HOT_SESSION_MOUSE : 0u) |
-           (v5Pointer ? HOT_SESSION_V5_POINTER : 0u) | (screenGranted ? HOT_SESSION_SCREEN : 0u);
+           (v5Pointer ? HOT_SESSION_V5_POINTER : 0u) | (screenGranted ? HOT_SESSION_SCREEN : 0u) |
+           (keyboardGranted ? HOT_SESSION_KEYBOARD : 0u) |
+           (clipboardGranted ? HOT_SESSION_CLIPBOARD : 0u);
 }
 
 inline constexpr uint16_t hotSessionEpoch(uint32_t word) { return static_cast<uint16_t>(word); }
@@ -55,6 +60,14 @@ inline constexpr bool hotSessionV5Pointer(uint32_t word) {
 }
 
 inline constexpr bool hotSessionScreen(uint32_t word) { return (word & HOT_SESSION_SCREEN) != 0; }
+
+inline constexpr bool hotSessionKeyboard(uint32_t word) {
+    return (word & HOT_SESSION_KEYBOARD) != 0;
+}
+
+inline constexpr bool hotSessionClipboard(uint32_t word) {
+    return (word & HOT_SESSION_CLIPBOARD) != 0;
+}
 
 inline constexpr uint32_t hotPadOwner(int slot, uint8_t ctrlIdx) {
     return (static_cast<uint32_t>(slot + 1) << 8U) | ctrlIdx;
@@ -225,7 +238,7 @@ struct alignas(HOT_CACHE_LINE) RxPad {
     uint32_t ownFlags = 0;
     int64_t micWindowStart = 0;
     uint16_t micPacketsInWindow = 0;
-    std::byte linePad_[46]{};
+    std::byte linePad_[38]{};
 
     void beginWrite() {
         seq.store(seq.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
@@ -262,11 +275,17 @@ inline constexpr size_t RX_RECEIVE_PARTICIPANT = 0;
 inline constexpr size_t RX_MIC_PARTICIPANT = 1;
 inline constexpr size_t RX_POINTER_PARTICIPANT = 2;
 inline constexpr size_t RX_AUDIO_LANES = 2;
+inline constexpr size_t RX_BACKEND_FEEDBACK_LANES = 1;
 inline constexpr size_t RX_PARTICIPANTS =
-    3 + RX_AUDIO_LANES * static_cast<size_t>(MAX_BACKEND_CONTROLLERS);
+    3 + (RX_AUDIO_LANES + RX_BACKEND_FEEDBACK_LANES) * static_cast<size_t>(MAX_BACKEND_CONTROLLERS);
 
 inline constexpr size_t rxAudioParticipant(uint32_t serial, size_t lane) {
     return 3 + (static_cast<size_t>(serial) - 1) * RX_AUDIO_LANES + lane;
+}
+
+inline constexpr size_t rxBackendParticipant(uint32_t serial) {
+    return 3 + RX_AUDIO_LANES * static_cast<size_t>(MAX_BACKEND_CONTROLLERS) +
+           (static_cast<size_t>(serial) - 1);
 }
 
 class alignas(HOT_CACHE_LINE) RxEpoch {

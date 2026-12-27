@@ -377,9 +377,31 @@ ScreenEffects ScreenDirector::appCloseRefused(AppRef app) noexcept {
     return {};
 }
 
+void ScreenDirector::handleAppExited(uint64_t nowUs, bool userClosed, ScreenEffects& out) noexcept {
+    exitGracePending_ = false;
+    exitGraceDeadlineUs_ = 0;
+    if (!userClosed && onGameExit_ == OnGameExit::Desktop) {
+        state_.app = DESKTOP_APP;
+        state_.starting = false;
+        return;
+    }
+    if (!userClosed && onGameExit_ == OnGameExit::Launcher && launcherApp_ &&
+        *launcherApp_ < MAX_APPS && *launcherApp_ != DESKTOP_APP &&
+        state_.apps[*launcherApp_].installed && state_.app != *launcherApp_) {
+        makeCurrent(*launcherApp_, nowUs, out);
+        return;
+    }
+    stopAll(EndReason::AppExited, out);
+    state_.app.reset();
+    state_.starting = false;
+}
+
 ScreenEffects ScreenDirector::setApps(const AppPresences& apps, uint32_t revision) noexcept {
     ScreenEffects out;
     const State before = state_;
+    const bool currentWasClosing =
+        state_.app && *state_.app < MAX_APPS &&
+        (state_.closing[*state_.app] || state_.closeState[*state_.app] != AppCloseState::None);
     state_.apps = apps;
     state_.appsRevision = revision;
     state_.apps[DESKTOP_APP] = {true, true};
@@ -394,11 +416,20 @@ ScreenEffects ScreenDirector::setApps(const AppPresences& apps, uint32_t revisio
         const AppPresence& current = state_.apps[*state_.app];
         if (current.running) {
             state_.starting = false;
+            exitGracePending_ = false;
+            exitGraceDeadlineUs_ = 0;
         } else if (!state_.starting || !current.installed) {
-            stopAll(EndReason::AppExited, out);
-            state_.app.reset();
-            state_.starting = false;
+            if (!currentWasClosing && current.installed && exitGraceUs_ > 0 &&
+                *state_.app != DESKTOP_APP) {
+                // Absorb brief launcher-handoff gaps (e.g. Steam reaper -> game exe).
+                exitGracePending_ = true;
+            } else {
+                handleAppExited(0, currentWasClosing, out);
+            }
         }
+    } else {
+        exitGracePending_ = false;
+        exitGraceDeadlineUs_ = 0;
     }
     settle(before);
     return out;
@@ -522,10 +553,21 @@ ScreenEffects ScreenDirector::stopEverywhere(EndReason reason) noexcept {
 }
 
 ScreenEffects ScreenDirector::tick(uint64_t nowUs) noexcept {
+    ScreenEffects out;
     const State before = state_;
     if (state_.starting && nowUs >= startDeadlineUs_) {
         state_.app = DESKTOP_APP;
         state_.starting = false;
+    }
+    if (exitGracePending_) {
+        if (!state_.app || state_.apps[*state_.app].running) {
+            exitGracePending_ = false;
+            exitGraceDeadlineUs_ = 0;
+        } else if (exitGraceDeadlineUs_ == 0) {
+            exitGraceDeadlineUs_ = nowUs + exitGraceUs_;
+        } else if (nowUs >= exitGraceDeadlineUs_) {
+            handleAppExited(nowUs, /*userClosed=*/false, out);
+        }
     }
     for (size_t app = 0; app < MAX_APPS; app++) {
         if (state_.closing[app] && nowUs >= closeDeadlinesUs_[app]) {
@@ -542,13 +584,14 @@ ScreenEffects ScreenDirector::tick(uint64_t nowUs) noexcept {
                        [nowUs](const Ended& e) { return e.device != 0 && nowUs >= e.lapsesAtUs; });
     std::fill(kept, state_.ended.end(), Ended{});
     settle(before);
-    return {};
+    return out;
 }
 
 std::optional<uint64_t> ScreenDirector::nextDueUs() const noexcept {
     std::optional<uint64_t> due;
     const auto by = [&due](uint64_t atUs) { due = due ? std::min(*due, atUs) : atUs; };
     if (state_.starting) by(startDeadlineUs_);
+    if (exitGracePending_) by(exitGraceDeadlineUs_);
     for (size_t app = 0; app < MAX_APPS; app++) {
         if (state_.closing[app]) by(closeDeadlinesUs_[app]);
     }

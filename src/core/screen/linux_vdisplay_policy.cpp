@@ -97,6 +97,41 @@ LinuxCompositor detectLinuxCompositor(const LinuxCompositorProbe& probe) noexcep
     return LinuxCompositor::Unknown;
 }
 
+// Resolves the Gamescope virtual-display policy, distinguishing an active
+// Gaming Mode session (where capturing the existing PipeWire node is required)
+// from a truly headless server that can spawn `gamescope --headless`.
+LinuxVirtualDisplayDecision selectGamescopeVirtualDisplay(const LinuxCompositorProbe& probe,
+                                                          LinuxVirtualDisplayDecision out) {
+    const bool inActiveGamescope =
+        containsCi(probe.xdgCurrentDesktop, "gamescope") || !probe.waylandDisplay.empty();
+    if (inActiveGamescope) {
+        out.captureExistingGamescope = true;
+        out.driverId = VirtualDisplayDriverId::Gamescope;
+        if (probe.gamescopePipeWireNodeAvailable) {
+            out.backend = LinuxVDisplayBackend::GamescopeHeadless;
+            out.available = true;
+            out.hdr10Supported = probe.gamescopeHdrSupported;
+            out.blankPhysicalSupported = false;
+            out.maxRefreshHz = VDISPLAY_LINUX_HIGH_HZ;
+            out.virtualOutputName = "gamescope";
+        } else {
+            out.backend = LinuxVDisplayBackend::None;
+            out.available = false;
+        }
+        return out;
+    }
+    if (probe.gamescopeAvailable) {
+        out.backend = LinuxVDisplayBackend::GamescopeHeadless;
+        out.driverId = VirtualDisplayDriverId::Gamescope;
+        out.available = true;
+        out.hdr10Supported = probe.gamescopeHdrSupported;
+        out.blankPhysicalSupported = false;
+        out.maxRefreshHz = VDISPLAY_LINUX_HIGH_HZ;
+        out.virtualOutputName = "Satellite-Gamescope";
+    }
+    return out;
+}
+
 LinuxVirtualDisplayDecision selectLinuxVirtualDisplay(const LinuxCompositorProbe& probe,
                                                       uint8_t clientIdentitySlot) {
     LinuxVirtualDisplayDecision out;
@@ -145,13 +180,13 @@ LinuxVirtualDisplayDecision selectLinuxVirtualDisplay(const LinuxCompositorProbe
 
     case LinuxCompositor::KWin:
         // KDE KWin exposes virtual outputs via org.kde.KWin.ScreenCast2 or the XDG portal;
-        // refresh ceiling scales with the KWin major/minor version.
+        // refresh ceiling scales with the KWin major/minor version, and Plasma 6.2+ supports HDR10.
         if (probe.kwinScreenCastAvailable || probe.portalVirtualSupported) {
             out.backend = probe.kwinScreenCastAvailable ? LinuxVDisplayBackend::KWinScreenCast
                                                         : LinuxVDisplayBackend::PortalVirtual;
             out.driverId = VirtualDisplayDriverId::KWin;
             out.available = true;
-            out.hdr10Supported = false;
+            out.hdr10Supported = probe.kwinHdrSupported;
             out.blankPhysicalSupported = true;
             out.preferExtImageCopyCapture = probe.extImageCopyCaptureSupported;
             out.maxRefreshHz = computeVirtualRefreshCeilingHz(
@@ -177,17 +212,7 @@ LinuxVirtualDisplayDecision selectLinuxVirtualDisplay(const LinuxCompositorProbe
         return out;
 
     case LinuxCompositor::Gamescope:
-        // Already running under gamescope (e.g. SteamOS Gaming Mode).
-        if (probe.gamescopeAvailable) {
-            out.backend = LinuxVDisplayBackend::GamescopeHeadless;
-            out.driverId = VirtualDisplayDriverId::Gamescope;
-            out.available = true;
-            out.hdr10Supported = probe.gamescopeHdrSupported;
-            out.blankPhysicalSupported = false;
-            out.maxRefreshHz = VDISPLAY_LINUX_HIGH_HZ;
-            out.virtualOutputName = "Satellite-Gamescope";
-        }
-        return out;
+        return selectGamescopeVirtualDisplay(probe, std::move(out));
 
     case LinuxCompositor::X11:
         // Legacy X11 desktops have no native virtual monitor API; fall back to headless gamescope.

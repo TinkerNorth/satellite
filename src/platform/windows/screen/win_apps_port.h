@@ -31,7 +31,10 @@ class WinAppsPort final : public IAppsPort {
     WinAppsPort(const WinAppsPort&) = delete;
     WinAppsPort& operator=(const WinAppsPort&) = delete;
 
+    void setDiscoverLocalGames(bool enabled) override;
     std::vector<FoundApp> list() override;
+    std::vector<FoundApp> library() override;
+    std::optional<AppArtFile> appArt(const std::string& id, std::string_view variant) override;
     std::optional<int64_t> start(const std::string& id) override;
     void bringForward(const std::string& id) override;
     AppCloseAttempt askToClose(const std::string& id, bool force) override;
@@ -80,6 +83,7 @@ class WinAppsPort final : public IAppsPort {
     HANDLE wakeEvent_ = nullptr;
     std::atomic<DWORD> watcherThreadId_{0};
     std::atomic<bool> eventsPending_{false};
+    std::atomic<bool> discoverLocalGames_{true};
     std::atomic<int64_t> fastPollUntilMs_{0};
     std::atomic<bool> closingSteam_{false};
     std::thread watcherThread_;

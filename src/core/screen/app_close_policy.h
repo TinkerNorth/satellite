@@ -44,7 +44,7 @@ inline constexpr uint64_t APP_CLOSE_GRACE_US = 8'000'000;
 // Hard OS-shell, compositor, desktop, and Satellite denylist. Closing or
 // terminating any matching app ID, process name, or bundle ID is refused even
 // when `force=true`.
-inline constexpr std::array<std::string_view, 28> OS_SHELL_DENYLIST = {
+inline constexpr std::array<std::string_view, 30> OS_SHELL_DENYLIST = {
     "desktop",
     "explorer.exe",
     "dwm.exe",
@@ -70,10 +70,19 @@ inline constexpr std::array<std::string_view, 28> OS_SHELL_DENYLIST = {
     "xorg",
     "xwayland",
     "gamescope-session",
+    "gamescope",
+    "pipewire",
     "satellite",
     "satellite.exe",
     "com.tinkernorth.satellite",
 };
+
+// Steam runtime core binaries that must never be killed when closing an individual game.
+bool isSteamCoreProcess(std::string_view nameOrPath) noexcept;
+
+// Guard for closing individual discovered games (blocks OS shells AND Steam core).
+bool isGameProcessKillSafe(int64_t pid, int64_t selfPid, std::string_view processNameOrPath,
+                           std::string_view bundleId = {}) noexcept;
 
 constexpr std::span<const std::string_view> osShellDenylist() noexcept { return OS_SHELL_DENYLIST; }
 

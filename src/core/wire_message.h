@@ -19,6 +19,14 @@ enum class InboundMessage : uint8_t {
     Touchpad,
     Pointer,
     MicAudio,
+    Keyboard,
+    Text,
+    PointerAbs,
+    PointerRel,
+    Touch,
+    Pen,
+    Clipboard,
+    SessionMode,
     Unknown,
 };
 
@@ -37,6 +45,8 @@ enum class OutboundMessage : uint8_t {
     PointerRefused,
     ScreenState,
     SessionClose,
+    Clipboard,
+    SessionMode,
     Unknown,
 };
 
@@ -52,7 +62,7 @@ struct OutboundMessageType {
 
 // Gamepad data first: it is nearly every datagram, so the hot path matches on
 // the first entry.
-inline constexpr std::array<InboundMessageType, 7> INBOUND_MESSAGES{{
+inline constexpr std::array<InboundMessageType, 15> INBOUND_MESSAGES{{
     {MSG_GAMEPAD_DATA, InboundMessage::GamepadData},
     {MSG_HEARTBEAT_PING, InboundMessage::HeartbeatPing},
     {MSG_MOTION, InboundMessage::Motion},
@@ -60,9 +70,17 @@ inline constexpr std::array<InboundMessageType, 7> INBOUND_MESSAGES{{
     {MSG_TOUCHPAD, InboundMessage::Touchpad},
     {MSG_POINTER, InboundMessage::Pointer},
     {MSG_MIC_AUDIO, InboundMessage::MicAudio},
+    {MSG_KEYBOARD, InboundMessage::Keyboard},
+    {MSG_TEXT, InboundMessage::Text},
+    {MSG_POINTER_ABS, InboundMessage::PointerAbs},
+    {MSG_POINTER_REL, InboundMessage::PointerRel},
+    {MSG_TOUCH, InboundMessage::Touch},
+    {MSG_PEN, InboundMessage::Pen},
+    {MSG_CLIPBOARD, InboundMessage::Clipboard},
+    {MSG_SESSION_MODE, InboundMessage::SessionMode},
 }};
 
-inline constexpr std::array<OutboundMessageType, 11> OUTBOUND_MESSAGES{{
+inline constexpr std::array<OutboundMessageType, 13> OUTBOUND_MESSAGES{{
     {MSG_HEARTBEAT_ACK, OutboundMessage::HeartbeatAck},
     {MSG_RUMBLE, OutboundMessage::Rumble},
     {MSG_LIGHTBAR, OutboundMessage::Lightbar},
@@ -74,6 +92,8 @@ inline constexpr std::array<OutboundMessageType, 11> OUTBOUND_MESSAGES{{
     {MSG_POINTER_REFUSED, OutboundMessage::PointerRefused},
     {MSG_SCREEN_STATE, OutboundMessage::ScreenState},
     {MSG_SESSION_CLOSE, OutboundMessage::SessionClose},
+    {MSG_CLIPBOARD, OutboundMessage::Clipboard},
+    {MSG_SESSION_MODE, OutboundMessage::SessionMode},
 }};
 
 constexpr InboundMessage classifyInbound(uint16_t wire) {

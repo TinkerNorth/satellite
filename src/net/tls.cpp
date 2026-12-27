@@ -5,16 +5,22 @@
 // file for a stable identity.
 #include "tls.h"
 #include "config.h" // configPath()
+#include "core/hex.h"
 
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
+#include <string_view>
 
 #ifndef _WIN32
 #include "created_file.h" // platform/posix
+
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -114,4 +120,54 @@ bool ensureServerCert(std::string& certPath, std::string& keyPath) {
 
     if (fileExists(certPath) && fileExists(keyPath)) return true;
     return generateSelfSigned(certPath, keyPath);
+}
+
+bool isSafeNormalizedDir(const std::filesystem::path& dir) {
+    if (dir.empty()) return false;
+    const std::string raw = dir.string();
+    if (raw.find('\0') != std::string::npos) return false;
+    const std::filesystem::path norm = dir.lexically_normal();
+    for (const auto& part : norm) {
+        if (part == "..") return false;
+    }
+    std::error_code ec;
+    return std::filesystem::is_directory(norm, ec);
+}
+
+FILE* openServerCertReadOnly(const std::string& dirStr) {
+    const std::filesystem::path dir(dirStr);
+    if (!isSafeNormalizedDir(dir)) return nullptr;
+    const std::filesystem::path normDir = dir.lexically_normal();
+#ifdef _WIN32
+    const std::filesystem::path full = normDir / "server-cert.pem";
+    if (full.parent_path() != normDir || full.filename() != "server-cert.pem") return nullptr;
+#ifdef _MSC_VER
+    FILE* f = nullptr;
+    return (_wfopen_s(&f, full.c_str(), L"rb") == 0) ? f : nullptr;
+#else
+    return std::fopen(full.string().c_str(), "rb");
+#endif
+#else
+    const int dirFd = ::open(normDir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirFd < 0) return nullptr;
+    const int fd = ::openat(dirFd, "server-cert.pem", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    ::close(dirFd);
+    if (fd < 0) return nullptr;
+    FILE* f = ::fdopen(fd, "rb");
+    if (f == nullptr) ::close(fd);
+    return f;
+#endif
+}
+
+std::string serverCertSha256Hex() {
+    FILE* f = openServerCertReadOnly(certDir());
+    if (f == nullptr) return {};
+    X509* cert = PEM_read_X509(f, nullptr, nullptr, nullptr);
+    (void)std::fclose(f);
+    if (cert == nullptr) return {};
+    unsigned char digest[32] = {};
+    unsigned int digestLen = 0U;
+    const bool ok = X509_digest(cert, EVP_sha256(), digest, &digestLen) == 1 && digestLen == 32U;
+    X509_free(cert);
+    return ok ? hexEncode(digest, 32U) : std::string{};
 }

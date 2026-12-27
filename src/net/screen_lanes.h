@@ -26,15 +26,26 @@ inline constexpr size_t MAX_LANES = 4;
 
 // A hot thread's passes over the table. Odd while it is inside one, so whoever
 // took a stream out of the table knows when nothing can still be using it.
+// Cache-line aligned so senderPass_ and receiverPass_ never false-share.
+#if defined(__APPLE__) && defined(__aarch64__)
+inline constexpr size_t PASS_COUNT_LINE_BYTES = 128;
+#else
+inline constexpr size_t PASS_COUNT_LINE_BYTES = 64;
+#endif
+
 class PassCount {
   public:
-    void enter() noexcept { count_.fetch_add(1, std::memory_order_seq_cst); }
-    void leave() noexcept { count_.fetch_add(1, std::memory_order_seq_cst); }
-    uint64_t now() const noexcept { return count_.load(std::memory_order_seq_cst); }
+    void enter() noexcept { count_.value.fetch_add(1, std::memory_order_seq_cst); }
+    void leave() noexcept { count_.value.fetch_add(1, std::memory_order_seq_cst); }
+    uint64_t now() const noexcept { return count_.value.load(std::memory_order_seq_cst); }
     bool isPast(uint64_t seen) const noexcept { return (seen & 1U) == 0 || now() != seen; }
 
   private:
-    std::atomic<uint64_t> count_{0};
+    struct PaddedCount {
+        std::atomic<uint64_t> value{0};
+        std::array<uint8_t, PASS_COUNT_LINE_BYTES - sizeof(std::atomic<uint64_t>)> pad{};
+    };
+    PaddedCount count_{};
 };
 
 using LaneTable = std::array<std::atomic<ScreenLane*>, MAX_LANES>;

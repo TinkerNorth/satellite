@@ -903,8 +903,15 @@ WinEncodeOutput VplEncoder::encode(const WinEncodeInput& in) {
         }
     }
 
-    if (!in.isAgain && in.bitsPerSecond > 0ULL && in.bitsPerSecond != currentBitrate_) {
-        if (!applyDynamicBitrate(in.bitsPerSecond)) { currentBitrate_ = in.bitsPerSecond; }
+    if (!in.isAgain && in.bitsPerSecond > 0ULL) {
+        const uint64_t nowUs = BitrateReconfigGate::steadyNowUs();
+        if (bitrateGate_.shouldReconfigure(currentBitrate_, in.bitsPerSecond, nowUs)) {
+            if (applyDynamicBitrate(in.bitsPerSecond)) {
+                bitrateGate_.record(nowUs);
+            } else {
+                currentBitrate_ = in.bitsPerSecond;
+            }
+        }
     }
 
     ID3D11Texture2D* submitTex = in.nv12Texture;
@@ -1079,6 +1086,7 @@ void VplEncoder::shutdown() noexcept {
     api_ = nullptr;
     alignedNv12Tex_.reset();
     hasAlignedFrame_ = false;
+    bitrateGate_.reset();
     busyTimer_.reset();
     context_.reset();
     device_.reset();

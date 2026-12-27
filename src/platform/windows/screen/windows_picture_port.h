@@ -154,6 +154,7 @@ class WindowsPicturePort final : public IPicturePort {
     ComPtr<ID3D11Device> encodeDevice_;
     ComPtr<ID3D11DeviceContext> encodeContext_;
     ComPtr<ID3D11Texture2D> crossSharedSrc_;
+    ComPtr<ID3D11Texture2D> crossSharedDst_;
     ComPtr<IDXGIKeyedMutex> crossSharedSrcMutex_;
     ComPtr<IDXGIKeyedMutex> crossSharedDstMutex_;
     UniqueHandle crossSharedHandle_;

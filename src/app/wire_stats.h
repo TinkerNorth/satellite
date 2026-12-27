@@ -204,11 +204,19 @@ struct WireStats {
             break;
         case InboundMessage::Touchpad:
         case InboundMessage::Pointer:
+        case InboundMessage::PointerAbs:
+        case InboundMessage::PointerRel:
+        case InboundMessage::Keyboard:
+        case InboundMessage::Text:
+        case InboundMessage::Touch:
+        case InboundMessage::Pen:
             bump(rxPointer);
             break;
         case InboundMessage::MicAudio:
             bump(rxMicAudio);
             break;
+        case InboundMessage::Clipboard:
+        case InboundMessage::SessionMode:
         case InboundMessage::GamepadData:
         case InboundMessage::Unknown:
             break;
@@ -250,6 +258,8 @@ struct WireStats {
         case OutboundMessage::SessionClose:
             bump(txSessionClose);
             break;
+        case OutboundMessage::Clipboard:
+        case OutboundMessage::SessionMode:
         case OutboundMessage::Unknown:
             break;
         }

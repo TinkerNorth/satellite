@@ -6,6 +6,7 @@
 #pragma once
 
 #include "DeviceContext.h"
+#include "HardwareCursor.h"
 #include "InDriverEncode.h"
 
 #include <d3d11.h>
@@ -19,7 +20,6 @@
 namespace satellite::vdisplay {
 
 inline constexpr size_t SWAPCHAIN_POOL_SLOTS = 3U;
-inline constexpr size_t SWAPCHAIN_SRV_CACHE_SLOTS = 8U;
 
 class SwapChainProcessor {
   public:
@@ -44,11 +44,11 @@ class SwapChainProcessor {
     bool initD3D11Device() noexcept;
     bool initStagingPool(uint32_t width, uint32_t height, bool hdr10) noexcept;
     bool runFusedConvertPass(ID3D11Texture2D* srcTex, uint32_t srcW, uint32_t srcH,
-                             DXGI_FORMAT srcFmt, uint32_t slotIdx, bool hdr10Output) noexcept;
+                             DXGI_FORMAT srcFmt, uint32_t slotIdx, bool hdr10Output,
+                             bool cursorSeparate) noexcept;
+    void updateCursorOverlayTexture(bool cursorSeparate) noexcept;
+    void releaseCursorOverlay() noexcept;
     void releaseStagingPool() noexcept;
-    void releaseSrvCache() noexcept;
-    ID3D11ShaderResourceView* getOrCreateSrv(ID3D11Texture2D* srcTex, uint32_t srcW, uint32_t srcH,
-                                             DXGI_FORMAT srcFmt) noexcept;
     void releaseD3D11() noexcept;
     bool acquireNextBuffer(ID3D11Texture2D** outTex, uint64_t& outPresentQpc,
                            bool& outHdr10Surface) noexcept;
@@ -96,16 +96,15 @@ class SwapChainProcessor {
     bool poolHdr10_ = false;
     uint32_t nextPoolSlot_ = 0U;
     int32_t newestPoolSlot_ = -1;
+    bool poolFresh_ = false;
+    bool cursorDirty_ = false;
 
-    struct SrvCacheEntry {
-        ID3D11Texture2D* texture = nullptr;
-        ID3D11ShaderResourceView* srv = nullptr;
-    };
-    std::array<SrvCacheEntry, SWAPCHAIN_SRV_CACHE_SLOTS> srvCache_{};
-    size_t srvCacheNextEvict_ = 0U;
-    uint32_t srvCacheW_ = 0U;
-    uint32_t srvCacheH_ = 0U;
-    DXGI_FORMAT srvCacheFmt_ = DXGI_FORMAT_UNKNOWN;
+    ID3D11Texture2D* cursorTex_ = nullptr;
+    ID3D11ShaderResourceView* cursorSrv_ = nullptr;
+    uint32_t cursorTexW_ = 0U;
+    uint32_t cursorTexH_ = 0U;
+    uint32_t cursorShapeGen_ = 0U;
+    DriverCursorOverlay cursorOverlay_{};
 
     std::unique_ptr<InDriverEncoder> encoder_;
     uint32_t lastOrderId_ = 0U;

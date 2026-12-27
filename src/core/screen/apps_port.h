@@ -26,13 +26,31 @@ inline constexpr std::array LOOKED_FOR_APPS{
     LookedForApp{"playnite", "Playnite"},
 };
 
+// Local offline artwork payload returned by IAppsPort::appArt.
+struct AppArtFile {
+    std::string contentType; // "image/jpeg" or "image/png"
+    std::string etag;        // quoted ETag
+    std::string bytes;       // raw image bytes
+};
+
 // Control calls only, one thread at a time.
 class IAppsPort {
   public:
     virtual ~IAppsPort() = default;
+    // Controls opt-in discovery of installed local games (Steam/Playnite/Heroic/Lutris).
+    virtual void setDiscoverLocalGames(bool /*enabled*/) {}
     // What is installed now, in the order to show it. At most MAX_APPS are shown;
     // the desktop is one of them whether it is listed here or not.
     virtual std::vector<FoundApp> list() = 0;
+    // Full discovered local game + launcher catalog without the MAX_APPS = 16 cap
+    // (served by GET /api/screen/library). Defaults to list().
+    virtual std::vector<FoundApp> library() { return list(); }
+    // Local offline artwork for `id` (`variant`: "capsule" | "hero" | "icon").
+    // Never performs network I/O; returns std::nullopt when absent.
+    virtual std::optional<AppArtFile> appArt(const std::string& /*id*/,
+                                             std::string_view /*variant*/) {
+        return std::nullopt;
+    }
     // Returns once the start was asked for, not once the app is up.
     // The platform's number when it could not be started at all, and only that: what is
     // on a PC is not for a log file, and a platform's own words can name it.

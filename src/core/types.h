@@ -52,8 +52,10 @@ enum class DeviceLinkState : uint8_t {
 // PINs rotate on a fixed period; the outgoing PIN stays accepted as "previous"
 // for one more period.
 enum class PinState : uint8_t {
-    PinActive, // rotating current/previous PIN pair is live
+    PinClosed, // pairing window closed; operator must explicitly open a 120 s window
+    PinActive, // operator-opened 120 s pairing window is live
     PinPaired, // a device just consumed a PIN
+    PinBurned, // wrong guess burned the active PIN; exponential backoff active
 };
 
 // Per-controller pipeline state. The APPLY_* codes enumerate failures; this
@@ -90,12 +92,16 @@ inline const char* deviceLinkStateName(DeviceLinkState s) {
 
 inline const char* pinStateName(PinState s) {
     switch (s) {
+    case PinState::PinClosed:
+        return "closed";
     case PinState::PinActive:
         return "active";
     case PinState::PinPaired:
         return "paired";
+    case PinState::PinBurned:
+        return "burned";
     }
-    return "active";
+    return "closed";
 }
 
 inline const char* controllerStateName(ControllerState s) {
@@ -176,10 +182,16 @@ inline std::vector<const char*> disabledInWindows(const HostDisabled& d) {
 // explicit allowMouseControl host policy (deny reason "disabledByHost").
 // v6 added the PC's screen, sound and apps: the hostFeatures.screen grant, the
 // media lane on its own port, the 4-byte MSG_HEARTBEAT_PING and MSG_SCREEN_STATE.
-inline const int PROTOCOL_VERSION = 6;
+// v7 adds additive desktop/keyboard/touch/pen/clipboard/session-mode opcodes
+// (0x0019..0x0020), microsecond high-polling-rate pointer timing (24 B 0x0016),
+// 32-byte HKDF session salts, explicit pairing windows with 1-guess burn + QR +
+// SPAKE2+, 5.1/7.1 Opus multistream, AV1/4:4:4/standard cursor flags, local game
+// library discovery, and Game vs. Desktop session mode.
+inline const int PROTOCOL_VERSION = 7;
 inline const int PROTOCOL_VERSION_MIN = 1;
 inline const int PROTOCOL_VERSION_POINTER_V5 = 5;
 inline const int PROTOCOL_VERSION_SCREEN = 6;
+inline const int PROTOCOL_VERSION_V7 = 7;
 
 // Protocol message types (UDP streams + authenticated notifications only;
 // topology mutation is REST-only per docs/contract.md).
@@ -254,6 +266,242 @@ inline const uint8_t POINTER_REFUSED_ACTIVE = 1;
 // GET /api/screen.
 inline const uint16_t MSG_SCREEN_STATE = 0x0018;
 inline const int SCREEN_STATE_WIRE_PAYLOAD_BYTES = 4;
+
+// Protocol 7 additive UDP 9876 opcodes (0x0018 MSG_SCREEN_STATE preserved untouched).
+inline const uint16_t MSG_KEYBOARD = 0x0019;
+inline const uint16_t MSG_TEXT = 0x001A;
+inline const uint16_t MSG_POINTER_ABS = 0x001B;
+inline const uint16_t MSG_POINTER_REL = 0x001C;
+inline const uint16_t MSG_TOUCH = 0x001D;
+inline const uint16_t MSG_PEN = 0x001E;
+inline const uint16_t MSG_CLIPBOARD = 0x001F;
+inline const uint16_t MSG_SESSION_MODE = 0x0020;
+
+inline const int KEYBOARD_WIRE_PAYLOAD_BYTES = 10;
+inline const int TEXT_WIRE_HEADER_BYTES = 4;
+inline const int TEXT_WIRE_MAX_UTF8_BYTES = 256;
+inline const int POINTER_ABS_WIRE_PAYLOAD_BYTES = 16;
+inline const int POINTER_REL_WIRE_PAYLOAD_BYTES = 14;
+inline const int TOUCH_WIRE_HEADER_BYTES = 4;
+inline const int TOUCH_POINT_WIRE_BYTES = 14;
+inline const int TOUCH_MAX_POINTS = 10;
+inline const int PEN_WIRE_PAYLOAD_BYTES = 18;
+inline const int CLIPBOARD_WIRE_HEADER_BYTES = 10;
+inline const uint32_t CLIPBOARD_MAX_BYTES = 65536;
+inline const uint16_t CLIPBOARD_MAX_CHUNKS = 47;
+inline const uint8_t CLIPBOARD_MIME_TEXT_PLAIN = 0;
+inline const uint8_t CLIPBOARD_FLAG_REQUEST_SYNC = 0x01;
+inline const uint8_t CLIPBOARD_FLAG_ACK = 0x02;
+inline const int SESSION_MODE_WIRE_PAYLOAD_BYTES = 8;
+
+inline const uint8_t KEYBOARD_FLAG_DOWN = 0x01;
+inline const uint8_t KEYBOARD_FLAG_REPEAT = 0x02;
+inline const uint8_t KEYBOARD_FLAG_RELEASE_ALL = 0x04;
+
+inline const uint8_t POINTER_ABS_FLAG_HAS_MOVE = 0x01;
+inline const uint8_t POINTER_ABS_FLAG_HAS_BUTTONS = 0x02;
+inline const uint8_t POINTER_ABS_FLAG_HAS_SCROLL = 0x04;
+
+inline const uint8_t POINTER_REL_FLAG_RAW_GAME = 0x01;
+inline const uint8_t POINTER_REL_FLAG_HAS_BUTTONS = 0x02;
+
+inline const uint8_t SESSION_MODE_DESKTOP = 0;
+inline const uint8_t SESSION_MODE_GAME = 1;
+inline const uint8_t SESSION_MODE_REASON_AUTO_APP = 0;
+inline const uint8_t SESSION_MODE_REASON_USER_OVERRIDE = 1;
+inline const uint8_t SESSION_MODE_REASON_GAME_LAUNCHED = 2;
+inline const uint8_t SESSION_MODE_REASON_GAME_EXITED = 3;
+inline const uint16_t SESSION_MODE_FLAG_CURSOR_SEPARATE = 0x0001;
+inline const uint16_t SESSION_MODE_FLAG_HDR_ACTIVE = 0x0002;
+
+struct KeyboardReport {
+    uint16_t hidUsage = 0;
+    uint8_t flags = 0;
+    uint8_t modifiers = 0;
+    uint16_t seq = 0;
+    uint32_t eventTimeUs = 0;
+};
+
+struct TextReport {
+    uint16_t seq = 0;
+    uint16_t utf8Len = 0;
+    std::array<char, TEXT_WIRE_MAX_UTF8_BYTES> utf8{};
+
+    std::string_view text() const noexcept { return {utf8.data(), utf8Len}; }
+};
+
+// Mouse button levels for one injected pointer frame. Levels, not edges: the
+// adapter tracks state and emits press/release only on change.
+struct MouseButtons {
+    bool left = false;
+    bool right = false;
+    bool middle = false;
+    bool back = false;
+    bool forward = false;
+};
+
+struct PointerAbsReport {
+    uint16_t xNorm = 0;
+    uint16_t yNorm = 0;
+    MouseButtons buttons{};
+    uint8_t flags = 0;
+    int16_t wheelV = 0;
+    int16_t wheelH = 0;
+    uint16_t seq = 0;
+    uint32_t eventTimeUs = 0;
+};
+
+struct PointerRelReport {
+    int16_t dx = 0;
+    int16_t dy = 0;
+    MouseButtons buttons{};
+    uint8_t flags = 0;
+    int16_t wheelV = 0;
+    int16_t wheelH = 0;
+    uint32_t eventTimeUs = 0;
+};
+
+struct TouchPoint {
+    uint32_t pointerId = 0;
+    uint8_t eventType = 0; // 1=down, 2=move, 3=up, 4=cancel, 5=hover
+    uint8_t rotationDeg = 0xFF;
+    uint16_t xNorm = 0;
+    uint16_t yNorm = 0;
+    uint16_t pressure = 0;
+    uint16_t contactRadius = 0;
+};
+
+struct TouchReport {
+    uint8_t contactCount = 0;
+    uint8_t flags = 0;
+    std::array<TouchPoint, TOUCH_MAX_POINTS> points{};
+};
+
+struct PenReport {
+    uint8_t eventType = 0; // 1=down, 2=move, 3=up, 4=hover, 5=leave, 6=cancel
+    uint8_t toolAndBtns =
+        0; // low nibble tool (1=pen,2=eraser); b4=tip,b5=barrel1,b6=barrel2,b7=inv
+    uint16_t xNorm = 0;
+    uint16_t yNorm = 0;
+    uint16_t pressure = 0;
+    int16_t tiltXDeg = 0x7FFF;
+    int16_t tiltYDeg = 0x7FFF;
+    uint16_t rotationDeg = 0xFFFF;
+    uint32_t eventTimeUs = 0;
+};
+
+inline constexpr size_t CLIPBOARD_MAX_CHUNK_BYTES = 1400U;
+
+struct ClipboardMessage {
+    uint32_t transferId = 0;
+    uint16_t chunkIdx = 0;
+    uint16_t chunkTotal = 0;
+    uint8_t flags = 0;
+    uint8_t mimeType = CLIPBOARD_MIME_TEXT_PLAIN;
+    uint16_t utf8Len = 0;
+    std::array<char, CLIPBOARD_MAX_CHUNK_BYTES> utf8Chunk{};
+
+    std::string_view chunk() const noexcept { return {utf8Chunk.data(), utf8Len}; }
+};
+
+struct SessionModeMessage {
+    uint8_t mode = SESSION_MODE_DESKTOP;
+    uint8_t reason = SESSION_MODE_REASON_AUTO_APP;
+    uint16_t flags = 0;
+    uint32_t screenEpoch = 0;
+};
+
+inline MouseButtons decodeMouseButtonsByte(uint8_t b) {
+    MouseButtons out;
+    out.left = satellite::bits::anySet(b, 0x01U);
+    out.right = satellite::bits::anySet(b, 0x02U);
+    out.middle = satellite::bits::anySet(b, 0x04U);
+    out.back = satellite::bits::anySet(b, 0x08U);
+    out.forward = satellite::bits::anySet(b, 0x10U);
+    return out;
+}
+
+inline KeyboardReport decodeKeyboardReport(const uint8_t* p) {
+    KeyboardReport r;
+    r.hidUsage = satellite::readLE16(p + 0);
+    r.flags = p[2];
+    r.modifiers = p[3];
+    r.seq = satellite::readLE16(p + 4);
+    r.eventTimeUs = satellite::readLE32(p + 6);
+    return r;
+}
+
+inline PointerAbsReport decodePointerAbsReport(const uint8_t* p) {
+    PointerAbsReport r;
+    r.xNorm = satellite::readLE16(p + 0);
+    r.yNorm = satellite::readLE16(p + 2);
+    r.buttons = decodeMouseButtonsByte(p[4]);
+    r.flags = p[5];
+    r.wheelV = satellite::readLE16s(p + 6);
+    r.wheelH = satellite::readLE16s(p + 8);
+    r.seq = satellite::readLE16(p + 10);
+    r.eventTimeUs = satellite::readLE32(p + 12);
+    return r;
+}
+
+inline PointerRelReport decodePointerRelReport(const uint8_t* p) {
+    PointerRelReport r;
+    r.dx = satellite::readLE16s(p + 0);
+    r.dy = satellite::readLE16s(p + 2);
+    r.buttons = decodeMouseButtonsByte(p[4]);
+    r.flags = p[5];
+    r.wheelV = satellite::readLE16s(p + 6);
+    r.wheelH = satellite::readLE16s(p + 8);
+    r.eventTimeUs = satellite::readLE32(p + 10);
+    return r;
+}
+
+inline TouchReport decodeTouchReport(const uint8_t* p, size_t len) {
+    TouchReport r;
+    if (len < static_cast<size_t>(TOUCH_WIRE_HEADER_BYTES)) return r;
+    const uint8_t declared = p[0];
+    r.flags = p[1];
+    const size_t avail = (len - static_cast<size_t>(TOUCH_WIRE_HEADER_BYTES)) /
+                         static_cast<size_t>(TOUCH_POINT_WIRE_BYTES);
+    const size_t n =
+        std::min({static_cast<size_t>(declared), avail, static_cast<size_t>(TOUCH_MAX_POINTS)});
+    r.contactCount = static_cast<uint8_t>(n);
+    for (size_t i = 0; i < n; i++) {
+        const uint8_t* q = p + TOUCH_WIRE_HEADER_BYTES + i * TOUCH_POINT_WIRE_BYTES;
+        TouchPoint& pt = r.points[i];
+        pt.pointerId = satellite::readLE32(q + 0);
+        pt.eventType = q[4];
+        pt.rotationDeg = q[5];
+        pt.xNorm = satellite::readLE16(q + 6);
+        pt.yNorm = satellite::readLE16(q + 8);
+        pt.pressure = satellite::readLE16(q + 10);
+        pt.contactRadius = satellite::readLE16(q + 12);
+    }
+    return r;
+}
+
+inline PenReport decodePenReport(const uint8_t* p) {
+    PenReport r;
+    r.eventType = p[0];
+    r.toolAndBtns = p[1];
+    r.xNorm = satellite::readLE16(p + 2);
+    r.yNorm = satellite::readLE16(p + 4);
+    r.pressure = satellite::readLE16(p + 6);
+    r.tiltXDeg = satellite::readLE16s(p + 8);
+    r.tiltYDeg = satellite::readLE16s(p + 10);
+    r.rotationDeg = satellite::readLE16(p + 12);
+    r.eventTimeUs = satellite::readLE32(p + 14);
+    return r;
+}
+
+inline SessionModeMessage decodeSessionModeMessage(const uint8_t* p) {
+    SessionModeMessage m;
+    m.mode = p[0];
+    m.reason = p[1];
+    m.flags = satellite::readBE16(p + 2);
+    m.screenEpoch = satellite::readBE32(p + 4);
+    return m;
+}
 
 // MSG_SESSION_CLOSE reason byte.
 inline const uint8_t CLOSE_REASON_SHUTDOWN = 0;
@@ -333,7 +581,8 @@ inline const int CRYPTO_KEY_SIZE = 32;
 // A pairing or session key, with its size in the type.
 using CryptoKey = std::array<uint8_t, CRYPTO_KEY_SIZE>;
 inline const int CRYPTO_NONCE_SIZE = 12;
-inline const int SESSION_SALT_SIZE = 8; // HKDF salt minted per session PUT
+inline const int SESSION_SALT_SIZE = 8;     // HKDF salt minted per session PUT (v1..v6)
+inline const int SESSION_SALT_SIZE_V7 = 32; // HKDF salt minted per session PUT (protocol >= 7)
 
 // Datagram ceiling for the encrypted data plane, both directions. 1500 is the
 // usual Ethernet MTU, so a full-size packet crosses a LAN without fragmenting
@@ -782,10 +1031,15 @@ struct TouchpadReport {
     bool middlePressed = false;
     // Sender-side sample timestamp (uptime ms). Mouse-mode time-scales by
     // (curr - prev) so the late first MOVE after touch-down doesn't jump.
-    // Resends carry the SAME value; the receiver treats dt == 0 as a duplicate.
+    // Resends carry the SAME value; the receiver treats dt == 0 as a duplicate
+    // unless Protocol 7 microsecond eventTimeUs advances.
     uint32_t eventTimeMs = 0;
     // Vertical wheel, signed, 120 per notch. An event, not state: resends carry 0.
     int16_t scrollV = 0;
+    // Protocol 7 additive fields (default 0 for v1..v6): horizontal wheel and
+    // microsecond monotonic timestamp for > 1 kHz (2-8 kHz) polling rates.
+    int16_t scrollH = 0;
+    uint32_t eventTimeUs = 0;
 };
 
 // Wire layouts for the MSG_TOUCHPAD inner payload (after the 1-byte ctrlIdx).
@@ -805,6 +1059,7 @@ struct TouchpadReport {
 // generations land in the same TouchpadReport (v1 leaves the v2-only fields 0).
 inline const int TOUCHPAD_WIRE_PAYLOAD_BYTES_V1 = 15;
 inline const int TOUCHPAD_WIRE_PAYLOAD_BYTES_V2 = 18;
+inline const int TOUCHPAD_WIRE_PAYLOAD_BYTES_V7 = 24;
 
 inline TouchpadReport decodeTouchpadReportV1(const uint8_t* p) {
     TouchpadReport r;
@@ -842,13 +1097,12 @@ inline TouchpadReport decodeTouchpadReportV2(const uint8_t* p) {
     return r;
 }
 
-// Mouse button levels for one injected pointer frame. Levels, not edges: the
-// adapter tracks state and emits press/release only on change.
-struct MouseButtons {
-    bool left = false;
-    bool right = false;
-    bool middle = false;
-};
+inline TouchpadReport decodeTouchpadReportV7(const uint8_t* p) {
+    TouchpadReport r = decodeTouchpadReportV2(p);
+    r.scrollH = satellite::readLE16s(p + 18);
+    r.eventTimeUs = satellite::readLE32(p + 20);
+    return r;
+}
 
 // Touchpad routing modes (per-controller, client-owned via the descriptor;
 // "mouse" additionally requires the session's mouseControl grant).
@@ -1106,7 +1360,8 @@ struct Connection {
     // Per-session key = HKDF(pairingKey, sessionSalt, token), never the raw
     // pairing key, so counters restart at 1 with no cross-session nonce reuse.
     uint8_t sessionKey[CRYPTO_KEY_SIZE] = {};
-    uint8_t sessionSalt[SESSION_SALT_SIZE] = {};
+    uint8_t sessionSalt[SESSION_SALT_SIZE_V7] = {};
+    size_t sessionSaltLen = SESSION_SALT_SIZE;
     // Bumps on every applied-topology change; echoed in PUT/GET responses and
     // every heartbeat ack so the client can reconcile.
     uint16_t epoch = 0;
@@ -1120,6 +1375,10 @@ struct Connection {
     // features are dropped.
     bool mouseControlRequested = false;
     bool mouseControlGranted = false;
+    bool keyboardControlRequested = false;
+    bool keyboardControlGranted = false;
+    bool clipboardRequested = false;
+    bool clipboardGranted = false;
     // Only ever set on a session settled at PROTOCOL_VERSION_SCREEN or later. The
     // grant follows the host's switch while the session lives.
     bool screenRequested = false;
@@ -1188,6 +1447,16 @@ struct Config {
     // stops pointer injection on live sessions and denies new mouseControl
     // requests with HOST_FEATURE_DENY_DISABLED_BY_HOST ("disabledByHost").
     bool allowMouseControl = true;
+    // Protocol 7 opt-in desktop input / clipboard / power / library / GameStream controls.
+    bool allowKeyboardControl = false;
+    bool allowClipboardSync = false;
+    bool allowRemoteSleep = false;
+    bool discoverLocalGames = true;
+    std::string onGameExit = "desktop"; // "stop" | "desktop" | "launcher"
+    std::string sessionMode = "auto";   // "auto" | "game" | "desktop"
+    bool gamestreamHost = false;
+    int gamestreamHttpPort = 47989;
+    bool gamestreamAllowDoubleRefresh = true;
     // Whether paired devices may see this PC's screen, hear its sound and start
     // its apps. Off by default: a pairing made for controllers does not gain it.
     bool allowScreen = false;
@@ -1273,12 +1542,19 @@ struct SessionUpsertResult {
     std::string error; // non-empty only when !ok
     std::string connectionId;
     uint32_t token = 0;
-    uint8_t sessionSalt[SESSION_SALT_SIZE] = {};
+    uint8_t sessionSalt[SESSION_SALT_SIZE_V7] = {};
+    size_t sessionSaltLen = SESSION_SALT_SIZE;
     uint16_t epoch = 0;
     int maxControllers = MAX_BACKEND_CONTROLLERS;
     std::vector<ControllerApplyResult> controllers;
     bool mouseControlGranted = false;
     std::string mouseControlDenyReason; // empty when granted
+    bool keyboardControlRequested = false;
+    bool keyboardControlGranted = false;
+    std::string keyboardControlDenyReason;
+    bool clipboardRequested = false;
+    bool clipboardGranted = false;
+    std::string clipboardDenyReason;
     bool screenRequested = false;
     ScreenGrant screen;
     int protocolVersion = PROTOCOL_VERSION;

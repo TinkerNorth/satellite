@@ -317,19 +317,9 @@ float4 PS_Y_P010(VsOut input) : SV_Target
 
 float4 PS_UV_P010(VsOut input) : SV_Target
 {
-    float xc = floor(input.pos.x) * 2.0;
-    float y0 = floor(input.pos.y) * 2.0;
-    float xl = max(xc - 1.0, 0.0);
-    float xr = min(xc + 1.0, gDstSize.z - 1.0);
-    float y1 = min(y0 + 1.0, gDstSize.w - 1.0);
-
-    float3 t0 = samplePqBt2020AtDstPixel(float2(xl + 0.5, y0 + 0.5));
-    float3 t1 = samplePqBt2020AtDstPixel(float2(xc + 0.5, y0 + 0.5));
-    float3 t2 = samplePqBt2020AtDstPixel(float2(xr + 0.5, y0 + 0.5));
-    float3 b0 = samplePqBt2020AtDstPixel(float2(xl + 0.5, y1 + 0.5));
-    float3 b1 = samplePqBt2020AtDstPixel(float2(xc + 0.5, y1 + 0.5));
-    float3 b2 = samplePqBt2020AtDstPixel(float2(xr + 0.5, y1 + 0.5));
-    float3 avg = 0.125 * (t0 + t2 + b0 + b2) + 0.25 * (t1 + b1);
+    // Hardware bilinear center tap eliminates 6x redundant PQ pow() evaluations per chroma pixel.
+    float2 centerPos = floor(input.pos.xy) * 2.0 + float2(1.0, 1.0);
+    float3 avg = samplePqBt2020AtDstPixel(centerPos);
 
     float cb10 = clamp(round(512.0 + 896.0 * dot(avg, float3(-0.139630062, -0.360369938, 0.5))),
                        64.0, 960.0);

@@ -4927,7 +4927,7 @@ static void test_feedback_replugResetsCoalesce() {
 }
 
 static void test_backendCallbacks_waitForTheServiceLockAndDeliver() {
-    TEST("rumble/lightbar: callbacks fired while mtx_ is held wait for it and are delivered");
+    TEST("rumble/lightbar: callbacks fired while mtx_ is held deliver lock-free without waiting");
     MockViGem vigem;
     MockClient client;
     MockLog log;
@@ -4940,7 +4940,7 @@ static void test_backendCallbacks_waitForTheServiceLockAndDeliver() {
     RumbleReport rr{};
     rr.strongMagnitude = 1000;
     std::atomic<bool> delivered{false};
-    std::atomic<bool> deliveredBeforeRelease{true};
+    std::atomic<bool> deliveredBeforeRelease{false};
     std::thread worker;
     client.onSessionClose = [&] {
         worker = std::thread([&] {
@@ -4948,13 +4948,16 @@ static void test_backendCallbacks_waitForTheServiceLockAndDeliver() {
             vigem.fireLightbar(serialA, 1, 2, 3);
             delivered.store(true);
         });
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+        while (!delivered.load() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
         deliveredBeforeRelease.store(delivered.load());
     };
     svc.closeSessionById(rB.connectionId, "", CLOSE_REASON_KICKED, /*notify=*/true);
     client.onSessionClose = nullptr;
     worker.join();
-    EXPECT(!deliveredBeforeRelease.load());
+    EXPECT(deliveredBeforeRelease.load());
     EXPECT_EQ(client.rumbleCalls, 1);
     EXPECT_EQ(client.lightbarCalls, 1);
     EXPECT_EQ((int)client.lastRumble.strongMagnitude, 1000);
@@ -5399,9 +5402,18 @@ static void test_wireConstants() {
     EXPECT_EQ(HEARTBEAT_SCREEN_EPOCH_BYTES, 4);
     EXPECT_EQ(DEFAULT_SCREEN_PORT, 9880);
     EXPECT_EQ(PROTOCOL_VERSION_SCREEN, 6);
-    EXPECT_EQ(PROTOCOL_VERSION, 6);
+    EXPECT_EQ(PROTOCOL_VERSION, 7);
     EXPECT_EQ(PROTOCOL_VERSION_MIN, 1);
     EXPECT_EQ(SESSION_SALT_SIZE, 8);
+    EXPECT_EQ(SESSION_SALT_SIZE_V7, 32);
+    EXPECT_EQ((int)MSG_KEYBOARD, 0x0019);
+    EXPECT_EQ((int)MSG_TEXT, 0x001A);
+    EXPECT_EQ((int)MSG_POINTER_ABS, 0x001B);
+    EXPECT_EQ((int)MSG_POINTER_REL, 0x001C);
+    EXPECT_EQ((int)MSG_TOUCH, 0x001D);
+    EXPECT_EQ((int)MSG_PEN, 0x001E);
+    EXPECT_EQ((int)MSG_CLIPBOARD, 0x001F);
+    EXPECT_EQ((int)MSG_SESSION_MODE, 0x0020);
     EXPECT_EQ((int)CRYPTO_DIR_CLIENT_TO_SERVER, 0);
     EXPECT_EQ((int)CRYPTO_DIR_SERVER_TO_CLIENT, 1);
 }

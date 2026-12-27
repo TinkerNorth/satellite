@@ -39,6 +39,15 @@ struct SoundPacket {
 };
 using SoundRing = SpscRing<SoundPacket, 64>;
 
+struct CursorPacket {
+    static constexpr size_t MAX_SHAPE_CHUNK_BYTES = 1100;
+    CursorHeader header{};
+    std::array<uint8_t, MAX_SHAPE_CHUNK_BYTES> shapeBytes{};
+    uint16_t shapeSize = 0;
+    std::span<const uint8_t> shapeChunk() const noexcept { return {shapeBytes.data(), shapeSize}; }
+};
+using CursorRing = SpscRing<CursorPacket, 32>;
+
 // What the lane counts, for /api/debug. Relaxed: a reader wants totals.
 struct LaneCounters {
     using Counter = std::atomic<uint64_t>;
@@ -156,6 +165,7 @@ struct LaneSendState {
         uint64_t bytesSent = 0;
         uint64_t paceBps = 0;
         uint64_t startUs = 0;
+        uint64_t orderedUs = 0;
         std::chrono::steady_clock::time_point startAt;
         std::chrono::steady_clock::time_point nextBurstAt;
         uint64_t lastPacketNumber = 0;
@@ -216,7 +226,8 @@ class ScreenLane {
     std::atomic<LanePicture*> picture{nullptr};
     std::atomic<bool> soundOn;
 
-    SoundRing sound; // the sound feed's to fill, the send thread's to empty
+    SoundRing sound;   // the sound feed's to fill, the send thread's to empty
+    CursorRing cursor; // hardware cursor updates (MediaKind::Cursor 0x07), zero-lock
     LaneStatus status;
 
     RoleOwned<LaneSendState, ThreadRole::ScreenSend> send;

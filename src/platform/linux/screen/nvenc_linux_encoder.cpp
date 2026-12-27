@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#include "core/screen/bitrate_reconfig.h"
 #include "platform/linux/screen/nvenc_linux_encoder.h"
 
 #include "core/screen/bitstream_vui.h"
@@ -164,7 +165,7 @@ uint32_t computeVbvBits(uint64_t bps, uint32_t fps, uint32_t maxFrameBytes) noex
     const uint64_t oneFrameBits = std::max<uint64_t>(bps / safeFps, 32768ULL);
     const uint64_t maxFrameBits = uint64_t{maxFrameBytes} * 8ULL;
     const uint64_t chosen =
-        maxFrameBits > 0ULL ? std::max(oneFrameBits, maxFrameBits) : oneFrameBits;
+        maxFrameBits > 0ULL ? std::min(oneFrameBits, maxFrameBits) : oneFrameBits;
     return static_cast<uint32_t>(
         std::min<uint64_t>(chosen, static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())));
 }
@@ -337,6 +338,7 @@ struct NvencLinuxEncoder::Impl {
     std::array<LtrSlot, NVENC_LINUX_MAX_LTR_SLOTS> ltrSlots{};
     uint32_t frameIdx = 0;
     bool hasUploadedFrame = false;
+    BitrateReconfigGate bitrateGate;
 
     std::vector<uint8_t> stagingNv12;
     std::vector<uint16_t> stagingP010;
@@ -657,9 +659,15 @@ LinuxEncodeResult NvencLinuxEncoder::encode(const LinuxEncodeRequest& req) {
         impl_->cuda.ctxPopCurrent(&popped);
     };
 
-    if (req.order.bitsPerSecond > 0ULL &&
-        clampBitrate32(req.order.bitsPerSecond) != impl_->encConfig.rcParams.averageBitRate) {
-        impl_->reconfigureBitrateCurrentCtx(req.order.bitsPerSecond);
+    if (!req.stillAgain && req.order.bitsPerSecond > 0ULL) {
+        const uint64_t targetBps = clampBitrate32(req.order.bitsPerSecond);
+        const uint64_t nowUs = BitrateReconfigGate::steadyNowUs();
+        if (impl_->bitrateGate.shouldReconfigure(impl_->encConfig.rcParams.averageBitRate,
+                                                 targetBps, nowUs)) {
+            if (impl_->reconfigureBitrateCurrentCtx(targetBps)) {
+                impl_->bitrateGate.record(nowUs);
+            }
+        }
     }
 
     const uint32_t w = impl_->params.video.width;
@@ -696,8 +704,13 @@ LinuxEncodeResult NvencLinuxEncoder::encode(const LinuxEncodeRequest& req) {
         }
     }
 
-    // Upload only when frame changed; `Again` re-encodes the last GPU NV12/P010 surface.
-    if (!req.stillAgain || !impl_->hasUploadedFrame) {
+    // Upload only when frame changed; `Again` or static-screen Keyframe/Repair when
+    // the previous frame's DMA-BUF fd was already released reuses the GPU surface.
+    const bool reuseStaticGpuSurface =
+        impl_->hasUploadedFrame &&
+        (req.stillAgain ||
+         (req.frame.isDmaBuf && req.frame.dmaBufFd[0] < 0 && req.frame.data == nullptr));
+    if (!reuseStaticGpuSurface) {
         bool uploaded = false;
         if (req.frame.isDmaBuf && req.frame.drmFormat == expectedDmaFourCc &&
             req.frame.drmModifier == DRM_MODIFIER_LINEAR && req.frame.width == w &&
@@ -895,6 +908,11 @@ LinuxEncodeResult NvencLinuxEncoder::encode(const LinuxEncodeRequest& req) {
     out.status = LinuxEncodeStatus::Ok;
     out.annexB = impl_->outputBuf;
     return out;
+}
+
+bool NvencLinuxEncoder::supportsDmaBuf() const noexcept {
+    return impl_ && impl_->cuda.importExtMem != nullptr && impl_->cuda.extMemGetBuf != nullptr &&
+           impl_->cuda.destroyExtMem != nullptr;
 }
 
 uint32_t NvencLinuxEncoder::maxReferenceDistance() const noexcept {

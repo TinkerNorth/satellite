@@ -91,6 +91,34 @@ bool ConfigStore::allowMouseControl() const noexcept {
     return allowMouseControl_.load(std::memory_order_acquire);
 }
 
+bool ConfigStore::allowKeyboardControl() const noexcept {
+    return allowKeyboardControl_.load(std::memory_order_acquire);
+}
+
+bool ConfigStore::allowClipboardSync() const noexcept {
+    return allowClipboardSync_.load(std::memory_order_acquire);
+}
+
+bool ConfigStore::allowRemoteSleep() const noexcept {
+    return allowRemoteSleep_.load(std::memory_order_acquire);
+}
+
+bool ConfigStore::discoverLocalGames() const noexcept {
+    return discoverLocalGames_.load(std::memory_order_acquire);
+}
+
+bool ConfigStore::gamestreamHost() const noexcept {
+    return gamestreamHost_.load(std::memory_order_acquire);
+}
+
+uint16_t ConfigStore::gamestreamHttpPort() const noexcept {
+    return gamestreamHttpPort_.load(std::memory_order_acquire);
+}
+
+bool ConfigStore::gamestreamAllowDoubleRefresh() const noexcept {
+    return gamestreamAllowDoubleRefresh_.load(std::memory_order_acquire);
+}
+
 bool ConfigStore::allowScreen() const noexcept {
     return allowScreen_.load(std::memory_order_acquire);
 }
@@ -196,6 +224,15 @@ void ConfigStore::publishHotFields(const Config& cfg) noexcept {
     audioSpeaker_.store(cfg.controllerAudioSpeaker, std::memory_order_relaxed);
     audioHaptics_.store(cfg.controllerAudioHaptics, std::memory_order_relaxed);
     allowMouseControl_.store(cfg.allowMouseControl, std::memory_order_release);
+    allowKeyboardControl_.store(cfg.allowKeyboardControl, std::memory_order_release);
+    allowClipboardSync_.store(cfg.allowClipboardSync, std::memory_order_release);
+    allowRemoteSleep_.store(cfg.allowRemoteSleep, std::memory_order_release);
+    discoverLocalGames_.store(cfg.discoverLocalGames, std::memory_order_release);
+    gamestreamHost_.store(cfg.gamestreamHost, std::memory_order_release);
+    gamestreamHttpPort_.store(static_cast<uint16_t>(cfg.gamestreamHttpPort),
+                              std::memory_order_release);
+    gamestreamAllowDoubleRefresh_.store(cfg.gamestreamAllowDoubleRefresh,
+                                        std::memory_order_release);
     allowScreen_.store(cfg.allowScreen, std::memory_order_release);
     udpPort_.store(cfg.udpPort, std::memory_order_relaxed);
     screenPort_.store(static_cast<uint16_t>(cfg.screenPort), std::memory_order_release);

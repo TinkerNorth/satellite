@@ -136,19 +136,23 @@ static void test_status_exact_shape() {
     TEST("buildStatusJson: exact JSON shape and field order");
     std::string s = buildStatusJson(makeFields());
     EXPECT_EQ(
-        s, std::string(
-               R"({"listening":true,"packets":12345,"senderIP":"192.168.1.42","udpPort":9876,)"
-               R"("webPort":9871,"autoStart":true,"allowMouseControl":true,)"
-               R"("allowScreen":true,"screenPort":9880,"screenSupported":false,)"
-               R"("screenDisplayStrategy":"auto","screenMatchClientMode":true,)"
-               R"("screenRefreshMultiplier":"2x","screenBlankPhysicalMonitors":false,)"
-               R"("screenHdrMode":"auto","screenPhysicalDisplayId":"",)"
-               R"("screenSoundStrategy":"auto","discoveryBroadcastEnabled":false,)"
-               R"("controllerAudio":false,"controllerAudioMic":true,"controllerAudioSpeaker":true,)"
-               R"("controllerAudioHaptics":true,"controllerAudioKeepDefaultDevice":true,)"
-               R"("crashReporting":false,"crashReportingActive":false,)"
-               R"("mdnsResponderActive":true,"backendAvailable":true,)"
-               R"("backend":{"kind":"vigem","available":true}})"));
+        s,
+        std::string(
+            R"({"listening":true,"packets":12345,"senderIP":"192.168.1.42","udpPort":9876,)"
+            R"("webPort":9871,"autoStart":true,"allowMouseControl":true,)"
+            R"("allowKeyboardControl":false,"allowClipboardSync":false,"allowRemoteSleep":false,)"
+            R"("discoverLocalGames":true,"onGameExit":"desktop","sessionMode":"auto",)"
+            R"("gamestreamHost":false,"gamestreamHttpPort":47989,"gamestreamAllowDoubleRefresh":true,)"
+            R"("allowScreen":true,"screenPort":9880,"screenSupported":false,)"
+            R"("screenDisplayStrategy":"auto","screenMatchClientMode":true,)"
+            R"("screenRefreshMultiplier":"2x","screenBlankPhysicalMonitors":false,)"
+            R"("screenHdrMode":"auto","screenPhysicalDisplayId":"",)"
+            R"("screenSoundStrategy":"auto","discoveryBroadcastEnabled":false,)"
+            R"("controllerAudio":false,"controllerAudioMic":true,"controllerAudioSpeaker":true,)"
+            R"("controllerAudioHaptics":true,"controllerAudioKeepDefaultDevice":true,)"
+            R"("crashReporting":false,"crashReportingActive":false,)"
+            R"("mdnsResponderActive":true,"backendAvailable":true,)"
+            R"("backend":{"kind":"vigem","available":true}})"));
 
     TEST("D-95 screen strategy preferences ride /api/status only, never SSE or /api/debug");
     const StatusFields f = makeFields();

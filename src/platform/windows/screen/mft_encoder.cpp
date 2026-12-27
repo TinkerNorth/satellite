@@ -1085,47 +1085,57 @@ WinEncodeOutput MftEncoder::encode(const WinEncodeInput& in) {
     const bool keyframe = in.forceKeyframe || needFirstKeyframe_;
     if (!in.isAgain && in.bitsPerSecond > 0ULL && codecApi_) {
         const uint32_t clamped = clampMftBitrate(in.bitsPerSecond);
-        if (clamped != currentBitrate_) {
+        const uint64_t nowUs = BitrateReconfigGate::steadyNowUs();
+        if (bitrateGate_.shouldReconfigure(currentBitrate_, clamped, nowUs)) {
             setUi4CodecProp(codecApi_.get(), K_CODECAPI_MEAN_BITRATE, clamped);
             const uint32_t oneFrameBytes = std::max<uint32_t>(clamped / (fps_ * 8U), 2048U);
             setUi4CodecProp(codecApi_.get(), K_CODECAPI_BUFFER_SIZE, oneFrameBytes);
             currentBitrate_ = clamped;
+            bitrateGate_.record(nowUs);
         }
     }
 
     if (keyframe && codecApi_) { setUi4CodecProp(codecApi_.get(), K_CODECAPI_FORCE_KEY_FRAME, 1U); }
 
-    ComPtr<IMFSample> sample;
-    HRESULT hr = api_->createSample(sample.put());
-    if (FAILED(hr) || !sample) {
-        out.status = WinEncodeStatus::Failed;
-        out.errorCode = static_cast<int64_t>(hr);
-        out.errorDetail = "MFCreateSample failed (" + hrHex(hr) + ")";
-        return out;
+    HRESULT hr = S_OK;
+    if (!reusableInputSample_) {
+        hr = api_->createSample(reusableInputSample_.put());
+        if (FAILED(hr) || !reusableInputSample_) {
+            out.status = WinEncodeStatus::Failed;
+            out.errorCode = static_cast<int64_t>(hr);
+            out.errorDetail = "MFCreateSample failed (" + hrHex(hr) + ")";
+            return out;
+        }
     }
+    IMFSample* sample = reusableInputSample_.get();
 
     if (hardwareMode_ && dxgiManager_ && in.nv12Texture != nullptr &&
         api_->createDxgiSurfaceBuffer != nullptr) {
-        ComPtr<IMFMediaBuffer> dxgiBuf;
-        hr = api_->createDxgiSurfaceBuffer(__uuidof(ID3D11Texture2D), in.nv12Texture, 0, FALSE,
-                                           dxgiBuf.put());
-        if (FAILED(hr) || !dxgiBuf) {
-            out.status = WinEncodeStatus::Failed;
-            out.errorCode = static_cast<int64_t>(hr);
-            out.errorDetail = "MFCreateDXGISurfaceBuffer failed (" + hrHex(hr) + ")";
-            return out;
-        }
-        ComPtr<IMF2DBuffer> buf2d;
-        if (SUCCEEDED(dxgiBuf->QueryInterface(__uuidof(IMF2DBuffer), buf2d.vput())) && buf2d) {
-            DWORD len = 0;
-            if (SUCCEEDED(buf2d->GetContiguousLength(&len))) {
-                const HRESULT setLenHr = dxgiBuf->SetCurrentLength(len);
-                if (FAILED(setLenHr)) {
-                    // Non-fatal on DXGI surface buffers that ignore SetCurrentLength.
+        if (!cachedDxgiBuf_ || cachedDxgiTex_ != in.nv12Texture) {
+            cachedDxgiBuf_.reset();
+            hr = api_->createDxgiSurfaceBuffer(__uuidof(ID3D11Texture2D), in.nv12Texture, 0, FALSE,
+                                               cachedDxgiBuf_.put());
+            if (FAILED(hr) || !cachedDxgiBuf_) {
+                out.status = WinEncodeStatus::Failed;
+                out.errorCode = static_cast<int64_t>(hr);
+                out.errorDetail = "MFCreateDXGISurfaceBuffer failed (" + hrHex(hr) + ")";
+                return out;
+            }
+            ComPtr<IMF2DBuffer> buf2d;
+            if (SUCCEEDED(cachedDxgiBuf_->QueryInterface(__uuidof(IMF2DBuffer), buf2d.vput())) &&
+                buf2d) {
+                DWORD len = 0;
+                if (SUCCEEDED(buf2d->GetContiguousLength(&len))) {
+                    const HRESULT setLenHr = cachedDxgiBuf_->SetCurrentLength(len);
+                    if (FAILED(setLenHr)) {
+                        // Non-fatal on DXGI surface buffers that ignore SetCurrentLength.
+                    }
                 }
             }
+            cachedDxgiTex_ = in.nv12Texture;
+            sample->RemoveAllBuffers();
+            hr = sample->AddBuffer(cachedDxgiBuf_.get());
         }
-        hr = sample->AddBuffer(dxgiBuf.get());
     } else {
         // On `Again`, skip redundant GPU->CPU staging readback and reuse the
         // already-uploaded NV12 CPU buffer.
@@ -1145,7 +1155,14 @@ WinEncodeOutput MftEncoder::encode(const WinEncodeInput& in) {
             }
             hasUploadedCpuFrame_ = true;
         }
-        hr = sample->AddBuffer(reusableCpuBuf_.get());
+        DWORD bufCount = 0;
+        if (FAILED(sample->GetBufferCount(&bufCount)) || bufCount == 0U ||
+            cachedDxgiTex_ != nullptr) {
+            cachedDxgiTex_ = nullptr;
+            cachedDxgiBuf_.reset();
+            sample->RemoveAllBuffers();
+            hr = sample->AddBuffer(reusableCpuBuf_.get());
+        }
     }
 
     if (FAILED(hr)) {
@@ -1167,7 +1184,7 @@ WinEncodeOutput MftEncoder::encode(const WinEncodeInput& in) {
         return out;
     }
 
-    return isAsync_ ? encodeAsync(sample.get()) : encodeSync(sample.get());
+    return isAsync_ ? encodeAsync(sample) : encodeSync(sample);
 }
 
 WinEncodeOutput MftEncoder::encodeSync(IMFSample* inputSample) {
@@ -1409,8 +1426,12 @@ void MftEncoder::shutdown() noexcept {
     transform_.reset();
     dxgiManager_.reset();
     reusableCpuBuf_.reset();
+    reusableInputSample_.reset();
+    cachedDxgiBuf_.reset();
+    cachedDxgiTex_ = nullptr;
     reusableOutputSample_.reset();
     reusableOutputBuf_.reset();
+    bitrateGate_.reset();
     stagingNv12_.reset();
     stagingY_.reset();
     stagingUv_.reset();

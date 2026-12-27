@@ -65,9 +65,14 @@ class PortalPipeWireCapture final : public ILinuxCapture {
 
     // Connects directly to a PipeWire ScreenCast node ID created by a
     // compositor virtual display (KWin StreamVirtualOutput / Mutter RecordVirtual)
-    // without opening an xdg-desktop-portal session.
+    // or SteamOS Gamescope without opening an xdg-desktop-portal session.
     PictureStartResult startWithDirectNode(uint32_t nodeId, uint32_t hintWidth, uint32_t hintHeight,
                                            const CaptureCallbacks& callbacks);
+
+    // Discovers a live Gamescope PipeWire video source node (`node.name == "gamescope"`,
+    // `media.class == "Video/Source"`) via PipeWire registry without prompting a portal.
+    // Returns 0 when PipeWire is unavailable or no gamescope video node is published.
+    static uint32_t discoverGamescopeNodeId();
     void stopProduction() override;
     void stop() override;
 

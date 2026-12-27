@@ -6,6 +6,7 @@
 
 #ifdef _WIN32
 
+#include "core/screen/bitrate_reconfig.h"
 #include "platform/windows/screen/win_com.h"
 #include "platform/windows/screen/win_dll_loader.h"
 #include "platform/windows/screen/win_video_encoder.h"
@@ -63,6 +64,7 @@ class AmfEncoder final : public IWinVideoEncoder {
     uint32_t fps_ = 60;
     uint64_t currentBitrate_ = 0;
     uint32_t currentMaxBytes_ = 0;
+    BitrateReconfigGate bitrateGate_;
     uint64_t frameIndex_ = 0;
     bool ltrEnabled_ = false;
     uint32_t nextLtrSlot_ = 0U;

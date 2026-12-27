@@ -145,6 +145,7 @@ set(SATELLITE_SCREEN_CORE_SOURCES
     src/core/screen/screen_director.cpp
     src/core/screen/app_table.cpp
     src/core/screen/app_close_policy.cpp
+    src/core/screen/steam_vdf.cpp
     src/core/screen/picture_link.cpp
     src/core/screen/stream_headers.cpp
     src/core/screen/bitstream_vui.cpp
@@ -414,6 +415,7 @@ set(SATELLITE_LINUX_SOURCES
     src/platform/posix/crypto_posix.cpp
     src/platform/linux/gamepad_backend.cpp
     src/platform/linux/gamepad_adapter.cpp
+    src/platform/linux/linux_session_watcher.cpp
     src/platform/linux/tray.cpp
     src/platform/linux/updater_adapter.cpp
     ${SATELLITE_LINUX_SCREEN_SOURCES}
@@ -796,6 +798,7 @@ elseif(APPLE)
         "-framework CoreAudio"
         "-framework AudioToolbox"
         "-framework CoreGraphics"
+        "-framework ApplicationServices"
     )
 
     target_compile_options(satellite PRIVATE -Wall -Wextra)
@@ -1671,6 +1674,8 @@ else()
 endif()
 satellite_add_pure_test(test_screen_director tests/test_screen_director.cpp)
 satellite_add_pure_test(test_screen_app_close_reliability tests/test_screen_app_close_reliability.cpp)
+satellite_add_pure_test(test_protocol7_steamos tests/test_protocol7_steamos.cpp)
+satellite_link_opus(test_protocol7_steamos)
 satellite_add_pure_test(test_ipv4_util tests/test_ipv4_util.cpp)
 satellite_add_pure_test(test_semver tests/test_semver.cpp)
 satellite_add_pure_test(test_mdns_rejoin tests/test_mdns_rejoin.cpp)
@@ -2278,6 +2283,7 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         src/net/routes_common.cpp
         src/net/event_stream.cpp
         src/net/admin_json.cpp
+        src/net/machine_id.cpp
         src/net/pairing_keys.cpp
         src/net/pairing_service.cpp
         src/net/local_iface.cpp
@@ -2335,6 +2341,8 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             Threads::Threads
             "-framework IOKit"
             "-framework CoreFoundation"
+            "-framework CoreGraphics"
+            "-framework ApplicationServices"
         )
     else()
         target_link_libraries(satellite_test_route_common PUBLIC
@@ -2379,6 +2387,8 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             target_link_libraries(${name} PRIVATE
                 "-framework IOKit"
                 "-framework CoreFoundation"
+                "-framework CoreGraphics"
+                "-framework ApplicationServices"
             )
         endif()
         add_test(NAME ${name} COMMAND ${name})
@@ -2628,6 +2638,8 @@ if(APPLE)
     target_link_libraries(test_mac_hid_smoke PRIVATE
         "-framework IOKit"
         "-framework CoreFoundation"
+        "-framework CoreGraphics"
+        "-framework ApplicationServices"
     )
     add_test(NAME mac_hid_smoke COMMAND test_mac_hid_smoke)
     set_tests_properties(mac_hid_smoke PROPERTIES SKIP_RETURN_CODE 77)
@@ -2653,6 +2665,8 @@ if(APPLE)
         Threads::Threads
         "-framework IOKit"
         "-framework CoreFoundation"
+        "-framework CoreGraphics"
+        "-framework ApplicationServices"
     )
     add_test(NAME mac_hid_lockfree COMMAND test_mac_hid_lockfree)
 
@@ -2845,6 +2859,7 @@ if(WIN32)
         ws2_32
         user32
         setupapi
+        avrt
     )
     satellite_test_target(test_vigem_adapter)
     if(MINGW)
@@ -3304,4 +3319,116 @@ if(TEST web_screen_ui)
 endif()
 if(TEST test_cast_control)
     set_tests_properties(test_cast_control PROPERTIES COST 8)
+endif()
+
+# ── Clean-room GameStream / Sunshine / Apollo / Vibepollo host front end ─────
+if(TARGET satellite)
+    set(SATELLITE_GAMESTREAM_SOURCES
+        src/gamestream/gs_trust_store.cpp
+        src/gamestream/gs_pairing.cpp
+        src/gamestream/gs_mdns.cpp
+        src/gamestream/gs_http_server.cpp
+        src/gamestream/gs_rtsp_server.cpp
+        src/gamestream/gs_video_sender.cpp
+        src/gamestream/gs_audio_sender.cpp
+        src/gamestream/gs_control_server.cpp
+        src/gamestream/gs_host.cpp
+    )
+    add_library(satellite_gamestream STATIC ${SATELLITE_GAMESTREAM_SOURCES})
+    target_include_directories(satellite_gamestream PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_definitions(satellite_gamestream PRIVATE
+        CPPHTTPLIB_NO_EXCEPTIONS
+        CPPHTTPLIB_OPENSSL_SUPPORT
+    )
+    if(WIN32)
+        target_compile_definitions(satellite_gamestream PRIVATE _WIN32_WINNT=0x0A00)
+    endif()
+    satellite_test_warnings(satellite_gamestream)
+    satellite_link_opus(satellite_gamestream PUBLIC)
+    satellite_link_sodium(satellite_gamestream PUBLIC)
+    target_link_libraries(satellite_gamestream PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+    if(WIN32)
+        target_link_libraries(satellite_gamestream PUBLIC ws2_32 crypt32 avrt)
+    elseif(APPLE)
+        target_link_libraries(satellite_gamestream PUBLIC
+            "-framework CoreFoundation" "-framework Security")
+    endif()
+
+    target_sources(satellite PRIVATE src/gamestream/gs_satellite_adapter.cpp)
+    target_link_libraries(satellite PRIVATE satellite_gamestream)
+
+    if(TARGET test_lock_laws)
+        # Compile GameStream sources directly into test_lock_laws so TrackedMutex
+        # carries SATELLITE_LOCK_STATS instrumentation without ODR mismatch.
+        target_sources(test_lock_laws PRIVATE
+            ${SATELLITE_GAMESTREAM_SOURCES}
+            src/gamestream/gs_satellite_adapter.cpp
+        )
+        target_compile_definitions(test_lock_laws PRIVATE
+            CPPHTTPLIB_OPENSSL_SUPPORT
+        )
+        if(WIN32)
+            target_link_libraries(test_lock_laws PRIVATE crypt32)
+        elseif(APPLE)
+            target_link_libraries(test_lock_laws PRIVATE "-framework Security")
+        endif()
+    endif()
+
+    foreach(gs_test IN ITEMS
+        test_gamestream_pairing
+        test_gamestream_http
+        test_gamestream_rtsp
+        test_gamestream_media
+        test_gamestream_control
+    )
+        add_executable(${gs_test}
+            tests/${gs_test}.cpp
+            src/net/mdns_protocol.cpp
+        )
+        if(gs_test STREQUAL "test_gamestream_http")
+            target_sources(${gs_test} PRIVATE src/net/mdns_records.cpp)
+            target_compile_definitions(${gs_test} PRIVATE
+                CPPHTTPLIB_NO_EXCEPTIONS
+                CPPHTTPLIB_OPENSSL_SUPPORT
+            )
+        elseif(gs_test STREQUAL "test_gamestream_media")
+            satellite_link_opus(${gs_test})
+        endif()
+        if(WIN32)
+            target_compile_definitions(${gs_test} PRIVATE _WIN32_WINNT=0x0A00)
+            if(MINGW)
+                target_link_options(${gs_test} PRIVATE -static)
+            endif()
+        endif()
+        target_include_directories(${gs_test} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries(${gs_test} PRIVATE satellite_gamestream)
+        satellite_test_target(${gs_test})
+        add_test(NAME ${gs_test} COMMAND ${gs_test})
+    endforeach()
+
+    add_executable(test_gamestream_adapter
+        tests/test_gamestream_adapter.cpp
+        src/gamestream/gs_satellite_adapter.cpp
+        src/net/mdns_protocol.cpp
+    )
+    target_compile_definitions(test_gamestream_adapter PRIVATE
+        CPPHTTPLIB_NO_EXCEPTIONS
+        CPPHTTPLIB_OPENSSL_SUPPORT
+    )
+    if(WIN32)
+        target_compile_definitions(test_gamestream_adapter PRIVATE _WIN32_WINNT=0x0A00)
+        if(MINGW)
+            target_link_options(test_gamestream_adapter PRIVATE -static)
+        endif()
+    endif()
+    target_include_directories(test_gamestream_adapter PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    satellite_use_platform_headers(test_gamestream_adapter)
+    satellite_link_opus(test_gamestream_adapter)
+    satellite_link_sodium(test_gamestream_adapter)
+    target_link_libraries(test_gamestream_adapter PRIVATE
+        satellite_gamestream
+        satellite_test_session_plain
+    )
+    satellite_test_target(test_gamestream_adapter)
+    add_test(NAME test_gamestream_adapter COMMAND test_gamestream_adapter)
 endif()

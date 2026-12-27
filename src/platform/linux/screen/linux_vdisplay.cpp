@@ -4,22 +4,31 @@
 #include "core/byte_order.h"
 #include "core/hex.h"
 #include "core/json.h"
+#include "platform/linux/screen/portal_pipewire_capture.h"
 #include "platform/linux/screen/wayland_image_copy_capture.h"
+
+#include <cstdio>
 
 #include <fcntl.h>
 #include <poll.h>
+#include <spawn.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <set>
+#include <string_view>
+
+extern char** environ;
 
 namespace satellite::screen::linuxos {
 
@@ -28,6 +37,77 @@ namespace {
 constexpr std::array<uint8_t, 6> SWAY_IPC_MAGIC = {'i', '3', '-', 'i', 'p', 'c'};
 constexpr size_t SWAY_IPC_HEADER_SIZE = 14U;
 constexpr size_t MAX_IPC_REPLY_BYTES = size_t{1024} * size_t{1024};
+
+bool probeKwinVersion(uint32_t& outMajor, uint32_t& outMinor) {
+    int pipeFds[2] = {-1, -1};
+    if (::pipe(pipeFds) != 0) return false;
+
+    posix_spawn_file_actions_t actions{};
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        ::close(pipeFds[0]);
+        ::close(pipeFds[1]);
+        return false;
+    }
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&actions, pipeFds[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addclose(&actions, pipeFds[0]);
+    posix_spawn_file_actions_addclose(&actions, pipeFds[1]);
+
+    char prog[] = "kwin_wayland";
+    char arg1[] = "--version";
+    char* const argv[] = {prog, arg1, nullptr};
+    pid_t pid = 0;
+    const int rc = ::posix_spawnp(&pid, prog, &actions, nullptr, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    ::close(pipeFds[1]);
+    if (rc != 0) {
+        ::close(pipeFds[0]);
+        return false;
+    }
+
+    char line[128] = {};
+    size_t got = 0U;
+    while (got + 1U < sizeof(line)) {
+        const ssize_t n = ::read(pipeFds[0], line + got, sizeof(line) - 1U - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        got += static_cast<size_t>(n);
+    }
+    ::close(pipeFds[0]);
+
+    int status = 0;
+    pid_t waited = -1;
+    do { waited = ::waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+    if (waited != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return false;
+
+    const char* p = line;
+    const char* end = line + got;
+    if (const auto* nl = static_cast<const char*>(std::memchr(p, '\n', got)); nl != nullptr) {
+        end = nl;
+    }
+    const auto stripPrefix = [&](const char* prefix, size_t prefixLen) -> bool {
+        if (static_cast<size_t>(end - p) >= prefixLen && std::memcmp(p, prefix, prefixLen) == 0) {
+            p += prefixLen;
+            return true;
+        }
+        return false;
+    };
+    if (!stripPrefix("kwin ", 5U) && !stripPrefix("kwin_wayland ", 13U)) return false;
+
+    uint32_t maj = 0U;
+    uint32_t min = 0U;
+    const auto r1 = std::from_chars(p, end, maj);
+    if (r1.ec != std::errc{} || r1.ptr == end || *r1.ptr != '.') return false;
+    const auto r2 = std::from_chars(r1.ptr + 1, end, min);
+    if (r2.ec != std::errc{}) return false;
+    outMajor = maj;
+    outMinor = min;
+    return true;
+}
 
 constexpr const char* KWIN_BUS = "org.kde.KWin";
 constexpr const char* KWIN_SCREENCAST_PATH = "/org/kde/KWin/ScreenCast";
@@ -374,15 +454,25 @@ LinuxCompositorProbe LinuxVirtualDisplayPort::gatherEnvironmentProbe() const {
         const WaylandImageCopyProbe wlProbe = probeWaylandExtImageCopyCapture();
         probe.extImageCopyCaptureSupported = wlProbe.supported;
     }
+    probe.gamescopePipeWireNodeAvailable = PortalPipeWireCapture::discoverGamescopeNodeId() > 0U;
 
     DbusPrivateConnection bus;
     if (bus.connect(DBUS_BUS_SESSION_TYPE)) {
         probe.kwinScreenCastAvailable = bus.nameHasOwner(KWIN_BUS);
         probe.mutterScreenCastAvailable = bus.nameHasOwner(MUTTER_BUS);
         if (probe.kwinScreenCastAvailable) {
-            // Plasma 6+ supports KWin ScreenCast; default version to 6.0 unless queried higher.
+            // Probe real KWin version so Plasma 6.2+/6.6+ unlock real HDR10 and
+            // high-refresh virtual outputs instead of hardcoding 6.0 / 60 Hz.
             probe.kwinVersionMajor = 6U;
             probe.kwinVersionMinor = 0U;
+            uint32_t maj = 0U;
+            uint32_t min = 0U;
+            if (probeKwinVersion(maj, min)) {
+                probe.kwinVersionMajor = maj;
+                probe.kwinVersionMinor = min;
+            }
+            probe.kwinHdrSupported = (probe.kwinVersionMajor > 6U) ||
+                                     (probe.kwinVersionMajor == 6U && probe.kwinVersionMinor >= 2U);
         }
         if (probe.mutterScreenCastAvailable) probe.mutterVersionMajor = 46U;
 
@@ -560,7 +650,7 @@ bool LinuxVirtualDisplayPort::startKWinLocked(const LinuxVirtualDisplayDecision&
     state_.width = static_cast<uint32_t>(w);
     state_.height = static_cast<uint32_t>(h);
     state_.refreshHz = std::min(spec.mode.virtualRefreshHz, decision.maxRefreshHz);
-    state_.hdr10 = false;
+    state_.hdr10 = decision.hdr10Supported && spec.mode.hdr10;
     return true;
 }
 
@@ -668,12 +758,35 @@ bool LinuxVirtualDisplayPort::startMutterLocked(const LinuxVirtualDisplayDecisio
     state_.width = spec.mode.width;
     state_.height = spec.mode.height;
     state_.refreshHz = std::min(spec.mode.virtualRefreshHz, decision.maxRefreshHz);
-    state_.hdr10 = false;
+    state_.hdr10 = decision.hdr10Supported && spec.mode.hdr10;
     return true;
 }
 
-bool LinuxVirtualDisplayPort::startGamescopeLocked(const VirtualDisplayStartSpec& spec,
+bool LinuxVirtualDisplayPort::startGamescopeLocked(const LinuxVirtualDisplayDecision& decision,
+                                                   const VirtualDisplayStartSpec& spec,
                                                    std::string& errorDetail) {
+    if (decision.captureExistingGamescope) {
+        // Already running inside SteamOS / handheld gamescope-session: attach directly
+        // to the live Gamescope PipeWire video source node instead of spawning a
+        // broken nested empty headless gamescope instance.
+        const uint32_t nodeId = PortalPipeWireCapture::discoverGamescopeNodeId();
+        if (nodeId == 0U) {
+            errorDetail = "Gamescope PipeWire video source node not found";
+            return false;
+        }
+        activeBackend_ = LinuxVDisplayBackend::GamescopeHeadless;
+        activeOutputName_ = "gamescope";
+        activePipeWireNodeId_.store(nodeId, std::memory_order_release);
+        state_.active = true;
+        state_.driverId = VirtualDisplayDriverId::Gamescope;
+        state_.displayId = formatLinuxDisplayId(activeOutputName_);
+        state_.width = spec.mode.width;
+        state_.height = spec.mode.height;
+        state_.refreshHz = spec.mode.virtualRefreshHz;
+        state_.hdr10 = decision.hdr10Supported && spec.mode.hdr10;
+        return true;
+    }
+
     GamescopeLaunchSpec gs;
     gs.width = spec.mode.width;
     gs.height = spec.mode.height;
@@ -775,7 +888,7 @@ LinuxVirtualDisplayPort::startVirtualDisplay(const VirtualDisplayStartSpec& spec
         ok = startMutterLocked(decision, spec, errorDetail);
         break;
     case LinuxVDisplayBackend::GamescopeHeadless:
-        ok = startGamescopeLocked(spec, errorDetail);
+        ok = startGamescopeLocked(decision, spec, errorDetail);
         break;
     case LinuxVDisplayBackend::PortalVirtual:
         errorDetail = "Portal virtual output is managed via PortalPipeWireCapture";

@@ -6,6 +6,7 @@
 #include "crypto.h"
 #include "file_log.h"
 #include "gamepad_adapter.h"
+#include "linux_session_watcher.h"
 #include "netlink_rejoin.h"
 #include "process_barrier.h"
 #include "tray.h"
@@ -16,9 +17,13 @@
 #include "net/receiver.h"
 #include "net/webserver.h"
 #include "net/discovery.h"
+#include "net/local_iface.h"
+#include "net/machine_id.h"
 #include "net/mdns_responder.h"
 #include "net/pairing.h"
 #include "net/session_crypto.h"
+#include "net/tls.h"
+#include "gamestream/gs_satellite_adapter.h"
 
 #include "adapters/client_adapter.h"
 #include "adapters/log_adapter.h"
@@ -31,6 +36,7 @@
 #include "platform/linux/screen/linux_screen_sign.h"
 #include "platform/linux/screen/x11_capture.h"
 
+#include "core/ipv4_util.h"
 #include "core/session_service.h"
 #include "core/update_service.h"
 
@@ -353,6 +359,9 @@ int main() {
     logPrivateFiles(privateFiles);
 
     GamepadAdapter gamepadAdapter;
+    // Pre-open host-global virtual pointer & keyboard uinput nodes on cold startup
+    // so zero-controller desktop/GameStream sessions work immediately.
+    gamepadAdapter.ensureInputDevicesOpen();
     ClientAdapter clientAdapter;
     satellite::screen::ScreenEpoch screenEpoch(screenEpochStart());
     // See the Windows main for why the codec is injected rather than built
@@ -361,8 +370,11 @@ int main() {
     satellite::audio::OpusCodecFactory audioCodecs;
     SessionService svc(gamepadAdapter, clientAdapter, logAdapter, deriveSessionKey, &audioCodecs,
                        processbarrier::registerPrivateExpedited());
+    svc.setKeyDeriverEx(deriveSessionKeyEx);
     svc.setAudioPolicy(audioPolicyFromConfig);
     svc.setMousePolicy(mouseControlAllowedFromConfig);
+    svc.setKeyboardPolicy(keyboardControlAllowedFromConfig);
+    svc.setClipboardPolicy(clipboardSyncAllowedFromConfig);
     g_webDir = resolveWebDir();
     satellite::screen::ScreenHostCallbacks screenCallbacks;
     screenCallbacks.loadRestoreToken = [] { return g_configStore->current()->screenRestoreToken; };
@@ -378,9 +390,12 @@ int main() {
         satellite::screen::ScreenHostPorts::forThisRun(
             satellite::cast::castPort(SATELLITE_VERSION, castMedia), &logAdapter,
             std::move(screenCallbacks));
+    satellite::screen::ScreenWaits screenWaits;
+    screenWaits.launcherHandoffGrace =
+        std::chrono::microseconds(satellite::screen::LAUNCHER_HANDOFF_GRACE_US);
     satellite::screen::ScreenService screen(
         screenPorts.refs(), screenSettingsFromConfig(), svc, screenEpoch, logAdapter,
-        satellite::screen::fastestGfKernel().multiplyAdd, {}, castMedia);
+        satellite::screen::fastestGfKernel().multiplyAdd, screenWaits, castMedia);
     std::string screenSignIcon = "dish-satellite-symbolic";
     if (!g_webDir.empty()) {
         struct stat iconSt{};
@@ -401,19 +416,24 @@ int main() {
     setListeningStateCallback(requestTrayRefresh);
     auto lastNetworkIface =
         std::make_shared<std::string>(g_configStore->current()->networkInterface);
+    auto lastGamestream = std::make_shared<bool>(g_configStore->current()->gamestreamHost);
     auto ifaceMtx = std::make_shared<std::mutex>();
-    g_configStore->setChangeCallback([lastNetworkIface, ifaceMtx] {
+    g_configStore->setChangeCallback([lastNetworkIface, lastGamestream, ifaceMtx] {
         wakeDiscovery();
-        const std::string nextIface = g_configStore->current()->networkInterface;
-        bool ifaceChanged = false;
+        const auto cur = g_configStore->current();
+        bool mdnsChanged = false;
         {
             std::lock_guard<std::mutex> lk(*ifaceMtx);
-            if (*lastNetworkIface != nextIface) {
-                *lastNetworkIface = nextIface;
-                ifaceChanged = true;
+            if (*lastNetworkIface != cur->networkInterface) {
+                *lastNetworkIface = cur->networkInterface;
+                mdnsChanged = true;
+            }
+            if (*lastGamestream != cur->gamestreamHost) {
+                *lastGamestream = cur->gamestreamHost;
+                mdnsChanged = true;
             }
         }
-        if (ifaceChanged) requestMdnsRejoin();
+        if (mdnsChanged) requestMdnsRejoin();
         requestTrayRefresh();
     });
 
@@ -429,24 +449,58 @@ int main() {
     controllerDb.load();
     controllerDb.start();
 
+    // Opt-in clean-room GameStream LAN host (off by default; zero sockets until enabled).
+    satellite::gamestream::GameStreamSatelliteOptions gsOpts;
+    gsOpts.isolatedTrustDir = std::filesystem::path(configPath()).parent_path() / "gamestream";
+    gsOpts.uniqueId = ensureMachineId();
+    gsOpts.refreshIdentity = [](satellite::gamestream::HostIdentity& id) {
+        char hostBuf[128] = {};
+        if (netGetHostname(hostBuf, sizeof(hostBuf)) && hostBuf[0] != '\0') {
+            id.hostName = hostBuf;
+        }
+        const std::string iface = g_configStore->current()->networkInterface;
+        uint32_t ipv4 = 0U;
+        if (resolveBoundIPv4(iface, ipv4)) { id.localIp = satellite::formatIPv4Nbo(ipv4); }
+        const std::string mac = primaryMacAddress(iface);
+        if (!mac.empty()) { id.macAddress = mac; }
+    };
+    satellite::gamestream::GameStreamSatelliteAdapter gamestreamHost(std::move(gsOpts), svc,
+                                                                     &screen, &logAdapter);
+
     // The routes and the servers they are registered on, here for the whole
     // run: the server threads are joined before any of these goes.
     PinRotation pins;
-    const RouteServices services{svc, pins, &updateService, &controllerDb, &screen};
+    const RouteServices services{svc,     pins,    &updateService,  &controllerDb,
+                                 &screen, nullptr, &gamestreamHost, &serverCertSha256Hex};
     HttpServers servers;
+    satellite::linuxos::LinuxSessionWatcher sessionWatcher;
+    sessionWatcher.start([&screen] {
+        logMsg(LogLevel::INFO, "linux", "Compositor session changed; refreshing screen host");
+        screen.settingsChanged();
+        requestTrayRefresh();
+    });
     screenSign.start();
     screen.start();
+    if (const auto gsCfg = g_configStore->current(); gsCfg->gamestreamHost) {
+        gamestreamHost.start(static_cast<uint16_t>(gsCfg->gamestreamHttpPort),
+                             gsCfg->gamestreamAllowDoubleRefresh);
+    }
     openClientServer(servers);
     openNetlinkWakePipe();
     Workers workers = startWorkers(svc, clientAdapter, servers, services);
     satellite::io::stderrWritten(std::fprintf(stderr, "%s running; web UI at http://localhost:%d\n",
                                               APP_TITLE, g_configStore->current()->webPort));
 
-    if (!runTrayLoop(updateService, svc, screen, screenSign)) runHeadlessLoop();
+    if (!runTrayLoop(updateService, svc, screen, screenSign) || g_appRunning) {
+        if (g_appRunning) runHeadlessLoop();
+    }
+
+    sessionWatcher.stop();
 
     stopServers(servers);
     updateService.stop();
     joinWorkers(workers);
+    gamestreamHost.stop();
     screen.setChangeCallback({});
     screen.stop();
     screenSign.stop();

@@ -36,6 +36,10 @@ class WgcCapture {
     WgcCapture(const WgcCapture&) = delete;
     WgcCapture& operator=(const WgcCapture&) = delete;
 
+    // Optional caller-owned Win32 event signaled immediately from WGC's
+    // FrameArrived callback so capture never relies on polling sleeps.
+    void setFrameArrivedEvent(HANDLE event) noexcept { frameArrivedEvent_ = event; }
+
     // Initializes a free-threaded WGC frame pool and capture session targeting `monitor`
     // on the supplied D3D11 device (zero CPU readback).
     bool initialize(ID3D11Device* device, ID3D11DeviceContext* context, HMONITOR monitor,
@@ -59,6 +63,10 @@ class WgcCapture {
     ComPtr<IUnknown> captureItem_;
     ComPtr<IUnknown> framePool_;
     ComPtr<IUnknown> session_;
+    ComPtr<IUnknown> frameArrivedHandler_;
+    INT64 frameArrivedToken_ = 0;
+    bool frameArrivedRegistered_ = false;
+    HANDLE frameArrivedEvent_ = nullptr;
     ComPtr<ID3D11Texture2D> gpuCopyTex_;
     D3D11_TEXTURE2D_DESC gpuCopyDesc_{};
     uint32_t poolWidth_ = 0;

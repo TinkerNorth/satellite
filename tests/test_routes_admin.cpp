@@ -13,6 +13,7 @@
 // writes + autostart artifacts live there); g_webDir points at a tmp web root.
 #include "../src/adapters/controller_db_adapter.h"
 #include "../src/core/controller_db_service.h"
+#include "../src/core/gamestream_hook.h"
 #include "../src/core/json.h"
 #include "../src/core/log_writer.h"
 #include "../src/core/session_service.h"
@@ -531,8 +532,18 @@ int main() {
                 EXPECT_EQ(jsonBool(j, "screenSupported", true), false);
             }
             auto caps = cli.Get("/api/server/capabilities");
-            EXPECT(caps && caps->body.find(R"("screen":{"supported":false,"available":false})") !=
-                               std::string::npos);
+            EXPECT(caps && caps->status == 200);
+            if (caps) {
+                Json cj = parseJson(caps->body);
+                EXPECT_EQ(jsonInt(cj, "protocolVersion"), static_cast<long>(PROTOCOL_VERSION));
+                EXPECT(cj.contains("host") && cj["host"].contains("screen"));
+                EXPECT_EQ(jsonBool(cj["host"]["screen"], "supported", true), false);
+                EXPECT_EQ(jsonBool(cj["host"]["screen"], "available", true), false);
+                EXPECT(cj["host"].contains("keyboardControl"));
+                EXPECT(cj["host"].contains("clipboard"));
+                EXPECT(cj["host"].contains("power"));
+                EXPECT(cj["host"].contains("gamestreamHost"));
+            }
 
             TEST("POST /api/config: a screenPort another listener uses is refused and named");
             auto taken = cli.Post("/api/config", R"({"allowScreen":false,"screenPort":4242})",
@@ -864,9 +875,36 @@ int main() {
             }
         }
 
-        // ---- PIN status ---------------------------------------------------------------
+        // ---- PIN status + explicit 120 s pairing window -------------------------------
         {
-            TEST("GET /api/pin/status: live 4-digit PIN + rotation countdown");
+            TEST("GET /api/pin/status: closed by default until operator opens a pairing window");
+            auto closedRes = cli.Get("/api/pin/status");
+            EXPECT(closedRes && closedRes->status == 200);
+            if (closedRes) {
+                Json j = parseJson(closedRes->body);
+                EXPECT_EQ(jsonStr(j, "state"), std::string("closed"));
+                EXPECT_EQ(jsonBool(j, "windowOpen", true), false);
+                EXPECT_EQ(jsonStr(j, "currentPin"), std::string(""));
+                EXPECT_EQ(jsonInt(j, "secondsRemaining"), 0L);
+            }
+
+            TEST("POST /api/pair/window: opens 120 s window with 4-digit PIN and QR URI");
+            auto openRes = cli.Post("/api/pair/window", R"({"digits":4})", "application/json");
+            EXPECT(openRes && openRes->status == 200);
+            if (openRes) {
+                Json j = parseJson(openRes->body);
+                std::string pin = jsonStr(j, "currentPin");
+                EXPECT_EQ(pin.size(), size_t{4});
+                EXPECT(pin.find_first_not_of("0123456789") == std::string::npos);
+                EXPECT_EQ(jsonBool(j, "windowOpen"), true);
+                EXPECT(jsonInt(j, "secondsRemaining") > 0);
+                EXPECT(jsonInt(j, "secondsRemaining") <= 120);
+                EXPECT_EQ(jsonStr(j, "state"), std::string("active"));
+                EXPECT_EQ(jsonStr(j, "qrSecret").size(), size_t{32});
+                EXPECT(jsonStr(j, "qrUri").rfind("dish://pair?v=7&", 0) == 0);
+            }
+
+            TEST("GET /api/pin/status: echoes the open 4-digit PIN and 120 s countdown");
             auto res = cli.Get("/api/pin/status");
             EXPECT(res && res->status == 200);
             if (res) {
@@ -875,8 +913,24 @@ int main() {
                 EXPECT_EQ(pin.size(), size_t{4});
                 EXPECT(pin.find_first_not_of("0123456789") == std::string::npos);
                 EXPECT(jsonInt(j, "secondsRemaining") > 0);
-                EXPECT(jsonInt(j, "secondsRemaining") <= 300);
+                EXPECT(jsonInt(j, "secondsRemaining") <= 120);
                 EXPECT(jsonStr(j, "state") == "active" || jsonStr(j, "state") == "paired");
+            }
+
+            TEST("POST /api/pair/window: supports 6-digit PINs and explicit close");
+            auto sixRes = cli.Post("/api/pair/window", R"({"digits":6})", "application/json");
+            EXPECT(sixRes && sixRes->status == 200);
+            if (sixRes) {
+                Json j = parseJson(sixRes->body);
+                EXPECT_EQ(jsonStr(j, "currentPin").size(), size_t{6});
+                EXPECT_EQ(jsonInt(j, "pinDigits"), 6L);
+            }
+            auto closeRes = cli.Post("/api/pair/window", R"({"close":true})", "application/json");
+            EXPECT(closeRes && closeRes->status == 200);
+            if (closeRes) {
+                Json j = parseJson(closeRes->body);
+                EXPECT_EQ(jsonStr(j, "state"), std::string("closed"));
+                EXPECT_EQ(jsonBool(j, "windowOpen", true), false);
             }
         }
 
@@ -1340,6 +1394,93 @@ int main() {
             }
 
             svc.closeSessionById(session.connectionId, "", CLOSE_REASON_KICKED, false);
+        }
+
+        // ---- GameStream host admin routes ----------------------------------------------
+        {
+            TEST("GET /api/gamestream/status, POST /api/config gamestreamHost toggle, POST "
+                 "/api/gamestream/pin");
+            struct FakeGameStreamHost final : satellite::IGameStreamHostPort {
+                bool start(uint16_t port, bool allowDouble) override {
+                    running = true;
+                    httpPort = port;
+                    httpsPort = port > 5U ? static_cast<uint16_t>(port - 5U) : uint16_t{47984U};
+                    lastDoubleRefresh = allowDouble;
+                    ++startCalls;
+                    return true;
+                }
+                void stop() override {
+                    running = false;
+                    ++stopCalls;
+                }
+                satellite::GameStreamStatus status() const override {
+                    satellite::GameStreamStatus st;
+                    st.compiled = true;
+                    st.enabled = running;
+                    st.running = running;
+                    st.httpPort = httpPort;
+                    st.httpsPort = httpsPort;
+                    return st;
+                }
+                bool submitPin(const std::string& pin) override {
+                    if (!running || pin.size() < 4U) return false;
+                    lastPin = pin;
+                    return true;
+                }
+                bool running = false;
+                uint16_t httpPort = 47989;
+                uint16_t httpsPort = 47984;
+                bool lastDoubleRefresh = true;
+                int startCalls = 0;
+                int stopCalls = 0;
+                std::string lastPin;
+            } fakeGs;
+
+            satellite::test::LoopbackServer gsServer;
+            RouteServices gsServices{svc, pins};
+            gsServices.gamestream = &fakeGs;
+            registerAdminRoutes(gsServer.server, gsServices, nullptr);
+            gsServer.start();
+            auto gsCli = gsServer.client();
+
+            auto st0 = gsCli.Get("/api/gamestream/status");
+            EXPECT(st0 && st0->status == 200);
+            if (st0) {
+                const Json j = parseJson(st0->body);
+                EXPECT_EQ(jsonBool(j, "compiled"), true);
+                EXPECT_EQ(jsonBool(j, "running"), false);
+            }
+            auto pinOff =
+                gsCli.Post("/api/gamestream/pin", R"({"pin":"1234"})", "application/json");
+            EXPECT(pinOff && pinOff->status == 400);
+
+            auto toggleOn = gsCli.Post(
+                "/api/config",
+                R"({"gamestreamHost":true,"gamestreamHttpPort":48189,"gamestreamAllowDoubleRefresh":false})",
+                "application/json");
+            EXPECT(toggleOn && toggleOn->status == 200);
+            EXPECT_EQ(fakeGs.startCalls, 1);
+            EXPECT(fakeGs.running);
+            EXPECT_EQ(fakeGs.httpPort, uint16_t{48189});
+            EXPECT(!fakeGs.lastDoubleRefresh);
+
+            auto st1 = gsCli.Get("/api/gamestream/status");
+            EXPECT(st1 && st1->status == 200);
+            if (st1) {
+                const Json j = parseJson(st1->body);
+                EXPECT_EQ(jsonBool(j, "running"), true);
+                EXPECT_EQ(jsonInt(j, "httpPort"), 48189L);
+            }
+
+            auto pinOn = gsCli.Post("/api/gamestream/pin", R"({"pin":"5678"})", "application/json");
+            EXPECT(pinOn && pinOn->status == 200);
+            EXPECT_EQ(fakeGs.lastPin, std::string("5678"));
+
+            auto toggleOff =
+                gsCli.Post("/api/config", R"({"gamestreamHost":false})", "application/json");
+            EXPECT(toggleOff && toggleOff->status == 200);
+            EXPECT_EQ(fakeGs.stopCalls, 1);
+            EXPECT(!fakeGs.running);
         }
 
         // ---- SSE endpoint presence -----------------------------------------------------

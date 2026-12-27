@@ -21,9 +21,13 @@
 #include "net/receiver.h"
 #include "net/webserver.h"
 #include "net/discovery.h"
+#include "net/local_iface.h"
+#include "net/machine_id.h"
 #include "net/mdns_responder.h"
 #include "net/pairing.h"
 #include "net/session_crypto.h"
+#include "net/tls.h"
+#include "gamestream/gs_satellite_adapter.h"
 
 #include "adapters/client_adapter.h"
 #include "adapters/log_adapter.h"
@@ -35,6 +39,7 @@
 #include "app/screen_settings.h"
 #include "platform/macos/screen/mac_screen_host.h"
 
+#include "core/ipv4_util.h"
 #include "core/session_service.h"
 #include "core/update_service.h"
 #include "adapters/crash_adapter.h"
@@ -230,15 +235,21 @@ static int runSatellite() {
         satellite::audio::OpusCodecFactory audioCodecs;
         SessionService svc(gamepadAdapter, clientAdapter, logAdapter, deriveSessionKey,
                            &audioCodecs);
+        svc.setKeyDeriverEx(deriveSessionKeyEx);
         svc.setAudioPolicy(audioPolicyFromConfig);
         svc.setMousePolicy(mouseControlAllowedFromConfig);
+        svc.setKeyboardPolicy(keyboardControlAllowedFromConfig);
+        svc.setClipboardPolicy(clipboardSyncAllowedFromConfig);
         auto castMedia = std::make_shared<satellite::cast::CastMediaBridge>();
         const satellite::screen::ScreenHostPorts screenPorts =
             satellite::screen::makeMacScreenHostPorts(
                 satellite::cast::castPort(SATELLITE_VERSION, castMedia), &logAdapter);
+        satellite::screen::ScreenWaits screenWaits;
+        screenWaits.launcherHandoffGrace =
+            std::chrono::microseconds(satellite::screen::LAUNCHER_HANDOFF_GRACE_US);
         satellite::screen::ScreenService screen(
             screenPorts.refs(), screenSettingsFromConfig(), svc, screenEpoch, logAdapter,
-            satellite::screen::fastestGfKernel().multiplyAdd, {}, castMedia);
+            satellite::screen::fastestGfKernel().multiplyAdd, screenWaits, castMedia);
         svc.setScreenHost({[&screen] { return screen.mediaSupport(); }, screenAllowedFromConfig,
                            &screenEpoch, &clientAdapter, &screen});
         svc.setSessionWakeCallback(wakeMaintenance);
@@ -246,19 +257,24 @@ static int runSatellite() {
         setListeningStateCallback(requestTrayRefresh);
         auto lastNetworkIface =
             std::make_shared<std::string>(g_configStore->current()->networkInterface);
+        auto lastGamestream = std::make_shared<bool>(g_configStore->current()->gamestreamHost);
         auto ifaceMtx = std::make_shared<std::mutex>();
-        g_configStore->setChangeCallback([lastNetworkIface, ifaceMtx] {
+        g_configStore->setChangeCallback([lastNetworkIface, lastGamestream, ifaceMtx] {
             wakeDiscovery();
-            const std::string nextIface = g_configStore->current()->networkInterface;
-            bool ifaceChanged = false;
+            const auto cur = g_configStore->current();
+            bool mdnsChanged = false;
             {
                 std::lock_guard<std::mutex> lk(*ifaceMtx);
-                if (*lastNetworkIface != nextIface) {
-                    *lastNetworkIface = nextIface;
-                    ifaceChanged = true;
+                if (*lastNetworkIface != cur->networkInterface) {
+                    *lastNetworkIface = cur->networkInterface;
+                    mdnsChanged = true;
+                }
+                if (*lastGamestream != cur->gamestreamHost) {
+                    *lastGamestream = cur->gamestreamHost;
+                    mdnsChanged = true;
                 }
             }
-            if (ifaceChanged) requestMdnsRejoin();
+            if (mdnsChanged) requestMdnsRejoin();
             requestTrayRefresh();
         });
 
@@ -276,14 +292,42 @@ static int runSatellite() {
         controllerDb.load();
         controllerDb.start();
 
+        // Opt-in clean-room GameStream LAN host (off by default; zero sockets until enabled).
+        satellite::gamestream::GameStreamSatelliteOptions gsOpts;
+        gsOpts.isolatedTrustDir = std::filesystem::path(configPath()).parent_path() / "gamestream";
+        gsOpts.uniqueId = ensureMachineId();
+        gsOpts.refreshIdentity = [](satellite::gamestream::HostIdentity& id) {
+            char hostBuf[128] = {};
+            if (netGetHostname(hostBuf, sizeof(hostBuf)) && hostBuf[0] != '\0') {
+                id.hostName = hostBuf;
+            }
+            const std::string iface = g_configStore->current()->networkInterface;
+            uint32_t ipv4 = 0U;
+            if (resolveBoundIPv4(iface, ipv4)) { id.localIp = satellite::formatIPv4Nbo(ipv4); }
+            const std::string mac = primaryMacAddress(iface);
+            if (!mac.empty()) { id.macAddress = mac; }
+        };
+        satellite::gamestream::GameStreamSatelliteAdapter gamestreamHost(std::move(gsOpts), svc,
+                                                                         &screen, &logAdapter);
+
         // The routes and the servers they are registered on, here for the
         // whole run: the server threads are joined before any of these goes.
         PinRotation pins;
-        const RouteServices services{svc,           pins,    &updateService,
-                                     &controllerDb, &screen, openScreenPermission};
+        const RouteServices services{svc,
+                                     pins,
+                                     &updateService,
+                                     &controllerDb,
+                                     &screen,
+                                     openScreenPermission,
+                                     &gamestreamHost,
+                                     &serverCertSha256Hex};
         HttpServers servers;
         screen.setChangeCallback(requestTrayRefresh);
         screen.start();
+        if (const auto gsCfg = g_configStore->current(); gsCfg->gamestreamHost) {
+            gamestreamHost.start(static_cast<uint16_t>(gsCfg->gamestreamHttpPort),
+                                 gsCfg->gamestreamAllowDoubleRefresh);
+        }
         openClientServer(servers);
         Workers workers = startWorkers(svc, clientAdapter, servers, services);
         SatelliteAppDelegate* delegate = [[SatelliteAppDelegate alloc] initWithServers:&servers];
@@ -297,6 +341,7 @@ static int runSatellite() {
         wakeMdnsResponder();
         updateService.stop();
         joinWorkers(workers);
+        gamestreamHost.stop();
         screen.stop();
         controllerDb.stop();
 

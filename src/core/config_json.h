@@ -29,6 +29,15 @@ inline std::string serializeConfig(const Config& cfg) {
     j["networkInterface"] = cfg.networkInterface;
     j["allowPublicNetwork"] = cfg.allowPublicNetwork;
     j["allowMouseControl"] = cfg.allowMouseControl;
+    j["allowKeyboardControl"] = cfg.allowKeyboardControl;
+    j["allowClipboardSync"] = cfg.allowClipboardSync;
+    j["allowRemoteSleep"] = cfg.allowRemoteSleep;
+    j["discoverLocalGames"] = cfg.discoverLocalGames;
+    j["onGameExit"] = cfg.onGameExit;
+    j["sessionMode"] = cfg.sessionMode;
+    j["gamestreamHost"] = cfg.gamestreamHost;
+    j["gamestreamHttpPort"] = cfg.gamestreamHttpPort;
+    j["gamestreamAllowDoubleRefresh"] = cfg.gamestreamAllowDoubleRefresh;
     j["allowScreen"] = cfg.allowScreen;
     j["screenPort"] = cfg.screenPort;
     j["screenRestoreToken"] = cfg.screenRestoreToken;
@@ -117,6 +126,22 @@ inline void parseConfigInto(const std::string& text, Config& cfg) {
     cfg.networkInterface = jsonStr(j, "networkInterface");
     cfg.allowPublicNetwork = jsonBool(j, "allowPublicNetwork", cfg.allowPublicNetwork);
     cfg.allowMouseControl = jsonBool(j, "allowMouseControl", cfg.allowMouseControl);
+    cfg.allowKeyboardControl = jsonBool(j, "allowKeyboardControl", cfg.allowKeyboardControl);
+    cfg.allowClipboardSync = jsonBool(j, "allowClipboardSync", cfg.allowClipboardSync);
+    cfg.allowRemoteSleep = jsonBool(j, "allowRemoteSleep", cfg.allowRemoteSleep);
+    cfg.discoverLocalGames = jsonBool(j, "discoverLocalGames", cfg.discoverLocalGames);
+    {
+        const std::string oge = jsonStr(j, "onGameExit");
+        if (oge == "stop" || oge == "desktop" || oge == "launcher") cfg.onGameExit = oge;
+        const std::string sm = jsonStr(j, "sessionMode");
+        if (sm == "auto" || sm == "game" || sm == "desktop") cfg.sessionMode = sm;
+    }
+    cfg.gamestreamHost = jsonBool(j, "gamestreamHost", cfg.gamestreamHost);
+    if (jsonTryInt(j, "gamestreamHttpPort", n) && isUnprivilegedPort(n)) {
+        cfg.gamestreamHttpPort = static_cast<int>(n);
+    }
+    cfg.gamestreamAllowDoubleRefresh =
+        jsonBool(j, "gamestreamAllowDoubleRefresh", cfg.gamestreamAllowDoubleRefresh);
     // Absent in every config written before the PC's screen existed; reads as
     // off, so a pairing made for controllers does not gain it.
     cfg.allowScreen = jsonBool(j, "allowScreen", cfg.allowScreen);

@@ -171,9 +171,82 @@ class GamepadMux : public IGamepadPort {
         return false;
     }
 
+    bool submitRelativeMouseEx(int dx, int dy, const MouseButtons& buttons, int wheelV,
+                               int wheelH) override {
+        for (IGamepadPort* p : ports_) {
+            if (p->supportsRelativeMouse()) {
+                return p->submitRelativeMouseEx(dx, dy, buttons, wheelV, wheelH);
+            }
+        }
+        return false;
+    }
+
+    bool submitAbsolutePointer(uint16_t xNorm, uint16_t yNorm, const MouseButtons& buttons,
+                               uint8_t flags, int wheelV = 0, int wheelH = 0) override {
+        for (IGamepadPort* p : ports_) {
+            if (p->supportsAbsolutePointer()) {
+                return p->submitAbsolutePointer(xNorm, yNorm, buttons, flags, wheelV, wheelH);
+            }
+        }
+        return false;
+    }
+
+    bool submitKeyboard(uint16_t hidUsage, uint16_t modifiers, uint8_t flags) override {
+        for (IGamepadPort* p : ports_) {
+            if (p->supportsKeyboard()) return p->submitKeyboard(hidUsage, modifiers, flags);
+        }
+        return false;
+    }
+
+    void releaseAllKeys() override {
+        for (IGamepadPort* p : ports_) p->releaseAllKeys();
+    }
+
+    bool submitText(std::string_view utf8) override {
+        for (IGamepadPort* p : ports_) {
+            if (p->supportsKeyboard()) return p->submitText(utf8);
+        }
+        return false;
+    }
+
+    bool submitTouch(const TouchReport& report) override {
+        for (IGamepadPort* p : ports_) {
+            if (p->supportsTouchPen()) return p->submitTouch(report);
+        }
+        return false;
+    }
+
+    bool submitPen(const PenReport& report) override {
+        for (IGamepadPort* p : ports_) {
+            if (p->supportsTouchPen()) return p->submitPen(report);
+        }
+        return false;
+    }
+
     bool supportsRelativeMouse() const override {
         for (IGamepadPort* p : ports_) {
             if (p->supportsRelativeMouse()) return true;
+        }
+        return false;
+    }
+
+    bool supportsKeyboard() const override {
+        for (IGamepadPort* p : ports_) {
+            if (p->supportsKeyboard()) return true;
+        }
+        return false;
+    }
+
+    bool supportsAbsolutePointer() const override {
+        for (IGamepadPort* p : ports_) {
+            if (p->supportsAbsolutePointer()) return true;
+        }
+        return false;
+    }
+
+    bool supportsTouchPen() const override {
+        for (IGamepadPort* p : ports_) {
+            if (p->supportsTouchPen()) return true;
         }
         return false;
     }

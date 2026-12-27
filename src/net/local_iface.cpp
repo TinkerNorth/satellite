@@ -3,7 +3,11 @@
 
 #include "net/net_compat.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -14,13 +18,24 @@
 #include <netlistmgr.h>
 #include <oleauto.h>
 #include <shellapi.h>
-
-#include <map>
 #endif
 
 #ifndef _WIN32
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <IOKit/pwr_mgt/IOPMLib.h>
+#include <net/if_dl.h>
+#elif defined(__linux__)
+#include <cerrno>
+#include <fcntl.h>
+#include <fstream>
+#include <linux/if_packet.h>
+#include <spawn.h>
+#include <sys/wait.h>
+extern char** environ;
+#endif
 #endif
 
 static std::string toLowerAscii(const std::string& s) {
@@ -29,6 +44,21 @@ static std::string toLowerAscii(const std::string& s) {
         if (c >= 'A' && c <= 'Z') { c = static_cast<char>(c - 'A' + 'a'); }
     }
     return r;
+}
+
+static std::string formatMacBytes(const uint8_t bytes[6]) {
+    bool allZero = true;
+    for (int i = 0; i < 6; ++i) {
+        if (bytes[i] != 0U) {
+            allZero = false;
+            break;
+        }
+    }
+    if (allZero) return {};
+    char buf[18] = {};
+    (void)std::snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X", bytes[0], bytes[1],
+                        bytes[2], bytes[3], bytes[4], bytes[5]);
+    return buf;
 }
 
 static bool nameLooksVirtual(const std::string& name) {
@@ -163,6 +193,7 @@ static LocalInterface interfaceFor(const IP_ADAPTER_ADDRESSES* a, const std::str
     f.name = wideToUtf8(a->FriendlyName);
     if (f.name.empty()) f.name = (a->AdapterName != nullptr) ? a->AdapterName : "";
     f.ipv4 = ip;
+    if (a->PhysicalAddressLength == 6U) { f.mac = formatMacBytes(a->PhysicalAddress); }
     f.privateIp = isPrivateIPv4(ip);
     const bool typePhysical =
         (a->IfType == IF_TYPE_ETHERNET_CSMACD || a->IfType == IF_TYPE_IEEE80211);
@@ -319,8 +350,30 @@ bool selfInboundFirewallRules(uint32_t& ruleMask, bool& haveRule) {
 #ifndef _WIN32
 std::vector<LocalInterface> enumerateInterfaces(bool) {
     std::vector<LocalInterface> result;
+    std::map<std::string, std::string> macByName;
     struct ifaddrs* addrs = nullptr;
     if (getifaddrs(&addrs) != 0) { return result; }
+    for (struct ifaddrs* a = addrs; a != nullptr; a = a->ifa_next) {
+        if (a->ifa_addr == nullptr || a->ifa_name == nullptr) continue;
+#ifdef __APPLE__
+        if (a->ifa_addr->sa_family == AF_LINK) {
+            const auto* sdl = reinterpret_cast<const sockaddr_dl*>(a->ifa_addr);
+            if (sdl->sdl_alen == 6U) {
+                const auto* ll = reinterpret_cast<const uint8_t*>(LLADDR(sdl));
+                const std::string mac = formatMacBytes(ll);
+                if (!mac.empty()) macByName[a->ifa_name] = mac;
+            }
+        }
+#elif defined(__linux__)
+        if (a->ifa_addr->sa_family == AF_PACKET) {
+            const auto* sll = reinterpret_cast<const sockaddr_ll*>(a->ifa_addr);
+            if (sll->sll_halen == 6U) {
+                const std::string mac = formatMacBytes(sll->sll_addr);
+                if (!mac.empty()) macByName[a->ifa_name] = mac;
+            }
+        }
+#endif
+    }
     for (struct ifaddrs* a = addrs; a != nullptr; a = a->ifa_next) {
         if (a->ifa_addr == nullptr || a->ifa_addr->sa_family != AF_INET) { continue; }
         if ((a->ifa_flags & IFF_UP) == 0 || (a->ifa_flags & IFF_LOOPBACK) != 0) { continue; }
@@ -330,6 +383,20 @@ std::vector<LocalInterface> enumerateInterfaces(bool) {
         LocalInterface f;
         f.name = (a->ifa_name != nullptr) ? a->ifa_name : "";
         f.ipv4 = buf;
+        const auto macIt = macByName.find(f.name);
+        if (macIt != macByName.end()) f.mac = macIt->second;
+#ifdef __linux__
+        if (f.mac.empty() && !f.name.empty()) {
+            std::ifstream mf("/sys/class/net/" + f.name + "/address");
+            std::string raw;
+            if (std::getline(mf, raw) && raw.size() == 17U && raw != "00:00:00:00:00:00") {
+                for (char& ch : raw) {
+                    if (ch >= 'a' && ch <= 'f') ch = static_cast<char>(ch - 'a' + 'A');
+                }
+                f.mac = raw;
+            }
+        }
+#endif
         f.privateIp = isPrivateIPv4(f.ipv4);
         f.physical = !nameLooksVirtual(f.name);
         result.push_back(f);
@@ -353,4 +420,81 @@ bool resolveBoundIPv4(const std::string& selectedName, uint32_t& ipv4NetworkOrde
     }
     ipv4NetworkOrder = addr.s_addr;
     return ipv4NetworkOrder != 0;
+}
+
+std::string primaryMacAddress(const std::string& selectedName,
+                              std::vector<std::string>* outAllMacs) {
+    const std::vector<LocalInterface> ifaces = enumerateInterfaces(false);
+    if (outAllMacs != nullptr) {
+        outAllMacs->clear();
+        for (const LocalInterface& f : ifaces) {
+            if (f.mac.empty()) continue;
+            if (std::find(outAllMacs->begin(), outAllMacs->end(), f.mac) == outAllMacs->end()) {
+                outAllMacs->push_back(f.mac);
+            }
+        }
+    }
+    const int idx = chooseInterface(ifaces, selectedName);
+    if (idx >= 0 && !ifaces[static_cast<size_t>(idx)].mac.empty()) {
+        return ifaces[static_cast<size_t>(idx)].mac;
+    }
+    for (const LocalInterface& f : ifaces) {
+        if (f.physical && !f.mac.empty()) return f.mac;
+    }
+    for (const LocalInterface& f : ifaces) {
+        if (!f.mac.empty()) return f.mac;
+    }
+    return {};
+}
+
+std::string compactMacHex(const std::string& macColon) {
+    std::string out;
+    out.reserve(12);
+    for (char c : macColon) {
+        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F')) {
+            out.push_back(c);
+        } else if (c >= 'a' && c <= 'f') {
+            out.push_back(static_cast<char>(c - 'a' + 'A'));
+        }
+    }
+    return out.size() == 12U ? out : std::string{};
+}
+
+bool triggerSystemSleep() {
+#ifdef _WIN32
+    using SetSuspendStateFn = BOOLEAN(WINAPI*)(BOOLEAN, BOOLEAN, BOOLEAN);
+    using Anything = void (*)();
+    HMODULE mod = LoadLibraryExW(L"powrprof.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (mod == nullptr) return false;
+    const auto fn = reinterpret_cast<SetSuspendStateFn>(
+        reinterpret_cast<Anything>(GetProcAddress(mod, "SetSuspendState")));
+    const bool ok = fn != nullptr && fn(FALSE, FALSE, FALSE) != FALSE;
+    FreeLibrary(mod);
+    return ok;
+#elif defined(__APPLE__)
+    const io_connect_t port = IOPMFindPowerManagement(MACH_PORT_NULL);
+    if (port == IO_OBJECT_NULL) return false;
+    const IOReturn kr = IOPMSleepSystem(port);
+    IOServiceClose(port);
+    return kr == kIOReturnSuccess;
+#elif defined(__linux__)
+    posix_spawn_file_actions_t actions{};
+    if (posix_spawn_file_actions_init(&actions) != 0) return false;
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    char prog[] = "systemctl";
+    char arg1[] = "suspend";
+    char* const argv[] = {prog, arg1, nullptr};
+    pid_t pid = 0;
+    const int rc = ::posix_spawnp(&pid, prog, &actions, nullptr, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    if (rc != 0) return false;
+    int status = 0;
+    pid_t waited = -1;
+    do { waited = ::waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+    return waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+#else
+    return false;
+#endif
 }

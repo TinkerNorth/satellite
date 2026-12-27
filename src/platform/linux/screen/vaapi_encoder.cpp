@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#include "core/screen/bitrate_reconfig.h"
 #include "platform/linux/screen/vaapi_encoder.h"
 
 #include "core/bits.h"
@@ -697,6 +698,7 @@ struct VaapiEncoder::Impl {
     bool isHevc = false;
     bool isHdr10 = false;
     uint32_t currentBps = 0;
+    BitrateReconfigGate bitrateGate;
     uint32_t frameNum = 0;
     uint32_t reconIdx = 0;
     uint16_t idrPicId = 0;
@@ -1173,11 +1175,28 @@ LinuxEncodeResult VaapiEncoder::encode(const LinuxEncodeRequest& req) {
     LinuxEncodeResult out;
     if (!impl_) return out;
 
-    if (req.order.bitsPerSecond > 0) reconfigureBitrate(req.order.bitsPerSecond);
+    bool bitrateChanged = false;
+    if (!req.stillAgain && req.order.bitsPerSecond > 0ULL) {
+        const uint64_t targetBps =
+            std::clamp<uint64_t>(req.order.bitsPerSecond, 500'000ULL, 100'000'000ULL);
+        const uint64_t nowUs = BitrateReconfigGate::steadyNowUs();
+        if (impl_->bitrateGate.shouldReconfigure(impl_->currentBps, targetBps, nowUs)) {
+            if (reconfigureBitrate(targetBps)) {
+                impl_->bitrateGate.record(nowUs);
+                bitrateChanged = true;
+            }
+        }
+    }
 
-    // On `Again`, keep the previous NV12/P010 input surface untouched so zero pixel
-    // upload occurs and the encoder produces a tiny all-skip P-frame.
-    if (!req.stillAgain || !impl_->hasPrevFrame) {
+    // On `Again`, or on static-screen Keyframe/Repair where the capture DMA-BUF fd
+    // was already imported into `inputSurface` and returned to PipeWire, keep the
+    // cached GPU NV12/P010 surface untouched so zero pixel upload occurs and closed
+    // fds never demote DMA-BUF to CPU SHM.
+    const bool reuseCachedSurface =
+        impl_->hasPrevFrame &&
+        (req.stillAgain ||
+         (req.frame.isDmaBuf && req.frame.dmaBufFd[0] < 0 && req.frame.data == nullptr));
+    if (!reuseCachedSurface) {
         const bool imported = req.frame.isDmaBuf && impl_->submitDmaBufVpp(req.frame);
         if (!imported && !impl_->uploadCpuFrame(req.frame)) {
             out.status = LinuxEncodeStatus::Failed;
@@ -1261,9 +1280,11 @@ LinuxEncodeResult VaapiEncoder::encode(const LinuxEncodeRequest& req) {
                    impl_->packedPps.data());
         }
 
-        pushBufId(impl_->makeMiscRateControlBuf(impl_->currentBps));
-        pushBufId(impl_->makeMiscHrdBuf(impl_->currentBps));
-        pushBufId(impl_->makeMiscFramerateBuf());
+        if (idr || bitrateChanged) {
+            pushBufId(impl_->makeMiscRateControlBuf(impl_->currentBps));
+            pushBufId(impl_->makeMiscHrdBuf(impl_->currentBps));
+            pushBufId(impl_->makeMiscFramerateBuf());
+        }
 
         VAEncPictureParameterBufferHEVC pic{};
         pic.decodedCurrPic.pictureId = curRecon;
@@ -1339,9 +1360,11 @@ LinuxEncodeResult VaapiEncoder::encode(const LinuxEncodeRequest& req) {
                    impl_->packedPps.data());
         }
 
-        pushBufId(impl_->makeMiscRateControlBuf(impl_->currentBps));
-        pushBufId(impl_->makeMiscHrdBuf(impl_->currentBps));
-        pushBufId(impl_->makeMiscFramerateBuf());
+        if (idr || bitrateChanged) {
+            pushBufId(impl_->makeMiscRateControlBuf(impl_->currentBps));
+            pushBufId(impl_->makeMiscHrdBuf(impl_->currentBps));
+            pushBufId(impl_->makeMiscFramerateBuf());
+        }
 
         const uint16_t curFrameNum = vaapiWrapH264FrameNum(impl_->frameNum);
         const uint16_t prevFrameNum = vaapiWrapH264FrameNum(impl_->frameNum - 1U);

@@ -34,6 +34,7 @@ class PictureRing {
         uint32_t captureWaitUs = 0;
         uint32_t encodeUs = 0;
         bool hdr10 = false;
+        bool chroma444 = false;
         bool changed = false; // it shows what no frame before it did
         std::chrono::steady_clock::time_point capturedAt;
 
@@ -61,10 +62,21 @@ class PictureRing {
         return cells_[static_cast<size_t>(position % CELLS)];
     }
 
+#if defined(__APPLE__) && defined(__aarch64__)
+    static constexpr size_t PICTURE_RING_LINE_BYTES = 128;
+#else
+    static constexpr size_t PICTURE_RING_LINE_BYTES = 64;
+#endif
+
+    struct PaddedAtomicU64 {
+        std::atomic<uint64_t> value{0};
+        std::array<uint8_t, PICTURE_RING_LINE_BYTES - sizeof(std::atomic<uint64_t>)> pad{};
+    };
+
     std::array<Cell, CELLS> cells_;
     uint32_t maxFrameBytes_;
-    std::atomic<uint64_t> published_{0};
-    std::atomic<uint64_t> released_{0};
+    PaddedAtomicU64 published_{};
+    PaddedAtomicU64 released_{};
     uint64_t taken_ = 0; // the consumer's own
 };
 

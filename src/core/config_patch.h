@@ -94,6 +94,28 @@ inline ConfigPatchOutcome applyConfigPatch(const Json& body, Config& cfg,
     bool flag = false;
     if (jsonTryBool(body, "autoStart", flag)) cfg.autoStart = flag;
     if (jsonTryBool(body, "allowMouseControl", flag)) cfg.allowMouseControl = flag;
+    if (jsonTryBool(body, "allowKeyboardControl", flag)) cfg.allowKeyboardControl = flag;
+    if (jsonTryBool(body, "allowClipboardSync", flag)) cfg.allowClipboardSync = flag;
+    if (jsonTryBool(body, "allowRemoteSleep", flag)) cfg.allowRemoteSleep = flag;
+    if (jsonTryBool(body, "discoverLocalGames", flag)) cfg.discoverLocalGames = flag;
+    if (body.contains("onGameExit")) {
+        const std::string oge = jsonStr(body, "onGameExit");
+        if (oge == "stop" || oge == "desktop" || oge == "launcher") cfg.onGameExit = oge;
+    }
+    if (body.contains("sessionMode")) {
+        const std::string sm = jsonStr(body, "sessionMode");
+        if (sm == "auto" || sm == "game" || sm == "desktop") cfg.sessionMode = sm;
+    }
+    if (jsonTryBool(body, "gamestreamHost", flag)) cfg.gamestreamHost = flag;
+    {
+        long gsPort = 0;
+        if (jsonTryInt(body, "gamestreamHttpPort", gsPort) && isUnprivilegedPort(gsPort)) {
+            cfg.gamestreamHttpPort = static_cast<int>(gsPort);
+        }
+    }
+    if (jsonTryBool(body, "gamestreamAllowDoubleRefresh", flag)) {
+        cfg.gamestreamAllowDoubleRefresh = flag;
+    }
     if (jsonTryBool(body, "allowScreen", flag)) cfg.allowScreen = flag;
     if (body.contains("screenDisplayStrategy")) {
         if (const auto parsed =

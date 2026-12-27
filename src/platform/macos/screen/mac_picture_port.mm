@@ -3,6 +3,8 @@
 #error "compile the Objective-C++ sources with -fobjc-arc"
 #endif
 
+#include "core/screen/bitrate_reconfig.h"
+#include "net/hot_thread_priority.h"
 #include "platform/macos/screen/mac_picture_port.h"
 
 #include "adapters/screen/mac_bitstream.h"
@@ -126,6 +128,9 @@ CMVideoCodecType toCmCodec(VideoCodec codec) noexcept {
         return kCMVideoCodecType_H264;
     case VideoCodec::Hevc:
         return kCMVideoCodecType_HEVC;
+    case VideoCodec::Av1:
+    case VideoCodec::PyroWave:
+        break;
     }
     return kCMVideoCodecType_H264;
 }
@@ -305,6 +310,7 @@ VtSessionHandle createVtSession(const PictureStart& what, MacEncoderMode mode,
     }
 
     setVtBool(out.session, kVTCompressionPropertyKey_RealTime, true);
+    setVtBool(out.session, kVTCompressionPropertyKey_MaximizePowerEfficiency, false);
     setVtBool(out.session, kVTCompressionPropertyKey_AllowFrameReordering, false);
     setVtBool(out.session, kVTCompressionPropertyKey_AllowTemporalCompression, true);
     setVtBool(out.session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, true);
@@ -487,6 +493,12 @@ struct FrameMailbox {
                  std::chrono::steady_clock::time_point& outAt) noexcept {
         const uint8_t cur = readyIdx.load(std::memory_order_acquire);
         if ((cur & FRESH_BIT) == 0U) return false;
+        // Release the previously consumed readIdx IOSurface BEFORE swapping it
+        // back into readyIdx so SCStream's IOSurface pool never starves.
+        if (slots[readIdx].buffer != nullptr) {
+            CVPixelBufferRelease(slots[readIdx].buffer);
+            slots[readIdx].buffer = nullptr;
+        }
         const uint8_t prev = readyIdx.exchange(readIdx, std::memory_order_acq_rel);
         readIdx = static_cast<uint8_t>(prev & INDEX_MASK);
         Slot& slot = slots[readIdx];
@@ -561,9 +573,22 @@ bool extractEncodedSample(VideoCodec codec, bool hdr10, const Hdr10MasteringMeta
 
     const size_t dataLen = CMBlockBufferGetDataLength(block);
     if (dataLen == 0U) return false;
-    avccScratch.resize(dataLen);
-    if (CMBlockBufferCopyDataBytes(block, 0U, dataLen, avccScratch.data()) != kCMBlockBufferNoErr) {
-        return false;
+    std::span<const uint8_t> avccSpan;
+    char* directPtr = nullptr;
+    size_t lengthAtOffset = 0U;
+    size_t totalLength = 0U;
+    if (CMBlockBufferIsRangeContiguous(block, 0U, dataLen) != 0 &&
+        CMBlockBufferGetDataPointer(block, 0U, &lengthAtOffset, &totalLength, &directPtr) ==
+            kCMBlockBufferNoErr &&
+        directPtr != nullptr && lengthAtOffset >= dataLen) {
+        avccSpan = {reinterpret_cast<const uint8_t*>(directPtr), dataLen};
+    } else {
+        avccScratch.resize(dataLen);
+        if (CMBlockBufferCopyDataBytes(block, 0U, dataLen, avccScratch.data()) !=
+            kCMBlockBufferNoErr) {
+            return false;
+        }
+        avccSpan = avccScratch;
     }
 
     const ColorProfile profile = (codec == VideoCodec::Hevc && hdr10)
@@ -574,7 +599,7 @@ bool extractEncodedSample(VideoCodec codec, bool hdr10, const Hdr10MasteringMeta
             ? std::optional<Hdr10MasteringMetadata>{hdr10Meta}
             : std::nullopt;
     return convertLengthPrefixedToAnnexB(
-        codec, avccScratch, static_cast<uint32_t>(nalLenSize),
+        codec, avccSpan, static_cast<uint32_t>(nalLenSize),
         std::span<const std::span<const uint8_t>>(params.data(), paramCount), isKeyframe, annexBOut,
         profile, seiMeta);
 }
@@ -588,12 +613,6 @@ uint64_t effectiveOrderBitrate(const PictureOrder& order, uint32_t fps,
         desired = (desired > 0ULL) ? std::min(desired, targetBps) : targetBps;
     }
     return std::max(desired, MIN_ENCODER_BPS);
-}
-
-bool bitrateChangedSignificantly(uint64_t oldBps, uint64_t newBps) noexcept {
-    if (oldBps == 0ULL) return true;
-    const uint64_t diff = (oldBps > newBps) ? (oldBps - newBps) : (newBps - oldBps);
-    return diff * 50ULL >= oldBps; // >= 2%
 }
 
 } // namespace
@@ -970,7 +989,7 @@ struct MacPicturePort::Impl {
             }
             cfg.showsCursor = what.cursorChannel ? NO : YES;
             cfg.scalesToFit = YES;
-            cfg.queueDepth = 2;
+            cfg.queueDepth = 4;
             cfg.minimumFrameInterval =
                 CMTimeMake(1, static_cast<int32_t>(std::max(what.video.fps, 1U)));
             cfg.capturesAudio = NO;
@@ -983,8 +1002,10 @@ struct MacPicturePort::Impl {
                                                           configuration:cfg
                                                                delegate:delegate];
             if (captureQueue == nullptr) {
-                captureQueue = dispatch_queue_create("com.tinkernorth.satellite.screen.capture",
-                                                     DISPATCH_QUEUE_SERIAL);
+                dispatch_queue_attr_t const attr = dispatch_queue_attr_make_with_qos_class(
+                    DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+                captureQueue =
+                    dispatch_queue_create("com.tinkernorth.satellite.screen.capture", attr);
             }
             NSError* addError = nil;
             if ([scStream addStreamOutput:delegate
@@ -1023,6 +1044,7 @@ struct MacPicturePort::Impl {
 
     void runEncodeLoop(const PictureStart& what, IPictureSink* sink) {
         const ScopedThreadRole role(ThreadRole::ScreenPicture);
+        const HotThreadPriority hotPriority;
         using Clock = std::chrono::steady_clock;
         const uint32_t fps = std::max(what.video.fps, 1U);
         const auto interval = std::chrono::nanoseconds(1'000'000'000ULL / fps);
@@ -1040,6 +1062,7 @@ struct MacPicturePort::Impl {
         bool fresh = false;
         bool lastBlocked = false;
         uint64_t currentBps = what.bitsPerSecond;
+        BitrateReconfigGate bitrateGate;
         int64_t encodedSeq = 0;
         uint64_t frameGen = 0U;
 
@@ -1114,9 +1137,13 @@ struct MacPicturePort::Impl {
                     }
 
                     const uint64_t desiredBps = effectiveOrderBitrate(*order, fps, currentBps);
-                    if (bitrateChangedSignificantly(currentBps, desiredBps)) {
-                        applyBitrate(vtSession, desiredBps, fps);
-                        currentBps = desiredBps;
+                    if (order->kind != PictureOrderKind::Again) {
+                        const uint64_t nowUs = BitrateReconfigGate::steadyNowUs();
+                        if (bitrateGate.shouldReconfigure(currentBps, desiredBps, nowUs)) {
+                            applyBitrate(vtSession, desiredBps, fps);
+                            currentBps = desiredBps;
+                            bitrateGate.record(nowUs);
+                        }
                     }
 
                     const auto encodeStart = Clock::now();

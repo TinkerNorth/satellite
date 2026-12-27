@@ -43,8 +43,17 @@ class ViGEmAdapter : public IGamepadPort {
     bool submitBattery(uint32_t serial, const BatteryReport& report) override;
     bool submitTouchpad(uint32_t serial, const TouchpadReport& report) override;
     bool submitRelativeMouse(int dx, int dy, const MouseButtons& buttons, int wheelV) override;
+    bool submitRelativeMouseEx(int dx, int dy, const MouseButtons& buttons, int wheelV,
+                               int wheelH) override;
+    bool submitAbsolutePointer(uint16_t xNorm, uint16_t yNorm, const MouseButtons& buttons,
+                               uint8_t flags, int wheelV = 0, int wheelH = 0) override;
+    bool submitKeyboard(uint16_t hidUsage, uint16_t modifiers, uint8_t flags) override;
+    void releaseAllKeys() override;
+    bool submitText(std::string_view utf8) override;
     void refreshIdleInput() override { flushPointerInjectDiagnostic(); }
     bool supportsRelativeMouse() const override { return true; }
+    bool supportsKeyboard() const override { return true; }
+    bool supportsAbsolutePointer() const override { return true; }
     bool supportsMotionForType(uint8_t controllerType) const override;
     bool motionBackendOk(uint32_t serial) const override;
 
@@ -101,6 +110,7 @@ class ViGEmAdapter : public IGamepadPort {
     std::atomic<uint64_t> cbGen_{1};
 
     RelMouseButtonState relMouseBtns_;
+    InjectedKeyboardState injectedKbd_;
 
     void startNotificationWorker(uint32_t serial, bool isDS4); // caller holds busMtx_
     void stopNotificationWorker(uint32_t serial);              // caller holds busMtx_

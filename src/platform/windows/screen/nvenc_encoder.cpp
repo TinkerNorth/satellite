@@ -33,7 +33,7 @@ uint32_t computeVbvBits(uint64_t bps, uint32_t fps, uint32_t maxFrameBytes) noex
     const uint64_t oneFrameBits = std::max<uint64_t>(bps / clampedFps, 16'000ULL);
     const uint64_t maxFrameBits = static_cast<uint64_t>(maxFrameBytes) * 8ULL;
     const uint64_t chosen =
-        maxFrameBits > 0ULL ? std::max(oneFrameBits, maxFrameBits) : oneFrameBits;
+        maxFrameBits > 0ULL ? std::min(oneFrameBits, maxFrameBits) : oneFrameBits;
     return static_cast<uint32_t>(
         std::min<uint64_t>(chosen, static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())));
 }
@@ -533,9 +533,16 @@ WinEncodeOutput NvencEncoder::encode(const WinEncodeInput& in) {
         return out;
     }
 
-    if (!in.isAgain && in.bitsPerSecond > 0ULL &&
-        (clampBitrate32(in.bitsPerSecond) != currentBitrate_ || in.maxBytes != currentMaxBytes_)) {
-        if (!reconfigureBitrate(in.bitsPerSecond, in.maxBytes)) { currentMaxBytes_ = in.maxBytes; }
+    if (!in.isAgain && in.bitsPerSecond > 0ULL) {
+        const uint64_t targetBps = clampBitrate32(in.bitsPerSecond);
+        const uint64_t nowUs = BitrateReconfigGate::steadyNowUs();
+        if (bitrateGate_.shouldReconfigure(currentBitrate_, targetBps, nowUs)) {
+            if (reconfigureBitrate(targetBps, in.maxBytes)) {
+                bitrateGate_.record(nowUs);
+            } else {
+                currentMaxBytes_ = in.maxBytes;
+            }
+        }
     }
 
     NV_ENC_MAP_INPUT_RESOURCE map{};
@@ -685,6 +692,7 @@ void NvencEncoder::shutdown() noexcept {
         encoder_ = nullptr;
     }
     bitstreamBuf_ = nullptr;
+    bitrateGate_.reset();
     device_.reset();
     nvencMod_.reset();
     std::memset(&api_, 0, sizeof(api_));

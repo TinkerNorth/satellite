@@ -75,9 +75,14 @@ enum class MediaKind : uint8_t {
 inline constexpr uint8_t VIDEO_FLAG_KEYFRAME = 0x01;
 inline constexpr uint8_t VIDEO_FLAG_REPAIR = 0x02;
 inline constexpr uint8_t VIDEO_FLAG_HDR10 = 0x04;
+inline constexpr uint8_t VIDEO_FLAG_CHROMA_444 = 0x08;
+inline constexpr uint8_t VIDEO_FLAG_FEC_GF16 = 0x10;
+inline constexpr uint8_t VIDEO_FLAG_INTRA_ONLY = 0x20;
 inline constexpr uint8_t AUDIO_FLAG_REDUNDANT = 0x01;
+inline constexpr uint8_t AUDIO_FLAG_PCM16 = 0x02;
 inline constexpr uint8_t CURSOR_FLAG_VISIBLE = 0x01;
 inline constexpr uint8_t CURSOR_FLAG_HAS_SHAPE = 0x02;
+inline constexpr uint8_t CURSOR_FLAG_STANDARD_SHAPE = 0x04;
 // Convert host microsecond timing into 10 us wire units (0 = unmeasured, 65535 = saturated).
 constexpr uint16_t encodeTiming10us(uint32_t us) noexcept {
     if (us == 0U) return 0U;
@@ -148,6 +153,7 @@ struct CursorHeader {
     uint16_t height = 0;
     uint8_t chunkIdx = 0;
     uint8_t chunkTotal = 0;
+    uint8_t standardShapeId = 0; // valid when CURSOR_FLAG_STANDARD_SHAPE is set and HAS_SHAPE == 0
 };
 
 struct CursorMessage {
@@ -165,6 +171,7 @@ struct AudioHeader {
     uint32_t seq = 0;
     uint32_t sendTimeUs = 0;
     uint32_t captureAgeUs = 0;
+    uint8_t flags = 0;
 };
 
 struct AudioMessage {

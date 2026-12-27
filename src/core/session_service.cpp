@@ -38,7 +38,8 @@ uint32_t padStampWord(const Controller& ctrl) { return ctrl.active ? ctrl.pointe
 
 uint32_t sessionWord(const Connection& conn) {
     return hotSessionWord(conn.epoch, conn.mouseControlGranted,
-                          conn.protocolVersion >= PROTOCOL_VERSION_POINTER_V5, conn.screen.granted);
+                          conn.protocolVersion >= PROTOCOL_VERSION_POINTER_V5, conn.screen.granted,
+                          conn.keyboardControlGranted, conn.clipboardGranted);
 }
 
 uint32_t packMotors(const RumbleReport& report) {
@@ -266,6 +267,43 @@ void SessionService::setAllowMouseControl(bool allow) {
     notifyMousePolicyChanged();
 }
 
+void SessionService::setKeyboardPolicy(BoolPolicyFn fn) noexcept {
+    keyboardPolicy_.store(fn, std::memory_order_release);
+}
+
+void SessionService::setAllowKeyboardControl(bool allow) noexcept {
+    allowKeyboardControl_.store(allow, std::memory_order_release);
+    if (!allow) backend_.releaseAllKeys();
+}
+
+bool SessionService::isKeyboardControlAllowed() const noexcept {
+    const BoolPolicyFn fn = keyboardPolicy_.load(std::memory_order_acquire);
+    return fn != nullptr ? fn() : allowKeyboardControl_.load(std::memory_order_acquire);
+}
+
+void SessionService::setClipboardPolicy(BoolPolicyFn fn) noexcept {
+    clipboardPolicy_.store(fn, std::memory_order_release);
+}
+
+void SessionService::setAllowClipboardSync(bool allow) noexcept {
+    allowClipboardSync_.store(allow, std::memory_order_release);
+}
+
+bool SessionService::isClipboardSyncAllowed() const noexcept {
+    const BoolPolicyFn fn = clipboardPolicy_.load(std::memory_order_acquire);
+    return fn != nullptr ? fn() : allowClipboardSync_.load(std::memory_order_acquire);
+}
+
+void SessionService::setSessionModeCallback(SessionModeCallback cb) {
+    std::lock_guard<TrackedMutex> lk(notifyMtx_);
+    sessionModeCb_ = std::move(cb);
+}
+
+void SessionService::setClipboardCallback(ClipboardCallback cb) {
+    std::lock_guard<TrackedMutex> lk(notifyMtx_);
+    clipboardCb_ = std::move(cb);
+}
+
 void SessionService::setScreenHost(const ScreenHost& host) {
     std::lock_guard<TrackedMutex> lk(mtx_);
     screenHost_ = host;
@@ -374,7 +412,7 @@ void SessionService::notifyScreenEpochMoved() {
 }
 
 void SessionService::setActivePadsCallback(ActivePadsCallback cb) {
-    std::lock_guard<std::mutex> lk(notifyMtx_);
+    std::lock_guard<TrackedMutex> lk(notifyMtx_);
     activePadsCb_ = std::move(cb);
 }
 
@@ -387,12 +425,38 @@ void SessionService::setBackendFailureCallback(BackendFailureCallback cb) {
 }
 
 void SessionService::notifyActivePads() {
-    std::lock_guard<std::mutex> lk(notifyMtx_);
-    if (!activePadsCb_) return;
-    const int current = activePads_.load(std::memory_order_acquire);
-    if (current == lastNotifiedActivePads_) return;
-    lastNotifiedActivePads_ = current;
-    activePadsCb_(current);
+    ActivePadsCallback cb;
+    int current = 0;
+    {
+        std::lock_guard<TrackedMutex> lk(notifyMtx_);
+        if (!activePadsCb_) return;
+        current = activePads_.load(std::memory_order_acquire);
+        if (current == lastNotifiedActivePads_) return;
+        lastNotifiedActivePads_ = current;
+        cb = activePadsCb_;
+    }
+    cb(current);
+}
+
+void SessionService::drainDeferredCallbacks() {
+    PendingClipboardEvent clipEv;
+    while (pendingClipboard_->pop(clipEv)) {
+        ClipboardCallback cb;
+        {
+            std::lock_guard<TrackedMutex> lk(notifyMtx_);
+            cb = clipboardCb_;
+        }
+        if (cb) cb(clipEv.token, clipEv.msg);
+    }
+    PendingSessionModeEvent modeEv;
+    while (pendingSessionMode_.pop(modeEv)) {
+        SessionModeCallback cb;
+        {
+            std::lock_guard<TrackedMutex> lk(notifyMtx_);
+            cb = sessionModeCb_;
+        }
+        if (cb) cb(modeEv.token, modeEv.msg);
+    }
 }
 
 void SessionService::notifySessionWake() {
@@ -719,7 +783,7 @@ bool SessionService::claimSerialLocked(uint32_t serial) {
 }
 
 int SessionService::countGlobalActiveControllers() const {
-    int total = 0;
+    int total = externalActiveControllers_;
     for (auto& [tok, c] : connections_) { total += c.activeControllerCount; }
     return total;
 }
@@ -772,11 +836,16 @@ bool SessionService::reserveSessionLocked(const std::string& deviceId,
 void SessionService::mintSessionKeyLocked(const uint8_t pairingKey[CRYPTO_KEY_SIZE],
                                           SessionMint& mint) {
     mint.token = generateUniqueToken();
-    for (size_t i = 0; i < SESSION_SALT_SIZE; i += 4) {
+    const size_t saltLen =
+        (mint.saltLen == SESSION_SALT_SIZE_V7) ? SESSION_SALT_SIZE_V7 : SESSION_SALT_SIZE;
+    mint.saltLen = saltLen;
+    for (size_t i = 0; i < saltLen; i += 4) {
         uint32_t r = makeRandomToken();
         std::memcpy(mint.salt + i, &r, 4);
     }
-    if (keyDeriver_) {
+    if (keyDeriverEx_) {
+        keyDeriverEx_(pairingKey, mint.salt, saltLen, mint.token, mint.key);
+    } else if (keyDeriver_) {
         keyDeriver_(pairingKey, mint.salt, mint.token, mint.key);
     } else {
         std::memcpy(mint.key, pairingKey, CRYPTO_KEY_SIZE);
@@ -877,6 +946,7 @@ void SessionService::resetControllerStreamState(Controller& ctrl) {
         st.hapticSentMs.store(0, std::memory_order_relaxed);
         st.lastSentMs.store(0, std::memory_order_relaxed);
         st.gen.store(ctrl.plugGen, std::memory_order_release);
+        feedbackHot_[ctrl.serialNo].reset(ctrl.plugGen);
     }
 }
 
@@ -1235,7 +1305,8 @@ SessionUpsertResult
 SessionService::upsertSession(const std::string& deviceId, const std::string& deviceName,
                               const std::string& clientIP, const CryptoKey& pairingKey,
                               const std::vector<ControllerDescriptor>& descriptors,
-                              bool requestMouseControl, int protocolVersion, bool requestScreen) {
+                              bool requestMouseControl, int protocolVersion, bool requestScreen,
+                              bool requestKeyboardControl, bool requestClipboard) {
     SessionUpsertResult res;
     std::vector<EndedSession> withoutGrant;
     {
@@ -1243,6 +1314,8 @@ SessionService::upsertSession(const std::string& deviceId, const std::string& de
         releaseSettledSerials();
         const std::vector<ControllerDescriptor> desired = dedupDescriptors(descriptors);
         SessionMint mint;
+        mint.saltLen =
+            (protocolVersion >= PROTOCOL_VERSION_V7) ? SESSION_SALT_SIZE_V7 : SESSION_SALT_SIZE;
         TopologyChange change;
         Connection* conn = nullptr;
         {
@@ -1262,7 +1335,8 @@ SessionService::upsertSession(const std::string& deviceId, const std::string& de
             conn = &adoptSessionLocked(conn, deviceName, mint);
             conn->deviceName = deviceName;
             conn->clientIP = clientIP;
-            std::memcpy(conn->sessionSalt, mint.salt, SESSION_SALT_SIZE);
+            conn->sessionSaltLen = mint.saltLen;
+            std::memcpy(conn->sessionSalt, mint.salt, mint.saltLen);
             std::memcpy(conn->sessionKey, mint.key, CRYPTO_KEY_SIZE);
             conn->graceUntil = now + std::chrono::seconds(REST_LIVENESS_GRACE_SEC);
             conn->protocolVersion = protocolVersion;
@@ -1270,6 +1344,14 @@ SessionService::upsertSession(const std::string& deviceId, const std::string& de
             const bool pointerAllowed = isMouseControlAllowed();
             conn->mouseControlRequested = requestMouseControl;
             conn->mouseControlGranted = requestMouseControl && pointerSupported && pointerAllowed;
+            const bool kbdSupported = backend_.supportsKeyboard();
+            const bool kbdAllowed = isKeyboardControlAllowed();
+            conn->keyboardControlRequested =
+                requestKeyboardControl && protocolVersion >= PROTOCOL_VERSION_V7;
+            conn->keyboardControlGranted =
+                conn->keyboardControlRequested && kbdSupported && kbdAllowed;
+            conn->clipboardRequested = requestClipboard && protocolVersion >= PROTOCOL_VERSION_V7;
+            conn->clipboardGranted = conn->clipboardRequested && isClipboardSyncAllowed();
             conn->screenRequested = requestScreen && protocolVersion >= PROTOCOL_VERSION_SCREEN;
             decideScreenLocked(*conn);
             commitPadsLocked(*conn, change, false);
@@ -1282,7 +1364,8 @@ SessionService::upsertSession(const std::string& deviceId, const std::string& de
             res.ok = true;
             res.connectionId = conn->connectionId;
             res.token = conn->token;
-            std::memcpy(res.sessionSalt, conn->sessionSalt, SESSION_SALT_SIZE);
+            res.sessionSaltLen = conn->sessionSaltLen;
+            std::memcpy(res.sessionSalt, conn->sessionSalt, conn->sessionSaltLen);
             res.epoch = conn->epoch;
             res.maxControllers = MAX_BACKEND_CONTROLLERS;
             res.protocolVersion = conn->protocolVersion;
@@ -1291,6 +1374,18 @@ SessionService::upsertSession(const std::string& deviceId, const std::string& de
                 res.mouseControlDenyReason = !backend_.supportsRelativeMouse()
                                                  ? HOST_FEATURE_DENY_NOT_SUPPORTED
                                                  : HOST_FEATURE_DENY_DISABLED_BY_HOST;
+            }
+            res.keyboardControlRequested = conn->keyboardControlRequested;
+            res.keyboardControlGranted = conn->keyboardControlGranted;
+            if (conn->keyboardControlRequested && !conn->keyboardControlGranted) {
+                res.keyboardControlDenyReason = !backend_.supportsKeyboard()
+                                                    ? HOST_FEATURE_DENY_NOT_SUPPORTED
+                                                    : HOST_FEATURE_DENY_DISABLED_BY_HOST;
+            }
+            res.clipboardRequested = conn->clipboardRequested;
+            res.clipboardGranted = conn->clipboardGranted;
+            if (conn->clipboardRequested && !conn->clipboardGranted) {
+                res.clipboardDenyReason = HOST_FEATURE_DENY_DISABLED_BY_HOST;
             }
             res.screenRequested = conn->screenRequested;
             res.screen = conn->screen;
@@ -1387,6 +1482,18 @@ SessionService::SessionView SessionService::getSessionView(const std::string& co
         view.mouseControlDenyReason = !backend_.supportsRelativeMouse()
                                           ? HOST_FEATURE_DENY_NOT_SUPPORTED
                                           : HOST_FEATURE_DENY_DISABLED_BY_HOST;
+    }
+    view.keyboardControlRequested = conn->keyboardControlRequested;
+    view.keyboardControlGranted = conn->keyboardControlGranted && isKeyboardControlAllowed();
+    if (conn->keyboardControlRequested && !view.keyboardControlGranted) {
+        view.keyboardControlDenyReason = !backend_.supportsKeyboard()
+                                             ? HOST_FEATURE_DENY_NOT_SUPPORTED
+                                             : HOST_FEATURE_DENY_DISABLED_BY_HOST;
+    }
+    view.clipboardRequested = conn->clipboardRequested;
+    view.clipboardGranted = conn->clipboardGranted && isClipboardSyncAllowed();
+    if (conn->clipboardRequested && !view.clipboardGranted) {
+        view.clipboardDenyReason = HOST_FEATURE_DENY_DISABLED_BY_HOST;
     }
     view.screenRequested = conn->screenRequested;
     view.screen = conn->screen;
@@ -1496,7 +1603,9 @@ void SessionService::closeAllSessions(uint8_t reason) {
         {
             std::lock_guard<TrackedMutex> lk(mtx_);
             settleRetiredLocked(retired);
-            std::memset(serialInUse_, 0, sizeof(serialInUse_));
+            for (size_t i = 0; i < MAX_BACKEND_CONTROLLERS; ++i) {
+                serialInUse_[i] = externalSerial_[i];
+            }
             std::memset(serialQuarantined_, 0, sizeof(serialQuarantined_));
             idle = busIdleLocked();
         }
@@ -1557,16 +1666,55 @@ void SessionService::answerHeartbeat(uint32_t token, const uint32_t* clientScree
 void SessionService::handleRumbleFromBackend(const uint32_t serial, const RumbleReport& report,
                                              const uint16_t wireDurationMs) {
     if (serial == 0 || serial > static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) return;
-    hidMotors_[serial].store(packMotors(report), std::memory_order_release);
-    std::lock_guard<TrackedMutex> lk(mtx_);
-    Connection* conn = nullptr;
-    Controller* ctrl = nullptr;
-    if (!findBySerialLocked(serial, conn, ctrl)) return;
-    const int64_t atMs = noteGameOutputLocked(*ctrl, GameOutputKind::Rumble);
-    satellite::recordGameRumble(ctrl->output, report, atMs);
-    ctrl->hidRumble.strongMagnitude = report.strongMagnitude;
-    ctrl->hidRumble.weakMagnitude = report.weakMagnitude;
-    forwardRumbleLocked(*conn, *ctrl, wireDurationMs, false);
+    {
+        externalFeedbackInFlight_[serial].fetch_add(1U, std::memory_order_seq_cst);
+        const ExternalGamepadFeedback* const ext =
+            externalFeedback_[serial].load(std::memory_order_seq_cst);
+        if (ext != nullptr) {
+            if (ext->onRumble != nullptr) ext->onRumble(ext->user, serial, report);
+            externalFeedbackInFlight_[serial].fetch_sub(1U, std::memory_order_seq_cst);
+            return;
+        }
+        externalFeedbackInFlight_[serial].fetch_sub(1U, std::memory_order_seq_cst);
+    }
+    const uint32_t packed = packMotors(report);
+    hidMotors_[serial].store(packed, std::memory_order_release);
+
+    AudioTarget target;
+    if (!readAudioTarget(serial, target)) return;
+
+    FeedbackHotState& fb = feedbackHot_[serial];
+    if (fb.gen.load(std::memory_order_acquire) == target.gen) {
+        const int64_t atMs = wallClockMs();
+        fb.rumbleMotors.store(packed, std::memory_order_relaxed);
+        fb.rumbleAtMs.store(atMs, std::memory_order_relaxed);
+        fb.rumbleCount.fetch_add(1, std::memory_order_relaxed);
+        fb.lastGameOutput.store(static_cast<uint8_t>(GameOutputKind::Rumble),
+                                std::memory_order_relaxed);
+        fb.lastGameOutputAtMs.store(atMs, std::memory_order_release);
+    }
+
+    const size_t participant = rxBackendParticipant(serial);
+    for (int attempt = 0; attempt < AUDIO_READ_ATTEMPTS; attempt++) {
+        rx_.enter(participant);
+        SessionEndpoint to;
+        uint8_t ctrlIdx = 0;
+        const EndpointRead read = readAudioEndpoint(serial, target.gen, to, ctrlIdx);
+        if (read == EndpointRead::Bound) {
+            RumbleHotState& st = rumbleHot_[serial];
+            if (st.gen.load(std::memory_order_acquire) == target.gen) {
+                st.hidLevel.store(packed, std::memory_order_release);
+                (void)drainRumbleTx(
+                    st, target.gen, /*fromHid=*/true, wireDurationMs, /*force=*/false,
+                    [&](const RumbleReport& stamped, std::chrono::steady_clock::time_point) {
+                        client_.sendRumbleEndpoint(to, ctrlIdx, stamped);
+                    });
+            }
+        }
+        rx_.exit(participant);
+        if (read != EndpointRead::Changing) return;
+        std::this_thread::yield();
+    }
 }
 
 bool SessionService::forwardRumbleLocked(Connection& conn, Controller& ctrl,
@@ -1645,6 +1793,7 @@ void SessionService::sendSeededRumbleLocked(Connection& conn) {
 
 void SessionService::refreshIdleInput() {
     backend_.refreshIdleInput();
+    drainDeferredCallbacks();
     notifyAudioPolicyChanged();
     notifyMousePolicyChanged();
     notifyScreenPolicyChanged();
@@ -1710,12 +1859,15 @@ int SessionService::refreshRumble() {
             if (!ctrl.active || ctrl.serialNo == 0) continue;
             const bool testHoldOver = ctrl.testHeldLanes != 0 && now >= ctrl.testHoldEndsAt;
             if (testHoldOver) giveBackTestHoldLocked(conn, ctrl);
-            const bool hidHeld =
-                ctrl.hidRumble.strongMagnitude != 0 || ctrl.hidRumble.weakMagnitude != 0;
             RumbleHotState& hotSt = rumbleHot_[ctrl.serialNo];
             const bool hotMatches = hotSt.gen.load(std::memory_order_acquire) == ctrl.plugGen;
+            const uint32_t hidMotors = hotMatches ? hotSt.hidLevel.load(std::memory_order_acquire)
+                                                  : packMotors(ctrl.hidRumble);
+            const bool hidHeld = hidMotors != 0U;
             const uint32_t nowMs = hotMs(now);
             if (hidHeld) {
+                ctrl.hidRumble.strongMagnitude = static_cast<uint16_t>(hidMotors);
+                ctrl.hidRumble.weakMagnitude = static_cast<uint16_t>(hidMotors >> 16U);
                 // The game still writes this level; keep the client's motors
                 // running across its duration boundary.
                 const uint32_t lastMs =
@@ -1920,6 +2072,277 @@ bool SessionService::handlePointerData(uint32_t token, const TouchpadReport& rep
     return ok;
 }
 
+bool SessionService::handleKeyboardData(uint32_t token, const KeyboardReport& report) {
+    rx_.enter();
+    const int index = hot_.find(token);
+    if (index < 0) {
+        rx_.exit();
+        return false;
+    }
+    const HotSlot& slot = hot_.slots[static_cast<size_t>(index)];
+    uint32_t slotToken = 0;
+    uint32_t keyEpoch = 0;
+    uint32_t session = 0;
+    const bool stable = slot.read([&] {
+        slotToken = slot.token.load(std::memory_order_relaxed);
+        keyEpoch = slot.keyEpoch.load(std::memory_order_relaxed);
+        session = slot.session.load(std::memory_order_relaxed);
+    });
+    bool enqueue = false;
+    bool releaseAll = false;
+    if (stable && slotToken == token && hotSessionKeyboard(session) && isKeyboardControlAllowed()) {
+        RxKeyboardState& kst = rxKeyboard_[static_cast<size_t>(index)];
+        if (kst.keyEpoch != keyEpoch) {
+            kst = RxKeyboardState{};
+            kst.keyEpoch = keyEpoch;
+        }
+        bool duplicate = false;
+        if (kst.seenSeq) {
+            const auto diff = static_cast<int16_t>(report.seq - kst.maxSeq);
+            if (diff == 0) {
+                duplicate = true;
+            } else if (diff > 0) {
+                const auto shift = static_cast<uint32_t>(diff);
+                kst.seqMask = (shift >= 64U) ? 1ULL : ((kst.seqMask << shift) | 1ULL);
+                kst.maxSeq = report.seq;
+            } else {
+                const auto age = static_cast<uint32_t>(-diff);
+                if (age >= 64U || ((kst.seqMask >> age) & 1ULL) != 0ULL) {
+                    duplicate = true;
+                } else {
+                    kst.seqMask |= (1ULL << age);
+                }
+            }
+        } else {
+            kst.seenSeq = true;
+            kst.maxSeq = report.seq;
+            kst.seqMask = 1ULL;
+        }
+        if (!duplicate) {
+            enqueue = true;
+            releaseAll = (report.flags & KEYBOARD_FLAG_RELEASE_ALL) != 0U;
+        }
+    }
+    rx_.exit();
+    if (!enqueue) return false;
+    PointerFrame frame;
+    frame.kind = releaseAll ? PointerFrame::Kind::ReleaseAllKeys : PointerFrame::Kind::Keyboard;
+    frame.keyboard = report;
+    return pointer_.pushFrame(frame);
+}
+
+bool SessionService::handleTextData(uint32_t token, const TextReport& report) {
+    if (report.utf8Len == 0U || report.utf8Len > report.utf8.size()) return false;
+    rx_.enter();
+    const int index = hot_.find(token);
+    if (index < 0) {
+        rx_.exit();
+        return false;
+    }
+    const HotSlot& slot = hot_.slots[static_cast<size_t>(index)];
+    uint32_t slotToken = 0;
+    uint32_t keyEpoch = 0;
+    uint32_t session = 0;
+    const bool stable = slot.read([&] {
+        slotToken = slot.token.load(std::memory_order_relaxed);
+        keyEpoch = slot.keyEpoch.load(std::memory_order_relaxed);
+        session = slot.session.load(std::memory_order_relaxed);
+    });
+    bool enqueue = false;
+    if (stable && slotToken == token && hotSessionKeyboard(session) && isKeyboardControlAllowed()) {
+        RxKeyboardState& kst = rxKeyboard_[static_cast<size_t>(index)];
+        if (kst.keyEpoch != keyEpoch) {
+            kst = RxKeyboardState{};
+            kst.keyEpoch = keyEpoch;
+        }
+        const bool isNew =
+            !kst.seenTextSeq || static_cast<int16_t>(report.seq - kst.maxTextSeq) > 0;
+        if (isNew) {
+            kst.seenTextSeq = true;
+            kst.maxTextSeq = report.seq;
+            enqueue = true;
+        }
+    }
+    rx_.exit();
+    if (!enqueue) return false;
+    PointerFrame frame;
+    frame.kind = PointerFrame::Kind::Text;
+    frame.text = report;
+    return pointer_.pushFrame(frame);
+}
+
+bool SessionService::handlePointerAbsData(uint32_t token, const PointerAbsReport& report) {
+    rx_.enter();
+    const int index = hot_.find(token);
+    if (index < 0) {
+        rx_.exit();
+        return false;
+    }
+    const HotSlot& slot = hot_.slots[static_cast<size_t>(index)];
+    uint32_t slotToken = 0;
+    uint32_t keyEpoch = 0;
+    uint32_t session = 0;
+    const bool stable = slot.read([&] {
+        slotToken = slot.token.load(std::memory_order_relaxed);
+        keyEpoch = slot.keyEpoch.load(std::memory_order_relaxed);
+        session = slot.session.load(std::memory_order_relaxed);
+    });
+    bool enqueue = false;
+    PointerAbsReport outReport = report;
+    if (stable && slotToken == token && hotSessionMouse(session) && isMouseControlAllowed()) {
+        if ((outReport.flags & POINTER_ABS_FLAG_HAS_SCROLL) != 0U &&
+            (outReport.wheelV != 0 || outReport.wheelH != 0)) {
+            RxKeyboardState& kst = rxKeyboard_[static_cast<size_t>(index)];
+            if (kst.keyEpoch != keyEpoch) {
+                kst = RxKeyboardState{};
+                kst.keyEpoch = keyEpoch;
+            }
+            const bool isNew =
+                !kst.seenAbsScrollSeq || static_cast<int16_t>(report.seq - kst.maxAbsScrollSeq) > 0;
+            if (isNew) {
+                kst.seenAbsScrollSeq = true;
+                kst.maxAbsScrollSeq = report.seq;
+            } else {
+                outReport.wheelV = 0;
+                outReport.wheelH = 0;
+            }
+        }
+        enqueue = true;
+    }
+    rx_.exit();
+    if (!enqueue) return false;
+    PointerFrame frame;
+    frame.kind = PointerFrame::Kind::AbsPointer;
+    frame.abs = outReport;
+    return pointer_.pushFrame(frame);
+}
+
+bool SessionService::handlePointerRelData(uint32_t token, const PointerRelReport& report) {
+    rx_.enter();
+    const int index = hot_.find(token);
+    if (index < 0) {
+        rx_.exit();
+        return false;
+    }
+    const HotSlot& slot = hot_.slots[static_cast<size_t>(index)];
+    uint32_t slotToken = 0;
+    uint32_t keyEpoch = 0;
+    uint32_t session = 0;
+    uint32_t row = 0;
+    const bool stable = slot.read([&] {
+        slotToken = slot.token.load(std::memory_order_relaxed);
+        keyEpoch = slot.keyEpoch.load(std::memory_order_relaxed);
+        session = slot.session.load(std::memory_order_relaxed);
+        row = slot.row.load(std::memory_order_relaxed);
+    });
+    const bool allowed =
+        stable && slotToken == token && hotSessionMouse(session) && isMouseControlAllowed();
+    rx_.exit();
+    if (!allowed) return false;
+    PointerFrame frame;
+    frame.kind = PointerFrame::Kind::RawRel;
+    frame.stamp = keyEpoch;
+    frame.slot = index;
+    frame.row = row;
+    frame.sessionScoped = true;
+    frame.rawRelative = true;
+    frame.rawRel = report;
+    return pointer_.pushFrame(frame);
+}
+
+bool SessionService::handleTouchData(uint32_t token, const TouchReport& report) {
+    rx_.enter();
+    const int index = hot_.find(token);
+    if (index < 0) {
+        rx_.exit();
+        return false;
+    }
+    const HotSlot& slot = hot_.slots[static_cast<size_t>(index)];
+    uint32_t slotToken = 0;
+    uint32_t session = 0;
+    const bool stable = slot.read([&] {
+        slotToken = slot.token.load(std::memory_order_relaxed);
+        session = slot.session.load(std::memory_order_relaxed);
+    });
+    const bool allowed =
+        stable && slotToken == token && hotSessionMouse(session) && isMouseControlAllowed();
+    rx_.exit();
+    if (!allowed) return false;
+    PointerFrame frame;
+    frame.kind = PointerFrame::Kind::Touch;
+    frame.touch = report;
+    return pointer_.pushFrame(frame);
+}
+
+bool SessionService::handlePenData(uint32_t token, const PenReport& report) {
+    rx_.enter();
+    const int index = hot_.find(token);
+    if (index < 0) {
+        rx_.exit();
+        return false;
+    }
+    const HotSlot& slot = hot_.slots[static_cast<size_t>(index)];
+    uint32_t slotToken = 0;
+    uint32_t session = 0;
+    const bool stable = slot.read([&] {
+        slotToken = slot.token.load(std::memory_order_relaxed);
+        session = slot.session.load(std::memory_order_relaxed);
+    });
+    const bool allowed =
+        stable && slotToken == token && hotSessionMouse(session) && isMouseControlAllowed();
+    rx_.exit();
+    if (!allowed) return false;
+    PointerFrame frame;
+    frame.kind = PointerFrame::Kind::Pen;
+    frame.pen = report;
+    return pointer_.pushFrame(frame);
+}
+
+bool SessionService::handleClipboardData(uint32_t token, const ClipboardMessage& msg) {
+    if (!isClipboardSyncAllowed()) return false;
+    rx_.enter();
+    const int index = hot_.find(token);
+    if (index < 0) {
+        rx_.exit();
+        return false;
+    }
+    const HotSlot& slot = hot_.slots[static_cast<size_t>(index)];
+    uint32_t slotToken = 0;
+    uint32_t session = 0;
+    const bool stable = slot.read([&] {
+        slotToken = slot.token.load(std::memory_order_relaxed);
+        session = slot.session.load(std::memory_order_relaxed);
+    });
+    const bool allowed = stable && slotToken == token && hotSessionClipboard(session);
+    rx_.exit();
+    if (!allowed) return false;
+    if (!pendingClipboard_->push(PendingClipboardEvent{token, msg})) return false;
+    notifySessionWake();
+    return true;
+}
+
+bool SessionService::handleSessionModeData(uint32_t token, const SessionModeMessage& msg) {
+    rx_.enter();
+    const int index = hot_.find(token);
+    if (index < 0) {
+        rx_.exit();
+        return false;
+    }
+    const HotSlot& slot = hot_.slots[static_cast<size_t>(index)];
+    uint32_t slotToken = 0;
+    uint32_t session = 0;
+    const bool stable = slot.read([&] {
+        slotToken = slot.token.load(std::memory_order_relaxed);
+        session = slot.session.load(std::memory_order_relaxed);
+    });
+    const bool allowed = stable && slotToken == token && hotSessionScreen(session);
+    rx_.exit();
+    if (!allowed) return false;
+    if (!pendingSessionMode_.push(PendingSessionModeEvent{token, msg})) return false;
+    notifySessionWake();
+    return true;
+}
+
 uint32_t SessionService::takePointerStampLocked() {
     if (++nextPointerStamp_ == 0) ++nextPointerStamp_;
     return nextPointerStamp_;
@@ -1946,6 +2369,7 @@ void SessionService::releaseSessionPointerLocked(Connection& conn) {
 
 void SessionService::releaseConnectionPointerLocked(Connection& conn) {
     releaseSessionPointerLocked(conn);
+    if (conn.keyboardControlGranted) backend_.releaseAllKeys();
     for (auto& ctrl : conn.controllers) {
         if (ctrl.active) releasePointerLocked(ctrl);
     }
@@ -1958,65 +2382,147 @@ static bool testHolds(const Controller& ctrl, satellite::FeedbackLane lane) {
 }
 
 void SessionService::handleLightbarFromBackend(uint32_t serial, uint8_t r, uint8_t g, uint8_t b) {
-    std::lock_guard<TrackedMutex> lk(mtx_);
+    if (serial == 0 || serial > static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) return;
+    {
+        externalFeedbackInFlight_[serial].fetch_add(1U, std::memory_order_seq_cst);
+        const ExternalGamepadFeedback* const ext =
+            externalFeedback_[serial].load(std::memory_order_seq_cst);
+        if (ext != nullptr) {
+            if (ext->onLightbar != nullptr) ext->onLightbar(ext->user, serial, r, g, b);
+            externalFeedbackInFlight_[serial].fetch_sub(1U, std::memory_order_seq_cst);
+            return;
+        }
+        externalFeedbackInFlight_[serial].fetch_sub(1U, std::memory_order_seq_cst);
+    }
+    AudioTarget target;
+    if (!readAudioTarget(serial, target)) return;
 
-    Connection* foundConn = nullptr;
-    Controller* foundCtrl = nullptr;
-    if (!findBySerialLocked(serial, foundConn, foundCtrl)) return;
-    const int64_t atMs = noteGameOutputLocked(*foundCtrl, GameOutputKind::Lightbar);
-    satellite::recordGameLightbar(foundCtrl->output, r, g, b, atMs);
+    FeedbackHotState& fb = feedbackHot_[serial];
+    if (fb.gen.load(std::memory_order_acquire) != target.gen) return;
 
-    // Coalesce unchanged colours (same shape as the rumble coalesce).
-    if (foundCtrl->lastLightbarValid && foundCtrl->lightbarR == r && foundCtrl->lightbarG == g &&
-        foundCtrl->lightbarB == b) {
+    const int64_t atMs = wallClockMs();
+    fb.lightbarAtMs.store(atMs, std::memory_order_relaxed);
+    fb.lightbarCount.fetch_add(1, std::memory_order_relaxed);
+    fb.lastGameOutput.store(static_cast<uint8_t>(GameOutputKind::Lightbar),
+                            std::memory_order_relaxed);
+    fb.lastGameOutputAtMs.store(atMs, std::memory_order_release);
+
+    // Coalesce unchanged colours atomically (bit 24 = valid).
+    const uint32_t packed = 0x01000000U | (static_cast<uint32_t>(r) << 16U) |
+                            (static_cast<uint32_t>(g) << 8U) | static_cast<uint32_t>(b);
+    if (fb.lightbarPacked.exchange(packed, std::memory_order_acq_rel) == packed) return;
+    if ((fb.testHeldLanes.load(std::memory_order_acquire) &
+         satellite::feedbackLaneBit(satellite::FeedbackLane::Lightbar)) != 0) {
         return;
     }
-    foundCtrl->lightbarR = r;
-    foundCtrl->lightbarG = g;
-    foundCtrl->lightbarB = b;
-    foundCtrl->lastLightbarValid = true;
-    if (testHolds(*foundCtrl, satellite::FeedbackLane::Lightbar)) return;
+    if ((target.caps & CAP_LIGHTBAR) == 0) return;
 
-    // Emit only to senders that advertised CAP_LIGHTBAR; others would drop it.
-    if (foundCtrl->lightbarCapable()) client_.sendLightbar(*foundConn, foundCtrl->index, r, g, b);
+    const size_t participant = rxBackendParticipant(serial);
+    for (int attempt = 0; attempt < AUDIO_READ_ATTEMPTS; attempt++) {
+        rx_.enter(participant);
+        SessionEndpoint to;
+        uint8_t ctrlIdx = 0;
+        const EndpointRead read = readAudioEndpoint(serial, target.gen, to, ctrlIdx);
+        if (read == EndpointRead::Bound) { client_.sendLightbarEndpoint(to, ctrlIdx, r, g, b); }
+        rx_.exit(participant);
+        if (read != EndpointRead::Changing) return;
+        std::this_thread::yield();
+    }
 }
 
 void SessionService::handleTriggerEffectsFromBackend(uint32_t serial,
                                                      const TriggerEffectsReport& report) {
-    std::lock_guard<TrackedMutex> lk(mtx_);
+    if (serial == 0 || serial > static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) return;
+    {
+        externalFeedbackInFlight_[serial].fetch_add(1U, std::memory_order_seq_cst);
+        const ExternalGamepadFeedback* const ext =
+            externalFeedback_[serial].load(std::memory_order_seq_cst);
+        if (ext != nullptr) {
+            if (ext->onTriggerEffects != nullptr) ext->onTriggerEffects(ext->user, serial, report);
+            externalFeedbackInFlight_[serial].fetch_sub(1U, std::memory_order_seq_cst);
+            return;
+        }
+        externalFeedbackInFlight_[serial].fetch_sub(1U, std::memory_order_seq_cst);
+    }
+    AudioTarget target;
+    if (!readAudioTarget(serial, target)) return;
 
-    Connection* foundConn = nullptr;
-    Controller* foundCtrl = nullptr;
-    if (!findBySerialLocked(serial, foundConn, foundCtrl)) return;
-    const int64_t atMs = noteGameOutputLocked(*foundCtrl, GameOutputKind::TriggerEffects);
-    satellite::recordGameTriggerEffects(foundCtrl->output, report, atMs);
+    FeedbackHotState& fb = feedbackHot_[serial];
+    if (fb.gen.load(std::memory_order_acquire) != target.gen) return;
 
-    if (foundCtrl->lastTriggerEffectsValid && foundCtrl->lastTriggerEffects == report) return;
-    foundCtrl->lastTriggerEffects = report;
-    foundCtrl->lastTriggerEffectsValid = true;
-    if (testHolds(*foundCtrl, satellite::FeedbackLane::TriggerEffects)) return;
+    const int64_t atMs = wallClockMs();
+    fb.triggerAtMs.store(atMs, std::memory_order_relaxed);
+    fb.triggerCount.fetch_add(1, std::memory_order_relaxed);
+    fb.lastGameOutput.store(static_cast<uint8_t>(GameOutputKind::TriggerEffects),
+                            std::memory_order_relaxed);
+    fb.lastGameOutputAtMs.store(atMs, std::memory_order_release);
 
-    if (foundCtrl->triggerEffectsCapable()) {
-        client_.sendTriggerEffects(*foundConn, foundCtrl->index, report);
+    if (!fb.updateTriggers(report)) return;
+    if ((fb.testHeldLanes.load(std::memory_order_acquire) &
+         satellite::feedbackLaneBit(satellite::FeedbackLane::TriggerEffects)) != 0) {
+        return;
+    }
+    if ((target.caps & CAP_TRIGGER_EFFECTS) == 0) return;
+
+    const size_t participant = rxBackendParticipant(serial);
+    for (int attempt = 0; attempt < AUDIO_READ_ATTEMPTS; attempt++) {
+        rx_.enter(participant);
+        SessionEndpoint to;
+        uint8_t ctrlIdx = 0;
+        const EndpointRead read = readAudioEndpoint(serial, target.gen, to, ctrlIdx);
+        if (read == EndpointRead::Bound) {
+            client_.sendTriggerEffectsEndpoint(to, ctrlIdx, report);
+        }
+        rx_.exit(participant);
+        if (read != EndpointRead::Changing) return;
+        std::this_thread::yield();
     }
 }
 
 void SessionService::handlePlayerLedsFromBackend(uint32_t serial, uint8_t ledMask) {
-    std::lock_guard<TrackedMutex> lk(mtx_);
+    if (serial == 0 || serial > static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) return;
+    {
+        externalFeedbackInFlight_[serial].fetch_add(1U, std::memory_order_seq_cst);
+        const ExternalGamepadFeedback* const ext =
+            externalFeedback_[serial].load(std::memory_order_seq_cst);
+        if (ext != nullptr) {
+            if (ext->onPlayerLeds != nullptr) ext->onPlayerLeds(ext->user, serial, ledMask);
+            externalFeedbackInFlight_[serial].fetch_sub(1U, std::memory_order_seq_cst);
+            return;
+        }
+        externalFeedbackInFlight_[serial].fetch_sub(1U, std::memory_order_seq_cst);
+    }
+    AudioTarget target;
+    if (!readAudioTarget(serial, target)) return;
 
-    Connection* foundConn = nullptr;
-    Controller* foundCtrl = nullptr;
-    if (!findBySerialLocked(serial, foundConn, foundCtrl)) return;
-    const int64_t atMs = noteGameOutputLocked(*foundCtrl, GameOutputKind::PlayerLeds);
-    satellite::recordGamePlayerLeds(foundCtrl->output, ledMask, atMs);
+    FeedbackHotState& fb = feedbackHot_[serial];
+    if (fb.gen.load(std::memory_order_acquire) != target.gen) return;
 
-    if (foundCtrl->lastPlayerLedsValid && foundCtrl->playerLeds == ledMask) return;
-    foundCtrl->playerLeds = ledMask;
-    foundCtrl->lastPlayerLedsValid = true;
-    if (testHolds(*foundCtrl, satellite::FeedbackLane::PlayerLeds)) return;
+    const int64_t atMs = wallClockMs();
+    fb.playerLedsAtMs.store(atMs, std::memory_order_relaxed);
+    fb.playerLedsCount.fetch_add(1, std::memory_order_relaxed);
+    fb.lastGameOutput.store(static_cast<uint8_t>(GameOutputKind::PlayerLeds),
+                            std::memory_order_relaxed);
+    fb.lastGameOutputAtMs.store(atMs, std::memory_order_release);
 
-    if (foundCtrl->playerLedsCapable()) {
-        client_.sendPlayerLeds(*foundConn, foundCtrl->index, ledMask);
+    const auto packed = static_cast<uint16_t>(0x0100U | ledMask);
+    if (fb.playerLedsPacked.exchange(packed, std::memory_order_acq_rel) == packed) return;
+    if ((fb.testHeldLanes.load(std::memory_order_acquire) &
+         satellite::feedbackLaneBit(satellite::FeedbackLane::PlayerLeds)) != 0) {
+        return;
+    }
+    if ((target.caps & CAP_PLAYER_LEDS) == 0) return;
+
+    const size_t participant = rxBackendParticipant(serial);
+    for (int attempt = 0; attempt < AUDIO_READ_ATTEMPTS; attempt++) {
+        rx_.enter(participant);
+        SessionEndpoint to;
+        uint8_t ctrlIdx = 0;
+        const EndpointRead read = readAudioEndpoint(serial, target.gen, to, ctrlIdx);
+        if (read == EndpointRead::Bound) { client_.sendPlayerLedsEndpoint(to, ctrlIdx, ledMask); }
+        rx_.exit(participant);
+        if (read != EndpointRead::Changing) return;
+        std::this_thread::yield();
     }
 }
 
@@ -2025,22 +2531,35 @@ void SessionService::handleMicLedFromBackend(uint32_t serial, uint8_t state) {
     // anything else is a decode bug or a hostile report. Drop rather than
     // forward a value the client would have to guess at.
     if (state >= MIC_LED_STATE_COUNT) return;
+    if (serial == 0 || serial > static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) return;
+    AudioTarget target;
+    if (!readAudioTarget(serial, target)) return;
 
-    std::lock_guard<TrackedMutex> lk(mtx_);
+    FeedbackHotState& fb = feedbackHot_[serial];
+    if (fb.gen.load(std::memory_order_acquire) != target.gen) return;
 
-    Connection* foundConn = nullptr;
-    Controller* foundCtrl = nullptr;
-    if (!findBySerialLocked(serial, foundConn, foundCtrl)) return;
-    const int64_t atMs = noteGameOutputLocked(*foundCtrl, GameOutputKind::MicLed);
-    satellite::recordGameMicLed(foundCtrl->output, state, atMs);
+    const int64_t atMs = wallClockMs();
+    fb.micLedAtMs.store(atMs, std::memory_order_relaxed);
+    fb.micLedCount.fetch_add(1, std::memory_order_relaxed);
+    fb.lastGameOutput.store(static_cast<uint8_t>(GameOutputKind::MicLed),
+                            std::memory_order_relaxed);
+    fb.lastGameOutputAtMs.store(atMs, std::memory_order_release);
 
-    if (foundCtrl->lastMicLedValid && foundCtrl->micLedState == state) return;
-    foundCtrl->micLedState = state;
-    foundCtrl->lastMicLedValid = true;
+    const auto packed = static_cast<uint16_t>(0x0100U | state);
+    if (fb.micLedPacked.exchange(packed, std::memory_order_acq_rel) == packed) return;
+    if ((target.caps & CAP_MIC) == 0) return;
 
-    // CAP_MIC, not a lamp cap of its own: the LED reports the state of a
-    // microphone the client must actually have.
-    if (foundCtrl->micCapable()) client_.sendMicLed(*foundConn, foundCtrl->index, state);
+    const size_t participant = rxBackendParticipant(serial);
+    for (int attempt = 0; attempt < AUDIO_READ_ATTEMPTS; attempt++) {
+        rx_.enter(participant);
+        SessionEndpoint to;
+        uint8_t ctrlIdx = 0;
+        const EndpointRead read = readAudioEndpoint(serial, target.gen, to, ctrlIdx);
+        if (read == EndpointRead::Bound) { client_.sendMicLedEndpoint(to, ctrlIdx, state); }
+        rx_.exit(participant);
+        if (read != EndpointRead::Changing) return;
+        std::this_thread::yield();
+    }
 }
 
 // The caches above hold what the game last set, sent or not (a slot without the
@@ -2059,6 +2578,27 @@ void SessionService::resendFeedbackStateLocked(const Connection& conn) {
 
 void SessionService::resendControllerFeedbackStateLocked(const Connection& conn,
                                                          const Controller& ctrl) {
+    const bool hasHot =
+        ctrl.serialNo >= 1 && ctrl.serialNo <= static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS) &&
+        feedbackHot_[ctrl.serialNo].gen.load(std::memory_order_acquire) == ctrl.plugGen;
+    if (hasHot) {
+        const FeedbackHotState& fb = feedbackHot_[ctrl.serialNo];
+        const uint32_t lb = fb.lightbarPacked.load(std::memory_order_acquire);
+        if ((lb & 0x01000000U) != 0U && ctrl.lightbarCapable()) {
+            client_.sendLightbar(conn, ctrl.index, static_cast<uint8_t>(lb >> 16U),
+                                 static_cast<uint8_t>(lb >> 8U), static_cast<uint8_t>(lb));
+        }
+        TriggerEffectsReport trig{};
+        bool trigValid = false;
+        if (fb.readTriggers(trig, trigValid) && trigValid && ctrl.triggerEffectsCapable()) {
+            client_.sendTriggerEffects(conn, ctrl.index, trig);
+        }
+        const uint16_t pl = fb.playerLedsPacked.load(std::memory_order_acquire);
+        if ((pl & 0x0100U) != 0U && ctrl.playerLedsCapable()) {
+            client_.sendPlayerLeds(conn, ctrl.index, static_cast<uint8_t>(pl));
+        }
+        return;
+    }
     const bool resendLightbar = ctrl.lastLightbarValid && ctrl.lightbarCapable();
     if (resendLightbar) {
         client_.sendLightbar(conn, ctrl.index, ctrl.lightbarR, ctrl.lightbarG, ctrl.lightbarB);
@@ -2583,6 +3123,62 @@ SessionService::snapshotController(const Connection& conn, const Controller& ctr
     info.pluggedAtMs = ctrl.pluggedAtMs;
     info.input = satellite::inputFacts(ctrl.input, inputCountFor(ctrl));
     info.output = ctrl.output;
+    if (ctrl.serialNo >= 1 && ctrl.serialNo <= static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) {
+        const FeedbackHotState& fb = feedbackHot_[ctrl.serialNo];
+        if (fb.gen.load(std::memory_order_acquire) == ctrl.plugGen) {
+            const uint32_t lb = fb.lightbarPacked.load(std::memory_order_acquire);
+            if ((lb & 0x01000000U) != 0U) {
+                info.lightbarKnown = true;
+                info.lightbarR = static_cast<uint8_t>(lb >> 16U);
+                info.lightbarG = static_cast<uint8_t>(lb >> 8U);
+                info.lightbarB = static_cast<uint8_t>(lb);
+                info.output.lightbarR = info.lightbarR;
+                info.output.lightbarG = info.lightbarG;
+                info.output.lightbarB = info.lightbarB;
+            }
+            const uint64_t rCnt = fb.rumbleCount.load(std::memory_order_relaxed);
+            if (rCnt > 0) {
+                const uint32_t rm = fb.rumbleMotors.load(std::memory_order_relaxed);
+                info.output.rumble.count = rCnt;
+                info.output.rumble.atMs = fb.rumbleAtMs.load(std::memory_order_relaxed);
+                info.output.rumbleStrong = static_cast<uint16_t>(rm);
+                info.output.rumbleWeak = static_cast<uint16_t>(rm >> 16U);
+            }
+            const uint64_t lbCnt = fb.lightbarCount.load(std::memory_order_relaxed);
+            if (lbCnt > 0) {
+                info.output.lightbar.count = lbCnt;
+                info.output.lightbar.atMs = fb.lightbarAtMs.load(std::memory_order_relaxed);
+            }
+            const uint64_t trCnt = fb.triggerCount.load(std::memory_order_relaxed);
+            if (trCnt > 0) {
+                info.output.triggerEffects.count = trCnt;
+                info.output.triggerEffects.atMs = fb.triggerAtMs.load(std::memory_order_relaxed);
+                TriggerEffectsReport tr{};
+                bool trValid = false;
+                if (fb.readTriggers(tr, trValid) && trValid) info.output.triggers = tr;
+            }
+            const uint64_t plCnt = fb.playerLedsCount.load(std::memory_order_relaxed);
+            if (plCnt > 0) {
+                info.output.playerLeds.count = plCnt;
+                info.output.playerLeds.atMs = fb.playerLedsAtMs.load(std::memory_order_relaxed);
+                info.output.playerLedsMask =
+                    static_cast<uint8_t>(fb.playerLedsPacked.load(std::memory_order_relaxed));
+            }
+            const uint64_t mlCnt = fb.micLedCount.load(std::memory_order_relaxed);
+            if (mlCnt > 0) {
+                info.output.micLed.count = mlCnt;
+                info.output.micLed.atMs = fb.micLedAtMs.load(std::memory_order_relaxed);
+                info.output.micLedState =
+                    static_cast<uint8_t>(fb.micLedPacked.load(std::memory_order_relaxed));
+            }
+            const int64_t lastAt = fb.lastGameOutputAtMs.load(std::memory_order_acquire);
+            if (lastAt > 0) {
+                info.lastGameOutput =
+                    static_cast<GameOutputKind>(fb.lastGameOutput.load(std::memory_order_relaxed));
+                info.lastGameOutputAtMs = lastAt;
+            }
+        }
+    }
     RxPadView rx;
     const bool known = ctrl.serialNo >= 1 &&
                        ctrl.serialNo <= static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS) &&
@@ -2929,25 +3525,48 @@ void SessionService::sendTestLaneLocked(const Connection& conn, const Controller
 void SessionService::giveBackTestLaneLocked(const Connection& conn, const Controller& ctrl,
                                             satellite::FeedbackLane lane) {
     using satellite::FeedbackLane;
+    const bool hasHot =
+        ctrl.serialNo >= 1 && ctrl.serialNo <= static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS) &&
+        feedbackHot_[ctrl.serialNo].gen.load(std::memory_order_acquire) == ctrl.plugGen;
     switch (lane) {
     case FeedbackLane::Rumble:
         return;
     case FeedbackLane::Lightbar: {
-        const bool set = ctrl.lastLightbarValid;
-        const uint8_t r = set ? ctrl.lightbarR : 0;
-        const uint8_t g = set ? ctrl.lightbarG : 0;
-        const uint8_t b = set ? ctrl.lightbarB : 0;
+        bool set = ctrl.lastLightbarValid;
+        uint8_t r = set ? ctrl.lightbarR : 0;
+        uint8_t g = set ? ctrl.lightbarG : 0;
+        uint8_t b = set ? ctrl.lightbarB : 0;
+        if (hasHot) {
+            const uint32_t lb =
+                feedbackHot_[ctrl.serialNo].lightbarPacked.load(std::memory_order_acquire);
+            set = (lb & 0x01000000U) != 0U;
+            r = set ? static_cast<uint8_t>(lb >> 16U) : 0;
+            g = set ? static_cast<uint8_t>(lb >> 8U) : 0;
+            b = set ? static_cast<uint8_t>(lb) : 0;
+        }
         client_.sendLightbar(conn, ctrl.index, r, g, b);
         return;
     }
     case FeedbackLane::PlayerLeds: {
-        const uint8_t mask = ctrl.lastPlayerLedsValid ? ctrl.playerLeds : 0;
+        uint8_t mask = ctrl.lastPlayerLedsValid ? ctrl.playerLeds : 0;
+        if (hasHot) {
+            const uint16_t pl =
+                feedbackHot_[ctrl.serialNo].playerLedsPacked.load(std::memory_order_acquire);
+            mask = (pl & 0x0100U) != 0U ? static_cast<uint8_t>(pl) : 0;
+        }
         client_.sendPlayerLeds(conn, ctrl.index, mask);
         return;
     }
     case FeedbackLane::TriggerEffects: {
-        const TriggerEffectsReport report =
+        TriggerEffectsReport report =
             ctrl.lastTriggerEffectsValid ? ctrl.lastTriggerEffects : TriggerEffectsReport{};
+        if (hasHot) {
+            TriggerEffectsReport hotTr{};
+            bool valid = false;
+            if (feedbackHot_[ctrl.serialNo].readTriggers(hotTr, valid)) {
+                report = valid ? hotTr : TriggerEffectsReport{};
+            }
+        }
         client_.sendTriggerEffects(conn, ctrl.index, report);
         return;
     }
@@ -2959,6 +3578,10 @@ void SessionService::giveBackTestHoldLocked(const Connection& conn, Controller& 
         if (testHolds(ctrl, info.lane)) giveBackTestLaneLocked(conn, ctrl, info.lane);
     }
     ctrl.testHeldLanes = 0;
+    if (ctrl.serialNo >= 1 && ctrl.serialNo <= static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS) &&
+        feedbackHot_[ctrl.serialNo].gen.load(std::memory_order_acquire) == ctrl.plugGen) {
+        feedbackHot_[ctrl.serialNo].testHeldLanes.store(0, std::memory_order_release);
+    }
 }
 
 bool SessionService::testController(const std::string& connectionId, uint8_t ctrlIdx,
@@ -2976,10 +3599,81 @@ bool SessionService::testController(const std::string& connectionId, uint8_t ctr
         ctrl.testHeldLanes |= held;
         ctrl.testHoldEndsAt =
             std::chrono::steady_clock::now() + std::chrono::milliseconds(satellite::TEST_HOLD_MS);
+        if (ctrl.serialNo >= 1 && ctrl.serialNo <= static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS) &&
+            feedbackHot_[ctrl.serialNo].gen.load(std::memory_order_acquire) == ctrl.plugGen) {
+            feedbackHot_[ctrl.serialNo].testHeldLanes.store(ctrl.testHeldLanes,
+                                                            std::memory_order_release);
+        }
     }
     log_.logMsg(LogLevel::INFO, "service",
                 "Test burst to controller #" + std::to_string(ctrlIdx) + " of " +
                     connectionLabel(*conn) + ": " + std::to_string(outPlan.sent.size()) +
                     " sent, " + std::to_string(outPlan.skipped.size()) + " skipped");
     return true;
+}
+
+uint32_t SessionService::allocateExternalController(GamepadIdentity identity,
+                                                    const ExternalGamepadFeedback* feedback) {
+    uint32_t serial = 0;
+    {
+        std::lock_guard<TrackedMutex> topo(topoMtx_);
+        releaseSettledSerials();
+        {
+            std::lock_guard<TrackedMutex> lk(mtx_);
+            serial = allocateSerial();
+        }
+        if (serial == 0) return 0;
+
+        bool plugged = false;
+        {
+            blockingRegion("backend.lifecycle");
+            if (backend_.ensureBusOpen()) {
+                externalFeedback_[serial].store(feedback, std::memory_order_release);
+                plugged = backend_.pluginDevice(serial, identity);
+                if (!plugged) {
+                    externalFeedback_[serial].store(nullptr, std::memory_order_release);
+                }
+            }
+        }
+        if (!plugged) {
+            bool idle = false;
+            {
+                std::lock_guard<TrackedMutex> lk(mtx_);
+                releaseSerial(serial);
+                idle = busIdleLocked();
+            }
+            closeBusIfIdle(idle);
+            return 0;
+        }
+        {
+            std::lock_guard<TrackedMutex> lk(mtx_);
+            externalSerial_[serial - 1] = true;
+            externalActiveControllers_++;
+            activePads_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    notifyActivePads();
+    return serial;
+}
+
+void SessionService::releaseExternalController(uint32_t serial) {
+    if (serial == 0 || serial > static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) return;
+    {
+        std::lock_guard<TrackedMutex> topo(topoMtx_);
+        {
+            std::lock_guard<TrackedMutex> lk(mtx_);
+            if (!externalSerial_[serial - 1]) return;
+            externalSerial_[serial - 1] = false;
+            externalActiveControllers_--;
+            activePads_.fetch_sub(1, std::memory_order_relaxed);
+        }
+        externalFeedback_[serial].store(nullptr, std::memory_order_seq_cst);
+        while (externalFeedbackInFlight_[serial].load(std::memory_order_seq_cst) != 0U) {
+            std::this_thread::yield();
+        }
+        std::vector<RetiredSerial> retired;
+        retired.push_back(RetiredSerial{serial, false, backend_.backendIdForSerial(serial)});
+        finishTeardown(retired);
+    }
+    notifyActivePads();
 }

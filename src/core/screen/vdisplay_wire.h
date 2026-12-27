@@ -137,8 +137,10 @@ struct alignas(64) VDisplayControlBlock {
     VDisplayVersionHeader version;
     VDisplayOrderMailbox order;
     VDisplayDriverStatus status;
+    alignas(64) std::atomic<uint64_t> surfaceSeq{0ULL};
+    uint8_t surfaceSeqPad[56] = {};
     uint8_t reserved[VDISPLAY_CONTROL_SECTION_BYTES - sizeof(VDisplayVersionHeader) -
-                     sizeof(VDisplayOrderMailbox) - sizeof(VDisplayDriverStatus)] = {};
+                     sizeof(VDisplayOrderMailbox) - sizeof(VDisplayDriverStatus) - 64U] = {};
 };
 
 static_assert(sizeof(VDisplayControlBlock) == VDISPLAY_CONTROL_SECTION_BYTES);

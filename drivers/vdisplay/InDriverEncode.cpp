@@ -2,6 +2,8 @@
 
 #include "InDriverEncode.h"
 
+#include "core/screen/bitrate_reconfig.h"
+
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mftransform.h>
@@ -42,10 +44,18 @@ uint32_t clampBitrate(uint64_t bps) noexcept {
 
 struct InDriverEncoder::Impl {
     static constexpr size_t NV_REG_CACHE_SIZE = 8U;
+    static constexpr size_t LTR_SLOT_COUNT = 3U;
+    static constexpr uint64_t LTR_MARK_INTERVAL = 30ULL;
     struct NvRegEntry {
         ID3D11Texture2D* tex = nullptr;
         NV_ENC_REGISTERED_PTR handle = nullptr;
         DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+    };
+    struct LtrSlot {
+        uint32_t streamFrame = 0U;
+        uint64_t timestamp = 0ULL;
+        uint32_t ltrIdx = 0U;
+        bool valid = false;
     };
 
     HMODULE nvencMod = nullptr;
@@ -61,6 +71,10 @@ struct InDriverEncoder::Impl {
     bool nvSupportsLtr = false;
     bool nvSupportsDynBitrate = false;
     uint64_t currentBitrate = 20'000'000ULL;
+    satellite::screen::BitrateReconfigGate bitrateGate{};
+    std::array<LtrSlot, LTR_SLOT_COUNT> ltrSlots{};
+    uint32_t nextLtrSlot = 0U;
+    uint64_t nextTimestamp = 1ULL;
 
     HMODULE mfplatMod = nullptr;
     bool mfStarted = false;
@@ -68,17 +82,20 @@ struct InDriverEncoder::Impl {
     IMFDXGIDeviceManager* dxgiMgr = nullptr;
 
     void unregisterAllNvResources() noexcept {
-        if (nvEncoder != nullptr && nvApi.nvEncUnregisterResource != nullptr) {
-            for (NvRegEntry& entry : nvRegCache) {
-                if (entry.handle != nullptr) {
-                    (void)nvApi.nvEncUnregisterResource(nvEncoder, entry.handle);
-                }
-                entry = {};
+        for (NvRegEntry& entry : nvRegCache) {
+            if (entry.handle != nullptr && nvEncoder != nullptr &&
+                nvApi.nvEncUnregisterResource != nullptr) {
+                (void)nvApi.nvEncUnregisterResource(nvEncoder, entry.handle);
             }
-        } else {
-            nvRegCache = {};
+            if (entry.tex != nullptr) { entry.tex->Release(); }
+            entry = {};
         }
         nvRegNextEvict = 0U;
+    }
+
+    void resetLtrTracking() noexcept {
+        ltrSlots = {};
+        nextLtrSlot = 0U;
     }
 
     void releaseAll() noexcept {
@@ -131,8 +148,8 @@ bool InDriverEncoder::initialize(const InDriverEncodeConfig& cfg, int64_t& outEr
     }
 
     config_ = cfg;
-    const size_t reserveBytes =
-        std::min<size_t>(std::max<size_t>(cfg.maxFrameBytes, 256U * 1024U), 2U * 1024U * 1024U);
+    const size_t reserveBytes = std::min<size_t>(
+        std::max<size_t>(cfg.maxFrameBytes, size_t{256} * 1024U), size_t{2} * 1024U * 1024U);
     outputBuf_.reserve(reserveBytes);
     impl_ = new (std::nothrow) Impl();
     if (impl_ == nullptr) {
@@ -259,6 +276,10 @@ bool InDriverEncoder::initNvenc(const InDriverEncodeConfig& cfg, int64_t& outErr
 
     const uint32_t bitrate = clampBitrate(cfg.bitsPerSecond);
     impl_->currentBitrate = bitrate;
+    impl_->bitrateGate.reset();
+    impl_->bitrateGate.record(satellite::screen::qpcDeltaToUs(qpcNowTicks(), 0ULL, qpcFreq()));
+    impl_->resetLtrTracking();
+    impl_->nextTimestamp = 1ULL;
     const uint32_t fps = std::max(cfg.fps, 1U);
     const uint32_t vbvBits = std::max<uint32_t>(bitrate / fps, 16'000U);
 
@@ -428,12 +449,29 @@ InDriverEncodeResult InDriverEncoder::encodeNvenc(const InDriverEncodeFrame& fra
     }
 
     NV_ENC_REGISTERED_PTR regHandle = nullptr;
-    for (const auto& entry : impl_->nvRegCache) {
-        if (entry.tex == frame.surface && entry.fmt == surfDesc.Format && entry.handle != nullptr) {
-            regHandle = entry.handle;
-            break;
+    if (!frame.transientSurface) {
+        for (const auto& entry : impl_->nvRegCache) {
+            if (entry.tex == frame.surface && entry.fmt == surfDesc.Format &&
+                entry.handle != nullptr) {
+                regHandle = entry.handle;
+                break;
+            }
         }
     }
+
+    // Transient IddCx swap-chain textures are unregistered on every exit path
+    // before returning so no COM ref or NVENC handle outlives finishFrame().
+    struct TransientRegGuard {
+        Impl* impl = nullptr;
+        NV_ENC_REGISTERED_PTR handle = nullptr;
+        ~TransientRegGuard() {
+            if (impl != nullptr && handle != nullptr &&
+                impl->nvApi.nvEncUnregisterResource != nullptr) {
+                (void)impl->nvApi.nvEncUnregisterResource(impl->nvEncoder, handle);
+            }
+        }
+    } transientGuard{};
+
     if (regHandle == nullptr) {
         NV_ENC_REGISTER_RESOURCE reg{};
         reg.version = NV_ENC_REGISTER_RESOURCE_VER;
@@ -450,29 +488,39 @@ InDriverEncodeResult InDriverEncoder::encodeNvenc(const InDriverEncodeFrame& fra
         }
         regHandle = reg.registeredResource;
 
-        // Place in first empty cache slot, or evict round-robin entry.
-        size_t targetSlot = Impl::NV_REG_CACHE_SIZE;
-        for (size_t i = 0U; i < Impl::NV_REG_CACHE_SIZE; ++i) {
-            if (impl_->nvRegCache[i].handle == nullptr) {
-                targetSlot = i;
-                break;
+        if (frame.transientSurface) {
+            transientGuard.impl = impl_;
+            transientGuard.handle = regHandle;
+        } else {
+            // Place persistent driver-owned pool texture in cache, or evict round-robin.
+            size_t targetSlot = Impl::NV_REG_CACHE_SIZE;
+            for (size_t i = 0U; i < Impl::NV_REG_CACHE_SIZE; ++i) {
+                if (impl_->nvRegCache[i].handle == nullptr) {
+                    targetSlot = i;
+                    break;
+                }
             }
-        }
-        if (targetSlot == Impl::NV_REG_CACHE_SIZE) {
-            targetSlot = impl_->nvRegNextEvict % Impl::NV_REG_CACHE_SIZE;
-            impl_->nvRegNextEvict = (targetSlot + 1U) % Impl::NV_REG_CACHE_SIZE;
-            if (impl_->nvRegCache[targetSlot].handle != nullptr &&
-                impl_->nvApi.nvEncUnregisterResource != nullptr) {
-                (void)impl_->nvApi.nvEncUnregisterResource(impl_->nvEncoder,
-                                                           impl_->nvRegCache[targetSlot].handle);
+            if (targetSlot == Impl::NV_REG_CACHE_SIZE) {
+                targetSlot = impl_->nvRegNextEvict % Impl::NV_REG_CACHE_SIZE;
+                impl_->nvRegNextEvict = (targetSlot + 1U) % Impl::NV_REG_CACHE_SIZE;
+                if (impl_->nvRegCache[targetSlot].handle != nullptr &&
+                    impl_->nvApi.nvEncUnregisterResource != nullptr) {
+                    (void)impl_->nvApi.nvEncUnregisterResource(
+                        impl_->nvEncoder, impl_->nvRegCache[targetSlot].handle);
+                }
+                if (impl_->nvRegCache[targetSlot].tex != nullptr) {
+                    impl_->nvRegCache[targetSlot].tex->Release();
+                }
             }
+            frame.surface->AddRef();
+            impl_->nvRegCache[targetSlot] = {frame.surface, regHandle, surfDesc.Format};
         }
-        impl_->nvRegCache[targetSlot] = {frame.surface, regHandle, surfDesc.Format};
     }
 
     if (impl_->nvSupportsDynBitrate && frame.bitsPerSecond > 0ULL) {
         const uint32_t nextBps = clampBitrate(frame.bitsPerSecond);
-        if (nextBps != impl_->currentBitrate) {
+        const uint64_t nowUs = satellite::screen::qpcDeltaToUs(t0, 0ULL, qpcFreq());
+        if (impl_->bitrateGate.shouldReconfigure(impl_->currentBitrate, nextBps, nowUs)) {
             const uint32_t vbvBits =
                 std::max<uint32_t>(nextBps / std::max(config_.fps, 1U), 16'000U);
             impl_->nvEncodeConfig.rcParams.averageBitRate = nextBps;
@@ -485,6 +533,7 @@ InDriverEncodeResult InDriverEncoder::encodeNvenc(const InDriverEncodeFrame& fra
             reconf.reInitEncodeParams.encodeConfig = &impl_->nvEncodeConfig;
             if (impl_->nvApi.nvEncReconfigureEncoder(impl_->nvEncoder, &reconf) == NV_ENC_SUCCESS) {
                 impl_->currentBitrate = nextBps;
+                impl_->bitrateGate.record(nowUs);
             }
         }
     }
@@ -498,10 +547,46 @@ InDriverEncodeResult InDriverEncoder::encodeNvenc(const InDriverEncodeFrame& fra
         return out;
     }
 
-    const bool keyframe = (frame.kind == 2U) || (frameIndex_ == 0ULL);
-    if (frame.kind == 1U && impl_->nvSupportsLtr &&
-        impl_->nvApi.nvEncInvalidateRefFrames != nullptr) {
-        (void)impl_->nvApi.nvEncInvalidateRefFrames(impl_->nvEncoder, frame.refFrame);
+    bool keyframe = (frame.kind == 2U) || (frameIndex_ == 0ULL);
+    bool useLtr = false;
+    uint32_t useLtrBitmap = 0U;
+    if (frame.kind == 1U && !keyframe) {
+        if (impl_->nvSupportsLtr) {
+            const Impl::LtrSlot* matched = nullptr;
+            for (const Impl::LtrSlot& slot : impl_->ltrSlots) {
+                if (slot.valid && slot.streamFrame == frame.refFrame) {
+                    matched = &slot;
+                    break;
+                }
+            }
+            if (matched != nullptr) {
+                useLtr = true;
+                useLtrBitmap = 1U << matched->ltrIdx;
+                if (impl_->nvApi.nvEncInvalidateRefFrames != nullptr) {
+                    (void)impl_->nvApi.nvEncInvalidateRefFrames(impl_->nvEncoder,
+                                                                matched->timestamp + 1ULL);
+                }
+            } else {
+                // Requested reference frame is not in our LTR table; promote cleanly to IDR.
+                keyframe = true;
+            }
+        } else {
+            keyframe = true;
+        }
+    }
+
+    const uint64_t timestamp = impl_->nextTimestamp++;
+    bool markLtr = false;
+    uint32_t markLtrIdx = 0U;
+    if (impl_->nvSupportsLtr) {
+        if (keyframe) {
+            impl_->resetLtrTracking();
+            markLtr = true;
+            markLtrIdx = 0U;
+        } else if ((frameIndex_ % Impl::LTR_MARK_INTERVAL) == 0ULL) {
+            markLtr = true;
+            markLtrIdx = impl_->nextLtrSlot % static_cast<uint32_t>(Impl::LTR_SLOT_COUNT);
+        }
     }
 
     NV_ENC_PIC_PARAMS pic{};
@@ -513,13 +598,36 @@ InDriverEncodeResult InDriverEncoder::encodeNvenc(const InDriverEncodeFrame& fra
                                      static_cast<uint32_t>(NV_ENC_PIC_FLAG_OUTPUT_SPSPPS))
                                   : 0U;
     pic.frameIdx = frame.frame;
-    pic.inputTimeStamp = frame.frame;
+    pic.inputTimeStamp = timestamp;
     pic.inputDuration = 1ULL;
     pic.inputBuffer = map.mappedResource;
     pic.outputBitstream = impl_->nvBitstream;
     pic.bufferFmt = map.mappedBufferFmt;
     pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
     pic.pictureType = keyframe ? NV_ENC_PIC_TYPE_IDR : NV_ENC_PIC_TYPE_P;
+    if (markLtr || useLtr) {
+        if (config_.codec == 1U) {
+            auto& hevc = pic.codecPicParams.hevcPicParams;
+            if (markLtr) {
+                hevc.ltrMarkFrame = 1U;
+                hevc.ltrMarkFrameIdx = markLtrIdx;
+            }
+            if (useLtr) {
+                hevc.ltrUseFrames = 1U;
+                hevc.ltrUseFrameBitmap = useLtrBitmap;
+            }
+        } else {
+            auto& h264 = pic.codecPicParams.h264PicParams;
+            if (markLtr) {
+                h264.ltrMarkFrame = 1U;
+                h264.ltrMarkFrameIdx = markLtrIdx;
+            }
+            if (useLtr) {
+                h264.ltrUseFrames = 1U;
+                h264.ltrUseFrameBitmap = useLtrBitmap;
+            }
+        }
+    }
     ++frameIndex_;
 
     st = impl_->nvApi.nvEncEncodePicture(impl_->nvEncoder, &pic);
@@ -527,6 +635,11 @@ InDriverEncodeResult InDriverEncoder::encodeNvenc(const InDriverEncodeFrame& fra
     if (st != NV_ENC_SUCCESS) {
         out.errorCode = static_cast<int64_t>(st);
         return out;
+    }
+
+    if (markLtr) {
+        impl_->ltrSlots[markLtrIdx] = {frame.frame, timestamp, markLtrIdx, true};
+        impl_->nextLtrSlot = (markLtrIdx + 1U) % static_cast<uint32_t>(Impl::LTR_SLOT_COUNT);
     }
 
     NV_ENC_LOCK_BITSTREAM lock{};
@@ -538,18 +651,25 @@ InDriverEncodeResult InDriverEncoder::encodeNvenc(const InDriverEncodeFrame& fra
         return out;
     }
 
+    const uint64_t t1 = qpcNowTicks();
+    out.encodeUs = static_cast<uint32_t>(satellite::screen::qpcDeltaToUs(t1, t0, qpcFreq()));
+
     if (lock.bitstreamBufferPtr != nullptr && lock.bitstreamSizeInBytes > 0U) {
         const auto* bytes = static_cast<const uint8_t*>(lock.bitstreamBufferPtr);
-        outputBuf_.assign(bytes, bytes + lock.bitstreamSizeInBytes);
-        out.annexB = outputBuf_;
+        const std::span<const uint8_t> bitstream(bytes, lock.bitstreamSizeInBytes);
         out.ok = true;
         out.keyframe = keyframe;
         out.hdr10 = config_.hdr10;
+        if (frame.directPublish != nullptr) {
+            frame.directPublish(frame.directPublishCtx, bitstream, keyframe, config_.hdr10,
+                                out.encodeUs);
+            out.publishedDirect = true;
+        } else {
+            outputBuf_.assign(bytes, bytes + lock.bitstreamSizeInBytes);
+            out.annexB = outputBuf_;
+        }
     }
     (void)impl_->nvApi.nvEncUnlockBitstream(impl_->nvEncoder, impl_->nvBitstream);
-
-    const uint64_t t1 = qpcNowTicks();
-    out.encodeUs = static_cast<uint32_t>(satellite::screen::qpcDeltaToUs(t1, t0, qpcFreq()));
     return out;
 }
 

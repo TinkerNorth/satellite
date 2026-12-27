@@ -312,6 +312,13 @@ static void onUpdateClick(GtkMenuItem*, gpointer data) {
 }
 
 // main stops the servers once the loop has returned.
+static void onDisplayClosed(GdkDisplay*, gboolean, gpointer) {
+    // SteamOS / Plasma -> Gaming Mode switches tear down the Wayland/X11 display.
+    // Quit the GTK main loop cleanly so main() transitions to headless mode instead
+    // of letting GDK abort the entire Satellite process.
+    if (gtk_main_level() > 0) gtk_main_quit();
+}
+
 static void onQuit(GtkMenuItem*, gpointer) { gtk_main_quit(); }
 
 static satellite::tray::TrayStatusInput
@@ -737,6 +744,9 @@ bool addTrayIcon(UpdateService& updates, SessionService& sessions,
 
     g_trayRefreshPending.store(false, std::memory_order_release);
     g_trayActive.store(true, std::memory_order_release);
+    if (GdkDisplay* dpy = gdk_display_get_default(); dpy != nullptr) {
+        g_signal_connect(dpy, "closed", G_CALLBACK(onDisplayClosed), nullptr);
+    }
     syncMenuState(&g_trayCtx);
     return true;
 }

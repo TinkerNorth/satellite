@@ -15,23 +15,30 @@ int64_t ticksNow() noexcept { return PictureLink::Clock::now().time_since_epoch(
 // ---- the ring ------------------------------------------------------------------
 
 PictureRing::PictureRing(uint32_t maxFrameBytes) : maxFrameBytes_(maxFrameBytes) {
-    // Left unwritten: a page costs memory only once a frame is large enough to
-    // reach it.
-    for (Cell& cell : cells_) cell.bytes = std::make_unique_for_overwrite<uint8_t[]>(maxFrameBytes);
+    // Pre-touch the opening 256 KiB of each cell (one byte per 4 KiB page) so the
+    // first keyframes on the hot encode/send path do not incur OS minor page faults.
+    constexpr size_t PRETOUCH_LIMIT = size_t{256} * 1024U;
+    constexpr size_t PAGE_STEP = 4096U;
+    const size_t pretouchBytes = std::min<size_t>(maxFrameBytes, PRETOUCH_LIMIT);
+    for (Cell& cell : cells_) {
+        cell.bytes = std::make_unique_for_overwrite<uint8_t[]>(maxFrameBytes);
+        for (size_t off = 0; off < pretouchBytes; off += PAGE_STEP) { cell.bytes[off] = 0U; }
+    }
 }
 
 PictureRing::Cell* PictureRing::claim() noexcept {
-    const uint64_t head = published_.load(std::memory_order_relaxed);
-    if (head - released_.load(std::memory_order_acquire) >= CELLS) return nullptr;
+    const uint64_t head = published_.value.load(std::memory_order_relaxed);
+    if (head - released_.value.load(std::memory_order_acquire) >= CELLS) return nullptr;
     return &at(head);
 }
 
 void PictureRing::publish() noexcept {
-    published_.store(published_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+    published_.value.store(published_.value.load(std::memory_order_relaxed) + 1,
+                           std::memory_order_release);
 }
 
 bool PictureRing::any() const noexcept {
-    return published_.load(std::memory_order_acquire) != taken_;
+    return published_.value.load(std::memory_order_acquire) != taken_;
 }
 
 const PictureRing::Cell* PictureRing::next() const noexcept {
@@ -40,7 +47,7 @@ const PictureRing::Cell* PictureRing::next() const noexcept {
 
 void PictureRing::take() noexcept {
     taken_++;
-    if (taken_ > KEPT) released_.store(taken_ - KEPT, std::memory_order_release);
+    if (taken_ > KEPT) released_.value.store(taken_ - KEPT, std::memory_order_release);
 }
 
 const PictureRing::Cell* PictureRing::kept(uint32_t frame) const noexcept {
@@ -131,6 +138,7 @@ void PictureLink::onPicture(const EncodedPicture& picture) noexcept {
     cell->captureWaitUs = picture.captureWaitUs;
     cell->encodeUs = picture.encodeUs;
     cell->hdr10 = picture.hdr10;
+    cell->chroma444 = picture.chroma444;
     cell->changed = std::exchange(unshown_, false);
     cell->capturedAt = picture.capturedAt;
     ring_.publish();

@@ -37,6 +37,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <future>
@@ -77,6 +78,24 @@ struct ScreenSettings {
     // Invoked when the 15-second blank-monitors confirmation timer expires without
     // confirmation, so the persisted setting is reverted cleanly.
     std::function<void()> onBlankMonitorsRolledBack{};
+    // Additive D-99 session mode & game-exit behavior readers (safe defaults when null).
+    std::function<OnGameExit()> onGameExit{};
+    std::function<SessionModeKind()> sessionMode{};
+    std::function<bool()> discoverLocalGames{};
+};
+
+// Additive Protocol 7 / D-101 stream quick-settings overrides on POST /api/screen.
+// 0 or std::nullopt = Auto (unchanged).
+struct QuickSettings {
+    uint32_t maxWidth = 0;
+    uint32_t maxHeight = 0;
+    uint32_t maxFps = 0;
+    uint32_t maxBitrateKbps = 0; // 5000..250000 clamps PictureRates::capBps
+    std::optional<HdrMode> hdr;
+    std::optional<VideoCodec> codec;
+    std::optional<ChromaSubsampling> chroma;
+    uint8_t audioChannels = 0;
+    std::string pacingMode; // "lowest_latency" | "balanced" | "smooth"
 };
 
 // A paired device that proved its key, and the address it asked from.
@@ -95,6 +114,10 @@ struct ScreenRequest {
     std::optional<SoundTarget> audio;
     uint32_t keep = 0;
     std::optional<ViewerDescriptor> viewer;
+    // Additive Protocol 7 fields.
+    std::optional<SessionModeKind> sessionMode;
+    std::optional<OnGameExit> onGameExit;
+    std::optional<QuickSettings> quickSettings;
 };
 
 enum class ScreenAnswer : uint8_t {
@@ -148,6 +171,12 @@ struct ScreenDocument {
     std::optional<CaptureStrategy> captureStrategy = std::nullopt;
     SoundStrategy soundStrategyActive = SoundStrategy::LoopbackShared;
     std::optional<StreamTelemetry> telemetry;
+    // Additive D-99 session mode & game-exit fields.
+    std::string sessionMode = "desktop"; // "game" | "desktop"
+    OnGameExit onGameExit = OnGameExit::Desktop;
+    bool cursorSeparate = false;
+    RefreshMultiplier refreshMultiplier = RefreshMultiplier::X2;
+    HdrMode hdrMode = HdrMode::Auto;
 };
 
 // What the operator reads: their own PC, so devices and apps are named.
@@ -251,6 +280,35 @@ struct ScreenWaits {
     std::chrono::milliseconds checkAnswersWithin{12'000};
     std::chrono::milliseconds consentAnswersWithin{65'000};
     std::chrono::milliseconds blankConfirmTimeout{BLANKING_CONFIRM_TIMEOUT_MS};
+    // D-99 launcher-handoff grace (0 in pure/legacy tests if overridden, 5 s default in prod).
+    std::chrono::microseconds launcherHandoffGrace{0};
+};
+
+// External media attachment (used by the opt-in GameStream host adapter) to drive
+// Satellite's capture/encode, virtual display, and 5 ms audio pipeline with zero
+// locks and zero heap allocations on the media hot path.
+struct ExternalMediaRequest {
+    std::string appId; // empty or DESKTOP_APP_ID -> Desktop
+    VideoParams video{};
+    uint64_t initialBitrateBps = 20'000'000;
+    uint64_t minBitrateBps = 5'000'000;
+    uint64_t maxBitrateBps = 20'000'000;
+    DisplayStrategy displayStrategy = DisplayStrategy::Auto;
+    RefreshMultiplier refreshMultiplier = RefreshMultiplier::X1;
+    HdrMode hdrMode = HdrMode::Auto;
+    bool matchClientMode = true;
+    uint8_t audioChannels = 2; // 0 = no audio, 2 / 6 / 8
+    uint8_t clientIdentitySlot = 1U;
+    bool launchApp = true;
+};
+
+class IExternalMediaSink {
+  public:
+    virtual ~IExternalMediaSink() = default;
+    // Hot-path callbacks from capture/encode & sound threads: zero locks, zero allocs.
+    virtual void onExternalVideoFrame(const EncodedPicture& picture) noexcept = 0;
+    virtual void onExternalAudioPcm5ms(const float* interleavedPcm,
+                                       size_t totalSamples) noexcept = 0;
 };
 
 class ScreenService final : public IScreenSessionsPort {
@@ -277,6 +335,14 @@ class ScreenService final : public IScreenSessionsPort {
     ScreenDocument view(const std::string& deviceId);
     ScreenAnswer put(const ScreenCaller& caller, const ScreenRequest& request);
     CloseResult closeApp(const std::string& deviceId, const std::string& appId, bool force = false);
+    // Full discovered local game & launcher catalog (GET /api/screen/library).
+    struct LibraryDocument {
+        uint32_t epoch = 0;
+        std::vector<FoundApp> apps;
+    };
+    LibraryDocument library();
+    // Offline artwork bytes for `id` (GET /api/screen/apps/{id}/art & /artwork).
+    std::optional<AppArtFile> appArt(const std::string& appId, std::string_view variant);
     // Toggles the Cast receiver's Telemetry HUD live (`off`, `intro`, or `pinned`).
     // Returns true when a Cast device is currently showing and was sent the update.
     bool setCastOverlay(cast::StreamOverlayMode overlay);
@@ -302,12 +368,22 @@ class ScreenService final : public IScreenSessionsPort {
     void setChangeCallback(std::function<void()> callback);
     const LaneCounters& counters() const noexcept { return lanes_.counters(); }
     size_t streamCount();
+    bool hasActiveMedia();
     size_t sendBufferBytes() const noexcept { return ports_.socket.sendBufferBytes(); }
     // The one that is bound; 0: none.
     uint16_t port() const noexcept { return lanes_.port(); }
 
     // The port in the settings may be another one now.
     void settingsChanged();
+
+    // External media attachment (opt-in GameStream host adapter).
+    void launchExternalApp(const std::string& appId);
+    bool startExternalMedia(const ExternalMediaRequest& req, IExternalMediaSink* sink);
+    bool updateExternalMedia(const ExternalMediaRequest& req);
+    void stopExternalMedia();
+    void requestExternalKeyframe() noexcept;
+    void requestExternalRepair(uint32_t refFrame) noexcept;
+    void setExternalTargetBitrateBps(uint64_t bps) noexcept;
 
     void onSessionsEnded(const std::vector<EndedSession>& ended, SessionEnding how) override;
     void onScreenGrantLost(const EndedSession& session) override;
@@ -375,6 +451,9 @@ class ScreenService final : public IScreenSessionsPort {
     HdrMode configuredHdrMode() const;
     std::string configuredPhysicalDisplayId() const;
     SoundStrategy configuredSoundStrategy() const;
+    OnGameExit configuredOnGameExit() const;
+    SessionModeKind configuredSessionMode() const;
+    std::string resolveActiveSessionModeLocked(const ScreenView& view) const;
     int64_t steadyNowMs() const noexcept;
     void tickBlankConfirm();
     void recomputeStrategyDecisionsLocked(DisplayStrategyDecision& displayOut,
@@ -452,6 +531,11 @@ class ScreenService final : public IScreenSessionsPort {
     TrackedMutex mutex_{"screen.state"};
     ScreenDirector director_;
     AppTable apps_;
+    std::vector<FoundApp> libraryApps_;
+    std::string pinnedAppId_;
+    std::optional<SessionModeKind> sessionModeOverride_;
+    std::optional<OnGameExit> onGameExitOverride_;
+    uint32_t maxBitrateKbpsOverride_ = 0;
     std::map<std::string, Device> devices_;
     std::map<uint32_t, Stream> streams_;
     std::vector<Job> jobs_;
@@ -555,6 +639,69 @@ class ScreenService final : public IScreenSessionsPort {
     uint64_t nextCastLaneId_ = 1;
     std::optional<cast::StreamFigures> lastCastFigures_;
     uint32_t soundPtimeMs_ = 5;
+
+    class ExternalPictureSink final : public IPictureSink {
+      public:
+        void reset(IExternalMediaSink* sink, uint64_t targetBps, uint32_t fps,
+                   uint32_t maxBytes) noexcept;
+        void detachSink() noexcept;
+        void requestKeyframe() noexcept;
+        void requestRepair(uint32_t refFrame) noexcept;
+        void setTargetBitrateBps(uint64_t bps) noexcept;
+        bool failed() const noexcept { return failed_.load(std::memory_order_acquire); }
+        uint32_t framesSent() const noexcept { return framesSent_.load(std::memory_order_relaxed); }
+
+        std::optional<PictureOrder> takeOrder(bool fresh) noexcept override;
+        void onPicture(const EncodedPicture& picture) noexcept override;
+        void onCannot() noexcept override;
+        void onLeftOut() noexcept override {}
+        void onBlocked(bool) noexcept override {}
+        void onFailed(PictureStage stage, int64_t code) noexcept override;
+
+      private:
+        std::atomic<IExternalMediaSink*> sink_{nullptr};
+        std::atomic<uint32_t> inFlight_{0};
+        std::atomic<uint64_t> targetBps_{20'000'000};
+        std::atomic<uint32_t> fps_{60};
+        std::atomic<uint32_t> maxBytes_{STREAM_MAX_FRAME_BYTES};
+        std::atomic<bool> wantKeyframe_{true};
+        std::atomic<bool> wantRepair_{false};
+        std::atomic<uint32_t> repairRefFrame_{0};
+        std::atomic<uint32_t> nextFrame_{1};
+        std::atomic<uint32_t> lastFrame_{0};
+        std::atomic<uint32_t> framesSent_{0};
+        std::atomic<bool> failed_{false};
+    };
+
+    class ExternalSoundSink final : public ISoundSink {
+      public:
+        void reset(IExternalMediaSink* sink, uint8_t channels) noexcept;
+        void detachSink() noexcept;
+        bool failed() const noexcept { return failed_.load(std::memory_order_acquire); }
+
+        void onSound(PcSoundBlock block,
+                     std::chrono::steady_clock::time_point capturedAt) noexcept override;
+        void onSoundFailed(int64_t code) noexcept override;
+
+      private:
+        std::atomic<IExternalMediaSink*> sink_{nullptr};
+        std::atomic<uint32_t> inFlight_{0};
+        std::atomic<uint8_t> channels_{2};
+        std::atomic<bool> failed_{false};
+        std::array<float, PC_SOUND_BLOCK_FRAMES * AUDIO_MAX_CHANNELS> upmixBuf_{};
+    };
+
+    struct ActiveExternalMedia {
+        ExternalMediaRequest req;
+        IExternalMediaSink* sink = nullptr;
+    };
+    std::optional<ActiveExternalMedia> externalMedia_;
+    uint64_t externalGen_ = 0U;
+    bool externalPictureActive_ = false;
+    bool externalSoundActive_ = false;
+    std::condition_variable_any externalStopCv_;
+    ExternalPictureSink externalPictureSink_;
+    ExternalSoundSink externalSoundSink_;
 
     std::thread worker_;
 };

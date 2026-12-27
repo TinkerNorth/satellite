@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "platform/linux/screen/linux_apps.h"
 
+#include "core/screen/steam_vdf.h"
 #include "platform/linux/screen/dl_loader.h"
 
 #include <fcntl.h>
@@ -228,9 +229,187 @@ bool detectSteamOs() {
     std::ifstream f("/etc/os-release");
     std::string line;
     while (std::getline(f, line)) {
-        if (line == "ID=steamos" || line == "ID=\"steamos\"") return true;
+        if (!line.starts_with("ID=") && !line.starts_with("ID_LIKE=")) continue;
+        std::string lower = line;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (lower.find("steamos") != std::string::npos ||
+            lower.find("bazzite") != std::string::npos ||
+            lower.find("chimeraos") != std::string::npos ||
+            lower.find("cachyos") != std::string::npos ||
+            lower.find("nobara") != std::string::npos) {
+            return true;
+        }
     }
     return false;
+}
+
+std::string readTextFileLimited(const std::filesystem::path& p,
+                                size_t maxBytes = size_t{2} * 1024U * 1024U) {
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(p, ec);
+    if (ec || sz == 0U || sz > maxBytes) return {};
+    std::ifstream f(p, std::ios::binary);
+    if (!f.is_open()) return {};
+    std::string out(static_cast<size_t>(sz), '\0');
+    f.read(out.data(), static_cast<std::streamsize>(out.size()));
+    out.resize(static_cast<size_t>(f.gcount()));
+    return out;
+}
+
+std::vector<std::filesystem::path> linuxSteamRootCandidates() {
+    const std::string home = envVal("HOME");
+    std::vector<std::filesystem::path> roots;
+    if (home.empty()) return roots;
+    const std::array<std::string, 4> cands = {
+        home + "/.local/share/Steam",
+        home + "/.steam/steam",
+        home + "/.var/app/com.valvesoftware.Steam/.local/share/Steam",
+        home + "/snap/steam/common/.local/share/Steam",
+    };
+    for (const std::string& c : cands) {
+        if (dirExists(c)) roots.emplace_back(c);
+    }
+    return roots;
+}
+
+std::string makeFileEtag(const std::filesystem::path& p) {
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(p, ec);
+    if (ec) return {};
+    const auto mt = std::filesystem::last_write_time(p, ec);
+    const auto ticks = ec ? 0LL : static_cast<long long>(mt.time_since_epoch().count());
+    return "\"" + std::to_string(sz) + "-" + std::to_string(ticks) + "\"";
+}
+
+std::optional<std::filesystem::path> findSteamArtPath(uint64_t appId, std::string_view variant) {
+    const auto rels = steamArtCandidateRelativePaths(appId, variant);
+    for (const auto& root : linuxSteamRootCandidates()) {
+        const std::filesystem::path cacheDir = root / "appcache" / "librarycache";
+        if (!dirExists(cacheDir)) continue;
+        for (const std::string& rel : rels) {
+            std::filesystem::path candidate = cacheDir / rel;
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(candidate, ec)) return candidate;
+        }
+    }
+    return std::nullopt;
+}
+
+std::vector<int> findLinuxPidsForSteamApp(uint64_t appId,
+                                          const std::vector<LinuxProcEntry>& procs) {
+    const int selfPid = static_cast<int>(::getpid());
+    std::vector<int> matched;
+    for (const LinuxProcEntry& proc : procs) {
+        if (!isGameProcessKillSafe(proc.pid, selfPid, proc.comm)) continue;
+        // Multi-signal check 1: /proc/<pid>/environ SteamAppId / SteamGameId
+        const std::filesystem::path envPath =
+            std::filesystem::path("/proc") / std::to_string(proc.pid) / "environ";
+        std::ifstream ef(envPath, std::ios::binary);
+        if (ef.is_open()) {
+            std::ostringstream ss;
+            ss << ef.rdbuf();
+            if (const auto envId = parseProcEnvironSteamAppId(ss.str()); envId && *envId == appId) {
+                matched.push_back(proc.pid);
+                continue;
+            }
+        }
+        // Multi-signal check 2: Steam `reaper` carrying `AppId=<id>` in argv
+        if (proc.comm == "reaper") {
+            const std::string needle = "AppId=" + std::to_string(appId);
+            for (const std::string& arg : proc.argv) {
+                if (arg.find(needle) != std::string::npos) {
+                    matched.push_back(proc.pid);
+                    break;
+                }
+            }
+        }
+    }
+    return matched;
+}
+
+struct LinuxDiscoveredGame {
+    FoundApp app;
+    std::string installDir;
+};
+
+std::vector<LinuxDiscoveredGame> discoverLinuxLocalGames(const std::vector<LinuxProcEntry>& procs) {
+    std::vector<LinuxDiscoveredGame> out;
+    std::vector<uint64_t> seenSteamIds;
+
+    // 1. Steam libraryfolders.vdf + appmanifest_*.acf across all mounted drives/SD cards
+    for (const auto& root : linuxSteamRootCandidates()) {
+        std::vector<std::string> libs = {root.string()};
+        const std::string vdf = readTextFileLimited(root / "steamapps" / "libraryfolders.vdf");
+        if (!vdf.empty()) {
+            for (std::string& p : parseSteamLibraryFolders(vdf)) {
+                if (std::find(libs.begin(), libs.end(), p) == libs.end()) {
+                    libs.push_back(std::move(p));
+                }
+            }
+        }
+        for (const std::string& lib : libs) {
+            const std::filesystem::path steamapps = std::filesystem::path(lib) / "steamapps";
+            std::error_code ec;
+            if (!std::filesystem::is_directory(steamapps, ec)) continue;
+            for (const auto& entry : std::filesystem::directory_iterator(steamapps, ec)) {
+                const std::string fname = entry.path().filename().string();
+                if (!fname.starts_with("appmanifest_") || !fname.ends_with(".acf")) continue;
+                const std::string acf = readTextFileLimited(entry.path(), size_t{256} * 1024U);
+                const auto parsed = parseSteamAppManifest(acf);
+                if (!parsed || !parsed->fullyInstalled()) continue;
+                if (isSteamToolOrRuntime(parsed->appId, parsed->name, parsed->installDir)) continue;
+                if (std::find(seenSteamIds.begin(), seenSteamIds.end(), parsed->appId) !=
+                    seenSteamIds.end()) {
+                    continue;
+                }
+                seenSteamIds.push_back(parsed->appId);
+
+                FoundApp fa;
+                fa.id = "steam:" + std::to_string(parsed->appId);
+                fa.kind = "game";
+                fa.name = parsed->name;
+                fa.source = "steam";
+                fa.category = "game";
+                fa.steamAppId = parsed->appId;
+                fa.closable = true;
+                fa.sessionModeHint = "game";
+                if (const auto art = findSteamArtPath(parsed->appId, "capsule")) {
+                    fa.hasArt = true;
+                    fa.artEtag = makeFileEtag(*art);
+                }
+                fa.running = !findLinuxPidsForSteamApp(parsed->appId, procs).empty();
+                out.push_back({std::move(fa), parsed->installDir});
+            }
+        }
+    }
+
+    // 2. Heroic Games Launcher installed.json (Legendary / GOG)
+    const std::string home = envVal("HOME");
+    if (!home.empty()) {
+        const std::array<std::string, 3> heroicPaths = {
+            home + "/.config/heroic/legendaryConfig/legendary/installed.json",
+            home + "/.config/heroic/gog_store/installed.json",
+            home + "/.var/app/com.heroicgameslauncher.hgl/config/heroic/legendaryConfig/legendary/"
+                   "installed.json",
+        };
+        for (const std::string& hp : heroicPaths) {
+            const std::string text = readTextFileLimited(hp);
+            if (text.empty()) continue;
+            for (const DiscoveredLauncherGame& g : parseHeroicInstalledJson(text)) {
+                FoundApp fa;
+                fa.id = g.id;
+                fa.kind = "game";
+                fa.name = g.name;
+                fa.source = g.source;
+                fa.category = "game";
+                fa.closable = true;
+                fa.sessionModeHint = "game";
+                out.push_back({std::move(fa), g.installDir});
+            }
+        }
+    }
+    return out;
 }
 
 std::string findInPath(const char* binary) {
@@ -467,23 +646,102 @@ bool LinuxAppsPort::reapSpawned() const {
     return !spawnedPids_.empty();
 }
 
+void LinuxAppsPort::setDiscoverLocalGames(bool enabled) {
+    discoverLocalGames_.store(enabled, std::memory_order_release);
+}
+
 std::vector<FoundApp> LinuxAppsPort::list() {
     reapSpawned();
     std::vector<FoundApp> apps;
     const LinuxSteamPlan plan = discoverSteam();
-    if (plan.kind == LinuxSteamInstallKind::None) return apps;
+    const LinuxSteamRuntimeSnapshot snap = scanRuntime();
+    const bool gamescopeActive = isGamescopeSessionActive(snap.processes);
 
-    const bool running = evaluateLinuxSteamRunning(scanRuntime());
-    lastRunning_.store(running, std::memory_order_relaxed);
-    if (running) {
-        watchActive_.store(true, std::memory_order_release);
-        wake_.notify();
+    if (plan.kind != LinuxSteamInstallKind::None) {
+        const bool running = evaluateLinuxSteamRunning(snap);
+        lastRunning_.store(running, std::memory_order_relaxed);
+        if (running) {
+            watchActive_.store(true, std::memory_order_release);
+            wake_.notify();
+        }
+        FoundApp bpm;
+        bpm.id = STEAM_APP_ID;
+        bpm.kind = STEAM_APP_ID;
+        bpm.name = "Steam Big Picture";
+        bpm.running = running;
+        bpm.source = "steam";
+        bpm.category = "launcher";
+        bpm.closable = !gamescopeActive;
+        bpm.sessionModeHint = "game";
+        apps.push_back(std::move(bpm));
     }
-    apps.push_back({STEAM_APP_ID, STEAM_APP_ID, "Steam Big Picture", running});
+
+    if (discoverLocalGames_.load(std::memory_order_acquire)) {
+        const auto games = discoverLinuxLocalGames(snap.processes);
+        // Surface running games first, then fill up to MAX_APPS - 2 slots for lean v6 cards.
+        for (const auto& g : games) {
+            if (apps.size() + 1U >= MAX_APPS) break;
+            if (g.app.running) apps.push_back(g.app);
+        }
+        for (const auto& g : games) {
+            if (apps.size() + 1U >= MAX_APPS) break;
+            if (!g.app.running) apps.push_back(g.app);
+        }
+    }
     return apps;
 }
 
+std::vector<FoundApp> LinuxAppsPort::library() {
+    reapSpawned();
+    std::vector<FoundApp> out;
+    const LinuxSteamPlan plan = discoverSteam();
+    const LinuxSteamRuntimeSnapshot snap = scanRuntime();
+    const bool gamescopeActive = isGamescopeSessionActive(snap.processes);
+    if (plan.kind != LinuxSteamInstallKind::None) {
+        FoundApp bpm;
+        bpm.id = STEAM_APP_ID;
+        bpm.kind = STEAM_APP_ID;
+        bpm.name = "Steam Big Picture";
+        bpm.running = evaluateLinuxSteamRunning(snap);
+        bpm.source = "steam";
+        bpm.category = "launcher";
+        bpm.closable = !gamescopeActive;
+        bpm.sessionModeHint = "game";
+        out.push_back(std::move(bpm));
+    }
+    if (discoverLocalGames_.load(std::memory_order_acquire)) {
+        for (auto& g : discoverLinuxLocalGames(snap.processes)) out.push_back(std::move(g.app));
+    }
+    return out;
+}
+
+std::optional<AppArtFile> LinuxAppsPort::appArt(const std::string& id, std::string_view variant) {
+    const auto appId = parseSteamAppIdString(id);
+    if (!appId) return std::nullopt;
+    const auto artPath = findSteamArtPath(*appId, variant);
+    if (!artPath) return std::nullopt;
+    std::string bytes = readTextFileLimited(*artPath, size_t{8} * 1024U * 1024U);
+    if (bytes.empty()) return std::nullopt;
+    AppArtFile file;
+    file.contentType = (artPath->extension() == ".png") ? "image/png" : "image/jpeg";
+    file.etag = makeFileEtag(*artPath);
+    file.bytes = std::move(bytes);
+    return file;
+}
+
 std::optional<int64_t> LinuxAppsPort::start(const std::string& id) {
+    if (const auto steamId = parseSteamAppIdString(id)) {
+        const LinuxSteamPlan plan = discoverSteam();
+        if (plan.kind == LinuxSteamInstallKind::None) return ENOENT;
+        LinuxCommand cmd = plan.bringForwardBigPicture;
+        if (!cmd.args.empty()) cmd.args.back() = "steam://rungameid/" + std::to_string(*steamId);
+        const auto err = spawnCommand(cmd);
+        if (!err) {
+            watchActive_.store(true, std::memory_order_release);
+            wake_.notify();
+        }
+        return err;
+    }
     if (id != STEAM_APP_ID) return EINVAL;
     const LinuxSteamPlan plan = discoverSteam();
     if (plan.kind == LinuxSteamInstallKind::None) return ENOENT;
@@ -501,6 +759,7 @@ std::optional<int64_t> LinuxAppsPort::start(const std::string& id) {
 }
 
 void LinuxAppsPort::bringForward(const std::string& id) {
+    if (parseSteamAppIdString(id).has_value()) return;
     if (id != STEAM_APP_ID) return;
     const LinuxSteamPlan plan = discoverSteam();
     if (plan.kind == LinuxSteamInstallKind::None) return;
@@ -510,9 +769,29 @@ void LinuxAppsPort::bringForward(const std::string& id) {
 }
 
 AppCloseAttempt LinuxAppsPort::askToClose(const std::string& id, bool force) {
-    if (isAppIdDenylisted(id) || id != STEAM_APP_ID) return AppCloseAttempt::Refused;
+    if (isAppIdDenylisted(id)) return AppCloseAttempt::Refused;
+    if (const auto steamId = parseSteamAppIdString(id)) {
+        const auto procs = scanProc();
+        const std::vector<int> pids = findLinuxPidsForSteamApp(*steamId, procs);
+        if (pids.empty()) return AppCloseAttempt::AlreadyStopped;
+        bool signaled = false;
+        const int sig = force ? SIGKILL : SIGTERM;
+        for (const int pid : pids) {
+            const auto it = std::find_if(procs.begin(), procs.end(),
+                                         [pid](const LinuxProcEntry& p) { return p.pid == pid; });
+            if (it == procs.end()) continue;
+            if (!isGameProcessKillSafe(it->pid, static_cast<int>(::getpid()), it->comm)) continue;
+            if (sendVerifiedSignalToProcess(it->pid, it->startTimeTicks, it->comm, sig)) {
+                signaled = true;
+            }
+        }
+        armFastPoll();
+        return signaled ? AppCloseAttempt::Requested : AppCloseAttempt::Refused;
+    }
+    if (id != STEAM_APP_ID) return AppCloseAttempt::Refused;
     const LinuxSteamPlan plan = discoverSteam();
     const LinuxSteamRuntimeSnapshot snap = scanRuntime();
+    if (isGamescopeSessionActive(snap.processes)) return AppCloseAttempt::Refused;
     if (!evaluateLinuxSteamRunning(snap)) {
         notifyIfRunningChanged(false);
         return AppCloseAttempt::AlreadyStopped;

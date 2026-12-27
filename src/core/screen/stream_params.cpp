@@ -51,6 +51,10 @@ const char* videoCodecName(VideoCodec codec) noexcept {
         return "hevc";
     case VideoCodec::H264:
         return "h264";
+    case VideoCodec::Av1:
+        return "av1";
+    case VideoCodec::PyroWave:
+        return "pyrowave";
     }
     return "";
 }
@@ -71,8 +75,11 @@ std::optional<VideoParams> pickVideo(const ViewerDescriptor& viewer,
         const HostEncoder* const encoder = findEncoder(host, entry.codec, size.width, size.height);
         if (encoder == nullptr) continue;
 
+        const bool codecSupportsHdr10 = entry.codec == VideoCodec::Hevc ||
+                                        entry.codec == VideoCodec::Av1 ||
+                                        entry.codec == VideoCodec::PyroWave;
         const bool hdr10 = host.hdrMode != HdrMode::Sdr && host.hdr10 && encoder->hdr10 &&
-                           entry.hdr10 && entry.codec == VideoCodec::Hevc;
+                           entry.hdr10 && codecSupportsHdr10;
         VideoParams video;
         video.codec = entry.codec;
         video.width = size.width;
@@ -83,6 +90,9 @@ std::optional<VideoParams> pickVideo(const ViewerDescriptor& viewer,
         video.displayMode = host.displayMode;
         video.virtualRefreshHz = host.virtualRefreshHz;
         video.cursorChannel = viewer.cursor && host.cursorChannel;
+        video.chroma = (entry.chroma444 && encoder->chroma444) ? ChromaSubsampling::Yuv444
+                                                               : ChromaSubsampling::Yuv420;
+        video.fecGf16 = entry.fecGf16 || entry.codec == VideoCodec::PyroWave;
         return video;
     }
     return std::nullopt;
@@ -105,19 +115,39 @@ uint8_t pickReportEveryFrames(ViewerLink link) noexcept {
 }
 
 uint8_t pickAudioChannels(const ViewerDescriptor& viewer) noexcept {
-    return std::min(viewer.maxAudioChannels, AUDIO_MAX_CHANNELS);
+    const uint8_t ch = std::min(viewer.maxAudioChannels, AUDIO_MAX_CHANNELS);
+    if (ch >= 8U) return 8U;
+    if (ch >= 6U) return 6U;
+    if (ch >= 2U) return 2U;
+    return ch; // 0 or 1
 }
 
 PictureRates pickRates(const VideoParams& video) noexcept {
-    // Hundredths of a bit for each pixel. HEVC needs about a third less than H.264
-    // for the same picture.
+    // Hundredths of a bit for each pixel. HEVC/AV1 need less than H.264 for the
+    // same picture; PyroWave intra-only wavelet uses more headroom on LAN.
     constexpr uint64_t START_H264 = 16;
     constexpr uint64_t START_HEVC = 11;
+    constexpr uint64_t START_AV1 = 9;
+    constexpr uint64_t START_PYROWAVE = 24;
     constexpr uint64_t CAP_TIMES_START = 3;
     constexpr uint64_t FLOOR_BPS = 2'000'000;
     constexpr uint64_t CAP_BPS = 150'000'000;
     const uint64_t pixels = uint64_t{video.width} * video.height * video.fps;
-    const uint64_t perPixel = video.codec == VideoCodec::Hevc ? START_HEVC : START_H264;
+    uint64_t perPixel = START_H264;
+    switch (video.codec) {
+    case VideoCodec::H264:
+        perPixel = START_H264;
+        break;
+    case VideoCodec::Hevc:
+        perPixel = START_HEVC;
+        break;
+    case VideoCodec::Av1:
+        perPixel = START_AV1;
+        break;
+    case VideoCodec::PyroWave:
+        perPixel = START_PYROWAVE;
+        break;
+    }
     const uint64_t start = std::clamp(pixels * perPixel / 100, FLOOR_BPS, CAP_BPS);
     return {start, FLOOR_BPS, std::min(start * CAP_TIMES_START, CAP_BPS)};
 }

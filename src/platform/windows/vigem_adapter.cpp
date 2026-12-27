@@ -315,6 +315,25 @@ bool ViGEmAdapter::submitRelativeMouse(int dx, int dy, const MouseButtons& butto
     return injectRelativeMouse(relMouseBtns_, dx, dy, buttons, wheelV);
 }
 
+bool ViGEmAdapter::submitRelativeMouseEx(int dx, int dy, const MouseButtons& buttons, int wheelV,
+                                         int wheelH) {
+    return injectRelativeMouseEx(relMouseBtns_, dx, dy, buttons, wheelV, wheelH);
+}
+
+bool ViGEmAdapter::submitAbsolutePointer(uint16_t xNorm, uint16_t yNorm,
+                                         const MouseButtons& buttons, uint8_t flags, int wheelV,
+                                         int wheelH) {
+    return injectAbsolutePointer(relMouseBtns_, xNorm, yNorm, buttons, flags, wheelV, wheelH);
+}
+
+bool ViGEmAdapter::submitKeyboard(uint16_t hidUsage, uint16_t /*modifiers*/, uint8_t flags) {
+    return injectKeyboard(injectedKbd_, hidUsage, flags);
+}
+
+void ViGEmAdapter::releaseAllKeys() { releaseAllInjectedKeys(injectedKbd_); }
+
+bool ViGEmAdapter::submitText(std::string_view utf8) { return injectUnicodeText(utf8); }
+
 bool ViGEmAdapter::supportsMotionForType(uint8_t controllerType) const {
     return supportsIdentity(controllerIdentity(controllerType)) &&
            controllerTypeHasMotion(controllerType);

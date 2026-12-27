@@ -19,6 +19,15 @@ struct StatusFields {
     int webPort = 0;
     bool autoStart = false;
     bool allowMouseControl = true;
+    bool allowKeyboardControl = false;
+    bool allowClipboardSync = false;
+    bool allowRemoteSleep = false;
+    bool discoverLocalGames = true;
+    std::string onGameExit = "desktop";
+    std::string sessionMode = "auto";
+    bool gamestreamHost = false;
+    int gamestreamHttpPort = 47989;
+    bool gamestreamAllowDoubleRefresh = true;
     bool allowScreen = false;
     int screenPort = 0;
     // Whether this build can show the screen at all, so the settings page can
@@ -78,6 +87,15 @@ inline std::string buildStatusJson(const StatusFields& f) {
     j["webPort"] = f.webPort;
     j["autoStart"] = f.autoStart;
     j["allowMouseControl"] = f.allowMouseControl;
+    j["allowKeyboardControl"] = f.allowKeyboardControl;
+    j["allowClipboardSync"] = f.allowClipboardSync;
+    j["allowRemoteSleep"] = f.allowRemoteSleep;
+    j["discoverLocalGames"] = f.discoverLocalGames;
+    j["onGameExit"] = f.onGameExit;
+    j["sessionMode"] = f.sessionMode;
+    j["gamestreamHost"] = f.gamestreamHost;
+    j["gamestreamHttpPort"] = f.gamestreamHttpPort;
+    j["gamestreamAllowDoubleRefresh"] = f.gamestreamAllowDoubleRefresh;
     j["allowScreen"] = f.allowScreen;
     j["screenPort"] = f.screenPort;
     j["screenSupported"] = f.screenSupported;

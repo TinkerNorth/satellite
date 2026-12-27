@@ -21,10 +21,18 @@ inline constexpr std::string_view DESKTOP_APP_ID = "desktop";
 // One app as a platform finds it. All three strings go on the wire as they are;
 // `kind` is whatever the platform says and nothing here reads it.
 struct FoundApp {
-    std::string id;
-    std::string kind;
-    std::string name;
+    std::string id = {};
+    std::string kind = {};
+    std::string name = {};
     bool running = false;
+    // Protocol 7 / D-99 additive library metadata (defaults preserve v6 behavior).
+    std::string source = "system";     // system | steam | playnite | heroic | lutris | custom
+    std::string category = "launcher"; // desktop | launcher | game
+    std::optional<uint64_t> steamAppId = std::nullopt; // Steam AppID when source == "steam"
+    bool hasArt = false;                               // true when offline capsule/hero/icon exists
+    std::string artEtag = {};                          // quoted ETag for /api/screen/apps/{id}/art
+    bool closable = true;                 // false for desktop and SteamOS gamescope Steam BPM
+    std::string sessionModeHint = "game"; // desktop | game
     bool operator==(const FoundApp&) const = default;
 };
 

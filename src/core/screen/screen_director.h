@@ -143,6 +143,49 @@ struct ScreenPlaces {
 // The contract's: how long an app that was asked to close is said to be closing
 // before transitioning to `stillRunning` for Force close escalation (D-96).
 inline constexpr uint64_t APP_CLOSE_WAIT_US = APP_CLOSE_GRACE_US;
+// D-99 launcher-handoff grace: tolerate brief process exit during launcher -> game
+// handoff (e.g. Steam reaper -> game exe) before treating the game as exited.
+inline constexpr uint64_t LAUNCHER_HANDOFF_GRACE_US = 5'000'000;
+
+enum class OnGameExit : uint8_t { Stop, Desktop, Launcher };
+
+constexpr const char* onGameExitName(OnGameExit mode) noexcept {
+    switch (mode) {
+    case OnGameExit::Stop:
+        return "stop";
+    case OnGameExit::Desktop:
+        return "desktop";
+    case OnGameExit::Launcher:
+        return "launcher";
+    }
+    return "desktop";
+}
+
+inline OnGameExit parseOnGameExit(std::string_view s) noexcept {
+    if (s == "stop") return OnGameExit::Stop;
+    if (s == "launcher") return OnGameExit::Launcher;
+    return OnGameExit::Desktop;
+}
+
+enum class SessionModeKind : uint8_t { Auto, Game, Desktop };
+
+constexpr const char* sessionModeKindName(SessionModeKind mode) noexcept {
+    switch (mode) {
+    case SessionModeKind::Auto:
+        return "auto";
+    case SessionModeKind::Game:
+        return "game";
+    case SessionModeKind::Desktop:
+        return "desktop";
+    }
+    return "auto";
+}
+
+inline SessionModeKind parseSessionModeKind(std::string_view s) noexcept {
+    if (s == "game") return SessionModeKind::Game;
+    if (s == "desktop") return SessionModeKind::Desktop;
+    return SessionModeKind::Auto;
+}
 
 // Not thread-safe: its owner calls it under one lock. The epoch moves after the
 // state it stands for changed, and only when something a view shows changed.
@@ -177,6 +220,14 @@ class ScreenDirector {
     // Platform port reported immediate refusal/failure to close a running app:
     // transitions `Closing` -> `StillRunning` without waiting out the grace window.
     ScreenEffects appCloseRefused(AppRef app) noexcept;
+
+    // D-99: configure what happens when a launched game exits naturally and how
+    // long to absorb transient launcher-to-game process handoffs (default 0 in
+    // pure director tests, 5 s in ScreenService).
+    void setOnGameExit(OnGameExit mode) noexcept { onGameExit_ = mode; }
+    OnGameExit onGameExit() const noexcept { return onGameExit_; }
+    void setExitGraceUs(uint64_t graceUs) noexcept { exitGraceUs_ = graceUs; }
+    void setLauncherApp(std::optional<AppRef> app) noexcept { launcherApp_ = app; }
 
     // An app that is no longer installed has exited, as far as the screen goes.
     // `revision` differs when the list reads differently in a way the presences do
@@ -298,8 +349,14 @@ class ScreenDirector {
     // it, and moves the epoch if a view would show a difference.
     void settle(const State& before) noexcept;
 
+    void handleAppExited(uint64_t nowUs, bool userClosed, ScreenEffects& out) noexcept;
     ScreenEpoch& epoch_;
     const uint64_t closeWaitUs_;
+    OnGameExit onGameExit_ = OnGameExit::Stop;
+    uint64_t exitGraceUs_ = 0;
+    std::optional<AppRef> launcherApp_;
+    bool exitGracePending_ = false;
+    uint64_t exitGraceDeadlineUs_ = 0;
     HostScreen host_;
     bool hostSound_ = true;
     bool soundFailed_ = false; // until a write asks for the sound

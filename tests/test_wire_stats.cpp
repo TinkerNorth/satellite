@@ -210,15 +210,23 @@ static void test_inboundClassification() {
         {MSG_TOUCHPAD, InboundMessage::Touchpad},
         {MSG_POINTER, InboundMessage::Pointer},
         {MSG_MIC_AUDIO, InboundMessage::MicAudio},
+        {MSG_KEYBOARD, InboundMessage::Keyboard},
+        {MSG_TEXT, InboundMessage::Text},
+        {MSG_POINTER_ABS, InboundMessage::PointerAbs},
+        {MSG_POINTER_REL, InboundMessage::PointerRel},
+        {MSG_TOUCH, InboundMessage::Touch},
+        {MSG_PEN, InboundMessage::Pen},
+        {MSG_CLIPBOARD, InboundMessage::Clipboard},
+        {MSG_SESSION_MODE, InboundMessage::SessionMode},
     };
     for (const auto& c : cases) EXPECT(classifyInbound(c.wire) == c.message);
 
-    TEST("classifyInbound: of all 65536 wire values, only those seven are known");
+    TEST("classifyInbound: of all 65536 wire values, only those fifteen are known");
     int known = 0;
     for (uint32_t v = 0; v <= 0xFFFFU; v++) {
         if (classifyInbound(static_cast<uint16_t>(v)) != InboundMessage::Unknown) known++;
     }
-    EXPECT_EQ(known, 7);
+    EXPECT_EQ(known, 15);
 
     TEST("classifyInbound: a server-to-client type arriving inbound is unknown");
     EXPECT(classifyInbound(MSG_HEARTBEAT_ACK) == InboundMessage::Unknown);
@@ -239,16 +247,18 @@ static void test_outboundClassification() {
         {MSG_MIC_LED, OutboundMessage::MicLed},
         {MSG_POINTER_REFUSED, OutboundMessage::PointerRefused},
         {MSG_SCREEN_STATE, OutboundMessage::ScreenState},
+        {MSG_CLIPBOARD, OutboundMessage::Clipboard},
+        {MSG_SESSION_MODE, OutboundMessage::SessionMode},
         {MSG_SESSION_CLOSE, OutboundMessage::SessionClose},
     };
     for (const auto& c : cases) EXPECT(classifyOutbound(c.wire) == c.message);
 
-    TEST("classifyOutbound: of all 65536 wire values, only those eleven are known");
+    TEST("classifyOutbound: of all 65536 wire values, only those thirteen are known");
     int known = 0;
     for (uint32_t v = 0; v <= 0xFFFFU; v++) {
         if (classifyOutbound(static_cast<uint16_t>(v)) != OutboundMessage::Unknown) known++;
     }
-    EXPECT_EQ(known, 11);
+    EXPECT_EQ(known, 13);
 
     TEST("recordOutbound: a type with no slot counts its packet and bytes only");
     WireStats w;

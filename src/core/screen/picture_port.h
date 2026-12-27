@@ -156,9 +156,10 @@ struct EncodedPicture {
     uint32_t refFrame = 0; // 0 for a keyframe
     std::chrono::steady_clock::time_point capturedAt;
     uint32_t encodeUs = 0;
-    // Additive D-95 per-stage host capture + GPU convert/wait timing (us) and HDR10 flag.
+    // Additive D-95 per-stage host capture + GPU convert/wait timing (us), HDR10 & 4:4:4 flags.
     uint32_t captureWaitUs = 0;
     bool hdr10 = false;
+    bool chroma444 = false;
 };
 
 enum class PictureStage : uint8_t { Capture, Encode };

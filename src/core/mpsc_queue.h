@@ -8,7 +8,11 @@
 
 namespace satellite {
 
+#if defined(__APPLE__) && defined(__aarch64__)
+inline constexpr size_t QUEUE_LINE_BYTES = 128;
+#else
 inline constexpr size_t QUEUE_LINE_BYTES = 64;
+#endif
 
 template <typename T, size_t Capacity> class MpscQueue {
     static_assert(Capacity >= 2 && (Capacity & (Capacity - 1)) == 0);
@@ -76,7 +80,7 @@ template <typename T, size_t Capacity> class MpscQueue {
         T item{};
     };
 
-    struct alignas(QUEUE_LINE_BYTES) Position {
+    struct Position {
         std::atomic<uint64_t> value{0};
         std::array<uint8_t, QUEUE_LINE_BYTES - sizeof(std::atomic<uint64_t>)> pad_{};
     };

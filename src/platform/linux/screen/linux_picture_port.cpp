@@ -4,6 +4,7 @@
 #include "core/screen/display_strategy_policy.h"
 #include "core/screen/vdisplay_mode_policy.h"
 #include "core/tracked_mutex.h"
+#include "net/hot_thread_priority.h"
 #include "platform/linux/screen/nvenc_linux_encoder.h"
 #include "platform/linux/screen/openh264_linux_encoder.h"
 #include "platform/linux/screen/vaapi_encoder.h"
@@ -107,14 +108,20 @@ LinuxPictureDecision LinuxPicturePort::probeInternal() const {
         const LinuxVirtualDisplayDecision vdDec = vdisplay_->probeDecision(1U);
         out.support.virtualDisplayDriver = vdisplay_->probeDriver();
         if (vdDec.available && !vdDec.hdr10Supported) {
-            // Compositors like Mutter/KWin/Sway virtual outputs are currently 8-bit SDR.
+            // Compositors like Mutter/Sway virtual outputs are currently 8-bit SDR.
             out.support.hdr10Supported = out.support.hdr10Supported && vdDec.hdr10Supported;
             out.support.screen.hdr10 = out.support.hdr10Supported;
         }
-        // When a compositor virtual display (or ext-image-copy-capture-v1) is ready
-        // and no portal restore_token exists yet, streaming can still start cleanly
-        // via virtual_capture without waiting on portal consent.
-        if (vdDec.available && out.encoder.reason == PictureReason::None &&
+        // Only override NotPermitted -> Ready when a genuinely capturable direct node
+        // or compositor virtual output is live (never for an unattached headless fallback).
+        const bool hasDirectCapturePath =
+            vdDec.available && (vdDec.backend == LinuxVDisplayBackend::KWinScreenCast ||
+                                vdDec.backend == LinuxVDisplayBackend::MutterScreenCast ||
+                                vdDec.backend == LinuxVDisplayBackend::HyprlandHeadless ||
+                                vdDec.backend == LinuxVDisplayBackend::SwayHeadless ||
+                                (vdDec.backend == LinuxVDisplayBackend::GamescopeHeadless &&
+                                 vdDec.captureExistingGamescope));
+        if (hasDirectCapturePath && out.encoder.reason == PictureReason::None &&
             (out.support.reason == PictureReason::NotPermitted ||
              out.support.reason == PictureReason::NoDisplay)) {
             out.support.reason = PictureReason::None;
@@ -362,7 +369,10 @@ PictureStartResult LinuxPicturePort::start(const PictureStart& what, IPictureSin
     ILinuxCapture* capture = nullptr;
     portalCapture_.setPreferDmaBuf(encSupportsDmaBuf);
 
-    // 1. Direct PipeWire node from KWin StreamVirtualOutput / Mutter RecordVirtual.
+    // 1. Direct PipeWire node from KWin StreamVirtualOutput / Mutter RecordVirtual / Gamescope.
+    if (directPipeWireNodeId == 0U && vdDec.captureExistingGamescope) {
+        directPipeWireNodeId = PortalPipeWireCapture::discoverGamescopeNodeId();
+    }
     if (directPipeWireNodeId > 0U) {
         capRes = portalCapture_.startWithDirectNode(directPipeWireNodeId, what.video.width,
                                                     what.video.height, cbs);
@@ -399,8 +409,9 @@ PictureStartResult LinuxPicturePort::start(const PictureStart& what, IPictureSin
     }
 
     activeCapture_ = capture;
-    // Pre-reserve CPU triple-buffer slots on cold start to avoid hot-path allocations.
-    if (!encSupportsDmaBuf) {
+    // Unconditionally pre-reserve CPU triple-buffer slots on cold start so even
+    // DMA-BUF encoders falling back to PipeWire SHM never allocate on the callback.
+    {
         const size_t reserveW = what.video.width > 0U ? size_t{what.video.width} : size_t{1920U};
         const size_t reserveH = what.video.height > 0U ? size_t{what.video.height} : size_t{1080U};
         const size_t reserveBytes = reserveW * reserveH * 4U;
@@ -446,6 +457,7 @@ void LinuxPicturePort::FrameSlot::releaseDmaBuf() noexcept {
 
 void LinuxPicturePort::runPipeline(IPictureSink& sink) {
     const ScopedThreadRole role(ThreadRole::ScreenPicture);
+    const HotThreadPriority hotPriority(L"Games");
     using Clock = std::chrono::steady_clock;
     bool lastBlocked = false;
     bool hasReadFrame = false;
@@ -504,8 +516,11 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
             order->kind == PictureOrderKind::Again,
         };
         const LinuxEncodeResult encRes = activeEncoder_->encode(encReq);
-        // Release the PipeWire DMA-BUF buffer as soon as GPU import/encode completes.
-        current.releaseDmaBuf();
+        // Return the PipeWire producer buffer slot immediately so capture never
+        // starves, while retaining our dup'd dmaBufFd[i] until the next fresh frame
+        // overwrites this slot so static-screen IDR/Repair never imports fd -1 and
+        // permanently demotes to CPU SHM ([P0-S3]).
+        current.frame.releaseBuffer();
         const auto encodeUs = static_cast<uint32_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count());
 

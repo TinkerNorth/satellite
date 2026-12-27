@@ -33,7 +33,10 @@ class MacAppsPort final : public IAppsPort {
     MacAppsPort(const MacAppsPort&) = delete;
     MacAppsPort& operator=(const MacAppsPort&) = delete;
 
+    void setDiscoverLocalGames(bool enabled) override;
     std::vector<FoundApp> list() override;
+    std::vector<FoundApp> library() override;
+    std::optional<AppArtFile> appArt(const std::string& id, std::string_view variant) override;
     std::optional<int64_t> start(const std::string& id) override;
     void bringForward(const std::string& id) override;
     AppCloseAttempt askToClose(const std::string& id, bool force) override;

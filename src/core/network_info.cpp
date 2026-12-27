@@ -64,6 +64,7 @@ static satellite::JsonOut interfaceJson(const LocalInterface& f) {
     satellite::JsonOut j;
     j["name"] = f.name;
     j["ip"] = f.ipv4;
+    if (!f.mac.empty()) j["mac"] = f.mac;
     j["category"] = f.category;
     j["physical"] = f.physical;
     j["private"] = f.privateIp;

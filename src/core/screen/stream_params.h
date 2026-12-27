@@ -16,8 +16,13 @@
 
 namespace satellite::screen {
 
-enum class VideoCodec : uint8_t { Hevc, H264 };
+enum class VideoCodec : uint8_t { Hevc, H264, Av1, PyroWave };
 const char* videoCodecName(VideoCodec codec) noexcept;
+
+enum class ChromaSubsampling : uint8_t { Yuv420, Yuv444 };
+constexpr const char* chromaSubsamplingName(ChromaSubsampling chroma) noexcept {
+    return chroma == ChromaSubsampling::Yuv444 ? "444" : "420";
+}
 
 // How the host produces the frames it encodes: mirroring an active desktop
 // display or rendering onto a dedicated virtual display (D-96).
@@ -42,6 +47,8 @@ struct ViewerVideo {
     uint32_t maxHeight = 0;
     uint32_t maxFps = 0;
     bool hdr10 = false;
+    bool chroma444 = false;
+    bool fecGf16 = false;
     bool operator==(const ViewerVideo&) const = default;
 };
 
@@ -76,11 +83,12 @@ struct HostEncoder {
     uint32_t maxWidth = 0;
     uint32_t maxHeight = 0;
     bool hdr10 = false;
+    bool chroma444 = false;
     bool operator==(const HostEncoder&) const = default;
 };
 
 struct HostScreen {
-    static constexpr size_t MAX_ENCODERS = 4;
+    static constexpr size_t MAX_ENCODERS = 8;
 
     uint32_t width = 0;
     uint32_t height = 0;
@@ -108,6 +116,8 @@ struct VideoParams {
     DisplayStrategy displayMode = DisplayStrategy::PhysicalMirror;
     uint32_t virtualRefreshHz = 0;
     bool cursorChannel = false;
+    ChromaSubsampling chroma = ChromaSubsampling::Yuv420;
+    bool fecGf16 = false;
     bool operator==(const VideoParams&) const = default;
 };
 
@@ -118,9 +128,24 @@ constexpr const char* videoColorSpaceName(bool hdr10) noexcept {
 
 inline constexpr uint32_t AUDIO_SAMPLE_RATE = 48'000;
 inline constexpr uint32_t AUDIO_FRAME_US = 5'000;
-inline constexpr uint8_t AUDIO_MAX_CHANNELS = 2;
+inline constexpr uint8_t AUDIO_MAX_CHANNELS = 8;
 inline constexpr uint32_t STREAM_MAX_FRAME_BYTES = 4 * 1024 * 1024;
 static_assert(STREAM_MAX_FRAME_BYTES <= MAX_FRAME_BYTES);
+
+constexpr const char* audioChannelLayoutName(uint8_t channels) noexcept {
+    switch (channels) {
+    case 1:
+        return "1.0";
+    case 2:
+        return "2.0";
+    case 6:
+        return "5.1";
+    case 8:
+        return "7.1";
+    default:
+        return "2.0";
+    }
+}
 
 struct StreamParams {
     MediaCipher cipher = MediaCipher::ChaCha20Poly1305;

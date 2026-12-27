@@ -4,6 +4,9 @@
 // function and registerClientRoutes is the table that binds paths to them;
 // the JSON builders used only by this surface stay file-static.
 #include "routes_client.h"
+#include "local_iface.h"
+#include "machine_id.h"
+#include "net_compat.h"
 #include "routes_common.h"
 #include "screen_json.h"
 #include "crypto.h"
@@ -150,7 +153,7 @@ static std::string buildUpsertResponseJson(const SessionUpsertResult& r) {
     JsonOut j;
     j["connectionId"] = r.connectionId;
     j["token"] = hexEncodeBE32(r.token);
-    j["sessionSalt"] = hexEncode(r.sessionSalt, SESSION_SALT_SIZE);
+    j["sessionSalt"] = hexEncode(r.sessionSalt, r.sessionSaltLen);
     j["epoch"] = r.epoch;
     j["maxControllers"] = r.maxControllers;
     j["protocolVersion"] = r.protocolVersion;
@@ -159,6 +162,13 @@ static std::string buildUpsertResponseJson(const SessionUpsertResult& r) {
     j["controllers"] = std::move(controllers);
     JsonOut hostFeatures;
     hostFeatures["mouseControl"] = grantObj(r.mouseControlGranted, r.mouseControlDenyReason);
+    if (r.keyboardControlRequested) {
+        hostFeatures["keyboardControl"] =
+            grantObj(r.keyboardControlGranted, r.keyboardControlDenyReason);
+    }
+    if (r.clipboardRequested) {
+        hostFeatures["clipboard"] = grantObj(r.clipboardGranted, r.clipboardDenyReason);
+    }
     if (r.screenRequested) {
         hostFeatures["screen"] = grantObj(r.screen.granted, r.screen.denyReason);
     }
@@ -202,6 +212,13 @@ static std::string buildSessionViewJson(const SessionService::SessionView& v) {
     j["controllers"] = std::move(controllers);
     JsonOut hostFeatures;
     hostFeatures["mouseControl"] = grantObj(v.mouseControlGranted, v.mouseControlDenyReason);
+    if (v.keyboardControlRequested) {
+        hostFeatures["keyboardControl"] =
+            grantObj(v.keyboardControlGranted, v.keyboardControlDenyReason);
+    }
+    if (v.clipboardRequested) {
+        hostFeatures["clipboard"] = grantObj(v.clipboardGranted, v.clipboardDenyReason);
+    }
     if (v.screenRequested) {
         hostFeatures["screen"] = grantObj(v.screen.granted, v.screen.denyReason);
     }
@@ -250,10 +267,12 @@ static void upsertConnectionRoute(SessionService& svc, const Request& req, Respo
     const Json wantedFeatures = jsonObject(body, "hostFeatures");
     const bool mouseRequested = jsonBool(wantedFeatures, "mouseControl");
     const bool screenRequested = jsonBool(wantedFeatures, "screen");
+    const bool keyboardRequested = jsonBool(wantedFeatures, "keyboardControl");
+    const bool clipboardRequested = jsonBool(wantedFeatures, "clipboard");
 
-    const auto result =
-        svc.upsertSession(auth.deviceId, deviceName, req.remote_addr, auth.pairingKey, descriptors,
-                          mouseRequested, static_cast<int>(pv), screenRequested);
+    const auto result = svc.upsertSession(
+        auth.deviceId, deviceName, req.remote_addr, auth.pairingKey, descriptors, mouseRequested,
+        static_cast<int>(pv), screenRequested, keyboardRequested, clipboardRequested);
     if (!result.ok) {
         const bool full = result.error == UPSERT_ERROR_TOO_MANY_SESSIONS;
         replyError(res, full ? 503 : 500, result.error);
@@ -269,6 +288,9 @@ struct PairRequest {
     std::string deviceId;
     std::string deviceName;
     std::string pin;         // server-shown PIN (Path A)
+    std::string qrSecret;    // single-use 128-bit QR secret (32 hex, Protocol 7)
+    std::string pakeSuite;   // optional SPAKE2+ suite ("spake2plus-x25519")
+    std::string pakeMsg1;    // optional SPAKE2+ client message 1 (hex)
     std::string clientPin;   // dish-shown PIN (Path B)
     std::string clientPkHex; // client's X25519 public key
     std::string hmacProof;   // key-rotation proof
@@ -282,6 +304,10 @@ static PairRequest readPairRequest(const Request& req) {
     pr.deviceId = jsonStr(body, "deviceId");
     pr.deviceName = jsonStr(body, "deviceName");
     pr.pin = jsonStr(body, "pin");
+    pr.qrSecret = jsonStr(body, "qrSecret");
+    const Json pake = jsonObject(body, "pake");
+    pr.pakeSuite = jsonStr(pake, "suite");
+    pr.pakeMsg1 = jsonStr(pake, "msg1");
     pr.clientPin = jsonStr(body, "clientPin");
     pr.clientPkHex = jsonStr(body, "publicKey");
     pr.hmacProof = jsonStr(body, "hmacProof");
@@ -319,16 +345,102 @@ static bool tryRotateKey(SessionService& svc, const PairRequest& pr, Response& r
     return true;
 }
 
-// Path A: the dish entered the operator's server-generated PIN. True when it
-// answered, either way; false on a wrong PIN, which falls through.
+static void replyPinFailure(const PinVerifyResult& vr, Response& res) {
+    JsonOut err;
+    err["ok"] = false;
+    if (vr.status == PinVerifyStatus::PinBurned || vr.status == PinVerifyStatus::Backoff) {
+        res.status = 429;
+        err["error"] = "pinBurned";
+        err["retryAfterSec"] = vr.retryAfterSec;
+        replyJson(res, jsonDump(err));
+        return;
+    }
+    err["error"] = "invalid or expired PIN";
+    replyJson(res, jsonDump(err));
+}
+
+// Protocol 7 SPAKE2+ pairing bound to the server's TLS certificate fingerprint.
+static bool pairWithPake(const RouteServices& services, const PairRequest& pr, Response& res) {
+    if (pr.pakeSuite.empty() || pr.pakeMsg1.empty()) return false;
+    const std::string fp =
+        services.certFingerprint != nullptr ? services.certFingerprint() : std::string();
+    Spake2PlusServerResult step;
+    const PinVerifyResult vr =
+        services.pins.verifyPake(pr.pakeSuite, pr.pakeMsg1, fp, pr.clientIP, step);
+    if (vr.status != PinVerifyStatus::Ok || !step.ok) {
+        logMsg(LogLevel::WARN, "pairing",
+               "Rejected PAKE pairing from " + pr.deviceId + " (" + pr.clientIP + ")");
+        replyPinFailure(vr, res);
+        return true;
+    }
+    upsertPairedDevice(pr.deviceId, pr.deviceName, pr.clientIP, step.sharedKeyHex);
+    services.svc.closeSessionsForDevice(pr.deviceId, CLOSE_REASON_REPLACED);
+    logMsg(LogLevel::INFO, "pairing",
+           "Paired device via SPAKE2+: " + pr.deviceId + " (" + pr.clientIP + ")");
+    JsonOut ok;
+    ok["ok"] = true;
+    ok["message"] = "paired successfully";
+    ok["pake"]["suite"] = pr.pakeSuite;
+    ok["pake"]["msg2"] = step.msg2Hex;
+    ok["pake"]["confirm"] = step.confirmHex;
+    ok["protocolVersion"] = pr.protocolVersion;
+    replyJson(res, jsonDump(ok));
+    return true;
+}
+
+// Protocol 7 single-use 128-bit QR secret pairing.
+static bool pairWithQrSecret(SessionService& svc, PinRotation& pins, const PairRequest& pr,
+                             Response& res) {
+    uint8_t serverPk[32];
+    uint8_t serverSk[32];
+    generateKeyPair(serverPk, serverSk);
+
+    std::string sharedKeyHex;
+    const PairingKeyOutcome outcome =
+        resolvePairingSharedKey(pr.clientPkHex, serverPk, serverSk, sharedKeyHex);
+    if (outcome == PairingKeyOutcome::InvalidClientKey) {
+        sodium_memzero(serverSk, 32);
+        replyJson(res, R"({"ok":false,"error":"invalid public key"})");
+        return true;
+    }
+    const PinVerifyResult vr = pins.verifyQrSecret(pr.qrSecret, pr.clientIP);
+    if (vr.status != PinVerifyStatus::Ok) {
+        sodium_memzero(serverSk, 32);
+        logMsg(LogLevel::WARN, "pairing",
+               "Rejected QR pairing from " + pr.deviceId + " (" + pr.clientIP + ")");
+        replyPinFailure(vr, res);
+        return true;
+    }
+    upsertPairedDevice(pr.deviceId, pr.deviceName, pr.clientIP, sharedKeyHex);
+    svc.closeSessionsForDevice(pr.deviceId, CLOSE_REASON_REPLACED);
+
+    const std::string serverPkHex = hexEncode(serverPk, 32);
+    sodium_memzero(serverSk, 32);
+    logMsg(LogLevel::INFO, "pairing",
+           "Paired device via QR secret: " + pr.deviceId + " (" + pr.clientIP + ")");
+    JsonOut ok;
+    ok["ok"] = true;
+    ok["message"] = "paired successfully";
+    if (outcome == PairingKeyOutcome::Derived) {
+        ok["serverPublicKey"] = serverPkHex;
+    } else {
+        ok["sharedKey"] = sharedKeyHex;
+    }
+    ok["protocolVersion"] = pr.protocolVersion;
+    replyJson(res, jsonDump(ok));
+    return true;
+}
+
+// Path A: the dish entered the operator's server-generated PIN. Returns true
+// whenever it has written a response (success, invalid public key, or 429 burn/backoff).
 static bool pairWithServerPin(SessionService& svc, PinRotation& pins, const PairRequest& pr,
                               Response& res) {
     uint8_t serverPk[32];
     uint8_t serverSk[32];
     generateKeyPair(serverPk, serverSk);
 
-    // Key resolved BEFORE the PIN: a successful verify consumes and rotates
-    // the operator PIN, which a malformed key must not burn.
+    // Key resolved BEFORE the PIN: a successful verify consumes the operator PIN,
+    // which a malformed key must not burn.
     std::string sharedKeyHex;
     const PairingKeyOutcome outcome =
         resolvePairingSharedKey(pr.clientPkHex, serverPk, serverSk, sharedKeyHex);
@@ -340,8 +452,16 @@ static bool pairWithServerPin(SessionService& svc, PinRotation& pins, const Pair
         replyJson(res, R"({"ok":false,"error":"invalid public key"})");
         return true;
     }
-    if (!pins.verify(pr.pin)) {
+    const PinVerifyResult vr = pins.verifyPin(pr.pin, pr.clientIP);
+    if (vr.status != PinVerifyStatus::Ok) {
         sodium_memzero(serverSk, 32);
+        if (vr.status == PinVerifyStatus::PinBurned || vr.status == PinVerifyStatus::Backoff) {
+            logMsg(LogLevel::WARN, "pairing",
+                   "PIN burned / rate-limited for " + pr.clientIP +
+                       " (retryAfterSec=" + std::to_string(vr.retryAfterSec) + ")");
+            replyPinFailure(vr, res);
+            return true;
+        }
         return false;
     }
 
@@ -386,7 +506,7 @@ static void registerClientPinRequest(const PairRequest& pr, Response& res) {
 // There is NO PIN-free already-paired short-circuit: handing the stored key to
 // anyone who learned a deviceId would let any LAN actor exfiltrate it.
 // Always 200 on the PIN paths; the sender classifies on `ok`/`pending`.
-static void pairRoute(SessionService& svc, PinRotation& pins, const Request& req, Response& res) {
+static void pairRoute(const RouteServices& services, const Request& req, Response& res) {
     PairRequest pr = readPairRequest(req);
     g_seenDevices.note(pr.deviceId, pr.deviceName);
     if (pr.deviceId.empty()) {
@@ -394,8 +514,10 @@ static void pairRoute(SessionService& svc, PinRotation& pins, const Request& req
         return;
     }
     if (!protocolVersionOk(req.body, res, pr.protocolVersion)) return;
-    if (!pr.hmacProof.empty() && tryRotateKey(svc, pr, res)) return;
-    if (!pr.pin.empty() && pairWithServerPin(svc, pins, pr, res)) return;
+    if (!pr.hmacProof.empty() && tryRotateKey(services.svc, pr, res)) return;
+    if (!pr.pakeSuite.empty() && !pr.pakeMsg1.empty() && pairWithPake(services, pr, res)) return;
+    if (!pr.qrSecret.empty() && pairWithQrSecret(services.svc, services.pins, pr, res)) return;
+    if (!pr.pin.empty() && pairWithServerPin(services.svc, services.pins, pr, res)) return;
     if (!pr.clientPin.empty()) {
         registerClientPinRequest(pr, res);
         return;
@@ -527,6 +649,59 @@ static void capabilitiesRoute(const RouteServices& services, const Request&, Res
     if (services.screen != nullptr) mediaCaps = services.screen->hostCapabilities();
     replyJson(res, buildCapabilitiesJson(services.svc.hostMediaSupport(),
                                          mediaCaps ? &*mediaCaps : nullptr));
+}
+
+// GET /api/host: compact (< 300 B) unauthenticated probe endpoint for parallel
+// < 800 ms LAN auto-probe & MAC deduplication.
+static void hostProbeRoute(const Request&, Response& res) {
+    const std::shared_ptr<const Config> cfg = g_configStore->current();
+    std::vector<std::string> allMacs;
+    const std::string primaryMac = primaryMacAddress(cfg->networkInterface, &allMacs);
+    char hostname[256] = {};
+    const std::string hostName =
+        (netGetHostname(hostname, sizeof(hostname) - 1) && hostname[0] != '\0')
+            ? std::string(hostname)
+            : std::string("Satellite");
+    const int gsHttp = cfg->gamestreamHttpPort > 0 ? cfg->gamestreamHttpPort : 47989;
+    JsonOut j;
+    j["software"] = "satellite";
+    j["machineId"] = ensureMachineId();
+    j["hostName"] = hostName;
+    j["serverVersion"] = SATELLITE_VERSION;
+    j["protocolVersion"] = PROTOCOL_VERSION;
+    if (!primaryMac.empty()) j["macAddress"] = primaryMac;
+    j["macAddresses"] = allMacs;
+    j["gamestreamHost"]["enabled"] = cfg->gamestreamHost;
+    j["gamestreamHost"]["httpPort"] = gsHttp;
+    j["gamestreamHost"]["httpsPort"] = gsHttp > 5 ? (gsHttp - 5) : 47984;
+    replyJson(res, jsonDump(j));
+}
+
+// POST /api/host/sleep: client-authed, gated on allowRemoteSleep (default false).
+static void hostSleepRoute(const RouteServices& services, const Request& req, Response& res) {
+    ClientAuth auth;
+    if (!clientAuthed(req, res, auth)) return;
+    if (!g_configStore->allowRemoteSleep()) {
+        res.status = 403;
+        JsonOut err;
+        err["error"] = "forbidden";
+        err["code"] = "REMOTE_SLEEP_DISABLED";
+        replyJson(res, jsonDump(err));
+        return;
+    }
+    if (services.screen != nullptr) services.screen->stopShowing();
+    logMsg(LogLevel::INFO, "client",
+           "Remote sleep requested by paired device " + auth.deviceId + " (" + req.remote_addr +
+               ")");
+#ifdef SATELLITE_BUILD_TESTS
+    replyOk(res);
+#else
+    if (!triggerSystemSleep()) {
+        replyError(res, 500, "sleep command failed");
+        return;
+    }
+    replyOk(res);
+#endif
 }
 
 static const char* platformSlug() {
@@ -894,6 +1069,45 @@ static void castTargetsRoute(const RouteServices& services, const Request& req, 
               jsonDump(satellite::screen::castTargetsJson(services.screen->castTargets(asker))));
 }
 
+static void screenLibraryRoute(const RouteServices& services, const Request& req, Response& res) {
+    ClientAuth auth;
+    if (!screenAuthed(services, req, res, auth)) return;
+    const std::string locale =
+        satellite::resolveCatalogLocale(req.get_header_value("Accept-Language"));
+    const auto lib = services.screen->library();
+    const std::string etag = "\"lib-" + std::to_string(lib.epoch) + "-" + locale + "\"";
+    res.set_header("ETag", etag);
+    res.set_header("Vary", "Accept-Language");
+    if (req.get_header_value("If-None-Match") == etag) {
+        res.status = 304;
+        return;
+    }
+    replyJson(res, jsonDump(satellite::screen::screenLibraryJson(lib, desktopNameFor(req))));
+}
+
+static void screenAppArtRoute(const RouteServices& services, const Request& req, Response& res) {
+    ClientAuth auth;
+    if (!screenAuthed(services, req, res, auth)) return;
+    const std::string appId = req.matches[1];
+    std::string variant = req.has_param("variant") ? req.get_param_value("variant") : "capsule";
+    if (variant != "capsule" && variant != "hero" && variant != "icon") variant = "capsule";
+    const std::optional<satellite::screen::AppArtFile> art =
+        services.screen->appArt(appId, variant);
+    if (!art || art->bytes.empty()) {
+        replyError(res, 404, "artNotFound");
+        return;
+    }
+    if (!art->etag.empty()) {
+        res.set_header("ETag", art->etag);
+        if (req.get_header_value("If-None-Match") == art->etag) {
+            res.status = 304;
+            return;
+        }
+    }
+    res.set_header("Cache-Control", "private, max-age=3600");
+    res.set_content(art->bytes, art->contentType.empty() ? "image/jpeg" : art->contentType);
+}
+
 static void registerScreenRoutes(httplib::Server& server, const RouteServices& services) {
     server.Get("/api/screen", [services](const Request& req, Response& res) {
         screenStateRoute(services, req, res);
@@ -904,6 +1118,15 @@ static void registerScreenRoutes(httplib::Server& server, const RouteServices& s
     server.Post("/api/screen/overlay", [services](const Request& req, Response& res) {
         overlayScreenRoute(services, req, res);
     });
+    server.Get("/api/screen/library", [services](const Request& req, Response& res) {
+        screenLibraryRoute(services, req, res);
+    });
+    server.Get(R"(/api/screen/apps/([^/]+)/art)", [services](const Request& req, Response& res) {
+        screenAppArtRoute(services, req, res);
+    });
+    server.Get(
+        R"(/api/screen/apps/([^/]+)/artwork)",
+        [services](const Request& req, Response& res) { screenAppArtRoute(services, req, res); });
     server.Delete(R"(/api/screen/apps/([^/]+))", [services](const Request& req, Response& res) {
         closeAppRoute(services, req, res);
     });
@@ -920,14 +1143,12 @@ static httplib::Server::HandlerResponse nameClientThread(const Request&, Respons
 // Client API server routes: pairing + sessions + catalog.
 void registerClientRoutes(httplib::Server& server, const RouteServices& services) {
     SessionService& svc = services.svc;
-    PinRotation& pins = services.pins;
     const satellite::ControllerDbService* const controllerDb = services.controllerDb;
     server.set_pre_routing_handler(nameClientThread);
-    // POST /api/pair: PIN-gated (or hmacProof-gated rotation); no device auth
-    // for the PIN paths (the device is not paired yet).
-    server.Post("/api/pair", [&svc, &pins](const Request& req, Response& res) {
-        pairRoute(svc, pins, req, res);
-    });
+    // POST /api/pair: PIN-gated (or QR/SPAKE2+/hmacProof-gated); no device auth
+    // for the unauthenticated pairing paths (the device is not paired yet).
+    server.Post("/api/pair",
+                [services](const Request& req, Response& res) { pairRoute(services, req, res); });
     server.Get("/api/pair/status",
                [&svc](const Request& req, Response& res) { pairStatusRoute(svc, req, res); });
     server.Delete("/api/pair",
@@ -951,6 +1172,10 @@ void registerClientRoutes(httplib::Server& server, const RouteServices& services
         [&svc](const Request& req, Response& res) { deleteControllerRoute(svc, req, res); });
 
     // No auth on the read-only info surface: the client UI renders BEFORE pairing.
+    server.Get("/api/host", hostProbeRoute);
+    server.Post("/api/host/sleep", [services](const Request& req, Response& res) {
+        hostSleepRoute(services, req, res);
+    });
     server.Get("/api/server/capabilities", [services](const Request& req, Response& res) {
         capabilitiesRoute(services, req, res);
     });

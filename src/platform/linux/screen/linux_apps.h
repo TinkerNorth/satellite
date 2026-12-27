@@ -37,7 +37,10 @@ class LinuxAppsPort final : public IAppsPort {
     LinuxAppsPort(const LinuxAppsPort&) = delete;
     LinuxAppsPort& operator=(const LinuxAppsPort&) = delete;
 
+    void setDiscoverLocalGames(bool enabled) override;
     std::vector<FoundApp> list() override;
+    std::vector<FoundApp> library() override;
+    std::optional<AppArtFile> appArt(const std::string& id, std::string_view variant) override;
     std::optional<int64_t> start(const std::string& id) override;
     void bringForward(const std::string& id) override;
     AppCloseAttempt askToClose(const std::string& id, bool force) override;
@@ -65,6 +68,7 @@ class LinuxAppsPort final : public IAppsPort {
     std::atomic<bool> stopping_{false};
     std::atomic<bool> watchActive_{false};
     std::atomic<bool> lastRunning_{false};
+    std::atomic<bool> discoverLocalGames_{true};
     std::atomic<bool> bigPictureClosedSignal_{false};
     std::atomic<int64_t> fastPollUntilMs_{0};
     std::thread watcher_;

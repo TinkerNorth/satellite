@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "gamepad_adapter.h"
 
+#include "core/hid_key_map.h"
 #include "core/touchpad_codec.h"
 #include "core/types.h"
 #include "core/bits.h"
@@ -27,9 +28,12 @@ namespace bits = satellite::bits;
 // into this TU. Defined in platform/linux/globals.cpp.
 void logMsg(LogLevel level, const std::string& source, const std::string& message);
 
-// Pre-5.0 input-event-codes.h lacks the hi-res wheel axis.
+// Pre-5.0 input-event-codes.h lacks the hi-res wheel axes.
 #ifndef REL_WHEEL_HI_RES
 #define REL_WHEEL_HI_RES 0x0b
+#endif
+#ifndef REL_HWHEEL_HI_RES
+#define REL_HWHEEL_HI_RES 0x0c
 #endif
 
 // Headers older than the grip keys (Ubuntu 24.04's are 6.8's) lack them; the
@@ -52,6 +56,32 @@ constexpr uint16_t DUALSENSE_PID = 0x0ce6;
 constexpr uint16_t DUALSENSE_EDGE_PID = 0x0df2;
 constexpr uint16_t SWITCHPRO_VID = 0x057e;
 constexpr uint16_t SWITCHPRO_PID = 0x2009;
+// Linux Foundation virtual input VID + Satellite virtual peripheral PIDs so
+// Steam Input / libinput never mistake our virtual mouse/keyboard for a DS4!
+constexpr uint16_t VIRTUAL_INPUT_VID = 0x1d6b;
+constexpr uint16_t VIRTUAL_POINTER_PID = 0x0001;
+constexpr uint16_t VIRTUAL_KEYBOARD_PID = 0x0002;
+constexpr uint16_t VIRTUAL_ABS_POINTER_PID = 0x0003;
+
+std::pair<uint16_t, uint16_t> vidPidForIdentity(GamepadIdentity identity) noexcept {
+    switch (identity) {
+    case GamepadIdentity::Xbox:
+        return {XBOX_VID, XBOX_PID};
+    case GamepadIdentity::DS4:
+        return {DS4_VID, DS4_PID};
+    case GamepadIdentity::DualSense:
+        return {DUALSENSE_VID, DUALSENSE_PID};
+    case GamepadIdentity::DualSenseEdge:
+        return {DUALSENSE_VID, DUALSENSE_EDGE_PID};
+    case GamepadIdentity::SwitchPro:
+        return {SWITCHPRO_VID, SWITCHPRO_PID};
+    }
+    return {DS4_VID, DS4_PID};
+}
+
+void setUinputPhys(int fd, const std::string& phys) noexcept {
+    (void)::ioctl(fd, UI_SET_PHYS, phys.c_str());
+}
 
 // Buttons exposed on the Xbox/DS4/DualSense profiles (evdev codes).
 constexpr int BUTTONS[] = {BTN_A,      BTN_B,     BTN_X,    BTN_Y,      BTN_TL,    BTN_TR,
@@ -151,19 +181,53 @@ void endFfRequest(int fd, unsigned long request, void* arg, const char* what, ui
     }
 }
 
+uint32_t packLinuxMouseButtons(const MouseButtons& b) noexcept {
+    return (b.left ? 1U : 0U) | (b.right ? 2U : 0U) | (b.middle ? 4U : 0U) | (b.back ? 8U : 0U) |
+           (b.forward ? 16U : 0U);
+}
+
+MouseButtons unpackLinuxMouseButtons(uint32_t mask) noexcept {
+    MouseButtons b;
+    b.left = (mask & 1U) != 0U;
+    b.right = (mask & 2U) != 0U;
+    b.middle = (mask & 4U) != 0U;
+    b.back = (mask & 8U) != 0U;
+    b.forward = (mask & 16U) != 0U;
+    return b;
+}
+
 } // namespace
 
 GamepadAdapter::~GamepadAdapter() {
     closeBus();
-    if (relMouseFd_ >= 0) destroyUinputNode(relMouseFd_, "pointer node");
+    const int relFd = relMouseFd_.exchange(-1, std::memory_order_acq_rel);
+    const int absFd = absMouseFd_.exchange(-1, std::memory_order_acq_rel);
+    const int kbdFd = keyboardFd_.exchange(-1, std::memory_order_acq_rel);
+    if (relFd >= 0) destroyUinputNode(relFd, "pointer node");
+    if (absFd >= 0) destroyUinputNode(absFd, "absolute pointer node");
+    if (kbdFd >= 0) destroyUinputNode(kbdFd, "keyboard node");
+}
+
+void GamepadAdapter::ensureInputDevicesOpen() {
+    if (::access("/dev/uinput", W_OK) != 0) return;
+    std::lock_guard<TrackedMutex> lk(mtx_);
+    if (relMouseFd_.load(std::memory_order_relaxed) < 0) {
+        relMouseFd_.store(openRelMouseUinputDevice(), std::memory_order_release);
+    }
+    if (absMouseFd_.load(std::memory_order_relaxed) < 0) {
+        absMouseFd_.store(openAbsMouseUinputDevice(), std::memory_order_release);
+    }
+    if (keyboardFd_.load(std::memory_order_relaxed) < 0) {
+        keyboardFd_.store(openKeyboardUinputDevice(), std::memory_order_release);
+    }
 }
 
 bool GamepadAdapter::ensureBusOpen() {
     // "Bus" here is just the uinput node; per-device fds open per plugin.
     if (::access("/dev/uinput", W_OK) != 0) return false;
-    // Pre-open the relative-pointer uinput node on cold open so submitRelativeMouse()
-    // on ThreadRole::Pointer never invokes open("/dev/uinput") + UI_DEV_CREATE.
-    if (relMouseFd_ < 0) relMouseFd_ = openRelMouseUinputDevice();
+    // Pre-open the virtual pointer/keyboard uinput nodes on cold open so hot
+    // input threads never invoke open("/dev/uinput") + UI_DEV_CREATE.
+    ensureInputDevicesOpen();
     busOpen_.store(true, std::memory_order_release);
     return true;
 }
@@ -334,16 +398,43 @@ bool applyMotionCapabilities(int fd) {
            setupAbsRes(fd, ABS_RY, -32768, 32767, 16) && setupAbsRes(fd, ABS_RZ, -32768, 32767, 16);
 }
 
-// The relative pointer: motion, the wheel and three buttons.
+// The relative pointer: motion, 2D wheel and five buttons.
 bool applyRelMouseCapabilities(int fd) {
     for (int ev : {EV_REL, EV_KEY, EV_SYN}) {
         if (::ioctl(fd, UI_SET_EVBIT, ev) < 0) return false;
     }
-    for (int rel : {REL_X, REL_Y, REL_WHEEL, REL_WHEEL_HI_RES}) {
+    for (int rel : {REL_X, REL_Y, REL_WHEEL, REL_WHEEL_HI_RES, REL_HWHEEL, REL_HWHEEL_HI_RES}) {
         if (::ioctl(fd, UI_SET_RELBIT, rel) < 0) return false;
     }
-    for (int btn : {BTN_LEFT, BTN_RIGHT, BTN_MIDDLE}) {
+    for (int btn : {BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA}) {
         if (::ioctl(fd, UI_SET_KEYBIT, btn) < 0) return false;
+    }
+    return true;
+}
+
+bool applyAbsMouseCapabilities(int fd) {
+    for (int ev : {EV_ABS, EV_REL, EV_KEY, EV_SYN}) {
+        if (::ioctl(fd, UI_SET_EVBIT, ev) < 0) return false;
+    }
+    (void)::ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_DIRECT);
+    for (int ax : {ABS_X, ABS_Y}) {
+        if (::ioctl(fd, UI_SET_ABSBIT, ax) < 0) return false;
+    }
+    for (int rel : {REL_WHEEL, REL_WHEEL_HI_RES, REL_HWHEEL, REL_HWHEEL_HI_RES}) {
+        if (::ioctl(fd, UI_SET_RELBIT, rel) < 0) return false;
+    }
+    for (int btn : {BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA}) {
+        if (::ioctl(fd, UI_SET_KEYBIT, btn) < 0) return false;
+    }
+    return setupAbs(fd, ABS_X, 0, 65535, 0, 0) && setupAbs(fd, ABS_Y, 0, 65535, 0, 0);
+}
+
+bool applyKeyboardCapabilities(int fd) {
+    for (int ev : {EV_KEY, EV_SYN}) {
+        if (::ioctl(fd, UI_SET_EVBIT, ev) < 0) return false;
+    }
+    for (int code = KEY_ESC; code <= KEY_RIGHTMETA; ++code) {
+        if (::ioctl(fd, UI_SET_KEYBIT, code) < 0) return false;
     }
     return true;
 }
@@ -355,6 +446,7 @@ int GamepadAdapter::openUinputDevice(uint32_t serial, GamepadIdentity identity) 
     const int fd = ::open("/dev/uinput", O_RDWR | O_NONBLOCK);
     if (fd < 0) return -1;
     const struct uinput_setup usetup = padSetupFor(identity, serial);
+    setUinputPhys(fd, "satellite/virt-pad-" + std::to_string(serial));
     const bool created = applyPadCapabilities(fd, identity) &&
                          ::ioctl(fd, UI_DEV_SETUP, &usetup) == 0 && ::ioctl(fd, UI_DEV_CREATE) == 0;
     if (created) return fd;
@@ -362,16 +454,20 @@ int GamepadAdapter::openUinputDevice(uint32_t serial, GamepadIdentity identity) 
     return -1;
 }
 
-int GamepadAdapter::openMotionUinputDevice(uint32_t serial) {
+int GamepadAdapter::openMotionUinputDevice(uint32_t serial, GamepadIdentity identity) {
     // Output-only node (no FF readback), so O_WRONLY suffices.
+    // Match parent gamepad's exact VID/PID and UI_SET_PHYS so SDL3, Steam Input,
+    // and hid-playstation pair the IMU sibling with the right controller node.
     const int fd = ::open("/dev/uinput", O_WRONLY | O_NONBLOCK);
     if (fd < 0) return -1;
+    const auto [vid, pid] = vidPidForIdentity(identity);
     struct uinput_setup usetup{};
     usetup.id.bustype = BUS_USB;
-    usetup.id.vendor = DS4_VID;
-    usetup.id.product = DS4_PID;
+    usetup.id.vendor = vid;
+    usetup.id.product = pid;
     usetup.id.version = 0x0100;
     setNodeName(usetup, "Satellite Virtual DualShock 4 Motion Sensors #" + std::to_string(serial));
+    setUinputPhys(fd, "satellite/virt-pad-" + std::to_string(serial));
     const bool created = applyMotionCapabilities(fd) && ::ioctl(fd, UI_DEV_SETUP, &usetup) == 0 &&
                          ::ioctl(fd, UI_DEV_CREATE) == 0;
     if (created) return fd;
@@ -379,16 +475,19 @@ int GamepadAdapter::openMotionUinputDevice(uint32_t serial) {
     return -1;
 }
 
-int GamepadAdapter::openTouchpadUinputDevice(uint32_t serial) {
+int GamepadAdapter::openTouchpadUinputDevice(uint32_t serial, GamepadIdentity identity) {
     // Output-only node (no FF readback), so O_WRONLY suffices.
+    // Match parent gamepad's exact VID/PID and UI_SET_PHYS for SDL3/Steam Input pairing.
     const int fd = ::open("/dev/uinput", O_WRONLY | O_NONBLOCK);
     if (fd < 0) return -1;
+    const auto [vid, pid] = vidPidForIdentity(identity);
     struct uinput_setup usetup{};
     usetup.id.bustype = BUS_USB;
-    usetup.id.vendor = DS4_VID;
-    usetup.id.product = DS4_PID;
+    usetup.id.vendor = vid;
+    usetup.id.product = pid;
     usetup.id.version = 0x0100;
     setNodeName(usetup, "Satellite Virtual DualShock 4 Touchpad #" + std::to_string(serial));
+    setUinputPhys(fd, "satellite/virt-pad-" + std::to_string(serial));
     const bool created = applyTouchpadCapabilities(fd) && ::ioctl(fd, UI_DEV_SETUP, &usetup) == 0 &&
                          ::ioctl(fd, UI_DEV_CREATE) == 0;
     if (created) return fd;
@@ -401,11 +500,46 @@ int GamepadAdapter::openRelMouseUinputDevice() {
     if (fd < 0) return -1;
     struct uinput_setup usetup{};
     usetup.id.bustype = BUS_VIRTUAL;
-    usetup.id.vendor = DS4_VID;
-    usetup.id.product = DS4_PID;
+    usetup.id.vendor = VIRTUAL_INPUT_VID;
+    usetup.id.product = VIRTUAL_POINTER_PID;
     usetup.id.version = 0x0100;
     setNodeName(usetup, "Satellite Virtual Pointer");
+    setUinputPhys(fd, "satellite/virt-pointer");
     const bool created = applyRelMouseCapabilities(fd) && ::ioctl(fd, UI_DEV_SETUP, &usetup) == 0 &&
+                         ::ioctl(fd, UI_DEV_CREATE) == 0;
+    if (created) return fd;
+    ::close(fd);
+    return -1;
+}
+
+int GamepadAdapter::openAbsMouseUinputDevice() {
+    const int fd = ::open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    if (fd < 0) return -1;
+    struct uinput_setup usetup{};
+    usetup.id.bustype = BUS_VIRTUAL;
+    usetup.id.vendor = VIRTUAL_INPUT_VID;
+    usetup.id.product = VIRTUAL_ABS_POINTER_PID;
+    usetup.id.version = 0x0100;
+    setNodeName(usetup, "Satellite Virtual Absolute Pointer");
+    setUinputPhys(fd, "satellite/virt-abs-pointer");
+    const bool created = applyAbsMouseCapabilities(fd) && ::ioctl(fd, UI_DEV_SETUP, &usetup) == 0 &&
+                         ::ioctl(fd, UI_DEV_CREATE) == 0;
+    if (created) return fd;
+    ::close(fd);
+    return -1;
+}
+
+int GamepadAdapter::openKeyboardUinputDevice() {
+    const int fd = ::open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    if (fd < 0) return -1;
+    struct uinput_setup usetup{};
+    usetup.id.bustype = BUS_VIRTUAL;
+    usetup.id.vendor = VIRTUAL_INPUT_VID;
+    usetup.id.product = VIRTUAL_KEYBOARD_PID;
+    usetup.id.version = 0x0100;
+    setNodeName(usetup, "Satellite Virtual Keyboard");
+    setUinputPhys(fd, "satellite/virt-kbd");
+    const bool created = applyKeyboardCapabilities(fd) && ::ioctl(fd, UI_DEV_SETUP, &usetup) == 0 &&
                          ::ioctl(fd, UI_DEV_CREATE) == 0;
     if (created) return fd;
     ::close(fd);
@@ -433,7 +567,7 @@ bool GamepadAdapter::pluginDevice(uint32_t serial, GamepadIdentity identity) {
     if (hasMotion) {
         // Best-effort: on failure the gamepad still works and the sample is
         // still cached by SessionService; only the evdev node is missing.
-        dev.motionFd = openMotionUinputDevice(serial);
+        dev.motionFd = openMotionUinputDevice(serial, identity);
         if (dev.motionFd < 0) {
             // Log so a too-old kernel / missing permission / exhausted /tmp
             // doesn't look like "no game subscribed". Pairs with motionBackendOk().
@@ -444,7 +578,7 @@ bool GamepadAdapter::pluginDevice(uint32_t serial, GamepadIdentity identity) {
                              serial));
         }
     }
-    if (ds4Family) { dev.touchFd = openTouchpadUinputDevice(serial); }
+    if (ds4Family) { dev.touchFd = openTouchpadUinputDevice(serial, identity); }
     dev.motionOk.store(dev.motionFd >= 0, std::memory_order_relaxed);
     startReader(serial, dev);
     dev.plugged.store(true, std::memory_order_release);
@@ -719,9 +853,14 @@ bool GamepadAdapter::submitTouchpad(uint32_t serial, const TouchpadReport& repor
 }
 
 bool GamepadAdapter::submitRelativeMouse(int dx, int dy, const MouseButtons& buttons, int wheelV) {
-    // Pointer node is pre-opened on cold ensureBusOpen() (never lazily opened on Pointer).
-    if (relMouseFd_ < 0) return false;
-    const int fd = relMouseFd_;
+    return submitRelativeMouseEx(dx, dy, buttons, wheelV, 0);
+}
+
+bool GamepadAdapter::submitRelativeMouseEx(int dx, int dy, const MouseButtons& buttons, int wheelV,
+                                           int wheelH) {
+    // Pointer node is pre-opened on cold startup/ensureBusOpen() (never lazily opened on hot path).
+    const int fd = relMouseFd_.load(std::memory_order_acquire);
+    if (fd < 0) return false;
 
     EventBatch batch;
     if (dx != 0) batch.add(EV_REL, REL_X, dx);
@@ -732,21 +871,104 @@ bool GamepadAdapter::submitRelativeMouse(int dx, int dy, const MouseButtons& but
         const int notches = wheelV / 120;
         if (notches != 0) batch.add(EV_REL, REL_WHEEL, notches);
     }
+    if (wheelH != 0) {
+        batch.add(EV_REL, REL_HWHEEL_HI_RES, wheelH);
+        const int notchesH = wheelH / 120;
+        if (notchesH != 0) batch.add(EV_REL, REL_HWHEEL, notchesH);
+    }
     // Emit each button only on a level change so a held click presses once.
-    if (buttons.left != relMouseBtns_.left) {
-        relMouseBtns_.left = buttons.left;
-        batch.add(EV_KEY, BTN_LEFT, buttons.left ? 1 : 0);
-    }
-    if (buttons.right != relMouseBtns_.right) {
-        relMouseBtns_.right = buttons.right;
-        batch.add(EV_KEY, BTN_RIGHT, buttons.right ? 1 : 0);
-    }
-    if (buttons.middle != relMouseBtns_.middle) {
-        relMouseBtns_.middle = buttons.middle;
-        batch.add(EV_KEY, BTN_MIDDLE, buttons.middle ? 1 : 0);
+    const uint32_t nextBits = packLinuxMouseButtons(buttons);
+    const uint32_t prevBits = relMouseBtnsBits_.exchange(nextBits, std::memory_order_acq_rel);
+    if (prevBits != nextBits) {
+        const MouseButtons prev = unpackLinuxMouseButtons(prevBits);
+        if (buttons.left != prev.left) batch.add(EV_KEY, BTN_LEFT, buttons.left ? 1 : 0);
+        if (buttons.right != prev.right) batch.add(EV_KEY, BTN_RIGHT, buttons.right ? 1 : 0);
+        if (buttons.middle != prev.middle) batch.add(EV_KEY, BTN_MIDDLE, buttons.middle ? 1 : 0);
+        if (buttons.back != prev.back) batch.add(EV_KEY, BTN_SIDE, buttons.back ? 1 : 0);
+        if (buttons.forward != prev.forward) batch.add(EV_KEY, BTN_EXTRA, buttons.forward ? 1 : 0);
     }
     batch.add(EV_SYN, SYN_REPORT, 0);
     return batch.writeTo(fd);
+}
+
+bool GamepadAdapter::submitAbsolutePointer(uint16_t xNorm, uint16_t yNorm,
+                                           const MouseButtons& buttons, uint8_t flags, int wheelV,
+                                           int wheelH) {
+    const int fd = absMouseFd_.load(std::memory_order_acquire);
+    if (fd < 0) return false;
+    EventBatch batch;
+    if ((flags & POINTER_ABS_FLAG_HAS_MOVE) != 0U) {
+        batch.add(EV_ABS, ABS_X, static_cast<int32_t>(xNorm));
+        batch.add(EV_ABS, ABS_Y, static_cast<int32_t>(yNorm));
+    }
+    if ((flags & POINTER_ABS_FLAG_HAS_BUTTONS) != 0U) {
+        const uint32_t nextBits = packLinuxMouseButtons(buttons);
+        const uint32_t prevBits = absMouseBtnsBits_.exchange(nextBits, std::memory_order_acq_rel);
+        if (prevBits != nextBits) {
+            const MouseButtons prev = unpackLinuxMouseButtons(prevBits);
+            if (buttons.left != prev.left) batch.add(EV_KEY, BTN_LEFT, buttons.left ? 1 : 0);
+            if (buttons.right != prev.right) batch.add(EV_KEY, BTN_RIGHT, buttons.right ? 1 : 0);
+            if (buttons.middle != prev.middle) {
+                batch.add(EV_KEY, BTN_MIDDLE, buttons.middle ? 1 : 0);
+            }
+            if (buttons.back != prev.back) batch.add(EV_KEY, BTN_SIDE, buttons.back ? 1 : 0);
+            if (buttons.forward != prev.forward) {
+                batch.add(EV_KEY, BTN_EXTRA, buttons.forward ? 1 : 0);
+            }
+        }
+    }
+    if ((flags & POINTER_ABS_FLAG_HAS_SCROLL) != 0U) {
+        if (wheelV != 0) {
+            batch.add(EV_REL, REL_WHEEL_HI_RES, wheelV);
+            const int detents = wheelV / 120;
+            if (detents != 0) batch.add(EV_REL, REL_WHEEL, detents);
+        }
+        if (wheelH != 0) {
+            batch.add(EV_REL, REL_HWHEEL_HI_RES, wheelH);
+            const int detentsH = wheelH / 120;
+            if (detentsH != 0) batch.add(EV_REL, REL_HWHEEL, detentsH);
+        }
+    }
+    if (batch.count == 0) return true;
+    batch.add(EV_SYN, SYN_REPORT, 0);
+    return batch.writeTo(fd);
+}
+
+bool GamepadAdapter::submitKeyboard(uint16_t hidUsage, uint16_t /*modifiers*/, uint8_t flags) {
+    const int fd = keyboardFd_.load(std::memory_order_acquire);
+    if (fd < 0) return false;
+    const uint16_t keyCode = satellite::hidUsageToLinuxKeyCode(hidUsage);
+    if (keyCode == 0) return false;
+    const bool down = (flags & KEYBOARD_FLAG_DOWN) != 0U;
+    const bool repeat = (flags & KEYBOARD_FLAG_REPEAT) != 0U;
+    if (hidUsage < pressedHidKeys_.size()) {
+        pressedHidKeys_[hidUsage].store(down, std::memory_order_relaxed);
+    }
+    EventBatch batch;
+    batch.add(EV_KEY, keyCode, down ? (repeat ? 2 : 1) : 0);
+    batch.add(EV_SYN, SYN_REPORT, 0);
+    return batch.writeTo(fd);
+}
+
+void GamepadAdapter::releaseAllKeys() {
+    const int fd = keyboardFd_.load(std::memory_order_acquire);
+    if (fd < 0) return;
+    EventBatch batch;
+    for (uint16_t usage = 0; usage < static_cast<uint16_t>(pressedHidKeys_.size()); ++usage) {
+        if (!pressedHidKeys_[usage].exchange(false, std::memory_order_acq_rel)) continue;
+        const uint16_t keyCode = satellite::hidUsageToLinuxKeyCode(usage);
+        if (keyCode == 0) continue;
+        batch.add(EV_KEY, keyCode, 0);
+        if (batch.count >= MAX_BATCH_EVENTS - 2U) {
+            batch.add(EV_SYN, SYN_REPORT, 0);
+            (void)batch.writeTo(fd);
+            batch.count = 0;
+        }
+    }
+    if (batch.count > 0) {
+        batch.add(EV_SYN, SYN_REPORT, 0);
+        (void)batch.writeTo(fd);
+    }
 }
 
 // uinput has no battery or RGB channel (no UI_SET_BATTERY; EV_LED is single-bit),
