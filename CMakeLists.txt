@@ -3318,3 +3318,54 @@ endif()
 if(TEST test_cast_control)
     set_tests_properties(test_cast_control PROPERTIES COST 8)
 endif()
+
+# ── Clean-room GameStream / Sunshine / Apollo / Vibepollo host front end ─────
+if(TARGET satellite)
+    set(SATELLITE_GAMESTREAM_SOURCES
+        src/gamestream/gs_trust_store.cpp
+        src/gamestream/gs_pairing.cpp
+        src/gamestream/gs_mdns.cpp
+        src/gamestream/gs_http_server.cpp
+        src/gamestream/gs_rtsp_server.cpp
+        src/gamestream/gs_video_sender.cpp
+        src/gamestream/gs_audio_sender.cpp
+        src/gamestream/gs_control_server.cpp
+        src/gamestream/gs_host.cpp
+    )
+    add_library(satellite_gamestream STATIC ${SATELLITE_GAMESTREAM_SOURCES})
+    target_include_directories(satellite_gamestream PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_definitions(satellite_gamestream PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
+    satellite_test_warnings(satellite_gamestream)
+    satellite_link_opus(satellite_gamestream PUBLIC)
+    satellite_link_sodium(satellite_gamestream PUBLIC)
+    target_link_libraries(satellite_gamestream PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+    if(WIN32)
+        target_link_libraries(satellite_gamestream PUBLIC ws2_32 crypt32)
+    elseif(APPLE)
+        target_link_libraries(satellite_gamestream PUBLIC
+            "-framework CoreFoundation" "-framework Security")
+    endif()
+
+    foreach(gs_test IN ITEMS
+        test_gamestream_pairing
+        test_gamestream_http
+        test_gamestream_rtsp
+        test_gamestream_media
+        test_gamestream_control
+    )
+        add_executable(${gs_test}
+            tests/${gs_test}.cpp
+            src/net/mdns_protocol.cpp
+        )
+        if(gs_test STREQUAL "test_gamestream_http")
+            target_sources(${gs_test} PRIVATE src/net/mdns_records.cpp)
+            target_compile_definitions(${gs_test} PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
+        elseif(gs_test STREQUAL "test_gamestream_media")
+            satellite_link_opus(${gs_test})
+        endif()
+        target_include_directories(${gs_test} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries(${gs_test} PRIVATE satellite_gamestream)
+        satellite_test_target(${gs_test})
+        add_test(NAME ${gs_test} COMMAND ${gs_test})
+    endforeach()
+endif()
