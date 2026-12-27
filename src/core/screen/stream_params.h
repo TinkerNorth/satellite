@@ -4,6 +4,7 @@
 // make (docs/contract.md, "What the host picks for a stream").
 #pragma once
 
+#include "core/screen/display_strategy_policy.h"
 #include "core/screen/media_wire.h"
 #include "core/screen/shard_plan.h"
 
@@ -40,6 +41,7 @@ struct ViewerVideo {
     uint32_t maxWidth = 0;
     uint32_t maxHeight = 0;
     uint32_t maxFps = 0;
+    bool hdr10 = false;
     bool operator==(const ViewerVideo&) const = default;
 };
 
@@ -62,6 +64,10 @@ struct ViewerDescriptor {
     uint8_t maxAudioChannels = 0; // 0: it plays no sound the host can make
     bool runsAes256Gcm = false;
     ViewerLink link = ViewerLink::Wifi;
+    // Additive D-95 viewer hints (default false for pre-D-95 Protocol 6 clients).
+    bool displayHdr10 = false;
+    uint32_t displayMaxLuminanceNits = 0;
+    bool cursor = false;
     bool operator==(const ViewerDescriptor&) const = default;
 };
 
@@ -69,6 +75,7 @@ struct HostEncoder {
     VideoCodec codec = VideoCodec::H264;
     uint32_t maxWidth = 0;
     uint32_t maxHeight = 0;
+    bool hdr10 = false;
     bool operator==(const HostEncoder&) const = default;
 };
 
@@ -81,6 +88,12 @@ struct HostScreen {
     uint8_t encoderCount = 0;
     std::array<HostEncoder, MAX_ENCODERS> encoders{};
     bool hasAes = false;
+    // Additive D-95 host display/pipeline attributes (default SDR physical mirror).
+    bool hdr10 = false;
+    HdrMode hdrMode = HdrMode::Auto;
+    DisplayStrategy displayMode = DisplayStrategy::PhysicalMirror;
+    uint32_t virtualRefreshHz = 0;
+    bool cursorChannel = false;
     bool operator==(const HostScreen&) const = default;
 };
 
@@ -89,8 +102,19 @@ struct VideoParams {
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t fps = 0;
+    // Additive D-95 negotiated dynamic range & display descriptors.
+    bool hdr10 = false;
+    uint8_t bitDepth = 8;
+    DisplayStrategy displayMode = DisplayStrategy::PhysicalMirror;
+    uint32_t virtualRefreshHz = 0;
+    bool cursorChannel = false;
     bool operator==(const VideoParams&) const = default;
 };
+
+constexpr const char* hdrDynamicRangeName(bool hdr10) noexcept { return hdr10 ? "hdr10" : "sdr"; }
+constexpr const char* videoColorSpaceName(bool hdr10) noexcept {
+    return hdr10 ? "bt2020pq" : "bt709";
+}
 
 inline constexpr uint32_t AUDIO_SAMPLE_RATE = 48'000;
 inline constexpr uint32_t AUDIO_FRAME_US = 5'000;

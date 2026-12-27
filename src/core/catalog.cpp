@@ -376,9 +376,59 @@ std::vector<std::string> catalogEmulatedUsb(const std::string& slug,
     return usb;
 }
 
+namespace {
+
+JsonOut strategyOptionJson(const screen::StrategyOptionStatus& option) {
+    JsonOut j;
+    j["id"] = option.id != nullptr ? option.id : "";
+    j["supported"] = option.supported;
+    j["available"] = option.available;
+    if (option.reason == screen::StrategyReason::None) {
+        j["reason"] = nullptr;
+    } else {
+        j["reason"] = screen::strategyReasonName(option.reason);
+    }
+    return j;
+}
+
+JsonOut vdisplayDriverJson(const screen::VirtualDisplayDriverInfo& driver) {
+    JsonOut j;
+    j["id"] = screen::virtualDisplayDriverIdName(driver.id);
+    j["installed"] = driver.installed;
+    if (driver.version.empty()) {
+        j["version"] = nullptr;
+    } else {
+        j["version"] = driver.version;
+    }
+    if (driver.bundledVersion.empty()) {
+        j["bundledVersion"] = nullptr;
+    } else {
+        j["bundledVersion"] = driver.bundledVersion;
+    }
+    j["versionState"] = screen::driverVersionStateName(driver.versionState);
+    j["inDriverEncode"] = driver.inDriverEncode;
+    j["maxRefreshHz"] = driver.maxRefreshHz;
+    return j;
+}
+
+JsonOut publicDisplayJson(const screen::DisplayDescriptor& display, size_t index) {
+    JsonOut j;
+    j["id"] = display.id;
+    j["label"] = display.label.empty() ? ("Display " + std::to_string(index + 1)) : display.label;
+    j["width"] = display.width;
+    j["height"] = display.height;
+    j["refreshHz"] = display.refreshHz;
+    j["hdr10"] = display.hdr10;
+    j["primary"] = display.primary;
+    j["virtual"] = display.isVirtual;
+    return j;
+}
+
+} // namespace
+
 std::string buildHostBlockJson(const CatalogBackendTraits& traits, bool backendAvailable,
                                bool allowMouseControl, const HostMediaSupport& media,
-                               bool allowScreen) {
+                               bool allowScreen, const HostMediaCapabilities* mediaCaps) {
     // Pointer injection on platforms like Windows (SendInput) does not depend
     // on virtual gamepad bus availability; Linux uinput shares /dev/uinput.
     // macOS machid/none has mouseControlSupported == false.
@@ -407,6 +457,44 @@ std::string buildHostBlockJson(const CatalogBackendTraits& traits, bool backendA
     j["screen"]["available"] = media.screenSupported && media.screenAvailable && allowScreen;
     j["sound"]["supported"] = media.soundSupported;
     j["sound"]["available"] = media.soundSupported && media.soundAvailable && allowScreen;
+    if (mediaCaps != nullptr) {
+        const HostScreenCapabilities& sc = mediaCaps->screen;
+        j["screen"]["strategyConfigured"] = screen::displayStrategyName(sc.strategyConfigured);
+        j["screen"]["strategyActive"] = screen::displayStrategyName(sc.strategyActive);
+        JsonOut screenStrategies = JsonOut::array();
+        for (const auto& opt : sc.strategies) {
+            if (opt.id != nullptr && opt.id[0] != '\0') {
+                screenStrategies.push_back(strategyOptionJson(opt));
+            }
+        }
+        j["screen"]["strategies"] = std::move(screenStrategies);
+        j["screen"]["virtualDisplayDriver"] = vdisplayDriverJson(sc.virtualDisplayDriver);
+        j["screen"]["hdrMode"] = screen::hdrModeName(sc.hdrMode);
+        j["screen"]["hdr10Supported"] = sc.hdr10Supported;
+        j["screen"]["matchClientMode"] = sc.matchClientMode;
+        j["screen"]["refreshMultiplier"] = screen::refreshMultiplierName(sc.refreshMultiplier);
+        j["screen"]["blankPhysicalSupported"] = sc.blankPhysicalSupported;
+        j["screen"]["blankPhysicalEnabled"] = sc.blankPhysicalEnabled;
+        j["screen"]["encoderName"] = sc.encoderName;
+        j["screen"]["softwareEncoder"] = sc.softwareEncoder;
+        JsonOut displays = JsonOut::array();
+        for (size_t i = 0; i < sc.displays.size(); ++i) {
+            displays.push_back(publicDisplayJson(sc.displays[i], i));
+        }
+        j["screen"]["displays"] = std::move(displays);
+
+        const HostSoundCapabilities& ac = mediaCaps->sound;
+        j["sound"]["strategyConfigured"] = screen::soundStrategyName(ac.strategyConfigured);
+        j["sound"]["strategyActive"] = screen::soundStrategyName(ac.strategyActive);
+        JsonOut soundStrategies = JsonOut::array();
+        for (const auto& opt : ac.strategies) {
+            if (opt.id != nullptr && opt.id[0] != '\0') {
+                soundStrategies.push_back(strategyOptionJson(opt));
+            }
+        }
+        j["sound"]["strategies"] = std::move(soundStrategies);
+        j["sound"]["periodMs"] = ac.periodMs;
+    }
     return jsonDump(j);
 }
 

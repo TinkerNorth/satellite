@@ -76,10 +76,11 @@ template <typename T, size_t Capacity> class MpscQueue {
         T item{};
     };
 
-    struct Position {
+    struct alignas(QUEUE_LINE_BYTES) Position {
         std::atomic<uint64_t> value{0};
-        std::array<char, QUEUE_LINE_BYTES - sizeof(std::atomic<uint64_t>)> padding{};
+        std::array<uint8_t, QUEUE_LINE_BYTES - sizeof(std::atomic<uint64_t>)> pad_{};
     };
+    static_assert(sizeof(Position) == QUEUE_LINE_BYTES);
 
     std::array<Cell, Capacity> cells_{};
     Position enqueuePos_{};

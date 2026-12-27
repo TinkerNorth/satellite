@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "platform/linux/screen/nvenc_linux_encoder.h"
 
+#include "core/screen/bitstream_vui.h"
 #include "platform/linux/screen/dl_loader.h"
+#include "platform/linux/screen/dmabuf_fence.h"
 #include "platform/linux/screen/linux_bitstream.h"
 #include "platform/linux/screen/linux_pixel_convert.h"
 
@@ -167,12 +169,20 @@ uint32_t computeVbvBits(uint64_t bps, uint32_t fps, uint32_t maxFrameBytes) noex
         std::min<uint64_t>(chosen, static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())));
 }
 
+// NVENC AV1 codec GUID (NVENC 12.0+ Ada/Blackwell) for capability probing.
+constexpr GUID NV_ENC_CODEC_AV1_GUID_LOCAL = {
+    0x0a352289U, 0x0aa7U, 0x4759U, {0x86U, 0x2dU, 0x5dU, 0x15U, 0xcdU, 0x16U, 0xd2U, 0x54U}};
+constexpr uint32_t NVENC_LINUX_MAX_LTR_SLOTS = 3U;
+constexpr uint32_t NVENC_LINUX_LTR_MARK_INTERVAL = 10U;
+constexpr uint32_t NVENC_LINUX_LTR_MAX_REF_DISTANCE = 32U;
+
 struct NvencApi {
     using GetMaxVerFn = NVENCSTATUS(NVENCAPI*)(uint32_t*);
     using CreateInstFn = NVENCSTATUS(NVENCAPI*)(NV_ENCODE_API_FUNCTION_LIST*);
 
     GetMaxVerFn getMaxVer = nullptr;
     CreateInstFn createInstance = nullptr;
+    uint32_t maxDriverVer = 0U;
     NV_ENCODE_API_FUNCTION_LIST fns{};
     DynamicLibrary lib;
 
@@ -191,6 +201,7 @@ struct NvencApi {
             lib.close();
             return false;
         }
+        maxDriverVer = driverVer;
         const uint32_t major = driverVer >> 4U;
         const uint32_t minor = driverVer & 0xFU;
         if (major < NVENCAPI_MAJOR_VERSION ||
@@ -238,6 +249,7 @@ NvencProbeInfo probeNvencLinux() {
     openParams.apiVersion = NVENCAPI_VERSION;
     if (nv.fns.nvEncOpenEncodeSessionEx(&openParams, &enc) == NV_ENC_SUCCESS && enc != nullptr) {
         uint32_t guidCount = 0;
+        bool hasAv1 = false;
         if (nv.fns.nvEncGetEncodeGUIDCount(enc, &guidCount) == NV_ENC_SUCCESS && guidCount > 0U &&
             guidCount <= 64U) {
             std::vector<GUID> guids(guidCount);
@@ -246,6 +258,7 @@ NvencProbeInfo probeNvencLinux() {
                 for (uint32_t i = 0; i < got; i++) {
                     if (guidEquals(guids[i], NV_ENC_CODEC_H264_GUID)) info.supportsH264 = true;
                     if (guidEquals(guids[i], NV_ENC_CODEC_HEVC_GUID)) info.supportsHevc = true;
+                    if (guidEquals(guids[i], NV_ENC_CODEC_AV1_GUID_LOCAL)) hasAv1 = true;
                 }
             }
         }
@@ -265,6 +278,30 @@ NvencProbeInfo probeNvencLinux() {
                 val > 0) {
                 info.maxHeight = static_cast<uint32_t>(val);
             }
+            if (info.supportsHevc) {
+                val = 0;
+                cap.capsToQuery = NV_ENC_CAPS_SUPPORT_10BIT_ENCODE;
+                if (nv.fns.nvEncGetEncodeCaps(enc, NV_ENC_CODEC_HEVC_GUID, &cap, &val) ==
+                        NV_ENC_SUCCESS &&
+                    val != 0) {
+                    info.supportsHevcMain10 = true;
+                }
+            }
+            if (hasAv1) {
+                val = 0;
+                cap.capsToQuery = NV_ENC_CAPS_SUPPORT_10BIT_ENCODE;
+                if (nv.fns.nvEncGetEncodeCaps(enc, NV_ENC_CODEC_AV1_GUID_LOCAL, &cap, &val) ==
+                        NV_ENC_SUCCESS &&
+                    val != 0) {
+                    info.supportsAv1_10Bit = true;
+                }
+            }
+            val = 0;
+            cap.capsToQuery = NV_ENC_CAPS_NUM_MAX_LTR_FRAMES;
+            if (nv.fns.nvEncGetEncodeCaps(enc, queryGuid, &cap, &val) == NV_ENC_SUCCESS &&
+                val > 0) {
+                info.maxLtrFrames = static_cast<uint32_t>(val);
+            }
             info.available = true;
         }
         nv.fns.nvEncDestroyEncoder(enc);
@@ -283,13 +320,26 @@ struct NvencLinuxEncoder::Impl {
     NV_ENC_REGISTERED_PTR regResource = nullptr;
     NV_ENC_OUTPUT_PTR bitstreamBuf = nullptr;
 
+    struct LtrSlot {
+        bool valid = false;
+        uint32_t streamFrame = 0U;
+        uint64_t timestamp = 0ULL;
+    };
+
     PictureStart params;
     NV_ENC_INITIALIZE_PARAMS initParams;
     NV_ENC_CONFIG encConfig;
+    bool hdr10 = false;
+    bool ltrEnabled = false;
+    uint32_t ltrSlotCount = 0U;
+    uint32_t nextLtrSlot = 0U;
+    uint32_t framesSinceLtrMark = 0U;
+    std::array<LtrSlot, NVENC_LINUX_MAX_LTR_SLOTS> ltrSlots{};
     uint32_t frameIdx = 0;
     bool hasUploadedFrame = false;
 
     std::vector<uint8_t> stagingNv12;
+    std::vector<uint16_t> stagingP010;
     std::vector<uint8_t> outputBuf;
 
     Impl() noexcept {
@@ -379,6 +429,42 @@ PictureStartResult NvencLinuxEncoder::start(const PictureStart& what, uint32_t /
 
     const GUID codecGuid =
         what.video.codec == VideoCodec::Hevc ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
+    st->hdr10 = (what.video.codec == VideoCodec::Hevc) && what.video.hdr10 &&
+                (what.hdrMode != HdrMode::Sdr);
+    if (st->hdr10) {
+        NV_ENC_CAPS_PARAM cap{};
+        cap.version = NV_ENC_CAPS_PARAM_VER;
+        cap.capsToQuery = NV_ENC_CAPS_SUPPORT_10BIT_ENCODE;
+        int cap10 = 0;
+        if (st->nv.fns.nvEncGetEncodeCaps(st->encoder, codecGuid, &cap, &cap10) != NV_ENC_SUCCESS ||
+            cap10 == 0) {
+            st->cleanup();
+            res.detail = "NVIDIA GPU does not support 10-bit HEVC Main10 encoding.";
+            return res;
+        }
+    }
+
+    {
+        NV_ENC_CAPS_PARAM ltrCap{};
+        ltrCap.version = NV_ENC_CAPS_PARAM_VER;
+        ltrCap.capsToQuery = NV_ENC_CAPS_NUM_MAX_LTR_FRAMES;
+        int maxLtr = 0;
+        if (st->nv.fns.nvEncGetEncodeCaps(st->encoder, codecGuid, &ltrCap, &maxLtr) ==
+                NV_ENC_SUCCESS &&
+            maxLtr >= 2 && st->nv.fns.nvEncInvalidateRefFrames != nullptr) {
+            st->ltrEnabled = true;
+            st->ltrSlotCount =
+                std::min<uint32_t>(static_cast<uint32_t>(maxLtr), NVENC_LINUX_MAX_LTR_SLOTS);
+        }
+    }
+
+    const uint32_t fps = std::max(what.video.fps, 1U);
+    const uint64_t pixelsPerSec = static_cast<uint64_t>(what.video.width) *
+                                  static_cast<uint64_t>(what.video.height) *
+                                  static_cast<uint64_t>(fps);
+    const bool dualStripEncode =
+        (st->nv.maxDriverVer >= ((12U << 4U) | 2U)) && (pixelsPerSec >= 950'000'000ULL);
+
     NV_ENC_PRESET_CONFIG presetCfg;
     std::memset(&presetCfg, 0, sizeof(presetCfg));
     presetCfg.version = NV_ENC_PRESET_CONFIG_VER;
@@ -407,7 +493,6 @@ PictureStartResult NvencLinuxEncoder::start(const PictureStart& what, uint32_t /
     st->encConfig.frameFieldMode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
 
     const uint32_t bps = clampBitrate32(what.bitsPerSecond);
-    const uint32_t fps = std::max(what.video.fps, 1U);
     const uint32_t vbvBits = computeVbvBits(bps, fps, what.maxFrameBytes);
     st->encConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
     st->encConfig.rcParams.averageBitRate = bps;
@@ -425,15 +510,20 @@ PictureStartResult NvencLinuxEncoder::start(const PictureStart& what, uint32_t /
         st->encConfig.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
         auto& h = st->encConfig.encodeCodecConfig.h264Config;
         h.idrPeriod = NVENC_INFINITE_GOPLENGTH;
-        h.maxNumRefFrames = 1;
+        h.maxNumRefFrames = st->ltrEnabled ? 5U : 1U;
+        if (st->ltrEnabled) {
+            h.enableLTR = 1U;
+            h.ltrTrustMode = 0U;
+            h.ltrNumFrames = st->ltrSlotCount;
+        }
         h.repeatSPSPPS = 1;
         h.disableSPSPPS = 0;
         h.enableFillerDataInsertion = 0;
         h.outputPictureTimingSEI = 0;
         h.outputBufferingPeriodSEI = 0;
         h.outputAUD = 0;
-        h.sliceMode = 0;
-        h.sliceModeData = 0;
+        h.sliceMode = dualStripEncode ? 3U : 0U;
+        h.sliceModeData = dualStripEncode ? 2U : 0U;
         h.chromaFormatIDC = 1;
         h.h264VUIParameters.videoSignalTypePresentFlag = 1;
         h.h264VUIParameters.videoFormat = 5;
@@ -447,27 +537,35 @@ PictureStartResult NvencLinuxEncoder::start(const PictureStart& what, uint32_t /
         h.h264VUIParameters.chromaSampleLocationBot = 0;
         h.h264VUIParameters.bitstreamRestrictionFlag = 1;
     } else {
-        st->encConfig.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
+        st->encConfig.profileGUID =
+            st->hdr10 ? NV_ENC_HEVC_PROFILE_MAIN10_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
         auto& h = st->encConfig.encodeCodecConfig.hevcConfig;
         h.idrPeriod = NVENC_INFINITE_GOPLENGTH;
-        h.maxNumRefFramesInDPB = 1;
+        h.maxNumRefFramesInDPB = st->ltrEnabled ? 5U : 1U;
+        if (st->ltrEnabled) {
+            h.enableLTR = 1U;
+            h.ltrTrustMode = 0U;
+            h.ltrNumFrames = st->ltrSlotCount;
+        }
         h.repeatSPSPPS = 1;
         h.disableSPSPPS = 0;
         h.enableFillerDataInsertion = 0;
         h.outputPictureTimingSEI = 0;
         h.outputBufferingPeriodSEI = 0;
         h.outputAUD = 0;
-        h.sliceMode = 0;
-        h.sliceModeData = 0;
+        h.sliceMode = dualStripEncode ? 3U : 0U;
+        h.sliceModeData = dualStripEncode ? 2U : 0U;
         h.chromaFormatIDC = 1;
-        h.pixelBitDepthMinus8 = 0;
+        h.pixelBitDepthMinus8 = st->hdr10 ? 2U : 0U;
         h.hevcVUIParameters.videoSignalTypePresentFlag = 1;
         h.hevcVUIParameters.videoFormat = 5;
         h.hevcVUIParameters.videoFullRangeFlag = 0;
         h.hevcVUIParameters.colourDescriptionPresentFlag = 1;
-        h.hevcVUIParameters.colourPrimaries = 1;
-        h.hevcVUIParameters.transferCharacteristics = 1;
-        h.hevcVUIParameters.colourMatrix = 1;
+        h.hevcVUIParameters.colourPrimaries =
+            st->hdr10 ? VUI_COLOUR_BT2020_PRIMARIES : VUI_COLOUR_BT709;
+        h.hevcVUIParameters.transferCharacteristics =
+            st->hdr10 ? VUI_TRANSFER_PQ_ST2084 : VUI_COLOUR_BT709;
+        h.hevcVUIParameters.colourMatrix = st->hdr10 ? VUI_MATRIX_BT2020_NCL : VUI_COLOUR_BT709;
         h.hevcVUIParameters.chromaSampleLocationFlag = 1;
         h.hevcVUIParameters.chromaSampleLocationTop = 0;
         h.hevcVUIParameters.chromaSampleLocationBot = 0;
@@ -499,11 +597,12 @@ PictureStartResult NvencLinuxEncoder::start(const PictureStart& what, uint32_t /
         return res;
     }
 
-    const size_t heightNv12 = static_cast<size_t>(what.video.height) * 3U / 2U;
-    if (st->cuda.memAllocPitch(&st->devNv12, &st->devPitch, what.video.width, heightNv12, 16U) !=
+    const size_t rowBytes = static_cast<size_t>(what.video.width) * (st->hdr10 ? 2U : 1U);
+    const size_t heightYuv = static_cast<size_t>(what.video.height) * 3U / 2U;
+    if (st->cuda.memAllocPitch(&st->devNv12, &st->devPitch, rowBytes, heightYuv, 16U) !=
         CUDA_SUCCESS) {
         st->cleanup();
-        res.detail = "cuMemAllocPitch for NV12 surface failed.";
+        res.detail = "cuMemAllocPitch for YUV surface failed.";
         return res;
     }
 
@@ -514,7 +613,7 @@ PictureStartResult NvencLinuxEncoder::start(const PictureStart& what, uint32_t /
     reg.height = what.video.height;
     reg.pitch = static_cast<uint32_t>(st->devPitch);
     reg.resourceToRegister = reinterpret_cast<void*>(st->devNv12);
-    reg.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
+    reg.bufferFormat = st->hdr10 ? NV_ENC_BUFFER_FORMAT_YUV420_10BIT : NV_ENC_BUFFER_FORMAT_NV12;
     reg.bufferUsage = NV_ENC_INPUT_IMAGE;
     if (st->nv.fns.nvEncRegisterResource(st->encoder, &reg) != NV_ENC_SUCCESS) {
         st->cleanup();
@@ -532,7 +631,11 @@ PictureStartResult NvencLinuxEncoder::start(const PictureStart& what, uint32_t /
     }
     st->bitstreamBuf = bs.bitstreamBuffer;
     st->params = what;
-    st->stagingNv12.resize(size_t{what.video.width} * what.video.height * 3U / 2U);
+    if (st->hdr10) {
+        st->stagingP010.resize(size_t{what.video.width} * what.video.height * 3U / 2U);
+    } else {
+        st->stagingNv12.resize(size_t{what.video.width} * what.video.height * 3U / 2U);
+    }
     st->outputBuf.reserve(std::min<uint32_t>(what.maxFrameBytes, 2U * 1024U * 1024U));
 
     CUcontext popped = nullptr;
@@ -561,15 +664,47 @@ LinuxEncodeResult NvencLinuxEncoder::encode(const LinuxEncodeRequest& req) {
 
     const uint32_t w = impl_->params.video.width;
     const uint32_t h = impl_->params.video.height;
+    const uint32_t expectedDmaFourCc = impl_->hdr10 ? FOURCC_P010 : FOURCC_NV12;
+    const size_t rowBytes = static_cast<size_t>(w) * (impl_->hdr10 ? 2U : 1U);
 
-    // Upload only when frame changed; `Again` re-encodes the last GPU NV12 surface.
+    // Handle LTR repair orders by re-anchoring on the confirmed reference frame.
+    uint32_t repairLtrBitmap = 0U;
+    if (req.order.kind == PictureOrderKind::Repair) {
+        if (!impl_->ltrEnabled || req.order.refFrame == 0U) {
+            popCtx();
+            out.status = LinuxEncodeStatus::Cannot;
+            return out;
+        }
+        bool foundRef = false;
+        uint64_t refTs = 0ULL;
+        for (uint32_t slotIdx = 0U; slotIdx < impl_->ltrSlotCount; ++slotIdx) {
+            const auto& slot = impl_->ltrSlots[slotIdx];
+            if (slot.valid && slot.streamFrame == req.order.refFrame) {
+                foundRef = true;
+                refTs = slot.timestamp;
+                repairLtrBitmap = (1U << slotIdx);
+                break;
+            }
+        }
+        if (!foundRef) {
+            popCtx();
+            out.status = LinuxEncodeStatus::Cannot;
+            return out;
+        }
+        for (uint64_t ts = refTs + 1ULL; ts < impl_->frameIdx; ++ts) {
+            static_cast<void>(impl_->nv.fns.nvEncInvalidateRefFrames(impl_->encoder, ts));
+        }
+    }
+
+    // Upload only when frame changed; `Again` re-encodes the last GPU NV12/P010 surface.
     if (!req.stillAgain || !impl_->hasUploadedFrame) {
         bool uploaded = false;
-        if (req.frame.isDmaBuf && req.frame.drmFormat == FOURCC_NV12 &&
+        if (req.frame.isDmaBuf && req.frame.drmFormat == expectedDmaFourCc &&
             req.frame.drmModifier == DRM_MODIFIER_LINEAR && req.frame.width == w &&
             req.frame.height == h && impl_->cuda.importExtMem != nullptr &&
             impl_->cuda.extMemGetBuf != nullptr && impl_->cuda.destroyExtMem != nullptr &&
             req.frame.dmaBufFd[0] >= 0) {
+            static_cast<void>(synchronizeDmaBufForRead(req.frame.dmaBufFd[0]));
             const int dupFd = ::fcntl(req.frame.dmaBufFd[0], F_DUPFD_CLOEXEC, 0);
             if (dupFd >= 0) {
                 CUDA_EXTERNAL_MEMORY_HANDLE_DESC hd{};
@@ -590,13 +725,13 @@ LinuxEncodeResult NvencLinuxEncoder::encode(const LinuxEncodeRequest& req) {
                         cp.dstMemoryType = CU_MEMORYTYPE_DEVICE;
                         cp.dstDevice = impl_->devNv12;
                         cp.dstPitch = impl_->devPitch;
-                        cp.widthInBytes = w;
+                        cp.widthInBytes = rowBytes;
                         cp.height = size_t{h} * 3U / 2U;
                         uploaded = impl_->cuda.memcpy2D(&cp) == CUDA_SUCCESS;
                     }
                     impl_->cuda.destroyExtMem(extMem);
                 } else {
-                    ::close(dupFd);
+                    static_cast<void>(::close(dupFd));
                 }
             }
         }
@@ -606,24 +741,41 @@ LinuxEncodeResult NvencLinuxEncoder::encode(const LinuxEncodeRequest& req) {
                 out.status = LinuxEncodeStatus::Failed;
                 return out;
             }
-            const size_t ySize = size_t{w} * h;
+            const size_t yCount = size_t{w} * h;
             const PixelSource ps{req.frame.data,   req.frame.dataSize, req.frame.width,
                                  req.frame.height, req.frame.stride,   req.frame.drmFormat};
-            const Nv12Dest dst{
-                impl_->stagingNv12.data(), w, impl_->stagingNv12.data() + ySize, w, w, h};
-            if (!convertToNv12Bt709(ps, dst)) {
-                popCtx();
-                out.status = LinuxEncodeStatus::Failed;
-                return out;
+            const void* hostPtr = nullptr;
+            if (impl_->hdr10) {
+                const P010Dest dst{impl_->stagingP010.data(),
+                                   w * 2U,
+                                   impl_->stagingP010.data() + yCount,
+                                   w * 2U,
+                                   w,
+                                   h};
+                if (!convertToP010Bt2020Pq(ps, dst)) {
+                    popCtx();
+                    out.status = LinuxEncodeStatus::Failed;
+                    return out;
+                }
+                hostPtr = impl_->stagingP010.data();
+            } else {
+                const Nv12Dest dst{
+                    impl_->stagingNv12.data(), w, impl_->stagingNv12.data() + yCount, w, w, h};
+                if (!convertToNv12Bt709(ps, dst)) {
+                    popCtx();
+                    out.status = LinuxEncodeStatus::Failed;
+                    return out;
+                }
+                hostPtr = impl_->stagingNv12.data();
             }
             CUDA_MEMCPY2D cp{};
             cp.srcMemoryType = CU_MEMORYTYPE_HOST;
-            cp.srcHost = impl_->stagingNv12.data();
-            cp.srcPitch = w;
+            cp.srcHost = hostPtr;
+            cp.srcPitch = rowBytes;
             cp.dstMemoryType = CU_MEMORYTYPE_DEVICE;
             cp.dstDevice = impl_->devNv12;
             cp.dstPitch = impl_->devPitch;
-            cp.widthInBytes = w;
+            cp.widthInBytes = rowBytes;
             cp.height = size_t{h} * 3U / 2U;
             if (impl_->cuda.memcpy2D(&cp) != CUDA_SUCCESS) {
                 popCtx();
@@ -655,13 +807,51 @@ LinuxEncodeResult NvencLinuxEncoder::encode(const LinuxEncodeRequest& req) {
     pic.outputBitstream = impl_->bitstreamBuf;
     pic.bufferFmt = map.mappedBufferFmt;
     pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
-    pic.frameIdx = impl_->frameIdx;
-    pic.inputTimeStamp = impl_->frameIdx;
+    const uint32_t thisTs = impl_->frameIdx;
+    pic.frameIdx = thisTs;
+    pic.inputTimeStamp = thisTs;
     pic.inputDuration = 1;
     ++impl_->frameIdx;
     pic.pictureType = req.keyframe ? NV_ENC_PIC_TYPE_IDR : NV_ENC_PIC_TYPE_P;
     if (req.keyframe) {
         pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
+        impl_->ltrSlots = {};
+        impl_->nextLtrSlot = 0U;
+        impl_->framesSinceLtrMark = 0U;
+    }
+
+    bool markThisLtr = false;
+    uint32_t markSlot = 0U;
+    if (impl_->ltrEnabled && !req.stillAgain) {
+        if (req.keyframe || impl_->framesSinceLtrMark >= NVENC_LINUX_LTR_MARK_INTERVAL) {
+            markThisLtr = true;
+            markSlot = impl_->nextLtrSlot % impl_->ltrSlotCount;
+            impl_->nextLtrSlot = (markSlot + 1U) % impl_->ltrSlotCount;
+            impl_->framesSinceLtrMark = 0U;
+        } else {
+            ++impl_->framesSinceLtrMark;
+        }
+        if (impl_->params.video.codec == VideoCodec::H264) {
+            auto& h264Pic = pic.codecPicParams.h264PicParams;
+            if (markThisLtr) {
+                h264Pic.ltrMarkFrame = 1U;
+                h264Pic.ltrMarkFrameIdx = markSlot;
+            }
+            if (repairLtrBitmap != 0U) {
+                h264Pic.ltrUseFrames = 1U;
+                h264Pic.ltrUseFrameBitmap = repairLtrBitmap;
+            }
+        } else {
+            auto& hevcPic = pic.codecPicParams.hevcPicParams;
+            if (markThisLtr) {
+                hevcPic.ltrMarkFrame = 1U;
+                hevcPic.ltrMarkFrameIdx = markSlot;
+            }
+            if (repairLtrBitmap != 0U) {
+                hevcPic.ltrUseFrames = 1U;
+                hevcPic.ltrUseFrameBitmap = repairLtrBitmap;
+            }
+        }
     }
 
     const NVENCSTATUS encSt = impl_->nv.fns.nvEncEncodePicture(impl_->encoder, &pic);
@@ -672,6 +862,7 @@ LinuxEncodeResult NvencLinuxEncoder::encode(const LinuxEncodeRequest& req) {
         out.code = static_cast<int64_t>(encSt);
         return out;
     }
+    if (markThisLtr) { impl_->ltrSlots[markSlot] = {true, req.order.frame, thisTs}; }
 
     NV_ENC_LOCK_BITSTREAM lock;
     std::memset(&lock, 0, sizeof(lock));
@@ -687,8 +878,13 @@ LinuxEncodeResult NvencLinuxEncoder::encode(const LinuxEncodeRequest& req) {
 
     const std::span<const uint8_t> raw(static_cast<const uint8_t*>(lock.bitstreamBufferPtr),
                                        lock.bitstreamSizeInBytes);
-    const bool sanitized =
-        !raw.empty() && sanitizeAnnexB(impl_->params.video.codec, raw, impl_->outputBuf);
+    const ColorProfile profile =
+        impl_->hdr10 ? ColorProfile::Hdr10PqBt2020Limited : ColorProfile::SdrBt709Limited;
+    const std::optional<Hdr10MasteringMetadata> seiMeta =
+        impl_->hdr10 ? std::optional<Hdr10MasteringMetadata>{Hdr10MasteringMetadata{}}
+                     : std::nullopt;
+    const bool sanitized = !raw.empty() && sanitizeAnnexB(impl_->params.video.codec, raw,
+                                                          impl_->outputBuf, profile, seiMeta);
     impl_->nv.fns.nvEncUnlockBitstream(impl_->encoder, impl_->bitstreamBuf);
     popCtx();
 
@@ -699,6 +895,10 @@ LinuxEncodeResult NvencLinuxEncoder::encode(const LinuxEncodeRequest& req) {
     out.status = LinuxEncodeStatus::Ok;
     out.annexB = impl_->outputBuf;
     return out;
+}
+
+uint32_t NvencLinuxEncoder::maxReferenceDistance() const noexcept {
+    return (impl_ && impl_->ltrEnabled) ? NVENC_LINUX_LTR_MAX_REF_DISTANCE : 1U;
 }
 
 bool NvencLinuxEncoder::reconfigureBitrate(uint64_t bitsPerSecond) {

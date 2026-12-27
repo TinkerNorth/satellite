@@ -50,6 +50,11 @@ class MicWorker {
     void publish();
     void noteRejected();
     MicCounts counts() const;
+    // Cold-path hook (called on Topology before publishing a plugged pad):
+    // stages a pre-allocated Opus decoder for `serial` so the Mic hot thread
+    // never heap-allocates on the first packet.
+    void stageDecoder(uint32_t serial, std::unique_ptr<IAudioDecoder> decoder) noexcept;
+    void clearStagedDecoder(uint32_t serial) noexcept;
 
 #ifdef SATELLITE_BUILD_TESTS
     bool drainForTest();
@@ -102,6 +107,7 @@ class MicWorker {
     uint64_t packetsAtLastDrain_ = 0;
 #endif
     std::array<Pad, MAX_BACKEND_CONTROLLERS + 1> pads_{};
+    std::array<std::atomic<IAudioDecoder*>, MAX_BACKEND_CONTROLLERS + 1> stagedDecoders_{};
     std::array<Session, MAX_SESSIONS> sessions_{};
     std::thread thread_;
 };

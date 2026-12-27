@@ -483,6 +483,56 @@ static void test_last_check_epoch_64bit() {
     EXPECT_EQ(direct.lastCheckEpoch, (int64_t)5000000000LL);
 }
 
+static void test_d95_screen_strategy_fields() {
+    TEST("D-95 screen strategy fields: backward-compatible defaults, round-trip, and strict enum "
+         "validation");
+    const Config defaults;
+    EXPECT_EQ(defaults.screenDisplayStrategy, std::string("auto"));
+    EXPECT(defaults.screenMatchClientMode);
+    EXPECT_EQ(defaults.screenRefreshMultiplier, std::string("2x"));
+    EXPECT(!defaults.screenBlankPhysicalMonitors);
+    EXPECT_EQ(defaults.screenHdrMode, std::string("auto"));
+    EXPECT(defaults.screenPhysicalDisplayId.empty());
+    EXPECT_EQ(defaults.screenSoundStrategy, std::string("auto"));
+
+    Config legacy;
+    parseConfigInto(R"({"udpPort":9876,"allowScreen":true})", legacy);
+    EXPECT_EQ(legacy.screenDisplayStrategy, std::string("auto"));
+    EXPECT(legacy.screenMatchClientMode);
+    EXPECT_EQ(legacy.screenRefreshMultiplier, std::string("2x"));
+    EXPECT(!legacy.screenBlankPhysicalMonitors);
+    EXPECT_EQ(legacy.screenHdrMode, std::string("auto"));
+    EXPECT(legacy.screenPhysicalDisplayId.empty());
+    EXPECT_EQ(legacy.screenSoundStrategy, std::string("auto"));
+
+    Config custom;
+    custom.screenDisplayStrategy = "virtual_driver_encode";
+    custom.screenMatchClientMode = false;
+    custom.screenRefreshMultiplier = "4x";
+    custom.screenBlankPhysicalMonitors = true;
+    custom.screenHdrMode = "hdr10";
+    custom.screenPhysicalDisplayId = "DISPLAY2";
+    custom.screenSoundStrategy = "virtual_sink";
+    Config back;
+    parseConfigInto(serializeConfig(custom), back);
+    EXPECT_EQ(back.screenDisplayStrategy, custom.screenDisplayStrategy);
+    EXPECT_EQ(back.screenMatchClientMode, custom.screenMatchClientMode);
+    EXPECT_EQ(back.screenRefreshMultiplier, custom.screenRefreshMultiplier);
+    EXPECT_EQ(back.screenBlankPhysicalMonitors, custom.screenBlankPhysicalMonitors);
+    EXPECT_EQ(back.screenHdrMode, custom.screenHdrMode);
+    EXPECT_EQ(back.screenPhysicalDisplayId, custom.screenPhysicalDisplayId);
+    EXPECT_EQ(back.screenSoundStrategy, custom.screenSoundStrategy);
+
+    Config invalid;
+    parseConfigInto(R"({"screenDisplayStrategy":"bogus","screenRefreshMultiplier":"99x",)"
+                    R"("screenHdrMode":"vivid","screenSoundStrategy":"unknown"})",
+                    invalid);
+    EXPECT_EQ(invalid.screenDisplayStrategy, std::string("auto"));
+    EXPECT_EQ(invalid.screenRefreshMultiplier, std::string("2x"));
+    EXPECT_EQ(invalid.screenHdrMode, std::string("auto"));
+    EXPECT_EQ(invalid.screenSoundStrategy, std::string("auto"));
+}
+
 int main() {
     return satellite::test::runMain("config_json", [] {
         test_full_round_trip();
@@ -501,5 +551,6 @@ int main() {
         test_allow_screen_default_and_persistence();
         test_screen_restore_token_default_and_persistence();
         test_screen_port_loads_and_settles();
+        test_d95_screen_strategy_fields();
     });
 }

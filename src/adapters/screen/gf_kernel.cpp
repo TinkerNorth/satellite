@@ -4,6 +4,7 @@
 #include <sodium.h>
 
 #include <array>
+#include <cstddef>
 
 #if defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC))
 #define GF_KERNEL_X86 1
@@ -49,12 +50,19 @@ void multiplyAddSsse3(uint8_t* out, const uint8_t* in, size_t bytes, uint8_t coe
 
 GF_KERNEL_TARGET("avx2")
 void multiplyAddAvx2(uint8_t* out, const uint8_t* in, size_t bytes, uint8_t coefficient) noexcept {
+    static_assert(sizeof(GfNibbleTable) == sizeof(__m256i) && offsetof(GfNibbleTable, low) == 0 &&
+                  offsetof(GfNibbleTable, high) == GF_NIBBLES);
     constexpr size_t STEP = sizeof(__m256i);
+    constexpr int BROADCAST_LOW_LANE = 0x00;
+    constexpr int BROADCAST_HIGH_LANE = 0x11;
     const GfNibbleTable& table = GF_NIBBLE_TABLES[coefficient];
-    const __m256i low = _mm256_broadcastsi128_si256(
-        _mm_loadu_si128(reinterpret_cast<const __m128i*>(table.low.data())));
-    const __m256i high = _mm256_broadcastsi128_si256(
-        _mm_loadu_si128(reinterpret_cast<const __m128i*>(table.high.data())));
+    // Load both 16-byte tables in a single VEX-256 load and broadcast each half without legacy
+    // SSE loads, then execute vzeroupper before returning to baseline-SSE2 callers. MSVC builds
+    // without /arch:AVX2 do not insert vzeroupper automatically, which leaves upper YMM halves
+    // dirty and triggers an ~18x AVX-to-SSE transition stall on Intel CPUs.
+    const __m256i both = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&table));
+    const __m256i low = _mm256_permute2x128_si256(both, both, BROADCAST_LOW_LANE);
+    const __m256i high = _mm256_permute2x128_si256(both, both, BROADCAST_HIGH_LANE);
     const __m256i nibble = _mm256_set1_epi8(0x0F);
     size_t i = 0;
     for (; i + STEP <= bytes; i += STEP) {
@@ -66,7 +74,8 @@ void multiplyAddAvx2(uint8_t* out, const uint8_t* in, size_t bytes, uint8_t coef
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i),
                             _mm256_xor_si256(sum, _mm256_xor_si256(lowPart, highPart)));
     }
-    gfMultiplyAddScalar(out + i, in + i, bytes - i, coefficient);
+    _mm256_zeroupper();
+    if (i < bytes) multiplyAddSsse3(out + i, in + i, bytes - i, coefficient);
 }
 
 #elif defined(GF_KERNEL_NEON)

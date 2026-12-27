@@ -34,6 +34,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -127,10 +128,12 @@ class HidMaestroAdapter : public IGamepadPort {
         watchPolicyOverride_ = policy;
     }
     satellite::hidmaestro::WriteGate gateForTest(uint32_t serial) const {
-        return io_[serial].gate.load();
+        return io_[serial].gate.load(std::memory_order_acquire);
     }
-    std::atomic_flag& inputBusyForTest(uint32_t serial) { return io_[serial].inputBusy; }
-    std::atomic_flag& micBusyForTest(uint32_t serial) { return io_[serial].micBusy; }
+    std::atomic<uint32_t>& inputInFlightForTest(uint32_t serial) {
+        return io_[serial].inputInFlight;
+    }
+    std::atomic<uint32_t>& micInFlightForTest(uint32_t serial) { return io_[serial].micInFlight; }
 #endif
 
   private:
@@ -224,16 +227,40 @@ class HidMaestroAdapter : public IGamepadPort {
         std::atomic<satellite::hidmaestro::WriteGate> micGate{
             satellite::hidmaestro::WriteGate::Open};
 
+        // Lock-free seqlock snapshot of the latest Receive-packed frame so
+        // Maintenance's 100 ms Sony idle refresh never reads or mutates
+        // Receive-owned ds4/ds5/switchInput state and Receive never spin-waits.
+        struct PublishedFrame {
+            std::atomic<uint64_t> seq{0};
+            uint8_t payload[satellite::hidmaestro::INPUT_DATA_CAPACITY]{};
+            uint8_t gip[satellite::hidmaestro::INPUT_GIP_LENGTH]{};
+            uint16_t len = 0;
+            int64_t submitTicks = 0;
+        };
+        PublishedFrame latestFrame{};
+        // Maintenance-only idle bump tracking (never touched by Receive).
+        uint64_t idleBaseSeq = 0;
+        uint32_t idleBumpCount = 0;
+        int64_t idleLastTicks = 0;
+
         // Atomic so isDevicePlugged can read without data races; written under
         // busMtx_ (plugin/unplug).
         std::atomic<bool> plugged{false};
         // Any audio view mapped at publish: the composite persona.
         std::atomic<bool> audioPersona{false};
-        std::atomic_flag inputBusy = ATOMIC_FLAG_INIT;
-        std::atomic_flag micBusy = ATOMIC_FLAG_INIT;
-        // What the version section allows, changed only while inputBusy and
-        // micBusy are both held: input is written while Open, held while the
-        // driver's half is still to come, and a Refused pad is inert both ways.
+        // Wait-free in-flight counters on Receive and Mic.
+        std::atomic<uint32_t> inputInFlight{0};
+        std::atomic<uint32_t> micInFlight{0};
+        // Wait-free try-only owner flag for slot.inputView writes (0=Free,
+        // 1=Receive, 2=Maintenance) paired with pendingReceiveWrites and
+        // idleRefreshRequested so Receive never spins on Maintenance and every
+        // submitReport / due idle tick lands cleanly with zero torn frames.
+        std::atomic<uint32_t> viewOwner{0};
+        std::atomic<uint32_t> pendingReceiveWrites{0};
+        std::atomic<bool> idleRefreshRequested{false};
+        std::atomic<int64_t> lastSonySubmitTicks{0};
+        // What the version section allows: input is written while Open, held
+        // while the driver's half is still to come, and a Refused pad is inert.
         std::atomic<satellite::hidmaestro::WriteGate> gate{satellite::hidmaestro::WriteGate::Open};
     };
 
@@ -263,13 +290,18 @@ class HidMaestroAdapter : public IGamepadPort {
     LightbarCallback lightbarCb_;
     TriggerEffectsCallback triggerEffectsCb_;
     PlayerLedsCallback playerLedsCb_;
-    SpeakerAudioCallback speakerAudioCb_;
-    HapticAudioCallback hapticAudioCb_;
     MicLedCallback micLedCb_;
-    // Bumped under busMtx_ whenever a callback changes so outputLoop/audioLoop
-    // reuse cached thread-local copies with zero mutex locks in steady state.
+    // Lock-free immutable callback nodes for AudioWorker (0 locks on audioLoop);
+    // owned nodes remain alive until ~HidMaestroAdapter() after workers join.
+    struct AudioCbNode {
+        SpeakerAudioCallback cb;
+    };
+    std::vector<std::unique_ptr<AudioCbNode>> ownedAudioCbs_;
+    std::atomic<const AudioCbNode*> speakerCbPtr_{nullptr};
+    std::atomic<const AudioCbNode*> hapticCbPtr_{nullptr};
+    // Bumped under busMtx_ whenever an output callback changes so outputLoop
+    // reuses cached thread-local copies with zero mutex locks in steady state.
     std::atomic<uint64_t> outputCbGen_{1};
-    std::atomic<uint64_t> audioCbGen_{1};
 
     RelMouseButtonState relMouseBtns_;
 
@@ -292,7 +324,8 @@ class HidMaestroAdapter : public IGamepadPort {
                                      TriggerEffectsReport& triggerEffects);
     void startAudioWorker(uint32_t serial, AudioLane lane); // caller holds busMtx_
     void stopAudioWorker(uint32_t serial, AudioLane lane);  // caller holds busMtx_
-    void audioLoop(uint32_t serial, AudioLane lane, HANDLE cancel, uint32_t lastSeq);
+    void audioLoop(uint32_t serial, AudioLane lane, const uint8_t* view, HANDLE doorbell,
+                   int rateHz, HANDLE cancel, uint32_t lastSeq);
     std::unordered_map<uint32_t, OutputWorker>& audioWorkers(AudioLane lane) {
         return lane == AudioLane::Speaker ? speakerWorkers_ : hapticWorkers_;
     }
@@ -303,8 +336,14 @@ class HidMaestroAdapter : public IGamepadPort {
     void attachAudioLocked(IoSlot& slot, const satellite::hidmaestro::ProvisionResult& r);
 
     // Advance the Sony free-running clocks from wall time, pack the slot's
-    // merged state for its identity, and publish the frame.
+    // merged state for its identity, publish to latestFrame, and wait-free drain.
     bool packAndWrite(IoSlot& slot);
+    // Wait-free try-only drain of pending writes into slot.inputView (zero spin).
+    bool drainPendingWritesWaitFree(IoSlot& slot, uint32_t ownerTag);
+    static void waitSlotQuiescent(const IoSlot& slot) noexcept;
+    static bool readLatestFrameSnapshot(const IoSlot& slot, uint8_t* outPayload, uint8_t* outGip,
+                                        uint16_t& outLen, int64_t& outSubmitTicks,
+                                        uint64_t& outSeq) noexcept;
     // The slot's merged state packed as its identity's report into slot.payload,
     // and into slot.gip for a pad with an XUSB companion: the report's length.
     uint16_t packFrame(IoSlot& slot);

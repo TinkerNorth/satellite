@@ -248,6 +248,19 @@ class IClientPort {
     virtual void sendRumble(const Connection& conn, uint8_t ctrlIdx,
                             const RumbleReport& report) = 0;
 
+    // Lock-free hot-path rumble send using a SessionEndpoint (used by
+    // AudioWorker when reducing haptic audio without locking service.state).
+    // Default constructs a stack Connection and forwards to sendRumble so mock
+    // ports in tests keep working without overriding.
+    virtual void sendRumbleEndpoint(const SessionEndpoint& to, uint8_t ctrlIdx,
+                                    const RumbleReport& report) {
+        Connection tmp;
+        tmp.token = to.token;
+        std::memcpy(tmp.sessionKey, to.key, CRYPTO_KEY_SIZE);
+        tmp.hot = to.slot;
+        sendRumble(tmp, ctrlIdx, report);
+    }
+
     // Lightbar (0x000D), payload: ctrlIdx u8, r/g/b u8x3.
     virtual void sendLightbar(const Connection& conn, uint8_t ctrlIdx, uint8_t r, uint8_t g,
                               uint8_t b) = 0;

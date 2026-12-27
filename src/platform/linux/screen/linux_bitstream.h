@@ -9,9 +9,11 @@
 //     for VA-API packed header submission.
 #pragma once
 
+#include "core/screen/bitstream_vui.h"
 #include "core/screen/stream_params.h"
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -26,14 +28,20 @@ struct PackedHeaderParams {
     uint32_t maxRefFrames = 1;
     uint8_t initQp = 26;
     bool cabac = true;
+    bool hdr10 = false; // HEVC Main10 (10-bit BT.2020 PQ limited)
 };
 
 // Rewrites an Annex-B access unit into `out` (reusing its capacity without
-// reallocating once warm): strips filler NALUs and patches every base-layer SPS
-// to declare zero picture reordering and bounded DPB buffering.
+// reallocating once warm): strips filler NALUs, patches every base-layer SPS
+// to declare zero picture reordering and bounded DPB buffering (matching
+// `colorProfile`), and injects HEVC Mastering Display / Content Light Level
+// SEI 137/144 when `colorProfile == ColorProfile::Hdr10PqBt2020Limited` and
+// `hdr10Metadata` is supplied.
 // Returns true if output was written cleanly; on malformed input still copies
 // surviving non-filler NALUs safely.
-bool sanitizeAnnexB(VideoCodec codec, std::span<const uint8_t> annexB, std::vector<uint8_t>& out);
+bool sanitizeAnnexB(VideoCodec codec, std::span<const uint8_t> annexB, std::vector<uint8_t>& out,
+                    ColorProfile colorProfile = ColorProfile::SdrBt709Limited,
+                    std::optional<Hdr10MasteringMetadata> hdr10Metadata = std::nullopt);
 
 // Builds Annex-B (00 00 00 01 prefixed) low-latency parameter sets for VA-API
 // packed headers, declaring BT.709 limited-range color and zero reordering.

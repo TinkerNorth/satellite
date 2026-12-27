@@ -3,6 +3,7 @@
 
 #include "core/bits.h"
 #include "core/byte_order.h"
+#include "core/screen/win_color_math.h"
 
 #include <algorithm>
 #include <cstring>
@@ -187,7 +188,139 @@ bool scaleNv12ToI420(const PixelSource& src, const I420Dest& dst) noexcept {
     return true;
 }
 
+RgbFloat readRgbFloatPixel(const uint8_t* p, uint32_t drmFormat) noexcept {
+    constexpr float INV_255 = 1.0F / 255.0F;
+    constexpr float INV_1023 = 1.0F / 1023.0F;
+    switch (drmFormat) {
+    case FOURCC_XRGB2101010:
+    case FOURCC_ARGB2101010: {
+        const uint32_t word = satellite::readLE32(p);
+        return {static_cast<float>((word >> 20U) & 0x3FFU) * INV_1023,
+                static_cast<float>((word >> 10U) & 0x3FFU) * INV_1023,
+                static_cast<float>(word & 0x3FFU) * INV_1023};
+    }
+    case FOURCC_XBGR2101010:
+    case FOURCC_ABGR2101010: {
+        const uint32_t word = satellite::readLE32(p);
+        return {static_cast<float>(word & 0x3FFU) * INV_1023,
+                static_cast<float>((word >> 10U) & 0x3FFU) * INV_1023,
+                static_cast<float>((word >> 20U) & 0x3FFU) * INV_1023};
+    }
+    default: {
+        const Rgb8 c = readRgbPixel(p, drmFormat);
+        return {static_cast<float>(c.r) * INV_255, static_cast<float>(c.g) * INV_255,
+                static_cast<float>(c.b) * INV_255};
+    }
+    }
+}
+
+bool validP010Source(const PixelSource& src) noexcept {
+    if (src.data == nullptr || src.width == 0 || src.height == 0) return false;
+    if ((src.width % 2U) != 0 || (src.height % 2U) != 0) return false;
+    if (src.stride < src.width * 2U) return false;
+    const uint32_t uvStride = src.uvStride > 0 ? src.uvStride : src.stride;
+    if (uvStride < src.width * 2U) return false;
+    if (src.uvData == nullptr) {
+        const size_t need = size_t{src.stride} * src.height + size_t{uvStride} * (src.height / 2U);
+        return src.dataSize >= need;
+    }
+    return true;
+}
+
+bool scaleP010ToP010(const PixelSource& src, const P010Dest& dst) noexcept {
+    const uint8_t* const srcUv =
+        src.uvData != nullptr ? src.uvData : src.data + size_t{src.stride} * src.height;
+    const uint32_t srcUvStride = src.uvStride > 0 ? src.uvStride : src.stride;
+    auto* const dstYBytes = reinterpret_cast<uint8_t*>(dst.yPlane);
+    auto* const dstUvBytes = reinterpret_cast<uint8_t*>(dst.uvPlane);
+    if (src.width == dst.width && src.height == dst.height) {
+        for (uint32_t y = 0; y < dst.height; y++) {
+            std::memcpy(dstYBytes + size_t{y} * dst.yStrideBytes, src.data + size_t{y} * src.stride,
+                        size_t{dst.width} * 2U);
+        }
+        for (uint32_t y = 0; y < dst.height / 2U; y++) {
+            std::memcpy(dstUvBytes + size_t{y} * dst.uvStrideBytes, srcUv + size_t{y} * srcUvStride,
+                        size_t{dst.width} * 2U);
+        }
+        return true;
+    }
+    for (uint32_t dy = 0; dy < dst.height; dy++) {
+        const auto sy = static_cast<uint32_t>((uint64_t{dy} * src.height) / dst.height);
+        const auto* const sRow =
+            reinterpret_cast<const uint16_t*>(src.data + size_t{sy} * src.stride);
+        auto* const dRow = reinterpret_cast<uint16_t*>(dstYBytes + size_t{dy} * dst.yStrideBytes);
+        for (uint32_t dx = 0; dx < dst.width; dx++) {
+            const auto sx = static_cast<uint32_t>((uint64_t{dx} * src.width) / dst.width);
+            dRow[dx] = sRow[sx];
+        }
+    }
+    const uint32_t cH = dst.height / 2U;
+    const uint32_t cW = dst.width / 2U;
+    for (uint32_t cy = 0; cy < cH; cy++) {
+        const auto sy = static_cast<uint32_t>((uint64_t{cy} * (src.height / 2U)) / cH);
+        const auto* const sRow =
+            reinterpret_cast<const uint16_t*>(srcUv + size_t{sy} * srcUvStride);
+        auto* const dRow = reinterpret_cast<uint16_t*>(dstUvBytes + size_t{cy} * dst.uvStrideBytes);
+        for (uint32_t cx = 0; cx < cW; cx++) {
+            const auto sx = static_cast<uint32_t>((uint64_t{cx} * (src.width / 2U)) / cW);
+            dRow[size_t{cx} * 2U] = sRow[size_t{sx} * 2U];
+            dRow[size_t{cx} * 2U + 1U] = sRow[size_t{sx} * 2U + 1U];
+        }
+    }
+    return true;
+}
+
 } // namespace
+
+bool convertToP010Bt2020Pq(const PixelSource& src, const P010Dest& dst) noexcept {
+    if (dst.yPlane == nullptr || dst.uvPlane == nullptr || dst.width == 0 || dst.height == 0) {
+        return false;
+    }
+    if ((dst.width % 2U) != 0 || (dst.height % 2U) != 0) return false;
+    if (dst.yStrideBytes < dst.width * 2U || dst.uvStrideBytes < dst.width * 2U) return false;
+    if ((dst.yStrideBytes % 2U) != 0 || (dst.uvStrideBytes % 2U) != 0) return false;
+
+    if (src.drmFormat == FOURCC_P010) { return validP010Source(src) && scaleP010ToP010(src, dst); }
+    if (!isSupportedRgbFormat(src.drmFormat) || !validRgbSource(src)) return false;
+
+    auto* const dstYBytes = reinterpret_cast<uint8_t*>(dst.yPlane);
+    auto* const dstUvBytes = reinterpret_cast<uint8_t*>(dst.uvPlane);
+    for (uint32_t dy = 0; dy < dst.height; dy += 2U) {
+        const auto sy0 = static_cast<uint32_t>((uint64_t{dy} * src.height) / dst.height);
+        const auto sy1 = static_cast<uint32_t>((uint64_t{dy + 1U} * src.height) / dst.height);
+        const uint8_t* const row0 = src.data + size_t{sy0} * src.stride;
+        const uint8_t* const row1 = src.data + size_t{sy1} * src.stride;
+        auto* const yRow0 = reinterpret_cast<uint16_t*>(dstYBytes + size_t{dy} * dst.yStrideBytes);
+        auto* const yRow1 =
+            reinterpret_cast<uint16_t*>(dstYBytes + size_t{dy + 1U} * dst.yStrideBytes);
+        auto* const uvRow =
+            reinterpret_cast<uint16_t*>(dstUvBytes + size_t{dy / 2U} * dst.uvStrideBytes);
+
+        for (uint32_t dx = 0; dx < dst.width; dx += 2U) {
+            const auto sx0 = static_cast<uint32_t>((uint64_t{dx} * src.width) / dst.width);
+            const auto sx1 = static_cast<uint32_t>((uint64_t{dx + 1U} * src.width) / dst.width);
+            const RgbFloat c00 = readRgbFloatPixel(row0 + size_t{sx0} * 4U, src.drmFormat);
+            const RgbFloat c01 = readRgbFloatPixel(row0 + size_t{sx1} * 4U, src.drmFormat);
+            const RgbFloat c10 = readRgbFloatPixel(row1 + size_t{sx0} * 4U, src.drmFormat);
+            const RgbFloat c11 = readRgbFloatPixel(row1 + size_t{sx1} * 4U, src.drmFormat);
+
+            yRow0[dx] = static_cast<uint16_t>(rgbToBt2020Limited10Y(c00) << 6U);
+            yRow0[dx + 1U] = static_cast<uint16_t>(rgbToBt2020Limited10Y(c01) << 6U);
+            yRow1[dx] = static_cast<uint16_t>(rgbToBt2020Limited10Y(c10) << 6U);
+            yRow1[dx + 1U] = static_cast<uint16_t>(rgbToBt2020Limited10Y(c11) << 6U);
+
+            const RgbFloat avg{
+                (c00.r + c01.r + c10.r + c11.r) * 0.25F,
+                (c00.g + c01.g + c10.g + c11.g) * 0.25F,
+                (c00.b + c01.b + c10.b + c11.b) * 0.25F,
+            };
+            const Yuv10 uv = rgbToBt2020PqLimited10(avg);
+            uvRow[dx] = uv.p010U();
+            uvRow[dx + 1U] = uv.p010V();
+        }
+    }
+    return true;
+}
 
 bool convertToNv12Bt709(const PixelSource& src, const Nv12Dest& dst) noexcept {
     if (dst.yPlane == nullptr || dst.uvPlane == nullptr || dst.width == 0 || dst.height == 0) {

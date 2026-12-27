@@ -1655,10 +1655,10 @@ class ScenarioRun {
           backend_(makeBackend(plan.backend, options.submitUs, options.plugMs)),
           log_(options.verbose),
           service_(backend_->port(), client_, log_, deriveSessionKey, &codecs_) {
-        service_.setAudioPolicy(audioPolicyFromConfig);
         dishes_.push_back(makeDish(planForA(options, scenario), plan.secs));
         if (scenario.withDishB) dishes_.push_back(makeDish(planForB(options), plan.secs));
         pairInConfig(dishes_, scenario.withIdentitySave);
+        service_.setAudioPolicy(audioPolicyFromConfig);
         // The identity save must start from no file; a stale one is reported, since the
         // scenario then measures an overwrite instead.
         if (scenario.withIdentitySave && std::remove(configPath().c_str()) != 0 && errno != ENOENT) {

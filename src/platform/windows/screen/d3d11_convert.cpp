@@ -204,6 +204,139 @@ float4 PS_UV(VsOut input) : SV_Target
     return float4(clamp(cb, 16.0 / 255.0, 240.0 / 255.0),
                   clamp(cr, 16.0 / 255.0, 240.0 / 255.0), 0.0, 1.0);
 }
+
+float linearNitsToPq(float nits)
+{
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = (2523.0 / 4096.0) * 128.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = (2413.0 / 4096.0) * 32.0;
+    const float c3 = (2392.0 / 4096.0) * 32.0;
+    float y = saturate(nits / 10000.0);
+    if (y <= 0.0) return 0.0;
+    float yp = pow(y, m1);
+    return saturate(pow((c1 + c2 * yp) / (1.0 + c3 * yp), m2));
+}
+
+float3 bt709ToBt2020Linear(float3 c)
+{
+    float r = 0.6274040 * c.r + 0.3292820 * c.g + 0.0433136 * c.b;
+    float g = 0.0690970 * c.r + 0.9195400 * c.g + 0.0113612 * c.b;
+    float b = 0.0163916 * c.r + 0.0880132 * c.g + 0.8955950 * c.b;
+    return max(float3(r, g, b), 0.0);
+}
+
+float srgbToLinearChannel(float x)
+{
+    float c = saturate(x);
+    return (c <= 0.04045) ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4);
+}
+
+float3 samplePqBt2020AtDstPixel(float2 dstPos)
+{
+    if (dstPos.x < gDstFit.x || dstPos.x >= gDstFit.x + gDstFit.z ||
+        dstPos.y < gDstFit.y || dstPos.y >= gDstFit.y + gDstFit.w)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+
+    float2 deskUv = (dstPos - gDstFit.xy) / gDstFit.zw;
+    float2 srcUv = mapDesktopToSourceUv(deskUv, gFlags.x);
+    float3 raw = gDesktop.SampleLevel(gLinearClamp, srcUv, 0.0).rgb;
+
+    float3 pq;
+    if (gFlags.y == 1u)
+    {
+        pq = saturate(raw);
+    }
+    else if (gFlags.y == 2u)
+    {
+        float3 nits709 = max(raw, 0.0) * 80.0;
+        float3 nits2020 = bt709ToBt2020Linear(nits709);
+        pq = float3(linearNitsToPq(nits2020.r),
+                    linearNitsToPq(nits2020.g),
+                    linearNitsToPq(nits2020.b));
+    }
+    else
+    {
+        float white = max(gDesktopAndTonemap.z, 80.0);
+        float3 lin709 = float3(srgbToLinearChannel(raw.r),
+                               srgbToLinearChannel(raw.g),
+                               srgbToLinearChannel(raw.b)) * white;
+        float3 nits2020 = bt709ToBt2020Linear(lin709);
+        pq = float3(linearNitsToPq(nits2020.r),
+                    linearNitsToPq(nits2020.g),
+                    linearNitsToPq(nits2020.b));
+    }
+
+    if (gFlags.z != 0u)
+    {
+        float2 deskPx = deskUv * gDesktopAndTonemap.xy;
+        float2 local = deskPx - gCursorRect.xy;
+        if (local.x >= 0.0 && local.x < gCursorRect.z &&
+            local.y >= 0.0 && local.y < gCursorRect.w)
+        {
+            int2 ci = int2(floor(local));
+            float4 cur = gCursor.Load(int3(ci, 0));
+            float white = max(gDesktopAndTonemap.z, 80.0);
+            float3 curLin = float3(srgbToLinearChannel(cur.r),
+                                   srgbToLinearChannel(cur.g),
+                                   srgbToLinearChannel(cur.b)) * white;
+            float3 cur2020 = bt709ToBt2020Linear(curLin);
+            float3 curPq = float3(linearNitsToPq(cur2020.r),
+                                  linearNitsToPq(cur2020.g),
+                                  linearNitsToPq(cur2020.b));
+            if (gFlags.z == 1u)
+            {
+                pq = lerp(pq, curPq, cur.a);
+            }
+            else if (gFlags.z == 2u)
+            {
+                pq = (cur.a < 0.5) ? curPq : (1.0 - pq);
+            }
+            else if (gFlags.z == 3u)
+            {
+                bool andOn = cur.r > 0.5;
+                bool xorOn = cur.g > 0.5;
+                if (!andOn && !xorOn) pq = float3(0.0, 0.0, 0.0);
+                else if (!andOn && xorOn) pq = curPq;
+                else if (andOn && xorOn) pq = 1.0 - pq;
+            }
+        }
+    }
+
+    return pq;
+}
+
+float4 PS_Y_P010(VsOut input) : SV_Target
+{
+    float3 pq = samplePqBt2020AtDstPixel(input.pos.xy);
+    float y10 = clamp(round(64.0 + 876.0 * dot(pq, float3(0.2627, 0.6780, 0.0593))), 64.0, 940.0);
+    return float4((y10 * 64.0) / 65535.0, 0.0, 0.0, 1.0);
+}
+
+float4 PS_UV_P010(VsOut input) : SV_Target
+{
+    float xc = floor(input.pos.x) * 2.0;
+    float y0 = floor(input.pos.y) * 2.0;
+    float xl = max(xc - 1.0, 0.0);
+    float xr = min(xc + 1.0, gDstSize.z - 1.0);
+    float y1 = min(y0 + 1.0, gDstSize.w - 1.0);
+
+    float3 t0 = samplePqBt2020AtDstPixel(float2(xl + 0.5, y0 + 0.5));
+    float3 t1 = samplePqBt2020AtDstPixel(float2(xc + 0.5, y0 + 0.5));
+    float3 t2 = samplePqBt2020AtDstPixel(float2(xr + 0.5, y0 + 0.5));
+    float3 b0 = samplePqBt2020AtDstPixel(float2(xl + 0.5, y1 + 0.5));
+    float3 b1 = samplePqBt2020AtDstPixel(float2(xc + 0.5, y1 + 0.5));
+    float3 b2 = samplePqBt2020AtDstPixel(float2(xr + 0.5, y1 + 0.5));
+    float3 avg = 0.125 * (t0 + t2 + b0 + b2) + 0.25 * (t1 + b1);
+
+    float cb10 = clamp(round(512.0 + 896.0 * dot(avg, float3(-0.139630062, -0.360369938, 0.5))),
+                       64.0, 960.0);
+    float cr10 = clamp(round(512.0 + 896.0 * dot(avg, float3(0.5, -0.459785705, -0.040214295))),
+                       64.0, 960.0);
+    return float4((cb10 * 64.0) / 65535.0, (cr10 * 64.0) / 65535.0, 0.0, 1.0);
+}
 )hlsl";
 
 struct alignas(16) ConvertCb {
@@ -240,7 +373,8 @@ bool compileShaderEntry(D3DCompileFn compileFn, const char* entry, const char* t
 }
 
 bool compileAllShaders(std::vector<uint8_t>& vsBytecode, std::vector<uint8_t>& psYBytecode,
-                       std::vector<uint8_t>& psUvBytecode, std::string& errorDetail,
+                       std::vector<uint8_t>& psUvBytecode, std::vector<uint8_t>& psYP010Bytecode,
+                       std::vector<uint8_t>& psUvP010Bytecode, std::string& errorDetail,
                        int64_t& errorCode) {
     const UniqueModule compilerMod = loadSystem32Dll(L"d3dcompiler_47.dll");
     if (!compilerMod) {
@@ -257,7 +391,11 @@ bool compileAllShaders(std::vector<uint8_t>& vsBytecode, std::vector<uint8_t>& p
     return compileShaderEntry(compileFn, "VS_FullScreen", "vs_5_0", vsBytecode, errorDetail,
                               errorCode) &&
            compileShaderEntry(compileFn, "PS_Y", "ps_5_0", psYBytecode, errorDetail, errorCode) &&
-           compileShaderEntry(compileFn, "PS_UV", "ps_5_0", psUvBytecode, errorDetail, errorCode);
+           compileShaderEntry(compileFn, "PS_UV", "ps_5_0", psUvBytecode, errorDetail, errorCode) &&
+           compileShaderEntry(compileFn, "PS_Y_P010", "ps_5_0", psYP010Bytecode, errorDetail,
+                              errorCode) &&
+           compileShaderEntry(compileFn, "PS_UV_P010", "ps_5_0", psUvP010Bytecode, errorDetail,
+                              errorCode);
 }
 
 } // namespace
@@ -266,12 +404,15 @@ bool D3D11Converter::probeShaders(std::string& errorDetail, int64_t& errorCode) 
     std::vector<uint8_t> vsBytecode;
     std::vector<uint8_t> psYBytecode;
     std::vector<uint8_t> psUvBytecode;
-    return compileAllShaders(vsBytecode, psYBytecode, psUvBytecode, errorDetail, errorCode);
+    std::vector<uint8_t> psYP010Bytecode;
+    std::vector<uint8_t> psUvP010Bytecode;
+    return compileAllShaders(vsBytecode, psYBytecode, psUvBytecode, psYP010Bytecode,
+                             psUvP010Bytecode, errorDetail, errorCode);
 }
 
 bool D3D11Converter::initialize(ID3D11Device* device, ID3D11DeviceContext* context,
                                 uint32_t outWidth, uint32_t outHeight, std::string& errorDetail,
-                                int64_t& errorCode) {
+                                int64_t& errorCode, bool hdr10P010Output) {
     shutdown();
     if (device == nullptr || context == nullptr || outWidth < 2U || outHeight < 2U ||
         (outWidth % 2U) != 0U || (outHeight % 2U) != 0U) {
@@ -286,11 +427,15 @@ bool D3D11Converter::initialize(ID3D11Device* device, ID3D11DeviceContext* conte
     context_.reset(context);
     outWidth_ = outWidth;
     outHeight_ = outHeight;
+    hdr10P010_ = hdr10P010Output;
 
     std::vector<uint8_t> vsBytecode;
     std::vector<uint8_t> psYBytecode;
     std::vector<uint8_t> psUvBytecode;
-    if (!compileAllShaders(vsBytecode, psYBytecode, psUvBytecode, errorDetail, errorCode)) {
+    std::vector<uint8_t> psYP010Bytecode;
+    std::vector<uint8_t> psUvP010Bytecode;
+    if (!compileAllShaders(vsBytecode, psYBytecode, psUvBytecode, psYP010Bytecode, psUvP010Bytecode,
+                           errorDetail, errorCode)) {
         shutdown();
         return false;
     }
@@ -313,6 +458,22 @@ bool D3D11Converter::initialize(ID3D11Device* device, ID3D11DeviceContext* conte
     hr = device_->CreatePixelShader(psUvBytecode.data(), psUvBytecode.size(), nullptr, psUv_.put());
     if (FAILED(hr)) {
         errorDetail = "CreatePixelShader(PS_UV) failed (" + hrHex(hr) + ")";
+        errorCode = static_cast<int64_t>(hr);
+        shutdown();
+        return false;
+    }
+    hr = device_->CreatePixelShader(psYP010Bytecode.data(), psYP010Bytecode.size(), nullptr,
+                                    psYP010_.put());
+    if (FAILED(hr)) {
+        errorDetail = "CreatePixelShader(PS_Y_P010) failed (" + hrHex(hr) + ")";
+        errorCode = static_cast<int64_t>(hr);
+        shutdown();
+        return false;
+    }
+    hr = device_->CreatePixelShader(psUvP010Bytecode.data(), psUvP010Bytecode.size(), nullptr,
+                                    psUvP010_.put());
+    if (FAILED(hr)) {
+        errorDetail = "CreatePixelShader(PS_UV_P010) failed (" + hrHex(hr) + ")";
         errorCode = static_cast<int64_t>(hr);
         shutdown();
         return false;
@@ -351,6 +512,7 @@ bool D3D11Converter::initialize(ID3D11Device* device, ID3D11DeviceContext* conte
         return false;
     }
 
+    cursorScratch_.reserve(size_t{256} * size_t{256} * size_t{4});
     if (!createOutputTargets(errorDetail, errorCode)) {
         shutdown();
         return false;
@@ -359,13 +521,18 @@ bool D3D11Converter::initialize(ID3D11Device* device, ID3D11DeviceContext* conte
 }
 
 bool D3D11Converter::createOutputTargets(std::string& errorDetail, int64_t& errorCode) {
-    // Prefer direct DXGI_FORMAT_NV12 RTVs (zero-copy into NVENC, AMF, oneVPL, and MFT).
+    // Prefer direct DXGI_FORMAT_NV12 (8-bit SDR) or DXGI_FORMAT_P010 (10-bit HDR10)
+    // RTVs for zero-copy GPU submission into NVENC, AMF, oneVPL, and Hardware MFT.
+    const DXGI_FORMAT packedFmt = hdr10P010_ ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+    const DXGI_FORMAT yRtvFmt = hdr10P010_ ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+    const DXGI_FORMAT uvRtvFmt = hdr10P010_ ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
+
     D3D11_TEXTURE2D_DESC nv12Desc{};
     nv12Desc.Width = outWidth_;
     nv12Desc.Height = outHeight_;
     nv12Desc.MipLevels = 1U;
     nv12Desc.ArraySize = 1U;
-    nv12Desc.Format = DXGI_FORMAT_NV12;
+    nv12Desc.Format = packedFmt;
     nv12Desc.SampleDesc.Count = 1U;
     nv12Desc.Usage = D3D11_USAGE_DEFAULT;
     nv12Desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -374,11 +541,11 @@ bool D3D11Converter::createOutputTargets(std::string& errorDetail, int64_t& erro
     HRESULT hr = device_->CreateTexture2D(&nv12Desc, nullptr, nv12.put());
     if (SUCCEEDED(hr) && nv12) {
         D3D11_RENDER_TARGET_VIEW_DESC yDesc{};
-        yDesc.Format = DXGI_FORMAT_R8_UNORM;
+        yDesc.Format = yRtvFmt;
         yDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
 
         D3D11_RENDER_TARGET_VIEW_DESC uvDesc{};
-        uvDesc.Format = DXGI_FORMAT_R8G8_UNORM;
+        uvDesc.Format = uvRtvFmt;
         uvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
 
         ComPtr<ID3D11RenderTargetView> rtvY;
@@ -394,20 +561,21 @@ bool D3D11Converter::createOutputTargets(std::string& errorDetail, int64_t& erro
         }
     }
 
-    // Fallback when a software renderer or driver rejects NV12 plane RTVs: split R8 + R8G8.
+    // Fallback when a software renderer or driver rejects packed NV12/P010 RTVs:
+    // split R8 + R8G8 (SDR) or R16 + R16G16 (HDR10 P010).
     D3D11_TEXTURE2D_DESC yTexDesc{};
     yTexDesc.Width = outWidth_;
     yTexDesc.Height = outHeight_;
     yTexDesc.MipLevels = 1U;
     yTexDesc.ArraySize = 1U;
-    yTexDesc.Format = DXGI_FORMAT_R8_UNORM;
+    yTexDesc.Format = yRtvFmt;
     yTexDesc.SampleDesc.Count = 1U;
     yTexDesc.Usage = D3D11_USAGE_DEFAULT;
     yTexDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
 
     hr = device_->CreateTexture2D(&yTexDesc, nullptr, splitYTex_.put());
     if (FAILED(hr)) {
-        errorDetail = "CreateTexture2D(R8_UNORM Y) failed (" + hrHex(hr) + ")";
+        errorDetail = "CreateTexture2D(split Y) failed (" + hrHex(hr) + ")";
         errorCode = static_cast<int64_t>(hr);
         return false;
     }
@@ -415,10 +583,10 @@ bool D3D11Converter::createOutputTargets(std::string& errorDetail, int64_t& erro
     D3D11_TEXTURE2D_DESC uvTexDesc = yTexDesc;
     uvTexDesc.Width = outWidth_ / 2U;
     uvTexDesc.Height = outHeight_ / 2U;
-    uvTexDesc.Format = DXGI_FORMAT_R8G8_UNORM;
+    uvTexDesc.Format = uvRtvFmt;
     hr = device_->CreateTexture2D(&uvTexDesc, nullptr, splitUvTex_.put());
     if (FAILED(hr)) {
-        errorDetail = "CreateTexture2D(R8G8_UNORM UV) failed (" + hrHex(hr) + ")";
+        errorDetail = "CreateTexture2D(split UV) failed (" + hrHex(hr) + ")";
         errorCode = static_cast<int64_t>(hr);
         return false;
     }
@@ -481,34 +649,38 @@ bool D3D11Converter::updateCursorShape(CursorShapeKind kind, uint32_t width, uin
         }
     }
 
-    if (!cursorTex_ || cursorTexW_ != width || cursorTexH_ != logicalH) {
+    if (!cursorTex_ || width > cursorTexW_ || logicalH > cursorTexH_) {
+        const uint32_t allocW = std::max(width, 256U);
+        const uint32_t allocH = std::max(logicalH, 256U);
         cursorTex_.reset();
         cursorSrv_.reset();
         D3D11_TEXTURE2D_DESC desc{};
-        desc.Width = width;
-        desc.Height = logicalH;
+        desc.Width = allocW;
+        desc.Height = allocH;
         desc.MipLevels = 1U;
         desc.ArraySize = 1U;
         desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         desc.SampleDesc.Count = 1U;
         desc.Usage = D3D11_USAGE_DEFAULT;
         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        D3D11_SUBRESOURCE_DATA init{};
-        init.pSysMem = cursorScratch_.data();
-        init.SysMemPitch = width * 4U;
-        if (FAILED(device_->CreateTexture2D(&desc, &init, cursorTex_.put()))) return false;
+        if (FAILED(device_->CreateTexture2D(&desc, nullptr, cursorTex_.put()))) return false;
         if (FAILED(
                 device_->CreateShaderResourceView(cursorTex_.get(), nullptr, cursorSrv_.put()))) {
             cursorTex_.reset();
             return false;
         }
-        cursorTexW_ = width;
-        cursorTexH_ = logicalH;
-        return true;
+        cursorTexW_ = allocW;
+        cursorTexH_ = allocH;
     }
 
-    context_->UpdateSubresource(cursorTex_.get(), 0U, nullptr, cursorScratch_.data(), width * 4U,
-                                0U);
+    D3D11_BOX box{};
+    box.left = 0U;
+    box.top = 0U;
+    box.front = 0U;
+    box.right = width;
+    box.bottom = logicalH;
+    box.back = 1U;
+    context_->UpdateSubresource(cursorTex_.get(), 0U, &box, cursorScratch_.data(), width * 4U, 0U);
     return true;
 }
 
@@ -590,7 +762,7 @@ bool D3D11Converter::convert(const ConvertRequest& request) {
     ID3D11RenderTargetView* rtY = rtvY_.get();
     context_->RSSetViewports(1U, &vpY);
     context_->OMSetRenderTargets(1U, &rtY, nullptr);
-    context_->PSSetShader(psY_.get(), nullptr, 0U);
+    context_->PSSetShader(hdr10P010_ ? psYP010_.get() : psY_.get(), nullptr, 0U);
     context_->Draw(3U, 0U);
 
     // Pass 2: UV plane (half width, half height).
@@ -603,10 +775,10 @@ bool D3D11Converter::convert(const ConvertRequest& request) {
     ID3D11RenderTargetView* rtUv = rtvUv_.get();
     context_->RSSetViewports(1U, &vpUv);
     context_->OMSetRenderTargets(1U, &rtUv, nullptr);
-    context_->PSSetShader(psUv_.get(), nullptr, 0U);
+    context_->PSSetShader(hdr10P010_ ? psUvP010_.get() : psUv_.get(), nullptr, 0U);
     context_->Draw(3U, 0U);
 
-    // Unbind render targets and SRVs so downstream encoders can map the NV12 surface cleanly.
+    // Unbind render targets and SRVs so downstream encoders can map the surface cleanly.
     ID3D11RenderTargetView* nullRtv = nullptr;
     ID3D11ShaderResourceView* nullSrvs[2] = {nullptr, nullptr};
     context_->OMSetRenderTargets(1U, &nullRtv, nullptr);
@@ -628,12 +800,15 @@ void D3D11Converter::shutdown() noexcept {
     splitUvTex_.reset();
     constBuf_.reset();
     linearSampler_.reset();
+    psUvP010_.reset();
+    psYP010_.reset();
     psUv_.reset();
     psY_.reset();
     vs_.reset();
     context_.reset();
     device_.reset();
     usingNv12_ = false;
+    hdr10P010_ = false;
     outWidth_ = 0U;
     outHeight_ = 0U;
 }

@@ -237,8 +237,8 @@ static int runSatellite() {
             satellite::screen::makeMacScreenHostPorts(
                 satellite::cast::castPort(SATELLITE_VERSION, castMedia), &logAdapter);
         satellite::screen::ScreenService screen(
-            screenPorts.refs(), {screenAllowedFromConfig, screenPortFromConfig}, svc, screenEpoch,
-            logAdapter, satellite::screen::fastestGfKernel().multiplyAdd, {}, castMedia);
+            screenPorts.refs(), screenSettingsFromConfig(), svc, screenEpoch, logAdapter,
+            satellite::screen::fastestGfKernel().multiplyAdd, {}, castMedia);
         svc.setScreenHost({[&screen] { return screen.mediaSupport(); }, screenAllowedFromConfig,
                            &screenEpoch, &clientAdapter, &screen});
         svc.setSessionWakeCallback(wakeMaintenance);

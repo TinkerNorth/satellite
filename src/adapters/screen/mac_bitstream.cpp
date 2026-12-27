@@ -78,14 +78,27 @@ bool isIrapNal(VideoCodec codec, std::span<const uint8_t> nal) noexcept {
 }
 
 void appendParamOrPatchedSps(VideoCodec codec, std::span<const uint8_t> nal,
-                             std::vector<uint8_t>& out) {
+                             ColorProfile colorProfile,
+                             const std::optional<Hdr10MasteringMetadata>& hdr10Metadata,
+                             bool& emittedHdr10Sei, std::vector<uint8_t>& out) {
     if (isSpsNal(codec, nal)) {
         const std::optional<std::vector<uint8_t>> patched =
-            (codec == VideoCodec::H264) ? patchH264SpsLowLatency(nal) : patchHevcSpsLowLatency(nal);
+            (codec == VideoCodec::H264) ? patchH264SpsLowLatency(nal)
+                                        : patchHevcSpsLowLatency(nal, colorProfile);
         if (patched) {
             appendAnnexBNal(*patched, out);
-            return;
+        } else {
+            appendAnnexBNal(nal, out);
         }
+        if (codec == VideoCodec::Hevc && colorProfile == ColorProfile::Hdr10PqBt2020Limited &&
+            hdr10Metadata.has_value() && !emittedHdr10Sei) {
+            const std::vector<uint8_t> sei = buildHevcHdr10SeiNal(*hdr10Metadata);
+            if (!sei.empty()) {
+                appendAnnexBNal(sei, out);
+                emittedHdr10Sei = true;
+            }
+        }
+        return;
     }
     appendAnnexBNal(nal, out);
 }
@@ -110,14 +123,20 @@ std::optional<uint32_t> readBigEndianLength(std::span<const uint8_t> data, size_
 bool convertLengthPrefixedToAnnexB(VideoCodec codec, std::span<const uint8_t> sampleData,
                                    uint32_t nalLengthSize,
                                    std::span<const std::span<const uint8_t>> parameterSets,
-                                   bool isKeyframe, std::vector<uint8_t>& out) {
+                                   bool isKeyframe, std::vector<uint8_t>& out,
+                                   ColorProfile colorProfile,
+                                   std::optional<Hdr10MasteringMetadata> hdr10Metadata) {
     out.clear();
     if (nalLengthSize != 1U && nalLengthSize != 2U && nalLengthSize != 4U) return false;
     if (sampleData.empty()) return false;
 
+    bool emittedHdr10Sei = false;
     if (isKeyframe) {
         for (const std::span<const uint8_t> param : parameterSets) {
-            if (!param.empty()) appendParamOrPatchedSps(codec, param, out);
+            if (!param.empty()) {
+                appendParamOrPatchedSps(codec, param, colorProfile, hdr10Metadata, emittedHdr10Sei,
+                                        out);
+            }
         }
     }
 
@@ -139,7 +158,10 @@ bool convertLengthPrefixedToAnnexB(VideoCodec codec, std::span<const uint8_t> sa
         offset += *nalLen;
         if (isFillerNal(codec, nal)) continue;
         if (isVclNal(codec, nal)) hasSlice = true;
-        appendParamOrPatchedSps(codec, nal, out);
+        appendParamOrPatchedSps(codec, nal, colorProfile,
+                                isKeyframe ? hdr10Metadata
+                                           : std::optional<Hdr10MasteringMetadata>{},
+                                emittedHdr10Sei, out);
     }
     if (!hasSlice) {
         out.clear();

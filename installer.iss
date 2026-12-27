@@ -224,6 +224,10 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "satellite.exe"; DestDir: "{app}"; Flags: ignoreversion sign; Components: main
+; Native C++20 LocalSystem virtual display broker (zero .NET dependency); staged when built.
+Source: "satellite-vdisplay-broker.exe"; DestDir: "{app}"; Flags: ignoreversion sign skipifsourcedoesntexist; Components: main
+; Optional signed SatelliteVDisplay UMDF2 IddCx driver package (populated when WDK-signed bundle is present).
+Source: "redist\vdisplay\*"; DestDir: "{app}\vdisplay"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist; Components: main
 ; Sentry's crash handler is a separate process and its Windows Error Reporting
 ; module a DLL; only MSVC (vcpkg) builds stage them.
 Source: "crashpad_handler.exe"; DestDir: "{app}"; Flags: ignoreversion sign skipifsourcedoesntexist; Components: main

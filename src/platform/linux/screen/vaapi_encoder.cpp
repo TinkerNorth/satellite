@@ -2,7 +2,9 @@
 #include "platform/linux/screen/vaapi_encoder.h"
 
 #include "core/bits.h"
+#include "core/screen/bitstream_vui.h"
 #include "platform/linux/screen/dl_loader.h"
+#include "platform/linux/screen/dmabuf_fence.h"
 #include "platform/linux/screen/linux_bitstream.h"
 #include "platform/linux/screen/linux_pixel_convert.h"
 
@@ -40,6 +42,8 @@ constexpr int VA_PROFILE_H264_MAIN = 6;
 constexpr int VA_PROFILE_H264_HIGH = 7;
 constexpr int VA_PROFILE_H264_CONSTRAINED_BASELINE = 13;
 constexpr int VA_PROFILE_HEVC_MAIN = 17;
+constexpr int VA_PROFILE_HEVC_MAIN10 = 18;
+constexpr int VA_PROFILE_AV1_PROFILE0 = 32;
 
 constexpr int VA_ENTRYPOINT_VLD = 1;
 constexpr int VA_ENTRYPOINT_ENC_SLICE = 6;
@@ -53,7 +57,9 @@ constexpr int VA_ATTRIB_MAX_PICTURE_WIDTH = 26;
 constexpr int VA_ATTRIB_MAX_PICTURE_HEIGHT = 27;
 
 constexpr uint32_t VA_RT_FORMAT_YUV420 = 0x00000001U;
+constexpr uint32_t VA_RT_FORMAT_YUV420_10 = 0x00000100U;
 constexpr uint32_t VA_RT_FORMAT_RGB32 = 0x00020000U;
+constexpr uint32_t VA_RT_FORMAT_RGB32_10 = 0x00200000U;
 constexpr uint32_t VA_RC_CBR = 0x00000002U;
 constexpr uint32_t VA_ENC_PACKED_HEADER_SEQUENCE = 0x00000001U;
 constexpr uint32_t VA_ENC_PACKED_HEADER_PICTURE = 0x00000002U;
@@ -82,6 +88,7 @@ constexpr uint32_t VA_SURFACE_ATTRIB_SETTABLE = 2U;
 
 constexpr uint32_t VA_SRC_BT709 = 0x00000020U;
 constexpr uint32_t VA_COLOR_STANDARD_BT709 = 1U;
+constexpr uint32_t VA_COLOR_STANDARD_BT2020 = 13U;
 constexpr uint32_t VA_SOURCE_RANGE_FULL = 2U;
 constexpr uint32_t VA_SOURCE_RANGE_REDUCED = 1U;
 
@@ -322,6 +329,109 @@ struct VAEncSliceParameterBufferH264 {
     uint32_t vaReserved[4];
 };
 
+// HEVC encode parameter structures matching libva/va_enc_hevc.h ABI.
+struct VAPictureHEVC {
+    VASurfaceID pictureId;
+    int32_t picOrderCnt;
+    uint32_t flags;
+    uint32_t vaReserved[4];
+};
+
+struct VAEncSequenceParameterBufferHEVC {
+    uint8_t generalProfileIdc;
+    uint8_t generalLevelIdc;
+    uint8_t generalTierFlag;
+    uint32_t intraPeriod;
+    uint32_t intraIdrPeriod;
+    uint32_t ipPeriod;
+    uint32_t bitsPerSecond;
+    uint16_t picWidthInLumaSamples;
+    uint16_t picHeightInLumaSamples;
+    uint32_t seqFieldsValue;
+    uint8_t log2MinLumaCodingBlockSizeMinus3;
+    uint8_t log2DiffMaxMinLumaCodingBlockSize;
+    uint8_t log2MinTransformBlockSizeMinus2;
+    uint8_t log2DiffMaxMinTransformBlockSize;
+    uint8_t maxTransformHierarchyDepthInter;
+    uint8_t maxTransformHierarchyDepthIntra;
+    uint32_t pcmSampleBitDepthLumaMinus1;
+    uint32_t pcmSampleBitDepthChromaMinus1;
+    uint32_t log2MinPcmLumaCodingBlockSizeMinus3;
+    uint32_t log2MaxPcmLumaCodingBlockSizeMinus3;
+    uint8_t vuiParametersPresentFlag;
+    uint32_t vuiFieldsValue;
+    uint8_t aspectRatioIdc;
+    uint32_t sarWidth;
+    uint32_t sarHeight;
+    uint32_t vuiNumUnitsInTick;
+    uint32_t vuiTimeScale;
+    uint32_t sccFieldsValue;
+    uint32_t vaReserved[7];
+};
+
+struct VAEncPictureParameterBufferHEVC {
+    VAPictureHEVC decodedCurrPic;
+    VAPictureHEVC referenceFrames[15];
+    VABufferID codedBuf;
+    uint8_t collocatedRefPicIndex;
+    uint8_t lastPicture;
+    uint16_t picInitQp;
+    uint8_t diffCuQpDeltaDepth;
+    int8_t ppsCbQpOffset;
+    int8_t ppsCrQpOffset;
+    uint8_t numTileColumnsMinus1;
+    uint8_t numTileRowsMinus1;
+    uint8_t columnWidthMinus1[19];
+    uint8_t rowHeightMinus1[21];
+    uint8_t log2ParallelMergeLevelMinus2;
+    uint8_t ctuMaxBitsizeAllowed;
+    uint8_t numRefIdxL0DefaultActiveMinus1;
+    uint8_t numRefIdxL1DefaultActiveMinus1;
+    uint8_t slicePicParameterSetId;
+    uint8_t nalUnitType;
+    uint32_t picFieldsValue;
+    uint8_t hierarchicalLevelPlus1;
+    uint32_t vaReserved[8];
+};
+
+struct VAEncSliceParameterBufferHEVC {
+    uint32_t sliceSegmentAddress;
+    uint32_t numCtuInSlice;
+    uint8_t sliceType;
+    uint8_t slicePicParameterSetId;
+    uint8_t numRefIdxL0ActiveMinus1;
+    uint8_t numRefIdxL1ActiveMinus1;
+    VAPictureHEVC refPicList0[15];
+    VAPictureHEVC refPicList1[15];
+    uint8_t lumaLog2WeightDenom;
+    int8_t deltaChromaLog2WeightDenom;
+    int8_t deltaLumaWeightL0[15];
+    int8_t lumaOffsetL0[15];
+    int8_t deltaChromaWeightL0[15][2];
+    int8_t chromaOffsetL0[15][2];
+    int8_t deltaLumaWeightL1[15];
+    int8_t lumaOffsetL1[15];
+    int8_t deltaChromaWeightL1[15][2];
+    int8_t chromaOffsetL1[15][2];
+    uint32_t maxNumMergeCand;
+    int8_t sliceQpDelta;
+    int8_t sliceCbQpOffset;
+    int8_t sliceCrQpOffset;
+    int8_t sliceBetaOffsetDiv2;
+    int8_t sliceTcOffsetDiv2;
+    uint32_t sliceFieldsValue;
+    uint32_t predWeightTableBitOffset;
+    uint32_t predWeightTableBitLength;
+    uint32_t vaReserved[8];
+};
+
+VAPictureHEVC invalidHevcPic() noexcept {
+    VAPictureHEVC pic{};
+    pic.pictureId = VA_INVALID_ID;
+    pic.flags = 1U; // VA_PICTURE_HEVC_INVALID
+    return pic;
+}
+
 struct VaApi {
     using GetDisplayDrmFn = VADisplay (*)(int);
     using InitializeFn = VAStatus (*)(VADisplay, int*, int*);
@@ -517,15 +627,20 @@ std::vector<LinuxRenderNodeProbe> probeVaapiNodes(std::string_view captureRender
                     const bool isH264 = prof == VA_PROFILE_H264_HIGH ||
                                         prof == VA_PROFILE_H264_MAIN ||
                                         prof == VA_PROFILE_H264_CONSTRAINED_BASELINE;
-                    const bool isHevc = prof == VA_PROFILE_HEVC_MAIN;
+                    const bool isHevcMain = prof == VA_PROFILE_HEVC_MAIN;
+                    const bool isHevcMain10 = prof == VA_PROFILE_HEVC_MAIN10;
+                    const bool isHevc = isHevcMain || isHevcMain10;
+                    const bool isAv1 = prof == VA_PROFILE_AV1_PROFILE0;
                     if (isH264 && (hasEnc || hasEncLp)) {
                         probe.vaapiHasH264Encode = true;
                         if (hasEncLp) probe.vaapiHasLowPowerH264 = true;
                     }
                     if (isHevc && (hasEnc || hasEncLp)) {
                         probe.vaapiHasHevcEncode = true;
+                        if (isHevcMain10) probe.vaapiHasHevcMain10Encode = true;
                         if (hasEncLp) probe.vaapiHasLowPowerHevc = true;
                     }
+                    if (isAv1 && (hasEnc || hasEncLp)) { probe.vaapiHasAv1Encode = true; }
                     if ((isH264 || isHevc) && (hasEnc || hasEncLp)) {
                         const int chosenEp =
                             hasEncLp ? VA_ENTRYPOINT_ENC_SLICE_LP : VA_ENTRYPOINT_ENC_SLICE;
@@ -579,15 +694,19 @@ struct VaapiEncoder::Impl {
 
     PictureStart params;
     int profile = VA_PROFILE_H264_MAIN;
+    bool isHevc = false;
+    bool isHdr10 = false;
     uint32_t currentBps = 0;
     uint32_t frameNum = 0;
     uint32_t reconIdx = 0;
     uint16_t idrPicId = 0;
     bool hasPrevFrame = false;
 
+    std::vector<uint8_t> packedVps;
     std::vector<uint8_t> packedSps;
     std::vector<uint8_t> packedPps;
     std::vector<uint8_t> stagingNv12;
+    std::vector<uint16_t> stagingP010;
     std::vector<uint8_t> rawCodedBuf;
     std::vector<uint8_t> outputBuf;
 
@@ -634,6 +753,11 @@ struct VaapiEncoder::Impl {
     bool submitDmaBufVpp(const CapturedFrame& frame) {
         if (vppCtx == VA_INVALID_ID || !frame.isDmaBuf || frame.numPlanes == 0U) return false;
         const uint32_t planes = std::min<uint32_t>(frame.numPlanes, 4U);
+        if (frame.dmaBufFd[0] >= 0) {
+            // Mandatory explicit/implicit read fence wait before GPU import prevents
+            // encoding stale or partially rendered tiles.
+            static_cast<void>(synchronizeDmaBufForRead(frame.dmaBufFd[0]));
+        }
         VADRMPRIMESurfaceDescriptor desc{};
         desc.fourcc = frame.drmFormat;
         desc.width = frame.width;
@@ -646,8 +770,9 @@ struct VaapiEncoder::Impl {
         for (uint32_t i = 0; i < planes; i++) {
             const int fd = frame.dmaBufFd[i];
             if (fd < 0) return false;
-            const uint32_t planeH =
-                (frame.drmFormat == FOURCC_NV12 && i > 0U) ? (frame.height / 2U) : frame.height;
+            const bool isYuv420 =
+                (frame.drmFormat == FOURCC_NV12 || frame.drmFormat == FOURCC_P010);
+            const uint32_t planeH = (isYuv420 && i > 0U) ? (frame.height / 2U) : frame.height;
             const uint32_t planeEnd = frame.planeOffset[i] + frame.planeStride[i] * planeH;
             const uint32_t queriedSize = queryDmaBufObjectSize(fd, planeEnd);
 
@@ -681,8 +806,15 @@ struct VaapiEncoder::Impl {
         attribs[1].value.type = VA_GENERIC_VALUE_TYPE_POINTER;
         attribs[1].value.value.p = &desc;
 
-        const uint32_t rtFmt =
-            frame.drmFormat == FOURCC_NV12 ? VA_RT_FORMAT_YUV420 : VA_RT_FORMAT_RGB32;
+        uint32_t rtFmt = VA_RT_FORMAT_RGB32;
+        if (frame.drmFormat == FOURCC_NV12) {
+            rtFmt = VA_RT_FORMAT_YUV420;
+        } else if (frame.drmFormat == FOURCC_P010) {
+            rtFmt = VA_RT_FORMAT_YUV420_10;
+        } else if (frame.drmFormat == FOURCC_XRGB2101010 || frame.drmFormat == FOURCC_ARGB2101010 ||
+                   frame.drmFormat == FOURCC_XBGR2101010 || frame.drmFormat == FOURCC_ABGR2101010) {
+            rtFmt = VA_RT_FORMAT_RGB32_10;
+        }
         VASurfaceID imported = VA_INVALID_ID;
         if (api.createSurfaces(dpy, rtFmt, frame.width, frame.height, &imported, 1, attribs, 2) !=
             VA_STATUS_SUCCESS) {
@@ -696,19 +828,28 @@ struct VaapiEncoder::Impl {
         VAProcPipelineParameterBuffer vpp{};
         vpp.surface = imported;
         vpp.surfaceRegion = &srcRect;
-        vpp.surfaceColorStandard = static_cast<int>(VA_COLOR_STANDARD_BT709);
+        vpp.surfaceColorStandard =
+            static_cast<int>(isHdr10 ? VA_COLOR_STANDARD_BT2020 : VA_COLOR_STANDARD_BT709);
         vpp.outputRegion = &dstRect;
-        vpp.outputColorStandard = static_cast<int>(VA_COLOR_STANDARD_BT709);
-        vpp.filterFlags = VA_SRC_BT709;
+        vpp.outputColorStandard =
+            static_cast<int>(isHdr10 ? VA_COLOR_STANDARD_BT2020 : VA_COLOR_STANDARD_BT709);
+        vpp.filterFlags = isHdr10 ? 0U : VA_SRC_BT709;
+        const bool isYuvInput = (frame.drmFormat == FOURCC_NV12 || frame.drmFormat == FOURCC_P010);
         vpp.inputColorProperties.colorRange =
-            frame.drmFormat == FOURCC_NV12 ? VA_SOURCE_RANGE_REDUCED : VA_SOURCE_RANGE_FULL;
-        vpp.inputColorProperties.colourPrimaries = 1;
-        vpp.inputColorProperties.transferCharacteristics = 1;
-        vpp.inputColorProperties.matrixCoefficients = 1;
+            isYuvInput ? VA_SOURCE_RANGE_REDUCED : VA_SOURCE_RANGE_FULL;
+        vpp.inputColorProperties.colourPrimaries =
+            isHdr10 ? VUI_COLOUR_BT2020_PRIMARIES : VUI_COLOUR_BT709;
+        vpp.inputColorProperties.transferCharacteristics =
+            isHdr10 ? VUI_TRANSFER_PQ_ST2084 : VUI_COLOUR_BT709;
+        vpp.inputColorProperties.matrixCoefficients =
+            isHdr10 ? VUI_MATRIX_BT2020_NCL : VUI_COLOUR_BT709;
         vpp.outputColorProperties.colorRange = VA_SOURCE_RANGE_REDUCED;
-        vpp.outputColorProperties.colourPrimaries = 1;
-        vpp.outputColorProperties.transferCharacteristics = 1;
-        vpp.outputColorProperties.matrixCoefficients = 1;
+        vpp.outputColorProperties.colourPrimaries =
+            isHdr10 ? VUI_COLOUR_BT2020_PRIMARIES : VUI_COLOUR_BT709;
+        vpp.outputColorProperties.transferCharacteristics =
+            isHdr10 ? VUI_TRANSFER_PQ_ST2084 : VUI_COLOUR_BT709;
+        vpp.outputColorProperties.matrixCoefficients =
+            isHdr10 ? VUI_MATRIX_BT2020_NCL : VUI_COLOUR_BT709;
 
         VABufferID vppBuf = VA_INVALID_ID;
         bool ok = false;
@@ -725,19 +866,33 @@ struct VaapiEncoder::Impl {
         return ok;
     }
 
-    bool copyStagingIntoImage(const VAImage& img, uint32_t w, uint32_t h, size_t ySize) {
+    bool copyStagingIntoImage(const VAImage& img, uint32_t w, uint32_t h, size_t yCount) {
         void* mapped = nullptr;
         if (api.mapBuffer(dpy, img.buf, &mapped) != VA_STATUS_SUCCESS || mapped == nullptr) {
             return false;
         }
         auto* const base = static_cast<uint8_t*>(mapped);
-        for (uint32_t row = 0; row < h; row++) {
-            std::memcpy(base + img.offsets[0] + size_t{row} * img.pitches[0],
-                        stagingNv12.data() + size_t{row} * w, w);
-        }
-        for (uint32_t row = 0; row < h / 2U; row++) {
-            std::memcpy(base + img.offsets[1] + size_t{row} * img.pitches[1],
-                        stagingNv12.data() + ySize + size_t{row} * w, w);
+        if (isHdr10) {
+            const size_t rowBytes = size_t{w} * 2U;
+            const auto* const srcY = reinterpret_cast<const uint8_t*>(stagingP010.data());
+            const auto* const srcUv = reinterpret_cast<const uint8_t*>(stagingP010.data() + yCount);
+            for (uint32_t row = 0; row < h; row++) {
+                std::memcpy(base + img.offsets[0] + size_t{row} * img.pitches[0],
+                            srcY + size_t{row} * rowBytes, rowBytes);
+            }
+            for (uint32_t row = 0; row < h / 2U; row++) {
+                std::memcpy(base + img.offsets[1] + size_t{row} * img.pitches[1],
+                            srcUv + size_t{row} * rowBytes, rowBytes);
+            }
+        } else {
+            for (uint32_t row = 0; row < h; row++) {
+                std::memcpy(base + img.offsets[0] + size_t{row} * img.pitches[0],
+                            stagingNv12.data() + size_t{row} * w, w);
+            }
+            for (uint32_t row = 0; row < h / 2U; row++) {
+                std::memcpy(base + img.offsets[1] + size_t{row} * img.pitches[1],
+                            stagingNv12.data() + yCount + size_t{row} * w, w);
+            }
         }
         api.unmapBuffer(dpy, img.buf);
         return true;
@@ -747,18 +902,25 @@ struct VaapiEncoder::Impl {
         if (frame.data == nullptr) return false;
         const uint32_t w = params.video.width;
         const uint32_t h = params.video.height;
-        const size_t ySize = size_t{w} * h;
-        const size_t uvSize = size_t{w} * (h / 2U);
-        if (stagingNv12.size() < ySize + uvSize) stagingNv12.resize(ySize + uvSize);
+        const size_t yCount = size_t{w} * h;
+        const size_t uvCount = size_t{w} * (h / 2U);
         const PixelSource ps{frame.data,   frame.dataSize, frame.width,
                              frame.height, frame.stride,   frame.drmFormat};
-        const Nv12Dest dst{stagingNv12.data(), w, stagingNv12.data() + ySize, w, w, h};
-        if (!convertToNv12Bt709(ps, dst)) return false;
+        if (isHdr10) {
+            if (stagingP010.size() < yCount + uvCount) stagingP010.resize(yCount + uvCount);
+            const P010Dest dst{
+                stagingP010.data(), w * 2U, stagingP010.data() + yCount, w * 2U, w, h};
+            if (!convertToP010Bt2020Pq(ps, dst)) return false;
+        } else {
+            if (stagingNv12.size() < yCount + uvCount) stagingNv12.resize(yCount + uvCount);
+            const Nv12Dest dst{stagingNv12.data(), w, stagingNv12.data() + yCount, w, w, h};
+            if (!convertToNv12Bt709(ps, dst)) return false;
+        }
 
         // Fast path: vaDeriveImage when the driver allows direct linear mapping.
         VAImage img{};
         if (api.deriveImage(dpy, inputSurface, &img) == VA_STATUS_SUCCESS) {
-            const bool ok = copyStagingIntoImage(img, w, h, ySize);
+            const bool ok = copyStagingIntoImage(img, w, h, yCount);
             api.destroyImage(dpy, img.imageId);
             if (ok) return true;
         }
@@ -768,16 +930,16 @@ struct VaapiEncoder::Impl {
         if (api.createImage == nullptr || api.putImage == nullptr) return false;
         if (!hasCpuUploadImage) {
             VAImageFormat fmt{};
-            fmt.fourcc = FOURCC_NV12;
+            fmt.fourcc = isHdr10 ? FOURCC_P010 : FOURCC_NV12;
             fmt.byteOrder = 1U; // VA_LSB_FIRST
-            fmt.bitsPerPixel = 12U;
+            fmt.bitsPerPixel = isHdr10 ? 24U : 12U;
             if (api.createImage(dpy, &fmt, static_cast<int>(w), static_cast<int>(h),
                                 &cpuUploadImage) != VA_STATUS_SUCCESS) {
                 return false;
             }
             hasCpuUploadImage = true;
         }
-        if (!copyStagingIntoImage(cpuUploadImage, w, h, ySize)) return false;
+        if (!copyStagingIntoImage(cpuUploadImage, w, h, yCount)) return false;
         return api.putImage(dpy, inputSurface, cpuUploadImage.imageId, 0, 0, w, h, 0, 0, w, h) ==
                VA_STATUS_SUCCESS;
     }
@@ -829,13 +991,8 @@ PictureStartResult VaapiEncoder::start(const PictureStart& what, uint32_t /*srcW
     PictureStartResult res;
     res.stage = PictureStage::Encode;
 
-    // VA-API packed-slice implementation here targets H.264; HEVC falls through
-    // cleanly if a viewer picked HEVC unless VA-API HEVC packed headers are used.
-    if (what.video.codec != VideoCodec::H264) {
-        res.reason = PictureReason::GraphicsFailed;
-        res.detail = "VA-API encode path requires H.264 codec selection.";
-        return res;
-    }
+    const bool wantHevc = (what.video.codec == VideoCodec::Hevc);
+    const bool wantHdr10 = wantHevc && what.video.hdr10 && what.hdrMode != HdrMode::Sdr;
 
     auto st = std::make_unique<Impl>();
     if (!st->api.load()) {
@@ -862,8 +1019,18 @@ PictureStartResult VaapiEncoder::start(const PictureStart& what, uint32_t /*srcW
     }
 
     // Pick profile & entrypoint (preferring VAEntrypointEncSliceLP over EncSlice).
-    const std::array<int, 3> candidates = {VA_PROFILE_H264_HIGH, VA_PROFILE_H264_MAIN,
-                                           VA_PROFILE_H264_CONSTRAINED_BASELINE};
+    std::vector<int> candidates;
+    if (wantHevc) {
+        if (wantHdr10) {
+            candidates = {VA_PROFILE_HEVC_MAIN10};
+        } else {
+            candidates = {VA_PROFILE_HEVC_MAIN};
+        }
+    } else {
+        candidates = {VA_PROFILE_H264_HIGH, VA_PROFILE_H264_MAIN,
+                      VA_PROFILE_H264_CONSTRAINED_BASELINE};
+    }
+
     int chosenProfile = -1;
     int chosenEp = -1;
     const int maxEp = std::max(st->api.maxNumEntrypoints(st->dpy), 1);
@@ -889,16 +1056,21 @@ PictureStartResult VaapiEncoder::start(const PictureStart& what, uint32_t /*srcW
     if (chosenProfile < 0) {
         st->destroyAll();
         res.reason = PictureReason::NoEncoder;
-        res.detail = "VA-API driver exposes no H.264 encode entrypoint.";
+        res.detail = wantHdr10  ? "VA-API driver exposes no HEVC Main10 (10-bit) encode entrypoint."
+                     : wantHevc ? "VA-API driver exposes no HEVC encode entrypoint."
+                                : "VA-API driver exposes no H.264 encode entrypoint.";
         return res;
     }
     st->profile = chosenProfile;
+    st->isHevc = wantHevc;
+    st->isHdr10 = (chosenProfile == VA_PROFILE_HEVC_MAIN10);
     st->params = what;
     st->currentBps =
         static_cast<uint32_t>(std::clamp<uint64_t>(what.bitsPerSecond, 500'000ULL, 100'000'000ULL));
 
+    const uint32_t surfaceRtFmt = st->isHdr10 ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420;
     VAConfigAttrib encAttribs[3]{};
-    encAttribs[0] = {VA_ATTRIB_RT_FORMAT, VA_RT_FORMAT_YUV420};
+    encAttribs[0] = {VA_ATTRIB_RT_FORMAT, surfaceRtFmt};
     encAttribs[1] = {VA_ATTRIB_RATE_CONTROL, VA_RC_CBR};
     int encAttribCount = 2;
 
@@ -918,23 +1090,23 @@ PictureStartResult VaapiEncoder::start(const PictureStart& what, uint32_t /*srcW
                                                 encAttribCount, &st->encConfig);
     if (cfgSt != VA_STATUS_SUCCESS) {
         st->destroyAll();
-        res.detail = "vaCreateConfig for H.264 encode failed.";
+        res.detail = "vaCreateConfig for VA-API encode failed.";
         res.code = cfgSt;
         return res;
     }
 
     const uint32_t w = what.video.width;
     const uint32_t h = what.video.height;
-    VASurfaceAttrib nv12Attrib{};
-    nv12Attrib.type = VA_SURFACE_ATTRIB_PIXEL_FORMAT;
-    nv12Attrib.flags = VA_SURFACE_ATTRIB_SETTABLE;
-    nv12Attrib.value.type = VA_GENERIC_VALUE_TYPE_INTEGER;
-    nv12Attrib.value.value.i = static_cast<int32_t>(FOURCC_NV12);
+    VASurfaceAttrib pixAttrib{};
+    pixAttrib.type = VA_SURFACE_ATTRIB_PIXEL_FORMAT;
+    pixAttrib.flags = VA_SURFACE_ATTRIB_SETTABLE;
+    pixAttrib.value.type = VA_GENERIC_VALUE_TYPE_INTEGER;
+    pixAttrib.value.value.i = static_cast<int32_t>(st->isHdr10 ? FOURCC_P010 : FOURCC_NV12);
 
-    if (st->api.createSurfaces(st->dpy, VA_RT_FORMAT_YUV420, w, h, &st->inputSurface, 1,
-                               &nv12Attrib, 1) != VA_STATUS_SUCCESS ||
-        st->api.createSurfaces(st->dpy, VA_RT_FORMAT_YUV420, w, h, st->reconSurfaces, 2,
-                               &nv12Attrib, 1) != VA_STATUS_SUCCESS) {
+    if (st->api.createSurfaces(st->dpy, surfaceRtFmt, w, h, &st->inputSurface, 1, &pixAttrib, 1) !=
+            VA_STATUS_SUCCESS ||
+        st->api.createSurfaces(st->dpy, surfaceRtFmt, w, h, st->reconSurfaces, 2, &pixAttrib, 1) !=
+            VA_STATUS_SUCCESS) {
         st->destroyAll();
         res.detail = "vaCreateSurfaces for VA-API encode failed.";
         return res;
@@ -956,7 +1128,7 @@ PictureStartResult VaapiEncoder::start(const PictureStart& what, uint32_t /*srcW
         return res;
     }
 
-    // Optional VPP context for zero-copy DMA-BUF RGB/BGRx -> BT.709 NV12 scaling.
+    // Optional VPP context for zero-copy DMA-BUF RGB/BGRx -> BT.709 NV12 or BT.2020 PQ P010.
     if (st->api.createConfig(st->dpy, VA_PROFILE_NONE, VA_ENTRYPOINT_VIDEO_PROC, nullptr, 0,
                              &st->vppConfig) == VA_STATUS_SUCCESS) {
         if (st->api.createContext(st->dpy, st->vppConfig, static_cast<int>(w), static_cast<int>(h),
@@ -971,14 +1143,22 @@ PictureStartResult VaapiEncoder::start(const PictureStart& what, uint32_t /*srcW
     hp.width = w;
     hp.height = h;
     hp.fps = what.video.fps;
-    hp.profileIdc = chosenProfile == VA_PROFILE_H264_HIGH   ? 100U
-                    : chosenProfile == VA_PROFILE_H264_MAIN ? 77U
-                                                            : 66U;
-    hp.levelIdc = 42U;
     hp.maxRefFrames = 1U;
-    hp.cabac = chosenProfile != VA_PROFILE_H264_CONSTRAINED_BASELINE;
-    st->packedSps = buildH264SpsNal(hp);
-    st->packedPps = buildH264PpsNal(hp);
+    hp.hdr10 = st->isHdr10;
+    if (st->isHevc) {
+        hp.levelIdc = (w > 1920U || h > 1080U) ? 150U : 120U;
+        st->packedVps = buildHevcVpsNal(hp);
+        st->packedSps = buildHevcSpsNal(hp);
+        st->packedPps = buildHevcPpsNal(hp);
+    } else {
+        hp.profileIdc = chosenProfile == VA_PROFILE_H264_HIGH   ? 100U
+                        : chosenProfile == VA_PROFILE_H264_MAIN ? 77U
+                                                                : 66U;
+        hp.levelIdc = 42U;
+        hp.cabac = chosenProfile != VA_PROFILE_H264_CONSTRAINED_BASELINE;
+        st->packedSps = buildH264SpsNal(hp);
+        st->packedPps = buildH264PpsNal(hp);
+    }
     const size_t initialReserve = std::min<uint32_t>(codedSize, 2U * 1024U * 1024U);
     st->rawCodedBuf.reserve(initialReserve);
     st->outputBuf.reserve(initialReserve);
@@ -995,7 +1175,7 @@ LinuxEncodeResult VaapiEncoder::encode(const LinuxEncodeRequest& req) {
 
     if (req.order.bitsPerSecond > 0) reconfigureBitrate(req.order.bitsPerSecond);
 
-    // On `Again`, keep the previous NV12 input surface untouched so zero pixel
+    // On `Again`, keep the previous NV12/P010 input surface untouched so zero pixel
     // upload occurs and the encoder produces a tiny all-skip P-frame.
     if (!req.stillAgain || !impl_->hasPrevFrame) {
         const bool imported = req.frame.isDmaBuf && impl_->submitDmaBufVpp(req.frame);
@@ -1012,126 +1192,208 @@ LinuxEncodeResult VaapiEncoder::encode(const LinuxEncodeRequest& req) {
 
     const uint32_t w = impl_->params.video.width;
     const uint32_t h = impl_->params.video.height;
-    const uint32_t mbW = (w + 15U) / 16U;
-    const uint32_t mbH = (h + 15U) / 16U;
     const VASurfaceID curRecon = impl_->reconSurfaces[impl_->reconIdx & 1U];
     const VASurfaceID refRecon = impl_->reconSurfaces[(impl_->reconIdx + 1U) & 1U];
 
-    std::vector<VABufferID> bufs;
-    bufs.reserve(10);
+    std::array<VABufferID, 16> bufs{};
+    size_t bufCount = 0U;
 
+    const auto pushBufId = [&](VABufferID id) {
+        if (id != VA_INVALID_ID && bufCount < bufs.size()) bufs[bufCount++] = id;
+    };
     const auto addBuf = [&](int type, uint32_t size, void* data) -> bool {
+        if (bufCount >= bufs.size()) return false;
         VABufferID id = VA_INVALID_ID;
         if (impl_->api.createBuffer(impl_->dpy, impl_->encCtx, type, size, 1, data, &id) !=
             VA_STATUS_SUCCESS) {
             return false;
         }
-        bufs.push_back(id);
+        bufs[bufCount++] = id;
         return true;
     };
 
-    if (idr) {
-        VAEncSequenceParameterBufferH264 seq{};
-        seq.seqParameterSetId = 0;
-        seq.levelIdc = 42;
-        seq.intraPeriod = 0xFFFFFFFFU;
-        seq.intraIdrPeriod = 0xFFFFFFFFU;
-        seq.ipPeriod = 1;
-        seq.bitsPerSecond = impl_->currentBps;
-        seq.maxNumRefFrames = 1;
-        seq.pictureWidthInMbs = static_cast<uint16_t>(mbW);
-        seq.pictureHeightInMbs = static_cast<uint16_t>(mbH);
-        // libva va_enc_h264.h seq_fields: chroma_format_idc=1 (bits 0..1),
-        // frame_mbs_only_flag=1 (bit 2), direct_8x8_inference_flag=1 (bit 5),
-        // pic_order_cnt_type=2 (bits 10..11).
-        seq.seqFieldsValue = (1U << 0U) | (1U << 2U) | (1U << 5U) | (2U << 10U);
-        const uint32_t cropR = (mbW * 16U - w) / 2U;
-        const uint32_t cropB = (mbH * 16U - h) / 2U;
-        if (cropR != 0 || cropB != 0) {
-            seq.frameCroppingFlag = 1;
-            seq.frameCropRightOffset = cropR;
-            seq.frameCropBottomOffset = cropB;
+    if (impl_->isHevc) {
+        const uint32_t ctuW = (w + 63U) / 64U;
+        const uint32_t ctuH = (h + 63U) / 64U;
+        if (idr) {
+            VAEncSequenceParameterBufferHEVC seq{};
+            seq.generalProfileIdc = impl_->isHdr10 ? 2U : 1U;
+            seq.generalLevelIdc = (w > 1920U || h > 1080U) ? 150U : 120U;
+            seq.intraPeriod = 0xFFFFFFFFU;
+            seq.intraIdrPeriod = 0xFFFFFFFFU;
+            seq.ipPeriod = 1U;
+            seq.bitsPerSecond = impl_->currentBps;
+            seq.picWidthInLumaSamples = static_cast<uint16_t>((w + 7U) & ~7U);
+            seq.picHeightInLumaSamples = static_cast<uint16_t>((h + 7U) & ~7U);
+            const uint32_t bitDepthMinus8 = impl_->isHdr10 ? 2U : 0U;
+            // seq_fields: chroma_format_idc=1 (bits 0..1), bit_depth_luma_minus8 (bits 3..5),
+            // bit_depth_chroma_minus8 (bits 6..8), strong_intra_smoothing_enabled_flag (bit 13).
+            seq.seqFieldsValue = 1U | (bitDepthMinus8 << 3U) | (bitDepthMinus8 << 6U) | (1U << 13U);
+            seq.log2MinLumaCodingBlockSizeMinus3 = 0U;
+            seq.log2DiffMaxMinLumaCodingBlockSize = 3U;
+            seq.log2MinTransformBlockSizeMinus2 = 0U;
+            seq.log2DiffMaxMinTransformBlockSize = 3U;
+            seq.vuiParametersPresentFlag = 1U;
+            addBuf(VA_BUF_ENC_SEQ_PARAM, sizeof(seq), &seq);
+
+            VAEncPackedHeaderParameterBuffer vpsHdr{};
+            vpsHdr.type = VA_ENC_PACKED_HEADER_SEQUENCE;
+            vpsHdr.bitLength = static_cast<uint32_t>(impl_->packedVps.size() * 8U);
+            vpsHdr.hasEmulationBytes = 1;
+            addBuf(VA_BUF_ENC_PACKED_HEADER_PARAM, sizeof(vpsHdr), &vpsHdr);
+            addBuf(VA_BUF_ENC_PACKED_HEADER_DATA, static_cast<uint32_t>(impl_->packedVps.size()),
+                   impl_->packedVps.data());
+
+            VAEncPackedHeaderParameterBuffer spsHdr{};
+            spsHdr.type = VA_ENC_PACKED_HEADER_SEQUENCE;
+            spsHdr.bitLength = static_cast<uint32_t>(impl_->packedSps.size() * 8U);
+            spsHdr.hasEmulationBytes = 1;
+            addBuf(VA_BUF_ENC_PACKED_HEADER_PARAM, sizeof(spsHdr), &spsHdr);
+            addBuf(VA_BUF_ENC_PACKED_HEADER_DATA, static_cast<uint32_t>(impl_->packedSps.size()),
+                   impl_->packedSps.data());
+
+            VAEncPackedHeaderParameterBuffer ppsHdr{};
+            ppsHdr.type = VA_ENC_PACKED_HEADER_PICTURE;
+            ppsHdr.bitLength = static_cast<uint32_t>(impl_->packedPps.size() * 8U);
+            ppsHdr.hasEmulationBytes = 1;
+            addBuf(VA_BUF_ENC_PACKED_HEADER_PARAM, sizeof(ppsHdr), &ppsHdr);
+            addBuf(VA_BUF_ENC_PACKED_HEADER_DATA, static_cast<uint32_t>(impl_->packedPps.size()),
+                   impl_->packedPps.data());
         }
-        seq.vuiParametersPresentFlag = 1;
-        addBuf(VA_BUF_ENC_SEQ_PARAM, sizeof(seq), &seq);
 
-        VAEncPackedHeaderParameterBuffer spsHdr{};
-        spsHdr.type = VA_ENC_PACKED_HEADER_SEQUENCE;
-        spsHdr.bitLength = static_cast<uint32_t>(impl_->packedSps.size() * 8U);
-        spsHdr.hasEmulationBytes = 1;
-        addBuf(VA_BUF_ENC_PACKED_HEADER_PARAM, sizeof(spsHdr), &spsHdr);
-        addBuf(VA_BUF_ENC_PACKED_HEADER_DATA, static_cast<uint32_t>(impl_->packedSps.size()),
-               impl_->packedSps.data());
+        pushBufId(impl_->makeMiscRateControlBuf(impl_->currentBps));
+        pushBufId(impl_->makeMiscHrdBuf(impl_->currentBps));
+        pushBufId(impl_->makeMiscFramerateBuf());
 
-        VAEncPackedHeaderParameterBuffer ppsHdr{};
-        ppsHdr.type = VA_ENC_PACKED_HEADER_PICTURE;
-        ppsHdr.bitLength = static_cast<uint32_t>(impl_->packedPps.size() * 8U);
-        ppsHdr.hasEmulationBytes = 1;
-        addBuf(VA_BUF_ENC_PACKED_HEADER_PARAM, sizeof(ppsHdr), &ppsHdr);
-        addBuf(VA_BUF_ENC_PACKED_HEADER_DATA, static_cast<uint32_t>(impl_->packedPps.size()),
-               impl_->packedPps.data());
+        VAEncPictureParameterBufferHEVC pic{};
+        pic.decodedCurrPic.pictureId = curRecon;
+        pic.decodedCurrPic.picOrderCnt = static_cast<int32_t>(impl_->frameNum & 0x7FFFFFFFU);
+        for (VAPictureHEVC& ref : pic.referenceFrames) ref = invalidHevcPic();
+        if (!idr) {
+            pic.referenceFrames[0].pictureId = refRecon;
+            pic.referenceFrames[0].picOrderCnt =
+                static_cast<int32_t>((impl_->frameNum - 1U) & 0x7FFFFFFFU);
+            pic.referenceFrames[0].flags = 0U;
+        }
+        pic.codedBuf = impl_->codedBuf;
+        pic.collocatedRefPicIndex = 0xFFU;
+        pic.picInitQp = req.stillAgain ? 34U : 26U;
+        pic.nalUnitType = idr ? 19U : 1U; // IDR_W_RADL = 19, TRAIL_R = 1
+        // pic_fields: idr_pic_flag (bit 0), coding_type (bits 1..2: 1=I, 2=P),
+        // reference_pic_flag (bit 3), loop_filter_across_slices_enabled_flag (bit 13).
+        pic.picFieldsValue = (idr ? 1U : 0U) | ((idr ? 1U : 2U) << 1U) | (1U << 3U) | (1U << 13U);
+        addBuf(VA_BUF_ENC_PIC_PARAM, sizeof(pic), &pic);
+
+        VAEncSliceParameterBufferHEVC slice{};
+        slice.sliceSegmentAddress = 0U;
+        slice.numCtuInSlice = ctuW * ctuH;
+        slice.sliceType = idr ? 2U : 1U; // HEVC: I = 2, P = 1
+        for (VAPictureHEVC& ref : slice.refPicList0) ref = invalidHevcPic();
+        for (VAPictureHEVC& ref : slice.refPicList1) ref = invalidHevcPic();
+        if (!idr) slice.refPicList0[0] = pic.referenceFrames[0];
+        slice.maxNumMergeCand = 5U;
+        slice.sliceQpDelta = req.stillAgain ? 8 : 0;
+        // slice_fields: last_slice_of_pic_flag (bit 0), slice_loop_filter_across_slices_enabled
+        // (bit 6).
+        slice.sliceFieldsValue = 1U | (1U << 6U);
+        addBuf(VA_BUF_ENC_SLICE_PARAM, sizeof(slice), &slice);
+    } else {
+        const uint32_t mbW = (w + 15U) / 16U;
+        const uint32_t mbH = (h + 15U) / 16U;
+        if (idr) {
+            VAEncSequenceParameterBufferH264 seq{};
+            seq.seqParameterSetId = 0;
+            seq.levelIdc = 42;
+            seq.intraPeriod = 0xFFFFFFFFU;
+            seq.intraIdrPeriod = 0xFFFFFFFFU;
+            seq.ipPeriod = 1;
+            seq.bitsPerSecond = impl_->currentBps;
+            seq.maxNumRefFrames = 1;
+            seq.pictureWidthInMbs = static_cast<uint16_t>(mbW);
+            seq.pictureHeightInMbs = static_cast<uint16_t>(mbH);
+            seq.seqFieldsValue = (1U << 0U) | (1U << 2U) | (1U << 5U) | (2U << 10U);
+            const uint32_t cropR = (mbW * 16U - w) / 2U;
+            const uint32_t cropB = (mbH * 16U - h) / 2U;
+            if (cropR != 0 || cropB != 0) {
+                seq.frameCroppingFlag = 1;
+                seq.frameCropRightOffset = cropR;
+                seq.frameCropBottomOffset = cropB;
+            }
+            seq.vuiParametersPresentFlag = 1;
+            addBuf(VA_BUF_ENC_SEQ_PARAM, sizeof(seq), &seq);
+
+            VAEncPackedHeaderParameterBuffer spsHdr{};
+            spsHdr.type = VA_ENC_PACKED_HEADER_SEQUENCE;
+            spsHdr.bitLength = static_cast<uint32_t>(impl_->packedSps.size() * 8U);
+            spsHdr.hasEmulationBytes = 1;
+            addBuf(VA_BUF_ENC_PACKED_HEADER_PARAM, sizeof(spsHdr), &spsHdr);
+            addBuf(VA_BUF_ENC_PACKED_HEADER_DATA, static_cast<uint32_t>(impl_->packedSps.size()),
+                   impl_->packedSps.data());
+
+            VAEncPackedHeaderParameterBuffer ppsHdr{};
+            ppsHdr.type = VA_ENC_PACKED_HEADER_PICTURE;
+            ppsHdr.bitLength = static_cast<uint32_t>(impl_->packedPps.size() * 8U);
+            ppsHdr.hasEmulationBytes = 1;
+            addBuf(VA_BUF_ENC_PACKED_HEADER_PARAM, sizeof(ppsHdr), &ppsHdr);
+            addBuf(VA_BUF_ENC_PACKED_HEADER_DATA, static_cast<uint32_t>(impl_->packedPps.size()),
+                   impl_->packedPps.data());
+        }
+
+        pushBufId(impl_->makeMiscRateControlBuf(impl_->currentBps));
+        pushBufId(impl_->makeMiscHrdBuf(impl_->currentBps));
+        pushBufId(impl_->makeMiscFramerateBuf());
+
+        const uint16_t curFrameNum = vaapiWrapH264FrameNum(impl_->frameNum);
+        const uint16_t prevFrameNum = vaapiWrapH264FrameNum(impl_->frameNum - 1U);
+
+        VAEncPictureParameterBufferH264 pic{};
+        pic.currPic.pictureId = curRecon;
+        pic.currPic.frameIdx = curFrameNum;
+        pic.currPic.topFieldOrderCnt = static_cast<int32_t>((impl_->frameNum * 2U) & 0x7FFFFFFFU);
+        pic.currPic.bottomFieldOrderCnt = pic.currPic.topFieldOrderCnt;
+        for (VAPictureH264& ref : pic.referenceFrames) ref = invalidH264Pic();
+        if (!idr) {
+            pic.referenceFrames[0].pictureId = refRecon;
+            pic.referenceFrames[0].frameIdx = prevFrameNum;
+            pic.referenceFrames[0].flags = 8U; // VA_PICTURE_H264_SHORT_TERM_REFERENCE
+            pic.referenceFrames[0].topFieldOrderCnt =
+                static_cast<int32_t>(((impl_->frameNum - 1U) * 2U) & 0x7FFFFFFFU);
+            pic.referenceFrames[0].bottomFieldOrderCnt = pic.referenceFrames[0].topFieldOrderCnt;
+        }
+        pic.codedBuf = impl_->codedBuf;
+        pic.frameNum = curFrameNum;
+        pic.picInitQp = req.stillAgain ? 34 : 26;
+        const uint32_t cabacBit =
+            impl_->profile != VA_PROFILE_H264_CONSTRAINED_BASELINE ? (1U << 3U) : 0U;
+        const uint32_t transform8x8Bit = impl_->profile == VA_PROFILE_H264_HIGH ? (1U << 8U) : 0U;
+        pic.picFieldsValue = (idr ? 1U : 0U) | (1U << 1U) | cabacBit | transform8x8Bit | (1U << 9U);
+        addBuf(VA_BUF_ENC_PIC_PARAM, sizeof(pic), &pic);
+
+        VAEncSliceParameterBufferH264 slice{};
+        slice.macroblockAddress = 0;
+        slice.numMacroblocks = mbW * mbH;
+        slice.macroblockInfo = VA_INVALID_ID;
+        slice.sliceType = idr ? 2 : 0; // I = 2, P = 0
+        slice.idrPicId = idr ? impl_->idrPicId : 0U;
+        if (idr) impl_->idrPicId = static_cast<uint16_t>((impl_->idrPicId + 1U) & 0xFFFFU);
+        slice.numRefIdxActiveOverrideFlag = idr ? 0 : 1;
+        slice.numRefIdxL0ActiveMinus1 = 0;
+        for (VAPictureH264& ref : slice.refPicList0) ref = invalidH264Pic();
+        for (VAPictureH264& ref : slice.refPicList1) ref = invalidH264Pic();
+        if (!idr) slice.refPicList0[0] = pic.referenceFrames[0];
+        slice.sliceQpDelta = req.stillAgain ? 8 : 0;
+        addBuf(VA_BUF_ENC_SLICE_PARAM, sizeof(slice), &slice);
     }
-
-    const VABufferID rcBuf = impl_->makeMiscRateControlBuf(impl_->currentBps);
-    const VABufferID hrdBuf = impl_->makeMiscHrdBuf(impl_->currentBps);
-    const VABufferID frBuf = impl_->makeMiscFramerateBuf();
-    if (rcBuf != VA_INVALID_ID) bufs.push_back(rcBuf);
-    if (hrdBuf != VA_INVALID_ID) bufs.push_back(hrdBuf);
-    if (frBuf != VA_INVALID_ID) bufs.push_back(frBuf);
-
-    const uint16_t curFrameNum = vaapiWrapH264FrameNum(impl_->frameNum);
-    const uint16_t prevFrameNum = vaapiWrapH264FrameNum(impl_->frameNum - 1U);
-
-    VAEncPictureParameterBufferH264 pic{};
-    pic.currPic.pictureId = curRecon;
-    pic.currPic.frameIdx = curFrameNum;
-    pic.currPic.topFieldOrderCnt = static_cast<int32_t>((impl_->frameNum * 2U) & 0x7FFFFFFFU);
-    pic.currPic.bottomFieldOrderCnt = pic.currPic.topFieldOrderCnt;
-    for (VAPictureH264& ref : pic.referenceFrames) ref = invalidH264Pic();
-    if (!idr) {
-        pic.referenceFrames[0].pictureId = refRecon;
-        pic.referenceFrames[0].frameIdx = prevFrameNum;
-        pic.referenceFrames[0].flags = 8U; // VA_PICTURE_H264_SHORT_TERM_REFERENCE
-        pic.referenceFrames[0].topFieldOrderCnt =
-            static_cast<int32_t>(((impl_->frameNum - 1U) * 2U) & 0x7FFFFFFFU);
-        pic.referenceFrames[0].bottomFieldOrderCnt = pic.referenceFrames[0].topFieldOrderCnt;
-    }
-    pic.codedBuf = impl_->codedBuf;
-    pic.frameNum = curFrameNum;
-    pic.picInitQp = req.stillAgain ? 34 : 26;
-    // libva va_enc_h264.h pic_fields: idr_pic_flag (bit 0), reference_pic_flag (bits 1..2),
-    // entropy_coding_mode_flag (bit 3), transform_8x8_mode_flag (bit 8),
-    // deblocking_filter_control_present_flag (bit 9).
-    const uint32_t cabacBit =
-        impl_->profile != VA_PROFILE_H264_CONSTRAINED_BASELINE ? (1U << 3U) : 0U;
-    const uint32_t transform8x8Bit = impl_->profile == VA_PROFILE_H264_HIGH ? (1U << 8U) : 0U;
-    pic.picFieldsValue = (idr ? 1U : 0U) | (1U << 1U) | cabacBit | transform8x8Bit | (1U << 9U);
-    addBuf(VA_BUF_ENC_PIC_PARAM, sizeof(pic), &pic);
-
-    VAEncSliceParameterBufferH264 slice{};
-    slice.macroblockAddress = 0;
-    slice.numMacroblocks = mbW * mbH;
-    slice.macroblockInfo = VA_INVALID_ID;
-    slice.sliceType = idr ? 2 : 0; // I = 2, P = 0
-    slice.idrPicId = idr ? impl_->idrPicId : 0U;
-    if (idr) impl_->idrPicId = static_cast<uint16_t>((impl_->idrPicId + 1U) & 0xFFFFU);
-    slice.numRefIdxActiveOverrideFlag = idr ? 0 : 1;
-    slice.numRefIdxL0ActiveMinus1 = 0;
-    for (VAPictureH264& ref : slice.refPicList0) ref = invalidH264Pic();
-    for (VAPictureH264& ref : slice.refPicList1) ref = invalidH264Pic();
-    if (!idr) slice.refPicList0[0] = pic.referenceFrames[0];
-    slice.sliceQpDelta = req.stillAgain ? 8 : 0;
-    addBuf(VA_BUF_ENC_SLICE_PARAM, sizeof(slice), &slice);
 
     const VAStatus beg = impl_->api.beginPicture(impl_->dpy, impl_->encCtx, impl_->inputSurface);
     const VAStatus rnd = beg == VA_STATUS_SUCCESS
                              ? impl_->api.renderPicture(impl_->dpy, impl_->encCtx, bufs.data(),
-                                                        static_cast<int>(bufs.size()))
+                                                        static_cast<int>(bufCount))
                              : beg;
     const VAStatus end =
         rnd == VA_STATUS_SUCCESS ? impl_->api.endPicture(impl_->dpy, impl_->encCtx) : rnd;
 
-    for (const VABufferID b : bufs) impl_->api.destroyBuffer(impl_->dpy, b);
+    for (size_t i = 0U; i < bufCount; ++i) impl_->api.destroyBuffer(impl_->dpy, bufs[i]);
 
     if (end != VA_STATUS_SUCCESS ||
         impl_->api.syncSurface(impl_->dpy, impl_->inputSurface) != VA_STATUS_SUCCESS) {
@@ -1164,7 +1426,13 @@ LinuxEncodeResult VaapiEncoder::encode(const LinuxEncodeRequest& req) {
         out.status = LinuxEncodeStatus::LeftOut;
         return out;
     }
-    sanitizeAnnexB(VideoCodec::H264, impl_->rawCodedBuf, impl_->outputBuf);
+    const ColorProfile profile =
+        impl_->isHdr10 ? ColorProfile::Hdr10PqBt2020Limited : ColorProfile::SdrBt709Limited;
+    const std::optional<Hdr10MasteringMetadata> seiMeta =
+        impl_->isHdr10 ? std::optional<Hdr10MasteringMetadata>{Hdr10MasteringMetadata{}}
+                       : std::nullopt;
+    sanitizeAnnexB(impl_->isHevc ? VideoCodec::Hevc : VideoCodec::H264, impl_->rawCodedBuf,
+                   impl_->outputBuf, profile, seiMeta);
     out.status = LinuxEncodeStatus::Ok;
     out.annexB = impl_->outputBuf;
     return out;

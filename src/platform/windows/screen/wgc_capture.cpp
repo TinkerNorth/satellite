@@ -10,35 +10,15 @@
 
 namespace satellite::screen::win {
 
-namespace {
-
 // Standard WinRT / Windows.Graphics.Capture ABI definitions matching the Windows 10/11 SDK.
-// Declared locally with explicit IIDs so MinGW-w64 compiles identically to MSVC without C++/WinRT.
+// Declared at external namespace linkage (never in an anonymous namespace): their concrete
+// implementations live inside OS DLLs (windows.graphics.capture.dll), so internal linkage
+// would let GCC -fdevirtualize treat them as closed-world with zero subclasses and fold
+// virtual calls into __cxa_pure_virtual.
 struct SizeInt32Abi {
     INT32 Width = 0;
     INT32 Height = 0;
 };
-
-constexpr INT32 DIRECTX_PIXEL_FORMAT_B8G8R8A8_UNORM = 87;
-
-constexpr IID IID_IClosableAbi = {
-    0x30D5A829, 0x7FA4, 0x4026, {0x83, 0xBB, 0xD7, 0x5B, 0xAE, 0x4E, 0xA9, 0x9E}};
-constexpr IID IID_IDirect3DDeviceAbi = {
-    0xA37624AB, 0x8D5F, 0x4650, {0x9D, 0x3E, 0x9E, 0xAE, 0x3D, 0x9B, 0xC6, 0x70}};
-constexpr IID IID_IGraphicsCaptureItemInteropAbi = {
-    0x3628E81B, 0x3CAC, 0x4C60, {0xB7, 0xF4, 0x23, 0xCE, 0x0E, 0x0C, 0x33, 0x56}};
-constexpr IID IID_IGraphicsCaptureItemAbi = {
-    0x79C3F95B, 0x31F7, 0x4EC2, {0xA4, 0x64, 0x63, 0x2E, 0xF5, 0xD3, 0x07, 0x60}};
-constexpr IID IID_IDirect3D11CaptureFramePoolStatics2Abi = {
-    0x589B103F, 0x6BBC, 0x5DF5, {0xA9, 0x91, 0x02, 0xE2, 0x8B, 0x3B, 0x66, 0xD5}};
-constexpr IID IID_IDirect3D11CaptureFramePoolAbi = {
-    0x24EB6D22, 0x1975, 0x422E, {0x82, 0xE7, 0x78, 0x0D, 0xBD, 0x8D, 0xDF, 0x24}};
-constexpr IID IID_IGraphicsCaptureSession2Abi = {
-    0x2C39AE40, 0x7D2E, 0x5044, {0x80, 0x4E, 0x8B, 0x67, 0x99, 0xD4, 0xCF, 0x9E}};
-constexpr IID IID_IGraphicsCaptureSession3Abi = {
-    0xF2CDD966, 0x22AE, 0x5EA1, {0x95, 0x96, 0x3A, 0x28, 0x93, 0x44, 0xC3, 0xBE}};
-constexpr IID IID_IDirect3DDxgiInterfaceAccessAbi = {
-    0xA9B3D012, 0x3DF2, 0x4EE3, {0xB8, 0xD1, 0x86, 0x95, 0xF4, 0x57, 0xD3, 0xC1}};
 
 struct IClosableAbi : IInspectable {
     virtual HRESULT STDMETHODCALLTYPE Close() = 0;
@@ -91,6 +71,29 @@ struct IDirect3DDxgiInterfaceAccessAbi : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE GetInterface(REFIID iid, void** object) = 0;
 };
 
+namespace {
+
+constexpr INT32 DIRECTX_PIXEL_FORMAT_B8G8R8A8_UNORM = 87;
+
+constexpr IID IID_IClosableAbi = {
+    0x30D5A829, 0x7FA4, 0x4026, {0x83, 0xBB, 0xD7, 0x5B, 0xAE, 0x4E, 0xA9, 0x9E}};
+constexpr IID IID_IDirect3DDeviceAbi = {
+    0xA37624AB, 0x8D5F, 0x4650, {0x9D, 0x3E, 0x9E, 0xAE, 0x3D, 0x9B, 0xC6, 0x70}};
+constexpr IID IID_IGraphicsCaptureItemInteropAbi = {
+    0x3628E81B, 0x3CAC, 0x4C60, {0xB7, 0xF4, 0x23, 0xCE, 0x0E, 0x0C, 0x33, 0x56}};
+constexpr IID IID_IGraphicsCaptureItemAbi = {
+    0x79C3F95B, 0x31F7, 0x4EC2, {0xA4, 0x64, 0x63, 0x2E, 0xF5, 0xD3, 0x07, 0x60}};
+constexpr IID IID_IDirect3D11CaptureFramePoolStatics2Abi = {
+    0x589B103F, 0x6BBC, 0x5DF5, {0xA9, 0x91, 0x02, 0xE2, 0x8B, 0x3B, 0x66, 0xD5}};
+constexpr IID IID_IDirect3D11CaptureFramePoolAbi = {
+    0x24EB6D22, 0x1975, 0x422E, {0x82, 0xE7, 0x78, 0x0D, 0xBD, 0x8D, 0xDF, 0x24}};
+constexpr IID IID_IGraphicsCaptureSession2Abi = {
+    0x2C39AE40, 0x7D2E, 0x5044, {0x80, 0x4E, 0x8B, 0x67, 0x99, 0xD4, 0xCF, 0x9E}};
+constexpr IID IID_IGraphicsCaptureSession3Abi = {
+    0xF2CDD966, 0x22AE, 0x5EA1, {0x95, 0x96, 0x3A, 0x28, 0x93, 0x44, 0xC3, 0xBE}};
+constexpr IID IID_IDirect3DDxgiInterfaceAccessAbi = {
+    0xA9B3D012, 0x3DF2, 0x4EE3, {0xB8, 0xD1, 0x86, 0x95, 0xF4, 0x57, 0xD3, 0xC1}};
+
 using CreateDirect3D11DeviceFromDXGIDeviceFn = HRESULT(WINAPI*)(IDXGIDevice*, IInspectable**);
 
 class ScopedHString {
@@ -132,6 +135,18 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
         return false;
     }
 
+    // Declared first so on any early error return, every local ComPtr and
+    // ScopedHString destructs strictly BEFORE shutdown() calls RoUninitialize()
+    // or releases d3d11Mod_.
+    struct RollbackGuard {
+        WgcCapture* self = nullptr;
+        ~RollbackGuard() {
+            if (self != nullptr) self->shutdown();
+        }
+        void dismiss() noexcept { self = nullptr; }
+    } rollback{this};
+
+    pinWindowsComMta();
     const HRESULT roHr = RoInitialize(RO_INIT_MULTITHREADED);
     if (SUCCEEDED(roHr)) {
         roInitialized_ = true;
@@ -140,12 +155,12 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
         errorCode = static_cast<int64_t>(roHr);
         return false;
     }
+    pinLoadedSystemDll(L"combase.dll");
 
     d3d11Mod_ = loadSystem32Dll(L"d3d11.dll");
     if (!d3d11Mod_) {
         errorDetail = "d3d11.dll could not be loaded from System32";
         errorCode = static_cast<int64_t>(GetLastError());
-        shutdown();
         return false;
     }
     const auto createWinrtDevice = procAddress<CreateDirect3D11DeviceFromDXGIDeviceFn>(
@@ -153,7 +168,6 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
     if (createWinrtDevice == nullptr) {
         errorDetail = "CreateDirect3D11DeviceFromDXGIDevice unavailable on this Windows version";
         errorCode = ERROR_PROC_NOT_FOUND;
-        shutdown();
         return false;
     }
 
@@ -167,7 +181,6 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
     if (FAILED(hr) || !dxgiDevice) {
         errorDetail = "IDXGIDevice query failed (" + hrHex(hr) + ")";
         errorCode = static_cast<int64_t>(hr);
-        shutdown();
         return false;
     }
 
@@ -176,7 +189,6 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
     if (FAILED(hr) || !d3dWinrtInspectable) {
         errorDetail = "CreateDirect3D11DeviceFromDXGIDevice failed (" + hrHex(hr) + ")";
         errorCode = static_cast<int64_t>(hr);
-        shutdown();
         return false;
     }
     ComPtr<IInspectable> d3dWinrtDevice;
@@ -184,7 +196,6 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
     if (FAILED(hr) || !d3dWinrtDevice) {
         errorDetail = "IDirect3DDevice query failed (" + hrHex(hr) + ")";
         errorCode = static_cast<int64_t>(hr);
-        shutdown();
         return false;
     }
     winrtDevice_.reset(d3dWinrtDevice.get());
@@ -194,10 +205,11 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
     ComPtr<IGraphicsCaptureItemInteropAbi> itemInterop;
     hr = RoGetActivationFactory(itemClass.get(), IID_IGraphicsCaptureItemInteropAbi,
                                 itemInterop.vput());
+    pinLoadedSystemDll(L"windows.graphics.capture.dll");
+    pinLoadedSystemDll(L"d3d10warp.dll");
     if (FAILED(hr) || !itemInterop) {
         errorDetail = "IGraphicsCaptureItemInterop unavailable (" + hrHex(hr) + ")";
         errorCode = static_cast<int64_t>(hr);
-        shutdown();
         return false;
     }
 
@@ -206,7 +218,6 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
     if (FAILED(hr) || !item) {
         errorDetail = "CreateForMonitor failed (" + hrHex(hr) + ")";
         errorCode = static_cast<int64_t>(hr);
-        shutdown();
         return false;
     }
     captureItem_.reset(item.get());
@@ -219,7 +230,6 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
     if (FAILED(hr) || !poolStatics) {
         errorDetail = "Direct3D11CaptureFramePoolStatics2 unavailable (" + hrHex(hr) + ")";
         errorCode = static_cast<int64_t>(hr);
-        shutdown();
         return false;
     }
 
@@ -230,7 +240,6 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
     if (FAILED(hr) || !pool) {
         errorDetail = "CreateFreeThreaded failed (" + hrHex(hr) + ")";
         errorCode = static_cast<int64_t>(hr);
-        shutdown();
         return false;
     }
     framePool_.reset(pool.get());
@@ -243,7 +252,6 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
     if (FAILED(hr) || !sess) {
         errorDetail = "CreateCaptureSession failed (" + hrHex(hr) + ")";
         errorCode = static_cast<int64_t>(hr);
-        shutdown();
         return false;
     }
     session_.reset(sess.get());
@@ -263,9 +271,9 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
     if (FAILED(hr)) {
         errorDetail = "StartCapture failed (" + hrHex(hr) + ")";
         errorCode = static_cast<int64_t>(hr);
-        shutdown();
         return false;
     }
+    rollback.dismiss();
     return true;
 }
 

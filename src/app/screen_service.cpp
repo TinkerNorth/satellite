@@ -3,6 +3,7 @@
 
 #include "core/cast/cast_feedback.h"
 #include "core/cast/webrtc_sdp.h"
+#include "core/screen/vdisplay_mode_policy.h"
 #include "core/session_service.h"
 #include "net/media_crypto.h"
 #include "net/srtp_session.h"
@@ -88,6 +89,16 @@ const char* stageName(PictureStage stage) {
     return stage == PictureStage::Capture ? "capture" : "encode";
 }
 
+HostPlatform currentHostPlatform() noexcept {
+#if defined(_WIN32)
+    return HostPlatform::Windows;
+#elif defined(__APPLE__)
+    return HostPlatform::MacOS;
+#else
+    return HostPlatform::Linux;
+#endif
+}
+
 } // namespace
 
 // Why a pipeline that was started has given nothing, or no more.
@@ -116,7 +127,8 @@ ScreenService::ScreenService(const ScreenPorts& ports, ScreenSettings settings,
       lanes_(ports.socket, parityKernel,
              {[](void* wake) noexcept { static_cast<satellite::TimedWake*>(wake)->notify(); },
               &wake_}),
-      director_(epoch, static_cast<uint64_t>(waits.appCloses.count())) {
+      director_(epoch, static_cast<uint64_t>(waits.appCloses.count())),
+      blankConfirm_(waits.blankConfirmTimeout.count()) {
     if (castMediaBridge_) castMediaBridge_->attachWake(&wake_);
 }
 
@@ -135,6 +147,110 @@ void ScreenService::note(LogLevel level, const std::string& message) const {
 uint64_t ScreenService::nowUs() const noexcept {
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - startedAt_).count());
+}
+
+int64_t ScreenService::steadyNowMs() const noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch())
+        .count();
+}
+
+IVirtualDisplayPort& ScreenService::vdisplayPort() noexcept {
+    return ports_.virtualDisplay != nullptr ? *ports_.virtualDisplay : nullVirtualDisplay_;
+}
+
+IDisplayTopologyPort& ScreenService::topologyPort() noexcept {
+    return ports_.topology != nullptr ? *ports_.topology : nullTopology_;
+}
+
+const IDisplayTopologyPort& ScreenService::topologyPort() const noexcept {
+    if (ports_.topology != nullptr) return *ports_.topology;
+    return nullTopology_;
+}
+
+DisplayStrategy ScreenService::configuredDisplayStrategy() const {
+    return settings_.displayStrategy ? settings_.displayStrategy() : DisplayStrategy::Auto;
+}
+
+bool ScreenService::configuredMatchClientMode() const {
+    return settings_.matchClientMode ? settings_.matchClientMode() : true;
+}
+
+RefreshMultiplier ScreenService::configuredRefreshMultiplier() const {
+    return settings_.refreshMultiplier ? settings_.refreshMultiplier() : RefreshMultiplier::X2;
+}
+
+bool ScreenService::configuredBlankPhysicalMonitors() const {
+    return settings_.blankPhysicalMonitors ? settings_.blankPhysicalMonitors() : false;
+}
+
+HdrMode ScreenService::configuredHdrMode() const {
+    return settings_.hdrMode ? settings_.hdrMode() : HdrMode::Auto;
+}
+
+std::string ScreenService::configuredPhysicalDisplayId() const {
+    return settings_.physicalDisplayId ? settings_.physicalDisplayId() : std::string();
+}
+
+SoundStrategy ScreenService::configuredSoundStrategy() const {
+    return settings_.soundStrategy ? settings_.soundStrategy() : SoundStrategy::Auto;
+}
+
+void ScreenService::recomputeStrategyDecisionsLocked(DisplayStrategyDecision& displayOut,
+                                                     SoundStrategyDecision& soundOut) const {
+    DisplayStrategyProbe dprobe;
+    dprobe.platform = currentHostPlatform();
+    dprobe.windowsBuild = dprobe.platform == HostPlatform::Windows ? WIN11_24H2_BUILD : 0U;
+    if (virtualDisplayDriver_.id == VirtualDisplayDriverId::Satellite) {
+        dprobe.satelliteVddInstalled = virtualDisplayDriver_.installed;
+        dprobe.satelliteVddHealthy = virtualDisplayDriver_.installed;
+        dprobe.satelliteVddInDriverEncode = virtualDisplayDriver_.inDriverEncode;
+        dprobe.satelliteVddCaptureOnly = virtualDisplayDriver_.installed;
+    } else if (virtualDisplayDriver_.id == VirtualDisplayDriverId::SudoVda ||
+               virtualDisplayDriver_.id == VirtualDisplayDriverId::MttVdd) {
+        dprobe.thirdPartyVddId = virtualDisplayDriver_.id;
+        dprobe.thirdPartyVddAvailable = virtualDisplayDriver_.installed;
+    } else if (virtualDisplayDriver_.id == VirtualDisplayDriverId::KWin ||
+               virtualDisplayDriver_.id == VirtualDisplayDriverId::Mutter ||
+               virtualDisplayDriver_.id == VirtualDisplayDriverId::Hyprland ||
+               virtualDisplayDriver_.id == VirtualDisplayDriverId::Sway ||
+               virtualDisplayDriver_.id == VirtualDisplayDriverId::Gamescope) {
+        dprobe.linuxVddId = virtualDisplayDriver_.id;
+        dprobe.linuxVddAvailable = virtualDisplayDriver_.installed;
+    } else if (virtualDisplayDriver_.id == VirtualDisplayDriverId::CgVirtualDisplay) {
+        dprobe.macVddAvailable = virtualDisplayDriver_.installed;
+    }
+    const PictureReason picReason = pictureReason_.load(std::memory_order_seq_cst);
+    dprobe.physicalDisplayAvailable =
+        picReason != PictureReason::NoDisplay && picReason != PictureReason::NotOnThisSystem;
+    dprobe.encoderAvailable = hostScreen_.encoderCount != 0 &&
+                              picReason != PictureReason::NoEncoder &&
+                              picReason != PictureReason::NotOnThisSystem;
+    dprobe.hostDisplayHdr10 = hdr10Supported_;
+    dprobe.hostEncoderHdr10 = hdr10Supported_;
+    dprobe.blankPhysicalSupported = blankPhysicalSupported_;
+
+    DisplayStrategyRequest dreq;
+    dreq.configured = configuredDisplayStrategy();
+    dreq.matchClientMode = configuredMatchClientMode();
+    dreq.refreshMultiplier = configuredRefreshMultiplier();
+    dreq.blankPhysicalMonitors = configuredBlankPhysicalMonitors();
+    dreq.hdrMode = configuredHdrMode();
+    dreq.viewerSupportsHdr10 = hdr10Supported_;
+    displayOut = resolveDisplayStrategy(dprobe, dreq);
+
+    SoundStrategyProbe sprobe;
+    sprobe.platform = dprobe.platform;
+    const SoundReason sndReason = soundReason_.load(std::memory_order_seq_cst);
+    const bool sndSupported = faultOf(sndReason) != MediaFault::NotSupported;
+    const bool sndAvailable = sndReason == SoundReason::None &&
+                              soundFailure_.load(std::memory_order_seq_cst) == SoundReason::None;
+    sprobe.virtualSinkSupported = soundVirtualSinkSupported_;
+    sprobe.virtualSinkAvailable = soundVirtualSinkAvailable_ && sndAvailable;
+    sprobe.loopbackSupported = sndSupported;
+    sprobe.loopbackAvailable = sndAvailable;
+    sprobe.muteBreaksLoopback = soundMuteBreaksLoopback_;
+    sprobe.periodMs = soundPeriodMs_;
+    soundOut = resolveSoundStrategy(sprobe, configuredSoundStrategy());
 }
 
 template <typename Call> auto ScreenService::onPort(Call&& call) {
@@ -156,6 +272,10 @@ template <typename Call> auto ScreenService::onPort(Call&& call) {
 
 void ScreenService::start() {
     if (worker_.joinable()) return;
+    std::string recoveryErr;
+    if (!topologyPort().recoverFromDirtyJournalOnStartup(recoveryErr)) {
+        note(LogLevel::WARN, "Display topology crash recovery reported an error: " + recoveryErr);
+    }
     const auto wakeFor = [this](std::atomic<bool>& what) {
         return [this, &what] {
             what.store(true, std::memory_order_seq_cst);
@@ -218,7 +338,33 @@ HostMediaSupport ScreenService::mediaSupport() const noexcept {
     return out;
 }
 
-// ---- the state, under the lock -----------------------------------------------------
+HostMediaCapabilities ScreenService::hostCapabilities() {
+    HostMediaCapabilities out;
+    const std::lock_guard<TrackedMutex> lock(mutex_);
+    DisplayStrategyDecision displayDecision{};
+    SoundStrategyDecision soundDecision{};
+    recomputeStrategyDecisionsLocked(displayDecision, soundDecision);
+
+    out.screen.strategyConfigured = displayDecision.configured;
+    out.screen.strategyActive = displayDecision.active;
+    out.screen.strategies = displayDecision.strategies;
+    out.screen.virtualDisplayDriver = virtualDisplayDriver_;
+    out.screen.hdrMode = configuredHdrMode();
+    out.screen.hdr10Supported = hdr10Supported_;
+    out.screen.matchClientMode = configuredMatchClientMode();
+    out.screen.refreshMultiplier = configuredRefreshMultiplier();
+    out.screen.blankPhysicalSupported = blankPhysicalSupported_;
+    out.screen.blankPhysicalEnabled = configuredBlankPhysicalMonitors();
+    out.screen.encoderName = encoderName_;
+    out.screen.softwareEncoder = softwareEncoder_;
+    out.screen.displays = displays_;
+
+    out.sound.strategyConfigured = soundDecision.configured;
+    out.sound.strategyActive = soundDecision.active;
+    out.sound.strategies = soundDecision.strategies;
+    out.sound.periodMs = soundDecision.periodMs;
+    return out;
+}
 
 void ScreenService::change(const std::function<ScreenEffects()>& make) {
     bool moved = false;
@@ -399,6 +545,34 @@ ScreenDocument ScreenService::view(const std::string& deviceId) {
         out.viewerTag = stream.viewerTag;
         out.port = lanes_.port();
         if (out.view.stream->params.video) out.captureStrategy = captureStrategy_;
+        out.soundStrategyActive = soundDecision_.active;
+
+        StreamTelemetry tel;
+        if (stream.params.video) {
+            tel.codec = stream.params.video->codec;
+            tel.hdr10 = stream.params.video->hdr10;
+            tel.displayMode = stream.params.video->displayMode;
+        }
+        tel.strategyActive = displayDecision_.active;
+        tel.soundStrategyActive = soundDecision_.active;
+        tel.encoderName = encoderName_;
+        tel.softwareEncoder = softwareEncoder_;
+        if (const ScreenLane* lane = lanes_.find(out.view.stream->id)) {
+            const uint64_t laneUs = lane->clockUs(Clock::now());
+            tel.captureUs = lane->status.captureUs.load(std::memory_order_relaxed);
+            tel.encodeUs = lane->status.encodeUs.load(std::memory_order_relaxed);
+            tel.hostQueueUs = lane->status.hostQueueUs.load(std::memory_order_relaxed);
+            tel.networkRttUs = lane->status.roundTripUs.load(std::memory_order_relaxed);
+            tel.clientDecodeUs = lane->status.clientDecodeUs.load(std::memory_order_relaxed);
+            tel.clientPipelineUs = lane->status.clientPipelineUs.load(std::memory_order_relaxed);
+            tel.fps = lane->status.sentFrames.inLastSecond(laneUs);
+            tel.bitrateBps = lane->status.sentFrames.bitsInLastSecond(laneUs);
+            tel.targetBitrateBps = lane->status.bitsPerSecond.load(std::memory_order_relaxed);
+            if (lane->status.lossMeasured.load(std::memory_order_relaxed)) {
+                tel.lossPerMillion = lane->status.lossPerMillion.load(std::memory_order_relaxed);
+            }
+        }
+        out.telemetry = std::move(tel);
     }
     return out;
 }
@@ -527,6 +701,67 @@ void ScreenService::stopShowing() {
     change([this] { return director_.stopEverywhere(EndReason::Stopped); });
 }
 
+ScreenOverview ScreenService::restorePhysicalDisplays() {
+    std::string err;
+    const bool picRestored = onPort([this] { return ports_.picture.restorePhysicalDisplays(); });
+    const bool topoRestored =
+        onPort([this, &err] { return topologyPort().restorePhysicalMonitors(err); });
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        blankConfirm_.cancel();
+        physicalMonitorsBlanked_ = topologyPort().physicalMonitorsBlanked();
+    }
+    if (!picRestored || !topoRestored) {
+        note(LogLevel::WARN, "Physical display restore reported an issue: " + err);
+    } else {
+        note(LogLevel::INFO, "Physical displays restored");
+    }
+    notifyChanged();
+    return overview();
+}
+
+ScreenOverview ScreenService::beginBlankMonitorsConfirmation() {
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        blankConfirm_.beginPending(steadyNowMs());
+    }
+    wake_.notify();
+    notifyChanged();
+    return overview();
+}
+
+ScreenOverview ScreenService::confirmBlankMonitors() {
+    bool confirmed = false;
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        confirmed = blankConfirm_.confirm(steadyNowMs());
+    }
+    if (confirmed) note(LogLevel::INFO, "Physical monitor blanking confirmed");
+    notifyChanged();
+    return overview();
+}
+
+void ScreenService::tickBlankConfirm() {
+    bool rolledBack = false;
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        rolledBack = blankConfirm_.tick(steadyNowMs());
+    }
+    if (!rolledBack) return;
+    note(LogLevel::WARN,
+         "Physical monitor blanking was not confirmed within the timeout; restoring displays");
+    std::string err;
+    onPort([this] { return ports_.picture.restorePhysicalDisplays(); });
+    onPort([this, &err] { return topologyPort().restorePhysicalMonitors(err); });
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        physicalMonitorsBlanked_ = topologyPort().physicalMonitorsBlanked();
+    }
+    if (settings_.onBlankMonitorsRolledBack) settings_.onBlankMonitorsRolledBack();
+    configChanged_.store(true, std::memory_order_seq_cst);
+    notifyChanged();
+}
+
 CastSearch ScreenService::castTargets(uint32_t askerIpv4) {
     if (!ports_.cast.supported() || !mediaSupport().screenSupported) return {};
     CastSearch out;
@@ -583,6 +818,31 @@ ScreenOverview ScreenService::overview() {
     out.unavailable = unavailable_;
     out.soundUnavailable = soundUnavailable_;
     out.soundOutput = soundOutput_;
+    DisplayStrategyDecision displayDecision{};
+    SoundStrategyDecision soundDecision{};
+    recomputeStrategyDecisionsLocked(displayDecision, soundDecision);
+    out.displayStrategyConfigured = displayDecision.configured;
+    out.displayStrategyActive = displayDecision.active;
+    out.strategies = displayDecision.strategies;
+    out.virtualDisplayDriver = virtualDisplayDriver_;
+    out.matchClientMode = configuredMatchClientMode();
+    out.refreshMultiplier = configuredRefreshMultiplier();
+    out.blankPhysicalSupported = blankPhysicalSupported_;
+    out.blankPhysicalEnabled = configuredBlankPhysicalMonitors();
+    out.physicalMonitorsBlanked =
+        physicalMonitorsBlanked_ || topologyPort().physicalMonitorsBlanked();
+    const int64_t nowMs = steadyNowMs();
+    out.blankConfirmPending = blankConfirm_.pending();
+    out.blankConfirmRemainingMs = blankConfirm_.remainingMs(nowMs);
+    out.hdrMode = configuredHdrMode();
+    out.hdr10Supported = hdr10Supported_;
+    out.physicalDisplayId = configuredPhysicalDisplayId();
+    out.displays = displays_;
+    out.soundStrategyConfigured = soundDecision.configured;
+    out.soundStrategyActive = soundDecision.active;
+    out.soundStrategies = soundDecision.strategies;
+    out.soundFallbackFromMuteGuard = soundDecision.fallbackFromMuteGuard;
+    out.soundPeriodMs = soundDecision.periodMs;
     out.sendBufferBytes = sendBufferBytes();
     out.port = lanes_.port();
     const ScreenView state = director_.view(0);
@@ -609,7 +869,11 @@ ScreenOverview ScreenService::overview() {
             }
             viewer.framesSent = lane->status.framesSent.load(std::memory_order_relaxed);
             viewer.bytesSent = lane->status.bytesSent.load(std::memory_order_relaxed);
+            viewer.captureUs = lane->status.captureUs.load(std::memory_order_relaxed);
             viewer.encodeUs = lane->status.encodeUs.load(std::memory_order_relaxed);
+            viewer.hostQueueUs = lane->status.hostQueueUs.load(std::memory_order_relaxed);
+            viewer.clientDecodeUs = lane->status.clientDecodeUs.load(std::memory_order_relaxed);
+            viewer.clientPipelineUs = lane->status.clientPipelineUs.load(std::memory_order_relaxed);
             const uint64_t laneUs = lane->clockUs(std::chrono::steady_clock::now());
             viewer.sentFps = lane->status.sentFrames.inLastSecond(laneUs);
             viewer.sentBitsPerSecond = lane->status.sentFrames.bitsInLastSecond(laneUs);
@@ -619,6 +883,8 @@ ScreenOverview ScreenService::overview() {
             }
             viewer.behind = lane->status.behind.load(std::memory_order_relaxed);
         }
+        viewer.strategyActive = displayDecision.active;
+        viewer.soundStrategyActive = soundDecision.active;
         out.viewers.push_back(std::move(viewer));
     }
     const auto cast = castKnown_.find(state.cast);
@@ -748,7 +1014,10 @@ void ScreenService::onScreenPolicyChanged() {
     wake_.notify(); // the lane opens or closes, whether or not a stream was live
 }
 
-void ScreenService::settingsChanged() { wake_.notify(); }
+void ScreenService::settingsChanged() {
+    configChanged_.store(true, std::memory_order_seq_cst);
+    wake_.notify();
+}
 
 // ---- what the Cast port tells --------------------------------------------------------
 
@@ -776,8 +1045,11 @@ void ScreenService::endCast(const CastEnding& ending) {
 void ScreenService::run() {
     while (true) {
         const bool stopping = stopping_.load(std::memory_order_seq_cst);
-        if (supportChanged_.exchange(false, std::memory_order_seq_cst)) refreshSupport();
+        const bool needSupport = supportChanged_.exchange(false, std::memory_order_seq_cst);
+        const bool needConfig = configChanged_.exchange(false, std::memory_order_seq_cst);
+        if (needSupport || needConfig) refreshSupport();
         if (appsChanged_.exchange(false, std::memory_order_seq_cst)) refreshApps();
+        tickBlankConfirm();
         change([this] { return director_.tick(nowUs()); });
         runJobs();
         convergeCastMedia();
@@ -805,6 +1077,10 @@ std::optional<ScreenService::Clock::time_point> ScreenService::nextLook() {
     if (stopBy_) by(*stopBy_);
     if (activeCast_ && activeCast_->dtlsTimeoutAt) by(*activeCast_->dtlsTimeoutAt);
     const std::lock_guard<TrackedMutex> lock(mutex_);
+    if (blankConfirm_.pending()) {
+        const int64_t remain = blankConfirm_.remainingMs(steadyNowMs());
+        by(now + std::chrono::milliseconds(std::max<int64_t>(remain, 1)));
+    }
     if (lanes_.liveCount() != 0 || lanes_.hasCast() || !streams_.empty()) by(now + LOOK_EVERY);
     if (const std::optional<uint64_t> due = director_.nextDueUs()) {
         by(startedAt_ + std::chrono::microseconds(*due));
@@ -815,12 +1091,24 @@ std::optional<ScreenService::Clock::time_point> ScreenService::nextLook() {
 ScreenService::HostSupport ScreenService::refreshSupport() {
     PictureSupport picture = onPort([this] { return ports_.picture.support(); });
     const SoundSupport sound = onPort([this] { return ports_.sound.support(); });
+    VirtualDisplayDriverInfo probedDriver = onPort([this] { return vdisplayPort().probeDriver(); });
+    std::vector<DisplayDescriptor> probedDisplays =
+        onPort([this] { return topologyPort().listDisplays(); });
+    const bool topoBlankSupported = topologyPort().supportsBlankingPhysical();
+    const bool topoBlanked = topologyPort().physicalMonitorsBlanked();
     const HostMediaSupport was = mediaSupport();
     const MediaFault pictureFault = faultOf(picture.reason);
     const MediaFault soundFault = faultOf(sound.reason);
     const bool ready = pictureFault == MediaFault::None;
     picture.screen.hasAes = aes256GcmAvailable();
     maxReferenceDistance_ = picture.maxReferenceDistance;
+    if (picture.virtualDisplayDriver.id == VirtualDisplayDriverId::None &&
+        probedDriver.id != VirtualDisplayDriverId::None) {
+        picture.virtualDisplayDriver = std::move(probedDriver);
+    }
+    if (picture.displays.empty() && !probedDisplays.empty()) {
+        picture.displays = std::move(probedDisplays);
+    }
     if (pictureFault == MediaFault::BackendUnavailable) {
         note(LogLevel::WARN,
              "The screen cannot be shown now (" + std::to_string(picture.code) + ")");
@@ -847,16 +1135,39 @@ ScreenService::HostSupport ScreenService::refreshSupport() {
         }
         soundOutput_ = sound.outputName;
         encoderName_ = picture.encoderName;
-        captureStrategy_ = picture.captureStrategy;
         softwareEncoder_ = picture.softwareEncoder;
         fedoraStockMesa_ = picture.fedoraStockMesa;
         canChooseScreen_ = picture.canChooseScreen;
+        virtualDisplayDriver_ = picture.virtualDisplayDriver;
+        displays_ = picture.displays;
+        hdr10Supported_ = picture.hdr10Supported || picture.screen.hdr10;
+        blankPhysicalSupported_ = picture.blankPhysicalSupported || topoBlankSupported;
+        physicalMonitorsBlanked_ = picture.physicalMonitorsBlanked || topoBlanked;
+        soundVirtualSinkSupported_ = sound.virtualSinkSupported;
+        soundVirtualSinkAvailable_ = sound.virtualSinkAvailable;
+        soundMuteBreaksLoopback_ = sound.muteBreaksLoopback;
+        soundPeriodMs_ = sound.periodMs > 0.0 ? sound.periodMs : 5.0;
         // Publish the reason atomics after all overview fields are updated under
         // mutex_ so callers polling mediaSupport() never observe a new reason
         // before soundOutput_, unavailable_, and soundUnavailable_ match.
         pictureReason_.store(picture.reason, std::memory_order_seq_cst);
         soundReason_.store(sound.reason, std::memory_order_seq_cst);
+        recomputeStrategyDecisionsLocked(displayDecision_, soundDecision_);
+        captureStrategy_ = (picture.captureStrategy == CaptureStrategy::Virtual ||
+                            isVirtualDisplayStrategy(displayDecision_.active))
+                               ? CaptureStrategy::Virtual
+                               : CaptureStrategy::Mirror;
         if (!ready) return {};
+        picture.screen.hdr10 = hdr10Supported_;
+        picture.screen.hdrMode = configuredHdrMode();
+        picture.screen.displayMode = displayDecision_.active;
+        if (isVirtualDisplayStrategy(displayDecision_.active) &&
+            virtualDisplayDriver_.maxRefreshHz > 0U) {
+            picture.screen.virtualRefreshHz =
+                std::min(picture.screen.refreshHz, virtualDisplayDriver_.maxRefreshHz);
+        } else {
+            picture.screen.virtualRefreshHz = picture.screen.refreshHz;
+        }
         hostScreen_ = picture.screen;
         return director_.setHostScreen(picture.screen, freshStreamIdLocked());
     });
@@ -1272,6 +1583,7 @@ void ScreenService::convergePicture() {
     uint32_t wanted = 0;
     StreamParams params;
     VideoParams wantedVideo;
+    std::string viewerDeviceId;
     if (activeCast_ && activeCast_->srtpReady) {
         wanted = CAST_ATTACHMENT_ID;
         wantedVideo = activeCast_->video;
@@ -1282,9 +1594,20 @@ void ScreenService::convergePicture() {
             wanted = id;
             params = stream.params;
             wantedVideo = *stream.params.video;
+            if (const std::string* devId = idOfLocked(stream.device)) viewerDeviceId = *devId;
         }
     }
-    if (wanted == picture_.stream && wantedVideo == picture_.video) return;
+    const DisplayStrategy wantedStrategy = configuredDisplayStrategy();
+    const bool wantedMatchMode = configuredMatchClientMode();
+    const RefreshMultiplier wantedMult = configuredRefreshMultiplier();
+    const bool wantedBlank = configuredBlankPhysicalMonitors();
+    const HdrMode wantedHdrMode = configuredHdrMode();
+    const std::string wantedPhysicalDisplayId = configuredPhysicalDisplayId();
+    const bool sameConfig =
+        wantedStrategy == picture_.strategy && wantedMatchMode == picture_.matchClientMode &&
+        wantedMult == picture_.refreshMultiplier && wantedBlank == picture_.blankPhysicalMonitors &&
+        wantedHdrMode == picture_.hdrMode && wantedPhysicalDisplayId == picture_.physicalDisplayId;
+    if (wanted == picture_.stream && wantedVideo == picture_.video && sameConfig) return;
     detachPicture();
     if (wanted == 0) return;
     const SendLimits limits =
@@ -1298,8 +1621,20 @@ void ScreenService::convergePicture() {
                                             : lanes_.setPicture(wanted, ports_.picture, limits);
     }
     if (link == nullptr) return;
-    picture_ = {wanted, wantedVideo, link, Clock::now()};
-    const PictureStart what{wantedVideo, limits.bitrate.startBps, limits.maxFrameBytes};
+    picture_ = {wanted,     wantedVideo, wantedStrategy,          wantedHdrMode, wantedMatchMode,
+                wantedMult, wantedBlank, wantedPhysicalDisplayId, link,          Clock::now()};
+    PictureStart what;
+    what.video = wantedVideo;
+    what.bitsPerSecond = limits.bitrate.startBps;
+    what.maxFrameBytes = limits.maxFrameBytes;
+    what.displayStrategy = wantedStrategy;
+    what.matchClientMode = wantedMatchMode;
+    what.refreshMultiplier = wantedMult;
+    what.blankPhysicalMonitors = wantedBlank;
+    what.hdrMode = wantedHdrMode;
+    what.physicalDisplayId = wantedPhysicalDisplayId;
+    what.clientIdentitySlot = deriveClientIdentitySlot("satellite", viewerDeviceId);
+    what.cursorChannel = wantedVideo.cursorChannel;
     const PictureStartResult started = onPort([&] { return ports_.picture.start(what, *link); });
     picture_.startedAt = Clock::now();
     if (started.started) return;
@@ -1321,6 +1656,7 @@ void ScreenService::detachSound() {
     soundFeed_.reset();
     soundStream_ = 0;
     soundPtimeMs_ = 5;
+    soundStrategyStarted_ = SoundStrategy::Auto;
 }
 
 void ScreenService::convergeSound() {
@@ -1354,10 +1690,15 @@ void ScreenService::convergeSound() {
             ring = &lane->sound;
         }
     }
-    if (wanted == soundStream_ && channels == soundChannels_ && ptimeMs == soundPtimeMs_) return;
+    const SoundStrategy wantedSoundStrategy = configuredSoundStrategy();
+    if (wanted == soundStream_ && channels == soundChannels_ && ptimeMs == soundPtimeMs_ &&
+        wantedSoundStrategy == soundStrategyStarted_) {
+        return;
+    }
     detachSound();
     soundChannels_ = channels;
     soundPtimeMs_ = ptimeMs;
+    soundStrategyStarted_ = wantedSoundStrategy;
     if (wanted == 0 || ring == nullptr) return;
     // The lane is this thread's to forget, so the ring stays while the feed fills it.
     soundStream_ = wanted;
@@ -1367,7 +1708,9 @@ void ScreenService::convergeSound() {
     }
     soundFeed_ =
         std::make_unique<PcSoundFeed>(std::move(*encoder), *ring, lanes_.senderWake(), ptimeMs);
-    const SoundStartResult started = onPort([&] { return ports_.sound.start(*soundFeed_); });
+    const SoundStart soundWhat{wantedSoundStrategy};
+    const SoundStartResult started =
+        onPort([&] { return ports_.sound.start(soundWhat, *soundFeed_); });
     if (!started.started) failSound(started.reason, started.code, started.detail);
 }
 
@@ -1708,9 +2051,12 @@ void ScreenService::checkPicture(const PictureSupport& support, ScreenCheck& out
         static_cast<satellite::TimedWake*>(target)->notify();
     };
     PictureLink link(limits.maxFrameBytes, ports_.picture, {wake, &wake_});
-    const PictureStartResult started = onPort([&] {
-        return ports_.picture.start({video, limits.bitrate.startBps, limits.maxFrameBytes}, link);
-    });
+    PictureStart checkStart;
+    checkStart.video = video;
+    checkStart.bitsPerSecond = limits.bitrate.startBps;
+    checkStart.maxFrameBytes = limits.maxFrameBytes;
+    const PictureStartResult started =
+        onPort([&] { return ports_.picture.start(checkStart, link); });
     if (!started.started) {
         out.fail(stepOf(started.stage), reasonName(started.reason), started.detail, started.code);
         failPicture(started.reason, started.detail);

@@ -9,15 +9,18 @@
 // is never encoded and then thrown away for being too many.
 #pragma once
 
+#include "core/screen/display_strategy_policy.h"
 #include "core/screen/media_wire.h"
 #include "core/screen/stream_params.h"
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace satellite::screen {
 
@@ -91,12 +94,27 @@ struct PictureSupport {
     uint32_t maxReferenceDistance = 1;
     // Active capture mode reported on `stream.captureStrategy` and Cast `STREAM_START`.
     CaptureStrategy captureStrategy = CaptureStrategy::Mirror;
+    // Additive D-95 virtual display & strategy inventory populated by platform ports.
+    VirtualDisplayDriverInfo virtualDisplayDriver;
+    bool hdr10Supported = false;
+    bool blankPhysicalSupported = false;
+    bool physicalMonitorsBlanked = false;
+    std::vector<DisplayDescriptor> displays;
 };
 
 struct PictureStart {
     VideoParams video;
     uint64_t bitsPerSecond = 0;
     uint32_t maxFrameBytes = 0;
+    // Additive D-95 start controls (all safely defaulted for existing callers).
+    DisplayStrategy displayStrategy = DisplayStrategy::Auto;
+    bool matchClientMode = true;
+    RefreshMultiplier refreshMultiplier = RefreshMultiplier::X2;
+    bool blankPhysicalMonitors = false;
+    HdrMode hdrMode = HdrMode::Auto;
+    std::string physicalDisplayId{};
+    uint8_t clientIdentitySlot = 1U;
+    bool cursorChannel = false;
 };
 
 enum class PictureOrderKind : uint8_t {
@@ -138,6 +156,9 @@ struct EncodedPicture {
     uint32_t refFrame = 0; // 0 for a keyframe
     std::chrono::steady_clock::time_point capturedAt;
     uint32_t encodeUs = 0;
+    // Additive D-95 per-stage host capture + GPU convert/wait timing (us) and HDR10 flag.
+    uint32_t captureWaitUs = 0;
+    bool hdr10 = false;
 };
 
 enum class PictureStage : uint8_t { Capture, Encode };
@@ -200,6 +221,10 @@ class IPicturePort {
     // xdg-desktop-portal ScreenCast picker) when triggered explicitly by the
     // operator on this PC. Harmless no-op where no picker exists.
     virtual PictureSupport requestConsent() { return support(); }
+
+    // Immediately restores any blanked physical monitors (Layer 3/4 escape hatch).
+    // Harmless no-op on platforms that do not blank physical displays.
+    virtual bool restorePhysicalDisplays() { return true; }
 };
 
 } // namespace satellite::screen

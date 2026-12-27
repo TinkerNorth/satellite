@@ -379,6 +379,87 @@ void testAnyBytes() {
     }
 }
 
+void testVideoD95ExtensionsAndCursor() {
+    TEST("VIDEO: capture10us (bytes 2..3), encode10us (bytes 22..23), and HDR10 flag (0x04) "
+         "round-trip while zero-value headers stay byte-identical");
+    const ShardPlan plan = planFrame(40000, SHARD_LIMIT_START);
+    VideoHeader hdr;
+    hdr.flags = VIDEO_FLAG_KEYFRAME | VIDEO_FLAG_HDR10;
+    hdr.capture10us = encodeTiming10us(640); // 64
+    hdr.frame = 42;
+    hdr.refFrame = 41;
+    hdr.frameBytes = plan.frameBytes;
+    hdr.dataShards = static_cast<uint16_t>(plan.dataShards);
+    hdr.parityShards = 2;
+    hdr.shard = 1;
+    hdr.encode10us = encodeTiming10us(2150); // 215
+    hdr.sendTimeUs = 12345;
+    hdr.captureAgeUs = 2790;
+
+    Bytes wire(VIDEO_HEADER_BYTES + plan.shardBytes, 0x33);
+    EXPECT_EQ(encodeVideoHeader(hdr, wire), VIDEO_HEADER_BYTES);
+    // Exact byte positions per D-95 wire contract
+    EXPECT_EQ(wire[1], static_cast<uint8_t>(VIDEO_FLAG_KEYFRAME | VIDEO_FLAG_HDR10));
+    EXPECT_EQ(wire[2], uint8_t{0});
+    EXPECT_EQ(wire[3], uint8_t{64});
+    EXPECT_EQ(wire[22], uint8_t{0});
+    EXPECT_EQ(wire[23], uint8_t{215});
+
+    const auto decoded = need(decodeVideo(wire));
+    EXPECT_EQ(decoded.header.flags, hdr.flags);
+    EXPECT_EQ(decoded.header.capture10us, uint16_t{64});
+    EXPECT_EQ(decoded.header.encode10us, uint16_t{215});
+    EXPECT_EQ(encodeTiming10us(0), uint16_t{0});
+    EXPECT_EQ(encodeTiming10us(3), uint16_t{1});
+    EXPECT_EQ(encodeTiming10us(9'999'999), UINT16_MAX);
+
+    // Unset capture10us/encode10us leave bytes 2..3 and 22..23 zero (byte-identical to v1).
+    VideoHeader legacy = hdr;
+    legacy.flags = VIDEO_FLAG_KEYFRAME;
+    legacy.capture10us = 0;
+    legacy.encode10us = 0;
+    Bytes legacyWire(VIDEO_HEADER_BYTES + plan.shardBytes, 0x33);
+    EXPECT_EQ(encodeVideoHeader(legacy, legacyWire), VIDEO_HEADER_BYTES);
+    EXPECT(legacyWire[2] == 0 && legacyWire[3] == 0 && legacyWire[22] == 0 && legacyWire[23] == 0);
+
+    TEST("CURSOR (0x07): position-only and shape-chunk messages round-trip and refuse prefixes");
+    CursorHeader posOnly;
+    posOnly.flags = CURSOR_FLAG_VISIBLE;
+    posOnly.shapeGen = 12;
+    posOnly.x = -24;
+    posOnly.y = 512;
+    posOnly.hotspotX = 3;
+    posOnly.hotspotY = 5;
+    const Bytes posWire = encoded([&](auto out) { return encodeCursor(posOnly, {}, out); });
+    EXPECT_EQ(posWire.size(), CURSOR_HEADER_BYTES);
+    EXPECT(mediaKindOf(posWire) == MediaKind::Cursor);
+    const auto posDec = need(decodeCursor(posWire));
+    EXPECT_EQ(posDec.header.flags, CURSOR_FLAG_VISIBLE);
+    EXPECT_EQ(posDec.header.shapeGen, uint16_t{12});
+    EXPECT_EQ(posDec.header.x, int16_t{-24});
+    EXPECT_EQ(posDec.header.y, int16_t{512});
+    EXPECT_EQ(posDec.header.hotspotX, uint16_t{3});
+    EXPECT_EQ(posDec.header.hotspotY, uint16_t{5});
+    EXPECT(posDec.shapeChunk.empty());
+    refusesEveryPrefix(posWire, decodeCursor);
+
+    CursorHeader withShape = posOnly;
+    withShape.flags = CURSOR_FLAG_VISIBLE | CURSOR_FLAG_HAS_SHAPE;
+    withShape.width = 32;
+    withShape.height = 32;
+    withShape.chunkIdx = 1;
+    withShape.chunkTotal = 4;
+    const Bytes chunk = pattern(256, 7);
+    const Bytes shapeWire = encoded([&](auto out) { return encodeCursor(withShape, chunk, out); });
+    EXPECT_EQ(shapeWire.size(), CURSOR_HEADER_BYTES + CURSOR_SHAPE_HEADER_BYTES + chunk.size());
+    const auto shapeDec = need(decodeCursor(shapeWire));
+    EXPECT_EQ(shapeDec.header.width, uint16_t{32});
+    EXPECT_EQ(shapeDec.header.height, uint16_t{32});
+    EXPECT_EQ(shapeDec.header.chunkIdx, uint8_t{1});
+    EXPECT_EQ(shapeDec.header.chunkTotal, uint8_t{4});
+    EXPECT(Bytes(shapeDec.shapeChunk.begin(), shapeDec.shapeChunk.end()) == chunk);
+}
+
 } // namespace
 
 int main() {
@@ -391,6 +472,7 @@ int main() {
         testReport();
         testTrailingBytes();
         testVideo();
+        testVideoD95ExtensionsAndCursor();
         testAnyBytes();
     });
 }

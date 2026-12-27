@@ -33,6 +33,7 @@ inline constexpr uint32_t FOURCC_ARGB2101010 = makeFourCc('A', 'R', '3', '0');
 inline constexpr uint32_t FOURCC_XBGR2101010 = makeFourCc('X', 'B', '3', '0');
 inline constexpr uint32_t FOURCC_ABGR2101010 = makeFourCc('A', 'B', '3', '0');
 inline constexpr uint32_t FOURCC_NV12 = makeFourCc('N', 'V', '1', '2');
+inline constexpr uint32_t FOURCC_P010 = makeFourCc('P', '0', '1', '0');
 
 struct PixelSource {
     const uint8_t* data = nullptr;
@@ -41,7 +42,7 @@ struct PixelSource {
     uint32_t height = 0;
     uint32_t stride = 0;
     uint32_t drmFormat = FOURCC_XRGB8888;
-    // Optional second plane for NV12 input.
+    // Optional second plane for NV12/P010 input.
     const uint8_t* uvData = nullptr;
     uint32_t uvStride = 0;
 };
@@ -53,6 +54,15 @@ struct Nv12Dest {
     uint32_t uvStride = 0;
     uint32_t width = 0;  // must be even
     uint32_t height = 0; // must be even
+};
+
+struct P010Dest {
+    uint16_t* yPlane = nullptr;
+    uint32_t yStrideBytes = 0; // byte stride (must be >= width * 2 and even)
+    uint16_t* uvPlane = nullptr;
+    uint32_t uvStrideBytes = 0; // byte stride (must be >= width * 2 and even)
+    uint32_t width = 0;         // must be even
+    uint32_t height = 0;        // must be even
 };
 
 struct I420Dest {
@@ -69,6 +79,10 @@ struct I420Dest {
 // Converts and scales `src` into BT.709 limited-range NV12 (`dst`).
 // Returns false on invalid dimensions, unsupported format, or insufficient input.
 bool convertToNv12Bt709(const PixelSource& src, const Nv12Dest& dst) noexcept;
+
+// Converts and scales `src` (10-bit RGB2101010, 8-bit RGB, or P010) into
+// BT.2020 PQ limited-range 10-bit P010 (`dst`, values in upper 10 bits of uint16_t).
+bool convertToP010Bt2020Pq(const PixelSource& src, const P010Dest& dst) noexcept;
 
 // Converts and scales `src` into BT.709 limited-range I420 (`dst`).
 bool convertToI420Bt709(const PixelSource& src, const I420Dest& dst) noexcept;

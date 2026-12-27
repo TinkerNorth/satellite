@@ -17,35 +17,37 @@ using Unit = std::span<const uint8_t>;
 constexpr std::array<uint8_t, 3> START_CODE_3 = {0, 0, 1};
 constexpr std::array<uint8_t, 4> START_CODE_4 = {0, 0, 0, 1};
 constexpr uint8_t EPB_BYTE = 0x03;
+constexpr size_t STACK_RBSP_CAP = 1024U;
 
-// Strips emulation prevention bytes (00 00 03 -> 00 00) from a NAL payload and
-// determines the exact RBSP bit length before the trailing stop bit.
+// Strips emulation prevention bytes (00 00 03 -> 00 00) from a NAL payload into
+// a stack-allocated fixed buffer (zero heap allocs) and computes exact RBSP bit length.
 struct Rbsp {
-    std::vector<uint8_t> bytes;
+    std::array<uint8_t, STACK_RBSP_CAP> bytes{};
+    size_t size = 0;
     size_t bitLength = 0;
     bool valid = false;
 };
 
-Rbsp decodeRbsp(Unit payload) {
+Rbsp decodeRbsp(Unit payload) noexcept {
     Rbsp out;
-    out.bytes.reserve(payload.size());
     uint32_t zeros = 0;
     for (const uint8_t b : payload) {
         if (zeros == 2 && b == EPB_BYTE) {
             zeros = 0;
             continue;
         }
-        out.bytes.push_back(b);
+        if (out.size >= out.bytes.size()) return out;
+        out.bytes[out.size++] = b;
         zeros = b == 0 ? std::min(zeros + 1, 2U) : 0;
     }
     // Trim trailing zero bytes after the RBSP stop-bit byte.
-    while (!out.bytes.empty() && out.bytes.back() == 0) out.bytes.pop_back();
-    if (out.bytes.empty()) return out;
-    const uint8_t last = out.bytes.back();
+    while (out.size > 0 && out.bytes[out.size - 1U] == 0) out.size--;
+    if (out.size == 0) return out;
+    const uint8_t last = out.bytes[out.size - 1U];
     uint32_t trailingZeros = 0;
     while (trailingZeros < 8 && ((bits::u32(last) >> trailingZeros) & 1U) == 0) { trailingZeros++; }
     if (trailingZeros >= 8) return out;
-    out.bitLength = (out.bytes.size() - 1) * 8 + (7 - trailingZeros);
+    out.bitLength = (out.size - 1U) * 8U + (7U - trailingZeros);
     out.valid = true;
     return out;
 }
@@ -53,7 +55,7 @@ Rbsp decodeRbsp(Unit payload) {
 class RbspReader {
   public:
     explicit RbspReader(const Rbsp& rbsp) noexcept
-        : bytes_(rbsp.bytes), bitLength_(rbsp.bitLength) {}
+        : bytes_(rbsp.bytes.data(), rbsp.size), bitLength_(rbsp.bitLength) {}
 
     bool good() const noexcept { return good_; }
     size_t pos() const noexcept { return pos_; }
@@ -100,7 +102,7 @@ class RbspReader {
     }
 
   private:
-    const std::vector<uint8_t>& bytes_;
+    std::span<const uint8_t> bytes_;
     size_t bitLength_ = 0;
     size_t pos_ = 0;
     bool good_ = true;
@@ -108,23 +110,27 @@ class RbspReader {
 
 class RbspWriter {
   public:
-    void bit(uint32_t v) {
+    void bit(uint32_t v) noexcept {
         cur_ = static_cast<uint8_t>((bits::u32(cur_) << 1U) | (v & 1U));
         fill_++;
         if (fill_ == 8) {
-            bytes_.push_back(cur_);
+            if (size_ < bytes_.size()) {
+                bytes_[size_++] = cur_;
+            } else {
+                overflow_ = true;
+            }
             cur_ = 0;
             fill_ = 0;
         }
     }
 
-    void u(uint32_t count, uint64_t value) {
+    void u(uint32_t count, uint64_t value) noexcept {
         for (uint32_t i = count; i > 0; i--) {
             bit(static_cast<uint32_t>((value >> (i - 1U)) & 1ULL));
         }
     }
 
-    void ue(uint32_t value) {
+    void ue(uint32_t value) noexcept {
         const uint64_t coded = uint64_t{value} + 1ULL;
         uint32_t zeros = 0;
         while ((coded >> (zeros + 1U)) != 0) zeros++;
@@ -132,20 +138,24 @@ class RbspWriter {
         u(zeros + 1U, coded);
     }
 
-    void se(int32_t value) {
+    void se(int32_t value) noexcept {
         const uint32_t mapped =
             value > 0 ? static_cast<uint32_t>(value) * 2U - 1U : static_cast<uint32_t>(-value) * 2U;
         ue(mapped);
     }
 
-    void appendTrailingBits() {
+    bool appendTrailingBits() noexcept {
         bit(1);
         while (fill_ != 0) bit(0);
+        return !overflow_;
     }
+
+    bool overflow() const noexcept { return overflow_; }
 
     void emitEscapedInto(std::vector<uint8_t>& out) const {
         uint32_t zeros = 0;
-        for (const uint8_t b : bytes_) {
+        for (size_t i = 0; i < size_; ++i) {
+            const uint8_t b = bytes_[i];
             if (zeros == 2 && b <= EPB_BYTE) {
                 out.push_back(EPB_BYTE);
                 zeros = 0;
@@ -156,9 +166,11 @@ class RbspWriter {
     }
 
   private:
-    std::vector<uint8_t> bytes_;
+    std::array<uint8_t, STACK_RBSP_CAP> bytes_{};
+    size_t size_ = 0;
     uint8_t cur_ = 0;
     uint32_t fill_ = 0;
+    bool overflow_ = false;
 };
 
 uint32_t copyU(RbspReader& in, RbspWriter& out, uint32_t bitsCount) {
@@ -334,7 +346,7 @@ bool patchH264Sps(Unit unit, std::vector<uint8_t>& dst) {
     }
 
     if (!in.good()) return false;
-    out.appendTrailingBits();
+    if (!out.appendTrailingBits()) return false;
     dst.insert(dst.end(), START_CODE_4.begin(), START_CODE_4.end());
     dst.push_back(unit[0]);
     out.emitEscapedInto(dst);
@@ -400,7 +412,7 @@ bool patchHevcSps(Unit unit, std::vector<uint8_t>& dst) {
 
     // Copy all remaining SPS tail bits verbatim up to the original stop bit.
     while (in.remaining() > 0) out.bit(in.bit());
-    out.appendTrailingBits();
+    if (!out.appendTrailingBits()) return false;
 
     dst.insert(dst.end(), START_CODE_4.begin(), START_CODE_4.end());
     dst.push_back(unit[0]);
@@ -453,9 +465,23 @@ bool isBaseLayerSps(VideoCodec codec, Unit unit) noexcept {
 
 } // namespace
 
-bool sanitizeAnnexB(VideoCodec codec, std::span<const uint8_t> annexB, std::vector<uint8_t>& out) {
+bool sanitizeAnnexB(VideoCodec codec, std::span<const uint8_t> annexB, std::vector<uint8_t>& out,
+                    ColorProfile colorProfile,
+                    std::optional<Hdr10MasteringMetadata> hdr10Metadata) {
     out.clear();
     if (annexB.empty()) return false;
+
+    if (codec == VideoCodec::Hevc && colorProfile == ColorProfile::Hdr10PqBt2020Limited) {
+        NormalizeOptions opts{};
+        opts.codec = VideoCodec::Hevc;
+        opts.inputFormat = BitstreamFormat::AnnexB;
+        opts.stripAudAndFiller = true;
+        opts.patchSps = true;
+        opts.colorProfile = ColorProfile::Hdr10PqBt2020Limited;
+        opts.hdr10Metadata = hdr10Metadata;
+        if (normalizeAccessUnit(annexB, opts, out) && !out.empty()) return true;
+        out.clear();
+    }
 
     Unit cursor = annexB;
     bool wroteAny = false;
@@ -569,11 +595,13 @@ std::vector<uint8_t> buildHevcVpsNal(const PackedHeaderParams& params) {
     w.u(3, 0); // vps_max_sub_layers_minus1
     w.u(1, 1); // vps_temporal_id_nesting_flag
     w.u(16, 0xFFFF);
-    // profile_tier_level (Main profile, progressive, levelIdc)
+    // profile_tier_level (Main = 1, Main10 = 2, progressive, levelIdc)
+    const uint32_t hevcProfileIdc = params.hdr10 ? 2U : 1U;
+    const uint64_t profileCompat = params.hdr10 ? 0x20000000ULL : 0x60000000ULL;
     w.u(2, 0); // general_profile_space
     w.u(1, 0); // general_tier_flag
-    w.u(5, 1); // general_profile_idc = Main
-    w.u(32, 0x60000000ULL);
+    w.u(5, hevcProfileIdc);
+    w.u(32, profileCompat);
     w.u(48, 0x900000000000ULL);
     w.u(8, params.levelIdc);
     w.u(1, 0); // vps_sub_layer_ordering_info_present_flag
@@ -605,11 +633,13 @@ std::vector<uint8_t> buildHevcSpsNal(const PackedHeaderParams& params) {
     w.u(4, 0); // sps_video_parameter_set_id
     w.u(3, 0); // sps_max_sub_layers_minus1
     w.u(1, 1); // sps_temporal_id_nesting_flag
-    // profile_tier_level (Main profile)
+    // profile_tier_level (Main = 1, Main10 = 2)
+    const uint32_t hevcProfileIdc = params.hdr10 ? 2U : 1U;
+    const uint64_t profileCompat = params.hdr10 ? 0x20000000ULL : 0x60000000ULL;
     w.u(2, 0);
     w.u(1, 0);
-    w.u(5, 1);
-    w.u(32, 0x60000000ULL);
+    w.u(5, hevcProfileIdc);
+    w.u(32, profileCompat);
     w.u(48, 0x900000000000ULL);
     w.u(8, params.levelIdc);
     w.ue(0); // sps_seq_parameter_set_id
@@ -624,10 +654,11 @@ std::vector<uint8_t> buildHevcSpsNal(const PackedHeaderParams& params) {
         w.ue(0);
         w.ue((alignedH - height) / 2U);
     }
-    w.ue(0);   // bit_depth_luma_minus8
-    w.ue(0);   // bit_depth_chroma_minus8
-    w.ue(4);   // log2_max_pic_order_cnt_lsb_minus4
-    w.u(1, 0); // sps_sub_layer_ordering_info_present_flag
+    const uint32_t bitDepthMinus8 = params.hdr10 ? 2U : 0U;
+    w.ue(bitDepthMinus8); // bit_depth_luma_minus8
+    w.ue(bitDepthMinus8); // bit_depth_chroma_minus8
+    w.ue(4);              // log2_max_pic_order_cnt_lsb_minus4
+    w.u(1, 0);            // sps_sub_layer_ordering_info_present_flag
     w.ue(refs);
     w.ue(0);   // sps_max_num_reorder_pics = 0
     w.ue(0);   // sps_max_latency_increase_plus1
@@ -652,9 +683,9 @@ std::vector<uint8_t> buildHevcSpsNal(const PackedHeaderParams& params) {
     w.u(3, 5); // video_format = unspecified
     w.u(1, 0); // video_full_range_flag = 0 (limited range)
     w.u(1, 1); // colour_description_present_flag
-    w.u(8, 1); // BT.709 primaries
-    w.u(8, 1); // BT.709 transfer
-    w.u(8, 1); // BT.709 matrix
+    w.u(8, params.hdr10 ? VUI_COLOUR_BT2020_PRIMARIES : VUI_COLOUR_BT709);
+    w.u(8, params.hdr10 ? VUI_TRANSFER_PQ_ST2084 : VUI_COLOUR_BT709);
+    w.u(8, params.hdr10 ? VUI_MATRIX_BT2020_NCL : VUI_COLOUR_BT709);
     w.u(1, 0); // chroma_loc_info_present_flag
     w.u(1, 0); // neutral_chroma_indication_flag
     w.u(1, 0); // field_seq_flag

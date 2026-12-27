@@ -9,6 +9,26 @@ namespace hidmaestro {
 
 namespace {
 
+uint32_t loadAtomicU32(const uint8_t* p, std::memory_order order) noexcept {
+    if ((reinterpret_cast<uintptr_t>(p) & (alignof(uint32_t) - 1U)) == 0U) {
+        return std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(p)))
+            .load(order);
+    }
+    uint32_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return v;
+}
+
+void storeAtomicU32(uint8_t* p, uint32_t v, std::memory_order order) noexcept {
+    if ((reinterpret_cast<uintptr_t>(p) & (alignof(uint32_t) - 1U)) == 0U) {
+        std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(p)).store(v, order);
+        return;
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    std::memcpy(p, &v, sizeof(v));
+}
+
 uint32_t loadU32(const uint8_t* p) {
     uint32_t v = 0;
     std::memcpy(&v, p, sizeof(v));
@@ -26,7 +46,9 @@ void storeU16(uint8_t* p, uint16_t v) { std::memcpy(p, &v, sizeof(v)); }
 
 } // namespace
 
-uint32_t audioRingHead(const uint8_t* section) { return loadU32(section); }
+uint32_t audioRingHead(const uint8_t* section) {
+    return loadAtomicU32(section, std::memory_order_acquire);
+}
 
 bool writeAudioSlot(uint8_t* section, uint32_t serial, uint16_t seq, const int16_t* pcm,
                     uint16_t sampleCount) {
@@ -34,15 +56,15 @@ bool writeAudioSlot(uint8_t* section, uint32_t serial, uint16_t seq, const int16
 
     // Reserve first, so a reader that wakes early sees the slot as claimed and
     // unpublished rather than as the previous lap's still-valid batch.
-    const uint32_t next = loadU32(section) + 1;
-    storeU32(section, next);
+    const uint32_t next = loadAtomicU32(section, std::memory_order_relaxed) + 1U;
+    storeAtomicU32(section, next, std::memory_order_release);
 
     uint8_t* slot = section + AUDIO_RING_HEADER_SIZE +
                     static_cast<size_t>((next - 1) % AUDIO_RING_SLOTS) * AUDIO_SLOT_SIZE;
 
     // Zero marks "in progress": no published batch ever carries sequence 0, so
     // a reader mid-write reads a value that matches no expectation and retries.
-    storeU32(slot + AUDIO_SLOT_SEQNO_OFFSET, 0);
+    storeAtomicU32(slot + AUDIO_SLOT_SEQNO_OFFSET, 0U, std::memory_order_release);
     std::atomic_thread_fence(std::memory_order_release);
 
     storeU32(slot + AUDIO_SLOT_SERIAL_OFFSET, serial);
@@ -53,13 +75,12 @@ bool writeAudioSlot(uint8_t* section, uint32_t serial, uint16_t seq, const int16
                     static_cast<size_t>(sampleCount) * sizeof(int16_t));
     }
 
-    std::atomic_thread_fence(std::memory_order_release);
-    storeU32(slot + AUDIO_SLOT_SEQNO_OFFSET, next);
+    storeAtomicU32(slot + AUDIO_SLOT_SEQNO_OFFSET, next, std::memory_order_release);
     return true;
 }
 
 bool readNextAudioSlot(const uint8_t* section, uint32_t& lastSeq, AudioPacket& out) {
-    const uint32_t head = loadU32(section);
+    const uint32_t head = loadAtomicU32(section, std::memory_order_acquire);
     if (head == lastSeq) return false;
 
     uint32_t nextSeq = lastSeq + 1;
@@ -71,12 +92,9 @@ bool readNextAudioSlot(const uint8_t* section, uint32_t& lastSeq, AudioPacket& o
                           static_cast<size_t>((nextSeq - 1) % AUDIO_RING_SLOTS) * AUDIO_SLOT_SIZE;
 
     for (int retries = 0; retries < 4; ++retries) {
-        const uint32_t seqBefore = loadU32(slot + AUDIO_SLOT_SEQNO_OFFSET);
-        // Not our sequence: either the producer reserved this slot and has not
-        // published yet (its doorbell follows the publish, so the next wake
-        // gets it) or it lapped us, which the skip-ahead above already handled.
+        const uint32_t seqBefore =
+            loadAtomicU32(slot + AUDIO_SLOT_SEQNO_OFFSET, std::memory_order_acquire);
         if (seqBefore != nextSeq) return false;
-        std::atomic_thread_fence(std::memory_order_acquire);
 
         out.serial = loadU32(slot + AUDIO_SLOT_SERIAL_OFFSET);
         out.seq = loadU16(slot + AUDIO_SLOT_SEQ_OFFSET);
@@ -91,7 +109,7 @@ bool readNextAudioSlot(const uint8_t* section, uint32_t& lastSeq, AudioPacket& o
         }
 
         std::atomic_thread_fence(std::memory_order_acquire);
-        if (loadU32(slot + AUDIO_SLOT_SEQNO_OFFSET) == seqBefore) {
+        if (loadAtomicU32(slot + AUDIO_SLOT_SEQNO_OFFSET, std::memory_order_acquire) == seqBefore) {
             lastSeq = nextSeq;
             return true;
         }

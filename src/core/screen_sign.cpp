@@ -48,6 +48,7 @@ ScreenWords screenWordsIn(const std::string& locale, const std::string& strings,
         words.allow = "Allow Screen and Sound";
         words.stopScreen = "Stop Showing the Screen";
         words.stopSound = "Stop Playing the Sound";
+        words.restoreDisplays = "Restore Physical Displays";
     }
     Json file;
     if (locale == "en" || !jsonParse(strings, file) || !file.is_object()) return words;
@@ -91,6 +92,10 @@ std::vector<std::string> tooltipRows(const ScreenSign& sign, const ScreenWords& 
 std::string stopItem(const ScreenSign& sign, const ScreenWords& words) {
     if (!sign.picture.id.empty()) return words.stopScreen;
     return sign.sound.id.empty() ? std::string() : words.stopSound;
+}
+
+std::string restoreDisplaysItem(bool show, const ScreenWords& words) {
+    return show ? words.restoreDisplays : std::string();
 }
 
 std::string menuLabel(const std::string& text, char mark) {

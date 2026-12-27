@@ -21,11 +21,15 @@ inline std::wstring toWide(const std::string& s) {
 
 inline std::wstring menuText(const std::string& text) { return toWide(menuLabel(text, '&')); }
 
-// What a device shows or plays, a row each, and the one item that ends it.
+// What a device shows or plays, a row each, optional physical-display restore, and the one item
+// that ends viewing.
 inline void appendScreenItems(HMENU menu, const std::vector<std::string>& rows,
-                              const std::string& stopItem) {
+                              const std::string& stopItem, const std::string& restoreItem = {}) {
     for (const std::string& row : rows) {
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, menuText(row).c_str());
+    }
+    if (!restoreItem.empty()) {
+        AppendMenuW(menu, MF_STRING, IDM_RESTORE_DISPLAYS, menuText(restoreItem).c_str());
     }
     if (!stopItem.empty()) {
         AppendMenuW(menu, MF_STRING, IDM_STOP_SCREEN, menuText(stopItem).c_str());

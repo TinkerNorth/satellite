@@ -128,6 +128,9 @@ struct MacHidGamepadAdapter::Slot {
     uint8_t touchPacketSeq = 0; // next touch frame counter (use-then-increment)
     std::chrono::steady_clock::time_point lastSubmit{};
     uint8_t buf[DS4V2_INPUT_REPORT_BYTES] = {};
+#ifdef SATELLITE_BUILD_TESTS
+    bool fakeForTest = false;
+#endif
 };
 
 struct MacHidGamepadAdapter::SlotTable {
@@ -137,24 +140,47 @@ struct MacHidGamepadAdapter::SlotTable {
 // Everything a kernel set-report block may touch, shared so the block can
 // capture it weakly (see the header's locking protocol): a quarantined
 // device outlives the adapter, and its late blocks must no-op.
+// Per-serial atomic generation cache eliminates per-report mutex locks on
+// steady-state feedback dispatch (each serial runs on its own serial GCD queue).
 struct MacHidGamepadAdapter::CallbackHub {
-    std::mutex mtx;
+    struct SerialCache {
+        uint64_t gen = 0U;
+        RumbleCallback rumbleCb;
+        LightbarCallback lightbarCb;
+    };
+
+    TrackedMutex mtx{"machid.callbacks"};
+    std::atomic<uint64_t> gen{1U};
     RumbleCallback rumbleCb;
     LightbarCallback lightbarCb;
+    std::array<SerialCache, MAX_BACKEND_CONTROLLERS + 1> perSerial{};
 
-    // Runs on a slot's dispatch queue (or a test thread). Parses the DS4
-    // output report and fans it out to the two sinks, honoring the report's
-    // valid flags so a colour-only write cannot zero the motors with stale
-    // bytes. Callbacks are snapshotted under mtx and invoked with the lock
-    // dropped.
     void dispatchOutputReport(uint32_t serial, uint32_t reportId, const uint8_t* data, size_t len) {
         const Ds4OutputReport out = ds4ParseOutputReport(reportId, data, len);
         if (!out.valid) return;
 
+        if (isValidSerial(serial)) {
+            SerialCache& cache = perSerial[serial];
+            const uint64_t curGen = gen.load(std::memory_order_acquire);
+            if (cache.gen != curGen) {
+                std::lock_guard<TrackedMutex> lk(mtx);
+                cache.rumbleCb = rumbleCb;
+                cache.lightbarCb = lightbarCb;
+                cache.gen = gen.load(std::memory_order_acquire);
+            }
+            if (out.rumbleValid && cache.rumbleCb) {
+                cache.rumbleCb(serial, ds4RumbleFromOutput(out));
+            }
+            if (out.lightbarValid && cache.lightbarCb) {
+                cache.lightbarCb(serial, out.r, out.g, out.b);
+            }
+            return;
+        }
+
         RumbleCallback rcb;
         LightbarCallback lcb;
         {
-            std::lock_guard<std::mutex> lk(mtx);
+            std::lock_guard<TrackedMutex> lk(mtx);
             rcb = rumbleCb;
             lcb = lightbarCb;
         }
@@ -404,7 +430,12 @@ bool MacHidGamepadAdapter::unplugDevice(uint32_t serial) {
         slot.queue = nullptr;
         slot.cancelled = nullptr;
         slot.isDS4.store(false, std::memory_order_relaxed);
+#ifdef SATELLITE_BUILD_TESTS
+        slot.fakeForTest = false;
+#endif
     }
+
+    if (device == nullptr) return true;
 
     // Cancel + wait OUTSIDE mtx_ (an in-flight set-report block may be
     // contending for hub_->mtx; holding mtx_ across wait is unnecessary).
@@ -444,7 +475,11 @@ bool MacHidGamepadAdapter::isDevicePlugged(uint32_t serial) const {
 // kernel. The 6-bit frame counter advances per packed report, as real hardware
 // does per USB frame. Lock-free on Receive.
 bool MacHidGamepadAdapter::submitSlot(Slot& slot) {
+#ifdef SATELLITE_BUILD_TESTS
+    if (slot.device == nullptr && !slot.fakeForTest) return false;
+#else
     if (slot.device == nullptr) return false;
+#endif
     const auto now = std::chrono::steady_clock::now();
     if (slot.lastSubmit.time_since_epoch().count() != 0) {
         const auto us =
@@ -456,6 +491,9 @@ bool MacHidGamepadAdapter::submitSlot(Slot& slot) {
     ds4PackInputReport(slot.state, slot.buf);
     slot.state.frameCounter = bits::lowByte((bits::u32(slot.state.frameCounter) + 1U) & 0x3FU);
 
+#ifdef SATELLITE_BUILD_TESTS
+    if (slot.fakeForTest && slot.device == nullptr) return true;
+#endif
     const IOReturn ret = IOHIDUserDeviceHandleReportWithTimeStamp(
         slot.device, mach_absolute_time(), slot.buf, DS4V2_INPUT_REPORT_BYTES);
     return ret == kIOReturnSuccess;
@@ -541,13 +579,15 @@ bool MacHidGamepadAdapter::submitTouchpad(uint32_t serial, const TouchpadReport&
 }
 
 void MacHidGamepadAdapter::setRumbleCallback(RumbleCallback cb) {
-    std::lock_guard<std::mutex> lk(hub_->mtx);
+    std::lock_guard<TrackedMutex> lk(hub_->mtx);
     hub_->rumbleCb = std::move(cb);
+    hub_->gen.fetch_add(1U, std::memory_order_release);
 }
 
 void MacHidGamepadAdapter::setLightbarCallback(const LightbarCallback& cb) {
-    std::lock_guard<std::mutex> lk(hub_->mtx);
+    std::lock_guard<TrackedMutex> lk(hub_->mtx);
     hub_->lightbarCb = cb;
+    hub_->gen.fetch_add(1U, std::memory_order_release);
 }
 
 void MacHidGamepadAdapter::handleOutputReport(uint32_t serial, uint32_t reportId,
@@ -562,6 +602,19 @@ void MacHidGamepadAdapter::injectOutputReportForTest(uint32_t serial, const uint
 }
 
 std::weak_ptr<void> MacHidGamepadAdapter::callbackHubForTest() const { return hub_; }
+
+void MacHidGamepadAdapter::plugFakeSlotForTest(uint32_t serial, bool isDS4) {
+    if (!isValidSerial(serial)) return;
+    std::lock_guard<TrackedMutex> lk(mtx_);
+    Slot& slot = slots_->items[serial];
+    slot.device = nullptr;
+    slot.fakeForTest = true;
+    slot.isDS4.store(isDS4, std::memory_order_relaxed);
+    slot.state = Ds4InputState{};
+    slot.touchPacketSeq = 0;
+    slot.lastSubmit = {};
+    slot.plugged.store(true, std::memory_order_release);
+}
 #endif
 
 #else // !SATELLITE_HAS_IOHIDUSERDEVICE
@@ -602,6 +655,7 @@ void MacHidGamepadAdapter::handleOutputReport(uint32_t, uint32_t, const uint8_t*
 #ifdef SATELLITE_BUILD_TESTS
 void MacHidGamepadAdapter::injectOutputReportForTest(uint32_t, const uint8_t*, size_t) {}
 std::weak_ptr<void> MacHidGamepadAdapter::callbackHubForTest() const { return {}; }
+void MacHidGamepadAdapter::plugFakeSlotForTest(uint32_t, bool) {}
 #endif
 
 #endif // SATELLITE_HAS_IOHIDUSERDEVICE

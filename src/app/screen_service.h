@@ -14,10 +14,12 @@
 #include "app/cast_media_bridge.h"
 #include "app/screen_check.h"
 #include "core/cast/receiver_messages.h"
+#include "core/catalog.h"
 #include "core/ports.h"
 #include "core/screen/app_table.h"
 #include "core/screen/apps_port.h"
 #include "core/screen/cast_port.h"
+#include "core/screen/display_strategy_policy.h"
 #include "core/screen/keep_awake_port.h"
 #include "core/screen/media_reasons.h"
 #include "core/screen/media_socket_port.h"
@@ -25,6 +27,8 @@
 #include "core/screen/screen_director.h"
 #include "core/screen/screen_epoch.h"
 #include "core/screen/sound_port.h"
+#include "core/screen/vdisplay_recovery.h"
+#include "core/screen/virtual_display_port.h"
 #include "core/tracked_mutex.h"
 #include "net/dtls_transport.h"
 #include "net/screen_lanes.h"
@@ -54,12 +58,25 @@ struct ScreenPorts {
     ICastPort& cast;
     IKeepAwakePort& keepAwake;
     IMediaSocket& socket;
+    IVirtualDisplayPort* virtualDisplay = nullptr;
+    IDisplayTopologyPort* topology = nullptr;
 };
 
 struct ScreenSettings {
     // Atomics behind both: read on any thread, also under the session service's lock.
-    std::function<bool()> allowed;
-    std::function<uint16_t()> port;
+    std::function<bool()> allowed{};
+    std::function<uint16_t()> port{};
+    // Optional D-95 strategy/HDR/blanking/sound readers (safe defaults when null).
+    std::function<DisplayStrategy()> displayStrategy{};
+    std::function<bool()> matchClientMode{};
+    std::function<RefreshMultiplier()> refreshMultiplier{};
+    std::function<bool()> blankPhysicalMonitors{};
+    std::function<HdrMode()> hdrMode{};
+    std::function<std::string()> physicalDisplayId{};
+    std::function<SoundStrategy()> soundStrategy{};
+    // Invoked when the 15-second blank-monitors confirmation timer expires without
+    // confirmation, so the persisted setting is reverted cleanly.
+    std::function<void()> onBlankMonitorsRolledBack{};
 };
 
 // A paired device that proved its key, and the address it asked from.
@@ -96,6 +113,28 @@ struct ShownApp {
     AppCloseState closeState = AppCloseState::None;
 };
 
+// Live per-stage telemetry snapshot read lock-free from LaneStatus atomics.
+// Numeric updates never bump screenEpoch or emit MSG_SCREEN_STATE.
+struct StreamTelemetry {
+    uint32_t captureUs = 0;
+    uint32_t encodeUs = 0;
+    uint32_t hostQueueUs = 0;
+    uint32_t networkRttUs = 0;
+    uint32_t clientDecodeUs = 0;
+    uint32_t clientPipelineUs = 0;
+    uint32_t fps = 0;
+    uint64_t bitrateBps = 0;
+    uint64_t targetBitrateBps = 0;
+    std::optional<uint32_t> lossPerMillion;
+    VideoCodec codec = VideoCodec::H264;
+    bool hdr10 = false;
+    DisplayStrategy displayMode = DisplayStrategy::PhysicalMirror;
+    DisplayStrategy strategyActive = DisplayStrategy::PhysicalMirror;
+    SoundStrategy soundStrategyActive = SoundStrategy::LoopbackShared;
+    std::string encoderName;
+    bool softwareEncoder = false;
+};
+
 // What one device may read of the state, with the strings the state does not hold.
 struct ScreenDocument {
     ScreenView view;
@@ -107,6 +146,8 @@ struct ScreenDocument {
     ViewerTag viewerTag{};
     uint16_t port = 0;
     std::optional<CaptureStrategy> captureStrategy = std::nullopt;
+    SoundStrategy soundStrategyActive = SoundStrategy::LoopbackShared;
+    std::optional<StreamTelemetry> telemetry;
 };
 
 // What the operator reads: their own PC, so devices and apps are named.
@@ -122,11 +163,17 @@ struct ScreenOverview {
         std::optional<uint32_t> lossPerMillion; // nothing until a report measured it
         uint64_t framesSent = 0;
         uint64_t bytesSent = 0;
+        uint32_t captureUs = 0;
         uint32_t encodeUs = 0;
+        uint32_t hostQueueUs = 0;
+        uint32_t clientDecodeUs = 0;
+        uint32_t clientPipelineUs = 0;
         uint32_t sentFps = 0;           // measured: the frames sent in the last second
         uint64_t sentBitsPerSecond = 0; // measured: the bits of those frames
         uint32_t orderedFps = 0;        // the most the PC orders now
         bool behind = false;
+        DisplayStrategy strategyActive = DisplayStrategy::PhysicalMirror;
+        SoundStrategy soundStrategyActive = SoundStrategy::LoopbackShared;
     };
     // Where the picture or the sound is.
     struct Spot {
@@ -147,6 +194,27 @@ struct ScreenOverview {
     const char* reason = "";      // why, by the code the dashboard has words for
     const char* soundReason = "";
     std::string soundOutput; // the device the PC plays on, by its owner's name for it
+    // Additive D-95 virtual display, HDR10, blanking & sound strategy state.
+    DisplayStrategy displayStrategyConfigured = DisplayStrategy::Auto;
+    DisplayStrategy displayStrategyActive = DisplayStrategy::PhysicalMirror;
+    std::array<StrategyOptionStatus, 4> strategies{};
+    VirtualDisplayDriverInfo virtualDisplayDriver;
+    bool matchClientMode = true;
+    RefreshMultiplier refreshMultiplier = RefreshMultiplier::X2;
+    bool blankPhysicalSupported = false;
+    bool blankPhysicalEnabled = false;
+    bool physicalMonitorsBlanked = false;
+    bool blankConfirmPending = false;
+    int64_t blankConfirmRemainingMs = 0;
+    HdrMode hdrMode = HdrMode::Auto;
+    bool hdr10Supported = false;
+    std::string physicalDisplayId;
+    std::vector<DisplayDescriptor> displays;
+    SoundStrategy soundStrategyConfigured = SoundStrategy::Auto;
+    SoundStrategy soundStrategyActive = SoundStrategy::LoopbackShared;
+    std::array<StrategyOptionStatus, 3> soundStrategies{};
+    bool soundFallbackFromMuteGuard = false;
+    double soundPeriodMs = 5.0;
     uint16_t port = 0;
     uint16_t portInSettings = 0; // which another program may hold
     size_t sendBufferBytes = 0;  // the socket's room, as the system gave it
@@ -182,6 +250,7 @@ struct ScreenWaits {
     std::chrono::milliseconds castFailureStays{600'000}; // for the operator, as an `ended` does
     std::chrono::milliseconds checkAnswersWithin{12'000};
     std::chrono::milliseconds consentAnswersWithin{65'000};
+    std::chrono::milliseconds blankConfirmTimeout{BLANKING_CONFIRM_TIMEOUT_MS};
 };
 
 class ScreenService final : public IScreenSessionsPort {
@@ -202,6 +271,8 @@ class ScreenService final : public IScreenSessionsPort {
 
     // Atomics only.
     HostMediaSupport mediaSupport() const noexcept;
+    // Additive D-95 capabilities inventory for /api/server/capabilities.
+    HostMediaCapabilities hostCapabilities();
 
     ScreenDocument view(const std::string& deviceId);
     ScreenAnswer put(const ScreenCaller& caller, const ScreenRequest& request);
@@ -214,6 +285,13 @@ class ScreenService final : public IScreenSessionsPort {
 
     ScreenOverview overview();
     void stopShowing();
+    // Immediately restores any blanked physical monitors (Layer 3/4 escape hatch)
+    // and cancels any pending blank-monitors confirmation countdown.
+    ScreenOverview restorePhysicalDisplays();
+    // Arms the 15-second confirmation countdown when blanking is enabled.
+    ScreenOverview beginBlankMonitorsConfirmation();
+    // Confirms physical monitor blanking within the 15-second countdown window.
+    ScreenOverview confirmBlankMonitors();
     // Triggers interactive OS screen-capture consent (e.g. Wayland portal picker)
     // on the worker thread and refreshes host support. Waits for completion.
     ScreenOverview chooseScreen();
@@ -287,6 +365,20 @@ class ScreenService final : public IScreenSessionsPort {
     uint64_t nowUs() const noexcept;
 
     void joinWorker() noexcept;
+    IVirtualDisplayPort& vdisplayPort() noexcept;
+    IDisplayTopologyPort& topologyPort() noexcept;
+    const IDisplayTopologyPort& topologyPort() const noexcept;
+    DisplayStrategy configuredDisplayStrategy() const;
+    bool configuredMatchClientMode() const;
+    RefreshMultiplier configuredRefreshMultiplier() const;
+    bool configuredBlankPhysicalMonitors() const;
+    HdrMode configuredHdrMode() const;
+    std::string configuredPhysicalDisplayId() const;
+    SoundStrategy configuredSoundStrategy() const;
+    int64_t steadyNowMs() const noexcept;
+    void tickBlankConfirm();
+    void recomputeStrategyDecisionsLocked(DisplayStrategyDecision& displayOut,
+                                          SoundStrategyDecision& soundOut) const;
 
     // The worker's.
     void run();
@@ -345,6 +437,8 @@ class ScreenService final : public IScreenSessionsPort {
     void note(LogLevel level, const std::string& message) const;
 
     ScreenPorts ports_;
+    NullVirtualDisplayPort nullVirtualDisplay_;
+    NullDisplayTopologyPort nullTopology_;
     ScreenSettings settings_;
     const ScreenWaits waits_;
     SessionService& sessions_;
@@ -379,6 +473,18 @@ class ScreenService final : public IScreenSessionsPort {
     std::string unavailable_;
     std::string soundUnavailable_;
     std::string soundOutput_;
+    VirtualDisplayDriverInfo virtualDisplayDriver_;
+    std::vector<DisplayDescriptor> displays_;
+    bool hdr10Supported_ = false;
+    bool blankPhysicalSupported_ = false;
+    bool physicalMonitorsBlanked_ = false;
+    bool soundVirtualSinkSupported_ = false;
+    bool soundVirtualSinkAvailable_ = false;
+    bool soundMuteBreaksLoopback_ = false;
+    double soundPeriodMs_ = 5.0;
+    DisplayStrategyDecision displayDecision_{};
+    SoundStrategyDecision soundDecision_{};
+    BlankingConfirmGuard blankConfirm_;
     bool lanesUp_ = false;
     DeviceRef nextDevice_ = 1;
     std::shared_ptr<std::promise<ScreenCheck>> check_;
@@ -400,6 +506,7 @@ class ScreenService final : public IScreenSessionsPort {
     std::atomic<bool> waitingForConsent_{false};
     std::atomic<CheckStep> checkStep_{CheckStep::None};
     std::atomic<bool> supportChanged_{false};
+    std::atomic<bool> configChanged_{false};
     std::atomic<bool> appsChanged_{false};
     std::atomic<bool> castChanged_{false};
     std::atomic<bool> stopping_{false};
@@ -408,12 +515,19 @@ class ScreenService final : public IScreenSessionsPort {
     struct AttachedPicture {
         uint32_t stream = 0; // 0: the pipeline is stopped
         VideoParams video;
+        DisplayStrategy strategy = DisplayStrategy::Auto;
+        HdrMode hdrMode = HdrMode::Auto;
+        bool matchClientMode = true;
+        RefreshMultiplier refreshMultiplier = RefreshMultiplier::X2;
+        bool blankPhysicalMonitors = false;
+        std::string physicalDisplayId;
         PictureLink* link = nullptr;
         Clock::time_point startedAt;
     };
     AttachedPicture picture_;
     uint32_t soundStream_ = 0; // 0: the sound port is stopped
     uint8_t soundChannels_ = 0;
+    SoundStrategy soundStrategyStarted_ = SoundStrategy::Auto;
     std::unique_ptr<PcSoundFeed> soundFeed_;
     bool heldAwake_ = false;
     uint16_t portAsked_ = 0;

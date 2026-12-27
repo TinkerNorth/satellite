@@ -9,10 +9,24 @@ namespace hidmaestro {
 
 namespace {
 
-uint32_t loadU32(const uint8_t* p) {
+uint32_t loadAtomicU32(const uint8_t* p, std::memory_order order) noexcept {
+    if ((reinterpret_cast<uintptr_t>(p) & (alignof(uint32_t) - 1U)) == 0U) {
+        return std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(p)))
+            .load(order);
+    }
     uint32_t v = 0;
     std::memcpy(&v, p, sizeof(v));
+    std::atomic_thread_fence(std::memory_order_acquire);
     return v;
+}
+
+void storeAtomicU32(uint8_t* p, uint32_t v, std::memory_order order) noexcept {
+    if ((reinterpret_cast<uintptr_t>(p) & (alignof(uint32_t) - 1U)) == 0U) {
+        std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(p)).store(v, order);
+        return;
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    std::memcpy(p, &v, sizeof(v));
 }
 
 uint16_t loadU16(const uint8_t* p) {
@@ -24,28 +38,27 @@ uint16_t loadU16(const uint8_t* p) {
 void storeU32(uint8_t* p, uint32_t v) { std::memcpy(p, &v, sizeof(v)); }
 
 // Single-writer seqlock: bump to odd, write the payload, bump to even. A
-// reader sampling mid-write sees an odd or changed counter and retries. The
-// release fence orders the payload stores before the completing even store;
-// the cross-process reader pairs it with an acquire load of the counter.
+// reader sampling mid-write sees an odd or changed counter and retries.
 void beginWrite(uint8_t* section, uint32_t seq) {
-    storeU32(section + INPUT_SEQNO_OFFSET, seq + 1);
+    storeAtomicU32(section + INPUT_SEQNO_OFFSET, seq + 1U, std::memory_order_release);
     std::atomic_thread_fence(std::memory_order_release);
 }
 
 void endWrite(uint8_t* section, uint32_t seq) {
-    std::atomic_thread_fence(std::memory_order_release);
-    storeU32(section + INPUT_SEQNO_OFFSET, seq + 2);
+    storeAtomicU32(section + INPUT_SEQNO_OFFSET, seq + 2U, std::memory_order_release);
 }
 
 } // namespace
 
-uint32_t readSeqNo(const uint8_t* section) { return loadU32(section + INPUT_SEQNO_OFFSET); }
+uint32_t readSeqNo(const uint8_t* section) {
+    return loadAtomicU32(section + INPUT_SEQNO_OFFSET, std::memory_order_acquire);
+}
 
 bool writeInputFrame(uint8_t* section, const uint8_t* report, uint16_t reportLen,
                      const uint8_t* gip) {
     if (reportLen > INPUT_DATA_CAPACITY) return false;
 
-    const uint32_t seq = loadU32(section + INPUT_SEQNO_OFFSET);
+    const uint32_t seq = loadAtomicU32(section + INPUT_SEQNO_OFFSET, std::memory_order_relaxed);
     beginWrite(section, seq);
 
     storeU32(section + INPUT_DATASIZE_OFFSET, reportLen);
@@ -60,7 +73,7 @@ bool writeInputFrame(uint8_t* section, const uint8_t* report, uint16_t reportLen
 bool writeExtendedInputFrame(uint8_t* section, const uint8_t* report, uint16_t reportLen) {
     if (reportLen > INPUT_EXT_DATA_CAPACITY) return false;
 
-    const uint32_t seq = loadU32(section + INPUT_SEQNO_OFFSET);
+    const uint32_t seq = loadAtomicU32(section + INPUT_SEQNO_OFFSET, std::memory_order_relaxed);
     beginWrite(section, seq);
 
     storeU32(section + INPUT_EXT_SIZE_OFFSET, reportLen);
@@ -71,7 +84,7 @@ bool writeExtendedInputFrame(uint8_t* section, const uint8_t* report, uint16_t r
 }
 
 bool readNextOutputPacket(const uint8_t* section, uint32_t& lastSeq, OutputPacket& out) {
-    const uint32_t head = loadU32(section);
+    const uint32_t head = loadAtomicU32(section, std::memory_order_acquire);
     if (head == lastSeq) return false;
 
     uint32_t nextSeq = lastSeq + 1;
@@ -85,14 +98,9 @@ bool readNextOutputPacket(const uint8_t* section, uint32_t& lastSeq, OutputPacke
     const uint8_t* slot = section + slotBase;
 
     for (int retries = 0; retries < 4; ++retries) {
-        const uint32_t seqBefore = loadU32(slot + OUTPUT_SLOT_SEQNO_OFFSET);
-        // Producers reserve their sequence via an interlocked Head increment
-        // and publish the slot's SeqNo last, so a mismatch here is a reserved
-        // slot whose write hasn't finished (its doorbell follows the publish;
-        // report no-new-data and retry on the next wake) or a 64-lap
-        // overwrite (handled by the skip-ahead above).
+        const uint32_t seqBefore =
+            loadAtomicU32(slot + OUTPUT_SLOT_SEQNO_OFFSET, std::memory_order_acquire);
         if (seqBefore != nextSeq) return false;
-        std::atomic_thread_fence(std::memory_order_acquire);
 
         out.source = slot[OUTPUT_SLOT_SOURCE_OFFSET];
         out.reportId = slot[OUTPUT_SLOT_REPORT_ID_OFFSET];
@@ -102,7 +110,8 @@ bool readNextOutputPacket(const uint8_t* section, uint32_t& lastSeq, OutputPacke
         if (sz > 0) std::memcpy(out.data, slot + OUTPUT_SLOT_DATA_OFFSET, sz);
 
         std::atomic_thread_fence(std::memory_order_acquire);
-        if (loadU32(slot + OUTPUT_SLOT_SEQNO_OFFSET) == seqBefore) {
+        if (loadAtomicU32(slot + OUTPUT_SLOT_SEQNO_OFFSET, std::memory_order_acquire) ==
+            seqBefore) {
             lastSeq = nextSeq;
             return true;
         }

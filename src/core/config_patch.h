@@ -3,6 +3,7 @@
 
 #include "core/config_ports.h"
 #include "core/json.h"
+#include "core/screen/display_strategy_policy.h"
 #include "core/types.h"
 
 #include <cstdint>
@@ -36,6 +37,10 @@ constexpr const char* refusalName(const std::optional<PortRefusal>& refusal) noe
 struct ConfigPatchOutcome {
     std::optional<PortRefusal> udpPort{};
     std::optional<PortRefusal> screenPort{};
+    bool screenDisplayStrategyRejected = false;
+    bool screenRefreshMultiplierRejected = false;
+    bool screenHdrModeRejected = false;
+    bool screenSoundStrategyRejected = false;
 };
 
 // Whether another program holds a port. Asked only of one that the rules allow and
@@ -90,6 +95,47 @@ inline ConfigPatchOutcome applyConfigPatch(const Json& body, Config& cfg,
     if (jsonTryBool(body, "autoStart", flag)) cfg.autoStart = flag;
     if (jsonTryBool(body, "allowMouseControl", flag)) cfg.allowMouseControl = flag;
     if (jsonTryBool(body, "allowScreen", flag)) cfg.allowScreen = flag;
+    if (body.contains("screenDisplayStrategy")) {
+        if (const auto parsed =
+                screen::parseDisplayStrategy(jsonStr(body, "screenDisplayStrategy"))) {
+            cfg.screenDisplayStrategy = screen::displayStrategyName(*parsed);
+        } else {
+            out.screenDisplayStrategyRejected = true;
+        }
+    }
+    if (jsonTryBool(body, "screenMatchClientMode", flag)) cfg.screenMatchClientMode = flag;
+    if (body.contains("screenRefreshMultiplier")) {
+        if (const auto parsed =
+                screen::parseRefreshMultiplier(jsonStr(body, "screenRefreshMultiplier"))) {
+            cfg.screenRefreshMultiplier = screen::refreshMultiplierName(*parsed);
+        } else {
+            out.screenRefreshMultiplierRejected = true;
+        }
+    }
+    if (jsonTryBool(body, "screenBlankPhysicalMonitors", flag)) {
+        cfg.screenBlankPhysicalMonitors = flag;
+    }
+    if (body.contains("screenHdrMode")) {
+        if (const auto parsed = screen::parseHdrMode(jsonStr(body, "screenHdrMode"))) {
+            cfg.screenHdrMode = screen::hdrModeName(*parsed);
+        } else {
+            out.screenHdrModeRejected = true;
+        }
+    }
+    if (body.contains("screenPhysicalDisplayId")) {
+        if (body["screenPhysicalDisplayId"].is_string()) {
+            cfg.screenPhysicalDisplayId = jsonStr(body, "screenPhysicalDisplayId");
+        } else if (body["screenPhysicalDisplayId"].is_null()) {
+            cfg.screenPhysicalDisplayId.clear();
+        }
+    }
+    if (body.contains("screenSoundStrategy")) {
+        if (const auto parsed = screen::parseSoundStrategy(jsonStr(body, "screenSoundStrategy"))) {
+            cfg.screenSoundStrategy = screen::soundStrategyName(*parsed);
+        } else {
+            out.screenSoundStrategyRejected = true;
+        }
+    }
     // Present-only so a partial POST cannot silently flip discovery off.
     if (jsonTryBool(body, "discoveryBroadcastEnabled", flag)) cfg.discoveryBroadcastEnabled = flag;
     // Takes effect on the next controller plug: an audio persona already
@@ -124,6 +170,13 @@ inline std::string configPatchLogLine(const Config& cfg, const ConfigPatchOutcom
     line += std::string(" allowMouseControl=") + boolWord(cfg.allowMouseControl);
     line += std::string(" allowScreen=") + boolWord(cfg.allowScreen);
     line += " screenPort=" + std::to_string(cfg.screenPort);
+    line += " screenDisplayStrategy=" + cfg.screenDisplayStrategy;
+    line += std::string(" screenMatchClientMode=") + boolWord(cfg.screenMatchClientMode);
+    line += " screenRefreshMultiplier=" + cfg.screenRefreshMultiplier;
+    line +=
+        std::string(" screenBlankPhysicalMonitors=") + boolWord(cfg.screenBlankPhysicalMonitors);
+    line += " screenHdrMode=" + cfg.screenHdrMode;
+    line += " screenSoundStrategy=" + cfg.screenSoundStrategy;
     line += std::string(" broadcast=") + boolWord(cfg.discoveryBroadcastEnabled);
     line += std::string(" controllerAudio=") + boolWord(cfg.controllerAudio);
     line += std::string(" mic=") + boolWord(cfg.controllerAudioMic);
@@ -132,6 +185,14 @@ inline std::string configPatchLogLine(const Config& cfg, const ConfigPatchOutcom
     line += std::string(" controllerDbUpdates=") + boolWord(cfg.controllerDbUpdates);
     if (outcome.udpPort) line += " (udpPort refused, ignored)";
     if (outcome.screenPort) line += " (screenPort refused, ignored)";
+    if (outcome.screenDisplayStrategyRejected) {
+        line += " (screenDisplayStrategy refused, ignored)";
+    }
+    if (outcome.screenRefreshMultiplierRejected) {
+        line += " (screenRefreshMultiplier refused, ignored)";
+    }
+    if (outcome.screenHdrModeRejected) line += " (screenHdrMode refused, ignored)";
+    if (outcome.screenSoundStrategyRejected) line += " (screenSoundStrategy refused, ignored)";
     return line;
 }
 

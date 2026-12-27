@@ -74,7 +74,17 @@ bool PointerWorker::pushFrame(const PointerFrame& frame) {
 }
 
 void PointerWorker::post(const PointerCommand& command) {
-    while (!commands_.push(command)) std::this_thread::yield();
+    if (!commands_.push(command)) {
+        // Never spin-yield (callers may hold service.state): escalate any
+        // dropped release to ReleaseAll or record Retry in lock-free atomics.
+        if (command.kind == PointerCommand::Kind::Retry) {
+            overflowRetry_.store(true, std::memory_order_release);
+        } else if (command.kind == PointerCommand::Kind::Release ||
+                   command.kind == PointerCommand::Kind::ReleaseSession ||
+                   command.kind == PointerCommand::Kind::ReleaseAll) {
+            overflowReleaseAll_.store(true, std::memory_order_release);
+        }
+    }
     wake_.notify();
 }
 
@@ -106,7 +116,10 @@ void PointerWorker::run() {
 }
 
 bool PointerWorker::hasWork() const {
-    return !frames_.empty() || commands_.depth() != 0 || stopping_.load(std::memory_order_seq_cst);
+    return !frames_.empty() || commands_.depth() != 0 ||
+           overflowReleaseAll_.load(std::memory_order_acquire) ||
+           overflowRetry_.load(std::memory_order_acquire) ||
+           stopping_.load(std::memory_order_seq_cst);
 }
 
 bool PointerWorker::drainCommands() {
@@ -114,6 +127,20 @@ bool PointerWorker::drainCommands() {
     PointerCommand command;
     while (commands_.pop(command)) {
         apply(command);
+        commandsDone_.fetch_add(1, std::memory_order_release);
+        any = true;
+    }
+    if (overflowReleaseAll_.exchange(false, std::memory_order_acq_rel)) {
+        PointerCommand releaseAll;
+        releaseAll.kind = PointerCommand::Kind::ReleaseAll;
+        apply(releaseAll);
+        commandsDone_.fetch_add(1, std::memory_order_release);
+        any = true;
+    }
+    if (overflowRetry_.exchange(false, std::memory_order_acq_rel)) {
+        PointerCommand retry;
+        retry.kind = PointerCommand::Kind::Retry;
+        apply(retry);
         commandsDone_.fetch_add(1, std::memory_order_release);
         any = true;
     }

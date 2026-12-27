@@ -37,12 +37,31 @@ inline constexpr const char* REPORT_CATEGORIES[] = {
 
 // Keys removed wherever they appear, at any depth, before anything is written.
 inline constexpr const char* DIAGNOSTICS_FORBIDDEN_KEYS[] = {
-    "pairedDevices", "sharedKey",          "pairingKey",  "publicKey",
-    "hmacProof",     "sessionKey",         "sessionSalt", "token",
-    "pin",           "currentPin",         "previousPin", "clientPin",
-    "lastIP",        "clientIP",           "senderIP",    "deviceId",
-    "deviceName",    "networkInterface",   "salt",        "viewerSalt",
-    "apps",          "screenRestoreToken",
+    "pairedDevices",
+    "sharedKey",
+    "pairingKey",
+    "publicKey",
+    "hmacProof",
+    "sessionKey",
+    "sessionSalt",
+    "token",
+    "pin",
+    "currentPin",
+    "previousPin",
+    "clientPin",
+    "lastIP",
+    "clientIP",
+    "senderIP",
+    "deviceId",
+    "deviceName",
+    "networkInterface",
+    "salt",
+    "viewerSalt",
+    "apps",
+    "screenRestoreToken",
+    "screenPhysicalDisplayId",
+    "soundOutput",
+    "friendlyName",
 };
 
 // The settings with every forbidden key removed. What the removed keys said

@@ -496,8 +496,10 @@ struct ScreenHostFixture {
     ScreenHostFixture& operator=(const ScreenHostFixture&) = delete;
 
     ScreenSettings orOwn(const ScreenSettings& given) {
-        if (given.allowed) return given;
-        return {[this] { return allowed.load(); }, [this] { return port.load(); }};
+        ScreenSettings out = given;
+        if (!out.allowed) out.allowed = [this] { return allowed.load(); };
+        if (!out.port) out.port = [this] { return port.load(); };
+        return out;
     }
     void allow(bool on) {
         allowed = on;

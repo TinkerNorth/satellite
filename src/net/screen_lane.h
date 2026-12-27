@@ -74,7 +74,12 @@ struct LaneStatus {
     std::atomic<bool> lossMeasured{false}; // by the reports of the last seconds
     std::atomic<uint64_t> framesSent{0};
     std::atomic<uint64_t> bytesSent{0};
-    std::atomic<uint32_t> encodeUs{0};   // of the newest frame
+    std::atomic<uint32_t> captureUs{0};        // host capture + GPU convert/wait (us)
+    std::atomic<uint32_t> encodeUs{0};         // of the newest frame
+    std::atomic<uint32_t> hostQueueUs{0};      // host pacing/ring wait before wire send (us)
+    std::atomic<uint32_t> clientDecodeUs{0};   // from REPORT.decode10us * 10; 0 until reported
+    std::atomic<uint32_t> clientPipelineUs{0}; // from REPORT.pipelineUs; 0 until reported
+    std::atomic<bool> hdr10{false};
     std::atomic<uint32_t> orderedFps{0}; // the most ordered now; 0 without a picture
     SentFrames sentFrames;               // on the lane's clock
     std::atomic<bool> behind{false};     // ViewerPace::slowed

@@ -47,8 +47,10 @@ static TrayContext g_trayCtx{};
 static AppIndicator* g_indicator = nullptr;
 static GtkWidget* g_menu = nullptr;
 static GtkWidget* g_statusItem = nullptr;
-// What a device shows and what one plays, and the item that ends both; hidden while nothing is.
+// What a device shows and what one plays, optional display restore, and the item that ends both;
+// hidden while nothing is.
 static std::array<GtkWidget*, 2> g_screenRows{};
+static GtkWidget* g_restoreDisplaysItem = nullptr;
 static GtkWidget* g_stopScreenItem = nullptr;
 static GtkWidget* g_updateItem = nullptr;
 static GtkWidget* g_mouseControlItem = nullptr;
@@ -150,6 +152,19 @@ static void onSupportDish(GtkMenuItem*, gpointer) { openLocalUrl("/support"); }
 static void onStopShowing(GtkMenuItem*, gpointer) {
     logMsg(LogLevel::INFO, "tray", "The operator stopped the picture and the sound");
     g_trayCtx.screen->stopEverything();
+}
+
+static void onRestoreDisplays(GtkMenuItem*, gpointer) {
+    if (g_configStore) {
+        g_configStore->update([](Config& cfg) {
+            if (!cfg.screenBlankPhysicalMonitors) return false;
+            cfg.screenBlankPhysicalMonitors = false;
+            return true;
+        });
+    }
+    logMsg(LogLevel::INFO, "tray", "The operator restored physical displays");
+    g_trayCtx.screen->restorePhysicalDisplays();
+    requestTrayRefresh();
 }
 
 static void onToggleMouseControl(GtkCheckMenuItem* item, gpointer data) {
@@ -262,8 +277,8 @@ static void syncPairMenuItems(const std::vector<PairRequestView>& reqs) {
     if (reqs.empty()) return;
 
     auto* shell = gobjectCast<GtkMenuShell>(g_menu, GTK_TYPE_MENU_SHELL);
-    // The status row, the screen's items and their separator stand above.
-    gint insertPos = static_cast<gint>(g_screenRows.size()) + 3;
+    // The status row, the screen's items (rows + restore + stop) and their separator stand above.
+    gint insertPos = static_cast<gint>(g_screenRows.size()) + 4;
     for (const auto& r : reqs) {
         const std::string label = "Pairing: " + (r.deviceName.empty() ? r.clientIP : r.deviceName) +
                                   " (" + r.clientIP + ")\xE2\x80\xA6";
@@ -314,6 +329,7 @@ buildTrayStatus(const TrayContext& ctx, const std::vector<PairRequestView>& pair
         in.webPort = cfg->webPort;
     }
     in.screenRows = ctx.screen->tooltipRows();
+    in.physicalMonitorsBlanked = ctx.screen->physicalMonitorsBlanked();
     in.pendingPairRequests = pairReqs.size();
     in.updateReady = (upd.state == UpdateState::Downloaded && upd.info.available);
     return in;
@@ -334,6 +350,7 @@ static void syncScreenItems(const satellite::tray::TrayScreen& screen) {
     for (size_t i = 0; i < g_screenRows.size(); i++) {
         showLabelled(g_screenRows[i], i < rows.size() ? rows[i] : std::string());
     }
+    showLabelled(g_restoreDisplaysItem, screen.restoreDisplaysItem());
     showLabelled(g_stopScreenItem, screen.stopItem());
     gtk_widget_set_sensitive(g_screenItem, static_cast<gboolean>(screen.switchWorks()));
 }
@@ -656,6 +673,8 @@ bool addTrayIcon(UpdateService& updates, SessionService& sessions,
         row = newHiddenItem(shell);
         gtk_widget_set_sensitive(row, FALSE);
     }
+    g_restoreDisplaysItem = newHiddenItem(shell);
+    g_signal_connect(g_restoreDisplaysItem, "activate", G_CALLBACK(onRestoreDisplays), nullptr);
     g_stopScreenItem = newHiddenItem(shell);
     g_signal_connect(g_stopScreenItem, "activate", G_CALLBACK(onStopShowing), nullptr);
     gtk_menu_shell_append(shell, gtk_separator_menu_item_new());
@@ -745,6 +764,7 @@ void removeTrayIcon() {
     g_menu = nullptr;
     g_statusItem = nullptr;
     g_screenRows = {};
+    g_restoreDisplaysItem = nullptr;
     g_stopScreenItem = nullptr;
     g_updateItem = nullptr;
     g_mouseControlItem = nullptr;

@@ -6,6 +6,8 @@
 #pragma once
 
 #include "core/screen/picture_port.h"
+#include "platform/macos/screen/mac_display_topology.h"
+#include "platform/macos/screen/mac_vdisplay.h"
 
 #include <atomic>
 #include <functional>
@@ -27,6 +29,7 @@ enum class MacEncoderMode : uint8_t {
 struct MacEncoderProbe {
     bool hasH264Hardware = false;
     bool hasHevcHardware = false;
+    bool hasHevcMain10Hardware = false;
     bool hasH264Software = false;
     bool hasHevcSoftware = false;
     bool usingSoftware = false;
@@ -44,7 +47,9 @@ bool preflightMacScreenCaptureAccess() noexcept;
 class MacPicturePort final : public IPicturePort {
   public:
     explicit MacPicturePort(MacPictureSource source = MacPictureSource::Display,
-                            MacEncoderMode encoderMode = MacEncoderMode::HardwarePreferred);
+                            MacEncoderMode encoderMode = MacEncoderMode::HardwarePreferred,
+                            std::shared_ptr<MacVirtualDisplayPort> vdisplay = nullptr,
+                            std::shared_ptr<MacDisplayTopologyPort> topology = nullptr);
     ~MacPicturePort() override;
     MacPicturePort(const MacPicturePort&) = delete;
     MacPicturePort& operator=(const MacPicturePort&) = delete;

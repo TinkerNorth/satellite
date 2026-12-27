@@ -216,6 +216,7 @@ static void test_persistent_app_shell_and_support_dish() {
              "id=\"restart-modal\"",
              "id=\"forget-device-modal\"",
              "id=\"leave-guard-modal\"",
+             "id=\"blank-confirm-modal\"",
              "id=\"toast-host\"",
              "id=\"shell-status-pill\"",
              "id=\"driver-summary-chip\"",
@@ -402,6 +403,12 @@ static void test_pairing_modals_and_driver_banner_contracts() {
     EXPECT(leaveDiscard != std::string::npos);
     EXPECT(leaveStay < leaveDiscard);
 
+    const size_t blankRestore = html.find("id=\"blank-confirm-restore\"");
+    const size_t blankKeep = html.find("id=\"blank-confirm-keep\"");
+    EXPECT(blankRestore != std::string::npos);
+    EXPECT(blankKeep != std::string::npos);
+    EXPECT(blankRestore < blankKeep);
+
     const std::string updatesJs = readFileAll(webPath("updates.js"));
     EXPECT(updatesJs.find("restart-modal-cancel") != std::string::npos);
     EXPECT(updatesJs.find("cancelBtn.focus()") != std::string::npos);
@@ -441,7 +448,7 @@ constexpr const char* kUpdateBannerErrorLinkSelector =
     "\n.update-banner.update-banner-error .btn-link,\n"
     ".update-banner.update-banner-success .btn-link";
 
-constexpr std::array<const char*, 33> kTranslucentTintSelectors = {
+constexpr std::array<const char*, 34> kTranslucentTintSelectors = {
     "\n.btn-danger",
     "\n.dash-notice",
     "\n.dash-notice-close",
@@ -474,6 +481,7 @@ constexpr std::array<const char*, 33> kTranslucentTintSelectors = {
     kUpdateBannerErrorTitleSelector,
     kUpdateBannerErrorLinkSelector,
     "\n.modal-warning",
+    "\n.screen-blank-confirm",
     "\n.donate-way:hover .donate-blurb,\n.donate-way:hover .donate-way-meta dt",
 };
 

@@ -128,7 +128,9 @@ void PictureLink::onPicture(const EncodedPicture& picture) noexcept {
     cell->size = static_cast<uint32_t>(picture.annexB.size());
     cell->frame = picture.frame;
     cell->refFrame = picture.refFrame;
+    cell->captureWaitUs = picture.captureWaitUs;
     cell->encodeUs = picture.encodeUs;
+    cell->hdr10 = picture.hdr10;
     cell->changed = std::exchange(unshown_, false);
     cell->capturedAt = picture.capturedAt;
     ring_.publish();

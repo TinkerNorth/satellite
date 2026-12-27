@@ -2530,6 +2530,30 @@ shared-library package dependencies.
   updates `org.freedesktop.portal.Background` `SetStatus` so GNOME Quick Settings retains
   the live sign.
 
+### Virtual displays, host strategies, and per-stage telemetry (D-95)
+
+Pure strategy and safety modules live in `src/core/screen/` (`display_strategy_policy`,
+`vdisplay_mode_policy`, `vdisplay_wire`, `vdisplay_recovery`, `display_topology_journal`,
+`linux_vdisplay_policy`, `linux_zerocopy_ladder`, `mac_vdisplay_policy`, and
+`virtual_display_port`) with zero OS headers so all policy logic runs in portable CI.
+
+- **Strategies & host capabilities:** `ScreenService` resolves display strategy
+  (`auto`, `virtual_driver_encode`, `virtual_capture`, `physical_mirror`), virtual mode
+  sizing and refresh multiplier (`1x`, `2x`, `4x`, `max`), HDR10 negotiation (`auto`,
+  `sdr`, `hdr10`), and sound strategy (`auto`, `virtual_sink`, `loopback_shared`), exposing
+  additive capability inventory on `GET /api/server/capabilities` and full owner-visible
+  state on loopback `GET /api/screen`.
+- **Zero-lockout physical monitor blanking:** physical displays are never blanked before a
+  virtual display is attached and producing frames. Pre-change topology snapshots flush
+  atomically to `display_topology_journal.json` for startup/reboot recovery, backed by
+  driver/broker/process watchdogs, the global `Ctrl+Alt+Shift+R` hotkey, a 15-second
+  confirmation rollback timer (`BlankingConfirmGuard`), and **Restore physical displays**
+  in the Dashboard and all native trays (`TrayScreen::restorePhysicalDisplays`).
+- **Per-stage telemetry without epoch churn:** `ScreenSender` writes host capture and encode
+  timings (`capture10us`, `encode10us`) into the 32-byte Protocol 6 `VIDEO` header and
+  records client `REPORT` decode/pipeline timings into lock-free `LaneStatus` atomics.
+  Numeric telemetry updates never bump `screenEpoch` and never emit `SCREEN_STATE` (`0x0018`).
+
 ## The Cast sender
 
 The PC sends its picture and sound directly to a Cast device: it finds the device, has it

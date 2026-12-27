@@ -8,10 +8,13 @@
 
 #include "core/screen/linux_picture_policy.h"
 #include "core/screen/sound_port.h"
+#include "platform/linux/screen/linux_virtual_audio.h"
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 
 namespace satellite::screen::linuxos {
 
@@ -24,12 +27,14 @@ class LinuxSoundPort final : public ISoundPort {
 
     SoundSupport support() override;
     SoundStartResult start(ISoundSink& sink) override;
+    SoundStartResult start(const SoundStart& what, ISoundSink& sink) override;
     void stop() override;
     void setChangeCallback(std::function<void()> changed) override;
 
   private:
     LinuxSoundProbe probeBackends() const;
-    bool startPipeWire(ISoundSink& sink, std::string& errDetail, int64_t& errCode);
+    bool startPipeWire(ISoundSink& sink, const std::string& targetSinkName, std::string& errDetail,
+                       int64_t& errCode);
     bool startPulseAudio(ISoundSink& sink, std::string& errDetail, int64_t& errCode);
     void startWatcher();
     void stopWatcher();
@@ -37,6 +42,8 @@ class LinuxSoundPort final : public ISoundPort {
 
     std::mutex cbMtx_;
     std::function<void()> changed_;
+    LinuxVirtualAudioSink virtualSink_;
+    std::atomic<SoundStrategy> activeStrategy_{SoundStrategy::LoopbackShared};
 
     struct Impl;
     std::unique_ptr<Impl> impl_;

@@ -24,6 +24,14 @@ struct StatusFields {
     // Whether this build can show the screen at all, so the settings page can
     // say what the switch amounts to here.
     bool screenSupported = false;
+    // D-95 virtual display, HDR10, blanking & sound strategy preferences.
+    std::string screenDisplayStrategy = "auto";
+    bool screenMatchClientMode = true;
+    std::string screenRefreshMultiplier = "2x";
+    bool screenBlankPhysicalMonitors = false;
+    std::string screenHdrMode = "auto";
+    std::string screenPhysicalDisplayId;
+    std::string screenSoundStrategy = "auto";
     bool discoveryBroadcastEnabled = false;
     bool controllerAudio = true;
     bool controllerAudioMic = true;
@@ -73,6 +81,13 @@ inline std::string buildStatusJson(const StatusFields& f) {
     j["allowScreen"] = f.allowScreen;
     j["screenPort"] = f.screenPort;
     j["screenSupported"] = f.screenSupported;
+    j["screenDisplayStrategy"] = f.screenDisplayStrategy;
+    j["screenMatchClientMode"] = f.screenMatchClientMode;
+    j["screenRefreshMultiplier"] = f.screenRefreshMultiplier;
+    j["screenBlankPhysicalMonitors"] = f.screenBlankPhysicalMonitors;
+    j["screenHdrMode"] = f.screenHdrMode;
+    j["screenPhysicalDisplayId"] = f.screenPhysicalDisplayId;
+    j["screenSoundStrategy"] = f.screenSoundStrategy;
     j["discoveryBroadcastEnabled"] = f.discoveryBroadcastEnabled;
     j["controllerAudio"] = f.controllerAudio;
     j["controllerAudioMic"] = f.controllerAudioMic;

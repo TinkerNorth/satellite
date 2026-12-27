@@ -154,6 +154,14 @@ set(SATELLITE_SCREEN_CORE_SOURCES
     src/core/screen/win_color_math.cpp
     src/core/screen/linux_picture_policy.cpp
     src/core/screen/linux_apps_policy.cpp
+    src/core/screen/display_strategy_policy.cpp
+    src/core/screen/vdisplay_mode_policy.cpp
+    src/core/screen/vdisplay_wire.cpp
+    src/core/screen/vdisplay_recovery.cpp
+    src/core/screen/display_topology_journal.cpp
+    src/core/screen/linux_vdisplay_policy.cpp
+    src/core/screen/linux_zerocopy_ladder.cpp
+    src/core/screen/mac_vdisplay_policy.cpp
 )
 
 # Core domain (portable, no OS deps). The session's three have members of their own for
@@ -263,10 +271,15 @@ set(SATELLITE_ADAPTER_SOURCES
     ${SATELLITE_SCREEN_ADAPTER_SOURCES}
 )
 
-# Windows screen capture, GPU conversion, and vendor-direct / MFT video encoders.
+# Windows screen capture, GPU conversion, virtual display, and vendor-direct / MFT video encoders.
 set(SATELLITE_WIN_PICTURE_SOURCES
     src/platform/windows/screen/win_bitstream.cpp
     src/platform/windows/screen/win_dll_loader.cpp
+    src/platform/windows/screen/win_display_enum.cpp
+    src/platform/windows/screen/third_party_vdd.cpp
+    src/platform/windows/screen/vdisplay_broker_client.cpp
+    src/platform/windows/screen/vdisplay_picture_adapter.cpp
+    src/platform/windows/screen/win_display_topology.cpp
     src/platform/windows/screen/d3d11_convert.cpp
     src/platform/windows/screen/dxgi_capture.cpp
     src/platform/windows/screen/wgc_capture.cpp
@@ -275,10 +288,15 @@ set(SATELLITE_WIN_PICTURE_SOURCES
     src/platform/windows/screen/vpl_encoder.cpp
     src/platform/windows/screen/mft_encoder.cpp
     src/platform/windows/screen/windows_picture_port.cpp
+    helper/vdisplay-broker/broker_protocol.cpp
 )
 
 function(satellite_link_win_picture name)
     if(WIN32)
+        target_include_directories(${name} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/helper/vdisplay-broker
+            ${CMAKE_CURRENT_SOURCE_DIR}/drivers/vdisplay
+        )
         target_include_directories(${name} SYSTEM PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/lib
             ${CMAKE_CURRENT_SOURCE_DIR}/lib/vpl
@@ -294,6 +312,11 @@ function(satellite_link_win_picture name)
             advapi32
             user32
             avrt
+            setupapi
+            cfgmgr32
+            shell32
+            propsys
+            uuid
         )
     endif()
 endfunction()
@@ -324,6 +347,7 @@ set(SATELLITE_WIN_SOURCES
     src/platform/windows/file_log.cpp
     src/platform/windows/shell_integration.cpp
     src/platform/windows/screen/win_pcm_convert.cpp
+    src/platform/windows/screen/win_virtual_audio.cpp
     src/platform/windows/screen/wasapi_sound.cpp
     src/platform/windows/screen/win_apps_port.cpp
     src/platform/windows/screen/win_keep_awake.cpp
@@ -345,29 +369,37 @@ set(SATELLITE_MAC_SOURCES
     src/platform/macos/mac_hid_gamepad_adapter.cpp
     src/platform/macos/updater_adapter.mm
     src/platform/macos/screen/mac_apps_port.mm
+    src/platform/macos/screen/mac_display_topology.mm
     src/platform/macos/screen/mac_keep_awake_port.cpp
     src/platform/macos/screen/mac_picture_port.mm
     src/platform/macos/screen/mac_screen_host.mm
     src/platform/macos/screen/mac_sound_port.mm
+    src/platform/macos/screen/mac_vdisplay.mm
 )
 
 # Linux screen, sound, apps, keep-awake, and tray-less sign (100% runtime dlopen
-# for PipeWire, PulseAudio, VA-API, NVENC/CUDA, Vulkan, X11, OpenH264, and D-Bus).
+# for PipeWire, PulseAudio, VA-API, NVENC/CUDA, Vulkan, X11, Wayland, OpenH264, and D-Bus).
 set(SATELLITE_LINUX_SCREEN_SOURCES
     src/platform/linux/screen/dbus_runtime.cpp
+    src/platform/linux/screen/dmabuf_fence.cpp
     src/platform/linux/screen/linux_apps.cpp
     src/platform/linux/screen/linux_bitstream.cpp
+    src/platform/linux/screen/linux_display_topology.cpp
+    src/platform/linux/screen/linux_gamescope_host.cpp
     src/platform/linux/screen/linux_keep_awake.cpp
     src/platform/linux/screen/linux_picture_port.cpp
     src/platform/linux/screen/linux_pixel_convert.cpp
     src/platform/linux/screen/linux_screen_host.cpp
     src/platform/linux/screen/linux_screen_sign.cpp
     src/platform/linux/screen/linux_sound.cpp
+    src/platform/linux/screen/linux_vdisplay.cpp
+    src/platform/linux/screen/linux_virtual_audio.cpp
     src/platform/linux/screen/nvenc_linux_encoder.cpp
     src/platform/linux/screen/openh264_linux_encoder.cpp
     src/platform/linux/screen/portal_pipewire_capture.cpp
     src/platform/linux/screen/vaapi_encoder.cpp
     src/platform/linux/screen/vulkan_video_encoder.cpp
+    src/platform/linux/screen/wayland_image_copy_capture.cpp
     src/platform/linux/screen/x11_capture.cpp
 )
 
@@ -647,6 +679,9 @@ if(WIN32)
         RUNTIME_OUTPUT_DIRECTORY_DEBUG ${CMAKE_CURRENT_SOURCE_DIR}
     )
 
+    # Native C++20 LocalSystem virtual display broker service (zero .NET dependency).
+    add_subdirectory(helper/vdisplay-broker)
+
 elseif(APPLE)
     enable_language(OBJCXX)
 
@@ -669,9 +704,11 @@ elseif(APPLE)
         src/platform/macos/tray.mm
         src/platform/macos/updater_adapter.mm
         src/platform/macos/screen/mac_apps_port.mm
+        src/platform/macos/screen/mac_display_topology.mm
         src/platform/macos/screen/mac_picture_port.mm
         src/platform/macos/screen/mac_screen_host.mm
         src/platform/macos/screen/mac_sound_port.mm
+        src/platform/macos/screen/mac_vdisplay.mm
         PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
     )
 
@@ -1504,6 +1541,7 @@ elseif(WIN32)
     add_library(satellite_test_win_screen STATIC
         ${SATELLITE_WIN_PICTURE_SOURCES}
         src/platform/windows/screen/win_pcm_convert.cpp
+        src/platform/windows/screen/win_virtual_audio.cpp
         src/platform/windows/screen/wasapi_sound.cpp
         src/platform/windows/screen/win_apps_port.cpp
         src/platform/windows/screen/win_keep_awake.cpp
@@ -1603,11 +1641,33 @@ satellite_add_pure_test(test_mac_sound_resampler tests/test_mac_sound_resampler.
 satellite_add_pure_test(test_win_picture_policy tests/test_win_picture_policy.cpp)
 satellite_add_pure_test(test_win_vpl_lookup tests/test_win_vpl_lookup.cpp)
 satellite_add_pure_test(test_win_color_math tests/test_win_color_math.cpp)
+satellite_add_pure_test(test_display_strategy_policy tests/test_display_strategy_policy.cpp)
+satellite_add_pure_test(test_vdisplay_mode_policy tests/test_vdisplay_mode_policy.cpp)
+satellite_add_pure_test(test_vdisplay_wire tests/test_vdisplay_wire.cpp)
+satellite_add_pure_test(test_vdisplay_recovery tests/test_vdisplay_recovery.cpp)
+satellite_add_pure_test(test_display_topology_journal tests/test_display_topology_journal.cpp)
+satellite_add_pure_test(test_linux_vdisplay_policy tests/test_linux_vdisplay_policy.cpp)
+satellite_add_pure_test(test_mac_vdisplay_policy tests/test_mac_vdisplay_policy.cpp)
 satellite_add_pure_test(test_win_bitstream tests/test_win_bitstream.cpp)
 if(WIN32)
     target_link_libraries(test_win_bitstream PRIVATE satellite_test_win_screen)
 else()
     target_sources(test_win_bitstream PRIVATE src/platform/windows/screen/win_bitstream.cpp)
+endif()
+
+satellite_add_pure_test(test_vdisplay_broker_protocol tests/test_vdisplay_broker_protocol.cpp)
+target_include_directories(test_vdisplay_broker_protocol PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/helper/vdisplay-broker
+)
+if(WIN32)
+    target_link_libraries(test_vdisplay_broker_protocol PRIVATE satellite_test_win_screen)
+else()
+    target_sources(test_vdisplay_broker_protocol PRIVATE
+        helper/vdisplay-broker/broker_protocol.cpp
+        src/platform/windows/screen/win_display_enum.cpp
+        src/platform/windows/screen/third_party_vdd.cpp
+        src/platform/windows/screen/win_virtual_audio.cpp
+    )
 endif()
 satellite_add_pure_test(test_screen_director tests/test_screen_director.cpp)
 satellite_add_pure_test(test_screen_app_close_reliability tests/test_screen_app_close_reliability.cpp)
@@ -1659,13 +1719,15 @@ satellite_measure_locks(test_tracked_mutex)
 target_link_libraries(test_tracked_mutex PRIVATE Threads::Threads)
 satellite_add_pure_test(test_tracked_mutex_plain tests/test_tracked_mutex.cpp)
 target_link_libraries(test_tracked_mutex_plain PRIVATE Threads::Threads)
-satellite_add_pure_test(test_config_store tests/test_config_store.cpp src/core/config_store.cpp)
+satellite_add_pure_test(test_config_store tests/test_config_store.cpp src/core/config_store.cpp
+                        src/core/screen/display_strategy_policy.cpp)
 satellite_measure_locks(test_config_store)
 target_link_libraries(test_config_store PRIVATE Threads::Threads)
 satellite_add_pure_test(test_config_store_plain tests/test_config_store.cpp)
 target_link_libraries(test_config_store_plain PRIVATE Threads::Threads)
 satellite_add_pure_test(test_config_effects tests/test_config_effects.cpp
-                        src/core/config_store.cpp)
+                        src/core/config_store.cpp
+                        src/core/screen/display_strategy_policy.cpp)
 satellite_measure_locks(test_config_effects)
 target_link_libraries(test_config_effects PRIVATE Threads::Threads)
 satellite_add_pure_test(test_config_effects_plain tests/test_config_effects.cpp)
@@ -1804,6 +1866,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     satellite_add_pure_test(test_client_adapter
         tests/test_client_adapter.cpp
     )
+    satellite_use_platform_headers(test_client_adapter)
     satellite_link_sodium(test_client_adapter)
     find_package(Threads REQUIRED)
     target_link_libraries(test_client_adapter PRIVATE Threads::Threads)
@@ -1858,6 +1921,13 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(test_win_d3d11_warp PRIVATE satellite_test_win_screen)
         satellite_use_platform_headers(test_win_d3d11_warp)
         satellite_link_win_picture(test_win_d3d11_warp)
+
+        satellite_add_pure_test(test_vdisplay_adapter
+            tests/test_vdisplay_adapter.cpp
+        )
+        target_link_libraries(test_vdisplay_adapter PRIVATE satellite_test_win_screen)
+        satellite_use_platform_headers(test_vdisplay_adapter)
+        satellite_link_win_picture(test_vdisplay_adapter)
     endif()
 
     add_executable(test_idle_wakeups
@@ -1986,6 +2056,11 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     if(WIN32)
         add_executable(test_lock_laws
             ${SATELLITE_LOCK_LAW_SOURCES}
+            ${SATELLITE_WIN_PICTURE_SOURCES}
+            src/platform/windows/audio_default_guard.cpp
+            src/platform/windows/screen/win_pcm_convert.cpp
+            src/platform/windows/screen/win_virtual_audio.cpp
+            src/platform/windows/screen/wasapi_sound.cpp
             src/platform/windows/hidmaestro_adapter.cpp
             src/platform/windows/hidmaestro_wire.cpp
             src/platform/windows/hidmaestro_audio_wire.cpp
@@ -2000,9 +2075,16 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             ${CMAKE_CURRENT_SOURCE_DIR}/lib
             ${CMAKE_CURRENT_SOURCE_DIR}/vigem/include
         )
+        satellite_link_win_picture(test_lock_laws)
         target_compile_definitions(test_lock_laws PRIVATE _WIN32_WINNT=0x0A00)
         target_link_libraries(test_lock_laws PRIVATE
             satellite_test_lockstats_shared
+            mfuuid
+            runtimeobject
+            oleaut32
+            cfgmgr32
+            propsys
+            uuid
             ws2_32
             user32
             shell32
@@ -2045,6 +2127,38 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             ${SATELLITE_LOCK_LAW_SOURCES}
             ${SATELLITE_LOCK_LAW_EXTRA_SOURCES}
         )
+        if(APPLE)
+            target_sources(test_lock_laws PRIVATE
+                src/platform/macos/screen/mac_display_topology.mm
+                src/platform/macos/screen/mac_picture_port.mm
+                src/platform/macos/screen/mac_sound_port.mm
+                src/platform/macos/screen/mac_vdisplay.mm
+            )
+            set_source_files_properties(
+                src/platform/macos/screen/mac_display_topology.mm
+                src/platform/macos/screen/mac_picture_port.mm
+                src/platform/macos/screen/mac_sound_port.mm
+                src/platform/macos/screen/mac_vdisplay.mm
+                PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
+            )
+            target_link_libraries(test_lock_laws PRIVATE
+                "-framework AppKit"
+                "-framework AudioToolbox"
+                "-framework CoreAudio"
+                "-framework Foundation"
+                "-framework CoreFoundation"
+                "-framework ScreenCaptureKit"
+                "-framework VideoToolbox"
+                "-framework CoreMedia"
+                "-framework CoreVideo"
+                "-framework CoreGraphics"
+            )
+        elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            target_sources(test_lock_laws PRIVATE
+                ${SATELLITE_LINUX_SCREEN_SOURCES}
+            )
+            target_link_libraries(test_lock_laws PRIVATE ${CMAKE_DL_LIBS})
+        endif()
         target_include_directories(test_lock_laws PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src
             ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/${SATELLITE_LOCK_LAW_PLATFORM}
@@ -2400,6 +2514,15 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     satellite_use_platform_headers(test_linux_screen_runtime)
     target_link_libraries(test_linux_screen_runtime PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads ${CMAKE_DL_LIBS})
 
+    # Linux virtual display, topology journal recovery, DMA-BUF fence, gamescope,
+    # ext-image-copy-capture-v1, and PipeWire 5 ms null-sink test suite.
+    satellite_add_pure_test(test_linux_vdisplay
+        tests/test_linux_vdisplay.cpp
+    )
+    target_link_libraries(test_linux_vdisplay PRIVATE satellite_test_linux_screen)
+    satellite_use_platform_headers(test_linux_vdisplay)
+    target_link_libraries(test_linux_vdisplay PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads ${CMAKE_DL_LIBS})
+
     # The tray's indicator factory, built only where the tray is: it is the one
     # place the AppIndicator constructor is named, so a library whose
     # constructor is deprecated fails this target under -Werror.
@@ -2535,15 +2658,19 @@ if(APPLE)
     add_executable(test_mac_screen_ports
         tests/test_mac_screen_ports.mm
         src/platform/macos/screen/mac_apps_port.mm
+        src/platform/macos/screen/mac_display_topology.mm
         src/platform/macos/screen/mac_keep_awake_port.cpp
         src/platform/macos/screen/mac_picture_port.mm
         src/platform/macos/screen/mac_sound_port.mm
+        src/platform/macos/screen/mac_vdisplay.mm
     )
     set_source_files_properties(
         tests/test_mac_screen_ports.mm
         src/platform/macos/screen/mac_apps_port.mm
+        src/platform/macos/screen/mac_display_topology.mm
         src/platform/macos/screen/mac_picture_port.mm
         src/platform/macos/screen/mac_sound_port.mm
+        src/platform/macos/screen/mac_vdisplay.mm
         PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
     )
     target_include_directories(test_mac_screen_ports PRIVATE
@@ -2570,6 +2697,45 @@ if(APPLE)
         "-framework CoreGraphics"
     )
     add_test(NAME mac_screen_ports COMMAND test_mac_screen_ports)
+
+    add_executable(test_mac_vdisplay
+        tests/test_mac_vdisplay.mm
+        src/platform/macos/screen/mac_display_topology.mm
+        src/platform/macos/screen/mac_picture_port.mm
+        src/platform/macos/screen/mac_sound_port.mm
+        src/platform/macos/screen/mac_vdisplay.mm
+    )
+    set_source_files_properties(
+        tests/test_mac_vdisplay.mm
+        src/platform/macos/screen/mac_display_topology.mm
+        src/platform/macos/screen/mac_picture_port.mm
+        src/platform/macos/screen/mac_sound_port.mm
+        src/platform/macos/screen/mac_vdisplay.mm
+        PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
+    )
+    target_include_directories(test_mac_vdisplay PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/macos
+    )
+    satellite_test_target(test_mac_vdisplay)
+    satellite_link_opus(test_mac_vdisplay)
+    satellite_link_sodium(test_mac_vdisplay)
+    target_link_libraries(test_mac_vdisplay PRIVATE
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        Threads::Threads
+        "-framework AppKit"
+        "-framework Foundation"
+        "-framework CoreFoundation"
+        "-framework ScreenCaptureKit"
+        "-framework VideoToolbox"
+        "-framework CoreMedia"
+        "-framework CoreVideo"
+        "-framework CoreAudio"
+        "-framework AudioToolbox"
+        "-framework CoreGraphics"
+    )
+    add_test(NAME mac_vdisplay COMMAND test_mac_vdisplay)
 endif()
 
 # Exercises the Windows-only adapters that don't need a desktop session,
@@ -2828,6 +2994,7 @@ if(SATELLITE_FUZZ)
         src/net/inner_dispatch.cpp
         src/net/session_crypto.cpp
         src/adapters/audio/opus_codec.cpp
+        src/core/screen/display_strategy_policy.cpp
         ${SATELLITE_CORE_SOURCES}
     )
     target_include_directories(fuzz_receiver_dispatch PRIVATE

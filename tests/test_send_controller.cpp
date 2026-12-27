@@ -46,7 +46,16 @@ class Simulation {
         up.shape.loss = 0;
         up.shape.bitsPerSecond = 1'000 * MBPS;
         viewer.parityKernel = fastestGfKernel().multiplyAdd;
-        viewer.sentFrame = [this](const VideoHeader& frame) { return contentOf(frame.frame); };
+        viewer.matchesSentFrame = [this](const VideoHeader& frame,
+                                         std::span<const uint8_t> actual) {
+            const uint32_t expectedBytes = frameBytes_.at(frame.frame);
+            if (actual.size() != expectedBytes) return false;
+            if (frame.frame == cachedFrame_) {
+                return std::equal(actual.begin(), actual.end(), cached_.begin());
+            }
+            fillPattern(verifyBuf_, expectedBytes, frame.frame);
+            return std::equal(actual.begin(), actual.end(), verifyBuf_.begin());
+        };
     }
 
     void run(uint64_t durationUs) {
@@ -63,20 +72,24 @@ class Simulation {
             if (nowUs >= nextIdleUs_) sendIdle();
             if (nowUs >= nextPongUs_) {
                 nextPongUs_ = nowUs + 100'000;
-                Bytes pong(PONG_BYTES);
+                Bytes pong = down.takeBuffer(PONG_BYTES);
                 encodePong({}, pong);
-                down.send(nowUs, packet_++, pong);
+                down.send(nowUs, packet_++, std::move(pong));
             }
             while (auto arrived = down.arrivedBy(nowUs)) {
                 viewer.onDatagram(arrived->arriveUs, arrived->number, arrived->inner);
+                down.recycle(std::move(arrived->inner));
             }
             if (const auto report = viewer.tick(nowUs)) {
-                Bytes inner(REPORT_MAX_BYTES);
+                Bytes inner = up.takeBuffer(REPORT_MAX_BYTES);
                 inner.resize(encodeReport(*report, inner));
-                up.send(nowUs, reportNumber_++, inner);
+                up.send(nowUs, reportNumber_++, std::move(inner));
                 reports++;
             }
-            while (auto arrived = up.arrivedBy(nowUs)) onReport(*arrived);
+            while (auto arrived = up.arrivedBy(nowUs)) {
+                onReport(*arrived);
+                up.recycle(std::move(arrived->inner));
+            }
         }
     }
 
@@ -119,23 +132,22 @@ class Simulation {
     std::vector<Cut> cuts;
 
   private:
-    Bytes contentOf(uint32_t frame) const { return pattern(frameBytes_.at(frame), frame); }
+    static void fillPattern(Bytes& out, size_t length, uint32_t seed) {
+        out.resize(length);
+        for (size_t i = 0; i < length; i++) {
+            out[i] = static_cast<uint8_t>((i * 131 + (i >> 8U) * 17 + seed) & 0xFFU);
+        }
+    }
 
     void sendShard(const SentFlight& flight, uint32_t shard, uint8_t extraFlags) {
         if (cachedFrame_ != flight.frame) {
             cachedFrame_ = flight.frame;
-            cached_ = contentOf(flight.frame);
+            fillPattern(cached_, frameBytes_.at(flight.frame), flight.frame);
         }
         const Bytes& content = cached_;
         const ShardPlan& plan = flight.plan;
-        Bytes payload(plan.bytesOf(shard));
-        if (shard < plan.dataShards) {
-            std::copy_n(content.begin() + plan.offsetOf(shard), payload.size(), payload.begin());
-        } else {
-            const std::array<std::span<uint8_t>, 1> row{std::span(payload)};
-            EXPECT(writeParityRows(plan, plan.blockOf(shard), plan.rowOf(shard), content, row,
-                                   fastestGfKernel().multiplyAdd));
-        }
+        const size_t payloadBytes = plan.bytesOf(shard);
+        Bytes inner = down.takeBuffer(VIDEO_HEADER_BYTES + payloadBytes);
         VideoHeader header;
         header.flags =
             static_cast<uint8_t>((flight.refFrame == 0 ? VIDEO_FLAG_KEYFRAME : 0U) | extraFlags);
@@ -146,10 +158,16 @@ class Simulation {
         header.parityShards = static_cast<uint16_t>(flight.parityShards);
         header.shard = static_cast<uint16_t>(shard);
         header.sendTimeUs = static_cast<uint32_t>(nowUs & UINT32_MAX);
-        Bytes inner(VIDEO_HEADER_BYTES + payload.size());
         encodeVideoHeader(header, inner);
-        std::copy(payload.begin(), payload.end(), inner.begin() + VIDEO_HEADER_BYTES);
-        down.send(nowUs, packet_++, inner);
+        const std::span<uint8_t> payload(inner.data() + VIDEO_HEADER_BYTES, payloadBytes);
+        if (shard < plan.dataShards) {
+            std::copy_n(content.begin() + plan.offsetOf(shard), payloadBytes, payload.begin());
+        } else {
+            const std::array<std::span<uint8_t>, 1> row{payload};
+            EXPECT(writeParityRows(plan, plan.blockOf(shard), plan.rowOf(shard), content, row,
+                                   fastestGfKernel().multiplyAdd));
+        }
+        down.send(nowUs, packet_++, std::move(inner));
     }
 
   public:
@@ -216,10 +234,10 @@ class Simulation {
     }
 
     void sendIdle() {
-        Bytes inner(IDLE_BYTES);
+        Bytes inner = down.takeBuffer(IDLE_BYTES);
         encodeIdle({IDLE_STATE_UNCHANGED, framesSent, static_cast<uint32_t>(nowUs & UINT32_MAX)},
                    inner);
-        down.send(nowUs, packet_++, inner);
+        down.send(nowUs, packet_++, std::move(inner));
         nextIdleUs_ = nowUs + 100'000;
         idles++;
     }
@@ -258,6 +276,7 @@ class Simulation {
     std::map<uint32_t, uint32_t> frameBytes_;
     uint32_t cachedFrame_ = 0;
     Bytes cached_;
+    Bytes verifyBuf_;
 };
 
 void testSteadyPath() {
@@ -1803,6 +1822,7 @@ void step(const char* name, void (*run)()) {
 int main() {
     return satellite::test::runMain("test_send_controller", [] {
         EXPECT(sodium_init() >= 0);
+        std::printf("  gf kernel: %s\n", fastestGfKernel().name);
         step("testEstimators", testEstimators);
         step("testBitrateEvidence", testBitrateEvidence);
         step("testLateReportsOfAKeyframe", testLateReportsOfAKeyframe);

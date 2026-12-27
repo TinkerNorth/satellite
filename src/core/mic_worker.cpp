@@ -24,6 +24,19 @@ MicWorker::~MicWorker() {
     stopping_.store(true, std::memory_order_seq_cst);
     wake_.notify();
     if (thread_.joinable()) thread_.join();
+    for (auto& slot : stagedDecoders_) { delete slot.exchange(nullptr, std::memory_order_acq_rel); }
+}
+
+void MicWorker::stageDecoder(uint32_t serial, std::unique_ptr<IAudioDecoder> decoder) noexcept {
+    if (serial == 0 || serial > static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) return;
+    IAudioDecoder* const prev =
+        stagedDecoders_[serial].exchange(decoder.release(), std::memory_order_acq_rel);
+    delete prev;
+}
+
+void MicWorker::clearStagedDecoder(uint32_t serial) noexcept {
+    if (serial == 0 || serial > static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) return;
+    delete stagedDecoders_[serial].exchange(nullptr, std::memory_order_acq_rel);
 }
 
 MicPacket* MicWorker::claim() { return packets_->claim(); }
@@ -78,7 +91,8 @@ void MicWorker::process(const MicPacket& packet) {
         pad.slot = packet.slot;
         pad.ctrlIdx = packet.ctrlIdx;
         pad.window.reset();
-        pad.decoder.reset();
+        pad.decoder.reset(
+            stagedDecoders_[packet.serial].exchange(nullptr, std::memory_order_acq_rel));
     }
     const AudioJitterWindow::Result pushed =
         pad.window.push(packet.seq, packet.bytes, packet.length);
@@ -91,6 +105,10 @@ void MicWorker::process(const MicPacket& packet) {
     lastAccepted_.store(true, std::memory_order_release);
     if (pushed.count == 0) return;
 
+    if (!pad.decoder) {
+        pad.decoder.reset(
+            stagedDecoders_[packet.serial].exchange(nullptr, std::memory_order_acq_rel));
+    }
     if (!pad.decoder && codecs_ != nullptr) pad.decoder = codecs_->makeMicDecoder();
     if (!pad.decoder) return;
 

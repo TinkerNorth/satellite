@@ -114,6 +114,17 @@
     </div>
   </div>
 
+  <div class="modal-overlay" id="blank-confirm-modal" role="dialog" aria-modal="true" aria-labelledby="blank-confirm-modal-title" style="display:none">
+    <div class="modal-card">
+      <h2 class="section-title" id="blank-confirm-modal-title" data-i18n="settings.screen.blank-physical.label">Blank physical monitors</h2>
+      <p class="modal-body" id="blank-confirm-modal-body"></p>
+      <div class="btn-row modal-actions">
+        <button class="btn btn-undo" id="blank-confirm-restore" type="button" data-i18n="settings.screen.blank-physical.confirm-restore">Restore physical displays</button>
+        <button class="btn btn-start" id="blank-confirm-keep" type="button" data-i18n="settings.screen.blank-physical.confirm-keep">Keep blanked</button>
+      </div>
+    </div>
+  </div>
+
   <main class="app-shell-main" id="app-shell-main" tabindex="-1">
 
     <section class="view-offline-shell" id="view-offline" style="display:none">
@@ -179,14 +190,19 @@
                 <img src="img/icons/monitor.svg" alt="" class="emoji-icon section-glyph">
                 <span data-i18n="dashboard.screen.title">Screen</span>
               </h2>
-              <button class="btn btn-undo btn-compact" id="screen-stop" type="button" data-i18n="dashboard.screen.stop">Stop</button>
+              <div class="screen-header-actions">
+                <button class="btn btn-undo btn-compact" id="screen-restore-displays" type="button" data-i18n="dashboard.screen.restore-displays" hidden>Restore physical displays</button>
+                <button class="btn btn-undo btn-compact" id="screen-stop" type="button" data-i18n="dashboard.screen.stop">Stop</button>
+              </div>
             </div>
             <div class="device-item">
               <div class="device-info">
                 <span class="device-name"><span class="ctrl-dot ok" id="screen-dot" aria-hidden="true"></span><span id="screen-app"></span></span>
                 <span class="screen-detail" id="screen-place"></span>
                 <span class="screen-detail" id="screen-sound"></span>
+                <span class="screen-pipeline" id="screen-pipeline" hidden></span>
                 <span class="screen-figures" id="screen-figures"></span>
+                <span class="screen-figures screen-telemetry" id="screen-telemetry" hidden></span>
                 <span class="screen-detail" id="screen-behind" data-i18n="dashboard.screen.behind">The device can't keep up, so fewer frames are sent.</span>
               </div>
             </div>
@@ -343,6 +359,90 @@
             <label class="switch"><input type="checkbox" id="settings-allowScreen" aria-describedby="settings-screen-hint"><span class="slider"></span></label>
           </div>
           <p class="hint" id="settings-screen-hint" data-i18n="settings.screen.hint">Paired devices can see this PC's screen, hear its sound and start the apps listed here.</p>
+
+          <div class="settings-divider"></div>
+
+          <div class="screen-strategies" id="settings-screen-strategies">
+            <div class="row">
+              <label for="settings-screenDisplayStrategy" data-i18n="settings.screen.display-strategy.label">Display strategy</label>
+              <select id="settings-screenDisplayStrategy" class="form-input">
+                <option value="auto" data-i18n="settings.screen.display-strategy.auto">Auto (recommended)</option>
+                <option value="virtual_driver_encode" data-i18n="settings.screen.display-strategy.virtual-driver">Virtual display (in-driver)</option>
+                <option value="virtual_capture" data-i18n="settings.screen.display-strategy.virtual-capture">Virtual display (capture)</option>
+                <option value="physical_mirror" data-i18n="settings.screen.display-strategy.physical">Physical monitor</option>
+              </select>
+            </div>
+            <p class="screen-detail screen-strategy-active" id="settings-screenDisplayStrategy-active" hidden></p>
+            <p class="screen-detail" id="settings-screenDisplayStrategy-note" role="status" hidden></p>
+
+            <div class="row" id="settings-screen-physical-row" hidden>
+              <label for="settings-screenPhysicalDisplayId" data-i18n="settings.screen.physical-monitor.label">Physical monitor</label>
+              <select id="settings-screenPhysicalDisplayId" class="form-input">
+                <option value="" data-i18n="settings.screen.physical-monitor.primary">Primary</option>
+              </select>
+            </div>
+
+            <div class="screen-sub-group" id="settings-screen-virtual-options" hidden>
+              <div class="toggle-row">
+                <label for="settings-screenMatchClientMode" data-i18n="settings.screen.match-client.label">Match client screen</label>
+                <label class="switch"><input type="checkbox" id="settings-screenMatchClientMode" checked><span class="slider"></span></label>
+              </div>
+              <p class="hint" data-i18n="settings.screen.match-client.hint">Size the virtual display to match the device showing the picture.</p>
+
+              <div class="row">
+                <label for="settings-screenRefreshMultiplier" data-i18n="settings.screen.refresh-multiplier.label">Refresh multiplier</label>
+                <select id="settings-screenRefreshMultiplier" class="form-input">
+                  <option value="1x" data-i18n="settings.screen.refresh-multiplier.1x">1×</option>
+                  <option value="2x" data-i18n="settings.screen.refresh-multiplier.2x" selected>2× (recommended)</option>
+                  <option value="4x" data-i18n="settings.screen.refresh-multiplier.4x">4×</option>
+                  <option value="max" data-i18n="settings.screen.refresh-multiplier.max">Max</option>
+                </select>
+              </div>
+
+              <div id="settings-screen-blank-control" hidden>
+                <div class="toggle-row">
+                  <label for="settings-screenBlankPhysicalMonitors" data-i18n="settings.screen.blank-physical.label">Blank physical monitors</label>
+                  <label class="switch"><input type="checkbox" id="settings-screenBlankPhysicalMonitors"><span class="slider"></span></label>
+                </div>
+                <p class="hint" data-i18n="settings.screen.blank-physical.hint">Turn off physical monitors while the virtual display is showing. Press Ctrl+Alt+Shift+R at any time to restore them.</p>
+              </div>
+              <p class="hint" id="settings-screen-blank-macos-note" data-i18n="settings.screen.blank-physical.macos-note" hidden>Blanking physical monitors isn't available on macOS.</p>
+
+              <div class="screen-blank-confirm" id="settings-screen-blank-confirm" role="alert" hidden>
+                <p class="screen-blank-confirm-body" id="settings-screen-blank-confirm-body"></p>
+                <div class="btn-row">
+                  <button class="btn btn-undo btn-compact" id="settings-screen-blank-restore" type="button" data-i18n="settings.screen.blank-physical.confirm-restore">Restore physical displays</button>
+                  <button class="btn btn-start btn-compact" id="settings-screen-blank-keep" type="button" data-i18n="settings.screen.blank-physical.confirm-keep">Keep blanked</button>
+                </div>
+              </div>
+
+              <div class="screen-restore-row" id="settings-screen-restore-row" hidden>
+                <button class="btn btn-undo btn-compact" id="settings-btnRestoreDisplays" type="button" data-i18n="dashboard.screen.restore-displays">Restore physical displays</button>
+                <span class="screen-detail" id="settings-screen-restore-status" role="status"></span>
+              </div>
+            </div>
+
+            <div class="row">
+              <label for="settings-screenHdrMode" data-i18n="settings.screen.hdr.label">HDR</label>
+              <select id="settings-screenHdrMode" class="form-input">
+                <option value="auto" data-i18n="settings.screen.hdr.auto">Auto</option>
+                <option value="sdr" data-i18n="settings.screen.hdr.sdr">SDR</option>
+                <option value="hdr10" data-i18n="settings.screen.hdr.hdr10">HDR10</option>
+              </select>
+            </div>
+            <p class="screen-detail" id="settings-screenHdrMode-status" hidden></p>
+
+            <div class="row">
+              <label for="settings-screenSoundStrategy" data-i18n="settings.screen.sound-strategy.label">Sound strategy</label>
+              <select id="settings-screenSoundStrategy" class="form-input">
+                <option value="auto" data-i18n="settings.screen.sound-strategy.auto">Auto</option>
+                <option value="virtual_sink" data-i18n="settings.screen.sound-strategy.virtual">Virtual sound</option>
+                <option value="loopback_shared" data-i18n="settings.screen.sound-strategy.shared">Shared speakers</option>
+              </select>
+            </div>
+            <p class="screen-detail" id="settings-screenSoundStrategy-status" hidden></p>
+            <p class="screen-detail" id="settings-screenSoundStrategy-note" role="status" hidden></p>
+          </div>
 
           <div class="settings-divider"></div>
 

@@ -3,6 +3,8 @@
 
 #include "core/bits.h"
 #include "core/checked_io.h"
+#include "core/mpsc_queue.h"
+#include "platform/linux/screen/dmabuf_fence.h"
 
 #include <fcntl.h>
 #include <poll.h>
@@ -19,7 +21,6 @@
 #include <mutex>
 #include <random>
 #include <sstream>
-#include <unordered_set>
 
 namespace satellite::screen::linuxos {
 
@@ -147,10 +148,12 @@ constexpr uint32_t SPA_VIDEO_FORMAT_BGRA = 12U;
 constexpr uint32_t SPA_VIDEO_FORMAT_ARGB = 13U;
 constexpr uint32_t SPA_VIDEO_FORMAT_ABGR = 14U;
 constexpr uint32_t SPA_VIDEO_FORMAT_NV12 = 23U;
+constexpr uint32_t SPA_VIDEO_FORMAT_P010_LE = 62U;
 constexpr uint32_t SPA_VIDEO_FORMAT_XRGB_210LE = 65U;
 
 constexpr int PW_DIRECTION_INPUT = 0;
 constexpr uint32_t PW_STREAM_FLAG_AUTOCONNECT = 1U << 0U;
+constexpr uint32_t PW_STREAM_FLAG_MAP_BUFFERS = 1U << 2U;
 constexpr int PW_STREAM_STATE_ERROR = -1;
 constexpr int PW_STREAM_STATE_PAUSED = 2;
 constexpr int PW_STREAM_STATE_STREAMING = 3;
@@ -166,6 +169,7 @@ struct PipeWireApi {
     using ThreadLoopGetLoopFn = PwLoop* (*)(PwThreadLoop*);
     using ContextNewFn = PwContext* (*)(PwLoop*, PwProperties*, size_t);
     using ContextDestroyFn = void (*)(PwContext*);
+    using ContextConnectFn = PwCore* (*)(PwContext*, PwProperties*, size_t);
     using ContextConnectFdFn = PwCore* (*)(PwContext*, int, PwProperties*, size_t);
     using CoreDisconnectFn = int (*)(PwCore*);
     using PropertiesNewFn = PwProperties* (*)(const char*, ...);
@@ -188,6 +192,7 @@ struct PipeWireApi {
     ThreadLoopGetLoopFn threadLoopGetLoop = nullptr;
     ContextNewFn contextNew = nullptr;
     ContextDestroyFn contextDestroy = nullptr;
+    ContextConnectFn contextConnect = nullptr;
     ContextConnectFdFn contextConnectFd = nullptr;
     CoreDisconnectFn coreDisconnect = nullptr;
     PropertiesNewFn propertiesNew = nullptr;
@@ -214,6 +219,7 @@ struct PipeWireApi {
             lib.load("pw_thread_loop_get_loop", threadLoopGetLoop) &&
             lib.load("pw_context_new", contextNew) &&
             lib.load("pw_context_destroy", contextDestroy) &&
+            lib.load("pw_context_connect", contextConnect) &&
             lib.load("pw_context_connect_fd", contextConnectFd) &&
             lib.load("pw_core_disconnect", coreDisconnect) &&
             lib.load("pw_properties_new", propertiesNew) && lib.load("pw_stream_new", streamNew) &&
@@ -421,6 +427,8 @@ uint32_t spaVideoFormatToFourCc(uint32_t spaFormat) noexcept {
         return FOURCC_RGBA8888;
     case SPA_VIDEO_FORMAT_NV12:
         return FOURCC_NV12;
+    case SPA_VIDEO_FORMAT_P010_LE:
+        return FOURCC_P010;
     case SPA_VIDEO_FORMAT_XRGB_210LE:
         return FOURCC_XRGB2101010;
     default:
@@ -530,48 +538,64 @@ void ensurePipeWireInitialized(PipeWireApi::InitFn initFn) {
     });
 }
 
-// Coordinates safe return of held PipeWire DMA-BUF PwBuffer* pointers back to
-// the stream from either the PipeWire loop thread or the encoder thread.
+// Lock-free return path for held PipeWire DMA-BUF PwBuffer* pointers.
+// Non-loop threads push raw pointers into a bounded MPSC queue; the PipeWire
+// loop thread drains them at the start of every onProcess() and tracks removed
+// buffers in a loop-thread-private fixed array (zero mutexes, zero pw_thread_loop_lock,
+// zero per-frame shared_ptr allocations).
 struct PwBufferReturner {
     PipeWireApi* pw = nullptr;
-    PwThreadLoop* loop = nullptr;
     PwStream* stream = nullptr;
+    std::atomic<bool> active{true};
     std::atomic<std::thread::id> loopThreadId{};
+    satellite::MpscQueue<PwBuffer*, 16> returnQueue;
 
-    // Acquired ONLY by non-loop threads (encoder thread) and at the very start
-    // of stop() before locking the PipeWire thread loop. Never acquired on the
-    // PipeWire loop thread -> guarantees zero lock-order inversion.
-    std::mutex externalMtx;
-    bool active = true;
+    // Loop-thread-private removed-buffer table (max 8 negotiated PipeWire buffers).
+    std::array<PwBuffer*, 16> removed{};
+    size_t removedCount = 0U;
 
-    // Leaf mutex tracking buffers removed by PipeWire renegotiation.
-    std::mutex removedMtx;
-    std::unordered_set<PwBuffer*> removedBuffers;
-
-    void markRemoved(PwBuffer* buf) {
-        const std::lock_guard<std::mutex> lock(removedMtx);
-        removedBuffers.insert(buf);
+    bool consumeIfRemovedOnLoop(PwBuffer* buf) noexcept {
+        for (size_t i = 0U; i < removedCount; ++i) {
+            if (removed[i] == buf) {
+                removed[i] = removed[--removedCount];
+                return true;
+            }
+        }
+        return false;
     }
 
-    bool consumeIfRemoved(PwBuffer* buf) {
-        const std::lock_guard<std::mutex> lock(removedMtx);
-        return removedBuffers.erase(buf) > 0U;
-    }
-
-    void returnBuffer(PwBuffer* buf) {
+    void markRemovedOnLoop(PwBuffer* buf) noexcept {
         if (buf == nullptr) return;
-        if (consumeIfRemoved(buf)) return;
-        if (std::this_thread::get_id() == loopThreadId.load(std::memory_order_acquire)) {
-            if (active && stream != nullptr) pw->streamQueueBuffer(stream, buf);
+        drainOnLoop();
+        for (size_t i = 0U; i < removedCount; ++i) {
+            if (removed[i] == buf) return;
+        }
+        if (removedCount < removed.size()) removed[removedCount++] = buf;
+    }
+
+    void drainOnLoop() noexcept {
+        PwBuffer* buf = nullptr;
+        while (returnQueue.pop(buf)) {
+            if (buf == nullptr || consumeIfRemovedOnLoop(buf)) continue;
+            if (active.load(std::memory_order_acquire) && stream != nullptr) {
+                pw->streamQueueBuffer(stream, buf);
+            }
+        }
+    }
+
+    static void returnBufferCallback(void* ctx, void* token) noexcept {
+        auto* const self = static_cast<PwBufferReturner*>(ctx);
+        auto* const buf = static_cast<PwBuffer*>(token);
+        if (self == nullptr || buf == nullptr || !self->active.load(std::memory_order_acquire)) {
             return;
         }
-        const std::lock_guard<std::mutex> lock(externalMtx);
-        if (!active || loop == nullptr || stream == nullptr) return;
-        pw->threadLoopLock(loop);
-        if (active && stream != nullptr && !consumeIfRemoved(buf)) {
-            pw->streamQueueBuffer(stream, buf);
+        if (std::this_thread::get_id() == self->loopThreadId.load(std::memory_order_acquire)) {
+            if (!self->consumeIfRemovedOnLoop(buf) && self->stream != nullptr) {
+                self->pw->streamQueueBuffer(self->stream, buf);
+            }
+            return;
         }
-        pw->threadLoopUnlock(loop);
+        static_cast<void>(self->returnQueue.push(buf));
     }
 };
 
@@ -762,6 +786,76 @@ struct PortalPipeWireCapture::Impl {
     std::atomic<bool> stopping{false};
     std::thread monitorThread;
 
+    struct CachedMemFdMap {
+        PwBuffer* buf = nullptr;
+        void* addr = nullptr;
+        size_t size = 0U;
+    };
+    std::array<CachedMemFdMap, 16> cachedMemFds{};
+
+    void cacheMemFdOnLoop(PwBuffer* buf) noexcept {
+        if (buf == nullptr || buf->buffer == nullptr || buf->buffer->nDatas == 0U ||
+            buf->buffer->datas == nullptr) {
+            return;
+        }
+        const SpaData& d0 = buf->buffer->datas[0];
+        if (d0.type != SPA_DATA_MEMFD || d0.data != nullptr || d0.fd < 0 || d0.maxsize == 0U) {
+            return;
+        }
+        for (CachedMemFdMap& entry : cachedMemFds) {
+            if (entry.buf == buf) return;
+        }
+        void* const mapped = ::mmap(nullptr, d0.maxsize, PROT_READ, MAP_SHARED,
+                                    static_cast<int>(d0.fd), static_cast<off_t>(d0.mapoffset));
+        if (mapped == MAP_FAILED) return;
+        for (CachedMemFdMap& entry : cachedMemFds) {
+            if (entry.buf == nullptr) {
+                entry.buf = buf;
+                entry.addr = mapped;
+                entry.size = d0.maxsize;
+                return;
+            }
+        }
+        static_cast<void>(::munmap(mapped, d0.maxsize));
+    }
+
+    void unmapMemFdOnLoop(PwBuffer* buf) noexcept {
+        for (CachedMemFdMap& entry : cachedMemFds) {
+            if (entry.buf == buf) {
+                if (entry.addr != nullptr && entry.size > 0U) {
+                    static_cast<void>(::munmap(entry.addr, entry.size));
+                }
+                entry = {};
+            }
+        }
+    }
+
+    void unmapAllCachedMemFds() noexcept {
+        for (CachedMemFdMap& entry : cachedMemFds) {
+            if (entry.addr != nullptr && entry.size > 0U) {
+                static_cast<void>(::munmap(entry.addr, entry.size));
+            }
+            entry = {};
+        }
+    }
+
+    const CachedMemFdMap* findCachedMemFdOnLoop(PwBuffer* buf) const noexcept {
+        for (const CachedMemFdMap& entry : cachedMemFds) {
+            if (entry.buf == buf && entry.addr != nullptr) return &entry;
+        }
+        return nullptr;
+    }
+
+    static void onAddBuffer(void* data, PwBuffer* buf) {
+        auto* const self = static_cast<Impl*>(data);
+        if (self == nullptr || buf == nullptr) return;
+        if (self->returner) {
+            self->returner->loopThreadId.store(std::this_thread::get_id(),
+                                               std::memory_order_release);
+        }
+        self->cacheMemFdOnLoop(buf);
+    }
+
     static void onStateChanged(void* data, int /*oldState*/, int state, const char* /*err*/) {
         auto* const self = static_cast<Impl*>(data);
         if (self == nullptr || self->stopping.load(std::memory_order_acquire)) return;
@@ -780,8 +874,13 @@ struct PortalPipeWireCapture::Impl {
 
     static void onRemoveBuffer(void* data, PwBuffer* buf) {
         auto* const self = static_cast<Impl*>(data);
-        if (self != nullptr && self->returner && buf != nullptr) {
-            self->returner->markRemoved(buf);
+        if (self != nullptr && buf != nullptr) {
+            self->unmapMemFdOnLoop(buf);
+            if (self->returner) {
+                self->returner->loopThreadId.store(std::this_thread::get_id(),
+                                                   std::memory_order_release);
+                self->returner->markRemovedOnLoop(buf);
+            }
         }
     }
 
@@ -863,6 +962,7 @@ struct PortalPipeWireCapture::Impl {
         if (self->returner) {
             self->returner->loopThreadId.store(std::this_thread::get_id(),
                                                std::memory_order_release);
+            self->returner->drainOnLoop();
         }
         PwBuffer* const pwBuf = self->pw.streamDequeueBuffer(self->stream);
         if (pwBuf == nullptr) return;
@@ -883,6 +983,8 @@ struct PortalPipeWireCapture::Impl {
             frame.sequence = self->sequence.fetch_add(1, std::memory_order_relaxed) + 1;
 
             if (d0.type == SPA_DATA_DMABUF && d0.fd >= 0) {
+                // Fence synchronization is performed exclusively by the encoder
+                // immediately before GPU import so the PipeWire loop thread never blocks.
                 frame.isDmaBuf = true;
                 frame.numPlanes = std::min<uint32_t>(sb->nDatas, 4U);
                 for (uint32_t i = 0; i < frame.numPlanes; i++) {
@@ -895,11 +997,12 @@ struct PortalPipeWireCapture::Impl {
                                 : frame.width * 4U;
                     }
                 }
-                // Keep pwBuf dequeued until all frame holders finish GPU import/encode.
+                // Keep pwBuf dequeued until GPU import/encode completes using a
+                // zero-allocation lock-free return hook.
                 if (self->returner) {
-                    std::shared_ptr<PwBufferReturner> ret = self->returner;
-                    frame.bufferHold = std::shared_ptr<void>(
-                        pwBuf, [ret](void* p) { ret->returnBuffer(static_cast<PwBuffer*>(p)); });
+                    frame.bufferReturnFn = &PwBufferReturner::returnBufferCallback;
+                    frame.bufferReturnCtx = self->returner.get();
+                    frame.bufferReturnToken = pwBuf;
                     transferredDmaBufHold = true;
                 }
                 self->callbacks.onFrame(frame);
@@ -911,20 +1014,27 @@ struct PortalPipeWireCapture::Impl {
                     frame.stride = d0.chunk->stride > 0 ? static_cast<uint32_t>(d0.chunk->stride)
                                                         : frame.width * 4U;
                     self->callbacks.onFrame(frame);
+                } else if (const CachedMemFdMap* cached = self->findCachedMemFdOnLoop(pwBuf)) {
+                    if (d0.chunk->offset + d0.chunk->size <= cached->size) {
+                        frame.data = static_cast<const uint8_t*>(cached->addr) + d0.chunk->offset;
+                        frame.dataSize = d0.chunk->size;
+                        frame.stride = d0.chunk->stride > 0
+                                           ? static_cast<uint32_t>(d0.chunk->stride)
+                                           : frame.width * 4U;
+                        self->callbacks.onFrame(frame);
+                    }
                 } else if (d0.maxsize > 0) {
-                    void* const mapped =
-                        ::mmap(nullptr, d0.maxsize, PROT_READ, MAP_SHARED, static_cast<int>(d0.fd),
-                               static_cast<off_t>(d0.mapoffset));
-                    if (mapped != MAP_FAILED) {
-                        if (d0.chunk->offset + d0.chunk->size <= d0.maxsize) {
-                            frame.data = static_cast<const uint8_t*>(mapped) + d0.chunk->offset;
+                    self->cacheMemFdOnLoop(pwBuf);
+                    if (const CachedMemFdMap* newlyCached = self->findCachedMemFdOnLoop(pwBuf)) {
+                        if (d0.chunk->offset + d0.chunk->size <= newlyCached->size) {
+                            frame.data =
+                                static_cast<const uint8_t*>(newlyCached->addr) + d0.chunk->offset;
                             frame.dataSize = d0.chunk->size;
                             frame.stride = d0.chunk->stride > 0
                                                ? static_cast<uint32_t>(d0.chunk->stride)
                                                : frame.width * 4U;
                             self->callbacks.onFrame(frame);
                         }
-                        ::munmap(mapped, d0.maxsize);
                     }
                 }
             } else if (d0.type == SPA_DATA_MEMPTR && d0.data != nullptr && d0.chunk != nullptr &&
@@ -1301,11 +1411,11 @@ PictureStartResult PortalPipeWireCapture::start(const CaptureCallbacks& callback
 
     state->returner = std::make_shared<PwBufferReturner>();
     state->returner->pw = &state->pw;
-    state->returner->loop = state->loop;
     state->returner->stream = state->stream;
 
     state->events.stateChanged = &Impl::onStateChanged;
     state->events.paramChanged = &Impl::onParamChanged;
+    state->events.addBuffer = &Impl::onAddBuffer;
     state->events.removeBuffer = &Impl::onRemoveBuffer;
     state->events.process = &Impl::onProcess;
     state->pw.streamAddListener(state->stream, &state->streamListener, &state->events, state.get());
@@ -1340,7 +1450,8 @@ PictureStartResult PortalPipeWireCapture::start(const CaptureCallbacks& callback
     const uint32_t paramCount = preferDmaBuf_ ? 2U : 1U;
     const SpaPod** const paramPtr = preferDmaBuf_ ? params : &params[1];
     const int rc = state->pw.streamConnect(state->stream, PW_DIRECTION_INPUT, info.nodeId,
-                                           PW_STREAM_FLAG_AUTOCONNECT, paramPtr, paramCount);
+                                           PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS,
+                                           paramPtr, paramCount);
     if (rc < 0 || state->pw.threadLoopStart(state->loop) < 0) {
         state->pw.streamDestroy(state->stream);
         state->pw.coreDisconnect(state->core);
@@ -1361,13 +1472,131 @@ PictureStartResult PortalPipeWireCapture::start(const CaptureCallbacks& callback
     return res;
 }
 
-void PortalPipeWireCapture::stop() {
+PictureStartResult PortalPipeWireCapture::startWithDirectNode(uint32_t nodeId, uint32_t hintWidth,
+                                                              uint32_t hintHeight,
+                                                              const CaptureCallbacks& callbacks) {
+    stop();
+    PictureStartResult res;
+    res.stage = PictureStage::Capture;
+    if (nodeId == 0U) {
+        res.detail = "Invalid direct PipeWire node ID (0).";
+        return res;
+    }
+
+    // Load libpipewire at runtime and attach directly to a compositor-supplied
+    // virtual display PipeWire node ID (KWin ScreenCast2 / Mutter ScreenCast).
+    auto state = std::make_unique<Impl>();
+    if (!state->pw.load()) {
+        res.detail = "libpipewire-0.3.so.0 could not be loaded.";
+        return res;
+    }
+    state->callbacks = callbacks;
+    state->preferDmaBuf = preferDmaBuf_;
+    state->format.width = hintWidth;
+    state->format.height = hintHeight;
+
+    // Create an isolated PipeWire thread loop, context, and default daemon connection.
+    ensurePipeWireInitialized(state->pw.init);
+    state->loop = state->pw.threadLoopNew("satellite-pw-vdisplay", nullptr);
+    if (state->loop == nullptr) {
+        res.detail = "Failed to create PipeWire thread loop.";
+        return res;
+    }
+    state->context = state->pw.contextNew(state->pw.threadLoopGetLoop(state->loop), nullptr, 0);
+    if (state->context == nullptr) {
+        state->pw.threadLoopDestroy(state->loop);
+        res.detail = "Failed to create PipeWire context.";
+        return res;
+    }
+    state->core = state->pw.contextConnect(state->context, nullptr, 0);
+    if (state->core == nullptr) {
+        state->pw.contextDestroy(state->context);
+        state->pw.threadLoopDestroy(state->loop);
+        res.detail = "Failed to connect to PipeWire daemon for virtual display node.";
+        return res;
+    }
+
+    // Create the PipeWire video capture stream and bind the shared buffer returner
+    // used by encodeThread_ to hand DMA-BUF frames back once encoding completes.
+    PwProperties* const props = state->pw.propertiesNew("media.type", "Video", "media.category",
+                                                        "Capture", "media.role", "Screen", nullptr);
+    state->stream = state->pw.streamNew(state->core, "Satellite Virtual Display", props);
+    if (state->stream == nullptr) {
+        state->pw.coreDisconnect(state->core);
+        state->pw.contextDestroy(state->context);
+        state->pw.threadLoopDestroy(state->loop);
+        res.detail = "Failed to create PipeWire virtual display stream.";
+        return res;
+    }
+
+    state->returner = std::make_shared<PwBufferReturner>();
+    state->returner->pw = &state->pw;
+    state->returner->stream = state->stream;
+
+    state->events.stateChanged = &Impl::onStateChanged;
+    state->events.paramChanged = &Impl::onParamChanged;
+    state->events.addBuffer = &Impl::onAddBuffer;
+    state->events.removeBuffer = &Impl::onRemoveBuffer;
+    state->events.process = &Impl::onProcess;
+    state->pw.streamAddListener(state->stream, &state->streamListener, &state->events, state.get());
+
+    // Advertise SDR (BGRX/NV12) and HDR10 (P010/XRGB2101010) formats, preferring
+    // DMA-BUF with linear/implicit modifiers before falling back to MemFd/SHM.
+    constexpr std::array<uint32_t, 7> FORMATS = {
+        SPA_VIDEO_FORMAT_BGRX,       SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_RGBX,
+        SPA_VIDEO_FORMAT_RGBA,       SPA_VIDEO_FORMAT_NV12, SPA_VIDEO_FORMAT_P010_LE,
+        SPA_VIDEO_FORMAT_XRGB_210LE,
+    };
+    constexpr std::array<uint64_t, 2> MODIFIERS = {DRM_MODIFIER_LINEAR, DRM_MODIFIER_INVALID};
+
+    PodWriter dmabufPod;
+    const size_t o1 = dmabufPod.beginObject(SPA_TYPE_OBJECT_FORMAT, SPA_PARAM_ENUM_FORMAT);
+    dmabufPod.addPropId(SPA_FORMAT_MEDIA_TYPE, SPA_MEDIA_TYPE_VIDEO);
+    dmabufPod.addPropId(SPA_FORMAT_MEDIA_SUBTYPE, SPA_MEDIA_SUBTYPE_RAW);
+    dmabufPod.addPropChoiceIds(SPA_FORMAT_VIDEO_FORMAT, FORMATS);
+    dmabufPod.addPropChoiceModifiers(SPA_FORMAT_VIDEO_MODIFIER, MODIFIERS);
+    dmabufPod.addPropChoiceRect(SPA_FORMAT_VIDEO_SIZE, hintWidth > 0 ? hintWidth : 1920,
+                                hintHeight > 0 ? hintHeight : 1080, 1, 1, 8192, 8192);
+    dmabufPod.addPropChoiceFraction(SPA_FORMAT_VIDEO_FRAMERATE, 60, 1, 0, 1, 500, 1);
+    dmabufPod.endObject(o1);
+
+    PodWriter shmPod;
+    const size_t o2 = shmPod.beginObject(SPA_TYPE_OBJECT_FORMAT, SPA_PARAM_ENUM_FORMAT);
+    shmPod.addPropId(SPA_FORMAT_MEDIA_TYPE, SPA_MEDIA_TYPE_VIDEO);
+    shmPod.addPropId(SPA_FORMAT_MEDIA_SUBTYPE, SPA_MEDIA_SUBTYPE_RAW);
+    shmPod.addPropChoiceIds(SPA_FORMAT_VIDEO_FORMAT, FORMATS);
+    shmPod.addPropChoiceRect(SPA_FORMAT_VIDEO_SIZE, hintWidth > 0 ? hintWidth : 1920,
+                             hintHeight > 0 ? hintHeight : 1080, 1, 1, 8192, 8192);
+    shmPod.addPropChoiceFraction(SPA_FORMAT_VIDEO_FRAMERATE, 60, 1, 0, 1, 500, 1);
+    shmPod.endObject(o2);
+
+    // Connect the input stream to the target node and start the PipeWire worker thread.
+    const SpaPod* params[2] = {dmabufPod.pod(), shmPod.pod()};
+    const uint32_t paramCount = preferDmaBuf_ ? 2U : 1U;
+    const SpaPod** const paramPtr = preferDmaBuf_ ? params : &params[1];
+    const int rc = state->pw.streamConnect(state->stream, PW_DIRECTION_INPUT, nodeId,
+                                           PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS,
+                                           paramPtr, paramCount);
+    if (rc < 0 || state->pw.threadLoopStart(state->loop) < 0) {
+        state->pw.streamDestroy(state->stream);
+        state->pw.coreDisconnect(state->core);
+        state->pw.contextDestroy(state->context);
+        state->pw.threadLoopDestroy(state->loop);
+        res.detail = "Failed to connect direct PipeWire virtual display stream.";
+        res.code = rc;
+        return res;
+    }
+
+    impl_ = std::move(state);
+    res.started = true;
+    res.reason = PictureReason::None;
+    return res;
+}
+
+void PortalPipeWireCapture::stopProduction() {
     if (!impl_) return;
     impl_->stopping.store(true, std::memory_order_release);
-    if (impl_->returner) {
-        const std::lock_guard<std::mutex> lock(impl_->returner->externalMtx);
-        impl_->returner->active = false;
-    }
+    if (impl_->returner) { impl_->returner->active.store(false, std::memory_order_release); }
     if (impl_->loop != nullptr) {
         impl_->pw.threadLoopLock(impl_->loop);
         if (impl_->stream != nullptr) {
@@ -1379,6 +1608,12 @@ void PortalPipeWireCapture::stop() {
         impl_->pw.threadLoopUnlock(impl_->loop);
         impl_->pw.threadLoopStop(impl_->loop);
     }
+}
+
+void PortalPipeWireCapture::stop() {
+    if (!impl_) return;
+    stopProduction();
+    impl_->unmapAllCachedMemFds();
     if (impl_->core != nullptr) {
         impl_->pw.coreDisconnect(impl_->core);
         impl_->core = nullptr;

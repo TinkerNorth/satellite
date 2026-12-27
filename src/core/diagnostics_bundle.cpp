@@ -278,6 +278,7 @@ Json redactConfigForDiagnostics(const Json& config) {
     const bool listed = paired != config.end() && paired->is_array();
     out["pairedDeviceCount"] = listed ? paired->size() : 0;
     out["networkInterfaceChosen"] = !jsonStr(config, "networkInterface").empty();
+    out["screenPhysicalDisplayChosen"] = !jsonStr(config, "screenPhysicalDisplayId").empty();
     return out;
 }
 

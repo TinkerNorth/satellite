@@ -230,6 +230,23 @@ zero filler NALUs so still frames stay compact.
 | **Media Foundation Hardware MFT** (`mfplat.dll`) | Qualcomm Adreno (ARM64) and any GPU exposing a D3D11 hardware MFT | Windows 10/11 Media Foundation + vendor MFT | H.264, HEVC | `IMFDXGIDeviceManager` zero-copy D3D11 NV12, `AVLowLatencyMode=true`, CBR, 1-frame buffer, `DefaultBPictureCount=0`, `QualityVsSpeed=0`, sync & async MFT event loop, BT.709 limited + Annex-B VUI/filler sanitizer | Live `AVEncCommonMeanBitRate` update via `ICodecAPI`; empty outputs surfaced explicitly |
 | **Windows Software H.264 MFT** (`CLSID_CMSH264EncoderMFT`) | Built-in calm fallback on any Windows 10/11 PC / VM without hardware encode | Built into Windows 10/11 (`mfplat.dll`) | H.264 | Reusable NV12 staging readback, `AVLowLatencyMode=true`, CBR, 0 B-frames, `QualityVsSpeed=0`, Annex-B VUI/filler sanitizer | Live `AVEncCommonMeanBitRate` update; tagged `(software)` in `Check now` / dashboard |
 
+### Virtual display driver, broker, and physical monitor blanking
+
+Satellite includes a clean-room `IddCx` 1.9/1.10 UMDF2 virtual display driver
+(`drivers/vdisplay/SatelliteVDisplay.dll`) paired with a native C++20 demand-start
+LocalSystem broker (`helper/vdisplay-broker/satellite-vdisplay-broker.exe`) connected over
+unnamed lock-free shared-memory sections (`VDisplayControlBlock`, 8-slot SPSC
+`VDisplayAuRing`, `VDisplayCursorSection`). When `Display strategy` is `Auto (recommended)`,
+Satellite prefers `Virtual display (in-driver)` on Windows 11 22H2+ when the driver is
+installed and healthy, falls back to `Virtual display (capture)` (capture-only or signed
+third-party `SudoVDA` / `MttVDD`), and finally to `Physical monitor`.
+
+Enabling **Blank physical monitors** requires a live virtual display delivering frames and
+is protected by four layers: driver handle-close and broker PID-exit watchdogs, an atomic
+pre-change `display_topology_journal.json` replayed on crash/reboot, the instant
+`Ctrl+Alt+Shift+R` escape hotkey plus **Restore physical displays** in the tray and
+Dashboard, and a 15-second confirmation rollback dialog.
+
 ### Owner hardware verification checklist (`Check now`)
 
 Use **Check now** in the Dashboard (`POST /api/screen/selftest`) to verify a

@@ -104,7 +104,8 @@ MediaKind mediaKindOf(std::span<const uint8_t> inner) noexcept {
     if (inner.empty()) return MediaKind::Unknown;
     for (const MediaKind kind :
          {MediaKind::Video, MediaKind::Audio, MediaKind::Probe, MediaKind::Pong, MediaKind::Idle,
-          MediaKind::End, MediaKind::Ping, MediaKind::Report, MediaKind::ProbeAck}) {
+          MediaKind::End, MediaKind::Cursor, MediaKind::Ping, MediaKind::Report,
+          MediaKind::ProbeAck}) {
         if (inner[0] == static_cast<uint8_t>(kind)) return kind;
     }
     return MediaKind::Unknown;
@@ -114,12 +115,14 @@ size_t encodeVideoHeader(const VideoHeader& header, std::span<uint8_t> out) noex
     if (!begin(out, MediaKind::Video, VIDEO_HEADER_BYTES)) return 0;
     uint8_t* p = out.data();
     p[1] = header.flags;
+    bits::storeBe16(p + 2, header.capture10us);
     bits::storeBe32(p + 4, header.frame);
     bits::storeBe32(p + 8, header.refFrame);
     bits::storeBe32(p + 12, header.frameBytes);
     bits::storeBe16(p + 16, header.dataShards);
     bits::storeBe16(p + 18, header.parityShards);
     bits::storeBe16(p + 20, header.shard);
+    bits::storeBe16(p + 22, header.encode10us);
     bits::storeBe32(p + 24, header.sendTimeUs);
     bits::storeBe32(p + 28, header.captureAgeUs);
     return VIDEO_HEADER_BYTES;
@@ -130,12 +133,14 @@ std::optional<VideoMessage> decodeVideo(std::span<const uint8_t> inner) noexcept
     const uint8_t* p = inner.data();
     VideoMessage out;
     out.header.flags = p[1];
+    out.header.capture10us = bits::loadBe16(p + 2);
     out.header.frame = bits::loadBe32(p + 4);
     out.header.refFrame = bits::loadBe32(p + 8);
     out.header.frameBytes = bits::loadBe32(p + 12);
     out.header.dataShards = bits::loadBe16(p + 16);
     out.header.parityShards = bits::loadBe16(p + 18);
     out.header.shard = bits::loadBe16(p + 20);
+    out.header.encode10us = bits::loadBe16(p + 22);
     out.header.sendTimeUs = bits::loadBe32(p + 24);
     out.header.captureAgeUs = bits::loadBe32(p + 28);
     out.shard = inner.subspan(VIDEO_HEADER_BYTES);
@@ -234,6 +239,70 @@ size_t encodeEnd(const EndMessage& end, std::span<uint8_t> out) noexcept {
 std::optional<EndMessage> decodeEnd(std::span<const uint8_t> inner) noexcept {
     if (!isKind(inner, MediaKind::End, END_BYTES)) return std::nullopt;
     return EndMessage{inner[1]};
+}
+
+size_t encodeCursor(const CursorHeader& header, std::span<const uint8_t> shapeChunk,
+                    std::span<uint8_t> out) noexcept {
+    const bool hasShape = !shapeChunk.empty() ||
+                          bits::anySet(bits::u32(header.flags), bits::u32(CURSOR_FLAG_HAS_SHAPE));
+    const size_t totalBytes =
+        CURSOR_HEADER_BYTES + (hasShape ? CURSOR_SHAPE_HEADER_BYTES + shapeChunk.size() : 0U);
+    if (totalBytes > MEDIA_INNER_MAX_BYTES || out.size() < totalBytes) return 0;
+    if (hasShape && (header.chunkTotal == 0U || header.chunkIdx >= header.chunkTotal)) return 0;
+    if (!begin(out, MediaKind::Cursor, totalBytes)) return 0;
+
+    uint8_t* p = out.data();
+    uint32_t flags = bits::u32(header.flags);
+    if (hasShape) {
+        flags |= bits::u32(CURSOR_FLAG_HAS_SHAPE);
+    } else {
+        flags &= ~bits::u32(CURSOR_FLAG_HAS_SHAPE);
+    }
+    p[1] = bits::lowByte(flags);
+    bits::storeBe16(p + 2, header.shapeGen);
+    bits::storeBe16(p + 4, bits::asUint16(header.x));
+    bits::storeBe16(p + 6, bits::asUint16(header.y));
+    bits::storeBe16(p + 8, header.hotspotX);
+    bits::storeBe16(p + 10, header.hotspotY);
+    if (hasShape) {
+        bits::storeBe16(p + 12, header.width);
+        bits::storeBe16(p + 14, header.height);
+        p[16] = header.chunkIdx;
+        p[17] = header.chunkTotal;
+        if (!shapeChunk.empty()) {
+            std::copy(shapeChunk.begin(), shapeChunk.end(),
+                      out.begin() + static_cast<std::ptrdiff_t>(CURSOR_HEADER_BYTES +
+                                                                CURSOR_SHAPE_HEADER_BYTES));
+        }
+    }
+    return totalBytes;
+}
+
+std::optional<CursorMessage> decodeCursor(std::span<const uint8_t> inner) noexcept {
+    if (!isKind(inner, MediaKind::Cursor, CURSOR_HEADER_BYTES)) return std::nullopt;
+    const uint8_t* p = inner.data();
+    CursorMessage out;
+    out.header.flags = p[1];
+    out.header.shapeGen = bits::loadBe16(p + 2);
+    out.header.x = bits::asInt16(bits::loadBe16(p + 4));
+    out.header.y = bits::asInt16(bits::loadBe16(p + 6));
+    out.header.hotspotX = bits::loadBe16(p + 8);
+    out.header.hotspotY = bits::loadBe16(p + 10);
+
+    const bool hasShape =
+        bits::anySet(bits::u32(out.header.flags), bits::u32(CURSOR_FLAG_HAS_SHAPE));
+    if (hasShape) {
+        if (inner.size() < CURSOR_HEADER_BYTES + CURSOR_SHAPE_HEADER_BYTES) return std::nullopt;
+        out.header.width = bits::loadBe16(p + 12);
+        out.header.height = bits::loadBe16(p + 14);
+        out.header.chunkIdx = p[16];
+        out.header.chunkTotal = p[17];
+        if (out.header.chunkTotal == 0U || out.header.chunkIdx >= out.header.chunkTotal) {
+            return std::nullopt;
+        }
+        out.shapeChunk = inner.subspan(CURSOR_HEADER_BYTES + CURSOR_SHAPE_HEADER_BYTES);
+    }
+    return out;
 }
 
 size_t encodePing(const PingMessage& ping, std::span<uint8_t> out) noexcept {
