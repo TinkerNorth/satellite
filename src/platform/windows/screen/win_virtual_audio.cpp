@@ -205,29 +205,6 @@ constexpr size_t ENDPOINT_VOLUME_SLOT_GET_MUTE = 15U;
 using EndpointVolumeSetMuteProc = HRESULT(STDMETHODCALLTYPE*)(void*, BOOL, const GUID*);
 using EndpointVolumeGetMuteProc = HRESULT(STDMETHODCALLTYPE*)(void*, BOOL*);
 
-std::string wideToUtf8(const wchar_t* s, size_t len) {
-    if (s == nullptr || len == 0U) return {};
-    const int n =
-        WideCharToMultiByte(CP_UTF8, 0, s, static_cast<int>(len), nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return {};
-    std::string out(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, s, static_cast<int>(len), out.data(), n, nullptr, nullptr);
-    return out;
-}
-
-std::string wideToUtf8(const wchar_t* s) {
-    return s != nullptr ? wideToUtf8(s, std::wcslen(s)) : std::string{};
-}
-
-std::wstring utf8ToWide(std::string_view s) {
-    if (s.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring out(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
-    return out;
-}
-
 std::string readEndpointProp(IMMDevice* device, const PROPERTYKEY& key) {
     if (device == nullptr) return {};
     IPropertyStore* store = nullptr;
@@ -290,7 +267,7 @@ std::vector<std::string> readDevNodeStrList(DEVINST devinst, const DEVPROPKEY& k
     size_t i = 0;
     while (i < chars && raw[i] != L'\0') {
         const size_t len = wcsnlen(raw + i, chars - i);
-        out.push_back(wideToUtf8(raw + i, len));
+        out.push_back(wideToUtf8(std::wstring_view(raw + i, len)));
         i += len;
         if (i < chars) ++i;
     }
@@ -314,8 +291,8 @@ bool isOurGamepadEndpoint(IMMDevice* device, std::vector<std::string>& outHardwa
             break;
         }
         satellite::audioguard::DevNode node;
-        node.instanceId = wideToUtf8(current.c_str(), current.size());
-        node.service = wideToUtf8(readDevNodeStr(devinst, kDevpkeyService).c_str());
+        node.instanceId = wideToUtf8(current);
+        node.service = wideToUtf8(readDevNodeStr(devinst, kDevpkeyService));
         node.hardwareIds = readDevNodeStrList(devinst, kDevpkeyHardwareIds);
         if (hop == 0U) outHardwareIds = node.hardwareIds;
         if (!scanner.accept(node)) break;
