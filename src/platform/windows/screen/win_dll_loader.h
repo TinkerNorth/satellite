@@ -52,6 +52,19 @@ UniqueModule loadSystem32Dll(std::wstring_view dllName);
 // threads during teardown. No-op if the DLL is not currently loaded.
 void pinLoadedSystemDll(const wchar_t* dllName) noexcept;
 
+// Holds one process-lifetime COM multi-threaded apartment (MTA) reference via
+// CoIncrementMTAUsage so worker-thread CoUninitialize / RoUninitialize calls
+// never drop the process MTA refcount from 1 to 0 and unload in-proc COM,
+// WinRT, WASAPI, or Media Foundation servers beneath exiting OS workers.
+void pinWindowsComMta() noexcept;
+
+// Holds one process-lifetime Media Foundation (RTWorkQ) reference via a single
+// MFStartup call so individual encoder probe/shutdown MFShutdown() calls keep
+// the process-wide RTWorkQ refcount >= 1 and never unload mfcore / msmpeg2venc
+// mid-process beneath exiting async MFT threads.
+void pinWindowsMediaFoundation(HRESULT(WINAPI* mfStartup)(ULONG, DWORD), ULONG version,
+                               DWORD flags) noexcept;
+
 // Loads an Intel DriverStore or System32 runtime DLL after verifying its parent directory
 // against `isTrustedIntelDriverDir`, using LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
 // LOAD_LIBRARY_SEARCH_SYSTEM32 so sibling driver binaries resolve without loosening the

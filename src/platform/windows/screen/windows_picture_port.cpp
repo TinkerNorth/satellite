@@ -117,6 +117,7 @@ class ScopedMmcssGames {
 class ScopedPipelineApartment {
   public:
     ScopedPipelineApartment() noexcept {
+        pinWindowsComMta();
         const HRESULT roHr = RoInitialize(RO_INIT_MULTITHREADED);
         if (SUCCEEDED(roHr)) {
             roOwned_ = true;

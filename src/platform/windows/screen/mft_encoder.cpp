@@ -547,8 +547,10 @@ WinEncoderProbeResult probeMftHardwareEncoder(const WinAdapterInfo& adapter, ID3
         return out;
     }
 
+    pinWindowsComMta();
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool comOwned = SUCCEEDED(comHr);
+    pinWindowsMediaFoundation(api.startup, K_MF_API_VERSION, MFSTARTUP_LITE);
     const HRESULT mfHr = api.startup(K_MF_API_VERSION, MFSTARTUP_LITE);
     if (FAILED(mfHr)) {
         if (comOwned) CoUninitialize();
@@ -566,6 +568,10 @@ WinEncoderProbeResult probeMftHardwareEncoder(const WinAdapterInfo& adapter, ID3
         hasHardwareMftForAdapter(api, VideoCodec::Hevc, adapter, device, &hevcP010)) {
         out.codecs[out.codecCount++] = {VideoCodec::Hevc, 4096U, 4096U, hevcP010};
     }
+    pinLoadedSystemDll(L"rtworkq.dll");
+    pinLoadedSystemDll(L"mfcore.dll");
+    pinLoadedSystemDll(L"msmpeg2venc.dll");
+    pinLoadedSystemDll(L"mfh264enc.dll");
 
     api.shutdown();
     if (comOwned) CoUninitialize();
@@ -596,8 +602,10 @@ WinEncoderProbeResult probeMftSoftwareEncoder() {
         return out;
     }
 
+    pinWindowsComMta();
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool comOwned = SUCCEEDED(comHr);
+    pinWindowsMediaFoundation(api.startup, K_MF_API_VERSION, MFSTARTUP_LITE);
     const HRESULT mfHr = api.startup(K_MF_API_VERSION, MFSTARTUP_LITE);
     if (FAILED(mfHr)) {
         if (comOwned) CoUninitialize();
@@ -611,6 +619,10 @@ WinEncoderProbeResult probeMftSoftwareEncoder() {
     const HRESULT createHr =
         CoCreateInstance(K_CLSID_CMSH264_ENCODER_MFT, nullptr, CLSCTX_INPROC_SERVER,
                          __uuidof(IMFTransform), mft.vput());
+    pinLoadedSystemDll(L"rtworkq.dll");
+    pinLoadedSystemDll(L"mfcore.dll");
+    pinLoadedSystemDll(L"msmpeg2venc.dll");
+    pinLoadedSystemDll(L"mfh264enc.dll");
     const bool created = SUCCEEDED(createHr) && static_cast<bool>(mft);
     // Release the COM object before tearing down Media Foundation and COM.
     mft.reset();
@@ -661,9 +673,11 @@ bool MftEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
     api_ = new MfApi();
     if (!loadMfPlat(mfplatMod_, *api_, errorDetail, errorCode)) { return false; }
 
+    pinWindowsComMta();
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     comInitialized_ = SUCCEEDED(comHr);
 
+    pinWindowsMediaFoundation(api_->startup, K_MF_API_VERSION, MFSTARTUP_LITE);
     const HRESULT mfHr = api_->startup(K_MF_API_VERSION, MFSTARTUP_LITE);
     if (FAILED(mfHr)) {
         errorCode = static_cast<int64_t>(mfHr);
@@ -705,6 +719,10 @@ bool MftEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
         const HRESULT createHr =
             CoCreateInstance(K_CLSID_CMSH264_ENCODER_MFT, nullptr, CLSCTX_INPROC_SERVER,
                              __uuidof(IMFTransform), transform_.vput());
+        pinLoadedSystemDll(L"rtworkq.dll");
+        pinLoadedSystemDll(L"mfcore.dll");
+        pinLoadedSystemDll(L"msmpeg2venc.dll");
+        pinLoadedSystemDll(L"mfh264enc.dll");
         if (FAILED(createHr) || !transform_) {
             errorCode = static_cast<int64_t>(createHr);
             errorDetail = "Failed to create built-in Windows H.264 MFT (" + hrHex(createHr) + ")";

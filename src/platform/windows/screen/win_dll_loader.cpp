@@ -6,6 +6,7 @@
 #include "core/screen/win_vpl_lookup.h"
 
 #include <array>
+#include <cwchar>
 #include <cwctype>
 
 namespace satellite::screen::win {
@@ -34,8 +35,12 @@ bool shouldPinSystemDll(std::wstring_view dllName) noexcept {
            equalsIgnoreCase(dllName, L"dxgi.dll") ||
            equalsIgnoreCase(dllName, L"d3dcompiler_47.dll") ||
            equalsIgnoreCase(dllName, L"d3d10warp.dll") ||
-           equalsIgnoreCase(dllName, L"combase.dll") ||
-           equalsIgnoreCase(dllName, L"windows.graphics.capture.dll");
+           equalsIgnoreCase(dllName, L"combase.dll") || equalsIgnoreCase(dllName, L"ole32.dll") ||
+           equalsIgnoreCase(dllName, L"windows.graphics.capture.dll") ||
+           equalsIgnoreCase(dllName, L"rtworkq.dll") || equalsIgnoreCase(dllName, L"mfcore.dll") ||
+           equalsIgnoreCase(dllName, L"msmpeg2venc.dll") ||
+           equalsIgnoreCase(dllName, L"mfh264enc.dll") ||
+           equalsIgnoreCase(dllName, L"mmdevapi.dll") || equalsIgnoreCase(dllName, L"audioses.dll");
 }
 
 bool hasDisallowedChars(std::wstring_view name) noexcept {
@@ -44,6 +49,64 @@ bool hasDisallowedChars(std::wstring_view name) noexcept {
         if (c == L'\\' || c == L'/' || c == L':' || c == L'\0') return true;
     }
     return name.find(L"..") != std::wstring_view::npos;
+}
+
+HMODULE loadPinnedSystem32Raw(const wchar_t* dllName) noexcept {
+    if (dllName == nullptr || dllName[0] == L'\0') return nullptr;
+    std::array<wchar_t, MAX_PATH> fullPath{};
+    const UINT dirLen = GetSystemDirectoryW(fullPath.data(), static_cast<UINT>(fullPath.size()));
+    if (dirLen == 0U || dirLen >= fullPath.size()) return nullptr;
+    auto pos = static_cast<size_t>(dirLen);
+    if (fullPath[pos - 1U] != L'\\') {
+        if (pos + 1U >= fullPath.size()) return nullptr;
+        fullPath[pos++] = L'\\';
+    }
+    const size_t nameLen = std::wcslen(dllName);
+    if (pos + nameLen >= fullPath.size()) return nullptr;
+    std::wmemcpy(fullPath.data() + pos, dllName, nameLen + 1U);
+    HMODULE mod = LoadLibraryExW(fullPath.data(), nullptr, SEARCH_SYSTEM32);
+    if (mod != nullptr) {
+        HMODULE pinned = nullptr;
+        (void)GetModuleHandleExW(PIN_MODULE_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(mod), &pinned);
+    }
+    return mod;
+}
+
+BOOL CALLBACK pinComMtaOnce(PINIT_ONCE /*initOnce*/, PVOID /*param*/, PVOID* /*context*/) noexcept {
+    using CoIncrementMtaUsageFn = HRESULT(WINAPI*)(void**);
+    HMODULE mod = loadPinnedSystem32Raw(L"combase.dll");
+    auto* fn =
+        mod != nullptr ? procAddress<CoIncrementMtaUsageFn>(mod, "CoIncrementMTAUsage") : nullptr;
+    if (fn == nullptr) {
+        if (mod != nullptr) FreeLibrary(mod);
+        mod = loadPinnedSystem32Raw(L"ole32.dll");
+        fn = mod != nullptr ? procAddress<CoIncrementMtaUsageFn>(mod, "CoIncrementMTAUsage")
+                            : nullptr;
+    }
+    if (fn != nullptr) {
+        static void* mtaCookie = nullptr;
+        (void)fn(&mtaCookie);
+    }
+    if (mod != nullptr) FreeLibrary(mod);
+    return TRUE;
+}
+
+struct MfPinParams {
+    HRESULT(WINAPI* startup)(ULONG, DWORD) = nullptr;
+    ULONG version = 0UL;
+    DWORD flags = 0UL;
+};
+
+BOOL CALLBACK pinMediaFoundationOnce(PINIT_ONCE /*initOnce*/, PVOID param,
+                                     PVOID* /*context*/) noexcept {
+    const auto* params = static_cast<const MfPinParams*>(param);
+    if (params != nullptr && params->startup != nullptr) {
+        pinWindowsComMta();
+        (void)params->startup(params->version, params->flags);
+        pinLoadedSystemDll(L"rtworkq.dll");
+        pinLoadedSystemDll(L"mfcore.dll");
+    }
+    return TRUE;
 }
 
 } // namespace
@@ -75,6 +138,19 @@ void pinLoadedSystemDll(const wchar_t* dllName) noexcept {
     if (dllName == nullptr || dllName[0] == L'\0') return;
     HMODULE pinned = nullptr;
     (void)GetModuleHandleExW(PIN_MODULE, dllName, &pinned);
+}
+
+void pinWindowsComMta() noexcept {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    (void)InitOnceExecuteOnce(&once, pinComMtaOnce, nullptr, nullptr);
+}
+
+void pinWindowsMediaFoundation(HRESULT(WINAPI* mfStartup)(ULONG, DWORD), ULONG version,
+                               DWORD flags) noexcept {
+    if (mfStartup == nullptr) return;
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    MfPinParams params{mfStartup, version, flags};
+    (void)InitOnceExecuteOnce(&once, pinMediaFoundationOnce, &params, nullptr);
 }
 
 UniqueModule loadVerifiedDriverDll(const std::wstring& fullPath) {

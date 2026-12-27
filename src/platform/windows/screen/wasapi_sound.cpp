@@ -4,6 +4,7 @@
 #include "core/checked_io.h"
 #include "core/tracked_mutex.h"
 #include "platform/windows/audio_default_guard.h"
+#include "platform/windows/screen/win_dll_loader.h"
 #include "platform/windows/screen/win_virtual_audio.h"
 
 #include <audioclient.h>
@@ -112,6 +113,7 @@ std::wstring utf8ToWide(const std::string& s) {
 class ComScope {
   public:
     ComScope() noexcept {
+        win::pinWindowsComMta();
         const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (hr == RPC_E_CHANGED_MODE) {
             usable_ = true;
@@ -138,6 +140,8 @@ IMMDeviceEnumerator* createDeviceEnumerator(HRESULT& outHr) noexcept {
     IMMDeviceEnumerator* enumerator = nullptr;
     outHr = CoCreateInstance(kMMDeviceEnumeratorClsid, nullptr, CLSCTX_INPROC_SERVER,
                              kMMDeviceEnumeratorIid, reinterpret_cast<void**>(&enumerator));
+    win::pinLoadedSystemDll(L"MMDevApi.dll");
+    win::pinLoadedSystemDll(L"AudioSes.dll");
     return SUCCEEDED(outHr) ? enumerator : nullptr;
 }
 

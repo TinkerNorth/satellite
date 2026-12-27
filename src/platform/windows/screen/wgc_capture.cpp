@@ -143,6 +143,7 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
         void dismiss() noexcept { self = nullptr; }
     } rollback{this};
 
+    pinWindowsComMta();
     const HRESULT roHr = RoInitialize(RO_INIT_MULTITHREADED);
     if (SUCCEEDED(roHr)) {
         roInitialized_ = true;

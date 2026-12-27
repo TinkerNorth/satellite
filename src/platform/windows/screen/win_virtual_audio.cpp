@@ -11,6 +11,7 @@
 
 #ifdef _WIN32
 #include "platform/windows/audio_default_guard.h"
+#include "platform/windows/screen/win_dll_loader.h"
 
 #include <cfgmgr32.h>
 #include <propsys.h>
@@ -504,12 +505,15 @@ void WinVirtualAudioManager::recoverDirtyJournalOnStartup() {
         return;
     }
 
+    pinWindowsComMta();
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool comOwned = SUCCEEDED(comHr);
     IMMDeviceEnumerator* enumerator = nullptr;
     const HRESULT enumCreateHr =
         CoCreateInstance(kMMDeviceEnumeratorClsid, nullptr, CLSCTX_INPROC_SERVER,
                          kMMDeviceEnumeratorIid, reinterpret_cast<void**>(&enumerator));
+    pinLoadedSystemDll(L"MMDevApi.dll");
+    pinLoadedSystemDll(L"AudioSes.dll");
     if (SUCCEEDED(enumCreateHr) && enumerator != nullptr) {
         std::string probeId;
         readDefaultEndpointId(enumerator, static_cast<int>(eConsole), probeId);
