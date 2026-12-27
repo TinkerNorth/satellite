@@ -82,7 +82,9 @@ void testSecurityInvariants(const std::filesystem::path& tmpRoot) {
     writeFile(oversizedPng, makeFakePng(MAX_ART_FILE_BYTES + 1U));
     std::error_code ec;
     std::filesystem::create_symlink(outsidePng, symlinkEscape, ec);
+#ifndef _WIN32
     EXPECT(!ec);
+#endif
 
     // Valid files pass with sniffed Content-Type regardless of extension.
     const auto okPng =
@@ -108,9 +110,11 @@ void testSecurityInvariants(const std::filesystem::path& tmpRoot) {
     EXPECT(
         !validateArtCandidate(ArtCandidate{siblingPng, trustedRoot, {}, {}}, AppArtVariant::Capsule)
              .has_value());
-    EXPECT(!validateArtCandidate(ArtCandidate{symlinkEscape, trustedRoot, {}, {}},
-                                 AppArtVariant::Capsule)
-                .has_value());
+    if (!ec) {
+        EXPECT(!validateArtCandidate(ArtCandidate{symlinkEscape, trustedRoot, {}, {}},
+                                     AppArtVariant::Capsule)
+                    .has_value());
+    }
     EXPECT(!validateArtCandidate(ArtCandidate{trustedRoot, trustedRoot, {}, {}},
                                  AppArtVariant::Capsule)
                 .has_value());
