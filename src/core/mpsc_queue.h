@@ -80,7 +80,7 @@ template <typename T, size_t Capacity> class MpscQueue {
         T item{};
     };
 
-    struct alignas(QUEUE_LINE_BYTES) Position {
+    struct Position {
         std::atomic<uint64_t> value{0};
         std::array<uint8_t, QUEUE_LINE_BYTES - sizeof(std::atomic<uint64_t>)> pad_{};
     };

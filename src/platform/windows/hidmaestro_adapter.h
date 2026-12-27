@@ -119,7 +119,7 @@ class HidMaestroAdapter : public IGamepadPort {
     bool supportsAbsolutePointer() const override { return true; }
     bool submitKeyboard(uint16_t hidUsage, uint16_t modifiers, uint8_t flags) override;
     void releaseAllKeys() override;
-    bool submitText(const std::string& utf8) override;
+    bool submitText(std::string_view utf8) override;
     bool supportsKeyboard() const override { return true; }
     bool supportsMotionForType(uint8_t controllerType) const override;
 

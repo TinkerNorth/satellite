@@ -1175,12 +1175,16 @@ LinuxEncodeResult VaapiEncoder::encode(const LinuxEncodeRequest& req) {
     LinuxEncodeResult out;
     if (!impl_) return out;
 
+    bool bitrateChanged = false;
     if (!req.stillAgain && req.order.bitsPerSecond > 0ULL) {
         const uint64_t targetBps =
             std::clamp<uint64_t>(req.order.bitsPerSecond, 500'000ULL, 100'000'000ULL);
         const uint64_t nowUs = BitrateReconfigGate::steadyNowUs();
         if (impl_->bitrateGate.shouldReconfigure(impl_->currentBps, targetBps, nowUs)) {
-            if (reconfigureBitrate(targetBps)) impl_->bitrateGate.record(nowUs);
+            if (reconfigureBitrate(targetBps)) {
+                impl_->bitrateGate.record(nowUs);
+                bitrateChanged = true;
+            }
         }
     }
 
@@ -1276,9 +1280,11 @@ LinuxEncodeResult VaapiEncoder::encode(const LinuxEncodeRequest& req) {
                    impl_->packedPps.data());
         }
 
-        pushBufId(impl_->makeMiscRateControlBuf(impl_->currentBps));
-        pushBufId(impl_->makeMiscHrdBuf(impl_->currentBps));
-        pushBufId(impl_->makeMiscFramerateBuf());
+        if (idr || bitrateChanged) {
+            pushBufId(impl_->makeMiscRateControlBuf(impl_->currentBps));
+            pushBufId(impl_->makeMiscHrdBuf(impl_->currentBps));
+            pushBufId(impl_->makeMiscFramerateBuf());
+        }
 
         VAEncPictureParameterBufferHEVC pic{};
         pic.decodedCurrPic.pictureId = curRecon;
@@ -1354,9 +1360,11 @@ LinuxEncodeResult VaapiEncoder::encode(const LinuxEncodeRequest& req) {
                    impl_->packedPps.data());
         }
 
-        pushBufId(impl_->makeMiscRateControlBuf(impl_->currentBps));
-        pushBufId(impl_->makeMiscHrdBuf(impl_->currentBps));
-        pushBufId(impl_->makeMiscFramerateBuf());
+        if (idr || bitrateChanged) {
+            pushBufId(impl_->makeMiscRateControlBuf(impl_->currentBps));
+            pushBufId(impl_->makeMiscHrdBuf(impl_->currentBps));
+            pushBufId(impl_->makeMiscFramerateBuf());
+        }
 
         const uint16_t curFrameNum = vaapiWrapH264FrameNum(impl_->frameNum);
         const uint16_t prevFrameNum = vaapiWrapH264FrameNum(impl_->frameNum - 1U);

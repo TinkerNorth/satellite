@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <semaphore>
 
 namespace satellite {
@@ -16,21 +18,30 @@ inline constexpr size_t WORKER_WAKE_LINE_BYTES = 64;
 class WorkerWake {
   public:
     void notify() noexcept {
-        if (sleeping_.load(std::memory_order_seq_cst) &&
-            sleeping_.exchange(false, std::memory_order_seq_cst)) {
-            wake_.release();
+        if (sleeping_.value.load(std::memory_order_seq_cst) &&
+            sleeping_.value.exchange(false, std::memory_order_seq_cst)) {
+            wake_.value.release();
         }
     }
 
     template <typename HasWork> void sleepUnless(HasWork&& hasWork) {
-        sleeping_.store(true, std::memory_order_seq_cst);
-        if (!hasWork()) wake_.acquire();
-        sleeping_.store(false, std::memory_order_seq_cst);
+        sleeping_.value.store(true, std::memory_order_seq_cst);
+        if (!hasWork()) wake_.value.acquire();
+        sleeping_.value.store(false, std::memory_order_seq_cst);
     }
 
   private:
-    alignas(WORKER_WAKE_LINE_BYTES) std::counting_semaphore<> wake_{0};
-    alignas(WORKER_WAKE_LINE_BYTES) std::atomic<bool> sleeping_{false};
+    struct PaddedSemaphore {
+        std::counting_semaphore<> value{0};
+        std::array<uint8_t, WORKER_WAKE_LINE_BYTES> pad{};
+    };
+    struct PaddedFlag {
+        std::atomic<bool> value{false};
+        std::array<uint8_t, WORKER_WAKE_LINE_BYTES - sizeof(std::atomic<bool>)> pad{};
+    };
+
+    PaddedSemaphore wake_{};
+    PaddedFlag sleeping_{};
 };
 
 } // namespace satellite

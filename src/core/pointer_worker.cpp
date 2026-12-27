@@ -79,13 +79,13 @@ PointerWorker::~PointerWorker() {
 }
 
 bool PointerWorker::pushFrame(const PointerFrame& frame) {
-    if (!frames_.push(frame)) return false;
+    if (!frames_->push(frame)) return false;
     wake_.notify();
     return true;
 }
 
 void PointerWorker::post(const PointerCommand& command) {
-    if (!commands_.push(command)) {
+    if (!commands_->push(command)) {
         // Never spin-yield (callers may hold service.state): escalate any
         // dropped release to ReleaseAll or record Retry in lock-free atomics.
         if (command.kind == PointerCommand::Kind::Retry) {
@@ -114,8 +114,8 @@ void PointerWorker::run() {
         bool worked = false;
         PendingSubmit pending;
         PointerFrame frame;
-        while (frames_.pop(frame)) {
-            if (commands_.depth() != 0 || overflowReleaseAll_.load(std::memory_order_seq_cst) ||
+        while (frames_->pop(frame)) {
+            if (commands_->depth() != 0 || overflowReleaseAll_.load(std::memory_order_seq_cst) ||
                 overflowRetry_.load(std::memory_order_seq_cst)) {
                 flushPending(pending);
                 drainCommands();
@@ -133,7 +133,7 @@ void PointerWorker::run() {
 }
 
 bool PointerWorker::hasWork() const {
-    return !frames_.empty() || commands_.depth() != 0 ||
+    return !frames_->empty() || commands_->depth() != 0 ||
            overflowReleaseAll_.load(std::memory_order_seq_cst) ||
            overflowRetry_.load(std::memory_order_seq_cst) ||
            stopping_.load(std::memory_order_seq_cst);
@@ -142,7 +142,7 @@ bool PointerWorker::hasWork() const {
 bool PointerWorker::drainCommands() {
     bool any = false;
     PointerCommand command;
-    while (commands_.pop(command)) {
+    while (commands_->pop(command)) {
         apply(command);
         commandsDone_.fetch_add(1, std::memory_order_release);
         any = true;
@@ -174,10 +174,49 @@ void PointerWorker::flushPending(PendingSubmit& pending) {
 }
 
 void PointerWorker::process(const PointerFrame& frame, PendingSubmit& pending) {
+    if (frame.kind == PointerFrame::Kind::Keyboard) {
+        flushPending(pending);
+        const bool ok = backend_.submitKeyboard(frame.keyboard.hidUsage, frame.keyboard.modifiers,
+                                                frame.keyboard.flags);
+        lastFrameOk_.store(ok, std::memory_order_release);
+        return;
+    }
+    if (frame.kind == PointerFrame::Kind::ReleaseAllKeys) {
+        flushPending(pending);
+        backend_.releaseAllKeys();
+        lastFrameOk_.store(true, std::memory_order_release);
+        return;
+    }
+    if (frame.kind == PointerFrame::Kind::Text) {
+        flushPending(pending);
+        const bool ok = backend_.submitText(frame.text.text());
+        lastFrameOk_.store(ok, std::memory_order_release);
+        return;
+    }
     if (mouseAllowed_ && !mouseAllowed_()) {
         flushPending(pending);
         releaseAllButtons();
         lastFrameOk_.store(false, std::memory_order_release);
+        return;
+    }
+    if (frame.kind == PointerFrame::Kind::AbsPointer) {
+        flushPending(pending);
+        const bool ok =
+            backend_.submitAbsolutePointer(frame.abs.xNorm, frame.abs.yNorm, frame.abs.buttons,
+                                           frame.abs.flags, frame.abs.wheelV, frame.abs.wheelH);
+        lastFrameOk_.store(ok, std::memory_order_release);
+        return;
+    }
+    if (frame.kind == PointerFrame::Kind::Touch) {
+        flushPending(pending);
+        const bool ok = backend_.submitTouch(frame.touch);
+        lastFrameOk_.store(ok, std::memory_order_release);
+        return;
+    }
+    if (frame.kind == PointerFrame::Kind::Pen) {
+        flushPending(pending);
+        const bool ok = backend_.submitPen(frame.pen);
+        lastFrameOk_.store(ok, std::memory_order_release);
         return;
     }
     if (frame.sessionScoped) {
@@ -205,7 +244,7 @@ void PointerWorker::process(const PointerFrame& frame, PendingSubmit& pending) {
         pad.remY = 0.0f;
     }
     PointerMotion motion;
-    if (frame.rawRelative) {
+    if (frame.kind == PointerFrame::Kind::RawRel || frame.rawRelative) {
         motion.dx = frame.rawRel.dx;
         motion.dy = frame.rawRel.dy;
         motion.wheel = frame.rawRel.wheelV;
@@ -236,7 +275,7 @@ void PointerWorker::process(const PointerFrame& frame, PendingSubmit& pending) {
     const bool hasChange = motion.dx != 0 || motion.dy != 0 || motion.wheel != 0 ||
                            motion.wheelH != 0 || motion.buttonsChanged;
 
-    if (motion.buttonsChanged || frames_.empty()) {
+    if (motion.buttonsChanged || frames_->empty()) {
         pending.active = true;
         pending.dx += motion.dx;
         pending.dy += motion.dy;
@@ -441,8 +480,8 @@ void PointerWorker::record(int slot, uint32_t row, bool ok) {
 #ifdef SATELLITE_BUILD_TESTS
 bool PointerWorker::drainForTest() {
     constexpr auto DRAIN_LIMIT = std::chrono::seconds(10);
-    const uint64_t frames = frames_.pushed();
-    const uint64_t commands = commands_.enqueued();
+    const uint64_t frames = frames_->pushed();
+    const uint64_t commands = commands_->enqueued();
     wake_.notify();
     const auto deadline = std::chrono::steady_clock::now() + DRAIN_LIMIT;
     while (framesDone_.load(std::memory_order_acquire) < frames ||

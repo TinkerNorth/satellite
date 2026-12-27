@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstddef>
 #include <functional>
+#include <string_view>
 #include <vector>
 
 // Virtual gamepad synthesis. Windows: ViGEmAdapter (ViGEmBus). Linux:
@@ -178,7 +179,7 @@ class IGamepadPort {
     virtual void releaseAllKeys() {}
 
     // Protocol 7 UTF-8 text injection (IME / dead-key friendly).
-    virtual bool submitText(const std::string& /*utf8*/) { return false; }
+    virtual bool submitText(std::string_view /*utf8*/) { return false; }
 
     // Protocol 7 multi-touch & stylus injection.
     virtual bool submitTouch(const TouchReport& /*report*/) { return false; }

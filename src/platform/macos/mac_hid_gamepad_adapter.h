@@ -50,6 +50,7 @@
 #include "core/ports.h"
 #include "core/tracked_mutex.h"
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -132,8 +133,9 @@ class MacHidGamepadAdapter : public IGamepadPort {
     bool supportsAbsolutePointer() const override;
     bool submitKeyboard(uint16_t hidUsage, uint16_t modifiers, uint8_t flags) override;
     void releaseAllKeys() override;
-    bool submitText(const std::string& utf8) override;
+    bool submitText(std::string_view utf8) override;
     bool supportsKeyboard() const override;
+    void refreshIdleInput() override;
 
 #ifdef SATELLITE_BUILD_TESTS
     // Drives the output-report path synthetically (as if a game wrote report
@@ -160,6 +162,23 @@ class MacHidGamepadAdapter : public IGamepadPort {
     static bool submitSlot(Slot& slot); // pack + HandleReport; lock-free on Receive
     void handleOutputReport(uint32_t serial, uint32_t reportId, const uint8_t* data, size_t len);
 
+    struct DisplayBoundsCache {
+        std::atomic<uint64_t> seq{0ULL};
+        double originX = 0.0;
+        double originY = 0.0;
+        double width = 0.0;
+        double height = 0.0;
+        bool valid = false;
+    };
+
+    void refreshDisplayBounds() noexcept;
+    bool readDisplayBounds(double& originX, double& originY, double& width,
+                           double& height) const noexcept;
+    bool cachedAccessibilityTrusted() const noexcept;
+#ifdef __APPLE__
+    static void onDisplayReconfigured(uint32_t display, uint32_t flags, void* userInfo) noexcept;
+#endif
+
     mutable TrackedMutex mtx_{"machid.devices"};
     std::atomic<bool> busOpen_{false};
     std::unique_ptr<SlotTable> slots_;
@@ -168,6 +187,13 @@ class MacHidGamepadAdapter : public IGamepadPort {
     // pre-allocated QuarantinedSlot nodes so closeBus cannot throw.
     std::unique_ptr<QuarantinedSlot> quarantined_;
     std::shared_ptr<CallbackHub> hub_;
-    MouseButtons prevMouseButtons_{};
-    bool pressedKeys_[256] = {};
+    std::atomic<uint32_t> prevMouseButtonsBits_{0U};
+    std::array<std::atomic<bool>, 256> pressedKeys_{};
+    mutable std::atomic<bool> accessibilityTrusted_{false};
+    mutable std::atomic<int64_t> accessibilityCheckedMs_{0};
+    mutable DisplayBoundsCache displayBounds_{};
+    std::atomic<bool> cursorPosValid_{false};
+    std::atomic<double> cursorX_{0.0};
+    std::atomic<double> cursorY_{0.0};
+    bool displayReconfigRegistered_ = false;
 };

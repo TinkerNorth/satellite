@@ -138,6 +138,7 @@ void PictureLink::onPicture(const EncodedPicture& picture) noexcept {
     cell->captureWaitUs = picture.captureWaitUs;
     cell->encodeUs = picture.encodeUs;
     cell->hdr10 = picture.hdr10;
+    cell->chroma444 = picture.chroma444;
     cell->changed = std::exchange(unshown_, false);
     cell->capturedAt = picture.capturedAt;
     ring_.publish();

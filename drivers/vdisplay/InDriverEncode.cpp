@@ -449,12 +449,29 @@ InDriverEncodeResult InDriverEncoder::encodeNvenc(const InDriverEncodeFrame& fra
     }
 
     NV_ENC_REGISTERED_PTR regHandle = nullptr;
-    for (const auto& entry : impl_->nvRegCache) {
-        if (entry.tex == frame.surface && entry.fmt == surfDesc.Format && entry.handle != nullptr) {
-            regHandle = entry.handle;
-            break;
+    if (!frame.transientSurface) {
+        for (const auto& entry : impl_->nvRegCache) {
+            if (entry.tex == frame.surface && entry.fmt == surfDesc.Format &&
+                entry.handle != nullptr) {
+                regHandle = entry.handle;
+                break;
+            }
         }
     }
+
+    // Transient IddCx swap-chain textures are unregistered on every exit path
+    // before returning so no COM ref or NVENC handle outlives finishFrame().
+    struct TransientRegGuard {
+        Impl* impl = nullptr;
+        NV_ENC_REGISTERED_PTR handle = nullptr;
+        ~TransientRegGuard() {
+            if (impl != nullptr && handle != nullptr &&
+                impl->nvApi.nvEncUnregisterResource != nullptr) {
+                (void)impl->nvApi.nvEncUnregisterResource(impl->nvEncoder, handle);
+            }
+        }
+    } transientGuard{};
+
     if (regHandle == nullptr) {
         NV_ENC_REGISTER_RESOURCE reg{};
         reg.version = NV_ENC_REGISTER_RESOURCE_VER;
@@ -471,28 +488,33 @@ InDriverEncodeResult InDriverEncoder::encodeNvenc(const InDriverEncodeFrame& fra
         }
         regHandle = reg.registeredResource;
 
-        // Place in first empty cache slot, or evict round-robin entry.
-        size_t targetSlot = Impl::NV_REG_CACHE_SIZE;
-        for (size_t i = 0U; i < Impl::NV_REG_CACHE_SIZE; ++i) {
-            if (impl_->nvRegCache[i].handle == nullptr) {
-                targetSlot = i;
-                break;
+        if (frame.transientSurface) {
+            transientGuard.impl = impl_;
+            transientGuard.handle = regHandle;
+        } else {
+            // Place persistent driver-owned pool texture in cache, or evict round-robin.
+            size_t targetSlot = Impl::NV_REG_CACHE_SIZE;
+            for (size_t i = 0U; i < Impl::NV_REG_CACHE_SIZE; ++i) {
+                if (impl_->nvRegCache[i].handle == nullptr) {
+                    targetSlot = i;
+                    break;
+                }
             }
+            if (targetSlot == Impl::NV_REG_CACHE_SIZE) {
+                targetSlot = impl_->nvRegNextEvict % Impl::NV_REG_CACHE_SIZE;
+                impl_->nvRegNextEvict = (targetSlot + 1U) % Impl::NV_REG_CACHE_SIZE;
+                if (impl_->nvRegCache[targetSlot].handle != nullptr &&
+                    impl_->nvApi.nvEncUnregisterResource != nullptr) {
+                    (void)impl_->nvApi.nvEncUnregisterResource(
+                        impl_->nvEncoder, impl_->nvRegCache[targetSlot].handle);
+                }
+                if (impl_->nvRegCache[targetSlot].tex != nullptr) {
+                    impl_->nvRegCache[targetSlot].tex->Release();
+                }
+            }
+            frame.surface->AddRef();
+            impl_->nvRegCache[targetSlot] = {frame.surface, regHandle, surfDesc.Format};
         }
-        if (targetSlot == Impl::NV_REG_CACHE_SIZE) {
-            targetSlot = impl_->nvRegNextEvict % Impl::NV_REG_CACHE_SIZE;
-            impl_->nvRegNextEvict = (targetSlot + 1U) % Impl::NV_REG_CACHE_SIZE;
-            if (impl_->nvRegCache[targetSlot].handle != nullptr &&
-                impl_->nvApi.nvEncUnregisterResource != nullptr) {
-                (void)impl_->nvApi.nvEncUnregisterResource(impl_->nvEncoder,
-                                                           impl_->nvRegCache[targetSlot].handle);
-            }
-            if (impl_->nvRegCache[targetSlot].tex != nullptr) {
-                impl_->nvRegCache[targetSlot].tex->Release();
-            }
-        }
-        frame.surface->AddRef();
-        impl_->nvRegCache[targetSlot] = {frame.surface, regHandle, surfDesc.Format};
     }
 
     if (impl_->nvSupportsDynBitrate && frame.bitsPerSecond > 0ULL) {

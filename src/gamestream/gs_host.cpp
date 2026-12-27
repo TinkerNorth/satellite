@@ -49,28 +49,46 @@ bool GameStreamHost::start() {
 }
 
 void GameStreamHost::stop() {
-    std::lock_guard<TrackedMutex> lock(lifecycleMutex_);
-    stopListenersLocked();
-    enabled_.store(false, std::memory_order_release);
+    bool hadSession = false;
+    {
+        std::lock_guard<TrackedMutex> lock(lifecycleMutex_);
+        enabled_.store(false, std::memory_order_release);
+        hadSession = activeSession_.exchange(false, std::memory_order_acq_rel);
+        activeClientUuid_.clear();
+    }
+    // Perform all media teardown & network thread joins strictly outside lifecycleMutex_.
+    stopListenersUnlocked(hadSession);
 }
 
 bool GameStreamHost::setEnabled(bool enabled) {
-    std::lock_guard<TrackedMutex> lock(lifecycleMutex_);
-    if (enabled == enabled_.load(std::memory_order_acquire)) { return true; }
     if (!enabled) {
-        stopListenersLocked();
-        enabled_.store(false, std::memory_order_release);
+        bool hadSession = false;
+        {
+            std::lock_guard<TrackedMutex> lock(lifecycleMutex_);
+            if (!enabled_.load(std::memory_order_acquire)) { return true; }
+            enabled_.store(false, std::memory_order_release);
+            hadSession = activeSession_.exchange(false, std::memory_order_acq_rel);
+            activeClientUuid_.clear();
+        }
+        stopListenersUnlocked(hadSession);
         return true;
     }
-    if (!initialized_) {
-        if (!trustStore_.initialize()) { return false; }
-        initialized_ = true;
+
+    bool bound = false;
+    {
+        std::lock_guard<TrackedMutex> lock(lifecycleMutex_);
+        if (enabled_.load(std::memory_order_acquire)) { return true; }
+        if (!initialized_) {
+            if (!trustStore_.initialize()) { return false; }
+            initialized_ = true;
+        }
+        bound = bindListenersLocked();
+        if (bound) { enabled_.store(true, std::memory_order_release); }
     }
-    if (!bindListenersLocked()) {
-        stopListenersLocked();
+    if (!bound) {
+        stopListenersUnlocked(false);
         return false;
     }
-    enabled_.store(true, std::memory_order_release);
     return true;
 }
 
@@ -122,8 +140,7 @@ bool GameStreamHost::bindListenersLocked() {
     return true;
 }
 
-void GameStreamHost::stopListenersLocked() {
-    const bool hadSession = activeSession_.exchange(false, std::memory_order_acq_rel);
+void GameStreamHost::stopListenersUnlocked(bool hadSession) {
     if (hadSession && mediaBridge_ != nullptr) { mediaBridge_->stopSession(); }
     mdnsAdvertiser_.stop();
     httpServer_.stop();
@@ -132,7 +149,6 @@ void GameStreamHost::stopListenersLocked() {
     videoSender_.closeUdpSocket();
     audioSender_.closeUdpSocket();
     pairing_.closePairingWindows();
-    activeClientUuid_.clear();
 }
 
 bool GameStreamHost::openPairingWindow(std::string pin, uint32_t ttlSec) {
@@ -169,10 +185,12 @@ bool GameStreamHost::unpairClient(std::string_view uuid) {
 }
 
 void GameStreamHost::onSessionLaunched(const ActiveSessionLaunchEvent& ev) {
-    std::lock_guard<TrackedMutex> lock(lifecycleMutex_);
-    activeClientUuid_ = ev.client.uuid;
-    activeSession_.store(true, std::memory_order_release);
-    lastLaunch_ = ev.request;
+    {
+        std::lock_guard<TrackedMutex> lock(lifecycleMutex_);
+        activeClientUuid_ = ev.client.uuid;
+        activeSession_.store(true, std::memory_order_release);
+        lastLaunch_ = ev.request;
+    }
 
     RtspSetupTokens tokens;
     rtspHandler_.resetSession(ev.request, tokens);
@@ -182,11 +200,21 @@ void GameStreamHost::onSessionLaunched(const ActiveSessionLaunchEvent& ev) {
     ctrlCfg.connectData = tokens.controlConnectData;
     ctrlCfg.initialPermissions = ev.client.permissions;
     ctrlCfg.encryptControl = true;
-    controlSession_.configure(ctrlCfg);
+    controlServer_.enqueueConfigure(ctrlCfg);
 }
 
 void GameStreamHost::onStreamReady(const RtspSessionParams& params, const RtspSetupTokens& tokens) {
-    std::lock_guard<TrackedMutex> lock(lifecycleMutex_);
+    std::lock_guard<TrackedMutex> cfgLock(mediaConfigMutex_);
+
+    // Drain and stop any live external video/audio callbacks BEFORE mutating
+    // non-atomic VideoSender / AudioSender / Opus state.
+    if (mediaBridge_ != nullptr) { mediaBridge_->stopMediaCapture(); }
+
+    LaunchRequest launchCopy{};
+    {
+        std::lock_guard<TrackedMutex> lock(lifecycleMutex_);
+        launchCopy = lastLaunch_;
+    }
 
     VideoSenderConfig vidCfg;
     vidCfg.packetSize = params.packetSize;
@@ -197,25 +225,28 @@ void GameStreamHost::onStreamReady(const RtspSessionParams& params, const RtspSe
     vidCfg.minParityShards = params.minRequiredFecPackets;
     vidCfg.baseFecPercent = params.fecRepairPercent;
     vidCfg.encryptVideo = (params.encryptionEnabled & SS_ENC_VIDEO) != 0U;
-    vidCfg.riKey = lastLaunch_.riKey;
-    vidCfg.riKeyId = lastLaunch_.riKeyId;
+    vidCfg.riKey = launchCopy.riKey;
+    vidCfg.riKeyId = launchCopy.riKeyId;
     vidCfg.pingPayload = tokens.videoPingPayload;
     videoSender_.configure(vidCfg);
 
     AudioSenderConfig audCfg;
     audCfg.channels = params.audioNumChannels;
     audCfg.encryptAudio = (params.encryptionEnabled & SS_ENC_AUDIO) != 0U;
-    audCfg.riKey = lastLaunch_.riKey;
-    audCfg.riKeyId = lastLaunch_.riKeyId;
+    audCfg.riKey = launchCopy.riKey;
+    audCfg.riKeyId = launchCopy.riKeyId;
     audCfg.pingPayload = tokens.audioPingPayload;
     audioSender_.configure(audCfg);
 
     ControlSessionConfig ctrlCfg;
-    ctrlCfg.riKey = lastLaunch_.riKey;
+    ctrlCfg.riKey = launchCopy.riKey;
     ctrlCfg.connectData = tokens.controlConnectData;
     ctrlCfg.initialPermissions = controlSession_.permissions();
     ctrlCfg.encryptControl = (params.encryptionEnabled & SS_ENC_CONTROL_V2) != 0U;
-    controlSession_.configure(ctrlCfg);
+    controlServer_.enqueueConfigure(ctrlCfg);
+
+    // Begin external capture/encode & 5 ms audio only after all senders are configured.
+    if (mediaBridge_ != nullptr) { (void)mediaBridge_->beginStreaming(params); }
 }
 
 void GameStreamHost::onSessionCancelled() {

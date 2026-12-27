@@ -541,7 +541,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
                                  &screen, nullptr, &gamestreamHost, &serverCertSha256Hex};
     HttpServers servers;
     screen.setChangeCallback([&highResTimer, &screen] {
-        highResTimer.updateScreenActive(screen.streamCount() > 0U);
+        highResTimer.updateScreenActive(screen.hasActiveMedia());
         notifyScreenChangedWindows();
     });
     screen.start();

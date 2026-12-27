@@ -295,12 +295,12 @@ bool SessionService::isClipboardSyncAllowed() const noexcept {
 }
 
 void SessionService::setSessionModeCallback(SessionModeCallback cb) {
-    std::lock_guard<std::mutex> lk(notifyMtx_);
+    std::lock_guard<TrackedMutex> lk(notifyMtx_);
     sessionModeCb_ = std::move(cb);
 }
 
 void SessionService::setClipboardCallback(ClipboardCallback cb) {
-    std::lock_guard<std::mutex> lk(notifyMtx_);
+    std::lock_guard<TrackedMutex> lk(notifyMtx_);
     clipboardCb_ = std::move(cb);
 }
 
@@ -412,7 +412,7 @@ void SessionService::notifyScreenEpochMoved() {
 }
 
 void SessionService::setActivePadsCallback(ActivePadsCallback cb) {
-    std::lock_guard<std::mutex> lk(notifyMtx_);
+    std::lock_guard<TrackedMutex> lk(notifyMtx_);
     activePadsCb_ = std::move(cb);
 }
 
@@ -425,12 +425,38 @@ void SessionService::setBackendFailureCallback(BackendFailureCallback cb) {
 }
 
 void SessionService::notifyActivePads() {
-    std::lock_guard<std::mutex> lk(notifyMtx_);
-    if (!activePadsCb_) return;
-    const int current = activePads_.load(std::memory_order_acquire);
-    if (current == lastNotifiedActivePads_) return;
-    lastNotifiedActivePads_ = current;
-    activePadsCb_(current);
+    ActivePadsCallback cb;
+    int current = 0;
+    {
+        std::lock_guard<TrackedMutex> lk(notifyMtx_);
+        if (!activePadsCb_) return;
+        current = activePads_.load(std::memory_order_acquire);
+        if (current == lastNotifiedActivePads_) return;
+        lastNotifiedActivePads_ = current;
+        cb = activePadsCb_;
+    }
+    cb(current);
+}
+
+void SessionService::drainDeferredCallbacks() {
+    PendingClipboardEvent clipEv;
+    while (pendingClipboard_->pop(clipEv)) {
+        ClipboardCallback cb;
+        {
+            std::lock_guard<TrackedMutex> lk(notifyMtx_);
+            cb = clipboardCb_;
+        }
+        if (cb) cb(clipEv.token, clipEv.msg);
+    }
+    PendingSessionModeEvent modeEv;
+    while (pendingSessionMode_.pop(modeEv)) {
+        SessionModeCallback cb;
+        {
+            std::lock_guard<TrackedMutex> lk(notifyMtx_);
+            cb = sessionModeCb_;
+        }
+        if (cb) cb(modeEv.token, modeEv.msg);
+    }
 }
 
 void SessionService::notifySessionWake() {
@@ -1640,11 +1666,16 @@ void SessionService::answerHeartbeat(uint32_t token, const uint32_t* clientScree
 void SessionService::handleRumbleFromBackend(const uint32_t serial, const RumbleReport& report,
                                              const uint16_t wireDurationMs) {
     if (serial == 0 || serial > static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) return;
-    if (const ExternalGamepadFeedback* ext =
-            externalFeedback_[serial].load(std::memory_order_acquire);
-        ext != nullptr) {
-        if (ext->onRumble != nullptr) ext->onRumble(ext->user, serial, report);
-        return;
+    {
+        externalFeedbackInFlight_[serial].fetch_add(1U, std::memory_order_seq_cst);
+        const ExternalGamepadFeedback* const ext =
+            externalFeedback_[serial].load(std::memory_order_seq_cst);
+        if (ext != nullptr) {
+            if (ext->onRumble != nullptr) ext->onRumble(ext->user, serial, report);
+            externalFeedbackInFlight_[serial].fetch_sub(1U, std::memory_order_seq_cst);
+            return;
+        }
+        externalFeedbackInFlight_[serial].fetch_sub(1U, std::memory_order_seq_cst);
     }
     const uint32_t packed = packMotors(report);
     hidMotors_[serial].store(packed, std::memory_order_release);
@@ -1762,6 +1793,7 @@ void SessionService::sendSeededRumbleLocked(Connection& conn) {
 
 void SessionService::refreshIdleInput() {
     backend_.refreshIdleInput();
+    drainDeferredCallbacks();
     notifyAudioPolicyChanged();
     notifyMousePolicyChanged();
     notifyScreenPolicyChanged();
@@ -2056,7 +2088,8 @@ bool SessionService::handleKeyboardData(uint32_t token, const KeyboardReport& re
         keyEpoch = slot.keyEpoch.load(std::memory_order_relaxed);
         session = slot.session.load(std::memory_order_relaxed);
     });
-    bool ok = false;
+    bool enqueue = false;
+    bool releaseAll = false;
     if (stable && slotToken == token && hotSessionKeyboard(session) && isKeyboardControlAllowed()) {
         RxKeyboardState& kst = rxKeyboard_[static_cast<size_t>(index)];
         if (kst.keyEpoch != keyEpoch) {
@@ -2086,20 +2119,20 @@ bool SessionService::handleKeyboardData(uint32_t token, const KeyboardReport& re
             kst.seqMask = 1ULL;
         }
         if (!duplicate) {
-            if ((report.flags & KEYBOARD_FLAG_RELEASE_ALL) != 0U) {
-                backend_.releaseAllKeys();
-                ok = true;
-            } else {
-                ok = backend_.submitKeyboard(report.hidUsage, report.modifiers, report.flags);
-            }
+            enqueue = true;
+            releaseAll = (report.flags & KEYBOARD_FLAG_RELEASE_ALL) != 0U;
         }
     }
     rx_.exit();
-    return ok;
+    if (!enqueue) return false;
+    PointerFrame frame;
+    frame.kind = releaseAll ? PointerFrame::Kind::ReleaseAllKeys : PointerFrame::Kind::Keyboard;
+    frame.keyboard = report;
+    return pointer_.pushFrame(frame);
 }
 
 bool SessionService::handleTextData(uint32_t token, const TextReport& report) {
-    if (report.utf8.empty()) return false;
+    if (report.utf8Len == 0U || report.utf8Len > report.utf8.size()) return false;
     rx_.enter();
     const int index = hot_.find(token);
     if (index < 0) {
@@ -2115,7 +2148,7 @@ bool SessionService::handleTextData(uint32_t token, const TextReport& report) {
         keyEpoch = slot.keyEpoch.load(std::memory_order_relaxed);
         session = slot.session.load(std::memory_order_relaxed);
     });
-    bool ok = false;
+    bool enqueue = false;
     if (stable && slotToken == token && hotSessionKeyboard(session) && isKeyboardControlAllowed()) {
         RxKeyboardState& kst = rxKeyboard_[static_cast<size_t>(index)];
         if (kst.keyEpoch != keyEpoch) {
@@ -2127,11 +2160,15 @@ bool SessionService::handleTextData(uint32_t token, const TextReport& report) {
         if (isNew) {
             kst.seenTextSeq = true;
             kst.maxTextSeq = report.seq;
-            ok = backend_.submitText(report.utf8);
+            enqueue = true;
         }
     }
     rx_.exit();
-    return ok;
+    if (!enqueue) return false;
+    PointerFrame frame;
+    frame.kind = PointerFrame::Kind::Text;
+    frame.text = report;
+    return pointer_.pushFrame(frame);
 }
 
 bool SessionService::handlePointerAbsData(uint32_t token, const PointerAbsReport& report) {
@@ -2150,11 +2187,11 @@ bool SessionService::handlePointerAbsData(uint32_t token, const PointerAbsReport
         keyEpoch = slot.keyEpoch.load(std::memory_order_relaxed);
         session = slot.session.load(std::memory_order_relaxed);
     });
-    bool ok = false;
+    bool enqueue = false;
+    PointerAbsReport outReport = report;
     if (stable && slotToken == token && hotSessionMouse(session) && isMouseControlAllowed()) {
-        int wheelV = report.wheelV;
-        int wheelH = report.wheelH;
-        if ((report.flags & POINTER_ABS_FLAG_HAS_SCROLL) != 0U && (wheelV != 0 || wheelH != 0)) {
+        if ((outReport.flags & POINTER_ABS_FLAG_HAS_SCROLL) != 0U &&
+            (outReport.wheelV != 0 || outReport.wheelH != 0)) {
             RxKeyboardState& kst = rxKeyboard_[static_cast<size_t>(index)];
             if (kst.keyEpoch != keyEpoch) {
                 kst = RxKeyboardState{};
@@ -2166,15 +2203,18 @@ bool SessionService::handlePointerAbsData(uint32_t token, const PointerAbsReport
                 kst.seenAbsScrollSeq = true;
                 kst.maxAbsScrollSeq = report.seq;
             } else {
-                wheelV = 0;
-                wheelH = 0;
+                outReport.wheelV = 0;
+                outReport.wheelH = 0;
             }
         }
-        ok = backend_.submitAbsolutePointer(report.xNorm, report.yNorm, report.buttons,
-                                            report.flags, wheelV, wheelH);
+        enqueue = true;
     }
     rx_.exit();
-    return ok;
+    if (!enqueue) return false;
+    PointerFrame frame;
+    frame.kind = PointerFrame::Kind::AbsPointer;
+    frame.abs = outReport;
+    return pointer_.pushFrame(frame);
 }
 
 bool SessionService::handlePointerRelData(uint32_t token, const PointerRelReport& report) {
@@ -2195,19 +2235,19 @@ bool SessionService::handlePointerRelData(uint32_t token, const PointerRelReport
         session = slot.session.load(std::memory_order_relaxed);
         row = slot.row.load(std::memory_order_relaxed);
     });
-    bool ok = false;
-    if (stable && slotToken == token && hotSessionMouse(session) && isMouseControlAllowed()) {
-        PointerFrame frame;
-        frame.stamp = keyEpoch;
-        frame.slot = index;
-        frame.row = row;
-        frame.sessionScoped = true;
-        frame.rawRelative = true;
-        frame.rawRel = report;
-        ok = pointer_.pushFrame(frame);
-    }
+    const bool allowed =
+        stable && slotToken == token && hotSessionMouse(session) && isMouseControlAllowed();
     rx_.exit();
-    return ok;
+    if (!allowed) return false;
+    PointerFrame frame;
+    frame.kind = PointerFrame::Kind::RawRel;
+    frame.stamp = keyEpoch;
+    frame.slot = index;
+    frame.row = row;
+    frame.sessionScoped = true;
+    frame.rawRelative = true;
+    frame.rawRel = report;
+    return pointer_.pushFrame(frame);
 }
 
 bool SessionService::handleTouchData(uint32_t token, const TouchReport& report) {
@@ -2224,12 +2264,14 @@ bool SessionService::handleTouchData(uint32_t token, const TouchReport& report) 
         slotToken = slot.token.load(std::memory_order_relaxed);
         session = slot.session.load(std::memory_order_relaxed);
     });
-    bool ok = false;
-    if (stable && slotToken == token && hotSessionMouse(session) && isMouseControlAllowed()) {
-        ok = backend_.submitTouch(report);
-    }
+    const bool allowed =
+        stable && slotToken == token && hotSessionMouse(session) && isMouseControlAllowed();
     rx_.exit();
-    return ok;
+    if (!allowed) return false;
+    PointerFrame frame;
+    frame.kind = PointerFrame::Kind::Touch;
+    frame.touch = report;
+    return pointer_.pushFrame(frame);
 }
 
 bool SessionService::handlePenData(uint32_t token, const PenReport& report) {
@@ -2246,12 +2288,14 @@ bool SessionService::handlePenData(uint32_t token, const PenReport& report) {
         slotToken = slot.token.load(std::memory_order_relaxed);
         session = slot.session.load(std::memory_order_relaxed);
     });
-    bool ok = false;
-    if (stable && slotToken == token && hotSessionMouse(session) && isMouseControlAllowed()) {
-        ok = backend_.submitPen(report);
-    }
+    const bool allowed =
+        stable && slotToken == token && hotSessionMouse(session) && isMouseControlAllowed();
     rx_.exit();
-    return ok;
+    if (!allowed) return false;
+    PointerFrame frame;
+    frame.kind = PointerFrame::Kind::Pen;
+    frame.pen = report;
+    return pointer_.pushFrame(frame);
 }
 
 bool SessionService::handleClipboardData(uint32_t token, const ClipboardMessage& msg) {
@@ -2272,12 +2316,8 @@ bool SessionService::handleClipboardData(uint32_t token, const ClipboardMessage&
     const bool allowed = stable && slotToken == token && hotSessionClipboard(session);
     rx_.exit();
     if (!allowed) return false;
-    ClipboardCallback cb;
-    {
-        std::lock_guard<std::mutex> lk(notifyMtx_);
-        cb = clipboardCb_;
-    }
-    if (cb) cb(token, msg);
+    if (!pendingClipboard_->push(PendingClipboardEvent{token, msg})) return false;
+    notifySessionWake();
     return true;
 }
 
@@ -2298,12 +2338,8 @@ bool SessionService::handleSessionModeData(uint32_t token, const SessionModeMess
     const bool allowed = stable && slotToken == token && hotSessionScreen(session);
     rx_.exit();
     if (!allowed) return false;
-    SessionModeCallback cb;
-    {
-        std::lock_guard<std::mutex> lk(notifyMtx_);
-        cb = sessionModeCb_;
-    }
-    if (cb) cb(token, msg);
+    if (!pendingSessionMode_.push(PendingSessionModeEvent{token, msg})) return false;
+    notifySessionWake();
     return true;
 }
 
@@ -2347,11 +2383,16 @@ static bool testHolds(const Controller& ctrl, satellite::FeedbackLane lane) {
 
 void SessionService::handleLightbarFromBackend(uint32_t serial, uint8_t r, uint8_t g, uint8_t b) {
     if (serial == 0 || serial > static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) return;
-    if (const ExternalGamepadFeedback* ext =
-            externalFeedback_[serial].load(std::memory_order_acquire);
-        ext != nullptr) {
-        if (ext->onLightbar != nullptr) ext->onLightbar(ext->user, serial, r, g, b);
-        return;
+    {
+        externalFeedbackInFlight_[serial].fetch_add(1U, std::memory_order_seq_cst);
+        const ExternalGamepadFeedback* const ext =
+            externalFeedback_[serial].load(std::memory_order_seq_cst);
+        if (ext != nullptr) {
+            if (ext->onLightbar != nullptr) ext->onLightbar(ext->user, serial, r, g, b);
+            externalFeedbackInFlight_[serial].fetch_sub(1U, std::memory_order_seq_cst);
+            return;
+        }
+        externalFeedbackInFlight_[serial].fetch_sub(1U, std::memory_order_seq_cst);
     }
     AudioTarget target;
     if (!readAudioTarget(serial, target)) return;
@@ -2392,11 +2433,16 @@ void SessionService::handleLightbarFromBackend(uint32_t serial, uint8_t r, uint8
 void SessionService::handleTriggerEffectsFromBackend(uint32_t serial,
                                                      const TriggerEffectsReport& report) {
     if (serial == 0 || serial > static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) return;
-    if (const ExternalGamepadFeedback* ext =
-            externalFeedback_[serial].load(std::memory_order_acquire);
-        ext != nullptr) {
-        if (ext->onTriggerEffects != nullptr) ext->onTriggerEffects(ext->user, serial, report);
-        return;
+    {
+        externalFeedbackInFlight_[serial].fetch_add(1U, std::memory_order_seq_cst);
+        const ExternalGamepadFeedback* const ext =
+            externalFeedback_[serial].load(std::memory_order_seq_cst);
+        if (ext != nullptr) {
+            if (ext->onTriggerEffects != nullptr) ext->onTriggerEffects(ext->user, serial, report);
+            externalFeedbackInFlight_[serial].fetch_sub(1U, std::memory_order_seq_cst);
+            return;
+        }
+        externalFeedbackInFlight_[serial].fetch_sub(1U, std::memory_order_seq_cst);
     }
     AudioTarget target;
     if (!readAudioTarget(serial, target)) return;
@@ -2435,11 +2481,16 @@ void SessionService::handleTriggerEffectsFromBackend(uint32_t serial,
 
 void SessionService::handlePlayerLedsFromBackend(uint32_t serial, uint8_t ledMask) {
     if (serial == 0 || serial > static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) return;
-    if (const ExternalGamepadFeedback* ext =
-            externalFeedback_[serial].load(std::memory_order_acquire);
-        ext != nullptr) {
-        if (ext->onPlayerLeds != nullptr) ext->onPlayerLeds(ext->user, serial, ledMask);
-        return;
+    {
+        externalFeedbackInFlight_[serial].fetch_add(1U, std::memory_order_seq_cst);
+        const ExternalGamepadFeedback* const ext =
+            externalFeedback_[serial].load(std::memory_order_seq_cst);
+        if (ext != nullptr) {
+            if (ext->onPlayerLeds != nullptr) ext->onPlayerLeds(ext->user, serial, ledMask);
+            externalFeedbackInFlight_[serial].fetch_sub(1U, std::memory_order_seq_cst);
+            return;
+        }
+        externalFeedbackInFlight_[serial].fetch_sub(1U, std::memory_order_seq_cst);
     }
     AudioTarget target;
     if (!readAudioTarget(serial, target)) return;
@@ -3616,7 +3667,10 @@ void SessionService::releaseExternalController(uint32_t serial) {
             externalActiveControllers_--;
             activePads_.fetch_sub(1, std::memory_order_relaxed);
         }
-        externalFeedback_[serial].store(nullptr, std::memory_order_release);
+        externalFeedback_[serial].store(nullptr, std::memory_order_seq_cst);
+        while (externalFeedbackInFlight_[serial].load(std::memory_order_seq_cst) != 0U) {
+            std::this_thread::yield();
+        }
         std::vector<RetiredSerial> retired;
         retired.push_back(RetiredSerial{serial, false, backend_.backendIdForSerial(serial)});
         finishTeardown(retired);

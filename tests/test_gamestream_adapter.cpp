@@ -105,9 +105,9 @@ class RecordingGamepadPort final : public IGamepadPort {
         return true;
     }
     void releaseAllKeys() override { ++releaseAllKeysCount_; }
-    bool submitText(const std::string& utf8) override {
+    bool submitText(std::string_view utf8) override {
         std::lock_guard<std::mutex> lk(mtx_);
-        lastText_ = utf8;
+        lastText_.assign(utf8.data(), utf8.size());
         ++textCount_;
         return true;
     }

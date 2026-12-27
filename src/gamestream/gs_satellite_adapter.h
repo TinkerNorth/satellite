@@ -10,12 +10,13 @@
 #include "app/screen_service.h"
 #include "core/gamestream_hook.h"
 #include "core/session_service.h"
+#include "core/spsc_ring.h"
 #include "core/tracked_mutex.h"
+#include "core/worker_wake.h"
 #include "gamestream/gs_host.h"
 
 #include <array>
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -83,6 +84,8 @@ class GameStreamSatelliteAdapter final : public satellite::IGameStreamHostPort,
     // IGameStreamMediaBridge
     bool startSession(const LaunchRequest& request) override;
     bool applyStreamParams(const RtspSessionParams& params) override;
+    void stopMediaCapture() override;
+    bool beginStreaming(const RtspSessionParams& params) override;
     void stopSession() override;
     uint32_t currentAppId() const override;
     void onVideoFeedback(const VideoFeedbackEvent& event) noexcept override;
@@ -117,9 +120,10 @@ class GameStreamSatelliteAdapter final : public satellite::IGameStreamHostPort,
                                        const TriggerEffectsReport& report) noexcept;
     static void onBackendPlayerLedsThunk(void* user, uint32_t serial, uint8_t ledMask) noexcept;
 
-    HostIdentity buildLiveIdentityLocked(uint16_t httpPort, bool allowDoubleRefresh) const;
+    HostIdentity buildLiveIdentity(uint16_t httpPort, bool allowDoubleRefresh) const;
     screen::ExternalMediaRequest buildExternalRequestLocked(const LaunchRequest& launch,
-                                                            const RtspSessionParams* rtsp) const;
+                                                            const RtspSessionParams* rtsp,
+                                                            const std::string& resolvedAppId) const;
     std::string resolveAppIdString(uint32_t appId) const;
     void enqueueSlotPlug(uint8_t slot, GamepadIdentity identity) noexcept;
     void startPlugWorker();
@@ -137,7 +141,6 @@ class GameStreamSatelliteAdapter final : public satellite::IGameStreamHostPort,
 
     mutable TrackedMutex stateMutex_{"gamestream.adapter"};
     mutable TrackedMutex catalogMutex_{"gamestream.catalog"};
-    mutable TrackedMutex clipboardMutex_{"gamestream.clipboard"};
 
     uint16_t configuredHttpPort_ = DEFAULT_HTTP_PORT;
     uint16_t configuredHttpsPort_ = DEFAULT_HTTPS_PORT;
@@ -148,9 +151,12 @@ class GameStreamSatelliteAdapter final : public satellite::IGameStreamHostPort,
     mutable std::unordered_map<uint32_t, std::string> appIdToString_;
 
     // Active media session state.
+    std::atomic<bool> streamingReady_{false};
     std::atomic<uint32_t> activeAppId_{0U};
     std::atomic<uint32_t> activeFps_{60U};
     std::atomic<uint64_t> videoFrameCounter_{0U};
+    std::atomic<int64_t> lastVideoPingPollMs_{0};
+    std::atomic<int64_t> lastAudioPingPollMs_{0};
     LaunchRequest activeLaunch_{};
     bool hasRtspParams_ = false;
     RtspSessionParams activeRtsp_{};
@@ -160,21 +166,22 @@ class GameStreamSatelliteAdapter final : public satellite::IGameStreamHostPort,
     std::array<std::atomic<uint8_t>, MAX_BACKEND_CONTROLLERS> slotIdentity_{};
     std::array<std::atomic<bool>, MAX_BACKEND_CONTROLLERS> slotPlugPending_{};
     std::array<std::atomic<uint8_t>, MAX_BACKEND_CONTROLLERS + 1> serialToSlot_{};
+    std::array<std::atomic<uint64_t>, MAX_BACKEND_CONTROLLERS> pendingGamepadSeq_{};
     std::array<InputReport, MAX_BACKEND_CONTROLLERS> pendingGamepad_{};
     std::array<std::atomic<bool>, MAX_BACKEND_CONTROLLERS> hasPendingGamepad_{};
     SessionService::ExternalGamepadFeedback feedbackCallbacks_{};
 
     // Background plug worker so hot-path onGamepad/onControllerArrival never block.
-    SpscRing<PlugCmd, 32> plugQueue_;
-    std::mutex plugMtx_;
-    std::condition_variable plugCv_;
+    satellite::SpscRing<PlugCmd, 32> plugQueue_;
+    satellite::WorkerWake plugWake_;
     std::atomic<bool> plugStop_{false};
     std::thread plugWorker_;
 
     // Single-threaded mouse button level state (updated on ControlServer thread).
     MouseButtons mouseButtons_{};
 
-    // Permission-gated clipboard staging buffer (pre-allocated for noexcept hot path).
+    // Lock-free seqlock clipboard staging buffer (pre-allocated for noexcept hot path).
+    std::atomic<uint64_t> clipboardSeq_{0U};
     std::unique_ptr<char[]> clipboardBuf_;
     size_t clipboardLen_ = 0U;
 

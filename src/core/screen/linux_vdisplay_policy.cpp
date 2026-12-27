@@ -97,6 +97,41 @@ LinuxCompositor detectLinuxCompositor(const LinuxCompositorProbe& probe) noexcep
     return LinuxCompositor::Unknown;
 }
 
+// Resolves the Gamescope virtual-display policy, distinguishing an active
+// Gaming Mode session (where capturing the existing PipeWire node is required)
+// from a truly headless server that can spawn `gamescope --headless`.
+LinuxVirtualDisplayDecision selectGamescopeVirtualDisplay(const LinuxCompositorProbe& probe,
+                                                          LinuxVirtualDisplayDecision out) {
+    const bool inActiveGamescope =
+        containsCi(probe.xdgCurrentDesktop, "gamescope") || !probe.waylandDisplay.empty();
+    if (inActiveGamescope) {
+        out.captureExistingGamescope = true;
+        out.driverId = VirtualDisplayDriverId::Gamescope;
+        if (probe.gamescopePipeWireNodeAvailable) {
+            out.backend = LinuxVDisplayBackend::GamescopeHeadless;
+            out.available = true;
+            out.hdr10Supported = probe.gamescopeHdrSupported;
+            out.blankPhysicalSupported = false;
+            out.maxRefreshHz = VDISPLAY_LINUX_HIGH_HZ;
+            out.virtualOutputName = "gamescope";
+        } else {
+            out.backend = LinuxVDisplayBackend::None;
+            out.available = false;
+        }
+        return out;
+    }
+    if (probe.gamescopeAvailable) {
+        out.backend = LinuxVDisplayBackend::GamescopeHeadless;
+        out.driverId = VirtualDisplayDriverId::Gamescope;
+        out.available = true;
+        out.hdr10Supported = probe.gamescopeHdrSupported;
+        out.blankPhysicalSupported = false;
+        out.maxRefreshHz = VDISPLAY_LINUX_HIGH_HZ;
+        out.virtualOutputName = "Satellite-Gamescope";
+    }
+    return out;
+}
+
 LinuxVirtualDisplayDecision selectLinuxVirtualDisplay(const LinuxCompositorProbe& probe,
                                                       uint8_t clientIdentitySlot) {
     LinuxVirtualDisplayDecision out;
@@ -176,40 +211,8 @@ LinuxVirtualDisplayDecision selectLinuxVirtualDisplay(const LinuxCompositorProbe
         }
         return out;
 
-    case LinuxCompositor::Gamescope: {
-        // Already running under gamescope (SteamOS / Bazzite / ChimeraOS Gaming Mode):
-        // never spawn a broken nested empty `gamescope --headless` — attach directly
-        // to the active Gamescope session's PipeWire video source node when present.
-        const bool inActiveGamescope =
-            containsCi(probe.xdgCurrentDesktop, "gamescope") || !probe.waylandDisplay.empty();
-        if (inActiveGamescope) {
-            out.captureExistingGamescope = true;
-            out.driverId = VirtualDisplayDriverId::Gamescope;
-            if (probe.gamescopePipeWireNodeAvailable) {
-                out.backend = LinuxVDisplayBackend::GamescopeHeadless;
-                out.available = true;
-                out.hdr10Supported = probe.gamescopeHdrSupported;
-                out.blankPhysicalSupported = false;
-                out.maxRefreshHz = VDISPLAY_LINUX_HIGH_HZ;
-                out.virtualOutputName = "gamescope";
-            } else {
-                out.backend = LinuxVDisplayBackend::None;
-                out.available = false;
-            }
-            return out;
-        }
-        // Truly headless server (no active compositor): gamescope --headless is valid.
-        if (probe.gamescopeAvailable) {
-            out.backend = LinuxVDisplayBackend::GamescopeHeadless;
-            out.driverId = VirtualDisplayDriverId::Gamescope;
-            out.available = true;
-            out.hdr10Supported = probe.gamescopeHdrSupported;
-            out.blankPhysicalSupported = false;
-            out.maxRefreshHz = VDISPLAY_LINUX_HIGH_HZ;
-            out.virtualOutputName = "Satellite-Gamescope";
-        }
-        return out;
-    }
+    case LinuxCompositor::Gamescope:
+        return selectGamescopeVirtualDisplay(probe, std::move(out));
 
     case LinuxCompositor::X11:
         // Legacy X11 desktops have no native virtual monitor API; fall back to headless gamescope.

@@ -2,6 +2,7 @@
 
 // Hot loop is allocation-free and lock-free per gamepad packet; keep it so.
 #include "receiver.h"
+#include "hot_thread_priority.h"
 #include "inner_dispatch.h"
 #include "receive_wake.h"
 #include "crypto.h"
@@ -21,10 +22,6 @@
 #include <semaphore>
 #include <thread>
 #include <utility>
-
-#ifdef _WIN32
-#include <avrt.h> // MMCSS: AvSetMmThreadCharacteristics for the RX thread
-#endif
 
 using satellite::g_wire;
 using satellite::readBE32;
@@ -137,23 +134,6 @@ void maintenanceLoop(SessionService& svc) {
         reportUnknownTokenTraffic(unknownTokens);
     }
 }
-
-#ifdef _WIN32
-// Register with MMCSS under the "Games" task, the OS-sanctioned low-latency
-// scheduling class. Fall back to HIGHEST priority if MMCSS is unavailable and
-// let the OS scheduler pick cores freely rather than pinning to logical core 0
-// (which competes with DPCs/ISRs). Reverted at thread exit.
-HANDLE raiseReceiverPriority() {
-    DWORD mmcssTaskIndex = 0;
-    HANDLE mmcssHandle = AvSetMmThreadCharacteristicsW(L"Games", &mmcssTaskIndex);
-    if (mmcssHandle == nullptr) { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST); }
-    return mmcssHandle;
-}
-
-void restoreReceiverPriority(HANDLE mmcssHandle) {
-    if (mmcssHandle != nullptr) AvRevertMmThreadCharacteristics(mmcssHandle);
-}
-#endif
 
 int configuredUdpPort() { return g_configStore->udpPort(); }
 
@@ -390,9 +370,7 @@ void stopListening(SessionService& svc, ClientAdapter& client, SOCKET sock, std:
 
 void receiverThread(SessionService& svc, ClientAdapter& client) {
     ScopedThreadRole role(ThreadRole::Receive);
-#ifdef _WIN32
-    HANDLE mmcssHandle = raiseReceiverPriority();
-#endif
+    HotThreadPriority hotPriority(L"Games");
 
     // Outer loop exists only to re-bind: on a socket/bind failure, log once,
     // wait, and retry until the UDP port is available.
@@ -419,10 +397,6 @@ void receiverThread(SessionService& svc, ClientAdapter& client) {
         g_receiveWake.disarm();
         stopListening(svc, client, sock, reaper);
     }
-
-#ifdef _WIN32
-    restoreReceiverPriority(mmcssHandle);
-#endif
 }
 
 void wakeMaintenance() noexcept {

@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <thread>
 
@@ -20,6 +21,17 @@ inline constexpr size_t POINTER_FRAME_CAPACITY = 256;
 inline constexpr size_t POINTER_COMMAND_CAPACITY = 256;
 
 struct PointerFrame {
+    enum class Kind : uint8_t {
+        Touchpad,
+        RawRel,
+        AbsPointer,
+        Keyboard,
+        ReleaseAllKeys,
+        Text,
+        Touch,
+        Pen,
+    };
+    Kind kind = Kind::Touchpad;
     uint32_t serial = 0;
     uint32_t stamp = 0;
     int slot = -1;
@@ -28,6 +40,11 @@ struct PointerFrame {
     bool rawRelative = false;
     TouchpadReport report{};
     PointerRelReport rawRel{};
+    PointerAbsReport abs{};
+    KeyboardReport keyboard{};
+    TextReport text{};
+    TouchReport touch{};
+    PenReport pen{};
 };
 
 struct PointerCommand {
@@ -128,8 +145,12 @@ class PointerWorker {
     RxEpoch* rx_ = nullptr;
     IClientPort* client_ = nullptr;
     MouseAllowedFn mouseAllowed_;
-    satellite::SpscRing<PointerFrame, POINTER_FRAME_CAPACITY> frames_;
-    satellite::MpscQueue<PointerCommand, POINTER_COMMAND_CAPACITY> commands_;
+    using FrameRing = satellite::SpscRing<PointerFrame, POINTER_FRAME_CAPACITY>;
+    using CommandQueue = satellite::MpscQueue<PointerCommand, POINTER_COMMAND_CAPACITY>;
+    // Allocated once on cold construction to keep SessionService compact on 1 MB
+    // Windows thread stacks while remaining strictly zero-alloc on the hot path.
+    std::unique_ptr<FrameRing> frames_{std::make_unique<FrameRing>()};
+    std::unique_ptr<CommandQueue> commands_{std::make_unique<CommandQueue>()};
     // Wait-free overflow flags so post() never spin-yields under service.state
     // even if the MPSC command ring is momentarily saturated.
     std::atomic<bool> overflowReleaseAll_{false};

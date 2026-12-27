@@ -119,15 +119,17 @@ class GameStreamHost {
     GameStreamVideoSender& videoSender() noexcept { return videoSender_; }
     GameStreamAudioSender& audioSender() noexcept { return audioSender_; }
     ControlSession& controlSession() noexcept { return controlSession_; }
+    GameStreamControlServer& controlServer() noexcept { return controlServer_; }
 
   private:
     bool bindListenersLocked();
-    void stopListenersLocked();
+    void stopListenersUnlocked(bool hadSession);
     void onSessionLaunched(const ActiveSessionLaunchEvent& ev);
     void onStreamReady(const RtspSessionParams& params, const RtspSetupTokens& tokens);
     void onSessionCancelled();
 
     mutable TrackedMutex lifecycleMutex_{"gamestream.host"};
+    TrackedMutex mediaConfigMutex_{"gamestream.media_cfg"};
     GameStreamHostOptions options_;
     IGameStreamMediaBridge* mediaBridge_ = nullptr;
     bool initialized_ = false;

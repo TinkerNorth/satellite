@@ -23,6 +23,9 @@ class GamepadAdapter : public IGamepadPort {
     ~GamepadAdapter() override;
 
     bool ensureBusOpen() override;
+    // Opens the host-global virtual pointer/keyboard uinput nodes independently
+    // of whether any virtual gamepad is plugged (zero-controller desktop/GameStream).
+    void ensureInputDevicesOpen();
     void closeBus() override;
     bool isBusOpen() const override;
     bool pluginDevice(uint32_t serial, GamepadIdentity identity) override;
@@ -152,12 +155,12 @@ class GamepadAdapter : public IGamepadPort {
 
     LightbarCallback lightbarCb_;
 
-    int relMouseFd_ = -1;
-    int absMouseFd_ = -1;
-    int keyboardFd_ = -1;
-    MouseButtons relMouseBtns_;
-    MouseButtons absMouseBtns_;
-    std::array<bool, 256> pressedHidKeys_{};
+    std::atomic<int> relMouseFd_{-1};
+    std::atomic<int> absMouseFd_{-1};
+    std::atomic<int> keyboardFd_{-1};
+    std::atomic<uint32_t> relMouseBtnsBits_{0U};
+    std::atomic<uint32_t> absMouseBtnsBits_{0U};
+    std::array<std::atomic<bool>, 256> pressedHidKeys_{};
 
     const std::string proxyDir_ = "/tmp/satellite";
 };

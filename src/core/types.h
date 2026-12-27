@@ -324,7 +324,10 @@ struct KeyboardReport {
 
 struct TextReport {
     uint16_t seq = 0;
-    std::string utf8;
+    uint16_t utf8Len = 0;
+    std::array<char, TEXT_WIRE_MAX_UTF8_BYTES> utf8{};
+
+    std::string_view text() const noexcept { return {utf8.data(), utf8Len}; }
 };
 
 // Mouse button levels for one injected pointer frame. Levels, not edges: the
@@ -387,13 +390,18 @@ struct PenReport {
     uint32_t eventTimeUs = 0;
 };
 
+inline constexpr size_t CLIPBOARD_MAX_CHUNK_BYTES = 1400U;
+
 struct ClipboardMessage {
     uint32_t transferId = 0;
     uint16_t chunkIdx = 0;
     uint16_t chunkTotal = 0;
     uint8_t flags = 0;
     uint8_t mimeType = CLIPBOARD_MIME_TEXT_PLAIN;
-    std::string utf8Chunk;
+    uint16_t utf8Len = 0;
+    std::array<char, CLIPBOARD_MAX_CHUNK_BYTES> utf8Chunk{};
+
+    std::string_view chunk() const noexcept { return {utf8Chunk.data(), utf8Len}; }
 };
 
 struct SessionModeMessage {

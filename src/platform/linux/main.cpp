@@ -359,6 +359,9 @@ int main() {
     logPrivateFiles(privateFiles);
 
     GamepadAdapter gamepadAdapter;
+    // Pre-open host-global virtual pointer & keyboard uinput nodes on cold startup
+    // so zero-controller desktop/GameStream sessions work immediately.
+    gamepadAdapter.ensureInputDevicesOpen();
     ClientAdapter clientAdapter;
     satellite::screen::ScreenEpoch screenEpoch(screenEpochStart());
     // See the Windows main for why the codec is injected rather than built

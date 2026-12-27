@@ -202,7 +202,7 @@ class GamepadMux : public IGamepadPort {
         for (IGamepadPort* p : ports_) p->releaseAllKeys();
     }
 
-    bool submitText(const std::string& utf8) override {
+    bool submitText(std::string_view utf8) override {
         for (IGamepadPort* p : ports_) {
             if (p->supportsKeyboard()) return p->submitText(utf8);
         }

@@ -605,11 +605,23 @@ class SessionService {
     std::array<RxSession, MAX_SESSIONS> rxSessions_{};
     std::atomic<int> activePads_{0};
     std::atomic<int> activeSessions_{0};
-    std::mutex notifyMtx_;
+    TrackedMutex notifyMtx_{"service.notify"};
     int lastNotifiedActivePads_ = 0;
     ActivePadsCallback activePadsCb_;
     SessionWakeCallback sessionWakeCb_;
     BackendFailureCallback backendFailureCb_;
+    struct PendingClipboardEvent {
+        uint32_t token = 0;
+        ClipboardMessage msg{};
+    };
+    struct PendingSessionModeEvent {
+        uint32_t token = 0;
+        SessionModeMessage msg{};
+    };
+    using ClipboardQueue = satellite::MpscQueue<PendingClipboardEvent, 32>;
+    std::unique_ptr<ClipboardQueue> pendingClipboard_{std::make_unique<ClipboardQueue>()};
+    satellite::MpscQueue<PendingSessionModeEvent, 32> pendingSessionMode_;
+    void drainDeferredCallbacks();
     void notifyActivePads();
     void notifySessionWake();
     void notifyBackendFailure();
@@ -677,7 +689,8 @@ class SessionService {
             lastGameOutputAtMs.store(0, std::memory_order_relaxed);
             uint32_t seq = triggerSeq.load(std::memory_order_relaxed);
             if ((seq & 1U) != 0U) seq++;
-            triggerSeq.store(seq + 1U, std::memory_order_release);
+            triggerSeq.store(seq + 1U, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_release);
             triggerValid = false;
             triggers = TriggerEffectsReport{};
             triggerSeq.store(seq + 2U, std::memory_order_release);
@@ -725,6 +738,7 @@ class SessionService {
     std::array<RumbleHotState, MAX_BACKEND_CONTROLLERS + 1> rumbleHot_{};
     std::array<std::atomic<const ExternalGamepadFeedback*>, MAX_BACKEND_CONTROLLERS + 1>
         externalFeedback_{};
+    std::array<std::atomic<uint32_t>, MAX_BACKEND_CONTROLLERS + 1> externalFeedbackInFlight_{};
     bool externalSerial_[MAX_BACKEND_CONTROLLERS] = {};
     int externalActiveControllers_ = 0;
     uint32_t hotMs(std::chrono::steady_clock::time_point now) const noexcept;

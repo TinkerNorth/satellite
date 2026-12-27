@@ -1696,6 +1696,80 @@ PictureStartResult PortalPipeWireCapture::startWithDirectNode(uint32_t nodeId, u
     return res;
 }
 
+namespace {
+
+struct GamescopeProbeState {
+    PipeWireApi* pw = nullptr;
+    PwThreadLoop* loop = nullptr;
+    uint32_t foundNodeId = 0U;
+    int syncSeq = 0;
+    bool done = false;
+};
+
+// Inspects a PipeWire registry global and records the node ID when it matches
+// Gamescope's Video/Source export (`node.name == "gamescope"`).
+void onGamescopeRegistryGlobal(void* data, uint32_t id, uint32_t /*perms*/, const char* type,
+                               uint32_t /*ver*/, const SpaDictLite* props) {
+    auto* s = static_cast<GamescopeProbeState*>(data);
+    if (s == nullptr || s->foundNodeId != 0U || type == nullptr || props == nullptr) return;
+    if (std::strcmp(type, "PipeWire:Interface:Node") != 0) return;
+
+    bool isGamescope = false;
+    bool isVideoSource = false;
+    for (uint32_t i = 0; i < props->nItems; ++i) {
+        const SpaDictItemLite& item = props->items[i];
+        if (item.key == nullptr || item.value == nullptr) continue;
+        if (std::strcmp(item.key, "node.name") == 0 && std::strcmp(item.value, "gamescope") == 0) {
+            isGamescope = true;
+        } else if (std::strcmp(item.key, "media.class") == 0 &&
+                   std::strcmp(item.value, "Video/Source") == 0) {
+            isVideoSource = true;
+        }
+    }
+    if (isGamescope && isVideoSource) {
+        s->foundNodeId = id;
+        s->done = true;
+        s->pw->threadLoopSignal(s->loop, false);
+    }
+}
+
+// Signals the probe loop once the PipeWire core round-trip sync completes.
+void onGamescopeCoreDone(void* data, uint32_t id, int seq) {
+    auto* s = static_cast<GamescopeProbeState*>(data);
+    if (s != nullptr && id == 0U && seq == s->syncSeq) {
+        s->done = true;
+        s->pw->threadLoopSignal(s->loop, false);
+    }
+}
+
+// Attaches listeners to the PipeWire registry and core, waits up to 1 second
+// for either a matching Gamescope node or sync completion, and returns the ID.
+uint32_t runGamescopeRegistrySync(PipeWireApi& pw, PwThreadLoop* loop, PwCore* core,
+                                  const PwCoreMethodsLite* coreMethods, PwRegistry* registry) {
+    GamescopeProbeState st{&pw, loop, 0U, 0, false};
+    SpaHookLite regListener{};
+    SpaHookLite coreListener{};
+    const PwRegistryEventsLite regEvents{0U, &onGamescopeRegistryGlobal, nullptr};
+    const PwCoreEventsLite coreEvents{0U, nullptr, &onGamescopeCoreDone};
+
+    pw.threadLoopLock(loop);
+    auto* coreObj = reinterpret_cast<PwObjectWithIfaceLite*>(core);
+    auto* regObj = reinterpret_cast<PwObjectWithIfaceLite*>(registry);
+    const auto* regMethods = static_cast<const PwRegistryMethodsLite*>(regObj->iface.cb.funcs);
+    if (regMethods != nullptr && regMethods->addListener != nullptr) {
+        regMethods->addListener(regObj->iface.cb.data, &regListener, &regEvents, &st);
+        coreMethods->addListener(coreObj->iface.cb.data, &coreListener, &coreEvents, &st);
+        st.syncSeq = coreMethods->sync(coreObj->iface.cb.data, 0U, 0);
+        if (pw.threadLoopStart(loop) == 0 && !st.done) { pw.threadLoopTimedWait(loop, 1); }
+    }
+    pw.threadLoopUnlock(loop);
+    return st.foundNodeId;
+}
+
+} // namespace
+
+// Probes the active PipeWire graph for an existing Gamescope Video/Source node
+// (SteamOS / Bazzite / ChimeraOS Gaming Mode) without opening a portal prompt.
 uint32_t PortalPipeWireCapture::discoverGamescopeNodeId() {
     PipeWireApi pw;
     if (!pw.load() || pw.threadLoopTimedWait == nullptr || pw.threadLoopSignal == nullptr ||
@@ -1717,93 +1791,24 @@ uint32_t PortalPipeWireCapture::discoverGamescopeNodeId() {
         return 0U;
     }
 
-    struct ProbeState {
-        PipeWireApi* pw = nullptr;
-        PwThreadLoop* loop = nullptr;
-        uint32_t foundNodeId = 0U;
-        int syncSeq = 0;
-        bool done = false;
-    } st{&pw, loop, 0U, 0, false};
-
     auto* coreObj = reinterpret_cast<PwObjectWithIfaceLite*>(core);
     const auto* coreMethods = static_cast<const PwCoreMethodsLite*>(coreObj->iface.cb.funcs);
-    if (coreMethods == nullptr || coreMethods->getRegistry == nullptr ||
-        coreMethods->addListener == nullptr || coreMethods->sync == nullptr) {
-        pw.coreDisconnect(core);
-        pw.contextDestroy(ctx);
-        pw.threadLoopDestroy(loop);
-        return 0U;
+    PwRegistry* registry = nullptr;
+    if (coreMethods != nullptr && coreMethods->getRegistry != nullptr &&
+        coreMethods->addListener != nullptr && coreMethods->sync != nullptr) {
+        registry = coreMethods->getRegistry(coreObj->iface.cb.data, 3U, 0U);
     }
 
-    PwRegistry* const registry = coreMethods->getRegistry(coreObj->iface.cb.data, 3U, 0U);
-    if (registry == nullptr) {
-        pw.coreDisconnect(core);
-        pw.contextDestroy(ctx);
-        pw.threadLoopDestroy(loop);
-        return 0U;
+    uint32_t foundNodeId = 0U;
+    if (registry != nullptr) {
+        foundNodeId = runGamescopeRegistrySync(pw, loop, core, coreMethods, registry);
+        pw.threadLoopStop(loop);
+        pw.proxyDestroy(reinterpret_cast<PwProxy*>(registry));
     }
-
-    SpaHookLite regListener{};
-    SpaHookLite coreListener{};
-    const PwRegistryEventsLite regEvents{
-        0U,
-        [](void* data, uint32_t id, uint32_t /*perms*/, const char* type, uint32_t /*ver*/,
-           const SpaDictLite* props) {
-            auto* s = static_cast<ProbeState*>(data);
-            if (s == nullptr || s->foundNodeId != 0U || type == nullptr || props == nullptr) return;
-            if (std::strcmp(type, "PipeWire:Interface:Node") != 0) return;
-            bool isGamescope = false;
-            bool isVideoSource = false;
-            for (uint32_t i = 0; i < props->nItems; ++i) {
-                const SpaDictItemLite& item = props->items[i];
-                if (item.key == nullptr || item.value == nullptr) continue;
-                if (std::strcmp(item.key, "node.name") == 0 &&
-                    std::strcmp(item.value, "gamescope") == 0) {
-                    isGamescope = true;
-                } else if (std::strcmp(item.key, "media.class") == 0 &&
-                           std::strcmp(item.value, "Video/Source") == 0) {
-                    isVideoSource = true;
-                }
-            }
-            if (isGamescope && isVideoSource) {
-                s->foundNodeId = id;
-                s->done = true;
-                s->pw->threadLoopSignal(s->loop, false);
-            }
-        },
-        nullptr,
-    };
-    const PwCoreEventsLite coreEvents{
-        0U,
-        nullptr,
-        [](void* data, uint32_t id, int seq) {
-            auto* s = static_cast<ProbeState*>(data);
-            if (s != nullptr && id == 0U && seq == s->syncSeq) {
-                s->done = true;
-                s->pw->threadLoopSignal(s->loop, false);
-            }
-        },
-    };
-
-    pw.threadLoopLock(loop);
-    auto* regObj = reinterpret_cast<PwObjectWithIfaceLite*>(registry);
-    const auto* regMethods = static_cast<const PwRegistryMethodsLite*>(regObj->iface.cb.funcs);
-    if (regMethods != nullptr && regMethods->addListener != nullptr) {
-        regMethods->addListener(regObj->iface.cb.data, &regListener, &regEvents, &st);
-        coreMethods->addListener(coreObj->iface.cb.data, &coreListener, &coreEvents, &st);
-        st.syncSeq = coreMethods->sync(coreObj->iface.cb.data, 0U, 0);
-        if (pw.threadLoopStart(loop) == 0) {
-            if (!st.done) pw.threadLoopTimedWait(loop, 1);
-        }
-    }
-    pw.threadLoopUnlock(loop);
-
-    pw.threadLoopStop(loop);
-    pw.proxyDestroy(reinterpret_cast<PwProxy*>(registry));
     pw.coreDisconnect(core);
     pw.contextDestroy(ctx);
     pw.threadLoopDestroy(loop);
-    return st.foundNodeId;
+    return foundNodeId;
 }
 
 void PortalPipeWireCapture::stopProduction() {

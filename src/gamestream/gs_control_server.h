@@ -8,11 +8,12 @@
 //   - Full input decoding (gamepad, arrival, touchpad, motion, battery,
 //     keyboard, UTF-8, rel/abs mouse, buttons, V/H scroll, touch, pen, clipboard)
 //     gated by lock-free atomic per-client Apollo permissions
-//   - Lock-free SPSC outbound feedback queue (rumble, trigger rumble, motion
+//   - Lock-free MPSC outbound feedback queue (rumble, trigger rumble, motion
 //     state, RGB LED, DualSense adaptive triggers 0x5503, player LEDs 0x5504,
 //     HDR10 mode + metadata 0x010E, Apollo clipboard, termination 0x0109)
 #pragma once
 
+#include "core/mpsc_queue.h"
 #include "gamestream/gs_types.h"
 #include "gamestream/gs_video_sender.h"
 
@@ -104,10 +105,11 @@ class ControlSession {
         return permissions_.value.load(std::memory_order_acquire);
     }
 
-    void setPacketSink(RawPacketSinkFn sink, void* user) noexcept {
-        sinkUser_ = user;
-        sinkFn_ = sink;
-    }
+    using WakeFn = void (*)(void*) noexcept;
+
+    void setPacketSink(RawPacketSinkFn sink, void* user) noexcept;
+    void setWakeCallback(WakeFn wake, void* user) noexcept;
+    void clearWakeCallback() noexcept;
 
     // Hot path: handles one raw UDP datagram carrying an ENet packet. Zero allocs, zero locks!
     bool handleEnetDatagram(const uint8_t* data, size_t len) noexcept;
@@ -149,8 +151,16 @@ class ControlSession {
         std::array<uint8_t, 512> payload{};
     };
 
+    bool checkPermission(uint32_t perms, uint32_t required) noexcept;
+    bool enqueueOutbound(const OutboundMsg& msg) noexcept;
     bool handlePlaintextControl(const uint8_t* data, size_t len) noexcept;
     bool handleInputData(const uint8_t* body, size_t bodyLen) noexcept;
+    bool handleControllerInput(uint32_t inputType, const uint8_t* p, size_t pLen,
+                               uint32_t perms) noexcept;
+    bool handleKeyboardMouseInput(uint32_t inputType, const uint8_t* p, size_t pLen,
+                                  uint32_t perms) noexcept;
+    bool handleTouchPenClipboardInput(uint32_t inputType, const uint8_t* p, size_t pLen,
+                                      uint32_t perms) noexcept;
     bool emitEnetFrame(uint8_t channelId, bool reliable, const uint8_t* payload,
                        size_t len) noexcept;
     void sendEnetAck(uint8_t channelId, uint16_t relSeq, uint16_t sentTime) noexcept;
@@ -183,6 +193,9 @@ class ControlSession {
 
     RawPacketSinkFn sinkFn_ = nullptr;
     void* sinkUser_ = nullptr;
+    std::atomic<WakeFn> wakeFn_{nullptr};
+    void* wakeUser_ = nullptr;
+    std::atomic<uint32_t> wakeInFlight_{0U};
 
     // Pre-allocated scratch buffers (zero heap allocations on hot path).
     std::array<uint8_t, 1500> decryptBuf_{};
@@ -190,10 +203,12 @@ class ControlSession {
     std::array<uint8_t, 1500> enetTxBuf_{};
     std::array<uint8_t, 64> enetCtrlTxBuf_{};
 
-    SpscRing<OutboundMsg, 128> outboundRing_;
+    satellite::MpscQueue<OutboundMsg, 128> outboundRing_;
 };
 
-// Live UDP 47999 control server serviced on a 1 ms wake loop (never 150 ms sleep).
+// Live UDP 47999 control server serviced on an event-driven 1 ms wake loop
+// (never 150 ms sleep). All ControlSession::configure() calls execute on the
+// loop thread via a lock-free MPSC queue.
 class GameStreamControlServer {
   public:
     explicit GameStreamControlServer(ControlSession& session);
@@ -203,12 +218,16 @@ class GameStreamControlServer {
 
     bool start(const std::string& bindHost, uint16_t port);
     void stop();
+    void enqueueConfigure(const ControlSessionConfig& config);
 
     bool isRunning() const noexcept { return running_.load(std::memory_order_acquire); }
     uint16_t boundPort() const noexcept { return boundPort_.load(std::memory_order_acquire); }
 
   private:
     static void udpSinkThunk(void* user, const uint8_t* data, size_t len) noexcept;
+    static void wakeThunk(void* user) noexcept;
+    void wakeLoop() noexcept;
+    void drainPendingConfigs();
     void sendToPeer(const uint8_t* data, size_t len) noexcept;
     void runLoop();
 
@@ -217,9 +236,17 @@ class GameStreamControlServer {
     std::atomic<bool> stopRequested_{false};
     std::atomic<uint16_t> boundPort_{0};
     std::atomic<intptr_t> udpSock_{-1};
+#ifdef _WIN32
+    std::atomic<void*> wakeEvent_{nullptr};
+    std::atomic<void*> sockEvent_{nullptr};
+#else
+    std::atomic<int> wakePipeRead_{-1};
+    std::atomic<int> wakePipeWrite_{-1};
+#endif
     std::atomic<bool> hasPeer_{false};
     std::array<uint64_t, 4> peerAddrStorage_{};
     uint32_t peerAddrLen_ = 0U;
+    satellite::MpscQueue<ControlSessionConfig, 8> pendingConfigs_;
     std::thread worker_;
 };
 

@@ -8,6 +8,14 @@
 #include <algorithm>
 #include <cstring>
 
+#if defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC))
+#define LINUX_CSC_X86 1
+#include <immintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#define LINUX_CSC_NEON 1
+#include <arm_neon.h>
+#endif
+
 namespace satellite::screen::linuxos {
 
 namespace {
@@ -26,13 +34,6 @@ struct Rgb8 {
 // inside the inner pixel loop. Exact equivalence with (i * srcDim) / dstDim is
 // preserved by accumulating `rem += srcDim; while (rem >= dstDim) { rem -= dstDim; ++s; }`.
 // For 1:1 unscaled frames (`src == dst`), dedicated zero-division paths run directly.
-#if defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC))
-#define LINUX_CSC_X86 1
-#include <immintrin.h>
-#elif defined(__aarch64__) || defined(_M_ARM64)
-#define LINUX_CSC_NEON 1
-#include <arm_neon.h>
-#endif
 
 inline uint8_t clampByteFast(int32_t v) noexcept {
     if (v <= 0) return 0U;
@@ -61,11 +62,110 @@ inline uint8_t bt709Y(Rgb8 c) noexcept { return bt709Y(c.r, c.g, c.b); }
 inline uint8_t bt709U(Rgb8 c) noexcept { return bt709U(c.r, c.g, c.b); }
 inline uint8_t bt709V(Rgb8 c) noexcept { return bt709V(c.r, c.g, c.b); }
 
+#if defined(LINUX_CSC_X86) && (defined(__GNUC__) || defined(__clang__))
+template <bool IsBgrx>
+__attribute__((target("ssse3")))
+uint32_t convertRgbx1to1ToNv12RowPairSsse3(const uint8_t* row0, const uint8_t* row1, uint8_t* yRow0,
+                                           uint8_t* yRow1, uint8_t* uvRow,
+                                           uint32_t width) noexcept {
+    constexpr char R_OFF = IsBgrx ? 2 : 0;
+    constexpr char G_OFF = 1;
+    constexpr char B_OFF = IsBgrx ? 0 : 2;
+    const __m128i shufRLo = _mm_setr_epi8(R_OFF, -1, R_OFF + 4, -1, R_OFF + 8, -1, R_OFF + 12, -1,
+                                          -1, -1, -1, -1, -1, -1, -1, -1);
+    const __m128i shufRHi = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, R_OFF, -1, R_OFF + 4, -1,
+                                          R_OFF + 8, -1, R_OFF + 12, -1);
+    const __m128i shufGLo = _mm_setr_epi8(G_OFF, -1, G_OFF + 4, -1, G_OFF + 8, -1, G_OFF + 12, -1,
+                                          -1, -1, -1, -1, -1, -1, -1, -1);
+    const __m128i shufGHi = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, G_OFF, -1, G_OFF + 4, -1,
+                                          G_OFF + 8, -1, G_OFF + 12, -1);
+    const __m128i shufBLo = _mm_setr_epi8(B_OFF, -1, B_OFF + 4, -1, B_OFF + 8, -1, B_OFF + 12, -1,
+                                          -1, -1, -1, -1, -1, -1, -1, -1);
+    const __m128i shufBHi = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, B_OFF, -1, B_OFF + 4, -1,
+                                          B_OFF + 8, -1, B_OFF + 12, -1);
+
+    const __m128i cYr = _mm_set1_epi16(47);
+    const __m128i cYg = _mm_set1_epi16(157);
+    const __m128i cYb = _mm_set1_epi16(16);
+    const __m128i c128 = _mm_set1_epi16(128);
+    const __m128i c16 = _mm_set1_epi16(16);
+    const __m128i c2 = _mm_set1_epi16(2);
+    const __m128i cBiasUv = _mm_set1_epi16(-32640); // 32768 + 128 mod 65536
+    const __m128i cUr = _mm_set1_epi16(-26);
+    const __m128i cUg = _mm_set1_epi16(-87);
+    const __m128i cUb = _mm_set1_epi16(112);
+    const __m128i cVr = _mm_set1_epi16(112);
+    const __m128i cVg = _mm_set1_epi16(-102);
+    const __m128i cVb = _mm_set1_epi16(-10);
+
+    uint32_t x = 0U;
+    for (; x + 8U <= width; x += 8U) {
+        const auto* src0 = reinterpret_cast<const __m128i*>(row0 + size_t{x} * 4U);
+        const auto* src1 = reinterpret_cast<const __m128i*>(row1 + size_t{x} * 4U);
+        const __m128i a0 = _mm_loadu_si128(src0);
+        const __m128i b0 = _mm_loadu_si128(src0 + 1);
+        const __m128i a1 = _mm_loadu_si128(src1);
+        const __m128i b1 = _mm_loadu_si128(src1 + 1);
+
+        const __m128i r0 =
+            _mm_or_si128(_mm_shuffle_epi8(a0, shufRLo), _mm_shuffle_epi8(b0, shufRHi));
+        const __m128i g0 =
+            _mm_or_si128(_mm_shuffle_epi8(a0, shufGLo), _mm_shuffle_epi8(b0, shufGHi));
+        const __m128i b0v =
+            _mm_or_si128(_mm_shuffle_epi8(a0, shufBLo), _mm_shuffle_epi8(b0, shufBHi));
+        const __m128i r1 =
+            _mm_or_si128(_mm_shuffle_epi8(a1, shufRLo), _mm_shuffle_epi8(b1, shufRHi));
+        const __m128i g1 =
+            _mm_or_si128(_mm_shuffle_epi8(a1, shufGLo), _mm_shuffle_epi8(b1, shufGHi));
+        const __m128i b1v =
+            _mm_or_si128(_mm_shuffle_epi8(a1, shufBLo), _mm_shuffle_epi8(b1, shufBHi));
+
+        // Unsigned 16-bit sum in [128..56228] -> logical >> 8 + 16 gives exact BT.709 Y.
+        const __m128i y0Sum =
+            _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(r0, cYr), _mm_mullo_epi16(g0, cYg)),
+                          _mm_add_epi16(_mm_mullo_epi16(b0v, cYb), c128));
+        const __m128i y1Sum =
+            _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(r1, cYr), _mm_mullo_epi16(g1, cYg)),
+                          _mm_add_epi16(_mm_mullo_epi16(b1v, cYb), c128));
+        const __m128i y0 = _mm_add_epi16(_mm_srli_epi16(y0Sum, 8), c16);
+        const __m128i y1 = _mm_add_epi16(_mm_srli_epi16(y1Sum, 8), c16);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(yRow0 + x), _mm_packus_epi16(y0, y0));
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(yRow1 + x), _mm_packus_epi16(y1, y1));
+
+        // 2x2 chroma box filter for 4 UV pairs.
+        const __m128i rPair = _mm_hadd_epi16(_mm_add_epi16(r0, r1), _mm_setzero_si128());
+        const __m128i gPair = _mm_hadd_epi16(_mm_add_epi16(g0, g1), _mm_setzero_si128());
+        const __m128i bPair = _mm_hadd_epi16(_mm_add_epi16(b0v, b1v), _mm_setzero_si128());
+        const __m128i rAvg = _mm_srli_epi16(_mm_add_epi16(rPair, c2), 2);
+        const __m128i gAvg = _mm_srli_epi16(_mm_add_epi16(gPair, c2), 2);
+        const __m128i bAvg = _mm_srli_epi16(_mm_add_epi16(bPair, c2), 2);
+
+        const __m128i uSum = _mm_add_epi16(
+            cBiasUv,
+            _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(rAvg, cUr), _mm_mullo_epi16(gAvg, cUg)),
+                          _mm_mullo_epi16(bAvg, cUb)));
+        const __m128i vSum = _mm_add_epi16(
+            cBiasUv,
+            _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(rAvg, cVr), _mm_mullo_epi16(gAvg, cVg)),
+                          _mm_mullo_epi16(bAvg, cVb)));
+        const __m128i u8 = _mm_packus_epi16(_mm_srli_epi16(uSum, 8), _mm_setzero_si128());
+        const __m128i v8 = _mm_packus_epi16(_mm_srli_epi16(vSum, 8), _mm_setzero_si128());
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(uvRow + x), _mm_unpacklo_epi8(u8, v8));
+    }
+    return x;
+}
+#endif
+
 template <bool IsBgrx>
 void convertRgbx1to1ToNv12RowPair(const uint8_t* row0, const uint8_t* row1, uint8_t* yRow0,
                                   uint8_t* yRow1, uint8_t* uvRow, uint32_t width) noexcept {
     uint32_t x = 0U;
-#if defined(LINUX_CSC_NEON)
+#if defined(LINUX_CSC_X86) && (defined(__GNUC__) || defined(__clang__))
+    static const bool hasSsse3 = (__builtin_cpu_supports("ssse3") != 0);
+    if (hasSsse3) {
+        x = convertRgbx1to1ToNv12RowPairSsse3<IsBgrx>(row0, row1, yRow0, yRow1, uvRow, width);
+    }
+#elif defined(LINUX_CSC_NEON)
     const int16x8_t cYr = vdupq_n_s16(47);
     const int16x8_t cYg = vdupq_n_s16(157);
     const int16x8_t cYb = vdupq_n_s16(16);

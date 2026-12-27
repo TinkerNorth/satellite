@@ -53,6 +53,7 @@ class HardwareCursorChannel {
     struct LockFreeOverlayState {
         std::atomic<uint64_t> seq{0ULL};
         DriverCursorOverlay slot{};
+        DriverCursorOverlay readerScratch{};
     };
 
     void cursorLoop();

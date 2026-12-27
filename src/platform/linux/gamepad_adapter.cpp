@@ -181,13 +181,45 @@ void endFfRequest(int fd, unsigned long request, void* arg, const char* what, ui
     }
 }
 
+uint32_t packLinuxMouseButtons(const MouseButtons& b) noexcept {
+    return (b.left ? 1U : 0U) | (b.right ? 2U : 0U) | (b.middle ? 4U : 0U) | (b.back ? 8U : 0U) |
+           (b.forward ? 16U : 0U);
+}
+
+MouseButtons unpackLinuxMouseButtons(uint32_t mask) noexcept {
+    MouseButtons b;
+    b.left = (mask & 1U) != 0U;
+    b.right = (mask & 2U) != 0U;
+    b.middle = (mask & 4U) != 0U;
+    b.back = (mask & 8U) != 0U;
+    b.forward = (mask & 16U) != 0U;
+    return b;
+}
+
 } // namespace
 
 GamepadAdapter::~GamepadAdapter() {
     closeBus();
-    if (relMouseFd_ >= 0) destroyUinputNode(relMouseFd_, "pointer node");
-    if (absMouseFd_ >= 0) destroyUinputNode(absMouseFd_, "absolute pointer node");
-    if (keyboardFd_ >= 0) destroyUinputNode(keyboardFd_, "keyboard node");
+    const int relFd = relMouseFd_.exchange(-1, std::memory_order_acq_rel);
+    const int absFd = absMouseFd_.exchange(-1, std::memory_order_acq_rel);
+    const int kbdFd = keyboardFd_.exchange(-1, std::memory_order_acq_rel);
+    if (relFd >= 0) destroyUinputNode(relFd, "pointer node");
+    if (absFd >= 0) destroyUinputNode(absFd, "absolute pointer node");
+    if (kbdFd >= 0) destroyUinputNode(kbdFd, "keyboard node");
+}
+
+void GamepadAdapter::ensureInputDevicesOpen() {
+    if (::access("/dev/uinput", W_OK) != 0) return;
+    std::lock_guard<TrackedMutex> lk(mtx_);
+    if (relMouseFd_.load(std::memory_order_relaxed) < 0) {
+        relMouseFd_.store(openRelMouseUinputDevice(), std::memory_order_release);
+    }
+    if (absMouseFd_.load(std::memory_order_relaxed) < 0) {
+        absMouseFd_.store(openAbsMouseUinputDevice(), std::memory_order_release);
+    }
+    if (keyboardFd_.load(std::memory_order_relaxed) < 0) {
+        keyboardFd_.store(openKeyboardUinputDevice(), std::memory_order_release);
+    }
 }
 
 bool GamepadAdapter::ensureBusOpen() {
@@ -195,9 +227,7 @@ bool GamepadAdapter::ensureBusOpen() {
     if (::access("/dev/uinput", W_OK) != 0) return false;
     // Pre-open the virtual pointer/keyboard uinput nodes on cold open so hot
     // input threads never invoke open("/dev/uinput") + UI_DEV_CREATE.
-    if (relMouseFd_ < 0) relMouseFd_ = openRelMouseUinputDevice();
-    if (absMouseFd_ < 0) absMouseFd_ = openAbsMouseUinputDevice();
-    if (keyboardFd_ < 0) keyboardFd_ = openKeyboardUinputDevice();
+    ensureInputDevicesOpen();
     busOpen_.store(true, std::memory_order_release);
     return true;
 }
@@ -436,7 +466,7 @@ int GamepadAdapter::openMotionUinputDevice(uint32_t serial, GamepadIdentity iden
     usetup.id.vendor = vid;
     usetup.id.product = pid;
     usetup.id.version = 0x0100;
-    setNodeName(usetup, "Satellite Virtual Motion Sensors #" + std::to_string(serial));
+    setNodeName(usetup, "Satellite Virtual DualShock 4 Motion Sensors #" + std::to_string(serial));
     setUinputPhys(fd, "satellite/virt-pad-" + std::to_string(serial));
     const bool created = applyMotionCapabilities(fd) && ::ioctl(fd, UI_DEV_SETUP, &usetup) == 0 &&
                          ::ioctl(fd, UI_DEV_CREATE) == 0;
@@ -456,7 +486,7 @@ int GamepadAdapter::openTouchpadUinputDevice(uint32_t serial, GamepadIdentity id
     usetup.id.vendor = vid;
     usetup.id.product = pid;
     usetup.id.version = 0x0100;
-    setNodeName(usetup, "Satellite Virtual Touchpad #" + std::to_string(serial));
+    setNodeName(usetup, "Satellite Virtual DualShock 4 Touchpad #" + std::to_string(serial));
     setUinputPhys(fd, "satellite/virt-pad-" + std::to_string(serial));
     const bool created = applyTouchpadCapabilities(fd) && ::ioctl(fd, UI_DEV_SETUP, &usetup) == 0 &&
                          ::ioctl(fd, UI_DEV_CREATE) == 0;
@@ -828,9 +858,9 @@ bool GamepadAdapter::submitRelativeMouse(int dx, int dy, const MouseButtons& but
 
 bool GamepadAdapter::submitRelativeMouseEx(int dx, int dy, const MouseButtons& buttons, int wheelV,
                                            int wheelH) {
-    // Pointer node is pre-opened on cold ensureBusOpen() (never lazily opened on Pointer).
-    if (relMouseFd_ < 0) return false;
-    const int fd = relMouseFd_;
+    // Pointer node is pre-opened on cold startup/ensureBusOpen() (never lazily opened on hot path).
+    const int fd = relMouseFd_.load(std::memory_order_acquire);
+    if (fd < 0) return false;
 
     EventBatch batch;
     if (dx != 0) batch.add(EV_REL, REL_X, dx);
@@ -847,25 +877,15 @@ bool GamepadAdapter::submitRelativeMouseEx(int dx, int dy, const MouseButtons& b
         if (notchesH != 0) batch.add(EV_REL, REL_HWHEEL, notchesH);
     }
     // Emit each button only on a level change so a held click presses once.
-    if (buttons.left != relMouseBtns_.left) {
-        relMouseBtns_.left = buttons.left;
-        batch.add(EV_KEY, BTN_LEFT, buttons.left ? 1 : 0);
-    }
-    if (buttons.right != relMouseBtns_.right) {
-        relMouseBtns_.right = buttons.right;
-        batch.add(EV_KEY, BTN_RIGHT, buttons.right ? 1 : 0);
-    }
-    if (buttons.middle != relMouseBtns_.middle) {
-        relMouseBtns_.middle = buttons.middle;
-        batch.add(EV_KEY, BTN_MIDDLE, buttons.middle ? 1 : 0);
-    }
-    if (buttons.back != relMouseBtns_.back) {
-        relMouseBtns_.back = buttons.back;
-        batch.add(EV_KEY, BTN_SIDE, buttons.back ? 1 : 0);
-    }
-    if (buttons.forward != relMouseBtns_.forward) {
-        relMouseBtns_.forward = buttons.forward;
-        batch.add(EV_KEY, BTN_EXTRA, buttons.forward ? 1 : 0);
+    const uint32_t nextBits = packLinuxMouseButtons(buttons);
+    const uint32_t prevBits = relMouseBtnsBits_.exchange(nextBits, std::memory_order_acq_rel);
+    if (prevBits != nextBits) {
+        const MouseButtons prev = unpackLinuxMouseButtons(prevBits);
+        if (buttons.left != prev.left) batch.add(EV_KEY, BTN_LEFT, buttons.left ? 1 : 0);
+        if (buttons.right != prev.right) batch.add(EV_KEY, BTN_RIGHT, buttons.right ? 1 : 0);
+        if (buttons.middle != prev.middle) batch.add(EV_KEY, BTN_MIDDLE, buttons.middle ? 1 : 0);
+        if (buttons.back != prev.back) batch.add(EV_KEY, BTN_SIDE, buttons.back ? 1 : 0);
+        if (buttons.forward != prev.forward) batch.add(EV_KEY, BTN_EXTRA, buttons.forward ? 1 : 0);
     }
     batch.add(EV_SYN, SYN_REPORT, 0);
     return batch.writeTo(fd);
@@ -874,32 +894,27 @@ bool GamepadAdapter::submitRelativeMouseEx(int dx, int dy, const MouseButtons& b
 bool GamepadAdapter::submitAbsolutePointer(uint16_t xNorm, uint16_t yNorm,
                                            const MouseButtons& buttons, uint8_t flags, int wheelV,
                                            int wheelH) {
-    if (absMouseFd_ < 0) return false;
+    const int fd = absMouseFd_.load(std::memory_order_acquire);
+    if (fd < 0) return false;
     EventBatch batch;
     if ((flags & POINTER_ABS_FLAG_HAS_MOVE) != 0U) {
         batch.add(EV_ABS, ABS_X, static_cast<int32_t>(xNorm));
         batch.add(EV_ABS, ABS_Y, static_cast<int32_t>(yNorm));
     }
     if ((flags & POINTER_ABS_FLAG_HAS_BUTTONS) != 0U) {
-        if (buttons.left != absMouseBtns_.left) {
-            absMouseBtns_.left = buttons.left;
-            batch.add(EV_KEY, BTN_LEFT, buttons.left ? 1 : 0);
-        }
-        if (buttons.right != absMouseBtns_.right) {
-            absMouseBtns_.right = buttons.right;
-            batch.add(EV_KEY, BTN_RIGHT, buttons.right ? 1 : 0);
-        }
-        if (buttons.middle != absMouseBtns_.middle) {
-            absMouseBtns_.middle = buttons.middle;
-            batch.add(EV_KEY, BTN_MIDDLE, buttons.middle ? 1 : 0);
-        }
-        if (buttons.back != absMouseBtns_.back) {
-            absMouseBtns_.back = buttons.back;
-            batch.add(EV_KEY, BTN_SIDE, buttons.back ? 1 : 0);
-        }
-        if (buttons.forward != absMouseBtns_.forward) {
-            absMouseBtns_.forward = buttons.forward;
-            batch.add(EV_KEY, BTN_EXTRA, buttons.forward ? 1 : 0);
+        const uint32_t nextBits = packLinuxMouseButtons(buttons);
+        const uint32_t prevBits = absMouseBtnsBits_.exchange(nextBits, std::memory_order_acq_rel);
+        if (prevBits != nextBits) {
+            const MouseButtons prev = unpackLinuxMouseButtons(prevBits);
+            if (buttons.left != prev.left) batch.add(EV_KEY, BTN_LEFT, buttons.left ? 1 : 0);
+            if (buttons.right != prev.right) batch.add(EV_KEY, BTN_RIGHT, buttons.right ? 1 : 0);
+            if (buttons.middle != prev.middle) {
+                batch.add(EV_KEY, BTN_MIDDLE, buttons.middle ? 1 : 0);
+            }
+            if (buttons.back != prev.back) batch.add(EV_KEY, BTN_SIDE, buttons.back ? 1 : 0);
+            if (buttons.forward != prev.forward) {
+                batch.add(EV_KEY, BTN_EXTRA, buttons.forward ? 1 : 0);
+            }
         }
     }
     if ((flags & POINTER_ABS_FLAG_HAS_SCROLL) != 0U) {
@@ -916,40 +931,43 @@ bool GamepadAdapter::submitAbsolutePointer(uint16_t xNorm, uint16_t yNorm,
     }
     if (batch.count == 0) return true;
     batch.add(EV_SYN, SYN_REPORT, 0);
-    return batch.writeTo(absMouseFd_);
+    return batch.writeTo(fd);
 }
 
 bool GamepadAdapter::submitKeyboard(uint16_t hidUsage, uint16_t /*modifiers*/, uint8_t flags) {
-    if (keyboardFd_ < 0) return false;
+    const int fd = keyboardFd_.load(std::memory_order_acquire);
+    if (fd < 0) return false;
     const uint16_t keyCode = satellite::hidUsageToLinuxKeyCode(hidUsage);
     if (keyCode == 0) return false;
     const bool down = (flags & KEYBOARD_FLAG_DOWN) != 0U;
     const bool repeat = (flags & KEYBOARD_FLAG_REPEAT) != 0U;
-    if (hidUsage < pressedHidKeys_.size()) pressedHidKeys_[hidUsage] = down;
+    if (hidUsage < pressedHidKeys_.size()) {
+        pressedHidKeys_[hidUsage].store(down, std::memory_order_relaxed);
+    }
     EventBatch batch;
     batch.add(EV_KEY, keyCode, down ? (repeat ? 2 : 1) : 0);
     batch.add(EV_SYN, SYN_REPORT, 0);
-    return batch.writeTo(keyboardFd_);
+    return batch.writeTo(fd);
 }
 
 void GamepadAdapter::releaseAllKeys() {
-    if (keyboardFd_ < 0) return;
+    const int fd = keyboardFd_.load(std::memory_order_acquire);
+    if (fd < 0) return;
     EventBatch batch;
     for (uint16_t usage = 0; usage < static_cast<uint16_t>(pressedHidKeys_.size()); ++usage) {
-        if (!pressedHidKeys_[usage]) continue;
-        pressedHidKeys_[usage] = false;
+        if (!pressedHidKeys_[usage].exchange(false, std::memory_order_acq_rel)) continue;
         const uint16_t keyCode = satellite::hidUsageToLinuxKeyCode(usage);
         if (keyCode == 0) continue;
         batch.add(EV_KEY, keyCode, 0);
         if (batch.count >= MAX_BATCH_EVENTS - 2U) {
             batch.add(EV_SYN, SYN_REPORT, 0);
-            (void)batch.writeTo(keyboardFd_);
+            (void)batch.writeTo(fd);
             batch.count = 0;
         }
     }
     if (batch.count > 0) {
         batch.add(EV_SYN, SYN_REPORT, 0);
-        (void)batch.writeTo(keyboardFd_);
+        (void)batch.writeTo(fd);
     }
 }
 

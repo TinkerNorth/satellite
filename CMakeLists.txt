@@ -2858,6 +2858,7 @@ if(WIN32)
         ws2_32
         user32
         setupapi
+        avrt
     )
     satellite_test_target(test_vigem_adapter)
     if(MINGW)
@@ -3346,7 +3347,7 @@ if(TARGET satellite)
     satellite_link_sodium(satellite_gamestream PUBLIC)
     target_link_libraries(satellite_gamestream PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
     if(WIN32)
-        target_link_libraries(satellite_gamestream PUBLIC ws2_32 crypt32)
+        target_link_libraries(satellite_gamestream PUBLIC ws2_32 crypt32 avrt)
     elseif(APPLE)
         target_link_libraries(satellite_gamestream PUBLIC
             "-framework CoreFoundation" "-framework Security")
@@ -3354,6 +3355,23 @@ if(TARGET satellite)
 
     target_sources(satellite PRIVATE src/gamestream/gs_satellite_adapter.cpp)
     target_link_libraries(satellite PRIVATE satellite_gamestream)
+
+    if(TARGET test_lock_laws)
+        # Compile GameStream sources directly into test_lock_laws so TrackedMutex
+        # carries SATELLITE_LOCK_STATS instrumentation without ODR mismatch.
+        target_sources(test_lock_laws PRIVATE
+            ${SATELLITE_GAMESTREAM_SOURCES}
+            src/gamestream/gs_satellite_adapter.cpp
+        )
+        target_compile_definitions(test_lock_laws PRIVATE
+            CPPHTTPLIB_OPENSSL_SUPPORT
+        )
+        if(WIN32)
+            target_link_libraries(test_lock_laws PRIVATE crypt32)
+        elseif(APPLE)
+            target_link_libraries(test_lock_laws PRIVATE "-framework Security")
+        endif()
+    endif()
 
     foreach(gs_test IN ITEMS
         test_gamestream_pairing

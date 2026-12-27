@@ -299,6 +299,7 @@ struct ExternalMediaRequest {
     bool matchClientMode = true;
     uint8_t audioChannels = 2; // 0 = no audio, 2 / 6 / 8
     uint8_t clientIdentitySlot = 1U;
+    bool launchApp = true;
 };
 
 class IExternalMediaSink {
@@ -367,6 +368,7 @@ class ScreenService final : public IScreenSessionsPort {
     void setChangeCallback(std::function<void()> callback);
     const LaneCounters& counters() const noexcept { return lanes_.counters(); }
     size_t streamCount();
+    bool hasActiveMedia();
     size_t sendBufferBytes() const noexcept { return ports_.socket.sendBufferBytes(); }
     // The one that is bound; 0: none.
     uint16_t port() const noexcept { return lanes_.port(); }
@@ -375,6 +377,7 @@ class ScreenService final : public IScreenSessionsPort {
     void settingsChanged();
 
     // External media attachment (opt-in GameStream host adapter).
+    void launchExternalApp(const std::string& appId);
     bool startExternalMedia(const ExternalMediaRequest& req, IExternalMediaSink* sink);
     bool updateExternalMedia(const ExternalMediaRequest& req);
     void stopExternalMedia();
@@ -693,6 +696,7 @@ class ScreenService final : public IScreenSessionsPort {
         IExternalMediaSink* sink = nullptr;
     };
     std::optional<ActiveExternalMedia> externalMedia_;
+    uint64_t externalGen_ = 0U;
     bool externalPictureActive_ = false;
     bool externalSoundActive_ = false;
     std::condition_variable_any externalStopCv_;

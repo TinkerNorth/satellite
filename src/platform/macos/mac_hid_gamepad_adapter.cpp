@@ -195,10 +195,35 @@ struct MacHidGamepadAdapter::CallbackHub {
     }
 };
 
-MacHidGamepadAdapter::MacHidGamepadAdapter()
-    : slots_(std::make_unique<SlotTable>()), hub_(std::make_shared<CallbackHub>()) {}
+#ifdef __APPLE__
+void MacHidGamepadAdapter::onDisplayReconfigured(uint32_t /*display*/, uint32_t /*flags*/,
+                                                 void* userInfo) noexcept {
+    auto* self = static_cast<MacHidGamepadAdapter*>(userInfo);
+    if (self != nullptr) self->refreshDisplayBounds();
+}
+#endif
 
-MacHidGamepadAdapter::~MacHidGamepadAdapter() { closeBus(); }
+MacHidGamepadAdapter::MacHidGamepadAdapter()
+    : slots_(std::make_unique<SlotTable>()), hub_(std::make_shared<CallbackHub>()) {
+#ifdef __APPLE__
+    refreshDisplayBounds();
+    if (CGDisplayRegisterReconfigurationCallback(&MacHidGamepadAdapter::onDisplayReconfigured,
+                                                 this) == kCGErrorSuccess) {
+        displayReconfigRegistered_ = true;
+    }
+#endif
+}
+
+MacHidGamepadAdapter::~MacHidGamepadAdapter() {
+#ifdef __APPLE__
+    if (displayReconfigRegistered_) {
+        (void)CGDisplayRemoveReconfigurationCallback(&MacHidGamepadAdapter::onDisplayReconfigured,
+                                                     this);
+        displayReconfigRegistered_ = false;
+    }
+#endif
+    closeBus();
+}
 
 bool MacHidGamepadAdapter::runtimeAvailable() {
     // -1 unknown, 0 unavailable, 1 available. The probe is attempted at most
@@ -669,27 +694,32 @@ void MacHidGamepadAdapter::plugFakeSlotForTest(uint32_t, bool) {}
 #ifdef __APPLE__
 namespace {
 
-bool macAccessibilityGranted() noexcept { return AXIsProcessTrusted() != 0; }
+int64_t steadyNowMs() noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
-CGPoint currentCursorPoint() noexcept {
+uint32_t packMouseButtons(const MouseButtons& b) noexcept {
+    return (b.left ? 1U : 0U) | (b.right ? 2U : 0U) | (b.middle ? 4U : 0U) | (b.back ? 8U : 0U) |
+           (b.forward ? 16U : 0U);
+}
+
+MouseButtons unpackMouseButtons(uint32_t bits) noexcept {
+    MouseButtons b;
+    b.left = (bits & 1U) != 0U;
+    b.right = (bits & 2U) != 0U;
+    b.middle = (bits & 4U) != 0U;
+    b.back = (bits & 8U) != 0U;
+    b.forward = (bits & 16U) != 0U;
+    return b;
+}
+
+CGPoint queryCurrentCursorPoint() noexcept {
     CGEventRef ev = CGEventCreate(nullptr);
     if (ev == nullptr) return CGPointMake(0.0, 0.0);
     const CGPoint pt = CGEventGetLocation(ev);
     CFRelease(ev);
-    return pt;
-}
-
-CGPoint clampToMainDisplay(CGPoint pt) noexcept {
-    const CGRect bounds = CGDisplayBounds(CGMainDisplayID());
-    if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) return pt;
-    const double minX = bounds.origin.x;
-    const double minY = bounds.origin.y;
-    const double maxX = bounds.origin.x + bounds.size.width - 1.0;
-    const double maxY = bounds.origin.y + bounds.size.height - 1.0;
-    if (pt.x < minX) pt.x = minX;
-    if (pt.x > maxX) pt.x = maxX;
-    if (pt.y < minY) pt.y = minY;
-    if (pt.y > maxY) pt.y = maxY;
     return pt;
 }
 
@@ -704,7 +734,12 @@ void postMouseButtonEvent(CGEventType type, CGMouseButton button, int64_t button
     CFRelease(ev);
 }
 
-void postMouseButtonDiff(MouseButtons& prev, const MouseButtons& next, CGPoint pt) noexcept {
+void postMouseButtonDiff(std::atomic<uint32_t>& prevBits, const MouseButtons& next,
+                         CGPoint pt) noexcept {
+    const uint32_t nextPacked = packMouseButtons(next);
+    const uint32_t prevPacked = prevBits.exchange(nextPacked, std::memory_order_acq_rel);
+    if (prevPacked == nextPacked) return;
+    const MouseButtons prev = unpackMouseButtons(prevPacked);
     if (next.left != prev.left) {
         postMouseButtonEvent(next.left ? kCGEventLeftMouseDown : kCGEventLeftMouseUp,
                              kCGMouseButtonLeft, 0, pt);
@@ -725,7 +760,6 @@ void postMouseButtonDiff(MouseButtons& prev, const MouseButtons& next, CGPoint p
         postMouseButtonEvent(next.forward ? kCGEventOtherMouseDown : kCGEventOtherMouseUp,
                              kCGMouseButtonCenter, 4, pt);
     }
-    prev = next;
 }
 
 void postScrollWheel(int wheelV, int wheelH) noexcept {
@@ -758,9 +792,64 @@ CGEventFlags hidModifiersToCgFlags(uint8_t modifiers) noexcept {
 
 } // namespace
 
-bool MacHidGamepadAdapter::supportsRelativeMouse() const { return macAccessibilityGranted(); }
-bool MacHidGamepadAdapter::supportsAbsolutePointer() const { return macAccessibilityGranted(); }
-bool MacHidGamepadAdapter::supportsKeyboard() const { return macAccessibilityGranted(); }
+void MacHidGamepadAdapter::refreshDisplayBounds() noexcept {
+    const CGRect bounds = CGDisplayBounds(CGMainDisplayID());
+    const uint64_t seq = displayBounds_.seq.load(std::memory_order_relaxed);
+    displayBounds_.seq.store(seq + 1ULL, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    displayBounds_.originX = bounds.origin.x;
+    displayBounds_.originY = bounds.origin.y;
+    displayBounds_.width = bounds.size.width;
+    displayBounds_.height = bounds.size.height;
+    displayBounds_.valid = (bounds.size.width > 0.0 && bounds.size.height > 0.0);
+    displayBounds_.seq.store(seq + 2ULL, std::memory_order_release);
+    cursorPosValid_.store(false, std::memory_order_release);
+}
+
+bool MacHidGamepadAdapter::readDisplayBounds(double& originX, double& originY, double& width,
+                                             double& height) const noexcept {
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const uint64_t s1 = displayBounds_.seq.load(std::memory_order_acquire);
+        if ((s1 & 1ULL) != 0ULL) continue;
+        const double ox = displayBounds_.originX;
+        const double oy = displayBounds_.originY;
+        const double w = displayBounds_.width;
+        const double h = displayBounds_.height;
+        const bool ok = displayBounds_.valid;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (displayBounds_.seq.load(std::memory_order_relaxed) == s1) {
+            originX = ox;
+            originY = oy;
+            width = w;
+            height = h;
+            return ok;
+        }
+    }
+    return false;
+}
+
+bool MacHidGamepadAdapter::cachedAccessibilityTrusted() const noexcept {
+    constexpr int64_t REFRESH_MS = 1000;
+    const int64_t now = steadyNowMs();
+    const int64_t prev = accessibilityCheckedMs_.load(std::memory_order_relaxed);
+    if (prev != 0 && now - prev < REFRESH_MS) {
+        return accessibilityTrusted_.load(std::memory_order_acquire);
+    }
+    const bool trusted = AXIsProcessTrusted() != 0;
+    accessibilityTrusted_.store(trusted, std::memory_order_release);
+    accessibilityCheckedMs_.store(now, std::memory_order_relaxed);
+    return trusted;
+}
+
+void MacHidGamepadAdapter::refreshIdleInput() {
+    const bool trusted = AXIsProcessTrusted() != 0;
+    accessibilityTrusted_.store(trusted, std::memory_order_release);
+    accessibilityCheckedMs_.store(steadyNowMs(), std::memory_order_relaxed);
+}
+
+bool MacHidGamepadAdapter::supportsRelativeMouse() const { return cachedAccessibilityTrusted(); }
+bool MacHidGamepadAdapter::supportsAbsolutePointer() const { return cachedAccessibilityTrusted(); }
+bool MacHidGamepadAdapter::supportsKeyboard() const { return cachedAccessibilityTrusted(); }
 
 bool MacHidGamepadAdapter::submitRelativeMouse(int dx, int dy, const MouseButtons& buttons,
                                                int wheelV) {
@@ -769,12 +858,34 @@ bool MacHidGamepadAdapter::submitRelativeMouse(int dx, int dy, const MouseButton
 
 bool MacHidGamepadAdapter::submitRelativeMouseEx(int dx, int dy, const MouseButtons& buttons,
                                                  int wheelV, int wheelH) {
-    if (!macAccessibilityGranted()) return false;
-    CGPoint pt = currentCursorPoint();
+    if (!cachedAccessibilityTrusted()) return false;
+    CGPoint pt{};
+    if (cursorPosValid_.load(std::memory_order_acquire)) {
+        pt.x = cursorX_.load(std::memory_order_relaxed);
+        pt.y = cursorY_.load(std::memory_order_relaxed);
+    } else {
+        pt = queryCurrentCursorPoint();
+        cursorX_.store(pt.x, std::memory_order_relaxed);
+        cursorY_.store(pt.y, std::memory_order_relaxed);
+        cursorPosValid_.store(true, std::memory_order_release);
+    }
     if (dx != 0 || dy != 0) {
         pt.x += static_cast<double>(dx);
         pt.y += static_cast<double>(dy);
-        pt = clampToMainDisplay(pt);
+        double ox = 0.0;
+        double oy = 0.0;
+        double w = 0.0;
+        double h = 0.0;
+        if (readDisplayBounds(ox, oy, w, h)) {
+            const double maxX = ox + w - 1.0;
+            const double maxY = oy + h - 1.0;
+            if (pt.x < ox) pt.x = ox;
+            if (pt.x > maxX) pt.x = maxX;
+            if (pt.y < oy) pt.y = oy;
+            if (pt.y > maxY) pt.y = maxY;
+        }
+        cursorX_.store(pt.x, std::memory_order_relaxed);
+        cursorY_.store(pt.y, std::memory_order_relaxed);
 
         CGEventType moveType = kCGEventMouseMoved;
         CGMouseButton dragBtn = kCGMouseButtonLeft;
@@ -801,7 +912,7 @@ bool MacHidGamepadAdapter::submitRelativeMouseEx(int dx, int dy, const MouseButt
             CFRelease(moveEv);
         }
     }
-    postMouseButtonDiff(prevMouseButtons_, buttons, pt);
+    postMouseButtonDiff(prevMouseButtonsBits_, buttons, pt);
     postScrollWheel(wheelV, wheelH);
     return true;
 }
@@ -809,14 +920,25 @@ bool MacHidGamepadAdapter::submitRelativeMouseEx(int dx, int dy, const MouseButt
 bool MacHidGamepadAdapter::submitAbsolutePointer(uint16_t normX, uint16_t normY,
                                                  const MouseButtons& buttons, uint8_t flags,
                                                  int wheelV, int wheelH) {
-    if (!macAccessibilityGranted()) return false;
-    const CGRect bounds = CGDisplayBounds(CGMainDisplayID());
-    CGPoint pt = currentCursorPoint();
-    if ((flags & POINTER_ABS_FLAG_HAS_MOVE) != 0U && bounds.size.width > 0.0 &&
-        bounds.size.height > 0.0) {
-        pt.x = bounds.origin.x + (static_cast<double>(normX) / 65535.0) * (bounds.size.width - 1.0);
-        pt.y =
-            bounds.origin.y + (static_cast<double>(normY) / 65535.0) * (bounds.size.height - 1.0);
+    if (!cachedAccessibilityTrusted()) return false;
+    double ox = 0.0;
+    double oy = 0.0;
+    double w = 0.0;
+    double h = 0.0;
+    const bool haveBounds = readDisplayBounds(ox, oy, w, h);
+    CGPoint pt{};
+    if (cursorPosValid_.load(std::memory_order_acquire)) {
+        pt.x = cursorX_.load(std::memory_order_relaxed);
+        pt.y = cursorY_.load(std::memory_order_relaxed);
+    } else {
+        pt = queryCurrentCursorPoint();
+    }
+    if ((flags & POINTER_ABS_FLAG_HAS_MOVE) != 0U && haveBounds) {
+        pt.x = ox + (static_cast<double>(normX) / 65535.0) * (w - 1.0);
+        pt.y = oy + (static_cast<double>(normY) / 65535.0) * (h - 1.0);
+        cursorX_.store(pt.x, std::memory_order_relaxed);
+        cursorY_.store(pt.y, std::memory_order_relaxed);
+        cursorPosValid_.store(true, std::memory_order_release);
         CGEventType moveType = kCGEventMouseMoved;
         CGMouseButton dragBtn = kCGMouseButtonLeft;
         if (buttons.left) {
@@ -832,7 +954,7 @@ bool MacHidGamepadAdapter::submitAbsolutePointer(uint16_t normX, uint16_t normY,
         }
     }
     if ((flags & POINTER_ABS_FLAG_HAS_BUTTONS) != 0U) {
-        postMouseButtonDiff(prevMouseButtons_, buttons, pt);
+        postMouseButtonDiff(prevMouseButtonsBits_, buttons, pt);
     }
     if ((flags & POINTER_ABS_FLAG_HAS_SCROLL) != 0U) { postScrollWheel(wheelV, wheelH); }
     return true;
@@ -843,7 +965,7 @@ bool MacHidGamepadAdapter::submitKeyboard(uint16_t hidUsage, uint16_t modifiers,
         releaseAllKeys();
         return true;
     }
-    if (!macAccessibilityGranted()) return false;
+    if (!cachedAccessibilityTrusted()) return false;
     const int32_t keyCode = satellite::hidUsageToMacKeyCode(hidUsage);
     if (keyCode < 0) return false;
     const bool keyDown = (flags & KEYBOARD_FLAG_DOWN) != 0U;
@@ -853,15 +975,16 @@ bool MacHidGamepadAdapter::submitKeyboard(uint16_t hidUsage, uint16_t modifiers,
     if (cgFlags != 0) CGEventSetFlags(ev, cgFlags);
     CGEventPost(kCGHIDEventTap, ev);
     CFRelease(ev);
-    if (hidUsage < 256U) pressedKeys_[hidUsage] = keyDown;
+    if (hidUsage < pressedKeys_.size()) {
+        pressedKeys_[hidUsage].store(keyDown, std::memory_order_relaxed);
+    }
     return true;
 }
 
 void MacHidGamepadAdapter::releaseAllKeys() {
-    const bool trusted = macAccessibilityGranted();
-    for (uint16_t usage = 0U; usage < 256U; ++usage) {
-        if (!pressedKeys_[usage]) continue;
-        pressedKeys_[usage] = false;
+    const bool trusted = cachedAccessibilityTrusted();
+    for (uint16_t usage = 0U; usage < static_cast<uint16_t>(pressedKeys_.size()); ++usage) {
+        if (!pressedKeys_[usage].exchange(false, std::memory_order_acq_rel)) continue;
         if (!trusted) continue;
         const int32_t keyCode = satellite::hidUsageToMacKeyCode(usage);
         if (keyCode < 0) continue;
@@ -873,22 +996,28 @@ void MacHidGamepadAdapter::releaseAllKeys() {
     }
 }
 
-bool MacHidGamepadAdapter::submitText(const std::string& utf8) {
-    if (utf8.empty() || !macAccessibilityGranted()) return false;
+bool MacHidGamepadAdapter::submitText(std::string_view utf8) {
+    if (utf8.empty() || !cachedAccessibilityTrusted()) return false;
     CFStringRef str =
         CFStringCreateWithBytes(kCFAllocatorDefault, reinterpret_cast<const UInt8*>(utf8.data()),
                                 static_cast<CFIndex>(utf8.size()), kCFStringEncodingUTF8, FALSE);
     if (str == nullptr) return false;
-    const CFIndex len = CFStringGetLength(str);
-    std::vector<UniChar> utf16(static_cast<size_t>(len));
-    if (len > 0) { CFStringGetCharacters(str, CFRangeMake(0, len), utf16.data()); }
+    const CFIndex totalLen = CFStringGetLength(str);
+    if (totalLen <= 0) {
+        CFRelease(str);
+        return false;
+    }
+    // Fixed stack buffer avoids heap allocation on PointerWorker / Control thread.
+    std::array<UniChar, 256> utf16{};
+    const CFIndex copyLen = std::min<CFIndex>(totalLen, static_cast<CFIndex>(utf16.size()));
+    CFStringGetCharacters(str, CFRangeMake(0, copyLen), utf16.data());
     CFRelease(str);
-    if (utf16.empty()) return false;
 
     // CGEventKeyboardSetUnicodeString handles up to 20 UTF-16 code units per event reliably.
-    size_t pos = 0;
-    while (pos < utf16.size()) {
-        const size_t chunk = std::min<size_t>(utf16.size() - pos, 20U);
+    size_t pos = 0U;
+    const auto count = static_cast<size_t>(copyLen);
+    while (pos < count) {
+        const size_t chunk = std::min<size_t>(count - pos, 20U);
         CGEventRef down = CGEventCreateKeyboardEvent(nullptr, 0, true);
         CGEventRef up = CGEventCreateKeyboardEvent(nullptr, 0, false);
         if (down != nullptr) {

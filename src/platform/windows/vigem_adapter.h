@@ -49,7 +49,7 @@ class ViGEmAdapter : public IGamepadPort {
                                uint8_t flags, int wheelV = 0, int wheelH = 0) override;
     bool submitKeyboard(uint16_t hidUsage, uint16_t modifiers, uint8_t flags) override;
     void releaseAllKeys() override;
-    bool submitText(const std::string& utf8) override;
+    bool submitText(std::string_view utf8) override;
     void refreshIdleInput() override { flushPointerInjectDiagnostic(); }
     bool supportsRelativeMouse() const override { return true; }
     bool supportsKeyboard() const override { return true; }
@@ -91,14 +91,6 @@ class ViGEmAdapter : public IGamepadPort {
 
         DS4State ds4{}; // valid only when isDS4 && plugged
 
-        // Lock-free per-serial latest-wins mailbox so Receive thread never blocks
-        // on synchronous ViGEmBus DeviceIoControl calls.
-        std::atomic<uint32_t> pendingSeq{0};
-        std::atomic<bool> dirty{false};
-        GamepadReport pendingXusb{};
-        DS4_REPORT_EX pendingDs4{};
-        bool pendingIsDs4 = false;
-
         std::atomic<bool> plugged{false};
         std::atomic<bool> isDS4{false};
         std::atomic<bool> exSupported{true};
@@ -106,17 +98,6 @@ class ViGEmAdapter : public IGamepadPort {
 
     std::atomic<HANDLE> busHandle_{INVALID_HANDLE_VALUE};
     mutable TrackedMutex busMtx_{"vigem.bus"};
-
-    // Dedicated submit worker thread offloads synchronous DeviceIoControl calls
-    // off the UDP Receive thread.
-    HANDLE submitWakeEvent_ = nullptr;
-    std::atomic<bool> submitStopping_{false};
-    std::thread submitThread_;
-    void ensureSubmitWorker();
-    void stopSubmitWorker();
-    void submitLoop();
-    void enqueueXusbSubmit(IoSlot& slot, const GamepadReport& report) noexcept;
-    void enqueueDs4Submit(IoSlot& slot) noexcept;
 
     // Slot 0 unused so indexing matches wire-level serial numbers.
     std::array<IoSlot, MAX_BACKEND_CONTROLLERS + 1> io_;

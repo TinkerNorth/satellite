@@ -53,6 +53,7 @@ class GameStreamAudioSender {
     bool openUdpSocket(const std::string& bindHost, uint16_t port);
     void closeUdpSocket();
     uint16_t boundPort() const noexcept { return boundPort_.load(std::memory_order_acquire); }
+    bool hasPeer() const noexcept { return hasPeer_.load(std::memory_order_acquire); }
 
     void setPacketSink(RawPacketSinkFn sink, void* user) noexcept {
         sinkUser_ = user;

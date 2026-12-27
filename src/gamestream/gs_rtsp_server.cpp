@@ -419,25 +419,45 @@ std::string RtspSessionHandler::handleSetup(const ParsedRtspRequest& req) const 
 }
 
 std::string RtspSessionHandler::handleAnnounce(const ParsedRtspRequest& req) {
-    RtspSessionParams next = params_;
-    if (!parseAnnounceSdp(req.body, next)) {
-        return buildResponse(400, "Bad Request", req.cseq, {});
+    RtspSessionParams next;
+    std::string sessionId;
+    {
+        std::lock_guard<TrackedMutex> lock(mutex_);
+        next = params_;
+        if (!parseAnnounceSdp(req.body, next)) {
+            return buildResponse(400, "Bad Request", req.cseq, {});
+        }
+        params_ = next;
+        sessionId = tokens_.sessionId;
     }
-    params_ = next;
-    if (mediaBridge_ != nullptr && !mediaBridge_->applyStreamParams(params_)) {
+    // Invoke media bridge completely outside mutex_ to prevent AB-BA lock inversion.
+    if (mediaBridge_ != nullptr && !mediaBridge_->applyStreamParams(next)) {
         return buildResponse(500, "Internal Server Error", req.cseq, {});
     }
-    return buildResponse(200, "OK", req.cseq, {{"Session", tokens_.sessionId}});
+    return buildResponse(200, "OK", req.cseq, {{"Session", sessionId}});
 }
 
 std::string RtspSessionHandler::handlePlay(const ParsedRtspRequest& req) {
-    if (onStreamReady_) { onStreamReady_(params_, tokens_); }
-    return buildResponse(200, "OK", req.cseq, {{"Session", tokens_.sessionId}});
+    RtspSessionParams paramsCopy;
+    RtspSetupTokens tokensCopy;
+    StreamReadyCallback readyCb;
+    {
+        std::lock_guard<TrackedMutex> lock(mutex_);
+        paramsCopy = params_;
+        tokensCopy = tokens_;
+        readyCb = onStreamReady_;
+    }
+    // Invoke onStreamReady_ completely outside mutex_ to prevent AB-BA lock inversion.
+    if (readyCb) { readyCb(paramsCopy, tokensCopy); }
+    return buildResponse(200, "OK", req.cseq, {{"Session", tokensCopy.sessionId}});
 }
 
 std::string RtspSessionHandler::handleRequest(std::string_view rawRequest) {
     const auto parsed = parseRequest(rawRequest);
     if (!parsed) { return buildResponse(400, "Bad Request", 0, {}); }
+
+    if (parsed->method == "ANNOUNCE") { return handleAnnounce(*parsed); }
+    if (parsed->method == "PLAY") { return handlePlay(*parsed); }
 
     std::lock_guard<TrackedMutex> lock(mutex_);
     if (parsed->method == "OPTIONS") {
@@ -446,8 +466,6 @@ std::string RtspSessionHandler::handleRequest(std::string_view rawRequest) {
     }
     if (parsed->method == "DESCRIBE") { return handleDescribe(*parsed); }
     if (parsed->method == "SETUP") { return handleSetup(*parsed); }
-    if (parsed->method == "ANNOUNCE") { return handleAnnounce(*parsed); }
-    if (parsed->method == "PLAY") { return handlePlay(*parsed); }
     return buildResponse(405, "Method Not Allowed", parsed->cseq, {});
 }
 

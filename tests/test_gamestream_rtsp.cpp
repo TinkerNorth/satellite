@@ -210,19 +210,24 @@ int main() {
             const std::string plain =
                 "OPTIONS rtspenc://127.0.0.1:48010 RTSP/1.0\r\nCSeq: 9\r\n\r\n";
             auto sealed = RtspEncCodec::seal(launch.riKey, 1U, 'C', plain);
-            EXPECT(sealed.has_value());
+            EXPECT(sealed.has_value() && !sealed->empty());
+            if (sealed && !sealed->empty()) {
+                auto encReply = handler.handleEncryptedFrame(*sealed);
+                EXPECT(encReply.has_value());
+                if (encReply) {
+                    auto openedReply = RtspEncCodec::open(launch.riKey, 'H', *encReply);
+                    EXPECT(openedReply.has_value());
+                    if (openedReply) {
+                        EXPECT(openedReply->plaintext.find("RTSP/1.0 200 OK") == 0U);
+                        EXPECT(openedReply->plaintext.find("CSeq: 9") != std::string::npos);
+                    }
+                }
 
-            auto encReply = handler.handleEncryptedFrame(*sealed);
-            EXPECT(encReply.has_value());
-            auto openedReply = RtspEncCodec::open(launch.riKey, 'H', *encReply);
-            EXPECT(openedReply.has_value());
-            EXPECT(openedReply->plaintext.find("RTSP/1.0 200 OK") == 0U);
-            EXPECT(openedReply->plaintext.find("CSeq: 9") != std::string::npos);
-
-            // Tamper with a ciphertext byte -> GCM authentication fails!
-            auto tampered = *sealed;
-            tampered.back() ^= 0x55U;
-            EXPECT(!handler.handleEncryptedFrame(tampered).has_value());
+                // Tamper with a ciphertext byte -> GCM authentication fails!
+                auto tampered = *sealed;
+                tampered[tampered.size() - 1U] ^= 0x55U;
+                EXPECT(!handler.handleEncryptedFrame(tampered).has_value());
+            }
         }
 
         {
@@ -240,11 +245,15 @@ int main() {
             const auto encReq = RtspEncCodec::seal(
                 launch.riKey, 2U, 'C', "DESCRIBE rtspenc://127.0.0.1 RTSP/1.0\r\nCSeq: 12\r\n\r\n");
             EXPECT(encReq.has_value());
-            const auto encRespRaw = tcpRoundTripBin(port, *encReq);
-            const auto decResp = RtspEncCodec::open(launch.riKey, 'H', encRespRaw);
-            EXPECT(decResp.has_value());
-            EXPECT(decResp->plaintext.find("RTSP/1.0 200 OK") == 0U);
-            EXPECT(decResp->plaintext.find("codec=AV1") != std::string::npos);
+            if (encReq) {
+                const auto encRespRaw = tcpRoundTripBin(port, *encReq);
+                const auto decResp = RtspEncCodec::open(launch.riKey, 'H', encRespRaw);
+                EXPECT(decResp.has_value());
+                if (decResp) {
+                    EXPECT(decResp->plaintext.find("RTSP/1.0 200 OK") == 0U);
+                    EXPECT(decResp->plaintext.find("codec=AV1") != std::string::npos);
+                }
+            }
 
             server.stop();
         }

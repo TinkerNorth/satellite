@@ -23,19 +23,21 @@
 
 class HotThreadPriority {
   public:
-    HotThreadPriority() {
+    explicit HotThreadPriority(const wchar_t* mmcssTask = L"Games") {
 #ifdef _WIN32
         // MMCSS keeps the thread scheduled under load without a priority that
         // competes with the system's own interrupt work.
         DWORD taskIndex = 0;
-        task_ = AvSetMmThreadCharacteristicsW(L"Games", &taskIndex);
+        task_ =
+            AvSetMmThreadCharacteristicsW(mmcssTask != nullptr ? mmcssTask : L"Games", &taskIndex);
         if (task_ == nullptr) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 #elif defined(__APPLE__)
+        (void)mmcssTask;
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         // Request a real-time Mach time-constraint policy for sub-ms media/capture wakeups.
-        // Unprivileged processes get this cleanly on macOS when computation < constraint.
+        // Use pthread_mach_thread_np (borrowed port, never leaks a Mach send right).
         mach_timebase_info_data_t tb{};
-        if (mach_timebase_info(&tb) == KERN_SUCCESS && tb.denom != 0U) {
+        if (mach_timebase_info(&tb) == KERN_SUCCESS && tb.numer != 0U && tb.denom != 0U) {
             const auto nsToAbs = [&](uint64_t ns) noexcept -> uint32_t {
                 return static_cast<uint32_t>((ns * tb.denom) / tb.numer);
             };
@@ -44,11 +46,12 @@ class HotThreadPriority {
             policy.computation = nsToAbs(1'500'000ULL); // 1.5 ms compute budget
             policy.constraint = nsToAbs(3'000'000ULL);  // 3.0 ms deadline
             policy.preemptible = 1;
-            static_cast<void>(thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY,
-                                                reinterpret_cast<thread_policy_t>(&policy),
-                                                THREAD_TIME_CONSTRAINT_POLICY_COUNT));
+            static_cast<void>(thread_policy_set(
+                pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
+                reinterpret_cast<thread_policy_t>(&policy), THREAD_TIME_CONSTRAINT_POLICY_COUNT));
         }
 #elif defined(__linux__)
+        (void)mmcssTask;
         // Prefer SCHED_FIFO (CAP_SYS_NICE / RLIMIT_RTPRIO) with graceful fallback to
         // nice -10 so media/capture/input threads preempt heavy game CPU load.
         sched_param sp{};
@@ -57,6 +60,8 @@ class HotThreadPriority {
             const auto tid = static_cast<id_t>(::syscall(SYS_gettid));
             static_cast<void>(::setpriority(PRIO_PROCESS, tid, -10));
         }
+#else
+        (void)mmcssTask;
 #endif
     }
     ~HotThreadPriority() {

@@ -3,6 +3,7 @@
 #include "core/byte_order.h"
 #include "core/screen/gf256.h"
 #include "gamestream/gs_audio_sender.h"
+#include "gamestream/gs_rs_fec.h"
 #include "gamestream/gs_video_sender.h"
 #include "net/openssl_handles.h"
 #include "test_util.h"
@@ -65,9 +66,16 @@ void operator delete[](void* p, const std::nothrow_t&) noexcept { gsFree(p); }
 
 namespace {
 
-// Clean-room test verifier: GF(2^8) Cauchy RS erasure solver.
-bool solveCauchyErasures(size_t k, size_t total, size_t shardLen, const bool* present,
-                         uint8_t* storage, size_t stride) {
+// Clean-room test verifier: GF(2^8) (0x11D, alpha=2) systematic Vandermonde RS erasure solver.
+// Matches Moonlight / Sunshine / Apollo / Wolf clients (evaluation points x_0 = 0, x_r =
+// alpha^(r-1)).
+bool solveVandermondeErasures(size_t k, size_t total, size_t shardLen, const bool* present,
+                              uint8_t* storage, size_t stride) {
+    if (k == 0U || total < k || total > 255U) { return false; }
+    const size_t m = total - k;
+    std::vector<uint8_t> parityMat(m * k, 0U);
+    if (m > 0U && !buildVandermondeParityMatrix(k, m, parityMat.data())) { return false; }
+
     std::vector<uint8_t> haveIdx;
     std::vector<const uint8_t*> havePtr;
     for (size_t i = 0U; i < total && haveIdx.size() < k; ++i) {
@@ -86,10 +94,8 @@ bool solveCauchyErasures(size_t k, size_t total, size_t shardLen, const bool* pr
         if (idx < k) {
             mat[(r * k) + idx] = 1U;
         } else {
-            for (size_t c = 0U; c < k; ++c) {
-                mat[(r * k) + c] = satellite::screen::gfInverse(
-                    static_cast<uint8_t>(idx ^ static_cast<uint8_t>(c)));
-            }
+            const size_t pRow = size_t{idx} - k;
+            std::memcpy(mat.data() + (r * k), parityMat.data() + (pRow * k), k);
         }
     }
 
@@ -291,8 +297,8 @@ void verifyVideoRoundTripWithLoss(size_t frameSize, bool encrypted, size_t dropP
     std::vector<uint8_t> reconstructed;
     for (size_t bIdx = 0U; bIdx < blockCount; ++bIdx) {
         auto& b = blocks[bIdx];
-        EXPECT(solveCauchyErasures(b.dataShards, b.totalShards, b.shardLen, b.present.data(),
-                                   b.storage.data(), VIDEO_MAX_SHARD_PAYLOAD_BYTES));
+        EXPECT(solveVandermondeErasures(b.dataShards, b.totalShards, b.shardLen, b.present.data(),
+                                        b.storage.data(), VIDEO_MAX_SHARD_PAYLOAD_BYTES));
         for (size_t s = 0U; s < b.dataShards; ++s) {
             const uint8_t* src = b.storage.data() + (s * VIDEO_MAX_SHARD_PAYLOAD_BYTES);
             const size_t len = b.present[s] ? b.lengths[s] : b.shardLen;
@@ -363,8 +369,8 @@ void verifyAudioRoundTrip(uint32_t channels, bool encrypted) {
         }
     }
 
-    EXPECT(solveCauchyErasures(AUDIO_FEC_DATA_SHARDS, AUDIO_FEC_TOTAL_SHARDS, maxLen,
-                               present.data(), storage.data(), AUDIO_MAX_WIRE_PAYLOAD));
+    EXPECT(solveVandermondeErasures(AUDIO_FEC_DATA_SHARDS, AUDIO_FEC_TOTAL_SHARDS, maxLen,
+                                    present.data(), storage.data(), AUDIO_MAX_WIRE_PAYLOAD));
 
     // Verify recovered shards match the exact original wire bytes and decode with real libopus!
     OpusDecoder* stereoDec = nullptr;
@@ -418,6 +424,42 @@ void verifyAudioRoundTrip(uint32_t channels, bool encrypted) {
 
 int main() {
     return satellite::test::runMain("test_gamestream_media", [] {
+        {
+            TEST("Systematic Vandermonde RS(n,k) over GF(2^8) 0x11D satisfies P * V_top == V_bot");
+            // Verify AUDIO_RS_6_4_PARITY matches buildVandermondeParityMatrix(4, 2) exactly.
+            std::array<uint8_t, 8> audioP{};
+            EXPECT(buildVandermondeParityMatrix(4U, 2U, audioP.data()));
+            for (size_t r = 0U; r < 2U; ++r) {
+                for (size_t c = 0U; c < 4U; ++c) {
+                    EXPECT_EQ(audioP[(r * 4U) + c], AUDIO_RS_6_4_PARITY[r][c]);
+                }
+            }
+            // Verify algebraic identity P * V_top == V_bottom for representative video block shapes
+            // using standard Moonlight/Rizzo evaluation points x_0 = 0, x_r = alpha^(r-1).
+            for (const auto& [k, m] : std::array<std::pair<size_t, size_t>, 4>{
+                     {{4U, 2U}, {11U, 3U}, {64U, 16U}, {200U, 50U}}}) {
+                std::vector<uint8_t> pMat(m * k, 0U);
+                EXPECT(buildVandermondeParityMatrix(k, m, pMat.data()));
+                for (size_t p = 0U; p < m; ++p) {
+                    const uint8_t xp = rsEvalPoint(k + p);
+                    uint8_t xpPow = 1U;
+                    for (size_t deg = 0U; deg < k; ++deg) {
+                        uint8_t acc = 0U;
+                        for (size_t c = 0U; c < k; ++c) {
+                            const uint8_t xc = rsEvalPoint(c);
+                            uint8_t xcPow = 1U;
+                            for (size_t e = 0U; e < deg; ++e) {
+                                xcPow = satellite::screen::gfMultiply(xcPow, xc);
+                            }
+                            acc ^= satellite::screen::gfMultiply(pMat[(p * k) + c], xcPow);
+                        }
+                        EXPECT_EQ(acc, xpPow);
+                        xpPow = satellite::screen::gfMultiply(xpPow, xp);
+                    }
+                }
+            }
+        }
+
         {
             TEST("Video RTP + NV_VIDEO_PACKET + SIMD RS FEC single-block & multi-block recovery");
             // Single-block plaintext with 2 dropped data shards.
@@ -517,9 +559,11 @@ int main() {
             audio.setPacketSink(&CountOnlySink::sink, &audioSink);
 
             std::vector<uint8_t> bigFrame(320000U, 0xABU);
+            std::vector<uint8_t> smallFrame(18000U, 0x5CU);
             std::vector<float> pcm51(AUDIO_FRAME_SAMPLES_5MS * 6U, 0.1F);
 
-            // Warm up once, then prove strictly ZERO allocations across steady-state frames.
+            // Warm up once, then prove strictly ZERO allocations across steady-state frames
+            // including dynamic frame size / RS matrix recomputation and encrypted 5.1 audio.
             EXPECT(video.sendFrame(1U, 1000U, bigFrame.data(), bigFrame.size(), true) > 0U);
             EXPECT(audio.sendPcm5ms(pcm51.data(), pcm51.size()) > 0U);
 
@@ -527,8 +571,8 @@ int main() {
             {
                 NoAllocScope guard;
                 for (uint32_t i = 2U; i < 20U; ++i) {
-                    const size_t vp =
-                        video.sendFrame(i, i * 1500U, bigFrame.data(), bigFrame.size(), false);
+                    const auto& f = (i % 2U == 0U) ? bigFrame : smallFrame;
+                    const size_t vp = video.sendFrame(i, i * 1500U, f.data(), f.size(), false);
                     EXPECT(vp > 0U);
                     VideoFeedbackEvent fb;
                     fb.kind = VideoFeedbackEvent::Kind::FrameFecStatus;

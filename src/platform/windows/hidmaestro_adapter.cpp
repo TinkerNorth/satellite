@@ -642,7 +642,8 @@ bool HidMaestroAdapter::readLatestFrameSnapshot(const IoSlot& slot, uint8_t* out
     std::memcpy(outPayload, slot.latestFrame.payload, len);
     if (slot.companion) std::memcpy(outGip, slot.latestFrame.gip, hm::INPUT_GIP_LENGTH);
     const int64_t ticks = slot.latestFrame.submitTicks;
-    const uint64_t s2 = slot.latestFrame.seq.load(std::memory_order_acquire);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint64_t s2 = slot.latestFrame.seq.load(std::memory_order_relaxed);
     if (s1 != s2) return false;
     outLen = len;
     outSubmitTicks = ticks;
@@ -710,7 +711,8 @@ bool HidMaestroAdapter::drainPendingWritesWaitFree(IoSlot& slot, uint32_t ownerT
                     const int64_t nowTicks =
                         std::chrono::steady_clock::now().time_since_epoch().count();
                     const uint64_t seq = slot.latestFrame.seq.load(std::memory_order_relaxed);
-                    slot.latestFrame.seq.store(seq + 1ULL, std::memory_order_release);
+                    slot.latestFrame.seq.store(seq + 1ULL, std::memory_order_relaxed);
+                    std::atomic_thread_fence(std::memory_order_release);
                     std::memcpy(slot.latestFrame.payload, slot.payload, idleLen);
                     if (slot.companion) {
                         std::memcpy(slot.latestFrame.gip, slot.gip, hm::INPUT_GIP_LENGTH);
@@ -751,7 +753,8 @@ bool HidMaestroAdapter::packAndWrite(IoSlot& slot) {
     if (len == 0U) return false;
     const int64_t nowTicks = std::chrono::steady_clock::now().time_since_epoch().count();
     const uint64_t seq = slot.latestFrame.seq.load(std::memory_order_relaxed);
-    slot.latestFrame.seq.store(seq + 1ULL, std::memory_order_release);
+    slot.latestFrame.seq.store(seq + 1ULL, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
     std::memcpy(slot.latestFrame.payload, slot.payload, len);
     if (slot.companion) std::memcpy(slot.latestFrame.gip, slot.gip, hm::INPUT_GIP_LENGTH);
     slot.latestFrame.len = len;
@@ -1133,7 +1136,7 @@ bool HidMaestroAdapter::submitKeyboard(uint16_t hidUsage, uint16_t /*modifiers*/
 
 void HidMaestroAdapter::releaseAllKeys() { releaseAllInjectedKeys(injectedKbd_); }
 
-bool HidMaestroAdapter::submitText(const std::string& utf8) { return injectUnicodeText(utf8); }
+bool HidMaestroAdapter::submitText(std::string_view utf8) { return injectUnicodeText(utf8); }
 
 bool HidMaestroAdapter::supportsMotionForType(uint8_t controllerType) const {
     return controllerTypeHasMotion(controllerType);

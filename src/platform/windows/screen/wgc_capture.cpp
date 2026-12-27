@@ -101,14 +101,19 @@ constexpr IID IID_WgcFrameArrivedHandlerAbi = {
 constexpr IID IID_IAgileObjectAbi = {
     0x94EA2B94, 0xE9CC, 0x49E0, {0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90}};
 
-struct WgcFrameArrivedHandler final : IUnknown {
+struct IWgcFrameArrivedHandlerAbi : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Invoke(IDirect3D11CaptureFramePoolAbi* sender,
+                                             IInspectable* args) = 0;
+};
+
+struct WgcFrameArrivedHandler final : IWgcFrameArrivedHandlerAbi {
     explicit WgcFrameArrivedHandler(HANDLE wakeEvent) noexcept : wakeEvent_(wakeEvent) {}
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (ppv == nullptr) return E_POINTER;
         if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_WgcFrameArrivedHandlerAbi) ||
             IsEqualIID(riid, IID_IAgileObjectAbi)) {
-            *ppv = static_cast<IUnknown*>(this);
+            *ppv = static_cast<IWgcFrameArrivedHandlerAbi*>(this);
             AddRef();
             return S_OK;
         }
@@ -126,8 +131,8 @@ struct WgcFrameArrivedHandler final : IUnknown {
         return next;
     }
 
-    virtual HRESULT STDMETHODCALLTYPE Invoke(IDirect3D11CaptureFramePoolAbi* /*sender*/,
-                                             IInspectable* /*args*/) {
+    HRESULT STDMETHODCALLTYPE Invoke(IDirect3D11CaptureFramePoolAbi* /*sender*/,
+                                     IInspectable* /*args*/) override {
         const HANDLE ev = wakeEvent_.load(std::memory_order_acquire);
         if (ev != nullptr) SetEvent(ev);
         return S_OK;

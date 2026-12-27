@@ -2,10 +2,12 @@
 
 #include "gamestream/gs_satellite_adapter.h"
 
+#include "core/checked_io.h"
 #include "core/screen/app_table.h"
 #include "core/screen/vdisplay_mode_policy.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -17,6 +19,22 @@ namespace {
 
 constexpr uint32_t DESKTOP_GAMESTREAM_ID = 1U;
 constexpr size_t MAX_CLIPBOARD_BYTES = 65536U;
+constexpr int64_t PING_REPOLL_INTERVAL_MS = 500;
+
+int64_t steadyNowMs() noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+bool shouldPollPeerPing(bool hasPeer, std::atomic<int64_t>& lastPollMs) noexcept {
+    if (!hasPeer) { return true; }
+    const int64_t nowMs = steadyNowMs();
+    const int64_t prevMs = lastPollMs.load(std::memory_order_relaxed);
+    if (nowMs - prevMs < PING_REPOLL_INTERVAL_MS) { return false; }
+    lastPollMs.store(nowMs, std::memory_order_relaxed);
+    return true;
+}
 
 uint32_t fnv1a32(std::string_view s) noexcept {
     uint32_t h = 2166136261U;
@@ -292,6 +310,7 @@ GameStreamSatelliteAdapter::GameStreamSatelliteAdapter(GameStreamSatelliteOption
     }
     for (auto& p : slotPlugPending_) { p.store(false, std::memory_order_relaxed); }
     for (auto& m : serialToSlot_) { m.store(0xFFU, std::memory_order_relaxed); }
+    for (auto& seq : pendingGamepadSeq_) { seq.store(0U, std::memory_order_relaxed); }
     for (auto& g : hasPendingGamepad_) { g.store(false, std::memory_order_relaxed); }
 
     feedbackCallbacks_.user = this;
@@ -305,16 +324,19 @@ GameStreamSatelliteAdapter::~GameStreamSatelliteAdapter() {
     try {
         stop();
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "gamestream: shutdown error: %s\n", e.what());
-    } catch (...) { std::fprintf(stderr, "gamestream: shutdown error\n"); }
+        satellite::io::stderrWritten(
+            std::fprintf(stderr, "gamestream: shutdown error: %s\n", e.what()));
+    } catch (...) {
+        satellite::io::stderrWritten(std::fprintf(stderr, "gamestream: shutdown error\n"));
+    }
 }
 
 void GameStreamSatelliteAdapter::note(LogLevel level, const std::string& message) const {
     if (log_ != nullptr) { log_->logMsg(level, "gamestream", message); }
 }
 
-HostIdentity GameStreamSatelliteAdapter::buildLiveIdentityLocked(uint16_t httpPort,
-                                                                 bool allowDoubleRefresh) const {
+HostIdentity GameStreamSatelliteAdapter::buildLiveIdentity(uint16_t httpPort,
+                                                           bool allowDoubleRefresh) const {
     HostIdentity id = makeHostOptions(options_).identity;
     if (options_.refreshIdentity) { options_.refreshIdentity(id); }
 
@@ -359,35 +381,50 @@ HostIdentity GameStreamSatelliteAdapter::buildLiveIdentityLocked(uint16_t httpPo
 }
 
 bool GameStreamSatelliteAdapter::start(uint16_t httpPort, bool allowDoubleRefresh) {
-    std::lock_guard<TrackedMutex> lock(stateMutex_);
-
     const uint16_t targetHttp =
         options_.useEphemeralPortsForTest ? 0U : (httpPort != 0U ? httpPort : DEFAULT_HTTP_PORT);
-    const bool portsChanged = host_.isEnabled() && !options_.useEphemeralPortsForTest &&
-                              targetHttp != configuredHttpPort_;
+    // Probe screen overview & refresh network identity outside stateMutex_ to avoid lock nesting.
+    const HostIdentity id = buildLiveIdentity(targetHttp, allowDoubleRefresh);
+    bool portsChanged = false;
+    {
+        std::lock_guard<TrackedMutex> lock(stateMutex_);
+        portsChanged = host_.isEnabled() && !options_.useEphemeralPortsForTest &&
+                       targetHttp != configuredHttpPort_;
+        configuredHttpPort_ = targetHttp;
+        configuredHttpsPort_ = deriveHttpsPort(targetHttp);
+        allowDoubleRefresh_.store(allowDoubleRefresh, std::memory_order_release);
+    }
 
-    configuredHttpPort_ = targetHttp;
-    configuredHttpsPort_ = deriveHttpsPort(targetHttp);
-    allowDoubleRefresh_.store(allowDoubleRefresh, std::memory_order_release);
-
-    const HostIdentity id = buildLiveIdentityLocked(targetHttp, allowDoubleRefresh);
+    // Perform network socket teardown/bind & thread starts outside stateMutex_.
     if (portsChanged) { host_.setEnabled(false); }
     host_.updateHostIdentity(id);
 
     if (!host_.start()) {
-        lastError_ = "failed to initialize GameStream trust store";
-        note(LogLevel::ERR, lastError_);
+        const std::string err = "failed to initialize GameStream trust store";
+        {
+            std::lock_guard<TrackedMutex> lock(stateMutex_);
+            lastError_ = err;
+        }
+        note(LogLevel::ERR, err);
         return false;
     }
 
     startPlugWorker();
     if (!host_.setEnabled(true)) {
-        lastError_ = "failed to bind GameStream listeners on port " + std::to_string(targetHttp);
-        note(LogLevel::ERR, lastError_);
+        const std::string err =
+            "failed to bind GameStream listeners on port " + std::to_string(targetHttp);
+        {
+            std::lock_guard<TrackedMutex> lock(stateMutex_);
+            lastError_ = err;
+        }
+        note(LogLevel::ERR, err);
         return false;
     }
 
-    lastError_.clear();
+    {
+        std::lock_guard<TrackedMutex> lock(stateMutex_);
+        lastError_.clear();
+    }
     note(LogLevel::INFO, "GameStream host listening on HTTP " + std::to_string(host_.httpPort()) +
                              " / HTTPS " + std::to_string(host_.httpsPort()) + " / RTSP " +
                              std::to_string(host_.rtspPort()));
@@ -395,12 +432,13 @@ bool GameStreamSatelliteAdapter::start(uint16_t httpPort, bool allowDoubleRefres
 }
 
 void GameStreamSatelliteAdapter::stop() {
-    std::lock_guard<TrackedMutex> lock(stateMutex_);
+    streamingReady_.store(false, std::memory_order_seq_cst);
+    activeAppId_.store(0U, std::memory_order_release);
     const bool wasRunning = host_.isEnabled();
+    // Perform all host/media teardown and thread joins strictly outside stateMutex_.
     host_.setEnabled(false);
     host_.stop();
     if (screen_ != nullptr) { screen_->stopExternalMedia(); }
-    activeAppId_.store(0U, std::memory_order_release);
     stopPlugWorker();
     releaseAllVirtualControllers();
     sessions_.gamepadBackend().releaseAllKeys();
@@ -409,6 +447,7 @@ void GameStreamSatelliteAdapter::stop() {
 }
 
 satellite::GameStreamStatus GameStreamSatelliteAdapter::status() const {
+    const auto pairedCount = static_cast<uint32_t>(host_.clients().size());
     std::lock_guard<TrackedMutex> lock(stateMutex_);
     satellite::GameStreamStatus st;
     st.compiled = true;
@@ -417,7 +456,7 @@ satellite::GameStreamStatus GameStreamSatelliteAdapter::status() const {
     st.running = running;
     st.httpPort = running ? host_.httpPort() : configuredHttpPort_;
     st.httpsPort = running ? host_.httpsPort() : configuredHttpsPort_;
-    st.pairedClients = static_cast<uint32_t>(host_.clients().size());
+    st.pairedClients = pairedCount;
     st.activeSessions =
         (host_.hasActiveSession() || activeAppId_.load(std::memory_order_acquire) != 0U) ? 1U : 0U;
     st.lastError = lastError_;
@@ -497,9 +536,10 @@ std::vector<uint8_t> GameStreamSatelliteAdapter::getAppAssetPng(uint32_t appId) 
 // ── IGameStreamMediaBridge + IExternalMediaSink ──────────────────────────────
 screen::ExternalMediaRequest
 GameStreamSatelliteAdapter::buildExternalRequestLocked(const LaunchRequest& launch,
-                                                       const RtspSessionParams* rtsp) const {
+                                                       const RtspSessionParams* rtsp,
+                                                       const std::string& resolvedAppId) const {
     screen::ExternalMediaRequest req;
-    req.appId = resolveAppIdString(launch.appId);
+    req.appId = resolvedAppId;
     req.clientIdentitySlot = screen::deriveClientIdentitySlot("gamestream", launch.clientUuid);
     req.matchClientMode = true;
 
@@ -553,7 +593,12 @@ GameStreamSatelliteAdapter::buildExternalRequestLocked(const LaunchRequest& laun
 }
 
 bool GameStreamSatelliteAdapter::startSession(const LaunchRequest& request) {
-    screen::ExternalMediaRequest extReq;
+    // Stop any previous capture before preparing the new session. Capture/audio
+    // starts only after RTSP PLAY finishes configuring VideoSender & AudioSender.
+    streamingReady_.store(false, std::memory_order_seq_cst);
+    if (screen_ != nullptr) { screen_->stopExternalMedia(); }
+
+    const std::string appIdStr = resolveAppIdString(request.appId);
     {
         std::lock_guard<TrackedMutex> lock(stateMutex_);
         activeLaunch_ = request;
@@ -562,13 +607,26 @@ bool GameStreamSatelliteAdapter::startSession(const LaunchRequest& request) {
         activeAppId_.store(request.appId, std::memory_order_release);
         activeFps_.store(std::max<uint32_t>(request.fps, 1U), std::memory_order_release);
         videoFrameCounter_.store(0U, std::memory_order_release);
-        extReq = buildExternalRequestLocked(request, nullptr);
     }
-    if (screen_ != nullptr) { return screen_->startExternalMedia(extReq, this); }
+    if (screen_ != nullptr) { screen_->launchExternalApp(appIdStr); }
     return true;
 }
 
 bool GameStreamSatelliteAdapter::applyStreamParams(const RtspSessionParams& params) {
+    std::lock_guard<TrackedMutex> lock(stateMutex_);
+    activeRtsp_ = params;
+    hasRtspParams_ = true;
+    if (params.maxFps > 0U) { activeFps_.store(params.maxFps, std::memory_order_release); }
+    return true;
+}
+
+void GameStreamSatelliteAdapter::stopMediaCapture() {
+    streamingReady_.store(false, std::memory_order_seq_cst);
+    if (screen_ != nullptr) { screen_->stopExternalMedia(); }
+}
+
+bool GameStreamSatelliteAdapter::beginStreaming(const RtspSessionParams& params) {
+    const std::string appIdStr = resolveAppIdString(activeAppId_.load(std::memory_order_acquire));
     screen::ExternalMediaRequest extReq;
     bool hdrEnabled = false;
     {
@@ -576,9 +634,12 @@ bool GameStreamSatelliteAdapter::applyStreamParams(const RtspSessionParams& para
         activeRtsp_ = params;
         hasRtspParams_ = true;
         if (params.maxFps > 0U) { activeFps_.store(params.maxFps, std::memory_order_release); }
-        extReq = buildExternalRequestLocked(activeLaunch_, &activeRtsp_);
+        extReq = buildExternalRequestLocked(activeLaunch_, &activeRtsp_, appIdStr);
+        extReq.launchApp = false; // App was already launched during /launch.
         hdrEnabled = extReq.video.hdr10;
     }
+    lastVideoPingPollMs_.store(0, std::memory_order_relaxed);
+    lastAudioPingPollMs_.store(0, std::memory_order_relaxed);
     if (hdrEnabled) {
         HdrMetadata meta;
         meta.maxDisplayLuminance = 1000U;
@@ -587,15 +648,13 @@ bool GameStreamSatelliteAdapter::applyStreamParams(const RtspSessionParams& para
         meta.maxFrameAverageLightLevel = 400U;
         (void)host_.pushHdrMode(true, meta);
     }
-    if (screen_ != nullptr) {
-        if (!screen_->updateExternalMedia(extReq)) {
-            return screen_->startExternalMedia(extReq, this);
-        }
-    }
+    streamingReady_.store(true, std::memory_order_seq_cst);
+    if (screen_ != nullptr) { return screen_->startExternalMedia(extReq, this); }
     return true;
 }
 
 void GameStreamSatelliteAdapter::stopSession() {
+    streamingReady_.store(false, std::memory_order_seq_cst);
     activeAppId_.store(0U, std::memory_order_release);
     if (screen_ != nullptr) { screen_->stopExternalMedia(); }
     releaseAllVirtualControllers();
@@ -636,8 +695,10 @@ void GameStreamSatelliteAdapter::onVideoFeedback(const VideoFeedbackEvent& event
 
 void GameStreamSatelliteAdapter::onExternalVideoFrame(
     const screen::EncodedPicture& picture) noexcept {
-    if (picture.annexB.empty()) { return; }
-    (void)host_.videoSender().pollClientPing();
+    if (!streamingReady_.load(std::memory_order_acquire) || picture.annexB.empty()) { return; }
+    if (shouldPollPeerPing(host_.videoSender().hasPeer(), lastVideoPingPollMs_)) {
+        (void)host_.videoSender().pollClientPing();
+    }
 
     const uint64_t seq = videoFrameCounter_.fetch_add(1U, std::memory_order_relaxed);
     const uint32_t fps = std::max<uint32_t>(activeFps_.load(std::memory_order_relaxed), 1U);
@@ -652,23 +713,29 @@ void GameStreamSatelliteAdapter::onExternalVideoFrame(
 
 void GameStreamSatelliteAdapter::onExternalAudioPcm5ms(const float* interleavedPcm,
                                                        size_t totalSamples) noexcept {
-    if (interleavedPcm == nullptr || totalSamples == 0U) { return; }
-    (void)host_.audioSender().pollClientPing();
+    if (!streamingReady_.load(std::memory_order_acquire) || interleavedPcm == nullptr ||
+        totalSamples == 0U) {
+        return;
+    }
+    if (shouldPollPeerPing(host_.audioSender().hasPeer(), lastAudioPingPollMs_)) {
+        (void)host_.audioSender().pollClientPing();
+    }
     (void)host_.sendAudioPcm5ms(interleavedPcm, totalSamples);
 }
 
 // ── Virtual controller plug worker & backend feedback thunks ─────────────────
 void GameStreamSatelliteAdapter::startPlugWorker() {
     if (plugWorker_.joinable()) { return; }
-    plugStop_.store(false, std::memory_order_release);
+    plugStop_.store(false, std::memory_order_seq_cst);
     plugWorker_ = std::thread([this] { plugWorkerLoop(); });
 }
 
 void GameStreamSatelliteAdapter::stopPlugWorker() {
-    plugStop_.store(true, std::memory_order_release);
-    plugCv_.notify_all();
+    plugStop_.store(true, std::memory_order_seq_cst);
+    plugWake_.notify();
     if (plugWorker_.joinable()) { plugWorker_.join(); }
-    plugQueue_.clear();
+    PlugCmd discard;
+    while (plugQueue_.pop(discard)) {}
     for (auto& p : slotPlugPending_) { p.store(false, std::memory_order_release); }
     for (auto& g : hasPendingGamepad_) { g.store(false, std::memory_order_release); }
 }
@@ -678,37 +745,55 @@ void GameStreamSatelliteAdapter::enqueueSlotPlug(uint8_t slot, GamepadIdentity i
     slotIdentity_[slot].store(static_cast<uint8_t>(identity), std::memory_order_release);
     if (slotSerial_[slot].load(std::memory_order_acquire) != 0U) { return; }
     if (slotPlugPending_[slot].exchange(true, std::memory_order_acq_rel)) { return; }
-    if (plugQueue_.tryPush(PlugCmd{slot, identity})) {
-        plugCv_.notify_one();
+    if (plugQueue_.push(PlugCmd{slot, identity})) {
+        plugWake_.notify();
     } else {
         slotPlugPending_[slot].store(false, std::memory_order_release);
     }
 }
 
 void GameStreamSatelliteAdapter::plugWorkerLoop() {
-    while (!plugStop_.load(std::memory_order_acquire)) {
+    while (!plugStop_.load(std::memory_order_seq_cst)) {
         PlugCmd cmd;
-        while (plugQueue_.tryPop(cmd)) {
+        while (plugQueue_.pop(cmd)) {
             if (cmd.slot >= MAX_BACKEND_CONTROLLERS) { continue; }
             if (slotSerial_[cmd.slot].load(std::memory_order_acquire) == 0U &&
-                !plugStop_.load(std::memory_order_acquire)) {
+                !plugStop_.load(std::memory_order_seq_cst)) {
                 const uint32_t serial =
                     sessions_.allocateExternalController(cmd.identity, &feedbackCallbacks_);
                 if (serial != 0U && serial <= static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) {
                     serialToSlot_[serial].store(cmd.slot, std::memory_order_release);
-                    slotSerial_[cmd.slot].store(serial, std::memory_order_release);
+                    // Drain any buffered initial gamepad state BEFORE publishing slotSerial_
+                    // so onGamepad() never races on pendingGamepad_ or reorders input.
                     if (hasPendingGamepad_[cmd.slot].exchange(false, std::memory_order_acq_rel)) {
-                        (void)sessions_.gamepadBackend().submitInput(serial,
-                                                                     pendingGamepad_[cmd.slot]);
+                        InputReport snap{};
+                        bool valid = false;
+                        for (int attempt = 0; attempt < 8; ++attempt) {
+                            const uint64_t s1 =
+                                pendingGamepadSeq_[cmd.slot].load(std::memory_order_acquire);
+                            if ((s1 & 1U) != 0U) {
+                                std::this_thread::yield();
+                                continue;
+                            }
+                            snap = pendingGamepad_[cmd.slot];
+                            std::atomic_thread_fence(std::memory_order_acquire);
+                            const uint64_t s2 =
+                                pendingGamepadSeq_[cmd.slot].load(std::memory_order_relaxed);
+                            if (s1 == s2) {
+                                valid = true;
+                                break;
+                            }
+                        }
+                        if (valid) { (void)sessions_.gamepadBackend().submitInput(serial, snap); }
                     }
+                    slotSerial_[cmd.slot].store(serial, std::memory_order_release);
                 }
             }
             slotPlugPending_[cmd.slot].store(false, std::memory_order_release);
         }
 
-        std::unique_lock<std::mutex> lk(plugMtx_);
-        plugCv_.wait_for(lk, std::chrono::milliseconds(50),
-                         [this] { return plugStop_.load(std::memory_order_acquire); });
+        plugWake_.sleepUnless(
+            [this] { return plugStop_.load(std::memory_order_seq_cst) || !plugQueue_.empty(); });
     }
 }
 
@@ -810,8 +895,12 @@ void GameStreamSatelliteAdapter::onGamepad(const GamepadState& state) noexcept {
 
     const uint32_t serial = slotSerial_[state.slot].load(std::memory_order_acquire);
     if (serial == 0U) {
+        const uint64_t seq = pendingGamepadSeq_[state.slot].load(std::memory_order_relaxed);
+        pendingGamepadSeq_[state.slot].store(seq + 1U, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
         pendingGamepad_[state.slot] = report;
-        hasPendingGamepad_[state.slot].store(true, std::memory_order_release);
+        hasPendingGamepad_[state.slot].store(true, std::memory_order_relaxed);
+        pendingGamepadSeq_[state.slot].store(seq + 2U, std::memory_order_release);
         const auto id =
             static_cast<GamepadIdentity>(slotIdentity_[state.slot].load(std::memory_order_acquire));
         enqueueSlotPlug(state.slot, id);
@@ -878,12 +967,7 @@ void GameStreamSatelliteAdapter::onKeyboard(const KeyboardEvent& event) noexcept
 
 void GameStreamSatelliteAdapter::onUtf8Text(const Utf8TextEvent& event) noexcept {
     if (event.length == 0U || event.length > event.bytes.size()) { return; }
-    try {
-        const std::string text(event.bytes.data(), event.length);
-        (void)sessions_.gamepadBackend().submitText(text);
-    } catch (const std::exception& e) {
-        std::fprintf(stderr, "gamestream: utf8 text injection failed: %s\n", e.what());
-    } catch (...) { std::fprintf(stderr, "gamestream: utf8 text injection failed\n"); }
+    (void)sessions_.gamepadBackend().submitText(std::string_view(event.bytes.data(), event.length));
 }
 
 void GameStreamSatelliteAdapter::onRelativeMouse(const RelativeMouseEvent& event) noexcept {
@@ -960,18 +1044,30 @@ void GameStreamSatelliteAdapter::onPen(const PenEvent& event) noexcept {
 }
 
 void GameStreamSatelliteAdapter::onClipboardSet(std::string_view utf8) noexcept {
-    std::lock_guard<TrackedMutex> lock(clipboardMutex_);
     const size_t n = std::min(utf8.size(), MAX_CLIPBOARD_BYTES);
-    if (n > 0U && clipboardBuf_) { std::copy_n(utf8.begin(), n, clipboardBuf_.get()); }
+    const uint64_t seq = clipboardSeq_.load(std::memory_order_relaxed);
+    clipboardSeq_.store(seq + 1U, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    if (n > 0U && clipboardBuf_) { std::memcpy(clipboardBuf_.get(), utf8.data(), n); }
     clipboardLen_ = n;
+    clipboardSeq_.store(seq + 2U, std::memory_order_release);
 }
 
 size_t GameStreamSatelliteAdapter::readClipboard(char* outBuf, size_t maxBytes) noexcept {
-    if (outBuf == nullptr || maxBytes == 0U) { return 0U; }
-    std::lock_guard<TrackedMutex> lock(clipboardMutex_);
-    const size_t n = std::min(clipboardLen_, maxBytes);
-    if (n > 0U && clipboardBuf_) { std::memcpy(outBuf, clipboardBuf_.get(), n); }
-    return n;
+    if (outBuf == nullptr || maxBytes == 0U || !clipboardBuf_) { return 0U; }
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        const uint64_t s1 = clipboardSeq_.load(std::memory_order_acquire);
+        if ((s1 & 1U) != 0U) {
+            std::this_thread::yield();
+            continue;
+        }
+        const size_t n = std::min(clipboardLen_, maxBytes);
+        if (n > 0U) { std::memcpy(outBuf, clipboardBuf_.get(), n); }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint64_t s2 = clipboardSeq_.load(std::memory_order_relaxed);
+        if (s1 == s2) { return n; }
+    }
+    return 0U;
 }
 
 } // namespace satellite::gamestream

@@ -4,6 +4,7 @@
 #include "core/screen/display_strategy_policy.h"
 #include "core/screen/vdisplay_mode_policy.h"
 #include "core/tracked_mutex.h"
+#include "net/hot_thread_priority.h"
 #include "platform/linux/screen/nvenc_linux_encoder.h"
 #include "platform/linux/screen/openh264_linux_encoder.h"
 #include "platform/linux/screen/vaapi_encoder.h"
@@ -408,8 +409,9 @@ PictureStartResult LinuxPicturePort::start(const PictureStart& what, IPictureSin
     }
 
     activeCapture_ = capture;
-    // Pre-reserve CPU triple-buffer slots on cold start to avoid hot-path allocations.
-    if (!encSupportsDmaBuf) {
+    // Unconditionally pre-reserve CPU triple-buffer slots on cold start so even
+    // DMA-BUF encoders falling back to PipeWire SHM never allocate on the callback.
+    {
         const size_t reserveW = what.video.width > 0U ? size_t{what.video.width} : size_t{1920U};
         const size_t reserveH = what.video.height > 0U ? size_t{what.video.height} : size_t{1080U};
         const size_t reserveBytes = reserveW * reserveH * 4U;
@@ -455,6 +457,7 @@ void LinuxPicturePort::FrameSlot::releaseDmaBuf() noexcept {
 
 void LinuxPicturePort::runPipeline(IPictureSink& sink) {
     const ScopedThreadRole role(ThreadRole::ScreenPicture);
+    const HotThreadPriority hotPriority(L"Games");
     using Clock = std::chrono::steady_clock;
     bool lastBlocked = false;
     bool hasReadFrame = false;

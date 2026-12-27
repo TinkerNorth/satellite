@@ -4,6 +4,7 @@
 
 #include "core/byte_order.h"
 #include "core/screen/gf256.h"
+#include "gamestream/gs_rs_fec.h"
 #include "net/net_compat.h"
 
 #include <openssl/evp.h>
@@ -58,7 +59,9 @@ struct GameStreamVideoSender::CryptoImpl {
 GameStreamVideoSender::GameStreamVideoSender()
     : crypto_(std::make_unique<CryptoImpl>()),
       blockSlab_(
-          std::make_unique<uint8_t[]>(VIDEO_MAX_SHARDS_PER_BLOCK * VIDEO_MAX_SHARD_PAYLOAD_BYTES)) {
+          std::make_unique<uint8_t[]>(VIDEO_MAX_SHARDS_PER_BLOCK * VIDEO_MAX_SHARD_PAYLOAD_BYTES)),
+      parityMat_(
+          std::make_unique<uint8_t[]>(VIDEO_MAX_SHARDS_PER_BLOCK * VIDEO_MAX_SHARDS_PER_BLOCK)) {
     static const bool sodiumReady = (sodium_init() >= 0);
     (void)sodiumReady;
     gfMulAdd_ = screen::fastestGfKernel().multiplyAdd;
@@ -108,6 +111,18 @@ bool GameStreamVideoSender::openUdpSocket(const std::string& bindHost, uint16_t 
 
     netDisableUdpConnReset(sock);
     netSetNonBlocking(sock, true);
+
+    const int sendBufBytes = 4 * 1024 * 1024;
+    ::setsockopt(sock, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sendBufBytes),
+                 sizeof(sendBufBytes));
+    const int dscpVideo = 0x88; // AF41 video DSCP
+    ::setsockopt(sock, IPPROTO_IP, IP_TOS, reinterpret_cast<const char*>(&dscpVideo),
+                 sizeof(dscpVideo));
+#if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE) && defined(NET_SERVICE_TYPE_VI)
+    const int serviceType = NET_SERVICE_TYPE_VI;
+    ::setsockopt(sock, SOL_SOCKET, SO_NET_SERVICE_TYPE, reinterpret_cast<const char*>(&serviceType),
+                 sizeof(serviceType));
+#endif
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -198,15 +213,55 @@ bool GameStreamVideoSender::encryptShardPayload(uint16_t rtpSeq, const uint8_t* 
     return true;
 }
 
-void GameStreamVideoSender::emitPacket(const uint8_t* data, size_t len) noexcept {
-    if (sinkFn_ != nullptr) { sinkFn_(sinkUser_, data, len); }
-    const auto fd = udpSock_.load(std::memory_order_acquire);
-    if (fd >= 0 && hasPeer_.load(std::memory_order_acquire)) {
-        ::sendto(static_cast<SOCKET>(fd), reinterpret_cast<const char*>(data),
-                 static_cast<int>(len), 0,
-                 reinterpret_cast<const sockaddr*>(peerAddrStorage_.data()),
-                 static_cast<socklen_t>(peerAddrLen_));
+void GameStreamVideoSender::ensureParityMatrix(size_t dataShards, size_t parityShards) noexcept {
+    if (parityShards == 0U || dataShards == 0U) { return; }
+    if (cachedParityK_ == dataShards && cachedParityM_ == parityShards) { return; }
+    if (buildVandermondeParityMatrix(dataShards, parityShards, parityMat_.get())) {
+        cachedParityK_ = dataShards;
+        cachedParityM_ = parityShards;
     }
+}
+
+void GameStreamVideoSender::flushPacketBatch() noexcept {
+    const size_t count = txBatchCount_;
+    txBatchCount_ = 0U;
+    if (count == 0U) { return; }
+
+    if (sinkFn_ != nullptr) {
+        for (size_t i = 0U; i < count; ++i) {
+            sinkFn_(sinkUser_, txBatchBuf_[i].data(), txBatchLen_[i]);
+        }
+    }
+
+    const auto fd = udpSock_.load(std::memory_order_acquire);
+    if (fd < 0 || !hasPeer_.load(std::memory_order_acquire)) { return; }
+
+#ifdef __linux__
+    std::array<mmsghdr, TX_BATCH_CAPACITY> msgs{};
+    std::array<iovec, TX_BATCH_CAPACITY> iovs{};
+    for (size_t i = 0U; i < count; ++i) {
+        iovs[i].iov_base = txBatchBuf_[i].data();
+        iovs[i].iov_len = txBatchLen_[i];
+        msgs[i].msg_hdr.msg_name = peerAddrStorage_.data();
+        msgs[i].msg_hdr.msg_namelen = static_cast<socklen_t>(peerAddrLen_);
+        msgs[i].msg_hdr.msg_iov = &iovs[i];
+        msgs[i].msg_hdr.msg_iovlen = 1U;
+    }
+    size_t offset = 0U;
+    while (offset < count) {
+        const int sent = ::sendmmsg(static_cast<int>(fd), msgs.data() + offset,
+                                    static_cast<unsigned int>(count - offset), 0);
+        if (sent <= 0) { break; }
+        offset += static_cast<size_t>(sent);
+    }
+#else
+    const auto* peerAddr = reinterpret_cast<const sockaddr*>(peerAddrStorage_.data());
+    const auto peerLen = static_cast<socklen_t>(peerAddrLen_);
+    for (size_t i = 0U; i < count; ++i) {
+        ::sendto(static_cast<SOCKET>(fd), reinterpret_cast<const char*>(txBatchBuf_[i].data()),
+                 static_cast<int>(txBatchLen_[i]), 0, peerAddr, peerLen);
+    }
+#endif
 }
 
 size_t GameStreamVideoSender::sendFrame(uint32_t frameIndex, uint32_t rtpTimestamp90k,
@@ -297,18 +352,21 @@ size_t GameStreamVideoSender::sendFrame(uint32_t frameIndex, uint32_t rtpTimesta
             dataLens[s] = static_cast<uint16_t>(copyLen);
         }
 
-        // Compute GF(2^8) Cauchy RS parity rows using Satellite's SIMD kernel.
-        // Coefficient matches Dish's VideoReassembler: gfInverse((k + parityRow) ^ dataIdx).
-        for (size_t p = 0U; p < parityShards; ++p) {
-            uint8_t* parityDst =
-                blockSlab_.get() + ((blockDataShards + p) * VIDEO_MAX_SHARD_PAYLOAD_BYTES);
-            std::memset(parityDst, 0, shardPayloadLen);
-            const auto x = static_cast<uint8_t>(blockDataShards + p);
-            for (size_t s = 0U; s < blockDataShards; ++s) {
-                const uint8_t coeff =
-                    screen::gfInverse(static_cast<uint8_t>(x ^ static_cast<uint8_t>(s)));
-                const uint8_t* dataSrc = blockSlab_.get() + (s * VIDEO_MAX_SHARD_PAYLOAD_BYTES);
-                gfMulAdd_(parityDst, dataSrc, shardPayloadLen, coeff);
+        // Compute GF(2^8) systematic Vandermonde RS parity rows (0x11D, alpha=2)
+        // matching Moonlight / Sunshine / Apollo / Wolf clients using Satellite's SIMD kernel.
+        if (parityShards > 0U) {
+            ensureParityMatrix(blockDataShards, parityShards);
+            for (size_t p = 0U; p < parityShards; ++p) {
+                uint8_t* parityDst =
+                    blockSlab_.get() + ((blockDataShards + p) * VIDEO_MAX_SHARD_PAYLOAD_BYTES);
+                std::memset(parityDst, 0, shardPayloadLen);
+                const uint8_t* row = parityMat_.get() + (p * blockDataShards);
+                for (size_t s = 0U; s < blockDataShards; ++s) {
+                    const uint8_t coeff = row[s];
+                    if (coeff == 0U) { continue; }
+                    const uint8_t* dataSrc = blockSlab_.get() + (s * VIDEO_MAX_SHARD_PAYLOAD_BYTES);
+                    gfMulAdd_(parityDst, dataSrc, shardPayloadLen, coeff);
+                }
             }
         }
 
@@ -317,20 +375,23 @@ size_t GameStreamVideoSender::sendFrame(uint32_t frameIndex, uint32_t rtpTimesta
         const size_t totalShardsInBlock = blockDataShards + parityShards;
 
         for (size_t idx = 0U; idx < totalShardsInBlock; ++idx) {
+            if (txBatchCount_ == TX_BATCH_CAPACITY) { flushPacketBatch(); }
+            uint8_t* pktBuf = txBatchBuf_[txBatchCount_].data();
+
             const uint16_t seq = rtpSeq_++;
             const bool isData = idx < blockDataShards;
             const size_t payloadBytes = isData ? size_t{dataLens[idx]} : shardPayloadLen;
             const uint8_t* shardPtr = blockSlab_.get() + (idx * VIDEO_MAX_SHARD_PAYLOAD_BYTES);
 
             // 12B RTP header + 4B reserved.
-            txPacketBuf_[0] = 0x80U; // V=2
-            txPacketBuf_[1] = (isData && b + 1U == blockCount && idx + 1U == blockDataShards)
-                                  ? 0x80U
-                                  : 0x00U; // marker on last data shard
-            writeBE16(txPacketBuf_.data() + 2, seq);
-            writeBE32(txPacketBuf_.data() + 4, rtpTimestamp90k);
-            writeBE32(txPacketBuf_.data() + 8, config_.ssrc);
-            writeBE32(txPacketBuf_.data() + 12, 0U); // reserved
+            pktBuf[0] = 0x80U; // V=2
+            pktBuf[1] = (isData && b + 1U == blockCount && idx + 1U == blockDataShards)
+                            ? 0x80U
+                            : 0x00U; // marker on last data shard
+            writeBE16(pktBuf + 2, seq);
+            writeBE32(pktBuf + 4, rtpTimestamp90k);
+            writeBE32(pktBuf + 8, config_.ssrc);
+            writeBE32(pktBuf + 12, 0U); // reserved
 
             // Build 16B NV_VIDEO_PACKET + shard payload.
             uint8_t flags = NV_FLAG_CONTAINS_PIC_DATA;
@@ -343,10 +404,9 @@ size_t GameStreamVideoSender::sendFrame(uint32_t frameIndex, uint32_t rtpTimesta
                                      (static_cast<uint32_t>(fecPct) << 4U);
 
             const size_t innerLen = NV_VIDEO_HEADER_BYTES + payloadBytes;
-            uint8_t* innerDst =
-                config_.encryptVideo
-                    ? plainShardBuf_.data()
-                    : (txPacketBuf_.data() + VIDEO_RTP_HEADER_BYTES + VIDEO_RESERVED_BYTES);
+            uint8_t* innerDst = config_.encryptVideo
+                                    ? plainShardBuf_.data()
+                                    : (pktBuf + VIDEO_RTP_HEADER_BYTES + VIDEO_RESERVED_BYTES);
 
             writeLE32(innerDst + 0, streamPacketIndex_++);
             writeLE32(innerDst + 4, frameIndex);
@@ -361,25 +421,92 @@ size_t GameStreamVideoSender::sendFrame(uint32_t frameIndex, uint32_t rtpTimesta
             if (config_.encryptVideo) {
                 size_t encLen = 0U;
                 if (!encryptShardPayload(seq, plainShardBuf_.data(), innerLen,
-                                         txPacketBuf_.data() + VIDEO_RTP_HEADER_BYTES +
-                                             VIDEO_RESERVED_BYTES,
+                                         pktBuf + VIDEO_RTP_HEADER_BYTES + VIDEO_RESERVED_BYTES,
                                          encLen)) {
                     continue;
                 }
                 wireLen = VIDEO_RTP_HEADER_BYTES + VIDEO_RESERVED_BYTES + encLen;
             }
 
-            emitPacket(txPacketBuf_.data(), wireLen);
+            txBatchLen_[txBatchCount_] = wireLen;
+            ++txBatchCount_;
             ++packetsEmitted;
         }
     }
 
+    flushPacketBatch();
     return packetsEmitted;
+}
+
+void GameStreamVideoSender::handleFrameFecStatus(const VideoFeedbackEvent& event) noexcept {
+    const uint32_t totalData = event.totalDataShards;
+    const uint32_t rcvdData = event.receivedDataShards;
+    const uint32_t rcvdTotal = rcvdData + uint32_t{event.receivedParityShards};
+    if (totalData == 0U) { return; }
+
+    if (rcvdData >= totalData && event.missingBeforeHighest == 0U) {
+        // Completely clean frame: advance confirmed LTR reference and ramp up smoothly.
+        lastConfirmedLtrFrame_.store(event.frameIndex, std::memory_order_release);
+        hasConfirmedLtrFrame_.store(true, std::memory_order_release);
+        cleanFrames_.fetch_add(1U, std::memory_order_relaxed);
+
+        const uint32_t streak = cleanStreak_.fetch_add(1U, std::memory_order_relaxed) + 1U;
+        if ((streak % CLEAN_STREAK_FOR_RAMP) == 0U) {
+            const uint32_t curBw = targetBitrateKbps_.value.load(std::memory_order_relaxed);
+            const uint32_t step = std::max<uint32_t>(250U, curBw / 20U); // +5%
+            targetBitrateKbps_.value.store(
+                clampU32(curBw + step, config_.minBitrateKbps, config_.maxBitrateKbps),
+                std::memory_order_release);
+
+            const uint8_t curFec = currentFecPercent_.load(std::memory_order_relaxed);
+            const auto floorFec = static_cast<uint8_t>(config_.baseFecPercent);
+            if (curFec > floorFec) {
+                const uint8_t eased =
+                    curFec >= floorFec + 2U ? static_cast<uint8_t>(curFec - 2U) : floorFec;
+                currentFecPercent_.store(eased, std::memory_order_release);
+            }
+        }
+        return;
+    }
+
+    if (rcvdTotal >= totalData) {
+        // Recovered via FEC: frame is intact (safe LTR anchor!), but tune ABR/FEC.
+        lastConfirmedLtrFrame_.store(event.frameIndex, std::memory_order_release);
+        hasConfirmedLtrFrame_.store(true, std::memory_order_release);
+        cleanStreak_.store(0U, std::memory_order_relaxed);
+        fecRecoveredFrames_.fetch_add(1U, std::memory_order_relaxed);
+
+        const uint32_t lostData = totalData > rcvdData ? (totalData - rcvdData) : 0U;
+        if (lostData * 20U >= totalData) { // >= 5% shard loss
+            const uint8_t curFec = currentFecPercent_.load(std::memory_order_relaxed);
+            currentFecPercent_.store(
+                static_cast<uint8_t>(std::min<uint32_t>(MAX_FEC_PERCENT, uint32_t{curFec} + 5U)),
+                std::memory_order_release);
+            const uint32_t curBw = targetBitrateKbps_.value.load(std::memory_order_relaxed);
+            targetBitrateKbps_.value.store(
+                clampU32((curBw * 90U) / 100U, config_.minBitrateKbps, config_.maxBitrateKbps),
+                std::memory_order_release);
+        }
+        return;
+    }
+
+    // Unrecoverable frame loss despite FEC -> aggressive ABR pullback + IDR.
+    cleanStreak_.store(0U, std::memory_order_relaxed);
+    unrecoverableFrames_.fetch_add(1U, std::memory_order_relaxed);
+    idrRequested_.store(true, std::memory_order_release);
+    const uint32_t curBw = targetBitrateKbps_.value.load(std::memory_order_relaxed);
+    targetBitrateKbps_.value.store(
+        clampU32((curBw * 75U) / 100U, config_.minBitrateKbps, config_.maxBitrateKbps),
+        std::memory_order_release);
+    const uint8_t curFec = currentFecPercent_.load(std::memory_order_relaxed);
+    currentFecPercent_.store(
+        static_cast<uint8_t>(std::min<uint32_t>(MAX_FEC_PERCENT, uint32_t{curFec} + 10U)),
+        std::memory_order_release);
 }
 
 void GameStreamVideoSender::onVideoFeedback(const VideoFeedbackEvent& event) noexcept {
     const auto cutBitrate = [this](uint32_t keepPercent) noexcept {
-        uint32_t cur = targetBitrateKbps_.value.load(std::memory_order_relaxed);
+        const uint32_t cur = targetBitrateKbps_.value.load(std::memory_order_relaxed);
         const uint32_t next =
             clampU32((cur * keepPercent) / 100U, config_.minBitrateKbps, config_.maxBitrateKbps);
         targetBitrateKbps_.value.store(next, std::memory_order_release);
@@ -409,56 +536,9 @@ void GameStreamVideoSender::onVideoFeedback(const VideoFeedbackEvent& event) noe
         bumpFec(5U);
         return;
 
-    case VideoFeedbackEvent::Kind::FrameFecStatus: {
-        const uint32_t totalData = event.totalDataShards;
-        const uint32_t rcvdData = event.receivedDataShards;
-        const uint32_t rcvdTotal = rcvdData + uint32_t{event.receivedParityShards};
-        if (totalData == 0U) { return; }
-
-        if (rcvdData >= totalData && event.missingBeforeHighest == 0U) {
-            // Completely clean frame: advance confirmed LTR reference and ramp up smoothly.
-            lastConfirmedLtrFrame_.store(event.frameIndex, std::memory_order_release);
-            hasConfirmedLtrFrame_.store(true, std::memory_order_release);
-            cleanFrames_.fetch_add(1U, std::memory_order_relaxed);
-
-            const uint32_t streak = cleanStreak_.fetch_add(1U, std::memory_order_relaxed) + 1U;
-            if ((streak % CLEAN_STREAK_FOR_RAMP) == 0U) {
-                const uint32_t curBw = targetBitrateKbps_.value.load(std::memory_order_relaxed);
-                const uint32_t step = std::max<uint32_t>(250U, curBw / 20U); // +5%
-                targetBitrateKbps_.value.store(
-                    clampU32(curBw + step, config_.minBitrateKbps, config_.maxBitrateKbps),
-                    std::memory_order_release);
-
-                const uint8_t curFec = currentFecPercent_.load(std::memory_order_relaxed);
-                const auto floorFec = static_cast<uint8_t>(config_.baseFecPercent);
-                if (curFec > floorFec) {
-                    const uint8_t eased =
-                        curFec >= floorFec + 2U ? static_cast<uint8_t>(curFec - 2U) : floorFec;
-                    currentFecPercent_.store(eased, std::memory_order_release);
-                }
-            }
-        } else if (rcvdTotal >= totalData) {
-            // Recovered via FEC: frame is intact (safe LTR anchor!), but tune ABR/FEC.
-            lastConfirmedLtrFrame_.store(event.frameIndex, std::memory_order_release);
-            hasConfirmedLtrFrame_.store(true, std::memory_order_release);
-            cleanStreak_.store(0U, std::memory_order_relaxed);
-            fecRecoveredFrames_.fetch_add(1U, std::memory_order_relaxed);
-
-            const uint32_t lostData = totalData > rcvdData ? (totalData - rcvdData) : 0U;
-            if (lostData * 20U >= totalData) { // >= 5% shard loss
-                bumpFec(5U);
-                cutBitrate(90U);
-            }
-        } else {
-            // Unrecoverable frame loss despite FEC -> aggressive ABR pullback + IDR.
-            cleanStreak_.store(0U, std::memory_order_relaxed);
-            unrecoverableFrames_.fetch_add(1U, std::memory_order_relaxed);
-            idrRequested_.store(true, std::memory_order_release);
-            cutBitrate(75U);
-            bumpFec(10U);
-        }
+    case VideoFeedbackEvent::Kind::FrameFecStatus:
+        handleFrameFecStatus(event);
         return;
-    }
     }
 }
 

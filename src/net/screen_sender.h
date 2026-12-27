@@ -64,6 +64,7 @@ class ScreenSender {
     void sendProbe(ScreenLane& lane, const MediaAddress& to, uint16_t probeId,
                    size_t datagramBytes) noexcept;
     void sendSound(ScreenLane& lane) noexcept;
+    void sendCursor(ScreenLane& lane) noexcept;
     void sendCastDtls(CastLane& lane) noexcept;
     void sendCastSr(CastLane& lane, net::SrtpSession& sealer, const MediaAddress& to,
                     uint64_t nowUs) noexcept;
@@ -82,7 +83,7 @@ class ScreenSender {
     void sendFrame(ScreenLane& lane, LanePicture& picture, const PictureRing::Cell& cell) noexcept;
     void finishFlight(ScreenLane& lane, LanePicture& picture, const PictureRing::Cell& cell,
                       const ShardPlan& plan, uint32_t parityShards, uint64_t startUs,
-                      uint64_t lastPacketNumber, uint64_t paceBps) noexcept;
+                      uint64_t orderedUs, uint64_t lastPacketNumber, uint64_t paceBps) noexcept;
     void sendShard(ScreenLane& lane, const Flight& flight, uint32_t shard) noexcept;
     void sendShardRange(ScreenLane& lane, const Flight& flight, uint32_t firstShard,
                         uint32_t endShard, uint64_t& lastPacketNumber, uint64_t* bytesSent,

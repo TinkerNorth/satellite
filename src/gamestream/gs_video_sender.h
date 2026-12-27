@@ -77,6 +77,7 @@ class GameStreamVideoSender {
     bool openUdpSocket(const std::string& bindHost, uint16_t port);
     void closeUdpSocket();
     uint16_t boundPort() const noexcept { return boundPort_.load(std::memory_order_acquire); }
+    bool hasPeer() const noexcept { return hasPeer_.load(std::memory_order_acquire); }
 
     // Registers an optional direct packet sink (used for deterministic tests or
     // custom transport injection without touching sockets).
@@ -111,7 +112,11 @@ class GameStreamVideoSender {
   private:
     bool encryptShardPayload(uint16_t rtpSeq, const uint8_t* plain, size_t plainLen, uint8_t* out,
                              size_t& outLen) noexcept;
-    void emitPacket(const uint8_t* data, size_t len) noexcept;
+    void ensureParityMatrix(size_t dataShards, size_t parityShards) noexcept;
+    void handleFrameFecStatus(const VideoFeedbackEvent& event) noexcept;
+    void flushPacketBatch() noexcept;
+
+    static constexpr size_t TX_BATCH_CAPACITY = 32U;
 
     struct CryptoImpl;
     std::unique_ptr<CryptoImpl> crypto_;
@@ -121,10 +126,16 @@ class GameStreamVideoSender {
     std::array<char, 16> expectedPing_{};
     size_t expectedPingLen_ = 0U;
 
-    // Pre-allocated single-block slab (255 x 1440 = 367,200 B) + TX scratch buffers.
+    // Pre-allocated single-block slab (255 x 1440 = 367,200 B), cached Vandermonde
+    // parity matrix (max 255 x 255), and batch TX buffers (zero steady-state allocs).
     std::unique_ptr<uint8_t[]> blockSlab_;
+    std::unique_ptr<uint8_t[]> parityMat_;
+    size_t cachedParityK_ = 0U;
+    size_t cachedParityM_ = 0U;
     std::array<uint8_t, 2048> plainShardBuf_{};
-    std::array<uint8_t, 2048> txPacketBuf_{};
+    std::array<std::array<uint8_t, 2048>, TX_BATCH_CAPACITY> txBatchBuf_{};
+    std::array<size_t, TX_BATCH_CAPACITY> txBatchLen_{};
+    size_t txBatchCount_ = 0U;
 
     uint16_t rtpSeq_ = 0U;
     uint32_t streamPacketIndex_ = 0U;

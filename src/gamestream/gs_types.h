@@ -446,6 +446,11 @@ class IGameStreamMediaBridge {
     virtual ~IGameStreamMediaBridge() = default;
     virtual bool startSession(const LaunchRequest& request) = 0;
     virtual bool applyStreamParams(const RtspSessionParams& params) = 0;
+    // Stops active capture/sound pipelines before reconfiguring video/audio senders.
+    virtual void stopMediaCapture() {}
+    // Starts capture/encode & 5 ms audio streaming once RTSP PLAY finishes
+    // configuring video, audio, and control senders.
+    virtual bool beginStreaming(const RtspSessionParams& /*params*/) { return true; }
     virtual void stopSession() = 0;
     virtual uint32_t currentAppId() const = 0;
     // Hot-path callback invoked from the zero-lock control receive loop.

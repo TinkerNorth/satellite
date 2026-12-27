@@ -4,6 +4,7 @@
 
 #include "core/byte_order.h"
 #include "core/screen/gf256.h"
+#include "gamestream/gs_rs_fec.h"
 #include "net/net_compat.h"
 
 #include <openssl/evp.h>
@@ -106,8 +107,15 @@ struct GameStreamAudioSender::CodecCryptoImpl {
     bool bindKey(const std::array<uint8_t, 16>& k, uint32_t id) noexcept {
         key = k;
         riKeyId = id;
-        keyReady = (cbcCtx != nullptr);
-        return keyReady;
+        keyReady = false;
+        if (cbcCtx == nullptr) { return false; }
+        // Bind AES-128-CBC cipher and key schedule ONCE so hot-path encryption
+        // only supplies the 16-byte IV with zero OpenSSL 3 heap allocations.
+        if (EVP_EncryptInit_ex(cbcCtx, EVP_aes_128_cbc(), nullptr, key.data(), nullptr) != 1) {
+            return false;
+        }
+        keyReady = true;
+        return true;
     }
 };
 
@@ -151,6 +159,21 @@ bool GameStreamAudioSender::openUdpSocket(const std::string& bindHost, uint16_t 
     if (sock == INVALID_SOCKET) { return false; }
     netDisableUdpConnReset(sock);
     netSetNonBlocking(sock, true);
+
+    // Tune UDP socket for 5 ms real-time audio: 256 KB send buffer + DSCP EF voice class.
+    const int sndBuf = 256 * 1024;
+    (void)::setsockopt(sock, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndBuf),
+                       sizeof(sndBuf));
+#ifndef _WIN32
+    const int tosAudio = 0xB8; // DSCP EF (46) << 2
+    (void)::setsockopt(sock, IPPROTO_IP, IP_TOS, reinterpret_cast<const char*>(&tosAudio),
+                       sizeof(tosAudio));
+#endif
+#if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE) && defined(NET_SERVICE_TYPE_VO)
+    const int svcType = NET_SERVICE_TYPE_VO;
+    (void)::setsockopt(sock, SOL_SOCKET, SO_NET_SERVICE_TYPE,
+                       reinterpret_cast<const char*>(&svcType), sizeof(svcType));
+#endif
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -220,8 +243,7 @@ bool GameStreamAudioSender::encryptAudioCbc(uint16_t rtpSeq, const uint8_t* plai
     std::array<uint8_t, 16> iv{};
     writeBE32(iv.data(), impl_->riKeyId + static_cast<uint32_t>(rtpSeq));
 
-    if (EVP_EncryptInit_ex(impl_->cbcCtx, EVP_aes_128_cbc(), nullptr, impl_->key.data(),
-                           iv.data()) != 1) {
+    if (EVP_EncryptInit_ex(impl_->cbcCtx, nullptr, nullptr, nullptr, iv.data()) != 1) {
         return false;
     }
     int out1 = 0;
@@ -253,10 +275,9 @@ size_t GameStreamAudioSender::emitFecParityPair() noexcept {
     for (size_t p = 0U; p < AUDIO_FEC_PARITY_SHARDS; ++p) {
         uint8_t* parityDst = fecSlab_[AUDIO_FEC_DATA_SHARDS + p].data();
         std::memset(parityDst, 0, shardLen);
-        const auto x = static_cast<uint8_t>(AUDIO_FEC_DATA_SHARDS + p);
         for (size_t s = 0U; s < AUDIO_FEC_DATA_SHARDS; ++s) {
-            const uint8_t coeff =
-                screen::gfInverse(static_cast<uint8_t>(x ^ static_cast<uint8_t>(s)));
+            const uint8_t coeff = AUDIO_RS_6_4_PARITY[p][s];
+            if (coeff == 0U) { continue; }
             gfMulAdd_(parityDst, fecSlab_[s].data(), shardLen, coeff);
         }
 

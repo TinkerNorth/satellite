@@ -89,21 +89,35 @@ bool HardwareCursorChannel::copySoftwareOverlay(DriverCursorOverlay& out,
         const uint64_t s1 = overlayState_->seq.load(std::memory_order_acquire);
         if ((s1 & 1ULL) != 0ULL) continue;
         const DriverCursorOverlay& src = overlayState_->slot;
-        out.visible = src.visible;
-        out.kind = src.kind;
-        out.x = src.x;
-        out.y = src.y;
-        out.width = src.width;
-        out.height = src.height;
-        out.pitch = src.pitch;
-        out.shapeGen = src.shapeGen;
-        out.shapeLen = src.shapeLen;
-        const bool copyShape = (inOutShapeGen != src.shapeGen);
-        if (copyShape && src.shapeLen > 0U && src.shapeLen <= out.shapeBytes.size()) {
-            std::memcpy(out.shapeBytes.data(), src.shapeBytes.data(), src.shapeLen);
+        DriverCursorOverlay& scratch = overlayState_->readerScratch;
+        scratch.visible = src.visible;
+        scratch.kind = src.kind;
+        scratch.x = src.x;
+        scratch.y = src.y;
+        scratch.width = src.width;
+        scratch.height = src.height;
+        scratch.pitch = src.pitch;
+        scratch.shapeGen = src.shapeGen;
+        scratch.shapeLen = src.shapeLen;
+        const bool copyShape = (inOutShapeGen != scratch.shapeGen);
+        if (copyShape && scratch.shapeLen > 0U && scratch.shapeLen <= scratch.shapeBytes.size()) {
+            std::memcpy(scratch.shapeBytes.data(), src.shapeBytes.data(), scratch.shapeLen);
         }
-        const uint64_t s2 = overlayState_->seq.load(std::memory_order_acquire);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint64_t s2 = overlayState_->seq.load(std::memory_order_relaxed);
         if (s1 == s2) {
+            out.visible = scratch.visible;
+            out.kind = scratch.kind;
+            out.x = scratch.x;
+            out.y = scratch.y;
+            out.width = scratch.width;
+            out.height = scratch.height;
+            out.pitch = scratch.pitch;
+            out.shapeGen = scratch.shapeGen;
+            out.shapeLen = scratch.shapeLen;
+            if (copyShape && scratch.shapeLen > 0U && scratch.shapeLen <= out.shapeBytes.size()) {
+                std::memcpy(out.shapeBytes.data(), scratch.shapeBytes.data(), scratch.shapeLen);
+            }
             if (copyShape) inOutShapeGen = out.shapeGen;
             return copyShape;
         }
@@ -166,7 +180,8 @@ void HardwareCursorChannel::cursorLoop() {
         // DeviceContext::cursorDirtyEvent without touching ctx_->swapChain.
         if (overlayState_) {
             const uint64_t seq = overlayState_->seq.load(std::memory_order_relaxed);
-            overlayState_->seq.store(seq + 1ULL, std::memory_order_release);
+            overlayState_->seq.store(seq + 1ULL, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_release);
             DriverCursorOverlay& dst = overlayState_->slot;
             dst.visible = queryOut.IsCursorVisible != FALSE;
             dst.x = queryOut.X;
@@ -177,8 +192,8 @@ void HardwareCursorChannel::cursorLoop() {
                 dst.height = queryOut.CursorShapeInfo.Height;
                 dst.pitch = queryOut.CursorShapeInfo.Pitch;
                 dst.shapeGen = shapeGen;
-                dst.shapeLen = static_cast<uint32_t>(
-                    std::min<size_t>(copyBytes, dst.shapeBytes.size()));
+                dst.shapeLen =
+                    static_cast<uint32_t>(std::min<size_t>(copyBytes, dst.shapeBytes.size()));
                 if (dst.shapeLen > 0U) {
                     std::memcpy(dst.shapeBytes.data(), queryShapeBuf_.data(), dst.shapeLen);
                 }

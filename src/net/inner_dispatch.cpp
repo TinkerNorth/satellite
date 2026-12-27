@@ -111,7 +111,8 @@ DispatchResult dispatchInnerMessage(SessionService& svc, uint32_t token, uint16_
         if (std::memchr(chars, '\0', utf8Len) != nullptr) break;
         TextReport report;
         report.seq = seq;
-        report.utf8.assign(chars, utf8Len);
+        report.utf8Len = utf8Len;
+        std::memcpy(report.utf8.data(), chars, utf8Len);
         svc.handleTextData(token, report);
         result.handled = true;
         break;
@@ -153,9 +154,11 @@ DispatchResult dispatchInnerMessage(SessionService& svc, uint32_t token, uint16_
         if (msg.chunkTotal > CLIPBOARD_MAX_CHUNKS) break;
         if (msg.chunkTotal > 0U && msg.chunkIdx >= msg.chunkTotal) break;
         const auto dataLen = static_cast<size_t>(msgLen - CLIPBOARD_WIRE_HEADER_BYTES);
-        if (dataLen > 1400U) break;
-        msg.utf8Chunk.assign(reinterpret_cast<const char*>(payload + CLIPBOARD_WIRE_HEADER_BYTES),
-                             dataLen);
+        if (dataLen > CLIPBOARD_MAX_CHUNK_BYTES) break;
+        msg.utf8Len = static_cast<uint16_t>(dataLen);
+        if (dataLen > 0U) {
+            std::memcpy(msg.utf8Chunk.data(), payload + CLIPBOARD_WIRE_HEADER_BYTES, dataLen);
+        }
         svc.handleClipboardData(token, msg);
         result.handled = true;
         break;

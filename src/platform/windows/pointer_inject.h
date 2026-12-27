@@ -13,6 +13,7 @@
 #include <atomic>
 #include <functional>
 #include <string>
+#include <string_view>
 
 #include "core/hid_key_map.h"
 #include "core/pointer_frame.h"
@@ -267,26 +268,26 @@ inline void releaseAllInjectedKeys(InjectedKeyboardState& kbd) {
     }
 }
 
-inline bool injectUnicodeText(const std::string& utf8) {
+inline bool injectUnicodeText(std::string_view utf8) {
     if (utf8.empty()) return true;
-    const int wideLen =
-        MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    // Fixed stack scratch avoids per-packet heap allocations on PointerWorker.
+    constexpr size_t MAX_WIDE_CHUNK = 256U;
+    std::array<wchar_t, MAX_WIDE_CHUNK> wide{};
+    std::array<INPUT, MAX_WIDE_CHUNK * 2U> inputs{};
+    const int wideLen = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()),
+                                            wide.data(), static_cast<int>(wide.size()));
     if (wideLen <= 0) return false;
-    std::wstring wide(static_cast<size_t>(wideLen), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(),
-                        wideLen);
-    std::vector<INPUT> inputs;
-    inputs.reserve(wide.size() * 2U);
-    for (wchar_t ch : wide) {
+    size_t count = 0U;
+    for (int i = 0; i < wideLen; ++i) {
         INPUT down{};
         down.type = INPUT_KEYBOARD;
-        down.ki.wScan = static_cast<WORD>(ch);
+        down.ki.wScan = static_cast<WORD>(wide[static_cast<size_t>(i)]);
         down.ki.dwFlags = KEYEVENTF_UNICODE;
         INPUT up = down;
         up.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-        inputs.push_back(down);
-        inputs.push_back(up);
+        inputs[count++] = down;
+        inputs[count++] = up;
     }
-    return SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT)) ==
-           static_cast<UINT>(inputs.size());
+    return SendInput(static_cast<UINT>(count), inputs.data(), sizeof(INPUT)) ==
+           static_cast<UINT>(count);
 }

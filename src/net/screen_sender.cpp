@@ -287,8 +287,9 @@ void ScreenSender::turn(ScreenLane& lane) noexcept {
     LaneSendState& send = lane.send.get();
     obey(lane);
     apply(lane, send.life.tick(lane.clockUs(Clock::now())));
-    // Sound first: a packet is small and would otherwise wait for a whole flight.
+    // Sound and hardware cursor first: small packets that must not wait for a whole flight.
     sendSound(lane);
+    sendCursor(lane);
     if (const std::optional<RepairOrder> repair = std::exchange(send.repair, std::nullopt)) {
         sendRepair(lane, *repair);
     }
@@ -551,6 +552,19 @@ void ScreenSender::sendSound(ScreenLane& lane) noexcept {
     flush();
 }
 
+void ScreenSender::sendCursor(ScreenLane& lane) noexcept {
+    LaneSendState& send = lane.send.get();
+    const bool live = send.life.state() == LifeState::Live && send.address.proven();
+    while (const CursorPacket* pkt = lane.cursor.front()) {
+        if (live) {
+            const size_t bytes = encodeCursor(pkt->header, pkt->shapeChunk(), message());
+            if (bytes != 0) add(lane, bytes);
+        }
+        lane.cursor.release();
+    }
+    flush();
+}
+
 void ScreenSender::sendCastSound(CastLane& lane, net::SrtpSession& sealer,
                                  const MediaAddress& to) noexcept {
     CastSendState& send = lane.send.get();
@@ -667,7 +681,7 @@ void ScreenSender::continueFlight(ScreenLane& lane, LanePicture& picture) noexce
             const LaneSendState::PacedFlight done = pf;
             send.pacedFlight.reset();
             finishFlight(lane, picture, *cell, done.plan, done.parityShards, done.startUs,
-                         done.lastPacketNumber, done.paceBps);
+                         done.orderedUs, done.lastPacketNumber, done.paceBps);
             return;
         }
         pf.nextBurstAt = pf.startAt + std::chrono::microseconds(
@@ -866,8 +880,8 @@ void ScreenSender::sendShardRange(ScreenLane& lane, const Flight& flight, uint32
 
 void ScreenSender::finishFlight(ScreenLane& lane, LanePicture& picture,
                                 const PictureRing::Cell& cell, const ShardPlan& plan,
-                                uint32_t parityShards, uint64_t startUs, uint64_t lastPacketNumber,
-                                uint64_t paceBps) noexcept {
+                                uint32_t parityShards, uint64_t startUs, uint64_t orderedUs,
+                                uint64_t lastPacketNumber, uint64_t paceBps) noexcept {
     LaneSendState& send = lane.send.get();
     SentFlight sent;
     sent.frame = cell.frame;
@@ -877,7 +891,7 @@ void ScreenSender::finishFlight(ScreenLane& lane, LanePicture& picture,
     sent.firstSendUs = startUs;
     sent.lastPacketNumber = lastPacketNumber;
     sent.paceBps = paceBps;
-    send.schedule.onFrameSent(sent, cell.changed, send.orderedUs, lane.clockUs(cell.capturedAt));
+    send.schedule.onFrameSent(sent, cell.changed, orderedUs, lane.clockUs(cell.capturedAt));
     send.lastFrame = cell.frame;
     const uint64_t sentUs = lane.clockUs(Clock::now());
     send.life.onFrameSent(sentUs);
@@ -913,7 +927,8 @@ void ScreenSender::sendFrame(ScreenLane& lane, LanePicture& picture,
     lane.status.hostQueueUs.store(hostQueueUs, std::memory_order_relaxed);
     const bool keyframe = cell.refFrame == 0;
     const uint32_t flagBits = (keyframe ? bits::u32(VIDEO_FLAG_KEYFRAME) : 0U) |
-                              (cell.hdr10 ? bits::u32(VIDEO_FLAG_HDR10) : 0U);
+                              (cell.hdr10 ? bits::u32(VIDEO_FLAG_HDR10) : 0U) |
+                              (cell.chroma444 ? bits::u32(VIDEO_FLAG_CHROMA_444) : 0U);
     Flight flight{cell, planFrame(cell.size, shardLimit), 0, bits::lowByte(flagBits)};
     if (!flight.plan.valid()) {
         refuse(lane, picture, SendController::Refused::TooLarge);
@@ -928,8 +943,8 @@ void ScreenSender::sendFrame(ScreenLane& lane, LanePicture& picture,
         sendShardRange(lane, flight, 0, totalShards, lastOfFlight, nullptr,
                        /*serveBetweenBatches=*/true);
         flush();
-        finishFlight(lane, picture, cell, flight.plan, flight.parityShards, startUs, lastOfFlight,
-                     0);
+        finishFlight(lane, picture, cell, flight.plan, flight.parityShards, startUs, send.orderedUs,
+                     lastOfFlight, 0);
         return;
     }
     uint64_t bytesSent = 0;
@@ -946,6 +961,7 @@ void ScreenSender::sendFrame(ScreenLane& lane, LanePicture& picture,
     paced.bytesSent = bytesSent;
     paced.paceBps = paceBps;
     paced.startUs = startUs;
+    paced.orderedUs = send.orderedUs;
     paced.startAt = startAt;
     paced.nextBurstAt =
         startAt + std::chrono::microseconds(SendController::flightOffsetUs(bytesSent, paceBps));
@@ -1069,6 +1085,7 @@ void ScreenSender::sendRepair(ScreenLane& lane, const RepairOrder& order) noexce
     uint32_t flagBits = bits::u32(VIDEO_FLAG_REPAIR);
     if (cell->refFrame == 0) flagBits |= bits::u32(VIDEO_FLAG_KEYFRAME);
     if (cell->hdr10) flagBits |= bits::u32(VIDEO_FLAG_HDR10);
+    if (cell->chroma444) flagBits |= bits::u32(VIDEO_FLAG_CHROMA_444);
     const uint8_t flags = bits::lowByte(flagBits);
     const Flight flight{*cell, order.flight.plan, order.flight.parityShards, flags};
     uint32_t pendingRepairs = 0;

@@ -3,6 +3,8 @@
 #include "gamestream/gs_control_server.h"
 
 #include "core/byte_order.h"
+#include "core/tracked_mutex.h"
+#include "net/hot_thread_priority.h"
 #include "net/net_compat.h"
 
 #include <openssl/evp.h>
@@ -10,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <tuple>
 
 #ifndef _WIN32
 #include <poll.h>
@@ -193,9 +196,42 @@ bool ControlSession::configure(const ControlSessionConfig& config) {
     txReliableSeq_ = 1U;
     txUnreliableSeq_ = 1U;
     txEncSeq_ = 0U;
-    outboundRing_.clear();
+    OutboundMsg discard;
+    while (outboundRing_.pop(discard)) {}
 
     if (config.encryptControl) { return cipher_.setKey(config.riKey); }
+    return true;
+}
+
+void ControlSession::setPacketSink(RawPacketSinkFn sink, void* user) noexcept {
+    sinkUser_ = user;
+    sinkFn_ = sink;
+}
+
+void ControlSession::setWakeCallback(WakeFn wake, void* user) noexcept {
+    wakeUser_ = user;
+    wakeFn_.store(wake, std::memory_order_seq_cst);
+}
+
+void ControlSession::clearWakeCallback() noexcept {
+    wakeFn_.store(nullptr, std::memory_order_seq_cst);
+    while (wakeInFlight_.load(std::memory_order_seq_cst) != 0U) { std::this_thread::yield(); }
+    wakeUser_ = nullptr;
+}
+
+bool ControlSession::checkPermission(uint32_t perms, uint32_t required) noexcept {
+    if (!hasPermission(perms, required)) {
+        droppedPermInputs_.fetch_add(1U, std::memory_order_relaxed);
+        return false;
+    }
+    return true;
+}
+
+bool ControlSession::enqueueOutbound(const OutboundMsg& msg) noexcept {
+    if (!outboundRing_.push(msg)) { return false; }
+    wakeInFlight_.fetch_add(1U, std::memory_order_seq_cst);
+    if (const WakeFn fn = wakeFn_.load(std::memory_order_seq_cst); fn != nullptr) { fn(wakeUser_); }
+    wakeInFlight_.fetch_sub(1U, std::memory_order_seq_cst);
     return true;
 }
 
@@ -266,7 +302,8 @@ bool ControlSession::emitEnetFrame(uint8_t channelId, bool reliable, const uint8
         off += 8U;
     }
 
-    if (off + len > enetTxBuf_.size()) { return false; }
+    static_assert(12U + 1400U <= std::tuple_size_v<decltype(enetTxBuf_)>,
+                  "enetTxBuf_ fits max ENet header + 1400B payload");
     std::memcpy(enetTxBuf_.data() + off, payload, len);
     emitRaw(enetTxBuf_.data(), off + len);
     return true;
@@ -473,28 +510,14 @@ bool ControlSession::handlePlaintextControl(const uint8_t* data, size_t len) noe
     }
 }
 
-bool ControlSession::handleInputData(const uint8_t* body, size_t bodyLen) noexcept {
-    // Wrapper inside 0x0206: [dataSize BE u32][inputType LE u32][inputBody...]
-    if (bodyLen < 8U) { return false; }
-    const uint32_t dataSize = readBE32(body + 0);
-    if (dataSize < 4U || size_t{4U} + dataSize > bodyLen) { return false; }
-    const uint32_t inputType = readLE32(body + 4);
-    const uint8_t* p = body + 8;
-    const size_t pLen = dataSize - 4U;
-
-    const uint32_t perms = permissions_.value.load(std::memory_order_acquire);
-    const auto requirePerm = [&](uint32_t perm) noexcept -> bool {
-        if (!hasPermission(perms, perm)) {
-            droppedPermInputs_.fetch_add(1U, std::memory_order_relaxed);
-            return false;
-        }
-        return true;
-    };
-
+// Decodes Moonlight controller input messages (multi-controller state, arrival,
+// touchpad, motion sensors, and battery reports) after permission enforcement.
+bool ControlSession::handleControllerInput(uint32_t inputType, const uint8_t* p, size_t pLen,
+                                           uint32_t perms) noexcept {
     switch (inputType) {
     case INPUT_CONTROLLER_MULTI: {
         if (pLen < 26U) { return false; }
-        if (!requirePerm(PERM_CONTROLLER_INPUT)) { return true; }
+        if (!checkPermission(perms, PERM_CONTROLLER_INPUT)) { return true; }
         if (inputBridge_ != nullptr) {
             GamepadState st;
             st.slot = static_cast<uint8_t>(readLE16(p + 2) & 0x0FU);
@@ -515,7 +538,7 @@ bool ControlSession::handleInputData(const uint8_t* body, size_t bodyLen) noexce
 
     case INPUT_CONTROLLER_ARRIVAL: {
         if (pLen < 8U) { return false; }
-        if (!requirePerm(PERM_CONTROLLER_INPUT)) { return true; }
+        if (!checkPermission(perms, PERM_CONTROLLER_INPUT)) { return true; }
         if (inputBridge_ != nullptr) {
             ControllerArrivalEvent ev;
             ev.slot = p[0];
@@ -529,7 +552,7 @@ bool ControlSession::handleInputData(const uint8_t* body, size_t bodyLen) noexce
 
     case INPUT_CONTROLLER_TOUCH: {
         if (pLen < 20U) { return false; }
-        if (!requirePerm(PERM_CONTROLLER_INPUT)) { return true; }
+        if (!checkPermission(perms, PERM_CONTROLLER_INPUT)) { return true; }
         if (inputBridge_ != nullptr) {
             ControllerTouchpadEvent ev;
             ev.slot = p[0];
@@ -545,7 +568,7 @@ bool ControlSession::handleInputData(const uint8_t* body, size_t bodyLen) noexce
 
     case INPUT_CONTROLLER_MOTION: {
         if (pLen < 16U) { return false; }
-        if (!requirePerm(PERM_CONTROLLER_INPUT)) { return true; }
+        if (!checkPermission(perms, PERM_CONTROLLER_INPUT)) { return true; }
         if (inputBridge_ != nullptr) {
             ControllerMotionEvent ev;
             ev.slot = p[0];
@@ -560,7 +583,7 @@ bool ControlSession::handleInputData(const uint8_t* body, size_t bodyLen) noexce
 
     case INPUT_CONTROLLER_BATTERY: {
         if (pLen < 4U) { return false; }
-        if (!requirePerm(PERM_CONTROLLER_INPUT)) { return true; }
+        if (!checkPermission(perms, PERM_CONTROLLER_INPUT)) { return true; }
         if (inputBridge_ != nullptr) {
             ControllerBatteryEvent ev;
             ev.slot = p[0];
@@ -571,10 +594,20 @@ bool ControlSession::handleInputData(const uint8_t* body, size_t bodyLen) noexce
         return true;
     }
 
+    default:
+        return false;
+    }
+}
+
+// Decodes keyboard, UTF-8 text, and relative/absolute mouse input packets after
+// verifying per-client keyboard or mouse permissions.
+bool ControlSession::handleKeyboardMouseInput(uint32_t inputType, const uint8_t* p, size_t pLen,
+                                              uint32_t perms) noexcept {
+    switch (inputType) {
     case INPUT_KEYBOARD_DOWN:
     case INPUT_KEYBOARD_UP: {
         if (pLen < 4U) { return false; }
-        if (!requirePerm(PERM_KEYBOARD_INPUT)) { return true; }
+        if (!checkPermission(perms, PERM_KEYBOARD_INPUT)) { return true; }
         if (inputBridge_ != nullptr) {
             KeyboardEvent ev;
             ev.flags = p[0];
@@ -588,7 +621,7 @@ bool ControlSession::handleInputData(const uint8_t* body, size_t bodyLen) noexce
 
     case INPUT_UTF8_TEXT: {
         if (pLen == 0U || pLen > 64U) { return false; }
-        if (!requirePerm(PERM_KEYBOARD_INPUT)) { return true; }
+        if (!checkPermission(perms, PERM_KEYBOARD_INPUT)) { return true; }
         if (inputBridge_ != nullptr) {
             Utf8TextEvent ev;
             ev.length = static_cast<uint8_t>(pLen);
@@ -600,7 +633,7 @@ bool ControlSession::handleInputData(const uint8_t* body, size_t bodyLen) noexce
 
     case INPUT_MOUSE_MOVE_REL: {
         if (pLen < 4U) { return false; }
-        if (!requirePerm(PERM_MOUSE_INPUT)) { return true; }
+        if (!checkPermission(perms, PERM_MOUSE_INPUT)) { return true; }
         if (inputBridge_ != nullptr) {
             RelativeMouseEvent ev;
             ev.dx = readBE16s(p + 0);
@@ -612,7 +645,7 @@ bool ControlSession::handleInputData(const uint8_t* body, size_t bodyLen) noexce
 
     case INPUT_MOUSE_MOVE_ABS: {
         if (pLen < 10U) { return false; }
-        if (!requirePerm(PERM_MOUSE_INPUT)) { return true; }
+        if (!checkPermission(perms, PERM_MOUSE_INPUT)) { return true; }
         if (inputBridge_ != nullptr) {
             AbsoluteMouseEvent ev;
             ev.x = readBE16s(p + 0);
@@ -627,7 +660,7 @@ bool ControlSession::handleInputData(const uint8_t* body, size_t bodyLen) noexce
     case INPUT_MOUSE_BUTTON_DOWN:
     case INPUT_MOUSE_BUTTON_UP: {
         if (pLen < 1U) { return false; }
-        if (!requirePerm(PERM_MOUSE_INPUT)) { return true; }
+        if (!checkPermission(perms, PERM_MOUSE_INPUT)) { return true; }
         if (inputBridge_ != nullptr) {
             MouseButtonEvent ev;
             ev.button = p[0];
@@ -637,33 +670,32 @@ bool ControlSession::handleInputData(const uint8_t* body, size_t bodyLen) noexce
         return true;
     }
 
-    case INPUT_MOUSE_SCROLL: {
-        if (pLen < 2U) { return false; }
-        if (!requirePerm(PERM_MOUSE_INPUT)) { return true; }
-        if (inputBridge_ != nullptr) {
-            MouseScrollEvent ev;
-            ev.delta = readBE16s(p + 0);
-            ev.horizontal = false;
-            inputBridge_->onMouseScroll(ev);
-        }
-        return true;
-    }
-
+    case INPUT_MOUSE_SCROLL:
     case INPUT_MOUSE_HSCROLL: {
         if (pLen < 2U) { return false; }
-        if (!requirePerm(PERM_MOUSE_INPUT)) { return true; }
+        if (!checkPermission(perms, PERM_MOUSE_INPUT)) { return true; }
         if (inputBridge_ != nullptr) {
             MouseScrollEvent ev;
             ev.delta = readBE16s(p + 0);
-            ev.horizontal = true;
+            ev.horizontal = (inputType == INPUT_MOUSE_HSCROLL);
             inputBridge_->onMouseScroll(ev);
         }
         return true;
     }
 
+    default:
+        return false;
+    }
+}
+
+// Decodes multi-touch, stylus/pen, and Apollo clipboard-set input messages
+// after enforcing touch, pen, or clipboard permissions.
+bool ControlSession::handleTouchPenClipboardInput(uint32_t inputType, const uint8_t* p, size_t pLen,
+                                                  uint32_t perms) noexcept {
+    switch (inputType) {
     case INPUT_MULTI_TOUCH: {
         if (pLen < 24U) { return false; }
-        if (!requirePerm(PERM_TOUCH_INPUT)) { return true; }
+        if (!checkPermission(perms, PERM_TOUCH_INPUT)) { return true; }
         if (inputBridge_ != nullptr) {
             TouchEvent ev;
             ev.eventType = p[0];
@@ -686,7 +718,7 @@ bool ControlSession::handleInputData(const uint8_t* body, size_t bodyLen) noexce
 
     case INPUT_PEN: {
         if (pLen < 24U) { return false; }
-        if (!requirePerm(PERM_PEN_INPUT)) { return true; }
+        if (!checkPermission(perms, PERM_PEN_INPUT)) { return true; }
         if (inputBridge_ != nullptr) {
             PenEvent ev;
             ev.eventType = p[0];
@@ -705,12 +737,52 @@ bool ControlSession::handleInputData(const uint8_t* body, size_t bodyLen) noexce
     }
 
     case INPUT_CLIPBOARD_SET: {
-        if (!requirePerm(PERM_CLIPBOARD_SET)) { return true; }
+        if (!checkPermission(perms, PERM_CLIPBOARD_SET)) { return true; }
         if (inputBridge_ != nullptr && pLen > 0U) {
             inputBridge_->onClipboardSet(std::string_view(reinterpret_cast<const char*>(p), pLen));
         }
         return true;
     }
+
+    default:
+        return false;
+    }
+}
+
+// Validates the 0x0206 input envelope ([dataSize BE u32][inputType LE u32]) and
+// dispatches to the controller, keyboard/mouse, or touch/pen/clipboard decoder.
+bool ControlSession::handleInputData(const uint8_t* body, size_t bodyLen) noexcept {
+    if (bodyLen < 8U) { return false; }
+    const uint32_t dataSize = readBE32(body + 0);
+    if (dataSize < 4U || size_t{4U} + dataSize > bodyLen) { return false; }
+    const uint32_t inputType = readLE32(body + 4);
+    const uint8_t* p = body + 8;
+    const size_t pLen = dataSize - 4U;
+    const uint32_t perms = permissions_.value.load(std::memory_order_acquire);
+
+    switch (inputType) {
+    case INPUT_CONTROLLER_MULTI:
+    case INPUT_CONTROLLER_ARRIVAL:
+    case INPUT_CONTROLLER_TOUCH:
+    case INPUT_CONTROLLER_MOTION:
+    case INPUT_CONTROLLER_BATTERY:
+        return handleControllerInput(inputType, p, pLen, perms);
+
+    case INPUT_KEYBOARD_DOWN:
+    case INPUT_KEYBOARD_UP:
+    case INPUT_UTF8_TEXT:
+    case INPUT_MOUSE_MOVE_REL:
+    case INPUT_MOUSE_MOVE_ABS:
+    case INPUT_MOUSE_BUTTON_DOWN:
+    case INPUT_MOUSE_BUTTON_UP:
+    case INPUT_MOUSE_SCROLL:
+    case INPUT_MOUSE_HSCROLL:
+        return handleKeyboardMouseInput(inputType, p, pLen, perms);
+
+    case INPUT_MULTI_TOUCH:
+    case INPUT_PEN:
+    case INPUT_CLIPBOARD_SET:
+        return handleTouchPenClipboardInput(inputType, p, pLen, perms);
 
     default:
         return false;
@@ -728,7 +800,7 @@ bool ControlSession::queueRumble(const RumbleFeedback& fb) noexcept {
     writeLE16(msg.payload.data() + 8, fb.slot);
     writeLE16(msg.payload.data() + 10, fb.lowFreq);
     writeLE16(msg.payload.data() + 12, fb.highFreq);
-    return outboundRing_.tryPush(msg);
+    return enqueueOutbound(msg);
 }
 
 bool ControlSession::queueTriggerRumble(const TriggerRumbleFeedback& fb) noexcept {
@@ -741,7 +813,7 @@ bool ControlSession::queueTriggerRumble(const TriggerRumbleFeedback& fb) noexcep
     writeLE16(msg.payload.data() + 4, fb.slot);
     writeLE16(msg.payload.data() + 6, fb.leftTrigger);
     writeLE16(msg.payload.data() + 8, fb.rightTrigger);
-    return outboundRing_.tryPush(msg);
+    return enqueueOutbound(msg);
 }
 
 bool ControlSession::queueMotionEventState(const MotionStateFeedback& fb) noexcept {
@@ -754,7 +826,7 @@ bool ControlSession::queueMotionEventState(const MotionStateFeedback& fb) noexce
     writeLE16(msg.payload.data() + 4, fb.slot);
     writeLE16(msg.payload.data() + 6, fb.reportRateHz);
     msg.payload[8] = fb.motionType;
-    return outboundRing_.tryPush(msg);
+    return enqueueOutbound(msg);
 }
 
 bool ControlSession::queueRgbLed(const RgbLedFeedback& fb) noexcept {
@@ -768,7 +840,7 @@ bool ControlSession::queueRgbLed(const RgbLedFeedback& fb) noexcept {
     msg.payload[6] = fb.r;
     msg.payload[7] = fb.g;
     msg.payload[8] = fb.b;
-    return outboundRing_.tryPush(msg);
+    return enqueueOutbound(msg);
 }
 
 bool ControlSession::queueAdaptiveTriggers(const AdaptiveTriggerFeedback& fb) noexcept {
@@ -782,7 +854,7 @@ bool ControlSession::queueAdaptiveTriggers(const AdaptiveTriggerFeedback& fb) no
     msg.payload[6] = fb.eventFlags;
     std::memcpy(msg.payload.data() + 7, fb.leftBlock.data(), 11U);
     std::memcpy(msg.payload.data() + 18, fb.rightBlock.data(), 11U);
-    return outboundRing_.tryPush(msg);
+    return enqueueOutbound(msg);
 }
 
 bool ControlSession::queuePlayerLeds(const PlayerLedsFeedback& fb) noexcept {
@@ -794,7 +866,7 @@ bool ControlSession::queuePlayerLeds(const PlayerLedsFeedback& fb) noexcept {
     writeLE16(msg.payload.data() + 2, 3U);
     writeLE16(msg.payload.data() + 4, fb.slot);
     msg.payload[6] = fb.ledMask;
-    return outboundRing_.tryPush(msg);
+    return enqueueOutbound(msg);
 }
 
 bool ControlSession::queueHdrMode(bool enabled, const HdrMetadata& meta) noexcept {
@@ -814,7 +886,7 @@ bool ControlSession::queueHdrMode(bool enabled, const HdrMetadata& meta) noexcep
     writeLE16(msg.payload.data() + 23, meta.minDisplayLuminance);
     writeLE16(msg.payload.data() + 25, meta.maxContentLightLevel);
     writeLE16(msg.payload.data() + 27, meta.maxFrameAverageLightLevel);
-    return outboundRing_.tryPush(msg);
+    return enqueueOutbound(msg);
 }
 
 bool ControlSession::queueClipboardSync(std::string_view utf8) noexcept {
@@ -829,7 +901,7 @@ bool ControlSession::queueClipboardSync(std::string_view utf8) noexcept {
     writeLE16(msg.payload.data() + 0, PKT_CLIPBOARD_SYNC);
     writeLE16(msg.payload.data() + 2, static_cast<uint16_t>(utf8.size()));
     std::memcpy(msg.payload.data() + 4, utf8.data(), utf8.size());
-    return outboundRing_.tryPush(msg);
+    return enqueueOutbound(msg);
 }
 
 bool ControlSession::queueTermination(uint32_t reason) noexcept {
@@ -840,13 +912,13 @@ bool ControlSession::queueTermination(uint32_t reason) noexcept {
     writeLE16(msg.payload.data() + 0, PKT_TERMINATION);
     writeLE16(msg.payload.data() + 2, 4U);
     writeBE32(msg.payload.data() + 4, reason);
-    return outboundRing_.tryPush(msg);
+    return enqueueOutbound(msg);
 }
 
 size_t ControlSession::drainOutbound() noexcept {
     size_t sent = 0U;
     OutboundMsg msg;
-    while (outboundRing_.tryPop(msg)) {
+    while (outboundRing_.pop(msg)) {
         const uint8_t* wirePayload = msg.payload.data();
         size_t wireLen = msg.length;
         if (config_.encryptControl) {
@@ -861,13 +933,49 @@ size_t ControlSession::drainOutbound() noexcept {
     return sent;
 }
 
-// ── Live GameStreamControlServer (1 ms wake loop) ────────────────────────────
+// ── Live GameStreamControlServer (event-driven 1 ms wake loop) ───────────────
 GameStreamControlServer::GameStreamControlServer(ControlSession& session) : session_(session) {}
 
 GameStreamControlServer::~GameStreamControlServer() { stop(); }
 
 void GameStreamControlServer::udpSinkThunk(void* user, const uint8_t* data, size_t len) noexcept {
     static_cast<GameStreamControlServer*>(user)->sendToPeer(data, len);
+}
+
+void GameStreamControlServer::wakeThunk(void* user) noexcept {
+    static_cast<GameStreamControlServer*>(user)->wakeLoop();
+}
+
+void GameStreamControlServer::wakeLoop() noexcept {
+#ifdef _WIN32
+    if (void* const ev = wakeEvent_.load(std::memory_order_acquire); ev != nullptr) {
+        ::SetEvent(static_cast<HANDLE>(ev));
+    }
+#else
+    const int wfd = wakePipeWrite_.load(std::memory_order_acquire);
+    if (wfd >= 0) {
+        const uint8_t byte = 1U;
+        const ssize_t ignored = ::write(wfd, &byte, 1U);
+        (void)ignored;
+    }
+#endif
+}
+
+void GameStreamControlServer::drainPendingConfigs() {
+    ControlSessionConfig cfg;
+    while (pendingConfigs_.pop(cfg)) { (void)session_.configure(cfg); }
+}
+
+void GameStreamControlServer::enqueueConfigure(const ControlSessionConfig& config) {
+    if (!running_.load(std::memory_order_acquire)) {
+        (void)session_.configure(config);
+        return;
+    }
+    while (!pendingConfigs_.push(config)) {
+        wakeLoop();
+        std::this_thread::yield();
+    }
+    wakeLoop();
 }
 
 void GameStreamControlServer::sendToPeer(const uint8_t* data, size_t len) noexcept {
@@ -886,6 +994,18 @@ bool GameStreamControlServer::start(const std::string& bindHost, uint16_t port) 
 
     netDisableUdpConnReset(sock);
     netSetNonBlocking(sock, true);
+
+    const int sendBufBytes = 256 * 1024;
+    ::setsockopt(sock, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sendBufBytes),
+                 sizeof(sendBufBytes));
+    const int dscpControl = 0xB8; // EF low-latency control/haptics DSCP
+    ::setsockopt(sock, IPPROTO_IP, IP_TOS, reinterpret_cast<const char*>(&dscpControl),
+                 sizeof(dscpControl));
+#if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE) && defined(NET_SERVICE_TYPE_VO)
+    const int serviceType = NET_SERVICE_TYPE_VO;
+    ::setsockopt(sock, SOL_SOCKET, SO_NET_SERVICE_TYPE, reinterpret_cast<const char*>(&serviceType),
+                 sizeof(serviceType));
+#endif
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -908,10 +1028,38 @@ bool GameStreamControlServer::start(const std::string& bindHost, uint16_t port) 
         return false;
     }
 
+#ifdef _WIN32
+    HANDLE we = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    WSAEVENT se = ::WSACreateEvent();
+    if (se != WSA_INVALID_EVENT) { ::WSAEventSelect(sock, se, FD_READ); }
+    wakeEvent_.store(we, std::memory_order_release);
+    sockEvent_.store(se == WSA_INVALID_EVENT ? nullptr : se, std::memory_order_release);
+#else
+    int fds[2] = {-1, -1};
+    if (::pipe(fds) == 0) {
+        for (int fd : fds) {
+            const int fl = ::fcntl(fd, F_GETFL, 0);
+            if (fl >= 0) {
+                const uint32_t nextFl = bits::asUint32(fl) | bits::asUint32(O_NONBLOCK);
+                (void)::fcntl(fd, F_SETFL, bits::asInt32(nextFl));
+            }
+            const int fdFl = ::fcntl(fd, F_GETFD, 0);
+            if (fdFl >= 0) {
+                const uint32_t nextFdFl = bits::asUint32(fdFl) | bits::asUint32(FD_CLOEXEC);
+                (void)::fcntl(fd, F_SETFD, bits::asInt32(nextFdFl));
+            }
+        }
+        wakePipeRead_.store(fds[0], std::memory_order_release);
+        wakePipeWrite_.store(fds[1], std::memory_order_release);
+    }
+#endif
+
+    drainPendingConfigs();
     udpSock_.store(static_cast<intptr_t>(sock), std::memory_order_release);
     boundPort_.store(ntohs(bound.sin_port), std::memory_order_release);
     hasPeer_.store(false, std::memory_order_release);
     session_.setPacketSink(&GameStreamControlServer::udpSinkThunk, this);
+    session_.setWakeCallback(&GameStreamControlServer::wakeThunk, this);
 
     stopRequested_.store(false, std::memory_order_release);
     running_.store(true, std::memory_order_release);
@@ -921,32 +1069,75 @@ bool GameStreamControlServer::start(const std::string& bindHost, uint16_t port) 
 
 void GameStreamControlServer::stop() {
     stopRequested_.store(true, std::memory_order_release);
+    wakeLoop();
     if (worker_.joinable()) { worker_.join(); }
+    session_.clearWakeCallback();
     session_.setPacketSink(nullptr, nullptr);
     const auto fd = udpSock_.exchange(-1, std::memory_order_acq_rel);
     if (fd >= 0) { closesocket(static_cast<SOCKET>(fd)); }
+#ifdef _WIN32
+    if (void* const we = wakeEvent_.exchange(nullptr, std::memory_order_acq_rel); we != nullptr) {
+        ::CloseHandle(static_cast<HANDLE>(we));
+    }
+    if (void* const se = sockEvent_.exchange(nullptr, std::memory_order_acq_rel); se != nullptr) {
+        ::WSACloseEvent(static_cast<WSAEVENT>(se));
+    }
+#else
+    const int rfd = wakePipeRead_.exchange(-1, std::memory_order_acq_rel);
+    const int wfd = wakePipeWrite_.exchange(-1, std::memory_order_acq_rel);
+    if (rfd >= 0) { ::close(rfd); }
+    if (wfd >= 0) { ::close(wfd); }
+#endif
     boundPort_.store(0U, std::memory_order_release);
     hasPeer_.store(false, std::memory_order_release);
     running_.store(false, std::memory_order_release);
 }
 
 void GameStreamControlServer::runLoop() {
+    const ScopedThreadRole role(ThreadRole::GameStreamControl);
+    const HotThreadPriority hotPriority(L"Games");
+
     std::array<uint8_t, 1500> rxBuf{};
     while (!stopRequested_.load(std::memory_order_acquire)) {
+        drainPendingConfigs();
+
         const auto fd = udpSock_.load(std::memory_order_acquire);
         if (fd < 0) { break; }
 
 #ifdef _WIN32
-        WSAPOLLFD pfd{};
-        pfd.fd = static_cast<SOCKET>(fd);
-        pfd.events = POLLIN;
-        ::WSAPoll(&pfd, 1U, 1); // 1 ms wake cadence (never Sunshine's 150 ms sleep!)
+        void* const se = sockEvent_.load(std::memory_order_acquire);
+        void* const we = wakeEvent_.load(std::memory_order_acquire);
+        if (se != nullptr && we != nullptr) {
+            WSAEVENT events[2] = {static_cast<WSAEVENT>(se), static_cast<WSAEVENT>(we)};
+            ::WSAWaitForMultipleEvents(2U, events, FALSE, 1U, FALSE);
+            WSANETWORKEVENTS netEvents{};
+            ::WSAEnumNetworkEvents(static_cast<SOCKET>(fd), static_cast<WSAEVENT>(se), &netEvents);
+        } else {
+            WSAPOLLFD pfd{};
+            pfd.fd = static_cast<SOCKET>(fd);
+            pfd.events = POLLIN;
+            ::WSAPoll(&pfd, 1U, 1);
+        }
 #else
-        pollfd pfd{};
-        pfd.fd = static_cast<int>(fd);
-        pfd.events = POLLIN;
-        ::poll(&pfd, 1, 1); // 1 ms wake cadence
+        const int rfd = wakePipeRead_.load(std::memory_order_acquire);
+        pollfd pfds[2]{};
+        pfds[0].fd = static_cast<int>(fd);
+        pfds[0].events = POLLIN;
+        nfds_t nfds = 1U;
+        if (rfd >= 0) {
+            pfds[1].fd = rfd;
+            pfds[1].events = POLLIN;
+            nfds = 2U;
+        }
+        ::poll(pfds, nfds, 1); // 1 ms ceiling; instant wakeup on outbound/config push
+        if (nfds == 2U && (static_cast<unsigned int>(pfds[1].revents) &
+                           static_cast<unsigned int>(POLLIN)) != 0U) {
+            std::array<uint8_t, 64> drain{};
+            while (::read(rfd, drain.data(), drain.size()) > 0) {}
+        }
 #endif
+
+        drainPendingConfigs();
 
         // Drain all available incoming ENet datagrams without locking or allocating.
         for (;;) {

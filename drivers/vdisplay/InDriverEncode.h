@@ -42,6 +42,9 @@ struct InDriverEncodeFrame {
                                      bool hdr10, uint32_t encodeUs) noexcept;
 
     ID3D11Texture2D* surface = nullptr;
+    // True when `surface` is a transient IddCx swap-chain texture that MUST NOT
+    // be retained or cached past return (before IddCxSwapChainFinishedProcessingFrame).
+    bool transientSurface = false;
     uint32_t orderId = 0U;
     uint32_t frame = 0U;
     uint32_t refFrame = 0U;
