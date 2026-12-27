@@ -423,9 +423,12 @@ template <typename T, size_t Capacity> class SpscRing {
 
   private:
     static constexpr size_t MASK = Capacity - 1U;
-    alignas(64) std::atomic<size_t> write_{0};
-    alignas(64) std::atomic<size_t> read_{0};
-    alignas(64) std::array<T, Capacity> slots_{};
+    static constexpr size_t PAD_BYTES = 64U - sizeof(std::atomic<size_t>);
+    std::atomic<size_t> write_{0};
+    [[maybe_unused]] std::array<uint8_t, PAD_BYTES> writePad_{};
+    std::atomic<size_t> read_{0};
+    [[maybe_unused]] std::array<uint8_t, PAD_BYTES> readPad_{};
+    std::array<T, Capacity> slots_{};
 };
 
 // ── Clean Port Interfaces (bridges onto Satellite's core services) ───────────

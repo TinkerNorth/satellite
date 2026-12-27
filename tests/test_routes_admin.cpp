@@ -13,6 +13,7 @@
 // writes + autostart artifacts live there); g_webDir points at a tmp web root.
 #include "../src/adapters/controller_db_adapter.h"
 #include "../src/core/controller_db_service.h"
+#include "../src/core/gamestream_hook.h"
 #include "../src/core/json.h"
 #include "../src/core/log_writer.h"
 #include "../src/core/session_service.h"
@@ -1380,6 +1381,93 @@ int main() {
             }
 
             svc.closeSessionById(session.connectionId, "", CLOSE_REASON_KICKED, false);
+        }
+
+        // ---- GameStream host admin routes ----------------------------------------------
+        {
+            TEST("GET /api/gamestream/status, POST /api/config gamestreamHost toggle, POST "
+                 "/api/gamestream/pin");
+            struct FakeGameStreamHost final : satellite::IGameStreamHostPort {
+                bool start(uint16_t port, bool allowDouble) override {
+                    running = true;
+                    httpPort = port;
+                    httpsPort = port > 5U ? static_cast<uint16_t>(port - 5U) : uint16_t{47984U};
+                    lastDoubleRefresh = allowDouble;
+                    ++startCalls;
+                    return true;
+                }
+                void stop() override {
+                    running = false;
+                    ++stopCalls;
+                }
+                satellite::GameStreamStatus status() const override {
+                    satellite::GameStreamStatus st;
+                    st.compiled = true;
+                    st.enabled = running;
+                    st.running = running;
+                    st.httpPort = httpPort;
+                    st.httpsPort = httpsPort;
+                    return st;
+                }
+                bool submitPin(const std::string& pin) override {
+                    if (!running || pin.size() < 4U) return false;
+                    lastPin = pin;
+                    return true;
+                }
+                bool running = false;
+                uint16_t httpPort = 47989;
+                uint16_t httpsPort = 47984;
+                bool lastDoubleRefresh = true;
+                int startCalls = 0;
+                int stopCalls = 0;
+                std::string lastPin;
+            } fakeGs;
+
+            satellite::test::LoopbackServer gsServer;
+            RouteServices gsServices{svc, pins};
+            gsServices.gamestream = &fakeGs;
+            registerAdminRoutes(gsServer.server, gsServices, nullptr);
+            gsServer.start();
+            auto gsCli = gsServer.client();
+
+            auto st0 = gsCli.Get("/api/gamestream/status");
+            EXPECT(st0 && st0->status == 200);
+            if (st0) {
+                const Json j = parseJson(st0->body);
+                EXPECT_EQ(jsonBool(j, "compiled"), true);
+                EXPECT_EQ(jsonBool(j, "running"), false);
+            }
+            auto pinOff =
+                gsCli.Post("/api/gamestream/pin", R"({"pin":"1234"})", "application/json");
+            EXPECT(pinOff && pinOff->status == 400);
+
+            auto toggleOn = gsCli.Post(
+                "/api/config",
+                R"({"gamestreamHost":true,"gamestreamHttpPort":48189,"gamestreamAllowDoubleRefresh":false})",
+                "application/json");
+            EXPECT(toggleOn && toggleOn->status == 200);
+            EXPECT_EQ(fakeGs.startCalls, 1);
+            EXPECT(fakeGs.running);
+            EXPECT_EQ(fakeGs.httpPort, uint16_t{48189});
+            EXPECT(!fakeGs.lastDoubleRefresh);
+
+            auto st1 = gsCli.Get("/api/gamestream/status");
+            EXPECT(st1 && st1->status == 200);
+            if (st1) {
+                const Json j = parseJson(st1->body);
+                EXPECT_EQ(jsonBool(j, "running"), true);
+                EXPECT_EQ(jsonInt(j, "httpPort"), 48189L);
+            }
+
+            auto pinOn = gsCli.Post("/api/gamestream/pin", R"({"pin":"5678"})", "application/json");
+            EXPECT(pinOn && pinOn->status == 200);
+            EXPECT_EQ(fakeGs.lastPin, std::string("5678"));
+
+            auto toggleOff =
+                gsCli.Post("/api/config", R"({"gamestreamHost":false})", "application/json");
+            EXPECT(toggleOff && toggleOff->status == 200);
+            EXPECT_EQ(fakeGs.stopCalls, 1);
+            EXPECT(!fakeGs.running);
         }
 
         // ---- SSE endpoint presence -----------------------------------------------------

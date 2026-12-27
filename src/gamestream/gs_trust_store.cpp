@@ -16,7 +16,12 @@
 #include <fstream>
 #include <mutex>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -71,6 +76,12 @@ bool writeFileAtomic(const std::filesystem::path& path, std::string_view content
     out.flush();
     if (!out.good()) { return false; }
     out.close();
+    if (::MoveFileExW(tmp.c_str(), path.c_str(),
+                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    return true;
 #else
     const mode_t mode = ownerOnlyMode ? 0600 : 0644;
     const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, mode);
@@ -90,13 +101,13 @@ bool writeFileAtomic(const std::filesystem::path& path, std::string_view content
         std::filesystem::remove(tmp, ec);
         return false;
     }
-#endif
     std::filesystem::rename(tmp, path, ec);
     if (ec) {
         std::filesystem::remove(tmp, ec);
         return false;
     }
     return true;
+#endif
 }
 
 std::string toHexImpl(std::span<const uint8_t> data, const char* digits) {

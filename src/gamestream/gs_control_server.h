@@ -162,7 +162,8 @@ class ControlSession {
     ControlSessionConfig config_{};
     ControlCipher cipher_;
 
-    alignas(64) std::atomic<uint32_t> permissions_{PERM_ALL};
+    [[maybe_unused]] std::array<uint8_t, 64> permLinePad_{};
+    std::atomic<uint32_t> permissions_{PERM_ALL};
     std::atomic<bool> enetConnected_{false};
     std::atomic<bool> terminated_{false};
     std::atomic<uint64_t> pingCount_{0U};
@@ -212,7 +213,7 @@ class GameStreamControlServer {
     std::atomic<uint16_t> boundPort_{0};
     std::atomic<intptr_t> udpSock_{-1};
     std::atomic<bool> hasPeer_{false};
-    alignas(8) std::array<uint8_t, 32> peerAddrStorage_{};
+    std::array<uint64_t, 4> peerAddrStorage_{};
     uint32_t peerAddrLen_ = 0U;
     std::thread worker_;
 };

@@ -5,10 +5,13 @@
 #include "net/receiver.h"
 #include "net/webserver.h"
 #include "net/discovery.h"
+#include "net/local_iface.h"
+#include "net/machine_id.h"
 #include "net/mdns_responder.h"
 #include "net/pairing.h"
 #include "net/session_crypto.h"
 #include "net/tls.h"
+#include "gamestream/gs_satellite_adapter.h"
 #include "tray.h"
 #include "toast.h"
 #include "app_lifecycle.h"
@@ -38,6 +41,7 @@
 
 #include "core/gamepad_backend.h"
 #include "core/gamepad_mux.h"
+#include "core/ipv4_util.h"
 #include "core/session_service.h"
 #include "core/update_service.h"
 
@@ -512,17 +516,39 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
     controllerDb.load();
     controllerDb.start();
 
+    // Opt-in clean-room GameStream LAN host (off by default; zero sockets until enabled).
+    satellite::gamestream::GameStreamSatelliteOptions gsOpts;
+    gsOpts.isolatedTrustDir = std::filesystem::path(configPath()).parent_path() / "gamestream";
+    gsOpts.uniqueId = ensureMachineId();
+    gsOpts.refreshIdentity = [](satellite::gamestream::HostIdentity& id) {
+        char hostBuf[128] = {};
+        if (netGetHostname(hostBuf, sizeof(hostBuf)) && hostBuf[0] != '\0') {
+            id.hostName = hostBuf;
+        }
+        const std::string iface = g_configStore->current()->networkInterface;
+        uint32_t ipv4 = 0U;
+        if (resolveBoundIPv4(iface, ipv4)) { id.localIp = satellite::formatIPv4Nbo(ipv4); }
+        const std::string mac = primaryMacAddress(iface);
+        if (!mac.empty()) { id.macAddress = mac; }
+    };
+    satellite::gamestream::GameStreamSatelliteAdapter gamestreamHost(std::move(gsOpts), svc,
+                                                                     &screen, &logAdapter);
+
     // The routes and the servers they are registered on, here for the whole
     // run: the server threads are joined before any of these goes.
     PinRotation pins;
-    const RouteServices services{svc,     pins,    &updateService, &controllerDb,
-                                 &screen, nullptr, nullptr,        &serverCertSha256Hex};
+    const RouteServices services{svc,     pins,    &updateService,  &controllerDb,
+                                 &screen, nullptr, &gamestreamHost, &serverCertSha256Hex};
     HttpServers servers;
     screen.setChangeCallback([&highResTimer, &screen] {
         highResTimer.updateScreenActive(screen.streamCount() > 0U);
         notifyScreenChangedWindows();
     });
     screen.start();
+    if (const auto gsCfg = g_configStore->current(); gsCfg->gamestreamHost) {
+        gamestreamHost.start(static_cast<uint16_t>(gsCfg->gamestreamHttpPort),
+                             gsCfg->gamestreamAllowDoubleRefresh);
+    }
     openClientServer(servers);
     g_addrWatcherStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     Workers workers = startWorkers(svc, clientAdapter, servers, services);
@@ -534,6 +560,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
     if (powerNotify != nullptr) UnregisterSuspendResumeNotification(powerNotify);
     stopServers(servers, updateService);
     joinWorkers(workers);
+    gamestreamHost.stop();
     screen.stop();
     if (g_addrWatcherStopEvent != nullptr) {
         CloseHandle(g_addrWatcherStopEvent);

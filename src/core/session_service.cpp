@@ -757,7 +757,7 @@ bool SessionService::claimSerialLocked(uint32_t serial) {
 }
 
 int SessionService::countGlobalActiveControllers() const {
-    int total = 0;
+    int total = externalActiveControllers_;
     for (auto& [tok, c] : connections_) { total += c.activeControllerCount; }
     return total;
 }
@@ -1577,7 +1577,9 @@ void SessionService::closeAllSessions(uint8_t reason) {
         {
             std::lock_guard<TrackedMutex> lk(mtx_);
             settleRetiredLocked(retired);
-            std::memset(serialInUse_, 0, sizeof(serialInUse_));
+            for (size_t i = 0; i < MAX_BACKEND_CONTROLLERS; ++i) {
+                serialInUse_[i] = externalSerial_[i];
+            }
             std::memset(serialQuarantined_, 0, sizeof(serialQuarantined_));
             idle = busIdleLocked();
         }
@@ -1638,6 +1640,12 @@ void SessionService::answerHeartbeat(uint32_t token, const uint32_t* clientScree
 void SessionService::handleRumbleFromBackend(const uint32_t serial, const RumbleReport& report,
                                              const uint16_t wireDurationMs) {
     if (serial == 0 || serial > static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) return;
+    if (const ExternalGamepadFeedback* ext =
+            externalFeedback_[serial].load(std::memory_order_acquire);
+        ext != nullptr) {
+        if (ext->onRumble != nullptr) ext->onRumble(ext->user, serial, report);
+        return;
+    }
     const uint32_t packed = packMotors(report);
     hidMotors_[serial].store(packed, std::memory_order_release);
 
@@ -2339,6 +2347,12 @@ static bool testHolds(const Controller& ctrl, satellite::FeedbackLane lane) {
 
 void SessionService::handleLightbarFromBackend(uint32_t serial, uint8_t r, uint8_t g, uint8_t b) {
     if (serial == 0 || serial > static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) return;
+    if (const ExternalGamepadFeedback* ext =
+            externalFeedback_[serial].load(std::memory_order_acquire);
+        ext != nullptr) {
+        if (ext->onLightbar != nullptr) ext->onLightbar(ext->user, serial, r, g, b);
+        return;
+    }
     AudioTarget target;
     if (!readAudioTarget(serial, target)) return;
 
@@ -2378,6 +2392,12 @@ void SessionService::handleLightbarFromBackend(uint32_t serial, uint8_t r, uint8
 void SessionService::handleTriggerEffectsFromBackend(uint32_t serial,
                                                      const TriggerEffectsReport& report) {
     if (serial == 0 || serial > static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) return;
+    if (const ExternalGamepadFeedback* ext =
+            externalFeedback_[serial].load(std::memory_order_acquire);
+        ext != nullptr) {
+        if (ext->onTriggerEffects != nullptr) ext->onTriggerEffects(ext->user, serial, report);
+        return;
+    }
     AudioTarget target;
     if (!readAudioTarget(serial, target)) return;
 
@@ -2415,6 +2435,12 @@ void SessionService::handleTriggerEffectsFromBackend(uint32_t serial,
 
 void SessionService::handlePlayerLedsFromBackend(uint32_t serial, uint8_t ledMask) {
     if (serial == 0 || serial > static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) return;
+    if (const ExternalGamepadFeedback* ext =
+            externalFeedback_[serial].load(std::memory_order_acquire);
+        ext != nullptr) {
+        if (ext->onPlayerLeds != nullptr) ext->onPlayerLeds(ext->user, serial, ledMask);
+        return;
+    }
     AudioTarget target;
     if (!readAudioTarget(serial, target)) return;
 
@@ -3533,4 +3559,67 @@ bool SessionService::testController(const std::string& connectionId, uint8_t ctr
                     connectionLabel(*conn) + ": " + std::to_string(outPlan.sent.size()) +
                     " sent, " + std::to_string(outPlan.skipped.size()) + " skipped");
     return true;
+}
+
+uint32_t SessionService::allocateExternalController(GamepadIdentity identity,
+                                                    const ExternalGamepadFeedback* feedback) {
+    uint32_t serial = 0;
+    {
+        std::lock_guard<TrackedMutex> topo(topoMtx_);
+        releaseSettledSerials();
+        {
+            std::lock_guard<TrackedMutex> lk(mtx_);
+            serial = allocateSerial();
+        }
+        if (serial == 0) return 0;
+
+        bool plugged = false;
+        {
+            blockingRegion("backend.lifecycle");
+            if (backend_.ensureBusOpen()) {
+                externalFeedback_[serial].store(feedback, std::memory_order_release);
+                plugged = backend_.pluginDevice(serial, identity);
+                if (!plugged) {
+                    externalFeedback_[serial].store(nullptr, std::memory_order_release);
+                }
+            }
+        }
+        if (!plugged) {
+            bool idle = false;
+            {
+                std::lock_guard<TrackedMutex> lk(mtx_);
+                releaseSerial(serial);
+                idle = busIdleLocked();
+            }
+            closeBusIfIdle(idle);
+            return 0;
+        }
+        {
+            std::lock_guard<TrackedMutex> lk(mtx_);
+            externalSerial_[serial - 1] = true;
+            externalActiveControllers_++;
+            activePads_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    notifyActivePads();
+    return serial;
+}
+
+void SessionService::releaseExternalController(uint32_t serial) {
+    if (serial == 0 || serial > static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) return;
+    {
+        std::lock_guard<TrackedMutex> topo(topoMtx_);
+        {
+            std::lock_guard<TrackedMutex> lk(mtx_);
+            if (!externalSerial_[serial - 1]) return;
+            externalSerial_[serial - 1] = false;
+            externalActiveControllers_--;
+            activePads_.fetch_sub(1, std::memory_order_relaxed);
+        }
+        externalFeedback_[serial].store(nullptr, std::memory_order_release);
+        std::vector<RetiredSerial> retired;
+        retired.push_back(RetiredSerial{serial, false, backend_.backendIdForSerial(serial)});
+        finishTeardown(retired);
+    }
+    notifyActivePads();
 }

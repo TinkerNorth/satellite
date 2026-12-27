@@ -21,7 +21,8 @@ bool parseIpv4Bytes(const std::string& ipText, std::array<uint8_t, 4>& out) {
 GameStreamHost::GameStreamHost(GameStreamHostOptions options, IGameStreamAppCatalog* catalog,
                                IGameStreamMediaBridge* mediaBridge,
                                IGameStreamInputBridge* inputBridge)
-    : options_(std::move(options)), trustStore_(options_.isolatedTrustDir), pairing_(trustStore_),
+    : options_(std::move(options)), mediaBridge_(mediaBridge),
+      trustStore_(options_.isolatedTrustDir), pairing_(trustStore_),
       controlSession_(inputBridge, mediaBridge, &videoSender_),
       httpRouter_(options_.identity, trustStore_, pairing_, catalog, mediaBridge),
       rtspHandler_(options_.identity, mediaBridge), httpServer_(httpRouter_, trustStore_),
@@ -73,6 +74,22 @@ bool GameStreamHost::setEnabled(bool enabled) {
     return true;
 }
 
+void GameStreamHost::updateHostIdentity(HostIdentity identity) {
+    std::lock_guard<TrackedMutex> lock(lifecycleMutex_);
+    options_.identity = std::move(identity);
+    HostIdentity liveId = options_.identity;
+    if (enabled_.load(std::memory_order_acquire)) {
+        liveId.httpPort = httpServer_.boundHttpPort();
+        liveId.httpsPort = httpServer_.boundHttpsPort();
+        liveId.rtspPort = rtspServer_.boundPort();
+        liveId.videoPort = videoSender_.boundPort();
+        liveId.controlPort = controlServer_.boundPort();
+        liveId.audioPort = audioSender_.boundPort();
+    }
+    httpRouter_.updateIdentity(liveId);
+    rtspHandler_.updateIdentity(liveId);
+}
+
 bool GameStreamHost::bindListenersLocked() {
     const uint16_t reqHttp = options_.useEphemeralPortsForTest ? 0U : options_.identity.httpPort;
     const uint16_t reqHttps = options_.useEphemeralPortsForTest ? 0U : options_.identity.httpsPort;
@@ -106,6 +123,8 @@ bool GameStreamHost::bindListenersLocked() {
 }
 
 void GameStreamHost::stopListenersLocked() {
+    const bool hadSession = activeSession_.exchange(false, std::memory_order_acq_rel);
+    if (hadSession && mediaBridge_ != nullptr) { mediaBridge_->stopSession(); }
     mdnsAdvertiser_.stop();
     httpServer_.stop();
     rtspServer_.stop();
@@ -152,6 +171,7 @@ bool GameStreamHost::unpairClient(std::string_view uuid) {
 void GameStreamHost::onSessionLaunched(const ActiveSessionLaunchEvent& ev) {
     std::lock_guard<TrackedMutex> lock(lifecycleMutex_);
     activeClientUuid_ = ev.client.uuid;
+    activeSession_.store(true, std::memory_order_release);
     lastLaunch_ = ev.request;
 
     RtspSetupTokens tokens;
@@ -201,6 +221,7 @@ void GameStreamHost::onStreamReady(const RtspSessionParams& params, const RtspSe
 void GameStreamHost::onSessionCancelled() {
     std::lock_guard<TrackedMutex> lock(lifecycleMutex_);
     controlSession_.queueTermination();
+    activeSession_.store(false, std::memory_order_release);
     activeClientUuid_.clear();
 }
 

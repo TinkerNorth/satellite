@@ -206,7 +206,7 @@ bool GameStreamAudioSender::pollClientPing() noexcept {
                    static_cast<int>(rx.size()), 0, reinterpret_cast<sockaddr*>(&src), &srcLen);
     if (n <= 0) { return false; }
     if (!acceptPingPayload(rx.data(), static_cast<size_t>(n))) { return false; }
-    if (static_cast<size_t>(srcLen) <= peerAddrStorage_.size()) {
+    if (static_cast<size_t>(srcLen) <= sizeof(peerAddrStorage_)) {
         std::memcpy(peerAddrStorage_.data(), &src, static_cast<size_t>(srcLen));
         peerAddrLen_ = static_cast<uint32_t>(srcLen);
         hasPeer_.store(true, std::memory_order_release);

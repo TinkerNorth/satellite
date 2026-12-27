@@ -135,11 +135,12 @@ class GameStreamVideoSender {
     std::atomic<intptr_t> udpSock_{-1};
     std::atomic<uint16_t> boundPort_{0};
     std::atomic<bool> hasPeer_{false};
-    alignas(8) std::array<uint8_t, 32> peerAddrStorage_{};
+    std::array<uint64_t, 4> peerAddrStorage_{};
     uint32_t peerAddrLen_ = 0U;
 
     // Lock-free ABR & LTR state (updated by control RX thread, read by video TX thread).
-    alignas(64) std::atomic<uint32_t> targetBitrateKbps_{20000U};
+    [[maybe_unused]] std::array<uint8_t, 64> abrLinePad_{};
+    std::atomic<uint32_t> targetBitrateKbps_{20000U};
     std::atomic<uint8_t> currentFecPercent_{20U};
     std::atomic<uint32_t> lastConfirmedLtrFrame_{0U};
     std::atomic<bool> hasConfirmedLtrFrame_{false};

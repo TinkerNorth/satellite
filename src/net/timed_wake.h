@@ -7,9 +7,11 @@
 
 #include "timed_semaphore.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <thread>
 
@@ -98,9 +100,11 @@ class TimedWake {
         sleeping_.store(false, std::memory_order_seq_cst);
     }
 
-    alignas(detail::WAKE_CACHE_LINE) TimedSemaphore semaphore_;
-    alignas(detail::WAKE_CACHE_LINE) std::atomic<bool> pending_{false};
-    alignas(detail::WAKE_CACHE_LINE) std::atomic<bool> sleeping_{false};
+    TimedSemaphore semaphore_;
+    [[maybe_unused]] std::array<uint8_t, detail::WAKE_CACHE_LINE> semaphorePad_{};
+    std::atomic<bool> pending_{false};
+    [[maybe_unused]] std::array<uint8_t, detail::WAKE_CACHE_LINE> pendingPad_{};
+    std::atomic<bool> sleeping_{false};
 };
 
 } // namespace satellite

@@ -1,0 +1,644 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+
+// End-to-end integration test for GameStreamSatelliteAdapter:
+//   - IGameStreamHostPort lifecycle (default OFF, start, status, submitPin, stop)
+//   - Live HTTP /serverinfo + mTLS HTTPS /applist, /appasset, /launch, /cancel
+//   - ScreenService catalog, offline artwork, SyntheticPicture + SyntheticSound round-trip
+//   - SessionService external virtual controller plug, KBM/pointer/touch/pen injection,
+//     and lock-free backend haptics (rumble, lightbar, adaptive triggers, player LEDs)
+#ifndef CPPHTTPLIB_OPENSSL_SUPPORT
+#define CPPHTTPLIB_OPENSSL_SUPPORT
+#endif
+
+#include "adapters/screen/desktop_only.h"
+#include "adapters/screen/gf_kernel.h"
+#include "adapters/screen/synthetic_picture.h"
+#include "adapters/screen/synthetic_sound.h"
+#include "app/screen_service.h"
+#include "core/byte_order.h"
+#include "core/session_service.h"
+#include "gamestream/gs_satellite_adapter.h"
+#include "net/udp_media_socket.h"
+#include "test_util.h"
+
+#include <httplib.h>
+#include <sodium.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace satellite::gamestream;
+using namespace satellite::screen;
+
+namespace {
+
+class RecordingGamepadPort final : public IGamepadPort {
+  public:
+    bool ensureBusOpen() override {
+        busOpen_ = true;
+        return true;
+    }
+    void closeBus() override { busOpen_ = false; }
+    bool isBusOpen() const override { return busOpen_; }
+    bool pluginDevice(uint32_t serial, GamepadIdentity identity) override {
+        std::lock_guard<std::mutex> lk(mtx_);
+        plugged_[serial] = identity;
+        lastPluggedSerial_ = serial;
+        lastPluggedIdentity_ = identity;
+        ++plugCount_;
+        return true;
+    }
+    bool supportsIdentity(GamepadIdentity) const override { return true; }
+    bool unplugDevice(uint32_t serial) override {
+        std::lock_guard<std::mutex> lk(mtx_);
+        plugged_.erase(serial);
+        ++unplugCount_;
+        return true;
+    }
+    bool submitReport(uint32_t, const GamepadReport&) override { return true; }
+    bool submitInput(uint32_t serial, const InputReport& input) override {
+        std::lock_guard<std::mutex> lk(mtx_);
+        lastInputSerial_ = serial;
+        lastInput_ = input;
+        ++inputCount_;
+        return true;
+    }
+    void setRumbleCallback(RumbleCallback cb) override { rumbleCb_ = std::move(cb); }
+    void setLightbarCallback(const LightbarCallback& cb) override { lightbarCb_ = cb; }
+    void setTriggerEffectsCallback(const TriggerEffectsCallback& cb) override { triggerCb_ = cb; }
+    void setPlayerLedsCallback(const PlayerLedsCallback& cb) override { playerLedsCb_ = cb; }
+
+    bool submitRelativeMouseEx(int dx, int dy, const MouseButtons& buttons, int wheelV,
+                               int wheelH) override {
+        std::lock_guard<std::mutex> lk(mtx_);
+        lastMouseDx_ += dx;
+        lastMouseDy_ += dy;
+        lastMouseButtons_ = buttons;
+        lastWheelV_ += wheelV;
+        lastWheelH_ += wheelH;
+        ++relMouseCount_;
+        return true;
+    }
+    bool submitAbsolutePointer(uint16_t xNorm, uint16_t yNorm, const MouseButtons& buttons,
+                               uint8_t flags, int, int) override {
+        std::lock_guard<std::mutex> lk(mtx_);
+        lastAbsX_ = xNorm;
+        lastAbsY_ = yNorm;
+        lastAbsButtons_ = buttons;
+        lastAbsFlags_ = flags;
+        ++absMouseCount_;
+        return true;
+    }
+    bool submitKeyboard(uint16_t hidUsage, uint16_t modifiers, uint8_t flags) override {
+        std::lock_guard<std::mutex> lk(mtx_);
+        lastHidUsage_ = hidUsage;
+        lastKeyMods_ = modifiers;
+        lastKeyFlags_ = flags;
+        ++keyboardCount_;
+        return true;
+    }
+    void releaseAllKeys() override { ++releaseAllKeysCount_; }
+    bool submitText(const std::string& utf8) override {
+        std::lock_guard<std::mutex> lk(mtx_);
+        lastText_ = utf8;
+        ++textCount_;
+        return true;
+    }
+    bool submitTouch(const TouchReport& report) override {
+        std::lock_guard<std::mutex> lk(mtx_);
+        lastTouch_ = report;
+        ++touchCount_;
+        return true;
+    }
+    bool submitPen(const PenReport& report) override {
+        std::lock_guard<std::mutex> lk(mtx_);
+        lastPen_ = report;
+        ++penCount_;
+        return true;
+    }
+    bool supportsRelativeMouse() const override { return true; }
+    bool supportsKeyboard() const override { return true; }
+    bool supportsAbsolutePointer() const override { return true; }
+    bool supportsTouchPen() const override { return true; }
+
+    void fireRumble(uint32_t serial, const RumbleReport& r) {
+        if (rumbleCb_) { rumbleCb_(serial, r); }
+    }
+    void fireLightbar(uint32_t serial, uint8_t r, uint8_t g, uint8_t b) {
+        if (lightbarCb_) { lightbarCb_(serial, r, g, b); }
+    }
+    void fireTriggers(uint32_t serial, const TriggerEffectsReport& r) {
+        if (triggerCb_) { triggerCb_(serial, r); }
+    }
+    void firePlayerLeds(uint32_t serial, uint8_t mask) {
+        if (playerLedsCb_) { playerLedsCb_(serial, mask); }
+    }
+
+    mutable std::mutex mtx_;
+    std::atomic<bool> busOpen_{false};
+    std::unordered_map<uint32_t, GamepadIdentity> plugged_;
+    uint32_t lastPluggedSerial_ = 0U;
+    GamepadIdentity lastPluggedIdentity_ = GamepadIdentity::Xbox;
+    int plugCount_ = 0;
+    int unplugCount_ = 0;
+    uint32_t lastInputSerial_ = 0U;
+    InputReport lastInput_{};
+    int inputCount_ = 0;
+    int lastMouseDx_ = 0;
+    int lastMouseDy_ = 0;
+    MouseButtons lastMouseButtons_{};
+    int lastWheelV_ = 0;
+    int lastWheelH_ = 0;
+    int relMouseCount_ = 0;
+    uint16_t lastAbsX_ = 0U;
+    uint16_t lastAbsY_ = 0U;
+    MouseButtons lastAbsButtons_{};
+    uint8_t lastAbsFlags_ = 0U;
+    int absMouseCount_ = 0;
+    uint16_t lastHidUsage_ = 0U;
+    uint16_t lastKeyMods_ = 0U;
+    uint8_t lastKeyFlags_ = 0U;
+    int keyboardCount_ = 0;
+    std::atomic<int> releaseAllKeysCount_{0};
+    std::string lastText_;
+    int textCount_ = 0;
+    TouchReport lastTouch_{};
+    int touchCount_ = 0;
+    PenReport lastPen_{};
+    int penCount_ = 0;
+
+    RumbleCallback rumbleCb_;
+    LightbarCallback lightbarCb_;
+    TriggerEffectsCallback triggerCb_;
+    PlayerLedsCallback playerLedsCb_;
+};
+
+class QuietClientPort final : public IClientPort {
+  public:
+    void updateClientAddr(uint32_t, const std::string&, uint16_t) override {}
+    void removeClientAddr(uint32_t) override {}
+    void sendHeartbeatAck(const SessionEndpoint&, bool, uint8_t, uint16_t, uint16_t) override {}
+    void sendSessionClose(const Connection&, uint8_t) override {}
+    void sendRumble(const Connection&, uint8_t, const RumbleReport&) override {}
+    void sendLightbar(const Connection&, uint8_t, uint8_t, uint8_t, uint8_t) override {}
+    void sendTriggerEffects(const Connection&, uint8_t, const TriggerEffectsReport&) override {}
+    void sendPlayerLeds(const Connection&, uint8_t, uint8_t) override {}
+    void sendSpeakerAudio(const SessionEndpoint&, uint8_t, uint16_t, const uint8_t*,
+                          size_t) override {}
+    void sendHapticAudio(const SessionEndpoint&, uint8_t, uint16_t, const uint8_t*,
+                         size_t) override {}
+    void sendMicLed(const Connection&, uint8_t, uint8_t) override {}
+    void sendPointerRefused(const SessionEndpoint&, uint8_t) override {}
+};
+
+class QuietLogPort final : public ILogPort {
+  public:
+    void logMsg(LogLevel, const std::string&, const std::string&) override {}
+};
+
+class QuietCastPort final : public ICastPort {
+  public:
+    bool supported() const override { return false; }
+    CastSearch search() override { return {}; }
+    CastSearch found() const override { return {}; }
+    void start(CastRef, uint32_t, bool) override {}
+    void setSound(CastRef, bool) override {}
+    void stop(CastRef, EndReason) override {}
+    std::optional<CastPicture> picture(CastRef) const override { return std::nullopt; }
+    void close() override {}
+    void setFailedCallback(FailedCallback) override {}
+    void setChangeCallback(std::function<void()>) override {}
+};
+
+class TrackingKeepAwakePort final : public IKeepAwakePort {
+  public:
+    void hold(bool awake) override { awake_.store(awake, std::memory_order_release); }
+    std::atomic<bool> awake_{false};
+};
+
+class CatalogAppsPort final : public IAppsPort {
+  public:
+    std::vector<FoundApp> list() override { return library(); }
+    std::vector<FoundApp> library() override {
+        FoundApp desktop;
+        desktop.id = std::string(DESKTOP_APP_ID);
+        desktop.kind = std::string(DESKTOP_APP_ID);
+        desktop.name = "Desktop";
+        desktop.running = true;
+        desktop.sessionModeHint = "desktop";
+
+        FoundApp portal;
+        portal.id = "steam:620";
+        portal.kind = "game";
+        portal.name = "Portal 2";
+        portal.source = "steam";
+        portal.category = "game";
+        portal.sessionModeHint = "game";
+        return {desktop, portal};
+    }
+    std::optional<AppArtFile> appArt(const std::string& id, std::string_view variant) override {
+        if (id == "steam:620" && variant == "capsule") {
+            AppArtFile art;
+            art.contentType = "image/png";
+            art.etag = "\"portal2-v1\"";
+            art.bytes = std::string("\x89PNG\r\n\x1a\nPORTAL2", 15);
+            return art;
+        }
+        return std::nullopt;
+    }
+    std::optional<int64_t> start(const std::string& id) override {
+        std::lock_guard<std::mutex> lk(mtx_);
+        startedApps_.push_back(id);
+        return std::nullopt;
+    }
+    void bringForward(const std::string&) override {}
+    AppCloseAttempt askToClose(const std::string&, bool) override {
+        return AppCloseAttempt::AlreadyStopped;
+    }
+    void setChangeCallback(std::function<void()>) override {}
+
+    mutable std::mutex mtx_;
+    std::vector<std::string> startedApps_;
+};
+
+template <typename Pred> bool waitUntil(Pred&& pred, int timeoutMs = 3000) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pred()) { return true; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return pred();
+}
+
+size_t buildInputHeader(uint8_t* out, uint32_t inputType, size_t bodyLen) noexcept {
+    const size_t dataSize = 4U + bodyLen;
+    satellite::writeLE16(out + 0, PKT_INPUT_DATA);
+    satellite::writeLE16(out + 2, static_cast<uint16_t>(4U + dataSize));
+    satellite::writeBE32(out + 4, static_cast<uint32_t>(dataSize));
+    satellite::writeLE32(out + 8, inputType);
+    return 12U;
+}
+
+std::string extractXmlTag(const std::string& xml, const std::string& tag) {
+    const std::string open = "<" + tag + ">";
+    const std::string close = "</" + tag + ">";
+    const size_t s = xml.find(open);
+    if (s == std::string::npos) { return {}; }
+    const size_t e = xml.find(close, s + open.size());
+    if (e == std::string::npos) { return {}; }
+    return xml.substr(s + open.size(), e - (s + open.size()));
+}
+
+} // namespace
+
+int main() {
+    return satellite::test::runMain("test_gamestream_adapter", [] {
+        EXPECT(sodium_init() >= 0);
+
+        RecordingGamepadPort gamepad;
+        QuietClientPort client;
+        QuietLogPort log;
+        SessionService sessions(gamepad, client, log);
+
+        SyntheticPicture picture;
+        SyntheticSound sound;
+        CatalogAppsPort apps;
+        QuietCastPort cast;
+        TrackingKeepAwakePort keepAwake;
+        UdpMediaSocket mediaSocket;
+        ScreenEpoch epoch(1U);
+
+        ScreenPorts ports{picture, sound, apps, cast, keepAwake, mediaSocket};
+        ScreenSettings settings;
+        settings.allowed = [] { return true; };
+        settings.port = [] { return uint16_t{0}; };
+
+        ScreenService screen(ports, settings, sessions, epoch, log, fastestGfKernel().multiplyAdd);
+        screen.start();
+
+        GameStreamSatelliteOptions opts;
+        opts.bindHost = "127.0.0.1";
+        opts.hostName = "Test-Rig";
+        opts.uniqueId = "0123456789abcdef0123456789abcdef";
+        opts.macAddress = "11:22:33:44:55:66";
+        opts.localIp = "127.0.0.1";
+        opts.enableMdns = false;
+        opts.useEphemeralPortsForTest = true;
+
+        GameStreamSatelliteAdapter adapter(opts, sessions, &screen, &log);
+        satellite::IGameStreamHostPort& port = adapter;
+
+        {
+            TEST("IGameStreamHostPort defaults OFF, starts cleanly, and accepts PIN windows");
+            const auto s0 = port.status();
+            EXPECT(s0.compiled);
+            EXPECT(!s0.enabled);
+            EXPECT(!s0.running);
+            EXPECT_EQ(s0.pairedClients, 0U);
+            EXPECT_EQ(s0.activeSessions, 0U);
+            EXPECT(!port.submitPin("1234"));
+
+            EXPECT(port.start(0U, true));
+            const auto s1 = port.status();
+            EXPECT(s1.compiled);
+            EXPECT(s1.enabled);
+            EXPECT(s1.running);
+            EXPECT(s1.httpPort > 0U);
+            EXPECT(s1.httpsPort > 0U);
+            EXPECT(s1.lastError.empty());
+
+            EXPECT(port.submitPin("4242"));
+            EXPECT(adapter.host().pairing().isPinWindowOpen());
+            EXPECT(!port.submitPin("12")); // too short
+        }
+
+        // Prepare a paired Moonlight client certificate for live mTLS HTTPS tests.
+        const auto cliId = generateSelfSignedRsa2048("Moonlight-Test-Client");
+        EXPECT(cliId.has_value());
+        const auto paired =
+            adapter.host().trustStore().addOrUpdateClient("client-uuid-1", "Deck", cliId->certPem);
+        EXPECT(paired.has_value());
+        EXPECT_EQ(port.status().pairedClients, 1U);
+
+        const auto tmpDir =
+            std::filesystem::temp_directory_path() / "satellite_test_gs_adapter_mtls";
+        std::filesystem::create_directories(tmpDir);
+        const auto cliCertPath = tmpDir / "client.pem";
+        const auto cliKeyPath = tmpDir / "client.key";
+        {
+            std::ofstream cf(cliCertPath, std::ios::binary);
+            cf << cliId->certPem;
+            std::ofstream kf(cliKeyPath, std::ios::binary);
+            kf << cliId->keyPem;
+        }
+
+        const auto st = port.status();
+        uint32_t portalAppId = 0U;
+
+        {
+            TEST("live HTTP /serverinfo and mTLS HTTPS /applist + /appasset bridge ScreenService");
+            httplib::Client httpCli("127.0.0.1", static_cast<int>(st.httpPort));
+            const auto infoRes = httpCli.Get("/serverinfo");
+            EXPECT(infoRes && infoRes->status == 200);
+            EXPECT(infoRes->body.find("<PairStatus>0</PairStatus>") != std::string::npos);
+            EXPECT(infoRes->body.find("<hostname>Test-Rig</hostname>") != std::string::npos);
+            EXPECT(
+                infoRes->body.find("<uniqueid>01234567-89ab-cdef-0123-456789abcdef</uniqueid>") !=
+                std::string::npos);
+            EXPECT(infoRes->body.find("<DoubleRefreshSupport>1</DoubleRefreshSupport>") !=
+                   std::string::npos);
+
+            httplib::SSLClient httpsCli("127.0.0.1", static_cast<int>(st.httpsPort),
+                                        cliCertPath.string(), cliKeyPath.string());
+            httpsCli.enable_server_certificate_verification(false);
+
+            const auto listRes = httpsCli.Get("/applist");
+            EXPECT(listRes && listRes->status == 200);
+            EXPECT(listRes->body.find("<AppTitle>Desktop</AppTitle>") != std::string::npos);
+            EXPECT(listRes->body.find("<AppTitle>Portal 2</AppTitle>") != std::string::npos);
+
+            const size_t portalPos = listRes->body.find("<AppTitle>Portal 2</AppTitle>");
+            EXPECT(portalPos != std::string::npos);
+            const std::string idStr = extractXmlTag(listRes->body.substr(portalPos), "ID");
+            EXPECT(!idStr.empty());
+            portalAppId = static_cast<uint32_t>(std::stoul(idStr));
+            EXPECT(portalAppId >= 2U);
+
+            const auto artRes = httpsCli.Get("/appasset?appid=" + std::to_string(portalAppId));
+            EXPECT(artRes && artRes->status == 200);
+            EXPECT_EQ(artRes->get_header_value("Content-Type"), std::string("image/png"));
+            EXPECT_EQ(artRes->body.size(), size_t{15});
+            EXPECT(artRes->body.find("PORTAL2") != std::string::npos);
+        }
+
+        {
+            TEST(
+                "live /launch + RTSP ANNOUNCE/PLAY streams video and 5ms audio from ScreenService");
+            std::atomic<uint64_t> videoPackets{0U};
+            std::atomic<uint64_t> audioPackets{0U};
+            adapter.host().videoSender().setPacketSink(
+                [](void* u, const uint8_t*, size_t len) noexcept {
+                    if (len > VIDEO_RTP_HEADER_BYTES) {
+                        static_cast<std::atomic<uint64_t>*>(u)->fetch_add(
+                            1U, std::memory_order_relaxed);
+                    }
+                },
+                &videoPackets);
+            adapter.host().audioSender().setPacketSink(
+                [](void* u, const uint8_t*, size_t len) noexcept {
+                    if (len > AUDIO_RTP_HEADER_BYTES) {
+                        static_cast<std::atomic<uint64_t>*>(u)->fetch_add(
+                            1U, std::memory_order_relaxed);
+                    }
+                },
+                &audioPackets);
+
+            httplib::SSLClient httpsCli("127.0.0.1", static_cast<int>(st.httpsPort),
+                                        cliCertPath.string(), cliKeyPath.string());
+            httpsCli.enable_server_certificate_verification(false);
+            const auto launchRes =
+                httpsCli.Get("/launch?appid=" + std::to_string(portalAppId) +
+                             "&mode=1280x720x60&rikey=00112233445566778899AABBCCDDEEFF&rikeyid=7"
+                             "&virtualDisplay=1&double_refresh=1&surroundAudioInfo=196610");
+            EXPECT(launchRes && launchRes->status == 200);
+            EXPECT(launchRes->body.find("<gamesession>1</gamesession>") != std::string::npos);
+            EXPECT_EQ(port.status().activeSessions, 1U);
+
+            // Verify ScreenService started the requested app on its worker thread.
+            EXPECT(waitUntil([&] {
+                std::lock_guard<std::mutex> lk(apps.mtx_);
+                return !apps.startedApps_.empty() && apps.startedApps_[0] == "steam:620";
+            }));
+
+            // Drive RTSP ANNOUNCE + PLAY so video/audio senders configure and stream.
+            const std::string announce = "ANNOUNCE streamid=control/13/0 RTSP/1.0\r\n"
+                                         "CSeq: 3\r\n"
+                                         "Content-type: application/sdp\r\n\r\n"
+                                         "a=x-nv-video[0].clientViewportWd:1280\r\n"
+                                         "a=x-nv-video[0].clientViewportHt:720\r\n"
+                                         "a=x-nv-video[0].maxFPS:60\r\n"
+                                         "a=x-nv-vqos[0].bitStreamFormat:0\r\n"
+                                         "a=x-ml-video.configuredBitrateKbps:15000\r\n"
+                                         "a=x-nv-audio.surround.numChannels:2\r\n"
+                                         "a=x-ss-general.encryptionEnabled:1\r\n";
+            const std::string annReply = adapter.host().rtspHandler().handleRequest(announce);
+            EXPECT(annReply.find("200 OK") != std::string::npos);
+            const std::string playReply = adapter.host().rtspHandler().handleRequest(
+                "PLAY streamid=video/0/0 RTSP/1.0\r\nCSeq: 4\r\n\r\n");
+            EXPECT(playReply.find("200 OK") != std::string::npos);
+
+            // SyntheticPicture + SyntheticSound deliver real frames and 5ms PCM end-to-end!
+            EXPECT(waitUntil([&] { return videoPackets.load() >= 3U; }, 4000));
+            EXPECT(waitUntil([&] { return audioPackets.load() >= 4U; }, 4000));
+
+            adapter.host().videoSender().setPacketSink(nullptr, nullptr);
+            adapter.host().audioSender().setPacketSink(nullptr, nullptr);
+        }
+
+        {
+            TEST(
+                "ControlSession input bridges to SessionService virtual pads, KBM, mouse, haptics");
+            ControlSession& ctrl = adapter.host().controlSession();
+            std::atomic<uint32_t> outboundPkts{0U};
+            ctrl.setPacketSink(
+                [](void* u, const uint8_t*, size_t len) noexcept {
+                    if (len > 4U) {
+                        static_cast<std::atomic<uint32_t>*>(u)->fetch_add(
+                            1U, std::memory_order_relaxed);
+                    }
+                },
+                &outboundPkts);
+
+            std::array<uint8_t, 16> riKey{};
+            for (size_t i = 0U; i < 16U; ++i) { riKey[i] = static_cast<uint8_t>(i * 0x11U); }
+            ControlCipher cliCipher;
+            EXPECT(cliCipher.setKey(riKey));
+            uint32_t seq = 1U;
+            const auto sendPlainControl = [&](const uint8_t* plain, size_t len) {
+                std::array<uint8_t, 512> enc{};
+                const size_t encLen = cliCipher.seal(seq++, 'C', ControlCipherMode::SunshineV2,
+                                                     plain, len, enc.data(), enc.size());
+                EXPECT(encLen > 0U);
+                EXPECT(ctrl.handleControlPacket(enc.data(), encLen));
+            };
+
+            // 1. Controller arrival (PlayStation DualSense on slot 0) + gamepad report.
+            {
+                std::array<uint8_t, 64> p{};
+                const size_t off = buildInputHeader(p.data(), INPUT_CONTROLLER_ARRIVAL, 8U);
+                p[off + 0] = 0U; // slot 0
+                p[off + 1] = 2U; // PlayStation
+                p[off + 2] = 0x40U;
+                satellite::writeLE32(p.data() + off + 4, 0x0020FFFFU);
+                sendPlainControl(p.data(), off + 8U);
+            }
+            EXPECT(waitUntil([&] {
+                std::lock_guard<std::mutex> lk(gamepad.mtx_);
+                return gamepad.plugCount_ >= 1 &&
+                       gamepad.lastPluggedIdentity_ == GamepadIdentity::DualSense;
+            }));
+
+            uint32_t pluggedSerial = 0U;
+            {
+                std::lock_guard<std::mutex> lk(gamepad.mtx_);
+                pluggedSerial = gamepad.lastPluggedSerial_;
+            }
+            EXPECT(pluggedSerial >= 1U);
+
+            {
+                std::array<uint8_t, 64> p{};
+                const size_t off = buildInputHeader(p.data(), INPUT_CONTROLLER_MULTI, 26U);
+                satellite::writeLE16(p.data() + off + 2, 0U);       // slot 0
+                satellite::writeLE16(p.data() + off + 4, 0x0001U);  // active mask
+                satellite::writeLE16(p.data() + off + 8, 0x1001U);  // A + DPAD_UP
+                p[off + 10] = 200U;                                 // LT
+                p[off + 11] = 128U;                                 // RT
+                satellite::writeLE16(p.data() + off + 12, 1234U);   // LX
+                satellite::writeLE16(p.data() + off + 22, 0x0021U); // MISC + PADDLE1
+                sendPlainControl(p.data(), off + 26U);
+            }
+            {
+                std::lock_guard<std::mutex> lk(gamepad.mtx_);
+                EXPECT(gamepad.inputCount_ >= 1);
+                EXPECT_EQ(gamepad.lastInputSerial_, pluggedSerial);
+                EXPECT_EQ(gamepad.lastInput_.pad.wButtons, uint16_t{0x1001U});
+                EXPECT_EQ(gamepad.lastInput_.pad.bLeftTrigger, uint8_t{200U});
+                EXPECT_EQ(gamepad.lastInput_.pad.sThumbLX, int16_t{1234});
+                EXPECT((gamepad.lastInput_.extButtons & EXT_BUTTON_RIGHT_PADDLE1) != 0U);
+                EXPECT((gamepad.lastInput_.extButtons & EXT_BUTTON_MISC1) != 0U);
+            }
+
+            // 2. Keyboard VK_SPACE (0x20 -> HID 0x2C), UTF-8, rel/abs mouse, scroll.
+            {
+                std::array<uint8_t, 32> p{};
+                const size_t off = buildInputHeader(p.data(), INPUT_KEYBOARD_DOWN, 4U);
+                p[off + 0] = 0U;
+                satellite::writeLE16(p.data() + off + 1, 0x0020U); // VK_SPACE
+                p[off + 3] = 0x01U;
+                sendPlainControl(p.data(), off + 4U);
+            }
+            {
+                std::array<uint8_t, 32> p{};
+                const size_t off = buildInputHeader(p.data(), INPUT_UTF8_TEXT, 2U);
+                p[off + 0] = 'h';
+                p[off + 1] = 'i';
+                sendPlainControl(p.data(), off + 2U);
+            }
+            {
+                std::array<uint8_t, 32> p{};
+                const size_t off = buildInputHeader(p.data(), INPUT_MOUSE_MOVE_REL, 4U);
+                satellite::writeBE16(p.data() + off + 0, static_cast<uint16_t>(int16_t{15}));
+                satellite::writeBE16(p.data() + off + 2, static_cast<uint16_t>(int16_t{-7}));
+                sendPlainControl(p.data(), off + 4U);
+            }
+            {
+                std::array<uint8_t, 32> p{};
+                const size_t off = buildInputHeader(p.data(), INPUT_MOUSE_MOVE_ABS, 10U);
+                satellite::writeBE16(p.data() + off + 0, 640U);
+                satellite::writeBE16(p.data() + off + 2, 360U);
+                satellite::writeBE16(p.data() + off + 6, 1280U);
+                satellite::writeBE16(p.data() + off + 8, 720U);
+                sendPlainControl(p.data(), off + 10U);
+            }
+            {
+                std::lock_guard<std::mutex> lk(gamepad.mtx_);
+                EXPECT_EQ(gamepad.keyboardCount_, 1);
+                EXPECT_EQ(gamepad.lastHidUsage_, uint16_t{0x2CU});
+                EXPECT_EQ(gamepad.lastKeyFlags_, KEYBOARD_FLAG_DOWN);
+                EXPECT_EQ(gamepad.lastText_, std::string("hi"));
+                EXPECT_EQ(gamepad.lastMouseDx_, 15);
+                EXPECT_EQ(gamepad.lastMouseDy_, -7);
+                EXPECT_EQ(gamepad.absMouseCount_, 1);
+                EXPECT(gamepad.lastAbsX_ >= 32760U && gamepad.lastAbsX_ <= 32775U);
+            }
+
+            // 3. Backend haptics -> SessionService -> GameStreamHost outbound SPSC ring.
+            outboundPkts.store(0U);
+            gamepad.fireRumble(pluggedSerial, RumbleReport{32000U, 16000U, 200U});
+            gamepad.fireLightbar(pluggedSerial, 10U, 20U, 30U);
+            TriggerEffectsReport trig{};
+            trig.left[0] = 2U;
+            trig.right[0] = 6U;
+            gamepad.fireTriggers(pluggedSerial, trig);
+            gamepad.firePlayerLeds(pluggedSerial, 0x05U);
+
+            EXPECT_EQ(ctrl.drainOutbound(), size_t{4});
+            EXPECT_EQ(outboundPkts.load(), 4U);
+            ctrl.setPacketSink(nullptr, nullptr);
+        }
+
+        {
+            TEST(
+                "HTTPS /cancel and IGameStreamHostPort::stop tear down session, pads, and sockets");
+            httplib::SSLClient httpsCli("127.0.0.1", static_cast<int>(st.httpsPort),
+                                        cliCertPath.string(), cliKeyPath.string());
+            httpsCli.enable_server_certificate_verification(false);
+            const auto cancelRes = httpsCli.Get("/cancel");
+            EXPECT(cancelRes && cancelRes->status == 200);
+            EXPECT(cancelRes->body.find("<cancel>1</cancel>") != std::string::npos);
+            EXPECT_EQ(port.status().activeSessions, 0U);
+            {
+                std::lock_guard<std::mutex> lk(gamepad.mtx_);
+                EXPECT(gamepad.plugged_.empty());
+                EXPECT(gamepad.unplugCount_ >= 1);
+            }
+
+            port.stop();
+            const auto afterStop = port.status();
+            EXPECT(afterStop.compiled);
+            EXPECT(!afterStop.enabled);
+            EXPECT(!afterStop.running);
+            EXPECT_EQ(afterStop.activeSessions, 0U);
+        }
+
+        screen.stop();
+        satellite::test::removeTestDir(tmpDir);
+    });
+}

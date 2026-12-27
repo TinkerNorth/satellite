@@ -3334,7 +3334,13 @@ if(TARGET satellite)
     )
     add_library(satellite_gamestream STATIC ${SATELLITE_GAMESTREAM_SOURCES})
     target_include_directories(satellite_gamestream PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_compile_definitions(satellite_gamestream PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
+    target_compile_definitions(satellite_gamestream PRIVATE
+        CPPHTTPLIB_NO_EXCEPTIONS
+        CPPHTTPLIB_OPENSSL_SUPPORT
+    )
+    if(WIN32)
+        target_compile_definitions(satellite_gamestream PRIVATE _WIN32_WINNT=0x0A00)
+    endif()
     satellite_test_warnings(satellite_gamestream)
     satellite_link_opus(satellite_gamestream PUBLIC)
     satellite_link_sodium(satellite_gamestream PUBLIC)
@@ -3345,6 +3351,9 @@ if(TARGET satellite)
         target_link_libraries(satellite_gamestream PUBLIC
             "-framework CoreFoundation" "-framework Security")
     endif()
+
+    target_sources(satellite PRIVATE src/gamestream/gs_satellite_adapter.cpp)
+    target_link_libraries(satellite PRIVATE satellite_gamestream)
 
     foreach(gs_test IN ITEMS
         test_gamestream_pairing
@@ -3359,13 +3368,48 @@ if(TARGET satellite)
         )
         if(gs_test STREQUAL "test_gamestream_http")
             target_sources(${gs_test} PRIVATE src/net/mdns_records.cpp)
-            target_compile_definitions(${gs_test} PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
+            target_compile_definitions(${gs_test} PRIVATE
+                CPPHTTPLIB_NO_EXCEPTIONS
+                CPPHTTPLIB_OPENSSL_SUPPORT
+            )
         elseif(gs_test STREQUAL "test_gamestream_media")
             satellite_link_opus(${gs_test})
+        endif()
+        if(WIN32)
+            target_compile_definitions(${gs_test} PRIVATE _WIN32_WINNT=0x0A00)
+            if(MINGW)
+                target_link_options(${gs_test} PRIVATE -static)
+            endif()
         endif()
         target_include_directories(${gs_test} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_link_libraries(${gs_test} PRIVATE satellite_gamestream)
         satellite_test_target(${gs_test})
         add_test(NAME ${gs_test} COMMAND ${gs_test})
     endforeach()
+
+    add_executable(test_gamestream_adapter
+        tests/test_gamestream_adapter.cpp
+        src/gamestream/gs_satellite_adapter.cpp
+        src/net/mdns_protocol.cpp
+    )
+    target_compile_definitions(test_gamestream_adapter PRIVATE
+        CPPHTTPLIB_NO_EXCEPTIONS
+        CPPHTTPLIB_OPENSSL_SUPPORT
+    )
+    if(WIN32)
+        target_compile_definitions(test_gamestream_adapter PRIVATE _WIN32_WINNT=0x0A00)
+        if(MINGW)
+            target_link_options(test_gamestream_adapter PRIVATE -static)
+        endif()
+    endif()
+    target_include_directories(test_gamestream_adapter PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    satellite_use_platform_headers(test_gamestream_adapter)
+    satellite_link_opus(test_gamestream_adapter)
+    satellite_link_sodium(test_gamestream_adapter)
+    target_link_libraries(test_gamestream_adapter PRIVATE
+        satellite_gamestream
+        satellite_test_session_plain
+    )
+    satellite_test_target(test_gamestream_adapter)
+    add_test(NAME test_gamestream_adapter COMMAND test_gamestream_adapter)
 endif()

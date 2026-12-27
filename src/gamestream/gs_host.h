@@ -52,6 +52,14 @@ class GameStreamHost {
     // false -> sends mDNS TTL=0 goodbye and closes every socket immediately.
     bool setEnabled(bool enabled);
     bool isEnabled() const noexcept { return enabled_.load(std::memory_order_acquire); }
+    bool hasActiveSession() const noexcept {
+        return activeSession_.load(std::memory_order_acquire);
+    }
+
+    // Updates host identity (ports, capabilities, IP/MAC, double-refresh).
+    // Safe to call while disabled before enabling, or while enabled to refresh
+    // live /serverinfo metadata.
+    void updateHostIdentity(HostIdentity identity);
 
     // Pairing windows (time-bounded, 1-guess burn + exponential backoff).
     bool openPairingWindow(std::string pin, uint32_t ttlSec = 120);
@@ -121,8 +129,10 @@ class GameStreamHost {
 
     mutable TrackedMutex lifecycleMutex_{"gamestream.host"};
     GameStreamHostOptions options_;
+    IGameStreamMediaBridge* mediaBridge_ = nullptr;
     bool initialized_ = false;
     std::atomic<bool> enabled_{false};
+    std::atomic<bool> activeSession_{false};
 
     GameStreamTrustStore trustStore_;
     GameStreamPairing pairing_;

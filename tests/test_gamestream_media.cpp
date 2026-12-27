@@ -38,17 +38,30 @@ struct NoAllocScope {
     size_t count() const noexcept { return g_allocCount; }
 };
 
-} // namespace
-
-void* operator new(size_t size) {
+void* gsAlloc(size_t size) noexcept {
     if (g_countAllocs) { ++g_allocCount; }
-    void* p = std::malloc(size == 0U ? 1U : size);
+    return std::malloc(size == 0U ? 1U : size);
+}
+
+void* gsOrThrow(void* p) {
     if (p == nullptr) { throw std::bad_alloc(); }
     return p;
 }
 
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete(void* p, size_t) noexcept { std::free(p); }
+void (*volatile const gsFree)(void*) = std::free;
+
+} // namespace
+
+void* operator new(size_t size) { return gsOrThrow(gsAlloc(size)); }
+void* operator new[](size_t size) { return gsOrThrow(gsAlloc(size)); }
+void* operator new(size_t size, const std::nothrow_t&) noexcept { return gsAlloc(size); }
+void* operator new[](size_t size, const std::nothrow_t&) noexcept { return gsAlloc(size); }
+void operator delete(void* p) noexcept { gsFree(p); }
+void operator delete[](void* p) noexcept { gsFree(p); }
+void operator delete(void* p, size_t) noexcept { gsFree(p); }
+void operator delete[](void* p, size_t) noexcept { gsFree(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { gsFree(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { gsFree(p); }
 
 namespace {
 

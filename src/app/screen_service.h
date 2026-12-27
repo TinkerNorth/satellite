@@ -37,6 +37,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <future>
@@ -283,6 +284,32 @@ struct ScreenWaits {
     std::chrono::microseconds launcherHandoffGrace{0};
 };
 
+// External media attachment (used by the opt-in GameStream host adapter) to drive
+// Satellite's capture/encode, virtual display, and 5 ms audio pipeline with zero
+// locks and zero heap allocations on the media hot path.
+struct ExternalMediaRequest {
+    std::string appId; // empty or DESKTOP_APP_ID -> Desktop
+    VideoParams video{};
+    uint64_t initialBitrateBps = 20'000'000;
+    uint64_t minBitrateBps = 5'000'000;
+    uint64_t maxBitrateBps = 20'000'000;
+    DisplayStrategy displayStrategy = DisplayStrategy::Auto;
+    RefreshMultiplier refreshMultiplier = RefreshMultiplier::X1;
+    HdrMode hdrMode = HdrMode::Auto;
+    bool matchClientMode = true;
+    uint8_t audioChannels = 2; // 0 = no audio, 2 / 6 / 8
+    uint8_t clientIdentitySlot = 1U;
+};
+
+class IExternalMediaSink {
+  public:
+    virtual ~IExternalMediaSink() = default;
+    // Hot-path callbacks from capture/encode & sound threads: zero locks, zero allocs.
+    virtual void onExternalVideoFrame(const EncodedPicture& picture) noexcept = 0;
+    virtual void onExternalAudioPcm5ms(const float* interleavedPcm,
+                                       size_t totalSamples) noexcept = 0;
+};
+
 class ScreenService final : public IScreenSessionsPort {
   public:
     ScreenService(const ScreenPorts& ports, ScreenSettings settings, SessionService& sessions,
@@ -346,6 +373,14 @@ class ScreenService final : public IScreenSessionsPort {
 
     // The port in the settings may be another one now.
     void settingsChanged();
+
+    // External media attachment (opt-in GameStream host adapter).
+    bool startExternalMedia(const ExternalMediaRequest& req, IExternalMediaSink* sink);
+    bool updateExternalMedia(const ExternalMediaRequest& req);
+    void stopExternalMedia();
+    void requestExternalKeyframe() noexcept;
+    void requestExternalRepair(uint32_t refFrame) noexcept;
+    void setExternalTargetBitrateBps(uint64_t bps) noexcept;
 
     void onSessionsEnded(const std::vector<EndedSession>& ended, SessionEnding how) override;
     void onScreenGrantLost(const EndedSession& session) override;
@@ -601,6 +636,68 @@ class ScreenService final : public IScreenSessionsPort {
     uint64_t nextCastLaneId_ = 1;
     std::optional<cast::StreamFigures> lastCastFigures_;
     uint32_t soundPtimeMs_ = 5;
+
+    class ExternalPictureSink final : public IPictureSink {
+      public:
+        void reset(IExternalMediaSink* sink, uint64_t targetBps, uint32_t fps,
+                   uint32_t maxBytes) noexcept;
+        void detachSink() noexcept;
+        void requestKeyframe() noexcept;
+        void requestRepair(uint32_t refFrame) noexcept;
+        void setTargetBitrateBps(uint64_t bps) noexcept;
+        bool failed() const noexcept { return failed_.load(std::memory_order_acquire); }
+        uint32_t framesSent() const noexcept { return framesSent_.load(std::memory_order_relaxed); }
+
+        std::optional<PictureOrder> takeOrder(bool fresh) noexcept override;
+        void onPicture(const EncodedPicture& picture) noexcept override;
+        void onCannot() noexcept override;
+        void onLeftOut() noexcept override {}
+        void onBlocked(bool) noexcept override {}
+        void onFailed(PictureStage stage, int64_t code) noexcept override;
+
+      private:
+        std::atomic<IExternalMediaSink*> sink_{nullptr};
+        std::atomic<uint32_t> inFlight_{0};
+        std::atomic<uint64_t> targetBps_{20'000'000};
+        std::atomic<uint32_t> fps_{60};
+        std::atomic<uint32_t> maxBytes_{STREAM_MAX_FRAME_BYTES};
+        std::atomic<bool> wantKeyframe_{true};
+        std::atomic<bool> wantRepair_{false};
+        std::atomic<uint32_t> repairRefFrame_{0};
+        std::atomic<uint32_t> nextFrame_{1};
+        std::atomic<uint32_t> lastFrame_{0};
+        std::atomic<uint32_t> framesSent_{0};
+        std::atomic<bool> failed_{false};
+    };
+
+    class ExternalSoundSink final : public ISoundSink {
+      public:
+        void reset(IExternalMediaSink* sink, uint8_t channels) noexcept;
+        void detachSink() noexcept;
+        bool failed() const noexcept { return failed_.load(std::memory_order_acquire); }
+
+        void onSound(PcSoundBlock block,
+                     std::chrono::steady_clock::time_point capturedAt) noexcept override;
+        void onSoundFailed(int64_t code) noexcept override;
+
+      private:
+        std::atomic<IExternalMediaSink*> sink_{nullptr};
+        std::atomic<uint32_t> inFlight_{0};
+        std::atomic<uint8_t> channels_{2};
+        std::atomic<bool> failed_{false};
+        std::array<float, PC_SOUND_BLOCK_FRAMES * AUDIO_MAX_CHANNELS> upmixBuf_{};
+    };
+
+    struct ActiveExternalMedia {
+        ExternalMediaRequest req;
+        IExternalMediaSink* sink = nullptr;
+    };
+    std::optional<ActiveExternalMedia> externalMedia_;
+    bool externalPictureActive_ = false;
+    bool externalSoundActive_ = false;
+    std::condition_variable_any externalStopCv_;
+    ExternalPictureSink externalPictureSink_;
+    ExternalSoundSink externalSoundSink_;
 
     std::thread worker_;
 };

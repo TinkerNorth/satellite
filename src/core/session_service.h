@@ -82,6 +82,25 @@ class SessionService {
     void setSessionModeCallback(SessionModeCallback cb);
     void setClipboardCallback(ClipboardCallback cb);
 
+    // Lock-free feedback hooks for an external virtual controller owner (such as
+    // the opt-in GameStream host). All function pointers must be noexcept and
+    // non-blocking; the pointed-to struct must outlive releaseExternalController().
+    struct ExternalGamepadFeedback {
+        void* user = nullptr;
+        void (*onRumble)(void* user, uint32_t serial,
+                         const RumbleReport& report) noexcept = nullptr;
+        void (*onLightbar)(void* user, uint32_t serial, uint8_t r, uint8_t g,
+                           uint8_t b) noexcept = nullptr;
+        void (*onTriggerEffects)(void* user, uint32_t serial,
+                                 const TriggerEffectsReport& report) noexcept = nullptr;
+        void (*onPlayerLeds)(void* user, uint32_t serial, uint8_t ledMask) noexcept = nullptr;
+    };
+
+    IGamepadPort& gamepadBackend() noexcept { return backend_; }
+    uint32_t allocateExternalController(GamepadIdentity identity,
+                                        const ExternalGamepadFeedback* feedback);
+    void releaseExternalController(uint32_t serial);
+
     // The screen half of the host: what it can show, whether it may, its epoch
     // and the way to say that moved. Wired once at startup, before any thread
     // reads it, like the audio policy. The two functions run under the state
@@ -615,7 +634,7 @@ class SessionService {
             pad_{};
     };
     static_assert(sizeof(RumbleHotState) == 64U);
-    struct alignas(64) FeedbackHotState {
+    struct FeedbackHotState {
         std::atomic<uint32_t> gen{0};
         std::atomic<uint8_t> testHeldLanes{0};
         std::atomic<uint8_t> lastGameOutput{0};
@@ -704,6 +723,10 @@ class SessionService {
     };
     std::array<FeedbackHotState, MAX_BACKEND_CONTROLLERS + 1> feedbackHot_{};
     std::array<RumbleHotState, MAX_BACKEND_CONTROLLERS + 1> rumbleHot_{};
+    std::array<std::atomic<const ExternalGamepadFeedback*>, MAX_BACKEND_CONTROLLERS + 1>
+        externalFeedback_{};
+    bool externalSerial_[MAX_BACKEND_CONTROLLERS] = {};
+    int externalActiveControllers_ = 0;
     uint32_t hotMs(std::chrono::steady_clock::time_point now) const noexcept;
     template <typename EmitFn>
     bool drainRumbleTx(RumbleHotState& st, uint32_t gen, bool fromHid, uint16_t requestedDurationMs,

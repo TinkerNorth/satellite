@@ -17,10 +17,13 @@
 #include "net/receiver.h"
 #include "net/webserver.h"
 #include "net/discovery.h"
+#include "net/local_iface.h"
+#include "net/machine_id.h"
 #include "net/mdns_responder.h"
 #include "net/pairing.h"
 #include "net/session_crypto.h"
 #include "net/tls.h"
+#include "gamestream/gs_satellite_adapter.h"
 
 #include "adapters/client_adapter.h"
 #include "adapters/log_adapter.h"
@@ -33,6 +36,7 @@
 #include "platform/linux/screen/linux_screen_sign.h"
 #include "platform/linux/screen/x11_capture.h"
 
+#include "core/ipv4_util.h"
 #include "core/session_service.h"
 #include "core/update_service.h"
 
@@ -442,11 +446,29 @@ int main() {
     controllerDb.load();
     controllerDb.start();
 
+    // Opt-in clean-room GameStream LAN host (off by default; zero sockets until enabled).
+    satellite::gamestream::GameStreamSatelliteOptions gsOpts;
+    gsOpts.isolatedTrustDir = std::filesystem::path(configPath()).parent_path() / "gamestream";
+    gsOpts.uniqueId = ensureMachineId();
+    gsOpts.refreshIdentity = [](satellite::gamestream::HostIdentity& id) {
+        char hostBuf[128] = {};
+        if (netGetHostname(hostBuf, sizeof(hostBuf)) && hostBuf[0] != '\0') {
+            id.hostName = hostBuf;
+        }
+        const std::string iface = g_configStore->current()->networkInterface;
+        uint32_t ipv4 = 0U;
+        if (resolveBoundIPv4(iface, ipv4)) { id.localIp = satellite::formatIPv4Nbo(ipv4); }
+        const std::string mac = primaryMacAddress(iface);
+        if (!mac.empty()) { id.macAddress = mac; }
+    };
+    satellite::gamestream::GameStreamSatelliteAdapter gamestreamHost(std::move(gsOpts), svc,
+                                                                     &screen, &logAdapter);
+
     // The routes and the servers they are registered on, here for the whole
     // run: the server threads are joined before any of these goes.
     PinRotation pins;
-    const RouteServices services{svc,     pins,    &updateService, &controllerDb,
-                                 &screen, nullptr, nullptr,        &serverCertSha256Hex};
+    const RouteServices services{svc,     pins,    &updateService,  &controllerDb,
+                                 &screen, nullptr, &gamestreamHost, &serverCertSha256Hex};
     HttpServers servers;
     satellite::linuxos::LinuxSessionWatcher sessionWatcher;
     sessionWatcher.start([&screen] {
@@ -456,6 +478,10 @@ int main() {
     });
     screenSign.start();
     screen.start();
+    if (const auto gsCfg = g_configStore->current(); gsCfg->gamestreamHost) {
+        gamestreamHost.start(static_cast<uint16_t>(gsCfg->gamestreamHttpPort),
+                             gsCfg->gamestreamAllowDoubleRefresh);
+    }
     openClientServer(servers);
     openNetlinkWakePipe();
     Workers workers = startWorkers(svc, clientAdapter, servers, services);
@@ -471,6 +497,7 @@ int main() {
     stopServers(servers);
     updateService.stop();
     joinWorkers(workers);
+    gamestreamHost.stop();
     screen.setChangeCallback({});
     screen.stop();
     screenSign.stop();

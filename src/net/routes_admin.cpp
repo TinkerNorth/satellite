@@ -374,7 +374,10 @@ static void configRoute(const RouteServices& services, ConfigEffects& effects, c
     const Json body = parseBody(req.body);
     const std::set<long> held = portsOfOtherPrograms(services, body);
     const bool wasBlanking = g_configStore->screenBlankPhysicalMonitors();
-    const bool wasGamestream = g_configStore->gamestreamHost();
+    const std::shared_ptr<const Config> beforeCfg = g_configStore->current();
+    const bool wasGamestream = beforeCfg->gamestreamHost;
+    const int wasGamestreamPort = beforeCfg->gamestreamHttpPort;
+    const bool wasGamestreamDoubleRefresh = beforeCfg->gamestreamAllowDoubleRefresh;
     ConfigPatchOutcome patch;
     const std::shared_ptr<const Config> cfg = g_configStore->update([&](Config& next) {
         patch = applyConfigPatch(body, next, [&](long port) { return held.contains(port); });
@@ -386,7 +389,9 @@ static void configRoute(const RouteServices& services, ConfigEffects& effects, c
     services.svc.setAllowClipboardSync(cfg->allowClipboardSync);
     services.svc.notifyScreenPolicyChanged();
     if (services.gamestream != nullptr) {
-        if (!wasGamestream && cfg->gamestreamHost) {
+        if (cfg->gamestreamHost &&
+            (!wasGamestream || wasGamestreamPort != cfg->gamestreamHttpPort ||
+             wasGamestreamDoubleRefresh != cfg->gamestreamAllowDoubleRefresh)) {
             services.gamestream->start(static_cast<uint16_t>(cfg->gamestreamHttpPort),
                                        cfg->gamestreamAllowDoubleRefresh);
         } else if (wasGamestream && !cfg->gamestreamHost) {

@@ -937,11 +937,10 @@ void GameStreamControlServer::runLoop() {
         if (fd < 0) { break; }
 
 #ifdef _WIN32
-        fd_set readSet;
-        FD_ZERO(&readSet);
-        FD_SET(static_cast<SOCKET>(fd), &readSet);
-        timeval tv{0, 1000}; // 1 ms wake cadence (never Sunshine's 150 ms sleep!)
-        ::select(0, &readSet, nullptr, nullptr, &tv);
+        WSAPOLLFD pfd{};
+        pfd.fd = static_cast<SOCKET>(fd);
+        pfd.events = POLLIN;
+        ::WSAPoll(&pfd, 1U, 1); // 1 ms wake cadence (never Sunshine's 150 ms sleep!)
 #else
         pollfd pfd{};
         pfd.fd = static_cast<int>(fd);
@@ -957,7 +956,7 @@ void GameStreamControlServer::runLoop() {
                                      static_cast<int>(rxBuf.size()), 0,
                                      reinterpret_cast<sockaddr*>(&src), &srcLen);
             if (n <= 0) { break; }
-            if (static_cast<size_t>(srcLen) <= peerAddrStorage_.size()) {
+            if (static_cast<size_t>(srcLen) <= sizeof(peerAddrStorage_)) {
                 std::memcpy(peerAddrStorage_.data(), &src, static_cast<size_t>(srcLen));
                 peerAddrLen_ = static_cast<uint32_t>(srcLen);
                 hasPeer_.store(true, std::memory_order_release);

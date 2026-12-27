@@ -3,8 +3,8 @@
 #include "gamestream/gs_rtsp_server.h"
 
 #include "core/byte_order.h"
-#include "net/net_compat.h"
 #include "net/openssl_handles.h"
+#include "net/net_compat.h"
 
 #include <openssl/evp.h>
 

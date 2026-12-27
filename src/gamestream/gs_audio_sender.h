@@ -108,7 +108,7 @@ class GameStreamAudioSender {
     std::atomic<intptr_t> udpSock_{-1};
     std::atomic<uint16_t> boundPort_{0};
     std::atomic<bool> hasPeer_{false};
-    alignas(8) std::array<uint8_t, 32> peerAddrStorage_{};
+    std::array<uint64_t, 4> peerAddrStorage_{};
     uint32_t peerAddrLen_ = 0U;
 };
 
