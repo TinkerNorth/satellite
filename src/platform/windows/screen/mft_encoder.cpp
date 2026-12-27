@@ -852,10 +852,12 @@ bool MftEncoder::configureTypes(std::string& errorDetail, int64_t& errorCode) {
         }
     }
     // BT.2020 PQ (HDR10) or BT.709 (SDR) limited-range colour metadata.
-    const UINT32 primaries = hdr10_ ? K_MF_VIDEO_PRIMARIES_BT2020 : MFVideoPrimaries_BT709;
-    const UINT32 transfer = hdr10_ ? K_MF_VIDEO_TRANSFUNC_2084 : MFVideoTransFunc_709;
-    const UINT32 matrix =
-        hdr10_ ? K_MF_VIDEO_TRANSFER_MATRIX_BT2020_10 : MFVideoTransferMatrix_BT709;
+    const UINT32 primaries =
+        hdr10_ ? K_MF_VIDEO_PRIMARIES_BT2020 : static_cast<UINT32>(MFVideoPrimaries_BT709);
+    const UINT32 transfer =
+        hdr10_ ? K_MF_VIDEO_TRANSFUNC_2084 : static_cast<UINT32>(MFVideoTransFunc_709);
+    const UINT32 matrix = hdr10_ ? K_MF_VIDEO_TRANSFER_MATRIX_BT2020_10
+                                 : static_cast<UINT32>(MFVideoTransferMatrix_BT709);
     const HRESULT c1 = outType->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
     const HRESULT c2 = outType->SetUINT32(MF_MT_VIDEO_PRIMARIES, primaries);
     const HRESULT c3 = outType->SetUINT32(MF_MT_TRANSFER_FUNCTION, transfer);

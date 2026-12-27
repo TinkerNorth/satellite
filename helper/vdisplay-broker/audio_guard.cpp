@@ -6,7 +6,6 @@
 
 #include "platform/windows/audio_default_guard.h"
 
-#include <endpointvolume.h>
 #include <mmdeviceapi.h>
 
 #include <chrono>
@@ -28,6 +27,12 @@ const IID kAudioEndpointVolumeIid = {
 
 using GetProcessingPeriodProc = HRESULT(STDMETHODCALLTYPE*)(void*, LPCWSTR, INT, INT64*, INT64*);
 using SetDefaultEndpointProc = HRESULT(STDMETHODCALLTYPE*)(void*, LPCWSTR, INT);
+// Immutable Windows Vista+ COM vtable slots on IAudioEndpointVolume
+// ({5CDF2C82-841E-4546-9722-0CF74078229A}).
+constexpr size_t ENDPOINT_VOLUME_SLOT_SET_MUTE = 14U;
+constexpr size_t ENDPOINT_VOLUME_SLOT_GET_MUTE = 15U;
+using EndpointVolumeSetMuteProc = HRESULT(STDMETHODCALLTYPE*)(void*, BOOL, const GUID*);
+using EndpointVolumeGetMuteProc = HRESULT(STDMETHODCALLTYPE*)(void*, BOOL*);
 
 std::wstring utf8ToWide(const std::string& s) {
     if (s.empty()) return {};
@@ -143,17 +148,21 @@ bool setEndpointMuteState(const std::string& endpointId, bool mute, bool* outPre
     enumerator->Release();
     if (FAILED(hr) || dev == nullptr) return false;
 
-    IAudioEndpointVolume* vol = nullptr;
+    IUnknown* vol = nullptr;
     const HRESULT actHr =
         dev->Activate(kAudioEndpointVolumeIid, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&vol));
     dev->Release();
     if (FAILED(actHr) || vol == nullptr) return false;
 
+    void** vtable = *reinterpret_cast<void***>(vol);
+    auto getMute = reinterpret_cast<EndpointVolumeGetMuteProc>(vtable[ENDPOINT_VOLUME_SLOT_GET_MUTE]);
+    auto setMute = reinterpret_cast<EndpointVolumeSetMuteProc>(vtable[ENDPOINT_VOLUME_SLOT_SET_MUTE]);
+
     if (outPreviousMute != nullptr) {
         BOOL prev = FALSE;
-        if (SUCCEEDED(vol->GetMute(&prev))) { *outPreviousMute = (prev != FALSE); }
+        if (SUCCEEDED(getMute(vol, &prev))) { *outPreviousMute = (prev != FALSE); }
     }
-    const HRESULT setHr = vol->SetMute(mute ? TRUE : FALSE, nullptr);
+    const HRESULT setHr = setMute(vol, mute ? TRUE : FALSE, nullptr);
     vol->Release();
     return SUCCEEDED(setHr);
 }
@@ -216,7 +225,9 @@ bool BrokerAudioGuard::readFileToString(const std::wstring& path, std::string& o
                            FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER sz{};
-    if (GetFileSizeEx(f, &sz) == FALSE || sz.QuadPart <= 0 || sz.QuadPart > 1024 * 1024) {
+    constexpr LONGLONG MAX_BROKER_AUDIO_BYTES = 1024LL * 1024LL;
+    if (GetFileSizeEx(f, &sz) == FALSE || sz.QuadPart <= 0 ||
+        sz.QuadPart > MAX_BROKER_AUDIO_BYTES) {
         CloseHandle(f);
         return false;
     }

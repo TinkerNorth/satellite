@@ -43,7 +43,8 @@ bool isVirtualMonitorFriendlyName(const std::string& name) noexcept {
 }
 
 std::string queryTargetFriendlyName(LUID adapterId, UINT32 targetId) {
-    DISPLAYCONFIG_TARGET_DEVICE_NAME targetName{};
+    DISPLAYCONFIG_TARGET_DEVICE_NAME targetName;
+    std::memset(&targetName, 0, sizeof(targetName));
     targetName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
     targetName.header.size = sizeof(targetName);
     targetName.header.adapterId = adapterId;
@@ -53,7 +54,8 @@ std::string queryTargetFriendlyName(LUID adapterId, UINT32 targetId) {
 }
 
 std::string querySourceGdiName(LUID adapterId, UINT32 sourceId) {
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME srcName{};
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME srcName;
+    std::memset(&srcName, 0, sizeof(srcName));
     srcName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
     srcName.header.size = sizeof(srcName);
     srcName.header.adapterId = adapterId;
@@ -146,7 +148,9 @@ bool BrokerTopologyGuard::readFileToString(const std::wstring& path, std::string
                            FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER sz{};
-    if (GetFileSizeEx(f, &sz) == FALSE || sz.QuadPart <= 0 || sz.QuadPart > 4 * 1024 * 1024) {
+    constexpr LONGLONG MAX_BROKER_TOPOLOGY_BYTES = 4LL * 1024LL * 1024LL;
+    if (GetFileSizeEx(f, &sz) == FALSE || sz.QuadPart <= 0 ||
+        sz.QuadPart > MAX_BROKER_TOPOLOGY_BYTES) {
         CloseHandle(f);
         return false;
     }

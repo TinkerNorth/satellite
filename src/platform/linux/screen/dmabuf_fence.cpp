@@ -82,7 +82,10 @@ DmaBufFenceWaitResult waitSyncFileFd(int syncFileFd, int timeoutMs) noexcept {
         pfd.events = POLLIN;
         const int rc = ::poll(&pfd, 1, static_cast<int>(remainMs));
         if (rc > 0) {
-            if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+            const auto revents = static_cast<unsigned>(static_cast<uint16_t>(pfd.revents));
+            const unsigned errMask =
+                static_cast<unsigned>(POLLERR) | static_cast<unsigned>(POLLNVAL);
+            if ((revents & errMask) != 0U) {
                 out.errNo = EIO;
                 return out;
             }

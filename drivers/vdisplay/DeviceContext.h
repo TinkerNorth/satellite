@@ -11,8 +11,13 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef WIN32_NO_STATUS
+#define WIN32_NO_STATUS
+#endif
 
 #include <windows.h>
+#undef WIN32_NO_STATUS
+#include <ntstatus.h>
 #include <wdf.h>
 #include <iddcx.h>
 #include <d3d11_4.h>
@@ -61,24 +66,20 @@ struct DeviceContext {
     std::unique_ptr<HardwareCursorChannel> cursor;
 };
 
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DeviceContext, getDeviceContext)
-
 struct MonitorContext {
     DeviceContext* deviceCtx = nullptr;
     uint32_t connectorIndex = 0U;
 };
 
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MonitorContext, getMonitorContext)
-
 // Adapter.cpp
 NTSTATUS registerIddCxAdapter(DeviceContext* ctx) noexcept;
 NTSTATUS setAdapterRenderLuid(DeviceContext* ctx, LUID luid) noexcept;
-NTSTATUS EVT_IDD_CX_ADAPTER_INIT_FINISHED(_In_ IDDCX_ADAPTER adapterObject,
-                                          _In_ const IDARG_IN_ADAPTER_INIT_FINISHED* pInArgs);
-NTSTATUS EVT_IDD_CX_ADAPTER_COMMIT_MODES2(_In_ IDDCX_ADAPTER adapterObject,
-                                          _In_ const IDARG_IN_COMMITMODES2* pInArgs);
-NTSTATUS EVT_IDD_CX_ADAPTER_COMMIT_MODES(_In_ IDDCX_ADAPTER adapterObject,
-                                         _In_ const IDARG_IN_COMMITMODES* pInArgs);
+NTSTATUS onAdapterInitFinished(_In_ IDDCX_ADAPTER adapterObject,
+                               _In_ const IDARG_IN_ADAPTER_INIT_FINISHED* pInArgs);
+NTSTATUS onAdapterCommitModes2(_In_ IDDCX_ADAPTER adapterObject,
+                               _In_ const IDARG_IN_COMMITMODES2* pInArgs);
+NTSTATUS onAdapterCommitModes(_In_ IDDCX_ADAPTER adapterObject,
+                              _In_ const IDARG_IN_COMMITMODES* pInArgs);
 
 // Monitor.cpp
 std::array<uint8_t, 256> buildSyntheticEdid(const VDisplayMonitorSpecRequest& spec) noexcept;
@@ -87,21 +88,38 @@ NTSTATUS updateVirtualMonitorMode(DeviceContext* ctx,
                                   const VDisplayMonitorSpecRequest& spec) noexcept;
 void departVirtualMonitor(DeviceContext* ctx) noexcept;
 
-NTSTATUS
-EVT_IDD_CX_PARSE_MONITOR_DESCRIPTION2(_In_ const IDARG_IN_PARSEMONITORDESCRIPTION2* pInArgs,
-                                      _Out_ IDARG_OUT_PARSEMONITORDESCRIPTION* pOutArgs);
-NTSTATUS EVT_IDD_CX_MONITOR_GET_DEFAULT_DESCRIPTION_MODES(
+NTSTATUS onParseMonitorDescription2(_In_ const IDARG_IN_PARSEMONITORDESCRIPTION2* pInArgs,
+                                    _Out_ IDARG_OUT_PARSEMONITORDESCRIPTION* pOutArgs);
+NTSTATUS onMonitorGetDefaultDescriptionModes(
     _In_ IDDCX_MONITOR monitorObject, _In_ const IDARG_IN_GETDEFAULTDESCRIPTIONMODES* pInArgs,
     _Out_ IDARG_OUT_GETDEFAULTDESCRIPTIONMODES* pOutArgs);
-NTSTATUS EVT_IDD_CX_MONITOR_QUERY_TARGET_MODES2(_In_ IDDCX_MONITOR monitorObject,
-                                                _In_ const IDARG_IN_QUERYTARGETMODES2* pInArgs,
-                                                _Out_ IDARG_OUT_QUERYTARGETMODES* pOutArgs);
-NTSTATUS EVT_IDD_CX_MONITOR_ASSIGN_SWAPCHAIN(_In_ IDDCX_MONITOR monitorObject,
-                                             _In_ const IDARG_IN_SETSWAPCHAIN* pInArgs);
-NTSTATUS EVT_IDD_CX_MONITOR_UNASSIGN_SWAPCHAIN(_In_ IDDCX_MONITOR monitorObject);
+NTSTATUS onMonitorQueryTargetModes2(_In_ IDDCX_MONITOR monitorObject,
+                                    _In_ const IDARG_IN_QUERYTARGETMODES2* pInArgs,
+                                    _Out_ IDARG_OUT_QUERYTARGETMODES* pOutArgs);
+NTSTATUS onMonitorAssignSwapChain(_In_ IDDCX_MONITOR monitorObject,
+                                  _In_ const IDARG_IN_SETSWAPCHAIN* pInArgs);
+NTSTATUS onMonitorUnassignSwapChain(_In_ IDDCX_MONITOR monitorObject);
 
 // Driver.cpp helpers
 uint32_t queryWindowsBuildNumber() noexcept;
 void onBrokerHandleClosed(DeviceContext* ctx) noexcept;
+
+} // namespace satellite::vdisplay
+
+using SatelliteDeviceContext = satellite::vdisplay::DeviceContext;
+using SatelliteMonitorContext = satellite::vdisplay::MonitorContext;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(SatelliteDeviceContext, getSatelliteDeviceContext)
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(SatelliteMonitorContext, getSatelliteMonitorContext)
+
+namespace satellite::vdisplay {
+
+inline DeviceContext* getDeviceContext(WDFOBJECT object) noexcept {
+    return getSatelliteDeviceContext(object);
+}
+
+inline MonitorContext* getMonitorContext(WDFOBJECT object) noexcept {
+    return getSatelliteMonitorContext(object);
+}
 
 } // namespace satellite::vdisplay

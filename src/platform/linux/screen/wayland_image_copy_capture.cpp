@@ -36,7 +36,7 @@ struct wl_interface;
 struct wl_message {
     const char* name;
     const char* signature;
-    const wl_interface** types;
+    const wl_interface* const* types;
 };
 struct wl_interface {
     const char* name;

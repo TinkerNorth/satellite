@@ -309,7 +309,8 @@ LinuxDisplayTopologyPort::~LinuxDisplayTopologyPort() {
             static_cast<void>(restorePhysicalMonitors(err));
         }
     } catch (...) {
-        // Destructors must not throw.
+        // Destructors must not throw; clear blanked state so shutdown never stalls.
+        physicalBlanked_.store(false, std::memory_order_release);
     }
 }
 

@@ -55,6 +55,7 @@ struct alignas(64) VDisplayVersionHeader {
     uint32_t capabilitiesMask = 0U;
     uint32_t reserved[9] = {};
 };
+static_assert(sizeof(VDisplayVersionHeader) == 64U);
 
 struct VDisplayOrderSnapshot {
     uint32_t orderId = 0U;
@@ -92,6 +93,7 @@ struct alignas(64) VDisplayOrderMailbox {
     uint32_t pad0 = 0U;
     uint64_t hostHeartbeatUs = 0ULL;
 };
+static_assert(sizeof(VDisplayOrderMailbox) == 64U);
 
 struct VDisplayStatusSnapshot {
     uint32_t state = VDISPLAY_STATE_IDLE;
@@ -129,6 +131,7 @@ struct alignas(64) VDisplayDriverStatus {
     uint64_t driverHeartbeatUs = 0ULL;
     uint64_t qpcFrequency = 0ULL;
 };
+static_assert(sizeof(VDisplayDriverStatus) == 64U);
 
 struct alignas(64) VDisplayControlBlock {
     VDisplayVersionHeader version;
@@ -146,13 +149,17 @@ struct alignas(64) VDisplayAuRingHeader {
     uint32_t slotPayloadBytes = VDISPLAY_AU_SLOT_PAYLOAD_BYTES;
     uint32_t slotStrideBytes = 0U;
     uint8_t headerPad[48] = {};
-    alignas(64) std::atomic<uint64_t> writePos{0ULL};
+    std::atomic<uint64_t> writePos{0ULL};
     uint8_t writePad[56] = {};
-    alignas(64) std::atomic<uint64_t> readPos{0ULL};
+    std::atomic<uint64_t> readPos{0ULL};
     uint8_t readPad[56] = {};
-    alignas(64) std::atomic<uint64_t> overflowDrops{0ULL};
+    std::atomic<uint64_t> overflowDrops{0ULL};
     uint8_t dropPad[56] = {};
 };
+static_assert(sizeof(VDisplayAuRingHeader) == 256U);
+static_assert(offsetof(VDisplayAuRingHeader, writePos) == 64U);
+static_assert(offsetof(VDisplayAuRingHeader, readPos) == 128U);
+static_assert(offsetof(VDisplayAuRingHeader, overflowDrops) == 192U);
 
 struct alignas(64) VDisplayAuSlotHeader {
     uint32_t orderId = 0U;

@@ -15,31 +15,33 @@ PnpLockdown = 1
 
 [Standard.NTamd64.10.0...22621]
 %DeviceName% = SatelliteVDisplay_Install, SWD\SatelliteVDisplay
-%DeviceName% = SatelliteVDisplay_Install, Root\SatelliteVDisplay
 
 [SatelliteVDisplay_Install.NT]
-CopyFiles = UMDriverCopy
-AddReg = SatelliteVDisplay_Install.NT.AddReg
+Include      = wudfrd.inf
+Needs        = Wudfrd_Install.NT
+CopyFiles    = UMDriverCopy
+AddReg       = SatelliteVDisplay_Install.NT.AddReg
 FeatureScore = F9
 
 [SatelliteVDisplay_Install.NT.HW]
 AddReg = SatelliteVDisplay_Hardware_AddReg
 
 [SatelliteVDisplay_Hardware_AddReg]
-HKR,,UpperFilters,0x00010000,"IndirectKmd"
+HKR,,"UpperFilters",0x00010000,"IndirectKmd"
 HKR,WUDF,"DeviceGroupId",,"IddCxGroup"
 
 [SatelliteVDisplay_Install.NT.Services]
-AddService = WUDFRd,0x000001fa,WUDFRD_ServiceInstall
+Include = wudfrd.inf
+Needs   = Wudfrd_Install.NT.Services
 
 [SatelliteVDisplay_Install.NT.Wdf]
-UmdfService              = SatelliteVDisplay,SatelliteVDisplay_UmdfInstall
-UmdfServiceOrder         = SatelliteVDisplay
+UmdfService                = SatelliteVDisplay,SatelliteVDisplay_UmdfInstall
+UmdfServiceOrder           = SatelliteVDisplay
 UmdfKernelModeClientPolicy = AllowKernelModeClients
-UmdfFileObjectPolicy     = AllowNullAndUnknownFileObjects
-UmdfHostProcessSharing   = ProcessSharingDisabled
-UmdfFsContextUsePolicy   = CannotUseFsContexts
-UmdfExtensions           = IddCx0110
+UmdfFileObjectPolicy       = AllowNullAndUnknownFileObjects
+UmdfHostProcessSharing     = ProcessSharingDisabled
+UmdfFsContextUsePolicy     = CannotUseFsContexts
+UmdfExtensions             = IddCx0102
 
 [SatelliteVDisplay_UmdfInstall]
 UmdfLibraryVersion = 2.33.0
@@ -48,13 +50,6 @@ ServiceBinary      = %13%\SatelliteVDisplay.dll
 [SatelliteVDisplay_Install.NT.AddReg]
 HKR,,IndirectDisplay,0x00010001,1
 HKR,,EnableActiveDisplayOnSession0,0x00010001,1
-
-[WUDFRD_ServiceInstall]
-DisplayName   = %WudfRdDisplayName%
-ServiceType   = 1
-StartType     = 3
-ErrorControl  = 1
-ServiceBinary = %12%\WUDFRd.sys
 
 [DestinationDirs]
 UMDriverCopy = 13
@@ -69,7 +64,6 @@ SatelliteVDisplay.dll
 SatelliteVDisplay.dll = 1
 
 [Strings]
-ManufacturerName  = "TinkerNorth"
-DiskName          = "Satellite Virtual Display Driver Installation Disk"
-DeviceName        = "Satellite Virtual Display Adapter"
-WudfRdDisplayName = "Windows Driver Foundation - User-mode Driver Framework Reflector"
+ManufacturerName = "TinkerNorth"
+DiskName         = "Satellite Virtual Display Driver Installation Disk"
+DeviceName       = "Satellite Virtual Display Adapter"

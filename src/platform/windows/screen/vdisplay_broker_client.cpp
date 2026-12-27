@@ -143,10 +143,8 @@ bool WindowsVirtualDisplayPort::tryStartBrokerServiceLocked() const noexcept {
         DWORD bytes = 0U;
         if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp),
                                  sizeof(ssp), &bytes) != FALSE) {
-            if (ssp.dwCurrentState == SERVICE_RUNNING) {
-                started = true;
-            } else if (StartServiceW(svc, 0U, nullptr) != FALSE ||
-                       GetLastError() == ERROR_SERVICE_ALREADY_RUNNING) {
+            if (ssp.dwCurrentState == SERVICE_RUNNING || StartServiceW(svc, 0U, nullptr) != FALSE ||
+                GetLastError() == ERROR_SERVICE_ALREADY_RUNNING) {
                 started = true;
             }
         }
@@ -169,12 +167,8 @@ bool WindowsVirtualDisplayPort::ensureConnectedLocked(std::string& errorDetail) 
     HANDLE h = tryOpen();
     if (h == INVALID_HANDLE_VALUE) {
         const DWORD err = GetLastError();
-        if (err == ERROR_FILE_NOT_FOUND) {
-            (void)tryStartBrokerServiceLocked();
-            if (WaitNamedPipeW(pipeW.c_str(), BROKER_PIPE_CONNECT_TIMEOUT_MS) != FALSE) {
-                h = tryOpen();
-            }
-        } else if (err == ERROR_PIPE_BUSY) {
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PIPE_BUSY) {
+            if (err == ERROR_FILE_NOT_FOUND) { (void)tryStartBrokerServiceLocked(); }
             if (WaitNamedPipeW(pipeW.c_str(), BROKER_PIPE_CONNECT_TIMEOUT_MS) != FALSE) {
                 h = tryOpen();
             }

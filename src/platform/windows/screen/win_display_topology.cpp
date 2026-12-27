@@ -133,7 +133,9 @@ bool WindowsDisplayTopologyPort::readFileToString(const std::wstring& path, std:
                            FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER sz{};
-    if (GetFileSizeEx(f, &sz) == FALSE || sz.QuadPart <= 0 || sz.QuadPart > 4 * 1024 * 1024) {
+    constexpr LONGLONG MAX_TOPOLOGY_JOURNAL_BYTES = 4LL * 1024LL * 1024LL;
+    if (GetFileSizeEx(f, &sz) == FALSE || sz.QuadPart <= 0 ||
+        sz.QuadPart > MAX_TOPOLOGY_JOURNAL_BYTES) {
         CloseHandle(f);
         return false;
     }
@@ -362,7 +364,8 @@ bool WindowsDisplayTopologyPort::blankPhysicalMonitors(const std::string& virtua
 
     std::vector<DISPLAYCONFIG_PATH_INFO> virtualOnly;
     for (auto& p : paths) {
-        DISPLAYCONFIG_SOURCE_DEVICE_NAME src{};
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME src;
+        std::memset(&src, 0, sizeof(src));
         src.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
         src.header.size = sizeof(src);
         src.header.adapterId = p.sourceInfo.adapterId;

@@ -164,7 +164,8 @@ std::vector<DxgiOutputMeta> queryDxgiOutputs() {
 }
 
 std::string queryTargetFriendlyName(LUID adapterId, UINT32 targetId) {
-    DISPLAYCONFIG_TARGET_DEVICE_NAME target{};
+    DISPLAYCONFIG_TARGET_DEVICE_NAME target;
+    std::memset(&target, 0, sizeof(target));
     target.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
     target.header.size = sizeof(target);
     target.header.adapterId = adapterId;
@@ -174,7 +175,8 @@ std::string queryTargetFriendlyName(LUID adapterId, UINT32 targetId) {
 }
 
 std::wstring querySourceGdiName(LUID adapterId, UINT32 sourceId) {
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME src{};
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME src;
+    std::memset(&src, 0, sizeof(src));
     src.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
     src.header.size = sizeof(src);
     src.header.adapterId = adapterId;
@@ -184,7 +186,8 @@ std::wstring querySourceGdiName(LUID adapterId, UINT32 sourceId) {
 }
 
 std::string queryAdapterDevicePath(LUID adapterId) {
-    DISPLAYCONFIG_ADAPTER_NAME name{};
+    DISPLAYCONFIG_ADAPTER_NAME name;
+    std::memset(&name, 0, sizeof(name));
     name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
     name.header.size = sizeof(name);
     name.header.adapterId = adapterId;

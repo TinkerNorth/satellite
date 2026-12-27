@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 // Hardware cursor channel for SatelliteVDisplay.dll.
-// Registers IddCxMonitorSetupHardwareCursor2 (256x256 alpha + XOR cursor support),
+// Registers IddCxMonitorSetupHardwareCursor (256x256 alpha + XOR cursor support),
 // waits on hNewCursorDataEvent, queries IddCxMonitorQueryHardwareCursor3, and
 // either publishes cursor shapes/coordinates into VDisplayCursorSection (when
 // cursorSeparate == 1) or updates the swap-chain's GPU cursor overlay bitmap.

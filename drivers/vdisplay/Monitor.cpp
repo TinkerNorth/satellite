@@ -264,7 +264,7 @@ NTSTATUS createVirtualMonitor(DeviceContext* ctx, const VDisplayMonitorSpecReque
         {0x53U, 0x41U, 0x54U, 0x56U, 0x44U, 0x00U, 0x00U, spec.clientIdentitySlot}};
 
     WDF_OBJECT_ATTRIBUTES monAttrs;
-    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&monAttrs, MonitorContext);
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&monAttrs, SatelliteMonitorContext);
 
     IDARG_IN_MONITORCREATE createIn{};
     createIn.ObjectAttributes = &monAttrs;
@@ -332,9 +332,8 @@ void departVirtualMonitor(DeviceContext* ctx) noexcept {
     ctx->monitorConnected.store(false, std::memory_order_release);
 }
 
-NTSTATUS
-EVT_IDD_CX_PARSE_MONITOR_DESCRIPTION2(_In_ const IDARG_IN_PARSEMONITORDESCRIPTION2* pInArgs,
-                                      _Out_ IDARG_OUT_PARSEMONITORDESCRIPTION* pOutArgs) {
+NTSTATUS onParseMonitorDescription2(_In_ const IDARG_IN_PARSEMONITORDESCRIPTION2* pInArgs,
+                                    _Out_ IDARG_OUT_PARSEMONITORDESCRIPTION* pOutArgs) {
     if (pInArgs == nullptr || pOutArgs == nullptr) return STATUS_INVALID_PARAMETER;
     pOutArgs->MonitorModeBufferOutputCount = 0U;
     pOutArgs->PreferredMonitorModeIdx = NO_PREFERRED_MODE;
@@ -360,7 +359,7 @@ EVT_IDD_CX_PARSE_MONITOR_DESCRIPTION2(_In_ const IDARG_IN_PARSEMONITORDESCRIPTIO
     return STATUS_INVALID_PARAMETER;
 }
 
-NTSTATUS EVT_IDD_CX_MONITOR_GET_DEFAULT_DESCRIPTION_MODES(
+NTSTATUS onMonitorGetDefaultDescriptionModes(
     _In_ IDDCX_MONITOR monitorObject, _In_ const IDARG_IN_GETDEFAULTDESCRIPTIONMODES* pInArgs,
     _Out_ IDARG_OUT_GETDEFAULTDESCRIPTIONMODES* pOutArgs) {
     if (pInArgs == nullptr || pOutArgs == nullptr) return STATUS_INVALID_PARAMETER;
@@ -391,9 +390,9 @@ NTSTATUS EVT_IDD_CX_MONITOR_GET_DEFAULT_DESCRIPTION_MODES(
     return STATUS_SUCCESS;
 }
 
-NTSTATUS EVT_IDD_CX_MONITOR_QUERY_TARGET_MODES2(_In_ IDDCX_MONITOR monitorObject,
-                                                _In_ const IDARG_IN_QUERYTARGETMODES2* pInArgs,
-                                                _Out_ IDARG_OUT_QUERYTARGETMODES* pOutArgs) {
+NTSTATUS onMonitorQueryTargetModes2(_In_ IDDCX_MONITOR monitorObject,
+                                    _In_ const IDARG_IN_QUERYTARGETMODES2* pInArgs,
+                                    _Out_ IDARG_OUT_QUERYTARGETMODES* pOutArgs) {
     if (pInArgs == nullptr || pOutArgs == nullptr) return STATUS_INVALID_PARAMETER;
     MonitorContext* monCtx = getMonitorContext(monitorObject);
     if (monCtx == nullptr || monCtx->deviceCtx == nullptr) return STATUS_INVALID_DEVICE_STATE;
@@ -408,8 +407,8 @@ NTSTATUS EVT_IDD_CX_MONITOR_QUERY_TARGET_MODES2(_In_ IDDCX_MONITOR monitorObject
     return STATUS_SUCCESS;
 }
 
-NTSTATUS EVT_IDD_CX_MONITOR_ASSIGN_SWAPCHAIN(_In_ IDDCX_MONITOR monitorObject,
-                                             _In_ const IDARG_IN_SETSWAPCHAIN* pInArgs) {
+NTSTATUS onMonitorAssignSwapChain(_In_ IDDCX_MONITOR monitorObject,
+                                  _In_ const IDARG_IN_SETSWAPCHAIN* pInArgs) {
     if (pInArgs == nullptr) return STATUS_INVALID_PARAMETER;
     MonitorContext* monCtx = getMonitorContext(monitorObject);
     if (monCtx == nullptr || monCtx->deviceCtx == nullptr) return STATUS_INVALID_DEVICE_STATE;
@@ -425,7 +424,7 @@ NTSTATUS EVT_IDD_CX_MONITOR_ASSIGN_SWAPCHAIN(_In_ IDDCX_MONITOR monitorObject,
     return ctx->swapChain->start();
 }
 
-NTSTATUS EVT_IDD_CX_MONITOR_UNASSIGN_SWAPCHAIN(_In_ IDDCX_MONITOR monitorObject) {
+NTSTATUS onMonitorUnassignSwapChain(_In_ IDDCX_MONITOR monitorObject) {
     MonitorContext* monCtx = getMonitorContext(monitorObject);
     if (monCtx == nullptr || monCtx->deviceCtx == nullptr) return STATUS_SUCCESS;
     DeviceContext* ctx = monCtx->deviceCtx;

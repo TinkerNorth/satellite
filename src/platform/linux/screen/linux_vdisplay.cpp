@@ -27,7 +27,7 @@ namespace {
 
 constexpr std::array<uint8_t, 6> SWAY_IPC_MAGIC = {'i', '3', '-', 'i', 'p', 'c'};
 constexpr size_t SWAY_IPC_HEADER_SIZE = 14U;
-constexpr size_t MAX_IPC_REPLY_BYTES = 1024U * 1024U;
+constexpr size_t MAX_IPC_REPLY_BYTES = size_t{1024} * size_t{1024};
 
 constexpr const char* KWIN_BUS = "org.kde.KWin";
 constexpr const char* KWIN_SCREENCAST_PATH = "/org/kde/KWin/ScreenCast";
@@ -353,7 +353,8 @@ LinuxVirtualDisplayPort::~LinuxVirtualDisplayPort() {
     try {
         LinuxVirtualDisplayPort::stopVirtualDisplay();
     } catch (...) {
-        // Destructors must not throw.
+        // Destructors must not throw; clear published PipeWire node id.
+        activePipeWireNodeId_.store(0U, std::memory_order_release);
     }
 }
 

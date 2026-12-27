@@ -259,7 +259,7 @@ bool AmfEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
     const AMFRate frameRate = AMFConstructRate(fps_, 1U);
 
     // Non-fatal optional properties are checked silently; core setup properties must hold.
-    auto setProp = [this](const wchar_t* name, auto value) {
+    auto setProp = [this](const wchar_t* name, const auto& value) {
         const AMF_RESULT propRes = component_->SetProperty(name, value);
         return propRes == AMF_OK;
     };
@@ -565,7 +565,7 @@ WinEncodeOutput AmfEncoder::encode(const WinEncodeInput& in) {
                                          : AMF_VIDEO_ENCODER_MARK_CURRENT_WITH_LTR_INDEX;
         if (repairLtrSlot >= 0) {
             surface->SetProperty(
-                forceRefProp, static_cast<amf_int64>(1LL << static_cast<uint32_t>(repairLtrSlot)));
+                forceRefProp, static_cast<amf_int64>(1ULL << static_cast<uint32_t>(repairLtrSlot)));
         } else {
             surface->SetProperty(forceRefProp, static_cast<amf_int64>(0));
         }

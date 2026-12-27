@@ -96,7 +96,6 @@ class SwapChainProcessor {
 
     std::unique_ptr<InDriverEncoder> encoder_;
     uint32_t lastOrderId_ = 0U;
-    uint32_t lastCursorShapeGen_ = 0U;
 };
 
 } // namespace satellite::vdisplay

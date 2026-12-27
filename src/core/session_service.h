@@ -540,12 +540,16 @@ class SessionService {
         std::atomic<uint32_t> gen{0};
         std::atomic<uint32_t> hidLevel{0};
         std::atomic<uint32_t> hapticLevel{0};
+        std::atomic<uint32_t> lastSentLevel{0};
         std::atomic<int64_t> hapticExpiresTicks{0};
         std::atomic<int64_t> hapticSentTicks{0};
-        std::atomic<uint32_t> lastSentLevel{0};
         std::atomic<int64_t> lastSentExpiresTicks{0};
         std::atomic<bool> lastSentValid{false};
+        std::array<uint8_t, 64U - (4U * sizeof(std::atomic<uint32_t>)) -
+                                (3U * sizeof(std::atomic<int64_t>)) - sizeof(std::atomic<bool>)>
+            pad_{};
     };
+    static_assert(sizeof(RumbleHotState) == 64U);
     std::array<RumbleHotState, MAX_BACKEND_CONTROLLERS + 1> rumbleHot_{};
 #ifdef SATELLITE_BUILD_TESTS
     std::atomic<std::thread::id> rxOwnerForTest_{};

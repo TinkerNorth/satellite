@@ -13,7 +13,6 @@
 #include "platform/windows/audio_default_guard.h"
 
 #include <cfgmgr32.h>
-#include <endpointvolume.h>
 #include <propsys.h>
 #include <shlobj.h>
 
@@ -200,6 +199,12 @@ const DEVPROPKEY kDevpkeyHardwareIds = {
 
 using GetProcessingPeriodProc = HRESULT(STDMETHODCALLTYPE*)(void*, LPCWSTR, INT, INT64*, INT64*);
 using SetDefaultEndpointProc = HRESULT(STDMETHODCALLTYPE*)(void*, LPCWSTR, INT);
+// Immutable Windows Vista+ COM vtable slots on IAudioEndpointVolume
+// ({5CDF2C82-841E-4546-9722-0CF74078229A}); avoids MinGW endpointvolume.h macro issues.
+constexpr size_t ENDPOINT_VOLUME_SLOT_SET_MUTE = 14U;
+constexpr size_t ENDPOINT_VOLUME_SLOT_GET_MUTE = 15U;
+using EndpointVolumeSetMuteProc = HRESULT(STDMETHODCALLTYPE*)(void*, BOOL, const GUID*);
+using EndpointVolumeGetMuteProc = HRESULT(STDMETHODCALLTYPE*)(void*, BOOL*);
 
 std::string wideToUtf8(const wchar_t* s, size_t len) {
     if (s == nullptr || len == 0U) return {};
@@ -337,12 +342,11 @@ std::wstring WinVirtualAudioManager::journalPath() {
 
 bool WinVirtualAudioManager::isPidAlive(uint64_t pid) noexcept {
     if (pid == 0ULL) return false;
-    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+    HANDLE proc = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
     if (proc == nullptr) return GetLastError() == ERROR_ACCESS_DENIED;
-    DWORD code = 0;
-    const BOOL ok = GetExitCodeProcess(proc, &code);
+    const DWORD wait = WaitForSingleObject(proc, 0U);
     CloseHandle(proc);
-    return ok != FALSE && code == STILL_ACTIVE;
+    return wait == WAIT_TIMEOUT;
 }
 
 bool WinVirtualAudioManager::writeJournalAtomic(const AudioStateJournal& journal) {
@@ -373,7 +377,9 @@ bool WinVirtualAudioManager::readJournal(AudioStateJournal& out) {
                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER sz{};
-    if (GetFileSizeEx(file, &sz) == FALSE || sz.QuadPart <= 0 || sz.QuadPart > 64 * 1024) {
+    constexpr LONGLONG MAX_AUDIO_JOURNAL_BYTES = 64LL * 1024LL;
+    if (GetFileSizeEx(file, &sz) == FALSE || sz.QuadPart <= 0 ||
+        sz.QuadPart > MAX_AUDIO_JOURNAL_BYTES) {
         CloseHandle(file);
         return false;
     }
@@ -436,16 +442,22 @@ bool WinVirtualAudioManager::setEndpointMuteState(IMMDevice* endpoint, bool mute
                                                   bool* wasAlreadyMuted) {
     if (wasAlreadyMuted != nullptr) *wasAlreadyMuted = false;
     if (endpoint == nullptr) return false;
-    IAudioEndpointVolume* vol = nullptr;
+    IUnknown* vol = nullptr;
     const HRESULT hr = endpoint->Activate(kAudioEndpointVolumeIid, CLSCTX_ALL, nullptr,
                                           reinterpret_cast<void**>(&vol));
     if (FAILED(hr) || vol == nullptr) return false;
 
+    void** vtable = *reinterpret_cast<void***>(vol);
+    auto getMute =
+        reinterpret_cast<EndpointVolumeGetMuteProc>(vtable[ENDPOINT_VOLUME_SLOT_GET_MUTE]);
+    auto setMute =
+        reinterpret_cast<EndpointVolumeSetMuteProc>(vtable[ENDPOINT_VOLUME_SLOT_SET_MUTE]);
+
     BOOL prior = FALSE;
-    if (SUCCEEDED(vol->GetMute(&prior)) && wasAlreadyMuted != nullptr) {
+    if (SUCCEEDED(getMute(vol, &prior)) && wasAlreadyMuted != nullptr) {
         *wasAlreadyMuted = (prior != FALSE);
     }
-    const HRESULT setHr = vol->SetMute(mute ? TRUE : FALSE, nullptr);
+    const HRESULT setHr = setMute(vol, mute ? TRUE : FALSE, nullptr);
     vol->Release();
     return SUCCEEDED(setHr);
 }
@@ -583,15 +595,21 @@ bool WinVirtualAudioManager::muteEndpointWithJournal(IMMDevice* endpoint,
         return false;
     }
     bool alreadyMuted = false;
-    IAudioEndpointVolume* vol = nullptr;
+    IUnknown* vol = nullptr;
     const HRESULT hr = endpoint->Activate(kAudioEndpointVolumeIid, CLSCTX_ALL, nullptr,
                                           reinterpret_cast<void**>(&vol));
     if (FAILED(hr) || vol == nullptr) {
         errorDetail = "IAudioEndpointVolume activation failed";
         return false;
     }
+    void** vtable = *reinterpret_cast<void***>(vol);
+    auto getMute =
+        reinterpret_cast<EndpointVolumeGetMuteProc>(vtable[ENDPOINT_VOLUME_SLOT_GET_MUTE]);
+    auto setMute =
+        reinterpret_cast<EndpointVolumeSetMuteProc>(vtable[ENDPOINT_VOLUME_SLOT_SET_MUTE]);
+
     BOOL prior = FALSE;
-    if (SUCCEEDED(vol->GetMute(&prior))) alreadyMuted = (prior != FALSE);
+    if (SUCCEEDED(getMute(vol, &prior))) alreadyMuted = (prior != FALSE);
     if (alreadyMuted) {
         vol->Release();
         return true;
@@ -604,7 +622,7 @@ bool WinVirtualAudioManager::muteEndpointWithJournal(IMMDevice* endpoint,
     journal_.mutedBySatellite = true;
     writeJournalAtomic(journal_);
 
-    const HRESULT setHr = vol->SetMute(TRUE, nullptr);
+    const HRESULT setHr = setMute(vol, TRUE, nullptr);
     vol->Release();
     if (FAILED(setHr)) {
         journal_.mutedBySatellite = false;

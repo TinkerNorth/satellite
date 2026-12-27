@@ -462,7 +462,9 @@ InDriverEncodeResult InDriverEncoder::encodeNvenc(const InDriverEncodeFrame& fra
     pic.inputWidth = config_.width;
     pic.inputHeight = config_.height;
     pic.inputPitch = config_.width;
-    pic.encodePicFlags = keyframe ? (NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS) : 0U;
+    pic.encodePicFlags = keyframe ? (static_cast<uint32_t>(NV_ENC_PIC_FLAG_FORCEIDR) |
+                                     static_cast<uint32_t>(NV_ENC_PIC_FLAG_OUTPUT_SPSPPS))
+                                  : 0U;
     pic.frameIdx = frame.frame;
     pic.inputTimeStamp = frame.frame;
     pic.inputDuration = 1ULL;

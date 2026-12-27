@@ -498,9 +498,9 @@ bool SwapChainProcessor::acquireNextBuffer(ID3D11Texture2D** outTex, uint64_t& o
         IDARG_OUT_RELEASEANDACQUIREBUFFER2 out2{};
         const HRESULT hr = IddCxSwapChainReleaseAndAcquireBuffer2(swapChain_, &in2, &out2);
         if (FAILED(hr) || out2.MetaData.pSurface == nullptr) return false;
-        outPresentQpc = static_cast<uint64_t>(out2.MetaData.PresentationTime);
+        outPresentQpc = static_cast<uint64_t>(out2.MetaData.PresentDisplayQPCTime);
         outHdr10Surface =
-            (out2.MetaData.SurfaceColorSpace == IDDCX_COLORSPACE_RGB_FULL_G2084_NONE_P2020);
+            (out2.MetaData.SurfaceColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
         const HRESULT qhr = out2.MetaData.pSurface->QueryInterface(
             __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(outTex));
         out2.MetaData.pSurface->Release();
@@ -510,7 +510,7 @@ bool SwapChainProcessor::acquireNextBuffer(ID3D11Texture2D** outTex, uint64_t& o
     IDARG_OUT_RELEASEANDACQUIREBUFFER out1{};
     const HRESULT hr = IddCxSwapChainReleaseAndAcquireBuffer(swapChain_, &out1);
     if (FAILED(hr) || out1.MetaData.pSurface == nullptr) return false;
-    outPresentQpc = static_cast<uint64_t>(out1.MetaData.PresentationTime);
+    outPresentQpc = static_cast<uint64_t>(out1.MetaData.PresentDisplayQPCTime);
     const HRESULT qhr = out1.MetaData.pSurface->QueryInterface(__uuidof(ID3D11Texture2D),
                                                                reinterpret_cast<void**>(outTex));
     out1.MetaData.pSurface->Release();
@@ -537,11 +537,17 @@ void SwapChainProcessor::processingLoop() {
     }
 
     if (initD3D11Device()) {
-        if (ctx_->realtimeGpuPrioEnabled.load(std::memory_order_acquire)) {
-            IDARG_IN_SETREALTIMEGPUPRIORITY prio{};
-            prio.Priority = 1;
-            if (SUCCEEDED(IddCxSetRealtimeGPUPriority(swapChain_, &prio))) {
-                realtimeGpuPrioActive_.store(true, std::memory_order_release);
+        if (ctx_->realtimeGpuPrioEnabled.load(std::memory_order_acquire) && device_ != nullptr) {
+            IDXGIDevice* prioDev = nullptr;
+            if (SUCCEEDED(device_->QueryInterface(__uuidof(IDXGIDevice),
+                                                  reinterpret_cast<void**>(&prioDev))) &&
+                prioDev != nullptr) {
+                IDARG_IN_SETREALTIMEGPUPRIORITY prio{};
+                prio.pDevice = prioDev;
+                if (SUCCEEDED(IddCxSetRealtimeGPUPriority(swapChain_, &prio))) {
+                    realtimeGpuPrioActive_.store(true, std::memory_order_release);
+                }
+                prioDev->Release();
             }
         }
         encoder_ = std::make_unique<InDriverEncoder>();

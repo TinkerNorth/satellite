@@ -72,8 +72,7 @@ class RecordingPictureSink final : public IPictureSink {
     size_t frameCount() const noexcept { return frameCount_.load(std::memory_order_acquire); }
     std::vector<uint8_t> firstFrameBytes() const {
         const size_t n = firstFrameLen_.load(std::memory_order_acquire);
-        return std::vector<uint8_t>(firstFrameBuf_.begin(),
-                                    firstFrameBuf_.begin() + static_cast<ptrdiff_t>(n));
+        return {firstFrameBuf_.begin(), firstFrameBuf_.begin() + static_cast<ptrdiff_t>(n)};
     }
     bool lastHdr10() const noexcept { return lastHdr10_.load(std::memory_order_acquire); }
     uint32_t lastCaptureWaitUs() const noexcept {
@@ -262,7 +261,7 @@ void testVirtualDisplayPortAndLockFreeAuRing() {
                !stopFlag.load(std::memory_order_acquire)) {
             VDisplayOrderSnapshot snap{};
             if (readOrderMailbox(ipc.control->order, snap) && snap.orderId != 0U) {
-                const std::vector<uint8_t> cursorPixels(4U * 4U * 4U, 0xFFU);
+                const std::vector<uint8_t> cursorPixels(size_t{4} * size_t{4} * size_t{4}, 0xFFU);
                 VDisplayCursorSnapshot cur{};
                 cur.shapeGen = 1U;
                 cur.visible = true;

@@ -16,17 +16,16 @@ NTSTATUS registerIddCxAdapter(DeviceContext* ctx) noexcept {
     adapterCaps.MaxMonitorsSupported = 1U;
     adapterCaps.EndPointDiagnostics.Size = sizeof(adapterCaps.EndPointDiagnostics);
     adapterCaps.EndPointDiagnostics.TransmissionType = IDDCX_TRANSMISSION_TYPE_OTHER;
-    adapterCaps.EndPointDiagnostics.TransportType = IDDCX_TRANSPORT_TYPE_OTHER;
     adapterCaps.EndPointDiagnostics.pEndPointFriendlyName = L"Satellite Virtual Display";
     adapterCaps.EndPointDiagnostics.pEndPointManufacturerName = L"TinkerNorth";
     adapterCaps.EndPointDiagnostics.pEndPointModelName = L"SatelliteVDisplay";
     adapterCaps.EndPointDiagnostics.GammaSupport = IDDCX_FEATURE_IMPLEMENTATION_NONE;
 
-    // Enable move-region hints and physically contiguous staging surfaces for
-    // optimal zero-copy / low-latency DWM composition.
+    // Enable FP16 processing (required by IddCx 1.10 to expose HDR10 / WCG modes
+    // and call IddCxMonitorUpdateModes2) plus move-region compatibility hints.
     adapterCaps.Flags = static_cast<IDDCX_ADAPTER_FLAGS>(
         static_cast<UINT>(IDDCX_ADAPTER_FLAGS_CAN_USE_MOVE_REGIONS) |
-        static_cast<UINT>(IDDCX_ADAPTER_FLAGS_PREFER_PHYSICALLY_CONTIGUOUS));
+        static_cast<UINT>(IDDCX_ADAPTER_FLAGS_CAN_PROCESS_FP16));
 
     IDDCX_ENDPOINT_VERSION ver{};
     ver.Size = sizeof(ver);
@@ -58,8 +57,8 @@ NTSTATUS setAdapterRenderLuid(DeviceContext* ctx, LUID luid) noexcept {
     return STATUS_SUCCESS;
 }
 
-NTSTATUS EVT_IDD_CX_ADAPTER_INIT_FINISHED(_In_ IDDCX_ADAPTER adapterObject,
-                                          _In_ const IDARG_IN_ADAPTER_INIT_FINISHED* pInArgs) {
+NTSTATUS onAdapterInitFinished(_In_ IDDCX_ADAPTER adapterObject,
+                               _In_ const IDARG_IN_ADAPTER_INIT_FINISHED* pInArgs) {
     if (pInArgs == nullptr || !NT_SUCCESS(pInArgs->AdapterInitStatus)) {
         return pInArgs != nullptr ? pInArgs->AdapterInitStatus : STATUS_UNSUCCESSFUL;
     }
@@ -67,8 +66,8 @@ NTSTATUS EVT_IDD_CX_ADAPTER_INIT_FINISHED(_In_ IDDCX_ADAPTER adapterObject,
     return STATUS_SUCCESS;
 }
 
-NTSTATUS EVT_IDD_CX_ADAPTER_COMMIT_MODES2(_In_ IDDCX_ADAPTER /*adapterObject*/,
-                                          _In_ const IDARG_IN_COMMITMODES2* pInArgs) {
+NTSTATUS onAdapterCommitModes2(_In_ IDDCX_ADAPTER /*adapterObject*/,
+                               _In_ const IDARG_IN_COMMITMODES2* pInArgs) {
     if (pInArgs == nullptr) return STATUS_INVALID_PARAMETER;
     for (UINT i = 0U; i < pInArgs->PathCount; ++i) {
         const IDDCX_PATH2& path = pInArgs->pPaths[i];
@@ -85,14 +84,13 @@ NTSTATUS EVT_IDD_CX_ADAPTER_COMMIT_MODES2(_In_ IDDCX_ADAPTER /*adapterObject*/,
                                         path.TargetVideoSignalInfo.vSyncFreq.Denominator;
         }
         ctx->activeSpec.hdr10 =
-            (path.WireFormatInfo.ColorSpace == IDDCX_COLORSPACE_RGB_FULL_G2084_NONE_P2020) ? 1U
-                                                                                           : 0U;
+            (path.WireFormatInfo.ColorSpace == IDDCX_COLOR_SPACE_G2084_P2020) ? 1U : 0U;
     }
     return STATUS_SUCCESS;
 }
 
-NTSTATUS EVT_IDD_CX_ADAPTER_COMMIT_MODES(_In_ IDDCX_ADAPTER /*adapterObject*/,
-                                         _In_ const IDARG_IN_COMMITMODES* pInArgs) {
+NTSTATUS onAdapterCommitModes(_In_ IDDCX_ADAPTER /*adapterObject*/,
+                              _In_ const IDARG_IN_COMMITMODES* pInArgs) {
     if (pInArgs == nullptr) return STATUS_INVALID_PARAMETER;
     for (UINT i = 0U; i < pInArgs->PathCount; ++i) {
         const IDDCX_PATH& path = pInArgs->pPaths[i];

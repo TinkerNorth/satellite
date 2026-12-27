@@ -8,6 +8,7 @@
 #include "SwapChain.h"
 
 #include <cstring>
+#include <new>
 
 namespace satellite::vdisplay {
 
@@ -36,30 +37,29 @@ void populateDriverStatus(DeviceContext* ctx, VDisplayDriverStatusReply& reply) 
         ctx->inDriverEncodeEnabled.load(std::memory_order_acquire) ? 1U : 0U;
 }
 
-VOID EVT_WDF_FILE_CLEANUP(_In_ WDFFILEOBJECT fileObject) {
+VOID onFileCleanup(_In_ WDFFILEOBJECT fileObject) {
     WDFDEVICE device = WdfFileObjectGetDevice(fileObject);
     if (device == nullptr) return;
     DeviceContext* ctx = getDeviceContext(device);
     if (ctx != nullptr) { onBrokerHandleClosed(ctx); }
 }
 
-VOID EVT_WDF_FILE_CLOSE(_In_ WDFFILEOBJECT fileObject) {
+VOID onFileClose(_In_ WDFFILEOBJECT fileObject) {
     WDFDEVICE device = WdfFileObjectGetDevice(fileObject);
     if (device == nullptr) return;
     DeviceContext* ctx = getDeviceContext(device);
     if (ctx != nullptr) { onBrokerHandleClosed(ctx); }
 }
 
-VOID EVT_WDF_DEVICE_FILE_CREATE(_In_ WDFDEVICE device, _In_ WDFREQUEST request,
-                                _In_ WDFFILEOBJECT /*fileObject*/) {
+VOID onDeviceFileCreate(_In_ WDFDEVICE device, _In_ WDFREQUEST request,
+                        _In_ WDFFILEOBJECT /*fileObject*/) {
     DeviceContext* ctx = getDeviceContext(device);
     if (ctx != nullptr) { ctx->brokerHandleOpen.store(true, std::memory_order_release); }
     WdfRequestComplete(request, STATUS_SUCCESS);
 }
 
-VOID EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL(_In_ WDFQUEUE queue, _In_ WDFREQUEST request,
-                                        _In_ size_t outputBufferLength,
-                                        _In_ size_t inputBufferLength, _In_ ULONG ioControlCode) {
+VOID onIoDeviceControl(_In_ WDFQUEUE queue, _In_ WDFREQUEST request, _In_ size_t outputBufferLength,
+                       _In_ size_t inputBufferLength, _In_ ULONG ioControlCode) {
     WDFDEVICE device = WdfIoQueueGetDevice(queue);
     DeviceContext* ctx = getDeviceContext(device);
     if (ctx == nullptr) {
@@ -203,7 +203,7 @@ VOID EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL(_In_ WDFQUEUE queue, _In_ WDFREQUEST req
     WdfRequestCompleteWithInformation(request, status, bytesReturned);
 }
 
-NTSTATUS EVT_WDF_DEVICE_D0_ENTRY(_In_ WDFDEVICE device, _In_ WDF_POWER_DEVICE_STATE /*prevState*/) {
+NTSTATUS onDeviceD0Entry(_In_ WDFDEVICE device, _In_ WDF_POWER_DEVICE_STATE /*prevState*/) {
     DeviceContext* ctx = getDeviceContext(device);
     if (ctx == nullptr) return STATUS_INVALID_DEVICE_STATE;
     std::lock_guard<std::mutex> lock(ctx->lifecycleMtx);
@@ -211,44 +211,42 @@ NTSTATUS EVT_WDF_DEVICE_D0_ENTRY(_In_ WDFDEVICE device, _In_ WDF_POWER_DEVICE_ST
     return registerIddCxAdapter(ctx);
 }
 
-VOID EVT_WDF_OBJECT_CONTEXT_CLEANUP(_In_ WDFOBJECT object) {
+VOID onDeviceContextCleanup(_In_ WDFOBJECT object) {
     auto* ctx = getDeviceContext(object);
     if (ctx == nullptr) return;
     onBrokerHandleClosed(ctx);
     ctx->~DeviceContext();
 }
 
-NTSTATUS EVT_WDF_DRIVER_DEVICE_ADD(_In_ WDFDRIVER /*driver*/, _Inout_ PWDFDEVICE_INIT deviceInit) {
+NTSTATUS onDriverDeviceAdd(_In_ WDFDRIVER /*driver*/, _Inout_ PWDFDEVICE_INIT deviceInit) {
     WDF_PNPPOWER_EVENT_CALLBACKS pnpCallbacks;
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpCallbacks);
-    pnpCallbacks.EvtDeviceD0Entry = EVT_WDF_DEVICE_D0_ENTRY;
+    pnpCallbacks.EvtDeviceD0Entry = onDeviceD0Entry;
     WdfDeviceInitSetPnpPowerEventCallbacks(deviceInit, &pnpCallbacks);
 
     // Layer-3 handle-close watchdog: the moment the broker closes its open
     // device handle (normal stop or crash), depart the virtual display so
     // Windows immediately restores physical displays.
     WDF_FILEOBJECT_CONFIG fileConfig;
-    WDF_FILEOBJECT_CONFIG_INIT(&fileConfig, EVT_WDF_DEVICE_FILE_CREATE, EVT_WDF_FILE_CLOSE,
-                               EVT_WDF_FILE_CLEANUP);
+    WDF_FILEOBJECT_CONFIG_INIT(&fileConfig, onDeviceFileCreate, onFileClose, onFileCleanup);
     WdfDeviceInitSetFileObjectConfig(deviceInit, &fileConfig, WDF_NO_OBJECT_ATTRIBUTES);
 
-    IDDCX_CLIENT_CONFIG iddConfig;
-    IDDCX_CLIENT_CONFIG_INIT(&iddConfig);
-    iddConfig.EvtIddCxAdapterInitFinished = EVT_IDD_CX_ADAPTER_INIT_FINISHED;
-    iddConfig.EvtIddCxAdapterCommitModes2 = EVT_IDD_CX_ADAPTER_COMMIT_MODES2;
-    iddConfig.EvtIddCxParseMonitorDescription2 = EVT_IDD_CX_PARSE_MONITOR_DESCRIPTION2;
-    iddConfig.EvtIddCxMonitorGetDefaultDescriptionModes =
-        EVT_IDD_CX_MONITOR_GET_DEFAULT_DESCRIPTION_MODES;
-    iddConfig.EvtIddCxMonitorQueryTargetModes2 = EVT_IDD_CX_MONITOR_QUERY_TARGET_MODES2;
-    iddConfig.EvtIddCxMonitorAssignSwapChain = EVT_IDD_CX_MONITOR_ASSIGN_SWAPCHAIN;
-    iddConfig.EvtIddCxMonitorUnassignSwapChain = EVT_IDD_CX_MONITOR_UNASSIGN_SWAPCHAIN;
+    IDD_CX_CLIENT_CONFIG iddConfig;
+    IDD_CX_CLIENT_CONFIG_INIT(&iddConfig);
+    iddConfig.EvtIddCxAdapterInitFinished = onAdapterInitFinished;
+    iddConfig.EvtIddCxAdapterCommitModes2 = onAdapterCommitModes2;
+    iddConfig.EvtIddCxParseMonitorDescription2 = onParseMonitorDescription2;
+    iddConfig.EvtIddCxMonitorGetDefaultDescriptionModes = onMonitorGetDefaultDescriptionModes;
+    iddConfig.EvtIddCxMonitorQueryTargetModes2 = onMonitorQueryTargetModes2;
+    iddConfig.EvtIddCxMonitorAssignSwapChain = onMonitorAssignSwapChain;
+    iddConfig.EvtIddCxMonitorUnassignSwapChain = onMonitorUnassignSwapChain;
 
     NTSTATUS status = IddCxDeviceInitConfig(deviceInit, &iddConfig);
     if (!NT_SUCCESS(status)) return status;
 
     WDF_OBJECT_ATTRIBUTES devAttrs;
-    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&devAttrs, DeviceContext);
-    devAttrs.EvtCleanupCallback = EVT_WDF_OBJECT_CONTEXT_CLEANUP;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&devAttrs, SatelliteDeviceContext);
+    devAttrs.EvtCleanupCallback = onDeviceContextCleanup;
 
     WDFDEVICE device = nullptr;
     status = WdfDeviceCreate(&deviceInit, &devAttrs, &device);
@@ -262,10 +260,12 @@ NTSTATUS EVT_WDF_DRIVER_DEVICE_ADD(_In_ WDFDRIVER /*driver*/, _Inout_ PWDFDEVICE
     rawCtx->wdfDevice = device;
     rawCtx->osBuildNumber = queryWindowsBuildNumber();
 
-    IDARG_OUT_GETVERSION verOut{};
-    if (NT_SUCCESS(IddCxGetVersion(&verOut))) {
-        rawCtx->iddcxMajor = (verOut.IddCxVersion >> 8U) & 0xFFU;
-        rawCtx->iddcxMinor = verOut.IddCxVersion & 0xFFU;
+    if (IDD_IS_FUNCTION_AVAILABLE(IddCxSwapChainReleaseAndAcquireBuffer2)) {
+        rawCtx->iddcxMajor = 1U;
+        rawCtx->iddcxMinor = 10U;
+    } else {
+        rawCtx->iddcxMajor = 1U;
+        rawCtx->iddcxMinor = 9U;
     }
 
     rawCtx->capabilitiesMask = satellite::screen::VDISPLAY_CAP_IN_DRIVER_ENCODE |
@@ -280,7 +280,7 @@ NTSTATUS EVT_WDF_DRIVER_DEVICE_ADD(_In_ WDFDRIVER /*driver*/, _Inout_ PWDFDEVICE
 
     WDF_IO_QUEUE_CONFIG queueConfig;
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueConfig, WdfIoQueueDispatchSequential);
-    queueConfig.EvtIoDeviceControl = EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL;
+    queueConfig.EvtIoDeviceControl = onIoDeviceControl;
 
     WDFQUEUE queue = nullptr;
     status = WdfIoQueueCreate(device, &queueConfig, WDF_NO_OBJECT_ATTRIBUTES, &queue);
@@ -316,7 +316,7 @@ void onBrokerHandleClosed(DeviceContext* ctx) noexcept {
 extern "C" NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT driverObject,
                                 _In_ PUNICODE_STRING registryPath) {
     WDF_DRIVER_CONFIG config;
-    WDF_DRIVER_CONFIG_INIT(&config, satellite::vdisplay::EVT_WDF_DRIVER_DEVICE_ADD);
+    WDF_DRIVER_CONFIG_INIT(&config, satellite::vdisplay::onDriverDeviceAdd);
 
     WDF_OBJECT_ATTRIBUTES attrs;
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);

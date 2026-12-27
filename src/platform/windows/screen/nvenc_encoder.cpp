@@ -554,7 +554,9 @@ WinEncodeOutput NvencEncoder::encode(const WinEncodeInput& in) {
     pic.inputWidth = width_;
     pic.inputHeight = height_;
     pic.inputPitch = width_;
-    pic.encodePicFlags = keyframe ? (NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS) : 0U;
+    pic.encodePicFlags = keyframe ? (static_cast<uint32_t>(NV_ENC_PIC_FLAG_FORCEIDR) |
+                                     static_cast<uint32_t>(NV_ENC_PIC_FLAG_OUTPUT_SPSPPS))
+                                  : 0U;
     pic.frameIdx = static_cast<uint32_t>(frameIndex_);
     pic.inputTimeStamp = picTimestamp;
     pic.inputDuration = 1;

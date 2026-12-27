@@ -56,7 +56,7 @@ NTSTATUS HardwareCursorChannel::start(IDDCX_MONITOR monitor) noexcept {
     setupIn.CursorInfo = cursorCaps;
     setupIn.hNewCursorDataAvailable = newCursorEvent_;
 
-    const NTSTATUS status = IddCxMonitorSetupHardwareCursor2(monitor_, &setupIn);
+    const NTSTATUS status = IddCxMonitorSetupHardwareCursor(monitor_, &setupIn);
     if (!NT_SUCCESS(status)) {
         stop();
         return status;
