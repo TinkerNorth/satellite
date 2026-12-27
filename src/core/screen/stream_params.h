@@ -19,6 +19,20 @@ namespace satellite::screen {
 enum class VideoCodec : uint8_t { Hevc, H264 };
 const char* videoCodecName(VideoCodec codec) noexcept;
 
+// How the host produces the frames it encodes: mirroring an active desktop
+// display or rendering onto a dedicated virtual display (D-96).
+enum class CaptureStrategy : uint8_t { Mirror, Virtual };
+
+constexpr const char* captureStrategyName(CaptureStrategy strategy) noexcept {
+    switch (strategy) {
+    case CaptureStrategy::Mirror:
+        return "mirror";
+    case CaptureStrategy::Virtual:
+        return "virtual";
+    }
+    return "mirror";
+}
+
 // `Wifi` also stands for a value the host does not know.
 enum class ViewerLink : uint8_t { Wifi, Ethernet, Usb };
 

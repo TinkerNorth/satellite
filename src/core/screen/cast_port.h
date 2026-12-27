@@ -94,7 +94,13 @@ class ICastPort {
     virtual CastSearch found() const = 0;
     // `play` is another number for each picture.
     virtual void start(CastRef device, uint32_t play, bool sound) = 0;
+    virtual void startWith(CastRef device, uint32_t play, bool sound,
+                           cast::StreamOverlayMode /*overlay*/,
+                           std::optional<CaptureStrategy> /*captureStrategy*/) {
+        start(device, play, sound);
+    }
     virtual void setSound(CastRef device, bool sound) = 0;
+    virtual void setOverlay(CastRef /*device*/, cast::StreamOverlayMode /*overlay*/) {}
     virtual void stop(CastRef device, EndReason reason) = 0;
     // Nothing while there is no picture on it.
     virtual std::optional<CastPicture> picture(CastRef device) const = 0;

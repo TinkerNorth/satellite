@@ -3,6 +3,7 @@
 // The apps this PC can start and show.
 #pragma once
 
+#include "core/screen/app_close_policy.h"
 #include "core/screen/app_table.h"
 
 #include <array>
@@ -37,8 +38,11 @@ class IAppsPort {
     // on a PC is not for a log file, and a platform's own words can name it.
     virtual std::optional<int64_t> start(const std::string& id) = 0;
     virtual void bringForward(const std::string& id) = 0;
-    // Asks; never ends a process.
-    virtual void askToClose(const std::string& id) = 0;
+    // Requests closing the app (`force == false`: graceful close; `force == true`:
+    // escalated termination after verifying process identity and OS-shell denylist).
+    virtual AppCloseAttempt askToClose(const std::string& id, bool force) = 0;
+    // Cancels an in-flight start when the user closes an app while it is still starting.
+    virtual void cancelStart(const std::string& /*id*/, bool /*force*/) {}
     // Runs on any thread whenever `list` would answer differently: an app was
     // found, started or exited. Set once, before the first call; it only signals.
     virtual void setChangeCallback(std::function<void()> changed) = 0;

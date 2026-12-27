@@ -42,7 +42,9 @@ class DesktopOnly final : public IAppsPort {
     std::vector<FoundApp> list() override { return {}; }
     std::optional<int64_t> start(const std::string& /*id*/) override { return 0; }
     void bringForward(const std::string& /*id*/) override {}
-    void askToClose(const std::string& /*id*/) override {}
+    AppCloseAttempt askToClose(const std::string& /*id*/, bool /*force*/) override {
+        return AppCloseAttempt::Refused;
+    }
     void setChangeCallback(std::function<void()> /*changed*/) override {}
 };
 

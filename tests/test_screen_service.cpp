@@ -441,7 +441,7 @@ void testCloseAnApp() {
     EXPECT(phone.endedWith() == EndReason::AppExited);
     EXPECT(!isClosing());
 
-    TEST("one that stays open: after the wait it is not closing any more, with nobody asking");
+    TEST("one that stays open: after the wait it transitions to stillRunning and can be forced");
     host.apps.set({game});
     EXPECT(waitUntil([&] { return phone.read().apps[1].app.running; }));
     const auto askedAt = SteadyClock::now();
@@ -449,11 +449,16 @@ void testCloseAnApp() {
     const uint32_t asked = host.epoch.current();
     EXPECT(waitUntil([&] { return !isClosing(); }));
     EXPECT(SteadyClock::now() - askedAt >= shortWaits().appCloses - 1ms);
+    EXPECT(phone.read().apps[1].closeState == AppCloseState::StillRunning);
     EXPECT(host.epoch.current() != asked);
     EXPECT(waitUntil([&] { return host.notices.lastEpoch == host.epoch.current(); }));
+    EXPECT(host.screen.closeApp("b", "playnite", true) == CloseResult::Ok);
+    EXPECT(waitUntil([&] { return host.apps.calls().ends_with("force-close playnite;"); }));
 
-    TEST("the desktop, and an app that is not there");
+    TEST("the desktop, OS shells, and an app that is not there");
     EXPECT(host.screen.closeApp("a", "desktop") == CloseResult::NotClosable);
+    EXPECT(host.screen.closeApp("a", "desktop", true) == CloseResult::NotClosable);
+    EXPECT(host.screen.closeApp("a", "explorer.exe", true) == CloseResult::NotClosable);
     EXPECT(host.screen.closeApp("a", "nothing") == CloseResult::UnknownApp);
 }
 

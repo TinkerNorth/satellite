@@ -92,6 +92,8 @@ struct PictureSupport {
     bool canChooseScreen = false; // Linux Wayland xdg-desktop-portal interactive picker available
     // Frames back an encoder can predict from; 1 is only the frame before.
     uint32_t maxReferenceDistance = 1;
+    // Active capture mode reported on `stream.captureStrategy` and Cast `STREAM_START`.
+    CaptureStrategy captureStrategy = CaptureStrategy::Mirror;
     // Additive D-95 virtual display & strategy inventory populated by platform ports.
     VirtualDisplayDriverInfo virtualDisplayDriver;
     bool hdr10Supported = false;

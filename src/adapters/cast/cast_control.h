@@ -48,7 +48,10 @@ class CastControl final : public screen::ICastPort, public ICastAnswers {
     screen::CastSearch search() override;
     screen::CastSearch found() const override;
     void start(screen::CastRef device, uint32_t play, bool sound) override;
+    void startWith(screen::CastRef device, uint32_t play, bool sound, StreamOverlayMode overlay,
+                   std::optional<screen::CaptureStrategy> captureStrategy) override;
     void setSound(screen::CastRef device, bool sound) override;
+    void setOverlay(screen::CastRef device, StreamOverlayMode overlay) override;
     void stop(screen::CastRef device, screen::EndReason reason) override;
     std::optional<screen::CastPicture> picture(screen::CastRef device) const override;
     void close() override;

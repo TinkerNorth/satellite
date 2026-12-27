@@ -160,8 +160,11 @@ struct Phone {
     Answer write(const std::string& body) const {
         return read(pc.client.client().Post("/api/screen", auth(), body, JSON_TYPE));
     }
-    Answer close(const std::string& app) const {
-        return read(pc.client.client().Delete("/api/screen/apps/" + app, auth()));
+    Answer close(const std::string& app, const std::string& query = {}) const {
+        return read(pc.client.client().Delete("/api/screen/apps/" + app + query, auth()));
+    }
+    Answer setOverlay(const std::string& body) const {
+        return read(pc.client.client().Post("/api/screen/overlay", auth(), body, JSON_TYPE));
     }
     Answer stop() { return ask(R"({"video":"none"})"); }
 
@@ -306,7 +309,8 @@ void testTheDocument() {
                              R"("cursorChannel":false},)"
                              R"("audio":{"codec":"opus","channels":2,"sampleRate":48000,)"
                              R"("frameUs":5000,"soundStrategy":"loopback_shared"},)"
-                             R"("reportEveryFrames":1,"maxFrameBytes":4194304,"telemetry":{)"));
+                             R"("reportEveryFrames":1,"maxFrameBytes":4194304,)"
+                             R"("captureStrategy":"mirror","telemetry":{)"));
     const Json stream = jsonObject(playing.json, "stream");
     EXPECT_EQ(jsonInt(stream, "port"), static_cast<long>(pc.host.socket.port()));
     EXPECT_EQ(jsonStr(stream, "salt").size(), size_t{32});
@@ -456,7 +460,7 @@ void testClosingAnApp() {
     EXPECT(has(phone.get().body, entry + "}")); // left out while it is not closing
     const Answer closing = phone.close("dev:editor");
     EXPECT_EQ(closing.status, 200);
-    EXPECT(has(closing.body, entry + R"(,"closing":true})"));
+    EXPECT(has(closing.body, entry + R"(,"closing":true,"closeState":"closing"})"));
     EXPECT(has(closing.body, R"("app":{"id":"dev:editor","state":"running"})"));
     EXPECT(has(closing.body, R"("video":{"on":"self"},"audio":{"on":"self","route":"picture"})"));
     EXPECT(has(closing.body, R"("ended":null)"));
@@ -464,25 +468,81 @@ void testClosingAnApp() {
     EXPECT_EQ(phone.viewer->ends.load(), 0U);
 
     TEST("the operator's view says it too");
-    EXPECT(has(pc.adminGet("/api/screen").body, entry + R"(,"closing":true})"));
+    EXPECT(
+        has(pc.adminGet("/api/screen").body, entry + R"(,"closing":true,"closeState":"closing"})"));
+
+    TEST("force=true and force=1 bypass closing dedup and invoke force close on the port");
+    const Answer forced = phone.close("dev:editor", "?force=true");
+    EXPECT_EQ(forced.status, 200);
+    EXPECT(has(forced.body, entry + R"(,"closing":true,"closeState":"closing"})"));
+    EXPECT(waitUntil([&] { return pc.host.apps.calls().ends_with("force-close dev:editor;"); }));
+
+    TEST("immediate close refusal surfaces closeState stillRunning for Force close escalation");
+    pc.host.apps.closeResult = AppCloseAttempt::Refused;
+    EXPECT_EQ(phone.close("dev:editor", "?force=1").status, 200);
+    EXPECT(waitUntil(
+        [&] { return has(phone.get().body, entry + R"(,"closeState":"stillRunning"})"); }));
+    pc.host.apps.closeResult = AppCloseAttempt::Requested;
 
     TEST("an app that does not run: 200, and nothing changes");
     const long before = jsonInt(phone.get().json, "epoch");
     EXPECT_EQ(phone.close("dev:off").status, 200);
     EXPECT_EQ(jsonInt(phone.get().json, "epoch"), before);
 
-    TEST("the desktop: 400. An app the PC does not list: 404 unknownApp");
+    TEST("the desktop and OS-shell denylist: 400 even with force=true. Unlisted app: 404");
     EXPECT_EQ(phone.close("desktop").status, 400);
+    EXPECT_EQ(phone.close("desktop", "?force=true").status, 400);
+    EXPECT_EQ(phone.close("explorer.exe", "?force=true").status, 400);
+    EXPECT_EQ(phone.close("Finder", "?force=true").status, 400);
     const Answer unknown = phone.close("nothing");
     EXPECT_EQ(unknown.status, 404);
     EXPECT_EQ(jsonStr(unknown.json, "error"), std::string("unknownApp"));
     EXPECT_EQ(jsonInt(phone.get().json, "epoch"), before);
 
+    TEST("Leave stream (video: none) stops viewing while keeping the running app alive");
+    EXPECT_EQ(phone.stop().status, 200);
+    EXPECT(phone.wasTold(EndReason::Stopped));
+    EXPECT(has(phone.get().body, entry));
+
     TEST("the app has gone: END says so, and the device that asked reads it");
+    EXPECT_EQ(phone.ask(play).status, 200);
+    EXPECT(phone.sees());
     pc.host.apps.set({{"dev:editor", "dev", "Editor", false}});
     EXPECT(phone.wasTold(EndReason::AppExited));
     EXPECT(has(phone.get().body,
                R"("ended":{"reason":"appExited","what":"picture","app":"dev:editor")"));
+
+    TEST("virtual captureStrategy surfaces on stream JSON");
+    pc.host.picture.strategy = CaptureStrategy::Virtual;
+    pc.host.picture.setUnavailable(false);
+    EXPECT(waitUntil(
+        [&] { return has(pc.adminGet("/api/screen").body, R"("captureStrategy":"virtual")"); }));
+    const Answer virtualPlay = phone.ask(phone.body());
+    EXPECT_EQ(virtualPlay.status, 200);
+    EXPECT(has(virtualPlay.body, R"("captureStrategy":"virtual")"));
+
+    TEST("POST /api/screen/overlay validates input and toggles Cast HUD live");
+    EXPECT_EQ(
+        read(pc.client.client().Post("/api/screen/overlay", R"({"overlay":"pinned"})", JSON_TYPE))
+            .status,
+        401);
+    EXPECT_EQ(phone.setOverlay(R"({"overlay":"bogus"})").status, 400);
+    EXPECT_EQ(phone.setOverlay("{}").status, 400);
+    pc.host.cast.set({{4, "cast:4", "Canary TV", "Chromecast"}});
+    EXPECT(waitUntil([&] { return has(phone.get("/api/screen/targets").body, "cast:4"); }));
+    EXPECT_EQ(phone.write(R"({"app":"desktop","video":"cast:4"})").status, 200);
+    EXPECT(waitUntil([&] {
+        return pc.host.cast.lastCaptureStrategy() == CaptureStrategy::Virtual &&
+               pc.host.cast.lastStartOverlay() == satellite::cast::StreamOverlayMode::Off;
+    }));
+    const Answer pinned = phone.setOverlay(R"({"overlay":"pinned"})");
+    EXPECT_EQ(pinned.status, 200);
+    EXPECT(has(pinned.body, R"("ok":true,"overlay":"pinned","appliedToCast":true)"));
+    EXPECT(waitUntil([&] { return pc.host.cast.calls().ends_with("overlay 4 pinned;"); }));
+    const Answer off = phone.setOverlay(R"({"overlayMode":"off"})");
+    EXPECT_EQ(off.status, 200);
+    EXPECT(has(off.body, R"("ok":true,"overlay":"off","appliedToCast":true)"));
+    EXPECT(waitUntil([&] { return pc.host.cast.calls().ends_with("overlay 4 off;"); }));
 
     TEST("the screen itself cannot be deleted, and is written with POST alone");
     EXPECT_EQ(read(pc.client.client().Delete("/api/screen", phone.auth())).status, 404);

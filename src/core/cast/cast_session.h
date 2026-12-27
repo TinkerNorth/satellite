@@ -26,12 +26,18 @@ namespace satellite::cast {
 
 struct PlayAsked {
     bool sound = false;
+    StreamOverlayMode overlay = StreamOverlayMode::Off;
+    std::optional<screen::CaptureStrategy> captureStrategy = std::nullopt;
 };
 struct SoundAsked {
     bool sound = false;
 };
+struct OverlayAsked {
+    StreamOverlayMode overlay = StreamOverlayMode::Off;
+};
 struct StopAsked {
     bool failed = false; // this PC could not go on, and the TV may say so
+    StopReason reason = StopReason::None;
 };
 struct LinkUp {};
 struct LinkDown {}; // it could not be made, or it is gone
@@ -55,8 +61,9 @@ struct StreamBroken { // no way to the device, or none any more
 };
 struct TimePassed {};
 
-using CastEvent = std::variant<PlayAsked, SoundAsked, StopAsked, LinkUp, LinkDown, ProofJudged,
-                               Heard, StreamAnswered, CandidateFound, StreamBroken, TimePassed>;
+using CastEvent =
+    std::variant<PlayAsked, SoundAsked, OverlayAsked, StopAsked, LinkUp, LinkDown, ProofJudged,
+                 Heard, StreamAnswered, CandidateFound, StreamBroken, TimePassed>;
 
 // ---- What to do ---------------------------------------------------------------------
 
@@ -143,6 +150,7 @@ class CastSession {
 
     void take(const PlayAsked& asked);
     void take(const SoundAsked& asked);
+    void take(const OverlayAsked& asked);
     void take(const StopAsked& asked);
     void take(const LinkUp& up);
     void take(const LinkDown& down);
@@ -177,7 +185,7 @@ class CastSession {
     void loseApp(bool taken);
     void loseLink(CastTrouble trouble);
     void linger();
-    void stopApp();
+    void stopApp(StopReason reason = StopReason::None);
     void hangUp();
     void forget();
     void runOut();
@@ -210,6 +218,8 @@ class CastSession {
 
     // The picture asked for.
     bool sound_ = false;
+    StreamOverlayMode overlay_ = StreamOverlayMode::Off;
+    std::optional<screen::CaptureStrategy> captureStrategy_;
     bool playNext_ = false; // once this one is over
     bool relaunched_ = false;
     bool restarted_ = false;

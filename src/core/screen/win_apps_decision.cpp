@@ -102,7 +102,7 @@ WinAppEvaluation evaluateDesktop() {
 }
 
 WinAppEvaluation evaluateSteam(const WinAppsSnapshot& snapshot, HysteresisState& hysteresis,
-                               int64_t nowMs, bool seedInitial) {
+                               int64_t nowMs, bool seedInitial, bool closingSteam) {
     WinAppEvaluation eval;
     eval.id = std::string(STEAM_APP_ID);
     eval.kind = std::string(STEAM_APP_KIND);
@@ -128,6 +128,9 @@ WinAppEvaluation evaluateSteam(const WinAppsSnapshot& snapshot, HysteresisState&
     const WinWindowInfo* titleMatch = nullptr;
     const WinWindowInfo* monitorMatch = nullptr;
     for (const WinWindowInfo& win : snapshot.topLevelWindows) {
+        // Hidden or DWM-cloaked background SDL_app windows must never keep Big Picture stuck
+        // running.
+        if (!win.visible || win.cloaked) continue;
         if (!asciiEqualCi(win.className, STEAM_BP_WINDOW_CLASS)) continue;
         const bool ownedBySteam =
             std::find(helperPids.begin(), helperPids.end(), win.ownerPid) != helperPids.end();
@@ -163,8 +166,10 @@ WinAppEvaluation evaluateSteam(const WinAppsSnapshot& snapshot, HysteresisState&
         hysteresis.pendingSinceMs.reset();
         eval.running = eval.rawRunning;
     } else {
-        eval.running = stepHysteresis(hysteresis, eval.rawRunning, nowMs, STEAM_ENTER_HYSTERESIS_MS,
-                                      STEAM_LEAVE_HYSTERESIS_MS);
+        const int64_t leaveMs =
+            closingSteam ? STEAM_CLOSING_LEAVE_HYSTERESIS_MS : STEAM_LEAVE_HYSTERESIS_MS;
+        eval.running =
+            stepHysteresis(hysteresis, eval.rawRunning, nowMs, STEAM_ENTER_HYSTERESIS_MS, leaveMs);
     }
     return eval;
 }
@@ -423,13 +428,33 @@ std::optional<int64_t> hysteresisNextTransitionMs(const HysteresisState& state, 
     return *state.pendingSinceMs + requiredMs;
 }
 
+bool isWinProcessTargetSafe(const WinProcessIdentity& target, uint32_t selfPid,
+                            std::string_view expectedExeName,
+                            std::string_view expectedDir) noexcept {
+    if (!isProcessKillSafe(target.pid, selfPid, target.imagePath)) return false;
+    if (expectedExeName.empty()) return false;
+    if (!asciiEqualCi(winPathFileName(target.imagePath), expectedExeName)) return false;
+    if (!expectedDir.empty() && !winPathIsUnderDirectory(target.imagePath, expectedDir)) {
+        return false;
+    }
+    return true;
+}
+
+bool winProcessIdentityMatches(const WinProcessIdentity& before,
+                               const WinProcessIdentity& after) noexcept {
+    return before.pid != 0U && before.pid == after.pid && before.createTime100ns != 0U &&
+           before.createTime100ns == after.createTime100ns &&
+           asciiEqualCi(before.imagePath, after.imagePath);
+}
+
 WinAppsEvaluation evaluateWinAppsSnapshot(const WinAppsSnapshot& snapshot,
                                           HysteresisState& steamHysteresis, int64_t nowMs,
-                                          bool seedInitial) {
+                                          bool seedInitial, bool closingSteam) {
     WinAppsEvaluation result;
     result.details.reserve(3);
     result.details.push_back(evaluateDesktop());
-    result.details.push_back(evaluateSteam(snapshot, steamHysteresis, nowMs, seedInitial));
+    result.details.push_back(
+        evaluateSteam(snapshot, steamHysteresis, nowMs, seedInitial, closingSteam));
     result.details.push_back(evaluatePlaynite(snapshot));
 
     for (const WinAppEvaluation& app : result.details) {

@@ -5,6 +5,9 @@
 // picture and the PC answers; a stream has a name the receiver gives it.
 #pragma once
 
+#include "core/screen/media_wire.h"
+#include "core/screen/stream_params.h"
+
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -15,6 +18,73 @@ namespace satellite::cast {
 
 // The oldest version of the protocol this PC speaks. A receiver that names none is older.
 inline constexpr int64_t LEAST_PROTOCOL = 1;
+
+// Receiver Telemetry HUD display mode (dish-chromecast STREAM_START.overlay / STREAM_OVERLAY).
+enum class StreamOverlayMode : uint8_t { Off, Intro, Pinned };
+
+constexpr const char* streamOverlayModeName(StreamOverlayMode mode) noexcept {
+    switch (mode) {
+    case StreamOverlayMode::Off:
+        return "off";
+    case StreamOverlayMode::Intro:
+        return "intro";
+    case StreamOverlayMode::Pinned:
+        return "pinned";
+    }
+    return "off";
+}
+
+std::optional<StreamOverlayMode> parseStreamOverlayMode(std::string_view text) noexcept;
+
+// Clean vs failure stop reasons understood by the Dish Cast receiver (`STOP.reason`).
+enum class StopReason : uint8_t {
+    None,
+    Stopped,
+    AppExited,
+    Closed,
+    Failed,
+};
+
+constexpr const char* stopReasonName(StopReason reason) noexcept {
+    switch (reason) {
+    case StopReason::None:
+        return "";
+    case StopReason::Stopped:
+        return "stopped";
+    case StopReason::AppExited:
+        return "appExited";
+    case StopReason::Closed:
+        return "closed";
+    case StopReason::Failed:
+        return "failed";
+    }
+    return "";
+}
+
+constexpr StopReason stopReasonFor(screen::EndReason reason) noexcept {
+    switch (reason) {
+    case screen::EndReason::CaptureFailed:
+    case screen::EndReason::EncoderFailed:
+    case screen::EndReason::ViewerLost:
+    case screen::EndReason::ViewerFailed:
+        return StopReason::Failed;
+    case screen::EndReason::AppExited:
+        return StopReason::AppExited;
+    case screen::EndReason::Closed:
+        return StopReason::Closed;
+    case screen::EndReason::Stopped:
+    case screen::EndReason::TakenOver:
+    case screen::EndReason::DisabledByHost:
+    case screen::EndReason::SessionClosed:
+    case screen::EndReason::Shutdown:
+    case screen::EndReason::Restarted:
+    case screen::EndReason::LaunchFailed:
+        return StopReason::Stopped;
+    case screen::EndReason::None:
+        break;
+    }
+    return StopReason::None;
+}
 
 // One way to reach the other end of a stream, as WebRTC writes it.
 struct IceCandidate {
@@ -27,11 +97,16 @@ struct IceCandidate {
 // ---- Said ---------------------------------------------------------------------------
 
 std::string statusRequest(uint32_t requestId);
-std::string startRequest(uint32_t requestId, bool sound);
+std::string startRequest(uint32_t requestId, bool sound,
+                         StreamOverlayMode overlay = StreamOverlayMode::Off,
+                         std::optional<screen::CaptureStrategy> captureStrategy = std::nullopt);
+std::string overlayRequest(uint32_t requestId, StreamOverlayMode overlay);
 std::string answerRequest(uint32_t requestId, std::string_view stream, std::string_view sdp);
 std::string candidateNotice(std::string_view stream, const IceCandidate& candidate);
 std::string figuresRequest(uint32_t requestId);
-// `failed`: this PC could not go on, and the TV may say so.
+// Tells the TV why the stream ends: clean reasons tear down quietly; `Failed` shows error.
+std::string stopNotice(StopReason reason);
+// Legacy convenience wrapper: `failed` -> `StopReason::Failed`, else `StopReason::None`.
 std::string stopNotice(bool failed);
 
 // ---- Heard --------------------------------------------------------------------------
@@ -54,6 +129,8 @@ struct ReceiverStatus {
     struct Stream {
         std::string name;
         StreamStage stage = StreamStage::Starting;
+        std::optional<StreamOverlayMode> overlayMode = std::nullopt;
+        std::optional<screen::CaptureStrategy> captureStrategy = std::nullopt;
         bool operator==(const Stream&) const = default;
     };
     struct Failure {

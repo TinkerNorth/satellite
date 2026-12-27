@@ -109,12 +109,13 @@ struct Pc {
         last = out.effects;
         return out.result;
     }
-    CloseResult close(DeviceRef device, AppRef app) {
-        const auto out = director.closeApp(device, app, nowUs);
+    CloseResult close(DeviceRef device, AppRef app, bool force = false) {
+        const auto out = director.closeApp(device, app, nowUs, force);
         last = out.effects;
         return out.result;
     }
     bool isClosing(AppRef app) const { return director.view(PHONE).closing[app]; }
+    AppCloseState closeStateOf(AppRef app) const { return director.view(PHONE).closeState[app]; }
     const ScreenEffect* effect(ScreenEffectKind kind) const {
         const auto it = std::find_if(last.begin(), last.end(),
                                      [kind](const ScreenEffect& e) { return e.kind == kind; });
@@ -755,16 +756,17 @@ void testCloseAnApp() {
     EXPECT(pc.endedAs(TV, EndReason::AppExited) && pc.endedAs(PHONE, EndReason::AppExited));
     EXPECT(!pc.director.view(TV).app);
 
-    TEST("one that stays open loses the flag after 10 s, stays running, and can be asked again");
+    TEST("one that stays open transitions to stillRunning after 8 s, and can be asked or forced");
     Pc stays(true);
     stays.put(TV, play(STEAM, PictureTarget::Self, SoundTarget::Picture));
     stays.close(PHONE, STEAM);
-    EXPECT_EQ(stays.director.nextDueUs().value_or(0), stays.nowUs + 10 * SECOND);
-    stays.director.tick(stays.nowUs + 10 * SECOND - 1);
-    EXPECT(stays.isClosing(STEAM));
+    EXPECT(stays.closeStateOf(STEAM) == AppCloseState::Closing);
+    EXPECT_EQ(stays.director.nextDueUs().value_or(0), stays.nowUs + 8 * SECOND);
+    stays.director.tick(stays.nowUs + 8 * SECOND - 1);
+    EXPECT(stays.isClosing(STEAM) && stays.closeStateOf(STEAM) == AppCloseState::Closing);
     const uint32_t asked = stays.epoch.current();
-    EXPECT(stays.director.tick(stays.nowUs + 10 * SECOND).empty());
-    EXPECT(!stays.isClosing(STEAM));
+    EXPECT(stays.director.tick(stays.nowUs + 8 * SECOND).empty());
+    EXPECT(!stays.isClosing(STEAM) && stays.closeStateOf(STEAM) == AppCloseState::StillRunning);
     EXPECT(stays.epoch.current() != asked);
     EXPECT(stays.director.view(TV).apps[STEAM].running);
     EXPECT(stays.streamOf(TV) != 0 && stays.director.view(TV).app == STEAM);
@@ -772,24 +774,34 @@ void testCloseAnApp() {
     stays.nowUs += 20 * SECOND;
     EXPECT(stays.close(PHONE, STEAM) == CloseResult::Ok);
     EXPECT(stays.effect(ScreenEffectKind::AskAppToClose) != nullptr && stays.isClosing(STEAM));
+    EXPECT(stays.closeStateOf(STEAM) == AppCloseState::Closing);
 
-    TEST("asking again while it closes changes nothing: the 10 s run from the first ask");
+    TEST("asking gracefully again while closing deduplicates; force=true escalates immediately");
     const uint32_t shown = stays.epoch.current();
-    stays.nowUs += 6 * SECOND;
+    stays.nowUs += 4 * SECOND;
     stays.close(TV, STEAM);
     EXPECT(stays.last.empty());
     EXPECT_EQ(stays.epoch.current(), shown);
     stays.director.tick(stays.nowUs + 4 * SECOND - 1);
     EXPECT(stays.isClosing(STEAM));
     stays.director.tick(stays.nowUs + 4 * SECOND);
-    EXPECT(!stays.isClosing(STEAM));
+    EXPECT(!stays.isClosing(STEAM) && stays.closeStateOf(STEAM) == AppCloseState::StillRunning);
+
+    TEST("force=true bypasses dedup during the 8 s window and emits AskAppToClose with force=true");
+    stays.close(TV, STEAM);
+    EXPECT(stays.isClosing(STEAM));
+    stays.nowUs += 2 * SECOND;
+    EXPECT(stays.close(TV, STEAM, true) == CloseResult::Ok);
+    const ScreenEffect* forced = stays.effect(ScreenEffectKind::AskAppToClose);
+    EXPECT(forced != nullptr && forced->app == STEAM && forced->force);
+    EXPECT(stays.isClosing(STEAM) && stays.closeStateOf(STEAM) == AppCloseState::Closing);
 
     TEST("asked again at the very end, before anybody looked at the clock: it is asked again");
     stays.close(TV, STEAM);
-    stays.nowUs += 10 * SECOND;
+    stays.nowUs += 8 * SECOND;
     stays.close(TV, STEAM);
     EXPECT(stays.effect(ScreenEffectKind::AskAppToClose) != nullptr);
-    stays.director.tick(stays.nowUs + 10 * SECOND - 1);
+    stays.director.tick(stays.nowUs + 8 * SECOND - 1);
     EXPECT(stays.isClosing(STEAM));
 
     TEST("an app that is not the current one can be closed, and any number at once");
@@ -804,12 +816,15 @@ void testCloseAnApp() {
     other.close(PHONE, STEAM);
     EXPECT(other.isClosing(PLAYNITE) && other.isClosing(STEAM));
 
-    TEST("each has its own 10 s, and the exit of one that is not current ends no viewing");
-    other.director.tick(other.nowUs + 6 * SECOND);
-    EXPECT(!other.isClosing(PLAYNITE) && other.isClosing(STEAM));
+    TEST("each has its own 8 s, and the exit of one that is not current ends no viewing");
+    other.director.tick(other.nowUs + 4 * SECOND);
+    EXPECT(!other.isClosing(PLAYNITE) &&
+           other.closeStateOf(PLAYNITE) == AppCloseState::StillRunning);
+    EXPECT(other.isClosing(STEAM) && other.closeStateOf(STEAM) == AppCloseState::Closing);
     other.close(PHONE, PLAYNITE);
     EXPECT(other.director.setApps(apps(true, false)).empty());
-    EXPECT(!other.isClosing(PLAYNITE) && other.isClosing(STEAM));
+    EXPECT(!other.isClosing(PLAYNITE) && other.closeStateOf(PLAYNITE) == AppCloseState::None);
+    EXPECT(other.isClosing(STEAM));
     EXPECT_EQ(other.streamOf(TV), kept);
 
     TEST("an app that does not run is not asked, and nothing changes");
@@ -842,8 +857,10 @@ void testCloseAnApp() {
     EXPECT(!early.director.view(PHONE).ended);
     EXPECT(!early.director.view(TV).app && !early.director.view(TV).appStarting);
 
-    TEST("nothing can undo its start: it is not asked, and comes up as an app that runs");
+    TEST("closing a starting app emits CancelAppStart without AskAppToClose");
     EXPECT(early.effect(ScreenEffectKind::AskAppToClose) == nullptr && !early.isClosing(STEAM));
+    const ScreenEffect* cancelled = early.effect(ScreenEffectKind::CancelAppStart);
+    EXPECT(cancelled != nullptr && cancelled->app == STEAM);
     EXPECT(early.director.setApps(apps(true)).empty());
     EXPECT(early.director.view(TV).apps[STEAM].running);
     EXPECT(!early.director.view(TV).app && !early.isClosing(STEAM));

@@ -67,6 +67,11 @@ Verdict verdictOn(StreamFault fault) {
     return found != std::end(VERDICTS) ? *found : VERDICTS[0];
 }
 
+StopReason effectiveStopReason(const StopAsked& asked) noexcept {
+    if (asked.reason != StopReason::None) return asked.reason;
+    return asked.failed ? StopReason::Failed : StopReason::None;
+}
+
 } // namespace
 
 const char* troubleText(CastTrouble trouble) noexcept {
@@ -94,6 +99,8 @@ CastStanding CastSession::standing() const {
 
 void CastSession::take(const PlayAsked& asked) {
     sound_ = asked.sound;
+    overlay_ = asked.overlay;
+    captureStrategy_ = asked.captureStrategy;
     relaunched_ = false;
     restarted_ = false;
     switch (phase_) {
@@ -127,8 +134,16 @@ void CastSession::take(const SoundAsked& asked) {
     }
 }
 
+void CastSession::take(const OverlayAsked& asked) {
+    overlay_ = asked.overlay;
+    if (!hasStream() || !app_ || !app_->speaks) return;
+    sayToApp(DISH_NAMESPACE, overlayRequest(++requests_, overlay_));
+}
+
 void CastSession::take(const StopAsked& asked) {
     playNext_ = false;
+    const StopReason reason = effectiveStopReason(asked);
+    const bool failed = reason == StopReason::Failed;
     switch (phase_) {
     case Phase::Idle:
     case Phase::Stopping:
@@ -145,20 +160,20 @@ void CastSession::take(const StopAsked& asked) {
         }
         return;
     case Phase::Joining:
-        stopApp();
+        stopApp(failed ? StopReason::None : reason);
         return;
     case Phase::Starting:
     case Phase::Live:
-        if (asked.failed && hasStream()) {
+        if (failed && hasStream()) {
             dropStream();
-            sayToApp(DISH_NAMESPACE, stopNotice(true));
+            sayToApp(DISH_NAMESPACE, stopNotice(StopReason::Failed));
             linger();
         } else {
-            stopApp();
+            stopApp(reason);
         }
         return;
     case Phase::Lingering:
-        if (!asked.failed) stopApp();
+        if (!failed) stopApp(reason);
         return;
     }
 }
@@ -521,7 +536,7 @@ void CastSession::start() {
     enter(Phase::Starting, START_LIMIT);
     streamSound_ = sound_;
     startRequest_ = ++requests_;
-    sayToApp(DISH_NAMESPACE, startRequest(startRequest_, sound_));
+    sayToApp(DISH_NAMESPACE, startRequest(startRequest_, sound_, overlay_, captureStrategy_));
 }
 
 void CastSession::dropStream() {
@@ -577,14 +592,14 @@ void CastSession::loseApp(bool taken) {
 
 void CastSession::linger() { enter(Phase::Lingering, FAILURE_SHOWN); }
 
-void CastSession::stopApp() {
+void CastSession::stopApp(StopReason reason) {
     dropStream();
     if (!app_ || other_) { // nothing to stop, or another sender's picture is on it
         hangUp();
         return;
     }
     const std::string stop = stopAppRequest(++requests_, app_->sessionId);
-    if (app_->speaks) sayToApp(DISH_NAMESPACE, stopNotice(false));
+    if (app_->speaks) sayToApp(DISH_NAMESPACE, stopNotice(reason));
     sayToTv(PLATFORM_NAMESPACE, stop);
     enter(Phase::Stopping, STOP_LIMIT);
 }
@@ -613,7 +628,7 @@ void CastSession::forget() {
     app_.reset();
     closedSession_.clear();
     display_.reset();
-    if (std::exchange(playNext_, false)) take(PlayAsked{sound_});
+    if (std::exchange(playNext_, false)) take(PlayAsked{sound_, overlay_, captureStrategy_});
 }
 
 // -------------------------------------------------------------------------------------
@@ -641,6 +656,11 @@ void CastSession::sayToApp(std::string_view nameSpace, std::string text) {
 void CastSession::sayAlive(std::string_view text) {
     out_.emplace_back(Say{{std::string(FIRST_SENDER), std::string(PLATFORM),
                            std::string(HEARTBEAT_NAMESPACE), std::string(text)}});
+}
+
+StopReason effectiveStopReason(const StopAsked& asked) noexcept {
+    if (asked.reason != StopReason::None) return asked.reason;
+    return asked.failed ? StopReason::Failed : StopReason::None;
 }
 
 } // namespace satellite::cast

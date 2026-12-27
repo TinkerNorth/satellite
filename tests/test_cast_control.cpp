@@ -138,13 +138,20 @@ void aPictureStartsAndStops(const Keys& keys) {
     const auto shown = pc.control.picture(device.ref);
     EXPECT(shown && shown->display == ReceiverStatus::Size({1920, 1080}));
 
-    TEST("its sound is turned off and on");
+    TEST("its sound is turned off and on, and live STREAM_OVERLAY toggles reach the TV");
     pc.control.setSound(device.ref, false);
     pc.untilGiven(of(device, "sound off"));
+    pc.control.setOverlay(device.ref, StreamOverlayMode::Pinned);
+    until([&] { return tv.lastOverlayMode() == "pinned"; });
+    pc.control.setOverlay(device.ref, StreamOverlayMode::Off);
+    until([&] { return tv.lastOverlayMode() == "off"; });
 
-    TEST("it is stopped: the receiver closes, and nobody is told what they asked for");
-    pc.control.stop(device.ref, EndReason::Stopped);
+    TEST("it is stopped: the receiver closes with clean reason, and nobody is told what they asked "
+         "for");
+    pc.control.stop(device.ref, EndReason::AppExited);
     until([&] { return has(tv.told(), "dish:STOP"); });
+    EXPECT_EQ(tv.lastStopReason(), std::string("appExited"));
+    EXPECT(!tv.sawFailedStop());
     until([&] { return !pc.control.picture(device.ref); });
     EXPECT(pc.media->given().back() == of(device, "dropped"));
     EXPECT(pc.endings().empty());

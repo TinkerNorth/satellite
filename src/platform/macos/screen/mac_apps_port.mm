@@ -5,17 +5,24 @@
 
 #include "platform/macos/screen/mac_apps_port.h"
 
+#include "core/screen/app_close_policy.h"
 #include "core/types.h"
 
 #import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>
+#include <signal.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 
@@ -25,6 +32,14 @@ namespace {
 
 constexpr int64_t ERR_APP_NOT_FOUND = -10814; // kLSApplicationNotFoundErr
 constexpr int64_t LAUNCH_WAIT_SECONDS = 5;
+constexpr int64_t MAC_STEAM_CLOSE_WAIT_MS = 2000;
+constexpr int64_t MAC_GRACEFUL_CHECK_MS = 200;
+constexpr int64_t MAC_FORCE_TERMINATE_GRACE_MS = 400;
+constexpr int64_t MAC_FORCE_WAIT_MS = 1000;
+constexpr int64_t MAC_SIGKILL_WAIT_MS = 500;
+constexpr int64_t MAC_POLL_STEP_MS = 50;
+constexpr int64_t MAC_FAST_POLL_WINDOW_NS = 10LL * NSEC_PER_SEC;
+constexpr uint64_t MAC_FAST_POLL_INTERVAL_NS = 200ULL * NSEC_PER_MSEC;
 
 struct ManagedApp {
     std::string id;
@@ -140,6 +155,130 @@ NSRunningApplication* findRunningApp(const ManagedApp& app) {
     }
 }
 
+std::vector<int32_t> collectSteamPids(const ManagedApp& steamApp) {
+    std::vector<int32_t> pids;
+    @autoreleasepool {
+        NSArray<NSRunningApplication*>* const all =
+            [[NSWorkspace sharedWorkspace] runningApplications];
+        for (NSRunningApplication* running in all) {
+            if (running.terminated != NO || running.processIdentifier <= 0) continue;
+            const std::string bid = nsToStd(running.bundleIdentifier);
+            const std::string bpath =
+                running.bundleURL != nil
+                    ? nsToStd([running.bundleURL.path stringByStandardizingPath])
+                    : std::string();
+            const bool byBundle = !bid.empty() && bid.starts_with(STEAM_BUNDLE_ID);
+            const bool byPath =
+                !steamApp.bundlePath.empty() && !bpath.empty() &&
+                (bpath == steamApp.bundlePath || bpath.starts_with(steamApp.bundlePath + "/"));
+            if (byBundle || byPath) {
+                pids.push_back(static_cast<int32_t>(running.processIdentifier));
+            }
+        }
+    }
+    return pids;
+}
+
+bool isSteamBigPictureRunningMac(const ManagedApp& steamApp, NSRunningApplication* steamRunning) {
+    if (steamRunning == nil || steamRunning.terminated != NO) return false;
+    @autoreleasepool {
+        const std::vector<int32_t> steamPids = collectSteamPids(steamApp);
+        CFArrayRef const rawList = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+        if (rawList == nullptr) { return isMacSteamBigPictureRunning(true, false, {}, steamPids); }
+        NSArray* const nsList = CFBridgingRelease(rawList);
+
+        // Find the primary/largest screen dimensions for bounds-based matching when
+        // kCGWindowName is withheld prior to Screen Recording permission.
+        double displayW = 0.0;
+        double displayH = 0.0;
+        for (NSScreen* screen in [NSScreen screens]) {
+            const NSRect frame = [screen frame];
+            if (frame.size.width * frame.size.height > displayW * displayH) {
+                displayW = frame.size.width;
+                displayH = frame.size.height;
+            }
+        }
+
+        std::vector<MacWindowInfo> windows;
+        windows.reserve([nsList count]);
+        for (NSDictionary* entry in nsList) {
+            if (![entry isKindOfClass:[NSDictionary class]]) continue;
+            NSNumber* const ownerPidNum = entry[(id)kCGWindowOwnerPID];
+            NSNumber* const layerNum = entry[(id)kCGWindowLayer];
+            NSNumber* const onScreenNum = entry[(id)kCGWindowIsOnscreen];
+            NSString* const ownerNameNs = entry[(id)kCGWindowOwnerName];
+            NSString* const titleNs = entry[(id)kCGWindowName];
+            NSDictionary* const boundsDict = entry[(id)kCGWindowBounds];
+
+            CGRect bounds = CGRectZero;
+            if ([boundsDict isKindOfClass:[NSDictionary class]]) {
+                if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict,
+                                                            &bounds)) {
+                    bounds = CGRectZero;
+                }
+            }
+
+            MacWindowInfo win;
+            win.ownerPid = ownerPidNum != nil ? [ownerPidNum intValue] : 0;
+            win.ownerName =
+                [ownerNameNs isKindOfClass:[NSString class]] ? nsToStd(ownerNameNs) : std::string();
+            win.title = [titleNs isKindOfClass:[NSString class]] ? nsToStd(titleNs) : std::string();
+            win.layer = layerNum != nil ? [layerNum intValue] : 0;
+            win.onScreen = onScreenNum == nil ? true : ([onScreenNum boolValue] != NO);
+            win.width = bounds.size.width;
+            win.height = bounds.size.height;
+            win.displayWidth = displayW;
+            win.displayHeight = displayH;
+            windows.push_back(std::move(win));
+        }
+        return isMacSteamBigPictureRunning(true, true, windows, steamPids);
+    }
+}
+
+struct VerifiedMacTarget {
+    pid_t pid = 0;
+    NSDate* launchDate = nil;
+    std::string bundleId;
+    std::string processName;
+};
+
+bool isRunningAppSafeToClose(NSRunningApplication* running) {
+    if (running == nil || running.terminated != NO) return false;
+    const pid_t pid = running.processIdentifier;
+    const std::string bid = nsToStd(running.bundleIdentifier);
+    const std::string name = running.executableURL != nil
+                                 ? nsToStd(running.executableURL.lastPathComponent)
+                                 : nsToStd(running.localizedName);
+    return isProcessKillSafe(static_cast<int64_t>(pid), static_cast<int64_t>(::getpid()), name,
+                             bid);
+}
+
+NSRunningApplication* reverifyRunningTarget(const VerifiedMacTarget& target) {
+    if (target.pid <= 1) return nil;
+    NSRunningApplication* const live =
+        [NSRunningApplication runningApplicationWithProcessIdentifier:target.pid];
+    if (live == nil || live.terminated != NO) return nil;
+    if (target.launchDate != nil && live.launchDate != nil) {
+        if (std::fabs([live.launchDate timeIntervalSinceDate:target.launchDate]) > 0.05) {
+            return nil;
+        }
+    }
+    const std::string liveBid = nsToStd(live.bundleIdentifier);
+    if (!target.bundleId.empty() && !liveBid.empty() && liveBid != target.bundleId) return nil;
+    if (!isRunningAppSafeToClose(live)) return nil;
+    return live;
+}
+
+bool waitUntilPidGone(const VerifiedMacTarget& target, int64_t timeoutMs) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (reverifyRunningTarget(target) == nil) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(MAC_POLL_STEP_MS));
+    }
+    return reverifyRunningTarget(target) == nil;
+}
+
 } // namespace
 
 std::vector<std::string> parseDevAppPaths(std::string_view version, std::string_view rawEnv) {
@@ -181,6 +320,7 @@ struct MacAppsPort::Impl {
     std::function<void()> changed;
     std::atomic<bool> alive{true};
     dispatch_queue_t watchQueue = nullptr;
+    dispatch_source_t fastPollTimer = nullptr;
     std::unordered_map<pid_t, dispatch_source_t> procWatchers;
     id launchObserver = nil;
     id terminateObserver = nil;
@@ -193,6 +333,44 @@ struct MacAppsPort::Impl {
             cb = changed;
         }
         if (cb) cb();
+    }
+
+    void armFastPoll(const std::shared_ptr<Impl>& self) {
+        const std::lock_guard<std::mutex> lock(mutex);
+        if (!alive.load(std::memory_order_acquire)) return;
+        if (watchQueue == nullptr) {
+            watchQueue = dispatch_queue_create("com.tinkernorth.satellite.apps.watch",
+                                               DISPATCH_QUEUE_SERIAL);
+        }
+        if (fastPollTimer != nullptr) {
+            dispatch_source_cancel(fastPollTimer);
+            fastPollTimer = nullptr;
+        }
+        dispatch_source_t timer =
+            dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, watchQueue);
+        if (timer == nullptr) return;
+        const dispatch_time_t stopAt = dispatch_time(DISPATCH_TIME_NOW, MAC_FAST_POLL_WINDOW_NS);
+        dispatch_source_set_timer(timer,
+                                  dispatch_time(DISPATCH_TIME_NOW, MAC_FAST_POLL_INTERVAL_NS),
+                                  MAC_FAST_POLL_INTERVAL_NS, 25ULL * NSEC_PER_MSEC);
+        std::weak_ptr<Impl> weak = self;
+        dispatch_source_set_event_handler(timer, ^{
+          const std::shared_ptr<Impl> strong = weak.lock();
+          if (!strong || !strong->alive.load(std::memory_order_acquire)) {
+              dispatch_source_cancel(timer);
+              return;
+          }
+          strong->signalChanged();
+          if (dispatch_time(DISPATCH_TIME_NOW, 0) >= stopAt) {
+              const std::lock_guard<std::mutex> inner(strong->mutex);
+              if (strong->fastPollTimer == timer) {
+                  dispatch_source_cancel(timer);
+                  strong->fastPollTimer = nullptr;
+              }
+          }
+        });
+        fastPollTimer = timer;
+        dispatch_resume(timer);
     }
 
     void watchProcessExit(const std::shared_ptr<Impl>& self, pid_t pid) {
@@ -256,17 +434,21 @@ struct MacAppsPort::Impl {
         alive.store(false, std::memory_order_release);
         NSNotificationCenter* const nc = [[NSWorkspace sharedWorkspace] notificationCenter];
         std::unordered_map<pid_t, dispatch_source_t> toCancel;
+        dispatch_source_t pollTimer = nullptr;
         id launchObs = nil;
         id termObs = nil;
         {
             const std::lock_guard<std::mutex> lock(mutex);
             changed = nullptr;
             toCancel.swap(procWatchers);
+            pollTimer = fastPollTimer;
+            fastPollTimer = nullptr;
             launchObs = launchObserver;
             termObs = terminateObserver;
             launchObserver = nil;
             terminateObserver = nil;
         }
+        if (pollTimer != nullptr) dispatch_source_cancel(pollTimer);
         if (launchObs != nil) [nc removeObserver:launchObs];
         if (termObs != nil) [nc removeObserver:termObs];
         for (auto& [pid, source] : toCancel) {
@@ -292,7 +474,9 @@ std::vector<FoundApp> MacAppsPort::list() {
         for (const ManagedApp& app : apps) {
             NSRunningApplication* const running = findRunningApp(app);
             if (running != nil) impl_->watchProcessExit(impl_, running.processIdentifier);
-            out.push_back({app.id, app.kind, app.name, running != nil});
+            const bool isRunning =
+                app.isSteam ? isSteamBigPictureRunningMac(app, running) : (running != nil);
+            out.push_back({app.id, app.kind, app.name, isRunning});
         }
         return out;
     }
@@ -372,16 +556,103 @@ void MacAppsPort::bringForward(const std::string& id) {
     }
 }
 
-void MacAppsPort::askToClose(const std::string& id) {
+AppCloseAttempt MacAppsPort::askToClose(const std::string& id, bool force) {
     @autoreleasepool {
+        if (isAppIdDenylisted(id) || id == DESKTOP_APP_ID) return AppCloseAttempt::Refused;
         const std::optional<ManagedApp> app = impl_->findById(id);
-        if (!app) return;
+        if (!app) return AppCloseAttempt::Refused;
+        if (isBundleIdDenylisted(app->bundleId) || isProcessNameDenylisted(app->bundlePath) ||
+            isProcessNameDenylisted(app->name)) {
+            return AppCloseAttempt::Refused;
+        }
         NSRunningApplication* const running = findRunningApp(*app);
-        if (running == nil) return;
-        impl_->watchProcessExit(impl_, running.processIdentifier);
-        // Polite terminate only; never forceTerminate.
-        if ([running terminate] == NO) return;
+        if (running == nil) {
+            impl_->signalChanged();
+            return AppCloseAttempt::AlreadyStopped;
+        }
+        if (!isRunningAppSafeToClose(running)) return AppCloseAttempt::Refused;
+
+        VerifiedMacTarget target;
+        target.pid = running.processIdentifier;
+        target.launchDate = running.launchDate;
+        target.bundleId = nsToStd(running.bundleIdentifier);
+        target.processName = running.executableURL != nil
+                                 ? nsToStd(running.executableURL.lastPathComponent)
+                                 : nsToStd(running.localizedName);
+        impl_->watchProcessExit(impl_, target.pid);
+
+        if (!force) {
+            if (app->isSteam) {
+                if (!isSteamBigPictureRunningMac(*app, running)) {
+                    impl_->signalChanged();
+                    return AppCloseAttempt::AlreadyStopped;
+                }
+                NSURL* const closeUrl = [NSURL URLWithString:@"steam://close/bigpicture"];
+                NSWorkspaceOpenConfiguration* const config =
+                    [NSWorkspaceOpenConfiguration configuration];
+                config.activates = NO;
+                [[NSWorkspace sharedWorkspace] openURL:closeUrl
+                                         configuration:config
+                                     completionHandler:nil];
+                const auto deadline = std::chrono::steady_clock::now() +
+                                      std::chrono::milliseconds(MAC_STEAM_CLOSE_WAIT_MS);
+                while (std::chrono::steady_clock::now() < deadline) {
+                    NSRunningApplication* const live = findRunningApp(*app);
+                    if (!isSteamBigPictureRunningMac(*app, live)) {
+                        impl_->signalChanged();
+                        return AppCloseAttempt::AlreadyStopped;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                }
+                NSRunningApplication* const live = reverifyRunningTarget(target);
+                if (live == nil || !isSteamBigPictureRunningMac(*app, live)) {
+                    impl_->signalChanged();
+                    return AppCloseAttempt::AlreadyStopped;
+                }
+                const BOOL ok = [live terminate];
+                impl_->armFastPoll(impl_);
+                return ok != NO ? AppCloseAttempt::Requested : AppCloseAttempt::Refused;
+            }
+
+            const BOOL ok = [running terminate];
+            if (ok == NO) return AppCloseAttempt::Refused;
+            if (waitUntilPidGone(target, MAC_GRACEFUL_CHECK_MS)) {
+                impl_->signalChanged();
+                return AppCloseAttempt::AlreadyStopped;
+            }
+            impl_->armFastPoll(impl_);
+            return AppCloseAttempt::Requested;
+        }
+
+        // Force close (`force == true`): polite terminate brief grace -> verified
+        // forceTerminate -> verified SIGKILL, always guarded by PID + launchDate + denylist.
+        if (NSRunningApplication* const live = reverifyRunningTarget(target)) {
+            if ([live terminate] != NO && waitUntilPidGone(target, MAC_FORCE_TERMINATE_GRACE_MS)) {
+                impl_->signalChanged();
+                return AppCloseAttempt::AlreadyStopped;
+            }
+        }
+        if (NSRunningApplication* const live = reverifyRunningTarget(target)) {
+            if ([live forceTerminate] != NO && waitUntilPidGone(target, MAC_FORCE_WAIT_MS)) {
+                impl_->signalChanged();
+                return AppCloseAttempt::AlreadyStopped;
+            }
+        }
+        if (reverifyRunningTarget(target) != nil) {
+            if (::kill(target.pid, SIGKILL) == 0 && waitUntilPidGone(target, MAC_SIGKILL_WAIT_MS)) {
+                impl_->signalChanged();
+                return AppCloseAttempt::AlreadyStopped;
+            }
+        }
+        impl_->armFastPoll(impl_);
+        return reverifyRunningTarget(target) == nil ? AppCloseAttempt::AlreadyStopped
+                                                    : AppCloseAttempt::Requested;
     }
+}
+
+void MacAppsPort::cancelStart(const std::string& id, bool force) {
+    if (isAppIdDenylisted(id) || id == DESKTOP_APP_ID) return;
+    if (askToClose(id, force) == AppCloseAttempt::Refused) impl_->armFastPoll(impl_);
 }
 
 void MacAppsPort::setChangeCallback(std::function<void()> changed) {
