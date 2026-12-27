@@ -128,8 +128,10 @@ uint64_t qpcTicks() noexcept {
 } // namespace
 
 SwapChainProcessor::SwapChainProcessor(DeviceContext* ctx, IDDCX_SWAPCHAIN swapChain,
-                                       HANDLE availableBufferEvent) noexcept
-    : ctx_(ctx), swapChain_(swapChain), availableBufferEvent_(availableBufferEvent) {}
+                                       HANDLE availableBufferEvent,
+                                       HANDLE cursorDirtyEvent) noexcept
+    : ctx_(ctx), swapChain_(swapChain), availableBufferEvent_(availableBufferEvent),
+      cursorDirtyEvent_(cursorDirtyEvent) {}
 
 SwapChainProcessor::~SwapChainProcessor() { stop(); }
 
@@ -165,11 +167,6 @@ void SwapChainProcessor::stop() noexcept {
         CloseHandle(wakeEvent_);
         wakeEvent_ = nullptr;
     }
-}
-
-void SwapChainProcessor::notifyCursorDirty() noexcept {
-    cursorDirty_.store(true, std::memory_order_release);
-    if (wakeEvent_ != nullptr) SetEvent(wakeEvent_);
 }
 
 void SwapChainProcessor::requestReset(VDisplayResetKind kind) noexcept {
@@ -365,9 +362,56 @@ bool SwapChainProcessor::initStagingPool(uint32_t width, uint32_t height, bool h
     return true;
 }
 
-bool SwapChainProcessor::runFusedConvertPass(ID3D11Texture2D* srcTex, uint32_t /*srcW*/,
-                                             uint32_t /*srcH*/, DXGI_FORMAT srcFmt,
-                                             uint32_t slotIdx, bool hdr10Output) noexcept {
+void SwapChainProcessor::releaseSrvCache() noexcept {
+    for (SrvCacheEntry& entry : srvCache_) {
+        if (entry.srv != nullptr) {
+            entry.srv->Release();
+            entry.srv = nullptr;
+        }
+        entry.texture = nullptr;
+    }
+    srvCacheNextEvict_ = 0U;
+    srvCacheW_ = 0U;
+    srvCacheH_ = 0U;
+    srvCacheFmt_ = DXGI_FORMAT_UNKNOWN;
+}
+
+ID3D11ShaderResourceView* SwapChainProcessor::getOrCreateSrv(ID3D11Texture2D* srcTex, uint32_t srcW,
+                                                             uint32_t srcH,
+                                                             DXGI_FORMAT srcFmt) noexcept {
+    if (device_ == nullptr || srcTex == nullptr) return nullptr;
+    if (srcW != srvCacheW_ || srcH != srvCacheH_ || srcFmt != srvCacheFmt_) {
+        releaseSrvCache();
+        srvCacheW_ = srcW;
+        srvCacheH_ = srcH;
+        srvCacheFmt_ = srcFmt;
+    }
+    for (const SrvCacheEntry& entry : srvCache_) {
+        if (entry.texture == srcTex && entry.srv != nullptr) return entry.srv;
+    }
+    ID3D11ShaderResourceView* srv = nullptr;
+    if (FAILED(device_->CreateShaderResourceView(srcTex, nullptr, &srv)) || srv == nullptr) {
+        return nullptr;
+    }
+    size_t target = SWAPCHAIN_SRV_CACHE_SLOTS;
+    for (size_t i = 0U; i < SWAPCHAIN_SRV_CACHE_SLOTS; ++i) {
+        if (srvCache_[i].srv == nullptr) {
+            target = i;
+            break;
+        }
+    }
+    if (target == SWAPCHAIN_SRV_CACHE_SLOTS) {
+        target = srvCacheNextEvict_ % SWAPCHAIN_SRV_CACHE_SLOTS;
+        srvCacheNextEvict_ = (target + 1U) % SWAPCHAIN_SRV_CACHE_SLOTS;
+        if (srvCache_[target].srv != nullptr) srvCache_[target].srv->Release();
+    }
+    srvCache_[target] = {srcTex, srv};
+    return srv;
+}
+
+bool SwapChainProcessor::runFusedConvertPass(ID3D11Texture2D* srcTex, uint32_t srcW, uint32_t srcH,
+                                             DXGI_FORMAT srcFmt, uint32_t slotIdx,
+                                             bool hdr10Output) noexcept {
     if (device_ == nullptr || context_ == nullptr || srcTex == nullptr ||
         slotIdx >= SWAPCHAIN_POOL_SLOTS || vs_ == nullptr || sampler_ == nullptr ||
         constBuf_ == nullptr) {
@@ -380,10 +424,8 @@ bool SwapChainProcessor::runFusedConvertPass(ID3D11Texture2D* srcTex, uint32_t /
     PoolSlot& slot = pool_[slotIdx];
     if (slot.rtvY == nullptr || slot.rtvUv == nullptr) return false;
 
-    ID3D11ShaderResourceView* srcSrv = nullptr;
-    if (FAILED(device_->CreateShaderResourceView(srcTex, nullptr, &srcSrv)) || srcSrv == nullptr) {
-        return false;
-    }
+    ID3D11ShaderResourceView* srcSrv = getOrCreateSrv(srcTex, srcW, srcH, srcFmt);
+    if (srcSrv == nullptr) return false;
 
     PoolCb cb{};
     cb.dstSize[0] = 1.0f / static_cast<float>(poolWidth_);
@@ -426,11 +468,14 @@ bool SwapChainProcessor::runFusedConvertPass(ID3D11Texture2D* srcTex, uint32_t /
     ID3D11ShaderResourceView* nullSrv = nullptr;
     context_->OMSetRenderTargets(1U, &nullRtv, nullptr);
     context_->PSSetShaderResources(0U, 1U, &nullSrv);
-    srcSrv->Release();
     return true;
 }
 
 void SwapChainProcessor::releaseStagingPool() noexcept {
+    // Unregister cached NVENC resources before releasing pool textures so a
+    // reallocated D3D11 texture at the same address cannot hit a stale registration.
+    if (encoder_) { encoder_->unregisterAllResources(); }
+    releaseSrvCache();
     for (PoolSlot& slot : pool_) {
         if (slot.rtvY != nullptr) {
             slot.rtvY->Release();
@@ -576,8 +621,9 @@ void SwapChainProcessor::processingLoop() {
                 }
             }
 
-            HANDLE waits[4] = {stopEvent_, availableBufferEvent_, wakeEvent_, nullptr};
+            HANDLE waits[5] = {stopEvent_, availableBufferEvent_, wakeEvent_, nullptr, nullptr};
             DWORD waitCount = 3U;
+            if (cursorDirtyEvent_ != nullptr) { waits[waitCount++] = cursorDirtyEvent_; }
             if (ctx_->bridge && ctx_->bridge->orderEvent() != nullptr) {
                 waits[waitCount++] = ctx_->bridge->orderEvent();
             }

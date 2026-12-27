@@ -349,6 +349,7 @@ static void configRoute(const RouteServices& services, ConfigEffects& effects, c
         patch = applyConfigPatch(body, next, [&](long port) { return held.contains(port); });
         return true;
     });
+    services.svc.notifyAudioPolicyChanged();
     services.svc.notifyMousePolicyChanged();
     services.svc.notifyScreenPolicyChanged();
     if (services.screen != nullptr) {

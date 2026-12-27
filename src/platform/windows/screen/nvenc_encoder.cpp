@@ -427,6 +427,9 @@ bool NvencEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDet
         return false;
     }
 
+    const size_t reserveBytes =
+        std::max<size_t>(static_cast<size_t>(width_) * height_ * 2U, size_t{2} * 1024U * 1024U);
+    sanitizedBuf_.reserve(reserveBytes);
     return true;
 }
 

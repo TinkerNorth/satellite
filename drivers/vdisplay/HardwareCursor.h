@@ -10,10 +10,10 @@
 #include "DeviceContext.h"
 #include "core/screen/win_color_math.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
-#include <functional>
-#include <mutex>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -28,14 +28,13 @@ struct DriverCursorOverlay {
     uint32_t height = 0U;
     uint32_t pitch = 0U;
     uint32_t shapeGen = 0U;
-    std::vector<uint8_t> shapeBytes;
+    uint32_t shapeLen = 0U;
+    std::array<uint8_t, satellite::screen::VDISPLAY_CURSOR_MAX_SHAPE_BYTES> shapeBytes{};
 };
 
 class HardwareCursorChannel {
   public:
-    using OnCursorDirtyCallback = std::function<void()>;
-
-    HardwareCursorChannel(DeviceContext* ctx, OnCursorDirtyCallback onDirty) noexcept;
+    HardwareCursorChannel(DeviceContext* ctx, HANDLE cursorDirtyEvent);
     ~HardwareCursorChannel();
     HardwareCursorChannel(const HardwareCursorChannel&) = delete;
     HardwareCursorChannel& operator=(const HardwareCursorChannel&) = delete;
@@ -47,14 +46,19 @@ class HardwareCursorChannel {
         separateChannel_.store(separate, std::memory_order_release);
     }
 
-    // Copies the latest cursor overlay for software blending when separateChannel == false.
-    bool copySoftwareOverlay(DriverCursorOverlay& out, uint32_t& inOutShapeGen) const;
+    // Lock-free seqlock copy of the latest cursor overlay when separateChannel == false.
+    bool copySoftwareOverlay(DriverCursorOverlay& out, uint32_t& inOutShapeGen) const noexcept;
 
   private:
+    struct LockFreeOverlayState {
+        std::atomic<uint64_t> seq{0ULL};
+        DriverCursorOverlay slot{};
+    };
+
     void cursorLoop();
 
     DeviceContext* ctx_ = nullptr;
-    OnCursorDirtyCallback onDirty_;
+    HANDLE cursorDirtyEvent_ = nullptr;
     IDDCX_MONITOR monitor_ = nullptr;
 
     HANDLE newCursorEvent_ = nullptr;
@@ -63,8 +67,7 @@ class HardwareCursorChannel {
     std::atomic<bool> separateChannel_{false};
     std::thread cursorThread_;
 
-    mutable std::mutex overlayMtx_;
-    DriverCursorOverlay overlay_;
+    std::unique_ptr<LockFreeOverlayState> overlayState_;
     std::vector<uint8_t> queryShapeBuf_;
 };
 

@@ -103,6 +103,8 @@ LinuxVirtualDisplayDecision selectLinuxVirtualDisplay(const LinuxCompositorProbe
     out.compositor = detectLinuxCompositor(probe);
     const uint8_t slot = clientIdentitySlot > 0U ? clientIdentitySlot : 1U;
 
+    // App-launched isolated sessions prefer headless gamescope when available so the
+    // title runs in an isolated Wayland session with exact mode and HDR control.
     if (probe.wantGamescopeForApp && probe.gamescopeAvailable) {
         out.backend = LinuxVDisplayBackend::GamescopeHeadless;
         out.driverId = VirtualDisplayDriverId::Gamescope;
@@ -114,8 +116,11 @@ LinuxVirtualDisplayDecision selectLinuxVirtualDisplay(const LinuxCompositorProbe
         return out;
     }
 
+    // Pick the native virtual-display backend and capability ceiling for the active
+    // compositor according to D-95's Linux support matrix.
     switch (out.compositor) {
     case LinuxCompositor::Hyprland:
+        // Hyprland supports native headless outputs with HDR10 and high refresh rates.
         out.backend = LinuxVDisplayBackend::HyprlandHeadless;
         out.driverId = VirtualDisplayDriverId::Hyprland;
         out.available = !probe.hyprlandInstanceSignature.empty();
@@ -127,6 +132,7 @@ LinuxVirtualDisplayDecision selectLinuxVirtualDisplay(const LinuxCompositorProbe
         return out;
 
     case LinuxCompositor::Sway:
+        // Sway headless outputs support custom high-refresh modes (SDR only).
         out.backend = LinuxVDisplayBackend::SwayHeadless;
         out.driverId = VirtualDisplayDriverId::Sway;
         out.available = !probe.swaySock.empty();
@@ -138,6 +144,8 @@ LinuxVirtualDisplayDecision selectLinuxVirtualDisplay(const LinuxCompositorProbe
         return out;
 
     case LinuxCompositor::KWin:
+        // KDE KWin exposes virtual outputs via org.kde.KWin.ScreenCast2 or the XDG portal;
+        // refresh ceiling scales with the KWin major/minor version.
         if (probe.kwinScreenCastAvailable || probe.portalVirtualSupported) {
             out.backend = probe.kwinScreenCastAvailable ? LinuxVDisplayBackend::KWinScreenCast
                                                         : LinuxVDisplayBackend::PortalVirtual;
@@ -154,6 +162,7 @@ LinuxVirtualDisplayDecision selectLinuxVirtualDisplay(const LinuxCompositorProbe
         return out;
 
     case LinuxCompositor::Mutter:
+        // GNOME Mutter virtual outputs are currently capped at 8-bit SDR / 60 Hz.
         if (probe.mutterScreenCastAvailable || probe.portalVirtualSupported) {
             out.backend = probe.mutterScreenCastAvailable ? LinuxVDisplayBackend::MutterScreenCast
                                                           : LinuxVDisplayBackend::PortalVirtual;
@@ -168,6 +177,7 @@ LinuxVirtualDisplayDecision selectLinuxVirtualDisplay(const LinuxCompositorProbe
         return out;
 
     case LinuxCompositor::Gamescope:
+        // Already running under gamescope (e.g. SteamOS Gaming Mode).
         if (probe.gamescopeAvailable) {
             out.backend = LinuxVDisplayBackend::GamescopeHeadless;
             out.driverId = VirtualDisplayDriverId::Gamescope;
@@ -180,6 +190,7 @@ LinuxVirtualDisplayDecision selectLinuxVirtualDisplay(const LinuxCompositorProbe
         return out;
 
     case LinuxCompositor::X11:
+        // Legacy X11 desktops have no native virtual monitor API; fall back to headless gamescope.
         if (probe.gamescopeAvailable) {
             out.backend = LinuxVDisplayBackend::GamescopeHeadless;
             out.driverId = VirtualDisplayDriverId::Gamescope;
@@ -192,6 +203,7 @@ LinuxVirtualDisplayDecision selectLinuxVirtualDisplay(const LinuxCompositorProbe
         return out;
 
     case LinuxCompositor::Unknown:
+        // Generic Wayland compositors fall back to XDG Portal virtual source or gamescope.
         if (probe.portalVirtualSupported) {
             out.backend = LinuxVDisplayBackend::PortalVirtual;
             out.driverId = VirtualDisplayDriverId::None;

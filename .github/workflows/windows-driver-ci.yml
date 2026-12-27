@@ -81,8 +81,14 @@ jobs:
           if (-not $iddcxHeader) { throw "iddcx.h not found under $wdkRoot" }
 
           $wdfHeader = Get-ChildItem -Path $wdkRoot -Filter wdf.h -Recurse |
-            Where-Object { $_.FullName -match 'umdf' } |
+            Where-Object { $_.FullName -match 'umdf[\\/]2\.33' } |
             Select-Object -First 1
+          if (-not $wdfHeader) {
+            $wdfHeader = Get-ChildItem -Path $wdkRoot -Filter wdf.h -Recurse |
+              Where-Object { $_.FullName -match 'umdf' } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1
+          }
           if (-not $wdfHeader) { throw "umdf wdf.h not found under $wdkRoot" }
 
           $iddcxLib = Get-ChildItem -Path $wdkRoot -Filter IddCxStub.lib -Recurse |
@@ -96,8 +102,14 @@ jobs:
           if (-not $iddcxLib) { throw "x64 IddCxStub.lib not found under $wdkRoot" }
 
           $wdfLib = Get-ChildItem -Path $wdkRoot -Filter WdfDriverStubUm.lib -Recurse |
-            Where-Object { $_.FullName -match 'umdf' -and $_.FullName -match 'x64' } |
+            Where-Object { $_.FullName -match 'umdf' -and $_.FullName -match 'x64' -and $_.FullName -match '2\.33' } |
             Select-Object -First 1
+          if (-not $wdfLib) {
+            $wdfLib = Get-ChildItem -Path $wdkRoot -Filter WdfDriverStubUm.lib -Recurse |
+              Where-Object { $_.FullName -match 'umdf' -and $_.FullName -match 'x64' } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1
+          }
           if (-not $wdfLib) { throw "x64 WdfDriverStubUm.lib not found under $wdkRoot" }
 
           $infVerif = Get-ChildItem -Path $wdkRoot -Filter infverif.exe -Recurse |

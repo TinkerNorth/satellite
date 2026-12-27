@@ -105,6 +105,7 @@ internal static class SdkCheck
               $"the pinned SDK installs HIDMaestro driver {installs} (hidmaestro.inf DriverVer {inf}), and {pinsHeader} verifies {string.Join(", ", verified)}");
 
         CheckTimeoutScale(Check);
+        CheckHotAudioCallbackLockFree(Check);
 
         Console.WriteLine(failures == 0 ? "check-sdk: all passed" : $"check-sdk: {failures} failed");
         return failures == 0 ? 0 : 1;
@@ -323,6 +324,22 @@ internal static class SdkCheck
     private static Type SdkType(string name) =>
         typeof(HMContext).Assembly.GetType(name, throwOnError: false)
         ?? throw new InvalidOperationException($"the pinned SDK has no {name}; re-derive what Satellite restates of it for this SDK");
+
+    // AudioBridge.OnOutputFrames runs on the real-time SDK audio callback
+    // thread and must never acquire a CLR Monitor lock (C# `lock` or
+    // Monitor.Enter/TryEnter).
+    private static void CheckHotAudioCallbackLockFree(Action<bool, string> check)
+    {
+        MethodInfo? onOutputFrames = typeof(AudioBridge).GetMethod(
+            "OnOutputFrames", BindingFlags.NonPublic | BindingFlags.Instance);
+        check(onOutputFrames != null,
+              "AudioBridge.OnOutputFrames exists for lock-free IL verification");
+        if (onOutputFrames != null)
+        {
+            check(!IlScan.UsesMonitorLock(onOutputFrames),
+                  "AudioBridge.OnOutputFrames acquires no Monitor.Enter/lock on the audio callback thread");
+        }
+    }
 
     private sealed class SdkIdentity
     {

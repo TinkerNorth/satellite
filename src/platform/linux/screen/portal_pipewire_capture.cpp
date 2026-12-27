@@ -786,6 +786,76 @@ struct PortalPipeWireCapture::Impl {
     std::atomic<bool> stopping{false};
     std::thread monitorThread;
 
+    struct CachedMemFdMap {
+        PwBuffer* buf = nullptr;
+        void* addr = nullptr;
+        size_t size = 0U;
+    };
+    std::array<CachedMemFdMap, 16> cachedMemFds{};
+
+    void cacheMemFdOnLoop(PwBuffer* buf) noexcept {
+        if (buf == nullptr || buf->buffer == nullptr || buf->buffer->nDatas == 0U ||
+            buf->buffer->datas == nullptr) {
+            return;
+        }
+        const SpaData& d0 = buf->buffer->datas[0];
+        if (d0.type != SPA_DATA_MEMFD || d0.data != nullptr || d0.fd < 0 || d0.maxsize == 0U) {
+            return;
+        }
+        for (CachedMemFdMap& entry : cachedMemFds) {
+            if (entry.buf == buf) return;
+        }
+        void* const mapped = ::mmap(nullptr, d0.maxsize, PROT_READ, MAP_SHARED,
+                                    static_cast<int>(d0.fd), static_cast<off_t>(d0.mapoffset));
+        if (mapped == MAP_FAILED) return;
+        for (CachedMemFdMap& entry : cachedMemFds) {
+            if (entry.buf == nullptr) {
+                entry.buf = buf;
+                entry.addr = mapped;
+                entry.size = d0.maxsize;
+                return;
+            }
+        }
+        static_cast<void>(::munmap(mapped, d0.maxsize));
+    }
+
+    void unmapMemFdOnLoop(PwBuffer* buf) noexcept {
+        for (CachedMemFdMap& entry : cachedMemFds) {
+            if (entry.buf == buf) {
+                if (entry.addr != nullptr && entry.size > 0U) {
+                    static_cast<void>(::munmap(entry.addr, entry.size));
+                }
+                entry = {};
+            }
+        }
+    }
+
+    void unmapAllCachedMemFds() noexcept {
+        for (CachedMemFdMap& entry : cachedMemFds) {
+            if (entry.addr != nullptr && entry.size > 0U) {
+                static_cast<void>(::munmap(entry.addr, entry.size));
+            }
+            entry = {};
+        }
+    }
+
+    const CachedMemFdMap* findCachedMemFdOnLoop(PwBuffer* buf) const noexcept {
+        for (const CachedMemFdMap& entry : cachedMemFds) {
+            if (entry.buf == buf && entry.addr != nullptr) return &entry;
+        }
+        return nullptr;
+    }
+
+    static void onAddBuffer(void* data, PwBuffer* buf) {
+        auto* const self = static_cast<Impl*>(data);
+        if (self == nullptr || buf == nullptr) return;
+        if (self->returner) {
+            self->returner->loopThreadId.store(std::this_thread::get_id(),
+                                               std::memory_order_release);
+        }
+        self->cacheMemFdOnLoop(buf);
+    }
+
     static void onStateChanged(void* data, int /*oldState*/, int state, const char* /*err*/) {
         auto* const self = static_cast<Impl*>(data);
         if (self == nullptr || self->stopping.load(std::memory_order_acquire)) return;
@@ -804,10 +874,13 @@ struct PortalPipeWireCapture::Impl {
 
     static void onRemoveBuffer(void* data, PwBuffer* buf) {
         auto* const self = static_cast<Impl*>(data);
-        if (self != nullptr && self->returner && buf != nullptr) {
-            self->returner->loopThreadId.store(std::this_thread::get_id(),
-                                               std::memory_order_release);
-            self->returner->markRemovedOnLoop(buf);
+        if (self != nullptr && buf != nullptr) {
+            self->unmapMemFdOnLoop(buf);
+            if (self->returner) {
+                self->returner->loopThreadId.store(std::this_thread::get_id(),
+                                                   std::memory_order_release);
+                self->returner->markRemovedOnLoop(buf);
+            }
         }
     }
 
@@ -910,7 +983,8 @@ struct PortalPipeWireCapture::Impl {
             frame.sequence = self->sequence.fetch_add(1, std::memory_order_relaxed) + 1;
 
             if (d0.type == SPA_DATA_DMABUF && d0.fd >= 0) {
-                static_cast<void>(synchronizeDmaBufForRead(static_cast<int>(d0.fd)));
+                // Fence synchronization is performed exclusively by the encoder
+                // immediately before GPU import so the PipeWire loop thread never blocks.
                 frame.isDmaBuf = true;
                 frame.numPlanes = std::min<uint32_t>(sb->nDatas, 4U);
                 for (uint32_t i = 0; i < frame.numPlanes; i++) {
@@ -940,20 +1014,27 @@ struct PortalPipeWireCapture::Impl {
                     frame.stride = d0.chunk->stride > 0 ? static_cast<uint32_t>(d0.chunk->stride)
                                                         : frame.width * 4U;
                     self->callbacks.onFrame(frame);
+                } else if (const CachedMemFdMap* cached = self->findCachedMemFdOnLoop(pwBuf)) {
+                    if (d0.chunk->offset + d0.chunk->size <= cached->size) {
+                        frame.data = static_cast<const uint8_t*>(cached->addr) + d0.chunk->offset;
+                        frame.dataSize = d0.chunk->size;
+                        frame.stride = d0.chunk->stride > 0
+                                           ? static_cast<uint32_t>(d0.chunk->stride)
+                                           : frame.width * 4U;
+                        self->callbacks.onFrame(frame);
+                    }
                 } else if (d0.maxsize > 0) {
-                    void* const mapped =
-                        ::mmap(nullptr, d0.maxsize, PROT_READ, MAP_SHARED, static_cast<int>(d0.fd),
-                               static_cast<off_t>(d0.mapoffset));
-                    if (mapped != MAP_FAILED) {
-                        if (d0.chunk->offset + d0.chunk->size <= d0.maxsize) {
-                            frame.data = static_cast<const uint8_t*>(mapped) + d0.chunk->offset;
+                    self->cacheMemFdOnLoop(pwBuf);
+                    if (const CachedMemFdMap* newlyCached = self->findCachedMemFdOnLoop(pwBuf)) {
+                        if (d0.chunk->offset + d0.chunk->size <= newlyCached->size) {
+                            frame.data =
+                                static_cast<const uint8_t*>(newlyCached->addr) + d0.chunk->offset;
                             frame.dataSize = d0.chunk->size;
                             frame.stride = d0.chunk->stride > 0
                                                ? static_cast<uint32_t>(d0.chunk->stride)
                                                : frame.width * 4U;
                             self->callbacks.onFrame(frame);
                         }
-                        ::munmap(mapped, d0.maxsize);
                     }
                 }
             } else if (d0.type == SPA_DATA_MEMPTR && d0.data != nullptr && d0.chunk != nullptr &&
@@ -1334,6 +1415,7 @@ PictureStartResult PortalPipeWireCapture::start(const CaptureCallbacks& callback
 
     state->events.stateChanged = &Impl::onStateChanged;
     state->events.paramChanged = &Impl::onParamChanged;
+    state->events.addBuffer = &Impl::onAddBuffer;
     state->events.removeBuffer = &Impl::onRemoveBuffer;
     state->events.process = &Impl::onProcess;
     state->pw.streamAddListener(state->stream, &state->streamListener, &state->events, state.get());
@@ -1401,6 +1483,8 @@ PictureStartResult PortalPipeWireCapture::startWithDirectNode(uint32_t nodeId, u
         return res;
     }
 
+    // Load libpipewire at runtime and attach directly to a compositor-supplied
+    // virtual display PipeWire node ID (KWin ScreenCast2 / Mutter ScreenCast).
     auto state = std::make_unique<Impl>();
     if (!state->pw.load()) {
         res.detail = "libpipewire-0.3.so.0 could not be loaded.";
@@ -1411,6 +1495,7 @@ PictureStartResult PortalPipeWireCapture::startWithDirectNode(uint32_t nodeId, u
     state->format.width = hintWidth;
     state->format.height = hintHeight;
 
+    // Create an isolated PipeWire thread loop, context, and default daemon connection.
     ensurePipeWireInitialized(state->pw.init);
     state->loop = state->pw.threadLoopNew("satellite-pw-vdisplay", nullptr);
     if (state->loop == nullptr) {
@@ -1431,6 +1516,8 @@ PictureStartResult PortalPipeWireCapture::startWithDirectNode(uint32_t nodeId, u
         return res;
     }
 
+    // Create the PipeWire video capture stream and bind the shared buffer returner
+    // used by encodeThread_ to hand DMA-BUF frames back once encoding completes.
     PwProperties* const props = state->pw.propertiesNew("media.type", "Video", "media.category",
                                                         "Capture", "media.role", "Screen", nullptr);
     state->stream = state->pw.streamNew(state->core, "Satellite Virtual Display", props);
@@ -1448,10 +1535,13 @@ PictureStartResult PortalPipeWireCapture::startWithDirectNode(uint32_t nodeId, u
 
     state->events.stateChanged = &Impl::onStateChanged;
     state->events.paramChanged = &Impl::onParamChanged;
+    state->events.addBuffer = &Impl::onAddBuffer;
     state->events.removeBuffer = &Impl::onRemoveBuffer;
     state->events.process = &Impl::onProcess;
     state->pw.streamAddListener(state->stream, &state->streamListener, &state->events, state.get());
 
+    // Advertise SDR (BGRX/NV12) and HDR10 (P010/XRGB2101010) formats, preferring
+    // DMA-BUF with linear/implicit modifiers before falling back to MemFd/SHM.
     constexpr std::array<uint32_t, 7> FORMATS = {
         SPA_VIDEO_FORMAT_BGRX,       SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_RGBX,
         SPA_VIDEO_FORMAT_RGBA,       SPA_VIDEO_FORMAT_NV12, SPA_VIDEO_FORMAT_P010_LE,
@@ -1480,6 +1570,7 @@ PictureStartResult PortalPipeWireCapture::startWithDirectNode(uint32_t nodeId, u
     shmPod.addPropChoiceFraction(SPA_FORMAT_VIDEO_FRAMERATE, 60, 1, 0, 1, 500, 1);
     shmPod.endObject(o2);
 
+    // Connect the input stream to the target node and start the PipeWire worker thread.
     const SpaPod* params[2] = {dmabufPod.pod(), shmPod.pod()};
     const uint32_t paramCount = preferDmaBuf_ ? 2U : 1U;
     const SpaPod** const paramPtr = preferDmaBuf_ ? params : &params[1];
@@ -1502,7 +1593,7 @@ PictureStartResult PortalPipeWireCapture::startWithDirectNode(uint32_t nodeId, u
     return res;
 }
 
-void PortalPipeWireCapture::stop() {
+void PortalPipeWireCapture::stopProduction() {
     if (!impl_) return;
     impl_->stopping.store(true, std::memory_order_release);
     if (impl_->returner) { impl_->returner->active.store(false, std::memory_order_release); }
@@ -1517,6 +1608,12 @@ void PortalPipeWireCapture::stop() {
         impl_->pw.threadLoopUnlock(impl_->loop);
         impl_->pw.threadLoopStop(impl_->loop);
     }
+}
+
+void PortalPipeWireCapture::stop() {
+    if (!impl_) return;
+    stopProduction();
+    impl_->unmapAllCachedMemFds();
     if (impl_->core != nullptr) {
         impl_->pw.coreDisconnect(impl_->core);
         impl_->core = nullptr;

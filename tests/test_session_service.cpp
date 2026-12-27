@@ -3251,8 +3251,7 @@ static void test_audioPolicy_speakerOffStopsTheStream() {
     satellite::audio::OpusCodecFactory codecs;
     SessionService svc(vigem, client, log, {}, &codecs);
 
-    bool speakerOn = false;
-    svc.setAudioPolicy([&] { return ControllerAudioPolicy{true, speakerOn}; });
+    svc.setAudioPolicy(ControllerAudioPolicy{true, false});
 
     upsert(svc, {makeDesc(0, CONTROLLER_TYPE_DUALSENSE, CAP_SPEAKER)});
     const uint32_t serial0 = serialOfSlot(svc, 0);
@@ -3267,17 +3266,17 @@ static void test_audioPolicy_speakerOffStopsTheStream() {
     // The whole point of gating the wire rather than the persona: the pad keeps
     // its Windows endpoints, so the switch has to reach a stream already
     // playing instead of waiting for a replug.
-    speakerOn = true;
+    svc.setAudioPolicy(ControllerAudioPolicy{true, true});
     EXPECT(svc.handleSpeakerAudioFromBackend(serial0, tone.data(), AUDIO_FRAME_SAMPLES));
     EXPECT_EQ(client.speakerAudioCalls, 1);
     EXPECT_EQ((int)client.lastSpeakerAudioSeq, 0);
 
-    speakerOn = false;
+    svc.setAudioPolicy(ControllerAudioPolicy{true, false});
     EXPECT(!svc.handleSpeakerAudioFromBackend(serial0, tone.data(), AUDIO_FRAME_SAMPLES));
     EXPECT_EQ(client.speakerAudioCalls, 1);
 
     TEST("audio policy: a gated speaker frame burns no sequence number");
-    speakerOn = true;
+    svc.setAudioPolicy(ControllerAudioPolicy{true, true});
     EXPECT(svc.handleSpeakerAudioFromBackend(serial0, tone.data(), AUDIO_FRAME_SAMPLES));
     EXPECT_EQ((int)client.lastSpeakerAudioSeq, 1);
 }
@@ -3290,8 +3289,7 @@ static void test_audioPolicy_micOffDropsWithAReason() {
     satellite::audio::OpusCodecFactory codecs;
     SessionService svc(vigem, client, log, {}, &codecs);
 
-    bool micOn = false;
-    svc.setAudioPolicy([&] { return ControllerAudioPolicy{micOn, true}; });
+    svc.setAudioPolicy(ControllerAudioPolicy{false, true});
 
     auto r = upsert(svc, {makeDesc(0, CONTROLLER_TYPE_DUALSENSE, CAP_MIC)});
     const auto opus = opusFrame(32);
@@ -3311,17 +3309,17 @@ static void test_audioPolicy_micOffDropsWithAReason() {
     EXPECT_EQ(log.countContaining("never advertised the mic cap"), 1);
 
     TEST("audio policy: the mic gate is read per frame too");
-    micOn = true;
+    svc.setAudioPolicy(ControllerAudioPolicy{true, true});
     EXPECT(deliverMic(svc, r.token, 0, 100, opus.data(), opus.size()));
 
     TEST("audio policy: a host-disabled mic frame consumes no rate-limit budget");
     // Checked before the window so a direction that is off cannot be used to
     // exhaust the budget a re-enabled one would need.
-    micOn = false;
+    svc.setAudioPolicy(ControllerAudioPolicy{false, true});
     for (int i = 0; i < MIC_AUDIO_MAX_PACKETS_PER_SEC * 2; i++) {
         EXPECT(!deliverMic(svc, r.token, 0, (uint16_t)(200 + i), opus.data(), opus.size()));
     }
-    micOn = true;
+    svc.setAudioPolicy(ControllerAudioPolicy{true, true});
     EXPECT(deliverMic(svc, r.token, 0, 900, opus.data(), opus.size()));
     EXPECT_EQ(log.countContaining("packets/s"), 0);
 }
@@ -3334,7 +3332,7 @@ static void test_audioPolicy_directionsAreIndependent() {
     satellite::audio::OpusCodecFactory codecs;
     SessionService svc(vigem, client, log, {}, &codecs);
 
-    svc.setAudioPolicy([] { return ControllerAudioPolicy{true, false}; });
+    svc.setAudioPolicy(ControllerAudioPolicy{true, false});
 
     auto r = upsert(svc, {makeDesc(0, CONTROLLER_TYPE_DUALSENSE, CAP_MIC | CAP_SPEAKER)});
     const uint32_t serial0 = serialOfSlot(svc, 0);
@@ -3675,15 +3673,22 @@ static void test_micAudio_unboundSlotSubmitsNothing() {
 struct CountingMicCodecs : IAudioCodecFactory {
     satellite::audio::OpusCodecFactory real;
     std::atomic<int> liveDecoders{0};
+    std::atomic<int> createdDecoders{0};
+    std::atomic<int> destroyedDecoders{0};
 
     struct Counted : IAudioDecoder {
         std::unique_ptr<IAudioDecoder> inner;
         std::atomic<int>& live;
-        Counted(std::unique_ptr<IAudioDecoder> decoder, std::atomic<int>& counter)
-            : inner(std::move(decoder)), live(counter) {
+        std::atomic<int>& destroyed;
+        Counted(std::unique_ptr<IAudioDecoder> decoder, std::atomic<int>& counter,
+                std::atomic<int>& destroyedCounter)
+            : inner(std::move(decoder)), live(counter), destroyed(destroyedCounter) {
             live.fetch_add(1);
         }
-        ~Counted() override { live.fetch_sub(1); }
+        ~Counted() override {
+            live.fetch_sub(1);
+            destroyed.fetch_add(1);
+        }
         size_t decode(const uint8_t* opus, size_t opusLen, int16_t* pcm,
                       size_t maxFrames) override {
             return inner->decode(opus, opusLen, pcm, maxFrames);
@@ -3700,7 +3705,8 @@ struct CountingMicCodecs : IAudioCodecFactory {
     std::unique_ptr<IAudioDecoder> makeMicDecoder() override {
         auto decoder = real.makeMicDecoder();
         if (!decoder) return nullptr;
-        return std::make_unique<Counted>(std::move(decoder), liveDecoders);
+        createdDecoders.fetch_add(1);
+        return std::make_unique<Counted>(std::move(decoder), liveDecoders, destroyedDecoders);
     }
     std::unique_ptr<IAudioEncoder> makeSpeakerEncoder() override {
         return real.makeSpeakerEncoder();
@@ -3750,14 +3756,19 @@ static void test_micAudio_decoderFollowsThePlugGeneration() {
     }
     EXPECT_EQ(codecs.liveDecoders.load(), 1);
 
-    TEST("mic audio: a replug frees the old pad's decoder and the new pad gets its own");
+    TEST("mic audio: a replug frees the old pad's decoder and pre-stages the new pad's own");
+    const int createdBeforeReplug = codecs.createdDecoders.load();
     upsert(svc, {makeDesc(0, CONTROLLER_TYPE_XBOX, CAP_MIC)});
     auto back = upsert(svc, {makeDesc(0, CONTROLLER_TYPE_DUALSENSE, CAP_MIC)});
     svc.drainMicForTest();
-    EXPECT_EQ(codecs.liveDecoders.load(), 0);
+    EXPECT(codecs.destroyedDecoders.load() >= 1);
+    EXPECT_EQ(codecs.liveDecoders.load(), 1);
+    const int createdAfterReplug = codecs.createdDecoders.load();
+    EXPECT(createdAfterReplug > createdBeforeReplug);
     MicPacketSource fresh;
     const auto pkt = fresh.next();
     EXPECT(deliverMic(svc, back.token, 0, 0, pkt.data(), pkt.size()));
+    EXPECT_EQ(codecs.createdDecoders.load(), createdAfterReplug); // zero lazy alloc on Mic thread
     EXPECT_EQ(codecs.liveDecoders.load(), 1);
 
     TEST("mic audio: removing the pad frees its decoder");
@@ -4280,8 +4291,7 @@ static void test_hapticAudio_policyOffStopsBothRenderings() {
     MockLog log;
     satellite::audio::OpusCodecFactory codecs;
     SessionService svc(vigem, client, log, {}, &codecs);
-    bool hapticsOn = true;
-    svc.setAudioPolicy([&] { return ControllerAudioPolicy{true, true, hapticsOn}; });
+    svc.setAudioPolicy(ControllerAudioPolicy{true, true, true});
 
     upsert(svc, {makeDesc(0, CONTROLLER_TYPE_DUALSENSE, CAP_HAPTIC_AUDIO),
                  makeDesc(1, CONTROLLER_TYPE_XBOX, CAP_RUMBLE)});
@@ -4294,7 +4304,7 @@ static void test_hapticAudio_policyOffStopsBothRenderings() {
     EXPECT_EQ(client.hapticAudioCalls, 1);
     EXPECT_EQ(client.rumbleCalls, 1);
 
-    hapticsOn = false;
+    svc.setAudioPolicy(ControllerAudioPolicy{true, true, false});
     EXPECT(!svc.handleHapticAudioFromBackend(serial0, pcm.data(), AUDIO_FRAME_SAMPLES));
     EXPECT(!svc.handleHapticAudioFromBackend(serial1, pcm.data(), AUDIO_FRAME_SAMPLES));
     EXPECT_EQ(client.hapticAudioCalls, 1);
@@ -4307,7 +4317,7 @@ static void test_hapticAudio_policyOffStopsBothRenderings() {
     EXPECT(svc.handleSpeakerAudioFromBackend(serial0b, spk.data(), AUDIO_FRAME_SAMPLES));
     EXPECT_EQ(client.speakerAudioCalls, 1);
 
-    hapticsOn = true;
+    svc.setAudioPolicy(ControllerAudioPolicy{true, true, true});
     EXPECT(svc.handleHapticAudioFromBackend(serial0b, pcm.data(), AUDIO_FRAME_SAMPLES));
     EXPECT_EQ(client.hapticAudioCalls, 2);
 }
@@ -4320,8 +4330,7 @@ static void test_hapticAudio_independentOfSpeakerSwitch() {
     MockLog log;
     satellite::audio::OpusCodecFactory codecs;
     SessionService svc(vigem, client, log, {}, &codecs);
-    svc.setAudioPolicy(
-        [] { return ControllerAudioPolicy{true, /*speaker=*/false, /*haptics=*/true}; });
+    svc.setAudioPolicy(ControllerAudioPolicy{true, /*speaker=*/false, /*haptics=*/true});
 
     upsert(svc, {makeDesc(0, CONTROLLER_TYPE_DUALSENSE, CAP_SPEAKER | CAP_HAPTIC_AUDIO),
                  makeDesc(1, CONTROLLER_TYPE_XBOX, CAP_RUMBLE)});

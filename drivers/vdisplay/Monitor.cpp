@@ -38,8 +38,10 @@ void fillDisplayConfigSignal(DISPLAYCONFIG_VIDEO_SIGNAL_INFO& sig, uint32_t widt
     sig.vSyncFreq.Denominator = 1U;
     sig.pixelRate =
         static_cast<UINT64>(sig.totalSize.cx) * sig.totalSize.cy * static_cast<UINT64>(refreshHz);
+    // D3DKMDT_VSS_OTHER = 255 (standard indirect display custom CVT-RBv2 timing).
+    constexpr UINT32 VIDEO_STANDARD_OTHER = 255U;
     sig.AdditionalSignalInfo.vSyncFreqDivider = 0U;
-    sig.AdditionalSignalInfo.videoStandard = D3DKMDT_VSS_OTHER;
+    sig.AdditionalSignalInfo.videoStandard = VIDEO_STANDARD_OTHER;
     sig.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
 }
 
@@ -290,10 +292,9 @@ NTSTATUS createVirtualMonitor(DeviceContext* ctx, const VDisplayMonitorSpecReque
     ctx->monitor = createOut.MonitorObject;
     ctx->monitorConnected.store(true, std::memory_order_release);
 
-    // Enable hardware cursor channel immediately after arrival.
-    ctx->cursor = std::make_unique<HardwareCursorChannel>(ctx, [ctx]() {
-        if (ctx->swapChain) ctx->swapChain->notifyCursorDirty();
-    });
+    // Enable hardware cursor channel immediately after arrival. Signals
+    // ctx->cursorDirtyEvent directly without touching ctx->swapChain.
+    ctx->cursor = std::make_unique<HardwareCursorChannel>(ctx, ctx->cursorDirtyEvent);
     ctx->cursor->setSeparateChannel(spec.cursorSeparate != 0U);
     (void)ctx->cursor->start(ctx->monitor);
     return STATUS_SUCCESS;
@@ -317,19 +318,29 @@ NTSTATUS updateVirtualMonitorMode(DeviceContext* ctx,
 
 void departVirtualMonitor(DeviceContext* ctx) noexcept {
     if (ctx == nullptr) return;
-    if (ctx->swapChain) {
-        ctx->swapChain->stop();
-        ctx->swapChain.reset();
-    }
-    if (ctx->cursor) {
-        ctx->cursor->stop();
-        ctx->cursor.reset();
-    }
-    if (ctx->monitor != nullptr) {
-        (void)IddCxMonitorDeparture(ctx->monitor);
+    // Detach members under lifecycleMtx and release the lock BEFORE stopping
+    // worker threads or calling IddCxMonitorDeparture (which may synchronously
+    // re-enter onMonitorUnassignSwapChain on the same thread).
+    std::unique_ptr<SwapChainProcessor> sc;
+    std::unique_ptr<HardwareCursorChannel> cur;
+    IDDCX_MONITOR mon = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(ctx->lifecycleMtx);
+        sc = std::move(ctx->swapChain);
+        cur = std::move(ctx->cursor);
+        mon = ctx->monitor;
         ctx->monitor = nullptr;
+        ctx->monitorConnected.store(false, std::memory_order_release);
     }
-    ctx->monitorConnected.store(false, std::memory_order_release);
+    if (sc) {
+        sc->stop();
+        sc.reset();
+    }
+    if (cur) {
+        cur->stop();
+        cur.reset();
+    }
+    if (mon != nullptr) { (void)IddCxMonitorDeparture(mon); }
 }
 
 NTSTATUS onParseMonitorDescription2(_In_ const IDARG_IN_PARSEMONITORDESCRIPTION2* pInArgs,
@@ -340,7 +351,7 @@ NTSTATUS onParseMonitorDescription2(_In_ const IDARG_IN_PARSEMONITORDESCRIPTION2
 
     IDDCX_MONITOR_MODE2 preferred{};
     preferred.Size = sizeof(preferred);
-    preferred.Origin = IDDCX_MONITOR_MODE_ORIGIN_MONITORDESCRIPTION;
+    preferred.Origin = IDDCX_MONITOR_MODE_ORIGIN_MONITORDESCRIPTOR;
     fillDisplayConfigSignal(preferred.MonitorVideoSignalInfo, 1920U, 1080U, 60U);
     preferred.BitsPerComponent.Rgb =
         static_cast<IDDCX_BITS_PER_COMPONENT>(static_cast<UINT>(IDDCX_BITS_PER_COMPONENT_8) |
@@ -414,14 +425,24 @@ NTSTATUS onMonitorAssignSwapChain(_In_ IDDCX_MONITOR monitorObject,
     if (monCtx == nullptr || monCtx->deviceCtx == nullptr) return STATUS_INVALID_DEVICE_STATE;
     DeviceContext* ctx = monCtx->deviceCtx;
 
-    std::lock_guard<std::mutex> lock(ctx->lifecycleMtx);
-    if (ctx->swapChain) {
-        ctx->swapChain->stop();
-        ctx->swapChain.reset();
+    std::unique_ptr<SwapChainProcessor> oldSc;
+    {
+        std::lock_guard<std::mutex> lock(ctx->lifecycleMtx);
+        oldSc = std::move(ctx->swapChain);
     }
-    ctx->swapChain = std::make_unique<SwapChainProcessor>(ctx, pInArgs->hSwapChain,
-                                                          pInArgs->hNextSurfaceAvailable);
-    return ctx->swapChain->start();
+    if (oldSc) {
+        oldSc->stop();
+        oldSc.reset();
+    }
+
+    auto nextSc = std::make_unique<SwapChainProcessor>(
+        ctx, pInArgs->hSwapChain, pInArgs->hNextSurfaceAvailable, ctx->cursorDirtyEvent);
+    const NTSTATUS st = nextSc->start();
+    if (!NT_SUCCESS(st)) return st;
+
+    std::lock_guard<std::mutex> lock(ctx->lifecycleMtx);
+    ctx->swapChain = std::move(nextSc);
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS onMonitorUnassignSwapChain(_In_ IDDCX_MONITOR monitorObject) {
@@ -429,10 +450,14 @@ NTSTATUS onMonitorUnassignSwapChain(_In_ IDDCX_MONITOR monitorObject) {
     if (monCtx == nullptr || monCtx->deviceCtx == nullptr) return STATUS_SUCCESS;
     DeviceContext* ctx = monCtx->deviceCtx;
 
-    std::lock_guard<std::mutex> lock(ctx->lifecycleMtx);
-    if (ctx->swapChain) {
-        ctx->swapChain->stop();
-        ctx->swapChain.reset();
+    std::unique_ptr<SwapChainProcessor> oldSc;
+    {
+        std::lock_guard<std::mutex> lock(ctx->lifecycleMtx);
+        oldSc = std::move(ctx->swapChain);
+    }
+    if (oldSc) {
+        oldSc->stop();
+        oldSc.reset();
     }
     return STATUS_SUCCESS;
 }

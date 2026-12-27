@@ -128,15 +128,16 @@ struct InMemoryVDisplayIpc {
         if (!controlMap || !ringMap || !cursorMap || !orderEvent || !auReadyEvent || !cursorEvent) {
             return false;
         }
-        control = static_cast<VDisplayControlBlock*>(MapViewOfFile(
-            controlMap.get(), FILE_MAP_ALL_ACCESS, 0U, 0U, VDISPLAY_CONTROL_SECTION_BYTES));
+        void* const controlRaw = MapViewOfFile(controlMap.get(), FILE_MAP_ALL_ACCESS, 0U, 0U,
+                                               VDISPLAY_CONTROL_SECTION_BYTES);
         ring = static_cast<uint8_t*>(
             MapViewOfFile(ringMap.get(), FILE_MAP_ALL_ACCESS, 0U, 0U, ringBytes));
         cursor = static_cast<uint8_t*>(MapViewOfFile(cursorMap.get(), FILE_MAP_ALL_ACCESS, 0U, 0U,
                                                      VDISPLAY_CURSOR_SECTION_BYTES));
-        if (control == nullptr || ring == nullptr || cursor == nullptr) return false;
+        if (controlRaw == nullptr || ring == nullptr || cursor == nullptr) return false;
 
-        std::memset(control, 0, VDISPLAY_CONTROL_SECTION_BYTES);
+        std::memset(controlRaw, 0, VDISPLAY_CONTROL_SECTION_BYTES);
+        control = static_cast<VDisplayControlBlock*>(controlRaw);
         std::memset(ring, 0, ringBytes);
         std::memset(cursor, 0, VDISPLAY_CURSOR_SECTION_BYTES);
 

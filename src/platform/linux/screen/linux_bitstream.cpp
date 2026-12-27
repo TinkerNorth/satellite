@@ -17,35 +17,37 @@ using Unit = std::span<const uint8_t>;
 constexpr std::array<uint8_t, 3> START_CODE_3 = {0, 0, 1};
 constexpr std::array<uint8_t, 4> START_CODE_4 = {0, 0, 0, 1};
 constexpr uint8_t EPB_BYTE = 0x03;
+constexpr size_t STACK_RBSP_CAP = 1024U;
 
-// Strips emulation prevention bytes (00 00 03 -> 00 00) from a NAL payload and
-// determines the exact RBSP bit length before the trailing stop bit.
+// Strips emulation prevention bytes (00 00 03 -> 00 00) from a NAL payload into
+// a stack-allocated fixed buffer (zero heap allocs) and computes exact RBSP bit length.
 struct Rbsp {
-    std::vector<uint8_t> bytes;
+    std::array<uint8_t, STACK_RBSP_CAP> bytes{};
+    size_t size = 0;
     size_t bitLength = 0;
     bool valid = false;
 };
 
-Rbsp decodeRbsp(Unit payload) {
+Rbsp decodeRbsp(Unit payload) noexcept {
     Rbsp out;
-    out.bytes.reserve(payload.size());
     uint32_t zeros = 0;
     for (const uint8_t b : payload) {
         if (zeros == 2 && b == EPB_BYTE) {
             zeros = 0;
             continue;
         }
-        out.bytes.push_back(b);
+        if (out.size >= out.bytes.size()) return out;
+        out.bytes[out.size++] = b;
         zeros = b == 0 ? std::min(zeros + 1, 2U) : 0;
     }
     // Trim trailing zero bytes after the RBSP stop-bit byte.
-    while (!out.bytes.empty() && out.bytes.back() == 0) out.bytes.pop_back();
-    if (out.bytes.empty()) return out;
-    const uint8_t last = out.bytes.back();
+    while (out.size > 0 && out.bytes[out.size - 1U] == 0) out.size--;
+    if (out.size == 0) return out;
+    const uint8_t last = out.bytes[out.size - 1U];
     uint32_t trailingZeros = 0;
     while (trailingZeros < 8 && ((bits::u32(last) >> trailingZeros) & 1U) == 0) { trailingZeros++; }
     if (trailingZeros >= 8) return out;
-    out.bitLength = (out.bytes.size() - 1) * 8 + (7 - trailingZeros);
+    out.bitLength = (out.size - 1U) * 8U + (7U - trailingZeros);
     out.valid = true;
     return out;
 }
@@ -53,7 +55,7 @@ Rbsp decodeRbsp(Unit payload) {
 class RbspReader {
   public:
     explicit RbspReader(const Rbsp& rbsp) noexcept
-        : bytes_(rbsp.bytes), bitLength_(rbsp.bitLength) {}
+        : bytes_(rbsp.bytes.data(), rbsp.size), bitLength_(rbsp.bitLength) {}
 
     bool good() const noexcept { return good_; }
     size_t pos() const noexcept { return pos_; }
@@ -100,7 +102,7 @@ class RbspReader {
     }
 
   private:
-    const std::vector<uint8_t>& bytes_;
+    std::span<const uint8_t> bytes_;
     size_t bitLength_ = 0;
     size_t pos_ = 0;
     bool good_ = true;
@@ -108,23 +110,27 @@ class RbspReader {
 
 class RbspWriter {
   public:
-    void bit(uint32_t v) {
+    void bit(uint32_t v) noexcept {
         cur_ = static_cast<uint8_t>((bits::u32(cur_) << 1U) | (v & 1U));
         fill_++;
         if (fill_ == 8) {
-            bytes_.push_back(cur_);
+            if (size_ < bytes_.size()) {
+                bytes_[size_++] = cur_;
+            } else {
+                overflow_ = true;
+            }
             cur_ = 0;
             fill_ = 0;
         }
     }
 
-    void u(uint32_t count, uint64_t value) {
+    void u(uint32_t count, uint64_t value) noexcept {
         for (uint32_t i = count; i > 0; i--) {
             bit(static_cast<uint32_t>((value >> (i - 1U)) & 1ULL));
         }
     }
 
-    void ue(uint32_t value) {
+    void ue(uint32_t value) noexcept {
         const uint64_t coded = uint64_t{value} + 1ULL;
         uint32_t zeros = 0;
         while ((coded >> (zeros + 1U)) != 0) zeros++;
@@ -132,20 +138,24 @@ class RbspWriter {
         u(zeros + 1U, coded);
     }
 
-    void se(int32_t value) {
+    void se(int32_t value) noexcept {
         const uint32_t mapped =
             value > 0 ? static_cast<uint32_t>(value) * 2U - 1U : static_cast<uint32_t>(-value) * 2U;
         ue(mapped);
     }
 
-    void appendTrailingBits() {
+    bool appendTrailingBits() noexcept {
         bit(1);
         while (fill_ != 0) bit(0);
+        return !overflow_;
     }
+
+    bool overflow() const noexcept { return overflow_; }
 
     void emitEscapedInto(std::vector<uint8_t>& out) const {
         uint32_t zeros = 0;
-        for (const uint8_t b : bytes_) {
+        for (size_t i = 0; i < size_; ++i) {
+            const uint8_t b = bytes_[i];
             if (zeros == 2 && b <= EPB_BYTE) {
                 out.push_back(EPB_BYTE);
                 zeros = 0;
@@ -156,9 +166,11 @@ class RbspWriter {
     }
 
   private:
-    std::vector<uint8_t> bytes_;
+    std::array<uint8_t, STACK_RBSP_CAP> bytes_{};
+    size_t size_ = 0;
     uint8_t cur_ = 0;
     uint32_t fill_ = 0;
+    bool overflow_ = false;
 };
 
 uint32_t copyU(RbspReader& in, RbspWriter& out, uint32_t bitsCount) {
@@ -334,7 +346,7 @@ bool patchH264Sps(Unit unit, std::vector<uint8_t>& dst) {
     }
 
     if (!in.good()) return false;
-    out.appendTrailingBits();
+    if (!out.appendTrailingBits()) return false;
     dst.insert(dst.end(), START_CODE_4.begin(), START_CODE_4.end());
     dst.push_back(unit[0]);
     out.emitEscapedInto(dst);
@@ -400,7 +412,7 @@ bool patchHevcSps(Unit unit, std::vector<uint8_t>& dst) {
 
     // Copy all remaining SPS tail bits verbatim up to the original stop bit.
     while (in.remaining() > 0) out.bit(in.bit());
-    out.appendTrailingBits();
+    if (!out.appendTrailingBits()) return false;
 
     dst.insert(dst.end(), START_CODE_4.begin(), START_CODE_4.end());
     dst.push_back(unit[0]);

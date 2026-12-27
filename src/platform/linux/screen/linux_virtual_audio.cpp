@@ -4,6 +4,7 @@
 #include "platform/linux/screen/dl_loader.h"
 #include "platform/linux/screen/linux_display_topology.h"
 
+#include <pwd.h>
 #include <signal.h>
 #include <unistd.h>
 
@@ -11,7 +12,6 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
-#include <cstdlib>
 #include <mutex>
 
 namespace satellite::screen::linuxos {
@@ -392,14 +392,14 @@ std::vector<std::pair<std::string, std::string>> buildPipeWireNullSinkProperties
 }
 
 std::string defaultLinuxAudioJournalPath() {
-    const char* const xdg = std::getenv("XDG_STATE_HOME");
-    std::string stateHome = xdg != nullptr ? std::string(xdg) : std::string();
-    if (stateHome.empty()) {
-        const char* const home = std::getenv("HOME");
-        stateHome = (home != nullptr && home[0] != '\0') ? (std::string(home) + "/.local/state")
-                                                         : std::string("/tmp");
+    struct passwd pw{};
+    struct passwd* result = nullptr;
+    std::array<char, 4096> buf{};
+    if (::getpwuid_r(::getuid(), &pw, buf.data(), buf.size(), &result) == 0 && result != nullptr &&
+        result->pw_dir != nullptr && result->pw_dir[0] == '/') {
+        return std::string(result->pw_dir) + "/.local/state/satellite/audio_state_journal.json";
     }
-    return stateHome + "/satellite/audio_state_journal.json";
+    return "/tmp/satellite/audio_state_journal.json";
 }
 
 struct LinuxVirtualAudioSink::Impl {

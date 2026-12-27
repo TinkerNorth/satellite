@@ -407,20 +407,52 @@ struct WaylandImageCopyCapture::Impl {
     wl_proxy* source = nullptr;
     wl_proxy* session = nullptr;
 
+    static constexpr size_t WL_RING_SLOTS = 3U;
+
+    struct DmaSlot {
+        gbm_bo* bo = nullptr;
+        int fd = -1;
+        uint32_t stride = 0U;
+        uint32_t offset = 0U;
+        uint64_t modifier = DRM_MODIFIER_LINEAR;
+        wl_proxy* wlBuffer = nullptr;
+    };
+
+    struct ShmSlot {
+        int fd = -1;
+        void* map = nullptr;
+        size_t size = 0U;
+        wl_proxy* pool = nullptr;
+        wl_proxy* wlBuffer = nullptr;
+    };
+
+    struct SlotReturner {
+        std::atomic<bool> active{true};
+        std::array<std::atomic<bool>, WL_RING_SLOTS> inUse{};
+
+        void reset() noexcept {
+            for (auto& flag : inUse) flag.store(false, std::memory_order_release);
+        }
+
+        static void returnCallback(void* ctx, void* token) noexcept {
+            auto* const self = static_cast<SlotReturner*>(ctx);
+            const auto rawIdx = reinterpret_cast<uintptr_t>(token);
+            if (self == nullptr || rawIdx == 0U || rawIdx > WL_RING_SLOTS ||
+                !self->active.load(std::memory_order_acquire)) {
+                return;
+            }
+            self->inUse[rawIdx - 1U].store(false, std::memory_order_release);
+        }
+    };
+
     int drmFd = -1;
     gbm_device* gbmDev = nullptr;
-    gbm_bo* bo = nullptr;
-    int boFd = -1;
-    uint32_t boStride = 0U;
-    uint32_t boOffset = 0U;
-    uint64_t boModifier = DRM_MODIFIER_LINEAR;
-    wl_proxy* dmaBufWlBuffer = nullptr;
-
-    int shmFd = -1;
-    void* shmMap = nullptr;
-    size_t shmSize = 0U;
-    wl_proxy* shmPool = nullptr;
-    wl_proxy* shmWlBuffer = nullptr;
+    std::array<DmaSlot, WL_RING_SLOTS> dmaSlots{};
+    bool dmaRingReady = false;
+    std::array<ShmSlot, WL_RING_SLOTS> shmSlots{};
+    bool shmRingReady = false;
+    size_t nextRingSlot = 0U;
+    std::shared_ptr<SlotReturner> slotReturner = std::make_shared<SlotReturner>();
 
     uint32_t bufWidth = 0U;
     uint32_t bufHeight = 0U;
@@ -448,38 +480,49 @@ struct WaylandImageCopyCapture::Impl {
     std::thread thread;
 
     void releaseBuffers() noexcept {
-        if (dmaBufWlBuffer != nullptr && wl.lib.isOpen()) {
-            static_cast<void>(
-                wl.proxyMarshalFlags(dmaBufWlBuffer, 0U, nullptr, 1U, WL_MARSHAL_FLAG_DESTROY));
-            dmaBufWlBuffer = nullptr;
+        for (DmaSlot& slot : dmaSlots) {
+            if (slot.wlBuffer != nullptr && wl.lib.isOpen()) {
+                static_cast<void>(
+                    wl.proxyMarshalFlags(slot.wlBuffer, 0U, nullptr, 1U, WL_MARSHAL_FLAG_DESTROY));
+                slot.wlBuffer = nullptr;
+            }
+            if (slot.fd >= 0) {
+                static_cast<void>(::close(slot.fd));
+                slot.fd = -1;
+            }
+            if (slot.bo != nullptr && gbm.lib.isOpen()) {
+                gbm.boDestroy(slot.bo);
+                slot.bo = nullptr;
+            }
+            slot.stride = 0U;
+            slot.offset = 0U;
+            slot.modifier = DRM_MODIFIER_LINEAR;
         }
-        if (boFd >= 0) {
-            static_cast<void>(::close(boFd));
-            boFd = -1;
+        dmaRingReady = false;
+        for (ShmSlot& slot : shmSlots) {
+            if (slot.wlBuffer != nullptr && wl.lib.isOpen()) {
+                static_cast<void>(
+                    wl.proxyMarshalFlags(slot.wlBuffer, 0U, nullptr, 1U, WL_MARSHAL_FLAG_DESTROY));
+                slot.wlBuffer = nullptr;
+            }
+            if (slot.pool != nullptr && wl.lib.isOpen()) {
+                static_cast<void>(
+                    wl.proxyMarshalFlags(slot.pool, 1U, nullptr, 1U, WL_MARSHAL_FLAG_DESTROY));
+                slot.pool = nullptr;
+            }
+            if (slot.map != nullptr) {
+                static_cast<void>(::munmap(slot.map, slot.size));
+                slot.map = nullptr;
+                slot.size = 0U;
+            }
+            if (slot.fd >= 0) {
+                static_cast<void>(::close(slot.fd));
+                slot.fd = -1;
+            }
         }
-        if (bo != nullptr && gbm.lib.isOpen()) {
-            gbm.boDestroy(bo);
-            bo = nullptr;
-        }
-        if (shmWlBuffer != nullptr && wl.lib.isOpen()) {
-            static_cast<void>(
-                wl.proxyMarshalFlags(shmWlBuffer, 0U, nullptr, 1U, WL_MARSHAL_FLAG_DESTROY));
-            shmWlBuffer = nullptr;
-        }
-        if (shmPool != nullptr && wl.lib.isOpen()) {
-            static_cast<void>(
-                wl.proxyMarshalFlags(shmPool, 1U, nullptr, 1U, WL_MARSHAL_FLAG_DESTROY));
-            shmPool = nullptr;
-        }
-        if (shmMap != nullptr) {
-            static_cast<void>(::munmap(shmMap, shmSize));
-            shmMap = nullptr;
-            shmSize = 0U;
-        }
-        if (shmFd >= 0) {
-            static_cast<void>(::close(shmFd));
-            shmFd = -1;
-        }
+        shmRingReady = false;
+        nextRingSlot = 0U;
+        if (slotReturner) slotReturner->reset();
     }
 
     bool allocateDmaBufTarget() {
@@ -492,54 +535,81 @@ struct WaylandImageCopyCapture::Impl {
             gbmDev = gbm.createDevice(drmFd);
             if (gbmDev == nullptr) return false;
         }
-        bo = gbm.boCreate(gbmDev, bufWidth, bufHeight, chosenDmaFourCc,
-                          GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR);
-        if (bo == nullptr) return false;
-        boFd = gbm.boGetFd(bo);
-        if (boFd < 0) {
-            gbm.boDestroy(bo);
-            bo = nullptr;
-            return false;
-        }
-        boStride = gbm.boGetStride(bo);
-        boOffset = gbm.boGetOffset != nullptr ? gbm.boGetOffset(bo, 0) : 0U;
-        boModifier = gbm.boGetModifier != nullptr ? gbm.boGetModifier(bo) : DRM_MODIFIER_LINEAR;
+        for (DmaSlot& slot : dmaSlots) {
+            slot.bo = gbm.boCreate(gbmDev, bufWidth, bufHeight, chosenDmaFourCc,
+                                   GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR);
+            if (slot.bo == nullptr) {
+                releaseBuffers();
+                return false;
+            }
+            slot.fd = gbm.boGetFd(slot.bo);
+            if (slot.fd < 0) {
+                releaseBuffers();
+                return false;
+            }
+            slot.stride = gbm.boGetStride(slot.bo);
+            slot.offset = gbm.boGetOffset != nullptr ? gbm.boGetOffset(slot.bo, 0) : 0U;
+            slot.modifier =
+                gbm.boGetModifier != nullptr ? gbm.boGetModifier(slot.bo) : DRM_MODIFIER_LINEAR;
 
-        wl_proxy* const params =
-            wl.proxyMarshalFlags(dmaBuf, 1U, &IFACE_DMABUF_PARAMS, 4U, 0U, nullptr);
-        if (params == nullptr) return false;
-        const auto modHi = static_cast<uint32_t>(boModifier >> 32U);
-        const auto modLo = static_cast<uint32_t>(boModifier & 0xFFFFFFFFU);
-        static_cast<void>(wl.proxyMarshalFlags(params, 1U, nullptr, 4U, 0U, boFd, 0U, boOffset,
-                                               boStride, modHi, modLo));
-        dmaBufWlBuffer = wl.proxyMarshalFlags(params, 3U, &IFACE_WL_BUFFER, 4U, 0U, nullptr,
-                                              static_cast<int32_t>(bufWidth),
-                                              static_cast<int32_t>(bufHeight), chosenDmaFourCc, 0U);
-        static_cast<void>(wl.proxyMarshalFlags(params, 0U, nullptr, 4U, WL_MARSHAL_FLAG_DESTROY));
-        return dmaBufWlBuffer != nullptr;
+            wl_proxy* const params =
+                wl.proxyMarshalFlags(dmaBuf, 1U, &IFACE_DMABUF_PARAMS, 4U, 0U, nullptr);
+            if (params == nullptr) {
+                releaseBuffers();
+                return false;
+            }
+            const auto modHi = static_cast<uint32_t>(slot.modifier >> 32U);
+            const auto modLo = static_cast<uint32_t>(slot.modifier & 0xFFFFFFFFU);
+            static_cast<void>(wl.proxyMarshalFlags(params, 1U, nullptr, 4U, 0U, slot.fd, 0U,
+                                                   slot.offset, slot.stride, modHi, modLo));
+            slot.wlBuffer = wl.proxyMarshalFlags(
+                params, 3U, &IFACE_WL_BUFFER, 4U, 0U, nullptr, static_cast<int32_t>(bufWidth),
+                static_cast<int32_t>(bufHeight), chosenDmaFourCc, 0U);
+            static_cast<void>(
+                wl.proxyMarshalFlags(params, 0U, nullptr, 4U, WL_MARSHAL_FLAG_DESTROY));
+            if (slot.wlBuffer == nullptr) {
+                releaseBuffers();
+                return false;
+            }
+        }
+        dmaRingReady = true;
+        return true;
     }
 
     bool allocateShmTarget() {
         if (shm == nullptr || bufWidth < 2U || bufHeight < 2U) return false;
         const uint32_t stride = bufWidth * 4U;
         const size_t total = static_cast<size_t>(stride) * bufHeight;
-        shmFd = createAnonymousMemFd(total);
-        if (shmFd < 0) return false;
-        void* const mapped = ::mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, shmFd, 0);
-        if (mapped == MAP_FAILED) {
-            static_cast<void>(::close(shmFd));
-            shmFd = -1;
-            return false;
+        for (ShmSlot& slot : shmSlots) {
+            slot.fd = createAnonymousMemFd(total);
+            if (slot.fd < 0) {
+                releaseBuffers();
+                return false;
+            }
+            void* const mapped =
+                ::mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, slot.fd, 0);
+            if (mapped == MAP_FAILED) {
+                releaseBuffers();
+                return false;
+            }
+            slot.map = mapped;
+            slot.size = total;
+            slot.pool = wl.proxyMarshalFlags(shm, 0U, &IFACE_WL_SHM_POOL, 1U, 0U, nullptr, slot.fd,
+                                             static_cast<int32_t>(total));
+            if (slot.pool == nullptr) {
+                releaseBuffers();
+                return false;
+            }
+            slot.wlBuffer = wl.proxyMarshalFlags(
+                slot.pool, 0U, &IFACE_WL_BUFFER, 1U, 0U, nullptr, 0, static_cast<int32_t>(bufWidth),
+                static_cast<int32_t>(bufHeight), static_cast<int32_t>(stride), chosenShmFmt);
+            if (slot.wlBuffer == nullptr) {
+                releaseBuffers();
+                return false;
+            }
         }
-        shmMap = mapped;
-        shmSize = total;
-        shmPool = wl.proxyMarshalFlags(shm, 0U, &IFACE_WL_SHM_POOL, 1U, 0U, nullptr, shmFd,
-                                       static_cast<int32_t>(total));
-        if (shmPool == nullptr) return false;
-        shmWlBuffer = wl.proxyMarshalFlags(
-            shmPool, 0U, &IFACE_WL_BUFFER, 1U, 0U, nullptr, 0, static_cast<int32_t>(bufWidth),
-            static_cast<int32_t>(bufHeight), static_cast<int32_t>(stride), chosenShmFmt);
-        return shmWlBuffer != nullptr;
+        shmRingReady = true;
+        return true;
     }
 
     struct SessionListener {
@@ -651,11 +721,11 @@ struct WaylandImageCopyCapture::Impl {
         const auto ensureBuffer = [&]() -> bool {
             if (syncLadder()) releaseBuffers();
             const bool wantDma = ladder.isZeroCopy();
-            if (wantDma && hasDmaBufOffer && dmaBufWlBuffer != nullptr) {
+            if (wantDma && hasDmaBufOffer && dmaRingReady) {
                 usingDmaBuf = true;
                 return true;
             }
-            if (!wantDma && shmWlBuffer != nullptr) {
+            if (!wantDma && shmRingReady) {
                 usingDmaBuf = false;
                 return true;
             }
@@ -671,6 +741,17 @@ struct WaylandImageCopyCapture::Impl {
             return false;
         };
 
+        const auto acquireFreeSlot = [&]() noexcept -> size_t {
+            for (size_t attempt = 0U; attempt < WL_RING_SLOTS; ++attempt) {
+                const size_t idx = (nextRingSlot + attempt) % WL_RING_SLOTS;
+                if (!slotReturner->inUse[idx].load(std::memory_order_acquire)) {
+                    nextRingSlot = (idx + 1U) % WL_RING_SLOTS;
+                    return idx;
+                }
+            }
+            return WL_RING_SLOTS;
+        };
+
         while (!stopping.load(std::memory_order_acquire) && !sessionStopped) {
             if (!constraintsReady) {
                 if (!waitWaylandEvent(100)) break;
@@ -679,6 +760,14 @@ struct WaylandImageCopyCapture::Impl {
             if (!ensureBuffer()) {
                 if (callbacks.onFailed) callbacks.onFailed(-12);
                 break;
+            }
+
+            const size_t slotIdx = acquireFreeSlot();
+            if (slotIdx >= WL_RING_SLOTS) {
+                // All 3 ring buffers are still held by the encoder; wait briefly
+                // instead of overwriting an in-flight compositor target.
+                if (!waitWaylandEvent(2)) break;
+                continue;
             }
 
             wl_proxy* const frameObj =
@@ -694,7 +783,8 @@ struct WaylandImageCopyCapture::Impl {
                 frameObj,
                 reinterpret_cast<void (**)()>(const_cast<FrameListener*>(&FRAME_LISTENER)), this));
 
-            wl_proxy* const targetBuf = usingDmaBuf ? dmaBufWlBuffer : shmWlBuffer;
+            wl_proxy* const targetBuf =
+                usingDmaBuf ? dmaSlots[slotIdx].wlBuffer : shmSlots[slotIdx].wlBuffer;
             static_cast<void>(wl.proxyMarshalFlags(frameObj, 1U, nullptr, 1U, 0U, targetBuf));
             static_cast<void>(wl.proxyMarshalFlags(frameObj, 2U, nullptr, 1U, 0U, 0, 0,
                                                    static_cast<int32_t>(bufWidth),
@@ -732,24 +822,39 @@ struct WaylandImageCopyCapture::Impl {
             cf.height = bufHeight;
             cf.capturedAt = std::chrono::steady_clock::now();
             cf.sequence = ++sequence;
-            if (usingDmaBuf && boFd >= 0) {
-                // Synchronize implicit DMA-BUF read fence before handing to GPU encoder.
-                static_cast<void>(synchronizeDmaBufForRead(boFd));
+            if (usingDmaBuf && dmaSlots[slotIdx].fd >= 0) {
+                // Fence synchronization happens in the encoder immediately before GPU import.
+                const DmaSlot& ds = dmaSlots[slotIdx];
                 cf.isDmaBuf = true;
                 cf.drmFormat = chosenDmaFourCc;
-                cf.drmModifier = boModifier;
+                cf.drmModifier = ds.modifier;
                 cf.numPlanes = 1U;
-                cf.dmaBufFd[0] = boFd;
-                cf.planeOffset[0] = boOffset;
-                cf.planeStride[0] = boStride;
-            } else if (shmMap != nullptr) {
+                cf.dmaBufFd[0] = ds.fd;
+                cf.planeOffset[0] = ds.offset;
+                cf.planeStride[0] = ds.stride;
+                slotReturner->inUse[slotIdx].store(true, std::memory_order_release);
+                cf.bufferReturnFn = &SlotReturner::returnCallback;
+                cf.bufferReturnCtx = slotReturner.get();
+                cf.bufferReturnToken =
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(slotIdx + 1U));
+            } else if (shmSlots[slotIdx].map != nullptr) {
+                const ShmSlot& ss = shmSlots[slotIdx];
                 cf.isDmaBuf = false;
                 cf.drmFormat = wlShmToDrmFourCc(chosenShmFmt);
-                cf.data = static_cast<const uint8_t*>(shmMap);
-                cf.dataSize = shmSize;
+                cf.data = static_cast<const uint8_t*>(ss.map);
+                cf.dataSize = ss.size;
                 cf.stride = bufWidth * 4U;
+                slotReturner->inUse[slotIdx].store(true, std::memory_order_release);
+                cf.bufferReturnFn = &SlotReturner::returnCallback;
+                cf.bufferReturnCtx = slotReturner.get();
+                cf.bufferReturnToken =
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(slotIdx + 1U));
             }
-            if (callbacks.onFrame) callbacks.onFrame(cf);
+            if (callbacks.onFrame) {
+                callbacks.onFrame(cf);
+            } else {
+                cf.releaseBuffer();
+            }
         }
 
         if (sessionStopped && !stopping.load(std::memory_order_acquire) && callbacks.onFailed) {
@@ -948,10 +1053,18 @@ PictureStartResult WaylandImageCopyCapture::start(const CaptureCallbacks& callba
     return res;
 }
 
-void WaylandImageCopyCapture::stop() {
+void WaylandImageCopyCapture::stopProduction() {
     if (!impl_) return;
     impl_->stopping.store(true, std::memory_order_release);
+    if (impl_->slotReturner) {
+        impl_->slotReturner->active.store(false, std::memory_order_release);
+    }
     if (impl_->thread.joinable()) impl_->thread.join();
+}
+
+void WaylandImageCopyCapture::stop() {
+    if (!impl_) return;
+    stopProduction();
     impl_->teardownWayland();
     impl_.reset();
 }

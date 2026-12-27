@@ -71,6 +71,10 @@ class WindowsPicturePort final : public IPicturePort {
     static LRESULT CALLBACK displayWatcherWndProc(HWND hwnd, UINT msg, WPARAM wParam,
                                                   LPARAM lParam);
     void invokeChangeCallback();
+    void requestChangeCallbackAsync() noexcept;
+    void startControlWorker();
+    void stopControlWorker() noexcept;
+    void controlWorkerLoop();
     void pipelineLoop();
     bool initializePipelineOnThread(PictureStartResult& outRes);
     bool initDxgiCaptureAndEncodePipeline(const ProbeOutcome& probe,
@@ -102,6 +106,20 @@ class WindowsPicturePort final : public IPicturePort {
     std::atomic<bool> physicalRestoreOverride_{false};
     std::thread pipelineThread_;
 
+    // Pre-spawned cold control worker (ThreadRole::Background) that handles
+    // physical blanking, broker reset/recommit IPC, and change notifications so
+    // ThreadRole::ScreenPicture acquires zero locks and never blocks on IPC/disk.
+    UniqueHandle controlEvent_;
+    std::atomic<bool> ctrlStop_{false};
+    std::atomic<bool> ctrlBlankRequested_{false};
+    std::atomic<bool> ctrlChangeNotifyRequested_{false};
+    std::atomic<uint32_t> ctrlBrokerResetKind_{0U};
+    std::atomic<bool> ctrlBrokerRecommitRequested_{false};
+    std::string ctrlVirtualDisplayId_;
+    VirtualDisplayStartSpec ctrlRecommitSpec_{};
+    bool blankPhysicalSupported_ = false;
+    std::thread controlThread_;
+
     mutable TrackedMutex changeCbMtx_{"win.picture.cb"};
     std::function<void()> changeCallback_;
     std::thread watcherThread_;
@@ -123,6 +141,7 @@ class WindowsPicturePort final : public IPicturePort {
 
     bool usingWgc_ = false;
     bool usingCrossAdapter_ = false;
+    bool usingCrossSharedHandle_ = false;
     DxgiCapture dxgi_;
     WgcCapture wgc_;
     UniqueModule fallbackD3D11Mod_;
@@ -133,6 +152,10 @@ class WindowsPicturePort final : public IPicturePort {
     UniqueModule encodeD3D11Mod_;
     ComPtr<ID3D11Device> encodeDevice_;
     ComPtr<ID3D11DeviceContext> encodeContext_;
+    ComPtr<ID3D11Texture2D> crossSharedSrc_;
+    ComPtr<IDXGIKeyedMutex> crossSharedSrcMutex_;
+    ComPtr<IDXGIKeyedMutex> crossSharedDstMutex_;
+    UniqueHandle crossSharedHandle_;
     ComPtr<ID3D11Texture2D> crossStageRead_;
     ComPtr<ID3D11Texture2D> crossEncodeYuv_;
 

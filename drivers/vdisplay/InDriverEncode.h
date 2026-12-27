@@ -71,6 +71,9 @@ class InDriverEncoder {
     bool initialize(const InDriverEncodeConfig& cfg, int64_t& outErrorCode) noexcept;
     void shutdown() noexcept;
     bool resetInPlace(int64_t& outErrorCode) noexcept;
+    // Must be called before releasing cached D3D11 staging pool textures to avoid
+    // NVENC resource pointer ABA across pool reallocations.
+    void unregisterAllResources() noexcept;
 
     bool supportsDirectBypass(DXGI_FORMAT format) const noexcept;
     InDriverEncodeResult encode(const InDriverEncodeFrame& frame) noexcept;

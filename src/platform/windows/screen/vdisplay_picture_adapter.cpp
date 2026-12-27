@@ -77,7 +77,8 @@ VDisplayLoopOutcome VDisplayPictureAdapter::runLoop(WindowsVirtualDisplayPort& b
                                                     const std::atomic<bool>& stopRequested,
                                                     const OnFrameDeliveredFn& onFrameDelivered,
                                                     const OnCursorUpdateFn& onCursorUpdate,
-                                                    int64_t* outErrorCode) {
+                                                    int64_t* outErrorCode,
+                                                    const ControlDispatch& controlDispatch) {
     if (!ipc_.valid() || auScratch_.empty()) {
         if (outErrorCode != nullptr) *outErrorCode = static_cast<int64_t>(E_UNEXPECTED);
         return VDisplayLoopOutcome::Failed;
@@ -92,41 +93,54 @@ VDisplayLoopOutcome VDisplayPictureAdapter::runLoop(WindowsVirtualDisplayPort& b
     bool blockedState = false;
     bool notifiedFirstFrame = false;
 
-    const auto applyRecoveryStep = [&](const VDisplayRecoveryStep& step) -> VDisplayLoopOutcome {
+    const auto dispatchReset = [&](uint32_t resetKind) {
+        if (controlDispatch.resetPipeline) {
+            controlDispatch.resetPipeline(resetKind);
+            return;
+        }
         std::string err;
+        (void)broker.resetDriverPipeline(resetKind, err);
+    };
+
+    const auto dispatchRecommit = [&]() {
+        if (controlDispatch.recommitMode) {
+            controlDispatch.recommitMode();
+            return;
+        }
+        (void)SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+        VirtualDisplayStartSpec recom{};
+        recom.strategy = startSpec_.displayStrategy;
+        recom.mode.width = startSpec_.video.width;
+        recom.mode.height = startSpec_.video.height;
+        recom.mode.virtualRefreshHz = std::max(startSpec_.video.virtualRefreshHz, 60U);
+        recom.mode.hdr10 = startSpec_.video.hdr10;
+        recom.clientIdentitySlot = startSpec_.clientIdentitySlot;
+        recom.cursorSeparate = startSpec_.cursorChannel;
+        std::string err;
+        (void)broker.updateVirtualDisplayMode(recom, err);
+    };
+
+    const auto applyRecoveryStep = [&](const VDisplayRecoveryStep& step) -> VDisplayLoopOutcome {
         switch (step.action) {
         case VDisplayRecoveryAction::None:
             return VDisplayLoopOutcome::Stopped;
         case VDisplayRecoveryAction::ResetEncoderInPlace:
-            (void)broker.resetDriverPipeline(
-                static_cast<uint32_t>(satellite::vdisplay::VDisplayResetKind::ResetEncoderInPlace),
-                err);
+            dispatchReset(
+                static_cast<uint32_t>(satellite::vdisplay::VDisplayResetKind::ResetEncoderInPlace));
             orderInFlight = false;
             return VDisplayLoopOutcome::Stopped;
         case VDisplayRecoveryAction::RecycleSwapChainPool:
-            (void)broker.resetDriverPipeline(
-                static_cast<uint32_t>(satellite::vdisplay::VDisplayResetKind::RecycleSwapChainPool),
-                err);
+            dispatchReset(static_cast<uint32_t>(
+                satellite::vdisplay::VDisplayResetKind::RecycleSwapChainPool));
             orderInFlight = false;
             return VDisplayLoopOutcome::Stopped;
-        case VDisplayRecoveryAction::ConsoleWakeRecommitMode: {
-            (void)SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
-            VirtualDisplayStartSpec recom{};
-            recom.strategy = startSpec_.displayStrategy;
-            recom.mode.width = startSpec_.video.width;
-            recom.mode.height = startSpec_.video.height;
-            recom.mode.virtualRefreshHz = std::max(startSpec_.video.virtualRefreshHz, 60U);
-            recom.mode.hdr10 = startSpec_.video.hdr10;
-            recom.clientIdentitySlot = startSpec_.clientIdentitySlot;
-            recom.cursorSeparate = startSpec_.cursorChannel;
-            (void)broker.updateVirtualDisplayMode(recom, err);
+        case VDisplayRecoveryAction::ConsoleWakeRecommitMode:
+            dispatchRecommit();
             orderInFlight = false;
             return VDisplayLoopOutcome::Stopped;
-        }
         case VDisplayRecoveryAction::DowngradeToVirtualCapture:
-            (void)broker.resetDriverPipeline(
-                static_cast<uint32_t>(satellite::vdisplay::VDisplayResetKind::SwitchToCaptureOnly),
-                err);
+            dispatchReset(
+                static_cast<uint32_t>(satellite::vdisplay::VDisplayResetKind::SwitchToCaptureOnly));
             return VDisplayLoopOutcome::DowngradeToVirtualCapture;
         case VDisplayRecoveryAction::RecycleSoftwareDevice:
             return VDisplayLoopOutcome::DowngradeToVirtualCapture;
@@ -266,11 +280,8 @@ VDisplayLoopOutcome VDisplayPictureAdapter::runLoop(WindowsVirtualDisplayPort& b
             }
             if (drvStatus.bypassActive != 0U &&
                 ladder_.onBypassHoldMeasured(drvStatus.lastEncodeUs)) {
-                std::string err;
-                (void)broker.resetDriverPipeline(
-                    static_cast<uint32_t>(
-                        satellite::vdisplay::VDisplayResetKind::DisableZeroCopyBypass),
-                    err);
+                dispatchReset(static_cast<uint32_t>(
+                    satellite::vdisplay::VDisplayResetKind::DisableZeroCopyBypass));
             }
         }
 

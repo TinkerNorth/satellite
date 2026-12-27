@@ -38,6 +38,15 @@ class VDisplayPictureAdapter {
   public:
     using OnFrameDeliveredFn = std::function<void(uint64_t totalFrames)>;
     using OnCursorUpdateFn = std::function<void(const VDisplayCursorUpdate& update)>;
+    using OnBrokerResetFn = std::function<void(uint32_t resetKind)>;
+    using OnBrokerRecommitFn = std::function<void()>;
+
+    // Optional lock-free control offload callbacks so ScreenPicture never
+    // acquires broker locks or performs named-pipe IPC on the hot loop.
+    struct ControlDispatch {
+        OnBrokerResetFn resetPipeline;
+        OnBrokerRecommitFn recommitMode;
+    };
 
     VDisplayPictureAdapter() noexcept = default;
     ~VDisplayPictureAdapter() = default;
@@ -56,7 +65,8 @@ class VDisplayPictureAdapter {
                                 HANDLE orderEvent, const std::atomic<bool>& stopRequested,
                                 const OnFrameDeliveredFn& onFrameDelivered = {},
                                 const OnCursorUpdateFn& onCursorUpdate = {},
-                                int64_t* outErrorCode = nullptr);
+                                int64_t* outErrorCode = nullptr,
+                                const ControlDispatch& controlDispatch = {});
 
     uint64_t framesDelivered() const noexcept {
         return framesDelivered_.load(std::memory_order_acquire);

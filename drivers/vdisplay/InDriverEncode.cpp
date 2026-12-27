@@ -8,6 +8,7 @@
 #include <nvenc/nvEncodeAPI.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 
 namespace satellite::vdisplay {
@@ -40,12 +41,19 @@ uint32_t clampBitrate(uint64_t bps) noexcept {
 } // namespace
 
 struct InDriverEncoder::Impl {
+    static constexpr size_t NV_REG_CACHE_SIZE = 8U;
+    struct NvRegEntry {
+        ID3D11Texture2D* tex = nullptr;
+        NV_ENC_REGISTERED_PTR handle = nullptr;
+        DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+    };
+
     HMODULE nvencMod = nullptr;
     NV_ENCODE_API_FUNCTION_LIST nvApi{};
     void* nvEncoder = nullptr;
     NV_ENC_OUTPUT_PTR nvBitstream = nullptr;
-    ID3D11Texture2D* nvRegTex = nullptr;
-    NV_ENC_REGISTERED_PTR nvRegHandle = nullptr;
+    std::array<NvRegEntry, NV_REG_CACHE_SIZE> nvRegCache{};
+    size_t nvRegNextEvict = 0U;
     NV_ENC_BUFFER_FORMAT nvBufferFmt = NV_ENC_BUFFER_FORMAT_NV12;
     NV_ENC_INITIALIZE_PARAMS nvInitParams{};
     NV_ENC_CONFIG nvEncodeConfig{};
@@ -59,11 +67,23 @@ struct InDriverEncoder::Impl {
     IMFTransform* mft = nullptr;
     IMFDXGIDeviceManager* dxgiMgr = nullptr;
 
+    void unregisterAllNvResources() noexcept {
+        if (nvEncoder != nullptr && nvApi.nvEncUnregisterResource != nullptr) {
+            for (NvRegEntry& entry : nvRegCache) {
+                if (entry.handle != nullptr) {
+                    (void)nvApi.nvEncUnregisterResource(nvEncoder, entry.handle);
+                }
+                entry = {};
+            }
+        } else {
+            nvRegCache = {};
+        }
+        nvRegNextEvict = 0U;
+    }
+
     void releaseAll() noexcept {
         if (nvEncoder != nullptr) {
-            if (nvRegHandle != nullptr && nvApi.nvEncUnregisterResource != nullptr) {
-                (void)nvApi.nvEncUnregisterResource(nvEncoder, nvRegHandle);
-            }
+            unregisterAllNvResources();
             if (nvBitstream != nullptr && nvApi.nvEncDestroyBitstreamBuffer != nullptr) {
                 (void)nvApi.nvEncDestroyBitstreamBuffer(nvEncoder, nvBitstream);
             }
@@ -73,8 +93,8 @@ struct InDriverEncoder::Impl {
         }
         nvEncoder = nullptr;
         nvBitstream = nullptr;
-        nvRegHandle = nullptr;
-        nvRegTex = nullptr;
+        nvRegCache = {};
+        nvRegNextEvict = 0U;
         if (nvencMod != nullptr) {
             FreeLibrary(nvencMod);
             nvencMod = nullptr;
@@ -111,6 +131,9 @@ bool InDriverEncoder::initialize(const InDriverEncodeConfig& cfg, int64_t& outEr
     }
 
     config_ = cfg;
+    const size_t reserveBytes =
+        std::min<size_t>(std::max<size_t>(cfg.maxFrameBytes, 256U * 1024U), 2U * 1024U * 1024U);
+    outputBuf_.reserve(reserveBytes);
     impl_ = new (std::nothrow) Impl();
     if (impl_ == nullptr) {
         outErrorCode = static_cast<int64_t>(E_OUTOFMEMORY);
@@ -147,6 +170,10 @@ bool InDriverEncoder::resetInPlace(int64_t& outErrorCode) noexcept {
     const InDriverEncodeConfig saved = config_;
     shutdown();
     return initialize(saved, outErrorCode);
+}
+
+void InDriverEncoder::unregisterAllResources() noexcept {
+    if (impl_ != nullptr) { impl_->unregisterAllNvResources(); }
 }
 
 void InDriverEncoder::shutdown() noexcept {
@@ -400,12 +427,14 @@ InDriverEncodeResult InDriverEncoder::encodeNvenc(const InDriverEncodeFrame& fra
         regFmt = NV_ENC_BUFFER_FORMAT_NV12;
     }
 
-    if (impl_->nvRegTex != frame.surface || impl_->nvRegHandle == nullptr) {
-        if (impl_->nvRegHandle != nullptr) {
-            (void)impl_->nvApi.nvEncUnregisterResource(impl_->nvEncoder, impl_->nvRegHandle);
-            impl_->nvRegHandle = nullptr;
-            impl_->nvRegTex = nullptr;
+    NV_ENC_REGISTERED_PTR regHandle = nullptr;
+    for (const auto& entry : impl_->nvRegCache) {
+        if (entry.tex == frame.surface && entry.fmt == surfDesc.Format && entry.handle != nullptr) {
+            regHandle = entry.handle;
+            break;
         }
+    }
+    if (regHandle == nullptr) {
         NV_ENC_REGISTER_RESOURCE reg{};
         reg.version = NV_ENC_REGISTER_RESOURCE_VER;
         reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
@@ -419,8 +448,26 @@ InDriverEncodeResult InDriverEncoder::encodeNvenc(const InDriverEncodeFrame& fra
             out.errorCode = static_cast<int64_t>(regSt);
             return out;
         }
-        impl_->nvRegTex = frame.surface;
-        impl_->nvRegHandle = reg.registeredResource;
+        regHandle = reg.registeredResource;
+
+        // Place in first empty cache slot, or evict round-robin entry.
+        size_t targetSlot = Impl::NV_REG_CACHE_SIZE;
+        for (size_t i = 0U; i < Impl::NV_REG_CACHE_SIZE; ++i) {
+            if (impl_->nvRegCache[i].handle == nullptr) {
+                targetSlot = i;
+                break;
+            }
+        }
+        if (targetSlot == Impl::NV_REG_CACHE_SIZE) {
+            targetSlot = impl_->nvRegNextEvict % Impl::NV_REG_CACHE_SIZE;
+            impl_->nvRegNextEvict = (targetSlot + 1U) % Impl::NV_REG_CACHE_SIZE;
+            if (impl_->nvRegCache[targetSlot].handle != nullptr &&
+                impl_->nvApi.nvEncUnregisterResource != nullptr) {
+                (void)impl_->nvApi.nvEncUnregisterResource(impl_->nvEncoder,
+                                                           impl_->nvRegCache[targetSlot].handle);
+            }
+        }
+        impl_->nvRegCache[targetSlot] = {frame.surface, regHandle, surfDesc.Format};
     }
 
     if (impl_->nvSupportsDynBitrate && frame.bitsPerSecond > 0ULL) {
@@ -444,7 +491,7 @@ InDriverEncodeResult InDriverEncoder::encodeNvenc(const InDriverEncodeFrame& fra
 
     NV_ENC_MAP_INPUT_RESOURCE map{};
     map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
-    map.registeredResource = impl_->nvRegHandle;
+    map.registeredResource = regHandle;
     NVENCSTATUS st = impl_->nvApi.nvEncMapInputResource(impl_->nvEncoder, &map);
     if (st != NV_ENC_SUCCESS || map.mappedResource == nullptr) {
         out.errorCode = static_cast<int64_t>(st);

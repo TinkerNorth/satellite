@@ -12,6 +12,8 @@
 #include "platform/windows/screen/vpl_encoder.h"
 #include "platform/windows/screen/win_dll_loader.h"
 
+#include <d3d11_1.h>
+#include <dxgi1_2.h>
 #include <roapi.h>
 
 #include <algorithm>
@@ -449,6 +451,58 @@ bool WindowsPicturePort::initCrossAdapterTransfer(uint32_t targetLuidLow, int32_
     }
 
     const DXGI_FORMAT yuvFormat = p010 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+
+    // Prefer zero-CPU GPU cross-adapter transfer via SHARED_NTHANDLE + KEYEDMUTEX
+    // before falling back to CPU staging readback.
+    usingCrossSharedHandle_ = false;
+    {
+        D3D11_TEXTURE2D_DESC sharedDesc{};
+        sharedDesc.Width = width;
+        sharedDesc.Height = height;
+        sharedDesc.MipLevels = 1;
+        sharedDesc.ArraySize = 1;
+        sharedDesc.Format = yuvFormat;
+        sharedDesc.SampleDesc.Count = 1;
+        sharedDesc.Usage = D3D11_USAGE_DEFAULT;
+        sharedDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        sharedDesc.MiscFlags = static_cast<UINT>(D3D11_RESOURCE_MISC_SHARED_NTHANDLE) |
+                               static_cast<UINT>(D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX);
+
+        ComPtr<ID3D11Texture2D> sharedSrc;
+        ComPtr<IDXGIResource1> dxgiRes;
+        ComPtr<ID3D11Device1> encDev1;
+        ComPtr<ID3D11Texture2D> sharedDst;
+        ComPtr<IDXGIKeyedMutex> srcMutex;
+        ComPtr<IDXGIKeyedMutex> dstMutex;
+        HANDLE rawHandle = nullptr;
+
+        if (SUCCEEDED(capDev->CreateTexture2D(&sharedDesc, nullptr, sharedSrc.put())) &&
+            sharedSrc &&
+            SUCCEEDED(sharedSrc->QueryInterface(__uuidof(IDXGIResource1), dxgiRes.vput())) &&
+            dxgiRes &&
+            SUCCEEDED(dxgiRes->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &rawHandle)) &&
+            rawHandle != nullptr &&
+            SUCCEEDED(encodeDevice_->QueryInterface(__uuidof(ID3D11Device1), encDev1.vput())) &&
+            encDev1 &&
+            SUCCEEDED(encDev1->OpenSharedResource1(rawHandle, __uuidof(ID3D11Texture2D),
+                                                   sharedDst.vput())) &&
+            sharedDst &&
+            SUCCEEDED(sharedSrc->QueryInterface(__uuidof(IDXGIKeyedMutex), srcMutex.vput())) &&
+            srcMutex &&
+            SUCCEEDED(sharedDst->QueryInterface(__uuidof(IDXGIKeyedMutex), dstMutex.vput())) &&
+            dstMutex) {
+            crossSharedHandle_.reset(rawHandle);
+            crossSharedSrc_ = std::move(sharedSrc);
+            crossSharedSrcMutex_ = std::move(srcMutex);
+            crossSharedDstMutex_ = std::move(dstMutex);
+            crossEncodeYuv_ = std::move(sharedDst);
+            usingCrossSharedHandle_ = true;
+            usingCrossAdapter_ = true;
+            return true;
+        }
+        if (rawHandle != nullptr) CloseHandle(rawHandle);
+    }
+
     D3D11_TEXTURE2D_DESC stageDesc{};
     stageDesc.Width = width;
     stageDesc.Height = height;
@@ -487,11 +541,23 @@ bool WindowsPicturePort::initCrossAdapterTransfer(uint32_t targetLuidLow, int32_
 
 bool WindowsPicturePort::copyYuvAcrossAdapters() {
     ID3D11DeviceContext* capCtx = activeCaptureContext();
-    if (capCtx == nullptr || !encodeContext_ || !crossStageRead_ || !crossEncodeYuv_ ||
+    if (capCtx == nullptr || !encodeContext_ || !crossEncodeYuv_ ||
         converter_.nv12Texture() == nullptr) {
         return false;
     }
 
+    if (usingCrossSharedHandle_ && crossSharedSrc_ && crossSharedSrcMutex_ &&
+        crossSharedDstMutex_) {
+        if (FAILED(crossSharedSrcMutex_->AcquireSync(0ULL, 100U))) return false;
+        capCtx->CopyResource(crossSharedSrc_.get(), converter_.nv12Texture());
+        capCtx->Flush();
+        crossSharedSrcMutex_->ReleaseSync(1ULL);
+        if (FAILED(crossSharedDstMutex_->AcquireSync(1ULL, 100U))) return false;
+        crossSharedDstMutex_->ReleaseSync(0ULL);
+        return true;
+    }
+
+    if (!crossStageRead_) return false;
     capCtx->CopyResource(crossStageRead_.get(), converter_.nv12Texture());
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (FAILED(capCtx->Map(crossStageRead_.get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
@@ -744,6 +810,7 @@ bool WindowsPicturePort::initializePipelineOnThread(PictureStartResult& outRes) 
                           (sp.satelliteVddInstalled && probe.windowsBuild >= WIN11_22H2_BUILD);
     sp.hostEncoderHdr10 = choiceSupportsHdr10(probe.choice);
     sp.blankPhysicalSupported = topology_ ? topology_->supportsBlankingPhysical() : false;
+    blankPhysicalSupported_ = sp.blankPhysicalSupported;
 
     DisplayStrategyRequest sr;
     sr.configured = activeStart_.displayStrategy;
@@ -836,6 +903,62 @@ bool WindowsPicturePort::initializePipelineOnThread(PictureStartResult& outRes) 
     return initDxgiCaptureAndEncodePipeline(probe, activeStart_.physicalDisplayId, outRes);
 }
 
+void WindowsPicturePort::requestChangeCallbackAsync() noexcept {
+    ctrlChangeNotifyRequested_.store(true, std::memory_order_release);
+    if (controlEvent_) SetEvent(controlEvent_.get());
+}
+
+void WindowsPicturePort::startControlWorker() {
+    stopControlWorker();
+    controlEvent_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    ctrlStop_.store(false, std::memory_order_release);
+    ctrlBlankRequested_.store(false, std::memory_order_release);
+    ctrlChangeNotifyRequested_.store(false, std::memory_order_release);
+    ctrlBrokerResetKind_.store(0U, std::memory_order_release);
+    ctrlBrokerRecommitRequested_.store(false, std::memory_order_release);
+    if (controlEvent_) {
+        controlThread_ = std::thread([this]() { controlWorkerLoop(); });
+    }
+}
+
+void WindowsPicturePort::stopControlWorker() noexcept {
+    ctrlStop_.store(true, std::memory_order_release);
+    if (controlEvent_) SetEvent(controlEvent_.get());
+    if (controlThread_.joinable()) controlThread_.join();
+    controlEvent_.reset();
+}
+
+void WindowsPicturePort::controlWorkerLoop() {
+    ScopedThreadRole role(ThreadRole::Background);
+    while (!ctrlStop_.load(std::memory_order_acquire)) {
+        if (controlEvent_) { WaitForSingleObject(controlEvent_.get(), 100U); }
+        if (ctrlStop_.load(std::memory_order_acquire)) break;
+
+        if (ctrlBlankRequested_.exchange(false, std::memory_order_acq_rel)) {
+            if (topology_ && !ctrlVirtualDisplayId_.empty() &&
+                !physicalRestoreOverride_.load(std::memory_order_acquire)) {
+                std::string blankErr;
+                if (topology_->blankPhysicalMonitors(ctrlVirtualDisplayId_, blankErr)) {
+                    invokeChangeCallback();
+                }
+            }
+        }
+        const uint32_t resetKind = ctrlBrokerResetKind_.exchange(0U, std::memory_order_acq_rel);
+        if (resetKind != 0U && vdisplay_) {
+            std::string err;
+            (void)vdisplay_->resetDriverPipeline(resetKind, err);
+        }
+        if (ctrlBrokerRecommitRequested_.exchange(false, std::memory_order_acq_rel) && vdisplay_) {
+            (void)SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+            std::string err;
+            (void)vdisplay_->updateVirtualDisplayMode(ctrlRecommitSpec_, err);
+        }
+        if (ctrlChangeNotifyRequested_.exchange(false, std::memory_order_acq_rel)) {
+            invokeChangeCallback();
+        }
+    }
+}
+
 void WindowsPicturePort::maybeApplyLayer1PhysicalBlanking(uint64_t virtualFramesDelivered,
                                                           bool& blankAttempted) {
     if (!topology_) return;
@@ -844,16 +967,16 @@ void WindowsPicturePort::maybeApplyLayer1PhysicalBlanking(uint64_t virtualFrames
         physicalRestoreOverride_.load(std::memory_order_acquire)) {
         return;
     }
-    if (!canBlankPhysicalMonitors(activeStart_.blankPhysicalMonitors,
-                                  topology_->supportsBlankingPhysical(), usingVirtualDisplay_,
-                                  !activeVirtualDisplayId_.empty(), virtualFramesDelivered)) {
+    if (!canBlankPhysicalMonitors(activeStart_.blankPhysicalMonitors, blankPhysicalSupported_,
+                                  usingVirtualDisplay_, !activeVirtualDisplayId_.empty(),
+                                  virtualFramesDelivered)) {
         return;
     }
     blankAttempted = true;
-    std::string blankErr;
-    if (topology_->blankPhysicalMonitors(activeVirtualDisplayId_, blankErr)) {
-        invokeChangeCallback();
-    }
+    // Offload SetDisplayConfig + disk journal + broker IPC onto the pre-spawned
+    // Background control worker so ScreenPicture takes zero locks.
+    ctrlBlankRequested_.store(true, std::memory_order_release);
+    if (controlEvent_) SetEvent(controlEvent_.get());
 }
 
 PictureStartResult WindowsPicturePort::start(const PictureStart& what, IPictureSink& sink) {
@@ -875,6 +998,7 @@ PictureStartResult WindowsPicturePort::start(const PictureStart& what, IPictureS
     ResetEvent(startDoneEvent_.get());
     stopRequested_.store(false, std::memory_order_release);
     running_.store(true, std::memory_order_release);
+    startControlWorker();
 
     pipelineThread_ = std::thread([this]() { pipelineLoop(); });
     WaitForSingleObject(startDoneEvent_.get(), INFINITE);
@@ -882,6 +1006,7 @@ PictureStartResult WindowsPicturePort::start(const PictureStart& what, IPictureS
     const PictureStartResult res = startResult_;
     if (!res.started) {
         if (pipelineThread_.joinable()) pipelineThread_.join();
+        stopControlWorker();
         running_.store(false, std::memory_order_release);
         sink_ = nullptr;
     }
@@ -892,6 +1017,7 @@ void WindowsPicturePort::stop() {
     stopRequested_.store(true, std::memory_order_release);
     if (orderEvent_) SetEvent(orderEvent_.get());
     if (pipelineThread_.joinable()) { pipelineThread_.join(); }
+    stopControlWorker();
     running_.store(false, std::memory_order_release);
     sink_ = nullptr;
 }
@@ -915,6 +1041,10 @@ void WindowsPicturePort::cleanupCaptureAndEncodeOnly() noexcept {
         encoder_->shutdown();
         encoder_.reset();
     }
+    crossSharedDstMutex_.reset();
+    crossSharedSrcMutex_.reset();
+    crossSharedSrc_.reset();
+    crossSharedHandle_.reset();
     crossEncodeYuv_.reset();
     crossStageRead_.reset();
     encodeContext_.reset();
@@ -928,6 +1058,7 @@ void WindowsPicturePort::cleanupCaptureAndEncodeOnly() noexcept {
     dxgi_.shutdown();
     usingWgc_ = false;
     usingCrossAdapter_ = false;
+    usingCrossSharedHandle_ = false;
 }
 
 void WindowsPicturePort::cleanupPipeline() {
@@ -948,7 +1079,6 @@ void WindowsPicturePort::cleanupPipeline() {
 }
 
 void WindowsPicturePort::pipelineLoop() {
-    ScopedThreadRole role(ThreadRole::ScreenPicture);
     ScopedPipelineApartment apartment;
     struct PipelineTeardownGuard {
         WindowsPicturePort* port = nullptr;
@@ -962,6 +1092,15 @@ void WindowsPicturePort::pipelineLoop() {
     } teardown{this};
 
     const bool initialized = initializePipelineOnThread(startResult_);
+    ctrlVirtualDisplayId_ = activeVirtualDisplayId_;
+    ctrlRecommitSpec_ = {};
+    ctrlRecommitSpec_.strategy = activeStart_.displayStrategy;
+    ctrlRecommitSpec_.mode.width = activeStart_.video.width;
+    ctrlRecommitSpec_.mode.height = activeStart_.video.height;
+    ctrlRecommitSpec_.mode.virtualRefreshHz = std::max(activeStart_.video.virtualRefreshHz, 60U);
+    ctrlRecommitSpec_.mode.hdr10 = activeStart_.video.hdr10;
+    ctrlRecommitSpec_.clientIdentitySlot = activeStart_.clientIdentitySlot;
+    ctrlRecommitSpec_.cursorSeparate = activeStart_.cursorChannel;
     if (startDoneEvent_) SetEvent(startDoneEvent_.get());
     if (!initialized) return;
 
@@ -971,12 +1110,25 @@ void WindowsPicturePort::pipelineLoop() {
     // ── Path A: Lock-free SatelliteVDisplay in-driver encode lane ──────────────
     if (inDriverEncodeActive_ && vdisplay_) {
         int64_t vdisplayErr = 0;
-        const VDisplayLoopOutcome outcome = vdisplayAdapter_.runLoop(
-            *vdisplay_, *sink_, orderEvent_.get(), stopRequested_,
-            [this, &blankAttempted](uint64_t totalFrames) {
-                maybeApplyLayer1PhysicalBlanking(totalFrames, blankAttempted);
-            },
-            {}, &vdisplayErr);
+        VDisplayLoopOutcome outcome = VDisplayLoopOutcome::Stopped;
+        {
+            const ScopedThreadRole hotRole(ThreadRole::ScreenPicture);
+            VDisplayPictureAdapter::ControlDispatch ctrlDispatch;
+            ctrlDispatch.resetPipeline = [this](uint32_t resetKind) {
+                ctrlBrokerResetKind_.store(resetKind, std::memory_order_release);
+                if (controlEvent_) SetEvent(controlEvent_.get());
+            };
+            ctrlDispatch.recommitMode = [this]() {
+                ctrlBrokerRecommitRequested_.store(true, std::memory_order_release);
+                if (controlEvent_) SetEvent(controlEvent_.get());
+            };
+            outcome = vdisplayAdapter_.runLoop(
+                *vdisplay_, *sink_, orderEvent_.get(), stopRequested_,
+                [this, &blankAttempted](uint64_t totalFrames) {
+                    maybeApplyLayer1PhysicalBlanking(totalFrames, blankAttempted);
+                },
+                {}, &vdisplayErr, ctrlDispatch);
+        }
 
         inDriverEncodeActive_ = false;
         if (outcome == VDisplayLoopOutcome::Stopped ||
@@ -988,7 +1140,7 @@ void WindowsPicturePort::pipelineLoop() {
             return;
         }
 
-        // Recovery transition: Level 4 (VirtualCapture) or Level 6 (PhysicalMirror).
+        // Cold recovery transition outside ThreadRole::ScreenPicture hot scope.
         PictureStartResult fallbackRes{};
         bool transitioned = false;
         if (outcome == VDisplayLoopOutcome::DowngradeToVirtualCapture) {
@@ -1006,11 +1158,12 @@ void WindowsPicturePort::pipelineLoop() {
             vdisplay_->stopVirtualDisplay();
             usingVirtualDisplay_ = false;
             activeVirtualDisplayId_.clear();
+            ctrlVirtualDisplayId_.clear();
             activeStrategy_ = DisplayStrategy::PhysicalMirror;
             const ProbeOutcome refreshed = probeSystem(activeStart_.physicalDisplayId);
             transitioned = initDxgiCaptureAndEncodePipeline(
                 refreshed, activeStart_.physicalDisplayId, fallbackRes);
-            invokeChangeCallback();
+            requestChangeCallbackAsync();
         }
         if (!transitioned) {
             sink_->onFailed(fallbackRes.stage, fallbackRes.code != 0 ? fallbackRes.code : E_FAIL);
@@ -1019,6 +1172,7 @@ void WindowsPicturePort::pipelineLoop() {
     }
 
     // ── Path B / C: DXGI / WGC GPU Capture -> HLSL NV12/P010 -> GPU Encoder ──
+    const ScopedThreadRole hotRole(ThreadRole::ScreenPicture);
     DxgiRecoveryState recovery;
     bool hasConvertedFrame = false;
     bool fresh = false;
@@ -1133,7 +1287,7 @@ void WindowsPicturePort::pipelineLoop() {
         const DxgiAcquiredFrame acq = dxgi_.acquire(16U);
         const DxgiRecoveryDecision dec = recovery.onEvent(acq.event);
         if (dec.blockedChanged) { sink_->onBlocked(dec.blocked); }
-        if (dec.supportChanged) { invokeChangeCallback(); }
+        if (dec.supportChanged) { requestChangeCallbackAsync(); }
 
         if (acq.event == DxgiEvent::FrameAcquired) {
             if (acq.cursorShapeChanged) {
@@ -1198,6 +1352,7 @@ void WindowsPicturePort::pipelineLoop() {
         }
 
         if (pendingAction == DxgiActionKind::RecreateDevice) {
+            const ScopedThreadRole coldRole(ThreadRole::Background);
             if (pendingBackoffMs > 0U && !sleepInterruptible(pendingBackoffMs)) break;
             std::string err;
             int64_t code = 0;
@@ -1205,6 +1360,11 @@ void WindowsPicturePort::pipelineLoop() {
                 encoder_->shutdown();
                 encoder_.reset();
             }
+            crossSharedDstMutex_.reset();
+            crossSharedSrcMutex_.reset();
+            crossSharedSrc_.reset();
+            crossSharedHandle_.reset();
+            usingCrossSharedHandle_ = false;
             crossEncodeYuv_.reset();
             crossStageRead_.reset();
             encodeContext_.reset();

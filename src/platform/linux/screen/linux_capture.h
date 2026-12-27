@@ -77,6 +77,9 @@ class ILinuxCapture {
   public:
     virtual ~ILinuxCapture() = default;
     virtual PictureStartResult start(const CaptureCallbacks& callbacks) = 0;
+    // Stops frame production and marks buffer return hooks inactive while keeping
+    // returner contexts alive until consumers finish releasing held buffers, before stop().
+    virtual void stopProduction() {}
     virtual void stop() = 0;
 };
 

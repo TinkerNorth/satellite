@@ -36,6 +36,28 @@ public static class IlScan
         return false;
     }
 
+    // Whether `method` invokes `declaringType.methodName` via call or callvirt.
+    public static bool CallsMethod(MethodBase method, Type declaringType, string methodName)
+    {
+        foreach ((OpCode code, int token) in Instructions(method))
+        {
+            if ((code == OpCodes.Call || code == OpCodes.Callvirt) &&
+                MethodAt(method, token) is { } callee &&
+                callee.Name == methodName &&
+                callee.DeclaringType == declaringType)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether `method` acquires a CLR monitor lock (C# `lock (...)` lowers to
+    // Monitor.Enter; manual Monitor.TryEnter also acquires a monitor).
+    public static bool UsesMonitorLock(MethodBase method) =>
+        CallsMethod(method, typeof(Monitor), nameof(Monitor.Enter)) ||
+        CallsMethod(method, typeof(Monitor), nameof(Monitor.TryEnter));
+
     // Each instruction of `method`'s body, with its operand when that is a
     // metadata token and 0 when it is not. The walk follows each opcode's
     // operand size, so an operand's bytes are never read as an opcode.

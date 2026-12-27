@@ -25,7 +25,8 @@ inline constexpr const char* LINUX_VIRTUAL_SINK_DESC = "Satellite Virtual Audio"
 // (unit-tested without a live PipeWire daemon).
 std::vector<std::pair<std::string, std::string>> buildPipeWireNullSinkProperties();
 
-// Returns `$XDG_STATE_HOME/satellite/audio_state_journal.json` (or fallback).
+// Returns `~/.local/state/satellite/audio_state_journal.json` (resolved from passwd,
+// with `/tmp/satellite/` fallback).
 std::string defaultLinuxAudioJournalPath();
 
 class LinuxVirtualAudioSink {

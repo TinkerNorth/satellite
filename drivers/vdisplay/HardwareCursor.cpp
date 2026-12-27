@@ -25,9 +25,9 @@ satellite::screen::CursorShapeKind mapCursorType(IDDCX_CURSOR_SHAPE_TYPE type) n
 
 } // namespace
 
-HardwareCursorChannel::HardwareCursorChannel(DeviceContext* ctx,
-                                             OnCursorDirtyCallback onDirty) noexcept
-    : ctx_(ctx), onDirty_(std::move(onDirty)) {
+HardwareCursorChannel::HardwareCursorChannel(DeviceContext* ctx, HANDLE cursorDirtyEvent)
+    : ctx_(ctx), cursorDirtyEvent_(cursorDirtyEvent),
+      overlayState_(std::make_unique<LockFreeOverlayState>()) {
     queryShapeBuf_.resize(satellite::screen::VDISPLAY_CURSOR_MAX_SHAPE_BYTES, 0U);
 }
 
@@ -83,20 +83,30 @@ void HardwareCursorChannel::stop() noexcept {
 }
 
 bool HardwareCursorChannel::copySoftwareOverlay(DriverCursorOverlay& out,
-                                                uint32_t& inOutShapeGen) const {
-    std::lock_guard<std::mutex> lock(overlayMtx_);
-    out.visible = overlay_.visible;
-    out.kind = overlay_.kind;
-    out.x = overlay_.x;
-    out.y = overlay_.y;
-    out.width = overlay_.width;
-    out.height = overlay_.height;
-    out.pitch = overlay_.pitch;
-    out.shapeGen = overlay_.shapeGen;
-    if (inOutShapeGen != overlay_.shapeGen) {
-        out.shapeBytes = overlay_.shapeBytes;
-        inOutShapeGen = overlay_.shapeGen;
-        return true;
+                                                uint32_t& inOutShapeGen) const noexcept {
+    if (!overlayState_) return false;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const uint64_t s1 = overlayState_->seq.load(std::memory_order_acquire);
+        if ((s1 & 1ULL) != 0ULL) continue;
+        const DriverCursorOverlay& src = overlayState_->slot;
+        out.visible = src.visible;
+        out.kind = src.kind;
+        out.x = src.x;
+        out.y = src.y;
+        out.width = src.width;
+        out.height = src.height;
+        out.pitch = src.pitch;
+        out.shapeGen = src.shapeGen;
+        out.shapeLen = src.shapeLen;
+        const bool copyShape = (inOutShapeGen != src.shapeGen);
+        if (copyShape && src.shapeLen > 0U && src.shapeLen <= out.shapeBytes.size()) {
+            std::memcpy(out.shapeBytes.data(), src.shapeBytes.data(), src.shapeLen);
+        }
+        const uint64_t s2 = overlayState_->seq.load(std::memory_order_acquire);
+        if (s1 == s2) {
+            if (copyShape) inOutShapeGen = out.shapeGen;
+            return copyShape;
+        }
     }
     return false;
 }
@@ -131,23 +141,6 @@ void HardwareCursorChannel::cursorLoop() {
         }
 
         const auto kind = mapCursorType(queryOut.CursorShapeInfo.Type);
-        {
-            std::lock_guard<std::mutex> lock(overlayMtx_);
-            overlay_.visible = queryOut.IsCursorVisible != FALSE;
-            overlay_.x = queryOut.X;
-            overlay_.y = queryOut.Y;
-            if (shapeUpdated) {
-                overlay_.kind = kind;
-                overlay_.width = queryOut.CursorShapeInfo.Width;
-                overlay_.height = queryOut.CursorShapeInfo.Height;
-                overlay_.pitch = queryOut.CursorShapeInfo.Pitch;
-                overlay_.shapeGen = shapeGen;
-                overlay_.shapeBytes.assign(queryShapeBuf_.begin(),
-                                           queryShapeBuf_.begin() +
-                                               static_cast<ptrdiff_t>(copyBytes));
-            }
-        }
-
         if (separateChannel_.load(std::memory_order_acquire)) {
             if (ctx_ != nullptr && ctx_->bridge && ctx_->bridge->attached()) {
                 satellite::screen::VDisplayCursorSnapshot snap{};
@@ -165,9 +158,34 @@ void HardwareCursorChannel::cursorLoop() {
                 ctx_->bridge->publishCursor(
                     snap, std::span<const uint8_t>(queryShapeBuf_.data(), copyBytes));
             }
-        } else if (onDirty_) {
-            onDirty_();
+            continue;
         }
+
+        // Software overlay path: lock-free seqlock update into fixed-size pre-allocated
+        // buffer (zero mutexes, zero heap allocations), then wake SwapChainProcessor via
+        // DeviceContext::cursorDirtyEvent without touching ctx_->swapChain.
+        if (overlayState_) {
+            const uint64_t seq = overlayState_->seq.load(std::memory_order_relaxed);
+            overlayState_->seq.store(seq + 1ULL, std::memory_order_release);
+            DriverCursorOverlay& dst = overlayState_->slot;
+            dst.visible = queryOut.IsCursorVisible != FALSE;
+            dst.x = queryOut.X;
+            dst.y = queryOut.Y;
+            if (shapeUpdated) {
+                dst.kind = kind;
+                dst.width = queryOut.CursorShapeInfo.Width;
+                dst.height = queryOut.CursorShapeInfo.Height;
+                dst.pitch = queryOut.CursorShapeInfo.Pitch;
+                dst.shapeGen = shapeGen;
+                dst.shapeLen = static_cast<uint32_t>(
+                    std::min<size_t>(copyBytes, dst.shapeBytes.size()));
+                if (dst.shapeLen > 0U) {
+                    std::memcpy(dst.shapeBytes.data(), queryShapeBuf_.data(), dst.shapeLen);
+                }
+            }
+            overlayState_->seq.store(seq + 2ULL, std::memory_order_release);
+        }
+        if (cursorDirtyEvent_ != nullptr) { SetEvent(cursorDirtyEvent_); }
     }
 }
 

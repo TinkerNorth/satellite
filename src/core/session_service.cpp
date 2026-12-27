@@ -46,6 +46,30 @@ uint32_t packMotors(const RumbleReport& report) {
            (static_cast<uint32_t>(report.weakMagnitude) << 16U);
 }
 
+constexpr uint32_t RUMBLE_EXP_INFINITE = 0xFFFFFFFFU;
+constexpr uint32_t RUMBLE_EXP_MAX_FINITE = 0xFFFFFFFEU;
+constexpr uint32_t RUMBLE_TX_EMITTING = 1U << 0U;
+constexpr uint32_t RUMBLE_TX_DIRTY = 1U << 1U;
+constexpr uint32_t RUMBLE_TX_FORCE = 1U << 2U;
+constexpr uint32_t RUMBLE_TX_FROM_HID = 1U << 3U;
+constexpr uint32_t RUMBLE_TX_DUR_SHIFT = 16U;
+
+uint64_t packTimedMotors(uint32_t motors, uint32_t expiresMs) noexcept {
+    return (static_cast<uint64_t>(expiresMs) << 32U) | static_cast<uint64_t>(motors);
+}
+
+uint8_t packAudioPolicy(ControllerAudioPolicy policy) noexcept {
+    uint8_t bits = 0U;
+    if (policy.mic) bits |= 0x01U;
+    if (policy.speaker) bits |= 0x02U;
+    if (policy.haptics) bits |= 0x04U;
+    return bits;
+}
+
+ControllerAudioPolicy unpackAudioPolicy(uint8_t bits) noexcept {
+    return ControllerAudioPolicy{(bits & 0x01U) != 0U, (bits & 0x02U) != 0U, (bits & 0x04U) != 0U};
+}
+
 void publishControllers(const Connection& conn, HotTable& table) {
     for (uint32_t serial = 1; serial <= static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS); serial++) {
         const uint32_t owner = table.padOwners[serial].load(std::memory_order_relaxed);
@@ -211,7 +235,26 @@ SessionService::SessionService(IGamepadPort& backend, IClientPort& client, ILogP
         [this](uint32_t serial, uint8_t state) { handleMicLedFromBackend(serial, state); });
 }
 
-void SessionService::setAudioPolicy(AudioPolicyFn fn) { audioPolicy_ = std::move(fn); }
+SessionService::~SessionService() {
+    for (uint32_t serial = 1; serial <= static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS); ++serial) {
+        clearStagedAudioCodecsForSerial(serial);
+    }
+}
+
+void SessionService::setAudioPolicy(AudioPolicyFn fn) noexcept {
+    audioPolicySource_.store(fn, std::memory_order_release);
+    notifyAudioPolicyChanged();
+}
+
+void SessionService::setAudioPolicy(ControllerAudioPolicy policy) noexcept {
+    audioPolicySource_.store(nullptr, std::memory_order_release);
+    audioPolicyBits_.store(packAudioPolicy(policy), std::memory_order_release);
+}
+
+void SessionService::notifyAudioPolicyChanged() noexcept {
+    const AudioPolicyFn fn = audioPolicySource_.load(std::memory_order_acquire);
+    if (fn != nullptr) { audioPolicyBits_.store(packAudioPolicy(fn()), std::memory_order_release); }
+}
 
 void SessionService::setMousePolicy(MousePolicyFn fn) {
     mousePolicy_.store(fn, std::memory_order_release);
@@ -376,9 +419,145 @@ bool SessionService::isMouseControlAllowed() const noexcept {
     return fn != nullptr ? fn() : true;
 }
 
-ControllerAudioPolicy SessionService::audioPolicy() const {
-    // Deliberately unlocked, like keyDeriver_ and audioCodecs_.
-    return audioPolicy_ ? audioPolicy_() : ControllerAudioPolicy{};
+ControllerAudioPolicy SessionService::audioPolicy() const noexcept {
+    return unpackAudioPolicy(audioPolicyBits_.load(std::memory_order_acquire));
+}
+
+void SessionService::stageAudioCodecsForSerial(uint32_t serial, bool mic, bool speaker,
+                                               bool haptic) {
+    if (audioCodecs_ == nullptr || serial == 0 ||
+        serial > static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) {
+        return;
+    }
+    if (mic) { mic_.stageDecoder(serial, audioCodecs_->makeMicDecoder()); }
+    if (speaker) {
+        auto enc = audioCodecs_->makeSpeakerEncoder();
+        delete stagedSpeakerEnc_[serial].exchange(enc.release(), std::memory_order_acq_rel);
+    }
+    if (haptic) {
+        auto enc = audioCodecs_->makeHapticEncoder();
+        delete stagedHapticEnc_[serial].exchange(enc.release(), std::memory_order_acq_rel);
+    }
+}
+
+void SessionService::clearStagedAudioCodecsForSerial(uint32_t serial) noexcept {
+    if (serial == 0 || serial > static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) return;
+    mic_.clearStagedDecoder(serial);
+    delete stagedSpeakerEnc_[serial].exchange(nullptr, std::memory_order_acq_rel);
+    delete stagedHapticEnc_[serial].exchange(nullptr, std::memory_order_acq_rel);
+}
+
+uint32_t SessionService::hotMs(std::chrono::steady_clock::time_point now) const noexcept {
+    const int64_t delta =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - startedAt_).count();
+    const uint64_t shifted = (delta > 0 ? static_cast<uint64_t>(delta) : 0ULL) + 1ULL;
+    return static_cast<uint32_t>(std::min<uint64_t>(shifted, uint64_t{RUMBLE_EXP_MAX_FINITE}));
+}
+
+template <typename EmitFn>
+bool SessionService::drainRumbleTx(RumbleHotState& st, uint32_t gen, bool fromHid,
+                                   uint16_t requestedDurationMs, bool force, EmitFn&& emit) {
+    bool pendingForce = force;
+    bool pendingFromHid = fromHid;
+    uint16_t pendingDuration = requestedDurationMs;
+
+    uint32_t cur = st.txState.load(std::memory_order_acquire);
+    for (;;) {
+        if ((cur & RUMBLE_TX_EMITTING) == 0U) {
+            if (st.txState.compare_exchange_weak(cur, RUMBLE_TX_EMITTING, std::memory_order_acq_rel,
+                                                 std::memory_order_acquire)) {
+                break;
+            }
+        } else {
+            uint32_t next = cur | RUMBLE_TX_DIRTY;
+            if (force) next |= RUMBLE_TX_FORCE;
+            if (fromHid) {
+                next = (next & 0x0000FFFFU) | RUMBLE_TX_FROM_HID |
+                       (static_cast<uint32_t>(requestedDurationMs) << RUMBLE_TX_DUR_SHIFT);
+            }
+            if (st.txState.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                                 std::memory_order_acquire)) {
+                return false;
+            }
+        }
+    }
+
+    bool sentAny = false;
+    for (;;) {
+        if (st.gen.load(std::memory_order_acquire) == gen) {
+            const auto now = std::chrono::steady_clock::now();
+            const uint32_t nowMs = hotMs(now);
+            const uint32_t hidPacked = st.hidLevel.load(std::memory_order_acquire);
+            const uint64_t hapPacked = st.hapticPacked.load(std::memory_order_acquire);
+            const auto hapExp = static_cast<uint32_t>(hapPacked >> 32U);
+            const uint32_t hapMotors =
+                (hapExp != 0U && nowMs < hapExp) ? static_cast<uint32_t>(hapPacked) : 0U;
+
+            const uint16_t strong =
+                std::max(static_cast<uint16_t>(hidPacked), static_cast<uint16_t>(hapMotors));
+            const uint16_t weak = std::max(static_cast<uint16_t>(hidPacked >> 16U),
+                                           static_cast<uint16_t>(hapMotors >> 16U));
+            const uint32_t mixedPacked =
+                static_cast<uint32_t>(strong) | (static_cast<uint32_t>(weak) << 16U);
+
+            const uint16_t wireDurationMs =
+                pendingFromHid
+                    ? pendingDuration
+                    : (hidPacked != 0U ? RUMBLE_WIRE_DURATION_MS
+                                       : satellite::audio::HAPTIC_RUMBLE_WIRE_DURATION_MS);
+
+            bool effectiveForce = pendingForce;
+            if (!pendingFromHid && hapMotors != 0U) {
+                const uint32_t lastHapSent = st.hapticSentMs.load(std::memory_order_relaxed);
+                if (lastHapSent == 0U ||
+                    (nowMs >= lastHapSent &&
+                     (nowMs - lastHapSent) >= satellite::audio::HAPTIC_RUMBLE_REFRESH_MS)) {
+                    effectiveForce = true;
+                }
+            }
+
+            const uint64_t lastPacked = st.lastSentPacked.load(std::memory_order_relaxed);
+            const auto lastExp = static_cast<uint32_t>(lastPacked >> 32U);
+            const auto lastMotors = static_cast<uint32_t>(lastPacked);
+            const bool lastValid = (lastExp != 0U);
+            const bool lastExpired =
+                lastValid && lastExp != RUMBLE_EXP_INFINITE && nowMs >= lastExp;
+            const bool sameAsLast = lastValid && !lastExpired && lastMotors == mixedPacked;
+
+            if (effectiveForce || !sameAsLast) {
+                const uint32_t newExp =
+                    (wireDurationMs == 0U)
+                        ? RUMBLE_EXP_INFINITE
+                        : static_cast<uint32_t>(std::min<uint64_t>(
+                              uint64_t{nowMs} + wireDurationMs, uint64_t{RUMBLE_EXP_MAX_FINITE}));
+                st.lastSentPacked.store(packTimedMotors(mixedPacked, newExp),
+                                        std::memory_order_release);
+                st.lastSentMs.store(nowMs, std::memory_order_release);
+                if (!pendingFromHid) st.hapticSentMs.store(nowMs, std::memory_order_release);
+
+                RumbleReport stamped;
+                stamped.strongMagnitude = strong;
+                stamped.weakMagnitude = weak;
+                stamped.durationMs = wireDurationMs;
+                emit(stamped, now);
+                sentAny = true;
+            }
+        }
+
+        uint32_t releaseCur = st.txState.load(std::memory_order_acquire);
+        if ((releaseCur & RUMBLE_TX_DIRTY) == 0U) {
+            if (st.txState.compare_exchange_strong(releaseCur, 0U, std::memory_order_acq_rel,
+                                                   std::memory_order_acquire)) {
+                break;
+            }
+        }
+        const uint32_t consumed =
+            st.txState.exchange(RUMBLE_TX_EMITTING, std::memory_order_acq_rel);
+        pendingForce = (consumed & RUMBLE_TX_FORCE) != 0U;
+        pendingFromHid = (consumed & RUMBLE_TX_FROM_HID) != 0U;
+        pendingDuration = static_cast<uint16_t>(consumed >> RUMBLE_TX_DUR_SHIFT);
+    }
+    return sentAny;
 }
 
 // Internal helpers below assume the caller holds mtx_.
@@ -443,6 +622,7 @@ void SessionService::retireConnectionLocked(Connection& conn, std::vector<Retire
 void SessionService::unplugRetired(std::vector<RetiredSerial>& retired) {
     bool failed = false;
     for (RetiredSerial& r : retired) {
+        clearStagedAudioCodecsForSerial(r.serial);
         blockingRegion("backend.lifecycle");
         r.unplugged = backend_.unplugDevice(r.serial);
         if (!r.unplugged) failed = true;
@@ -692,12 +872,10 @@ void SessionService::resetControllerStreamState(Controller& ctrl) {
     if (ctrl.serialNo >= 1 && ctrl.serialNo <= static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS)) {
         RumbleHotState& st = rumbleHot_[ctrl.serialNo];
         st.hidLevel.store(0, std::memory_order_relaxed);
-        st.hapticLevel.store(0, std::memory_order_relaxed);
-        st.hapticExpiresTicks.store(0, std::memory_order_relaxed);
-        st.hapticSentTicks.store(0, std::memory_order_relaxed);
-        st.lastSentLevel.store(0, std::memory_order_relaxed);
-        st.lastSentExpiresTicks.store(0, std::memory_order_relaxed);
-        st.lastSentValid.store(false, std::memory_order_relaxed);
+        st.hapticPacked.store(0, std::memory_order_relaxed);
+        st.lastSentPacked.store(0, std::memory_order_relaxed);
+        st.hapticSentMs.store(0, std::memory_order_relaxed);
+        st.lastSentMs.store(0, std::memory_order_relaxed);
         st.gen.store(ctrl.plugGen, std::memory_order_release);
     }
 }
@@ -765,6 +943,11 @@ void SessionService::planPadLocked(const Connection& conn, const ControllerDescr
     }
     if (controllerIdentity(desc.type) == ctrl.identity) {
         pad.kind = PadChange::Kind::Update;
+        pad.serial = ctrl.serialNo;
+        pad.addedMicCap = (ctrl.caps & CAP_MIC) == 0 && (desc.caps & CAP_MIC) != 0;
+        pad.addedSpeakerCap = (ctrl.caps & CAP_SPEAKER) == 0 && (desc.caps & CAP_SPEAKER) != 0;
+        pad.addedHapticCap =
+            (ctrl.caps & CAP_HAPTIC_AUDIO) == 0 && (desc.caps & CAP_HAPTIC_AUDIO) != 0;
         return;
     }
     pad.kind = PadChange::Kind::Replug;
@@ -838,6 +1021,15 @@ bool SessionService::plugsInRound(const PadChange& pad, bool secondRound) {
 }
 
 void SessionService::plugPads(TopologyChange& change, bool secondRound) {
+    if (!secondRound && audioCodecs_ != nullptr) {
+        for (const PadChange& pad : change.pads) {
+            if (pad.kind == PadChange::Kind::Update && pad.serial != 0 &&
+                (pad.addedMicCap || pad.addedSpeakerCap || pad.addedHapticCap)) {
+                stageAudioCodecsForSerial(pad.serial, pad.addedMicCap, pad.addedSpeakerCap,
+                                          pad.addedHapticCap);
+            }
+        }
+    }
     bool wanted = false;
     for (const PadChange& pad : change.pads) wanted = wanted || plugsInRound(pad, secondRound);
     if (!wanted) return;
@@ -854,7 +1046,13 @@ void SessionService::plugPads(TopologyChange& change, bool secondRound) {
         blockingRegion("backend.lifecycle");
         pad.plugged = backend_.pluginDevicePreferring(pad.serial, controllerIdentity(pad.desc.type),
                                                       pad.desc.preferredBackend);
-        if (!pad.plugged) failed = true;
+        if (pad.plugged) {
+            stageAudioCodecsForSerial(pad.serial, (pad.desc.caps & CAP_MIC) != 0,
+                                      (pad.desc.caps & CAP_SPEAKER) != 0,
+                                      (pad.desc.caps & CAP_HAPTIC_AUDIO) != 0);
+        } else {
+            failed = true;
+        }
     }
     if (failed) notifyBackendFailure();
 }
@@ -1373,27 +1571,31 @@ void SessionService::handleRumbleFromBackend(const uint32_t serial, const Rumble
 
 bool SessionService::forwardRumbleLocked(Connection& conn, Controller& ctrl,
                                          uint16_t wireDurationMs, bool force) {
-    // A haptic level past its window is a stream that stopped; mixing it in
-    // would hand every later HID update a phantom motor.
-    const auto now = std::chrono::steady_clock::now();
-    const int64_t nowTicks = hotTicks(now);
     const bool validSerial =
         ctrl.serialNo >= 1 && ctrl.serialNo <= static_cast<uint32_t>(MAX_BACKEND_CONTROLLERS);
     RumbleHotState* hotSt = validSerial ? &rumbleHot_[ctrl.serialNo] : nullptr;
     const bool hotMatches =
         hotSt != nullptr && hotSt->gen.load(std::memory_order_acquire) == ctrl.plugGen;
 
-    uint16_t hapticStrong = 0;
-    uint16_t hapticWeak = 0;
     if (hotMatches) {
         hotSt->hidLevel.store(packMotors(ctrl.hidRumble), std::memory_order_release);
-        const int64_t expTicks = hotSt->hapticExpiresTicks.load(std::memory_order_acquire);
-        if (expTicks != 0 && nowTicks < expTicks) {
-            const uint32_t packed = hotSt->hapticLevel.load(std::memory_order_acquire);
-            hapticStrong = static_cast<uint16_t>(packed);
-            hapticWeak = static_cast<uint16_t>(packed >> 16U);
-        }
-    } else if (now < ctrl.hapticRumbleExpiresAt) {
+        return drainRumbleTx(
+            *hotSt, ctrl.plugGen, /*fromHid=*/true, wireDurationMs, force,
+            [&](const RumbleReport& stamped, std::chrono::steady_clock::time_point now) {
+                ctrl.lastRumble = stamped;
+                ctrl.lastRumbleValid = true;
+                ctrl.lastRumbleSentAt = now;
+                ctrl.lastRumbleExpiresAt =
+                    stamped.durationMs == 0 ? std::chrono::steady_clock::time_point::max()
+                                            : now + std::chrono::milliseconds(stamped.durationMs);
+                client_.sendRumble(conn, ctrl.index, stamped);
+            });
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    uint16_t hapticStrong = 0;
+    uint16_t hapticWeak = 0;
+    if (now < ctrl.hapticRumbleExpiresAt) {
         hapticStrong = ctrl.hapticRumble.strongMagnitude;
         hapticWeak = ctrl.hapticRumble.weakMagnitude;
     }
@@ -1403,40 +1605,19 @@ bool SessionService::forwardRumbleLocked(Connection& conn, Controller& ctrl,
     mixed.weakMagnitude = std::max(ctrl.hidRumble.weakMagnitude, hapticWeak);
     const uint32_t mixedPacked = packMotors(mixed);
 
-    // Coalesce identical back-to-back updates (games hold the motors steady
-    // across many frames), synchronized with lock-free AudioWorker sends via
-    // RumbleHotState.
-    bool lastValid = ctrl.lastRumbleValid;
-    bool lastExpired = lastValid && now >= ctrl.lastRumbleExpiresAt;
-    uint32_t lastPacked = packMotors(ctrl.lastRumble);
-    if (hotMatches) {
-        lastValid = hotSt->lastSentValid.load(std::memory_order_acquire);
-        const int64_t lastExp = hotSt->lastSentExpiresTicks.load(std::memory_order_acquire);
-        lastExpired =
-            lastValid && lastExp != std::numeric_limits<int64_t>::max() && nowTicks >= lastExp;
-        lastPacked = hotSt->lastSentLevel.load(std::memory_order_acquire);
-    }
+    const bool lastValid = ctrl.lastRumbleValid;
+    const bool lastExpired = lastValid && now >= ctrl.lastRumbleExpiresAt;
+    const uint32_t lastPacked = packMotors(ctrl.lastRumble);
     if (!force && lastValid && !lastExpired && lastPacked == mixedPacked) { return false; }
 
     RumbleReport stamped = mixed;
     stamped.durationMs = wireDurationMs;
-
     ctrl.lastRumble = stamped;
     ctrl.lastRumbleValid = true;
     ctrl.lastRumbleSentAt = now;
-    // durationMs 0 is "until the next packet" on the wire, which never expires.
     ctrl.lastRumbleExpiresAt = wireDurationMs == 0
                                    ? std::chrono::steady_clock::time_point::max()
                                    : now + std::chrono::milliseconds(wireDurationMs);
-    if (hotMatches) {
-        hotSt->lastSentLevel.store(mixedPacked, std::memory_order_release);
-        hotSt->lastSentExpiresTicks.store(
-            wireDurationMs == 0 ? std::numeric_limits<int64_t>::max()
-                                : hotTicks(now + std::chrono::milliseconds(wireDurationMs)),
-            std::memory_order_release);
-        hotSt->lastSentValid.store(true, std::memory_order_release);
-    }
-
     client_.sendRumble(conn, ctrl.index, stamped);
     return true;
 }
@@ -1464,6 +1645,7 @@ void SessionService::sendSeededRumbleLocked(Connection& conn) {
 
 void SessionService::refreshIdleInput() {
     backend_.refreshIdleInput();
+    notifyAudioPolicyChanged();
     notifyMousePolicyChanged();
     notifyScreenPolicyChanged();
     if (pointer_.retryPending()) pointer_.post(PointerCommand{});
@@ -1530,10 +1712,21 @@ int SessionService::refreshRumble() {
             if (testHoldOver) giveBackTestHoldLocked(conn, ctrl);
             const bool hidHeld =
                 ctrl.hidRumble.strongMagnitude != 0 || ctrl.hidRumble.weakMagnitude != 0;
+            RumbleHotState& hotSt = rumbleHot_[ctrl.serialNo];
+            const bool hotMatches = hotSt.gen.load(std::memory_order_acquire) == ctrl.plugGen;
+            const uint32_t nowMs = hotMs(now);
             if (hidHeld) {
                 // The game still writes this level; keep the client's motors
                 // running across its duration boundary.
-                if (now - ctrl.lastRumbleSentAt >= std::chrono::milliseconds(RUMBLE_REFRESH_MS)) {
+                const uint32_t lastMs =
+                    hotMatches ? hotSt.lastSentMs.load(std::memory_order_acquire) : 0U;
+                const bool refreshDue =
+                    (hotMatches && lastMs != 0U)
+                        ? (nowMs >= lastMs &&
+                           (nowMs - lastMs) >= static_cast<uint32_t>(RUMBLE_REFRESH_MS))
+                        : (now - ctrl.lastRumbleSentAt >=
+                           std::chrono::milliseconds(RUMBLE_REFRESH_MS));
+                if (refreshDue) {
                     if (forwardRumbleLocked(conn, ctrl, RUMBLE_WIRE_DURATION_MS, /*force=*/true)) {
                         sent++;
                     }
@@ -1544,23 +1737,23 @@ int SessionService::refreshRumble() {
             // silent window leaves its last level in the coalesce cache; once
             // it has expired, the mixed value is zero and the stop goes out
             // (an already-zero cache coalesces to nothing).
-            RumbleHotState& hotSt = rumbleHot_[ctrl.serialNo];
-            const bool hotMatches = hotSt.gen.load(std::memory_order_acquire) == ctrl.plugGen;
-            const int64_t nowTicks = hotTicks(now);
-            const int64_t hapticExp =
-                hotMatches ? hotSt.hapticExpiresTicks.load(std::memory_order_acquire) : 0;
-            const bool hapticStale = hotMatches ? (hapticExp == 0 || nowTicks >= hapticExp)
+            uint64_t hapPacked =
+                hotMatches ? hotSt.hapticPacked.load(std::memory_order_acquire) : 0ULL;
+            const auto hapExp = static_cast<uint32_t>(hapPacked >> 32U);
+            const bool hapticStale = hotMatches ? (hapExp == 0U || nowMs >= hapExp)
                                                 : (now >= ctrl.hapticRumbleExpiresAt);
+            const uint64_t lastPacked =
+                hotMatches ? hotSt.lastSentPacked.load(std::memory_order_acquire) : 0ULL;
             const bool cacheNonZero =
-                hotMatches ? (hotSt.lastSentValid.load(std::memory_order_acquire) &&
-                              hotSt.lastSentLevel.load(std::memory_order_acquire) != 0)
+                hotMatches ? (static_cast<uint32_t>(lastPacked >> 32U) != 0U &&
+                              static_cast<uint32_t>(lastPacked) != 0U)
                            : (ctrl.lastRumbleValid && (ctrl.lastRumble.strongMagnitude != 0 ||
                                                        ctrl.lastRumble.weakMagnitude != 0));
             if (hapticStale && cacheNonZero) {
                 ctrl.hapticRumble = RumbleReport{};
-                if (hotMatches) {
-                    hotSt.hapticLevel.store(0, std::memory_order_release);
-                    hotSt.hapticExpiresTicks.store(0, std::memory_order_release);
+                if (hotMatches && hapPacked != 0ULL) {
+                    (void)hotSt.hapticPacked.compare_exchange_strong(
+                        hapPacked, 0ULL, std::memory_order_acq_rel, std::memory_order_acquire);
                 }
                 if (forwardRumbleLocked(conn, ctrl,
                                         satellite::audio::HAPTIC_RUMBLE_WIRE_DURATION_MS,
@@ -1947,7 +2140,8 @@ void SessionService::reduceHapticWindow(uint32_t serial, uint32_t gen, const int
     const uint32_t packedLevel = packMotors(level);
 
     // 100% lock-free on AudioWorker: resolve endpoint under RxEpoch grace
-    // bracket and mix against the per-serial atomic RumbleHotState mailbox.
+    // bracket, atomically publish packed (level, expiry) in one 64-bit word,
+    // and serialize mix + TX via wait-free drainRumbleTx.
     const size_t participant = rxAudioParticipant(serial, 1);
     for (int attempt = 0; attempt < AUDIO_READ_ATTEMPTS; attempt++) {
         rx_.enter(participant);
@@ -1958,55 +2152,18 @@ void SessionService::reduceHapticWindow(uint32_t serial, uint32_t gen, const int
             RumbleHotState& st = rumbleHot_[serial];
             if (st.gen.load(std::memory_order_acquire) == gen) {
                 bumpAudio(audio_.hapticReducedToRumble);
-                const auto now = std::chrono::steady_clock::now();
-                const int64_t nowTicks = hotTicks(now);
-                st.hapticLevel.store(packedLevel, std::memory_order_release);
-                st.hapticExpiresTicks.store(
-                    hotTicks(now + std::chrono::milliseconds(
-                                       satellite::audio::HAPTIC_RUMBLE_WIRE_DURATION_MS)),
-                    std::memory_order_release);
-
-                const uint32_t hidPacked = st.hidLevel.load(std::memory_order_acquire);
-                const auto hidStrong = static_cast<uint16_t>(hidPacked);
-                const auto hidWeak = static_cast<uint16_t>(hidPacked >> 16U);
-                const bool hidContributes = hidPacked != 0;
-                const uint16_t durationMs = hidContributes
-                                                ? RUMBLE_WIRE_DURATION_MS
-                                                : satellite::audio::HAPTIC_RUMBLE_WIRE_DURATION_MS;
-
-                RumbleReport mixed;
-                mixed.strongMagnitude = std::max(hidStrong, level.strongMagnitude);
-                mixed.weakMagnitude = std::max(hidWeak, level.weakMagnitude);
-                mixed.durationMs = durationMs;
-                const uint32_t mixedPacked = packMotors(mixed);
-
-                const bool steadyNonZero = packedLevel != 0;
-                const int64_t lastHapticSent = st.hapticSentTicks.load(std::memory_order_relaxed);
-                const bool refreshDue =
-                    lastHapticSent == 0 ||
-                    (now - hotTime(lastHapticSent) >=
-                     std::chrono::milliseconds(satellite::audio::HAPTIC_RUMBLE_REFRESH_MS));
-                const bool force = steadyNonZero && refreshDue;
-
-                const bool lastValid = st.lastSentValid.load(std::memory_order_acquire);
-                const int64_t lastExp = st.lastSentExpiresTicks.load(std::memory_order_acquire);
-                const bool lastExpired = lastValid &&
-                                         lastExp != std::numeric_limits<int64_t>::max() &&
-                                         nowTicks >= lastExp;
-                const bool sameAsLast =
-                    lastValid && !lastExpired &&
-                    st.lastSentLevel.load(std::memory_order_acquire) == mixedPacked;
-
-                if (force || !sameAsLast) {
-                    st.lastSentLevel.store(mixedPacked, std::memory_order_release);
-                    st.lastSentExpiresTicks.store(
-                        durationMs == 0 ? std::numeric_limits<int64_t>::max()
-                                        : hotTicks(now + std::chrono::milliseconds(durationMs)),
-                        std::memory_order_release);
-                    st.lastSentValid.store(true, std::memory_order_release);
-                    st.hapticSentTicks.store(nowTicks, std::memory_order_release);
-                    client_.sendRumbleEndpoint(to, ctrlIdx, mixed);
-                }
+                const uint32_t nowMs = hotMs(std::chrono::steady_clock::now());
+                const uint32_t expMs = static_cast<uint32_t>(std::min<uint64_t>(
+                    uint64_t{nowMs} + satellite::audio::HAPTIC_RUMBLE_WIRE_DURATION_MS,
+                    uint64_t{RUMBLE_EXP_MAX_FINITE}));
+                st.hapticPacked.store(packTimedMotors(packedLevel, expMs),
+                                      std::memory_order_release);
+                (void)drainRumbleTx(
+                    st, gen, /*fromHid=*/false, satellite::audio::HAPTIC_RUMBLE_WIRE_DURATION_MS,
+                    /*force=*/false,
+                    [&](const RumbleReport& stamped, std::chrono::steady_clock::time_point) {
+                        client_.sendRumbleEndpoint(to, ctrlIdx, stamped);
+                    });
             }
         }
         rx_.exit(participant);
@@ -2118,11 +2275,12 @@ bool SessionService::handOverMicFrame(const PadRead& pad, uint8_t ctrlIdx, uint1
 
 SessionService::AudioLane& SessionService::audioLane(OutboundAudioLane lane, uint32_t serial,
                                                      uint32_t gen) {
-    AudioLane& state =
-        lane == OutboundAudioLane::Speaker ? speakerLanes_[serial] : hapticLanes_[serial];
+    const bool speaker = lane == OutboundAudioLane::Speaker;
+    AudioLane& state = speaker ? speakerLanes_[serial] : hapticLanes_[serial];
     if (state.gen == gen) return state;
     state.gen = gen;
-    state.encoder.reset();
+    auto& staged = speaker ? stagedSpeakerEnc_[serial] : stagedHapticEnc_[serial];
+    state.encoder.reset(staged.exchange(nullptr, std::memory_order_acq_rel));
     state.pendingCount = 0;
     state.seq = 0;
     return state;
@@ -2240,6 +2398,10 @@ bool SessionService::encodeAndSendAudio(OutboundAudioLane lane, uint32_t serial,
     const bool speaker = lane == OutboundAudioLane::Speaker;
     const int channels = speaker ? AUDIO_SPEAKER_CHANNELS : AUDIO_HAPTIC_CHANNELS;
     AudioLane& state = audioLane(lane, serial, target.gen);
+    if (!state.encoder) {
+        auto& staged = speaker ? stagedSpeakerEnc_[serial] : stagedHapticEnc_[serial];
+        state.encoder.reset(staged.exchange(nullptr, std::memory_order_acq_rel));
+    }
     if (!state.encoder && audioCodecs_ != nullptr) {
         state.encoder =
             speaker ? audioCodecs_->makeSpeakerEncoder() : audioCodecs_->makeHapticEncoder();

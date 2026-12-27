@@ -59,6 +59,7 @@ struct DeviceContext {
     std::atomic<bool> inDriverEncodeEnabled{true};
     std::atomic<bool> realtimeGpuPrioEnabled{true};
     std::atomic<bool> brokerHandleOpen{false};
+    HANDLE cursorDirtyEvent = nullptr;
 
     std::mutex lifecycleMtx;
     std::unique_ptr<SharedMemoryBridge> bridge;

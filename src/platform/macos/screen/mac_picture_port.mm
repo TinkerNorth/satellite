@@ -177,12 +177,17 @@ void applyBitrate(VTCompressionSessionRef session, uint64_t bps, uint32_t fps) {
 }
 
 struct VtCallbackContext {
+    static constexpr uint32_t STATE_IDLE = 0U;
+    static constexpr uint32_t STATE_ARMED = 1U;
+    static constexpr uint32_t STATE_CALLBACK_WRITING = 2U;
+    static constexpr uint32_t STATE_DONE = 3U;
+
     VideoCodec codec = VideoCodec::H264;
     bool hdr10 = false;
     Hdr10MasteringMetadata hdr10Meta{};
     dispatch_semaphore_t doneSem = nullptr;
     std::atomic<uint64_t> activeGen{0};
-    std::atomic<bool> completed{false};
+    std::atomic<uint32_t> state{STATE_IDLE};
     OSStatus status = noErr;
     VTEncodeInfoFlags infoFlags = 0U;
     bool isKeyframe = false;
@@ -207,6 +212,18 @@ void vtOutputCallback(void* outputCallbackRefCon, void* sourceFrameRefCon, OSSta
     if (ctx == nullptr) return;
     const auto frameGen = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sourceFrameRefCon));
     if (frameGen == 0U || frameGen != ctx->activeGen.load(std::memory_order_acquire)) return;
+    // Atomically transition Armed -> CallbackWriting so runEncodeLoop cannot read
+    // or reset any non-atomic fields concurrently on a timeout.
+    uint32_t expected = VtCallbackContext::STATE_ARMED;
+    if (!ctx->state.compare_exchange_strong(expected, VtCallbackContext::STATE_CALLBACK_WRITING,
+                                            std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return;
+    }
+    if (frameGen != ctx->activeGen.load(std::memory_order_acquire)) {
+        ctx->state.store(VtCallbackContext::STATE_DONE, std::memory_order_release);
+        dispatch_semaphore_signal(ctx->doneSem);
+        return;
+    }
     ctx->status = status;
     ctx->infoFlags = infoFlags;
     ctx->isKeyframe = false;
@@ -217,7 +234,7 @@ void vtOutputCallback(void* outputCallbackRefCon, void* sourceFrameRefCon, OSSta
         ctx->gotBytes = extractEncodedSample(ctx->codec, ctx->hdr10, ctx->hdr10Meta, sampleBuffer,
                                              ctx->isKeyframe, ctx->avccScratch, ctx->annexB);
     }
-    ctx->completed.store(true, std::memory_order_release);
+    ctx->state.store(VtCallbackContext::STATE_DONE, std::memory_order_release);
     dispatch_semaphore_signal(ctx->doneSem);
 }
 
@@ -454,7 +471,7 @@ struct FrameMailbox {
     std::atomic<bool> blocked{false};
     std::atomic<bool> captureFailed{false};
     std::atomic<int64_t> captureErrorCode{0};
-    satellite::TimedWake* wake = nullptr;
+    std::shared_ptr<satellite::TimedWake> wake;
 
     void publish(CVPixelBufferRef image, std::chrono::steady_clock::time_point at) noexcept {
         Slot& slot = slots[writeIdx];
@@ -959,7 +976,7 @@ struct MacPicturePort::Impl {
             cfg.capturesAudio = NO;
 
             auto box = std::make_shared<FrameMailbox>();
-            box->wake = wake.get();
+            box->wake = wake;
             SatelliteMacStreamDelegate* const delegate =
                 [[SatelliteMacStreamDelegate alloc] initWithMailbox:box];
             SCStream* const scStream = [[SCStream alloc] initWithFilter:filter
@@ -1119,12 +1136,13 @@ struct MacPicturePort::Impl {
                         const uint64_t gen = ++frameGen;
                         // Drain any stale semaphore token before arming activeGen.
                         while (dispatch_semaphore_wait(vtCtx->doneSem, DISPATCH_TIME_NOW) == 0) {}
-                        vtCtx->completed.store(false, std::memory_order_relaxed);
                         vtCtx->status = noErr;
                         vtCtx->infoFlags = 0U;
                         vtCtx->isKeyframe = false;
                         vtCtx->gotBytes = false;
                         vtCtx->activeGen.store(gen, std::memory_order_release);
+                        vtCtx->state.store(VtCallbackContext::STATE_ARMED,
+                                           std::memory_order_release);
 
                         VTEncodeInfoFlags submitFlags = 0U;
                         const OSStatus submitStatus = VTCompressionSessionEncodeFrame(
@@ -1137,37 +1155,57 @@ struct MacPicturePort::Impl {
                         VTEncodeInfoFlags cbInfo = 0U;
                         bool cbCompleted = false;
 
+                        const auto isDone = [&]() noexcept {
+                            return vtCtx->state.load(std::memory_order_acquire) ==
+                                   VtCallbackContext::STATE_DONE;
+                        };
+
                         if (submitStatus == noErr) {
                             const auto wait500ms = []() {
                                 return dispatch_time(DISPATCH_TIME_NOW, 500LL * NSEC_PER_MSEC);
                             };
                             if (vtUsingSoftware) {
                                 completeStatus = VTCompressionSessionCompleteFrames(vtSession, pts);
-                                if (!vtCtx->completed.load(std::memory_order_acquire)) {
+                                if (!isDone()) {
                                     static_cast<void>(
                                         dispatch_semaphore_wait(vtCtx->doneSem, wait500ms()));
                                 }
                             } else {
-                                if (!vtCtx->completed.load(std::memory_order_acquire) &&
+                                if (!isDone() &&
                                     dispatch_semaphore_wait(vtCtx->doneSem, wait500ms()) != 0) {
                                     completeStatus =
                                         VTCompressionSessionCompleteFrames(vtSession, pts);
-                                    if (!vtCtx->completed.load(std::memory_order_acquire)) {
+                                    if (!isDone()) {
                                         static_cast<void>(
                                             dispatch_semaphore_wait(vtCtx->doneSem, wait500ms()));
                                     }
                                 }
                             }
-                            // Disarm activeGen before reading results so a late callback after
-                            // timeout cannot race with the next frame.
+                        }
+
+                        // Atomically disarm: if callback hasn't claimed ownership yet, move
+                        // Armed -> Idle cleanly without reading callback-owned fields. If callback
+                        // is already in CallbackWriting, wait for doneSem so we never race it.
+                        uint32_t expected = VtCallbackContext::STATE_ARMED;
+                        if (vtCtx->state.compare_exchange_strong(
+                                expected, VtCallbackContext::STATE_IDLE, std::memory_order_acq_rel,
+                                std::memory_order_acquire)) {
                             vtCtx->activeGen.store(0U, std::memory_order_release);
-                            cbCompleted = vtCtx->completed.load(std::memory_order_acquire);
+                            cbCompleted = false;
+                        } else {
+                            while (vtCtx->state.load(std::memory_order_acquire) !=
+                                   VtCallbackContext::STATE_DONE) {
+                                static_cast<void>(
+                                    dispatch_semaphore_wait(vtCtx->doneSem, DISPATCH_TIME_FOREVER));
+                            }
+                            cbCompleted = (submitStatus == noErr);
                             cbStatus = vtCtx->status;
                             cbInfo = vtCtx->infoFlags;
                             frameKeyframe = vtCtx->isKeyframe;
                             frameGotBytes = vtCtx->gotBytes;
-                        } else {
                             vtCtx->activeGen.store(0U, std::memory_order_release);
+                            vtCtx->state.store(VtCallbackContext::STATE_IDLE,
+                                               std::memory_order_release);
                         }
 
                         const OSStatus err = (submitStatus != noErr)     ? submitStatus

@@ -315,6 +315,9 @@ PictureStartResult LinuxPicturePort::start(const PictureStart& what, IPictureSin
             std::memcpy(slot.cpuBytes.data(), frame.data, frame.dataSize);
             slot.frame.data = slot.cpuBytes.data();
             slot.frame.dataSize = slot.cpuBytes.size();
+            // Source CPU/SHM buffer has been copied; return it immediately so
+            // multi-buffered SHM producers can recycle the slot without waiting.
+            slot.frame.releaseBuffer();
         }
         const uint32_t prev = readySlot_.exchange(writeSlot_ | SLOT_FRESH_BIT | SLOT_POPULATED_BIT,
                                                   std::memory_order_acq_rel);
@@ -396,6 +399,31 @@ PictureStartResult LinuxPicturePort::start(const PictureStart& what, IPictureSin
     }
 
     activeCapture_ = capture;
+    // Pre-reserve CPU triple-buffer slots on cold start to avoid hot-path allocations.
+    if (!encSupportsDmaBuf) {
+        const size_t reserveBytes = size_t{srcW} * size_t{srcH} * 4U;
+        for (FrameSlot& slot : slots_) slot.cpuBytes.reserve(reserveBytes);
+    }
+    // Pre-spawn cold blanking worker when physical blanking is requested so
+    // ScreenPicture never spawns a thread or acquires locks on frame delivery.
+    blankTrigger_.store(false, std::memory_order_release);
+    blankStop_.store(false, std::memory_order_release);
+    if (usingVirtualDisplay_ && topology_ && blankPhysicalRequested_ && blankPhysicalSupported_ &&
+        !activeVirtualDisplayId_.empty()) {
+        const std::shared_ptr<LinuxDisplayTopologyPort> topo = topology_;
+        const std::string vdId = activeVirtualDisplayId_;
+        blankThread_ = std::thread([this, topo, vdId] {
+            const ScopedThreadRole bgRole(ThreadRole::Background);
+            while (!blankStop_.load(std::memory_order_acquire)) {
+                if (blankTrigger_.exchange(false, std::memory_order_acq_rel)) {
+                    std::string blankErr;
+                    static_cast<void>(topo->blankPhysicalMonitors(vdId, blankErr));
+                    return;
+                }
+                blankWake_.wait(std::nullopt);
+            }
+        });
+    }
     encodeThread_ = std::thread([this, &sink] { runPipeline(sink); });
 
     res.started = true;
@@ -501,14 +529,10 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
                                                  true, !activeVirtualDisplayId_.empty(),
                                                  virtualFramesDelivered)) {
                         blankAttempted = true;
-                        // Dispatch Layer-2 atomic journal write + compositor IPC off
-                        // the ScreenPicture thread so ScreenPicture takes zero locks.
-                        const std::shared_ptr<LinuxDisplayTopologyPort> topo = topology_;
-                        const std::string vdId = activeVirtualDisplayId_;
-                        blankThread_ = std::thread([topo, vdId] {
-                            std::string blankErr;
-                            static_cast<void>(topo->blankPhysicalMonitors(vdId, blankErr));
-                        });
+                        // Wake pre-spawned Background blanking worker (zero locks, zero spawn on
+                        // ScreenPicture).
+                        blankTrigger_.store(true, std::memory_order_release);
+                        blankWake_.notify();
                     }
                 }
             }
@@ -538,16 +562,25 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
 void LinuxPicturePort::stop() {
     stopping_.store(true, std::memory_order_release);
     wake_.notify();
+    // 1. Stop capture production and mark buffer returners inactive while
+    //    keeping returner objects alive so no new frames enter slots_.
+    if (activeCapture_ != nullptr) { activeCapture_->stopProduction(); }
+    // 2. Join encode thread so no consumer reads or releases slots_ concurrently.
     if (encodeThread_.joinable()) encodeThread_.join();
-    if (blankThread_.joinable()) blankThread_.join();
-    if (activeCapture_ != nullptr) {
-        activeCapture_->stop();
-        activeCapture_ = nullptr;
-    }
+    // 3. Release all held DMA-BUF fds and buffer return tokens while returners
+    //    are still alive (avoids dangling PwBufferReturner / SlotReturner UAF).
     for (FrameSlot& slot : slots_) {
         slot.releaseDmaBuf();
         slot.frame = {};
     }
+    // 4. Destroy capture backend and returners only after all slots are drained.
+    if (activeCapture_ != nullptr) {
+        activeCapture_->stop();
+        activeCapture_ = nullptr;
+    }
+    blankStop_.store(true, std::memory_order_release);
+    blankWake_.notify();
+    if (blankThread_.joinable()) blankThread_.join();
     if (activeEncoder_) {
         activeEncoder_->stop();
         activeEncoder_.reset();

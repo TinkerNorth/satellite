@@ -440,6 +440,8 @@ bool DxgiCapture::initialize(std::string& errorDetail, int64_t& errorCode,
     }
 
     activeColorSpace_ = display_.colorSpace;
+    // Pre-reserve 256x256 RGBA cursor shape buffer once on cold init.
+    pointerShapeBuf_.reserve(size_t{256} * size_t{256} * size_t{4});
     // Keep device_ alive when DXGI DD fails with UNSUPPORTED so WGC fallback can reuse it.
     return openDuplication(errorDetail, errorCode);
 }

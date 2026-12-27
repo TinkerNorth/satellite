@@ -144,9 +144,11 @@ VOID onIoDeviceControl(_In_ WDFQUEUE queue, _In_ WDFREQUEST request, _In_ size_t
     }
 
     case IOCTL_SATELLITE_VDISPLAY_DESTROY_MONITOR: {
-        std::lock_guard<std::mutex> lock(ctx->lifecycleMtx);
         departVirtualMonitor(ctx);
-        if (ctx->bridge) ctx->bridge->detach();
+        {
+            std::lock_guard<std::mutex> lock(ctx->lifecycleMtx);
+            if (ctx->bridge) ctx->bridge->detach();
+        }
         status = STATUS_SUCCESS;
         break;
     }
@@ -215,6 +217,10 @@ VOID onDeviceContextCleanup(_In_ WDFOBJECT object) {
     auto* ctx = getDeviceContext(object);
     if (ctx == nullptr) return;
     onBrokerHandleClosed(ctx);
+    if (ctx->cursorDirtyEvent != nullptr) {
+        CloseHandle(ctx->cursorDirtyEvent);
+        ctx->cursorDirtyEvent = nullptr;
+    }
     ctx->~DeviceContext();
 }
 
@@ -259,6 +265,7 @@ NTSTATUS onDriverDeviceAdd(_In_ WDFDRIVER /*driver*/, _Inout_ PWDFDEVICE_INIT de
     new (rawCtx) DeviceContext();
     rawCtx->wdfDevice = device;
     rawCtx->osBuildNumber = queryWindowsBuildNumber();
+    rawCtx->cursorDirtyEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
     if (IDD_IS_FUNCTION_AVAILABLE(IddCxSwapChainReleaseAndAcquireBuffer2)) {
         rawCtx->iddcxMajor = 1U;
@@ -306,8 +313,8 @@ uint32_t queryWindowsBuildNumber() noexcept {
 void onBrokerHandleClosed(DeviceContext* ctx) noexcept {
     if (ctx == nullptr) return;
     ctx->brokerHandleOpen.store(false, std::memory_order_release);
-    std::lock_guard<std::mutex> lock(ctx->lifecycleMtx);
     departVirtualMonitor(ctx);
+    std::lock_guard<std::mutex> lock(ctx->lifecycleMtx);
     if (ctx->bridge) { ctx->bridge->detach(); }
 }
 

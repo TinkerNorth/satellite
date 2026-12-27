@@ -5,7 +5,7 @@
 //     XRandR via runtime dlopen, /sys/class/drm fallback) with privacy-safe
 //     opaque IDs (`disp:<hash>`) and generic client labels (`Display N`)
 //   - Layer-1 zero-black-screen blanking gate (`virtualFramesDelivered >= 1`)
-//   - Layer-2 atomic fsync + rename `$XDG_STATE_HOME/satellite/display_topology_journal.json`
+//   - Layer-2 atomic fsync + rename `~/.local/state/satellite/display_topology_journal.json`
 //     snapshot and startup crash recovery
 //   - Instant `restorePhysicalMonitors()` escape hatch
 #pragma once
@@ -39,8 +39,9 @@ descriptorsFromLinuxOutputs(const std::vector<JournalDisplayOutput>& outputs,
 bool atomicWritePosixFile(const std::string& path, std::string_view content);
 bool readPosixFile(const std::string& path, std::string& outContent);
 
-// Returns `$XDG_STATE_HOME/satellite/display_topology_journal.json` (or fallback
-// under `$HOME/.local/state/satellite/`).
+// Returns the per-user state journal path
+// (`~/.local/state/satellite/display_topology_journal.json`, resolved from passwd with
+// `/tmp/satellite/` fallback).
 std::string defaultLinuxTopologyJournalPath();
 
 class LinuxDisplayTopologyPort final : public IDisplayTopologyPort {

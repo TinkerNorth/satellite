@@ -40,7 +40,12 @@ ClientAdapter::~ClientAdapter() {
     }
 }
 
-void ClientAdapter::setSocket(SOCKET sock) { sock_.store(sock, std::memory_order_release); }
+void ClientAdapter::setSocket(SOCKET sock) {
+#ifdef _WIN32
+    if (sock != INVALID_SOCKET) { (void)netSetNonBlocking(sock, true); }
+#endif
+    sock_.store(sock, std::memory_order_release);
+}
 
 void ClientAdapter::flush() noexcept {
     wake_.notify();
@@ -73,7 +78,7 @@ uint32_t ClientAdapter::nextCounterForToken(uint32_t token) noexcept {
 }
 
 void ClientAdapter::txLoop() {
-    ScopedThreadRole role(ThreadRole::Other);
+    ScopedThreadRole role(ThreadRole::ClientTx);
     ControlTxMsg ctrl{};
     AudioTxMsg audio{};
     for (;;) {

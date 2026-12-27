@@ -18,6 +18,16 @@ constexpr uint32_t H264_NAL_SPS = 7U;
 constexpr uint32_t H264_NAL_FILLER = 12U;
 constexpr uint32_t HEVC_NAL_SPS = 33U;
 constexpr uint32_t HEVC_NAL_FILLER = 38U;
+constexpr size_t STACK_RBSP_CAP = 1024U;
+constexpr std::array<uint8_t, 4> START_CODE_4 = {0U, 0U, 0U, 1U};
+
+struct StackRbsp {
+    std::array<uint8_t, STACK_RBSP_CAP> data{};
+    size_t size = 0U;
+    bool ok = false;
+
+    std::span<const uint8_t> view() const noexcept { return {data.data(), size}; }
+};
 
 struct WinNalSlice {
     size_t startCodeOffset = 0;
@@ -81,22 +91,23 @@ bool isSpsNal(VideoCodec codec, Bytes payload) noexcept {
            ((bits::u32(payload[0]) >> 1U) & 0x3FU) == HEVC_NAL_SPS;
 }
 
-std::vector<uint8_t> stripEmulationPrevention(Bytes ebsp) {
-    std::vector<uint8_t> rbsp;
-    rbsp.reserve(ebsp.size());
+StackRbsp stripEmulationPrevention(Bytes ebsp) noexcept {
+    StackRbsp rbsp;
     uint32_t zeros = 0;
     for (const uint8_t b : ebsp) {
         if (zeros == 2U && b == 3U) {
             zeros = 0;
             continue;
         }
-        rbsp.push_back(b);
+        if (rbsp.size >= rbsp.data.size()) return rbsp;
+        rbsp.data[rbsp.size++] = b;
         zeros = (b == 0U) ? std::min(zeros + 1U, 2U) : 0U;
     }
+    rbsp.ok = true;
     return rbsp;
 }
 
-void appendWithEmulationPrevention(const std::vector<uint8_t>& rbsp, std::vector<uint8_t>& out) {
+void appendWithEmulationPrevention(std::span<const uint8_t> rbsp, std::vector<uint8_t>& out) {
     uint32_t zeros = 0;
     for (const uint8_t b : rbsp) {
         if (zeros == 2U && b <= 3U) {
@@ -110,7 +121,7 @@ void appendWithEmulationPrevention(const std::vector<uint8_t>& rbsp, std::vector
 
 class RbspReader {
   public:
-    explicit RbspReader(const std::vector<uint8_t>& rbsp) noexcept : rbsp_(rbsp) {
+    explicit RbspReader(std::span<const uint8_t> rbsp) noexcept : rbsp_(rbsp) {
         // Trim trailing zero bytes and stop bit to find exact bit length of RBSP body.
         size_t len = rbsp_.size();
         while (len > 0U && rbsp_[len - 1U] == 0U) len--;
@@ -167,7 +178,7 @@ class RbspReader {
     }
 
   private:
-    const std::vector<uint8_t>& rbsp_;
+    std::span<const uint8_t> rbsp_;
     size_t pos_ = 0;
     size_t bodyBits_ = 0;
     bool good_ = true;
@@ -175,42 +186,49 @@ class RbspReader {
 
 class RbspWriter {
   public:
-    void bit(uint32_t v) {
+    void bit(uint32_t v) noexcept {
         cur_ = bits::lowByte((bits::u32(cur_) << 1U) | (v & 1U));
         used_++;
         if (used_ == 8U) {
-            bytes_.push_back(cur_);
+            if (size_ < bytes_.size()) {
+                bytes_[size_++] = cur_;
+            } else {
+                overflow_ = true;
+            }
             cur_ = 0;
             used_ = 0;
         }
     }
-    void u(uint32_t count, uint32_t v) {
+    void u(uint32_t count, uint32_t v) noexcept {
         for (uint32_t i = count; i-- > 0;) bit((v >> i) & 1U);
     }
-    void ue(uint32_t v) {
+    void ue(uint32_t v) noexcept {
         const uint32_t code = v + 1U;
         uint32_t len = 0;
         for (uint32_t t = code; t > 0U; t >>= 1U) len++;
         for (uint32_t i = 1U; i < len; i++) bit(0U);
         u(len, code);
     }
-    void copyFrom(const std::vector<uint8_t>& rbsp, size_t startBit, size_t endBit) {
+    void copyFrom(std::span<const uint8_t> rbsp, size_t startBit, size_t endBit) noexcept {
         for (size_t b = startBit; b < endBit; b++) {
             const uint8_t byte = rbsp[b / 8U];
             const uint32_t shift = 7U - static_cast<uint32_t>(b % 8U);
             bit((bits::u32(byte) >> shift) & 1U);
         }
     }
-    std::vector<uint8_t> finish() {
+    bool finish() noexcept {
         bit(1U);
         while (used_ != 0U) bit(0U);
-        return bytes_;
+        return !overflow_;
     }
+    std::span<const uint8_t> view() const noexcept { return {bytes_.data(), size_}; }
 
   private:
-    std::vector<uint8_t> bytes_;
+    std::array<uint8_t, STACK_RBSP_CAP> bytes_{};
+    size_t size_ = 0U;
     uint8_t cur_ = 0;
     uint32_t used_ = 0;
+    bool overflow_ = false;
 };
 
 bool hasH264ChromaFormat(uint32_t profile) noexcept {
@@ -240,13 +258,15 @@ void skipH264Hrd(RbspReader& r) noexcept {
     r.skip(20U);
 }
 
-// Rewrites an H.264 SPS NAL payload (including its 1-byte NAL header) to guarantee
-// BT.709 limited-range VUI signal description and zero-reorder bitstream restrictions.
-std::optional<std::vector<uint8_t>> patchH264Sps(Bytes payload) {
-    if (payload.size() < 4U) return std::nullopt;
-    const std::vector<uint8_t> rbsp = stripEmulationPrevention(payload.subspan(1U));
+// Rewrites an H.264 SPS NAL payload (including its 1-byte NAL header) directly into
+// `out` (with 4-byte Annex B start code) using stack-only RBSP buffers (zero heap allocs).
+bool patchH264SpsInto(Bytes payload, std::vector<uint8_t>& out) {
+    if (payload.size() < 4U) return false;
+    const StackRbsp rbspBuf = stripEmulationPrevention(payload.subspan(1U));
+    if (!rbspBuf.ok) return false;
+    const std::span<const uint8_t> rbsp = rbspBuf.view();
     RbspReader r(rbsp);
-    if (!r.good()) return std::nullopt;
+    if (!r.good()) return false;
 
     const uint32_t profile = r.u(8U);
     r.skip(16U);
@@ -273,7 +293,7 @@ std::optional<std::vector<uint8_t>> patchH264Sps(Bytes payload) {
         r.se();
         r.se();
         const uint32_t count = r.ue();
-        if (count > 255U) return std::nullopt;
+        if (count > 255U) return false;
         for (uint32_t i = 0; i < count; i++) r.se();
     }
     const uint32_t maxRefFrames = r.ue();
@@ -287,7 +307,7 @@ std::optional<std::vector<uint8_t>> patchH264Sps(Bytes payload) {
     }
     const size_t vuiFlagBit = r.pos();
     const bool hasVui = r.flag();
-    if (!r.good()) return std::nullopt;
+    if (!r.good()) return false;
 
     RbspWriter w;
     w.copyFrom(rbsp, 0U, vuiFlagBit);
@@ -332,7 +352,7 @@ std::optional<std::vector<uint8_t>> patchH264Sps(Bytes payload) {
         if (nalHrd || vclHrd) r.skip(1U);
         r.skip(1U); // pic_struct_present_flag
         const size_t restrictionFlagBit = r.pos();
-        if (!r.good()) return std::nullopt;
+        if (!r.good()) return false;
 
         w.copyFrom(rbsp, vuiStart, videoSigStart);
         // Always normalize video_signal_type to BT.709 limited range (16..235)
@@ -356,11 +376,12 @@ std::optional<std::vector<uint8_t>> patchH264Sps(Bytes payload) {
     w.ue(16U); // log2_max_mv_length_vertical
     w.ue(0U);  // max_num_reorder_frames = 0
     w.ue(maxRefFrames);
+    if (!w.finish()) return false;
 
-    std::vector<uint8_t> out;
+    out.insert(out.end(), START_CODE_4.begin(), START_CODE_4.end());
     out.push_back(payload[0]);
-    appendWithEmulationPrevention(w.finish(), out);
-    return out;
+    appendWithEmulationPrevention(w.view(), out);
+    return true;
 }
 
 void skipHevcProfileTierLevel(RbspReader& r, uint32_t maxSubLayersMinus1) noexcept {
@@ -378,16 +399,19 @@ void skipHevcProfileTierLevel(RbspReader& r, uint32_t maxSubLayersMinus1) noexce
     }
 }
 
-// Rewrites an HEVC SPS NAL payload so sps_max_num_reorder_pics == 0 for every sub-layer.
-std::optional<std::vector<uint8_t>> patchHevcSps(Bytes payload) {
-    if (payload.size() < 4U) return std::nullopt;
-    const std::vector<uint8_t> rbsp = stripEmulationPrevention(payload.subspan(2U));
+// Rewrites an HEVC SPS NAL payload directly into `out` so sps_max_num_reorder_pics == 0
+// for every sub-layer using stack-only RBSP buffers (zero heap allocs).
+bool patchHevcSpsInto(Bytes payload, std::vector<uint8_t>& out) {
+    if (payload.size() < 4U) return false;
+    const StackRbsp rbspBuf = stripEmulationPrevention(payload.subspan(2U));
+    if (!rbspBuf.ok) return false;
+    const std::span<const uint8_t> rbsp = rbspBuf.view();
     RbspReader r(rbsp);
-    if (!r.good()) return std::nullopt;
+    if (!r.good()) return false;
 
     r.skip(4U);
     const uint32_t maxSubLayersMinus1 = r.u(3U);
-    if (maxSubLayersMinus1 > 6U) return std::nullopt;
+    if (maxSubLayersMinus1 > 6U) return false;
     r.skip(1U);
     skipHevcProfileTierLevel(r, maxSubLayersMinus1);
     r.ue();
@@ -411,7 +435,7 @@ std::optional<std::vector<uint8_t>> patchHevcSps(Bytes payload) {
         r.ue(); // original max_latency_increase_plus1
     }
     const size_t tailStart = r.pos();
-    if (!r.good() || tailStart > r.bodyBits()) return std::nullopt;
+    if (!r.good() || tailStart > r.bodyBits()) return false;
 
     RbspWriter w;
     w.copyFrom(rbsp, 0U, orderingFlagBit);
@@ -422,12 +446,13 @@ std::optional<std::vector<uint8_t>> patchHevcSps(Bytes payload) {
         w.ue(0U); // sps_max_latency_increase_plus1 = 0
     }
     w.copyFrom(rbsp, tailStart, r.bodyBits());
+    if (!w.finish()) return false;
 
-    std::vector<uint8_t> out;
+    out.insert(out.end(), START_CODE_4.begin(), START_CODE_4.end());
     out.push_back(payload[0]);
     out.push_back(payload[1]);
-    appendWithEmulationPrevention(w.finish(), out);
-    return out;
+    appendWithEmulationPrevention(w.view(), out);
+    return true;
 }
 
 } // namespace
@@ -477,13 +502,9 @@ sanitizeWindowsAnnexB(VideoCodec codec, std::span<const uint8_t> annexB, std::ve
         // zero-reorder restrictions are guaranteed even when an MFT already
         // emitted SaysNone with missing or BT.601/full-range colour metadata.
         if (isSpsNal(codec, payload)) {
-            const std::optional<std::vector<uint8_t>> patched =
-                codec == VideoCodec::H264 ? patchH264Sps(payload) : patchHevcSps(payload);
-            if (patched) {
-                out.insert(out.end(), {0U, 0U, 0U, 1U});
-                out.insert(out.end(), patched->begin(), patched->end());
-                continue;
-            }
+            const bool patched = (codec == VideoCodec::H264) ? patchH264SpsInto(payload, out)
+                                                             : patchHevcSpsInto(payload, out);
+            if (patched) continue;
         }
         const Bytes whole =
             annexB.subspan(nal.startCodeOffset, nal.startCodeSize + nal.payloadSize);

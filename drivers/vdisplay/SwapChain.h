@@ -19,18 +19,18 @@
 namespace satellite::vdisplay {
 
 inline constexpr size_t SWAPCHAIN_POOL_SLOTS = 3U;
+inline constexpr size_t SWAPCHAIN_SRV_CACHE_SLOTS = 8U;
 
 class SwapChainProcessor {
   public:
-    SwapChainProcessor(DeviceContext* ctx, IDDCX_SWAPCHAIN swapChain,
-                       HANDLE availableBufferEvent) noexcept;
+    SwapChainProcessor(DeviceContext* ctx, IDDCX_SWAPCHAIN swapChain, HANDLE availableBufferEvent,
+                       HANDLE cursorDirtyEvent) noexcept;
     ~SwapChainProcessor();
     SwapChainProcessor(const SwapChainProcessor&) = delete;
     SwapChainProcessor& operator=(const SwapChainProcessor&) = delete;
 
     NTSTATUS start() noexcept;
     void stop() noexcept;
-    void notifyCursorDirty() noexcept;
     void requestReset(VDisplayResetKind kind) noexcept;
 
     bool active() const noexcept { return running_.load(std::memory_order_acquire); }
@@ -46,6 +46,9 @@ class SwapChainProcessor {
     bool runFusedConvertPass(ID3D11Texture2D* srcTex, uint32_t srcW, uint32_t srcH,
                              DXGI_FORMAT srcFmt, uint32_t slotIdx, bool hdr10Output) noexcept;
     void releaseStagingPool() noexcept;
+    void releaseSrvCache() noexcept;
+    ID3D11ShaderResourceView* getOrCreateSrv(ID3D11Texture2D* srcTex, uint32_t srcW, uint32_t srcH,
+                                             DXGI_FORMAT srcFmt) noexcept;
     void releaseD3D11() noexcept;
     bool acquireNextBuffer(ID3D11Texture2D** outTex, uint64_t& outPresentQpc,
                            bool& outHdr10Surface) noexcept;
@@ -54,11 +57,11 @@ class SwapChainProcessor {
     DeviceContext* ctx_ = nullptr;
     IDDCX_SWAPCHAIN swapChain_ = nullptr;
     HANDLE availableBufferEvent_ = nullptr;
+    HANDLE cursorDirtyEvent_ = nullptr;
     HANDLE stopEvent_ = nullptr;
     HANDLE wakeEvent_ = nullptr;
 
     std::atomic<bool> running_{false};
-    std::atomic<bool> cursorDirty_{false};
     std::atomic<uint32_t> pendingReset_{0U};
     std::atomic<bool> bypassDisabled_{false};
     std::atomic<bool> bypassActive_{false};
@@ -93,6 +96,16 @@ class SwapChainProcessor {
     bool poolHdr10_ = false;
     uint32_t nextPoolSlot_ = 0U;
     int32_t newestPoolSlot_ = -1;
+
+    struct SrvCacheEntry {
+        ID3D11Texture2D* texture = nullptr;
+        ID3D11ShaderResourceView* srv = nullptr;
+    };
+    std::array<SrvCacheEntry, SWAPCHAIN_SRV_CACHE_SLOTS> srvCache_{};
+    size_t srvCacheNextEvict_ = 0U;
+    uint32_t srvCacheW_ = 0U;
+    uint32_t srvCacheH_ = 0U;
+    DXGI_FORMAT srvCacheFmt_ = DXGI_FORMAT_UNKNOWN;
 
     std::unique_ptr<InDriverEncoder> encoder_;
     uint32_t lastOrderId_ = 0U;

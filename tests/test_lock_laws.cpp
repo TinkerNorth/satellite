@@ -29,9 +29,12 @@
 
 #include "core/gamepad_mux.h"
 #include "hidmaestro_adapter.h"
+#include "hidmaestro_audio_wire.h"
 #include "hidmaestro_helper_client.h"
 #include "hidmaestro_version_fixture.h"
 #include "hidmaestro_wire.h"
+#include "platform/windows/screen/wasapi_sound.h"
+#include "platform/windows/screen/windows_picture_port.h"
 #include "tray_icon.h"
 #include "vigem_adapter.h"
 #else
@@ -41,6 +44,12 @@
 
 #ifdef __APPLE__
 #include "platform/macos/screen/mac_picture_port.h"
+#include "platform/macos/screen/mac_sound_port.h"
+#endif
+
+#ifdef __linux__
+#include "platform/linux/screen/linux_picture_port.h"
+#include "platform/linux/screen/linux_sound.h"
 #endif
 
 #include <sodium.h>
@@ -1133,6 +1142,23 @@ class FakeHelper {
         it->second.lost = true;
     }
 
+    // Pump a valid stereo 48 kHz audio window into every live composite pad's
+    // speaker ring so HidMaestroAdapter::audioLoop runs live on AudioWorker.
+    void tickSpeakerAudio() {
+        std::array<int16_t, static_cast<size_t>(AUDIO_FRAME_SAMPLES) * 2U> pcm{};
+        for (size_t i = 0; i < pcm.size(); ++i) {
+            pcm[i] = static_cast<int16_t>(((i & 1U) != 0U) ? 900 : -900);
+        }
+        std::lock_guard<std::mutex> lk(liveMtx_);
+        for (auto& [serial, slot] : live_) {
+            if (slot.speakerView == nullptr || slot.speakerAudioEvent == nullptr) continue;
+            if (hm::writeAudioSlot(slot.speakerView, serial, slot.speakerSeq++, pcm.data(),
+                                   static_cast<uint16_t>(pcm.size()))) {
+                SetEvent(slot.speakerAudioEvent);
+            }
+        }
+    }
+
   private:
     struct Slot {
         HANDLE input = nullptr;
@@ -1143,14 +1169,20 @@ class FakeHelper {
         HANDLE version = nullptr;
         HANDLE watch = nullptr;
         uint8_t* watchView = nullptr;
+        HANDLE speakerAudio = nullptr;
+        HANDLE speakerAudioEvent = nullptr;
+        uint8_t* speakerView = nullptr;
+        uint16_t speakerSeq = 0;
         bool lost = false;
         std::chrono::steady_clock::time_point pluggedAt{};
     };
 
     static void close(Slot& slot) {
         if (slot.watchView != nullptr) UnmapViewOfFile(slot.watchView);
-        for (HANDLE h : {slot.input, slot.inputEvent, slot.companionEvent, slot.output,
-                         slot.outputEvent, slot.version, slot.watch}) {
+        if (slot.speakerView != nullptr) UnmapViewOfFile(slot.speakerView);
+        for (HANDLE h :
+             {slot.input, slot.inputEvent, slot.companionEvent, slot.output, slot.outputEvent,
+              slot.version, slot.watch, slot.speakerAudio, slot.speakerAudioEvent}) {
             if (h != nullptr) CloseHandle(h);
         }
         slot = Slot{};
@@ -1269,6 +1301,20 @@ class FakeHelper {
         slot.version = versionSection(serial, profile);
         openWatchBlock(slot);
         slot.pluggedAt = std::chrono::steady_clock::now();
+        const bool isComposite = profile.find("-composite") != std::string::npos;
+        if (isComposite) {
+            slot.speakerAudio =
+                CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                   static_cast<DWORD>(hm::AUDIO_SECTION_SIZE), nullptr);
+            slot.speakerAudioEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (slot.speakerAudio != nullptr) {
+                slot.speakerView = static_cast<uint8_t*>(
+                    MapViewOfFile(slot.speakerAudio, FILE_MAP_WRITE, 0, 0, hm::AUDIO_SECTION_SIZE));
+                if (slot.speakerView != nullptr) {
+                    std::memset(slot.speakerView, 0, hm::AUDIO_SECTION_SIZE);
+                }
+            }
+        }
         satellite::JsonOut reply;
         reply["ok"] = true;
         reply["index"] = serial;
@@ -1279,8 +1325,14 @@ class FakeHelper {
         reply["outputEvent"] = handleValue(duplicate(slot.outputEvent));
         reply["version"] = handleValue(duplicateReadOnly(slot.version));
         reply["identityTag"] = tagFor(serial);
-        reply["usbip"] = profile.find("-composite") != std::string::npos;
+        reply["usbip"] = isComposite;
         reply["watch"] = handleValue(duplicateReadOnly(slot.watch));
+        if (isComposite && slot.speakerAudio != nullptr && slot.speakerAudioEvent != nullptr) {
+            reply["speakerAudio"] = handleValue(duplicateReadOnly(slot.speakerAudio));
+            reply["speakerAudioEvent"] = handleValue(duplicate(slot.speakerAudioEvent));
+            reply["speakerChannels"] = 2;
+            reply["speakerRateHz"] = 48000;
+        }
         {
             std::lock_guard<std::mutex> lk(liveMtx_);
             live_[serial] = slot;
@@ -1452,6 +1504,7 @@ void runTheServiceOnTheWindowsBackends(LifecycleWatch& watch) {
                 // helper client; the next round's re-PUT plugs it again.
                 putOrRefuse(svc, wl, {pad(0, CONTROLLER_TYPE_DUALSENSE)}, tally);
                 fake.loseDevice(firstPadOf(svc, wl));
+                fake.tickSpeakerAudio();
             },
             FeedbackTick{});
         const int givenUp = fake.lostUnplugs();
@@ -1949,7 +2002,124 @@ void runTheMacPicturePipeline() {
         EXPECT(sink.frames.load(std::memory_order_acquire) >= 12);
     }
 }
+
+void runTheMacSoundPipeline() {
+    using namespace satellite::screen;
+    struct CountingSoundSink final : ISoundSink {
+        std::atomic<uint32_t> blocks{0};
+        void onSound(PcSoundBlock, std::chrono::steady_clock::time_point) noexcept override {
+            blocks.fetch_add(1, std::memory_order_release);
+        }
+        void onSoundFailed(int64_t) noexcept override {}
+    };
+
+    TEST("mac sound law: MacSoundPort probes and runs cleanly without locking AudioWorker");
+    MacSoundPort sound;
+    sound.setChangeCallback([] {});
+    (void)sound.support();
+    CountingSoundSink sink;
+    SoundStart start;
+    start.strategy = SoundStrategy::LoopbackShared;
+    const SoundStartResult res = sound.start(start, sink);
+    if (res.started) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        sound.stop();
+    }
+}
 #endif
+
+#ifdef __linux__
+void runTheLinuxScreenPorts() {
+    using namespace satellite::screen;
+    using namespace satellite::screen::linuxos;
+    struct NullPictureSink final : IPictureSink {
+        std::optional<PictureOrder> takeOrder(bool) noexcept override { return std::nullopt; }
+        void onPicture(const EncodedPicture&) noexcept override {}
+        void onCannot() noexcept override {}
+        void onLeftOut() noexcept override {}
+        void onBlocked(bool) noexcept override {}
+        void onFailed(PictureStage, int64_t) noexcept override {}
+    };
+    struct NullSoundSink final : ISoundSink {
+        void onSound(PcSoundBlock, std::chrono::steady_clock::time_point) noexcept override {}
+        void onSoundFailed(int64_t) noexcept override {}
+    };
+
+    TEST("linux screen law: LinuxPicturePort and LinuxSoundPort probe and run without violating "
+         "ScreenPicture or AudioWorker lock laws");
+    LinuxPicturePort picture([] { return std::string{}; }, [](const std::string&) {});
+    picture.setChangeCallback([] {});
+    (void)picture.support();
+    NullPictureSink picSink;
+    PictureStart picStart;
+    picStart.video.codec = VideoCodec::H264;
+    picStart.video.width = 640;
+    picStart.video.height = 360;
+    picStart.video.fps = 30;
+    if (picture.start(picStart, picSink).started) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        picture.stop();
+    }
+
+    LinuxSoundPort sound;
+    sound.setChangeCallback([] {});
+    (void)sound.support();
+    NullSoundSink sndSink;
+    if (sound.start(sndSink).started) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        sound.stop();
+    }
+}
+#endif
+
+#ifdef _WIN32
+void runTheWindowsScreenPorts() {
+    using namespace satellite::screen;
+    using namespace satellite::screen::win;
+    struct NullPictureSink final : IPictureSink {
+        std::optional<PictureOrder> takeOrder(bool) noexcept override { return std::nullopt; }
+        void onPicture(const EncodedPicture&) noexcept override {}
+        void onCannot() noexcept override {}
+        void onLeftOut() noexcept override {}
+        void onBlocked(bool) noexcept override {}
+        void onFailed(PictureStage, int64_t) noexcept override {}
+    };
+    struct NullSoundSink final : ISoundSink {
+        void onSound(PcSoundBlock, std::chrono::steady_clock::time_point) noexcept override {}
+        void onSoundFailed(int64_t) noexcept override {}
+    };
+
+    TEST("windows screen law: WindowsPicturePort and WasapiSoundPort probe and run without "
+         "violating ScreenPicture or AudioWorker lock laws");
+    WindowsPicturePort picture;
+    picture.setChangeCallback([] {});
+    (void)picture.support();
+    NullPictureSink picSink;
+    PictureStart picStart;
+    picStart.video.codec = VideoCodec::H264;
+    picStart.video.width = 640;
+    picStart.video.height = 360;
+    picStart.video.fps = 30;
+    if (picture.start(picStart, picSink).started) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        picture.stop();
+    }
+
+    WasapiSoundPort sound;
+    sound.setChangeCallback([] {});
+    (void)sound.support();
+    NullSoundSink sndSink;
+    if (sound.start(sndSink).started) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        sound.stop();
+    }
+}
+#endif
+
+void checkTheClientTxLaw(const lockstats::Snapshot& snap) {
+    expectTheRoleTakesNoLock(snap, ThreadRole::ClientTx, "client tx law",
+                             "client tx law: the outbound UDP TX thread takes no lock");
+}
 
 void checkTheAudioWorkerLaw(const lockstats::Snapshot& snap) {
     expectTheRoleTakesNoLock(snap, ThreadRole::AudioWorker, "audio worker law",
@@ -2128,9 +2298,14 @@ int main() {
         runTheCastSender();
 #ifdef __APPLE__
         runTheMacPicturePipeline();
+        runTheMacSoundPipeline();
+#endif
+#ifdef __linux__
+        runTheLinuxScreenPorts();
 #endif
 #ifdef _WIN32
         runTheServiceOnTheWindowsBackends(watch);
+        runTheWindowsScreenPorts();
         runTheTrayOnItsGuiThread();
         timeEndPeriod(1);
 #endif
@@ -2153,6 +2328,7 @@ int main() {
         checkThePointerLaw(snap, calls.mouse);
         checkTheMicLaw(snap, calls.mic);
         checkTheAudioWorkerLaw(snap);
+        checkTheClientTxLaw(snap);
         checkTheScreenLaw(snap);
         checkTheCastLaw(snap);
 #ifdef _WIN32

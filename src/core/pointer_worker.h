@@ -115,6 +115,10 @@ class PointerWorker {
     MouseAllowedFn mouseAllowed_;
     satellite::SpscRing<PointerFrame, POINTER_FRAME_CAPACITY> frames_;
     satellite::MpscQueue<PointerCommand, POINTER_COMMAND_CAPACITY> commands_;
+    // Wait-free overflow flags so post() never spin-yields under service.state
+    // even if the MPSC command ring is momentarily saturated.
+    std::atomic<bool> overflowReleaseAll_{false};
+    std::atomic<bool> overflowRetry_{false};
     satellite::WorkerWake wake_;
     std::atomic<bool> stopping_{false};
     std::atomic<bool> retryPending_{false};

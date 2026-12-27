@@ -226,6 +226,8 @@ struct X11Api {
     using SyncFn = int (*)(XDisplay*, int);
     using FreeFn = int (*)(void*);
     using SetErrorHandlerFn = XErrorHandlerFn (*)(XErrorHandlerFn);
+    using QueryPointerFn = int (*)(XDisplay*, XWindow, XWindow*, XWindow*, int*, int*, int*, int*,
+                                   unsigned int*);
 
     using ShmQueryExtFn = int (*)(XDisplay*);
     using ShmCreateImageFn = XImage* (*)(XDisplay*, XVisual*, unsigned int, int, char*,
@@ -268,6 +270,7 @@ struct X11Api {
     SyncFn sync = nullptr;
     FreeFn xFree = nullptr;
     SetErrorHandlerFn setErrorHandler = nullptr;
+    QueryPointerFn queryPointer = nullptr;
 
     ShmQueryExtFn shmQueryExt = nullptr;
     ShmCreateImageFn shmCreateImage = nullptr;
@@ -316,6 +319,7 @@ struct X11Api {
             libX11.load("XGetImage", getImage) && libX11.load("XPending", pending) &&
             libX11.load("XNextEvent", nextEvent) && libX11.load("XSync", sync) &&
             libX11.load("XFree", xFree) && libX11.load("XSetErrorHandler", setErrorHandler);
+        queryPointer = libX11.loadOptional<QueryPointerFn>("XQueryPointer");
         if (!baseOk) {
             libX11.close();
             return false;
@@ -489,21 +493,30 @@ MonitorRect queryPrimaryMonitor(const X11Api& api, XDisplay* dpy, XWindow root) 
     return out;
 }
 
-void compositeXFixesCursor(uint8_t* frameBgrx, uint32_t stride, const MonitorRect& mon,
-                           const XFixesCursorImage* cursor) noexcept {
-    if (frameBgrx == nullptr || cursor == nullptr || cursor->pixels == nullptr) return;
-    const int baseX = static_cast<int>(cursor->x) - static_cast<int>(cursor->xhot) - mon.x;
-    const int baseY = static_cast<int>(cursor->y) - static_cast<int>(cursor->yhot) - mon.y;
-    for (int cy = 0; cy < static_cast<int>(cursor->height); cy++) {
+struct CachedX11Cursor {
+    uint16_t width = 0U;
+    uint16_t height = 0U;
+    uint16_t xhot = 0U;
+    uint16_t yhot = 0U;
+    unsigned long serial = 0UL;
+    bool valid = false;
+    std::vector<uint32_t> pixels;
+};
+
+void compositeCachedCursor(uint8_t* frameBgrx, uint32_t stride, const MonitorRect& mon,
+                           const CachedX11Cursor& cursor, int curX, int curY) noexcept {
+    if (frameBgrx == nullptr || !cursor.valid || cursor.pixels.empty()) return;
+    const int baseX = curX - static_cast<int>(cursor.xhot) - mon.x;
+    const int baseY = curY - static_cast<int>(cursor.yhot) - mon.y;
+    for (int cy = 0; cy < static_cast<int>(cursor.height); cy++) {
         const int dy = baseY + cy;
         if (dy < 0 || dy >= static_cast<int>(mon.height)) continue;
         uint8_t* const dstRow = frameBgrx + size_t{static_cast<uint32_t>(dy)} * stride;
-        for (int cx = 0; cx < static_cast<int>(cursor->width); cx++) {
+        for (int cx = 0; cx < static_cast<int>(cursor.width); cx++) {
             const int dx = baseX + cx;
             if (dx < 0 || dx >= static_cast<int>(mon.width)) continue;
-            const auto px = static_cast<uint32_t>(
-                cursor->pixels[size_t{static_cast<uint32_t>(cy)} * cursor->width +
-                               static_cast<uint32_t>(cx)]);
+            const uint32_t px = cursor.pixels[size_t{static_cast<uint32_t>(cy)} * cursor.width +
+                                              static_cast<uint32_t>(cx)];
             const uint32_t a = (px >> 24U) & 0xFFU;
             if (a == 0U) continue;
             const uint32_t r = (px >> 16U) & 0xFFU;
@@ -672,9 +685,46 @@ struct X11Capture::Impl {
         uint64_t seq = 0;
         const int xfd = api.connectionNumber(display);
         bool dirty = true; // capture initial frame immediately
-        short lastCursorX = -32768;
-        short lastCursorY = -32768;
-        unsigned long lastCursorSerial = 0;
+        int lastCursorX = -32768;
+        int lastCursorY = -32768;
+        CachedX11Cursor cachedCursor;
+        cachedCursor.pixels.reserve(size_t{64} * size_t{64});
+        bool cursorShapeDirty = useFixes;
+
+        const auto refreshCursorShape = [&]() {
+            if (!useFixes) return;
+            XFixesCursorImage* const cur = api.fixesGetCursorImage(display);
+            if (cur == nullptr) return;
+            lastCursorX = cur->x;
+            lastCursorY = cur->y;
+            if (cur->pixels != nullptr && cur->width > 0U && cur->height > 0U &&
+                (!cachedCursor.valid || cachedCursor.serial != cur->cursorSerial)) {
+                cachedCursor.width = cur->width;
+                cachedCursor.height = cur->height;
+                cachedCursor.xhot = cur->xhot;
+                cachedCursor.yhot = cur->yhot;
+                cachedCursor.serial = cur->cursorSerial;
+                const size_t count = size_t{cur->width} * size_t{cur->height};
+                cachedCursor.pixels.resize(count);
+                for (size_t i = 0U; i < count; ++i) {
+                    cachedCursor.pixels[i] = static_cast<uint32_t>(cur->pixels[i]);
+                }
+                cachedCursor.valid = true;
+            }
+            cursorShapeDirty = false;
+            api.xFree(cur);
+        };
+
+        const auto queryCursorCoords = [&](int& outX, int& outY) -> bool {
+            if (api.queryPointer == nullptr) return false;
+            XWindow rootRet = 0;
+            XWindow childRet = 0;
+            int winX = 0;
+            int winY = 0;
+            unsigned int mask = 0U;
+            return api.queryPointer(display, root, &rootRet, &childRet, &outX, &outY, &winX, &winY,
+                                    &mask) != 0;
+        };
 
         // Install the X11 error handler once for the entire capture session.
         const ScopedX11ErrorTrap sessionErrorTrap(api, display);
@@ -719,14 +769,18 @@ struct X11Capture::Impl {
 
                 if (framePixels != nullptr) {
                     if (useFixes) {
-                        XFixesCursorImage* const cur = api.fixesGetCursorImage(display);
-                        if (cur != nullptr) {
-                            lastCursorX = cur->x;
-                            lastCursorY = cur->y;
-                            lastCursorSerial = cur->cursorSerial;
-                            compositeXFixesCursor(framePixels, frameStride, monitor, cur);
-                            api.xFree(cur);
+                        if (cursorShapeDirty || !cachedCursor.valid) {
+                            refreshCursorShape();
+                        } else {
+                            int qx = lastCursorX;
+                            int qy = lastCursorY;
+                            if (queryCursorCoords(qx, qy)) {
+                                lastCursorX = qx;
+                                lastCursorY = qy;
+                            }
                         }
+                        compositeCachedCursor(framePixels, frameStride, monitor, cachedCursor,
+                                              lastCursorX, lastCursorY);
                     }
                     CapturedFrame frame;
                     frame.width = monitor.width;
@@ -777,6 +831,7 @@ struct X11Capture::Impl {
                     api.damageSubtract(display, damage, 0, 0);
                     dirty = true;
                 } else if (useFixes && ev.type == fixesEventBase) {
+                    cursorShapeDirty = true;
                     dirty = true;
                 } else if (useRandrEvents &&
                            (ev.type == randrEventBase || ev.type == randrEventBase + 1)) {
@@ -787,13 +842,16 @@ struct X11Capture::Impl {
                 handleModeChange();
                 dirty = true;
             } else if (!dirty && prc == 0 && useFixes) {
-                XFixesCursorImage* const cur = api.fixesGetCursorImage(display);
-                if (cur != nullptr) {
-                    if (cur->x != lastCursorX || cur->y != lastCursorY ||
-                        cur->cursorSerial != lastCursorSerial) {
+                if (cursorShapeDirty || !cachedCursor.valid) {
+                    dirty = true;
+                } else {
+                    int qx = lastCursorX;
+                    int qy = lastCursorY;
+                    if (queryCursorCoords(qx, qy) && (qx != lastCursorX || qy != lastCursorY)) {
+                        lastCursorX = qx;
+                        lastCursorY = qy;
                         dirty = true;
                     }
-                    api.xFree(cur);
                 }
             }
         }
@@ -920,11 +978,16 @@ PictureStartResult X11Capture::start(const CaptureCallbacks& callbacks) {
     return res;
 }
 
-void X11Capture::stop() {
+void X11Capture::stopProduction() {
     if (!impl_) return;
     impl_->stopping.store(true, std::memory_order_release);
     impl_->wake();
     if (impl_->thread.joinable()) impl_->thread.join();
+}
+
+void X11Capture::stop() {
+    if (!impl_) return;
+    stopProduction();
     impl_->teardownResources();
     impl_.reset();
 }

@@ -115,6 +115,8 @@ target_include_directories(SatelliteVDisplay PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/../../src
     ${CMAKE_CURRENT_SOURCE_DIR}/../../lib
+)
+target_include_directories(SatelliteVDisplay SYSTEM PRIVATE
     ${WDK_UMDF_INC}
     ${WDK_IDDCX_INC}
     ${_wdk_extra_inc}
@@ -132,8 +134,12 @@ target_compile_definitions(SatelliteVDisplay PRIVATE
     IDDCX_VERSION_MAJOR=1
     IDDCX_VERSION_MINOR=10
 )
+# WDK's WDF_DECLARE_CONTEXT_TYPE_WITH_NAME macro initializes PCHAR ContextName
+# with a string literal, requiring /Zc:strictStrings- under C++20 /permissive-.
+# /external:W0 isolates Microsoft WDK system headers while keeping /W4 /WX on
+# all driver sources.
 target_compile_options(SatelliteVDisplay PRIVATE
-    /W4 /WX /permissive- /GS /guard:cf /Qspectre /sdl
+    /W4 /WX /external:W0 /permissive- /Zc:strictStrings- /GS /guard:cf /Qspectre /sdl
 )
 target_link_directories(SatelliteVDisplay PRIVATE
     ${WDK_UMDF_LIB}

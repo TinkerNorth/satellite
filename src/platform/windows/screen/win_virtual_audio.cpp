@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "platform/windows/screen/win_virtual_audio.h"
 
-#include <nlohmann/json.hpp>
+#include "core/json.h"
 
 #include <algorithm>
 #include <cctype>
@@ -14,7 +14,6 @@
 
 #include <cfgmgr32.h>
 #include <propsys.h>
-#include <shlobj.h>
 
 #include <cwchar>
 #endif
@@ -139,7 +138,7 @@ MuteGuardState LoopbackContinuityProbe::onPostMuteBlock(std::span<const float> i
 }
 
 std::string serializeAudioStateJournal(const AudioStateJournal& journal) {
-    nlohmann::json j = {
+    satellite::JsonOut j = {
         {"version", journal.version},
         {"active", journal.active},
         {"ownerPid", journal.ownerPid},
@@ -149,14 +148,13 @@ std::string serializeAudioStateJournal(const AudioStateJournal& journal) {
         {"mutedEndpointId", journal.mutedEndpointId},
         {"mutedBySatellite", journal.mutedBySatellite},
     };
-    return j.dump(2);
+    return satellite::jsonDumpPretty(j, 2);
 }
 
 bool parseAudioStateJournal(std::string_view jsonText, AudioStateJournal& out) {
     out = {};
-    const nlohmann::json j =
-        nlohmann::json::parse(jsonText.begin(), jsonText.end(), nullptr, false);
-    if (j.is_discarded() || !j.is_object()) return false;
+    satellite::Json j;
+    if (!satellite::jsonParse(std::string(jsonText), j) || !j.is_object()) return false;
     out.version = j.value("version", 1U);
     out.active = j.value("active", false);
     out.ownerPid = j.value("ownerPid", 0ULL);
@@ -324,11 +322,10 @@ bool isOurGamepadEndpoint(IMMDevice* device, std::vector<std::string>& outHardwa
 } // namespace
 
 std::wstring WinVirtualAudioManager::journalPath() {
-    PWSTR localAppData = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localAppData)) &&
-        localAppData != nullptr) {
-        std::wstring dir(localAppData);
-        CoTaskMemFree(localAppData);
+    wchar_t base[MAX_PATH]{};
+    const DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+    if (len > 0U && len < MAX_PATH) {
+        std::wstring dir(base, len);
         dir += L"\\TinkerNorth";
         CreateDirectoryW(dir.c_str(), nullptr);
         dir += L"\\Satellite";

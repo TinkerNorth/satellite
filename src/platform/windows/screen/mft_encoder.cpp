@@ -185,8 +185,15 @@ class MftEncoder::AsyncEventPump final : public IMFAsyncCallback {
     HRESULT STDMETHODCALLTYPE Invoke(IMFAsyncResult* pAsyncResult) override {
         if (stopped_.load(std::memory_order_acquire)) return S_OK;
         inFlight_.fetch_add(1, std::memory_order_seq_cst);
+        if (stopped_.load(std::memory_order_seq_cst)) {
+            if (inFlight_.fetch_sub(1, std::memory_order_seq_cst) == 1 &&
+                drainedEvent_ != nullptr) {
+                SetEvent(drainedEvent_);
+            }
+            return S_OK;
+        }
         IMFMediaEventGenerator* const localGen = gen_.get();
-        if (stopped_.load(std::memory_order_seq_cst) || localGen == nullptr) {
+        if (localGen == nullptr) {
             if (inFlight_.fetch_sub(1, std::memory_order_seq_cst) == 1 &&
                 stopped_.load(std::memory_order_seq_cst) && drainedEvent_ != nullptr) {
                 SetEvent(drainedEvent_);
@@ -803,6 +810,10 @@ bool MftEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
         }
     }
 
+    const size_t reserveBytes =
+        std::max<size_t>(static_cast<size_t>(width_) * height_ * 2U, size_t{2} * 1024U * 1024U);
+    rawOutBuf_.reserve(reserveBytes);
+    sanitizedBuf_.reserve(reserveBytes);
     hasUploadedCpuFrame_ = false;
     return true;
 }

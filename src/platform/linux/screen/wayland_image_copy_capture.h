@@ -49,6 +49,7 @@ class WaylandImageCopyCapture final : public ILinuxCapture {
     LinuxCapturePath activeCapturePath() const noexcept;
 
     PictureStartResult start(const CaptureCallbacks& callbacks) override;
+    void stopProduction() override;
     void stop() override;
 
   private:

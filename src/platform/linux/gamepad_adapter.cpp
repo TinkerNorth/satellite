@@ -161,6 +161,9 @@ GamepadAdapter::~GamepadAdapter() {
 bool GamepadAdapter::ensureBusOpen() {
     // "Bus" here is just the uinput node; per-device fds open per plugin.
     if (::access("/dev/uinput", W_OK) != 0) return false;
+    // Pre-open the relative-pointer uinput node on cold open so submitRelativeMouse()
+    // on ThreadRole::Pointer never invokes open("/dev/uinput") + UI_DEV_CREATE.
+    if (relMouseFd_ < 0) relMouseFd_ = openRelMouseUinputDevice();
     busOpen_.store(true, std::memory_order_release);
     return true;
 }
@@ -716,8 +719,7 @@ bool GamepadAdapter::submitTouchpad(uint32_t serial, const TouchpadReport& repor
 }
 
 bool GamepadAdapter::submitRelativeMouse(int dx, int dy, const MouseButtons& buttons, int wheelV) {
-    // Pointer node is host-global, created lazily by the first sample.
-    if (relMouseFd_ < 0) relMouseFd_ = openRelMouseUinputDevice();
+    // Pointer node is pre-opened on cold ensureBusOpen() (never lazily opened on Pointer).
     if (relMouseFd_ < 0) return false;
     const int fd = relMouseFd_;
 

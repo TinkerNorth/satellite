@@ -2054,6 +2054,10 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     if(WIN32)
         add_executable(test_lock_laws
             ${SATELLITE_LOCK_LAW_SOURCES}
+            ${SATELLITE_WIN_PICTURE_SOURCES}
+            src/platform/windows/screen/win_pcm_convert.cpp
+            src/platform/windows/screen/win_virtual_audio.cpp
+            src/platform/windows/screen/wasapi_sound.cpp
             src/platform/windows/hidmaestro_adapter.cpp
             src/platform/windows/hidmaestro_wire.cpp
             src/platform/windows/hidmaestro_audio_wire.cpp
@@ -2068,9 +2072,16 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             ${CMAKE_CURRENT_SOURCE_DIR}/lib
             ${CMAKE_CURRENT_SOURCE_DIR}/vigem/include
         )
+        satellite_link_win_picture(test_lock_laws)
         target_compile_definitions(test_lock_laws PRIVATE _WIN32_WINNT=0x0A00)
         target_link_libraries(test_lock_laws PRIVATE
             satellite_test_lockstats_shared
+            mfuuid
+            runtimeobject
+            oleaut32
+            cfgmgr32
+            propsys
+            uuid
             ws2_32
             user32
             shell32
@@ -2117,16 +2128,20 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             target_sources(test_lock_laws PRIVATE
                 src/platform/macos/screen/mac_display_topology.mm
                 src/platform/macos/screen/mac_picture_port.mm
+                src/platform/macos/screen/mac_sound_port.mm
                 src/platform/macos/screen/mac_vdisplay.mm
             )
             set_source_files_properties(
                 src/platform/macos/screen/mac_display_topology.mm
                 src/platform/macos/screen/mac_picture_port.mm
+                src/platform/macos/screen/mac_sound_port.mm
                 src/platform/macos/screen/mac_vdisplay.mm
                 PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
             )
             target_link_libraries(test_lock_laws PRIVATE
                 "-framework AppKit"
+                "-framework AudioToolbox"
+                "-framework CoreAudio"
                 "-framework Foundation"
                 "-framework CoreFoundation"
                 "-framework ScreenCaptureKit"
@@ -2135,6 +2150,11 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
                 "-framework CoreVideo"
                 "-framework CoreGraphics"
             )
+        elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            target_sources(test_lock_laws PRIVATE
+                ${SATELLITE_LINUX_SCREEN_SOURCES}
+            )
+            target_link_libraries(test_lock_laws PRIVATE ${CMAKE_DL_LIBS})
         endif()
         target_include_directories(test_lock_laws PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src

@@ -399,34 +399,36 @@ class EndpointNotificationClient final : public IMMNotificationClient {
         return E_NOINTERFACE;
     }
 
-    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR /*pwstrDeviceId*/,
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR pwstrDeviceId,
                                                    DWORD /*dwNewState*/) override {
-        owner_.onEndpointNotification(true);
+        owner_.onEndpointNotification(true, pwstrDeviceId, false);
         return S_OK;
     }
 
-    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR /*pwstrDeviceId*/) override {
-        owner_.onEndpointNotification(false);
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR pwstrDeviceId) override {
+        owner_.onEndpointNotification(false, pwstrDeviceId, false);
         return S_OK;
     }
 
-    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR /*pwstrDeviceId*/) override {
-        owner_.onEndpointNotification(true);
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR pwstrDeviceId) override {
+        owner_.onEndpointNotification(true, pwstrDeviceId, false);
         return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role,
-                                                     LPCWSTR /*pwstrDefaultDeviceId*/) override {
-        if (flow == eRender && role == eConsole) owner_.onEndpointNotification(true);
+                                                     LPCWSTR pwstrDefaultDeviceId) override {
+        if (flow == eRender && role == eConsole) {
+            owner_.onEndpointNotification(true, pwstrDefaultDeviceId, true);
+        }
         return S_OK;
     }
 
-    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR /*pwstrDeviceId*/,
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR pwstrDeviceId,
                                                      const PROPERTYKEY key) override {
         if (samePropertyKey(key, kPkeyDeviceFriendlyName)) {
-            owner_.onEndpointNotification(false);
+            owner_.onEndpointNotification(false, pwstrDeviceId, false);
         } else if (samePropertyKey(key, kPkeyAudioEngineDeviceFormat)) {
-            owner_.onEndpointNotification(true);
+            owner_.onEndpointNotification(true, pwstrDeviceId, false);
         }
         return S_OK;
     }
@@ -567,11 +569,26 @@ WinSoundProbeInfo WasapiSoundPort::probeInfo() const {
     return lastProbe_;
 }
 
-void WasapiSoundPort::onEndpointNotification(bool defaultOrFormatChanged) {
+void WasapiSoundPort::onEndpointNotification(bool defaultOrFormatChanged, LPCWSTR deviceId,
+                                             bool isDefaultDeviceEvent) {
+    bool shouldWakeReopen = defaultOrFormatChanged;
+    if (shouldWakeReopen && !isDefaultDeviceEvent && deviceId != nullptr) {
+        // Filter unrelated endpoint state/format notifications so AudioWorker
+        // only wakes when the active capture endpoint is affected.
+        std::string activeId;
+        {
+            std::lock_guard<std::mutex> lock(probeMtx_);
+            activeId = activeEndpointId_;
+        }
+        if (!activeId.empty() &&
+            !satellite::audioguard::deviceIdsEqual(wideToUtf8(deviceId), activeId)) {
+            shouldWakeReopen = false;
+        }
+    }
     std::function<void()> cb;
     {
         std::lock_guard<std::mutex> lock(callbackMtx_);
-        if (defaultOrFormatChanged && reopenEvent_ != nullptr) SetEvent(reopenEvent_);
+        if (shouldWakeReopen && reopenEvent_ != nullptr) SetEvent(reopenEvent_);
         cb = onChanged_;
     }
     if (cb) cb();
@@ -584,7 +601,7 @@ void WasapiSoundPort::setChangeCallback(std::function<void()> changed) {
     }
     if (onChanged_) {
         startNotifyWatcher();
-    } else {
+    } else if (!captureThread_.joinable()) {
         stopNotifyWatcher();
     }
 }
@@ -592,16 +609,32 @@ void WasapiSoundPort::setChangeCallback(std::function<void()> changed) {
 void WasapiSoundPort::startNotifyWatcher() {
     if (notifyThread_.joinable()) return;
     notifyStopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (notifyStopEvent_ == nullptr) return;
+    bgTaskEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (notifyStopEvent_ == nullptr || bgTaskEvent_ == nullptr) {
+        if (notifyStopEvent_ != nullptr) {
+            CloseHandle(notifyStopEvent_);
+            notifyStopEvent_ = nullptr;
+        }
+        if (bgTaskEvent_ != nullptr) {
+            CloseHandle(bgTaskEvent_);
+            bgTaskEvent_ = nullptr;
+        }
+        return;
+    }
     notifyThread_ = std::thread([this] { notifyWatcherLoop(); });
 }
 
 void WasapiSoundPort::stopNotifyWatcher() {
     if (notifyStopEvent_ != nullptr) SetEvent(notifyStopEvent_);
+    if (bgTaskEvent_ != nullptr) SetEvent(bgTaskEvent_);
     if (notifyThread_.joinable()) notifyThread_.join();
     if (notifyStopEvent_ != nullptr) {
         CloseHandle(notifyStopEvent_);
         notifyStopEvent_ = nullptr;
+    }
+    if (bgTaskEvent_ != nullptr) {
+        CloseHandle(bgTaskEvent_);
+        bgTaskEvent_ = nullptr;
     }
 }
 
@@ -614,12 +647,56 @@ void WasapiSoundPort::notifyWatcherLoop() {
     IMMDeviceEnumerator* enumerator = createDeviceEnumerator(hr);
     if (enumerator == nullptr) return;
 
+    win::WinVirtualAudioManager bgVirtualAudio;
     auto* client = new EndpointNotificationClient(*this);
     const HRESULT regHr = enumerator->RegisterEndpointNotificationCallback(client);
-    if (SUCCEEDED(regHr)) {
-        WaitForSingleObject(notifyStopEvent_, INFINITE);
-        enumerator->UnregisterEndpointNotificationCallback(client);
+    const HANDLE waits[2] = {notifyStopEvent_, bgTaskEvent_};
+    while (true) {
+        const DWORD waitRes = WaitForMultipleObjects(2U, waits, FALSE, INFINITE);
+        if (waitRes == WAIT_OBJECT_0 || waitRes == WAIT_FAILED) break;
+
+        if (bgArmMute_.exchange(false, std::memory_order_acq_rel)) {
+            std::string epId;
+            {
+                std::lock_guard<std::mutex> lock(probeMtx_);
+                epId = activeEndpointId_;
+            }
+            bool armed = false;
+            if (!epId.empty()) {
+                IMMDevice* epDev = nullptr;
+                if (SUCCEEDED(enumerator->GetDevice(utf8ToWide(epId).c_str(), &epDev)) &&
+                    epDev != nullptr) {
+                    std::string muteErr;
+                    armed = bgVirtualAudio.muteEndpointWithJournal(epDev, epId, muteErr);
+                    epDev->Release();
+                }
+            }
+            if (armed) {
+                const auto nowUs =
+                    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                              SteadyClock::now().time_since_epoch())
+                                              .count());
+                muteArmedUs_.store(nowUs > 0ULL ? nowUs : 1ULL, std::memory_order_release);
+            } else {
+                muteArmFailed_.store(true, std::memory_order_release);
+            }
+        }
+
+        if (bgUnmute_.exchange(false, std::memory_order_acq_rel)) {
+            bgVirtualAudio.unmuteEndpoint(enumerator);
+        }
+
+        if (bgNotifyChanged_.exchange(false, std::memory_order_acq_rel)) {
+            std::function<void()> cb;
+            {
+                std::lock_guard<std::mutex> lock(callbackMtx_);
+                cb = onChanged_;
+            }
+            if (cb) cb();
+        }
     }
+    bgVirtualAudio.unmuteEndpoint(enumerator);
+    if (SUCCEEDED(regHr)) { enumerator->UnregisterEndpointNotificationCallback(client); }
     client->Release();
     enumerator->Release();
 }
@@ -722,6 +799,12 @@ SoundStartResult WasapiSoundPort::start(const SoundStart& what, ISoundSink& sink
         win::WinVirtualAudioManager::recoverDirtyJournalOnStartup();
     }
     stop();
+    startNotifyWatcher();
+    bgArmMute_.store(false, std::memory_order_release);
+    bgUnmute_.store(false, std::memory_order_release);
+    bgNotifyChanged_.store(false, std::memory_order_release);
+    muteArmedUs_.store(0ULL, std::memory_order_release);
+    muteArmFailed_.store(false, std::memory_order_release);
     stopping_.store(false, std::memory_order_seq_cst);
     captureStopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HANDLE createdReopen = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -759,6 +842,13 @@ void WasapiSoundPort::stopCapture() {
     stopping_.store(true, std::memory_order_seq_cst);
     if (captureStopEvent_ != nullptr) SetEvent(captureStopEvent_);
     if (captureThread_.joinable()) captureThread_.join();
+    // Ensure any Tier-B mute applied by the Background watcher is cleanly unmuted.
+    bgUnmute_.store(true, std::memory_order_release);
+    if (bgTaskEvent_ != nullptr) SetEvent(bgTaskEvent_);
+    {
+        std::lock_guard<std::mutex> lock(probeMtx_);
+        activeEndpointId_.clear();
+    }
     if (captureStopEvent_ != nullptr) {
         CloseHandle(captureStopEvent_);
         captureStopEvent_ = nullptr;
@@ -1003,10 +1093,16 @@ void WasapiSoundPort::captureLoop(const SoundStart& what, ISoundSink& sink,
         }
 
         consecutiveOpenFailures = 0;
+        {
+            std::lock_guard<std::mutex> lock(probeMtx_);
+            activeEndpointId_ = active.endpointId;
+        }
         activePeriodMs_.store(active.periodMs, std::memory_order_release);
         const bool tierBMuteGuard = wantSilentSpeakers && !usingDedicatedVirtualSink &&
                                     !muteBreaksLoopback_.load(std::memory_order_acquire);
         continuityProbe.reset();
+        muteArmedUs_.store(0ULL, std::memory_order_release);
+        muteArmFailed_.store(false, std::memory_order_release);
         if (tierBMuteGuard) {
             continuityProbe.beginObserving();
             activeStrategy_.store(SoundStrategy::VirtualSink, std::memory_order_release);
@@ -1018,7 +1114,7 @@ void WasapiSoundPort::captureLoop(const SoundStart& what, ISoundSink& sink,
         ResetEvent(audioEvent);
         finishHandshake({true, SoundReason::None, {}, 0});
 
-        // Hot capture loop: zero locks, zero heap allocations, zero logging.
+        // Hot capture loop: zero locks, zero COM mute/journal disk I/O, zero allocations.
         bool needReopen = false;
         while (!stopping_.load(std::memory_order_acquire) && !needReopen) {
             DWORD waitRes = WAIT_TIMEOUT;
@@ -1118,29 +1214,29 @@ void WasapiSoundPort::captureLoop(const SoundStart& what, ISoundSink& sink,
                 active.captureClient->ReleaseBuffer(numFrames);
             }
 
-            // Cold one-shot transitions for Tier-B verified-loopback mute guard.
+            // Offload Tier-B verified-loopback mute/unmute + disk journal I/O and
+            // change notifications onto notifyWatcherLoop (ThreadRole::Background)
+            // so AudioWorker acquires zero locks and never touches disk/COM mute.
             if (guardedSink.takeShouldArmMute()) {
-                std::string muteErr;
-                if (virtualAudio.muteEndpointWithJournal(active.device, active.endpointId,
-                                                         muteErr)) {
-                    const auto nowUs =
-                        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                                                  SteadyClock::now().time_since_epoch())
-                                                  .count());
-                    continuityProbe.armMuteVerification(nowUs);
-                } else {
-                    continuityProbe.reset();
-                    activeStrategy_.store(SoundStrategy::LoopbackShared, std::memory_order_release);
-                }
+                bgArmMute_.store(true, std::memory_order_release);
+                if (bgTaskEvent_ != nullptr) SetEvent(bgTaskEvent_);
+            }
+            const uint64_t armedUs = muteArmedUs_.exchange(0ULL, std::memory_order_acq_rel);
+            if (armedUs != 0ULL) { continuityProbe.armMuteVerification(armedUs); }
+            if (muteArmFailed_.exchange(false, std::memory_order_acq_rel)) {
+                continuityProbe.reset();
+                activeStrategy_.store(SoundStrategy::LoopbackShared, std::memory_order_release);
             }
             if (guardedSink.takeShouldRollbackMute()) {
-                virtualAudio.unmuteEndpoint(enumerator);
                 muteBreaksLoopback_.store(true, std::memory_order_release);
                 activeStrategy_.store(SoundStrategy::LoopbackShared, std::memory_order_release);
-                onEndpointNotification(false);
+                bgUnmute_.store(true, std::memory_order_release);
+                bgNotifyChanged_.store(true, std::memory_order_release);
+                if (bgTaskEvent_ != nullptr) SetEvent(bgTaskEvent_);
             }
         }
-        virtualAudio.unmuteEndpoint(enumerator);
+        bgUnmute_.store(true, std::memory_order_release);
+        if (bgTaskEvent_ != nullptr) SetEvent(bgTaskEvent_);
         active.close();
         pipeline.reset();
     }

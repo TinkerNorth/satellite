@@ -42,16 +42,19 @@ class SessionService {
     SessionService(IGamepadPort& backend, IClientPort& client, ILogPort& log,
                    KeyDeriver keyDeriver = {}, IAudioCodecFactory* audioCodecs = nullptr,
                    ProcessBarrierFn processBarrier = nullptr);
+    ~SessionService();
+    SessionService(const SessionService&) = delete;
+    SessionService& operator=(const SessionService&) = delete;
 
-    // The host's per-direction controller-audio gates, read per frame so the
-    // dashboard toggle reaches a live stream rather than the next replug.
-    // Wired once at startup and never reassigned afterwards, exactly like
-    // keyDeriver/audioCodecs -- reads take no lock. Absent means both directions on:
-    // unlike `controllerAudio`, which can install a kernel driver and so
-    // defaults off when nobody answers, these are a routing preference and the
-    // safe answer is the documented behaviour.
-    using AudioPolicyFn = std::function<ControllerAudioPolicy()>;
-    void setAudioPolicy(AudioPolicyFn fn);
+    // The host's per-direction controller-audio gates, stored in a lock-free
+    // atomic bitmask so Receive and AudioWorker read them in one atomic byte
+    // load (zero std::function indirection). A plain function pointer source
+    // (such as audioPolicyFromConfig) can also be wired once at startup and
+    // synced into the atomic bitmask via notifyAudioPolicyChanged() / cold ticks.
+    using AudioPolicyFn = ControllerAudioPolicy (*)();
+    void setAudioPolicy(AudioPolicyFn fn) noexcept;
+    void setAudioPolicy(ControllerAudioPolicy policy) noexcept;
+    void notifyAudioPolicyChanged() noexcept;
 
     // Lock-free host mouse-control policy (read on receive and pointer threads
     // via a plain function pointer into ConfigStore's atomic flag).
@@ -462,8 +465,16 @@ class SessionService {
     KeyDeriver keyDeriver_;
     // Non-owning; null when this build has no codec (see the constructor).
     IAudioCodecFactory* audioCodecs_ = nullptr;
-    AudioPolicyFn audioPolicy_;
-    ControllerAudioPolicy audioPolicy() const;
+    static constexpr uint8_t AUDIO_POLICY_MIC_BIT = 0x01U;
+    static constexpr uint8_t AUDIO_POLICY_SPEAKER_BIT = 0x02U;
+    static constexpr uint8_t AUDIO_POLICY_HAPTICS_BIT = 0x04U;
+    static constexpr uint8_t AUDIO_POLICY_ALL_BITS =
+        static_cast<uint8_t>(static_cast<unsigned>(AUDIO_POLICY_MIC_BIT) |
+                             static_cast<unsigned>(AUDIO_POLICY_SPEAKER_BIT) |
+                             static_cast<unsigned>(AUDIO_POLICY_HAPTICS_BIT));
+    std::atomic<uint8_t> audioPolicyBits_{AUDIO_POLICY_ALL_BITS};
+    std::atomic<AudioPolicyFn> audioPolicySource_{nullptr};
+    ControllerAudioPolicy audioPolicy() const noexcept;
     std::atomic<bool> allowMouseControl_{true};
     std::atomic<MousePolicyFn> mousePolicy_{nullptr};
     std::atomic<bool> lastMouseAllowed_{true};
@@ -534,23 +545,31 @@ class SessionService {
     void notifySessionWake();
     void notifyBackendFailure();
     std::array<std::atomic<uint32_t>, MAX_BACKEND_CONTROLLERS + 1> hidMotors_{};
-    // Per-serial lock-free rumble/haptic mixing mailbox so AudioWorker's
-    // reduceHapticWindow never takes service.state (mtx_).
+    // Per-serial lock-free rumble/haptic mixing & TX serialization mailbox.
+    // - hapticPacked packs [31:0] = motors (strong|weak<<16) and [63:32] = expiresRelMs
+    //   (0 = inactive/expired) in a single 64-bit atomic (zero torn reads).
+    // - lastSentPacked packs [31:0] = motors and [63:32] = expiresRelMs
+    //   (0 = unsent, 0xFFFFFFFF = infinite durationMs == 0).
+    // - txState serializes TX emission across AudioWorker and BackendWorker/Maintenance
+    //   via wait-free try-claim + drain (zero locks, zero spinning, causal TX order).
     struct alignas(64) RumbleHotState {
         std::atomic<uint32_t> gen{0};
         std::atomic<uint32_t> hidLevel{0};
-        std::atomic<uint32_t> hapticLevel{0};
-        std::atomic<uint32_t> lastSentLevel{0};
-        std::atomic<int64_t> hapticExpiresTicks{0};
-        std::atomic<int64_t> hapticSentTicks{0};
-        std::atomic<int64_t> lastSentExpiresTicks{0};
-        std::atomic<bool> lastSentValid{false};
-        std::array<uint8_t, 64U - (4U * sizeof(std::atomic<uint32_t>)) -
-                                (3U * sizeof(std::atomic<int64_t>)) - sizeof(std::atomic<bool>)>
+        std::atomic<uint64_t> hapticPacked{0};
+        std::atomic<uint64_t> lastSentPacked{0};
+        std::atomic<uint32_t> hapticSentMs{0};
+        std::atomic<uint32_t> lastSentMs{0};
+        std::atomic<uint32_t> txState{0};
+        std::array<uint8_t, 64U - (5U * sizeof(std::atomic<uint32_t>)) -
+                                (2U * sizeof(std::atomic<uint64_t>))>
             pad_{};
     };
     static_assert(sizeof(RumbleHotState) == 64U);
     std::array<RumbleHotState, MAX_BACKEND_CONTROLLERS + 1> rumbleHot_{};
+    uint32_t hotMs(std::chrono::steady_clock::time_point now) const noexcept;
+    template <typename EmitFn>
+    bool drainRumbleTx(RumbleHotState& st, uint32_t gen, bool fromHid, uint16_t requestedDurationMs,
+                       bool force, EmitFn&& emit);
 #ifdef SATELLITE_BUILD_TESTS
     std::atomic<std::thread::id> rxOwnerForTest_{};
     std::atomic<uint64_t> foreignRxWrites_{0};
@@ -589,6 +608,9 @@ class SessionService {
         bool waits = false;
         bool busDown = false;
         bool plugged = false;
+        bool addedMicCap = false;
+        bool addedSpeakerCap = false;
+        bool addedHapticCap = false;
     };
     struct RetiredSerial {
         uint32_t serial = 0;
@@ -651,6 +673,12 @@ class SessionService {
     void reduceHapticWindow(uint32_t serial, uint32_t gen, const int16_t* frame);
     std::array<AudioLane, MAX_BACKEND_CONTROLLERS + 1> speakerLanes_{};
     std::array<AudioLane, MAX_BACKEND_CONTROLLERS + 1> hapticLanes_{};
+    // Cold-staged Opus encoders pre-allocated on Topology plug/update so
+    // AudioWorker never heap-allocates an Opus encoder on the first packet.
+    std::array<std::atomic<IAudioEncoder*>, MAX_BACKEND_CONTROLLERS + 1> stagedSpeakerEnc_{};
+    std::array<std::atomic<IAudioEncoder*>, MAX_BACKEND_CONTROLLERS + 1> stagedHapticEnc_{};
+    void stageAudioCodecsForSerial(uint32_t serial, bool mic, bool speaker, bool haptic);
+    void clearStagedAudioCodecsForSerial(uint32_t serial) noexcept;
 
     // Helpers below assume the caller holds mtx_.
     // Backend serial to its owning connection + ACTIVE controller; false when

@@ -98,6 +98,9 @@ class LinuxPicturePort final : public IPicturePort {
     ILinuxCapture* activeCapture_ = nullptr;
     std::unique_ptr<ILinuxVideoEncoder> activeEncoder_;
     std::thread encodeThread_;
+    satellite::TimedWake blankWake_;
+    std::atomic<bool> blankTrigger_{false};
+    std::atomic<bool> blankStop_{false};
     std::thread blankThread_;
 };
 

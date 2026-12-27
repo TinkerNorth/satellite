@@ -5,17 +5,18 @@
 #include "core/screen/display_strategy_policy.h"
 
 #include <fcntl.h>
+#include <pwd.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cmath>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -31,9 +32,15 @@ int64_t unixNowMs() noexcept {
         .count();
 }
 
-std::string envStr(const char* name) {
-    const char* const raw = std::getenv(name);
-    return raw != nullptr ? std::string(raw) : std::string();
+std::string trustedStateHomeDir() {
+    struct passwd pw{};
+    struct passwd* result = nullptr;
+    std::array<char, 4096> buf{};
+    if (::getpwuid_r(::getuid(), &pw, buf.data(), buf.size(), &result) == 0 && result != nullptr &&
+        result->pw_dir != nullptr && result->pw_dir[0] == '/') {
+        return std::string(result->pw_dir) + "/.local/state";
+    }
+    return "/tmp";
 }
 
 bool isVirtualOutputName(std::string_view name, std::string_view activeVirtualName) noexcept {
@@ -229,14 +236,16 @@ descriptorsFromLinuxOutputs(const std::vector<JournalDisplayOutput>& outputs,
 }
 
 bool atomicWritePosixFile(const std::string& path, std::string_view content) {
-    if (path.empty()) return false;
+    if (path.empty() || path.front() != '/' || path.find("..") != std::string::npos) return false;
     std::error_code ec;
     const std::filesystem::path target(path);
     const std::filesystem::path parent = target.parent_path();
     if (!parent.empty()) { std::filesystem::create_directories(parent, ec); }
 
     const std::string tmpPath = path + ".tmp";
-    const int fd = ::open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (tmpPath.find("..") != std::string::npos) return false;
+    const int fd =
+        ::open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return false;
 
     size_t written = 0U;
@@ -275,6 +284,7 @@ bool atomicWritePosixFile(const std::string& path, std::string_view content) {
 
 bool readPosixFile(const std::string& path, std::string& outContent) {
     outContent.clear();
+    if (path.empty() || path.front() != '/' || path.find("..") != std::string::npos) return false;
     std::ifstream f(path, std::ios::binary);
     if (!f.is_open()) return false;
     std::ostringstream oss;
@@ -284,16 +294,7 @@ bool readPosixFile(const std::string& path, std::string& outContent) {
 }
 
 std::string defaultLinuxTopologyJournalPath() {
-    std::string stateHome = envStr("XDG_STATE_HOME");
-    if (stateHome.empty()) {
-        const std::string home = envStr("HOME");
-        if (!home.empty()) {
-            stateHome = home + "/.local/state";
-        } else {
-            stateHome = "/tmp";
-        }
-    }
-    return stateHome + "/satellite/display_topology_journal.json";
+    return trustedStateHomeDir() + "/satellite/display_topology_journal.json";
 }
 
 LinuxDisplayTopologyPort::LinuxDisplayTopologyPort(

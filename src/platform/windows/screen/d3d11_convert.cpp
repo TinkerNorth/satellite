@@ -512,6 +512,7 @@ bool D3D11Converter::initialize(ID3D11Device* device, ID3D11DeviceContext* conte
         return false;
     }
 
+    cursorScratch_.reserve(size_t{256} * size_t{256} * size_t{4});
     if (!createOutputTargets(errorDetail, errorCode)) {
         shutdown();
         return false;
@@ -648,34 +649,38 @@ bool D3D11Converter::updateCursorShape(CursorShapeKind kind, uint32_t width, uin
         }
     }
 
-    if (!cursorTex_ || cursorTexW_ != width || cursorTexH_ != logicalH) {
+    if (!cursorTex_ || width > cursorTexW_ || logicalH > cursorTexH_) {
+        const uint32_t allocW = std::max(width, 256U);
+        const uint32_t allocH = std::max(logicalH, 256U);
         cursorTex_.reset();
         cursorSrv_.reset();
         D3D11_TEXTURE2D_DESC desc{};
-        desc.Width = width;
-        desc.Height = logicalH;
+        desc.Width = allocW;
+        desc.Height = allocH;
         desc.MipLevels = 1U;
         desc.ArraySize = 1U;
         desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         desc.SampleDesc.Count = 1U;
         desc.Usage = D3D11_USAGE_DEFAULT;
         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        D3D11_SUBRESOURCE_DATA init{};
-        init.pSysMem = cursorScratch_.data();
-        init.SysMemPitch = width * 4U;
-        if (FAILED(device_->CreateTexture2D(&desc, &init, cursorTex_.put()))) return false;
+        if (FAILED(device_->CreateTexture2D(&desc, nullptr, cursorTex_.put()))) return false;
         if (FAILED(
                 device_->CreateShaderResourceView(cursorTex_.get(), nullptr, cursorSrv_.put()))) {
             cursorTex_.reset();
             return false;
         }
-        cursorTexW_ = width;
-        cursorTexH_ = logicalH;
-        return true;
+        cursorTexW_ = allocW;
+        cursorTexH_ = allocH;
     }
 
-    context_->UpdateSubresource(cursorTex_.get(), 0U, nullptr, cursorScratch_.data(), width * 4U,
-                                0U);
+    D3D11_BOX box{};
+    box.left = 0U;
+    box.top = 0U;
+    box.front = 0U;
+    box.right = width;
+    box.bottom = logicalH;
+    box.back = 1U;
+    context_->UpdateSubresource(cursorTex_.get(), 0U, &box, cursorScratch_.data(), width * 4U, 0U);
     return true;
 }
 

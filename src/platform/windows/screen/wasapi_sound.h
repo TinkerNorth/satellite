@@ -51,7 +51,8 @@ class WasapiSoundPort final : public ISoundPort {
     WinSoundProbeInfo probeInfo() const;
 
     // Called from the IMMNotificationClient implementation.
-    void onEndpointNotification(bool defaultOrFormatChanged);
+    void onEndpointNotification(bool defaultOrFormatChanged, LPCWSTR deviceId = nullptr,
+                                bool isDefaultDeviceEvent = false);
 
   private:
     struct StartHandshake {
@@ -75,8 +76,15 @@ class WasapiSoundPort final : public ISoundPort {
 
     mutable std::mutex probeMtx_;
     WinSoundProbeInfo lastProbe_;
+    std::string activeEndpointId_;
 
     HANDLE notifyStopEvent_ = nullptr;
+    HANDLE bgTaskEvent_ = nullptr;
+    std::atomic<bool> bgArmMute_{false};
+    std::atomic<bool> bgUnmute_{false};
+    std::atomic<bool> bgNotifyChanged_{false};
+    std::atomic<uint64_t> muteArmedUs_{0ULL};
+    std::atomic<bool> muteArmFailed_{false};
     std::thread notifyThread_;
 
     HANDLE captureStopEvent_ = nullptr;

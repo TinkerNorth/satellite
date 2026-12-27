@@ -8,9 +8,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
-#include <cstdlib>
 #include <ctime>
 #include <string_view>
 #include <thread>
@@ -19,26 +19,18 @@ namespace satellite::screen::linuxos {
 
 namespace {
 
-std::string findExecutableInPath(const char* name) {
-    if (name == nullptr || name[0] == '\0') return {};
-    const char* const pathEnv = std::getenv("PATH");
-    if (pathEnv == nullptr || pathEnv[0] == '\0') return {};
-
-    std::string_view remaining(pathEnv);
-    while (!remaining.empty()) {
-        const size_t colon = remaining.find(':');
-        const std::string_view dir =
-            (colon == std::string_view::npos) ? remaining : remaining.substr(0U, colon);
-        if (!dir.empty()) {
-            std::string candidate(dir);
-            if (candidate.back() != '/') candidate.push_back('/');
-            candidate += name;
-            if (::access(candidate.c_str(), X_OK) == 0) return candidate;
-        }
-        if (colon == std::string_view::npos) break;
-        remaining.remove_prefix(colon + 1U);
+// Search only fixed trusted system binary directories so PATH manipulation
+// cannot redirect execv() to an untrusted binary.
+const char* findTrustedGamescopePath() noexcept {
+    static constexpr std::array<const char*, 5> CANDIDATES = {
+        "/usr/bin/gamescope",  "/usr/local/bin/gamescope",
+        "/bin/gamescope",      "/run/current-system/sw/bin/gamescope",
+        "/snap/bin/gamescope",
+    };
+    for (const char* const candidate : CANDIDATES) {
+        if (::access(candidate, X_OK) == 0) return candidate;
     }
-    return {};
+    return nullptr;
 }
 
 } // namespace
@@ -69,8 +61,11 @@ std::vector<std::string> buildGamescopeArgv(const GamescopeLaunchSpec& spec) {
 
 GamescopeProbeInfo probeGamescope() {
     GamescopeProbeInfo out;
-    out.executablePath = findExecutableInPath("gamescope");
-    out.available = !out.executablePath.empty();
+    const char* const trusted = findTrustedGamescopePath();
+    if (trusted != nullptr) {
+        out.executablePath = trusted;
+        out.available = true;
+    }
     // Modern gamescope (>= 3.14) ships --hdr-enabled on Linux DRM/Vulkan stacks.
     out.hdrSupported = out.available;
     return out;
@@ -81,14 +76,14 @@ LinuxGamescopeHost::~LinuxGamescopeHost() { stop(); }
 bool LinuxGamescopeHost::start(const GamescopeLaunchSpec& spec, std::string& errorDetail) {
     stop();
     errorDetail.clear();
-    const GamescopeProbeInfo probe = probeGamescope();
-    if (!probe.available) {
-        errorDetail = "gamescope binary not found in PATH";
+    const char* const trustedExecPath = findTrustedGamescopePath();
+    if (trustedExecPath == nullptr) {
+        errorDetail = "gamescope binary not found in standard system directories";
         return false;
     }
 
     std::vector<std::string> argvStrings = buildGamescopeArgv(spec);
-    argvStrings[0] = probe.executablePath;
+    argvStrings[0] = trustedExecPath;
     std::vector<char*> execArgv;
     execArgv.reserve(argvStrings.size() + 1U);
     for (std::string& s : argvStrings) execArgv.push_back(s.data());
@@ -109,7 +104,7 @@ bool LinuxGamescopeHost::start(const GamescopeLaunchSpec& spec, std::string& err
             static_cast<void>(::dup2(devNull, STDERR_FILENO));
             if (devNull > STDERR_FILENO) static_cast<void>(::close(devNull));
         }
-        static_cast<void>(::execv(probe.executablePath.c_str(), execArgv.data()));
+        static_cast<void>(::execv(trustedExecPath, execArgv.data()));
         ::_exit(127);
     }
 

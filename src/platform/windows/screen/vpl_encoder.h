@@ -86,6 +86,7 @@ class VplEncoder final : public IWinVideoEncoder {
 
     std::vector<uint8_t> bitstreamStorage_;
     std::vector<uint8_t> sanitizedBuf_;
+    UniqueHandle busyTimer_;
 };
 
 } // namespace satellite::screen::win

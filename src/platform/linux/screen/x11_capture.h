@@ -30,6 +30,7 @@ class X11Capture final : public ILinuxCapture {
     CaptureProbeInfo probe() const;
 
     PictureStartResult start(const CaptureCallbacks& callbacks) override;
+    void stopProduction() override;
     void stop() override;
 
   private:

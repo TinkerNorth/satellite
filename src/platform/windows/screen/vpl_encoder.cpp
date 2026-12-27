@@ -843,6 +843,13 @@ bool VplEncoder::initialize(const WinEncoderConfig& cfg, std::string& errorDetai
     const size_t bsBytes =
         std::max<size_t>(static_cast<size_t>(width_) * height_ * 2U, size_t{2} * 1024U * 1024U);
     bitstreamStorage_.assign(bsBytes, 0U);
+    sanitizedBuf_.reserve(bsBytes);
+    // High-resolution waitable timer (Windows 10 1803+) for sub-ms VPL busy waits.
+    constexpr DWORD K_CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = 0x00000002U;
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, K_CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                          TIMER_ALL_ACCESS);
+    if (timer == nullptr) { timer = CreateWaitableTimerW(nullptr, TRUE, nullptr); }
+    busyTimer_.reset(timer);
     return true;
 }
 
@@ -951,9 +958,10 @@ WinEncodeOutput VplEncoder::encode(const WinEncodeInput& in) {
             refCtrl.Header.BufferId = (codec_ == VideoCodec::Hevc) ? MFX_EXTBUFF_HEVC_REFLIST_CTRL
                                                                    : MFX_EXTBUFF_AVC_REFLIST_CTRL;
             refCtrl.Header.BufferSz = sizeof(refCtrl);
-            for (auto& e : refCtrl.PreferredRefList) e.FrameOrder = MFX_FRAMEORDER_UNKNOWN;
-            for (auto& e : refCtrl.RejectedRefList) e.FrameOrder = MFX_FRAMEORDER_UNKNOWN;
-            for (auto& e : refCtrl.LongTermRefList) e.FrameOrder = MFX_FRAMEORDER_UNKNOWN;
+            const auto unknownOrder = static_cast<mfxU32>(MFX_FRAMEORDER_UNKNOWN);
+            for (auto& e : refCtrl.PreferredRefList) e.FrameOrder = unknownOrder;
+            for (auto& e : refCtrl.RejectedRefList) e.FrameOrder = unknownOrder;
+            for (auto& e : refCtrl.LongTermRefList) e.FrameOrder = unknownOrder;
 
             if (repairIdx >= 0) {
                 refCtrl.NumRefIdxL0Active = 1U;
@@ -986,6 +994,14 @@ WinEncodeOutput VplEncoder::encode(const WinEncodeInput& in) {
     for (int attempt = 0; attempt < MAX_BUSY_RETRIES; ++attempt) {
         st = api_->encodeFrameAsync(session_, ctrlPtr, &surface, &bs, &syncp);
         if (st != MFX_WRN_DEVICE_BUSY) break;
+        if (busyTimer_) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -5000LL; // 0.5 ms relative high-res wait
+            if (SetWaitableTimer(busyTimer_.get(), &due, 0, nullptr, nullptr, FALSE) != FALSE) {
+                WaitForSingleObject(busyTimer_.get(), 2U);
+                continue;
+            }
+        }
         Sleep(1);
     }
 
@@ -1061,6 +1077,7 @@ void VplEncoder::shutdown() noexcept {
     api_ = nullptr;
     alignedNv12Tex_.reset();
     hasAlignedFrame_ = false;
+    busyTimer_.reset();
     context_.reset();
     device_.reset();
     runtimeMod_.reset();
