@@ -42,6 +42,21 @@ satellite::screen::SoundStrategy screenSoundStrategyFromConfig() {
                          : satellite::screen::SoundStrategy::Auto;
 }
 
+satellite::screen::OnGameExit screenOnGameExitFromConfig() {
+    return g_configStore ? satellite::screen::parseOnGameExit(g_configStore->current()->onGameExit)
+                         : satellite::screen::OnGameExit::Desktop;
+}
+
+satellite::screen::SessionModeKind screenSessionModeFromConfig() {
+    return g_configStore
+               ? satellite::screen::parseSessionModeKind(g_configStore->current()->sessionMode)
+               : satellite::screen::SessionModeKind::Auto;
+}
+
+bool discoverLocalGamesFromConfig() {
+    return g_configStore ? g_configStore->discoverLocalGames() : true;
+}
+
 satellite::screen::ScreenSettings screenSettingsFromConfig() {
     satellite::screen::ScreenSettings settings;
     settings.allowed = screenAllowedFromConfig;
@@ -53,6 +68,9 @@ satellite::screen::ScreenSettings screenSettingsFromConfig() {
     settings.hdrMode = screenHdrModeFromConfig;
     settings.physicalDisplayId = screenPhysicalDisplayIdFromConfig;
     settings.soundStrategy = screenSoundStrategyFromConfig;
+    settings.onGameExit = screenOnGameExitFromConfig;
+    settings.sessionMode = screenSessionModeFromConfig;
+    settings.discoverLocalGames = discoverLocalGamesFromConfig;
     settings.onBlankMonitorsRolledBack = [] {
         if (!g_configStore) return;
         g_configStore->update([](Config& cfg) {

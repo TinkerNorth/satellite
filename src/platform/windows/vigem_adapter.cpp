@@ -30,17 +30,143 @@ ViGEmAdapter::ViGEmAdapter() = default;
 
 ViGEmAdapter::~ViGEmAdapter() { closeBus(); }
 
+void ViGEmAdapter::ensureSubmitWorker() {
+    std::lock_guard<TrackedMutex> lk(busMtx_);
+    if (submitThread_.joinable()) return;
+    if (submitWakeEvent_ == nullptr) {
+        submitWakeEvent_ =
+            CreateEventW(nullptr, /*manualReset=*/FALSE, /*initialState=*/FALSE, nullptr);
+    }
+    submitStopping_.store(false, std::memory_order_release);
+    submitThread_ = std::thread([this] { submitLoop(); });
+}
+
+void ViGEmAdapter::stopSubmitWorker() {
+    submitStopping_.store(true, std::memory_order_release);
+    if (submitWakeEvent_ != nullptr) SetEvent(submitWakeEvent_);
+    if (submitThread_.joinable()) {
+        blockingRegion("thread.join");
+        submitThread_.join();
+    }
+    if (submitWakeEvent_ != nullptr) {
+        CloseHandle(submitWakeEvent_);
+        submitWakeEvent_ = nullptr;
+    }
+}
+
+void ViGEmAdapter::enqueueXusbSubmit(IoSlot& slot, const GamepadReport& report) noexcept {
+    const uint32_t seq = slot.pendingSeq.load(std::memory_order_relaxed);
+    slot.pendingSeq.store(seq + 1U, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    slot.pendingXusb = report;
+    slot.pendingIsDs4 = false;
+    slot.pendingSeq.store(seq + 2U, std::memory_order_release);
+    slot.dirty.store(true, std::memory_order_release);
+    if (submitWakeEvent_ != nullptr) SetEvent(submitWakeEvent_);
+}
+
+void ViGEmAdapter::enqueueDs4Submit(IoSlot& slot) noexcept {
+    const uint32_t seq = slot.pendingSeq.load(std::memory_order_relaxed);
+    slot.pendingSeq.store(seq + 1U, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    slot.pendingDs4 = slot.ds4.report;
+    slot.pendingIsDs4 = true;
+    slot.pendingSeq.store(seq + 2U, std::memory_order_release);
+    slot.dirty.store(true, std::memory_order_release);
+    if (submitWakeEvent_ != nullptr) SetEvent(submitWakeEvent_);
+}
+
+void ViGEmAdapter::submitLoop() {
+    ScopedThreadRole role(ThreadRole::BackendWorker);
+    while (!submitStopping_.load(std::memory_order_acquire)) {
+        bool didWork = false;
+        const HANDLE bus = busHandle_.load(std::memory_order_acquire);
+        if (bus != INVALID_HANDLE_VALUE) {
+            for (uint32_t s = 1; s <= MAX_BACKEND_CONTROLLERS; ++s) {
+                IoSlot& slot = io_[s];
+                if (!slot.dirty.exchange(false, std::memory_order_acq_rel)) continue;
+                if (!slot.plugged.load(std::memory_order_acquire) || slot.event == nullptr) {
+                    continue;
+                }
+                didWork = true;
+                GamepadReport xusbCopy{};
+                DS4_REPORT_EX ds4Copy{};
+                bool isDs4Copy = false;
+                bool stable = false;
+                for (int attempt = 0; attempt < 16; ++attempt) {
+                    const uint32_t before = slot.pendingSeq.load(std::memory_order_acquire);
+                    if ((before & 1U) != 0U) {
+                        std::this_thread::yield();
+                        continue;
+                    }
+                    isDs4Copy = slot.pendingIsDs4;
+                    if (isDs4Copy) {
+                        ds4Copy = slot.pendingDs4;
+                    } else {
+                        xusbCopy = slot.pendingXusb;
+                    }
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    if (slot.pendingSeq.load(std::memory_order_relaxed) == before) {
+                        stable = true;
+                        break;
+                    }
+                }
+                if (!stable) {
+                    slot.dirty.store(true, std::memory_order_release);
+                    continue;
+                }
+                if (!isDs4Copy) {
+                    static_assert(sizeof(GamepadReport) == sizeof(XUSB_REPORT),
+                                  "GamepadReport and XUSB_REPORT must match");
+                    (void)submitXusbSync(bus, static_cast<unsigned long>(s), slot.xsr, slot.event,
+                                         &xusbCopy);
+                } else {
+                    if (slot.exSupported.load(std::memory_order_relaxed)) {
+                        if (submitDs4ExSync(bus, static_cast<unsigned long>(s), slot.ds4Ex,
+                                            slot.event, ds4Copy)) {
+                            continue;
+                        }
+                        slot.exSupported.store(false, std::memory_order_relaxed);
+                    }
+                    DS4_REPORT basic;
+                    DS4_REPORT_INIT(&basic);
+                    basic.bThumbLX = ds4Copy.Report.bThumbLX;
+                    basic.bThumbLY = ds4Copy.Report.bThumbLY;
+                    basic.bThumbRX = ds4Copy.Report.bThumbRX;
+                    basic.bThumbRY = ds4Copy.Report.bThumbRY;
+                    basic.wButtons = ds4Copy.Report.wButtons;
+                    basic.bSpecial = ds4Copy.Report.bSpecial;
+                    basic.bTriggerL = ds4Copy.Report.bTriggerL;
+                    basic.bTriggerR = ds4Copy.Report.bTriggerR;
+                    (void)submitDs4Sync(bus, static_cast<unsigned long>(s), slot.ds4Basic,
+                                        slot.event, basic);
+                }
+            }
+        }
+        if (didWork) continue;
+        if (submitWakeEvent_ != nullptr) {
+            WaitForSingleObject(submitWakeEvent_, 50U);
+        } else {
+            Sleep(1U);
+        }
+    }
+}
+
 bool ViGEmAdapter::ensureBusOpen() {
     if (busHandle_.load(std::memory_order_acquire) != INVALID_HANDLE_VALUE) return true;
     blockingRegion("vigem.pnp");
     const HANDLE bus = openVigemBus();
     if (bus == INVALID_HANDLE_VALUE) return false;
     busHandle_.store(bus, std::memory_order_release);
+    ensureSubmitWorker();
     return true;
 }
 
 void ViGEmAdapter::closeBus() {
-    // Stop notification workers first: they hold pending IOCTLs on busHandle_.
+    // Stop submit worker first so no DeviceIoControl is in flight on slot.event.
+    stopSubmitWorker();
+
+    // Stop notification workers next: they hold pending IOCTLs on busHandle_.
     // Closing the bus (which the destructor does) allocates nothing: stopping a
     // worker drops busMtx_ to join it, so each pass stops the first one left.
     for (;;) {
@@ -143,6 +269,7 @@ bool ViGEmAdapter::unplugDevice(uint32_t serial) {
 
     // Stop accepting submissions before unplug so a receiver can't race it.
     slot.plugged.store(false, std::memory_order_release);
+    slot.dirty.store(false, std::memory_order_release);
 
     // Sync submits mean nothing holds slot.xsr/event now, so no drain wait.
     blockingRegion("vigem.pnp");
@@ -168,10 +295,9 @@ bool ViGEmAdapter::submitReport(uint32_t serial, const GamepadReport& report) {
     if (!slot.plugged.load(std::memory_order_acquire) || slot.event == nullptr) return false;
     if (slot.isDS4.load(std::memory_order_relaxed)) return submitDS4Report(serial, bus, report);
 
-    // GamepadReport and XUSB_REPORT are binary-compatible: one memcpy, no copy.
-    static_assert(sizeof(GamepadReport) == sizeof(XUSB_REPORT),
-                  "GamepadReport and XUSB_REPORT must match");
-    return submitXusbSync(bus, static_cast<unsigned long>(serial), slot.xsr, slot.event, &report);
+    // Offload synchronous ViGEmBus DeviceIoControl off Receive onto submitThread_.
+    enqueueXusbSubmit(slot, report);
+    return true;
 }
 
 // ViGEm's DS4 report is the DualShock 4 report the core packs for every DS4
@@ -223,7 +349,19 @@ bool ViGEmAdapter::submitDS4Report(uint32_t serial, HANDLE bus, const GamepadRep
     er.bSpecial = bits::lowByte(ps | (slot.ds4.touchpadButton ? 0x02U : 0x00U));
     er.bTriggerL = report.bLeftTrigger;
     er.bTriggerR = report.bRightTrigger;
-    return submitDS4(serial, bus);
+    if (slot.exSupported.load(std::memory_order_relaxed)) {
+        const auto now = std::chrono::steady_clock::now();
+        if (slot.ds4.lastSubmit.time_since_epoch().count() != 0) {
+            const auto us =
+                std::chrono::duration_cast<std::chrono::microseconds>(now - slot.ds4.lastSubmit)
+                    .count();
+            er.wTimestamp = static_cast<USHORT>(er.wTimestamp + (us * 3) / 16);
+        }
+        slot.ds4.lastSubmit = now;
+    }
+    enqueueDs4Submit(slot);
+    (void)bus;
+    return true;
 }
 
 bool ViGEmAdapter::submitMotion(uint32_t serial, const MotionReport& report) {
@@ -243,7 +381,7 @@ bool ViGEmAdapter::submitMotion(uint32_t serial, const MotionReport& report) {
     er.wAccelY = report.accelY;
     er.wAccelZ = report.accelZ;
 
-    submitDS4(serial, bus);
+    enqueueDs4Submit(slot);
     // IMU fields only reach the host on the EX path
     return slot.exSupported.load(std::memory_order_relaxed);
 }
@@ -258,7 +396,7 @@ bool ViGEmAdapter::submitBattery(uint32_t serial, const BatteryReport& report) {
     if (!slot.isDS4.load(std::memory_order_relaxed)) return false;
 
     slot.ds4.report.Report.bBatteryLvl = ds4BatteryByte(report);
-    submitDS4(serial, bus);
+    enqueueDs4Submit(slot);
     return slot.exSupported.load(std::memory_order_relaxed);
 }
 
@@ -307,13 +445,32 @@ bool ViGEmAdapter::submitTouchpad(uint32_t serial, const TouchpadReport& report)
         er.bSpecial = bits::lowByte(bits::u32(er.bSpecial) & ~0x02U);
     }
 
-    submitDS4(serial, bus);
+    enqueueDs4Submit(slot);
     return slot.exSupported.load(std::memory_order_relaxed);
 }
 
 bool ViGEmAdapter::submitRelativeMouse(int dx, int dy, const MouseButtons& buttons, int wheelV) {
     return injectRelativeMouse(relMouseBtns_, dx, dy, buttons, wheelV);
 }
+
+bool ViGEmAdapter::submitRelativeMouseEx(int dx, int dy, const MouseButtons& buttons, int wheelV,
+                                         int wheelH) {
+    return injectRelativeMouseEx(relMouseBtns_, dx, dy, buttons, wheelV, wheelH);
+}
+
+bool ViGEmAdapter::submitAbsolutePointer(uint16_t xNorm, uint16_t yNorm,
+                                         const MouseButtons& buttons, uint8_t flags, int wheelV,
+                                         int wheelH) {
+    return injectAbsolutePointer(relMouseBtns_, xNorm, yNorm, buttons, flags, wheelV, wheelH);
+}
+
+bool ViGEmAdapter::submitKeyboard(uint16_t hidUsage, uint16_t /*modifiers*/, uint8_t flags) {
+    return injectKeyboard(injectedKbd_, hidUsage, flags);
+}
+
+void ViGEmAdapter::releaseAllKeys() { releaseAllInjectedKeys(injectedKbd_); }
+
+bool ViGEmAdapter::submitText(const std::string& utf8) { return injectUnicodeText(utf8); }
 
 bool ViGEmAdapter::supportsMotionForType(uint8_t controllerType) const {
     return supportsIdentity(controllerIdentity(controllerType)) &&

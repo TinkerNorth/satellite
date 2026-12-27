@@ -120,6 +120,23 @@ bool isProcessKillSafe(int64_t pid, int64_t selfPid, std::string_view processNam
     return true;
 }
 
+bool isSteamCoreProcess(std::string_view nameOrPath) noexcept {
+    const std::string_view name = baseFileName(nameOrPath);
+    if (name.empty()) return false;
+    return eqCi(name, "steam") || eqCi(name, "steam.exe") || eqCi(name, "steam.sh") ||
+           eqCi(name, "steam_osx") || eqCi(name, "steamwebhelper") ||
+           eqCi(name, "steamwebhelper.exe") || eqCi(name, "steamservice") ||
+           eqCi(name, "steamservice.exe") || startsWithCi(name, "steam helper");
+}
+
+bool isGameProcessKillSafe(int64_t pid, int64_t selfPid, std::string_view processNameOrPath,
+                           std::string_view bundleId) noexcept {
+    if (!isProcessKillSafe(pid, selfPid, processNameOrPath, bundleId)) return false;
+    if (isSteamCoreProcess(processNameOrPath)) return false;
+    if (eqCi(trimEdges(bundleId), "com.valvesoftware.steam")) return false;
+    return true;
+}
+
 bool parseForceQueryParam(std::string_view value) noexcept {
     const std::string_view trimmed = trimEdges(value);
     return trimmed == "1" || eqCi(trimmed, "true");

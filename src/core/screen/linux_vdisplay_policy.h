@@ -48,6 +48,7 @@ struct LinuxCompositorProbe {
 
     uint32_t kwinVersionMajor = 0U;
     uint32_t kwinVersionMinor = 0U;
+    bool kwinHdrSupported = false;
     uint32_t mutterVersionMajor = 0U;
 
     bool kwinScreenCastAvailable = false;
@@ -56,6 +57,7 @@ struct LinuxCompositorProbe {
     bool extImageCopyCaptureSupported = false;
     bool gamescopeAvailable = false;
     bool gamescopeHdrSupported = false;
+    bool gamescopePipeWireNodeAvailable = false;
     bool wantGamescopeForApp = false;
 };
 
@@ -67,6 +69,7 @@ struct LinuxVirtualDisplayDecision {
     bool hdr10Supported = false;
     bool blankPhysicalSupported = false;
     bool preferExtImageCopyCapture = false;
+    bool captureExistingGamescope = false;
     uint32_t maxRefreshHz = 60U;
     std::string virtualOutputName;
 };

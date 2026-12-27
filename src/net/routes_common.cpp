@@ -4,12 +4,14 @@
 // functions lost their `static` (they are now shared across the two route
 // TUs); their bodies are unchanged.
 #include "routes_common.h"
+#include "local_iface.h"
 #include "net_compat.h"
 
 #include "app/app_state.h"
 #include "core/controller_db_service.h"
 #include "core/log_ring.h"
 #include "core/log_writer.h"
+#include "core/screen/stream_params.h"
 #include "core/types.h"
 
 #include <fstream>
@@ -96,18 +98,50 @@ std::string buildCapabilitiesJson(const HostMediaSupport& media,
     std::vector<satellite::BackendRuntimeStatus> all = enumerateBackends();
     satellite::CatalogBackendTraits traits = satellite::deriveCatalogTraits(all);
     const bool audio = controllerAudioEnabled();
+    const std::shared_ptr<const Config> cfg = g_configStore->current();
+    std::vector<std::string> allMacs;
+    const std::string primaryMac = primaryMacAddress(cfg->networkInterface, &allMacs);
+
     JsonOut j;
     j["protocolVersion"] = PROTOCOL_VERSION;
     j["serverVersion"] = SATELLITE_VERSION;
     j["maxControllers"] = MAX_BACKEND_CONTROLLERS;
+    if (!primaryMac.empty()) j["macAddress"] = primaryMac;
+    j["macAddresses"] = allMacs;
     j["backend"] = backendJsonObj(s);
     j["backends"] = JsonOut::parse(satellite::buildBackendsJson(all, audio));
     JsonOut motion;
     motion["available"] = (s.available && traits.ds4MotionSupported);
     j["motion"] = std::move(motion);
-    j["host"] = JsonOut::parse(
+
+    JsonOut host = JsonOut::parse(
         satellite::buildHostBlockJson(traits, s.available, g_configStore->allowMouseControl(),
                                       media, g_configStore->allowScreen(), mediaCaps));
+    // Protocol 7 additive host capabilities.
+    const bool inputPlatformSupported = true;
+    const bool pointerLive =
+        host["mouseControl"].contains("available") && host["mouseControl"]["available"].get<bool>();
+    host["mouseControl"]["absolute"] = pointerLive;
+    host["keyboardControl"]["supported"] = inputPlatformSupported;
+    host["keyboardControl"]["available"] = g_configStore->allowKeyboardControl();
+    host["clipboard"]["supported"] = true;
+    host["clipboard"]["available"] = g_configStore->allowClipboardSync();
+    host["touchPen"]["supported"] = inputPlatformSupported;
+    host["touchPen"]["available"] = pointerLive;
+    host["power"]["sleepSupported"] = true;
+    host["power"]["sleepAllowed"] = g_configStore->allowRemoteSleep();
+    host["screen"]["codecs"] = JsonOut::array({"hevc", "h264"});
+    host["screen"]["chroma444"] = false;
+    host["screen"]["pyrowave"] = false;
+    host["screen"]["maxAudioChannels"] = satellite::screen::AUDIO_MAX_CHANNELS;
+    host["screen"]["librarySupported"] = true;
+    host["screen"]["forceCloseSupported"] = true;
+    host["sound"]["maxChannels"] = satellite::screen::AUDIO_MAX_CHANNELS;
+    const int gsHttp = cfg->gamestreamHttpPort > 0 ? cfg->gamestreamHttpPort : 47989;
+    host["gamestreamHost"]["enabled"] = cfg->gamestreamHost;
+    host["gamestreamHost"]["httpPort"] = gsHttp;
+    host["gamestreamHost"]["httpsPort"] = gsHttp > 5 ? (gsHttp - 5) : 47984;
+    j["host"] = std::move(host);
     // What will ACTUALLY flow, which is why this ANDs in backend capability
     // that the raw setting does not: a host whose only backend cannot carry
     // audio streams nothing however the switches are set. The per-backend

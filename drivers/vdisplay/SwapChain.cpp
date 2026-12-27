@@ -31,11 +31,13 @@ using AvRevertMmThreadCharacteristicsFn = BOOL(WINAPI*)(HANDLE);
 constexpr const char* kPoolConvertHlsl = R"hlsl(
 cbuffer PoolCb : register(b0)
 {
-    float4 gDstSize; // 1/dstW, 1/dstH, dstW, dstH
-    uint4  gFlags;   // colorSpace (0=SDR, 1=HDR10_PQ, 2=SCRGB_FP16), reserved...
+    float4 gDstSize;    // 1/dstW, 1/dstH, dstW, dstH
+    uint4  gFlags;      // x: colorSpace (0=SDR, 1=HDR10_PQ, 2=SCRGB_FP16), y: cursorComposite
+    float4 gCursorRect; // x, y, 1/w, 1/h in destination pixels
 };
 
 Texture2D<float4> gSrc : register(t0);
+Texture2D<float4> gCursor : register(t1);
 SamplerState gLin : register(s0);
 
 struct VsOut { float4 pos : SV_Position; };
@@ -69,28 +71,40 @@ float3 bt709ToBt2020Linear(float3 c)
         0.0163916 * c.r + 0.0880132 * c.g + 0.8955950 * c.b), 0.0);
 }
 
-float3 samplePq2020(float2 uv)
+float3 blendCursor(float3 baseRgb, float2 dstPixel)
 {
+    if (gFlags.y == 0u) return baseRgb;
+    float2 cuv = (dstPixel - gCursorRect.xy) * gCursorRect.zw;
+    if (cuv.x < 0.0 || cuv.y < 0.0 || cuv.x >= 1.0 || cuv.y >= 1.0) return baseRgb;
+    float4 cur = gCursor.SampleLevel(gLin, cuv, 0.0);
+    return lerp(baseRgb, cur.rgb, cur.a);
+}
+
+float3 samplePq2020(float2 dstPixel)
+{
+    float2 uv = dstPixel * gDstSize.xy;
     float3 raw = gSrc.SampleLevel(gLin, uv, 0.0).rgb;
     if (gFlags.x == 2u)
     {
         float3 n2020 = bt709ToBt2020Linear(max(raw, 0.0) * 80.0);
-        return float3(linearNitsToPq(n2020.r), linearNitsToPq(n2020.g), linearNitsToPq(n2020.b));
+        float3 pq = float3(linearNitsToPq(n2020.r), linearNitsToPq(n2020.g), linearNitsToPq(n2020.b));
+        return blendCursor(pq, dstPixel);
     }
-    return saturate(raw);
+    return blendCursor(saturate(raw), dstPixel);
 }
 
 float4 PS_Y(VsOut i) : SV_Target
 {
-    float3 rgb = saturate(gSrc.SampleLevel(gLin, i.pos.xy * gDstSize.xy, 0.0).rgb);
+    float3 rgb = blendCursor(saturate(gSrc.SampleLevel(gLin, i.pos.xy * gDstSize.xy, 0.0).rgb), i.pos.xy);
     float y = (16.0 + 219.0 * dot(rgb, float3(0.2126, 0.7152, 0.0722))) / 255.0;
     return float4(clamp(y, 16.0 / 255.0, 235.0 / 255.0), 0.0, 0.0, 1.0);
 }
 
 float4 PS_UV(VsOut i) : SV_Target
 {
-    float2 uv = (floor(i.pos.xy) * 2.0 + 1.0) * gDstSize.xy;
-    float3 rgb = saturate(gSrc.SampleLevel(gLin, uv, 0.0).rgb);
+    float2 dstPixel = floor(i.pos.xy) * 2.0 + 1.0;
+    float2 uv = dstPixel * gDstSize.xy;
+    float3 rgb = blendCursor(saturate(gSrc.SampleLevel(gLin, uv, 0.0).rgb), dstPixel);
     float cb = (128.0 + 224.0 * dot(rgb, float3(-0.114572106, -0.385427894, 0.5))) / 255.0;
     float cr = (128.0 + 224.0 * dot(rgb, float3(0.5, -0.454152908, -0.045847092))) / 255.0;
     return float4(clamp(cb, 16.0 / 255.0, 240.0 / 255.0),
@@ -99,15 +113,15 @@ float4 PS_UV(VsOut i) : SV_Target
 
 float4 PS_Y_P010(VsOut i) : SV_Target
 {
-    float3 pq = samplePq2020(i.pos.xy * gDstSize.xy);
+    float3 pq = samplePq2020(i.pos.xy);
     float y10 = clamp(round(64.0 + 876.0 * dot(pq, float3(0.2627, 0.6780, 0.0593))), 64.0, 940.0);
     return float4((y10 * 64.0) / 65535.0, 0.0, 0.0, 1.0);
 }
 
 float4 PS_UV_P010(VsOut i) : SV_Target
 {
-    float2 uv = (floor(i.pos.xy) * 2.0 + 1.0) * gDstSize.xy;
-    float3 pq = samplePq2020(uv);
+    float2 dstPixel = floor(i.pos.xy) * 2.0 + 1.0;
+    float3 pq = samplePq2020(dstPixel);
     float cb10 = clamp(round(512.0 + 896.0 * dot(pq, float3(-0.139630062, -0.360369938, 0.5))), 64.0, 960.0);
     float cr10 = clamp(round(512.0 + 896.0 * dot(pq, float3(0.5, -0.459785705, -0.040214295))), 64.0, 960.0);
     return float4((cb10 * 64.0) / 65535.0, (cr10 * 64.0) / 65535.0, 0.0, 1.0);
@@ -117,6 +131,7 @@ float4 PS_UV_P010(VsOut i) : SV_Target
 struct alignas(16) PoolCb {
     float dstSize[4]{};
     uint32_t flags[4]{};
+    float cursorRect[4]{};
 };
 
 uint64_t qpcTicks() noexcept {
@@ -409,9 +424,78 @@ ID3D11ShaderResourceView* SwapChainProcessor::getOrCreateSrv(ID3D11Texture2D* sr
     return srv;
 }
 
+void SwapChainProcessor::releaseCursorOverlay() noexcept {
+    if (cursorSrv_ != nullptr) {
+        cursorSrv_->Release();
+        cursorSrv_ = nullptr;
+    }
+    if (cursorTex_ != nullptr) {
+        cursorTex_->Release();
+        cursorTex_ = nullptr;
+    }
+    cursorTexW_ = 0U;
+    cursorTexH_ = 0U;
+    cursorShapeGen_ = 0U;
+}
+
+void SwapChainProcessor::updateCursorOverlayTexture(bool cursorSeparate) noexcept {
+    if (cursorSeparate || ctx_ == nullptr || !ctx_->cursor || device_ == nullptr ||
+        context_ == nullptr) {
+        return;
+    }
+    const bool shapeChanged = ctx_->cursor->copySoftwareOverlay(cursorOverlay_, cursorShapeGen_);
+    if (!shapeChanged) return;
+    if (cursorOverlay_.width == 0U || cursorOverlay_.height == 0U ||
+        cursorOverlay_.pitch < cursorOverlay_.width * 4U ||
+        cursorOverlay_.shapeLen < cursorOverlay_.pitch * cursorOverlay_.height) {
+        return;
+    }
+    if (cursorOverlay_.kind != satellite::screen::CursorShapeKind::Color) { return; }
+
+    if (cursorTex_ == nullptr || cursorTexW_ != cursorOverlay_.width ||
+        cursorTexH_ != cursorOverlay_.height) {
+        if (cursorSrv_ != nullptr) {
+            cursorSrv_->Release();
+            cursorSrv_ = nullptr;
+        }
+        if (cursorTex_ != nullptr) {
+            cursorTex_->Release();
+            cursorTex_ = nullptr;
+        }
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = cursorOverlay_.width;
+        td.Height = cursorOverlay_.height;
+        td.MipLevels = 1U;
+        td.ArraySize = 1U;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1U;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA initData{};
+        initData.pSysMem = cursorOverlay_.shapeBytes.data();
+        initData.SysMemPitch = cursorOverlay_.pitch;
+        if (SUCCEEDED(device_->CreateTexture2D(&td, &initData, &cursorTex_)) &&
+            cursorTex_ != nullptr) {
+            if (FAILED(device_->CreateShaderResourceView(cursorTex_, nullptr, &cursorSrv_))) {
+                cursorTex_->Release();
+                cursorTex_ = nullptr;
+                cursorSrv_ = nullptr;
+                cursorTexW_ = 0U;
+                cursorTexH_ = 0U;
+                return;
+            }
+            cursorTexW_ = cursorOverlay_.width;
+            cursorTexH_ = cursorOverlay_.height;
+        }
+    } else {
+        context_->UpdateSubresource(cursorTex_, 0U, nullptr, cursorOverlay_.shapeBytes.data(),
+                                    cursorOverlay_.pitch, 0U);
+    }
+}
+
 bool SwapChainProcessor::runFusedConvertPass(ID3D11Texture2D* srcTex, uint32_t srcW, uint32_t srcH,
-                                             DXGI_FORMAT srcFmt, uint32_t slotIdx,
-                                             bool hdr10Output) noexcept {
+                                             DXGI_FORMAT srcFmt, uint32_t slotIdx, bool hdr10Output,
+                                             bool cursorSeparate) noexcept {
     if (device_ == nullptr || context_ == nullptr || srcTex == nullptr ||
         slotIdx >= SWAPCHAIN_POOL_SLOTS || vs_ == nullptr || sampler_ == nullptr ||
         constBuf_ == nullptr) {
@@ -427,6 +511,10 @@ bool SwapChainProcessor::runFusedConvertPass(ID3D11Texture2D* srcTex, uint32_t s
     ID3D11ShaderResourceView* srcSrv = getOrCreateSrv(srcTex, srcW, srcH, srcFmt);
     if (srcSrv == nullptr) return false;
 
+    updateCursorOverlayTexture(cursorSeparate);
+    const bool drawCursor = !cursorSeparate && cursorOverlay_.visible && cursorSrv_ != nullptr &&
+                            cursorTexW_ > 0U && cursorTexH_ > 0U && srcW > 0U && srcH > 0U;
+
     PoolCb cb{};
     cb.dstSize[0] = 1.0f / static_cast<float>(poolWidth_);
     cb.dstSize[1] = 1.0f / static_cast<float>(poolHeight_);
@@ -435,6 +523,17 @@ bool SwapChainProcessor::runFusedConvertPass(ID3D11Texture2D* srcTex, uint32_t s
     cb.flags[0] = (srcFmt == DXGI_FORMAT_R16G16B16A16_FLOAT)
                       ? 2U
                       : ((srcFmt == DXGI_FORMAT_R10G10B10A2_UNORM) ? 1U : 0U);
+    cb.flags[1] = drawCursor ? 1U : 0U;
+    if (drawCursor) {
+        const float scaleX = static_cast<float>(poolWidth_) / static_cast<float>(srcW);
+        const float scaleY = static_cast<float>(poolHeight_) / static_cast<float>(srcH);
+        const float curW = std::max(1.0f, static_cast<float>(cursorTexW_) * scaleX);
+        const float curH = std::max(1.0f, static_cast<float>(cursorTexH_) * scaleY);
+        cb.cursorRect[0] = static_cast<float>(cursorOverlay_.x) * scaleX;
+        cb.cursorRect[1] = static_cast<float>(cursorOverlay_.y) * scaleY;
+        cb.cursorRect[2] = 1.0f / curW;
+        cb.cursorRect[3] = 1.0f / curH;
+    }
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (SUCCEEDED(context_->Map(constBuf_, 0U, D3D11_MAP_WRITE_DISCARD, 0U, &mapped))) {
@@ -446,7 +545,8 @@ bool SwapChainProcessor::runFusedConvertPass(ID3D11Texture2D* srcTex, uint32_t s
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context_->VSSetShader(vs_, nullptr, 0U);
     context_->PSSetConstantBuffers(0U, 1U, &constBuf_);
-    context_->PSSetShaderResources(0U, 1U, &srcSrv);
+    ID3D11ShaderResourceView* srvs[2] = {srcSrv, drawCursor ? cursorSrv_ : nullptr};
+    context_->PSSetShaderResources(0U, 2U, srvs);
     context_->PSSetSamplers(0U, 1U, &sampler_);
 
     D3D11_VIEWPORT vpY{0.0f, 0.0f, static_cast<float>(poolWidth_), static_cast<float>(poolHeight_),
@@ -465,9 +565,9 @@ bool SwapChainProcessor::runFusedConvertPass(ID3D11Texture2D* srcTex, uint32_t s
     context_->Draw(3U, 0U);
 
     ID3D11RenderTargetView* nullRtv = nullptr;
-    ID3D11ShaderResourceView* nullSrv = nullptr;
+    ID3D11ShaderResourceView* nullSrvs[2] = {nullptr, nullptr};
     context_->OMSetRenderTargets(1U, &nullRtv, nullptr);
-    context_->PSSetShaderResources(0U, 1U, &nullSrv);
+    context_->PSSetShaderResources(0U, 2U, nullSrvs);
     return true;
 }
 
@@ -494,6 +594,7 @@ void SwapChainProcessor::releaseStagingPool() noexcept {
     poolWidth_ = 0U;
     poolHeight_ = 0U;
     newestPoolSlot_ = -1;
+    poolFresh_ = false;
 }
 
 void SwapChainProcessor::releaseD3D11() noexcept {
@@ -502,6 +603,7 @@ void SwapChainProcessor::releaseD3D11() noexcept {
         encoder_.reset();
     }
     releaseStagingPool();
+    releaseCursorOverlay();
     auto safeRel = [](auto*& ptr) noexcept {
         if (ptr != nullptr) {
             ptr->Release();
@@ -635,6 +737,13 @@ void SwapChainProcessor::processingLoop() {
             const bool haveOrder = ctx_->bridge && ctx_->bridge->readLatestOrder(order) &&
                                    order.orderId != 0U && order.orderId != lastOrderId_;
 
+            if (cursorDirtyEvent_ != nullptr && res == WAIT_OBJECT_0 + 3U) {
+                cursorDirty_ = true;
+                if (ctx_->bridge && ctx_->bridge->attached()) {
+                    ctx_->bridge->notifySurfaceReady();
+                }
+            }
+
             if (res == WAIT_OBJECT_0 + 1U) {
                 ID3D11Texture2D* acquired = nullptr;
                 uint64_t presentQpc = 0ULL;
@@ -680,6 +789,19 @@ void SwapChainProcessor::processingLoop() {
                         if (canBypass) {
                             bypassActive_.store(true, std::memory_order_release);
                             const uint64_t holdStart = qpcTicks();
+                            struct DirectCtx {
+                                SharedMemoryBridge* bridge;
+                                satellite::screen::VDisplayAuSlotHeader hdr;
+                            };
+                            DirectCtx dctx{ctx_->bridge.get(), {}};
+                            dctx.hdr.orderId = order.orderId;
+                            dctx.hdr.frame = order.frame;
+                            dctx.hdr.refFrame = order.refFrame;
+                            dctx.hdr.captureWaitUs = static_cast<uint32_t>(
+                                satellite::screen::qpcDeltaToUs(holdStart, presentQpc, freq));
+                            dctx.hdr.captureQpc = presentQpc;
+                            dctx.hdr.errorStage = 1U;
+
                             InDriverEncodeFrame ef{};
                             ef.surface = acquired;
                             ef.orderId = order.orderId;
@@ -690,8 +812,20 @@ void SwapChainProcessor::processingLoop() {
                             ef.targetBytes = order.targetBytes;
                             ef.maxBytes = order.maxBytes;
                             ef.captureQpc = presentQpc;
-                            ef.captureWaitUs = static_cast<uint32_t>(
-                                satellite::screen::qpcDeltaToUs(holdStart, presentQpc, freq));
+                            ef.captureWaitUs = dctx.hdr.captureWaitUs;
+                            ef.directPublish = [](void* raw, std::span<const uint8_t> annexB,
+                                                  bool keyframe, bool hdr10,
+                                                  uint32_t encodeUs) noexcept {
+                                auto* c = static_cast<DirectCtx*>(raw);
+                                c->hdr.refFrame = keyframe ? 0U : c->hdr.refFrame;
+                                c->hdr.encodeUs = encodeUs;
+                                c->hdr.flags =
+                                    satellite::screen::VDISPLAY_AU_FLAG_CHANGED |
+                                    (keyframe ? satellite::screen::VDISPLAY_AU_FLAG_KEYFRAME : 0U) |
+                                    (hdr10 ? satellite::screen::VDISPLAY_AU_FLAG_HDR10 : 0U);
+                                (void)c->bridge->publishAccessUnit(c->hdr, annexB);
+                            };
+                            ef.directPublishCtx = &dctx;
                             const InDriverEncodeResult encRes = encoder_->encode(ef);
                             const uint64_t holdEnd = qpcTicks();
                             const uint64_t holdUs =
@@ -705,28 +839,24 @@ void SwapChainProcessor::processingLoop() {
                             finishFrame();
                             acquired->Release();
 
-                            satellite::screen::VDisplayAuSlotHeader slotHdr{};
-                            slotHdr.orderId = order.orderId;
-                            slotHdr.frame = order.frame;
-                            slotHdr.refFrame = encRes.keyframe ? 0U : order.refFrame;
-                            slotHdr.captureWaitUs = ef.captureWaitUs;
-                            slotHdr.encodeUs = encRes.encodeUs;
-                            slotHdr.captureQpc = presentQpc;
-                            slotHdr.errorCode = encRes.errorCode;
-                            slotHdr.errorStage = 1U;
-                            if (encRes.ok) {
-                                slotHdr.flags =
+                            if (!encRes.ok) {
+                                dctx.hdr.encodeUs = encRes.encodeUs;
+                                dctx.hdr.errorCode = encRes.errorCode;
+                                dctx.hdr.flags = satellite::screen::VDISPLAY_AU_FLAG_FAILED;
+                                ctx_->bridge->publishAccessUnit(dctx.hdr, {});
+                            } else if (!encRes.publishedDirect) {
+                                dctx.hdr.refFrame = encRes.keyframe ? 0U : order.refFrame;
+                                dctx.hdr.encodeUs = encRes.encodeUs;
+                                dctx.hdr.flags =
                                     satellite::screen::VDISPLAY_AU_FLAG_CHANGED |
                                     (encRes.keyframe ? satellite::screen::VDISPLAY_AU_FLAG_KEYFRAME
                                                      : 0U) |
                                     (encRes.hdr10 ? satellite::screen::VDISPLAY_AU_FLAG_HDR10 : 0U);
-                                ctx_->bridge->publishAccessUnit(slotHdr, encRes.annexB);
-                                lastOrderId_ = order.orderId;
-                            } else {
-                                slotHdr.flags = satellite::screen::VDISPLAY_AU_FLAG_FAILED;
-                                ctx_->bridge->publishAccessUnit(slotHdr, {});
-                                lastOrderId_ = order.orderId;
+                                ctx_->bridge->publishAccessUnit(dctx.hdr, encRes.annexB);
                             }
+                            poolFresh_ = false;
+                            cursorDirty_ = false;
+                            lastOrderId_ = order.orderId;
                             continue;
                         }
 
@@ -736,7 +866,8 @@ void SwapChainProcessor::processingLoop() {
                         if (initStagingPool(encW, encH, wantHdr10)) {
                             const uint32_t slotIdx = nextPoolSlot_;
                             if (runFusedConvertPass(acquired, sd.Width, sd.Height, sd.Format,
-                                                    slotIdx, wantHdr10)) {
+                                                    slotIdx, wantHdr10,
+                                                    order.cursorSeparate != 0U)) {
                                 const uint64_t doneQpc = qpcTicks();
                                 pool_[slotIdx].captureQpc = presentQpc;
                                 pool_[slotIdx].captureWaitUs = static_cast<uint32_t>(
@@ -744,6 +875,8 @@ void SwapChainProcessor::processingLoop() {
                                 pool_[slotIdx].valid = true;
                                 newestPoolSlot_ = static_cast<int32_t>(slotIdx);
                                 nextPoolSlot_ = (nextPoolSlot_ + 1U) % SWAPCHAIN_POOL_SLOTS;
+                                poolFresh_ = true;
+                                ctx_->bridge->notifySurfaceReady();
                             }
                         }
                     }
@@ -753,12 +886,29 @@ void SwapChainProcessor::processingLoop() {
                 }
             }
 
-            // Answer any pending order from the retained newest 3-slot pool buffer
-            // (handles Next, Keyframe, Repair, and Again without waiting for DWM repaint).
-            if (haveOrder && !captureOnlyMode_.load(std::memory_order_acquire) && encoder_ &&
-                encoder_->initialized() && newestPoolSlot_ >= 0 &&
+            // Answer any pending order from the retained newest 3-slot pool buffer.
+            // Next (kind == 0) only encodes when a fresh DWM frame or cursor overlay
+            // arrived, preventing a static desktop from spinning at 100% FPS.
+            // Repair / Keyframe / Again (kind != 0) encode immediately from newest slot.
+            const bool orderAllowed = (order.kind != 0U) || poolFresh_ || cursorDirty_;
+            if (haveOrder && orderAllowed && !captureOnlyMode_.load(std::memory_order_acquire) &&
+                encoder_ && encoder_->initialized() && newestPoolSlot_ >= 0 &&
                 pool_[static_cast<size_t>(newestPoolSlot_)].valid) {
                 const PoolSlot& newest = pool_[static_cast<size_t>(newestPoolSlot_)];
+                const bool changed = poolFresh_ || cursorDirty_;
+                struct DirectCtx {
+                    SharedMemoryBridge* bridge;
+                    satellite::screen::VDisplayAuSlotHeader hdr;
+                    bool changed;
+                };
+                DirectCtx dctx{ctx_->bridge.get(), {}, changed};
+                dctx.hdr.orderId = order.orderId;
+                dctx.hdr.frame = order.frame;
+                dctx.hdr.refFrame = order.refFrame;
+                dctx.hdr.captureWaitUs = newest.captureWaitUs;
+                dctx.hdr.captureQpc = newest.captureQpc;
+                dctx.hdr.errorStage = 1U;
+
                 InDriverEncodeFrame ef{};
                 ef.surface = newest.texture;
                 ef.orderId = order.orderId;
@@ -770,27 +920,35 @@ void SwapChainProcessor::processingLoop() {
                 ef.maxBytes = order.maxBytes;
                 ef.captureQpc = newest.captureQpc;
                 ef.captureWaitUs = newest.captureWaitUs;
+                ef.directPublish = [](void* raw, std::span<const uint8_t> annexB, bool keyframe,
+                                      bool hdr10, uint32_t encodeUs) noexcept {
+                    auto* c = static_cast<DirectCtx*>(raw);
+                    c->hdr.refFrame = keyframe ? 0U : c->hdr.refFrame;
+                    c->hdr.encodeUs = encodeUs;
+                    c->hdr.flags = (c->changed ? satellite::screen::VDISPLAY_AU_FLAG_CHANGED : 0U) |
+                                   (keyframe ? satellite::screen::VDISPLAY_AU_FLAG_KEYFRAME : 0U) |
+                                   (hdr10 ? satellite::screen::VDISPLAY_AU_FLAG_HDR10 : 0U);
+                    (void)c->bridge->publishAccessUnit(c->hdr, annexB);
+                };
+                ef.directPublishCtx = &dctx;
 
                 const InDriverEncodeResult encRes = encoder_->encode(ef);
-                satellite::screen::VDisplayAuSlotHeader slotHdr{};
-                slotHdr.orderId = order.orderId;
-                slotHdr.frame = order.frame;
-                slotHdr.refFrame = encRes.keyframe ? 0U : order.refFrame;
-                slotHdr.captureWaitUs = ef.captureWaitUs;
-                slotHdr.encodeUs = encRes.encodeUs;
-                slotHdr.captureQpc = newest.captureQpc;
-                slotHdr.errorCode = encRes.errorCode;
-                slotHdr.errorStage = 1U;
-                if (encRes.ok) {
-                    slotHdr.flags =
-                        satellite::screen::VDISPLAY_AU_FLAG_CHANGED |
+                if (!encRes.ok) {
+                    dctx.hdr.encodeUs = encRes.encodeUs;
+                    dctx.hdr.errorCode = encRes.errorCode;
+                    dctx.hdr.flags = satellite::screen::VDISPLAY_AU_FLAG_FAILED;
+                    ctx_->bridge->publishAccessUnit(dctx.hdr, {});
+                } else if (!encRes.publishedDirect) {
+                    dctx.hdr.refFrame = encRes.keyframe ? 0U : order.refFrame;
+                    dctx.hdr.encodeUs = encRes.encodeUs;
+                    dctx.hdr.flags =
+                        (changed ? satellite::screen::VDISPLAY_AU_FLAG_CHANGED : 0U) |
                         (encRes.keyframe ? satellite::screen::VDISPLAY_AU_FLAG_KEYFRAME : 0U) |
                         (encRes.hdr10 ? satellite::screen::VDISPLAY_AU_FLAG_HDR10 : 0U);
-                    ctx_->bridge->publishAccessUnit(slotHdr, encRes.annexB);
-                } else {
-                    slotHdr.flags = satellite::screen::VDISPLAY_AU_FLAG_FAILED;
-                    ctx_->bridge->publishAccessUnit(slotHdr, {});
+                    ctx_->bridge->publishAccessUnit(dctx.hdr, encRes.annexB);
                 }
+                poolFresh_ = false;
+                cursorDirty_ = false;
                 lastOrderId_ = order.orderId;
             }
 

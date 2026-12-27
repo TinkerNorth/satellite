@@ -9,17 +9,25 @@
 #include <winsock2.h>
 #include <windows.h>
 
+#include <array>
 #include <atomic>
 #include <functional>
 #include <string>
 
+#include "core/hid_key_map.h"
 #include "core/pointer_frame.h"
 
 struct RelMouseButtonState {
     std::atomic<bool> left{false};
     std::atomic<bool> right{false};
     std::atomic<bool> middle{false};
+    std::atomic<bool> back{false};
+    std::atomic<bool> forward{false};
     std::atomic<bool> refusedRun{false};
+};
+
+struct InjectedKeyboardState {
+    std::array<std::atomic<bool>, 256> pressed{};
 };
 
 struct PendingPointerRefusal {
@@ -119,14 +127,37 @@ inline INPUT pointerInput(const satellite::PointerEvent& event) {
     return input;
 }
 
-inline bool injectRelativeMouse(RelMouseButtonState& state, const int dx, const int dy,
-                                const MouseButtons& buttons, const int wheelV) {
-    const MouseButtons before{state.left.load(), state.right.load(), state.middle.load()};
+inline bool injectRelativeMouseEx(RelMouseButtonState& state, const int dx, const int dy,
+                                  const MouseButtons& buttons, const int wheelV, const int wheelH) {
+    const MouseButtons before{state.left.load(), state.right.load(), state.middle.load(),
+                              state.back.load(), state.forward.load()};
     const auto frame = satellite::planPointerFrame(before, buttons, dx, dy, wheelV);
-    if (frame.count == 0) return true;
-    std::array<INPUT, 5> inputs{};
-    for (size_t i = 0; i < frame.count; i++) inputs[i] = pointerInput(frame.events[i]);
-    const UINT requested = static_cast<UINT>(frame.count);
+    std::array<INPUT, 8> inputs{};
+    size_t count = 0;
+    for (size_t i = 0; i < frame.count; i++) inputs[count++] = pointerInput(frame.events[i]);
+    if (buttons.back != before.back) {
+        INPUT inp{};
+        inp.type = INPUT_MOUSE;
+        inp.mi.mouseData = XBUTTON1;
+        inp.mi.dwFlags = buttons.back ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+        inputs[count++] = inp;
+    }
+    if (buttons.forward != before.forward) {
+        INPUT inp{};
+        inp.type = INPUT_MOUSE;
+        inp.mi.mouseData = XBUTTON2;
+        inp.mi.dwFlags = buttons.forward ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+        inputs[count++] = inp;
+    }
+    if (wheelH != 0) {
+        INPUT inp{};
+        inp.type = INPUT_MOUSE;
+        inp.mi.mouseData = static_cast<DWORD>(wheelH);
+        inp.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+        inputs[count++] = inp;
+    }
+    if (count == 0) return true;
+    const UINT requested = static_cast<UINT>(count);
     const UINT injected = SendInput(requested, inputs.data(), sizeof(INPUT));
     const DWORD error = GetLastError();
     const MouseButtons accepted = satellite::pointerButtonsAfter(frame, injected);
@@ -134,6 +165,8 @@ inline bool injectRelativeMouse(RelMouseButtonState& state, const int dx, const 
     state.right.store(accepted.right);
     state.middle.store(accepted.middle);
     if (injected == requested) {
+        state.back.store(buttons.back);
+        state.forward.store(buttons.forward);
         state.refusedRun.store(false, std::memory_order_relaxed);
         return true;
     }
@@ -145,4 +178,115 @@ inline bool injectRelativeMouse(RelMouseButtonState& state, const int dx, const 
         g_pendingPointerRefusal.pending.store(true, std::memory_order_release);
     }
     return false;
+}
+
+inline bool injectRelativeMouse(RelMouseButtonState& state, const int dx, const int dy,
+                                const MouseButtons& buttons, const int wheelV) {
+    return injectRelativeMouseEx(state, dx, dy, buttons, wheelV, 0);
+}
+
+inline bool injectAbsolutePointer(RelMouseButtonState& state, uint16_t xNorm, uint16_t yNorm,
+                                  const MouseButtons& buttons, uint8_t flags = 0x07U,
+                                  int wheelV = 0, int wheelH = 0) {
+    std::array<INPUT, 8> inputs{};
+    size_t count = 0;
+    if ((flags & POINTER_ABS_FLAG_HAS_MOVE) != 0U) {
+        INPUT move{};
+        move.type = INPUT_MOUSE;
+        move.mi.dx = static_cast<LONG>(xNorm);
+        move.mi.dy = static_cast<LONG>(yNorm);
+        move.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        inputs[count++] = move;
+    }
+
+    if ((flags & POINTER_ABS_FLAG_HAS_BUTTONS) != 0U) {
+        auto addBtn = [&](std::atomic<bool>& cur, bool next, DWORD downFlag, DWORD upFlag,
+                          DWORD mouseData = 0) {
+            if (cur.load(std::memory_order_relaxed) == next) return;
+            INPUT inp{};
+            inp.type = INPUT_MOUSE;
+            inp.mi.dwFlags = next ? downFlag : upFlag;
+            inp.mi.mouseData = mouseData;
+            inputs[count++] = inp;
+            cur.store(next, std::memory_order_relaxed);
+        };
+        addBtn(state.left, buttons.left, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP);
+        addBtn(state.right, buttons.right, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP);
+        addBtn(state.middle, buttons.middle, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP);
+        addBtn(state.back, buttons.back, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON1);
+        addBtn(state.forward, buttons.forward, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON2);
+    }
+
+    if ((flags & POINTER_ABS_FLAG_HAS_SCROLL) != 0U) {
+        if (wheelV != 0) {
+            INPUT inp{};
+            inp.type = INPUT_MOUSE;
+            inp.mi.mouseData = static_cast<DWORD>(wheelV);
+            inp.mi.dwFlags = MOUSEEVENTF_WHEEL;
+            inputs[count++] = inp;
+        }
+        if (wheelH != 0) {
+            INPUT inp{};
+            inp.type = INPUT_MOUSE;
+            inp.mi.mouseData = static_cast<DWORD>(wheelH);
+            inp.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+            inputs[count++] = inp;
+        }
+    }
+
+    if (count == 0) return true;
+    const UINT requested = static_cast<UINT>(count);
+    return SendInput(requested, inputs.data(), sizeof(INPUT)) == requested;
+}
+
+inline bool injectKeyboard(InjectedKeyboardState& kbd, uint16_t hidUsage, uint8_t flags) {
+    const satellite::WinScanCode sc = satellite::hidUsageToWinScanCode(hidUsage);
+    if (sc.scan == 0) return false;
+    const bool down = (flags & KEYBOARD_FLAG_DOWN) != 0U;
+    INPUT inp{};
+    inp.type = INPUT_KEYBOARD;
+    inp.ki.wScan = sc.scan;
+    inp.ki.dwFlags = KEYEVENTF_SCANCODE | (sc.extended ? KEYEVENTF_EXTENDEDKEY : 0U) |
+                     (down ? 0U : KEYEVENTF_KEYUP);
+    if (hidUsage < kbd.pressed.size()) kbd.pressed[hidUsage].store(down, std::memory_order_relaxed);
+    return SendInput(1U, &inp, sizeof(INPUT)) == 1U;
+}
+
+inline void releaseAllInjectedKeys(InjectedKeyboardState& kbd) {
+    for (uint16_t usage = 0; usage < static_cast<uint16_t>(kbd.pressed.size()); ++usage) {
+        if (kbd.pressed[usage].exchange(false, std::memory_order_acq_rel)) {
+            const satellite::WinScanCode sc = satellite::hidUsageToWinScanCode(usage);
+            if (sc.scan == 0) continue;
+            INPUT inp{};
+            inp.type = INPUT_KEYBOARD;
+            inp.ki.wScan = sc.scan;
+            inp.ki.dwFlags =
+                KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP | (sc.extended ? KEYEVENTF_EXTENDEDKEY : 0U);
+            (void)SendInput(1U, &inp, sizeof(INPUT));
+        }
+    }
+}
+
+inline bool injectUnicodeText(const std::string& utf8) {
+    if (utf8.empty()) return true;
+    const int wideLen =
+        MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (wideLen <= 0) return false;
+    std::wstring wide(static_cast<size_t>(wideLen), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(),
+                        wideLen);
+    std::vector<INPUT> inputs;
+    inputs.reserve(wide.size() * 2U);
+    for (wchar_t ch : wide) {
+        INPUT down{};
+        down.type = INPUT_KEYBOARD;
+        down.ki.wScan = static_cast<WORD>(ch);
+        down.ki.dwFlags = KEYEVENTF_UNICODE;
+        INPUT up = down;
+        up.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+        inputs.push_back(down);
+        inputs.push_back(up);
+    }
+    return SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT)) ==
+           static_cast<UINT>(inputs.size());
 }

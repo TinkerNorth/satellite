@@ -3,6 +3,7 @@
 #error "compile the Objective-C++ sources with -fobjc-arc"
 #endif
 
+#include "net/hot_thread_priority.h"
 #include "platform/macos/screen/mac_sound_port.h"
 
 #include "core/tracked_mutex.h"
@@ -473,6 +474,34 @@ bool openHalCapture(const std::shared_ptr<CaptureSession>& session, SoundStartRe
 
             const auto inputRate =
                 static_cast<uint32_t>(std::max(1.0, std::round(session->format.mSampleRate)));
+            // Request a 5 ms CoreAudio HAL buffer (240 frames @ 48 kHz) instead of the
+            // 512..1024-frame (10.7..21.3 ms) default, clamped to the device's supported range.
+            {
+                const AudioObjectPropertyAddress bufRangeAddr = {
+                    kAudioDevicePropertyBufferFrameSizeRange,
+                    kAudioObjectPropertyScopeGlobal,
+                    kAudioObjectPropertyElementMain,
+                };
+                AudioValueRange range{};
+                UInt32 rangeSize = sizeof(range);
+                UInt32 targetFrames =
+                    static_cast<UInt32>(std::max<uint32_t>(1U, (inputRate * 5U + 500U) / 1000U));
+                if (AudioObjectGetPropertyData(session->aggregateId, &bufRangeAddr, 0U, nullptr,
+                                               &rangeSize, &range) == noErr &&
+                    range.mMinimum > 0.0 && range.mMaximum >= range.mMinimum) {
+                    const double clamped = std::clamp(static_cast<double>(targetFrames),
+                                                      range.mMinimum, range.mMaximum);
+                    targetFrames = static_cast<UInt32>(std::round(clamped));
+                }
+                const AudioObjectPropertyAddress bufAddr = {
+                    kAudioDevicePropertyBufferFrameSize,
+                    kAudioObjectPropertyScopeGlobal,
+                    kAudioObjectPropertyElementMain,
+                };
+                static_cast<void>(AudioObjectSetPropertyData(session->aggregateId, &bufAddr, 0U,
+                                                             nullptr, sizeof(targetFrames),
+                                                             &targetFrames));
+            }
             if (!session->resampler.configure(inputRate, PC_SOUND_CHANNELS,
                                               MAX_AUDIO_CHUNK_FRAMES)) {
                 closeHalCapture(*session);
@@ -587,6 +616,7 @@ bool sessionNeedsRebind(const CaptureSession& session) noexcept {
 
 void runSoundWorker(const std::shared_ptr<CaptureSession>& session, ISoundSink* sink) {
     const ScopedThreadRole role(ThreadRole::AudioWorker);
+    const HotThreadPriority hotPriority;
     while (!session->stopping.load(std::memory_order_acquire)) {
         if (session->rebindRequested.exchange(false, std::memory_order_acq_rel)) {
             if (sessionNeedsRebind(*session)) {

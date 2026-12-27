@@ -1116,6 +1116,25 @@ bool HidMaestroAdapter::submitRelativeMouse(int dx, int dy, const MouseButtons& 
     return injectRelativeMouse(relMouseBtns_, dx, dy, buttons, wheelV);
 }
 
+bool HidMaestroAdapter::submitRelativeMouseEx(int dx, int dy, const MouseButtons& buttons,
+                                              int wheelV, int wheelH) {
+    return injectRelativeMouseEx(relMouseBtns_, dx, dy, buttons, wheelV, wheelH);
+}
+
+bool HidMaestroAdapter::submitAbsolutePointer(uint16_t normX, uint16_t normY,
+                                              const MouseButtons& buttons, uint8_t flags,
+                                              int wheelV, int wheelH) {
+    return injectAbsolutePointer(relMouseBtns_, normX, normY, buttons, flags, wheelV, wheelH);
+}
+
+bool HidMaestroAdapter::submitKeyboard(uint16_t hidUsage, uint16_t /*modifiers*/, uint8_t flags) {
+    return injectKeyboard(injectedKbd_, hidUsage, flags);
+}
+
+void HidMaestroAdapter::releaseAllKeys() { releaseAllInjectedKeys(injectedKbd_); }
+
+bool HidMaestroAdapter::submitText(const std::string& utf8) { return injectUnicodeText(utf8); }
+
 bool HidMaestroAdapter::supportsMotionForType(uint8_t controllerType) const {
     return controllerTypeHasMotion(controllerType);
 }

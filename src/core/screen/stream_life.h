@@ -103,6 +103,7 @@ class StreamLife {
     uint32_t datagramLimit_ = MEDIA_DATAGRAM_START_BYTES;
     uint32_t endsLeft_ = 0;
     uint32_t pathProbesSent_ = 0;
+    uint32_t pathProbeSeries_ = 0;
     uint16_t nextProbeId_ = 0; // the next PROBE's, whoever sends it: see takeProbeId
     uint16_t firstPathProbeId_ = 0;
     uint16_t lastPathProbeId_ = 0;

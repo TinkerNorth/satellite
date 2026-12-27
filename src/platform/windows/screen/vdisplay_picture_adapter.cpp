@@ -92,6 +92,7 @@ VDisplayLoopOutcome VDisplayPictureAdapter::runLoop(WindowsVirtualDisplayPort& b
     uint32_t consecutiveEmpty = 0U;
     bool blockedState = false;
     bool notifiedFirstFrame = false;
+    uint64_t lastConsumedSurfaceSeq = 0ULL;
 
     const auto dispatchReset = [&](uint32_t resetKind) {
         if (controlDispatch.resetPipeline) {
@@ -170,9 +171,16 @@ VDisplayLoopOutcome VDisplayPictureAdapter::runLoop(WindowsVirtualDisplayPort& b
         }
 
         // 2. Submit next PictureOrder into lock-free VDisplayOrderMailbox when idle.
+        // Only treat the desktop as fresh when the driver has published a new DWM surface
+        // (or before the first frame) so a static desktop idles without spinning at 100% FPS.
         if (!orderInFlight) {
-            const std::optional<PictureOrder> order = sink.takeOrder(/*fresh=*/true);
+            const uint64_t currentSurfaceSeq =
+                ipc_.control->surfaceSeq.load(std::memory_order_acquire);
+            const bool surfaceFresh =
+                !notifiedFirstFrame || (currentSurfaceSeq != lastConsumedSurfaceSeq);
+            const std::optional<PictureOrder> order = sink.takeOrder(surfaceFresh);
             if (order.has_value()) {
+                lastConsumedSurfaceSeq = currentSurfaceSeq;
                 VDisplayOrderSnapshot snap{};
                 snap.orderId = nextOrderId_++;
                 if (snap.orderId == 0U) snap.orderId = nextOrderId_++;

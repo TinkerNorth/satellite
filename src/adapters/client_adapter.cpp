@@ -292,6 +292,20 @@ void ClientAdapter::sendLightbar(const Connection& conn, uint8_t ctrlIdx, uint8_
     enqueueControl(conn.token, conn.sessionKey, conn.hot, inner, sizeof(inner));
 }
 
+void ClientAdapter::sendLightbarEndpoint(const SessionEndpoint& to, uint8_t ctrlIdx, uint8_t r,
+                                         uint8_t g, uint8_t b) {
+    uint8_t inner[4 + 4];
+    inner[0] = static_cast<uint8_t>(MSG_LIGHTBAR >> 8U);
+    inner[1] = static_cast<uint8_t>(MSG_LIGHTBAR);
+    inner[2] = 0;
+    inner[3] = 4;
+    inner[4] = ctrlIdx;
+    inner[5] = r;
+    inner[6] = g;
+    inner[7] = b;
+    enqueueControl(to.token, to.key, to.slot, inner, sizeof(inner));
+}
+
 void ClientAdapter::sendTriggerEffects(const Connection& conn, uint8_t ctrlIdx,
                                        const TriggerEffectsReport& report) {
     // Wire: ctrlIdx(1) + left block(11) + right block(11) = 23 bytes, raw DS5
@@ -308,6 +322,20 @@ void ClientAdapter::sendTriggerEffects(const Connection& conn, uint8_t ctrlIdx,
     enqueueControl(conn.token, conn.sessionKey, conn.hot, inner, sizeof(inner));
 }
 
+void ClientAdapter::sendTriggerEffectsEndpoint(const SessionEndpoint& to, uint8_t ctrlIdx,
+                                               const TriggerEffectsReport& report) {
+    const uint16_t payloadLen = 1 + TRIGGER_EFFECTS_WIRE_PAYLOAD_BYTES;
+    uint8_t inner[4 + 1 + TRIGGER_EFFECTS_WIRE_PAYLOAD_BYTES];
+    inner[0] = static_cast<uint8_t>(MSG_TRIGGER_EFFECTS >> 8U);
+    inner[1] = static_cast<uint8_t>(MSG_TRIGGER_EFFECTS);
+    inner[2] = static_cast<uint8_t>(payloadLen >> 8U);
+    inner[3] = static_cast<uint8_t>(payloadLen);
+    inner[4] = ctrlIdx;
+    std::memcpy(inner + 5, report.left, TRIGGER_EFFECT_BLOCK_BYTES);
+    std::memcpy(inner + 5 + TRIGGER_EFFECT_BLOCK_BYTES, report.right, TRIGGER_EFFECT_BLOCK_BYTES);
+    enqueueControl(to.token, to.key, to.slot, inner, sizeof(inner));
+}
+
 void ClientAdapter::sendPlayerLeds(const Connection& conn, uint8_t ctrlIdx, uint8_t ledMask) {
     // Wire: ctrlIdx(1) + ledMask(1) = 2 bytes.
     uint8_t inner[4 + 2];
@@ -318,6 +346,18 @@ void ClientAdapter::sendPlayerLeds(const Connection& conn, uint8_t ctrlIdx, uint
     inner[4] = ctrlIdx;
     inner[5] = ledMask;
     enqueueControl(conn.token, conn.sessionKey, conn.hot, inner, sizeof(inner));
+}
+
+void ClientAdapter::sendPlayerLedsEndpoint(const SessionEndpoint& to, uint8_t ctrlIdx,
+                                           uint8_t ledMask) {
+    uint8_t inner[4 + 2];
+    inner[0] = static_cast<uint8_t>(MSG_PLAYER_LEDS >> 8U);
+    inner[1] = static_cast<uint8_t>(MSG_PLAYER_LEDS);
+    inner[2] = 0;
+    inner[3] = 2;
+    inner[4] = ctrlIdx;
+    inner[5] = ledMask;
+    enqueueControl(to.token, to.key, to.slot, inner, sizeof(inner));
 }
 
 void ClientAdapter::sendSpeakerAudio(const SessionEndpoint& to, uint8_t ctrlIdx, uint16_t seq,
@@ -363,6 +403,17 @@ void ClientAdapter::sendMicLed(const Connection& conn, uint8_t ctrlIdx, uint8_t 
     enqueueControl(conn.token, conn.sessionKey, conn.hot, inner, sizeof(inner));
 }
 
+void ClientAdapter::sendMicLedEndpoint(const SessionEndpoint& to, uint8_t ctrlIdx, uint8_t state) {
+    uint8_t inner[4 + 2];
+    inner[0] = static_cast<uint8_t>(MSG_MIC_LED >> 8U);
+    inner[1] = static_cast<uint8_t>(MSG_MIC_LED);
+    inner[2] = 0;
+    inner[3] = 2;
+    inner[4] = ctrlIdx;
+    inner[5] = state;
+    enqueueControl(to.token, to.key, to.slot, inner, sizeof(inner));
+}
+
 void ClientAdapter::sendPointerRefused(const SessionEndpoint& to, uint8_t state) {
     // Wire: state(1) = POINTER_REFUSED_ACTIVE (1) | POINTER_REFUSED_CLEARED (0).
     uint8_t inner[INNER_HEADER_SIZE + POINTER_REFUSED_WIRE_PAYLOAD_BYTES];
@@ -371,6 +422,20 @@ void ClientAdapter::sendPointerRefused(const SessionEndpoint& to, uint8_t state)
     inner[2] = 0;
     inner[3] = static_cast<uint8_t>(POINTER_REFUSED_WIRE_PAYLOAD_BYTES);
     inner[INNER_HEADER_SIZE] = state;
+    enqueueControl(to.token, to.key, to.slot, inner, sizeof(inner));
+}
+
+void ClientAdapter::sendSessionMode(const SessionEndpoint& to, const SessionModeMessage& msg) {
+    // Wire: mode(1) + reason(1) + flags(u16 BE) + screenEpoch(u32 BE) = 8 bytes.
+    uint8_t inner[INNER_HEADER_SIZE + SESSION_MODE_WIRE_PAYLOAD_BYTES] = {};
+    inner[0] = static_cast<uint8_t>(MSG_SESSION_MODE >> 8U);
+    inner[1] = static_cast<uint8_t>(MSG_SESSION_MODE);
+    inner[2] = 0;
+    inner[3] = static_cast<uint8_t>(SESSION_MODE_WIRE_PAYLOAD_BYTES);
+    inner[4] = msg.mode;
+    inner[5] = msg.reason;
+    satellite::bits::storeBe16(inner + 6, msg.flags);
+    satellite::bits::storeBe32(inner + 8, msg.screenEpoch);
     enqueueControl(to.token, to.key, to.slot, inner, sizeof(inner));
 }
 

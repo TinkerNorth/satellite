@@ -32,6 +32,10 @@ class SessionService {
     using KeyDeriver = std::function<void(const uint8_t pairingKey[CRYPTO_KEY_SIZE],
                                           const uint8_t salt[SESSION_SALT_SIZE], uint32_t token,
                                           uint8_t outSessionKey[CRYPTO_KEY_SIZE])>;
+    using KeyDeriverEx =
+        std::function<void(const uint8_t pairingKey[CRYPTO_KEY_SIZE], const uint8_t* salt,
+                           size_t saltLen, uint32_t token, uint8_t outSessionKey[CRYPTO_KEY_SIZE])>;
+    void setKeyDeriverEx(KeyDeriverEx fn) { keyDeriverEx_ = std::move(fn); }
 
     // `audioCodecs` follows the same rule as `keyDeriver`: injected so the core
     // stays libopus-free (scripts/check_core_purity.sh), production wires
@@ -63,6 +67,20 @@ class SessionService {
     void setAllowMouseControl(bool allow);
     void notifyMousePolicyChanged();
     bool isMouseControlAllowed() const noexcept;
+
+    // Protocol 7 opt-in keyboard control and clipboard sync policies.
+    using BoolPolicyFn = bool (*)();
+    void setKeyboardPolicy(BoolPolicyFn fn) noexcept;
+    void setAllowKeyboardControl(bool allow) noexcept;
+    bool isKeyboardControlAllowed() const noexcept;
+    void setClipboardPolicy(BoolPolicyFn fn) noexcept;
+    void setAllowClipboardSync(bool allow) noexcept;
+    bool isClipboardSyncAllowed() const noexcept;
+
+    using SessionModeCallback = std::function<void(uint32_t token, const SessionModeMessage&)>;
+    using ClipboardCallback = std::function<void(uint32_t token, const ClipboardMessage&)>;
+    void setSessionModeCallback(SessionModeCallback cb);
+    void setClipboardCallback(ClipboardCallback cb);
 
     // The screen half of the host: what it can show, whether it may, its epoch
     // and the way to say that moved. Wired once at startup, before any thread
@@ -113,12 +131,12 @@ class SessionService {
     // stays stable) and converges the controller set to `descriptors`. Missing
     // slots unplugged, new slots plugged, type-family changes transactionally
     // replugged. Per-controller failures ride in the result, never abort.
-    SessionUpsertResult upsertSession(const std::string& deviceId, const std::string& deviceName,
-                                      const std::string& clientIP, const CryptoKey& pairingKey,
-                                      const std::vector<ControllerDescriptor>& descriptors,
-                                      bool requestMouseControl,
-                                      int protocolVersion = PROTOCOL_VERSION,
-                                      bool requestScreen = false);
+    SessionUpsertResult
+    upsertSession(const std::string& deviceId, const std::string& deviceName,
+                  const std::string& clientIP, const CryptoKey& pairingKey,
+                  const std::vector<ControllerDescriptor>& descriptors, bool requestMouseControl,
+                  int protocolVersion = PROTOCOL_VERSION, bool requestScreen = false,
+                  bool requestKeyboardControl = false, bool requestClipboard = false);
 
     // Standalone single-controller upsert (PUT .../controllers/{idx}).
     // False when connectionId doesn't exist or isn't owned by deviceId.
@@ -141,6 +159,12 @@ class SessionService {
         uint16_t epoch = 0;
         bool mouseControlGranted = false;
         std::string mouseControlDenyReason;
+        bool keyboardControlRequested = false;
+        bool keyboardControlGranted = false;
+        std::string keyboardControlDenyReason;
+        bool clipboardRequested = false;
+        bool clipboardGranted = false;
+        std::string clipboardDenyReason;
         bool screenRequested = false;
         ScreenGrant screen;
         int protocolVersion = PROTOCOL_VERSION;
@@ -211,10 +235,18 @@ class SessionService {
     // only. Returns whether the routed sink accepted it. False is NOT an error.
     bool handleTouchpadData(uint32_t token, uint8_t ctrlIdx, const TouchpadReport& report);
 
-    // Protocol v5 session-scoped pointer sample (MSG_POINTER, 0x0016). Works
-    // with 0 bound controllers; gated on the session's mouseControl grant and
-    // the live host allowMouseControl switch. Lock-free on the receive thread.
+    // Protocol v5/v7 session-scoped pointer sample (MSG_POINTER, 0x0016).
     bool handlePointerData(uint32_t token, const TouchpadReport& report);
+
+    // Protocol 7 input & desktop control opcodes (0x0019..0x0020).
+    bool handleKeyboardData(uint32_t token, const KeyboardReport& report);
+    bool handleTextData(uint32_t token, const TextReport& report);
+    bool handlePointerAbsData(uint32_t token, const PointerAbsReport& report);
+    bool handlePointerRelData(uint32_t token, const PointerRelReport& report);
+    bool handleTouchData(uint32_t token, const TouchReport& report);
+    bool handlePenData(uint32_t token, const PenReport& report);
+    bool handleClipboardData(uint32_t token, const ClipboardMessage& msg);
+    bool handleSessionModeData(uint32_t token, const SessionModeMessage& msg);
 
     // Lightbar change from the backend's dedicated callback. Resolves serial to
     // controller, coalesces, sends only unique updates.
@@ -463,6 +495,7 @@ class SessionService {
     IClientPort& client_;
     ILogPort& log_;
     KeyDeriver keyDeriver_;
+    KeyDeriverEx keyDeriverEx_;
     // Non-owning; null when this build has no codec (see the constructor).
     IAudioCodecFactory* audioCodecs_ = nullptr;
     static constexpr uint8_t AUDIO_POLICY_MIC_BIT = 0x01U;
@@ -478,6 +511,23 @@ class SessionService {
     std::atomic<bool> allowMouseControl_{true};
     std::atomic<MousePolicyFn> mousePolicy_{nullptr};
     std::atomic<bool> lastMouseAllowed_{true};
+    std::atomic<bool> allowKeyboardControl_{false};
+    std::atomic<BoolPolicyFn> keyboardPolicy_{nullptr};
+    std::atomic<bool> allowClipboardSync_{false};
+    std::atomic<BoolPolicyFn> clipboardPolicy_{nullptr};
+    SessionModeCallback sessionModeCb_;
+    ClipboardCallback clipboardCb_;
+    struct RxKeyboardState {
+        uint32_t keyEpoch = 0;
+        bool seenSeq = false;
+        uint16_t maxSeq = 0;
+        uint64_t seqMask = 0;
+        bool seenTextSeq = false;
+        uint16_t maxTextSeq = 0;
+        bool seenAbsScrollSeq = false;
+        uint16_t maxAbsScrollSeq = 0;
+    };
+    std::array<RxKeyboardState, MAX_SESSIONS> rxKeyboard_{};
     ScreenHost screenHost_;
     // The switch as the sessions were last decided by it. Guarded by mtx_.
     bool lastScreenAllowed_ = false;
@@ -565,6 +615,94 @@ class SessionService {
             pad_{};
     };
     static_assert(sizeof(RumbleHotState) == 64U);
+    struct alignas(64) FeedbackHotState {
+        std::atomic<uint32_t> gen{0};
+        std::atomic<uint8_t> testHeldLanes{0};
+        std::atomic<uint8_t> lastGameOutput{0};
+        std::atomic<uint16_t> playerLedsPacked{0}; // bit8=valid, [7:0]=mask
+        std::atomic<uint16_t> micLedPacked{0};     // bit8=valid, [7:0]=state
+        std::atomic<uint32_t> lightbarPacked{0};   // bit24=valid, [23:16]=r, [15:8]=g, [7:0]=b
+        std::atomic<uint32_t> rumbleMotors{0};
+        std::atomic<uint64_t> rumbleCount{0};
+        std::atomic<int64_t> rumbleAtMs{0};
+        std::atomic<uint64_t> lightbarCount{0};
+        std::atomic<int64_t> lightbarAtMs{0};
+        std::atomic<uint64_t> triggerCount{0};
+        std::atomic<int64_t> triggerAtMs{0};
+        std::atomic<uint64_t> playerLedsCount{0};
+        std::atomic<int64_t> playerLedsAtMs{0};
+        std::atomic<uint64_t> micLedCount{0};
+        std::atomic<int64_t> micLedAtMs{0};
+        std::atomic<int64_t> lastGameOutputAtMs{0};
+        std::atomic<uint32_t> triggerSeq{0};
+        bool triggerValid = false;
+        TriggerEffectsReport triggers{};
+
+        void reset(uint32_t newGen) noexcept {
+            testHeldLanes.store(0, std::memory_order_relaxed);
+            lastGameOutput.store(0, std::memory_order_relaxed);
+            playerLedsPacked.store(0, std::memory_order_relaxed);
+            micLedPacked.store(0, std::memory_order_relaxed);
+            lightbarPacked.store(0, std::memory_order_relaxed);
+            rumbleMotors.store(0, std::memory_order_relaxed);
+            rumbleCount.store(0, std::memory_order_relaxed);
+            rumbleAtMs.store(0, std::memory_order_relaxed);
+            lightbarCount.store(0, std::memory_order_relaxed);
+            lightbarAtMs.store(0, std::memory_order_relaxed);
+            triggerCount.store(0, std::memory_order_relaxed);
+            triggerAtMs.store(0, std::memory_order_relaxed);
+            playerLedsCount.store(0, std::memory_order_relaxed);
+            playerLedsAtMs.store(0, std::memory_order_relaxed);
+            micLedCount.store(0, std::memory_order_relaxed);
+            micLedAtMs.store(0, std::memory_order_relaxed);
+            lastGameOutputAtMs.store(0, std::memory_order_relaxed);
+            uint32_t seq = triggerSeq.load(std::memory_order_relaxed);
+            if ((seq & 1U) != 0U) seq++;
+            triggerSeq.store(seq + 1U, std::memory_order_release);
+            triggerValid = false;
+            triggers = TriggerEffectsReport{};
+            triggerSeq.store(seq + 2U, std::memory_order_release);
+            gen.store(newGen, std::memory_order_release);
+        }
+
+        bool updateTriggers(const TriggerEffectsReport& report) noexcept {
+            uint32_t seq = triggerSeq.load(std::memory_order_acquire);
+            for (;;) {
+                if ((seq & 1U) != 0U) {
+                    std::this_thread::yield();
+                    seq = triggerSeq.load(std::memory_order_acquire);
+                    continue;
+                }
+                if (triggerSeq.compare_exchange_weak(seq, seq + 1U, std::memory_order_acq_rel,
+                                                     std::memory_order_acquire)) {
+                    break;
+                }
+            }
+            const bool unchanged = triggerValid && triggers == report;
+            if (!unchanged) {
+                triggers = report;
+                triggerValid = true;
+            }
+            triggerSeq.store(seq + 2U, std::memory_order_release);
+            return !unchanged;
+        }
+
+        bool readTriggers(TriggerEffectsReport& out, bool& outValid) const noexcept {
+            for (int attempt = 0; attempt < 32; attempt++) {
+                const uint32_t before = triggerSeq.load(std::memory_order_acquire);
+                if ((before & 1U) != 0U) {
+                    std::this_thread::yield();
+                    continue;
+                }
+                outValid = triggerValid;
+                out = triggers;
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (triggerSeq.load(std::memory_order_relaxed) == before) return true;
+            }
+            return false;
+        }
+    };
+    std::array<FeedbackHotState, MAX_BACKEND_CONTROLLERS + 1> feedbackHot_{};
     std::array<RumbleHotState, MAX_BACKEND_CONTROLLERS + 1> rumbleHot_{};
     uint32_t hotMs(std::chrono::steady_clock::time_point now) const noexcept;
     template <typename EmitFn>
@@ -627,7 +765,8 @@ class SessionService {
     struct SessionMint {
         Connection row;
         uint32_t token = 0;
-        uint8_t salt[SESSION_SALT_SIZE] = {};
+        uint8_t salt[SESSION_SALT_SIZE_V7] = {};
+        size_t saltLen = SESSION_SALT_SIZE;
         uint8_t key[CRYPTO_KEY_SIZE] = {};
     };
     static std::vector<ControllerDescriptor>

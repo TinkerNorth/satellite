@@ -19,6 +19,12 @@ constexpr uint64_t PATH_PROBE_EVERY_US = 250'000;
 constexpr uint64_t PATH_PROBE_AGAIN_US = 5'000'000;
 constexpr uint64_t PATH_PROBE_LONGEST_US = 60'000'000;
 
+// Multi-step PMTUD probe ladder: try full Ethernet MTU (1472) first, then step down
+// through PPPoE (1464), VPN/WireGuard (1392), and IPv6 minimum (1280) on subsequent
+// retry series before cycling back to detect path MTU increases.
+constexpr uint32_t PATH_PROBE_SIZES[] = {MEDIA_DATAGRAM_MAX_BYTES, 1464U, 1392U, 1280U};
+constexpr size_t PATH_PROBE_STEP_COUNT = sizeof(PATH_PROBE_SIZES) / sizeof(PATH_PROBE_SIZES[0]);
+
 } // namespace
 
 void StreamLife::sendProbe(size_t datagramBytes, LifeEffects& out) noexcept {
@@ -31,6 +37,7 @@ void StreamLife::sendProbe(size_t datagramBytes, LifeEffects& out) noexcept {
 
 void StreamLife::startPathProbes(uint64_t atUs) noexcept {
     pathProbesSent_ = 0;
+    pathProbeSeries_ = 0;
     probesAgainUs_ = PATH_PROBE_AGAIN_US;
     probeDueUs_ = atUs;
 }
@@ -52,11 +59,17 @@ void StreamLife::tickOpening(uint64_t nowUs, LifeEffects& out) noexcept {
 
 void StreamLife::tickLive(uint64_t nowUs, LifeEffects& out) noexcept {
     if (probesPath() && nowUs >= probeDueUs_) {
-        if (pathProbesSent_ == PATH_PROBES) pathProbesSent_ = 0; // none of them was answered
+        if (pathProbesSent_ == PATH_PROBES) {
+            pathProbesSent_ = 0; // none of them was answered
+            pathProbeSeries_++;
+        }
         if (pathProbesSent_ == 0) firstPathProbeId_ = nextProbeId_;
         lastPathProbeId_ = nextProbeId_;
         pathProbesSent_++;
-        sendProbe(MEDIA_DATAGRAM_MAX_BYTES, out);
+        size_t probeSize = PATH_PROBE_SIZES[pathProbeSeries_ % PATH_PROBE_STEP_COUNT];
+        // Never probe smaller than or equal to the already-proven datagram limit.
+        if (probeSize <= datagramLimit_) probeSize = MEDIA_DATAGRAM_MAX_BYTES;
+        sendProbe(probeSize, out);
         probeDueUs_ = nowUs + PATH_PROBE_EVERY_US;
         if (pathProbesSent_ == PATH_PROBES) {
             probeDueUs_ = nowUs + probesAgainUs_;

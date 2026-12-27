@@ -509,12 +509,31 @@ bool WindowsPicturePort::initCrossAdapterTransfer(uint32_t targetLuidLow, int32_
             dstMutex) {
             crossSharedHandle_.reset(rawHandle);
             crossSharedSrc_ = std::move(sharedSrc);
+            crossSharedDst_ = std::move(sharedDst);
             crossSharedSrcMutex_ = std::move(srcMutex);
             crossSharedDstMutex_ = std::move(dstMutex);
-            crossEncodeYuv_ = std::move(sharedDst);
-            usingCrossSharedHandle_ = true;
-            usingCrossAdapter_ = true;
-            return true;
+            D3D11_TEXTURE2D_DESC localDstDesc{};
+            localDstDesc.Width = width;
+            localDstDesc.Height = height;
+            localDstDesc.MipLevels = 1;
+            localDstDesc.ArraySize = 1;
+            localDstDesc.Format = yuvFormat;
+            localDstDesc.SampleDesc.Count = 1;
+            localDstDesc.Usage = D3D11_USAGE_DEFAULT;
+            localDstDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (SUCCEEDED(encodeDevice_->CreateTexture2D(&localDstDesc, nullptr,
+                                                         crossEncodeYuv_.put())) &&
+                crossEncodeYuv_) {
+                usingCrossSharedHandle_ = true;
+                usingCrossAdapter_ = true;
+                return true;
+            }
+            crossSharedDstMutex_.reset();
+            crossSharedSrcMutex_.reset();
+            crossSharedDst_.reset();
+            crossSharedSrc_.reset();
+            crossSharedHandle_.reset();
+            rawHandle = nullptr;
         }
         if (rawHandle != nullptr) CloseHandle(rawHandle);
     }
@@ -562,13 +581,14 @@ bool WindowsPicturePort::copyYuvAcrossAdapters() {
         return false;
     }
 
-    if (usingCrossSharedHandle_ && crossSharedSrc_ && crossSharedSrcMutex_ &&
+    if (usingCrossSharedHandle_ && crossSharedSrc_ && crossSharedDst_ && crossSharedSrcMutex_ &&
         crossSharedDstMutex_) {
         if (FAILED(crossSharedSrcMutex_->AcquireSync(0ULL, 100U))) return false;
         capCtx->CopyResource(crossSharedSrc_.get(), converter_.nv12Texture());
         capCtx->Flush();
         crossSharedSrcMutex_->ReleaseSync(1ULL);
         if (FAILED(crossSharedDstMutex_->AcquireSync(1ULL, 100U))) return false;
+        encodeContext_->CopyResource(crossEncodeYuv_.get(), crossSharedDst_.get());
         crossSharedDstMutex_->ReleaseSync(0ULL);
         return true;
     }
@@ -721,6 +741,7 @@ bool WindowsPicturePort::initDxgiCaptureAndEncodePipeline(const ProbeOutcome& pr
                 wgcDevice = fallbackDevice_.get();
                 wgcContext = fallbackContext_.get();
             }
+            wgc_.setFrameArrivedEvent(orderEvent_.get());
             if (!wgc_.initialize(wgcDevice, wgcContext, probe.display.monitor, probe.display.width,
                                  probe.display.height, errDetail, errCode)) {
                 cleanupCaptureAndEncodeOnly();
@@ -1075,6 +1096,7 @@ void WindowsPicturePort::cleanupCaptureAndEncodeOnly() noexcept {
     }
     crossSharedDstMutex_.reset();
     crossSharedSrcMutex_.reset();
+    crossSharedDst_.reset();
     crossSharedSrc_.reset();
     crossSharedHandle_.reset();
     crossEncodeYuv_.reset();
@@ -1311,12 +1333,14 @@ void WindowsPicturePort::pipelineLoop() {
                 fresh = true;
                 lastCapturedAt = acq.capturedAt;
             } else {
-                if (!sleepInterruptible(8U)) break;
+                // WGC FrameArrived signals orderEvent_ immediately on new frames;
+                // bounded wait handles stop/order wakeups with zero polling delay.
+                if (!sleepInterruptible(16U)) break;
             }
             continue;
         }
 
-        const DxgiAcquiredFrame acq = dxgi_.acquire(16U);
+        const DxgiAcquiredFrame acq = dxgi_.acquire(4U);
         const DxgiRecoveryDecision dec = recovery.onEvent(acq.event);
         if (dec.blockedChanged) { sink_->onBlocked(dec.blocked); }
         if (dec.supportChanged) { requestChangeCallbackAsync(); }
@@ -1355,7 +1379,9 @@ void WindowsPicturePort::pipelineLoop() {
         }
 
         if (acq.event == DxgiEvent::TimeoutNoUpdate) {
-            if (!sleepInterruptible(4U)) break;
+            // Re-enter loop immediately without an extra 4 ms polling sleep so pending
+            // orders (Again/Keyframe/Repair) and the next DWM present run without delay.
+            if (stopping_.load(std::memory_order_acquire)) break;
             continue;
         }
 
@@ -1394,6 +1420,7 @@ void WindowsPicturePort::pipelineLoop() {
             }
             crossSharedDstMutex_.reset();
             crossSharedSrcMutex_.reset();
+            crossSharedDst_.reset();
             crossSharedSrc_.reset();
             crossSharedHandle_.reset();
             usingCrossSharedHandle_ = false;
@@ -1426,6 +1453,7 @@ void WindowsPicturePort::pipelineLoop() {
             std::string err;
             int64_t code = 0;
             const auto& disp = dxgi_.display();
+            wgc_.setFrameArrivedEvent(orderEvent_.get());
             if (disp.monitor == nullptr || dxgi_.device() == nullptr ||
                 !wgc_.initialize(dxgi_.device(), dxgi_.context(), disp.monitor, disp.width,
                                  disp.height, err, code)) {

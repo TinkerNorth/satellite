@@ -145,6 +145,7 @@ set(SATELLITE_SCREEN_CORE_SOURCES
     src/core/screen/screen_director.cpp
     src/core/screen/app_table.cpp
     src/core/screen/app_close_policy.cpp
+    src/core/screen/steam_vdf.cpp
     src/core/screen/picture_link.cpp
     src/core/screen/stream_headers.cpp
     src/core/screen/bitstream_vui.cpp
@@ -414,6 +415,7 @@ set(SATELLITE_LINUX_SOURCES
     src/platform/posix/crypto_posix.cpp
     src/platform/linux/gamepad_backend.cpp
     src/platform/linux/gamepad_adapter.cpp
+    src/platform/linux/linux_session_watcher.cpp
     src/platform/linux/tray.cpp
     src/platform/linux/updater_adapter.cpp
     ${SATELLITE_LINUX_SCREEN_SOURCES}
@@ -796,6 +798,7 @@ elseif(APPLE)
         "-framework CoreAudio"
         "-framework AudioToolbox"
         "-framework CoreGraphics"
+        "-framework ApplicationServices"
     )
 
     target_compile_options(satellite PRIVATE -Wall -Wextra)
@@ -1671,6 +1674,8 @@ else()
 endif()
 satellite_add_pure_test(test_screen_director tests/test_screen_director.cpp)
 satellite_add_pure_test(test_screen_app_close_reliability tests/test_screen_app_close_reliability.cpp)
+satellite_add_pure_test(test_protocol7_steamos tests/test_protocol7_steamos.cpp)
+satellite_link_opus(test_protocol7_steamos)
 satellite_add_pure_test(test_ipv4_util tests/test_ipv4_util.cpp)
 satellite_add_pure_test(test_semver tests/test_semver.cpp)
 satellite_add_pure_test(test_mdns_rejoin tests/test_mdns_rejoin.cpp)
@@ -2277,6 +2282,7 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         src/net/routes_common.cpp
         src/net/event_stream.cpp
         src/net/admin_json.cpp
+        src/net/machine_id.cpp
         src/net/pairing_keys.cpp
         src/net/pairing_service.cpp
         src/net/local_iface.cpp
@@ -2334,6 +2340,8 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             Threads::Threads
             "-framework IOKit"
             "-framework CoreFoundation"
+            "-framework CoreGraphics"
+            "-framework ApplicationServices"
         )
     else()
         target_link_libraries(satellite_test_route_common PUBLIC
@@ -2378,6 +2386,8 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             target_link_libraries(${name} PRIVATE
                 "-framework IOKit"
                 "-framework CoreFoundation"
+                "-framework CoreGraphics"
+                "-framework ApplicationServices"
             )
         endif()
         add_test(NAME ${name} COMMAND ${name})
@@ -2627,6 +2637,8 @@ if(APPLE)
     target_link_libraries(test_mac_hid_smoke PRIVATE
         "-framework IOKit"
         "-framework CoreFoundation"
+        "-framework CoreGraphics"
+        "-framework ApplicationServices"
     )
     add_test(NAME mac_hid_smoke COMMAND test_mac_hid_smoke)
     set_tests_properties(mac_hid_smoke PROPERTIES SKIP_RETURN_CODE 77)
@@ -2652,6 +2664,8 @@ if(APPLE)
         Threads::Threads
         "-framework IOKit"
         "-framework CoreFoundation"
+        "-framework CoreGraphics"
+        "-framework ApplicationServices"
     )
     add_test(NAME mac_hid_lockfree COMMAND test_mac_hid_lockfree)
 

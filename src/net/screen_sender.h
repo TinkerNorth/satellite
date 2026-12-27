@@ -84,11 +84,17 @@ class ScreenSender {
                       const ShardPlan& plan, uint32_t parityShards, uint64_t startUs,
                       uint64_t lastPacketNumber, uint64_t paceBps) noexcept;
     void sendShard(ScreenLane& lane, const Flight& flight, uint32_t shard) noexcept;
+    void sendShardRange(ScreenLane& lane, const Flight& flight, uint32_t firstShard,
+                        uint32_t endShard, uint64_t& lastPacketNumber, uint64_t* bytesSent,
+                        bool serveBetweenBatches) noexcept;
     void sendCastFrame(CastLane& lane, LanePicture& picture, const PictureRing::Cell& cell,
                        net::SrtpSession& sealer, const MediaAddress& to) noexcept;
     void sendRepair(ScreenLane& lane, const RepairOrder& order) noexcept;
     void addData(ScreenLane& lane, const Flight& flight, uint32_t shard) noexcept;
     void addParity(ScreenLane& lane, const Flight& flight, uint32_t block, uint32_t row) noexcept;
+    void addParityRun(ScreenLane& lane, const Flight& flight, uint32_t block, uint32_t firstRow,
+                      uint32_t count, uint64_t* lastPacketNumber, uint64_t* bytesSent,
+                      uint32_t* repairCounter, bool serveBetweenBatches) noexcept;
     void publishStatus(ScreenLane& lane) noexcept;
     void publishCastStatus(CastLane& lane) noexcept;
 
@@ -101,6 +107,8 @@ class ScreenSender {
                 CastLane* castStatusLane = nullptr) noexcept;
     void flush() noexcept;
     size_t encodeShardHeader(const ScreenLane& lane, const Flight& flight, uint32_t shard) noexcept;
+    size_t encodeShardHeaderInto(const ScreenLane& lane, const Flight& flight, uint32_t shard,
+                                 std::span<uint8_t> dst) noexcept;
 
     static constexpr size_t BATCH = 32;
     static constexpr size_t INBOUND_IN_A_PASS = 64;

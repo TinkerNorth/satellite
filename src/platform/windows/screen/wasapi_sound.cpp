@@ -457,6 +457,9 @@ struct ActiveLoopback {
     IMMDevice* device = nullptr;
     IAudioClient* audioClient = nullptr;
     IAudioCaptureClient* captureClient = nullptr;
+    // Companion silent render IAudioClient3 stream that pulls the Windows shared
+    // audio engine down to minPeriod (2.67-5 ms) when LOOPBACK rejects Client3.
+    IAudioClient* companionRenderClient = nullptr;
     std::string endpointId;
     WinPcmFormat format{};
     bool eventDriven = false;
@@ -464,6 +467,11 @@ struct ActiveLoopback {
 
     void close() noexcept {
         if (audioClient != nullptr) audioClient->Stop();
+        if (companionRenderClient != nullptr) {
+            companionRenderClient->Stop();
+            companionRenderClient->Release();
+            companionRenderClient = nullptr;
+        }
         if (captureClient != nullptr) {
             captureClient->Release();
             captureClient = nullptr;
@@ -1075,7 +1083,46 @@ void WasapiSoundPort::captureLoop(const SoundStart& what, ISoundSink& sink,
 #endif
 
         if (!initializedWithClient3) {
-            active.periodMs = queryPeriodMsForDevice(active.device, active.audioClient, wfx);
+            double activePeriodMs = 10.0;
+#ifdef __IAudioClient3_INTERFACE_DEFINED__
+            // Windows rejects AUDCLNT_STREAMFLAGS_LOOPBACK in IAudioClient3::
+            // InitializeSharedAudioStream. Opening a silent companion render stream
+            // with minPeriod on the same endpoint pulls the shared audio engine period
+            // down from 10 ms to minPeriod (typically 2.67-5 ms) cleanly.
+            {
+                IAudioClient3* renderClient3 = nullptr;
+                if (SUCCEEDED(active.device->Activate(kAudioClient3Iid, CLSCTX_ALL, nullptr,
+                                                      reinterpret_cast<void**>(&renderClient3))) &&
+                    renderClient3 != nullptr) {
+                    UINT32 defPeriod = 0U;
+                    UINT32 fundPeriod = 0U;
+                    UINT32 minPeriod = 0U;
+                    UINT32 maxPeriod = 0U;
+                    if (SUCCEEDED(renderClient3->GetSharedModeEnginePeriod(
+                            wfx, &defPeriod, &fundPeriod, &minPeriod, &maxPeriod)) &&
+                        minPeriod > 0U &&
+                        SUCCEEDED(renderClient3->InitializeSharedAudioStream(0U, minPeriod, wfx,
+                                                                             nullptr)) &&
+                        SUCCEEDED(renderClient3->Start())) {
+                        active.companionRenderClient = renderClient3;
+                        renderClient3 = nullptr;
+                        activePeriodMs =
+                            (static_cast<double>(minPeriod) * 1000.0) /
+                            static_cast<double>(std::max<uint32_t>(wfx->nSamplesPerSec, 1U));
+                    }
+                    if (renderClient3 != nullptr) renderClient3->Release();
+                }
+            }
+#endif
+            if (active.companionRenderClient == nullptr) {
+                REFERENCE_TIME defPeriod = 0;
+                REFERENCE_TIME minPeriod = 0;
+                if (SUCCEEDED(active.audioClient->GetDevicePeriod(&defPeriod, &minPeriod)) &&
+                    defPeriod > 0) {
+                    activePeriodMs = static_cast<double>(defPeriod) / 10'000.0;
+                }
+            }
+            active.periodMs = activePeriodMs;
             hr = active.audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, eventFlags,
                                                 LOOPBACK_BUFFER_DURATION_100NS, 0, wfx, nullptr);
             if (SUCCEEDED(hr)) {

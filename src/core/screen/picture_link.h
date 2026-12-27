@@ -61,11 +61,17 @@ class PictureRing {
         return cells_[static_cast<size_t>(position % CELLS)];
     }
 
+#if defined(__APPLE__) && defined(__aarch64__)
+    static constexpr size_t PICTURE_RING_LINE_BYTES = 128;
+#else
+    static constexpr size_t PICTURE_RING_LINE_BYTES = 64;
+#endif
+
     std::array<Cell, CELLS> cells_;
     uint32_t maxFrameBytes_;
-    std::atomic<uint64_t> published_{0};
-    std::atomic<uint64_t> released_{0};
-    uint64_t taken_ = 0; // the consumer's own
+    alignas(PICTURE_RING_LINE_BYTES) std::atomic<uint64_t> published_{0};
+    alignas(PICTURE_RING_LINE_BYTES) std::atomic<uint64_t> released_{0};
+    alignas(PICTURE_RING_LINE_BYTES) uint64_t taken_ = 0; // the consumer's own
 };
 
 // One order at a time, in one of five states. Whoever moves it out of a ready one has

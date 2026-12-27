@@ -38,6 +38,8 @@ class SharedMemoryBridge {
     bool publishAccessUnit(const satellite::screen::VDisplayAuSlotHeader& hdr,
                            std::span<const uint8_t> payload) noexcept;
 
+    void notifySurfaceReady() noexcept;
+
     bool publishCursor(const satellite::screen::VDisplayCursorSnapshot& meta,
                        std::span<const uint8_t> shapeBytes) noexcept;
 

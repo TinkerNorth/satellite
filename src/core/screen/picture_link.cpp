@@ -15,9 +15,15 @@ int64_t ticksNow() noexcept { return PictureLink::Clock::now().time_since_epoch(
 // ---- the ring ------------------------------------------------------------------
 
 PictureRing::PictureRing(uint32_t maxFrameBytes) : maxFrameBytes_(maxFrameBytes) {
-    // Left unwritten: a page costs memory only once a frame is large enough to
-    // reach it.
-    for (Cell& cell : cells_) cell.bytes = std::make_unique_for_overwrite<uint8_t[]>(maxFrameBytes);
+    // Pre-touch the opening 256 KiB of each cell (one byte per 4 KiB page) so the
+    // first keyframes on the hot encode/send path do not incur OS minor page faults.
+    constexpr size_t PRETOUCH_LIMIT = size_t{256} * 1024U;
+    constexpr size_t PAGE_STEP = 4096U;
+    const size_t pretouchBytes = std::min<size_t>(maxFrameBytes, PRETOUCH_LIMIT);
+    for (Cell& cell : cells_) {
+        cell.bytes = std::make_unique_for_overwrite<uint8_t[]>(maxFrameBytes);
+        for (size_t off = 0; off < pretouchBytes; off += PAGE_STEP) { cell.bytes[off] = 0U; }
+    }
 }
 
 PictureRing::Cell* PictureRing::claim() noexcept {

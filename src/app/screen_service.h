@@ -77,6 +77,24 @@ struct ScreenSettings {
     // Invoked when the 15-second blank-monitors confirmation timer expires without
     // confirmation, so the persisted setting is reverted cleanly.
     std::function<void()> onBlankMonitorsRolledBack{};
+    // Additive D-99 session mode & game-exit behavior readers (safe defaults when null).
+    std::function<OnGameExit()> onGameExit{};
+    std::function<SessionModeKind()> sessionMode{};
+    std::function<bool()> discoverLocalGames{};
+};
+
+// Additive Protocol 7 / D-101 stream quick-settings overrides on POST /api/screen.
+// 0 or std::nullopt = Auto (unchanged).
+struct QuickSettings {
+    uint32_t maxWidth = 0;
+    uint32_t maxHeight = 0;
+    uint32_t maxFps = 0;
+    uint32_t maxBitrateKbps = 0; // 5000..250000 clamps PictureRates::capBps
+    std::optional<HdrMode> hdr;
+    std::optional<VideoCodec> codec;
+    std::optional<ChromaSubsampling> chroma;
+    uint8_t audioChannels = 0;
+    std::string pacingMode; // "lowest_latency" | "balanced" | "smooth"
 };
 
 // A paired device that proved its key, and the address it asked from.
@@ -95,6 +113,10 @@ struct ScreenRequest {
     std::optional<SoundTarget> audio;
     uint32_t keep = 0;
     std::optional<ViewerDescriptor> viewer;
+    // Additive Protocol 7 fields.
+    std::optional<SessionModeKind> sessionMode;
+    std::optional<OnGameExit> onGameExit;
+    std::optional<QuickSettings> quickSettings;
 };
 
 enum class ScreenAnswer : uint8_t {
@@ -148,6 +170,12 @@ struct ScreenDocument {
     std::optional<CaptureStrategy> captureStrategy = std::nullopt;
     SoundStrategy soundStrategyActive = SoundStrategy::LoopbackShared;
     std::optional<StreamTelemetry> telemetry;
+    // Additive D-99 session mode & game-exit fields.
+    std::string sessionMode = "desktop"; // "game" | "desktop"
+    OnGameExit onGameExit = OnGameExit::Desktop;
+    bool cursorSeparate = false;
+    RefreshMultiplier refreshMultiplier = RefreshMultiplier::X2;
+    HdrMode hdrMode = HdrMode::Auto;
 };
 
 // What the operator reads: their own PC, so devices and apps are named.
@@ -251,6 +279,8 @@ struct ScreenWaits {
     std::chrono::milliseconds checkAnswersWithin{12'000};
     std::chrono::milliseconds consentAnswersWithin{65'000};
     std::chrono::milliseconds blankConfirmTimeout{BLANKING_CONFIRM_TIMEOUT_MS};
+    // D-99 launcher-handoff grace (0 in pure/legacy tests if overridden, 5 s default in prod).
+    std::chrono::microseconds launcherHandoffGrace{0};
 };
 
 class ScreenService final : public IScreenSessionsPort {
@@ -277,6 +307,14 @@ class ScreenService final : public IScreenSessionsPort {
     ScreenDocument view(const std::string& deviceId);
     ScreenAnswer put(const ScreenCaller& caller, const ScreenRequest& request);
     CloseResult closeApp(const std::string& deviceId, const std::string& appId, bool force = false);
+    // Full discovered local game & launcher catalog (GET /api/screen/library).
+    struct LibraryDocument {
+        uint32_t epoch = 0;
+        std::vector<FoundApp> apps;
+    };
+    LibraryDocument library();
+    // Offline artwork bytes for `id` (GET /api/screen/apps/{id}/art & /artwork).
+    std::optional<AppArtFile> appArt(const std::string& appId, std::string_view variant);
     // Toggles the Cast receiver's Telemetry HUD live (`off`, `intro`, or `pinned`).
     // Returns true when a Cast device is currently showing and was sent the update.
     bool setCastOverlay(cast::StreamOverlayMode overlay);
@@ -375,6 +413,9 @@ class ScreenService final : public IScreenSessionsPort {
     HdrMode configuredHdrMode() const;
     std::string configuredPhysicalDisplayId() const;
     SoundStrategy configuredSoundStrategy() const;
+    OnGameExit configuredOnGameExit() const;
+    SessionModeKind configuredSessionMode() const;
+    std::string resolveActiveSessionModeLocked(const ScreenView& view) const;
     int64_t steadyNowMs() const noexcept;
     void tickBlankConfirm();
     void recomputeStrategyDecisionsLocked(DisplayStrategyDecision& displayOut,
@@ -452,6 +493,11 @@ class ScreenService final : public IScreenSessionsPort {
     TrackedMutex mutex_{"screen.state"};
     ScreenDirector director_;
     AppTable apps_;
+    std::vector<FoundApp> libraryApps_;
+    std::string pinnedAppId_;
+    std::optional<SessionModeKind> sessionModeOverride_;
+    std::optional<OnGameExit> onGameExitOverride_;
+    uint32_t maxBitrateKbpsOverride_ = 0;
     std::map<std::string, Device> devices_;
     std::map<uint32_t, Stream> streams_;
     std::vector<Job> jobs_;

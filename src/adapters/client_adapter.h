@@ -44,16 +44,24 @@ class ClientAdapter : public IClientPort, public IScreenNoticePort {
                             const RumbleReport& report) override;
     void sendTriggerEffects(const Connection& conn, uint8_t ctrlIdx,
                             const TriggerEffectsReport& report) override;
+    void sendTriggerEffectsEndpoint(const SessionEndpoint& to, uint8_t ctrlIdx,
+                                    const TriggerEffectsReport& report) override;
     void sendPlayerLeds(const Connection& conn, uint8_t ctrlIdx, uint8_t ledMask) override;
+    void sendPlayerLedsEndpoint(const SessionEndpoint& to, uint8_t ctrlIdx,
+                                uint8_t ledMask) override;
     void sendSpeakerAudio(const SessionEndpoint& to, uint8_t ctrlIdx, uint16_t seq,
                           const uint8_t* opus, size_t opusLen) override;
     void sendHapticAudio(const SessionEndpoint& to, uint8_t ctrlIdx, uint16_t seq,
                          const uint8_t* opus, size_t opusLen) override;
     void sendMicLed(const Connection& conn, uint8_t ctrlIdx, uint8_t state) override;
+    void sendMicLedEndpoint(const SessionEndpoint& to, uint8_t ctrlIdx, uint8_t state) override;
     void sendPointerRefused(const SessionEndpoint& to, uint8_t state) override;
+    void sendSessionMode(const SessionEndpoint& to, const SessionModeMessage& msg) override;
     void sendScreenState(const SessionEndpoint& to, uint32_t screenEpoch) override;
     void sendLightbar(const Connection& conn, uint8_t ctrlIdx, uint8_t r, uint8_t g,
                       uint8_t b) override;
+    void sendLightbarEndpoint(const SessionEndpoint& to, uint8_t ctrlIdx, uint8_t r, uint8_t g,
+                              uint8_t b) override;
 
   private:
     static constexpr size_t MAX_CONTROL_INNER_BYTES = 40;

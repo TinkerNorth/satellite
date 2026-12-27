@@ -58,6 +58,8 @@ void initControlBlock(VDisplayControlBlock& block, const uint32_t driverVersion[
     std::memset(block.status.pad0, 0, sizeof(block.status.pad0));
     block.status.driverHeartbeatUs = 0ULL;
     block.status.qpcFrequency = 0ULL;
+    block.surfaceSeq.store(0ULL, std::memory_order_relaxed);
+    std::memset(block.surfaceSeqPad, 0, sizeof(block.surfaceSeqPad));
     std::memset(block.reserved, 0, sizeof(block.reserved));
 }
 

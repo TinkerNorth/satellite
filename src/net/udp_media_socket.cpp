@@ -15,6 +15,12 @@
 #include <cstring>
 #include <vector>
 #else
+#ifdef __linux__
+#include "net/udp_send_batch.h"
+
+#include <netinet/udp.h>
+#include <cstring>
+#endif
 #include <poll.h>
 #endif
 
@@ -50,6 +56,14 @@ template <typename Fn> Fn procAddress(HMODULE module, const char* name) noexcept
     using Anything = void (*)();
     return reinterpret_cast<Fn>(reinterpret_cast<Anything>(GetProcAddress(module, name)));
 }
+#endif
+
+#ifdef __linux__
+#ifndef UDP_SEGMENT
+constexpr int UDP_SEGMENT = 103;
+#endif
+constexpr size_t MAX_GSO_SEGMENTS = 32;
+constexpr size_t MAX_GSO_TOTAL_BYTES = 60000;
 #endif
 
 bool setOption(SOCKET sock, int level, int name, int value) {
@@ -272,6 +286,13 @@ bool UdpMediaSocket::open(uint16_t port, std::string& error) {
 #ifndef _WIN32
     setOption(socket_, IPPROTO_IP, IP_TOS, TOS_VIDEO); // see setDestinations
 #endif
+#if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE) && defined(NET_SERVICE_TYPE_VI)
+    // Mark interactive video class on macOS so Wi-Fi WMM maps directly to AC_VI.
+    setOption(socket_, SOL_SOCKET, SO_NET_SERVICE_TYPE, NET_SERVICE_TYPE_VI);
+#endif
+#ifdef __linux__
+    gsoEnabled_ = true;
+#endif
     setOption(socket_, SOL_SOCKET, SO_RCVBUF, RECEIVE_BUFFER_BYTES);
     setSendBuffer(FIRST_SEND_BUFFER_BYTES);
 #ifdef _WIN32
@@ -364,6 +385,53 @@ UdpMediaSocket::SendOne UdpMediaSocket::sendOne(const OutgoingDatagram& datagram
 }
 #endif
 
+#ifdef __linux__
+UdpMediaSocket::GsoResult UdpMediaSocket::sendBatchGso(std::span<const OutgoingDatagram> batchRun,
+                                                       const UdpSendRun& batch) noexcept {
+    std::array<iovec, MAX_GSO_SEGMENTS> iovs{};
+    for (size_t i = 0; i < batch.count; ++i) {
+        iovs[i].iov_base = const_cast<uint8_t*>(batchRun[i].bytes.data());
+        iovs[i].iov_len = batchRun[i].bytes.size();
+    }
+
+    sockaddr_in to = socketAddress(batchRun[0].to);
+    alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(uint16_t))> control{};
+
+    msghdr msg{};
+    msg.msg_name = &to;
+    msg.msg_namelen = sizeof(to);
+    msg.msg_iov = iovs.data();
+    msg.msg_iovlen = batch.count;
+    msg.msg_control = control.data();
+    msg.msg_controllen = control.size();
+
+    cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+    if (cmsg == nullptr) {
+        gsoEnabled_ = false;
+        return GsoResult::Unsupported;
+    }
+    cmsg->cmsg_level = SOL_UDP;
+    cmsg->cmsg_type = UDP_SEGMENT;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+    const auto segSize = static_cast<uint16_t>(batch.segmentSize);
+    std::memcpy(CMSG_DATA(cmsg), &segSize, sizeof(segSize));
+
+    for (;;) {
+        const ssize_t sent = sendmsg(socket_, &msg, MSG_DONTWAIT);
+        if (sent >= 0) return GsoResult::Sent;
+        const int error = errno;
+        if (error == EINTR) continue;
+        if (error == EAGAIN || error == EWOULDBLOCK || error == ENOBUFS) {
+            outOfBuffers_ = (error == ENOBUFS);
+            return GsoResult::Full;
+        }
+        // NIC, tunnel, or older kernel rejected UDP_SEGMENT; fall back permanently to sendmmsg.
+        gsoEnabled_ = false;
+        return GsoResult::Unsupported;
+    }
+}
+#endif
+
 SendOutcome UdpMediaSocket::send(std::span<const OutgoingDatagram> run) noexcept {
     SendOutcome out;
 #ifdef __linux__
@@ -373,6 +441,22 @@ SendOutcome UdpMediaSocket::send(std::span<const OutgoingDatagram> run) noexcept
     std::array<sockaddr_in, BATCH> addrs{};
     size_t offset = 0;
     while (offset < run.size()) {
+        if (gsoEnabled_) {
+            const UdpSendRun batch =
+                planUdpSendRun(run, offset, MAX_GSO_SEGMENTS, MAX_GSO_TOTAL_BYTES);
+            if (batch.count >= 2) {
+                const GsoResult gso = sendBatchGso(run.subspan(offset, batch.count), batch);
+                if (gso == GsoResult::Sent) {
+                    out.taken += batch.count;
+                    offset += batch.count;
+                    continue;
+                }
+                if (gso == GsoResult::Full) {
+                    out.full = true;
+                    break;
+                }
+            }
+        }
         const size_t count = std::min(BATCH, run.size() - offset);
         for (size_t i = 0; i < count; i++) {
             const OutgoingDatagram& datagram = run[offset + i];

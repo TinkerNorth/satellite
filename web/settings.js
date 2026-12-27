@@ -1,5 +1,9 @@
 ﻿let settingsSavedConfig = {
-  udpPort: 9876, screenPort: 9880, allowScreen: false, autoStart: false, allowMouseControl: true, discoveryBroadcast: true,
+  udpPort: 9876, screenPort: 9880, allowScreen: false, autoStart: false, allowMouseControl: true,
+  allowKeyboardControl: false, allowClipboardSync: false, allowRemoteSleep: false,
+  discoverLocalGames: true, sessionMode: 'auto', onGameExit: 'desktop',
+  gamestreamHost: false, gamestreamHttpPort: 47989, gamestreamAllowDoubleRefresh: true,
+  discoveryBroadcast: true,
   screenDisplayStrategy: 'auto', screenMatchClientMode: true, screenRefreshMultiplier: '2x',
   screenBlankPhysicalMonitors: false, screenHdrMode: 'auto', screenPhysicalDisplayId: '',
   screenSoundStrategy: 'auto',
@@ -19,7 +23,10 @@ const SETTINGS_AUDIO_KEYS = [
 // gated by the controller-audio master switch, and with the opposite default:
 // an absent key reads as OFF. These are consent switches, so a server that
 // predates them, or one that never answered, must not be shown as opted in.
-const SETTINGS_OPTIN_KEYS = ['crashReporting', 'allowScreen'];
+const SETTINGS_OPTIN_KEYS = [
+  'crashReporting', 'allowScreen', 'allowKeyboardControl', 'allowClipboardSync',
+  'allowRemoteSleep', 'gamestreamHost',
+];
 
 // The ports, each with a Save and an Undo of its own: DOM id, saved-config key and
 // POST key are the same string, and the reply says why it refused one in
@@ -264,10 +271,27 @@ function wireSettingsListenersOnce() {
     'screenRefreshMultiplier',
     'screenHdrMode',
     'screenSoundStrategy',
+    'sessionMode',
+    'onGameExit',
   ].forEach((k) => {
     const sel = document.getElementById('settings-' + k);
     if (sel) sel.addEventListener('change', () => settingsSaveImmediateSelect(sel, k, k));
   });
+
+  const discoverGamesEl = document.getElementById('settings-discoverLocalGames');
+  if (discoverGamesEl) {
+    discoverGamesEl.addEventListener('change', () =>
+      settingsSaveImmediateToggle(discoverGamesEl, 'discoverLocalGames', 'discoverLocalGames', {
+        refreshScreen: true,
+      }));
+  }
+
+  const gsDoubleEl = document.getElementById('settings-gamestreamAllowDoubleRefresh');
+  if (gsDoubleEl) {
+    gsDoubleEl.addEventListener('change', () =>
+      settingsSaveImmediateToggle(
+        gsDoubleEl, 'gamestreamAllowDoubleRefresh', 'gamestreamAllowDoubleRefresh'));
+  }
 
   const matchClientEl = document.getElementById('settings-screenMatchClientMode');
   if (matchClientEl) {
@@ -390,6 +414,18 @@ async function initSettings() {
     if (typeof d.screenSoundStrategy === 'string') {
       settingsSavedConfig.screenSoundStrategy = d.screenSoundStrategy;
     }
+    if (typeof d.sessionMode === 'string') settingsSavedConfig.sessionMode = d.sessionMode;
+    if (typeof d.onGameExit === 'string') settingsSavedConfig.onGameExit = d.onGameExit;
+    settingsSavedConfig.discoverLocalGames = d.discoverLocalGames !== false;
+    settingsSavedConfig.gamestreamAllowDoubleRefresh = d.gamestreamAllowDoubleRefresh !== false;
+    const discoverEl = document.getElementById('settings-discoverLocalGames');
+    if (discoverEl) discoverEl.checked = settingsSavedConfig.discoverLocalGames;
+    const smEl = document.getElementById('settings-sessionMode');
+    if (smEl) smEl.value = settingsSavedConfig.sessionMode;
+    const ogeEl = document.getElementById('settings-onGameExit');
+    if (ogeEl) ogeEl.value = settingsSavedConfig.onGameExit;
+    const gsDblEl = document.getElementById('settings-gamestreamAllowDoubleRefresh');
+    if (gsDblEl) gsDblEl.checked = settingsSavedConfig.gamestreamAllowDoubleRefresh;
     // Absent key (pre-1.6 server) defaults to on, matching the config default.
     settingsSavedConfig.discoveryBroadcast = d.discoveryBroadcastEnabled !== false;
     // Same rule for a server that predates controller audio: absent is on.

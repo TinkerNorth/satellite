@@ -8,6 +8,8 @@
 #include <roapi.h>
 #include <winstring.h>
 
+#include <atomic>
+
 namespace satellite::screen::win {
 
 // Standard WinRT / Windows.Graphics.Capture ABI definitions matching the Windows 10/11 SDK.
@@ -93,6 +95,50 @@ constexpr IID IID_IGraphicsCaptureSession3Abi = {
     0xF2CDD966, 0x22AE, 0x5EA1, {0x95, 0x96, 0x3A, 0x28, 0x93, 0x44, 0xC3, 0xBE}};
 constexpr IID IID_IDirect3DDxgiInterfaceAccessAbi = {
     0xA9B3D012, 0x3DF2, 0x4EE3, {0xB8, 0xD1, 0x86, 0x95, 0xF4, 0x57, 0xD3, 0xC1}};
+// Parameterized WinRT IID for ITypedEventHandler<Direct3D11CaptureFramePool*, IInspectable*>.
+constexpr IID IID_WgcFrameArrivedHandlerAbi = {
+    0x51A947F7, 0x79CF, 0x5A3E, {0xA3, 0xA5, 0x12, 0x89, 0xCF, 0xA6, 0xDF, 0xE8}};
+constexpr IID IID_IAgileObjectAbi = {
+    0x94EA2B94, 0xE9CC, 0x49E0, {0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90}};
+
+struct WgcFrameArrivedHandler final : IUnknown {
+    explicit WgcFrameArrivedHandler(HANDLE wakeEvent) noexcept : wakeEvent_(wakeEvent) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (ppv == nullptr) return E_POINTER;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_WgcFrameArrivedHandlerAbi) ||
+            IsEqualIID(riid, IID_IAgileObjectAbi)) {
+            *ppv = static_cast<IUnknown*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return refCount_.fetch_add(1UL, std::memory_order_relaxed) + 1UL;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG next = refCount_.fetch_sub(1UL, std::memory_order_acq_rel) - 1UL;
+        if (next == 0UL) delete this;
+        return next;
+    }
+
+    virtual HRESULT STDMETHODCALLTYPE Invoke(IDirect3D11CaptureFramePoolAbi* /*sender*/,
+                                             IInspectable* /*args*/) {
+        const HANDLE ev = wakeEvent_.load(std::memory_order_acquire);
+        if (ev != nullptr) SetEvent(ev);
+        return S_OK;
+    }
+
+    void detachEvent() noexcept { wakeEvent_.store(nullptr, std::memory_order_release); }
+
+  private:
+    std::atomic<ULONG> refCount_{1UL};
+    std::atomic<HANDLE> wakeEvent_{nullptr};
+};
 
 using CreateDirect3D11DeviceFromDXGIDeviceFn = HRESULT(WINAPI*)(IDXGIDevice*, IInspectable**);
 
@@ -247,6 +293,18 @@ bool WgcCapture::initialize(ID3D11Device* device, ID3D11DeviceContext* context, 
     poolWidth_ = width;
     poolHeight_ = height;
 
+    if (frameArrivedEvent_ != nullptr) {
+        auto* handler = new WgcFrameArrivedHandler(frameArrivedEvent_);
+        INT64 token = 0;
+        if (SUCCEEDED(pool->add_FrameArrived(handler, &token))) {
+            frameArrivedHandler_.reset(handler);
+            frameArrivedToken_ = token;
+            frameArrivedRegistered_ = true;
+        } else {
+            handler->Release();
+        }
+    }
+
     ComPtr<IGraphicsCaptureSessionAbi> sess;
     hr = pool->CreateCaptureSession(item.get(), sess.put());
     if (FAILED(hr) || !sess) {
@@ -385,6 +443,20 @@ WgcAcquiredFrame WgcCapture::acquire() {
 }
 
 void WgcCapture::shutdown() noexcept {
+    if (frameArrivedRegistered_ && framePool_) {
+        ComPtr<IDirect3D11CaptureFramePoolAbi> pool;
+        if (SUCCEEDED(
+                framePool_->QueryInterface(IID_IDirect3D11CaptureFramePoolAbi, pool.vput())) &&
+            pool) {
+            pool->remove_FrameArrived(frameArrivedToken_);
+        }
+        frameArrivedRegistered_ = false;
+        frameArrivedToken_ = 0;
+    }
+    if (frameArrivedHandler_) {
+        static_cast<WgcFrameArrivedHandler*>(frameArrivedHandler_.get())->detachEvent();
+        frameArrivedHandler_.reset();
+    }
     if (session_) closeIfClosable(session_.get());
     if (framePool_) closeIfClosable(framePool_.get());
     session_.reset();

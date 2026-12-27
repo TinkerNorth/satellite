@@ -38,6 +38,9 @@ struct InDriverEncodeConfig {
 };
 
 struct InDriverEncodeFrame {
+    using DirectPublishFn = void (*)(void* ctx, std::span<const uint8_t> annexB, bool keyframe,
+                                     bool hdr10, uint32_t encodeUs) noexcept;
+
     ID3D11Texture2D* surface = nullptr;
     uint32_t orderId = 0U;
     uint32_t frame = 0U;
@@ -48,10 +51,13 @@ struct InDriverEncodeFrame {
     uint32_t maxBytes = 0U;
     uint64_t captureQpc = 0ULL;
     uint32_t captureWaitUs = 0U;
+    DirectPublishFn directPublish = nullptr;
+    void* directPublishCtx = nullptr;
 };
 
 struct InDriverEncodeResult {
     bool ok = false;
+    bool publishedDirect = false;
     bool leftOut = false;
     bool cannotPredict = false;
     bool keyframe = false;

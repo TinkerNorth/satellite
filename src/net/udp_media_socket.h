@@ -19,7 +19,7 @@
 
 namespace satellite::screen {
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
 struct UdpSendRun;
 #endif
 
@@ -63,6 +63,13 @@ class UdpMediaSocket final : public IMediaSocket {
     LPFN_WSASENDMSG wsaSendMsg_ = nullptr;
     bool usoEnabled_ = false; // set in open(), read/cleared on the send thread
     std::unique_ptr<QwaveState> qwave_;
+#endif
+
+#ifdef __linux__
+    enum class GsoResult : uint8_t { Sent, Full, Unsupported };
+    GsoResult sendBatchGso(std::span<const OutgoingDatagram> batchRun,
+                           const UdpSendRun& batch) noexcept;
+    bool gsoEnabled_ = true; // cleared permanently if kernel/NIC rejects UDP_SEGMENT
 #endif
 
     SOCKET socket_ = INVALID_SOCKET;

@@ -24,6 +24,7 @@
 #include "net/mdns_responder.h"
 #include "net/pairing.h"
 #include "net/session_crypto.h"
+#include "net/tls.h"
 
 #include "adapters/client_adapter.h"
 #include "adapters/log_adapter.h"
@@ -230,15 +231,21 @@ static int runSatellite() {
         satellite::audio::OpusCodecFactory audioCodecs;
         SessionService svc(gamepadAdapter, clientAdapter, logAdapter, deriveSessionKey,
                            &audioCodecs);
+        svc.setKeyDeriverEx(deriveSessionKeyEx);
         svc.setAudioPolicy(audioPolicyFromConfig);
         svc.setMousePolicy(mouseControlAllowedFromConfig);
+        svc.setKeyboardPolicy(keyboardControlAllowedFromConfig);
+        svc.setClipboardPolicy(clipboardSyncAllowedFromConfig);
         auto castMedia = std::make_shared<satellite::cast::CastMediaBridge>();
         const satellite::screen::ScreenHostPorts screenPorts =
             satellite::screen::makeMacScreenHostPorts(
                 satellite::cast::castPort(SATELLITE_VERSION, castMedia), &logAdapter);
+        satellite::screen::ScreenWaits screenWaits;
+        screenWaits.launcherHandoffGrace =
+            std::chrono::microseconds(satellite::screen::LAUNCHER_HANDOFF_GRACE_US);
         satellite::screen::ScreenService screen(
             screenPorts.refs(), screenSettingsFromConfig(), svc, screenEpoch, logAdapter,
-            satellite::screen::fastestGfKernel().multiplyAdd, {}, castMedia);
+            satellite::screen::fastestGfKernel().multiplyAdd, screenWaits, castMedia);
         svc.setScreenHost({[&screen] { return screen.mediaSupport(); }, screenAllowedFromConfig,
                            &screenEpoch, &clientAdapter, &screen});
         svc.setSessionWakeCallback(wakeMaintenance);
@@ -246,19 +253,24 @@ static int runSatellite() {
         setListeningStateCallback(requestTrayRefresh);
         auto lastNetworkIface =
             std::make_shared<std::string>(g_configStore->current()->networkInterface);
+        auto lastGamestream = std::make_shared<bool>(g_configStore->current()->gamestreamHost);
         auto ifaceMtx = std::make_shared<std::mutex>();
-        g_configStore->setChangeCallback([lastNetworkIface, ifaceMtx] {
+        g_configStore->setChangeCallback([lastNetworkIface, lastGamestream, ifaceMtx] {
             wakeDiscovery();
-            const std::string nextIface = g_configStore->current()->networkInterface;
-            bool ifaceChanged = false;
+            const auto cur = g_configStore->current();
+            bool mdnsChanged = false;
             {
                 std::lock_guard<std::mutex> lk(*ifaceMtx);
-                if (*lastNetworkIface != nextIface) {
-                    *lastNetworkIface = nextIface;
-                    ifaceChanged = true;
+                if (*lastNetworkIface != cur->networkInterface) {
+                    *lastNetworkIface = cur->networkInterface;
+                    mdnsChanged = true;
+                }
+                if (*lastGamestream != cur->gamestreamHost) {
+                    *lastGamestream = cur->gamestreamHost;
+                    mdnsChanged = true;
                 }
             }
-            if (ifaceChanged) requestMdnsRejoin();
+            if (mdnsChanged) requestMdnsRejoin();
             requestTrayRefresh();
         });
 
@@ -279,8 +291,14 @@ static int runSatellite() {
         // The routes and the servers they are registered on, here for the
         // whole run: the server threads are joined before any of these goes.
         PinRotation pins;
-        const RouteServices services{svc,           pins,    &updateService,
-                                     &controllerDb, &screen, openScreenPermission};
+        const RouteServices services{svc,
+                                     pins,
+                                     &updateService,
+                                     &controllerDb,
+                                     &screen,
+                                     openScreenPermission,
+                                     nullptr,
+                                     &serverCertSha256Hex};
         HttpServers servers;
         screen.setChangeCallback(requestTrayRefresh);
         screen.start();

@@ -6,7 +6,8 @@ class SessionService;
 class UpdateService;
 namespace satellite {
 class ControllerDbService;
-}
+class IGameStreamHostPort;
+} // namespace satellite
 namespace satellite::screen {
 class ScreenService;
 }
@@ -26,4 +27,10 @@ struct RouteServices {
     // Opens the system's own page where recording the screen and the sound is permitted.
     // Null where the system asks for no such permission; the route then answers 503.
     void (*openScreenPermission)() = nullptr;
+    // Optional clean-room GameStream LAN compatibility host (off by default).
+    satellite::IGameStreamHostPort* gamestream = nullptr;
+    // Optional SHA-256 hex fingerprint of the client HTTPS server certificate,
+    // used to bind QR pairing URIs and SPAKE2+ channel bindings without forcing
+    // route-unit tests to link OpenSSL TLS server state.
+    std::string (*certFingerprint)() = nullptr;
 };

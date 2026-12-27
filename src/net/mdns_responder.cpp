@@ -92,7 +92,11 @@ void fillServiceInputs(mdns::ResponseInputs& out, const std::string& instanceLab
         {"pair", std::to_string(DEFAULT_CLIENT_PORT)},
         {"http", std::to_string(DEFAULT_CLIENT_PORT)},
         {"mid", ensureMachineId()},
+        {"proto", std::to_string(PROTOCOL_VERSION)},
     };
+    const std::string mac = compactMacHex(primaryMacAddress(cfg->networkInterface));
+    if (!mac.empty()) out.txtPairs.push_back({"mac", mac});
+    if (cfg->gamestreamHost) out.txtPairs.push_back({"gs", "1"});
     if (ipv4 != nullptr) out.ipv4 = ipv4;
 }
 

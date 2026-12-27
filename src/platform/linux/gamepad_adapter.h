@@ -50,7 +50,15 @@ class GamepadAdapter : public IGamepadPort {
 
     // Button level is tracked so a held click fires one press/one release.
     bool submitRelativeMouse(int dx, int dy, const MouseButtons& buttons, int wheelV) override;
+    bool submitRelativeMouseEx(int dx, int dy, const MouseButtons& buttons, int wheelV,
+                               int wheelH) override;
+    bool submitAbsolutePointer(uint16_t xNorm, uint16_t yNorm, const MouseButtons& buttons,
+                               uint8_t flags, int wheelV = 0, int wheelH = 0) override;
+    bool submitKeyboard(uint16_t hidUsage, uint16_t modifiers, uint8_t flags) override;
+    void releaseAllKeys() override;
     bool supportsRelativeMouse() const override { return true; }
+    bool supportsKeyboard() const override { return true; }
+    bool supportsAbsolutePointer() const override { return true; }
 
     // uinput has no battery ioctl, so queue the latest sample lock-free on the
     // receive thread and mirror changes to /tmp/satellite/controller<serial>/battery
@@ -113,9 +121,11 @@ class GamepadAdapter : public IGamepadPort {
     };
 
     int openUinputDevice(uint32_t serial, GamepadIdentity identity);
-    int openMotionUinputDevice(uint32_t serial);
-    int openTouchpadUinputDevice(uint32_t serial);
+    int openMotionUinputDevice(uint32_t serial, GamepadIdentity identity);
+    int openTouchpadUinputDevice(uint32_t serial, GamepadIdentity identity);
     int openRelMouseUinputDevice();
+    int openAbsMouseUinputDevice();
+    int openKeyboardUinputDevice();
 
     void startReader(uint32_t serial, Device& dev);
     void stopReader(uint32_t serial, Device& dev);
@@ -143,7 +153,11 @@ class GamepadAdapter : public IGamepadPort {
     LightbarCallback lightbarCb_;
 
     int relMouseFd_ = -1;
+    int absMouseFd_ = -1;
+    int keyboardFd_ = -1;
     MouseButtons relMouseBtns_;
+    MouseButtons absMouseBtns_;
+    std::array<bool, 256> pressedHidKeys_{};
 
     const std::string proxyDir_ = "/tmp/satellite";
 };

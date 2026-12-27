@@ -25,7 +25,9 @@ struct PointerFrame {
     int slot = -1;
     uint32_t row = 0;
     bool sessionScoped = false;
+    bool rawRelative = false;
     TouchpadReport report{};
+    PointerRelReport rawRel{};
 };
 
 struct PointerCommand {
@@ -49,6 +51,7 @@ struct PointerMotion {
     int dx = 0;
     int dy = 0;
     int wheel = 0;
+    int wheelH = 0;
     MouseButtons buttons;
     bool buttonsChanged = false;
 };
@@ -95,13 +98,25 @@ class PointerWorker {
         std::chrono::steady_clock::time_point refusedNotifiedAt{};
     };
 
+    struct PendingSubmit {
+        bool active = false;
+        int dx = 0;
+        int dy = 0;
+        int wheel = 0;
+        int wheelH = 0;
+        int slot = -1;
+        uint32_t row = 0;
+        bool hadChange = false;
+    };
+
     void run();
     bool hasWork() const;
     bool drainCommands();
-    void process(const PointerFrame& frame);
+    void process(const PointerFrame& frame, PendingSubmit& pending);
+    void flushPending(PendingSubmit& pending);
     void apply(const PointerCommand& command);
     void releaseAllButtons();
-    bool submit(int dx, int dy, int wheel);
+    bool submit(int dx, int dy, int wheel, int wheelH = 0);
     void record(int slot, uint32_t row, bool ok);
     bool sendPointerRefused(int slot, uint32_t row, uint8_t state);
     Session& session(int slot, uint32_t row);

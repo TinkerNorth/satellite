@@ -39,6 +39,9 @@ bool isFillerNal(VideoCodec codec, std::span<const uint8_t> nal) noexcept {
         return h264NalType(nal) == H264_NAL_FILLER;
     case VideoCodec::Hevc:
         return hevcNalType(nal) == HEVC_NAL_FILLER;
+    case VideoCodec::Av1:
+    case VideoCodec::PyroWave:
+        return false;
     }
     return false;
 }
@@ -49,6 +52,9 @@ bool isSpsNal(VideoCodec codec, std::span<const uint8_t> nal) noexcept {
         return h264NalType(nal) == H264_NAL_SPS;
     case VideoCodec::Hevc:
         return hevcNalType(nal) == HEVC_NAL_SPS;
+    case VideoCodec::Av1:
+    case VideoCodec::PyroWave:
+        return false;
     }
     return false;
 }
@@ -61,6 +67,9 @@ bool isVclNal(VideoCodec codec, std::span<const uint8_t> nal) noexcept {
     }
     case VideoCodec::Hevc:
         return nal.size() >= 2U && hevcNalType(nal) < 32U;
+    case VideoCodec::Av1:
+    case VideoCodec::PyroWave:
+        return false;
     }
     return false;
 }
@@ -73,6 +82,9 @@ bool isIrapNal(VideoCodec codec, std::span<const uint8_t> nal) noexcept {
         const uint8_t t = hevcNalType(nal);
         return nal.size() >= 2U && t >= 16U && t <= 21U;
     }
+    case VideoCodec::Av1:
+    case VideoCodec::PyroWave:
+        return false;
     }
     return false;
 }

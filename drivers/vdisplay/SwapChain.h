@@ -6,6 +6,7 @@
 #pragma once
 
 #include "DeviceContext.h"
+#include "HardwareCursor.h"
 #include "InDriverEncode.h"
 
 #include <d3d11.h>
@@ -44,7 +45,10 @@ class SwapChainProcessor {
     bool initD3D11Device() noexcept;
     bool initStagingPool(uint32_t width, uint32_t height, bool hdr10) noexcept;
     bool runFusedConvertPass(ID3D11Texture2D* srcTex, uint32_t srcW, uint32_t srcH,
-                             DXGI_FORMAT srcFmt, uint32_t slotIdx, bool hdr10Output) noexcept;
+                             DXGI_FORMAT srcFmt, uint32_t slotIdx, bool hdr10Output,
+                             bool cursorSeparate) noexcept;
+    void updateCursorOverlayTexture(bool cursorSeparate) noexcept;
+    void releaseCursorOverlay() noexcept;
     void releaseStagingPool() noexcept;
     void releaseSrvCache() noexcept;
     ID3D11ShaderResourceView* getOrCreateSrv(ID3D11Texture2D* srcTex, uint32_t srcW, uint32_t srcH,
@@ -96,6 +100,15 @@ class SwapChainProcessor {
     bool poolHdr10_ = false;
     uint32_t nextPoolSlot_ = 0U;
     int32_t newestPoolSlot_ = -1;
+    bool poolFresh_ = false;
+    bool cursorDirty_ = false;
+
+    ID3D11Texture2D* cursorTex_ = nullptr;
+    ID3D11ShaderResourceView* cursorSrv_ = nullptr;
+    uint32_t cursorTexW_ = 0U;
+    uint32_t cursorTexH_ = 0U;
+    uint32_t cursorShapeGen_ = 0U;
+    DriverCursorOverlay cursorOverlay_{};
 
     struct SrvCacheEntry {
         ID3D11Texture2D* texture = nullptr;

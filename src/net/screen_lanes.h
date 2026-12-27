@@ -26,7 +26,14 @@ inline constexpr size_t MAX_LANES = 4;
 
 // A hot thread's passes over the table. Odd while it is inside one, so whoever
 // took a stream out of the table knows when nothing can still be using it.
-class PassCount {
+// Cache-line aligned so senderPass_ and receiverPass_ never false-share.
+#if defined(__APPLE__) && defined(__aarch64__)
+inline constexpr size_t PASS_COUNT_LINE_BYTES = 128;
+#else
+inline constexpr size_t PASS_COUNT_LINE_BYTES = 64;
+#endif
+
+class alignas(PASS_COUNT_LINE_BYTES) PassCount {
   public:
     void enter() noexcept { count_.fetch_add(1, std::memory_order_seq_cst); }
     void leave() noexcept { count_.fetch_add(1, std::memory_order_seq_cst); }

@@ -5,6 +5,7 @@
 // file for a stable identity.
 #include "tls.h"
 #include "config.h" // configPath()
+#include "core/hex.h"
 
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -114,4 +115,18 @@ bool ensureServerCert(std::string& certPath, std::string& keyPath) {
 
     if (fileExists(certPath) && fileExists(keyPath)) return true;
     return generateSelfSigned(certPath, keyPath);
+}
+
+std::string serverCertSha256Hex() {
+    const std::string certPath = certDir() + "/server-cert.pem";
+    FILE* f = std::fopen(certPath.c_str(), "rb");
+    if (f == nullptr) return {};
+    X509* cert = PEM_read_X509(f, nullptr, nullptr, nullptr);
+    (void)std::fclose(f);
+    if (cert == nullptr) return {};
+    unsigned char digest[32] = {};
+    unsigned int digestLen = 0U;
+    const bool ok = X509_digest(cert, EVP_sha256(), digest, &digestLen) == 1 && digestLen == 32U;
+    X509_free(cert);
+    return ok ? hexEncode(digest, 32U) : std::string{};
 }

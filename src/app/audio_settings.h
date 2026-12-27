@@ -7,3 +7,5 @@ ControllerAudioPolicy audioPolicyFromConfig();
 bool controllerAudioEnabled();
 bool keepDefaultAudioDevice();
 bool mouseControlAllowedFromConfig();
+bool keyboardControlAllowedFromConfig();
+bool clipboardSyncAllowedFromConfig();

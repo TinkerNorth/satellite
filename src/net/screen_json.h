@@ -18,6 +18,8 @@ bool parseOverlayRequest(const Json& body, cast::StreamOverlayMode& out);
 
 // `desktopName` is the reader's word for the PC as it is.
 JsonOut screenStateJson(const ScreenDocument& document, const std::string& desktopName);
+JsonOut screenLibraryJson(const ScreenService::LibraryDocument& library,
+                          const std::string& desktopName);
 JsonOut castTargetsJson(const CastSearch& search);
 
 JsonOut screenOverviewJson(const ScreenOverview& overview);

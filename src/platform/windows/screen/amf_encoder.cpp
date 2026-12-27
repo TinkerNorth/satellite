@@ -35,7 +35,7 @@ int64_t computeAmfVbvBits(uint64_t bps, uint32_t fps, uint32_t maxFrameBytes) no
     const uint64_t oneFrameBits = std::max<uint64_t>(bps / clampedFps, 16'000ULL);
     const uint64_t maxFrameBits = static_cast<uint64_t>(maxFrameBytes) * 8ULL;
     const uint64_t chosen =
-        maxFrameBits > 0ULL ? std::max(oneFrameBits, maxFrameBits) : oneFrameBits;
+        maxFrameBits > 0ULL ? std::min(oneFrameBits, maxFrameBits) : oneFrameBits;
     return static_cast<int64_t>(std::min<uint64_t>(chosen, 250'000'000ULL));
 }
 
@@ -498,12 +498,20 @@ WinEncodeOutput AmfEncoder::encode(const WinEncodeInput& in) {
     }
 
     if (!in.isAgain && in.bitsPerSecond > 0ULL) {
-        if (!applyDynamicBitrate(in.bitsPerSecond, in.maxBytes)) { currentMaxBytes_ = in.maxBytes; }
+        const auto targetBps = static_cast<uint64_t>(clampAmfBitrate(in.bitsPerSecond));
+        const uint64_t nowUs = BitrateReconfigGate::steadyNowUs();
+        if (bitrateGate_.shouldReconfigure(currentBitrate_, targetBps, nowUs)) {
+            if (applyDynamicBitrate(targetBps, in.maxBytes)) {
+                bitrateGate_.record(nowUs);
+            } else {
+                currentMaxBytes_ = in.maxBytes;
+            }
+        }
     }
 
     amf::AMFSurfacePtr surface;
     AMF_RESULT res = AMF_OK;
-    if (in.isAgain && lastSurface_ != nullptr && lastSurfaceTex_ == in.nv12Texture) {
+    if (lastSurface_ != nullptr && lastSurfaceTex_ == in.nv12Texture) {
         surface = lastSurface_;
     } else {
         res = context_->CreateSurfaceFromDX11Native(in.nv12Texture, &surface, nullptr);
@@ -544,9 +552,9 @@ WinEncodeOutput AmfEncoder::encode(const WinEncodeInput& in) {
             const AMF_RESULT p2 = surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_INSERT_HEADER, true);
             if (p1 != AMF_OK || p2 != AMF_OK) { needFirstKeyframe_ = true; }
         }
-    } else if (in.isAgain) {
+    } else {
         // Clear any IDR / header-insert properties carried over from a previous
-        // keyframe that used this same AMFSurface wrapper.
+        // keyframe that reused this cached AMFSurface wrapper.
         if (codec_ == VideoCodec::H264) {
             surface->SetProperty(AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE,
                                  static_cast<amf_int64>(AMF_VIDEO_ENCODER_PICTURE_TYPE_NONE));
@@ -650,6 +658,7 @@ WinEncodeOutput AmfEncoder::encode(const WinEncodeInput& in) {
 void AmfEncoder::shutdown() noexcept {
     lastSurface_ = nullptr;
     lastSurfaceTex_ = nullptr;
+    bitrateGate_.reset();
     if (component_ != nullptr) {
         const AMF_RESULT st = component_->Terminate();
         if (st != AMF_OK) { component_ = nullptr; }

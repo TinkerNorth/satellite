@@ -9,10 +9,37 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <optional>
 #include <thread>
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
+
 namespace satellite {
+
+namespace detail {
+inline void cpuSpinPause() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    _mm_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#if defined(_MSC_VER)
+    __yield();
+#else
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
+#else
+    std::this_thread::yield();
+#endif
+}
+
+#if defined(__APPLE__) && defined(__aarch64__)
+inline constexpr size_t WAKE_CACHE_LINE = 128;
+#else
+inline constexpr size_t WAKE_CACHE_LINE = 64;
+#endif
+} // namespace detail
 
 class TimedWake {
   public:
@@ -29,17 +56,25 @@ class TimedWake {
     // Returns once notified since the last return, or at `until`. What was written
     // before the notify is visible after.
     void wait(std::optional<Clock::time_point> until) noexcept {
+        uint32_t spinIters = 0;
         while (!pending_.exchange(false, std::memory_order_seq_cst)) {
             if (!until) {
                 sleep(std::nullopt);
+                spinIters = 0;
                 continue;
             }
             const Clock::duration left = *until - Clock::now();
             if (left <= Clock::duration::zero()) return;
-            // No system wakes a thread reliably inside a millisecond.
+            // No system wakes a thread reliably inside a millisecond: use a hybrid
+            // pause loop for tight sub-ms bursts without burning syscalls on every tick.
             if (left <= SPIN_BELOW) {
-                std::this_thread::yield();
+                if ((++spinIters & 63U) == 0U && left > TIGHT_SPIN_BELOW) {
+                    std::this_thread::yield();
+                } else {
+                    detail::cpuSpinPause();
+                }
             } else {
+                spinIters = 0;
                 sleep(left - SPIN_BELOW / 2);
             }
         }
@@ -47,6 +82,7 @@ class TimedWake {
 
   private:
     static constexpr std::chrono::microseconds SPIN_BELOW{1000};
+    static constexpr std::chrono::microseconds TIGHT_SPIN_BELOW{150};
 
     void sleep(std::optional<Clock::duration> limit) noexcept {
         sleeping_.store(true, std::memory_order_seq_cst);
@@ -62,9 +98,9 @@ class TimedWake {
         sleeping_.store(false, std::memory_order_seq_cst);
     }
 
-    TimedSemaphore semaphore_;
-    std::atomic<bool> pending_{false};
-    std::atomic<bool> sleeping_{false};
+    alignas(detail::WAKE_CACHE_LINE) TimedSemaphore semaphore_;
+    alignas(detail::WAKE_CACHE_LINE) std::atomic<bool> pending_{false};
+    alignas(detail::WAKE_CACHE_LINE) std::atomic<bool> sleeping_{false};
 };
 
 } // namespace satellite

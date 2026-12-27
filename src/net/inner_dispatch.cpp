@@ -70,10 +70,12 @@ DispatchResult dispatchInnerMessage(SessionService& svc, uint32_t token, uint16_
         break;
     }
     case satellite::InboundMessage::Pointer: {
-        // Protocol v5 session-scoped pointer (no leading ctrlIdx): 18-byte v2
-        // pointer payload so mouse control works with 0 bound controllers.
+        // Protocol v5/v6 (18 B) or v7 (24 B with scrollH + eventTimeUs) session-scoped
+        // pointer payload (no leading ctrlIdx), working with 0 bound controllers.
         if (msgLen < TOUCHPAD_WIRE_PAYLOAD_BYTES_V2) break;
-        const TouchpadReport report = decodeTouchpadReportV2(payload);
+        const TouchpadReport report = (msgLen >= TOUCHPAD_WIRE_PAYLOAD_BYTES_V7)
+                                          ? decodeTouchpadReportV7(payload)
+                                          : decodeTouchpadReportV2(payload);
         svc.handlePointerData(token, report);
         result.handled = true;
         break;
@@ -88,6 +90,79 @@ DispatchResult dispatchInnerMessage(SessionService& svc, uint32_t token, uint16_
         AudioFrameHeader hdr = decodeAudioFrameHeader(payload);
         svc.handleMicAudio(token, hdr.ctrlIdx, hdr.seq, payload + AUDIO_WIRE_HEADER_BYTES,
                            (size_t)(msgLen - AUDIO_WIRE_HEADER_BYTES));
+        result.handled = true;
+        break;
+    }
+    case satellite::InboundMessage::Keyboard: {
+        if (msgLen < KEYBOARD_WIRE_PAYLOAD_BYTES) break;
+        svc.handleKeyboardData(token, decodeKeyboardReport(payload));
+        result.handled = true;
+        break;
+    }
+    case satellite::InboundMessage::Text: {
+        if (msgLen <= TEXT_WIRE_HEADER_BYTES) break;
+        const uint16_t seq = satellite::readLE16(payload + 0);
+        const uint16_t utf8Len = satellite::readLE16(payload + 2);
+        if (utf8Len == 0U || utf8Len > static_cast<uint16_t>(TEXT_WIRE_MAX_UTF8_BYTES) ||
+            static_cast<size_t>(TEXT_WIRE_HEADER_BYTES) + utf8Len > msgLen) {
+            break;
+        }
+        const char* chars = reinterpret_cast<const char*>(payload + TEXT_WIRE_HEADER_BYTES);
+        if (std::memchr(chars, '\0', utf8Len) != nullptr) break;
+        TextReport report;
+        report.seq = seq;
+        report.utf8.assign(chars, utf8Len);
+        svc.handleTextData(token, report);
+        result.handled = true;
+        break;
+    }
+    case satellite::InboundMessage::PointerAbs: {
+        if (msgLen < POINTER_ABS_WIRE_PAYLOAD_BYTES) break;
+        svc.handlePointerAbsData(token, decodePointerAbsReport(payload));
+        result.handled = true;
+        break;
+    }
+    case satellite::InboundMessage::PointerRel: {
+        if (msgLen < POINTER_REL_WIRE_PAYLOAD_BYTES) break;
+        svc.handlePointerRelData(token, decodePointerRelReport(payload));
+        result.handled = true;
+        break;
+    }
+    case satellite::InboundMessage::Touch: {
+        if (msgLen < TOUCH_WIRE_HEADER_BYTES + TOUCH_POINT_WIRE_BYTES) break;
+        const TouchReport tr = decodeTouchReport(payload, msgLen);
+        if (tr.contactCount == 0U) break;
+        svc.handleTouchData(token, tr);
+        result.handled = true;
+        break;
+    }
+    case satellite::InboundMessage::Pen: {
+        if (msgLen < PEN_WIRE_PAYLOAD_BYTES) break;
+        svc.handlePenData(token, decodePenReport(payload));
+        result.handled = true;
+        break;
+    }
+    case satellite::InboundMessage::Clipboard: {
+        if (msgLen < CLIPBOARD_WIRE_HEADER_BYTES) break;
+        ClipboardMessage msg;
+        msg.transferId = satellite::readBE32(payload + 0);
+        msg.chunkIdx = satellite::readBE16(payload + 4);
+        msg.chunkTotal = satellite::readBE16(payload + 6);
+        msg.flags = payload[8];
+        msg.mimeType = payload[9];
+        if (msg.chunkTotal > CLIPBOARD_MAX_CHUNKS) break;
+        if (msg.chunkTotal > 0U && msg.chunkIdx >= msg.chunkTotal) break;
+        const size_t dataLen = static_cast<size_t>(msgLen - CLIPBOARD_WIRE_HEADER_BYTES);
+        if (dataLen > 1400U) break;
+        msg.utf8Chunk.assign(reinterpret_cast<const char*>(payload + CLIPBOARD_WIRE_HEADER_BYTES),
+                             dataLen);
+        svc.handleClipboardData(token, msg);
+        result.handled = true;
+        break;
+    }
+    case satellite::InboundMessage::SessionMode: {
+        if (msgLen < SESSION_MODE_WIRE_PAYLOAD_BYTES) break;
+        svc.handleSessionModeData(token, decodeSessionModeMessage(payload));
         result.handled = true;
         break;
     }

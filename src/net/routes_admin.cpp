@@ -29,8 +29,10 @@
 #include "core/update_types.h"
 #include "core/version.h"
 #include "core/firewall_status.h"
+#include "core/gamestream_hook.h"
 #include "core/network_info.h"
 #include "local_iface.h"
+#include "machine_id.h"
 #include "mdns_protocol.h"
 #include "origin_guard.h"
 #include "status_json.h"
@@ -80,13 +82,32 @@ static constexpr const char* ADMIN_CSP =
     "img-src 'self' data:; font-src 'self'; connect-src 'self'; "
     "object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
 
-static std::string buildPinJson(PinRotation& pins) {
-    const PinSnapshot s = pins.snapshot();
+static std::string buildPinJson(const RouteServices& services) {
+    const PinSnapshot s = services.pins.snapshot();
     JsonOut j;
     j["state"] = pinStateName(s.state);
+    j["windowOpen"] = s.windowOpen;
     j["currentPin"] = s.currentPin;
     j["previousPin"] = s.previousPin;
+    j["pinDigits"] = s.pinDigits;
     j["secondsRemaining"] = s.secondsRemaining;
+    j["retryAfterSec"] = s.retryAfterSec;
+    if (s.windowOpen && !s.qrSecret.empty()) {
+        j["qrSecret"] = s.qrSecret;
+        const std::shared_ptr<const Config> cfg = g_configStore->current();
+        const auto ifaces = enumerateInterfaces(false);
+        const int idx = chooseInterface(ifaces, cfg->networkInterface);
+        const std::string hostIp =
+            idx >= 0 ? ifaces[static_cast<size_t>(idx)].ipv4 : std::string("127.0.0.1");
+        const std::string fp =
+            services.certFingerprint != nullptr ? services.certFingerprint() : std::string();
+        const std::string mac = primaryMacAddress(cfg->networkInterface);
+        j["qrUri"] =
+            buildQrPairingUri(hostIp, DEFAULT_CLIENT_PORT, fp, s.qrSecret, ensureMachineId(), mac);
+    } else {
+        j["qrSecret"] = "";
+        j["qrUri"] = "";
+    }
     return jsonDump(j);
 }
 
@@ -112,6 +133,15 @@ static void readConfigStatus(StatusFields& f) {
     f.webPort = cfg->webPort;
     f.autoStart = cfg->autoStart;
     f.allowMouseControl = cfg->allowMouseControl;
+    f.allowKeyboardControl = cfg->allowKeyboardControl;
+    f.allowClipboardSync = cfg->allowClipboardSync;
+    f.allowRemoteSleep = cfg->allowRemoteSleep;
+    f.discoverLocalGames = cfg->discoverLocalGames;
+    f.onGameExit = cfg->onGameExit;
+    f.sessionMode = cfg->sessionMode;
+    f.gamestreamHost = cfg->gamestreamHost;
+    f.gamestreamHttpPort = cfg->gamestreamHttpPort;
+    f.gamestreamAllowDoubleRefresh = cfg->gamestreamAllowDoubleRefresh;
     f.allowScreen = cfg->allowScreen;
     f.screenPort = cfg->screenPort;
     f.screenDisplayStrategy = cfg->screenDisplayStrategy;
@@ -344,6 +374,7 @@ static void configRoute(const RouteServices& services, ConfigEffects& effects, c
     const Json body = parseBody(req.body);
     const std::set<long> held = portsOfOtherPrograms(services, body);
     const bool wasBlanking = g_configStore->screenBlankPhysicalMonitors();
+    const bool wasGamestream = g_configStore->gamestreamHost();
     ConfigPatchOutcome patch;
     const std::shared_ptr<const Config> cfg = g_configStore->update([&](Config& next) {
         patch = applyConfigPatch(body, next, [&](long port) { return held.contains(port); });
@@ -351,7 +382,17 @@ static void configRoute(const RouteServices& services, ConfigEffects& effects, c
     });
     services.svc.notifyAudioPolicyChanged();
     services.svc.notifyMousePolicyChanged();
+    services.svc.setAllowKeyboardControl(cfg->allowKeyboardControl);
+    services.svc.setAllowClipboardSync(cfg->allowClipboardSync);
     services.svc.notifyScreenPolicyChanged();
+    if (services.gamestream != nullptr) {
+        if (!wasGamestream && cfg->gamestreamHost) {
+            services.gamestream->start(static_cast<uint16_t>(cfg->gamestreamHttpPort),
+                                       cfg->gamestreamAllowDoubleRefresh);
+        } else if (wasGamestream && !cfg->gamestreamHost) {
+            services.gamestream->stop();
+        }
+    }
     if (services.screen != nullptr) {
         if (!wasBlanking && cfg->screenBlankPhysicalMonitors) {
             services.screen->beginBlankMonitorsConfirmation();
@@ -471,8 +512,69 @@ static void updatesPreferencesRoute(UpdateService* updates, const Request& req, 
 
 // PINs are echoed here for the dashboard; safe because this is the
 // loopback-only admin surface.
-static void pinStatusRoute(PinRotation& pins, const Request&, Response& res) {
-    replyJson(res, buildPinJson(pins));
+static void pinStatusRoute(const RouteServices& services, const Request&, Response& res) {
+    replyJson(res, buildPinJson(services));
+}
+
+// POST /api/pair/window: explicitly open a 120 s pairing window (4- or 6-digit PIN
+// + single-use 128-bit QR secret) or close it early with {"close": true}.
+static void pairWindowRoute(const RouteServices& services, const Request& req, Response& res) {
+    const Json body = parseBody(req.body);
+    if (jsonBool(body, "close", false)) {
+        services.pins.closeWindow();
+        logMsg(LogLevel::INFO, "pairing", "Operator closed pairing window");
+        replyJson(res, buildPinJson(services));
+        return;
+    }
+    long digits = 4;
+    satellite::jsonTryInt(body, "digits", digits);
+    const int d = (digits == 6) ? 6 : 4;
+    services.pins.openWindow(d);
+    logMsg(LogLevel::INFO, "pairing",
+           "Operator opened 120 s pairing window (" + std::to_string(d) + "-digit PIN)");
+    replyJson(res, buildPinJson(services));
+}
+
+static void gamestreamStatusRoute(const RouteServices& services, const Request&, Response& res) {
+    const std::shared_ptr<const Config> cfg = g_configStore->current();
+    satellite::GameStreamStatus st;
+    if (services.gamestream != nullptr) {
+        st = services.gamestream->status();
+    } else {
+        st.compiled = false;
+        st.enabled = cfg->gamestreamHost;
+        st.running = false;
+        st.httpPort = static_cast<uint16_t>(cfg->gamestreamHttpPort);
+        st.httpsPort = static_cast<uint16_t>(
+            cfg->gamestreamHttpPort > 5 ? cfg->gamestreamHttpPort - 5 : 47984);
+    }
+    JsonOut j;
+    j["compiled"] = st.compiled;
+    j["enabled"] = st.enabled;
+    j["running"] = st.running;
+    j["httpPort"] = st.httpPort;
+    j["httpsPort"] = st.httpsPort;
+    j["pairedClients"] = st.pairedClients;
+    j["activeSessions"] = st.activeSessions;
+    j["lastError"] = st.lastError;
+    replyJson(res, jsonDump(j));
+}
+
+static void gamestreamPinRoute(const RouteServices& services, const Request& req, Response& res) {
+    if (services.gamestream == nullptr) {
+        replyError(res, 503, "gamestream host unavailable");
+        return;
+    }
+    const std::string pin = jsonStr(parseBody(req.body), "pin");
+    if (pin.empty()) {
+        replyError(res, 400, "missing pin");
+        return;
+    }
+    if (!services.gamestream->submitPin(pin)) {
+        replyError(res, 400, "no pending gamestream pairing");
+        return;
+    }
+    replyOk(res);
 }
 
 // Reverse-direction pairing (dish shows a PIN, operator accepts here).
@@ -842,7 +944,7 @@ static std::string sseTick(const RouteServices& services) {
     }
     // Pushed each tick so the countdown ticks and a fresh tab sees current
     // state without a parallel /api/pin/status poll.
-    frame += sseEvent("pin", buildPinJson(services.pins));
+    frame += sseEvent("pin", buildPinJson(services));
     // Pushed each tick so the accept/deny panel appears the instant a dish asks.
     frame += sseEvent("pairRequests", buildPairRequestsJson());
     return frame;
@@ -852,7 +954,6 @@ static std::string sseTick(const RouteServices& services) {
 void registerAdminRoutes(httplib::Server& server, const RouteServices& services,
                          const httplib::Server* clientApi) {
     SessionService& svc = services.svc;
-    PinRotation& pins = services.pins;
     UpdateService* const updates = services.updates;
     satellite::ControllerDbService* const controllerDb = services.controllerDb;
     const auto effects = std::make_shared<ConfigEffects>(ConfigEffectSinks{
@@ -919,8 +1020,18 @@ void registerAdminRoutes(httplib::Server& server, const RouteServices& services,
         updatesPreferencesRoute(updates, req, res);
     });
 
-    server.Get("/api/pin/status",
-               [&pins](const Request& req, Response& res) { pinStatusRoute(pins, req, res); });
+    server.Get("/api/pin/status", [services](const Request& req, Response& res) {
+        pinStatusRoute(services, req, res);
+    });
+    server.Post("/api/pair/window", [services](const Request& req, Response& res) {
+        pairWindowRoute(services, req, res);
+    });
+    server.Get("/api/gamestream/status", [services](const Request& req, Response& res) {
+        gamestreamStatusRoute(services, req, res);
+    });
+    server.Post("/api/gamestream/pin", [services](const Request& req, Response& res) {
+        gamestreamPinRoute(services, req, res);
+    });
     server.Get("/api/pair/requests", pairRequestsRoute);
     server.Post("/api/pair/respond", pairRespondRoute);
 

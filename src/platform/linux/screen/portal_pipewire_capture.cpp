@@ -46,6 +46,67 @@ struct PwContext;
 struct PwCore;
 struct PwProperties;
 struct PwStream;
+struct PwRegistry;
+struct PwProxy;
+
+// Minimal SPA interface / dictionary / list ABI matching PipeWire 0.3 headers.
+struct SpaListLite {
+    SpaListLite* next;
+    SpaListLite* prev;
+};
+struct SpaHookLite {
+    SpaListLite link;
+    struct {
+        const void* funcs;
+        void* data;
+    } cb;
+    void (*removed)(SpaHookLite*);
+    void* priv;
+};
+struct SpaInterfaceLite {
+    const char* type;
+    uint32_t version;
+    struct {
+        const void* funcs;
+        void* data;
+    } cb;
+};
+struct SpaDictItemLite {
+    const char* key;
+    const char* value;
+};
+struct SpaDictLite {
+    uint32_t flags;
+    uint32_t nItems;
+    const SpaDictItemLite* items;
+};
+struct PwCoreMethodsLite {
+    uint32_t version;
+    int (*addListener)(void* object, SpaHookLite* listener, const void* events, void* data);
+    int (*hello)(void* object, uint32_t version);
+    int (*sync)(void* object, uint32_t id, int seq);
+    int (*pong)(void* object, uint32_t id, int seq);
+    int (*error)(void* object, uint32_t id, int seq, int res, const char* message);
+    PwRegistry* (*getRegistry)(void* object, uint32_t version, size_t userDataSize);
+};
+struct PwCoreEventsLite {
+    uint32_t version;
+    void (*info)(void* data, const void* info);
+    void (*done)(void* data, uint32_t id, int seq);
+};
+struct PwRegistryMethodsLite {
+    uint32_t version;
+    int (*addListener)(void* object, SpaHookLite* listener, const void* events, void* data);
+};
+struct PwRegistryEventsLite {
+    uint32_t version;
+    void (*global)(void* data, uint32_t id, uint32_t permissions, const char* type,
+                   uint32_t version, const SpaDictLite* props);
+    void (*globalRemove)(void* data, uint32_t id);
+};
+struct PwObjectWithIfaceLite {
+    SpaInterfaceLite iface;
+};
 
 struct SpaPod {
     uint32_t size;
@@ -181,6 +242,13 @@ struct PipeWireApi {
     using StreamUpdateParamsFn = int (*)(PwStream*, const SpaPod**, uint32_t);
     using StreamDequeueBufferFn = PwBuffer* (*)(PwStream*);
     using StreamQueueBufferFn = int (*)(PwStream*, PwBuffer*);
+    using LoopInvokeFn = int (*)(PwLoop*,
+                                 int (*)(PwLoop*, bool, uint32_t, const void*, size_t, void*),
+                                 uint32_t, const void*, size_t, bool, void*);
+    using ThreadLoopWaitFn = void (*)(PwThreadLoop*);
+    using ThreadLoopTimedWaitFn = int (*)(PwThreadLoop*, int);
+    using ThreadLoopSignalFn = void (*)(PwThreadLoop*, bool);
+    using ProxyDestroyFn = void (*)(PwProxy*);
 
     InitFn init = nullptr;
     ThreadLoopNewFn threadLoopNew = nullptr;
@@ -190,6 +258,9 @@ struct PipeWireApi {
     ThreadLoopLockFn threadLoopLock = nullptr;
     ThreadLoopUnlockFn threadLoopUnlock = nullptr;
     ThreadLoopGetLoopFn threadLoopGetLoop = nullptr;
+    ThreadLoopWaitFn threadLoopWait = nullptr;
+    ThreadLoopTimedWaitFn threadLoopTimedWait = nullptr;
+    ThreadLoopSignalFn threadLoopSignal = nullptr;
     ContextNewFn contextNew = nullptr;
     ContextDestroyFn contextDestroy = nullptr;
     ContextConnectFn contextConnect = nullptr;
@@ -204,6 +275,8 @@ struct PipeWireApi {
     StreamUpdateParamsFn streamUpdateParams = nullptr;
     StreamDequeueBufferFn streamDequeueBuffer = nullptr;
     StreamQueueBufferFn streamQueueBuffer = nullptr;
+    LoopInvokeFn loopInvoke = nullptr;
+    ProxyDestroyFn proxyDestroy = nullptr;
     DynamicLibrary lib;
 
     bool load() {
@@ -234,6 +307,12 @@ struct PipeWireApi {
             lib.close();
             return false;
         }
+        // Optional wake / registry sync helpers exported by libpipewire-0.3.
+        (void)lib.load("pw_loop_invoke", loopInvoke);
+        (void)lib.load("pw_thread_loop_wait", threadLoopWait);
+        (void)lib.load("pw_thread_loop_timed_wait", threadLoopTimedWait);
+        (void)lib.load("pw_thread_loop_signal", threadLoopSignal);
+        (void)lib.load("pw_proxy_destroy", proxyDestroy);
         return true;
     }
 };
@@ -545,6 +624,7 @@ void ensurePipeWireInitialized(PipeWireApi::InitFn initFn) {
 // zero per-frame shared_ptr allocations).
 struct PwBufferReturner {
     PipeWireApi* pw = nullptr;
+    PwLoop* loop = nullptr;
     PwStream* stream = nullptr;
     std::atomic<bool> active{true};
     std::atomic<std::thread::id> loopThreadId{};
@@ -583,6 +663,15 @@ struct PwBufferReturner {
         }
     }
 
+    static int drainInvokeCallback(PwLoop* /*loop*/, bool /*async*/, uint32_t /*seq*/,
+                                   const void* /*data*/, size_t /*size*/, void* userData) noexcept {
+        auto* const self = static_cast<PwBufferReturner*>(userData);
+        if (self != nullptr && self->active.load(std::memory_order_acquire)) {
+            self->drainOnLoop();
+        }
+        return 0;
+    }
+
     static void returnBufferCallback(void* ctx, void* token) noexcept {
         auto* const self = static_cast<PwBufferReturner*>(ctx);
         auto* const buf = static_cast<PwBuffer*>(token);
@@ -596,6 +685,10 @@ struct PwBufferReturner {
             return;
         }
         static_cast<void>(self->returnQueue.push(buf));
+        if (self->pw != nullptr && self->pw->loopInvoke != nullptr && self->loop != nullptr) {
+            (void)self->pw->loopInvoke(self->loop, &PwBufferReturner::drainInvokeCallback, 0U,
+                                       nullptr, 0U, /*block=*/false, self);
+        }
     }
 };
 
@@ -964,7 +1057,15 @@ struct PortalPipeWireCapture::Impl {
                                                std::memory_order_release);
             self->returner->drainOnLoop();
         }
-        PwBuffer* const pwBuf = self->pw.streamDequeueBuffer(self->stream);
+        // Drain any backlog of queued PipeWire buffers and keep only the newest
+        // frame so a momentary encoder stall never creates multi-frame queue lag.
+        PwBuffer* pwBuf = nullptr;
+        for (;;) {
+            PwBuffer* nextBuf = self->pw.streamDequeueBuffer(self->stream);
+            if (nextBuf == nullptr) break;
+            if (pwBuf != nullptr) { self->pw.streamQueueBuffer(self->stream, pwBuf); }
+            pwBuf = nextBuf;
+        }
         if (pwBuf == nullptr) return;
 
         bool transferredDmaBufHold = false;
@@ -1411,6 +1512,7 @@ PictureStartResult PortalPipeWireCapture::start(const CaptureCallbacks& callback
 
     state->returner = std::make_shared<PwBufferReturner>();
     state->returner->pw = &state->pw;
+    state->returner->loop = state->pw.threadLoopGetLoop(state->loop);
     state->returner->stream = state->stream;
 
     state->events.stateChanged = &Impl::onStateChanged;
@@ -1531,6 +1633,7 @@ PictureStartResult PortalPipeWireCapture::startWithDirectNode(uint32_t nodeId, u
 
     state->returner = std::make_shared<PwBufferReturner>();
     state->returner->pw = &state->pw;
+    state->returner->loop = state->pw.threadLoopGetLoop(state->loop);
     state->returner->stream = state->stream;
 
     state->events.stateChanged = &Impl::onStateChanged;
@@ -1591,6 +1694,116 @@ PictureStartResult PortalPipeWireCapture::startWithDirectNode(uint32_t nodeId, u
     res.started = true;
     res.reason = PictureReason::None;
     return res;
+}
+
+uint32_t PortalPipeWireCapture::discoverGamescopeNodeId() {
+    PipeWireApi pw;
+    if (!pw.load() || pw.threadLoopTimedWait == nullptr || pw.threadLoopSignal == nullptr ||
+        pw.proxyDestroy == nullptr) {
+        return 0U;
+    }
+    ensurePipeWireInitialized(pw.init);
+    PwThreadLoop* const loop = pw.threadLoopNew("satellite-pw-probe", nullptr);
+    if (loop == nullptr) return 0U;
+    PwContext* const ctx = pw.contextNew(pw.threadLoopGetLoop(loop), nullptr, 0);
+    if (ctx == nullptr) {
+        pw.threadLoopDestroy(loop);
+        return 0U;
+    }
+    PwCore* const core = pw.contextConnect(ctx, nullptr, 0);
+    if (core == nullptr) {
+        pw.contextDestroy(ctx);
+        pw.threadLoopDestroy(loop);
+        return 0U;
+    }
+
+    struct ProbeState {
+        PipeWireApi* pw = nullptr;
+        PwThreadLoop* loop = nullptr;
+        uint32_t foundNodeId = 0U;
+        int syncSeq = 0;
+        bool done = false;
+    } st{&pw, loop, 0U, 0, false};
+
+    auto* coreObj = reinterpret_cast<PwObjectWithIfaceLite*>(core);
+    const auto* coreMethods = static_cast<const PwCoreMethodsLite*>(coreObj->iface.cb.funcs);
+    if (coreMethods == nullptr || coreMethods->getRegistry == nullptr ||
+        coreMethods->addListener == nullptr || coreMethods->sync == nullptr) {
+        pw.coreDisconnect(core);
+        pw.contextDestroy(ctx);
+        pw.threadLoopDestroy(loop);
+        return 0U;
+    }
+
+    PwRegistry* const registry = coreMethods->getRegistry(coreObj->iface.cb.data, 3U, 0U);
+    if (registry == nullptr) {
+        pw.coreDisconnect(core);
+        pw.contextDestroy(ctx);
+        pw.threadLoopDestroy(loop);
+        return 0U;
+    }
+
+    SpaHookLite regListener{};
+    SpaHookLite coreListener{};
+    const PwRegistryEventsLite regEvents{
+        0U,
+        [](void* data, uint32_t id, uint32_t /*perms*/, const char* type, uint32_t /*ver*/,
+           const SpaDictLite* props) {
+            auto* s = static_cast<ProbeState*>(data);
+            if (s == nullptr || s->foundNodeId != 0U || type == nullptr || props == nullptr) return;
+            if (std::strcmp(type, "PipeWire:Interface:Node") != 0) return;
+            bool isGamescope = false;
+            bool isVideoSource = false;
+            for (uint32_t i = 0; i < props->nItems; ++i) {
+                const SpaDictItemLite& item = props->items[i];
+                if (item.key == nullptr || item.value == nullptr) continue;
+                if (std::strcmp(item.key, "node.name") == 0 &&
+                    std::strcmp(item.value, "gamescope") == 0) {
+                    isGamescope = true;
+                } else if (std::strcmp(item.key, "media.class") == 0 &&
+                           std::strcmp(item.value, "Video/Source") == 0) {
+                    isVideoSource = true;
+                }
+            }
+            if (isGamescope && isVideoSource) {
+                s->foundNodeId = id;
+                s->done = true;
+                s->pw->threadLoopSignal(s->loop, false);
+            }
+        },
+        nullptr,
+    };
+    const PwCoreEventsLite coreEvents{
+        0U,
+        nullptr,
+        [](void* data, uint32_t id, int seq) {
+            auto* s = static_cast<ProbeState*>(data);
+            if (s != nullptr && id == 0U && seq == s->syncSeq) {
+                s->done = true;
+                s->pw->threadLoopSignal(s->loop, false);
+            }
+        },
+    };
+
+    pw.threadLoopLock(loop);
+    auto* regObj = reinterpret_cast<PwObjectWithIfaceLite*>(registry);
+    const auto* regMethods = static_cast<const PwRegistryMethodsLite*>(regObj->iface.cb.funcs);
+    if (regMethods != nullptr && regMethods->addListener != nullptr) {
+        regMethods->addListener(regObj->iface.cb.data, &regListener, &regEvents, &st);
+        coreMethods->addListener(coreObj->iface.cb.data, &coreListener, &coreEvents, &st);
+        st.syncSeq = coreMethods->sync(coreObj->iface.cb.data, 0U, 0);
+        if (pw.threadLoopStart(loop) == 0) {
+            if (!st.done) pw.threadLoopTimedWait(loop, 1);
+        }
+    }
+    pw.threadLoopUnlock(loop);
+
+    pw.threadLoopStop(loop);
+    pw.proxyDestroy(reinterpret_cast<PwProxy*>(registry));
+    pw.coreDisconnect(core);
+    pw.contextDestroy(ctx);
+    pw.threadLoopDestroy(loop);
+    return st.foundNodeId;
 }
 
 void PortalPipeWireCapture::stopProduction() {

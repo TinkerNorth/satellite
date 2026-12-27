@@ -107,14 +107,20 @@ LinuxPictureDecision LinuxPicturePort::probeInternal() const {
         const LinuxVirtualDisplayDecision vdDec = vdisplay_->probeDecision(1U);
         out.support.virtualDisplayDriver = vdisplay_->probeDriver();
         if (vdDec.available && !vdDec.hdr10Supported) {
-            // Compositors like Mutter/KWin/Sway virtual outputs are currently 8-bit SDR.
+            // Compositors like Mutter/Sway virtual outputs are currently 8-bit SDR.
             out.support.hdr10Supported = out.support.hdr10Supported && vdDec.hdr10Supported;
             out.support.screen.hdr10 = out.support.hdr10Supported;
         }
-        // When a compositor virtual display (or ext-image-copy-capture-v1) is ready
-        // and no portal restore_token exists yet, streaming can still start cleanly
-        // via virtual_capture without waiting on portal consent.
-        if (vdDec.available && out.encoder.reason == PictureReason::None &&
+        // Only override NotPermitted -> Ready when a genuinely capturable direct node
+        // or compositor virtual output is live (never for an unattached headless fallback).
+        const bool hasDirectCapturePath =
+            vdDec.available && (vdDec.backend == LinuxVDisplayBackend::KWinScreenCast ||
+                                vdDec.backend == LinuxVDisplayBackend::MutterScreenCast ||
+                                vdDec.backend == LinuxVDisplayBackend::HyprlandHeadless ||
+                                vdDec.backend == LinuxVDisplayBackend::SwayHeadless ||
+                                (vdDec.backend == LinuxVDisplayBackend::GamescopeHeadless &&
+                                 vdDec.captureExistingGamescope));
+        if (hasDirectCapturePath && out.encoder.reason == PictureReason::None &&
             (out.support.reason == PictureReason::NotPermitted ||
              out.support.reason == PictureReason::NoDisplay)) {
             out.support.reason = PictureReason::None;
@@ -362,7 +368,10 @@ PictureStartResult LinuxPicturePort::start(const PictureStart& what, IPictureSin
     ILinuxCapture* capture = nullptr;
     portalCapture_.setPreferDmaBuf(encSupportsDmaBuf);
 
-    // 1. Direct PipeWire node from KWin StreamVirtualOutput / Mutter RecordVirtual.
+    // 1. Direct PipeWire node from KWin StreamVirtualOutput / Mutter RecordVirtual / Gamescope.
+    if (directPipeWireNodeId == 0U && vdDec.captureExistingGamescope) {
+        directPipeWireNodeId = PortalPipeWireCapture::discoverGamescopeNodeId();
+    }
     if (directPipeWireNodeId > 0U) {
         capRes = portalCapture_.startWithDirectNode(directPipeWireNodeId, what.video.width,
                                                     what.video.height, cbs);
@@ -504,8 +513,11 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
             order->kind == PictureOrderKind::Again,
         };
         const LinuxEncodeResult encRes = activeEncoder_->encode(encReq);
-        // Release the PipeWire DMA-BUF buffer as soon as GPU import/encode completes.
-        current.releaseDmaBuf();
+        // Return the PipeWire producer buffer slot immediately so capture never
+        // starves, while retaining our dup'd dmaBufFd[i] until the next fresh frame
+        // overwrites this slot so static-screen IDR/Repair never imports fd -1 and
+        // permanently demotes to CPU SHM ([P0-S3]).
+        current.frame.releaseBuffer();
         const auto encodeUs = static_cast<uint32_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count());
 

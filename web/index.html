@@ -250,6 +250,13 @@
                 <img src="img/icons/link_chain.svg" alt="" class="emoji-icon section-glyph">
                 <span data-i18n="dashboard.region.pairing">Pairing</span>
               </h2>
+              <div class="btn-row">
+                <select id="pin-digits" class="form-input" aria-label="PIN length">
+                  <option value="4" data-i18n="pin.digits.4">4 digits</option>
+                  <option value="6" data-i18n="pin.digits.6">6 digits</option>
+                </select>
+                <button class="btn btn-save btn-compact" id="btn-pair-window" type="button" data-i18n="pin.window.open">Open pairing window</button>
+              </div>
             </div>
             <div class="pin-row">
               <div class="pin-slot">
@@ -264,14 +271,21 @@
                 <span class="pin-display pin-display-prev" id="pin-previous">-</span>
               </div>
             </div>
-            <p class="hint" id="pin-hint" data-i18n="pin.hint">Enter the current PIN on the sender to pair. A new PIN is issued every 5 minutes.</p>
+            <div class="stat" id="pin-qr-row" hidden>
+              <span class="label" data-i18n="pin.qr.label">Pairing link</span>
+              <span class="value">
+                <code id="pin-qr-uri"></code>
+                <button class="btn btn-undo btn-copy" id="btn-copy-qr" type="button" data-i18n="common.copy">Copy</button>
+              </span>
+            </div>
+            <p class="hint" id="pin-hint" data-i18n="pin.hint.closed">Pairing window is closed. Open a 2-minute window when you are ready to pair a device.</p>
           </section>
 
           <section class="surface-card dashboard-section-host">
             <div class="card-header">
               <h2 class="section-title">
                 <img src="img/icons/monitor.svg" alt="" class="emoji-icon section-glyph">
-                <span data-i18n="dashboard.host.title">Host status</span>
+                <span data-i18n="dashboard.host.title">PC status</span>
               </h2>
             </div>
             <a href="/debug" class="driver-summary-chip" id="driver-summary-chip" data-nav="/debug" style="display:none">
@@ -319,6 +333,24 @@
           </div>
           <p class="hint" data-i18n="settings.mouse.hint">Let paired Dish devices move this PC's pointer and click. Turning this off stops pointer input immediately.</p>
 
+          <div class="toggle-row">
+            <label for="settings-allowKeyboardControl" data-i18n="settings.keyboard.label">Allow keyboard control</label>
+            <label class="switch"><input type="checkbox" id="settings-allowKeyboardControl"><span class="slider"></span></label>
+          </div>
+          <p class="hint" data-i18n="settings.keyboard.hint">Let paired Dish devices type on this PC. Turning this off releases held keys immediately.</p>
+
+          <div class="toggle-row">
+            <label for="settings-allowClipboardSync" data-i18n="settings.clipboard.label">Allow clipboard sync</label>
+            <label class="switch"><input type="checkbox" id="settings-allowClipboardSync"><span class="slider"></span></label>
+          </div>
+          <p class="hint" data-i18n="settings.clipboard.hint">Share plain text clipboard content between paired devices and this PC.</p>
+
+          <div class="toggle-row">
+            <label for="settings-allowRemoteSleep" data-i18n="settings.sleep.label">Allow remote sleep</label>
+            <label class="switch"><input type="checkbox" id="settings-allowRemoteSleep"><span class="slider"></span></label>
+          </div>
+          <p class="hint" data-i18n="settings.sleep.hint">Let paired Dish devices put this PC to sleep after ending a stream.</p>
+
           <div class="settings-divider"></div>
 
           <h3 class="section-subtitle" data-i18n="settings.audio.title">Controller audio</h3>
@@ -326,7 +358,7 @@
             <label for="settings-controllerAudio" data-i18n="settings.audio.label">Controller microphone and speaker</label>
             <label class="switch"><input type="checkbox" id="settings-controllerAudio"><span class="slider"></span></label>
           </div>
-          <p class="hint" data-i18n="settings.audio.hint">A DualSense, DualSense Edge or DualShock 4 v2 created here also gets the controller's own microphone and speaker, as real Windows audio devices. Windows decides what plays through them, the same as for any headset: pick the controller under Settings &gt; System &gt; Sound &gt; Volume mixer for the apps you want on it. Controller audio needs a bundled signed kernel USB transport, which HIDMaestro installs the first time such a controller is created. Turn this off to keep the input-only controller and skip that install. Changes apply the next time a controller is connected.</p>
+          <p class="hint" data-i18n="settings.audio.hint">A DualSense, DualSense Edge or PlayStation controller created here also gets the controller's own microphone and speaker, as real Windows audio devices. Windows decides what plays through them, the same as for any headset: pick the controller under Settings &gt; System &gt; Sound &gt; Volume mixer for the apps you want on it. Controller audio needs a bundled signed kernel USB transport, which HIDMaestro installs the first time such a controller is created. Turn this off to keep the input-only controller and skip that install. Changes apply the next time a controller is connected.</p>
 
           <div class="settings-audio-sub" id="settings-audio-sub">
             <div class="toggle-row">
@@ -442,6 +474,45 @@
             </div>
             <p class="screen-detail" id="settings-screenSoundStrategy-status" hidden></p>
             <p class="screen-detail" id="settings-screenSoundStrategy-note" role="status" hidden></p>
+
+            <div class="settings-divider"></div>
+
+            <div class="toggle-row">
+              <label for="settings-discoverLocalGames" data-i18n="settings.screen.discover-games.label">Discover local games</label>
+              <label class="switch"><input type="checkbox" id="settings-discoverLocalGames" checked><span class="slider"></span></label>
+            </div>
+            <p class="hint" data-i18n="settings.screen.discover-games.hint">Read installed Steam, Playnite, Heroic, and Lutris games from this PC so Dish can show your library.</p>
+
+            <div class="row">
+              <label for="settings-sessionMode" data-i18n="settings.screen.session-mode.label">Session mode</label>
+              <select id="settings-sessionMode" class="form-input">
+                <option value="auto" data-i18n="settings.screen.session-mode.auto">Auto</option>
+                <option value="game" data-i18n="settings.screen.session-mode.game">Game mode</option>
+                <option value="desktop" data-i18n="settings.screen.session-mode.desktop">Desktop mode</option>
+              </select>
+            </div>
+
+            <div class="row">
+              <label for="settings-onGameExit" data-i18n="settings.screen.on-game-exit.label">On game exit</label>
+              <select id="settings-onGameExit" class="form-input">
+                <option value="desktop" data-i18n="settings.screen.on-game-exit.desktop">Return to desktop</option>
+                <option value="stop" data-i18n="settings.screen.on-game-exit.stop">Stop stream</option>
+                <option value="launcher" data-i18n="settings.screen.on-game-exit.launcher">Return to launcher</option>
+              </select>
+            </div>
+
+            <div class="settings-divider"></div>
+
+            <h3 class="section-subtitle" data-i18n="settings.gamestream.title">LAN compatibility mode</h3>
+            <div class="toggle-row">
+              <label for="settings-gamestreamHost" data-i18n="settings.gamestream.label">Enable LAN compatibility mode</label>
+              <label class="switch"><input type="checkbox" id="settings-gamestreamHost"><span class="slider"></span></label>
+            </div>
+            <p class="hint" data-i18n="settings.gamestream.hint">Accept Moonlight and GameStream clients on your local network using an isolated trust store. Off by default.</p>
+            <div class="toggle-row">
+              <label for="settings-gamestreamAllowDoubleRefresh" data-i18n="settings.gamestream.double-refresh.label">Allow double refresh rate requests</label>
+              <label class="switch"><input type="checkbox" id="settings-gamestreamAllowDoubleRefresh" checked><span class="slider"></span></label>
+            </div>
           </div>
 
           <div class="settings-divider"></div>

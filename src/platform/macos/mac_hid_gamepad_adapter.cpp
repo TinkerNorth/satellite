@@ -8,6 +8,12 @@
 #include "core/ds4_report.h"
 #include "core/bits.h"
 #include "core/checked_io.h"
+#include "core/hid_key_map.h"
+
+#ifdef __APPLE__
+#include <ApplicationServices/ApplicationServices.h>
+#include <CoreGraphics/CoreGraphics.h>
+#endif
 
 #include <array>
 #include <atomic>
@@ -659,3 +665,246 @@ void MacHidGamepadAdapter::plugFakeSlotForTest(uint32_t, bool) {}
 #endif
 
 #endif // SATELLITE_HAS_IOHIDUSERDEVICE
+
+#ifdef __APPLE__
+namespace {
+
+bool macAccessibilityGranted() noexcept { return AXIsProcessTrusted() != 0; }
+
+CGPoint currentCursorPoint() noexcept {
+    CGEventRef ev = CGEventCreate(nullptr);
+    if (ev == nullptr) return CGPointMake(0.0, 0.0);
+    const CGPoint pt = CGEventGetLocation(ev);
+    CFRelease(ev);
+    return pt;
+}
+
+CGPoint clampToMainDisplay(CGPoint pt) noexcept {
+    const CGRect bounds = CGDisplayBounds(CGMainDisplayID());
+    if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) return pt;
+    const double minX = bounds.origin.x;
+    const double minY = bounds.origin.y;
+    const double maxX = bounds.origin.x + bounds.size.width - 1.0;
+    const double maxY = bounds.origin.y + bounds.size.height - 1.0;
+    if (pt.x < minX) pt.x = minX;
+    if (pt.x > maxX) pt.x = maxX;
+    if (pt.y < minY) pt.y = minY;
+    if (pt.y > maxY) pt.y = maxY;
+    return pt;
+}
+
+void postMouseButtonEvent(CGEventType type, CGMouseButton button, int64_t buttonNumber,
+                          CGPoint pt) noexcept {
+    CGEventRef ev = CGEventCreateMouseEvent(nullptr, type, pt, button);
+    if (ev == nullptr) return;
+    if (button == kCGMouseButtonCenter && buttonNumber >= 2) {
+        CGEventSetIntegerValueField(ev, kCGMouseEventButtonNumber, buttonNumber);
+    }
+    CGEventPost(kCGHIDEventTap, ev);
+    CFRelease(ev);
+}
+
+void postMouseButtonDiff(MouseButtons& prev, const MouseButtons& next, CGPoint pt) noexcept {
+    if (next.left != prev.left) {
+        postMouseButtonEvent(next.left ? kCGEventLeftMouseDown : kCGEventLeftMouseUp,
+                             kCGMouseButtonLeft, 0, pt);
+    }
+    if (next.right != prev.right) {
+        postMouseButtonEvent(next.right ? kCGEventRightMouseDown : kCGEventRightMouseUp,
+                             kCGMouseButtonRight, 1, pt);
+    }
+    if (next.middle != prev.middle) {
+        postMouseButtonEvent(next.middle ? kCGEventOtherMouseDown : kCGEventOtherMouseUp,
+                             kCGMouseButtonCenter, 2, pt);
+    }
+    if (next.back != prev.back) {
+        postMouseButtonEvent(next.back ? kCGEventOtherMouseDown : kCGEventOtherMouseUp,
+                             kCGMouseButtonCenter, 3, pt);
+    }
+    if (next.forward != prev.forward) {
+        postMouseButtonEvent(next.forward ? kCGEventOtherMouseDown : kCGEventOtherMouseUp,
+                             kCGMouseButtonCenter, 4, pt);
+    }
+    prev = next;
+}
+
+void postScrollWheel(int wheelV, int wheelH) noexcept {
+    if (wheelV == 0 && wheelH == 0) return;
+    // Scale 120-per-notch wheel ticks to smooth pixel scroll units (1 notch ~= 24 px)
+    // while keeping non-zero ticks responsive for micro-scroll gestures.
+    auto toPixels = [](int delta) -> int32_t {
+        if (delta == 0) return 0;
+        const int scaled = delta / 5;
+        if (scaled != 0) return static_cast<int32_t>(scaled);
+        return delta > 0 ? 1 : -1;
+    };
+    const int32_t dy = toPixels(wheelV);
+    const int32_t dx = -toPixels(wheelH); // CGEvent horizontal wheel: +left, -right
+    CGEventRef ev = CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitPixel, 2, dy, dx);
+    if (ev != nullptr) {
+        CGEventPost(kCGHIDEventTap, ev);
+        CFRelease(ev);
+    }
+}
+
+CGEventFlags hidModifiersToCgFlags(uint8_t modifiers) noexcept {
+    CGEventFlags flags = 0;
+    if ((modifiers & 0x11U) != 0U) flags |= kCGEventFlagMaskControl;
+    if ((modifiers & 0x22U) != 0U) flags |= kCGEventFlagMaskShift;
+    if ((modifiers & 0x44U) != 0U) flags |= kCGEventFlagMaskAlternate;
+    if ((modifiers & 0x88U) != 0U) flags |= kCGEventFlagMaskCommand;
+    return flags;
+}
+
+} // namespace
+
+bool MacHidGamepadAdapter::supportsRelativeMouse() const { return macAccessibilityGranted(); }
+bool MacHidGamepadAdapter::supportsAbsolutePointer() const { return macAccessibilityGranted(); }
+bool MacHidGamepadAdapter::supportsKeyboard() const { return macAccessibilityGranted(); }
+
+bool MacHidGamepadAdapter::submitRelativeMouse(int dx, int dy, const MouseButtons& buttons,
+                                               int wheelV) {
+    return submitRelativeMouseEx(dx, dy, buttons, wheelV, 0);
+}
+
+bool MacHidGamepadAdapter::submitRelativeMouseEx(int dx, int dy, const MouseButtons& buttons,
+                                                 int wheelV, int wheelH) {
+    if (!macAccessibilityGranted()) return false;
+    CGPoint pt = currentCursorPoint();
+    if (dx != 0 || dy != 0) {
+        pt.x += static_cast<double>(dx);
+        pt.y += static_cast<double>(dy);
+        pt = clampToMainDisplay(pt);
+
+        CGEventType moveType = kCGEventMouseMoved;
+        CGMouseButton dragBtn = kCGMouseButtonLeft;
+        int64_t dragNum = 0;
+        if (buttons.left) {
+            moveType = kCGEventLeftMouseDragged;
+        } else if (buttons.right) {
+            moveType = kCGEventRightMouseDragged;
+            dragBtn = kCGMouseButtonRight;
+            dragNum = 1;
+        } else if (buttons.middle || buttons.back || buttons.forward) {
+            moveType = kCGEventOtherMouseDragged;
+            dragBtn = kCGMouseButtonCenter;
+            dragNum = buttons.middle ? 2 : (buttons.back ? 3 : 4);
+        }
+        CGEventRef moveEv = CGEventCreateMouseEvent(nullptr, moveType, pt, dragBtn);
+        if (moveEv != nullptr) {
+            CGEventSetIntegerValueField(moveEv, kCGMouseEventDeltaX, dx);
+            CGEventSetIntegerValueField(moveEv, kCGMouseEventDeltaY, dy);
+            if (moveType == kCGEventOtherMouseDragged) {
+                CGEventSetIntegerValueField(moveEv, kCGMouseEventButtonNumber, dragNum);
+            }
+            CGEventPost(kCGHIDEventTap, moveEv);
+            CFRelease(moveEv);
+        }
+    }
+    postMouseButtonDiff(prevMouseButtons_, buttons, pt);
+    postScrollWheel(wheelV, wheelH);
+    return true;
+}
+
+bool MacHidGamepadAdapter::submitAbsolutePointer(uint16_t normX, uint16_t normY,
+                                                 const MouseButtons& buttons, uint8_t flags,
+                                                 int wheelV, int wheelH) {
+    if (!macAccessibilityGranted()) return false;
+    const CGRect bounds = CGDisplayBounds(CGMainDisplayID());
+    CGPoint pt = currentCursorPoint();
+    if ((flags & POINTER_ABS_FLAG_HAS_MOVE) != 0U && bounds.size.width > 0.0 &&
+        bounds.size.height > 0.0) {
+        pt.x = bounds.origin.x + (static_cast<double>(normX) / 65535.0) * (bounds.size.width - 1.0);
+        pt.y =
+            bounds.origin.y + (static_cast<double>(normY) / 65535.0) * (bounds.size.height - 1.0);
+        CGEventType moveType = kCGEventMouseMoved;
+        CGMouseButton dragBtn = kCGMouseButtonLeft;
+        if (buttons.left) {
+            moveType = kCGEventLeftMouseDragged;
+        } else if (buttons.right) {
+            moveType = kCGEventRightMouseDragged;
+            dragBtn = kCGMouseButtonRight;
+        }
+        CGEventRef moveEv = CGEventCreateMouseEvent(nullptr, moveType, pt, dragBtn);
+        if (moveEv != nullptr) {
+            CGEventPost(kCGHIDEventTap, moveEv);
+            CFRelease(moveEv);
+        }
+    }
+    if ((flags & POINTER_ABS_FLAG_HAS_BUTTONS) != 0U) {
+        postMouseButtonDiff(prevMouseButtons_, buttons, pt);
+    }
+    if ((flags & POINTER_ABS_FLAG_HAS_SCROLL) != 0U) { postScrollWheel(wheelV, wheelH); }
+    return true;
+}
+
+bool MacHidGamepadAdapter::submitKeyboard(uint16_t hidUsage, uint16_t modifiers, uint8_t flags) {
+    if ((flags & KEYBOARD_FLAG_RELEASE_ALL) != 0U) {
+        releaseAllKeys();
+        return true;
+    }
+    if (!macAccessibilityGranted()) return false;
+    const int32_t keyCode = satellite::hidUsageToMacKeyCode(hidUsage);
+    if (keyCode < 0) return false;
+    const bool keyDown = (flags & KEYBOARD_FLAG_DOWN) != 0U;
+    CGEventRef ev = CGEventCreateKeyboardEvent(nullptr, static_cast<CGKeyCode>(keyCode), keyDown);
+    if (ev == nullptr) return false;
+    const CGEventFlags cgFlags = hidModifiersToCgFlags(static_cast<uint8_t>(modifiers & 0xFFU));
+    if (cgFlags != 0) CGEventSetFlags(ev, cgFlags);
+    CGEventPost(kCGHIDEventTap, ev);
+    CFRelease(ev);
+    if (hidUsage < 256U) pressedKeys_[hidUsage] = keyDown;
+    return true;
+}
+
+void MacHidGamepadAdapter::releaseAllKeys() {
+    const bool trusted = macAccessibilityGranted();
+    for (uint16_t usage = 0U; usage < 256U; ++usage) {
+        if (!pressedKeys_[usage]) continue;
+        pressedKeys_[usage] = false;
+        if (!trusted) continue;
+        const int32_t keyCode = satellite::hidUsageToMacKeyCode(usage);
+        if (keyCode < 0) continue;
+        CGEventRef ev = CGEventCreateKeyboardEvent(nullptr, static_cast<CGKeyCode>(keyCode), false);
+        if (ev != nullptr) {
+            CGEventPost(kCGHIDEventTap, ev);
+            CFRelease(ev);
+        }
+    }
+}
+
+bool MacHidGamepadAdapter::submitText(const std::string& utf8) {
+    if (utf8.empty() || !macAccessibilityGranted()) return false;
+    CFStringRef str =
+        CFStringCreateWithBytes(kCFAllocatorDefault, reinterpret_cast<const UInt8*>(utf8.data()),
+                                static_cast<CFIndex>(utf8.size()), kCFStringEncodingUTF8, false);
+    if (str == nullptr) return false;
+    const CFIndex len = CFStringGetLength(str);
+    std::vector<UniChar> utf16(static_cast<size_t>(len));
+    if (len > 0) { CFStringGetCharacters(str, CFRangeMake(0, len), utf16.data()); }
+    CFRelease(str);
+    if (utf16.empty()) return false;
+
+    // CGEventKeyboardSetUnicodeString handles up to 20 UTF-16 code units per event reliably.
+    size_t pos = 0;
+    while (pos < utf16.size()) {
+        const size_t chunk = std::min<size_t>(utf16.size() - pos, 20U);
+        CGEventRef down = CGEventCreateKeyboardEvent(nullptr, 0, true);
+        CGEventRef up = CGEventCreateKeyboardEvent(nullptr, 0, false);
+        if (down != nullptr) {
+            CGEventKeyboardSetUnicodeString(down, static_cast<UniCharCount>(chunk),
+                                            utf16.data() + pos);
+            CGEventPost(kCGHIDEventTap, down);
+            CFRelease(down);
+        }
+        if (up != nullptr) {
+            CGEventKeyboardSetUnicodeString(up, static_cast<UniCharCount>(chunk),
+                                            utf16.data() + pos);
+            CGEventPost(kCGHIDEventTap, up);
+            CFRelease(up);
+        }
+        pos += chunk;
+    }
+    return true;
+}
+#endif

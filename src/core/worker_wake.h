@@ -2,9 +2,16 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <semaphore>
 
 namespace satellite {
+
+#if defined(__APPLE__) && defined(__aarch64__)
+inline constexpr size_t WORKER_WAKE_LINE_BYTES = 128;
+#else
+inline constexpr size_t WORKER_WAKE_LINE_BYTES = 64;
+#endif
 
 class WorkerWake {
   public:
@@ -22,8 +29,8 @@ class WorkerWake {
     }
 
   private:
-    std::counting_semaphore<> wake_{0};
-    std::atomic<bool> sleeping_{false};
+    alignas(WORKER_WAKE_LINE_BYTES) std::counting_semaphore<> wake_{0};
+    alignas(WORKER_WAKE_LINE_BYTES) std::atomic<bool> sleeping_{false};
 };
 
 } // namespace satellite

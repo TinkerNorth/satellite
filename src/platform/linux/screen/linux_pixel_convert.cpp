@@ -22,22 +22,123 @@ struct Rgb8 {
 //   Y  =  16 + ( 47*R + 157*G +  16*B + 128) >> 8
 //   Cb = 128 + (-26*R -  87*G + 112*B + 128) >> 8
 //   Cr = 128 + (112*R - 102*G -  10*B + 128) >> 8
-uint8_t clampByte(int32_t v) noexcept {
-    return static_cast<uint8_t>(std::clamp(v, int32_t{0}, int32_t{255}));
+// Fast integer-scaled DDA helper: computes source index without 64-bit division
+// inside the inner pixel loop. Exact equivalence with (i * srcDim) / dstDim is
+// preserved by accumulating `rem += srcDim; while (rem >= dstDim) { rem -= dstDim; ++s; }`.
+// For 1:1 unscaled frames (`src == dst`), dedicated zero-division paths run directly.
+#if defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC))
+#define LINUX_CSC_X86 1
+#include <immintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#define LINUX_CSC_NEON 1
+#include <arm_neon.h>
+#endif
+
+inline uint8_t clampByteFast(int32_t v) noexcept {
+    if (v <= 0) return 0U;
+    if (v >= 255) return 255U;
+    return static_cast<uint8_t>(v);
 }
 
-int32_t floorDiv256(int32_t x) noexcept { return x >= 0 ? (x / 256) : -((-x + 255) / 256); }
-
-uint8_t bt709Y(Rgb8 c) noexcept {
-    return clampByte(16 + floorDiv256(47 * c.r + 157 * c.g + 16 * c.b + 128));
+inline uint8_t bt709Y(int32_t r, int32_t g, int32_t b) noexcept {
+    return clampByteFast(16 + ((47 * r + 157 * g + 16 * b + 128) >> 8));
 }
 
-uint8_t bt709U(Rgb8 c) noexcept {
-    return clampByte(128 + floorDiv256(-26 * c.r - 87 * c.g + 112 * c.b + 128));
+inline uint8_t bt709U(int32_t r, int32_t g, int32_t b) noexcept {
+    return clampByteFast(128 + ((-26 * r - 87 * g + 112 * b + 128) >> 8));
 }
 
-uint8_t bt709V(Rgb8 c) noexcept {
-    return clampByte(128 + floorDiv256(112 * c.r - 102 * c.g - 10 * c.b + 128));
+inline uint8_t bt709V(int32_t r, int32_t g, int32_t b) noexcept {
+    return clampByteFast(128 + ((112 * r - 102 * g - 10 * b + 128) >> 8));
+}
+
+inline uint8_t bt709Y(Rgb8 c) noexcept { return bt709Y(c.r, c.g, c.b); }
+inline uint8_t bt709U(Rgb8 c) noexcept { return bt709U(c.r, c.g, c.b); }
+inline uint8_t bt709V(Rgb8 c) noexcept { return bt709V(c.r, c.g, c.b); }
+
+template <bool IsBgrx>
+void convertRgbx1to1ToNv12RowPair(const uint8_t* row0, const uint8_t* row1, uint8_t* yRow0,
+                                  uint8_t* yRow1, uint8_t* uvRow, uint32_t width) noexcept {
+    uint32_t x = 0U;
+#if defined(LINUX_CSC_NEON)
+    const int16x8_t cYr = vdupq_n_s16(47);
+    const int16x8_t cYg = vdupq_n_s16(157);
+    const int16x8_t cYb = vdupq_n_s16(16);
+    const int16x8_t c128 = vdupq_n_s16(128);
+    const uint8x8_t c16u = vdup_n_u8(16);
+    for (; x + 8U <= width; x += 8U) {
+        const uint8x8x4_t p0 = vld4_u8(row0 + size_t{x} * 4U);
+        const uint8x8x4_t p1 = vld4_u8(row1 + size_t{x} * 4U);
+        const uint8x8_t r0u = IsBgrx ? p0.val[2] : p0.val[0];
+        const uint8x8_t g0u = p0.val[1];
+        const uint8x8_t b0u = IsBgrx ? p0.val[0] : p0.val[2];
+        const uint8x8_t r1u = IsBgrx ? p1.val[2] : p1.val[0];
+        const uint8x8_t g1u = p1.val[1];
+        const uint8x8_t b1u = IsBgrx ? p1.val[0] : p1.val[2];
+
+        const int16x8_t r0 = vreinterpretq_s16_u16(vmovl_u8(r0u));
+        const int16x8_t g0 = vreinterpretq_s16_u16(vmovl_u8(g0u));
+        const int16x8_t b0 = vreinterpretq_s16_u16(vmovl_u8(b0u));
+        const int16x8_t r1 = vreinterpretq_s16_u16(vmovl_u8(r1u));
+        const int16x8_t g1 = vreinterpretq_s16_u16(vmovl_u8(g1u));
+        const int16x8_t b1 = vreinterpretq_s16_u16(vmovl_u8(b1u));
+
+        int16x8_t y0 = vmlaq_s16(vmlaq_s16(vmlaq_s16(c128, r0, cYr), g0, cYg), b0, cYb);
+        int16x8_t y1 = vmlaq_s16(vmlaq_s16(vmlaq_s16(c128, r1, cYr), g1, cYg), b1, cYb);
+        vst1_u8(yRow0 + x, vqadd_u8(vqshrun_n_s16(y0, 8), c16u));
+        vst1_u8(yRow1 + x, vqadd_u8(vqshrun_n_s16(y1, 8), c16u));
+
+        // Pairwise 2x2 average for 4 chroma samples.
+        const uint16x4_t rSum = vpaddl_u8(r0u);
+        const uint16x4_t rSum1 = vpaddl_u8(r1u);
+        const uint16x4_t gSum = vpaddl_u8(g0u);
+        const uint16x4_t gSum1 = vpaddl_u8(g1u);
+        const uint16x4_t bSum = vpaddl_u8(b0u);
+        const uint16x4_t bSum1 = vpaddl_u8(b1u);
+        const uint16x4_t rAvg = vrshr_n_u16(vadd_u16(rSum, rSum1), 2);
+        const uint16x4_t gAvg = vrshr_n_u16(vadd_u16(gSum, gSum1), 2);
+        const uint16x4_t bAvg = vrshr_n_u16(vadd_u16(bSum, bSum1), 2);
+
+        uint16_t rArr[4]{};
+        uint16_t gArr[4]{};
+        uint16_t bArr[4]{};
+        vst1_u16(rArr, rAvg);
+        vst1_u16(gArr, gAvg);
+        vst1_u16(bArr, bAvg);
+        for (uint32_t k = 0U; k < 4U; ++k) {
+            uvRow[x + k * 2U] = bt709U(rArr[k], gArr[k], bArr[k]);
+            uvRow[x + k * 2U + 1U] = bt709V(rArr[k], gArr[k], bArr[k]);
+        }
+    }
+#endif
+    for (; x < width; x += 2U) {
+        const uint8_t* const p00 = row0 + size_t{x} * 4U;
+        const uint8_t* const p01 = p00 + 4U;
+        const uint8_t* const p10 = row1 + size_t{x} * 4U;
+        const uint8_t* const p11 = p10 + 4U;
+        const int32_t r00 = IsBgrx ? p00[2] : p00[0];
+        const int32_t g00 = p00[1];
+        const int32_t b00 = IsBgrx ? p00[0] : p00[2];
+        const int32_t r01 = IsBgrx ? p01[2] : p01[0];
+        const int32_t g01 = p01[1];
+        const int32_t b01 = IsBgrx ? p01[0] : p01[2];
+        const int32_t r10 = IsBgrx ? p10[2] : p10[0];
+        const int32_t g10 = p10[1];
+        const int32_t b10 = IsBgrx ? p10[0] : p10[2];
+        const int32_t r11 = IsBgrx ? p11[2] : p11[0];
+        const int32_t g11 = p11[1];
+        const int32_t b11 = IsBgrx ? p11[0] : p11[2];
+
+        yRow0[x] = bt709Y(r00, g00, b00);
+        yRow0[x + 1U] = bt709Y(r01, g01, b01);
+        yRow1[x] = bt709Y(r10, g10, b10);
+        yRow1[x + 1U] = bt709Y(r11, g11, b11);
+        const int32_t rAvg = (r00 + r01 + r10 + r11 + 2) >> 2;
+        const int32_t gAvg = (g00 + g01 + g10 + g11 + 2) >> 2;
+        const int32_t bAvg = (b00 + b01 + b10 + b11 + 2) >> 2;
+        uvRow[x] = bt709U(rAvg, gAvg, bAvg);
+        uvRow[x + 1U] = bt709V(rAvg, gAvg, bAvg);
+    }
 }
 
 Rgb8 readRgbPixel(const uint8_t* p, uint32_t drmFormat) noexcept {
@@ -332,18 +433,83 @@ bool convertToNv12Bt709(const PixelSource& src, const Nv12Dest& dst) noexcept {
     if (src.drmFormat == FOURCC_NV12) { return validNv12Source(src) && scaleNv12ToNv12(src, dst); }
     if (!isSupportedRgbFormat(src.drmFormat) || !validRgbSource(src)) return false;
 
+    // Fast 1:1 unscaled path (zero per-pixel divisions, SIMD-accelerated for BGRx/RGBx).
+    if (src.width == dst.width && src.height == dst.height) {
+        const bool isBgrx = (src.drmFormat == FOURCC_XRGB8888 || src.drmFormat == FOURCC_ARGB8888);
+        const bool isRgbx = (src.drmFormat == FOURCC_XBGR8888 || src.drmFormat == FOURCC_ABGR8888);
+        for (uint32_t dy = 0; dy < dst.height; dy += 2U) {
+            const uint8_t* const row0 = src.data + size_t{dy} * src.stride;
+            const uint8_t* const row1 = src.data + size_t{dy + 1U} * src.stride;
+            uint8_t* const yRow0 = dst.yPlane + size_t{dy} * dst.yStride;
+            uint8_t* const yRow1 = dst.yPlane + size_t{dy + 1U} * dst.yStride;
+            uint8_t* const uvRow = dst.uvPlane + size_t{dy / 2U} * dst.uvStride;
+            if (isBgrx) {
+                convertRgbx1to1ToNv12RowPair<true>(row0, row1, yRow0, yRow1, uvRow, dst.width);
+            } else if (isRgbx) {
+                convertRgbx1to1ToNv12RowPair<false>(row0, row1, yRow0, yRow1, uvRow, dst.width);
+            } else {
+                for (uint32_t dx = 0; dx < dst.width; dx += 2U) {
+                    const Rgb8 c00 = readRgbPixel(row0 + size_t{dx} * 4U, src.drmFormat);
+                    const Rgb8 c01 = readRgbPixel(row0 + size_t{dx + 1U} * 4U, src.drmFormat);
+                    const Rgb8 c10 = readRgbPixel(row1 + size_t{dx} * 4U, src.drmFormat);
+                    const Rgb8 c11 = readRgbPixel(row1 + size_t{dx + 1U} * 4U, src.drmFormat);
+                    yRow0[dx] = bt709Y(c00);
+                    yRow0[dx + 1U] = bt709Y(c01);
+                    yRow1[dx] = bt709Y(c10);
+                    yRow1[dx + 1U] = bt709Y(c11);
+                    const Rgb8 avg{(c00.r + c01.r + c10.r + c11.r + 2) >> 2,
+                                   (c00.g + c01.g + c10.g + c11.g + 2) >> 2,
+                                   (c00.b + c01.b + c10.b + c11.b + 2) >> 2};
+                    uvRow[dx] = bt709U(avg);
+                    uvRow[dx + 1U] = bt709V(avg);
+                }
+            }
+        }
+        return true;
+    }
+
+    // Scaled path: incremental DDA stepping eliminates 64-bit divisions per pixel.
+    const uint32_t stepXWhole = src.width / dst.width;
+    const uint32_t stepXRem = src.width % dst.width;
+    const uint32_t stepYWhole = src.height / dst.height;
+    const uint32_t stepYRem = src.height % dst.height;
+    uint32_t sy = 0U;
+    uint32_t syErr = 0U;
+    const auto advanceY = [&]() noexcept {
+        sy += stepYWhole;
+        syErr += stepYRem;
+        if (syErr >= dst.height) {
+            syErr -= dst.height;
+            ++sy;
+        }
+    };
+
     for (uint32_t dy = 0; dy < dst.height; dy += 2U) {
-        const auto sy0 = static_cast<uint32_t>((uint64_t{dy} * src.height) / dst.height);
-        const auto sy1 = static_cast<uint32_t>((uint64_t{dy + 1U} * src.height) / dst.height);
+        const uint32_t sy0 = sy;
+        advanceY();
+        const uint32_t sy1 = sy;
+        advanceY();
         const uint8_t* const row0 = src.data + size_t{sy0} * src.stride;
         const uint8_t* const row1 = src.data + size_t{sy1} * src.stride;
         uint8_t* const yRow0 = dst.yPlane + size_t{dy} * dst.yStride;
         uint8_t* const yRow1 = dst.yPlane + size_t{dy + 1U} * dst.yStride;
         uint8_t* const uvRow = dst.uvPlane + size_t{dy / 2U} * dst.uvStride;
 
+        uint32_t sx = 0U;
+        uint32_t sxErr = 0U;
+        const auto advanceX = [&]() noexcept {
+            sx += stepXWhole;
+            sxErr += stepXRem;
+            if (sxErr >= dst.width) {
+                sxErr -= dst.width;
+                ++sx;
+            }
+        };
         for (uint32_t dx = 0; dx < dst.width; dx += 2U) {
-            const auto sx0 = static_cast<uint32_t>((uint64_t{dx} * src.width) / dst.width);
-            const auto sx1 = static_cast<uint32_t>((uint64_t{dx + 1U} * src.width) / dst.width);
+            const uint32_t sx0 = sx;
+            advanceX();
+            const uint32_t sx1 = sx;
+            advanceX();
             const Rgb8 c00 = readRgbPixel(row0 + size_t{sx0} * 4U, src.drmFormat);
             const Rgb8 c01 = readRgbPixel(row0 + size_t{sx1} * 4U, src.drmFormat);
             const Rgb8 c10 = readRgbPixel(row1 + size_t{sx0} * 4U, src.drmFormat);
@@ -352,9 +518,9 @@ bool convertToNv12Bt709(const PixelSource& src, const Nv12Dest& dst) noexcept {
             yRow0[dx + 1U] = bt709Y(c01);
             yRow1[dx] = bt709Y(c10);
             yRow1[dx + 1U] = bt709Y(c11);
-            const Rgb8 avg{(c00.r + c01.r + c10.r + c11.r + 2) / 4,
-                           (c00.g + c01.g + c10.g + c11.g + 2) / 4,
-                           (c00.b + c01.b + c10.b + c11.b + 2) / 4};
+            const Rgb8 avg{(c00.r + c01.r + c10.r + c11.r + 2) >> 2,
+                           (c00.g + c01.g + c10.g + c11.g + 2) >> 2,
+                           (c00.b + c01.b + c10.b + c11.b + 2) >> 2};
             uvRow[dx] = bt709U(avg);
             uvRow[dx + 1U] = bt709V(avg);
         }

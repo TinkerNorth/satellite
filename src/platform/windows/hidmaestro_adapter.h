@@ -111,7 +111,16 @@ class HidMaestroAdapter : public IGamepadPort {
     bool submitBattery(uint32_t serial, const BatteryReport& report) override;
     bool submitTouchpad(uint32_t serial, const TouchpadReport& report) override;
     bool submitRelativeMouse(int dx, int dy, const MouseButtons& buttons, int wheelV) override;
+    bool submitRelativeMouseEx(int dx, int dy, const MouseButtons& buttons, int wheelV,
+                               int wheelH) override;
     bool supportsRelativeMouse() const override { return true; }
+    bool submitAbsolutePointer(uint16_t normX, uint16_t normY, const MouseButtons& buttons,
+                               uint8_t flags, int wheelV = 0, int wheelH = 0) override;
+    bool supportsAbsolutePointer() const override { return true; }
+    bool submitKeyboard(uint16_t hidUsage, uint16_t modifiers, uint8_t flags) override;
+    void releaseAllKeys() override;
+    bool submitText(const std::string& utf8) override;
+    bool supportsKeyboard() const override { return true; }
     bool supportsMotionForType(uint8_t controllerType) const override;
 
 #ifdef SATELLITE_BUILD_TESTS
@@ -304,6 +313,7 @@ class HidMaestroAdapter : public IGamepadPort {
     std::atomic<uint64_t> outputCbGen_{1};
 
     RelMouseButtonState relMouseBtns_;
+    InjectedKeyboardState injectedKbd_;
 
     void startOutputWorker(uint32_t serial); // caller holds busMtx_
     void stopOutputWorker(uint32_t serial);  // caller holds busMtx_

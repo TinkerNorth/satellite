@@ -518,8 +518,18 @@ int main() {
                 EXPECT_EQ(jsonBool(j, "screenSupported", true), false);
             }
             auto caps = cli.Get("/api/server/capabilities");
-            EXPECT(caps && caps->body.find(R"("screen":{"supported":false,"available":false})") !=
-                               std::string::npos);
+            EXPECT(caps && caps->status == 200);
+            if (caps) {
+                Json cj = parseJson(caps->body);
+                EXPECT_EQ(jsonInt(cj, "protocolVersion"), static_cast<long>(PROTOCOL_VERSION));
+                EXPECT(cj.contains("host") && cj["host"].contains("screen"));
+                EXPECT_EQ(jsonBool(cj["host"]["screen"], "supported", true), false);
+                EXPECT_EQ(jsonBool(cj["host"]["screen"], "available", true), false);
+                EXPECT(cj["host"].contains("keyboardControl"));
+                EXPECT(cj["host"].contains("clipboard"));
+                EXPECT(cj["host"].contains("power"));
+                EXPECT(cj["host"].contains("gamestreamHost"));
+            }
 
             TEST("POST /api/config: a screenPort another listener uses is refused and named");
             auto taken = cli.Post("/api/config", R"({"allowScreen":false,"screenPort":4242})",
@@ -851,9 +861,36 @@ int main() {
             }
         }
 
-        // ---- PIN status ---------------------------------------------------------------
+        // ---- PIN status + explicit 120 s pairing window -------------------------------
         {
-            TEST("GET /api/pin/status: live 4-digit PIN + rotation countdown");
+            TEST("GET /api/pin/status: closed by default until operator opens a pairing window");
+            auto closedRes = cli.Get("/api/pin/status");
+            EXPECT(closedRes && closedRes->status == 200);
+            if (closedRes) {
+                Json j = parseJson(closedRes->body);
+                EXPECT_EQ(jsonStr(j, "state"), std::string("closed"));
+                EXPECT_EQ(jsonBool(j, "windowOpen", true), false);
+                EXPECT_EQ(jsonStr(j, "currentPin"), std::string(""));
+                EXPECT_EQ(jsonInt(j, "secondsRemaining"), 0L);
+            }
+
+            TEST("POST /api/pair/window: opens 120 s window with 4-digit PIN and QR URI");
+            auto openRes = cli.Post("/api/pair/window", R"({"digits":4})", "application/json");
+            EXPECT(openRes && openRes->status == 200);
+            if (openRes) {
+                Json j = parseJson(openRes->body);
+                std::string pin = jsonStr(j, "currentPin");
+                EXPECT_EQ(pin.size(), size_t{4});
+                EXPECT(pin.find_first_not_of("0123456789") == std::string::npos);
+                EXPECT_EQ(jsonBool(j, "windowOpen"), true);
+                EXPECT(jsonInt(j, "secondsRemaining") > 0);
+                EXPECT(jsonInt(j, "secondsRemaining") <= 120);
+                EXPECT_EQ(jsonStr(j, "state"), std::string("active"));
+                EXPECT_EQ(jsonStr(j, "qrSecret").size(), size_t{32});
+                EXPECT(jsonStr(j, "qrUri").rfind("dish://pair?v=7&", 0) == 0);
+            }
+
+            TEST("GET /api/pin/status: echoes the open 4-digit PIN and 120 s countdown");
             auto res = cli.Get("/api/pin/status");
             EXPECT(res && res->status == 200);
             if (res) {
@@ -862,8 +899,24 @@ int main() {
                 EXPECT_EQ(pin.size(), size_t{4});
                 EXPECT(pin.find_first_not_of("0123456789") == std::string::npos);
                 EXPECT(jsonInt(j, "secondsRemaining") > 0);
-                EXPECT(jsonInt(j, "secondsRemaining") <= 300);
+                EXPECT(jsonInt(j, "secondsRemaining") <= 120);
                 EXPECT(jsonStr(j, "state") == "active" || jsonStr(j, "state") == "paired");
+            }
+
+            TEST("POST /api/pair/window: supports 6-digit PINs and explicit close");
+            auto sixRes = cli.Post("/api/pair/window", R"({"digits":6})", "application/json");
+            EXPECT(sixRes && sixRes->status == 200);
+            if (sixRes) {
+                Json j = parseJson(sixRes->body);
+                EXPECT_EQ(jsonStr(j, "currentPin").size(), size_t{6});
+                EXPECT_EQ(jsonInt(j, "pinDigits"), 6L);
+            }
+            auto closeRes = cli.Post("/api/pair/window", R"({"close":true})", "application/json");
+            EXPECT(closeRes && closeRes->status == 200);
+            if (closeRes) {
+                Json j = parseJson(closeRes->body);
+                EXPECT_EQ(jsonStr(j, "state"), std::string("closed"));
+                EXPECT_EQ(jsonBool(j, "windowOpen", true), false);
             }
         }
 

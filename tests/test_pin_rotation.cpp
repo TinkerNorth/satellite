@@ -130,137 +130,160 @@ static void testGenerateToken() {
 
 static void testPinSnapshotInitial() {
     PinRotation pins;
-    PinSnapshot s = pins.snapshot();
-    TEST("snapshot: current is a 4-digit PIN");
+    PinSnapshot closed = pins.snapshot();
+    TEST("snapshot: pairing window is closed by default (no always-live PIN)");
+    EXPECT(closed.state == PinState::PinClosed);
+    EXPECT(!closed.windowOpen);
+    EXPECT_EQ(closed.currentPin, std::string(""));
+    EXPECT_EQ(closed.previousPin, std::string(""));
+    EXPECT_EQ(closed.secondsRemaining, 0);
+
+    PinSnapshot s = pins.openWindow(4);
+    TEST("openWindow(4): emits a 4-digit PIN, 128-bit QR secret, and 120 s countdown");
+    EXPECT(s.state == PinState::PinActive);
+    EXPECT(s.windowOpen);
     EXPECT_EQ(s.currentPin.size(), size_t{4});
     EXPECT(s.currentPin.find_first_not_of("0123456789") == std::string::npos);
+    EXPECT_EQ(s.qrSecret.size(), size_t{32});
+    EXPECT(s.secondsRemaining > 0 && s.secondsRemaining <= 120);
 
-    TEST("snapshot: previous is empty before the first rotation");
-    EXPECT_EQ(s.previousPin, std::string(""));
+    TEST("openWindow(6): supports 6-digit PINs");
+    PinSnapshot s6 = pins.openWindow(6);
+    EXPECT_EQ(s6.currentPin.size(), size_t{6});
+    EXPECT_EQ(s6.pinDigits, 6);
+    EXPECT(s6.currentPin.find_first_not_of("0123456789") == std::string::npos);
 
-    TEST("snapshot: rotation countdown is within (0, 300]");
-    EXPECT(s.secondsRemaining > 0);
-    EXPECT(s.secondsRemaining <= 300);
-
-    TEST("snapshot: does not rotate before the period lapses");
-    PinSnapshot s2 = pins.snapshot();
-    EXPECT_EQ(s2.currentPin, s.currentPin);
+    TEST("buildQrPairingUri: emits v7 contract parameters");
+    const std::string uri =
+        buildQrPairingUri("192.168.1.20", 9443, "abcdef0123456789", s6.qrSecret,
+                          "0123456789abcdef0123456789abcdef", "AA:BB:CC:DD:EE:FF");
+    EXPECT(uri.find(
+               "dish://pair?v=7&mid=0123456789abcdef0123456789abcdef&ip=192.168.1.20&port=9443") ==
+           0);
+    EXPECT(uri.find("&fp=abcdef0123456789") != std::string::npos);
+    EXPECT(uri.find("&s=" + s6.qrSecret) != std::string::npos);
+    EXPECT(uri.find("&mac=AA:BB:CC:DD:EE:FF") != std::string::npos);
 }
 
 static void testPinRotationKeepsPrevious() {
     PinRotation pins;
-    pins.verify(pins.snapshot().currentPin); // fresh pair, previous empty
-    PinSnapshot before = pins.snapshot();
+    PinSnapshot before = pins.openWindow(4);
 
-    // One period + 10 s: due, and within the previous-PIN validity window.
-    pins.backdateClockForTest(310);
+    // 125 s past open: 120 s window has expired, window closes with no fallback PIN.
+    pins.backdateClockForTest(125);
     PinSnapshot after = pins.snapshot();
 
-    TEST("rotation due: outgoing PIN is kept as previous for one period");
-    EXPECT_EQ(after.previousPin, before.currentPin);
-    EXPECT_EQ(after.currentPin.size(), size_t{4});
-
-    TEST("rotation due: countdown restarts");
-    EXPECT(after.secondsRemaining > 290);
-    EXPECT(after.secondsRemaining <= 300);
-
-    TEST("previous PIN still verifies inside its window");
-    EXPECT(pins.verify(after.previousPin));
-
-    TEST("a consumed PIN resets the pair (previous cleared)");
-    PinSnapshot reset = pins.snapshot();
-    EXPECT_EQ(reset.previousPin, std::string(""));
+    TEST("window expiry: closes cleanly after 120 s and clears PIN and QR secret");
+    EXPECT(after.state == PinState::PinClosed);
+    EXPECT(!after.windowOpen);
+    EXPECT_EQ(after.currentPin, std::string(""));
+    EXPECT_EQ(after.qrSecret, std::string(""));
+    EXPECT_EQ(after.secondsRemaining, 0);
+    EXPECT(!pins.verify(before.currentPin));
 }
 
 static void testPinStaleRotationDropsPrevious() {
     PinRotation pins;
-    pins.verify(pins.snapshot().currentPin); // fresh pair
-    PinSnapshot before = pins.snapshot();
-
-    // Three periods past mint: the PIN went stale a full period ago, so the
-    // old current must NOT survive as previous.
-    pins.backdateClockForTest(900);
-    PinSnapshot after = pins.snapshot();
-
-    TEST("stale rotation: does not keep a long-expired PIN as previous");
-    EXPECT_EQ(after.previousPin, std::string(""));
-
-    TEST("stale rotation: the expired PIN no longer verifies");
-    // Gated on the re-mint actually differing (see the collision note above).
-    if (after.currentPin != before.currentPin) EXPECT(!pins.verify(before.currentPin));
+    PinSnapshot s = pins.openWindow(4);
+    TEST("closeWindow: explicitly shuts the pairing window immediately");
+    pins.closeWindow();
+    PinSnapshot closed = pins.snapshot();
+    EXPECT(closed.state == PinState::PinClosed);
+    EXPECT(!closed.windowOpen);
+    EXPECT(!pins.verify(s.currentPin));
+    EXPECT(pins.verifyQrSecret(s.qrSecret, "10.0.0.1").status == PinVerifyStatus::WindowClosed);
 }
 
 static void testVerifyPinConsumesAndFlashes() {
     PinRotation pins;
-    PinSnapshot s = pins.snapshot();
+    PinSnapshot s = pins.openWindow(4);
 
-    TEST("verify: accepts the current PIN");
+    TEST("verify: accepts the current PIN and closes the window");
     EXPECT(pins.verify(s.currentPin));
+    EXPECT(!pins.isWindowOpen());
 
     TEST("verify: a consumed PIN cannot be replayed");
-    // Gated on the re-mint actually differing (see the collision note above).
-    if (pins.snapshot().currentPin != s.currentPin) EXPECT(!pins.verify(s.currentPin));
+    EXPECT(!pins.verify(s.currentPin));
 
     TEST("snapshot: flashes PinPaired right after a pair");
     PinSnapshot paired = pins.snapshot();
     EXPECT(paired.state == PinState::PinPaired);
 
-    TEST("snapshot: PinPaired flash decays back to PinActive");
+    TEST("snapshot: PinPaired flash decays back to PinClosed");
     pins.backdateClockForTest(6); // PIN_PAIRED_HOLD_SEC is 5
     PinSnapshot decayed = pins.snapshot();
-    EXPECT(decayed.state == PinState::PinActive);
+    EXPECT(decayed.state == PinState::PinClosed);
+
+    TEST("verifyQrSecret: single-use 128-bit secret succeeds once and closes window");
+    PinSnapshot q = pins.openWindow(4);
+    EXPECT(pins.verifyQrSecret(q.qrSecret, "192.168.1.5").status == PinVerifyStatus::Ok);
+    EXPECT(pins.verifyQrSecret(q.qrSecret, "192.168.1.5").status == PinVerifyStatus::WindowClosed);
+
+    TEST("SPAKE2+: client and server derive identical 32-byte key bound to cert fingerprint");
+    PinSnapshot p = pins.openWindow(6);
+    const std::string fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    std::string clientStateHex, msg1Hex;
+    EXPECT(pakeSpake2PlusClientInit(p.currentPin, fp, clientStateHex, msg1Hex));
+    Spake2PlusServerResult srv;
+    EXPECT(pins.verifyPake("spake2plus-x25519", msg1Hex, fp, "192.168.1.8", srv).status ==
+           PinVerifyStatus::Ok);
+    EXPECT(srv.ok);
+    std::string clientKeyHex;
+    EXPECT(pakeSpake2PlusClientFinish(p.currentPin, fp, clientStateHex, srv.msg2Hex, srv.confirmHex,
+                                      clientKeyHex));
+    EXPECT_EQ(clientKeyHex, srv.sharedKeyHex);
+    EXPECT_EQ(clientKeyHex.size(), size_t{64});
 }
 
 static void testPinRejectsWrongGuesses() {
     PinRotation pins;
-    pins.verify(pins.snapshot().currentPin); // fresh pair
-    PinSnapshot s = pins.snapshot();
+    PinSnapshot s = pins.openWindow(4);
 
-    TEST("verify: rejects a wrong 4-digit guess");
-    EXPECT(!pins.verify(wrongPinFor(s)));
+    TEST("verifyPin: first wrong guess burns the PIN immediately and enforces 2 s backoff");
+    const PinVerifyResult r1 = pins.verifyPin(wrongPinFor(s), "192.168.1.99");
+    EXPECT(r1.status == PinVerifyStatus::PinBurned);
+    EXPECT_EQ(r1.retryAfterSec, 2);
+    EXPECT(!pins.isWindowOpen());
+    EXPECT(pins.snapshot().state == PinState::PinBurned);
 
-    TEST("verify: rejects wrong-length input");
-    EXPECT(!pins.verify(""));
-    EXPECT(!pins.verify("123"));
-    EXPECT(!pins.verify("99999"));
-
-    TEST("verify: the real PIN still works after scattered failures");
-    EXPECT(pins.verify(pins.snapshot().currentPin));
+    TEST("verifyPin: the burned PIN no longer works even immediately after");
+    const PinVerifyResult r2 = pins.verifyPin(s.currentPin, "192.168.1.99");
+    EXPECT(r2.status == PinVerifyStatus::Backoff);
+    EXPECT(r2.retryAfterSec >= 1);
 }
 
 static void testPinBurnsAfterMaxFails() {
     PinRotation pins;
-    pins.verify(pins.snapshot().currentPin); // fresh pair, fail count 0
-    PinSnapshot s = pins.snapshot();
 
-    TEST("burn: five wrong guesses reset the pair");
-    // PIN_MAX_FAILS is 5: the 5th wrong guess burns both PINs. A five-digit
-    // guess can never match a four-digit PIN, so every one of them is a miss.
-    for (int i = 0; i < 5; i++) EXPECT(!pins.verify("99999"));
-    PinSnapshot burned = pins.snapshot();
-    EXPECT_EQ(burned.previousPin, std::string(""));
-    EXPECT_EQ(burned.currentPin.size(), size_t{4});
-
-    TEST("burn: the pre-burn PIN no longer verifies");
-    // Gated on the re-mint actually differing (see the collision note above).
-    if (burned.currentPin != s.currentPin) EXPECT(!pins.verify(s.currentPin));
+    TEST("burn: repeated wrong guesses escalate exponential backoff 2 -> 4 -> 8 -> 16 -> 32 -> 60 "
+         "s");
+    const int expected[] = {2, 4, 8, 16, 32, 60, 60};
+    for (int i = 0; i < 7; i++) {
+        pins.backdateClockForTest(120);
+        pins.openWindow(4);
+        const PinVerifyResult r = pins.verifyPin("99999", "10.0.0.42");
+        EXPECT(r.status == PinVerifyStatus::PinBurned);
+        EXPECT_EQ(r.retryAfterSec, expected[i]);
+    }
 }
 
 static void testEachRotationOwnsItsState() {
     PinRotation first;
     PinRotation second;
-    const PinSnapshot a = first.snapshot();
-    const PinSnapshot b = second.snapshot();
+    const PinSnapshot a = first.openWindow(4);
+    const PinSnapshot b = second.openWindow(4);
 
-    TEST("PinRotation: a pair on one rotation leaves another's PIN and flash alone");
+    TEST("PinRotation: a pair on one rotation leaves another's PIN and window alone");
     EXPECT(first.verify(a.currentPin));
     const PinSnapshot after = second.snapshot();
     EXPECT_EQ(after.currentPin, b.currentPin);
     EXPECT(after.state == PinState::PinActive);
 
-    TEST("PinRotation: wrong guesses on one rotation do not burn another's PIN");
-    for (int i = 0; i < 5; i++) EXPECT(!first.verify("99999"));
+    TEST("PinRotation: wrong guess on one rotation does not burn another's PIN");
+    first.openWindow(4);
+    EXPECT(first.verifyPin("99999", "10.0.0.1").status == PinVerifyStatus::PinBurned);
     EXPECT_EQ(second.snapshot().currentPin, b.currentPin);
+    EXPECT(second.snapshot().state == PinState::PinActive);
 }
 
 int main() {

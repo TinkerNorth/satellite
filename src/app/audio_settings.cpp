@@ -14,3 +14,11 @@ bool keepDefaultAudioDevice() { return g_configStore->current()->controllerAudio
 bool mouseControlAllowedFromConfig() {
     return g_configStore ? g_configStore->allowMouseControl() : true;
 }
+
+bool keyboardControlAllowedFromConfig() {
+    return g_configStore ? g_configStore->allowKeyboardControl() : false;
+}
+
+bool clipboardSyncAllowedFromConfig() {
+    return g_configStore ? g_configStore->allowClipboardSync() : false;
+}

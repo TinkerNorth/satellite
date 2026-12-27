@@ -34,6 +34,13 @@ class ConfigStore {
 
     ControllerAudioPolicy audioPolicy() const noexcept;
     bool allowMouseControl() const noexcept;
+    bool allowKeyboardControl() const noexcept;
+    bool allowClipboardSync() const noexcept;
+    bool allowRemoteSleep() const noexcept;
+    bool discoverLocalGames() const noexcept;
+    bool gamestreamHost() const noexcept;
+    uint16_t gamestreamHttpPort() const noexcept;
+    bool gamestreamAllowDoubleRefresh() const noexcept;
     bool allowScreen() const noexcept;
     int udpPort() const noexcept;
     uint16_t screenPort() const noexcept;
@@ -70,6 +77,13 @@ class ConfigStore {
     std::atomic<bool> audioSpeaker_{true};
     std::atomic<bool> audioHaptics_{true};
     std::atomic<bool> allowMouseControl_{true};
+    std::atomic<bool> allowKeyboardControl_{false};
+    std::atomic<bool> allowClipboardSync_{false};
+    std::atomic<bool> allowRemoteSleep_{false};
+    std::atomic<bool> discoverLocalGames_{true};
+    std::atomic<bool> gamestreamHost_{false};
+    std::atomic<uint16_t> gamestreamHttpPort_{47989};
+    std::atomic<bool> gamestreamAllowDoubleRefresh_{true};
     std::atomic<bool> allowScreen_{false};
     std::atomic<int> udpPort_{DEFAULT_UDP_PORT};
     std::atomic<uint16_t> screenPort_{static_cast<uint16_t>(DEFAULT_SCREEN_PORT)};

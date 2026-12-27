@@ -121,6 +121,20 @@ class MacHidGamepadAdapter : public IGamepadPort {
     bool submitBattery(uint32_t serial, const BatteryReport& report) override;
     bool submitTouchpad(uint32_t serial, const TouchpadReport& report) override;
 
+    // Protocol 5/7 desktop pointer, keyboard, and UTF-8 text injection via
+    // Quartz CGEvent (gated on macOS Accessibility permission).
+    bool submitRelativeMouse(int dx, int dy, const MouseButtons& buttons, int wheelV) override;
+    bool submitRelativeMouseEx(int dx, int dy, const MouseButtons& buttons, int wheelV,
+                               int wheelH) override;
+    bool supportsRelativeMouse() const override;
+    bool submitAbsolutePointer(uint16_t normX, uint16_t normY, const MouseButtons& buttons,
+                               uint8_t flags, int wheelV = 0, int wheelH = 0) override;
+    bool supportsAbsolutePointer() const override;
+    bool submitKeyboard(uint16_t hidUsage, uint16_t modifiers, uint8_t flags) override;
+    void releaseAllKeys() override;
+    bool submitText(const std::string& utf8) override;
+    bool supportsKeyboard() const override;
+
 #ifdef SATELLITE_BUILD_TESTS
     // Drives the output-report path synthetically (as if a game wrote report
     // 0x05), since firing the real kernel path needs an entitled host plus a
@@ -154,4 +168,6 @@ class MacHidGamepadAdapter : public IGamepadPort {
     // pre-allocated QuarantinedSlot nodes so closeBus cannot throw.
     std::unique_ptr<QuarantinedSlot> quarantined_;
     std::shared_ptr<CallbackHub> hub_;
+    MouseButtons prevMouseButtons_{};
+    bool pressedKeys_[256] = {};
 };

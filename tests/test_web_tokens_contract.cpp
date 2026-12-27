@@ -270,8 +270,10 @@ static void test_controls_meter_and_themes_wired() {
         EXPECT(html.find(id) != std::string::npos);
     }
     EXPECT(html.find("id=\"settings-allowScreen\" checked") == std::string::npos);
-    EXPECT(settingsJs.find("SETTINGS_OPTIN_KEYS = ['crashReporting', 'allowScreen']") !=
-           std::string::npos);
+    EXPECT(settingsJs.find(
+               "SETTINGS_OPTIN_KEYS = [\n"
+               "  'crashReporting', 'allowScreen', 'allowKeyboardControl', 'allowClipboardSync',\n"
+               "  'allowRemoteSleep', 'gamestreamHost',\n]") != std::string::npos);
 
     EXPECT(html.find("id=\"settings-theme\"") != std::string::npos);
     EXPECT(commonJs.find("data-theme") != std::string::npos);

@@ -8,7 +8,11 @@
 
 namespace satellite {
 
+#if defined(__APPLE__) && defined(__aarch64__)
+inline constexpr size_t QUEUE_LINE_BYTES = 128;
+#else
 inline constexpr size_t QUEUE_LINE_BYTES = 64;
+#endif
 
 template <typename T, size_t Capacity> class MpscQueue {
     static_assert(Capacity >= 2 && (Capacity & (Capacity - 1)) == 0);

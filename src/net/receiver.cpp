@@ -192,6 +192,12 @@ SOCKET openReceiverSocket(int port, bool& bindErrorLogged) {
     setsockopt(sock, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcvBuf), sizeof(rcvBuf));
     const int tos = TOS_EXPEDITED;
     setsockopt(sock, IPPROTO_IP, IP_TOS, reinterpret_cast<const char*>(&tos), sizeof(tos));
+#if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE) && defined(NET_SERVICE_TYPE_VO)
+    // Mark interactive input/voice class on macOS so Wi-Fi WMM maps directly to AC_VO.
+    const int svcType = NET_SERVICE_TYPE_VO;
+    setsockopt(sock, SOL_SOCKET, SO_NET_SERVICE_TYPE, reinterpret_cast<const char*>(&svcType),
+               sizeof(svcType));
+#endif
 #ifdef _WIN32
     // Non-blocking UDP socket so outbound sendto() on ClientTx never blocks when
     // the kernel send buffer fills; receiveLoop uses WSAPoll for idle blocking.

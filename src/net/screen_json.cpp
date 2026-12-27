@@ -25,6 +25,10 @@ const char* codecName(VideoCodec codec) {
         return "h264";
     case VideoCodec::Hevc:
         return "hevc";
+    case VideoCodec::Av1:
+        return "av1";
+    case VideoCodec::PyroWave:
+        return "pyrowave";
     }
     return "";
 }
@@ -160,15 +164,24 @@ bool readVideo(const Json& list, ViewerDescriptor& out) {
         const std::string codec = jsonStr(entry, "codec");
         if (codec == "hevc") {
             video.codec = VideoCodec::Hevc;
+        } else if (codec == "av1") {
+            video.codec = VideoCodec::Av1;
+        } else if (codec == "pyrowave") {
+            video.codec = VideoCodec::PyroWave;
         } else if (codec != "h264") {
             continue; // a newer viewer's, whatever else it says
         }
         if (!readNumber(entry, "maxWidth", MAX_SIDE, video.maxWidth) ||
             !readNumber(entry, "maxHeight", MAX_SIDE, video.maxHeight) ||
             !readNumber(entry, "maxFps", MAX_SIDE, video.maxFps)) {
+            if (video.codec == VideoCodec::Av1 || video.codec == VideoCodec::PyroWave) {
+                continue; // skip non-numeric/future-shaped codec descriptors
+            }
             return false;
         }
         video.hdr10 = jsonBool(entry, "hdr10", false);
+        video.chroma444 = lists(entry, "chroma", "444") || jsonStr(entry, "chroma") == "444";
+        video.fecGf16 = lists(entry, "fec", "gf16");
         if (out.videoCount < ViewerDescriptor::MAX_VIDEO) out.video[out.videoCount++] = video;
     }
     return true;
@@ -222,6 +235,22 @@ JsonOut appJson(const FoundApp& app, const std::string& desktopName) {
     j["kind"] = app.kind;
     j["name"] = app.id == DESKTOP_APP_ID && !desktopName.empty() ? desktopName : app.name;
     j["running"] = app.running;
+    const bool isDesktop = app.id == DESKTOP_APP_ID;
+    j["source"] = isDesktop ? "system" : app.source;
+    j["category"] = isDesktop ? "desktop" : app.category;
+    if (app.steamAppId) {
+        j["steamAppId"] = *app.steamAppId;
+    } else {
+        j["steamAppId"] = nullptr;
+    }
+    j["hasArt"] = app.hasArt;
+    if (app.hasArt && !app.artEtag.empty()) {
+        j["artEtag"] = app.artEtag;
+    } else {
+        j["artEtag"] = nullptr;
+    }
+    j["closable"] = isDesktop ? false : app.closable;
+    j["sessionModeHint"] = isDesktop ? "desktop" : app.sessionModeHint;
     return j;
 }
 
@@ -231,6 +260,7 @@ JsonOut shownAppJson(const ShownApp& shown, const std::string& desktopName) {
     if (shown.closeState != AppCloseState::None) {
         j["closeState"] = appCloseStateName(shown.closeState);
     }
+    if (shown.closeState == AppCloseState::StillRunning) j["stillRunning"] = true;
     return j;
 }
 
@@ -294,6 +324,7 @@ JsonOut lookedForJson(const std::vector<ShownApp>& listed) {
 JsonOut videoJson(const VideoParams& video) {
     JsonOut j;
     j["codec"] = codecName(video.codec);
+    j["chroma"] = chromaSubsamplingName(video.chroma);
     j["width"] = video.width;
     j["height"] = video.height;
     j["fps"] = video.fps;
@@ -303,6 +334,7 @@ JsonOut videoJson(const VideoParams& video) {
     j["displayMode"] = displayStrategyName(video.displayMode);
     j["virtualRefreshHz"] = video.virtualRefreshHz;
     j["cursorChannel"] = video.cursorChannel;
+    j["fecMode"] = video.fecGf16 ? "gf16" : "gf8";
     return j;
 }
 
@@ -310,6 +342,7 @@ JsonOut audioJson(uint8_t channels, std::optional<SoundStrategy> soundStrategy =
     JsonOut j;
     j["codec"] = "opus";
     j["channels"] = channels;
+    j["channelLayout"] = audioChannelLayoutName(channels);
     j["sampleRate"] = AUDIO_SAMPLE_RATE;
     j["frameUs"] = AUDIO_FRAME_US;
     if (soundStrategy) j["soundStrategy"] = soundStrategyName(*soundStrategy);
@@ -623,6 +656,64 @@ bool parseScreenRequest(const Json& body, ScreenRequest& out) {
         if (!readViewer(*viewer, descriptor)) return false;
         out.viewer = descriptor;
     }
+    if (body.contains("sessionMode")) {
+        const std::string sm = jsonStr(body, "sessionMode");
+        if (sm == "auto" || sm == "game" || sm == "desktop") {
+            out.sessionMode = parseSessionModeKind(sm);
+        }
+    }
+    if (body.contains("onGameExit")) {
+        const std::string ge = jsonStr(body, "onGameExit");
+        if (ge == "stop" || ge == "desktop" || ge == "launcher") {
+            out.onGameExit = parseOnGameExit(ge);
+        }
+    }
+    if (const auto qsIt = body.find("quickSettings"); qsIt != body.end() && qsIt->is_object()) {
+        QuickSettings qs;
+        const Json& q = *qsIt;
+        long v = 0;
+        if (jsonTryInt(q, "maxWidth", v) && v >= 2 && v <= MAX_SIDE) {
+            qs.maxWidth = static_cast<uint32_t>(v);
+        }
+        if (jsonTryInt(q, "maxHeight", v) && v >= 2 && v <= MAX_SIDE) {
+            qs.maxHeight = static_cast<uint32_t>(v);
+        }
+        if (jsonTryInt(q, "maxFps", v) && v >= 1 && v <= MAX_SIDE) {
+            qs.maxFps = static_cast<uint32_t>(v);
+        }
+        if (jsonTryInt(q, "maxBitrateKbps", v) && v >= 5'000 && v <= 250'000) {
+            qs.maxBitrateKbps = static_cast<uint32_t>(v);
+        }
+        const std::string hdr = jsonStr(q, "hdr");
+        if (hdr == "off" || hdr == "sdr")
+            qs.hdr = HdrMode::Sdr;
+        else if (hdr == "hdr10" || hdr == "on")
+            qs.hdr = HdrMode::Hdr10;
+        else if (hdr == "auto")
+            qs.hdr = HdrMode::Auto;
+        const std::string codec = jsonStr(q, "codec");
+        if (codec == "h264")
+            qs.codec = VideoCodec::H264;
+        else if (codec == "hevc")
+            qs.codec = VideoCodec::Hevc;
+        else if (codec == "av1")
+            qs.codec = VideoCodec::Av1;
+        else if (codec == "pyrowave")
+            qs.codec = VideoCodec::PyroWave;
+        const std::string chroma = jsonStr(q, "chroma");
+        if (chroma == "420")
+            qs.chroma = ChromaSubsampling::Yuv420;
+        else if (chroma == "444")
+            qs.chroma = ChromaSubsampling::Yuv444;
+        if (jsonTryInt(q, "audioChannels", v) && v >= 1 && v <= AUDIO_MAX_CHANNELS) {
+            qs.audioChannels = static_cast<uint8_t>(v);
+        }
+        const std::string pacing = jsonStr(q, "pacingMode");
+        if (pacing == "lowest_latency" || pacing == "balanced" || pacing == "smooth") {
+            qs.pacingMode = pacing;
+        }
+        out.quickSettings = std::move(qs);
+    }
     return true;
 }
 
@@ -641,6 +732,18 @@ JsonOut screenStateJson(const ScreenDocument& document, const std::string& deskt
     const ScreenView& view = document.view;
     JsonOut j;
     j["epoch"] = view.epoch;
+    j["sessionMode"] = document.sessionMode;
+    j["onGameExit"] = onGameExitName(document.onGameExit);
+    j["cursorSeparate"] = document.cursorSeparate;
+    if (document.captureStrategy) {
+        j["captureStrategy"] = captureStrategyName(*document.captureStrategy);
+    }
+    JsonOut gm;
+    gm["dpiScale"] = 1.0;
+    gm["refreshMultiplier"] = refreshMultiplierName(document.refreshMultiplier);
+    gm["hdrMode"] = hdrModeName(document.hdrMode);
+    gm["onGameExit"] = onGameExitName(document.onGameExit);
+    j["gameModeSettings"] = std::move(gm);
     j["apps"] = appsJson(document.apps, desktopName);
     j["app"] = currentAppJson(document.app, view.appStarting);
     j["video"] = placeJson(view.video, document.cast);
@@ -649,6 +752,16 @@ JsonOut screenStateJson(const ScreenDocument& document, const std::string& deskt
     j["audio"]["route"] = routeName(view.soundRoute);
     if (view.stream) j["stream"] = streamJson(document);
     j["ended"] = endedJson(document);
+    return j;
+}
+
+JsonOut screenLibraryJson(const ScreenService::LibraryDocument& library,
+                          const std::string& desktopName) {
+    JsonOut j;
+    j["epoch"] = library.epoch;
+    JsonOut arr = JsonOut::array();
+    for (const FoundApp& app : library.apps) arr.push_back(appJson(app, desktopName));
+    j["apps"] = std::move(arr);
     return j;
 }
 

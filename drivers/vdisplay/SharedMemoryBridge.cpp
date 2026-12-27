@@ -149,6 +149,12 @@ bool SharedMemoryBridge::publishAccessUnit(const satellite::screen::VDisplayAuSl
     return ok;
 }
 
+void SharedMemoryBridge::notifySurfaceReady() noexcept {
+    if (!attached() || controlView_ == nullptr) return;
+    controlView_->surfaceSeq.fetch_add(1ULL, std::memory_order_acq_rel);
+    if (auReadyEvent_ != nullptr) SetEvent(auReadyEvent_);
+}
+
 bool SharedMemoryBridge::publishCursor(const satellite::screen::VDisplayCursorSnapshot& meta,
                                        std::span<const uint8_t> shapeBytes) noexcept {
     if (!attached() || cursorView_ == nullptr) return false;

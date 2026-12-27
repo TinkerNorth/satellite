@@ -4,7 +4,10 @@
 #include "core/byte_order.h"
 #include "core/hex.h"
 #include "core/json.h"
+#include "platform/linux/screen/portal_pipewire_capture.h"
 #include "platform/linux/screen/wayland_image_copy_capture.h"
+
+#include <cstdio>
 
 #include <fcntl.h>
 #include <poll.h>
@@ -374,15 +377,33 @@ LinuxCompositorProbe LinuxVirtualDisplayPort::gatherEnvironmentProbe() const {
         const WaylandImageCopyProbe wlProbe = probeWaylandExtImageCopyCapture();
         probe.extImageCopyCaptureSupported = wlProbe.supported;
     }
+    probe.gamescopePipeWireNodeAvailable = PortalPipeWireCapture::discoverGamescopeNodeId() > 0U;
 
     DbusPrivateConnection bus;
     if (bus.connect(DBUS_BUS_SESSION_TYPE)) {
         probe.kwinScreenCastAvailable = bus.nameHasOwner(KWIN_BUS);
         probe.mutterScreenCastAvailable = bus.nameHasOwner(MUTTER_BUS);
         if (probe.kwinScreenCastAvailable) {
-            // Plasma 6+ supports KWin ScreenCast; default version to 6.0 unless queried higher.
+            // Probe real KWin version so Plasma 6.2+/6.6+ unlock real HDR10 and
+            // high-refresh virtual outputs instead of hardcoding 6.0 / 60 Hz.
             probe.kwinVersionMajor = 6U;
             probe.kwinVersionMinor = 0U;
+            FILE* fp = ::popen("kwin_wayland --version 2>/dev/null", "r");
+            if (fp != nullptr) {
+                char line[128] = {};
+                if (std::fgets(line, static_cast<int>(sizeof(line)), fp) != nullptr) {
+                    unsigned maj = 0U;
+                    unsigned min = 0U;
+                    if (std::sscanf(line, "kwin %u.%u", &maj, &min) == 2 ||
+                        std::sscanf(line, "kwin_wayland %u.%u", &maj, &min) == 2) {
+                        probe.kwinVersionMajor = maj;
+                        probe.kwinVersionMinor = min;
+                    }
+                }
+                ::pclose(fp);
+            }
+            probe.kwinHdrSupported = (probe.kwinVersionMajor > 6U) ||
+                                     (probe.kwinVersionMajor == 6U && probe.kwinVersionMinor >= 2U);
         }
         if (probe.mutterScreenCastAvailable) probe.mutterVersionMajor = 46U;
 
@@ -560,7 +581,7 @@ bool LinuxVirtualDisplayPort::startKWinLocked(const LinuxVirtualDisplayDecision&
     state_.width = static_cast<uint32_t>(w);
     state_.height = static_cast<uint32_t>(h);
     state_.refreshHz = std::min(spec.mode.virtualRefreshHz, decision.maxRefreshHz);
-    state_.hdr10 = false;
+    state_.hdr10 = decision.hdr10Supported && spec.mode.hdr10;
     return true;
 }
 
@@ -668,12 +689,35 @@ bool LinuxVirtualDisplayPort::startMutterLocked(const LinuxVirtualDisplayDecisio
     state_.width = spec.mode.width;
     state_.height = spec.mode.height;
     state_.refreshHz = std::min(spec.mode.virtualRefreshHz, decision.maxRefreshHz);
-    state_.hdr10 = false;
+    state_.hdr10 = decision.hdr10Supported && spec.mode.hdr10;
     return true;
 }
 
-bool LinuxVirtualDisplayPort::startGamescopeLocked(const VirtualDisplayStartSpec& spec,
+bool LinuxVirtualDisplayPort::startGamescopeLocked(const LinuxVirtualDisplayDecision& decision,
+                                                   const VirtualDisplayStartSpec& spec,
                                                    std::string& errorDetail) {
+    if (decision.captureExistingGamescope) {
+        // Already running inside SteamOS / handheld gamescope-session: attach directly
+        // to the live Gamescope PipeWire video source node instead of spawning a
+        // broken nested empty headless gamescope instance.
+        const uint32_t nodeId = PortalPipeWireCapture::discoverGamescopeNodeId();
+        if (nodeId == 0U) {
+            errorDetail = "Gamescope PipeWire video source node not found";
+            return false;
+        }
+        activeBackend_ = LinuxVDisplayBackend::GamescopeHeadless;
+        activeOutputName_ = "gamescope";
+        activePipeWireNodeId_.store(nodeId, std::memory_order_release);
+        state_.active = true;
+        state_.driverId = VirtualDisplayDriverId::Gamescope;
+        state_.displayId = formatLinuxDisplayId(activeOutputName_);
+        state_.width = spec.mode.width;
+        state_.height = spec.mode.height;
+        state_.refreshHz = spec.mode.virtualRefreshHz;
+        state_.hdr10 = decision.hdr10Supported && spec.mode.hdr10;
+        return true;
+    }
+
     GamescopeLaunchSpec gs;
     gs.width = spec.mode.width;
     gs.height = spec.mode.height;
@@ -775,7 +819,7 @@ LinuxVirtualDisplayPort::startVirtualDisplay(const VirtualDisplayStartSpec& spec
         ok = startMutterLocked(decision, spec, errorDetail);
         break;
     case LinuxVDisplayBackend::GamescopeHeadless:
-        ok = startGamescopeLocked(spec, errorDetail);
+        ok = startGamescopeLocked(decision, spec, errorDetail);
         break;
     case LinuxVDisplayBackend::PortalVirtual:
         errorDetail = "Portal virtual output is managed via PortalPipeWireCapture";

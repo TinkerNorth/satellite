@@ -30,12 +30,22 @@ namespace {
 
 GF_KERNEL_TARGET("ssse3")
 void multiplyAddSsse3(uint8_t* out, const uint8_t* in, size_t bytes, uint8_t coefficient) noexcept {
+    if (coefficient == 0U) return;
     constexpr size_t STEP = sizeof(__m128i);
+    size_t i = 0;
+    if (coefficient == 1U) {
+        for (; i + STEP <= bytes; i += STEP) {
+            const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i));
+            const __m128i sum = _mm_loadu_si128(reinterpret_cast<const __m128i*>(out + i));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), _mm_xor_si128(sum, x));
+        }
+        gfMultiplyAddScalar(out + i, in + i, bytes - i, coefficient);
+        return;
+    }
     const GfNibbleTable& table = GF_NIBBLE_TABLES[coefficient];
     const __m128i low = _mm_loadu_si128(reinterpret_cast<const __m128i*>(table.low.data()));
     const __m128i high = _mm_loadu_si128(reinterpret_cast<const __m128i*>(table.high.data()));
     const __m128i nibble = _mm_set1_epi8(0x0F);
-    size_t i = 0;
     for (; i + STEP <= bytes; i += STEP) {
         const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i));
         const __m128i sum = _mm_loadu_si128(reinterpret_cast<const __m128i*>(out + i));
@@ -50,21 +60,37 @@ void multiplyAddSsse3(uint8_t* out, const uint8_t* in, size_t bytes, uint8_t coe
 
 GF_KERNEL_TARGET("avx2")
 void multiplyAddAvx2(uint8_t* out, const uint8_t* in, size_t bytes, uint8_t coefficient) noexcept {
+    if (coefficient == 0U) return;
     static_assert(sizeof(GfNibbleTable) == sizeof(__m256i) && offsetof(GfNibbleTable, low) == 0 &&
                   offsetof(GfNibbleTable, high) == GF_NIBBLES);
     constexpr size_t STEP = sizeof(__m256i);
+    constexpr size_t STEP16 = sizeof(__m128i);
+    size_t i = 0;
+    if (coefficient == 1U) {
+        for (; i + STEP <= bytes; i += STEP) {
+            const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + i));
+            const __m256i sum = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(out + i));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i), _mm256_xor_si256(sum, x));
+        }
+        if (i + STEP16 <= bytes) {
+            const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i));
+            const __m128i sum = _mm_loadu_si128(reinterpret_cast<const __m128i*>(out + i));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), _mm_xor_si128(sum, x));
+            i += STEP16;
+        }
+        _mm256_zeroupper();
+        if (i < bytes) gfMultiplyAddScalar(out + i, in + i, bytes - i, coefficient);
+        return;
+    }
     constexpr int BROADCAST_LOW_LANE = 0x00;
     constexpr int BROADCAST_HIGH_LANE = 0x11;
     const GfNibbleTable& table = GF_NIBBLE_TABLES[coefficient];
-    // Load both 16-byte tables in a single VEX-256 load and broadcast each half without legacy
-    // SSE loads, then execute vzeroupper before returning to baseline-SSE2 callers. MSVC builds
-    // without /arch:AVX2 do not insert vzeroupper automatically, which leaves upper YMM halves
-    // dirty and triggers an ~18x AVX-to-SSE transition stall on Intel CPUs.
+    // Load both 16-byte tables in a single VEX-256 load and handle any 16-byte tail with
+    // VEX-128 instructions before a single vzeroupper, avoiding mid-block AVX/SSE transitions.
     const __m256i both = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&table));
     const __m256i low = _mm256_permute2x128_si256(both, both, BROADCAST_LOW_LANE);
     const __m256i high = _mm256_permute2x128_si256(both, both, BROADCAST_HIGH_LANE);
     const __m256i nibble = _mm256_set1_epi8(0x0F);
-    size_t i = 0;
     for (; i + STEP <= bytes; i += STEP) {
         const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + i));
         const __m256i sum = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(out + i));
@@ -74,19 +100,40 @@ void multiplyAddAvx2(uint8_t* out, const uint8_t* in, size_t bytes, uint8_t coef
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i),
                             _mm256_xor_si256(sum, _mm256_xor_si256(lowPart, highPart)));
     }
+    if (i + STEP16 <= bytes) {
+        const __m128i low128 = _mm256_castsi256_si128(low);
+        const __m128i high128 = _mm256_castsi256_si128(high);
+        const __m128i nibble128 = _mm256_castsi256_si128(nibble);
+        const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i));
+        const __m128i sum = _mm_loadu_si128(reinterpret_cast<const __m128i*>(out + i));
+        const __m128i lowPart = _mm_shuffle_epi8(low128, _mm_and_si128(x, nibble128));
+        const __m128i highPart =
+            _mm_shuffle_epi8(high128, _mm_and_si128(_mm_srli_epi16(x, 4), nibble128));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i),
+                         _mm_xor_si128(sum, _mm_xor_si128(lowPart, highPart)));
+        i += STEP16;
+    }
     _mm256_zeroupper();
-    if (i < bytes) multiplyAddSsse3(out + i, in + i, bytes - i, coefficient);
+    if (i < bytes) gfMultiplyAddScalar(out + i, in + i, bytes - i, coefficient);
 }
 
 #elif defined(GF_KERNEL_NEON)
 
 void multiplyAddNeon(uint8_t* out, const uint8_t* in, size_t bytes, uint8_t coefficient) noexcept {
+    if (coefficient == 0U) return;
     constexpr size_t STEP = sizeof(uint8x16_t);
+    size_t i = 0;
+    if (coefficient == 1U) {
+        for (; i + STEP <= bytes; i += STEP) {
+            vst1q_u8(out + i, veorq_u8(vld1q_u8(out + i), vld1q_u8(in + i)));
+        }
+        gfMultiplyAddScalar(out + i, in + i, bytes - i, coefficient);
+        return;
+    }
     const GfNibbleTable& table = GF_NIBBLE_TABLES[coefficient];
     const uint8x16_t low = vld1q_u8(table.low.data());
     const uint8x16_t high = vld1q_u8(table.high.data());
     const uint8x16_t nibble = vdupq_n_u8(0x0F);
-    size_t i = 0;
     for (; i + STEP <= bytes; i += STEP) {
         const uint8x16_t x = vld1q_u8(in + i);
         const uint8x16_t product =
