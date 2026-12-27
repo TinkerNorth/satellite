@@ -27,8 +27,13 @@
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <net/if_dl.h>
 #elif defined(__linux__)
+#include <cerrno>
+#include <fcntl.h>
 #include <fstream>
 #include <linux/if_packet.h>
+#include <spawn.h>
+#include <sys/wait.h>
+extern char** environ;
 #endif
 #endif
 
@@ -470,8 +475,22 @@ bool triggerSystemSleep() {
     IOServiceClose(port);
     return kr == kIOReturnSuccess;
 #elif defined(__linux__)
-    const int rc = std::system("systemctl suspend >/dev/null 2>&1");
-    return rc == 0;
+    posix_spawn_file_actions_t actions{};
+    if (posix_spawn_file_actions_init(&actions) != 0) return false;
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    char prog[] = "systemctl";
+    char arg1[] = "suspend";
+    char* const argv[] = {prog, arg1, nullptr};
+    pid_t pid = 0;
+    const int rc = ::posix_spawnp(&pid, prog, &actions, nullptr, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    if (rc != 0) return false;
+    int status = 0;
+    pid_t waited = -1;
+    do { waited = ::waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+    return waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 #else
     return false;
 #endif

@@ -1381,7 +1381,7 @@ void WindowsPicturePort::pipelineLoop() {
         if (acq.event == DxgiEvent::TimeoutNoUpdate) {
             // Re-enter loop immediately without an extra 4 ms polling sleep so pending
             // orders (Again/Keyframe/Repair) and the next DWM present run without delay.
-            if (stopping_.load(std::memory_order_acquire)) break;
+            if (stopRequested_.load(std::memory_order_acquire)) break;
             continue;
         }
 

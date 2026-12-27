@@ -48,10 +48,10 @@ class TimedWake {
     using Clock = std::chrono::steady_clock;
 
     void notify() noexcept {
-        pending_.store(true, std::memory_order_seq_cst);
+        pending_.value.store(true, std::memory_order_seq_cst);
         if (sleeping_.load(std::memory_order_seq_cst) &&
             sleeping_.exchange(false, std::memory_order_seq_cst)) {
-            semaphore_.release();
+            semaphore_.value.release();
         }
     }
 
@@ -59,7 +59,7 @@ class TimedWake {
     // before the notify is visible after.
     void wait(std::optional<Clock::time_point> until) noexcept {
         uint32_t spinIters = 0;
-        while (!pending_.exchange(false, std::memory_order_seq_cst)) {
+        while (!pending_.value.exchange(false, std::memory_order_seq_cst)) {
             if (!until) {
                 sleep(std::nullopt);
                 spinIters = 0;
@@ -88,11 +88,11 @@ class TimedWake {
 
     void sleep(std::optional<Clock::duration> limit) noexcept {
         sleeping_.store(true, std::memory_order_seq_cst);
-        if (!pending_.load(std::memory_order_seq_cst)) {
+        if (!pending_.value.load(std::memory_order_seq_cst)) {
             if (limit) {
-                semaphore_.acquireFor(*limit);
+                semaphore_.value.acquireFor(*limit);
             } else {
-                semaphore_.acquire();
+                semaphore_.value.acquire();
             }
         }
         // A release that raced with this leaves one early return behind, which the
@@ -100,10 +100,17 @@ class TimedWake {
         sleeping_.store(false, std::memory_order_seq_cst);
     }
 
-    TimedSemaphore semaphore_;
-    [[maybe_unused]] std::array<uint8_t, detail::WAKE_CACHE_LINE> semaphorePad_{};
-    std::atomic<bool> pending_{false};
-    [[maybe_unused]] std::array<uint8_t, detail::WAKE_CACHE_LINE> pendingPad_{};
+    struct PaddedSemaphore {
+        TimedSemaphore value;
+        std::array<uint8_t, detail::WAKE_CACHE_LINE> pad{};
+    };
+    struct PaddedFlag {
+        std::atomic<bool> value{false};
+        std::array<uint8_t, detail::WAKE_CACHE_LINE> pad{};
+    };
+
+    PaddedSemaphore semaphore_;
+    PaddedFlag pending_;
     std::atomic<bool> sleeping_{false};
 };
 

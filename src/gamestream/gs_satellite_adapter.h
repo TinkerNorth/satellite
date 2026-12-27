@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -173,8 +174,9 @@ class GameStreamSatelliteAdapter final : public satellite::IGameStreamHostPort,
     // Single-threaded mouse button level state (updated on ControlServer thread).
     MouseButtons mouseButtons_{};
 
-    // Permission-gated clipboard staging buffer.
-    std::string clipboardUtf8_;
+    // Permission-gated clipboard staging buffer (pre-allocated for noexcept hot path).
+    std::unique_ptr<char[]> clipboardBuf_;
+    size_t clipboardLen_ = 0U;
 
     // Declared last so its network threads stop before any bridge state destructs.
     GameStreamHost host_;

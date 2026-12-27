@@ -27,17 +27,18 @@ PictureRing::PictureRing(uint32_t maxFrameBytes) : maxFrameBytes_(maxFrameBytes)
 }
 
 PictureRing::Cell* PictureRing::claim() noexcept {
-    const uint64_t head = published_.load(std::memory_order_relaxed);
-    if (head - released_.load(std::memory_order_acquire) >= CELLS) return nullptr;
+    const uint64_t head = published_.value.load(std::memory_order_relaxed);
+    if (head - released_.value.load(std::memory_order_acquire) >= CELLS) return nullptr;
     return &at(head);
 }
 
 void PictureRing::publish() noexcept {
-    published_.store(published_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+    published_.value.store(published_.value.load(std::memory_order_relaxed) + 1,
+                           std::memory_order_release);
 }
 
 bool PictureRing::any() const noexcept {
-    return published_.load(std::memory_order_acquire) != taken_;
+    return published_.value.load(std::memory_order_acquire) != taken_;
 }
 
 const PictureRing::Cell* PictureRing::next() const noexcept {
@@ -46,7 +47,7 @@ const PictureRing::Cell* PictureRing::next() const noexcept {
 
 void PictureRing::take() noexcept {
     taken_++;
-    if (taken_ > KEPT) released_.store(taken_ - KEPT, std::memory_order_release);
+    if (taken_ > KEPT) released_.value.store(taken_ - KEPT, std::memory_order_release);
 }
 
 const PictureRing::Cell* PictureRing::kept(uint32_t frame) const noexcept {

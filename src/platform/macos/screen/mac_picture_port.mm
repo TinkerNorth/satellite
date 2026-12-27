@@ -577,7 +577,7 @@ bool extractEncodedSample(VideoCodec codec, bool hdr10, const Hdr10MasteringMeta
     char* directPtr = nullptr;
     size_t lengthAtOffset = 0U;
     size_t totalLength = 0U;
-    if (CMBlockBufferIsRangeContiguous(block, 0U, dataLen) &&
+    if (CMBlockBufferIsRangeContiguous(block, 0U, dataLen) != 0 &&
         CMBlockBufferGetDataPointer(block, 0U, &lengthAtOffset, &totalLength, &directPtr) ==
             kCMBlockBufferNoErr &&
         directPtr != nullptr && lengthAtOffset >= dataLen) {

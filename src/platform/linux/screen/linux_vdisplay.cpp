@@ -11,18 +11,24 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <spawn.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <set>
+#include <string_view>
+
+extern char** environ;
 
 namespace satellite::screen::linuxos {
 
@@ -31,6 +37,77 @@ namespace {
 constexpr std::array<uint8_t, 6> SWAY_IPC_MAGIC = {'i', '3', '-', 'i', 'p', 'c'};
 constexpr size_t SWAY_IPC_HEADER_SIZE = 14U;
 constexpr size_t MAX_IPC_REPLY_BYTES = size_t{1024} * size_t{1024};
+
+bool probeKwinVersion(uint32_t& outMajor, uint32_t& outMinor) {
+    int pipeFds[2] = {-1, -1};
+    if (::pipe(pipeFds) != 0) return false;
+
+    posix_spawn_file_actions_t actions{};
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        ::close(pipeFds[0]);
+        ::close(pipeFds[1]);
+        return false;
+    }
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&actions, pipeFds[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addclose(&actions, pipeFds[0]);
+    posix_spawn_file_actions_addclose(&actions, pipeFds[1]);
+
+    char prog[] = "kwin_wayland";
+    char arg1[] = "--version";
+    char* const argv[] = {prog, arg1, nullptr};
+    pid_t pid = 0;
+    const int rc = ::posix_spawnp(&pid, prog, &actions, nullptr, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    ::close(pipeFds[1]);
+    if (rc != 0) {
+        ::close(pipeFds[0]);
+        return false;
+    }
+
+    char line[128] = {};
+    size_t got = 0U;
+    while (got + 1U < sizeof(line)) {
+        const ssize_t n = ::read(pipeFds[0], line + got, sizeof(line) - 1U - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        got += static_cast<size_t>(n);
+    }
+    ::close(pipeFds[0]);
+
+    int status = 0;
+    pid_t waited = -1;
+    do { waited = ::waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+    if (waited != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return false;
+
+    const char* p = line;
+    const char* end = line + got;
+    if (const auto* nl = static_cast<const char*>(std::memchr(p, '\n', got)); nl != nullptr) {
+        end = nl;
+    }
+    const auto stripPrefix = [&](const char* prefix, size_t prefixLen) -> bool {
+        if (static_cast<size_t>(end - p) >= prefixLen && std::memcmp(p, prefix, prefixLen) == 0) {
+            p += prefixLen;
+            return true;
+        }
+        return false;
+    };
+    if (!stripPrefix("kwin ", 5U) && !stripPrefix("kwin_wayland ", 13U)) return false;
+
+    uint32_t maj = 0U;
+    uint32_t min = 0U;
+    const auto r1 = std::from_chars(p, end, maj);
+    if (r1.ec != std::errc{} || r1.ptr == end || *r1.ptr != '.') return false;
+    const auto r2 = std::from_chars(r1.ptr + 1, end, min);
+    if (r2.ec != std::errc{}) return false;
+    outMajor = maj;
+    outMinor = min;
+    return true;
+}
 
 constexpr const char* KWIN_BUS = "org.kde.KWin";
 constexpr const char* KWIN_SCREENCAST_PATH = "/org/kde/KWin/ScreenCast";
@@ -388,19 +465,11 @@ LinuxCompositorProbe LinuxVirtualDisplayPort::gatherEnvironmentProbe() const {
             // high-refresh virtual outputs instead of hardcoding 6.0 / 60 Hz.
             probe.kwinVersionMajor = 6U;
             probe.kwinVersionMinor = 0U;
-            FILE* fp = ::popen("kwin_wayland --version 2>/dev/null", "r");
-            if (fp != nullptr) {
-                char line[128] = {};
-                if (std::fgets(line, static_cast<int>(sizeof(line)), fp) != nullptr) {
-                    unsigned maj = 0U;
-                    unsigned min = 0U;
-                    if (std::sscanf(line, "kwin %u.%u", &maj, &min) == 2 ||
-                        std::sscanf(line, "kwin_wayland %u.%u", &maj, &min) == 2) {
-                        probe.kwinVersionMajor = maj;
-                        probe.kwinVersionMinor = min;
-                    }
-                }
-                ::pclose(fp);
+            uint32_t maj = 0U;
+            uint32_t min = 0U;
+            if (probeKwinVersion(maj, min)) {
+                probe.kwinVersionMajor = maj;
+                probe.kwinVersionMinor = min;
             }
             probe.kwinHdrSupported = (probe.kwinVersionMajor > 6U) ||
                                      (probe.kwinVersionMajor == 6U && probe.kwinVersionMinor >= 2U);

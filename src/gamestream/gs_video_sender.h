@@ -139,8 +139,11 @@ class GameStreamVideoSender {
     uint32_t peerAddrLen_ = 0U;
 
     // Lock-free ABR & LTR state (updated by control RX thread, read by video TX thread).
-    [[maybe_unused]] std::array<uint8_t, 64> abrLinePad_{};
-    std::atomic<uint32_t> targetBitrateKbps_{20000U};
+    struct PaddedBitrate {
+        std::array<uint8_t, 64> pad{};
+        std::atomic<uint32_t> value{20000U};
+    };
+    PaddedBitrate targetBitrateKbps_{};
     std::atomic<uint8_t> currentFecPercent_{20U};
     std::atomic<uint32_t> lastConfirmedLtrFrame_{0U};
     std::atomic<bool> hasConfirmedLtrFrame_{false};

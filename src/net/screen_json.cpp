@@ -685,26 +685,29 @@ bool parseScreenRequest(const Json& body, ScreenRequest& out) {
             qs.maxBitrateKbps = static_cast<uint32_t>(v);
         }
         const std::string hdr = jsonStr(q, "hdr");
-        if (hdr == "off" || hdr == "sdr")
+        if (hdr == "off" || hdr == "sdr") {
             qs.hdr = HdrMode::Sdr;
-        else if (hdr == "hdr10" || hdr == "on")
+        } else if (hdr == "hdr10" || hdr == "on") {
             qs.hdr = HdrMode::Hdr10;
-        else if (hdr == "auto")
+        } else if (hdr == "auto") {
             qs.hdr = HdrMode::Auto;
+        }
         const std::string codec = jsonStr(q, "codec");
-        if (codec == "h264")
+        if (codec == "h264") {
             qs.codec = VideoCodec::H264;
-        else if (codec == "hevc")
+        } else if (codec == "hevc") {
             qs.codec = VideoCodec::Hevc;
-        else if (codec == "av1")
+        } else if (codec == "av1") {
             qs.codec = VideoCodec::Av1;
-        else if (codec == "pyrowave")
+        } else if (codec == "pyrowave") {
             qs.codec = VideoCodec::PyroWave;
+        }
         const std::string chroma = jsonStr(q, "chroma");
-        if (chroma == "420")
+        if (chroma == "420") {
             qs.chroma = ChromaSubsampling::Yuv420;
-        else if (chroma == "444")
+        } else if (chroma == "444") {
             qs.chroma = ChromaSubsampling::Yuv444;
+        }
         if (jsonTryInt(q, "audioChannels", v) && v >= 1 && v <= AUDIO_MAX_CHANNELS) {
             qs.audioChannels = static_cast<uint8_t>(v);
         }

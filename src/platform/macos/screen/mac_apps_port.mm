@@ -293,7 +293,7 @@ std::filesystem::path macSteamRootDir() {
 }
 
 std::string readMacFileLimited(const std::filesystem::path& p,
-                               size_t maxBytes = 2U * 1024U * 1024U) {
+                               size_t maxBytes = size_t{2} * 1024U * 1024U) {
     std::error_code ec;
     const auto sz = std::filesystem::file_size(p, ec);
     if (ec || sz == 0U || sz > maxBytes) return {};
@@ -321,7 +321,7 @@ std::optional<std::filesystem::path> findMacSteamArtPath(uint64_t appId, std::st
     std::error_code ec;
     if (!std::filesystem::is_directory(cacheDir, ec)) return std::nullopt;
     for (const std::string& rel : steamArtCandidateRelativePaths(appId, variant)) {
-        const std::filesystem::path cand = cacheDir / rel;
+        std::filesystem::path cand = cacheDir / rel;
         if (std::filesystem::is_regular_file(cand, ec)) return cand;
     }
     return std::nullopt;
@@ -380,7 +380,7 @@ std::vector<MacSteamGameEntry> discoverMacSteamGames() {
             const std::string fname = entry.path().filename().string();
             if (!fname.starts_with("appmanifest_") || !fname.ends_with(".acf")) continue;
             const auto parsed =
-                parseSteamAppManifest(readMacFileLimited(entry.path(), 256U * 1024U));
+                parseSteamAppManifest(readMacFileLimited(entry.path(), size_t{256} * 1024U));
             if (!parsed || !parsed->fullyInstalled()) continue;
             if (isSteamToolOrRuntime(parsed->appId, parsed->name, parsed->installDir)) continue;
             if (std::find(seenIds.begin(), seenIds.end(), parsed->appId) != seenIds.end()) continue;
@@ -668,7 +668,7 @@ std::optional<AppArtFile> MacAppsPort::appArt(const std::string& id, std::string
     if (!appId) return std::nullopt;
     const auto artPath = findMacSteamArtPath(*appId, variant);
     if (!artPath) return std::nullopt;
-    const std::string bytes = readMacFileLimited(*artPath, 8U * 1024U * 1024U);
+    std::string bytes = readMacFileLimited(*artPath, size_t{8} * 1024U * 1024U);
     if (bytes.empty()) return std::nullopt;
     AppArtFile file;
     file.contentType = (artPath->extension() == ".png") ? "image/png" : "image/jpeg";

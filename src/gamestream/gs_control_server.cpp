@@ -121,7 +121,7 @@ size_t ControlCipher::seal(uint32_t seq, char direction, ControlCipherMode mode,
     if (EVP_EncryptUpdate(ctx, ct, &ctLen, plaintext, static_cast<int>(ptLen)) != 1) { return 0U; }
     int finalLen = 0;
     if (EVP_EncryptFinal_ex(ctx, ct + ctLen, &finalLen) != 1) { return 0U; }
-    const size_t totalCt = static_cast<size_t>(ctLen + finalLen);
+    const auto totalCt = static_cast<size_t>(ctLen) + static_cast<size_t>(finalLen);
     if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, out + 8) != 1) { return 0U; }
 
     writeLE16(out + 0, PKT_ENCRYPTED);
@@ -169,7 +169,7 @@ bool ControlCipher::open(char direction, ControlCipherMode mode, const uint8_t* 
     int finalLen = 0;
     if (EVP_DecryptFinal_ex(ctx, out + ptLen, &finalLen) != 1) { return false; }
 
-    outLen = static_cast<size_t>(ptLen + finalLen);
+    outLen = static_cast<size_t>(ptLen) + static_cast<size_t>(finalLen);
     outSeq = seq;
     return true;
 }
@@ -182,7 +182,7 @@ ControlSession::ControlSession(IGameStreamInputBridge* inputBridge,
 
 bool ControlSession::configure(const ControlSessionConfig& config) {
     config_ = config;
-    permissions_.store(config.initialPermissions, std::memory_order_release);
+    permissions_.value.store(config.initialPermissions, std::memory_order_release);
     enetConnected_.store(false, std::memory_order_release);
     terminated_.store(false, std::memory_order_release);
     pingCount_.store(0U, std::memory_order_relaxed);
@@ -456,7 +456,7 @@ bool ControlSession::handlePlaintextControl(const uint8_t* data, size_t len) noe
     }
 
     case PKT_CLIPBOARD_SYNC: {
-        const uint32_t perms = permissions_.load(std::memory_order_acquire);
+        const uint32_t perms = permissions_.value.load(std::memory_order_acquire);
         if (!hasPermission(perms, PERM_CLIPBOARD_SET)) {
             droppedPermInputs_.fetch_add(1U, std::memory_order_relaxed);
             return true;
@@ -482,7 +482,7 @@ bool ControlSession::handleInputData(const uint8_t* body, size_t bodyLen) noexce
     const uint8_t* p = body + 8;
     const size_t pLen = dataSize - 4U;
 
-    const uint32_t perms = permissions_.load(std::memory_order_acquire);
+    const uint32_t perms = permissions_.value.load(std::memory_order_acquire);
     const auto requirePerm = [&](uint32_t perm) noexcept -> bool {
         if (!hasPermission(perms, perm)) {
             droppedPermInputs_.fetch_add(1U, std::memory_order_relaxed);
@@ -818,7 +818,7 @@ bool ControlSession::queueHdrMode(bool enabled, const HdrMetadata& meta) noexcep
 }
 
 bool ControlSession::queueClipboardSync(std::string_view utf8) noexcept {
-    if (!hasPermission(permissions_.load(std::memory_order_acquire), PERM_CLIPBOARD_READ)) {
+    if (!hasPermission(permissions_.value.load(std::memory_order_acquire), PERM_CLIPBOARD_READ)) {
         return false;
     }
     if (utf8.empty() || utf8.size() + 4U > 512U) { return false; }

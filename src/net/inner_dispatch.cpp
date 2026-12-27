@@ -152,7 +152,7 @@ DispatchResult dispatchInnerMessage(SessionService& svc, uint32_t token, uint16_
         msg.mimeType = payload[9];
         if (msg.chunkTotal > CLIPBOARD_MAX_CHUNKS) break;
         if (msg.chunkTotal > 0U && msg.chunkIdx >= msg.chunkTotal) break;
-        const size_t dataLen = static_cast<size_t>(msgLen - CLIPBOARD_WIRE_HEADER_BYTES);
+        const auto dataLen = static_cast<size_t>(msgLen - CLIPBOARD_WIRE_HEADER_BYTES);
         if (dataLen > 1400U) break;
         msg.utf8Chunk.assign(reinterpret_cast<const char*>(payload + CLIPBOARD_WIRE_HEADER_BYTES),
                              dataLen);

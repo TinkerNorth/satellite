@@ -122,8 +122,8 @@ void LinuxSessionWatcher::run() {
     while (!stopping_.load(std::memory_order_acquire)) {
         const int rc = ::poll(pfds, 2, -1);
         if (rc <= 0) continue;
-        if ((pfds[1].revents & POLLIN) != 0) break;
-        if ((pfds[0].revents & POLLIN) != 0) {
+        if ((static_cast<unsigned>(pfds[1].revents) & static_cast<unsigned>(POLLIN)) != 0U) break;
+        if ((static_cast<unsigned>(pfds[0].revents) & static_cast<unsigned>(POLLIN)) != 0U) {
             bool relevant = false;
             for (;;) {
                 const ssize_t n = ::read(inotifyFd_, buf, sizeof(buf));

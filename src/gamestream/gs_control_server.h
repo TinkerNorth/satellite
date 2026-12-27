@@ -98,9 +98,11 @@ class ControlSession {
 
     bool configure(const ControlSessionConfig& config);
     void setPermissions(uint32_t permissions) noexcept {
-        permissions_.store(permissions, std::memory_order_release);
+        permissions_.value.store(permissions, std::memory_order_release);
     }
-    uint32_t permissions() const noexcept { return permissions_.load(std::memory_order_acquire); }
+    uint32_t permissions() const noexcept {
+        return permissions_.value.load(std::memory_order_acquire);
+    }
 
     void setPacketSink(RawPacketSinkFn sink, void* user) noexcept {
         sinkUser_ = user;
@@ -162,8 +164,11 @@ class ControlSession {
     ControlSessionConfig config_{};
     ControlCipher cipher_;
 
-    [[maybe_unused]] std::array<uint8_t, 64> permLinePad_{};
-    std::atomic<uint32_t> permissions_{PERM_ALL};
+    struct PaddedPermissions {
+        std::array<uint8_t, 64> pad{};
+        std::atomic<uint32_t> value{PERM_ALL};
+    };
+    PaddedPermissions permissions_{};
     std::atomic<bool> enetConnected_{false};
     std::atomic<bool> terminated_{false};
     std::atomic<uint64_t> pingCount_{0U};

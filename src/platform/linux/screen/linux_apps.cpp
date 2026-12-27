@@ -245,7 +245,7 @@ bool detectSteamOs() {
 }
 
 std::string readTextFileLimited(const std::filesystem::path& p,
-                                size_t maxBytes = 2U * 1024U * 1024U) {
+                                size_t maxBytes = size_t{2} * 1024U * 1024U) {
     std::error_code ec;
     const auto sz = std::filesystem::file_size(p, ec);
     if (ec || sz == 0U || sz > maxBytes) return {};
@@ -288,7 +288,7 @@ std::optional<std::filesystem::path> findSteamArtPath(uint64_t appId, std::strin
         const std::filesystem::path cacheDir = root / "appcache" / "librarycache";
         if (!dirExists(cacheDir)) continue;
         for (const std::string& rel : rels) {
-            const std::filesystem::path candidate = cacheDir / rel;
+            std::filesystem::path candidate = cacheDir / rel;
             std::error_code ec;
             if (std::filesystem::is_regular_file(candidate, ec)) return candidate;
         }
@@ -355,7 +355,7 @@ std::vector<LinuxDiscoveredGame> discoverLinuxLocalGames(const std::vector<Linux
             for (const auto& entry : std::filesystem::directory_iterator(steamapps, ec)) {
                 const std::string fname = entry.path().filename().string();
                 if (!fname.starts_with("appmanifest_") || !fname.ends_with(".acf")) continue;
-                const std::string acf = readTextFileLimited(entry.path(), 256U * 1024U);
+                const std::string acf = readTextFileLimited(entry.path(), size_t{256} * 1024U);
                 const auto parsed = parseSteamAppManifest(acf);
                 if (!parsed || !parsed->fullyInstalled()) continue;
                 if (isSteamToolOrRuntime(parsed->appId, parsed->name, parsed->installDir)) continue;
@@ -720,7 +720,7 @@ std::optional<AppArtFile> LinuxAppsPort::appArt(const std::string& id, std::stri
     if (!appId) return std::nullopt;
     const auto artPath = findSteamArtPath(*appId, variant);
     if (!artPath) return std::nullopt;
-    const std::string bytes = readTextFileLimited(*artPath, 8U * 1024U * 1024U);
+    std::string bytes = readTextFileLimited(*artPath, size_t{8} * 1024U * 1024U);
     if (bytes.empty()) return std::nullopt;
     AppArtFile file;
     file.contentType = (artPath->extension() == ".png") ? "image/png" : "image/jpeg";

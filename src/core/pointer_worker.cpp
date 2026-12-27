@@ -16,7 +16,7 @@ PointerMotion touchpadPointerMotion(const TouchpadReport& prev, bool prevValid,
     const bool hasMicros = (report.eventTimeUs != 0U) && (prev.eventTimeUs != 0U);
     const int32_t dtUs =
         hasMicros ? static_cast<int32_t>(report.eventTimeUs - prev.eventTimeUs) : 0;
-    const int32_t dtMs = static_cast<int32_t>(report.eventTimeMs - prev.eventTimeMs);
+    const auto dtMs = static_cast<int32_t>(report.eventTimeMs - prev.eventTimeMs);
     const bool timeAdvanced = hasMicros ? (dtUs > 0) : (dtMs > 0);
     const bool gapExceeded =
         hasMicros ? (dtUs > TOUCHPAD_MOUSE_MAX_GAP_MS * 1000) : (dtMs > TOUCHPAD_MOUSE_MAX_GAP_MS);

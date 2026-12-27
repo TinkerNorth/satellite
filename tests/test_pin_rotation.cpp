@@ -258,12 +258,12 @@ static void testPinBurnsAfterMaxFails() {
     TEST("burn: repeated wrong guesses escalate exponential backoff 2 -> 4 -> 8 -> 16 -> 32 -> 60 "
          "s");
     const int expected[] = {2, 4, 8, 16, 32, 60, 60};
-    for (int i = 0; i < 7; i++) {
+    for (const int expectedSec : expected) {
         pins.backdateClockForTest(120);
         pins.openWindow(4);
         const PinVerifyResult r = pins.verifyPin("99999", "10.0.0.42");
         EXPECT(r.status == PinVerifyStatus::PinBurned);
-        EXPECT_EQ(r.retryAfterSec, expected[i]);
+        EXPECT_EQ(r.retryAfterSec, expectedSec);
     }
 }
 

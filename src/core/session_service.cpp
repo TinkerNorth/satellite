@@ -2065,15 +2065,15 @@ bool SessionService::handleKeyboardData(uint32_t token, const KeyboardReport& re
         }
         bool duplicate = false;
         if (kst.seenSeq) {
-            const int16_t diff = static_cast<int16_t>(report.seq - kst.maxSeq);
+            const auto diff = static_cast<int16_t>(report.seq - kst.maxSeq);
             if (diff == 0) {
                 duplicate = true;
             } else if (diff > 0) {
-                const uint32_t shift = static_cast<uint32_t>(diff);
+                const auto shift = static_cast<uint32_t>(diff);
                 kst.seqMask = (shift >= 64U) ? 1ULL : ((kst.seqMask << shift) | 1ULL);
                 kst.maxSeq = report.seq;
             } else {
-                const uint32_t age = static_cast<uint32_t>(-diff);
+                const auto age = static_cast<uint32_t>(-diff);
                 if (age >= 64U || ((kst.seqMask >> age) & 1ULL) != 0ULL) {
                     duplicate = true;
                 } else {
@@ -2454,7 +2454,7 @@ void SessionService::handlePlayerLedsFromBackend(uint32_t serial, uint8_t ledMas
                             std::memory_order_relaxed);
     fb.lastGameOutputAtMs.store(atMs, std::memory_order_release);
 
-    const uint16_t packed = static_cast<uint16_t>(0x0100U | ledMask);
+    const auto packed = static_cast<uint16_t>(0x0100U | ledMask);
     if (fb.playerLedsPacked.exchange(packed, std::memory_order_acq_rel) == packed) return;
     if ((fb.testHeldLanes.load(std::memory_order_acquire) &
          satellite::feedbackLaneBit(satellite::FeedbackLane::PlayerLeds)) != 0) {
@@ -2494,7 +2494,7 @@ void SessionService::handleMicLedFromBackend(uint32_t serial, uint8_t state) {
                             std::memory_order_relaxed);
     fb.lastGameOutputAtMs.store(atMs, std::memory_order_release);
 
-    const uint16_t packed = static_cast<uint16_t>(0x0100U | state);
+    const auto packed = static_cast<uint16_t>(0x0100U | state);
     if (fb.micLedPacked.exchange(packed, std::memory_order_acq_rel) == packed) return;
     if ((target.caps & CAP_MIC) == 0) return;
 

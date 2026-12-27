@@ -82,7 +82,7 @@ bool GameStreamVideoSender::configure(const VideoSenderConfig& config) {
         std::memcpy(expectedPing_.data(), config.pingPayload.data(), expectedPingLen_);
     }
 
-    targetBitrateKbps_.store(config_.initialBitrateKbps, std::memory_order_release);
+    targetBitrateKbps_.value.store(config_.initialBitrateKbps, std::memory_order_release);
     currentFecPercent_.store(static_cast<uint8_t>(config_.baseFecPercent),
                              std::memory_order_release);
     lastConfirmedLtrFrame_.store(0U, std::memory_order_release);
@@ -189,7 +189,7 @@ bool GameStreamVideoSender::encryptShardPayload(uint16_t rtpSeq, const uint8_t* 
     }
     int finalLen = 0;
     if (EVP_EncryptFinal_ex(crypto_->gcmCtx, out + ctLen, &finalLen) != 1) { return false; }
-    const size_t totalCt = static_cast<size_t>(ctLen + finalLen);
+    const auto totalCt = static_cast<size_t>(ctLen) + static_cast<size_t>(finalLen);
     if (EVP_CIPHER_CTX_ctrl(crypto_->gcmCtx, EVP_CTRL_GCM_GET_TAG,
                             static_cast<int>(VIDEO_GCM_TAG_BYTES), out + totalCt) != 1) {
         return false;
@@ -312,7 +312,7 @@ size_t GameStreamVideoSender::sendFrame(uint32_t frameIndex, uint32_t rtpTimesta
             }
         }
 
-        const uint8_t multiFecBlocks =
+        const auto multiFecBlocks =
             static_cast<uint8_t>(((b & 0x03U) << 4U) | (((blockCount - 1U) & 0x03U) << 6U));
         const size_t totalShardsInBlock = blockDataShards + parityShards;
 
@@ -379,10 +379,10 @@ size_t GameStreamVideoSender::sendFrame(uint32_t frameIndex, uint32_t rtpTimesta
 
 void GameStreamVideoSender::onVideoFeedback(const VideoFeedbackEvent& event) noexcept {
     const auto cutBitrate = [this](uint32_t keepPercent) noexcept {
-        uint32_t cur = targetBitrateKbps_.load(std::memory_order_relaxed);
+        uint32_t cur = targetBitrateKbps_.value.load(std::memory_order_relaxed);
         const uint32_t next =
             clampU32((cur * keepPercent) / 100U, config_.minBitrateKbps, config_.maxBitrateKbps);
-        targetBitrateKbps_.store(next, std::memory_order_release);
+        targetBitrateKbps_.value.store(next, std::memory_order_release);
     };
     const auto bumpFec = [this](uint8_t delta) noexcept {
         const uint8_t cur = currentFecPercent_.load(std::memory_order_relaxed);
@@ -423,9 +423,9 @@ void GameStreamVideoSender::onVideoFeedback(const VideoFeedbackEvent& event) noe
 
             const uint32_t streak = cleanStreak_.fetch_add(1U, std::memory_order_relaxed) + 1U;
             if ((streak % CLEAN_STREAK_FOR_RAMP) == 0U) {
-                const uint32_t curBw = targetBitrateKbps_.load(std::memory_order_relaxed);
+                const uint32_t curBw = targetBitrateKbps_.value.load(std::memory_order_relaxed);
                 const uint32_t step = std::max<uint32_t>(250U, curBw / 20U); // +5%
-                targetBitrateKbps_.store(
+                targetBitrateKbps_.value.store(
                     clampU32(curBw + step, config_.minBitrateKbps, config_.maxBitrateKbps),
                     std::memory_order_release);
 
@@ -464,7 +464,7 @@ void GameStreamVideoSender::onVideoFeedback(const VideoFeedbackEvent& event) noe
 
 AbrLtrSnapshot GameStreamVideoSender::abrSnapshot() const noexcept {
     AbrLtrSnapshot snap;
-    snap.targetBitrateKbps = targetBitrateKbps_.load(std::memory_order_acquire);
+    snap.targetBitrateKbps = targetBitrateKbps_.value.load(std::memory_order_acquire);
     snap.fecPercent = currentFecPercent_.load(std::memory_order_acquire);
     snap.lastConfirmedLtrFrame = lastConfirmedLtrFrame_.load(std::memory_order_acquire);
     snap.hasConfirmedLtrFrame = hasConfirmedLtrFrame_.load(std::memory_order_acquire);

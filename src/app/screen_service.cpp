@@ -80,8 +80,9 @@ ViewerDescriptor applyQuickSettings(ViewerDescriptor v, const QuickSettings& qs)
         for (size_t i = 0; i < v.videoCount && i < v.video.size(); ++i) v.video[i].hdr10 = false;
     }
     if (qs.chroma && *qs.chroma == ChromaSubsampling::Yuv420) {
-        for (size_t i = 0; i < v.videoCount && i < v.video.size(); ++i)
+        for (size_t i = 0; i < v.videoCount && i < v.video.size(); ++i) {
             v.video[i].chroma444 = false;
+        }
     }
     if (qs.codec && v.videoCount > 1U) {
         // Move the requested codec to index 0 when present so pickVideo prefers it.
@@ -690,9 +691,9 @@ ScreenAnswer ScreenService::put(const ScreenCaller& caller, const ScreenRequest&
         // Streams that are saying END hold their places for a moment.
         if (mayMakeStream && !hasRoomLocked()) return {};
         written = true;
-        if (request.sessionMode) sessionModeOverride_ = *request.sessionMode;
+        if (request.sessionMode) sessionModeOverride_ = request.sessionMode;
         if (request.onGameExit) {
-            onGameExitOverride_ = *request.onGameExit;
+            onGameExitOverride_ = request.onGameExit;
             director_.setOnGameExit(*request.onGameExit);
         }
         if (request.quickSettings && request.quickSettings->maxBitrateKbps != 0U) {

@@ -791,16 +791,17 @@ void SwapChainProcessor::processingLoop() {
                             const uint64_t holdStart = qpcTicks();
                             struct DirectCtx {
                                 SharedMemoryBridge* bridge;
-                                satellite::screen::VDisplayAuSlotHeader hdr;
+                                satellite::screen::VDisplayAuSlotHeader* hdr;
                             };
-                            DirectCtx dctx{ctx_->bridge.get(), {}};
-                            dctx.hdr.orderId = order.orderId;
-                            dctx.hdr.frame = order.frame;
-                            dctx.hdr.refFrame = order.refFrame;
-                            dctx.hdr.captureWaitUs = static_cast<uint32_t>(
+                            satellite::screen::VDisplayAuSlotHeader hdr{};
+                            hdr.orderId = order.orderId;
+                            hdr.frame = order.frame;
+                            hdr.refFrame = order.refFrame;
+                            hdr.captureWaitUs = static_cast<uint32_t>(
                                 satellite::screen::qpcDeltaToUs(holdStart, presentQpc, freq));
-                            dctx.hdr.captureQpc = presentQpc;
-                            dctx.hdr.errorStage = 1U;
+                            hdr.captureQpc = presentQpc;
+                            hdr.errorStage = 1U;
+                            DirectCtx dctx{ctx_->bridge.get(), &hdr};
 
                             InDriverEncodeFrame ef{};
                             ef.surface = acquired;
@@ -812,18 +813,18 @@ void SwapChainProcessor::processingLoop() {
                             ef.targetBytes = order.targetBytes;
                             ef.maxBytes = order.maxBytes;
                             ef.captureQpc = presentQpc;
-                            ef.captureWaitUs = dctx.hdr.captureWaitUs;
+                            ef.captureWaitUs = hdr.captureWaitUs;
                             ef.directPublish = [](void* raw, std::span<const uint8_t> annexB,
                                                   bool keyframe, bool hdr10,
                                                   uint32_t encodeUs) noexcept {
                                 auto* c = static_cast<DirectCtx*>(raw);
-                                c->hdr.refFrame = keyframe ? 0U : c->hdr.refFrame;
-                                c->hdr.encodeUs = encodeUs;
-                                c->hdr.flags =
+                                c->hdr->refFrame = keyframe ? 0U : c->hdr->refFrame;
+                                c->hdr->encodeUs = encodeUs;
+                                c->hdr->flags =
                                     satellite::screen::VDISPLAY_AU_FLAG_CHANGED |
                                     (keyframe ? satellite::screen::VDISPLAY_AU_FLAG_KEYFRAME : 0U) |
                                     (hdr10 ? satellite::screen::VDISPLAY_AU_FLAG_HDR10 : 0U);
-                                (void)c->bridge->publishAccessUnit(c->hdr, annexB);
+                                (void)c->bridge->publishAccessUnit(*c->hdr, annexB);
                             };
                             ef.directPublishCtx = &dctx;
                             const InDriverEncodeResult encRes = encoder_->encode(ef);
@@ -840,19 +841,19 @@ void SwapChainProcessor::processingLoop() {
                             acquired->Release();
 
                             if (!encRes.ok) {
-                                dctx.hdr.encodeUs = encRes.encodeUs;
-                                dctx.hdr.errorCode = encRes.errorCode;
-                                dctx.hdr.flags = satellite::screen::VDISPLAY_AU_FLAG_FAILED;
-                                ctx_->bridge->publishAccessUnit(dctx.hdr, {});
+                                hdr.encodeUs = encRes.encodeUs;
+                                hdr.errorCode = encRes.errorCode;
+                                hdr.flags = satellite::screen::VDISPLAY_AU_FLAG_FAILED;
+                                ctx_->bridge->publishAccessUnit(hdr, {});
                             } else if (!encRes.publishedDirect) {
-                                dctx.hdr.refFrame = encRes.keyframe ? 0U : order.refFrame;
-                                dctx.hdr.encodeUs = encRes.encodeUs;
-                                dctx.hdr.flags =
+                                hdr.refFrame = encRes.keyframe ? 0U : order.refFrame;
+                                hdr.encodeUs = encRes.encodeUs;
+                                hdr.flags =
                                     satellite::screen::VDISPLAY_AU_FLAG_CHANGED |
                                     (encRes.keyframe ? satellite::screen::VDISPLAY_AU_FLAG_KEYFRAME
                                                      : 0U) |
                                     (encRes.hdr10 ? satellite::screen::VDISPLAY_AU_FLAG_HDR10 : 0U);
-                                ctx_->bridge->publishAccessUnit(dctx.hdr, encRes.annexB);
+                                ctx_->bridge->publishAccessUnit(hdr, encRes.annexB);
                             }
                             poolFresh_ = false;
                             cursorDirty_ = false;
@@ -898,16 +899,17 @@ void SwapChainProcessor::processingLoop() {
                 const bool changed = poolFresh_ || cursorDirty_;
                 struct DirectCtx {
                     SharedMemoryBridge* bridge;
-                    satellite::screen::VDisplayAuSlotHeader hdr;
+                    satellite::screen::VDisplayAuSlotHeader* hdr;
                     bool changed;
                 };
-                DirectCtx dctx{ctx_->bridge.get(), {}, changed};
-                dctx.hdr.orderId = order.orderId;
-                dctx.hdr.frame = order.frame;
-                dctx.hdr.refFrame = order.refFrame;
-                dctx.hdr.captureWaitUs = newest.captureWaitUs;
-                dctx.hdr.captureQpc = newest.captureQpc;
-                dctx.hdr.errorStage = 1U;
+                satellite::screen::VDisplayAuSlotHeader hdr{};
+                hdr.orderId = order.orderId;
+                hdr.frame = order.frame;
+                hdr.refFrame = order.refFrame;
+                hdr.captureWaitUs = newest.captureWaitUs;
+                hdr.captureQpc = newest.captureQpc;
+                hdr.errorStage = 1U;
+                DirectCtx dctx{ctx_->bridge.get(), &hdr, changed};
 
                 InDriverEncodeFrame ef{};
                 ef.surface = newest.texture;
@@ -923,29 +925,30 @@ void SwapChainProcessor::processingLoop() {
                 ef.directPublish = [](void* raw, std::span<const uint8_t> annexB, bool keyframe,
                                       bool hdr10, uint32_t encodeUs) noexcept {
                     auto* c = static_cast<DirectCtx*>(raw);
-                    c->hdr.refFrame = keyframe ? 0U : c->hdr.refFrame;
-                    c->hdr.encodeUs = encodeUs;
-                    c->hdr.flags = (c->changed ? satellite::screen::VDISPLAY_AU_FLAG_CHANGED : 0U) |
-                                   (keyframe ? satellite::screen::VDISPLAY_AU_FLAG_KEYFRAME : 0U) |
-                                   (hdr10 ? satellite::screen::VDISPLAY_AU_FLAG_HDR10 : 0U);
-                    (void)c->bridge->publishAccessUnit(c->hdr, annexB);
+                    c->hdr->refFrame = keyframe ? 0U : c->hdr->refFrame;
+                    c->hdr->encodeUs = encodeUs;
+                    c->hdr->flags =
+                        (c->changed ? satellite::screen::VDISPLAY_AU_FLAG_CHANGED : 0U) |
+                        (keyframe ? satellite::screen::VDISPLAY_AU_FLAG_KEYFRAME : 0U) |
+                        (hdr10 ? satellite::screen::VDISPLAY_AU_FLAG_HDR10 : 0U);
+                    (void)c->bridge->publishAccessUnit(*c->hdr, annexB);
                 };
                 ef.directPublishCtx = &dctx;
 
                 const InDriverEncodeResult encRes = encoder_->encode(ef);
                 if (!encRes.ok) {
-                    dctx.hdr.encodeUs = encRes.encodeUs;
-                    dctx.hdr.errorCode = encRes.errorCode;
-                    dctx.hdr.flags = satellite::screen::VDISPLAY_AU_FLAG_FAILED;
-                    ctx_->bridge->publishAccessUnit(dctx.hdr, {});
+                    hdr.encodeUs = encRes.encodeUs;
+                    hdr.errorCode = encRes.errorCode;
+                    hdr.flags = satellite::screen::VDISPLAY_AU_FLAG_FAILED;
+                    ctx_->bridge->publishAccessUnit(hdr, {});
                 } else if (!encRes.publishedDirect) {
-                    dctx.hdr.refFrame = encRes.keyframe ? 0U : order.refFrame;
-                    dctx.hdr.encodeUs = encRes.encodeUs;
-                    dctx.hdr.flags =
+                    hdr.refFrame = encRes.keyframe ? 0U : order.refFrame;
+                    hdr.encodeUs = encRes.encodeUs;
+                    hdr.flags =
                         (changed ? satellite::screen::VDISPLAY_AU_FLAG_CHANGED : 0U) |
                         (encRes.keyframe ? satellite::screen::VDISPLAY_AU_FLAG_KEYFRAME : 0U) |
                         (encRes.hdr10 ? satellite::screen::VDISPLAY_AU_FLAG_HDR10 : 0U);
-                    ctx_->bridge->publishAccessUnit(dctx.hdr, encRes.annexB);
+                    ctx_->bridge->publishAccessUnit(hdr, encRes.annexB);
                 }
                 poolFresh_ = false;
                 cursorDirty_ = false;

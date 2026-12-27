@@ -22,7 +22,7 @@ std::string sanitizeLabel(std::string_view raw) {
     out.reserve(std::min<size_t>(raw.size(), 63U));
     for (const char c : raw) {
         if (out.size() >= 63U) { break; }
-        const unsigned char u = static_cast<unsigned char>(c);
+        const auto u = static_cast<unsigned char>(c);
         if (std::isalnum(u) != 0 || c == '-' || c == '_' || c == ' ') {
             out.push_back(c);
         } else {

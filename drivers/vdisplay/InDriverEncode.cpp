@@ -148,8 +148,8 @@ bool InDriverEncoder::initialize(const InDriverEncodeConfig& cfg, int64_t& outEr
     }
 
     config_ = cfg;
-    const size_t reserveBytes =
-        std::min<size_t>(std::max<size_t>(cfg.maxFrameBytes, 256U * 1024U), 2U * 1024U * 1024U);
+    const size_t reserveBytes = std::min<size_t>(
+        std::max<size_t>(cfg.maxFrameBytes, size_t{256} * 1024U), size_t{2} * 1024U * 1024U);
     outputBuf_.reserve(reserveBytes);
     impl_ = new (std::nothrow) Impl();
     if (impl_ == nullptr) {

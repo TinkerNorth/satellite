@@ -230,7 +230,7 @@ bool GameStreamAudioSender::encryptAudioCbc(uint16_t rtpSeq, const uint8_t* plai
     }
     int out2 = 0;
     if (EVP_EncryptFinal_ex(impl_->cbcCtx, out + out1, &out2) != 1) { return false; }
-    outLen = static_cast<size_t>(out1 + out2);
+    outLen = static_cast<size_t>(out1) + static_cast<size_t>(out2);
     return outLen > 0U && outLen <= outCap;
 }
 
@@ -261,7 +261,7 @@ size_t GameStreamAudioSender::emitFecParityPair() noexcept {
         }
 
         // 12B RTP header (PT=127) + 12B Audio FEC header + parity payload.
-        const uint16_t fecSeq = static_cast<uint16_t>(blockBaseSeq_ + AUDIO_FEC_DATA_SHARDS + p);
+        const auto fecSeq = static_cast<uint16_t>(blockBaseSeq_ + AUDIO_FEC_DATA_SHARDS + p);
         txBuf_[0] = 0x80U;
         txBuf_[1] = AUDIO_RTP_PT_FEC;
         writeBE16(txBuf_.data() + 2, fecSeq);

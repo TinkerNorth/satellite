@@ -54,13 +54,13 @@ std::string bioToString(BIO* bio) {
     char* ptr = nullptr;
     const long len = BIO_get_mem_data(bio, &ptr);
     if (ptr == nullptr || len <= 0) { return {}; }
-    return std::string(ptr, static_cast<size_t>(len));
+    return {ptr, static_cast<size_t>(len)};
 }
 
 std::string readFileText(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in.good()) { return {}; }
-    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return {(std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()};
 }
 
 bool writeFileAtomic(const std::filesystem::path& path, std::string_view content,
@@ -114,8 +114,9 @@ std::string toHexImpl(std::span<const uint8_t> data, const char* digits) {
     std::string out;
     out.resize(data.size() * 2U);
     for (size_t i = 0; i < data.size(); ++i) {
-        out[i * 2U] = digits[(data[i] >> 4U) & 0x0FU];
-        out[(i * 2U) + 1U] = digits[data[i] & 0x0FU];
+        const unsigned byte = data[i];
+        out[i * 2U] = digits[(byte >> 4U) & 0x0FU];
+        out[(i * 2U) + 1U] = digits[byte & 0x0FU];
     }
     return out;
 }
@@ -150,7 +151,8 @@ std::optional<std::vector<uint8_t>> fromHex(std::string_view hex) {
         const int hi = hexNibble(hex[i * 2U]);
         const int lo = hexNibble(hex[(i * 2U) + 1U]);
         if (hi < 0 || lo < 0) { return std::nullopt; }
-        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+        out[i] =
+            static_cast<uint8_t>((static_cast<unsigned>(hi) << 4U) | static_cast<unsigned>(lo));
     }
     return out;
 }
@@ -288,7 +290,7 @@ std::optional<std::vector<uint8_t>> aes128EcbEncrypt(const std::array<uint8_t, 1
         EVP_EncryptFinal_ex(ctx.get(), out.data() + out1, &out2) != 1) {
         return std::nullopt;
     }
-    out.resize(static_cast<size_t>(out1 + out2));
+    out.resize(static_cast<size_t>(out1) + static_cast<size_t>(out2));
     return out;
 }
 
@@ -309,7 +311,7 @@ std::optional<std::vector<uint8_t>> aes128EcbDecrypt(const std::array<uint8_t, 1
         EVP_DecryptFinal_ex(ctx.get(), out.data() + out1, &out2) != 1) {
         return std::nullopt;
     }
-    out.resize(static_cast<size_t>(out1 + out2));
+    out.resize(static_cast<size_t>(out1) + static_cast<size_t>(out2));
     return out;
 }
 

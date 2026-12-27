@@ -26,13 +26,17 @@ bool eqCi(std::string_view a, std::string_view b) noexcept {
 
 bool startsWithCi(std::string_view text, std::string_view prefix) noexcept {
     if (text.size() < prefix.size()) return false;
-    return eqCi(text.substr(0, prefix.size()), prefix);
+    text.remove_suffix(text.size() - prefix.size());
+    return eqCi(text, prefix);
 }
 
 bool containsCi(std::string_view haystack, std::string_view needle) noexcept {
     if (needle.empty() || needle.size() > haystack.size()) return false;
     for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
-        if (eqCi(haystack.substr(i, needle.size()), needle)) return true;
+        std::string_view slice = haystack;
+        slice.remove_prefix(i);
+        slice.remove_suffix(slice.size() - needle.size());
+        if (eqCi(slice, needle)) return true;
     }
     return false;
 }
@@ -95,12 +99,13 @@ struct VdfLexer {
                 if (src[pos] == '\\' && pos + 1U < src.size()) {
                     ++pos;
                     const char esc = src[pos++];
-                    if (esc == 'n')
+                    if (esc == 'n') {
                         out.push_back('\n');
-                    else if (esc == 't')
+                    } else if (esc == 't') {
                         out.push_back('\t');
-                    else
+                    } else {
                         out.push_back(esc);
+                    }
                 } else {
                     out.push_back(src[pos++]);
                 }
@@ -270,26 +275,30 @@ std::vector<std::string> steamArtCandidateRelativePaths(uint64_t appId, std::str
 std::optional<uint64_t> parseSteamAppIdString(std::string_view id) noexcept {
     constexpr std::string_view PREFIX = "steam:";
     if (!id.starts_with(PREFIX)) return std::nullopt;
-    const auto parsed = parseU64(id.substr(PREFIX.size()));
+    id.remove_prefix(PREFIX.size());
+    const auto parsed = parseU64(id);
     if (!parsed || *parsed == 0U) return std::nullopt;
     return parsed;
 }
 
 std::optional<uint64_t> parseProcEnvironSteamAppId(std::string_view environBytes) noexcept {
-    size_t pos = 0;
     std::optional<uint64_t> fallbackGameId;
-    while (pos < environBytes.size()) {
-        const size_t nul = environBytes.find('\0', pos);
-        const std::string_view entry = nul == std::string_view::npos
-                                           ? environBytes.substr(pos)
-                                           : environBytes.substr(pos, nul - pos);
-        if (entry.starts_with("SteamAppId=")) {
-            if (const auto id = parseU64(entry.substr(11U)); id && *id > 0U) return id;
-        } else if (entry.starts_with("SteamGameId=")) {
-            if (const auto id = parseU64(entry.substr(12U)); id && *id > 0U) fallbackGameId = id;
+    while (!environBytes.empty()) {
+        const size_t nul = environBytes.find('\0');
+        std::string_view entry = environBytes;
+        if (nul != std::string_view::npos) {
+            entry.remove_suffix(entry.size() - nul);
+            environBytes.remove_prefix(nul + 1U);
+        } else {
+            environBytes = {};
         }
-        if (nul == std::string_view::npos) break;
-        pos = nul + 1U;
+        if (entry.starts_with("SteamAppId=")) {
+            entry.remove_prefix(11U);
+            if (const auto id = parseU64(entry); id && *id > 0U) return id;
+        } else if (entry.starts_with("SteamGameId=")) {
+            entry.remove_prefix(12U);
+            if (const auto id = parseU64(entry); id && *id > 0U) fallbackGameId = id;
+        }
     }
     return fallbackGameId;
 }

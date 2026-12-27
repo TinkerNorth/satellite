@@ -43,10 +43,10 @@ void (*volatile const gsFree)(void*) = std::free;
 
 } // namespace
 
-void* operator new(size_t size) { return gsOrThrow(gsAlloc(size)); }
-void* operator new[](size_t size) { return gsOrThrow(gsAlloc(size)); }
-void* operator new(size_t size, const std::nothrow_t&) noexcept { return gsAlloc(size); }
-void* operator new[](size_t size, const std::nothrow_t&) noexcept { return gsAlloc(size); }
+void* operator new(size_t sz) { return gsOrThrow(gsAlloc(sz)); }
+void* operator new[](size_t sz) { return gsOrThrow(gsAlloc(sz)); }
+void* operator new(size_t sz, const std::nothrow_t&) noexcept { return gsAlloc(sz); }
+void* operator new[](size_t sz, const std::nothrow_t&) noexcept { return gsAlloc(sz); }
 void operator delete(void* p) noexcept { gsFree(p); }
 void operator delete[](void* p) noexcept { gsFree(p); }
 void operator delete(void* p, size_t) noexcept { gsFree(p); }
@@ -210,10 +210,27 @@ class RecordingMediaBridge final : public IGameStreamMediaBridge {
 };
 
 struct OutboundCapture {
-    std::vector<std::vector<uint8_t>> datagrams;
+    struct Datagram {
+        std::array<uint8_t, 2048> buf{};
+        size_t len = 0U;
+        uint8_t operator[](size_t i) const noexcept { return buf[i]; }
+        const uint8_t* data() const noexcept { return buf.data(); }
+        size_t size() const noexcept { return len; }
+    };
+    struct List {
+        std::array<Datagram, 64> slots{};
+        size_t count = 0U;
+        size_t size() const noexcept { return count; }
+        void clear() noexcept { count = 0U; }
+        const Datagram& operator[](size_t i) const noexcept { return slots[i]; }
+    };
+    List datagrams;
     static void sink(void* user, const uint8_t* data, size_t len) noexcept {
         auto* self = static_cast<OutboundCapture*>(user);
-        self->datagrams.emplace_back(data, data + len);
+        if (self->datagrams.count >= self->datagrams.slots.size() || len > 2048U) { return; }
+        auto& slot = self->datagrams.slots[self->datagrams.count++];
+        if (len > 0U) { std::memcpy(slot.buf.data(), data, len); }
+        slot.len = len;
     }
 };
 
@@ -455,7 +472,7 @@ int main() {
             EXPECT_EQ(outCap.datagrams.size(), size_t{6});
 
             // Decrypt and inspect Adaptive Triggers (index 2) and HDR Mode (index 5).
-            const auto extractPlaintext = [&](const std::vector<uint8_t>& dgram) {
+            const auto extractPlaintext = [&](const OutboundCapture::Datagram& dgram) {
                 const uint8_t cmdType = dgram[4] & ENET_CMD_MASK;
                 const size_t hdrLen = (cmdType == ENET_CMD_SEND_RELIABLE) ? 10U : 12U;
                 std::array<uint8_t, 512> pt{};

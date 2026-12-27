@@ -52,10 +52,10 @@ void (*volatile const gsFree)(void*) = std::free;
 
 } // namespace
 
-void* operator new(size_t size) { return gsOrThrow(gsAlloc(size)); }
-void* operator new[](size_t size) { return gsOrThrow(gsAlloc(size)); }
-void* operator new(size_t size, const std::nothrow_t&) noexcept { return gsAlloc(size); }
-void* operator new[](size_t size, const std::nothrow_t&) noexcept { return gsAlloc(size); }
+void* operator new(size_t sz) { return gsOrThrow(gsAlloc(sz)); }
+void* operator new[](size_t sz) { return gsOrThrow(gsAlloc(sz)); }
+void* operator new(size_t sz, const std::nothrow_t&) noexcept { return gsAlloc(sz); }
+void* operator new[](size_t sz, const std::nothrow_t&) noexcept { return gsAlloc(sz); }
 void operator delete(void* p) noexcept { gsFree(p); }
 void operator delete[](void* p) noexcept { gsFree(p); }
 void operator delete(void* p, size_t) noexcept { gsFree(p); }
@@ -156,7 +156,7 @@ bool decryptVideoPayloadGcm(const std::array<uint8_t, 16>& key, uint32_t riKeyId
         EVP_DecryptFinal_ex(ctx.get(), out.data() + o1, &o2) != 1) {
         return false;
     }
-    out.resize(static_cast<size_t>(o1 + o2));
+    out.resize(static_cast<size_t>(o1) + static_cast<size_t>(o2));
     return true;
 }
 
@@ -173,15 +173,34 @@ bool decryptAudioPayloadCbc(const std::array<uint8_t, 16>& key, uint32_t riKeyId
         EVP_DecryptFinal_ex(ctx.get(), out.data() + o1, &o2) != 1) {
         return false;
     }
-    out.resize(static_cast<size_t>(o1 + o2));
+    out.resize(static_cast<size_t>(o1) + static_cast<size_t>(o2));
     return true;
 }
 
 struct CapturedPackets {
-    std::vector<std::vector<uint8_t>> packets;
+    struct Packet {
+        std::array<uint8_t, 2048> buf{};
+        size_t len = 0U;
+        uint8_t operator[](size_t i) const noexcept { return buf[i]; }
+        const uint8_t* data() const noexcept { return buf.data(); }
+        size_t size() const noexcept { return len; }
+    };
+    struct List {
+        std::vector<Packet> slots;
+        size_t count = 0U;
+        List() : slots(1024U) {}
+        size_t size() const noexcept { return count; }
+        const Packet& operator[](size_t i) const noexcept { return slots[i]; }
+        const Packet* begin() const noexcept { return slots.data(); }
+        const Packet* end() const noexcept { return slots.data() + count; }
+    };
+    List packets;
     static void sink(void* user, const uint8_t* data, size_t len) noexcept {
         auto* self = static_cast<CapturedPackets*>(user);
-        self->packets.emplace_back(data, data + len);
+        if (self->packets.count >= self->packets.slots.size() || len > 2048U) { return; }
+        auto& slot = self->packets.slots[self->packets.count++];
+        if (len > 0U) { std::memcpy(slot.buf.data(), data, len); }
+        slot.len = len;
     }
 };
 
@@ -247,7 +266,7 @@ void verifyVideoRoundTripWithLoss(size_t frameSize, bool encrypted, size_t dropP
         EXPECT(innerLen > NV_VIDEO_HEADER_BYTES);
         EXPECT_EQ(satellite::readLE32(innerPtr + 4), 42U);
 
-        const uint8_t multiBlocks = innerPtr[11];
+        const unsigned multiBlocks = innerPtr[11];
         const size_t bIdx = (multiBlocks >> 4U) & 0x03U;
         blockCount = ((multiBlocks >> 6U) & 0x03U) + 1U;
         const uint32_t fecInfo = satellite::readLE32(innerPtr + 12);
@@ -305,7 +324,7 @@ void verifyAudioRoundTrip(uint32_t channels, bool encrypted) {
         for (size_t f = 0U; f < AUDIO_FRAME_SAMPLES_5MS; ++f) {
             const double t =
                 static_cast<double>(blk * AUDIO_FRAME_SAMPLES_5MS + f) / AUDIO_SAMPLE_RATE_HZ;
-            const float sample = static_cast<float>(0.4 * std::sin(2.0 * 3.1415926535 * 440.0 * t));
+            const auto sample = static_cast<float>(0.4 * std::sin(2.0 * 3.1415926535 * 440.0 * t));
             for (uint32_t c = 0U; c < channels; ++c) { pcm[(f * channels) + c] = sample; }
         }
         const size_t n = sender.sendPcm5ms(pcm.data(), pcm.size());

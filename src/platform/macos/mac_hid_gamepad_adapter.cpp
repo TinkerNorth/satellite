@@ -877,7 +877,7 @@ bool MacHidGamepadAdapter::submitText(const std::string& utf8) {
     if (utf8.empty() || !macAccessibilityGranted()) return false;
     CFStringRef str =
         CFStringCreateWithBytes(kCFAllocatorDefault, reinterpret_cast<const UInt8*>(utf8.data()),
-                                static_cast<CFIndex>(utf8.size()), kCFStringEncodingUTF8, false);
+                                static_cast<CFIndex>(utf8.size()), kCFStringEncodingUTF8, FALSE);
     if (str == nullptr) return false;
     const CFIndex len = CFStringGetLength(str);
     std::vector<UniChar> utf16(static_cast<size_t>(len));

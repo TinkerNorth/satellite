@@ -119,7 +119,7 @@ std::optional<std::vector<uint8_t>> RtspEncCodec::seal(const std::array<uint8_t,
         1) {
         return std::nullopt;
     }
-    const size_t totalCt = static_cast<size_t>(ctLen + finalLen);
+    const auto totalCt = static_cast<size_t>(ctLen) + static_cast<size_t>(finalLen);
     if (EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_GET_TAG, static_cast<int>(TAG_BYTES),
                             out.data() + HEADER_BYTES) != 1) {
         return std::nullopt;
@@ -172,7 +172,7 @@ std::optional<RtspEncCodec::OpenedMessage> RtspEncCodec::open(const std::array<u
                             &finalLen) != 1) {
         return std::nullopt;
     }
-    plaintext.resize(static_cast<size_t>(ptLen + finalLen));
+    plaintext.resize(static_cast<size_t>(ptLen) + static_cast<size_t>(finalLen));
     return OpenedMessage{seq, std::move(plaintext)};
 }
 

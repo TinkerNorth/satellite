@@ -7,7 +7,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <exception>
 #include <mutex>
 
 namespace satellite::gamestream {
@@ -282,6 +284,7 @@ GameStreamSatelliteAdapter::GameStreamSatelliteAdapter(GameStreamSatelliteOption
                                                        SessionService& sessions,
                                                        screen::ScreenService* screen, ILogPort* log)
     : options_(std::move(options)), sessions_(sessions), screen_(screen), log_(log),
+      clipboardBuf_(std::make_unique<char[]>(MAX_CLIPBOARD_BYTES)),
       host_(makeHostOptions(options_), this, this, this) {
     for (auto& s : slotSerial_) { s.store(0U, std::memory_order_relaxed); }
     for (auto& id : slotIdentity_) {
@@ -298,7 +301,13 @@ GameStreamSatelliteAdapter::GameStreamSatelliteAdapter(GameStreamSatelliteOption
     feedbackCallbacks_.onPlayerLeds = &GameStreamSatelliteAdapter::onBackendPlayerLedsThunk;
 }
 
-GameStreamSatelliteAdapter::~GameStreamSatelliteAdapter() { stop(); }
+GameStreamSatelliteAdapter::~GameStreamSatelliteAdapter() {
+    try {
+        stop();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "gamestream: shutdown error: %s\n", e.what());
+    } catch (...) { std::fprintf(stderr, "gamestream: shutdown error\n"); }
+}
 
 void GameStreamSatelliteAdapter::note(LogLevel level, const std::string& message) const {
     if (log_ != nullptr) { log_->logMsg(level, "gamestream", message); }
@@ -479,7 +488,7 @@ std::vector<uint8_t> GameStreamSatelliteAdapter::getAppAssetPng(uint32_t appId) 
     const std::string idStr = resolveAppIdString(appId);
     for (const std::string_view variant : {"capsule", "hero", "icon"}) {
         if (const auto art = screen_->appArt(idStr, variant); art && !art->bytes.empty()) {
-            return std::vector<uint8_t>(art->bytes.begin(), art->bytes.end());
+            return {art->bytes.begin(), art->bytes.end()};
         }
     }
     return {};
@@ -632,7 +641,7 @@ void GameStreamSatelliteAdapter::onExternalVideoFrame(
 
     const uint64_t seq = videoFrameCounter_.fetch_add(1U, std::memory_order_relaxed);
     const uint32_t fps = std::max<uint32_t>(activeFps_.load(std::memory_order_relaxed), 1U);
-    const uint32_t rtpTs = static_cast<uint32_t>((seq * 90000ULL) / fps);
+    const auto rtpTs = static_cast<uint32_t>((seq * 90000ULL) / fps);
     const uint64_t latencyUs = uint64_t{picture.captureWaitUs} + uint64_t{picture.encodeUs};
     const uint16_t latencyTenthsMs =
         static_cast<uint16_t>(std::min<uint64_t>(latencyUs / 100ULL, 65535ULL));
@@ -872,7 +881,9 @@ void GameStreamSatelliteAdapter::onUtf8Text(const Utf8TextEvent& event) noexcept
     try {
         const std::string text(event.bytes.data(), event.length);
         (void)sessions_.gamepadBackend().submitText(text);
-    } catch (...) {}
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "gamestream: utf8 text injection failed: %s\n", e.what());
+    } catch (...) { std::fprintf(stderr, "gamestream: utf8 text injection failed\n"); }
 }
 
 void GameStreamSatelliteAdapter::onRelativeMouse(const RelativeMouseEvent& event) noexcept {
@@ -884,7 +895,7 @@ void GameStreamSatelliteAdapter::onAbsoluteMouse(const AbsoluteMouseEvent& event
     const float refH = event.refHeight > 0 ? static_cast<float>(event.refHeight) : 1.0F;
     const uint16_t xNorm = clampNormalizedU16(static_cast<float>(event.x) / refW);
     const uint16_t yNorm = clampNormalizedU16(static_cast<float>(event.y) / refH);
-    const uint8_t flags =
+    const auto flags =
         static_cast<uint8_t>(POINTER_ABS_FLAG_HAS_MOVE | POINTER_ABS_FLAG_HAS_BUTTONS);
     (void)sessions_.gamepadBackend().submitAbsolutePointer(xNorm, yNorm, mouseButtons_, flags, 0,
                                                            0);
@@ -949,18 +960,17 @@ void GameStreamSatelliteAdapter::onPen(const PenEvent& event) noexcept {
 }
 
 void GameStreamSatelliteAdapter::onClipboardSet(std::string_view utf8) noexcept {
-    try {
-        std::lock_guard<TrackedMutex> lock(clipboardMutex_);
-        const size_t n = std::min(utf8.size(), MAX_CLIPBOARD_BYTES);
-        clipboardUtf8_.assign(utf8.data(), n);
-    } catch (...) {}
+    std::lock_guard<TrackedMutex> lock(clipboardMutex_);
+    const size_t n = std::min(utf8.size(), MAX_CLIPBOARD_BYTES);
+    if (n > 0U && clipboardBuf_) { std::copy_n(utf8.begin(), n, clipboardBuf_.get()); }
+    clipboardLen_ = n;
 }
 
 size_t GameStreamSatelliteAdapter::readClipboard(char* outBuf, size_t maxBytes) noexcept {
     if (outBuf == nullptr || maxBytes == 0U) { return 0U; }
     std::lock_guard<TrackedMutex> lock(clipboardMutex_);
-    const size_t n = std::min(clipboardUtf8_.size(), maxBytes);
-    if (n > 0U) { std::memcpy(outBuf, clipboardUtf8_.data(), n); }
+    const size_t n = std::min(clipboardLen_, maxBytes);
+    if (n > 0U && clipboardBuf_) { std::memcpy(outBuf, clipboardBuf_.get(), n); }
     return n;
 }
 

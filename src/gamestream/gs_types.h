@@ -184,7 +184,7 @@ struct LaunchRequest {
     bool resume = false;
 };
 
-enum class BitStreamFormat : uint32_t {
+enum class BitStreamFormat : uint8_t {
     H264 = 0,
     Hevc = 1,
     Av1 = 2,
@@ -400,34 +400,36 @@ template <typename T, size_t Capacity> class SpscRing {
 
   public:
     bool tryPush(const T& item) noexcept {
-        const size_t w = write_.load(std::memory_order_relaxed);
+        const size_t w = write_.value.load(std::memory_order_relaxed);
         const size_t next = (w + 1U) & MASK;
-        if (next == read_.load(std::memory_order_acquire)) { return false; }
+        if (next == read_.value.load(std::memory_order_acquire)) { return false; }
         slots_[w] = item;
-        write_.store(next, std::memory_order_release);
+        write_.value.store(next, std::memory_order_release);
         return true;
     }
 
     bool tryPop(T& out) noexcept {
-        const size_t r = read_.load(std::memory_order_relaxed);
-        if (r == write_.load(std::memory_order_acquire)) { return false; }
+        const size_t r = read_.value.load(std::memory_order_relaxed);
+        if (r == write_.value.load(std::memory_order_acquire)) { return false; }
         out = slots_[r];
-        read_.store((r + 1U) & MASK, std::memory_order_release);
+        read_.value.store((r + 1U) & MASK, std::memory_order_release);
         return true;
     }
 
     void clear() noexcept {
-        read_.store(0U, std::memory_order_relaxed);
-        write_.store(0U, std::memory_order_relaxed);
+        read_.value.store(0U, std::memory_order_relaxed);
+        write_.value.store(0U, std::memory_order_relaxed);
     }
 
   private:
     static constexpr size_t MASK = Capacity - 1U;
     static constexpr size_t PAD_BYTES = 64U - sizeof(std::atomic<size_t>);
-    std::atomic<size_t> write_{0};
-    [[maybe_unused]] std::array<uint8_t, PAD_BYTES> writePad_{};
-    std::atomic<size_t> read_{0};
-    [[maybe_unused]] std::array<uint8_t, PAD_BYTES> readPad_{};
+    struct PaddedIndex {
+        std::atomic<size_t> value{0};
+        std::array<uint8_t, PAD_BYTES> pad{};
+    };
+    PaddedIndex write_{};
+    PaddedIndex read_{};
     std::array<T, Capacity> slots_{};
 };
 

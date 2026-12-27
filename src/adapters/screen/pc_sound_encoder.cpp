@@ -108,7 +108,7 @@ size_t PcSoundEncoder::encodeFrames(std::span<const float> interleavedStereo, si
         return 0;
     }
     if (msEncoder_) {
-        const size_t ch = static_cast<size_t>(channels_);
+        const auto ch = static_cast<size_t>(channels_);
         if (interleavedStereo.size() >= frames * ch) {
             return encodeMultiChannel(interleavedStereo, frames, out);
         }
@@ -141,7 +141,7 @@ size_t PcSoundEncoder::encodeFrames(std::span<const float> interleavedStereo, si
 
 size_t PcSoundEncoder::encodeMultiChannel(std::span<const float> interleavedPcm, size_t frames,
                                           std::span<uint8_t> out) noexcept {
-    const size_t ch = static_cast<size_t>(channels_);
+    const auto ch = static_cast<size_t>(channels_);
     if (frames == 0 || frames > MAX_FRAME_SAMPLES || ch == 0 ||
         interleavedPcm.size() < frames * ch) {
         return 0;

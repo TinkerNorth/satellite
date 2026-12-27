@@ -67,11 +67,16 @@ class PictureRing {
     static constexpr size_t PICTURE_RING_LINE_BYTES = 64;
 #endif
 
+    struct PaddedAtomicU64 {
+        std::atomic<uint64_t> value{0};
+        std::array<uint8_t, PICTURE_RING_LINE_BYTES - sizeof(std::atomic<uint64_t>)> pad{};
+    };
+
     std::array<Cell, CELLS> cells_;
     uint32_t maxFrameBytes_;
-    alignas(PICTURE_RING_LINE_BYTES) std::atomic<uint64_t> published_{0};
-    alignas(PICTURE_RING_LINE_BYTES) std::atomic<uint64_t> released_{0};
-    alignas(PICTURE_RING_LINE_BYTES) uint64_t taken_ = 0; // the consumer's own
+    PaddedAtomicU64 published_{};
+    PaddedAtomicU64 released_{};
+    uint64_t taken_ = 0; // the consumer's own
 };
 
 // One order at a time, in one of five states. Whoever moves it out of a ready one has

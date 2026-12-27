@@ -31,8 +31,10 @@ struct TestClientCreds {
 TestClientCreds makeClient(std::string uuid, std::string name) {
     auto id = generateSelfSignedRsa2048(name);
     EXPECT(id.has_value());
+    if (!id) { return {}; }
     auto fp = certFingerprintSha256Hex(id->certPem);
     EXPECT(fp.has_value());
+    if (!fp) { return {}; }
     return TestClientCreds{std::move(uuid), std::move(name), std::move(*id), std::move(*fp)};
 }
 
@@ -58,6 +60,7 @@ PairReply runFivePhaseClient(GameStreamPairing& pairing, const TestClientCreds& 
     if (r1.status != PairStatus::Ok) { return r1; }
     const auto srvCertBytes = fromHex(r1.fieldValue);
     EXPECT(srvCertBytes.has_value());
+    if (!srvCertBytes) { return {}; }
     std::string srvCertPem(reinterpret_cast<const char*>(srvCertBytes->data()),
                            srvCertBytes->size());
     EXPECT(isValidX509Pem(srvCertPem));
@@ -67,13 +70,16 @@ PairReply runFivePhaseClient(GameStreamPairing& pairing, const TestClientCreds& 
     // Phase 2
     const auto encChallenge = aes128EcbEncrypt(aesKey, clientChallenge);
     EXPECT(encChallenge.has_value());
+    if (!encChallenge) { return {}; }
     auto r2 = pairing.handleClientChallenge(clientIp, client.uuid, toHexUpper(*encChallenge));
     if (r2.status != PairStatus::Ok) { return r2; }
 
     const auto encRespBytes = fromHex(r2.fieldValue);
     EXPECT(encRespBytes.has_value());
+    if (!encRespBytes) { return {}; }
     const auto plainResp = aes128EcbDecrypt(aesKey, *encRespBytes);
     EXPECT(plainResp.has_value() && plainResp->size() == 48U);
+    if (!plainResp || plainResp->size() != 48U) { return {}; }
 
     std::array<uint8_t, 32> srvHash{};
     std::array<uint8_t, 16> srvChallenge{};
@@ -83,6 +89,7 @@ PairReply runFivePhaseClient(GameStreamPairing& pairing, const TestClientCreds& 
     // Phase 3
     const auto clientCertSig = certSignatureBytes(client.id.certPem);
     EXPECT(clientCertSig.has_value());
+    if (!clientCertSig) { return {}; }
     std::vector<uint8_t> clientHashIn;
     clientHashIn.insert(clientHashIn.end(), srvChallenge.begin(), srvChallenge.end());
     clientHashIn.insert(clientHashIn.end(), clientCertSig->begin(), clientCertSig->end());
@@ -90,6 +97,7 @@ PairReply runFivePhaseClient(GameStreamPairing& pairing, const TestClientCreds& 
     const auto clientHash = sha256Bytes(clientHashIn);
     const auto encClientHash = aes128EcbEncrypt(aesKey, clientHash);
     EXPECT(encClientHash.has_value());
+    if (!encClientHash) { return {}; }
 
     auto r3 = pairing.handleServerChallengeResp(clientIp, client.uuid, toHexUpper(*encClientHash));
     if (r3.status != PairStatus::Ok) { return r3; }
@@ -97,6 +105,7 @@ PairReply runFivePhaseClient(GameStreamPairing& pairing, const TestClientCreds& 
     // Client verifies server pairingsecret when PIN matches.
     const auto srvSecretAndSig = fromHex(r3.fieldValue);
     EXPECT(srvSecretAndSig.has_value() && srvSecretAndSig->size() > 16U);
+    if (!srvSecretAndSig || srvSecretAndSig->size() <= 16U) { return {}; }
     if (r3.status == PairStatus::Ok && !corruptClientSig) {
         const std::span<const uint8_t> srvSecret(srvSecretAndSig->data(), 16U);
         const std::span<const uint8_t> srvSig(srvSecretAndSig->data() + 16U,
@@ -107,6 +116,7 @@ PairReply runFivePhaseClient(GameStreamPairing& pairing, const TestClientCreds& 
     // Phase 4
     auto sig = signRsaSha256(client.id.keyPem, clientSecret);
     EXPECT(sig.has_value());
+    if (!sig) { return {}; }
     if (corruptClientSig) { (*sig)[0] ^= 0xFFU; }
     std::vector<uint8_t> secretAndSig(clientSecret.begin(), clientSecret.end());
     secretAndSig.insert(secretAndSig.end(), sig->begin(), sig->end());

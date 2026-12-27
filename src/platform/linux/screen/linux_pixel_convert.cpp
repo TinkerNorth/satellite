@@ -41,15 +41,20 @@ inline uint8_t clampByteFast(int32_t v) noexcept {
 }
 
 inline uint8_t bt709Y(int32_t r, int32_t g, int32_t b) noexcept {
-    return clampByteFast(16 + ((47 * r + 157 * g + 16 * b + 128) >> 8));
+    const auto sum = static_cast<uint32_t>(47 * r + 157 * g + 16 * b + 128);
+    return clampByteFast(16 + static_cast<int32_t>(sum >> 8U));
 }
 
 inline uint8_t bt709U(int32_t r, int32_t g, int32_t b) noexcept {
-    return clampByteFast(128 + ((-26 * r - 87 * g + 112 * b + 128) >> 8));
+    // Adding 32768 (= 128 * 256) keeps the shifted value positive for RGB in [0, 255]
+    // while preserving exact floor-division rounding.
+    const auto shifted = static_cast<uint32_t>(32768 + (-26 * r - 87 * g + 112 * b + 128));
+    return clampByteFast(static_cast<int32_t>(shifted >> 8U));
 }
 
 inline uint8_t bt709V(int32_t r, int32_t g, int32_t b) noexcept {
-    return clampByteFast(128 + ((112 * r - 102 * g - 10 * b + 128) >> 8));
+    const auto shifted = static_cast<uint32_t>(32768 + (112 * r - 102 * g - 10 * b + 128));
+    return clampByteFast(static_cast<int32_t>(shifted >> 8U));
 }
 
 inline uint8_t bt709Y(Rgb8 c) noexcept { return bt709Y(c.r, c.g, c.b); }
@@ -133,9 +138,9 @@ void convertRgbx1to1ToNv12RowPair(const uint8_t* row0, const uint8_t* row1, uint
         yRow0[x + 1U] = bt709Y(r01, g01, b01);
         yRow1[x] = bt709Y(r10, g10, b10);
         yRow1[x + 1U] = bt709Y(r11, g11, b11);
-        const int32_t rAvg = (r00 + r01 + r10 + r11 + 2) >> 2;
-        const int32_t gAvg = (g00 + g01 + g10 + g11 + 2) >> 2;
-        const int32_t bAvg = (b00 + b01 + b10 + b11 + 2) >> 2;
+        const int32_t rAvg = (r00 + r01 + r10 + r11 + 2) / 4;
+        const int32_t gAvg = (g00 + g01 + g10 + g11 + 2) / 4;
+        const int32_t bAvg = (b00 + b01 + b10 + b11 + 2) / 4;
         uvRow[x] = bt709U(rAvg, gAvg, bAvg);
         uvRow[x + 1U] = bt709V(rAvg, gAvg, bAvg);
     }
@@ -457,9 +462,9 @@ bool convertToNv12Bt709(const PixelSource& src, const Nv12Dest& dst) noexcept {
                     yRow0[dx + 1U] = bt709Y(c01);
                     yRow1[dx] = bt709Y(c10);
                     yRow1[dx + 1U] = bt709Y(c11);
-                    const Rgb8 avg{(c00.r + c01.r + c10.r + c11.r + 2) >> 2,
-                                   (c00.g + c01.g + c10.g + c11.g + 2) >> 2,
-                                   (c00.b + c01.b + c10.b + c11.b + 2) >> 2};
+                    const Rgb8 avg{(c00.r + c01.r + c10.r + c11.r + 2) / 4,
+                                   (c00.g + c01.g + c10.g + c11.g + 2) / 4,
+                                   (c00.b + c01.b + c10.b + c11.b + 2) / 4};
                     uvRow[dx] = bt709U(avg);
                     uvRow[dx + 1U] = bt709V(avg);
                 }
@@ -518,9 +523,9 @@ bool convertToNv12Bt709(const PixelSource& src, const Nv12Dest& dst) noexcept {
             yRow0[dx + 1U] = bt709Y(c01);
             yRow1[dx] = bt709Y(c10);
             yRow1[dx + 1U] = bt709Y(c11);
-            const Rgb8 avg{(c00.r + c01.r + c10.r + c11.r + 2) >> 2,
-                           (c00.g + c01.g + c10.g + c11.g + 2) >> 2,
-                           (c00.b + c01.b + c10.b + c11.b + 2) >> 2};
+            const Rgb8 avg{(c00.r + c01.r + c10.r + c11.r + 2) / 4,
+                           (c00.g + c01.g + c10.g + c11.g + 2) / 4,
+                           (c00.b + c01.b + c10.b + c11.b + 2) / 4};
             uvRow[dx] = bt709U(avg);
             uvRow[dx + 1U] = bt709V(avg);
         }
