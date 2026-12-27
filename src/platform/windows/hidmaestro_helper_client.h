@@ -11,6 +11,7 @@
 #pragma once
 
 #include "hidmaestro_provisioner.h"
+#include "core/driver_install.h"
 #include "core/tracked_mutex.h"
 #include "core/types.h"
 
@@ -100,6 +101,10 @@ bool driverInstalled();
 std::string installedDriverVersion();
 bool brokerServiceRegistered();
 bool installDriver(std::string& outError);
+bool installDriverDetailed(DriverInstallResult& out);
+bool isDriverInstallInFlight();
+std::string lowestActiveDriverVersion();
+size_t activeControllerCount();
 
 struct HelperChannel;
 class HelperClient;
@@ -120,8 +125,12 @@ class HelperClient : public IHidMaestroProvisioner {
     bool deprovision(uint32_t serial, Teardown why) override;
     std::vector<uint32_t> takeSettledSerials() override;
     uint64_t liveChannel() const override;
+    void onDriverVersionObserved(uint32_t serial, const std::string& release) override;
+    void onSlotReleased(uint32_t serial) override;
 
     void connectBrokerInBackground();
+    void recycleIdleBrokerInBackground();
+    size_t activePadCount() const;
 
 #ifdef SATELLITE_BUILD_TESTS
     struct TestTransports {
@@ -149,7 +158,8 @@ class HelperClient : public IHidMaestroProvisioner {
     HANDLE launch(const std::wstring& pipeName);
     DWORD waitFor(HelperRequest request) const;
     bool openChannel(HelperChannel& channel, HANDLE pipe, HANDLE process, HANDLE cancel);
-    void connectBrokerAhead();
+    void startBackgroundConnect(std::unique_ptr<HelperChannel> recycled);
+    void connectBrokerAhead(std::shared_ptr<HelperChannel> recycled);
     void awaitBackgroundConnect();
     void adoptStagedLocked();
     void setChannelLocked(std::unique_ptr<HelperChannel> channel);
@@ -160,8 +170,16 @@ class HelperClient : public IHidMaestroProvisioner {
     bool drainOwedLocked(ULONGLONG deadline);
     void settleLocked(uint32_t serial);
     void settleSweptLocked();
+    size_t countLivePluggedLocked() const;
+    void clearActiveDriverVersions();
+    void publishLowestDriverVersionLocked();
 
     mutable TrackedMutex mtx_{"hidmaestro.helper"};
+    mutable std::mutex versionMtx_;
+    std::mutex connectMtx_;
+    bool shuttingDown_ = false;
+    std::map<uint32_t, std::string> activeDriverVersions_;
+    std::atomic<size_t> activePadCount_{0};
     std::unique_ptr<HelperChannel> channel_;
     std::atomic<bool> channelUp_{false};
     std::atomic<HelperChannel*> staged_{nullptr};

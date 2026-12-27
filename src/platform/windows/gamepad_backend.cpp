@@ -44,6 +44,68 @@ static std::string installedVigemBusVersion() {
     return satellite::io::formatted(written, v) ? std::string(v) : std::string();
 }
 
+static bool containsCaseInsensitiveW(const wchar_t* hay, const wchar_t* needle) {
+    if (hay == nullptr || needle == nullptr || *needle == L'\0') return false;
+    auto fold = [](wchar_t c) -> wchar_t {
+        return (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c - L'A' + L'a') : c;
+    };
+    for (const wchar_t* p = hay; *p != L'\0'; ++p) {
+        const wchar_t* a = p;
+        const wchar_t* b = needle;
+        while (*a != L'\0' && *b != L'\0' && fold(*a) == fold(*b)) {
+            ++a;
+            ++b;
+        }
+        if (*b == L'\0') return true;
+    }
+    return false;
+}
+
+static bool devnodeMatchesHidMaestro(HDEVINFO devInfo, SP_DEVINFO_DATA& dev) {
+    wchar_t idBuf[MAX_DEVICE_ID_LEN + 1] = {};
+    if (CM_Get_Device_IDW(dev.DevInst, idBuf, MAX_DEVICE_ID_LEN, 0) == CR_SUCCESS) {
+        idBuf[MAX_DEVICE_ID_LEN] = L'\0';
+        if (containsCaseInsensitiveW(idBuf, L"HIDMAESTRO")) return true;
+    }
+    DWORD regType = 0;
+    DWORD neededBytes = 0;
+    SetupDiGetDeviceRegistryPropertyW(devInfo, &dev, SPDRP_HARDWAREID, &regType, nullptr, 0,
+                                      &neededBytes);
+    if (neededBytes == 0 || neededBytes > 65536) return false;
+    std::vector<wchar_t> hwBuf(neededBytes / sizeof(wchar_t) + 2, L'\0');
+    if (SetupDiGetDeviceRegistryPropertyW(devInfo, &dev, SPDRP_HARDWAREID, &regType,
+                                          reinterpret_cast<PBYTE>(hwBuf.data()), neededBytes,
+                                          nullptr) == 0) {
+        return false;
+    }
+    const size_t limit = hwBuf.size();
+    for (size_t pos = 0; pos < limit && hwBuf[pos] != L'\0';) {
+        if (containsCaseInsensitiveW(&hwBuf[pos], L"HIDMAESTRO")) return true;
+        while (pos < limit && hwBuf[pos] != L'\0') ++pos;
+        ++pos;
+    }
+    return false;
+}
+
+static bool hidmaestroRestartPending() {
+    HDEVINFO devInfo = SetupDiGetClassDevsW(nullptr, nullptr, nullptr, DIGCF_ALLCLASSES);
+    if (devInfo == INVALID_HANDLE_VALUE) return false;
+    bool pending = false;
+    SP_DEVINFO_DATA dev{};
+    dev.cbSize = sizeof(dev);
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(devInfo, i, &dev) != 0; ++i) {
+        ULONG status = 0, problem = 0;
+        if (CM_Get_DevNode_Status(&status, &problem, dev.DevInst, 0) != CR_SUCCESS) continue;
+        if ((status & DN_NEED_RESTART) == 0 && problem != CM_PROB_NEED_RESTART) continue;
+        if (devnodeMatchesHidMaestro(devInfo, dev)) {
+            pending = true;
+            break;
+        }
+    }
+    SetupDiDestroyDeviceInfoList(devInfo);
+    return pending;
+}
+
 static bool vigemBusRestartPending() {
     HDEVINFO devInfo = SetupDiGetClassDevsW(&GUID_DEVINTERFACE_BUSENUM_VIGEM, nullptr, nullptr,
                                             DIGCF_DEVICEINTERFACE);
@@ -148,13 +210,16 @@ WindowsBackendSnapshot scanWindowsBackends() {
         installedVigemBusVersion(),
         SATELLITE_VIGEMBUS_BUNDLED_DRIVER_VERSION,
         vigemBusRestartPending()};
-    satellite::BackendRuntimeStatus hmStatus{BACKEND_ID_HIDMAESTRO,
-                                             hm.available,
-                                             (hm.errorCode != nullptr) ? std::string(hm.errorCode)
-                                                                       : std::string(),
-                                             satellite::hidmaestro::installedDriverVersion(),
-                                             SATELLITE_HIDMAESTRO_BUNDLED_DRIVER_VERSION,
-                                             false};
+    const std::string hmDriverVer = satellite::hidmaestro::installedDriverVersion();
+    satellite::BackendRuntimeStatus hmStatus{
+        BACKEND_ID_HIDMAESTRO,
+        hm.available,
+        (hm.errorCode != nullptr) ? std::string(hm.errorCode) : std::string(),
+        hmDriverVer,
+        SATELLITE_HIDMAESTRO_BUNDLED_DRIVER_VERSION,
+        hidmaestroRestartPending(),
+        satellite::hidmaestro::lowestActiveDriverVersion(),
+        hm.available && !satellite::isHidMaestroProtocolCompatible(hmDriverVer)};
     // List available backends first so an unavailable ViGEmBus never precedes
     // or shadows an available HIDMaestro backend.
     if (!vigemStatus.available && hmStatus.available) {
@@ -175,21 +240,40 @@ WindowsBackendSnapshot scanWindowsBackends() {
 BackendStatus probeBackend() { return backendProbeCache().get(scanWindowsBackends).primary; }
 
 std::vector<satellite::BackendRuntimeStatus> enumerateBackends() {
-    return backendProbeCache().get(scanWindowsBackends).all;
+    std::vector<satellite::BackendRuntimeStatus> all =
+        backendProbeCache().get(scanWindowsBackends).all;
+    const std::string running = satellite::hidmaestro::lowestActiveDriverVersion();
+    for (auto& st : all) {
+        if (st.id == BACKEND_ID_HIDMAESTRO) st.runningDriverVersion = running;
+    }
+    return all;
 }
 
 void invalidateBackendStatusCache() { backendProbeCache().invalidate(); }
 
-bool installBundledDriver(const std::string& backendId, std::string& outError) {
+satellite::DriverInstallResult installBundledDriverDetailed(const std::string& backendId) {
+    satellite::DriverInstallResult result;
     if (backendId == BACKEND_ID_HIDMAESTRO) {
-        const bool ok = satellite::hidmaestro::installDriver(outError);
+        satellite::hidmaestro::installDriverDetailed(result);
         invalidateBackendStatusCache();
-        return ok;
+        return result;
     }
     if (backendId == BACKEND_ID_VIGEM) {
-        outError = "ViGEmBus is installed by the Satellite installer, not from here";
-        return false;
+        result.ok = false;
+        result.code = "UNSUPPORTED_BACKEND";
+        result.error = "ViGEmBus is installed by the Satellite installer, not from here";
+        return result;
     }
-    outError = "Unknown backend";
-    return false;
+    result.ok = false;
+    result.code = "UNSUPPORTED_BACKEND";
+    result.error = "Unknown backend";
+    return result;
+}
+
+bool isDriverInstallInFlight() { return satellite::hidmaestro::isDriverInstallInFlight(); }
+
+bool installBundledDriver(const std::string& backendId, std::string& outError) {
+    const satellite::DriverInstallResult result = installBundledDriverDetailed(backendId);
+    outError = result.ok ? std::string() : result.error;
+    return result.ok;
 }

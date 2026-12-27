@@ -1742,6 +1742,7 @@ satellite_add_pure_test(test_backend_registry tests/test_backend_registry.cpp)
 satellite_add_pure_test(test_backend_probe_cache tests/test_backend_probe_cache.cpp)
 target_link_libraries(test_backend_probe_cache PRIVATE Threads::Threads)
 satellite_add_pure_test(test_driver_inf tests/test_driver_inf.cpp)
+satellite_add_pure_test(test_driver_install tests/test_driver_install.cpp)
 satellite_add_pure_test(test_gamepad_mux tests/test_gamepad_mux.cpp)
 
 # The audio reorder window (core/audio/audio_jitter.h) is header-only and

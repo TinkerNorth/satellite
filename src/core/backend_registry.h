@@ -156,14 +156,19 @@ struct BackendRuntimeStatus {
     std::string driverVersion;
     std::string bundledVersion;
     bool restartPending = false;
+    std::string runningDriverVersion;
+    bool upgradeRequired = false;
 
     BackendRuntimeStatus() = default;
     BackendRuntimeStatus(std::string id_, bool available_, std::string errorCode_ = std::string(),
                          std::string driverVersion_ = std::string(),
-                         std::string bundledVersion_ = std::string(), bool restartPending_ = false)
+                         std::string bundledVersion_ = std::string(), bool restartPending_ = false,
+                         std::string runningDriverVersion_ = std::string(),
+                         bool upgradeRequired_ = false)
         : id(std::move(id_)), available(available_), errorCode(std::move(errorCode_)),
           driverVersion(std::move(driverVersion_)), bundledVersion(std::move(bundledVersion_)),
-          restartPending(restartPending_) {}
+          restartPending(restartPending_), runningDriverVersion(std::move(runningDriverVersion_)),
+          upgradeRequired(upgradeRequired_) {}
 };
 
 inline const char* DRIVER_VERSION_STATE_CURRENT = "current";
@@ -183,6 +188,7 @@ bool backendCanCarryAudio(const BackendDescriptor& d);
 // skipped. Each element:
 //   {"id","vendor","displayName","kernelMode","audio","available","errorCode",
 //    "lifecycle","eolDate","driverVersion","bundledVersion","versionState","restartPending",
+//    "runningDriverVersion","upgradeRequired",
 //    "controllers":[{"type","name","latency","latencyRank","motion","touchpad",
 //                    "lightbar","motionRequires","submitLatency"}, ...]}
 // `audio` is the only runtime-switched field on the element: the per-controller

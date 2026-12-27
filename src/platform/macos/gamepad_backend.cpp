@@ -25,3 +25,13 @@ bool installBundledDriver(const std::string& /*backendId*/, std::string& outErro
     outError = "This host ships no installable driver";
     return false;
 }
+
+satellite::DriverInstallResult installBundledDriverDetailed(const std::string& /*backendId*/) {
+    satellite::DriverInstallResult r;
+    r.ok = false;
+    r.code = "UNSUPPORTED_BACKEND";
+    r.error = "This host ships no installable driver";
+    return r;
+}
+
+bool isDriverInstallInFlight() { return false; }

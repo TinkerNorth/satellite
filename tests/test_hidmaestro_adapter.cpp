@@ -102,6 +102,8 @@ struct FakeProvisioner : IHidMaestroProvisioner {
         uint16_t hapticSeq = 0;
         HANDLE versionSection = nullptr;
         uint8_t* versionView = nullptr;
+        HANDLE signalSection = nullptr;
+        uint8_t* signalView = nullptr;
         HANDLE watchSection = nullptr;
         uint8_t* watchView = nullptr;
         uint32_t watchSeq = 0;
@@ -139,6 +141,12 @@ struct FakeProvisioner : IHidMaestroProvisioner {
     bool helperReportsVersion = true;
     DWORD versionSectionBytes = VERSION_SECTION_SIZE;
     std::function<void(fx::VersionImage&)> editVersion;
+    bool withSignalSection = false;
+    int32_t signalLayout = SIGNAL_LAYOUT;
+    std::map<uint32_t, std::wstring> signalNames;
+    int signalSections = 0;
+    std::vector<std::pair<uint32_t, std::string>> observedDrivers;
+    std::vector<uint32_t> releasedSlots;
     // What the helper reads off the SDK profile: xbox-360-wired is the one
     // persona with an XUSB companion.
     std::function<bool(GamepadIdentity)> reportsCompanion = [](GamepadIdentity identity) {
@@ -215,10 +223,12 @@ struct FakeProvisioner : IHidMaestroProvisioner {
         if (f.micView != nullptr) UnmapViewOfFile(f.micView);
         if (f.hapticView != nullptr) UnmapViewOfFile(f.hapticView);
         if (f.versionView != nullptr) UnmapViewOfFile(f.versionView);
+        if (f.signalView != nullptr) UnmapViewOfFile(f.signalView);
         if (f.watchView != nullptr) UnmapViewOfFile(f.watchView);
-        for (HANDLE h : {f.inputSection, f.outputSection, f.inputEvent, f.companionEvent,
-                         f.outputEvent, f.speakerSection, f.micSection, f.speakerEvent, f.micEvent,
-                         f.hapticSection, f.hapticEvent, f.versionSection, f.watchSection}) {
+        for (HANDLE h :
+             {f.inputSection, f.outputSection, f.inputEvent, f.companionEvent, f.outputEvent,
+              f.speakerSection, f.micSection, f.speakerEvent, f.micEvent, f.hapticSection,
+              f.hapticEvent, f.versionSection, f.signalSection, f.watchSection}) {
             if (h != nullptr) CloseHandle(h);
         }
         f = Fake{};
@@ -252,6 +262,32 @@ struct FakeProvisioner : IHidMaestroProvisioner {
                     std::min<size_t>(image.size(), versionSectionBytes));
         return OpenFileMappingW(FILE_MAP_READ, FALSE, name.c_str());
     }
+
+    HANDLE openSignalSection(uint32_t serial, Fake& f, bool composite) {
+        if (!withSignalSection || composite) return nullptr;
+        const std::wstring name = L"Local\\satellite-hm-adapter-test-signal-" +
+                                  std::to_wstring(GetCurrentProcessId()) + L"-" +
+                                  std::to_wstring(reinterpret_cast<uintptr_t>(this)) + L"-" +
+                                  std::to_wstring(signalSections++);
+        signalNames[serial] = name;
+        f.signalSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                             SIGNAL_SECTION_SIZE, name.c_str());
+        f.signalView = static_cast<uint8_t*>(
+            MapViewOfFile(f.signalSection, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0));
+        storeU32(f.signalView + SIGNAL_OFFSET_LAYOUT, static_cast<uint32_t>(signalLayout));
+        return OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name.c_str());
+    }
+
+    bool signalSectionAlive(uint32_t serial) const {
+        const auto it = signalNames.find(serial);
+        if (it == signalNames.end()) return false;
+        HANDLE opened = OpenFileMappingW(FILE_MAP_READ, FALSE, it->second.c_str());
+        if (opened == nullptr) return false;
+        CloseHandle(opened);
+        return true;
+    }
+
+    uint8_t* signalView(uint32_t serial) { return live.at(serial).signalView; }
 
     // Read-only handle to a fresh named watch block, as the helper creates it:
     // layout 1, nothing looked at yet.
@@ -360,6 +396,10 @@ struct FakeProvisioner : IHidMaestroProvisioner {
     bool installed() const override { return installedVal; }
     std::vector<uint32_t> takeSettledSerials() override { return std::exchange(settled, {}); }
     uint64_t liveChannel() const override { return channelNow; }
+    void onDriverVersionObserved(uint32_t serial, const std::string& release) override {
+        observedDrivers.emplace_back(serial, release);
+    }
+    void onSlotReleased(uint32_t serial) override { releasedSlots.push_back(serial); }
     // The helper connection plugs are served on; a test replaces it or lets it
     // go (0) as a helper that died would.
     uint64_t channelNow = 1;
@@ -454,6 +494,10 @@ struct FakeProvisioner : IHidMaestroProvisioner {
             (readOnlyVersion != nullptr) ? reinterpret_cast<uint64_t>(dup(readOnlyVersion)) : 0;
         if (readOnlyVersion != nullptr) CloseHandle(readOnlyVersion);
         out.versionReported = helperReportsVersion;
+        HANDLE signalHandle = openSignalSection(serial, f, composite);
+        out.signalSection =
+            (signalHandle != nullptr) ? reinterpret_cast<uint64_t>(dup(signalHandle)) : 0;
+        if (signalHandle != nullptr) CloseHandle(signalHandle);
         HANDLE readOnlyWatch = openWatchSection(serial, f);
         f.presents = WATCH_PRESENTS_HID |
                      (!composite && reportsCompanion(identity) ? WATCH_PRESENTS_XINPUT : 0) |
@@ -544,6 +588,10 @@ struct FakeProvisioner : IHidMaestroProvisioner {
         return it == live.end() ? NO_SECTION.data() : it->second.inputView;
     }
     uint32_t inputSeq(uint32_t serial) const { return u32at(inputSection(serial), 0); }
+    // Whether the adapter rang the input doorbell since the last look.
+    bool inputRang(uint32_t serial) const {
+        return WaitForSingleObject(live.at(serial).inputEvent, 0) == WAIT_OBJECT_0;
+    }
     // Whether the adapter rang the companion's doorbell since the last look.
     bool companionRang(uint32_t serial) const {
         return WaitForSingleObject(live.at(serial).companionEvent, 0) == WAIT_OBJECT_0;
@@ -2018,24 +2066,24 @@ static void test_an_unverified_driver_that_serves_4_is_written_with_one_line_per
     prov.writeVersion(1, fx::pinnedDriverImage(FakeProvisioner::tagFor(1), true));
     adapter.recheckDrivers();
     adapter.recheckDrivers();
-    EXPECT_EQ(prov.log.count(LogLevel::INFO, "driver 2.1.0, a release Satellite has verified"), 1);
-    EXPECT_EQ(prov.log.count(LogLevel::WARN, "driver 2.1.0"), 0);
+    EXPECT_EQ(prov.log.count(LogLevel::INFO, "driver 2.4.3, a release Satellite has verified"), 1);
+    EXPECT_EQ(prov.log.count(LogLevel::WARN, "driver 2.4.3"), 0);
     GamepadReport rpt{};
     EXPECT(adapter.submitReport(1, rpt));
     EXPECT(adapter.isDevicePlugged(1));
 }
 
 static void test_every_verified_release_is_written_without_a_word() {
-    TEST("version: with 2.1.0 and 2.2.0 verified, a pad plugs on either and changes between "
+    TEST("version: with 2.1.0 and 2.4.3 verified, a pad plugs on either and changes between "
          "them without a line about its driver");
     FakeProvisioner prov;
     HidMaestroAdapter adapter(prov, prov.log);
     adapter.setVersionPinsForTest(
-        {parseReleaseVersion(SATELLITE_HIDMAESTRO_SDK_VERSION), {{2, 1, 0, 0}, {2, 2, 0, 0}}});
+        {parseReleaseVersion(SATELLITE_HIDMAESTRO_SDK_VERSION), {{2, 1, 0, 0}, {2, 4, 3, 0}}});
     EXPECT(adapter.ensureBusOpen());
     EXPECT(adapter.pluginDevice(1, GamepadIdentity::DS4));
     fx::VersionImage second = fx::pinnedDriverImage(FakeProvisioner::tagFor(1), false);
-    fx::putVersion(second, VERSION_DRIVER_VERSION_OFFSET, 2, 2, 0);
+    fx::putVersion(second, VERSION_DRIVER_VERSION_OFFSET, 2, 1, 0);
     prov.writeVersion(1, second);
     adapter.recheckDrivers();
     EXPECT_EQ(prov.log.count(LogLevel::WARN, "driver 2."), 0);
@@ -2053,7 +2101,7 @@ static void test_every_verified_release_is_written_without_a_word() {
               1);
     prov.writeVersion(1, second);
     adapter.recheckDrivers();
-    EXPECT_EQ(prov.log.count(LogLevel::INFO, "driver 2.2.0, a release Satellite has verified"), 1);
+    EXPECT_EQ(prov.log.count(LogLevel::INFO, "driver 2.1.0, a release Satellite has verified"), 1);
 }
 
 static void test_the_recheck_stops_every_write_to_a_pad_whose_section_changed() {
@@ -2963,6 +3011,156 @@ static void test_the_watch_handle_goes_with_the_pad() {
     EXPECT(!prov.watchSectionAlive(3));
 }
 
+static void test_signal_gate_skips_and_rings_doorbells() {
+    TEST("signal gate: skips SetEvent when driver/companion are idle, coalesces handoffs, and "
+         "rings when waiters or parked companion requests exist");
+    FakeProvisioner prov;
+    prov.withSignalSection = true;
+    HidMaestroAdapter adapter(prov, prov.log);
+    EXPECT(adapter.ensureBusOpen());
+    EXPECT(adapter.pluginDevice(1, GamepadIdentity::Xbox));
+    EXPECT(prov.signalSectionAlive(1));
+
+    // Initial neutral frame ran with caps == 0 -> both doorbells rang.
+    EXPECT(prov.inputRang(1));
+    EXPECT(prov.companionRang(1));
+
+    uint8_t* sig = prov.signalView(1);
+    storeU32(sig + SIGNAL_OFFSET_DRIVER_CAPS, SIGNAL_CAP_INPUT_WAITERS);
+    storeU32(sig + SIGNAL_OFFSET_COMPANION_CAPS, SIGNAL_CAP_COMPANION_PARKED);
+    storeU32(sig + SIGNAL_OFFSET_INPUT_WAITERS, 0U);
+    storeU32(sig + SIGNAL_OFFSET_INPUT_HANDOFF, 0U);
+    storeU32(sig + SIGNAL_OFFSET_COMPANION_PARKED, 0U);
+
+    // Driver idle + companion not parked: both SetEvents skipped, handoff stores even SeqNo 4.
+    GamepadReport rpt{};
+    rpt.wButtons = 0x1000U;
+    EXPECT(adapter.submitReport(1, rpt));
+    EXPECT_EQ(prov.inputSeq(1), (uint32_t)4);
+    EXPECT_EQ(u32at(sig, SIGNAL_OFFSET_INPUT_HANDOFF), (uint32_t)4);
+    EXPECT(!prov.inputRang(1));
+    EXPECT(!prov.companionRang(1));
+
+    // Second frame coalesces onto owed handoff 4 -> 6 with zero SetEvents.
+    rpt.wButtons = 0x2000U;
+    EXPECT(adapter.submitReport(1, rpt));
+    EXPECT_EQ(prov.inputSeq(1), (uint32_t)6);
+    EXPECT_EQ(u32at(sig, SIGNAL_OFFSET_INPUT_HANDOFF), (uint32_t)6);
+    EXPECT(!prov.inputRang(1));
+    EXPECT(!prov.companionRang(1));
+
+    // Worker takes handoff (clears to 0) and parks (InputWaiters == 1); companion parks too.
+    storeU32(sig + SIGNAL_OFFSET_INPUT_HANDOFF, 0U);
+    storeU32(sig + SIGNAL_OFFSET_INPUT_WAITERS, 1U);
+    storeU32(sig + SIGNAL_OFFSET_COMPANION_PARKED, 1U);
+    EXPECT(adapter.submitReport(1, rpt));
+    EXPECT_EQ(prov.inputSeq(1), (uint32_t)8);
+    EXPECT_EQ(u32at(sig, SIGNAL_OFFSET_INPUT_HANDOFF), (uint32_t)0);
+    EXPECT(prov.inputRang(1));
+    EXPECT(prov.companionRang(1));
+
+    // Companion not parked while driver waits: input rings, companion skipped.
+    storeU32(sig + SIGNAL_OFFSET_COMPANION_PARKED, 0U);
+    EXPECT(adapter.submitReport(1, rpt));
+    EXPECT(prov.inputRang(1));
+    EXPECT(!prov.companionRang(1));
+
+    TEST("signal gate: signal handle is closed on unplug and closeBus");
+    EXPECT(adapter.unplugDevice(1));
+    EXPECT(!prov.signalSectionAlive(1));
+    EXPECT(adapter.pluginDevice(2, GamepadIdentity::DS4));
+    EXPECT(prov.signalSectionAlive(2));
+    adapter.closeBus();
+    EXPECT(!prov.signalSectionAlive(2));
+}
+
+static void test_signal_gate_fallback_without_section_or_invalid_layout() {
+    TEST("signal gate: absent signal section falls back to unconditional SetEvent");
+    {
+        FakeProvisioner prov;
+        prov.withSignalSection = false;
+        HidMaestroAdapter adapter(prov, prov.log);
+        EXPECT(adapter.ensureBusOpen());
+        EXPECT(adapter.pluginDevice(1, GamepadIdentity::Xbox));
+        EXPECT(prov.inputRang(1));
+        EXPECT(prov.companionRang(1));
+        EXPECT(adapter.submitReport(1, GamepadReport{}));
+        EXPECT(prov.inputRang(1));
+        EXPECT(prov.companionRang(1));
+    }
+
+    TEST("signal gate: invalid LayoutVersion unmaps signal section and falls back to SetEvent");
+    {
+        FakeProvisioner prov;
+        prov.withSignalSection = true;
+        prov.signalLayout = 99;
+        HidMaestroAdapter adapter(prov, prov.log);
+        EXPECT(adapter.ensureBusOpen());
+        EXPECT(adapter.pluginDevice(1, GamepadIdentity::Xbox));
+        // Even with driver/companion caps set in the fake's own mapping, the
+        // adapter rejected layout 99 and rings unconditionally.
+        uint8_t* sig = prov.signalView(1);
+        storeU32(sig + SIGNAL_OFFSET_DRIVER_CAPS, SIGNAL_CAP_INPUT_WAITERS);
+        storeU32(sig + SIGNAL_OFFSET_COMPANION_CAPS, SIGNAL_CAP_COMPANION_PARKED);
+        EXPECT(prov.inputRang(1));
+        EXPECT(prov.companionRang(1));
+        EXPECT(adapter.submitReport(1, GamepadReport{}));
+        EXPECT(prov.inputRang(1));
+        EXPECT(prov.companionRang(1));
+    }
+}
+
+static void test_driver_version_observed_and_slot_released() {
+    TEST("provisioner hooks: onDriverVersionObserved fires once at plug and on change, "
+         "onSlotReleased fires on unplug, discard, and closeBus");
+    FakeProvisioner prov;
+    HidMaestroAdapter adapter(prov, prov.log, audioOn());
+    EXPECT(adapter.ensureBusOpen());
+    EXPECT(adapter.pluginDevice(1, GamepadIdentity::Xbox));
+    EXPECT_EQ(prov.observedDrivers.size(), (size_t)1);
+    if (prov.observedDrivers.size() == 1) {
+        EXPECT_EQ(prov.observedDrivers[0].first, (uint32_t)1);
+        EXPECT_EQ(prov.observedDrivers[0].second, std::string("2.4.3"));
+    }
+
+    // Repeated rechecks with the same driver produce no duplicate notifications.
+    adapter.recheckDrivers();
+    adapter.recheckDrivers();
+    EXPECT_EQ(prov.observedDrivers.size(), (size_t)1);
+
+    // Changing the running driver in the version section notifies once with the new release.
+    fx::VersionImage changed = fx::pinnedDriverImage(FakeProvisioner::tagFor(1), true);
+    fx::putVersion(changed, VERSION_DRIVER_VERSION_OFFSET, 2, 1, 0);
+    prov.writeVersion(1, changed);
+    adapter.recheckDrivers();
+    adapter.recheckDrivers();
+    EXPECT_EQ(prov.observedDrivers.size(), (size_t)2);
+    if (prov.observedDrivers.size() == 2) {
+        EXPECT_EQ(prov.observedDrivers[1].first, (uint32_t)1);
+        EXPECT_EQ(prov.observedDrivers[1].second, std::string("2.1.0"));
+    }
+
+    // USB/IP composite has no UMDF2 driver half (0.0.0) and must not report one.
+    EXPECT(adapter.pluginDevice(2, GamepadIdentity::DualSense));
+    EXPECT(adapter.hasSpeakerEndpoint(2));
+    EXPECT_EQ(prov.observedDrivers.size(), (size_t)2);
+
+    // A refused plug releases its slot via discardSlot without observing a driver.
+    prov.editVersion = [](fx::VersionImage& image) {
+        fx::putU64(image, VERSION_IDENTITY_TAG_OFFSET, FOREIGN_TAG);
+    };
+    EXPECT(!adapter.pluginDevice(3, GamepadIdentity::Xbox));
+    prov.editVersion = nullptr;
+    EXPECT_EQ(prov.observedDrivers.size(), (size_t)2);
+    EXPECT(prov.releasedSlots == std::vector<uint32_t>({3}));
+
+    // Unplug releases serial 1; closeBus releases serial 2.
+    EXPECT(adapter.unplugDevice(1));
+    EXPECT(prov.releasedSlots == std::vector<uint32_t>({3, 1}));
+    adapter.closeBus();
+    EXPECT(prov.releasedSlots == std::vector<uint32_t>({3, 1, 2}));
+}
+
 int main() {
     return satellite::test::runMain("hidmaestro_adapter", [] {
         test_probe_a_read_only_duplicate_refuses_a_write_view();
@@ -3047,5 +3245,8 @@ int main() {
         test_a_disable_waits_for_a_busy_pad();
         test_no_frame_follows_a_disable_under_a_racing_writer();
         test_the_watch_handle_goes_with_the_pad();
+        test_signal_gate_skips_and_rings_doorbells();
+        test_signal_gate_fallback_without_section_or_invalid_layout();
+        test_driver_version_observed_and_slot_released();
     });
 }

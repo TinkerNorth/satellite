@@ -307,8 +307,8 @@ already read from `/api/server/capabilities`. Not a wire change: nothing on UDP 
 {
   "format": "satellite-connection-diagnostics.v1",
   "satellite": { "version": "2.3.0", "platform": "windows", "protocol": [1, 5], "uptimeS": 3600 },
-  "backends": [ { "id": "hidmaestro", "available": true, "driver": "2.1.0.1716",
-                  "bundled": "2.1.0.1716", "preferred": true, "lifecycle": "supported" } ],
+  "backends": [ { "id": "hidmaestro", "available": true, "driver": "2.4.3.2031",
+                  "bundled": "2.4.3.2031", "preferred": true, "lifecycle": "supported" } ],
   "controllers": [ {
     "ctrlIdx": 0, "requestedType": "dualsense", "appliedType": "dualsense",
     "backend": "hidmaestro", "composite": true, "pluggedIn": true,
@@ -397,8 +397,8 @@ caller's own session.
       ] },
     { "id": "hidmaestro", "vendor": "hifihedgehog", "displayName": "HIDMaestro",
       "kernelMode": false, "audio": true, "available": true, "errorCode": null,
-      "lifecycle": "supported", "eolDate": null, "driverVersion": "2.1.0.1716",
-      "bundledVersion": "2.1.0.1716", "versionState": "current", "restartPending": false,
+      "lifecycle": "supported", "eolDate": null, "driverVersion": "2.4.3.2031",
+      "bundledVersion": "2.4.3.2031", "versionState": "current", "restartPending": false,
       "controllers": [
         { "type": 0, "name": "xbox", "latency": "medium", "latencyRank": 2,
           "motion": false, "touchpad": false, "lightbar": false, "motionRequires": null,
@@ -498,7 +498,7 @@ this on its bus device node); it is false everywhere else. On Windows `driverVer
 the `ViGEmBus.sys` file version for `vigem` and the driver-store INF `DriverVer` for
 `hidmaestro`, and `bundledVersion` is pinned to match on both. Each driver's release
 carries a different number than the driver inside it (ViGEmBus 1.22.0 ships
-`ViGEmBus.sys` 1.21.442.0; HIDMaestro SDK 2.1.0 ships INF 2.1.0.1716), so the pin is
+`ViGEmBus.sys` 1.21.442.0; HIDMaestro SDK 2.4.3 ships INF 2.4.3.2031), so the pin is
 the inner one: it is what Device Manager shows, what a bumped pin changes, and the
 only number `versionState` can compare against without lying.
 
