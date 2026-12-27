@@ -363,8 +363,9 @@ static void test_signal_gate_branches() {
 }
 
 static void test_signal_gate_multithreaded_stress() {
-    TEST("evaluateSignalGate — 50k frames with simulated driver worker: 0 lost wakeups, >50% "
-         "SetEvent skip rate");
+    TEST("evaluateSignalGate — 50k frames with simulated driver worker: 0 lost wakeups and "
+         "deterministic active-burst SetEvent elimination");
+    constexpr uint32_t BURST_FRAMES = 2000U;
     constexpr uint32_t TOTAL_FRAMES = 50000U;
     constexpr uint32_t FINAL_SEQ = TOTAL_FRAMES * 2U;
 
@@ -390,6 +391,8 @@ static void test_signal_gate_multithreaded_stress() {
     std::atomic<bool> workerBadSeq{false};
     std::atomic<uint64_t> workerWakes{0ULL};
     std::atomic<uint64_t> workerHandoffs{0ULL};
+    std::atomic<bool> holdWorkerActive{true};
+    std::atomic<bool> workerInWork{false};
 
     // Mirrors HIDMaestro driver/driver.c:2650-2670 verbatim:
     // InterlockedIncrement(InputWaiters) -> TakeHandoff(InputHandoff) ->
@@ -437,28 +440,38 @@ static void test_signal_gate_multithreaded_stress() {
                 lastSeq = seen;
                 workerObservedSeq.store(lastSeq, std::memory_order_release);
             }
-            // Simulate real UMDF2 HID read-request completion work while
-            // InputWaiters == 0 so incoming burst frames exercise the
-            // handoff/coalesce fast path instead of spinning back into wait
-            // before the next frame arrives.
-            const auto workUntil = std::chrono::steady_clock::now() + std::chrono::microseconds(20);
-            while (std::chrono::steady_clock::now() < workUntil) { std::this_thread::yield(); }
+            if (holdWorkerActive.load(std::memory_order_acquire)) {
+                workerInWork.store(true, std::memory_order_release);
+                while (holdWorkerActive.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                workerInWork.store(false, std::memory_order_release);
+            }
         }
     });
 
     uint64_t signaled = 0ULL;
     uint64_t skipped = 0ULL;
+    uint64_t burstSkipped = 0ULL;
     bool writeFailed = false;
     uint8_t report[4]{};
-    // 25 bursts of 2,000 frames separated by 1 ms idle pauses: bursts exercise
-    // lock-free handoff/coalescing while the worker is active (InputWaiters == 0),
-    // and pauses let the worker re-park (InputWaiters == 1) to exercise SetEvent wakeups.
-    for (uint32_t i = 1U; i <= TOTAL_FRAMES; ++i) {
-        storeU32(report, i);
+
+    // Wait for the worker to park (InputWaiters == 1) so frame 1 wakes it
+    // through the event path and enters the active work window.
+    auto waiters = std::atomic_ref<int32_t>(
+        *reinterpret_cast<int32_t*>(signalSec.data() + SIGNAL_OFFSET_INPUT_WAITERS));
+    const auto parkDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (waiters.load(std::memory_order_acquire) == 0 &&
+           std::chrono::steady_clock::now() < parkDeadline) {
+        std::this_thread::yield();
+    }
+
+    auto submitOne = [&](uint32_t frameNo, bool inDeterministicBurst) {
+        storeU32(report, frameNo);
         uint32_t seq = 0U;
         if (!writeInputFrame(inputSec.data(), report, sizeof(report), nullptr, &seq)) {
             writeFailed = true;
-            break;
+            return;
         }
         const SignalDecision d = evaluateSignalGate(signalSec.data(), seq, true, false);
         if (d.ringInput) {
@@ -466,7 +479,35 @@ static void test_signal_gate_multithreaded_stress() {
             ++signaled;
         } else {
             ++skipped;
+            if (inDeterministicBurst) ++burstSkipped;
         }
+    };
+
+    // Frame 1 wakes the parked worker into its active work window.
+    submitOne(1U, false);
+    const auto workDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!workerInWork.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < workDeadline) {
+        std::this_thread::yield();
+    }
+    EXPECT(workerInWork.load(std::memory_order_acquire));
+
+    // Phase 1: deterministic burst while worker is active (InputWaiters == 0).
+    // Every frame must hand off / coalesce in userspace with zero SetEvent calls.
+    for (uint32_t i = 2U; i <= BURST_FRAMES + 1U && !writeFailed; ++i) { submitOne(i, true); }
+    holdWorkerActive.store(false, std::memory_order_release);
+
+    const uint32_t burstFinalSeq = (BURST_FRAMES + 1U) * 2U;
+    const auto burstDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (workerObservedSeq.load(std::memory_order_acquire) < burstFinalSeq &&
+           std::chrono::steady_clock::now() < burstDeadline) {
+        std::this_thread::yield();
+    }
+
+    // Phase 2: free-running concurrent stress across the remaining frames with
+    // periodic idle pauses so both handoff and event-wake races are hammered.
+    for (uint32_t i = BURST_FRAMES + 2U; i <= TOTAL_FRAMES && !writeFailed; ++i) {
+        submitOne(i, false);
         if ((i % 2000U) == 0U) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
     }
 
@@ -487,7 +528,8 @@ static void test_signal_gate_multithreaded_stress() {
     EXPECT(!writeFailed);
     EXPECT_EQ(finalObserved, FINAL_SEQ);
     EXPECT(!workerBadSeq.load(std::memory_order_acquire));
-    EXPECT(skipped > TOTAL_FRAMES / 2U);
+    EXPECT_EQ(burstSkipped, static_cast<uint64_t>(BURST_FRAMES));
+    EXPECT(skipped >= static_cast<uint64_t>(BURST_FRAMES));
     EXPECT(signaled > 0ULL);
     EXPECT(workerHandoffs.load(std::memory_order_relaxed) > 0ULL);
 }
