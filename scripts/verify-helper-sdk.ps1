@@ -27,12 +27,16 @@
 
 .PARAMETER VersionHeader
     satellite.exe's version-section header. Defaults to <repo>/src/core/hidmaestro_version.h.
+
+.PARAMETER WireHeader
+    satellite.exe's wire/signal-gate header. Defaults to <repo>/src/platform/windows/hidmaestro_wire.h.
 #>
 [CmdletBinding()]
 param(
     [string]$Helper = '',
     [string]$PinsHeader = '',
-    [string]$VersionHeader = ''
+    [string]$VersionHeader = '',
+    [string]$WireHeader = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -44,12 +48,13 @@ if (-not $Helper) {
 }
 if (-not $PinsHeader) { $PinsHeader = Join-Path $RepoRoot 'src\platform\windows\driver_pins.h' }
 if (-not $VersionHeader) { $VersionHeader = Join-Path $RepoRoot 'src\core\hidmaestro_version.h' }
+if (-not $WireHeader) { $WireHeader = Join-Path $RepoRoot 'src\platform\windows\hidmaestro_wire.h' }
 if (-not (Test-Path $Helper)) { throw "$Helper not found; run dotnet publish helper/hidmaestro first" }
 
 $SdkPin = (Get-DriverPins $PinsHeader)[$HmSdkVersionPin]
-& $Helper check-sdk --pins-header $PinsHeader --version-header $VersionHeader
+& $Helper check-sdk --pins-header $PinsHeader --version-header $VersionHeader --wire-header $WireHeader
 if ($LASTEXITCODE -ne 0) { throw "$Helper check-sdk exited $LASTEXITCODE" }
-Write-Host "[OK]   IdentityTags is the pinned SDK's DeviceIdentity, the SDK writes SDK $SdkPin into a version section laid out as $VersionHeader says, the driver it installs is a verified release, and the helper reads companions and the timeout scale as the SDK does"
+Write-Host "[OK]   IdentityTags is the pinned SDK's DeviceIdentity, the SDK writes SDK $SdkPin into a version section laid out as $VersionHeader says, signal-gate constants match $WireHeader, the driver it installs is a verified release, and the helper reads companions, devnodes, and the timeout scale as the SDK does"
 
 $Lines = @(& $Helper sdk-version)
 if ($LASTEXITCODE -ne 0) { throw "$Helper sdk-version exited $LASTEXITCODE" }

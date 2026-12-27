@@ -56,9 +56,9 @@ prompt, or a non-blocking warning that surfaces on the final wizard page.
 ### HIDMaestro
 
 - Component: hifihedgehog/HIDMaestro SDK release
-- Upstream: https://github.com/hifihedgehog/HIDMaestro/releases/tag/v2.3.0
-- Pinned-version: `v2.3.0`
-- Filename: `HIDMaestro-v2.3.0.zip`
+- Upstream: https://github.com/hifihedgehog/HIDMaestro/releases/tag/v2.4.3
+- Pinned-version: `v2.4.3`
+- Filename: `HIDMaestro-v2.4.3.zip`
 - SHA-256: see `SHA256SUMS`
 - License: MIT
 - EOL: no. Actively maintained; bump deliberately, re-verifying the
@@ -68,10 +68,10 @@ prompt, or a non-blocking warning that surfaces on the final wizard page.
 ### HIDMaestro catalog profile `dualsense`
 
 - Component: hifihedgehog/HIDMaestro `profiles/sony/dualsense.json`
-- Upstream: https://github.com/hifihedgehog/HIDMaestro/blob/v2.3.0/profiles/sony/dualsense.json
-- Pinned-version: `v2.3.0` (the same tag as the SDK zip; `fetch-redist.ps1`
+- Upstream: https://github.com/hifihedgehog/HIDMaestro/blob/v2.4.3/profiles/sony/dualsense.json
+- Pinned-version: `v2.4.3` (the same tag as the SDK zip; `fetch-redist.ps1`
   refuses a file named for another release)
-- Filename: `HIDMaestro-v2.3.0-dualsense.json`
+- Filename: `HIDMaestro-v2.4.3-dualsense.json`
 - SHA-256: see `SHA256SUMS`
 - License: MIT
 - EOL: no. The text the SDK zip embeds; the helper cuts
@@ -80,10 +80,10 @@ prompt, or a non-blocking warning that surfaces on the final wizard page.
 ### HIDMaestro catalog profile `dualsense-composite`
 
 - Component: hifihedgehog/HIDMaestro `profiles/sony/dualsense-composite.json`
-- Upstream: https://github.com/hifihedgehog/HIDMaestro/blob/v2.3.0/profiles/sony/dualsense-composite.json
-- Pinned-version: `v2.3.0` (the same tag as the SDK zip; `fetch-redist.ps1`
+- Upstream: https://github.com/hifihedgehog/HIDMaestro/blob/v2.4.3/profiles/sony/dualsense-composite.json
+- Pinned-version: `v2.4.3` (the same tag as the SDK zip; `fetch-redist.ps1`
   refuses a file named for another release)
-- Filename: `HIDMaestro-v2.3.0-dualsense-composite.json`
+- Filename: `HIDMaestro-v2.4.3-dualsense-composite.json`
 - SHA-256: see `SHA256SUMS`
 - License: MIT
 - EOL: no. The text the SDK zip embeds; the helper cuts
@@ -92,10 +92,10 @@ prompt, or a non-blocking warning that surfaces on the final wizard page.
 ### HIDMaestro catalog profile `dualsense-edge`
 
 - Component: hifihedgehog/HIDMaestro `profiles/sony/dualsense-edge.json`
-- Upstream: https://github.com/hifihedgehog/HIDMaestro/blob/v2.3.0/profiles/sony/dualsense-edge.json
-- Pinned-version: `v2.3.0` (the same tag as the SDK zip; `fetch-redist.ps1`
+- Upstream: https://github.com/hifihedgehog/HIDMaestro/blob/v2.4.3/profiles/sony/dualsense-edge.json
+- Pinned-version: `v2.4.3` (the same tag as the SDK zip; `fetch-redist.ps1`
   refuses a file named for another release)
-- Filename: `HIDMaestro-v2.3.0-dualsense-edge.json`
+- Filename: `HIDMaestro-v2.4.3-dualsense-edge.json`
 - SHA-256: see `SHA256SUMS`
 - License: MIT
 - EOL: no. The text the SDK zip embeds; the helper cuts
@@ -104,10 +104,10 @@ prompt, or a non-blocking warning that surfaces on the final wizard page.
 ### HIDMaestro catalog profile `dualsense-edge-composite`
 
 - Component: hifihedgehog/HIDMaestro `profiles/sony/dualsense-edge-composite.json`
-- Upstream: https://github.com/hifihedgehog/HIDMaestro/blob/v2.3.0/profiles/sony/dualsense-edge-composite.json
-- Pinned-version: `v2.3.0` (the same tag as the SDK zip; `fetch-redist.ps1`
+- Upstream: https://github.com/hifihedgehog/HIDMaestro/blob/v2.4.3/profiles/sony/dualsense-edge-composite.json
+- Pinned-version: `v2.4.3` (the same tag as the SDK zip; `fetch-redist.ps1`
   refuses a file named for another release)
-- Filename: `HIDMaestro-v2.3.0-dualsense-edge-composite.json`
+- Filename: `HIDMaestro-v2.4.3-dualsense-edge-composite.json`
 - SHA-256: see `SHA256SUMS`
 - License: MIT
 - EOL: no. The text the SDK zip embeds; the helper cuts
@@ -116,10 +116,10 @@ prompt, or a non-blocking warning that surfaces on the final wizard page.
 ### HIDMaestro catalog profile `dualshock-4-v2`
 
 - Component: hifihedgehog/HIDMaestro `profiles/sony/dualshock-4-v2.json`
-- Upstream: https://github.com/hifihedgehog/HIDMaestro/blob/v2.3.0/profiles/sony/dualshock-4-v2.json
-- Pinned-version: `v2.3.0` (the same tag as the SDK zip; `fetch-redist.ps1`
+- Upstream: https://github.com/hifihedgehog/HIDMaestro/blob/v2.4.3/profiles/sony/dualshock-4-v2.json
+- Pinned-version: `v2.4.3` (the same tag as the SDK zip; `fetch-redist.ps1`
   refuses a file named for another release)
-- Filename: `HIDMaestro-v2.3.0-dualshock-4-v2.json`
+- Filename: `HIDMaestro-v2.4.3-dualshock-4-v2.json`
 - SHA-256: see `SHA256SUMS`
 - License: MIT
 - EOL: no. The text the SDK zip embeds; the helper cuts
@@ -128,10 +128,10 @@ prompt, or a non-blocking warning that surfaces on the final wizard page.
 ### HIDMaestro catalog profile `dualshock-4-v2-composite`
 
 - Component: hifihedgehog/HIDMaestro `profiles/sony/dualshock-4-v2-composite.json`
-- Upstream: https://github.com/hifihedgehog/HIDMaestro/blob/v2.3.0/profiles/sony/dualshock-4-v2-composite.json
-- Pinned-version: `v2.3.0` (the same tag as the SDK zip; `fetch-redist.ps1`
+- Upstream: https://github.com/hifihedgehog/HIDMaestro/blob/v2.4.3/profiles/sony/dualshock-4-v2-composite.json
+- Pinned-version: `v2.4.3` (the same tag as the SDK zip; `fetch-redist.ps1`
   refuses a file named for another release)
-- Filename: `HIDMaestro-v2.3.0-dualshock-4-v2-composite.json`
+- Filename: `HIDMaestro-v2.4.3-dualshock-4-v2-composite.json`
 - SHA-256: see `SHA256SUMS`
 - License: MIT
 - EOL: no. The text the SDK zip embeds; the helper cuts
@@ -140,10 +140,10 @@ prompt, or a non-blocking warning that surfaces on the final wizard page.
 ### HIDMaestro catalog profile `switch-pro`
 
 - Component: hifihedgehog/HIDMaestro `profiles/nintendo/switch-pro.json`
-- Upstream: https://github.com/hifihedgehog/HIDMaestro/blob/v2.3.0/profiles/nintendo/switch-pro.json
-- Pinned-version: `v2.3.0` (the same tag as the SDK zip; `fetch-redist.ps1`
+- Upstream: https://github.com/hifihedgehog/HIDMaestro/blob/v2.4.3/profiles/nintendo/switch-pro.json
+- Pinned-version: `v2.4.3` (the same tag as the SDK zip; `fetch-redist.ps1`
   refuses a file named for another release)
-- Filename: `HIDMaestro-v2.3.0-switch-pro.json`
+- Filename: `HIDMaestro-v2.4.3-switch-pro.json`
 - SHA-256: see `SHA256SUMS`
 - License: MIT
 - EOL: no. The text the SDK zip embeds; the helper cuts
@@ -204,9 +204,9 @@ files at the SDK's tag, `profiles/<vendor>/<id>.json`, which
 `redist/hidmaestro/profiles/`, and each differs from its file only in its
 `id`, its `notes` and one edit; the helper's tests hold every copy to its
 pinned file. The SDK embeds the repository's `profiles/` folder as it is
-(`HIDMaestro.Core.csproj` at v2.3.0), so a file at the tag is the text the
+(`HIDMaestro.Core.csproj` at v2.4.3), so a file at the tag is the text the
 SDK runs, and each of the seven is byte-identical to the resource the
-2.3.0 zip's `HIDMaestro.Core.dll` carries. Every publish checks that this
+2.4.3 zip's `HIDMaestro.Core.dll` carries. Every publish checks that this
 still holds: `export-profiles` reads the profile `HIDMaestro.Core.dll`
 embeds for each copy (`HIDMaestro.Profiles.<dir>\<id>.json`) and cuts no
 copy when a staged file is not that profile as parsed JSON (line endings
@@ -252,12 +252,17 @@ again after it selects simple mode, that it refuses a 47-byte block and
 keeps streaming after a 48-byte one, that the Sony copies answer their
 calibration and pairing feature reports through the UMDF2 driver, and that
 every section name the helper opens is one the SDK lists for the
-controller's transport index.
+controller's transport index. On UMDF2 native-write pads, Satellite also
+maps `Global\HIDMaestroSignal<N>` read-write for the lock-free signal gate.
 
 `HIDMaestro.Core.dll` also embeds a **second, kernel-mode** driver payload:
 usbip-win2 0.9.8.1's host-controller driver package (x64 and ARM64, each
 verified against the upstream release hash at build time and again before
-it is used), the WHLK-certified USB transport. Since HIDMaestro 2.0.1 the
+it is used), the WHLK-certified USB transport. Since HIDMaestro 2.4.0,
+`HIDMaestro.Core.dll` also embeds `usbip2_filter.sys`
+(`HIDMaestroUsbipFilter`, scoped only to HIDMaestro's own USB/IP root hub,
+never touching physical USB 3 root hubs) so `usbaudio.sys` drains USB/IP
+controller audio in steady 10 ms periods instead of alternating 20 ms pairs. Since HIDMaestro 2.0.1 the
 SDK installs that host controller from its own package and never runs
 usbip-win2's installer, so no USB root hub restarts; a host controller an
 earlier release put on 0.9.7.5 or 0.9.7.7 is moved to 0.9.8.1 in place in a
@@ -316,8 +321,8 @@ and the transport index can be observed.
 Either bump also updates `src/platform/windows/driver_pins.h`, which is what
 the dashboard's driver banner compares the installed drivers against
 (`versionState` in `/api/backend/status`). `version-consistency.yml` fails if
-the `ViGEmBusVersion` / `ViGEmBusDriverVersion` / `HmVersion` defines in
-`installer.iss` drift from it.
+the `ViGEmBusVersion` / `ViGEmBusDriverVersion` / `HmVersion` /
+`HmDriverVersion` defines in `installer.iss` drift from it.
 
 Both drivers are versioned separately from the release that carries them, so
 each has two pins: the release/installer version, and the driver binary's own
@@ -333,8 +338,8 @@ the number back:
 ```
 
 and put that value in `SATELLITE_VIGEMBUS_BUNDLED_DRIVER_VERSION`. For
-HIDMaestro (2.3.0 embeds driver `2.1.0.1716`, the 2.1.0 release's; the two other `DriverVer`
-lines in the assembly belong to the embedded usbip-win2 INFs),
+HIDMaestro (2.4.3 embeds driver `2.4.3.2031`; the other `DriverVer`
+lines in the assembly belong to the embedded `hidmaestro_xusb` and usbip-win2 INFs),
 `scripts/fetch-redist.ps1` reads the `hidmaestro.inf` `DriverVer` out of
 the staged assembly, prints it, and fails when
 `SATELLITE_HIDMAESTRO_BUNDLED_DRIVER_VERSION` or

@@ -12,8 +12,13 @@
 #include "../src/platform/windows/hidmaestro_wire.h"
 
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace satellite::hidmaestro;
@@ -58,6 +63,25 @@ static void test_layout_offsets() {
     EXPECT_EQ(OUTPUT_SLOT_REPORT_ID_OFFSET, (size_t)5);
     EXPECT_EQ(OUTPUT_SLOT_SIZE_OFFSET, (size_t)6);
     EXPECT_EQ(OUTPUT_SLOT_DATA_OFFSET, (size_t)8);
+
+    TEST("signal gate offsets match the driver contract");
+    EXPECT_EQ(SIGNAL_SECTION_SIZE, (size_t)256);
+    EXPECT_EQ(SIGNAL_LAYOUT, (int32_t)1);
+    EXPECT_EQ(SIGNAL_OFFSET_LAYOUT, (size_t)0);
+    EXPECT_EQ(SIGNAL_OFFSET_DRIVER_CAPS, (size_t)4);
+    EXPECT_EQ(SIGNAL_OFFSET_COMPANION_CAPS, (size_t)8);
+    EXPECT_EQ(SIGNAL_OFFSET_INPUT_WAITERS, (size_t)64);
+    EXPECT_EQ(SIGNAL_OFFSET_INPUT_HANDOFF, (size_t)68);
+    EXPECT_EQ(SIGNAL_OFFSET_COMPANION_PARKED, (size_t)128);
+    EXPECT_EQ(SIGNAL_CAP_INPUT_WAITERS, (uint32_t)1);
+    EXPECT_EQ(SIGNAL_CAP_COMPANION_PARKED, (uint32_t)1);
+    static_assert(SIGNAL_OFFSET_LAYOUT % alignof(int32_t) == 0);
+    static_assert(SIGNAL_OFFSET_DRIVER_CAPS % alignof(uint32_t) == 0);
+    static_assert(SIGNAL_OFFSET_COMPANION_CAPS % alignof(uint32_t) == 0);
+    static_assert(SIGNAL_OFFSET_INPUT_WAITERS % alignof(int32_t) == 0);
+    static_assert(SIGNAL_OFFSET_INPUT_HANDOFF % alignof(int32_t) == 0);
+    static_assert(SIGNAL_OFFSET_COMPANION_PARKED % alignof(int32_t) == 0);
+    static_assert(SIGNAL_OFFSET_COMPANION_PARKED + sizeof(int32_t) <= SIGNAL_SECTION_SIZE);
 }
 
 static void test_legacy_frame_seqlock_and_payload() {
@@ -157,6 +181,359 @@ static void test_zero_length_frame() {
     EXPECT_EQ(readSeqNo(sec.data()), (uint32_t)2);
 }
 
+static void test_seqno_wrap_and_out_param() {
+    TEST("NextEvenSeq wraps 0xFFFFFFFE -> 2 and never publishes 0");
+    alignas(4) std::array<uint8_t, INPUT_SECTION_SIZE> sec{};
+    const uint8_t report[] = {0x11, 0x22};
+    uint32_t seq = 99U;
+
+    EXPECT(writeInputFrame(sec.data(), report, sizeof(report), nullptr, &seq));
+    EXPECT_EQ(seq, (uint32_t)2);
+    EXPECT_EQ(readSeqNo(sec.data()), (uint32_t)2);
+
+    storeU32(sec.data() + INPUT_SEQNO_OFFSET, 0xFFFFFFFEU);
+    EXPECT(writeInputFrame(sec.data(), report, sizeof(report), nullptr, &seq));
+    EXPECT_EQ(seq, (uint32_t)2);
+    EXPECT_EQ(readSeqNo(sec.data()), (uint32_t)2);
+
+    storeU32(sec.data() + INPUT_SEQNO_OFFSET, 0xFFFFFFFEU);
+    EXPECT(writeExtendedInputFrame(sec.data(), report, sizeof(report), &seq));
+    EXPECT_EQ(seq, (uint32_t)2);
+    EXPECT_EQ(readSeqNo(sec.data()), (uint32_t)2);
+
+    // Recovery from an odd counter left by a crashed prior writer.
+    storeU32(sec.data() + INPUT_SEQNO_OFFSET, 0xFFFFFFFFU);
+    EXPECT(writeInputFrame(sec.data(), report, sizeof(report), nullptr, &seq));
+    EXPECT_EQ(seq, (uint32_t)2);
+    EXPECT_EQ(readSeqNo(sec.data()), (uint32_t)2);
+
+    storeU32(sec.data() + INPUT_SEQNO_OFFSET, 1U);
+    EXPECT(writeInputFrame(sec.data(), report, sizeof(report), nullptr, &seq));
+    EXPECT_EQ(seq, (uint32_t)4);
+
+    // Oversized frame does not overwrite outSeqNo.
+    std::array<uint8_t, INPUT_DATA_CAPACITY + 1> big{};
+    EXPECT(
+        !writeInputFrame(sec.data(), big.data(), static_cast<uint16_t>(big.size()), nullptr, &seq));
+    EXPECT_EQ(seq, (uint32_t)4);
+}
+
+static int32_t i32at(const uint8_t* sec, size_t off) {
+    int32_t v = 0;
+    std::memcpy(&v, sec + off, sizeof(v));
+    return v;
+}
+
+static void storeI32(uint8_t* sec, size_t off, int32_t v) { std::memcpy(sec + off, &v, sizeof(v)); }
+
+static void test_signal_section_validation() {
+    TEST("isValidSignalSection — checks non-null, 4-byte alignment, and layout == 1");
+    EXPECT(!isValidSignalSection(nullptr));
+
+    alignas(4) std::array<uint8_t, SIGNAL_SECTION_SIZE + 4> buf{};
+    EXPECT(!isValidSignalSection(buf.data())); // layout == 0
+
+    storeI32(buf.data(), SIGNAL_OFFSET_LAYOUT, SIGNAL_LAYOUT);
+    EXPECT(isValidSignalSection(buf.data()));
+
+    storeI32(buf.data(), SIGNAL_OFFSET_LAYOUT, 2);
+    EXPECT(!isValidSignalSection(buf.data()));
+
+    // Misaligned pointer carrying layout == 1 must be rejected cleanly.
+    storeI32(buf.data() + 1, SIGNAL_OFFSET_LAYOUT, SIGNAL_LAYOUT);
+    EXPECT(!isValidSignalSection(buf.data() + 1));
+}
+
+static void test_signal_gate_branches() {
+    TEST("evaluateSignalGate — fallbacks for no events, null/misaligned view, invalid seqNo");
+    {
+        const SignalDecision none = evaluateSignalGate(nullptr, 2U, false, false);
+        EXPECT(!none.ringInput && !none.ringCompanion);
+
+        const SignalDecision nullView = evaluateSignalGate(nullptr, 2U, true, true);
+        EXPECT(nullView.ringInput && nullView.ringCompanion);
+
+        alignas(4) std::array<uint8_t, SIGNAL_SECTION_SIZE + 4> buf{};
+        storeI32(buf.data(), SIGNAL_OFFSET_LAYOUT, SIGNAL_LAYOUT);
+        storeU32(buf.data() + SIGNAL_OFFSET_DRIVER_CAPS, SIGNAL_CAP_INPUT_WAITERS);
+        storeU32(buf.data() + SIGNAL_OFFSET_COMPANION_CAPS, SIGNAL_CAP_COMPANION_PARKED);
+
+        const SignalDecision misaligned = evaluateSignalGate(buf.data() + 1, 2U, true, true);
+        EXPECT(misaligned.ringInput && misaligned.ringCompanion);
+
+        const SignalDecision zeroSeq = evaluateSignalGate(buf.data(), 0U, true, true);
+        EXPECT(zeroSeq.ringInput && zeroSeq.ringCompanion);
+
+        const SignalDecision oddSeq = evaluateSignalGate(buf.data(), 3U, true, true);
+        EXPECT(oddSeq.ringInput && oddSeq.ringCompanion);
+    }
+
+    TEST("evaluateSignalGate — without driver/companion caps, rings unconditionally");
+    {
+        alignas(4) std::array<uint8_t, SIGNAL_SECTION_SIZE> sig{};
+        storeI32(sig.data(), SIGNAL_OFFSET_LAYOUT, SIGNAL_LAYOUT);
+        const SignalDecision d = evaluateSignalGate(sig.data(), 2U, true, true);
+        EXPECT(d.ringInput);
+        EXPECT(d.ringCompanion);
+        EXPECT_EQ(i32at(sig.data(), SIGNAL_OFFSET_INPUT_HANDOFF), 0);
+    }
+
+    TEST("evaluateSignalGate — idle driver (InputWaiters==0) hands off and skips SetEvent");
+    {
+        alignas(4) std::array<uint8_t, SIGNAL_SECTION_SIZE> sig{};
+        storeI32(sig.data(), SIGNAL_OFFSET_LAYOUT, SIGNAL_LAYOUT);
+        storeU32(sig.data() + SIGNAL_OFFSET_DRIVER_CAPS, SIGNAL_CAP_INPUT_WAITERS);
+        storeU32(sig.data() + SIGNAL_OFFSET_COMPANION_CAPS, SIGNAL_CAP_COMPANION_PARKED);
+
+        const SignalDecision first = evaluateSignalGate(sig.data(), 2U, true, true);
+        EXPECT(!first.ringInput);
+        EXPECT(!first.ringCompanion);
+        EXPECT_EQ(i32at(sig.data(), SIGNAL_OFFSET_INPUT_HANDOFF), 2);
+
+        // Coalesces onto owed even handoff even if a worker increments InputWaiters.
+        storeI32(sig.data(), SIGNAL_OFFSET_INPUT_WAITERS, 1);
+        const SignalDecision coalesced = evaluateSignalGate(sig.data(), 4U, true, false);
+        EXPECT(!coalesced.ringInput);
+        EXPECT(!coalesced.ringCompanion);
+        EXPECT_EQ(i32at(sig.data(), SIGNAL_OFFSET_INPUT_HANDOFF), 4);
+    }
+
+    TEST("evaluateSignalGate — waiting driver (InputWaiters>0, no handoff) rings SetEvent");
+    {
+        alignas(4) std::array<uint8_t, SIGNAL_SECTION_SIZE> sig{};
+        storeI32(sig.data(), SIGNAL_OFFSET_LAYOUT, SIGNAL_LAYOUT);
+        storeU32(sig.data() + SIGNAL_OFFSET_DRIVER_CAPS, SIGNAL_CAP_INPUT_WAITERS);
+        storeI32(sig.data(), SIGNAL_OFFSET_INPUT_WAITERS, 1);
+
+        const SignalDecision d = evaluateSignalGate(sig.data(), 6U, true, false);
+        EXPECT(d.ringInput);
+        EXPECT(!d.ringCompanion);
+        EXPECT_EQ(i32at(sig.data(), SIGNAL_OFFSET_INPUT_HANDOFF), 0);
+    }
+
+    TEST("evaluateSignalGate — stale odd provisional handoff is never coalesced");
+    {
+        alignas(4) std::array<uint8_t, SIGNAL_SECTION_SIZE> sig{};
+        storeI32(sig.data(), SIGNAL_OFFSET_LAYOUT, SIGNAL_LAYOUT);
+        storeU32(sig.data() + SIGNAL_OFFSET_DRIVER_CAPS, SIGNAL_CAP_INPUT_WAITERS);
+        storeI32(sig.data(), SIGNAL_OFFSET_INPUT_HANDOFF, 3); // odd provisional from dead writer
+        storeI32(sig.data(), SIGNAL_OFFSET_INPUT_WAITERS, 1);
+
+        const SignalDecision waiting = evaluateSignalGate(sig.data(), 6U, true, false);
+        EXPECT(waiting.ringInput);
+        EXPECT_EQ(i32at(sig.data(), SIGNAL_OFFSET_INPUT_HANDOFF), 3);
+
+        // When no worker waits, new write replaces the stale provisional with final 8.
+        storeI32(sig.data(), SIGNAL_OFFSET_INPUT_WAITERS, 0);
+        const SignalDecision replaced = evaluateSignalGate(sig.data(), 8U, true, false);
+        EXPECT(!replaced.ringInput);
+        EXPECT_EQ(i32at(sig.data(), SIGNAL_OFFSET_INPUT_HANDOFF), 8);
+    }
+
+    TEST("evaluateSignalGate — companion parked count gates companion doorbell");
+    {
+        alignas(4) std::array<uint8_t, SIGNAL_SECTION_SIZE> sig{};
+        storeI32(sig.data(), SIGNAL_OFFSET_LAYOUT, SIGNAL_LAYOUT);
+        storeU32(sig.data() + SIGNAL_OFFSET_DRIVER_CAPS, SIGNAL_CAP_INPUT_WAITERS);
+        storeU32(sig.data() + SIGNAL_OFFSET_COMPANION_CAPS, SIGNAL_CAP_COMPANION_PARKED);
+
+        storeI32(sig.data(), SIGNAL_OFFSET_COMPANION_PARKED, 0);
+        const SignalDecision noneParked = evaluateSignalGate(sig.data(), 2U, false, true);
+        EXPECT(!noneParked.ringInput);
+        EXPECT(!noneParked.ringCompanion);
+
+        storeI32(sig.data(), SIGNAL_OFFSET_COMPANION_PARKED, 1);
+        const SignalDecision oneParked = evaluateSignalGate(sig.data(), 4U, true, true);
+        EXPECT(!oneParked.ringInput);
+        EXPECT(oneParked.ringCompanion);
+
+        // Transient -1 (companion pump took request before increment) must still ring.
+        storeI32(sig.data(), SIGNAL_OFFSET_COMPANION_PARKED, -1);
+        const SignalDecision negParked = evaluateSignalGate(sig.data(), 6U, false, true);
+        EXPECT(negParked.ringCompanion);
+
+        // Input waiting + companion not parked: ring input only.
+        storeI32(sig.data(), SIGNAL_OFFSET_INPUT_HANDOFF, 0);
+        storeI32(sig.data(), SIGNAL_OFFSET_INPUT_WAITERS, 1);
+        storeI32(sig.data(), SIGNAL_OFFSET_COMPANION_PARKED, 0);
+        const SignalDecision inputOnly = evaluateSignalGate(sig.data(), 8U, true, true);
+        EXPECT(inputOnly.ringInput);
+        EXPECT(!inputOnly.ringCompanion);
+    }
+}
+
+static void test_signal_gate_multithreaded_stress() {
+    TEST("evaluateSignalGate — 50k frames with simulated driver worker: 0 lost wakeups and "
+         "deterministic active-burst SetEvent elimination");
+    constexpr uint32_t BURST_FRAMES = 2000U;
+    constexpr uint32_t TOTAL_FRAMES = 50000U;
+    constexpr uint32_t FINAL_SEQ = TOTAL_FRAMES * 2U;
+
+    alignas(4) std::array<uint8_t, INPUT_SECTION_SIZE> inputSec{};
+    alignas(4) std::array<uint8_t, SIGNAL_SECTION_SIZE> signalSec{};
+    storeI32(signalSec.data(), SIGNAL_OFFSET_LAYOUT, SIGNAL_LAYOUT);
+    storeU32(signalSec.data() + SIGNAL_OFFSET_DRIVER_CAPS, SIGNAL_CAP_INPUT_WAITERS);
+
+    // Simulated auto-reset Windows event for the input doorbell.
+    std::mutex evMtx;
+    std::condition_variable evCv;
+    bool evSignaled = false;
+    bool stopWorker = false;
+    auto setInputEvent = [&] {
+        {
+            std::lock_guard<std::mutex> lk(evMtx);
+            evSignaled = true;
+        }
+        evCv.notify_one();
+    };
+
+    std::atomic<uint32_t> workerObservedSeq{0U};
+    std::atomic<bool> workerBadSeq{false};
+    std::atomic<uint64_t> workerWakes{0ULL};
+    std::atomic<uint64_t> workerHandoffs{0ULL};
+    std::atomic<bool> holdWorkerActive{true};
+    std::atomic<bool> workerInWork{false};
+
+    // Mirrors HIDMaestro driver/driver.c:2650-2670 verbatim:
+    // InterlockedIncrement(InputWaiters) -> TakeHandoff(InputHandoff) ->
+    // skip wait on final handoff, else wait on auto-reset input event ->
+    // InterlockedDecrement(InputWaiters) -> read section SeqNo.
+    std::thread worker([&] {
+        auto waiters = std::atomic_ref<int32_t>(
+            *reinterpret_cast<int32_t*>(signalSec.data() + SIGNAL_OFFSET_INPUT_WAITERS));
+        auto handoff = std::atomic_ref<int32_t>(
+            *reinterpret_cast<int32_t*>(signalSec.data() + SIGNAL_OFFSET_INPUT_HANDOFF));
+
+        uint32_t lastSeq = 0U;
+        while (true) {
+            waiters.fetch_add(1, std::memory_order_seq_cst);
+            const auto handed =
+                static_cast<uint32_t>(handoff.exchange(0, std::memory_order_seq_cst));
+            const bool pending = (handed != 0U) && ((handed & 1U) == 0U);
+            if (pending) {
+                waiters.fetch_sub(1, std::memory_order_seq_cst);
+                workerHandoffs.fetch_add(1ULL, std::memory_order_relaxed);
+            } else {
+                bool stopped = false;
+                {
+                    std::unique_lock<std::mutex> lk(evMtx);
+                    evCv.wait(lk, [&] { return evSignaled || stopWorker; });
+                    if (evSignaled) {
+                        evSignaled = false;
+                    } else {
+                        stopped = true;
+                    }
+                }
+                waiters.fetch_sub(1, std::memory_order_seq_cst);
+                if (stopped) break;
+                workerWakes.fetch_add(1ULL, std::memory_order_relaxed);
+            }
+
+            // Sample stable even SeqNo (spin briefly if producer is mid-write).
+            uint32_t seen = readSeqNo(inputSec.data());
+            while ((seen & 1U) != 0U) {
+                std::this_thread::yield();
+                seen = readSeqNo(inputSec.data());
+            }
+            if (seen < lastSeq) { workerBadSeq.store(true, std::memory_order_release); }
+            if (seen > lastSeq) {
+                lastSeq = seen;
+                workerObservedSeq.store(lastSeq, std::memory_order_release);
+            }
+            if (holdWorkerActive.load(std::memory_order_acquire)) {
+                workerInWork.store(true, std::memory_order_release);
+                while (holdWorkerActive.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                workerInWork.store(false, std::memory_order_release);
+            }
+        }
+    });
+
+    uint64_t signaled = 0ULL;
+    uint64_t skipped = 0ULL;
+    uint64_t burstSkipped = 0ULL;
+    bool writeFailed = false;
+    uint8_t report[4]{};
+
+    // Wait for the worker to park (InputWaiters == 1) so frame 1 wakes it
+    // through the event path and enters the active work window.
+    auto waiters = std::atomic_ref<int32_t>(
+        *reinterpret_cast<int32_t*>(signalSec.data() + SIGNAL_OFFSET_INPUT_WAITERS));
+    const auto parkDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (waiters.load(std::memory_order_acquire) == 0 &&
+           std::chrono::steady_clock::now() < parkDeadline) {
+        std::this_thread::yield();
+    }
+
+    auto submitOne = [&](uint32_t frameNo, bool inDeterministicBurst) {
+        storeU32(report, frameNo);
+        uint32_t seq = 0U;
+        if (!writeInputFrame(inputSec.data(), report, sizeof(report), nullptr, &seq)) {
+            writeFailed = true;
+            return;
+        }
+        const SignalDecision d = evaluateSignalGate(signalSec.data(), seq, true, false);
+        if (d.ringInput) {
+            setInputEvent();
+            ++signaled;
+        } else {
+            ++skipped;
+            if (inDeterministicBurst) ++burstSkipped;
+        }
+    };
+
+    // Frame 1 wakes the parked worker into its active work window.
+    submitOne(1U, false);
+    const auto workDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!workerInWork.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < workDeadline) {
+        std::this_thread::yield();
+    }
+    EXPECT(workerInWork.load(std::memory_order_acquire));
+
+    // Phase 1: deterministic burst while worker is active (InputWaiters == 0).
+    // Every frame must hand off / coalesce in userspace with zero SetEvent calls.
+    for (uint32_t i = 2U; i <= BURST_FRAMES + 1U && !writeFailed; ++i) { submitOne(i, true); }
+    holdWorkerActive.store(false, std::memory_order_release);
+
+    const uint32_t burstFinalSeq = (BURST_FRAMES + 1U) * 2U;
+    const auto burstDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (workerObservedSeq.load(std::memory_order_acquire) < burstFinalSeq &&
+           std::chrono::steady_clock::now() < burstDeadline) {
+        std::this_thread::yield();
+    }
+
+    // Phase 2: free-running concurrent stress across the remaining frames with
+    // periodic idle pauses so both handoff and event-wake races are hammered.
+    for (uint32_t i = BURST_FRAMES + 2U; i <= TOTAL_FRAMES && !writeFailed; ++i) {
+        submitOne(i, false);
+        if ((i % 2000U) == 0U) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (workerObservedSeq.load(std::memory_order_acquire) < FINAL_SEQ &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const uint32_t finalObserved = workerObservedSeq.load(std::memory_order_acquire);
+
+    {
+        std::lock_guard<std::mutex> lk(evMtx);
+        stopWorker = true;
+    }
+    evCv.notify_all();
+    worker.join();
+
+    EXPECT(!writeFailed);
+    EXPECT_EQ(finalObserved, FINAL_SEQ);
+    EXPECT(!workerBadSeq.load(std::memory_order_acquire));
+    EXPECT_EQ(burstSkipped, static_cast<uint64_t>(BURST_FRAMES));
+    EXPECT(skipped >= static_cast<uint64_t>(BURST_FRAMES));
+    EXPECT(signaled > 0ULL);
+    EXPECT(workerHandoffs.load(std::memory_order_relaxed) > 0ULL);
+}
+
 // ── output ring ────────────────────────────────────────────────────────────
 
 // Publish one packet the way the driver does: reserve Head, fill the slot,
@@ -251,6 +628,10 @@ int main() {
         test_extended_capacity_guard();
         test_mode_switch_clears_extended();
         test_zero_length_frame();
+        test_seqno_wrap_and_out_param();
+        test_signal_section_validation();
+        test_signal_gate_branches();
+        test_signal_gate_multithreaded_stress();
         test_ring_reader_basics();
         test_ring_reader_lap_skip();
         test_ring_reader_reserved_but_unpublished();

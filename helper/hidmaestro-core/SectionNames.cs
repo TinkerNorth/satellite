@@ -15,13 +15,16 @@ public static class SectionNames
 
     public static string Version(int transportIndex) => Name("Version", transportIndex);
 
-    public static IReadOnlyList<string> Opened(int transportIndex, bool companion)
+    public static string Signal(int transportIndex) => Name("Signal", transportIndex);
+
+    public static IReadOnlyList<string> Opened(int transportIndex, bool companion, bool signal = false)
     {
         var names = new List<string> { Input(transportIndex), InputEvent(transportIndex) };
         if (companion) names.Add(CompanionInputEvent(transportIndex));
         names.Add(Output(transportIndex));
         names.Add(OutputEvent(transportIndex));
         names.Add(Version(transportIndex));
+        if (signal) names.Add(Signal(transportIndex));
         return names;
     }
 

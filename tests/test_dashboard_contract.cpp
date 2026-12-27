@@ -434,6 +434,51 @@ static void test_d95_strategies_telemetry_and_rollback_contract() {
     EXPECT(settingsJs.find("screenSoundStrategy") != std::string::npos);
 }
 
+static void test_driver_upgrade_ux_contract() {
+    TEST("driver upgrade UX: every drivers.* key referenced in dashboard.js exists in all 6 "
+         "locales");
+    const std::string js = web("dashboard.js");
+    std::vector<std::string> driverKeys;
+    for (const std::string& key : literalKeys(js)) {
+        if (key.rfind("drivers.", 0) == 0) driverKeys.push_back(key);
+    }
+    EXPECT(driverKeys.size() >= 25);
+    for (const std::string& key : driverKeys) expectInEveryLocale(key);
+
+    TEST("driver upgrade UX: drivers.detail.restart is genericized with %1$s and never hardcodes "
+         "ViGEmBus");
+    for (const char* name : LOCALES) {
+        const Json words = locale(name);
+        const std::string restart = jsonStr(words, "drivers.detail.restart");
+        EXPECT_TELLING(restart.find("%1$s") != std::string::npos,
+                       name << " drivers.detail.restart missing %1$s: " << restart);
+        EXPECT_TELLING(restart.find("ViGEmBus") == std::string::npos,
+                       name << " drivers.detail.restart still hardcodes ViGEmBus: " << restart);
+    }
+
+    TEST("driver upgrade UX: driverBannerActions keeps the in-place retry CTA on install error "
+         "and enforces single primary CTA");
+    const size_t actionsPos = js.find("function driverBannerActions(");
+    const size_t installPos = js.find("function driverInstallAction(");
+    EXPECT(actionsPos != std::string::npos && installPos != std::string::npos);
+    if (actionsPos != std::string::npos && installPos != std::string::npos) {
+        const std::string actionsBody = js.substr(actionsPos, installPos - actionsPos);
+        const size_t hmInstPos = actionsBody.find("const hmInstallable =");
+        const size_t hmInstEnd = actionsBody.find(';', hmInstPos);
+        EXPECT(hmInstPos != std::string::npos && hmInstEnd != std::string::npos);
+        if (hmInstPos != std::string::npos && hmInstEnd != std::string::npos) {
+            const std::string hmInstallableExpr =
+                actionsBody.substr(hmInstPos, hmInstEnd - hmInstPos);
+            EXPECT(hmInstallableExpr.find("driverInstallError") == std::string::npos);
+        }
+        EXPECT(actionsBody.find("driverInstallAction(hmIsUpdate)") != std::string::npos);
+        EXPECT(actionsBody.find("driverRepairAction(!hasPrimary)") != std::string::npos);
+    }
+    EXPECT(js.find("t('drivers.btn.retry')") != std::string::npos);
+    EXPECT(js.find("d.driverInstallInFlight") != std::string::npos);
+    EXPECT(js.find("showToast(msg, 'ok')") != std::string::npos);
+}
+
 int main() {
     return satellite::test::runMain("dashboard_contract", [] {
         test_check_now_follows_the_switch();
@@ -442,6 +487,7 @@ int main() {
         test_the_screens_codes_have_words();
         test_the_screens_surfaces_are_translated();
         test_d95_strategies_telemetry_and_rollback_contract();
+        test_driver_upgrade_ux_contract();
         test_new_surfaces_are_translated();
         test_report_categories_match_the_contract();
     });

@@ -59,21 +59,58 @@ inline constexpr uint8_t OUTPUT_SOURCE_HID_FEATURE = 1;
 inline constexpr uint8_t OUTPUT_SOURCE_XINPUT = 2;
 inline constexpr uint8_t OUTPUT_SOURCE_HID_FEATURE_READ = 3;
 
+// Signal gate section (Global\HIDMaestroSignal<N>, HIDMaestro driver/hm_contract.h
+// v2.1.0+, 256 bytes). Plain decimal literals so check-sdk's CppConstants.Parse
+// verifies every constant against HIDMaestro.Internal.SharedMemoryIO.
+inline constexpr size_t SIGNAL_SECTION_SIZE = 256;
+inline constexpr int32_t SIGNAL_LAYOUT = 1;
+inline constexpr size_t SIGNAL_OFFSET_LAYOUT = 0;
+inline constexpr size_t SIGNAL_OFFSET_DRIVER_CAPS = 4;
+inline constexpr size_t SIGNAL_OFFSET_COMPANION_CAPS = 8;
+inline constexpr size_t SIGNAL_OFFSET_INPUT_WAITERS = 64;
+inline constexpr size_t SIGNAL_OFFSET_INPUT_HANDOFF = 68;
+inline constexpr size_t SIGNAL_OFFSET_COMPANION_PARKED = 128;
+inline constexpr uint32_t SIGNAL_CAP_INPUT_WAITERS = 1;
+inline constexpr uint32_t SIGNAL_CAP_COMPANION_PARKED = 1;
+
 // Current input seqlock counter (even = stable frame, odd = write in progress).
 uint32_t readSeqNo(const uint8_t* section);
 
 // Publish a legacy input frame (report data with the Report ID stripped) under
 // the seqlock. `gip`, when non-null, is the 14-byte XUSB companion slice
 // (Xbox-VID profiles only). Always clears ExtendedReportSize so the driver
-// can't reuse stale extended bytes from a prior arming. Returns false (no
-// write) if reportLen exceeds INPUT_DATA_CAPACITY.
+// can't reuse stale extended bytes from a prior arming. When `outSeqNo` is
+// non-null, receives the published even non-zero SeqNo (wrapping 0xFFFFFFFE ->
+// 2 so 0 always means "no frame written"). Returns false (no write) if
+// reportLen exceeds INPUT_DATA_CAPACITY.
 bool writeInputFrame(uint8_t* section, const uint8_t* report, uint16_t reportLen,
-                     const uint8_t* gip = nullptr);
+                     const uint8_t* gip = nullptr, uint32_t* outSeqNo = nullptr);
 
 // Publish an extended input frame (full RID-included report, e.g. Sony BT
 // 0x31) under the seqlock, setting ExtendedReportSize so the driver takes the
-// extended path. Returns false if reportLen exceeds INPUT_EXT_DATA_CAPACITY.
-bool writeExtendedInputFrame(uint8_t* section, const uint8_t* report, uint16_t reportLen);
+// extended path. When `outSeqNo` is non-null, receives the published even
+// non-zero SeqNo. Returns false if reportLen exceeds INPUT_EXT_DATA_CAPACITY.
+bool writeExtendedInputFrame(uint8_t* section, const uint8_t* report, uint16_t reportLen,
+                             uint32_t* outSeqNo = nullptr);
+
+struct SignalDecision {
+    bool ringInput = false;
+    bool ringCompanion = false;
+};
+
+// True when `section` is non-null, 4-byte aligned, and carries SIGNAL_LAYOUT
+// at SIGNAL_OFFSET_LAYOUT. Callers unmap and fall back to unconditional
+// SetEvent when this returns false.
+bool isValidSignalSection(const uint8_t* section) noexcept;
+
+// Lock-free HIDMaestro v2.1.0+ signal gate (driver/hm_contract.h,
+// SharedMemoryIO.cs). Call immediately after writeInputFrame /
+// writeExtendedInputFrame publishes an even non-zero `seqNo`. Returns which
+// doorbells still need SetEvent; falls back to {hasInputEvent,
+// hasCompanionEvent} when `signalView` is null, misaligned, or `seqNo` is 0 or
+// odd. Zero locks, zero allocations.
+SignalDecision evaluateSignalGate(uint8_t* signalView, uint32_t seqNo, bool hasInputEvent,
+                                  bool hasCompanionEvent) noexcept;
 
 struct OutputPacket {
     uint8_t source = 0;

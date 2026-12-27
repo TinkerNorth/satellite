@@ -1259,17 +1259,66 @@ const DRIVER_BANNER_HANDLERS = new Map([
 ]);
 
 let driverInstallBusy = false;
+let driverInstallRequestActive = false;
 let driverInstallError = '';
+let driverInstallErrorCode = '';
+
+function isRunningDriverBehind(runningVersion, stagedVersion) {
+  if (!runningVersion || !stagedVersion) return false;
+  const a = String(runningVersion).split('.');
+  const b = String(stagedVersion).split('.');
+  if (!/^\d+$/.test(a[0]) || !/^\d+$/.test(b[0])) return false;
+  for (let i = 0; i < 3; i++) {
+    const ai = (i < a.length && /^\d+$/.test(a[i])) ? parseInt(a[i], 10) : 0;
+    const bi = (i < b.length && /^\d+$/.test(b[i])) ? parseInt(b[i], 10) : 0;
+    if (ai !== bi) return ai < bi;
+  }
+  return false;
+}
 
 async function installBundledDriver(backendId) {
   if (driverInstallBusy) return;
+  const hmBefore = Array.isArray(lastBackends)
+    ? lastBackends.find(b => b && b.id === backendId)
+    : null;
+  const isUpdate = !!hmBefore && hmBefore.errorCode !== 'DRIVER_MISSING' &&
+    (hmBefore.versionState === 'outdated' || !!hmBefore.upgradeRequired);
+  driverInstallRequestActive = true;
   driverInstallBusy = true;
   driverInstallError = '';
+  driverInstallErrorCode = '';
   renderDriverBanner();
-  const r = await apiPost('/api/backend/install-driver', { id: backendId });
+  const r = await apiRequest('/api/backend/install-driver', jsonPostOptions({ id: backendId }));
+  driverInstallRequestActive = false;
   driverInstallBusy = false;
-  driverInstallError = r.ok ? '' : ((r.data && r.data.error) || '');
-  await checkBackendStatus();
+  if (r.ok && r.data && r.data.ok !== false) {
+    driverInstallError = '';
+    driverInstallErrorCode = '';
+    const ver = (r.data && (r.data.driverVersion || r.data.bundledVersion)) ||
+      (hmBefore && hmBefore.bundledVersion) || '';
+    await checkBackendStatus(true);
+    if (typeof showToast === 'function') {
+      let msg;
+      if (r.data && r.data.restartPending) {
+        msg = t('drivers.toast.restart-required', [ver]);
+      } else if (r.data && r.data.installedBesideRunning) {
+        msg = t('drivers.toast.updated-beside', [ver]);
+      } else if (r.data && r.data.outcome === 'already_current') {
+        msg = t('drivers.toast.already-current', [ver]);
+      } else if (r.data && r.data.outcome === 'kept_newer') {
+        msg = t('drivers.toast.kept-newer', [ver]);
+      } else if (isUpdate || (r.data && r.data.outcome === 'upgraded')) {
+        msg = t('drivers.toast.updated', [ver]);
+      } else {
+        msg = t('drivers.toast.installed', [ver]);
+      }
+      showToast(msg, 'ok');
+    }
+    return;
+  }
+  driverInstallError = (r.data && r.data.error) || t('common.err.network');
+  driverInstallErrorCode = (r.data && r.data.code) || '';
+  await checkBackendStatus(true);
 }
 
 function installHidmaestroDriver() {
@@ -1308,6 +1357,13 @@ function driverRow(b) {
   if (b.restartPending) {
     return { level: 'warn', text: t('drivers.row.restart-pending', [label]) };
   }
+  if (b.upgradeRequired) {
+    return { level: 'warn', text: t('drivers.row.incompatible', [label, b.bundledVersion || '']) };
+  }
+  if ((b.versionState === 'current' || b.versionState === 'newer') &&
+      isRunningDriverBehind(b.runningDriverVersion, b.driverVersion)) {
+    return { level: 'warn', text: t('drivers.row.reconnect-controllers', [label, b.runningDriverVersion]) };
+  }
   switch (b.versionState) {
     case 'outdated': return { level: 'warn', text: t('drivers.row.outdated', [label, b.bundledVersion || '']) };
     case 'newer':    return { level: 'ok',   text: t('drivers.row.newer',    [label, b.bundledVersion || '']) };
@@ -1342,17 +1398,29 @@ function renderDriverBanner() {
     return;
   }
 
+  const hm = rows.find(b => b.id === 'hidmaestro');
+  if (hm && hm.available && (hm.versionState === 'current' || hm.versionState === 'newer') &&
+      !hm.upgradeRequired) {
+    driverInstallError = '';
+    driverInstallErrorCode = '';
+  }
+
   const items = rows.map(b => ({ ...driverRow(b), icon: backendCopy(b.id).icon }));
   const level = items.some(r => r.level === 'err') ? 'err'
               : items.some(r => r.level === 'warn') ? 'warn' : 'ok';
   const restartPending = rows.some(b => b.restartPending);
   const hasWindowsDrivers = rows.some(b => WINDOWS_DRIVER_BACKENDS.has(b.id));
+  const hmReconnectRunning = !!hm && hm.available &&
+    (hm.versionState === 'current' || hm.versionState === 'newer') &&
+    isRunningDriverBehind(hm.runningDriverVersion, hm.driverVersion);
 
   renderDriverSummaryChip(rows, level);
 
   // Healthy drivers collapse out of the top attention stack into the quiet
   // Host Status summary chip so Dashboard stays calm.
   if (level === 'ok') {
+    driverInstallError = '';
+    driverInstallErrorCode = '';
     patchDisplay(banner, 'none');
     return;
   }
@@ -1361,7 +1429,10 @@ function renderDriverBanner() {
   banner.classList.toggle('driver-err', level === 'err');
   patchDisplay(banner, 'flex');
 
+  const reconnectOnly = hmReconnectRunning && !restartPending &&
+    !rows.some(b => !b.available || b.versionState === 'outdated' || !!b.upgradeRequired);
   const title = level === 'err' ? t('drivers.title.missing')
+              : reconnectOnly ? t('drivers.title.reconnect')
               : t('drivers.title.attention');
   patchText(document.getElementById('driver-banner-title'), title);
 
@@ -1392,8 +1463,34 @@ function updateCarriesDrivers(upd) {
 function driverBannerDetail(rows, hasWindowsDrivers, restartPending, carries, upd) {
   const inline = updatesInlineTextFor(UPDATE_ORIGIN_DRIVERS);
   if (inline) return inline;
+  const hm = rows.find(b => b.id === 'hidmaestro');
+  const vigem = rows.find(b => b.id === 'vigem');
+  const vigemNeedsAttention = !!vigem && (!vigem.available || vigem.versionState === 'outdated');
+  const hmInstallable = !!hm &&
+    (hm.errorCode === 'DRIVER_MISSING' || hm.versionState === 'outdated' || !!hm.upgradeRequired);
+  const hmIsUpdate = !!hm && hm.errorCode !== 'DRIVER_MISSING' &&
+    (hm.versionState === 'outdated' || !!hm.upgradeRequired);
+  if (driverInstallBusy) {
+    return hmIsUpdate ? t('drivers.detail.uac-prompt') : t('drivers.detail.uac-prompt-install');
+  }
+  if (driverInstallErrorCode === 'ELEVATION_DECLINED') return t('drivers.error.elevation-declined');
+  if (driverInstallErrorCode === 'SIGNING_BLOCKED') return t('drivers.error.signing-blocked');
+  if (driverInstallErrorCode === 'TIMEOUT') return t('drivers.error.timeout');
   if (driverInstallError) return t('drivers.error.install', [driverInstallError]);
-  if (restartPending) return t('drivers.detail.restart');
+  if (restartPending) {
+    const restartDriverNames = rows
+      .filter(b => b.restartPending)
+      .map(b => driverDisplayName(b.id))
+      .join(', ');
+    return t('drivers.detail.restart', [restartDriverNames]);
+  }
+  const hmReconnectRunning = !!hm && hm.available &&
+    (hm.versionState === 'current' || hm.versionState === 'newer') &&
+    isRunningDriverBehind(hm.runningDriverVersion, hm.driverVersion);
+  if (hm && hm.upgradeRequired) return t('drivers.detail.hm-update-required');
+  if (hmReconnectRunning && !vigemNeedsAttention) {
+    return t('drivers.detail.reconnect-controllers', [hm.driverVersion, hm.runningDriverVersion]);
+  }
   if (carries) return t('drivers.detail.via-update', [upd.info.version]);
   if (!hasWindowsDrivers) {
     const failed = rows.find(b => !b.available);
@@ -1401,45 +1498,73 @@ function driverBannerDetail(rows, hasWindowsDrivers, restartPending, carries, up
     const err = copy && copy.errors && copy.errors[failed.errorCode];
     return (err && err.body) ? err.body : '';
   }
+  if (hmInstallable && !vigemNeedsAttention) {
+    return hmIsUpdate ? t('drivers.detail.hm-update') : t('drivers.detail.hm-install');
+  }
+  if (hmReconnectRunning) {
+    return t('drivers.detail.reconnect-controllers', [hm.driverVersion, hm.runningDriverVersion]);
+  }
   return t('drivers.detail.rerun');
 }
 
 function driverBannerActions(rows, hasWindowsDrivers, restartPending, carries, upd) {
   const hm = rows.find(b => b.id === 'hidmaestro');
+  const vigem = rows.find(b => b.id === 'vigem');
+  const vigemNeedsAttention = !!vigem && (!vigem.available || vigem.versionState === 'outdated');
+  const hmHelperMissing = !!hm && hm.errorCode === 'HELPER_MISSING';
   const hmInstallable = !restartPending && !!hm &&
-    (hm.errorCode === 'DRIVER_MISSING' || hm.versionState === 'outdated');
+    (hm.errorCode === 'DRIVER_MISSING' || hm.versionState === 'outdated' || !!hm.upgradeRequired);
+  const hmIsUpdate = !!hm && hm.errorCode !== 'DRIVER_MISSING' &&
+    (hm.versionState === 'outdated' || !!hm.upgradeRequired);
   const dismissedInstall = carries && upd.state === UPDATE_STATE_DOWNLOADED && !!upd.dismissed;
   const actions = [];
-  if (hmInstallable) actions.push(driverInstallAction());
-  if (hasWindowsDrivers && !carries && !restartPending) actions.push(driverRepairAction());
-  if (dismissedInstall && !restartPending) actions.push(driverRestartAction(upd));
+  let hasPrimary = false;
+  if (hmInstallable) {
+    actions.push(driverInstallAction(hmIsUpdate));
+    hasPrimary = true;
+  }
+  const needRepair = hasWindowsDrivers && !carries && !restartPending &&
+    (vigemNeedsAttention || hmHelperMissing || !!driverInstallError ||
+      (!hmInstallable && rows.some(b => !b.available || b.versionState === 'outdated')));
+  if (needRepair) {
+    actions.push(driverRepairAction(!hasPrimary));
+    if (!hasPrimary) hasPrimary = true;
+  }
+  if (dismissedInstall && !restartPending) {
+    actions.push(driverRestartAction(upd, !hasPrimary));
+    if (!hasPrimary) hasPrimary = true;
+  }
   if (backendGuideAvailable) actions.push(driverGuideAction());
   return actions;
 }
 
-function driverInstallAction() {
-  const label = driverInstallBusy ? t('drivers.state.installing') : t('drivers.btn.install-driver');
+function driverInstallAction(isUpdate) {
+  const label = driverInstallBusy
+    ? (isUpdate ? t('drivers.state.updating') : t('drivers.state.installing'))
+    : (driverInstallError
+        ? t('drivers.btn.retry')
+        : (isUpdate ? t('drivers.btn.update-driver') : t('drivers.btn.install-driver')));
   return { act: 'install-driver', label, primary: true, busy: driverInstallBusy, disabled: driverInstallBusy };
 }
 
-function driverRepairAction() {
+function driverRepairAction(primary) {
   const upd = updatesState;
   const blocked = !!upd && DRIVER_REPAIR_BLOCKED_STATES.includes(upd.state);
   return {
     act: 'repair',
     label: t('drivers.btn.get-installer'),
-    primary: true,
+    primary: !!primary,
     busy: updatesActionBusy(UPDATE_ORIGIN_DRIVERS, 'repair'),
     disabled: blocked || updatesActionsLocked(),
   };
 }
 
-function driverRestartAction(upd) {
+function driverRestartAction(upd, primary) {
   const label = updatesIsReinstall(upd) ? t('updates.btn.restart-reinstall') : t('updates.btn.restart-install');
   return {
     act: 'restart',
     label,
-    primary: true,
+    primary: !!primary,
     busy: updatesActionBusy(UPDATE_ORIGIN_DRIVERS, 'restart'),
     disabled: updatesActionsLocked(),
   };
@@ -1468,11 +1593,15 @@ function openBackendGuide() {
   }
 }
 
-async function checkBackendStatus() {
+async function checkBackendStatus(refresh) {
   try {
-    const r = await fetch('/api/backend/status');
+    const url = refresh ? '/api/backend/status?refresh=1' : '/api/backend/status';
+    const r = await fetch(url);
     if (!r.ok) return;
     const d = await r.json();
+    if (typeof d.driverInstallInFlight === 'boolean') {
+      driverInstallBusy = driverInstallRequestActive || d.driverInstallInFlight;
+    }
     updateBackendPanel(d, d.available, d.backends);
   } catch (e) { /* ignore */ }
 }

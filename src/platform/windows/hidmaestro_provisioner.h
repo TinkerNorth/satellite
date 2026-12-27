@@ -15,6 +15,7 @@
 #include "core/types.h"
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace satellite {
@@ -35,6 +36,11 @@ struct ProvisionResult {
     // Global\HIDMaestroVersion<transportIndex>, read-only. The adapter reads it
     // before its first write and on every maintenance recheck; zero refuses.
     uint64_t versionSection = 0;
+    // Global\HIDMaestroSignal<transportIndex>, read-write, optional. Zero on
+    // USB/IP composites, FrameRelay profiles (Switch Pro), or helpers that
+    // predate the signal gate: the adapter falls back to unconditional
+    // SetEvent whenever absent or when LayoutVersion != SIGNAL_LAYOUT.
+    uint64_t signalSection = 0;
     // Whether the helper's reply named the section at all: one that predates
     // it is a helper too old for this satellite, not a missing section.
     bool versionReported = false;
@@ -136,6 +142,13 @@ class IHidMaestroProvisioner {
     // The connection plugs are served on now, or 0 with none. Read without the
     // provisioner's lock, from the maintenance tick.
     virtual uint64_t liveChannel() const { return 0; }
+
+    // Cold-path notifications of the live driver release observed in
+    // Global\HIDMaestroVersion<N> (once at plug or when the running driver
+    // changes) and when the slot is released (unplug / discard / closeBus).
+    // Always invoked outside HidMaestroAdapter::busMtx_.
+    virtual void onDriverVersionObserved(uint32_t /*serial*/, const std::string& /*release*/) {}
+    virtual void onSlotReleased(uint32_t /*serial*/) {}
 };
 
 } // namespace hidmaestro

@@ -33,18 +33,18 @@ public static class DevnodeStatus
 }
 
 // The devnodes a pad's controller owns, which the HIDMaestro SDK names from
-// the identity's token and does not hand out (v2.1.0 DeviceNodeCreator.cs:130,
-// PresentationPlan.cs:160-171, DeviceOrchestrator.cs:1146-1151,
-// DeviceIdentity.cs:94, 106, UsbDescriptorSet.cs:146-151). Internal formats,
-// held to the SDK by check-sdk; a HID child or a composite's functions are
-// found by walking from the device. Audio says a composite materialized its
-// USB-audio function (HMController.UsbAudio).
+// the identity's token and does not hand out (DeviceNodeCreator.cs,
+// PresentationPlan.cs, DeviceOrchestrator.cs, DeviceIdentity.cs,
+// UsbDescriptorSet.cs). Internal formats, held to the SDK by check-sdk; a HID
+// child or a composite's functions are found by walking from the device. Audio
+// says a composite materialized its USB-audio function (HMController.UsbAudio).
 public sealed record PadDevnodes(string Device, string? Companion, bool Usbip, bool Audio = false);
 
 public static class DevnodeIds
 {
     public const string PlainEnumerator = "HIDClass";
     public const string CompanionEnumerator = "HIDMAESTRO";
+    public const string ClassicBluetoothHidServiceGuid = "{00001124-0000-1000-8000-00805f9b34fb}";
     private const string TokenPrefix = "HM_";
     private const int TokenDigits = 16;
     private const int SerialDigits = 12;
@@ -57,17 +57,24 @@ public static class DevnodeIds
     public static readonly Guid MediaClass = new("4d36e96c-e325-11ce-bfc1-08002be10318");
 
     public static PadDevnodes For(ushort vendorId, ushort productId, bool companion, bool usbip, string token,
-                                  bool audio = false)
+                                  bool audio = false, bool bluetooth = false, bool bluetoothSigVendorSource = false)
     {
         if (usbip) return new($@"USB\VID_{vendorId:X4}&PID_{productId:X4}\{UsbSerial(token)}", null, true, audio);
         if (companion)
             return new($@"ROOT\{CompanionParentEnumerator(vendorId, productId)}\{token}",
                        $@"SWD\{CompanionEnumerator}\{token}", false);
+        if (bluetooth)
+            return new($@"ROOT\{ClassicBluetoothParentEnumerator(vendorId, productId, bluetoothSigVendorSource)}\{token}",
+                       null, false);
         return new($@"ROOT\{PlainEnumerator}\{token}", null, false);
     }
 
     public static string CompanionParentEnumerator(ushort vendorId, ushort productId) =>
         $"VID_{vendorId:X4}&PID_{productId:X4}&IG_00";
+
+    public static string ClassicBluetoothParentEnumerator(ushort vendorId, ushort productId,
+                                                          bool bluetoothSigVendorSource = false) =>
+        $"{ClassicBluetoothHidServiceGuid}_VID&{(bluetoothSigVendorSource ? 1 : 2):x4}{vendorId:x4}_PID&{productId:x4}";
 
     // The serial a composite with none of its own serves: the token's hash,
     // its low 48 bits, after "HM".
