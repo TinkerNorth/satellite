@@ -463,12 +463,11 @@ std::string compactMacHex(const std::string& macColon) {
 bool triggerSystemSleep() {
 #ifdef _WIN32
     using SetSuspendStateFn = BOOLEAN(WINAPI*)(BOOLEAN, BOOLEAN, BOOLEAN);
+    using Anything = void (*)();
     HMODULE mod = LoadLibraryExW(L"powrprof.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (mod == nullptr) return false;
-    const FARPROC proc = GetProcAddress(mod, "SetSuspendState");
-    SetSuspendStateFn fn = nullptr;
-    static_assert(sizeof(fn) == sizeof(proc));
-    std::memcpy(&fn, &proc, sizeof(fn));
+    const auto fn = reinterpret_cast<SetSuspendStateFn>(
+        reinterpret_cast<Anything>(GetProcAddress(mod, "SetSuspendState")));
     const bool ok = fn != nullptr && fn(FALSE, FALSE, FALSE) != FALSE;
     FreeLibrary(mod);
     return ok;
