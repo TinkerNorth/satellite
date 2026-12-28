@@ -316,6 +316,28 @@ DisplayStrategy ScreenService::effectiveDisplayStrategyForLocked(
     return liveDisplay.active;
 }
 
+SoundStrategy
+ScreenService::effectiveSoundStrategyForLocked(std::optional<SoundStrategy> pref) const {
+    DisplayStrategyDecision liveDisplay;
+    SoundStrategyDecision liveSound;
+    recomputeStrategyDecisionsLocked(liveDisplay, liveSound);
+    const SoundStrategy ownerCfg = configuredSoundStrategy();
+    if (ownerCfg != SoundStrategy::Auto || !pref || *pref == SoundStrategy::Auto) {
+        return liveSound.active;
+    }
+    if (*pref == SoundStrategy::LoopbackShared) return SoundStrategy::LoopbackShared;
+    if (*pref == SoundStrategy::VirtualSink) {
+        const SoundReason sndReason = soundReason_.load(std::memory_order_seq_cst);
+        const bool sndAvailable =
+            sndReason == SoundReason::None &&
+            soundFailure_.load(std::memory_order_seq_cst) == SoundReason::None;
+        if (soundVirtualSinkSupported_ && soundVirtualSinkAvailable_ && sndAvailable) {
+            return SoundStrategy::VirtualSink;
+        }
+    }
+    return liveSound.active;
+}
+
 HostScreen ScreenService::effectiveHostScreenForLocked(DisplayStrategy activeStrategy) const {
     HostScreen out = rawHostScreen_;
     out.hdr10 = hdr10Supported_;
@@ -697,7 +719,9 @@ ScreenDocument ScreenService::view(const std::string& deviceId) {
         out.viewerTag = stream.viewerTag;
         out.port = lanes_.port();
         if (out.view.stream->params.video) out.captureStrategy = captureStrategy_;
-        out.soundStrategyActive = soundDecision_.active;
+        const SoundStrategy activeSoundStrat =
+            effectiveSoundStrategyForLocked(stream.quickSettings.soundStrategy);
+        out.soundStrategyActive = activeSoundStrat;
 
         StreamTelemetry tel;
         if (stream.params.video) {
@@ -706,7 +730,7 @@ ScreenDocument ScreenService::view(const std::string& deviceId) {
             tel.displayMode = stream.params.video->displayMode;
         }
         tel.strategyActive = displayDecision_.active;
-        tel.soundStrategyActive = soundDecision_.active;
+        tel.soundStrategyActive = activeSoundStrat;
         tel.encoderName = encoderName_;
         tel.softwareEncoder = softwareEncoder_;
         if (const ScreenLane* lane = lanes_.find(out.view.stream->id)) {
@@ -862,18 +886,21 @@ ScreenAnswer ScreenService::put(const ScreenCaller& caller, const ScreenRequest&
         result = outcome.result;
         if (result == PutResult::Ok) {
             device.grant = grant;
-            if (metaMoved) epoch_.move();
             // Fast Path 1: propagate live bitrate cap (including 0 -> Auto) and pacing mode
             // directly onto the active LanePicture lock-free atomics with zero restart.
             if (const uint32_t sid = director_.activeStreamOf(ref); sid != 0U) {
                 const QuickSettings activeQs =
                     director_.streamQuickSettings(sid).value_or(QuickSettings{});
                 if (const auto it = streams_.find(sid); it != streams_.end()) {
+                    if (it->second.quickSettings.soundStrategy != activeQs.soundStrategy) {
+                        metaMoved = true;
+                    }
                     it->second.quickSettings = activeQs;
                 }
                 lanes_.setPictureRateTuning(sid, userCapBpsFor(activeQs.maxBitrateKbps),
                                             activeQs.pacingMode.value_or(PacingMode::Balanced));
             }
+            if (metaMoved) epoch_.move();
             // It tries again, whatever it was that failed.
             if (outcome.asksForSound &&
                 soundFailure_.exchange(SoundReason::None, std::memory_order_seq_cst) !=
@@ -1152,7 +1179,8 @@ ScreenOverview ScreenService::overview() {
             viewer.behind = lane->status.behind.load(std::memory_order_relaxed);
         }
         viewer.strategyActive = displayDecision.active;
-        viewer.soundStrategyActive = soundDecision.active;
+        viewer.soundStrategyActive =
+            effectiveSoundStrategyForLocked(stream.quickSettings.soundStrategy);
         out.viewers.push_back(std::move(viewer));
     }
     const auto cast = castKnown_.find(state.cast);
@@ -2346,6 +2374,7 @@ void ScreenService::convergeSound() {
             ring = &cast->sound;
         }
     }
+    std::optional<SoundStrategy> wantedSoundPref;
     if (wanted == 0) {
         const std::lock_guard<TrackedMutex> lock(mutex_);
         for (const auto& [id, stream] : streams_) {
@@ -2356,6 +2385,7 @@ void ScreenService::convergeSound() {
             ptimeMs = 5;
             inbandFec = false;
             ring = &lane->sound;
+            wantedSoundPref = stream.quickSettings.soundStrategy;
         }
         if (wanted == 0 && externalMedia_ && externalMedia_->req.audioChannels > 0 &&
             !stopping_.load(std::memory_order_seq_cst) &&
@@ -2367,7 +2397,11 @@ void ScreenService::convergeSound() {
             externalGen = externalGen_;
         }
     }
-    const SoundStrategy wantedSoundStrategy = configuredSoundStrategy();
+    SoundStrategy wantedSoundStrategy = configuredSoundStrategy();
+    if (wanted != 0 && wanted != CAST_ATTACHMENT_ID && wanted != GAMESTREAM_ATTACHMENT_ID) {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        wantedSoundStrategy = effectiveSoundStrategyForLocked(wantedSoundPref);
+    }
     const bool sameExternalSoundGen =
         (wanted != GAMESTREAM_ATTACHMENT_ID || externalSoundGen_ == externalGen);
     if (wanted == soundStream_ && channels == soundChannels_ && ptimeMs == soundPtimeMs_ &&

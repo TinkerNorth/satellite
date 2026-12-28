@@ -276,13 +276,23 @@ class BreakableSound final : public ISoundPort {
     std::atomic<Break> how{Break::No};
     std::atomic<bool> unavailable{false};
     std::atomic<bool> letGo{false};
+    std::atomic<bool> virtualSink{false};
+    std::atomic<SoundStrategy> lastStrategy{SoundStrategy::Auto};
     std::atomic<uint32_t> starts{0};
 
     SoundSupport support() override {
         if (unavailable) return {SoundReason::NoOutput, PLATFORM_WORDS, -10875, {}};
         SoundSupport out = inner_.support();
         out.outputName = OUTPUT_NAME;
+        if (virtualSink.load()) {
+            out.virtualSinkSupported = true;
+            out.virtualSinkAvailable = true;
+        }
         return out;
+    }
+    SoundStartResult start(const SoundStart& what, ISoundSink& sink) override {
+        lastStrategy.store(what.strategy);
+        return start(sink);
     }
     SoundStartResult start(ISoundSink& sink) override {
         starts++;

@@ -1880,7 +1880,7 @@ textarea.form-input {
 }
 
 .screen-telemetry {
-  color: var(--text-muted);
+  color: var(--text);
 }
 
 .screen-blank-confirm {
@@ -1933,8 +1933,8 @@ textarea.form-input {
   align-items: center;
   gap: var(--dish-s2);
   padding: var(--dish-s5) var(--dish-s6);
-  background: var(--surface-dim);
-  border: 1px solid var(--dish-outline-subtle);
+  background: var(--surface);
+  border: 1px solid var(--dish-outline-strong);
   border-radius: var(--corner-button);
   min-width: 0;
   flex: 1 1 92px;
@@ -2012,8 +2012,8 @@ textarea.form-input {
   align-items: baseline;
   gap: var(--dish-s2) var(--dish-s4);
   padding: var(--dish-s3) var(--dish-s5);
-  background: var(--surface-dim);
-  border: 1px solid var(--dish-outline-subtle);
+  background: var(--surface);
+  border: 1px solid var(--dish-outline-strong);
   border-radius: var(--corner-button);
   min-width: 0;
 }
@@ -2023,7 +2023,7 @@ textarea.form-input {
   font-weight: 500;
   font-size: var(--dish-type-detail-size);
   line-height: var(--dish-type-detail-line);
-  color: var(--text-muted);
+  color: var(--dish-muted);
   min-width: 0;
   overflow-wrap: anywhere;
 }
