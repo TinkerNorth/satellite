@@ -22,7 +22,8 @@
 
 namespace satellite::screen {
 
-inline constexpr size_t MAX_LANES = 4;
+inline constexpr size_t MAX_LANES = 16;
+inline constexpr size_t MAX_CAST_LANES = 4;
 
 // A hot thread's passes over the table. Odd while it is inside one, so whoever
 // took a stream out of the table knows when nothing can still be using it.
@@ -49,6 +50,7 @@ class PassCount {
 };
 
 using LaneTable = std::array<std::atomic<ScreenLane*>, MAX_LANES>;
+using CastLaneTable = std::array<std::atomic<CastLane*>, MAX_CAST_LANES>;
 
 class ScreenLanes {
   public:
@@ -83,17 +85,27 @@ class ScreenLanes {
                               PacingMode pacingMode) noexcept;
     void clearPicture(uint32_t streamId);
 
-    // ---- Cast WebRTC lane sharing the same UDP port ----------------------------
+    // ---- Cast WebRTC lanes sharing the same UDP port (up to MAX_CAST_LANES) ----
     CastLane* openCast(const CastLaneSetup& setup);
-    CastLane* cast() const noexcept { return castOwned_.lane.get(); }
-    bool hasCast() const noexcept { return castOwned_.lane != nullptr; }
+    CastLane* findCast(uint64_t id) const noexcept;
+    CastLane* cast() const noexcept;
+    bool hasCast() const noexcept { return liveCastCount() > 0; }
+    size_t liveCastCount() const noexcept;
+    void installCastSrtp(uint64_t id, std::unique_ptr<net::SrtpSession> sealer,
+                         std::unique_ptr<net::SrtpSession> opener);
     void installCastSrtp(std::unique_ptr<net::SrtpSession> sealer,
                          std::unique_ptr<net::SrtpSession> opener);
+    PictureLink* setCastPicture(uint64_t id, IPicturePort& port, const SendLimits& limits);
     PictureLink* setCastPicture(IPicturePort& port, const SendLimits& limits);
+    void clearCastPicture(uint64_t id);
     void clearCastPicture();
+    void setCastSound(uint64_t id, bool on) noexcept;
     void setCastSound(bool on) noexcept;
+    void updateCastMetrics(uint64_t id, uint32_t decodeUs, uint32_t bufferUs, uint32_t fpsMilli,
+                           uint64_t framesDropped) noexcept;
     void updateCastMetrics(uint32_t decodeUs, uint32_t bufferUs, uint32_t fpsMilli,
                            uint64_t framesDropped) noexcept;
+    void dropCast(uint64_t id);
     void dropCast();
 
     struct Closed {
@@ -139,13 +151,15 @@ class ScreenLanes {
         std::shared_ptr<net::SrtpSession> opener;
     };
     Owned* ownedOf(uint32_t streamId) noexcept;
+    OwnedCast* ownedCastOf(uint64_t id) noexcept;
+    OwnedCast* firstOwnedCast() noexcept;
 
     IMediaSocket& socket_;
     GfMultiplyAdd parityKernel_;
     PictureLink::Wake changed_;
 
     LaneTable table_{};
-    std::atomic<CastLane*> castLane_{nullptr};
+    CastLaneTable castTable_{};
     std::unique_ptr<LaneInboundRing> inbound_;
     LaneCounters counters_;
     TimedWake senderWake_;
@@ -155,7 +169,7 @@ class ScreenLanes {
 
     // The control thread's own.
     std::array<Owned, MAX_LANES> owned_;
-    OwnedCast castOwned_;
+    std::array<OwnedCast, MAX_CAST_LANES> castOwned_;
     std::vector<Retired> retired_;
     uint32_t nextSerial_ = 1;
 

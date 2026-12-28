@@ -301,7 +301,12 @@ void testTheDocument() {
     const std::string idle = phone.get().body;
     EXPECT(has(idle, R"("apps":[{"id":"desktop","kind":"desktop","name":"Desktop","running":true,)"
                      R"("source":"system","category":"desktop","steamAppId":null,)"
-                     R"("hasArt":false,"artEtag":null,"closable":false,)"
+                     R"("hasArt":false,"artEtag":null,)"
+                     R"("art":{"cover":{"available":false,"etag":null,"aspect":null},)"
+                     R"("hero":{"available":false,"etag":null,"aspect":null},)"
+                     R"("logo":{"available":false,"etag":null,"aspect":null},)"
+                     R"("icon":{"available":false,"etag":null,"aspect":null}},)"
+                     R"("closable":false,)"
                      R"("sessionModeHint":"desktop"}])"));
     EXPECT(has(idle, R"("sessionMode":"desktop")"));
     EXPECT(has(idle, R"("onGameExit":"stop")"));
@@ -487,10 +492,14 @@ void testClosingAnApp() {
     play.replace(play.find("desktop"), 7, "dev:editor");
     EXPECT_EQ(phone.ask(play).status, 200);
     EXPECT(phone.sees());
-    const std::string entry =
-        R"({"id":"dev:editor","kind":"dev","name":"Editor","running":true,)"
-        R"("source":"system","category":"launcher","steamAppId":null,)"
-        R"("hasArt":false,"artEtag":null,"closable":true,"sessionModeHint":"game")";
+    const std::string entry = R"({"id":"dev:editor","kind":"dev","name":"Editor","running":true,)"
+                              R"("source":"system","category":"launcher","steamAppId":null,)"
+                              R"("hasArt":false,"artEtag":null,)"
+                              R"("art":{"cover":{"available":false,"etag":null,"aspect":null},)"
+                              R"("hero":{"available":false,"etag":null,"aspect":null},)"
+                              R"("logo":{"available":false,"etag":null,"aspect":null},)"
+                              R"("icon":{"available":false,"etag":null,"aspect":null}},)"
+                              R"("closable":true,"sessionModeHint":"game")";
     EXPECT(has(phone.get().body, entry + "}")); // left out while it is not closing
     const Answer closing = phone.close("dev:editor");
     EXPECT_EQ(closing.status, 200);
@@ -1267,7 +1276,7 @@ void testD104RichLibraryAndArtworkRoutes() {
         EXPECT_EQ(jsonStr(jsonObject(art, "hero"), "aspect"), std::string("16:9"));
         EXPECT(jsonBool(jsonObject(art, "logo"), "available"));
         EXPECT_EQ(jsonStr(jsonObject(art, "logo"), "etag"), std::string("\"l-3333\""));
-        EXPECT(jsonObject(art, "logo").at("aspect").is_null());
+        EXPECT_EQ(jsonStr(jsonObject(art, "logo"), "aspect"), std::string("wide"));
         EXPECT(jsonBool(jsonObject(art, "icon"), "available"));
         EXPECT_EQ(jsonStr(jsonObject(art, "icon"), "etag"), std::string("\"i-4444\""));
         EXPECT_EQ(jsonStr(jsonObject(art, "icon"), "aspect"), std::string("1:1"));

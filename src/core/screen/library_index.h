@@ -136,9 +136,9 @@ class LibraryIndexService {
     // Never interpolates `appId` into paths, never holds library.cache across disk I/O,
     // and supports conditional GET ETag -> ArtLookupStatus::NotModified (304).
     ArtLookupResult getArt(const std::string& appId, AppArtVariant variant,
-                           std::string_view ifNoneMatch = {}) const;
+                           std::string_view ifNoneMatch = {}, bool allowFallback = true) const;
     ArtLookupResult getArt(const std::string& appId, std::string_view variantName,
-                           std::string_view ifNoneMatch = {}) const;
+                           std::string_view ifNoneMatch = {}, bool allowFallback = true) const;
 
     size_t cacheBytesUsed() const;
     size_t cacheEntryCount() const;

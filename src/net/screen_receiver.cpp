@@ -96,32 +96,46 @@ void ScreenReceiver::takeNative(std::span<uint8_t> datagram, const MediaAddress&
 void ScreenReceiver::takeCastStun(std::span<const uint8_t> datagram, const MediaAddress& from,
                                   ScreenLane::Clock::time_point arrivedAt) noexcept {
     if (datagram.size() < cast::STUN_HEADER_BYTES) return count(shared_.counters.refusedMalformed);
-    CastLane* lane = shared_.cast.load(std::memory_order_seq_cst);
-    if (lane == nullptr) return count(shared_.counters.refusedUnknownStream);
-    const uint64_t nowUs = lane->clockUs(arrivedAt);
+    bool anyCast = false;
+    CastLane* matchedLane = nullptr;
+    cast::IceLite::Outcome matchedOut{};
+    uint64_t matchedNowUs = 0;
     std::array<uint8_t, cast::STUN_RESPONSE_MAX_BYTES> reply{};
-    const cast::IceLite::Outcome out =
-        lane->ice.get().onBindingRequest(datagram, from, nowUs, reply);
-    if (!out.valid || out.responseBytes == 0) return count(shared_.counters.refusedTag);
+    for (const auto& slot : shared_.castTable) {
+        CastLane* lane = slot.load(std::memory_order_seq_cst);
+        if (lane == nullptr) continue;
+        anyCast = true;
+        const uint64_t nowUs = lane->clockUs(arrivedAt);
+        const cast::IceLite::Outcome out =
+            lane->ice.get().onBindingRequest(datagram, from, nowUs, reply);
+        if (out.valid && out.responseBytes > 0) {
+            matchedLane = lane;
+            matchedOut = out;
+            matchedNowUs = nowUs;
+            break;
+        }
+    }
+    if (!anyCast) return count(shared_.counters.refusedUnknownStream);
+    if (matchedLane == nullptr) return count(shared_.counters.refusedTag);
 
     count(shared_.counters.datagramsReceived);
-    lane->lastStunUs.store(nowUs, std::memory_order_release);
-    if (out.nominatedChanged) {
-        lane->nominated.store(from, std::memory_order_release);
-        lane->status.sendsTo.store(from, std::memory_order_release);
-        lane->status.opened.store(true, std::memory_order_relaxed);
+    matchedLane->lastStunUs.store(matchedNowUs, std::memory_order_release);
+    if (matchedOut.nominatedChanged) {
+        matchedLane->nominated.store(from, std::memory_order_release);
+        matchedLane->status.sendsTo.store(from, std::memory_order_release);
+        matchedLane->status.opened.store(true, std::memory_order_relaxed);
         if (shared_.changed.wake != nullptr) shared_.changed.wake(shared_.changed.target);
     }
 
     LaneInbound* cell = shared_.inbound.claim();
     if (cell == nullptr) return count(shared_.counters.refusedNoRoom);
     cell->inboundKind = LaneInboundKind::CastStunReply;
-    cell->castId = lane->id;
+    cell->castId = matchedLane->id;
     cell->arrivedAt = arrivedAt;
     cell->from = from;
     cell->datagramBytes = datagram.size();
     cell->stunReply = reply;
-    cell->stunReplyBytes = out.responseBytes;
+    cell->stunReplyBytes = matchedOut.responseBytes;
     shared_.inbound.publish();
     shared_.sender.notify();
 }
@@ -131,9 +145,15 @@ void ScreenReceiver::takeCastDtls(std::span<const uint8_t> datagram,
     if (datagram.size() < 13 || datagram.size() > DtlsDatagram::MAX_BYTES) {
         return count(shared_.counters.refusedMalformed);
     }
-    CastLane* lane = shared_.cast.load(std::memory_order_seq_cst);
+    CastLane* lane = nullptr;
+    for (const auto& slot : shared_.castTable) {
+        CastLane* candidate = slot.load(std::memory_order_seq_cst);
+        if (candidate != nullptr && candidate->ice.get().acceptsPeer(from)) {
+            lane = candidate;
+            break;
+        }
+    }
     if (lane == nullptr) return count(shared_.counters.refusedUnknownStream);
-    if (!lane->ice.get().acceptsPeer(from)) return count(shared_.counters.refusedUnknownStream);
     DtlsDatagram* cell = lane->dtlsInbound.claim();
     if (cell == nullptr) return count(shared_.counters.refusedNoRoom);
     std::copy(datagram.begin(), datagram.end(), cell->bytes.begin());
@@ -146,9 +166,15 @@ void ScreenReceiver::takeCastDtls(std::span<const uint8_t> datagram,
 void ScreenReceiver::takeCastSrtcp(std::span<uint8_t> datagram, const MediaAddress& from,
                                    ScreenLane::Clock::time_point arrivedAt) noexcept {
     if (!cast::isRtcpPacket(datagram)) return count(shared_.counters.refusedMalformed);
-    CastLane* lane = shared_.cast.load(std::memory_order_seq_cst);
+    CastLane* lane = nullptr;
+    for (const auto& slot : shared_.castTable) {
+        CastLane* candidate = slot.load(std::memory_order_seq_cst);
+        if (candidate != nullptr && candidate->ice.get().acceptsPeer(from)) {
+            lane = candidate;
+            break;
+        }
+    }
     if (lane == nullptr) return count(shared_.counters.refusedUnknownStream);
-    if (!lane->ice.get().acceptsPeer(from)) return count(shared_.counters.refusedUnknownStream);
     net::SrtpSession* opener = lane->srtcpOpener.load(std::memory_order_seq_cst);
     if (opener == nullptr) return count(shared_.counters.refusedTag);
     const size_t plainLen = opener->unprotectRtcp(datagram, datagram.size());

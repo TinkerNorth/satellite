@@ -50,6 +50,9 @@ class ConfigStore {
     bool screenBlankPhysicalMonitors() const noexcept;
     satellite::screen::HdrMode screenHdrMode() const noexcept;
     satellite::screen::SoundStrategy screenSoundStrategy() const noexcept;
+    uint32_t maxVirtualDisplays() const noexcept;
+    bool autoApproveGuestGamepad() const noexcept;
+    bool allowReversePairingWhenWindowClosed() const noexcept;
 
     bool flush(std::chrono::milliseconds deadline);
     void stop();
@@ -96,5 +99,8 @@ class ConfigStore {
     std::atomic<satellite::screen::HdrMode> screenHdrMode_{satellite::screen::HdrMode::Auto};
     std::atomic<satellite::screen::SoundStrategy> screenSoundStrategy_{
         satellite::screen::SoundStrategy::Auto};
+    std::atomic<uint32_t> maxVirtualDisplays_{4};
+    std::atomic<bool> autoApproveGuestGamepad_{true};
+    std::atomic<bool> allowReversePairingWhenWindowClosed_{false};
     ChangeCallback onChanged_;
 };

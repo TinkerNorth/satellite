@@ -2,6 +2,7 @@
 #include "gamepad_adapter.h"
 
 #include "core/hid_key_map.h"
+#include "core/screen/display_rect_mailbox.h"
 #include "core/touchpad_codec.h"
 #include "core/types.h"
 #include "core/bits.h"
@@ -889,6 +890,23 @@ bool GamepadAdapter::submitRelativeMouseEx(int dx, int dy, const MouseButtons& b
     }
     batch.add(EV_SYN, SYN_REPORT, 0);
     return batch.writeTo(fd);
+}
+
+bool GamepadAdapter::submitAbsolutePointerOnDisplay(uint32_t displayKey, uint16_t xNorm,
+                                                    uint16_t yNorm, const MouseButtons& buttons,
+                                                    uint8_t flags, int wheelV, int wheelH) {
+    uint16_t projectedX = xNorm;
+    uint16_t projectedY = yNorm;
+    if ((flags & POINTER_ABS_FLAG_HAS_MOVE) != 0U) {
+        satellite::screen::DisplayTopologySnapshot snap{};
+        if (satellite::screen::globalDisplayRectTable().read(snap) && snap.count > 0U) {
+            const satellite::screen::VirtualDeskNorm v =
+                satellite::screen::projectNormToVirtualDesk(snap, displayKey, xNorm, yNorm);
+            projectedX = v.x;
+            projectedY = v.y;
+        }
+    }
+    return submitAbsolutePointer(projectedX, projectedY, buttons, flags, wheelV, wheelH);
 }
 
 bool GamepadAdapter::submitAbsolutePointer(uint16_t xNorm, uint16_t yNorm,

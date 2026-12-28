@@ -32,7 +32,7 @@ bool ScreenLanes::start(uint16_t port, std::string& error) {
         const ScopedThreadRole role(ThreadRole::ScreenSend);
         const HotThreadPriority priority;
         const auto sender = std::make_unique<ScreenSender>(
-            ScreenSender::Shared{socket_, table_, castLane_, *inbound_, counters_, senderWake_,
+            ScreenSender::Shared{socket_, table_, castTable_, *inbound_, counters_, senderWake_,
                                  senderPass_, stopping_, parityKernel_, changed_});
         sender->run();
     };
@@ -40,7 +40,7 @@ bool ScreenLanes::start(uint16_t port, std::string& error) {
         const ScopedThreadRole role(ThreadRole::ScreenReceive);
         const HotThreadPriority priority;
         const auto receiver = std::make_unique<ScreenReceiver>(
-            ScreenReceiver::Shared{socket_, table_, castLane_, *inbound_, counters_, senderWake_,
+            ScreenReceiver::Shared{socket_, table_, castTable_, *inbound_, counters_, senderWake_,
                                    receiverPass_, changed_});
         receiver->run();
     };
@@ -61,9 +61,9 @@ void ScreenLanes::stop() {
 
 void ScreenLanes::clear() {
     for (auto& slot : table_) slot.store(nullptr, std::memory_order_seq_cst);
-    castLane_.store(nullptr, std::memory_order_seq_cst);
+    for (auto& slot : castTable_) slot.store(nullptr, std::memory_order_seq_cst);
     for (Owned& owned : owned_) owned = {};
-    castOwned_ = {};
+    for (OwnedCast& owned : castOwned_) owned = {};
     retired_.clear();
 }
 
@@ -139,55 +139,119 @@ void ScreenLanes::clearPicture(uint32_t streamId) {
     senderWake_.notify();
 }
 
-// ---- Cast WebRTC lane ------------------------------------------------------------
+// ---- Cast WebRTC lanes (up to MAX_CAST_LANES) -----------------------------------
+
+ScreenLanes::OwnedCast* ScreenLanes::ownedCastOf(uint64_t id) noexcept {
+    for (OwnedCast& owned : castOwned_) {
+        if (owned.lane && owned.lane->id == id) return &owned;
+    }
+    return nullptr;
+}
+
+ScreenLanes::OwnedCast* ScreenLanes::firstOwnedCast() noexcept {
+    for (OwnedCast& owned : castOwned_) {
+        if (owned.lane) return &owned;
+    }
+    return nullptr;
+}
+
+CastLane* ScreenLanes::findCast(uint64_t id) const noexcept {
+    for (const OwnedCast& owned : castOwned_) {
+        if (owned.lane && owned.lane->id == id) return owned.lane.get();
+    }
+    return nullptr;
+}
+
+CastLane* ScreenLanes::cast() const noexcept {
+    for (const OwnedCast& owned : castOwned_) {
+        if (owned.lane) return owned.lane.get();
+    }
+    return nullptr;
+}
+
+size_t ScreenLanes::liveCastCount() const noexcept {
+    size_t count = 0;
+    for (const OwnedCast& owned : castOwned_) count += owned.lane ? 1U : 0U;
+    return count;
+}
 
 CastLane* ScreenLanes::openCast(const CastLaneSetup& setup) {
-    dropCast();
-    castOwned_.lane = std::make_shared<CastLane>(setup);
-    castLane_.store(castOwned_.lane.get(), std::memory_order_seq_cst);
+    dropCast(setup.id);
+    for (size_t i = 0; i < MAX_CAST_LANES; i++) {
+        if (castOwned_[i].lane) continue;
+        castOwned_[i].lane = std::make_shared<CastLane>(setup);
+        castTable_[i].store(castOwned_[i].lane.get(), std::memory_order_seq_cst);
+        senderWake_.notify();
+        return castOwned_[i].lane.get();
+    }
+    return nullptr;
+}
+
+void ScreenLanes::installCastSrtp(uint64_t id, std::unique_ptr<net::SrtpSession> sealer,
+                                  std::unique_ptr<net::SrtpSession> opener) {
+    OwnedCast* owned = ownedCastOf(id);
+    if (owned == nullptr) return;
+    std::shared_ptr<net::SrtpSession> newSealer(std::move(sealer));
+    std::shared_ptr<net::SrtpSession> newOpener(std::move(opener));
+    owned->lane->srtpSealer.store(newSealer.get(), std::memory_order_seq_cst);
+    owned->lane->srtcpOpener.store(newOpener.get(), std::memory_order_seq_cst);
+    retire(std::exchange(owned->sealer, std::move(newSealer)));
+    retire(std::exchange(owned->opener, std::move(newOpener)));
     senderWake_.notify();
-    return castOwned_.lane.get();
 }
 
 void ScreenLanes::installCastSrtp(std::unique_ptr<net::SrtpSession> sealer,
                                   std::unique_ptr<net::SrtpSession> opener) {
-    if (!castOwned_.lane) return;
-    std::shared_ptr<net::SrtpSession> newSealer(std::move(sealer));
-    std::shared_ptr<net::SrtpSession> newOpener(std::move(opener));
-    castOwned_.lane->srtpSealer.store(newSealer.get(), std::memory_order_seq_cst);
-    castOwned_.lane->srtcpOpener.store(newOpener.get(), std::memory_order_seq_cst);
-    retire(std::exchange(castOwned_.sealer, std::move(newSealer)));
-    retire(std::exchange(castOwned_.opener, std::move(newOpener)));
+    if (OwnedCast* owned = firstOwnedCast()) {
+        installCastSrtp(owned->lane->id, std::move(sealer), std::move(opener));
+    }
+}
+
+PictureLink* ScreenLanes::setCastPicture(uint64_t id, IPicturePort& port,
+                                         const SendLimits& limits) {
+    OwnedCast* owned = ownedCastOf(id);
+    if (owned == nullptr) return nullptr;
+    auto next = std::make_shared<LanePicture>(limits.maxFrameBytes, port, senderWake(), limits,
+                                              nextSerial_++);
+    owned->lane->picture.store(next.get(), std::memory_order_seq_cst);
+    retire(std::exchange(owned->picture, std::move(next)));
     senderWake_.notify();
+    return &owned->picture->link;
 }
 
 PictureLink* ScreenLanes::setCastPicture(IPicturePort& port, const SendLimits& limits) {
-    if (!castOwned_.lane) return nullptr;
-    auto next = std::make_shared<LanePicture>(limits.maxFrameBytes, port, senderWake(), limits,
-                                              nextSerial_++);
-    castOwned_.lane->picture.store(next.get(), std::memory_order_seq_cst);
-    retire(std::exchange(castOwned_.picture, std::move(next)));
+    OwnedCast* owned = firstOwnedCast();
+    return owned != nullptr ? setCastPicture(owned->lane->id, port, limits) : nullptr;
+}
+
+void ScreenLanes::clearCastPicture(uint64_t id) {
+    OwnedCast* owned = ownedCastOf(id);
+    if (owned == nullptr || !owned->picture) return;
+    owned->lane->picture.store(nullptr, std::memory_order_seq_cst);
+    retire(std::exchange(owned->picture, nullptr));
     senderWake_.notify();
-    return &castOwned_.picture->link;
 }
 
 void ScreenLanes::clearCastPicture() {
-    if (!castOwned_.lane || !castOwned_.picture) return;
-    castOwned_.lane->picture.store(nullptr, std::memory_order_seq_cst);
-    retire(std::exchange(castOwned_.picture, nullptr));
+    if (OwnedCast* owned = firstOwnedCast()) clearCastPicture(owned->lane->id);
+}
+
+void ScreenLanes::setCastSound(uint64_t id, bool on) noexcept {
+    OwnedCast* owned = ownedCastOf(id);
+    if (owned == nullptr) return;
+    owned->lane->soundOn.store(on, std::memory_order_seq_cst);
     senderWake_.notify();
 }
 
 void ScreenLanes::setCastSound(bool on) noexcept {
-    if (!castOwned_.lane) return;
-    castOwned_.lane->soundOn.store(on, std::memory_order_seq_cst);
-    senderWake_.notify();
+    if (OwnedCast* owned = firstOwnedCast()) setCastSound(owned->lane->id, on);
 }
 
-void ScreenLanes::updateCastMetrics(uint32_t decodeUs, uint32_t bufferUs, uint32_t fpsMilli,
-                                    uint64_t framesDropped) noexcept {
-    if (!castOwned_.lane) return;
-    CastMetricsAtomics& m = castOwned_.lane->metrics;
+void ScreenLanes::updateCastMetrics(uint64_t id, uint32_t decodeUs, uint32_t bufferUs,
+                                    uint32_t fpsMilli, uint64_t framesDropped) noexcept {
+    OwnedCast* owned = ownedCastOf(id);
+    if (owned == nullptr) return;
+    CastMetricsAtomics& m = owned->lane->metrics;
     m.decodeUs.store(decodeUs, std::memory_order_relaxed);
     m.bufferUs.store(bufferUs, std::memory_order_relaxed);
     m.fpsMilli.store(fpsMilli, std::memory_order_relaxed);
@@ -196,11 +260,32 @@ void ScreenLanes::updateCastMetrics(uint32_t decodeUs, uint32_t bufferUs, uint32
     senderWake_.notify();
 }
 
+void ScreenLanes::updateCastMetrics(uint32_t decodeUs, uint32_t bufferUs, uint32_t fpsMilli,
+                                    uint64_t framesDropped) noexcept {
+    if (OwnedCast* owned = firstOwnedCast()) {
+        updateCastMetrics(owned->lane->id, decodeUs, bufferUs, fpsMilli, framesDropped);
+    }
+}
+
+void ScreenLanes::dropCast(uint64_t id) {
+    for (size_t i = 0; i < MAX_CAST_LANES; i++) {
+        if (!castOwned_[i].lane || castOwned_[i].lane->id != id) continue;
+        castTable_[i].store(nullptr, std::memory_order_seq_cst);
+        retire(std::make_shared<OwnedCast>(std::exchange(castOwned_[i], {})));
+        senderWake_.notify();
+        return;
+    }
+}
+
 void ScreenLanes::dropCast() {
-    if (!castOwned_.lane) return;
-    castLane_.store(nullptr, std::memory_order_seq_cst);
-    retire(std::make_shared<OwnedCast>(std::exchange(castOwned_, {})));
-    senderWake_.notify();
+    bool dropped = false;
+    for (size_t i = 0; i < MAX_CAST_LANES; i++) {
+        if (!castOwned_[i].lane) continue;
+        castTable_[i].store(nullptr, std::memory_order_seq_cst);
+        retire(std::make_shared<OwnedCast>(std::exchange(castOwned_[i], {})));
+        dropped = true;
+    }
+    if (dropped) senderWake_.notify();
 }
 
 void ScreenLanes::retire(std::shared_ptr<void> what) {
@@ -224,8 +309,9 @@ std::vector<MediaAddress> ScreenLanes::destinations() const {
         const MediaAddress to = owned.lane->status.sendsTo.load(std::memory_order_acquire);
         if (to.port != 0) out.push_back(to);
     }
-    if (castOwned_.lane) {
-        const MediaAddress to = castOwned_.lane->nominated.load(std::memory_order_acquire);
+    for (const OwnedCast& owned : castOwned_) {
+        if (!owned.lane) continue;
+        const MediaAddress to = owned.lane->nominated.load(std::memory_order_acquire);
         if (to.port != 0) out.push_back(to);
     }
     return out;

@@ -36,6 +36,15 @@ std::vector<ScreenNotice> TrayScreen::refresh() {
     physicalMonitorsBlanked_ = now.physicalMonitorsBlanked;
     canRestoreDisplays_ = now.physicalMonitorsBlanked || now.blankConfirmPending ||
                           (now.blankPhysicalSupported && now.blankPhysicalEnabled);
+    activeStreamCount_ =
+        now.multiStream.streams.empty() ? now.viewers.size() : now.multiStream.streams.size();
+    castActive_ = now.cast.has_value();
+    castTargets_.clear();
+    for (const screen::CastDevice& dev : now.castDevices.found) {
+        if (dev.capabilityTier == "audio-only") continue;
+        castTargets_.push_back(
+            CastTargetItem{dev.target, dev.name, dev.nativeDish && dev.nativeDish->online});
+    }
     const ScreenSign before =
         std::exchange(sign_, signOf(placeOf(now.picture), placeOf(now.sound)));
     return noticesSince(before, sign_, words_);
@@ -54,8 +63,19 @@ std::string TrayScreen::restoreDisplaysItem() const {
 std::string TrayScreen::stopItem() const { return satellite::tray::stopItem(sign_, words_); }
 
 void TrayScreen::restorePhysicalDisplays() {
-    static_cast<void>(screen_.restorePhysicalDisplays());
+    // P1-4: fire-and-forget onto ScreenWorker so ThreadRole::Gui never blocks on CCD.
+    screen_.restorePhysicalDisplaysAsync();
     screen_.settingsChanged();
+}
+
+void TrayScreen::startCastToTarget(const std::string& targetId) {
+    (void)screen_.startCastAdmin(targetId, true, cast::StreamOverlayMode::Intro);
+}
+
+void TrayScreen::toggleCastOverlay() {
+    castOverlayPinned_ = !castOverlayPinned_;
+    (void)screen_.setCastOverlay(castOverlayPinned_ ? cast::StreamOverlayMode::Pinned
+                                                    : cast::StreamOverlayMode::Off);
 }
 
 void TrayScreen::stopEverything() { screen_.stopShowing(); }

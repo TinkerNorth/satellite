@@ -51,6 +51,8 @@ class PictureRing {
 
     // Consumer.
     bool any() const noexcept;
+    bool hasPending() const noexcept { return any(); }
+    bool hasFreeSlot() const noexcept;
     const Cell* next() const noexcept; // the oldest one not taken yet
     void take() noexcept;              // it stays readable for KEPT more
     const Cell* kept(uint32_t frame) const noexcept;

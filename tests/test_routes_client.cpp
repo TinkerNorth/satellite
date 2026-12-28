@@ -901,26 +901,70 @@ int main() {
             EXPECT(!pins.isWindowOpen());
         }
         {
-            TEST("Protocol 7 SPAKE2+ pairing agrees on shared key over channel binding");
+            TEST("Protocol 8 SAT-P0-3: strict 2-step SPAKE2+ confirmation (wrong confirm burns "
+                 "PIN; valid confirm pairs)");
             const PinSnapshot snap = pins.openWindow(6);
             std::string clientStateHex, msg1Hex;
             EXPECT(pakeSpake2PlusClientInit(snap.currentPin, "", clientStateHex, msg1Hex));
-            auto res = cli.Post(
+            auto step1 = cli.Post(
                 "/api/pair",
-                std::string(R"({"protocolVersion":7,"deviceId":"dev-v7-pake","deviceName":"PAKE",)"
+                std::string(R"({"protocolVersion":8,"deviceId":"dev-v7-pake","deviceName":"PAKE",)"
                             R"("pake":{"suite":"spake2plus-x25519","msg1":")") +
                     msg1Hex + R"("}})",
                 "application/json");
-            EXPECT(res && res->status == 200);
-            if (res) {
-                Json j = parseJson(res->body);
-                EXPECT_EQ(jsonBool(j, "ok"), true);
-                EXPECT(j.contains("pake"));
-                std::string clientDerived;
-                EXPECT(pakeSpake2PlusClientFinish(snap.currentPin, "", clientStateHex,
-                                                  jsonStr(j["pake"], "msg2"),
-                                                  jsonStr(j["pake"], "confirm"), clientDerived));
+            EXPECT(step1 && step1->status == 200);
+            // Step 1 MUST NOT persist the device before client key confirmation!
+            EXPECT_EQ(storedKeyHex("dev-v7-pake"), std::string(""));
+            if (step1) {
+                Json j1 = parseJson(step1->body);
+                EXPECT_EQ(jsonBool(j1, "ok"), true);
+                EXPECT_EQ(jsonStr(j1, "step"), std::string("confirm"));
+                const std::string pakeSid = jsonStr(j1, "pakeSessionId");
+                EXPECT(!pakeSid.empty());
+                EXPECT(j1.contains("pake"));
+                std::string clientDerived, confirmClient;
+                EXPECT(pakeSpake2PlusClientFinish(
+                    snap.currentPin, "", clientStateHex, jsonStr(j1["pake"], "msg2"),
+                    jsonStr(j1["pake"], "confirmServer"), clientDerived, &confirmClient));
+                auto step2 = cli.Post(
+                    "/api/pair",
+                    std::string(
+                        R"({"protocolVersion":8,"deviceId":"dev-v7-pake","deviceName":"PAKE",)"
+                        R"("pake":{"suite":"spake2plus-x25519","pakeSessionId":")") +
+                        pakeSid + R"(","confirmClient":")" + confirmClient + R"("}})",
+                    "application/json");
+                EXPECT(step2 && step2->status == 200);
+                if (step2) {
+                    Json j2 = parseJson(step2->body);
+                    EXPECT_EQ(jsonBool(j2, "ok"), true);
+                    EXPECT_EQ(jsonStr(j2, "message"), std::string("paired successfully"));
+                }
                 EXPECT_EQ(storedKeyHex("dev-v7-pake"), clientDerived);
+            }
+
+            // Wrong Step 2 confirm burns PIN with 429 and leaves PairedStore untouched!
+            const PinSnapshot badSnap = pins.openWindow(6);
+            std::string badState, badMsg1;
+            EXPECT(pakeSpake2PlusClientInit("000000", "", badState, badMsg1));
+            auto badStep1 = cli.Post(
+                "/api/pair",
+                std::string(R"({"protocolVersion":8,"deviceId":"dev-bad-pake","deviceName":"Bad",)"
+                            R"("pake":{"suite":"spake2plus-x25519","msg1":")") +
+                    badMsg1 + R"("}})",
+                "application/json");
+            EXPECT(badStep1 && badStep1->status == 200);
+            if (badStep1) {
+                const std::string badSid = jsonStr(parseJson(badStep1->body), "pakeSessionId");
+                auto badStep2 = cli.Post(
+                    "/api/pair",
+                    std::string(
+                        R"({"protocolVersion":8,"deviceId":"dev-bad-pake","deviceName":"Bad",)"
+                        R"("pake":{"suite":"spake2plus-x25519","pakeSessionId":")") +
+                        badSid + R"(","confirmClient":")" + std::string(64, 'a') + R"("}})",
+                    "application/json");
+                EXPECT(badStep2 && badStep2->status == 429);
+                EXPECT_EQ(storedKeyHex("dev-bad-pake"), std::string(""));
+                EXPECT(!pins.isWindowOpen());
             }
         }
         {
@@ -928,12 +972,14 @@ int main() {
             auto res = cli.Get("/api/host");
             EXPECT(res && res->status == 200);
             if (res) {
-                EXPECT(res->body.size() < 400);
+                EXPECT(res->body.size() < 600);
                 Json j = parseJson(res->body);
                 EXPECT_EQ(jsonStr(j, "software"), std::string("satellite"));
                 EXPECT_EQ(jsonInt(j, "protocolVersion"), static_cast<long>(PROTOCOL_VERSION));
                 EXPECT_EQ(jsonStr(j, "machineId").size(), size_t{32});
                 EXPECT(j.contains("gamestreamHost"));
+                EXPECT(j.contains("multiStream"));
+                EXPECT(j.contains("inputModel"));
             }
         }
         {
@@ -1006,7 +1052,18 @@ int main() {
 
         // ---- pairing: path B (dish PIN + poll) -----------------------------------
         {
-            TEST("path B: clientPin registers a pending request");
+            TEST("P2-1 path B: rejected with 403 when pairing window is closed");
+            pins.closeWindow();
+            auto closedRes =
+                cli.Post("/api/pair",
+                         R"({"protocolVersion":2,"deviceId":"dev-b-closed","deviceName":"B",
+                    "clientPin":"7391"})",
+                         "application/json");
+            EXPECT(closedRes && closedRes->status == 403);
+
+            TEST("path B: clientPin registers a pending request when window is open");
+            resetPairRequestsForTest();
+            (void)pins.openWindow(4);
             auto res = cli.Post("/api/pair",
                                 R"({"protocolVersion":2,"deviceId":"dev-b-poll","deviceName":"B",
                                     "clientPin":"7391"})",
@@ -1052,6 +1109,7 @@ int main() {
         }
         {
             TEST("path B: poll after operator deny reads none (deny erases the request)");
+            (void)pins.openWindow(4);
             auto res = cli.Post("/api/pair",
                                 R"({"protocolVersion":2,"deviceId":"dev-b-deny","deviceName":"B2",
                                     "clientPin":"4185"})",

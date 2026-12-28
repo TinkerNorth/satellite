@@ -318,9 +318,14 @@ GameStreamSatelliteAdapter::GameStreamSatelliteAdapter(GameStreamSatelliteOption
     feedbackCallbacks_.onLightbar = &GameStreamSatelliteAdapter::onBackendLightbarThunk;
     feedbackCallbacks_.onTriggerEffects = &GameStreamSatelliteAdapter::onBackendTriggersThunk;
     feedbackCallbacks_.onPlayerLeds = &GameStreamSatelliteAdapter::onBackendPlayerLedsThunk;
+
+    if (screen_ != nullptr) {
+        screen_->setExternalStopCallback([this] { stopSession(); });
+    }
 }
 
 GameStreamSatelliteAdapter::~GameStreamSatelliteAdapter() {
+    if (screen_ != nullptr) { screen_->setExternalStopCallback({}); }
     try {
         stop();
     } catch (const std::exception& e) {

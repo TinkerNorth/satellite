@@ -153,6 +153,18 @@ satellite::screen::SoundStrategy ConfigStore::screenSoundStrategy() const noexce
     return screenSoundStrategy_.load(std::memory_order_acquire);
 }
 
+uint32_t ConfigStore::maxVirtualDisplays() const noexcept {
+    return maxVirtualDisplays_.load(std::memory_order_acquire);
+}
+
+bool ConfigStore::autoApproveGuestGamepad() const noexcept {
+    return autoApproveGuestGamepad_.load(std::memory_order_acquire);
+}
+
+bool ConfigStore::allowReversePairingWhenWindowClosed() const noexcept {
+    return allowReversePairingWhenWindowClosed_.load(std::memory_order_acquire);
+}
+
 bool ConfigStore::flush(std::chrono::milliseconds deadline) {
     std::unique_lock<TrackedMutex> lk(writeMtx_);
     const uint64_t wanted = generation_;
@@ -251,4 +263,8 @@ void ConfigStore::publishHotFields(const Config& cfg) noexcept {
     screenSoundStrategy_.store(satellite::screen::parseSoundStrategy(cfg.screenSoundStrategy)
                                    .value_or(satellite::screen::SoundStrategy::Auto),
                                std::memory_order_release);
+    maxVirtualDisplays_.store(cfg.maxVirtualDisplays, std::memory_order_release);
+    autoApproveGuestGamepad_.store(cfg.autoApproveGuestGamepad, std::memory_order_release);
+    allowReversePairingWhenWindowClosed_.store(cfg.allowReversePairingWhenWindowClosed,
+                                               std::memory_order_release);
 }

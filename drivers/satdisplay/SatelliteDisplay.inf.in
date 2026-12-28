@@ -1,0 +1,82 @@
+; SPDX-License-Identifier: MIT
+; SatelliteDisplay.inf
+; Universal DIRID-13 UMDF2 IddCx 1.10 Indirect Display Driver for Satellite.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+ClassVer    = 2.0
+Provider    = %ManufacturerName%
+CatalogFile = SatelliteDisplay.cat
+DriverVer   = @SATDISPLAY_DRIVER_DATE@,@SATDISPLAY_DRIVER_VERSION@
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTamd64.10.0...22621
+
+[Standard.NTamd64.10.0...22621]
+%DeviceName% = Device_Install, Root\SatelliteDisplay
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+SatelliteDisplay.dll = 1
+
+[DestinationDirs]
+UMDriverCopy = 13
+
+[Device_Install.NT]
+Include      = wudfrd.inf
+Needs        = Wudfrd_Install.NT
+CopyFiles    = UMDriverCopy
+AddReg       = Device_Install_AddReg
+FeatureScore = F9
+
+[Device_Install_AddReg]
+HKR,,IndirectDisplay,0x00010001,1
+HKR,,EnableActiveDisplayOnSession0,0x00010001,1
+
+[Device_Install.NT.HW]
+AddReg = Device_Install_Hw_AddReg
+
+[Device_Install_Hw_AddReg]
+HKR,,"UpperFilters",0x00010000,"IndirectKmd"
+HKR,"WUDF","DeviceGroupId",0x00000000,"SatelliteDisplayGroup"
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GRGW;;;IU)"
+
+[Device_Install.NT.Interfaces]
+AddInterface = {27676b45-e314-4f36-afc5-2ad7cf508afc},,ControlInterface
+
+[ControlInterface]
+AddReg = ControlInterface_AddReg
+
+[ControlInterface_AddReg]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GRGW;;;IU)"
+
+[Device_Install.NT.Services]
+Include = wudfrd.inf
+Needs   = Wudfrd_Install.NT.Services
+
+[Device_Install.NT.Wdf]
+UmdfService                = SatelliteDisplay,SatelliteDisplay_Install
+UmdfServiceOrder           = SatelliteDisplay
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+UmdfFileObjectPolicy       = AllowNullAndUnknownFileObjects
+UmdfHostProcessSharing     = ProcessSharingDisabled
+UmdfFsContextUsePolicy     = CannotUseFsContexts
+UmdfImpersonationLevel     = Impersonation
+UmdfExtensions             = IddCx0102
+
+[SatelliteDisplay_Install]
+UmdfLibraryVersion = 2.33.0
+ServiceBinary      = %13%\SatelliteDisplay.dll
+
+[UMDriverCopy]
+SatelliteDisplay.dll
+
+[Strings]
+ManufacturerName = "TinkerNorth"
+DeviceName       = "Satellite Display"
+DiskName         = "Satellite Display Installation Disk"

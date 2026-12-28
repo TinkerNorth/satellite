@@ -7,11 +7,11 @@
 #include "core/types.h"
 #include "net/udp_media_socket.h"
 #ifdef _WIN32
-#include "platform/windows/screen/vdisplay_broker_client.h"
 #include "platform/windows/screen/wasapi_sound.h"
 #include "platform/windows/screen/win_apps_port.h"
 #include "platform/windows/screen/win_display_topology.h"
 #include "platform/windows/screen/win_keep_awake.h"
+#include "platform/windows/screen/win_virtual_display_pool.h"
 #include "platform/windows/screen/windows_picture_port.h"
 #elif defined(__linux__)
 #include "platform/linux/screen/linux_screen_host.h"
@@ -59,7 +59,7 @@ namespace {
 
 class SharedVirtualDisplayPort final : public IVirtualDisplayPort {
   public:
-    explicit SharedVirtualDisplayPort(std::shared_ptr<win::WindowsVirtualDisplayPort> inner)
+    explicit SharedVirtualDisplayPort(std::shared_ptr<win::WinVirtualDisplayPool> inner)
         : inner_(std::move(inner)) {}
     VirtualDisplayDriverInfo probeDriver() override { return inner_->probeDriver(); }
     VirtualDisplayState startVirtualDisplay(const VirtualDisplayStartSpec& spec,
@@ -70,7 +70,7 @@ class SharedVirtualDisplayPort final : public IVirtualDisplayPort {
     VirtualDisplayState currentState() const override { return inner_->currentState(); }
 
   private:
-    std::shared_ptr<win::WindowsVirtualDisplayPort> inner_;
+    std::shared_ptr<win::WinVirtualDisplayPool> inner_;
 };
 
 class SharedDisplayTopologyPort final : public IDisplayTopologyPort {
@@ -85,8 +85,16 @@ class SharedDisplayTopologyPort final : public IDisplayTopologyPort {
                                std::string& errorDetail) override {
         return inner_->blankPhysicalMonitors(virtualDisplayId, errorDetail);
     }
+    bool blankPhysicalMonitorsList(const std::vector<std::string>& activeVirtualDisplayIds,
+                                   std::string& errorDetail) override {
+        return inner_->blankPhysicalMonitorsList(activeVirtualDisplayIds, errorDetail);
+    }
     bool restorePhysicalMonitors(std::string& errorDetail) override {
         return inner_->restorePhysicalMonitors(errorDetail);
+    }
+    bool restorePhysicalMonitorsEx(std::string& errorDetail,
+                                   bool keepActiveVirtualDisplays) override {
+        return inner_->restorePhysicalMonitorsEx(errorDetail, keepActiveVirtualDisplays);
     }
     bool recoverFromDirtyJournalOnStartup(std::string& errorDetail) override {
         return inner_->recoverFromDirtyJournalOnStartup(errorDetail);
@@ -117,7 +125,7 @@ ScreenHostPorts ScreenHostPorts::make(bool synthetic, ILogPort* log,
     } else {
 #ifdef _WIN32
         callbacks = {};
-        auto vdisplay = std::make_shared<win::WindowsVirtualDisplayPort>();
+        auto vdisplay = std::make_shared<win::WinVirtualDisplayPool>();
         auto topology = std::make_shared<win::WindowsDisplayTopologyPort>(vdisplay);
         out.picture_ = std::make_unique<win::WindowsPicturePort>(vdisplay, topology);
         out.sound_ = std::make_unique<WasapiSoundPort>(log);

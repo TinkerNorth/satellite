@@ -57,7 +57,8 @@ void testLiveWebRtcSharedPortNackPliAndKeepalive() {
     // Wait for SDP answer, ICE nomination, DTLS handshake with verified server fingerprint,
     // and live H.264 video + 20 ms Opus audio + RTCP SR.
     EXPECT(waitUntil([&] { return peer.answerParsed.load(); }));
-    EXPECT(peer.appSectionRejected.load());
+    EXPECT(peer.appSectionAccepted.load());
+    EXPECT(!peer.appSectionRejected.load());
     EXPECT(waitUntil([&] { return peer.iceNominated.load(); }));
     EXPECT(waitUntil([&] { return peer.dtlsEstablished.load(); }));
     EXPECT(peer.serverFingerprintMatched.load());

@@ -86,6 +86,10 @@ class DtlsTransport {
     // Returns bytes written to `out`, or 0 when no datagrams are queued.
     size_t pollOutgoing(std::span<uint8_t> out) noexcept;
 
+    // Decrypted DTLS application data (SCTP over DTLS for WebRTC DataChannel).
+    size_t readApplicationData(std::span<uint8_t> out) noexcept;
+    bool writeApplicationData(std::span<const uint8_t> data);
+
   private:
     DtlsTransport() = default;
 
@@ -103,6 +107,7 @@ class DtlsTransport {
     std::optional<SrtpKeyMaterial> keys_;
     std::vector<uint8_t> rawOut_;
     std::deque<std::vector<uint8_t>> outgoing_;
+    std::deque<std::vector<uint8_t>> inboundAppData_;
 };
 
 } // namespace satellite::net

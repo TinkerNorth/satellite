@@ -12,6 +12,7 @@
 #include "net/session_crypto.h"
 #include "net/tls.h"
 #include "gamestream/gs_satellite_adapter.h"
+#include "platform/windows/win_clipboard_bridge.h"
 #include "tray.h"
 #include "toast.h"
 #include "app_lifecycle.h"
@@ -448,6 +449,16 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
     satellite::screen::ScreenService screen(
         screenPorts.refs(), screenSettingsFromConfig(), svc, screenEpoch, logAdapter,
         satellite::screen::fastestGfKernel().multiplyAdd, screenWaits, castMedia);
+    satellite::win::WinClipboardBridge clipboardBridge;
+    clipboardBridge.start();
+    svc.setClipboardCallback([&clipboardBridge](uint32_t token, const ClipboardMessage& msg) {
+        clipboardBridge.onClientClipboard(token, msg);
+    });
+    svc.setSessionModeCallback([&screen](uint32_t, const SessionModeMessage& msg) {
+        screen.setSessionModeFromClient(msg.mode == SESSION_MODE_GAME
+                                            ? satellite::screen::SessionModeKind::Game
+                                            : satellite::screen::SessionModeKind::Desktop);
+    });
     svc.setScreenHost({[&screen] { return screen.mediaSupport(); }, screenAllowedFromConfig,
                        &screenEpoch, &clientAdapter, &screen});
     svc.setSessionWakeCallback(wakeMaintenance);

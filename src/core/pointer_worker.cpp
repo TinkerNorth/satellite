@@ -4,9 +4,12 @@
 
 #include "core/tracked_mutex.h"
 
+#include <bit>
+
 namespace {
 
 constexpr int NAME_READ_ATTEMPTS = 64;
+constexpr auto POINTER_ARBITRATION_HYSTERESIS = std::chrono::milliseconds(250);
 
 } // namespace
 
@@ -90,6 +93,8 @@ void PointerWorker::post(const PointerCommand& command) {
         // dropped release to ReleaseAll or record Retry in lock-free atomics.
         if (command.kind == PointerCommand::Kind::Retry) {
             overflowRetry_.store(true, std::memory_order_seq_cst);
+        } else if (command.kind == PointerCommand::Kind::ReleaseAllKeys) {
+            overflowReleaseAllKeys_.store(true, std::memory_order_seq_cst);
         } else if (command.kind == PointerCommand::Kind::Release ||
                    command.kind == PointerCommand::Kind::ReleaseSession ||
                    command.kind == PointerCommand::Kind::ReleaseAll) {
@@ -116,6 +121,7 @@ void PointerWorker::run() {
         PointerFrame frame;
         while (frames_->pop(frame)) {
             if (commands_->depth() != 0 || overflowReleaseAll_.load(std::memory_order_seq_cst) ||
+                overflowReleaseAllKeys_.load(std::memory_order_seq_cst) ||
                 overflowRetry_.load(std::memory_order_seq_cst)) {
                 flushPending(pending);
                 drainCommands();
@@ -135,6 +141,7 @@ void PointerWorker::run() {
 bool PointerWorker::hasWork() const {
     return !frames_->empty() || commands_->depth() != 0 ||
            overflowReleaseAll_.load(std::memory_order_seq_cst) ||
+           overflowReleaseAllKeys_.load(std::memory_order_seq_cst) ||
            overflowRetry_.load(std::memory_order_seq_cst) ||
            stopping_.load(std::memory_order_seq_cst);
 }
@@ -151,6 +158,13 @@ bool PointerWorker::drainCommands() {
         PointerCommand releaseAll;
         releaseAll.kind = PointerCommand::Kind::ReleaseAll;
         apply(releaseAll);
+        commandsDone_.fetch_add(1, std::memory_order_release);
+        any = true;
+    }
+    if (overflowReleaseAllKeys_.exchange(false, std::memory_order_seq_cst)) {
+        PointerCommand releaseKeys;
+        releaseKeys.kind = PointerCommand::Kind::ReleaseAllKeys;
+        apply(releaseKeys);
         commandsDone_.fetch_add(1, std::memory_order_release);
         any = true;
     }
@@ -176,14 +190,34 @@ void PointerWorker::flushPending(PendingSubmit& pending) {
 void PointerWorker::process(const PointerFrame& frame, PendingSubmit& pending) {
     if (frame.kind == PointerFrame::Kind::Keyboard) {
         flushPending(pending);
-        const bool ok = backend_.submitKeyboard(frame.keyboard.hidUsage, frame.keyboard.modifiers,
-                                                frame.keyboard.flags);
+        const bool down = (frame.keyboard.flags & KEYBOARD_FLAG_DOWN) != 0U;
+        const uint16_t usage = frame.keyboard.hidUsage;
+        bool shouldEmit = true;
+        if (frame.slot >= 0 && static_cast<size_t>(frame.slot) < MAX_SESSIONS && usage < 256U) {
+            Session& sess = session(frame.slot, frame.row);
+            const size_t wordIdx = static_cast<size_t>(usage >> 6U);
+            const uint64_t bit = 1ULL << (usage & 63U);
+            if (down) {
+                sess.heldKeys[wordIdx] |= bit;
+            } else {
+                sess.heldKeys[wordIdx] &= ~bit;
+                if (anyOtherSessionHoldsKey(frame.slot, usage)) shouldEmit = false;
+            }
+        }
+        const bool ok = shouldEmit ? backend_.submitKeyboard(usage, frame.keyboard.modifiers,
+                                                             frame.keyboard.flags)
+                                   : true;
         lastFrameOk_.store(ok, std::memory_order_release);
         return;
     }
     if (frame.kind == PointerFrame::Kind::ReleaseAllKeys) {
         flushPending(pending);
-        backend_.releaseAllKeys();
+        if (frame.slot >= 0 && static_cast<size_t>(frame.slot) < MAX_SESSIONS) {
+            releaseSessionKeys(frame.slot);
+        } else {
+            clearAllSessionKeys();
+            backend_.releaseAllKeys();
+        }
         lastFrameOk_.store(true, std::memory_order_release);
         return;
     }
@@ -201,9 +235,20 @@ void PointerWorker::process(const PointerFrame& frame, PendingSubmit& pending) {
     }
     if (frame.kind == PointerFrame::Kind::AbsPointer) {
         flushPending(pending);
-        const bool ok =
-            backend_.submitAbsolutePointer(frame.abs.xNorm, frame.abs.yNorm, frame.abs.buttons,
-                                           frame.abs.flags, frame.abs.wheelV, frame.abs.wheelH);
+        const bool hasBtn = (frame.abs.flags & POINTER_ABS_FLAG_HAS_BUTTONS) != 0U;
+        if (!pointerArbitrationAllows(frame.slot, frame.row, frame.displayKey, hasBtn)) {
+            lastFrameOk_.store(true, std::memory_order_release);
+            return;
+        }
+        const bool ok = backend_.submitAbsolutePointerOnDisplay(
+            frame.displayKey, frame.abs.xNorm, frame.abs.yNorm, frame.abs.buttons, frame.abs.flags,
+            frame.abs.wheelV, frame.abs.wheelH);
+        if (frame.slot >= 0 && static_cast<size_t>(frame.slot) < MAX_SESSIONS) {
+            Session& sess = session(frame.slot, frame.row);
+            sess.lastDisplayKey = frame.displayKey;
+            if (ok && hasBtn) sess.absButtons = frame.abs.buttons;
+            record(frame.slot, frame.row, ok);
+        }
         lastFrameOk_.store(ok, std::memory_order_release);
         return;
     }
@@ -264,6 +309,11 @@ void PointerWorker::process(const PointerFrame& frame, PendingSubmit& pending) {
         motion = touchpadPointerMotion(prev, prevValid, frame.report, pad.remX, pad.remY);
     }
 
+    if (!pointerArbitrationAllows(frame.slot, frame.row, frame.displayKey, motion.buttonsChanged)) {
+        lastFrameOk_.store(true, std::memory_order_release);
+        return;
+    }
+
     // Flush any coalesced motion from a different session or before a button edge
     // so press/release events always land at their exact cursor coordinates.
     if (pending.active &&
@@ -316,6 +366,59 @@ void PointerWorker::releaseAllButtons() {
     if (anyHeld) retryPending_.store(!submit(0, 0, 0), std::memory_order_release);
 }
 
+void PointerWorker::releaseSessionKeys(int slot) {
+    if (slot < 0 || static_cast<size_t>(slot) >= MAX_SESSIONS) return;
+    Session& sess = sessions_[static_cast<size_t>(slot)];
+    for (size_t w = 0; w < sess.heldKeys.size(); ++w) {
+        uint64_t mask = sess.heldKeys[w];
+        sess.heldKeys[w] = 0ULL;
+        while (mask != 0ULL) {
+            const unsigned bit = static_cast<unsigned>(std::countr_zero(mask));
+            mask &= (mask - 1ULL);
+            const auto usage = static_cast<uint16_t>(w * 64U + bit);
+            if (!anyOtherSessionHoldsKey(slot, usage)) {
+                (void)backend_.submitKeyboard(usage, 0U, 0U);
+            }
+        }
+    }
+}
+
+void PointerWorker::clearAllSessionKeys() {
+    for (Session& sess : sessions_) sess.heldKeys = {};
+}
+
+bool PointerWorker::anyOtherSessionHoldsKey(int skipSlot, uint16_t hidUsage) const noexcept {
+    if (hidUsage >= 256U) return false;
+    const size_t wordIdx = static_cast<size_t>(hidUsage >> 6U);
+    const uint64_t bit = 1ULL << (hidUsage & 63U);
+    for (size_t i = 0; i < sessions_.size(); ++i) {
+        if (static_cast<int>(i) == skipSlot) continue;
+        if ((sessions_[i].heldKeys[wordIdx] & bit) != 0ULL) return true;
+    }
+    return false;
+}
+
+bool PointerWorker::pointerArbitrationAllows(int slot, uint32_t row, uint32_t displayKey,
+                                             bool hasButtonEdge) {
+    if (slot < 0) return true;
+    const auto now = std::chrono::steady_clock::now();
+    // Always allow explicit mouse button press/release edges so button state
+    // transitions are never swallowed and shared multi-session button ownership
+    // stays intact; apply 250 ms hysteresis only to conflicting cursor motion.
+    if (hasButtonEdge || pointerOwnerSlot_ < 0 ||
+        (pointerOwnerSlot_ == slot && pointerOwnerRow_ == row) ||
+        (displayKey != 0U && pointerOwnerDisplayKey_ != 0U &&
+         displayKey != pointerOwnerDisplayKey_) ||
+        (now - pointerOwnerLastAt_) >= POINTER_ARBITRATION_HYSTERESIS) {
+        pointerOwnerSlot_ = slot;
+        pointerOwnerRow_ = row;
+        pointerOwnerDisplayKey_ = displayKey;
+        pointerOwnerLastAt_ = now;
+        return true;
+    }
+    return false;
+}
+
 void PointerWorker::apply(const PointerCommand& command) {
     switch (command.kind) {
     case PointerCommand::Kind::Release: {
@@ -330,10 +433,23 @@ void PointerWorker::apply(const PointerCommand& command) {
     }
     case PointerCommand::Kind::ReleaseSession: {
         if (command.slot < 0 || static_cast<size_t>(command.slot) >= MAX_SESSIONS) return;
+        // Release ONLY this session's held keys (preserving sibling sessions' keys, P1-8)
+        // and immediately hand off pointer ownership without hysteresis stall.
+        releaseSessionKeys(command.slot);
+        if (pointerOwnerSlot_ == command.slot) {
+            pointerOwnerSlot_ = -1;
+            pointerOwnerRow_ = 0;
+            pointerOwnerDisplayKey_ = 0;
+        }
+        Session& sess = sessions_[static_cast<size_t>(command.slot)];
+        const bool anyAbsHeld = sess.absButtons.left || sess.absButtons.right ||
+                                sess.absButtons.middle || sess.absButtons.back ||
+                                sess.absButtons.forward;
+        sess.absButtons = MouseButtons{};
         Pad& pad = sessionPads_[static_cast<size_t>(command.slot)];
         if (command.stamp > pad.releaseStamp) pad.releaseStamp = command.stamp;
         const bool anyHeld = pad.buttons.left || pad.buttons.right || pad.buttons.middle ||
-                             pad.buttons.back || pad.buttons.forward;
+                             pad.buttons.back || pad.buttons.forward || anyAbsHeld;
         pad.buttons = MouseButtons{};
         pad.prevValid = false;
         pad.remX = 0.0f;
@@ -343,7 +459,15 @@ void PointerWorker::apply(const PointerCommand& command) {
         return;
     }
     case PointerCommand::Kind::ReleaseAll:
+        clearAllSessionKeys();
+        pointerOwnerSlot_ = -1;
+        pointerOwnerRow_ = 0;
+        pointerOwnerDisplayKey_ = 0;
         releaseAllButtons();
+        return;
+    case PointerCommand::Kind::ReleaseAllKeys:
+        clearAllSessionKeys();
+        backend_.releaseAllKeys();
         return;
     case PointerCommand::Kind::Retry:
         if (!retryPending_.load(std::memory_order_acquire)) return;

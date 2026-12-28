@@ -148,14 +148,13 @@ void assignArtManifestFromEntry(FoundApp& app, const IndexedArtEntry& entry) {
     fillVariant(entry.variants[appArtVariantIndex(AppArtVariant::Logo)], app.art.logo);
     fillVariant(entry.variants[appArtVariantIndex(AppArtVariant::Icon)], app.art.icon);
 
-    app.hasArt = app.art.cover.available || app.art.hero.available || app.art.logo.available ||
-                 app.art.icon.available;
+    // Legacy `hasArt` / `artEtag` reflect opaque artwork variants (cover/hero/icon)
+    // and never advertise logo-only entries as a full card backdrop.
+    app.hasArt = app.art.cover.available || app.art.hero.available || app.art.icon.available;
     if (app.art.cover.available) {
         app.artEtag = app.art.cover.etag;
     } else if (app.art.hero.available) {
         app.artEtag = app.art.hero.etag;
-    } else if (app.art.logo.available) {
-        app.artEtag = app.art.logo.etag;
     } else if (app.art.icon.available) {
         app.artEtag = app.art.icon.etag;
     } else {
@@ -465,38 +464,63 @@ std::shared_ptr<const LibrarySnapshot> LibraryIndexService::snapshot() const {
 }
 
 ArtLookupResult LibraryIndexService::getArt(const std::string& appId, std::string_view variantName,
-                                            std::string_view ifNoneMatch) const {
-    return getArt(appId, parseAppArtVariant(variantName), ifNoneMatch);
+                                            std::string_view ifNoneMatch,
+                                            bool allowFallback) const {
+    return getArt(appId, parseAppArtVariant(variantName), ifNoneMatch, allowFallback);
 }
 
 ArtLookupResult LibraryIndexService::getArt(const std::string& appId, AppArtVariant variant,
-                                            std::string_view ifNoneMatch) const {
-    if (appId.empty()) return {ArtLookupStatus::NotFound, std::nullopt, {}};
-    const size_t varIdx = appArtVariantIndex(variant);
+                                            std::string_view ifNoneMatch,
+                                            bool allowFallback) const {
+    if (appId.empty()) return {ArtLookupStatus::NotFound, std::nullopt, {}, variant, {}};
 
     IndexedArtSlot slotCopy;
     CacheKey key;
+    AppArtVariant resolvedVariant = variant;
     {
         std::lock_guard<TrackedMutex> lock(cacheMutex_);
-        if (!snapshot_) return {ArtLookupStatus::NotFound, std::nullopt, {}};
+        if (!snapshot_) return {ArtLookupStatus::NotFound, std::nullopt, {}, variant, {}};
         const auto artIt = snapshot_->artIndex.find(appId);
         if (artIt == snapshot_->artIndex.end()) {
-            return {ArtLookupStatus::NotFound, std::nullopt, {}};
-        }
-        const IndexedArtSlot& slot = artIt->second.variants[varIdx];
-        if (!slot.available) return {ArtLookupStatus::NotFound, std::nullopt, {}};
-
-        if (ifNoneMatchMatches(ifNoneMatch, slot.etag)) {
-            return {ArtLookupStatus::NotModified, std::nullopt, slot.etag};
+            return {ArtLookupStatus::NotFound, std::nullopt, {}, variant, {}};
         }
 
-        key = CacheKey{appId, static_cast<uint8_t>(varIdx), slot.etag};
+        size_t orderCount = 1U;
+        const std::array<AppArtVariant, 3> order = artFallbackOrder(variant, orderCount);
+        const size_t limit = allowFallback ? orderCount : 1U;
+        const IndexedArtSlot* selected = nullptr;
+        size_t resolvedIdx = appArtVariantIndex(variant);
+        for (size_t i = 0; i < limit; ++i) {
+            const AppArtVariant cand = order[i];
+            const size_t idx = appArtVariantIndex(cand);
+            if (artIt->second.variants[idx].available) {
+                selected = &artIt->second.variants[idx];
+                resolvedVariant = cand;
+                resolvedIdx = idx;
+                break;
+            }
+        }
+        if (selected == nullptr) {
+            return {ArtLookupStatus::NotFound, std::nullopt, {}, variant, {}};
+        }
+
+        const std::string resolvedAspect = selected->aspect.empty()
+                                               ? std::string(appArtVariantAspect(resolvedVariant))
+                                               : selected->aspect;
+        if (ifNoneMatchMatches(ifNoneMatch, selected->etag)) {
+            return {ArtLookupStatus::NotModified, std::nullopt, selected->etag, resolvedVariant,
+                    resolvedAspect};
+        }
+
+        key = CacheKey{appId, static_cast<uint8_t>(resolvedIdx), selected->etag};
         const auto cacheIt = lruMap_.find(key);
         if (cacheIt != lruMap_.end()) {
             lruOrder_.splice(lruOrder_.begin(), lruOrder_, cacheIt->second);
-            return {ArtLookupStatus::Found, cacheIt->second->file, slot.etag};
+            return {ArtLookupStatus::Found, cacheIt->second->file, selected->etag, resolvedVariant,
+                    resolvedAspect};
         }
-        slotCopy = slot;
+        slotCopy = *selected;
+        if (slotCopy.aspect.empty()) slotCopy.aspect = resolvedAspect;
     }
 
     // Perform all disk reads strictly outside library.cache.
@@ -504,17 +528,19 @@ ArtLookupResult LibraryIndexService::getArt(const std::string& appId, AppArtVari
     loaded.etag = slotCopy.etag;
     if (!slotCopy.inlineBytes.empty()) {
         if (slotCopy.inlineBytes.size() > MAX_ART_FILE_BYTES) {
-            return {ArtLookupStatus::NotFound, std::nullopt, {}};
+            return {ArtLookupStatus::NotFound, std::nullopt, {}, resolvedVariant, {}};
         }
         const std::string_view ct = sniffImageContentType(slotCopy.inlineBytes);
-        if (ct.empty()) return {ArtLookupStatus::NotFound, std::nullopt, {}};
+        if (ct.empty()) return {ArtLookupStatus::NotFound, std::nullopt, {}, resolvedVariant, {}};
         loaded.contentType = std::string(ct);
         loaded.bytes = std::move(slotCopy.inlineBytes);
     } else {
         std::string bytes = readBoundedFile(slotCopy.canonicalPath, MAX_ART_FILE_BYTES);
-        if (bytes.empty()) return {ArtLookupStatus::NotFound, std::nullopt, {}};
+        if (bytes.empty()) {
+            return {ArtLookupStatus::NotFound, std::nullopt, {}, resolvedVariant, {}};
+        }
         const std::string_view ct = sniffImageContentType(bytes);
-        if (ct.empty()) return {ArtLookupStatus::NotFound, std::nullopt, {}};
+        if (ct.empty()) return {ArtLookupStatus::NotFound, std::nullopt, {}, resolvedVariant, {}};
         loaded.contentType = std::string(ct);
         loaded.bytes = std::move(bytes);
     }
@@ -540,7 +566,8 @@ ArtLookupResult LibraryIndexService::getArt(const std::string& appId, AppArtVari
     }
 
     std::string etag = loaded.etag;
-    return {ArtLookupStatus::Found, std::move(loaded), std::move(etag)};
+    return {ArtLookupStatus::Found, std::move(loaded), std::move(etag), resolvedVariant,
+            slotCopy.aspect};
 }
 
 size_t LibraryIndexService::cacheBytesUsed() const {

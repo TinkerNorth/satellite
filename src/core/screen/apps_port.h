@@ -67,11 +67,36 @@ inline constexpr const char* appArtVariantAspect(AppArtVariant variant) noexcept
     case AppArtVariant::Hero:
         return "16:9";
     case AppArtVariant::Logo:
-        return "";
+        return "wide";
     case AppArtVariant::Icon:
         return "1:1";
     }
     return "2:3";
+}
+
+// Deterministic aspect-safe artwork fallback order:
+//   cover -> hero -> icon
+//   hero  -> cover -> icon
+//   icon  -> cover -> hero
+//   logo  -> strict logo only (never substitutes opaque box cover)
+inline std::array<AppArtVariant, 3> artFallbackOrder(AppArtVariant requested,
+                                                     size_t& outCount) noexcept {
+    switch (requested) {
+    case AppArtVariant::Capsule:
+        outCount = 3U;
+        return {AppArtVariant::Capsule, AppArtVariant::Hero, AppArtVariant::Icon};
+    case AppArtVariant::Hero:
+        outCount = 3U;
+        return {AppArtVariant::Hero, AppArtVariant::Capsule, AppArtVariant::Icon};
+    case AppArtVariant::Icon:
+        outCount = 3U;
+        return {AppArtVariant::Icon, AppArtVariant::Capsule, AppArtVariant::Hero};
+    case AppArtVariant::Logo:
+        outCount = 1U;
+        return {AppArtVariant::Logo, AppArtVariant::Logo, AppArtVariant::Logo};
+    }
+    outCount = 1U;
+    return {AppArtVariant::Capsule, AppArtVariant::Capsule, AppArtVariant::Capsule};
 }
 
 inline AppArtVariant parseAppArtVariant(std::string_view text) noexcept {
@@ -110,6 +135,8 @@ struct ArtLookupResult {
     ArtLookupStatus status = ArtLookupStatus::NotFound;
     std::optional<AppArtFile> file;
     std::string etag;
+    AppArtVariant resolvedVariant = AppArtVariant::Capsule;
+    std::string aspect;
 };
 
 // Control calls only, one thread at a time (except lookupArt / catalogVersion /
@@ -136,19 +163,27 @@ class IAppsPort {
     // Safe to call concurrently from HttpClient threads without touching
     // ScreenService::onPortSince_.
     virtual ArtLookupResult lookupArt(const std::string& id, std::string_view variant,
-                                      std::string_view ifNoneMatch = {}) {
-        auto file = appArt(id, variant);
-        if ((!file || file->bytes.empty()) && variant == "cover") {
-            file = appArt(id, "capsule");
-        } else if ((!file || file->bytes.empty()) && variant == "capsule") {
-            file = appArt(id, "cover");
+                                      std::string_view ifNoneMatch = {},
+                                      bool allowFallback = true) {
+        const AppArtVariant requested = parseAppArtVariant(variant);
+        size_t count = 1U;
+        const std::array<AppArtVariant, 3> order = artFallbackOrder(requested, count);
+        const size_t limit = allowFallback ? count : 1U;
+        for (size_t i = 0; i < limit; ++i) {
+            const AppArtVariant cand = order[i];
+            auto file = appArt(id, appArtVariantName(cand));
+            if ((!file || file->bytes.empty()) && cand == AppArtVariant::Capsule) {
+                file = appArt(id, "capsule");
+            }
+            if (!file || file->bytes.empty()) continue;
+            const std::string aspect = appArtVariantAspect(cand);
+            if (!ifNoneMatch.empty() && !file->etag.empty() && ifNoneMatch == file->etag) {
+                return {ArtLookupStatus::NotModified, std::nullopt, file->etag, cand, aspect};
+            }
+            std::string etag = file->etag;
+            return {ArtLookupStatus::Found, std::move(file), std::move(etag), cand, aspect};
         }
-        if (!file || file->bytes.empty()) return {ArtLookupStatus::NotFound, std::nullopt, {}};
-        if (!ifNoneMatch.empty() && !file->etag.empty() && ifNoneMatch == file->etag) {
-            return {ArtLookupStatus::NotModified, std::nullopt, file->etag};
-        }
-        std::string etag = file->etag;
-        return {ArtLookupStatus::Found, std::move(file), std::move(etag)};
+        return {ArtLookupStatus::NotFound, std::nullopt, {}, requested, {}};
     }
     // Monotonic catalog version incremented whenever the background library snapshot changes.
     virtual uint64_t catalogVersion() const { return 0; }

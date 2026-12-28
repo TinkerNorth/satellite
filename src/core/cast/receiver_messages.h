@@ -94,13 +94,26 @@ struct IceCandidate {
     bool operator==(const IceCandidate&) const = default;
 };
 
+// App presentation metadata for TV cold-start / game-switch cards (`APP_PREPARE` /
+// `STREAM_START.app`).
+struct LaunchAppInfo {
+    std::string title;
+    std::string subtitle;
+    std::string badge;
+    std::string artDataUrl; // included ONLY if raw image bytes <= 35 KiB
+    bool operator==(const LaunchAppInfo&) const = default;
+};
+
 // ---- Said ---------------------------------------------------------------------------
 
 std::string statusRequest(uint32_t requestId);
+std::string appPrepareRequest(uint32_t requestId, const LaunchAppInfo& app);
 std::string startRequest(uint32_t requestId, bool sound,
                          StreamOverlayMode overlay = StreamOverlayMode::Off,
-                         std::optional<screen::CaptureStrategy> captureStrategy = std::nullopt);
+                         std::optional<screen::CaptureStrategy> captureStrategy = std::nullopt,
+                         const std::optional<LaunchAppInfo>& app = std::nullopt);
 std::string overlayRequest(uint32_t requestId, StreamOverlayMode overlay);
+std::string streamNoticeRequest(std::string_view kind, std::string_view label = {});
 std::string answerRequest(uint32_t requestId, std::string_view stream, std::string_view sdp);
 std::string candidateNotice(std::string_view stream, const IceCandidate& candidate);
 std::string figuresRequest(uint32_t requestId);
@@ -141,6 +154,10 @@ struct ReceiverStatus {
     struct Size {
         uint32_t width = 0;
         uint32_t height = 0;
+        uint32_t maxRefreshRateHz = 60;
+        bool hdr10 = false;
+        bool hlg = false;
+        bool dv = false;
         bool operator==(const Size&) const = default;
     };
 

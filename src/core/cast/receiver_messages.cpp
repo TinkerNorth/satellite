@@ -101,7 +101,24 @@ ReceiverStatus readStatus(const Json& said) {
     const Json display = jsonObject(said, "display");
     const uint32_t width = wholeNumber<uint32_t>(display, "width").value_or(0);
     const uint32_t height = wholeNumber<uint32_t>(display, "height").value_or(0);
-    if (width > 0 && height > 0) out.display = {width, height};
+    if (width > 0 && height > 0) {
+        ReceiverStatus::Size sz{};
+        sz.width = width;
+        sz.height = height;
+        const uint32_t hz = wholeNumber<uint32_t>(display, "maxRefreshRateHz").value_or(60U);
+        sz.maxRefreshRateHz = hz > 0U ? hz : 60U;
+        const auto hdrIt = display.find("hdrFormats");
+        if (hdrIt != display.end() && hdrIt->is_array()) {
+            for (const Json& fmt : *hdrIt) {
+                if (!fmt.is_string()) continue;
+                const std::string& s = fmt.get_ref<const std::string&>();
+                if (s == "hdr10") sz.hdr10 = true;
+                if (s == "hlg") sz.hlg = true;
+                if (s == "dv") sz.dv = true;
+            }
+        }
+        out.display = sz;
+    }
 
     const Json stream = jsonObject(said, "stream");
     if (!stream.empty()) {
@@ -194,10 +211,20 @@ std::string statusRequest(uint32_t requestId) {
     return jsonDump({{"type", "PING"}, {"requestId", std::to_string(requestId)}});
 }
 
+std::string appPrepareRequest(uint32_t requestId, const LaunchAppInfo& app) {
+    JsonOut out = {
+        {"type", "APP_PREPARE"}, {"title", app.title}, {"requestId", std::to_string(requestId)}};
+    if (!app.subtitle.empty()) out["subtitle"] = app.subtitle;
+    if (!app.badge.empty()) out["badge"] = app.badge;
+    if (!app.artDataUrl.empty()) out["artDataUrl"] = app.artDataUrl;
+    return jsonDump(out);
+}
+
 // `frameKeepalive` promises a new frame at least once a second, also of a still picture, so
 // that the TV can tell a still picture from a sender that has stopped.
 std::string startRequest(uint32_t requestId, bool sound, StreamOverlayMode overlay,
-                         std::optional<screen::CaptureStrategy> captureStrategy) {
+                         std::optional<screen::CaptureStrategy> captureStrategy,
+                         const std::optional<LaunchAppInfo>& app) {
     JsonOut out = {{"type", "STREAM_START"},
                    {"mode", "webrtc-media"},
                    {"audio", sound},
@@ -207,6 +234,13 @@ std::string startRequest(uint32_t requestId, bool sound, StreamOverlayMode overl
                    {"frameKeepalive", true},
                    {"requestId", std::to_string(requestId)}};
     if (captureStrategy) { out["captureStrategy"] = screen::captureStrategyName(*captureStrategy); }
+    if (app && !app->title.empty()) {
+        JsonOut appObj = {{"title", app->title}};
+        if (!app->subtitle.empty()) appObj["subtitle"] = app->subtitle;
+        if (!app->badge.empty()) appObj["badge"] = app->badge;
+        if (!app->artDataUrl.empty()) appObj["artDataUrl"] = app->artDataUrl;
+        out["app"] = std::move(appObj);
+    }
     return jsonDump(out);
 }
 
@@ -214,6 +248,21 @@ std::string overlayRequest(uint32_t requestId, StreamOverlayMode overlay) {
     return jsonDump({{"type", "STREAM_OVERLAY"},
                      {"overlay", streamOverlayModeName(overlay)},
                      {"requestId", std::to_string(requestId)}});
+}
+
+std::string streamNoticeRequest(std::string_view kind, std::string_view label) {
+    JsonOut out = {{"type", "STREAM_NOTICE"}, {"kind", std::string(kind)}};
+    if (!label.empty()) {
+        std::string safe;
+        safe.reserve(std::min<size_t>(label.size(), 32U));
+        for (const char ch : label) {
+            if (static_cast<unsigned char>(ch) < 0x20U) continue;
+            safe.push_back(ch);
+            if (safe.size() == 32U) break;
+        }
+        if (!safe.empty()) out["label"] = std::move(safe);
+    }
+    return jsonDump(out);
 }
 
 std::string answerRequest(uint32_t requestId, std::string_view stream, std::string_view sdp) {

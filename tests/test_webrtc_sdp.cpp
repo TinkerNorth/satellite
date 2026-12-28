@@ -96,27 +96,33 @@ void testRealChromeOfferWithAudio() {
     EXPECT(built->audioInbandFec);
 
     const std::string& sdp = built->sdp;
+    EXPECT(built->dataChannelAccepted);
+    EXPECT_EQ(built->videoCname, std::string("satellite-cast-v"));
+    EXPECT_EQ(built->audioCname, std::string("satellite-cast-a"));
     EXPECT(sdp.find("\r\na=ice-lite\r\n") != std::string::npos);
-    EXPECT(sdp.find("\r\na=group:BUNDLE 0 1\r\n") != std::string::npos);
+    EXPECT(sdp.find("\r\na=group:BUNDLE 0 1 2\r\n") != std::string::npos);
     EXPECT(sdp.find("\r\na=setup:passive\r\n") != std::string::npos);
     EXPECT(sdp.find("\r\nm=video 9880 UDP/TLS/RTP/SAVPF 118\r\n") != std::string::npos);
     EXPECT(sdp.find("\r\nm=audio 9880 UDP/TLS/RTP/SAVPF 111\r\n") != std::string::npos);
-    EXPECT(sdp.find("\r\nm=application 0 UDP/DTLS/SCTP webrtc-datachannel\r\n") !=
+    EXPECT(sdp.find("\r\nm=application 9880 UDP/DTLS/SCTP webrtc-datachannel\r\n") !=
            std::string::npos);
     EXPECT(sdp.find("a=candidate:1 1 udp 2130706431 192.0.2.10 9880 typ host\r\n") !=
            std::string::npos);
     EXPECT(sdp.find("a=rtcp-fb:118 goog-remb") == std::string::npos);
-    EXPECT(sdp.find("a=ssrc:287454020 cname:satellite-cast\r\n") != std::string::npos);
-    EXPECT(sdp.find("a=ssrc:1432778632 cname:satellite-cast\r\n") != std::string::npos);
+    // WRT-08 regression: distinct MediaStream IDs and distinct RTCP SDES CNAMEs!
+    EXPECT(sdp.find("a=msid:satellite-v ") != std::string::npos);
+    EXPECT(sdp.find("a=msid:satellite-a ") != std::string::npos);
+    EXPECT(sdp.find("a=ssrc:287454020 cname:satellite-cast-v\r\n") != std::string::npos);
+    EXPECT(sdp.find("a=ssrc:1432778632 cname:satellite-cast-a\r\n") != std::string::npos);
 
     TEST("declines audio cleanly when sound is off");
     const auto videoOnlyAnswer = buildAnswerSdp(*offer, sampleConfig(false));
     EXPECT(videoOnlyAnswer.has_value());
     if (!videoOnlyAnswer) return;
     EXPECT(!videoOnlyAnswer->audioAccepted);
-    EXPECT(videoOnlyAnswer->sdp.find("\r\na=group:BUNDLE 0\r\n") != std::string::npos);
+    EXPECT(videoOnlyAnswer->sdp.find("\r\na=group:BUNDLE 0 2\r\n") != std::string::npos);
     EXPECT(videoOnlyAnswer->sdp.find("\r\nm=audio 0 ") != std::string::npos);
-    EXPECT(videoOnlyAnswer->sdp.find("\r\nm=application 0 ") != std::string::npos);
+    EXPECT(videoOnlyAnswer->sdp.find("\r\nm=application 9880 ") != std::string::npos);
 }
 
 void testRealChromeOfferVideoOnly() {
@@ -133,8 +139,8 @@ void testRealChromeOfferVideoOnly() {
     if (!built) return;
     EXPECT(!built->audioAccepted);
     EXPECT(built->videoPayloadType == 102 || built->videoPayloadType == 108);
-    EXPECT(built->sdp.find("\r\na=group:BUNDLE 0\r\n") != std::string::npos);
-    EXPECT(built->sdp.find("\r\nm=application 0 ") != std::string::npos);
+    EXPECT(built->sdp.find("\r\na=group:BUNDLE 0 1\r\n") != std::string::npos);
+    EXPECT(built->sdp.find("\r\nm=application 9880 ") != std::string::npos);
 }
 
 void testOpusPtimeHonoured() {

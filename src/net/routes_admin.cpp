@@ -889,6 +889,131 @@ static void checkScreenRoute(satellite::screen::ScreenService* screen, Response&
     replyJson(res, jsonDump(satellite::screen::screenCheckJson(screen->check())));
 }
 
+static void screenTargetsAdminRoute(satellite::screen::ScreenService* screen, Response& res) {
+    if (screen == nullptr) {
+        replyNoScreen(res);
+        return;
+    }
+    replyJson(res, jsonDump(satellite::screen::castTargetsJson(screen->castTargets(0U))));
+}
+
+static void screenCastAdminRoute(satellite::screen::ScreenService* screen, const Request& req,
+                                 Response& res) {
+    if (screen == nullptr) {
+        replyNoScreen(res);
+        return;
+    }
+    const Json body = parseBody(req.body);
+    const std::string target = jsonStr(body, "target");
+    if (target.empty()) {
+        replyError(res, 400, "missing target");
+        return;
+    }
+    const bool sound = jsonBool(body, "sound", true);
+    satellite::cast::StreamOverlayMode overlay = satellite::cast::StreamOverlayMode::Intro;
+    if (body.contains("overlay") && body["overlay"].is_string()) {
+        if (const auto parsed = satellite::cast::parseStreamOverlayMode(jsonStr(body, "overlay"))) {
+            overlay = *parsed;
+        }
+    }
+    if (!screen->startCastAdmin(target, sound, overlay)) {
+        replyError(res, 404, "unknown target");
+        return;
+    }
+    replyScreenOverview(*screen, res);
+}
+
+static void screenOverlayAdminRoute(satellite::screen::ScreenService* screen, const Request& req,
+                                    Response& res) {
+    if (screen == nullptr) {
+        replyNoScreen(res);
+        return;
+    }
+    Json body;
+    satellite::cast::StreamOverlayMode mode = satellite::cast::StreamOverlayMode::Off;
+    if (!satellite::jsonRequestBody(req.body, body) ||
+        !satellite::screen::parseOverlayRequest(body, mode)) {
+        replyError(res, 400, "overlay must be off, intro or pinned");
+        return;
+    }
+    const bool applied = screen->setCastOverlay(mode);
+    JsonOut j;
+    j["ok"] = true;
+    j["overlay"] = satellite::cast::streamOverlayModeName(mode);
+    j["appliedToCast"] = applied;
+    replyJson(res, jsonDump(j));
+}
+
+static void deleteStreamAdminRoute(satellite::screen::ScreenService* screen, const Request& req,
+                                   Response& res) {
+    if (screen == nullptr) {
+        replyNoScreen(res);
+        return;
+    }
+    const uint32_t streamId =
+        static_cast<uint32_t>(std::strtoul(req.matches[1].str().c_str(), nullptr, 10));
+    const auto out = screen->deleteStreamV8({}, DeviceRole::Admin, streamId, false);
+    if (out.error != satellite::screen::RegistryError::None) {
+        replyError(res, 404, "stream not found");
+        return;
+    }
+    replyScreenOverview(*screen, res);
+}
+
+static void streamInputPolicyAdminRoute(satellite::screen::ScreenService* screen,
+                                        const Request& req, Response& res) {
+    if (screen == nullptr) {
+        replyNoScreen(res);
+        return;
+    }
+    const uint32_t streamId =
+        static_cast<uint32_t>(std::strtoul(req.matches[1].str().c_str(), nullptr, 10));
+    const Json body = parseBody(req.body);
+    const auto parsed = satellite::screen::parseInputControlMode(jsonStr(body, "inputPolicy"));
+    if (!parsed) {
+        replyError(res, 400, "inputPolicy must be interactive, gamepad_only or view_only");
+        return;
+    }
+    const auto err = screen->setStreamInputPolicy({}, DeviceRole::Admin, streamId, *parsed);
+    if (err != satellite::screen::RegistryError::None) {
+        replyError(res, 404, "stream not found");
+        return;
+    }
+    replyScreenOverview(*screen, res);
+}
+
+static void panicMuteAdminRoute(satellite::screen::ScreenService* screen, const Request& req,
+                                Response& res) {
+    if (screen == nullptr) {
+        replyNoScreen(res);
+        return;
+    }
+    const Json body = parseBody(req.body);
+    const bool muted = jsonBool(body, "muted", true);
+    (void)screen->setPanicMuteGuests(DeviceRole::Admin, muted);
+    replyScreenOverview(*screen, res);
+}
+
+static void setPairedRoleAdminRoute(const Request& req, Response& res) {
+    const std::string deviceId = req.matches[1].str();
+    const Json body = parseBody(req.body);
+    const std::string roleStr = jsonStr(body, "role");
+    if (roleStr != "admin" && roleStr != "guest") {
+        replyError(res, 400, "role must be admin or guest");
+        return;
+    }
+    const DeviceRole role = parseDeviceRole(roleStr, DeviceRole::Guest);
+    if (!setPairedDeviceRole(deviceId, role)) {
+        replyError(res, 404, "device not paired");
+        return;
+    }
+    JsonOut j;
+    j["ok"] = true;
+    j["deviceId"] = deviceId;
+    j["role"] = deviceRoleName(role);
+    replyJson(res, jsonDump(j));
+}
+
 static void openScreenPermissionRoute(void (*open)(), Response& res) {
     if (open == nullptr) {
         replyError(res, 503, "system settings unavailable");
@@ -1048,6 +1173,7 @@ void registerAdminRoutes(httplib::Server& server, const RouteServices& services,
                [&svc](const Request& req, Response& res) { devicesRoute(svc, req, res); });
     server.Delete(R"(/api/devices/([^/]+))",
                   [&svc](const Request& req, Response& res) { unpairDeviceRoute(svc, req, res); });
+    server.Post(R"(/api/paired/([^/]+)/role)", setPairedRoleAdminRoute);
     server.Get("/api/server/capabilities", [services](const Request& req, Response& res) {
         capabilitiesRoute(services, req, res);
     });
@@ -1073,6 +1199,24 @@ void registerAdminRoutes(httplib::Server& server, const RouteServices& services,
     satellite::screen::ScreenService* const screen = services.screen;
     server.Get("/api/screen",
                [screen](const Request&, Response& res) { screenRoute(screen, res); });
+    server.Get("/api/screen/targets",
+               [screen](const Request&, Response& res) { screenTargetsAdminRoute(screen, res); });
+    server.Post("/api/screen/cast", [screen](const Request& req, Response& res) {
+        screenCastAdminRoute(screen, req, res);
+    });
+    server.Post("/api/screen/overlay", [screen](const Request& req, Response& res) {
+        screenOverlayAdminRoute(screen, req, res);
+    });
+    server.Delete(R"(/api/screen/streams/(\d+))", [screen](const Request& req, Response& res) {
+        deleteStreamAdminRoute(screen, req, res);
+    });
+    server.Post(R"(/api/screen/streams/(\d+)/input-policy)",
+                [screen](const Request& req, Response& res) {
+                    streamInputPolicyAdminRoute(screen, req, res);
+                });
+    server.Post("/api/screen/roster/panic-mute", [screen](const Request& req, Response& res) {
+        panicMuteAdminRoute(screen, req, res);
+    });
     server.Post("/api/screen/stop",
                 [screen](const Request&, Response& res) { stopScreenRoute(screen, res); });
     server.Post("/api/screen/restore-displays",

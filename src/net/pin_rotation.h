@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 // PINs and identity tokens are security-sensitive, so these draw from
 // libsodium's CSPRNG, never std::mt19937 (deterministic, reconstructable).
@@ -49,8 +50,10 @@ struct PinVerifyResult {
 
 struct Spake2PlusServerResult {
     bool ok = false;
+    std::string pakeSessionId;
     std::string msg2Hex;
-    std::string confirmHex;
+    std::string confirmHex;       // server confirmation MAC
+    std::string confirmClientHex; // expected client confirmation MAC
     std::string sharedKeyHex;
 };
 
@@ -61,6 +64,8 @@ class PinRotation {
   public:
     static constexpr int WINDOW_DURATION_SEC = 120;
     static constexpr int QR_SECRET_BYTES = 16;
+    static constexpr size_t MAX_PENDING_PAKE = 8;
+    static constexpr int PENDING_PAKE_TTL_SEC = 30;
 
     // Explicitly opens (or refreshes) a 120 s pairing window with a fresh 4- or
     // 6-digit PIN and a single-use 128-bit QR secret.
@@ -73,11 +78,21 @@ class PinRotation {
     // Single-use 128-bit QR secret verification (constant-time, burns on mismatch).
     PinVerifyResult verifyQrSecret(const std::string& qrSecretHex,
                                    const std::string& clientIP = "");
-    // SPAKE2+ (`spake2plus-x25519`) server step bound to `channelBinding`
-    // (server TLS cert SHA-256 fingerprint).
-    PinVerifyResult verifyPake(const std::string& suite, const std::string& msg1Hex,
-                               const std::string& channelBinding, const std::string& clientIP,
-                               Spake2PlusServerResult& outServer);
+    // Strict 2-step SPAKE2+ (`spake2plus-x25519`) server handshake bound to
+    // `channelBinding` (server TLS cert SHA-256 fingerprint).
+    // Step 1: derives server msg2 + confirmServer and stages expected client
+    // confirm in PendingPakeTable WITHOUT closing the window or pairing.
+    PinVerifyResult beginPake(const std::string& suite, const std::string& msg1Hex,
+                              const std::string& deviceId, const std::string& deviceName,
+                              const std::string& channelBinding, const std::string& clientIP,
+                              Spake2PlusServerResult& outServer);
+    // Step 2: atomically consumes `pakeSessionId`, verifies `confirmClientHex`
+    // in constant time, and either completes pairing (returns derived key) or
+    // burns the PIN with exponential backoff (SAT-P0-3).
+    PinVerifyResult confirmPake(const std::string& suite, const std::string& pakeSessionId,
+                                const std::string& confirmClientHex, const std::string& deviceId,
+                                const std::string& channelBinding, const std::string& clientIP,
+                                std::string& outSharedKeyHex);
 
     // Convenience boolean wrapper around verifyPin(pin, "").
     bool verify(const std::string& pin);
@@ -94,8 +109,19 @@ class PinRotation {
         int fails = 0;
         std::chrono::steady_clock::time_point until{};
     };
+    struct PendingPakeEntry {
+        std::string pakeSessionId;
+        std::string deviceId;
+        std::string deviceName;
+        std::string clientIP;
+        std::string channelBinding;
+        std::string expectedConfirmClientHex;
+        std::string sharedKeyHex;
+        std::chrono::steady_clock::time_point expiresAt{};
+    };
 
     void expireIfDueLocked(std::chrono::steady_clock::time_point now);
+    void prunePendingPakeLocked(std::chrono::steady_clock::time_point now);
     int activeBackoffSecLocked(const std::string& clientIP,
                                std::chrono::steady_clock::time_point now) const;
     int recordFailureAndBurnLocked(const std::string& clientIP,
@@ -117,6 +143,7 @@ class PinRotation {
     int globalFails_ = 0;
     std::chrono::steady_clock::time_point globalBackoffUntil_{};
     std::unordered_map<std::string, IpBackoff> ipBackoffs_;
+    std::vector<PendingPakeEntry> pendingPake_;
 };
 
 // Builds `dish://pair?v=7&mid=...&ip=...&port=...&fp=...&s=...(&mac=...)`.
@@ -133,7 +160,8 @@ Spake2PlusServerResult pakeSpake2PlusServerStep(const std::string& pin,
                                                 const std::string& msg1Hex);
 bool pakeSpake2PlusClientFinish(const std::string& pin, const std::string& channelBinding,
                                 const std::string& clientStateHex, const std::string& msg2Hex,
-                                const std::string& serverConfirmHex, std::string& outSharedKeyHex);
+                                const std::string& serverConfirmHex, std::string& outSharedKeyHex,
+                                std::string* outClientConfirmHex = nullptr);
 
 // Strict: exact length, hex digits only (no sscanf leniency).
 bool hexDecode(const std::string& hex, uint8_t* out, size_t outLen);

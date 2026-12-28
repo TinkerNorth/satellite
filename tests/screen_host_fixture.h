@@ -386,29 +386,42 @@ class ListedApps final : public IAppsPort {
         return std::nullopt;
     }
     ArtLookupResult lookupArt(const std::string& id, std::string_view variant,
-                              std::string_view ifNoneMatch = {}) override {
+                              std::string_view ifNoneMatch = {},
+                              bool allowFallback = true) override {
         artLookups.fetch_add(1U, std::memory_order_relaxed);
         const uint32_t delay = artLookupDelayMs.load(std::memory_order_acquire);
         if (delay > 0U) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        const AppArtVariant requested = parseAppArtVariant(variant);
         LibraryIndexService* idx = nullptr;
         std::optional<AppArtFile> found;
+        AppArtVariant resolved = requested;
         {
             const std::lock_guard<std::mutex> lock(mutex_);
             idx = libraryIndex_;
             if (idx == nullptr) {
-                const auto it = art_.find({id, appArtVariantIndex(parseAppArtVariant(variant))});
-                if (it != art_.end()) found = it->second;
+                size_t orderCount = 1U;
+                const std::array<AppArtVariant, 3> order = artFallbackOrder(requested, orderCount);
+                const size_t limit = allowFallback ? orderCount : 1U;
+                for (size_t i = 0; i < limit; ++i) {
+                    const auto it = art_.find({id, appArtVariantIndex(order[i])});
+                    if (it != art_.end()) {
+                        found = it->second;
+                        resolved = order[i];
+                        break;
+                    }
+                }
             }
         }
-        if (idx != nullptr) return idx->getArt(id, variant, ifNoneMatch);
+        if (idx != nullptr) return idx->getArt(id, variant, ifNoneMatch, allowFallback);
         if (!found || found->bytes.empty()) {
-            return {ArtLookupStatus::NotFound, std::nullopt, {}};
+            return {ArtLookupStatus::NotFound, std::nullopt, {}, requested, {}};
         }
+        const std::string aspect = appArtVariantAspect(resolved);
         if (!ifNoneMatch.empty() && !found->etag.empty() && ifNoneMatch == found->etag) {
-            return {ArtLookupStatus::NotModified, std::nullopt, found->etag};
+            return {ArtLookupStatus::NotModified, std::nullopt, found->etag, resolved, aspect};
         }
         std::string etag = found->etag;
-        return {ArtLookupStatus::Found, std::move(found), std::move(etag)};
+        return {ArtLookupStatus::Found, std::move(found), std::move(etag), resolved, aspect};
     }
     uint64_t catalogVersion() const override {
         LibraryIndexService* idx = nullptr;
@@ -520,7 +533,8 @@ class ListedCast final : public ICastPort {
         changed_(); // how it goes there can be read from now on
     }
     void startWith(CastRef device, uint32_t play, bool sound, cast::StreamOverlayMode overlay,
-                   std::optional<CaptureStrategy> captureStrategy) override {
+                   std::optional<CaptureStrategy> captureStrategy, bool /*hostSoundCapable*/ = true,
+                   std::optional<cast::LaunchAppInfo> /*app*/ = std::nullopt) override {
         {
             const std::lock_guard<std::mutex> lock(mutex_);
             lastStartOverlay_ = overlay;

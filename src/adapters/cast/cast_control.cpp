@@ -197,16 +197,25 @@ CastSearch CastControl::found() const {
 }
 
 void CastControl::start(CastRef device, uint32_t play, bool sound) {
-    startWith(device, play, sound, StreamOverlayMode::Off, std::nullopt);
+    startWith(device, play, sound, StreamOverlayMode::Off, std::nullopt, true, std::nullopt);
 }
 void CastControl::startWith(CastRef device, uint32_t play, bool sound, StreamOverlayMode overlay,
-                            std::optional<screen::CaptureStrategy> captureStrategy) {
+                            std::optional<screen::CaptureStrategy> captureStrategy,
+                            bool hostSoundCapable, std::optional<LaunchAppInfo> app) {
     begin();
-    post({device, PlayAsked{sound, overlay, captureStrategy}, play});
+    post({device, PlayAsked{sound, overlay, captureStrategy, hostSoundCapable, std::move(app)},
+          play});
 }
 void CastControl::setSound(CastRef device, bool sound) { post({device, SoundAsked{sound}}); }
 void CastControl::setOverlay(CastRef device, StreamOverlayMode overlay) {
     post({device, OverlayAsked{overlay}});
+}
+void CastControl::prepareApp(CastRef device, const LaunchAppInfo& app) {
+    post({device, AppPrepareAsked{app}});
+}
+void CastControl::sendNotice(CastRef device, const std::string& kind, const std::string& text,
+                             uint32_t /*durationMs*/) {
+    post({device, NoticeAsked{kind, text}});
 }
 void CastControl::stop(CastRef device, EndReason reason) {
     const StopReason stopReason = stopReasonFor(reason);

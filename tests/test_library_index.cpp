@@ -354,7 +354,15 @@ void testAllLauncherScannersAndPriority(const std::filesystem::path& tmpRoot) {
     const auto snap = svc.scanNow();
     EXPECT_EQ(snap->apps.size(), size_t{7});
     EXPECT(svc.getArt("playnite:p8-guid", "cover").status == ArtLookupStatus::Found);
-    EXPECT(svc.getArt("playnite:p8-guid", "hero").status == ArtLookupStatus::NotFound);
+    // Default hero falls back to cover (remote-only BackgroundImage is never fetched); strict
+    // hero and strict-only logo return NotFound cleanly.
+    const auto playniteHero = svc.getArt("playnite:p8-guid", "hero");
+    EXPECT(playniteHero.status == ArtLookupStatus::Found);
+    EXPECT(playniteHero.resolvedVariant == AppArtVariant::Cover);
+    EXPECT(
+        svc.getArt("playnite:p8-guid", AppArtVariant::Hero, "", /*allowFallback=*/false).status ==
+        ArtLookupStatus::NotFound);
+    EXPECT(svc.getArt("playnite:p8-guid", "logo").status == ArtLookupStatus::NotFound);
 
     // Verify Steam custom grid override won (PNG instead of hashed JPEG), plus hashed hero & logo!
     const auto steamCover = svc.getArt("steam:1091500", AppArtVariant::Capsule);

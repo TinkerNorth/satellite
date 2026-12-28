@@ -1,29 +1,26 @@
 name: Windows Virtual Display Driver CI
 
-# Builds and verifies the clean-room SatelliteVDisplay UMDF2 IddCx 1.9/1.10
-# indirect display driver in isolation so normal PR CI lanes carry zero WDK
-# download or build bloat. Uses the Microsoft.Windows.WDK.x64 NuGet package
-# (zero manual GUI installer), compiles with /guard:cf /CETCOMPAT /W4 /WX,
-# runs InfVerif /v /u on SatelliteVDisplay.inf, and uploads the unsigned
-# staging package (release builds submit the CAB for Microsoft Partner Center
-# Attestation Signing).
+# Builds and verifies the self-contained SatelliteDisplay UMDF2 IddCx 1.10
+# indirect display driver (Protocol 1.2) in isolation so normal PR CI lanes
+# carry zero WDK download or build bloat. Uses Microsoft.Windows.WDK.x64 via
+# NuGet, compiles with /guard:cf /CETCOMPAT /Qspectre /sdl /W4 /WX, runs
+# InfVerif /v /u on the rendered SatelliteDisplay.inf, and uploads the
+# unsigned staging package.
 
 on:
   push:
     branches: [main]
     paths:
-      - 'drivers/vdisplay/**'
-      - 'src/core/screen/vdisplay_wire.*'
-      - 'src/core/screen/vdisplay_mode_policy.*'
-      - 'src/core/screen/display_strategy_policy.*'
+      - 'drivers/satdisplay/**'
+      - 'src/core/screen/satdisplay_protocol.*'
+      - 'src/core/screen/satdisplay_frame_page.h'
       - '.github/workflows/windows-driver-ci.yml'
   pull_request:
     branches: [main]
     paths:
-      - 'drivers/vdisplay/**'
-      - 'src/core/screen/vdisplay_wire.*'
-      - 'src/core/screen/vdisplay_mode_policy.*'
-      - 'src/core/screen/display_strategy_policy.*'
+      - 'drivers/satdisplay/**'
+      - 'src/core/screen/satdisplay_protocol.*'
+      - 'src/core/screen/satdisplay_frame_page.h'
       - '.github/workflows/windows-driver-ci.yml'
   workflow_dispatch:
 
@@ -36,7 +33,7 @@ concurrency:
 
 jobs:
   build-driver:
-    name: Build SatelliteVDisplay (UMDF2 IddCx 1.10 + InfVerif)
+    name: Build SatelliteDisplay (UMDF2 IddCx 1.10 + InfVerif)
     runs-on: windows-2022
     timeout-minutes: 45
     env:
@@ -123,14 +120,6 @@ jobs:
             Select-Object -First 1
           $wdkVersion = if ($verDir) { $verDir.Name } else { '10.0.26100.0' }
 
-          Write-Host "WDKContentRoot=$wdkRoot"
-          Write-Host "WDK_VERSION=$wdkVersion"
-          Write-Host "WDK_IDDCX_INC=$($iddcxHeader.DirectoryName)"
-          Write-Host "WDK_UMDF_INC=$($wdfHeader.DirectoryName)"
-          Write-Host "WDK_IDDCX_LIB=$($iddcxLib.DirectoryName)"
-          Write-Host "WDK_UMDF_LIB=$($wdfLib.DirectoryName)"
-          Write-Host "WDK_INFVERIF=$($infVerif.FullName)"
-
           Add-Content -Path $env:GITHUB_ENV -Value "WDKContentRoot=$wdkRoot"
           Add-Content -Path $env:GITHUB_ENV -Value "WDK_VERSION=$wdkVersion"
           Add-Content -Path $env:GITHUB_ENV -Value "WDK_IDDCX_INC=$($iddcxHeader.DirectoryName)"
@@ -139,55 +128,57 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value "WDK_UMDF_LIB=$($wdfLib.DirectoryName)"
           Add-Content -Path $env:GITHUB_ENV -Value "WDK_INFVERIF=$($infVerif.FullName)"
 
-      - name: Configure and build SatelliteVDisplay.dll (CMake + MSVC hardened)
+      - name: Configure and build SatelliteDisplay.dll (CMake + MSVC hardened)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          cmake -S drivers/vdisplay -B drivers/vdisplay/build -G Ninja `
+          cmake -S drivers/satdisplay -B drivers/satdisplay/build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
+            -DSATDISPLAY_BUILD_CAT=OFF `
             -DWDK_ROOT="$env:WDKContentRoot" `
             -DWDK_VERSION="$env:WDK_VERSION" `
             -DWDK_UMDF_INC="$env:WDK_UMDF_INC" `
             -DWDK_IDDCX_INC="$env:WDK_IDDCX_INC" `
             -DWDK_UMDF_LIB="$env:WDK_UMDF_LIB" `
             -DWDK_IDDCX_LIB="$env:WDK_IDDCX_LIB"
-          cmake --build drivers/vdisplay/build -j $env:NUMBER_OF_PROCESSORS
-          $dll = 'drivers/vdisplay/build/SatelliteVDisplay.dll'
-          if (-not (Test-Path $dll)) { throw "SatelliteVDisplay.dll was not built" }
+          cmake --build drivers/satdisplay/build -j $env:NUMBER_OF_PROCESSORS
+          $dll = 'drivers/satdisplay/build/SatelliteDisplay.dll'
+          if (-not (Test-Path $dll)) { throw "SatelliteDisplay.dll was not built" }
           Get-Item $dll | Format-List Name, Length, LastWriteTime
 
-      - name: Verify CFG / CET hardening on SatelliteVDisplay.dll
+      - name: Verify CFG / CET hardening on SatelliteDisplay.dll
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $headers = & dumpbin /headers drivers/vdisplay/build/SatelliteVDisplay.dll | Out-String
-          $loadcfg = & dumpbin /loadconfig drivers/vdisplay/build/SatelliteVDisplay.dll | Out-String
-          if ($headers -notmatch 'Control Flow Guard') { throw 'SatelliteVDisplay.dll missing /GUARD:CF' }
-          if ($loadcfg -notmatch 'CF instrumented') { throw 'SatelliteVDisplay.dll missing /guard:cf load config' }
-          if ($headers -notmatch 'CET compatible') { throw 'SatelliteVDisplay.dll missing /CETCOMPAT' }
+          $headers = & dumpbin /headers drivers/satdisplay/build/SatelliteDisplay.dll | Out-String
+          $loadcfg = & dumpbin /loadconfig drivers/satdisplay/build/SatelliteDisplay.dll | Out-String
+          if ($headers -notmatch 'Control Flow Guard') { throw 'SatelliteDisplay.dll missing /GUARD:CF' }
+          if ($loadcfg -notmatch 'CF instrumented') { throw 'SatelliteDisplay.dll missing /guard:cf load config' }
+          if ($headers -notmatch 'CET compatible') { throw 'SatelliteDisplay.dll missing /CETCOMPAT' }
 
-      - name: Run InfVerif on SatelliteVDisplay.inf
+      - name: Run InfVerif on rendered SatelliteDisplay.inf
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Write-Host "Running $($env:WDK_INFVERIF) /v /u drivers/vdisplay/SatelliteVDisplay.inf"
-          & $env:WDK_INFVERIF /v /u drivers/vdisplay/SatelliteVDisplay.inf
+          $inf = 'drivers/satdisplay/build/SatelliteDisplay.inf'
+          Write-Host "Running $($env:WDK_INFVERIF) /v /u $inf"
+          & $env:WDK_INFVERIF /v /u $inf
           if ($LASTEXITCODE -ne 0) { throw "InfVerif failed with exit code $LASTEXITCODE" }
 
       - name: Stage unsigned driver package
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $stage = 'drivers/vdisplay/stage'
+          $stage = 'drivers/satdisplay/stage'
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item drivers/vdisplay/build/SatelliteVDisplay.dll $stage
-          Copy-Item drivers/vdisplay/SatelliteVDisplay.inf $stage
-          Copy-Item drivers/vdisplay/README.md $stage
+          Copy-Item drivers/satdisplay/build/SatelliteDisplay.dll $stage
+          Copy-Item drivers/satdisplay/build/SatelliteDisplay.inf $stage
+          Copy-Item drivers/satdisplay/README.md $stage
 
-      - name: Upload SatelliteVDisplay staging artifact
+      - name: Upload SatelliteDisplay staging artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: satellite-vdisplay-driver-x64
-          path: drivers/vdisplay/stage
+          name: satellite-display-driver-x64
+          path: drivers/satdisplay/stage
           retention-days: 14
           if-no-files-found: error

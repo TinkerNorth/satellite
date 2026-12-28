@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
-// Windows IPicturePort implementation uniting SatelliteVDisplay in-driver encode
-// (IddCx 1.9/1.10 + LocalSystem broker), signed 3rd-party VDDs, DXGI Desktop
-// Duplication (with WGC fallback), GPU HLSL 8-bit NV12 / 10-bit P010 HDR10
-// colour/rotation/cursor conversion, all-GPU video encoding (NVENC, AMF, Intel
-// oneVPL, Media Foundation HW/SW MFT), Layer 1-4 zero-black-screen topology
-// safety, and the Ctrl+Alt+Shift+R emergency restore hotkey.
+// Windows IPicturePort implementation uniting SatelliteDisplay Protocol 1.2
+// zero-copy GPU frame ring (WinVirtualDisplayPool + satdisplay::RingReader),
+// signed 3rd-party VDDs, DXGI Desktop Duplication (with WGC fallback), GPU HLSL
+// 8-bit NV12 / 10-bit P010 HDR10 colour/rotation/cursor conversion, all-GPU
+// video encoding (NVENC, AMF, Intel oneVPL, Media Foundation HW/SW MFT),
+// separate hardware cursor channel (0x07), and Layer 1-4 zero-black-screen
+// topology safety.
 #pragma once
 
 #ifdef _WIN32
@@ -16,12 +17,12 @@
 #include "core/tracked_mutex.h"
 #include "platform/windows/screen/d3d11_convert.h"
 #include "platform/windows/screen/dxgi_capture.h"
-#include "platform/windows/screen/vdisplay_broker_client.h"
-#include "platform/windows/screen/vdisplay_picture_adapter.h"
+#include "platform/windows/screen/satdisplay_ring_reader.h"
 #include "platform/windows/screen/wgc_capture.h"
 #include "platform/windows/screen/win_com.h"
 #include "platform/windows/screen/win_display_topology.h"
 #include "platform/windows/screen/win_video_encoder.h"
+#include "platform/windows/screen/win_virtual_display_pool.h"
 
 #include <atomic>
 #include <chrono>
@@ -41,7 +42,7 @@ constexpr bool canPollWinPictureOrder(bool hasConvertedFrame) noexcept { return 
 
 class WindowsPicturePort final : public IPicturePort {
   public:
-    explicit WindowsPicturePort(std::shared_ptr<WindowsVirtualDisplayPort> vdisplay = nullptr,
+    explicit WindowsPicturePort(std::shared_ptr<WinVirtualDisplayPool> vdisplay = nullptr,
                                 std::shared_ptr<WindowsDisplayTopologyPort> topology = nullptr);
     ~WindowsPicturePort() override;
     WindowsPicturePort(const WindowsPicturePort&) = delete;
@@ -54,6 +55,9 @@ class WindowsPicturePort final : public IPicturePort {
     void setChangeCallback(std::function<void()> changed) override;
     void orderChanged() noexcept override;
     bool restorePhysicalDisplays() override;
+    void setCursorSink(ICursorSink* sink) noexcept override {
+        cursorSink_.store(sink, std::memory_order_release);
+    }
 
   private:
     struct ProbeOutcome {
@@ -78,6 +82,9 @@ class WindowsPicturePort final : public IPicturePort {
     void controlWorkerLoop();
     void pipelineLoop();
     bool initializePipelineOnThread(PictureStartResult& outRes);
+    bool initSatdisplayRingAndEncodePipeline(const ProbeOutcome& probe,
+                                             const VirtualDisplayHandleInfo& vinfo,
+                                             PictureStartResult& outRes);
     bool initDxgiCaptureAndEncodePipeline(const ProbeOutcome& probe,
                                           std::string_view targetDisplayId,
                                           PictureStartResult& outRes);
@@ -96,7 +103,7 @@ class WindowsPicturePort final : public IPicturePort {
     void cleanupPipeline();
     bool sleepInterruptible(uint32_t ms) noexcept;
 
-    std::shared_ptr<WindowsVirtualDisplayPort> vdisplay_;
+    std::shared_ptr<WinVirtualDisplayPool> vdisplay_;
     std::shared_ptr<WindowsDisplayTopologyPort> topology_;
 
     UniqueHandle orderEvent_;
@@ -106,20 +113,17 @@ class WindowsPicturePort final : public IPicturePort {
     std::atomic<bool> running_{false};
     std::atomic<bool> preserveVirtualDisplayOnStop_{false};
     std::atomic<bool> physicalRestoreOverride_{false};
+    std::atomic<ICursorSink*> cursorSink_{nullptr};
     bool reconfigurePreserveVdisplay_ = false;
     std::thread pipelineThread_;
 
-    // Pre-spawned cold control worker (ThreadRole::Background) that handles
-    // physical blanking, broker reset/recommit IPC, and change notifications so
-    // ThreadRole::ScreenPicture acquires zero locks and never blocks on IPC/disk.
+    // Pre-spawned cold control worker (ThreadRole::Background, 0 Hz idle via INFINITE wait)
+    // that handles physical blanking and change notifications off ScreenPicture.
     UniqueHandle controlEvent_;
     std::atomic<bool> ctrlStop_{false};
     std::atomic<bool> ctrlBlankRequested_{false};
     std::atomic<bool> ctrlChangeNotifyRequested_{false};
-    std::atomic<uint32_t> ctrlBrokerResetKind_{0U};
-    std::atomic<bool> ctrlBrokerRecommitRequested_{false};
     std::string ctrlVirtualDisplayId_;
-    VirtualDisplayStartSpec ctrlRecommitSpec_{};
     bool blankPhysicalSupported_ = false;
     std::thread controlThread_;
 
@@ -130,18 +134,22 @@ class WindowsPicturePort final : public IPicturePort {
     std::atomic<bool> watcherStop_{false};
     UniqueHandle watcherReadyEvent_;
 
-    // Pipeline state initialized, used, and torn down exclusively on pipelineThread_
-    // so COM/WinRT apartments (CoInitializeEx / RoInitialize) remain symmetric.
+    // Pipeline state initialized, used, and torn down exclusively on pipelineThread_.
     IPictureSink* sink_ = nullptr;
     PictureStart activeStart_{};
     WinEncoderChoice activeChoice_{};
     DisplayStrategy activeStrategy_ = DisplayStrategy::PhysicalMirror;
-    bool inDriverEncodeActive_ = false;
     bool usingVirtualDisplay_ = false;
+    bool usingSatdisplayRing_ = false;
     bool activeHdr10_ = false;
+    VirtualDisplayHandle activeVirtualHandle_ = INVALID_VIRTUAL_DISPLAY_HANDLE;
     std::string activeVirtualDisplayId_;
     std::string activeCaptureTargetId_;
-    VDisplayPictureAdapter vdisplayAdapter_;
+    uint32_t activeDisplayKey_ = 0U;
+    uint32_t cursorSeq_ = 0U;
+
+    std::unique_ptr<satdisplay::RingReader> satdisplayRing_;
+    ComPtr<ID3D11Texture2D> ringCaptureTex_;
 
     bool usingWgc_ = false;
     bool usingCrossAdapter_ = false;

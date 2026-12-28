@@ -36,6 +36,7 @@ static const UINT WM_SCREEN_CHANGED = WM_USER + 106;
 
 // index to deviceId for tray-menu pairing items. GUI-thread only; no lock.
 static std::vector<std::string> g_menuPairIds;
+static std::vector<std::string> g_menuCastTargets;
 // deviceIds (empty = open dashboard) queued from WM_COPYDATA body-clicks. GUI-thread only.
 static std::vector<std::string> g_reviewPairQueue;
 
@@ -149,6 +150,29 @@ void showTrayMenu(HWND hwnd) {
     AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, statusLabel.c_str());
     satellite::tray::appendScreenItems(menu, screen.rows(), screen.stopItem(),
                                        screen.restoreDisplaysItem());
+    if (screen.activeStreamCount() > 1U) {
+        const std::wstring multiRow =
+            toWide("Active streams: " + std::to_string(screen.activeStreamCount()));
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, multiRow.c_str());
+    }
+    g_menuCastTargets.clear();
+    const auto castTargets = screen.castTargets();
+    if (!castTargets.empty()) {
+        HMENU castMenu = CreatePopupMenu();
+        UINT idx = 0U;
+        for (const auto& t : castTargets) {
+            g_menuCastTargets.push_back(t.targetId);
+            const std::string lbl =
+                t.nativeDishOnline ? (t.name + " (Dish app available)") : t.name;
+            AppendMenuW(castMenu, MF_STRING, IDM_CAST_TARGET_BASE + idx,
+                        satellite::tray::menuText(lbl).c_str());
+            ++idx;
+        }
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(castMenu), L"Show on TV");
+    }
+    if (screen.castActive()) {
+        AppendMenuW(menu, MF_STRING, IDM_TOGGLE_CAST_OVERLAY, L"Toggle TV Stats");
+    }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     appendPairRequestItems(menu);
@@ -393,8 +417,16 @@ static void onMenuCommand(HWND hwnd, UINT cmd) {
         showPairingDialogWindows(hwnd, g_menuPairIds[cmd - IDM_PAIR_REVIEW_BASE]);
         return;
     }
+    if (cmd >= IDM_CAST_TARGET_BASE &&
+        cmd < IDM_CAST_TARGET_BASE + static_cast<UINT>(g_menuCastTargets.size())) {
+        trayServices(hwnd).screen.startCastToTarget(g_menuCastTargets[cmd - IDM_CAST_TARGET_BASE]);
+        return;
+    }
     switch (cmd) {
     default:
+        break;
+    case IDM_TOGGLE_CAST_OVERLAY:
+        trayServices(hwnd).screen.toggleCastOverlay();
         break;
     case IDM_OPEN_UI:
         openDashboard();

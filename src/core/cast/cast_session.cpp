@@ -99,8 +99,10 @@ CastStanding CastSession::standing() const {
 
 void CastSession::take(const PlayAsked& asked) {
     sound_ = asked.sound;
+    hostSoundCapable_ = asked.hostSoundCapable;
     overlay_ = asked.overlay;
     captureStrategy_ = asked.captureStrategy;
+    if (asked.app) launchApp_ = asked.app;
     relaunched_ = false;
     restarted_ = false;
     switch (phase_) {
@@ -127,7 +129,10 @@ void CastSession::take(const PlayAsked& asked) {
 void CastSession::take(const SoundAsked& asked) {
     sound_ = asked.sound;
     if (!hasStream()) return;
-    if (sound_ && !streamSound_) {
+    // Glitch-free TV audio toggle: when m=audio was already negotiated
+    // (hostSoundCapable_ or initial sound_), toggle RTP emission in place
+    // without restarting the WebRTC PeerConnection.
+    if (sound_ && !streamHasAudioTrack_) {
         start();
     } else if (!stream_.empty()) {
         out_.emplace_back(SetStreamSound{sound_});
@@ -138,6 +143,17 @@ void CastSession::take(const OverlayAsked& asked) {
     overlay_ = asked.overlay;
     if (!hasStream() || !app_ || !app_->speaks) return;
     sayToApp(DISH_NAMESPACE, overlayRequest(++requests_, overlay_));
+}
+
+void CastSession::take(const AppPrepareAsked& asked) {
+    launchApp_ = asked.app;
+    if (!app_ || !app_->speaks) return;
+    sayToApp(DISH_NAMESPACE, appPrepareRequest(++requests_, asked.app));
+}
+
+void CastSession::take(const NoticeAsked& asked) {
+    if (!hasStream() || !app_ || !app_->speaks) return;
+    sayToApp(DISH_NAMESPACE, streamNoticeRequest(asked.kind, asked.label));
 }
 
 void CastSession::take(const StopAsked& asked) {
@@ -456,7 +472,7 @@ void CastSession::hear(const StreamOffer& offer) {
     startRequest_ = 0;
     other_.reset();
     stream_ = offer.stream;
-    out_.emplace_back(TakeOffer{offer, sound_});
+    out_.emplace_back(TakeOffer{offer, sound_, streamHasAudioTrack_});
 }
 
 void CastSession::hear(const StreamCandidate& candidate) {
@@ -535,8 +551,13 @@ void CastSession::start() {
     dropStream();
     enter(Phase::Starting, START_LIMIT);
     streamSound_ = sound_;
+    streamHasAudioTrack_ = sound_ || hostSoundCapable_;
     startRequest_ = ++requests_;
-    sayToApp(DISH_NAMESPACE, startRequest(startRequest_, sound_, overlay_, captureStrategy_));
+    if (launchApp_ && !launchApp_->title.empty() && app_ && app_->speaks) {
+        sayToApp(DISH_NAMESPACE, appPrepareRequest(++requests_, *launchApp_));
+    }
+    sayToApp(DISH_NAMESPACE, startRequest(startRequest_, streamHasAudioTrack_, overlay_,
+                                          captureStrategy_, launchApp_));
 }
 
 void CastSession::dropStream() {
@@ -628,7 +649,9 @@ void CastSession::forget() {
     app_.reset();
     closedSession_.clear();
     display_.reset();
-    if (std::exchange(playNext_, false)) take(PlayAsked{sound_, overlay_, captureStrategy_});
+    if (std::exchange(playNext_, false)) {
+        take(PlayAsked{sound_, overlay_, captureStrategy_, hostSoundCapable_, launchApp_});
+    }
 }
 
 // -------------------------------------------------------------------------------------
@@ -656,11 +679,6 @@ void CastSession::sayToApp(std::string_view nameSpace, std::string text) {
 void CastSession::sayAlive(std::string_view text) {
     out_.emplace_back(Say{{std::string(FIRST_SENDER), std::string(PLATFORM),
                            std::string(HEARTBEAT_NAMESPACE), std::string(text)}});
-}
-
-StopReason effectiveStopReason(const StopAsked& asked) noexcept {
-    if (asked.reason != StopReason::None) return asked.reason;
-    return asked.failed ? StopReason::Failed : StopReason::None;
 }
 
 } // namespace satellite::cast

@@ -17,6 +17,7 @@
 
 #include "core/hid_key_map.h"
 #include "core/pointer_frame.h"
+#include "core/screen/display_rect_mailbox.h"
 
 struct RelMouseButtonState {
     std::atomic<bool> left{false};
@@ -186,16 +187,34 @@ inline bool injectRelativeMouse(RelMouseButtonState& state, const int dx, const 
     return injectRelativeMouseEx(state, dx, dy, buttons, wheelV, 0);
 }
 
-inline bool injectAbsolutePointer(RelMouseButtonState& state, uint16_t xNorm, uint16_t yNorm,
-                                  const MouseButtons& buttons, uint8_t flags = 0x07U,
-                                  int wheelV = 0, int wheelH = 0) {
+inline bool injectAbsolutePointerOnDisplay(RelMouseButtonState& state, uint32_t displayKey,
+                                           uint16_t xNorm, uint16_t yNorm,
+                                           const MouseButtons& buttons, uint8_t flags = 0x07U,
+                                           int wheelV = 0, int wheelH = 0) {
     std::array<INPUT, 8> inputs{};
+    struct PendingButtonCommit {
+        size_t inputIndex = 0;
+        std::atomic<bool>* target = nullptr;
+        bool nextValue = false;
+    };
+    std::array<PendingButtonCommit, 5> pendingButtons{};
+    size_t pendingBtnCount = 0;
     size_t count = 0;
+
     if ((flags & POINTER_ABS_FLAG_HAS_MOVE) != 0U) {
+        uint16_t vdeskX = xNorm;
+        uint16_t vdeskY = yNorm;
+        satellite::screen::DisplayTopologySnapshot snap{};
+        if (satellite::screen::globalDisplayRectTable().read(snap) && snap.count > 0U) {
+            const satellite::screen::VirtualDeskNorm projected =
+                satellite::screen::projectNormToVirtualDesk(snap, displayKey, xNorm, yNorm);
+            vdeskX = projected.x;
+            vdeskY = projected.y;
+        }
         INPUT move{};
         move.type = INPUT_MOUSE;
-        move.mi.dx = static_cast<LONG>(xNorm);
-        move.mi.dy = static_cast<LONG>(yNorm);
+        move.mi.dx = static_cast<LONG>(vdeskX);
+        move.mi.dy = static_cast<LONG>(vdeskY);
         move.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
         inputs[count++] = move;
     }
@@ -208,8 +227,8 @@ inline bool injectAbsolutePointer(RelMouseButtonState& state, uint16_t xNorm, ui
             inp.type = INPUT_MOUSE;
             inp.mi.dwFlags = next ? downFlag : upFlag;
             inp.mi.mouseData = mouseData;
+            pendingButtons[pendingBtnCount++] = PendingButtonCommit{count, &cur, next};
             inputs[count++] = inp;
-            cur.store(next, std::memory_order_relaxed);
         };
         addBtn(state.left, buttons.left, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP);
         addBtn(state.right, buttons.right, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP);
@@ -237,7 +256,34 @@ inline bool injectAbsolutePointer(RelMouseButtonState& state, uint16_t xNorm, ui
 
     if (count == 0) return true;
     const UINT requested = static_cast<UINT>(count);
-    return SendInput(requested, inputs.data(), sizeof(INPUT)) == requested;
+    const UINT injected = SendInput(requested, inputs.data(), sizeof(INPUT));
+    const DWORD error = GetLastError();
+
+    // Commit button atomics strictly for events actually injected by Win32
+    // (SAT-P0-5: prevents desynced stuck buttons when UIPI rejects SendInput).
+    for (size_t i = 0; i < pendingBtnCount; ++i) {
+        if (pendingButtons[i].inputIndex < injected) {
+            pendingButtons[i].target->store(pendingButtons[i].nextValue, std::memory_order_relaxed);
+        }
+    }
+
+    if (injected == requested) {
+        state.refusedRun.store(false, std::memory_order_relaxed);
+        return true;
+    }
+    if (!state.refusedRun.exchange(true, std::memory_order_relaxed)) {
+        g_pendingPointerRefusal.requested.store(requested, std::memory_order_relaxed);
+        g_pendingPointerRefusal.injected.store(injected, std::memory_order_relaxed);
+        g_pendingPointerRefusal.error.store(error, std::memory_order_relaxed);
+        g_pendingPointerRefusal.pending.store(true, std::memory_order_release);
+    }
+    return false;
+}
+
+inline bool injectAbsolutePointer(RelMouseButtonState& state, uint16_t xNorm, uint16_t yNorm,
+                                  const MouseButtons& buttons, uint8_t flags = 0x07U,
+                                  int wheelV = 0, int wheelH = 0) {
+    return injectAbsolutePointerOnDisplay(state, 0U, xNorm, yNorm, buttons, flags, wheelV, wheelH);
 }
 
 inline bool injectKeyboard(InjectedKeyboardState& kbd, uint16_t hidUsage, uint8_t flags) {

@@ -84,6 +84,8 @@ struct MediaSectionOffer {
     std::optional<OpusOffer> opus;
     uint32_t ptimeMs = 0;
     uint32_t maxPtimeMs = 0;
+    uint16_t sctpPort = 0;
+    uint32_t maxMessageSize = 0;
 };
 
 struct ParsedSdpOffer {
@@ -99,6 +101,12 @@ struct SdpAnswerConfig {
     std::string localPwd;
     Fingerprint localFingerprint{};
     std::string cname;
+    // WRT-08: Distinct MediaStream IDs and RTCP SDES CNAMEs prevent Chromium's
+    // RtpStreamsSynchronizer from delaying video frames behind the audio jitter buffer.
+    std::string videoStreamId = "satellite-v";
+    std::string audioStreamId = "satellite-a";
+    bool syncAudioVideo = false;
+    bool enableDataChannel = true;
     uint32_t videoSsrc = 0;
     uint32_t audioSsrc = 0;
     bool wantAudio = false;
@@ -116,6 +124,9 @@ struct BuiltSdpAnswer {
     Fingerprint remoteFingerprint{};
     std::string videoMid;
     std::string audioMid;
+    std::string appMid;
+    std::string videoCname;
+    std::string audioCname;
     uint8_t videoPayloadType = 0;
     RtcpFeedbackFlags videoFeedback;
     RtpExtensionIds videoExtensions;
@@ -125,6 +136,9 @@ struct BuiltSdpAnswer {
     bool audioInbandFec = false;
     RtcpFeedbackFlags audioFeedback;
     RtpExtensionIds audioExtensions;
+    bool dataChannelAccepted = false;
+    uint16_t sctpPort = 5000;
+    uint32_t maxMessageSize = 65536;
 };
 
 // Builds the answer SDP and returns the negotiated parameters. Nothing when the offer

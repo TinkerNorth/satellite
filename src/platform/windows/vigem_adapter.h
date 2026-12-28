@@ -9,6 +9,7 @@
 #include "core/ports.h"
 #include "core/tracked_mutex.h"
 #include "pointer_inject.h"
+#include "touch_pen_inject.h"
 
 #include <winsock2.h>
 #include <windows.h>
@@ -47,13 +48,19 @@ class ViGEmAdapter : public IGamepadPort {
                                int wheelH) override;
     bool submitAbsolutePointer(uint16_t xNorm, uint16_t yNorm, const MouseButtons& buttons,
                                uint8_t flags, int wheelV = 0, int wheelH = 0) override;
+    bool submitAbsolutePointerOnDisplay(uint32_t displayKey, uint16_t xNorm, uint16_t yNorm,
+                                        const MouseButtons& buttons, uint8_t flags, int wheelV = 0,
+                                        int wheelH = 0) override;
     bool submitKeyboard(uint16_t hidUsage, uint16_t modifiers, uint8_t flags) override;
     void releaseAllKeys() override;
     bool submitText(std::string_view utf8) override;
+    bool submitTouch(const TouchReport& report) override;
+    bool submitPen(const PenReport& report) override;
     void refreshIdleInput() override { flushPointerInjectDiagnostic(); }
     bool supportsRelativeMouse() const override { return true; }
     bool supportsKeyboard() const override { return true; }
     bool supportsAbsolutePointer() const override { return true; }
+    bool supportsTouchPen() const override { return true; }
     bool supportsMotionForType(uint8_t controllerType) const override;
     bool motionBackendOk(uint32_t serial) const override;
 
@@ -111,6 +118,7 @@ class ViGEmAdapter : public IGamepadPort {
 
     RelMouseButtonState relMouseBtns_;
     InjectedKeyboardState injectedKbd_;
+    satellite::win::TouchPenInjector touchPen_;
 
     void startNotificationWorker(uint32_t serial, bool isDS4); // caller holds busMtx_
     void stopNotificationWorker(uint32_t serial);              // caller holds busMtx_

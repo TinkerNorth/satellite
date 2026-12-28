@@ -9,6 +9,9 @@ let blankConfirmDeadlineMs = 0;
 let blankConfirmTimer = null;
 let lastBlankConfirmPending = false;
 let blankConfirmListenersWired = false;
+let multiStreamListenersWired = false;
+let lastRosterSignature = '';
+let lastCastTargetsSignature = '';
 
 function setScreenHostPlatform(platformId) {
   screenHostPlatform = platformId || '';
@@ -818,19 +821,26 @@ function renderScreenSection() {
   const s = lastScreen;
   const section = document.getElementById('screen-section');
   if (!s || !section || !dashboardActive) return;
+  wireMultiStreamControlsOnce();
   const places = screenPlaces(s);
   const picture = places.find((place) => place.what === 'screen');
   const sound = places.find((place) => place.what === 'sound');
   const app = s.app && s.apps.find((listed) => listed.id === s.app.id);
   const figures = screenPictureFigures(s);
+  const multiStreams = (s.multiStream && Array.isArray(s.multiStream.streams))
+    ? s.multiStream.streams
+    : [];
+  const castList = Array.isArray(s.castDevices)
+    ? s.castDevices.filter((d) => d && d.capabilityTier !== 'audio-only')
+    : [];
   const showRestore = s.physicalMonitorsBlanked === true || s.blankConfirmPending === true ||
     (s.blankPhysicalSupported === true && s.blankPhysicalEnabled === true);
-  section.hidden = !app && places.length === 0 &&
-    s.physicalMonitorsBlanked !== true && s.blankConfirmPending !== true;
-  document.getElementById('screen-stop').hidden = places.length === 0;
+  section.hidden = !app && places.length === 0 && multiStreams.length === 0 &&
+    castList.length === 0 && s.physicalMonitorsBlanked !== true && s.blankConfirmPending !== true;
+  document.getElementById('screen-stop').hidden = places.length === 0 && multiStreams.length === 0;
   const restoreBtn = document.getElementById('screen-restore-displays');
   if (restoreBtn) restoreBtn.hidden = !showRestore;
-  document.getElementById('screen-dot').hidden = places.length === 0;
+  document.getElementById('screen-dot').hidden = places.length === 0 && multiStreams.length === 0;
   setScreenRow('screen-app', app ? screenAppName(app) : '');
   setScreenRow('screen-place', picture ? picture.name : '');
   setScreenRow('screen-sound', sound ? t('dashboard.screen.sound-on', [sound.name]) : '');
@@ -838,6 +848,165 @@ function renderScreenSection() {
   setScreenRow('screen-figures', figures.text);
   setScreenRow('screen-telemetry', screenTelemetrySummary(s));
   document.getElementById('screen-behind').hidden = !figures.behind;
+  renderMultiStreamRoster(s, multiStreams);
+  renderCastControls(s, castList);
+}
+
+function wireMultiStreamControlsOnce() {
+  if (multiStreamListenersWired) return;
+  multiStreamListenersWired = true;
+  const panicBtn = document.getElementById('screen-panic-mute');
+  if (panicBtn) {
+    panicBtn.addEventListener('click', async () => {
+      const muted = !(lastScreen && lastScreen.multiStream &&
+                      lastScreen.multiStream.panicMutedGuests === true);
+      const res = await apiPostQuiet('/api/screen/roster/panic-mute', { muted }, 5000);
+      if (res.ok && res.data && typeof res.data.supported === 'boolean') updateScreen(res.data);
+      else if (!res.ok && typeof showToast === 'function') showToast(res.data.error || t('settings.toast.failed'), 'error');
+    });
+  }
+  const roster = document.getElementById('screen-roster');
+  if (roster) {
+    roster.addEventListener('change', async (e) => {
+      const sel = e.target.closest('select[data-stream-policy]');
+      if (!sel) return;
+      const sid = sel.dataset.streamPolicy;
+      const res = await apiPostQuiet('/api/screen/streams/' + encodeURIComponent(sid) + '/input-policy',
+                                     { inputPolicy: sel.value }, 5000);
+      if (res.ok && res.data && typeof res.data.supported === 'boolean') updateScreen(res.data);
+      else if (!res.ok && typeof showToast === 'function') showToast(res.data.error || t('settings.toast.failed'), 'error');
+    });
+    roster.addEventListener('click', async (e) => {
+      const btn = e.target.closest('button[data-stream-stop]');
+      if (!btn) return;
+      const sid = btn.dataset.streamStop;
+      const res = await api('/api/screen/streams/' + encodeURIComponent(sid), { method: 'DELETE' });
+      if (res.ok && res.data && typeof res.data.supported === 'boolean') updateScreen(res.data);
+      else if (!res.ok && typeof showToast === 'function') showToast(res.data.error || t('settings.toast.failed'), 'error');
+    });
+  }
+  const castBtn = document.getElementById('screen-cast-start');
+  if (castBtn) {
+    castBtn.addEventListener('click', async () => {
+      const targetSel = document.getElementById('screen-cast-target');
+      const overlaySel = document.getElementById('screen-cast-overlay');
+      const target = targetSel ? targetSel.value : '';
+      if (!target) return;
+      const overlay = overlaySel ? overlaySel.value : 'intro';
+      const res = await apiPostQuiet('/api/screen/cast', { target, sound: true, overlay }, 8000);
+      if (res.ok && res.data && typeof res.data.supported === 'boolean') updateScreen(res.data);
+      else if (!res.ok && typeof showToast === 'function') showToast(res.data.error || t('settings.toast.failed'), 'error');
+    });
+  }
+  const overlaySel = document.getElementById('screen-cast-overlay');
+  if (overlaySel) {
+    overlaySel.addEventListener('change', async () => {
+      const res = await apiPostQuiet('/api/screen/overlay', { overlay: overlaySel.value }, 5000);
+      if (!res.ok && typeof showToast === 'function') showToast(res.data.error || t('settings.toast.failed'), 'error');
+    });
+  }
+  const gsPinBtn = document.getElementById('settings-gamestream-pin-submit');
+  if (gsPinBtn) {
+    gsPinBtn.addEventListener('click', async () => {
+      const input = document.getElementById('settings-gamestream-pin');
+      const pin = input ? input.value.trim() : '';
+      if (!pin) return;
+      const res = await apiPostQuiet('/api/gamestream/pin', { pin }, 5000);
+      if (res.ok) {
+        if (input) input.value = '';
+        setScreenRow('settings-gamestream-pin-status', t('settings.gamestream.pin.accepted'));
+      } else {
+        setScreenRow('settings-gamestream-pin-status',
+                     (res.data && res.data.error) || t('settings.gamestream.pin.failed'));
+      }
+    });
+  }
+}
+
+function renderMultiStreamRoster(s, streams) {
+  const roster = document.getElementById('screen-roster');
+  const panicBtn = document.getElementById('screen-panic-mute');
+  if (panicBtn) {
+    const hasGuests = streams.some((st) => st && st.ownerRole === 'guest');
+    panicBtn.hidden = !hasGuests;
+    const isMuted = Boolean(s.multiStream && s.multiStream.panicMutedGuests === true);
+    patchText(panicBtn, t(isMuted ? 'dashboard.screen.panic-unmute' : 'dashboard.screen.panic-mute'));
+  }
+  if (!roster) return;
+  roster.hidden = streams.length === 0;
+  if (streams.length === 0) {
+    if (lastRosterSignature !== '') {
+      lastRosterSignature = '';
+      setHTML(roster, '');
+    }
+    return;
+  }
+  // Keyed structural signature: rebuild markup ONLY when stream list membership changes;
+  // steady-state 1 Hz ticks patch textContent in place with zero markupWrites.
+  const sig = streams.map((st) => String(st.streamId) + ':' + (st.transport || '')).join('|');
+  if (sig !== lastRosterSignature) {
+    lastRosterSignature = sig;
+    const html = streams.map((st) => {
+      const sid = esc(String(st.streamId));
+      const owner = esc(st.deviceName || st.deviceId || st.transport || '');
+      const policy = st.inputPolicy || 'view_only';
+      return '<div class="screen-roster-row" data-stream-id="' + sid + '">' +
+        '<div class="screen-roster-meta">' +
+          '<span class="screen-roster-name" data-roster-name="' + sid + '">' + owner + '</span>' +
+          '<span class="screen-detail" data-roster-detail="' + sid + '"></span>' +
+        '</div>' +
+        '<div class="screen-roster-actions">' +
+          '<select class="form-input" data-stream-policy="' + sid + '">' +
+            '<option value="interactive"' + (policy === 'interactive' ? ' selected' : '') + '>' + esc(t('dashboard.screen.input.interactive')) + '</option>' +
+            '<option value="gamepad_only"' + (policy === 'gamepad_only' ? ' selected' : '') + '>' + esc(t('dashboard.screen.input.gamepad-only')) + '</option>' +
+            '<option value="view_only"' + (policy === 'view_only' ? ' selected' : '') + '>' + esc(t('dashboard.screen.input.view-only')) + '</option>' +
+          '</select>' +
+          '<button class="btn btn-undo btn-compact" type="button" data-stream-stop="' + sid + '">' + esc(t('dashboard.screen.stop')) + '</button>' +
+        '</div>' +
+      '</div>';
+    }).join('');
+    setHTML(roster, html);
+  }
+  for (const st of streams) {
+    const sid = String(st.streamId);
+    const detailEl = roster.querySelector('[data-roster-detail="' + sid + '"]');
+    if (detailEl) {
+      const parts = [st.displaySourceId || '', st.audioRoute || ''].filter(Boolean);
+      if (st.video && st.video.width > 0) parts.push(screenSize(st.video) + ' · ' + st.video.fps + ' fps');
+      patchText(detailEl, parts.join(' · '));
+    }
+    const sel = roster.querySelector('select[data-stream-policy="' + sid + '"]');
+    if (sel && st.inputPolicy && sel.value !== st.inputPolicy) {
+      sel.value = st.inputPolicy;
+    }
+  }
+}
+
+function renderCastControls(s, castList) {
+  const wrap = document.getElementById('screen-cast-controls');
+  if (!wrap) return;
+  const castActive = Boolean(s && s.video && s.video.on === 'cast');
+  wrap.hidden = castList.length === 0 && !castActive;
+  const overlayRow = document.getElementById('screen-cast-overlay-row');
+  if (overlayRow) overlayRow.hidden = !castActive;
+  const sel = document.getElementById('screen-cast-target');
+  if (!sel) return;
+  const sig = castList.map((d) => String(d.id) + ':' + String(d.name)).join('|');
+  if (sig !== lastCastTargetsSignature) {
+    lastCastTargetsSignature = sig;
+    const html = castList.map((d) => {
+      const suffix = (d.nativeDish && d.nativeDish.online)
+        ? ' · ' + t('dashboard.screen.cast.native-available')
+        : '';
+      return '<option value="' + esc(d.id) + '">' + esc((d.name || d.id) + suffix) + '</option>';
+    }).join('');
+    setHTML(sel, html);
+  }
+  const chosen = castList.find((d) => d.id === sel.value);
+  const nativeHint = (chosen && chosen.nativeDish)
+    ? t('dashboard.screen.cast.native-hint', [chosen.nativeDish.name || chosen.name])
+    : '';
+  setScreenRow('screen-cast-native-hint', nativeHint);
 }
 
 async function stopScreen() {

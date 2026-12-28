@@ -158,6 +158,16 @@ inline ConfigPatchOutcome applyConfigPatch(const Json& body, Config& cfg,
             out.screenSoundStrategyRejected = true;
         }
     }
+    {
+        long maxVd = 0;
+        if (jsonTryInt(body, "maxVirtualDisplays", maxVd) && maxVd >= 1 && maxVd <= 8) {
+            cfg.maxVirtualDisplays = static_cast<uint32_t>(maxVd);
+        }
+    }
+    if (jsonTryBool(body, "autoApproveGuestGamepad", flag)) cfg.autoApproveGuestGamepad = flag;
+    if (jsonTryBool(body, "allowReversePairingWhenWindowClosed", flag)) {
+        cfg.allowReversePairingWhenWindowClosed = flag;
+    }
     // Present-only so a partial POST cannot silently flip discovery off.
     if (jsonTryBool(body, "discoveryBroadcastEnabled", flag)) cfg.discoveryBroadcastEnabled = flag;
     // Takes effect on the next controller plug: an audio persona already

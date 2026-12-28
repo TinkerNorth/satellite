@@ -28,12 +28,21 @@ struct PlayAsked {
     bool sound = false;
     StreamOverlayMode overlay = StreamOverlayMode::Off;
     std::optional<screen::CaptureStrategy> captureStrategy = std::nullopt;
+    bool hostSoundCapable = false;
+    std::optional<LaunchAppInfo> app = std::nullopt;
 };
 struct SoundAsked {
     bool sound = false;
 };
 struct OverlayAsked {
     StreamOverlayMode overlay = StreamOverlayMode::Off;
+};
+struct AppPrepareAsked {
+    LaunchAppInfo app;
+};
+struct NoticeAsked {
+    std::string kind;
+    std::string label;
 };
 struct StopAsked {
     bool failed = false; // this PC could not go on, and the TV may say so
@@ -61,9 +70,9 @@ struct StreamBroken { // no way to the device, or none any more
 };
 struct TimePassed {};
 
-using CastEvent =
-    std::variant<PlayAsked, SoundAsked, OverlayAsked, StopAsked, LinkUp, LinkDown, ProofJudged,
-                 Heard, StreamAnswered, CandidateFound, StreamBroken, TimePassed>;
+using CastEvent = std::variant<PlayAsked, SoundAsked, OverlayAsked, AppPrepareAsked, NoticeAsked,
+                               StopAsked, LinkUp, LinkDown, ProofJudged, Heard, StreamAnswered,
+                               CandidateFound, StreamBroken, TimePassed>;
 
 // ---- What to do ---------------------------------------------------------------------
 
@@ -78,7 +87,8 @@ struct Say {
 struct CloseLink {}; // once all that was said is out
 struct TakeOffer {
     StreamOffer offer;
-    bool sound = false; // is wanted now
+    bool sound = false;      // audio actively unmuted now
+    bool audioTrack = false; // m=audio negotiated (even if currently muted)
 };
 struct TakeCandidate {
     StreamCandidate candidate;
@@ -151,6 +161,8 @@ class CastSession {
     void take(const PlayAsked& asked);
     void take(const SoundAsked& asked);
     void take(const OverlayAsked& asked);
+    void take(const AppPrepareAsked& asked);
+    void take(const NoticeAsked& asked);
     void take(const StopAsked& asked);
     void take(const LinkUp& up);
     void take(const LinkDown& down);
@@ -218,8 +230,10 @@ class CastSession {
 
     // The picture asked for.
     bool sound_ = false;
+    bool hostSoundCapable_ = false;
     StreamOverlayMode overlay_ = StreamOverlayMode::Off;
     std::optional<screen::CaptureStrategy> captureStrategy_;
+    std::optional<LaunchAppInfo> launchApp_;
     bool playNext_ = false; // once this one is over
     bool relaunched_ = false;
     bool restarted_ = false;
@@ -231,9 +245,10 @@ class CastSession {
     std::string closedSession_; // one that closed, which the device may still name for a moment
 
     // The stream on the receiver.
-    std::string stream_;        // its name, from the offer on
-    bool streamSound_ = false;  // it was asked for with sound
-    uint32_t startRequest_ = 0; // under way; 0: none
+    std::string stream_;               // its name, from the offer on
+    bool streamSound_ = false;         // it was asked for with sound
+    bool streamHasAudioTrack_ = false; // m=audio was negotiated for glitch-free mute/unmute
+    uint32_t startRequest_ = 0;        // under way; 0: none
     uint32_t answerRequest_ = 0;
     std::string pastFailure_;          // the stream whose failure is known already
     std::optional<StreamStage> other_; // where the stream of another sender stands

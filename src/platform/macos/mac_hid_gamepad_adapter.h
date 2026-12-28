@@ -130,11 +130,15 @@ class MacHidGamepadAdapter : public IGamepadPort {
     bool supportsRelativeMouse() const override;
     bool submitAbsolutePointer(uint16_t normX, uint16_t normY, const MouseButtons& buttons,
                                uint8_t flags, int wheelV = 0, int wheelH = 0) override;
+    bool submitAbsolutePointerOnDisplay(uint32_t displayKey, uint16_t normX, uint16_t normY,
+                                        const MouseButtons& buttons, uint8_t flags, int wheelV = 0,
+                                        int wheelH = 0) override;
     bool supportsAbsolutePointer() const override;
     bool submitKeyboard(uint16_t hidUsage, uint16_t modifiers, uint8_t flags) override;
     void releaseAllKeys() override;
     bool submitText(std::string_view utf8) override;
     bool supportsKeyboard() const override;
+    bool supportsTouchPen() const override { return false; }
     void refreshIdleInput() override;
 
 #ifdef SATELLITE_BUILD_TESTS

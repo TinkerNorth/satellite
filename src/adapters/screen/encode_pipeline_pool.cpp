@@ -1,0 +1,418 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include "adapters/screen/encode_pipeline_pool.h"
+
+#include <algorithm>
+#include <thread>
+#include <utility>
+
+namespace satellite::screen {
+
+namespace {
+
+constexpr auto KEYFRAME_COOLDOWN = std::chrono::milliseconds(250);
+
+} // namespace
+
+bool FanoutPictureSink::addSubscriber(uint32_t streamId, IPictureSink* sink) noexcept {
+    if (streamId == 0U || sink == nullptr) return false;
+    // Update in place if streamId already present.
+    for (Slot& slot : slots_) {
+        if (slot.streamId.load(std::memory_order_acquire) == streamId) {
+            slot.sink.store(sink, std::memory_order_release);
+            return true;
+        }
+    }
+    for (Slot& slot : slots_) {
+        if (slot.sink.load(std::memory_order_acquire) == nullptr) {
+            slot.streamId.store(streamId, std::memory_order_relaxed);
+            slot.sink.store(sink, std::memory_order_release);
+            return true;
+        }
+    }
+    return false;
+}
+
+void FanoutPictureSink::removeSubscriber(uint32_t streamId) noexcept {
+    bool removed = false;
+    for (Slot& slot : slots_) {
+        if (slot.streamId.load(std::memory_order_acquire) == streamId) {
+            slot.sink.store(nullptr, std::memory_order_release);
+            slot.streamId.store(0U, std::memory_order_release);
+            removed = true;
+        }
+    }
+    if (removed) waitForHotPass();
+}
+
+size_t FanoutPictureSink::subscriberCount() const noexcept {
+    size_t count = 0U;
+    for (const Slot& slot : slots_) {
+        if (slot.sink.load(std::memory_order_acquire) != nullptr) ++count;
+    }
+    return count;
+}
+
+void FanoutPictureSink::waitForHotPass() const noexcept {
+    const uint64_t seen = hotPass_.now();
+    if ((seen & 1U) == 0U) return;
+    while (!hotPass_.isPast(seen)) { std::this_thread::yield(); }
+}
+
+std::optional<PictureOrder> FanoutPictureSink::takeOrder(bool fresh) noexcept {
+    hotPass_.enter();
+    pendingCount_ = 0U;
+    std::optional<PictureOrder> aggregated;
+    bool wantsKeyframe = false;
+    bool wantsAgain = false;
+    uint32_t repairRef = 0U;
+    bool hasRepair = false;
+
+    for (const Slot& slot : slots_) {
+        IPictureSink* const sub = slot.sink.load(std::memory_order_acquire);
+        if (sub == nullptr) continue;
+        const std::optional<PictureOrder> ord = sub->takeOrder(fresh);
+        if (!ord) continue;
+        if (pendingCount_ < pendingSinks_.size()) {
+            pendingSinks_[pendingCount_] = sub;
+            pendingFrames_[pendingCount_] = ord->frame;
+            ++pendingCount_;
+        }
+        if (!aggregated) {
+            aggregated = *ord;
+        } else {
+            aggregated->targetBytes = std::max(aggregated->targetBytes, ord->targetBytes);
+            aggregated->maxBytes = (aggregated->maxBytes == 0U || ord->maxBytes == 0U)
+                                       ? std::max(aggregated->maxBytes, ord->maxBytes)
+                                       : std::min(aggregated->maxBytes, ord->maxBytes);
+            aggregated->bitsPerSecond = std::max(aggregated->bitsPerSecond, ord->bitsPerSecond);
+        }
+        if (ord->kind == PictureOrderKind::Keyframe) {
+            wantsKeyframe = true;
+        } else if (ord->kind == PictureOrderKind::Repair) {
+            hasRepair = true;
+            repairRef = (repairRef == 0U) ? ord->refFrame : std::min(repairRef, ord->refFrame);
+        } else if (ord->kind == PictureOrderKind::Again) {
+            wantsAgain = true;
+        }
+    }
+
+    if (aggregated) {
+        if (wantsKeyframe) {
+            const auto now = std::chrono::steady_clock::now();
+            if (lastKeyframeAt_ == std::chrono::steady_clock::time_point{} ||
+                (now - lastKeyframeAt_) >= KEYFRAME_COOLDOWN || pendingCount_ <= 1U) {
+                aggregated->kind = PictureOrderKind::Keyframe;
+                aggregated->refFrame = 0U;
+                lastKeyframeAt_ = now;
+            } else {
+                aggregated->kind = PictureOrderKind::Next;
+            }
+        } else if (hasRepair) {
+            aggregated->kind = PictureOrderKind::Repair;
+            aggregated->refFrame = repairRef;
+        } else if (wantsAgain && !fresh) {
+            aggregated->kind = PictureOrderKind::Again;
+        }
+    }
+    hotPass_.leave();
+    return aggregated;
+}
+
+void FanoutPictureSink::onPicture(const EncodedPicture& picture) noexcept {
+    hotPass_.enter();
+    for (size_t i = 0U; i < pendingCount_; ++i) {
+        IPictureSink* const sub = pendingSinks_[i];
+        if (sub == nullptr) continue;
+        // Confirm subscriber is still attached in the table.
+        bool stillPresent = false;
+        for (const Slot& slot : slots_) {
+            if (slot.sink.load(std::memory_order_acquire) == sub) {
+                stillPresent = true;
+                break;
+            }
+        }
+        if (!stillPresent) continue;
+        EncodedPicture perSub = picture;
+        perSub.frame = pendingFrames_[i];
+        sub->onPicture(perSub);
+    }
+    pendingCount_ = 0U;
+    hotPass_.leave();
+}
+
+void FanoutPictureSink::onCannot() noexcept {
+    hotPass_.enter();
+    for (size_t i = 0U; i < pendingCount_; ++i) {
+        if (pendingSinks_[i] != nullptr) pendingSinks_[i]->onCannot();
+    }
+    pendingCount_ = 0U;
+    hotPass_.leave();
+}
+
+void FanoutPictureSink::onLeftOut() noexcept {
+    hotPass_.enter();
+    for (size_t i = 0U; i < pendingCount_; ++i) {
+        if (pendingSinks_[i] != nullptr) pendingSinks_[i]->onLeftOut();
+    }
+    pendingCount_ = 0U;
+    hotPass_.leave();
+}
+
+void FanoutPictureSink::onBlocked(bool blocked) noexcept {
+    hotPass_.enter();
+    for (const Slot& slot : slots_) {
+        if (IPictureSink* const sub = slot.sink.load(std::memory_order_acquire)) {
+            sub->onBlocked(blocked);
+        }
+    }
+    hotPass_.leave();
+}
+
+void FanoutPictureSink::onFailed(PictureStage stage, int64_t code) noexcept {
+    hotPass_.enter();
+    for (const Slot& slot : slots_) {
+        if (IPictureSink* const sub = slot.sink.load(std::memory_order_acquire)) {
+            sub->onFailed(stage, code);
+        }
+    }
+    hotPass_.leave();
+}
+
+EncodePipelinePool::EncodePipelinePool(EncodePoolFactories factories)
+    : factories_(std::move(factories)) {}
+
+EncodePipelinePool::~EncodePipelinePool() { shutdownAll(); }
+
+void EncodePipelinePool::setCursorSink(ICursorSink* sink) noexcept {
+    cursorSink_ = sink;
+    for (auto& [id, entry] : hubs_) {
+        if (entry.hub) entry.hub->setCursorSink(sink);
+    }
+}
+
+AttachedPipelineInfo
+EncodePipelinePool::attachStream(uint32_t streamId, const DisplayCaptureHubStart& hubSpec,
+                                 const EncodeProfileKey& requestedKey,
+                                 const ViewerDescriptor& viewer, const VideoParams& video,
+                                 uint64_t initialBps, uint32_t maxFrameBytes, HdrMode hdrMode,
+                                 IPictureSink& subscriberSink, std::string& errorDetail) {
+    AttachedPipelineInfo info;
+    detachStream(streamId);
+
+    const std::vector<ActivePipelineSummary> summaries = activePipelineSummaries();
+    const std::vector<EncodeAdapterCapacity> adapters =
+        factories_.probeAdapters ? factories_.probeAdapters()
+                                 : std::vector<EncodeAdapterCapacity>{
+                                       EncodeAdapterCapacity{0U, true, true, 8U, 0U, 0.0}};
+
+    EncodeAllocationDecision dec =
+        EncodeBudgetManager::decideAllocation(requestedKey, viewer, summaries, adapters, false);
+    info.level = dec.level;
+    info.effectiveKey = dec.effectiveKey;
+    info.softwareEncoder = dec.softwareEncoder;
+    info.degradationReason = dec.degradationReason;
+
+    if (dec.level == EncodeAllocationLevel::Exhausted) {
+        errorDetail = "Hardware and software encoder session budgets are exhausted.";
+        return info;
+    }
+
+    // Reuse existing pipeline (Level 0 exact match or Level 3 closest active snap).
+    if (dec.reuseExistingPipeline) {
+        auto it = pipelines_.find(dec.existingPipelineId);
+        if (it != pipelines_.end() && it->second.fanout &&
+            it->second.fanout->addSubscriber(streamId, &subscriberSink)) {
+            it->second.subscriberBps[streamId] = initialBps;
+            if (auto hubIt = hubs_.find(it->second.sourceId); hubIt != hubs_.end()) {
+                ++hubIt->second.refCount;
+            }
+            bindings_[streamId] = StreamBinding{dec.existingPipelineId, it->second.sourceId};
+            info.pipelineId = dec.existingPipelineId;
+            info.reusedExisting = true;
+            if (it->second.pipeline) it->second.pipeline->requestKeyframe();
+            return info;
+        }
+    }
+
+    if (!factories_.makeCaptureHub || !factories_.makeEncodePipeline) {
+        errorDetail = "Capture hub or encode pipeline factory is unavailable.";
+        info.level = EncodeAllocationLevel::Exhausted;
+        return info;
+    }
+
+    // Ensure a DisplayCaptureHub is running for hubSpec.sourceId.
+    auto hubIt = hubs_.find(hubSpec.sourceId);
+    bool createdHub = false;
+    if (hubIt == hubs_.end()) {
+        std::unique_ptr<IDisplayCaptureHub> hub = factories_.makeCaptureHub();
+        if (!hub) {
+            errorDetail = "Failed to instantiate capture hub.";
+            info.level = EncodeAllocationLevel::Exhausted;
+            return info;
+        }
+        hub->setCursorSink(cursorSink_);
+        if (!hub->start(hubSpec, errorDetail)) {
+            info.level = EncodeAllocationLevel::Exhausted;
+            return info;
+        }
+        auto [inserted, ok] =
+            hubs_.emplace(hubSpec.sourceId, HubEntry{hubSpec.sourceId, std::move(hub), 0U});
+        hubIt = inserted;
+        createdHub = true;
+    }
+
+    auto fanout = std::make_unique<FanoutPictureSink>();
+    fanout->addSubscriber(streamId, &subscriberSink);
+
+    std::unique_ptr<IEncodePipeline> pipe = factories_.makeEncodePipeline();
+    EncodePipelineStart startSpec;
+    startSpec.pipelineId = nextPipelineId_;
+    startSpec.profile = dec.effectiveKey;
+    startSpec.video = video;
+    startSpec.video.codec = dec.effectiveKey.codec;
+    startSpec.video.width = dec.effectiveKey.width;
+    startSpec.video.height = dec.effectiveKey.height;
+    startSpec.video.fps = dec.effectiveKey.fps;
+    startSpec.video.hdr10 = dec.effectiveKey.hdr10;
+    startSpec.video.chroma = dec.effectiveKey.chroma;
+    startSpec.initialBps =
+        dec.softwareEncoder ? std::min<uint64_t>(initialBps, SW_FALLBACK_MAX_BPS) : initialBps;
+    startSpec.maxFrameBytes = maxFrameBytes;
+    startSpec.adapterIndex = dec.chosenAdapterIndex;
+    startSpec.allowSoftwareFallback = dec.softwareEncoder;
+    startSpec.hdrMode = hdrMode;
+
+    if (!pipe || !pipe->start(*hubIt->second.hub, startSpec, *fanout, errorDetail)) {
+        // Retry ladder assuming primary HW open failed (e.g. NVENC session limit).
+        if (dec.level == EncodeAllocationLevel::Level1PrimaryHw) {
+            const EncodeAllocationDecision fallback = EncodeBudgetManager::decideAllocation(
+                requestedKey, viewer, summaries, adapters, true);
+            if (fallback.reuseExistingPipeline) {
+                auto pit = pipelines_.find(fallback.existingPipelineId);
+                if (pit != pipelines_.end() && pit->second.fanout &&
+                    pit->second.fanout->addSubscriber(streamId, &subscriberSink)) {
+                    pit->second.subscriberBps[streamId] = initialBps;
+                    ++hubIt->second.refCount;
+                    bindings_[streamId] =
+                        StreamBinding{fallback.existingPipelineId, pit->second.sourceId};
+                    info.pipelineId = fallback.existingPipelineId;
+                    info.level = fallback.level;
+                    info.reusedExisting = true;
+                    info.effectiveKey = fallback.effectiveKey;
+                    info.softwareEncoder = fallback.softwareEncoder;
+                    info.degradationReason = fallback.degradationReason;
+                    if (pit->second.pipeline) pit->second.pipeline->requestKeyframe();
+                    return info;
+                }
+            }
+        }
+        if (createdHub && hubIt->second.refCount == 0U) {
+            hubIt->second.hub->stop();
+            hubs_.erase(hubIt);
+        }
+        info.level = EncodeAllocationLevel::Exhausted;
+        return info;
+    }
+
+    const uint32_t pid = nextPipelineId_++;
+    ++hubIt->second.refCount;
+    PipelineEntry pe;
+    pe.pipelineId = pid;
+    pe.sourceId = hubSpec.sourceId;
+    pe.key = dec.effectiveKey;
+    pe.adapterIndex = dec.chosenAdapterIndex;
+    pe.softwareEncoder = dec.softwareEncoder;
+    pe.fanout = std::move(fanout);
+    pe.pipeline = std::move(pipe);
+    pe.subscriberBps[streamId] = initialBps;
+    pipelines_.emplace(pid, std::move(pe));
+    bindings_[streamId] = StreamBinding{pid, hubSpec.sourceId};
+
+    info.pipelineId = pid;
+    info.reusedExisting = false;
+    return info;
+}
+
+void EncodePipelinePool::detachStream(uint32_t streamId) noexcept {
+    auto bit = bindings_.find(streamId);
+    if (bit == bindings_.end()) return;
+    const uint32_t pid = bit->second.pipelineId;
+    const std::string sourceId = bit->second.sourceId;
+    bindings_.erase(bit);
+
+    if (auto pit = pipelines_.find(pid); pit != pipelines_.end()) {
+        pit->second.subscriberBps.erase(streamId);
+        if (pit->second.fanout) pit->second.fanout->removeSubscriber(streamId);
+        if (!pit->second.fanout || pit->second.fanout->empty()) {
+            if (pit->second.pipeline) pit->second.pipeline->stop();
+            pipelines_.erase(pit);
+        }
+    }
+
+    if (auto hit = hubs_.find(sourceId); hit != hubs_.end()) {
+        if (hit->second.refCount > 0U) --hit->second.refCount;
+        if (hit->second.refCount == 0U) {
+            if (hit->second.hub) hit->second.hub->stop();
+            hubs_.erase(hit);
+        }
+    }
+}
+
+void EncodePipelinePool::updateStreamBitrate(uint32_t streamId, uint64_t targetBps) noexcept {
+    const auto bit = bindings_.find(streamId);
+    if (bit == bindings_.end()) return;
+    auto pit = pipelines_.find(bit->second.pipelineId);
+    if (pit == pipelines_.end() || !pit->second.pipeline) return;
+    pit->second.subscriberBps[streamId] = targetBps;
+    uint64_t maxBps = 0U;
+    for (const auto& [sid, bps] : pit->second.subscriberBps) { maxBps = std::max(maxBps, bps); }
+    if (pit->second.softwareEncoder) maxBps = std::min<uint64_t>(maxBps, SW_FALLBACK_MAX_BPS);
+    if (maxBps > 0U) pit->second.pipeline->setTargetBitrate(maxBps);
+}
+
+void EncodePipelinePool::requestKeyframe(uint32_t streamId) noexcept {
+    const auto bit = bindings_.find(streamId);
+    if (bit == bindings_.end()) return;
+    if (auto pit = pipelines_.find(bit->second.pipelineId);
+        pit != pipelines_.end() && pit->second.pipeline) {
+        pit->second.pipeline->requestKeyframe();
+    }
+}
+
+bool EncodePipelinePool::shouldSplitStream(uint32_t streamId,
+                                           const SharedSplitMetrics& metrics) const noexcept {
+    const auto bit = bindings_.find(streamId);
+    if (bit == bindings_.end()) return false;
+    const auto pit = pipelines_.find(bit->second.pipelineId);
+    if (pit == pipelines_.end() || pit->second.subscriberBps.size() < 2U) return false;
+    return EncodeBudgetManager::shouldSplitSharedSubscriber(metrics);
+}
+
+std::vector<ActivePipelineSummary> EncodePipelinePool::activePipelineSummaries() const {
+    std::vector<ActivePipelineSummary> out;
+    out.reserve(pipelines_.size());
+    for (const auto& [pid, entry] : pipelines_) {
+        ActivePipelineSummary s;
+        s.pipelineId = pid;
+        s.key = entry.key;
+        s.adapterIndex = entry.adapterIndex;
+        s.softwareEncoder = entry.softwareEncoder;
+        s.subscriberCount = static_cast<uint32_t>(entry.subscriberBps.size());
+        out.push_back(s);
+    }
+    return out;
+}
+
+void EncodePipelinePool::shutdownAll() noexcept {
+    for (auto& [pid, entry] : pipelines_) {
+        if (entry.pipeline) entry.pipeline->stop();
+    }
+    pipelines_.clear();
+    for (auto& [sid, entry] : hubs_) {
+        if (entry.hub) entry.hub->stop();
+    }
+    hubs_.clear();
+    bindings_.clear();
+}
+
+} // namespace satellite::screen

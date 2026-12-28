@@ -130,12 +130,23 @@ int main() {
             resetPairRequestsForTest();
             TEST("the pending registry caps at kMaxPending (8), evicting the oldest");
             for (int i = 1; i <= 9; i++) {
-                submitPairRequest("dev" + std::to_string(i), "D", "ip", "0000");
+                submitPairRequest("dev" + std::to_string(i), "D", "192.168.1." + std::to_string(i),
+                                  "0000");
             }
             EXPECT(pendingPairRequests().size() == 8); // capped, not 9
             std::string key;
             EXPECT(pollPairRequest("dev1", key) == PairRequestState::None); // oldest evicted
             EXPECT(pollPairRequest("dev9", key) == PairRequestState::Pending);
+        }
+
+        {
+            resetPairRequestsForTest();
+            TEST("P2-1: per-IP rate limit blocks >2 pair requests per 60 s with Retry-After");
+            int retry = 0;
+            EXPECT(trySubmitPairRequest("rate1", "D", "10.0.0.77", "1111", retry));
+            EXPECT(trySubmitPairRequest("rate2", "D", "10.0.0.77", "2222", retry));
+            EXPECT(!trySubmitPairRequest("rate3", "D", "10.0.0.77", "3333", retry));
+            EXPECT(retry > 0);
         }
 
         {

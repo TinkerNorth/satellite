@@ -8,11 +8,42 @@
 #include "platform/windows/screen/win_virtual_audio.h"
 
 #include <audioclient.h>
+#if defined(_MSC_VER)
+#include <audioclientactivationparams.h>
+#elif defined(__has_include)
+#if __has_include(<audioclientactivationparams.h>)
+#include <audioclientactivationparams.h>
+#endif
+#endif
 #include <avrt.h>
 #include <cfgmgr32.h>
 #include <mmdeviceapi.h>
 #include <mmreg.h>
 #include <propsys.h>
+
+// MinGW64 fallback ABI definitions when <audioclientactivationparams.h> is absent
+// (exact Win10 20348+ / Win11 Process Loopback layout per Microsoft SDK).
+#ifndef VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK
+#define VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK L"VAD\\Process_Loopback"
+enum PROCESS_LOOPBACK_MODE {
+    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE = 0,
+    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE = 1,
+};
+struct AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+    DWORD TargetProcessId;
+    PROCESS_LOOPBACK_MODE ProcessLoopbackMode;
+};
+enum AUDIOCLIENT_ACTIVATION_TYPE {
+    AUDIOCLIENT_ACTIVATION_TYPE_DEFAULT = 0,
+    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK = 1,
+};
+struct AUDIOCLIENT_ACTIVATION_PARAMS {
+    AUDIOCLIENT_ACTIVATION_TYPE ActivationType;
+    union {
+        AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS ProcessLoopbackParams;
+    };
+};
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -58,6 +89,132 @@ const IID kAudioClient3Iid = {
 #endif
 const IID kAudioCaptureClientIid = {
     0xC8ADBD64, 0xE71E, 0x48A0, {0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17}};
+const IID kActivateAudioInterfaceCompletionHandlerIid = {
+    0x41D949AB, 0x9862, 0x444A, {0x80, 0xF6, 0xC2, 0x61, 0x33, 0x4D, 0xA5, 0xEB}};
+
+using ActivateAudioInterfaceAsyncFn = HRESULT(WINAPI*)(LPCWSTR, REFIID, PROPVARIANT*,
+                                                       IActivateAudioInterfaceCompletionHandler*,
+                                                       IActivateAudioInterfaceAsyncOperation**);
+
+bool supportsWin11ProcessLoopback() noexcept {
+    // Dynamically probe mmdevapi!ActivateAudioInterfaceAsync + Windows build >= 20348.
+    const HMODULE mmdev = GetModuleHandleW(L"MMDevApi.dll");
+    if (mmdev == nullptr) return false;
+    if (GetProcAddress(mmdev, "ActivateAudioInterfaceAsync") == nullptr) return false;
+    using RtlGetVersionFn = LONG(WINAPI*)(PRTL_OSVERSIONINFOW);
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll == nullptr) return false;
+    const auto rtlGetVersion = reinterpret_cast<RtlGetVersionFn>(
+        reinterpret_cast<void*>(GetProcAddress(ntdll, "RtlGetVersion")));
+    if (rtlGetVersion == nullptr) return false;
+    RTL_OSVERSIONINFOW osvi{};
+    osvi.dwOSVersionInfoSize = sizeof(osvi);
+    if (rtlGetVersion(&osvi) != 0) return false;
+    return osvi.dwMajorVersion > 10U ||
+           (osvi.dwMajorVersion == 10U && osvi.dwBuildNumber >= 20348U);
+}
+
+class ProcessLoopbackCompletionHandler final : public IActivateAudioInterfaceCompletionHandler {
+  public:
+    explicit ProcessLoopbackCompletionHandler(HANDLE doneEvent) noexcept : doneEvent_(doneEvent) {}
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(refCount_.fetch_add(1, std::memory_order_relaxed) + 1);
+    }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = static_cast<ULONG>(refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1);
+        if (n == 0U) delete this;
+        return n;
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (ppv == nullptr) return E_POINTER;
+        if (IsEqualIID(riid, IID_IUnknown) ||
+            IsEqualIID(riid, kActivateAudioInterfaceCompletionHandlerIid)) {
+            *ppv = static_cast<IActivateAudioInterfaceCompletionHandler*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE
+    ActivateCompleted(IActivateAudioInterfaceAsyncOperation* operation) override {
+        if (operation != nullptr) {
+            IUnknown* punk = nullptr;
+            HRESULT activateHr = E_FAIL;
+            if (SUCCEEDED(operation->GetActivateResult(&activateHr, &punk))) {
+                resultHr_ = activateHr;
+                if (SUCCEEDED(activateHr) && punk != nullptr) {
+                    (void)punk->QueryInterface(kAudioClientIid, reinterpret_cast<void**>(&client_));
+                }
+                if (punk != nullptr) punk->Release();
+            }
+        }
+        if (doneEvent_ != nullptr) SetEvent(doneEvent_);
+        return S_OK;
+    }
+
+    IAudioClient* takeClient(HRESULT& outHr) noexcept {
+        outHr = resultHr_;
+        IAudioClient* c = client_;
+        client_ = nullptr;
+        return c;
+    }
+
+  private:
+    ~ProcessLoopbackCompletionHandler() {
+        if (client_ != nullptr) client_->Release();
+    }
+
+    std::atomic<long> refCount_{1};
+    HANDLE doneEvent_ = nullptr;
+    HRESULT resultHr_ = E_FAIL;
+    IAudioClient* client_ = nullptr;
+};
+
+IAudioClient* activateProcessLoopbackClient(uint32_t targetPid, bool excludeTree,
+                                            HRESULT& outHr) noexcept {
+    outHr = E_NOTIMPL;
+    if (targetPid == 0U || !supportsWin11ProcessLoopback()) return nullptr;
+    const HMODULE mmdev = GetModuleHandleW(L"MMDevApi.dll");
+    if (mmdev == nullptr) return nullptr;
+    const auto activateFn = reinterpret_cast<ActivateAudioInterfaceAsyncFn>(
+        reinterpret_cast<void*>(GetProcAddress(mmdev, "ActivateAudioInterfaceAsync")));
+    if (activateFn == nullptr) return nullptr;
+
+    HANDLE doneEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (doneEvent == nullptr) return nullptr;
+
+    AUDIOCLIENT_ACTIVATION_PARAMS params{};
+    params.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+    params.ProcessLoopbackParams.TargetProcessId = targetPid;
+    params.ProcessLoopbackParams.ProcessLoopbackMode =
+        excludeTree ? PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+                    : PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
+
+    PROPVARIANT activateParams;
+    PropVariantInit(&activateParams);
+    activateParams.vt = VT_BLOB;
+    activateParams.blob.cbSize = sizeof(params);
+    activateParams.blob.pBlobData = reinterpret_cast<BYTE*>(&params);
+
+    auto* handler = new ProcessLoopbackCompletionHandler(doneEvent);
+    IActivateAudioInterfaceAsyncOperation* asyncOp = nullptr;
+    outHr = activateFn(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, kAudioClientIid, &activateParams,
+                       handler, &asyncOp);
+    IAudioClient* client = nullptr;
+    if (SUCCEEDED(outHr) && asyncOp != nullptr) {
+        if (WaitForSingleObject(doneEvent, 2000U) == WAIT_OBJECT_0) {
+            client = handler->takeClient(outHr);
+        } else {
+            outHr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        }
+        asyncOp->Release();
+    }
+    handler->Release();
+    CloseHandle(doneEvent);
+    return client;
+}
 const GUID kSubTypePcm = {
     0x00000001, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
 const GUID kSubTypeIeeeFloat = {
@@ -551,6 +708,31 @@ class MuteGuardSink final : public ISoundSink {
         downstream_.onSound(block, capturedAt);
     }
 
+    void onAudio(const PcAudioBlock& block, SteadyClock::time_point capturedAt) noexcept override {
+        if (observe_ && block.interleaved != nullptr && block.frames == PC_SOUND_BLOCK_FRAMES &&
+            block.channels >= 2U) {
+            const auto nowUs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(capturedAt.time_since_epoch())
+                    .count());
+            // Check non-silence energy via front L/R channels for continuity probe.
+            std::array<float, PC_SOUND_BLOCK_SAMPLES> probeStereo{};
+            for (size_t i = 0U; i < PC_SOUND_BLOCK_FRAMES; ++i) {
+                probeStereo[i * 2U] = block.interleaved[i * block.channels];
+                probeStereo[i * 2U + 1U] =
+                    block.interleaved[i * block.channels + (block.channels >= 6U ? 2U : 1U)];
+            }
+            const PcSoundBlock probeBlock(probeStereo);
+            const win::MuteGuardState st = probe_.state();
+            if (st == win::MuteGuardState::ObservingPreMute) {
+                if (probe_.onPreMuteBlock(probeBlock, false)) { shouldArmMute_ = true; }
+            } else if (st == win::MuteGuardState::WaitingPostMute) {
+                const win::MuteGuardState next = probe_.onPostMuteBlock(probeBlock, false, nowUs);
+                if (next == win::MuteGuardState::MuteBreaksLoopback) { shouldRollbackMute_ = true; }
+            }
+        }
+        downstream_.onAudio(block, capturedAt);
+    }
+
     void onSoundFailed(int64_t code) noexcept override { downstream_.onSoundFailed(code); }
 
     bool takeShouldArmMute() noexcept {
@@ -813,6 +995,8 @@ SoundSupport WasapiSoundPort::support() {
     out.muteBreaksLoopback = !info.dedicatedVirtualSinkPresent && muteBroken;
     out.strategyActive = activeStrategy_.load(std::memory_order_acquire);
     out.periodMs = info.periodMs;
+    out.capturedChannels = info.formatValid ? capturedVorbisChannels(info.format) : 2U;
+    out.perAppIsolationSupported = supportsWin11ProcessLoopback();
     return out;
 }
 
@@ -1005,10 +1189,25 @@ void WasapiSoundPort::captureLoop(const SoundStart& what, ISoundSink& sink,
             continue;
         }
 
-        // Probe mix format and attempt IAudioClient3 low-latency minimal-period
-        // initialization first, cleanly falling back to IAudioClient::Initialize.
-        hr = active.device->Activate(kAudioClientIid, CLSCTX_ALL, nullptr,
-                                     reinterpret_cast<void**>(&active.audioClient));
+        // Attempt Win11 Process Loopback first when caller requested per-app audio
+        // isolation (INCLUDE or EXCLUDE target process tree); fall back smoothly
+        // to standard endpoint loopback if unavailable or refused.
+        bool usingProcessLoopback = false;
+        if (what.sourceKind != AudioSourceKind::SystemDefault && what.targetPid != 0U) {
+            HRESULT plHr = E_FAIL;
+            IAudioClient* plClient = activateProcessLoopbackClient(
+                what.targetPid, what.sourceKind == AudioSourceKind::SystemExclude, plHr);
+            if (plClient != nullptr) {
+                active.audioClient = plClient;
+                usingProcessLoopback = true;
+                hr = S_OK;
+            }
+        }
+
+        if (!usingProcessLoopback) {
+            hr = active.device->Activate(kAudioClientIid, CLSCTX_ALL, nullptr,
+                                         reinterpret_cast<void**>(&active.audioClient));
+        }
         if (FAILED(hr) || active.audioClient == nullptr) {
             if (!handshakeDelivered) {
                 finishHandshake({false, reasonForHr(hr),
@@ -1025,10 +1224,25 @@ void WasapiSoundPort::captureLoop(const SoundStart& what, ISoundSink& sink,
         }
 
         WAVEFORMATEX* wfx = nullptr;
-        hr = active.audioClient->GetMixFormat(&wfx);
+        WAVEFORMATEX processLoopbackWfx{};
+        if (usingProcessLoopback) {
+            processLoopbackWfx.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+            processLoopbackWfx.nChannels = 2U;
+            processLoopbackWfx.nSamplesPerSec = AUDIO_SAMPLE_RATE;
+            processLoopbackWfx.wBitsPerSample = 32U;
+            processLoopbackWfx.nBlockAlign = static_cast<WORD>(
+                processLoopbackWfx.nChannels * (processLoopbackWfx.wBitsPerSample / 8U));
+            processLoopbackWfx.nAvgBytesPerSec =
+                processLoopbackWfx.nSamplesPerSec * processLoopbackWfx.nBlockAlign;
+            wfx = &processLoopbackWfx;
+            hr = S_OK;
+        } else {
+            hr = active.audioClient->GetMixFormat(&wfx);
+        }
+        const bool wantMultichannel = !usingProcessLoopback && what.requestedChannels > 2U;
         if (FAILED(hr) || wfx == nullptr || !parseWaveFormat(wfx, active.format) ||
-            !pipeline.configure(active.format)) {
-            if (wfx != nullptr) CoTaskMemFree(wfx);
+            !pipeline.configure(active.format, wantMultichannel)) {
+            if (wfx != nullptr && !usingProcessLoopback) CoTaskMemFree(wfx);
             const HRESULT failHr = FAILED(hr) ? hr : AUDCLNT_E_UNSUPPORTED_FORMAT;
             if (!handshakeDelivered) {
                 finishHandshake({false, reasonForHr(failHr),
@@ -1048,7 +1262,7 @@ void WasapiSoundPort::captureLoop(const SoundStart& what, ISoundSink& sink,
                                  static_cast<DWORD>(AUDCLNT_STREAMFLAGS_EVENTCALLBACK);
         bool initializedWithClient3 = false;
 #ifdef __IAudioClient3_INTERFACE_DEFINED__
-        {
+        if (!usingProcessLoopback) {
             IAudioClient3* client3 = nullptr;
             if (SUCCEEDED(active.device->Activate(kAudioClient3Iid, CLSCTX_ALL, nullptr,
                                                   reinterpret_cast<void**>(&client3))) &&
@@ -1089,7 +1303,7 @@ void WasapiSoundPort::captureLoop(const SoundStart& what, ISoundSink& sink,
             // InitializeSharedAudioStream. Opening a silent companion render stream
             // with minPeriod on the same endpoint pulls the shared audio engine period
             // down from 10 ms to minPeriod (typically 2.67-5 ms) cleanly.
-            {
+            if (!usingProcessLoopback) {
                 IAudioClient3* renderClient3 = nullptr;
                 if (SUCCEEDED(active.device->Activate(kAudioClient3Iid, CLSCTX_ALL, nullptr,
                                                       reinterpret_cast<void**>(&renderClient3))) &&
@@ -1140,7 +1354,7 @@ void WasapiSoundPort::captureLoop(const SoundStart& what, ISoundSink& sink,
                 }
             }
         }
-        CoTaskMemFree(wfx);
+        if (!usingProcessLoopback && wfx != nullptr) CoTaskMemFree(wfx);
 
         if (SUCCEEDED(hr)) {
             hr = active.audioClient->GetService(kAudioCaptureClientIid,

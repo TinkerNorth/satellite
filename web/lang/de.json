@@ -808,5 +808,22 @@
   "settings.gamestream.title": "LAN-Kompatibilitätsmodus",
   "settings.gamestream.label": "LAN-Kompatibilitätsmodus aktivieren",
   "settings.gamestream.hint": "Akzeptiert Moonlight- und GameStream-Clients im lokalen Netzwerk mit einem isolierten Vertrauensspeicher. Standardmäßig aus.",
-  "settings.gamestream.double-refresh.label": "Anfragen für doppelte Bildwiederholrate erlauben"
+  "settings.gamestream.double-refresh.label": "Anfragen für doppelte Bildwiederholrate erlauben",
+  "settings.gamestream.pin.label": "Client-Kopplungs-PIN",
+  "settings.gamestream.pin.submit": "PIN senden",
+  "settings.gamestream.pin.accepted": "Kopplungs-PIN akzeptiert.",
+  "settings.gamestream.pin.failed": "Keine ausstehende Kopplungsanfrage passte zu dieser PIN.",
+  "dashboard.screen.panic-mute": "Gäste stummschalten",
+  "dashboard.screen.panic-unmute": "Gäste freigeben",
+  "dashboard.screen.input.interactive": "Interaktiv",
+  "dashboard.screen.input.gamepad-only": "Nur Gamepad",
+  "dashboard.screen.input.view-only": "Nur ansehen",
+  "dashboard.screen.cast.label": "Auf TV anzeigen",
+  "dashboard.screen.cast.start": "Auf TV anzeigen",
+  "dashboard.screen.cast.overlay": "TV-Statistik-Einblendung",
+  "dashboard.screen.cast.overlay.off": "Aus",
+  "dashboard.screen.cast.overlay.intro": "Intro",
+  "dashboard.screen.cast.overlay.pinned": "Immer",
+  "dashboard.screen.cast.native-available": "Dish-App verfügbar",
+  "dashboard.screen.cast.native-hint": "Dish ist bereits auf %1$s gekoppelt. Öffnen Sie die Dish-TV-App für höhere Bildraten und HDR10."
 }

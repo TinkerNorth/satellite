@@ -12,6 +12,7 @@
 #include "config_posix.h"
 #include "crypto.h"
 #include "file_log.h"
+#include "platform/macos/mac_clipboard_bridge.h"
 #include "tray.h"
 #include "mac_hid_gamepad_adapter.h"
 #include "updater_adapter.h"
@@ -250,6 +251,15 @@ static int runSatellite() {
         satellite::screen::ScreenService screen(
             screenPorts.refs(), screenSettingsFromConfig(), svc, screenEpoch, logAdapter,
             satellite::screen::fastestGfKernel().multiplyAdd, screenWaits, castMedia);
+        satellite::macos::MacClipboardBridge clipboardBridge;
+        svc.setClipboardCallback([&clipboardBridge](uint32_t token, const ClipboardMessage& msg) {
+            clipboardBridge.onClientClipboard(token, msg);
+        });
+        svc.setSessionModeCallback([&screen](uint32_t, const SessionModeMessage& msg) {
+            screen.setSessionModeFromClient(msg.mode == SESSION_MODE_GAME
+                                                ? satellite::screen::SessionModeKind::Game
+                                                : satellite::screen::SessionModeKind::Desktop);
+        });
         svc.setScreenHost({[&screen] { return screen.mediaSupport(); }, screenAllowedFromConfig,
                            &screenEpoch, &clientAdapter, &screen});
         svc.setSessionWakeCallback(wakeMaintenance);

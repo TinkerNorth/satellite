@@ -191,6 +191,18 @@ class GamepadMux : public IGamepadPort {
         return false;
     }
 
+    bool submitAbsolutePointerOnDisplay(uint32_t displayKey, uint16_t xNorm, uint16_t yNorm,
+                                        const MouseButtons& buttons, uint8_t flags, int wheelV = 0,
+                                        int wheelH = 0) override {
+        for (IGamepadPort* p : ports_) {
+            if (p->supportsAbsolutePointer()) {
+                return p->submitAbsolutePointerOnDisplay(displayKey, xNorm, yNorm, buttons, flags,
+                                                         wheelV, wheelH);
+            }
+        }
+        return false;
+    }
+
     bool submitKeyboard(uint16_t hidUsage, uint16_t modifiers, uint8_t flags) override {
         for (IGamepadPort* p : ports_) {
             if (p->supportsKeyboard()) return p->submitKeyboard(hidUsage, modifiers, flags);

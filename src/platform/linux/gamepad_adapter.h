@@ -57,6 +57,9 @@ class GamepadAdapter : public IGamepadPort {
                                int wheelH) override;
     bool submitAbsolutePointer(uint16_t xNorm, uint16_t yNorm, const MouseButtons& buttons,
                                uint8_t flags, int wheelV = 0, int wheelH = 0) override;
+    bool submitAbsolutePointerOnDisplay(uint32_t displayKey, uint16_t xNorm, uint16_t yNorm,
+                                        const MouseButtons& buttons, uint8_t flags, int wheelV = 0,
+                                        int wheelH = 0) override;
     bool submitKeyboard(uint16_t hidUsage, uint16_t modifiers, uint8_t flags) override;
     void releaseAllKeys() override;
     bool supportsRelativeMouse() const override { return true; }

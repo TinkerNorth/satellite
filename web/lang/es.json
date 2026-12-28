@@ -808,5 +808,22 @@
   "settings.gamestream.title": "Modo de compatibilidad LAN",
   "settings.gamestream.label": "Activar modo de compatibilidad LAN",
   "settings.gamestream.hint": "Acepta clientes Moonlight y GameStream en tu red local usando un almacén de confianza aislado. Desactivado por defecto.",
-  "settings.gamestream.double-refresh.label": "Permitir solicitudes de doble frecuencia de actualización"
+  "settings.gamestream.double-refresh.label": "Permitir solicitudes de doble frecuencia de actualización",
+  "settings.gamestream.pin.label": "PIN de emparejamiento del cliente",
+  "settings.gamestream.pin.submit": "Enviar PIN",
+  "settings.gamestream.pin.accepted": "PIN de emparejamiento aceptado.",
+  "settings.gamestream.pin.failed": "Ninguna solicitud de emparejamiento pendiente coincide con ese PIN.",
+  "dashboard.screen.panic-mute": "Silenciar invitados",
+  "dashboard.screen.panic-unmute": "Reactivar invitados",
+  "dashboard.screen.input.interactive": "Interactivo",
+  "dashboard.screen.input.gamepad-only": "Solo mando",
+  "dashboard.screen.input.view-only": "Solo ver",
+  "dashboard.screen.cast.label": "Mostrar en TV",
+  "dashboard.screen.cast.start": "Mostrar en TV",
+  "dashboard.screen.cast.overlay": "Estadísticas en TV",
+  "dashboard.screen.cast.overlay.off": "Desactivado",
+  "dashboard.screen.cast.overlay.intro": "Inicio",
+  "dashboard.screen.cast.overlay.pinned": "Siempre",
+  "dashboard.screen.cast.native-available": "App de Dish disponible",
+  "dashboard.screen.cast.native-hint": "Dish ya está emparejado en %1$s. Abre la app de Dish TV para mayor fluidez y HDR10."
 }

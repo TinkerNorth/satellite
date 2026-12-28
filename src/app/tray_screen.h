@@ -29,8 +29,20 @@ class TrayScreen {
     std::string restoreDisplaysItem() const; // empty: no physical displays to restore
     std::string stopItem() const;            // empty: there is nothing to stop
     bool physicalMonitorsBlanked() const { return physicalMonitorsBlanked_; }
-    // Restores blanked physical monitors immediately (D-95 escape hatch).
+    size_t activeStreamCount() const { return activeStreamCount_; }
+    bool castActive() const { return castActive_; }
+    struct CastTargetItem {
+        std::string targetId;
+        std::string name;
+        bool nativeDishOnline = false;
+    };
+    std::vector<CastTargetItem> castTargets() const { return castTargets_; }
+    // Restores blanked physical monitors immediately without blocking Gui (P1-4).
     void restorePhysicalDisplays();
+    // Starts casting directly to a discovered Cast TV target from the tray menu.
+    void startCastToTarget(const std::string& targetId);
+    // Cycles TV Telemetry HUD overlay (`off` -> `pinned` -> `off`).
+    void toggleCastOverlay();
     // Ends the picture and the sound on every device, as Stop on the dashboard does.
     void stopEverything();
 
@@ -47,6 +59,10 @@ class TrayScreen {
     bool switchOn_ = false;
     bool canRestoreDisplays_ = false;
     bool physicalMonitorsBlanked_ = false;
+    size_t activeStreamCount_ = 0U;
+    bool castActive_ = false;
+    bool castOverlayPinned_ = false;
+    std::vector<CastTargetItem> castTargets_;
 };
 
 // The words in the first of the person's `languages` that `webDir` has a file for.

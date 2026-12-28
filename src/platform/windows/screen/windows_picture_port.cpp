@@ -4,6 +4,7 @@
 
 #include "platform/windows/screen/windows_picture_port.h"
 
+#include "core/screen/display_rect_mailbox.h"
 #include "core/screen/vdisplay_mode_policy.h"
 #include "core/tracked_mutex.h"
 #include "platform/windows/screen/amf_encoder.h"
@@ -258,9 +259,9 @@ VirtualDisplayStartSpec buildVirtualDisplaySpec(const PictureStart& startSpec,
 
 } // namespace
 
-WindowsPicturePort::WindowsPicturePort(std::shared_ptr<WindowsVirtualDisplayPort> vdisplay,
+WindowsPicturePort::WindowsPicturePort(std::shared_ptr<WinVirtualDisplayPool> vdisplay,
                                        std::shared_ptr<WindowsDisplayTopologyPort> topology)
-    : vdisplay_(vdisplay ? std::move(vdisplay) : std::make_shared<WindowsVirtualDisplayPort>()),
+    : vdisplay_(vdisplay ? std::move(vdisplay) : std::make_shared<WinVirtualDisplayPool>()),
       topology_(topology ? std::move(topology)
                          : std::make_shared<WindowsDisplayTopologyPort>(vdisplay_)) {
     orderEvent_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
@@ -706,14 +707,103 @@ bool WindowsPicturePort::setupEncoderForChoice(const WinDisplaySnapshot& display
     return false;
 }
 
+bool WindowsPicturePort::initSatdisplayRingAndEncodePipeline(const ProbeOutcome& probe,
+                                                             const VirtualDisplayHandleInfo& vinfo,
+                                                             PictureStartResult& outRes) {
+    cleanupCaptureAndEncodeOnly();
+    activeCaptureTargetId_ = vinfo.displayId;
+    activeDisplayKey_ = displayKeyFromId(vinfo.displayId);
+    activeChoice_ = probe.choice;
+    usingWgc_ = false;
+    usingCrossAdapter_ = false;
+    usingSatdisplayRing_ = false;
+
+    std::string errDetail;
+    int64_t errCode = 0;
+    const uint32_t luidLow =
+        vinfo.adapterLuidLow != 0U ? vinfo.adapterLuidLow : probe.display.displayAdapter.luidLow;
+    const int32_t luidHigh =
+        vinfo.adapterLuidLow != 0U ? vinfo.adapterLuidHigh : probe.display.displayAdapter.luidHigh;
+    if (!createD3D11DeviceForAdapterLuid(luidLow, luidHigh, fallbackD3D11Mod_, fallbackDevice_,
+                                         fallbackContext_, errDetail, errCode)) {
+        return false;
+    }
+
+    // DWM may take a few hundred ms after IOCTL_CREATE to assign a swapchain to the new
+    // SatelliteDisplay monitor; retry IOCTL_FRAMES_OPEN briefly.
+    std::unique_ptr<satdisplay::RingReader> reader;
+    for (int attempt = 0; attempt < 15 && !stopRequested_.load(std::memory_order_acquire);
+         ++attempt) {
+        reader = vdisplay_->openFrameRing(vinfo.handle, *fallbackDevice_.get(), errDetail);
+        if (reader) break;
+        if (!sleepInterruptible(40U)) {
+            cleanupCaptureAndEncodeOnly();
+            return false;
+        }
+    }
+    if (!reader) {
+        cleanupCaptureAndEncodeOnly();
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC capDesc{};
+    capDesc.Width = reader->width();
+    capDesc.Height = reader->height();
+    capDesc.MipLevels = 1;
+    capDesc.ArraySize = 1;
+    capDesc.Format = reader->format();
+    capDesc.SampleDesc.Count = 1;
+    capDesc.Usage = D3D11_USAGE_DEFAULT;
+    capDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(fallbackDevice_->CreateTexture2D(&capDesc, nullptr, ringCaptureTex_.put())) ||
+        !ringCaptureTex_) {
+        cleanupCaptureAndEncodeOnly();
+        return false;
+    }
+
+    const bool wantHdr10 = activeStart_.video.hdr10 &&
+                           (activeStart_.video.codec == VideoCodec::Hevc ||
+                            activeStart_.video.codec == VideoCodec::Av1) &&
+                           activeStart_.hdrMode != HdrMode::Sdr &&
+                           choiceSupportsHdr10(probe.choice);
+    activeHdr10_ = false;
+    if (!converter_.initialize(fallbackDevice_.get(), fallbackContext_.get(),
+                               activeStart_.video.width, activeStart_.video.height, errDetail,
+                               errCode, wantHdr10)) {
+        cleanupCaptureAndEncodeOnly();
+        return false;
+    }
+
+    WinDisplaySnapshot snap = probe.display;
+    snap.width = reader->width();
+    snap.height = reader->height();
+    snap.refreshHz = vinfo.refreshHz;
+    snap.hdr10Supported = vinfo.hdr10;
+    snap.displayAdapter.luidLow = luidLow;
+    snap.displayAdapter.luidHigh = luidHigh;
+    if (!setupEncoderForChoice(snap, probe.choice, probe.probes, activeStart_, wantHdr10, errDetail,
+                               errCode)) {
+        cleanupCaptureAndEncodeOnly();
+        return false;
+    }
+
+    satdisplayRing_ = std::move(reader);
+    usingSatdisplayRing_ = true;
+    outRes.started = true;
+    outRes.reason = PictureReason::None;
+    return true;
+}
+
 bool WindowsPicturePort::initDxgiCaptureAndEncodePipeline(const ProbeOutcome& probe,
                                                           std::string_view targetDisplayId,
                                                           PictureStartResult& outRes) {
     cleanupCaptureAndEncodeOnly();
     activeCaptureTargetId_ = std::string(targetDisplayId);
+    activeDisplayKey_ = displayKeyFromId(targetDisplayId);
     activeChoice_ = probe.choice;
     usingWgc_ = false;
     usingCrossAdapter_ = false;
+    usingSatdisplayRing_ = false;
 
     std::string errDetail;
     int64_t errCode = 0;
@@ -848,25 +938,29 @@ bool WindowsPicturePort::initializePipelineOnThread(PictureStartResult& outRes) 
     reconfigurePreserveVdisplay_ = false;
     physicalRestoreOverride_.store(false, std::memory_order_release);
     if (!preservingVdisplay && topology_) topology_->setVirtualFramesDelivered(0ULL);
-    inDriverEncodeActive_ = false;
     activeHdr10_ = false;
     if (!preservingVdisplay) {
         usingVirtualDisplay_ = false;
+        usingSatdisplayRing_ = false;
+        activeVirtualHandle_ = INVALID_VIRTUAL_DISPLAY_HANDLE;
         activeVirtualDisplayId_.clear();
     }
 
-    // Safety invariant (Level 6): NEVER unplug a virtual display while physical monitors
-    // remain blanked; restore physical monitors first on every failure or downgrade branch.
+    // Safety invariant (SAT-P0-2): NEVER unplug a virtual display while physical monitors
+    // remain blanked; restore physical monitors BEFORE departing the last virtual display!
     const auto teardownVirtualDisplaySafely = [&]() {
         if (topology_) {
             topology_->setVirtualFramesDelivered(0ULL);
             if (topology_->physicalMonitorsBlanked()) {
                 std::string restoreErr;
-                (void)topology_->restorePhysicalMonitors(restoreErr);
+                (void)topology_->restorePhysicalMonitorsEx(restoreErr,
+                                                           /*keepActiveVirtualDisplays=*/false);
             }
         }
         if (vdisplay_) vdisplay_->stopVirtualDisplay();
         usingVirtualDisplay_ = false;
+        usingSatdisplayRing_ = false;
+        activeVirtualHandle_ = INVALID_VIRTUAL_DISPLAY_HANDLE;
         activeVirtualDisplayId_.clear();
     };
 
@@ -937,61 +1031,23 @@ bool WindowsPicturePort::initializePipelineOnThread(PictureStartResult& outRes) 
                                     probe.windowsBuild, decision.hdr10Active, probe.choice);
         std::string vErr;
         if (vdisplay_->updateVirtualDisplayMode(vspec, vErr)) {
-            if (decision.active == DisplayStrategy::VirtualDriverEncode &&
-                vdisplay_->mappedIpc().valid() &&
-                vdisplayAdapter_.prepare(vdisplay_->mappedIpc(), activeStart_)) {
-                inDriverEncodeActive_ = true;
-                activeHdr10_ = decision.hdr10Active;
-                outRes.started = true;
-                outRes.reason = PictureReason::None;
+            const auto hinfo = vdisplay_->info(activeVirtualHandle_);
+            if (hinfo && hinfo->driverId == VirtualDisplayDriverId::Satellite &&
+                initSatdisplayRingAndEncodePipeline(probe, *hinfo, outRes)) {
                 return true;
             }
-            if (decision.active == DisplayStrategy::VirtualCapture &&
-                initDxgiCaptureAndEncodePipeline(probe, activeVirtualDisplayId_, outRes)) {
+            if (initDxgiCaptureAndEncodePipeline(probe, activeVirtualDisplayId_, outRes)) {
                 return true;
             }
         }
-        // In-place mode update could not be reused cleanly: restore physical monitors before
-        // unplugging, then fall through to the standard fresh start path.
         teardownVirtualDisplaySafely();
     } else if (preservingVdisplay) {
         teardownVirtualDisplaySafely();
     }
 
-    // Path A: SatelliteVDisplay in-driver zero-copy encode.
-    if (decision.active == DisplayStrategy::VirtualDriverEncode && vdisplay_) {
-        const VirtualDisplayStartSpec vspec = buildVirtualDisplaySpec(
-            activeStart_, DisplayStrategy::VirtualDriverEncode, decision.virtualDriverId,
-            probe.windowsBuild, decision.hdr10Active, probe.choice);
-        std::string vErr;
-        const VirtualDisplayState vstate = vdisplay_->startVirtualDisplay(vspec, vErr);
-        if (vstate.active && vdisplay_->mappedIpc().valid() &&
-            vdisplayAdapter_.prepare(vdisplay_->mappedIpc(), activeStart_)) {
-            usingVirtualDisplay_ = true;
-            inDriverEncodeActive_ = true;
-            activeVirtualDisplayId_ = vstate.displayId;
-            activeHdr10_ = vstate.hdr10 && decision.hdr10Active;
-            outRes.started = true;
-            outRes.reason = PictureReason::None;
-            return true;
-        }
-        teardownVirtualDisplaySafely();
-        if (activeStart_.displayStrategy == DisplayStrategy::VirtualDriverEncode) {
-            outRes.started = false;
-            outRes.stage = PictureStage::Capture;
-            outRes.reason = PictureReason::GraphicsFailed;
-            outRes.detail = vErr.empty() ? "SatelliteVDisplay in-driver encode start failed" : vErr;
-            outRes.code = static_cast<int64_t>(E_FAIL);
-            return false;
-        }
-        // Auto mode smoothly downgrades to VirtualCapture or PhysicalMirror.
-        activeStrategy_ = (sp.satelliteVddCaptureOnly || sp.thirdPartyVddAvailable)
-                              ? DisplayStrategy::VirtualCapture
-                              : DisplayStrategy::PhysicalMirror;
-    }
-
-    // Path B: Virtual display + DXGI GPU capture/convert/encode.
-    if (activeStrategy_ == DisplayStrategy::VirtualCapture && vdisplay_) {
+    // Path A/B: Virtual display (SatelliteDisplay Protocol 1.2 zero-copy FrameRing with
+    // seamless DXGI capture fallback, or signed 3rd-party VDD + DXGI capture).
+    if (isVirtualDisplayStrategy(activeStrategy_) && vdisplay_) {
         const VirtualDisplayStartSpec vspec = buildVirtualDisplaySpec(
             activeStart_, DisplayStrategy::VirtualCapture, decision.virtualDriverId,
             probe.windowsBuild, decision.hdr10Active, probe.choice);
@@ -1000,6 +1056,12 @@ bool WindowsPicturePort::initializePipelineOnThread(PictureStartResult& outRes) 
         if (vstate.active) {
             usingVirtualDisplay_ = true;
             activeVirtualDisplayId_ = vstate.displayId;
+            activeVirtualHandle_ = vdisplay_->primarySingleHandle();
+            const auto hinfo = vdisplay_->info(activeVirtualHandle_);
+            if (hinfo && hinfo->driverId == VirtualDisplayDriverId::Satellite &&
+                initSatdisplayRingAndEncodePipeline(probe, *hinfo, outRes)) {
+                return true;
+            }
             if (initDxgiCaptureAndEncodePipeline(probe, activeVirtualDisplayId_, outRes)) {
                 return true;
             }
@@ -1007,7 +1069,8 @@ bool WindowsPicturePort::initializePipelineOnThread(PictureStartResult& outRes) 
         } else {
             outRes.detail = vErr;
         }
-        if (activeStart_.displayStrategy == DisplayStrategy::VirtualCapture) {
+        if (activeStart_.displayStrategy == DisplayStrategy::VirtualCapture ||
+            activeStart_.displayStrategy == DisplayStrategy::VirtualDriverEncode) {
             outRes.started = false;
             outRes.stage = PictureStage::Capture;
             outRes.reason = PictureReason::GraphicsFailed;
@@ -1033,8 +1096,6 @@ void WindowsPicturePort::startControlWorker() {
     ctrlStop_.store(false, std::memory_order_release);
     ctrlBlankRequested_.store(false, std::memory_order_release);
     ctrlChangeNotifyRequested_.store(false, std::memory_order_release);
-    ctrlBrokerResetKind_.store(0U, std::memory_order_release);
-    ctrlBrokerRecommitRequested_.store(false, std::memory_order_release);
     if (controlEvent_) {
         controlThread_ = std::thread([this]() { controlWorkerLoop(); });
     }
@@ -1050,27 +1111,25 @@ void WindowsPicturePort::stopControlWorker() noexcept {
 void WindowsPicturePort::controlWorkerLoop() {
     ScopedThreadRole role(ThreadRole::Background);
     while (!ctrlStop_.load(std::memory_order_acquire)) {
-        if (controlEvent_) { WaitForSingleObject(controlEvent_.get(), 100U); }
+        // P2-3: true event-driven INFINITE wait (0 Hz idle wakeups when nothing is requested).
+        if (controlEvent_) { WaitForSingleObject(controlEvent_.get(), INFINITE); }
         if (ctrlStop_.load(std::memory_order_acquire)) break;
 
         if (ctrlBlankRequested_.exchange(false, std::memory_order_acq_rel)) {
             if (topology_ && !ctrlVirtualDisplayId_.empty() &&
                 !physicalRestoreOverride_.load(std::memory_order_acquire)) {
                 std::string blankErr;
-                if (topology_->blankPhysicalMonitors(ctrlVirtualDisplayId_, blankErr)) {
+                std::vector<std::string> activeIds;
+                if (vdisplay_) {
+                    for (const auto& d : vdisplay_->activeDisplays()) {
+                        if (!d.displayId.empty()) activeIds.push_back(d.displayId);
+                    }
+                }
+                if (activeIds.empty()) activeIds.push_back(ctrlVirtualDisplayId_);
+                if (topology_->blankPhysicalMonitorsList(activeIds, blankErr)) {
                     invokeChangeCallback();
                 }
             }
-        }
-        const uint32_t resetKind = ctrlBrokerResetKind_.exchange(0U, std::memory_order_acq_rel);
-        if (resetKind != 0U && vdisplay_) {
-            std::string err;
-            (void)vdisplay_->resetDriverPipeline(resetKind, err);
-        }
-        if (ctrlBrokerRecommitRequested_.exchange(false, std::memory_order_acq_rel) && vdisplay_) {
-            (void)SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
-            std::string err;
-            (void)vdisplay_->updateVirtualDisplayMode(ctrlRecommitSpec_, err);
         }
         if (ctrlChangeNotifyRequested_.exchange(false, std::memory_order_acq_rel)) {
             invokeChangeCallback();
@@ -1209,6 +1268,9 @@ void WindowsPicturePort::cleanupCaptureAndEncodeOnly() noexcept {
         encoder_->shutdown();
         encoder_.reset();
     }
+    satdisplayRing_.reset();
+    ringCaptureTex_.reset();
+    usingSatdisplayRing_ = false;
     crossSharedDstMutex_.reset();
     crossSharedSrcMutex_.reset();
     crossSharedDst_.reset();
@@ -1232,7 +1294,6 @@ void WindowsPicturePort::cleanupCaptureAndEncodeOnly() noexcept {
 
 void WindowsPicturePort::cleanupPipeline() {
     cleanupCaptureAndEncodeOnly();
-    inDriverEncodeActive_ = false;
     if (preserveVirtualDisplayOnStop_.load(std::memory_order_acquire)) {
         activeHdr10_ = false;
         return;
@@ -1241,11 +1302,13 @@ void WindowsPicturePort::cleanupPipeline() {
         topology_->setVirtualFramesDelivered(0ULL);
         if (topology_->physicalMonitorsBlanked()) {
             std::string restoreErr;
-            (void)topology_->restorePhysicalMonitors(restoreErr);
+            (void)topology_->restorePhysicalMonitorsEx(restoreErr,
+                                                       /*keepActiveVirtualDisplays=*/false);
         }
     }
     if (usingVirtualDisplay_ && vdisplay_) { vdisplay_->stopVirtualDisplay(); }
     usingVirtualDisplay_ = false;
+    activeVirtualHandle_ = INVALID_VIRTUAL_DISPLAY_HANDLE;
     activeVirtualDisplayId_.clear();
     activeCaptureTargetId_.clear();
     activeHdr10_ = false;
@@ -1266,85 +1329,13 @@ void WindowsPicturePort::pipelineLoop() {
 
     const bool initialized = initializePipelineOnThread(startResult_);
     ctrlVirtualDisplayId_ = activeVirtualDisplayId_;
-    ctrlRecommitSpec_ = {};
-    ctrlRecommitSpec_.strategy = activeStart_.displayStrategy;
-    ctrlRecommitSpec_.mode.width = activeStart_.video.width;
-    ctrlRecommitSpec_.mode.height = activeStart_.video.height;
-    ctrlRecommitSpec_.mode.virtualRefreshHz = std::max(activeStart_.video.virtualRefreshHz, 60U);
-    ctrlRecommitSpec_.mode.hdr10 = activeStart_.video.hdr10;
-    ctrlRecommitSpec_.clientIdentitySlot = activeStart_.clientIdentitySlot;
-    ctrlRecommitSpec_.cursorSeparate = activeStart_.cursorChannel;
     if (startDoneEvent_) SetEvent(startDoneEvent_.get());
     if (!initialized) return;
 
     ScopedMmcssGames mmcss;
     bool blankAttempted = false;
 
-    // ── Path A: Lock-free SatelliteVDisplay in-driver encode lane ──────────────
-    if (inDriverEncodeActive_ && vdisplay_) {
-        int64_t vdisplayErr = 0;
-        VDisplayLoopOutcome outcome = VDisplayLoopOutcome::Stopped;
-        {
-            const ScopedThreadRole hotRole(ThreadRole::ScreenPicture);
-            VDisplayPictureAdapter::ControlDispatch ctrlDispatch;
-            ctrlDispatch.resetPipeline = [this](uint32_t resetKind) {
-                ctrlBrokerResetKind_.store(resetKind, std::memory_order_release);
-                if (controlEvent_) SetEvent(controlEvent_.get());
-            };
-            ctrlDispatch.recommitMode = [this]() {
-                ctrlBrokerRecommitRequested_.store(true, std::memory_order_release);
-                if (controlEvent_) SetEvent(controlEvent_.get());
-            };
-            outcome = vdisplayAdapter_.runLoop(
-                *vdisplay_, *sink_, orderEvent_.get(), stopRequested_,
-                [this, &blankAttempted](uint64_t totalFrames) {
-                    maybeApplyLayer1PhysicalBlanking(totalFrames, blankAttempted);
-                },
-                {}, &vdisplayErr, ctrlDispatch);
-        }
-
-        inDriverEncodeActive_ = false;
-        if (outcome == VDisplayLoopOutcome::Stopped ||
-            stopRequested_.load(std::memory_order_acquire)) {
-            return;
-        }
-        if (outcome == VDisplayLoopOutcome::Failed) {
-            sink_->onFailed(PictureStage::Encode, vdisplayErr);
-            return;
-        }
-
-        // Cold recovery transition outside ThreadRole::ScreenPicture hot scope.
-        PictureStartResult fallbackRes{};
-        bool transitioned = false;
-        if (outcome == VDisplayLoopOutcome::DowngradeToVirtualCapture) {
-            activeStrategy_ = DisplayStrategy::VirtualCapture;
-            const ProbeOutcome refreshed = probeSystem(activeVirtualDisplayId_);
-            transitioned =
-                initDxgiCaptureAndEncodePipeline(refreshed, activeVirtualDisplayId_, fallbackRes);
-        }
-        if (!transitioned) {
-            // Level 6 fallback: ALWAYS restore physical monitors before tearing down virtual.
-            if (topology_ && topology_->physicalMonitorsBlanked()) {
-                std::string rErr;
-                (void)topology_->restorePhysicalMonitors(rErr);
-            }
-            vdisplay_->stopVirtualDisplay();
-            usingVirtualDisplay_ = false;
-            activeVirtualDisplayId_.clear();
-            ctrlVirtualDisplayId_.clear();
-            activeStrategy_ = DisplayStrategy::PhysicalMirror;
-            const ProbeOutcome refreshed = probeSystem(activeStart_.physicalDisplayId);
-            transitioned = initDxgiCaptureAndEncodePipeline(
-                refreshed, activeStart_.physicalDisplayId, fallbackRes);
-            requestChangeCallbackAsync();
-        }
-        if (!transitioned) {
-            sink_->onFailed(fallbackRes.stage, fallbackRes.code != 0 ? fallbackRes.code : E_FAIL);
-            return;
-        }
-    }
-
-    // ── Path B / C: DXGI / WGC GPU Capture -> HLSL NV12/P010 -> GPU Encoder ──
+    // ── SatelliteDisplay FrameRing / DXGI / WGC -> HLSL NV12/P010 -> GPU Encoder ──
     const ScopedThreadRole hotRole(ThreadRole::ScreenPicture);
     DxgiRecoveryState recovery;
     bool hasConvertedFrame = false;
@@ -1427,6 +1418,53 @@ void WindowsPicturePort::pipelineLoop() {
         }
 
         // 2. Acquire the next desktop update on GPU.
+        if (usingSatdisplayRing_ && satdisplayRing_ && ringCaptureTex_ && fallbackContext_) {
+            const satdisplay::RingEnd ringEnd = satdisplayRing_->end();
+            if (ringEnd != satdisplay::RingEnd::Live) {
+                sink_->onFailed(PictureStage::Capture, static_cast<int64_t>(ringEnd));
+                break;
+            }
+            const std::optional<satdisplay::FrameSlot> taken =
+                satdisplayRing_->take(*fallbackContext_.get(), *ringCaptureTex_.get());
+            if (taken) {
+                ConvertRequest conv;
+                conv.sourceTexture = ringCaptureTex_.get();
+                conv.sourceWidth = satdisplayRing_->width();
+                conv.sourceHeight = satdisplayRing_->height();
+                conv.rotation = DisplayRotation::Identity;
+                const auto cs = static_cast<DXGI_COLOR_SPACE_TYPE>(taken->colorSpace);
+                if (satdisplayRing_->format() == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+                    conv.colorSpace = CaptureColorSpace::ScRgbLinearFp16;
+                } else if (satdisplayRing_->format() == DXGI_FORMAT_R10G10B10A2_UNORM ||
+                           cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
+                    conv.colorSpace = CaptureColorSpace::Hdr10PqBt2020;
+                } else {
+                    conv.colorSpace = CaptureColorSpace::SdrBgra8;
+                }
+                conv.sdrWhiteNits = taken->sdrWhiteNits > 0U
+                                        ? static_cast<float>(taken->sdrWhiteNits)
+                                        : DEFAULT_SDR_WHITE_NITS;
+                conv.peakNits = taken->peakNits > 0U ? static_cast<float>(taken->peakNits)
+                                                     : DEFAULT_HDR_PEAK_NITS;
+                if (!converter_.convert(conv)) {
+                    sink_->onFailed(PictureStage::Capture, E_FAIL);
+                    break;
+                }
+                if (usingCrossAdapter_ && !copyYuvAcrossAdapters()) {
+                    sink_->onFailed(PictureStage::Capture, E_FAIL);
+                    break;
+                }
+                hasConvertedFrame = true;
+                fresh = true;
+                lastCapturedAt = std::chrono::steady_clock::now();
+            } else {
+                const HANDLE waits[2] = {satdisplayRing_->frameEvent(), orderEvent_.get()};
+                const DWORD waitCount = orderEvent_ ? 2U : 1U;
+                WaitForMultipleObjects(waitCount, waits, FALSE, 16U);
+            }
+            continue;
+        }
+
         if (usingWgc_) {
             const WgcAcquiredFrame acq = wgc_.acquire();
             if (acq.fatal) {
@@ -1465,6 +1503,27 @@ void WindowsPicturePort::pipelineLoop() {
         if (dec.supportChanged) { requestChangeCallbackAsync(); }
 
         if (acq.event == DxgiEvent::FrameAcquired) {
+            ICursorSink* const curSink =
+                activeStart_.cursorChannel ? cursorSink_.load(std::memory_order_acquire) : nullptr;
+            if (curSink != nullptr) {
+                CursorUpdate cu;
+                cu.seq = ++cursorSeq_;
+                cu.displayKey = activeDisplayKey_;
+                cu.x = static_cast<uint16_t>(std::clamp<int32_t>(acq.cursor.x, 0, 65535));
+                cu.y = static_cast<uint16_t>(std::clamp<int32_t>(acq.cursor.y, 0, 65535));
+                cu.width = static_cast<uint16_t>(std::min<uint32_t>(acq.cursorShapeWidth, 65535U));
+                cu.height =
+                    static_cast<uint16_t>(std::min<uint32_t>(acq.cursorShapeHeight, 65535U));
+                cu.visible = acq.cursor.visible;
+                cu.shapeChanged = acq.cursorShapeChanged;
+                if (acq.cursorShapeChanged && acq.cursorShapeKind == CursorShapeKind::Color) {
+                    cu.rgbaShape = acq.cursorShapeBytes;
+                }
+                curSink->onCursor(cu);
+                // P1-6 / P2-4: cursor-only DXGI updates when separate cursor channel is active
+                // never trigger redundant GPU color conversion or video re-encoding.
+                if (!acq.freshPicture && hasConvertedFrame) continue;
+            }
             if (acq.cursorShapeChanged) {
                 if (!converter_.updateCursorShape(acq.cursorShapeKind, acq.cursorShapeWidth,
                                                   acq.cursorShapeHeight, acq.cursorShapePitch,
@@ -1482,6 +1541,7 @@ void WindowsPicturePort::pipelineLoop() {
                 conv.sdrWhiteNits = acq.sdrWhiteNits;
                 conv.peakNits = acq.peakNits;
                 conv.cursor = acq.cursor;
+                if (curSink != nullptr) conv.cursor.visible = false;
                 if (!converter_.convert(conv)) {
                     sink_->onFailed(PictureStage::Capture, E_FAIL);
                     break;

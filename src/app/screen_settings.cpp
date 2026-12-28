@@ -71,6 +71,10 @@ satellite::screen::ScreenSettings screenSettingsFromConfig() {
     settings.onGameExit = screenOnGameExitFromConfig;
     settings.sessionMode = screenSessionModeFromConfig;
     settings.discoverLocalGames = discoverLocalGamesFromConfig;
+    settings.pairedDevices = [] {
+        if (!g_configStore) return std::vector<PairedDevice>{};
+        return g_configStore->current()->pairedDevices;
+    };
     settings.onBlankMonitorsRolledBack = [] {
         if (!g_configStore) return;
         g_configStore->update([](Config& cfg) {

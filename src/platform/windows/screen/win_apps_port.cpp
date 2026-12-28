@@ -849,9 +849,11 @@ std::optional<AppArtFile> WinAppsPort::appArt(const std::string& id, std::string
 }
 
 ArtLookupResult WinAppsPort::lookupArt(const std::string& id, std::string_view variant,
-                                       std::string_view ifNoneMatch) {
-    if (!libraryIndex_) return {ArtLookupStatus::NotFound, std::nullopt, {}};
-    return libraryIndex_->getArt(id, variant, ifNoneMatch);
+                                       std::string_view ifNoneMatch, bool allowFallback) {
+    if (!libraryIndex_) {
+        return {ArtLookupStatus::NotFound, std::nullopt, {}, parseAppArtVariant(variant), {}};
+    }
+    return libraryIndex_->getArt(id, variant, ifNoneMatch, allowFallback);
 }
 
 uint64_t WinAppsPort::catalogVersion() const {

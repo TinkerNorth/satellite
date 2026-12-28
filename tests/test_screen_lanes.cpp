@@ -771,17 +771,17 @@ void testRealSocketNeverBlocks() {
 }
 
 void testTable() {
-    TEST("four streams at most, and an ended one makes room");
+    TEST("MAX_LANES (16) streams at most, and an ended one makes room");
     Host host;
     std::vector<StreamOffer> offers;
     TestSocket nobody;
-    for (uint32_t id = 1; id <= 4; id++) {
+    for (uint32_t id = 1; id <= MAX_LANES; id++) {
         EXPECT(host.open(Host::offer(id), nobody.port()) != nullptr);
     }
-    EXPECT(host.open(Host::offer(5), nobody.port()) == nullptr);
+    EXPECT(host.open(Host::offer(static_cast<uint32_t>(MAX_LANES + 1)), nobody.port()) == nullptr);
     host.lanes.end(nativeStreamId(2), EndReason::Stopped);
     EXPECT(waitUntil([&] { return !host.collect().empty(); }));
-    EXPECT(host.open(Host::offer(5), nobody.port()) != nullptr);
+    EXPECT(host.open(Host::offer(static_cast<uint32_t>(MAX_LANES + 1)), nobody.port()) != nullptr);
 }
 
 void testNativeStreamIdRange() {

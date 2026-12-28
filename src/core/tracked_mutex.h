@@ -124,8 +124,8 @@ inline void blockingRegion(const char*) noexcept {}
 
 namespace lockstats {
 
-inline constexpr size_t MAX_LOCKS = 32;
-inline constexpr size_t MAX_REGIONS = 32;
+inline constexpr size_t MAX_LOCKS = 64;
+inline constexpr size_t MAX_REGIONS = 64;
 inline constexpr size_t MAX_HELD = 16;
 inline constexpr size_t PAIR_SLOTS = 256;
 inline constexpr size_t HISTOGRAM_BUCKETS = 40;

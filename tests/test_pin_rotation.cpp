@@ -219,20 +219,45 @@ static void testVerifyPinConsumesAndFlashes() {
     EXPECT(pins.verifyQrSecret(q.qrSecret, "192.168.1.5").status == PinVerifyStatus::Ok);
     EXPECT(pins.verifyQrSecret(q.qrSecret, "192.168.1.5").status == PinVerifyStatus::WindowClosed);
 
-    TEST("SPAKE2+: client and server derive identical 32-byte key bound to cert fingerprint");
+    TEST(
+        "SPAKE2+: 2-step client and server derive identical 32-byte key + wrong confirm burns PIN");
     PinSnapshot p = pins.openWindow(6);
     const std::string fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     std::string clientStateHex, msg1Hex;
     EXPECT(pakeSpake2PlusClientInit(p.currentPin, fp, clientStateHex, msg1Hex));
     Spake2PlusServerResult srv;
-    EXPECT(pins.verifyPake("spake2plus-x25519", msg1Hex, fp, "192.168.1.8", srv).status ==
-           PinVerifyStatus::Ok);
+    EXPECT(pins.beginPake("spake2plus-x25519", msg1Hex, "dev-pake", "PAKE", fp, "192.168.1.8", srv)
+               .status == PinVerifyStatus::Ok);
     EXPECT(srv.ok);
-    std::string clientKeyHex;
+    EXPECT(!srv.pakeSessionId.empty());
+    // Step 1 alone must NOT close the window or mark PinPaired!
+    EXPECT(pins.isWindowOpen());
+    std::string clientKeyHex, confirmClientHex;
     EXPECT(pakeSpake2PlusClientFinish(p.currentPin, fp, clientStateHex, srv.msg2Hex, srv.confirmHex,
-                                      clientKeyHex));
-    EXPECT_EQ(clientKeyHex, srv.sharedKeyHex);
+                                      clientKeyHex, &confirmClientHex));
     EXPECT_EQ(clientKeyHex.size(), size_t{64});
+    EXPECT_EQ(confirmClientHex.size(), size_t{64});
+    std::string confirmedKeyHex;
+    EXPECT(pins.confirmPake("spake2plus-x25519", srv.pakeSessionId, confirmClientHex, "dev-pake",
+                            fp, "192.168.1.8", confirmedKeyHex)
+               .status == PinVerifyStatus::Ok);
+    EXPECT_EQ(clientKeyHex, confirmedKeyHex);
+    EXPECT(!pins.isWindowOpen());
+
+    // Wrong confirmClient burns the PIN immediately and enforces backoff!
+    PinSnapshot p2 = pins.openWindow(6);
+    std::string badState, badMsg1;
+    EXPECT(pakeSpake2PlusClientInit("000000", fp, badState, badMsg1));
+    Spake2PlusServerResult srv2;
+    EXPECT(pins.beginPake("spake2plus-x25519", badMsg1, "dev-bad", "Bad", fp, "192.168.1.9", srv2)
+               .status == PinVerifyStatus::Ok);
+    std::string dummyKey;
+    const PinVerifyResult badConfirm =
+        pins.confirmPake("spake2plus-x25519", srv2.pakeSessionId, std::string(64, '0'), "dev-bad",
+                         fp, "192.168.1.9", dummyKey);
+    EXPECT(badConfirm.status == PinVerifyStatus::PinBurned);
+    EXPECT(!pins.isWindowOpen());
+    EXPECT(dummyKey.empty());
 }
 
 static void testPinRejectsWrongGuesses() {

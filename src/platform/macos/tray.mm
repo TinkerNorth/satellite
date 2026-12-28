@@ -420,6 +420,18 @@ static void promptForPairing(const std::string& deviceId) {
     [self openLocalPath:@"/settings"];
 }
 
+- (void)startCastTarget:(id)sender {
+    auto* item = static_cast<NSMenuItem*>(sender);
+    NSString* targetId = item.representedObject;
+    if (targetId == nil) return;
+    screen_->startCastToTarget(std::string(targetId.UTF8String));
+}
+
+- (void)toggleCastOverlay:(id)sender {
+    (void)sender;
+    screen_->toggleCastOverlay();
+}
+
 - (void)quit:(id)sender {
     (void)sender;
     [NSApp terminate:nil];
@@ -442,6 +454,42 @@ static void promptForPairing(const std::string& deviceId) {
     [statusItem setEnabled:NO];
     [menu addItem:statusItem];
     [self addScreenItemsTo:menu];
+    if (screen_->activeStreamCount() > 1U) {
+        NSString* multiTitle =
+            [NSString stringWithFormat:@"Active Streams: %zu", screen_->activeStreamCount()];
+        NSMenuItem* multiItem = [[NSMenuItem alloc] initWithTitle:multiTitle
+                                                           action:nil
+                                                    keyEquivalent:@""];
+        [multiItem setEnabled:NO];
+        [menu addItem:multiItem];
+    }
+    const auto castTargets = screen_->castTargets();
+    if (!castTargets.empty()) {
+        NSMenuItem* tvMenuRoot = [[NSMenuItem alloc] initWithTitle:@"Show on TV"
+                                                            action:nil
+                                                     keyEquivalent:@""];
+        NSMenu* tvSub = [[NSMenu alloc] initWithTitle:@"Show on TV"];
+        for (const auto& t : castTargets) {
+            const std::string lbl =
+                t.nativeDishOnline ? (t.name + " (Dish App Available)") : t.name;
+            NSMenuItem* targetItem =
+                [[NSMenuItem alloc] initWithTitle:[NSString stringWithUTF8String:lbl.c_str()]
+                                           action:@selector(startCastTarget:)
+                                    keyEquivalent:@""];
+            [targetItem setTarget:self];
+            [targetItem setRepresentedObject:[NSString stringWithUTF8String:t.targetId.c_str()]];
+            [tvSub addItem:targetItem];
+        }
+        [tvMenuRoot setSubmenu:tvSub];
+        [menu addItem:tvMenuRoot];
+    }
+    if (screen_->castActive()) {
+        NSMenuItem* hudItem = [[NSMenuItem alloc] initWithTitle:@"Toggle TV Stats"
+                                                         action:@selector(toggleCastOverlay:)
+                                                  keyEquivalent:@""];
+        [hudItem setTarget:self];
+        [menu addItem:hudItem];
+    }
     [menu addItem:[NSMenuItem separatorItem]];
 
     const auto pairReqs = pendingPairRequests();

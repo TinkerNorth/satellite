@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
-// Windows IDisplayTopologyPort implementation uniting:
-//   - Multi-monitor enumeration (win_display_enum)
-//   - Layer-1 zero-black-screen blanking guard
-//   - Layer-2 atomic on-disk display_topology_journal.json + startup crash recovery
-//   - Layer-3 delegation to LocalSystem SatelliteVDisplayBroker when available
+// Windows IDisplayTopologyPort implementation (SAT-P0-2 & P1-4 hardened):
+//   - Multi-monitor enumeration (win_display_enum) + lock-free rect table publishing
+//   - Session-1 SetDisplayConfig (no Session-0 broker calls)
+//   - Preserves ALL active virtual displays when blanking physical monitors
+//   - Strips virtual display paths from the persisted restore journal
+//   - Verifies QueryDisplayConfig activePhysicalCount > 0 before clearing blanked/dirty
+//   - Uses SDC_TOPOLOGY_EXTEND when restoring while virtual displays remain active
 //   - Layer-4 global Ctrl+Alt+Shift+R emergency restore hotkey (RegisterHotKey)
 #pragma once
 
@@ -13,8 +15,8 @@
 #include "core/screen/display_topology_journal.h"
 #include "core/screen/virtual_display_port.h"
 #include "core/tracked_mutex.h"
-#include "platform/windows/screen/vdisplay_broker_client.h"
 #include "platform/windows/screen/win_com.h"
+#include "platform/windows/screen/win_virtual_display_pool.h"
 
 #include <atomic>
 #include <cstdint>
@@ -28,8 +30,7 @@ namespace satellite::screen::win {
 
 class WindowsDisplayTopologyPort final : public IDisplayTopologyPort {
   public:
-    explicit WindowsDisplayTopologyPort(
-        std::shared_ptr<WindowsVirtualDisplayPort> vdisplay = nullptr);
+    explicit WindowsDisplayTopologyPort(std::shared_ptr<WinVirtualDisplayPool> vdisplay = nullptr);
     ~WindowsDisplayTopologyPort() override;
     WindowsDisplayTopologyPort(const WindowsDisplayTopologyPort&) = delete;
     WindowsDisplayTopologyPort& operator=(const WindowsDisplayTopologyPort&) = delete;
@@ -38,17 +39,18 @@ class WindowsDisplayTopologyPort final : public IDisplayTopologyPort {
     bool supportsBlankingPhysical() const noexcept override { return true; }
     bool blankPhysicalMonitors(const std::string& virtualDisplayId,
                                std::string& errorDetail) override;
+    bool blankPhysicalMonitorsList(const std::vector<std::string>& activeVirtualDisplayIds,
+                                   std::string& errorDetail) override;
     bool restorePhysicalMonitors(std::string& errorDetail) override;
+    bool restorePhysicalMonitorsEx(std::string& errorDetail,
+                                   bool keepActiveVirtualDisplays) override;
     bool recoverFromDirtyJournalOnStartup(std::string& errorDetail) override;
     bool physicalMonitorsBlanked() const noexcept override {
         return physicalBlanked_.load(std::memory_order_acquire);
     }
 
-    // Invoked on emergency Ctrl+Alt+Shift+R restore hotkey press so the host
-    // can also restore audio and notify tray / dashboard.
     void setEmergencyRestoreCallback(std::function<void()> callback);
 
-    // Records virtual display frame delivery count for Layer-1 safety enforcement.
     void setVirtualFramesDelivered(uint64_t frames) noexcept {
         virtualFramesDelivered_.store(frames, std::memory_order_release);
     }
@@ -68,11 +70,13 @@ class WindowsDisplayTopologyPort final : public IDisplayTopologyPort {
     static bool isPidAlive(uint64_t pid) noexcept;
     static bool atomicWriteFile(const std::wstring& path, const std::string& data);
     static bool readFileToString(const std::wstring& path, std::string& outData);
-    static bool captureDisplayConfig(DisplayTopologyJournal& outJournal, std::string& errorDetail);
+    static size_t countActivePhysicalDisplays();
+    static bool captureDisplayConfig(DisplayTopologyJournal& outJournal, bool stripVirtualPaths,
+                                     std::string& errorDetail);
     static bool replayDisplayConfig(const DisplayTopologyJournal& journal,
-                                    std::string& errorDetail);
+                                    bool keepActiveVirtualDisplays, std::string& errorDetail);
 
-    std::shared_ptr<WindowsVirtualDisplayPort> vdisplay_;
+    std::shared_ptr<WinVirtualDisplayPool> vdisplay_;
     mutable TrackedMutex mtx_{"win.display.topology"};
     DisplayTopologyJournal savedJournal_{};
     std::atomic<bool> physicalBlanked_{false};
