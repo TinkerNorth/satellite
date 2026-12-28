@@ -565,7 +565,7 @@ bool readLiteDbSlot(std::span<const uint8_t> dbBytes, uint32_t pageId, uint8_t s
     if (page[4U] != LITEDB_PAGE_TYPE_DATA) return false;
     // Since slotIdx is uint8_t (0..255), footerRel is in [7168..8188], always >= header size.
     const size_t footerRel = LITEDB_V5_PAGE_SIZE - (static_cast<size_t>(slotIdx) + 1U) * 4U;
-    static_assert(LITEDB_V5_PAGE_SIZE - 256U * 4U >= LITEDB_PAGE_HEADER_SIZE);
+    static_assert(LITEDB_V5_PAGE_SIZE - (size_t{256U} * 4U) >= LITEDB_PAGE_HEADER_SIZE);
     const uint16_t slotLen = readLE16(page + footerRel);
     const uint16_t slotPos = readLE16(page + footerRel + 2U);
     if (slotLen < LITEDB_DATA_BLOCK_HEADER || slotPos < LITEDB_PAGE_HEADER_SIZE) return false;
