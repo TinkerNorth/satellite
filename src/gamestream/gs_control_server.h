@@ -226,28 +226,19 @@ class GameStreamControlServer {
     uint16_t boundPort() const noexcept { return boundPort_.load(std::memory_order_acquire); }
 
   private:
+    struct Transport;
+
     static void udpSinkThunk(void* user, const uint8_t* data, size_t len) noexcept;
     static void wakeThunk(void* user) noexcept;
     void wakeLoop() noexcept;
     void drainPendingConfigs();
-    void sendToPeer(const uint8_t* data, size_t len) noexcept;
     void runLoop();
 
     ControlSession& session_;
+    std::unique_ptr<Transport> transport_;
     std::atomic<bool> running_{false};
     std::atomic<bool> stopRequested_{false};
     std::atomic<uint16_t> boundPort_{0};
-    std::atomic<intptr_t> udpSock_{-1};
-#ifdef _WIN32
-    std::atomic<void*> wakeEvent_{nullptr};
-    std::atomic<void*> sockEvent_{nullptr};
-#else
-    std::atomic<int> wakePipeRead_{-1};
-    std::atomic<int> wakePipeWrite_{-1};
-#endif
-    std::atomic<bool> hasPeer_{false};
-    std::array<uint64_t, 4> peerAddrStorage_{};
-    uint32_t peerAddrLen_ = 0U;
     satellite::MpscQueue<ControlSessionConfig, 8> pendingConfigs_;
     std::atomic<uint64_t> configAppliedCount_{0U};
     std::thread worker_;

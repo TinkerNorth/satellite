@@ -139,13 +139,14 @@ ScreenService::ScreenService(const ScreenPorts& ports, ScreenSettings settings,
                              GfMultiplyAdd parityKernel, const ScreenWaits& waits,
                              std::shared_ptr<cast::CastMediaBridge> castMedia)
     : ports_(ports), settings_(std::move(settings)), waits_(waits), sessions_(sessions),
-      epoch_(epoch), log_(log), castMediaBridge_(std::move(castMedia)),
+      epoch_(epoch), log_(log), wake_(std::make_shared<satellite::TimedWake>()),
+      castMediaBridge_(std::move(castMedia)),
       lanes_(ports.socket, parityKernel,
              {[](void* wake) noexcept { static_cast<satellite::TimedWake*>(wake)->notify(); },
-              &wake_}),
+              wake_.get()}),
       director_(epoch, static_cast<uint64_t>(waits.appCloses.count())),
       blankConfirm_(waits.blankConfirmTimeout.count()) {
-    if (castMediaBridge_) castMediaBridge_->attachWake(&wake_);
+    if (castMediaBridge_) castMediaBridge_->attachWake(wake_);
 }
 
 ScreenService::~ScreenService() {
@@ -378,7 +379,7 @@ void ScreenService::start() {
     const auto wakeFor = [this](std::atomic<bool>& what) {
         return [this, &what] {
             what.store(true, std::memory_order_seq_cst);
-            wake_.notify();
+            wake_->notify();
         };
     };
     ports_.picture.setChangeCallback(wakeFor(supportChanged_));
@@ -408,7 +409,7 @@ void ScreenService::stop() {
 void ScreenService::joinWorker() noexcept {
     if (!worker_.joinable()) return;
     stopping_.store(true, std::memory_order_seq_cst);
-    wake_.notify();
+    wake_->notify();
     worker_.join();
     ports_.cast.close(); // a TV is told that it is over, and nobody calls this any more
 }
@@ -503,7 +504,7 @@ void ScreenService::change(const std::function<ScreenEffects()>& make) {
         work = moved || !effects.empty();
         if (moved) onChange = changeCallback_;
     }
-    if (work) wake_.notify();
+    if (work) wake_->notify();
     if (moved) {
         sessions_.notifyScreenEpochMoved();
         if (onChange) onChange();
@@ -955,7 +956,7 @@ bool ScreenService::setCastOverlay(cast::StreamOverlayMode overlay) {
             appliedToCast = true;
         }
     }
-    if (appliedToCast) wake_.notify();
+    if (appliedToCast) wake_->notify();
     return appliedToCast;
 }
 
@@ -987,7 +988,7 @@ ScreenOverview ScreenService::beginBlankMonitorsConfirmation() {
         const std::lock_guard<TrackedMutex> lock(mutex_);
         blankConfirm_.beginPending(steadyNowMs());
     }
-    wake_.notify();
+    wake_->notify();
     notifyChanged();
     return overview();
 }
@@ -1032,7 +1033,7 @@ CastSearch ScreenService::castTargets(uint32_t askerIpv4) {
         castAsked_ = true;
         out = castSearch_;
     }
-    wake_.notify();
+    wake_->notify();
     out.searching = !out.blocked;
     out.found = withoutAsker(std::move(out.found), askerIpv4);
     return out;
@@ -1193,7 +1194,7 @@ ScreenOverview ScreenService::chooseScreen() {
         answer = consentAnswer_;
     }
     if (!answer.valid()) return overview();
-    wake_.notify();
+    wake_->notify();
     answer.wait_for(waits_.consentAnswersWithin);
     return overview();
 }
@@ -1215,7 +1216,7 @@ ScreenCheck ScreenService::check() {
         out.fail(stepOf(why), reasonName(why), unavailable_);
         return out;
     }
-    wake_.notify();
+    wake_->notify();
     const auto started = Clock::now();
     const auto consentGiveUpAt = started + waits_.consentAnswersWithin;
     auto giveUpAt = started + waits_.checkAnswersWithin;
@@ -1278,12 +1279,12 @@ void ScreenService::onScreenPolicyChanged() {
     } else if (!mediaSupport().screenAvailable) {
         change([this] { return director_.stopEverywhere(EndReason::EncoderFailed); });
     }
-    wake_.notify(); // the lane opens or closes, whether or not a stream was live
+    wake_->notify(); // the lane opens or closes, whether or not a stream was live
 }
 
 void ScreenService::settingsChanged() {
     configChanged_.store(true, std::memory_order_seq_cst);
-    wake_.notify();
+    wake_->notify();
 }
 
 // ---- external media sinks & attachment (opt-in GameStream host) ------------------------
@@ -1438,7 +1439,7 @@ void ScreenService::launchExternalApp(const std::string& appId) {
         job.appId = appId;
         jobs_.push_back(std::move(job));
     }
-    wake_.notify();
+    wake_->notify();
 }
 
 bool ScreenService::startExternalMedia(const ExternalMediaRequest& req, IExternalMediaSink* sink) {
@@ -1456,7 +1457,7 @@ bool ScreenService::startExternalMedia(const ExternalMediaRequest& req, IExterna
             jobs_.push_back(std::move(job));
         }
     }
-    wake_.notify();
+    wake_->notify();
     notifyChanged();
     return true;
 }
@@ -1478,7 +1479,7 @@ bool ScreenService::updateExternalMedia(const ExternalMediaRequest& req) {
         externalPictureSink_.requestKeyframe();
         ports_.picture.orderChanged();
     }
-    wake_.notify();
+    wake_->notify();
     return true;
 }
 
@@ -1491,7 +1492,7 @@ void ScreenService::stopExternalMedia() {
         externalMedia_.reset();
     }
     if (worker_.joinable()) {
-        wake_.notify();
+        wake_->notify();
         std::unique_lock<TrackedMutex> lock(mutex_);
         externalStopCv_.wait_for(
             lock, 2s, [this] { return !externalPictureActive_ && !externalSoundActive_; });
@@ -1559,7 +1560,7 @@ void ScreenService::run() {
         answerConsent();
         answerCheck();
         if (stopping && !lanes_.running()) return;
-        wake_.wait(nextLook());
+        wake_->wait(nextLook());
     }
 }
 
@@ -2563,7 +2564,7 @@ void ScreenService::failStream(uint32_t stream, EndReason reason, const std::str
     change([&] { return director_.streamFailed(stream, reason); });
     // What broke may be gone for good: ask again what can be done.
     supportChanged_.store(true, std::memory_order_seq_cst);
-    wake_.notify();
+    wake_->notify();
 }
 
 void ScreenService::failCast(EndReason reason, const std::string& why) {
@@ -2576,7 +2577,7 @@ void ScreenService::failCast(EndReason reason, const std::string& why) {
     note(LogLevel::ERR, "Cast media failed: " + why);
     change([&] { return director_.castFailed(device, reason); });
     supportChanged_.store(true, std::memory_order_seq_cst);
-    wake_.notify();
+    wake_->notify();
 }
 
 void ScreenService::watch() {
@@ -2743,7 +2744,7 @@ ScreenCheck ScreenService::runCheck() {
     checkPort(out);
     step(CheckStep::None);
     out.sendBufferBytes = sendBufferBytes();
-    wake_.notify(); // whatever came in while this used the wake
+    wake_->notify(); // whatever came in while this used the wake
     if (out.ok()) {
         note(LogLevel::INFO, "The check of the screen and the sound worked");
     } else {
@@ -2772,7 +2773,7 @@ void ScreenService::checkPicture(const PictureSupport& support, ScreenCheck& out
     const auto wake = [](void* target) noexcept {
         static_cast<satellite::TimedWake*>(target)->notify();
     };
-    PictureLink link(limits.maxFrameBytes, ports_.picture, {wake, &wake_});
+    PictureLink link(limits.maxFrameBytes, ports_.picture, {wake, wake_.get()});
     PictureStart checkStart;
     checkStart.video = video;
     checkStart.bitsPerSecond = limits.bitrate.startBps;
@@ -2814,7 +2815,7 @@ uint32_t ScreenService::runPicture(PictureLink& link, const VideoParams& video,
             waiting = true;
             nextAt = std::max(nextAt + frameTime, Clock::now());
         }
-        wake_.wait(waiting ? endsAt : nextAt);
+        wake_->wait(waiting ? endsAt : nextAt);
         if (link.answer() == PictureLink::Answer::None) continue;
         waiting = false;
         if (const PictureRing::Cell* cell = link.ring().next()) {
@@ -2833,7 +2834,7 @@ void ScreenService::checkLivePicture(const PictureSupport& support, ScreenCheck&
         const auto endsAt = Clock::now() + CHECK_RUNS_FOR;
         while (out.frames == 0 && Clock::now() < endsAt && !externalPictureSink_.failed()) {
             out.frames = externalPictureSink_.framesSent();
-            if (out.frames == 0) wake_.wait(Clock::now() + LIVE_LOOK_EVERY);
+            if (out.frames == 0) wake_->wait(Clock::now() + LIVE_LOOK_EVERY);
         }
         if (externalPictureSink_.failed() || out.frames == 0) {
             return failPictureCheck(PictureBreak{PictureStage::Capture, "no frame came", 0},
@@ -2859,7 +2860,7 @@ void ScreenService::checkLivePicture(const PictureSupport& support, ScreenCheck&
                 out.meanEncodeUs = lane->status.encodeUs.load(std::memory_order_relaxed);
             }
         }
-        if (out.frames == 0) wake_.wait(Clock::now() + LIVE_LOOK_EVERY);
+        if (out.frames == 0) wake_->wait(Clock::now() + LIVE_LOOK_EVERY);
     }
     if (const std::optional<PictureBreak> broke = whatBroke(*picture_.link, out.frames)) {
         out.meanEncodeUs.reset();
@@ -2894,7 +2895,7 @@ void ScreenService::checkSound(const SoundSupport& support, ScreenCheck& out) {
     if (support.reason != SoundReason::None) {
         return failed(support.reason, support.detail, support.code);
     }
-    FirstSound sound(wake_);
+    FirstSound sound(*wake_);
     const SoundStartResult started = onPort([&] { return ports_.sound.start(sound); });
     if (!started.started) {
         takeSoundAway(started.reason, started.detail);
@@ -2902,7 +2903,7 @@ void ScreenService::checkSound(const SoundSupport& support, ScreenCheck& out) {
     }
     // A source that gives nothing while nothing plays on the PC has not failed.
     const auto endsAt = Clock::now() + CHECK_HEARS_WITHIN;
-    while (!sound.isOver() && Clock::now() < endsAt) wake_.wait(endsAt);
+    while (!sound.isOver() && Clock::now() < endsAt) wake_->wait(endsAt);
     onPort([this] { ports_.sound.stop(); });
     if (const std::optional<int64_t> code = sound.failure()) {
         takeSoundAway(SoundReason::CaptureFailed, "it stopped by itself");

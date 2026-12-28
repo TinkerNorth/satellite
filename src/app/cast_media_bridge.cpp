@@ -14,30 +14,19 @@ void CastMediaBridge::listen(ICastAnswers* answers) {
     }
 }
 
-void CastMediaBridge::attachWake(satellite::TimedWake* wake) {
-    std::unique_lock<TrackedMutex> lock(mutex_);
-    wake_ = wake;
-    if (wake_ == nullptr) {
-        cv_.wait(lock, [this] { return wakesInFlight_ == 0; });
-    }
+void CastMediaBridge::attachWake(std::shared_ptr<satellite::TimedWake> wake) {
+    const std::lock_guard<TrackedMutex> lock(mutex_);
+    wake_ = std::move(wake);
 }
 
 void CastMediaBridge::pushCommand(Command command) {
-    satellite::TimedWake* wake = nullptr;
+    std::shared_ptr<satellite::TimedWake> wake;
     {
         const std::lock_guard<TrackedMutex> lock(mutex_);
         commands_.push_back(std::move(command));
-        if (wake_ != nullptr) {
-            wake = wake_;
-            wakesInFlight_++;
-        }
+        wake = wake_;
     }
-    if (wake != nullptr) {
-        wake->notify();
-        const std::lock_guard<TrackedMutex> lock(mutex_);
-        wakesInFlight_--;
-        if (wakesInFlight_ == 0 && wake_ == nullptr) cv_.notify_all();
-    }
+    if (wake) { wake->notify(); }
 }
 
 void CastMediaBridge::takeOffer(screen::CastRef device, const OfferedStream& stream) {
