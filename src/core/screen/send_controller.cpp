@@ -26,8 +26,11 @@ uint32_t datagramBytesOf(const ShardPlan& plan) noexcept {
 } // namespace
 
 SendController::SendController(const SendLimits& limits, uint32_t lastFrame) noexcept
-    : limits_(limits), bitrate_(limits.bitrate), lastFrame_(lastFrame),
-      maxFrameBytes_(std::min(limits.maxFrameBytes, MAX_FRAME_BYTES)) {}
+    : limits_(limits), pacingMode_(limits.pacingMode), bitrate_(limits.bitrate),
+      lastFrame_(lastFrame), maxFrameBytes_(std::min(limits.maxFrameBytes, MAX_FRAME_BYTES)) {
+    bitrate_.setPacingMode(limits.pacingMode);
+    if (limits.initialUserCapBps != 0ULL) bitrate_.setUserCapBps(limits.initialUserCapBps);
+}
 
 SendController::Record* SendController::recordOf(uint32_t frame) noexcept {
     Record& record = records_[frame % RECORDS];
@@ -49,7 +52,13 @@ uint64_t SendController::flightPaceBps(uint32_t datagrams) const noexcept {
     if (datagrams <= FIRST_BURST_DATAGRAMS) return 0;
     const std::optional<uint64_t> peak = path_.peakCapacityBps();
     if (!peak || *peak == 0) return 0;
-    return *peak * PACE_OVER_PEAK_PERCENT / PERCENT;
+    uint64_t pacePct = PACE_OVER_PEAK_PERCENT;
+    if (pacingMode_ == PacingMode::LowestLatency) {
+        pacePct = 150;
+    } else if (pacingMode_ == PacingMode::Smooth) {
+        pacePct = 110;
+    }
+    return *peak * pacePct / PERCENT;
 }
 
 uint64_t SendController::flightOffsetUs(uint64_t bytesSent, uint64_t paceBps) noexcept {

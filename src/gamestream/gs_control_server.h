@@ -139,6 +139,7 @@ class ControlSession {
     uint64_t droppedPermissionInputs() const noexcept {
         return droppedPermInputs_.load(std::memory_order_relaxed);
     }
+    uint64_t outboundEnqueued() const noexcept { return outboundRing_.enqueued(); }
     ControlCipherMode activeCipherMode() const noexcept {
         return activeMode_.load(std::memory_order_acquire);
     }
@@ -191,10 +192,11 @@ class ControlSession {
     uint16_t txUnreliableSeq_ = 1U;
     uint32_t txEncSeq_ = 0U;
 
-    RawPacketSinkFn sinkFn_ = nullptr;
-    void* sinkUser_ = nullptr;
+    std::atomic<RawPacketSinkFn> sinkFn_{nullptr};
+    std::atomic<void*> sinkUser_{nullptr};
+    std::atomic<uint32_t> sinkInFlight_{0U};
     std::atomic<WakeFn> wakeFn_{nullptr};
-    void* wakeUser_ = nullptr;
+    std::atomic<void*> wakeUser_{nullptr};
     std::atomic<uint32_t> wakeInFlight_{0U};
 
     // Pre-allocated scratch buffers (zero heap allocations on hot path).
@@ -247,6 +249,7 @@ class GameStreamControlServer {
     std::array<uint64_t, 4> peerAddrStorage_{};
     uint32_t peerAddrLen_ = 0U;
     satellite::MpscQueue<ControlSessionConfig, 8> pendingConfigs_;
+    std::atomic<uint64_t> configAppliedCount_{0U};
     std::thread worker_;
 };
 

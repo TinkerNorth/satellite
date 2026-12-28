@@ -44,6 +44,7 @@ class NvencLinuxEncoder final : public ILinuxVideoEncoder {
     bool reconfigureBitrate(uint64_t bitsPerSecond) override;
     void stop() override;
     bool supportsDmaBuf() const noexcept override;
+    bool isHdr10Active() const noexcept override;
     uint32_t maxReferenceDistance() const noexcept override;
 
   private:

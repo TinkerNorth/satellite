@@ -14,6 +14,8 @@
 #include <tlhelp32.h>
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <chrono>
 #include <iterator>
 #include <set>
@@ -102,14 +104,54 @@ std::string readRegistryString(HKEY root, const wchar_t* subkey, const wchar_t* 
     return wideToUtf8(buf);
 }
 
-std::string queryLocalAppData() {
+std::string queryKnownFolder(REFKNOWNFOLDERID folderId) {
     PWSTR raw = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw)) || raw == nullptr) {
-        return {};
-    }
+    if (FAILED(SHGetKnownFolderPath(folderId, 0, nullptr, &raw)) || raw == nullptr) { return {}; }
     std::string out = wideToUtf8(raw, wcslen(raw));
     CoTaskMemFree(raw);
     return out;
+}
+
+std::string queryLocalAppData() { return queryKnownFolder(FOLDERID_LocalAppData); }
+std::string queryRoamingAppData() { return queryKnownFolder(FOLDERID_RoamingAppData); }
+std::string queryProgramData() { return queryKnownFolder(FOLDERID_ProgramData); }
+
+std::string toLowerWinPath(std::string path) {
+    path = normalizeBackslashes(std::move(path));
+    std::transform(path.begin(), path.end(), path.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (!path.empty() && path.back() != '\\') path.push_back('\\');
+    return path;
+}
+
+// Copy-on-read Win32 file reader sharing READ|WRITE|DELETE so Playnite's active
+// LiteDB file handle never blocks Satellite from taking a clean read-only snapshot.
+std::vector<uint8_t> readWinFileCopyOnRead(const std::filesystem::path& p, size_t maxBytes) {
+    const std::wstring wPath = p.wstring();
+    HANDLE file = CreateFileW(wPath.c_str(), GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return {};
+
+    LARGE_INTEGER size{};
+    if (GetFileSizeEx(file, &size) == 0 || size.QuadPart <= 0 ||
+        static_cast<uint64_t>(size.QuadPart) > maxBytes) {
+        CloseHandle(file);
+        return {};
+    }
+
+    std::vector<uint8_t> buf(static_cast<size_t>(size.QuadPart));
+    size_t totalRead = 0;
+    while (totalRead < buf.size()) {
+        const DWORD chunk =
+            static_cast<DWORD>(std::min<size_t>(buf.size() - totalRead, size_t{4} * 1024U * 1024U));
+        DWORD got = 0;
+        if (ReadFile(file, buf.data() + totalRead, chunk, &got, nullptr) == 0 || got == 0U) break;
+        totalRead += got;
+    }
+    CloseHandle(file);
+    buf.resize(totalRead);
+    return buf;
 }
 
 std::string playniteExeInDir(const std::string& dir) {
@@ -449,14 +491,41 @@ bool isSafeSteamLanguageToken(std::string_view lang) noexcept {
     return true;
 }
 
+BOOL CALLBACK closePidWindowProc(HWND hwnd, LPARAM lp) {
+    DWORD wpid = 0;
+    GetWindowThreadProcessId(hwnd, &wpid);
+    if (wpid == static_cast<DWORD>(lp) && IsWindowVisible(hwnd) != 0) {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
+    return TRUE;
+}
+
 } // namespace
 
 WinAppsPort::WinAppsPort() : dwmMod_(win::loadSystem32Dll(L"dwmapi.dll")) {
     dwmGetWindowAttr_ =
         win::procAddress<DwmGetWindowAttributeFn>(dwmMod_.get(), "DwmGetWindowAttribute");
+    LibraryIndexService::Config idxCfg;
+    idxCfg.scanDebounce = DEFAULT_LIBRARY_SCAN_DEBOUNCE;
+    idxCfg.maxCacheBytes = MAX_ART_CACHE_BYTES;
+    idxCfg.onSnapshotUpdated = [this](uint64_t) {
+        std::function<void()> cb;
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            cb = onChanged_;
+        }
+        if (cb) cb();
+    };
+    libraryIndex_ = std::make_unique<LibraryIndexService>(
+        [this]() { return scanLocalGamesCatalog(); }, std::move(idxCfg));
+    libraryIndex_->start();
+    libraryIndex_->requestRefresh(/*immediate=*/true);
 }
 
-WinAppsPort::~WinAppsPort() { stopWatcher(); }
+WinAppsPort::~WinAppsPort() {
+    stopWatcher();
+    if (libraryIndex_) libraryIndex_->stop();
+}
 
 void WinAppsPort::onWindowEvent(HWND /*hwnd*/) noexcept {
     eventsPending_.store(true, std::memory_order_release);
@@ -468,7 +537,8 @@ WinAppsEvaluation WinAppsPort::lastEvaluation() const {
 }
 
 void WinAppsPort::setDiscoverLocalGames(bool enabled) {
-    discoverLocalGames_.store(enabled, std::memory_order_release);
+    const bool prev = discoverLocalGames_.exchange(enabled, std::memory_order_acq_rel);
+    if (prev != enabled && libraryIndex_) libraryIndex_->requestRefresh(/*immediate=*/true);
 }
 
 namespace {
@@ -483,45 +553,14 @@ uint64_t readSteamRunningAppIdReg() noexcept {
     return 0ULL;
 }
 
-std::string readWinFileLimited(const std::filesystem::path& p,
-                               size_t maxBytes = size_t{2} * 1024U * 1024U) {
-    std::error_code ec;
-    const auto sz = std::filesystem::file_size(p, ec);
-    if (ec || sz == 0U || sz > maxBytes) return {};
-    std::ifstream f(p, std::ios::binary);
-    if (!f.is_open()) return {};
-    std::string out(static_cast<size_t>(sz), '\0');
-    f.read(out.data(), static_cast<std::streamsize>(out.size()));
-    out.resize(static_cast<size_t>(f.gcount()));
-    return out;
-}
+struct RunningWinProc {
+    DWORD pid = 0;
+    std::string fullPath;
+    std::string lowerPath;
+};
 
-std::string winFileEtag(const std::filesystem::path& p) {
-    std::error_code ec;
-    const auto sz = std::filesystem::file_size(p, ec);
-    if (ec) return {};
-    const auto mt = std::filesystem::last_write_time(p, ec);
-    const auto ticks = ec ? 0LL : static_cast<long long>(mt.time_since_epoch().count());
-    return "\"" + std::to_string(sz) + "-" + std::to_string(ticks) + "\"";
-}
-
-std::optional<std::filesystem::path> findWinSteamArtPath(const std::string& steamDir,
-                                                         uint64_t appId, std::string_view variant) {
-    if (steamDir.empty()) return std::nullopt;
-    const std::filesystem::path cacheDir =
-        std::filesystem::path(steamDir) / "appcache" / "librarycache";
-    std::error_code ec;
-    if (!std::filesystem::is_directory(cacheDir, ec)) return std::nullopt;
-    for (const std::string& rel : steamArtCandidateRelativePaths(appId, variant)) {
-        std::filesystem::path cand = cacheDir / rel;
-        if (std::filesystem::is_regular_file(cand, ec)) return cand;
-    }
-    return std::nullopt;
-}
-
-std::vector<DWORD> findWinGamePidsUnderDir(const std::string& commonDirLower) {
-    std::vector<DWORD> out;
-    if (commonDirLower.empty()) return out;
+std::vector<RunningWinProc> collectRunningWinGameProcs() {
+    std::vector<RunningWinProc> out;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return out;
     const DWORD selfPid = GetCurrentProcessId();
@@ -535,14 +574,14 @@ std::vector<DWORD> findWinGamePidsUnderDir(const std::string& commonDirLower) {
             wchar_t pathBuf[1024] = {};
             auto len = static_cast<DWORD>(std::size(pathBuf));
             if (QueryFullProcessImageNameW(h, 0, pathBuf, &len) != 0 && len > 0) {
-                const std::string full = wideToUtf8(pathBuf, len);
-                std::string lower = full;
-                std::transform(lower.begin(), lower.end(), lower.begin(),
-                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                if (lower.starts_with(commonDirLower) &&
-                    isGameProcessKillSafe(static_cast<int64_t>(pe.th32ProcessID),
+                std::string full = wideToUtf8(pathBuf, len);
+                if (isGameProcessKillSafe(static_cast<int64_t>(pe.th32ProcessID),
                                           static_cast<int64_t>(selfPid), full)) {
-                    out.push_back(pe.th32ProcessID);
+                    std::string lower = normalizeBackslashes(full);
+                    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+                        return static_cast<char>(std::tolower(c));
+                    });
+                    out.push_back({pe.th32ProcessID, std::move(full), std::move(lower)});
                 }
             }
             CloseHandle(h);
@@ -552,75 +591,194 @@ std::vector<DWORD> findWinGamePidsUnderDir(const std::string& commonDirLower) {
     return out;
 }
 
-struct WinSteamGameEntry {
-    FoundApp app;
-    std::string commonDirLower;
-};
-
-std::vector<WinSteamGameEntry> discoverWinSteamGames(const std::string& steamDir) {
-    std::vector<WinSteamGameEntry> out;
-    if (steamDir.empty()) return out;
-    const uint64_t runningRegId = readSteamRunningAppIdReg();
-
-    std::vector<std::string> libs = {steamDir};
-    const std::string vdf =
-        readWinFileLimited(std::filesystem::path(steamDir) / "steamapps" / "libraryfolders.vdf");
-    if (!vdf.empty()) {
-        for (std::string& p : parseSteamLibraryFolders(vdf)) {
-            if (std::find(libs.begin(), libs.end(), p) == libs.end()) libs.push_back(std::move(p));
-        }
-    }
-    std::vector<uint64_t> seenIds;
-    for (const std::string& lib : libs) {
-        const std::filesystem::path steamapps = std::filesystem::path(lib) / "steamapps";
-        std::error_code ec;
-        if (!std::filesystem::is_directory(steamapps, ec)) continue;
-        for (const auto& entry : std::filesystem::directory_iterator(steamapps, ec)) {
-            const std::string fname = entry.path().filename().string();
-            if (!fname.starts_with("appmanifest_") || !fname.ends_with(".acf")) continue;
-            const auto parsed =
-                parseSteamAppManifest(readWinFileLimited(entry.path(), size_t{256} * 1024U));
-            if (!parsed || !parsed->fullyInstalled()) continue;
-            if (isSteamToolOrRuntime(parsed->appId, parsed->name, parsed->installDir)) continue;
-            if (std::find(seenIds.begin(), seenIds.end(), parsed->appId) != seenIds.end()) continue;
-            seenIds.push_back(parsed->appId);
-
-            std::string commonDirLower;
-            if (!parsed->installDir.empty()) {
-                commonDirLower = (steamapps / "common" / parsed->installDir).string() + "\\";
-                std::transform(commonDirLower.begin(), commonDirLower.end(), commonDirLower.begin(),
-                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            }
-            FoundApp fa;
-            fa.id = "steam:" + std::to_string(parsed->appId);
-            fa.kind = "game";
-            fa.name = parsed->name;
-            fa.source = "steam";
-            fa.category = "game";
-            fa.steamAppId = parsed->appId;
-            fa.closable = true;
-            fa.sessionModeHint = "game";
-            if (const auto art = findWinSteamArtPath(steamDir, parsed->appId, "capsule")) {
-                fa.hasArt = true;
-                fa.artEtag = winFileEtag(*art);
-            }
-            fa.running =
-                (runningRegId != 0ULL && runningRegId == parsed->appId) ||
-                (!commonDirLower.empty() && !findWinGamePidsUnderDir(commonDirLower).empty());
-            out.push_back({std::move(fa), std::move(commonDirLower)});
-        }
+std::vector<DWORD> findWinGamePidsUnderDir(const std::string& commonDirLower) {
+    std::vector<DWORD> out;
+    if (commonDirLower.empty()) return out;
+    for (const RunningWinProc& p : collectRunningWinGameProcs()) {
+        if (p.lowerPath.starts_with(commonDirLower)) out.push_back(p.pid);
     }
     return out;
 }
 
+std::filesystem::path resolveWinPlayniteDbDir(const std::string& playniteExeDir,
+                                              const std::string& roamingAppData) {
+    auto tryConfigFile = [](const std::filesystem::path& cfgPath,
+                            const std::filesystem::path& baseDir) -> std::filesystem::path {
+        const std::string text = readBoundedFile(cfgPath, size_t{512} * 1024U);
+        if (text.empty()) return {};
+        const auto dbPathStr = parsePlayniteConfigDatabasePath(text);
+        if (!dbPathStr || dbPathStr->empty()) return {};
+        std::filesystem::path p(*dbPathStr);
+        if (p.is_relative() && !baseDir.empty()) p = baseDir / p;
+        std::error_code ec;
+        return std::filesystem::is_directory(p, ec) ? p : std::filesystem::path();
+    };
+
+    if (!playniteExeDir.empty()) {
+        const std::filesystem::path exeDir(playniteExeDir);
+        if (auto p = tryConfigFile(exeDir / "config.json", exeDir); !p.empty()) return p;
+    }
+    if (!roamingAppData.empty()) {
+        const std::filesystem::path roamDir = std::filesystem::path(roamingAppData) / "Playnite";
+        if (auto p = tryConfigFile(roamDir / "config.json", roamDir); !p.empty()) return p;
+        const std::filesystem::path defLib = roamDir / "library";
+        std::error_code ec;
+        if (std::filesystem::is_directory(defLib, ec)) return defLib;
+    }
+    return {};
+}
+
+void scanWinGogRegistryGames(LauncherScanContext& ctx, const std::string& programData) {
+    const std::filesystem::path webcache =
+        programData.empty()
+            ? std::filesystem::path()
+            : (std::filesystem::path(programData) / "GOG.com" / "Galaxy" / "webcache");
+    constexpr std::array<const wchar_t*, 2> GOG_KEYS = {
+        L"SOFTWARE\\WOW6432Node\\GOG.com\\Games",
+        L"SOFTWARE\\GOG.com\\Games",
+    };
+    for (const wchar_t* subkey : GOG_KEYS) {
+        HKEY parent = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey, 0, KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE,
+                          &parent) != ERROR_SUCCESS) {
+            continue;
+        }
+        wchar_t childName[256] = {};
+        for (DWORD index = 0;; ++index) {
+            auto nameLen = static_cast<DWORD>(std::size(childName));
+            const LONG rc = RegEnumKeyExW(parent, index, childName, &nameLen, nullptr, nullptr,
+                                          nullptr, nullptr);
+            if (rc == ERROR_NO_MORE_ITEMS) break;
+            if (rc != ERROR_SUCCESS) continue;
+            const std::wstring fullSub = std::wstring(subkey) + L"\\" + childName;
+            const std::string gamePath =
+                readRegistryString(HKEY_LOCAL_MACHINE, fullSub.c_str(), L"path");
+            if (!gamePath.empty() && directoryExists(gamePath)) {
+                scanGogInstallDirectory(gamePath, webcache, ctx);
+            }
+        }
+        RegCloseKey(parent);
+    }
+}
+
+void scanWinXboxGdkPackages(LauncherScanContext& ctx) {
+    constexpr const wchar_t* PKG_KEY =
+        L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\"
+        L"AppModel\\Repository\\Packages";
+    HKEY parent = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, PKG_KEY, 0, KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE,
+                      &parent) != ERROR_SUCCESS) {
+        return;
+    }
+    wchar_t pkgName[256] = {};
+    for (DWORD index = 0;; ++index) {
+        auto nameLen = static_cast<DWORD>(std::size(pkgName));
+        const LONG rc =
+            RegEnumKeyExW(parent, index, pkgName, &nameLen, nullptr, nullptr, nullptr, nullptr);
+        if (rc == ERROR_NO_MORE_ITEMS) break;
+        if (rc != ERROR_SUCCESS) continue;
+        const std::wstring fullSub = std::wstring(PKG_KEY) + L"\\" + pkgName;
+        const std::string root =
+            readRegistryString(HKEY_CURRENT_USER, fullSub.c_str(), L"PackageRootFolder");
+        if (root.empty() || !fileExists(root + "\\MicrosoftGame.config")) continue;
+
+        std::string familyName =
+            readRegistryString(HKEY_CURRENT_USER, fullSub.c_str(), L"PackageFamilyName");
+        if (familyName.empty()) {
+            // Derive PackageFamilyName from PackageFullName
+            // `<Name>_<Version>_<Arch>_<Res>_<PubId>`.
+            const std::string fullName = wideToUtf8(pkgName, wcslen(pkgName));
+            const size_t firstUs = fullName.find('_');
+            const size_t lastUs = fullName.rfind('_');
+            if (firstUs != std::string::npos && lastUs != std::string::npos && lastUs > firstUs) {
+                familyName = fullName.substr(0, firstUs) + fullName.substr(lastUs);
+            } else {
+                familyName = fullName;
+            }
+        }
+        scanXboxPackageRoot(root, familyName, ctx);
+    }
+    RegCloseKey(parent);
+}
+
 } // namespace
 
-std::vector<FoundApp> WinAppsPort::list() {
+LibraryScanResult WinAppsPort::scanLocalGamesCatalog() {
+    LibraryScanResult result;
+    if (!discoverLocalGames_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(metaMtx_);
+        installDirsLower_.clear();
+        launchUris_.clear();
+        launchExes_.clear();
+        launchArgs_.clear();
+        xboxAumids_.clear();
+        return result;
+    }
+
+    LauncherScanContext ctx;
+
+    // 1. Steam (store manifests + localconfig.vdf + shortcuts.vdf + custom grids + hashed cache).
+    const std::string steamDir = resolveSteamDir();
+    if (!steamDir.empty()) scanSteamRootDirectory(steamDir, ctx);
+
+    const std::string roamingAppData = queryRoamingAppData();
+    const std::string programData = queryProgramData();
+
+    // 2. Playnite 9/10 LiteDB v5 (copy-on-read snapshot) + Playnite 8 JSON fallback.
+    const std::string playniteDir = winPathDirectory(resolvePlayniteExe());
+    const std::filesystem::path playniteDb = resolveWinPlayniteDbDir(playniteDir, roamingAppData);
+    if (!playniteDb.empty()) {
+        const auto gamesBytes =
+            readWinFileCopyOnRead(playniteDb / "games.db", size_t{64} * 1024U * 1024U);
+        if (!gamesBytes.empty()) {
+            const auto sourcesBytes =
+                readWinFileCopyOnRead(playniteDb / "sources.db", size_t{4} * 1024U * 1024U);
+            const auto genresBytes =
+                readWinFileCopyOnRead(playniteDb / "genres.db", size_t{4} * 1024U * 1024U);
+            buildPlayniteScannedEntries(playniteDb, gamesBytes, sourcesBytes, genresBytes, ctx);
+        } else {
+            scanPlayniteDatabaseDirectory(playniteDb, ctx);
+        }
+    }
+
+    // 3. Heroic Games Launcher (`%APPDATA%\heroic`).
+    if (!roamingAppData.empty()) {
+        scanHeroicConfigDirectory(std::filesystem::path(roamingAppData) / "heroic", ctx);
+    }
+
+    // 4. Native Epic Games Launcher (`%PROGRAMDATA%\Epic\EpicGamesLauncher\Data\Manifests`).
+    if (!programData.empty()) {
+        scanEpicManifestsDirectory(std::filesystem::path(programData) / "Epic" /
+                                       "EpicGamesLauncher" / "Data" / "Manifests",
+                                   ctx);
+    }
+
+    // 5. Native GOG Galaxy registry + `goggame-*.info` + offline webcache.
+    scanWinGogRegistryGames(ctx, programData);
+
+    // 6. Xbox / PC Game Pass GDK packages (`MicrosoftGame.config` + offline PNGs).
+    scanWinXboxGdkPackages(ctx);
+
+    {
+        std::lock_guard<std::mutex> lock(metaMtx_);
+        installDirsLower_.clear();
+        for (const auto& [id, dir] : ctx.installDirs) installDirsLower_[id] = toLowerWinPath(dir);
+        launchUris_ = std::move(ctx.launchUris);
+        launchExes_ = std::move(ctx.launchExes);
+        launchArgs_ = std::move(ctx.launchArgs);
+        xboxAumids_ = std::move(ctx.xboxAumids);
+    }
+
+    result.entries = std::move(ctx.entries);
+    return result;
+}
+
+std::vector<FoundApp> WinAppsPort::buildMergedCatalog(bool capToMaxApps) {
     const WinAppsSnapshot snapshot = collectSnapshot();
     const int64_t nowMs = steadyNowMs();
     const bool closingSteam = closingSteam_.load(std::memory_order_acquire) &&
                               nowMs < fastPollUntilMs_.load(std::memory_order_acquire);
-    std::vector<FoundApp> out;
+    std::vector<FoundApp> launchers;
     {
         std::lock_guard<std::mutex> lock(mtx_);
         const bool seed = !seeded_;
@@ -631,46 +789,79 @@ std::vector<FoundApp> WinAppsPort::list() {
                 closingSteam_.store(false, std::memory_order_release);
             }
         }
-        out = lastEval_.listed;
+        launchers = lastEval_.listed;
     }
-    if (discoverLocalGames_.load(std::memory_order_acquire)) {
-        const auto games = discoverWinSteamGames(resolveSteamDir());
-        for (const auto& g : games) {
-            if (out.size() + 1U >= MAX_APPS) break;
-            if (g.app.running) out.push_back(g.app);
+
+    if (!discoverLocalGames_.load(std::memory_order_acquire) || !libraryIndex_) {
+        sortLibraryApps(launchers);
+        return launchers;
+    }
+
+    // Share one cached LibraryIndexService snapshot between list() and library() without
+    // blocking ScreenWorker inside onPort(); background scan notifies onChanged_ when ready.
+    const auto libSnap = libraryIndex_->snapshot();
+    if (!libSnap || libSnap->catalogVersion == 0U) {
+        libraryIndex_->requestRefresh(/*immediate=*/true);
+    }
+    std::vector<FoundApp> games = libSnap ? libSnap->apps : std::vector<FoundApp>{};
+
+    if (!games.empty()) {
+        const uint64_t runningRegId = readSteamRunningAppIdReg();
+        const std::vector<RunningWinProc> procs = collectRunningWinGameProcs();
+        std::unordered_map<std::string, std::string> dirs;
+        {
+            std::lock_guard<std::mutex> lock(metaMtx_);
+            dirs = installDirsLower_;
         }
-        for (const auto& g : games) {
-            if (out.size() + 1U >= MAX_APPS) break;
-            if (!g.app.running) out.push_back(g.app);
+        for (FoundApp& g : games) {
+            bool running = (g.steamAppId && runningRegId != 0ULL && *g.steamAppId == runningRegId);
+            if (!running) {
+                if (const auto it = dirs.find(g.id); it != dirs.end() && !it->second.empty()) {
+                    for (const RunningWinProc& proc : procs) {
+                        if (proc.lowerPath.starts_with(it->second)) {
+                            running = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            g.running = running;
         }
     }
-    return out;
+
+    std::vector<FoundApp> merged = std::move(launchers);
+    merged.reserve(merged.size() + games.size());
+    for (FoundApp& g : games) merged.push_back(std::move(g));
+    sortLibraryApps(merged);
+
+    if (capToMaxApps && merged.size() + 1U > MAX_APPS) merged.resize(MAX_APPS - 1U);
+    return merged;
 }
 
-std::vector<FoundApp> WinAppsPort::library() {
-    std::vector<FoundApp> out = list();
-    if (!discoverLocalGames_.load(std::memory_order_acquire)) return out;
-    // Replace partial games slice with the complete discovered Steam catalog.
-    std::vector<FoundApp> launchers;
-    for (const FoundApp& a : out) {
-        if (a.category != "game") launchers.push_back(a);
-    }
-    for (auto& g : discoverWinSteamGames(resolveSteamDir())) launchers.push_back(std::move(g.app));
-    return launchers;
-}
+std::vector<FoundApp> WinAppsPort::list() { return buildMergedCatalog(/*capToMaxApps=*/true); }
+
+std::vector<FoundApp> WinAppsPort::library() { return buildMergedCatalog(/*capToMaxApps=*/false); }
 
 std::optional<AppArtFile> WinAppsPort::appArt(const std::string& id, std::string_view variant) {
-    const auto appId = parseSteamAppIdString(id);
-    if (!appId) return std::nullopt;
-    const auto artPath = findWinSteamArtPath(resolveSteamDir(), *appId, variant);
-    if (!artPath) return std::nullopt;
-    std::string bytes = readWinFileLimited(*artPath, size_t{8} * 1024U * 1024U);
-    if (bytes.empty()) return std::nullopt;
-    AppArtFile file;
-    file.contentType = (artPath->extension() == ".png") ? "image/png" : "image/jpeg";
-    file.etag = winFileEtag(*artPath);
-    file.bytes = std::move(bytes);
-    return file;
+    const ArtLookupResult res = lookupArt(id, variant, {});
+    if (res.status == ArtLookupStatus::Found) return res.file;
+    return std::nullopt;
+}
+
+ArtLookupResult WinAppsPort::lookupArt(const std::string& id, std::string_view variant,
+                                       std::string_view ifNoneMatch) {
+    if (!libraryIndex_) return {ArtLookupStatus::NotFound, std::nullopt, {}};
+    return libraryIndex_->getArt(id, variant, ifNoneMatch);
+}
+
+uint64_t WinAppsPort::catalogVersion() const {
+    if (!libraryIndex_) return 0;
+    const auto snap = libraryIndex_->snapshot();
+    return snap ? snap->catalogVersion : 0U;
+}
+
+void WinAppsPort::requestLibraryRefresh(bool immediate) {
+    if (libraryIndex_) libraryIndex_->requestRefresh(immediate);
 }
 
 void WinAppsPort::setChangeCallback(std::function<void()> changed) {
@@ -942,6 +1133,40 @@ std::optional<int64_t> WinAppsPort::start(const std::string& id) {
         if (tryLaunchProcess(resolvePlayniteExe(), PLAYNITE_LAUNCH_ARGS, err)) return std::nullopt;
         return static_cast<int64_t>(err);
     }
+
+    std::string uri;
+    std::string aumid;
+    std::string exe;
+    std::string args;
+    {
+        std::lock_guard<std::mutex> lock(metaMtx_);
+        if (const auto it = launchUris_.find(id); it != launchUris_.end()) uri = it->second;
+        if (const auto it = xboxAumids_.find(id); it != xboxAumids_.end()) aumid = it->second;
+        if (const auto it = launchExes_.find(id); it != launchExes_.end()) exe = it->second;
+        if (const auto it = launchArgs_.find(id); it != launchArgs_.end()) args = it->second;
+    }
+    if (!uri.empty()) {
+        if (tryOpenShellUri(utf8ToWide(uri).c_str(), err)) {
+            armFastPoll(false);
+            return std::nullopt;
+        }
+        return static_cast<int64_t>(err);
+    }
+    if (!aumid.empty()) {
+        const std::wstring shellTarget = utf8ToWide("shell:AppsFolder\\" + aumid);
+        if (tryOpenShellUri(shellTarget.c_str(), err)) {
+            armFastPoll(false);
+            return std::nullopt;
+        }
+        return static_cast<int64_t>(err);
+    }
+    if (!exe.empty()) {
+        if (tryLaunchProcess(exe, args, err)) {
+            armFastPoll(false);
+            return std::nullopt;
+        }
+        return static_cast<int64_t>(err);
+    }
     return static_cast<int64_t>(ERROR_FILE_NOT_FOUND);
 }
 
@@ -993,40 +1218,37 @@ AppCloseAttempt WinAppsPort::askToClose(const std::string& id, bool force) {
     if (isAppIdDenylisted(id) || id == DESKTOP_APP_ID) return AppCloseAttempt::Refused;
     DWORD err = 0;
 
-    if (const auto steamId = parseSteamAppIdString(id)) {
-        const auto games = discoverWinSteamGames(resolveSteamDir());
-        for (const auto& g : games) {
-            if (!g.app.steamAppId || *g.app.steamAppId != *steamId) continue;
-            const std::vector<DWORD> pids = findWinGamePidsUnderDir(g.commonDirLower);
-            if (pids.empty()) return AppCloseAttempt::AlreadyStopped;
-            bool acted = false;
-            if (!force) {
-                for (const DWORD pid : pids) {
-                    EnumWindows(
-                        [](HWND hwnd, LPARAM lp) -> BOOL {
-                            DWORD wpid = 0;
-                            GetWindowThreadProcessId(hwnd, &wpid);
-                            if (wpid == static_cast<DWORD>(lp) && IsWindowVisible(hwnd) != 0) {
-                                PostMessageW(hwnd, WM_CLOSE, 0, 0);
-                            }
-                            return TRUE;
-                        },
-                        static_cast<LPARAM>(pid));
-                    acted = true;
-                }
-            } else {
-                for (const DWORD pid : pids) {
-                    HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
-                    if (h != nullptr) {
-                        if (TerminateProcess(h, 1) != 0) acted = true;
-                        CloseHandle(h);
-                    }
+    if (id != STEAM_APP_ID && id != PLAYNITE_APP_ID) {
+        std::string dirLower;
+        {
+            std::lock_guard<std::mutex> lock(metaMtx_);
+            if (const auto it = installDirsLower_.find(id); it != installDirsLower_.end()) {
+                dirLower = it->second;
+            }
+        }
+        if (dirLower.empty()) {
+            return parseSteamAppIdString(id).has_value() ? AppCloseAttempt::AlreadyStopped
+                                                         : AppCloseAttempt::Refused;
+        }
+        const std::vector<DWORD> pids = findWinGamePidsUnderDir(dirLower);
+        if (pids.empty()) return AppCloseAttempt::AlreadyStopped;
+        bool acted = false;
+        if (!force) {
+            for (const DWORD pid : pids) {
+                EnumWindows(closePidWindowProc, static_cast<LPARAM>(pid));
+                acted = true;
+            }
+        } else {
+            for (const DWORD pid : pids) {
+                HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+                if (h != nullptr) {
+                    if (TerminateProcess(h, 1) != 0) acted = true;
+                    CloseHandle(h);
                 }
             }
-            armFastPoll(false);
-            return acted ? AppCloseAttempt::Requested : AppCloseAttempt::Refused;
         }
-        return AppCloseAttempt::AlreadyStopped;
+        armFastPoll(false);
+        return acted ? AppCloseAttempt::Requested : AppCloseAttempt::Refused;
     }
 
     if (id == STEAM_APP_ID) {

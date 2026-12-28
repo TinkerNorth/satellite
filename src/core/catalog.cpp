@@ -483,6 +483,39 @@ std::string buildHostBlockJson(const CatalogBackendTraits& traits, bool backendA
         }
         j["screen"]["displays"] = std::move(displays);
 
+        JsonOut codecs = JsonOut::array();
+        JsonOut encoders = JsonOut::array();
+        bool chroma444 = false;
+        bool pyrowave = false;
+        for (const screen::HostEncoder& enc : sc.encoders) {
+            const char* name = screen::videoCodecName(enc.codec);
+            if (name != nullptr && name[0] != '\0') {
+                const bool seen = std::any_of(codecs.begin(), codecs.end(), [&](const JsonOut& c) {
+                    return c.is_string() && c.get_ref<const std::string&>() == name;
+                });
+                if (!seen) codecs.push_back(name);
+            }
+            JsonOut encObj;
+            encObj["codec"] = name != nullptr ? name : "";
+            encObj["maxWidth"] = enc.maxWidth;
+            encObj["maxHeight"] = enc.maxHeight;
+            encObj["hdr10"] = enc.hdr10;
+            encObj["chroma444"] = enc.chroma444;
+            encoders.push_back(std::move(encObj));
+            if (enc.chroma444) chroma444 = true;
+            if (enc.codec == screen::VideoCodec::PyroWave) pyrowave = true;
+        }
+        j["screen"]["codecs"] = std::move(codecs);
+        j["screen"]["encoders"] = std::move(encoders);
+        j["screen"]["chroma444"] = chroma444;
+        j["screen"]["pyrowave"] = pyrowave;
+        j["screen"]["virtualDisplayMaxWidth"] = sc.virtualDisplayMaxWidth;
+        j["screen"]["virtualDisplayMaxHeight"] = sc.virtualDisplayMaxHeight;
+        j["screen"]["virtualDisplayMaxRefreshHz"] = sc.virtualDisplayMaxRefreshHz;
+        j["screen"]["physicalMaxRefreshHz"] = sc.physicalMaxRefreshHz;
+        j["screen"]["liveReconfigureSupported"] = sc.liveReconfigureSupported;
+        j["screen"]["pacingModes"] = JsonOut::array({"lowest_latency", "balanced", "smooth"});
+
         const HostSoundCapabilities& ac = mediaCaps->sound;
         j["sound"]["strategyConfigured"] = screen::soundStrategyName(ac.strategyConfigured);
         j["sound"]["strategyActive"] = screen::soundStrategyName(ac.strategyActive);

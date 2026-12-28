@@ -129,7 +129,8 @@ LinuxPictureDecision LinuxPicturePort::probeInternal() const {
             if (out.support.screen.width == 0U) out.support.screen.width = 1920U;
             if (out.support.screen.height == 0U) out.support.screen.height = 1080U;
             if (out.support.screen.refreshHz == 0U) {
-                out.support.screen.refreshHz = std::min(vdDec.maxRefreshHz, 120U);
+                out.support.screen.refreshHz =
+                    vdDec.maxRefreshHz > 0U ? std::min(vdDec.maxRefreshHz, 240U) : 60U;
             }
         }
     }
@@ -230,8 +231,10 @@ PictureStartResult LinuxPicturePort::start(const PictureStart& what, IPictureSin
     blocked_.store(false, std::memory_order_release);
     captureFailed_.store(false, std::memory_order_release);
     captureErrorCode_.store(0, std::memory_order_relaxed);
-    activeHdr10_ =
-        what.video.hdr10 && what.video.codec == VideoCodec::Hevc && what.hdrMode != HdrMode::Sdr;
+    activeHdr10_ = activeEncoder_->isHdr10Active() && what.video.hdr10 &&
+                   (what.video.codec == VideoCodec::Hevc || what.video.codec == VideoCodec::Av1) &&
+                   what.hdrMode != HdrMode::Sdr;
+    activeStart_ = what;
     usingVirtualDisplay_ = false;
     blankPhysicalRequested_ = what.blankPhysicalMonitors;
     blankPhysicalSupported_ = topology_ && topology_->supportsBlankingPhysical();
@@ -243,6 +246,7 @@ PictureStartResult LinuxPicturePort::start(const PictureStart& what, IPictureSin
     }
     writeSlot_ = 0U;
     readSlot_ = 2U;
+    hasReadFrame_ = false;
     readySlot_.store(1U, std::memory_order_release);
 
     // Resolve and optionally start a compositor virtual output (KWin / Mutter /
@@ -256,17 +260,27 @@ PictureStartResult LinuxPicturePort::start(const PictureStart& what, IPictureSin
     uint32_t directPipeWireNodeId = 0U;
     std::string targetOutputName;
     if (wantVirtual && vdisplay_) {
+        uint32_t encMaxW = 0U;
+        uint32_t encMaxH = 0U;
+        const size_t encN =
+            std::min<size_t>(dec.support.screen.encoderCount, dec.support.screen.encoders.size());
+        for (size_t i = 0U; i < encN; ++i) {
+            encMaxW = std::max(encMaxW, dec.support.screen.encoders[i].maxWidth);
+            encMaxH = std::max(encMaxH, dec.support.screen.encoders[i].maxHeight);
+        }
         VirtualDisplayModeRequest mreq;
         mreq.platform = HostPlatform::Linux;
         mreq.driverId = vdDec.driverId;
         mreq.viewerDisplayWidth = what.video.width;
         mreq.viewerDisplayHeight = what.video.height;
         mreq.viewerDisplayRefreshHz = what.video.fps;
-        mreq.viewerCodecMaxWidth = what.video.width;
-        mreq.viewerCodecMaxHeight = what.video.height;
-        mreq.viewerCodecMaxFps = what.video.fps;
-        mreq.hostEncoderMaxWidth = 4096U;
-        mreq.hostEncoderMaxHeight = 2160U;
+        mreq.viewerCodecMaxWidth = std::max(what.video.width, 3840U);
+        mreq.viewerCodecMaxHeight = std::max(what.video.height, 2160U);
+        mreq.viewerCodecMaxFps = std::max(what.video.fps, 240U);
+        mreq.hostEncoderMaxWidth =
+            encMaxW >= 2U ? std::min<uint32_t>(encMaxW, 7680U) : std::max(what.video.width, 4096U);
+        mreq.hostEncoderMaxHeight =
+            encMaxH >= 2U ? std::min<uint32_t>(encMaxH, 4320U) : std::max(what.video.height, 2160U);
         mreq.hostEncoderMaxFps = vdDec.maxRefreshHz > 0U ? vdDec.maxRefreshHz : 60U;
         mreq.refreshMultiplier = what.refreshMultiplier;
         mreq.hdr10Requested = activeHdr10_;
@@ -444,6 +458,77 @@ PictureStartResult LinuxPicturePort::start(const PictureStart& what, IPictureSin
     return res;
 }
 
+PictureStartResult LinuxPicturePort::reconfigure(const PictureStart& next, IPictureSink& sink) {
+    // Keep capture + virtual display mounted when only encoder/HDR/fps parameters change
+    // on the same virtual display geometry (or same physical display).
+    const LinuxVirtualDisplayDecision vdDec =
+        vdisplay_ ? vdisplay_->probeDecision(next.clientIdentitySlot)
+                  : LinuxVirtualDisplayDecision{};
+    const bool nextWantsVirtual =
+        next.displayStrategy == DisplayStrategy::VirtualCapture ||
+        (next.displayStrategy == DisplayStrategy::Auto && vdDec.available);
+    const bool strategyKept = (nextWantsVirtual == usingVirtualDisplay_);
+    const bool physicalTargetUnchanged =
+        usingVirtualDisplay_ || (next.physicalDisplayId == activeStart_.physicalDisplayId);
+    const bool virtualGeometryUnchanged =
+        !usingVirtualDisplay_ || (next.video.width == activeStart_.video.width &&
+                                  next.video.height == activeStart_.video.height &&
+                                  next.video.fps == activeStart_.video.fps &&
+                                  next.refreshMultiplier == activeStart_.refreshMultiplier &&
+                                  next.video.hdr10 == activeStart_.video.hdr10);
+    if (activeCapture_ == nullptr || !activeEncoder_ || !encodeThread_.joinable() ||
+        !strategyKept || !physicalTargetUnchanged || !virtualGeometryUnchanged) {
+        stop();
+        return start(next, sink);
+    }
+
+    const bool prevSupportsDmaBuf = activeEncoder_->supportsDmaBuf();
+
+    stopping_.store(true, std::memory_order_release);
+    wake_.notify();
+    if (encodeThread_.joinable()) encodeThread_.join();
+
+    if (activeEncoder_) {
+        activeEncoder_->stop();
+        activeEncoder_.reset();
+    }
+
+    const LinuxPictureDecision dec = probeInternal();
+    const std::string captureNode = detectConnectedDrmRenderNode();
+    const LinuxEncoderInventory inv = probeEncoders(captureNode);
+    PictureStartResult res;
+    activeEncoder_ =
+        createEncoderCascade(inv, next, dec.support.screen.width, dec.support.screen.height, res);
+    if (!activeEncoder_) {
+        stop();
+        res.started = false;
+        res.stage = PictureStage::Encode;
+        return res;
+    }
+
+    // If the encoder changed DMA-BUF capability (e.g. hardware <-> OpenH264), rebuild capture
+    // so PipeWire/Wayland negotiates matching buffer memory and slots_ never hold stale fds.
+    if (activeEncoder_->supportsDmaBuf() != prevSupportsDmaBuf) {
+        stop();
+        return start(next, sink);
+    }
+
+    // Zero one-way HDR10 latch: explicitly verify the active encoder actually supports HDR10
+    // (never claim HDR10 on an 8-bit OpenH264 fallback) and reset from the new PictureStart.
+    activeHdr10_ = activeEncoder_->isHdr10Active() && next.video.hdr10 &&
+                   (next.video.codec == VideoCodec::Hevc || next.video.codec == VideoCodec::Av1) &&
+                   next.hdrMode != HdrMode::Sdr;
+    if (usingVirtualDisplay_ && vdisplay_ && !vdisplay_->currentState().hdr10) {
+        activeHdr10_ = false;
+    }
+    activeStart_ = next;
+    stopping_.store(false, std::memory_order_release);
+    encodeThread_ = std::thread([this, &sink] { runPipeline(sink); });
+    res.started = true;
+    res.reason = PictureReason::None;
+    return res;
+}
+
 void LinuxPicturePort::FrameSlot::releaseDmaBuf() noexcept {
     frame.releaseBuffer();
     if (!frame.isDmaBuf) return;
@@ -460,13 +545,13 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
     const HotThreadPriority hotPriority(L"Games");
     using Clock = std::chrono::steady_clock;
     bool lastBlocked = false;
-    bool hasReadFrame = false;
     uint64_t virtualFramesDelivered = 0ULL;
     bool blankAttempted = false;
 
     while (!stopping_.load(std::memory_order_acquire)) {
         if (captureFailed_.load(std::memory_order_acquire)) {
             slots_[readSlot_].releaseDmaBuf();
+            hasReadFrame_ = false;
             sink.onFailed(PictureStage::Capture, captureErrorCode_.load(std::memory_order_relaxed));
             return;
         }
@@ -479,7 +564,7 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
 
         const uint32_t readyState = readySlot_.load(std::memory_order_acquire);
         const bool fresh = (readyState & SLOT_FRESH_BIT) != 0U;
-        const bool havePicture = hasReadFrame || ((readyState & SLOT_POPULATED_BIT) != 0U);
+        const bool havePicture = hasReadFrame_ || ((readyState & SLOT_POPULATED_BIT) != 0U);
 
         if (blocked || !havePicture) {
             wake_.wait(std::nullopt);
@@ -500,7 +585,7 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
         if ((readySlot_.load(std::memory_order_acquire) & SLOT_FRESH_BIT) != 0U) {
             const uint32_t prev = readySlot_.exchange(readSlot_, std::memory_order_acq_rel);
             readSlot_ = prev & SLOT_INDEX_MASK;
-            hasReadFrame = true;
+            hasReadFrame_ = true;
         }
 
         FrameSlot& current = slots_[readSlot_];
@@ -573,7 +658,9 @@ void LinuxPicturePort::runPipeline(IPictureSink& sink) {
             return;
         }
     }
-    slots_[readSlot_].releaseDmaBuf();
+    // Note: keep slots_[readSlot_] intact when stopping for in-place reconfigure so a static
+    // desktop can immediately answer the opening keyframe without waiting for a new capture;
+    // stop() releases all three slots unconditionally after joining encodeThread_.
 }
 
 void LinuxPicturePort::stop() {
@@ -586,6 +673,7 @@ void LinuxPicturePort::stop() {
     if (encodeThread_.joinable()) encodeThread_.join();
     // 3. Release all held DMA-BUF fds and buffer return tokens while returners
     //    are still alive (avoids dangling PwBufferReturner / SlotReturner UAF).
+    hasReadFrame_ = false;
     for (FrameSlot& slot : slots_) {
         slot.releaseDmaBuf();
         slot.frame = {};

@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
-// Linux app launcher and /proc + X11 window watcher (IAppsPort): Desktop + Steam
-// Big Picture across native Steam, Flatpak, Snap, and SteamOS/Gamescope. Scrubs
-// AppImage LD_LIBRARY_PATH / APPDIR before spawning, closes gracefully via
-// steam://close/bigpicture + verified SIGTERM, and supports explicit force close
-// (flatpak kill / verified SIGKILL guarded by PID, start time, and OS-shell denylist).
+// Linux app launcher, multi-launcher offline library scanner (Steam, Heroic,
+// Lutris SQLite/YAML, XDG .desktop games), and /proc + X11 window watcher
+// (IAppsPort). Backed by LibraryIndexService (ThreadRole::Background, 5 s
+// debounce, 32 MiB LRU art cache) so list() and library() share one cached
+// scan without duplicating disk I/O.
 #pragma once
 
 #include "core/screen/apps_port.h"
+#include "core/screen/library_index.h"
 #include "core/screen/linux_apps_policy.h"
 #include "net/timed_wake.h"
 
@@ -16,11 +17,13 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace satellite::screen::linuxos {
@@ -41,6 +44,10 @@ class LinuxAppsPort final : public IAppsPort {
     std::vector<FoundApp> list() override;
     std::vector<FoundApp> library() override;
     std::optional<AppArtFile> appArt(const std::string& id, std::string_view variant) override;
+    ArtLookupResult lookupArt(const std::string& id, std::string_view variant,
+                              std::string_view ifNoneMatch = {}) override;
+    uint64_t catalogVersion() const override;
+    void requestLibraryRefresh(bool immediate = false) override;
     std::optional<int64_t> start(const std::string& id) override;
     void bringForward(const std::string& id) override;
     AppCloseAttempt askToClose(const std::string& id, bool force) override;
@@ -51,6 +58,8 @@ class LinuxAppsPort final : public IAppsPort {
     LinuxSteamPlan discoverSteam() const;
     std::vector<LinuxProcEntry> scanProc() const;
     LinuxSteamRuntimeSnapshot scanRuntime() const;
+    LibraryScanResult scanLocalGamesCatalog();
+    std::vector<FoundApp> buildMergedCatalog(bool capToMaxApps);
     std::optional<int64_t> spawnCommand(const LinuxCommand& cmd) const;
     bool waitForExit(std::chrono::milliseconds timeout);
     void armFastPoll();
@@ -60,6 +69,12 @@ class LinuxAppsPort final : public IAppsPort {
 
     std::mutex cbMtx_;
     std::function<void()> changed_;
+
+    mutable std::mutex metaMtx_;
+    std::unordered_map<std::string, std::string> installDirs_;
+    std::unordered_map<std::string, LinuxCommand> launchCmds_;
+
+    std::unique_ptr<LibraryIndexService> libraryIndex_;
 
     mutable std::mutex spawnedMtx_;
     mutable std::vector<pid_t> spawnedPids_;

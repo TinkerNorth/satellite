@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/screen/shard_plan.h"
+#include "core/screen/stream_params.h"
 
 #include <array>
 #include <cstddef>
@@ -68,6 +69,11 @@ class BitrateController {
     void onPathReset() noexcept;
 
     uint64_t bitsPerSecond() const noexcept { return bitsPerSecond_; }
+    uint64_t capBps() const noexcept { return limits_.capBps; }
+    // Lock-free Fast Path 1 live update: 0 clears back to the stream's Auto cap.
+    void setUserCapBps(uint64_t userCapBps) noexcept;
+    void setPacingMode(PacingMode mode) noexcept { pacingMode_ = mode; }
+    PacingMode pacingMode() const noexcept { return pacingMode_; }
     // Whether the path showed a queue a moment ago: loss that comes with one is the
     // path's queue overflowing, which parity cannot repair. It ends by itself, because
     // the frame that would show the queue gone may need the parity to complete.
@@ -94,8 +100,11 @@ class BitrateController {
     void climbByFlight(uint32_t flightUs, std::optional<uint64_t> frameCapacityBps,
                        uint64_t nowUs) noexcept;
     uint64_t climbCap(uint64_t nowUs) const noexcept;
+    uint64_t climbLimitOfCapacityPercent() const noexcept;
 
     BitrateLimits limits_;
+    uint64_t defaultCapBps_;
+    PacingMode pacingMode_ = PacingMode::Balanced;
     uint64_t bitsPerSecond_;
     uint64_t beforeHoldBps_ = 0;
     uint64_t beforeCutBps_ = 0; // before cuts the rate has not returned from yet

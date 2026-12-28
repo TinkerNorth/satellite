@@ -432,17 +432,23 @@ bool GameStreamSatelliteAdapter::start(uint16_t httpPort, bool allowDoubleRefres
 }
 
 void GameStreamSatelliteAdapter::stop() {
-    streamingReady_.store(false, std::memory_order_seq_cst);
-    activeAppId_.store(0U, std::memory_order_release);
     const bool wasRunning = host_.isEnabled();
     // Perform all host/media teardown and thread joins strictly outside stateMutex_.
+    // Stopping the host first joins HTTP/HTTPS/RTSP threads and tears down any
+    // active session before stopping external media, preventing a concurrent
+    // RTSP PLAY from re-enabling streamingReady_ after drain.
     host_.setEnabled(false);
     host_.stop();
+    stopMediaCapture();
+    pendingHdrPush_.store(0U, std::memory_order_release);
+    lastHdrEnabled_.store(false, std::memory_order_release);
+    externalMediaStarted_.store(false, std::memory_order_release);
+    activeAppId_.store(0U, std::memory_order_release);
     if (screen_ != nullptr) { screen_->stopExternalMedia(); }
     stopPlugWorker();
     releaseAllVirtualControllers();
     sessions_.gamepadBackend().releaseAllKeys();
-    mouseButtons_ = MouseButtons{};
+    mouseButtonsMask_.store(0U, std::memory_order_release);
     if (wasRunning) { note(LogLevel::INFO, "GameStream host stopped"); }
 }
 
@@ -549,7 +555,7 @@ GameStreamSatelliteAdapter::buildExternalRequestLocked(const LaunchRequest& laun
         req.video.width = rtsp->clientViewportWd > 0U ? rtsp->clientViewportWd : launch.width;
         req.video.height = rtsp->clientViewportHt > 0U ? rtsp->clientViewportHt : launch.height;
         req.video.fps = rtsp->maxFps > 0U ? rtsp->maxFps : launch.fps;
-        req.video.hdr10 = (rtsp->dynamicRangeMode != 0U) || launch.hdrMode;
+        req.video.hdr10 = (rtsp->dynamicRangeMode != 0U);
         req.video.bitDepth = req.video.hdr10 ? 10U : 8U;
         req.video.chroma = (rtsp->chromaSamplingType != 0U) ? screen::ChromaSubsampling::Yuv444
                                                             : screen::ChromaSubsampling::Yuv420;
@@ -593,9 +599,36 @@ GameStreamSatelliteAdapter::buildExternalRequestLocked(const LaunchRequest& laun
 }
 
 bool GameStreamSatelliteAdapter::startSession(const LaunchRequest& request) {
-    // Stop any previous capture before preparing the new session. Capture/audio
-    // starts only after RTSP PLAY finishes configuring VideoSender & AudioSender.
-    streamingReady_.store(false, std::memory_order_seq_cst);
+    // On /resume while external media is already active, keep the virtual display and app
+    // alive and reconfigure via ScreenService::updateExternalMedia() rather than tearing down.
+    const bool resumingLive = request.resume &&
+                              externalMediaStarted_.load(std::memory_order_acquire) &&
+                              activeAppId_.load(std::memory_order_acquire) != 0U;
+    stopMediaCapture();
+    if (resumingLive) {
+        const uint32_t effectiveAppId =
+            request.appId != 0U ? request.appId : activeAppId_.load(std::memory_order_acquire);
+        const std::string appIdStr = resolveAppIdString(effectiveAppId);
+        screen::ExternalMediaRequest extReq;
+        {
+            std::lock_guard<TrackedMutex> lock(stateMutex_);
+            activeLaunch_ = request;
+            activeLaunch_.appId = effectiveAppId;
+            // Clear stale prior RTSP params so /resume query parameters (mode=, hdrMode=)
+            // take effect cleanly until the new RTSP ANNOUNCE arrives.
+            hasRtspParams_ = false;
+            activeRtsp_ = RtspSessionParams{};
+            if (request.fps > 0U) { activeFps_.store(request.fps, std::memory_order_release); }
+            extReq = buildExternalRequestLocked(activeLaunch_, nullptr, appIdStr);
+            extReq.launchApp = false;
+        }
+        if (screen_ != nullptr) { (void)screen_->updateExternalMedia(extReq); }
+        return true;
+    }
+
+    externalMediaStarted_.store(false, std::memory_order_release);
+    pendingHdrPush_.store(0U, std::memory_order_release);
+    lastHdrEnabled_.store(false, std::memory_order_release);
     if (screen_ != nullptr) { screen_->stopExternalMedia(); }
 
     const std::string appIdStr = resolveAppIdString(request.appId);
@@ -613,16 +646,42 @@ bool GameStreamSatelliteAdapter::startSession(const LaunchRequest& request) {
 }
 
 bool GameStreamSatelliteAdapter::applyStreamParams(const RtspSessionParams& params) {
-    std::lock_guard<TrackedMutex> lock(stateMutex_);
-    activeRtsp_ = params;
-    hasRtspParams_ = true;
-    if (params.maxFps > 0U) { activeFps_.store(params.maxFps, std::memory_order_release); }
+    {
+        std::lock_guard<TrackedMutex> lock(stateMutex_);
+        activeRtsp_ = params;
+        hasRtspParams_ = true;
+        if (params.maxFps > 0U) { activeFps_.store(params.maxFps, std::memory_order_release); }
+    }
+    if (screen_ != nullptr && externalMediaStarted_.load(std::memory_order_acquire) &&
+        params.configuredBitrateKbps > 0U) {
+        screen_->setExternalTargetBitrateBps(uint64_t{params.configuredBitrateKbps} * 1000ULL);
+    }
     return true;
 }
 
 void GameStreamSatelliteAdapter::stopMediaCapture() {
     streamingReady_.store(false, std::memory_order_seq_cst);
-    if (screen_ != nullptr) { screen_->stopExternalMedia(); }
+    while (mediaCallbackInFlight_.load(std::memory_order_seq_cst) != 0U) {
+        std::this_thread::yield();
+    }
+}
+
+void GameStreamSatelliteAdapter::emitHdrModePacket(uint8_t hdrPush) noexcept {
+    if (hdrPush == 1U) {
+        HdrMetadata meta;
+        meta.maxDisplayLuminance = 1000U;
+        meta.minDisplayLuminance = 50U;
+        meta.maxContentLightLevel = 1000U;
+        meta.maxFrameAverageLightLevel = 400U;
+        (void)host_.pushHdrMode(true, meta);
+    } else if (hdrPush == 2U) {
+        // Zero one-way HDR10 latch: explicitly signal SDR transition over ENet control channel.
+        (void)host_.pushHdrMode(false, HdrMetadata{});
+    }
+}
+
+void GameStreamSatelliteAdapter::flushPendingHdrPush() noexcept {
+    emitHdrModePacket(pendingHdrPush_.exchange(0U, std::memory_order_acq_rel));
 }
 
 bool GameStreamSatelliteAdapter::beginStreaming(const RtspSessionParams& params) {
@@ -640,26 +699,34 @@ bool GameStreamSatelliteAdapter::beginStreaming(const RtspSessionParams& params)
     }
     lastVideoPingPollMs_.store(0, std::memory_order_relaxed);
     lastAudioPingPollMs_.store(0, std::memory_order_relaxed);
-    if (hdrEnabled) {
-        HdrMetadata meta;
-        meta.maxDisplayLuminance = 1000U;
-        meta.minDisplayLuminance = 50U;
-        meta.maxContentLightLevel = 1000U;
-        meta.maxFrameAverageLightLevel = 400U;
-        (void)host_.pushHdrMode(true, meta);
-    }
+    const bool prevHdr = lastHdrEnabled_.exchange(hdrEnabled, std::memory_order_acq_rel);
+    const uint8_t desiredPush = hdrEnabled ? 1U : (prevHdr ? 2U : 0U);
+    pendingHdrPush_.store(desiredPush, std::memory_order_release);
     streamingReady_.store(true, std::memory_order_seq_cst);
-    if (screen_ != nullptr) { return screen_->startExternalMedia(extReq, this); }
+    if (screen_ != nullptr) {
+        if (externalMediaStarted_.load(std::memory_order_acquire)) {
+            if (screen_->updateExternalMedia(extReq)) { return true; }
+        }
+        const bool started = screen_->startExternalMedia(extReq, this);
+        externalMediaStarted_.store(started, std::memory_order_release);
+        return started;
+    }
+    flushPendingHdrPush();
     return true;
 }
 
 void GameStreamSatelliteAdapter::stopSession() {
-    streamingReady_.store(false, std::memory_order_seq_cst);
+    stopMediaCapture();
+    pendingHdrPush_.store(0U, std::memory_order_release);
+    if (lastHdrEnabled_.exchange(false, std::memory_order_acq_rel)) {
+        (void)host_.pushHdrMode(false, HdrMetadata{});
+    }
+    externalMediaStarted_.store(false, std::memory_order_release);
     activeAppId_.store(0U, std::memory_order_release);
     if (screen_ != nullptr) { screen_->stopExternalMedia(); }
     releaseAllVirtualControllers();
     sessions_.gamepadBackend().releaseAllKeys();
-    mouseButtons_ = MouseButtons{};
+    mouseButtonsMask_.store(0U, std::memory_order_release);
 }
 
 uint32_t GameStreamSatelliteAdapter::currentAppId() const {
@@ -696,19 +763,31 @@ void GameStreamSatelliteAdapter::onVideoFeedback(const VideoFeedbackEvent& event
 void GameStreamSatelliteAdapter::onExternalVideoFrame(
     const screen::EncodedPicture& picture) noexcept {
     if (!streamingReady_.load(std::memory_order_acquire) || picture.annexB.empty()) { return; }
-    if (shouldPollPeerPing(host_.videoSender().hasPeer(), lastVideoPingPollMs_)) {
-        (void)host_.videoSender().pollClientPing();
+    mediaCallbackInFlight_.fetch_add(1U, std::memory_order_seq_cst);
+    if (streamingReady_.load(std::memory_order_seq_cst)) {
+        if (shouldPollPeerPing(host_.videoSender().hasPeer(), lastVideoPingPollMs_)) {
+            (void)host_.videoSender().pollClientPing();
+        }
+
+        const uint64_t seq = videoFrameCounter_.fetch_add(1U, std::memory_order_relaxed);
+        const uint32_t fps = std::max<uint32_t>(activeFps_.load(std::memory_order_relaxed), 1U);
+        const auto rtpTs = static_cast<uint32_t>((seq * 90000ULL) / fps);
+        const uint64_t latencyUs = uint64_t{picture.captureWaitUs} + uint64_t{picture.encodeUs};
+        const uint16_t latencyTenthsMs =
+            static_cast<uint16_t>(std::min<uint64_t>(latencyUs / 100ULL, 65535ULL));
+
+        const uint8_t desiredPush = pendingHdrPush_.load(std::memory_order_acquire);
+        if (picture.refFrame == 0U && desiredPush != 0U && picture.hdr10 == (desiredPush == 1U)) {
+            uint8_t expected = desiredPush;
+            if (pendingHdrPush_.compare_exchange_strong(expected, 0U, std::memory_order_acq_rel,
+                                                        std::memory_order_acquire)) {
+                emitHdrModePacket(desiredPush);
+            }
+        }
+        (void)host_.sendVideoFrame(picture.frame, rtpTs, picture.annexB.data(),
+                                   picture.annexB.size(), picture.refFrame == 0U, latencyTenthsMs);
     }
-
-    const uint64_t seq = videoFrameCounter_.fetch_add(1U, std::memory_order_relaxed);
-    const uint32_t fps = std::max<uint32_t>(activeFps_.load(std::memory_order_relaxed), 1U);
-    const auto rtpTs = static_cast<uint32_t>((seq * 90000ULL) / fps);
-    const uint64_t latencyUs = uint64_t{picture.captureWaitUs} + uint64_t{picture.encodeUs};
-    const uint16_t latencyTenthsMs =
-        static_cast<uint16_t>(std::min<uint64_t>(latencyUs / 100ULL, 65535ULL));
-
-    (void)host_.sendVideoFrame(picture.frame, rtpTs, picture.annexB.data(), picture.annexB.size(),
-                               picture.refFrame == 0U, latencyTenthsMs);
+    mediaCallbackInFlight_.fetch_sub(1U, std::memory_order_seq_cst);
 }
 
 void GameStreamSatelliteAdapter::onExternalAudioPcm5ms(const float* interleavedPcm,
@@ -717,10 +796,14 @@ void GameStreamSatelliteAdapter::onExternalAudioPcm5ms(const float* interleavedP
         totalSamples == 0U) {
         return;
     }
-    if (shouldPollPeerPing(host_.audioSender().hasPeer(), lastAudioPingPollMs_)) {
-        (void)host_.audioSender().pollClientPing();
+    mediaCallbackInFlight_.fetch_add(1U, std::memory_order_seq_cst);
+    if (streamingReady_.load(std::memory_order_seq_cst)) {
+        if (shouldPollPeerPing(host_.audioSender().hasPeer(), lastAudioPingPollMs_)) {
+            (void)host_.audioSender().pollClientPing();
+        }
+        (void)host_.sendAudioPcm5ms(interleavedPcm, totalSamples);
     }
-    (void)host_.sendAudioPcm5ms(interleavedPcm, totalSamples);
+    mediaCallbackInFlight_.fetch_sub(1U, std::memory_order_seq_cst);
 }
 
 // ── Virtual controller plug worker & backend feedback thunks ─────────────────
@@ -970,8 +1053,20 @@ void GameStreamSatelliteAdapter::onUtf8Text(const Utf8TextEvent& event) noexcept
     (void)sessions_.gamepadBackend().submitText(std::string_view(event.bytes.data(), event.length));
 }
 
+MouseButtons GameStreamSatelliteAdapter::mouseButtonsSnapshot() const noexcept {
+    const uint8_t mask = mouseButtonsMask_.load(std::memory_order_acquire);
+    MouseButtons buttons{};
+    buttons.left = (mask & 0x01U) != 0U;
+    buttons.middle = (mask & 0x02U) != 0U;
+    buttons.right = (mask & 0x04U) != 0U;
+    buttons.back = (mask & 0x08U) != 0U;
+    buttons.forward = (mask & 0x10U) != 0U;
+    return buttons;
+}
+
 void GameStreamSatelliteAdapter::onRelativeMouse(const RelativeMouseEvent& event) noexcept {
-    (void)sessions_.gamepadBackend().submitRelativeMouseEx(event.dx, event.dy, mouseButtons_, 0, 0);
+    (void)sessions_.gamepadBackend().submitRelativeMouseEx(event.dx, event.dy,
+                                                           mouseButtonsSnapshot(), 0, 0);
 }
 
 void GameStreamSatelliteAdapter::onAbsoluteMouse(const AbsoluteMouseEvent& event) noexcept {
@@ -981,37 +1076,44 @@ void GameStreamSatelliteAdapter::onAbsoluteMouse(const AbsoluteMouseEvent& event
     const uint16_t yNorm = clampNormalizedU16(static_cast<float>(event.y) / refH);
     const auto flags =
         static_cast<uint8_t>(POINTER_ABS_FLAG_HAS_MOVE | POINTER_ABS_FLAG_HAS_BUTTONS);
-    (void)sessions_.gamepadBackend().submitAbsolutePointer(xNorm, yNorm, mouseButtons_, flags, 0,
-                                                           0);
+    (void)sessions_.gamepadBackend().submitAbsolutePointer(xNorm, yNorm, mouseButtonsSnapshot(),
+                                                           flags, 0, 0);
 }
 
 void GameStreamSatelliteAdapter::onMouseButton(const MouseButtonEvent& event) noexcept {
+    uint8_t bit = 0U;
     switch (event.button) {
     case 1U:
-        mouseButtons_.left = event.down;
+        bit = 0x01U;
         break;
     case 2U:
-        mouseButtons_.middle = event.down;
+        bit = 0x02U;
         break;
     case 3U:
-        mouseButtons_.right = event.down;
+        bit = 0x04U;
         break;
     case 4U:
-        mouseButtons_.back = event.down;
+        bit = 0x08U;
         break;
     case 5U:
-        mouseButtons_.forward = event.down;
+        bit = 0x10U;
         break;
     default:
         return;
     }
-    (void)sessions_.gamepadBackend().submitRelativeMouseEx(0, 0, mouseButtons_, 0, 0);
+    if (event.down) {
+        mouseButtonsMask_.fetch_or(bit, std::memory_order_acq_rel);
+    } else {
+        mouseButtonsMask_.fetch_and(static_cast<uint8_t>(~bit), std::memory_order_acq_rel);
+    }
+    (void)sessions_.gamepadBackend().submitRelativeMouseEx(0, 0, mouseButtonsSnapshot(), 0, 0);
 }
 
 void GameStreamSatelliteAdapter::onMouseScroll(const MouseScrollEvent& event) noexcept {
     const int wheelV = event.horizontal ? 0 : static_cast<int>(event.delta);
     const int wheelH = event.horizontal ? static_cast<int>(event.delta) : 0;
-    (void)sessions_.gamepadBackend().submitRelativeMouseEx(0, 0, mouseButtons_, wheelV, wheelH);
+    (void)sessions_.gamepadBackend().submitRelativeMouseEx(0, 0, mouseButtonsSnapshot(), wheelV,
+                                                           wheelH);
 }
 
 void GameStreamSatelliteAdapter::onTouch(const TouchEvent& event) noexcept {

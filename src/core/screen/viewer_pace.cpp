@@ -11,6 +11,15 @@ constexpr uint32_t US_PER_DECODE_UNIT = 10;
 
 } // namespace
 
+void ViewerPace::setPacingMode(PacingMode mode) noexcept {
+    pacingMode_ = mode;
+    if (mode == PacingMode::LowestLatency && waitUs_ > FIRST_WAIT_US / 2 && !slowed_) {
+        waitUs_ = FIRST_WAIT_US / 2;
+    } else if (mode != PacingMode::LowestLatency && waitUs_ < FIRST_WAIT_US) {
+        waitUs_ = FIRST_WAIT_US;
+    }
+}
+
 void ViewerPace::turnBehind(uint64_t nowUs) noexcept {
     if (triedUs_ && nowUs - *triedUs_ < KEPT_US) waitUs_ = std::min(waitUs_ * 2, LONGEST_WAIT_US);
     triedUs_.reset();
@@ -19,7 +28,15 @@ void ViewerPace::turnBehind(uint64_t nowUs) noexcept {
 
 void ViewerPace::turnInTime(uint64_t nowUs) noexcept {
     inTimeUs_ = nowUs;
-    if (decodeUs_ != 0) intervalUs_ = std::max(streamUs_, decodeUs_ + decodeUs_ / 10);
+    if (decodeUs_ != 0) {
+        uint32_t margin = decodeUs_ / 10;
+        if (pacingMode_ == PacingMode::LowestLatency) {
+            margin = decodeUs_ / 20;
+        } else if (pacingMode_ == PacingMode::Smooth) {
+            margin = decodeUs_ / 5;
+        }
+        intervalUs_ = std::max(streamUs_, decodeUs_ + margin);
+    }
     if (intervalUs_ > streamUs_) {
         slowed_ = true;
     } else if (slowed_) {
@@ -35,7 +52,7 @@ void ViewerPace::passTime(uint64_t nowUs) noexcept {
     }
     if (triedUs_ && nowUs - *triedUs_ >= KEPT_US) {
         triedUs_.reset();
-        waitUs_ = FIRST_WAIT_US;
+        waitUs_ = pacingMode_ == PacingMode::LowestLatency ? FIRST_WAIT_US / 2 : FIRST_WAIT_US;
         slowed_ = false;
     }
 }

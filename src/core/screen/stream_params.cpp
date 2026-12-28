@@ -43,6 +43,26 @@ const HostEncoder* findEncoder(const HostScreen& host, VideoCodec codec, uint32_
     return it != encoders.end() ? &(*it) : nullptr;
 }
 
+std::optional<VideoCodec> toVideoCodec(CodecPreference pref) noexcept {
+    switch (pref) {
+    case CodecPreference::Auto:
+        return std::nullopt;
+    case CodecPreference::H264:
+        return VideoCodec::H264;
+    case CodecPreference::Hevc:
+        return VideoCodec::Hevc;
+    case CodecPreference::Av1:
+        return VideoCodec::Av1;
+    case CodecPreference::PyroWave:
+        return VideoCodec::PyroWave;
+    }
+    return std::nullopt;
+}
+
+bool codecSupportsHdr10(VideoCodec codec) noexcept {
+    return codec == VideoCodec::Hevc || codec == VideoCodec::Av1 || codec == VideoCodec::PyroWave;
+}
+
 } // namespace
 
 const char* videoCodecName(VideoCodec codec) noexcept {
@@ -59,11 +79,117 @@ const char* videoCodecName(VideoCodec codec) noexcept {
     return "";
 }
 
+QuickSettings mergeQuickSettings(QuickSettings current, const QuickSettings& patch) noexcept {
+    if (patch.targetWidth) {
+        current.targetWidth = (*patch.targetWidth >= 2U) ? patch.targetWidth : std::nullopt;
+        if (!patch.maxWidth) current.maxWidth.reset();
+    }
+    if (patch.targetHeight) {
+        current.targetHeight = (*patch.targetHeight >= 2U) ? patch.targetHeight : std::nullopt;
+        if (!patch.maxHeight) current.maxHeight.reset();
+    }
+    if (patch.maxWidth) {
+        current.maxWidth = (*patch.maxWidth >= 2U) ? patch.maxWidth : std::nullopt;
+        if (!patch.targetWidth) current.targetWidth.reset();
+    }
+    if (patch.maxHeight) {
+        current.maxHeight = (*patch.maxHeight >= 2U) ? patch.maxHeight : std::nullopt;
+        if (!patch.targetHeight) current.targetHeight.reset();
+    }
+    if (patch.maxFps) { current.maxFps = (*patch.maxFps >= 1U) ? patch.maxFps : std::nullopt; }
+    if (patch.maxBitrateKbps) {
+        current.maxBitrateKbps =
+            (*patch.maxBitrateKbps >= 5'000U && *patch.maxBitrateKbps <= 250'000U)
+                ? patch.maxBitrateKbps
+                : std::nullopt;
+    }
+    if (patch.hdr) { current.hdr = (*patch.hdr == HdrMode::Auto) ? std::nullopt : patch.hdr; }
+    if (patch.codec) {
+        current.codec = (*patch.codec == CodecPreference::Auto) ? std::nullopt : patch.codec;
+    }
+    if (patch.chroma) { current.chroma = patch.chroma; }
+    if (patch.audioChannels) {
+        current.audioChannels = (*patch.audioChannels >= 1U) ? patch.audioChannels : std::nullopt;
+    }
+    if (patch.pacingMode) { current.pacingMode = patch.pacingMode; }
+    if (patch.displayStrategy) {
+        current.displayStrategy = (*patch.displayStrategy == DisplayStrategyPreference::Auto)
+                                      ? std::nullopt
+                                      : patch.displayStrategy;
+    }
+    return current;
+}
+
+ViewerDescriptor applyQuickSettings(const ViewerDescriptor& base, const QuickSettings& qs,
+                                    bool virtualDisplayActive) noexcept {
+    ViewerDescriptor v = base;
+    if (qs.targetWidth && *qs.targetWidth >= 2U) { v.displayWidth = *qs.targetWidth; }
+    if (qs.targetHeight && *qs.targetHeight >= 2U) { v.displayHeight = *qs.targetHeight; }
+    if (!qs.targetWidth && !qs.targetHeight) {
+        if (virtualDisplayActive && qs.maxWidth && qs.maxHeight && *qs.maxWidth >= 2U &&
+            *qs.maxHeight >= 2U) {
+            // Intentional resolution target (including supersampling) when virtual display is live.
+            v.displayWidth = *qs.maxWidth;
+            v.displayHeight = *qs.maxHeight;
+        } else {
+            if (qs.maxWidth && *qs.maxWidth >= 2U) {
+                v.displayWidth =
+                    v.displayWidth == 0 ? *qs.maxWidth : std::min(v.displayWidth, *qs.maxWidth);
+            }
+            if (qs.maxHeight && *qs.maxHeight >= 2U) {
+                v.displayHeight =
+                    v.displayHeight == 0 ? *qs.maxHeight : std::min(v.displayHeight, *qs.maxHeight);
+            }
+        }
+    }
+    if (qs.maxFps && *qs.maxFps >= 1U) {
+        if (virtualDisplayActive) {
+            v.displayRefreshHz = *qs.maxFps;
+        } else {
+            v.displayRefreshHz =
+                v.displayRefreshHz == 0 ? *qs.maxFps : std::min(v.displayRefreshHz, *qs.maxFps);
+        }
+    }
+    if (qs.audioChannels && *qs.audioChannels > 0U && v.maxAudioChannels > 0U) {
+        v.maxAudioChannels = std::min(v.maxAudioChannels, *qs.audioChannels);
+    }
+    const size_t n = std::min<size_t>(v.videoCount, v.video.size());
+    if (qs.hdr) {
+        if (*qs.hdr == HdrMode::Sdr) {
+            v.displayHdr10 = false;
+            for (size_t i = 0; i < n; ++i) v.video[i].hdr10 = false;
+        } else if (*qs.hdr == HdrMode::Hdr10) {
+            v.displayHdr10 = true;
+            for (size_t i = 0; i < n; ++i) {
+                if (codecSupportsHdr10(v.video[i].codec)) v.video[i].hdr10 = true;
+            }
+        }
+    }
+    if (qs.chroma) {
+        const bool want444 = (*qs.chroma == ChromaSubsampling::Yuv444);
+        for (size_t i = 0; i < n; ++i) v.video[i].chroma444 = want444;
+    }
+    if (qs.codec) {
+        if (const std::optional<VideoCodec> target = toVideoCodec(*qs.codec); target && n > 1U) {
+            for (size_t i = 0; i < n; ++i) {
+                if (v.video[i].codec == *target) {
+                    std::rotate(v.video.begin(), v.video.begin() + static_cast<std::ptrdiff_t>(i),
+                                v.video.begin() + static_cast<std::ptrdiff_t>(i + 1));
+                    break;
+                }
+            }
+        }
+    }
+    return v;
+}
+
 std::optional<VideoParams> pickVideo(const ViewerDescriptor& viewer,
                                      const HostScreen& host) noexcept {
     constexpr uint32_t SMALLEST_SIDE = 2;
     const Size source{host.width, host.height};
     if (std::min(source.width, source.height) < SMALLEST_SIDE) return std::nullopt;
+    const bool virtualMatchClient =
+        isVirtualDisplayStrategy(host.displayMode) && host.matchClientMode;
     const std::span<const ViewerVideo> entries =
         std::span(viewer.video).first(std::min<size_t>(viewer.videoCount, viewer.video.size()));
     for (const ViewerVideo& entry : entries) {
@@ -71,15 +197,15 @@ std::optional<VideoParams> pickVideo(const ViewerDescriptor& viewer,
                        std::min(entry.maxHeight, viewer.displayHeight)};
         const uint32_t fps = std::min({host.refreshHz, entry.maxFps, viewer.displayRefreshHz});
         if (std::min(box.width, box.height) < SMALLEST_SIDE || fps == 0) continue;
-        const Size size = fitInside(source, box);
+        // Virtual display with matchClientMode creates a display matching the client's exact
+        // aspect ratio (16:10, 21:9, etc.) clamped only to the host's virtual envelope.
+        // Physical mirror preserves the physical monitor's fixed aspect ratio.
+        const Size size = virtualMatchClient ? fitInside(box, source) : fitInside(source, box);
         const HostEncoder* const encoder = findEncoder(host, entry.codec, size.width, size.height);
         if (encoder == nullptr) continue;
 
-        const bool codecSupportsHdr10 = entry.codec == VideoCodec::Hevc ||
-                                        entry.codec == VideoCodec::Av1 ||
-                                        entry.codec == VideoCodec::PyroWave;
         const bool hdr10 = host.hdrMode != HdrMode::Sdr && host.hdr10 && encoder->hdr10 &&
-                           entry.hdr10 && codecSupportsHdr10;
+                           entry.hdr10 && codecSupportsHdr10(entry.codec);
         VideoParams video;
         video.codec = entry.codec;
         video.width = size.width;

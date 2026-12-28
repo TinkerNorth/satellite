@@ -77,6 +77,10 @@ class ScreenLanes {
     // Gives the stream a new picture, or none; the pipeline that filled the link
     // before was stopped. The old link stays until the send thread is done with it.
     PictureLink* setPicture(uint32_t streamId, IPicturePort& port, const SendLimits& limits);
+    // Lock-free Fast Path 1 live bitrate cap (0 = Auto) and pacing mode update on the
+    // active LanePicture without swapping pictureSerial or restarting capture/encode.
+    bool setPictureRateTuning(uint32_t streamId, uint64_t userCapBps,
+                              PacingMode pacingMode) noexcept;
     void clearPicture(uint32_t streamId);
 
     // ---- Cast WebRTC lane sharing the same UDP port ----------------------------

@@ -41,6 +41,7 @@ class ILinuxVideoEncoder {
     virtual bool reconfigureBitrate(uint64_t bitsPerSecond) = 0;
     virtual void stop() = 0;
     virtual bool supportsDmaBuf() const noexcept { return false; }
+    virtual bool isHdr10Active() const noexcept { return false; }
     virtual uint32_t maxReferenceDistance() const noexcept { return 1; }
 };
 

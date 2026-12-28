@@ -24,7 +24,21 @@ class FrameSchedule {
     FrameSchedule(const SendLimits& limits, uint32_t lastFrame, const ReportWatch& watch) noexcept
         : controller_(limits, lastFrame), wait_(limits.bitrate.frameIntervalUs),
           pace_(limits.bitrate.frameIntervalUs), still_(limits.bitrate.frameIntervalUs),
-          watch_(watch), intervalUs_(limits.bitrate.frameIntervalUs) {}
+          watch_(watch), intervalUs_(limits.bitrate.frameIntervalUs) {
+        if (limits.initialUserCapBps != 0ULL || limits.pacingMode != PacingMode::Balanced) {
+            setRateTuning(limits.initialUserCapBps, limits.pacingMode);
+        }
+    }
+
+    // Lock-free Fast Path 1 live update for user bitrate cap (0 = Auto) and pacing mode.
+    void setRateTuning(uint64_t userCapBps, PacingMode mode) noexcept {
+        controller_.setUserCapBps(userCapBps);
+        controller_.setPacingMode(mode);
+        wait_.setPacingMode(mode);
+        pace_.setPacingMode(mode);
+        pacingMode_ = mode;
+    }
+    PacingMode pacingMode() const noexcept { return pacingMode_; }
 
     SendController& controller() noexcept { return controller_; }
     const SendController& controller() const noexcept { return controller_; }
@@ -39,6 +53,7 @@ class FrameSchedule {
     void onAddressMoved() noexcept {
         controller_.onAddressMoved();
         wait_ = PathWait(intervalUs_);
+        wait_.setPacingMode(pacingMode_);
     }
     std::optional<RepairOrder> onReport(const ReportMessage& report, uint64_t packetNumber,
                                         uint64_t nowUs) noexcept;
@@ -67,6 +82,7 @@ class FrameSchedule {
     StillPicture still_;
     ReportWatch watch_;
     uint32_t intervalUs_;
+    PacingMode pacingMode_ = PacingMode::Balanced;
     std::optional<uint64_t> nextSinceUs_; // the next new picture could have been taken
     bool anySent_ = false;
     std::optional<uint64_t> leftOutUs_; // when the newest order was; nothing once a frame is sent

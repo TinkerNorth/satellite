@@ -26,6 +26,9 @@ struct SendLimits {
     bool wireless = true;
     // False for a Cast WebRTC viewer, where NACK replaces parity shards.
     bool parityEnabled = true;
+    // Optional live-tunable initial cap (0 = Auto, use bitrate.capBps) and pacing mode.
+    uint64_t initialUserCapBps = 0;
+    PacingMode pacingMode = PacingMode::Balanced;
 };
 
 enum class FrameKind : uint8_t {
@@ -145,6 +148,15 @@ class SendController {
     std::optional<RepairOrder> onReport(const ReportMessage& report, uint64_t packetNumber,
                                         uint64_t nowUs) noexcept;
 
+    // Lock-free Fast Path 1 live update: user bitrate cap (0 = Auto) and pacing mode.
+    void setUserCapBps(uint64_t userCapBps) noexcept { bitrate_.setUserCapBps(userCapBps); }
+    void setPacingMode(PacingMode mode) noexcept {
+        pacingMode_ = mode;
+        bitrate_.setPacingMode(mode);
+    }
+    PacingMode pacingMode() const noexcept { return pacingMode_; }
+    uint64_t capBps() const noexcept { return bitrate_.capBps(); }
+
     // The newest frame the viewer reported out of its decoder; 0: none.
     uint32_t ackFrame() const noexcept { return ackFrame_; }
     // The newest report says NEED_KEYFRAME and no keyframe answered it yet.
@@ -187,6 +199,7 @@ class SendController {
     std::optional<uint32_t> decodedReference(uint32_t frame) const noexcept;
 
     SendLimits limits_;
+    PacingMode pacingMode_ = PacingMode::Balanced;
     PathEstimator path_;
     BitrateController bitrate_;
     LossWindow loss_;

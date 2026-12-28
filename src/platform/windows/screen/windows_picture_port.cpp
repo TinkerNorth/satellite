@@ -218,7 +218,16 @@ bool supportsCodec(const WinEncoderProbeResult& p, VideoCodec codec, bool requir
 VirtualDisplayStartSpec buildVirtualDisplaySpec(const PictureStart& startSpec,
                                                 DisplayStrategy targetStrategy,
                                                 VirtualDisplayDriverId driverId,
-                                                uint32_t windowsBuild, bool hdr10Active) {
+                                                uint32_t windowsBuild, bool hdr10Active,
+                                                const WinEncoderChoice& choice = {}) {
+    uint32_t encMaxW = 0U;
+    uint32_t encMaxH = 0U;
+    const size_t encCount = std::min<size_t>(choice.encoderCount, choice.encoders.size());
+    for (size_t i = 0U; i < encCount; ++i) {
+        encMaxW = std::max(encMaxW, choice.encoders[i].maxWidth);
+        encMaxH = std::max(encMaxH, choice.encoders[i].maxHeight);
+    }
+
     VirtualDisplayModeRequest req;
     req.platform = HostPlatform::Windows;
     req.driverId = driverId;
@@ -229,6 +238,11 @@ VirtualDisplayStartSpec buildVirtualDisplaySpec(const PictureStart& startSpec,
     req.viewerCodecMaxWidth = std::max(startSpec.video.width, 3840U);
     req.viewerCodecMaxHeight = std::max(startSpec.video.height, 2160U);
     req.viewerCodecMaxFps = std::max(startSpec.video.fps, 240U);
+    req.hostEncoderMaxWidth =
+        encMaxW >= 2U ? std::min<uint32_t>(encMaxW, 7680U) : std::max(startSpec.video.width, 3840U);
+    req.hostEncoderMaxHeight = encMaxH >= 2U ? std::min<uint32_t>(encMaxH, 4320U)
+                                             : std::max(startSpec.video.height, 2160U);
+    req.hostEncoderMaxFps = std::max(startSpec.video.fps, 240U);
     req.refreshMultiplier = startSpec.refreshMultiplier;
     req.hdr10Requested = hdr10Active;
     req.hdr10Supported = hdr10Active;
@@ -767,8 +781,11 @@ bool WindowsPicturePort::initDxgiCaptureAndEncodePipeline(const ProbeOutcome& pr
     }
 
     const WinDisplaySnapshot& captureDisplay = usingWgc_ ? probe.display : dxgi_.display();
-    bool wantHdr10 = activeStart_.video.hdr10 && (activeStart_.video.codec == VideoCodec::Hevc) &&
-                     choiceSupportsHdr10(probe.choice);
+    bool wantHdr10 = activeStart_.video.hdr10 &&
+                     (activeStart_.video.codec == VideoCodec::Hevc ||
+                      activeStart_.video.codec == VideoCodec::Av1) &&
+                     activeStart_.hdrMode != HdrMode::Sdr && choiceSupportsHdr10(probe.choice);
+    activeHdr10_ = false;
 
     ID3D11Device* capDev = activeCaptureDevice();
     ID3D11DeviceContext* capCtx = activeCaptureContext();
@@ -826,15 +843,36 @@ bool WindowsPicturePort::initDxgiCaptureAndEncodePipeline(const ProbeOutcome& pr
 
 bool WindowsPicturePort::initializePipelineOnThread(PictureStartResult& outRes) {
     outRes = {};
+    const bool preservingVdisplay =
+        reconfigurePreserveVdisplay_ && usingVirtualDisplay_ && vdisplay_ != nullptr;
+    reconfigurePreserveVdisplay_ = false;
     physicalRestoreOverride_.store(false, std::memory_order_release);
-    if (topology_) topology_->setVirtualFramesDelivered(0ULL);
+    if (!preservingVdisplay && topology_) topology_->setVirtualFramesDelivered(0ULL);
     inDriverEncodeActive_ = false;
-    usingVirtualDisplay_ = false;
     activeHdr10_ = false;
-    activeVirtualDisplayId_.clear();
+    if (!preservingVdisplay) {
+        usingVirtualDisplay_ = false;
+        activeVirtualDisplayId_.clear();
+    }
+
+    // Safety invariant (Level 6): NEVER unplug a virtual display while physical monitors
+    // remain blanked; restore physical monitors first on every failure or downgrade branch.
+    const auto teardownVirtualDisplaySafely = [&]() {
+        if (topology_) {
+            topology_->setVirtualFramesDelivered(0ULL);
+            if (topology_->physicalMonitorsBlanked()) {
+                std::string restoreErr;
+                (void)topology_->restorePhysicalMonitors(restoreErr);
+            }
+        }
+        if (vdisplay_) vdisplay_->stopVirtualDisplay();
+        usingVirtualDisplay_ = false;
+        activeVirtualDisplayId_.clear();
+    };
 
     const ProbeOutcome probe = probeSystem(activeStart_.physicalDisplayId);
     if (probe.choice.reason != PictureReason::None) {
+        if (preservingVdisplay) teardownVirtualDisplaySafely();
         outRes.started = false;
         outRes.stage = (probe.choice.reason == PictureReason::NoDisplay) ? PictureStage::Capture
                                                                          : PictureStage::Encode;
@@ -875,6 +913,7 @@ bool WindowsPicturePort::initializePipelineOnThread(PictureStartResult& outRes) 
 
     const DisplayStrategyDecision decision = resolveDisplayStrategy(sp, sr);
     if (decision.failed) {
+        if (preservingVdisplay) teardownVirtualDisplaySafely();
         outRes.started = false;
         outRes.stage = PictureStage::Capture;
         outRes.reason =
@@ -890,11 +929,40 @@ bool WindowsPicturePort::initializePipelineOnThread(PictureStartResult& outRes) 
 
     activeStrategy_ = decision.active;
 
+    // Fast Path 2 in-place reconfigure: update the mounted virtual display mode without
+    // unplugging it, then rebuild only capture + encoder surfaces (including HDR10 <-> SDR).
+    if (preservingVdisplay && isVirtualDisplayStrategy(decision.active) && vdisplay_) {
+        const VirtualDisplayStartSpec vspec =
+            buildVirtualDisplaySpec(activeStart_, decision.active, decision.virtualDriverId,
+                                    probe.windowsBuild, decision.hdr10Active, probe.choice);
+        std::string vErr;
+        if (vdisplay_->updateVirtualDisplayMode(vspec, vErr)) {
+            if (decision.active == DisplayStrategy::VirtualDriverEncode &&
+                vdisplay_->mappedIpc().valid() &&
+                vdisplayAdapter_.prepare(vdisplay_->mappedIpc(), activeStart_)) {
+                inDriverEncodeActive_ = true;
+                activeHdr10_ = decision.hdr10Active;
+                outRes.started = true;
+                outRes.reason = PictureReason::None;
+                return true;
+            }
+            if (decision.active == DisplayStrategy::VirtualCapture &&
+                initDxgiCaptureAndEncodePipeline(probe, activeVirtualDisplayId_, outRes)) {
+                return true;
+            }
+        }
+        // In-place mode update could not be reused cleanly: restore physical monitors before
+        // unplugging, then fall through to the standard fresh start path.
+        teardownVirtualDisplaySafely();
+    } else if (preservingVdisplay) {
+        teardownVirtualDisplaySafely();
+    }
+
     // Path A: SatelliteVDisplay in-driver zero-copy encode.
     if (decision.active == DisplayStrategy::VirtualDriverEncode && vdisplay_) {
         const VirtualDisplayStartSpec vspec = buildVirtualDisplaySpec(
             activeStart_, DisplayStrategy::VirtualDriverEncode, decision.virtualDriverId,
-            probe.windowsBuild, decision.hdr10Active);
+            probe.windowsBuild, decision.hdr10Active, probe.choice);
         std::string vErr;
         const VirtualDisplayState vstate = vdisplay_->startVirtualDisplay(vspec, vErr);
         if (vstate.active && vdisplay_->mappedIpc().valid() &&
@@ -902,12 +970,12 @@ bool WindowsPicturePort::initializePipelineOnThread(PictureStartResult& outRes) 
             usingVirtualDisplay_ = true;
             inDriverEncodeActive_ = true;
             activeVirtualDisplayId_ = vstate.displayId;
-            activeHdr10_ = vstate.hdr10;
+            activeHdr10_ = vstate.hdr10 && decision.hdr10Active;
             outRes.started = true;
             outRes.reason = PictureReason::None;
             return true;
         }
-        vdisplay_->stopVirtualDisplay();
+        teardownVirtualDisplaySafely();
         if (activeStart_.displayStrategy == DisplayStrategy::VirtualDriverEncode) {
             outRes.started = false;
             outRes.stage = PictureStage::Capture;
@@ -926,7 +994,7 @@ bool WindowsPicturePort::initializePipelineOnThread(PictureStartResult& outRes) 
     if (activeStrategy_ == DisplayStrategy::VirtualCapture && vdisplay_) {
         const VirtualDisplayStartSpec vspec = buildVirtualDisplaySpec(
             activeStart_, DisplayStrategy::VirtualCapture, decision.virtualDriverId,
-            probe.windowsBuild, decision.hdr10Active);
+            probe.windowsBuild, decision.hdr10Active, probe.choice);
         std::string vErr;
         const VirtualDisplayState vstate = vdisplay_->startVirtualDisplay(vspec, vErr);
         if (vstate.active) {
@@ -935,9 +1003,7 @@ bool WindowsPicturePort::initializePipelineOnThread(PictureStartResult& outRes) 
             if (initDxgiCaptureAndEncodePipeline(probe, activeVirtualDisplayId_, outRes)) {
                 return true;
             }
-            vdisplay_->stopVirtualDisplay();
-            usingVirtualDisplay_ = false;
-            activeVirtualDisplayId_.clear();
+            teardownVirtualDisplaySafely();
         } else {
             outRes.detail = vErr;
         }
@@ -1066,7 +1132,56 @@ PictureStartResult WindowsPicturePort::start(const PictureStart& what, IPictureS
     return res;
 }
 
+PictureStartResult WindowsPicturePort::reconfigure(const PictureStart& next, IPictureSink& sink) {
+    const bool keepVirtual = running_.load(std::memory_order_acquire) && usingVirtualDisplay_ &&
+                             vdisplay_ != nullptr &&
+                             (next.displayStrategy == DisplayStrategy::Auto ||
+                              isVirtualDisplayStrategy(next.displayStrategy));
+    if (!keepVirtual) {
+        stop();
+        return start(next, sink);
+    }
+
+    if (!startDoneEvent_) {
+        stop();
+        return start(next, sink);
+    }
+
+    // Stop only the capture+encode loop while keeping the virtual monitor mounted.
+    preserveVirtualDisplayOnStop_.store(true, std::memory_order_release);
+    stopRequested_.store(true, std::memory_order_release);
+    if (orderEvent_) SetEvent(orderEvent_.get());
+    if (pipelineThread_.joinable()) pipelineThread_.join();
+    stopControlWorker();
+    preserveVirtualDisplayOnStop_.store(false, std::memory_order_release);
+    running_.store(false, std::memory_order_release);
+    sink_ = nullptr;
+
+    activeStart_ = next;
+    sink_ = &sink;
+    startResult_ = {};
+    reconfigurePreserveVdisplay_ = true;
+    ResetEvent(startDoneEvent_.get());
+    stopRequested_.store(false, std::memory_order_release);
+    running_.store(true, std::memory_order_release);
+    startControlWorker();
+
+    pipelineThread_ = std::thread([this]() { pipelineLoop(); });
+    WaitForSingleObject(startDoneEvent_.get(), INFINITE);
+
+    const PictureStartResult res = startResult_;
+    if (!res.started) {
+        if (pipelineThread_.joinable()) pipelineThread_.join();
+        stopControlWorker();
+        running_.store(false, std::memory_order_release);
+        sink_ = nullptr;
+    }
+    return res;
+}
+
 void WindowsPicturePort::stop() {
+    preserveVirtualDisplayOnStop_.store(false, std::memory_order_release);
+    reconfigurePreserveVdisplay_ = false;
     stopRequested_.store(true, std::memory_order_release);
     if (orderEvent_) SetEvent(orderEvent_.get());
     if (pipelineThread_.joinable()) { pipelineThread_.join(); }
@@ -1118,6 +1233,10 @@ void WindowsPicturePort::cleanupCaptureAndEncodeOnly() noexcept {
 void WindowsPicturePort::cleanupPipeline() {
     cleanupCaptureAndEncodeOnly();
     inDriverEncodeActive_ = false;
+    if (preserveVirtualDisplayOnStop_.load(std::memory_order_acquire)) {
+        activeHdr10_ = false;
+        return;
+    }
     if (topology_) {
         topology_->setVirtualFramesDelivered(0ULL);
         if (topology_->physicalMonitorsBlanked()) {

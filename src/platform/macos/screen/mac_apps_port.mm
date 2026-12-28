@@ -6,6 +6,7 @@
 #include "platform/macos/screen/mac_apps_port.h"
 
 #include "core/screen/app_close_policy.h"
+#include "core/screen/library_index.h"
 #include "core/screen/steam_vdf.h"
 #include "core/types.h"
 
@@ -28,6 +29,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace satellite::screen {
@@ -283,59 +285,159 @@ bool waitUntilPidGone(const VerifiedMacTarget& target, int64_t timeoutMs) {
     return reverifyRunningTarget(target) == nil;
 }
 
-std::filesystem::path macSteamRootDir() {
+std::filesystem::path macAppSupportDir() {
     const char* home = std::getenv("HOME");
     if (home == nullptr || home[0] == '\0') return {};
-    const std::filesystem::path p =
-        std::filesystem::path(home) / "Library" / "Application Support" / "Steam";
+    return std::filesystem::path(home) / "Library" / "Application Support";
+}
+
+std::filesystem::path macSteamRootDir() {
+    const std::filesystem::path base = macAppSupportDir();
+    if (base.empty()) return {};
+    const std::filesystem::path p = base / "Steam";
     std::error_code ec;
     return std::filesystem::is_directory(p, ec) ? p : std::filesystem::path();
 }
 
-std::string readMacFileLimited(const std::filesystem::path& p,
-                               size_t maxBytes = size_t{2} * 1024U * 1024U) {
-    std::error_code ec;
-    const auto sz = std::filesystem::file_size(p, ec);
-    if (ec || sz == 0U || sz > maxBytes) return {};
-    std::ifstream f(p, std::ios::binary);
-    if (!f.is_open()) return {};
-    std::string out(static_cast<size_t>(sz), '\0');
-    f.read(out.data(), static_cast<std::streamsize>(out.size()));
-    out.resize(static_cast<size_t>(f.gcount()));
-    return out;
-}
-
-std::string macFileEtag(const std::filesystem::path& p) {
-    std::error_code ec;
-    const auto sz = std::filesystem::file_size(p, ec);
-    if (ec) return {};
-    const auto mt = std::filesystem::last_write_time(p, ec);
-    const auto ticks = ec ? 0LL : static_cast<long long>(mt.time_since_epoch().count());
-    return "\"" + std::to_string(sz) + "-" + std::to_string(ticks) + "\"";
-}
-
-std::optional<std::filesystem::path> findMacSteamArtPath(uint64_t appId, std::string_view variant) {
-    const std::filesystem::path root = macSteamRootDir();
-    if (root.empty()) return std::nullopt;
-    const std::filesystem::path cacheDir = root / "appcache" / "librarycache";
-    std::error_code ec;
-    if (!std::filesystem::is_directory(cacheDir, ec)) return std::nullopt;
-    for (const std::string& rel : steamArtCandidateRelativePaths(appId, variant)) {
-        std::filesystem::path cand = cacheDir / rel;
-        if (std::filesystem::is_regular_file(cand, ec)) return cand;
+std::string renderMacAppIconPng(NSString* appPath) {
+    @autoreleasepool {
+        if (appPath == nil || [appPath length] == 0U) return {};
+        NSImage* const icon = [[NSWorkspace sharedWorkspace] iconForFile:appPath];
+        if (icon == nil) return {};
+        constexpr NSInteger SIZE = 512;
+        NSBitmapImageRep* const rep =
+            [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr
+                                                    pixelsWide:SIZE
+                                                    pixelsHigh:SIZE
+                                                 bitsPerSample:8
+                                               samplesPerPixel:4
+                                                      hasAlpha:YES
+                                                      isPlanar:NO
+                                                colorSpaceName:NSCalibratedRGBColorSpace
+                                                   bytesPerRow:0
+                                                  bitsPerPixel:0];
+        if (rep == nil) return {};
+        rep.size = NSMakeSize(SIZE, SIZE);
+        [NSGraphicsContext saveGraphicsState];
+        NSGraphicsContext* const ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+        if (ctx != nil) {
+            [NSGraphicsContext setCurrentContext:ctx];
+            ctx.imageInterpolation = NSImageInterpolationHigh;
+            [icon drawInRect:NSMakeRect(0, 0, SIZE, SIZE)
+                    fromRect:NSZeroRect
+                   operation:NSCompositingOperationSourceOver
+                    fraction:1.0];
+        }
+        [NSGraphicsContext restoreGraphicsState];
+        NSData* const pngData = [rep representationUsingType:NSBitmapImageFileTypePNG
+                                                  properties:@{}];
+        if (pngData == nil || pngData.length == 0U || pngData.length > MAX_ART_FILE_BYTES) {
+            return {};
+        }
+        return {static_cast<const char*>(pngData.bytes), pngData.length};
     }
-    return std::nullopt;
 }
 
-std::vector<pid_t> findMacPidsInsideDir(const std::string& dirPrefix) {
-    std::vector<pid_t> matched;
-    if (dirPrefix.empty()) return matched;
+std::string makeMacAppGameId(std::string_view bundleId, std::string_view displayName) {
+    const std::string_view src = bundleId.empty() ? displayName : bundleId;
+    std::string slug;
+    slug.reserve(src.size());
+    for (const char ch : src) {
+        const auto uch = static_cast<unsigned char>(ch);
+        if (std::isalnum(uch) != 0 || ch == '.' || ch == '-' || ch == '_') {
+            slug.push_back(static_cast<char>(std::tolower(uch)));
+        } else if (!slug.empty() && slug.back() != '-') {
+            slug.push_back('-');
+        }
+    }
+    while (!slug.empty() && slug.back() == '-') slug.pop_back();
+    if (slug.empty()) slug = "game";
+    return "macapp:" + slug;
+}
+
+void scanMacAppGameBundles(LauncherScanContext& ctx,
+                           std::unordered_map<std::string, std::string>& outBundlePaths,
+                           std::unordered_map<std::string, std::string>& outBundleIds) {
+    @autoreleasepool {
+        NSFileManager* const fm = [NSFileManager defaultManager];
+        NSArray<NSString*>* const roots = @[
+            @"/Applications",
+            [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"],
+        ];
+        for (NSString* root in roots) {
+            NSArray<NSString*>* const items = [fm contentsOfDirectoryAtPath:root error:nil];
+            if (items == nil) continue;
+            for (NSString* item in items) {
+                if (![[item pathExtension] isEqualToString:@"app"]) continue;
+                NSString* const fullPath = [root stringByAppendingPathComponent:item];
+                NSBundle* const bundle = [NSBundle bundleWithPath:fullPath];
+                if (bundle == nil) continue;
+                NSString* const cat =
+                    [bundle objectForInfoDictionaryKey:@"LSApplicationCategoryType"];
+                if (![cat isKindOfClass:[NSString class]] ||
+                    ![cat hasPrefix:@"public.app-category.games"]) {
+                    continue;
+                }
+                const std::string bundleId = nsToStd([bundle bundleIdentifier]);
+                if (bundleId == STEAM_BUNDLE_ID || bundleId == "com.heroicgameslauncher.hgl" ||
+                    bundleId == "com.epicgames.EpicGamesLauncher") {
+                    continue;
+                }
+                NSString* displayName = [bundle objectForInfoDictionaryKey:@"CFBundleDisplayName"];
+                if (![displayName isKindOfClass:[NSString class]] || [displayName length] == 0U) {
+                    displayName = [bundle objectForInfoDictionaryKey:@"CFBundleName"];
+                }
+                std::string name = [displayName isKindOfClass:[NSString class]]
+                                       ? nsToStd(displayName)
+                                       : nsToStd([item stringByDeletingPathExtension]);
+                if (name.empty()) continue;
+
+                const std::string id = makeMacAppGameId(bundleId, name);
+                if (!ctx.seenAppIds.insert(id).second) continue;
+
+                const std::string stdPath = nsToStd([fullPath stringByStandardizingPath]);
+                ScannedAppEntry scanned;
+                scanned.app.id = id;
+                scanned.app.kind = "game";
+                scanned.app.name = name;
+                scanned.app.sortTitle = normalizeSortTitle(name);
+                scanned.app.source = "custom";
+                scanned.app.category = "game";
+                scanned.app.installed = true;
+                scanned.app.closable = true;
+                scanned.app.sessionModeHint = "game";
+
+                std::string iconPng = renderMacAppIconPng(fullPath);
+                if (!iconPng.empty()) {
+                    ArtCandidate ic;
+                    ic.inlineBytes = iconPng;
+                    scanned.artCandidates[appArtVariantIndex(AppArtVariant::Icon)] = ic;
+                    scanned.artCandidates[appArtVariantIndex(AppArtVariant::Capsule)] =
+                        std::move(ic);
+                }
+
+                outBundlePaths[id] = stdPath;
+                if (!bundleId.empty()) outBundleIds[id] = bundleId;
+                ctx.installDirs[id] = stdPath;
+                ctx.entries.push_back(std::move(scanned));
+            }
+        }
+    }
+}
+
+struct RunningMacProc {
+    pid_t pid = 0;
+    std::string path;
+};
+
+std::vector<RunningMacProc> collectRunningMacGameProcs() {
+    std::vector<RunningMacProc> out;
     const int bytes = ::proc_listpids(PROC_ALL_PIDS, 0, nullptr, 0);
-    if (bytes <= 0) return matched;
+    if (bytes <= 0) return out;
     std::vector<pid_t> pids(static_cast<size_t>(bytes) / sizeof(pid_t) + 32U, 0);
     const int filled = ::proc_listpids(PROC_ALL_PIDS, 0, pids.data(),
                                        static_cast<int>(pids.size() * sizeof(pid_t)));
-    if (filled <= 0) return matched;
+    if (filled <= 0) return out;
     const size_t count = static_cast<size_t>(filled) / sizeof(pid_t);
     const pid_t selfPid = ::getpid();
     for (size_t i = 0; i < count; ++i) {
@@ -343,71 +445,23 @@ std::vector<pid_t> findMacPidsInsideDir(const std::string& dirPrefix) {
         if (pid <= 1 || pid == selfPid) continue;
         char pathBuf[PROC_PIDPATHINFO_MAXSIZE] = {};
         if (::proc_pidpath(pid, pathBuf, sizeof(pathBuf)) <= 0) continue;
-        const std::string_view path(pathBuf);
-        if (!path.starts_with(dirPrefix)) continue;
+        std::string path(pathBuf);
         if (!isGameProcessKillSafe(static_cast<int64_t>(pid), static_cast<int64_t>(selfPid),
                                    path)) {
             continue;
         }
-        matched.push_back(pid);
-    }
-    return matched;
-}
-
-struct MacSteamGameEntry {
-    FoundApp app;
-    std::string commonDir;
-};
-
-std::vector<MacSteamGameEntry> discoverMacSteamGames() {
-    std::vector<MacSteamGameEntry> out;
-    const std::filesystem::path root = macSteamRootDir();
-    if (root.empty()) return out;
-
-    std::vector<std::string> libs = {root.string()};
-    const std::string vdf = readMacFileLimited(root / "steamapps" / "libraryfolders.vdf");
-    if (!vdf.empty()) {
-        for (std::string& p : parseSteamLibraryFolders(vdf)) {
-            if (std::find(libs.begin(), libs.end(), p) == libs.end()) libs.push_back(std::move(p));
-        }
-    }
-    std::vector<uint64_t> seenIds;
-    for (const std::string& lib : libs) {
-        const std::filesystem::path steamapps = std::filesystem::path(lib) / "steamapps";
-        std::error_code ec;
-        if (!std::filesystem::is_directory(steamapps, ec)) continue;
-        for (const auto& entry : std::filesystem::directory_iterator(steamapps, ec)) {
-            const std::string fname = entry.path().filename().string();
-            if (!fname.starts_with("appmanifest_") || !fname.ends_with(".acf")) continue;
-            const auto parsed =
-                parseSteamAppManifest(readMacFileLimited(entry.path(), size_t{256} * 1024U));
-            if (!parsed || !parsed->fullyInstalled()) continue;
-            if (isSteamToolOrRuntime(parsed->appId, parsed->name, parsed->installDir)) continue;
-            if (std::find(seenIds.begin(), seenIds.end(), parsed->appId) != seenIds.end()) continue;
-            seenIds.push_back(parsed->appId);
-
-            const std::string commonDir =
-                parsed->installDir.empty()
-                    ? std::string()
-                    : (steamapps / "common" / parsed->installDir).string() + "/";
-            FoundApp fa;
-            fa.id = "steam:" + std::to_string(parsed->appId);
-            fa.kind = "game";
-            fa.name = parsed->name;
-            fa.source = "steam";
-            fa.category = "game";
-            fa.steamAppId = parsed->appId;
-            fa.closable = true;
-            fa.sessionModeHint = "game";
-            if (const auto art = findMacSteamArtPath(parsed->appId, "capsule")) {
-                fa.hasArt = true;
-                fa.artEtag = macFileEtag(*art);
-            }
-            fa.running = !commonDir.empty() && !findMacPidsInsideDir(commonDir).empty();
-            out.push_back({std::move(fa), commonDir});
-        }
+        out.push_back({pid, std::move(path)});
     }
     return out;
+}
+
+std::vector<pid_t> findMacPidsInsideDir(const std::string& dirPrefix) {
+    std::vector<pid_t> matched;
+    if (dirPrefix.empty()) return matched;
+    for (const RunningMacProc& p : collectRunningMacGameProcs()) {
+        if (p.path.starts_with(dirPrefix)) matched.push_back(p.pid);
+    }
+    return matched;
 }
 
 } // namespace
@@ -456,6 +510,156 @@ struct MacAppsPort::Impl {
     std::unordered_map<pid_t, dispatch_source_t> procWatchers;
     id launchObserver = nil;
     id terminateObserver = nil;
+
+    std::mutex metaMutex;
+    std::unordered_map<std::string, std::string> installDirs;
+    std::unordered_map<std::string, std::string> launchUris;
+    std::unordered_map<std::string, std::string> macBundlePaths;
+    std::unordered_map<std::string, std::string> macBundleIds;
+    std::unique_ptr<LibraryIndexService> libraryIndex;
+
+    LibraryScanResult scanLocalGamesCatalog() {
+        LibraryScanResult result;
+        if (!discoverLocalGames.load(std::memory_order_acquire)) {
+            const std::lock_guard<std::mutex> lock(metaMutex);
+            installDirs.clear();
+            launchUris.clear();
+            macBundlePaths.clear();
+            macBundleIds.clear();
+            return result;
+        }
+
+        LauncherScanContext ctx;
+        std::unordered_map<std::string, std::string> bundlePaths;
+        std::unordered_map<std::string, std::string> bundleIds;
+
+        const std::filesystem::path appSupport = macAppSupportDir();
+        // 1. Steam (store manifests + localconfig.vdf + shortcuts.vdf + custom grids + hashed
+        // cache).
+        const std::filesystem::path steamRoot = macSteamRootDir();
+        if (!steamRoot.empty()) scanSteamRootDirectory(steamRoot, ctx);
+
+        // 2. Heroic Games Launcher (`~/Library/Application Support/heroic`).
+        if (!appSupport.empty()) {
+            scanHeroicConfigDirectory(appSupport / "heroic", ctx);
+            // 3. Native Epic Games Launcher manifests.
+            scanEpicManifestsDirectory(
+                appSupport / "Epic" / "EpicGamesLauncher" / "Data" / "Manifests", ctx);
+        }
+
+        // 4. macOS `.app` game bundles (`LSApplicationCategoryType = public.app-category.games*`).
+        scanMacAppGameBundles(ctx, bundlePaths, bundleIds);
+
+        {
+            const std::lock_guard<std::mutex> lock(metaMutex);
+            installDirs.clear();
+            for (const auto& [id, dir] : ctx.installDirs) {
+                std::string prefix = dir;
+                if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
+                installDirs[id] = std::move(prefix);
+            }
+            launchUris = std::move(ctx.launchUris);
+            macBundlePaths = std::move(bundlePaths);
+            macBundleIds = std::move(bundleIds);
+        }
+
+        result.entries = std::move(ctx.entries);
+        return result;
+    }
+
+    std::vector<FoundApp> buildMergedCatalog(const std::shared_ptr<Impl>& self, bool capToMaxApps) {
+        @autoreleasepool {
+            std::vector<FoundApp> managed;
+            const std::vector<ManagedApp> apps = catalog();
+            managed.reserve(apps.size());
+            for (const ManagedApp& app : apps) {
+                NSRunningApplication* const running = findRunningApp(app);
+                if (running != nil) watchProcessExit(self, running.processIdentifier);
+                const bool isRunning =
+                    app.isSteam ? isSteamBigPictureRunningMac(app, running) : (running != nil);
+                FoundApp fa;
+                fa.id = app.id;
+                fa.kind = app.kind;
+                fa.name = app.name;
+                fa.sortTitle = normalizeSortTitle(app.name);
+                fa.running = isRunning;
+                fa.source = app.isSteam ? "steam" : "custom";
+                fa.category = app.isSteam ? "launcher" : "game";
+                fa.closable = true;
+                fa.sessionModeHint = "game";
+                managed.push_back(std::move(fa));
+            }
+
+            if (!discoverLocalGames.load(std::memory_order_acquire) || !libraryIndex) {
+                sortLibraryApps(managed);
+                return managed;
+            }
+
+            // Share one cached LibraryIndexService snapshot across list() and library() without
+            // blocking ScreenWorker inside onPort(); background scan notifies changed_ when ready.
+            const auto libSnap = libraryIndex->snapshot();
+            if (!libSnap || libSnap->catalogVersion == 0U) {
+                libraryIndex->requestRefresh(/*immediate=*/true);
+            }
+            std::vector<FoundApp> games = libSnap ? libSnap->apps : std::vector<FoundApp>{};
+
+            if (!games.empty()) {
+                const auto procs = collectRunningMacGameProcs();
+                std::unordered_set<std::string> runningBundleIds;
+                for (NSRunningApplication* ra in
+                     [[NSWorkspace sharedWorkspace] runningApplications]) {
+                    if (ra.terminated != NO) continue;
+                    const std::string bid = nsToStd(ra.bundleIdentifier);
+                    if (!bid.empty()) runningBundleIds.insert(bid);
+                }
+
+                std::unordered_map<std::string, std::string> dirs;
+                std::unordered_map<std::string, std::string> bIds;
+                {
+                    const std::lock_guard<std::mutex> lock(metaMutex);
+                    dirs = installDirs;
+                    bIds = macBundleIds;
+                }
+                for (FoundApp& g : games) {
+                    bool isRunning = false;
+                    if (const auto bIt = bIds.find(g.id); bIt != bIds.end()) {
+                        isRunning = runningBundleIds.contains(bIt->second);
+                    }
+                    if (!isRunning) {
+                        if (const auto dIt = dirs.find(g.id);
+                            dIt != dirs.end() && !dIt->second.empty()) {
+                            for (const RunningMacProc& p : procs) {
+                                if (p.path.starts_with(dIt->second)) {
+                                    isRunning = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    g.running = isRunning;
+                }
+            }
+
+            if (capToMaxApps) {
+                // Keep launchers and explicit dev apps visible in list(), then fill remaining
+                // slots up to MAX_APPS - 1 with top deterministically sorted discovered games.
+                sortLibraryApps(games);
+                std::vector<FoundApp> out = std::move(managed);
+                for (FoundApp& g : games) {
+                    if (out.size() + 1U >= MAX_APPS) break;
+                    out.push_back(std::move(g));
+                }
+                sortLibraryApps(out);
+                return out;
+            }
+
+            std::vector<FoundApp> out = std::move(managed);
+            out.reserve(out.size() + games.size());
+            for (FoundApp& g : games) out.push_back(std::move(g));
+            sortLibraryApps(out);
+            return out;
+        }
+    }
 
     void signalChanged() {
         if (!alive.load(std::memory_order_acquire)) return;
@@ -564,6 +768,7 @@ struct MacAppsPort::Impl {
 
     void teardown() {
         alive.store(false, std::memory_order_release);
+        if (libraryIndex) libraryIndex->stop();
         NSNotificationCenter* const nc = [[NSWorkspace sharedWorkspace] notificationCenter];
         std::unordered_map<pid_t, dispatch_source_t> toCancel;
         dispatch_source_t pollTimer = nullptr;
@@ -594,87 +799,60 @@ MacAppsPort::MacAppsPort() : MacAppsPort(SATELLITE_VERSION, devAppsFromEnvironme
 MacAppsPort::MacAppsPort(std::string_view version, std::string_view devAppsEnv)
     : impl_(std::make_shared<Impl>()) {
     impl_->devPaths = parseDevAppPaths(version, devAppsEnv);
+    std::weak_ptr<Impl> weak = impl_;
+    LibraryIndexService::Config idxCfg;
+    idxCfg.scanDebounce = DEFAULT_LIBRARY_SCAN_DEBOUNCE;
+    idxCfg.maxCacheBytes = MAX_ART_CACHE_BYTES;
+    idxCfg.onSnapshotUpdated = [weak](uint64_t) {
+        if (const auto strong = weak.lock()) strong->signalChanged();
+    };
+    impl_->libraryIndex = std::make_unique<LibraryIndexService>(
+        [weak]() -> LibraryScanResult {
+            if (const auto strong = weak.lock()) return strong->scanLocalGamesCatalog();
+            return {};
+        },
+        std::move(idxCfg));
+    impl_->libraryIndex->start();
+    impl_->libraryIndex->requestRefresh(/*immediate=*/true);
 }
 
 MacAppsPort::~MacAppsPort() { impl_->teardown(); }
 
 void MacAppsPort::setDiscoverLocalGames(bool enabled) {
-    impl_->discoverLocalGames.store(enabled, std::memory_order_release);
+    const bool prev = impl_->discoverLocalGames.exchange(enabled, std::memory_order_acq_rel);
+    if (prev != enabled && impl_->libraryIndex) {
+        impl_->libraryIndex->requestRefresh(/*immediate=*/true);
+    }
 }
 
 std::vector<FoundApp> MacAppsPort::list() {
-    @autoreleasepool {
-        std::vector<FoundApp> out;
-        const std::vector<ManagedApp> apps = impl_->catalog();
-        out.reserve(apps.size());
-        for (const ManagedApp& app : apps) {
-            NSRunningApplication* const running = findRunningApp(app);
-            if (running != nil) impl_->watchProcessExit(impl_, running.processIdentifier);
-            const bool isRunning =
-                app.isSteam ? isSteamBigPictureRunningMac(app, running) : (running != nil);
-            FoundApp fa;
-            fa.id = app.id;
-            fa.kind = app.kind;
-            fa.name = app.name;
-            fa.running = isRunning;
-            fa.source = app.isSteam ? "steam" : "custom";
-            fa.category = app.isSteam ? "launcher" : "game";
-            fa.closable = true;
-            fa.sessionModeHint = "game";
-            out.push_back(std::move(fa));
-        }
-        if (impl_->discoverLocalGames.load(std::memory_order_acquire)) {
-            const auto games = discoverMacSteamGames();
-            for (const auto& g : games) {
-                if (out.size() + 1U >= MAX_APPS) break;
-                if (g.app.running) out.push_back(g.app);
-            }
-            for (const auto& g : games) {
-                if (out.size() + 1U >= MAX_APPS) break;
-                if (!g.app.running) out.push_back(g.app);
-            }
-        }
-        return out;
-    }
+    return impl_->buildMergedCatalog(impl_, /*capToMaxApps=*/true);
 }
 
 std::vector<FoundApp> MacAppsPort::library() {
-    @autoreleasepool {
-        std::vector<FoundApp> out;
-        for (const ManagedApp& app : impl_->catalog()) {
-            NSRunningApplication* const running = findRunningApp(app);
-            const bool isRunning =
-                app.isSteam ? isSteamBigPictureRunningMac(app, running) : (running != nil);
-            FoundApp fa;
-            fa.id = app.id;
-            fa.kind = app.kind;
-            fa.name = app.name;
-            fa.running = isRunning;
-            fa.source = app.isSteam ? "steam" : "custom";
-            fa.category = app.isSteam ? "launcher" : "game";
-            fa.closable = true;
-            fa.sessionModeHint = "game";
-            out.push_back(std::move(fa));
-        }
-        if (impl_->discoverLocalGames.load(std::memory_order_acquire)) {
-            for (auto& g : discoverMacSteamGames()) out.push_back(std::move(g.app));
-        }
-        return out;
-    }
+    return impl_->buildMergedCatalog(impl_, /*capToMaxApps=*/false);
 }
 
 std::optional<AppArtFile> MacAppsPort::appArt(const std::string& id, std::string_view variant) {
-    const auto appId = parseSteamAppIdString(id);
-    if (!appId) return std::nullopt;
-    const auto artPath = findMacSteamArtPath(*appId, variant);
-    if (!artPath) return std::nullopt;
-    std::string bytes = readMacFileLimited(*artPath, size_t{8} * 1024U * 1024U);
-    if (bytes.empty()) return std::nullopt;
-    AppArtFile file;
-    file.contentType = (artPath->extension() == ".png") ? "image/png" : "image/jpeg";
-    file.etag = macFileEtag(*artPath);
-    file.bytes = std::move(bytes);
-    return file;
+    const ArtLookupResult res = lookupArt(id, variant, {});
+    if (res.status == ArtLookupStatus::Found) return res.file;
+    return std::nullopt;
+}
+
+ArtLookupResult MacAppsPort::lookupArt(const std::string& id, std::string_view variant,
+                                       std::string_view ifNoneMatch) {
+    if (!impl_->libraryIndex) return {ArtLookupStatus::NotFound, std::nullopt, {}};
+    return impl_->libraryIndex->getArt(id, variant, ifNoneMatch);
+}
+
+uint64_t MacAppsPort::catalogVersion() const {
+    if (!impl_->libraryIndex) return 0;
+    const auto snap = impl_->libraryIndex->snapshot();
+    return snap ? snap->catalogVersion : 0U;
+}
+
+void MacAppsPort::requestLibraryRefresh(bool immediate) {
+    if (impl_->libraryIndex) impl_->libraryIndex->requestRefresh(immediate);
 }
 
 std::optional<int64_t> MacAppsPort::start(const std::string& id) {
@@ -691,7 +869,38 @@ std::optional<int64_t> MacAppsPort::start(const std::string& id) {
             return std::nullopt;
         }
         const std::optional<ManagedApp> app = impl_->findById(id);
-        if (!app) return ERR_APP_NOT_FOUND;
+        if (!app) {
+            std::string uri;
+            std::string bundlePath;
+            {
+                const std::lock_guard<std::mutex> lock(impl_->metaMutex);
+                if (const auto it = impl_->launchUris.find(id); it != impl_->launchUris.end()) {
+                    uri = it->second;
+                }
+                if (const auto it = impl_->macBundlePaths.find(id);
+                    it != impl_->macBundlePaths.end()) {
+                    bundlePath = it->second;
+                }
+            }
+            NSWorkspace* const ws = [NSWorkspace sharedWorkspace];
+            NSWorkspaceOpenConfiguration* const config =
+                [NSWorkspaceOpenConfiguration configuration];
+            config.activates = YES;
+            if (!uri.empty()) {
+                NSURL* const url = [NSURL URLWithString:stdToNs(uri)];
+                if (url == nil) return ERR_APP_NOT_FOUND;
+                [ws openURL:url configuration:config completionHandler:nil];
+                impl_->armFastPoll(impl_);
+                return std::nullopt;
+            }
+            if (!bundlePath.empty()) {
+                NSURL* const bundleUrl = [NSURL fileURLWithPath:stdToNs(bundlePath)];
+                [ws openApplicationAtURL:bundleUrl configuration:config completionHandler:nil];
+                impl_->armFastPoll(impl_);
+                return std::nullopt;
+            }
+            return ERR_APP_NOT_FOUND;
+        }
 
         NSWorkspace* const ws = [NSWorkspace sharedWorkspace];
         NSWorkspaceOpenConfiguration* const config = [NSWorkspaceOpenConfiguration configuration];
@@ -765,11 +974,38 @@ void MacAppsPort::bringForward(const std::string& id) {
 AppCloseAttempt MacAppsPort::askToClose(const std::string& id, bool force) {
     @autoreleasepool {
         if (isAppIdDenylisted(id) || id == DESKTOP_APP_ID) return AppCloseAttempt::Refused;
-        if (const auto steamId = parseSteamAppIdString(id)) {
-            const auto games = discoverMacSteamGames();
-            for (const auto& g : games) {
-                if (!g.app.steamAppId || *g.app.steamAppId != *steamId) continue;
-                const std::vector<pid_t> pids = findMacPidsInsideDir(g.commonDir);
+        std::optional<ManagedApp> app = impl_->findById(id);
+        if (!app) {
+            std::string dirPrefix;
+            std::string bundlePath;
+            std::string bundleId;
+            {
+                const std::lock_guard<std::mutex> lock(impl_->metaMutex);
+                if (const auto it = impl_->installDirs.find(id); it != impl_->installDirs.end()) {
+                    dirPrefix = it->second;
+                }
+                if (const auto it = impl_->macBundlePaths.find(id);
+                    it != impl_->macBundlePaths.end()) {
+                    bundlePath = it->second;
+                }
+                if (const auto it = impl_->macBundleIds.find(id); it != impl_->macBundleIds.end()) {
+                    bundleId = it->second;
+                }
+            }
+            if (!bundlePath.empty()) {
+                ManagedApp macGame;
+                macGame.id = id;
+                macGame.kind = "game";
+                macGame.name = id;
+                macGame.bundlePath = std::move(bundlePath);
+                macGame.bundleId = std::move(bundleId);
+                app = std::move(macGame);
+            } else {
+                if (dirPrefix.empty()) {
+                    return parseSteamAppIdString(id).has_value() ? AppCloseAttempt::AlreadyStopped
+                                                                 : AppCloseAttempt::Refused;
+                }
+                const std::vector<pid_t> pids = findMacPidsInsideDir(dirPrefix);
                 if (pids.empty()) {
                     impl_->signalChanged();
                     return AppCloseAttempt::AlreadyStopped;
@@ -782,9 +1018,7 @@ AppCloseAttempt MacAppsPort::askToClose(const std::string& id, bool force) {
                 impl_->armFastPoll(impl_);
                 return signaled ? AppCloseAttempt::Requested : AppCloseAttempt::Refused;
             }
-            return AppCloseAttempt::AlreadyStopped;
         }
-        const std::optional<ManagedApp> app = impl_->findById(id);
         if (!app) return AppCloseAttempt::Refused;
         if (isBundleIdDenylisted(app->bundleId) || isProcessNameDenylisted(app->bundlePath) ||
             isProcessNameDenylisted(app->name)) {

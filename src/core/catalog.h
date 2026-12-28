@@ -8,6 +8,7 @@
 
 #include "controller_db.h"
 #include "core/screen/display_strategy_policy.h"
+#include "core/screen/stream_params.h"
 #include "types.h"
 
 #include <array>
@@ -137,6 +138,13 @@ struct HostScreenCapabilities {
     std::string encoderName;
     bool softwareEncoder = false;
     std::vector<screen::DisplayDescriptor> displays;
+    // Additive D-103 dynamically probed encoder and display ceiling inventory.
+    std::vector<screen::HostEncoder> encoders;
+    uint32_t virtualDisplayMaxWidth = 0U;
+    uint32_t virtualDisplayMaxHeight = 0U;
+    uint32_t virtualDisplayMaxRefreshHz = 0U;
+    uint32_t physicalMaxRefreshHz = 0U;
+    bool liveReconfigureSupported = true;
 };
 
 struct HostSoundCapabilities {

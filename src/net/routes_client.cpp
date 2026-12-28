@@ -25,6 +25,7 @@
 #include "core/hex.h"
 #include "core/ipv4_util.h"
 #include "core/json.h"
+#include "core/screen/steam_vdf.h"
 #include "core/session_service.h"
 #include "core/tracked_mutex.h"
 #include "core/version.h"
@@ -1075,10 +1076,11 @@ static void screenLibraryRoute(const RouteServices& services, const Request& req
     const std::string locale =
         satellite::resolveCatalogLocale(req.get_header_value("Accept-Language"));
     const auto lib = services.screen->library();
-    const std::string etag = "\"lib-" + std::to_string(lib.epoch) + "-" + locale + "\"";
+    const std::string etag = "\"lib-" + std::to_string(lib.catalogVersion) + "-" +
+                             std::to_string(lib.epoch) + "-" + locale + "\"";
     res.set_header("ETag", etag);
     res.set_header("Vary", "Accept-Language");
-    if (req.get_header_value("If-None-Match") == etag) {
+    if (satellite::ifNoneMatchHits(req.get_header_value("If-None-Match"), etag)) {
         res.status = 304;
         return;
     }
@@ -1086,26 +1088,52 @@ static void screenLibraryRoute(const RouteServices& services, const Request& req
 }
 
 static void screenAppArtRoute(const RouteServices& services, const Request& req, Response& res) {
+    static constexpr const char* ART_CACHE_CONTROL = "private, max-age=86400, must-revalidate";
     ClientAuth auth;
     if (!screenAuthed(services, req, res, auth)) return;
     const std::string appId = req.matches[1];
-    std::string variant = req.has_param("variant") ? req.get_param_value("variant") : "capsule";
-    if (variant != "capsule" && variant != "hero" && variant != "icon") variant = "capsule";
-    const std::optional<satellite::screen::AppArtFile> art =
-        services.screen->appArt(appId, variant);
-    if (!art || art->bytes.empty()) {
+    std::string rawVariant = "cover";
+    if (req.has_param("kind")) {
+        rawVariant = req.get_param_value("kind");
+    } else if (req.has_param("variant")) {
+        rawVariant = req.get_param_value("variant");
+    }
+    const satellite::screen::AppArtVariant variant =
+        satellite::screen::parseAppArtVariant(rawVariant);
+    const std::string ifNoneMatch = req.get_header_value("If-None-Match");
+    const satellite::screen::ArtLookupResult lookup =
+        services.screen->lookupArt(appId, variant, ifNoneMatch);
+    if (lookup.status == satellite::screen::ArtLookupStatus::NotModified) {
+        if (!lookup.etag.empty()) res.set_header("ETag", lookup.etag);
+        res.set_header("Cache-Control", ART_CACHE_CONTROL);
+        res.set_header("X-Content-Type-Options", "nosniff");
+        res.status = 304;
+        return;
+    }
+    if (lookup.status != satellite::screen::ArtLookupStatus::Found || !lookup.file ||
+        lookup.file->bytes.empty()) {
         replyError(res, 404, "artNotFound");
         return;
     }
-    if (!art->etag.empty()) {
-        res.set_header("ETag", art->etag);
-        if (req.get_header_value("If-None-Match") == art->etag) {
+    const std::string_view sniffedType =
+        satellite::screen::sniffImageContentType(lookup.file->bytes);
+    if (sniffedType.empty()) {
+        replyError(res, 404, "artNotFound");
+        return;
+    }
+    const std::string& etag = !lookup.file->etag.empty() ? lookup.file->etag : lookup.etag;
+    if (!etag.empty()) {
+        res.set_header("ETag", etag);
+        if (satellite::ifNoneMatchHits(ifNoneMatch, etag)) {
+            res.set_header("Cache-Control", ART_CACHE_CONTROL);
+            res.set_header("X-Content-Type-Options", "nosniff");
             res.status = 304;
             return;
         }
     }
-    res.set_header("Cache-Control", "private, max-age=3600");
-    res.set_content(art->bytes, art->contentType.empty() ? "image/jpeg" : art->contentType);
+    res.set_header("Cache-Control", ART_CACHE_CONTROL);
+    res.set_header("X-Content-Type-Options", "nosniff");
+    res.set_content(lookup.file->bytes, std::string(sniffedType));
 }
 
 static void registerScreenRoutes(httplib::Server& server, const RouteServices& services) {

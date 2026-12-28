@@ -215,6 +215,7 @@ bool readViewer(const Json& from, ViewerDescriptor& out) {
         out.displayMaxLuminanceNits = static_cast<uint32_t>(maxNits);
     }
     out.cursor = jsonBool(from, "cursor", false);
+    out.liveCodecSwitch = jsonBool(from, "liveCodecSwitch", false);
     const Json audio = jsonObject(from, "audio");
     if (lists(audio, "codecs", "opus")) {
         constexpr long MOST = std::numeric_limits<uint8_t>::max();
@@ -251,6 +252,48 @@ JsonOut appJson(const FoundApp& app, const std::string& desktopName) {
     }
     j["closable"] = isDesktop ? false : app.closable;
     j["sessionModeHint"] = isDesktop ? "desktop" : app.sessionModeHint;
+    return j;
+}
+
+JsonOut artVariantJson(const ArtVariantInfo& info) {
+    JsonOut j;
+    j["available"] = info.available;
+    if (info.available && !info.etag.empty()) {
+        j["etag"] = info.etag;
+    } else {
+        j["etag"] = nullptr;
+    }
+    if (info.available && !info.aspect.empty()) {
+        j["aspect"] = info.aspect;
+    } else {
+        j["aspect"] = nullptr;
+    }
+    return j;
+}
+
+JsonOut libraryAppJson(const FoundApp& app, const std::string& desktopName) {
+    JsonOut j = appJson(app, desktopName);
+    const bool isDesktop = app.id == DESKTOP_APP_ID;
+    const std::string resolvedName = isDesktop && !desktopName.empty() ? desktopName : app.name;
+    j["sortTitle"] = app.sortTitle.empty() ? normalizeSortTitle(resolvedName) : app.sortTitle;
+    j["installed"] = isDesktop ? true : app.installed;
+    j["lastPlayed"] = isDesktop ? uint64_t{0} : app.lastPlayed;
+    j["playtimeMinutes"] = isDesktop ? uint32_t{0} : app.playtimeMinutes;
+    j["sizeOnDiskBytes"] = isDesktop ? uint64_t{0} : app.sizeOnDiskBytes;
+    j["releaseYear"] = isDesktop ? uint16_t{0} : app.releaseYear;
+    JsonOut genres = JsonOut::array();
+    if (!isDesktop) {
+        for (const std::string& genre : app.genres) genres.push_back(genre);
+    }
+    j["genres"] = std::move(genres);
+    j["favorite"] = isDesktop ? false : app.favorite;
+    j["hidden"] = isDesktop ? false : app.hidden;
+    JsonOut art;
+    art["cover"] = artVariantJson(app.art.cover);
+    art["hero"] = artVariantJson(app.art.hero);
+    art["logo"] = artVariantJson(app.art.logo);
+    art["icon"] = artVariantJson(app.art.icon);
+    j["art"] = std::move(art);
     return j;
 }
 
@@ -631,6 +674,7 @@ JsonOut laneCountersJson(const LaneCounters& counters) {
 
 bool parseScreenRequest(const Json& body, ScreenRequest& out) {
     out = {};
+    if (!body.is_object()) return false;
     // A value of another type reads as an empty string, which none of the three takes.
     if (body.contains("app")) {
         out.app = jsonStr(body, "app");
@@ -644,7 +688,6 @@ bool parseScreenRequest(const Json& body, ScreenRequest& out) {
         out.audio = readSoundTarget(jsonStr(body, "audio"));
         if (!out.audio) return false;
     }
-    if (!out.app && !out.video && !out.audio) return false;
     if (const auto keep = body.find("keep"); keep != body.end() && !keep->is_null()) {
         // Any other number is an id that is not live, which is not an error.
         if (!keep->is_number_unsigned()) return false;
@@ -668,21 +711,30 @@ bool parseScreenRequest(const Json& body, ScreenRequest& out) {
             out.onGameExit = parseOnGameExit(ge);
         }
     }
-    if (const auto qsIt = body.find("quickSettings"); qsIt != body.end() && qsIt->is_object()) {
+    if (const auto qsIt = body.find("quickSettings"); qsIt != body.end() && !qsIt->is_null()) {
+        if (!qsIt->is_object()) return false;
         QuickSettings qs;
         const Json& q = *qsIt;
         long v = 0;
-        if (jsonTryInt(q, "maxWidth", v) && v >= 2 && v <= MAX_SIDE) {
+        if (jsonTryInt(q, "targetWidth", v) && (v == 0 || (v >= 2 && v <= MAX_SIDE))) {
+            qs.targetWidth = static_cast<uint32_t>(v);
+        }
+        if (jsonTryInt(q, "targetHeight", v) && (v == 0 || (v >= 2 && v <= MAX_SIDE))) {
+            qs.targetHeight = static_cast<uint32_t>(v);
+        }
+        if (jsonTryInt(q, "maxWidth", v) && (v == 0 || (v >= 2 && v <= MAX_SIDE))) {
             qs.maxWidth = static_cast<uint32_t>(v);
         }
-        if (jsonTryInt(q, "maxHeight", v) && v >= 2 && v <= MAX_SIDE) {
+        if (jsonTryInt(q, "maxHeight", v) && (v == 0 || (v >= 2 && v <= MAX_SIDE))) {
             qs.maxHeight = static_cast<uint32_t>(v);
         }
-        if (jsonTryInt(q, "maxFps", v) && v >= 1 && v <= MAX_SIDE) {
+        if (jsonTryInt(q, "maxFps", v) && (v == 0 || (v >= 1 && v <= MAX_SIDE))) {
             qs.maxFps = static_cast<uint32_t>(v);
         }
-        if (jsonTryInt(q, "maxBitrateKbps", v) && v >= 5'000 && v <= 250'000) {
+        if (jsonTryInt(q, "maxBitrateKbps", v) && (v == 0 || (v >= 5'000 && v <= 250'000))) {
             qs.maxBitrateKbps = static_cast<uint32_t>(v);
+        } else if (q.contains("maxBitrateKbps") && jsonStr(q, "maxBitrateKbps") == "auto") {
+            qs.maxBitrateKbps = 0U;
         }
         const std::string hdr = jsonStr(q, "hdr");
         if (hdr == "off" || hdr == "sdr") {
@@ -693,14 +745,16 @@ bool parseScreenRequest(const Json& body, ScreenRequest& out) {
             qs.hdr = HdrMode::Auto;
         }
         const std::string codec = jsonStr(q, "codec");
-        if (codec == "h264") {
-            qs.codec = VideoCodec::H264;
+        if (codec == "auto") {
+            qs.codec = CodecPreference::Auto;
+        } else if (codec == "h264") {
+            qs.codec = CodecPreference::H264;
         } else if (codec == "hevc") {
-            qs.codec = VideoCodec::Hevc;
+            qs.codec = CodecPreference::Hevc;
         } else if (codec == "av1") {
-            qs.codec = VideoCodec::Av1;
+            qs.codec = CodecPreference::Av1;
         } else if (codec == "pyrowave") {
-            qs.codec = VideoCodec::PyroWave;
+            qs.codec = CodecPreference::PyroWave;
         }
         const std::string chroma = jsonStr(q, "chroma");
         if (chroma == "420") {
@@ -708,14 +762,33 @@ bool parseScreenRequest(const Json& body, ScreenRequest& out) {
         } else if (chroma == "444") {
             qs.chroma = ChromaSubsampling::Yuv444;
         }
-        if (jsonTryInt(q, "audioChannels", v) && v >= 1 && v <= AUDIO_MAX_CHANNELS) {
+        if (jsonTryInt(q, "audioChannels", v) && v >= 0 && v <= AUDIO_MAX_CHANNELS) {
             qs.audioChannels = static_cast<uint8_t>(v);
         }
         const std::string pacing = jsonStr(q, "pacingMode");
-        if (pacing == "lowest_latency" || pacing == "balanced" || pacing == "smooth") {
-            qs.pacingMode = pacing;
+        if (const std::optional<PacingMode> parsedPacing = parsePacingMode(pacing)) {
+            qs.pacingMode = parsedPacing;
+        }
+        const std::string displayStrategy = jsonStr(q, "displayStrategy");
+        if (displayStrategy == "auto") {
+            qs.displayStrategy = DisplayStrategyPreference::Auto;
+        } else if (displayStrategy == "virtual" || displayStrategy == "virtual_capture" ||
+                   displayStrategy == "virtual_driver_encode") {
+            qs.displayStrategy = DisplayStrategyPreference::Virtual;
+        } else if (displayStrategy == "physical" || displayStrategy == "physical_mirror") {
+            qs.displayStrategy = DisplayStrategyPreference::Physical;
+        }
+        if (!out.sessionMode && q.contains("sessionMode")) {
+            const std::string sm = jsonStr(q, "sessionMode");
+            if (sm == "auto" || sm == "game" || sm == "desktop") {
+                out.sessionMode = parseSessionModeKind(sm);
+            }
         }
         out.quickSettings = std::move(qs);
+    }
+    if (!out.app && !out.video && !out.audio && !out.quickSettings && !out.sessionMode &&
+        !out.onGameExit) {
+        return false;
     }
     return true;
 }
@@ -762,8 +835,9 @@ JsonOut screenLibraryJson(const ScreenService::LibraryDocument& library,
                           const std::string& desktopName) {
     JsonOut j;
     j["epoch"] = library.epoch;
+    j["catalogVersion"] = library.catalogVersion;
     JsonOut arr = JsonOut::array();
-    for (const FoundApp& app : library.apps) arr.push_back(appJson(app, desktopName));
+    for (const FoundApp& app : library.apps) arr.push_back(libraryAppJson(app, desktopName));
     j["apps"] = std::move(arr);
     return j;
 }

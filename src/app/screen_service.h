@@ -84,20 +84,6 @@ struct ScreenSettings {
     std::function<bool()> discoverLocalGames{};
 };
 
-// Additive Protocol 7 / D-101 stream quick-settings overrides on POST /api/screen.
-// 0 or std::nullopt = Auto (unchanged).
-struct QuickSettings {
-    uint32_t maxWidth = 0;
-    uint32_t maxHeight = 0;
-    uint32_t maxFps = 0;
-    uint32_t maxBitrateKbps = 0; // 5000..250000 clamps PictureRates::capBps
-    std::optional<HdrMode> hdr;
-    std::optional<VideoCodec> codec;
-    std::optional<ChromaSubsampling> chroma;
-    uint8_t audioChannels = 0;
-    std::string pacingMode; // "lowest_latency" | "balanced" | "smooth"
-};
-
 // A paired device that proved its key, and the address it asked from.
 struct ScreenCaller {
     std::string deviceId;
@@ -338,10 +324,17 @@ class ScreenService final : public IScreenSessionsPort {
     // Full discovered local game & launcher catalog (GET /api/screen/library).
     struct LibraryDocument {
         uint32_t epoch = 0;
+        uint64_t catalogVersion = 0;
         std::vector<FoundApp> apps;
     };
     LibraryDocument library();
-    // Offline artwork bytes for `id` (GET /api/screen/apps/{id}/art & /artwork).
+    // Thread-safe conditional offline artwork lookup backed by LibraryIndexService.
+    // Never goes through onPort() and never acquires screen.state (mutex_).
+    ArtLookupResult lookupArt(std::string_view appId, AppArtVariant variant,
+                              std::string_view ifNoneMatch = {});
+    // Monotonic library catalog version (off onPort and off screen.state).
+    uint64_t catalogVersion() const;
+    // Offline artwork bytes for `id` (forwards to lookupArt; never uses onPort()).
     std::optional<AppArtFile> appArt(const std::string& appId, std::string_view variant);
     // Toggles the Cast receiver's Telemetry HUD live (`off`, `intro`, or `pinned`).
     // Returns true when a Cast device is currently showing and was sent the update.
@@ -404,6 +397,7 @@ class ScreenService final : public IScreenSessionsPort {
         StreamParams params;
         StreamSalt salt{};
         ViewerTag viewerTag{};
+        QuickSettings quickSettings{};
     };
     struct Job {
         enum class Kind : uint8_t { DirectorEffect, SetCastOverlay };
@@ -458,6 +452,10 @@ class ScreenService final : public IScreenSessionsPort {
     void tickBlankConfirm();
     void recomputeStrategyDecisionsLocked(DisplayStrategyDecision& displayOut,
                                           SoundStrategyDecision& soundOut) const;
+    DisplayStrategy
+    effectiveDisplayStrategyForLocked(std::optional<DisplayStrategyPreference> pref) const;
+    HostScreen effectiveHostScreenForLocked(DisplayStrategy activeStrategy) const;
+    bool hasActiveVideoDisplayOverrideLocked() const;
 
     // The worker's.
     void run();
@@ -535,7 +533,6 @@ class ScreenService final : public IScreenSessionsPort {
     std::string pinnedAppId_;
     std::optional<SessionModeKind> sessionModeOverride_;
     std::optional<OnGameExit> onGameExitOverride_;
-    uint32_t maxBitrateKbpsOverride_ = 0;
     std::map<std::string, Device> devices_;
     std::map<uint32_t, Stream> streams_;
     std::vector<Job> jobs_;
@@ -548,7 +545,11 @@ class ScreenService final : public IScreenSessionsPort {
     std::optional<CastPicture> castPicture_;
     std::optional<ScreenOverview::CastFailure> castFailure_;
     Clock::time_point castFailedAt_;
+    HostScreen rawHostScreen_;
     HostScreen hostScreen_;
+    uint32_t physicalScreenWidth_ = 0U;
+    uint32_t physicalScreenHeight_ = 0U;
+    uint32_t physicalScreenRefreshHz_ = 0U;
     CaptureStrategy captureStrategy_ = CaptureStrategy::Mirror;
     std::string encoderName_;
     bool softwareEncoder_ = false;
@@ -644,6 +645,7 @@ class ScreenService final : public IScreenSessionsPort {
       public:
         void reset(IExternalMediaSink* sink, uint64_t targetBps, uint32_t fps,
                    uint32_t maxBytes) noexcept;
+        void reconfigure(uint64_t targetBps, uint32_t fps, uint32_t maxBytes) noexcept;
         void detachSink() noexcept;
         void requestKeyframe() noexcept;
         void requestRepair(uint32_t refFrame) noexcept;
@@ -697,6 +699,8 @@ class ScreenService final : public IScreenSessionsPort {
     };
     std::optional<ActiveExternalMedia> externalMedia_;
     uint64_t externalGen_ = 0U;
+    uint64_t externalPictureGen_ = 0U;
+    uint64_t externalSoundGen_ = 0U;
     bool externalPictureActive_ = false;
     bool externalSoundActive_ = false;
     std::condition_variable_any externalStopCv_;

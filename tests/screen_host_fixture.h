@@ -9,6 +9,7 @@
 #include "adapters/screen/synthetic_picture.h"
 #include "adapters/screen/synthetic_sound.h"
 #include "app/screen_service.h"
+#include "core/screen/library_index.h"
 #include "core/session_service.h"
 #include "net/udp_media_socket.h"
 #include "screen_lane_viewer.h"
@@ -152,15 +153,36 @@ class BreakablePicture final : public IPicturePort {
     std::atomic<bool> letGo{false};
     std::atomic<CaptureStrategy> strategy{CaptureStrategy::Mirror};
     std::atomic<uint32_t> starts{0};
+    std::atomic<uint32_t> reconfigures{0};
+    std::atomic<uint32_t> stops{0};
     std::atomic<uint32_t> supportReads{0};
     std::atomic<uint32_t> consentCalls{0};
     std::atomic<uint32_t> consentDelayMs{0};
+    std::atomic<bool> hdr10Supported{false};
+    std::atomic<bool> customVdd{false};
+    VirtualDisplayDriverInfo vddInfo;
+    std::optional<PictureStart> lastStart;
+    std::mutex stateMutex;
     SyntheticPicture inner;
 
     PictureSupport support() override {
         supportReads++;
         PictureSupport out = inner.support();
         out.captureStrategy = strategy.load();
+        if (hdr10Supported.load()) {
+            out.hdr10Supported = true;
+            out.screen.hdr10 = true;
+            for (uint8_t i = 0; i < out.screen.encoderCount; ++i) {
+                if (out.screen.encoders[i].codec == VideoCodec::Hevc ||
+                    out.screen.encoders[i].codec == VideoCodec::Av1) {
+                    out.screen.encoders[i].hdr10 = true;
+                }
+            }
+        }
+        if (customVdd.load()) {
+            const std::lock_guard<std::mutex> lk(stateMutex);
+            out.virtualDisplayDriver = vddInfo;
+        }
         if (notPermitted) {
             out.reason = PictureReason::NotPermitted;
             out.detail = "consent needed";
@@ -182,6 +204,10 @@ class BreakablePicture final : public IPicturePort {
     }
     PictureStartResult start(const PictureStart& what, IPictureSink& sink) override {
         starts++;
+        {
+            const std::lock_guard<std::mutex> lk(stateMutex);
+            lastStart = what;
+        }
         switch (how.load()) {
         case Break::No:
             break;
@@ -209,7 +235,26 @@ class BreakablePicture final : public IPicturePort {
         }
         return inner.start(what, sink);
     }
-    void stop() override { inner.stop(); }
+    PictureStartResult reconfigure(const PictureStart& next, IPictureSink& sink) override {
+        reconfigures++;
+        {
+            const std::lock_guard<std::mutex> lk(stateMutex);
+            lastStart = next;
+        }
+        if (how.load() == Break::Refuses) {
+            PictureStartResult out;
+            out.stage = PictureStage::Encode;
+            out.code = -12903;
+            out.detail = PLATFORM_WORDS;
+            return out;
+        }
+        inner.stop();
+        return inner.start(next, sink);
+    }
+    void stop() override {
+        stops++;
+        inner.stop();
+    }
     void setChangeCallback(std::function<void()> changed) override {
         changed_ = changed;
         inner.setChangeCallback(std::move(changed));
@@ -276,13 +321,35 @@ class ListedApps final : public IAppsPort {
     std::atomic<bool> refuses{false};
     std::atomic<bool> hangs{false}; // in start(), for as long as it is set
     std::atomic<AppCloseAttempt> closeResult{AppCloseAttempt::Requested};
+    std::atomic<uint32_t> artLookupDelayMs{0};
+    std::atomic<uint32_t> artLookups{0};
 
     void set(std::vector<FoundApp> apps) {
         {
             const std::lock_guard<std::mutex> lock(mutex_);
             apps_ = std::move(apps);
         }
-        changed_();
+        if (changed_) changed_();
+    }
+    void setLibrary(std::vector<FoundApp> apps, uint64_t version = 1) {
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            libraryApps_ = std::move(apps);
+            hasCustomLibrary_ = true;
+            catalogVersion_.store(version, std::memory_order_release);
+        }
+        if (changed_) changed_();
+    }
+    void setCatalogVersion(uint64_t version) {
+        catalogVersion_.store(version, std::memory_order_release);
+    }
+    void setArt(const std::string& id, AppArtVariant variant, AppArtFile file) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        art_[{id, appArtVariantIndex(variant)}] = std::move(file);
+    }
+    void attachLibraryIndex(LibraryIndexService* index) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        libraryIndex_ = index;
     }
     std::string calls() {
         const std::lock_guard<std::mutex> lock(mutex_);
@@ -291,6 +358,59 @@ class ListedApps final : public IAppsPort {
     std::vector<FoundApp> list() override {
         const std::lock_guard<std::mutex> lock(mutex_);
         return apps_;
+    }
+    std::vector<FoundApp> library() override {
+        LibraryIndexService* idx = nullptr;
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            if (hasCustomLibrary_) return libraryApps_;
+            idx = libraryIndex_;
+            if (idx == nullptr) return apps_;
+        }
+        const auto snap = idx->snapshot();
+        return snap ? snap->apps : std::vector<FoundApp>{};
+    }
+    std::optional<AppArtFile> appArt(const std::string& id, std::string_view variant) override {
+        const ArtLookupResult res = lookupArt(id, variant, {});
+        if (res.status == ArtLookupStatus::Found) return res.file;
+        return std::nullopt;
+    }
+    ArtLookupResult lookupArt(const std::string& id, std::string_view variant,
+                              std::string_view ifNoneMatch = {}) override {
+        artLookups.fetch_add(1U, std::memory_order_relaxed);
+        const uint32_t delay = artLookupDelayMs.load(std::memory_order_acquire);
+        if (delay > 0U) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        LibraryIndexService* idx = nullptr;
+        std::optional<AppArtFile> found;
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            idx = libraryIndex_;
+            if (idx == nullptr) {
+                const auto it = art_.find({id, appArtVariantIndex(parseAppArtVariant(variant))});
+                if (it != art_.end()) found = it->second;
+            }
+        }
+        if (idx != nullptr) return idx->getArt(id, variant, ifNoneMatch);
+        if (!found || found->bytes.empty()) {
+            return {ArtLookupStatus::NotFound, std::nullopt, {}};
+        }
+        if (!ifNoneMatch.empty() && !found->etag.empty() && ifNoneMatch == found->etag) {
+            return {ArtLookupStatus::NotModified, std::nullopt, found->etag};
+        }
+        std::string etag = found->etag;
+        return {ArtLookupStatus::Found, std::move(found), std::move(etag)};
+    }
+    uint64_t catalogVersion() const override {
+        LibraryIndexService* idx = nullptr;
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            idx = libraryIndex_;
+        }
+        if (idx != nullptr) {
+            const auto snap = idx->snapshot();
+            return snap ? snap->catalogVersion : 0U;
+        }
+        return catalogVersion_.load(std::memory_order_acquire);
     }
     std::optional<int64_t> start(const std::string& id) override {
         note("start " + id);
@@ -314,8 +434,13 @@ class ListedApps final : public IAppsPort {
         const std::lock_guard<std::mutex> lock(mutex_);
         calls_ += call + ";";
     }
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::vector<FoundApp> apps_;
+    std::vector<FoundApp> libraryApps_;
+    bool hasCustomLibrary_ = false;
+    std::atomic<uint64_t> catalogVersion_{0};
+    std::map<std::pair<std::string, size_t>, AppArtFile> art_;
+    LibraryIndexService* libraryIndex_ = nullptr;
     std::string calls_;
     std::function<void()> changed_;
 };

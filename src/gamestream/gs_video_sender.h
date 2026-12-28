@@ -80,11 +80,9 @@ class GameStreamVideoSender {
     bool hasPeer() const noexcept { return hasPeer_.load(std::memory_order_acquire); }
 
     // Registers an optional direct packet sink (used for deterministic tests or
-    // custom transport injection without touching sockets).
-    void setPacketSink(RawPacketSinkFn sink, void* user) noexcept {
-        sinkUser_ = user;
-        sinkFn_ = sink;
-    }
+    // custom transport injection without touching sockets). Drains any in-flight
+    // sink invocation before updating or clearing the callback/context pair.
+    void setPacketSink(RawPacketSinkFn sink, void* user) noexcept;
 
     // Polls non-blocking UDP socket for incoming client NAT hole-punch pings
     // (`[16B X-SS-Ping-Payload][u32 LE seq]`) to latch peer endpoint. Zero allocs.
@@ -140,8 +138,9 @@ class GameStreamVideoSender {
     uint16_t rtpSeq_ = 0U;
     uint32_t streamPacketIndex_ = 0U;
 
-    RawPacketSinkFn sinkFn_ = nullptr;
-    void* sinkUser_ = nullptr;
+    std::atomic<RawPacketSinkFn> sinkFn_{nullptr};
+    std::atomic<void*> sinkUser_{nullptr};
+    std::atomic<uint32_t> sinkInFlight_{0U};
 
     std::atomic<intptr_t> udpSock_{-1};
     std::atomic<uint16_t> boundPort_{0};
@@ -155,6 +154,9 @@ class GameStreamVideoSender {
         std::atomic<uint32_t> value{20000U};
     };
     PaddedBitrate targetBitrateKbps_{};
+    std::atomic<uint32_t> minBitrateKbps_{5000U};
+    std::atomic<uint32_t> maxBitrateKbps_{20000U};
+    std::atomic<uint32_t> baseFecPercent_{20U};
     std::atomic<uint8_t> currentFecPercent_{20U};
     std::atomic<uint32_t> lastConfirmedLtrFrame_{0U};
     std::atomic<bool> hasConfirmedLtrFrame_{false};

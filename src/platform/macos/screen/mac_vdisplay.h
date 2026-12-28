@@ -41,6 +41,9 @@ class MacVirtualDisplayPort final : public IVirtualDisplayPort {
     VirtualDisplayDriverInfo probeDriver() override;
     VirtualDisplayState startVirtualDisplay(const VirtualDisplayStartSpec& spec,
                                             std::string& errorDetail) override;
+    // Updates the mounted CGVirtualDisplay mode in place via applySettings: without
+    // unplugging the display. Returns false if inactive or outside descriptor max bounds.
+    bool updateVirtualDisplayMode(const VirtualDisplayStartSpec& spec, std::string& errorDetail);
     void stopVirtualDisplay() override;
     VirtualDisplayState currentState() const override;
 

@@ -792,6 +792,20 @@ void testNativeStreamIdRange() {
         const auto firstWireByte = static_cast<uint8_t>(id >> 24U);
         EXPECT(firstWireByte >= 192U);
     }
+
+    TEST("LanePicture packs userCapBps + PacingMode into a single lock-free 64-bit atomic");
+    static_assert(std::atomic<uint64_t>::is_always_lock_free);
+    const std::array<uint64_t, 4> caps = {0ULL, 10'000'000ULL, 250'000'000ULL,
+                                          LanePicture::RATE_CAP_MASK};
+    const std::array<PacingMode, 3> modes = {PacingMode::Balanced, PacingMode::LowestLatency,
+                                             PacingMode::Smooth};
+    for (const uint64_t cap : caps) {
+        for (const PacingMode mode : modes) {
+            const uint64_t packed = LanePicture::packRateTuning(cap, mode);
+            EXPECT_EQ(LanePicture::unpackUserCapBps(packed), cap);
+            EXPECT(LanePicture::unpackPacingMode(packed) == mode);
+        }
+    }
 }
 
 } // namespace

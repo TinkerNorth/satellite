@@ -813,6 +813,15 @@ static void test_hostBlock_d95ScreenAndSoundCapabilities() {
     caps.screen.hdrMode = screen::HdrMode::Auto;
     caps.screen.displays.push_back(screen::DisplayDescriptor{
         "disp-1", "Display 1", "CANARY-PRIVATE-MONITOR-NAME", 2560, 1440, 144, true, true, false});
+    caps.screen.encoders.push_back(
+        screen::HostEncoder{screen::VideoCodec::Hevc, 8192, 8192, true, true});
+    caps.screen.encoders.push_back(
+        screen::HostEncoder{screen::VideoCodec::Av1, 7680, 4320, true, false});
+    caps.screen.virtualDisplayMaxWidth = 7680;
+    caps.screen.virtualDisplayMaxHeight = 4320;
+    caps.screen.virtualDisplayMaxRefreshHz = 240;
+    caps.screen.physicalMaxRefreshHz = 144;
+    caps.screen.liveReconfigureSupported = true;
     caps.sound.strategyConfigured = screen::SoundStrategy::Auto;
     caps.sound.strategyActive = screen::SoundStrategy::VirtualSink;
     caps.sound.strategies[0] = {"auto", true, true, screen::StrategyReason::None};
@@ -829,6 +838,16 @@ static void test_hostBlock_d95ScreenAndSoundCapabilities() {
     EXPECT(json.find("\"label\":\"Display 1\"") != std::string::npos);
     EXPECT(json.find("CANARY-PRIVATE-MONITOR-NAME") == std::string::npos);
     EXPECT(json.find("friendlyName") == std::string::npos);
+    EXPECT(json.find("\"codecs\":[\"hevc\",\"av1\"]") != std::string::npos);
+    EXPECT(json.find("\"chroma444\":true") != std::string::npos);
+    EXPECT(json.find("\"maxWidth\":8192") != std::string::npos);
+    EXPECT(json.find("\"virtualDisplayMaxWidth\":7680") != std::string::npos);
+    EXPECT(json.find("\"virtualDisplayMaxHeight\":4320") != std::string::npos);
+    EXPECT(json.find("\"virtualDisplayMaxRefreshHz\":240") != std::string::npos);
+    EXPECT(json.find("\"physicalMaxRefreshHz\":144") != std::string::npos);
+    EXPECT(json.find("\"liveReconfigureSupported\":true") != std::string::npos);
+    EXPECT(json.find("\"pacingModes\":[\"lowest_latency\",\"balanced\",\"smooth\"]") !=
+           std::string::npos);
     EXPECT(json.find("\"strategyActive\":\"virtual_sink\"") != std::string::npos);
     EXPECT(json.find("\"periodMs\":5") != std::string::npos);
 }

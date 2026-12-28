@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <thread>
 
 namespace satellite::gamestream {
 namespace {
@@ -86,6 +87,9 @@ bool GameStreamVideoSender::configure(const VideoSenderConfig& config) {
     }
 
     targetBitrateKbps_.value.store(config_.initialBitrateKbps, std::memory_order_release);
+    minBitrateKbps_.store(config_.minBitrateKbps, std::memory_order_release);
+    maxBitrateKbps_.store(config_.maxBitrateKbps, std::memory_order_release);
+    baseFecPercent_.store(config_.baseFecPercent, std::memory_order_release);
     currentFecPercent_.store(static_cast<uint8_t>(config_.baseFecPercent),
                              std::memory_order_release);
     lastConfirmedLtrFrame_.store(0U, std::memory_order_release);
@@ -222,15 +226,25 @@ void GameStreamVideoSender::ensureParityMatrix(size_t dataShards, size_t parityS
     }
 }
 
+void GameStreamVideoSender::setPacketSink(RawPacketSinkFn sink, void* user) noexcept {
+    sinkFn_.store(nullptr, std::memory_order_seq_cst);
+    while (sinkInFlight_.load(std::memory_order_seq_cst) != 0U) { std::this_thread::yield(); }
+    sinkUser_.store(user, std::memory_order_relaxed);
+    if (sink != nullptr) { sinkFn_.store(sink, std::memory_order_seq_cst); }
+}
+
 void GameStreamVideoSender::flushPacketBatch() noexcept {
     const size_t count = txBatchCount_;
     txBatchCount_ = 0U;
     if (count == 0U) { return; }
 
-    if (sinkFn_ != nullptr) {
-        for (size_t i = 0U; i < count; ++i) {
-            sinkFn_(sinkUser_, txBatchBuf_[i].data(), txBatchLen_[i]);
+    if (sinkFn_.load(std::memory_order_acquire) != nullptr) {
+        sinkInFlight_.fetch_add(1U, std::memory_order_seq_cst);
+        if (const RawPacketSinkFn fn = sinkFn_.load(std::memory_order_seq_cst); fn != nullptr) {
+            void* const user = sinkUser_.load(std::memory_order_relaxed);
+            for (size_t i = 0U; i < count; ++i) { fn(user, txBatchBuf_[i].data(), txBatchLen_[i]); }
         }
+        sinkInFlight_.fetch_sub(1U, std::memory_order_seq_cst);
     }
 
     const auto fd = udpSock_.load(std::memory_order_acquire);
@@ -444,6 +458,10 @@ void GameStreamVideoSender::handleFrameFecStatus(const VideoFeedbackEvent& event
     const uint32_t rcvdTotal = rcvdData + uint32_t{event.receivedParityShards};
     if (totalData == 0U) { return; }
 
+    const uint32_t minBw = minBitrateKbps_.load(std::memory_order_acquire);
+    const uint32_t maxBw = maxBitrateKbps_.load(std::memory_order_acquire);
+    const auto floorFec = static_cast<uint8_t>(baseFecPercent_.load(std::memory_order_acquire));
+
     if (rcvdData >= totalData && event.missingBeforeHighest == 0U) {
         // Completely clean frame: advance confirmed LTR reference and ramp up smoothly.
         lastConfirmedLtrFrame_.store(event.frameIndex, std::memory_order_release);
@@ -454,12 +472,10 @@ void GameStreamVideoSender::handleFrameFecStatus(const VideoFeedbackEvent& event
         if ((streak % CLEAN_STREAK_FOR_RAMP) == 0U) {
             const uint32_t curBw = targetBitrateKbps_.value.load(std::memory_order_relaxed);
             const uint32_t step = std::max<uint32_t>(250U, curBw / 20U); // +5%
-            targetBitrateKbps_.value.store(
-                clampU32(curBw + step, config_.minBitrateKbps, config_.maxBitrateKbps),
-                std::memory_order_release);
+            targetBitrateKbps_.value.store(clampU32(curBw + step, minBw, maxBw),
+                                           std::memory_order_release);
 
             const uint8_t curFec = currentFecPercent_.load(std::memory_order_relaxed);
-            const auto floorFec = static_cast<uint8_t>(config_.baseFecPercent);
             if (curFec > floorFec) {
                 const uint8_t eased =
                     curFec >= floorFec + 2U ? static_cast<uint8_t>(curFec - 2U) : floorFec;
@@ -483,9 +499,8 @@ void GameStreamVideoSender::handleFrameFecStatus(const VideoFeedbackEvent& event
                 static_cast<uint8_t>(std::min<uint32_t>(MAX_FEC_PERCENT, uint32_t{curFec} + 5U)),
                 std::memory_order_release);
             const uint32_t curBw = targetBitrateKbps_.value.load(std::memory_order_relaxed);
-            targetBitrateKbps_.value.store(
-                clampU32((curBw * 90U) / 100U, config_.minBitrateKbps, config_.maxBitrateKbps),
-                std::memory_order_release);
+            targetBitrateKbps_.value.store(clampU32((curBw * 90U) / 100U, minBw, maxBw),
+                                           std::memory_order_release);
         }
         return;
     }
@@ -495,9 +510,8 @@ void GameStreamVideoSender::handleFrameFecStatus(const VideoFeedbackEvent& event
     unrecoverableFrames_.fetch_add(1U, std::memory_order_relaxed);
     idrRequested_.store(true, std::memory_order_release);
     const uint32_t curBw = targetBitrateKbps_.value.load(std::memory_order_relaxed);
-    targetBitrateKbps_.value.store(
-        clampU32((curBw * 75U) / 100U, config_.minBitrateKbps, config_.maxBitrateKbps),
-        std::memory_order_release);
+    targetBitrateKbps_.value.store(clampU32((curBw * 75U) / 100U, minBw, maxBw),
+                                   std::memory_order_release);
     const uint8_t curFec = currentFecPercent_.load(std::memory_order_relaxed);
     currentFecPercent_.store(
         static_cast<uint8_t>(std::min<uint32_t>(MAX_FEC_PERCENT, uint32_t{curFec} + 10U)),
@@ -506,9 +520,10 @@ void GameStreamVideoSender::handleFrameFecStatus(const VideoFeedbackEvent& event
 
 void GameStreamVideoSender::onVideoFeedback(const VideoFeedbackEvent& event) noexcept {
     const auto cutBitrate = [this](uint32_t keepPercent) noexcept {
+        const uint32_t minBw = minBitrateKbps_.load(std::memory_order_acquire);
+        const uint32_t maxBw = maxBitrateKbps_.load(std::memory_order_acquire);
         const uint32_t cur = targetBitrateKbps_.value.load(std::memory_order_relaxed);
-        const uint32_t next =
-            clampU32((cur * keepPercent) / 100U, config_.minBitrateKbps, config_.maxBitrateKbps);
+        const uint32_t next = clampU32((cur * keepPercent) / 100U, minBw, maxBw);
         targetBitrateKbps_.value.store(next, std::memory_order_release);
     };
     const auto bumpFec = [this](uint8_t delta) noexcept {

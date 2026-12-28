@@ -10,6 +10,7 @@
 
 #include "core/screen/media_wire.h"
 #include "core/screen/path_estimator.h"
+#include "core/screen/stream_params.h"
 
 #include <array>
 #include <cstddef>
@@ -41,6 +42,10 @@ class PathWait {
     };
 
     explicit PathWait(uint32_t frameIntervalUs) noexcept;
+
+    void setPacingMode(PacingMode mode) noexcept;
+    PacingMode pacingMode() const noexcept { return pacingMode_; }
+    uint64_t fullAboveUs() const noexcept { return fullAboveUs_; }
 
     void onFlightSent(const PathFlight& flight) noexcept;
     Turn onReport(const ReportMessage& report, uint64_t nowUs) noexcept;
@@ -74,6 +79,7 @@ class PathWait {
 
     uint64_t intervalUs_;
     uint64_t fullAboveUs_;
+    PacingMode pacingMode_ = PacingMode::Balanced;
     std::array<Sent, FLIGHTS> sent_{};
     uint32_t newest_ = 0; // counts the flights; 0: none yet
 

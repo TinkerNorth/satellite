@@ -346,6 +346,7 @@ void ScreenSender::obey(ScreenLane& lane) noexcept {
     const uint32_t serial = picture != nullptr ? picture->serial : 0;
     if (serial != send.pictureSerial) {
         send.pictureSerial = serial;
+        send.tuningGen = 0;
         send.pacedFlight.reset();
         send.deferredReport.reset();
         send.repair.reset();
@@ -358,7 +359,16 @@ void ScreenSender::obey(ScreenLane& lane) noexcept {
             send.life.setPicture(false, 0, nowUs);
         }
     }
-    if (picture != nullptr) send.life.setPictureBlocked(picture->link.blocked());
+    if (picture != nullptr) {
+        const uint32_t gen = picture->tuningGen.load(std::memory_order_acquire);
+        if (gen != send.tuningGen) {
+            send.tuningGen = gen;
+            const uint64_t packed = picture->rateTuningPacked.load(std::memory_order_acquire);
+            send.schedule.setRateTuning(LanePicture::unpackUserCapBps(packed),
+                                        LanePicture::unpackPacingMode(packed));
+        }
+        send.life.setPictureBlocked(picture->link.blocked());
+    }
     const uint8_t reason = lane.endReason.load(std::memory_order_seq_cst);
     if (reason != 0) apply(lane, send.life.end(static_cast<EndReason>(reason), nowUs));
 }

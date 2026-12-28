@@ -206,6 +206,14 @@ class IPicturePort {
     // The control calls: one thread at a time, and allowed to take their time.
     virtual PictureSupport support() = 0;
     virtual PictureStartResult start(const PictureStart& what, IPictureSink& sink) = 0;
+    // Reconfigures an active pipeline in place (e.g. resolution, refresh rate, or
+    // HDR10 <-> SDR change) without unplugging a mounted virtual display when the
+    // virtual display strategy stays active. The previous sink is never called again
+    // once this returns; if started, `sink` becomes the active sink.
+    virtual PictureStartResult reconfigure(const PictureStart& next, IPictureSink& sink) {
+        stop();
+        return start(next, sink);
+    }
     // The sink is not called again once this returns. Harmless when not started.
     virtual void stop() = 0;
 

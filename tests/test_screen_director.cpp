@@ -3,6 +3,7 @@
 #include "screen_test_support.h"
 
 #include "core/screen/app_table.h"
+#include "core/screen/frame_schedule.h"
 #include "core/screen/screen_director.h"
 #include "test_util.h"
 
@@ -1738,6 +1739,242 @@ void testAnySequence() {
 
 } // namespace
 
+void testD103QuickSettingsAndLiveReconfigure() {
+    TEST("D-103 stream_params: applyQuickSettings supports HDR10/SDR/Auto, intentional virtual "
+         "supersampling, and preserves 16:10 / 21:9 aspect ratios under matchClientMode");
+    HostScreen vhost = host1080();
+    vhost.width = 7680;
+    vhost.height = 4320;
+    vhost.refreshHz = 240;
+    vhost.virtualRefreshHz = 240;
+    vhost.displayMode = DisplayStrategy::VirtualCapture;
+    vhost.matchClientMode = true;
+    vhost.hdr10 = true;
+    vhost.hdrMode = HdrMode::Auto;
+    vhost.encoders[0] = {VideoCodec::H264, 4096, 4096, false, false};
+    vhost.encoders[1] = {VideoCodec::Hevc, 8192, 8192, true, true};
+
+    // 4K 240 Hz client on virtual host gets full 4K 240 Hz HDR10.
+    ViewerDescriptor client4k = viewerAt(5000);
+    client4k.video[0] = {VideoCodec::Hevc, 3840, 2160, 240, true, true};
+    client4k.displayWidth = 3840;
+    client4k.displayHeight = 2160;
+    client4k.displayRefreshHz = 240;
+    client4k.displayHdr10 = true;
+    const VideoParams native4k = need(pickVideo(client4k, vhost));
+    EXPECT_EQ(native4k.width, 3840U);
+    EXPECT_EQ(native4k.height, 2160U);
+    EXPECT_EQ(native4k.fps, 240U);
+    EXPECT(native4k.hdr10);
+    EXPECT_EQ(int{native4k.bitDepth}, 10);
+
+    // 16:10 handheld (1280x800 @ 90 Hz) and 21:9 ultrawide (3440x1440 @ 165 Hz) are never clamped
+    // into 16:9 buckets under virtual matchClientMode.
+    ViewerDescriptor handheld = client4k;
+    handheld.displayWidth = 1280;
+    handheld.displayHeight = 800;
+    handheld.displayRefreshHz = 90;
+    const VideoParams deckVideo = need(pickVideo(handheld, vhost));
+    EXPECT_EQ(deckVideo.width, 1280U);
+    EXPECT_EQ(deckVideo.height, 800U);
+    EXPECT_EQ(deckVideo.fps, 90U);
+
+    ViewerDescriptor ultrawide = client4k;
+    ultrawide.displayWidth = 3440;
+    ultrawide.displayHeight = 1440;
+    ultrawide.displayRefreshHz = 165;
+    const VideoParams uwVideo = need(pickVideo(ultrawide, vhost));
+    EXPECT_EQ(uwVideo.width, 3440U);
+    EXPECT_EQ(uwVideo.height, 1440U);
+    EXPECT_EQ(uwVideo.fps, 165U);
+
+    // Intentional supersampling: 1080p client requesting 1440p virtual display target.
+    ViewerDescriptor laptop1080 = client4k;
+    laptop1080.displayWidth = 1920;
+    laptop1080.displayHeight = 1080;
+    laptop1080.displayRefreshHz = 60;
+    laptop1080.video[0].hdr10 = false;
+    QuickSettings qs;
+    qs.targetWidth = 2560;
+    qs.targetHeight = 1440;
+    qs.hdr = HdrMode::Hdr10;
+    const ViewerDescriptor supersampled = applyQuickSettings(laptop1080, qs, true);
+    const VideoParams superVideo = need(pickVideo(supersampled, vhost));
+    EXPECT_EQ(superVideo.width, 2560U);
+    EXPECT_EQ(superVideo.height, 1440U);
+    EXPECT(superVideo.hdr10);
+
+    // Host owner SDR lock (M-5/D-12) still overrides client hdr=Hdr10 request.
+    HostScreen hostSdrLocked = vhost;
+    hostSdrLocked.hdrMode = HdrMode::Sdr;
+    EXPECT(!need(pickVideo(supersampled, hostSdrLocked)).hdr10);
+
+    // Zero one-way HDR10 latch: hdr=Sdr clears hdr10 and bitDepth -> 8; hdr=Auto restores base.
+    QuickSettings sdrPatch;
+    sdrPatch.hdr = HdrMode::Sdr;
+    QuickSettings sdrQs = mergeQuickSettings(qs, sdrPatch);
+    const VideoParams sdrVideo = need(pickVideo(applyQuickSettings(client4k, sdrQs, true), vhost));
+    EXPECT(!sdrVideo.hdr10);
+    EXPECT_EQ(int{sdrVideo.bitDepth}, 8);
+    QuickSettings autoPatch;
+    autoPatch.targetWidth = 0U;
+    autoPatch.targetHeight = 0U;
+    autoPatch.maxBitrateKbps = 0U;
+    autoPatch.hdr = HdrMode::Auto;
+    QuickSettings autoQs = mergeQuickSettings(sdrQs, autoPatch);
+    EXPECT(!autoQs.targetWidth.has_value());
+    EXPECT(!autoQs.targetHeight.has_value());
+    EXPECT(!autoQs.maxBitrateKbps.has_value());
+    EXPECT(!autoQs.hdr.has_value());
+    const VideoParams restored = need(pickVideo(applyQuickSettings(client4k, autoQs, true), vhost));
+    EXPECT(restored == native4k);
+
+    TEST("D-103 Fast Path 1: BitrateController & FrameSchedule live cap + Auto reset + pacing + "
+         "congestion ceiling");
+    SendLimits limits;
+    limits.bitrate = {16'666, 25'000'000, 2'000'000, 120'000'000};
+    limits.initialUserCapBps = 15'000'000;
+    limits.pacingMode = PacingMode::Balanced;
+    FrameSchedule schedule(limits, 0, {});
+    EXPECT_EQ(schedule.controller().capBps(), uint64_t{15'000'000});
+    EXPECT_EQ(schedule.controller().bitsPerSecond(), uint64_t{15'000'000});
+    // Live cap lower + LowestLatency tightens PathWait fullAboveUs.
+    const uint64_t balancedFullUs = schedule.pathWait().fullAboveUs();
+    schedule.setRateTuning(8'000'000, PacingMode::LowestLatency);
+    EXPECT_EQ(schedule.controller().capBps(), uint64_t{8'000'000});
+    EXPECT_EQ(schedule.controller().bitsPerSecond(), uint64_t{8'000'000});
+    EXPECT(schedule.pathWait().fullAboveUs() < balancedFullUs);
+    // Live Auto reset (0) restores original 120 Mbps default cap, Smooth widens cushion.
+    schedule.setRateTuning(0ULL, PacingMode::Smooth);
+    EXPECT_EQ(schedule.controller().capBps(), uint64_t{120'000'000});
+    EXPECT(schedule.controller().bitsPerSecond() >= 25'000'000ULL);
+    EXPECT(schedule.pathWait().fullAboveUs() > balancedFullUs);
+
+    // Active congestion ceiling (from onPathOurs) caps BOTH manual setUserCapBps() increases
+    // and Auto resets so neither jumps into a crowded radio.
+    {
+        BitrateController ctrl(limits.bitrate);
+        ctrl.onPathCrowded(10'000'000ULL, 1'000'000ULL);
+        ctrl.onPathOurs(10'000'000ULL, 1'200'000ULL); // ceilingBps_ = 8.5 Mbps, rate = 8.0 Mbps
+        EXPECT(ctrl.bitsPerSecond() <= 8'500'000ULL);
+        ctrl.setUserCapBps(20'000'000ULL);
+        EXPECT(ctrl.bitsPerSecond() <= 8'500'000ULL);
+        ctrl.setUserCapBps(0ULL);
+        EXPECT(ctrl.bitsPerSecond() <= 8'500'000ULL);
+    }
+
+    TEST("D-103 ScreenDirector: Fast Path 1 rate tuning emits zero effects & preserves streamId");
+    Pc pc(true);
+    pc.director.setHostScreen(vhost, pc.nextStream++);
+    EXPECT(pc.put(PHONE, play(STEAM, PictureTarget::Self, SoundTarget::Picture, client4k)) ==
+           PutResult::Ok);
+    const uint32_t streamId = pc.streamOf(PHONE);
+    EXPECT_EQ(need(pc.paramsOf(PHONE).video).width, 3840U);
+    EXPECT(need(pc.paramsOf(PHONE).video).hdr10);
+
+    const uint32_t epochBeforeRate = pc.epoch.current();
+    ScreenPut rateOnly;
+    rateOnly.keep = streamId;
+    QuickSettings rateOnlyQs;
+    rateOnlyQs.maxBitrateKbps = 25'000U;
+    rateOnlyQs.pacingMode = PacingMode::LowestLatency;
+    rateOnly.quickSettings = rateOnlyQs;
+    EXPECT(pc.put(PHONE, rateOnly) == PutResult::Ok);
+    EXPECT_EQ(pc.streamOf(PHONE), streamId);
+    EXPECT(pc.last.empty());
+    EXPECT_EQ(pc.epoch.current(), epochBeforeRate);
+    EXPECT_EQ(need(pc.director.streamQuickSettings(streamId)).maxBitrateKbps.value_or(0U), 25'000U);
+
+    // Clearing bitrate back to Auto via explicit 0.
+    ScreenPut rateAuto;
+    rateAuto.keep = streamId;
+    QuickSettings rateAutoQs;
+    rateAutoQs.maxBitrateKbps = 0U;
+    rateAutoQs.pacingMode = PacingMode::Smooth;
+    rateAuto.quickSettings = rateAutoQs;
+    EXPECT(pc.put(PHONE, rateAuto) == PutResult::Ok);
+    EXPECT_EQ(pc.streamOf(PHONE), streamId);
+    EXPECT(pc.last.empty());
+    EXPECT(!need(pc.director.streamQuickSettings(streamId)).maxBitrateKbps.has_value());
+    EXPECT(need(pc.director.streamQuickSettings(streamId)).pacingMode == PacingMode::Smooth);
+
+    TEST("D-103 ScreenDirector: Fast Path 2 emits UpdatePicture on same streamId for res/FPS/HDR "
+         "and restores immutable baseViewer on Auto");
+    const uint32_t epochBeforeFast2 = pc.epoch.current();
+    ScreenPut dropTo1080Sdr;
+    dropTo1080Sdr.keep = streamId;
+    QuickSettings dropQs;
+    dropQs.maxWidth = 1920U;
+    dropQs.maxHeight = 1080U;
+    dropQs.maxFps = 60U;
+    dropQs.hdr = HdrMode::Sdr;
+    dropTo1080Sdr.quickSettings = dropQs;
+    EXPECT(pc.put(PHONE, dropTo1080Sdr) == PutResult::Ok);
+    EXPECT_EQ(pc.streamOf(PHONE), streamId);
+    EXPECT(pc.effect(ScreenEffectKind::EndStream) == nullptr);
+    EXPECT(pc.effect(ScreenEffectKind::MakeStream) == nullptr);
+    const ScreenEffect* updated = pc.effect(ScreenEffectKind::UpdatePicture);
+    EXPECT(updated != nullptr && updated->stream == streamId);
+    EXPECT(pc.epoch.current() != epochBeforeFast2);
+    const VideoParams afterSdr = need(pc.paramsOf(PHONE).video);
+    EXPECT_EQ(afterSdr.width, 1920U);
+    EXPECT_EQ(afterSdr.height, 1080U);
+    EXPECT_EQ(afterSdr.fps, 60U);
+    EXPECT(!afterSdr.hdr10);
+    EXPECT_EQ(int{afterSdr.bitDepth}, 8);
+
+    // Reverting every knob back to Auto restores baseViewer's full 4K 240 Hz HDR10 on same id!
+    ScreenPut backToAuto;
+    backToAuto.keep = streamId;
+    QuickSettings backToAutoQs;
+    backToAutoQs.maxWidth = 0U;
+    backToAutoQs.maxHeight = 0U;
+    backToAutoQs.maxFps = 0U;
+    backToAutoQs.hdr = HdrMode::Auto;
+    backToAuto.quickSettings = backToAutoQs;
+    EXPECT(pc.put(PHONE, backToAuto) == PutResult::Ok);
+    EXPECT_EQ(pc.streamOf(PHONE), streamId);
+    EXPECT(pc.effect(ScreenEffectKind::UpdatePicture) != nullptr);
+    const VideoParams restoredLive = need(pc.paramsOf(PHONE).video);
+    EXPECT_EQ(restoredLive.width, 3840U);
+    EXPECT_EQ(restoredLive.height, 2160U);
+    EXPECT_EQ(restoredLive.fps, 240U);
+    EXPECT(restoredLive.hdr10);
+    EXPECT_EQ(int{restoredLive.bitDepth}, 10);
+
+    TEST("D-103 ScreenDirector: Fast Path 3 codec switch uses UpdatePicture with liveCodecSwitch "
+         "and clean Restarted without closing PC app for legacy viewers");
+    // Legacy viewer (liveCodecSwitch == false): HEVC -> H.264 replaces stream without stopping app.
+    ScreenPut toH264;
+    toH264.keep = streamId;
+    QuickSettings toH264Qs;
+    toH264Qs.codec = CodecPreference::H264;
+    toH264.quickSettings = toH264Qs;
+    EXPECT(pc.put(PHONE, toH264) == PutResult::Ok);
+    EXPECT(pc.ended(streamId, EndReason::Restarted));
+    EXPECT(pc.effect(ScreenEffectKind::AskAppToClose) == nullptr);
+    EXPECT(pc.streamOf(PHONE) != streamId);
+    EXPECT(need(pc.paramsOf(PHONE).video).codec == VideoCodec::H264);
+
+    // Protocol 7+ viewer with liveCodecSwitch == true: HEVC -> H.264 stays on same streamId!
+    ViewerDescriptor modern = client4k;
+    modern.liveCodecSwitch = true;
+    EXPECT(pc.put(TV, play(STEAM, PictureTarget::Self, SoundTarget::Picture, modern)) ==
+           PutResult::Ok);
+    const uint32_t modernId = pc.streamOf(TV);
+    EXPECT(need(pc.paramsOf(TV).video).codec == VideoCodec::Hevc);
+    ScreenPut liveH264;
+    liveH264.keep = modernId;
+    QuickSettings liveH264Qs;
+    liveH264Qs.codec = CodecPreference::H264;
+    liveH264.quickSettings = liveH264Qs;
+    EXPECT(pc.put(TV, liveH264) == PutResult::Ok);
+    EXPECT_EQ(pc.streamOf(TV), modernId);
+    EXPECT(pc.effect(ScreenEffectKind::UpdatePicture) != nullptr);
+    EXPECT(pc.effect(ScreenEffectKind::EndStream) == nullptr);
+    EXPECT(need(pc.paramsOf(TV).video).codec == VideoCodec::H264);
+}
+
 int main() {
     return satellite::test::runMain("test_screen_director", [] {
         testAppTable();
@@ -1764,5 +2001,6 @@ int main() {
         testPlaces();
         testHostChanges();
         testAnySequence();
+        testD103QuickSettingsAndLiveReconfigure();
     });
 }

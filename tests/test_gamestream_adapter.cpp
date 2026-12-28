@@ -18,6 +18,7 @@
 #include "core/byte_order.h"
 #include "core/session_service.h"
 #include "gamestream/gs_satellite_adapter.h"
+#include "net/net_compat.h"
 #include "net/udp_media_socket.h"
 #include "test_util.h"
 
@@ -27,6 +28,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -223,6 +225,73 @@ class TrackingKeepAwakePort final : public IKeepAwakePort {
     std::atomic<bool> awake_{false};
 };
 
+class ControlledPicturePort final : public IPicturePort {
+  public:
+    PictureSupport support() override {
+        PictureSupport out;
+        out.reason = PictureReason::None;
+        out.screen = SyntheticPicture::fullHd();
+        out.screen.hdr10 = true;
+        out.screen.encoders[1].hdr10 = true;
+        out.hdr10Supported = true;
+        out.encoderName = "controlled";
+        out.maxReferenceDistance = 4U;
+        return out;
+    }
+    PictureStartResult start(const PictureStart& what, IPictureSink& sink) override {
+        const std::lock_guard<std::mutex> lk(mtx_);
+        lastStart_ = what;
+        sink_ = &sink;
+        ++starts_;
+        PictureStartResult out;
+        out.started = true;
+        return out;
+    }
+    PictureStartResult reconfigure(const PictureStart& next, IPictureSink& sink) override {
+        const std::lock_guard<std::mutex> lk(mtx_);
+        lastStart_ = next;
+        sink_ = &sink;
+        ++reconfigures_;
+        PictureStartResult out;
+        out.started = true;
+        return out;
+    }
+    void stop() override {
+        const std::lock_guard<std::mutex> lk(mtx_);
+        sink_ = nullptr;
+    }
+    void setChangeCallback(std::function<void()>) override {}
+    void orderChanged() noexcept override {}
+
+    void emitKeyframe(bool hdr10) {
+        IPictureSink* target = nullptr;
+        {
+            const std::lock_guard<std::mutex> lk(mtx_);
+            target = sink_;
+        }
+        if (target == nullptr) return;
+        const std::array<uint8_t, 5> idrBytes = {0, 0, 0, 1, 0x65};
+        EncodedPicture pic;
+        pic.annexB = idrBytes;
+        pic.frame = nextFrame_.fetch_add(1U, std::memory_order_relaxed);
+        pic.refFrame = 0U;
+        pic.hdr10 = hdr10;
+        target->onPicture(pic);
+    }
+
+    PictureStart lastStart() const {
+        const std::lock_guard<std::mutex> lk(mtx_);
+        return lastStart_;
+    }
+
+    mutable std::mutex mtx_;
+    PictureStart lastStart_{};
+    IPictureSink* sink_ = nullptr;
+    std::atomic<uint32_t> starts_{0U};
+    std::atomic<uint32_t> reconfigures_{0U};
+    std::atomic<uint32_t> nextFrame_{1U};
+};
+
 class CatalogAppsPort final : public IAppsPort {
   public:
     std::vector<FoundApp> list() override { return library(); }
@@ -296,6 +365,151 @@ std::string extractXmlTag(const std::string& xml, const std::string& tag) {
     return xml.substr(s + open.size(), e - (s + open.size()));
 }
 
+// Local loopback UDP ENet peer for driving GameStreamControlServer over the real
+// wire without ever calling ControlSession's single-consumer methods off-thread.
+class LocalControlPeer {
+  public:
+    LocalControlPeer() {
+        netInit();
+        sock_ = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (sock_ != INVALID_SOCKET) { netSetRecvTimeoutMs(sock_, 50U); }
+    }
+    ~LocalControlPeer() {
+        if (sock_ != INVALID_SOCKET) { closesocket(sock_); }
+    }
+    LocalControlPeer(const LocalControlPeer&) = delete;
+    LocalControlPeer& operator=(const LocalControlPeer&) = delete;
+
+    bool valid() const noexcept { return sock_ != INVALID_SOCKET; }
+
+    bool connect(uint16_t port, uint32_t connectData, const std::array<uint8_t, 16>& riKey,
+                 const ControlSession& session) {
+        if (sock_ == INVALID_SOCKET || port == 0U || !cipher_.setKey(riKey)) { return false; }
+        dst_ = sockaddr_in{};
+        dst_.sin_family = AF_INET;
+        dst_.sin_port = htons(port);
+        ::inet_pton(AF_INET, "127.0.0.1", &dst_.sin_addr);
+        txEncSeq_ = 1U;
+        unrelSeq_ = 1U;
+        buffered_.clear();
+
+        std::array<uint8_t, 52> conn{};
+        satellite::writeBE16(conn.data() + 0, static_cast<uint16_t>(ENET_PEER_ID_UNALLOCATED |
+                                                                    ENET_HEADER_FLAG_SENT_TIME));
+        satellite::writeBE16(conn.data() + 2, 1U);
+        conn[4] = static_cast<uint8_t>(ENET_CMD_CONNECT | ENET_CMD_FLAG_ACKNOWLEDGE);
+        conn[5] = 0xFFU;
+        satellite::writeBE16(conn.data() + 6, 1U);
+        satellite::writeBE16(conn.data() + 8, 1U); // clientPeerId
+        satellite::writeBE32(conn.data() + 44, 0x12345678U);
+        satellite::writeBE32(conn.data() + 48, connectData);
+        if (!sendRaw(conn.data(), conn.size())) { return false; }
+
+        // Wait for the server's ENET_CMD_VERIFY_CONNECT reply on this socket so
+        // we know peerAddrStorage_ has latched onto this exact client UDP port.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+        std::array<uint8_t, 1500> rx{};
+        while (std::chrono::steady_clock::now() < deadline) {
+            sockaddr_in src{};
+            socklen_t srcLen = sizeof(src);
+            const int n =
+                ::recvfrom(sock_, reinterpret_cast<char*>(rx.data()), static_cast<int>(rx.size()),
+                           0, reinterpret_cast<sockaddr*>(&src), &srcLen);
+            if (n < 2) { continue; }
+            const auto len = static_cast<size_t>(n);
+            const uint16_t peerWord = satellite::readBE16(rx.data());
+            const size_t off = (peerWord & ENET_HEADER_FLAG_SENT_TIME) != 0U ? 4U : 2U;
+            if (off + 4U > len) { continue; }
+            const uint8_t cmdType = rx[off] & ENET_CMD_MASK;
+            if (cmdType == ENET_CMD_VERIFY_CONNECT) { return session.isEnetConnected(); }
+            std::vector<uint8_t> decrypted;
+            if (tryDecryptEnetPayload(rx.data(), len, decrypted)) {
+                buffered_.push_back(std::move(decrypted));
+            }
+        }
+        return false;
+    }
+
+    bool sendEncryptedControl(const uint8_t* plain, size_t plainLen) {
+        if (sock_ == INVALID_SOCKET) { return false; }
+        std::array<uint8_t, 512> enc{};
+        const size_t encLen = cipher_.seal(txEncSeq_++, 'C', ControlCipherMode::SunshineV2, plain,
+                                           plainLen, enc.data(), enc.size());
+        if (encLen == 0U) { return false; }
+        std::array<uint8_t, 540> enet{};
+        satellite::writeBE16(enet.data() + 0, 0U);
+        enet[2] = ENET_CMD_SEND_UNRELIABLE;
+        enet[3] = CTRL_CHANNEL_GENERIC;
+        satellite::writeBE16(enet.data() + 4, 1U);
+        satellite::writeBE16(enet.data() + 6, unrelSeq_++);
+        satellite::writeBE16(enet.data() + 8, static_cast<uint16_t>(encLen));
+        std::memcpy(enet.data() + 10, enc.data(), encLen);
+        return sendRaw(enet.data(), 10U + encLen);
+    }
+
+    bool recvEncryptedControl(std::vector<uint8_t>& plainOut, int timeoutMs = 4000) {
+        if (!buffered_.empty()) {
+            plainOut = std::move(buffered_.front());
+            buffered_.pop_front();
+            return true;
+        }
+        if (sock_ == INVALID_SOCKET) { return false; }
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        std::array<uint8_t, 1500> rx{};
+        while (std::chrono::steady_clock::now() < deadline) {
+            sockaddr_in src{};
+            socklen_t srcLen = sizeof(src);
+            const int n =
+                ::recvfrom(sock_, reinterpret_cast<char*>(rx.data()), static_cast<int>(rx.size()),
+                           0, reinterpret_cast<sockaddr*>(&src), &srcLen);
+            if (n < 2) { continue; }
+            if (tryDecryptEnetPayload(rx.data(), static_cast<size_t>(n), plainOut)) { return true; }
+        }
+        return false;
+    }
+
+  private:
+    bool tryDecryptEnetPayload(const uint8_t* rx, size_t len, std::vector<uint8_t>& plainOut) {
+        const uint16_t peerWord = satellite::readBE16(rx);
+        const size_t off = (peerWord & ENET_HEADER_FLAG_SENT_TIME) != 0U ? 4U : 2U;
+        if (off + 4U > len) { return false; }
+        const uint8_t cmdType = rx[off] & ENET_CMD_MASK;
+        const uint8_t* encPtr = nullptr;
+        size_t encLen = 0U;
+        if (cmdType == ENET_CMD_SEND_RELIABLE && off + 6U <= len) {
+            encLen = satellite::readBE16(rx + off + 4U);
+            if (off + 6U + encLen <= len) { encPtr = rx + off + 6U; }
+        } else if (cmdType == ENET_CMD_SEND_UNRELIABLE && off + 8U <= len) {
+            encLen = satellite::readBE16(rx + off + 6U);
+            if (off + 8U + encLen <= len) { encPtr = rx + off + 8U; }
+        }
+        if (encPtr == nullptr || encLen == 0U) { return false; }
+        std::array<uint8_t, 1500> pt{};
+        size_t ptLen = 0U;
+        uint32_t seq = 0U;
+        if (!cipher_.open('H', ControlCipherMode::SunshineV2, encPtr, encLen, pt.data(), pt.size(),
+                          ptLen, seq)) {
+            return false;
+        }
+        plainOut.assign(pt.data(), pt.data() + ptLen);
+        return true;
+    }
+
+    bool sendRaw(const uint8_t* data, size_t len) {
+        const int sent = ::sendto(sock_, reinterpret_cast<const char*>(data), static_cast<int>(len),
+                                  0, reinterpret_cast<const sockaddr*>(&dst_), sizeof(dst_));
+        return sent == static_cast<int>(len);
+    }
+
+    SOCKET sock_ = INVALID_SOCKET;
+    sockaddr_in dst_{};
+    ControlCipher cipher_;
+    uint32_t txEncSeq_ = 1U;
+    uint16_t unrelSeq_ = 1U;
+    std::deque<std::vector<uint8_t>> buffered_;
+};
+
 } // namespace
 
 int main() {
@@ -367,8 +581,10 @@ int main() {
         EXPECT(paired.has_value());
         EXPECT_EQ(port.status().pairedClients, 1U);
 
-        const auto tmpDir =
-            std::filesystem::temp_directory_path() / "satellite_test_gs_adapter_mtls";
+        uint64_t tmpNonce = 0U;
+        randombytes_buf(&tmpNonce, sizeof(tmpNonce));
+        const auto tmpDir = std::filesystem::temp_directory_path() /
+                            ("satellite_test_gs_adapter_mtls_" + std::to_string(tmpNonce));
         std::filesystem::create_directories(tmpDir);
         const auto cliCertPath = tmpDir / "client.pem";
         const auto cliKeyPath = tmpDir / "client.key";
@@ -478,6 +694,90 @@ int main() {
             EXPECT(waitUntil([&] { return videoPackets.load() >= 3U; }, 4000));
             EXPECT(waitUntil([&] { return audioPackets.load() >= 4U; }, 4000));
 
+            // D-103: /resume live reconfigure updates mode/HDR/bitrate without relaunching app,
+            // and fires PKT_HDR_MODE cleanly on HDR10 -> SDR transitions over the live ENet UDP
+            // control channel (zero off-thread ControlSession access).
+            {
+                std::array<uint8_t, 16> riKey{};
+                for (size_t i = 0U; i < 16U; ++i) { riKey[i] = static_cast<uint8_t>(i * 0x11U); }
+
+                const auto resumeHdr = httpsCli.Get("/resume?appid=" + std::to_string(portalAppId) +
+                                                    "&mode=1920x1080x60&hdrMode=1&rikey="
+                                                    "00112233445566778899AABBCCDDEEFF&rikeyid=2");
+                EXPECT(resumeHdr && resumeHdr->status == 200);
+                // App was NOT relaunched on /resume.
+                {
+                    std::lock_guard<std::mutex> lk(apps.mtx_);
+                    EXPECT_EQ(apps.startedApps_.size(), size_t{1});
+                }
+                const std::string annHdr = "ANNOUNCE streamid=control/13/0 RTSP/1.0\r\n"
+                                           "CSeq: 5\r\n"
+                                           "Content-type: application/sdp\r\n\r\n"
+                                           "a=x-nv-video[0].clientViewportWd:1920\r\n"
+                                           "a=x-nv-video[0].clientViewportHt:1080\r\n"
+                                           "a=x-nv-video[0].maxFPS:60\r\n"
+                                           "a=x-nv-video[0].dynamicRangeMode:1\r\n"
+                                           "a=x-nv-vqos[0].bitStreamFormat:1\r\n"
+                                           "a=x-ml-video.configuredBitrateKbps:25000\r\n"
+                                           "a=x-nv-audio.surround.numChannels:2\r\n"
+                                           "a=x-ss-general.encryptionEnabled:1\r\n";
+                EXPECT(adapter.host().rtspHandler().handleRequest(annHdr).find("200 OK") !=
+                       std::string::npos);
+                EXPECT(adapter.host()
+                           .rtspHandler()
+                           .handleRequest("PLAY streamid=video/0/0 RTSP/1.0\r\nCSeq: 6\r\n\r\n")
+                           .find("200 OK") != std::string::npos);
+
+                LocalControlPeer hdrPeer;
+                EXPECT(
+                    hdrPeer.connect(adapter.host().controlPort(),
+                                    adapter.host().rtspHandler().setupTokens().controlConnectData,
+                                    riKey, adapter.host().controlSession()));
+                std::vector<uint8_t> hdrPkt;
+                EXPECT(hdrPeer.recvEncryptedControl(hdrPkt));
+                EXPECT(hdrPkt.size() >= 5U);
+                if (hdrPkt.size() >= 5U) {
+                    EXPECT_EQ(satellite::readLE16(hdrPkt.data()), PKT_HDR_MODE);
+                    EXPECT_EQ(hdrPkt[4], uint8_t{1U});
+                }
+
+                // Transition HDR10 -> SDR: emits PKT_HDR_MODE(enabled=0) with zero HDR10 latch!
+                const auto resumeSdr = httpsCli.Get(
+                    "/resume?appid=" + std::to_string(portalAppId) +
+                    "&mode=1280x720x60&hdrMode=0&rikey=00112233445566778899AABBCCDDEEFF&rikeyid=3");
+                EXPECT(resumeSdr && resumeSdr->status == 200);
+                const std::string annSdr = "ANNOUNCE streamid=control/13/0 RTSP/1.0\r\n"
+                                           "CSeq: 7\r\n"
+                                           "Content-type: application/sdp\r\n\r\n"
+                                           "a=x-nv-video[0].clientViewportWd:1280\r\n"
+                                           "a=x-nv-video[0].clientViewportHt:720\r\n"
+                                           "a=x-nv-video[0].maxFPS:60\r\n"
+                                           "a=x-nv-video[0].dynamicRangeMode:0\r\n"
+                                           "a=x-nv-vqos[0].bitStreamFormat:0\r\n"
+                                           "a=x-ml-video.configuredBitrateKbps:15000\r\n"
+                                           "a=x-nv-audio.surround.numChannels:2\r\n"
+                                           "a=x-ss-general.encryptionEnabled:1\r\n";
+                EXPECT(adapter.host().rtspHandler().handleRequest(annSdr).find("200 OK") !=
+                       std::string::npos);
+                EXPECT(adapter.host()
+                           .rtspHandler()
+                           .handleRequest("PLAY streamid=video/0/0 RTSP/1.0\r\nCSeq: 8\r\n\r\n")
+                           .find("200 OK") != std::string::npos);
+
+                LocalControlPeer sdrPeer;
+                EXPECT(
+                    sdrPeer.connect(adapter.host().controlPort(),
+                                    adapter.host().rtspHandler().setupTokens().controlConnectData,
+                                    riKey, adapter.host().controlSession()));
+                std::vector<uint8_t> sdrPkt;
+                EXPECT(sdrPeer.recvEncryptedControl(sdrPkt));
+                EXPECT(sdrPkt.size() >= 5U);
+                if (sdrPkt.size() >= 5U) {
+                    EXPECT_EQ(satellite::readLE16(sdrPkt.data()), PKT_HDR_MODE);
+                    EXPECT_EQ(sdrPkt[4], uint8_t{0U});
+                }
+            }
+
             adapter.host().videoSender().setPacketSink(nullptr, nullptr);
             adapter.host().audioSender().setPacketSink(nullptr, nullptr);
         }
@@ -485,28 +785,16 @@ int main() {
         {
             TEST(
                 "ControlSession input bridges to SessionService virtual pads, KBM, mouse, haptics");
-            ControlSession& ctrl = adapter.host().controlSession();
-            std::atomic<uint32_t> outboundPkts{0U};
-            ctrl.setPacketSink(
-                [](void* u, const uint8_t*, size_t len) noexcept {
-                    if (len > 4U) {
-                        static_cast<std::atomic<uint32_t>*>(u)->fetch_add(
-                            1U, std::memory_order_relaxed);
-                    }
-                },
-                &outboundPkts);
-
             std::array<uint8_t, 16> riKey{};
             for (size_t i = 0U; i < 16U; ++i) { riKey[i] = static_cast<uint8_t>(i * 0x11U); }
-            ControlCipher cliCipher;
-            EXPECT(cliCipher.setKey(riKey));
-            uint32_t seq = 1U;
+
+            LocalControlPeer ctrlPeer;
+            EXPECT(ctrlPeer.connect(adapter.host().controlPort(),
+                                    adapter.host().rtspHandler().setupTokens().controlConnectData,
+                                    riKey, adapter.host().controlSession()));
+
             const auto sendPlainControl = [&](const uint8_t* plain, size_t len) {
-                std::array<uint8_t, 512> enc{};
-                const size_t encLen = cliCipher.seal(seq++, 'C', ControlCipherMode::SunshineV2,
-                                                     plain, len, enc.data(), enc.size());
-                EXPECT(encLen > 0U);
-                EXPECT(ctrl.handleControlPacket(enc.data(), encLen));
+                EXPECT(ctrlPeer.sendEncryptedControl(plain, len));
             };
 
             // 1. Controller arrival (PlayStation DualSense on slot 0) + gamepad report.
@@ -544,6 +832,10 @@ int main() {
                 satellite::writeLE16(p.data() + off + 22, 0x0021U); // MISC + PADDLE1
                 sendPlainControl(p.data(), off + 26U);
             }
+            EXPECT(waitUntil([&] {
+                std::lock_guard<std::mutex> lk(gamepad.mtx_);
+                return gamepad.inputCount_ >= 1;
+            }));
             {
                 std::lock_guard<std::mutex> lk(gamepad.mtx_);
                 EXPECT(gamepad.inputCount_ >= 1);
@@ -587,6 +879,11 @@ int main() {
                 satellite::writeBE16(p.data() + off + 8, 720U);
                 sendPlainControl(p.data(), off + 10U);
             }
+            EXPECT(waitUntil([&] {
+                std::lock_guard<std::mutex> lk(gamepad.mtx_);
+                return gamepad.keyboardCount_ >= 1 && gamepad.textCount_ >= 1 &&
+                       gamepad.relMouseCount_ >= 1 && gamepad.absMouseCount_ >= 1;
+            }));
             {
                 std::lock_guard<std::mutex> lk(gamepad.mtx_);
                 EXPECT_EQ(gamepad.keyboardCount_, 1);
@@ -599,8 +896,7 @@ int main() {
                 EXPECT(gamepad.lastAbsX_ >= 32760U && gamepad.lastAbsX_ <= 32775U);
             }
 
-            // 3. Backend haptics -> SessionService -> GameStreamHost outbound SPSC ring.
-            outboundPkts.store(0U);
+            // 3. Backend haptics -> SessionService -> GameStreamHost outbound MPSC -> UDP ENet.
             gamepad.fireRumble(pluggedSerial, RumbleReport{32000U, 16000U, 200U});
             gamepad.fireLightbar(pluggedSerial, 10U, 20U, 30U);
             TriggerEffectsReport trig{};
@@ -609,9 +905,19 @@ int main() {
             gamepad.fireTriggers(pluggedSerial, trig);
             gamepad.firePlayerLeds(pluggedSerial, 0x05U);
 
-            EXPECT_EQ(ctrl.drainOutbound(), size_t{4});
-            EXPECT_EQ(outboundPkts.load(), 4U);
-            ctrl.setPacketSink(nullptr, nullptr);
+            std::vector<uint16_t> recvTypes;
+            for (int i = 0; i < 4; ++i) {
+                std::vector<uint8_t> pkt;
+                EXPECT(ctrlPeer.recvEncryptedControl(pkt));
+                if (pkt.size() >= 2U) { recvTypes.push_back(satellite::readLE16(pkt.data())); }
+            }
+            EXPECT_EQ(recvTypes.size(), size_t{4});
+            if (recvTypes.size() == 4U) {
+                EXPECT_EQ(recvTypes[0], PKT_RUMBLE_DATA);
+                EXPECT_EQ(recvTypes[1], PKT_RGB_LED);
+                EXPECT_EQ(recvTypes[2], PKT_ADAPTIVE_TRIGGERS);
+                EXPECT_EQ(recvTypes[3], PKT_PLAYER_LEDS);
+            }
         }
 
         {
@@ -639,6 +945,428 @@ int main() {
         }
 
         screen.stop();
+
+        {
+            TEST("GameStream /resume clears stale RTSP params, RTSP dynamicRangeMode=0 overrides "
+                 "launch hdrMode=1, and stale-IDR frames cannot prematurely emit PKT_HDR_MODE");
+            ControlledPicturePort ctrlPic;
+            SyntheticSound ctrlSound;
+            CatalogAppsPort ctrlApps;
+            QuietCastPort ctrlCast;
+            TrackingKeepAwakePort ctrlAwake;
+            UdpMediaSocket ctrlSock;
+            ScreenEpoch ctrlEpoch(1U);
+            ScreenPorts ctrlPorts{ctrlPic, ctrlSound, ctrlApps, ctrlCast, ctrlAwake, ctrlSock};
+            ScreenService ctrlScreen(ctrlPorts, settings, sessions, ctrlEpoch, log,
+                                     fastestGfKernel().multiplyAdd);
+            ctrlScreen.start();
+
+            GameStreamSatelliteOptions ctrlOpts;
+            ctrlOpts.bindHost = "127.0.0.1";
+            ctrlOpts.hostName = "Satellite-HDR-Guard";
+            ctrlOpts.uniqueId = "abcdef0123456789abcdef0123456789";
+            ctrlOpts.macAddress = "11:22:33:44:55:67";
+            ctrlOpts.localIp = "127.0.0.1";
+            ctrlOpts.enableMdns = false;
+            ctrlOpts.useEphemeralPortsForTest = true;
+            GameStreamSatelliteAdapter ctrlAdapter(std::move(ctrlOpts), sessions, &ctrlScreen,
+                                                   &log);
+            EXPECT(ctrlAdapter.start(0U, true));
+            const auto cst = ctrlAdapter.status();
+            EXPECT(cst.running);
+            EXPECT(cliId.has_value());
+            if (cliId) {
+                EXPECT(ctrlAdapter.host()
+                           .trustStore()
+                           .addOrUpdateClient("client-uuid-hdr", "Deck", cliId->certPem)
+                           .has_value());
+            }
+
+            httplib::SSLClient cHttps("127.0.0.1", static_cast<int>(cst.httpsPort),
+                                      cliCertPath.string(), cliKeyPath.string());
+            cHttps.enable_server_certificate_verification(false);
+            const auto al = cHttps.Get("/applist");
+            EXPECT(al && al->status == 200);
+            const std::string idStr = extractXmlTag(al->body, "ID");
+            EXPECT(!idStr.empty());
+            const auto appNum = static_cast<uint32_t>(std::stoul(idStr));
+
+            std::array<uint8_t, 16> riKey{};
+            for (size_t i = 0U; i < 16U; ++i) { riKey[i] = static_cast<uint8_t>(i * 0x11U); }
+
+            // 1. Launch HDR10 + RTSP ANNOUNCE dynamicRangeMode:1 + PLAY.
+            const auto lHdr = cHttps.Get(
+                "/launch?appid=" + std::to_string(appNum) +
+                "&mode=1920x1080x60&hdrMode=1&rikey=00112233445566778899AABBCCDDEEFF&rikeyid=1");
+            EXPECT(lHdr && lHdr->status == 200);
+            EXPECT(ctrlAdapter.host()
+                       .rtspHandler()
+                       .handleRequest("ANNOUNCE streamid=control/13/0 RTSP/1.0\r\nCSeq: 1\r\n"
+                                      "Content-type: application/sdp\r\n\r\n"
+                                      "a=x-nv-video[0].clientViewportWd:1920\r\n"
+                                      "a=x-nv-video[0].clientViewportHt:1080\r\n"
+                                      "a=x-nv-video[0].maxFPS:60\r\n"
+                                      "a=x-nv-video[0].dynamicRangeMode:1\r\n"
+                                      "a=x-nv-vqos[0].bitStreamFormat:1\r\n"
+                                      "a=x-ml-video.configuredBitrateKbps:25000\r\n"
+                                      "a=x-nv-audio.surround.numChannels:2\r\n"
+                                      "a=x-ss-general.encryptionEnabled:1\r\n")
+                       .find("200 OK") != std::string::npos);
+            EXPECT(ctrlAdapter.host()
+                       .rtspHandler()
+                       .handleRequest("PLAY streamid=video/0/0 RTSP/1.0\r\nCSeq: 2\r\n\r\n")
+                       .find("200 OK") != std::string::npos);
+            EXPECT(waitUntil([&] { return ctrlPic.starts_.load() >= 1U; }));
+            EXPECT(ctrlPic.lastStart().video.hdr10);
+
+            LocalControlPeer ctrlHdrPeer;
+            EXPECT(ctrlHdrPeer.connect(
+                ctrlAdapter.host().controlPort(),
+                ctrlAdapter.host().rtspHandler().setupTokens().controlConnectData, riKey,
+                ctrlAdapter.host().controlSession()));
+
+            // Stale SDR keyframe MUST NOT consume pendingHdrPush_ == 1U (HDR10)!
+            const uint64_t beforeStaleSdr = ctrlAdapter.host().controlSession().outboundEnqueued();
+            ctrlPic.emitKeyframe(/*hdr10=*/false);
+            EXPECT_EQ(ctrlAdapter.host().controlSession().outboundEnqueued(), beforeStaleSdr);
+            // Matching HDR10 keyframe consumes pendingHdrPush_ == 1U cleanly!
+            ctrlPic.emitKeyframe(/*hdr10=*/true);
+            EXPECT_EQ(ctrlAdapter.host().controlSession().outboundEnqueued(), beforeStaleSdr + 1U);
+            {
+                std::vector<uint8_t> pkt;
+                EXPECT(ctrlHdrPeer.recvEncryptedControl(pkt));
+                EXPECT(pkt.size() >= 5U);
+                if (pkt.size() >= 5U) {
+                    EXPECT_EQ(satellite::readLE16(pkt.data()), PKT_HDR_MODE);
+                    EXPECT_EQ(pkt[4], uint8_t{1U});
+                }
+            }
+
+            // 2. /resume?mode=1280x720x60&hdrMode=0 MUST clear stale activeRtsp_ immediately
+            //    so updateExternalMedia switches to 1280x720 SDR even before the new ANNOUNCE!
+            const uint32_t reconfigsBeforeResume = ctrlPic.reconfigures_.load();
+            const auto rSdr = cHttps.Get(
+                "/resume?appid=" + std::to_string(appNum) +
+                "&mode=1280x720x60&hdrMode=0&rikey=00112233445566778899AABBCCDDEEFF&rikeyid=2");
+            EXPECT(rSdr && rSdr->status == 200);
+            EXPECT(waitUntil([&] { return ctrlPic.reconfigures_.load() > reconfigsBeforeResume; }));
+            const PictureStart afterResume = ctrlPic.lastStart();
+            EXPECT_EQ(afterResume.video.width, 1280U);
+            EXPECT_EQ(afterResume.video.height, 720U);
+            EXPECT(!afterResume.video.hdr10);
+
+            // 3. RTSP ANNOUNCE dynamicRangeMode:0 + PLAY -> stale HDR10 keyframe MUST NOT emit
+            //    PKT_HDR_MODE(false); only matching SDR keyframe emits it!
+            EXPECT(ctrlAdapter.host()
+                       .rtspHandler()
+                       .handleRequest("ANNOUNCE streamid=control/13/0 RTSP/1.0\r\nCSeq: 3\r\n"
+                                      "Content-type: application/sdp\r\n\r\n"
+                                      "a=x-nv-video[0].clientViewportWd:1280\r\n"
+                                      "a=x-nv-video[0].clientViewportHt:720\r\n"
+                                      "a=x-nv-video[0].maxFPS:60\r\n"
+                                      "a=x-nv-video[0].dynamicRangeMode:0\r\n"
+                                      "a=x-nv-vqos[0].bitStreamFormat:0\r\n"
+                                      "a=x-ml-video.configuredBitrateKbps:15000\r\n"
+                                      "a=x-nv-audio.surround.numChannels:2\r\n"
+                                      "a=x-ss-general.encryptionEnabled:1\r\n")
+                       .find("200 OK") != std::string::npos);
+            EXPECT(ctrlAdapter.host()
+                       .rtspHandler()
+                       .handleRequest("PLAY streamid=video/0/0 RTSP/1.0\r\nCSeq: 4\r\n\r\n")
+                       .find("200 OK") != std::string::npos);
+            EXPECT(!ctrlPic.lastStart().video.hdr10);
+
+            LocalControlPeer ctrlSdrPeer;
+            EXPECT(ctrlSdrPeer.connect(
+                ctrlAdapter.host().controlPort(),
+                ctrlAdapter.host().rtspHandler().setupTokens().controlConnectData, riKey,
+                ctrlAdapter.host().controlSession()));
+
+            // Pre-reconfigure HDR10 keyframe MUST NOT consume pendingHdrPush_ == 2U (SDR)!
+            const uint64_t beforeStaleHdr = ctrlAdapter.host().controlSession().outboundEnqueued();
+            ctrlPic.emitKeyframe(/*hdr10=*/true);
+            EXPECT_EQ(ctrlAdapter.host().controlSession().outboundEnqueued(), beforeStaleHdr);
+            // Matching SDR keyframe emits PKT_HDR_MODE(false) cleanly!
+            ctrlPic.emitKeyframe(/*hdr10=*/false);
+            EXPECT_EQ(ctrlAdapter.host().controlSession().outboundEnqueued(), beforeStaleHdr + 1U);
+            {
+                std::vector<uint8_t> pkt;
+                EXPECT(ctrlSdrPeer.recvEncryptedControl(pkt));
+                EXPECT(pkt.size() >= 5U);
+                if (pkt.size() >= 5U) {
+                    EXPECT_EQ(satellite::readLE16(pkt.data()), PKT_HDR_MODE);
+                    EXPECT_EQ(pkt[4], uint8_t{0U});
+                }
+            }
+
+            // 4. Resume with hdrMode=1 then ANNOUNCE dynamicRangeMode:0 -> SDR wins (no || latch).
+            const uint32_t reconfigsBeforeHdrResume = ctrlPic.reconfigures_.load();
+            const auto lHdrThenSdr = cHttps.Get(
+                "/resume?appid=" + std::to_string(appNum) +
+                "&mode=1920x1080x60&hdrMode=1&rikey=00112233445566778899AABBCCDDEEFF&rikeyid=3");
+            EXPECT(lHdrThenSdr && lHdrThenSdr->status == 200);
+            EXPECT(
+                waitUntil([&] { return ctrlPic.reconfigures_.load() > reconfigsBeforeHdrResume; }));
+            EXPECT(ctrlPic.lastStart().video.hdr10);
+            const uint32_t reconfigsBeforeOverridePlay = ctrlPic.reconfigures_.load();
+            EXPECT(ctrlAdapter.host()
+                       .rtspHandler()
+                       .handleRequest("ANNOUNCE streamid=control/13/0 RTSP/1.0\r\nCSeq: 5\r\n"
+                                      "Content-type: application/sdp\r\n\r\n"
+                                      "a=x-nv-video[0].clientViewportWd:1920\r\n"
+                                      "a=x-nv-video[0].clientViewportHt:1080\r\n"
+                                      "a=x-nv-video[0].maxFPS:60\r\n"
+                                      "a=x-nv-video[0].dynamicRangeMode:0\r\n"
+                                      "a=x-nv-vqos[0].bitStreamFormat:0\r\n"
+                                      "a=x-ml-video.configuredBitrateKbps:15000\r\n"
+                                      "a=x-nv-audio.surround.numChannels:2\r\n"
+                                      "a=x-ss-general.encryptionEnabled:1\r\n")
+                       .find("200 OK") != std::string::npos);
+            EXPECT(ctrlAdapter.host()
+                       .rtspHandler()
+                       .handleRequest("PLAY streamid=video/0/0 RTSP/1.0\r\nCSeq: 6\r\n\r\n")
+                       .find("200 OK") != std::string::npos);
+            EXPECT(waitUntil(
+                [&] { return ctrlPic.reconfigures_.load() > reconfigsBeforeOverridePlay; }));
+            EXPECT(!ctrlPic.lastStart().video.hdr10);
+
+            ctrlAdapter.stop();
+            ctrlScreen.stop();
+        }
+
+        {
+            TEST("Concurrent /resume HDR10<->SDR reconfigure, live packet-sink churn, and "
+                 "teardown stress (race & lifetime regression)");
+            SyntheticPicture stressPic;
+            SyntheticSound stressSound;
+            CatalogAppsPort stressApps;
+            QuietCastPort stressCast;
+            TrackingKeepAwakePort stressAwake;
+            UdpMediaSocket stressSock;
+            ScreenEpoch stressEpoch(1U);
+            ScreenPorts stressPorts{stressPic,  stressSound, stressApps,
+                                    stressCast, stressAwake, stressSock};
+            ScreenService stressScreen(stressPorts, settings, sessions, stressEpoch, log,
+                                       fastestGfKernel().multiplyAdd);
+            stressScreen.start();
+
+            GameStreamSatelliteOptions stressOpts;
+            stressOpts.bindHost = "127.0.0.1";
+            stressOpts.hostName = "Satellite-Stress";
+            stressOpts.uniqueId = "fedcba9876543210fedcba9876543210";
+            stressOpts.macAddress = "11:22:33:44:55:68";
+            stressOpts.localIp = "127.0.0.1";
+            stressOpts.enableMdns = false;
+            stressOpts.useEphemeralPortsForTest = true;
+
+            GameStreamSatelliteAdapter stressAdapter(std::move(stressOpts), sessions, &stressScreen,
+                                                     &log);
+            EXPECT(stressAdapter.start(0U, true));
+            EXPECT(cliId.has_value());
+            if (cliId) {
+                EXPECT(stressAdapter.host()
+                           .trustStore()
+                           .addOrUpdateClient("client-uuid-stress", "Deck", cliId->certPem)
+                           .has_value());
+            }
+
+            const auto sst = stressAdapter.status();
+            httplib::SSLClient sHttps("127.0.0.1", static_cast<int>(sst.httpsPort),
+                                      cliCertPath.string(), cliKeyPath.string());
+            sHttps.enable_server_certificate_verification(false);
+
+            std::array<uint8_t, 16> riKey{};
+            std::string riKeyHex;
+            riKeyHex.reserve(32U);
+            constexpr std::string_view kHexDigits = "0123456789ABCDEF";
+            for (size_t i = 0U; i < 16U; ++i) {
+                riKey[i] = static_cast<uint8_t>(i * 0x11U);
+                const auto hi = (static_cast<uint32_t>(riKey[i]) >> 4U) & 0x0FU;
+                const auto lo = static_cast<uint32_t>(riKey[i]) & 0x0FU;
+                riKeyHex.push_back(kHexDigits[hi]);
+                riKeyHex.push_back(kHexDigits[lo]);
+            }
+
+            // 1. Hammer live videoSender/audioSender setPacketSink attach/detach with stack-local
+            //    counters while SyntheticPicture + SyntheticSound stream at 60 FPS + 5 ms audio,
+            //    simultaneously alternating /resume HDR10 <-> SDR + RTSP ANNOUNCE/PLAY!
+            const auto l0 = sHttps.Get("/launch?appid=1&mode=1280x720x60&rikey=" + riKeyHex +
+                                       "&rikeyid=1&surroundAudioInfo=196610");
+            EXPECT(l0 && l0->status == 200);
+            EXPECT(stressAdapter.host()
+                       .rtspHandler()
+                       .handleRequest("ANNOUNCE streamid=control/13/0 RTSP/1.0\r\nCSeq: 1\r\n"
+                                      "Content-type: application/sdp\r\n\r\n"
+                                      "a=x-nv-video[0].clientViewportWd:1280\r\n"
+                                      "a=x-nv-video[0].clientViewportHt:720\r\n"
+                                      "a=x-nv-video[0].maxFPS:60\r\n"
+                                      "a=x-nv-video[0].dynamicRangeMode:0\r\n"
+                                      "a=x-nv-vqos[0].bitStreamFormat:0\r\n"
+                                      "a=x-ml-video.configuredBitrateKbps:15000\r\n"
+                                      "a=x-nv-audio.surround.numChannels:2\r\n"
+                                      "a=x-ss-general.encryptionEnabled:1\r\n")
+                       .find("200 OK") != std::string::npos);
+            EXPECT(stressAdapter.host()
+                       .rtspHandler()
+                       .handleRequest("PLAY streamid=video/0/0 RTSP/1.0\r\nCSeq: 2\r\n\r\n")
+                       .find("200 OK") != std::string::npos);
+
+            std::atomic<bool> stopSinkChurn{false};
+            std::thread sinkChurn([&] {
+                while (!stopSinkChurn.load(std::memory_order_acquire)) {
+                    std::atomic<uint64_t> localVid{0U};
+                    std::atomic<uint64_t> localAud{0U};
+                    stressAdapter.host().videoSender().setPacketSink(
+                        [](void* u, const uint8_t*, size_t len) noexcept {
+                            if (len > VIDEO_RTP_HEADER_BYTES) {
+                                static_cast<std::atomic<uint64_t>*>(u)->fetch_add(
+                                    1U, std::memory_order_relaxed);
+                            }
+                        },
+                        &localVid);
+                    stressAdapter.host().audioSender().setPacketSink(
+                        [](void* u, const uint8_t*, size_t len) noexcept {
+                            if (len > AUDIO_RTP_HEADER_BYTES) {
+                                static_cast<std::atomic<uint64_t>*>(u)->fetch_add(
+                                    1U, std::memory_order_relaxed);
+                            }
+                        },
+                        &localAud);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    stressAdapter.host().videoSender().setPacketSink(nullptr, nullptr);
+                    stressAdapter.host().audioSender().setPacketSink(nullptr, nullptr);
+                }
+            });
+
+            for (int iter = 0; iter < 8; ++iter) {
+                const bool wantHdr = (iter % 2) == 0;
+                const char* mode = wantHdr ? "1920x1080x60" : "1280x720x60";
+                const char* wd = wantHdr ? "1920" : "1280";
+                const char* ht = wantHdr ? "1080" : "720";
+                const char* dr = wantHdr ? "1" : "0";
+                const char* fmt = wantHdr ? "1" : "0";
+
+                std::string resumeUrl = "/resume?appid=1&mode=";
+                resumeUrl += mode;
+                resumeUrl += "&hdrMode=";
+                resumeUrl += dr;
+                resumeUrl += "&rikey=";
+                resumeUrl += riKeyHex;
+                resumeUrl += "&rikeyid=";
+                resumeUrl += std::to_string(iter + 10);
+                const auto r = sHttps.Get(resumeUrl);
+                EXPECT(r && r->status == 200);
+
+                std::string ann = "ANNOUNCE streamid=control/13/0 RTSP/1.0\r\nCSeq: ";
+                ann += std::to_string(iter * 2 + 10);
+                ann += "\r\nContent-type: application/sdp\r\n\r\n"
+                       "a=x-nv-video[0].clientViewportWd:";
+                ann += wd;
+                ann += "\r\na=x-nv-video[0].clientViewportHt:";
+                ann += ht;
+                ann += "\r\na=x-nv-video[0].maxFPS:60\r\n"
+                       "a=x-nv-video[0].dynamicRangeMode:";
+                ann += dr;
+                ann += "\r\na=x-nv-vqos[0].bitStreamFormat:";
+                ann += fmt;
+                ann += "\r\na=x-ml-video.configuredBitrateKbps:20000\r\n"
+                       "a=x-nv-audio.surround.numChannels:2\r\n"
+                       "a=x-ss-general.encryptionEnabled:1\r\n";
+                EXPECT(stressAdapter.host().rtspHandler().handleRequest(ann).find("200 OK") !=
+                       std::string::npos);
+                std::string playReq = "PLAY streamid=video/0/0 RTSP/1.0\r\nCSeq: ";
+                playReq += std::to_string(iter * 2 + 11);
+                playReq += "\r\n\r\n";
+                EXPECT(stressAdapter.host().rtspHandler().handleRequest(playReq).find("200 OK") !=
+                       std::string::npos);
+
+                LocalControlPeer peer;
+                EXPECT(peer.connect(
+                    stressAdapter.host().controlPort(),
+                    stressAdapter.host().rtspHandler().setupTokens().controlConnectData, riKey,
+                    stressAdapter.host().controlSession()));
+
+                // Send mouse button input concurrently with reconfigures & verify PKT_HDR_MODE.
+                std::array<uint8_t, 24> btn{};
+                const size_t off = buildInputHeader(btn.data(), INPUT_MOUSE_BUTTON_DOWN, 1U);
+                btn[off] = 1U;
+                EXPECT(peer.sendEncryptedControl(btn.data(), off + 1U));
+
+                std::vector<uint8_t> pkt;
+                EXPECT(peer.recvEncryptedControl(pkt));
+                EXPECT(pkt.size() >= 5U);
+                if (pkt.size() >= 5U) {
+                    EXPECT_EQ(satellite::readLE16(pkt.data()), PKT_HDR_MODE);
+                    EXPECT_EQ(pkt[4], static_cast<uint8_t>(wantHdr ? 1U : 0U));
+                }
+            }
+
+            stopSinkChurn.store(true, std::memory_order_release);
+            sinkChurn.join();
+
+            // 2. Rapid /cancel + stop() + restart + destructor teardown without explicit /cancel.
+            const auto cRes = sHttps.Get("/cancel");
+            EXPECT(cRes && cRes->status == 200);
+            stressAdapter.stop();
+
+            for (int cycle = 0; cycle < 4; ++cycle) {
+                GameStreamSatelliteOptions cycOpts;
+                cycOpts.bindHost = "127.0.0.1";
+                cycOpts.hostName = "Satellite-Teardown";
+                cycOpts.uniqueId = "1234567890abcdef1234567890abcdef";
+                cycOpts.macAddress = "11:22:33:44:55:69";
+                cycOpts.localIp = "127.0.0.1";
+                cycOpts.enableMdns = false;
+                cycOpts.useEphemeralPortsForTest = true;
+                GameStreamSatelliteAdapter cycAdapter(std::move(cycOpts), sessions, &stressScreen,
+                                                      &log);
+                EXPECT(cycAdapter.start(0U, true));
+                if (cliId) {
+                    EXPECT(cycAdapter.host()
+                               .trustStore()
+                               .addOrUpdateClient("client-uuid-cyc", "Deck", cliId->certPem)
+                               .has_value());
+                }
+                const auto cst2 = cycAdapter.status();
+                httplib::SSLClient cycHttps("127.0.0.1", static_cast<int>(cst2.httpsPort),
+                                            cliCertPath.string(), cliKeyPath.string());
+                cycHttps.enable_server_certificate_verification(false);
+                const auto cl = cycHttps.Get("/launch?appid=1&mode=1280x720x60&rikey=" + riKeyHex +
+                                             "&rikeyid=1&surroundAudioInfo=196610");
+                EXPECT(cl && cl->status == 200);
+                EXPECT(cycAdapter.host()
+                           .rtspHandler()
+                           .handleRequest("ANNOUNCE streamid=control/13/0 RTSP/1.0\r\nCSeq: 1\r\n"
+                                          "Content-type: application/sdp\r\n\r\n"
+                                          "a=x-nv-video[0].clientViewportWd:1280\r\n"
+                                          "a=x-nv-video[0].clientViewportHt:720\r\n"
+                                          "a=x-nv-video[0].maxFPS:60\r\n"
+                                          "a=x-nv-vqos[0].bitStreamFormat:0\r\n"
+                                          "a=x-ml-video.configuredBitrateKbps:15000\r\n"
+                                          "a=x-nv-audio.surround.numChannels:2\r\n"
+                                          "a=x-ss-general.encryptionEnabled:1\r\n")
+                           .find("200 OK") != std::string::npos);
+                EXPECT(cycAdapter.host()
+                           .rtspHandler()
+                           .handleRequest("PLAY streamid=video/0/0 RTSP/1.0\r\nCSeq: 2\r\n\r\n")
+                           .find("200 OK") != std::string::npos);
+                std::atomic<uint64_t> cycVid{0U};
+                cycAdapter.host().videoSender().setPacketSink(
+                    [](void* u, const uint8_t*, size_t len) noexcept {
+                        if (len > VIDEO_RTP_HEADER_BYTES) {
+                            static_cast<std::atomic<uint64_t>*>(u)->fetch_add(
+                                1U, std::memory_order_relaxed);
+                        }
+                    },
+                    &cycVid);
+                EXPECT(waitUntil([&] { return cycVid.load() >= 2U; }, 4000));
+                cycAdapter.host().videoSender().setPacketSink(nullptr, nullptr);
+                // Destroy cycAdapter directly while live media is running (tests ~Adapter).
+            }
+
+            stressScreen.stop();
+        }
+
         satellite::test::removeTestDir(tmpDir);
     });
 }

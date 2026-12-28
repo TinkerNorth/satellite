@@ -213,13 +213,18 @@ void testCastStartFailureTakeoverAndDisplayChange() {
                                                        found[0].target)) == ScreenAnswer::Ok);
             EXPECT(waitUntil([&] { return peer.videoFrames.load() >= 15; }));
 
-            // Change host display geometry while Cast is active -> picture port restarts cleanly.
+            // Change host display geometry while Cast is active -> picture port reconfigures
+            // cleanly in place without dropping the Cast WebRTC session.
+            const uint32_t reconfiguresBefore = host.picture.reconfigures.load();
             const uint32_t startsBefore = host.picture.starts.load();
             HostScreen hd = SyntheticPicture::fullHd();
             hd.width = 1280;
             hd.height = 720;
             host.picture.inner.setScreen(hd);
-            EXPECT(waitUntil([&] { return host.picture.starts.load() > startsBefore; }));
+            EXPECT(waitUntil([&] {
+                return (host.picture.reconfigures.load() > reconfiguresBefore) ||
+                       (host.picture.starts.load() > startsBefore);
+            }));
             const uint32_t framesBefore = peer.videoFrames.load();
             EXPECT(waitUntil([&] { return peer.videoFrames.load() >= framesBefore + 10; }));
 

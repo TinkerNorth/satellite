@@ -112,14 +112,47 @@ struct LaneSetup {
 // A picture as the stream carries it: the link to the pipeline that makes it and
 // what the controller may ask of it.
 struct LanePicture {
+    static constexpr uint64_t RATE_CAP_MASK = (uint64_t{1} << 56U) - 1ULL;
+    static constexpr unsigned PACING_MODE_SHIFT = 56U;
+
+    static constexpr uint64_t packRateTuning(uint64_t userCapBps, PacingMode mode) noexcept {
+        return (userCapBps & RATE_CAP_MASK) |
+               (static_cast<uint64_t>(static_cast<uint8_t>(mode)) << PACING_MODE_SHIFT);
+    }
+
+    static constexpr uint64_t unpackUserCapBps(uint64_t packed) noexcept {
+        return packed & RATE_CAP_MASK;
+    }
+
+    static constexpr PacingMode unpackPacingMode(uint64_t packed) noexcept {
+        switch (static_cast<uint8_t>(packed >> PACING_MODE_SHIFT)) {
+        case static_cast<uint8_t>(PacingMode::LowestLatency):
+            return PacingMode::LowestLatency;
+        case static_cast<uint8_t>(PacingMode::Smooth):
+            return PacingMode::Smooth;
+        case static_cast<uint8_t>(PacingMode::Balanced):
+        default:
+            return PacingMode::Balanced;
+        }
+    }
+
     PictureLink link;
     SendLimits limits;
     uint32_t serial; // never the same for two pictures of a process
+    // Lock-free Fast Path 1 live tuning (written by control thread, read on ScreenSend).
+    // Single 64-bit word packs userCapBps [0..55] (0 = Auto) + PacingMode [56..63] so
+    // ScreenSender::obey() never observes a transient torn (userCapBps, pacingMode) pair.
+    std::atomic<uint64_t> rateTuningPacked{packRateTuning(0ULL, PacingMode::Balanced)};
+    std::atomic<uint32_t> tuningGen{0};
 
     LanePicture(uint32_t maxFrameBytes, IPicturePort& port, const PictureLink::Wake& sender,
                 const SendLimits& sendLimits, uint32_t number)
-        : link(maxFrameBytes, port, sender), limits(sendLimits), serial(number) {}
+        : link(maxFrameBytes, port, sender), limits(sendLimits), serial(number),
+          rateTuningPacked(packRateTuning(sendLimits.initialUserCapBps, sendLimits.pacingMode)) {}
 };
+
+static_assert(std::atomic<uint64_t>::is_always_lock_free);
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
 
 // At most so many PONGs in any second: a viewer asks for one a second, and whoever has
 // its keys must not make the host send as fast as they do.
@@ -192,6 +225,7 @@ struct LaneSendState {
     size_t flightBytes = 0;            // of a frame at the present rate
     uint64_t lastPacketNumber = 0;
     uint32_t pictureSerial = 0; // 0: none
+    uint32_t tuningGen = 0;
     uint32_t lastFrame = 0;
     uint32_t soundSeq = 0;
     SoundPacket previousSound;

@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -23,6 +24,7 @@
 #include <limits>
 #include <optional>
 #include <sstream>
+#include <unordered_set>
 #include <utility>
 
 extern char** environ;
@@ -244,19 +246,6 @@ bool detectSteamOs() {
     return false;
 }
 
-std::string readTextFileLimited(const std::filesystem::path& p,
-                                size_t maxBytes = size_t{2} * 1024U * 1024U) {
-    std::error_code ec;
-    const auto sz = std::filesystem::file_size(p, ec);
-    if (ec || sz == 0U || sz > maxBytes) return {};
-    std::ifstream f(p, std::ios::binary);
-    if (!f.is_open()) return {};
-    std::string out(static_cast<size_t>(sz), '\0');
-    f.read(out.data(), static_cast<std::streamsize>(out.size()));
-    out.resize(static_cast<size_t>(f.gcount()));
-    return out;
-}
-
 std::vector<std::filesystem::path> linuxSteamRootCandidates() {
     const std::string home = envVal("HOME");
     std::vector<std::filesystem::path> roots;
@@ -271,29 +260,6 @@ std::vector<std::filesystem::path> linuxSteamRootCandidates() {
         if (dirExists(c)) roots.emplace_back(c);
     }
     return roots;
-}
-
-std::string makeFileEtag(const std::filesystem::path& p) {
-    std::error_code ec;
-    const auto sz = std::filesystem::file_size(p, ec);
-    if (ec) return {};
-    const auto mt = std::filesystem::last_write_time(p, ec);
-    const auto ticks = ec ? 0LL : static_cast<long long>(mt.time_since_epoch().count());
-    return "\"" + std::to_string(sz) + "-" + std::to_string(ticks) + "\"";
-}
-
-std::optional<std::filesystem::path> findSteamArtPath(uint64_t appId, std::string_view variant) {
-    const auto rels = steamArtCandidateRelativePaths(appId, variant);
-    for (const auto& root : linuxSteamRootCandidates()) {
-        const std::filesystem::path cacheDir = root / "appcache" / "librarycache";
-        if (!dirExists(cacheDir)) continue;
-        for (const std::string& rel : rels) {
-            std::filesystem::path candidate = cacheDir / rel;
-            std::error_code ec;
-            if (std::filesystem::is_regular_file(candidate, ec)) return candidate;
-        }
-    }
-    return std::nullopt;
 }
 
 std::vector<int> findLinuxPidsForSteamApp(uint64_t appId,
@@ -328,88 +294,383 @@ std::vector<int> findLinuxPidsForSteamApp(uint64_t appId,
     return matched;
 }
 
-struct LinuxDiscoveredGame {
-    FoundApp app;
-    std::string installDir;
-};
-
-std::vector<LinuxDiscoveredGame> discoverLinuxLocalGames(const std::vector<LinuxProcEntry>& procs) {
-    std::vector<LinuxDiscoveredGame> out;
-    std::vector<uint64_t> seenSteamIds;
-
-    // 1. Steam libraryfolders.vdf + appmanifest_*.acf across all mounted drives/SD cards
-    for (const auto& root : linuxSteamRootCandidates()) {
-        std::vector<std::string> libs = {root.string()};
-        const std::string vdf = readTextFileLimited(root / "steamapps" / "libraryfolders.vdf");
-        if (!vdf.empty()) {
-            for (std::string& p : parseSteamLibraryFolders(vdf)) {
-                if (std::find(libs.begin(), libs.end(), p) == libs.end()) {
-                    libs.push_back(std::move(p));
-                }
+std::unordered_set<uint64_t>
+collectRunningLinuxSteamAppIds(const std::vector<LinuxProcEntry>& procs) {
+    std::unordered_set<uint64_t> out;
+    const int selfPid = static_cast<int>(::getpid());
+    for (const LinuxProcEntry& proc : procs) {
+        if (!isGameProcessKillSafe(proc.pid, selfPid, proc.comm)) continue;
+        if (proc.comm == "reaper") {
+            for (const std::string& arg : proc.argv) {
+                const size_t pos = arg.find("AppId=");
+                if (pos == std::string::npos) continue;
+                uint64_t id = 0;
+                const std::string_view tail(arg.data() + pos + 6U, arg.size() - (pos + 6U));
+                const auto [ptr, ec] = std::from_chars(tail.data(), tail.data() + tail.size(), id);
+                if (ec == std::errc{} && id > 0U) out.insert(id);
             }
         }
-        for (const std::string& lib : libs) {
-            const std::filesystem::path steamapps = std::filesystem::path(lib) / "steamapps";
-            std::error_code ec;
-            if (!std::filesystem::is_directory(steamapps, ec)) continue;
-            for (const auto& entry : std::filesystem::directory_iterator(steamapps, ec)) {
-                const std::string fname = entry.path().filename().string();
-                if (!fname.starts_with("appmanifest_") || !fname.ends_with(".acf")) continue;
-                const std::string acf = readTextFileLimited(entry.path(), size_t{256} * 1024U);
-                const auto parsed = parseSteamAppManifest(acf);
-                if (!parsed || !parsed->fullyInstalled()) continue;
-                if (isSteamToolOrRuntime(parsed->appId, parsed->name, parsed->installDir)) continue;
-                if (std::find(seenSteamIds.begin(), seenSteamIds.end(), parsed->appId) !=
-                    seenSteamIds.end()) {
-                    continue;
-                }
-                seenSteamIds.push_back(parsed->appId);
-
-                FoundApp fa;
-                fa.id = "steam:" + std::to_string(parsed->appId);
-                fa.kind = "game";
-                fa.name = parsed->name;
-                fa.source = "steam";
-                fa.category = "game";
-                fa.steamAppId = parsed->appId;
-                fa.closable = true;
-                fa.sessionModeHint = "game";
-                if (const auto art = findSteamArtPath(parsed->appId, "capsule")) {
-                    fa.hasArt = true;
-                    fa.artEtag = makeFileEtag(*art);
-                }
-                fa.running = !findLinuxPidsForSteamApp(parsed->appId, procs).empty();
-                out.push_back({std::move(fa), parsed->installDir});
-            }
-        }
-    }
-
-    // 2. Heroic Games Launcher installed.json (Legendary / GOG)
-    const std::string home = envVal("HOME");
-    if (!home.empty()) {
-        const std::array<std::string, 3> heroicPaths = {
-            home + "/.config/heroic/legendaryConfig/legendary/installed.json",
-            home + "/.config/heroic/gog_store/installed.json",
-            home + "/.var/app/com.heroicgameslauncher.hgl/config/heroic/legendaryConfig/legendary/"
-                   "installed.json",
-        };
-        for (const std::string& hp : heroicPaths) {
-            const std::string text = readTextFileLimited(hp);
-            if (text.empty()) continue;
-            for (const DiscoveredLauncherGame& g : parseHeroicInstalledJson(text)) {
-                FoundApp fa;
-                fa.id = g.id;
-                fa.kind = "game";
-                fa.name = g.name;
-                fa.source = g.source;
-                fa.category = "game";
-                fa.closable = true;
-                fa.sessionModeHint = "game";
-                out.push_back({std::move(fa), g.installDir});
+        const std::filesystem::path envPath =
+            std::filesystem::path("/proc") / std::to_string(proc.pid) / "environ";
+        std::ifstream ef(envPath, std::ios::binary);
+        if (ef.is_open()) {
+            std::ostringstream ss;
+            ss << ef.rdbuf();
+            if (const auto envId = parseProcEnvironSteamAppId(ss.str()); envId && *envId > 0U) {
+                out.insert(*envId);
             }
         }
     }
     return out;
+}
+
+std::vector<std::pair<int, std::string>>
+collectRunningLinuxExePaths(const std::vector<LinuxProcEntry>& procs) {
+    std::vector<std::pair<int, std::string>> out;
+    const int selfPid = static_cast<int>(::getpid());
+    std::error_code ec;
+    for (const LinuxProcEntry& proc : procs) {
+        if (!isGameProcessKillSafe(proc.pid, selfPid, proc.comm)) continue;
+        const std::filesystem::path exeLink =
+            std::filesystem::path("/proc") / std::to_string(proc.pid) / "exe";
+        const std::filesystem::path target = std::filesystem::read_symlink(exeLink, ec);
+        if (!ec && !target.empty()) out.emplace_back(proc.pid, target.string());
+    }
+    return out;
+}
+
+std::string findInPath(const char* binary);
+
+// Optional read-only Lutris SQLite (`pga.db`) loader via dlopen so Satellite keeps
+// zero hard link-time dependency on libsqlite3. Falls back cleanly to YAML configs.
+struct Sqlite3Db;
+struct Sqlite3Stmt;
+
+constexpr int SQLITE_OK_CODE = 0;
+constexpr int SQLITE_ROW_CODE = 100;
+constexpr unsigned int SQLITE_OPEN_READONLY_FLAG = 0x00000001U;
+constexpr unsigned int SQLITE_OPEN_URI_FLAG = 0x00000040U;
+
+// Queries Lutris's pga.db read-only via optional dlopen("libsqlite3.so.0")
+// with ?immutable=1 so live Lutris locks never stall scans, mapping installed
+// non-hidden games and local coverart/banner/hicolor icons into ctx.
+void scanLutrisSqliteDb(const std::filesystem::path& dbPath, const std::filesystem::path& cacheDir,
+                        const std::filesystem::path& hicolorIconsDir, LauncherScanContext& ctx,
+                        std::unordered_map<std::string, LinuxCommand>& launchCmds,
+                        bool hasNativeLutris, bool hasFlatpakLutris) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(dbPath, ec)) return;
+
+    // Resolve libsqlite3 symbols lazily to keep zero link-time dependency.
+    DynamicLibrary lib;
+    constexpr std::array<const char*, 2> LIBS = {"libsqlite3.so.0", "libsqlite3.so"};
+    if (!lib.openFirst(LIBS)) return;
+
+    int (*openV2)(const char*, Sqlite3Db**, int, const char*) = nullptr;
+    int (*closeV2)(Sqlite3Db*) = nullptr;
+    int (*prepareV2)(Sqlite3Db*, const char*, int, Sqlite3Stmt**, const char**) = nullptr;
+    int (*stepFn)(Sqlite3Stmt*) = nullptr;
+    int (*finalizeFn)(Sqlite3Stmt*) = nullptr;
+    int (*colInt)(Sqlite3Stmt*, int) = nullptr;
+    int64_t (*colInt64)(Sqlite3Stmt*, int) = nullptr;
+    double (*colDouble)(Sqlite3Stmt*, int) = nullptr;
+    const unsigned char* (*colText)(Sqlite3Stmt*, int) = nullptr;
+
+    if (!lib.load("sqlite3_open_v2", openV2) || !lib.load("sqlite3_close_v2", closeV2) ||
+        !lib.load("sqlite3_prepare_v2", prepareV2) || !lib.load("sqlite3_step", stepFn) ||
+        !lib.load("sqlite3_finalize", finalizeFn) || !lib.load("sqlite3_column_int", colInt) ||
+        !lib.load("sqlite3_column_int64", colInt64) ||
+        !lib.load("sqlite3_column_double", colDouble) ||
+        !lib.load("sqlite3_column_text", colText)) {
+        return;
+    }
+
+    // Open read-only + immutable URI to avoid creating WAL/SHM sidecar files.
+    const std::string uri = "file:" + dbPath.string() + "?immutable=1";
+    Sqlite3Db* db = nullptr;
+    if (openV2(uri.c_str(), &db, static_cast<int>(SQLITE_OPEN_READONLY_FLAG | SQLITE_OPEN_URI_FLAG),
+               nullptr) != SQLITE_OK_CODE ||
+        db == nullptr) {
+        if (db != nullptr) closeV2(db);
+        return;
+    }
+
+    constexpr const char* SQL = "SELECT id, name, slug, directory, lastplayed, playtime, year "
+                                "FROM games WHERE installed = 1 AND (hidden IS NULL OR hidden = 0)";
+    Sqlite3Stmt* stmt = nullptr;
+    if (prepareV2(db, SQL, -1, &stmt, nullptr) == SQLITE_OK_CODE && stmt != nullptr) {
+        const std::filesystem::path coverDir = cacheDir / "coverart";
+        const std::filesystem::path bannerDir = cacheDir / "banners";
+        // Walk each installed row and populate metadata, local art, and launch command.
+        while (stepFn(stmt) == SQLITE_ROW_CODE) {
+            const int64_t rowId = colInt64(stmt, 0);
+            const auto* rawName = colText(stmt, 1);
+            const auto* rawSlug = colText(stmt, 2);
+            const auto* rawDir = colText(stmt, 3);
+            const int64_t lastPlayed = colInt64(stmt, 4);
+            const double playtimeHours = colDouble(stmt, 5);
+            const int year = colInt(stmt, 6);
+
+            const std::string name =
+                rawName != nullptr ? reinterpret_cast<const char*>(rawName) : "";
+            const std::string slug =
+                rawSlug != nullptr ? reinterpret_cast<const char*>(rawSlug) : "";
+            if (name.empty() || slug.empty()) continue;
+
+            const std::string id = "lutris:" + slug;
+            if (!ctx.seenAppIds.insert(id).second) continue;
+
+            ScannedAppEntry scanned;
+            scanned.app.id = id;
+            scanned.app.kind = "game";
+            scanned.app.name = name;
+            scanned.app.sortTitle = normalizeSortTitle(name);
+            scanned.app.source = "lutris";
+            scanned.app.category = "game";
+            scanned.app.installed = true;
+            scanned.app.closable = true;
+            scanned.app.sessionModeHint = "game";
+            if (lastPlayed > 0) scanned.app.lastPlayed = static_cast<uint64_t>(lastPlayed);
+            if (std::isfinite(playtimeHours) && playtimeHours > 0.0) {
+                const double minutes = playtimeHours * 60.0;
+                const double capped =
+                    std::min(minutes, static_cast<double>(std::numeric_limits<uint32_t>::max()));
+                scanned.app.playtimeMinutes = static_cast<uint32_t>(capped);
+            }
+            if (year >= 1970 && year <= 2100) {
+                scanned.app.releaseYear = static_cast<uint16_t>(year);
+            }
+
+            // Match local Lutris coverart, banners, and hicolor icons within trusted roots.
+            const std::array<const char*, 3> artExts = {".jpg", ".png", ".webp"};
+            for (const char* ae : artExts) {
+                const std::filesystem::path cp = coverDir / (slug + ae);
+                if (!scanned.artCandidates[appArtVariantIndex(AppArtVariant::Capsule)] &&
+                    std::filesystem::is_regular_file(cp, ec)) {
+                    scanned.artCandidates[appArtVariantIndex(AppArtVariant::Capsule)] =
+                        ArtCandidate{cp, coverDir, {}, {}};
+                }
+                const std::filesystem::path bp = bannerDir / (slug + ae);
+                if (!scanned.artCandidates[appArtVariantIndex(AppArtVariant::Hero)] &&
+                    std::filesystem::is_regular_file(bp, ec)) {
+                    scanned.artCandidates[appArtVariantIndex(AppArtVariant::Hero)] =
+                        ArtCandidate{bp, bannerDir, {}, {}};
+                }
+            }
+            if (!hicolorIconsDir.empty()) {
+                for (const char* sz : {"256x256", "128x128", "64x64"}) {
+                    const std::filesystem::path ip =
+                        hicolorIconsDir / sz / "apps" / ("lutris_" + slug + ".png");
+                    if (std::filesystem::is_regular_file(ip, ec)) {
+                        scanned.artCandidates[appArtVariantIndex(AppArtVariant::Icon)] =
+                            ArtCandidate{ip, hicolorIconsDir, {}, {}};
+                        break;
+                    }
+                }
+            }
+
+            // Record install path and prefer native Lutris launch over Flatpak when both exist.
+            if (rawDir != nullptr && rawDir[0] != '\0') {
+                ctx.installDirs[id] = reinterpret_cast<const char*>(rawDir);
+            }
+            const std::string lutrisUri = "lutris:rungameid/" + std::to_string(rowId);
+            if (hasNativeLutris) {
+                launchCmds[id] = LinuxCommand{"lutris", {"lutris", lutrisUri}};
+            } else if (hasFlatpakLutris) {
+                launchCmds[id] =
+                    LinuxCommand{"flatpak", {"flatpak", "run", "net.lutris.Lutris", lutrisUri}};
+            }
+            ctx.entries.push_back(std::move(scanned));
+        }
+        finalizeFn(stmt);
+    }
+    closeV2(db);
+}
+
+// Parses an XDG Exec= line into program + argv, stripping desktop field codes (%u, %f, etc.).
+LinuxCommand parseXdgExecCommand(std::string_view execLine) {
+    LinuxCommand cmd;
+    std::string cur;
+    bool inSingle = false;
+    bool inDouble = false;
+    auto flush = [&]() {
+        if (cur.empty()) return;
+        if (cur.size() == 2U && cur[0] == '%') {
+            cur.clear();
+            return;
+        }
+        cmd.args.push_back(std::move(cur));
+        cur.clear();
+    };
+    size_t i = 0;
+    while (i < execLine.size()) {
+        const char ch = execLine[i];
+        if (ch == '\\' && !inSingle && i + 1U < execLine.size()) {
+            cur.push_back(execLine[i + 1U]);
+            i += 2U;
+            continue;
+        }
+        if (ch == '\'' && !inDouble) {
+            inSingle = !inSingle;
+        } else if (ch == '"' && !inSingle) {
+            inDouble = !inDouble;
+        } else if (!inSingle && !inDouble && std::isspace(static_cast<unsigned char>(ch)) != 0) {
+            flush();
+        } else {
+            cur.push_back(ch);
+        }
+        ++i;
+    }
+    flush();
+    if (!cmd.args.empty()) cmd.program = cmd.args.front();
+    return cmd;
+}
+
+bool isSafeLinuxAppIconRoot(const std::filesystem::path& dir, const std::string& home) {
+    if (dir.empty()) return false;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec) || ec) return false;
+    const std::filesystem::path canon = std::filesystem::weakly_canonical(dir, ec);
+    if (ec || canon.empty()) return false;
+    const std::string s = canon.string();
+    // Never treat broad system or user home directories as a blanket app icon root.
+    if (s == "/" || s == "/bin" || s == "/sbin" || s == "/usr" || s == "/usr/bin" ||
+        s == "/usr/local" || s == "/usr/local/bin" || s == "/etc" || s == "/var" || s == "/tmp" ||
+        s == "/home") {
+        return false;
+    }
+    if (!home.empty()) {
+        const std::filesystem::path canonHome = std::filesystem::weakly_canonical(home, ec);
+        if (!ec && canon == canonHome) return false;
+    }
+    return true;
+}
+
+std::optional<ArtCandidate>
+findLinuxThemeIcon(const std::string& iconName, const std::string& home,
+                   const std::vector<std::filesystem::path>& appTrustedRoots) {
+    if (iconName.empty() || isRemoteUrl(iconName)) return std::nullopt;
+    std::error_code ec;
+    const std::filesystem::path direct(iconName);
+    if (direct.is_absolute()) {
+        const std::filesystem::path canonDirect = std::filesystem::weakly_canonical(direct, ec);
+        if (ec || canonDirect.empty() || !std::filesystem::is_regular_file(canonDirect, ec) || ec) {
+            return std::nullopt;
+        }
+        std::vector<std::filesystem::path> allowedRoots = {
+            "/usr/share/icons",
+            "/usr/share/pixmaps",
+            "/usr/local/share/icons",
+            "/usr/local/share/pixmaps",
+            "/var/lib/flatpak/exports/share/icons",
+        };
+        allowedRoots.reserve(allowedRoots.size() + appTrustedRoots.size() + 2U);
+        if (!home.empty()) {
+            allowedRoots.emplace_back(home + "/.local/share/icons");
+            allowedRoots.emplace_back(home + "/.local/share/flatpak/exports/share/icons");
+        }
+        for (const auto& r : appTrustedRoots) {
+            if (isSafeLinuxAppIconRoot(r, home)) allowedRoots.push_back(r);
+        }
+        for (const auto& root : allowedRoots) {
+            if (!dirExists(root)) continue;
+            const std::filesystem::path canonRoot = std::filesystem::weakly_canonical(root, ec);
+            if (ec || canonRoot.empty()) continue;
+            if (isCanonicalPathWithinRoot(canonDirect, canonRoot)) {
+                return ArtCandidate{direct, root, {}, {}};
+            }
+        }
+        return std::nullopt;
+    }
+    std::vector<std::filesystem::path> roots;
+    if (!home.empty()) {
+        roots.emplace_back(home + "/.local/share/icons/hicolor");
+        roots.emplace_back(home + "/.local/share/flatpak/exports/share/icons/hicolor");
+    }
+    roots.emplace_back("/usr/share/icons/hicolor");
+    roots.emplace_back("/var/lib/flatpak/exports/share/icons/hicolor");
+    constexpr std::array<const char*, 4> SIZES = {"512x512", "256x256", "128x128", "64x64"};
+    for (const auto& root : roots) {
+        if (!dirExists(root)) continue;
+        for (const char* sz : SIZES) {
+            const std::filesystem::path p = root / sz / "apps" / (iconName + ".png");
+            if (std::filesystem::is_regular_file(p, ec)) return ArtCandidate{p, root, {}, {}};
+        }
+    }
+    const std::filesystem::path pixmaps("/usr/share/pixmaps");
+    if (dirExists(pixmaps)) {
+        for (const char* ext : {".png", ".jpg"}) {
+            const std::filesystem::path p = pixmaps / (iconName + ext);
+            if (std::filesystem::is_regular_file(p, ec)) return ArtCandidate{p, pixmaps, {}, {}};
+        }
+    }
+    return std::nullopt;
+}
+
+void scanLinuxXdgDesktopGames(const std::string& home, LauncherScanContext& ctx,
+                              std::unordered_map<std::string, LinuxCommand>& launchCmds) {
+    std::vector<std::filesystem::path> appDirs;
+    if (!home.empty()) {
+        appDirs.emplace_back(home + "/.local/share/applications");
+        appDirs.emplace_back(home + "/.local/share/flatpak/exports/share/applications");
+    }
+    appDirs.emplace_back("/usr/share/applications");
+    appDirs.emplace_back("/var/lib/flatpak/exports/share/applications");
+
+    auto isExcludedLauncher = [](std::string_view stem) {
+        const std::string lower = normalizeSortTitle(stem);
+        return lower == "steam" || lower == "steam-native" || lower == "com.valvesoftware.steam" ||
+               lower == "heroic" || lower == "com.heroicgameslauncher.hgl" || lower == "lutris" ||
+               lower == "net.lutris.lutris";
+    };
+
+    std::error_code ec;
+    for (const auto& dir : appDirs) {
+        if (!std::filesystem::is_directory(dir, ec)) continue;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (entry.path().extension() != ".desktop") continue;
+            const std::string stem = entry.path().stem().string();
+            if (isExcludedLauncher(stem)) continue;
+            const std::string text = readBoundedFile(entry.path(), size_t{64} * 1024U);
+            if (text.empty()) continue;
+            const auto parsed = parseXdgDesktopGameEntry(text, stem);
+            if (!parsed || !ctx.seenAppIds.insert(parsed->id).second) continue;
+
+            LinuxCommand cmd = parseXdgExecCommand(parsed->execCommand);
+            if (cmd.program.empty()) continue;
+
+            ScannedAppEntry scanned;
+            scanned.app.id = parsed->id;
+            scanned.app.kind = "game";
+            scanned.app.name = parsed->name;
+            scanned.app.sortTitle = normalizeSortTitle(parsed->name);
+            scanned.app.source = "custom";
+            scanned.app.category = "game";
+            scanned.app.installed = true;
+            scanned.app.closable = true;
+            scanned.app.sessionModeHint = "game";
+
+            std::vector<std::filesystem::path> appIconRoots;
+            if (!parsed->workingDir.empty() && !isRemoteUrl(parsed->workingDir)) {
+                appIconRoots.emplace_back(parsed->workingDir);
+            }
+            if (!cmd.program.empty() && !isRemoteUrl(cmd.program)) {
+                const std::filesystem::path progPath(cmd.program);
+                if (progPath.is_absolute() && std::filesystem::is_regular_file(progPath, ec) &&
+                    progPath.has_parent_path()) {
+                    appIconRoots.push_back(progPath.parent_path());
+                }
+            }
+            if (auto icon = findLinuxThemeIcon(parsed->iconName, home, appIconRoots)) {
+                scanned.artCandidates[appArtVariantIndex(AppArtVariant::Icon)] = icon;
+                scanned.artCandidates[appArtVariantIndex(AppArtVariant::Capsule)] = std::move(icon);
+            }
+
+            if (!parsed->workingDir.empty()) ctx.installDirs[parsed->id] = parsed->workingDir;
+            launchCmds[parsed->id] = std::move(cmd);
+            ctx.entries.push_back(std::move(scanned));
+        }
+    }
 }
 
 std::string findInPath(const char* binary) {
@@ -471,6 +732,21 @@ bool sendVerifiedSignalToProcess(int pid, uint64_t expectedStartTimeTicks,
 }
 
 LinuxAppsPort::LinuxAppsPort() {
+    LibraryIndexService::Config idxCfg;
+    idxCfg.scanDebounce = DEFAULT_LIBRARY_SCAN_DEBOUNCE;
+    idxCfg.maxCacheBytes = MAX_ART_CACHE_BYTES;
+    idxCfg.onSnapshotUpdated = [this](uint64_t) {
+        std::function<void()> cb;
+        {
+            const std::lock_guard<std::mutex> lock(cbMtx_);
+            cb = changed_;
+        }
+        if (cb) cb();
+    };
+    libraryIndex_ = std::make_unique<LibraryIndexService>(
+        [this]() { return scanLocalGamesCatalog(); }, std::move(idxCfg));
+    libraryIndex_->start();
+    libraryIndex_->requestRefresh(/*immediate=*/true);
     watcher_ = std::thread([this] { watchLoop(); });
 }
 
@@ -478,6 +754,7 @@ LinuxAppsPort::~LinuxAppsPort() {
     stopping_.store(true, std::memory_order_release);
     wake_.notify();
     if (watcher_.joinable()) watcher_.join();
+    if (libraryIndex_) libraryIndex_->stop();
     reapSpawned();
 }
 
@@ -647,12 +924,84 @@ bool LinuxAppsPort::reapSpawned() const {
 }
 
 void LinuxAppsPort::setDiscoverLocalGames(bool enabled) {
-    discoverLocalGames_.store(enabled, std::memory_order_release);
+    const bool prev = discoverLocalGames_.exchange(enabled, std::memory_order_acq_rel);
+    if (prev != enabled && libraryIndex_) libraryIndex_->requestRefresh(/*immediate=*/true);
 }
 
-std::vector<FoundApp> LinuxAppsPort::list() {
+LibraryScanResult LinuxAppsPort::scanLocalGamesCatalog() {
+    LibraryScanResult result;
+    if (!discoverLocalGames_.load(std::memory_order_acquire)) {
+        const std::lock_guard<std::mutex> lock(metaMtx_);
+        installDirs_.clear();
+        launchCmds_.clear();
+        return result;
+    }
+
+    LauncherScanContext ctx;
+    std::unordered_map<std::string, LinuxCommand> launchCmds;
+    const std::string home = envVal("HOME");
+
+    // 1. Steam (native + Flatpak + Snap + SD cards + localconfig.vdf + shortcuts.vdf + 4-variant
+    // art).
+    for (const auto& root : linuxSteamRootCandidates()) scanSteamRootDirectory(root, ctx);
+
+    // 2. Heroic Games Launcher (native + Flatpak + Legendary/GOG/Nile/sideload + timestamp +
+    // images-cache).
+    if (!home.empty()) {
+        const std::array<std::filesystem::path, 2> heroicRoots = {
+            std::filesystem::path(home) / ".config" / "heroic",
+            std::filesystem::path(home) / ".var" / "app" / "com.heroicgameslauncher.hgl" /
+                "config" / "heroic",
+        };
+        for (const auto& hRoot : heroicRoots) scanHeroicConfigDirectory(hRoot, ctx);
+        const bool hasXdgOpen = !findInPath("xdg-open").empty();
+        for (const auto& [id, uri] : ctx.launchUris) {
+            if (id.starts_with("heroic:") && hasXdgOpen) {
+                launchCmds[id] = LinuxCommand{"xdg-open", {"xdg-open", uri}};
+            }
+        }
+
+        // 3. Lutris: read-only SQLite `pga.db` first, plus `~/.config/lutris/games/*.yml` fallback.
+        const bool hasNativeLutris = !findInPath("lutris").empty();
+        const bool hasFlatpakLutris =
+            !findInPath("flatpak").empty() &&
+            (dirExists("/var/lib/flatpak/app/net.lutris.Lutris") ||
+             dirExists(home + "/.local/share/flatpak/app/net.lutris.Lutris"));
+        const std::filesystem::path lutrisCache = std::filesystem::path(home) / ".cache" / "lutris";
+        const std::filesystem::path hicolorIcons =
+            std::filesystem::path(home) / ".local" / "share" / "icons" / "hicolor";
+        scanLutrisSqliteDb(std::filesystem::path(home) / ".local" / "share" / "lutris" / "pga.db",
+                           lutrisCache, hicolorIcons, ctx, launchCmds, hasNativeLutris,
+                           hasFlatpakLutris);
+        scanLutrisDirectories(std::filesystem::path(home) / ".config" / "lutris" / "games",
+                              lutrisCache, hicolorIcons, ctx);
+        for (const auto& [id, uri] : ctx.launchUris) {
+            if (!id.starts_with("lutris:") || launchCmds.contains(id)) continue;
+            if (hasNativeLutris) {
+                launchCmds[id] = LinuxCommand{"lutris", {"lutris", uri}};
+            } else if (hasFlatpakLutris) {
+                launchCmds[id] =
+                    LinuxCommand{"flatpak", {"flatpak", "run", "net.lutris.Lutris", uri}};
+            }
+        }
+    }
+
+    // 4. XDG `.desktop` games (`Categories=Game`, `NoDisplay!=true`).
+    scanLinuxXdgDesktopGames(home, ctx, launchCmds);
+
+    {
+        const std::lock_guard<std::mutex> lock(metaMtx_);
+        installDirs_ = std::move(ctx.installDirs);
+        launchCmds_ = std::move(launchCmds);
+    }
+
+    result.entries = std::move(ctx.entries);
+    return result;
+}
+
+std::vector<FoundApp> LinuxAppsPort::buildMergedCatalog(bool capToMaxApps) {
     reapSpawned();
-    std::vector<FoundApp> apps;
+    std::vector<FoundApp> out;
     const LinuxSteamPlan plan = discoverSteam();
     const LinuxSteamRuntimeSnapshot snap = scanRuntime();
     const bool gamescopeActive = isGamescopeSessionActive(snap.processes);
@@ -668,65 +1017,81 @@ std::vector<FoundApp> LinuxAppsPort::list() {
         bpm.id = STEAM_APP_ID;
         bpm.kind = STEAM_APP_ID;
         bpm.name = "Steam Big Picture";
+        bpm.sortTitle = "steam big picture";
         bpm.running = running;
-        bpm.source = "steam";
-        bpm.category = "launcher";
-        bpm.closable = !gamescopeActive;
-        bpm.sessionModeHint = "game";
-        apps.push_back(std::move(bpm));
-    }
-
-    if (discoverLocalGames_.load(std::memory_order_acquire)) {
-        const auto games = discoverLinuxLocalGames(snap.processes);
-        // Surface running games first, then fill up to MAX_APPS - 2 slots for lean v6 cards.
-        for (const auto& g : games) {
-            if (apps.size() + 1U >= MAX_APPS) break;
-            if (g.app.running) apps.push_back(g.app);
-        }
-        for (const auto& g : games) {
-            if (apps.size() + 1U >= MAX_APPS) break;
-            if (!g.app.running) apps.push_back(g.app);
-        }
-    }
-    return apps;
-}
-
-std::vector<FoundApp> LinuxAppsPort::library() {
-    reapSpawned();
-    std::vector<FoundApp> out;
-    const LinuxSteamPlan plan = discoverSteam();
-    const LinuxSteamRuntimeSnapshot snap = scanRuntime();
-    const bool gamescopeActive = isGamescopeSessionActive(snap.processes);
-    if (plan.kind != LinuxSteamInstallKind::None) {
-        FoundApp bpm;
-        bpm.id = STEAM_APP_ID;
-        bpm.kind = STEAM_APP_ID;
-        bpm.name = "Steam Big Picture";
-        bpm.running = evaluateLinuxSteamRunning(snap);
         bpm.source = "steam";
         bpm.category = "launcher";
         bpm.closable = !gamescopeActive;
         bpm.sessionModeHint = "game";
         out.push_back(std::move(bpm));
     }
-    if (discoverLocalGames_.load(std::memory_order_acquire)) {
-        for (auto& g : discoverLinuxLocalGames(snap.processes)) out.push_back(std::move(g.app));
+
+    if (discoverLocalGames_.load(std::memory_order_acquire) && libraryIndex_) {
+        // Share one cached LibraryIndexService snapshot across list() and library() without
+        // blocking ScreenWorker inside onPort(); background scan notifies changed_ when ready.
+        const auto libSnap = libraryIndex_->snapshot();
+        if (!libSnap || libSnap->catalogVersion == 0U) {
+            libraryIndex_->requestRefresh(/*immediate=*/true);
+        }
+        std::vector<FoundApp> games = libSnap ? libSnap->apps : std::vector<FoundApp>{};
+        if (!games.empty()) {
+            const auto runningSteamIds = collectRunningLinuxSteamAppIds(snap.processes);
+            const auto runningExes = collectRunningLinuxExePaths(snap.processes);
+            std::unordered_map<std::string, std::string> dirs;
+            {
+                const std::lock_guard<std::mutex> lock(metaMtx_);
+                dirs = installDirs_;
+            }
+            for (FoundApp& g : games) {
+                bool running = (g.steamAppId && runningSteamIds.contains(*g.steamAppId));
+                if (!running) {
+                    if (const auto it = dirs.find(g.id); it != dirs.end() && !it->second.empty()) {
+                        for (const auto& [pid, exePath] : runningExes) {
+                            (void)pid;
+                            if (exePath.starts_with(it->second)) {
+                                running = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                g.running = running;
+            }
+            for (FoundApp& g : games) out.push_back(std::move(g));
+        }
     }
+
+    sortLibraryApps(out);
+    if (capToMaxApps && out.size() + 1U > MAX_APPS) out.resize(MAX_APPS - 1U);
     return out;
 }
 
+std::vector<FoundApp> LinuxAppsPort::list() { return buildMergedCatalog(/*capToMaxApps=*/true); }
+
+std::vector<FoundApp> LinuxAppsPort::library() {
+    return buildMergedCatalog(/*capToMaxApps=*/false);
+}
+
 std::optional<AppArtFile> LinuxAppsPort::appArt(const std::string& id, std::string_view variant) {
-    const auto appId = parseSteamAppIdString(id);
-    if (!appId) return std::nullopt;
-    const auto artPath = findSteamArtPath(*appId, variant);
-    if (!artPath) return std::nullopt;
-    std::string bytes = readTextFileLimited(*artPath, size_t{8} * 1024U * 1024U);
-    if (bytes.empty()) return std::nullopt;
-    AppArtFile file;
-    file.contentType = (artPath->extension() == ".png") ? "image/png" : "image/jpeg";
-    file.etag = makeFileEtag(*artPath);
-    file.bytes = std::move(bytes);
-    return file;
+    const ArtLookupResult res = lookupArt(id, variant, {});
+    if (res.status == ArtLookupStatus::Found) return res.file;
+    return std::nullopt;
+}
+
+ArtLookupResult LinuxAppsPort::lookupArt(const std::string& id, std::string_view variant,
+                                         std::string_view ifNoneMatch) {
+    if (!libraryIndex_) return {ArtLookupStatus::NotFound, std::nullopt, {}};
+    return libraryIndex_->getArt(id, variant, ifNoneMatch);
+}
+
+uint64_t LinuxAppsPort::catalogVersion() const {
+    if (!libraryIndex_) return 0;
+    const auto snap = libraryIndex_->snapshot();
+    return snap ? snap->catalogVersion : 0U;
+}
+
+void LinuxAppsPort::requestLibraryRefresh(bool immediate) {
+    if (libraryIndex_) libraryIndex_->requestRefresh(immediate);
 }
 
 std::optional<int64_t> LinuxAppsPort::start(const std::string& id) {
@@ -742,7 +1107,20 @@ std::optional<int64_t> LinuxAppsPort::start(const std::string& id) {
         }
         return err;
     }
-    if (id != STEAM_APP_ID) return EINVAL;
+    if (id != STEAM_APP_ID) {
+        std::optional<LinuxCommand> cmd;
+        {
+            const std::lock_guard<std::mutex> lock(metaMtx_);
+            if (const auto it = launchCmds_.find(id); it != launchCmds_.end()) cmd = it->second;
+        }
+        if (!cmd) return EINVAL;
+        const auto err = spawnCommand(*cmd);
+        if (!err) {
+            watchActive_.store(true, std::memory_order_release);
+            wake_.notify();
+        }
+        return err;
+    }
     const LinuxSteamPlan plan = discoverSteam();
     if (plan.kind == LinuxSteamInstallKind::None) return ENOENT;
     bigPictureClosedSignal_.store(false, std::memory_order_release);
@@ -788,7 +1166,36 @@ AppCloseAttempt LinuxAppsPort::askToClose(const std::string& id, bool force) {
         armFastPoll();
         return signaled ? AppCloseAttempt::Requested : AppCloseAttempt::Refused;
     }
-    if (id != STEAM_APP_ID) return AppCloseAttempt::Refused;
+    if (id != STEAM_APP_ID) {
+        std::string installDir;
+        {
+            const std::lock_guard<std::mutex> lock(metaMtx_);
+            if (const auto it = installDirs_.find(id); it != installDirs_.end()) {
+                installDir = it->second;
+            }
+        }
+        if (installDir.empty()) return AppCloseAttempt::Refused;
+        const auto procs = scanProc();
+        const auto exes = collectRunningLinuxExePaths(procs);
+        const int sig = force ? SIGKILL : SIGTERM;
+        bool foundAny = false;
+        bool signaled = false;
+        for (const auto& [pid, exePath] : exes) {
+            if (!exePath.starts_with(installDir)) continue;
+            foundAny = true;
+            const int targetPid = pid;
+            const auto it =
+                std::find_if(procs.begin(), procs.end(),
+                             [targetPid](const LinuxProcEntry& p) { return p.pid == targetPid; });
+            if (it == procs.end()) continue;
+            if (sendVerifiedSignalToProcess(it->pid, it->startTimeTicks, it->comm, sig)) {
+                signaled = true;
+            }
+        }
+        if (!foundAny) return AppCloseAttempt::AlreadyStopped;
+        armFastPoll();
+        return signaled ? AppCloseAttempt::Requested : AppCloseAttempt::Refused;
+    }
     const LinuxSteamPlan plan = discoverSteam();
     const LinuxSteamRuntimeSnapshot snap = scanRuntime();
     if (isGamescopeSessionActive(snap.processes)) return AppCloseAttempt::Refused;

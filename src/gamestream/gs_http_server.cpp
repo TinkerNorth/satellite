@@ -6,6 +6,7 @@
 
 #include "gamestream/gs_http_server.h"
 
+#include "core/screen/steam_vdf.h"
 #include "net/openssl_handles.h"
 
 #include <httplib.h>
@@ -18,6 +19,7 @@
 #include <charconv>
 #include <cstring>
 #include <mutex>
+#include <span>
 #include <sstream>
 
 namespace satellite::gamestream {
@@ -326,13 +328,18 @@ GsHttpResponse GameStreamHttpRouter::handleAppAsset(const GsHttpRequest& req,
     }
     const auto appId = parseU32(req.param("appid"));
     if (!appId || catalog_ == nullptr) { return xmlError(404, "App asset not found"); }
-    const auto png = catalog_->getAppAssetPng(*appId);
-    if (png.empty()) { return xmlError(404, "App asset not found"); }
+    const auto bytes = catalog_->getAppAssetPng(*appId);
+    if (bytes.empty()) { return xmlError(404, "App asset not found"); }
+
+    const std::string_view contentType =
+        screen::sniffImageContentType(std::span<const uint8_t>(bytes.data(), bytes.size()));
+    if (contentType.empty()) { return xmlError(404, "App asset not found"); }
 
     GsHttpResponse resp;
     resp.statusCode = 200;
-    resp.contentType = "image/png";
-    resp.body.assign(reinterpret_cast<const char*>(png.data()), png.size());
+    resp.contentType = std::string(contentType);
+    resp.headers["X-Content-Type-Options"] = "nosniff";
+    resp.body.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     return resp;
 }
 

@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <thread>
 
 namespace satellite::gamestream {
 namespace {
@@ -256,8 +257,21 @@ bool GameStreamAudioSender::encryptAudioCbc(uint16_t rtpSeq, const uint8_t* plai
     return outLen > 0U && outLen <= outCap;
 }
 
+void GameStreamAudioSender::setPacketSink(RawPacketSinkFn sink, void* user) noexcept {
+    sinkFn_.store(nullptr, std::memory_order_seq_cst);
+    while (sinkInFlight_.load(std::memory_order_seq_cst) != 0U) { std::this_thread::yield(); }
+    sinkUser_.store(user, std::memory_order_relaxed);
+    if (sink != nullptr) { sinkFn_.store(sink, std::memory_order_seq_cst); }
+}
+
 void GameStreamAudioSender::emitPacket(const uint8_t* data, size_t len) noexcept {
-    if (sinkFn_ != nullptr) { sinkFn_(sinkUser_, data, len); }
+    if (sinkFn_.load(std::memory_order_acquire) != nullptr) {
+        sinkInFlight_.fetch_add(1U, std::memory_order_seq_cst);
+        if (const RawPacketSinkFn fn = sinkFn_.load(std::memory_order_seq_cst); fn != nullptr) {
+            fn(sinkUser_.load(std::memory_order_relaxed), data, len);
+        }
+        sinkInFlight_.fetch_sub(1U, std::memory_order_seq_cst);
+    }
     const auto fd = udpSock_.load(std::memory_order_acquire);
     if (fd >= 0 && hasPeer_.load(std::memory_order_acquire)) {
         ::sendto(static_cast<SOCKET>(fd), reinterpret_cast<const char*>(data),

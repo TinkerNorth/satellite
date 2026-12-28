@@ -41,6 +41,7 @@ class LinuxPicturePort final : public IPicturePort {
 
     PictureSupport support() override;
     PictureStartResult start(const PictureStart& what, IPictureSink& sink) override;
+    PictureStartResult reconfigure(const PictureStart& next, IPictureSink& sink) override;
     void stop() override;
     void setChangeCallback(std::function<void()> changed) override;
     void orderChanged() noexcept override { wake_.notify(); }
@@ -87,11 +88,13 @@ class LinuxPicturePort final : public IPicturePort {
     std::array<FrameSlot, 3> slots_{};
     uint32_t writeSlot_ = 0U;             // capture thread only
     uint32_t readSlot_ = 2U;              // encode thread only
+    bool hasReadFrame_ = false;           // preserved across in-place reconfigure
     std::atomic<uint32_t> readySlot_{1U}; // shared atomic swap slot + flags
     bool activeHdr10_ = false;
     bool usingVirtualDisplay_ = false;
     bool blankPhysicalRequested_ = false;
     bool blankPhysicalSupported_ = false;
+    PictureStart activeStart_{};
     std::string activeVirtualDisplayId_;
     LinuxZeroCopyLadder zeroCopyLadder_;
 

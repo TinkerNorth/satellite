@@ -40,6 +40,9 @@ regexes = [
     # synthetic plaintext, tests/test_macos_platform.cpp) — scoped to the
     # exact literal so any real key material in that file still flags.
     '''0123456789abcdef0123456789abcdef''',
+    # Synthetic GameStream AES test key (00 11 22 .. FF) in unit test history
+    # (tests/test_gamestream_adapter.cpp) — scoped to the exact literal.
+    '''00112233445566778899AABBCCDDEEFF''',
     # HIDMaestro's own example identity token (DeviceIdentity.cs at v2.1.0,
     # HM_0123456789ABCDEF's tag), which the helper's tests and check-sdk
     # use: the name a devnode carries, not a secret.
