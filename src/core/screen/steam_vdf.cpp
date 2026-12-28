@@ -563,8 +563,9 @@ bool readLiteDbSlot(std::span<const uint8_t> dbBytes, uint32_t pageId, uint8_t s
     const size_t pageStart = static_cast<size_t>(pageId) * LITEDB_V5_PAGE_SIZE;
     const uint8_t* const page = dbBytes.data() + pageStart;
     if (page[4U] != LITEDB_PAGE_TYPE_DATA) return false;
+    // Since slotIdx is uint8_t (0..255), footerRel is in [7168..8188], always >= header size.
     const size_t footerRel = LITEDB_V5_PAGE_SIZE - (static_cast<size_t>(slotIdx) + 1U) * 4U;
-    if (footerRel < LITEDB_PAGE_HEADER_SIZE) return false;
+    static_assert(LITEDB_V5_PAGE_SIZE - 256U * 4U >= LITEDB_PAGE_HEADER_SIZE);
     const uint16_t slotLen = readLE16(page + footerRel);
     const uint16_t slotPos = readLE16(page + footerRel + 2U);
     if (slotLen < LITEDB_DATA_BLOCK_HEADER || slotPos < LITEDB_PAGE_HEADER_SIZE) return false;
@@ -806,36 +807,38 @@ std::string bsonFieldToGuid(const BsonField& f) {
 std::string decodeXmlEntities(std::string_view input) {
     std::string out;
     out.reserve(input.size());
-    for (size_t i = 0; i < input.size(); ++i) {
+    size_t i = 0;
+    while (i < input.size()) {
         if (input[i] == '&') {
             const std::string_view rem = input.substr(i);
             if (rem.starts_with("&amp;")) {
                 out.push_back('&');
-                i += 4U;
+                i += 5U;
                 continue;
             }
             if (rem.starts_with("&lt;")) {
                 out.push_back('<');
-                i += 3U;
+                i += 4U;
                 continue;
             }
             if (rem.starts_with("&gt;")) {
                 out.push_back('>');
-                i += 3U;
+                i += 4U;
                 continue;
             }
             if (rem.starts_with("&quot;")) {
                 out.push_back('"');
-                i += 5U;
+                i += 6U;
                 continue;
             }
             if (rem.starts_with("&apos;")) {
                 out.push_back('\'');
-                i += 5U;
+                i += 6U;
                 continue;
             }
         }
         out.push_back(input[i]);
+        ++i;
     }
     return out;
 }
@@ -1323,6 +1326,8 @@ std::optional<std::string> parsePlayniteConfigDatabasePath(std::string_view conf
     return dbPath;
 }
 
+// Parses Playnite 9/10 LiteDB v5 games.db BSON documents into offline game
+// records, skipping internal LiteDB system documents and deduplicating by GUID.
 std::vector<PlayniteGameRecord> parsePlayniteLiteDbGames(std::span<const uint8_t> dbBytes) {
     std::vector<PlayniteGameRecord> out;
     std::set<std::string> seenGuids;
@@ -1332,6 +1337,7 @@ std::vector<PlayniteGameRecord> parsePlayniteLiteDbGames(std::span<const uint8_t
         bool sawGuidId = false;
         bool isSystemColDoc = false;
 
+        // Walk top-level BSON fields, rejecting remote art URLs and bounding casts.
         const bool ok = walkBsonDocument(doc, 0, [&](const BsonField& f) {
             if (f.key == "_id") {
                 const std::string g = bsonFieldToGuid(f);
@@ -1356,6 +1362,7 @@ std::vector<PlayniteGameRecord> parsePlayniteLiteDbGames(std::span<const uint8_t
             } else if (f.key == "InstallDirectory" && f.type == 0x02U) {
                 rec.installDir = std::string(f.strVal);
             } else if (f.key == "Playtime") {
+                // Playtime is stored in seconds; clamp finite doubles before casting.
                 uint64_t secs = 0;
                 if ((f.type == 0x10U || f.type == 0x12U) && f.intVal > 0) {
                     secs = static_cast<uint64_t>(f.intVal);
@@ -1368,6 +1375,7 @@ std::vector<PlayniteGameRecord> parsePlayniteLiteDbGames(std::span<const uint8_t
                 rec.playtimeMinutes = static_cast<uint32_t>(
                     std::min<uint64_t>(secs / 60ULL, std::numeric_limits<uint32_t>::max()));
             } else if (f.key == "LastActivity") {
+                // Normalize BSON UTC ms, integer epoch, or ISO-8601 strings to UTC seconds.
                 if (f.type == 0x09U && f.intVal > 0) {
                     rec.lastPlayed = static_cast<uint64_t>(f.intVal) / 1000ULL;
                 } else if ((f.type == 0x10U || f.type == 0x12U) && f.intVal > 0) {
@@ -1408,6 +1416,7 @@ std::vector<PlayniteGameRecord> parsePlayniteLiteDbGames(std::span<const uint8_t
                     if (!g.empty() && rec.platformIds.size() < 16U) rec.platformIds.push_back(g);
                 });
             } else if (f.key == "CoverImage" && f.type == 0x02U) {
+                // Local artwork references only; remote URLs and traversal are dropped.
                 rec.coverImage = sanitizeOfflineLocalPath(f.strVal);
             } else if (f.key == "BackgroundImage" && f.type == 0x02U) {
                 rec.backgroundImage = sanitizeOfflineLocalPath(f.strVal);

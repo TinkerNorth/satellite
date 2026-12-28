@@ -928,10 +928,14 @@ void scanPlayniteDatabaseDirectory(const std::filesystem::path& dbRoot, Launcher
     }
 }
 
+// Scans a Heroic Games Launcher config root (Legendary/GOG/Nile installed
+// manifests, store_cache metadata, timestamp playtime, images-cache hashed art,
+// and sideloaded games) strictly offline within validated local roots.
 void scanHeroicConfigDirectory(const std::filesystem::path& heroicRoot, LauncherScanContext& ctx) {
     std::error_code ec;
     if (heroicRoot.empty() || !std::filesystem::is_directory(heroicRoot, ec)) return;
 
+    // Load playtime/last-played timestamps and per-runner offline metadata caches.
     const std::filesystem::path imagesCacheDir = heroicRoot / "images-cache";
     const auto timestamps = parseHeroicTimestampJson(
         readBoundedFile(heroicRoot / "store" / "timestamp.json", size_t{4} * 1024U * 1024U));
@@ -950,6 +954,7 @@ void scanHeroicConfigDirectory(const std::filesystem::path& heroicRoot, Launcher
         }
     }
 
+    // Merge installed game records with timestamps, metadata, and cached art.
     auto ingestGames = [&](std::vector<DiscoveredLauncherGame>&& games) {
         for (DiscoveredLauncherGame& g : games) {
             if (!ctx.seenAppIds.insert(g.id).second) continue;
@@ -979,6 +984,7 @@ void scanHeroicConfigDirectory(const std::filesystem::path& heroicRoot, Launcher
                 scanned.app.releaseYear = m.releaseYear;
                 scanned.app.genres = m.genres;
 
+                // Resolve SHA-256 cached artwork files inside images-cache/.
                 const auto tryCacheHash = [&](const std::string& hash, AppArtVariant variant) {
                     if (hash.empty()) return;
                     const size_t idx = appArtVariantIndex(variant);

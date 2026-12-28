@@ -351,6 +351,9 @@ constexpr int SQLITE_ROW_CODE = 100;
 constexpr unsigned int SQLITE_OPEN_READONLY_FLAG = 0x00000001U;
 constexpr unsigned int SQLITE_OPEN_URI_FLAG = 0x00000040U;
 
+// Queries Lutris's pga.db read-only via optional dlopen("libsqlite3.so.0")
+// with ?immutable=1 so live Lutris locks never stall scans, mapping installed
+// non-hidden games and local coverart/banner/hicolor icons into ctx.
 void scanLutrisSqliteDb(const std::filesystem::path& dbPath, const std::filesystem::path& cacheDir,
                         const std::filesystem::path& hicolorIconsDir, LauncherScanContext& ctx,
                         std::unordered_map<std::string, LinuxCommand>& launchCmds,
@@ -358,6 +361,7 @@ void scanLutrisSqliteDb(const std::filesystem::path& dbPath, const std::filesyst
     std::error_code ec;
     if (!std::filesystem::is_regular_file(dbPath, ec)) return;
 
+    // Resolve libsqlite3 symbols lazily to keep zero link-time dependency.
     DynamicLibrary lib;
     constexpr std::array<const char*, 2> LIBS = {"libsqlite3.so.0", "libsqlite3.so"};
     if (!lib.openFirst(LIBS)) return;
@@ -381,6 +385,7 @@ void scanLutrisSqliteDb(const std::filesystem::path& dbPath, const std::filesyst
         return;
     }
 
+    // Open read-only + immutable URI to avoid creating WAL/SHM sidecar files.
     const std::string uri = "file:" + dbPath.string() + "?immutable=1";
     Sqlite3Db* db = nullptr;
     if (openV2(uri.c_str(), &db, static_cast<int>(SQLITE_OPEN_READONLY_FLAG | SQLITE_OPEN_URI_FLAG),
@@ -396,6 +401,7 @@ void scanLutrisSqliteDb(const std::filesystem::path& dbPath, const std::filesyst
     if (prepareV2(db, SQL, -1, &stmt, nullptr) == SQLITE_OK_CODE && stmt != nullptr) {
         const std::filesystem::path coverDir = cacheDir / "coverart";
         const std::filesystem::path bannerDir = cacheDir / "banners";
+        // Walk each installed row and populate metadata, local art, and launch command.
         while (stepFn(stmt) == SQLITE_ROW_CODE) {
             const int64_t rowId = colInt64(stmt, 0);
             const auto* rawName = colText(stmt, 1);
@@ -435,6 +441,7 @@ void scanLutrisSqliteDb(const std::filesystem::path& dbPath, const std::filesyst
                 scanned.app.releaseYear = static_cast<uint16_t>(year);
             }
 
+            // Match local Lutris coverart, banners, and hicolor icons within trusted roots.
             const std::array<const char*, 3> artExts = {".jpg", ".png", ".webp"};
             for (const char* ae : artExts) {
                 const std::filesystem::path cp = coverDir / (slug + ae);
@@ -462,6 +469,7 @@ void scanLutrisSqliteDb(const std::filesystem::path& dbPath, const std::filesyst
                 }
             }
 
+            // Record install path and prefer native Lutris launch over Flatpak when both exist.
             if (rawDir != nullptr && rawDir[0] != '\0') {
                 ctx.installDirs[id] = reinterpret_cast<const char*>(rawDir);
             }
@@ -494,11 +502,15 @@ LinuxCommand parseXdgExecCommand(std::string_view execLine) {
         cmd.args.push_back(std::move(cur));
         cur.clear();
     };
-    for (size_t i = 0; i < execLine.size(); ++i) {
+    size_t i = 0;
+    while (i < execLine.size()) {
         const char ch = execLine[i];
         if (ch == '\\' && !inSingle && i + 1U < execLine.size()) {
-            cur.push_back(execLine[++i]);
-        } else if (ch == '\'' && !inDouble) {
+            cur.push_back(execLine[i + 1U]);
+            i += 2U;
+            continue;
+        }
+        if (ch == '\'' && !inDouble) {
             inSingle = !inSingle;
         } else if (ch == '"' && !inSingle) {
             inDouble = !inDouble;
@@ -507,6 +519,7 @@ LinuxCommand parseXdgExecCommand(std::string_view execLine) {
         } else {
             cur.push_back(ch);
         }
+        ++i;
     }
     flush();
     if (!cmd.args.empty()) cmd.program = cmd.args.front();
