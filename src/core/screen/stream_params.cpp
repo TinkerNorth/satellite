@@ -117,6 +117,10 @@ QuickSettings mergeQuickSettings(QuickSettings current, const QuickSettings& pat
                                       ? std::nullopt
                                       : patch.displayStrategy;
     }
+    if (patch.soundStrategy) {
+        current.soundStrategy =
+            (*patch.soundStrategy == SoundStrategy::Auto) ? std::nullopt : patch.soundStrategy;
+    }
     return current;
 }
 

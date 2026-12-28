@@ -1325,6 +1325,44 @@ void testD104RichLibraryAndArtworkRoutes() {
     EXPECT_EQ(phone.get("/api/screen/apps/steam:missing/art?kind=cover").status, 404);
 }
 
+void testAudioStreamBitrateAndSoundStrategyQuickSettings() {
+    TEST("Audio stream: stream.audio exposes bitrateKbps and quickSettings.soundStrategy "
+         "switches capture strategy live while respecting owner policy");
+    Pc pc;
+    Phone phone(pc, "a");
+
+    EXPECT(phone.shows());
+    const uint32_t streamId = phone.stream;
+    const Json initial = phone.get("/api/screen").json;
+    const Json initialAudio = jsonObject(jsonObject(initial, "stream"), "audio");
+    EXPECT_EQ(jsonStr(initialAudio, "codec"), std::string("opus"));
+    EXPECT_EQ(jsonInt(initialAudio, "channels"), 2L);
+    EXPECT_EQ(jsonInt(initialAudio, "bitrateKbps"), 128L);
+
+    // Live override to loopback_shared preserves streamId and updates stream.audio.soundStrategy.
+    const Answer shared = phone.write(R"({"keep":)" + std::to_string(streamId) +
+                                      R"(,"quickSettings":{"soundStrategy":"loopback_shared"}})");
+    EXPECT_EQ(shared.status, 200);
+    EXPECT_EQ(jsonInt(jsonObject(shared.json, "stream"), "id"), static_cast<long>(streamId));
+    EXPECT_EQ(jsonStr(jsonObject(jsonObject(shared.json, "stream"), "audio"), "soundStrategy"),
+              std::string("loopback_shared"));
+    EXPECT_EQ(
+        jsonStr(jsonObject(jsonObject(shared.json, "stream"), "telemetry"), "soundStrategyActive"),
+        std::string("loopback_shared"));
+
+    // Resetting back to auto succeeds cleanly on the same streamId.
+    const Answer backToAuto = phone.write(R"({"keep":)" + std::to_string(streamId) +
+                                          R"(,"quickSettings":{"soundStrategy":"auto"}})");
+    EXPECT_EQ(backToAuto.status, 200);
+    EXPECT_EQ(jsonInt(jsonObject(backToAuto.json, "stream"), "id"), static_cast<long>(streamId));
+
+    // Bitrate helper covers mono, stereo, 5.1, and 7.1 Opus targets.
+    EXPECT_EQ(satellite::screen::audioBitrateKbpsForChannels(1U), 80U);
+    EXPECT_EQ(satellite::screen::audioBitrateKbpsForChannels(2U), 128U);
+    EXPECT_EQ(satellite::screen::audioBitrateKbpsForChannels(6U), 256U);
+    EXPECT_EQ(satellite::screen::audioBitrateKbpsForChannels(8U), 320U);
+}
+
 } // namespace
 
 int main() {
@@ -1358,6 +1396,7 @@ int main() {
         testD95RoutesAndTelemetry();
         testD103QuickSettingsAndProbedCapabilities();
         testD104RichLibraryAndArtworkRoutes();
+        testAudioStreamBitrateAndSoundStrategyQuickSettings();
         logWriter().stop();
         g_configStore.reset();
         satellite::test::removeTestDir(home);

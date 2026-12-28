@@ -388,6 +388,7 @@ JsonOut audioJson(uint8_t channels, std::optional<SoundStrategy> soundStrategy =
     j["channelLayout"] = audioChannelLayoutName(channels);
     j["sampleRate"] = AUDIO_SAMPLE_RATE;
     j["frameUs"] = AUDIO_FRAME_US;
+    j["bitrateKbps"] = audioBitrateKbpsForChannels(channels);
     if (soundStrategy) j["soundStrategy"] = soundStrategyName(*soundStrategy);
     return j;
 }
@@ -777,6 +778,14 @@ bool parseScreenRequest(const Json& body, ScreenRequest& out) {
             qs.displayStrategy = DisplayStrategyPreference::Virtual;
         } else if (displayStrategy == "physical" || displayStrategy == "physical_mirror") {
             qs.displayStrategy = DisplayStrategyPreference::Physical;
+        }
+        const std::string soundStrategy = jsonStr(q, "soundStrategy");
+        if (soundStrategy == "auto") {
+            qs.soundStrategy = SoundStrategy::Auto;
+        } else if (soundStrategy == "virtual_sink" || soundStrategy == "virtual") {
+            qs.soundStrategy = SoundStrategy::VirtualSink;
+        } else if (soundStrategy == "loopback_shared" || soundStrategy == "shared") {
+            qs.soundStrategy = SoundStrategy::LoopbackShared;
         }
         if (!out.sessionMode && q.contains("sessionMode")) {
             const std::string sm = jsonStr(q, "sessionMode");

@@ -1416,6 +1416,70 @@ void testD104ConcurrentLookupArtDecoupledFromWatchdog() {
     EXPECT(host.apps.artLookups.load() >= 8U);
 }
 
+void testAudioStreamSoundStrategyOverride() {
+    TEST("Audio stream quickSettings.soundStrategy overrides live capture strategy when owner is "
+         "Auto, respects owner pinning, and preserves streamId");
+    std::atomic<SoundStrategy> ownerSound{SoundStrategy::Auto};
+    ScreenSettings settings;
+    settings.soundStrategy = [&] { return ownerSound.load(); };
+    ScreenHostFixture host(settings, shortWaits());
+    host.sound.virtualSink.store(true);
+    host.screen.start();
+
+    ScreenDevice phone(host, "a");
+    EXPECT(phone.play() == ScreenAnswer::Ok && phone.sees(3));
+    const uint32_t streamId = phone.stream;
+    EXPECT(waitUntil([&] { return host.sound.starts.load() >= 1U; }));
+    const uint32_t soundStartsBefore = host.sound.starts.load();
+
+    // Switch sound capture strategy live from virtual_sink -> loopback_shared without restarting
+    // the video stream.
+    ScreenRequest toShared;
+    toShared.keep = streamId;
+    QuickSettings qsShared;
+    qsShared.soundStrategy = SoundStrategy::LoopbackShared;
+    toShared.quickSettings = qsShared;
+    EXPECT_EQ(phone.ask(toShared), ScreenAnswer::Ok);
+    const ScreenDocument sharedDoc = phone.read();
+    EXPECT(sharedDoc.view.stream.has_value());
+    EXPECT_EQ(sharedDoc.view.stream->id, streamId);
+    EXPECT_EQ(sharedDoc.soundStrategyActive, SoundStrategy::LoopbackShared);
+    EXPECT(sharedDoc.telemetry.has_value());
+    EXPECT_EQ(sharedDoc.telemetry->soundStrategyActive, SoundStrategy::LoopbackShared);
+    EXPECT(waitUntil([&] {
+        return host.sound.starts.load() > soundStartsBefore &&
+               host.sound.lastStrategy.load() == SoundStrategy::LoopbackShared;
+    }));
+    EXPECT_EQ(phone.viewer->ends.load(), 0U);
+
+    // Owner pins LoopbackShared -> client virtual_sink cannot override owner policy.
+    ownerSound.store(SoundStrategy::LoopbackShared);
+    host.screen.settingsChanged();
+    ScreenRequest tryVirtual;
+    tryVirtual.keep = streamId;
+    QuickSettings qsVirtual;
+    qsVirtual.soundStrategy = SoundStrategy::VirtualSink;
+    tryVirtual.quickSettings = qsVirtual;
+    EXPECT_EQ(phone.ask(tryVirtual), ScreenAnswer::Ok);
+    EXPECT_EQ(phone.read().soundStrategyActive, SoundStrategy::LoopbackShared);
+
+    // Owner returns to Auto -> client virtual_sink override takes effect cleanly on same streamId.
+    ownerSound.store(SoundStrategy::Auto);
+    host.screen.settingsChanged();
+    EXPECT_EQ(phone.read().soundStrategyActive, SoundStrategy::VirtualSink);
+    EXPECT(waitUntil([&] { return host.sound.lastStrategy.load() == SoundStrategy::VirtualSink; }));
+
+    // Resetting client preference back to Auto preserves streamId cleanly.
+    ScreenRequest toAuto;
+    toAuto.keep = streamId;
+    QuickSettings qsAuto;
+    qsAuto.soundStrategy = SoundStrategy::Auto;
+    toAuto.quickSettings = qsAuto;
+    EXPECT_EQ(phone.ask(toAuto), ScreenAnswer::Ok);
+    EXPECT_EQ(phone.read().soundStrategyActive, SoundStrategy::VirtualSink);
+    EXPECT_EQ(phone.viewer->ends.load(), 0U);
+}
+
 } // namespace
 
 int main() {
@@ -1456,5 +1520,6 @@ int main() {
         testD95CapabilitiesTelemetryAndBlankingConfirm();
         testD103LiveReconfigureAndVirtualCeiling();
         testD104ConcurrentLookupArtDecoupledFromWatchdog();
+        testAudioStreamSoundStrategyOverride();
     });
 }

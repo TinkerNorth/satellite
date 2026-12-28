@@ -454,6 +454,7 @@ class ScreenService final : public IScreenSessionsPort {
                                           SoundStrategyDecision& soundOut) const;
     DisplayStrategy
     effectiveDisplayStrategyForLocked(std::optional<DisplayStrategyPreference> pref) const;
+    SoundStrategy effectiveSoundStrategyForLocked(std::optional<SoundStrategy> pref) const;
     HostScreen effectiveHostScreenForLocked(DisplayStrategy activeStrategy) const;
     bool hasActiveVideoDisplayOverrideLocked() const;
 

@@ -80,13 +80,21 @@ struct QuickSettings {
     std::optional<uint8_t> audioChannels; // 0 = Auto, 1..8 = cap
     std::optional<PacingMode> pacingMode;
     std::optional<DisplayStrategyPreference> displayStrategy;
+    std::optional<SoundStrategy> soundStrategy;
     bool operator==(const QuickSettings&) const = default;
 };
+
+constexpr uint32_t audioBitrateKbpsForChannels(uint8_t channels) noexcept {
+    if (channels >= 8U) return 320U;
+    if (channels >= 6U) return 256U;
+    if (channels == 1U) return 80U;
+    return 128U;
+}
 
 constexpr bool isRateTuningOnly(const QuickSettings& patch) noexcept {
     return !patch.targetWidth && !patch.targetHeight && !patch.maxWidth && !patch.maxHeight &&
            !patch.maxFps && !patch.hdr && !patch.codec && !patch.chroma && !patch.audioChannels &&
-           !patch.displayStrategy &&
+           !patch.displayStrategy && !patch.soundStrategy &&
            (patch.maxBitrateKbps.has_value() || patch.pacingMode.has_value());
 }
 
