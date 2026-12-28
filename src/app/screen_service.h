@@ -521,7 +521,7 @@ class ScreenService final : public IScreenSessionsPort {
     SessionService& sessions_;
     ScreenEpoch& epoch_;
     ILogPort& log_;
-    satellite::TimedWake wake_;
+    std::shared_ptr<satellite::TimedWake> wake_;
     std::shared_ptr<cast::CastMediaBridge> castMediaBridge_;
     ScreenLanes lanes_; // its control calls are made under the lock while lanesUp_
     const Clock::time_point startedAt_ = Clock::now();

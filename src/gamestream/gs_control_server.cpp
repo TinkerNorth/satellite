@@ -946,32 +946,58 @@ size_t ControlSession::drainOutbound() noexcept {
 }
 
 // ── Live GameStreamControlServer (event-driven 1 ms wake loop) ───────────────
-GameStreamControlServer::GameStreamControlServer(ControlSession& session) : session_(session) {}
+struct GameStreamControlServer::Transport {
+    std::atomic<intptr_t> udpSock{-1};
+#ifdef _WIN32
+    std::atomic<void*> wakeEvent{nullptr};
+    std::atomic<void*> sockEvent{nullptr};
+#else
+    std::atomic<int> wakePipeRead{-1};
+    std::atomic<int> wakePipeWrite{-1};
+#endif
+    std::atomic<bool> hasPeer{false};
+    std::array<uint64_t, 4> peerAddrStorage{};
+    uint32_t peerAddrLen = 0U;
+
+    void wakeLoop() noexcept {
+#ifdef _WIN32
+        if (void* const ev = wakeEvent.load(std::memory_order_acquire); ev != nullptr) {
+            ::SetEvent(static_cast<HANDLE>(ev));
+        }
+#else
+        const int wfd = wakePipeWrite.load(std::memory_order_acquire);
+        if (wfd >= 0) {
+            const uint8_t byte = 1U;
+            const ssize_t ignored = ::write(wfd, &byte, 1U);
+            (void)ignored;
+        }
+#endif
+    }
+
+    void sendToPeer(const uint8_t* data, size_t len) noexcept {
+        const auto fd = udpSock.load(std::memory_order_acquire);
+        if (fd < 0 || !hasPeer.load(std::memory_order_acquire)) { return; }
+        ::sendto(static_cast<SOCKET>(fd), reinterpret_cast<const char*>(data),
+                 static_cast<int>(len), 0,
+                 reinterpret_cast<const sockaddr*>(peerAddrStorage.data()),
+                 static_cast<socklen_t>(peerAddrLen));
+    }
+};
+
+GameStreamControlServer::GameStreamControlServer(ControlSession& session)
+    : session_(session), transport_(std::make_unique<Transport>()) {}
 
 GameStreamControlServer::~GameStreamControlServer() { stop(); }
 
 void GameStreamControlServer::udpSinkThunk(void* user, const uint8_t* data, size_t len) noexcept {
-    static_cast<GameStreamControlServer*>(user)->sendToPeer(data, len);
+    static_cast<Transport*>(user)->sendToPeer(data, len);
 }
 
 void GameStreamControlServer::wakeThunk(void* user) noexcept {
-    static_cast<GameStreamControlServer*>(user)->wakeLoop();
+    static_cast<Transport*>(user)->wakeLoop();
 }
 
-void GameStreamControlServer::wakeLoop() noexcept {
-#ifdef _WIN32
-    if (void* const ev = wakeEvent_.load(std::memory_order_acquire); ev != nullptr) {
-        ::SetEvent(static_cast<HANDLE>(ev));
-    }
-#else
-    const int wfd = wakePipeWrite_.load(std::memory_order_acquire);
-    if (wfd >= 0) {
-        const uint8_t byte = 1U;
-        const ssize_t ignored = ::write(wfd, &byte, 1U);
-        (void)ignored;
-    }
-#endif
-}
+void GameStreamControlServer::wakeLoop() noexcept { transport_->wakeLoop(); }
 
 void GameStreamControlServer::drainPendingConfigs() {
     ControlSessionConfig cfg;
@@ -1004,14 +1030,6 @@ void GameStreamControlServer::enqueueConfigure(const ControlSessionConfig& confi
            configAppliedCount_.load(std::memory_order_acquire) < target) {
         std::this_thread::yield();
     }
-}
-
-void GameStreamControlServer::sendToPeer(const uint8_t* data, size_t len) noexcept {
-    const auto fd = udpSock_.load(std::memory_order_acquire);
-    if (fd < 0 || !hasPeer_.load(std::memory_order_acquire)) { return; }
-    ::sendto(static_cast<SOCKET>(fd), reinterpret_cast<const char*>(data), static_cast<int>(len), 0,
-             reinterpret_cast<const sockaddr*>(peerAddrStorage_.data()),
-             static_cast<socklen_t>(peerAddrLen_));
 }
 
 bool GameStreamControlServer::start(const std::string& bindHost, uint16_t port) {
@@ -1060,8 +1078,8 @@ bool GameStreamControlServer::start(const std::string& bindHost, uint16_t port) 
     HANDLE we = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
     WSAEVENT se = ::WSACreateEvent();
     if (se != WSA_INVALID_EVENT) { ::WSAEventSelect(sock, se, FD_READ); }
-    wakeEvent_.store(we, std::memory_order_release);
-    sockEvent_.store(se == WSA_INVALID_EVENT ? nullptr : se, std::memory_order_release);
+    transport_->wakeEvent.store(we, std::memory_order_release);
+    transport_->sockEvent.store(se == WSA_INVALID_EVENT ? nullptr : se, std::memory_order_release);
 #else
     int fds[2] = {-1, -1};
     if (::pipe(fds) == 0) {
@@ -1077,17 +1095,17 @@ bool GameStreamControlServer::start(const std::string& bindHost, uint16_t port) 
                 (void)::fcntl(fd, F_SETFD, bits::asInt32(nextFdFl));
             }
         }
-        wakePipeRead_.store(fds[0], std::memory_order_release);
-        wakePipeWrite_.store(fds[1], std::memory_order_release);
+        transport_->wakePipeRead.store(fds[0], std::memory_order_release);
+        transport_->wakePipeWrite.store(fds[1], std::memory_order_release);
     }
 #endif
 
     drainPendingConfigs();
-    udpSock_.store(static_cast<intptr_t>(sock), std::memory_order_release);
+    transport_->udpSock.store(static_cast<intptr_t>(sock), std::memory_order_release);
     boundPort_.store(ntohs(bound.sin_port), std::memory_order_release);
-    hasPeer_.store(false, std::memory_order_release);
-    session_.setPacketSink(&GameStreamControlServer::udpSinkThunk, this);
-    session_.setWakeCallback(&GameStreamControlServer::wakeThunk, this);
+    transport_->hasPeer.store(false, std::memory_order_release);
+    session_.setPacketSink(&GameStreamControlServer::udpSinkThunk, transport_.get());
+    session_.setWakeCallback(&GameStreamControlServer::wakeThunk, transport_.get());
 
     stopRequested_.store(false, std::memory_order_release);
     running_.store(true, std::memory_order_release);
@@ -1101,23 +1119,25 @@ void GameStreamControlServer::stop() {
     if (worker_.joinable()) { worker_.join(); }
     session_.clearWakeCallback();
     session_.setPacketSink(nullptr, nullptr);
-    const auto fd = udpSock_.exchange(-1, std::memory_order_acq_rel);
+    const auto fd = transport_->udpSock.exchange(-1, std::memory_order_acq_rel);
     if (fd >= 0) { closesocket(static_cast<SOCKET>(fd)); }
 #ifdef _WIN32
-    if (void* const we = wakeEvent_.exchange(nullptr, std::memory_order_acq_rel); we != nullptr) {
+    if (void* const we = transport_->wakeEvent.exchange(nullptr, std::memory_order_acq_rel);
+        we != nullptr) {
         ::CloseHandle(static_cast<HANDLE>(we));
     }
-    if (void* const se = sockEvent_.exchange(nullptr, std::memory_order_acq_rel); se != nullptr) {
+    if (void* const se = transport_->sockEvent.exchange(nullptr, std::memory_order_acq_rel);
+        se != nullptr) {
         ::WSACloseEvent(static_cast<WSAEVENT>(se));
     }
 #else
-    const int rfd = wakePipeRead_.exchange(-1, std::memory_order_acq_rel);
-    const int wfd = wakePipeWrite_.exchange(-1, std::memory_order_acq_rel);
+    const int rfd = transport_->wakePipeRead.exchange(-1, std::memory_order_acq_rel);
+    const int wfd = transport_->wakePipeWrite.exchange(-1, std::memory_order_acq_rel);
     if (rfd >= 0) { ::close(rfd); }
     if (wfd >= 0) { ::close(wfd); }
 #endif
     boundPort_.store(0U, std::memory_order_release);
-    hasPeer_.store(false, std::memory_order_release);
+    transport_->hasPeer.store(false, std::memory_order_release);
     running_.store(false, std::memory_order_release);
 }
 
@@ -1129,12 +1149,12 @@ void GameStreamControlServer::runLoop() {
     while (!stopRequested_.load(std::memory_order_acquire)) {
         drainPendingConfigs();
 
-        const auto fd = udpSock_.load(std::memory_order_acquire);
+        const auto fd = transport_->udpSock.load(std::memory_order_acquire);
         if (fd < 0) { break; }
 
 #ifdef _WIN32
-        void* const se = sockEvent_.load(std::memory_order_acquire);
-        void* const we = wakeEvent_.load(std::memory_order_acquire);
+        void* const se = transport_->sockEvent.load(std::memory_order_acquire);
+        void* const we = transport_->wakeEvent.load(std::memory_order_acquire);
         if (se != nullptr && we != nullptr) {
             WSAEVENT events[2] = {static_cast<WSAEVENT>(se), static_cast<WSAEVENT>(we)};
             ::WSAWaitForMultipleEvents(2U, events, FALSE, 1U, FALSE);
@@ -1147,7 +1167,7 @@ void GameStreamControlServer::runLoop() {
             ::WSAPoll(&pfd, 1U, 1);
         }
 #else
-        const int rfd = wakePipeRead_.load(std::memory_order_acquire);
+        const int rfd = transport_->wakePipeRead.load(std::memory_order_acquire);
         pollfd pfds[2]{};
         pfds[0].fd = static_cast<int>(fd);
         pfds[0].events = POLLIN;
@@ -1175,17 +1195,17 @@ void GameStreamControlServer::runLoop() {
                                      static_cast<int>(rxBuf.size()), 0,
                                      reinterpret_cast<sockaddr*>(&src), &srcLen);
             if (n <= 0) { break; }
-            if (static_cast<size_t>(srcLen) <= sizeof(peerAddrStorage_)) {
-                std::memcpy(peerAddrStorage_.data(), &src, static_cast<size_t>(srcLen));
-                peerAddrLen_ = static_cast<uint32_t>(srcLen);
-                hasPeer_.store(true, std::memory_order_release);
+            if (static_cast<size_t>(srcLen) <= sizeof(transport_->peerAddrStorage)) {
+                std::memcpy(transport_->peerAddrStorage.data(), &src, static_cast<size_t>(srcLen));
+                transport_->peerAddrLen = static_cast<uint32_t>(srcLen);
+                transport_->hasPeer.store(true, std::memory_order_release);
             }
             session_.handleEnetDatagram(rxBuf.data(), static_cast<size_t>(n));
         }
 
         // Immediately drain outbound haptics / adaptive triggers / HDR metadata
         // once an active ENet peer has completed the session handshake.
-        if (hasPeer_.load(std::memory_order_acquire) && session_.isEnetConnected()) {
+        if (transport_->hasPeer.load(std::memory_order_acquire) && session_.isEnetConnected()) {
             session_.drainOutbound();
         }
     }

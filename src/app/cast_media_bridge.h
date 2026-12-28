@@ -11,6 +11,7 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -39,8 +40,9 @@ class CastMediaBridge final : public ICastMedia {
     void setSound(screen::CastRef device, bool sound) override;
     void drop(screen::CastRef device) override;
 
-    // ScreenService attaches its worker wake on construction and clears it before destruction.
-    void attachWake(satellite::TimedWake* wake);
+    // ScreenService attaches its heap-owned worker wake on construction and clears it before
+    // destruction.
+    void attachWake(std::shared_ptr<satellite::TimedWake> wake);
 
     // Drains queued commands on ScreenWorker.
     std::vector<Command> takeCommands();
@@ -56,8 +58,7 @@ class CastMediaBridge final : public ICastMedia {
     std::condition_variable_any cv_;
     ICastAnswers* answers_ = nullptr;
     uint32_t answersInFlight_ = 0;
-    satellite::TimedWake* wake_ = nullptr;
-    uint32_t wakesInFlight_ = 0;
+    std::shared_ptr<satellite::TimedWake> wake_;
     std::vector<Command> commands_;
 };
 

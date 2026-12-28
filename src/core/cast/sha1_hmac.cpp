@@ -13,7 +13,7 @@ namespace {
 
 constexpr uint32_t CRC32_POLY = 0xEDB88320U;
 
-constexpr std::array<uint32_t, 256> makeCrc32Table() noexcept {
+constexpr std::array<uint32_t, 256> CRC32_TABLE = []() constexpr noexcept {
     std::array<uint32_t, 256> table{};
     for (uint32_t i = 0; i < 256U; ++i) {
         uint32_t c = i;
@@ -23,9 +23,7 @@ constexpr std::array<uint32_t, 256> makeCrc32Table() noexcept {
         table[i] = c;
     }
     return table;
-}
-
-constexpr std::array<uint32_t, 256> CRC32_TABLE = makeCrc32Table();
+}();
 
 } // namespace
 
