@@ -1442,10 +1442,12 @@ void testAudioStreamSoundStrategyOverride() {
     EXPECT_EQ(phone.ask(toShared), ScreenAnswer::Ok);
     const ScreenDocument sharedDoc = phone.read();
     EXPECT(sharedDoc.view.stream.has_value());
-    EXPECT_EQ(sharedDoc.view.stream->id, streamId);
+    if (sharedDoc.view.stream.has_value()) { EXPECT_EQ(sharedDoc.view.stream->id, streamId); }
     EXPECT_EQ(sharedDoc.soundStrategyActive, SoundStrategy::LoopbackShared);
     EXPECT(sharedDoc.telemetry.has_value());
-    EXPECT_EQ(sharedDoc.telemetry->soundStrategyActive, SoundStrategy::LoopbackShared);
+    if (sharedDoc.telemetry.has_value()) {
+        EXPECT_EQ(sharedDoc.telemetry->soundStrategyActive, SoundStrategy::LoopbackShared);
+    }
     EXPECT(waitUntil([&] {
         return host.sound.starts.load() > soundStartsBefore &&
                host.sound.lastStrategy.load() == SoundStrategy::LoopbackShared;

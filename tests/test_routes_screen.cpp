@@ -329,7 +329,7 @@ void testTheDocument() {
                R"("cursorChannel":false,"fecMode":"gf8"},)"
                R"("audio":{"codec":"opus","channels":2,"channelLayout":"2.0",)"
                R"("sampleRate":48000,)"
-               R"("frameUs":5000,"soundStrategy":"loopback_shared"},)"
+               R"("frameUs":5000,"bitrateKbps":128,"soundStrategy":"loopback_shared"},)"
                R"("reportEveryFrames":1,"maxFrameBytes":4194304,)"
                R"("captureStrategy":"mirror","telemetry":{)"));
     const Json stream = jsonObject(playing.json, "stream");
