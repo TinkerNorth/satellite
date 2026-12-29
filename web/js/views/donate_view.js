@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// Support Dish view with safe DOM construction (zero innerHTML from locale JSON).
+// Support Dish view with safe DOM construction from allowlisted locale tokens.
 
 import { t } from '../client/i18n.js';
 import { parseSafeRichText } from '../state/format.js';

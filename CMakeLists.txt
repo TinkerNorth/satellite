@@ -2478,6 +2478,12 @@ if(SATELLITE_NODE)
              COMMAND ${SATELLITE_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_web_ui_perf.mjs)
     add_test(NAME web_screen_ui
              COMMAND ${SATELLITE_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_web_screen_ui.mjs)
+    add_test(NAME web_unit_tests
+             COMMAND ${SATELLITE_NODE} --test
+                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/format_and_qr.test.mjs
+                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/client.test.mjs
+                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/models.test.mjs
+                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/web_hygiene.test.mjs)
 endif()
 
 satellite_add_pure_test(test_httplib_idle tests/test_httplib_idle.cpp)

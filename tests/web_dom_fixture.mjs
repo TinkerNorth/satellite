@@ -20,14 +20,17 @@ export function jsonResponse(data, status = 200) {
   return { ok: status < 400, status, json: async () => data };
 }
 
-export function wordsOf(markup) {
-  return String(markup || '')
-    .replace(/<[^>]*>/g, ' ')
+function decodeEntities(text) {
+  return String(text || '')
     .replace(/&#39;/g, "'")
     .replace(/&quot;/g, '"')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&')
+    .replace(/&amp;/g, '&');
+}
+
+export function wordsOf(markup) {
+  return decodeEntities(String(markup || '').replace(/<[^>]*>/g, ' '))
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -394,7 +397,7 @@ function parseTree(html) {
       continue;
     }
     const attributes = [...rest.matchAll(/([a-z0-9:-]+)(?:="([^"]*)")?/gi)]
-      .map(([, name, value]) => [name, value ?? '']);
+      .map(([, name, value]) => [name, value === undefined ? '' : decodeEntities(value)]);
     const el = new FakeElement(tag, attributes);
     all.push(el);
     const parent = stack.length > 0 ? stack[stack.length - 1] : null;
