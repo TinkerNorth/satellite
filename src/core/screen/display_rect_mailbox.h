@@ -186,7 +186,10 @@ class alignas(64) LockFreeDisplayRectTable {
         return false;
     }
 
-    void clear() noexcept { publish(DisplayTopologySnapshot{}); }
+    void clear() noexcept {
+        static_cast<void>(tailPad_[0]);
+        publish(DisplayTopologySnapshot{});
+    }
 
   private:
     static constexpr size_t RAW_BYTES = (2U + WORD_COUNT) * sizeof(uint64_t);
@@ -195,7 +198,7 @@ class alignas(64) LockFreeDisplayRectTable {
     std::atomic<uint64_t> seq_{0};
     std::atomic<uint64_t> writerBusy_{0};
     std::array<std::atomic<uint64_t>, WORD_COUNT> words_{};
-    [[maybe_unused]] std::array<uint8_t, TAIL_PAD_BYTES == 0U ? 64U : TAIL_PAD_BYTES> tailPad_{};
+    std::array<uint8_t, TAIL_PAD_BYTES == 0U ? 64U : TAIL_PAD_BYTES> tailPad_{};
 };
 
 static_assert(sizeof(LockFreeDisplayRectTable) % 64U == 0U);
