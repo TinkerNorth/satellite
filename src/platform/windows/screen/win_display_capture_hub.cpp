@@ -73,7 +73,9 @@ bool WinDisplayCaptureHub::start(const DisplayCaptureHubStart& spec, std::string
         adapterLuidHigh_ = primary.displayAdapter.luidHigh;
     } else {
         virtualRing_ = nullptr;
-        if (!dxgi_.initialize(errorDetail, errCode, spec.sourceId)) { return false; }
+        const std::string dxgiTargetId =
+            !spec.captureDisplayId.empty() ? spec.captureDisplayId : spec.sourceId;
+        if (!dxgi_.initialize(errorDetail, errCode, dxgiTargetId)) { return false; }
         device_.reset(dxgi_.device());
         if (device_) device_->AddRef();
         context_.reset(dxgi_.context());

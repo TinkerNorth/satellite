@@ -669,13 +669,19 @@ class ScreenService final : public IScreenSessionsPort {
     std::vector<uint64_t> pendingVirtualLeaseReleases_;
     std::optional<CastRef> pendingCastStop_;
 
+    PipelineOrderWakeHub orderWakeHub_;
+
     class PoolWakePort final : public IPicturePort {
       public:
+        explicit PoolWakePort(PipelineOrderWakeHub& hub) noexcept : hub_(hub) {}
         PictureSupport support() override { return {}; }
         PictureStartResult start(const PictureStart&, IPictureSink&) override { return {}; }
-        void orderChanged() noexcept override {}
+        void orderChanged() noexcept override { hub_.notifyAll(); }
         void stop() override {}
         void setChangeCallback(std::function<void()>) override {}
+
+      private:
+        PipelineOrderWakeHub& hub_;
     };
     PoolWakePort poolWakePort_;
     ScreenWorkerEncodePool encodePool_;

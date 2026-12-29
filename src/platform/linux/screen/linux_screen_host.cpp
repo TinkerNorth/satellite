@@ -77,12 +77,8 @@ LinuxOwnedScreenPorts makeLinuxScreenPorts(ScreenHostCallbacks callbacks) {
     out.virtualDisplay = std::make_unique<SharedLinuxVirtualDisplayPort>(std::move(vdisplay));
     out.topology = std::make_unique<SharedLinuxDisplayTopologyPort>(std::move(topology));
     out.virtualDisplayPool = std::make_unique<LinuxVirtualDisplayPool>();
-    out.encodePoolFactories.makeCaptureHub = []() {
-        return std::make_unique<LinuxDisplayCaptureHub>();
-    };
-    out.encodePoolFactories.makeEncodePipeline = []() {
-        return std::make_unique<LinuxEncodePipeline>();
-    };
+    // Keep encodePoolFactories unset on Linux until LinuxDisplayCaptureHub drives live
+    // PipeWire/X11 capture producers so single- and multi-session playback uses LinuxPicturePort.
     return out;
 }
 

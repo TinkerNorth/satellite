@@ -183,8 +183,43 @@ void FanoutPictureSink::onFailed(PictureStage stage, int64_t code) noexcept {
     hotPass_.leave();
 }
 
-EncodePipelinePool::EncodePipelinePool(EncodePoolFactories factories)
-    : factories_(std::move(factories)) {}
+void PipelineOrderWakeHub::registerPipeline(IEncodePipeline* pipeline) noexcept {
+    if (pipeline == nullptr) return;
+    for (auto& slot : slots_) {
+        if (slot.load(std::memory_order_relaxed) == pipeline) return;
+    }
+    for (auto& slot : slots_) {
+        IEncodePipeline* expected = nullptr;
+        if (slot.compare_exchange_strong(expected, pipeline, std::memory_order_seq_cst)) return;
+    }
+}
+
+void PipelineOrderWakeHub::unregisterPipeline(IEncodePipeline* pipeline) noexcept {
+    if (pipeline == nullptr) return;
+    bool removed = false;
+    for (auto& slot : slots_) {
+        if (slot.load(std::memory_order_relaxed) == pipeline) {
+            slot.store(nullptr, std::memory_order_seq_cst);
+            removed = true;
+        }
+    }
+    if (!removed) return;
+    const uint64_t seen = pass_.now();
+    if ((seen & 1ULL) == 0ULL) return;
+    while (!pass_.isPast(seen)) { std::this_thread::yield(); }
+}
+
+void PipelineOrderWakeHub::notifyAll() noexcept {
+    pass_.enter();
+    for (const auto& slot : slots_) {
+        if (IEncodePipeline* const p = slot.load(std::memory_order_seq_cst)) { p->orderChanged(); }
+    }
+    pass_.leave();
+}
+
+EncodePipelinePool::EncodePipelinePool(EncodePoolFactories factories,
+                                       PipelineOrderWakeHub* orderWakeHub)
+    : factories_(std::move(factories)), orderWakeHub_(orderWakeHub) {}
 
 EncodePipelinePool::~EncodePipelinePool() { shutdownAll(); }
 
@@ -359,6 +394,9 @@ EncodePipelinePool::attachStream(uint32_t streamId, const DisplayCaptureHubStart
     pe.fanout = std::move(fanout);
     pe.pipeline = std::move(pipe);
     pe.subscriberBps[streamId] = initialBps;
+    if (orderWakeHub_ != nullptr && pe.pipeline) {
+        orderWakeHub_->registerPipeline(pe.pipeline.get());
+    }
     pipelines_.emplace(pid, std::move(pe));
     bindings_[streamId] = StreamBinding{pid, hubSpec.sourceId};
 
@@ -378,6 +416,9 @@ void EncodePipelinePool::detachStream(uint32_t streamId) noexcept {
         pit->second.subscriberBps.erase(streamId);
         if (pit->second.fanout) pit->second.fanout->removeSubscriber(streamId);
         if (!pit->second.fanout || pit->second.fanout->empty()) {
+            if (orderWakeHub_ != nullptr && pit->second.pipeline) {
+                orderWakeHub_->unregisterPipeline(pit->second.pipeline.get());
+            }
             if (pit->second.pipeline) pit->second.pipeline->stop();
             pipelines_.erase(pit);
         }
@@ -439,6 +480,9 @@ std::vector<ActivePipelineSummary> EncodePipelinePool::activePipelineSummaries()
 
 void EncodePipelinePool::shutdownAll() noexcept {
     for (auto& [pid, entry] : pipelines_) {
+        if (orderWakeHub_ != nullptr && entry.pipeline) {
+            orderWakeHub_->unregisterPipeline(entry.pipeline.get());
+        }
         if (entry.pipeline) entry.pipeline->stop();
     }
     pipelines_.clear();

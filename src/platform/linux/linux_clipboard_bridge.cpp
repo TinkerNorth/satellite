@@ -8,10 +8,13 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
+#include <mutex>
 
 namespace satellite::linuxos {
 
@@ -47,8 +50,10 @@ bool pipeTextToCommand(const char* argv0, const char* const* argv, const std::st
     const int flags = fcntl(pipefd[1], F_GETFL, 0);
     if (flags >= 0) (void)fcntl(pipefd[1], F_SETFL, flags | O_NONBLOCK);
 
-    // Protect against SIGPIPE if child exits early without reading stdin.
-    const auto prevSigPipe = std::signal(SIGPIPE, SIG_IGN);
+    // Ensure SIGPIPE is ignored process-wide once without ever mutating/restoring
+    // the signal handler from a worker thread (races with sockets/httplib).
+    static std::once_flag s_sigpipeOnce;
+    std::call_once(s_sigpipeOnce, []() { std::signal(SIGPIPE, SIG_IGN); });
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(SUBPROCESS_TIMEOUT_MS);
     size_t written = 0U;
@@ -66,7 +71,6 @@ bool pipeTextToCommand(const char* argv0, const char* const* argv, const std::st
         written += static_cast<size_t>(n);
     }
     close(pipefd[1]);
-    if (prevSigPipe != SIG_ERR) std::signal(SIGPIPE, prevSigPipe);
 
     // Bounded non-blocking reap: xclip/wl-copy fork a daemon child and exit immediately,
     // or if hung we terminate after SUBPROCESS_TIMEOUT_MS so we never wedge.

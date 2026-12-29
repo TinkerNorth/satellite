@@ -89,12 +89,28 @@ struct AttachedPipelineInfo {
     std::string degradationReason;
 };
 
+// Lock-free wake fan-out for IPicturePort::orderChanged() invoked on the hot
+// ScreenSend thread. Lives outside RoleOwned<EncodePipelinePool, ScreenWorker>
+// so ScreenSend never triggers foreignRoleUses and never dereferences a stopped
+// IEncodePipeline (quiescent reclamation via PassCount + memory_order_seq_cst).
+class PipelineOrderWakeHub {
+  public:
+    void registerPipeline(IEncodePipeline* pipeline) noexcept;
+    void unregisterPipeline(IEncodePipeline* pipeline) noexcept;
+    void notifyAll() noexcept;
+
+  private:
+    std::array<std::atomic<IEncodePipeline*>, MAX_ACTIVE_STREAMS> slots_{};
+    PassCount pass_{};
+};
+
 // Single-threaded control-plane pool (owned via RoleOwned<..., ScreenWorker>).
 // Manages 1 IDisplayCaptureHub per active DisplaySource and N shared
 // IEncodePipeline + FanoutPictureSink instances across up to 16 streams.
 class EncodePipelinePool {
   public:
-    explicit EncodePipelinePool(EncodePoolFactories factories = {});
+    explicit EncodePipelinePool(EncodePoolFactories factories = {},
+                                PipelineOrderWakeHub* orderWakeHub = nullptr);
     ~EncodePipelinePool();
     EncodePipelinePool(const EncodePipelinePool&) = delete;
     EncodePipelinePool& operator=(const EncodePipelinePool&) = delete;
@@ -156,6 +172,7 @@ class EncodePipelinePool {
     };
 
     EncodePoolFactories factories_;
+    PipelineOrderWakeHub* orderWakeHub_ = nullptr;
     ICursorSink* cursorSink_ = nullptr;
     uint32_t nextPipelineId_ = 1U;
     std::unordered_map<std::string, HubEntry> hubs_;

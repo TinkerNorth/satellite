@@ -45,6 +45,9 @@ class WinEncodePipeline final : public IEncodePipeline {
         keyframeRequested_.store(true, std::memory_order_release);
         if (orderEvent_) SetEvent(orderEvent_.get());
     }
+    void orderChanged() noexcept override {
+        if (orderEvent_) SetEvent(orderEvent_.get());
+    }
     bool running() const noexcept override { return running_.load(std::memory_order_acquire); }
 
   private:

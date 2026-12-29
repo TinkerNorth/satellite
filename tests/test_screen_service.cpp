@@ -1512,7 +1512,7 @@ void testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays() {
             outInfo = {};
             outInfo.handle = h;
             outInfo.driverId = VirtualDisplayDriverId::Satellite;
-            outInfo.displayId = "virt:" + std::to_string(h);
+            outInfo.displayId = "disp:0000000" + std::to_string(h);
             outInfo.width = spec.mode.width;
             outInfo.height = spec.mode.height;
             outInfo.refreshHz = spec.mode.virtualRefreshHz;
@@ -1549,6 +1549,9 @@ void testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays() {
         std::atomic<uint32_t> hubsActive{0};
         std::atomic<uint32_t> pipesCreated{0};
         std::atomic<uint32_t> pipesActive{0};
+        std::atomic<uint32_t> orderChangedCalls{0};
+        std::mutex capIdsMtx;
+        std::vector<std::string> captureDisplayIds;
     };
 
     class SyntheticCaptureHub final : public IDisplayCaptureHub {
@@ -1561,6 +1564,10 @@ void testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays() {
             info_.displayKey = displayKeyFromId(spec.sourceId);
             info_.width = 1920U;
             info_.height = 1080U;
+            if (!spec.captureDisplayId.empty()) {
+                const std::lock_guard<std::mutex> lk(metrics_.capIdsMtx);
+                metrics_.captureDisplayIds.push_back(spec.captureDisplayId);
+            }
             running_.store(true, std::memory_order_release);
             metrics_.hubsCreated.fetch_add(1U, std::memory_order_relaxed);
             metrics_.hubsActive.fetch_add(1U, std::memory_order_relaxed);
@@ -1628,6 +1635,9 @@ void testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays() {
         }
         void setTargetBitrate(uint64_t) noexcept override {}
         void requestKeyframe() noexcept override {}
+        void orderChanged() noexcept override {
+            metrics_.orderChangedCalls.fetch_add(1U, std::memory_order_relaxed);
+        }
         bool running() const noexcept override { return running_.load(std::memory_order_acquire); }
 
       private:
@@ -1684,7 +1694,9 @@ void testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays() {
         return true;
     };
 
-    // Scenario A: 2 viewers on the SAME physical display at different resolutions/bitrates.
+    // Scenario 0 + A: Single primary viewer stays on legacy ports_.picture (preserving Windows
+    // physical blanking / legacy Auto VDD / satdisplay RingReader); when Viewer 2 joins the SAME
+    // display at a different resolution/bitrate, BOTH promote cleanly into EncodePipelinePool!
     ScreenDevice v1(host, "ms-v1");
     ScreenDevice v2(host, "ms-v2");
     CreateStreamRequest req1;
@@ -1700,7 +1712,12 @@ void testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays() {
     uint32_t sid2 = 0U;
     std::string sharedDisplayId;
     EXPECT(openV8Viewer(v1, req1, sid1, &sharedDisplayId));
+    EXPECT(v1.sees(5));
+    EXPECT(v1.hears());
+    EXPECT_EQ(metrics.hubsActive.load(), 0U);
+    EXPECT_EQ(metrics.pipesActive.load(), 0U);
 
+    const uint32_t v1BeforeJoin = v1.viewer->frames.load();
     CreateStreamRequest req2 = req1;
     req2.displayMode = DisplayRequestMode::Attach;
     req2.targetDisplayId = sharedDisplayId;
@@ -1712,13 +1729,14 @@ void testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays() {
     EXPECT(openV8Viewer(v2, req2, sid2));
 
     // BOTH viewers simultaneously receive live video AND live audio over shared CaptureHub +
-    // AudioHub!
-    EXPECT(v1.sees(10));
+    // AudioHub, and PoolWakePort::orderChanged() wakes the encode pipelines lock-free!
+    EXPECT(waitUntil([&] { return v1.viewer->frames.load() >= v1BeforeJoin + 10U; }));
     EXPECT(v2.sees(10));
     EXPECT(v1.hears());
     EXPECT(v2.hears());
     EXPECT_EQ(metrics.hubsActive.load(), 1U);
     EXPECT_EQ(metrics.pipesActive.load(), 2U);
+    EXPECT(metrics.orderChangedCalls.load() > 0U);
 
     EXPECT_EQ(host.screen.deleteStreamV8(v1.caller.deviceId, DeviceRole::Admin, sid1).error,
               RegistryError::None);
@@ -1755,6 +1773,13 @@ void testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays() {
     EXPECT(v2.hears());
     EXPECT_EQ(metrics.hubsActive.load(), 2U);
     EXPECT_EQ(metrics.pipesActive.load(), 2U);
+    {
+        const std::lock_guard<std::mutex> lk(metrics.capIdsMtx);
+        EXPECT_EQ(metrics.captureDisplayIds.size(), size_t{2});
+        for (const std::string& cid : metrics.captureDisplayIds) {
+            EXPECT(cid.starts_with("disp:"));
+        }
+    }
 
     // Disconnect Viewer 1 via session end -> ONLY Viewer 1's virtual display is released; Viewer 2
     // continues!

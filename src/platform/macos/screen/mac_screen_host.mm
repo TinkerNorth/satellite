@@ -89,11 +89,8 @@ ScreenHostPorts makeMacScreenHostPorts(std::unique_ptr<ICastPort> cast, ILogPort
 
     auto vdisplay = std::make_shared<MacVirtualDisplayPort>();
     auto topology = std::make_shared<MacDisplayTopologyPort>(vdisplay);
-    EncodePoolFactories poolFactories;
-    poolFactories.makeCaptureHub = []() { return std::make_unique<macos::MacDisplayCaptureHub>(); };
-    poolFactories.makeEncodePipeline = []() {
-        return std::make_unique<macos::MacEncodePipeline>();
-    };
+    // Keep encodePoolFactories unset on macOS until MacDisplayCaptureHub drives live
+    // ScreenCaptureKit capture producers so live playback continues on MacPicturePort.
     return ScreenHostPorts::fromPorts(
         std::make_unique<MacPicturePort>(MacPictureSource::Display,
                                          MacEncoderMode::HardwarePreferred, vdisplay, topology),
@@ -101,7 +98,7 @@ ScreenHostPorts makeMacScreenHostPorts(std::unique_ptr<ICastPort> cast, ILogPort
         std::make_unique<MacKeepAwakePort>(), log,
         std::make_unique<SharedMacVirtualDisplayPort>(std::move(vdisplay)),
         std::make_unique<SharedMacDisplayTopologyPort>(std::move(topology)),
-        std::make_unique<MacVirtualDisplayPool>(), std::move(poolFactories));
+        std::make_unique<MacVirtualDisplayPool>());
 }
 
 } // namespace satellite::screen

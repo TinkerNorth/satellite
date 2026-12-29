@@ -12,6 +12,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <Foundation/Foundation.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 
@@ -228,7 +229,9 @@ void MacEncodePipeline::workerLoop() {
                   CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
                   if (atts != nullptr && CFArrayGetCount(atts) > 0) {
                       auto* dict = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(atts, 0));
-                      isKey = !CFDictionaryContainsKey(dict, kCMSampleAttachmentKey_NotSync);
+                      CFBooleanRef notSync = static_cast<CFBooleanRef>(
+                          CFDictionaryGetValue(dict, kCMSampleAttachmentKey_NotSync));
+                      isKey = (notSync == nullptr || !CFBooleanGetValue(notSync));
                   }
                   std::array<std::span<const uint8_t>, 8> psets{};
                   size_t psetCount = 0U;

@@ -105,6 +105,9 @@ struct DisplayCaptureHubInfo {
 
 struct DisplayCaptureHubStart {
     std::string sourceId;
+    // OS-enumerated display identifier (e.g. "disp:<8-hex>" from IVirtualDisplayPool::info())
+    // when different from the logical registry sourceId (e.g. "virtual:1").
+    std::string captureDisplayId;
     DisplaySourceKind kind = DisplaySourceKind::Physical;
     uint64_t virtualLeaseId = 0;
     void* virtualRingOpaque = nullptr;
@@ -143,6 +146,9 @@ class IEncodePipeline {
     virtual void stop() noexcept = 0;
     virtual void setTargetBitrate(uint64_t bps) noexcept = 0;
     virtual void requestKeyframe() noexcept = 0;
+    // Hot-thread wake signal when a subscriber's PictureLink has a fresh order
+    // (Again / Keyframe / Repair) on a static screen. Must be lock-free/noexcept.
+    virtual void orderChanged() noexcept {}
     virtual bool running() const noexcept = 0;
 };
 

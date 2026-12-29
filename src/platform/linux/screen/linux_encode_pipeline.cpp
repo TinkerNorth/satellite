@@ -35,8 +35,8 @@ bool LinuxEncodePipeline::openEncoder(uint32_t srcW, uint32_t srcH, std::string&
         const std::string renderNode = detectConnectedDrmRenderNode();
         const auto nodes = probeVaapiNodes(renderNode);
         for (const auto& node : nodes) {
-            if (!node.path.empty()) {
-                auto enc = std::make_unique<VaapiEncoder>(node.path);
+            if (!node.devicePath.empty()) {
+                auto enc = std::make_unique<VaapiEncoder>(node.devicePath);
                 const PictureStartResult res = enc->start(what, srcW, srcH);
                 if (res.started) {
                     encoder_ = std::move(enc);

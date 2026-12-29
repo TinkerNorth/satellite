@@ -176,8 +176,8 @@ ScreenService::ScreenService(const ScreenPorts& ports, ScreenSettings settings,
              {[](void* wake) noexcept { static_cast<satellite::TimedWake*>(wake)->notify(); },
               wake_.get()}),
       director_(epoch, static_cast<uint64_t>(waits.appCloses.count())), registry_(epoch),
-      blankConfirm_(waits.blankConfirmTimeout.count()),
-      encodePool_(std::in_place, ports_.encodePoolFactories) {
+      blankConfirm_(waits.blankConfirmTimeout.count()), poolWakePort_(orderWakeHub_),
+      encodePool_(std::in_place, ports_.encodePoolFactories, &orderWakeHub_) {
     if (castMediaBridge_) castMediaBridge_->attachWake(wake_);
 }
 
@@ -3125,6 +3125,7 @@ void ScreenService::convergePicture() {
             QuickSettings quickSettings{};
             HdrMode hdrMode = HdrMode::Auto;
             bool allocatingDisplay = false;
+            bool nonPrimaryAttach = false;
         };
         std::map<uint32_t, WantedMultiStream> wantedMulti;
         const HdrMode ownerHdr = configuredHdrMode();
@@ -3148,6 +3149,9 @@ void ScreenService::convergePicture() {
                     if (const DisplaySourceState* disp =
                             registry_.findDisplay(entry->displaySourceId)) {
                         w.virtualLeaseId = disp->virtualLeaseId;
+                        w.nonPrimaryAttach =
+                            (disp->kind == DisplaySourceKind::Physical && !disp->primary &&
+                             entry->displaySourceId != "primary");
                     }
                 }
                 if (w.displaySourceId.empty()) w.displaySourceId = "primary";
@@ -3155,106 +3159,134 @@ void ScreenService::convergePicture() {
             }
         }
 
-        auto& pool = encodePool_.get();
-        // Detach any multi-stream pipeline whose stream ended, or whose display/video profile
-        // changed.
-        for (auto it = multiPictures_.begin(); it != multiPictures_.end();) {
-            const auto wit = wantedMulti.find(it->first);
-            const bool keep = wit != wantedMulti.end() && !wit->second.allocatingDisplay &&
-                              wit->second.displaySourceId == it->second.displaySourceId &&
-                              wit->second.video == it->second.video;
-            if (!keep) {
-                const uint32_t sid = it->first;
-                onPort([&] { pool.detachStream(sid); });
-                {
-                    const std::lock_guard<TrackedMutex> lock(mutex_);
-                    lanes_.clearPicture(sid);
-                }
-                it = multiPictures_.erase(it);
-            } else {
-                const uint64_t capBps = userCapBpsFor(wit->second.quickSettings.maxBitrateKbps);
-                if (capBps != it->second.capBps) {
-                    const SendLimits limits = limitsFor(
-                        wit->second.video, wit->second.params.reportEveryFrames,
-                        maxReferenceDistance_, wit->second.quickSettings.maxBitrateKbps,
-                        wit->second.quickSettings.pacingMode.value_or(PacingMode::Balanced));
-                    const uint64_t nextBps =
-                        limits.initialUserCapBps > 0ULL
-                            ? std::min(limits.bitrate.startBps, limits.initialUserCapBps)
-                            : limits.bitrate.startBps;
-                    pool.updateStreamBitrate(it->first, nextBps);
-                    it->second.capBps = capBps;
-                }
-                ++it;
+        // Preserve single-stream primary/legacy sessions on ports_.picture (WindowsPicturePort
+        // physical blanking, legacy DisplayStrategy::Auto, and satdisplay::RingReader). Engage
+        // EncodePipelinePool for 2+ concurrent streams, explicit v8 CreateVirtual streams,
+        // explicit non-primary Attach streams, or a sole survivor already running on the pool.
+        bool useMultiPool = wantedMulti.size() > 1U;
+        if (!useMultiPool && wantedMulti.size() == 1U) {
+            const auto& [onlySid, onlyW] = *wantedMulti.begin();
+            if (onlyW.displayKind == DisplaySourceKind::Virtual || onlyW.nonPrimaryAttach ||
+                multiPictures_.contains(onlySid)) {
+                useMultiPool = true;
             }
         }
 
-        // Attach every newly active native stream through EncodePipelinePool (zero-copy fan-out).
-        for (const auto& [sid, w] : wantedMulti) {
-            if (w.allocatingDisplay || multiPictures_.contains(sid)) continue;
-            // Ensure legacy single-stream picture_ is not holding a native stream simultaneously.
-            if (picture_.stream != 0U && picture_.stream != CAST_ATTACHMENT_ID &&
-                picture_.stream != GAMESTREAM_ATTACHMENT_ID) {
-                detachPicture();
+        if (!useMultiPool) {
+            detachMultiPictures();
+        } else {
+            auto& pool = encodePool_.get();
+            // Detach any multi-stream pipeline whose stream ended, or whose display/video profile
+            // changed.
+            for (auto it = multiPictures_.begin(); it != multiPictures_.end();) {
+                const auto wit = wantedMulti.find(it->first);
+                const bool keep = wit != wantedMulti.end() && !wit->second.allocatingDisplay &&
+                                  wit->second.displaySourceId == it->second.displaySourceId &&
+                                  wit->second.video == it->second.video;
+                if (!keep) {
+                    const uint32_t sid = it->first;
+                    onPort([&] { pool.detachStream(sid); });
+                    {
+                        const std::lock_guard<TrackedMutex> lock(mutex_);
+                        lanes_.clearPicture(sid);
+                    }
+                    it = multiPictures_.erase(it);
+                } else {
+                    const uint64_t capBps = userCapBpsFor(wit->second.quickSettings.maxBitrateKbps);
+                    if (capBps != it->second.capBps) {
+                        const SendLimits limits = limitsFor(
+                            wit->second.video, wit->second.params.reportEveryFrames,
+                            maxReferenceDistance_, wit->second.quickSettings.maxBitrateKbps,
+                            wit->second.quickSettings.pacingMode.value_or(PacingMode::Balanced));
+                        const uint64_t nextBps =
+                            limits.initialUserCapBps > 0ULL
+                                ? std::min(limits.bitrate.startBps, limits.initialUserCapBps)
+                                : limits.bitrate.startBps;
+                        pool.updateStreamBitrate(it->first, nextBps);
+                        it->second.capBps = capBps;
+                    }
+                    ++it;
+                }
             }
-            const SendLimits limits =
-                limitsFor(w.video, w.params.reportEveryFrames, maxReferenceDistance_,
-                          w.quickSettings.maxBitrateKbps,
-                          w.quickSettings.pacingMode.value_or(PacingMode::Balanced));
-            PictureLink* link = nullptr;
-            {
-                const std::lock_guard<TrackedMutex> lock(mutex_);
-                link = lanes_.setPicture(sid, poolWakePort_, limits);
-            }
-            if (link == nullptr) continue;
-            const uint64_t initialBps =
-                limits.initialUserCapBps > 0ULL
-                    ? std::min(limits.bitrate.startBps, limits.initialUserCapBps)
-                    : limits.bitrate.startBps;
-            DisplayCaptureHubStart hubSpec;
-            hubSpec.sourceId = w.displaySourceId;
-            hubSpec.kind = w.displayKind;
-            hubSpec.virtualLeaseId = w.virtualLeaseId;
-            hubSpec.cursorChannel = w.video.cursorChannel;
-            EncodeProfileKey profileKey;
-            profileKey.displaySourceKey = displayKeyFromId(w.displaySourceId);
-            profileKey.codec = w.video.codec;
-            profileKey.width = w.video.width;
-            profileKey.height = w.video.height;
-            profileKey.fps = w.video.fps;
-            profileKey.hdr10 = w.video.hdr10;
-            profileKey.chroma = w.video.chroma;
-            profileKey.bitrateBucketMbps = quantizeBitrateBucketMbps(initialBps);
 
-            std::string attachErr;
-            const AttachedPipelineInfo attached = onPort([&] {
-                return pool.attachStream(sid, hubSpec, profileKey, w.viewer, w.video, initialBps,
-                                         limits.maxFrameBytes, w.hdrMode, *link, attachErr);
-            });
-            if (attached.pipelineId != 0U) {
-                multiPictures_.emplace(
-                    sid, AttachedMultiPicture{sid, attached.pipelineId, w.displaySourceId, w.video,
-                                              userCapBpsFor(w.quickSettings.maxBitrateKbps), link,
-                                              Clock::now()});
-                pictureWorks();
-            } else {
+            // Attach every newly active native stream through EncodePipelinePool (zero-copy
+            // fan-out).
+            for (const auto& [sid, w] : wantedMulti) {
+                if (w.allocatingDisplay || multiPictures_.contains(sid)) continue;
+                // Ensure legacy single-stream picture_ is not holding a native stream
+                // simultaneously.
+                if (picture_.stream != 0U && picture_.stream != CAST_ATTACHMENT_ID &&
+                    picture_.stream != GAMESTREAM_ATTACHMENT_ID) {
+                    detachPicture();
+                }
+                const SendLimits limits =
+                    limitsFor(w.video, w.params.reportEveryFrames, maxReferenceDistance_,
+                              w.quickSettings.maxBitrateKbps,
+                              w.quickSettings.pacingMode.value_or(PacingMode::Balanced));
+                PictureLink* link = nullptr;
                 {
                     const std::lock_guard<TrackedMutex> lock(mutex_);
-                    lanes_.clearPicture(sid);
+                    link = lanes_.setPicture(sid, poolWakePort_, limits);
                 }
-                note(LogLevel::WARN, "EncodePipelinePool attach failed for stream " +
-                                         std::to_string(sid) + ": " + attachErr);
-                // Fall back to legacy single-stream IPicturePort if this is the only stream.
-                if (wantedMulti.size() == 1U && multiPictures_.empty()) { break; }
-                failStream(sid, EndReason::EncoderFailed, attachErr);
-            }
-        }
+                if (link == nullptr) continue;
+                const uint64_t initialBps =
+                    limits.initialUserCapBps > 0ULL
+                        ? std::min(limits.bitrate.startBps, limits.initialUserCapBps)
+                        : limits.bitrate.startBps;
+                DisplayCaptureHubStart hubSpec;
+                hubSpec.sourceId = w.displaySourceId;
+                hubSpec.kind = w.displayKind;
+                hubSpec.virtualLeaseId = w.virtualLeaseId;
+                hubSpec.cursorChannel = w.video.cursorChannel;
+                if (w.displayKind == DisplaySourceKind::Virtual && w.virtualLeaseId != 0ULL &&
+                    ports_.virtualDisplayPool != nullptr) {
+                    if (const auto vinfo = onPort(
+                            [&] { return ports_.virtualDisplayPool->info(w.virtualLeaseId); })) {
+                        hubSpec.captureDisplayId = vinfo->displayId;
+                    }
+                }
+                EncodeProfileKey profileKey;
+                profileKey.displaySourceKey = displayKeyFromId(w.displaySourceId);
+                profileKey.codec = w.video.codec;
+                profileKey.width = w.video.width;
+                profileKey.height = w.video.height;
+                profileKey.fps = w.video.fps;
+                profileKey.hdr10 = w.video.hdr10;
+                profileKey.chroma = w.video.chroma;
+                profileKey.bitrateBucketMbps = quantizeBitrateBucketMbps(initialBps);
 
-        // If EncodePipelinePool is actively serving all native streams, only run legacy
-        // ports_.picture below if Cast or GameStream needs it.
-        if (!multiPictures_.empty() && !(activeCast_ && activeCast_->srtpReady) &&
-            !externalMedia_) {
-            return;
+                std::string attachErr;
+                const AttachedPipelineInfo attached = onPort([&] {
+                    return pool.attachStream(sid, hubSpec, profileKey, w.viewer, w.video,
+                                             initialBps, limits.maxFrameBytes, w.hdrMode, *link,
+                                             attachErr);
+                });
+                if (attached.pipelineId != 0U) {
+                    multiPictures_.emplace(
+                        sid,
+                        AttachedMultiPicture{sid, attached.pipelineId, w.displaySourceId, w.video,
+                                             userCapBpsFor(w.quickSettings.maxBitrateKbps), link,
+                                             Clock::now()});
+                    pictureWorks();
+                } else {
+                    {
+                        const std::lock_guard<TrackedMutex> lock(mutex_);
+                        lanes_.clearPicture(sid);
+                    }
+                    note(LogLevel::WARN, "EncodePipelinePool attach failed for stream " +
+                                             std::to_string(sid) + ": " + attachErr);
+                    // Fall back to legacy single-stream IPicturePort if this is the only stream.
+                    if (wantedMulti.size() == 1U && multiPictures_.empty()) { break; }
+                    failStream(sid, EndReason::EncoderFailed, attachErr);
+                }
+            }
+
+            // If EncodePipelinePool is actively serving all native streams, only run legacy
+            // ports_.picture below if Cast or GameStream needs it.
+            if (!multiPictures_.empty() && !(activeCast_ && activeCast_->srtpReady) &&
+                !externalMedia_) {
+                return;
+            }
         }
     }
 
