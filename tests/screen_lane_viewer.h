@@ -151,15 +151,16 @@ class LossyRelay {
 
   private:
     struct Waiting {
-        SteadyClock::time_point leavesAt;
         Bytes bytes;
+        SteadyClock::duration txDur{0};
     };
     static constexpr auto LONGEST_QUEUE = std::chrono::milliseconds(60);
 
     void carryDown() {
         satellite::test::SplitMix64 random{0x10551};
         std::deque<Waiting> queue;
-        auto freeAt = SteadyClock::now();
+        SteadyClock::duration queuedDur{0};
+        auto nextSendAt = SteadyClock::now();
         while (!stopping_) {
             for (const TestSocket* side : {&host_, &moved_}) {
                 if (side == &moved_ && !sendFromMoved) continue;
@@ -170,23 +171,37 @@ class LossyRelay {
                         loseLargeDownOnce--;
                         continue;
                     }
-                    const auto now = SteadyClock::now();
-                    freeAt = std::max(freeAt, now);
-                    if (freeAt - now > LONGEST_QUEUE) continue;
-                    if (bitsPerSecond != 0) {
-                        freeAt += std::chrono::nanoseconds(bytes->size() * 8'000'000'000ULL /
-                                                           bitsPerSecond);
-                    }
-                    queue.push_back({freeAt, std::move(*bytes)});
-                    if (queue.front().leavesAt <= SteadyClock::now()) break;
+                    const uint64_t bps = bitsPerSecond.load(std::memory_order_relaxed);
+                    const auto txDur =
+                        bps != 0ULL
+                            ? std::chrono::duration_cast<SteadyClock::duration>(
+                                  std::chrono::nanoseconds(bytes->size() * 8'000'000'000ULL / bps))
+                            : SteadyClock::duration::zero();
+                    if (bps != 0ULL && queuedDur > LONGEST_QUEUE) continue;
+                    if (queue.empty()) { nextSendAt = SteadyClock::now() + txDur; }
+                    queuedDur += txDur;
+                    queue.push_back({std::move(*bytes), txDur});
+                    if (nextSendAt <= SteadyClock::now()) break;
                 }
             }
-            while (!queue.empty() && queue.front().leavesAt <= SteadyClock::now()) {
+            // True serial-wire shaping: transmit at most one rate-limited packet per serialization
+            // interval so an OS scheduler stall on the relay thread never bursts a queued frame
+            // back-to-back faster than `bitsPerSecond`.
+            while (!queue.empty()) {
+                const SteadyClock::duration frontDur = queue.front().txDur;
+                const auto now = SteadyClock::now();
+                if (frontDur > SteadyClock::duration::zero() && now < nextSendAt) break;
                 if (viewerPort_ != 0) viewer_.sendTo(viewerPort_, queue.front().bytes);
+                queuedDur =
+                    queuedDur > frontDur ? queuedDur - frontDur : SteadyClock::duration::zero();
                 queue.pop_front();
+                if (frontDur > SteadyClock::duration::zero()) {
+                    if (!queue.empty()) { nextSendAt = now + queue.front().txDur; }
+                    break;
+                }
             }
             if (!queue.empty() && !stopping_) {
-                const auto left = queue.front().leavesAt - SteadyClock::now();
+                const auto left = nextSendAt - SteadyClock::now();
                 if (left > SteadyClock::duration::zero()) {
                     paceWait_.acquireFor(
                         std::min(left, std::chrono::duration_cast<SteadyClock::duration>(

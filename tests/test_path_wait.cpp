@@ -748,6 +748,12 @@ void testPathWaitUnit() {
     SendController ctrl(limits);
     EXPECT_EQ(ctrl.flightPaceBps(32), 0ULL);
     EXPECT_EQ(ctrl.flightPaceBps(90), 0ULL); // no sample yet
+    EXPECT_EQ(SendController::paceBurstDatagrams(7'500'000ULL),
+              SendController::PACE_BURST_DATAGRAMS);
+    EXPECT_EQ(SendController::paceBurstDatagrams(79'999'999ULL),
+              SendController::PACE_BURST_DATAGRAMS);
+    EXPECT_EQ(SendController::paceBurstDatagrams(80'000'000ULL), 32U);
+    EXPECT_EQ(SendController::paceBurstDatagrams(150'000'000ULL), 32U);
     CapacityEstimate cap;
     for (int i = 0; i < 12; i++) cap.add(50 * MBPS);
     cap.add(100 * MBPS);
