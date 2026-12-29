@@ -3521,6 +3521,37 @@ if(TARGET satellite)
     satellite_test_target(test_multistream_fanout)
     add_test(NAME test_multistream_fanout COMMAND test_multistream_fanout)
 
+    foreach(sup_test IN ITEMS
+        test_audio_pipeline_supervisor
+        test_picture_pipeline_supervisor
+        test_cast_session_supervisor
+        test_screen_self_check_runner
+    )
+        add_executable(${sup_test}
+            tests/${sup_test}.cpp
+            src/app/audio_pipeline_supervisor.cpp
+            src/app/cast_media_bridge.cpp
+            src/app/cast_session_supervisor.cpp
+            src/app/picture_pipeline_supervisor.cpp
+            src/app/screen_self_check_runner.cpp
+            src/core/cast/cast_meta_channel.cpp
+            src/core/cast/cast_feedback.cpp
+            src/core/cast/sctp_codec.cpp
+            src/core/cast/sha1_hmac.cpp
+            src/core/cast/webrtc_sdp.cpp
+        )
+        target_link_libraries(${sup_test} PRIVATE satellite_test_shared)
+        target_include_directories(${sup_test} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        if(WIN32)
+            target_compile_definitions(${sup_test} PRIVATE _WIN32_WINNT=0x0A00)
+            if(MINGW)
+                target_link_options(${sup_test} PRIVATE -static)
+            endif()
+        endif()
+        satellite_test_target(${sup_test})
+        add_test(NAME ${sup_test} COMMAND ${sup_test})
+    endforeach()
+
     add_executable(test_satdisplay_protocol
         tests/test_satdisplay_protocol.cpp
         src/core/screen/satdisplay_protocol.cpp

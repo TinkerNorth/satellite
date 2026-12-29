@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// Deterministic fast unit tests for PicturePipelineSupervisor via narrow IPictureSupervisorHost.
+
+#include "app/picture_pipeline_supervisor.h"
+#include "app/supervisor_host.h"
+#include "net/screen_lane.h"
+
+#include <chrono>
+#include <cstdlib>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace satellite::screen;
+using namespace std::chrono_literals;
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::cerr << "FAIL line " << line << ": " << expr << "\n";
+        ++g_failures;
+    }
+}
+
+#define CHECK(x) check((x), #x, __LINE__)
+
+class FakePicturePort final : public IPicturePort {
+  public:
+    PictureSupport support() override { return {}; }
+    PictureStartResult start(const PictureStart& what, IPictureSink&) override {
+        ++startCalls;
+        lastStart = what;
+        if (!allowStart) {
+            return {false, PictureStage::Encode, PictureReason::NoEncoder, "no enc", -2};
+        }
+        return {true, PictureStage::Capture, PictureReason::None, {}, 0, what.displayStrategy};
+    }
+    PictureStartResult reconfigure(const PictureStart& what, IPictureSink&) override {
+        ++reconfigureCalls;
+        lastReconfigure = what;
+        if (!allowReconfigure) {
+            return {false, PictureStage::Encode, PictureReason::GraphicsFailed, "reconf fail", -3};
+        }
+        return {true, PictureStage::Capture, PictureReason::None, {}, 0, what.displayStrategy};
+    }
+    void orderChanged() noexcept override {}
+    void stop() override { ++stopCalls; }
+    void setChangeCallback(std::function<void()>) override {}
+    bool restorePhysicalDisplays() override {
+        events.push_back("picture.restorePhysicalDisplays");
+        return true;
+    }
+
+    bool allowStart = true;
+    bool allowReconfigure = true;
+    int startCalls = 0;
+    int reconfigureCalls = 0;
+    int stopCalls = 0;
+    PictureStart lastStart{};
+    PictureStart lastReconfigure{};
+    std::vector<std::string> events;
+};
+
+class FakeTopologyPort final : public IDisplayTopologyPort {
+  public:
+    explicit FakeTopologyPort(std::vector<std::string>& log) : events(log) {}
+
+    std::vector<DisplayDescriptor> listDisplays() override { return {}; }
+    bool supportsBlankingPhysical() const noexcept override { return true; }
+    bool blankPhysicalMonitors(const std::string&, std::string&) override {
+        blanked = true;
+        return true;
+    }
+    bool restorePhysicalMonitors(std::string&) override {
+        events.push_back("topology.restorePhysicalMonitors");
+        blanked = false;
+        return true;
+    }
+    bool physicalMonitorsBlanked() const noexcept override { return blanked; }
+    bool recoverFromDirtyJournalOnStartup(std::string&) override { return true; }
+
+    std::vector<std::string>& events;
+    bool blanked = true;
+};
+
+class FakeVddPool final : public IVirtualDisplayPool {
+  public:
+    explicit FakeVddPool(std::vector<std::string>& log) : events(log) {}
+
+    VirtualDisplayDriverInfo probeDriver() override { return {}; }
+    uint32_t maxDisplays() const noexcept override { return 4U; }
+    VirtualDisplayHandle acquire(const VirtualDisplayAcquireSpec& spec,
+                                 VirtualDisplayHandleInfo& outInfo, std::string&) override {
+        if (!allowAcquire) { return INVALID_VIRTUAL_DISPLAY_HANDLE; }
+        const VirtualDisplayHandle h = nextHandle++;
+        outInfo.handle = h;
+        outInfo.displayId = "disp:virt-" + std::to_string(h);
+        outInfo.width = spec.mode.width;
+        outInfo.height = spec.mode.height;
+        outInfo.refreshHz = spec.mode.virtualRefreshHz;
+        outInfo.hdr10 = spec.hdr10;
+        infos[h] = outInfo;
+        return h;
+    }
+    bool updateMode(VirtualDisplayHandle, const VirtualDisplayAcquireSpec&,
+                    VirtualDisplayHandleInfo&, std::string&) override {
+        return true;
+    }
+    void release(VirtualDisplayHandle handle) override {
+        events.push_back("vdd.release:" + std::to_string(handle));
+        infos.erase(handle);
+    }
+    std::vector<VirtualDisplayHandleInfo> activeDisplays() const override { return {}; }
+    std::optional<VirtualDisplayHandleInfo> info(VirtualDisplayHandle handle) const override {
+        if (const auto it = infos.find(handle); it != infos.end()) { return it->second; }
+        return std::nullopt;
+    }
+
+    std::vector<std::string>& events;
+    bool allowAcquire = true;
+    VirtualDisplayHandle nextHandle = 10ULL;
+    std::map<VirtualDisplayHandle, VirtualDisplayHandleInfo> infos;
+};
+
+class FakeKeepAwake final : public IKeepAwakePort {
+  public:
+    void hold(bool on) override {
+        held = on;
+        ++holdCalls;
+    }
+    bool held = false;
+    int holdCalls = 0;
+};
+
+class FakeCaptureHub final : public IDisplayCaptureHub {
+  public:
+    bool start(const DisplayCaptureHubStart& spec, std::string&) override {
+        started = true;
+        info_.sourceId = spec.sourceId;
+        return true;
+    }
+    void stop() noexcept override { started = false; }
+    bool running() const noexcept override { return started; }
+    DisplayCaptureHubInfo info() const override { return info_; }
+    void setCursorSink(ICursorSink* sink) noexcept override { lastCursorSink = sink; }
+    uint64_t latestFrameSequence() const noexcept override { return 1ULL; }
+    void* nativeHubPointer() noexcept override { return this; }
+
+    bool started = false;
+    DisplayCaptureHubInfo info_{};
+    ICursorSink* lastCursorSink = nullptr;
+};
+
+class FakeEncodePipeline final : public IEncodePipeline {
+  public:
+    bool start(IDisplayCaptureHub&, const EncodePipelineStart& spec, IPictureSink&,
+               std::string&) override {
+        running_ = true;
+        lastBps = spec.initialBps;
+        return true;
+    }
+    void stop() noexcept override { running_ = false; }
+    void setTargetBitrate(uint64_t bps) noexcept override { lastBps = bps; }
+    void requestKeyframe() noexcept override {}
+    bool running() const noexcept override { return running_; }
+
+    bool running_ = false;
+    uint64_t lastBps = 0ULL;
+};
+
+class FakePictureHost final : public IPictureSupervisorHost {
+  public:
+    FakePictureHost()
+        : topology(picPort.events), vddPool(picPort.events),
+          encodePoolObj(std::in_place, makeFactories(), &orderWakeHub) {}
+
+    static EncodePoolFactories makeFactories() {
+        EncodePoolFactories f;
+        f.makeCaptureHub = [] { return std::make_unique<FakeCaptureHub>(); };
+        f.makeEncodePipeline = [] { return std::make_unique<FakeEncodePipeline>(); };
+        f.probeAdapters = [] {
+            EncodeAdapterCapacity cap{};
+            cap.adapterIndex = 0U;
+            cap.maxConcurrentSessions = 8U;
+            cap.hardwareEncodeAvailable = true;
+            return std::vector<EncodeAdapterCapacity>{cap};
+        };
+        return f;
+    }
+
+    bool takeRestoreDisplaysRequested() noexcept override {
+        return std::exchange(restoreRequested, false);
+    }
+    bool isRestoreDisplaysRequested() const noexcept override { return restoreRequested; }
+    void onPhysicalDisplaysRestored(bool physicalBlanked) override {
+        lastRestoredBlanked = physicalBlanked;
+        ++restoredCallbacks;
+    }
+
+    std::vector<PendingVirtualAcquire> takePendingVirtualAcquires() override {
+        return std::exchange(pendingAcquires, {});
+    }
+    std::vector<uint64_t> takePendingVirtualLeaseReleases() override {
+        return std::exchange(pendingReleases, {});
+    }
+    bool streamStillExists(uint32_t streamId) override { return liveStreams.contains(streamId); }
+    bool commitVirtualDisplayAcquired(uint32_t, const std::string& sourceId,
+                                      VirtualDisplayHandle handle,
+                                      const VirtualDisplayHandleInfo&) override {
+        acquiredHandles[sourceId] = handle;
+        return true;
+    }
+    void onVirtualDisplayAcquireFailed(const std::string& sourceId, EndReason) override {
+        failedAcquires.push_back(sourceId);
+    }
+    void onVirtualDisplayFirstFrames(const std::vector<std::string>& sourceIds) override {
+        for (const auto& s : sourceIds) { firstFrames.push_back(s); }
+    }
+
+    PictureConvergenceSnapshot snapshotPictureConvergence() override { return snapshot; }
+    bool hasAnyCastStream() override { return anyCastStream; }
+
+    IPicturePort& picturePort() noexcept override { return picPort; }
+    IPicturePort& poolWakePort() noexcept override { return picPort; }
+    IDisplayTopologyPort& topologyPort() noexcept override { return topology; }
+    IVirtualDisplayPool* virtualDisplayPool() noexcept override { return &vddPool; }
+    IKeepAwakePort& keepAwakePort() noexcept override { return keepAwake; }
+    ScreenWorkerEncodePool& encodePool() noexcept override { return encodePoolObj; }
+    CursorLaneFanout& cursorFanout() noexcept override { return cursorFanoutObj; }
+    ExternalPictureSink& externalPictureSink() noexcept override { return extPicSink; }
+    PictureLink::Wake senderWake() noexcept override { return {}; }
+
+    PictureLink* bindLanePicture(uint32_t streamId, bool isCast, IPicturePort& orderPort,
+                                 const SendLimits& limits,
+                                 ScreenLane** outCursorLane = nullptr) override {
+        auto link = std::make_unique<PictureLink>(limits.maxFrameBytes, orderPort,
+                                                  PictureLink::Wake{});
+        PictureLink* raw = link.get();
+        links[streamId] = std::move(link);
+        if (!isCast) {
+            if (!lanes.contains(streamId)) {
+                LaneSetup ls{};
+                ls.streamId = streamId;
+                ls.cipher = MediaCipher::ChaCha20Poly1305;
+                lanes[streamId] = std::make_unique<ScreenLane>(ls);
+            }
+            if (outCursorLane != nullptr) { *outCursorLane = lanes[streamId].get(); }
+        }
+        return raw;
+    }
+    void clearLanePicture(uint32_t streamId, bool) override { links.erase(streamId); }
+    ScreenLane* findNativeLane(uint32_t streamId) override {
+        if (const auto it = lanes.find(streamId); it != lanes.end()) { return it->second.get(); }
+        return nullptr;
+    }
+
+    bool tryActivateExternalPicture(uint64_t, bool, uint64_t, uint32_t, uint32_t) override {
+        return true;
+    }
+    void onExternalPictureDetached() override {}
+
+    void recordActiveDisplayStrategy(DisplayStrategy activeStrategy,
+                                     std::optional<DisplayStrategyPreference>,
+                                     bool) override {
+        lastActiveStrategy = activeStrategy;
+    }
+    void onPictureFailed(PictureReason, const std::string&) override { ++pictureFailedCalls; }
+    void onPictureWorking() override { ++pictureWorkingCalls; }
+    void onStreamFailed(uint32_t streamId, EndReason, const std::string&) override {
+        failedStreams.push_back(streamId);
+    }
+    void onCastPictureFailed(EndReason, const std::string&) override { ++castFailedCalls; }
+
+    void runOnPort(const std::function<void()>& fn) override { fn(); }
+    void log(LogLevel, const std::string&) const override {}
+
+    FakePicturePort picPort;
+    FakeTopologyPort topology;
+    FakeVddPool vddPool;
+    FakeKeepAwake keepAwake;
+    PipelineOrderWakeHub orderWakeHub;
+    ScreenWorkerEncodePool encodePoolObj;
+    CursorLaneFanout cursorFanoutObj;
+    ExternalPictureSink extPicSink;
+    PictureConvergenceSnapshot snapshot{};
+    bool restoreRequested = false;
+    bool lastRestoredBlanked = true;
+    int restoredCallbacks = 0;
+    bool anyCastStream = false;
+    std::vector<PendingVirtualAcquire> pendingAcquires;
+    std::vector<uint64_t> pendingReleases;
+    std::map<uint32_t, bool> liveStreams;
+    std::map<std::string, VirtualDisplayHandle> acquiredHandles;
+    std::vector<std::string> failedAcquires;
+    std::vector<std::string> firstFrames;
+    std::map<uint32_t, std::unique_ptr<PictureLink>> links;
+    std::map<uint32_t, std::unique_ptr<ScreenLane>> lanes;
+    DisplayStrategy lastActiveStrategy = DisplayStrategy::Auto;
+    int pictureFailedCalls = 0;
+    int pictureWorkingCalls = 0;
+    std::vector<uint32_t> failedStreams;
+    int castFailedCalls = 0;
+};
+
+void testSatP02RestoreBeforeVirtualRelease() {
+    FakePictureHost host;
+    PicturePipelineSupervisor sup;
+    host.restoreRequested = true;
+    host.pendingReleases = {77ULL};
+    sup.convergeVirtualReleases(host);
+
+    CHECK(host.picPort.events.size() == 3U);
+    CHECK(host.picPort.events[0] == "picture.restorePhysicalDisplays");
+    CHECK(host.picPort.events[1] == "topology.restorePhysicalMonitors");
+    CHECK(host.picPort.events[2] == "vdd.release:77");
+    CHECK(!host.lastRestoredBlanked);
+    CHECK(host.restoredCallbacks == 1);
+}
+
+void testRes7InPlaceReconfigureRollback() {
+    FakePictureHost host;
+    PicturePipelineSupervisor sup;
+    host.snapshot.hasEncodePool = false;
+    host.snapshot.pictureHealthy = true;
+
+    WantedVideoRuntime w;
+    w.streamId = 0xC0000001U;
+    w.video.codec = VideoCodec::H264;
+    w.video.width = 1920U;
+    w.video.height = 1080U;
+    w.video.fps = 60U;
+    w.params.video = w.video;
+    w.params.reportEveryFrames = 1U;
+    w.effectiveDisplayStrategy = DisplayStrategy::PhysicalMirror;
+    w.hdrMode = HdrMode::Sdr;
+    host.snapshot.wantedMulti[w.streamId] = w;
+    sup.convergePicture(host);
+    CHECK(sup.singlePicture().stream == w.streamId);
+    CHECK(host.picPort.startCalls == 1);
+
+    // Attempt in-place reconfigure to 4K HDR -> fails -> RES-7 rolls back cleanly via start(prev)!
+    host.picPort.allowReconfigure = false;
+    VideoParams nextVideo{};
+    nextVideo.codec = VideoCodec::Hevc;
+    nextVideo.width = 3840U;
+    nextVideo.height = 2160U;
+    nextVideo.fps = 60U;
+    nextVideo.hdr10 = true;
+    host.snapshot.wantedMulti[w.streamId].video = nextVideo;
+    host.snapshot.wantedMulti[w.streamId].hdrMode = HdrMode::Hdr10;
+    sup.convergePicture(host);
+    CHECK(host.picPort.reconfigureCalls == 1);
+    CHECK(host.picPort.startCalls == 2);
+    CHECK(host.failedStreams.empty());
+    CHECK(sup.singlePicture().video.width == 1920U);
+    CHECK(sup.singlePicture().hdrMode == HdrMode::Sdr);
+
+    sup.detachPicture(host);
+    CHECK(!sup.isActive());
+}
+
+void testMultiStreamPoolFanoutAndCursorRebindB10() {
+    FakePictureHost host;
+    PicturePipelineSupervisor sup(5ms);
+    host.snapshot.hasEncodePool = true;
+    host.snapshot.pictureHealthy = true;
+
+    WantedVideoRuntime s1;
+    s1.streamId = 0xC0000001U;
+    s1.displaySourceId = "phys:1";
+    s1.video.codec = VideoCodec::H264;
+    s1.video.width = 1920U;
+    s1.video.height = 1080U;
+    s1.video.fps = 60U;
+    s1.video.cursorChannel = true;
+    s1.params.video = s1.video;
+    s1.params.reportEveryFrames = 1U;
+
+    WantedVideoRuntime s2;
+    s2.streamId = 0xC0000002U;
+    s2.displaySourceId = "phys:1";
+    s2.video = s1.video;
+    s2.params.video = s2.video;
+    s2.params.reportEveryFrames = 1U;
+
+    host.snapshot.wantedMulti[s1.streamId] = s1;
+    host.snapshot.wantedMulti[s2.streamId] = s2;
+    sup.convergePicture(host);
+    CHECK(sup.multiPictures().size() == 2U);
+    CHECK(host.cursorFanoutObj.currentTarget() == host.lanes[s2.streamId].get());
+
+    // B-10: detaching stream 2 cleanly rebinds cursorFanout_ to surviving stream 1!
+    sup.detachMultiStream(host, s2.streamId);
+    CHECK(sup.multiPictures().size() == 1U);
+    CHECK(host.cursorFanoutObj.currentTarget() == host.lanes[s1.streamId].get());
+
+    // Keep-awake turns on while active, off after detach.
+    sup.convergeKeepAwake(host);
+    CHECK(host.keepAwake.held);
+    sup.detachMultiPictures(host);
+    sup.convergeKeepAwake(host);
+    CHECK(!host.keepAwake.held);
+    CHECK(host.cursorFanoutObj.currentTarget() == nullptr);
+}
+
+} // namespace
+
+int main() {
+    testSatP02RestoreBeforeVirtualRelease();
+    testRes7InPlaceReconfigureRollback();
+    testMultiStreamPoolFanoutAndCursorRebindB10();
+    if (g_failures != 0) {
+        std::cerr << g_failures << " failure(s)\n";
+        return EXIT_FAILURE;
+    }
+    std::cout << "test_picture_pipeline_supervisor: all checks passed\n";
+    return EXIT_SUCCESS;
+}

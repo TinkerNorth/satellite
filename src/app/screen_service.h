@@ -21,6 +21,7 @@
 #include "app/screen_check.h"
 #include "app/screen_self_check_runner.h"
 #include "app/screen_worker_context.h"
+#include "app/supervisor_host.h"
 #include "core/catalog.h"
 #include "core/ports.h"
 #include "core/role_owned.h"
@@ -119,7 +120,11 @@ struct ScreenWaits {
 
 class ScreenService final : public IScreenSessionsPort,
                             public IScreenServiceApi,
-                            public IExternalMediaHost {
+                            public IExternalMediaHost,
+                            private IAudioSupervisorHost,
+                            private ICastSupervisorHost,
+                            private IPictureSupervisorHost,
+                            private ISelfCheckHost {
   public:
     using LibraryDocument = satellite::screen::LibraryDocument;
 
@@ -132,7 +137,7 @@ class ScreenService final : public IScreenSessionsPort,
     ScreenService(const ScreenService&) = delete;
     ScreenService& operator=(const ScreenService&) = delete;
 
-    IScreenCryptoPort& crypto() noexcept { return crypto_; }
+    IScreenCryptoPort& crypto() noexcept override { return crypto_; }
 
     // Asks the ports what they can do and starts the worker. With nothing to show or
     // to hear there is no worker, no socket and no thread.
@@ -243,12 +248,141 @@ class ScreenService final : public IScreenSessionsPort,
     void onScreenPolicyChanged() override;
 
   private:
-    friend class AudioPipelineSupervisor;
-    friend class CastSessionSupervisor;
-    friend class PicturePipelineSupervisor;
-    friend class ScreenSelfCheckRunner;
-
     using Clock = ScreenClock;
+
+    // ---- Narrow supervisor host implementations (0 friend classes, 0 new locks) ----
+    void runOnPort(const std::function<void()>& fn) override;
+    void log(LogLevel level, const std::string& msg) const override { note(level, msg); }
+    bool isStopping() const noexcept override { return stopping_.load(std::memory_order_seq_cst); }
+    PictureLink::Wake senderWake() noexcept override { return lanes_.senderWake(); }
+
+    // IAudioSupervisorHost
+    AudioConvergenceSnapshot snapshotAudioConvergence() override;
+    bool tryActivateExternalAudio(uint64_t externalGen, uint8_t channels) override;
+    void onExternalAudioDetached() override;
+    ISoundPort& soundPort() noexcept override { return ports_.sound; }
+    AudioCaptureHub& audioHub() noexcept override { return audioHub_; }
+    ExternalSoundSink& externalSoundSink() noexcept override { return externalSoundSink_; }
+    void updateAudioRuntimeState(uint8_t capturedChannels, bool audioRecovering,
+                                 bool soundStrategyLocked) override;
+    void onSoundFailed(SoundReason reason, int64_t code, const std::string& detail) override {
+        failSound(reason, code, detail);
+    }
+    void onSoundTemporarilyUnavailable(SoundReason reason, const std::string& detail) override {
+        takeSoundAway(reason, detail);
+    }
+
+    // ICastSupervisorHost
+    ICastPort& castPort() noexcept override { return ports_.cast; }
+    cast::CastMediaBridge* castMediaBridge() noexcept override { return castMediaBridge_.get(); }
+    bool isSoundHealthy() const noexcept override {
+        return soundReason_.load(std::memory_order_seq_cst) == SoundReason::None;
+    }
+    bool ensureLanesRunning() override;
+    uint16_t boundMediaPort() const noexcept override { return lanes_.port(); }
+    HostScreen currentHostScreen() override;
+    ArtLookupResult lookupArtOffLock(std::string_view appId, AppArtVariant variant) override {
+        return lookupArt(appId, variant, {}, true);
+    }
+    void openCastLane(const CastLaneSetup& setup) override;
+    void dropCastLane() override;
+    CastLane* findCastLane(uint64_t laneId) noexcept override { return lanes_.findCast(laneId); }
+    CastLane* activeCastLane() noexcept override { return lanes_.cast(); }
+    bool installCastSrtpKeys(uint64_t laneId, const SrtpKeyMaterial& keys) override;
+    void setCastLaneSound(bool sound) override;
+    void wakeSender() noexcept override { lanes_.wakeSender(); }
+    void detachCastFromPipelines() override;
+    std::optional<CastRef> takePendingCastStop() override;
+    CastDiscoveryDemand takeCastDiscoveryDemand() override;
+    bool applyCastDiscoveryResult(uint32_t castPlay, CastSearch found,
+                                  const std::optional<CastPicture>& picture,
+                                  bool updateMetrics) override;
+    void onCastFailed(EndReason reason, const std::string& why) override { failCast(reason, why); }
+
+    // IPictureSupervisorHost
+    bool takeRestoreDisplaysRequested() noexcept override {
+        return restoreDisplaysRequested_.exchange(false, std::memory_order_acq_rel);
+    }
+    bool isRestoreDisplaysRequested() const noexcept override {
+        return restoreDisplaysRequested_.load(std::memory_order_acquire);
+    }
+    void onPhysicalDisplaysRestored(bool physicalBlanked) override;
+    std::vector<PendingVirtualAcquire> takePendingVirtualAcquires() override;
+    std::vector<uint64_t> takePendingVirtualLeaseReleases() override;
+    bool streamStillExists(uint32_t streamId) override;
+    bool commitVirtualDisplayAcquired(uint32_t streamId, const std::string& sourceId,
+                                      VirtualDisplayHandle handle,
+                                      const VirtualDisplayHandleInfo& info) override;
+    void onVirtualDisplayAcquireFailed(const std::string& sourceId, EndReason reason) override;
+    void onVirtualDisplayFirstFrames(const std::vector<std::string>& sourceIds) override;
+    PictureConvergenceSnapshot snapshotPictureConvergence() override;
+    bool hasAnyCastStream() override;
+    IPicturePort& picturePort() noexcept override { return ports_.picture; }
+    IPicturePort& poolWakePort() noexcept override { return poolWakePort_; }
+    IVirtualDisplayPool* virtualDisplayPool() noexcept override {
+        return ports_.virtualDisplayPool;
+    }
+    IKeepAwakePort& keepAwakePort() noexcept override { return ports_.keepAwake; }
+    ScreenWorkerEncodePool& encodePool() noexcept override { return encodePool_; }
+    CursorLaneFanout& cursorFanout() noexcept override { return cursorFanout_; }
+    ExternalPictureSink& externalPictureSink() noexcept override { return externalPictureSink_; }
+    PictureLink* bindLanePicture(uint32_t streamId, bool isCast, IPicturePort& orderPort,
+                                 const SendLimits& limits,
+                                 ScreenLane** outCursorLane = nullptr) override;
+    void clearLanePicture(uint32_t streamId, bool isCast) override;
+    ScreenLane* findNativeLane(uint32_t streamId) override;
+    bool tryActivateExternalPicture(uint64_t externalGen, bool inPlaceReconfigure,
+                                    uint64_t bitrateBps, uint32_t fps,
+                                    uint32_t maxFrameBytes) override;
+    void onExternalPictureDetached() override;
+    void recordActiveDisplayStrategy(DisplayStrategy activeStrategy,
+                                     std::optional<DisplayStrategyPreference> viewerPref,
+                                     bool physicalBlanked) override;
+    void onPictureFailed(PictureReason reason, const std::string& detail) override {
+        failPicture(reason, detail);
+    }
+    void onPictureWorking() override { pictureWorks(); }
+    void onStreamFailed(uint32_t streamId, EndReason reason, const std::string& why) override {
+        failStream(streamId, reason, why);
+    }
+    void onCastPictureFailed(EndReason reason, const std::string& why) override;
+
+    // ISelfCheckHost
+    void setCheckStep(CheckStep step) noexcept override {
+        checkStep_.store(step, std::memory_order_seq_cst);
+    }
+    void setWaitingForConsent(bool waiting) noexcept override {
+        waitingForConsent_.store(waiting, std::memory_order_seq_cst);
+    }
+    SelfCheckHostSupport refreshHostSupport() override;
+    bool hasActivePicture() noexcept override { return pictureSupervisor_.get().isActive(); }
+    const AttachedPicture& activeSinglePicture() noexcept override {
+        return pictureSupervisor_.get().singlePicture();
+    }
+    const std::map<uint32_t, AttachedMultiPicture>& activeMultiPictures() noexcept override {
+        return pictureSupervisor_.get().multiPictures();
+    }
+    LivePictureProgress readLivePictureProgress(uint32_t streamId, bool isCast) override;
+    bool hasActiveAudio() noexcept override {
+        return audioSupervisor_.get().portStarted() && audioHub_.hasActiveSubscribers();
+    }
+    bool hasExternalAudioSubscriber() noexcept override {
+        return audioSupervisor_.get().hasSubscriber(GAMESTREAM_ATTACHMENT_ID);
+    }
+    bool hasEncodePool() const noexcept override {
+        return static_cast<bool>(ports_.encodePoolFactories.makeCaptureHub) &&
+               static_cast<bool>(ports_.encodePoolFactories.makeEncodePipeline);
+    }
+    IPicturePort& orderWakePort() noexcept override { return ports_.picture; }
+    IMediaSocket& mediaSocket() noexcept override { return ports_.socket; }
+    satellite::TimedWake& workerWake() noexcept override { return *wake_; }
+    bool isStoppedResponding() const noexcept override { return trouble().stoppedResponding; }
+    bool isPortTaken() const noexcept override {
+        return portTaken_.load(std::memory_order_seq_cst);
+    }
+    uint16_t configuredPort() const override { return settings_.port(); }
+    bool ensureLanesRunningForCheck() override;
+    void onSoundRecovered() override { giveSoundBack(); }
 
     struct Device {
         DeviceRef ref = 0;
@@ -337,7 +471,7 @@ class ScreenService final : public IScreenSessionsPort,
 
     void joinWorker() noexcept;
     IVirtualDisplayPort& vdisplayPort() noexcept;
-    IDisplayTopologyPort& topologyPort() noexcept;
+    IDisplayTopologyPort& topologyPort() noexcept override;
     const IDisplayTopologyPort& topologyPort() const noexcept;
     DisplayStrategy configuredDisplayStrategy() const;
     bool configuredMatchClientMode() const;

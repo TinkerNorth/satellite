@@ -14,23 +14,25 @@
 
 namespace satellite::screen {
 
-class ScreenService;
+class IPictureSupervisorHost;
 
 class PicturePipelineSupervisor {
   public:
     PicturePipelineSupervisor() = default;
+    explicit PicturePipelineSupervisor(std::chrono::milliseconds pictureOwedFor) noexcept
+        : pictureOwedFor_(pictureOwedFor) {}
     PicturePipelineSupervisor(const PicturePipelineSupervisor&) = delete;
     PicturePipelineSupervisor& operator=(const PicturePipelineSupervisor&) = delete;
 
-    void convergeRestoreDisplays(ScreenService& svc);
-    void convergeVirtualAcquires(ScreenService& svc);
-    void convergeVirtualReleases(ScreenService& svc);
-    void convergePicture(ScreenService& svc);
-    void detachPicture(ScreenService& svc);
-    void detachMultiPictures(ScreenService& svc);
-    void detachMultiStream(ScreenService& svc, uint32_t streamId);
-    void watchPicture(ScreenService& svc);
-    void convergeKeepAwake(ScreenService& svc);
+    void convergeRestoreDisplays(IPictureSupervisorHost& host);
+    void convergeVirtualAcquires(IPictureSupervisorHost& host);
+    void convergeVirtualReleases(IPictureSupervisorHost& host);
+    void convergePicture(IPictureSupervisorHost& host);
+    void detachPicture(IPictureSupervisorHost& host);
+    void detachMultiPictures(IPictureSupervisorHost& host);
+    void detachMultiStream(IPictureSupervisorHost& host, uint32_t streamId);
+    void watchPicture(IPictureSupervisorHost& host);
+    void convergeKeepAwake(IPictureSupervisorHost& host);
 
     const AttachedPicture& singlePicture() const noexcept { return picture_; }
     const std::map<uint32_t, AttachedMultiPicture>& multiPictures() const noexcept {
@@ -42,12 +44,13 @@ class PicturePipelineSupervisor {
     bool isActive() const noexcept { return picture_.stream != 0U || !multiPictures_.empty(); }
 
   private:
-    void clearOrRebindMultiCursor(ScreenService& svc, uint32_t departingStreamId);
+    void clearOrRebindMultiCursor(IPictureSupervisorHost& host, uint32_t departingStreamId);
 
     std::map<uint32_t, AttachedMultiPicture> multiPictures_;
     AttachedPicture picture_{};
     uint32_t cursorTargetStream_ = 0U;
     bool heldAwake_ = false;
+    std::chrono::milliseconds pictureOwedFor_{1000};
 };
 
 } // namespace satellite::screen

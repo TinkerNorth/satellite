@@ -1,21 +1,21 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "app/cast_session_supervisor.h"
 
-#include "app/screen_service.h"
+#include "app/supervisor_host.h"
 #include "core/cast/cast_feedback.h"
 #include "core/cast/cast_meta_channel.h"
 #include "core/cast/webrtc_sdp.h"
 #include "core/screen/library_index.h"
+#include "net/cast_lane.h"
 
 #include <algorithm>
 #include <array>
-#include <mutex>
 #include <span>
 #include <utility>
 
 namespace satellite::screen {
 
-cast::LaunchAppInfo CastSessionSupervisor::buildLaunchAppInfo(ScreenService& svc,
+cast::LaunchAppInfo CastSessionSupervisor::buildLaunchAppInfo(ICastSupervisorHost& host,
                                                               const FoundApp& entry) const {
     cast::LaunchAppInfo info;
     info.title = entry.name;
@@ -23,7 +23,7 @@ cast::LaunchAppInfo CastSessionSupervisor::buildLaunchAppInfo(ScreenService& svc
     // WEB-CAST-04 / D-65: fetch artwork strictly off screen.state and off onPort(),
     // embedding inline data URL only when <= 35 KiB (safely under Cast 64 KiB cap).
     if (!entry.id.empty() && entry.id != DESKTOP_APP_ID) {
-        const ArtLookupResult art = svc.lookupArt(entry.id, AppArtVariant::Hero, {}, true);
+        const ArtLookupResult art = host.lookupArtOffLock(entry.id, AppArtVariant::Hero);
         if (art.status == ArtLookupStatus::Found && art.file && !art.file->bytes.empty()) {
             const std::string_view mime = sniffImageContentType(art.file->bytes);
             if (!mime.empty()) {
@@ -35,11 +35,11 @@ cast::LaunchAppInfo CastSessionSupervisor::buildLaunchAppInfo(ScreenService& svc
     return info;
 }
 
-void CastSessionSupervisor::dropActiveMedia(ScreenService& svc, bool sendCloseNotify) {
+void CastSessionSupervisor::dropActiveMedia(ICastSupervisorHost& host, bool sendCloseNotify) {
     if (!activeCast_) { return; }
     if (sendCloseNotify && activeCast_->dtls) {
         activeCast_->dtls->shutdown();
-        if (CastLane* lane = svc.lanes_.cast()) {
+        if (CastLane* lane = host.activeCastLane()) {
             std::array<uint8_t, IScreenDtlsTransport::MAX_DATAGRAM_BYTES> out{};
             size_t n = 0U;
             while ((n = activeCast_->dtls->pollOutgoing(out)) > 0U) {
@@ -49,68 +49,60 @@ void CastSessionSupervisor::dropActiveMedia(ScreenService& svc, bool sendCloseNo
                 cell->size = static_cast<uint16_t>(n);
                 lane->dtlsOutbound.publish();
             }
-            svc.lanes_.wakeSender();
+            host.wakeSender();
         }
     }
-    auto& picSup = svc.pictureSupervisor_.get();
-    if (picSup.singlePicture().stream == CAST_ATTACHMENT_ID) { picSup.detachPicture(svc); }
-    if (picSup.multiPictures().contains(CAST_ATTACHMENT_ID)) {
-        // B-7: detach ONLY the Cast attachment; preserve co-watching Native/GameStream viewers!
-        picSup.detachMultiStream(svc, CAST_ATTACHMENT_ID);
-    }
-    auto& audSup = svc.audioSupervisor_.get();
-    if (audSup.hasSubscriber(CAST_ATTACHMENT_ID)) {
-        audSup.removeSubscriber(svc, CAST_ATTACHMENT_ID);
-    }
-    {
-        const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-        svc.lanes_.dropCast();
-    }
+    // B-7: detach ONLY the Cast attachment; preserve co-watching Native/GameStream viewers!
+    host.detachCastFromPipelines();
+    host.dropCastLane();
     activeCast_.reset();
     lastCastFigures_.reset();
 }
 
-void CastSessionSupervisor::onHostScreenRefreshed(ScreenService& svc, const HostScreen& screen,
-                                                  bool ready) {
+void CastSessionSupervisor::onHostScreenRefreshed(ICastSupervisorHost& host,
+                                                  const HostScreen& screen, bool ready) {
     if (!ready || !activeCast_) { return; }
     if (const std::optional<VideoParams> next = cast::pickCastVideo(activeCast_->display, screen)) {
         activeCast_->video = *next;
     } else {
-        svc.failCast(EndReason::EncoderFailed, "the host can no longer encode H.264 for Cast");
-        dropActiveMedia(svc, true);
+        host.onCastFailed(EndReason::EncoderFailed, "the host can no longer encode H.264 for Cast");
+        dropActiveMedia(host, true);
     }
 }
 
-void CastSessionSupervisor::handleOffer(ScreenService& svc, CastRef device,
+void CastSessionSupervisor::handleOffer(ICastSupervisorHost& host, CastRef device,
                                         const cast::OfferedStream& offered) {
-    dropActiveMedia(svc, false);
-    if (!svc.lanes_.running()) { svc.convergeLanes(); }
-    if (!svc.lanes_.running()) {
-        svc.castMediaBridge_->sendLoseStream(device, offered.offer.stream);
+    dropActiveMedia(host, false);
+    if (!host.ensureLanesRunning()) {
+        if (auto* bridge = host.castMediaBridge()) {
+            bridge->sendLoseStream(device, offered.offer.stream);
+        }
         return;
     }
 
-    HostScreen host{};
-    {
-        const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-        host = svc.hostScreen_;
-    }
-    const std::optional<VideoParams> video = cast::pickCastVideo(offered.display, host);
+    const HostScreen screen = host.currentHostScreen();
+    const std::optional<VideoParams> video = cast::pickCastVideo(offered.display, screen);
     if (!video) {
-        svc.note(LogLevel::WARN, "Cast offer declined: host cannot encode H.264");
-        svc.castMediaBridge_->sendLoseStream(device, offered.offer.stream);
+        host.log(LogLevel::WARN, "Cast offer declined: host cannot encode H.264");
+        if (auto* bridge = host.castMediaBridge()) {
+            bridge->sendLoseStream(device, offered.offer.stream);
+        }
         return;
     }
     const std::optional<cast::ParsedSdpOffer> parsed = cast::parseOfferSdp(offered.offer.sdp);
     if (!parsed) {
-        svc.note(LogLevel::WARN, "Cast offer declined: unreadable or incompatible WebRTC SDP");
-        svc.castMediaBridge_->sendLoseStream(device, offered.offer.stream);
+        host.log(LogLevel::WARN, "Cast offer declined: unreadable or incompatible WebRTC SDP");
+        if (auto* bridge = host.castMediaBridge()) {
+            bridge->sendLoseStream(device, offered.offer.stream);
+        }
         return;
     }
-    auto& crypto = svc.crypto();
+    auto& crypto = host.crypto();
     const std::unique_ptr<IScreenDtlsIdentity> id = crypto.generateDtlsIdentity();
     if (!id) {
-        svc.castMediaBridge_->sendLoseStream(device, offered.offer.stream);
+        if (auto* bridge = host.castMediaBridge()) {
+            bridge->sendLoseStream(device, offered.offer.stream);
+        }
         return;
     }
 
@@ -127,21 +119,24 @@ void CastSessionSupervisor::handleOffer(ScreenService& svc, CastRef device,
     answerConfig.cname = cname;
     answerConfig.videoSsrc = videoSsrc;
     answerConfig.audioSsrc = audioSsrc;
-    answerConfig.wantAudio = (offered.audioTrack || offered.sound) &&
-                             svc.soundReason_.load(std::memory_order_seq_cst) == SoundReason::None;
+    answerConfig.wantAudio = (offered.audioTrack || offered.sound) && host.isSoundHealthy();
     answerConfig.enableDataChannel = true;
-    answerConfig.port = svc.lanes_.port();
+    answerConfig.port = host.boundMediaPort();
     answerConfig.candidateIpv4s = {offered.ownAddress != 0U ? offered.ownAddress
                                                             : LOOPBACK_IPV4_NBO};
     const std::optional<cast::BuiltSdpAnswer> built = cast::buildAnswerSdp(*parsed, answerConfig);
     if (!built) {
-        svc.note(LogLevel::WARN, "Cast offer declined: no usable H.264/ICE/DTLS parameters");
-        svc.castMediaBridge_->sendLoseStream(device, offered.offer.stream);
+        host.log(LogLevel::WARN, "Cast offer declined: no usable H.264/ICE/DTLS parameters");
+        if (auto* bridge = host.castMediaBridge()) {
+            bridge->sendLoseStream(device, offered.offer.stream);
+        }
         return;
     }
     auto dtls = crypto.createDtlsServer(*id, built->remoteFingerprint);
     if (!dtls) {
-        svc.castMediaBridge_->sendLoseStream(device, offered.offer.stream);
+        if (auto* bridge = host.castMediaBridge()) {
+            bridge->sendLoseStream(device, offered.offer.stream);
+        }
         return;
     }
 
@@ -172,10 +167,7 @@ void CastSessionSupervisor::handleOffer(ScreenService& svc, CastRef device,
     laneSetup.audioStartSeq = static_cast<uint16_t>(crypto.randomU32() & 0xFFFFU);
     laneSetup.audioStartTs = crypto.randomU32();
 
-    {
-        const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-        svc.lanes_.openCast(laneSetup);
-    }
+    host.openCastLane(laneSetup);
 
     ActiveCastMedia active;
     active.device = device;
@@ -192,14 +184,16 @@ void CastSessionSupervisor::handleOffer(ScreenService& svc, CastRef device,
     activeCast_ = std::move(active);
     lastCastFigures_.reset();
 
-    svc.castMediaBridge_->sendAnswer(device, offered.offer.stream, built->sdp);
+    if (auto* bridge = host.castMediaBridge()) {
+        bridge->sendAnswer(device, offered.offer.stream, built->sdp);
+    }
 }
 
-void CastSessionSupervisor::stepDtls(ScreenService& svc) {
+void CastSessionSupervisor::stepDtls(ICastSupervisorHost& host) {
     if (!activeCast_ || !activeCast_->dtls) { return; }
-    CastLane* lane = svc.lanes_.findCast(activeCast_->laneId);
+    CastLane* lane = host.findCastLane(activeCast_->laneId);
     if (lane == nullptr) {
-        dropActiveMedia(svc, false);
+        dropActiveMedia(host, false);
         return;
     }
 
@@ -215,7 +209,7 @@ void CastSessionSupervisor::stepDtls(ScreenService& svc) {
             lane->dtlsOutbound.publish();
             sentAny = true;
         }
-        if (sentAny) { svc.lanes_.wakeSender(); }
+        if (sentAny) { host.wakeSender(); }
     };
 
     while (const DtlsDatagram* pkt = lane->dtlsInbound.front()) {
@@ -239,20 +233,16 @@ void CastSessionSupervisor::stepDtls(ScreenService& svc) {
     const DtlsTransportState st = activeCast_->dtls->state();
     if (st == DtlsTransportState::Established && !activeCast_->srtpReady) {
         const std::optional<SrtpKeyMaterial>& keys = activeCast_->dtls->srtpKeys();
-        bool installed = false;
-        if (keys) {
-            const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-            installed = svc.lanes_.installCastSrtpKeys(activeCast_->laneId, *keys);
-        }
+        const bool installed = keys && host.installCastSrtpKeys(activeCast_->laneId, *keys);
         if (!installed) {
             const CastRef dev = activeCast_->device;
             const std::string sid = activeCast_->streamId;
-            dropActiveMedia(svc, false);
-            svc.castMediaBridge_->sendLoseStream(dev, sid);
+            dropActiveMedia(host, false);
+            if (auto* bridge = host.castMediaBridge()) { bridge->sendLoseStream(dev, sid); }
             return;
         }
         if (activeCast_->sctpEnabled && !activeCast_->sctp) {
-            auto& crypto = svc.crypto();
+            auto& crypto = host.crypto();
             cast::SctpConfig sctpCfg;
             sctpCfg.localInitiateTag = crypto.randomNonZero32();
             sctpCfg.localInitialTsn = crypto.randomU32();
@@ -317,94 +307,58 @@ void CastSessionSupervisor::stepDtls(ScreenService& svc) {
         lane->lost.load(std::memory_order_acquire)) {
         const CastRef dev = activeCast_->device;
         const std::string sid = activeCast_->streamId;
-        dropActiveMedia(svc, false);
-        svc.castMediaBridge_->sendLoseStream(dev, sid);
+        dropActiveMedia(host, false);
+        if (auto* bridge = host.castMediaBridge()) { bridge->sendLoseStream(dev, sid); }
     }
 }
 
-void CastSessionSupervisor::convergeMedia(ScreenService& svc) {
-    std::optional<CastRef> castToStop;
-    {
-        const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-        if (svc.pendingCastStop_) {
-            castToStop = svc.pendingCastStop_;
-            svc.pendingCastStop_.reset();
-        }
+void CastSessionSupervisor::convergeMedia(ICastSupervisorHost& host) {
+    if (const std::optional<CastRef> castToStop = host.takePendingCastStop()) {
+        invokeOnPort(host, [&] { host.castPort().stop(*castToStop, EndReason::Stopped); });
+        if (activeCast_ && activeCast_->device == *castToStop) { dropActiveMedia(host, true); }
     }
-    if (castToStop) {
-        svc.onPort([&] { svc.ports_.cast.stop(*castToStop, EndReason::Stopped); });
-        if (activeCast_ && activeCast_->device == *castToStop) { dropActiveMedia(svc, true); }
-    }
-    if (!svc.castMediaBridge_) { return; }
-    if (svc.stopping_.load(std::memory_order_seq_cst)) {
-        dropActiveMedia(svc, true);
+    auto* const bridge = host.castMediaBridge();
+    if (bridge == nullptr) { return; }
+    if (host.isStopping()) {
+        dropActiveMedia(host, true);
         return;
     }
-    const std::vector<cast::CastMediaBridge::Command> cmds = svc.castMediaBridge_->takeCommands();
+    const std::vector<cast::CastMediaBridge::Command> cmds = bridge->takeCommands();
     for (const cast::CastMediaBridge::Command& cmd : cmds) {
         switch (cmd.kind) {
         case cast::CastMediaBridge::CommandKind::TakeOffer:
-            handleOffer(svc, cmd.device, cmd.offered);
+            handleOffer(host, cmd.device, cmd.offered);
             break;
         case cast::CastMediaBridge::CommandKind::SetSound:
             if (activeCast_ && activeCast_->device == cmd.device) {
                 activeCast_->soundWanted = cmd.sound;
-                const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-                svc.lanes_.setCastSound(cmd.sound);
+                host.setCastLaneSound(cmd.sound);
             }
             break;
         case cast::CastMediaBridge::CommandKind::Drop:
-            if (activeCast_ && activeCast_->device == cmd.device) { dropActiveMedia(svc, true); }
+            if (activeCast_ && activeCast_->device == cmd.device) { dropActiveMedia(host, true); }
             break;
         }
     }
-    stepDtls(svc);
+    stepDtls(host);
 }
 
-void CastSessionSupervisor::convergeDiscovery(ScreenService& svc) {
-    bool asked = false;
-    CastRef shows = 0U;
-    uint32_t play = 0U;
-    {
-        const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-        asked = std::exchange(svc.castAsked_, false);
-        const StreamEntry* castStream = svc.domain_.findAnyCastStream();
-        shows = castStream != nullptr ? castStream->castRef : 0U;
-        play = svc.castPlay_;
-    }
-    if (!svc.castChanged_.exchange(false, std::memory_order_seq_cst) && !asked) { return; }
-    CastSearch found =
-        svc.onPort([&] { return asked ? svc.ports_.cast.search() : svc.ports_.cast.found(); });
+void CastSessionSupervisor::convergeDiscovery(ICastSupervisorHost& host) {
+    const CastDiscoveryDemand demand = host.takeCastDiscoveryDemand();
+    if (!demand.castChanged && !demand.asked) { return; }
+    CastSearch found = invokeOnPort(
+        host, [&] { return demand.asked ? host.castPort().search() : host.castPort().found(); });
     const std::optional<CastPicture> picture =
-        svc.onPort([&] { return svc.ports_.cast.picture(shows); });
-    bool newlyBlocked = false;
-    {
-        const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-        if (play == svc.castPlay_) {
-            svc.castPicture_ = picture;
-            if (picture && svc.lanes_.hasCast() &&
-                (!lastCastFigures_ || *lastCastFigures_ != picture->figures)) {
-                lastCastFigures_ = picture->figures;
-                const cast::StreamFigures& f = picture->figures;
-                const auto decodeUs =
-                    static_cast<uint32_t>(std::max(0.0, f.decodeMs.value_or(0.0)) * 1000.0);
-                const auto bufferUs =
-                    static_cast<uint32_t>(std::max(0.0, f.bufferMs.value_or(0.0)) * 1000.0);
-                const auto fpsMilli =
-                    static_cast<uint32_t>(std::max(0.0, f.framesPerSecond.value_or(0.0)) * 1000.0);
-                const uint64_t dropped = f.framesDropped.value_or(0U);
-                svc.lanes_.updateCastMetrics(decodeUs, bufferUs, fpsMilli, dropped);
-            }
-        }
-        const StreamEntry* liveCast = svc.domain_.findAnyCastStream();
-        const CastRef inUse = liveCast != nullptr ? liveCast->castRef : 0U;
-        std::erase_if(svc.castKnown_, [inUse](const auto& known) { return known.first != inUse; });
-        for (const CastDevice& device : found.found) { svc.castKnown_[device.ref] = device; }
-        newlyBlocked = found.blocked && !svc.castSearch_.blocked;
-        svc.castSearch_ = std::move(found);
+        invokeOnPort(host, [&] { return host.castPort().picture(demand.activeCastRef); });
+    bool updateMetrics = false;
+    if (picture && (!lastCastFigures_ || *lastCastFigures_ != picture->figures)) {
+        lastCastFigures_ = picture->figures;
+        updateMetrics = true;
     }
+    const bool newlyBlocked =
+        host.applyCastDiscoveryResult(demand.castPlay, std::move(found), picture, updateMetrics);
     if (newlyBlocked) {
-        svc.note(LogLevel::WARN, "Satellite cannot ask the network for Cast devices");
+        host.log(LogLevel::WARN, "Satellite cannot ask the network for Cast devices");
     }
 }
 
