@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
-#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <optional>
@@ -30,16 +29,21 @@ inline UtcDate utcDateFromDays(int64_t days) noexcept {
 
 inline std::optional<int64_t> parseIso8601UtcEpoch(std::string_view text,
                                                    bool requireTime = false) noexcept {
-    auto parseFixed = [](std::string_view s, unsigned& out) noexcept {
-        if (s.empty() || s.front() < '0' || s.front() > '9') return false;
-        const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), out);
-        return ec == std::errc{} && ptr == s.data() + s.size();
+    auto parseFixed = [](std::string_view s, size_t off, size_t len, unsigned& out) noexcept {
+        if (len == 0U || off + len > s.size()) return false;
+        unsigned v = 0;
+        for (size_t i = 0; i < len; ++i) {
+            const char c = s[off + i];
+            if (c < '0' || c > '9') return false;
+            v = v * 10U + static_cast<unsigned>(c - '0');
+        }
+        out = v;
+        return true;
     };
     if (text.size() < 10U || text[4] != '-' || text[7] != '-') return std::nullopt;
     unsigned y = 0, mo = 0, d = 0;
-    if (!parseFixed(std::string_view(text.data(), 4U), y) ||
-        !parseFixed(std::string_view(text.data() + 5U, 2U), mo) ||
-        !parseFixed(std::string_view(text.data() + 8U, 2U), d)) {
+    if (!parseFixed(text, 0U, 4U, y) || !parseFixed(text, 5U, 2U, mo) ||
+        !parseFixed(text, 8U, 2U, d)) {
         return std::nullopt;
     }
     const auto days = civilDaysFromUtc(static_cast<int>(y), mo, d);
@@ -50,10 +54,8 @@ inline std::optional<int64_t> parseIso8601UtcEpoch(std::string_view text,
                          text[13] == ':' && text[16] == ':';
     if (requireTime && (!hasTime || text[10] != 'T')) return std::nullopt;
     if (hasTime) {
-        if (!parseFixed(std::string_view(text.data() + 11U, 2U), h) ||
-            !parseFixed(std::string_view(text.data() + 14U, 2U), mi) ||
-            !parseFixed(std::string_view(text.data() + 17U, 2U), se) || h >= 24U || mi >= 60U ||
-            se > 60U) {
+        if (!parseFixed(text, 11U, 2U, h) || !parseFixed(text, 14U, 2U, mi) ||
+            !parseFixed(text, 17U, 2U, se) || h >= 24U || mi >= 60U || se > 60U) {
             if (requireTime) return std::nullopt;
             h = mi = se = 0;
         }

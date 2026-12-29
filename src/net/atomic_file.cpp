@@ -9,6 +9,7 @@
 #else
 #include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -49,17 +50,47 @@ bool atomicWriteFilePath(const std::filesystem::path& path, std::string_view byt
     }
     return true;
 #else
-    const std::string targetPath = path.string();
-    if (targetPath.find("..") != std::string::npos) return false;
-    const std::string tmpPath = targetPath + ".tmp";
-    if (tmpPath.find("..") != std::string::npos) return false;
+    const std::string baseName = path.filename().string();
+    if (baseName.empty() || baseName == "." || std::strstr(baseName.c_str(), "..") != nullptr ||
+        std::strchr(baseName.c_str(), '/') != nullptr ||
+        std::strchr(baseName.c_str(), '\\') != nullptr) {
+        return false;
+    }
+
+    int dirFd = -1;
+    const std::filesystem::path parent = path.parent_path();
+    if (parent.empty()) {
+        dirFd = ::open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } else {
+        const std::filesystem::path normDir = parent.lexically_normal();
+        for (const auto& part : normDir) {
+            if (part == "..") return false;
+        }
+        std::error_code ec;
+        if (!std::filesystem::is_directory(normDir, ec)) return false;
+        dirFd = ::open(normDir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    }
+    if (dirFd < 0) return false;
+
+    const std::string tmpName = baseName + ".tmp";
+    if (std::strstr(tmpName.c_str(), "..") != nullptr ||
+        std::strchr(tmpName.c_str(), '/') != nullptr ||
+        std::strchr(tmpName.c_str(), '\\') != nullptr) {
+        ::close(dirFd);
+        return false;
+    }
+
     const mode_t mode = ownerOnly ? 0600 : 0644;
-    const int fd =
-        ::open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, mode);
-    if (fd < 0) return false;
+    const int fd = ::openat(dirFd, tmpName.c_str(),
+                            O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, mode);
+    if (fd < 0) {
+        ::close(dirFd);
+        return false;
+    }
     if (::fchmod(fd, mode) != 0) {
         ::close(fd);
-        ::unlink(tmpPath.c_str());
+        (void)::unlinkat(dirFd, tmpName.c_str(), 0);
+        ::close(dirFd);
         return false;
     }
 
@@ -76,19 +107,14 @@ bool atomicWriteFilePath(const std::filesystem::path& path, std::string_view byt
     }
     if (ok) ok = ::fsync(fd) == 0;
     if (::close(fd) != 0) ok = false;
-    if (!ok || ::rename(tmpPath.c_str(), targetPath.c_str()) != 0) {
-        ::unlink(tmpPath.c_str());
+    if (!ok || ::renameat(dirFd, tmpName.c_str(), dirFd, baseName.c_str()) != 0) {
+        (void)::unlinkat(dirFd, tmpName.c_str(), 0);
+        ::close(dirFd);
         return false;
     }
 
-    const std::string parentPath = path.parent_path().string();
-    if (!parentPath.empty() && parentPath.find("..") == std::string::npos) {
-        const int dirFd = ::open(parentPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (dirFd >= 0) {
-            (void)::fsync(dirFd);
-            ::close(dirFd);
-        }
-    }
+    (void)::fsync(dirFd);
+    ::close(dirFd);
     return true;
 #endif
 }

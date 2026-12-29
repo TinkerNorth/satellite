@@ -57,24 +57,28 @@ inline std::string hexEncodeSeparatedUpper(std::span<const uint8_t> data, char s
     return out;
 }
 
-inline std::optional<uint8_t> hexDecodeByte(std::string_view twoChars) noexcept {
-    if (twoChars.size() != 2U) return std::nullopt;
+inline std::optional<uint8_t> hexDecodePair(char hiChar, char loChar) noexcept {
     auto nibble = [](char c) noexcept -> int {
         if (c >= '0' && c <= '9') return c - '0';
         if (c >= 'a' && c <= 'f') return c - 'a' + 10;
         if (c >= 'A' && c <= 'F') return c - 'A' + 10;
         return -1;
     };
-    const int hi = nibble(twoChars[0]);
-    const int lo = nibble(twoChars[1]);
+    const int hi = nibble(hiChar);
+    const int lo = nibble(loChar);
     if (hi < 0 || lo < 0) return std::nullopt;
     return satellite::bits::fromNibbles(static_cast<uint8_t>(hi), static_cast<uint8_t>(lo));
+}
+
+inline std::optional<uint8_t> hexDecodeByte(std::string_view twoChars) noexcept {
+    if (twoChars.size() != 2U) return std::nullopt;
+    return hexDecodePair(twoChars[0], twoChars[1]);
 }
 
 inline bool hexDecode(std::string_view hex, std::span<uint8_t> out) noexcept {
     if (hex.size() != out.size() * 2U) return false;
     for (size_t i = 0; i < out.size(); ++i) {
-        const auto byte = hexDecodeByte(std::string_view(hex.data() + i * 2U, 2U));
+        const auto byte = hexDecodePair(hex[i * 2U], hex[i * 2U + 1U]);
         if (!byte) return false;
         out[i] = *byte;
     }
