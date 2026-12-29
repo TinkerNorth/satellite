@@ -7,6 +7,7 @@
 #include "../src/platform/windows/ui_access.h"
 #include "../src/platform/windows/install_defaults_registry.h"
 #include "../src/platform/windows/crypto.h"
+#include "../src/net/sha256_util.h"
 #include "../src/net/pairing_keys.h"
 #include "../src/platform/windows/autostart_rule.h"
 #include "../src/platform/windows/tray_menu.h"
@@ -425,6 +426,19 @@ static void testAtomicWriteFile() {
 
     DeleteFileA(path.c_str());
     DeleteFileA(tmpPath.c_str());
+
+    TEST("H2: sha256OfFile hashes non-ASCII UTF-16 Windows paths cleanly");
+    const std::filesystem::path unicodeFile =
+        std::filesystem::temp_directory_path() / L"satellite_sha256_Jos\u00e9_\u65e5\u672c.bin";
+    {
+        std::ofstream out(unicodeFile, std::ios::binary | std::ios::trunc);
+        out.write("ota-payload", 11);
+    }
+    std::string fileHex, fileErr;
+    EXPECT(satellite::net::sha256OfFile(unicodeFile, fileHex, fileErr));
+    EXPECT_EQ(fileHex, satellite::net::sha256Hex("ota-payload"));
+    std::error_code ec;
+    std::filesystem::remove(unicodeFile, ec);
 }
 
 static void testResolvePairingSharedKey() {

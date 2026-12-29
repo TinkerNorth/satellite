@@ -47,7 +47,7 @@ SessionService::SessionService(IGamepadPort& backend, IClientPort& client, ILogP
                                KeyDeriver keyDeriver, IAudioCodecFactory* audioCodecs,
                                ProcessBarrierFn processBarrier)
     : backend_(backend), client_(client), log_(log), keyDeriver_(std::move(keyDeriver)),
-      audioCodecs_(audioCodecs), rx_(processBarrier) {
+      randomBytes_(defaultRandomBytes()), audioCodecs_(audioCodecs), rx_(processBarrier) {
     backend_.setRumbleCallback(
         [this](uint32_t serial, const RumbleReport& r) { handleRumbleFromBackend(serial, r); });
     backend_.setLightbarCallback([this](uint32_t serial, uint8_t r, uint8_t g, uint8_t b) {
@@ -350,12 +350,12 @@ SessionService::upsertSession(const std::string& deviceId, const std::string& de
         Connection* conn = nullptr;
         {
             std::lock_guard<TrackedMutex> lk(mtx_);
-            conn = findByDeviceId(deviceId);
-            if (conn == nullptr && !reserveSessionLocked(deviceId, deviceName, mint)) {
-                res.error = UPSERT_ERROR_TOO_MANY_SESSIONS;
+            if (const char* err =
+                    prepareSessionMintLocked(deviceId, deviceName, pairingKey.data(), conn, mint);
+                err != nullptr) {
+                res.error = err;
                 return res;
             }
-            mintSessionKeyLocked(pairingKey.data(), mint);
             const auto onAlloc = [this](uint32_t s) { feedback_.clearHidMotors(s); };
             sess::planSessionPads(conn != nullptr ? *conn : mint.row, desired, backend_, serials_,
                                   onAlloc, change);

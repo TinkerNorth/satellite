@@ -361,8 +361,7 @@ size_t SrtpSession::unprotectRtp(std::span<uint8_t> buf, size_t packetLen) noexc
         bits::storeBe32(rocBytes.data(), est.roc);
         const std::array<uint8_t, cast::SHA1_DIGEST_BYTES> mac =
             rtpAuth_.mac(buf.first(plainLen), rocBytes);
-        if (!cast::constantTimeEqual(std::span(mac).first(cast::SRTP_CM_TAG_BYTES),
-                                     buf.subspan(plainLen, cast::SRTP_CM_TAG_BYTES))) {
+        if (CRYPTO_memcmp(mac.data(), buf.data() + plainLen, cast::SRTP_CM_TAG_BYTES) != 0) {
             return 0;
         }
         const auto iv = cast::buildCmSrtpIv(std::span<const uint8_t, cast::SRTP_CM_SALT_BYTES>(
@@ -566,10 +565,7 @@ size_t SrtpSession::unprotectRtcp(std::span<uint8_t> buf, size_t packetLen) noex
     if (st != nullptr && !st->rtcpReplay.fresh(index31)) return 0;
 
     const std::array<uint8_t, cast::SHA1_DIGEST_BYTES> mac = rtcpAuth_.mac(buf.first(authEnd));
-    if (!cast::constantTimeEqual(std::span(mac).first(cast::SRTP_CM_TAG_BYTES),
-                                 buf.subspan(authEnd, cast::SRTP_CM_TAG_BYTES))) {
-        return 0;
-    }
+    if (CRYPTO_memcmp(mac.data(), buf.data() + authEnd, cast::SRTP_CM_TAG_BYTES) != 0) { return 0; }
 
     if (encrypted) {
         const auto iv = cast::buildCmSrtcpIv(std::span<const uint8_t, cast::SRTP_CM_SALT_BYTES>(

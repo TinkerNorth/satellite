@@ -12,14 +12,11 @@
 namespace satellite::gamestream {
 namespace {
 
-constexpr uint32_t MAX_BACKOFF_SEC = 60U;
 constexpr uint32_t PENDING_SESSION_TTL_SEC = 120U;
 
-uint32_t backoffDurationSec(uint32_t failures) noexcept {
-    if (failures == 0U) { return 0U; }
-    const uint32_t shift = std::min<uint32_t>(failures, 6U);
-    const uint32_t sec = 1U << shift; // 2, 4, 8, 16, 32, 64 -> clamped to 60
-    return std::min<uint32_t>(sec, MAX_BACKOFF_SEC);
+void wipeString(std::string& s) noexcept {
+    if (!s.empty()) OPENSSL_cleanse(s.data(), s.size());
+    s.clear();
 }
 
 bool randomBytes(std::span<uint8_t> out) {
@@ -32,6 +29,24 @@ bool constantTimeEqual(std::span<const uint8_t> a, std::span<const uint8_t> b) n
 }
 
 } // namespace
+
+void GameStreamPairing::PendingSession::wipeSecrets() noexcept {
+    OPENSSL_cleanse(aesKey.data(), aesKey.size());
+    OPENSSL_cleanse(serverSecret.data(), serverSecret.size());
+    OPENSSL_cleanse(serverChallenge.data(), serverChallenge.size());
+    OPENSSL_cleanse(clientExpectedHash.data(), clientExpectedHash.size());
+}
+
+void GameStreamPairing::wipeWindowsAndPendingLocked() noexcept {
+    wipeString(activePin_);
+    wipeString(activeOtpPin_);
+    wipeString(activeOtpPassphrase_);
+    for (auto& [id, sess] : pendingByUniqueId_) {
+        (void)id;
+        sess.wipeSecrets();
+    }
+    pendingByUniqueId_.clear();
+}
 
 GameStreamPairing::GameStreamPairing(GameStreamTrustStore& trustStore, ClockFn clockFn)
     : trustStore_(trustStore),
@@ -67,8 +82,13 @@ bool GameStreamPairing::openPinWindow(std::string pin, uint32_t ttlSec) {
     std::lock_guard<TrackedMutex> lock(mutex_);
     const auto t = now();
     pruneExpiredLocked(t);
+    wipeString(activePin_);
     activePin_ = std::move(pin);
     pinExpiresAt_ = t + std::chrono::seconds(ttlSec);
+    for (auto& [id, sess] : pendingByUniqueId_) {
+        (void)id;
+        sess.wipeSecrets();
+    }
     pendingByUniqueId_.clear();
     return true;
 }
@@ -78,6 +98,8 @@ bool GameStreamPairing::openOtpWindow(std::string otpPin, std::string passphrase
     std::lock_guard<TrackedMutex> lock(mutex_);
     const auto t = now();
     pruneExpiredLocked(t);
+    wipeString(activeOtpPin_);
+    wipeString(activeOtpPassphrase_);
     activeOtpPin_ = std::move(otpPin);
     activeOtpPassphrase_ = std::move(passphrase);
     otpExpiresAt_ = t + std::chrono::seconds(ttlSec);
@@ -86,10 +108,11 @@ bool GameStreamPairing::openOtpWindow(std::string otpPin, std::string passphrase
 
 void GameStreamPairing::closePairingWindows() {
     std::lock_guard<TrackedMutex> lock(mutex_);
-    activePin_.clear();
-    activeOtpPin_.clear();
-    activeOtpPassphrase_.clear();
-    pendingByUniqueId_.clear();
+    wipeWindowsAndPendingLocked();
+    for (auto& [fp, sess] : phase4ReadyByFingerprint_) {
+        (void)fp;
+        sess.wipeSecrets();
+    }
     phase4ReadyByFingerprint_.clear();
 }
 
@@ -105,18 +128,7 @@ bool GameStreamPairing::isOtpWindowOpen() const {
 
 uint32_t GameStreamPairing::checkBackoffLocked(std::string_view clientIp,
                                                std::chrono::steady_clock::time_point t) const {
-    uint32_t waitSec = 0;
-    const auto checkOne = [&](const BackoffState& state) {
-        if (t < state.lockedUntil) {
-            const auto rem =
-                std::chrono::duration_cast<std::chrono::seconds>(state.lockedUntil - t).count();
-            waitSec = std::max<uint32_t>(waitSec, static_cast<uint32_t>(rem > 0 ? rem : 1));
-        }
-    };
-    checkOne(globalBackoff_);
-    const auto it = backoffByIp_.find(std::string(clientIp));
-    if (it != backoffByIp_.end()) { checkOne(it->second); }
-    return waitSec;
+    return static_cast<uint32_t>(backoff_.retryAfterSec(clientIp, t));
 }
 
 uint32_t GameStreamPairing::retryAfterSeconds(std::string_view clientIp) const {
@@ -124,35 +136,28 @@ uint32_t GameStreamPairing::retryAfterSeconds(std::string_view clientIp) const {
     return checkBackoffLocked(clientIp, now());
 }
 
+size_t GameStreamPairing::trackedBackoffIpCount() const {
+    std::lock_guard<TrackedMutex> lock(mutex_);
+    return backoff_.trackedIpCount();
+}
+
 uint32_t GameStreamPairing::recordFailureAndBurnLocked(std::string_view clientIp,
                                                        std::chrono::steady_clock::time_point t) {
     // 1-guess burn: immediately invalidate both active pairing windows and any
     // in-flight unauthenticated pairing sessions.
-    activePin_.clear();
-    activeOtpPin_.clear();
-    activeOtpPassphrase_.clear();
-    pendingByUniqueId_.clear();
-
-    auto& ipState = backoffByIp_[std::string(clientIp)];
-    ++ipState.failures;
-    const uint32_t ipWait = backoffDurationSec(ipState.failures);
-    ipState.lockedUntil = t + std::chrono::seconds(ipWait);
-
-    ++globalBackoff_.failures;
-    const uint32_t globalWait = backoffDurationSec(globalBackoff_.failures);
-    globalBackoff_.lockedUntil = t + std::chrono::seconds(globalWait);
-
-    return std::max(ipWait, globalWait);
+    wipeWindowsAndPendingLocked();
+    return static_cast<uint32_t>(backoff_.recordFailure(clientIp, t));
 }
 
 void GameStreamPairing::pruneExpiredLocked(std::chrono::steady_clock::time_point t) {
-    if (!activePin_.empty() && t >= pinExpiresAt_) { activePin_.clear(); }
+    if (!activePin_.empty() && t >= pinExpiresAt_) { wipeString(activePin_); }
     if (!activeOtpPin_.empty() && t >= otpExpiresAt_) {
-        activeOtpPin_.clear();
-        activeOtpPassphrase_.clear();
+        wipeString(activeOtpPin_);
+        wipeString(activeOtpPassphrase_);
     }
     for (auto it = pendingByUniqueId_.begin(); it != pendingByUniqueId_.end();) {
         if (t >= it->second.expiresAt) {
+            it->second.wipeSecrets();
             it = pendingByUniqueId_.erase(it);
         } else {
             ++it;
@@ -160,6 +165,7 @@ void GameStreamPairing::pruneExpiredLocked(std::chrono::steady_clock::time_point
     }
     for (auto it = phase4ReadyByFingerprint_.begin(); it != phase4ReadyByFingerprint_.end();) {
         if (t >= it->second.expiresAt) {
+            it->second.wipeSecrets();
             it = phase4ReadyByFingerprint_.erase(it);
         } else {
             ++it;
@@ -417,12 +423,12 @@ PairReply GameStreamPairing::handleClientPairingSecret(std::string_view clientIp
     ready.expiresAt = t + std::chrono::seconds(PENDING_SESSION_TTL_SEC);
     const std::string fp = ready.clientCertFingerprint;
     pendingByUniqueId_.erase(it);
-    activePin_.clear();
+    wipeString(activePin_);
+    ready.wipeSecrets();
     phase4ReadyByFingerprint_[fp] = std::move(ready);
 
     // Reset backoff for this IP on successful proof of PIN.
-    backoffByIp_.erase(std::string(clientIp));
-    globalBackoff_.failures = 0;
+    backoff_.recordSuccess(clientIp);
 
     reply.status = PairStatus::Ok;
     reply.paired = true;
@@ -541,10 +547,9 @@ GameStreamPairing::handleApolloOtpPair(std::string_view clientIp, std::string_vi
     }
 
     // Single-use OTP: burn immediately after successful pairing.
-    activeOtpPin_.clear();
-    activeOtpPassphrase_.clear();
-    backoffByIp_.erase(std::string(clientIp));
-    globalBackoff_.failures = 0;
+    wipeString(activeOtpPin_);
+    wipeString(activeOtpPassphrase_);
+    backoff_.recordSuccess(clientIp);
 
     const auto serverId = trustStore_.serverIdentity();
     reply.status = PairStatus::Ok;

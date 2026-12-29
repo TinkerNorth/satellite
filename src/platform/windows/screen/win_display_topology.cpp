@@ -4,6 +4,8 @@
 
 #include "platform/windows/screen/win_display_topology.h"
 
+#include "net/atomic_file.h"
+
 #include "core/hex.h"
 #include "core/screen/display_strategy_policy.h"
 #include "platform/windows/screen/win_display_enum.h"
@@ -120,20 +122,7 @@ bool WindowsDisplayTopologyPort::isPidAlive(uint64_t pid) noexcept {
 
 bool WindowsDisplayTopologyPort::atomicWriteFile(const std::wstring& path,
                                                  const std::string& data) {
-    const std::wstring tmpPath = path + L".tmp";
-    HANDLE f = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0U, nullptr, CREATE_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return false;
-    DWORD written = 0U;
-    const BOOL okW = WriteFile(f, data.data(), static_cast<DWORD>(data.size()), &written, nullptr);
-    const BOOL okF = okW != FALSE ? FlushFileBuffers(f) : FALSE;
-    CloseHandle(f);
-    if (okW == FALSE || written != data.size() || okF == FALSE) {
-        DeleteFileW(tmpPath.c_str());
-        return false;
-    }
-    return MoveFileExW(tmpPath.c_str(), path.c_str(),
-                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+    return satellite::atomicWriteFilePath(std::filesystem::path(path), data, true);
 }
 
 bool WindowsDisplayTopologyPort::readFileToString(const std::wstring& path, std::string& outData) {

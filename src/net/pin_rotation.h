@@ -8,13 +8,13 @@
 #pragma once
 
 #include "core/hex.h"
+#include "core/pairing_backoff.h"
 #include "core/tracked_mutex.h"
 #include "core/types.h"
 
 #include <chrono>
 #include <cstdint>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 // PINs and identity tokens are security-sensitive, so these draw from
@@ -105,10 +105,6 @@ class PinRotation {
 #endif
 
   private:
-    struct IpBackoff {
-        int fails = 0;
-        std::chrono::steady_clock::time_point until{};
-    };
     struct PendingPakeEntry {
         std::string pakeSessionId;
         std::string deviceId;
@@ -120,10 +116,9 @@ class PinRotation {
         std::chrono::steady_clock::time_point expiresAt{};
     };
 
+    void wipeSecretsLocked() noexcept;
     void expireIfDueLocked(std::chrono::steady_clock::time_point now);
     void prunePendingPakeLocked(std::chrono::steady_clock::time_point now);
-    int activeBackoffSecLocked(const std::string& clientIP,
-                               std::chrono::steady_clock::time_point now) const;
     int recordFailureAndBurnLocked(const std::string& clientIP,
                                    std::chrono::steady_clock::time_point now);
     void recordSuccessLocked(const std::string& clientIP,
@@ -140,9 +135,7 @@ class PinRotation {
     std::chrono::steady_clock::time_point windowExpiresAt_{};
     std::chrono::steady_clock::time_point pairedAt_{};
     bool pairedValid_ = false;
-    int globalFails_ = 0;
-    std::chrono::steady_clock::time_point globalBackoffUntil_{};
-    std::unordered_map<std::string, IpBackoff> ipBackoffs_;
+    satellite::PairingBackoffTable backoff_;
     std::vector<PendingPakeEntry> pendingPake_;
 };
 
@@ -170,5 +163,4 @@ bool sodiumInit();
 void generateKeyPair(uint8_t pk[32], uint8_t sk[32]);
 bool computeSharedKey(uint8_t sharedKey[32], const uint8_t clientPk[32], const uint8_t serverSk[32],
                       const uint8_t serverPk[32]);
-uint32_t generateToken();
 // Packet AEAD lives in net/session_crypto.h (shared across platforms).

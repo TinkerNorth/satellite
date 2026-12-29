@@ -11,6 +11,7 @@
 #include "app/screen_service.h"
 #include "core/screen/library_index.h"
 #include "core/session_service.h"
+#include "net/session_crypto.h"
 #include "net/udp_media_socket.h"
 #include "screen_lane_viewer.h"
 #include "test_util.h"
@@ -683,6 +684,7 @@ struct ScreenHostFixture {
                   nullptr, topologyPort, vdisplayPool, std::move(encodePoolFactories)},
                  orOwn(settings), sessions, epoch, log, fastestGfKernel().multiplyAdd, waits,
                  std::move(castMedia)) {
+        sessions.setRandomBytes(fillRandomBytes);
         SessionService::ScreenHost host;
         host.support = [this] { return screen.mediaSupport(); };
         host.allowed = orOwn(settings).allowed;

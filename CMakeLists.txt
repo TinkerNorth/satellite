@@ -411,7 +411,10 @@ else()
     )
 endif()
 
-add_library(satellite_platform_sys STATIC ${SATELLITE_PLATFORM_SYS_SOURCES})
+add_library(satellite_platform_sys STATIC
+    ${SATELLITE_PLATFORM_SYS_SOURCES}
+    src/net/atomic_file.cpp
+)
 target_include_directories(satellite_platform_sys PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 if(WIN32)
     target_compile_definitions(satellite_platform_sys PRIVATE _WIN32_WINNT=0x0A00)
@@ -1399,6 +1402,8 @@ function(satellite_test_target name)
     satellite_test_warnings(${name})
     if(MSVC)
         target_link_options(${name} PRIVATE /DEBUG:FULL /OPT:REF /OPT:ICF)
+    elseif(MINGW)
+        target_link_options(${name} PRIVATE -static)
     endif()
     target_link_libraries(${name} PRIVATE satellite_test_watch
         $<$<NOT:$<BOOL:$<TARGET_PROPERTY:SATELLITE_MEASURES_LOCKS>>>:satellite_test_shared>)
@@ -1545,7 +1550,7 @@ function(satellite_link_sodium name)
         set(scope "${ARGV1}")
     endif()
     if(MINGW)
-        target_include_directories(${name} SYSTEM PRIVATE
+        target_include_directories(${name} SYSTEM ${scope}
             ${CMAKE_CURRENT_SOURCE_DIR}/lib/libsodium/libsodium-win64/include)
         target_link_directories(${name} ${scope}
             ${CMAKE_CURRENT_SOURCE_DIR}/lib/libsodium/libsodium-win64/lib)
@@ -1554,11 +1559,11 @@ function(satellite_link_sodium name)
         find_package(unofficial-sodium CONFIG REQUIRED)
         target_link_libraries(${name} ${scope} unofficial-sodium::sodium)
     elseif(SODIUM_FOUND)
-        target_include_directories(${name} SYSTEM PRIVATE ${SODIUM_INCLUDE_DIRS})
+        target_include_directories(${name} SYSTEM ${scope} ${SODIUM_INCLUDE_DIRS})
         target_link_directories(${name} ${scope} ${SODIUM_LIBRARY_DIRS})
         target_link_libraries(${name} ${scope} ${SODIUM_LIBRARIES})
     elseif(SODIUM_INCLUDE_DIR AND SODIUM_LIBRARY)
-        target_include_directories(${name} SYSTEM PRIVATE ${SODIUM_INCLUDE_DIR})
+        target_include_directories(${name} SYSTEM ${scope} ${SODIUM_INCLUDE_DIR})
         target_link_libraries(${name} ${scope} ${SODIUM_LIBRARY})
     else()
         message(FATAL_ERROR
@@ -2237,6 +2242,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             shell32
             ole32
             advapi32
+            bcrypt
             setupapi
             winmm
             avrt
@@ -3072,6 +3078,7 @@ if(WIN32)
         user32
         shell32
         advapi32
+        bcrypt
         Threads::Threads
     )
     satellite_test_target(test_hidmaestro_helper_client)

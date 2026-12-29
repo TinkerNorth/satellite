@@ -4,13 +4,12 @@
 
 #include "config.h"
 #include "core/github_release.h"
-#include "core/hex.h"
 #include "core/version.h"
 #include "globals.h"
 #include "installer_launch_error.h"
+#include "net/sha256_util.h"
 
 #include <winhttp.h>
-#include <bcrypt.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <wintrust.h>
@@ -27,7 +26,6 @@
 // authoritative source for both toolchains.
 #ifdef _MSC_VER
 #pragma comment(lib, "winhttp.lib")
-#pragma comment(lib, "bcrypt.lib")
 #endif
 
 namespace {
@@ -317,66 +315,8 @@ bool httpGetToFile(const std::wstring& url, const std::wstring& dstPath,
     return true;
 }
 
-void closeAlgorithm(void* alg) {
-    if (alg != nullptr) BCryptCloseAlgorithmProvider(alg, 0);
-}
-
-void destroyHash(void* hash) {
-    if (hash != nullptr) BCryptDestroyHash(hash);
-}
-
-// Feeds the whole file through `hash`, 64 KiB at a time.
-bool hashFile(BCRYPT_HASH_HANDLE hash, const std::wstring& path, std::string& err) {
-    std::ifstream f(fromWide(path), std::ios::binary);
-    if (!f.is_open()) {
-        err = "Cannot open downloaded file for hashing";
-        return false;
-    }
-    std::vector<char> buf(size_t{64} * 1024);
-    while (f.read(buf.data(), buf.size()) || f.gcount() > 0) {
-        const std::streamsize n = f.gcount();
-        if (n <= 0) break;
-        if (BCryptHashData(hash, reinterpret_cast<PUCHAR>(buf.data()), static_cast<ULONG>(n), 0) <
-            0) {
-            err = "BCryptHashData failed";
-            return false;
-        }
-    }
-    return true;
-}
-
 bool sha256OfFile(const std::wstring& path, std::string& hexOut, std::string& err) {
-    BCRYPT_ALG_HANDLE alg = nullptr;
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) {
-        err = "BCryptOpenAlgorithmProvider failed";
-        return false;
-    }
-    const std::unique_ptr<void, void (*)(void*)> closeAlg(alg, closeAlgorithm);
-
-    DWORD hashLen = 0, cb = 0;
-    BCryptGetProperty(alg, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hashLen), sizeof(hashLen),
-                      &cb, 0);
-    if (hashLen == 0) {
-        err = "SHA-256 length probe failed";
-        return false;
-    }
-
-    BCRYPT_HASH_HANDLE hash = nullptr;
-    if (BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) < 0) {
-        err = "BCryptCreateHash failed";
-        return false;
-    }
-    const std::unique_ptr<void, void (*)(void*)> destroy(hash, destroyHash);
-
-    if (!hashFile(hash, path, err)) return false;
-
-    std::vector<unsigned char> digest(hashLen);
-    if (BCryptFinishHash(hash, digest.data(), hashLen, 0) < 0) {
-        err = "BCryptFinishHash failed";
-        return false;
-    }
-    hexOut = hexEncode(digest.data(), digest.size());
-    return true;
+    return satellite::net::sha256OfFile(std::filesystem::path(path), hexOut, err);
 }
 
 // Match SatelliteSetup-*.exe (tolerates the "-unsigned" suffix from CI runs).

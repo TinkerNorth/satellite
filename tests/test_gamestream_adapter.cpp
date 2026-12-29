@@ -19,6 +19,7 @@
 #include "core/session_service.h"
 #include "gamestream/gs_satellite_adapter.h"
 #include "net/net_compat.h"
+#include "net/session_crypto.h"
 #include "net/udp_media_socket.h"
 #include "test_util.h"
 
@@ -520,6 +521,7 @@ int main() {
         QuietClientPort client;
         QuietLogPort log;
         SessionService sessions(gamepad, client, log);
+        sessions.setRandomBytes(fillRandomBytes);
 
         SyntheticPicture picture;
         SyntheticSound sound;

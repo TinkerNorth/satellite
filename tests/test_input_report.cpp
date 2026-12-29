@@ -3,6 +3,7 @@
 // path that hands the frame to the backend, and the extended-buttons table
 // the contract and the code both carry.
 #include "../src/net/inner_dispatch.h"
+#include "../src/net/session_crypto.h"
 #include "../src/core/session_service.h"
 
 #include <algorithm>
@@ -103,6 +104,7 @@ struct OnePadSession {
     SessionUpsertResult opened;
 
     SessionUpsertResult open(int offeredVersion) {
+        svc.setRandomBytes(fillRandomBytes);
         const CryptoKey key = {};
         ControllerDescriptor d;
         d.ctrlIdx = 0;

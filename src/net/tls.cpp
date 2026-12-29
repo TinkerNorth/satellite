@@ -6,10 +6,11 @@
 #include "tls.h"
 #include "config.h" // configPath()
 #include "core/hex.h"
+#include "net/atomic_file.h"
+#include "net/x509_self_signed.h"
 
-#include <openssl/evp.h>
+#include <openssl/crypto.h>
 #include <openssl/pem.h>
-#include <openssl/x509.h>
 
 #include <cstdio>
 #include <filesystem>
@@ -17,34 +18,11 @@
 #include <string_view>
 
 #ifndef _WIN32
-#include "created_file.h" // platform/posix
-
 #include <fcntl.h>
 #include <unistd.h>
 #endif
 
 namespace {
-
-constexpr int CERT_MODE = 0644;
-constexpr int KEY_MODE = 0600; // the private key is the owner's alone
-
-#ifdef _WIN32
-// On Windows the file takes the ACL it inherits from the per-user config
-// directory, so there is no mode to give it.
-FILE* openWrite(const char* path, int /*mode*/) {
-#ifdef _MSC_VER
-    FILE* f = nullptr;
-    return (fopen_s(&f, path, "wb") == 0) ? f : nullptr;
-#else
-    return std::fopen(path, "wb");
-#endif
-}
-#else
-// The file carries `mode` from its creation, before the key is written.
-FILE* openWrite(const char* path, int mode) {
-    return satellite::posix::createFileForWrite(path, static_cast<mode_t>(mode));
-}
-#endif
 
 // The cert/key live in the same directory as the config file.
 std::string certDir() {
@@ -58,56 +36,35 @@ bool fileExists(const std::string& path) {
     return f.good();
 }
 
-// Generate a 2048-bit RSA self-signed certificate valid for 10 years and
-// write the cert + private key as PEM files.
-bool generateSelfSigned(const std::string& certPath, const std::string& keyPath) {
-    EVP_PKEY* pkey = EVP_RSA_gen(2048);
-    if (pkey == nullptr) return false;
+std::string bioToString(BIO* bio) {
+    if (bio == nullptr) return {};
+    char* ptr = nullptr;
+    const long len = BIO_get_mem_data(bio, &ptr);
+    return (ptr != nullptr && len > 0) ? std::string(ptr, static_cast<size_t>(len)) : std::string{};
+}
 
-    X509* x509 = X509_new();
-    if (x509 == nullptr) {
-        EVP_PKEY_free(pkey);
+// Generate a 2048-bit RSA self-signed certificate valid for 10 years and
+// write the cert + private key atomically as PEM files.
+bool generateSelfSigned(const std::string& certPath, const std::string& keyPath) {
+    auto generated = satellite::net::generateSelfSignedX509(
+        satellite::net::SelfSignedKeyKind::Rsa2048, "satellite", 3650L);
+    if (!generated) return false;
+
+    satellite::net::BioHandle certBio(BIO_new(BIO_s_mem()));
+    satellite::net::BioHandle keyBio(BIO_new(BIO_s_mem()));
+    if (!certBio || !keyBio || PEM_write_bio_X509(certBio.get(), generated->cert.get()) != 1 ||
+        PEM_write_bio_PrivateKey(keyBio.get(), generated->key.get(), nullptr, nullptr, 0, nullptr,
+                                 nullptr) != 1) {
         return false;
     }
 
-    bool ok = false;
-    do {
-        ASN1_INTEGER_set(X509_get_serialNumber(x509), 1);
-        X509_set_version(x509, 2); // X.509 v3
-        X509_gmtime_adj(X509_getm_notBefore(x509), 0);
-        X509_gmtime_adj(X509_getm_notAfter(x509), 60L * 60 * 24 * 3650);
-        if (X509_set_pubkey(x509, pkey) != 1) break;
-
-        // A name of its own rather than the certificate's: OpenSSL 4 returns
-        // the subject as const, and 3.x and 4.x both copy a name they are set.
-        X509_NAME* name = X509_NAME_new();
-        if (name == nullptr) break;
-        const bool named = X509_NAME_add_entry_by_txt(
-                               name, "CN", MBSTRING_ASC,
-                               reinterpret_cast<const unsigned char*>("satellite"), -1, -1, 0) == 1;
-        const bool subjectSet = named && X509_set_subject_name(x509, name) == 1;
-        const bool issuerSet = subjectSet && X509_set_issuer_name(x509, name) == 1; // self-signed
-        X509_NAME_free(name);
-        if (!issuerSet) break;
-        if (X509_sign(x509, pkey, EVP_sha256()) == 0) break;
-
-        FILE* cf = openWrite(certPath.c_str(), CERT_MODE);
-        if (cf == nullptr) break;
-        const int cwrote = PEM_write_X509(cf, x509);
-        // A failed close is a write that may not have reached the disk.
-        const bool cclosed = std::fclose(cf) == 0;
-        if (cwrote != 1 || !cclosed) break;
-
-        FILE* kf = openWrite(keyPath.c_str(), KEY_MODE);
-        if (kf == nullptr) break;
-        const int kwrote = PEM_write_PrivateKey(kf, pkey, nullptr, nullptr, 0, nullptr, nullptr);
-        const bool kclosed = std::fclose(kf) == 0;
-        if (kwrote != 1 || !kclosed) break;
-        ok = true;
-    } while (false);
-
-    X509_free(x509);
-    EVP_PKEY_free(pkey);
+    const std::string certPem = bioToString(certBio.get());
+    std::string keyPem = bioToString(keyBio.get());
+    const bool ok =
+        !certPem.empty() && !keyPem.empty() &&
+        satellite::atomicWriteFilePath(std::filesystem::path(certPath), certPem, false) &&
+        satellite::atomicWriteFilePath(std::filesystem::path(keyPath), keyPem, true);
+    if (!keyPem.empty()) OPENSSL_cleanse(keyPem.data(), keyPem.size());
     return ok;
 }
 

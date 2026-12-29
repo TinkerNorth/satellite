@@ -287,6 +287,23 @@ int main() {
             EXPECT(store.findByUuid(artemis.uuid).has_value());
         }
 
+        {
+            TEST("H9b: pairing backoff table caps tracked IPs at 64 under multi-IP flood");
+            FakeClock clock;
+            GameStreamTrustStore store;
+            EXPECT(store.initialize());
+            GameStreamPairing pairing(store, [&] { return clock(); });
+            const auto attacker = makeClient("atk-flood", "Flooder");
+            for (int i = 0; i < 80; ++i) {
+                clock.advanceSec(65);
+                EXPECT(pairing.openPinWindow("7391", 120));
+                const std::string ip = "10.0.1." + std::to_string(i + 1);
+                auto res = runFivePhaseClient(pairing, attacker, ip, "0000");
+                EXPECT(res.status == PairStatus::PinBurned);
+            }
+            EXPECT_EQ(pairing.trackedBackoffIpCount(), size_t{64});
+        }
+
         satellite::test::removeTestDir(tmpDir);
     });
 }

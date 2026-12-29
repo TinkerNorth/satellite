@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "config.h"
 
+#include "net/atomic_file.h"
+
 static std::string narrowPath(const std::wstring& w) {
     int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0,
                                 nullptr, nullptr);
@@ -51,39 +53,8 @@ static std::wstring toWidePath(const std::string& s) {
 }
 
 bool atomicWriteFile(const std::string& path, const std::string& bytes) {
-    std::wstring wpath = toWidePath(path);
-    if (wpath.empty()) return false;
-    std::wstring wtmp = wpath + L".tmp";
-
-    HANDLE h = CreateFileW(wtmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-
-    bool ok = true;
-    size_t off = 0;
-    while (off < bytes.size()) {
-        size_t remaining = bytes.size() - off;
-        DWORD chunk = remaining > 0x10000000u ? 0x10000000u : static_cast<DWORD>(remaining);
-        DWORD wrote = 0;
-        if ((WriteFile(h, bytes.data() + off, chunk, &wrote, nullptr) == 0) || wrote == 0) {
-            ok = false;
-            break;
-        }
-        off += wrote;
-    }
-    if (ok) ok = FlushFileBuffers(h) != 0;
-    CloseHandle(h);
-
-    if (!ok) {
-        DeleteFileW(wtmp.c_str());
-        return false;
-    }
-    if (MoveFileExW(wtmp.c_str(), wpath.c_str(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
-        DeleteFileW(wtmp.c_str());
-        return false;
-    }
-    return true;
+    const std::wstring wpath = toWidePath(path);
+    return !wpath.empty() && satellite::atomicWriteFilePath(std::filesystem::path(wpath), bytes);
 }
 
 // Value name must match the literal Inno Setup writes ({#MyAppName}); keep its

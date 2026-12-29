@@ -166,6 +166,14 @@ static void testAtomicWriteFile() {
     EXPECT(chmod(tmpPath.c_str(), 0666) == 0);
     EXPECT(atomicWriteFile(path, "still owner only"));
     EXPECT_EQ(modeOf(path), 0600U);
+
+    TEST("H3: atomicWriteFile refuses a symlink .tmp (O_NOFOLLOW)");
+    const std::string victim = tmp.path + "/victim.txt";
+    EXPECT(atomicWriteFile(victim, "untouched"));
+    EXPECT(symlink(victim.c_str(), tmpPath.c_str()) == 0);
+    EXPECT(!atomicWriteFile(path, "overwrite-via-link"));
+    EXPECT_EQ(slurp(victim), std::string("untouched"));
+    EXPECT(unlink(tmpPath.c_str()) == 0);
 }
 
 static void testConfigRoundTrip() {

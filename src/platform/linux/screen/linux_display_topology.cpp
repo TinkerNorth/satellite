@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "platform/linux/screen/linux_display_topology.h"
 
+#include "net/atomic_file.h"
+
 #include "core/json.h"
 #include "core/screen/display_strategy_policy.h"
 
@@ -241,45 +243,7 @@ bool atomicWritePosixFile(const std::string& path, std::string_view content) {
     const std::filesystem::path target(path);
     const std::filesystem::path parent = target.parent_path();
     if (!parent.empty()) { std::filesystem::create_directories(parent, ec); }
-
-    const std::string tmpPath = path + ".tmp";
-    if (tmpPath.find("..") != std::string::npos) return false;
-    const int fd =
-        ::open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) return false;
-
-    size_t written = 0U;
-    while (written < content.size()) {
-        const ssize_t n = ::write(fd, content.data() + written, content.size() - written);
-        if (n > 0) {
-            written += static_cast<size_t>(n);
-            continue;
-        }
-        if (n < 0 && errno == EINTR) continue;
-        static_cast<void>(::close(fd));
-        static_cast<void>(::unlink(tmpPath.c_str()));
-        return false;
-    }
-
-    const bool synced = (::fsync(fd) == 0);
-    const bool closed = (::close(fd) == 0);
-    if (!synced || !closed) {
-        static_cast<void>(::unlink(tmpPath.c_str()));
-        return false;
-    }
-    if (::rename(tmpPath.c_str(), path.c_str()) != 0) {
-        static_cast<void>(::unlink(tmpPath.c_str()));
-        return false;
-    }
-
-    if (!parent.empty()) {
-        const int dirFd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (dirFd >= 0) {
-            static_cast<void>(::fsync(dirFd));
-            static_cast<void>(::close(dirFd));
-        }
-    }
-    return true;
+    return satellite::atomicWriteFilePath(target, content, true);
 }
 
 bool readPosixFile(const std::string& path, std::string& outContent) {

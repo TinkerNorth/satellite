@@ -2,8 +2,7 @@
 #include "net/cast_roster.h"
 
 #include "core/hex.h"
-
-#include <openssl/sha.h>
+#include "net/sha256_util.h"
 
 #include <algorithm>
 #include <array>
@@ -20,14 +19,8 @@ constexpr size_t MOST_REMEMBERED = 256; // anybody on the network can make devic
 } // namespace
 
 std::string castTarget(std::string_view machineId, std::string_view deviceId) {
-    std::string text(machineId);
-    text += '\0';
-    text += deviceId;
-    std::array<uint8_t, SHA256_DIGEST_LENGTH> hash{};
-    if (SHA256(reinterpret_cast<const uint8_t*>(text.data()), text.size(), hash.data()) ==
-        nullptr) {
-        return {};
-    }
+    const std::array<std::string_view, 3> chunks = {machineId, std::string_view("\0", 1), deviceId};
+    const auto hash = net::sha256Chunks(chunks);
     return "cast:" + hexEncode(hash.data(), TARGET_BYTES);
 }
 

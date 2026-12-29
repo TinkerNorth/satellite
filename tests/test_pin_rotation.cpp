@@ -117,14 +117,6 @@ static void testKeyExchange() {
     EXPECT(!computeSharedKey(out, zeroPk, serverSk, serverPk));
 }
 
-static void testGenerateToken() {
-    TEST("generateToken: never the reserved zero");
-    for (int i = 0; i < 64; i++) EXPECT(generateToken() != 0U);
-
-    TEST("generateToken: draws fresh values");
-    EXPECT(generateToken() != generateToken() || generateToken() != generateToken());
-}
-
 // ---- PIN rotation semantics (ported from the macOS platform suite so the
 // shared TU carries the coverage on every lane) ------------------------------
 
@@ -326,7 +318,6 @@ int main() {
         testEachRotationOwnsItsState();
         testHexDecoder();
         testKeyExchange();
-        testGenerateToken();
         testPinSnapshotInitial();
         testPinRotationKeepsPrevious();
         testPinStaleRotationDropsPrevious();

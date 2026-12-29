@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "platform/windows/screen/win_virtual_audio.h"
 
+#include "net/atomic_file.h"
+
 #include "core/json.h"
 
 #include <algorithm>
@@ -355,23 +357,8 @@ bool WinVirtualAudioManager::writeJournalAtomic(const AudioStateJournal& journal
                                                 const std::wstring& pathOverride) {
     const ScopedAudioJournalLock lock;
     const std::wstring path = pathOverride.empty() ? journalPath() : pathOverride;
-    const std::wstring tmp = path + L".tmp";
     const std::string data = serializeAudioStateJournal(journal);
-
-    HANDLE file = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    DWORD written = 0;
-    const BOOL ok =
-        WriteFile(file, data.data(), static_cast<DWORD>(data.size()), &written, nullptr);
-    const BOOL flushed = (ok != FALSE) ? FlushFileBuffers(file) : FALSE;
-    CloseHandle(file);
-    if (ok == FALSE || flushed == FALSE || written != static_cast<DWORD>(data.size())) {
-        DeleteFileW(tmp.c_str());
-        return false;
-    }
-    return MoveFileExW(tmp.c_str(), path.c_str(),
-                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+    return satellite::atomicWriteFilePath(std::filesystem::path(path), data, true);
 }
 
 bool WinVirtualAudioManager::readJournal(AudioStateJournal& out, const std::wstring& pathOverride) {

@@ -17,6 +17,7 @@
 #include "core/ipv4_util.h"
 #include "core/screen/gf_kernel.h"
 #include "core/session_service.h"
+#include "core/sha256_provider.h"
 #include "core/update_service.h"
 #include "gamestream/gs_satellite_adapter.h"
 #include "globals.h"
@@ -27,6 +28,7 @@
 #include "net/pin_rotation.h"
 #include "net/receiver.h"
 #include "net/session_crypto.h"
+#include "net/sha256_util.h"
 #include "net/tls.h"
 #include "net/webserver.h"
 #include "updater_adapter.h"
@@ -130,6 +132,8 @@ struct RuntimeHost::Impl {
               satellite::crash::CrashControl{&satellite::crash::active,
                                              &satellite::crash::setEnabled},
           } {
+        satellite::setSha256Provider(&satellite::net::sha256Chunks);
+        sessions.setRandomBytes(fillRandomBytes);
         sessions.setKeyDeriverEx(deriveSessionKeyEx);
         sessions.setAudioPolicy(audioPolicyFromConfig);
         sessions.setMousePolicy(mouseControlAllowedFromConfig);

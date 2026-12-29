@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "controller_db_adapter.h"
 
-#include "core/hex.h"
-
-#include <sodium.h>
+#include "net/sha256_util.h"
 
 #include <chrono>
 #include <cstdio>
@@ -98,9 +96,7 @@ DbFetchResponse ControllerDbAdapter::fetch(const std::string& url, const std::st
 }
 
 std::string ControllerDbAdapter::sha256Hex(const std::string& bytes) {
-    unsigned char digest[crypto_hash_sha256_BYTES];
-    crypto_hash_sha256(digest, reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size());
-    return hexEncode(digest, sizeof(digest));
+    return satellite::net::sha256Hex(bytes);
 }
 
 bool ControllerDbAdapter::readBundled(ControllerDbFiles& out) {

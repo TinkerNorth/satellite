@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "core/screen/vdisplay_mode_policy.h"
+#include "net/sha256_util.h"
 #include "test_util.h"
 
 #include <set>
@@ -106,6 +107,7 @@ void testModeNegotiationAndClamping() {
 
 void testDeterministicClientIdentity() {
     TEST("per-client identity slot and serial are deterministic, non-zero, and bounded");
+    satellite::setSha256Provider(&satellite::net::sha256Chunks);
     const uint8_t slotA = deriveClientIdentitySlot("machine-alpha", "dish-phone-1");
     const uint8_t slotA2 = deriveClientIdentitySlot("machine-alpha", "dish-phone-1");
     EXPECT_EQ(slotA, slotA2);
@@ -115,6 +117,12 @@ void testDeterministicClientIdentity() {
     const uint32_t serialB = deriveClientDisplaySerial("machine-alpha", "dish-tv-2");
     EXPECT(serialA != 0U && serialB != 0U);
     EXPECT(serialA != serialB);
+    // Exact SHA-256("machine-alpha\0dish-phone-1")[0..3] stability pin.
+    const auto exact = satellite::net::sha256Chunks(
+        {{"machine-alpha", std::string_view("\0", 1), "dish-phone-1"}});
+    const uint32_t expectedWord = (uint32_t{exact[0]} << 24U) | (uint32_t{exact[1]} << 16U) |
+                                  (uint32_t{exact[2]} << 8U) | uint32_t{exact[3]};
+    EXPECT_EQ(serialA, expectedWord != 0U ? expectedWord : 1U);
 
     EXPECT_EQ(vdisplayEdidSerial(slotA), 0x53415400U | slotA);
     EXPECT_EQ(vdisplayEdidProductId(slotA), static_cast<uint16_t>(0x5600U | slotA));

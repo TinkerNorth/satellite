@@ -10,6 +10,9 @@
 #include <cstdint>
 #include <string>
 
+// CSPRNG bytes backed by libsodium's randombytes_buf (injected into SessionService).
+void fillRandomBytes(uint8_t* dst, size_t len) noexcept;
+
 // sessionKey = HKDF-SHA256(ikm = pairingKey, salt = sessionSalt,
 //                          info = "satellite-session-v1" || token(4 BE)).
 // RFC 5869 extract-then-expand, single 32-byte output block. Both ends derive

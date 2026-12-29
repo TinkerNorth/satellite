@@ -24,22 +24,11 @@ namespace {
 
 constexpr int PIN_PAIRED_HOLD_SEC = 5;
 constexpr auto PIN_WINDOW_DURATION = std::chrono::seconds(PinRotation::WINDOW_DURATION_SEC);
-constexpr std::array<int, 6> BACKOFF_SCHEDULE_SEC = {2, 4, 8, 16, 32, 60};
-constexpr size_t MAX_TRACKED_BACKOFF_IPS = 64;
 constexpr const char* PAKE_SUITE_V7 = "spake2plus-x25519";
 
-int backoffSecondsForFails(int fails) noexcept {
-    if (fails <= 0) return 0;
-    const size_t idx =
-        std::min<size_t>(static_cast<size_t>(fails - 1), BACKOFF_SCHEDULE_SEC.size() - 1);
-    return BACKOFF_SCHEDULE_SEC[idx];
-}
-
-int ceilSecondsRemaining(std::chrono::steady_clock::time_point until,
-                         std::chrono::steady_clock::time_point now) noexcept {
-    if (now >= until) return 0;
-    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(until - now).count();
-    return static_cast<int>((ms + 999) / 1000);
+void wipeString(std::string& s) noexcept {
+    if (!s.empty()) sodium_memzero(s.data(), s.size());
+    s.clear();
 }
 
 // Constant-time compare so timing cannot leak how many leading characters matched.
@@ -123,7 +112,9 @@ std::string randomHex(int bytes) {
     if (bytes <= 0) return {};
     std::vector<uint8_t> raw(static_cast<size_t>(bytes));
     randombytes_buf(raw.data(), raw.size());
-    return hexEncode(raw.data(), raw.size());
+    std::string out = hexEncode(raw.data(), raw.size());
+    sodium_memzero(raw.data(), raw.size());
+    return out;
 }
 
 std::string randomDigits(int n) {
@@ -133,33 +124,35 @@ std::string randomDigits(int n) {
     return out;
 }
 
+void PinRotation::wipeSecretsLocked() noexcept {
+    wipeString(current_);
+    wipeString(qrSecret_);
+    for (PendingPakeEntry& e : pendingPake_) {
+        wipeString(e.expectedConfirmClientHex);
+        wipeString(e.sharedKeyHex);
+    }
+    pendingPake_.clear();
+}
+
 void PinRotation::expireIfDueLocked(std::chrono::steady_clock::time_point now) {
     if (windowOpen_ && now >= windowExpiresAt_) {
         windowOpen_ = false;
-        current_.clear();
-        qrSecret_.clear();
-        pendingPake_.clear();
+        wipeSecretsLocked();
     }
     prunePendingPakeLocked(now);
 }
 
 void PinRotation::prunePendingPakeLocked(std::chrono::steady_clock::time_point now) {
+    for (PendingPakeEntry& e : pendingPake_) {
+        if (now >= e.expiresAt) {
+            wipeString(e.expectedConfirmClientHex);
+            wipeString(e.sharedKeyHex);
+        }
+    }
     pendingPake_.erase(
         std::remove_if(pendingPake_.begin(), pendingPake_.end(),
                        [now](const PendingPakeEntry& e) { return now >= e.expiresAt; }),
         pendingPake_.end());
-}
-
-int PinRotation::activeBackoffSecLocked(const std::string& clientIP,
-                                        std::chrono::steady_clock::time_point now) const {
-    int waitSec = ceilSecondsRemaining(globalBackoffUntil_, now);
-    if (!clientIP.empty()) {
-        const auto it = ipBackoffs_.find(clientIP);
-        if (it != ipBackoffs_.end()) {
-            waitSec = std::max(waitSec, ceilSecondsRemaining(it->second.until, now));
-        }
-    }
-    return waitSec;
 }
 
 int PinRotation::recordFailureAndBurnLocked(const std::string& clientIP,
@@ -168,56 +161,30 @@ int PinRotation::recordFailureAndBurnLocked(const std::string& clientIP,
     // pending SPAKE2+ handshake sessions tied to it.
     windowOpen_ = false;
     burned_ = true;
-    current_.clear();
-    qrSecret_.clear();
-    pendingPake_.clear();
-
-    globalFails_++;
-    const int globalSec = backoffSecondsForFails(globalFails_);
-    const auto globalUntil = now + std::chrono::seconds(globalSec);
-    if (globalUntil > globalBackoffUntil_) globalBackoffUntil_ = globalUntil;
-
-    int effectiveSec = globalSec;
-    if (!clientIP.empty()) {
-        if (ipBackoffs_.size() >= MAX_TRACKED_BACKOFF_IPS && !ipBackoffs_.contains(clientIP)) {
-            auto oldest = ipBackoffs_.begin();
-            for (auto it = ipBackoffs_.begin(); it != ipBackoffs_.end(); ++it) {
-                if (it->second.until < oldest->second.until) oldest = it;
-            }
-            ipBackoffs_.erase(oldest);
-        }
-        IpBackoff& entry = ipBackoffs_[clientIP];
-        entry.fails++;
-        const int ipSec = backoffSecondsForFails(entry.fails);
-        entry.until = now + std::chrono::seconds(ipSec);
-        effectiveSec = std::max(effectiveSec, ipSec);
-    }
-    return effectiveSec;
+    wipeSecretsLocked();
+    return backoff_.recordFailure(clientIP, now);
 }
 
 void PinRotation::recordSuccessLocked(const std::string& clientIP,
                                       std::chrono::steady_clock::time_point now) {
     windowOpen_ = false;
     burned_ = false;
-    current_.clear();
-    qrSecret_.clear();
-    pendingPake_.clear();
+    wipeSecretsLocked();
     pairedAt_ = now;
     pairedValid_ = true;
-    globalFails_ = 0;
-    globalBackoffUntil_ = {};
-    if (!clientIP.empty()) ipBackoffs_.erase(clientIP);
+    backoff_.recordSuccess(clientIP);
 }
 
 PinSnapshot PinRotation::buildSnapshotLocked(std::chrono::steady_clock::time_point now) const {
     PinSnapshot s;
     s.windowOpen = windowOpen_;
     s.pinDigits = pinDigits_;
-    s.retryAfterSec = ceilSecondsRemaining(globalBackoffUntil_, now);
+    s.retryAfterSec = backoff_.globalRetryAfterSec(now);
     if (windowOpen_) {
         s.currentPin = current_;
         s.qrSecret = qrSecret_;
-        s.secondsRemaining = ceilSecondsRemaining(windowExpiresAt_, now);
+        s.secondsRemaining =
+            satellite::PairingBackoffTable::ceilSecondsRemaining(windowExpiresAt_, now);
         s.state = PinState::PinActive;
         return s;
     }
@@ -236,10 +203,10 @@ PinSnapshot PinRotation::buildSnapshotLocked(std::chrono::steady_clock::time_poi
 PinSnapshot PinRotation::openWindow(int digits) {
     std::lock_guard<TrackedMutex> lk(mtx_);
     const auto now = std::chrono::steady_clock::now();
+    wipeSecretsLocked();
     pinDigits_ = (digits == 6) ? 6 : 4;
     current_ = randomDigits(pinDigits_);
     qrSecret_ = randomHex(QR_SECRET_BYTES);
-    pendingPake_.clear();
     windowOpen_ = true;
     burned_ = false;
     windowExpiresAt_ = now + PIN_WINDOW_DURATION;
@@ -249,9 +216,7 @@ PinSnapshot PinRotation::openWindow(int digits) {
 void PinRotation::closeWindow() {
     std::lock_guard<TrackedMutex> lk(mtx_);
     windowOpen_ = false;
-    current_.clear();
-    qrSecret_.clear();
-    pendingPake_.clear();
+    wipeSecretsLocked();
 }
 
 bool PinRotation::isWindowOpen() {
@@ -265,7 +230,7 @@ PinVerifyResult PinRotation::verifyPin(const std::string& pin, const std::string
     const auto now = std::chrono::steady_clock::now();
     expireIfDueLocked(now);
 
-    const int waitSec = activeBackoffSecLocked(clientIP, now);
+    const int waitSec = backoff_.retryAfterSec(clientIP, now);
     if (waitSec > 0) return {PinVerifyStatus::Backoff, waitSec};
     if (!windowOpen_) return {PinVerifyStatus::WindowClosed, 0};
 
@@ -283,7 +248,7 @@ PinVerifyResult PinRotation::verifyQrSecret(const std::string& qrSecretHex,
     const auto now = std::chrono::steady_clock::now();
     expireIfDueLocked(now);
 
-    const int waitSec = activeBackoffSecLocked(clientIP, now);
+    const int waitSec = backoff_.retryAfterSec(clientIP, now);
     if (waitSec > 0) return {PinVerifyStatus::Backoff, waitSec};
     if (!windowOpen_) return {PinVerifyStatus::WindowClosed, 0};
 
@@ -305,7 +270,7 @@ PinVerifyResult PinRotation::beginPake(const std::string& suite, const std::stri
     const auto now = std::chrono::steady_clock::now();
     expireIfDueLocked(now);
 
-    const int waitSec = activeBackoffSecLocked(clientIP, now);
+    const int waitSec = backoff_.retryAfterSec(clientIP, now);
     if (waitSec > 0) return {PinVerifyStatus::Backoff, waitSec};
     if (!windowOpen_) return {PinVerifyStatus::WindowClosed, 0};
     if (suite != PAKE_SUITE_V7) {
@@ -351,7 +316,7 @@ PinVerifyResult PinRotation::confirmPake(const std::string& suite, const std::st
     const auto now = std::chrono::steady_clock::now();
     expireIfDueLocked(now);
 
-    const int waitSec = activeBackoffSecLocked(clientIP, now);
+    const int waitSec = backoff_.retryAfterSec(clientIP, now);
     if (waitSec > 0) return {PinVerifyStatus::Backoff, waitSec};
     if (!windowOpen_) return {PinVerifyStatus::WindowClosed, 0};
 
@@ -372,7 +337,9 @@ PinVerifyResult PinRotation::confirmPake(const std::string& suite, const std::st
                          entry.deviceId == deviceId && entry.clientIP == clientIP &&
                          entry.channelBinding == channelBinding &&
                          constantTimeEqual(confirmClientHex, entry.expectedConfirmClientHex);
+    wipeString(entry.expectedConfirmClientHex);
     if (!matched) {
+        wipeString(entry.sharedKeyHex);
         const int retryAfter = recordFailureAndBurnLocked(clientIP, now);
         return {PinVerifyStatus::PinBurned, retryAfter};
     }
@@ -392,11 +359,7 @@ void PinRotation::backdateClockForTest(int seconds) {
     const auto delta = std::chrono::seconds(seconds);
     windowExpiresAt_ -= delta;
     pairedAt_ -= delta;
-    globalBackoffUntil_ -= delta;
-    for (auto& [ip, entry] : ipBackoffs_) {
-        (void)ip;
-        entry.until -= delta;
-    }
+    backoff_.backdate(delta);
     for (PendingPakeEntry& pending : pendingPake_) pending.expiresAt -= delta;
 }
 #endif
@@ -584,15 +547,12 @@ void generateKeyPair(uint8_t pk[32], uint8_t sk[32]) { crypto_kx_keypair(pk, sk)
 bool computeSharedKey(uint8_t sharedKey[32], const uint8_t clientPk[32], const uint8_t serverSk[32],
                       const uint8_t serverPk[32]) {
     uint8_t rx[32], tx[32];
-    if (crypto_kx_server_session_keys(rx, tx, serverPk, serverSk, clientPk) != 0) return false;
-    // Symmetric: both directions key off rx, so the client's tx matches.
-    memcpy(sharedKey, rx, 32);
-    return true;
-}
-
-uint32_t generateToken() {
-    uint32_t token = 0;
-    randombytes_buf(&token, sizeof(token));
-    while (token == 0) randombytes_buf(&token, sizeof(token)); // 0 is reserved for "no token"
-    return token;
+    const int rc = crypto_kx_server_session_keys(rx, tx, serverPk, serverSk, clientPk);
+    if (rc == 0) {
+        // Symmetric: both directions key off rx, so the client's tx matches.
+        std::memcpy(sharedKey, rx, 32);
+    }
+    sodium_memzero(rx, sizeof(rx));
+    sodium_memzero(tx, sizeof(tx));
+    return rc == 0;
 }

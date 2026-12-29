@@ -9,6 +9,7 @@
 #include "driver_pins.h"
 #include "hidmaestro_report.h"
 
+#include <bcrypt.h>
 #include <shellapi.h>
 #include <winsvc.h>
 
@@ -17,7 +18,6 @@
 #include <utility>
 #include <fstream>
 #include <memory>
-#include <random>
 #include <vector>
 
 namespace satellite {
@@ -138,13 +138,19 @@ std::string readFileBytes(const std::wstring& path) {
     return {(std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()};
 }
 
+void fillOsRandomBytes(uint8_t* dst, size_t len) {
+    if (BCryptGenRandom(nullptr, dst, static_cast<ULONG>(len), BCRYPT_USE_SYSTEM_PREFERRED_RNG) <
+        0) {
+        std::abort();
+    }
+}
+
 std::wstring makeInstallResultTempPath() {
     wchar_t tempDir[MAX_PATH];
     const DWORD n = GetTempPathW(MAX_PATH, tempDir);
     if (n == 0 || n >= MAX_PATH) return L"";
-    std::random_device rd;
     uint8_t randBytes[8];
-    for (uint8_t& b : randBytes) b = static_cast<uint8_t>(rd());
+    fillOsRandomBytes(randBytes, sizeof(randBytes));
     const std::string token = hexEncode(randBytes, sizeof(randBytes));
     const std::wstring wideToken(token.begin(), token.end());
     return std::wstring(tempDir, n) + L"satellite-hm-install-" +
@@ -830,9 +836,8 @@ constexpr size_t kPipeTokenBytes = 16;
 // Unguessable per-session pipe name; the connecting client's PID is verified
 // against the process we spawned before any request is sent.
 std::wstring freshPipeName() {
-    std::random_device rd;
     uint8_t tokenBytes[kPipeTokenBytes];
-    for (uint8_t& byte : tokenBytes) byte = static_cast<uint8_t>(rd());
+    fillOsRandomBytes(tokenBytes, sizeof(tokenBytes));
     const std::string token = hexEncode(tokenBytes, sizeof(tokenBytes));
     const std::wstring wideToken(token.begin(), token.end());
     return L"\\\\.\\pipe\\satellite-hm-" + std::to_wstring(GetCurrentProcessId()) + L"-" +

@@ -2,6 +2,7 @@
 #include "media_crypto.h"
 
 #include "core/bits.h"
+#include "net/hkdf_sha256.h"
 
 #include <algorithm>
 #include <memory>
@@ -22,18 +23,6 @@ static_assert(MEDIA_TAG_BYTES == crypto_aead_chacha20poly1305_ietf_ABYTES);
 static_assert(MEDIA_TAG_BYTES == crypto_aead_aes256gcm_ABYTES);
 static_assert(CRYPTO_KEY_SIZE == crypto_aead_aes256gcm_KEYBYTES);
 
-using Mac = std::array<uint8_t, crypto_auth_hmacsha256_BYTES>;
-
-Mac hmacSha256(std::span<const uint8_t> key, std::span<const uint8_t> message) noexcept {
-    Mac out;
-    crypto_auth_hmacsha256_state state;
-    crypto_auth_hmacsha256_init(&state, key.data(), key.size());
-    crypto_auth_hmacsha256_update(&state, message.data(), message.size());
-    crypto_auth_hmacsha256_final(&state, out.data());
-    sodium_memzero(&state, sizeof(state));
-    return out;
-}
-
 std::array<uint8_t, NONCE_BYTES> nonceOf(uint64_t packetNumber) noexcept {
     std::array<uint8_t, NONCE_BYTES> nonce{};
     bits::storeBe64(nonce.data() + 4, packetNumber);
@@ -50,21 +39,16 @@ MediaKeyBytes deriveMediaKey(std::span<const uint8_t, CRYPTO_KEY_SIZE> pairingKe
                              std::span<const uint8_t, STREAM_SALT_BYTES> streamSalt,
                              std::span<const uint8_t, VIEWER_SALT_BYTES> viewerSalt,
                              MediaDirection direction, uint32_t streamId) noexcept {
-    // RFC 5869 with one 32-byte output block: OKM = HMAC(HMAC(salt, ikm), info || 0x01).
-    std::array<uint8_t, MEDIA_KEY_LABEL.size() + 1 + 4 + 1> info{};
+    std::array<uint8_t, MEDIA_KEY_LABEL.size() + 1 + 4> info{};
     std::copy(MEDIA_KEY_LABEL.begin(), MEDIA_KEY_LABEL.end(), info.begin());
     info[MEDIA_KEY_LABEL.size()] = static_cast<uint8_t>(direction);
     bits::storeBe32(info.data() + MEDIA_KEY_LABEL.size() + 1, streamId);
-    info.back() = 0x01;
 
     std::array<uint8_t, STREAM_SALT_BYTES + VIEWER_SALT_BYTES> salt{};
     std::copy(streamSalt.begin(), streamSalt.end(), salt.begin());
     std::copy(viewerSalt.begin(), viewerSalt.end(), salt.begin() + STREAM_SALT_BYTES);
-    Mac prk = hmacSha256(salt, pairingKey);
+    const MediaKeyBytes okm = net::hkdfSha256SingleBlock(salt, pairingKey, info);
     sodium_memzero(salt.data(), salt.size());
-    const Mac okm = hmacSha256(prk, info);
-    sodium_memzero(prk.data(), prk.size());
-    static_assert(std::is_same_v<Mac, MediaKeyBytes>, "one HKDF block fills the key");
     return okm;
 }
 

@@ -5,6 +5,7 @@
 #include "core/checked_io.h"
 #include "core/screen/app_table.h"
 #include "core/screen/vdisplay_mode_policy.h"
+#include "net/sha256_util.h"
 
 #include <algorithm>
 #include <chrono>
@@ -552,7 +553,8 @@ GameStreamSatelliteAdapter::buildExternalRequestLocked(const LaunchRequest& laun
                                                        const std::string& resolvedAppId) const {
     screen::ExternalMediaRequest req;
     req.appId = resolvedAppId;
-    req.clientIdentitySlot = screen::deriveClientIdentitySlot("gamestream", launch.clientUuid);
+    req.clientIdentitySlot =
+        screen::deriveClientIdentitySlot("gamestream", launch.clientUuid, &net::sha256Chunks);
     req.matchClientMode = true;
 
     const bool allowDouble = allowDoubleRefresh_.load(std::memory_order_acquire);

@@ -155,9 +155,16 @@ Sha1Digest hmacSha1(std::span<const uint8_t> key, std::span<const uint8_t> data)
 
 bool constantTimeEqual(std::span<const uint8_t> a, std::span<const uint8_t> b) noexcept {
     if (a.size() != b.size()) return false;
-    uint32_t diff = 0;
-    for (size_t i = 0; i < a.size(); ++i) { diff |= bits::u32(a[i]) ^ bits::u32(b[i]); }
-    return diff == 0U;
+    volatile uint32_t diff = 0U;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const uint32_t x = bits::u32(a[i]) ^ bits::u32(b[i]);
+        diff = diff | x;
+    }
+    uint32_t result = diff;
+#if defined(__GNUC__) || defined(__clang__)
+    asm volatile("" : "+r"(result));
+#endif
+    return result == 0U;
 }
 
 uint32_t crc32(std::span<const uint8_t> data) noexcept {
