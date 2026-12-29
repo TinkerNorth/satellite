@@ -941,114 +941,128 @@ DomainPatchStreamOutcome ScreenDomain::cmdPatchStream(DeviceRef caller, DeviceRo
         return out;
     }
 
-    uint8_t fastPath = 1U;
-    bool structuralChange = false;
-    bool audioRouteChanged = false;
-    bool rateTuningChanged = false;
+    // Step 1: Compute & validate candidate state BEFORE mutating `it` or `displays_`
+    // so 422 NothingPlayable / 404 UnknownDisplay leaves state 100% atomic (B-6).
     const StreamParams prevParams = it->params;
     const bool prevHasAudio = it->hasAudio;
     const AudioRouteMode prevAudioRoute = it->audioRoute;
+    const AudioSourceKind prevAudioSource = it->audioSource;
+    const uint32_t prevAudioTargetPid = it->audioTargetPid;
+    const SoundStrategy prevSoundStrategy = it->soundStrategy;
+    const std::string prevDispId = it->displaySourceId;
+    const bool prevIsVirt = (it->displayKind == DisplaySourceKind::Virtual) ||
+                            useVirtualEnvelopeFor(it->quickSettings.displayStrategy);
 
-    if (patch.audioRoute.has_value() && *patch.audioRoute != it->audioRoute) {
-        it->audioRoute = *patch.audioRoute;
-        const bool wantAud = it->transport == StreamTransport::CastWebRtc
-                                 ? castAudioEnabledForRoute(*patch.audioRoute)
-                                 : wantsAudioFromRoute(*patch.audioRoute);
-        if (wantAud && caps_.hostSoundAvailable) soundFailed_ = false;
-        it->hasAudio = wantAud && soundPlays();
-        audioRouteChanged = true;
-        structuralChange = true;
-    }
-    if (patch.audioSource.has_value() && *patch.audioSource != it->audioSource) {
-        it->audioSource = *patch.audioSource;
-        fastPath = std::max<uint8_t>(fastPath, 2U);
-        structuralChange = true;
-    }
-    if (patch.audioTargetPid.has_value() && *patch.audioTargetPid != it->audioTargetPid) {
-        it->audioTargetPid = *patch.audioTargetPid;
-        fastPath = std::max<uint8_t>(fastPath, 2U);
-        structuralChange = true;
-    }
-    if (patch.soundStrategy.has_value() && *patch.soundStrategy != it->soundStrategy) {
-        it->soundStrategy = *patch.soundStrategy;
-        fastPath = std::max<uint8_t>(fastPath, 2U);
-        structuralChange = true;
-    }
+    const AudioRouteMode nextAudioRoute = patch.audioRoute.value_or(it->audioRoute);
+    const bool audioRouteChanged = nextAudioRoute != prevAudioRoute;
+    const bool wantAud = it->transport == StreamTransport::CastWebRtc
+                             ? castAudioEnabledForRoute(nextAudioRoute)
+                             : wantsAudioFromRoute(nextAudioRoute);
+    const bool effectiveSoundPlays =
+        caps_.hostSoundAvailable && (!soundFailed_ || (audioRouteChanged && wantAud));
+    const bool nextHasAudio = wantAud && effectiveSoundPlays;
 
+    const AudioSourceKind nextAudioSource = patch.audioSource.value_or(it->audioSource);
+    const uint32_t nextAudioTargetPid = patch.audioTargetPid.value_or(it->audioTargetPid);
+    const SoundStrategy nextSoundStrategy = patch.soundStrategy.value_or(it->soundStrategy);
+    const bool audioConfigChanged = (nextAudioSource != prevAudioSource) ||
+                                    (nextAudioTargetPid != prevAudioTargetPid) ||
+                                    (nextSoundStrategy != prevSoundStrategy);
+
+    bool nextHasVideo = it->hasVideo;
+    std::string nextDispId = it->displaySourceId;
+    uint32_t nextDispKey = it->displayKey;
+    DisplaySourceKind nextDispKind = it->displayKind;
+    bool displayChanged = false;
     if (patch.displayMode.has_value() && *patch.displayMode == DisplayRequestMode::None &&
         it->hasVideo) {
-        const std::string prevDispId = it->displaySourceId;
-        it->hasVideo = false;
-        it->displaySourceId.clear();
-        it->displayKey = 0U;
-        it->params.video.reset();
-        out.displayChanged = true;
-        out.detachedDisplayId = prevDispId;
-        detachDisplayAndMaybeGc(prevDispId, out.effects, &out.releaseDetachedVirtualDisplay,
-                                &out.releasedVirtualLeaseId);
-        if (it->transport != StreamTransport::CastWebRtc) {
-            emitCastViewerCountNoticeIfNeeded(prevDispId, /*joined=*/false, out.effects);
-        }
-        fastPath = std::max<uint8_t>(fastPath, 2U);
-        structuralChange = true;
+        nextHasVideo = false;
+        nextDispId.clear();
+        nextDispKey = 0U;
+        displayChanged = true;
     } else if (patch.targetDisplayId.has_value() && !patch.targetDisplayId->empty() &&
                *patch.targetDisplayId != it->displaySourceId) {
-        DisplaySourceState* nextDisp = findDisplayMut(*patch.targetDisplayId);
-        if (nextDisp == nullptr) {
+        const DisplaySourceState* targetDisp = findDisplay(*patch.targetDisplayId);
+        if (targetDisp == nullptr) {
             out.error = DomainError::UnknownDisplay;
             return out;
         }
-        const std::string prevDispId = it->displaySourceId;
-        const std::string nextDispId = nextDisp->sourceId;
-        const uint32_t nextDispKey = nextDisp->displayKey;
-        const DisplaySourceKind nextDispKind = nextDisp->kind;
-        ++nextDisp->attachCount;
-        // Detach old display after incrementing new (vector erase may invalidate `nextDisp` ptr).
-        detachDisplayAndMaybeGc(prevDispId, out.effects, &out.releaseDetachedVirtualDisplay,
-                                &out.releasedVirtualLeaseId);
-        if (it->transport != StreamTransport::CastWebRtc) {
-            emitCastViewerCountNoticeIfNeeded(prevDispId, /*joined=*/false, out.effects);
-            emitCastViewerCountNoticeIfNeeded(nextDispId, /*joined=*/true, out.effects);
-        }
-        it->hasVideo = true;
-        it->displaySourceId = nextDispId;
-        it->displayKey = nextDispKey;
-        it->displayKind = nextDispKind;
-        out.displayChanged = true;
-        out.detachedDisplayId = prevDispId;
-        fastPath = std::max<uint8_t>(fastPath, 2U);
-        structuralChange = true;
+        nextHasVideo = true;
+        nextDispId = targetDisp->sourceId;
+        nextDispKey = targetDisp->displayKey;
+        nextDispKind = targetDisp->kind;
+        displayChanged = true;
     }
 
-    if (patch.quickSettings.has_value()) {
-        const QuickSettings& delta = *patch.quickSettings;
-        if (delta.maxBitrateKbps.has_value() || delta.pacingMode.has_value()) {
-            rateTuningChanged = true;
-        }
-        it->quickSettings = mergeQuickSettings(it->quickSettings, delta);
-        if (!isRateTuningOnly(delta)) {
-            fastPath = std::max<uint8_t>(fastPath, 2U);
-            structuralChange = true;
-        }
-    }
+    const QuickSettings nextQs = patch.quickSettings.has_value()
+                                     ? mergeQuickSettings(it->quickSettings, *patch.quickSettings)
+                                     : it->quickSettings;
+    const bool rateTuningChanged =
+        patch.quickSettings.has_value() && (patch.quickSettings->maxBitrateKbps.has_value() ||
+                                            patch.quickSettings->pacingMode.has_value());
 
-    if (it->transport == StreamTransport::NativeUdp && it->baseViewer.videoCount > 0U) {
-        const bool isVirt = it->displayKind == DisplaySourceKind::Virtual ||
-                            useVirtualEnvelopeFor(it->quickSettings.displayStrategy);
-        const HostScreen env = envelopeForDisplay(it->displaySourceId, isVirt);
-        ViewerDescriptor effViewer;
-        const std::optional<StreamParams> recomputed = resolveParams(
-            env, it->baseViewer, it->quickSettings, it->hasVideo, it->hasAudio, isVirt, &effViewer);
-        if (!recomputed) {
+    std::optional<StreamParams> recomputed;
+    ViewerDescriptor effViewer{};
+    const bool nextIsVirt = (nextDispKind == DisplaySourceKind::Virtual) ||
+                            useVirtualEnvelopeFor(nextQs.displayStrategy);
+    if (it->transport == StreamTransport::NativeUdp && it->baseViewer.port != 0U) {
+        if (!nextHasVideo && !nextHasAudio) {
             out.error = DomainError::NothingPlayable;
             return out;
         }
+        const HostScreen env = envelopeForDisplay(nextDispId, nextIsVirt);
+        recomputed = resolveParams(env, it->baseViewer, nextQs, nextHasVideo, nextHasAudio,
+                                   nextIsVirt, &effViewer);
+        if (!recomputed || (nextHasVideo && !recomputed->video) ||
+            (!nextHasVideo && nextHasAudio && recomputed->audioChannels == 0U)) {
+            out.error = DomainError::NothingPlayable;
+            return out;
+        }
+    }
 
+    // Step 2: Validation succeeded — commit mutations atomically.
+    if (audioRouteChanged && wantAud && caps_.hostSoundAvailable) { soundFailed_ = false; }
+
+    uint8_t fastPath = 1U;
+    bool structuralChange = audioRouteChanged || audioConfigChanged || displayChanged;
+    if (audioConfigChanged || displayChanged) { fastPath = 2U; }
+
+    if (displayChanged) {
+        if (nextHasVideo && !nextDispId.empty()) {
+            if (DisplaySourceState* nd = findDisplayMut(nextDispId)) { ++nd->attachCount; }
+        }
+        if (!prevDispId.empty()) {
+            detachDisplayAndMaybeGc(prevDispId, out.effects, &out.releaseDetachedVirtualDisplay,
+                                    &out.releasedVirtualLeaseId);
+            if (it->transport != StreamTransport::CastWebRtc) {
+                emitCastViewerCountNoticeIfNeeded(prevDispId, /*joined=*/false, out.effects);
+            }
+        }
+        if (nextHasVideo && !nextDispId.empty() && it->transport != StreamTransport::CastWebRtc) {
+            emitCastViewerCountNoticeIfNeeded(nextDispId, /*joined=*/true, out.effects);
+        }
+        out.displayChanged = true;
+        out.detachedDisplayId = prevDispId;
+    }
+
+    it->audioRoute = nextAudioRoute;
+    it->hasAudio = nextHasAudio;
+    it->audioSource = nextAudioSource;
+    it->audioTargetPid = nextAudioTargetPid;
+    it->soundStrategy = nextSoundStrategy;
+    it->hasVideo = nextHasVideo;
+    it->displaySourceId = nextDispId;
+    it->displayKey = nextDispKey;
+    it->displayKind = nextDispKind;
+    it->quickSettings = nextQs;
+    if (!nextHasVideo) { it->params.video.reset(); }
+
+    if (recomputed.has_value()) {
         const bool codecOrChromaChanged = recomputed->video && prevParams.video &&
                                           (recomputed->video->codec != prevParams.video->codec ||
                                            recomputed->video->chroma != prevParams.video->chroma);
         const bool audioChChanged =
-            it->hasAudio && prevHasAudio && recomputed->audioChannels != prevParams.audioChannels;
+            nextHasAudio && prevHasAudio && recomputed->audioChannels != prevParams.audioChannels;
         const bool needsReplace = (codecOrChromaChanged && !it->baseViewer.liveCodecSwitch) ||
                                   (audioChChanged && !it->baseViewer.liveAudioSwitch);
 
@@ -1057,7 +1071,7 @@ DomainPatchStreamOutcome ScreenDomain::cmdPatchStream(DeviceRef caller, DeviceRo
             const uint32_t oldId = it->streamId;
             it->streamId = freshStreamId;
             it->params = *recomputed;
-            if (recomputed->audioChannels > 0U) it->audioChannels = recomputed->audioChannels;
+            if (recomputed->audioChannels > 0U) { it->audioChannels = recomputed->audioChannels; }
             if (recomputed->video) {
                 it->encodeKey =
                     makeProfileKey(it->displayKey, *recomputed->video, it->quickSettings);
@@ -1089,7 +1103,7 @@ DomainPatchStreamOutcome ScreenDomain::cmdPatchStream(DeviceRef caller, DeviceRo
             structuralChange = true;
         } else {
             it->params = *recomputed;
-            if (recomputed->audioChannels > 0U) it->audioChannels = recomputed->audioChannels;
+            if (recomputed->audioChannels > 0U) { it->audioChannels = recomputed->audioChannels; }
             if (recomputed->video) {
                 it->encodeKey =
                     makeProfileKey(it->displayKey, *recomputed->video, it->quickSettings);
@@ -1098,7 +1112,9 @@ DomainPatchStreamOutcome ScreenDomain::cmdPatchStream(DeviceRef caller, DeviceRo
                 m->effectiveViewer = effViewer;
                 m->shape = recomputed->video;
             }
-            if (it->params.video != prevParams.video || out.displayChanged) {
+            const bool videoShapeChanged =
+                (it->params.video != prevParams.video) || (nextIsVirt != prevIsVirt);
+            if (videoShapeChanged || out.displayChanged) {
                 DomainEffect picEff;
                 picEff.kind = DomainEffectKind::UpdateNativeLanePicture;
                 picEff.streamId = it->streamId;
@@ -1106,6 +1122,8 @@ DomainPatchStreamOutcome ScreenDomain::cmdPatchStream(DeviceRef caller, DeviceRo
                 picEff.params = it->params;
                 picEff.quickSettings = it->quickSettings;
                 out.effects.push_back(picEff);
+                fastPath = std::max<uint8_t>(fastPath, 2U);
+                structuralChange = true;
             }
             if (it->params.audioChannels != prevParams.audioChannels ||
                 it->hasAudio != prevHasAudio) {
@@ -1116,6 +1134,8 @@ DomainPatchStreamOutcome ScreenDomain::cmdPatchStream(DeviceRef caller, DeviceRo
                 sndEff.sound = it->hasAudio && it->params.audioChannels > 0U;
                 sndEff.params = it->params;
                 out.effects.push_back(sndEff);
+                if (audioChChanged) { fastPath = std::max<uint8_t>(fastPath, 2U); }
+                structuralChange = true;
             }
             if (rateTuningChanged) {
                 DomainEffect tuneEff;
@@ -1126,16 +1146,26 @@ DomainPatchStreamOutcome ScreenDomain::cmdPatchStream(DeviceRef caller, DeviceRo
                 out.effects.push_back(tuneEff);
             }
         }
-    } else if (it->transport == StreamTransport::CastWebRtc && audioRouteChanged) {
-        const bool wasCastSound = castAudioEnabledForRoute(prevAudioRoute);
-        const bool nowCastSound = castAudioEnabledForRoute(it->audioRoute) && soundPlays();
-        if (wasCastSound != nowCastSound) {
-            DomainEffect castSnd;
-            castSnd.kind = DomainEffectKind::SetCastSound;
-            castSnd.streamId = it->streamId;
-            castSnd.cast = it->castRef;
-            castSnd.sound = nowCastSound;
-            out.effects.push_back(castSnd);
+    } else if (it->transport == StreamTransport::CastWebRtc) {
+        if (audioRouteChanged) {
+            const bool wasCastSound = castAudioEnabledForRoute(prevAudioRoute);
+            const bool nowCastSound = castAudioEnabledForRoute(it->audioRoute) && soundPlays();
+            if (wasCastSound != nowCastSound) {
+                DomainEffect castSnd;
+                castSnd.kind = DomainEffectKind::SetCastSound;
+                castSnd.streamId = it->streamId;
+                castSnd.cast = it->castRef;
+                castSnd.sound = nowCastSound;
+                out.effects.push_back(castSnd);
+            }
+        }
+        if (rateTuningChanged) {
+            DomainEffect castTune;
+            castTune.kind = DomainEffectKind::UpdateCastRateTuning;
+            castTune.streamId = it->streamId;
+            castTune.cast = it->castRef;
+            castTune.quickSettings = it->quickSettings;
+            out.effects.push_back(castTune);
         }
     }
 

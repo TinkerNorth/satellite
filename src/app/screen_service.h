@@ -99,10 +99,11 @@ struct ScreenSettings {
 
 // A paired device that proved its key, and the address it asked from.
 struct ScreenCaller {
-    std::string deviceId;
-    std::string name;
+    std::string deviceId{};
+    std::string name{};
     CryptoKey pairingKey{};
     uint32_t ipv4 = 0; // network byte order
+    DeviceRole role = DeviceRole::Guest;
 };
 
 // What a person changed (docs/contract.md, "Write"). A part that is left out stays.
@@ -520,6 +521,7 @@ class ScreenService final : public IScreenSessionsPort {
     void applyAppEffectLocked(const DomainEffect& effect);
     void applyCastEffectLocked(const DomainEffect& effect);
     void applyVirtualDisplayEffectLocked(const DomainEffect& effect);
+    void enrichMultiStreamViewLocked(DomainMultiStreamView& view) const;
     void makeNativeLaneLocked(uint32_t streamId, DeviceRef deviceRef, const StreamParams& params,
                               const QuickSettings& qs, const ViewerSalt& vSalt);
     void collectSessionPolicySyncsLocked(std::vector<PendingSessionPolicySync>& out) const;

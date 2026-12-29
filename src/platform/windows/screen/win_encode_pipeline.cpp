@@ -239,6 +239,8 @@ bool WinEncodePipeline::openEncoder(std::string& errorDetail, int64_t& errorCode
 void WinEncodePipeline::encodeLoop() {
     ScopedThreadRole role(ThreadRole::ScreenPicture);
     uint64_t lastSeq = 0ULL;
+    uint64_t lastCursorShapeGen = 0ULL;
+    WinDisplayCaptureHub::SharedCursorShape cursorShapeScratch;
     bool hasConvertedFrame = false;
     std::chrono::steady_clock::time_point lastCapturedAt = std::chrono::steady_clock::now();
     uint32_t lastCaptureWaitUs = 0U;
@@ -272,6 +274,15 @@ void WinEncodePipeline::encodeLoop() {
             conv.colorSpace = meta.colorSpace;
             conv.sdrWhiteNits = meta.sdrWhiteNits;
             conv.peakNits = meta.peakNits;
+            if (!spec_.video.cursorChannel) {
+                if (hub_->copyCursorShapeIfNewer(lastCursorShapeGen, cursorShapeScratch)) {
+                    (void)converter_.updateCursorShape(
+                        cursorShapeScratch.kind, cursorShapeScratch.width,
+                        cursorShapeScratch.height, cursorShapeScratch.pitch,
+                        cursorShapeScratch.bytes);
+                }
+                conv.cursor = hub_->latestCursorOverlay();
+            }
             const bool converted = converter_.convert(conv);
             hub_->releaseSlot(slotIdx);
             if (converted) {

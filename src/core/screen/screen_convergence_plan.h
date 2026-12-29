@@ -30,6 +30,7 @@ enum class DomainEffectKind : uint8_t {
 
     StartCast,
     SetCastSound,
+    UpdateCastRateTuning,
     StopCast,
     SendCastNotice,
 

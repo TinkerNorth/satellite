@@ -1009,9 +1009,24 @@ async function testPhase5ModalStackNavigationAndOffline() {
     physicalMonitorsBlanked: true, blankConfirmPending: true, blankConfirmRemainingMs: 12_000,
   }));
   assert.equal(restorePage.el('blank-confirm-modal').style.display, 'flex');
+  assert.ok(Number(restorePage.el('blank-confirm-modal').style.zIndex) >
+    Number(restorePage.el('forget-device-modal').style.zIndex),
+    'M-5: stacked modal receives strictly higher z-index');
   await restorePage.fireDocument('keydown', { key: 'Escape', preventDefault: () => {} });
   await settled();
   assert.ok(restorePage.asked.includes('POST /api/screen/restore-displays {}'));
+
+  // M-5: /logs redirect preserves navIdx state, search query, and hash.
+  const redirPage = await openPage({ at: '/dashboard' });
+  redirPage.ctx.location.pathname = '/logs';
+  redirPage.ctx.location.search = '?q=test';
+  redirPage.ctx.location.hash = '#top';
+  redirPage.ctx.route();
+  const lastReplace = redirPage.historyCalls.filter((c) => c.op === 'replaceState').at(-1);
+  assert.ok(lastReplace && lastReplace.url === '/diagnostics?q=test#top',
+    'M-5: canonical redirect preserves search+hash');
+  assert.equal(typeof lastReplace.state.navIdx, 'number',
+    'M-5: canonical redirect preserves navIdx in history.state');
 
   // NAV-SAT-6: showOffline closes all open modals and clears inert on app shell.
   page.ctx.openModal('forget-device-modal', { dismissible: true });

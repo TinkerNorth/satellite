@@ -50,10 +50,40 @@ DomainMultiStreamView buildMultiStreamProjection(const ScreenDomain& domain, Dev
                                                  DeviceRole callerRole,
                                                  bool includePeerStreamsForAdmin) {
     DomainMultiStreamView view;
+    view.supported = true;
+    view.callerRole = callerRole;
+
     const uint32_t activeVirt = domain.activeVirtualDisplayCount();
-    view.separateScreenReason = domain.capabilities().separateScreenReason(activeVirt);
-    view.canCreateSeparateScreen = (view.separateScreenReason == SeparateScreenReason::None);
+    bool hasUnusedPhysical = false;
+    for (const DisplaySourceState& d : domain.displays()) {
+        if (d.kind == DisplaySourceKind::Physical && d.attachCount == 0U) {
+            hasUnusedPhysical = true;
+            break;
+        }
+    }
+    view.hasUnusedPhysicalDisplay = hasUnusedPhysical;
+    view.virtualDisplayUnavailableReason =
+        domain.capabilities().virtualDisplayUnavailableReason(activeVirt);
+    view.canCreateVirtualDisplay =
+        (view.virtualDisplayUnavailableReason == SeparateScreenReason::None);
+    view.canStartSeparateScreen = view.canCreateVirtualDisplay || view.hasUnusedPhysicalDisplay;
+    view.separateScreenReason =
+        domain.capabilities().separateScreenReason(activeVirt, view.hasUnusedPhysicalDisplay);
     view.capturedAudioChannels = domain.capabilities().capturedAudioChannels;
+
+    uint32_t videoStreams = 0U;
+    uint32_t otherVideoStreams = 0U;
+    for (const StreamEntry& s : domain.streams()) {
+        if (s.hasVideo) {
+            ++videoStreams;
+            if (caller == 0U || s.ownerDevice != caller) { ++otherVideoStreams; }
+        }
+    }
+    view.activeStreamCount = static_cast<uint32_t>(domain.streams().size());
+    view.activeViewerCount = static_cast<uint32_t>(domain.streams().size());
+    view.activeVideoStreams = videoStreams;
+    view.otherActiveVideoStreams = otherVideoStreams;
+    view.canJoinActiveStream = videoStreams > 0U && domain.streams().size() < MAX_ACTIVE_STREAMS;
 
     StreamRegistrySnapshot& snap = view.snapshot;
     snap.epoch = domain.currentEpoch();

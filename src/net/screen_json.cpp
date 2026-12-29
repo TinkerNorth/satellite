@@ -1005,15 +1005,31 @@ bool parsePatchStreamRequest(const Json& body, PatchStreamRequest& out) {
         if (!parsed) { return false; }
         out.audioRoute = parsed;
     }
+    if (body.contains("sessionMode")) {
+        const std::string sm = jsonStr(body, "sessionMode");
+        if (sm == "auto") {
+            out.sessionMode = SessionModeKind::Auto;
+        } else if (sm == "game") {
+            out.sessionMode = SessionModeKind::Game;
+        } else if (sm == "desktop") {
+            out.sessionMode = SessionModeKind::Desktop;
+        } else {
+            return false;
+        }
+    }
     if (body.contains("quickSettings")) {
         QuickSettings qs;
-        if (!parseQuickSettingsFields(body["quickSettings"], qs)) { return false; }
+        std::optional<SessionModeKind> qsSessionMode;
+        if (!parseQuickSettingsFields(body["quickSettings"], qs, &qsSessionMode)) { return false; }
+        if (qsSessionMode.has_value() && !out.sessionMode.has_value()) {
+            out.sessionMode = qsSessionMode;
+        }
         out.quickSettings = std::move(qs);
     }
     return out.displayMode.has_value() || out.targetDisplayId.has_value() ||
            out.audioRoute.has_value() || out.audioSource.has_value() ||
            out.audioTargetPid.has_value() || out.soundStrategy.has_value() ||
-           out.quickSettings.has_value();
+           out.sessionMode.has_value() || out.quickSettings.has_value();
 }
 
 JsonOut streamEntryJson(const StreamEntry& entry, bool includeOwnerName) {
@@ -1061,29 +1077,58 @@ static JsonOut sessionSummaryJson(const SessionSummary& s) {
     j["displayId"] = s.displayId;
     j["displayLabel"] = s.displayLabel;
     j["displayKind"] = displaySourceKindName(s.displayKind);
+    if (!s.activeAppId.empty()) {
+        JsonOut app;
+        app["id"] = s.activeAppId;
+        app["name"] = s.activeAppName;
+        app["state"] = s.appStarting ? "starting" : "running";
+        j["activeApp"] = std::move(app);
+    } else {
+        j["activeApp"] = nullptr;
+    }
     j["viewerCount"] = s.viewerCount;
     j["joinable"] = s.joinable;
     j["isOwn"] = s.isOwn;
     j["hasAudio"] = s.hasAudio;
     j["includesCast"] = s.includesCast;
+    if (s.includesCast && !s.castTargetName.empty()) {
+        j["castTargetName"] = s.castTargetName;
+    } else {
+        j["castTargetName"] = nullptr;
+    }
     return j;
 }
 
 static JsonOut multiStreamViewJson(const DomainMultiStreamView& view, bool adminView) {
     const StreamRegistrySnapshot& snap = view.snapshot;
     JsonOut j;
+    j["supported"] = view.supported;
+    j["callerRole"] = deviceRoleName(view.callerRole);
     j["maxStreams"] = snap.maxStreams;
     j["maxCastLanes"] = snap.maxCastLanes;
     j["maxVirtualDisplays"] = snap.maxVirtualDisplays;
     j["activeVirtualDisplays"] = snap.activeVirtualDisplays;
-    j["panicMutedGuests"] = snap.panicMutedGuests;
-    j["canCreateSeparateScreen"] = view.canCreateSeparateScreen;
+    j["activeStreamCount"] = view.activeStreamCount;
+    j["activeViewerCount"] = view.activeViewerCount;
+    j["activeVideoStreams"] = view.activeVideoStreams;
+    j["otherActiveVideoStreams"] = view.otherActiveVideoStreams;
+    j["canJoinActiveStream"] = view.canJoinActiveStream;
+    j["canStartSeparateScreen"] = view.canStartSeparateScreen;
+    j["canCreateVirtualDisplay"] = view.canCreateVirtualDisplay;
+    j["hasUnusedPhysicalDisplay"] = view.hasUnusedPhysicalDisplay;
     if (const char* reason = separateScreenReasonName(view.separateScreenReason);
-        reason != nullptr) {
+        reason != nullptr && reason[0] != '\0') {
         j["separateScreenReason"] = reason;
     } else {
         j["separateScreenReason"] = nullptr;
     }
+    if (const char* vdReason = separateScreenReasonName(view.virtualDisplayUnavailableReason);
+        vdReason != nullptr && vdReason[0] != '\0') {
+        j["virtualDisplayUnavailableReason"] = vdReason;
+    } else {
+        j["virtualDisplayUnavailableReason"] = nullptr;
+    }
+    j["panicMutedGuests"] = snap.panicMutedGuests;
     j["capturedAudioChannels"] = view.capturedAudioChannels;
     JsonOut streams = JsonOut::array();
     for (const StreamEntry& s : snap.streams) { streams.push_back(streamEntryJson(s, adminView)); }
@@ -1112,10 +1157,18 @@ JsonOut displaysResponseJson(const DomainMultiStreamView& view,
     j["epoch"] = snap.epoch;
     j["maxVirtualDisplays"] = snap.maxVirtualDisplays;
     j["activeVirtualDisplays"] = snap.activeVirtualDisplays;
-    j["canCreateSeparateScreen"] = view.canCreateSeparateScreen;
+    j["canStartSeparateScreen"] = view.canStartSeparateScreen;
+    j["canCreateVirtualDisplay"] = view.canCreateVirtualDisplay;
+    j["hasUnusedPhysicalDisplay"] = view.hasUnusedPhysicalDisplay;
     if (const char* reason = separateScreenReasonName(view.separateScreenReason);
-        reason != nullptr) {
-        j["virtualDisplayUnavailableReason"] = reason;
+        reason != nullptr && reason[0] != '\0') {
+        j["separateScreenReason"] = reason;
+    } else {
+        j["separateScreenReason"] = nullptr;
+    }
+    if (const char* vdReason = separateScreenReasonName(view.virtualDisplayUnavailableReason);
+        vdReason != nullptr && vdReason[0] != '\0') {
+        j["virtualDisplayUnavailableReason"] = vdReason;
     } else {
         j["virtualDisplayUnavailableReason"] = nullptr;
     }

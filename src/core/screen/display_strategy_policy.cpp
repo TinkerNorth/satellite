@@ -189,7 +189,7 @@ const char* driverVersionStateName(DriverVersionState state) noexcept {
 const char* separateScreenReasonName(SeparateScreenReason reason) noexcept {
     switch (reason) {
     case SeparateScreenReason::None:
-        return "";
+        return nullptr;
     case SeparateScreenReason::DriverNotInstalled:
         return "driver_not_installed";
     case SeparateScreenReason::DriverOutdated:
@@ -203,7 +203,7 @@ const char* separateScreenReasonName(SeparateScreenReason reason) noexcept {
     case SeparateScreenReason::SingleDisplayOnly:
         return "single_display_only";
     }
-    return "";
+    return nullptr;
 }
 
 const char* strategyReasonName(StrategyReason reason) noexcept {

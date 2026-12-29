@@ -181,11 +181,41 @@ void testMonitor2EnvelopeAndSeparateScreenErrors() {
     caps.virtualDisplayPoolReady = false;
     domain.setCapabilities(caps);
 
+    // Dual-monitor host with outdated VDD: Monitor 1 is unused so canStartSeparateScreen is true
+    // even while canCreateVirtualDisplay is false & virtualDisplayUnavailableReason is outdated!
+    const auto projUnused = projectClientScreenMultiStream(domain, 1U, DeviceRole::Admin);
+    EXPECT(projUnused.hasUnusedPhysicalDisplay);
+    EXPECT(!projUnused.canCreateVirtualDisplay);
+    EXPECT(projUnused.canStartSeparateScreen);
+    EXPECT(projUnused.separateScreenReason == SeparateScreenReason::None);
+    EXPECT(separateScreenReasonName(projUnused.separateScreenReason) == nullptr);
+    EXPECT(projUnused.virtualDisplayUnavailableReason == SeparateScreenReason::DriverOutdated);
+    EXPECT_EQ(std::string(separateScreenReasonName(projUnused.virtualDisplayUnavailableReason)),
+              std::string("driver_outdated"));
+
+    // Attach a viewer to Monitor 1 too -> no unused physical display left -> separateScreenReason
+    // mirrors virtualDisplayUnavailableReason ("driver_outdated") & canStartSeparateScreen ==
+    // false!
+    CreateStreamRequest reqMon1;
+    reqMon1.displayMode = DisplayRequestMode::Attach;
+    reqMon1.targetDisplayId = "disp:1";
+    reqMon1.viewer = makeViewer(51009U);
+    EXPECT(domain
+               .cmdCreateStream(3U, "dev3", "Tablet", DeviceRole::Admin, reqMon1,
+                                nativeStreamId(12), 150)
+               .error == DomainError::None);
+
     const auto proj = projectClientScreenMultiStream(domain, 1U, DeviceRole::Admin);
+    EXPECT(!proj.hasUnusedPhysicalDisplay);
+    EXPECT(!proj.canCreateVirtualDisplay);
+    EXPECT(!proj.canStartSeparateScreen);
     EXPECT(proj.separateScreenReason == SeparateScreenReason::DriverOutdated);
     EXPECT_EQ(std::string(separateScreenReasonName(proj.separateScreenReason)),
               std::string("driver_outdated"));
-    EXPECT(!proj.canCreateSeparateScreen);
+    EXPECT_EQ(proj.activeStreamCount, 2U);
+    EXPECT_EQ(proj.activeVideoStreams, 2U);
+    EXPECT_EQ(proj.otherActiveVideoStreams, 1U);
+    EXPECT(proj.canJoinActiveStream);
 
     CreateStreamRequest virtReq;
     virtReq.displayMode = DisplayRequestMode::CreateVirtual;
@@ -340,6 +370,100 @@ void testPrivacyProjectionsAdminStoppedCloseAuthAndFirstClassCast() {
     EXPECT(sawStopCast);
 }
 
+void testPatchSoundAloneFullSnapshotAtomicRollbackAndCastRateTuning() {
+    TEST("B-6: Sound-Alone PATCH switches channels, full-snapshot rate-tuning stays FP1 with zero "
+         "epoch bump, Cast PATCH emits UpdateCastRateTuning, and NothingPlayable rolls back "
+         "atomically");
+    ScreenEpoch epoch;
+    ScreenDomain domain(epoch);
+    domain.setCapabilities(makeReadyCaps());
+    domain.syncPhysicalDisplays({
+        {"disp:1", "Display 1", "Primary", 1920U, 1080U, 60U, false, true, false},
+    });
+
+    // 1. Sound-Alone stream (videoCount == 0, port != 0) supports live & rotated audio PATCH!
+    CreateStreamRequest saReq;
+    saReq.displayMode = DisplayRequestMode::None;
+    saReq.audioRoute = AudioRouteMode::DeviceOnly;
+    ViewerDescriptor saViewer{};
+    saViewer.port = 54000U;
+    saViewer.videoCount = 0U;
+    saViewer.maxAudioChannels = 8U;
+    saViewer.preferredAudioChannels = 2U;
+    saViewer.liveAudioSwitch = true;
+    saViewer.runsAes256Gcm = true;
+    saReq.viewer = saViewer;
+    const auto saOut = domain.cmdCreateStream(1U, "sa", "Headset", DeviceRole::Admin, saReq,
+                                              nativeStreamId(40), 1);
+    EXPECT(saOut.error == DomainError::None);
+    EXPECT_EQ(int{domain.findStream(saOut.streamId)->audioChannels}, 2);
+
+    PatchStreamRequest sa51;
+    sa51.quickSettings = QuickSettings{};
+    sa51.quickSettings->audioChannels = 6U;
+    const auto saPatched =
+        domain.cmdPatchStream(1U, DeviceRole::Admin, saOut.streamId, sa51, nativeStreamId(41), 2);
+    EXPECT(saPatched.error == DomainError::None);
+    EXPECT_EQ(int{saPatched.fastPath}, 2);
+    EXPECT_EQ(saPatched.streamId, saOut.streamId);
+    EXPECT_EQ(int{domain.findStream(saOut.streamId)->audioChannels}, 6);
+
+    // 2. Atomic rollback on 422 NothingPlayable: Sound-Alone audioRoute=off must leave stream
+    // untouched!
+    PatchStreamRequest saOff;
+    saOff.audioRoute = AudioRouteMode::Off;
+    const auto saBad =
+        domain.cmdPatchStream(1U, DeviceRole::Admin, saOut.streamId, saOff, nativeStreamId(42), 3);
+    EXPECT(saBad.error == DomainError::NothingPlayable);
+    const StreamEntry* stillAlive = domain.findStream(saOut.streamId);
+    EXPECT(stillAlive != nullptr && stillAlive->hasAudio &&
+           stillAlive->audioRoute == AudioRouteMode::DeviceOnly &&
+           stillAlive->params.audioChannels == 6U);
+
+    // 3. Full-snapshot rate tuning (0/auto sentinels + maxBitrateKbps) stays FP1 & 0 epoch bump!
+    CreateStreamRequest vidReq;
+    vidReq.viewer = makeViewer(54001U, true, true, 8U, 2U);
+    const auto vOut = domain.cmdCreateStream(2U, "vid", "Phone", DeviceRole::Admin, vidReq,
+                                             nativeStreamId(43), 4);
+    EXPECT(vOut.error == DomainError::None);
+    const uint32_t epochBefore = domain.currentEpoch();
+    PatchStreamRequest snapTune;
+    snapTune.quickSettings = QuickSettings{};
+    snapTune.quickSettings->targetWidth = 0U;
+    snapTune.quickSettings->targetHeight = 0U;
+    snapTune.quickSettings->maxFps = 0U;
+    snapTune.quickSettings->maxBitrateKbps = 25000U;
+    snapTune.quickSettings->pacingMode = PacingMode::LowestLatency;
+    const auto tuneRes = domain.cmdPatchStream(2U, DeviceRole::Admin, vOut.streamId, snapTune,
+                                               nativeStreamId(44), 5);
+    EXPECT(tuneRes.error == DomainError::None);
+    EXPECT_EQ(int{tuneRes.fastPath}, 1);
+    EXPECT_EQ(domain.currentEpoch(), epochBefore);
+
+    // 4. CastWebRtc PATCH with maxBitrateKbps emits UpdateCastRateTuning (FP1).
+    CreateStreamRequest castReq;
+    castReq.transport = StreamTransport::CastWebRtc;
+    castReq.castRef = 77U;
+    castReq.audioRoute = AudioRouteMode::WithStream;
+    const auto cOut = domain.cmdCreateStream(2U, "vid", "Phone", DeviceRole::Admin, castReq,
+                                             nativeStreamId(45), 6);
+    EXPECT(cOut.error == DomainError::None);
+    PatchStreamRequest castTune;
+    castTune.quickSettings = QuickSettings{};
+    castTune.quickSettings->maxBitrateKbps = 15000U;
+    const auto cRes = domain.cmdPatchStream(2U, DeviceRole::Admin, cOut.streamId, castTune,
+                                            nativeStreamId(46), 7);
+    EXPECT(cRes.error == DomainError::None);
+    EXPECT_EQ(int{cRes.fastPath}, 1);
+    bool sawCastTune = false;
+    for (const DomainEffect& eff : cRes.effects) {
+        if (eff.kind == DomainEffectKind::UpdateCastRateTuning && eff.cast == 77U) {
+            sawCastTune = true;
+        }
+    }
+    EXPECT(sawCastTune);
+}
+
 } // namespace
 
 int main() {
@@ -348,5 +472,6 @@ int main() {
         testMonitor2EnvelopeAndSeparateScreenErrors();
         testPatchFastPathsAudioSwitchAndAutoReset();
         testPrivacyProjectionsAdminStoppedCloseAuthAndFirstClassCast();
+        testPatchSoundAloneFullSnapshotAtomicRollbackAndCastRateTuning();
     });
 }

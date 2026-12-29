@@ -55,10 +55,13 @@ void CastSessionSupervisor::dropActiveMedia(ScreenService& svc, bool sendCloseNo
     }
     auto& picSup = svc.pictureSupervisor_.get();
     if (picSup.singlePicture().stream == CAST_ATTACHMENT_ID) { picSup.detachPicture(svc); }
-    if (picSup.multiPictures().contains(CAST_ATTACHMENT_ID)) { picSup.detachMultiPictures(svc); }
+    if (picSup.multiPictures().contains(CAST_ATTACHMENT_ID)) {
+        // B-7: detach ONLY the Cast attachment; preserve co-watching Native/GameStream viewers!
+        picSup.detachMultiStream(svc, CAST_ATTACHMENT_ID);
+    }
     auto& audSup = svc.audioSupervisor_.get();
-    if (audSup.primaryStream() == CAST_ATTACHMENT_ID || audSup.hasSubscriber(CAST_ATTACHMENT_ID)) {
-        audSup.detach(svc);
+    if (audSup.hasSubscriber(CAST_ATTACHMENT_ID)) {
+        audSup.removeSubscriber(svc, CAST_ATTACHMENT_ID);
     }
     {
         const std::lock_guard<TrackedMutex> lock(svc.mutex_);

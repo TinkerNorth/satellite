@@ -640,6 +640,10 @@ void ScreenService::applyCastEffectLocked(const DomainEffect& effect) {
         }
     } else if (effect.kind == DomainEffectKind::SetCastSound) {
         job.kind = Job::Kind::SetCastSound;
+    } else if (effect.kind == DomainEffectKind::UpdateCastRateTuning) {
+        lanes_.setCastRateTuning(userCapBpsFor(effect.quickSettings.maxBitrateKbps),
+                                 effect.quickSettings.pacingMode.value_or(PacingMode::Balanced));
+        return;
     } else if (effect.kind == DomainEffectKind::StopCast) {
         castPlay_ = 0U;
         castOverlay_ = cast::StreamOverlayMode::Off;
@@ -700,12 +704,28 @@ void ScreenService::applyDomainEffectsLocked(const DomainEffects& effects) {
                    k == DomainEffectKind::AskAppToClose || k == DomainEffectKind::CancelAppStart) {
             applyAppEffectLocked(effect);
         } else if (k == DomainEffectKind::StartCast || k == DomainEffectKind::SetCastSound ||
-                   k == DomainEffectKind::StopCast || k == DomainEffectKind::SendCastNotice) {
+                   k == DomainEffectKind::UpdateCastRateTuning || k == DomainEffectKind::StopCast ||
+                   k == DomainEffectKind::SendCastNotice) {
             applyCastEffectLocked(effect);
         } else if (k == DomainEffectKind::RestorePhysicalMonitors ||
                    k == DomainEffectKind::AcquireVirtualDisplay ||
                    k == DomainEffectKind::ReleaseVirtualDisplay) {
             applyVirtualDisplayEffectLocked(effect);
+        }
+    }
+}
+
+void ScreenService::enrichMultiStreamViewLocked(DomainMultiStreamView& view) const {
+    for (SessionSummary& sum : view.sessions) {
+        if (sum.activeApp) {
+            const FoundApp& app = apps_.entry(*sum.activeApp);
+            sum.activeAppId = app.id;
+            sum.activeAppName = app.name;
+        }
+        if (sum.includesCast && sum.castRef != 0U) {
+            if (const auto cit = castKnown_.find(sum.castRef); cit != castKnown_.end()) {
+                sum.castTargetName = cit->second.name;
+            }
         }
     }
 }
@@ -838,6 +858,7 @@ ScreenDocument ScreenService::view(const std::string& deviceId, DeviceRole calle
     // ERR-WIRE-09: GET /api/screen ALWAYS projects caller-own streams ONLY (never peers).
     out.callerIsAdmin = false;
     out.multiStreamView = projectClientScreenMultiStream(domain_, callerRef, callerRole);
+    enrichMultiStreamViewLocked(out.multiStreamView);
     out.multiStream = out.multiStreamView.snapshot;
     return out;
 }
@@ -939,7 +960,7 @@ ScreenAnswer ScreenService::put(const ScreenCaller& caller, const ScreenRequest&
             while (freshCastId == freshNativeId) { freshCastId = freshStreamIdLocked(); }
         }
         const DomainLegacyPutOutcome outcome =
-            domain_.cmdLegacyPut(ref, caller.deviceId, caller.name, DeviceRole::Admin, resolvedPut,
+            domain_.cmdLegacyPut(ref, caller.deviceId, caller.name, caller.role, resolvedPut,
                                  freshNativeId, nowUs(), freshCastId);
         result = outcome.result;
         if (result == PutResult::Ok) {
@@ -1660,7 +1681,19 @@ DomainCreateStreamOutcome ScreenService::createStreamV8(const ScreenCaller& call
                                                         ViewerTag* outViewerTag,
                                                         uint16_t* outPort) {
     DomainCreateStreamOutcome outcome;
-    change([&]() -> DomainEffects {
+    const uint64_t grant = sessions_.screenGrantOf(caller.deviceId);
+    if (grant == 0U) {
+        outcome.error = DomainError::ScreenNotGranted;
+        return outcome;
+    }
+    const bool needsNativeLane =
+        (req.transport == StreamTransport::NativeUdp && req.castTarget.empty());
+    const auto giveUpAt = Clock::now() + ROOM_WAIT;
+    bool written = false;
+
+    const auto attemptCreate = [&]() -> DomainEffects {
+        if (needsNativeLane && !hasRoomLocked()) { return {}; }
+        written = true;
         const DeviceRef ref = refOfLocked(caller.deviceId);
         Device& dev = devices_[caller.deviceId];
         dev.name = caller.name;
@@ -1696,8 +1729,28 @@ DomainCreateStreamOutcome ScreenService::createStreamV8(const ScreenCaller& call
         const uint32_t freshId = freshStreamIdLocked();
         outcome = domain_.cmdCreateStream(ref, caller.deviceId, caller.name, role, resolvedReq,
                                           freshId, nowUs());
+        if (outcome.error == DomainError::None) { dev.grant = grant; }
         return outcome.effects;
-    });
+    };
+
+    change(attemptCreate);
+    while (!written) {
+        if (Clock::now() >= giveUpAt) {
+            outcome.error = DomainError::StreamLimitReached;
+            return outcome;
+        }
+        std::this_thread::sleep_for(ROOM_LOOK_EVERY);
+        change(attemptCreate);
+    }
+
+    if (!sessions_.holdsScreenGrant(caller.deviceId)) {
+        const bool sentToTv =
+            (req.transport == StreamTransport::CastWebRtc || !req.castTarget.empty());
+        onSessionsEnded({{caller.deviceId, grant}},
+                        sentToTv ? SessionEnding::Kicked : SessionEnding::Closed);
+        outcome.error = DomainError::ScreenNotGranted;
+        return outcome;
+    }
 
     if (outcome.error == DomainError::None) {
         const std::lock_guard<TrackedMutex> lock(mutex_);
@@ -1724,6 +1777,11 @@ DomainPatchStreamOutcome ScreenService::patchStreamV8(const std::string& callerD
         const DeviceRef callerRef = devIt != devices_.end() ? devIt->second.ref : 0U;
         outcome = domain_.cmdPatchStream(callerRef, role, streamId, patch, freshStreamIdLocked(),
                                          nowUs());
+        if (outcome.error == DomainError::None && patch.sessionMode.has_value() &&
+            sessionModeOverride_ != patch.sessionMode) {
+            sessionModeOverride_ = patch.sessionMode;
+            epoch_.move();
+        }
         return outcome.effects;
     });
     if (outcome.error == DomainError::None) {
@@ -1783,7 +1841,9 @@ DomainMultiStreamView ScreenService::streamsRoster(const std::string& callerDevi
     const std::lock_guard<TrackedMutex> lock(mutex_);
     const auto devIt = devices_.find(callerDeviceId);
     const DeviceRef callerRef = devIt != devices_.end() ? devIt->second.ref : 0U;
-    return projectStreamsRoster(domain_, callerRef, role);
+    DomainMultiStreamView out = projectStreamsRoster(domain_, callerRef, role);
+    enrichMultiStreamViewLocked(out);
+    return out;
 }
 
 StreamRegistrySnapshot ScreenService::registrySnapshot(const std::string& callerDeviceId,
@@ -1957,10 +2017,17 @@ ScreenService::HostSupport ScreenService::refreshSupport() {
              "The PC's sound cannot be taken now (" + std::to_string(sound.code) + ")");
     }
     change([&] {
-        return domain_.onHostSoundAvailabilityChanged(
-            soundFault == MediaFault::None,
-            sound.capturedChannels > 0U ? sound.capturedChannels : uint8_t{2U},
-            domain_.capabilities().capturedAudioChannels);
+        // B-3: separate maximum negotiable surround capability from active endpoint
+        // capturedChannels!
+        const uint8_t liveCaptured =
+            sound.capturedChannels > 0U ? sound.capturedChannels : uint8_t{2U};
+        const uint8_t hostMaxCh =
+            sound.maxChannels > 0U
+                ? sound.maxChannels
+                : (sound.virtualSinkSupported ? static_cast<uint8_t>(PC_SOUND_MAX_CHANNELS)
+                                              : liveCaptured);
+        return domain_.onHostSoundAvailabilityChanged(soundFault == MediaFault::None, hostMaxCh,
+                                                      liveCaptured);
     });
     change([&]() -> DomainEffects {
         const bool pictureChanged =

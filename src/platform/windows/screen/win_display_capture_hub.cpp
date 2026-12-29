@@ -165,6 +165,9 @@ void WinDisplayCaptureHub::stop() noexcept {
     wakeConsumers();
     if (captureThread_.joinable()) captureThread_.join();
     running_.store(false, std::memory_order_release);
+    publishedCursorShape_.store(nullptr, std::memory_order_seq_cst);
+    waitPassClear(cursorShapePass_);
+    ownedCursorShape_.reset();
     releaseSharedRing();
     for (auto& slot : consumerEvents_) slot.store(nullptr, std::memory_order_seq_cst);
     dxgi_.shutdown();
@@ -176,6 +179,32 @@ void WinDisplayCaptureHub::stop() noexcept {
     device_.reset();
     d3d11Mod_.reset();
     stopEvent_.reset();
+}
+
+bool WinDisplayCaptureHub::copyCursorShapeIfNewer(uint64_t& lastGen, SharedCursorShape& out) const {
+    const uint64_t curGen = cursorShapeGen_.load(std::memory_order_acquire);
+    if (curGen == 0ULL || curGen == lastGen) { return false; }
+    cursorShapePass_.enter();
+    const SharedCursorShape* const shape = publishedCursorShape_.load(std::memory_order_seq_cst);
+    bool copied = false;
+    if (shape != nullptr && shape->generation != lastGen) {
+        out = *shape;
+        lastGen = shape->generation;
+        copied = true;
+    }
+    cursorShapePass_.leave();
+    return copied;
+}
+
+CursorOverlay WinDisplayCaptureHub::latestCursorOverlay() const noexcept {
+    CursorOverlay ov;
+    ov.visible = cursorVisible_.load(std::memory_order_acquire) != 0U;
+    ov.kind = static_cast<CursorShapeKind>(cursorKind_.load(std::memory_order_relaxed));
+    ov.x = cursorX_.load(std::memory_order_relaxed);
+    ov.y = cursorY_.load(std::memory_order_relaxed);
+    ov.width = cursorWidth_.load(std::memory_order_relaxed);
+    ov.height = cursorHeight_.load(std::memory_order_relaxed);
+    return ov;
 }
 
 DisplayCaptureHubInfo WinDisplayCaptureHub::info() const {
@@ -476,6 +505,28 @@ void WinDisplayCaptureHub::captureLoop() {
             continue;
         }
         if (acq.event != DxgiEvent::FrameAcquired) continue;
+
+        // Publish lock-free cursor pose + PassCount-guarded shape for GPU compositing
+        // on non-cursor-channel pipelines (Cast / legacy viewers, M-3).
+        cursorX_.store(acq.cursor.x, std::memory_order_relaxed);
+        cursorY_.store(acq.cursor.y, std::memory_order_relaxed);
+        cursorWidth_.store(acq.cursorShapeWidth, std::memory_order_relaxed);
+        cursorHeight_.store(acq.cursorShapeHeight, std::memory_order_relaxed);
+        cursorKind_.store(static_cast<uint8_t>(acq.cursorShapeKind), std::memory_order_relaxed);
+        cursorVisible_.store(acq.cursor.visible ? 1U : 0U, std::memory_order_release);
+        if (acq.cursorShapeChanged && !acq.cursorShapeBytes.empty()) {
+            auto nextShape = std::make_unique<SharedCursorShape>();
+            nextShape->generation = cursorShapeGen_.load(std::memory_order_relaxed) + 1ULL;
+            nextShape->kind = acq.cursorShapeKind;
+            nextShape->width = acq.cursorShapeWidth;
+            nextShape->height = acq.cursorShapeHeight;
+            nextShape->pitch = acq.cursorShapePitch;
+            nextShape->bytes.assign(acq.cursorShapeBytes.begin(), acq.cursorShapeBytes.end());
+            publishedCursorShape_.store(nextShape.get(), std::memory_order_seq_cst);
+            waitPassClear(cursorShapePass_);
+            ownedCursorShape_ = std::move(nextShape);
+            cursorShapeGen_.store(ownedCursorShape_->generation, std::memory_order_release);
+        }
 
         if (ICursorSink* const curSink = cursorSink_.load(std::memory_order_acquire)) {
             CursorUpdate cu;

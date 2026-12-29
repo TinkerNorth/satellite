@@ -1943,7 +1943,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         satellite_link_sodium(${service_test})
         target_link_libraries(${service_test} PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
     endforeach()
-    target_sources(test_screen_service PRIVATE src/app/tray_screen.cpp)
+    target_sources(test_screen_service PRIVATE src/app/tray_screen.cpp src/net/screen_json.cpp)
 
     if(WIN32)
         satellite_add_pure_test(test_win_d3d11_warp

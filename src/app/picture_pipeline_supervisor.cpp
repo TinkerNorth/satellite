@@ -257,6 +257,23 @@ void PicturePipelineSupervisor::convergeVirtualReleases(ScreenService& svc) {
     }
 }
 
+void PicturePipelineSupervisor::detachMultiStream(ScreenService& svc, uint32_t streamId) {
+    const auto it = multiPictures_.find(streamId);
+    if (it == multiPictures_.end()) { return; }
+    const bool isCast = it->second.isCast;
+    auto& pool = svc.encodePool_.get();
+    svc.onPort([&] { pool.detachStream(streamId); });
+    {
+        const std::lock_guard<TrackedMutex> lock(svc.mutex_);
+        if (isCast) {
+            svc.lanes_.clearCastPicture();
+        } else {
+            svc.lanes_.clearPicture(streamId);
+        }
+    }
+    multiPictures_.erase(it);
+}
+
 void PicturePipelineSupervisor::detachMultiPictures(ScreenService& svc) {
     if (multiPictures_.empty()) { return; }
     auto& pool = svc.encodePool_.get();
@@ -475,6 +492,16 @@ void PicturePipelineSupervisor::convergePicture(ScreenService& svc) {
                 profileKey.bitrateBucketMbps = quantizeBitrateBucketMbps(initialBps);
 
                 std::string attachErr;
+                // M-3: wire cursor sink onto EncodePipelinePool for native separate-cursor streams.
+                if (!w.isCast && w.video.cursorChannel) {
+                    {
+                        const std::lock_guard<TrackedMutex> lock(svc.mutex_);
+                        if (ScreenLane* lane = svc.lanes_.find(sid)) {
+                            svc.cursorFanout_.setTarget(lane, svc.lanes_.senderWake());
+                        }
+                    }
+                    pool.setCursorSink(&svc.cursorFanout_);
+                }
                 const AttachedPipelineInfo attached = svc.onPort([&] {
                     return pool.attachStream(sid, hubSpec, profileKey, w.viewer, w.video,
                                              initialBps, limits.maxFrameBytes, w.hdrMode, *link,
@@ -773,8 +800,10 @@ void PicturePipelineSupervisor::convergePicture(ScreenService& svc) {
 }
 
 void PicturePipelineSupervisor::watchPicture(ScreenService& svc) {
+    const auto now = ScreenClock::now();
     if (!multiPictures_.empty()) {
         std::vector<std::tuple<uint32_t, bool, PictureStage, std::string>> broken;
+        std::vector<std::string> firstFrameVirtualDisplays;
         for (const auto& [sid, att] : multiPictures_) {
             if (att.link == nullptr) { continue; }
             if (const std::optional<PictureLink::Failure> failure = att.link->failure()) {
@@ -784,6 +813,26 @@ void PicturePipelineSupervisor::watchPicture(ScreenService& svc) {
                         ? std::string("the encoder gave hardly a frame that can be sent")
                         : std::string("the ") + stageName(failure->stage) + " stopped by itself (" +
                               std::to_string(failure->code) + ")");
+                continue;
+            }
+            // M-1: frame-stall watchdog on multi-stream EncodePipelinePool pipelines.
+            const std::optional<PictureLink::Owed> owed = att.link->owed(now);
+            const auto runs = now - att.startedAt;
+            if (owed && std::min(owed->waited, runs) >= PICTURE_OWED_FOR) {
+                broken.emplace_back(sid, att.isCast, owed->stage,
+                                    std::string("the ") + stageName(owed->stage) +
+                                        " did not answer for a second");
+                continue;
+            }
+            // M-4: mark virtual displays as having delivered frames once running smoothly.
+            if (!owed && runs >= 250ms && att.displaySourceId.rfind("virtual:", 0U) == 0U) {
+                firstFrameVirtualDisplays.push_back(att.displaySourceId);
+            }
+        }
+        if (!firstFrameVirtualDisplays.empty()) {
+            const std::lock_guard<TrackedMutex> lock(svc.mutex_);
+            for (const std::string& did : firstFrameVirtualDisplays) {
+                svc.domain_.onVirtualDisplayFirstFrame(did);
             }
         }
         for (const auto& [sid, isCast, stage, why] : broken) {
@@ -826,7 +875,6 @@ void PicturePipelineSupervisor::watchPicture(ScreenService& svc) {
                                          ")");
         return;
     }
-    const auto now = ScreenClock::now();
     const std::optional<PictureLink::Owed> owed = picture_.link->owed(now);
     const auto runs = now - picture_.startedAt;
     if (owed && std::min(owed->waited, runs) >= PICTURE_OWED_FOR) {

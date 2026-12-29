@@ -190,7 +190,8 @@ struct HostCapabilitiesState {
     DisplayStrategy activeDisplayStrategy = DisplayStrategy::PhysicalMirror;
     bool physicalMonitorsBlanked = false;
 
-    SeparateScreenReason separateScreenReason(uint32_t activeVirtualCount) const noexcept {
+    SeparateScreenReason
+    virtualDisplayUnavailableReason(uint32_t activeVirtualCount) const noexcept {
         if (virtualDisplayDriver.versionState == DriverVersionState::Outdated) {
             return SeparateScreenReason::DriverOutdated;
         }
@@ -210,23 +211,37 @@ struct HostCapabilitiesState {
             }
             return SeparateScreenReason::OsUnsupported;
         }
-        if (maxVirtualDisplays == 0U) return SeparateScreenReason::SingleDisplayOnly;
-        if (activeVirtualCount >= maxVirtualDisplays) return SeparateScreenReason::LimitReached;
+        if (maxVirtualDisplays == 0U) { return SeparateScreenReason::SingleDisplayOnly; }
+        if (activeVirtualCount >= maxVirtualDisplays) { return SeparateScreenReason::LimitReached; }
         return SeparateScreenReason::None;
     }
 
-    bool canCreateSeparateScreen(uint32_t activeVirtualCount) const noexcept {
-        return separateScreenReason(activeVirtualCount) == SeparateScreenReason::None;
+    SeparateScreenReason
+    separateScreenReason(uint32_t activeVirtualCount,
+                         bool hasUnusedPhysicalDisplay = false) const noexcept {
+        const SeparateScreenReason vdReason = virtualDisplayUnavailableReason(activeVirtualCount);
+        if (vdReason == SeparateScreenReason::None || hasUnusedPhysicalDisplay) {
+            return SeparateScreenReason::None;
+        }
+        return vdReason;
+    }
+
+    bool canCreateSeparateScreen(uint32_t activeVirtualCount,
+                                 bool hasUnusedPhysicalDisplay = false) const noexcept {
+        return separateScreenReason(activeVirtualCount, hasUnusedPhysicalDisplay) ==
+               SeparateScreenReason::None;
     }
 };
 
 // Privacy-safe per-display session summary for GET /api/screen `multiStream.sessions[]`
 // and GET /api/screen/streams. Never contains peer deviceId, deviceName, or foreign streamId.
 struct SessionSummary {
-    std::string displayId;
-    std::string displayLabel; // Always "Display N" or "Virtual Display N" (ERR-WIRE-06)
+    std::string displayId{};
+    std::string displayLabel{}; // Always "Display N" or "Virtual Display N" (ERR-WIRE-06)
     DisplaySourceKind displayKind = DisplaySourceKind::Physical;
-    std::optional<AppRef> activeApp;
+    std::optional<AppRef> activeApp{};
+    std::string activeAppId{};
+    std::string activeAppName{};
     bool appStarting = false;
     uint32_t viewerCount = 0U;
     bool joinable = true;
@@ -234,16 +249,27 @@ struct SessionSummary {
     bool hasAudio = false;
     bool includesCast = false;
     CastRef castRef = 0U;
+    std::string castTargetName{}; // Public mDNS TV name only (never paired client name)
     bool operator==(const SessionSummary&) const = default;
 };
 
 // Rich domain snapshot extending StreamRegistrySnapshot with anonymous session
-// summaries and canonical snake_case separateScreenReason.
+// summaries and canonical snake_case separateScreenReason / virtualDisplayUnavailableReason.
 struct DomainMultiStreamView {
-    StreamRegistrySnapshot snapshot;
-    std::vector<SessionSummary> sessions;
+    bool supported = true;
+    DeviceRole callerRole = DeviceRole::Guest;
+    StreamRegistrySnapshot snapshot{};
+    std::vector<SessionSummary> sessions{};
+    uint32_t activeStreamCount = 0U;
+    uint32_t activeViewerCount = 0U;
+    uint32_t activeVideoStreams = 0U;
+    uint32_t otherActiveVideoStreams = 0U;
+    bool canJoinActiveStream = false;
+    bool canStartSeparateScreen = false;
+    bool canCreateVirtualDisplay = false;
+    bool hasUnusedPhysicalDisplay = false;
     SeparateScreenReason separateScreenReason = SeparateScreenReason::None;
-    bool canCreateSeparateScreen = false;
+    SeparateScreenReason virtualDisplayUnavailableReason = SeparateScreenReason::None;
     uint8_t capturedAudioChannels = 2U;
 };
 

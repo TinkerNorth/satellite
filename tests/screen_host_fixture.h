@@ -756,6 +756,7 @@ struct ScreenDevice {
     ScreenDevice(ScreenHostFixture& h, const std::string& id) : host(h) {
         caller.deviceId = id;
         caller.name = "Phone " + id;
+        caller.role = DeviceRole::Admin;
         randombytes_buf(caller.pairingKey.data(), caller.pairingKey.size());
         caller.ipv4 = htonl(INADDR_LOOPBACK);
         randombytes_buf(salt.data(), salt.size());

@@ -1063,7 +1063,8 @@ static void writeScreenRoute(const RouteServices& services, const Request& req, 
         return;
     }
     satellite::screen::ScreenCaller caller{auth.deviceId, auth.device.name, auth.pairingKey,
-                                           satellite::parseIPv4Nbo(req.remote_addr)};
+                                           satellite::parseIPv4Nbo(req.remote_addr),
+                                           auth.device.role};
     const ScreenAnswer answer = services.screen->put(caller, request);
     sodium_memzero(caller.pairingKey.data(), caller.pairingKey.size());
     switch (answer) {
@@ -1282,7 +1283,8 @@ static void createStreamV8Route(const RouteServices& services, const Request& re
         return;
     }
     satellite::screen::ScreenCaller caller{auth.deviceId, auth.device.name, auth.pairingKey,
-                                           satellite::parseIPv4Nbo(req.remote_addr)};
+                                           satellite::parseIPv4Nbo(req.remote_addr),
+                                           auth.device.role};
     satellite::screen::StreamEntry entry;
     satellite::screen::StreamSalt salt{};
     satellite::screen::ViewerTag tag{};

@@ -656,7 +656,7 @@ void CastSession::loseLink(CastTrouble trouble) {
     if (eligibleReconnect) {
         if (open) out_.emplace_back(CloseLink{});
         const uint8_t attempt = reconnectAttempt_++;
-        const TimeMs backoffMs = static_cast<TimeMs>(SECOND) << attempt; // 1s, 2s, 4s
+        const auto backoffMs = static_cast<TimeMs>(uint64_t{SECOND} << attempt); // 1s, 2s, 4s
         pingAt_ = NEVER;
         silentAt_ = NEVER;
         connected_ = false;

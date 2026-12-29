@@ -105,6 +105,9 @@ struct SoundSupport {
     SoundStrategy strategyActive = SoundStrategy::LoopbackShared;
     double periodMs = 5.0;
     uint8_t capturedChannels = 2;
+    // Maximum negotiable channels supported by this host's capture/virtual-sink pipeline
+    // (0 = infer from platform/virtualSink/capturedChannels). Distinct from live capturedChannels!
+    uint8_t maxChannels = 0U;
     bool perAppIsolationSupported = false;
 };
 
@@ -118,7 +121,7 @@ struct SoundStart {
 struct SoundStartResult {
     bool started = false;
     SoundReason reason = SoundReason::CaptureFailed; // why not
-    std::string detail;                              // as in SoundSupport
+    std::string detail{};                            // as in SoundSupport
     int64_t code = 0;
     uint8_t capturedChannels = 0U;
 };

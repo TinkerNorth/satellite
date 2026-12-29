@@ -94,6 +94,7 @@ void testWindowsFallbackChain() {
               std::string("unhealthy"));
     EXPECT_EQ(std::string(separateScreenReasonName(SeparateScreenReason::DriverOutdated)),
               std::string("driver_outdated"));
+    EXPECT(separateScreenReasonName(SeparateScreenReason::None) == nullptr);
 
     // Without Satellite VDD, auto selects 3rd-party VDD (SudoVDA).
     probe.satelliteVddInstalled = false;

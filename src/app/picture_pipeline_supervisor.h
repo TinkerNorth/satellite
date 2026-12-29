@@ -28,6 +28,7 @@ class PicturePipelineSupervisor {
     void convergePicture(ScreenService& svc);
     void detachPicture(ScreenService& svc);
     void detachMultiPictures(ScreenService& svc);
+    void detachMultiStream(ScreenService& svc, uint32_t streamId);
     void watchPicture(ScreenService& svc);
     void convergeKeepAwake(ScreenService& svc);
 

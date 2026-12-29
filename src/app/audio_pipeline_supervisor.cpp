@@ -94,6 +94,27 @@ void AudioPipelineSupervisor::detach(ScreenService& svc) {
     if (hadExternal) { svc.externalStopCv_.notify_all(); }
 }
 
+void AudioPipelineSupervisor::removeSubscriber(ScreenService& svc, uint32_t streamId) {
+    const auto it = audioSubscribers_.find(streamId);
+    if (it == audioSubscribers_.end()) { return; }
+    const bool wasExternal = it->second.isExternal;
+    svc.audioHub_.removeSubscriber(streamId);
+    audioSubscribers_.erase(it);
+    if (wasExternal) {
+        {
+            const std::lock_guard<TrackedMutex> lock(svc.mutex_);
+            svc.externalSoundActive_ = false;
+            svc.externalSoundGen_ = 0U;
+        }
+        svc.externalStopCv_.notify_all();
+    }
+    if (audioSubscribers_.empty()) {
+        detach(svc);
+    } else {
+        soundStream_ = audioSubscribers_.begin()->first;
+    }
+}
+
 void AudioPipelineSupervisor::converge(ScreenService& svc) {
     struct WantedAudioSub {
         uint8_t channels = 2U;
@@ -268,6 +289,14 @@ void AudioPipelineSupervisor::converge(ScreenService& svc) {
     }
 
     soundStream_ = audioSubscribers_.begin()->first;
+    // M-2: soundStrategyLocked reflects BOTH owner-pinned strategy and active AudioRouteMode::Both,
+    // updated even on the no-restart fast path so stale locked state never lingers.
+    const bool strategyLocked =
+        (svc.configuredSoundStrategy() != SoundStrategy::Auto) || anyRouteBoth;
+    {
+        const std::lock_guard<TrackedMutex> lock(svc.mutex_);
+        svc.domain_.capabilitiesMut().soundStrategyLocked = strategyLocked;
+    }
     // AUD-1 / AUD-5: never restart ISoundPort on downgrade (7.1 -> 5.1 -> 2.0) when capture
     // is already running at >= maxChannels with the same strategy/source/pid!
     const bool needPortRestart =
@@ -308,7 +337,7 @@ void AudioPipelineSupervisor::converge(ScreenService& svc) {
         const std::lock_guard<TrackedMutex> lock(svc.mutex_);
         svc.domain_.capabilitiesMut().capturedAudioChannels = capturedChannels_;
         svc.domain_.capabilitiesMut().audioRecovering = false;
-        svc.domain_.capabilitiesMut().soundStrategyLocked = anyRouteBoth;
+        svc.domain_.capabilitiesMut().soundStrategyLocked = strategyLocked;
     }
 }
 

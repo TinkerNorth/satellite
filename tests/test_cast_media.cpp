@@ -309,6 +309,124 @@ void testOversizedCastFrameExceedingRetransmitRing() {
     peer.stop();
 }
 
+void testCoWatchingCastStopPreservesNativeViewer() {
+    TEST("B-7: stopping Cast while co-watching on EncodePipelinePool + AudioCaptureHub preserves "
+         "the sibling Native viewer's live video and audio without interruption");
+    struct MiniHub final : IDisplayCaptureHub {
+        std::atomic<bool> live{false};
+        DisplayCaptureHubInfo inf;
+        bool start(const DisplayCaptureHubStart& spec, std::string&) override {
+            inf.sourceId = spec.sourceId;
+            inf.width = 1280U;
+            inf.height = 720U;
+            inf.refreshHz = 60U;
+            live.store(true);
+            return true;
+        }
+        void stop() noexcept override { live.store(false); }
+        bool running() const noexcept override { return live.load(); }
+        DisplayCaptureHubInfo info() const override { return inf; }
+        void setCursorSink(ICursorSink*) noexcept override {}
+        uint64_t latestFrameSequence() const noexcept override { return 1ULL; }
+        void* nativeHubPointer() noexcept override { return nullptr; }
+    };
+    struct MiniPipe final : IEncodePipeline {
+        std::atomic<bool> stopFlag{false};
+        std::atomic<bool> live{false};
+        std::thread worker;
+        bool start(IDisplayCaptureHub&, const EncodePipelineStart&, IPictureSink& sink,
+                   std::string&) override {
+            stopFlag.store(false);
+            live.store(true);
+            worker = std::thread([this, &sink] {
+                const std::vector<uint8_t> idr = {0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E,
+                                                  0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,
+                                                  0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21};
+                const std::vector<uint8_t> pSlice = {0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22};
+                while (!stopFlag.load()) {
+                    if (const auto ord = sink.takeOrder(true)) {
+                        const bool isKey = (ord->kind == PictureOrderKind::Keyframe);
+                        EncodedPicture pic;
+                        pic.frame = ord->frame;
+                        pic.refFrame = isKey ? 0U : ord->refFrame;
+                        pic.annexB = isKey ? std::span<const uint8_t>(idr)
+                                           : std::span<const uint8_t>(pSlice);
+                        pic.capturedAt = std::chrono::steady_clock::now();
+                        sink.onPicture(pic);
+                    }
+                    std::this_thread::sleep_for(12ms);
+                }
+            });
+            return true;
+        }
+        void stop() noexcept override {
+            stopFlag.store(true);
+            if (worker.joinable()) { worker.join(); }
+            live.store(false);
+        }
+        void setTargetBitrate(uint64_t) noexcept override {}
+        void requestKeyframe() noexcept override {}
+        bool running() const noexcept override { return live.load(); }
+    };
+
+    EncodePoolFactories factories;
+    factories.makeCaptureHub = [] { return std::make_unique<MiniHub>(); };
+    factories.makeEncodePipeline = [] { return std::make_unique<MiniPipe>(); };
+
+    const Keys keys;
+    const uint16_t mdnsPort = quietPort();
+    const auto bridge = std::make_shared<CastMediaBridge>();
+    CastControl control(loopbackSetup(Proof(keys).anchors(), mdnsPort, bridge));
+    ScreenHostFixture host({}, {}, &control, bridge, nullptr, std::move(factories));
+    host.screen.start();
+
+    CastWebRtcPeer peer;
+    Habits habits;
+    habits.offerSdp = peer.offerSdp();
+    habits.onAnswer = [&peer](const std::string& sdp) { peer.onAnswer(sdp); };
+    FakeTv tv(keys, mdnsPort, habits);
+
+    ScreenDevice nativeViewer(host, "cowatch-native");
+    EXPECT(nativeViewer.play() == ScreenAnswer::Ok);
+    EXPECT(nativeViewer.sees(10));
+    EXPECT(nativeViewer.hears());
+
+    std::vector<CastDevice> found;
+    EXPECT(waitUntil([&] {
+        found = host.screen.castTargets(0).found;
+        return !found.empty();
+    }));
+    if (found.empty()) {
+        peer.stop();
+        return;
+    }
+
+    // Add Cast as a peer stream via v8 createStreamV8 (both Native and Cast active
+    // simultaneously!).
+    CreateStreamRequest castReq;
+    castReq.transport = StreamTransport::CastWebRtc;
+    castReq.castTarget = found[0].target;
+    castReq.audioRoute = AudioRouteMode::WithStream;
+    const auto castOut =
+        host.screen.createStreamV8(nativeViewer.caller, DeviceRole::Admin, castReq);
+    EXPECT(castOut.error == DomainError::None);
+    EXPECT(waitUntil(
+        [&] { return peer.videoFrames.load() >= 10U && peer.audioPackets.load() >= 5U; }, 5s));
+
+    // Stop ONLY Cast -> dropActiveMedia() MUST NOT tear down the sibling Native viewer!
+    const auto delOut = host.screen.deleteStreamV8(nativeViewer.caller.deviceId, DeviceRole::Admin,
+                                                   castOut.streamId, false);
+    EXPECT(delOut.error == DomainError::None);
+    EXPECT(waitUntil([&] { return !host.screen.overview().cast.has_value(); }, 5s));
+
+    const uint32_t framesAfter = nativeViewer.viewer->frames.load();
+    const uint32_t soundsAfter = nativeViewer.viewer->sounds.load();
+    EXPECT(waitUntil([&] { return nativeViewer.viewer->frames.load() >= framesAfter + 10U; }, 3s));
+    EXPECT(waitUntil([&] { return nativeViewer.viewer->sounds.load() >= soundsAfter + 10U; }, 3s));
+    EXPECT_EQ(nativeViewer.viewer->ends.load(), 0U);
+    peer.stop();
+}
+
 } // namespace
 
 int main() {
@@ -318,5 +436,6 @@ int main() {
         testCastStartFailureTakeoverAndDisplayChange();
         testHungPipelineSendsFailedStopToTv();
         testOversizedCastFrameExceedingRetransmitRing();
+        testCoWatchingCastStopPreservesNativeViewer();
     });
 }

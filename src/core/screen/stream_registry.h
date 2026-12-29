@@ -417,6 +417,7 @@ struct PatchStreamRequest {
     std::optional<AudioSourceKind> audioSource;
     std::optional<uint32_t> audioTargetPid;
     std::optional<SoundStrategy> soundStrategy;
+    std::optional<SessionModeKind> sessionMode;
     std::optional<QuickSettings> quickSettings;
 };
 

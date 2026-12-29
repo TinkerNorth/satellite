@@ -74,6 +74,22 @@ class WinDisplayCaptureHub final : public IDisplayCaptureHub {
     bool registerConsumerEvent(HANDLE eventHandle) noexcept;
     void unregisterConsumerEvent(HANDLE eventHandle) noexcept;
 
+    // Lock-free cursor overlay + PassCount-guarded shape snapshot for GPU compositing
+    // in WinEncodePipeline when a viewer does not use the separate cursor channel (M-3).
+    struct SharedCursorShape {
+        uint64_t generation = 0ULL;
+        CursorShapeKind kind = CursorShapeKind::None;
+        uint32_t width = 0U;
+        uint32_t height = 0U;
+        uint32_t pitch = 0U;
+        std::vector<uint8_t> bytes;
+    };
+    uint64_t cursorShapeGeneration() const noexcept {
+        return cursorShapeGen_.load(std::memory_order_acquire);
+    }
+    bool copyCursorShapeIfNewer(uint64_t& lastGen, SharedCursorShape& out) const;
+    CursorOverlay latestCursorOverlay() const noexcept;
+
     // Non-blocking lock-free snapshot of the newest published slot; increments
     // `activeReaders` so the producer prefers uncontested slots. Caller MUST call
     // `releaseSlot(slotIndex)` once its GPU Wait + convert pass is queued.
@@ -122,6 +138,18 @@ class WinDisplayCaptureHub final : public IDisplayCaptureHub {
     std::array<CapturedFrameSlotMeta, CAPTURE_HUB_RING_SLOTS> slots_{};
     std::array<std::atomic<HANDLE>, MAX_CAPTURE_CONSUMERS> consumerEvents_{};
     mutable PassCount consumerWakePass_{};
+
+    // Producer-owned cursor shape + lock-free published snapshot (0 locks on hot threads).
+    std::unique_ptr<SharedCursorShape> ownedCursorShape_;
+    std::atomic<const SharedCursorShape*> publishedCursorShape_{nullptr};
+    mutable PassCount cursorShapePass_{};
+    std::atomic<uint64_t> cursorShapeGen_{0ULL};
+    std::atomic<uint8_t> cursorVisible_{0U};
+    std::atomic<uint8_t> cursorKind_{static_cast<uint8_t>(CursorShapeKind::None)};
+    std::atomic<int32_t> cursorX_{0};
+    std::atomic<int32_t> cursorY_{0};
+    std::atomic<uint32_t> cursorWidth_{0U};
+    std::atomic<uint32_t> cursorHeight_{0U};
 
     DxgiCapture dxgi_;
     WinVirtualDisplayPool* vddPool_ = nullptr;

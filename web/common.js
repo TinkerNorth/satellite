@@ -215,6 +215,7 @@ function openModal(id, opts = {}) {
   const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const dismissible = opts.dismissible !== false;
   modal.style.display = 'flex';
+  modal.style.zIndex = String(10000 + modalStack.length + 1);
   setBackgroundInert(true);
   const onBackdropClick = (e) => {
     if (e.target === modal && dismissible) closeModal(id);
@@ -242,7 +243,10 @@ function openModal(id, opts = {}) {
 
 function closeModal(id, skipCallback) {
   const modal = document.getElementById(id);
-  if (modal) modal.style.display = 'none';
+  if (modal) {
+    modal.style.display = 'none';
+    modal.style.zIndex = '';
+  }
   const idx = modalStack.findIndex(entry => entry.id === id);
   if (idx < 0) return;
   const [entry] = modalStack.splice(idx, 1);
@@ -543,7 +547,7 @@ async function reconnectAfterOffline() {
   isOffline = false;
   const restoreLocation = locationBeforeOffline || '/dashboard';
   locationBeforeOffline = null;
-  window.history.replaceState({}, '', restoreLocation);
+  window.history.replaceState({ navIdx: currentNavIdx }, '', restoreLocation);
   const reloading = typeof updatesReloadIfRestarted === 'function' && await updatesReloadIfRestarted();
   if (!reloading) route();
 }
@@ -696,19 +700,26 @@ function enterView(id) {
 
 function route() {
   const path = window.location.pathname;
+  const suffix = (window.location.search || '') + (window.location.hash || '');
 
   if (path === '/settings') {
     enterView('view-settings');
   } else if (path === '/debug') {
     enterView('view-debug');
   } else if (path === '/diagnostics' || path === '/logs') {
-    if (path === '/logs') window.history.replaceState({}, '', '/diagnostics');
+    if (path === '/logs') {
+      window.history.replaceState({ navIdx: currentNavIdx }, '', '/diagnostics' + suffix);
+    }
     enterView('view-diagnostics');
   } else if (path === '/support' || path === '/donate') {
-    if (path === '/donate') window.history.replaceState({}, '', '/support');
+    if (path === '/donate') {
+      window.history.replaceState({ navIdx: currentNavIdx }, '', '/support' + suffix);
+    }
     enterView('view-donate');
   } else {
-    if (path !== '/dashboard') window.history.replaceState({}, '', '/dashboard');
+    if (path !== '/dashboard') {
+      window.history.replaceState({ navIdx: currentNavIdx }, '', '/dashboard' + suffix);
+    }
     enterView('view-dashboard');
   }
 }

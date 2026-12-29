@@ -217,10 +217,10 @@ struct PictureStartResult {
     bool started = false;
     PictureStage stage = PictureStage::Capture;           // where it failed
     PictureReason reason = PictureReason::GraphicsFailed; // and why
-    std::string detail;                                   // as in PictureSupport
+    std::string detail{};                                 // as in PictureSupport
     int64_t code = 0;
     DisplayStrategy activeStrategy = DisplayStrategy::Auto;
-    std::string displaySourceId;
+    std::string displaySourceId{};
 };
 
 class IPicturePort {

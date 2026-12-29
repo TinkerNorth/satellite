@@ -23,6 +23,7 @@ class AudioPipelineSupervisor {
 
     void converge(ScreenService& svc);
     void detach(ScreenService& svc);
+    void removeSubscriber(ScreenService& svc, uint32_t streamId);
     void watch(ScreenService& svc);
 
     bool portStarted() const noexcept { return audioPortStarted_; }
