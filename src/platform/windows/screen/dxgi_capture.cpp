@@ -170,12 +170,18 @@ bool createDeviceOnAdapter(HMODULE d3d11Module, IDXGIAdapter1* adapter,
     // Display / headless VMs so its worker pool never runs after FreeLibrary.
     pinLoadedSystemDll(L"d3d10warp.dll");
     enableD3D11Multithread(outDevice.get());
+    // LIVE-SAT-6: elevate GPU command-queue priority so HLSL color convert / encode
+    // never stalls behind heavy 3D games. Best-effort (harmless if lacking privilege).
+    ComPtr<IDXGIDevice> dxgiDev;
+    if (SUCCEEDED(outDevice->QueryInterface(__uuidof(IDXGIDevice), dxgiDev.vput())) && dxgiDev) {
+        (void)dxgiDev->SetGPUThreadPriority(7);
+    }
     return true;
 }
 
 bool findTargetOutput(IDXGIFactory1* factory, std::string_view targetDisplayId,
                       ComPtr<IDXGIAdapter1>& outAdapter, ComPtr<IDXGIOutput>& outOutput,
-                      WinDisplaySnapshot& outSnap) {
+                      WinDisplaySnapshot& outSnap, bool failIfTargetNotFound = false) {
     outSnap = {};
     ComPtr<IDXGIAdapter1> primaryAdapter;
     ComPtr<IDXGIOutput> primaryOutput;
@@ -232,6 +238,7 @@ bool findTargetOutput(IDXGIFactory1* factory, std::string_view targetDisplayId,
         }
     }
 
+    if (!outOutput && !targetDisplayId.empty() && failIfTargetNotFound) { return false; }
     if (!outOutput && primaryOutput) {
         outAdapter = std::move(primaryAdapter);
         outOutput = std::move(primaryOutput);
@@ -320,7 +327,7 @@ CursorShapeKind cursorKindFromDxgi(UINT type) noexcept {
 
 } // namespace
 
-WinDisplaySnapshot probeDisplayById(std::string_view targetDisplayId) {
+WinDisplaySnapshot probeDisplayById(std::string_view targetDisplayId, bool failIfTargetNotFound) {
     WinDisplaySnapshot snap;
     const UniqueModule dxgiMod = loadSystem32Dll(L"dxgi.dll");
     if (!dxgiMod) return snap;
@@ -333,7 +340,7 @@ WinDisplaySnapshot probeDisplayById(std::string_view targetDisplayId) {
 
     ComPtr<IDXGIAdapter1> adapter;
     ComPtr<IDXGIOutput> output;
-    findTargetOutput(factory.get(), targetDisplayId, adapter, output, snap);
+    findTargetOutput(factory.get(), targetDisplayId, adapter, output, snap, failIfTargetNotFound);
     return snap;
 }
 
@@ -393,7 +400,7 @@ bool createD3D11DeviceForAdapterLuid(uint32_t luidLow, int32_t luidHigh, UniqueM
 }
 
 bool DxgiCapture::initialize(std::string& errorDetail, int64_t& errorCode,
-                             std::string_view targetDisplayId) {
+                             std::string_view targetDisplayId, bool failIfTargetNotFound) {
     shutdown();
     targetDisplayId_ = std::string(targetDisplayId);
 
@@ -434,7 +441,8 @@ bool DxgiCapture::initialize(std::string& errorDetail, int64_t& errorCode,
 
         ComPtr<IDXGIAdapter1> adapter;
         ComPtr<IDXGIOutput> output;
-        if (!findTargetOutput(factory.get(), targetDisplayId_, adapter, output, display_)) {
+        if (!findTargetOutput(factory.get(), targetDisplayId_, adapter, output, display_,
+                              failIfTargetNotFound)) {
             errorDetail = "no active desktop display found";
             errorCode = static_cast<int64_t>(DXGI_ERROR_NOT_FOUND);
             return false;

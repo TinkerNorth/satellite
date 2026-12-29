@@ -33,7 +33,7 @@ class CastVisit {
   public:
     // `sender`: what this PC goes by on the link.
     CastVisit(screen::CastRef device, AnnouncedDevice where, const VisitHost& host,
-              std::string sender);
+              std::string sender, uint8_t maxReconnectRetries = 0U);
 
     // Where the device is by now, for the next connection.
     void isAt(AnnouncedDevice where) { where_ = std::move(where); }

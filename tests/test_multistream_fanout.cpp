@@ -16,7 +16,9 @@ class RecordingPictureSink final : public IPictureSink {
     PictureOrder nextOrder{PictureOrderKind::Next, 1U, 0U, 20000U, 100000U, 20'000'000ULL};
     bool hasOrder = true;
     int received = 0;
+    int leftOutCount = 0;
     uint32_t lastFrame = 0U;
+    uint32_t lastRefFrame = 0U;
     size_t lastBytes = 0U;
 
     std::optional<PictureOrder> takeOrder(bool /*fresh*/) noexcept override {
@@ -26,10 +28,11 @@ class RecordingPictureSink final : public IPictureSink {
     void onPicture(const EncodedPicture& pic) noexcept override {
         ++received;
         lastFrame = pic.frame;
+        lastRefFrame = pic.refFrame;
         lastBytes = pic.annexB.size();
     }
     void onCannot() noexcept override {}
-    void onLeftOut() noexcept override {}
+    void onLeftOut() noexcept override { ++leftOutCount; }
     void onBlocked(bool) noexcept override {}
     void onFailed(PictureStage, int64_t) noexcept override {}
 };
@@ -125,6 +128,55 @@ static void test_fanout_picture_sink_and_pool_reuse() {
     EXPECT_EQ(subA.lastFrame, 10U);
     EXPECT_EQ(subB.received, 1);
     EXPECT_EQ(subB.lastFrame, 42U);
+    EXPECT_EQ(subB.lastRefFrame, 0U);
+
+    TEST("FanoutPictureSink ERR-WIRE-19: per-subscriber refFrame rewrite, LeftOut on delta "
+         "P-frame for keyframe-waiting joiner, cooldown bypass, and Repair->Keyframe promotion");
+    // 1. Steady-state delta P-frame rewrites per-subscriber refFrame (subA: 11->10, subB: 43->42).
+    subA.nextOrder = PictureOrder{PictureOrderKind::Next, 11U, 10U, 15000U, 100000U, 20'000'000ULL};
+    subB.nextOrder = PictureOrder{PictureOrderKind::Next, 43U, 42U, 25000U, 80000U, 40'000'000ULL};
+    const auto pOrd = fanout.takeOrder(true);
+    EXPECT(pOrd.has_value() && pOrd->kind == PictureOrderKind::Next);
+    if (pOrd.has_value()) {
+        EncodedPicture pFrame;
+        pFrame.annexB = nalu;
+        pFrame.frame = pOrd->frame;
+        pFrame.refFrame = pOrd->frame - 1U;
+        fanout.onPicture(pFrame);
+    }
+    EXPECT_EQ(subA.lastFrame, 11U);
+    EXPECT_EQ(subA.lastRefFrame, 10U);
+    EXPECT_EQ(subB.lastFrame, 43U);
+    EXPECT_EQ(subB.lastRefFrame, 42U);
+
+    // 2. Newly joining subscriber C (frame 1, refFrame 0) bypasses 250 ms KEYFRAME_COOLDOWN!
+    RecordingPictureSink subJoiner;
+    subJoiner.nextOrder =
+        PictureOrder{PictureOrderKind::Keyframe, 1U, 0U, 20000U, 100000U, 20'000'000ULL};
+    EXPECT(fanout.addSubscriber(3U, &subJoiner));
+    const auto joinOrd = fanout.takeOrder(true);
+    EXPECT(joinOrd.has_value() && joinOrd->kind == PictureOrderKind::Keyframe);
+
+    // 3. ERR-WIRE-19: if encoder emits a delta P-frame while subJoiner wanted Keyframe/refFrame=0,
+    //    subJoiner MUST receive onLeftOut() (NEVER onPicture with refFrame=0 stamped onto a
+    //    P-frame!).
+    EncodedPicture deltaPic;
+    deltaPic.annexB = nalu;
+    deltaPic.frame = 12U;
+    deltaPic.refFrame = 11U;
+    fanout.onPicture(deltaPic);
+    EXPECT_EQ(subJoiner.received, 0);
+    EXPECT_EQ(subJoiner.leftOutCount, 1);
+    EXPECT_EQ(subA.received, 3);
+
+    // 4. Shared Repair order with 2+ subscribers promotes to Keyframe (MS-SAT-2B).
+    fanout.removeSubscriber(3U);
+    subA.nextOrder =
+        PictureOrder{PictureOrderKind::Repair, 13U, 8U, 15000U, 100000U, 20'000'000ULL};
+    subB.nextOrder = PictureOrder{PictureOrderKind::Next, 45U, 44U, 25000U, 80000U, 40'000'000ULL};
+    const auto repOrd = fanout.takeOrder(true);
+    EXPECT(repOrd.has_value());
+    fanout.onPicture(EncodedPicture{nalu, 13U, 0U, {}, 0U, 0U, false, false});
 
     fanout.removeSubscriber(1U);
     EXPECT_EQ(fanout.subscriberCount(), 1U);

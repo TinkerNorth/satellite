@@ -197,6 +197,9 @@ std::optional<ReceiverSaid> readReceiverSaid(const std::string& textSaid) {
     if (type == "STREAM_OFFER") return toldOf(said, readOffer(said));
     if (type == "STREAM_ICE") return toldOf(said, readCandidate(said));
     if (type == "STREAM_METRICS") return ReceiverSaid{requestIdOf(said), readFigures(said)};
+    if (type == "RECEIVER_LEAVE") {
+        return ReceiverSaid{requestIdOf(said), ReceiverLeave{jsonStr(said, "sessionId")}};
+    }
     if (type == "ERROR") {
         return ReceiverSaid{requestIdOf(said), valueOf(RECEIVER_FAULTS, jsonStr(said, "code"),
                                                        ReceiverFault::Unknown)};
@@ -223,7 +226,8 @@ std::string appPrepareRequest(uint32_t requestId, const LaunchAppInfo& app) {
 // that the TV can tell a still picture from a sender that has stopped.
 std::string startRequest(uint32_t requestId, bool sound, StreamOverlayMode overlay,
                          std::optional<screen::CaptureStrategy> captureStrategy,
-                         const std::optional<LaunchAppInfo>& app) {
+                         const std::optional<LaunchAppInfo>& app,
+                         std::optional<uint32_t> viewerCount) {
     JsonOut out = {{"type", "STREAM_START"},
                    {"mode", "webrtc-media"},
                    {"audio", sound},
@@ -233,6 +237,9 @@ std::string startRequest(uint32_t requestId, bool sound, StreamOverlayMode overl
                    {"frameKeepalive", true},
                    {"requestId", std::to_string(requestId)}};
     if (captureStrategy) { out["captureStrategy"] = screen::captureStrategyName(*captureStrategy); }
+    if (viewerCount && *viewerCount >= 1U && *viewerCount <= 16U) {
+        out["viewerCount"] = *viewerCount;
+    }
     if (app && !app->title.empty()) {
         JsonOut appObj = {{"title", app->title}};
         if (!app->subtitle.empty()) appObj["subtitle"] = app->subtitle;
@@ -249,7 +256,8 @@ std::string overlayRequest(uint32_t requestId, StreamOverlayMode overlay) {
                      {"requestId", std::to_string(requestId)}});
 }
 
-std::string streamNoticeRequest(std::string_view kind, std::string_view label) {
+std::string streamNoticeRequest(std::string_view kind, std::string_view label,
+                                std::optional<uint32_t> viewerCount) {
     JsonOut out = {{"type", "STREAM_NOTICE"}, {"kind", std::string(kind)}};
     if (!label.empty()) {
         std::string safe;
@@ -260,6 +268,9 @@ std::string streamNoticeRequest(std::string_view kind, std::string_view label) {
             if (safe.size() == 32U) break;
         }
         if (!safe.empty()) out["label"] = std::move(safe);
+    }
+    if (viewerCount && *viewerCount >= 1U && *viewerCount <= 16U) {
+        out["viewerCount"] = *viewerCount;
     }
     return jsonDump(out);
 }

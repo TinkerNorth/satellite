@@ -82,7 +82,7 @@
   <div class="modal-overlay" id="restart-modal" role="dialog" aria-modal="true" aria-labelledby="restart-modal-title" style="display:none">
     <div class="modal-card">
       <h2 class="section-title" id="restart-modal-title"><img src="img/icons/lightning_bolt.svg" alt="" class="emoji-icon"> <span data-i18n="modal.restart.title">Restart to Install</span></h2>
-      <p class="modal-body" id="restart-modal-body">Satellite will close and install the update. It will reconnect automatically when the new version launches.</p>
+      <p class="modal-body" id="restart-modal-body" data-i18n="modal.restart.body-default">Satellite will close and install the update. It will reconnect automatically when the new version launches.</p>
       <p class="modal-warning" id="restart-modal-warning" data-i18n="modal.restart.warning" style="display:none">Active connections will be dropped during the restart.</p>
       <div class="btn-row modal-actions">
         <button class="btn btn-undo" id="restart-modal-cancel" type="button" data-i18n="modal.restart.cancel">Cancel</button>
@@ -191,7 +191,7 @@
                 <span data-i18n="dashboard.screen.title">Screen</span>
               </h2>
               <div class="screen-header-actions">
-                <button class="btn btn-undo btn-compact" id="screen-panic-mute" type="button" data-i18n="dashboard.screen.panic-mute" hidden>Panic mute guests</button>
+                <button class="btn btn-undo btn-compact" id="screen-panic-mute" type="button" data-i18n="dashboard.screen.panic-mute" hidden>Pause guest input</button>
                 <button class="btn btn-undo btn-compact" id="screen-restore-displays" type="button" data-i18n="dashboard.screen.restore-displays" hidden>Restore physical displays</button>
                 <button class="btn btn-undo btn-compact" id="screen-stop" type="button" data-i18n="dashboard.screen.stop">Stop</button>
               </div>
@@ -207,8 +207,10 @@
                 <span class="screen-detail" id="screen-behind" data-i18n="dashboard.screen.behind">The device can't keep up, so fewer frames are sent.</span>
               </div>
             </div>
+            <div class="screen-active-displays" id="screen-active-displays" hidden></div>
             <div class="screen-roster" id="screen-roster" hidden></div>
             <div class="screen-cast-controls" id="screen-cast-controls" hidden>
+              <p class="screen-detail" id="screen-cast-status-note" role="status" hidden></p>
               <div class="row">
                 <label for="screen-cast-target" data-i18n="dashboard.screen.cast.label">Show on TV</label>
                 <div class="btn-row">
@@ -217,7 +219,7 @@
                 </div>
               </div>
               <div class="row" id="screen-cast-overlay-row" hidden>
-                <label for="screen-cast-overlay" data-i18n="dashboard.screen.cast.overlay">TV stats overlay</label>
+                <label for="screen-cast-overlay" data-i18n="dashboard.screen.cast.overlay">TV telemetry</label>
                 <select id="screen-cast-overlay" class="form-input">
                   <option value="off" data-i18n="dashboard.screen.cast.overlay.off">Off</option>
                   <option value="intro" data-i18n="dashboard.screen.cast.overlay.intro">Intro</option>
@@ -271,7 +273,7 @@
                 <span data-i18n="dashboard.region.pairing">Pairing</span>
               </h2>
               <div class="btn-row">
-                <select id="pin-digits" class="form-input" aria-label="PIN length">
+                <select id="pin-digits" class="form-input" data-i18n-attr="aria-label:pin.digits.aria" aria-label="PIN length">
                   <option value="4" data-i18n="pin.digits.4">4 digits</option>
                   <option value="6" data-i18n="pin.digits.6">6 digits</option>
                 </select>
@@ -291,12 +293,15 @@
                 <span class="pin-display pin-display-prev" id="pin-previous">-</span>
               </div>
             </div>
-            <div class="stat" id="pin-qr-row" hidden>
-              <span class="label" data-i18n="pin.qr.label">Pairing link</span>
-              <span class="value">
-                <code id="pin-qr-uri"></code>
-                <button class="btn btn-undo btn-copy" id="btn-copy-qr" type="button" data-i18n="common.copy">Copy</button>
-              </span>
+            <div class="pin-qr-box" id="pin-qr-row" hidden>
+              <div id="pin-qr-svg"></div>
+              <div class="stat">
+                <span class="label" data-i18n="pin.qr.label">Pairing link</span>
+                <span class="value">
+                  <code id="pin-qr-uri"></code>
+                  <button class="btn btn-undo btn-copy" id="btn-copy-qr" type="button" data-i18n="common.copy">Copy</button>
+                </span>
+              </div>
             </div>
             <p class="hint" id="pin-hint" data-i18n="pin.hint.closed">Pairing window is closed. Open a 2-minute window when you are ready to pair a device.</p>
           </section>
@@ -348,16 +353,10 @@
         <section class="surface-card settings-card">
           <h2 class="section-title" data-i18n="settings.input-audio.title">Input &amp; Audio</h2>
           <div class="toggle-row">
-            <label for="settings-allowMouseControl" data-i18n="settings.mouse.label">Allow mouse control</label>
-            <label class="switch"><input type="checkbox" id="settings-allowMouseControl" checked><span class="slider"></span></label>
+            <label for="settings-allowMouseControl" data-i18n="settings.mouse.label">Allow keyboard and mouse control</label>
+            <label class="switch"><input type="checkbox" id="settings-allowMouseControl"><span class="slider"></span></label>
           </div>
-          <p class="hint" data-i18n="settings.mouse.hint">Let paired Dish devices move this PC's pointer and click. Turning this off stops pointer input immediately.</p>
-
-          <div class="toggle-row">
-            <label for="settings-allowKeyboardControl" data-i18n="settings.keyboard.label">Allow keyboard control</label>
-            <label class="switch"><input type="checkbox" id="settings-allowKeyboardControl"><span class="slider"></span></label>
-          </div>
-          <p class="hint" data-i18n="settings.keyboard.hint">Let paired Dish devices type on this PC. Turning this off releases held keys immediately.</p>
+          <p class="hint" data-i18n="settings.mouse.hint">Let paired Dish devices move this PC's pointer, click, and type. Turning this off stops pointer input and releases held keys immediately.</p>
 
           <div class="toggle-row">
             <label for="settings-allowClipboardSync" data-i18n="settings.clipboard.label">Allow clipboard sync</label>
@@ -415,6 +414,7 @@
           <div class="settings-divider"></div>
 
           <div class="screen-strategies" id="settings-screen-strategies">
+            <h3 class="settings-subsection-title" data-i18n="settings.screen.section.video">Video &amp; display</h3>
             <div class="row">
               <label for="settings-screenDisplayStrategy" data-i18n="settings.screen.display-strategy.label">Display strategy</label>
               <select id="settings-screenDisplayStrategy" class="form-input">
@@ -484,6 +484,8 @@
             </div>
             <p class="screen-detail" id="settings-screenHdrMode-status" hidden></p>
 
+            <div class="settings-divider"></div>
+            <h3 class="settings-subsection-title" data-i18n="settings.screen.section.audio">Audio capture</h3>
             <div class="row">
               <label for="settings-screenSoundStrategy" data-i18n="settings.screen.sound-strategy.label">Sound strategy</label>
               <select id="settings-screenSoundStrategy" class="form-input">
@@ -496,12 +498,15 @@
             <p class="screen-detail" id="settings-screenSoundStrategy-note" role="status" hidden></p>
 
             <div class="settings-divider"></div>
-
+            <h3 class="settings-subsection-title" data-i18n="settings.screen.section.library">Library &amp; session</h3>
             <div class="toggle-row">
               <label for="settings-discoverLocalGames" data-i18n="settings.screen.discover-games.label">Discover local games</label>
               <label class="switch"><input type="checkbox" id="settings-discoverLocalGames" checked><span class="slider"></span></label>
             </div>
             <p class="hint" data-i18n="settings.screen.discover-games.hint">Read installed Steam, Playnite, Heroic, and Lutris games from this PC so Dish can show your library.</p>
+            <div class="btn-row">
+              <button class="btn btn-undo btn-compact" id="settings-btnRefreshLibrary" type="button" data-i18n="settings.screen.refresh-library">Refresh library</button>
+            </div>
 
             <div class="row">
               <label for="settings-sessionMode" data-i18n="settings.screen.session-mode.label">Session mode</label>
@@ -529,11 +534,11 @@
               <label class="switch"><input type="checkbox" id="settings-gamestreamHost"><span class="slider"></span></label>
             </div>
             <p class="hint" data-i18n="settings.gamestream.hint">Accept Moonlight and GameStream clients on your local network using an isolated trust store. Off by default.</p>
-            <div class="toggle-row">
+            <div class="toggle-row" id="settings-gamestream-double-refresh-row" hidden>
               <label for="settings-gamestreamAllowDoubleRefresh" data-i18n="settings.gamestream.double-refresh.label">Allow double refresh rate requests</label>
               <label class="switch"><input type="checkbox" id="settings-gamestreamAllowDoubleRefresh" checked><span class="slider"></span></label>
             </div>
-            <div class="row" id="settings-gamestream-pin-row">
+            <div class="row" id="settings-gamestream-pin-row" hidden>
               <label for="settings-gamestream-pin" data-i18n="settings.gamestream.pin.label">Pair client PIN</label>
               <div class="btn-row">
                 <input type="text" id="settings-gamestream-pin" class="form-input" inputmode="numeric" maxlength="8" autocomplete="off">
@@ -722,8 +727,8 @@
                 <div class="pipe-value" id="d-client-ip">-</div>
               </div>
               <div class="pipe-edge">
-                <div class="pipe-dir" id="d-rx-arrow"><img src="img/icons/arrow_right.svg" alt="" class="emoji-icon"><span id="d-rx-pps">0 pps</span></div>
-                <div class="pipe-dir pipe-dir-rev" id="d-tx-arrow"><img src="img/icons/arrow_left.svg" alt="" class="emoji-icon"><span id="d-tx-pps">0 pps</span></div>
+                <div class="pipe-dir" id="d-rx-arrow"><img src="img/icons/arrow_right.svg" alt="" class="emoji-icon"><span id="d-rx-pps" data-i18n="debug.pps.zero">0 pps</span></div>
+                <div class="pipe-dir pipe-dir-rev" id="d-tx-arrow"><img src="img/icons/arrow_left.svg" alt="" class="emoji-icon"><span id="d-tx-pps" data-i18n="debug.pps.zero">0 pps</span></div>
               </div>
               <div class="pipe-stage" id="pipe-satellite">
                 <div class="pipe-icon"><img src="img/icons/satellite.svg" alt="" class="brand-icon"></div>
@@ -731,8 +736,8 @@
                 <div class="pipe-value" id="d-status" data-i18n="debug.status.stopped">Stopped</div>
               </div>
               <div class="pipe-edge">
-                <div class="pipe-dir" id="d-submit-arrow"><img src="img/icons/arrow_right.svg" alt="" class="emoji-icon"><span id="d-submit-pps">0 pps</span></div>
-                <div class="pipe-dir pipe-dir-rev" id="d-event-arrow"><img src="img/icons/arrow_left.svg" alt="" class="emoji-icon"><span id="d-event-pps">0 pps</span></div>
+                <div class="pipe-dir" id="d-submit-arrow"><img src="img/icons/arrow_right.svg" alt="" class="emoji-icon"><span id="d-submit-pps" data-i18n="debug.pps.zero">0 pps</span></div>
+                <div class="pipe-dir pipe-dir-rev" id="d-event-arrow"><img src="img/icons/arrow_left.svg" alt="" class="emoji-icon"><span id="d-event-pps" data-i18n="debug.pps.zero">0 pps</span></div>
               </div>
               <div class="pipe-stage" id="pipe-backend">
                 <div class="pipe-icon"><img src="img/icons/driver-kernel.svg" alt="" class="emoji-icon" id="pipe-backend-icon"></div>
@@ -853,6 +858,9 @@
 
     <section class="shell-view view-reading" id="view-donate" style="display:none">
       <div class="support-stack">
+        <div class="support-back-row">
+          <a href="/dashboard" class="btn-link" id="support-back-dashboard" data-nav="/dashboard" data-i18n="donate.back-dashboard">← Back to Dashboard</a>
+        </div>
         <section class="surface-card donate-hero">
           <span class="donate-heart" aria-hidden="true"><span class="donate-heart-img icon-heart-mask"></span></span>
           <span class="donate-eyebrow" data-i18n="donate.eyebrow">Support the project</span>
@@ -947,7 +955,7 @@
         <section class="surface-card">
           <h2 class="section-title" data-i18n="donate.other.title">Other ways to help</h2>
           <ul class="donate-list">
-            <li data-i18n-html="donate.other.star"><strong>Star</strong> the Dish repos on GitHub: <a href="https://github.com/TinkerNorth/satellite" rel="noopener noreferrer" target="_blank">satellite</a>, <a href="https://github.com/TinkerNorth/dish-android" rel="noopener noreferrer" target="_blank">dish-android</a>, <a href="https://github.com/TinkerNorth/dish-ios" rel="noopener noreferrer" target="_blank">dish-ios</a>, <a href="https://github.com/TinkerNorth/dish-mac" rel="noopener noreferrer" target="_blank">dish-mac</a>, <a href="https://github.com/TinkerNorth/dish-windows" rel="noopener noreferrer" target="_blank">dish-windows</a>, and <a href="https://github.com/TinkerNorth/dish-linux" rel="noopener noreferrer" target="_blank">dish-linux</a>. It genuinely moves the needle for discovery.</li>
+            <li data-i18n-html="donate.other.star"><strong>Star</strong> the Dish repos on GitHub: <a href="https://github.com/TinkerNorth/satellite" rel="noopener noreferrer" target="_blank">satellite</a>, <a href="https://github.com/TinkerNorth/dish-android" rel="noopener noreferrer" target="_blank">dish-android</a>, <a href="https://github.com/TinkerNorth/dish-ios" rel="noopener noreferrer" target="_blank">dish-ios</a>, <a href="https://github.com/TinkerNorth/dish-mac" rel="noopener noreferrer" target="_blank">dish-mac</a>, <a href="https://github.com/TinkerNorth/dish-windows" rel="noopener noreferrer" target="_blank">dish-windows</a>, <a href="https://github.com/TinkerNorth/dish-linux" rel="noopener noreferrer" target="_blank">dish-linux</a>, and <a href="https://github.com/TinkerNorth/dish-chromecast" rel="noopener noreferrer" target="_blank">dish-chromecast</a>. It genuinely moves the needle for discovery.</li>
             <li data-i18n-html="donate.other.bugs"><strong>File good bug reports.</strong> A reproducible issue is worth ten "doesn't work" threads.</li>
             <li data-i18n-html="donate.other.tell"><strong>Tell a friend.</strong> A single post or short video is worth a lot.</li>
             <li data-i18n-html="donate.other.contribute"><strong>Contribute.</strong> Pull requests are welcome on every repo. See CONTRIBUTING.md. Translations are especially easy to land.</li>

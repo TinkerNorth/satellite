@@ -337,6 +337,8 @@ SessionUpsertResult put(SessionService& svc, Dish& dish,
 void pairInConfig(const std::vector<const Dish*>& dishes) {
     Config cfg;
     cfg.controllerAudio = false;
+    cfg.allowMouseControl = true;
+    cfg.allowKeyboardControl = true;
     for (const Dish* dish : dishes) {
         PairedDevice device;
         device.id = dish->id();

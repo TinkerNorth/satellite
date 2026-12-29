@@ -125,23 +125,47 @@ VirtualDisplayDriverInfo WinVirtualDisplayPool::probeDriver() {
     // 1. Direct user-mode IOCTL_VERSION probe against SatelliteDisplay.dll.
     if (auto dev = satdisplay::ControlDevice::open()) {
         const auto res = dev->version(1500U);
-        if (res.ok() && res.reply.header.status == satdisplay::wire(satdisplay::ReplyStatus::Ok) &&
-            res.reply.healthy != 0U) {
+        if (res.ok() && res.reply.header.status == satdisplay::wire(satdisplay::ReplyStatus::Ok)) {
             VirtualDisplayDriverInfo info;
             info.id = VirtualDisplayDriverId::Satellite;
             info.installed = true;
             info.version =
                 std::to_string(res.reply.major) + "." + std::to_string(res.reply.minor) + ".0";
             info.bundledVersion = "1.2.0";
-            info.versionState = DriverVersionState::Current;
+            // Honest 6-state version comparison against bundled Protocol 1.2 (RES-3 / ERR-WIRE-10).
+            if (res.reply.healthy == 0U) {
+                info.versionState = DriverVersionState::Unhealthy;
+            } else if (res.reply.major < satdisplay::PROTOCOL_MAJOR ||
+                       (res.reply.major == satdisplay::PROTOCOL_MAJOR &&
+                        res.reply.minor < satdisplay::PROTOCOL_MINOR)) {
+                info.versionState = DriverVersionState::Outdated;
+            } else if (res.reply.major > satdisplay::PROTOCOL_MAJOR ||
+                       (res.reply.major == satdisplay::PROTOCOL_MAJOR &&
+                        res.reply.minor > satdisplay::PROTOCOL_MINOR)) {
+                info.versionState = DriverVersionState::Newer;
+            } else {
+                info.versionState = DriverVersionState::Current;
+            }
             // Phase B driver pushes GPU frames via FrameRing; encoding runs in satellite.exe.
             info.inDriverEncode = false;
             info.maxRefreshHz = 480U;
+            info.maxDisplays = (info.versionState == DriverVersionState::Current ||
+                                info.versionState == DriverVersionState::Newer)
+                                   ? maxDisplays_
+                                   : 1U;
             return info;
         }
     }
     // 2. Fallback: detect installed signed 3rd-party VDD (SudoVDA / MttVDD / Parsec).
-    return thirdParty_.probeDriver();
+    VirtualDisplayDriverInfo tp = thirdParty_.probeDriver();
+    tp.bundledVersion = "1.2.0";
+    if (!tp.installed) {
+        tp.versionState = DriverVersionState::NotInstalled;
+        tp.maxDisplays = 0U;
+    } else if (tp.maxDisplays == 0U) {
+        tp.maxDisplays = 1U;
+    }
+    return tp;
 }
 
 std::string WinVirtualDisplayPool::resolveOsDisplayId(uint32_t luidLow, int32_t luidHigh,
@@ -230,10 +254,12 @@ VirtualDisplayHandle WinVirtualDisplayPool::acquire(const VirtualDisplayAcquireS
     // Primary path: direct SatelliteDisplay Protocol 1.2 IOCTL_CREATE.
     if (auto dev = satdisplay::ControlDevice::open()) {
         const uint64_t leaseId = randomNonZero64();
-        const uint64_t stableId =
-            spec.stableDisplayId != 0ULL
-                ? spec.stableDisplayId
-                : (0x5341544449535000ULL | static_cast<uint64_t>(spec.clientIdentitySlot));
+        // MS-SAT-4B: collision-free stable display ID across concurrent virtual displays.
+        const uint64_t seq = nextStableSeq_.fetch_add(1ULL, std::memory_order_relaxed);
+        const uint64_t stableId = spec.stableDisplayId != 0ULL
+                                      ? spec.stableDisplayId
+                                      : (0x5341544449535000ULL | ((seq & 0xFFFFULL) << 8U) |
+                                         static_cast<uint64_t>(spec.clientIdentitySlot));
         satdisplay::Capability cap{};
         fillRandomBytes(cap.data(), cap.size());
         const satdisplay::CreateRequest req = makeCreateRequest(spec, leaseId, stableId, cap);
@@ -353,10 +379,10 @@ bool WinVirtualDisplayPool::updateMode(VirtualDisplayHandle handle,
         }
         return false;
     }
-    // SatelliteDisplay Protocol 1.2 binds modes at monitor arrival; apply OS mode switch
-    // if requested mode is in the announced mode list, else caller recreates cleanly.
-    outInfo = existing.info;
-    return true;
+    // SatelliteDisplay Protocol 1.2 binds modes & HDR10 capability at monitor arrival;
+    // honestly report false so callers recreate cleanly when dimensions/refresh/HDR change.
+    errorDetail = "SatelliteDisplay requires virtual display recreate for mode or HDR change";
+    return false;
 }
 
 void WinVirtualDisplayPool::release(VirtualDisplayHandle handle) {

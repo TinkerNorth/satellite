@@ -324,18 +324,44 @@ static void test_motion_backend_ok_nonds4_and_unplugged() {
 // Xbox path goes through the synchronous XUSB helper (never fire-and-forget),
 // and never touches the DS4 helpers.
 static void test_xbox_uses_synchronous_xusb_submit() {
-    TEST("Xbox submit uses submitXusbSync, never FAF or DS4 helpers");
+    TEST("Xbox submit uses submitXusbSync, never FAF or DS4 helpers, and sends neutral at plug-in");
     fake::g.reset();
 
     ViGEmAdapter a;
     EXPECT(a.ensureBusOpen());
     EXPECT(a.pluginDevice(2, GamepadIdentity::Xbox));
+    // PAD-5: initial neutral zeroed XUSB report submitted before slot becomes active.
+    EXPECT_EQ(fake::g.xusbSyncCalls, 1);
+    EXPECT_EQ(fake::g.lastXusb.wButtons, 0);
+    EXPECT_EQ(fake::g.lastXusb.sThumbLX, 0);
+    EXPECT_EQ(fake::g.lastXusb.sThumbLY, 0);
 
+    fake::g.resetCounts();
     GamepadReport rpt{};
+    rpt.wButtons = 0x1000;
     EXPECT(a.submitReport(2, rpt));
     EXPECT_EQ(fake::g.xusbSyncCalls, 1);
+    EXPECT_EQ(fake::g.lastXusb.wButtons, 0x1000);
     EXPECT_EQ(fake::g.ds4ExSyncCalls, 0);
     EXPECT_EQ(fake::g.ds4BasicSyncCalls, 0);
+    a.closeBus();
+}
+
+static void test_xbox_first_notification_reasserts_neutral_only_before_client_input() {
+    TEST("PAD-5 / ERR-WIRE-18: first XUSB notification re-asserts neutral only when idle");
+    fake::g.reset();
+    fake::g.xusbNotification = driver::xusbNotification(0x40, 0x20, 0);
+
+    ForwardedFeedback forwarded;
+    ViGEmAdapter a;
+    a.setRumbleCallback([&](uint32_t, const RumbleReport& r) { forwarded.rumble.set_value(r); });
+    EXPECT(a.ensureBusOpen());
+    EXPECT(a.pluginDevice(1, GamepadIdentity::Xbox));
+    EXPECT(arrivesInTime(forwarded.rumble.get_future()));
+    // Plug-in neutral submit + worker-local first-notification neutral re-assertion.
+    EXPECT(fake::g.xusbSyncCalls >= 2);
+    EXPECT_EQ(fake::g.lastXusb.wButtons, 0);
+    EXPECT_EQ(fake::g.lastXusb.sThumbLX, 0);
     a.closeBus();
 }
 
@@ -787,6 +813,7 @@ int main() {
         test_ds4_ex_accepted_uses_ex_path();
         test_motion_backend_ok_nonds4_and_unplugged();
         test_xbox_uses_synchronous_xusb_submit();
+        test_xbox_first_notification_reasserts_neutral_only_before_client_input();
         test_submit_to_unplugged_serial_is_rejected();
         test_xusb_to_ds4_conversion_maps_input();
         test_ds4_report_is_the_shared_sony_layout();

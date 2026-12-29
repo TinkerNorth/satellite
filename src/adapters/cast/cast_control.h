@@ -35,6 +35,7 @@ struct CastControlSetup {
     std::string machineId;               // makes the devices' targets this PC's own
     std::function<int64_t()> wallClockS; // for the dates of certificates
     std::shared_ptr<ICastMedia> media;
+    uint8_t maxReconnectRetries = 0U; // production castPort() sets 3 (1s/2s/4s backoff)
 };
 
 class CastControl final : public screen::ICastPort, public ICastAnswers {
@@ -51,12 +52,14 @@ class CastControl final : public screen::ICastPort, public ICastAnswers {
     void startWith(screen::CastRef device, uint32_t play, bool sound, StreamOverlayMode overlay,
                    std::optional<screen::CaptureStrategy> captureStrategy,
                    bool hostSoundCapable = true,
-                   const std::optional<LaunchAppInfo>& app = std::nullopt) override;
+                   const std::optional<LaunchAppInfo>& app = std::nullopt,
+                   std::optional<uint32_t> viewerCount = std::nullopt) override;
     void setSound(screen::CastRef device, bool sound) override;
     void setOverlay(screen::CastRef device, StreamOverlayMode overlay) override;
     void prepareApp(screen::CastRef device, const LaunchAppInfo& app) override;
     void sendNotice(screen::CastRef device, const std::string& kind, const std::string& text,
-                    uint32_t durationMs = 4000U) override;
+                    uint32_t durationMs = 4000U,
+                    std::optional<uint32_t> viewerCount = std::nullopt) override;
     void stop(screen::CastRef device, screen::EndReason reason) override;
     std::optional<screen::CastPicture> picture(screen::CastRef device) const override;
     void close() override;

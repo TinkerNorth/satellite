@@ -100,6 +100,9 @@ static void test_tokens_stylesheet_bundled_and_loaded_first() {
              "--dish-telemetry-hud-border:",
              "--dish-telemetry-hud-text:",
              "--dish-telemetry-hud-muted:",
+             "--dish-play-pill-surface:",
+             "--dish-qr-quiet-zone:",
+             "--dish-qr-module:",
          }) {
         EXPECT(tokens.find(tok) != std::string::npos);
     }
@@ -138,6 +141,25 @@ static void test_zero_google_fonts_and_zero_raw_color_literals() {
             std::cerr << "    forbidden color literal in " << file << ": " << m.str() << "\n";
         }
         EXPECT(!hasRawColor);
+    }
+
+    TEST("web tokens contract: every var(--...) referenced in style.css is defined in "
+         "dish-tokens.css or style.css (zero undefined custom properties)");
+    const std::string tokens = readFileAll(webPath("dish-tokens.css"));
+    std::set<std::string> definedVars;
+    const std::regex defRe("(--[a-zA-Z0-9_-]+)\\s*:");
+    for (const std::string* src : {&tokens, &css}) {
+        for (std::sregex_iterator it(src->begin(), src->end(), defRe), end; it != end; ++it) {
+            definedVars.insert((*it)[1].str());
+        }
+    }
+    const std::regex refRe("var\\(\\s*(--[a-zA-Z0-9_-]+)");
+    for (std::sregex_iterator it(css.begin(), css.end(), refRe), end; it != end; ++it) {
+        const std::string name = (*it)[1].str();
+        if (!definedVars.contains(name)) {
+            std::cerr << "    undefined CSS variable in style.css: " << name << "\n";
+            EXPECT(false);
+        }
     }
 }
 
@@ -237,15 +259,15 @@ static void test_persistent_app_shell_and_support_dish() {
 }
 
 static void test_stale_support_claims_removed() {
-    TEST(
-        "web tokens contract: stale EV cert and upcoming macOS claims removed; all 6 repos listed");
+    TEST("web tokens contract: stale EV cert and upcoming macOS claims removed; all 7 repos "
+         "listed");
     const std::string html = readFileAll(webPath("index.html"));
     const std::string enText = readFileAll(webPath("lang/en.json"));
     for (const std::string* doc : {&html, &enText}) {
         EXPECT(!containsCaseInsensitive(*doc, "EV certificate"));
         EXPECT(!containsCaseInsensitive(*doc, "upcoming macOS"));
-        for (const char* repo :
-             {"satellite", "dish-android", "dish-ios", "dish-mac", "dish-windows", "dish-linux"}) {
+        for (const char* repo : {"satellite", "dish-android", "dish-ios", "dish-mac",
+                                 "dish-windows", "dish-linux", "dish-chromecast"}) {
             EXPECT(doc->find(std::string("github.com/TinkerNorth/") + repo) != std::string::npos);
         }
     }
@@ -261,9 +283,11 @@ static void test_controls_meter_and_themes_wired() {
     const std::string dashboardJs = readFileAll(webPath("dashboard.js"));
 
     EXPECT(html.find("id=\"settings-allowMouseControl\"") != std::string::npos);
-    EXPECT(html.find("Allow mouse control") != std::string::npos);
+    EXPECT(html.find("id=\"settings-allowMouseControl\" checked") == std::string::npos);
+    EXPECT(html.find("Allow keyboard and mouse control") != std::string::npos);
+    EXPECT(html.find("id=\"settings-allowKeyboardControl\"") == std::string::npos);
     EXPECT(settingsJs.find("settings-allowMouseControl") != std::string::npos);
-    EXPECT(settingsJs.find("allowMouseControl") != std::string::npos);
+    EXPECT(settingsJs.find("allowKeyboardAndMouseControl") != std::string::npos);
     EXPECT(html.find("id=\"settings-allowReversePairingWhenWindowClosed\"") != std::string::npos);
     EXPECT(settingsJs.find("settings-allowReversePairingWhenWindowClosed") != std::string::npos);
     EXPECT(settingsJs.find("allowReversePairingWhenWindowClosed") != std::string::npos);
@@ -277,10 +301,9 @@ static void test_controls_meter_and_themes_wired() {
         EXPECT(html.find(id) != std::string::npos);
     }
     EXPECT(html.find("id=\"settings-allowScreen\" checked") == std::string::npos);
-    EXPECT(settingsJs.find(
-               "SETTINGS_OPTIN_KEYS = [\n"
-               "  'crashReporting', 'allowScreen', 'allowKeyboardControl', 'allowClipboardSync',\n"
-               "  'allowRemoteSleep', 'gamestreamHost',\n]") != std::string::npos);
+    EXPECT(settingsJs.find("SETTINGS_OPTIN_KEYS = [\n"
+                           "  'crashReporting', 'allowScreen', 'allowClipboardSync', "
+                           "'allowRemoteSleep', 'gamestreamHost',\n]") != std::string::npos);
 
     EXPECT(html.find("id=\"settings-theme\"") != std::string::npos);
     EXPECT(commonJs.find("data-theme") != std::string::npos);

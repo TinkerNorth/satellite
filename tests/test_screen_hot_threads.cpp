@@ -8,6 +8,7 @@
 #include "core/audio/audio_jitter.h"
 #include "core/audio/audio_resampler.h"
 #include "core/screen/bitstream_vui.h"
+#include "core/screen/cursor_shape_ring.h"
 #include "screen_host_fixture.h"
 
 #ifdef _WIN32
@@ -675,6 +676,65 @@ void testRumbleHotStateReduceHapticZeroAlloc() {
     EXPECT(client.rumbles.load(std::memory_order_relaxed) >= 64U);
 }
 
+void testCursorShapeRingMultiReaderZeroAlloc() {
+    TEST("B-9: CursorShapeRing 4-reader + 1-writer performs 0 heap allocs/frees on hot threads");
+    using namespace satellite::screen;
+    auto ring = std::make_unique<CursorShapeRing>();
+    std::array<std::unique_ptr<CursorShapeCopy>, 4> readerBufs;
+    for (auto& b : readerBufs) { b = std::make_unique<CursorShapeCopy>(); }
+
+    constexpr uint64_t WRITES = 2000ULL;
+    std::atomic<bool> startFlag{false};
+    std::atomic<bool> writerDone{false};
+    std::atomic<uint64_t> corrupt{0ULL};
+    std::atomic<uint64_t> reads{0ULL};
+
+    std::vector<std::thread> readers;
+    readers.reserve(readerBufs.size());
+    for (auto& readerBuf : readerBufs) {
+        CursorShapeCopy* const localPtr = readerBuf.get();
+        readers.emplace_back([&, localPtr]() {
+            while (!startFlag.load(std::memory_order_acquire)) { std::this_thread::yield(); }
+            laneThread = LaneThread::Sender;
+            CursorShapeCopy& local = *localPtr;
+            uint64_t lastGen = 0ULL;
+            while (!writerDone.load(std::memory_order_acquire) ||
+                   lastGen < ring->latestGeneration()) {
+                if (ring->copyIfNewer(lastGen, local)) {
+                    const auto fill = static_cast<uint8_t>(local.generation & 0xFFU);
+                    bool bad = (local.generation != lastGen) || (local.byteSize != 256U);
+                    for (uint32_t i = 0U; !bad && i < local.byteSize; ++i) {
+                        if (local.bytes[i] != fill) { bad = true; }
+                    }
+                    if (bad) { corrupt.fetch_add(1ULL, std::memory_order_relaxed); }
+                    reads.fetch_add(1ULL, std::memory_order_relaxed);
+                } else {
+                    std::this_thread::yield();
+                }
+            }
+            laneThread = LaneThread::None;
+        });
+    }
+
+    heapCalls = 0;
+    counting = true;
+    startFlag.store(true, std::memory_order_release);
+    laneThread = LaneThread::Sender;
+    std::array<uint8_t, 256> payload{};
+    for (uint64_t g = 1ULL; g <= WRITES; ++g) {
+        payload.fill(static_cast<uint8_t>(g & 0xFFU));
+        EXPECT(ring->publish(1U, 8U, 8U, 32U, payload));
+    }
+    laneThread = LaneThread::None;
+    writerDone.store(true, std::memory_order_release);
+    for (std::thread& t : readers) { t.join(); }
+    counting = false;
+
+    EXPECT_TELLING(heapCalls == 0, heapCalls << " heap calls in CursorShapeRing publish/copy");
+    EXPECT_EQ(corrupt.load(), 0ULL);
+    EXPECT(reads.load() >= readerBufs.size());
+}
+
 } // namespace
 
 int main() {
@@ -684,6 +744,7 @@ int main() {
         testAudioJitterAndResamplerZeroAlloc();
         testBitstreamSanitizersZeroAlloc();
         testRumbleHotStateReduceHapticZeroAlloc();
+        testCursorShapeRingMultiReaderZeroAlloc();
         testFullFlow();
         testCastWebRtcFlow();
     });

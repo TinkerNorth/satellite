@@ -404,16 +404,38 @@ void ScreenSender::obeyCast(CastLane& lane, uint64_t nowUs) noexcept {
         send.orderedFrame = 0;
         send.flightBytes = 0;
         if (picture != nullptr) {
-            ReportWatch freshWatch;
-            freshWatch.start(nowUs, CAST_INITIAL_RTT_US);
-            send.schedule = FrameSchedule(picture->limits, send.lastFrame, freshWatch);
-            send.feedback =
-                cast::CastFeedbackAdapter(lane.videoSsrc, picture->limits.bitrate.frameIntervalUs);
-            send.mediaStarted = true;
+            SendLimits limits = picture->limits;
+            if (send.mediaStarted) {
+                // WEB-CAST-02: preserve smoothed bandwidth & TWCC clock domain across
+                // pictureSerial reconfigures instead of dropping back to cold 8 Mbps!
+                const uint64_t prevBps = send.schedule.controller().bitsPerSecond();
+                if (prevBps > 0ULL) {
+                    limits.bitrate.startBps =
+                        std::clamp(prevBps, limits.bitrate.floorBps, limits.bitrate.capBps);
+                }
+                send.schedule = FrameSchedule(limits, send.lastFrame, send.schedule.watch());
+                send.feedback.updateFrameInterval(limits.bitrate.frameIntervalUs);
+            } else {
+                ReportWatch freshWatch;
+                freshWatch.start(nowUs, CAST_INITIAL_RTT_US);
+                send.schedule = FrameSchedule(limits, send.lastFrame, freshWatch);
+                send.feedback =
+                    cast::CastFeedbackAdapter(lane.videoSsrc, limits.bitrate.frameIntervalUs);
+                send.mediaStarted = true;
+            }
+            send.tuningGen = 0;
         }
     } else if (!send.mediaStarted) {
         send.schedule.start(nowUs, CAST_INITIAL_RTT_US);
         send.mediaStarted = true;
+    }
+
+    const uint32_t tuneGen = lane.tuningGen.load(std::memory_order_acquire);
+    if (tuneGen != send.tuningGen) {
+        send.tuningGen = tuneGen;
+        const uint64_t packed = lane.rateTuningPacked.load(std::memory_order_acquire);
+        send.schedule.setRateTuning(LanePicture::unpackUserCapBps(packed),
+                                    LanePicture::unpackPacingMode(packed));
     }
 
     const uint32_t gen = lane.metrics.generation.load(std::memory_order_acquire);
@@ -567,9 +589,15 @@ void ScreenSender::sendSound(ScreenLane& lane) noexcept {
             const uint64_t nowUs = lane.clockUs(now);
             AudioHeader header;
             header.seq = send.soundSeq + 1;
+            header.flags = encodeAudioChannelFlags(packet->channels);
             header.sendTimeUs = lowClock(nowUs);
             header.captureAgeUs = lane.ageUs(packet->capturedAt, nowUs);
-            const bool redundant = send.schedule.controller().redundantSound(nowUs);
+            // Suppress AUDIO_FLAG_REDUNDANT across live channel-count switches so a client
+            // never feeds a stale previous-layout Opus packet into a newly rebuilt decoder.
+            const bool channelChanged =
+                send.previousSoundChannels != 0U && packet->channels != send.previousSoundChannels;
+            const bool redundant =
+                !channelChanged && send.schedule.controller().redundantSound(nowUs);
             const auto previous =
                 redundant ? send.previousSound.packet() : std::span<const uint8_t>{};
             const size_t bytes = encodeAudio(header, packet->packet(), previous, message());
@@ -577,6 +605,7 @@ void ScreenSender::sendSound(ScreenLane& lane) noexcept {
                 add(lane, bytes);
                 send.soundSeq++;
                 send.previousSound = *packet;
+                send.previousSoundChannels = packet->channels;
                 count(shared_.counters.soundPacketsSent);
             }
         }
@@ -600,7 +629,7 @@ void ScreenSender::sendCursor(ScreenLane& lane) noexcept {
 
 void ScreenSender::sendCastSound(CastLane& lane, net::SrtpSession& sealer,
                                  const MediaAddress& to) noexcept {
-    static constexpr std::array<uint8_t, 3> OPUS_SILENCE = {0xF8U, 0xFFU, 0xFEU};
+    const auto silenceFrame = cast::OpusRtpPacketizer::silenceFrameForPtime(lane.audioPtimeMs);
     CastSendState& send = lane.send.get();
     const bool wanted = lane.hasAudio && lane.soundOn.load(std::memory_order_seq_cst);
     const auto emitAudioPacket = [&](std::span<const uint8_t> payload, uint64_t captureUs,
@@ -631,10 +660,13 @@ void ScreenSender::sendCastSound(CastLane& lane, net::SrtpSession& sealer,
         send.prevSoundOn = true;
         send.silenceTailRemaining = 0;
     } else if (send.prevSoundOn) {
-        // On live mute transition (true -> false), emit a 60 ms (3 x 20 ms) Opus silence
-        // tail so the receiver fades cleanly to silence without WebRTC restart or audio pops.
+        // On live mute transition (true -> false), emit a 60 ms ptime-matched RFC 6716
+        // stereo CELT silence tail so the receiver fades cleanly without WebRTC restart.
         send.prevSoundOn = false;
-        if (lane.hasAudio && send.hasAudioSent) send.silenceTailRemaining = 3;
+        if (lane.hasAudio && send.hasAudioSent) {
+            send.silenceTailRemaining =
+                cast::OpusRtpPacketizer::silenceTailCountForPtime(lane.audioPtimeMs);
+        }
     }
 
     while (const SoundPacket* packet = lane.sound.front()) {
@@ -654,7 +686,7 @@ void ScreenSender::sendCastSound(CastLane& lane, net::SrtpSession& sealer,
         const uint64_t nowUs = lane.clockUs(Clock::now());
         const uint64_t ptimeUs = uint64_t{std::max<uint32_t>(lane.audioPtimeMs, 5U)} * 1000ULL;
         if (send.lastAudioSendUs == 0 || nowUs >= send.lastAudioSendUs + ptimeUs) {
-            emitAudioPacket(OPUS_SILENCE, nowUs, nowUs, false);
+            emitAudioPacket(silenceFrame, nowUs, nowUs, false);
             send.silenceTailRemaining--;
         }
         if (send.silenceTailRemaining > 0) {
@@ -733,7 +765,7 @@ void ScreenSender::continueFlight(ScreenLane& lane, LanePicture& picture) noexce
         const Flight flight{*cell, pf.plan, pf.parityShards, pf.flags};
         const uint32_t totalShards = pf.plan.dataShards + pf.parityShards;
         const uint32_t burstEnd =
-            std::min(pf.nextShard + SendController::PACE_BURST_DATAGRAMS, totalShards);
+            std::min(pf.nextShard + SendController::paceBurstDatagrams(pf.paceBps), totalShards);
         sendShardRange(lane, flight, pf.nextShard, burstEnd, pf.lastPacketNumber, &pf.bytesSent,
                        /*serveBetweenBatches=*/false);
         pf.nextShard = burstEnd;
@@ -796,7 +828,7 @@ void ScreenSender::continueCastFlight(CastLane& lane, LanePicture& picture,
     while (send.pacedFlight && Clock::now() >= send.pacedFlight->nextBurstAt) {
         CastSendState::PacedFlight& pf = *send.pacedFlight;
         const uint32_t burstEnd =
-            std::min(pf.nextIdx + SendController::PACE_BURST_DATAGRAMS, pf.totalPackets);
+            std::min(pf.nextIdx + SendController::paceBurstDatagrams(pf.paceBps), pf.totalPackets);
         const uint64_t burstNowUs = lane.clockUs(Clock::now());
         for (uint32_t i = pf.nextIdx; i < burstEnd; ++i) {
             const auto seq = static_cast<uint16_t>(pf.firstSeq + i);

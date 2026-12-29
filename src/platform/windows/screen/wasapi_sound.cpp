@@ -998,6 +998,9 @@ SoundSupport WasapiSoundPort::support() {
     out.strategyActive = activeStrategy_.load(std::memory_order_acquire);
     out.periodMs = info.periodMs;
     out.capturedChannels = info.formatValid ? capturedVorbisChannels(info.format) : 2U;
+    // WASAPI + AudioCaptureHub BS.775 matrix supports up to 7.1 (8ch) negotiation even when
+    // the currently idle physical endpoint is 2.0 stereo (e.g. virtual surround sink / downmix).
+    out.maxChannels = static_cast<uint8_t>(PC_SOUND_MAX_CHANNELS);
     out.perAppIsolationSupported = supportsWin11ProcessLoopback();
     return out;
 }
@@ -1399,7 +1402,7 @@ void WasapiSoundPort::captureLoop(const SoundStart& what, ISoundSink& sink,
 
         MuteGuardSink guardedSink(sink, continuityProbe, tierBMuteGuard);
         ResetEvent(audioEvent);
-        finishHandshake({true, SoundReason::None, {}, 0});
+        finishHandshake({true, SoundReason::None, {}, 0, pipeline.outputChannels()});
 
         // Hot capture loop: zero locks, zero COM mute/journal disk I/O, zero allocations.
         bool needReopen = false;

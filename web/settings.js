@@ -1,5 +1,5 @@
 ﻿let settingsSavedConfig = {
-  udpPort: 9876, screenPort: 9880, allowScreen: false, autoStart: false, allowMouseControl: true,
+  udpPort: 9876, screenPort: 9880, allowScreen: false, autoStart: false, allowMouseControl: false,
   allowKeyboardControl: false, allowClipboardSync: false, allowRemoteSleep: false,
   discoverLocalGames: true, sessionMode: 'auto', onGameExit: 'desktop',
   gamestreamHost: false, gamestreamHttpPort: 47989, gamestreamAllowDoubleRefresh: true,
@@ -24,8 +24,7 @@ const SETTINGS_AUDIO_KEYS = [
 // an absent key reads as OFF. These are consent switches, so a server that
 // predates them, or one that never answered, must not be shown as opted in.
 const SETTINGS_OPTIN_KEYS = [
-  'crashReporting', 'allowScreen', 'allowKeyboardControl', 'allowClipboardSync',
-  'allowRemoteSleep', 'gamestreamHost',
+  'crashReporting', 'allowScreen', 'allowClipboardSync', 'allowRemoteSleep', 'gamestreamHost',
 ];
 
 // The ports, each with a Save and an Undo of its own: DOM id, saved-config key and
@@ -43,6 +42,15 @@ let settingsListenersWired = false;
 function settingsOptInEl(key) { return document.getElementById('settings-' + key); }
 
 function settingsAudioEl(key) { return document.getElementById('settings-' + key); }
+
+function settingsApplyGamestreamSubState() {
+  const hostToggle = document.getElementById('settings-gamestreamHost');
+  const show = Boolean(hostToggle && hostToggle.checked);
+  const pinRow = document.getElementById('settings-gamestream-pin-row');
+  const dblRow = document.getElementById('settings-gamestream-double-refresh-row');
+  if (pinRow) pinRow.hidden = !show;
+  if (dblRow) dblRow.hidden = !show;
+}
 
 function settingsApplyAudioSubState() {
   const master = document.getElementById('settings-controllerAudio');
@@ -326,8 +334,28 @@ function wireSettingsListenersOnce() {
 
   const mouse = document.getElementById('settings-allowMouseControl');
   if (mouse) {
-    mouse.addEventListener('change', () =>
-      settingsSaveImmediateToggle(mouse, 'allowMouseControl', 'allowMouseControl'));
+    mouse.addEventListener('change', async () => {
+      const nextVal = !!mouse.checked;
+      mouse.disabled = true;
+      mouse.setAttribute('aria-busy', 'true');
+      const res = await apiPostQuiet('/api/config', {
+        allowKeyboardAndMouseControl: nextVal,
+        allowMouseControl: nextVal,
+        allowKeyboardControl: nextVal,
+      }, 5000);
+      mouse.disabled = false;
+      mouse.removeAttribute('aria-busy');
+      if (!res.ok) {
+        mouse.checked = !!(settingsSavedConfig.allowMouseControl || settingsSavedConfig.allowKeyboardControl);
+        if (typeof showToast === 'function') {
+          showToast(res.status === 0 ? t('settings.save.unreachable') : t('settings.toast.failed'), 'error');
+        }
+        return;
+      }
+      settingsSavedConfig.allowMouseControl = nextVal;
+      settingsSavedConfig.allowKeyboardControl = nextVal;
+      if (typeof showToast === 'function') showToast(t('settings.toast.saved'), 'ok');
+    });
   }
 
   const broadcast = document.getElementById('settings-discoveryBroadcast');
@@ -347,6 +375,7 @@ function wireSettingsListenersOnce() {
   if (audio) {
     audio.addEventListener('change', () => {
       settingsApplyAudioSubState();
+    settingsApplyGamestreamSubState();
       settingsSaveImmediateToggle(audio, 'controllerAudio', 'controllerAudio', {
         onChange: settingsApplyAudioSubState,
       });
@@ -360,11 +389,31 @@ function wireSettingsListenersOnce() {
     }
   });
 
+  const refreshLibBtn = document.getElementById('settings-btnRefreshLibrary');
+  if (refreshLibBtn) {
+    refreshLibBtn.addEventListener('click', async () => {
+      refreshLibBtn.disabled = true;
+      const res = await apiPostQuiet('/api/screen/apps/refresh', {}, 8000);
+      refreshLibBtn.disabled = false;
+      if (res.ok && res.data && typeof res.data.supported === 'boolean') {
+        updateScreen(res.data);
+        if (typeof showToast === 'function') showToast(t('settings.screen.refresh-library.done'), 'ok');
+      } else if (!res.ok && typeof showToast === 'function') {
+        showToast((res.data && res.data.error) || t('settings.toast.failed'), 'error');
+      }
+    });
+  }
+
   SETTINGS_OPTIN_KEYS.forEach((k) => {
     const el = settingsOptInEl(k);
     if (el) {
-      el.addEventListener('change', () =>
-        settingsSaveImmediateToggle(el, k, k, { refreshCrashStatus: k === 'crashReporting' }));
+      el.addEventListener('change', () => {
+        if (k === 'gamestreamHost') settingsApplyGamestreamSubState();
+        settingsSaveImmediateToggle(el, k, k, {
+          refreshCrashStatus: k === 'crashReporting',
+          onChange: k === 'gamestreamHost' ? settingsApplyGamestreamSubState : undefined,
+        });
+      });
     }
   });
 
@@ -399,7 +448,10 @@ async function initSettings() {
       if (typeof d[key] === 'number') settingsSavedConfig[key] = d[key];
     });
     settingsSavedConfig.autoStart = d.autoStart;
-    settingsSavedConfig.allowMouseControl = d.allowMouseControl !== false;
+    // D-99 unified off-by-default keyboard & mouse control (accepts legacy separate keys).
+    const allowKm = d.allowMouseControl === true || d.allowKeyboardControl === true;
+    settingsSavedConfig.allowMouseControl = allowKm;
+    settingsSavedConfig.allowKeyboardControl = allowKm;
     if (typeof d.screenDisplayStrategy === 'string') {
       settingsSavedConfig.screenDisplayStrategy = d.screenDisplayStrategy;
     }
@@ -466,6 +518,7 @@ async function initSettings() {
       if (el) el.checked = settingsSavedConfig[k];
     });
     settingsApplyAudioSubState();
+    settingsApplyGamestreamSubState();
     settingsRenderCrashReportingHint(d.crashReportingActive === true,
                                      settingsSavedConfig.crashReporting === true);
     settingsRenderMdnsStatus(d.mdnsResponderActive === true);

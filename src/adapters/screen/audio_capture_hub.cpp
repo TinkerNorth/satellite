@@ -8,61 +8,6 @@
 
 namespace satellite::screen {
 
-namespace {
-
-constexpr float BS775_CENTER = 0.7071067811865475F;
-constexpr float BS775_SURROUND = 0.7071067811865475F;
-
-float clampUnit(float v) noexcept {
-    if (v > 1.0F) return 1.0F;
-    if (v < -1.0F) return -1.0F;
-    return v;
-}
-
-} // namespace
-
-void downmixVorbisToStereo(const float* inInterleaved, uint8_t inChannels, size_t frames,
-                           float* outStereo) noexcept {
-    if (inInterleaved == nullptr || outStereo == nullptr || frames == 0U) return;
-    if (inChannels == 1U) {
-        for (size_t f = 0U; f < frames; ++f) {
-            const float s = clampUnit(inInterleaved[f]);
-            outStereo[f * 2U] = s;
-            outStereo[f * 2U + 1U] = s;
-        }
-        return;
-    }
-    if (inChannels == 2U) {
-        std::memcpy(outStereo, inInterleaved, frames * 2U * sizeof(float));
-        return;
-    }
-    if (inChannels == 6U) {
-        // RFC 7845 5.1 Vorbis order: [0:FL, 1:FC, 2:FR, 3:RL, 4:RR, 5:LFE]
-        for (size_t f = 0U; f < frames; ++f) {
-            const float* src = inInterleaved + f * 6U;
-            const float c = src[1] * BS775_CENTER;
-            outStereo[f * 2U] = clampUnit(src[0] + c + src[3] * BS775_SURROUND);
-            outStereo[f * 2U + 1U] = clampUnit(src[2] + c + src[4] * BS775_SURROUND);
-        }
-        return;
-    }
-    if (inChannels == 8U) {
-        // RFC 7845 7.1 Vorbis order: [0:FL, 1:FC, 2:FR, 3:SL, 4:SR, 5:RL, 6:RR, 7:LFE]
-        for (size_t f = 0U; f < frames; ++f) {
-            const float* src = inInterleaved + f * 8U;
-            const float c = src[1] * BS775_CENTER;
-            outStereo[f * 2U] = clampUnit(src[0] + c + (src[3] + src[5]) * BS775_SURROUND);
-            outStereo[f * 2U + 1U] = clampUnit(src[2] + c + (src[4] + src[6]) * BS775_SURROUND);
-        }
-        return;
-    }
-    // Generic fallback: take first two channels.
-    for (size_t f = 0U; f < frames; ++f) {
-        outStereo[f * 2U] = clampUnit(inInterleaved[f * inChannels]);
-        outStereo[f * 2U + 1U] = clampUnit(inInterleaved[f * inChannels + 1U]);
-    }
-}
-
 AudioHubSubscriber::AudioHubSubscriber(uint32_t streamId, PcSoundEncoder encoder, SoundRing& ring,
                                        PictureLink::Wake wake, uint32_t ptimeMs,
                                        uint8_t negotiatedChannels)
@@ -79,11 +24,20 @@ void AudioHubSubscriber::deliver(const PcAudioBlock& block,
     if (block.interleaved == nullptr || block.frames == 0U || block.channels == 0U) return;
 
     if (rawSink_ != nullptr) {
-        if (channels_ <= 2U && block.channels > 2U && block.frames == PC_SOUND_BLOCK_FRAMES) {
-            downmixVorbisToStereo(block.interleaved, block.channels, block.frames,
-                                  stereoScratch_.data());
-            rawSink_->onSound(PcSoundBlock(stereoScratch_.data(), PC_SOUND_BLOCK_SAMPLES),
-                              capturedAt);
+        if (block.channels != channels_ && block.frames <= PC_SOUND_BLOCK_FRAMES &&
+            channels_ <= PC_SOUND_MAX_CHANNELS &&
+            convertVorbisChannels(block.interleaved, block.channels, channels_, block.frames,
+                                  mixScratch_.data())) {
+            if (channels_ == PC_SOUND_CHANNELS && block.frames == PC_SOUND_BLOCK_FRAMES) {
+                rawSink_->onSound(PcSoundBlock(mixScratch_.data(), PC_SOUND_BLOCK_SAMPLES),
+                                  capturedAt);
+            } else {
+                PcAudioBlock converted;
+                converted.interleaved = mixScratch_.data();
+                converted.frames = block.frames;
+                converted.channels = channels_;
+                rawSink_->onAudio(converted, capturedAt);
+            }
         } else {
             rawSink_->onAudio(block, capturedAt);
         }
@@ -106,33 +60,41 @@ void AudioHubSubscriber::deliver(const PcAudioBlock& block,
         return;
     }
 
-    // Native multichannel match (e.g. 5.1 -> 5.1 or 7.1 -> 7.1 RFC 7845 Vorbis PCM).
-    const bool directMultichannel = (channels_ > 2U && block.channels == channels_);
+    const uint8_t targetChannels =
+        (channels_ == 1U || channels_ == 2U || channels_ == 6U || channels_ == 8U)
+            ? channels_
+            : static_cast<uint8_t>(PC_SOUND_CHANNELS);
     const float* feedPtr = block.interleaved;
     uint8_t feedChannels = block.channels;
 
-    if (!directMultichannel) {
-        if (block.channels != 2U) {
-            downmixVorbisToStereo(block.interleaved, block.channels, block.frames,
-                                  stereoScratch_.data());
-            feedPtr = stereoScratch_.data();
-            feedChannels = 2U;
+    if (block.channels != targetChannels) {
+        if (!convertVorbisChannels(block.interleaved, block.channels, targetChannels, block.frames,
+                                   mixScratch_.data())) {
+            return;
         }
+        feedPtr = mixScratch_.data();
+        feedChannels = targetChannels;
     }
+    const bool useMultiChannel = (feedChannels > 2U);
 
     if (blocksPerPacket_ == 1U) {
         SoundPacket* pkt = ring_->claim();
         if (pkt == nullptr) return;
         size_t bytes = 0U;
-        if (directMultichannel) {
+        if (useMultiChannel) {
             bytes = encoder_->encodeMultiChannel(
                 std::span<const float>(feedPtr, static_cast<size_t>(block.frames) * feedChannels),
                 block.frames, pkt->bytes);
-        } else {
+        } else if (feedChannels == 2U) {
             bytes = encoder_->encode(PcSoundBlock(feedPtr, PC_SOUND_BLOCK_SAMPLES), pkt->bytes);
+        } else {
+            bytes = encoder_->encodeFrames(
+                std::span<const float>(feedPtr, static_cast<size_t>(block.frames) * feedChannels),
+                block.frames, pkt->bytes);
         }
         if (bytes == 0U) return;
         pkt->size = static_cast<uint16_t>(bytes);
+        pkt->channels = feedChannels;
         pkt->capturedAt = capturedAt;
         ring_->publish();
         if (wake_.wake != nullptr) wake_.wake(wake_.target);
@@ -154,16 +116,18 @@ void AudioHubSubscriber::deliver(const PcAudioBlock& block,
     SoundPacket* pkt = ring_->claim();
     if (pkt == nullptr) return;
     size_t bytes = 0U;
-    if (directMultichannel) {
+    if (useMultiChannel) {
         bytes = encoder_->encodeMultiChannel(
             std::span<const float>(accumulated_.data(), totalFrames * feedChannels), totalFrames,
             pkt->bytes);
     } else {
         bytes = encoder_->encodeFrames(
-            std::span<const float>(accumulated_.data(), totalFrames * 2U), totalFrames, pkt->bytes);
+            std::span<const float>(accumulated_.data(), totalFrames * feedChannels), totalFrames,
+            pkt->bytes);
     }
     if (bytes == 0U) return;
     pkt->size = static_cast<uint16_t>(bytes);
+    pkt->channels = feedChannels;
     pkt->capturedAt = firstCapturedAt_;
     ring_->publish();
     if (wake_.wake != nullptr) wake_.wake(wake_.target);

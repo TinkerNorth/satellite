@@ -93,6 +93,10 @@ inline ConfigPatchOutcome applyConfigPatch(const Json& body, Config& cfg,
 
     bool flag = false;
     if (jsonTryBool(body, "autoStart", flag)) cfg.autoStart = flag;
+    if (jsonTryBool(body, "allowKeyboardAndMouseControl", flag)) {
+        cfg.allowMouseControl = flag;
+        cfg.allowKeyboardControl = flag;
+    }
     if (jsonTryBool(body, "allowMouseControl", flag)) cfg.allowMouseControl = flag;
     if (jsonTryBool(body, "allowKeyboardControl", flag)) cfg.allowKeyboardControl = flag;
     if (jsonTryBool(body, "allowClipboardSync", flag)) cfg.allowClipboardSync = flag;

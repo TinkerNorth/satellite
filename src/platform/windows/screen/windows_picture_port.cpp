@@ -761,11 +761,20 @@ bool WindowsPicturePort::initSatdisplayRingAndEncodePipeline(const ProbeOutcome&
         return false;
     }
 
+    const bool codecHdr10 = [&] {
+        const size_t encCount =
+            std::min<size_t>(probe.choice.encoderCount, probe.choice.encoders.size());
+        for (size_t i = 0U; i < encCount; ++i) {
+            if (probe.choice.encoders[i].codec == activeStart_.video.codec) {
+                return probe.choice.encoders[i].hdr10;
+            }
+        }
+        return false;
+    }();
     const bool wantHdr10 = activeStart_.video.hdr10 &&
                            (activeStart_.video.codec == VideoCodec::Hevc ||
                             activeStart_.video.codec == VideoCodec::Av1) &&
-                           activeStart_.hdrMode != HdrMode::Sdr &&
-                           choiceSupportsHdr10(probe.choice);
+                           activeStart_.hdrMode != HdrMode::Sdr && codecHdr10;
     activeHdr10_ = false;
     if (!converter_.initialize(fallbackDevice_.get(), fallbackContext_.get(),
                                activeStart_.video.width, activeStart_.video.height, errDetail,
@@ -791,6 +800,8 @@ bool WindowsPicturePort::initSatdisplayRingAndEncodePipeline(const ProbeOutcome&
     usingSatdisplayRing_ = true;
     outRes.started = true;
     outRes.reason = PictureReason::None;
+    outRes.activeStrategy = activeStrategy_;
+    outRes.displaySourceId = activeCaptureTargetId_;
     return true;
 }
 
@@ -871,10 +882,20 @@ bool WindowsPicturePort::initDxgiCaptureAndEncodePipeline(const ProbeOutcome& pr
     }
 
     const WinDisplaySnapshot& captureDisplay = usingWgc_ ? probe.display : dxgi_.display();
+    const bool codecHdr10 = [&] {
+        const size_t encCount =
+            std::min<size_t>(probe.choice.encoderCount, probe.choice.encoders.size());
+        for (size_t i = 0U; i < encCount; ++i) {
+            if (probe.choice.encoders[i].codec == activeStart_.video.codec) {
+                return probe.choice.encoders[i].hdr10;
+            }
+        }
+        return false;
+    }();
     bool wantHdr10 = activeStart_.video.hdr10 &&
                      (activeStart_.video.codec == VideoCodec::Hevc ||
                       activeStart_.video.codec == VideoCodec::Av1) &&
-                     activeStart_.hdrMode != HdrMode::Sdr && choiceSupportsHdr10(probe.choice);
+                     activeStart_.hdrMode != HdrMode::Sdr && codecHdr10;
     activeHdr10_ = false;
 
     ID3D11Device* capDev = activeCaptureDevice();
@@ -914,6 +935,8 @@ bool WindowsPicturePort::initDxgiCaptureAndEncodePipeline(const ProbeOutcome& pr
                                       false, errDetail, errCode)) {
                 outRes.started = true;
                 outRes.reason = PictureReason::None;
+                outRes.activeStrategy = activeStrategy_;
+                outRes.displaySourceId = activeCaptureTargetId_;
                 return true;
             }
         }
@@ -928,6 +951,8 @@ bool WindowsPicturePort::initDxgiCaptureAndEncodePipeline(const ProbeOutcome& pr
 
     outRes.started = true;
     outRes.reason = PictureReason::None;
+    outRes.activeStrategy = activeStrategy_;
+    outRes.displaySourceId = activeCaptureTargetId_;
     return true;
 }
 

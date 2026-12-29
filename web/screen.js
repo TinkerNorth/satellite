@@ -12,6 +12,7 @@ let blankConfirmListenersWired = false;
 let multiStreamListenersWired = false;
 let lastRosterSignature = '';
 let lastCastTargetsSignature = '';
+let lastActiveDisplaysSignature = '';
 
 function setScreenHostPlatform(platformId) {
   screenHostPlatform = platformId || '';
@@ -380,7 +381,11 @@ function syncBlankConfirmUI(s) {
     renderBlankConfirmCountdownText();
     if (banner) banner.hidden = false;
     if (!lastBlankConfirmPending && typeof openModal === 'function') {
-      openModal('blank-confirm-modal', { initialFocusId: 'blank-confirm-restore' });
+      openModal('blank-confirm-modal', {
+        initialFocusId: 'blank-confirm-restore',
+        dismissible: false,
+        onEscape: restorePhysicalDisplays,
+      });
     }
     if (!blankConfirmTimer) {
       blankConfirmTimer = setInterval(() => {
@@ -835,8 +840,15 @@ function renderScreenSection() {
     : [];
   const showRestore = s.physicalMonitorsBlanked === true || s.blankConfirmPending === true ||
     (s.blankPhysicalSupported === true && s.blankPhysicalEnabled === true);
-  section.hidden = !app && places.length === 0 && multiStreams.length === 0 &&
-    castList.length === 0 && s.physicalMonitorsBlanked !== true && s.blankConfirmPending !== true;
+  // WEB-CAST-10: hide #screen-section when allowScreen is off (even if Cast TVs exist),
+  // except when physical monitor restore escape hatch is active.
+  const screenAllowed = s.allowScreen !== false;
+  section.hidden = (
+    (!screenAllowed && s.physicalMonitorsBlanked !== true && s.blankConfirmPending !== true) ||
+    (!app && places.length === 0 && multiStreams.length === 0 &&
+      castList.length === 0 && s.castBlocked !== true && !s.castEnded &&
+      s.physicalMonitorsBlanked !== true && s.blankConfirmPending !== true)
+  );
   document.getElementById('screen-stop').hidden = places.length === 0 && multiStreams.length === 0;
   const restoreBtn = document.getElementById('screen-restore-displays');
   if (restoreBtn) restoreBtn.hidden = !showRestore;
@@ -848,8 +860,61 @@ function renderScreenSection() {
   setScreenRow('screen-figures', figures.text);
   setScreenRow('screen-telemetry', screenTelemetrySummary(s));
   document.getElementById('screen-behind').hidden = !figures.behind;
+  renderActiveDisplaysStrip(s);
   renderMultiStreamRoster(s, multiStreams);
   renderCastControls(s, castList);
+}
+
+function screenAudioRouteLabel(route) {
+  switch (route) {
+    case 'with_stream': return t('dashboard.screen.audio-route.with-stream');
+    case 'device_only': return t('dashboard.screen.audio-route.device-only');
+    case 'pc_only':     return t('dashboard.screen.audio-route.pc-only');
+    case 'both':        return t('dashboard.screen.audio-route.both');
+    case 'off':         return t('dashboard.screen.audio-route.off');
+    default:            return route || '';
+  }
+}
+
+function screenDisplayLabel(s, displaySourceId) {
+  if (!displaySourceId || displaySourceId === 'primary') {
+    return t('settings.screen.physical-monitor.primary');
+  }
+  const displays = (s && s.multiStream && Array.isArray(s.multiStream.displays))
+    ? s.multiStream.displays : [];
+  const match = displays.find((d) => d && d.id === displaySourceId);
+  if (match) return match.friendlyName || match.label || displaySourceId;
+  return displaySourceId;
+}
+
+function renderActiveDisplaysStrip(s) {
+  const strip = document.getElementById('screen-active-displays');
+  if (!strip) return;
+  const displays = (s && s.multiStream && Array.isArray(s.multiStream.displays))
+    ? s.multiStream.displays.filter((d) => d && d.attachCount > 0)
+    : [];
+  strip.hidden = displays.length === 0;
+  if (displays.length === 0) {
+    if (lastActiveDisplaysSignature !== '') {
+      lastActiveDisplaysSignature = '';
+      setHTML(strip, '');
+    }
+    return;
+  }
+  const sig = displays.map((d) =>
+    [d.id, d.label, d.width, d.height, d.refreshHz, d.hdr10 ? 1 : 0, d.attachCount].join(':')).join('|');
+  if (sig === lastActiveDisplaysSignature) return;
+  lastActiveDisplaysSignature = sig;
+  setHTML(strip, displays.map((d) => {
+    const label = d.friendlyName || d.label || d.id;
+    const viewers = d.attachCount === 1
+      ? t('dashboard.screen.viewers.one')
+      : t('dashboard.screen.viewers.many', [String(d.attachCount)]);
+    const res = d.width > 0 && d.height > 0 ? (screenSize(d) + ' · ' + d.refreshHz + ' Hz') : '';
+    const hdr = d.hdr10 ? t('settings.screen.hdr.hdr10') : '';
+    const text = [label, res, hdr, viewers].filter(Boolean).join(' · ');
+    return '<span class="screen-display-chip">' + esc(text) + '</span>';
+  }).join(''));
 }
 
 function wireMultiStreamControlsOnce() {
@@ -892,7 +957,7 @@ function wireMultiStreamControlsOnce() {
       const overlaySel = document.getElementById('screen-cast-overlay');
       const target = targetSel ? targetSel.value : '';
       if (!target) return;
-      const overlay = overlaySel ? overlaySel.value : 'intro';
+      const overlay = overlaySel ? overlaySel.value : 'off';
       const res = await apiPostQuiet('/api/screen/cast', { target, sound: true, overlay }, 8000);
       if (res.ok && res.data && typeof res.data.supported === 'boolean') updateScreen(res.data);
       else if (!res.ok && typeof showToast === 'function') showToast(res.data.error || t('settings.toast.failed'), 'error');
@@ -943,24 +1008,34 @@ function renderMultiStreamRoster(s, streams) {
   }
   // Keyed structural signature: rebuild markup ONLY when stream list membership changes;
   // steady-state 1 Hz ticks patch textContent in place with zero markupWrites.
-  const sig = streams.map((st) => String(st.streamId) + ':' + (st.transport || '')).join('|');
+  const sig = streams.map((st) =>
+    [st.streamId, st.transport || '', st.ownerRole || ''].join(':')).join('|');
   if (sig !== lastRosterSignature) {
     lastRosterSignature = sig;
     const html = streams.map((st) => {
       const sid = esc(String(st.streamId));
       const owner = esc(st.deviceName || st.deviceId || st.transport || '');
       const policy = st.inputPolicy || 'view_only';
+      const isEditableGuest = st.ownerRole === 'guest' && st.transport !== 'cast';
+      const policyAria = esc(t('dashboard.screen.input.aria', [st.deviceName || st.deviceId || '']));
+      const policyControl = isEditableGuest
+        ? '<select class="form-input" data-stream-policy="' + sid + '" aria-label="' + policyAria + '">' +
+            '<option value="interactive"' + (policy === 'interactive' ? ' selected' : '') + '>' + esc(t('dashboard.screen.input.interactive')) + '</option>' +
+            '<option value="gamepad_only"' + (policy === 'gamepad_only' ? ' selected' : '') + '>' + esc(t('dashboard.screen.input.gamepad-only')) + '</option>' +
+            '<option value="view_only"' + (policy === 'view_only' ? ' selected' : '') + '>' + esc(t('dashboard.screen.input.view-only')) + '</option>' +
+          '</select>'
+        : '<span class="screen-roster-badge" data-roster-badge="' + sid + '">' +
+            esc(st.transport === 'cast'
+              ? t('dashboard.screen.input.view-only')
+              : t('dashboard.screen.role.admin')) +
+          '</span>';
       return '<div class="screen-roster-row" data-stream-id="' + sid + '">' +
         '<div class="screen-roster-meta">' +
           '<span class="screen-roster-name" data-roster-name="' + sid + '">' + owner + '</span>' +
           '<span class="screen-detail" data-roster-detail="' + sid + '"></span>' +
         '</div>' +
         '<div class="screen-roster-actions">' +
-          '<select class="form-input" data-stream-policy="' + sid + '">' +
-            '<option value="interactive"' + (policy === 'interactive' ? ' selected' : '') + '>' + esc(t('dashboard.screen.input.interactive')) + '</option>' +
-            '<option value="gamepad_only"' + (policy === 'gamepad_only' ? ' selected' : '') + '>' + esc(t('dashboard.screen.input.gamepad-only')) + '</option>' +
-            '<option value="view_only"' + (policy === 'view_only' ? ' selected' : '') + '>' + esc(t('dashboard.screen.input.view-only')) + '</option>' +
-          '</select>' +
+          policyControl +
           '<button class="btn btn-undo btn-compact" type="button" data-stream-stop="' + sid + '">' + esc(t('dashboard.screen.stop')) + '</button>' +
         '</div>' +
       '</div>';
@@ -971,7 +1046,10 @@ function renderMultiStreamRoster(s, streams) {
     const sid = String(st.streamId);
     const detailEl = roster.querySelector('[data-roster-detail="' + sid + '"]');
     if (detailEl) {
-      const parts = [st.displaySourceId || '', st.audioRoute || ''].filter(Boolean);
+      const parts = [
+        screenDisplayLabel(s, st.displaySourceId),
+        screenAudioRouteLabel(st.audioRoute),
+      ].filter(Boolean);
       if (st.video && st.video.width > 0) parts.push(screenSize(st.video) + ' · ' + st.video.fps + ' fps');
       patchText(detailEl, parts.join(' · '));
     }
@@ -986,7 +1064,16 @@ function renderCastControls(s, castList) {
   const wrap = document.getElementById('screen-cast-controls');
   if (!wrap) return;
   const castActive = Boolean(s && s.video && s.video.on === 'cast');
-  wrap.hidden = castList.length === 0 && !castActive;
+  const castBlocked = Boolean(s && s.castBlocked === true);
+  const castEnded = s && s.castEnded ? s.castEnded : null;
+  wrap.hidden = castList.length === 0 && !castActive && !castBlocked && !castEnded;
+  let statusNote = '';
+  if (castBlocked) {
+    statusNote = t('dashboard.screen.cast.blocked');
+  } else if (castEnded && castEnded.name) {
+    statusNote = t('dashboard.screen.cast.ended', [castEnded.name]);
+  }
+  setScreenRow('screen-cast-status-note', statusNote);
   const overlayRow = document.getElementById('screen-cast-overlay-row');
   if (overlayRow) overlayRow.hidden = !castActive;
   const sel = document.getElementById('screen-cast-target');

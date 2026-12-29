@@ -142,6 +142,7 @@ struct CastSendState {
     std::array<uint8_t, cast::RTP_MAX_PACKET_BYTES> rtpScratch{};
 
     uint32_t pictureSerial = 0;
+    uint32_t tuningGen = 0;
     uint32_t lastFrame = 0;
     uint32_t orderedFrame = 0;
     uint64_t orderedUs = 0;
@@ -197,6 +198,9 @@ class CastLane {
     std::atomic<uint64_t> lastStunUs{0};
     std::atomic<bool> soundOn;
     std::atomic<LanePicture*> picture{nullptr};
+    // Lock-free Fast Path 1 live bitrate/pacing tuning for Cast (WEB-CAST-02).
+    std::atomic<uint64_t> rateTuningPacked{LanePicture::packRateTuning(0ULL, PacingMode::Balanced)};
+    std::atomic<uint32_t> tuningGen{0};
     std::atomic<net::SrtpSession*> srtpSealer{nullptr};
     std::atomic<net::SrtpSession*> srtcpOpener{nullptr};
     std::atomic<bool> lost{false};

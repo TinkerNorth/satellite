@@ -79,6 +79,7 @@ constexpr StopReason stopReasonFor(screen::EndReason reason) noexcept {
     case screen::EndReason::Shutdown:
     case screen::EndReason::Restarted:
     case screen::EndReason::LaunchFailed:
+    case screen::EndReason::AdminStopped:
         return StopReason::Stopped;
     case screen::EndReason::None:
         break;
@@ -111,9 +112,11 @@ std::string appPrepareRequest(uint32_t requestId, const LaunchAppInfo& app);
 std::string startRequest(uint32_t requestId, bool sound,
                          StreamOverlayMode overlay = StreamOverlayMode::Off,
                          std::optional<screen::CaptureStrategy> captureStrategy = std::nullopt,
-                         const std::optional<LaunchAppInfo>& app = std::nullopt);
+                         const std::optional<LaunchAppInfo>& app = std::nullopt,
+                         std::optional<uint32_t> viewerCount = std::nullopt);
 std::string overlayRequest(uint32_t requestId, StreamOverlayMode overlay);
-std::string streamNoticeRequest(std::string_view kind, std::string_view label = {});
+std::string streamNoticeRequest(std::string_view kind, std::string_view label = {},
+                                std::optional<uint32_t> viewerCount = std::nullopt);
 std::string answerRequest(uint32_t requestId, std::string_view stream, std::string_view sdp);
 std::string candidateNotice(std::string_view stream, const IceCandidate& candidate);
 std::string figuresRequest(uint32_t requestId);
@@ -204,10 +207,17 @@ enum class ReceiverFault : uint8_t {
 };
 const char* receiverFaultText(ReceiverFault fault) noexcept; // for the log
 
+struct ReceiverLeave {
+    std::string stream;
+    bool operator==(const ReceiverLeave&) const = default;
+};
+
 struct ReceiverSaid {
     // Of the request it answers; nothing for what the receiver says by itself.
     std::optional<uint32_t> requestId;
-    std::variant<ReceiverStatus, StreamOffer, StreamCandidate, StreamFigures, ReceiverFault> what;
+    std::variant<ReceiverStatus, StreamOffer, StreamCandidate, StreamFigures, ReceiverFault,
+                 ReceiverLeave>
+        what;
 };
 // Nothing for what this PC does not act on, or cannot read.
 std::optional<ReceiverSaid> readReceiverSaid(const std::string& text);

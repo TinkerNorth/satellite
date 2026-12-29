@@ -91,6 +91,7 @@ TimeMs CastSession::wakeAt() const { return std::min({limit_, askAt_, pingAt_, s
 
 CastStanding CastSession::standing() const {
     if (!playing()) return CastStanding::Off;
+    if (phase_ == Phase::Reconnecting) return CastStanding::Stalled;
     if (phase_ != Phase::Live) return CastStanding::Starting;
     return stalled_ ? CastStanding::Stalled : CastStanding::Showing;
 }
@@ -103,10 +104,13 @@ void CastSession::take(const PlayAsked& asked) {
     overlay_ = asked.overlay;
     captureStrategy_ = asked.captureStrategy;
     if (asked.app) launchApp_ = asked.app;
+    viewerCount_ = asked.viewerCount;
     relaunched_ = false;
     restarted_ = false;
+    reconnectAttempt_ = 0U;
     switch (phase_) {
     case Phase::Idle:
+    case Phase::Reconnecting:
         enter(Phase::Connecting, CONNECT_LIMIT);
         out_.emplace_back(OpenLink{});
         return;
@@ -152,8 +156,9 @@ void CastSession::take(const AppPrepareAsked& asked) {
 }
 
 void CastSession::take(const NoticeAsked& asked) {
+    if (asked.viewerCount) viewerCount_ = asked.viewerCount;
     if (!hasStream() || !app_ || !app_->speaks) return;
-    sayToApp(DISH_NAMESPACE, streamNoticeRequest(asked.kind, asked.label));
+    sayToApp(DISH_NAMESPACE, streamNoticeRequest(asked.kind, asked.label, asked.viewerCount));
 }
 
 void CastSession::take(const StopAsked& asked) {
@@ -167,6 +172,9 @@ void CastSession::take(const StopAsked& asked) {
     case Phase::Connecting:
     case Phase::Proving:
         hangUp();
+        return;
+    case Phase::Reconnecting:
+        forget();
         return;
     case Phase::Launching:
         if (launched_) {
@@ -277,6 +285,10 @@ void CastSession::runOut() {
     case Phase::Connecting:
         loseLink(CastTrouble::Unreachable);
         return;
+    case Phase::Reconnecting:
+        enter(Phase::Connecting, CONNECT_LIMIT);
+        out_.emplace_back(OpenLink{});
+        return;
     case Phase::Proving:
         end(EndReason::ViewerFailed, CastTrouble::NotProven);
         hangUp();
@@ -329,6 +341,7 @@ void CastSession::hear(const PlatformStatus& status) {
     case Phase::Idle:
     case Phase::Connecting:
     case Phase::Proving:
+    case Phase::Reconnecting:
         return;
     case Phase::Launching:
         if (status.app && status.app->sessionId != closedSession_) {
@@ -445,6 +458,7 @@ void CastSession::followStream(const ReceiverStatus& status) {
     stalled_ = status.stream->stage == StreamStage::Stalled;
     if (phase_ == Phase::Starting && status.stream->stage != StreamStage::Starting) {
         phase_ = Phase::Live;
+        reconnectAttempt_ = 0U;
         limit_ = NEVER;
         askAt_ = now_ + FIGURES_EVERY;
     }
@@ -480,6 +494,14 @@ void CastSession::hear(const StreamCandidate& candidate) {
 }
 
 void CastSession::hear(const StreamFigures& figures) { figures_ = figures; }
+
+void CastSession::hear(const ReceiverLeave& leave) {
+    if (!playing()) return;
+    if (!leave.stream.empty() && !stream_.empty() && leave.stream != stream_) return;
+    dropStream();
+    end(EndReason::Stopped, CastTrouble::LeftAtTv);
+    hangUp();
+}
 
 // To the start under way.
 void CastSession::hear(const ReceiverFault& fault) {
@@ -557,7 +579,7 @@ void CastSession::start() {
         sayToApp(DISH_NAMESPACE, appPrepareRequest(++requests_, *launchApp_));
     }
     sayToApp(DISH_NAMESPACE, startRequest(startRequest_, streamHasAudioTrack_, overlay_,
-                                          captureStrategy_, launchApp_));
+                                          captureStrategy_, launchApp_, viewerCount_));
 }
 
 void CastSession::dropStream() {
@@ -626,8 +648,23 @@ void CastSession::stopApp(StopReason reason) {
 }
 
 void CastSession::loseLink(CastTrouble trouble) {
-    const bool open = phase_ != Phase::Idle;
+    const bool open = phase_ != Phase::Idle && phase_ != Phase::Reconnecting;
+    const bool eligibleReconnect = maxReconnectRetries_ > 0U &&
+                                   reconnectAttempt_ < maxReconnectRetries_ &&
+                                   (phase_ == Phase::Live || (reconnectAttempt_ > 0U && playing()));
     dropStream();
+    if (eligibleReconnect) {
+        if (open) out_.emplace_back(CloseLink{});
+        const uint8_t attempt = reconnectAttempt_++;
+        const auto backoffMs = static_cast<TimeMs>(uint64_t{SECOND} << attempt); // 1s, 2s, 4s
+        pingAt_ = NEVER;
+        silentAt_ = NEVER;
+        connected_ = false;
+        app_.reset();
+        closedSession_.clear();
+        enter(Phase::Reconnecting, backoffMs);
+        return;
+    }
     if (playing()) end(EndReason::ViewerLost, trouble);
     if (open) out_.emplace_back(CloseLink{});
     forget();
@@ -646,11 +683,13 @@ void CastSession::forget() {
     pingAt_ = NEVER;
     silentAt_ = NEVER;
     connected_ = false;
+    reconnectAttempt_ = 0U;
     app_.reset();
     closedSession_.clear();
     display_.reset();
     if (std::exchange(playNext_, false)) {
-        take(PlayAsked{sound_, overlay_, captureStrategy_, hostSoundCapable_, launchApp_});
+        take(PlayAsked{sound_, overlay_, captureStrategy_, hostSoundCapable_, launchApp_,
+                       viewerCount_});
     }
 }
 

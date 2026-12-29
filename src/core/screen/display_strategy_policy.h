@@ -67,6 +67,18 @@ enum class DriverVersionState : uint8_t {
     Current = 1,
     Outdated = 2,
     Newer = 3,
+    NotInstalled = 4,
+    Unhealthy = 5,
+};
+
+enum class SeparateScreenReason : uint8_t {
+    None = 0,
+    DriverNotInstalled = 1,
+    DriverOutdated = 2,
+    DriverUnhealthy = 3,
+    LimitReached = 4,
+    OsUnsupported = 5,
+    SingleDisplayOnly = 6,
 };
 
 enum class StrategyReason : uint8_t {
@@ -80,6 +92,7 @@ enum class StrategyReason : uint8_t {
     NoEncoder = 7,
     SoundVirtualUnavailable = 8,
     SoundUnavailable = 9,
+    NotSupported = 10,
 };
 
 const char* displayStrategyName(DisplayStrategy strategy) noexcept;
@@ -100,6 +113,7 @@ std::optional<SoundStrategy> parseSoundStrategy(std::string_view text) noexcept;
 
 const char* virtualDisplayDriverIdName(VirtualDisplayDriverId id) noexcept;
 const char* driverVersionStateName(DriverVersionState state) noexcept;
+const char* separateScreenReasonName(SeparateScreenReason reason) noexcept;
 const char* strategyReasonName(StrategyReason reason) noexcept;
 
 struct StrategyOptionStatus {
@@ -118,6 +132,7 @@ struct VirtualDisplayDriverInfo {
     DriverVersionState versionState = DriverVersionState::Unknown;
     bool inDriverEncode = false;
     uint32_t maxRefreshHz = 0U;
+    uint32_t maxDisplays = 0U;
     bool operator==(const VirtualDisplayDriverInfo&) const = default;
 };
 

@@ -906,9 +906,9 @@ function updatesPromptRestart() {
     openModal('restart-modal', { initialFocusId: 'restart-modal-cancel' });
   } else {
     document.getElementById('restart-modal').style.display = 'flex';
+    const cancelBtn = document.getElementById('restart-modal-cancel');
+    if (cancelBtn) cancelBtn.focus();
   }
-  const cancelBtn = document.getElementById('restart-modal-cancel');
-  if (cancelBtn) cancelBtn.focus();
 }
 
 function updatesCloseRestartModal() {

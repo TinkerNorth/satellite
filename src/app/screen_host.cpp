@@ -162,13 +162,32 @@ ScreenHostPorts ScreenHostPorts::make(bool synthetic, ILogPort* log,
         out.cast_ = std::make_unique<NoCast>();
         out.keepAwake_ = std::make_unique<WinKeepAwakePort>(log);
         out.virtualDisplay_ = std::make_unique<SharedVirtualDisplayPort>(vdisplay);
+        auto* rawVdisplay = vdisplay.get();
         out.virtualDisplayPool_ = std::make_unique<SharedVirtualDisplayPool>(std::move(vdisplay));
         out.topology_ = std::make_unique<SharedDisplayTopologyPort>(std::move(topology));
-        out.encodePoolFactories_.makeCaptureHub = []() {
-            return std::make_unique<win::WinDisplayCaptureHub>();
+        out.encodePoolFactories_.makeCaptureHub = [rawVdisplay]() {
+            return std::make_unique<win::WinDisplayCaptureHub>(rawVdisplay);
         };
         out.encodePoolFactories_.makeEncodePipeline = []() {
             return std::make_unique<win::WinEncodePipeline>();
+        };
+        out.encodePoolFactories_.probeAdapters = []() {
+            std::vector<EncodeAdapterCapacity> caps;
+            const win::WinDisplaySnapshot snap = win::probePrimaryDisplay();
+            uint32_t idx = 0U;
+            for (const auto& ad : snap.allAdapters) {
+                if (ad.isSoftwareAdapter) continue;
+                EncodeAdapterCapacity c;
+                c.adapterIndex = idx++;
+                c.primary = ad.isDisplayOwner || (c.adapterIndex == 0U);
+                c.hardwareEncodeAvailable = true;
+                c.maxConcurrentSessions = 8U;
+                caps.push_back(c);
+            }
+            if (caps.empty()) {
+                caps.push_back(EncodeAdapterCapacity{0U, true, false, 8U, 0U, 0.0});
+            }
+            return caps;
         };
 #elif defined(__linux__)
         linuxos::LinuxOwnedScreenPorts native = linuxos::makeLinuxScreenPorts(std::move(callbacks));

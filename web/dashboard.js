@@ -406,7 +406,33 @@ async function testController(connId, idx, btn) {
   setTimeout(() => { if (lastConnections) updateConnections(lastConnections); }, TEST_RESULT_MS + 100);
 }
 
+function controllerInputText(ctrl) {
+  const inp = ctrl && ctrl.input;
+  if (inp && typeof inp.rateHz === 'number' && inp.rateHz > 0) {
+    return t('controllers.input.active', [String(Math.round(inp.rateHz))]);
+  }
+  return t('controllers.input.idle');
+}
+
+async function unplugController(connId, idx, btn) {
+  const restore = setButtonLoading(btn);
+  const res = await api('/api/connections/' + encodeURIComponent(connId) +
+                        '/controllers/' + idx, { method: 'DELETE' });
+  restore();
+  if (!res.ok) {
+    showDashError(apiErrorText(res, t('controllers.unplug.failed')));
+    return;
+  }
+  hideDashError();
+}
+
 function handleControllerListClick(e) {
+  const unplugBtn = e.target.closest('[data-act="unplug-controller"]');
+  if (unplugBtn) {
+    unplugController(unplugBtn.getAttribute('data-conn-id') || '',
+                     parseInt(unplugBtn.getAttribute('data-idx') || '0', 10), unplugBtn);
+    return;
+  }
   const btn = e.target.closest('[data-act="test-controller"]');
   if (!btn) return;
   testController(btn.getAttribute('data-conn-id') || '',
@@ -445,6 +471,7 @@ function openForgetDeviceModal(id, name, isLive, triggerBtn) {
   if (warning) warning.style.display = isLive ? 'block' : 'none';
   openModal('forget-device-modal', {
     initialFocusId: 'forget-modal-cancel',
+    returnFocusSelector: '#device-list button, #btn-pair-window',
     onClose: () => { pendingForgetDevice = null; },
   });
 }
@@ -489,6 +516,12 @@ function initDashboard() {
     if (guideToggle) guideToggle.addEventListener('click', toggleBackendGuide);
     const guideEl = document.getElementById('backend-guide');
     if (guideEl) guideEl.addEventListener('click', handleBackendGuideClick);
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && backendGuideOpen &&
+          (typeof modalStack === 'undefined' || modalStack.length === 0)) {
+        toggleBackendGuide();
+      }
+    });
     const copyPinBtn = document.getElementById('btn-copy-pin');
     if (copyPinBtn) {
       copyPinBtn.addEventListener('click', () => {
@@ -853,9 +886,11 @@ function updateConnections(d) {
         <div class="ctrl-info">
           <span class="ctrl-name"><span class="ctrl-dot ${controllerDotClass(ok, stateKey)}"></span>${esc(ctrlHeading)} · ${esc(ctrlLabel)}${backendChip}${staleTag}</span>
           <span class="ctrl-meta">${esc(ctrl.deviceName)} · ${esc(serialLabel)} ${ctrl.serialNo} · <span class="ctrl-state state-${esc(stateKey)}">${esc(stateText)}</span>${controllerNotes(ctrl)}</span>
+          <span class="ctrl-meta ctrl-input-rate"></span>
           <span class="ctrl-meta ctrl-last-output"></span>
           <div class="ctrl-test-row">
             <button class="btn btn-save btn-test" type="button" data-act="test-controller" data-conn-id="${esc(ctrl.connectionId)}" data-idx="${ctrl.controllerIndex}" title="${esc(t('controllers.test.hint'))}">${esc(t('controllers.test'))}</button>
+            <button class="btn btn-undo btn-compact" type="button" data-act="unplug-controller" data-conn-id="${esc(ctrl.connectionId)}" data-idx="${ctrl.controllerIndex}">${esc(t('controllers.unplug'))}</button>
             ${testChipsHtml(ctrl.connectionId, ctrl.controllerIndex)}
           </div>
         </div>
@@ -869,6 +904,10 @@ function updateConnections(d) {
     </div>`;
   }).join(''));
 
+  const rateNodes = ctrlEl.querySelectorAll('.ctrl-input-rate');
+  for (let i = 0; i < allCtrls.length && i < rateNodes.length; i++) {
+    patchText(rateNodes[i], controllerInputText(allCtrls[i]));
+  }
   const outputNodes = ctrlEl.querySelectorAll('.ctrl-last-output');
   for (let i = 0; i < allCtrls.length && i < outputNodes.length; i++) {
     patchText(outputNodes[i], lastGameOutputText(allCtrls[i]));
@@ -912,6 +951,7 @@ function updatePinPanel(s) {
   const prev = document.getElementById('pin-previous');
   const copyBtn = document.getElementById('btn-copy-pin');
   const winBtn = document.getElementById('btn-pair-window');
+  const digitsSel = document.getElementById('pin-digits');
   const qrRow = document.getElementById('pin-qr-row');
   const qrUri = document.getElementById('pin-qr-uri');
   const windowOpen = !!(s && s.windowOpen);
@@ -920,10 +960,22 @@ function updatePinPanel(s) {
   if (copyBtn && copyBtn.disabled !== !hasPin) copyBtn.disabled = !hasPin;
   patchText(prev, (s && s.previousPin) ? s.previousPin : '-');
   if (winBtn) patchText(winBtn, windowOpen ? t('pin.window.close') : t('pin.window.open'));
+  if (digitsSel) {
+    if (s && (s.pinDigits === 4 || s.pinDigits === 6) && !windowOpen) {
+      digitsSel.value = String(s.pinDigits);
+    }
+    if (digitsSel.disabled !== windowOpen) digitsSel.disabled = windowOpen;
+  }
   if (qrRow && qrUri) {
     const uri = (windowOpen && s && s.qrUri) ? s.qrUri : '';
     qrRow.hidden = !uri;
     patchText(qrUri, uri);
+    const qrSvgBox = document.getElementById('pin-qr-svg');
+    if (qrSvgBox) {
+      setHTML(qrSvgBox, uri && typeof buildQrSvg === 'function'
+        ? buildQrSvg(uri, t('pin.qr.alt'))
+        : '');
+    }
   }
   const hint = document.getElementById('pin-hint');
   if (!hint) return;
@@ -937,7 +989,9 @@ function updatePinPanel(s) {
     return;
   }
   if (!windowOpen) {
-    patchText(hint, t('pin.hint.closed'));
+    const anytimeOn = (typeof settingsSavedConfig === 'undefined') ||
+      settingsSavedConfig.allowReversePairingWhenWindowClosed !== false;
+    patchText(hint, t(anytimeOn ? 'pin.hint.closed-anytime' : 'pin.hint.closed'));
     return;
   }
   const secs = Math.max(0, parseInt(s && s.secondsRemaining, 10) || 0);
@@ -1083,6 +1137,12 @@ function renderDeviceList() {
                         conn.protocolVersion < conn.protocolCurrent)
       ? ` <span class="device-state state-updateDish" title="${esc(t('devices.update-app.tip'))}">${esc(t('devices.update-app'))}</span>`
       : '';
+    const role = d.role === 'admin' ? 'admin' : 'guest';
+    const roleGroup =
+      `<div class="device-role-group" role="group" aria-label="${esc(t('devices.role.label', [d.name]))}">` +
+      `<button class="device-role-btn" type="button" data-act="set-role" data-id="${esc(d.id)}" data-role="admin" aria-pressed="${role === 'admin' ? 'true' : 'false'}">${esc(t('devices.role.admin'))}</button>` +
+      `<button class="device-role-btn" type="button" data-act="set-role" data-id="${esc(d.id)}" data-role="guest" aria-pressed="${role === 'guest' ? 'true' : 'false'}">${esc(t('devices.role.guest'))}</button>` +
+      `</div>`;
     return `
     <div class="device-item">
       <img class="device-glyph" src="img/icons/${esc(stateIcon)}" alt="">
@@ -1091,6 +1151,7 @@ function renderDeviceList() {
         <span class="device-meta">${meta}</span>
       </div>
       <div class="device-actions">
+        ${roleGroup}
         ${kickBtn}
         <button class="btn btn-danger btn-compact" type="button" data-act="forget-device" data-id="${esc(d.id)}" data-name="${esc(d.name)}" data-live="${conn ? '1' : '0'}">${esc(forgetLb)}</button>
       </div>
@@ -1123,7 +1184,24 @@ function handleDeviceListClick(e) {
     );
   } else if (btn.dataset.act === 'disconnect') {
     disconnectConn(btn.getAttribute('data-conn-id') || '', btn);
+  } else if (btn.dataset.act === 'set-role') {
+    setDeviceRole(btn.getAttribute('data-id') || '', btn.getAttribute('data-role') || 'guest', btn);
   }
+}
+
+async function setDeviceRole(deviceId, role, btn) {
+  if (!deviceId || (role !== 'admin' && role !== 'guest')) return;
+  const restore = setButtonLoading(btn);
+  const res = await apiPostQuiet('/api/paired/' + encodeURIComponent(deviceId) + '/role',
+                                 { role }, 5000);
+  restore();
+  if (!res.ok) {
+    showDashError(apiErrorText(res, t('devices.role.err')));
+    return;
+  }
+  hideDashError();
+  if (typeof showToast === 'function') showToast(t('settings.toast.saved'), 'ok');
+  loadDevices();
 }
 
 async function removeDevice(id, btn) {

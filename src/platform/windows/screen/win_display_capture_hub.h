@@ -11,12 +11,14 @@
 
 #ifdef _WIN32
 
+#include "core/screen/cursor_shape_ring.h"
 #include "core/screen/display_capture_hub.h"
 #include "core/screen/pass_count.h"
 #include "platform/windows/screen/dxgi_capture.h"
 #include "platform/windows/screen/satdisplay_ring_reader.h"
 #include "platform/windows/screen/win_com.h"
 #include "platform/windows/screen/win_dll_loader.h"
+#include "platform/windows/screen/win_virtual_display_pool.h"
 
 #include <d3d11_4.h>
 #include <dxgi1_2.h>
@@ -34,7 +36,8 @@ class WinDisplayCaptureHub final : public IDisplayCaptureHub {
   public:
     static constexpr size_t MAX_CAPTURE_CONSUMERS = MAX_ACTIVE_STREAMS;
 
-    WinDisplayCaptureHub() = default;
+    explicit WinDisplayCaptureHub(WinVirtualDisplayPool* vddPool = nullptr) noexcept
+        : vddPool_(vddPool) {}
     ~WinDisplayCaptureHub() override { stop(); }
     WinDisplayCaptureHub(const WinDisplayCaptureHub&) = delete;
     WinDisplayCaptureHub& operator=(const WinDisplayCaptureHub&) = delete;
@@ -71,6 +74,14 @@ class WinDisplayCaptureHub final : public IDisplayCaptureHub {
     // frame (eliminating shared auto-reset event starvation across sibling pipelines).
     bool registerConsumerEvent(HANDLE eventHandle) noexcept;
     void unregisterConsumerEvent(HANDLE eventHandle) noexcept;
+
+    // Lock-free cursor overlay + multi-reader zero-alloc CursorShapeRing for GPU compositing
+    // in WinEncodePipeline when a viewer does not use the separate cursor channel (M-3 / B-9).
+    uint64_t cursorShapeGeneration() const noexcept {
+        return cursorShapeRing_ ? cursorShapeRing_->latestGeneration() : 0ULL;
+    }
+    bool copyCursorShapeIfNewer(uint64_t& lastGen, CursorShapeCopy& out) const noexcept;
+    CursorOverlay latestCursorOverlay() const noexcept;
 
     // Non-blocking lock-free snapshot of the newest published slot; increments
     // `activeReaders` so the producer prefers uncontested slots. Caller MUST call
@@ -112,17 +123,29 @@ class WinDisplayCaptureHub final : public IDisplayCaptureHub {
     ComPtr<ID3D11Device5> device5_;
     ComPtr<ID3D11DeviceContext4> context4_;
 
-    // Producer-owned active ring + lock-free published pointer for duplicateRingHandles().
+    // Producer-owned active ring + lock-free multi-reader published pointer for
+    // duplicateRingHandles() (atomic reader count, safe across N concurrent pipelines).
     std::unique_ptr<RingBundle> ownedRing_;
     std::atomic<const RingBundle*> publishedRing_{nullptr};
-    mutable PassCount ringDupPass_{};
+    mutable std::atomic<uint32_t> ringDupReaders_{0U};
 
     std::array<CapturedFrameSlotMeta, CAPTURE_HUB_RING_SLOTS> slots_{};
     std::array<std::atomic<HANDLE>, MAX_CAPTURE_CONSUMERS> consumerEvents_{};
     mutable PassCount consumerWakePass_{};
 
+    // Pre-allocated 4-slot multi-reader cursor shape ring (0 locks, 0 hot-path allocs).
+    std::unique_ptr<CursorShapeRing> cursorShapeRing_{std::make_unique<CursorShapeRing>()};
+    std::atomic<uint8_t> cursorVisible_{0U};
+    std::atomic<uint8_t> cursorKind_{static_cast<uint8_t>(CursorShapeKind::None)};
+    std::atomic<int32_t> cursorX_{0};
+    std::atomic<int32_t> cursorY_{0};
+    std::atomic<uint32_t> cursorWidth_{0U};
+    std::atomic<uint32_t> cursorHeight_{0U};
+
     DxgiCapture dxgi_;
-    satdisplay::RingReader* virtualRing_ = nullptr; // borrowed from WinVirtualDisplayPool lease
+    WinVirtualDisplayPool* vddPool_ = nullptr;
+    std::unique_ptr<satdisplay::RingReader> ownedVirtualRing_;
+    satdisplay::RingReader* virtualRing_ = nullptr; // either ownedVirtualRing_.get() or borrowed
 
     UniqueHandle stopEvent_;
     std::atomic<ICursorSink*> cursorSink_{nullptr};

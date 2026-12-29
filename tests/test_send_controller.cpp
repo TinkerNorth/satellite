@@ -1801,6 +1801,12 @@ void testGuardedCoreRules() {
         bitrate.onFrame({t, 0, false, 5 * MBPS, false, false, 15'000}, 5 * MBPS, 2'000, t);
         EXPECT(bitrate.bitsPerSecond() >= beforeOne);
     }
+
+    TEST("LIVE-SAT-5: paceBurstDatagrams doubles to 32 at >= 80 Mbps");
+    EXPECT_EQ(SendController::paceBurstDatagrams(0ULL), 16U);
+    EXPECT_EQ(SendController::paceBurstDatagrams(79'999'999ULL), 16U);
+    EXPECT_EQ(SendController::paceBurstDatagrams(80'000'000ULL), 32U);
+    EXPECT_EQ(SendController::paceBurstDatagrams(250'000'000ULL), 32U);
 }
 
 // To stderr, which holds nothing back: when a limit kills the run, the log of a machine

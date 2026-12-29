@@ -911,11 +911,16 @@ static void screenCastAdminRoute(satellite::screen::ScreenService* screen, const
         return;
     }
     const bool sound = jsonBool(body, "sound", true);
-    satellite::cast::StreamOverlayMode overlay = satellite::cast::StreamOverlayMode::Intro;
+    // WEB-CAST-07: default Cast overlay is Off (D-96 / D-109).
+    satellite::cast::StreamOverlayMode overlay = satellite::cast::StreamOverlayMode::Off;
     if (body.contains("overlay") && body["overlay"].is_string()) {
         if (const auto parsed = satellite::cast::parseStreamOverlayMode(jsonStr(body, "overlay"))) {
             overlay = *parsed;
         }
+    }
+    if (!screen->overview().allowed) {
+        replyError(res, 403, "screen_disabled");
+        return;
     }
     if (!screen->startCastAdmin(target, sound, overlay)) {
         replyError(res, 404, "unknown target");
@@ -945,6 +950,28 @@ static void screenOverlayAdminRoute(satellite::screen::ScreenService* screen, co
     replyJson(res, jsonDump(j));
 }
 
+static void unplugControllerAdminRoute(SessionService& svc, const Request& req, Response& res) {
+    const std::string connId = req.matches[1].str();
+    const unsigned long parsedIdx = std::strtoul(req.matches[2].str().c_str(), nullptr, 10);
+    if (parsedIdx >= MAX_CONTROLLERS_PER_CONN) {
+        replyError(res, 400, "invalid controller index");
+        return;
+    }
+    uint16_t epoch = 0;
+    if (!svc.removeController(connId, "", static_cast<uint8_t>(parsedIdx), epoch)) {
+        replyError(res, 404, "controller not found");
+        return;
+    }
+    logMsg(LogLevel::INFO, "web",
+           "Admin unplugged controller #" + std::to_string(parsedIdx) + " on " + connId);
+    JsonOut j;
+    j["ok"] = true;
+    j["connectionId"] = connId;
+    j["controllerIndex"] = static_cast<uint32_t>(parsedIdx);
+    j["epoch"] = epoch;
+    replyJson(res, jsonDump(j));
+}
+
 static void deleteStreamAdminRoute(satellite::screen::ScreenService* screen, const Request& req,
                                    Response& res) {
     if (screen == nullptr) {
@@ -954,7 +981,7 @@ static void deleteStreamAdminRoute(satellite::screen::ScreenService* screen, con
     const uint32_t streamId =
         static_cast<uint32_t>(std::strtoul(req.matches[1].str().c_str(), nullptr, 10));
     const auto out = screen->deleteStreamV8({}, DeviceRole::Admin, streamId, false);
-    if (out.error != satellite::screen::RegistryError::None) {
+    if (out.error != satellite::screen::DomainError::None) {
         replyError(res, 404, "stream not found");
         return;
     }
@@ -967,7 +994,7 @@ static void streamInputPolicyAdminRoute(satellite::screen::ScreenService* screen
         replyNoScreen(res);
         return;
     }
-    const uint32_t streamId =
+    const auto streamId =
         static_cast<uint32_t>(std::strtoul(req.matches[1].str().c_str(), nullptr, 10));
     const Json body = parseBody(req.body);
     const auto parsed = satellite::screen::parseInputControlMode(jsonStr(body, "inputPolicy"));
@@ -976,10 +1003,19 @@ static void streamInputPolicyAdminRoute(satellite::screen::ScreenService* screen
         return;
     }
     const auto err = screen->setStreamInputPolicy({}, DeviceRole::Admin, streamId, *parsed);
-    if (err != satellite::screen::RegistryError::None) {
+    if (err != satellite::screen::DomainError::None) {
         replyError(res, 404, "stream not found");
         return;
     }
+    replyScreenOverview(*screen, res);
+}
+
+static void refreshAppsAdminRoute(satellite::screen::ScreenService* screen, Response& res) {
+    if (screen == nullptr) {
+        replyNoScreen(res);
+        return;
+    }
+    (void)screen->refreshAppsNow();
     replyScreenOverview(*screen, res);
 }
 
@@ -1188,6 +1224,9 @@ void registerAdminRoutes(httplib::Server& server, const RouteServices& services,
     });
     server.Post(R"(/api/connections/(\w+)/controllers/(\d+)/test)",
                 [&svc](const Request& req, Response& res) { testControllerRoute(svc, req, res); });
+    server.Delete(
+        R"(/api/connections/(\w+)/controllers/(\d+))",
+        [&svc](const Request& req, Response& res) { unplugControllerAdminRoute(svc, req, res); });
     server.Get("/api/diagnostics", [services, clientApi](const Request& req, Response& res) {
         diagnosticsRoute(services, clientApi, req, res);
     });
@@ -1220,6 +1259,8 @@ void registerAdminRoutes(httplib::Server& server, const RouteServices& services,
     });
     server.Post("/api/screen/stop",
                 [screen](const Request&, Response& res) { stopScreenRoute(screen, res); });
+    server.Post("/api/screen/apps/refresh",
+                [screen](const Request&, Response& res) { refreshAppsAdminRoute(screen, res); });
     server.Post("/api/screen/restore-displays",
                 [screen](const Request&, Response& res) { restoreDisplaysRoute(screen, res); });
     server.Post("/api/screen/confirm-blank-monitors", [screen](const Request&, Response& res) {

@@ -409,6 +409,15 @@
   --dish-pad-overlay-stroke: #e6ecffc7;
   --dish-pad-overlay-halo: #00000080;
   --dish-pad-overlay-active-fill: #4fe3ff66;
+  --dish-play-pill-surface: #0c1027eb;
+  --dish-play-pill-text: #e6ecff;
+  --dish-play-pill-muted: #93a0c8;
+  --dish-play-pill-success: #4ade80;
+  --dish-play-pill-disabled: #6c7799;
+  --dish-play-pill-key-surface: #242b3d;
+  --dish-play-pill-border: #6c7799;
+  --dish-qr-quiet-zone: #ffffff;
+  --dish-qr-module: #000000;
   --dish-fallback-palette-0-start: #141b3a;
   --dish-fallback-palette-0-end: #0a0e22;
   --dish-fallback-palette-1-start: #0f2933;
@@ -428,4 +437,23 @@
   --dish-scale-press: 0.97;
   --dish-scale-tv-focus: 1.07;
   --dish-scale-handheld-focus: 1.04;
+}
+@media (prefers-contrast: more) {
+  :root {
+    --dish-play-pill-surface: #0c1027fa;
+    --dish-play-pill-muted: #e6ecff;
+    --dish-play-pill-disabled: #93a0c8;
+    --dish-play-pill-border: #e6ecff;
+  }
+}
+@media (forced-colors: active) {
+  :root {
+    --dish-play-pill-surface: Canvas;
+    --dish-play-pill-text: CanvasText;
+    --dish-play-pill-muted: CanvasText;
+    --dish-play-pill-success: Highlight;
+    --dish-play-pill-disabled: GrayText;
+    --dish-play-pill-key-surface: ButtonFace;
+    --dish-play-pill-border: CanvasText;
+  }
 }

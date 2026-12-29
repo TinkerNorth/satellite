@@ -24,6 +24,10 @@ JsonOut screenLibraryJson(const ScreenService::LibraryDocument& library,
                           const std::string& desktopName);
 JsonOut castTargetsJson(const CastSearch& search);
 JsonOut streamEntryJson(const StreamEntry& entry, bool includeOwnerName);
+JsonOut streamsRosterJson(const DomainMultiStreamView& view, bool adminView);
+JsonOut displaysResponseJson(const DomainMultiStreamView& view,
+                             const VirtualDisplayDriverInfo& driver,
+                             bool includeFriendlyName = false);
 JsonOut displaysResponseJson(const StreamRegistrySnapshot& snap,
                              const VirtualDisplayDriverInfo& driver);
 

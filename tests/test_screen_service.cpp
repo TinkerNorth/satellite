@@ -5,6 +5,7 @@
 // nothing.
 #include "app/screen_host.h"
 #include "app/tray_screen.h"
+#include "net/screen_json.h"
 #include "screen_host_fixture.h"
 
 using namespace satellite::screen;
@@ -84,8 +85,8 @@ void testPlayAndStop() {
 
     TEST("the operator's stop ends it with its reason, and the pipeline and the hold go");
     host.screen.stopShowing();
-    EXPECT(phone.wasTold(EndReason::Stopped));
-    EXPECT(phone.endedWith() == EndReason::Stopped);
+    EXPECT(phone.wasTold(EndReason::AdminStopped));
+    EXPECT(phone.endedWith() == EndReason::AdminStopped);
     EXPECT(waitUntil([&] { return !host.keepAwake.awake; }));
     const ScreenOverview after = host.screen.overview();
     EXPECT(isNowhere(after.picture) && isNowhere(after.sound));
@@ -554,7 +555,7 @@ void testTheTray() {
     before = told;
     tray.stopEverything();
     EXPECT(told > before);
-    EXPECT(phone.wasTold(EndReason::Stopped) && tablet.wasTold(EndReason::Stopped));
+    EXPECT(phone.wasTold(EndReason::AdminStopped) && tablet.wasTold(EndReason::AdminStopped));
     EXPECT_EQ(posted(tray), std::string());
     EXPECT_EQ(menuOf(tray), std::string("[]"));
 
@@ -1676,12 +1677,12 @@ void testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays() {
         StreamSalt salt{};
         ViewerTag tag{};
         uint16_t port = 0U;
-        const CreateStreamOutcome out = host.screen.createStreamV8(dev.caller, DeviceRole::Admin,
-                                                                   req, &entry, &salt, &tag, &port);
-        EXPECT_EQ(out.error, RegistryError::None);
+        const DomainCreateStreamOutcome out = host.screen.createStreamV8(
+            dev.caller, DeviceRole::Admin, req, &entry, &salt, &tag, &port);
+        EXPECT_EQ(out.error, DomainError::None);
         outSid = out.streamId;
         if (outDisplayId != nullptr) *outDisplayId = entry.displaySourceId;
-        if (out.error != RegistryError::None) return false;
+        if (out.error != DomainError::None) return false;
         StreamOffer offer;
         offer.id = out.streamId;
         offer.cipher = entry.params.cipher;
@@ -1740,9 +1741,9 @@ void testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays() {
     EXPECT(metrics.orderChangedCalls.load() > 0U);
 
     EXPECT_EQ(host.screen.deleteStreamV8(v1.caller.deviceId, DeviceRole::Admin, sid1).error,
-              RegistryError::None);
+              DomainError::None);
     EXPECT_EQ(host.screen.deleteStreamV8(v2.caller.deviceId, DeviceRole::Admin, sid2).error,
-              RegistryError::None);
+              DomainError::None);
     EXPECT(waitUntil(
         [&] { return metrics.pipesActive.load() == 0U && metrics.hubsActive.load() == 0U; }));
 
@@ -1798,6 +1799,143 @@ void testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays() {
     }));
 }
 
+void testReviewBlockersSurroundGuestRoleV8GrantAndJsonSchema() {
+    TEST("B-3/B-4/B-5/B-6/B-8: surround negotiates 5.1/7.1 with 2ch physical + virtual sink, "
+         "Guest legacy PUT stays Guest, v8 createStream enforces & records grant, and "
+         "multiStream/PATCH JSON wire schemas match 100%");
+    ScreenHostFixture host({}, shortWaits());
+    host.sound.virtualSink.store(true);
+    addTv(host);
+    host.screen.start();
+
+    // B-3: idle physical endpoint is 2ch, virtualSinkSupported == true -> 7.1 negotiates 8ch!
+    ScreenDevice owner(host, "owner-71");
+    ScreenRequest req71 = owner.request();
+    EXPECT(req71.viewer.has_value());
+    if (req71.viewer) {
+        req71.viewer->maxAudioChannels = 8U;
+        req71.viewer->preferredAudioChannels = 8U;
+        req71.viewer->liveAudioSwitch = true;
+    }
+    EXPECT(owner.ask(req71) == ScreenAnswer::Ok);
+    const ScreenDocument doc71 = host.screen.view(owner.caller.deviceId, DeviceRole::Admin);
+    EXPECT(doc71.view.stream.has_value());
+    if (doc71.view.stream) { EXPECT_EQ(int{doc71.view.stream->params.audioChannels}, 8); }
+
+    // B-4: verify all 20 binding multiStream JSON fields + null reason + sessions[].activeApp!
+    using satellite::Json;
+    using satellite::jsonBool;
+    using satellite::jsonDump;
+    using satellite::jsonInt;
+    using satellite::jsonStr;
+    const Json stateJ =
+        nlohmann::ordered_json::parse(jsonDump(screenStateJson(doc71, "Desktop")), nullptr, false);
+    EXPECT(!stateJ.is_discarded() && stateJ.contains("multiStream"));
+    const Json& ms = stateJ["multiStream"];
+    EXPECT_EQ(jsonBool(ms, "supported", false), true);
+    EXPECT_EQ(jsonStr(ms, "callerRole"), std::string("admin"));
+    EXPECT(ms.contains("activeStreamCount") && jsonInt(ms, "activeStreamCount") >= 1L);
+    EXPECT(ms.contains("activeViewerCount") && jsonInt(ms, "activeViewerCount") >= 1L);
+    EXPECT(ms.contains("activeVideoStreams") && jsonInt(ms, "activeVideoStreams") >= 1L);
+    EXPECT(ms.contains("otherActiveVideoStreams"));
+    EXPECT(ms.contains("canJoinActiveStream") && jsonBool(ms, "canJoinActiveStream", false));
+    EXPECT(ms.contains("canStartSeparateScreen"));
+    EXPECT(ms.contains("canCreateVirtualDisplay"));
+    EXPECT(ms.contains("hasUnusedPhysicalDisplay"));
+    EXPECT(ms.contains("separateScreenReason") &&
+           (ms["separateScreenReason"].is_null() || ms["separateScreenReason"].is_string()));
+    EXPECT(ms.contains("virtualDisplayUnavailableReason") &&
+           (ms["virtualDisplayUnavailableReason"].is_null() ||
+            ms["virtualDisplayUnavailableReason"].is_string()));
+    EXPECT(ms.contains("sessions") && ms["sessions"].is_array() && !ms["sessions"].empty());
+    if (ms["sessions"].is_array() && !ms["sessions"].empty()) {
+        EXPECT(ms["sessions"][0].contains("activeApp") &&
+               ms["sessions"][0]["activeApp"].is_object());
+        EXPECT(ms["sessions"][0].contains("castTargetName"));
+    }
+
+    // B-6: parsePatchStreamRequest accepts both top-level and quickSettings.sessionMode.
+    {
+        PatchStreamRequest pTop;
+        const Json topBody = nlohmann::ordered_json::parse(R"({"sessionMode":"desktop"})");
+        EXPECT(parsePatchStreamRequest(topBody, pTop));
+        EXPECT(pTop.sessionMode.has_value() && *pTop.sessionMode == SessionModeKind::Desktop);
+
+        PatchStreamRequest pNested;
+        const Json nestedBody =
+            nlohmann::ordered_json::parse(R"({"quickSettings":{"sessionMode":"game"}})");
+        EXPECT(parsePatchStreamRequest(nestedBody, pNested));
+        EXPECT(pNested.sessionMode.has_value() && *pNested.sessionMode == SessionModeKind::Game);
+    }
+
+    // B-5 (LIVE-SAT-3): Guest calling legacy POST /api/screen stays Guest (NEVER Admin)!
+    ScreenDevice guest(host, "guest-legacy");
+    guest.caller.role = DeviceRole::Guest;
+    EXPECT(guest.play() == ScreenAnswer::Ok);
+    const auto roster = host.screen.streamsRoster(owner.caller.deviceId, DeviceRole::Admin);
+    bool foundGuest = false;
+    uint32_t guestStreamId = 0U;
+    for (const StreamEntry& e : roster.snapshot.streams) {
+        if (e.ownerDeviceId == guest.caller.deviceId) {
+            foundGuest = true;
+            guestStreamId = e.streamId;
+            EXPECT(e.ownerRole == DeviceRole::Guest);
+            // Least-privilege default for Guest when autoApproveGuestGamepad is false is ViewOnly
+            // (never Admin/Interactive!).
+            EXPECT(e.inputPolicy.mode == InputControlMode::ViewOnly);
+        }
+    }
+    EXPECT(foundGuest && guestStreamId != 0U);
+    EXPECT(host.screen.setStreamInputPolicy(owner.caller.deviceId, DeviceRole::Admin, guestStreamId,
+                                            InputControlMode::GamepadOnly) == DomainError::None);
+    EXPECT(host.screen.setPanicMuteGuests(DeviceRole::Admin, true) == DomainError::None);
+    const auto mutedRoster = host.screen.streamsRoster(owner.caller.deviceId, DeviceRole::Admin);
+    for (const StreamEntry& e : mutedRoster.snapshot.streams) {
+        if (e.ownerDeviceId == guest.caller.deviceId) {
+            EXPECT(e.inputPolicy.mode == InputControlMode::ViewOnly);
+        }
+    }
+
+    // B-8: createStreamV8 rejects ungranted callers AND records dev.grant so a stale old grant
+    // disconnect NEVER kills the newly created live v8 stream!
+    ScreenCaller ungranted;
+    ungranted.deviceId = "no-grant-dev";
+    ungranted.name = "NoGrant";
+    ungranted.role = DeviceRole::Admin;
+    CreateStreamRequest ugReq;
+    ugReq.viewer = satellite::screen::test::phone(55000U);
+    EXPECT(host.screen.createStreamV8(ungranted, DeviceRole::Admin, ugReq).error ==
+           DomainError::ScreenNotGranted);
+
+    // Close & reconnect guest to bump its screenGrant > oldGrant, open v8 stream, then replay
+    // the stale oldGrant end!
+    const uint64_t oldGrant = host.sessions.screenGrantOf(guest.caller.deviceId);
+    host.sessions.closeSessionsForDevice(guest.caller.deviceId, CLOSE_REASON_KICKED);
+    guest.connect();
+    const uint64_t newGrant = host.sessions.screenGrantOf(guest.caller.deviceId);
+    EXPECT(newGrant > oldGrant);
+    CreateStreamRequest v8Req;
+    v8Req.viewer = satellite::screen::test::phone(guest.socket.port());
+    StreamEntry v8Entry;
+    const auto v8Out = host.screen.createStreamV8(guest.caller, DeviceRole::Guest, v8Req, &v8Entry);
+    EXPECT(v8Out.error == DomainError::None);
+    host.screen.onSessionsEnded({{guest.caller.deviceId, oldGrant}}, SessionEnding::Closed);
+    const auto afterStaleEnd = host.screen.streamsRoster(owner.caller.deviceId, DeviceRole::Admin);
+    bool v8StillAlive = false;
+    for (const StreamEntry& e : afterStaleEnd.snapshot.streams) {
+        if (e.streamId == v8Out.streamId) { v8StillAlive = true; }
+    }
+    EXPECT(v8StillAlive);
+    // Ending the CURRENT grant cleanly tears down the v8 stream.
+    host.screen.onSessionsEnded({{guest.caller.deviceId, newGrant}}, SessionEnding::Closed);
+    const auto afterRealEnd = host.screen.streamsRoster(owner.caller.deviceId, DeviceRole::Admin);
+    bool v8Gone = true;
+    for (const StreamEntry& e : afterRealEnd.snapshot.streams) {
+        if (e.streamId == v8Out.streamId) { v8Gone = false; }
+    }
+    EXPECT(v8Gone);
+}
+
 } // namespace
 
 int main() {
@@ -1840,5 +1978,6 @@ int main() {
         testD104ConcurrentLookupArtDecoupledFromWatchdog();
         testAudioStreamSoundStrategyOverride();
         testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays();
+        testReviewBlockersSurroundGuestRoleV8GrantAndJsonSchema();
     });
 }

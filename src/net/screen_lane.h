@@ -34,6 +34,7 @@ struct SoundPacket {
     static constexpr size_t MAX_BYTES = 1200;
     std::array<uint8_t, MAX_BYTES> bytes{};
     uint16_t size = 0;
+    uint8_t channels = 2U;
     std::chrono::steady_clock::time_point capturedAt;
     std::span<const uint8_t> packet() const noexcept { return {bytes.data(), size}; }
 };
@@ -228,6 +229,7 @@ struct LaneSendState {
     uint32_t tuningGen = 0;
     uint32_t lastFrame = 0;
     uint32_t soundSeq = 0;
+    uint8_t previousSoundChannels = 0U;
     SoundPacket previousSound;
 };
 

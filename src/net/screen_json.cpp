@@ -217,9 +217,17 @@ bool readViewer(const Json& from, ViewerDescriptor& out) {
     out.cursor = jsonBool(from, "cursor", false);
     out.liveCodecSwitch = jsonBool(from, "liveCodecSwitch", false);
     const Json audio = jsonObject(from, "audio");
+    // ERR-WIRE-01: canonical top-level viewer.liveAudioSwitch, with nested audio fallback.
+    out.liveAudioSwitch =
+        jsonBool(from, "liveAudioSwitch", jsonBool(audio, "liveAudioSwitch", false));
     if (lists(audio, "codecs", "opus")) {
         constexpr long MOST = std::numeric_limits<uint8_t>::max();
         if (!readNumber(audio, "maxChannels", MOST, out.maxAudioChannels)) return false;
+        long preferred = 0;
+        if (jsonTryInt(audio, "preferredChannels", preferred) &&
+            (preferred == 2 || preferred == 6 || preferred == 8)) {
+            out.preferredAudioChannels = static_cast<uint8_t>(preferred);
+        }
     }
     out.runsAes256Gcm = lists(from, "aead", "aes256gcm");
     const std::string link = jsonStr(from, "link");
@@ -384,7 +392,10 @@ JsonOut videoJson(const VideoParams& video) {
     return j;
 }
 
-JsonOut audioJson(uint8_t channels, std::optional<SoundStrategy> soundStrategy = std::nullopt) {
+JsonOut audioJson(uint8_t channels, std::optional<SoundStrategy> soundStrategy = std::nullopt,
+                  std::optional<uint8_t> capturedChannels = std::nullopt,
+                  std::optional<bool> recovering = std::nullopt,
+                  std::optional<bool> soundStrategyLocked = std::nullopt) {
     JsonOut j;
     j["codec"] = "opus";
     j["channels"] = channels;
@@ -392,7 +403,10 @@ JsonOut audioJson(uint8_t channels, std::optional<SoundStrategy> soundStrategy =
     j["sampleRate"] = AUDIO_SAMPLE_RATE;
     j["frameUs"] = AUDIO_FRAME_US;
     j["bitrateKbps"] = audioBitrateKbpsForChannels(channels);
-    if (soundStrategy) j["soundStrategy"] = soundStrategyName(*soundStrategy);
+    if (soundStrategy) { j["soundStrategy"] = soundStrategyName(*soundStrategy); }
+    if (capturedChannels) { j["capturedChannels"] = *capturedChannels; }
+    if (recovering) { j["recovering"] = *recovering; }
+    if (soundStrategyLocked) { j["soundStrategyLocked"] = *soundStrategyLocked; }
     return j;
 }
 
@@ -452,6 +466,7 @@ JsonOut vdisplayDriverJson(const VirtualDisplayDriverInfo& driver) {
     j["versionState"] = driverVersionStateName(driver.versionState);
     j["inDriverEncode"] = driver.inDriverEncode;
     j["maxRefreshHz"] = driver.maxRefreshHz;
+    j["maxDisplays"] = driver.maxDisplays;
     return j;
 }
 
@@ -481,7 +496,9 @@ JsonOut streamJson(const ScreenDocument& document) {
     j["aead"] = cipherName(params.cipher);
     if (params.video) j["video"] = videoJson(*params.video);
     if (params.audioChannels != 0) {
-        j["audio"] = audioJson(params.audioChannels, document.soundStrategyActive);
+        j["audio"] = audioJson(params.audioChannels, document.soundStrategyActive,
+                               document.capturedAudioChannels, document.audioRecovering,
+                               document.soundStrategyLocked);
     }
     j["reportEveryFrames"] = params.reportEveryFrames;
     j["maxFrameBytes"] = STREAM_MAX_FRAME_BYTES;
@@ -701,6 +718,93 @@ JsonOut laneCountersJson(const LaneCounters& counters) {
 
 } // namespace
 
+static bool parseQuickSettingsFields(const Json& q, QuickSettings& qs,
+                                     std::optional<SessionModeKind>* outSessionMode = nullptr) {
+    if (!q.is_object()) { return false; }
+    long v = 0;
+    if ((jsonTryInt(q, "targetWidth", v) || jsonTryInt(q, "width", v)) &&
+        (v == 0 || (v >= 2 && v <= MAX_SIDE))) {
+        qs.targetWidth = static_cast<uint32_t>(v);
+    }
+    if ((jsonTryInt(q, "targetHeight", v) || jsonTryInt(q, "height", v)) &&
+        (v == 0 || (v >= 2 && v <= MAX_SIDE))) {
+        qs.targetHeight = static_cast<uint32_t>(v);
+    }
+    if (jsonTryInt(q, "maxWidth", v) && (v == 0 || (v >= 2 && v <= MAX_SIDE))) {
+        qs.maxWidth = static_cast<uint32_t>(v);
+    }
+    if (jsonTryInt(q, "maxHeight", v) && (v == 0 || (v >= 2 && v <= MAX_SIDE))) {
+        qs.maxHeight = static_cast<uint32_t>(v);
+    }
+    if ((jsonTryInt(q, "maxFps", v) || jsonTryInt(q, "fps", v)) &&
+        (v == 0 || (v >= 1 && v <= MAX_SIDE))) {
+        qs.maxFps = static_cast<uint32_t>(v);
+    }
+    if (jsonTryInt(q, "maxBitrateKbps", v) && (v == 0 || (v >= 5'000 && v <= 250'000))) {
+        qs.maxBitrateKbps = static_cast<uint32_t>(v);
+    } else if (q.contains("maxBitrateKbps") && jsonStr(q, "maxBitrateKbps") == "auto") {
+        qs.maxBitrateKbps = 0U;
+    }
+    const std::string hdr = jsonStr(q, "hdr");
+    if (hdr == "off" || hdr == "sdr") {
+        qs.hdr = HdrMode::Sdr;
+    } else if (hdr == "hdr10" || hdr == "on") {
+        qs.hdr = HdrMode::Hdr10;
+    } else if (hdr == "auto") {
+        qs.hdr = HdrMode::Auto;
+    }
+    const std::string codec = jsonStr(q, "codec");
+    if (codec == "auto") {
+        qs.codec = CodecPreference::Auto;
+    } else if (codec == "h264") {
+        qs.codec = CodecPreference::H264;
+    } else if (codec == "hevc") {
+        qs.codec = CodecPreference::Hevc;
+    } else if (codec == "av1") {
+        qs.codec = CodecPreference::Av1;
+    } else if (codec == "pyrowave") {
+        qs.codec = CodecPreference::PyroWave;
+    }
+    const std::string chroma = jsonStr(q, "chroma");
+    if (chroma == "420") {
+        qs.chroma = ChromaSubsampling::Yuv420;
+    } else if (chroma == "444") {
+        qs.chroma = ChromaSubsampling::Yuv444;
+    }
+    if (jsonTryInt(q, "audioChannels", v) && v >= 0 && v <= AUDIO_MAX_CHANNELS) {
+        qs.audioChannels = static_cast<uint8_t>(v);
+    }
+    if (const auto p = parsePacingMode(jsonStr(q, "pacingMode"))) { qs.pacingMode = p; }
+    const std::string ds = jsonStr(q, "displayStrategy");
+    if (ds == "auto") {
+        qs.displayStrategy = DisplayStrategyPreference::Auto;
+    } else if (ds == "virtual" || ds == "virtual_capture" || ds == "virtual_driver_encode") {
+        qs.displayStrategy = DisplayStrategyPreference::Virtual;
+    } else if (ds == "physical" || ds == "physical_mirror") {
+        qs.displayStrategy = DisplayStrategyPreference::Physical;
+    }
+    const std::string ss = jsonStr(q, "soundStrategy");
+    if (ss == "auto") {
+        qs.soundStrategy = SoundStrategy::Auto;
+    } else if (ss == "virtual_sink" || ss == "virtual") {
+        qs.soundStrategy = SoundStrategy::VirtualSink;
+    } else if (ss == "loopback_shared" || ss == "shared") {
+        qs.soundStrategy = SoundStrategy::LoopbackShared;
+    }
+    if (outSessionMode != nullptr && !outSessionMode->has_value() && q.contains("sessionMode")) {
+        const std::string sm = jsonStr(q, "sessionMode");
+        if (sm == "auto" || sm == "game" || sm == "desktop") {
+            *outSessionMode = parseSessionModeKind(sm);
+        }
+    }
+    return true;
+}
+
+std::optional<AudioRouteMode> parseAudioRouteLoose(const std::string& route) {
+    if (route == "muted") { return AudioRouteMode::Off; }
+    return parseAudioRouteMode(route);
+}
+
 bool parseScreenRequest(const Json& body, ScreenRequest& out) {
     out = {};
     if (!body.is_object()) return false;
@@ -741,86 +845,8 @@ bool parseScreenRequest(const Json& body, ScreenRequest& out) {
         }
     }
     if (const auto qsIt = body.find("quickSettings"); qsIt != body.end() && !qsIt->is_null()) {
-        if (!qsIt->is_object()) return false;
         QuickSettings qs;
-        const Json& q = *qsIt;
-        long v = 0;
-        if (jsonTryInt(q, "targetWidth", v) && (v == 0 || (v >= 2 && v <= MAX_SIDE))) {
-            qs.targetWidth = static_cast<uint32_t>(v);
-        }
-        if (jsonTryInt(q, "targetHeight", v) && (v == 0 || (v >= 2 && v <= MAX_SIDE))) {
-            qs.targetHeight = static_cast<uint32_t>(v);
-        }
-        if (jsonTryInt(q, "maxWidth", v) && (v == 0 || (v >= 2 && v <= MAX_SIDE))) {
-            qs.maxWidth = static_cast<uint32_t>(v);
-        }
-        if (jsonTryInt(q, "maxHeight", v) && (v == 0 || (v >= 2 && v <= MAX_SIDE))) {
-            qs.maxHeight = static_cast<uint32_t>(v);
-        }
-        if (jsonTryInt(q, "maxFps", v) && (v == 0 || (v >= 1 && v <= MAX_SIDE))) {
-            qs.maxFps = static_cast<uint32_t>(v);
-        }
-        if (jsonTryInt(q, "maxBitrateKbps", v) && (v == 0 || (v >= 5'000 && v <= 250'000))) {
-            qs.maxBitrateKbps = static_cast<uint32_t>(v);
-        } else if (q.contains("maxBitrateKbps") && jsonStr(q, "maxBitrateKbps") == "auto") {
-            qs.maxBitrateKbps = 0U;
-        }
-        const std::string hdr = jsonStr(q, "hdr");
-        if (hdr == "off" || hdr == "sdr") {
-            qs.hdr = HdrMode::Sdr;
-        } else if (hdr == "hdr10" || hdr == "on") {
-            qs.hdr = HdrMode::Hdr10;
-        } else if (hdr == "auto") {
-            qs.hdr = HdrMode::Auto;
-        }
-        const std::string codec = jsonStr(q, "codec");
-        if (codec == "auto") {
-            qs.codec = CodecPreference::Auto;
-        } else if (codec == "h264") {
-            qs.codec = CodecPreference::H264;
-        } else if (codec == "hevc") {
-            qs.codec = CodecPreference::Hevc;
-        } else if (codec == "av1") {
-            qs.codec = CodecPreference::Av1;
-        } else if (codec == "pyrowave") {
-            qs.codec = CodecPreference::PyroWave;
-        }
-        const std::string chroma = jsonStr(q, "chroma");
-        if (chroma == "420") {
-            qs.chroma = ChromaSubsampling::Yuv420;
-        } else if (chroma == "444") {
-            qs.chroma = ChromaSubsampling::Yuv444;
-        }
-        if (jsonTryInt(q, "audioChannels", v) && v >= 0 && v <= AUDIO_MAX_CHANNELS) {
-            qs.audioChannels = static_cast<uint8_t>(v);
-        }
-        const std::string pacing = jsonStr(q, "pacingMode");
-        if (const std::optional<PacingMode> parsedPacing = parsePacingMode(pacing)) {
-            qs.pacingMode = parsedPacing;
-        }
-        const std::string displayStrategy = jsonStr(q, "displayStrategy");
-        if (displayStrategy == "auto") {
-            qs.displayStrategy = DisplayStrategyPreference::Auto;
-        } else if (displayStrategy == "virtual" || displayStrategy == "virtual_capture" ||
-                   displayStrategy == "virtual_driver_encode") {
-            qs.displayStrategy = DisplayStrategyPreference::Virtual;
-        } else if (displayStrategy == "physical" || displayStrategy == "physical_mirror") {
-            qs.displayStrategy = DisplayStrategyPreference::Physical;
-        }
-        const std::string soundStrategy = jsonStr(q, "soundStrategy");
-        if (soundStrategy == "auto") {
-            qs.soundStrategy = SoundStrategy::Auto;
-        } else if (soundStrategy == "virtual_sink" || soundStrategy == "virtual") {
-            qs.soundStrategy = SoundStrategy::VirtualSink;
-        } else if (soundStrategy == "loopback_shared" || soundStrategy == "shared") {
-            qs.soundStrategy = SoundStrategy::LoopbackShared;
-        }
-        if (!out.sessionMode && q.contains("sessionMode")) {
-            const std::string sm = jsonStr(q, "sessionMode");
-            if (sm == "auto" || sm == "game" || sm == "desktop") {
-                out.sessionMode = parseSessionModeKind(sm);
-            }
-        }
+        if (!parseQuickSettingsFields(*qsIt, qs, &out.sessionMode)) { return false; }
         out.quickSettings = std::move(qs);
     }
     if (!out.app && !out.video && !out.audio && !out.quickSettings && !out.sessionMode &&
@@ -841,82 +867,14 @@ bool parseOverlayRequest(const Json& body, cast::StreamOverlayMode& out) {
     return true;
 }
 
-static bool parseQuickSettingsObject(const Json& q, QuickSettings& qs) {
-    if (!q.is_object()) return false;
-    long v = 0;
-    if (jsonTryInt(q, "targetWidth", v) && v >= 0 && v <= MAX_SIDE) {
-        qs.targetWidth = static_cast<uint32_t>(v);
-    }
-    if (jsonTryInt(q, "targetHeight", v) && v >= 0 && v <= MAX_SIDE) {
-        qs.targetHeight = static_cast<uint32_t>(v);
-    }
-    if (jsonTryInt(q, "maxWidth", v) && v >= 0 && v <= MAX_SIDE) {
-        qs.maxWidth = static_cast<uint32_t>(v);
-    }
-    if (jsonTryInt(q, "maxHeight", v) && v >= 0 && v <= MAX_SIDE) {
-        qs.maxHeight = static_cast<uint32_t>(v);
-    }
-    if (jsonTryInt(q, "maxFps", v) && v >= 0 && v <= 480) { qs.maxFps = static_cast<uint32_t>(v); }
-    if (jsonTryInt(q, "maxBitrateKbps", v) && v >= 0 && v <= 250'000) {
-        qs.maxBitrateKbps = static_cast<uint32_t>(v);
-    }
-    const std::string hdr = jsonStr(q, "hdr");
-    if (hdr == "auto") {
-        qs.hdr = HdrMode::Auto;
-    } else if (hdr == "sdr") {
-        qs.hdr = HdrMode::Sdr;
-    } else if (hdr == "hdr10") {
-        qs.hdr = HdrMode::Hdr10;
-    }
-    const std::string codec = jsonStr(q, "codec");
-    if (codec == "auto") {
-        qs.codec = CodecPreference::Auto;
-    } else if (codec == "h264") {
-        qs.codec = CodecPreference::H264;
-    } else if (codec == "hevc") {
-        qs.codec = CodecPreference::Hevc;
-    } else if (codec == "av1") {
-        qs.codec = CodecPreference::Av1;
-    } else if (codec == "pyrowave") {
-        qs.codec = CodecPreference::PyroWave;
-    }
-    const std::string chroma = jsonStr(q, "chroma");
-    if (chroma == "420") {
-        qs.chroma = ChromaSubsampling::Yuv420;
-    } else if (chroma == "444") {
-        qs.chroma = ChromaSubsampling::Yuv444;
-    }
-    if (jsonTryInt(q, "audioChannels", v) && v >= 0 && v <= AUDIO_MAX_CHANNELS) {
-        qs.audioChannels = static_cast<uint8_t>(v);
-    }
-    if (const auto p = parsePacingMode(jsonStr(q, "pacingMode"))) qs.pacingMode = p;
-    const std::string ds = jsonStr(q, "displayStrategy");
-    if (ds == "auto") {
-        qs.displayStrategy = DisplayStrategyPreference::Auto;
-    } else if (ds == "virtual" || ds == "virtual_capture") {
-        qs.displayStrategy = DisplayStrategyPreference::Virtual;
-    } else if (ds == "physical" || ds == "physical_mirror") {
-        qs.displayStrategy = DisplayStrategyPreference::Physical;
-    }
-    const std::string ss = jsonStr(q, "soundStrategy");
-    if (ss == "auto") {
-        qs.soundStrategy = SoundStrategy::Auto;
-    } else if (ss == "virtual_sink" || ss == "virtual") {
-        qs.soundStrategy = SoundStrategy::VirtualSink;
-    } else if (ss == "loopback_shared" || ss == "shared") {
-        qs.soundStrategy = SoundStrategy::LoopbackShared;
-    }
-    return true;
-}
-
 bool parseCreateStreamRequest(const Json& body, CreateStreamRequest& out) {
-    if (!body.is_object()) return false;
+    if (!body.is_object()) { return false; }
     out = {};
     out.takeOver = jsonBool(body, "takeOver", false);
     out.appId = jsonStr(body, "app");
     out.castTarget = jsonStr(body, "target");
     if (!out.castTarget.empty()) {
-        if (!out.castTarget.starts_with("cast:")) return false;
+        if (!out.castTarget.starts_with("cast:")) { return false; }
         out.transport = StreamTransport::CastWebRtc;
     }
 
@@ -952,14 +910,14 @@ bool parseCreateStreamRequest(const Json& body, CreateStreamRequest& out) {
         const Json& au = body["audio"];
         const std::string route = jsonStr(au, "route");
         if (!route.empty()) {
-            const auto parsed = parseAudioRouteMode(route);
-            if (!parsed) return false;
+            const auto parsed = parseAudioRouteLoose(route);
+            if (!parsed) { return false; }
             out.audioRoute = *parsed;
         }
         const std::string src = jsonStr(au, "source");
         if (!src.empty()) {
             const auto parsed = parseAudioSourceKind(src);
-            if (!parsed) return false;
+            if (!parsed) { return false; }
             out.audioSource = *parsed;
         }
         long pid = 0;
@@ -967,35 +925,39 @@ bool parseCreateStreamRequest(const Json& body, CreateStreamRequest& out) {
             out.audioTargetPid = static_cast<uint32_t>(pid);
         }
         const std::string ss = jsonStr(au, "soundStrategy");
-        if (ss == "virtual_sink") {
+        if (ss == "virtual_sink" || ss == "virtual") {
             out.soundStrategy = SoundStrategy::VirtualSink;
-        } else if (ss == "loopback_shared") {
+        } else if (ss == "loopback_shared" || ss == "shared") {
             out.soundStrategy = SoundStrategy::LoopbackShared;
         } else if (ss == "auto") {
             out.soundStrategy = SoundStrategy::Auto;
         }
+    } else if (const std::string topRoute = jsonStr(body, "audioRoute"); !topRoute.empty()) {
+        const auto parsed = parseAudioRouteLoose(topRoute);
+        if (!parsed) { return false; }
+        out.audioRoute = *parsed;
     }
 
     const std::string inputPolicy = jsonStr(body, "inputPolicy");
     if (!inputPolicy.empty()) {
         const auto parsed = parseInputControlMode(inputPolicy);
-        if (!parsed) return false;
+        if (!parsed) { return false; }
         out.requestedInputMode = parsed;
     }
 
     if (body.contains("viewer")) {
         ViewerDescriptor viewer;
-        if (!readViewer(body["viewer"], viewer)) return false;
+        if (!readViewer(body["viewer"], viewer)) { return false; }
         out.viewer = viewer;
     }
     if (body.contains("quickSettings")) {
-        if (!parseQuickSettingsObject(body["quickSettings"], out.quickSettings)) return false;
+        if (!parseQuickSettingsFields(body["quickSettings"], out.quickSettings)) { return false; }
     }
     return true;
 }
 
 bool parsePatchStreamRequest(const Json& body, PatchStreamRequest& out) {
-    if (!body.is_object()) return false;
+    if (!body.is_object()) { return false; }
     out = {};
     if (body.contains("displaySource") && body["displaySource"].is_object()) {
         const Json& ds = body["displaySource"];
@@ -1010,20 +972,20 @@ bool parsePatchStreamRequest(const Json& body, PatchStreamRequest& out) {
             out.displayMode = DisplayRequestMode::Auto;
         }
         const std::string dispId = jsonStr(ds, "displayId");
-        if (!dispId.empty()) out.targetDisplayId = dispId;
+        if (!dispId.empty()) { out.targetDisplayId = dispId; }
     }
     if (body.contains("audio") && body["audio"].is_object()) {
         const Json& au = body["audio"];
         const std::string route = jsonStr(au, "route");
         if (!route.empty()) {
-            const auto parsed = parseAudioRouteMode(route);
-            if (!parsed) return false;
+            const auto parsed = parseAudioRouteLoose(route);
+            if (!parsed) { return false; }
             out.audioRoute = parsed;
         }
         const std::string src = jsonStr(au, "source");
         if (!src.empty()) {
             const auto parsed = parseAudioSourceKind(src);
-            if (!parsed) return false;
+            if (!parsed) { return false; }
             out.audioSource = parsed;
         }
         long pid = 0;
@@ -1031,23 +993,43 @@ bool parsePatchStreamRequest(const Json& body, PatchStreamRequest& out) {
             out.audioTargetPid = static_cast<uint32_t>(pid);
         }
         const std::string ss = jsonStr(au, "soundStrategy");
-        if (ss == "virtual_sink") {
+        if (ss == "virtual_sink" || ss == "virtual") {
             out.soundStrategy = SoundStrategy::VirtualSink;
-        } else if (ss == "loopback_shared") {
+        } else if (ss == "loopback_shared" || ss == "shared") {
             out.soundStrategy = SoundStrategy::LoopbackShared;
         } else if (ss == "auto") {
             out.soundStrategy = SoundStrategy::Auto;
         }
+    } else if (const std::string topRoute = jsonStr(body, "audioRoute"); !topRoute.empty()) {
+        const auto parsed = parseAudioRouteLoose(topRoute);
+        if (!parsed) { return false; }
+        out.audioRoute = parsed;
+    }
+    if (body.contains("sessionMode")) {
+        const std::string sm = jsonStr(body, "sessionMode");
+        if (sm == "auto") {
+            out.sessionMode = SessionModeKind::Auto;
+        } else if (sm == "game") {
+            out.sessionMode = SessionModeKind::Game;
+        } else if (sm == "desktop") {
+            out.sessionMode = SessionModeKind::Desktop;
+        } else {
+            return false;
+        }
     }
     if (body.contains("quickSettings")) {
         QuickSettings qs;
-        if (!parseQuickSettingsObject(body["quickSettings"], qs)) return false;
+        std::optional<SessionModeKind> qsSessionMode;
+        if (!parseQuickSettingsFields(body["quickSettings"], qs, &qsSessionMode)) { return false; }
+        if (qsSessionMode.has_value() && !out.sessionMode.has_value()) {
+            out.sessionMode = qsSessionMode;
+        }
         out.quickSettings = std::move(qs);
     }
     return out.displayMode.has_value() || out.targetDisplayId.has_value() ||
            out.audioRoute.has_value() || out.audioSource.has_value() ||
            out.audioTargetPid.has_value() || out.soundStrategy.has_value() ||
-           out.quickSettings.has_value();
+           out.sessionMode.has_value() || out.quickSettings.has_value();
 }
 
 JsonOut streamEntryJson(const StreamEntry& entry, bool includeOwnerName) {
@@ -1090,19 +1072,110 @@ static JsonOut registryDisplayJson(const DisplaySourceState& d, bool includeFrie
     return j;
 }
 
-static JsonOut multiStreamSummaryJson(const StreamRegistrySnapshot& snap, bool adminView) {
+static JsonOut sessionSummaryJson(const SessionSummary& s) {
     JsonOut j;
+    j["displayId"] = s.displayId;
+    j["displayLabel"] = s.displayLabel;
+    j["displayKind"] = displaySourceKindName(s.displayKind);
+    if (!s.activeAppId.empty()) {
+        JsonOut app;
+        app["id"] = s.activeAppId;
+        app["name"] = s.activeAppName;
+        app["state"] = s.appStarting ? "starting" : "running";
+        j["activeApp"] = std::move(app);
+    } else {
+        j["activeApp"] = nullptr;
+    }
+    j["viewerCount"] = s.viewerCount;
+    j["joinable"] = s.joinable;
+    j["isOwn"] = s.isOwn;
+    j["hasAudio"] = s.hasAudio;
+    j["includesCast"] = s.includesCast;
+    if (s.includesCast && !s.castTargetName.empty()) {
+        j["castTargetName"] = s.castTargetName;
+    } else {
+        j["castTargetName"] = nullptr;
+    }
+    return j;
+}
+
+static JsonOut multiStreamViewJson(const DomainMultiStreamView& view, bool adminView) {
+    const StreamRegistrySnapshot& snap = view.snapshot;
+    JsonOut j;
+    j["supported"] = view.supported;
+    j["callerRole"] = deviceRoleName(view.callerRole);
     j["maxStreams"] = snap.maxStreams;
     j["maxCastLanes"] = snap.maxCastLanes;
     j["maxVirtualDisplays"] = snap.maxVirtualDisplays;
     j["activeVirtualDisplays"] = snap.activeVirtualDisplays;
+    j["activeStreamCount"] = view.activeStreamCount;
+    j["activeViewerCount"] = view.activeViewerCount;
+    j["activeVideoStreams"] = view.activeVideoStreams;
+    j["otherActiveVideoStreams"] = view.otherActiveVideoStreams;
+    j["canJoinActiveStream"] = view.canJoinActiveStream;
+    j["canStartSeparateScreen"] = view.canStartSeparateScreen;
+    j["canCreateVirtualDisplay"] = view.canCreateVirtualDisplay;
+    j["hasUnusedPhysicalDisplay"] = view.hasUnusedPhysicalDisplay;
+    if (const char* reason = separateScreenReasonName(view.separateScreenReason);
+        reason != nullptr && reason[0] != '\0') {
+        j["separateScreenReason"] = reason;
+    } else {
+        j["separateScreenReason"] = nullptr;
+    }
+    if (const char* vdReason = separateScreenReasonName(view.virtualDisplayUnavailableReason);
+        vdReason != nullptr && vdReason[0] != '\0') {
+        j["virtualDisplayUnavailableReason"] = vdReason;
+    } else {
+        j["virtualDisplayUnavailableReason"] = nullptr;
+    }
     j["panicMutedGuests"] = snap.panicMutedGuests;
+    j["capturedAudioChannels"] = view.capturedAudioChannels;
     JsonOut streams = JsonOut::array();
-    for (const StreamEntry& s : snap.streams) streams.push_back(streamEntryJson(s, adminView));
+    for (const StreamEntry& s : snap.streams) { streams.push_back(streamEntryJson(s, adminView)); }
     j["streams"] = std::move(streams);
     JsonOut displays = JsonOut::array();
     for (const DisplaySourceState& d : snap.displays) {
         displays.push_back(registryDisplayJson(d, adminView));
+    }
+    j["displays"] = std::move(displays);
+    JsonOut sessions = JsonOut::array();
+    for (const SessionSummary& s : view.sessions) { sessions.push_back(sessionSummaryJson(s)); }
+    j["sessions"] = std::move(sessions);
+    return j;
+}
+
+JsonOut streamsRosterJson(const DomainMultiStreamView& view, bool adminView) {
+    JsonOut j = multiStreamViewJson(view, adminView);
+    j["epoch"] = view.snapshot.epoch;
+    return j;
+}
+
+JsonOut displaysResponseJson(const DomainMultiStreamView& view,
+                             const VirtualDisplayDriverInfo& driver, bool includeFriendlyName) {
+    const StreamRegistrySnapshot& snap = view.snapshot;
+    JsonOut j;
+    j["epoch"] = snap.epoch;
+    j["maxVirtualDisplays"] = snap.maxVirtualDisplays;
+    j["activeVirtualDisplays"] = snap.activeVirtualDisplays;
+    j["canStartSeparateScreen"] = view.canStartSeparateScreen;
+    j["canCreateVirtualDisplay"] = view.canCreateVirtualDisplay;
+    j["hasUnusedPhysicalDisplay"] = view.hasUnusedPhysicalDisplay;
+    if (const char* reason = separateScreenReasonName(view.separateScreenReason);
+        reason != nullptr && reason[0] != '\0') {
+        j["separateScreenReason"] = reason;
+    } else {
+        j["separateScreenReason"] = nullptr;
+    }
+    if (const char* vdReason = separateScreenReasonName(view.virtualDisplayUnavailableReason);
+        vdReason != nullptr && vdReason[0] != '\0') {
+        j["virtualDisplayUnavailableReason"] = vdReason;
+    } else {
+        j["virtualDisplayUnavailableReason"] = nullptr;
+    }
+    j["virtualDisplayDriver"] = vdisplayDriverJson(driver);
+    JsonOut displays = JsonOut::array();
+    for (const DisplaySourceState& d : snap.displays) {
+        displays.push_back(registryDisplayJson(d, includeFriendlyName));
     }
     j["displays"] = std::move(displays);
     return j;
@@ -1110,17 +1183,9 @@ static JsonOut multiStreamSummaryJson(const StreamRegistrySnapshot& snap, bool a
 
 JsonOut displaysResponseJson(const StreamRegistrySnapshot& snap,
                              const VirtualDisplayDriverInfo& driver) {
-    JsonOut j;
-    j["epoch"] = snap.epoch;
-    j["maxVirtualDisplays"] = snap.maxVirtualDisplays;
-    j["activeVirtualDisplays"] = snap.activeVirtualDisplays;
-    j["virtualDisplayDriver"] = vdisplayDriverJson(driver);
-    JsonOut displays = JsonOut::array();
-    for (const DisplaySourceState& d : snap.displays) {
-        displays.push_back(registryDisplayJson(d, false));
-    }
-    j["displays"] = std::move(displays);
-    return j;
+    DomainMultiStreamView view;
+    view.snapshot = snap;
+    return displaysResponseJson(view, driver, false);
 }
 
 JsonOut screenStateJson(const ScreenDocument& document, const std::string& desktopName) {
@@ -1148,7 +1213,7 @@ JsonOut screenStateJson(const ScreenDocument& document, const std::string& deskt
     if (view.stream) j["stream"] = streamJson(document);
     j["ended"] = endedJson(document);
     j["protocolVersion"] = PROTOCOL_VERSION;
-    j["multiStream"] = multiStreamSummaryJson(document.multiStream, document.callerIsAdmin);
+    j["multiStream"] = multiStreamViewJson(document.multiStreamView, false);
     return j;
 }
 
@@ -1217,6 +1282,9 @@ JsonOut screenOverviewJson(const ScreenOverview& overview) {
     j["soundStrategies"] = std::move(soundStrategies);
     j["soundFallbackFromMuteGuard"] = overview.soundFallbackFromMuteGuard;
     j["soundPeriodMs"] = overview.soundPeriodMs;
+    j["capturedAudioChannels"] = overview.capturedAudioChannels;
+    j["audioRecovering"] = overview.audioRecovering;
+    j["soundStrategyLocked"] = overview.soundStrategyLocked;
     j["port"] = overview.port;
     j["portInSettings"] = overview.portInSettings;
     j["sendBufferBytes"] = overview.sendBufferBytes;
@@ -1244,7 +1312,7 @@ JsonOut screenOverviewJson(const ScreenOverview& overview) {
     if (overview.castFailure) j["castEnded"] = namedCastEndedJson(*overview.castFailure);
     j["castBlocked"] = overview.castDevices.blocked;
     j["castDevices"] = castTargetsJson(overview.castDevices)["targets"];
-    j["multiStream"] = multiStreamSummaryJson(overview.multiStream, true);
+    j["multiStream"] = multiStreamViewJson(overview.multiStreamView, true);
     return j;
 }
 

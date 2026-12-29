@@ -51,7 +51,7 @@ class CastControl::Duty {
   private:
     struct Visit {
         Visit(CastRef device, const AnnouncedDevice& where, const Duty& duty)
-            : at(device, where, duty.host_, duty.sender_) {}
+            : at(device, where, duty.host_, duty.sender_, duty.owner_.setup_.maxReconnectRetries) {}
         CastVisit at;
         uint32_t play = 0; // the picture that is wanted there
     };
@@ -201,9 +201,11 @@ void CastControl::start(CastRef device, uint32_t play, bool sound) {
 }
 void CastControl::startWith(CastRef device, uint32_t play, bool sound, StreamOverlayMode overlay,
                             std::optional<screen::CaptureStrategy> captureStrategy,
-                            bool hostSoundCapable, const std::optional<LaunchAppInfo>& app) {
+                            bool hostSoundCapable, const std::optional<LaunchAppInfo>& app,
+                            std::optional<uint32_t> viewerCount) {
     begin();
-    post({device, PlayAsked{sound, overlay, captureStrategy, hostSoundCapable, app}, play});
+    post({device, PlayAsked{sound, overlay, captureStrategy, hostSoundCapable, app, viewerCount},
+          play});
 }
 void CastControl::setSound(CastRef device, bool sound) { post({device, SoundAsked{sound}}); }
 void CastControl::setOverlay(CastRef device, StreamOverlayMode overlay) {
@@ -213,8 +215,8 @@ void CastControl::prepareApp(CastRef device, const LaunchAppInfo& app) {
     post({device, AppPrepareAsked{app}});
 }
 void CastControl::sendNotice(CastRef device, const std::string& kind, const std::string& text,
-                             uint32_t /*durationMs*/) {
-    post({device, NoticeAsked{kind, text}});
+                             uint32_t /*durationMs*/, std::optional<uint32_t> viewerCount) {
+    post({device, NoticeAsked{kind, text, viewerCount}});
 }
 void CastControl::stop(CastRef device, EndReason reason) {
     const StopReason stopReason = stopReasonFor(reason);

@@ -22,6 +22,10 @@ fail() { echo "::error::check-web-payload: $*" >&2; exit 1; }
 [ -f "${web}/dish-tokens.css" ] || fail "${web}/dish-tokens.css is missing"
 grep -q -- '--dish-telemetry-hud-scrim:' "${web}/dish-tokens.css" \
     || fail "${web}/dish-tokens.css is missing Wave 0 --dish-telemetry-hud-scrim token"
+grep -q -- '--dish-play-pill-surface:' "${web}/dish-tokens.css" \
+    || fail "${web}/dish-tokens.css is missing Wave A --dish-play-pill-surface token"
+grep -q -- '--dish-qr-quiet-zone:' "${web}/dish-tokens.css" \
+    || fail "${web}/dish-tokens.css is missing Wave A --dish-qr-quiet-zone token"
 [ -f "${manifest}" ] || fail "${manifest} is missing"
 cmp -s "${manifest}" "${repo_root}/web/controllers/v1/manifest.json" \
     || fail "${manifest} differs from the checkout's"

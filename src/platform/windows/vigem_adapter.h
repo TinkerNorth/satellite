@@ -101,6 +101,7 @@ class ViGEmAdapter : public IGamepadPort {
         std::atomic<bool> plugged{false};
         std::atomic<bool> isDS4{false};
         std::atomic<bool> exSupported{true};
+        std::atomic<bool> hasClientInput{false};
     };
 
     std::atomic<HANDLE> busHandle_{INVALID_HANDLE_VALUE};

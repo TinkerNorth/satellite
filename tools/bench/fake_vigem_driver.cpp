@@ -28,6 +28,7 @@ std::atomic<int64_t> g_plugNanos{0};
 std::atomic<int64_t> g_unplugNanos{0};
 std::atomic<bool> g_armed{false};
 std::atomic<uint64_t> g_submitCalls{0};
+thread_local bool t_expectPlugNeutralSubmit = false;
 
 void spinFor(Nanos span) {
     const Clock::time_point due = Clock::now() + span;
@@ -70,6 +71,7 @@ HANDLE openVigemBus() { return CreateEventW(nullptr, FALSE, FALSE, nullptr); }
 
 bool pluginTarget(HANDLE, ULONG) {
     sleepIfArmed(g_plugNanos);
+    t_expectPlugNeutralSubmit = true;
     return true;
 }
 
@@ -84,6 +86,10 @@ bool unplugTarget(HANDLE, ULONG) {
 }
 
 bool submitXusbSync(HANDLE, ULONG, XUSB_SUBMIT_REPORT&, HANDLE, const void*) {
+    if (t_expectPlugNeutralSubmit) {
+        t_expectPlugNeutralSubmit = false;
+        return true;
+    }
     return spinSubmit();
 }
 

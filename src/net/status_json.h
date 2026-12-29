@@ -18,7 +18,7 @@ struct StatusFields {
     int udpPort = 0;
     int webPort = 0;
     bool autoStart = false;
-    bool allowMouseControl = true;
+    bool allowMouseControl = false;
     bool allowKeyboardControl = false;
     bool allowClipboardSync = false;
     bool allowRemoteSleep = false;

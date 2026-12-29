@@ -79,13 +79,22 @@ void testWindowsFallbackChain() {
     EXPECT(d1.hdr10Active);
     EXPECT(d1.blankPhysicalEligible);
 
-    // Without in-driver encode, auto selects Satellite virtual_capture.
+    // Without in-driver encode, auto selects Satellite virtual_capture and in-driver reports
+    // NotSupported (not a fake driver error).
     probe.satelliteVddInDriverEncode = false;
     const auto d2 = resolveDisplayStrategy(probe, req);
     EXPECT(!d2.failed);
     EXPECT(d2.active == DisplayStrategy::VirtualCapture);
     EXPECT(d2.virtualDriverId == VirtualDisplayDriverId::Satellite);
     EXPECT(d2.useVirtualDisplay);
+    EXPECT(d2.strategies[1].reason == StrategyReason::NotSupported);
+    EXPECT_EQ(std::string(driverVersionStateName(DriverVersionState::NotInstalled)),
+              std::string("notInstalled"));
+    EXPECT_EQ(std::string(driverVersionStateName(DriverVersionState::Unhealthy)),
+              std::string("unhealthy"));
+    EXPECT_EQ(std::string(separateScreenReasonName(SeparateScreenReason::DriverOutdated)),
+              std::string("driver_outdated"));
+    EXPECT(separateScreenReasonName(SeparateScreenReason::None) == nullptr);
 
     // Without Satellite VDD, auto selects 3rd-party VDD (SudoVDA).
     probe.satelliteVddInstalled = false;

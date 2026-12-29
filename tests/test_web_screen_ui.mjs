@@ -58,6 +58,7 @@ class PageElement {
   getAttribute(name) { return this.attributes.get(name) ?? null; }
   setAttribute(name, value) { this.attributes.set(name, String(value)); }
   removeAttribute(name) { this.attributes.delete(name); }
+  querySelector() { return null; }
   querySelectorAll() { return []; }
   addEventListener(type, listener) {
     this.listeners.set(type, [...(this.listeners.get(type) || []), listener]);
@@ -110,19 +111,38 @@ async function openPage({ at, language = 'en', answers = {} }) {
   const elements = elementsOf(readWeb('index.html'));
   const byId = new Map(elements.map((el) => [el.getAttribute('id'), el]));
   const asked = [];
+  const winListeners = new Map();
+  const docListeners = new Map();
+  const historyCalls = [];
   const ctx = {
     console, Intl, URLSearchParams, AbortSignal, queueMicrotask, setTimeout, clearTimeout,
     setInterval: () => 0,
     clearInterval: () => {},
+    scrollTo: () => {},
     CustomEvent: class { constructor(type) { this.type = type; } },
     EventSource: class { addEventListener() {} close() {} },
     HTMLElement: PageElement,
     navigator: { language, languages: [language] },
-    location: { pathname: at, search: '' },
-    history: { pushState: () => {}, replaceState: () => {} },
+    location: { pathname: at, search: '', hash: '' },
+    history: {
+      state: null,
+      pushState(state, _title, url) {
+        this.state = state;
+        historyCalls.push({ op: 'pushState', state, url });
+        if (typeof url === 'string') ctx.location.pathname = url.split('?')[0].split('#')[0];
+      },
+      replaceState(state, _title, url) {
+        this.state = state;
+        historyCalls.push({ op: 'replaceState', state, url });
+        if (typeof url === 'string') ctx.location.pathname = url.split('?')[0].split('#')[0];
+      },
+      go(delta) { historyCalls.push({ op: 'go', delta }); },
+    },
     localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
     getComputedStyle: () => ({ getPropertyValue: () => '' }),
-    addEventListener: () => {},
+    addEventListener(type, fn) {
+      winListeners.set(type, [...(winListeners.get(type) || []), fn]);
+    },
     document: {
       hidden: false,
       readyState: 'complete',
@@ -130,13 +150,21 @@ async function openPage({ at, language = 'en', answers = {} }) {
       documentElement: new PageElement('html', []),
       body: new PageElement('body', []),
       getElementById: (id) => byId.get(id) || null,
-      querySelector: () => null,
+      querySelector: (selector) => {
+        const idm = selector && selector.match(/^#([a-zA-Z0-9_-]+)$/);
+        if (idm) return byId.get(idm[1]) || null;
+        return null;
+      },
       querySelectorAll: (selector) => {
         const attribute = selector.match(/^\[([a-z0-9-]+)\]$/);
-        return attribute ? elements.filter((el) => el.attributes.has(attribute[1])) : [];
+        if (attribute) return elements.filter((el) => el.attributes.has(attribute[1]));
+        if (selector === '.shell-tab') return elements.filter((el) => el.classList.contains('shell-tab'));
+        return [];
       },
       contains: () => true,
-      addEventListener: () => {},
+      addEventListener(type, fn) {
+        docListeners.set(type, [...(docListeners.get(type) || []), fn]);
+      },
       dispatchEvent: () => {},
     },
     async fetch(url, options = {}) {
@@ -155,6 +183,8 @@ async function openPage({ at, language = 'en', answers = {} }) {
   ctx.i18n.apply();
   const page = {
     asked,
+    ctx,
+    historyCalls,
     el(id) {
       const element = byId.get(id);
       assert.ok(element, `the page has no #${id}`);
@@ -162,13 +192,21 @@ async function openPage({ at, language = 'en', answers = {} }) {
     },
     says: (id) => page.el(id).textContent.trim(),
     hear(screen) { ctx.updateScreen(screen); },
+    hearPin(pinState) { ctx.updatePinPanel(pinState); },
     hearDevices(devices, connections) {
       ctx.updateConnections({ connections });
       vm.runInContext('(d, c) => { g_lastDevices = d; g_lastConnections = { connections: c }; }',
         ctx)(devices, connections);
       ctx.renderDeviceList();
     },
+    async fireWindow(type, event = {}) {
+      for (const fn of winListeners.get(type) || []) await fn(event);
+    },
+    async fireDocument(type, event = {}) {
+      for (const fn of docListeners.get(type) || []) await fn(event);
+    },
     mayLeave: () => vm.runInContext('viewRegistry.get(activeViewId).canLeave()', ctx),
+    activeView: () => vm.runInContext('activeViewId', ctx),
     goTo: (pathname) => { ctx.location.pathname = pathname; ctx.route(); },
     async type(id, value) {
       page.el(id).value = value;
@@ -184,6 +222,7 @@ async function openPage({ at, language = 'en', answers = {} }) {
     },
     click: (id) => page.el(id).fire('click'),
   };
+  if (typeof ctx.wireShellNav === 'function') ctx.wireShellNav();
   ctx.route();
   await settled();
   return page;
@@ -944,6 +983,195 @@ async function testAllowReversePairingWhenWindowClosedToggle() {
   );
 }
 
+async function testPhase5ModalStackNavigationAndOffline() {
+  // NAV-SAT-1: popstate closes top dismissible modal without navigating underneath.
+  const page = await openPage({ at: '/dashboard' });
+  page.ctx.openModal('forget-device-modal', { dismissible: true });
+  assert.equal(page.el('forget-device-modal').style.display, 'flex');
+  page.ctx.location.pathname = '/settings';
+  await page.fireWindow('popstate', { state: { navIdx: 0 } });
+  assert.equal(page.el('forget-device-modal').style.display, 'none');
+  assert.equal(page.activeView(), 'view-dashboard', 'did not navigate underneath modal');
+
+  // NAV-SAT-3: blank-confirm-modal stacks above an open modal, ignores backdrop/popstate close,
+  // and Escape immediately triggers safe physical display restore.
+  const restorePage = await openPage({
+    at: '/dashboard',
+    answers: {
+      'POST /api/screen/restore-displays': screen({
+        blankPhysicalEnabled: false, physicalMonitorsBlanked: false, blankConfirmPending: false,
+      }),
+    },
+  });
+  restorePage.ctx.openModal('forget-device-modal', { dismissible: true });
+  restorePage.hear(screen({
+    blankPhysicalSupported: true, blankPhysicalEnabled: true,
+    physicalMonitorsBlanked: true, blankConfirmPending: true, blankConfirmRemainingMs: 12_000,
+  }));
+  assert.equal(restorePage.el('blank-confirm-modal').style.display, 'flex');
+  assert.ok(Number(restorePage.el('blank-confirm-modal').style.zIndex) >
+    Number(restorePage.el('forget-device-modal').style.zIndex),
+    'M-5: stacked modal receives strictly higher z-index');
+  await restorePage.fireDocument('keydown', { key: 'Escape', preventDefault: () => {} });
+  await settled();
+  assert.ok(restorePage.asked.includes('POST /api/screen/restore-displays {}'));
+
+  // M-5: /logs redirect preserves navIdx state, search query, and hash.
+  const redirPage = await openPage({ at: '/dashboard' });
+  redirPage.ctx.location.pathname = '/logs';
+  redirPage.ctx.location.search = '?q=test';
+  redirPage.ctx.location.hash = '#top';
+  redirPage.ctx.route();
+  const lastReplace = redirPage.historyCalls.filter((c) => c.op === 'replaceState').at(-1);
+  assert.ok(lastReplace && lastReplace.url === '/diagnostics?q=test#top',
+    'M-5: canonical redirect preserves search+hash');
+  assert.equal(typeof lastReplace.state.navIdx, 'number',
+    'M-5: canonical redirect preserves navIdx in history.state');
+
+  // NAV-SAT-6: showOffline closes all open modals and clears inert on app shell.
+  page.ctx.openModal('forget-device-modal', { dismissible: true });
+  page.ctx.showOffline();
+  assert.equal(page.el('forget-device-modal').style.display, 'none');
+  assert.equal(page.el('app-shell-main').inert, false);
+
+  // NAV-SAT-2: leave-guard Keep editing uses history.go(delta) rather than pushing a duplicate.
+  const sPage = await openPage({
+    at: '/dashboard',
+    answers: { 'GET /api/status': { udpPort: 9876, screenPort: 9880, allowScreen: false } },
+  });
+  sPage.ctx.navigate('/settings');
+  await settled();
+  await sPage.type('settings-udpPort', '9999');
+  assert.equal(sPage.mayLeave(), false);
+  const pushesBefore = sPage.historyCalls.filter((c) => c.op === 'pushState').length;
+  sPage.ctx.location.pathname = '/dashboard';
+  await sPage.fireWindow('popstate', { state: { navIdx: 0 } });
+  assert.equal(sPage.el('leave-guard-modal').style.display, 'flex');
+  await sPage.click('leave-modal-stay');
+  const pushesAfter = sPage.historyCalls.filter((c) => c.op === 'pushState').length;
+  assert.equal(pushesAfter, pushesBefore, 'Keep editing must not pushState duplicate');
+  assert.ok(sPage.historyCalls.some((c) => c.op === 'go' && c.delta === 1),
+    'Keep editing uses history.go(delta)');
+}
+
+async function testPhase5WebCastRosterDisplaysRoleAndControllers() {
+  // WEB-CAST-10: allowScreen === false hides #screen-section even when Cast targets exist.
+  const page = await openPage({
+    at: '/dashboard',
+    answers: {
+      'POST /api/paired/dev-1/role': { ok: true },
+      'DELETE /api/connections/conn-1/controllers/0': { ok: true },
+      'POST /api/screen/cast': { ok: true },
+    },
+  });
+  page.hear(screen({
+    allowScreen: false,
+    castTargets: [{ id: 'cast:1', name: 'Living room TV', nativeDishOnline: false }],
+  }));
+  assert.equal(page.el('screen-section').hidden, true);
+
+  // WEB-CAST-09: Active Screens strip, localized display/audio labels, Admin/Cast badges vs Guest select,
+  // castBlocked & castEnded notices, and zero steady-state 1 Hz DOM rebuilds.
+  const multiState = screen({
+    allowScreen: true,
+    app: { id: 'steam', state: 'running' },
+    video: PIXEL,
+    audio: PIXEL,
+    castBlocked: true,
+    castEnded: { name: 'Living room TV', reason: 'stopped' },
+    multiStream: {
+      panicMutedGuests: false,
+      displays: [
+        { id: 'primary', label: 'Primary screen', width: 2560, height: 1440, refreshHz: 144, hdr10: true, attachCount: 2 },
+      ],
+      streams: [
+        { streamId: 1, deviceName: 'Owner Phone', ownerRole: 'admin', transport: 'native_udp',
+          displaySourceId: 'primary', audioRoute: 'with_stream', inputPolicy: 'interactive', width: 1920, height: 1080, fps: 60 },
+        { streamId: 2, deviceName: 'Guest Tablet', ownerRole: 'guest', transport: 'native_udp',
+          displaySourceId: 'virtual:disp-1', audioRoute: 'device_only', inputPolicy: 'gamepad_only', width: 1280, height: 720, fps: 60 },
+      ],
+    },
+  });
+  page.hear(multiState);
+  assert.equal(page.el('screen-section').hidden, false);
+  assert.equal(page.el('screen-active-displays').hidden, false);
+  assert.match(page.says('screen-active-displays'), /Primary screen/);
+  assert.match(page.says('screen-active-displays'), /HDR10/);
+  assert.match(page.says('screen-active-displays'), /2 viewers/);
+  assert.match(page.el('screen-roster').innerHTML, /Input permissions for Guest Tablet/);
+  assert.ok(!page.el('screen-roster').innerHTML.includes('with_stream'), 'audioRoute localized');
+  assert.ok(!page.el('screen-roster').innerHTML.includes('device_only'), 'audioRoute localized');
+  assert.equal(page.el('screen-cast-status-note').hidden, false);
+  assert.match(page.says('screen-cast-status-note'), /Cast TVs is blocked/);
+  assert.equal(page.says('screen-panic-mute'), 'Pause guest input');
+
+  // 1 Hz repeated identical ticks produce zero markupWrites on active displays & roster.
+  const dWrites = page.el('screen-active-displays').markupWrites;
+  const rWrites = page.el('screen-roster').markupWrites;
+  page.hear(multiState);
+  page.hear(multiState);
+  assert.equal(page.el('screen-active-displays').markupWrites, dWrites);
+  assert.equal(page.el('screen-roster').markupWrites, rWrites);
+
+  // WEB-CAST-11 & WEB-CAST-12: Paired device Admin/Guest role pills + Controller Hz & Unplug.
+  page.hearDevices(
+    [{ id: 'dev-1', name: 'Pixel 9', role: 'guest', lastIP: '192.168.1.20', pairedAt: '2026-12-29' }],
+    [{
+      connectionId: 'conn-1', deviceId: 'dev-1', deviceName: 'Pixel 9', ip: '192.168.1.20',
+      controllers: [{ controllerIndex: 0, serialNo: 1, pluggedIn: true, catalogSlug: 'xbox360',
+        controllerTypeLabel: 'Xbox', backend: 'vigem',
+        input: { frames: 240, rateHz: 120, lastAtMs: 500 } }],
+    }],
+  );
+  assert.match(page.el('device-list').innerHTML, /data-act="set-role"/);
+  assert.match(page.el('controller-list').innerHTML, /ctrl-input-rate/);
+  assert.match(page.el('controller-list').innerHTML, /data-act="unplug-controller"/);
+  assert.equal(page.ctx.controllerInputText({
+    pluggedIn: true, input: { frames: 240, rateHz: 120, lastAtMs: 500 },
+  }), 'Active · 120 Hz');
+  assert.equal(page.ctx.controllerInputText({
+    pluggedIn: true, input: { frames: 0, rateHz: 0, lastAtMs: 0 },
+  }), 'Idle');
+
+  // WEB-CAST-13: Inline SVG QR uses Dish tokens and pin-digits disables while windowOpen.
+  page.hearPin({
+    windowOpen: true, currentPin: '4821', previousPin: '', secondsRemaining: 95,
+    pinDigits: 4, qrUri: 'dish://pair?host=192.168.1.10&port=9443&pin=4821',
+  });
+  assert.equal(page.el('pin-digits').disabled, true);
+  assert.match(page.el('pin-qr-svg').innerHTML, /--dish-qr-quiet-zone/);
+  assert.match(page.el('pin-qr-svg').innerHTML, /--dish-qr-module/);
+  page.hearPin({ windowOpen: false, currentPin: '', previousPin: '', secondsRemaining: 0, pinDigits: 6 });
+  assert.equal(page.el('pin-digits').disabled, false);
+  assert.equal(page.el('pin-digits').value, '6');
+}
+
+async function testPhase5SettingsD99GamestreamHideAndRefreshLibrary() {
+  const refreshed = screen({ apps: [{ id: 'desktop', kind: 'desktop', name: 'Desktop', running: true }] });
+  const page = await settings({
+    answers: {
+      'GET /api/status': { allowMouseControl: false, allowKeyboardControl: false, gamestreamHost: false },
+      'POST /api/config': { ok: true },
+      'POST /api/screen/apps/refresh': refreshed,
+    },
+  });
+  // D-99: unified keyboard & mouse toggle defaults OFF and posts both keys.
+  assert.equal(page.el('settings-allowMouseControl').checked, false);
+  await page.toggle('settings-allowMouseControl', true);
+  assert.ok(page.asked.some((r) => r.includes('"allowKeyboardAndMouseControl":true') &&
+    r.includes('"allowMouseControl":true') && r.includes('"allowKeyboardControl":true')));
+
+  // WEB-CAST-14: gamestream PIN row hidden while gamestreamHost is OFF, visible when ON.
+  assert.equal(page.el('settings-gamestream-pin-row').hidden, true);
+  await page.toggle('settings-gamestreamHost', true);
+  assert.equal(page.el('settings-gamestream-pin-row').hidden, false);
+
+  // DRIFT-055: Refresh library button calls POST /api/screen/apps/refresh.
+  await page.click('settings-btnRefreshLibrary');
+  await settled();
+  assert.ok(page.asked.includes('POST /api/screen/apps/refresh {}'));
+}
+
 await testReady();
 await testEveryReasonHasItsWords();
 await testOpenSystemSettings();
@@ -964,5 +1192,8 @@ await testD95BlankingRollbackModalAndRestore();
 await testD95DashboardTelemetryAndRestore();
 await testD95AllSixLocalesAndCapabilitiesHydration();
 await testAllowReversePairingWhenWindowClosedToggle();
+await testPhase5ModalStackNavigationAndOffline();
+await testPhase5WebCastRosterDisplaysRoleAndControllers();
+await testPhase5SettingsD99GamestreamHideAndRefreshLibrary();
 
 console.log('test_web_screen_ui: ALL PASS');

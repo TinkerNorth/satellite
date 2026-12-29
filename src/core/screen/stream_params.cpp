@@ -156,6 +156,8 @@ ViewerDescriptor applyQuickSettings(const ViewerDescriptor& base, const QuickSet
     }
     if (qs.audioChannels && *qs.audioChannels > 0U && v.maxAudioChannels > 0U) {
         v.maxAudioChannels = std::min(v.maxAudioChannels, *qs.audioChannels);
+        // Explicit user choice overrides preferredAudioChannels up to base.maxAudioChannels.
+        v.preferredAudioChannels = 0U;
     }
     const size_t n = std::min<size_t>(v.videoCount, v.video.size());
     if (qs.hdr) {
@@ -248,7 +250,10 @@ uint8_t pickReportEveryFrames(ViewerLink link) noexcept {
 }
 
 uint8_t pickAudioChannels(const ViewerDescriptor& viewer) noexcept {
-    const uint8_t ch = std::min(viewer.maxAudioChannels, AUDIO_MAX_CHANNELS);
+    const uint8_t maxCh = std::min(viewer.maxAudioChannels, AUDIO_MAX_CHANNELS);
+    const uint8_t ch = (viewer.preferredAudioChannels > 0U)
+                           ? std::min(maxCh, viewer.preferredAudioChannels)
+                           : maxCh;
     if (ch >= 8U) return 8U;
     if (ch >= 6U) return 6U;
     if (ch >= 2U) return 2U;

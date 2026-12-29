@@ -11,6 +11,7 @@
 
 #include "adapters/screen/pc_sound_encoder.h"
 #include "core/role_owned.h"
+#include "core/screen/audio_mix_matrix.h"
 #include "core/screen/picture_link.h"
 #include "core/screen/sound_port.h"
 #include "core/screen/stream_registry.h"
@@ -26,11 +27,6 @@
 #include <span>
 
 namespace satellite::screen {
-
-// Pure ITU-R BS.775-3 downmix from RFC 7845 Vorbis 5.1 / 7.1 to interleaved stereo
-// float32 (zero allocations; exported for unit testing).
-void downmixVorbisToStereo(const float* inInterleaved, uint8_t inChannels, size_t frames,
-                           float* outStereo) noexcept;
 
 // One subscriber attached to AudioCaptureHub (either an Opus-encoded SoundRing
 // lane or a raw PCM ISoundSink such as GameStream).
@@ -62,7 +58,9 @@ class AudioHubSubscriber {
     PictureLink::Wake wake_{};
     ISoundSink* rawSink_ = nullptr;
 
-    std::array<float, PC_SOUND_BLOCK_FRAMES * PC_SOUND_CHANNELS> stereoScratch_{};
+    // Pre-allocated inline scratch for {1,2,6,8} -> {2,6,8} RFC 7845 Vorbis channel
+    // conversion on AudioWorker (7.68 KiB inline, 0 heap allocations).
+    std::array<float, PC_SOUND_BLOCK_FRAMES * PC_SOUND_MAX_CHANNELS> mixScratch_{};
     std::array<float, MAX_BLOCKS_PER_PACKET * PC_SOUND_BLOCK_FRAMES * PC_SOUND_MAX_CHANNELS>
         accumulated_{};
     uint32_t bufferedBlocks_ = 0U;

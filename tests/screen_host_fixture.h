@@ -166,6 +166,7 @@ class BreakablePicture final : public IPicturePort {
     std::atomic<uint32_t> consentCalls{0};
     std::atomic<uint32_t> consentDelayMs{0};
     std::atomic<bool> hdr10Supported{false};
+    std::atomic<bool> cursorChannel{false};
     std::atomic<bool> customVdd{false};
     VirtualDisplayDriverInfo vddInfo;
     std::optional<PictureStart> lastStart;
@@ -176,6 +177,7 @@ class BreakablePicture final : public IPicturePort {
         supportReads++;
         PictureSupport out = inner.support();
         out.captureStrategy = strategy.load();
+        if (cursorChannel.load()) { out.screen.cursorChannel = true; }
         if (hdr10Supported.load()) {
             out.hdr10Supported = true;
             out.screen.hdr10 = true;
@@ -583,7 +585,8 @@ class ListedCast final : public ICastPort {
     }
     void startWith(CastRef device, uint32_t play, bool sound, cast::StreamOverlayMode overlay,
                    std::optional<CaptureStrategy> captureStrategy, bool /*hostSoundCapable*/ = true,
-                   const std::optional<cast::LaunchAppInfo>& /*app*/ = std::nullopt) override {
+                   const std::optional<cast::LaunchAppInfo>& /*app*/ = std::nullopt,
+                   std::optional<uint32_t> /*viewerCount*/ = std::nullopt) override {
         {
             const std::lock_guard<std::mutex> lock(mutex_);
             lastStartOverlay_ = overlay;
@@ -755,6 +758,7 @@ struct ScreenDevice {
     ScreenDevice(ScreenHostFixture& h, const std::string& id) : host(h) {
         caller.deviceId = id;
         caller.name = "Phone " + id;
+        caller.role = DeviceRole::Admin;
         randombytes_buf(caller.pairingKey.data(), caller.pairingKey.size());
         caller.ipv4 = htonl(INADDR_LOOPBACK);
         randombytes_buf(salt.data(), salt.size());

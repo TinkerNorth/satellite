@@ -83,6 +83,7 @@ class WinVirtualDisplayPool final : public IVirtualDisplayPool, public IVirtualD
     std::condition_variable_any keeperCv_;
     std::map<VirtualDisplayHandle, Entry> entries_;
     VirtualDisplayHandle nextHandle_ = 1ULL;
+    std::atomic<uint64_t> nextStableSeq_{1ULL};
     VirtualDisplayHandle compatHandle_ = INVALID_VIRTUAL_DISPLAY_HANDLE;
     ThirdPartyVddManager thirdParty_;
     bool thirdPartyActive_ = false;

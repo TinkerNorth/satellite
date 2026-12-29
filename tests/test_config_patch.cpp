@@ -252,6 +252,18 @@ int main() {
             EXPECT_EQ(cfg.screenSoundStrategy, std::string("virtual_sink"));
         }
         {
+            TEST("D-99 unified allowKeyboardAndMouseControl updates both mouse and keyboard gates");
+            Config cfg;
+            EXPECT(!cfg.allowMouseControl && !cfg.allowKeyboardControl);
+            applyConfigPatch(body(R"({"allowKeyboardAndMouseControl":true})"), cfg);
+            EXPECT(cfg.allowMouseControl && cfg.allowKeyboardControl);
+            applyConfigPatch(body(R"({"allowKeyboardAndMouseControl":false})"), cfg);
+            EXPECT(!cfg.allowMouseControl && !cfg.allowKeyboardControl);
+            // Legacy per-key overrides still work individually
+            applyConfigPatch(body(R"({"allowMouseControl":true})"), cfg);
+            EXPECT(cfg.allowMouseControl && !cfg.allowKeyboardControl);
+        }
+        {
             TEST("the log line names the settings in force, never logs screenPhysicalDisplayId, "
                  "and says when a port or enum was refused");
             Config cfg;

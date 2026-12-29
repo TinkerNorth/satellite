@@ -56,26 +56,61 @@ bool WinDisplayCaptureHub::start(const DisplayCaptureHubStart& spec, std::string
     uint32_t initH = 1080U;
     CaptureColorSpace initCs = CaptureColorSpace::SdrBgra8;
 
-    if (spec.kind == DisplaySourceKind::Virtual && spec.virtualRingOpaque != nullptr) {
-        virtualRing_ = static_cast<satdisplay::RingReader*>(spec.virtualRingOpaque);
+    if (spec.kind == DisplaySourceKind::Virtual &&
+        (spec.virtualRingOpaque != nullptr ||
+         (vddPool_ != nullptr && spec.virtualLeaseId != 0ULL))) {
         const WinDisplaySnapshot primary = probePrimaryDisplay();
         if (!createD3D11DeviceForAdapterLuid(primary.displayAdapter.luidLow,
                                              primary.displayAdapter.luidHigh, d3d11Mod_, device_,
                                              context_, errorDetail, errCode)) {
             return false;
         }
-        sourceId_ = spec.sourceId;
-        displayKey_ = displayKeyFromId(sourceId_);
-        initW = virtualRing_->width() > 0U ? virtualRing_->width() : 1920U;
-        initH = virtualRing_->height() > 0U ? virtualRing_->height() : 1080U;
-        refreshHz_ = primary.refreshHz > 0U ? primary.refreshHz : 60U;
-        adapterLuidLow_ = primary.displayAdapter.luidLow;
-        adapterLuidHigh_ = primary.displayAdapter.luidHigh;
-    } else {
-        virtualRing_ = nullptr;
+        if (spec.virtualRingOpaque != nullptr) {
+            virtualRing_ = static_cast<satdisplay::RingReader*>(spec.virtualRingOpaque);
+        } else {
+            // DWM may take a few hundred ms after IOCTL_CREATE to bind a swapchain; retry 15x40ms.
+            for (int attempt = 0; attempt < 15; ++attempt) {
+                std::string ringErr;
+                ownedVirtualRing_ =
+                    vddPool_->openFrameRing(spec.virtualLeaseId, *device_.get(), ringErr);
+                if (ownedVirtualRing_) break;
+                if (WaitForSingleObject(stopEvent_.get(), 40U) == WAIT_OBJECT_0) break;
+            }
+            virtualRing_ = ownedVirtualRing_.get();
+        }
+        if (virtualRing_ != nullptr) {
+            sourceId_ = spec.sourceId;
+            displayKey_ = displayKeyFromId(sourceId_);
+            initW = virtualRing_->width() > 0U ? virtualRing_->width() : 1920U;
+            initH = virtualRing_->height() > 0U ? virtualRing_->height() : 1080U;
+            refreshHz_ = primary.refreshHz > 0U ? primary.refreshHz : 60U;
+            adapterLuidLow_ = primary.displayAdapter.luidLow;
+            adapterLuidHigh_ = primary.displayAdapter.luidHigh;
+        } else {
+            // Release temporary D3D11 device before falling through to DXGI capture.
+            context_.reset();
+            device_.reset();
+            d3d11Mod_.reset();
+        }
+    }
+    if (virtualRing_ == nullptr) {
         const std::string dxgiTargetId =
             !spec.captureDisplayId.empty() ? spec.captureDisplayId : spec.sourceId;
-        if (!dxgi_.initialize(errorDetail, errCode, dxgiTargetId)) { return false; }
+        const bool strictTarget = (spec.kind == DisplaySourceKind::Virtual) ||
+                                  (!dxgiTargetId.empty() && dxgiTargetId != "primary");
+        bool dxgiOk = false;
+        const int maxAttempts = (spec.kind == DisplaySourceKind::Virtual) ? 15 : 1;
+        for (int attempt = 0; attempt < maxAttempts; ++attempt) {
+            if (dxgi_.initialize(errorDetail, errCode, dxgiTargetId, strictTarget)) {
+                dxgiOk = true;
+                break;
+            }
+            if (attempt + 1 < maxAttempts &&
+                WaitForSingleObject(stopEvent_.get(), 40U) == WAIT_OBJECT_0) {
+                break;
+            }
+        }
+        if (!dxgiOk) { return false; }
         device_.reset(dxgi_.device());
         if (device_) device_->AddRef();
         context_.reset(dxgi_.context());
@@ -130,16 +165,34 @@ void WinDisplayCaptureHub::stop() noexcept {
     wakeConsumers();
     if (captureThread_.joinable()) captureThread_.join();
     running_.store(false, std::memory_order_release);
+    if (cursorShapeRing_) { cursorShapeRing_->reset(); }
     releaseSharedRing();
     for (auto& slot : consumerEvents_) slot.store(nullptr, std::memory_order_seq_cst);
     dxgi_.shutdown();
     virtualRing_ = nullptr;
+    ownedVirtualRing_.reset();
     context4_.reset();
     device5_.reset();
     context_.reset();
     device_.reset();
     d3d11Mod_.reset();
     stopEvent_.reset();
+}
+
+bool WinDisplayCaptureHub::copyCursorShapeIfNewer(uint64_t& lastGen,
+                                                  CursorShapeCopy& out) const noexcept {
+    return cursorShapeRing_ ? cursorShapeRing_->copyIfNewer(lastGen, out) : false;
+}
+
+CursorOverlay WinDisplayCaptureHub::latestCursorOverlay() const noexcept {
+    CursorOverlay ov;
+    ov.visible = cursorVisible_.load(std::memory_order_acquire) != 0U;
+    ov.kind = static_cast<CursorShapeKind>(cursorKind_.load(std::memory_order_relaxed));
+    ov.x = cursorX_.load(std::memory_order_relaxed);
+    ov.y = cursorY_.load(std::memory_order_relaxed);
+    ov.width = cursorWidth_.load(std::memory_order_relaxed);
+    ov.height = cursorHeight_.load(std::memory_order_relaxed);
+    return ov;
 }
 
 DisplayCaptureHubInfo WinDisplayCaptureHub::info() const {
@@ -232,7 +285,7 @@ bool WinDisplayCaptureHub::allocateSharedRing(uint32_t width, uint32_t height, D
         slots_[i].activeReaders.store(0U, std::memory_order_release);
     }
 
-    // Publish the new ring via Dekker seq_cst + PassCount retirement so any
+    // Publish the new ring via Dekker seq_cst + multi-reader retirement so any
     // concurrent duplicateRingHandles() sees either the live old ring or the live new ring.
     std::unique_ptr<RingBundle> retired = std::move(ownedRing_);
     ownedRing_ = std::move(next);
@@ -241,22 +294,24 @@ bool WinDisplayCaptureHub::allocateSharedRing(uint32_t width, uint32_t height, D
     ringHeight_.store(height, std::memory_order_release);
     ringFormat_.store(static_cast<uint32_t>(format), std::memory_order_release);
     generation_.store(newGen, std::memory_order_release);
-    if (retired) waitPassClear(ringDupPass_);
+    if (retired) {
+        while (ringDupReaders_.load(std::memory_order_seq_cst) != 0U) { std::this_thread::yield(); }
+    }
     return true;
 }
 
 void WinDisplayCaptureHub::releaseSharedRing() noexcept {
     publishedRing_.store(nullptr, std::memory_order_seq_cst);
-    waitPassClear(ringDupPass_);
+    while (ringDupReaders_.load(std::memory_order_seq_cst) != 0U) { std::this_thread::yield(); }
     ownedRing_.reset();
 }
 
 bool WinDisplayCaptureHub::duplicateRingHandles(SharedRingHandles& out) const noexcept {
     out = {};
-    ringDupPass_.enter();
+    ringDupReaders_.fetch_add(1U, std::memory_order_seq_cst);
     const RingBundle* const ring = publishedRing_.load(std::memory_order_seq_cst);
     if (ring == nullptr || ring->generation == 0ULL) {
-        ringDupPass_.leave();
+        ringDupReaders_.fetch_sub(1U, std::memory_order_release);
         return false;
     }
     const HANDLE self = GetCurrentProcess();
@@ -268,7 +323,7 @@ bool WinDisplayCaptureHub::duplicateRingHandles(SharedRingHandles& out) const no
                 if (out.textureHandles[j] != nullptr) CloseHandle(out.textureHandles[j]);
                 out.textureHandles[j] = nullptr;
             }
-            ringDupPass_.leave();
+            ringDupReaders_.fetch_sub(1U, std::memory_order_release);
             return false;
         }
     }
@@ -282,7 +337,7 @@ bool WinDisplayCaptureHub::duplicateRingHandles(SharedRingHandles& out) const no
     out.format = ring->format;
     out.adapterLuidLow = adapterLuidLow_;
     out.adapterLuidHigh = adapterLuidHigh_;
-    ringDupPass_.leave();
+    ringDupReaders_.fetch_sub(1U, std::memory_order_release);
     return true;
 }
 
@@ -440,6 +495,20 @@ void WinDisplayCaptureHub::captureLoop() {
             continue;
         }
         if (acq.event != DxgiEvent::FrameAcquired) continue;
+
+        // Publish lock-free cursor pose + zero-alloc multi-reader shape ring for GPU compositing
+        // on non-cursor-channel pipelines (Cast / legacy viewers, M-3 / B-9).
+        cursorX_.store(acq.cursor.x, std::memory_order_relaxed);
+        cursorY_.store(acq.cursor.y, std::memory_order_relaxed);
+        cursorWidth_.store(acq.cursorShapeWidth, std::memory_order_relaxed);
+        cursorHeight_.store(acq.cursorShapeHeight, std::memory_order_relaxed);
+        cursorKind_.store(static_cast<uint8_t>(acq.cursorShapeKind), std::memory_order_relaxed);
+        cursorVisible_.store(acq.cursor.visible ? 1U : 0U, std::memory_order_release);
+        if (acq.cursorShapeChanged && !acq.cursorShapeBytes.empty() && cursorShapeRing_) {
+            (void)cursorShapeRing_->publish(static_cast<uint8_t>(acq.cursorShapeKind),
+                                            acq.cursorShapeWidth, acq.cursorShapeHeight,
+                                            acq.cursorShapePitch, acq.cursorShapeBytes);
+        }
 
         if (ICursorSink* const curSink = cursorSink_.load(std::memory_order_acquire)) {
             CursorUpdate cu;

@@ -85,6 +85,12 @@ bool WinEncodePipeline::start(IDisplayCaptureHub& hub, const EncodePipelineStart
         return false;
     }
 
+    if (!spec_.video.cursorChannel) {
+        cursorShapeScratch_ = std::make_unique<CursorShapeCopy>();
+    } else {
+        cursorShapeScratch_.reset();
+    }
+
     targetBps_.store(spec_.initialBps, std::memory_order_release);
     keyframeRequested_.store(true, std::memory_order_release);
     stopRequested_.store(false, std::memory_order_release);
@@ -106,6 +112,7 @@ void WinEncodePipeline::stop() noexcept {
         encoder_.reset();
     }
     converter_.shutdown();
+    cursorShapeScratch_.reset();
     closeSharedRing();
     context4_.reset();
     device5_.reset();
@@ -239,6 +246,7 @@ bool WinEncodePipeline::openEncoder(std::string& errorDetail, int64_t& errorCode
 void WinEncodePipeline::encodeLoop() {
     ScopedThreadRole role(ThreadRole::ScreenPicture);
     uint64_t lastSeq = 0ULL;
+    uint64_t lastCursorShapeGen = 0ULL;
     bool hasConvertedFrame = false;
     std::chrono::steady_clock::time_point lastCapturedAt = std::chrono::steady_clock::now();
     uint32_t lastCaptureWaitUs = 0U;
@@ -272,6 +280,16 @@ void WinEncodePipeline::encodeLoop() {
             conv.colorSpace = meta.colorSpace;
             conv.sdrWhiteNits = meta.sdrWhiteNits;
             conv.peakNits = meta.peakNits;
+            if (!spec_.video.cursorChannel) {
+                if (cursorShapeScratch_ &&
+                    hub_->copyCursorShapeIfNewer(lastCursorShapeGen, *cursorShapeScratch_)) {
+                    (void)converter_.updateCursorShape(
+                        static_cast<CursorShapeKind>(cursorShapeScratch_->kind),
+                        cursorShapeScratch_->width, cursorShapeScratch_->height,
+                        cursorShapeScratch_->pitch, cursorShapeScratch_->span());
+                }
+                conv.cursor = hub_->latestCursorOverlay();
+            }
             const bool converted = converter_.convert(conv);
             hub_->releaseSlot(slotIdx);
             if (converted) {
@@ -287,8 +305,17 @@ void WinEncodePipeline::encodeLoop() {
             }
         }
 
+        // MS-SAT-2C: NEVER poll sink_->takeOrder() before Frame 0 has been converted!
+        // Consuming the opening Keyframe order without answering it deadlocks PictureLink.
+        if (!hasConvertedFrame) {
+            const HANDLE waits[2] = {stopEvent_.get(), frameWakeEvent_.get()};
+            const DWORD res = WaitForMultipleObjects(2U, waits, FALSE, INFINITE);
+            if (res == WAIT_OBJECT_0) break;
+            continue;
+        }
+
         const std::optional<PictureOrder> order = sink_->takeOrder(fresh);
-        if (!order || !hasConvertedFrame) {
+        if (!order) {
             const HANDLE waits[3] = {stopEvent_.get(), frameWakeEvent_.get(), orderEvent_.get()};
             const DWORD res = WaitForMultipleObjects(3U, waits, FALSE, INFINITE);
             if (res == WAIT_OBJECT_0) break;
@@ -319,14 +346,10 @@ void WinEncodePipeline::encodeLoop() {
                                       .count());
 
         if (out.status == WinEncodeStatus::Ok) {
-            const ColorProfile cp = spec_.video.hdr10 ? ColorProfile::Hdr10PqBt2020Limited
-                                                      : ColorProfile::SdrBt709Limited;
-            const std::span<const uint8_t> clean = sanitizeWindowsAnnexB(
-                spec_.video.codec, out.annexB, sanitizeScratch_, cp,
-                spec_.video.hdr10 ? std::optional<Hdr10MasteringMetadata>(Hdr10MasteringMetadata{})
-                                  : std::nullopt);
+            // LIVE-SAT-6: encoders (NVENC/AMF/oneVPL/MFT) already run single-pass Annex-B
+            // sanitization with VUI/HDR10 SEI; avoid redundant second parse/copy on hot path.
             EncodedPicture pic;
-            pic.annexB = clean;
+            pic.annexB = out.annexB;
             pic.frame = order->frame;
             pic.refFrame = forceKey ? 0U : order->refFrame;
             pic.capturedAt = lastCapturedAt;

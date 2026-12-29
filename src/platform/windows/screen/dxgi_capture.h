@@ -69,7 +69,8 @@ struct DxgiAcquiredFrame {
 // Enumerates all DXGI adapters and finds the requested display (`targetDisplayId`
 // matching an opaque disp:<hash> ID or GDI device name), falling back to the primary
 // active desktop display when empty or not found.
-WinDisplaySnapshot probeDisplayById(std::string_view targetDisplayId);
+WinDisplaySnapshot probeDisplayById(std::string_view targetDisplayId,
+                                    bool failIfTargetNotFound = false);
 WinDisplaySnapshot probePrimaryDisplay();
 
 // Creates a multithread-protected D3D11 hardware device on the adapter matching the given LUID.
@@ -90,7 +91,7 @@ class DxgiCapture {
     // Creates the D3D11 device on the selected display's adapter and opens Desktop Duplication.
     // Empty `targetDisplayId` targets the primary display.
     bool initialize(std::string& errorDetail, int64_t& errorCode,
-                    std::string_view targetDisplayId = {});
+                    std::string_view targetDisplayId = {}, bool failIfTargetNotFound = false);
 
     // Blocks up to `timeoutMs` in AcquireNextFrame and copies any updated desktop texture to
     // the owned GPU-only surface before immediately releasing the duplication frame.

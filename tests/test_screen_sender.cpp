@@ -305,14 +305,14 @@ void testNoRoom() {
 }
 
 void testRoomFollowsTheRate() {
-    TEST("the room asked for is about two flights at the present rate, and never too little");
-    Stage s(size_t{4} * 1024 * 1024);
-    EXPECT(waitUntil([&] { return s.socket.bufferAsked >= size_t{128} * 1024; }));
+    TEST("the room asked for respects the 2 MiB burst floor and grows cleanly for large flights");
+    Stage s(size_t{8} * 1024 * 1024);
+    EXPECT(waitUntil([&] { return s.socket.bufferAsked >= size_t{2} * 1024 * 1024; }));
     s.show(s.picture, limitsFor(50'000'000));
-    // 104,000 bytes a frame.
-    EXPECT_TELLING(waitUntil([&] { return s.socket.bufferAsked >= 200'000; }),
+    // 50 Mbit/s stays on the 2 MiB burst floor (+25% headroom = 2.5 MiB).
+    EXPECT_TELLING(waitUntil([&] { return s.socket.bufferAsked >= size_t{2} * 1024 * 1024; }),
                    s.socket.bufferAsked);
-    EXPECT(s.socket.bufferAsked < 600'000);
+    EXPECT(s.socket.bufferAsked < size_t{4} * 1024 * 1024);
 }
 
 // The largest datagram that is neither a frame's nor a padded PROBE.
@@ -580,7 +580,10 @@ void testFlightBurstPacing() {
     TEST("a flight over 32 datagrams with a measured capacity paces datagrams 33+ in bursts "
          "and serves sound between them");
     {
-        // Route through a 12 Mbit/s relay so PathEstimator measures ~12 Mbit/s peak capacity.
+        // Route through a 6 Mbit/s serial-wire relay so PathEstimator measures ~6 Mbit/s peak
+        // capacity. Warmup frames (~18 KB -> ~26 ms wire time at 6 Mbit/s) are spaced at 35 ms so
+        // the relay queue never overflows into drop-tail repairs, and remain long enough that even
+        // a brief CI VM receive-thread stall cannot compress a frame span into >= 64 Mbit/s.
         HeldSocket socket(size_t{8} * 1024 * 1024);
         ScreenLanes lanes(socket, fastestGfKernel().multiplyAdd, {});
         std::string error;
@@ -606,7 +609,7 @@ void testFlightBurstPacing() {
         LaneViewer viewer(offer, viewerSock, relay.viewerSide());
 
         StubbornEncoder encoder;
-        encoder.frameGap = 16ms;
+        encoder.frameGap = 35ms;
         std::atomic<bool> sendLong{false};
         std::atomic<uint32_t> longFrame{0};
         encoder.sizeFor = [&](const PictureOrder& order) {
@@ -614,7 +617,7 @@ void testFlightBurstPacing() {
                 longFrame = order.frame;
                 return size_t{80} * SHARD_LIMIT_START; // > 64 datagrams even at 1472 B MTU
             }
-            return size_t{10} * SHARD_LIMIT_START; // >= 8 datagrams so capacity is measured
+            return size_t{16} * SHARD_LIMIT_START; // ~26 ms at 6 Mbit/s (>= 12 datagrams)
         };
         std::mutex timesMtx;
         std::vector<std::pair<SteadyClock::time_point, size_t>> bursts;
@@ -651,8 +654,10 @@ void testFlightBurstPacing() {
         EXPECT(link != nullptr);
         encoder.start({{VideoCodec::H264, 1280, 720, 60}, 5'000'000, STREAM_MAX_FRAME_BYTES},
                       *link);
-        // Wait until several >=8-datagram frames have been reported so peak capacity is known.
-        EXPECT(waitUntil([&] { return viewer.frames >= 15; }));
+        // Wait until several warmup frames have been decoded AND reported back to ScreenSender
+        // so PathEstimator has measured peak capacity before launching the 80-datagram flight.
+        EXPECT(waitUntil(
+            [&] { return viewer.frames >= 10 && lanes.counters().reportsReceived >= 3; }));
         recording = true;
         sendLong = true;
         EXPECT(waitUntil([&] {
@@ -676,7 +681,10 @@ void testFlightBurstPacing() {
             const auto gapMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                    recorded[idx + 1].first - recorded[idx].first)
                                    .count();
-            EXPECT_TELLING(gapMs >= 10, "paced burst gap " << gapMs << " ms");
+            EXPECT_TELLING(gapMs >= 10, "paced burst gap "
+                                            << gapMs << " ms (reports="
+                                            << lanes.counters().reportsReceived.load()
+                                            << ", burst2=" << recorded[idx + 1].second << ")");
             EXPECT_EQ(recorded[idx + 1].second, size_t{SendController::PACE_BURST_DATAGRAMS});
         }
         EXPECT(soundBetween.load());

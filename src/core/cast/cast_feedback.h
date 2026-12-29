@@ -69,6 +69,14 @@ class CastFeedbackAdapter {
     screen::FrameSchedule::Due nextDue(screen::FrameSchedule& schedule, uint32_t datagramLimit,
                                        bool blocked, uint64_t nowUs) noexcept;
 
+    // Update target frame interval across pictureSerial reconfigures WITHOUT wiping
+    // twccClockShift_, rrBaselineRtt_, or sequence wrap state (WEB-CAST-02).
+    void updateFrameInterval(uint32_t frameIntervalUs) noexcept {
+        frameIntervalUs_ = std::max(frameIntervalUs, 1U);
+        awaitingFeedback_ = false;
+        pendingKeyframe_ = true;
+    }
+
     bool awaitingFeedback() const noexcept { return awaitingFeedback_; }
     uint64_t lastFrameSentUs() const noexcept { return lastFrameSentUs_; }
 

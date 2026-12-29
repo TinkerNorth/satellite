@@ -69,7 +69,7 @@ void TrayScreen::restorePhysicalDisplays() {
 }
 
 void TrayScreen::startCastToTarget(const std::string& targetId) {
-    (void)screen_.startCastAdmin(targetId, true, cast::StreamOverlayMode::Intro);
+    (void)screen_.startCastAdmin(targetId, true, cast::StreamOverlayMode::Off);
 }
 
 void TrayScreen::toggleCastOverlay() {

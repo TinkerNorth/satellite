@@ -83,8 +83,10 @@ class TimedWake {
     }
 
   private:
-    static constexpr std::chrono::microseconds SPIN_BELOW{1000};
-    static constexpr std::chrono::microseconds TIGHT_SPIN_BELOW{150};
+    // LIVE-SAT-5: engage Windows high-res waitable timer / futex / Mach semaphore
+    // during 500-850 us paced bursts instead of busy-spinning up to 1000 us.
+    static constexpr std::chrono::microseconds SPIN_BELOW{200};
+    static constexpr std::chrono::microseconds TIGHT_SPIN_BELOW{80};
 
     void sleep(std::optional<Clock::duration> limit) noexcept {
         sleeping_.store(true, std::memory_order_seq_cst);

@@ -56,6 +56,7 @@ void ViGEmAdapter::closeBus() {
     for (uint32_t s = 1; s <= MAX_BACKEND_CONTROLLERS; s++) {
         IoSlot& slot = io_[s];
         slot.plugged.store(false, std::memory_order_release);
+        slot.hasClientInput.store(false, std::memory_order_relaxed);
         if (slot.event != nullptr) {
             CloseHandle(slot.event);
             slot.event = nullptr;
@@ -93,6 +94,7 @@ bool ViGEmAdapter::pluginDevice(uint32_t serial, GamepadIdentity identity) {
     if (slot.event == nullptr) slot.event = makeSlotEvent();
     slot.isDS4.store(isDS4, std::memory_order_relaxed);
     slot.exSupported.store(true, std::memory_order_relaxed);
+    slot.hasClientInput.store(false, std::memory_order_relaxed);
     slot.ds4 = {};
 
     if (isDS4) {
@@ -107,7 +109,14 @@ bool ViGEmAdapter::pluginDevice(uint32_t serial, GamepadIdentity identity) {
     // Probe the EX path now so motionBackendOk(serial) reflects real IMU-sink
     // capability by the time the controller-add ACK is built (submitDS4
     // latches exSupported off if this ViGEmBus is too old). Best-effort.
-    if (isDS4) submitDS4(serial, bus);
+    if (isDS4) {
+        submitDS4(serial, bus);
+    } else if (slot.event != nullptr) {
+        // PAD-5 / ERR-WIRE-18: zero ViGEmBus 1.22.0's non-zero resting stick bytes
+        // strictly BEFORE publishing slot.plugged=true (zero race with Receive thread).
+        const GamepadReport neutral{};
+        (void)submitXusbSync(bus, tgt, slot.xsr, slot.event, &neutral);
+    }
 
     std::lock_guard<TrackedMutex> lk(busMtx_);
     slot.plugged.store(true, std::memory_order_release);
@@ -136,6 +145,7 @@ bool ViGEmAdapter::unplugDevice(uint32_t serial) {
     // A closed bus has no live targets; the device is gone by definition.
     if (bus == INVALID_HANDLE_VALUE) {
         slot.plugged.store(false, std::memory_order_release);
+        slot.hasClientInput.store(false, std::memory_order_relaxed);
         slot.isDS4.store(false, std::memory_order_relaxed);
         slot.ds4 = {};
         return true;
@@ -143,6 +153,7 @@ bool ViGEmAdapter::unplugDevice(uint32_t serial) {
 
     // Stop accepting submissions before unplug so a receiver can't race it.
     slot.plugged.store(false, std::memory_order_release);
+    slot.hasClientInput.store(false, std::memory_order_relaxed);
 
     // Sync submits mean nothing holds slot.xsr/event now, so no drain wait.
     blockingRegion("vigem.pnp");
@@ -167,6 +178,7 @@ bool ViGEmAdapter::submitReport(uint32_t serial, const GamepadReport& report) {
     IoSlot& slot = io_[serial];
     if (!slot.plugged.load(std::memory_order_acquire) || slot.event == nullptr) return false;
     if (slot.isDS4.load(std::memory_order_relaxed)) return submitDS4Report(serial, bus, report);
+    slot.hasClientInput.store(true, std::memory_order_release);
 
     // GamepadReport and XUSB_REPORT are binary-compatible: one memcpy, no copy.
     static_assert(sizeof(GamepadReport) == sizeof(XUSB_REPORT),
@@ -457,6 +469,7 @@ void ViGEmAdapter::notificationLoop(uint32_t serial, bool isDS4, HANDLE cancel) 
     };
     refreshCallbacks();
 
+    bool sawFirstXusbNotif = false;
     while (true) {
         if (isDS4) {
             DS4_REQUEST_NOTIFICATION n{};
@@ -473,6 +486,23 @@ void ViGEmAdapter::notificationLoop(uint32_t serial, bool isDS4, HANDLE cancel) 
         } else {
             XUSB_REQUEST_NOTIFICATION n{};
             if (!waitNextXusbNotification(bus, (unsigned long)serial, cancel, n)) return;
+            if (!sawFirstXusbNotif) {
+                sawFirstXusbNotif = true;
+                // PAD-5 / ERR-WIRE-18: re-assert neutral zero report once Windows
+                // xusb22.sys PnP bring-up finishes if no client input arrived yet.
+                // Uses worker-local XUSB_SUBMIT_REPORT + worker-local HANDLE event
+                // so Receive thread's slot.xsr / slot.event are NEVER touched!
+                if (!io_[serial].hasClientInput.load(std::memory_order_acquire)) {
+                    HANDLE localEvt = makeSlotEvent();
+                    if (localEvt != nullptr) {
+                        XUSB_SUBMIT_REPORT localXsr{};
+                        const GamepadReport neutral{};
+                        (void)submitXusbSync(bus, static_cast<unsigned long>(serial), localXsr,
+                                             localEvt, &neutral);
+                        CloseHandle(localEvt);
+                    }
+                }
+            }
             RumbleReport rr{};
             rr.strongMagnitude = static_cast<uint16_t>(n.LargeMotor) * 257;
             rr.weakMagnitude = static_cast<uint16_t>(n.SmallMotor) * 257;
