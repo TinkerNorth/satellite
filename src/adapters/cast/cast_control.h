@@ -51,7 +51,7 @@ class CastControl final : public screen::ICastPort, public ICastAnswers {
     void startWith(screen::CastRef device, uint32_t play, bool sound, StreamOverlayMode overlay,
                    std::optional<screen::CaptureStrategy> captureStrategy,
                    bool hostSoundCapable = true,
-                   std::optional<LaunchAppInfo> app = std::nullopt) override;
+                   const std::optional<LaunchAppInfo>& app = std::nullopt) override;
     void setSound(screen::CastRef device, bool sound) override;
     void setOverlay(screen::CastRef device, StreamOverlayMode overlay) override;
     void prepareApp(screen::CastRef device, const LaunchAppInfo& app) override;

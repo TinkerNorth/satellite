@@ -201,10 +201,9 @@ void CastControl::start(CastRef device, uint32_t play, bool sound) {
 }
 void CastControl::startWith(CastRef device, uint32_t play, bool sound, StreamOverlayMode overlay,
                             std::optional<screen::CaptureStrategy> captureStrategy,
-                            bool hostSoundCapable, std::optional<LaunchAppInfo> app) {
+                            bool hostSoundCapable, const std::optional<LaunchAppInfo>& app) {
     begin();
-    post({device, PlayAsked{sound, overlay, captureStrategy, hostSoundCapable, std::move(app)},
-          play});
+    post({device, PlayAsked{sound, overlay, captureStrategy, hostSoundCapable, app}, play});
 }
 void CastControl::setSound(CastRef device, bool sound) { post({device, SoundAsked{sound}}); }
 void CastControl::setOverlay(CastRef device, StreamOverlayMode overlay) {

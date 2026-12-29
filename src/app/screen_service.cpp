@@ -1933,7 +1933,7 @@ CreateStreamOutcome ScreenService::createStreamV8(const ScreenCaller& caller, De
                 outcome.error = RegistryError::UnknownApp;
                 return outcome;
             }
-            resolvedReq.app = *appRef;
+            resolvedReq.app = appRef;
         }
 
         // Resolve optional Cast target ("cast:<id>").
@@ -2217,10 +2217,11 @@ StreamRegistrySnapshot ScreenService::adminRegistrySnapshot() {
 void ScreenService::setSessionModeFromClient(SessionModeKind mode) {
     // Lock-free on ThreadRole::Receive: ScreenWorker applies under screen.state.
     uint8_t code = 1U;
-    if (mode == SessionModeKind::Game)
+    if (mode == SessionModeKind::Game) {
         code = 2U;
-    else if (mode == SessionModeKind::Desktop)
+    } else if (mode == SessionModeKind::Desktop) {
         code = 3U;
+    }
     clientSessionModeRequested_.store(code, std::memory_order_release);
     wake_->notify();
 }

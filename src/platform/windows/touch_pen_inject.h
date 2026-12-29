@@ -74,7 +74,7 @@ class TouchPenInjector {
         pen.pointerInfo.ptPixelLocation = projectPoint(displayKey, report.xNorm, report.yNorm);
         pen.pointerInfo.pointerFlags = penPointerFlagsFor(report.eventType);
         pen.penFlags = PEN_FLAG_NONE;
-        const uint8_t tool = static_cast<uint8_t>(report.toolAndBtns & 0x0FU);
+        const auto tool = static_cast<uint8_t>(report.toolAndBtns & 0x0FU);
         if (tool == 2U || (report.toolAndBtns & 0x80U) != 0U) {
             pen.penFlags |= PEN_FLAG_INVERTED | PEN_FLAG_ERASER;
         }
@@ -175,12 +175,13 @@ class TouchPenInjector {
         penInitAttempted_ = true;
         const HMODULE user32 = GetModuleHandleW(L"user32.dll");
         if (user32 == nullptr) return false;
+        using Anything = void (*)();
         const auto createFn = reinterpret_cast<CreateSyntheticPointerDeviceFn>(
-            reinterpret_cast<void*>(GetProcAddress(user32, "CreateSyntheticPointerDevice")));
+            reinterpret_cast<Anything>(GetProcAddress(user32, "CreateSyntheticPointerDevice")));
         injectSynthFn_ = reinterpret_cast<InjectSyntheticPointerInputFn>(
-            reinterpret_cast<void*>(GetProcAddress(user32, "InjectSyntheticPointerInput")));
+            reinterpret_cast<Anything>(GetProcAddress(user32, "InjectSyntheticPointerInput")));
         destroySynthFn_ = reinterpret_cast<DestroySyntheticPointerDeviceFn>(
-            reinterpret_cast<void*>(GetProcAddress(user32, "DestroySyntheticPointerDevice")));
+            reinterpret_cast<Anything>(GetProcAddress(user32, "DestroySyntheticPointerDevice")));
         if (createFn == nullptr || injectSynthFn_ == nullptr || destroySynthFn_ == nullptr) {
             return false;
         }

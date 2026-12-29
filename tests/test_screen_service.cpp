@@ -1539,6 +1539,7 @@ void testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays() {
         std::vector<VirtualDisplayHandleInfo> activeDisplays() const override {
             const std::lock_guard<std::mutex> lk(const_cast<std::mutex&>(mtx));
             std::vector<VirtualDisplayHandleInfo> out;
+            out.reserve(live.size());
             for (const auto& [h, d] : live) out.push_back(d);
             return out;
         }

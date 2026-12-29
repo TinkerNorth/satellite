@@ -22,23 +22,19 @@
 #include <propsys.h>
 
 // MinGW64 fallback ABI definitions when <audioclientactivationparams.h> is absent
-// (exact Win10 20348+ / Win11 Process Loopback layout per Microsoft SDK).
+// (exact Win10 20348+ / Win11 Process Loopback 4-byte DWORD layout per Microsoft SDK).
 #ifndef VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK
 #define VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK L"VAD\\Process_Loopback"
-enum PROCESS_LOOPBACK_MODE {
-    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE = 0,
-    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE = 1,
-};
+constexpr DWORD PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE = 0U;
+constexpr DWORD PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE = 1U;
 struct AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
     DWORD TargetProcessId;
-    PROCESS_LOOPBACK_MODE ProcessLoopbackMode;
+    DWORD ProcessLoopbackMode;
 };
-enum AUDIOCLIENT_ACTIVATION_TYPE {
-    AUDIOCLIENT_ACTIVATION_TYPE_DEFAULT = 0,
-    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK = 1,
-};
+constexpr DWORD AUDIOCLIENT_ACTIVATION_TYPE_DEFAULT = 0U;
+constexpr DWORD AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK = 1U;
 struct AUDIOCLIENT_ACTIVATION_PARAMS {
-    AUDIOCLIENT_ACTIVATION_TYPE ActivationType;
+    DWORD ActivationType;
     union {
         AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS ProcessLoopbackParams;
     };
@@ -49,6 +45,7 @@ struct AUDIOCLIENT_ACTIVATION_PARAMS {
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <new>
 #include <vector>
 
 namespace satellite::screen {
@@ -72,6 +69,8 @@ constexpr uint64_t MAX_QPC_AGE_100NS = 5'000'000ULL; // 500 ms sanity bound
 // Same numeric value as E_NOTFOUND (HRESULT_FROM_WIN32(ERROR_NOT_FOUND) == 0x80070490),
 // spelled without MinGW's __MSABI_LONG lowercase-l token paste.
 constexpr HRESULT kHrNotFound = static_cast<HRESULT>(0x80070490UL);
+// Same numeric value as HRESULT_FROM_WIN32(ERROR_TIMEOUT) == 0x800705B4.
+constexpr HRESULT kHrTimeout = static_cast<HRESULT>(0x800705B4UL);
 
 // Declared locally (same convention as audio_endpoint_com.cpp) so neither
 // MinGW nor MSVC depends on initguid.h / uuid.lib ordering.
@@ -104,8 +103,7 @@ bool supportsWin11ProcessLoopback() noexcept {
     using RtlGetVersionFn = LONG(WINAPI*)(PRTL_OSVERSIONINFOW);
     const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     if (ntdll == nullptr) return false;
-    const auto rtlGetVersion = reinterpret_cast<RtlGetVersionFn>(
-        reinterpret_cast<void*>(GetProcAddress(ntdll, "RtlGetVersion")));
+    const auto rtlGetVersion = win::procAddress<RtlGetVersionFn>(ntdll, "RtlGetVersion");
     if (rtlGetVersion == nullptr) return false;
     RTL_OSVERSIONINFOW osvi{};
     osvi.dwOSVersionInfoSize = sizeof(osvi);
@@ -122,7 +120,7 @@ class ProcessLoopbackCompletionHandler final : public IActivateAudioInterfaceCom
         return static_cast<ULONG>(refCount_.fetch_add(1, std::memory_order_relaxed) + 1);
     }
     ULONG STDMETHODCALLTYPE Release() override {
-        const ULONG n = static_cast<ULONG>(refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1);
+        const auto n = static_cast<ULONG>(refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1);
         if (n == 0U) delete this;
         return n;
     }
@@ -178,8 +176,8 @@ IAudioClient* activateProcessLoopbackClient(uint32_t targetPid, bool excludeTree
     if (targetPid == 0U || !supportsWin11ProcessLoopback()) return nullptr;
     const HMODULE mmdev = GetModuleHandleW(L"MMDevApi.dll");
     if (mmdev == nullptr) return nullptr;
-    const auto activateFn = reinterpret_cast<ActivateAudioInterfaceAsyncFn>(
-        reinterpret_cast<void*>(GetProcAddress(mmdev, "ActivateAudioInterfaceAsync")));
+    const auto activateFn =
+        win::procAddress<ActivateAudioInterfaceAsyncFn>(mmdev, "ActivateAudioInterfaceAsync");
     if (activateFn == nullptr) return nullptr;
 
     HANDLE doneEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -198,7 +196,12 @@ IAudioClient* activateProcessLoopbackClient(uint32_t targetPid, bool excludeTree
     activateParams.blob.cbSize = sizeof(params);
     activateParams.blob.pBlobData = reinterpret_cast<BYTE*>(&params);
 
-    auto* handler = new ProcessLoopbackCompletionHandler(doneEvent);
+    auto* handler = new (std::nothrow) ProcessLoopbackCompletionHandler(doneEvent);
+    if (handler == nullptr) {
+        CloseHandle(doneEvent);
+        outHr = E_OUTOFMEMORY;
+        return nullptr;
+    }
     IActivateAudioInterfaceAsyncOperation* asyncOp = nullptr;
     outHr = activateFn(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, kAudioClientIid, &activateParams,
                        handler, &asyncOp);
@@ -207,7 +210,7 @@ IAudioClient* activateProcessLoopbackClient(uint32_t targetPid, bool excludeTree
         if (WaitForSingleObject(doneEvent, 2000U) == WAIT_OBJECT_0) {
             client = handler->takeClient(outHr);
         } else {
-            outHr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+            outHr = kHrTimeout;
         }
         asyncOp->Release();
     }

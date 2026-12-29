@@ -129,8 +129,8 @@ inline VirtualDeskNorm projectNormToVirtualDesk(const DisplayTopologySnapshot& s
         return VirtualDeskNorm{xNorm, yNorm};
     }
     const DesktopPixel px = projectNormToDisplayPixel(*entry, xNorm, yNorm);
-    const int64_t denomX = static_cast<int64_t>(snap.vdeskWidth - 1);
-    const int64_t denomY = static_cast<int64_t>(snap.vdeskHeight - 1);
+    const auto denomX = static_cast<int64_t>(snap.vdeskWidth - 1);
+    const auto denomY = static_cast<int64_t>(snap.vdeskHeight - 1);
     const int64_t relX = std::clamp<int64_t>(
         static_cast<int64_t>(px.x) - static_cast<int64_t>(snap.vdeskLeft), 0, denomX);
     const int64_t relY = std::clamp<int64_t>(
@@ -153,10 +153,10 @@ class alignas(64) LockFreeDisplayRectTable {
         std::array<uint64_t, WORD_COUNT> packed{};
         std::memcpy(packed.data(), &next, sizeof(next));
         // Cold-path writer serialization without a TrackedMutex (zero lock budget).
-        bool expected = false;
-        while (!writerBusy_.compare_exchange_weak(expected, true, std::memory_order_acquire,
+        uint64_t expected = 0ULL;
+        while (!writerBusy_.compare_exchange_weak(expected, 1ULL, std::memory_order_acquire,
                                                   std::memory_order_relaxed)) {
-            expected = false;
+            expected = 0ULL;
         }
         const uint64_t s = seq_.load(std::memory_order_relaxed);
         seq_.store(s + 1U, std::memory_order_release);
@@ -166,7 +166,7 @@ class alignas(64) LockFreeDisplayRectTable {
         }
         std::atomic_thread_fence(std::memory_order_release);
         seq_.store(s + 2U, std::memory_order_release);
-        writerBusy_.store(false, std::memory_order_release);
+        writerBusy_.store(0ULL, std::memory_order_release);
     }
 
     bool read(DisplayTopologySnapshot& out) const noexcept {
@@ -189,10 +189,16 @@ class alignas(64) LockFreeDisplayRectTable {
     void clear() noexcept { publish(DisplayTopologySnapshot{}); }
 
   private:
+    static constexpr size_t RAW_BYTES = (2U + WORD_COUNT) * sizeof(uint64_t);
+    static constexpr size_t TAIL_PAD_BYTES = (64U - (RAW_BYTES % 64U)) % 64U;
+
     std::atomic<uint64_t> seq_{0};
-    std::atomic<bool> writerBusy_{false};
+    std::atomic<uint64_t> writerBusy_{0};
     std::array<std::atomic<uint64_t>, WORD_COUNT> words_{};
+    std::array<uint8_t, TAIL_PAD_BYTES == 0U ? 64U : TAIL_PAD_BYTES> tailPad_{};
 };
+
+static_assert(sizeof(LockFreeDisplayRectTable) % 64U == 0U);
 
 inline LockFreeDisplayRectTable& globalDisplayRectTable() noexcept {
     static LockFreeDisplayRectTable instance;

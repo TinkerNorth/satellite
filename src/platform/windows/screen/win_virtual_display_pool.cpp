@@ -5,6 +5,7 @@
 #include "platform/windows/screen/win_virtual_display_pool.h"
 
 #include "platform/windows/screen/win_display_enum.h"
+#include "platform/windows/screen/win_dll_loader.h"
 
 #include <algorithm>
 #include <chrono>
@@ -23,12 +24,12 @@ void fillRandomBytes(void* dst, size_t len) noexcept {
     using RtlGenRandomFn = BOOLEAN(NTAPI*)(PVOID, ULONG);
     static const RtlGenRandomFn rtlGenRandom = []() noexcept -> RtlGenRandomFn {
         HMODULE mod = GetModuleHandleW(L"advapi32.dll");
-        if (!mod) mod = LoadLibraryExW(L"advapi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!mod) return nullptr;
-        return reinterpret_cast<RtlGenRandomFn>(
-            reinterpret_cast<void*>(GetProcAddress(mod, "SystemFunction036")));
+        if (mod == nullptr) {
+            mod = LoadLibraryExW(L"advapi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        }
+        return procAddress<RtlGenRandomFn>(mod, "SystemFunction036");
     }();
-    if (rtlGenRandom && rtlGenRandom(dst, static_cast<ULONG>(len))) return;
+    if (rtlGenRandom != nullptr && rtlGenRandom(dst, static_cast<ULONG>(len)) != 0) return;
     std::random_device rd;
     auto* bytes = static_cast<uint8_t*>(dst);
     for (size_t i = 0; i < len; ++i) bytes[i] = static_cast<uint8_t>(rd());

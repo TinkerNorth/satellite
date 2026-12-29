@@ -48,7 +48,8 @@ std::vector<uint8_t> fromHex(std::string_view hex) {
         const int hi = hexNibble(compact[i * 2U]);
         const int lo = hexNibble(compact[i * 2U + 1U]);
         EXPECT(hi >= 0 && lo >= 0);
-        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+        out[i] =
+            static_cast<uint8_t>((static_cast<unsigned>(hi) << 4U) | static_cast<unsigned>(lo));
     }
     return out;
 }

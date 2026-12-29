@@ -799,7 +799,7 @@ void ScreenSender::continueCastFlight(CastLane& lane, LanePicture& picture,
             std::min(pf.nextIdx + SendController::PACE_BURST_DATAGRAMS, pf.totalPackets);
         const uint64_t burstNowUs = lane.clockUs(Clock::now());
         for (uint32_t i = pf.nextIdx; i < burstEnd; ++i) {
-            const uint16_t seq = static_cast<uint16_t>(pf.firstSeq + i);
+            const auto seq = static_cast<uint16_t>(pf.firstSeq + i);
             CastSendState::RetransmitSlot& slot =
                 send.retransmit[seq % CastSendState::RETRANSMIT_RING];
             if (!slot.valid || slot.rtpSeq != seq || slot.sealedLen == 0) continue;
@@ -1146,7 +1146,7 @@ void ScreenSender::sendCastFrame(CastLane& lane, LanePicture& picture,
     const uint32_t rtpTimestamp = send.videoPkt.rtpTimestampFor(captureUs);
 
     // Estimate RTP packet count to decide whether to pace out of retransmit[].
-    const uint32_t estPackets = static_cast<uint32_t>((cell.size + 1150U) / 1150U);
+    const auto estPackets = static_cast<uint32_t>((cell.size + 1150U) / 1150U);
     uint64_t paceBps = send.schedule.controller().flightPaceBps(estPackets);
     if (paceBps > 0ULL) paceBps = std::min<uint64_t>(paceBps, CastSendState::CAST_PACE_CAP_BPS);
     const bool tryPace = paceBps > 0ULL && estPackets <= CastSendState::RETRANSMIT_RING;
@@ -1175,7 +1175,7 @@ void ScreenSender::sendCastFrame(CastLane& lane, LanePicture& picture,
         // addRaw() writes into buffers_[0..BATCH-1] and would otherwise overwrite outBuf!
         if (c->deferToRing && c->sentCount >= CastSendState::RETRANSMIT_RING) {
             for (uint32_t i = SendController::FIRST_BURST_DATAGRAMS; i < c->sentCount; ++i) {
-                const uint16_t seq = static_cast<uint16_t>(c->firstSeq + i);
+                const auto seq = static_cast<uint16_t>(c->firstSeq + i);
                 CastSendState::RetransmitSlot& prev =
                     c->send->retransmit[seq % CastSendState::RETRANSMIT_RING];
                 if (!prev.valid || prev.rtpSeq != seq) continue;

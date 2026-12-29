@@ -111,7 +111,7 @@ ReceiverStatus readStatus(const Json& said) {
         if (hdrIt != display.end() && hdrIt->is_array()) {
             for (const Json& fmt : *hdrIt) {
                 if (!fmt.is_string()) continue;
-                const std::string& s = fmt.get_ref<const std::string&>();
+                const auto& s = fmt.get_ref<const std::string&>();
                 if (s == "hdr10") sz.hdr10 = true;
                 if (s == "hlg") sz.hlg = true;
                 if (s == "dv") sz.dv = true;

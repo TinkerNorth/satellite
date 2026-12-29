@@ -68,8 +68,9 @@ static void test_sixteen_streams_and_cast_cap() {
         req.castRef = i;
         req.displayMode = DisplayRequestMode::Auto;
         req.audioRoute = AudioRouteMode::WithStream;
-        const auto out = reg.createStream(i, "dev-" + std::to_string(i), "TV " + std::to_string(i),
-                                          DeviceRole::Admin, req, 100 + i, i * 1000);
+        const auto out =
+            reg.createStream(i, "dev-" + std::to_string(i), "TV " + std::to_string(i),
+                             DeviceRole::Admin, req, 100 + i, static_cast<uint64_t>(i) * 1000ULL);
         EXPECT_EQ(out.error, RegistryError::None);
     }
     {

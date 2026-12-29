@@ -29,8 +29,11 @@ static void test_seqlock_publish_and_negative_origin_projection() {
     EXPECT_EQ(readBack.count, 2U);
     EXPECT_EQ(readBack.vdeskWidth, 4480);
 
-    const uint32_t keyLeft = displayKeyFromId("disp:left");
-    const uint32_t keyPrim = displayKeyFromId("disp:primary");
+    const uint32_t keyLeft = readBack.entries[1].displayKey;
+    const uint32_t keyPrim = readBack.entries[0].displayKey;
+    static_assert(displayKeyFromId("disp:left") != 0U);
+    static_assert(displayKeyFromId("disp:primary") != 0U);
+    static_assert(displayKeyFromId("disp:left") != displayKeyFromId("disp:primary"));
     EXPECT(keyLeft != 0U);
     EXPECT(keyPrim != 0U);
     EXPECT(keyLeft != keyPrim);

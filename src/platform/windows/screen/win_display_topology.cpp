@@ -55,11 +55,8 @@ bool decodeHexBytes(const std::string& hex, std::vector<uint8_t>& out) {
 }
 
 std::wstring querySourceGdiNameLocal(LUID adapterId, UINT32 sourceId) {
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME src{};
-    src.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-    src.header.size = sizeof(src);
-    src.header.adapterId = adapterId;
-    src.header.id = sourceId;
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME src{
+        {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(src), adapterId, sourceId}, {}};
     if (DisplayConfigGetDeviceInfo(&src.header) != ERROR_SUCCESS) return {};
     return src.viewGdiDeviceName;
 }

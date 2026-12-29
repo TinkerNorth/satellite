@@ -663,7 +663,7 @@ CreateStreamOutcome StreamRegistry::registerExternalPeer(
     entry.state = StreamLifecycleState::Live;
     entry.displaySourceId = chosenSourceId;
     entry.displayKey = displayKeyFromId(chosenSourceId);
-    entry.displayKind = disp ? disp->kind : DisplaySourceKind::Physical;
+    entry.displayKind = disp != nullptr ? disp->kind : DisplaySourceKind::Physical;
     entry.hasVideo = true;
     entry.hasAudio = withAudio;
     entry.inputPolicy = StreamInputPolicy::fromMode(InputControlMode::Interactive);

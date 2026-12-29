@@ -110,6 +110,7 @@ static void test_fanout_picture_sink_and_pool_reuse() {
 
     const auto agg = fanout.takeOrder(true);
     EXPECT(agg.has_value());
+    if (!agg.has_value()) return;
     EXPECT_EQ(agg->kind, PictureOrderKind::Keyframe);
     EXPECT_EQ(agg->targetBytes, 25000U);
     EXPECT_EQ(agg->maxBytes, 80000U);
@@ -339,6 +340,7 @@ static void test_audio_hub_surround_and_bs775_downmix() {
     RawPcmRecorder stereoRec;
     auto enc51 = PcSoundEncoder::create(6, 5, false);
     EXPECT(enc51.has_value());
+    if (!enc51.has_value()) return;
     SoundRing opusRing;
 
     EXPECT(hub.addSubscriber(std::make_unique<AudioHubSubscriber>(1U, surroundRec, 6U)));

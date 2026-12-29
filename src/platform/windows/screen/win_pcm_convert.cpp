@@ -266,22 +266,23 @@ void reorderWinPcmToVorbis(const uint8_t* data, size_t frames, const WinPcmForma
         for (const SpeakerWeight& sw : SPEAKER_WEIGHTS) {
             if ((mask & sw.bit) == 0U) continue;
             if (slot >= static_cast<int>(format.channels)) break;
-            if (sw.bit == WIN_SPEAKER_FRONT_LEFT)
+            if (sw.bit == WIN_SPEAKER_FRONT_LEFT) {
                 idxFl = slot;
-            else if (sw.bit == WIN_SPEAKER_FRONT_RIGHT)
+            } else if (sw.bit == WIN_SPEAKER_FRONT_RIGHT) {
                 idxFr = slot;
-            else if (sw.bit == WIN_SPEAKER_FRONT_CENTER)
+            } else if (sw.bit == WIN_SPEAKER_FRONT_CENTER) {
                 idxFc = slot;
-            else if (sw.bit == WIN_SPEAKER_LOW_FREQUENCY)
+            } else if (sw.bit == WIN_SPEAKER_LOW_FREQUENCY) {
                 idxLfe = slot;
-            else if (sw.bit == WIN_SPEAKER_BACK_LEFT)
+            } else if (sw.bit == WIN_SPEAKER_BACK_LEFT) {
                 idxBl = slot;
-            else if (sw.bit == WIN_SPEAKER_BACK_RIGHT)
+            } else if (sw.bit == WIN_SPEAKER_BACK_RIGHT) {
                 idxBr = slot;
-            else if (sw.bit == WIN_SPEAKER_SIDE_LEFT)
+            } else if (sw.bit == WIN_SPEAKER_SIDE_LEFT) {
                 idxSl = slot;
-            else if (sw.bit == WIN_SPEAKER_SIDE_RIGHT)
+            } else if (sw.bit == WIN_SPEAKER_SIDE_RIGHT) {
                 idxSr = slot;
+            }
             ++slot;
         }
         // 5.1 side-speaker layout (KSAUDIO_SPEAKER_5POINT1_SURROUND) uses SL/SR instead of BL/BR.

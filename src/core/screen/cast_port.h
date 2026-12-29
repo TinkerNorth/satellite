@@ -111,7 +111,7 @@ class ICastPort {
                            cast::StreamOverlayMode /*overlay*/,
                            std::optional<CaptureStrategy> /*captureStrategy*/,
                            bool /*hostSoundCapable*/ = true,
-                           std::optional<cast::LaunchAppInfo> /*app*/ = std::nullopt) {
+                           const std::optional<cast::LaunchAppInfo>& /*app*/ = std::nullopt) {
         start(device, play, sound);
     }
     virtual void setSound(CastRef device, bool sound) = 0;

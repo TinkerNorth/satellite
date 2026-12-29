@@ -195,7 +195,7 @@ void PointerWorker::process(const PointerFrame& frame, PendingSubmit& pending) {
         bool shouldEmit = true;
         if (frame.slot >= 0 && static_cast<size_t>(frame.slot) < MAX_SESSIONS && usage < 256U) {
             Session& sess = session(frame.slot, frame.row);
-            const size_t wordIdx = static_cast<size_t>(usage >> 6U);
+            const auto wordIdx = static_cast<size_t>(usage >> 6U);
             const uint64_t bit = 1ULL << (usage & 63U);
             if (down) {
                 sess.heldKeys[wordIdx] |= bit;
@@ -373,7 +373,7 @@ void PointerWorker::releaseSessionKeys(int slot) {
         uint64_t mask = sess.heldKeys[w];
         sess.heldKeys[w] = 0ULL;
         while (mask != 0ULL) {
-            const unsigned bit = static_cast<unsigned>(std::countr_zero(mask));
+            const auto bit = static_cast<unsigned>(std::countr_zero(mask));
             mask &= (mask - 1ULL);
             const auto usage = static_cast<uint16_t>(w * 64U + bit);
             if (!anyOtherSessionHoldsKey(slot, usage)) {
@@ -389,7 +389,7 @@ void PointerWorker::clearAllSessionKeys() {
 
 bool PointerWorker::anyOtherSessionHoldsKey(int skipSlot, uint16_t hidUsage) const noexcept {
     if (hidUsage >= 256U) return false;
-    const size_t wordIdx = static_cast<size_t>(hidUsage >> 6U);
+    const auto wordIdx = static_cast<size_t>(hidUsage >> 6U);
     const uint64_t bit = 1ULL << (hidUsage & 63U);
     for (size_t i = 0; i < sessions_.size(); ++i) {
         if (static_cast<int>(i) == skipSlot) continue;

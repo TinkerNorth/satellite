@@ -48,12 +48,19 @@ bool pipeTextToCommand(const char* argv0, const char* const* argv, const std::st
     }
     close(pipefd[0]);
     const int flags = fcntl(pipefd[1], F_GETFL, 0);
-    if (flags >= 0) (void)fcntl(pipefd[1], F_SETFL, flags | O_NONBLOCK);
+    if (flags >= 0) {
+        const auto nonBlockFlags =
+            static_cast<int>(static_cast<unsigned>(flags) | static_cast<unsigned>(O_NONBLOCK));
+        (void)fcntl(pipefd[1], F_SETFL, nonBlockFlags);
+    }
 
     // Ensure SIGPIPE is ignored process-wide once without ever mutating/restoring
     // the signal handler from a worker thread (races with sockets/httplib).
     static std::once_flag s_sigpipeOnce;
-    std::call_once(s_sigpipeOnce, []() { std::signal(SIGPIPE, SIG_IGN); });
+    std::call_once(s_sigpipeOnce, []() {
+        if (std::signal(SIGPIPE, SIG_IGN) == SIG_ERR) { /* best-effort */
+        }
+    });
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(SUBPROCESS_TIMEOUT_MS);
     size_t written = 0U;

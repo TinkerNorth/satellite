@@ -583,7 +583,7 @@ class ListedCast final : public ICastPort {
     }
     void startWith(CastRef device, uint32_t play, bool sound, cast::StreamOverlayMode overlay,
                    std::optional<CaptureStrategy> captureStrategy, bool /*hostSoundCapable*/ = true,
-                   std::optional<cast::LaunchAppInfo> /*app*/ = std::nullopt) override {
+                   const std::optional<cast::LaunchAppInfo>& /*app*/ = std::nullopt) override {
         {
             const std::lock_guard<std::mutex> lock(mutex_);
             lastStartOverlay_ = overlay;
