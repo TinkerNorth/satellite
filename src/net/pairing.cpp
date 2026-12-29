@@ -7,6 +7,7 @@
 #include <chrono>
 #include <functional>
 #include <mutex>
+#include <unordered_map>
 
 namespace {
 struct PendingPair {
@@ -33,6 +34,60 @@ constexpr auto kPairTtl = std::chrono::minutes(5);
 // Cap so a flood of unknown devices can't push the operator's real request
 // off-screen.
 constexpr size_t kMaxPending = 8;
+constexpr size_t kMaxRequestsPerIpWindow = 2;
+constexpr auto kRateWindow = std::chrono::seconds(60);
+constexpr size_t kMaxTrackedRateIps = 64;
+
+std::unordered_map<std::string, std::vector<std::chrono::steady_clock::time_point>> g_ipRateLog;
+
+bool allowIpRequestLocked(const std::string& clientIP, std::chrono::steady_clock::time_point now,
+                          int& outRetryAfterSec) {
+    outRetryAfterSec = 0;
+    if (clientIP.empty()) return true;
+    auto& stamps = g_ipRateLog[clientIP];
+    stamps.erase(std::remove_if(stamps.begin(), stamps.end(),
+                                [now](const auto& t) { return now - t >= kRateWindow; }),
+                 stamps.end());
+    if (stamps.size() >= kMaxRequestsPerIpWindow) {
+        const auto oldest = stamps.front();
+        const auto remMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>((oldest + kRateWindow) - now)
+                .count();
+        outRetryAfterSec = remMs > 0 ? static_cast<int>((remMs + 999) / 1000) : 1;
+        return false;
+    }
+    if (g_ipRateLog.size() > kMaxTrackedRateIps) {
+        for (auto it = g_ipRateLog.begin(); it != g_ipRateLog.end();) {
+            if (it->first != clientIP) {
+                auto& s = it->second;
+                s.erase(std::remove_if(s.begin(), s.end(),
+                                       [now](const auto& t) { return now - t >= kRateWindow; }),
+                        s.end());
+                if (s.empty()) {
+                    it = g_ipRateLog.erase(it);
+                    continue;
+                }
+            }
+            ++it;
+        }
+        // Hard cap fallback: if still over limit under a multi-IP flood, evict oldest inactive.
+        while (g_ipRateLog.size() > kMaxTrackedRateIps) {
+            auto victim = g_ipRateLog.end();
+            for (auto it = g_ipRateLog.begin(); it != g_ipRateLog.end(); ++it) {
+                if (it->first == clientIP) continue;
+                if (victim == g_ipRateLog.end() ||
+                    (!it->second.empty() && !victim->second.empty() &&
+                     it->second.back() < victim->second.back())) {
+                    victim = it;
+                }
+            }
+            if (victim == g_ipRateLog.end()) break;
+            g_ipRateLog.erase(victim);
+        }
+    }
+    stamps.push_back(now);
+    return true;
+}
 
 bool isExpired(const PendingPair& p) {
     return std::chrono::steady_clock::now() - p.createdAt > kPairTtl;
@@ -72,13 +127,17 @@ const char* pairRequestStateName(PairRequestState s) {
     return "none";
 }
 
-void submitPairRequest(const std::string& deviceId, const std::string& deviceName,
-                       const std::string& clientIP, const std::string& clientPin) {
+bool trySubmitPairRequest(const std::string& deviceId, const std::string& deviceName,
+                          const std::string& clientIP, const std::string& clientPin,
+                          int& outRetryAfterSec) {
+    outRetryAfterSec = 0;
     std::function<void(const std::string&)> notify;
     std::function<void()> onChange;
     {
         std::lock_guard<TrackedMutex> lk(g_pairMtx);
         pruneLocked();
+        const auto now = std::chrono::steady_clock::now();
+        if (!allowIpRequestLocked(clientIP, now, outRetryAfterSec)) return false;
 
         if (auto* existing = findLocked(deviceId)) {
             // Re-tap refreshes PIN + timer in place, never two rows for one phone.
@@ -87,7 +146,7 @@ void submitPairRequest(const std::string& deviceId, const std::string& deviceNam
             existing->clientPin = clientPin;
             existing->keyHex.clear();
             existing->state = PairRequestState::Pending;
-            existing->createdAt = std::chrono::steady_clock::now();
+            existing->createdAt = now;
         } else {
             if (g_pending.size() >= kMaxPending) g_pending.erase(g_pending.begin());
             PendingPair p;
@@ -96,7 +155,7 @@ void submitPairRequest(const std::string& deviceId, const std::string& deviceNam
             p.clientIP = clientIP;
             p.clientPin = clientPin;
             p.state = PairRequestState::Pending;
-            p.createdAt = std::chrono::steady_clock::now();
+            p.createdAt = now;
             g_pending.push_back(std::move(p));
         }
         notify = g_onNewRequest;
@@ -105,6 +164,13 @@ void submitPairRequest(const std::string& deviceId, const std::string& deviceNam
     // Fire outside the lock so the native UI callback can call back in safely.
     if (notify) notify(deviceId);
     if (onChange) onChange();
+    return true;
+}
+
+void submitPairRequest(const std::string& deviceId, const std::string& deviceName,
+                       const std::string& clientIP, const std::string& clientPin) {
+    int ignoredRetry = 0;
+    (void)trySubmitPairRequest(deviceId, deviceName, clientIP, clientPin, ignoredRetry);
 }
 
 bool denyPairRequest(const std::string& deviceId) {
@@ -215,6 +281,7 @@ void setPairChangeListener(std::function<void()> cb) {
 void resetPairRequestsForTest() {
     std::lock_guard<TrackedMutex> lk(g_pairMtx);
     g_pending.clear();
+    g_ipRateLog.clear();
     g_onNewRequest = nullptr;
     g_onPairChanged = nullptr;
 }

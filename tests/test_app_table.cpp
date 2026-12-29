@@ -45,7 +45,7 @@ void testFoundAppDefaultsAndVariants() {
     EXPECT_EQ(std::string(appArtVariantName(AppArtVariant::Icon)), std::string("icon"));
     EXPECT_EQ(std::string(appArtVariantAspect(AppArtVariant::Capsule)), std::string("2:3"));
     EXPECT_EQ(std::string(appArtVariantAspect(AppArtVariant::Hero)), std::string("16:9"));
-    EXPECT_EQ(std::string(appArtVariantAspect(AppArtVariant::Logo)), std::string(""));
+    EXPECT_EQ(std::string(appArtVariantAspect(AppArtVariant::Logo)), std::string("wide"));
     EXPECT_EQ(std::string(appArtVariantAspect(AppArtVariant::Icon)), std::string("1:1"));
 }
 

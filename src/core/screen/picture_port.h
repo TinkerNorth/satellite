@@ -164,6 +164,28 @@ struct EncodedPicture {
 
 enum class PictureStage : uint8_t { Capture, Encode };
 
+struct CursorUpdate {
+    uint32_t seq = 0;
+    uint32_t displayKey = 0;
+    uint16_t x = 0;
+    uint16_t y = 0;
+    uint16_t width = 0;
+    uint16_t height = 0;
+    uint16_t hotspotX = 0;
+    uint16_t hotspotY = 0;
+    bool visible = false;
+    bool shapeChanged = false;
+    std::span<const uint8_t> rgbaShape;
+};
+
+// Hot-path callback invoked from capture threads when cursor position or shape changes.
+// Implementations must take zero locks and allocate zero memory.
+class ICursorSink {
+  public:
+    virtual ~ICursorSink() = default;
+    virtual void onCursor(const CursorUpdate& update) noexcept = 0;
+};
+
 // Called on the pipeline's own thread. Every call returns at once: it copies,
 // moves an atomic and wakes a thread; it takes no lock and never waits.
 class IPictureSink {
@@ -234,6 +256,9 @@ class IPicturePort {
     // Immediately restores any blanked physical monitors (Layer 3/4 escape hatch).
     // Harmless no-op on platforms that do not blank physical displays.
     virtual bool restorePhysicalDisplays() { return true; }
+
+    // Optional hardware cursor channel sink (MediaKind::Cursor 0x07).
+    virtual void setCursorSink(ICursorSink* /*sink*/) noexcept {}
 };
 
 } // namespace satellite::screen

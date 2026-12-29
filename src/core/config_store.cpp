@@ -2,6 +2,7 @@
 #include "core/config_store.h"
 
 #include <algorithm>
+#include <cstring>
 #include <string>
 #include <utility>
 
@@ -153,6 +154,49 @@ satellite::screen::SoundStrategy ConfigStore::screenSoundStrategy() const noexce
     return screenSoundStrategy_.load(std::memory_order_acquire);
 }
 
+satellite::screen::OnGameExit ConfigStore::screenOnGameExit() const noexcept {
+    return screenOnGameExit_.load(std::memory_order_acquire);
+}
+
+satellite::screen::SessionModeKind ConfigStore::screenSessionMode() const noexcept {
+    return screenSessionMode_.load(std::memory_order_acquire);
+}
+
+std::string ConfigStore::screenPhysicalDisplayId() const {
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        const uint32_t s1 = physicalDisplayIdSeq_.load(std::memory_order_acquire);
+        if ((s1 & 1U) != 0U) continue;
+        const uint32_t len =
+            std::min<uint32_t>(physicalDisplayIdLen_.load(std::memory_order_relaxed),
+                               static_cast<uint32_t>(PHYSICAL_DISPLAY_ID_MAX_BYTES));
+        std::array<uint64_t, PHYSICAL_DISPLAY_ID_WORDS> words{};
+        for (size_t i = 0; i < PHYSICAL_DISPLAY_ID_WORDS; ++i) {
+            words[i] = physicalDisplayIdWords_[i].load(std::memory_order_relaxed);
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t s2 = physicalDisplayIdSeq_.load(std::memory_order_acquire);
+        if (s1 == s2) {
+            if (len == 0U) return {};
+            std::string out(len, '\0');
+            std::memcpy(out.data(), words.data(), len);
+            return out;
+        }
+    }
+    return {};
+}
+
+uint32_t ConfigStore::maxVirtualDisplays() const noexcept {
+    return maxVirtualDisplays_.load(std::memory_order_acquire);
+}
+
+bool ConfigStore::autoApproveGuestGamepad() const noexcept {
+    return autoApproveGuestGamepad_.load(std::memory_order_acquire);
+}
+
+bool ConfigStore::allowReversePairingWhenWindowClosed() const noexcept {
+    return allowReversePairingWhenWindowClosed_.load(std::memory_order_acquire);
+}
+
 bool ConfigStore::flush(std::chrono::milliseconds deadline) {
     std::unique_lock<TrackedMutex> lk(writeMtx_);
     const uint64_t wanted = generation_;
@@ -251,4 +295,28 @@ void ConfigStore::publishHotFields(const Config& cfg) noexcept {
     screenSoundStrategy_.store(satellite::screen::parseSoundStrategy(cfg.screenSoundStrategy)
                                    .value_or(satellite::screen::SoundStrategy::Auto),
                                std::memory_order_release);
+    screenOnGameExit_.store(satellite::screen::parseOnGameExit(cfg.onGameExit),
+                            std::memory_order_release);
+    screenSessionMode_.store(satellite::screen::parseSessionModeKind(cfg.sessionMode),
+                             std::memory_order_release);
+    {
+        const uint32_t seq = physicalDisplayIdSeq_.load(std::memory_order_relaxed);
+        physicalDisplayIdSeq_.store(seq + 1U, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_release);
+        std::array<uint64_t, PHYSICAL_DISPLAY_ID_WORDS> words{};
+        const size_t copyLen =
+            std::min<size_t>(cfg.screenPhysicalDisplayId.size(), PHYSICAL_DISPLAY_ID_MAX_BYTES);
+        if (copyLen > 0U) {
+            std::memcpy(words.data(), cfg.screenPhysicalDisplayId.data(), copyLen);
+        }
+        physicalDisplayIdLen_.store(static_cast<uint32_t>(copyLen), std::memory_order_relaxed);
+        for (size_t i = 0; i < PHYSICAL_DISPLAY_ID_WORDS; ++i) {
+            physicalDisplayIdWords_[i].store(words[i], std::memory_order_relaxed);
+        }
+        physicalDisplayIdSeq_.store(seq + 2U, std::memory_order_release);
+    }
+    maxVirtualDisplays_.store(cfg.maxVirtualDisplays, std::memory_order_release);
+    autoApproveGuestGamepad_.store(cfg.autoApproveGuestGamepad, std::memory_order_release);
+    allowReversePairingWhenWindowClosed_.store(cfg.allowReversePairingWhenWindowClosed,
+                                               std::memory_order_release);
 }

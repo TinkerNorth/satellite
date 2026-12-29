@@ -239,11 +239,107 @@ void downmixWinPcmToStereo(const uint8_t* data, size_t frames, const WinPcmForma
     }
 }
 
-bool WinPcmPipeline::configure(const WinPcmFormat& format) {
+uint8_t capturedVorbisChannels(const WinPcmFormat& format) noexcept {
+    if (format.channels == 8U) return 8U;
+    if (format.channels == 6U) return 6U;
+    return 2U;
+}
+
+void reorderWinPcmToVorbis(const uint8_t* data, size_t frames, const WinPcmFormat& format,
+                           bool silent, float* outVorbis) noexcept {
+    const uint8_t outCh = capturedVorbisChannels(format);
+    if (frames == 0U || outVorbis == nullptr) return;
+    if (silent || data == nullptr || format.channels < outCh) {
+        std::fill_n(outVorbis, frames * outCh, 0.0F);
+        return;
+    }
+    const size_t sampleBytes = bytesPerSample(format.encoding);
+    const size_t frameStride = sampleBytes * format.channels;
+
+    // Build source channel index map from WAVEFORMATEXTENSIBLE channelMask (or default order).
+    const uint32_t mask =
+        format.channelMask != 0U ? format.channelMask : defaultSpeakerMask(format.channels);
+    int idxFl = 0, idxFr = 1, idxFc = 2, idxLfe = 3, idxBl = 4, idxBr = 5, idxSl = 6, idxSr = 7;
+    if (format.channelMask != 0U) {
+        idxFl = idxFr = idxFc = idxLfe = idxBl = idxBr = idxSl = idxSr = -1;
+        int slot = 0;
+        for (const SpeakerWeight& sw : SPEAKER_WEIGHTS) {
+            if ((mask & sw.bit) == 0U) continue;
+            if (slot >= static_cast<int>(format.channels)) break;
+            if (sw.bit == WIN_SPEAKER_FRONT_LEFT) {
+                idxFl = slot;
+            } else if (sw.bit == WIN_SPEAKER_FRONT_RIGHT) {
+                idxFr = slot;
+            } else if (sw.bit == WIN_SPEAKER_FRONT_CENTER) {
+                idxFc = slot;
+            } else if (sw.bit == WIN_SPEAKER_LOW_FREQUENCY) {
+                idxLfe = slot;
+            } else if (sw.bit == WIN_SPEAKER_BACK_LEFT) {
+                idxBl = slot;
+            } else if (sw.bit == WIN_SPEAKER_BACK_RIGHT) {
+                idxBr = slot;
+            } else if (sw.bit == WIN_SPEAKER_SIDE_LEFT) {
+                idxSl = slot;
+            } else if (sw.bit == WIN_SPEAKER_SIDE_RIGHT) {
+                idxSr = slot;
+            }
+            ++slot;
+        }
+        // 5.1 side-speaker layout (KSAUDIO_SPEAKER_5POINT1_SURROUND) uses SL/SR instead of BL/BR.
+        if (outCh == 6U && idxBl < 0 && idxSl >= 0) idxBl = idxSl;
+        if (outCh == 6U && idxBr < 0 && idxSr >= 0) idxBr = idxSr;
+    }
+
+    const auto readAt = [&](const uint8_t* framePtr, int idx) noexcept -> float {
+        if (idx < 0 || idx >= static_cast<int>(format.channels)) return 0.0F;
+        return clampUnit(
+            decodeSample(framePtr + static_cast<size_t>(idx) * sampleBytes, format.encoding));
+    };
+
+    if (outCh == 6U) {
+        // RFC 7845 5.1 Vorbis order: [FL, FC, FR, RL, RR, LFE]
+        for (size_t f = 0U; f < frames; ++f) {
+            const uint8_t* fp = data + f * frameStride;
+            float* dst = outVorbis + f * 6U;
+            dst[0] = readAt(fp, idxFl);
+            dst[1] = readAt(fp, idxFc);
+            dst[2] = readAt(fp, idxFr);
+            dst[3] = readAt(fp, idxBl);
+            dst[4] = readAt(fp, idxBr);
+            dst[5] = readAt(fp, idxLfe);
+        }
+        return;
+    }
+
+    if (outCh == 8U) {
+        // RFC 7845 7.1 Vorbis order: [FL, FC, FR, SL, SR, RL, RR, LFE]
+        for (size_t f = 0U; f < frames; ++f) {
+            const uint8_t* fp = data + f * frameStride;
+            float* dst = outVorbis + f * 8U;
+            dst[0] = readAt(fp, idxFl);
+            dst[1] = readAt(fp, idxFc);
+            dst[2] = readAt(fp, idxFr);
+            dst[3] = readAt(fp, idxSl);
+            dst[4] = readAt(fp, idxSr);
+            dst[5] = readAt(fp, idxBl);
+            dst[6] = readAt(fp, idxBr);
+            dst[7] = readAt(fp, idxLfe);
+        }
+        return;
+    }
+
+    const WinDownmixMatrix mat = buildWinDownmixMatrix(format.channels, format.channelMask);
+    downmixWinPcmToStereo(data, frames, format, mat, silent, outVorbis);
+}
+
+bool WinPcmPipeline::configure(const WinPcmFormat& format, bool preserveMultichannel) {
     configured_ = false;
     if (!isValidWinPcmFormat(format)) return false;
 
     format_ = format;
+    outputChannels_ = (preserveMultichannel && (format.channels == 6U || format.channels == 8U))
+                          ? static_cast<uint8_t>(format.channels)
+                          : static_cast<uint8_t>(PC_SOUND_CHANNELS);
     matrix_ = buildWinDownmixMatrix(format.channels, format.channelMask);
 
     const uint32_t g = std::gcd(format.sampleRateHz, AUDIO_SAMPLE_RATE);
@@ -264,15 +360,16 @@ bool WinPcmPipeline::configure(const WinPcmFormat& format) {
         }
     }
 
-    // Pre-size every scratch buffer so push() never allocates.
-    stereoScratch_.assign(SLICE_INPUT_FRAMES * PC_SOUND_CHANNELS, 0.0F);
+    // Pre-size every scratch buffer for outputChannels_ so push() never allocates.
+    const size_t ch = outputChannels_;
+    stereoScratch_.assign(SLICE_INPUT_FRAMES * ch, 0.0F);
     const size_t histFrames = linearFallback_ ? 1 : (tapsPerPhase_ > 0 ? tapsPerPhase_ - 1 : 0);
-    history_.assign(histFrames * PC_SOUND_CHANNELS, 0.0F);
-    work_.assign((histFrames + SLICE_INPUT_FRAMES) * PC_SOUND_CHANNELS, 0.0F);
+    history_.assign(histFrames * ch, 0.0F);
+    work_.assign((histFrames + SLICE_INPUT_FRAMES) * ch, 0.0F);
 
     const size_t maxOutFrames =
         (SLICE_INPUT_FRAMES * static_cast<size_t>(AUDIO_SAMPLE_RATE)) / format.sampleRateHz + 4;
-    resampledScratch_.assign(maxOutFrames * PC_SOUND_CHANNELS, 0.0F);
+    resampledScratch_.assign(maxOutFrames * ch, 0.0F);
 
     configured_ = true;
     reset();
@@ -330,37 +427,36 @@ void WinPcmPipeline::buildFilter() {
                     static_cast<double>(format_.sampleRateHz);
 }
 
-size_t WinPcmPipeline::resampleSlice(const float* inStereo, size_t inFrames,
+size_t WinPcmPipeline::resampleSlice(const float* inPcm, size_t inFrames,
                                      bool inputAllZero) noexcept {
     if (inFrames == 0) return 0;
+    const size_t ch = outputChannels_;
 
     if (isIdentityRate()) {
-        std::memcpy(resampledScratch_.data(), inStereo,
-                    inFrames * PC_SOUND_CHANNELS * sizeof(float));
+        std::memcpy(resampledScratch_.data(), inPcm, inFrames * ch * sizeof(float));
         return inFrames;
     }
 
     if (linearFallback_) {
         const size_t histFrames = 1;
         std::copy(history_.begin(), history_.end(), work_.begin());
-        std::memcpy(work_.data() + histFrames * PC_SOUND_CHANNELS, inStereo,
-                    inFrames * PC_SOUND_CHANNELS * sizeof(float));
+        std::memcpy(work_.data() + histFrames * ch, inPcm, inFrames * ch * sizeof(float));
         const auto limit = static_cast<double>(inFrames);
         size_t outFrames = 0;
         while (linearPos_ < limit) {
             const auto i0 = static_cast<size_t>(linearPos_);
             const auto frac = static_cast<float>(linearPos_ - static_cast<double>(i0));
-            const size_t idx0 = (i0 + histFrames - 1) * PC_SOUND_CHANNELS;
-            const size_t idx1 = (i0 + histFrames) * PC_SOUND_CHANNELS;
-            resampledScratch_[outFrames * 2] = work_[idx0] + (work_[idx1] - work_[idx0]) * frac;
-            resampledScratch_[outFrames * 2 + 1] =
-                work_[idx0 + 1] + (work_[idx1 + 1] - work_[idx0 + 1]) * frac;
+            const size_t idx0 = (i0 + histFrames - 1) * ch;
+            const size_t idx1 = (i0 + histFrames) * ch;
+            for (size_t c = 0U; c < ch; ++c) {
+                resampledScratch_[outFrames * ch + c] =
+                    work_[idx0 + c] + (work_[idx1 + c] - work_[idx0 + c]) * frac;
+            }
             ++outFrames;
             linearPos_ += linearStep_;
         }
         linearPos_ -= limit;
-        std::memcpy(history_.data(), work_.data() + inFrames * PC_SOUND_CHANNELS,
-                    histFrames * PC_SOUND_CHANNELS * sizeof(float));
+        std::memcpy(history_.data(), work_.data() + inFrames * ch, histFrames * ch * sizeof(float));
         historyAllZero_ = inputAllZero && spanAllZero(history_.data(), history_.size());
         return outFrames;
     }
@@ -377,39 +473,35 @@ size_t WinPcmPipeline::resampleSlice(const float* inStereo, size_t inFrames,
             ++outFrames;
             phasePos_ += m;
         }
-        std::fill_n(resampledScratch_.data(), outFrames * PC_SOUND_CHANNELS, 0.0F);
+        std::fill_n(resampledScratch_.data(), outFrames * ch, 0.0F);
         phasePos_ -= static_cast<int64_t>(inFrames) * l;
         return outFrames;
     }
 
     if (histFrames > 0) {
-        std::memcpy(work_.data(), history_.data(), histFrames * PC_SOUND_CHANNELS * sizeof(float));
+        std::memcpy(work_.data(), history_.data(), histFrames * ch * sizeof(float));
     }
-    std::memcpy(work_.data() + histFrames * PC_SOUND_CHANNELS, inStereo,
-                inFrames * PC_SOUND_CHANNELS * sizeof(float));
+    std::memcpy(work_.data() + histFrames * ch, inPcm, inFrames * ch * sizeof(float));
 
     size_t outFrames = 0;
     while (phasePos_ / l <= total - 1) {
         const auto phase = static_cast<size_t>(phasePos_ % l);
         const int64_t newest = phasePos_ / l;
         const float* branch = taps_.data() + phase * tapsPerPhase_;
-        float accL = 0.0F;
-        float accR = 0.0F;
-        for (size_t t = 0; t < tapsPerPhase_; ++t) {
-            const auto idx = static_cast<size_t>(newest - static_cast<int64_t>(t));
-            const float coeff = branch[t];
-            accL += coeff * work_[idx * 2];
-            accR += coeff * work_[idx * 2 + 1];
+        for (size_t c = 0U; c < ch; ++c) {
+            float acc = 0.0F;
+            for (size_t t = 0; t < tapsPerPhase_; ++t) {
+                const auto idx = static_cast<size_t>(newest - static_cast<int64_t>(t));
+                acc += branch[t] * work_[idx * ch + c];
+            }
+            resampledScratch_[outFrames * ch + c] = clampUnit(acc);
         }
-        resampledScratch_[outFrames * 2] = clampUnit(accL);
-        resampledScratch_[outFrames * 2 + 1] = clampUnit(accR);
         ++outFrames;
         phasePos_ += m;
     }
 
     if (histFrames > 0) {
-        std::memcpy(history_.data(), work_.data() + inFrames * PC_SOUND_CHANNELS,
-                    histFrames * PC_SOUND_CHANNELS * sizeof(float));
+        std::memcpy(history_.data(), work_.data() + inFrames * ch, histFrames * ch * sizeof(float));
         historyAllZero_ = spanAllZero(history_.data(), history_.size());
     } else {
         historyAllZero_ = true;
@@ -418,9 +510,11 @@ size_t WinPcmPipeline::resampleSlice(const float* inStereo, size_t inFrames,
     return outFrames;
 }
 
-void WinPcmPipeline::emitStereoFrames(const float* stereo, size_t frames,
-                                      std::chrono::steady_clock::time_point firstFrameTime,
-                                      ISoundSink& sink) noexcept {
+void WinPcmPipeline::emitFrames(const float* pcm, size_t frames,
+                                std::chrono::steady_clock::time_point firstFrameTime,
+                                ISoundSink& sink) noexcept {
+    const size_t ch = outputChannels_;
+    const size_t blockSamples = PC_SOUND_BLOCK_FRAMES * ch;
     size_t consumed = 0;
     while (consumed < frames) {
         if (blockFrames_ == 0) {
@@ -429,21 +523,28 @@ void WinPcmPipeline::emitStereoFrames(const float* stereo, size_t frames,
         }
         const size_t space = PC_SOUND_BLOCK_FRAMES - blockFrames_;
         const size_t take = std::min(space, frames - consumed);
-        std::memcpy(block_.data() + blockFrames_ * PC_SOUND_CHANNELS,
-                    stereo + consumed * PC_SOUND_CHANNELS,
-                    take * PC_SOUND_CHANNELS * sizeof(float));
+        std::memcpy(block_.data() + blockFrames_ * ch, pcm + consumed * ch,
+                    take * ch * sizeof(float));
         blockFrames_ += take;
         consumed += take;
 
         if (blockFrames_ == PC_SOUND_BLOCK_FRAMES) {
-            const bool blockSilent = spanAllZero(block_.data(), block_.size());
+            const bool blockSilent = spanAllZero(block_.data(), blockSamples);
             if (!blockSilent) pendingNonSilent_ = true;
-            sink.onSound(PcSoundBlock{block_}, blockStart_);
+            if (outputChannels_ == PC_SOUND_CHANNELS) {
+                sink.onSound(PcSoundBlock(block_.data(), PC_SOUND_BLOCK_SAMPLES), blockStart_);
+            } else {
+                PcAudioBlock blk;
+                blk.interleaved = block_.data();
+                blk.frames = static_cast<uint16_t>(PC_SOUND_BLOCK_FRAMES);
+                blk.channels = outputChannels_;
+                sink.onAudio(blk, blockStart_);
+            }
             blockFrames_ = 0;
             blockStartValid_ = false;
         }
     }
-    if (blockFrames_ > 0 && !spanAllZero(block_.data(), blockFrames_ * PC_SOUND_CHANNELS)) {
+    if (blockFrames_ > 0 && !spanAllZero(block_.data(), blockFrames_ * ch)) {
         pendingNonSilent_ = true;
     }
 }
@@ -453,6 +554,7 @@ void WinPcmPipeline::push(const uint8_t* data, size_t inputFrames, bool silent,
                           ISoundSink& sink) noexcept {
     if (!configured_ || inputFrames == 0) return;
 
+    const size_t ch = outputChannels_;
     const size_t frameStride = bytesPerSample(format_.encoding) * format_.channels;
     const auto delayUs =
         std::chrono::microseconds(static_cast<int64_t>(std::llround(groupDelayUs_)));
@@ -462,14 +564,17 @@ void WinPcmPipeline::push(const uint8_t* data, size_t inputFrames, bool silent,
         const size_t slice = std::min(SLICE_INPUT_FRAMES, inputFrames - offset);
         const uint8_t* slicePtr =
             (silent || data == nullptr) ? nullptr : data + offset * frameStride;
-        downmixWinPcmToStereo(slicePtr, slice, format_, matrix_, silent, stereoScratch_.data());
-        const bool sliceZero =
-            silent || spanAllZero(stereoScratch_.data(), slice * PC_SOUND_CHANNELS);
+        if (outputChannels_ > PC_SOUND_CHANNELS) {
+            reorderWinPcmToVorbis(slicePtr, slice, format_, silent, stereoScratch_.data());
+        } else {
+            downmixWinPcmToStereo(slicePtr, slice, format_, matrix_, silent, stereoScratch_.data());
+        }
+        const bool sliceZero = silent || spanAllZero(stereoScratch_.data(), slice * ch);
         if (!sliceZero) pendingNonSilent_ = true;
 
         const size_t outFrames = resampleSlice(stereoScratch_.data(), slice, sliceZero);
         const auto sliceTime = packetStart + framesToMicros(offset, format_.sampleRateHz) - delayUs;
-        emitStereoFrames(resampledScratch_.data(), outFrames, sliceTime, sink);
+        emitFrames(resampledScratch_.data(), outFrames, sliceTime, sink);
         offset += slice;
     }
 
@@ -479,16 +584,28 @@ void WinPcmPipeline::push(const uint8_t* data, size_t inputFrames, bool silent,
 void WinPcmPipeline::flushSilenceTail(size_t tailBlocks, std::chrono::steady_clock::time_point now,
                                       ISoundSink& sink) noexcept {
     if (!configured_) return;
+    const size_t ch = outputChannels_;
     auto ts = blockStartValid_ ? blockStart_ : now;
+    const auto emitBlock = [&](const float* ptr, std::chrono::steady_clock::time_point t) noexcept {
+        if (outputChannels_ == PC_SOUND_CHANNELS) {
+            sink.onSound(PcSoundBlock(ptr, PC_SOUND_BLOCK_SAMPLES), t);
+        } else {
+            PcAudioBlock blk;
+            blk.interleaved = ptr;
+            blk.frames = static_cast<uint16_t>(PC_SOUND_BLOCK_FRAMES);
+            blk.channels = outputChannels_;
+            sink.onAudio(blk, t);
+        }
+    };
     if (blockFrames_ > 0) {
-        std::fill(block_.begin() + static_cast<ptrdiff_t>(blockFrames_ * PC_SOUND_CHANNELS),
-                  block_.end(), 0.0F);
-        sink.onSound(PcSoundBlock{block_}, ts);
+        std::fill(block_.begin() + static_cast<ptrdiff_t>(blockFrames_ * ch),
+                  block_.begin() + static_cast<ptrdiff_t>(PC_SOUND_BLOCK_FRAMES * ch), 0.0F);
+        emitBlock(block_.data(), ts);
         ts += std::chrono::microseconds(AUDIO_FRAME_US);
     }
-    std::array<float, PC_SOUND_BLOCK_SAMPLES> zeroBlock{};
+    std::array<float, PC_SOUND_BLOCK_FRAMES * PC_SOUND_MAX_CHANNELS> zeroBlock{};
     for (size_t i = 0; i < tailBlocks; ++i) {
-        sink.onSound(PcSoundBlock{zeroBlock}, ts);
+        emitBlock(zeroBlock.data(), ts);
         ts += std::chrono::microseconds(AUDIO_FRAME_US);
     }
     reset();

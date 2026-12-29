@@ -69,8 +69,8 @@ void CastVisit::act(const CloseLink& /*close*/) {
 }
 
 void CastVisit::act(const TakeOffer& taken) {
-    host_.media.takeOffer(device_,
-                          {taken.offer, taken.sound, session_.display(), link_.ownAddress()});
+    host_.media.takeOffer(device_, {taken.offer, taken.sound, session_.display(),
+                                    link_.ownAddress(), taken.audioTrack});
 }
 
 void CastVisit::act(const TakeCandidate& taken) {

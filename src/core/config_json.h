@@ -48,6 +48,9 @@ inline std::string serializeConfig(const Config& cfg) {
     j["screenHdrMode"] = cfg.screenHdrMode;
     j["screenPhysicalDisplayId"] = cfg.screenPhysicalDisplayId;
     j["screenSoundStrategy"] = cfg.screenSoundStrategy;
+    j["maxVirtualDisplays"] = cfg.maxVirtualDisplays;
+    j["autoApproveGuestGamepad"] = cfg.autoApproveGuestGamepad;
+    j["allowReversePairingWhenWindowClosed"] = cfg.allowReversePairingWhenWindowClosed;
     j["controllerAudio"] = cfg.controllerAudio;
     j["controllerAudioMic"] = cfg.controllerAudioMic;
     j["controllerAudioSpeaker"] = cfg.controllerAudioSpeaker;
@@ -64,6 +67,9 @@ inline std::string serializeConfig(const Config& cfg) {
         o["lastIP"] = d.lastIP;
         o["pairedAt"] = d.pairedAt;
         o["sharedKey"] = d.sharedKeyHex;
+        o["role"] = deviceRoleName(d.role);
+        if (!d.formFactor.empty()) o["formFactor"] = d.formFactor;
+        if (!d.platform.empty()) o["platform"] = d.platform;
         devices.push_back(std::move(o));
     }
     j["pairedDevices"] = std::move(devices);
@@ -83,6 +89,9 @@ inline void parsePairedDevicesInto(const Json& j, Config& cfg) {
         dev.lastIP = jsonStr(d, "lastIP");
         dev.pairedAt = jsonStr(d, "pairedAt");
         dev.sharedKeyHex = jsonStr(d, "sharedKey");
+        dev.role = parseDeviceRole(jsonStr(d, "role"), DeviceRole::Admin);
+        dev.formFactor = jsonStr(d, "formFactor");
+        dev.platform = jsonStr(d, "platform");
         if (!dev.id.empty()) cfg.pairedDevices.push_back(dev);
     }
 }
@@ -166,6 +175,13 @@ inline void parseConfigInto(const std::string& text, Config& cfg) {
     if (const auto parsed = screen::parseSoundStrategy(jsonStr(j, "screenSoundStrategy"))) {
         cfg.screenSoundStrategy = screen::soundStrategyName(*parsed);
     }
+    if (jsonTryInt(j, "maxVirtualDisplays", n) && n >= 1 && n <= 8) {
+        cfg.maxVirtualDisplays = static_cast<uint32_t>(n);
+    }
+    cfg.autoApproveGuestGamepad =
+        jsonBool(j, "autoApproveGuestGamepad", cfg.autoApproveGuestGamepad);
+    cfg.allowReversePairingWhenWindowClosed =
+        jsonBool(j, "allowReversePairingWhenWindowClosed", cfg.allowReversePairingWhenWindowClosed);
     // Absent in configs written before controller audio existed, which must
     // read as the default (on) rather than as an explicit opt-out.
     cfg.controllerAudio = jsonBool(j, "controllerAudio", cfg.controllerAudio);

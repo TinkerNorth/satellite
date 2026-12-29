@@ -23,6 +23,7 @@
 #include "hidmaestro_audio_wire.h"
 #include "hidmaestro_provisioner.h"
 #include "pointer_inject.h"
+#include "touch_pen_inject.h"
 #include "hidmaestro_report.h"
 #include "hidmaestro_wire.h"
 
@@ -116,11 +117,17 @@ class HidMaestroAdapter : public IGamepadPort {
     bool supportsRelativeMouse() const override { return true; }
     bool submitAbsolutePointer(uint16_t normX, uint16_t normY, const MouseButtons& buttons,
                                uint8_t flags, int wheelV = 0, int wheelH = 0) override;
+    bool submitAbsolutePointerOnDisplay(uint32_t displayKey, uint16_t normX, uint16_t normY,
+                                        const MouseButtons& buttons, uint8_t flags, int wheelV = 0,
+                                        int wheelH = 0) override;
     bool supportsAbsolutePointer() const override { return true; }
     bool submitKeyboard(uint16_t hidUsage, uint16_t modifiers, uint8_t flags) override;
     void releaseAllKeys() override;
     bool submitText(std::string_view utf8) override;
+    bool submitTouch(const TouchReport& report) override;
+    bool submitPen(const PenReport& report) override;
     bool supportsKeyboard() const override { return true; }
+    bool supportsTouchPen() const override { return true; }
     bool supportsMotionForType(uint8_t controllerType) const override;
 
 #ifdef SATELLITE_BUILD_TESTS
@@ -321,6 +328,7 @@ class HidMaestroAdapter : public IGamepadPort {
 
     RelMouseButtonState relMouseBtns_;
     InjectedKeyboardState injectedKbd_;
+    satellite::win::TouchPenInjector touchPen_;
 
     void startOutputWorker(uint32_t serial); // caller holds busMtx_
     void stopOutputWorker(uint32_t serial);  // caller holds busMtx_

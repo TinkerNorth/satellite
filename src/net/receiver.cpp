@@ -307,7 +307,9 @@ void receiveLoop(SessionService& svc, SOCKET sock) {
         WSAPOLLFD pfd{};
         pfd.fd = sock;
         pfd.events = POLLIN;
-        const int ready = WSAPoll(&pfd, 1U, 100);
+        // Infinite idle wait (P2-2): ReceiveWake sends a loopback 0-byte datagram
+        // on shutdown, so UDP 9876 runs at strictly 0 Hz when idle.
+        const int ready = WSAPoll(&pfd, 1U, -1);
         if (ready <= 0) {
             if (!g_appRunning) break;
             continue;

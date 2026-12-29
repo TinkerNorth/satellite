@@ -2,6 +2,7 @@
 #include "platform/windows/screen/win_display_enum.h"
 
 #include "core/hex.h"
+#include "core/screen/display_rect_mailbox.h"
 
 #include <algorithm>
 #include <cctype>
@@ -81,6 +82,8 @@ std::string formatPrivacySafeDisplayLabel(size_t oneBasedIndex) {
 VirtualDisplayDriverId classifyVirtualDisplayText(std::string_view adapterOrMonitorName) noexcept {
     if (adapterOrMonitorName.empty()) return VirtualDisplayDriverId::None;
     if (containsCaseInsensitive(adapterOrMonitorName, "satellitevdisplay") ||
+        containsCaseInsensitive(adapterOrMonitorName, "satellitedisplay") ||
+        containsCaseInsensitive(adapterOrMonitorName, "satellite display") ||
         containsCaseInsensitive(adapterOrMonitorName, "satellite virtual display") ||
         containsCaseInsensitive(adapterOrMonitorName, "satellitevd")) {
         return VirtualDisplayDriverId::Satellite;
@@ -289,6 +292,30 @@ std::vector<EnumeratedWinDisplay> enumerateWindowsDisplays() {
     for (size_t i = 0U; i < out.size(); ++i) {
         out[i].descriptor.label = formatPrivacySafeDisplayLabel(i + 1U);
     }
+
+    // Publish active display desktop rectangles into the lock-free seqlock table
+    // for zero-lock multi-display pointer projection on ThreadRole::Pointer (SAT-P0-5).
+    DisplayTopologySnapshot rectSnap;
+    rectSnap.vdeskLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    rectSnap.vdeskTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    rectSnap.vdeskWidth = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    rectSnap.vdeskHeight = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    for (const auto& d : out) {
+        if (d.descriptor.width == 0U || d.descriptor.height == 0U) continue;
+        if (rectSnap.count >= MAX_DISPLAY_RECT_ENTRIES) break;
+        DisplayRectEntry& e = rectSnap.entries[rectSnap.count++];
+        e.displayKey = displayKeyFromId(d.descriptor.id);
+        e.left = d.posX;
+        e.top = d.posY;
+        e.width = static_cast<int32_t>(d.descriptor.width);
+        e.height = static_cast<int32_t>(d.descriptor.height);
+        e.primary = d.descriptor.primary;
+    }
+    if (rectSnap.vdeskWidth <= 0 || rectSnap.vdeskHeight <= 0) {
+        rectSnap.recomputeVirtualDesktopBounds();
+    }
+    globalDisplayRectTable().publish(rectSnap);
+
     return out;
 }
 

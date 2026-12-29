@@ -187,11 +187,16 @@ inline std::vector<const char*> disabledInWindows(const HostDisabled& d) {
 // 32-byte HKDF session salts, explicit pairing windows with 1-guess burn + QR +
 // SPAKE2+, 5.1/7.1 Opus multistream, AV1/4:4:4/standard cursor flags, local game
 // library discovery, and Game vs. Desktop session mode.
-inline const int PROTOCOL_VERSION = 7;
+// v8 adds multi-stream hosting (up to 16 concurrent native/Cast/GameStream
+// streams, up to 8 virtual displays via satdisplay 1.2, per-stream input
+// policies and audio routing, strict 2-step SPAKE2+ confirmation, and
+// aspect-safe artwork manifests).
+inline const int PROTOCOL_VERSION = 8;
 inline const int PROTOCOL_VERSION_MIN = 1;
 inline const int PROTOCOL_VERSION_POINTER_V5 = 5;
 inline const int PROTOCOL_VERSION_SCREEN = 6;
 inline const int PROTOCOL_VERSION_V7 = 7;
+inline const int PROTOCOL_VERSION_V8 = 8;
 
 // Protocol message types (UDP streams + authenticated notifications only;
 // topology mutation is REST-only per docs/contract.md).
@@ -1379,6 +1384,11 @@ struct Connection {
     bool keyboardControlGranted = false;
     bool clipboardRequested = false;
     bool clipboardGranted = false;
+    // Protocol v8 per-stream input policy gates (mirrored into HotSlot::session
+    // & HotSlot::activeDisplayKey). Defaults allow full granted input.
+    bool inputInteractive = true;
+    bool inputGamepad = true;
+    uint32_t activeDisplayKey = 0;
     // Only ever set on a session settled at PROTOCOL_VERSION_SCREEN or later. The
     // grant follows the host's switch while the session lives.
     bool screenRequested = false;
@@ -1397,6 +1407,24 @@ struct SessionEndpoint {
     HotSlot* slot = nullptr;
 };
 
+// Paired device trust role (v8 multi-stream governance). Existing devices
+// upgraded from v7 default to Admin; newly paired 2nd+ devices default Guest.
+enum class DeviceRole : uint8_t {
+    Admin = 0,
+    Guest = 1,
+};
+
+inline constexpr const char* deviceRoleName(DeviceRole role) noexcept {
+    return role == DeviceRole::Admin ? "admin" : "guest";
+}
+
+inline DeviceRole parseDeviceRole(std::string_view text,
+                                  DeviceRole fallback = DeviceRole::Admin) noexcept {
+    if (text == "admin") return DeviceRole::Admin;
+    if (text == "guest") return DeviceRole::Guest;
+    return fallback;
+}
+
 // Paired device info (persisted).
 struct PairedDevice {
     std::string id;
@@ -1404,6 +1432,9 @@ struct PairedDevice {
     std::string lastIP;
     std::string pairedAt;
     std::string sharedKeyHex; // 64-char hex (32 bytes), the pairing key
+    DeviceRole role = DeviceRole::Admin;
+    std::string formFactor; // "phone"|"tablet"|"desktop"|"tv"|"handheld"
+    std::string platform;   // "android"|"androidtv"|"ios"|"tvos"|"windows"|"linux"|"macos"
 };
 
 // "stable" = released vMAJOR.MINOR.PATCH only; "prerelease" also includes
@@ -1476,6 +1507,11 @@ struct Config {
     std::string screenHdrMode = "auto";
     std::string screenPhysicalDisplayId;
     std::string screenSoundStrategy = "auto";
+
+    // Protocol v8 multi-stream & pairing hardening preferences.
+    uint32_t maxVirtualDisplays = 4; // clamped 1..8
+    bool autoApproveGuestGamepad = true;
+    bool allowReversePairingWhenWindowClosed = false;
 
     // Controller audio (the emulated pad's own mic/speaker endpoints). On by
     // default because a DualSense that presents no audio endpoints is not the

@@ -808,5 +808,22 @@
   "settings.gamestream.title": "LAN compatibility mode",
   "settings.gamestream.label": "Enable LAN compatibility mode",
   "settings.gamestream.hint": "Accept Moonlight and GameStream clients on your local network using an isolated trust store. Off by default.",
-  "settings.gamestream.double-refresh.label": "Allow double refresh rate requests"
+  "settings.gamestream.double-refresh.label": "Allow double refresh rate requests",
+  "settings.gamestream.pin.label": "Pair client PIN",
+  "settings.gamestream.pin.submit": "Submit PIN",
+  "settings.gamestream.pin.accepted": "Pairing PIN accepted.",
+  "settings.gamestream.pin.failed": "No pending client pairing request matched that PIN.",
+  "dashboard.screen.panic-mute": "Panic mute guests",
+  "dashboard.screen.panic-unmute": "Unmute guests",
+  "dashboard.screen.input.interactive": "Interactive",
+  "dashboard.screen.input.gamepad-only": "Gamepad only",
+  "dashboard.screen.input.view-only": "View only",
+  "dashboard.screen.cast.label": "Show on TV",
+  "dashboard.screen.cast.start": "Show on TV",
+  "dashboard.screen.cast.overlay": "TV stats overlay",
+  "dashboard.screen.cast.overlay.off": "Off",
+  "dashboard.screen.cast.overlay.intro": "Intro",
+  "dashboard.screen.cast.overlay.pinned": "Always",
+  "dashboard.screen.cast.native-available": "Dish app available",
+  "dashboard.screen.cast.native-hint": "Dish is already paired on %1$s. Open the Dish TV app for higher frame rates and HDR10."
 }

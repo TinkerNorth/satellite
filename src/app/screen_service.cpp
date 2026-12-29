@@ -3,6 +3,7 @@
 
 #include "core/cast/cast_feedback.h"
 #include "core/cast/webrtc_sdp.h"
+#include "core/json.h"
 #include "core/screen/vdisplay_mode_policy.h"
 #include "core/session_service.h"
 #include "net/media_crypto.h"
@@ -97,6 +98,36 @@ uint64_t unixEpochNowUs() noexcept {
                                      .count());
 }
 
+std::optional<uint32_t> parseIpv4Nbo(std::string_view text) noexcept {
+    std::array<uint8_t, 4> octets{};
+    size_t pos = 0;
+    for (size_t i = 0; i < 4; ++i) {
+        if (pos >= text.size()) return std::nullopt;
+        uint32_t val = 0;
+        size_t digits = 0;
+        while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+            val = val * 10U + static_cast<uint32_t>(text[pos] - '0');
+            if (val > 255U) return std::nullopt;
+            ++pos;
+            ++digits;
+        }
+        if (digits == 0) return std::nullopt;
+        octets[i] = static_cast<uint8_t>(val);
+        if (i < 3) {
+            if (pos >= text.size() || text[pos] != '.') return std::nullopt;
+            ++pos;
+        }
+    }
+    if (pos != text.size()) return std::nullopt;
+    // Network byte order in host uint32_t memory matches sockaddr_in::sin_addr.s_addr.
+    uint32_t out = 0;
+    out |= static_cast<uint32_t>(octets[0]);
+    out |= static_cast<uint32_t>(octets[1]) << 8U;
+    out |= static_cast<uint32_t>(octets[2]) << 16U;
+    out |= static_cast<uint32_t>(octets[3]) << 24U;
+    return out;
+}
+
 EndReason reasonFor(PictureStage stage) {
     return stage == PictureStage::Capture ? EndReason::CaptureFailed : EndReason::EncoderFailed;
 }
@@ -144,8 +175,9 @@ ScreenService::ScreenService(const ScreenPorts& ports, ScreenSettings settings,
       lanes_(ports.socket, parityKernel,
              {[](void* wake) noexcept { static_cast<satellite::TimedWake*>(wake)->notify(); },
               wake_.get()}),
-      director_(epoch, static_cast<uint64_t>(waits.appCloses.count())),
-      blankConfirm_(waits.blankConfirmTimeout.count()) {
+      director_(epoch, static_cast<uint64_t>(waits.appCloses.count())), registry_(epoch),
+      blankConfirm_(waits.blankConfirmTimeout.count()), poolWakePort_(orderWakeHub_),
+      encodePool_(std::in_place, ports_.encodePoolFactories, &orderWakeHub_) {
     if (castMediaBridge_) castMediaBridge_->attachWake(wake_);
 }
 
@@ -222,8 +254,9 @@ SessionModeKind ScreenService::configuredSessionMode() const {
     return settings_.sessionMode ? settings_.sessionMode() : SessionModeKind::Auto;
 }
 
-std::string ScreenService::resolveActiveSessionModeLocked(const ScreenView& view) const {
-    const SessionModeKind cfgMode = configuredSessionMode();
+std::string ScreenService::resolveActiveSessionModeLocked(const ScreenView& view,
+                                                          SessionModeKind settingsMode) const {
+    const SessionModeKind cfgMode = sessionModeOverride_.value_or(settingsMode);
     if (cfgMode == SessionModeKind::Game) return "game";
     if (cfgMode == SessionModeKind::Desktop) return "desktop";
     if (!view.app || *view.app == DESKTOP_APP) return "desktop";
@@ -424,7 +457,22 @@ void ScreenService::start() {
 void ScreenService::stop() {
     if (!worker_.joinable()) return;
     stopExternalMedia();
-    change([this] { return director_.stopEverywhere(EndReason::Shutdown); });
+    change([this] {
+        // End any Protocol v8 streams alongside legacy ScreenDirector streams.
+        const auto snap = registry_.adminSnapshot();
+        for (const StreamEntry& s : snap.streams) {
+            const DeleteStreamOutcome del =
+                registry_.deleteStream(0U, DeviceRole::Admin, s.streamId, EndReason::Shutdown);
+            if (del.releaseVirtualDisplay && del.releasedVirtualLeaseId != 0ULL) {
+                pendingVirtualLeaseReleases_.push_back(del.releasedVirtualLeaseId);
+            }
+            if (s.transport == StreamTransport::NativeUdp) {
+                lanes_.end(s.streamId, EndReason::Shutdown);
+                streams_.erase(s.streamId);
+            }
+        }
+        return director_.stopEverywhere(EndReason::Shutdown);
+    });
     joinWorker();
 }
 
@@ -594,6 +642,13 @@ void ScreenService::applyLocked(const ScreenEffects& effects) {
         case ScreenEffectKind::EndStream:
             lanes_.end(effect.stream, effect.reason);
             streams_.erase(effect.stream);
+            {
+                const DeleteStreamOutcome del =
+                    registry_.deleteStream(0U, DeviceRole::Admin, effect.stream, effect.reason);
+                if (del.releaseVirtualDisplay && del.releasedVirtualLeaseId != 0ULL) {
+                    pendingVirtualLeaseReleases_.push_back(del.releasedVirtualLeaseId);
+                }
+            }
             if (!hasActiveVideoDisplayOverrideLocked() && director_.hostScreen() != hostScreen_) {
                 director_.updateHostScreenInPlace(hostScreen_);
             }
@@ -640,6 +695,23 @@ void ScreenService::applyLocked(const ScreenEffects& effects) {
             job.castPlay = castPlay_;
             job.overlay = castOverlay_;
             job.captureStrategy = captureStrategy_;
+            if (effect.kind == ScreenEffectKind::StartCast) {
+                const ScreenView cur = director_.view(0);
+                if (cur.app && *cur.app != DESKTOP_APP) {
+                    const FoundApp& entry = apps_.entry(*cur.app);
+                    cast::LaunchAppInfo info;
+                    info.title = entry.name;
+                    job.launchApp = std::move(info);
+                }
+            } else if (effect.kind == ScreenEffectKind::StartApp && director_.view(0).cast != 0 &&
+                       effect.app != DESKTOP_APP) {
+                Job prep;
+                prep.jobKind = Job::Kind::PrepareCastApp;
+                prep.cast = director_.view(0).cast;
+                const FoundApp& entry = apps_.entry(effect.app);
+                prep.launchApp = cast::LaunchAppInfo{entry.name, {}, {}, {}};
+                jobs_.push_back(std::move(prep));
+            }
             jobs_.push_back(std::move(job));
             break;
         }
@@ -701,6 +773,12 @@ std::vector<ShownApp> ScreenService::shownAppsLocked(const ScreenView& view) con
 }
 
 ScreenDocument ScreenService::view(const std::string& deviceId) {
+    // B-2 lock-law fix: read all config-backed settings BEFORE acquiring mutex_
+    // (screen.state) so screen.state -> config.snapshot never nests.
+    const SessionModeKind settingsSessionMode =
+        settings_.sessionMode ? settings_.sessionMode() : SessionModeKind::Auto;
+    const OnGameExit settingsOnGameExit =
+        settings_.onGameExit ? settings_.onGameExit() : OnGameExit::Stop;
     const std::lock_guard<TrackedMutex> lock(mutex_);
     ScreenDocument out;
     // A device that only reads needs no record.
@@ -750,12 +828,18 @@ ScreenDocument ScreenService::view(const std::string& deviceId) {
         }
         out.telemetry = std::move(tel);
     }
-    out.sessionMode = resolveActiveSessionModeLocked(out.view);
-    out.onGameExit = configuredOnGameExit();
+    out.sessionMode = resolveActiveSessionModeLocked(out.view, settingsSessionMode);
+    out.onGameExit = onGameExitOverride_.value_or(settingsOnGameExit);
     out.cursorSeparate = out.view.stream && out.view.stream->params.video &&
                          out.view.stream->params.video->cursorChannel;
     out.refreshMultiplier = configuredRefreshMultiplier();
     out.hdrMode = configuredHdrMode();
+    const DeviceRef callerRef = known != devices_.end() ? known->second.ref : 0U;
+    // Client GET /api/screen must never disclose peer deviceIds, peer names, or peer stream IDs
+    // (peer-privacy invariant). Scope multiStream strictly to the caller's own streams here;
+    // full Admin rosters are served via GET /api/screen/streams and loopback admin GET /api/screen.
+    out.callerIsAdmin = false;
+    out.multiStream = registry_.snapshotFor(callerRef, DeviceRole::Guest);
     return out;
 }
 
@@ -768,6 +852,12 @@ ScreenService::LibraryDocument ScreenService::library() {
     doc.epoch = epoch_.current();
     if (!libraryApps_.empty()) {
         doc.apps = libraryApps_;
+        // Overlay live running status from AppTable onto the cached library snapshot.
+        for (FoundApp& app : doc.apps) {
+            if (const std::optional<AppRef> ref = apps_.find(app.id)) {
+                app.running = apps_.entry(*ref).running;
+            }
+        }
     } else {
         for (const AppRef ref : apps_.shown()) doc.apps.push_back(apps_.entry(ref));
     }
@@ -775,10 +865,11 @@ ScreenService::LibraryDocument ScreenService::library() {
 }
 
 ArtLookupResult ScreenService::lookupArt(std::string_view appId, AppArtVariant variant,
-                                         std::string_view ifNoneMatch) {
+                                         std::string_view ifNoneMatch, bool allowFallback) {
     // Strictly off onPort() and off screen.state so concurrent HTTP artwork fetches
     // can never race with ScreenWorker on onPortSince_ or trigger false watchdog faults.
-    return ports_.apps.lookupArt(std::string(appId), appArtVariantName(variant), ifNoneMatch);
+    return ports_.apps.lookupArt(std::string(appId), appArtVariantName(variant), ifNoneMatch,
+                                 allowFallback);
 }
 
 uint64_t ScreenService::catalogVersion() const { return ports_.apps.catalogVersion(); }
@@ -881,8 +972,9 @@ ScreenAnswer ScreenService::put(const ScreenCaller& caller, const ScreenRequest&
             }
         }
 
+        const ScreenPut resolvedPut = resolveLocked(request);
         const ScreenDirector::PutOutcome outcome =
-            director_.put(ref, resolveLocked(request), freshStreamIdLocked(), nowUs());
+            director_.put(ref, resolvedPut, freshStreamIdLocked(), nowUs());
         result = outcome.result;
         if (result == PutResult::Ok) {
             device.grant = grant;
@@ -899,6 +991,21 @@ ScreenAnswer ScreenService::put(const ScreenCaller& caller, const ScreenRequest&
                 }
                 lanes_.setPictureRateTuning(sid, userCapBpsFor(activeQs.maxBitrateKbps),
                                             activeQs.pacingMode.value_or(PacingMode::Balanced));
+                // Mirror legacy stream into StreamRegistry so GET /api/screen/streams &
+                // Dashboard multi-stream roster stay consistent without evicting v8 siblings.
+                const CreateStreamOutcome upserted = registry_.upsertLegacyStream(
+                    ref, caller.deviceId, caller.name, DeviceRole::Admin, resolvedPut, false, sid,
+                    nowUs());
+                for (const uint64_t leaseId : upserted.releasedVirtualLeases) {
+                    if (leaseId != 0ULL) pendingVirtualLeaseReleases_.push_back(leaseId);
+                }
+            } else if (request.video == PictureTarget::None && request.audio == SoundTarget::None) {
+                for (const DeleteStreamOutcome& del :
+                     registry_.endDeviceStreams(ref, EndReason::Stopped)) {
+                    if (del.releaseVirtualDisplay && del.releasedVirtualLeaseId != 0ULL) {
+                        pendingVirtualLeaseReleases_.push_back(del.releasedVirtualLeaseId);
+                    }
+                }
             }
             if (metaMoved) epoch_.move();
             // It tries again, whatever it was that failed.
@@ -987,11 +1094,158 @@ bool ScreenService::setCastOverlay(cast::StreamOverlayMode overlay) {
     return appliedToCast;
 }
 
+bool ScreenService::startCastAdmin(const std::string& targetId, bool sound,
+                                   cast::StreamOverlayMode overlay) {
+    bool ok = false;
+    change([&]() -> ScreenEffects {
+        CastRef targetRef = 0;
+        for (const auto& [ref, dev] : castKnown_) {
+            if (dev.target == targetId) {
+                targetRef = ref;
+                break;
+            }
+        }
+        if (targetRef == 0) return {};
+        castOverlay_ = overlay;
+        const DeviceRef adminRef = refOfLocked("host-admin");
+        devices_["host-admin"].name = "This PC";
+        ScreenPut req;
+        req.video = PictureTarget::Cast;
+        req.cast = targetRef;
+        req.audio = sound ? SoundTarget::Picture : SoundTarget::None;
+        const ScreenDirector::PutOutcome outcome =
+            director_.put(adminRef, req, freshStreamIdLocked(), nowUs());
+        ok = (outcome.result == PutResult::Ok);
+        return outcome.effects;
+    });
+    return ok;
+}
+
+bool ScreenService::sendCastNotice(const std::string& kind, const std::string& text,
+                                   uint32_t durationMs) {
+    bool queued = false;
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        const CastRef cast = director_.view(0).cast;
+        if (cast != 0) {
+            Job job;
+            job.jobKind = Job::Kind::SendCastNotice;
+            job.cast = cast;
+            job.noticeKind = kind;
+            job.noticeText = text;
+            job.noticeDurationMs = durationMs;
+            jobs_.push_back(std::move(job));
+            queued = true;
+        }
+    }
+    if (queued) wake_->notify();
+    return queued;
+}
+
 void ScreenService::stopShowing() {
-    change([this] { return director_.stopEverywhere(EndReason::Stopped); });
+    bool hasExt = false;
+    change([this, &hasExt] {
+        hasExt = externalMedia_.has_value();
+        const StreamRegistrySnapshot snap = registry_.adminSnapshot();
+        for (const StreamEntry& s : snap.streams) {
+            const DeleteStreamOutcome del =
+                registry_.deleteStream(0U, DeviceRole::Admin, s.streamId, EndReason::Stopped);
+            if (del.releaseVirtualDisplay && del.releasedVirtualLeaseId != 0ULL) {
+                pendingVirtualLeaseReleases_.push_back(del.releasedVirtualLeaseId);
+            }
+            if (s.transport == StreamTransport::NativeUdp) {
+                lanes_.end(s.streamId, EndReason::Stopped);
+                streams_.erase(s.streamId);
+            }
+        }
+        return director_.stopEverywhere(EndReason::Stopped);
+    });
+    if (hasExt) {
+        stopExternalRequested_.store(true, std::memory_order_release);
+        wake_->notify();
+    }
+}
+
+void ScreenService::CursorLaneFanout::onCursor(const CursorUpdate& update) noexcept {
+    ScreenLane* const lane = target_.load(std::memory_order_acquire);
+    if (lane == nullptr) return;
+    const size_t totalBytes = update.shapeChanged ? update.rgbaShape.size() : 0U;
+    const uint16_t chunkCount =
+        totalBytes == 0U
+            ? 1U
+            : static_cast<uint16_t>((totalBytes + CursorPacket::MAX_SHAPE_CHUNK_BYTES - 1U) /
+                                    CursorPacket::MAX_SHAPE_CHUNK_BYTES);
+    bool pushed = false;
+    for (uint16_t idx = 0U; idx < chunkCount; ++idx) {
+        CursorPacket* cell = lane->cursor.claim();
+        if (cell == nullptr) break;
+        cell->header = {};
+        cell->header.shapeGen = static_cast<uint16_t>(update.seq);
+        cell->header.flags =
+            static_cast<uint8_t>((update.visible ? CURSOR_FLAG_VISIBLE : 0U) |
+                                 (update.shapeChanged ? CURSOR_FLAG_HAS_SHAPE : 0U));
+        cell->header.x = update.x;
+        cell->header.y = update.y;
+        cell->header.width = update.width;
+        cell->header.height = update.height;
+        cell->header.hotspotX = update.hotspotX;
+        cell->header.hotspotY = update.hotspotY;
+        cell->header.chunkIdx = static_cast<uint8_t>(idx);
+        cell->header.chunkTotal = static_cast<uint8_t>(chunkCount);
+        if (totalBytes > 0U) {
+            const size_t off = size_t{idx} * CursorPacket::MAX_SHAPE_CHUNK_BYTES;
+            const size_t len =
+                std::min<size_t>(totalBytes - off, CursorPacket::MAX_SHAPE_CHUNK_BYTES);
+            std::copy_n(update.rgbaShape.data() + off, len, cell->shapeBytes.data());
+            cell->shapeSize = static_cast<uint16_t>(len);
+        } else {
+            cell->shapeSize = 0U;
+        }
+        lane->cursor.publish();
+        pushed = true;
+    }
+    if (pushed && wake_.wake != nullptr) wake_.wake(wake_.target);
 }
 
 ScreenOverview ScreenService::restorePhysicalDisplays() {
+    if (!worker_.joinable()) {
+        std::string err;
+        (void)ports_.picture.restorePhysicalDisplays();
+        (void)topologyPort().restorePhysicalMonitors(err);
+        {
+            const std::lock_guard<TrackedMutex> lock(mutex_);
+            blankConfirm_.cancel();
+            physicalMonitorsBlanked_ = topologyPort().physicalMonitorsBlanked();
+        }
+        notifyChanged();
+        return overview();
+    }
+    uint64_t targetGen = 0U;
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        targetGen = restoreDisplaysDoneGen_ + 1U;
+    }
+    restoreDisplaysRequested_.store(true, std::memory_order_release);
+    wake_->notify();
+    {
+        std::unique_lock<TrackedMutex> lock(mutex_);
+        restoreDisplaysCv_.wait_for(
+            lock, 5s, [this, targetGen] { return restoreDisplaysDoneGen_ >= targetGen; });
+    }
+    return overview();
+}
+
+void ScreenService::restorePhysicalDisplaysAsync() noexcept {
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        blankConfirm_.cancel();
+    }
+    restoreDisplaysRequested_.store(true, std::memory_order_release);
+    wake_->notify();
+}
+
+void ScreenService::convergeRestoreDisplays() {
+    if (!restoreDisplaysRequested_.exchange(false, std::memory_order_acq_rel)) return;
     std::string err;
     const bool picRestored = onPort([this] { return ports_.picture.restorePhysicalDisplays(); });
     const bool topoRestored =
@@ -1000,14 +1254,15 @@ ScreenOverview ScreenService::restorePhysicalDisplays() {
         const std::lock_guard<TrackedMutex> lock(mutex_);
         blankConfirm_.cancel();
         physicalMonitorsBlanked_ = topologyPort().physicalMonitorsBlanked();
+        ++restoreDisplaysDoneGen_;
     }
+    restoreDisplaysCv_.notify_all();
     if (!picRestored || !topoRestored) {
         note(LogLevel::WARN, "Physical display restore reported an issue: " + err);
     } else {
         note(LogLevel::INFO, "Physical displays restored");
     }
     notifyChanged();
-    return overview();
 }
 
 ScreenOverview ScreenService::beginBlankMonitorsConfirmation() {
@@ -1063,6 +1318,73 @@ CastSearch ScreenService::castTargets(uint32_t askerIpv4) {
     wake_->notify();
     out.searching = !out.blocked;
     out.found = withoutAsker(std::move(out.found), askerIpv4);
+
+    // Enrich Cast targets with Native Dish TV deduplication metadata using live
+    // sessions + paired TV devices (never acquiring screen.state across sessions_).
+    const SessionService::ConnectionsSnapshot snap = sessions_.getConnectionsSnapshot();
+    const std::vector<PairedDevice> paired =
+        settings_.pairedDevices ? settings_.pairedDevices() : std::vector<PairedDevice>{};
+    const auto classifyCastTier = [](const std::string& model) -> std::string {
+        std::string lower = model;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (lower.find("google tv") != std::string::npos ||
+            lower.find("android tv") != std::string::npos ||
+            lower.find("shield") != std::string::npos ||
+            lower.find("bravia") != std::string::npos ||
+            lower.find("chromecast hd") != std::string::npos) {
+            return "android-tv";
+        }
+        if (lower.find("audio") != std::string::npos ||
+            lower.find("nest mini") != std::string::npos ||
+            lower.find("home mini") != std::string::npos) {
+            return "audio-only";
+        }
+        return "cast-os";
+    };
+
+    for (CastDevice& dev : out.found) {
+        dev.capabilityTier = classifyCastTier(dev.model);
+        dev.nativeDish.reset();
+        for (const SessionService::ConnectionSnapshot& conn : snap.connections) {
+            const std::optional<uint32_t> connIp = parseIpv4Nbo(conn.clientIP);
+            if (!connIp) continue;
+            if (std::find(dev.addresses.begin(), dev.addresses.end(), *connIp) ==
+                dev.addresses.end()) {
+                continue;
+            }
+            CastNativeMatch match;
+            match.deviceId = conn.deviceId;
+            match.name = conn.deviceName;
+            match.online = true;
+            for (const PairedDevice& pd : paired) {
+                if (pd.id == conn.deviceId) {
+                    match.platform = pd.platform;
+                    if (!pd.name.empty()) match.name = pd.name;
+                    break;
+                }
+            }
+            dev.nativeDish = std::move(match);
+            break;
+        }
+        if (!dev.nativeDish) {
+            for (const PairedDevice& pd : paired) {
+                const std::optional<uint32_t> lastIp = parseIpv4Nbo(pd.lastIP);
+                if (!lastIp) continue;
+                if (std::find(dev.addresses.begin(), dev.addresses.end(), *lastIp) ==
+                    dev.addresses.end()) {
+                    continue;
+                }
+                CastNativeMatch match;
+                match.deviceId = pd.id;
+                match.name = pd.name;
+                match.online = false;
+                match.platform = pd.platform;
+                dev.nativeDish = std::move(match);
+                break;
+            }
+        }
+    }
     return out;
 }
 
@@ -1101,6 +1423,7 @@ ScreenOverview ScreenService::overview() {
         return reason != decltype(reason){} ? reason : failure.load(std::memory_order_seq_cst);
     };
     const LaneTrouble now = trouble();
+    const std::string physDisplayId = configuredPhysicalDisplayId();
     const std::lock_guard<TrackedMutex> lock(mutex_);
     out.reason = lineReason(orFailure(pictureReason_, pictureFailure_), now);
     out.soundReason = lineReason(orFailure(soundReason_, soundFailure_), now);
@@ -1131,7 +1454,7 @@ ScreenOverview ScreenService::overview() {
     out.blankConfirmRemainingMs = blankConfirm_.remainingMs(nowMs);
     out.hdrMode = configuredHdrMode();
     out.hdr10Supported = hdr10Supported_;
-    out.physicalDisplayId = configuredPhysicalDisplayId();
+    out.physicalDisplayId = physDisplayId;
     out.displays = displays_;
     out.soundStrategyConfigured = soundDecision.configured;
     out.soundStrategyActive = soundDecision.active;
@@ -1198,7 +1521,10 @@ ScreenOverview ScreenService::overview() {
             }
             sender.framesSent = lane->status.framesSent.load(std::memory_order_relaxed);
             sender.bytesSent = lane->status.bytesSent.load(std::memory_order_relaxed);
+            sender.captureUs = lane->status.captureUs.load(std::memory_order_relaxed);
             sender.encodeUs = lane->status.encodeUs.load(std::memory_order_relaxed);
+            sender.hostQueueUs = lane->status.hostQueueUs.load(std::memory_order_relaxed);
+            sender.hdr10 = lane->status.hdr10.load(std::memory_order_relaxed);
             sender.sentFps = lane->status.sentFrames.inLastSecond(laneUs);
             sender.orderedFps = lane->status.orderedFps.load(std::memory_order_relaxed);
             sender.behind = lane->status.behind.load(std::memory_order_relaxed);
@@ -1208,6 +1534,7 @@ ScreenOverview ScreenService::overview() {
     }
     out.castDevices = castSearch_;
     if (Clock::now() - castFailedAt_ < waits_.castFailureStays) out.castFailure = castFailure_;
+    out.multiStream = registry_.adminSnapshot();
     return out;
 }
 
@@ -1272,6 +1599,28 @@ ScreenEffects ScreenService::endSessionLocked(const EndedSession& session, Sessi
     // it has now is that one's.
     if (known->second.grant > session.grant) return {};
     const DeviceRef ref = known->second.ref;
+
+    const EndReason regReason =
+        how == SessionEnding::Shutdown ? EndReason::Shutdown : EndReason::SessionClosed;
+    // End every Protocol v8 stream owned by this disconnecting/kicked/unpaired device and
+    // queue any virtual display leases whose refcount hit 0 for teardown on ScreenWorker.
+    std::vector<uint32_t> ownedV8Ids;
+    for (const StreamEntry& s : registry_.adminSnapshot().streams) {
+        if (s.ownerDevice == ref) ownedV8Ids.push_back(s.streamId);
+    }
+    const std::vector<DeleteStreamOutcome> endedV8 = registry_.endDeviceStreams(ref, regReason);
+    for (const uint32_t sid : ownedV8Ids) {
+        if (streams_.contains(sid)) {
+            lanes_.end(sid, regReason);
+            streams_.erase(sid);
+        }
+    }
+    for (const DeleteStreamOutcome& del : endedV8) {
+        if (del.releaseVirtualDisplay && del.releasedVirtualLeaseId != 0ULL) {
+            pendingVirtualLeaseReleases_.push_back(del.releasedVirtualLeaseId);
+        }
+    }
+
     switch (how) {
     case SessionEnding::Shutdown:
         return director_.sessionEnded(ref, EndReason::Shutdown);
@@ -1472,10 +1821,15 @@ void ScreenService::launchExternalApp(const std::string& appId) {
 
 bool ScreenService::startExternalMedia(const ExternalMediaRequest& req, IExternalMediaSink* sink) {
     if (sink == nullptr) return false;
+    const std::string physDisplayId = configuredPhysicalDisplayId();
     {
         const std::lock_guard<TrackedMutex> lock(mutex_);
         ++externalGen_;
         externalMedia_ = ActiveExternalMedia{req, sink};
+        (void)registry_.unregisterExternalPeer(GAMESTREAM_ATTACHMENT_ID, EndReason::Restarted);
+        (void)registry_.registerExternalPeer(GAMESTREAM_ATTACHMENT_ID, "gamestream",
+                                             "Moonlight / GameStream", physDisplayId, req.video,
+                                             req.audioChannels > 0U, nowUs());
         if (req.launchApp && !req.appId.empty() && req.appId != DESKTOP_APP_ID) {
             Job job;
             job.jobKind = Job::Kind::DirectorEffect;
@@ -1518,6 +1872,7 @@ void ScreenService::stopExternalMedia() {
         const std::lock_guard<TrackedMutex> lock(mutex_);
         ++externalGen_;
         externalMedia_.reset();
+        (void)registry_.unregisterExternalPeer(GAMESTREAM_ATTACHMENT_ID, EndReason::Stopped);
     }
     if (worker_.joinable()) {
         wake_->notify();
@@ -1526,6 +1881,349 @@ void ScreenService::stopExternalMedia() {
             lock, 2s, [this] { return !externalPictureActive_ && !externalSoundActive_; });
     }
     notifyChanged();
+}
+
+void ScreenService::setExternalStopCallback(std::function<void()> cb) {
+    const std::lock_guard<TrackedMutex> lock(mutex_);
+    externalStopCallback_ = std::move(cb);
+}
+
+CreateStreamOutcome ScreenService::createStreamV8(const ScreenCaller& caller, DeviceRole role,
+                                                  const CreateStreamRequest& req,
+                                                  StreamEntry* outStream, StreamSalt* outSalt,
+                                                  ViewerTag* outViewerTag, uint16_t* outPort) {
+    CreateStreamOutcome outcome;
+    std::string syncDeviceId;
+    bool syncInteractive = false;
+    bool syncGamepad = false;
+    uint32_t syncDisplayKey = 0U;
+    std::string startCastTarget;
+    bool startCastSound = true;
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        const DeviceRef ref = refOfLocked(caller.deviceId);
+        Device& dev = devices_[caller.deviceId];
+        dev.name = caller.name;
+        dev.pairingKey = caller.pairingKey;
+        dev.ipv4 = caller.ipv4;
+
+        CreateStreamRequest resolvedReq = req;
+        // Resolve optional "app" launch target (promoting from libraryApps_ if needed).
+        if (!resolvedReq.appId.empty()) {
+            std::optional<AppRef> appRef = apps_.find(resolvedReq.appId);
+            if (!appRef) {
+                const auto libIt =
+                    std::find_if(libraryApps_.begin(), libraryApps_.end(),
+                                 [&](const FoundApp& a) { return a.id == resolvedReq.appId; });
+                if (libIt != libraryApps_.end()) {
+                    pinnedAppId_ = libIt->id;
+                    std::vector<FoundApp> promoted;
+                    promoted.reserve(MAX_APPS);
+                    promoted.push_back(*libIt);
+                    for (const AppRef existing : apps_.shown()) {
+                        const FoundApp& e = apps_.entry(existing);
+                        if (e.id != libIt->id && e.id != DESKTOP_APP_ID) promoted.push_back(e);
+                    }
+                    (void)apps_.update(promoted, [this](AppRef a) { return director_.names(a); });
+                    (void)director_.setApps(apps_.presences(), apps_.revision());
+                    appRef = apps_.find(resolvedReq.appId);
+                }
+            }
+            if (!appRef) {
+                outcome.error = RegistryError::UnknownApp;
+                return outcome;
+            }
+            resolvedReq.app = appRef;
+        }
+
+        // Resolve optional Cast target ("cast:<id>").
+        if (!resolvedReq.castTarget.empty()) {
+            CastRef matched = 0U;
+            for (const auto& [cref, cdev] : castKnown_) {
+                if (cdev.target == resolvedReq.castTarget) {
+                    matched = cref;
+                    break;
+                }
+            }
+            if (matched == 0U) {
+                outcome.error = RegistryError::UnknownTarget;
+                return outcome;
+            }
+            resolvedReq.castRef = matched;
+            resolvedReq.transport = StreamTransport::CastWebRtc;
+        }
+
+        const uint32_t freshId = freshStreamIdLocked();
+        outcome = registry_.createStream(ref, caller.deviceId, caller.name, role, resolvedReq,
+                                         freshId, nowUs());
+        if (outcome.error == RegistryError::None) {
+            for (const uint32_t evicted : outcome.evictedStreams) {
+                lanes_.end(evicted, EndReason::TakenOver);
+                streams_.erase(evicted);
+            }
+            for (const uint64_t leaseId : outcome.releasedVirtualLeases) {
+                pendingVirtualLeaseReleases_.push_back(leaseId);
+            }
+            if (resolvedReq.app && *resolvedReq.app != DESKTOP_APP &&
+                !apps_.entry(*resolvedReq.app).running) {
+                Job job;
+                job.jobKind = Job::Kind::DirectorEffect;
+                job.kind = ScreenEffectKind::StartApp;
+                job.app = *resolvedReq.app;
+                job.appId = apps_.entry(*resolvedReq.app).id;
+                jobs_.push_back(std::move(job));
+            }
+            if (outcome.needsVirtualDisplayCreate) {
+                VirtualDisplayAcquireSpec vspec;
+                vspec.mode.width = resolvedReq.virtualWidth;
+                vspec.mode.height = resolvedReq.virtualHeight;
+                vspec.mode.virtualRefreshHz = resolvedReq.virtualRefreshHz;
+                vspec.mode.hdr10 = resolvedReq.virtualHdr10;
+                vspec.hdr10 = resolvedReq.virtualHdr10;
+                vspec.wideColor = resolvedReq.virtualHdr10;
+                vspec.clientIdentitySlot = deriveClientIdentitySlot("satellite", caller.deviceId);
+                vspec.label = caller.name;
+                pendingVirtualAcquires_.push_back(
+                    PendingVirtualAcquire{outcome.streamId, outcome.displaySourceId, vspec});
+            }
+            if (const StreamEntry* entry = registry_.findStream(outcome.streamId)) {
+                if (outStream != nullptr) *outStream = *entry;
+                syncDeviceId = caller.deviceId;
+                syncInteractive =
+                    entry->inputPolicy.allowPointer || entry->inputPolicy.allowKeyboard;
+                syncGamepad = entry->inputPolicy.allowGamepad;
+                syncDisplayKey = entry->displayKey;
+
+                if (entry->transport == StreamTransport::CastWebRtc && entry->castRef != 0U) {
+                    startCastTarget = resolvedReq.castTarget;
+                    startCastSound = entry->hasAudio;
+                } else if (entry->transport == StreamTransport::NativeUdp) {
+                    Stream st;
+                    st.device = ref;
+                    st.params = entry->params;
+                    st.quickSettings = entry->quickSettings;
+                    randombytes_buf(st.salt.data(), st.salt.size());
+                    st.viewerTag = viewerTag(entry->baseViewer.salt);
+                    if (outSalt != nullptr) *outSalt = st.salt;
+                    if (outViewerTag != nullptr) *outViewerTag = st.viewerTag;
+                    if (outPort != nullptr) *outPort = lanes_.port();
+
+                    LaneSetup setup;
+                    setup.streamId = entry->streamId;
+                    setup.cipher = entry->params.cipher;
+                    setup.hostToClient =
+                        deriveMediaKey(caller.pairingKey, st.salt, entry->baseViewer.salt,
+                                       MediaDirection::HostToClient, entry->streamId);
+                    setup.clientToHost =
+                        deriveMediaKey(caller.pairingKey, st.salt, entry->baseViewer.salt,
+                                       MediaDirection::ClientToHost, entry->streamId);
+                    setup.viewer = {caller.ipv4, entry->params.viewerPort};
+                    setup.wireless = entry->params.reportEveryFrames > 1U;
+                    setup.sound = entry->params.audioChannels != 0U;
+                    setup.silence = waits_.silence;
+                    (void)lanes_.open(setup);
+                    sodium_memzero(setup.hostToClient.data(), setup.hostToClient.size());
+                    sodium_memzero(setup.clientToHost.data(), setup.clientToHost.size());
+                    lanes_.setPictureRateTuning(
+                        entry->streamId, userCapBpsFor(entry->quickSettings.maxBitrateKbps),
+                        entry->quickSettings.pacingMode.value_or(PacingMode::Balanced));
+                    streams_[entry->streamId] = st;
+                }
+            }
+        }
+    }
+    if (outcome.error == RegistryError::None) {
+        if (!startCastTarget.empty()) {
+            (void)startCastAdmin(startCastTarget, startCastSound, cast::StreamOverlayMode::Intro);
+        }
+        if (!syncDeviceId.empty()) {
+            sessions_.setSessionInputPolicy(syncDeviceId, syncInteractive, syncGamepad,
+                                            syncDisplayKey);
+        }
+        sessions_.notifyScreenEpochMoved();
+        wake_->notify();
+        notifyChanged();
+    }
+    return outcome;
+}
+
+PatchStreamOutcome ScreenService::patchStreamV8(const std::string& callerDeviceId, DeviceRole role,
+                                                uint32_t streamId, const PatchStreamRequest& patch,
+                                                StreamEntry* outStream) {
+    PatchStreamOutcome outcome;
+    std::string syncDeviceId;
+    bool syncInteractive = false;
+    bool syncGamepad = false;
+    uint32_t syncDisplayKey = 0U;
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        const auto devIt = devices_.find(callerDeviceId);
+        const DeviceRef callerRef = devIt != devices_.end() ? devIt->second.ref : 0U;
+        outcome = registry_.patchStream(callerRef, role, streamId, patch);
+        if (outcome.error == RegistryError::None) {
+            if (const StreamEntry* entry = registry_.findStream(streamId)) {
+                if (outStream != nullptr) *outStream = *entry;
+                syncDeviceId = entry->ownerDeviceId;
+                syncInteractive =
+                    entry->inputPolicy.allowPointer || entry->inputPolicy.allowKeyboard;
+                syncGamepad = entry->inputPolicy.allowGamepad;
+                syncDisplayKey = entry->displayKey;
+                if (auto sit = streams_.find(streamId); sit != streams_.end()) {
+                    sit->second.params = entry->params;
+                    sit->second.quickSettings = entry->quickSettings;
+                    lanes_.setPictureRateTuning(
+                        streamId, userCapBpsFor(entry->quickSettings.maxBitrateKbps),
+                        entry->quickSettings.pacingMode.value_or(PacingMode::Balanced));
+                    lanes_.setSound(streamId, entry->hasAudio);
+                }
+            }
+        }
+    }
+    if (outcome.error == RegistryError::None) {
+        if (!syncDeviceId.empty()) {
+            sessions_.setSessionInputPolicy(syncDeviceId, syncInteractive, syncGamepad,
+                                            syncDisplayKey);
+        }
+        sessions_.notifyScreenEpochMoved();
+        wake_->notify();
+        notifyChanged();
+    }
+    return outcome;
+}
+
+DeleteStreamOutcome ScreenService::deleteStreamV8(const std::string& callerDeviceId,
+                                                  DeviceRole role, uint32_t streamId,
+                                                  bool /*stopApp*/) {
+    DeleteStreamOutcome outcome;
+    bool triggerExternalStop = false;
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        const auto devIt = devices_.find(callerDeviceId);
+        const DeviceRef callerRef =
+            callerDeviceId.empty() ? 0U : (devIt != devices_.end() ? devIt->second.ref : 0U);
+        CastRef castRefToStop = 0U;
+        if (const StreamEntry* existing = registry_.findStream(streamId)) {
+            castRefToStop = existing->castRef;
+        }
+        outcome = registry_.deleteStream(callerRef, role, streamId, EndReason::Stopped);
+        if (outcome.error == RegistryError::None) {
+            if (outcome.releaseVirtualDisplay && outcome.releasedVirtualLeaseId != 0ULL) {
+                pendingVirtualLeaseReleases_.push_back(outcome.releasedVirtualLeaseId);
+            }
+            if (outcome.transport == StreamTransport::GameStream ||
+                streamId == GAMESTREAM_ATTACHMENT_ID) {
+                triggerExternalStop = true;
+            } else if (outcome.transport == StreamTransport::CastWebRtc) {
+                if (castRefToStop != 0U) pendingCastStop_ = castRefToStop;
+            } else if (outcome.transport == StreamTransport::NativeUdp) {
+                lanes_.end(streamId, EndReason::Stopped);
+                streams_.erase(streamId);
+            }
+        }
+    }
+    if (outcome.error == RegistryError::None) {
+        if (triggerExternalStop) {
+            // Dispatch GameStream teardown onto ScreenWorker OFF screen.state (lock-law safe!).
+            stopExternalRequested_.store(true, std::memory_order_release);
+        }
+        sessions_.notifyScreenEpochMoved();
+        wake_->notify();
+        notifyChanged();
+    }
+    return outcome;
+}
+
+RegistryError ScreenService::setStreamInputPolicy(const std::string& callerDeviceId,
+                                                  DeviceRole role, uint32_t streamId,
+                                                  InputControlMode mode) {
+    RegistryError err = RegistryError::None;
+    std::string targetDeviceId;
+    bool interactive = false;
+    bool gamepad = false;
+    uint32_t displayKey = 0U;
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        const auto devIt = devices_.find(callerDeviceId);
+        const DeviceRef callerRef =
+            callerDeviceId.empty() ? 0U : (devIt != devices_.end() ? devIt->second.ref : 0U);
+        err = registry_.setInputPolicy(callerRef, role, streamId, mode);
+        if (err == RegistryError::None) {
+            if (const StreamEntry* entry = registry_.findStream(streamId)) {
+                targetDeviceId = entry->ownerDeviceId;
+                interactive = entry->inputPolicy.allowPointer || entry->inputPolicy.allowKeyboard;
+                gamepad = entry->inputPolicy.allowGamepad;
+                displayKey = entry->displayKey;
+            }
+        }
+    }
+    if (err == RegistryError::None) {
+        if (!targetDeviceId.empty()) {
+            sessions_.setSessionInputPolicy(targetDeviceId, interactive, gamepad, displayKey);
+        }
+        sessions_.notifyScreenEpochMoved();
+        notifyChanged();
+    }
+    return err;
+}
+
+RegistryError ScreenService::setPanicMuteGuests(DeviceRole role, bool muted) {
+    struct PolicyUpdate {
+        std::string deviceId;
+        bool interactive = false;
+        bool gamepad = false;
+        uint32_t displayKey = 0U;
+    };
+    std::vector<PolicyUpdate> updates;
+    RegistryError err = RegistryError::None;
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        err = registry_.setPanicMuteGuests(role, muted);
+        if (err == RegistryError::None) {
+            const StreamRegistrySnapshot snap = registry_.adminSnapshot();
+            for (const StreamEntry& s : snap.streams) {
+                if (s.ownerRole != DeviceRole::Guest || s.ownerDeviceId.empty()) continue;
+                updates.push_back(PolicyUpdate{
+                    s.ownerDeviceId,
+                    s.inputPolicy.allowPointer || s.inputPolicy.allowKeyboard,
+                    s.inputPolicy.allowGamepad,
+                    s.displayKey,
+                });
+            }
+        }
+    }
+    if (err == RegistryError::None) {
+        for (const PolicyUpdate& u : updates) {
+            sessions_.setSessionInputPolicy(u.deviceId, u.interactive, u.gamepad, u.displayKey);
+        }
+        sessions_.notifyScreenEpochMoved();
+        notifyChanged();
+    }
+    return err;
+}
+
+StreamRegistrySnapshot ScreenService::registrySnapshot(const std::string& callerDeviceId,
+                                                       DeviceRole role) {
+    const std::lock_guard<TrackedMutex> lock(mutex_);
+    const auto devIt = devices_.find(callerDeviceId);
+    const DeviceRef callerRef = devIt != devices_.end() ? devIt->second.ref : 0U;
+    return registry_.snapshotFor(callerRef, role);
+}
+
+StreamRegistrySnapshot ScreenService::adminRegistrySnapshot() {
+    const std::lock_guard<TrackedMutex> lock(mutex_);
+    return registry_.adminSnapshot();
+}
+
+void ScreenService::setSessionModeFromClient(SessionModeKind mode) {
+    // Lock-free on ThreadRole::Receive: ScreenWorker applies under screen.state.
+    uint8_t code = 1U;
+    if (mode == SessionModeKind::Game) {
+        code = 2U;
+    } else if (mode == SessionModeKind::Desktop) {
+        code = 3U;
+    }
+    clientSessionModeRequested_.store(code, std::memory_order_release);
+    wake_->notify();
 }
 
 void ScreenService::requestExternalKeyframe() noexcept {
@@ -1574,10 +2272,45 @@ void ScreenService::run() {
         if (needSupport || needConfig) refreshSupport();
         if (appsChanged_.exchange(false, std::memory_order_seq_cst)) refreshApps();
         tickBlankConfirm();
+        convergeRestoreDisplays();
+        if (const uint8_t reqMode =
+                clientSessionModeRequested_.exchange(0U, std::memory_order_acq_rel);
+            reqMode != 0U) {
+            const SessionModeKind nextMode =
+                reqMode == 2U ? SessionModeKind::Game
+                              : (reqMode == 3U ? SessionModeKind::Desktop : SessionModeKind::Auto);
+            bool moved = false;
+            {
+                const std::lock_guard<TrackedMutex> lock(mutex_);
+                if (sessionModeOverride_ != nextMode) {
+                    sessionModeOverride_ = nextMode;
+                    epoch_.move();
+                    moved = true;
+                }
+            }
+            if (moved) {
+                sessions_.notifyScreenEpochMoved();
+                notifyChanged();
+            }
+        }
+        if (stopExternalRequested_.exchange(false, std::memory_order_acq_rel)) {
+            std::function<void()> stopExt;
+            {
+                const std::lock_guard<TrackedMutex> lock(mutex_);
+                stopExt = externalStopCallback_;
+            }
+            if (stopExt) {
+                stopExt();
+            } else {
+                stopExternalMedia();
+            }
+        }
         change([this] { return director_.tick(nowUs()); });
         runJobs();
         convergeCastMedia();
+        convergeVirtualAcquires();
         convergePicture();
+        convergeVirtualReleases();
         convergeSound();
         convergeKeepAwake();
         convergeCast();
@@ -1587,7 +2320,13 @@ void ScreenService::run() {
         convergeLanes();
         answerConsent();
         answerCheck();
-        if (stopping && !lanes_.running()) return;
+        if (stopping && !lanes_.running()) {
+            detachMultiPictures();
+            encodePool_.get().shutdownAll();
+            convergeVirtualReleases();
+            detachSound();
+            return;
+        }
         wake_->wait(nextLook());
     }
 }
@@ -1618,7 +2357,10 @@ std::optional<ScreenService::Clock::time_point> ScreenService::nextLook() {
 ScreenService::HostSupport ScreenService::refreshSupport() {
     PictureSupport picture = onPort([this] { return ports_.picture.support(); });
     const SoundSupport sound = onPort([this] { return ports_.sound.support(); });
-    VirtualDisplayDriverInfo probedDriver = onPort([this] { return vdisplayPort().probeDriver(); });
+    VirtualDisplayDriverInfo probedDriver = onPort([this] {
+        if (ports_.virtualDisplayPool != nullptr) return ports_.virtualDisplayPool->probeDriver();
+        return vdisplayPort().probeDriver();
+    });
     std::vector<DisplayDescriptor> probedDisplays =
         onPort([this] { return topologyPort().listDisplays(); });
     const bool topoBlankSupported = topologyPort().supportsBlankingPhysical();
@@ -1703,6 +2445,15 @@ ScreenService::HostSupport ScreenService::refreshSupport() {
             }
         }
         const HostScreen directorHost = effectiveHostScreenForLocked(directorStrategy);
+        StreamRegistryConfig regCfg = registry_.config();
+        regCfg.virtualDisplayDriverAvailable = virtualDisplayDriver_.installed;
+        if (ports_.virtualDisplayPool != nullptr) {
+            regCfg.maxVirtualDisplays = ports_.virtualDisplayPool->maxDisplays();
+        }
+        registry_.setConfig(regCfg);
+        registry_.setHostScreen(hostScreen_);
+        registry_.setHostSoundAvailable(soundFault == MediaFault::None);
+        registry_.syncPhysicalDisplays(displays_);
         return director_.setHostScreen(directorHost, freshStreamIdLocked());
     });
     if (ready && activeCast_) {
@@ -1744,6 +2495,8 @@ void ScreenService::refreshApps() {
         desktop.sortTitle = "desktop";
         fullLib.insert(fullLib.begin(), std::move(desktop));
     }
+    const OnGameExit settingsOnGameExit =
+        settings_.onGameExit ? settings_.onGameExit() : OnGameExit::Stop;
     size_t leftOut = 0;
     change([&] {
         libraryApps_ = fullLib;
@@ -1758,7 +2511,7 @@ void ScreenService::refreshApps() {
                 if (libIt != libraryApps_.end()) found.insert(found.begin(), *libIt);
             }
         }
-        director_.setOnGameExit(configuredOnGameExit());
+        director_.setOnGameExit(onGameExitOverride_.value_or(settingsOnGameExit));
         if (waits_.launcherHandoffGrace.count() > 0) {
             director_.setExitGraceUs(static_cast<uint64_t>(waits_.launcherHandoffGrace.count()));
         }
@@ -1792,6 +2545,17 @@ void ScreenService::runJobs() {
             onPort([&] { ports_.cast.setOverlay(job.cast, job.overlay); });
             continue;
         }
+        if (job.jobKind == Job::Kind::PrepareCastApp && job.launchApp) {
+            onPort([&] { ports_.cast.prepareApp(job.cast, *job.launchApp); });
+            continue;
+        }
+        if (job.jobKind == Job::Kind::SendCastNotice) {
+            onPort([&] {
+                ports_.cast.sendNotice(job.cast, job.noticeKind, job.noticeText,
+                                       job.noticeDurationMs);
+            });
+            continue;
+        }
         switch (job.kind) {
         case ScreenEffectKind::StartApp: {
             const std::optional<int64_t> failed =
@@ -1819,12 +2583,15 @@ void ScreenService::runJobs() {
         case ScreenEffectKind::CancelAppStart:
             onPort([&] { ports_.apps.cancelStart(job.appId, job.force); });
             break;
-        case ScreenEffectKind::StartCast:
+        case ScreenEffectKind::StartCast: {
+            const bool hostSoundOk =
+                soundReason_.load(std::memory_order_seq_cst) == SoundReason::None;
             onPort([&] {
                 ports_.cast.startWith(job.cast, job.castPlay, job.sound, job.overlay,
-                                      job.captureStrategy);
+                                      job.captureStrategy, hostSoundOk, job.launchApp);
             });
             break;
+        }
         case ScreenEffectKind::SetCastSound:
             onPort([&] { ports_.cast.setSound(job.cast, job.sound); });
             break;
@@ -1978,8 +2745,9 @@ void ScreenService::handleCastOffer(CastRef device, const cast::OfferedStream& o
     answerConfig.cname = cname;
     answerConfig.videoSsrc = videoSsrc;
     answerConfig.audioSsrc = audioSsrc;
-    answerConfig.wantAudio =
-        offered.sound && soundReason_.load(std::memory_order_seq_cst) == SoundReason::None;
+    answerConfig.wantAudio = (offered.audioTrack || offered.sound) &&
+                             soundReason_.load(std::memory_order_seq_cst) == SoundReason::None;
+    answerConfig.enableDataChannel = true;
     answerConfig.port = lanes_.port();
     answerConfig.candidateIpv4s = {offered.ownAddress != 0 ? offered.ownAddress
                                                            : LOOPBACK_IPV4_NBO};
@@ -2013,6 +2781,8 @@ void ScreenService::handleCastOffer(CastRef device, const cast::OfferedStream& o
     laneSetup.videoExtensions = built->videoExtensions;
     laneSetup.audioExtensions = built->audioExtensions;
     laneSetup.cname = cname;
+    laneSetup.videoCname = cname + "-v";
+    laneSetup.audioCname = cname + "-a";
     laneSetup.ntpEpochAtStartUs = unixEpochNowUs();
     laneSetup.sound = offered.sound;
     laneSetup.videoStartSeq = static_cast<uint16_t>(randombytes_random() & 0xFFFFU);
@@ -2027,6 +2797,7 @@ void ScreenService::handleCastOffer(CastRef device, const cast::OfferedStream& o
 
     ActiveCastMedia active;
     active.device = device;
+    active.laneId = laneSetup.id;
     active.streamId = offered.offer.stream;
     active.display = offered.display;
     active.video = *video;
@@ -2034,6 +2805,7 @@ void ScreenService::handleCastOffer(CastRef device, const cast::OfferedStream& o
     active.audioPtimeMs = built->audioPtimeMs;
     active.audioInbandFec = built->audioInbandFec;
     active.soundWanted = offered.sound;
+    active.sctpEnabled = built->dataChannelAccepted;
     active.dtls = std::move(dtls);
     activeCast_ = std::move(active);
     lastCastFigures_.reset();
@@ -2043,11 +2815,26 @@ void ScreenService::handleCastOffer(CastRef device, const cast::OfferedStream& o
 
 void ScreenService::stepCastDtls() {
     if (!activeCast_ || !activeCast_->dtls) return;
-    CastLane* lane = lanes_.cast();
+    CastLane* lane = lanes_.findCast(activeCast_->laneId);
     if (lane == nullptr) {
         dropActiveCastMedia(false);
         return;
     }
+
+    const auto flushDtlsOut = [&]() {
+        bool sentAny = false;
+        std::array<uint8_t, net::DtlsTransport::MAX_DATAGRAM_BYTES> out{};
+        size_t n = 0;
+        while ((n = activeCast_->dtls->pollOutgoing(out)) > 0) {
+            DtlsDatagram* cell = lane->dtlsOutbound.claim();
+            if (cell == nullptr) break;
+            std::copy_n(out.begin(), n, cell->bytes.begin());
+            cell->size = static_cast<uint16_t>(n);
+            lane->dtlsOutbound.publish();
+            sentAny = true;
+        }
+        if (sentAny) lanes_.wakeSender();
+    };
 
     // 1. Feed any incoming DTLS datagrams from ScreenReceive.
     while (const DtlsDatagram* pkt = lane->dtlsInbound.front()) {
@@ -2068,18 +2855,7 @@ void ScreenService::stepCastDtls() {
     }
 
     // 3. Queue any outgoing DTLS flight packets onto ScreenSend.
-    bool sentAny = false;
-    std::array<uint8_t, net::DtlsTransport::MAX_DATAGRAM_BYTES> out{};
-    size_t n = 0;
-    while ((n = activeCast_->dtls->pollOutgoing(out)) > 0) {
-        DtlsDatagram* cell = lane->dtlsOutbound.claim();
-        if (cell == nullptr) break;
-        std::copy_n(out.begin(), n, cell->bytes.begin());
-        cell->size = static_cast<uint16_t>(n);
-        lane->dtlsOutbound.publish();
-        sentAny = true;
-    }
-    if (sentAny) lanes_.wakeSender();
+    flushDtlsOut();
 
     // 4. Transition to SRTP once DTLS completes, or report failure/close.
     const net::DtlsTransport::State st = activeCast_->dtls->state();
@@ -2109,10 +2885,81 @@ void ScreenService::stepCastDtls() {
         }
         {
             const std::lock_guard<TrackedMutex> lock(mutex_);
-            lanes_.installCastSrtp(std::move(sealer), std::move(opener));
+            lanes_.installCastSrtp(activeCast_->laneId, std::move(sealer), std::move(opener));
+        }
+        if (activeCast_->sctpEnabled && !activeCast_->sctp) {
+            cast::SctpConfig sctpCfg;
+            sctpCfg.localInitiateTag = randomNonZero32();
+            sctpCfg.localInitialTsn = randombytes_random();
+            randombytes_buf(sctpCfg.cookieSecret.data(), sctpCfg.cookieSecret.size());
+            activeCast_->sctp = std::make_unique<cast::SctpAssociation>(sctpCfg);
         }
         activeCast_->srtpReady = true;
-        return;
+    }
+
+    // 5. Pump WebRTC DataChannel ('meta' clock sync + per-frame drawMs/rtpTs telemetry)
+    // over DTLS application records once established.
+    if (activeCast_->srtpReady && activeCast_->sctp) {
+        const uint64_t nowUs = lane->clockUs(Clock::now());
+        std::array<uint8_t, cast::SCTP_MAX_DATAGRAM_BYTES> appBuf{};
+        size_t appLen = 0;
+        while ((appLen = activeCast_->dtls->readApplicationData(appBuf)) > 0) {
+            activeCast_->sctp->onInboundPacket(appBuf.data(), appLen, nowUs);
+        }
+
+        // Answer 'meta' clock-sync pings with sender wall-clock ms.
+        cast::SctpMessageMeta msgMeta{};
+        std::array<uint8_t, cast::SCTP_MAX_MESSAGE_BYTES> msgBuf{};
+        size_t msgLen = 0;
+        while (
+            activeCast_->sctp->pollInboundMessage(msgMeta, msgBuf.data(), msgBuf.size(), msgLen)) {
+            const cast::SctpDataChannel* ch =
+                activeCast_->sctp->findChannelByStream(msgMeta.streamId);
+            if (ch == nullptr || ch->labelView() != "meta" ||
+                msgMeta.ppid != cast::SCTP_PPID_STRING || msgLen == 0) {
+                continue;
+            }
+            const std::string_view payload(reinterpret_cast<const char*>(msgBuf.data()), msgLen);
+            const auto parsedMsg = Json::parse(payload, nullptr, false);
+            if (parsedMsg.is_object() && jsonStr(parsedMsg, "t") == "ping") {
+                JsonOut pong;
+                pong["t"] = "pong";
+                if (parsedMsg.contains("id")) pong["id"] = parsedMsg["id"];
+                if (parsedMsg.contains("t0")) pong["t0"] = parsedMsg["t0"];
+                pong["senderNowMs"] = unixEpochNowUs() / 1000ULL;
+                const std::string reply = pong.dump();
+                activeCast_->sctp->sendMessage(msgMeta.streamId, cast::SCTP_PPID_STRING,
+                                               reinterpret_cast<const uint8_t*>(reply.data()),
+                                               reply.size(), nowUs);
+            }
+        }
+
+        // Emit per-frame drawMs / rtpTs metadata whenever the 'meta' channel is open.
+        const cast::SctpDataChannel* metaCh = activeCast_->sctp->findChannelByLabel("meta");
+        while (const CastFrameMeta* fm = lane->frameMeta.front()) {
+            if (metaCh != nullptr && metaCh->open &&
+                activeCast_->sctp->state() == cast::SctpState::Established) {
+                JsonOut frameMsg;
+                frameMsg["t"] = "frame";
+                frameMsg["drawMs"] = fm->drawMs;
+                frameMsg["rtpTs"] = fm->rtpTimestamp;
+                const std::string line = frameMsg.dump();
+                activeCast_->sctp->sendMessage(metaCh->streamId, cast::SCTP_PPID_STRING,
+                                               reinterpret_cast<const uint8_t*>(line.data()),
+                                               line.size(), nowUs);
+            }
+            lane->frameMeta.release();
+        }
+
+        // Flush outbound SCTP packets through DTLS onto ScreenSend.
+        cast::SctpDatagram outPkt{};
+        while (activeCast_->sctp->pollOutboundPacket(nowUs, outPkt)) {
+            if (outPkt.length > 0) {
+                activeCast_->dtls->writeApplicationData(
+                    std::span<const uint8_t>(outPkt.data.data(), outPkt.length));
+            }
+        }
+        flushDtlsOut();
     }
 
     if (st == net::DtlsTransport::State::Failed || st == net::DtlsTransport::State::Closed ||
@@ -2125,6 +2972,18 @@ void ScreenService::stepCastDtls() {
 }
 
 void ScreenService::convergeCastMedia() {
+    std::optional<CastRef> castToStop;
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        if (pendingCastStop_) {
+            castToStop = pendingCastStop_;
+            pendingCastStop_.reset();
+        }
+    }
+    if (castToStop) {
+        onPort([&] { ports_.cast.stop(*castToStop, EndReason::Stopped); });
+        if (activeCast_ && activeCast_->device == *castToStop) { dropActiveCastMedia(true); }
+    }
     if (!castMediaBridge_) return;
     if (stopping_.load(std::memory_order_seq_cst)) {
         dropActiveCastMedia(true);
@@ -2151,9 +3010,90 @@ void ScreenService::convergeCastMedia() {
     stepCastDtls();
 }
 
+void ScreenService::convergeVirtualAcquires() {
+    std::vector<PendingVirtualAcquire> batch;
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        if (pendingVirtualAcquires_.empty()) return;
+        batch.swap(pendingVirtualAcquires_);
+    }
+    for (const PendingVirtualAcquire& req : batch) {
+        {
+            const std::lock_guard<TrackedMutex> lock(mutex_);
+            if (registry_.findStream(req.streamId) == nullptr) continue;
+        }
+        if (ports_.virtualDisplayPool == nullptr) {
+            const std::lock_guard<TrackedMutex> lock(mutex_);
+            (void)registry_.deleteStream(0U, DeviceRole::Admin, req.streamId,
+                                         EndReason::EncoderFailed);
+            lanes_.end(req.streamId, EndReason::EncoderFailed);
+            streams_.erase(req.streamId);
+            continue;
+        }
+        VirtualDisplayHandleInfo hinfo{};
+        std::string err;
+        const VirtualDisplayHandle handle =
+            onPort([&] { return ports_.virtualDisplayPool->acquire(req.spec, hinfo, err); });
+        if (handle == INVALID_VIRTUAL_DISPLAY_HANDLE) {
+            note(LogLevel::WARN, "Virtual display acquisition failed for stream " +
+                                     std::to_string(req.streamId) + ": " + err);
+            const std::lock_guard<TrackedMutex> lock(mutex_);
+            (void)registry_.deleteStream(0U, DeviceRole::Admin, req.streamId,
+                                         EndReason::EncoderFailed);
+            lanes_.end(req.streamId, EndReason::EncoderFailed);
+            streams_.erase(req.streamId);
+            continue;
+        }
+        bool stillAlive = false;
+        {
+            const std::lock_guard<TrackedMutex> lock(mutex_);
+            stillAlive = (registry_.findStream(req.streamId) != nullptr);
+            if (stillAlive) {
+                registry_.bindVirtualDisplayLease(req.displaySourceId, handle, hinfo.width,
+                                                  hinfo.height, hinfo.refreshHz, hinfo.hdr10);
+            }
+        }
+        if (!stillAlive) {
+            onPort([&] { ports_.virtualDisplayPool->release(handle); });
+            continue;
+        }
+        sessions_.notifyScreenEpochMoved();
+        notifyChanged();
+    }
+}
+
+void ScreenService::convergeVirtualReleases() {
+    std::vector<uint64_t> leases;
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        if (pendingVirtualLeaseReleases_.empty()) return;
+        leases.swap(pendingVirtualLeaseReleases_);
+    }
+    if (ports_.virtualDisplayPool == nullptr) return;
+    for (const uint64_t leaseId : leases) {
+        if (leaseId == 0ULL) continue;
+        onPort([&] { ports_.virtualDisplayPool->release(leaseId); });
+    }
+}
+
+void ScreenService::detachMultiPictures() {
+    if (multiPictures_.empty()) return;
+    auto& pool = encodePool_.get();
+    for (const auto& [sid, att] : multiPictures_) {
+        onPort([&] { pool.detachStream(sid); });
+    }
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        for (const auto& [sid, att] : multiPictures_) { lanes_.clearPicture(sid); }
+    }
+    multiPictures_.clear();
+}
+
 void ScreenService::detachPicture() {
     if (picture_.stream == 0) return;
     const bool wasExternal = (picture_.stream == GAMESTREAM_ATTACHMENT_ID);
+    ports_.picture.setCursorSink(nullptr);
+    cursorFanout_.setTarget(nullptr, {});
     onPort([this] { ports_.picture.stop(); });
     {
         const std::lock_guard<TrackedMutex> lock(mutex_);
@@ -2172,6 +3112,185 @@ void ScreenService::detachPicture() {
 }
 
 void ScreenService::convergePicture() {
+    const bool hasEncodePool = static_cast<bool>(ports_.encodePoolFactories.makeCaptureHub) &&
+                               static_cast<bool>(ports_.encodePoolFactories.makeEncodePipeline);
+    if (hasEncodePool) {
+        struct WantedMultiStream {
+            uint32_t streamId = 0U;
+            std::string displaySourceId;
+            DisplaySourceKind displayKind = DisplaySourceKind::Physical;
+            uint64_t virtualLeaseId = 0ULL;
+            StreamParams params{};
+            VideoParams video{};
+            ViewerDescriptor viewer{};
+            QuickSettings quickSettings{};
+            HdrMode hdrMode = HdrMode::Auto;
+            bool allocatingDisplay = false;
+            bool nonPrimaryAttach = false;
+        };
+        std::map<uint32_t, WantedMultiStream> wantedMulti;
+        const HdrMode ownerHdr = configuredHdrMode();
+        {
+            const std::lock_guard<TrackedMutex> lock(mutex_);
+            for (const auto& [id, stream] : streams_) {
+                if (!stream.params.video || lanes_.find(id) == nullptr) continue;
+                WantedMultiStream w;
+                w.streamId = id;
+                w.params = stream.params;
+                w.video = *stream.params.video;
+                w.quickSettings = stream.quickSettings;
+                w.hdrMode = (ownerHdr != HdrMode::Sdr && stream.quickSettings.hdr)
+                                ? *stream.quickSettings.hdr
+                                : ownerHdr;
+                if (const StreamEntry* entry = registry_.findStream(id)) {
+                    w.displaySourceId = entry->displaySourceId;
+                    w.displayKind = entry->displayKind;
+                    w.viewer = entry->baseViewer;
+                    w.allocatingDisplay = (entry->state == StreamLifecycleState::AllocatingDisplay);
+                    if (const DisplaySourceState* disp =
+                            registry_.findDisplay(entry->displaySourceId)) {
+                        w.virtualLeaseId = disp->virtualLeaseId;
+                        w.nonPrimaryAttach =
+                            (disp->kind == DisplaySourceKind::Physical && !disp->primary &&
+                             entry->displaySourceId != "primary");
+                    }
+                }
+                if (w.displaySourceId.empty()) w.displaySourceId = "primary";
+                wantedMulti.emplace(id, std::move(w));
+            }
+        }
+
+        // Preserve single-stream primary/legacy sessions on ports_.picture (WindowsPicturePort
+        // physical blanking, legacy DisplayStrategy::Auto, and satdisplay::RingReader). Engage
+        // EncodePipelinePool for 2+ concurrent streams, explicit v8 CreateVirtual streams,
+        // explicit non-primary Attach streams, or a sole survivor already running on the pool.
+        bool useMultiPool = wantedMulti.size() > 1U;
+        if (!useMultiPool && wantedMulti.size() == 1U) {
+            const auto& [onlySid, onlyW] = *wantedMulti.begin();
+            if (onlyW.displayKind == DisplaySourceKind::Virtual || onlyW.nonPrimaryAttach ||
+                multiPictures_.contains(onlySid)) {
+                useMultiPool = true;
+            }
+        }
+
+        if (!useMultiPool) {
+            detachMultiPictures();
+        } else {
+            auto& pool = encodePool_.get();
+            // Detach any multi-stream pipeline whose stream ended, or whose display/video profile
+            // changed.
+            for (auto it = multiPictures_.begin(); it != multiPictures_.end();) {
+                const auto wit = wantedMulti.find(it->first);
+                const bool keep = wit != wantedMulti.end() && !wit->second.allocatingDisplay &&
+                                  wit->second.displaySourceId == it->second.displaySourceId &&
+                                  wit->second.video == it->second.video;
+                if (!keep) {
+                    const uint32_t sid = it->first;
+                    onPort([&] { pool.detachStream(sid); });
+                    {
+                        const std::lock_guard<TrackedMutex> lock(mutex_);
+                        lanes_.clearPicture(sid);
+                    }
+                    it = multiPictures_.erase(it);
+                } else {
+                    const uint64_t capBps = userCapBpsFor(wit->second.quickSettings.maxBitrateKbps);
+                    if (capBps != it->second.capBps) {
+                        const SendLimits limits = limitsFor(
+                            wit->second.video, wit->second.params.reportEveryFrames,
+                            maxReferenceDistance_, wit->second.quickSettings.maxBitrateKbps,
+                            wit->second.quickSettings.pacingMode.value_or(PacingMode::Balanced));
+                        const uint64_t nextBps =
+                            limits.initialUserCapBps > 0ULL
+                                ? std::min(limits.bitrate.startBps, limits.initialUserCapBps)
+                                : limits.bitrate.startBps;
+                        pool.updateStreamBitrate(it->first, nextBps);
+                        it->second.capBps = capBps;
+                    }
+                    ++it;
+                }
+            }
+
+            // Attach every newly active native stream through EncodePipelinePool (zero-copy
+            // fan-out).
+            for (const auto& [sid, w] : wantedMulti) {
+                if (w.allocatingDisplay || multiPictures_.contains(sid)) continue;
+                // Ensure legacy single-stream picture_ is not holding a native stream
+                // simultaneously.
+                if (picture_.stream != 0U && picture_.stream != CAST_ATTACHMENT_ID &&
+                    picture_.stream != GAMESTREAM_ATTACHMENT_ID) {
+                    detachPicture();
+                }
+                const SendLimits limits =
+                    limitsFor(w.video, w.params.reportEveryFrames, maxReferenceDistance_,
+                              w.quickSettings.maxBitrateKbps,
+                              w.quickSettings.pacingMode.value_or(PacingMode::Balanced));
+                PictureLink* link = nullptr;
+                {
+                    const std::lock_guard<TrackedMutex> lock(mutex_);
+                    link = lanes_.setPicture(sid, poolWakePort_, limits);
+                }
+                if (link == nullptr) continue;
+                const uint64_t initialBps =
+                    limits.initialUserCapBps > 0ULL
+                        ? std::min(limits.bitrate.startBps, limits.initialUserCapBps)
+                        : limits.bitrate.startBps;
+                DisplayCaptureHubStart hubSpec;
+                hubSpec.sourceId = w.displaySourceId;
+                hubSpec.kind = w.displayKind;
+                hubSpec.virtualLeaseId = w.virtualLeaseId;
+                hubSpec.cursorChannel = w.video.cursorChannel;
+                if (w.displayKind == DisplaySourceKind::Virtual && w.virtualLeaseId != 0ULL &&
+                    ports_.virtualDisplayPool != nullptr) {
+                    if (const auto vinfo = onPort(
+                            [&] { return ports_.virtualDisplayPool->info(w.virtualLeaseId); })) {
+                        hubSpec.captureDisplayId = vinfo->displayId;
+                    }
+                }
+                EncodeProfileKey profileKey;
+                profileKey.displaySourceKey = displayKeyFromId(w.displaySourceId);
+                profileKey.codec = w.video.codec;
+                profileKey.width = w.video.width;
+                profileKey.height = w.video.height;
+                profileKey.fps = w.video.fps;
+                profileKey.hdr10 = w.video.hdr10;
+                profileKey.chroma = w.video.chroma;
+                profileKey.bitrateBucketMbps = quantizeBitrateBucketMbps(initialBps);
+
+                std::string attachErr;
+                const AttachedPipelineInfo attached = onPort([&] {
+                    return pool.attachStream(sid, hubSpec, profileKey, w.viewer, w.video,
+                                             initialBps, limits.maxFrameBytes, w.hdrMode, *link,
+                                             attachErr);
+                });
+                if (attached.pipelineId != 0U) {
+                    multiPictures_.emplace(
+                        sid,
+                        AttachedMultiPicture{sid, attached.pipelineId, w.displaySourceId, w.video,
+                                             userCapBpsFor(w.quickSettings.maxBitrateKbps), link,
+                                             Clock::now()});
+                    pictureWorks();
+                } else {
+                    {
+                        const std::lock_guard<TrackedMutex> lock(mutex_);
+                        lanes_.clearPicture(sid);
+                    }
+                    note(LogLevel::WARN, "EncodePipelinePool attach failed for stream " +
+                                             std::to_string(sid) + ": " + attachErr);
+                    // Fall back to legacy single-stream IPicturePort if this is the only stream.
+                    if (wantedMulti.size() == 1U && multiPictures_.empty()) { break; }
+                    failStream(sid, EndReason::EncoderFailed, attachErr);
+                }
+            }
+
+            // If EncodePipelinePool is actively serving all native streams, only run legacy
+            // ports_.picture below if Cast or GameStream needs it.
+            if (!multiPictures_.empty() && !(activeCast_ && activeCast_->srtpReady) &&
+                !externalMedia_) {
+                return;
+            }
+        }
+    }
+
     uint32_t wanted = 0;
     StreamParams params;
     VideoParams wantedVideo;
@@ -2182,6 +3301,7 @@ void ScreenService::convergePicture() {
     RefreshMultiplier wantedMult = configuredRefreshMultiplier();
     const bool wantedBlank = configuredBlankPhysicalMonitors();
     HdrMode wantedHdrMode = configuredHdrMode();
+    const HdrMode baseHdrMode = wantedHdrMode;
     const std::string wantedPhysicalDisplayId = configuredPhysicalDisplayId();
     uint64_t externalBitrateBps = 20'000'000;
     uint8_t externalSlot = 1U;
@@ -2193,6 +3313,10 @@ void ScreenService::convergePicture() {
         const std::lock_guard<TrackedMutex> lock(mutex_);
         for (const auto& [id, stream] : streams_) {
             if (!stream.params.video || lanes_.find(id) == nullptr) continue;
+            if (multiPictures_.contains(id)) continue;
+            if (const StreamEntry* entry = registry_.findStream(id)) {
+                if (entry->state == StreamLifecycleState::AllocatingDisplay) continue;
+            }
             wanted = id;
             params = stream.params;
             wantedVideo = *stream.params.video;
@@ -2202,7 +3326,7 @@ void ScreenService::convergePicture() {
                 wantedStrategy =
                     effectiveDisplayStrategyForLocked(stream.quickSettings.displayStrategy);
             }
-            if (configuredHdrMode() != HdrMode::Sdr && stream.quickSettings.hdr) {
+            if (baseHdrMode != HdrMode::Sdr && stream.quickSettings.hdr) {
                 wantedHdrMode = *stream.quickSettings.hdr;
             }
         }
@@ -2293,14 +3417,25 @@ void ScreenService::convergePicture() {
                                               maxReferenceDistance_, wantedQs.maxBitrateKbps,
                                               wantedQs.pacingMode.value_or(PacingMode::Balanced));
     PictureLink* link = nullptr;
+    ScreenLane* nativeCursorLane = nullptr;
     {
         const std::lock_guard<TrackedMutex> lock(mutex_);
         link = wanted == CAST_ATTACHMENT_ID ? lanes_.setCastPicture(ports_.picture, limits)
                                             : lanes_.setPicture(wanted, ports_.picture, limits);
+        if (wanted != CAST_ATTACHMENT_ID && wantedVideo.cursorChannel) {
+            nativeCursorLane = lanes_.find(wanted);
+        }
     }
     if (link == nullptr) {
         if (inPlaceReconfigure) detachPicture();
         return;
+    }
+    if (nativeCursorLane != nullptr) {
+        cursorFanout_.setTarget(nativeCursorLane, lanes_.senderWake());
+        ports_.picture.setCursorSink(&cursorFanout_);
+    } else {
+        ports_.picture.setCursorSink(nullptr);
+        cursorFanout_.setTarget(nullptr, {});
     }
     picture_ = {wanted,     wantedVideo, wantedStrategy,          wantedHdrMode, wantedMatchMode,
                 wantedMult, wantedBlank, wantedPhysicalDisplayId, link,          Clock::now()};
@@ -2337,14 +3472,22 @@ void ScreenService::convergePicture() {
 }
 
 void ScreenService::detachSound() {
-    if (soundStream_ == 0) return;
-    const bool wasExternal = (soundStream_ == GAMESTREAM_ATTACHMENT_ID);
-    onPort([this] { ports_.sound.stop(); });
+    if (!audioPortStarted_ && soundStream_ == 0U && audioSubscribers_.empty()) return;
+    const bool hadExternal = audioSubscribers_.contains(GAMESTREAM_ATTACHMENT_ID) ||
+                             (soundStream_ == GAMESTREAM_ATTACHMENT_ID);
+    if (audioPortStarted_) {
+        onPort([this] { ports_.sound.stop(); });
+        audioPortStarted_ = false;
+    }
+    audioHub_.clearSubscribers();
+    audioHub_.clearFailure();
+    audioSubscribers_.clear();
     soundFeed_.reset();
-    soundStream_ = 0;
-    soundPtimeMs_ = 5;
+    soundStream_ = 0U;
+    soundChannels_ = 0U;
+    soundPtimeMs_ = 5U;
     soundStrategyStarted_ = SoundStrategy::Auto;
-    if (wasExternal) {
+    if (hadExternal) {
         {
             const std::lock_guard<TrackedMutex> lock(mutex_);
             externalSoundActive_ = false;
@@ -2355,113 +3498,170 @@ void ScreenService::detachSound() {
 }
 
 void ScreenService::convergeSound() {
-    uint32_t wanted = 0;
-    uint8_t channels = 0;
-    uint32_t ptimeMs = 5;
-    bool inbandFec = false;
-    SoundRing* ring = nullptr;
-    uint64_t externalGen = 0U;
-    if (activeCast_ && activeCast_->srtpReady && activeCast_->hasAudio &&
-        activeCast_->soundWanted &&
-        soundReason_.load(std::memory_order_seq_cst) == SoundReason::None &&
-        soundFailure_.load(std::memory_order_seq_cst) == SoundReason::None) {
-        const std::lock_guard<TrackedMutex> lock(mutex_);
-        if (CastLane* cast = lanes_.cast()) {
-            wanted = CAST_ATTACHMENT_ID;
-            channels = 2;
-            ptimeMs = activeCast_->audioPtimeMs;
-            inbandFec = activeCast_->audioInbandFec;
-            ring = &cast->sound;
-        }
-    }
+    struct WantedAudioSub {
+        uint8_t channels = 2U;
+        uint32_t ptimeMs = 5U;
+        bool inbandFec = false;
+        bool isExternal = false;
+        uint64_t externalGen = 0U;
+        SoundRing* ring = nullptr;
+    };
+
+    std::map<uint32_t, WantedAudioSub> wantedSubs;
     std::optional<SoundStrategy> wantedSoundPref;
-    if (wanted == 0) {
+    const bool soundHealthy = soundReason_.load(std::memory_order_seq_cst) == SoundReason::None &&
+                              soundFailure_.load(std::memory_order_seq_cst) == SoundReason::None;
+
+    if (soundHealthy && !stopping_.load(std::memory_order_seq_cst)) {
         const std::lock_guard<TrackedMutex> lock(mutex_);
+        if (activeCast_ && activeCast_->srtpReady && activeCast_->hasAudio &&
+            activeCast_->soundWanted) {
+            if (CastLane* cast = lanes_.cast()) {
+                wantedSubs.emplace(CAST_ATTACHMENT_ID, WantedAudioSub{2U, activeCast_->audioPtimeMs,
+                                                                      activeCast_->audioInbandFec,
+                                                                      false, 0U, &cast->sound});
+            }
+        }
         for (const auto& [id, stream] : streams_) {
             ScreenLane* lane = lanes_.find(id);
-            if (stream.params.audioChannels == 0 || lane == nullptr) continue;
-            wanted = id;
-            channels = stream.params.audioChannels;
-            ptimeMs = 5;
-            inbandFec = false;
-            ring = &lane->sound;
-            wantedSoundPref = stream.quickSettings.soundStrategy;
+            if (stream.params.audioChannels == 0U || lane == nullptr) continue;
+            if (const StreamEntry* entry = registry_.findStream(id)) {
+                if (entry->audioRoute == AudioRouteMode::Off ||
+                    entry->audioRoute == AudioRouteMode::PcOnly) {
+                    continue;
+                }
+            }
+            wantedSubs.emplace(id, WantedAudioSub{stream.params.audioChannels, 5U, false, false, 0U,
+                                                  &lane->sound});
+            if (!wantedSoundPref && stream.quickSettings.soundStrategy) {
+                wantedSoundPref = stream.quickSettings.soundStrategy;
+            }
         }
-        if (wanted == 0 && externalMedia_ && externalMedia_->req.audioChannels > 0 &&
-            !stopping_.load(std::memory_order_seq_cst) &&
-            soundReason_.load(std::memory_order_seq_cst) == SoundReason::None &&
-            soundFailure_.load(std::memory_order_seq_cst) == SoundReason::None) {
-            wanted = GAMESTREAM_ATTACHMENT_ID;
-            channels = externalMedia_->req.audioChannels;
-            ptimeMs = 5;
-            externalGen = externalGen_;
+        if (externalMedia_ && externalMedia_->req.audioChannels > 0U &&
+            externalMedia_->sink != nullptr) {
+            wantedSubs.emplace(GAMESTREAM_ATTACHMENT_ID,
+                               WantedAudioSub{externalMedia_->req.audioChannels, 5U, false, true,
+                                              externalGen_, nullptr});
         }
     }
+
+    if (wantedSubs.empty()) {
+        detachSound();
+        return;
+    }
+
     SoundStrategy wantedSoundStrategy = configuredSoundStrategy();
-    if (wanted != 0 && wanted != CAST_ATTACHMENT_ID && wanted != GAMESTREAM_ATTACHMENT_ID) {
+    if (wantedSoundPref) {
         const std::lock_guard<TrackedMutex> lock(mutex_);
         wantedSoundStrategy = effectiveSoundStrategyForLocked(wantedSoundPref);
     }
-    const bool sameExternalSoundGen =
-        (wanted != GAMESTREAM_ATTACHMENT_ID || externalSoundGen_ == externalGen);
-    if (wanted == soundStream_ && channels == soundChannels_ && ptimeMs == soundPtimeMs_ &&
-        wantedSoundStrategy == soundStrategyStarted_ && sameExternalSoundGen) {
-        return;
+
+    uint8_t maxChannels = 2U;
+    for (const auto& [sid, sub] : wantedSubs) { maxChannels = std::max(maxChannels, sub.channels); }
+
+    // Remove departed or reconfigured subscribers from AudioCaptureHub without stopping capture.
+    bool externalRemoved = false;
+    for (auto it = audioSubscribers_.begin(); it != audioSubscribers_.end();) {
+        const auto wit = wantedSubs.find(it->first);
+        const bool same = wit != wantedSubs.end() && wit->second.channels == it->second.channels &&
+                          wit->second.ptimeMs == it->second.ptimeMs &&
+                          wit->second.inbandFec == it->second.inbandFec &&
+                          wit->second.isExternal == it->second.isExternal &&
+                          wit->second.externalGen == it->second.externalGen;
+        if (!same) {
+            if (it->first == GAMESTREAM_ATTACHMENT_ID) externalRemoved = true;
+            audioHub_.removeSubscriber(it->first);
+            it = audioSubscribers_.erase(it);
+        } else {
+            ++it;
+        }
     }
-    detachSound();
-    soundChannels_ = channels;
-    soundPtimeMs_ = ptimeMs;
-    soundStrategyStarted_ = wantedSoundStrategy;
-    if (wanted == 0) return;
-    if (wanted == GAMESTREAM_ATTACHMENT_ID) {
+    if (externalRemoved && !wantedSubs.contains(GAMESTREAM_ATTACHMENT_ID)) {
         {
             const std::lock_guard<TrackedMutex> lock(mutex_);
-            if (!externalMedia_ || externalGen_ != externalGen || externalMedia_->sink == nullptr) {
-                soundChannels_ = 0;
-                return;
-            }
-            externalSoundSink_.reset(externalMedia_->sink, channels);
-            externalSoundActive_ = true;
-            externalSoundGen_ = externalGen;
+            externalSoundActive_ = false;
+            externalSoundGen_ = 0U;
         }
-        soundStream_ = wanted;
-        const SoundStart soundWhat{wantedSoundStrategy};
-        const SoundStartResult started =
-            onPort([&] { return ports_.sound.start(soundWhat, externalSoundSink_); });
-        if (!started.started) {
-            soundStream_ = 0;
-            soundChannels_ = 0;
+        externalStopCv_.notify_all();
+    }
+
+    // Add newly active subscribers to AudioCaptureHub (supporting simultaneous Native + Cast +
+    // GameStream with per-subscriber 2.0/5.1/7.1 Opus encoding & BS.775 downmix).
+    for (const auto& [sid, sub] : wantedSubs) {
+        if (audioSubscribers_.contains(sid)) continue;
+        if (sub.isExternal) {
+            bool staleExternal = false;
             {
                 const std::lock_guard<TrackedMutex> lock(mutex_);
-                externalSoundActive_ = false;
-                externalSoundGen_ = 0U;
+                if (!externalMedia_ || externalGen_ != sub.externalGen ||
+                    externalMedia_->sink == nullptr) {
+                    staleExternal = true;
+                } else {
+                    externalSoundSink_.reset(externalMedia_->sink, sub.channels);
+                    externalSoundActive_ = true;
+                    externalSoundGen_ = sub.externalGen;
+                }
             }
-            externalStopCv_.notify_all();
-            failSound(started.reason, started.code, started.detail);
+            if (staleExternal) continue;
+            if (audioHub_.addSubscriber(
+                    std::make_unique<AudioHubSubscriber>(sid, externalSoundSink_, sub.channels))) {
+                audioSubscribers_.emplace(
+                    sid, ActiveAudioSub{sub.channels, sub.ptimeMs, false, true, sub.externalGen});
+            }
+            continue;
         }
+        if (sub.ring == nullptr) continue;
+        std::optional<PcSoundEncoder> encoder =
+            PcSoundEncoder::create(sub.channels, sub.ptimeMs, sub.inbandFec);
+        if (!encoder) {
+            failSound(SoundReason::CaptureFailed, 0, "the encoder could not be made");
+            return;
+        }
+        if (audioHub_.addSubscriber(std::make_unique<AudioHubSubscriber>(
+                sid, std::move(*encoder), *sub.ring, lanes_.senderWake(), sub.ptimeMs,
+                sub.channels))) {
+            audioSubscribers_.emplace(
+                sid, ActiveAudioSub{sub.channels, sub.ptimeMs, sub.inbandFec, false, 0U});
+        }
+    }
+
+    if (audioSubscribers_.empty()) {
+        detachSound();
         return;
     }
-    if (ring == nullptr) return;
-    // The lane is this thread's to forget, so the ring stays while the feed fills it.
-    soundStream_ = wanted;
-    std::optional<PcSoundEncoder> encoder = PcSoundEncoder::create(channels, ptimeMs, inbandFec);
-    if (!encoder) {
-        return failSound(SoundReason::CaptureFailed, 0, "the encoder could not be made");
+
+    soundStream_ = audioSubscribers_.begin()->first;
+    const bool needPortRestart = !audioPortStarted_ ||
+                                 wantedSoundStrategy != soundStrategyStarted_ ||
+                                 maxChannels != soundChannels_;
+    if (!needPortRestart) return;
+
+    if (audioPortStarted_) {
+        onPort([this] { ports_.sound.stop(); });
+        audioPortStarted_ = false;
     }
-    soundFeed_ =
-        std::make_unique<PcSoundFeed>(std::move(*encoder), *ring, lanes_.senderWake(), ptimeMs);
-    const SoundStart soundWhat{wantedSoundStrategy};
+    audioHub_.clearFailure();
+    soundChannels_ = maxChannels;
+    soundPtimeMs_ = wantedSubs.begin()->second.ptimeMs;
+    soundStrategyStarted_ = wantedSoundStrategy;
+
+    SoundStart soundWhat;
+    soundWhat.strategy = wantedSoundStrategy;
+    soundWhat.requestedChannels = maxChannels;
     const SoundStartResult started =
-        onPort([&] { return ports_.sound.start(soundWhat, *soundFeed_); });
-    if (!started.started) failSound(started.reason, started.code, started.detail);
+        onPort([&] { return ports_.sound.start(soundWhat, audioHub_); });
+    if (!started.started) {
+        detachSound();
+        failSound(started.reason, started.code, started.detail);
+        return;
+    }
+    audioPortStarted_ = true;
 }
 
 // A picture goes on without its sound; a stream that is only sound has nothing left. The
 // next write that asks for the sound tries again.
 void ScreenService::failSound(SoundReason reason, int64_t code, const std::string& detail) {
-    soundFeed_.reset();
-    soundStream_ = 0;
-    soundChannels_ = 0;
+    detachSound();
     note(LogLevel::WARN, "The PC's sound stopped (" + std::to_string(code) + ")");
     takeSoundAway(reason, detail);
 }
@@ -2487,7 +3687,7 @@ void ScreenService::giveSoundBack() {
 }
 
 void ScreenService::convergeKeepAwake() {
-    bool shown = picture_.stream != 0;
+    bool shown = picture_.stream != 0 || !multiPictures_.empty();
     {
         const std::lock_guard<TrackedMutex> lock(mutex_);
         shown = shown || director_.view(0).video == Where::Cast;
@@ -2549,15 +3749,25 @@ void ScreenService::collectClosed() {
         }
     }
     for (const ScreenLanes::Closed& lane : unasked) {
-        change([&] { return director_.streamFailed(lane.streamId, lane.reason); });
+        change([&] {
+            const DeleteStreamOutcome del =
+                registry_.deleteStream(0U, DeviceRole::Admin, lane.streamId, lane.reason);
+            if (del.releaseVirtualDisplay && del.releasedVirtualLeaseId != 0ULL) {
+                pendingVirtualLeaseReleases_.push_back(del.releasedVirtualLeaseId);
+            }
+            streams_.erase(lane.streamId);
+            return director_.streamFailed(lane.streamId, lane.reason);
+        });
     }
     if (!unasked.empty()) {
         convergePicture();
+        convergeVirtualReleases();
         convergeSound();
     }
     const std::lock_guard<TrackedMutex> lock(mutex_);
     for (const ScreenLanes::Closed& lane : closed) {
-        if (lane.streamId != picture_.stream && lane.streamId != soundStream_) {
+        if (lane.streamId != picture_.stream && !multiPictures_.contains(lane.streamId) &&
+            !audioSubscribers_.contains(lane.streamId) && lane.streamId != soundStream_) {
             lanes_.forget(lane.streamId);
         }
     }
@@ -2595,7 +3805,18 @@ void ScreenService::pictureWorks() {
 
 void ScreenService::failStream(uint32_t stream, EndReason reason, const std::string& why) {
     note(LogLevel::ERR, "Stream " + std::to_string(stream) + ": " + why);
-    change([&] { return director_.streamFailed(stream, reason); });
+    change([&] {
+        const DeleteStreamOutcome del =
+            registry_.deleteStream(0U, DeviceRole::Admin, stream, reason);
+        if (del.releaseVirtualDisplay && del.releasedVirtualLeaseId != 0ULL) {
+            pendingVirtualLeaseReleases_.push_back(del.releasedVirtualLeaseId);
+        }
+        if (streams_.contains(stream)) {
+            lanes_.end(stream, reason);
+            streams_.erase(stream);
+        }
+        return director_.streamFailed(stream, reason);
+    });
     // What broke may be gone for good: ask again what can be done.
     supportChanged_.store(true, std::memory_order_seq_cst);
     wake_->notify();
@@ -2661,6 +3882,25 @@ void ScreenService::watchSender() {
 }
 
 void ScreenService::watchPicture() {
+    if (!multiPictures_.empty()) {
+        std::vector<std::tuple<uint32_t, PictureStage, std::string>> broken;
+        for (const auto& [sid, att] : multiPictures_) {
+            if (att.link == nullptr) continue;
+            if (const std::optional<PictureLink::Failure> failure = att.link->failure()) {
+                broken.emplace_back(
+                    sid, failure->stage,
+                    failure->unusable
+                        ? std::string("the encoder gave hardly a frame that can be sent")
+                        : std::string("the ") + stageName(failure->stage) + " stopped by itself (" +
+                              std::to_string(failure->code) + ")");
+            }
+        }
+        for (const auto& [sid, stage, why] : broken) { failStream(sid, reasonFor(stage), why); }
+        if (!broken.empty()) {
+            convergePicture();
+            convergeVirtualReleases();
+        }
+    }
     if (picture_.stream == 0) return;
     if (picture_.stream == GAMESTREAM_ATTACHMENT_ID) {
         if (externalPictureSink_.failed()) {
@@ -2701,17 +3941,24 @@ void ScreenService::watchPicture() {
 }
 
 void ScreenService::watchSound() {
-    if (soundStream_ == GAMESTREAM_ATTACHMENT_ID) {
-        if (externalSoundSink_.failed()) {
+    if (audioSubscribers_.contains(GAMESTREAM_ATTACHMENT_ID) && externalSoundSink_.failed()) {
+        audioHub_.removeSubscriber(GAMESTREAM_ATTACHMENT_ID);
+        audioSubscribers_.erase(GAMESTREAM_ATTACHMENT_ID);
+        {
+            const std::lock_guard<TrackedMutex> lock(mutex_);
+            externalSoundActive_ = false;
+            externalSoundGen_ = 0U;
+        }
+        externalStopCv_.notify_all();
+        if (audioSubscribers_.empty()) {
             detachSound();
             takeSoundAway(SoundReason::CaptureFailed, "the capture stopped by itself");
         }
         return;
     }
-    if (!soundFeed_) return;
-    const std::optional<int64_t> failure = soundFeed_->failure();
+    if (!audioPortStarted_) return;
+    const std::optional<int64_t> failure = audioHub_.lastFailure();
     if (!failure) return;
-    onPort([this] { ports_.sound.stop(); });
     failSound(SoundReason::CaptureFailed, *failure, "the capture stopped by itself");
 }
 
@@ -2767,7 +4014,7 @@ ScreenCheck ScreenService::runCheck() {
     }
     out.encoder = host.picture.encoderName;
     out.softwareEncoder = host.picture.softwareEncoder;
-    if (picture_.stream != 0) {
+    if (picture_.stream != 0 || !multiPictures_.empty()) {
         checkLivePicture(host.picture, out);
     } else {
         checkPicture(host.picture, out);
@@ -2863,6 +4110,32 @@ uint32_t ScreenService::runPicture(PictureLink& link, const VideoParams& video,
 
 // What a device is being shown proves it, and is left alone.
 void ScreenService::checkLivePicture(const PictureSupport& support, ScreenCheck& out) {
+    if (picture_.stream == 0 && !multiPictures_.empty()) {
+        const AttachedMultiPicture& live = multiPictures_.begin()->second;
+        out.codec = live.video.codec;
+        const auto endsAt = Clock::now() + CHECK_RUNS_FOR;
+        while (out.frames == 0 && Clock::now() < endsAt && live.link != nullptr &&
+               !live.link->failure()) {
+            {
+                const std::lock_guard<TrackedMutex> lock(mutex_);
+                if (const ScreenLane* lane = lanes_.find(live.stream)) {
+                    out.frames = static_cast<uint32_t>(
+                        lane->status.framesSent.load(std::memory_order_relaxed));
+                    out.meanEncodeUs = lane->status.encodeUs.load(std::memory_order_relaxed);
+                }
+            }
+            if (out.frames == 0) wake_->wait(Clock::now() + LIVE_LOOK_EVERY);
+        }
+        if (live.link != nullptr) {
+            if (const std::optional<PictureBreak> broke = whatBroke(*live.link, out.frames)) {
+                out.meanEncodeUs.reset();
+                return failPictureCheck(*broke, support, out);
+            }
+        }
+        out.captured = support.screen;
+        pictureWorks();
+        return;
+    }
     out.codec = picture_.video.codec;
     if (picture_.stream == GAMESTREAM_ATTACHMENT_ID) {
         const auto endsAt = Clock::now() + CHECK_RUNS_FOR;
@@ -2920,6 +4193,18 @@ void ScreenService::checkSound(const SoundSupport& support, ScreenCheck& out) {
     const auto failed = [&](SoundReason why, const std::string& words, int64_t code) {
         out.fail(CheckStep::Sound, reasonName(why), words, code);
     };
+    // SAT-P0-4: never stop or restart ports_.sound while ANY stream (native, Cast,
+    // AudioCaptureHub subscriber, or GameStream external audio) is actively capturing.
+    if (audioPortStarted_ && audioHub_.hasActiveSubscribers()) {
+        if (audioSubscribers_.contains(GAMESTREAM_ATTACHMENT_ID) && externalSoundSink_.failed()) {
+            return failed(SoundReason::CaptureFailed, "it stopped by itself", 0);
+        }
+        if (const std::optional<int64_t> code = audioHub_.lastFailure()) {
+            return failed(SoundReason::CaptureFailed, "it stopped by itself", *code);
+        }
+        out.heard = true;
+        return;
+    }
     if (soundFeed_) { // a device is being played it, which is left alone too
         const std::optional<int64_t> code = soundFeed_->failure();
         if (code) return failed(SoundReason::CaptureFailed, "it stopped by itself", *code);

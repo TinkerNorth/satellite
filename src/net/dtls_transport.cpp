@@ -216,6 +216,28 @@ size_t DtlsTransport::pollOutgoing(std::span<uint8_t> out) noexcept {
     return n;
 }
 
+size_t DtlsTransport::readApplicationData(std::span<uint8_t> out) noexcept {
+    if (inboundAppData_.empty()) return 0;
+    const std::vector<uint8_t>& front = inboundAppData_.front();
+    if (out.size() < front.size()) return 0;
+    std::copy(front.begin(), front.end(), out.begin());
+    const size_t n = front.size();
+    inboundAppData_.pop_front();
+    return n;
+}
+
+bool DtlsTransport::writeApplicationData(std::span<const uint8_t> data) {
+    if (state_ != State::Established || !ssl_ || data.empty()) return false;
+    ERR_clear_error();
+    const int rc = SSL_write(ssl_.get(), data.data(), static_cast<int>(data.size()));
+    drainWbio();
+    if (rc > 0) return true;
+    const int err = SSL_get_error(ssl_.get(), rc);
+    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) return false;
+    fail();
+    return false;
+}
+
 void DtlsTransport::step() {
     if (state_ == State::Handshaking) {
         ERR_clear_error();
@@ -232,13 +254,20 @@ void DtlsTransport::step() {
     }
 
     if (state_ == State::Established) {
-        // Process any post-handshake DTLS alerts (close_notify or fatal alert).
-        std::array<uint8_t, 256> sink{};
+        // Read decrypted DTLS application data (SCTP for WebRTC DataChannel)
+        // and process any post-handshake DTLS alerts (close_notify / fatal).
+        constexpr size_t MAX_QUEUED_APP_DATAGRAMS = 64U;
+        std::array<uint8_t, 2048> buf{};
         while (true) {
             ERR_clear_error();
-            const int rc = SSL_read(ssl_.get(), sink.data(), static_cast<int>(sink.size()));
+            const int rc = SSL_read(ssl_.get(), buf.data(), static_cast<int>(buf.size()));
             drainWbio();
-            if (rc > 0) continue;
+            if (rc > 0) {
+                if (inboundAppData_.size() < MAX_QUEUED_APP_DATAGRAMS) {
+                    inboundAppData_.emplace_back(buf.begin(), buf.begin() + rc);
+                }
+                continue;
+            }
             const int err = SSL_get_error(ssl_.get(), rc);
             if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) return;
             if (err == SSL_ERROR_ZERO_RETURN ||

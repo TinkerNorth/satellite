@@ -39,7 +39,8 @@ uint32_t padStampWord(const Controller& ctrl) { return ctrl.active ? ctrl.pointe
 uint32_t sessionWord(const Connection& conn) {
     return hotSessionWord(conn.epoch, conn.mouseControlGranted,
                           conn.protocolVersion >= PROTOCOL_VERSION_POINTER_V5, conn.screen.granted,
-                          conn.keyboardControlGranted, conn.clipboardGranted);
+                          conn.keyboardControlGranted, conn.clipboardGranted, conn.inputInteractive,
+                          conn.inputGamepad);
 }
 
 uint32_t packMotors(const RumbleReport& report) {
@@ -273,7 +274,11 @@ void SessionService::setKeyboardPolicy(BoolPolicyFn fn) noexcept {
 
 void SessionService::setAllowKeyboardControl(bool allow) noexcept {
     allowKeyboardControl_.store(allow, std::memory_order_release);
-    if (!allow) backend_.releaseAllKeys();
+    if (!allow) {
+        PointerCommand cmd;
+        cmd.kind = PointerCommand::Kind::ReleaseAllKeys;
+        pointer_.post(cmd);
+    }
 }
 
 bool SessionService::isKeyboardControlAllowed() const noexcept {
@@ -292,6 +297,26 @@ void SessionService::setAllowClipboardSync(bool allow) noexcept {
 bool SessionService::isClipboardSyncAllowed() const noexcept {
     const BoolPolicyFn fn = clipboardPolicy_.load(std::memory_order_acquire);
     return fn != nullptr ? fn() : allowClipboardSync_.load(std::memory_order_acquire);
+}
+
+void SessionService::setSessionInputPolicy(const std::string& deviceId, bool interactive,
+                                           bool gamepad, uint32_t displayKey) {
+    std::lock_guard<TrackedMutex> lk(mtx_);
+    for (auto& [tok, conn] : connections_) {
+        (void)tok;
+        if (conn.deviceId != deviceId) continue;
+        const bool lostInteractive = conn.inputInteractive && !interactive;
+        conn.inputInteractive = interactive;
+        conn.inputGamepad = gamepad;
+        conn.activeDisplayKey = displayKey;
+        if (conn.hot != nullptr) {
+            ConnectionWrite write(conn, rx_, hot_);
+            conn.hot->session.store(sessionWord(conn), std::memory_order_relaxed);
+            conn.hot->activeDisplayKey.store(displayKey, std::memory_order_relaxed);
+        }
+        if (lostInteractive) releaseSessionPointerLocked(conn);
+        break;
+    }
 }
 
 void SessionService::setSessionModeCallback(SessionModeCallback cb) {
@@ -2018,7 +2043,8 @@ bool SessionService::handleTouchpadData(uint32_t token, uint8_t ctrlIdx,
         // Host-input streams are only valid for session-granted features and
         // while the host's allowMouseControl switch is on; ungranted streams
         // are dropped (cached above for the debug pane).
-        if (hotSessionMouse(pad.session) && isMouseControlAllowed()) {
+        if (hotSessionMouse(pad.session) && hotSessionInputInteractive(pad.session) &&
+            isMouseControlAllowed()) {
             PointerFrame frame;
             frame.serial = pad.serial;
             frame.stamp = pad.stamp;
@@ -2052,19 +2078,23 @@ bool SessionService::handlePointerData(uint32_t token, const TouchpadReport& rep
     uint32_t keyEpoch = 0;
     uint32_t session = 0;
     uint32_t row = 0;
+    uint32_t displayKey = 0;
     const bool stable = slot.read([&] {
         slotToken = slot.token.load(std::memory_order_relaxed);
         keyEpoch = slot.keyEpoch.load(std::memory_order_relaxed);
         session = slot.session.load(std::memory_order_relaxed);
         row = slot.row.load(std::memory_order_relaxed);
+        displayKey = slot.activeDisplayKey.load(std::memory_order_relaxed);
     });
     bool ok = false;
-    if (stable && slotToken == token && hotSessionMouse(session) && isMouseControlAllowed()) {
+    if (stable && slotToken == token && hotSessionMouse(session) &&
+        hotSessionInputInteractive(session) && isMouseControlAllowed()) {
         PointerFrame frame;
         frame.sessionScoped = true;
         frame.stamp = keyEpoch;
         frame.slot = index;
         frame.row = row;
+        frame.displayKey = displayKey;
         frame.report = report;
         ok = pointer_.pushFrame(frame);
     }
@@ -2083,14 +2113,19 @@ bool SessionService::handleKeyboardData(uint32_t token, const KeyboardReport& re
     uint32_t slotToken = 0;
     uint32_t keyEpoch = 0;
     uint32_t session = 0;
+    uint32_t row = 0;
+    uint32_t displayKey = 0;
     const bool stable = slot.read([&] {
         slotToken = slot.token.load(std::memory_order_relaxed);
         keyEpoch = slot.keyEpoch.load(std::memory_order_relaxed);
         session = slot.session.load(std::memory_order_relaxed);
+        row = slot.row.load(std::memory_order_relaxed);
+        displayKey = slot.activeDisplayKey.load(std::memory_order_relaxed);
     });
     bool enqueue = false;
     bool releaseAll = false;
-    if (stable && slotToken == token && hotSessionKeyboard(session) && isKeyboardControlAllowed()) {
+    if (stable && slotToken == token && hotSessionKeyboard(session) &&
+        hotSessionInputInteractive(session) && isKeyboardControlAllowed()) {
         RxKeyboardState& kst = rxKeyboard_[static_cast<size_t>(index)];
         if (kst.keyEpoch != keyEpoch) {
             kst = RxKeyboardState{};
@@ -2127,6 +2162,9 @@ bool SessionService::handleKeyboardData(uint32_t token, const KeyboardReport& re
     if (!enqueue) return false;
     PointerFrame frame;
     frame.kind = releaseAll ? PointerFrame::Kind::ReleaseAllKeys : PointerFrame::Kind::Keyboard;
+    frame.slot = index;
+    frame.row = row;
+    frame.displayKey = displayKey;
     frame.keyboard = report;
     return pointer_.pushFrame(frame);
 }
@@ -2149,7 +2187,8 @@ bool SessionService::handleTextData(uint32_t token, const TextReport& report) {
         session = slot.session.load(std::memory_order_relaxed);
     });
     bool enqueue = false;
-    if (stable && slotToken == token && hotSessionKeyboard(session) && isKeyboardControlAllowed()) {
+    if (stable && slotToken == token && hotSessionKeyboard(session) &&
+        hotSessionInputInteractive(session) && isKeyboardControlAllowed()) {
         RxKeyboardState& kst = rxKeyboard_[static_cast<size_t>(index)];
         if (kst.keyEpoch != keyEpoch) {
             kst = RxKeyboardState{};
@@ -2182,14 +2221,19 @@ bool SessionService::handlePointerAbsData(uint32_t token, const PointerAbsReport
     uint32_t slotToken = 0;
     uint32_t keyEpoch = 0;
     uint32_t session = 0;
+    uint32_t row = 0;
+    uint32_t displayKey = 0;
     const bool stable = slot.read([&] {
         slotToken = slot.token.load(std::memory_order_relaxed);
         keyEpoch = slot.keyEpoch.load(std::memory_order_relaxed);
         session = slot.session.load(std::memory_order_relaxed);
+        row = slot.row.load(std::memory_order_relaxed);
+        displayKey = slot.activeDisplayKey.load(std::memory_order_relaxed);
     });
     bool enqueue = false;
     PointerAbsReport outReport = report;
-    if (stable && slotToken == token && hotSessionMouse(session) && isMouseControlAllowed()) {
+    if (stable && slotToken == token && hotSessionMouse(session) &&
+        hotSessionInputInteractive(session) && isMouseControlAllowed()) {
         if ((outReport.flags & POINTER_ABS_FLAG_HAS_SCROLL) != 0U &&
             (outReport.wheelV != 0 || outReport.wheelH != 0)) {
             RxKeyboardState& kst = rxKeyboard_[static_cast<size_t>(index)];
@@ -2213,6 +2257,9 @@ bool SessionService::handlePointerAbsData(uint32_t token, const PointerAbsReport
     if (!enqueue) return false;
     PointerFrame frame;
     frame.kind = PointerFrame::Kind::AbsPointer;
+    frame.slot = index;
+    frame.row = row;
+    frame.displayKey = displayKey;
     frame.abs = outReport;
     return pointer_.pushFrame(frame);
 }
@@ -2229,14 +2276,16 @@ bool SessionService::handlePointerRelData(uint32_t token, const PointerRelReport
     uint32_t keyEpoch = 0;
     uint32_t session = 0;
     uint32_t row = 0;
+    uint32_t displayKey = 0;
     const bool stable = slot.read([&] {
         slotToken = slot.token.load(std::memory_order_relaxed);
         keyEpoch = slot.keyEpoch.load(std::memory_order_relaxed);
         session = slot.session.load(std::memory_order_relaxed);
         row = slot.row.load(std::memory_order_relaxed);
+        displayKey = slot.activeDisplayKey.load(std::memory_order_relaxed);
     });
-    const bool allowed =
-        stable && slotToken == token && hotSessionMouse(session) && isMouseControlAllowed();
+    const bool allowed = stable && slotToken == token && hotSessionMouse(session) &&
+                         hotSessionInputInteractive(session) && isMouseControlAllowed();
     rx_.exit();
     if (!allowed) return false;
     PointerFrame frame;
@@ -2244,6 +2293,7 @@ bool SessionService::handlePointerRelData(uint32_t token, const PointerRelReport
     frame.stamp = keyEpoch;
     frame.slot = index;
     frame.row = row;
+    frame.displayKey = displayKey;
     frame.sessionScoped = true;
     frame.rawRelative = true;
     frame.rawRel = report;
@@ -2260,16 +2310,23 @@ bool SessionService::handleTouchData(uint32_t token, const TouchReport& report) 
     const HotSlot& slot = hot_.slots[static_cast<size_t>(index)];
     uint32_t slotToken = 0;
     uint32_t session = 0;
+    uint32_t row = 0;
+    uint32_t displayKey = 0;
     const bool stable = slot.read([&] {
         slotToken = slot.token.load(std::memory_order_relaxed);
         session = slot.session.load(std::memory_order_relaxed);
+        row = slot.row.load(std::memory_order_relaxed);
+        displayKey = slot.activeDisplayKey.load(std::memory_order_relaxed);
     });
-    const bool allowed =
-        stable && slotToken == token && hotSessionMouse(session) && isMouseControlAllowed();
+    const bool allowed = stable && slotToken == token && hotSessionMouse(session) &&
+                         hotSessionInputInteractive(session) && isMouseControlAllowed();
     rx_.exit();
     if (!allowed) return false;
     PointerFrame frame;
     frame.kind = PointerFrame::Kind::Touch;
+    frame.slot = index;
+    frame.row = row;
+    frame.displayKey = displayKey;
     frame.touch = report;
     return pointer_.pushFrame(frame);
 }
@@ -2284,16 +2341,23 @@ bool SessionService::handlePenData(uint32_t token, const PenReport& report) {
     const HotSlot& slot = hot_.slots[static_cast<size_t>(index)];
     uint32_t slotToken = 0;
     uint32_t session = 0;
+    uint32_t row = 0;
+    uint32_t displayKey = 0;
     const bool stable = slot.read([&] {
         slotToken = slot.token.load(std::memory_order_relaxed);
         session = slot.session.load(std::memory_order_relaxed);
+        row = slot.row.load(std::memory_order_relaxed);
+        displayKey = slot.activeDisplayKey.load(std::memory_order_relaxed);
     });
-    const bool allowed =
-        stable && slotToken == token && hotSessionMouse(session) && isMouseControlAllowed();
+    const bool allowed = stable && slotToken == token && hotSessionMouse(session) &&
+                         hotSessionInputInteractive(session) && isMouseControlAllowed();
     rx_.exit();
     if (!allowed) return false;
     PointerFrame frame;
     frame.kind = PointerFrame::Kind::Pen;
+    frame.slot = index;
+    frame.row = row;
+    frame.displayKey = displayKey;
     frame.pen = report;
     return pointer_.pushFrame(frame);
 }
@@ -2369,7 +2433,6 @@ void SessionService::releaseSessionPointerLocked(Connection& conn) {
 
 void SessionService::releaseConnectionPointerLocked(Connection& conn) {
     releaseSessionPointerLocked(conn);
-    if (conn.keyboardControlGranted) backend_.releaseAllKeys();
     for (auto& ctrl : conn.controllers) {
         if (ctrl.active) releasePointerLocked(ctrl);
     }
@@ -3052,14 +3115,17 @@ bool SessionService::submitHotFrame(uint32_t token, uint8_t ctrlIdx, const Input
     const bool knownIdx = ctrlIdx < MAX_CONTROLLERS_PER_CONN;
     uint32_t slotToken = 0;
     uint32_t keyEpoch = 0;
+    uint32_t session = 0;
     uint32_t word = 0;
     const bool stable = slot.read([&] {
         slotToken = slot.token.load(std::memory_order_relaxed);
         keyEpoch = slot.keyEpoch.load(std::memory_order_relaxed);
+        session = slot.session.load(std::memory_order_relaxed);
         if (knownIdx) word = slot.ctrl[ctrlIdx].load(std::memory_order_relaxed);
     });
     if (!stable || slotToken != token) return false;
     if (record) recordDatagram(slot, keyEpoch, counter, clientAddr, now);
+    if (!hotSessionInputGamepad(session)) return false;
     if ((word & HOT_CTRL_ACTIVE) == 0) return false;
     const uint32_t serial = word & HOT_CTRL_SERIAL_MASK;
     // The one hot-path addition of the diagnostics snapshot: a relaxed
@@ -3238,7 +3304,7 @@ SessionService::snapshotConnection(uint32_t token, const Connection& conn,
 SessionService::ConnectionsSnapshot SessionService::getConnectionsSnapshot() const {
     std::lock_guard<TrackedMutex> lk(mtx_);
     ConnectionsSnapshot snap;
-    snap.totalControllers = 0;
+    snap.totalControllers = externalActiveControllers_;
     snap.maxControllers = MAX_BACKEND_CONTROLLERS;
     snap.backendAvailable = backend_.isBusOpen();
     const auto now = std::chrono::steady_clock::now();

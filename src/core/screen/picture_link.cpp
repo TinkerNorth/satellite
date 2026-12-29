@@ -41,6 +41,12 @@ bool PictureRing::any() const noexcept {
     return published_.value.load(std::memory_order_acquire) != taken_;
 }
 
+bool PictureRing::hasFreeSlot() const noexcept {
+    const uint64_t head = published_.value.load(std::memory_order_acquire);
+    const uint64_t tail = released_.value.load(std::memory_order_acquire);
+    return (head - tail) < CELLS;
+}
+
 const PictureRing::Cell* PictureRing::next() const noexcept {
     return any() ? &at(taken_) : nullptr;
 }

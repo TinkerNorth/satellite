@@ -43,8 +43,10 @@ inline const UINT IDM_AUTO_START = 1010;
 inline const UINT IDM_ALLOW_SCREEN = 1011;
 inline const UINT IDM_STOP_SCREEN = 1012;
 inline const UINT IDM_RESTORE_DISPLAYS = 1013;
+inline const UINT IDM_TOGGLE_CAST_OVERLAY = 1014;
 // Dynamic per-request review-pairing items occupy [BASE, BASE + N); their order
 // maps to the deviceId vector snapshotted from pendingPairRequests().
 inline const UINT IDM_PAIR_REVIEW_BASE = 1100;
+inline const UINT IDM_CAST_TARGET_BASE = 1200;
 
 extern HWND g_hwnd;

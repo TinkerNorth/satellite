@@ -38,6 +38,7 @@ void ReceiveWake::wake() {
             return;
         }
 #ifdef _WIN32
+        sendto(sock_, "", 0, 0, reinterpret_cast<const sockaddr*>(&self), sizeof(self));
         CancelIoEx(reinterpret_cast<HANDLE>(sock_), nullptr);
 #else
         sendto(sock_, "", 0, 0, reinterpret_cast<const sockaddr*>(&self), sizeof(self));

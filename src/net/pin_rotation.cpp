@@ -77,7 +77,7 @@ void derivePakeKeys(const uint8_t z[crypto_core_ristretto255_BYTES],
                     const uint8_t msg1[crypto_core_ristretto255_BYTES],
                     const uint8_t msg2[crypto_core_ristretto255_BYTES],
                     const std::string& channelBinding, uint8_t outSharedKey[CRYPTO_KEY_SIZE],
-                    uint8_t outServerConfirm[32]) {
+                    uint8_t outServerConfirm[32], uint8_t outClientConfirm[32]) {
     uint8_t transcript[32];
     crypto_generichash_state st;
     crypto_generichash_init(&st, nullptr, 0, sizeof(transcript));
@@ -106,6 +106,14 @@ void derivePakeKeys(const uint8_t z[crypto_core_ristretto255_BYTES],
     crypto_auth_hmacsha256_update(&h2, transcript, sizeof(transcript));
     crypto_auth_hmacsha256_final(&h2, outServerConfirm);
 
+    crypto_auth_hmacsha256_state h3;
+    crypto_auth_hmacsha256_init(&h3, outSharedKey, CRYPTO_KEY_SIZE);
+    static constexpr char LABEL_CLIENT_CONFIRM[] = "satellite-pake-v7-client-confirm";
+    crypto_auth_hmacsha256_update(&h3, reinterpret_cast<const unsigned char*>(LABEL_CLIENT_CONFIRM),
+                                  sizeof(LABEL_CLIENT_CONFIRM) - 1);
+    crypto_auth_hmacsha256_update(&h3, transcript, sizeof(transcript));
+    crypto_auth_hmacsha256_final(&h3, outClientConfirm);
+
     sodium_memzero(transcript, sizeof(transcript));
 }
 
@@ -130,7 +138,16 @@ void PinRotation::expireIfDueLocked(std::chrono::steady_clock::time_point now) {
         windowOpen_ = false;
         current_.clear();
         qrSecret_.clear();
+        pendingPake_.clear();
     }
+    prunePendingPakeLocked(now);
+}
+
+void PinRotation::prunePendingPakeLocked(std::chrono::steady_clock::time_point now) {
+    pendingPake_.erase(
+        std::remove_if(pendingPake_.begin(), pendingPake_.end(),
+                       [now](const PendingPakeEntry& e) { return now >= e.expiresAt; }),
+        pendingPake_.end());
 }
 
 int PinRotation::activeBackoffSecLocked(const std::string& clientIP,
@@ -147,11 +164,13 @@ int PinRotation::activeBackoffSecLocked(const std::string& clientIP,
 
 int PinRotation::recordFailureAndBurnLocked(const std::string& clientIP,
                                             std::chrono::steady_clock::time_point now) {
-    // 1-guess burn: immediately invalidate the active PIN and QR secret.
+    // 1-guess burn: immediately invalidate the active PIN, QR secret, and any
+    // pending SPAKE2+ handshake sessions tied to it.
     windowOpen_ = false;
     burned_ = true;
     current_.clear();
     qrSecret_.clear();
+    pendingPake_.clear();
 
     globalFails_++;
     const int globalSec = backoffSecondsForFails(globalFails_);
@@ -182,6 +201,7 @@ void PinRotation::recordSuccessLocked(const std::string& clientIP,
     burned_ = false;
     current_.clear();
     qrSecret_.clear();
+    pendingPake_.clear();
     pairedAt_ = now;
     pairedValid_ = true;
     globalFails_ = 0;
@@ -219,6 +239,7 @@ PinSnapshot PinRotation::openWindow(int digits) {
     pinDigits_ = (digits == 6) ? 6 : 4;
     current_ = randomDigits(pinDigits_);
     qrSecret_ = randomHex(QR_SECRET_BYTES);
+    pendingPake_.clear();
     windowOpen_ = true;
     burned_ = false;
     windowExpiresAt_ = now + PIN_WINDOW_DURATION;
@@ -230,6 +251,7 @@ void PinRotation::closeWindow() {
     windowOpen_ = false;
     current_.clear();
     qrSecret_.clear();
+    pendingPake_.clear();
 }
 
 bool PinRotation::isWindowOpen() {
@@ -273,10 +295,11 @@ PinVerifyResult PinRotation::verifyQrSecret(const std::string& qrSecretHex,
     return {PinVerifyStatus::PinBurned, retryAfter};
 }
 
-PinVerifyResult PinRotation::verifyPake(const std::string& suite, const std::string& msg1Hex,
-                                        const std::string& channelBinding,
-                                        const std::string& clientIP,
-                                        Spake2PlusServerResult& outServer) {
+PinVerifyResult PinRotation::beginPake(const std::string& suite, const std::string& msg1Hex,
+                                       const std::string& deviceId, const std::string& deviceName,
+                                       const std::string& channelBinding,
+                                       const std::string& clientIP,
+                                       Spake2PlusServerResult& outServer) {
     outServer = {};
     std::lock_guard<TrackedMutex> lk(mtx_);
     const auto now = std::chrono::steady_clock::now();
@@ -295,6 +318,66 @@ PinVerifyResult PinRotation::verifyPake(const std::string& suite, const std::str
         const int retryAfter = recordFailureAndBurnLocked(clientIP, now);
         return {PinVerifyStatus::PinBurned, retryAfter};
     }
+    if (pendingPake_.size() >= MAX_PENDING_PAKE) {
+        outServer = {};
+        return {PinVerifyStatus::Backoff, 2};
+    }
+
+    PendingPakeEntry entry;
+    entry.pakeSessionId = randomHex(16);
+    entry.deviceId = deviceId;
+    entry.deviceName = deviceName;
+    entry.clientIP = clientIP;
+    entry.channelBinding = channelBinding;
+    entry.expectedConfirmClientHex = outServer.confirmClientHex;
+    entry.sharedKeyHex = outServer.sharedKeyHex;
+    entry.expiresAt = now + std::chrono::seconds(PENDING_PAKE_TTL_SEC);
+    outServer.pakeSessionId = entry.pakeSessionId;
+    // Do NOT hand the unconfirmed key out before Step 2 completes; callers
+    // receive it only from confirmPake() after the client proves PIN knowledge.
+    outServer.sharedKeyHex.clear();
+    pendingPake_.push_back(std::move(entry));
+    return {PinVerifyStatus::Ok, 0};
+}
+
+PinVerifyResult PinRotation::confirmPake(const std::string& suite, const std::string& pakeSessionId,
+                                         const std::string& confirmClientHex,
+                                         const std::string& deviceId,
+                                         const std::string& channelBinding,
+                                         const std::string& clientIP,
+                                         std::string& outSharedKeyHex) {
+    outSharedKeyHex.clear();
+    std::lock_guard<TrackedMutex> lk(mtx_);
+    const auto now = std::chrono::steady_clock::now();
+    expireIfDueLocked(now);
+
+    const int waitSec = activeBackoffSecLocked(clientIP, now);
+    if (waitSec > 0) return {PinVerifyStatus::Backoff, waitSec};
+    if (!windowOpen_) return {PinVerifyStatus::WindowClosed, 0};
+
+    // Single-use lookup: pop the pending session before evaluating the MAC so
+    // an invalid confirm can never probe the same handshake twice.
+    auto it =
+        std::find_if(pendingPake_.begin(), pendingPake_.end(), [&](const PendingPakeEntry& e) {
+            return constantTimeEqual(e.pakeSessionId, pakeSessionId);
+        });
+    if (it == pendingPake_.end()) {
+        const int retryAfter = recordFailureAndBurnLocked(clientIP, now);
+        return {PinVerifyStatus::PinBurned, retryAfter};
+    }
+    PendingPakeEntry entry = std::move(*it);
+    pendingPake_.erase(it);
+
+    const bool matched = suite == PAKE_SUITE_V7 && now < entry.expiresAt &&
+                         entry.deviceId == deviceId && entry.clientIP == clientIP &&
+                         entry.channelBinding == channelBinding &&
+                         constantTimeEqual(confirmClientHex, entry.expectedConfirmClientHex);
+    if (!matched) {
+        const int retryAfter = recordFailureAndBurnLocked(clientIP, now);
+        return {PinVerifyStatus::PinBurned, retryAfter};
+    }
+
+    outSharedKeyHex = std::move(entry.sharedKeyHex);
     recordSuccessLocked(clientIP, now);
     return {PinVerifyStatus::Ok, 0};
 }
@@ -314,6 +397,7 @@ void PinRotation::backdateClockForTest(int seconds) {
         (void)ip;
         entry.until -= delta;
     }
+    for (PendingPakeEntry& pending : pendingPake_) pending.expiresAt -= delta;
 }
 #endif
 
@@ -401,14 +485,17 @@ Spake2PlusServerResult pakeSpake2PlusServerStep(const std::string& pin,
                     crypto_core_ristretto255_add(msg2, yB, wN) == 0;
     if (ok) {
         uint8_t sharedKey[CRYPTO_KEY_SIZE];
-        uint8_t confirm[32];
-        derivePakeKeys(z, msg1, msg2, channelBinding, sharedKey, confirm);
+        uint8_t confirmServer[32];
+        uint8_t confirmClient[32];
+        derivePakeKeys(z, msg1, msg2, channelBinding, sharedKey, confirmServer, confirmClient);
         out.ok = true;
         out.msg2Hex = hexEncode(msg2, sizeof(msg2));
-        out.confirmHex = hexEncode(confirm, sizeof(confirm));
+        out.confirmHex = hexEncode(confirmServer, sizeof(confirmServer));
+        out.confirmClientHex = hexEncode(confirmClient, sizeof(confirmClient));
         out.sharedKeyHex = hexEncode(sharedKey, sizeof(sharedKey));
         sodium_memzero(sharedKey, sizeof(sharedKey));
-        sodium_memzero(confirm, sizeof(confirm));
+        sodium_memzero(confirmServer, sizeof(confirmServer));
+        sodium_memzero(confirmClient, sizeof(confirmClient));
     }
     sodium_memzero(y, sizeof(y));
     sodium_memzero(w, sizeof(w));
@@ -418,7 +505,8 @@ Spake2PlusServerResult pakeSpake2PlusServerStep(const std::string& pin,
 
 bool pakeSpake2PlusClientFinish(const std::string& pin, const std::string& channelBinding,
                                 const std::string& clientStateHex, const std::string& msg2Hex,
-                                const std::string& serverConfirmHex, std::string& outSharedKeyHex) {
+                                const std::string& serverConfirmHex, std::string& outSharedKeyHex,
+                                std::string* outClientConfirmHex) {
     uint8_t state[crypto_core_ristretto255_SCALARBYTES + crypto_core_ristretto255_BYTES];
     uint8_t msg2[crypto_core_ristretto255_BYTES];
     uint8_t expectedConfirm[32];
@@ -446,14 +534,22 @@ bool pakeSpake2PlusClientFinish(const std::string& pin, const std::string& chann
         crypto_core_ristretto255_sub(unblinded, msg2, wN) == 0 &&
         crypto_scalarmult_ristretto255(z, x, unblinded) == 0) {
         uint8_t sharedKey[CRYPTO_KEY_SIZE];
-        uint8_t computedConfirm[32];
-        derivePakeKeys(z, msg1, msg2, channelBinding, sharedKey, computedConfirm);
-        if (sodium_memcmp(computedConfirm, expectedConfirm, sizeof(computedConfirm)) == 0) {
+        uint8_t computedServerConfirm[32];
+        uint8_t computedClientConfirm[32];
+        derivePakeKeys(z, msg1, msg2, channelBinding, sharedKey, computedServerConfirm,
+                       computedClientConfirm);
+        if (sodium_memcmp(computedServerConfirm, expectedConfirm, sizeof(computedServerConfirm)) ==
+            0) {
             outSharedKeyHex = hexEncode(sharedKey, sizeof(sharedKey));
+            if (outClientConfirmHex != nullptr) {
+                *outClientConfirmHex =
+                    hexEncode(computedClientConfirm, sizeof(computedClientConfirm));
+            }
             ok = true;
         }
         sodium_memzero(sharedKey, sizeof(sharedKey));
-        sodium_memzero(computedConfirm, sizeof(computedConfirm));
+        sodium_memzero(computedServerConfirm, sizeof(computedServerConfirm));
+        sodium_memzero(computedClientConfirm, sizeof(computedClientConfirm));
     }
     sodium_memzero(state, sizeof(state));
     sodium_memzero(w, sizeof(w));

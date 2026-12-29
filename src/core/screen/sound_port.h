@@ -4,6 +4,7 @@
 #pragma once
 
 #include "core/screen/picture_port.h"
+#include "core/screen/stream_registry.h"
 
 #include <chrono>
 #include <cstddef>
@@ -15,11 +16,22 @@
 namespace satellite::screen {
 
 inline constexpr size_t PC_SOUND_CHANNELS = 2;
+inline constexpr size_t PC_SOUND_MAX_CHANNELS = 8;
 inline constexpr size_t PC_SOUND_BLOCK_FRAMES = AUDIO_SAMPLE_RATE / (1'000'000 / AUDIO_FRAME_US);
 inline constexpr size_t PC_SOUND_BLOCK_SAMPLES = PC_SOUND_BLOCK_FRAMES * PC_SOUND_CHANNELS;
 
 // Interleaved stereo at 48 kHz, one AUDIO_FRAME_US long, full scale at 1.0.
 using PcSoundBlock = std::span<const float, PC_SOUND_BLOCK_SAMPLES>;
+
+// Multi-channel interleaved 48 kHz float32 block in RFC 7845 Vorbis channel order:
+//   2ch: [FL, FR]
+//   6ch: [FL, FC, FR, RL, RR, LFE]
+//   8ch: [FL, FC, FR, SL, SR, RL, RR, LFE]
+struct PcAudioBlock {
+    const float* interleaved = nullptr;
+    uint16_t frames = static_cast<uint16_t>(PC_SOUND_BLOCK_FRAMES);
+    uint8_t channels = 2;
+};
 
 // Called on the port's own thread, under the picture sink's rules.
 class ISoundSink {
@@ -28,6 +40,15 @@ class ISoundSink {
     // `capturedAt` is when the block's first sample played.
     virtual void onSound(PcSoundBlock block,
                          std::chrono::steady_clock::time_point capturedAt) noexcept = 0;
+    // Multi-channel callback (2.0 / 5.1 / 7.1 RFC 7845 order). Defaults to forwarding
+    // 2ch 240-frame blocks to legacy onSound() so existing stereo mocks stay compatible.
+    virtual void onAudio(const PcAudioBlock& block,
+                         std::chrono::steady_clock::time_point capturedAt) noexcept {
+        if (block.interleaved != nullptr && block.channels == PC_SOUND_CHANNELS &&
+            block.frames == PC_SOUND_BLOCK_FRAMES) {
+            onSound(PcSoundBlock(block.interleaved, PC_SOUND_BLOCK_SAMPLES), capturedAt);
+        }
+    }
     virtual void onSoundFailed(int64_t code) noexcept = 0;
 };
 
@@ -83,10 +104,15 @@ struct SoundSupport {
     bool muteBreaksLoopback = false;
     SoundStrategy strategyActive = SoundStrategy::LoopbackShared;
     double periodMs = 5.0;
+    uint8_t capturedChannels = 2;
+    bool perAppIsolationSupported = false;
 };
 
 struct SoundStart {
     SoundStrategy strategy = SoundStrategy::Auto;
+    AudioSourceKind sourceKind = AudioSourceKind::SystemDefault;
+    uint32_t targetPid = 0;
+    uint8_t requestedChannels = 2;
 };
 
 struct SoundStartResult {

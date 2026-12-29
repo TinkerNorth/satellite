@@ -9,6 +9,7 @@
 #include "linux_session_watcher.h"
 #include "netlink_rejoin.h"
 #include "process_barrier.h"
+#include "platform/linux/linux_clipboard_bridge.h"
 #include "tray.h"
 #include "updater_adapter.h"
 #include "adapters/controller_db_adapter.h"
@@ -396,6 +397,15 @@ int main() {
     satellite::screen::ScreenService screen(
         screenPorts.refs(), screenSettingsFromConfig(), svc, screenEpoch, logAdapter,
         satellite::screen::fastestGfKernel().multiplyAdd, screenWaits, castMedia);
+    satellite::linuxos::LinuxClipboardBridge clipboardBridge;
+    svc.setClipboardCallback([&clipboardBridge](uint32_t token, const ClipboardMessage& msg) {
+        clipboardBridge.onClientClipboard(token, msg);
+    });
+    svc.setSessionModeCallback([&screen](uint32_t, const SessionModeMessage& msg) {
+        screen.setSessionModeFromClient(msg.mode == SESSION_MODE_GAME
+                                            ? satellite::screen::SessionModeKind::Game
+                                            : satellite::screen::SessionModeKind::Desktop);
+    });
     std::string screenSignIcon = "dish-satellite-symbolic";
     if (!g_webDir.empty()) {
         struct stat iconSt{};

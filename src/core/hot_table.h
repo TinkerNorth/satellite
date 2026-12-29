@@ -26,6 +26,8 @@ inline constexpr uint32_t HOT_SESSION_V5_POINTER = 0x00020000u;
 inline constexpr uint32_t HOT_SESSION_SCREEN = 0x00040000u;
 inline constexpr uint32_t HOT_SESSION_KEYBOARD = 0x00080000u;
 inline constexpr uint32_t HOT_SESSION_CLIPBOARD = 0x00100000u;
+inline constexpr uint32_t HOT_SESSION_INPUT_INTERACTIVE = 0x00200000u;
+inline constexpr uint32_t HOT_SESSION_INPUT_GAMEPAD = 0x00400000u;
 
 inline constexpr uint32_t hotCtrlWord(bool active, uint32_t serial) {
     return active ? HOT_CTRL_ACTIVE | (serial & HOT_CTRL_SERIAL_MASK) : 0u;
@@ -44,11 +46,14 @@ inline constexpr uint8_t hotPadMode(uint32_t info) { return static_cast<uint8_t>
 
 inline constexpr uint32_t hotSessionWord(uint16_t epoch, bool mouseGranted, bool v5Pointer = false,
                                          bool screenGranted = false, bool keyboardGranted = false,
-                                         bool clipboardGranted = false) {
+                                         bool clipboardGranted = false,
+                                         bool inputInteractive = true, bool inputGamepad = true) {
     return static_cast<uint32_t>(epoch) | (mouseGranted ? HOT_SESSION_MOUSE : 0u) |
            (v5Pointer ? HOT_SESSION_V5_POINTER : 0u) | (screenGranted ? HOT_SESSION_SCREEN : 0u) |
            (keyboardGranted ? HOT_SESSION_KEYBOARD : 0u) |
-           (clipboardGranted ? HOT_SESSION_CLIPBOARD : 0u);
+           (clipboardGranted ? HOT_SESSION_CLIPBOARD : 0u) |
+           (inputInteractive ? HOT_SESSION_INPUT_INTERACTIVE : 0u) |
+           (inputGamepad ? HOT_SESSION_INPUT_GAMEPAD : 0u);
 }
 
 inline constexpr uint16_t hotSessionEpoch(uint32_t word) { return static_cast<uint16_t>(word); }
@@ -67,6 +72,14 @@ inline constexpr bool hotSessionKeyboard(uint32_t word) {
 
 inline constexpr bool hotSessionClipboard(uint32_t word) {
     return (word & HOT_SESSION_CLIPBOARD) != 0;
+}
+
+inline constexpr bool hotSessionInputInteractive(uint32_t word) {
+    return (word & HOT_SESSION_INPUT_INTERACTIVE) != 0;
+}
+
+inline constexpr bool hotSessionInputGamepad(uint32_t word) {
+    return (word & HOT_SESSION_INPUT_GAMEPAD) != 0;
 }
 
 inline constexpr uint32_t hotPadOwner(int slot, uint8_t ctrlIdx) {
@@ -146,8 +159,9 @@ struct alignas(HOT_CACHE_LINE) HotSlot {
     std::atomic<int64_t> lastPacketTicks{0};
     std::atomic<uint64_t> clientAddr{0};
     std::atomic<uint32_t> txCounter{0};
+    std::atomic<uint32_t> activeDisplayKey{0};
     std::atomic<bool> feedbackPending{false};
-    std::byte replayLinePad_[35]{};
+    std::byte replayLinePad_[31]{};
 
     std::atomic<uint32_t> txGate{0};
     std::atomic<uint64_t> txDeferredAck{0};

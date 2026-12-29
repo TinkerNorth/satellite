@@ -19,6 +19,7 @@ struct OfferedStream {
     bool sound = false;                          // is wanted now
     std::optional<ReceiverStatus::Size> display; // of the device, where it can say
     uint32_t ownAddress = 0; // this PC's, network order, where the device can reach it
+    bool audioTrack = false; // negotiate m=audio track even when starting muted
 };
 
 // What the media side has to say, on any thread. It names the stream as the offer did: what

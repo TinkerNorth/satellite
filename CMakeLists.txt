@@ -143,6 +143,8 @@ set(SATELLITE_SCREEN_CORE_SOURCES
     src/core/screen/viewer_pace.cpp
     src/core/screen/stream_params.cpp
     src/core/screen/screen_director.cpp
+    src/core/screen/stream_registry.cpp
+    src/core/screen/encode_budget.cpp
     src/core/screen/app_table.cpp
     src/core/screen/app_close_policy.cpp
     src/core/screen/steam_vdf.cpp
@@ -161,6 +163,7 @@ set(SATELLITE_SCREEN_CORE_SOURCES
     src/core/screen/vdisplay_wire.cpp
     src/core/screen/vdisplay_recovery.cpp
     src/core/screen/display_topology_journal.cpp
+    src/core/screen/satdisplay_protocol.cpp
     src/core/screen/linux_vdisplay_policy.cpp
     src/core/screen/linux_zerocopy_ladder.cpp
     src/core/screen/mac_vdisplay_policy.cpp
@@ -209,6 +212,7 @@ set(SATELLITE_CAST_MEDIA_SOURCES
     src/core/cast/ice_lite.cpp
     src/core/cast/rtcp_wire.cpp
     src/core/cast/rtp_packetizer.cpp
+    src/core/cast/sctp_codec.cpp
     src/core/cast/sha1_hmac.cpp
     src/core/cast/srtp_math.cpp
     src/core/cast/stun_wire.cpp
@@ -253,6 +257,8 @@ set(SATELLITE_APP_SOURCES
 )
 
 set(SATELLITE_SCREEN_ADAPTER_SOURCES
+    src/adapters/screen/audio_capture_hub.cpp
+    src/adapters/screen/encode_pipeline_pool.cpp
     src/adapters/screen/mac_bitstream.cpp
     src/adapters/screen/mac_pattern.cpp
     src/adapters/screen/mac_sound_resampler.cpp
@@ -279,8 +285,11 @@ set(SATELLITE_WIN_PICTURE_SOURCES
     src/platform/windows/screen/win_dll_loader.cpp
     src/platform/windows/screen/win_display_enum.cpp
     src/platform/windows/screen/third_party_vdd.cpp
-    src/platform/windows/screen/vdisplay_broker_client.cpp
-    src/platform/windows/screen/vdisplay_picture_adapter.cpp
+    src/platform/windows/screen/satdisplay_control_device.cpp
+    src/platform/windows/screen/satdisplay_ring_reader.cpp
+    src/platform/windows/screen/win_virtual_display_pool.cpp
+    src/platform/windows/screen/win_display_capture_hub.cpp
+    src/platform/windows/screen/win_encode_pipeline.cpp
     src/platform/windows/screen/win_display_topology.cpp
     src/platform/windows/screen/d3d11_convert.cpp
     src/platform/windows/screen/dxgi_capture.cpp
@@ -290,15 +299,10 @@ set(SATELLITE_WIN_PICTURE_SOURCES
     src/platform/windows/screen/vpl_encoder.cpp
     src/platform/windows/screen/mft_encoder.cpp
     src/platform/windows/screen/windows_picture_port.cpp
-    helper/vdisplay-broker/broker_protocol.cpp
 )
 
 function(satellite_link_win_picture name)
     if(WIN32)
-        target_include_directories(${name} PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/helper/vdisplay-broker
-            ${CMAKE_CURRENT_SOURCE_DIR}/drivers/vdisplay
-        )
         target_include_directories(${name} SYSTEM PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/lib
             ${CMAKE_CURRENT_SOURCE_DIR}/lib/vpl
@@ -348,6 +352,7 @@ set(SATELLITE_WIN_SOURCES
     src/platform/windows/single_instance.cpp
     src/platform/windows/file_log.cpp
     src/platform/windows/shell_integration.cpp
+    src/platform/windows/win_clipboard_bridge.cpp
     src/platform/windows/screen/win_pcm_convert.cpp
     src/platform/windows/screen/win_virtual_audio.cpp
     src/platform/windows/screen/wasapi_sound.cpp
@@ -370,6 +375,7 @@ set(SATELLITE_MAC_SOURCES
     src/platform/macos/gamepad_backend.cpp
     src/platform/macos/mac_hid_gamepad_adapter.cpp
     src/platform/macos/updater_adapter.mm
+    src/platform/macos/mac_clipboard_bridge.mm
     src/platform/macos/screen/mac_apps_port.mm
     src/platform/macos/screen/mac_display_topology.mm
     src/platform/macos/screen/mac_keep_awake_port.cpp
@@ -377,6 +383,9 @@ set(SATELLITE_MAC_SOURCES
     src/platform/macos/screen/mac_screen_host.mm
     src/platform/macos/screen/mac_sound_port.mm
     src/platform/macos/screen/mac_vdisplay.mm
+    src/platform/macos/screen/mac_virtual_display_pool.mm
+    src/platform/macos/screen/mac_display_capture_hub.mm
+    src/platform/macos/screen/mac_encode_pipeline.mm
 )
 
 # Linux screen, sound, apps, keep-awake, and tray-less sign (100% runtime dlopen
@@ -395,6 +404,9 @@ set(SATELLITE_LINUX_SCREEN_SOURCES
     src/platform/linux/screen/linux_screen_sign.cpp
     src/platform/linux/screen/linux_sound.cpp
     src/platform/linux/screen/linux_vdisplay.cpp
+    src/platform/linux/screen/linux_virtual_display_pool.cpp
+    src/platform/linux/screen/linux_display_capture_hub.cpp
+    src/platform/linux/screen/linux_encode_pipeline.cpp
     src/platform/linux/screen/linux_virtual_audio.cpp
     src/platform/linux/screen/nvenc_linux_encoder.cpp
     src/platform/linux/screen/openh264_linux_encoder.cpp
@@ -419,6 +431,7 @@ set(SATELLITE_LINUX_SOURCES
     src/platform/linux/linux_session_watcher.cpp
     src/platform/linux/tray.cpp
     src/platform/linux/updater_adapter.cpp
+    src/platform/linux/linux_clipboard_bridge.cpp
     ${SATELLITE_LINUX_SCREEN_SOURCES}
 )
 
@@ -682,9 +695,6 @@ if(WIN32)
         RUNTIME_OUTPUT_DIRECTORY_DEBUG ${CMAKE_CURRENT_SOURCE_DIR}
     )
 
-    # Native C++20 LocalSystem virtual display broker service (zero .NET dependency).
-    add_subdirectory(helper/vdisplay-broker)
-
 elseif(APPLE)
     enable_language(OBJCXX)
 
@@ -706,12 +716,16 @@ elseif(APPLE)
         src/platform/macos/login_item.mm
         src/platform/macos/tray.mm
         src/platform/macos/updater_adapter.mm
+        src/platform/macos/mac_clipboard_bridge.mm
         src/platform/macos/screen/mac_apps_port.mm
         src/platform/macos/screen/mac_display_topology.mm
         src/platform/macos/screen/mac_picture_port.mm
         src/platform/macos/screen/mac_screen_host.mm
         src/platform/macos/screen/mac_sound_port.mm
         src/platform/macos/screen/mac_vdisplay.mm
+        src/platform/macos/screen/mac_virtual_display_pool.mm
+        src/platform/macos/screen/mac_display_capture_hub.mm
+        src/platform/macos/screen/mac_encode_pipeline.mm
         PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
     )
 
@@ -1659,20 +1673,6 @@ else()
     target_sources(test_win_bitstream PRIVATE src/platform/windows/screen/win_bitstream.cpp)
 endif()
 
-satellite_add_pure_test(test_vdisplay_broker_protocol tests/test_vdisplay_broker_protocol.cpp)
-target_include_directories(test_vdisplay_broker_protocol PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/helper/vdisplay-broker
-)
-if(WIN32)
-    target_link_libraries(test_vdisplay_broker_protocol PRIVATE satellite_test_win_screen)
-else()
-    target_sources(test_vdisplay_broker_protocol PRIVATE
-        helper/vdisplay-broker/broker_protocol.cpp
-        src/platform/windows/screen/win_display_enum.cpp
-        src/platform/windows/screen/third_party_vdd.cpp
-        src/platform/windows/screen/win_virtual_audio.cpp
-    )
-endif()
 satellite_add_pure_test(test_screen_director tests/test_screen_director.cpp)
 satellite_add_pure_test(test_screen_app_close_reliability tests/test_screen_app_close_reliability.cpp)
 satellite_add_pure_test(test_app_table tests/test_app_table.cpp)
@@ -1938,13 +1938,6 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(test_win_d3d11_warp PRIVATE satellite_test_win_screen)
         satellite_use_platform_headers(test_win_d3d11_warp)
         satellite_link_win_picture(test_win_d3d11_warp)
-
-        satellite_add_pure_test(test_vdisplay_adapter
-            tests/test_vdisplay_adapter.cpp
-        )
-        target_link_libraries(test_vdisplay_adapter PRIVATE satellite_test_win_screen)
-        satellite_use_platform_headers(test_vdisplay_adapter)
-        satellite_link_win_picture(test_vdisplay_adapter)
     endif()
 
     add_executable(test_idle_wakeups
@@ -3274,8 +3267,10 @@ if(SATELLITE_FUZZ AND TARGET satellite)
     satellite_add_media_fuzz(fuzz_srtp_unprotect ../cast_corpus/srtp
         src/core/cast/rtcp_wire.cpp src/core/cast/sha1_hmac.cpp
         src/core/cast/srtp_math.cpp src/net/srtp_session.cpp)
+    satellite_add_media_fuzz(fuzz_sctp_codec ../cast_corpus/sctp
+        src/core/cast/sha1_hmac.cpp src/core/cast/sctp_codec.cpp)
     foreach(cast_fuzz IN ITEMS fuzz_cast_message fuzz_cast_auth fuzz_cast_records fuzz_cast_words
-            fuzz_webrtc_sdp fuzz_stun_wire fuzz_rtcp_wire fuzz_srtp_unprotect)
+            fuzz_webrtc_sdp fuzz_stun_wire fuzz_rtcp_wire fuzz_srtp_unprotect fuzz_sctp_codec)
         # The standalone driver's main runs under the tests' watch.
         target_link_libraries(${cast_fuzz} PRIVATE satellite_test_watch OpenSSL::Crypto)
     endforeach()
@@ -3443,4 +3438,99 @@ if(TARGET satellite)
     )
     satellite_test_target(test_gamestream_adapter)
     add_test(NAME test_gamestream_adapter COMMAND test_gamestream_adapter)
+
+    # ── Protocol v8 Multi-Stream, Cast SCTP, SAT-P0-5, Protocol v7 Golden & satdisplay Tests ──
+    add_executable(test_stream_registry
+        tests/test_stream_registry.cpp
+        src/core/screen/stream_registry.cpp
+        src/core/screen/encode_budget.cpp
+        src/core/screen/stream_params.cpp
+        src/core/screen/display_strategy_policy.cpp
+        src/core/screen/media_wire.cpp
+    )
+    target_include_directories(test_stream_registry PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    satellite_test_target(test_stream_registry)
+    add_test(NAME test_stream_registry COMMAND test_stream_registry)
+
+    add_executable(test_multistream_fanout
+        tests/test_multistream_fanout.cpp
+        src/adapters/screen/encode_pipeline_pool.cpp
+        src/adapters/screen/audio_capture_hub.cpp
+        src/adapters/screen/pc_sound_encoder.cpp
+        src/adapters/audio/opus_codec.cpp
+        src/core/screen/encode_budget.cpp
+        src/core/screen/stream_registry.cpp
+        src/core/screen/stream_params.cpp
+        src/core/screen/display_strategy_policy.cpp
+        src/core/screen/media_wire.cpp
+        src/platform/windows/screen/win_pcm_convert.cpp
+    )
+    target_include_directories(test_multistream_fanout PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    satellite_use_platform_headers(test_multistream_fanout)
+    satellite_link_opus(test_multistream_fanout)
+    satellite_link_sodium(test_multistream_fanout)
+    satellite_test_target(test_multistream_fanout)
+    add_test(NAME test_multistream_fanout COMMAND test_multistream_fanout)
+
+    add_executable(test_satdisplay_protocol
+        tests/test_satdisplay_protocol.cpp
+        src/core/screen/satdisplay_protocol.cpp
+        drivers/satdisplay/core/edid.cpp
+        drivers/satdisplay/core/identity.cpp
+        drivers/satdisplay/core/modes.cpp
+        drivers/satdisplay/core/published.cpp
+        drivers/satdisplay/core/lease_book.cpp
+    )
+    target_include_directories(test_satdisplay_protocol PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/drivers/satdisplay
+    )
+    satellite_test_target(test_satdisplay_protocol)
+    add_test(NAME test_satdisplay_protocol COMMAND test_satdisplay_protocol)
+
+    add_executable(test_sctp_codec
+        tests/test_sctp_codec.cpp
+        src/core/cast/sctp_codec.cpp
+        src/core/cast/sha1_hmac.cpp
+    )
+    target_include_directories(test_sctp_codec PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    satellite_test_target(test_sctp_codec)
+    add_test(NAME test_sctp_codec COMMAND test_sctp_codec)
+
+    add_executable(test_display_rect_mailbox
+        tests/test_display_rect_mailbox.cpp
+    )
+    target_include_directories(test_display_rect_mailbox PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    satellite_test_target(test_display_rect_mailbox)
+    add_test(NAME test_display_rect_mailbox COMMAND test_display_rect_mailbox)
+
+    add_executable(test_protocol7_golden_vectors
+        tests/test_protocol7_golden_vectors.cpp
+        src/core/screen/media_wire.cpp
+    )
+    target_include_directories(test_protocol7_golden_vectors PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    satellite_test_target(test_protocol7_golden_vectors)
+    add_test(NAME test_protocol7_golden_vectors COMMAND test_protocol7_golden_vectors)
+
+    if(WIN32)
+        add_executable(test_satdisplay_ring
+            tests/test_satdisplay_ring.cpp
+            src/core/screen/satdisplay_protocol.cpp
+            src/platform/windows/screen/satdisplay_ring_reader.cpp
+            drivers/satdisplay/frames/frame_ring.cpp
+            drivers/satdisplay/frames/ring_writer.cpp
+        )
+        target_include_directories(test_satdisplay_ring PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/drivers/satdisplay
+        )
+        target_compile_definitions(test_satdisplay_ring PRIVATE _WIN32_WINNT=0x0A00)
+        # d3d11/dxgi linked ONLY on this WARP test target, never on satellite.exe!
+        target_link_libraries(test_satdisplay_ring PRIVATE d3d11 dxgi)
+        if(MINGW)
+            target_link_options(test_satdisplay_ring PRIVATE -static)
+        endif()
+        satellite_test_target(test_satdisplay_ring)
+        add_test(NAME test_satdisplay_ring COMMAND test_satdisplay_ring)
+    endif()
 endif()

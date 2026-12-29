@@ -21,8 +21,19 @@ std::string mintPairingKeyHex() {
     return hex;
 }
 
-bool replaceDevice(Config& cfg, const PairedDevice& dev) {
+bool replaceDevice(Config& cfg, PairedDevice& dev) {
     auto& devs = cfg.pairedDevices;
+    bool existed = false;
+    for (const PairedDevice& existing : devs) {
+        if (existing.id == dev.id) {
+            dev.role = existing.role;
+            if (dev.formFactor.empty()) dev.formFactor = existing.formFactor;
+            if (dev.platform.empty()) dev.platform = existing.platform;
+            existed = true;
+            break;
+        }
+    }
+    if (!existed) { dev.role = devs.empty() ? DeviceRole::Admin : DeviceRole::Guest; }
     devs.erase(std::remove_if(devs.begin(), devs.end(),
                               [&](const PairedDevice& d) { return d.id == dev.id; }),
                devs.end());
@@ -55,20 +66,28 @@ bool rekeyDevice(Config& cfg, const std::string& deviceId, const std::string& cl
 }
 
 bool refreshDevice(Config& cfg, const std::string& deviceId, const std::string& clientIP,
-                   const std::string& deviceName) {
+                   const std::string& deviceName, const std::string& formFactor,
+                   const std::string& platform) {
     for (auto& d : cfg.pairedDevices) {
         if (d.id != deviceId) continue;
-        if (d.lastIP == clientIP && d.name == deviceName) return false;
+        const std::string nextFormFactor = formFactor.empty() ? d.formFactor : formFactor;
+        const std::string nextPlatform = platform.empty() ? d.platform : platform;
+        if (d.lastIP == clientIP && d.name == deviceName && d.formFactor == nextFormFactor &&
+            d.platform == nextPlatform) {
+            return false;
+        }
         d.lastIP = clientIP;
         d.name = deviceName;
+        d.formFactor = nextFormFactor;
+        d.platform = nextPlatform;
         return true;
     }
     return false;
 }
 } // namespace
 
-void upsertPairedDevice(const std::string& deviceId, const std::string& deviceName,
-                        const std::string& clientIP, const std::string& sharedKeyHex) {
+DeviceRole upsertPairedDevice(const std::string& deviceId, const std::string& deviceName,
+                              const std::string& clientIP, const std::string& sharedKeyHex) {
     PairedDevice dev;
     dev.id = deviceId;
     dev.name = deviceName.empty() ? ("Device-" + deviceId.substr(0, 8)) : deviceName;
@@ -76,6 +95,22 @@ void upsertPairedDevice(const std::string& deviceId, const std::string& deviceNa
     dev.pairedAt = getCurrentDate();
     dev.sharedKeyHex = sharedKeyHex;
     g_configStore->update([&dev](Config& cfg) { return replaceDevice(cfg, dev); });
+    return dev.role;
+}
+
+bool setPairedDeviceRole(const std::string& deviceId, DeviceRole role) {
+    bool updated = false;
+    g_configStore->update([&](Config& cfg) {
+        for (auto& d : cfg.pairedDevices) {
+            if (d.id != deviceId) continue;
+            updated = true;
+            if (d.role == role) return false;
+            d.role = role;
+            return true;
+        }
+        return false;
+    });
+    return updated;
 }
 
 bool rotatePairedDeviceKey(const std::string& deviceId, const std::string& clientIP,
@@ -114,9 +149,11 @@ bool findPairedDevice(const std::string& deviceId, PairedDevice& out) {
 }
 
 void refreshPairedDeviceIdentity(const std::string& deviceId, const std::string& clientIP,
-                                 const std::string& deviceName) {
-    g_configStore->update(
-        [&](Config& cfg) { return refreshDevice(cfg, deviceId, clientIP, deviceName); });
+                                 const std::string& deviceName, const std::string& formFactor,
+                                 const std::string& platform) {
+    g_configStore->update([&](Config& cfg) {
+        return refreshDevice(cfg, deviceId, clientIP, deviceName, formFactor, platform);
+    });
 }
 
 bool forgetPairedDevice(const std::string& deviceId) {

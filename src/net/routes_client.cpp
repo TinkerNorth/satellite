@@ -279,7 +279,8 @@ static void upsertConnectionRoute(SessionService& svc, const Request& req, Respo
         replyError(res, full ? 503 : 500, result.error);
         return;
     }
-    refreshPairedDeviceIdentity(auth.deviceId, req.remote_addr, deviceName);
+    refreshPairedDeviceIdentity(auth.deviceId, req.remote_addr, deviceName,
+                                jsonStr(body, "clientFormFactor"), jsonStr(body, "clientPlatform"));
     replyJson(res, buildUpsertResponseJson(result));
 }
 
@@ -288,13 +289,15 @@ static void upsertConnectionRoute(SessionService& svc, const Request& req, Respo
 struct PairRequest {
     std::string deviceId;
     std::string deviceName;
-    std::string pin;         // server-shown PIN (Path A)
-    std::string qrSecret;    // single-use 128-bit QR secret (32 hex, Protocol 7)
-    std::string pakeSuite;   // optional SPAKE2+ suite ("spake2plus-x25519")
-    std::string pakeMsg1;    // optional SPAKE2+ client message 1 (hex)
-    std::string clientPin;   // dish-shown PIN (Path B)
-    std::string clientPkHex; // client's X25519 public key
-    std::string hmacProof;   // key-rotation proof
+    std::string pin;               // server-shown PIN (Path A)
+    std::string qrSecret;          // single-use 128-bit QR secret (32 hex, Protocol 7)
+    std::string pakeSuite;         // optional SPAKE2+ suite ("spake2plus-x25519")
+    std::string pakeMsg1;          // optional SPAKE2+ Step 1 client message 1 (hex)
+    std::string pakeSessionId;     // optional SPAKE2+ Step 2 session id (32 hex)
+    std::string pakeConfirmClient; // optional SPAKE2+ Step 2 client confirm MAC (64 hex)
+    std::string clientPin;         // dish-shown PIN (Path B)
+    std::string clientPkHex;       // client's X25519 public key
+    std::string hmacProof;         // key-rotation proof
     std::string clientIP;
     long protocolVersion = PROTOCOL_VERSION;
 };
@@ -309,6 +312,8 @@ static PairRequest readPairRequest(const Request& req) {
     const Json pake = jsonObject(body, "pake");
     pr.pakeSuite = jsonStr(pake, "suite");
     pr.pakeMsg1 = jsonStr(pake, "msg1");
+    pr.pakeSessionId = jsonStr(pake, "pakeSessionId");
+    pr.pakeConfirmClient = jsonStr(pake, "confirmClient");
     pr.clientPin = jsonStr(body, "clientPin");
     pr.clientPkHex = jsonStr(body, "publicKey");
     pr.hmacProof = jsonStr(body, "hmacProof");
@@ -346,44 +351,84 @@ static bool tryRotateKey(SessionService& svc, const PairRequest& pr, Response& r
     return true;
 }
 
-static void replyPinFailure(const PinVerifyResult& vr, Response& res) {
+static void replyPinFailure(const PinVerifyResult& vr, Response& res, const char* code = nullptr) {
     JsonOut err;
     err["ok"] = false;
     if (vr.status == PinVerifyStatus::PinBurned || vr.status == PinVerifyStatus::Backoff) {
         res.status = 429;
         err["error"] = "pinBurned";
+        if (code != nullptr && code[0] != '\0') err["code"] = code;
         err["retryAfterSec"] = vr.retryAfterSec;
         replyJson(res, jsonDump(err));
         return;
     }
     err["error"] = "invalid or expired PIN";
+    if (code != nullptr && code[0] != '\0') err["code"] = code;
     replyJson(res, jsonDump(err));
 }
 
-// Protocol 7 SPAKE2+ pairing bound to the server's TLS certificate fingerprint.
+// Strict 2-step SPAKE2+ pairing bound to the server's TLS certificate fingerprint (SAT-P0-3).
 static bool pairWithPake(const RouteServices& services, const PairRequest& pr, Response& res) {
-    if (pr.pakeSuite.empty() || pr.pakeMsg1.empty()) return false;
+    if (pr.pakeSuite.empty()) return false;
+    const bool isStep2 = !pr.pakeSessionId.empty() || !pr.pakeConfirmClient.empty();
+    const bool isStep1 = !pr.pakeMsg1.empty();
+    if (!isStep1 && !isStep2) return false;
+
     const std::string fp =
         services.certFingerprint != nullptr ? services.certFingerprint() : std::string();
+
+    if (isStep2) {
+        std::string sharedKeyHex;
+        const PinVerifyResult vr =
+            services.pins.confirmPake(pr.pakeSuite, pr.pakeSessionId, pr.pakeConfirmClient,
+                                      pr.deviceId, fp, pr.clientIP, sharedKeyHex);
+        if (vr.status != PinVerifyStatus::Ok || sharedKeyHex.empty()) {
+            logMsg(LogLevel::WARN, "pairing",
+                   "Rejected SPAKE2+ Step 2 confirmation from " + pr.deviceId + " (" + pr.clientIP +
+                       ")");
+            replyPinFailure(vr, res, "pakeConfirmFailed");
+            return true;
+        }
+        // Reject overwriting an already-paired deviceId on the unauthenticated PAKE path.
+        PairedDevice existing;
+        if (findPairedDevice(pr.deviceId, existing)) {
+            res.status = 409;
+            JsonOut err;
+            err["ok"] = false;
+            err["error"] = "deviceAlreadyPaired";
+            replyJson(res, jsonDump(err));
+            return true;
+        }
+        const DeviceRole assignedRole =
+            upsertPairedDevice(pr.deviceId, pr.deviceName, pr.clientIP, sharedKeyHex);
+        services.svc.closeSessionsForDevice(pr.deviceId, CLOSE_REASON_REPLACED);
+        logMsg(LogLevel::INFO, "pairing",
+               "Paired device via 2-step SPAKE2+: " + pr.deviceId + " (" + pr.clientIP + ")");
+        JsonOut ok;
+        ok["ok"] = true;
+        ok["message"] = "paired successfully";
+        ok["protocolVersion"] = pr.protocolVersion;
+        ok["role"] = deviceRoleName(assignedRole);
+        replyJson(res, jsonDump(ok));
+        return true;
+    }
+
     Spake2PlusServerResult step;
-    const PinVerifyResult vr =
-        services.pins.verifyPake(pr.pakeSuite, pr.pakeMsg1, fp, pr.clientIP, step);
+    const PinVerifyResult vr = services.pins.beginPake(pr.pakeSuite, pr.pakeMsg1, pr.deviceId,
+                                                       pr.deviceName, fp, pr.clientIP, step);
     if (vr.status != PinVerifyStatus::Ok || !step.ok) {
         logMsg(LogLevel::WARN, "pairing",
-               "Rejected PAKE pairing from " + pr.deviceId + " (" + pr.clientIP + ")");
+               "Rejected SPAKE2+ Step 1 from " + pr.deviceId + " (" + pr.clientIP + ")");
         replyPinFailure(vr, res);
         return true;
     }
-    upsertPairedDevice(pr.deviceId, pr.deviceName, pr.clientIP, step.sharedKeyHex);
-    services.svc.closeSessionsForDevice(pr.deviceId, CLOSE_REASON_REPLACED);
-    logMsg(LogLevel::INFO, "pairing",
-           "Paired device via SPAKE2+: " + pr.deviceId + " (" + pr.clientIP + ")");
     JsonOut ok;
     ok["ok"] = true;
-    ok["message"] = "paired successfully";
+    ok["step"] = "confirm";
+    ok["pakeSessionId"] = step.pakeSessionId;
     ok["pake"]["suite"] = pr.pakeSuite;
     ok["pake"]["msg2"] = step.msg2Hex;
-    ok["pake"]["confirm"] = step.confirmHex;
+    ok["pake"]["confirmServer"] = step.confirmHex;
     ok["protocolVersion"] = pr.protocolVersion;
     replyJson(res, jsonDump(ok));
     return true;
@@ -491,8 +536,29 @@ static bool pairWithServerPin(SessionService& svc, PinRotation& pins, const Pair
 // Path B: register the dish's request; it then polls /api/pair/status. The
 // clientPin is never echoed server-side; the operator must read it off the
 // dish, which is what makes the accept meaningful.
-static void registerClientPinRequest(const PairRequest& pr, Response& res) {
-    submitPairRequest(pr.deviceId, pr.deviceName, pr.clientIP, pr.clientPin);
+static void registerClientPinRequest(const RouteServices& services, const PairRequest& pr,
+                                     Response& res) {
+    const bool allowClosed =
+        g_configStore != nullptr && g_configStore->allowReversePairingWhenWindowClosed();
+    if (!services.pins.isWindowOpen() && !allowClosed) {
+        res.status = 403;
+        JsonOut err;
+        err["ok"] = false;
+        err["error"] = "pairingWindowClosed";
+        replyJson(res, jsonDump(err));
+        return;
+    }
+    int retryAfterSec = 0;
+    if (!trySubmitPairRequest(pr.deviceId, pr.deviceName, pr.clientIP, pr.clientPin,
+                              retryAfterSec)) {
+        res.status = 429;
+        JsonOut err;
+        err["ok"] = false;
+        err["error"] = "rateLimited";
+        err["retryAfterSec"] = retryAfterSec;
+        replyJson(res, jsonDump(err));
+        return;
+    }
     logMsg(LogLevel::INFO, "pairing",
            "Pairing request from " + (pr.deviceName.empty() ? pr.deviceId : pr.deviceName) + " (" +
                pr.clientIP + ") awaiting operator approval");
@@ -516,11 +582,11 @@ static void pairRoute(const RouteServices& services, const Request& req, Respons
     }
     if (!protocolVersionOk(req.body, res, pr.protocolVersion)) return;
     if (!pr.hmacProof.empty() && tryRotateKey(services.svc, pr, res)) return;
-    if (!pr.pakeSuite.empty() && !pr.pakeMsg1.empty() && pairWithPake(services, pr, res)) return;
+    if (!pr.pakeSuite.empty() && pairWithPake(services, pr, res)) return;
     if (!pr.qrSecret.empty() && pairWithQrSecret(services.svc, services.pins, pr, res)) return;
     if (!pr.pin.empty() && pairWithServerPin(services.svc, services.pins, pr, res)) return;
     if (!pr.clientPin.empty()) {
-        registerClientPinRequest(pr, res);
+        registerClientPinRequest(services, pr, res);
         return;
     }
     logMsg(LogLevel::WARN, "pairing", "Invalid or empty PIN attempt from " + pr.clientIP);
@@ -675,6 +741,12 @@ static void hostProbeRoute(const Request&, Response& res) {
     j["gamestreamHost"]["enabled"] = cfg->gamestreamHost;
     j["gamestreamHost"]["httpPort"] = gsHttp;
     j["gamestreamHost"]["httpsPort"] = gsHttp > 5 ? (gsHttp - 5) : 47984;
+    j["multiStream"]["supported"] = true;
+    j["multiStream"]["maxStreams"] = satellite::screen::MAX_ACTIVE_STREAMS;
+    j["multiStream"]["maxCastLanes"] = satellite::screen::MAX_CAST_LANES_V8;
+    j["inputModel"]["maxGamepads"] = MAX_BACKEND_CONTROLLERS;
+    j["inputModel"]["multiCursorDesktop"] = false;
+    j["inputModel"]["perDisplayAbsolutePointer"] = true;
     replyJson(res, jsonDump(j));
 }
 
@@ -1093,18 +1165,28 @@ static void screenAppArtRoute(const RouteServices& services, const Request& req,
     if (!screenAuthed(services, req, res, auth)) return;
     const std::string appId = req.matches[1];
     std::string rawVariant = "cover";
-    if (req.has_param("kind")) {
-        rawVariant = req.get_param_value("kind");
-    } else if (req.has_param("variant")) {
+    if (req.has_param("variant")) {
         rawVariant = req.get_param_value("variant");
+    } else if (req.has_param("kind")) {
+        rawVariant = req.get_param_value("kind");
     }
+    const bool strict = req.has_param("strict") && (req.get_param_value("strict") == "1" ||
+                                                    req.get_param_value("strict") == "true");
     const satellite::screen::AppArtVariant variant =
         satellite::screen::parseAppArtVariant(rawVariant);
     const std::string ifNoneMatch = req.get_header_value("If-None-Match");
     const satellite::screen::ArtLookupResult lookup =
-        services.screen->lookupArt(appId, variant, ifNoneMatch);
+        services.screen->lookupArt(appId, variant, ifNoneMatch, !strict);
+    const std::string resolvedVariantName =
+        satellite::screen::appArtVariantName(lookup.resolvedVariant);
+    const std::string resolvedAspect =
+        !lookup.aspect.empty()
+            ? lookup.aspect
+            : std::string(satellite::screen::appArtVariantAspect(lookup.resolvedVariant));
     if (lookup.status == satellite::screen::ArtLookupStatus::NotModified) {
         if (!lookup.etag.empty()) res.set_header("ETag", lookup.etag);
+        res.set_header("X-Dish-Art-Variant", resolvedVariantName);
+        if (!resolvedAspect.empty()) res.set_header("X-Dish-Art-Aspect", resolvedAspect);
         res.set_header("Cache-Control", ART_CACHE_CONTROL);
         res.set_header("X-Content-Type-Options", "nosniff");
         res.status = 304;
@@ -1125,15 +1207,208 @@ static void screenAppArtRoute(const RouteServices& services, const Request& req,
     if (!etag.empty()) {
         res.set_header("ETag", etag);
         if (satellite::ifNoneMatchHits(ifNoneMatch, etag)) {
+            res.set_header("X-Dish-Art-Variant", resolvedVariantName);
+            if (!resolvedAspect.empty()) res.set_header("X-Dish-Art-Aspect", resolvedAspect);
             res.set_header("Cache-Control", ART_CACHE_CONTROL);
             res.set_header("X-Content-Type-Options", "nosniff");
             res.status = 304;
             return;
         }
     }
+    res.set_header("X-Dish-Art-Variant", resolvedVariantName);
+    if (!resolvedAspect.empty()) res.set_header("X-Dish-Art-Aspect", resolvedAspect);
     res.set_header("Cache-Control", ART_CACHE_CONTROL);
     res.set_header("X-Content-Type-Options", "nosniff");
     res.set_content(lookup.file->bytes, std::string(sniffedType));
+}
+
+static void replyV8RegistryError(Response& res, satellite::screen::RegistryError err,
+                                 uint32_t maxVirtualDisplays = 0U,
+                                 const std::string& fallbackDisplayId = {}) {
+    using satellite::screen::RegistryError;
+    int status = 400;
+    std::string msg = "invalid request";
+    switch (err) {
+    case RegistryError::None:
+        return;
+    case RegistryError::InvalidRequest:
+    case RegistryError::ViewerNeeded:
+        status = 400;
+        msg = "invalid stream request";
+        break;
+    case RegistryError::Forbidden:
+        status = 403;
+        msg = "forbidden";
+        break;
+    case RegistryError::TakeoverRequiresAdmin:
+        status = 403;
+        msg = "takeover requires admin role";
+        break;
+    case RegistryError::UnknownStream:
+    case RegistryError::UnknownDisplay:
+    case RegistryError::UnknownApp:
+    case RegistryError::UnknownTarget:
+        status = 404;
+        msg = "not found";
+        break;
+    case RegistryError::VirtualDisplayLimitReached:
+        status = 409;
+        msg = "virtual display limit reached";
+        break;
+    case RegistryError::NothingPlayable:
+        status = 422;
+        msg = "nothing playable";
+        break;
+    case RegistryError::StreamLimitReached:
+    case RegistryError::CastLimitReached:
+    case RegistryError::VirtualDisplayDriverUnavailable:
+        status = 503;
+        msg = "capacity unavailable";
+        break;
+    }
+    res.status = status;
+    JsonOut j;
+    j["ok"] = false;
+    j["error"] = msg;
+    j["code"] = satellite::screen::registryErrorCode(err);
+    if (err == RegistryError::VirtualDisplayLimitReached) {
+        j["maxVirtualDisplays"] = maxVirtualDisplays;
+        if (!fallbackDisplayId.empty()) j["fallbackAttachDisplayId"] = fallbackDisplayId;
+    }
+    replyJson(res, jsonDump(j));
+}
+
+static void createStreamV8Route(const RouteServices& services, const Request& req, Response& res) {
+    if (!g_appRunning) {
+        replyError(res, 503, "shutting down");
+        return;
+    }
+    ClientAuth auth;
+    if (!screenAuthed(services, req, res, auth)) return;
+    Json body;
+    satellite::screen::CreateStreamRequest createReq;
+    if (!jsonRequestBody(req.body, body) ||
+        !satellite::screen::parseCreateStreamRequest(body, createReq)) {
+        replyV8RegistryError(res, satellite::screen::RegistryError::InvalidRequest);
+        return;
+    }
+    satellite::screen::ScreenCaller caller{auth.deviceId, auth.device.name, auth.pairingKey,
+                                           satellite::parseIPv4Nbo(req.remote_addr)};
+    satellite::screen::StreamEntry entry;
+    satellite::screen::StreamSalt salt{};
+    satellite::screen::ViewerTag tag{};
+    uint16_t port = 0;
+    const auto out = services.screen->createStreamV8(caller, auth.device.role, createReq, &entry,
+                                                     &salt, &tag, &port);
+    sodium_memzero(caller.pairingKey.data(), caller.pairingKey.size());
+    if (out.error != satellite::screen::RegistryError::None) {
+        replyV8RegistryError(res, out.error, out.maxVirtualDisplays, out.fallbackAttachDisplayId);
+        return;
+    }
+    res.status = 201;
+    JsonOut j;
+    j["ok"] = true;
+    j["stream"] = satellite::screen::streamEntryJson(entry, auth.device.role == DeviceRole::Admin);
+    j["port"] = port;
+    j["salt"] = hexEncode(salt.data(), salt.size());
+    j["viewerTag"] = hexEncode(tag.data(), tag.size());
+    replyJson(res, jsonDump(j));
+}
+
+static void patchStreamV8Route(const RouteServices& services, const Request& req, Response& res) {
+    ClientAuth auth;
+    if (!screenAuthed(services, req, res, auth)) return;
+    const uint32_t streamId =
+        static_cast<uint32_t>(std::strtoul(req.matches[1].str().c_str(), nullptr, 10));
+    Json body;
+    satellite::screen::PatchStreamRequest patchReq;
+    if (!jsonRequestBody(req.body, body) ||
+        !satellite::screen::parsePatchStreamRequest(body, patchReq)) {
+        replyV8RegistryError(res, satellite::screen::RegistryError::InvalidRequest);
+        return;
+    }
+    satellite::screen::StreamEntry entry;
+    const auto out =
+        services.screen->patchStreamV8(auth.deviceId, auth.device.role, streamId, patchReq, &entry);
+    if (out.error != satellite::screen::RegistryError::None) {
+        replyV8RegistryError(res, out.error);
+        return;
+    }
+    JsonOut j;
+    j["ok"] = true;
+    j["fastPath"] = out.fastPath;
+    j["stream"] = satellite::screen::streamEntryJson(entry, auth.device.role == DeviceRole::Admin);
+    replyJson(res, jsonDump(j));
+}
+
+static void deleteStreamV8Route(const RouteServices& services, const Request& req, Response& res) {
+    ClientAuth auth;
+    if (!screenAuthed(services, req, res, auth)) return;
+    const uint32_t streamId =
+        static_cast<uint32_t>(std::strtoul(req.matches[1].str().c_str(), nullptr, 10));
+    const bool stopApp = req.has_param("stopApp") && (req.get_param_value("stopApp") == "1" ||
+                                                      req.get_param_value("stopApp") == "true");
+    const auto out =
+        services.screen->deleteStreamV8(auth.deviceId, auth.device.role, streamId, stopApp);
+    if (out.error != satellite::screen::RegistryError::None) {
+        replyV8RegistryError(res, out.error);
+        return;
+    }
+    JsonOut j;
+    j["ok"] = true;
+    j["streamId"] = streamId;
+    replyJson(res, jsonDump(j));
+}
+
+static void screenDisplaysV8Route(const RouteServices& services, const Request& req,
+                                  Response& res) {
+    ClientAuth auth;
+    if (!screenAuthed(services, req, res, auth)) return;
+    const auto snap = services.screen->registrySnapshot(auth.deviceId, auth.device.role);
+    const auto ov = services.screen->overview();
+    replyJson(res,
+              jsonDump(satellite::screen::displaysResponseJson(snap, ov.virtualDisplayDriver)));
+}
+
+static void streamInputPolicyV8Route(const RouteServices& services, const Request& req,
+                                     Response& res) {
+    ClientAuth auth;
+    if (!screenAuthed(services, req, res, auth)) return;
+    const uint32_t streamId =
+        static_cast<uint32_t>(std::strtoul(req.matches[1].str().c_str(), nullptr, 10));
+    const Json body = parseBody(req.body);
+    const auto parsed = satellite::screen::parseInputControlMode(jsonStr(body, "inputPolicy"));
+    if (!parsed) {
+        replyV8RegistryError(res, satellite::screen::RegistryError::InvalidRequest);
+        return;
+    }
+    const auto err =
+        services.screen->setStreamInputPolicy(auth.deviceId, auth.device.role, streamId, *parsed);
+    if (err != satellite::screen::RegistryError::None) {
+        replyV8RegistryError(res, err);
+        return;
+    }
+    JsonOut j;
+    j["ok"] = true;
+    j["streamId"] = streamId;
+    j["inputPolicy"] = satellite::screen::inputControlModeName(*parsed);
+    replyJson(res, jsonDump(j));
+}
+
+static void panicMuteV8Route(const RouteServices& services, const Request& req, Response& res) {
+    ClientAuth auth;
+    if (!screenAuthed(services, req, res, auth)) return;
+    const Json body = parseBody(req.body);
+    const bool muted = jsonBool(body, "muted", true);
+    const auto err = services.screen->setPanicMuteGuests(auth.device.role, muted);
+    if (err != satellite::screen::RegistryError::None) {
+        replyV8RegistryError(res, err);
+        return;
+    }
+    JsonOut j;
+    j["ok"] = true;
+    j["panicMutedGuests"] = muted;
+    replyJson(res, jsonDump(j));
 }
 
 static void registerScreenRoutes(httplib::Server& server, const RouteServices& services) {
@@ -1142,6 +1417,25 @@ static void registerScreenRoutes(httplib::Server& server, const RouteServices& s
     });
     server.Post("/api/screen", [services](const Request& req, Response& res) {
         writeScreenRoute(services, req, res);
+    });
+    server.Post("/api/screen/streams", [services](const Request& req, Response& res) {
+        createStreamV8Route(services, req, res);
+    });
+    server.Patch(R"(/api/screen/streams/(\d+))", [services](const Request& req, Response& res) {
+        patchStreamV8Route(services, req, res);
+    });
+    server.Delete(R"(/api/screen/streams/(\d+))", [services](const Request& req, Response& res) {
+        deleteStreamV8Route(services, req, res);
+    });
+    server.Post(R"(/api/screen/streams/(\d+)/input-policy)",
+                [services](const Request& req, Response& res) {
+                    streamInputPolicyV8Route(services, req, res);
+                });
+    server.Post("/api/screen/roster/panic-mute", [services](const Request& req, Response& res) {
+        panicMuteV8Route(services, req, res);
+    });
+    server.Get("/api/screen/displays", [services](const Request& req, Response& res) {
+        screenDisplaysV8Route(services, req, res);
     });
     server.Post("/api/screen/overlay", [services](const Request& req, Response& res) {
         overlayScreenRoute(services, req, res);

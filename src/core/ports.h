@@ -172,6 +172,14 @@ class IGamepadPort {
         return false;
     }
 
+    // Protocol 8 display-scoped absolute pointer (projects xNorm/yNorm onto the
+    // display identified by `displayKey` inside LockFreeDisplayRectTable).
+    virtual bool submitAbsolutePointerOnDisplay(uint32_t /*displayKey*/, uint16_t xNorm,
+                                                uint16_t yNorm, const MouseButtons& buttons,
+                                                uint8_t flags, int wheelV = 0, int wheelH = 0) {
+        return submitAbsolutePointer(xNorm, yNorm, buttons, flags, wheelV, wheelH);
+    }
+
     // Protocol 7 keyboard injection (USB HID Usage Page 0x07).
     virtual bool submitKeyboard(uint16_t /*hidUsage*/, uint16_t /*modifiers*/, uint8_t /*flags*/) {
         return false;

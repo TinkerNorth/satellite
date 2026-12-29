@@ -163,9 +163,12 @@ ViewerDescriptor applyQuickSettings(const ViewerDescriptor& base, const QuickSet
             v.displayHdr10 = false;
             for (size_t i = 0; i < n; ++i) v.video[i].hdr10 = false;
         } else if (*qs.hdr == HdrMode::Hdr10) {
-            v.displayHdr10 = true;
+            // Clamp HDR10 quick setting against the viewer's advertised display HDR10
+            // support and 10-bit codec capability so forcing HDR10 on an SDR-only
+            // client never produces unplayable PQ frames (P1-7).
+            v.displayHdr10 = base.displayHdr10;
             for (size_t i = 0; i < n; ++i) {
-                if (codecSupportsHdr10(v.video[i].codec)) v.video[i].hdr10 = true;
+                v.video[i].hdr10 = base.displayHdr10 && codecSupportsHdr10(v.video[i].codec);
             }
         }
     }

@@ -1210,6 +1210,13 @@ bool HidMaestroAdapter::submitAbsolutePointer(uint16_t normX, uint16_t normY,
     return injectAbsolutePointer(relMouseBtns_, normX, normY, buttons, flags, wheelV, wheelH);
 }
 
+bool HidMaestroAdapter::submitAbsolutePointerOnDisplay(uint32_t displayKey, uint16_t normX,
+                                                       uint16_t normY, const MouseButtons& buttons,
+                                                       uint8_t flags, int wheelV, int wheelH) {
+    return injectAbsolutePointerOnDisplay(relMouseBtns_, displayKey, normX, normY, buttons, flags,
+                                          wheelV, wheelH);
+}
+
 bool HidMaestroAdapter::submitKeyboard(uint16_t hidUsage, uint16_t /*modifiers*/, uint8_t flags) {
     return injectKeyboard(injectedKbd_, hidUsage, flags);
 }
@@ -1217,6 +1224,12 @@ bool HidMaestroAdapter::submitKeyboard(uint16_t hidUsage, uint16_t /*modifiers*/
 void HidMaestroAdapter::releaseAllKeys() { releaseAllInjectedKeys(injectedKbd_); }
 
 bool HidMaestroAdapter::submitText(std::string_view utf8) { return injectUnicodeText(utf8); }
+
+bool HidMaestroAdapter::submitTouch(const TouchReport& report) {
+    return touchPen_.submitTouch(report);
+}
+
+bool HidMaestroAdapter::submitPen(const PenReport& report) { return touchPen_.submitPen(report); }
 
 bool HidMaestroAdapter::supportsMotionForType(uint8_t controllerType) const {
     return controllerTypeHasMotion(controllerType);

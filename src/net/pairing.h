@@ -38,6 +38,13 @@ struct PairRequestView {
 void submitPairRequest(const std::string& deviceId, const std::string& deviceName,
                        const std::string& clientIP, const std::string& clientPin);
 
+// Rate-limited variant enforcing at most 2 Path-B requests per IP per 60 s
+// (P2-1 reverse-pairing spam mitigation). Returns false and fills
+// `outRetryAfterSec` when throttled.
+bool trySubmitPairRequest(const std::string& deviceId, const std::string& deviceName,
+                          const std::string& clientIP, const std::string& clientPin,
+                          int& outRetryAfterSec);
+
 // Operator rejects. Returns true iff a request for deviceId existed. The
 // request is erased so the dish's next poll reads None.
 bool denyPairRequest(const std::string& deviceId);

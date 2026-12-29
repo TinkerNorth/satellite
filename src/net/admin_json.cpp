@@ -134,6 +134,9 @@ std::string buildDevicesJson(const SessionService& svc) {
         o["name"] = d.name;
         o["lastIP"] = d.lastIP;
         o["pairedAt"] = d.pairedAt;
+        o["role"] = deviceRoleName(d.role);
+        if (!d.formFactor.empty()) o["formFactor"] = d.formFactor;
+        if (!d.platform.empty()) o["platform"] = d.platform;
         o["state"] = deviceLinkStateName(s);
         arr.push_back(std::move(o));
     }

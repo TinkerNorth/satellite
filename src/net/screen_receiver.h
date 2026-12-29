@@ -19,7 +19,7 @@ class ScreenReceiver {
     struct Shared {
         IMediaSocket& socket;
         const LaneTable& table;
-        const std::atomic<CastLane*>& cast;
+        const CastLaneTable& castTable;
         LaneInboundRing& inbound;
         LaneCounters& counters;
         TimedWake& sender;

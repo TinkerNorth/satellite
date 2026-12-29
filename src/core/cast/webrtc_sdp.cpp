@@ -326,6 +326,14 @@ void parseMediaAttribute(std::string_view attr, RawMediaBuilder& builder) {
         if (const auto v = parseUint(attr.substr(9)); v && *v >= 5 && *v <= 120) {
             builder.section.maxPtimeMs = *v;
         }
+    } else if (attr.starts_with("sctp-port:")) {
+        if (const auto v = parseUint(attr.substr(10)); v && *v >= 1 && *v <= 65535) {
+            builder.section.sctpPort = static_cast<uint16_t>(*v);
+        }
+    } else if (attr.starts_with("max-message-size:")) {
+        if (const auto v = parseUint(attr.substr(17)); v && *v > 0) {
+            builder.section.maxMessageSize = *v;
+        }
     } else if (attr.starts_with("rtpmap:")) {
         std::string_view rest = attr.substr(7);
         const std::optional<uint32_t> pt = parseUint(nextToken(rest));
@@ -406,6 +414,14 @@ bool canAcceptTransport(const MediaSectionOffer& section) noexcept {
            section.fingerprint.has_value() &&
            (section.setup == SdpSetup::Actpass || section.setup == SdpSetup::Active) &&
            directionAllowsSend(section.direction);
+}
+
+bool canAcceptDataChannel(const MediaSectionOffer& section) noexcept {
+    return section.kind == SdpMediaKind::Application && !section.iceUfrag.empty() &&
+           !section.icePwd.empty() && section.fingerprint.has_value() &&
+           (section.setup == SdpSetup::Actpass || section.setup == SdpSetup::Active) &&
+           equalsIgnoreCase(section.proto, "UDP/DTLS/SCTP") &&
+           equalsIgnoreCase(section.firstFmt, "webrtc-datachannel");
 }
 
 uint32_t hostCandidatePriority(size_t index) noexcept {
@@ -556,14 +572,22 @@ std::optional<ParsedSdpOffer> parseOfferSdp(std::string_view sdp) {
 std::optional<BuiltSdpAnswer> buildAnswerSdp(const ParsedSdpOffer& offer,
                                              const SdpAnswerConfig& config) {
     if (!validIceToken(config.localUfrag, 4, 256) || !validIceToken(config.localPwd, 22, 256) ||
-        !validSdpToken(config.cname) || config.videoSsrc == 0 || config.port == 0 ||
-        config.candidateIpv4s.empty()) {
+        !validSdpToken(config.cname) || !validSdpToken(config.videoStreamId) ||
+        config.videoSsrc == 0 || config.port == 0 || config.candidateIpv4s.empty()) {
         return std::nullopt;
+    }
+    // WRT-08 invariant: refuse to emit identical video/audio stream IDs unless A/V sync is
+    // explicitly requested.
+    if (config.wantAudio && !config.syncAudioVideo) {
+        if (!validSdpToken(config.audioStreamId) || config.videoStreamId == config.audioStreamId) {
+            return std::nullopt;
+        }
     }
 
     int videoIdx = -1;
     const H264Offer* chosenH264 = nullptr;
     int audioIdx = -1;
+    int appIdx = -1;
     for (size_t i = 0; i < offer.sections.size(); ++i) {
         const MediaSectionOffer& sec = offer.sections[i];
         if (sec.kind == SdpMediaKind::Video && videoIdx < 0 && canAcceptTransport(sec)) {
@@ -574,6 +598,9 @@ std::optional<BuiltSdpAnswer> buildAnswerSdp(const ParsedSdpOffer& offer,
         } else if (sec.kind == SdpMediaKind::Audio && audioIdx < 0 && config.wantAudio &&
                    config.audioSsrc != 0 && sec.opus && canAcceptTransport(sec)) {
             audioIdx = static_cast<int>(i);
+        } else if (sec.kind == SdpMediaKind::Application && appIdx < 0 &&
+                   config.enableDataChannel && canAcceptDataChannel(sec)) {
+            appIdx = static_cast<int>(i);
         }
     }
     if (videoIdx < 0 || chosenH264 == nullptr) return std::nullopt;
@@ -588,6 +615,8 @@ std::optional<BuiltSdpAnswer> buildAnswerSdp(const ParsedSdpOffer& offer,
     out.videoPayloadType = chosenH264->payloadType;
     out.videoFeedback = chosenH264->feedback;
     out.videoExtensions = videoSec.extensions;
+    out.videoCname = config.syncAudioVideo ? config.cname : (config.cname + "-v");
+    out.audioCname = config.syncAudioVideo ? config.cname : (config.cname + "-a");
 
     uint32_t audioMinPtimeMs = 10;
     if (audioIdx >= 0) {
@@ -603,6 +632,14 @@ std::optional<BuiltSdpAnswer> buildAnswerSdp(const ParsedSdpOffer& offer,
             audioMinPtimeMs = audioSec.opus->minPtimeMs;
         }
     }
+    if (appIdx >= 0) {
+        const MediaSectionOffer& appSec = offer.sections[static_cast<size_t>(appIdx)];
+        out.dataChannelAccepted = true;
+        out.appMid = appSec.mid;
+        out.sctpPort = appSec.sctpPort != 0 ? appSec.sctpPort : 5000U;
+        out.maxMessageSize =
+            appSec.maxMessageSize != 0 ? std::min<uint32_t>(appSec.maxMessageSize, 65536U) : 65536U;
+    }
 
     const std::string connIp = formatIPv4Nbo(config.candidateIpv4s.front());
     const std::string fpText = formatFingerprint(config.localFingerprint);
@@ -616,9 +653,15 @@ std::optional<BuiltSdpAnswer> buildAnswerSdp(const ParsedSdpOffer& offer,
     if (!out.videoMid.empty()) {
         std::string bundle = "a=group:BUNDLE " + out.videoMid;
         if (out.audioAccepted && !out.audioMid.empty()) bundle += " " + out.audioMid;
+        if (out.dataChannelAccepted && !out.appMid.empty()) bundle += " " + out.appMid;
         appendLine(sdp, bundle);
     }
-    appendLine(sdp, "a=msid-semantic: WMS satellite");
+    if (out.audioAccepted && config.audioStreamId != config.videoStreamId) {
+        appendLine(sdp,
+                   "a=msid-semantic: WMS " + config.videoStreamId + " " + config.audioStreamId);
+    } else {
+        appendLine(sdp, "a=msid-semantic: WMS " + config.videoStreamId);
+    }
 
     bool wroteCandidates = false;
     for (size_t i = 0; i < offer.sections.size(); ++i) {
@@ -644,10 +687,11 @@ std::optional<BuiltSdpAnswer> buildAnswerSdp(const ParsedSdpOffer& offer,
             if (out.videoFeedback.pli) appendLine(sdp, "a=rtcp-fb:" + pt + " nack pli");
             if (out.videoFeedback.fir) appendLine(sdp, "a=rtcp-fb:" + pt + " ccm fir");
             if (out.videoFeedback.transportCc) appendLine(sdp, "a=rtcp-fb:" + pt + " transport-cc");
-            appendLine(sdp, "a=msid:satellite video");
+            appendLine(sdp, "a=msid:" + config.videoStreamId + " video");
             appendLine(sdp,
-                       "a=ssrc:" + std::to_string(config.videoSsrc) + " cname:" + config.cname);
-            appendLine(sdp, "a=ssrc:" + std::to_string(config.videoSsrc) + " msid:satellite video");
+                       "a=ssrc:" + std::to_string(config.videoSsrc) + " cname:" + out.videoCname);
+            appendLine(sdp, "a=ssrc:" + std::to_string(config.videoSsrc) +
+                                " msid:" + config.videoStreamId + " video");
             if (!wroteCandidates) {
                 appendCandidates(sdp, config);
                 wroteCandidates = true;
@@ -667,10 +711,23 @@ std::optional<BuiltSdpAnswer> buildAnswerSdp(const ParsedSdpOffer& offer,
             appendLine(sdp, fmtp);
             appendLine(sdp, "a=ptime:" + std::to_string(out.audioPtimeMs));
             if (out.audioFeedback.transportCc) appendLine(sdp, "a=rtcp-fb:" + pt + " transport-cc");
-            appendLine(sdp, "a=msid:satellite audio");
+            const std::string& aStream =
+                config.syncAudioVideo ? config.videoStreamId : config.audioStreamId;
+            appendLine(sdp, "a=msid:" + aStream + " audio");
             appendLine(sdp,
-                       "a=ssrc:" + std::to_string(config.audioSsrc) + " cname:" + config.cname);
-            appendLine(sdp, "a=ssrc:" + std::to_string(config.audioSsrc) + " msid:satellite audio");
+                       "a=ssrc:" + std::to_string(config.audioSsrc) + " cname:" + out.audioCname);
+            appendLine(sdp, "a=ssrc:" + std::to_string(config.audioSsrc) + " msid:" + aStream +
+                                " audio");
+            if (!wroteCandidates) {
+                appendCandidates(sdp, config);
+                wroteCandidates = true;
+            }
+        } else if (idx == appIdx) {
+            appendLine(sdp, "m=application " + std::to_string(config.port) + " " + sec.proto + " " +
+                                sec.firstFmt);
+            appendTransportHeader(sdp, sec, config, connIp, fpText);
+            appendLine(sdp, "a=sctp-port:" + std::to_string(out.sctpPort));
+            appendLine(sdp, "a=max-message-size:" + std::to_string(out.maxMessageSize));
             if (!wroteCandidates) {
                 appendCandidates(sdp, config);
                 wroteCandidates = true;

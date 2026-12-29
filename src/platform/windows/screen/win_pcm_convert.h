@@ -86,25 +86,36 @@ WinDownmixMatrix buildWinDownmixMatrix(uint16_t channels, uint32_t channelMask) 
 void downmixWinPcmToStereo(const uint8_t* data, size_t frames, const WinPcmFormat& format,
                            const WinDownmixMatrix& matrix, bool silent, float* outStereo) noexcept;
 
-// Allocation-free hot-path pipeline: downmix -> polyphase resample to 48 kHz ->
-// 240-frame (5 ms) PcSoundBlock chunker. All buffers are sized in configure().
+// Reorders Windows WAVEFORMATEXTENSIBLE 5.1/7.1 PCM into RFC 7845 Vorbis channel order:
+//   5.1: Windows [FL,FR,FC,LFE,BL/SL,BR/SR] -> Vorbis [FL,FC,FR,RL,RR,LFE]
+//   7.1: Windows [FL,FR,FC,LFE,BL,BR,SL,SR] -> Vorbis [FL,FC,FR,SL,SR,RL,RR,LFE]
+// Returns the output channel count (2, 6, or 8). Allocates nothing.
+uint8_t capturedVorbisChannels(const WinPcmFormat& format) noexcept;
+void reorderWinPcmToVorbis(const uint8_t* data, size_t frames, const WinPcmFormat& format,
+                           bool silent, float* outVorbis) noexcept;
+
+// Allocation-free hot-path pipeline: downmix or RFC 7845 multichannel reorder ->
+// polyphase resample to 48 kHz -> 240-frame (5 ms) PcSoundBlock / PcAudioBlock
+// chunker. All buffers are sized in configure().
 class WinPcmPipeline {
   public:
     WinPcmPipeline() = default;
 
-    // Configures for `format` -> 48 kHz stereo and pre-allocates scratch memory.
-    // Returns false when `format` is invalid.
-    bool configure(const WinPcmFormat& format);
+    // Configures for `format` -> 48 kHz stereo (or 5.1/7.1 RFC 7845 Vorbis when
+    // `preserveMultichannel` is true and `format.channels` is 6 or 8) and
+    // pre-allocates scratch memory. Returns false when `format` is invalid.
+    bool configure(const WinPcmFormat& format, bool preserveMultichannel = false);
     void reset() noexcept;
 
     bool configured() const noexcept { return configured_; }
     bool isIdentityRate() const noexcept { return upsample_ == 1 && downsample_ == 1; }
+    uint8_t outputChannels() const noexcept { return outputChannels_; }
     const WinPcmFormat& format() const noexcept { return format_; }
     bool hasPendingAudio() const noexcept { return pendingNonSilent_; }
 
     // Processes `inputFrames` from `data` (ignored when `silent` is true) and
-    // delivers every completed 240-frame stereo block to `sink.onSound`.
-    // Allocates nothing and takes no lock.
+    // delivers every completed 240-frame block to `sink.onSound` (2ch) or
+    // `sink.onAudio` (5.1 / 7.1 RFC 7845). Allocates nothing and takes no lock.
     void push(const uint8_t* data, size_t inputFrames, bool silent,
               std::chrono::steady_clock::time_point packetStart, ISoundSink& sink) noexcept;
 
@@ -117,12 +128,13 @@ class WinPcmPipeline {
     static constexpr size_t SLICE_INPUT_FRAMES = 960;
 
     void buildFilter();
-    size_t resampleSlice(const float* inStereo, size_t inFrames, bool inputAllZero) noexcept;
-    void emitStereoFrames(const float* stereo, size_t frames,
-                          std::chrono::steady_clock::time_point firstFrameTime,
-                          ISoundSink& sink) noexcept;
+    size_t resampleSlice(const float* inPcm, size_t inFrames, bool inputAllZero) noexcept;
+    void emitFrames(const float* pcm, size_t frames,
+                    std::chrono::steady_clock::time_point firstFrameTime,
+                    ISoundSink& sink) noexcept;
 
     bool configured_ = false;
+    uint8_t outputChannels_ = static_cast<uint8_t>(PC_SOUND_CHANNELS);
     WinPcmFormat format_{};
     WinDownmixMatrix matrix_{};
 
@@ -143,8 +155,8 @@ class WinPcmPipeline {
     std::vector<float> stereoScratch_;
     std::vector<float> resampledScratch_;
 
-    // 240-frame (5 ms) output block accumulator.
-    std::array<float, PC_SOUND_BLOCK_SAMPLES> block_{};
+    // 240-frame (5 ms) output block accumulator (up to 8ch RFC 7845).
+    std::array<float, PC_SOUND_BLOCK_FRAMES * PC_SOUND_MAX_CHANNELS> block_{};
     size_t blockFrames_ = 0;
     std::chrono::steady_clock::time_point blockStart_{};
     bool blockStartValid_ = false;

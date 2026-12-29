@@ -86,6 +86,7 @@ class CastWebRtcPeer {
 
     std::atomic<bool> answerParsed{false};
     std::atomic<bool> appSectionRejected{false};
+    std::atomic<bool> appSectionAccepted{false};
     std::atomic<bool> iceNominated{false};
     std::atomic<bool> dtlsEstablished{false};
     std::atomic<bool> serverFingerprintMatched{false};
@@ -200,6 +201,9 @@ class CastWebRtcPeer {
                 section = "audio";
             } else if (line.starts_with("m=application 0 ")) {
                 appSectionRejected.store(true);
+                section = "application";
+            } else if (line.starts_with("m=application ")) {
+                appSectionAccepted.store(true);
                 section = "application";
             } else if (line.starts_with("a=ice-ufrag:")) {
                 remoteUfrag_ = std::string(line.substr(12));

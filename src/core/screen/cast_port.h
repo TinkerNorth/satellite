@@ -17,12 +17,22 @@
 
 namespace satellite::screen {
 
+struct CastNativeMatch {
+    std::string deviceId;
+    std::string name;
+    bool online = false;
+    std::string platform;
+    bool operator==(const CastNativeMatch&) const = default;
+};
+
 struct CastDevice {
     CastRef ref = 0;    // never 0 and never reused for another device
     std::string target; // "cast:<id>", the same for a device each time it is found
     std::string name;
     std::string model;
     std::vector<uint32_t> addresses{}; // network order; for this program only
+    std::string capabilityTier = "cast-os";
+    std::optional<CastNativeMatch> nativeDish = std::nullopt;
     bool operator==(const CastDevice&) const = default;
 };
 
@@ -53,7 +63,10 @@ struct CastSenderFigures {
     std::optional<uint32_t> lossPerMillion; // nothing until RTCP/TWCC measured it
     uint64_t framesSent = 0;
     uint64_t bytesSent = 0;
+    uint32_t captureUs = 0;
     uint32_t encodeUs = 0;
+    uint32_t hostQueueUs = 0;
+    bool hdr10 = false;
     uint32_t sentFps = 0;
     uint32_t orderedFps = 0;
     bool behind = false;
@@ -96,11 +109,16 @@ class ICastPort {
     virtual void start(CastRef device, uint32_t play, bool sound) = 0;
     virtual void startWith(CastRef device, uint32_t play, bool sound,
                            cast::StreamOverlayMode /*overlay*/,
-                           std::optional<CaptureStrategy> /*captureStrategy*/) {
+                           std::optional<CaptureStrategy> /*captureStrategy*/,
+                           bool /*hostSoundCapable*/ = true,
+                           const std::optional<cast::LaunchAppInfo>& /*app*/ = std::nullopt) {
         start(device, play, sound);
     }
     virtual void setSound(CastRef device, bool sound) = 0;
     virtual void setOverlay(CastRef /*device*/, cast::StreamOverlayMode /*overlay*/) {}
+    virtual void prepareApp(CastRef /*device*/, const cast::LaunchAppInfo& /*app*/) {}
+    virtual void sendNotice(CastRef /*device*/, const std::string& /*kind*/,
+                            const std::string& /*text*/, uint32_t /*durationMs*/ = 4000U) {}
     virtual void stop(CastRef device, EndReason reason) = 0;
     // Nothing while there is no picture on it.
     virtual std::optional<CastPicture> picture(CastRef device) const = 0;

@@ -36,6 +36,7 @@ struct PointerFrame {
     uint32_t stamp = 0;
     int slot = -1;
     uint32_t row = 0;
+    uint32_t displayKey = 0;
     bool sessionScoped = false;
     bool rawRelative = false;
     TouchpadReport report{};
@@ -52,6 +53,7 @@ struct PointerCommand {
         Release,
         ReleaseSession,
         ReleaseAll,
+        ReleaseAllKeys,
         Retry,
         BackdateRefusalLog,
         BackdateRefusalNotify,
@@ -113,6 +115,10 @@ class PointerWorker {
         std::chrono::steady_clock::time_point refusalLoggedAt{};
         bool refusedNotified = false;
         std::chrono::steady_clock::time_point refusedNotifiedAt{};
+        // Per-session 256-bit HID usage page 0x07 held-key bitset (P1-8).
+        std::array<uint64_t, 4> heldKeys{};
+        MouseButtons absButtons{};
+        uint32_t lastDisplayKey = 0;
     };
 
     struct PendingSubmit {
@@ -133,6 +139,10 @@ class PointerWorker {
     void flushPending(PendingSubmit& pending);
     void apply(const PointerCommand& command);
     void releaseAllButtons();
+    void releaseSessionKeys(int slot);
+    void clearAllSessionKeys();
+    bool anyOtherSessionHoldsKey(int skipSlot, uint16_t hidUsage) const noexcept;
+    bool pointerArbitrationAllows(int slot, uint32_t row, uint32_t displayKey, bool hasButtonEdge);
     bool submit(int dx, int dy, int wheel, int wheelH = 0);
     void record(int slot, uint32_t row, bool ok);
     bool sendPointerRefused(int slot, uint32_t row, uint8_t state);
@@ -154,6 +164,7 @@ class PointerWorker {
     // Wait-free overflow flags so post() never spin-yields under service.state
     // even if the MPSC command ring is momentarily saturated.
     std::atomic<bool> overflowReleaseAll_{false};
+    std::atomic<bool> overflowReleaseAllKeys_{false};
     std::atomic<bool> overflowRetry_{false};
     satellite::WorkerWake wake_;
     std::atomic<bool> stopping_{false};
@@ -169,5 +180,10 @@ class PointerWorker {
     std::array<Pad, MAX_BACKEND_CONTROLLERS + 1> pads_{};
     std::array<Pad, MAX_SESSIONS> sessionPads_{};
     std::array<Session, MAX_SESSIONS> sessions_{};
+    // 250 ms hysteresis pointer arbitration state (owned strictly by ThreadRole::Pointer).
+    int pointerOwnerSlot_ = -1;
+    uint32_t pointerOwnerRow_ = 0;
+    uint32_t pointerOwnerDisplayKey_ = 0;
+    std::chrono::steady_clock::time_point pointerOwnerLastAt_{};
     std::thread thread_;
 };

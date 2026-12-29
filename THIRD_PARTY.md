@@ -29,6 +29,7 @@ to the files that pin them.
 | [nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers) | 11.1.5.4 | `MIT` | Windows only. Official NVIDIA Video Codec SDK C header `lib/nvenc/nvEncodeAPI.h`, compiled in to call System32 `nvEncodeAPI64.dll` at runtime. | Keep the copyright and permission notice below |
 | [AMD AMF](https://github.com/GPUOpen-LibrariesAndSDKs/AMF) | 1.5.3 | `MIT` | Windows only. Official Advanced Media Framework headers under `lib/amf/`, compiled in to call System32 `amfrt64.dll` at runtime. | Keep the copyright and permission notice below |
 | [Intel libvpl](https://github.com/intel/libvpl) | 2.18.0 | `MIT` | Windows only. Official Intel Video Processing Library C API headers under `lib/vpl/`, compiled in to call the driver-registered Quick Sync runtime DLL at runtime. | Keep the copyright and permission notice below |
+| [satellite-display](https://github.com/TinkerNorth/satellite-display) | 1.2 (Phase B) | `MIT` | Windows driver (`drivers/satdisplay/`) and host Protocol 1.2 / ring-reader integration (`src/core/screen/satdisplay_protocol.*`, `src/platform/windows/screen/satdisplay_*`). | Keep the copyright and permission notice below |
 | [openscreen](https://github.com/chromium/openscreen)'s Cast certificates | dd93959109fdb354d6dc247a5a3fe988344c5fb6 | `BSD-3-Clause` | Compiled in on every platform as data (`src/net/cast_roots.cpp`), no code: the three certificates of Google's that a Cast device's proof ends at, which run out on 2032-12-12, 2034-03-28 and 2036-07-27, and the revocation list Google signed for Chromium. Three device chains serve the tests alone. Sources in `lib/VENDORED.md`. | Keep the copyright notice and conditions below |
 | Linux system libraries: libcurl, GTK 3, libayatana-appindicator, libnotify | the distribution's | `curl`, `LGPL-2.1-or-later`, `LGPL-3.0-only` / `LGPL-2.1-only`, `LGPL-2.1-or-later` | Linked dynamically from the user's distribution (the AppImage carries the copies linuxdeploy bundles). The tray libraries are optional at build time. | None beyond the libraries' own terms for a dynamic link |
 | [Kenney Input Prompts](https://kenney.nl/assets/input-prompts) | the pack as vendored | `CC0-1.0` | The controller artwork under `web/img/icons/ctrl-*.svg` and `web/img/catalog/`, recolored. See [`DESIGN.md`](DESIGN.md). | None (public domain dedication) |
@@ -182,3 +183,14 @@ SPDX-License-Identifier: MIT
 
 The full MIT text is Intel libvpl's `LICENSE`
 (<https://github.com/intel/libvpl/blob/master/LICENSE>).
+
+### satellite-display
+
+```
+Copyright (c) 2026 TinkerNorth
+SPDX-License-Identifier: MIT
+```
+
+Ported under the MIT License from TinkerNorth `satellite-display` into
+`drivers/satdisplay/`, `src/core/screen/satdisplay_protocol.*`, and
+`src/platform/windows/screen/satdisplay_*`.

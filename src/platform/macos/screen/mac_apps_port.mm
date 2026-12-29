@@ -840,9 +840,11 @@ std::optional<AppArtFile> MacAppsPort::appArt(const std::string& id, std::string
 }
 
 ArtLookupResult MacAppsPort::lookupArt(const std::string& id, std::string_view variant,
-                                       std::string_view ifNoneMatch) {
-    if (!impl_->libraryIndex) return {ArtLookupStatus::NotFound, std::nullopt, {}};
-    return impl_->libraryIndex->getArt(id, variant, ifNoneMatch);
+                                       std::string_view ifNoneMatch, bool allowFallback) {
+    if (!impl_->libraryIndex) {
+        return {ArtLookupStatus::NotFound, std::nullopt, {}, parseAppArtVariant(variant), {}};
+    }
+    return impl_->libraryIndex->getArt(id, variant, ifNoneMatch, allowFallback);
 }
 
 uint64_t MacAppsPort::catalogVersion() const {

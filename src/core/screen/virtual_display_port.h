@@ -62,9 +62,25 @@ class IDisplayTopologyPort {
     virtual bool blankPhysicalMonitors(const std::string& virtualDisplayId,
                                        std::string& errorDetail) = 0;
 
+    // Multi-virtual-display blanking: preserves ALL listed active virtual displays
+    // at non-overlapping positions while blanking only physical monitors.
+    virtual bool blankPhysicalMonitorsList(const std::vector<std::string>& activeVirtualDisplayIds,
+                                           std::string& errorDetail) {
+        return blankPhysicalMonitors(
+            activeVirtualDisplayIds.empty() ? std::string() : activeVirtualDisplayIds.front(),
+            errorDetail);
+    }
+
     // Immediately restores all physical monitors from the saved journal/state
     // and clears dirty journal flags. Safe to call repeatedly.
     virtual bool restorePhysicalMonitors(std::string& errorDetail) = 0;
+
+    // Restores physical monitors while optionally preserving active virtual displays
+    // (using SDC_TOPOLOGY_EXTEND on Windows when keepActiveVirtualDisplays is true).
+    virtual bool restorePhysicalMonitorsEx(std::string& errorDetail,
+                                           bool /*keepActiveVirtualDisplays*/) {
+        return restorePhysicalMonitors(errorDetail);
+    }
 
     // Checks for a dirty crash journal on startup and replays it immediately.
     virtual bool recoverFromDirtyJournalOnStartup(std::string& errorDetail) = 0;

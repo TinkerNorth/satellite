@@ -7,6 +7,7 @@
 #pragma once
 
 #include "core/screen/gf256.h"
+#include "core/screen/pass_count.h"
 #include "net/cast_lane.h"
 #include "net/screen_lane.h"
 #include "net/timed_wake.h"
@@ -22,33 +23,14 @@
 
 namespace satellite::screen {
 
-inline constexpr size_t MAX_LANES = 4;
+inline constexpr size_t MAX_LANES = 16;
+inline constexpr size_t MAX_CAST_LANES = 4;
 
-// A hot thread's passes over the table. Odd while it is inside one, so whoever
-// took a stream out of the table knows when nothing can still be using it.
-// Cache-line aligned so senderPass_ and receiverPass_ never false-share.
-#if defined(__APPLE__) && defined(__aarch64__)
-inline constexpr size_t PASS_COUNT_LINE_BYTES = 128;
-#else
-inline constexpr size_t PASS_COUNT_LINE_BYTES = 64;
-#endif
-
-class PassCount {
-  public:
-    void enter() noexcept { count_.value.fetch_add(1, std::memory_order_seq_cst); }
-    void leave() noexcept { count_.value.fetch_add(1, std::memory_order_seq_cst); }
-    uint64_t now() const noexcept { return count_.value.load(std::memory_order_seq_cst); }
-    bool isPast(uint64_t seen) const noexcept { return (seen & 1U) == 0 || now() != seen; }
-
-  private:
-    struct PaddedCount {
-        std::atomic<uint64_t> value{0};
-        std::array<uint8_t, PASS_COUNT_LINE_BYTES - sizeof(std::atomic<uint64_t>)> pad{};
-    };
-    PaddedCount count_{};
-};
+// PassCount is defined in core/screen/pass_count.h so platform capture hubs and
+// fan-out adapters can synchronize quiescent reclamation without pulling net headers.
 
 using LaneTable = std::array<std::atomic<ScreenLane*>, MAX_LANES>;
+using CastLaneTable = std::array<std::atomic<CastLane*>, MAX_CAST_LANES>;
 
 class ScreenLanes {
   public:
@@ -83,17 +65,27 @@ class ScreenLanes {
                               PacingMode pacingMode) noexcept;
     void clearPicture(uint32_t streamId);
 
-    // ---- Cast WebRTC lane sharing the same UDP port ----------------------------
+    // ---- Cast WebRTC lanes sharing the same UDP port (up to MAX_CAST_LANES) ----
     CastLane* openCast(const CastLaneSetup& setup);
-    CastLane* cast() const noexcept { return castOwned_.lane.get(); }
-    bool hasCast() const noexcept { return castOwned_.lane != nullptr; }
+    CastLane* findCast(uint64_t id) const noexcept;
+    CastLane* cast() const noexcept;
+    bool hasCast() const noexcept { return liveCastCount() > 0; }
+    size_t liveCastCount() const noexcept;
+    void installCastSrtp(uint64_t id, std::unique_ptr<net::SrtpSession> sealer,
+                         std::unique_ptr<net::SrtpSession> opener);
     void installCastSrtp(std::unique_ptr<net::SrtpSession> sealer,
                          std::unique_ptr<net::SrtpSession> opener);
+    PictureLink* setCastPicture(uint64_t id, IPicturePort& port, const SendLimits& limits);
     PictureLink* setCastPicture(IPicturePort& port, const SendLimits& limits);
+    void clearCastPicture(uint64_t id);
     void clearCastPicture();
+    void setCastSound(uint64_t id, bool on) noexcept;
     void setCastSound(bool on) noexcept;
+    void updateCastMetrics(uint64_t id, uint32_t decodeUs, uint32_t bufferUs, uint32_t fpsMilli,
+                           uint64_t framesDropped) noexcept;
     void updateCastMetrics(uint32_t decodeUs, uint32_t bufferUs, uint32_t fpsMilli,
                            uint64_t framesDropped) noexcept;
+    void dropCast(uint64_t id);
     void dropCast();
 
     struct Closed {
@@ -139,13 +131,15 @@ class ScreenLanes {
         std::shared_ptr<net::SrtpSession> opener;
     };
     Owned* ownedOf(uint32_t streamId) noexcept;
+    OwnedCast* ownedCastOf(uint64_t id) noexcept;
+    OwnedCast* firstOwnedCast() noexcept;
 
     IMediaSocket& socket_;
     GfMultiplyAdd parityKernel_;
     PictureLink::Wake changed_;
 
     LaneTable table_{};
-    std::atomic<CastLane*> castLane_{nullptr};
+    CastLaneTable castTable_{};
     std::unique_ptr<LaneInboundRing> inbound_;
     LaneCounters counters_;
     TimedWake senderWake_;
@@ -155,7 +149,7 @@ class ScreenLanes {
 
     // The control thread's own.
     std::array<Owned, MAX_LANES> owned_;
-    OwnedCast castOwned_;
+    std::array<OwnedCast, MAX_CAST_LANES> castOwned_;
     std::vector<Retired> retired_;
     uint32_t nextSerial_ = 1;
 

@@ -191,6 +191,7 @@
                 <span data-i18n="dashboard.screen.title">Screen</span>
               </h2>
               <div class="screen-header-actions">
+                <button class="btn btn-undo btn-compact" id="screen-panic-mute" type="button" data-i18n="dashboard.screen.panic-mute" hidden>Panic mute guests</button>
                 <button class="btn btn-undo btn-compact" id="screen-restore-displays" type="button" data-i18n="dashboard.screen.restore-displays" hidden>Restore physical displays</button>
                 <button class="btn btn-undo btn-compact" id="screen-stop" type="button" data-i18n="dashboard.screen.stop">Stop</button>
               </div>
@@ -205,6 +206,25 @@
                 <span class="screen-figures screen-telemetry" id="screen-telemetry" hidden></span>
                 <span class="screen-detail" id="screen-behind" data-i18n="dashboard.screen.behind">The device can't keep up, so fewer frames are sent.</span>
               </div>
+            </div>
+            <div class="screen-roster" id="screen-roster" hidden></div>
+            <div class="screen-cast-controls" id="screen-cast-controls" hidden>
+              <div class="row">
+                <label for="screen-cast-target" data-i18n="dashboard.screen.cast.label">Show on TV</label>
+                <div class="btn-row">
+                  <select id="screen-cast-target" class="form-input"></select>
+                  <button class="btn btn-save btn-compact" id="screen-cast-start" type="button" data-i18n="dashboard.screen.cast.start">Show on TV</button>
+                </div>
+              </div>
+              <div class="row" id="screen-cast-overlay-row" hidden>
+                <label for="screen-cast-overlay" data-i18n="dashboard.screen.cast.overlay">TV stats overlay</label>
+                <select id="screen-cast-overlay" class="form-input">
+                  <option value="off" data-i18n="dashboard.screen.cast.overlay.off">Off</option>
+                  <option value="intro" data-i18n="dashboard.screen.cast.overlay.intro">Intro</option>
+                  <option value="pinned" data-i18n="dashboard.screen.cast.overlay.pinned">Always</option>
+                </select>
+              </div>
+              <p class="screen-detail" id="screen-cast-native-hint" hidden></p>
             </div>
           </section>
 
@@ -513,6 +533,14 @@
               <label for="settings-gamestreamAllowDoubleRefresh" data-i18n="settings.gamestream.double-refresh.label">Allow double refresh rate requests</label>
               <label class="switch"><input type="checkbox" id="settings-gamestreamAllowDoubleRefresh" checked><span class="slider"></span></label>
             </div>
+            <div class="row" id="settings-gamestream-pin-row">
+              <label for="settings-gamestream-pin" data-i18n="settings.gamestream.pin.label">Pair client PIN</label>
+              <div class="btn-row">
+                <input type="text" id="settings-gamestream-pin" class="form-input" inputmode="numeric" maxlength="8" autocomplete="off">
+                <button class="btn btn-save btn-compact" id="settings-gamestream-pin-submit" type="button" data-i18n="settings.gamestream.pin.submit">Submit PIN</button>
+              </div>
+            </div>
+            <p class="screen-detail" id="settings-gamestream-pin-status" role="status" hidden></p>
           </div>
 
           <div class="settings-divider"></div>

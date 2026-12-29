@@ -9,6 +9,7 @@
 #include "core/bits.h"
 #include "core/checked_io.h"
 #include "core/hid_key_map.h"
+#include "core/screen/display_rect_mailbox.h"
 
 #ifdef __APPLE__
 #include <ApplicationServices/ApplicationServices.h>
@@ -915,6 +916,52 @@ bool MacHidGamepadAdapter::submitRelativeMouseEx(int dx, int dy, const MouseButt
     postMouseButtonDiff(prevMouseButtonsBits_, buttons, pt);
     postScrollWheel(wheelV, wheelH);
     return true;
+}
+
+bool MacHidGamepadAdapter::submitAbsolutePointerOnDisplay(uint32_t displayKey, uint16_t normX,
+                                                          uint16_t normY,
+                                                          const MouseButtons& buttons,
+                                                          uint8_t flags, int wheelV, int wheelH) {
+    if (!cachedAccessibilityTrusted()) return false;
+    satellite::screen::DisplayTopologySnapshot snap{};
+    if (displayKey != 0U && satellite::screen::globalDisplayRectTable().read(snap) &&
+        snap.count > 0U) {
+        if (const auto* entry = satellite::screen::findDisplayRect(snap, displayKey)) {
+            CGPoint pt{};
+            if ((flags & POINTER_ABS_FLAG_HAS_MOVE) != 0U) {
+                const auto px = satellite::screen::projectNormToDisplayPixel(*entry, normX, normY);
+                pt.x = static_cast<double>(px.x);
+                pt.y = static_cast<double>(px.y);
+                cursorX_.store(pt.x, std::memory_order_relaxed);
+                cursorY_.store(pt.y, std::memory_order_relaxed);
+                cursorPosValid_.store(true, std::memory_order_release);
+                CGEventType moveType = kCGEventMouseMoved;
+                CGMouseButton dragBtn = kCGMouseButtonLeft;
+                if (buttons.left) {
+                    moveType = kCGEventLeftMouseDragged;
+                } else if (buttons.right) {
+                    moveType = kCGEventRightMouseDragged;
+                    dragBtn = kCGMouseButtonRight;
+                }
+                CGEventRef moveEv = CGEventCreateMouseEvent(nullptr, moveType, pt, dragBtn);
+                if (moveEv != nullptr) {
+                    CGEventPost(kCGHIDEventTap, moveEv);
+                    CFRelease(moveEv);
+                }
+            } else if (cursorPosValid_.load(std::memory_order_acquire)) {
+                pt.x = cursorX_.load(std::memory_order_relaxed);
+                pt.y = cursorY_.load(std::memory_order_relaxed);
+            } else {
+                pt = queryCurrentCursorPoint();
+            }
+            if ((flags & POINTER_ABS_FLAG_HAS_BUTTONS) != 0U) {
+                postMouseButtonDiff(prevMouseButtonsBits_, buttons, pt);
+            }
+            if ((flags & POINTER_ABS_FLAG_HAS_SCROLL) != 0U) { postScrollWheel(wheelV, wheelH); }
+            return true;
+        }
+    }
+    return submitAbsolutePointer(normX, normY, buttons, flags, wheelV, wheelH);
 }
 
 bool MacHidGamepadAdapter::submitAbsolutePointer(uint16_t normX, uint16_t normY,

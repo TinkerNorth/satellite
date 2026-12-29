@@ -45,7 +45,8 @@ class LinuxAppsPort final : public IAppsPort {
     std::vector<FoundApp> library() override;
     std::optional<AppArtFile> appArt(const std::string& id, std::string_view variant) override;
     ArtLookupResult lookupArt(const std::string& id, std::string_view variant,
-                              std::string_view ifNoneMatch = {}) override;
+                              std::string_view ifNoneMatch = {},
+                              bool allowFallback = true) override;
     uint64_t catalogVersion() const override;
     void requestLibraryRefresh(bool immediate = false) override;
     std::optional<int64_t> start(const std::string& id) override;

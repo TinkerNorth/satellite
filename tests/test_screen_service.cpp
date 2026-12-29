@@ -1482,6 +1482,322 @@ void testAudioStreamSoundStrategyOverride() {
     EXPECT_EQ(phone.viewer->ends.load(), 0U);
 }
 
+void testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays() {
+    TEST("v8 multi-stream end-to-end: 2 viewers same display (different res/bps) + 2 separate "
+         "virtual displays with lease teardown at attachCount==0");
+
+    class FakeVirtualPool final : public IVirtualDisplayPool {
+      public:
+        std::mutex mtx;
+        uint64_t nextHandle = 100ULL;
+        std::map<VirtualDisplayHandle, VirtualDisplayHandleInfo> live;
+        std::atomic<uint32_t> acquireCount{0};
+        std::atomic<uint32_t> releaseCount{0};
+
+        VirtualDisplayDriverInfo probeDriver() override {
+            VirtualDisplayDriverInfo info;
+            info.id = VirtualDisplayDriverId::Satellite;
+            info.installed = true;
+            info.version = "1.2.0";
+            info.bundledVersion = "1.2.0";
+            info.versionState = DriverVersionState::Current;
+            info.maxRefreshHz = 240U;
+            return info;
+        }
+        uint32_t maxDisplays() const noexcept override { return 4U; }
+        VirtualDisplayHandle acquire(const VirtualDisplayAcquireSpec& spec,
+                                     VirtualDisplayHandleInfo& outInfo, std::string&) override {
+            const std::lock_guard<std::mutex> lk(mtx);
+            const VirtualDisplayHandle h = nextHandle++;
+            outInfo = {};
+            outInfo.handle = h;
+            outInfo.driverId = VirtualDisplayDriverId::Satellite;
+            outInfo.displayId = "disp:0000000" + std::to_string(h);
+            outInfo.width = spec.mode.width;
+            outInfo.height = spec.mode.height;
+            outInfo.refreshHz = spec.mode.virtualRefreshHz;
+            outInfo.hdr10 = spec.hdr10;
+            outInfo.active = true;
+            live.emplace(h, outInfo);
+            acquireCount.fetch_add(1U, std::memory_order_relaxed);
+            return h;
+        }
+        bool updateMode(VirtualDisplayHandle, const VirtualDisplayAcquireSpec&,
+                        VirtualDisplayHandleInfo&, std::string&) override {
+            return true;
+        }
+        void release(VirtualDisplayHandle handle) override {
+            const std::lock_guard<std::mutex> lk(mtx);
+            if (live.erase(handle) > 0U) { releaseCount.fetch_add(1U, std::memory_order_relaxed); }
+        }
+        std::optional<VirtualDisplayHandleInfo> info(VirtualDisplayHandle handle) const override {
+            const std::lock_guard<std::mutex> lk(const_cast<std::mutex&>(mtx));
+            const auto it = live.find(handle);
+            if (it == live.end()) return std::nullopt;
+            return it->second;
+        }
+        std::vector<VirtualDisplayHandleInfo> activeDisplays() const override {
+            const std::lock_guard<std::mutex> lk(const_cast<std::mutex&>(mtx));
+            std::vector<VirtualDisplayHandleInfo> out;
+            out.reserve(live.size());
+            for (const auto& [h, d] : live) out.push_back(d);
+            return out;
+        }
+    };
+
+    struct PoolMetrics {
+        std::atomic<uint32_t> hubsCreated{0};
+        std::atomic<uint32_t> hubsActive{0};
+        std::atomic<uint32_t> pipesCreated{0};
+        std::atomic<uint32_t> pipesActive{0};
+        std::atomic<uint32_t> orderChangedCalls{0};
+        std::mutex capIdsMtx;
+        std::vector<std::string> captureDisplayIds;
+    };
+
+    class SyntheticCaptureHub final : public IDisplayCaptureHub {
+      public:
+        explicit SyntheticCaptureHub(PoolMetrics& m) : metrics_(m) {}
+        ~SyntheticCaptureHub() override { stop(); }
+        bool start(const DisplayCaptureHubStart& spec, std::string&) override {
+            stop();
+            info_.sourceId = spec.sourceId;
+            info_.displayKey = displayKeyFromId(spec.sourceId);
+            info_.width = 1920U;
+            info_.height = 1080U;
+            if (!spec.captureDisplayId.empty()) {
+                const std::lock_guard<std::mutex> lk(metrics_.capIdsMtx);
+                metrics_.captureDisplayIds.push_back(spec.captureDisplayId);
+            }
+            running_.store(true, std::memory_order_release);
+            metrics_.hubsCreated.fetch_add(1U, std::memory_order_relaxed);
+            metrics_.hubsActive.fetch_add(1U, std::memory_order_relaxed);
+            return true;
+        }
+        void stop() noexcept override {
+            if (running_.exchange(false, std::memory_order_acq_rel)) {
+                metrics_.hubsActive.fetch_sub(1U, std::memory_order_relaxed);
+            }
+        }
+        bool running() const noexcept override { return running_.load(std::memory_order_acquire); }
+        DisplayCaptureHubInfo info() const override { return info_; }
+        void setCursorSink(ICursorSink*) noexcept override {}
+        uint64_t latestFrameSequence() const noexcept override { return 1ULL; }
+        void* nativeHubPointer() noexcept override { return this; }
+
+      private:
+        PoolMetrics& metrics_;
+        DisplayCaptureHubInfo info_{};
+        std::atomic<bool> running_{false};
+    };
+
+    class SyntheticMultiEncodePipeline final : public IEncodePipeline {
+      public:
+        explicit SyntheticMultiEncodePipeline(PoolMetrics& m) : metrics_(m) {}
+        ~SyntheticMultiEncodePipeline() override { stop(); }
+        bool start(IDisplayCaptureHub&, const EncodePipelineStart& spec, IPictureSink& sink,
+                   std::string&) override {
+            stop();
+            spec_ = spec;
+            sink_ = &sink;
+            stopReq_.store(false, std::memory_order_release);
+            running_.store(true, std::memory_order_release);
+            metrics_.pipesCreated.fetch_add(1U, std::memory_order_relaxed);
+            metrics_.pipesActive.fetch_add(1U, std::memory_order_relaxed);
+            thread_ = std::thread([this]() {
+                std::vector<uint8_t> buf(4096U, 0x22U);
+                while (!stopReq_.load(std::memory_order_acquire)) {
+                    const auto ord = sink_->takeOrder(true);
+                    if (!ord) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+                        continue;
+                    }
+                    SyntheticPicture::fill(buf, ord->frame,
+                                           ord->kind == PictureOrderKind::Keyframe);
+                    EncodedPicture pic;
+                    pic.annexB = buf;
+                    pic.frame = ord->frame;
+                    pic.refFrame = ord->kind == PictureOrderKind::Keyframe ? 0U : ord->refFrame;
+                    pic.capturedAt = std::chrono::steady_clock::now();
+                    pic.encodeUs = 400U;
+                    sink_->onPicture(pic);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                }
+            });
+            return true;
+        }
+        void stop() noexcept override {
+            stopReq_.store(true, std::memory_order_release);
+            if (thread_.joinable()) thread_.join();
+            if (running_.exchange(false, std::memory_order_acq_rel)) {
+                metrics_.pipesActive.fetch_sub(1U, std::memory_order_relaxed);
+            }
+            sink_ = nullptr;
+        }
+        void setTargetBitrate(uint64_t) noexcept override {}
+        void requestKeyframe() noexcept override {}
+        void orderChanged() noexcept override {
+            metrics_.orderChangedCalls.fetch_add(1U, std::memory_order_relaxed);
+        }
+        bool running() const noexcept override { return running_.load(std::memory_order_acquire); }
+
+      private:
+        PoolMetrics& metrics_;
+        EncodePipelineStart spec_{};
+        IPictureSink* sink_ = nullptr;
+        std::atomic<bool> stopReq_{false};
+        std::atomic<bool> running_{false};
+        std::thread thread_;
+    };
+
+    FakeVirtualPool vpool;
+    PoolMetrics metrics;
+    EncodePoolFactories factories;
+    factories.makeCaptureHub = [&]() { return std::make_unique<SyntheticCaptureHub>(metrics); };
+    factories.makeEncodePipeline = [&]() {
+        return std::make_unique<SyntheticMultiEncodePipeline>(metrics);
+    };
+    factories.probeAdapters = []() {
+        return std::vector<EncodeAdapterCapacity>{{0U, true, true, 8U, 0U, 0.0}};
+    };
+
+    ScreenHostFixture host({}, shortWaits(), nullptr, nullptr, &vpool, factories);
+    host.picture.customVdd = true;
+    host.picture.vddInfo = vpool.probeDriver();
+    host.screen.start();
+
+    // Helper to attach a LaneViewer to a v8 stream returned by createStreamV8.
+    const auto openV8Viewer = [&](ScreenDevice& dev, CreateStreamRequest req, uint32_t& outSid,
+                                  std::string* outDisplayId = nullptr) {
+        dev.viewer.reset();
+        req.viewer->port = dev.relayPort();
+        req.viewer->salt = dev.salt;
+        StreamEntry entry;
+        StreamSalt salt{};
+        ViewerTag tag{};
+        uint16_t port = 0U;
+        const CreateStreamOutcome out = host.screen.createStreamV8(dev.caller, DeviceRole::Admin,
+                                                                   req, &entry, &salt, &tag, &port);
+        EXPECT_EQ(out.error, RegistryError::None);
+        outSid = out.streamId;
+        if (outDisplayId != nullptr) *outDisplayId = entry.displaySourceId;
+        if (out.error != RegistryError::None) return false;
+        StreamOffer offer;
+        offer.id = out.streamId;
+        offer.cipher = entry.params.cipher;
+        offer.pairingKey = dev.caller.pairingKey;
+        offer.salt = salt;
+        offer.viewerSalt = dev.salt;
+        offer.reportEveryFrames = entry.params.reportEveryFrames;
+        dev.stream = out.streamId;
+        dev.viewer = std::make_unique<LaneViewer>(offer, dev.socket, dev.relay->viewerSide(),
+                                                  syntheticFrame);
+        return true;
+    };
+
+    // Scenario 0 + A: Single primary viewer stays on legacy ports_.picture (preserving Windows
+    // physical blanking / legacy Auto VDD / satdisplay RingReader); when Viewer 2 joins the SAME
+    // display at a different resolution/bitrate, BOTH promote cleanly into EncodePipelinePool!
+    ScreenDevice v1(host, "ms-v1");
+    ScreenDevice v2(host, "ms-v2");
+    CreateStreamRequest req1;
+    req1.displayMode = DisplayRequestMode::Auto;
+    req1.audioRoute = AudioRouteMode::WithStream;
+    req1.viewer = phone(0);
+    req1.viewer->displayWidth = 1920U;
+    req1.viewer->displayHeight = 1080U;
+    req1.viewer->video[0] = {VideoCodec::H264, 1920U, 1080U, 60U};
+    req1.quickSettings.maxBitrateKbps = 20000U;
+
+    uint32_t sid1 = 0U;
+    uint32_t sid2 = 0U;
+    std::string sharedDisplayId;
+    EXPECT(openV8Viewer(v1, req1, sid1, &sharedDisplayId));
+    EXPECT(v1.sees(5));
+    EXPECT(v1.hears());
+    EXPECT_EQ(metrics.hubsActive.load(), 0U);
+    EXPECT_EQ(metrics.pipesActive.load(), 0U);
+
+    const uint32_t v1BeforeJoin = v1.viewer->frames.load();
+    CreateStreamRequest req2 = req1;
+    req2.displayMode = DisplayRequestMode::Attach;
+    req2.targetDisplayId = sharedDisplayId;
+    req2.viewer = phone(0);
+    req2.viewer->displayWidth = 1280U;
+    req2.viewer->displayHeight = 720U;
+    req2.viewer->video[0] = {VideoCodec::H264, 1280U, 720U, 60U};
+    req2.quickSettings.maxBitrateKbps = 8000U;
+    EXPECT(openV8Viewer(v2, req2, sid2));
+
+    // BOTH viewers simultaneously receive live video AND live audio over shared CaptureHub +
+    // AudioHub, and PoolWakePort::orderChanged() wakes the encode pipelines lock-free!
+    EXPECT(waitUntil([&] { return v1.viewer->frames.load() >= v1BeforeJoin + 10U; }));
+    EXPECT(v2.sees(10));
+    EXPECT(v1.hears());
+    EXPECT(v2.hears());
+    EXPECT_EQ(metrics.hubsActive.load(), 1U);
+    EXPECT_EQ(metrics.pipesActive.load(), 2U);
+    EXPECT(metrics.orderChangedCalls.load() > 0U);
+
+    EXPECT_EQ(host.screen.deleteStreamV8(v1.caller.deviceId, DeviceRole::Admin, sid1).error,
+              RegistryError::None);
+    EXPECT_EQ(host.screen.deleteStreamV8(v2.caller.deviceId, DeviceRole::Admin, sid2).error,
+              RegistryError::None);
+    EXPECT(waitUntil(
+        [&] { return metrics.pipesActive.load() == 0U && metrics.hubsActive.load() == 0U; }));
+
+    // Scenario B: 2 viewers on SEPARATE virtual displays + refcounted lease teardown on disconnect.
+    CreateStreamRequest vreq1 = req1;
+    vreq1.displayMode = DisplayRequestMode::CreateVirtual;
+    vreq1.targetDisplayId.clear();
+    vreq1.virtualWidth = 1920U;
+    vreq1.virtualHeight = 1080U;
+    vreq1.virtualRefreshHz = 60U;
+
+    CreateStreamRequest vreq2 = req2;
+    vreq2.displayMode = DisplayRequestMode::CreateVirtual;
+    vreq2.targetDisplayId.clear();
+    vreq2.virtualWidth = 1280U;
+    vreq2.virtualHeight = 720U;
+    vreq2.virtualRefreshHz = 60U;
+
+    uint32_t vsid1 = 0U;
+    uint32_t vsid2 = 0U;
+    EXPECT(openV8Viewer(v1, vreq1, vsid1));
+    EXPECT(openV8Viewer(v2, vreq2, vsid2));
+
+    EXPECT(waitUntil([&] { return vpool.acquireCount.load() == 2U; }));
+    EXPECT_EQ(vpool.activeDisplays().size(), size_t{2});
+    EXPECT(v1.sees(10));
+    EXPECT(v2.sees(10));
+    EXPECT(v1.hears());
+    EXPECT(v2.hears());
+    EXPECT_EQ(metrics.hubsActive.load(), 2U);
+    EXPECT_EQ(metrics.pipesActive.load(), 2U);
+    {
+        const std::lock_guard<std::mutex> lk(metrics.capIdsMtx);
+        EXPECT_EQ(metrics.captureDisplayIds.size(), size_t{2});
+        for (const std::string& cid : metrics.captureDisplayIds) {
+            EXPECT(cid.starts_with("disp:"));
+        }
+    }
+
+    // Disconnect Viewer 1 via session end -> ONLY Viewer 1's virtual display is released; Viewer 2
+    // continues!
+    host.sessions.closeSessionsForDevice(v1.caller.deviceId, CLOSE_REASON_KICKED);
+    EXPECT(waitUntil([&] { return vpool.releaseCount.load() == 1U; }));
+    EXPECT_EQ(vpool.activeDisplays().size(), size_t{1});
+    const uint32_t v2Before = v2.viewer->frames.load();
+    EXPECT(waitUntil([&] { return v2.viewer->frames.load() >= v2Before + 10U; }));
+
+    // Disconnect Viewer 2 -> second virtual display released and hubs/pipelines return to 0!
+    host.sessions.closeSessionsForDevice(v2.caller.deviceId, CLOSE_REASON_KICKED);
+    EXPECT(waitUntil([&] {
+        return vpool.releaseCount.load() == 2U && vpool.activeDisplays().empty() &&
+               metrics.hubsActive.load() == 0U && metrics.pipesActive.load() == 0U;
+    }));
+}
+
 } // namespace
 
 int main() {
@@ -1523,5 +1839,6 @@ int main() {
         testD103LiveReconfigureAndVirtualCeiling();
         testD104ConcurrentLookupArtDecoupledFromWatchdog();
         testAudioStreamSoundStrategyOverride();
+        testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays();
     });
 }

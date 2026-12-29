@@ -18,7 +18,7 @@ class ScreenSender {
     struct Shared {
         IMediaSocket& socket;
         const LaneTable& table;
-        const std::atomic<CastLane*>& cast;
+        const CastLaneTable& castTable;
         LaneInboundRing& inbound;
         LaneCounters& counters;
         TimedWake& wake;
@@ -44,6 +44,7 @@ class ScreenSender {
     // no stream.
     std::optional<Clock::time_point> pass() noexcept;
     ScreenLane* laneOf(uint32_t streamId) const noexcept;
+    CastLane* castLaneOf(uint64_t castId) const noexcept;
 
     // At most `limit` datagrams. True when there are more.
     bool takeInbound(size_t limit) noexcept;
@@ -73,6 +74,11 @@ class ScreenSender {
     void continueFlight(ScreenLane& lane, LanePicture& picture) noexcept;
     void answerCastPicture(CastLane& lane, LanePicture& picture, net::SrtpSession& sealer,
                            const MediaAddress& to) noexcept;
+    void continueCastFlight(CastLane& lane, LanePicture& picture, const MediaAddress& to) noexcept;
+    void finishCastFlight(CastLane& lane, LanePicture& picture, uint32_t frame, uint32_t refFrame,
+                          uint32_t totalPackets, uint32_t totalWireBytes, uint16_t lastTwcc,
+                          uint32_t rtpTimestamp, uint64_t startUs, uint64_t captureUs,
+                          uint64_t orderedUs, bool changed, uint64_t paceBps) noexcept;
     void orderPicture(ScreenLane& lane, LanePicture& picture) noexcept;
     void orderCastPicture(CastLane& lane, LanePicture& picture) noexcept;
     void refuse(ScreenLane& lane, LanePicture& picture, SendController::Refused why) noexcept;
@@ -131,6 +137,8 @@ class ScreenSender {
     size_t batched_ = 0;
     bool stuck_ = false; // the socket had no room for as long as a flight waits
     size_t sendBufferAsked_ = 0;
+    size_t rrNative_ = 0;
+    size_t rrCast_ = 0;
     const ScreenLane* flying_ = nullptr; // whose flight is between two batches
     const CastLane* flyingCast_ = nullptr;
 };

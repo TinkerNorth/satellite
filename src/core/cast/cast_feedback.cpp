@@ -39,7 +39,9 @@ std::optional<screen::VideoParams> pickCastVideo(std::optional<ReceiverStatus::S
         display && display->width > 0 ? std::min(display->width, CAST_MAX_WIDTH) : CAST_MAX_WIDTH;
     tv.displayHeight = display && display->height > 0 ? std::min(display->height, CAST_MAX_HEIGHT)
                                                       : CAST_MAX_HEIGHT;
-    tv.displayRefreshHz = CAST_MAX_FPS;
+    tv.displayRefreshHz = display && display->maxRefreshRateHz > 0
+                              ? std::min(display->maxRefreshRateHz, CAST_MAX_FPS)
+                              : CAST_MAX_FPS;
     return screen::pickVideo(tv, host);
 }
 

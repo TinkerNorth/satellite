@@ -808,5 +808,22 @@
   "settings.gamestream.title": "Režim LAN kompatibilnosti",
   "settings.gamestream.label": "Uključi režim LAN kompatibilnosti",
   "settings.gamestream.hint": "Prihvati Moonlight i GameStream klijente na lokalnoj mreži koristeći izolovanu pohranu povjerenja. Isključeno zadano.",
-  "settings.gamestream.double-refresh.label": "Dozvoli zahtjeve za dvostruku frekvenciju osvježavanja"
+  "settings.gamestream.double-refresh.label": "Dozvoli zahtjeve za dvostruku frekvenciju osvježavanja",
+  "settings.gamestream.pin.label": "PIN za uparivanje klijenta",
+  "settings.gamestream.pin.submit": "Pošalji PIN",
+  "settings.gamestream.pin.accepted": "PIN za uparivanje je prihvaćen.",
+  "settings.gamestream.pin.failed": "Nijedan zahtjev za uparivanje ne odgovara tom PIN-u.",
+  "dashboard.screen.panic-mute": "Utišaj goste",
+  "dashboard.screen.panic-unmute": "Vrati unos gostima",
+  "dashboard.screen.input.interactive": "Interaktivno",
+  "dashboard.screen.input.gamepad-only": "Samo kontroler",
+  "dashboard.screen.input.view-only": "Samo gledanje",
+  "dashboard.screen.cast.label": "Prikaži na TV-u",
+  "dashboard.screen.cast.start": "Prikaži na TV-u",
+  "dashboard.screen.cast.overlay": "Statistika na TV-u",
+  "dashboard.screen.cast.overlay.off": "Isključeno",
+  "dashboard.screen.cast.overlay.intro": "Uvod",
+  "dashboard.screen.cast.overlay.pinned": "Uvijek",
+  "dashboard.screen.cast.native-available": "Dish aplikacija dostupna",
+  "dashboard.screen.cast.native-hint": "Dish je već uparen na %1$s. Otvorite Dish TV aplikaciju za više sličica u sekundi i HDR10."
 }

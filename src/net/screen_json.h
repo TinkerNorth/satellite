@@ -15,12 +15,17 @@ namespace satellite::screen {
 // not to be used.
 bool parseScreenRequest(const Json& body, ScreenRequest& out);
 bool parseOverlayRequest(const Json& body, cast::StreamOverlayMode& out);
+bool parseCreateStreamRequest(const Json& body, CreateStreamRequest& out);
+bool parsePatchStreamRequest(const Json& body, PatchStreamRequest& out);
 
 // `desktopName` is the reader's word for the PC as it is.
 JsonOut screenStateJson(const ScreenDocument& document, const std::string& desktopName);
 JsonOut screenLibraryJson(const ScreenService::LibraryDocument& library,
                           const std::string& desktopName);
 JsonOut castTargetsJson(const CastSearch& search);
+JsonOut streamEntryJson(const StreamEntry& entry, bool includeOwnerName);
+JsonOut displaysResponseJson(const StreamRegistrySnapshot& snap,
+                             const VirtualDisplayDriverInfo& driver);
 
 JsonOut screenOverviewJson(const ScreenOverview& overview);
 JsonOut screenCheckJson(const ScreenCheck& check);

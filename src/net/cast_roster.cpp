@@ -43,7 +43,13 @@ std::vector<screen::CastDevice> CastRoster::meet(const std::vector<AnnouncedDevi
         const screen::CastRef ref = entry->second;
         known_[ref] = device;
         stay.insert(ref);
-        out.push_back({ref, target, device.name, device.model, device.addresses});
+        screen::CastDevice dev;
+        dev.ref = ref;
+        dev.target = target;
+        dev.name = device.name;
+        dev.model = device.model;
+        dev.addresses = device.addresses;
+        out.push_back(std::move(dev));
     }
     for (auto known = known_.begin(); known != known_.end() && known_.size() > MOST_REMEMBERED;) {
         if (stay.contains(known->first)) {

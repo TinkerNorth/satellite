@@ -161,6 +161,12 @@ std::string buildCapabilitiesJson(const HostMediaSupport& media,
     host["gamestreamHost"]["enabled"] = cfg->gamestreamHost;
     host["gamestreamHost"]["httpPort"] = gsHttp;
     host["gamestreamHost"]["httpsPort"] = gsHttp > 5 ? (gsHttp - 5) : 47984;
+    host["multiStream"]["supported"] = true;
+    host["multiStream"]["maxStreams"] = 16;
+    host["multiStream"]["maxCastLanes"] = 4;
+    host["inputModel"]["maxGamepads"] = MAX_BACKEND_CONTROLLERS;
+    host["inputModel"]["multiCursorDesktop"] = false;
+    host["inputModel"]["perDisplayAbsolutePointer"] = true;
     j["host"] = std::move(host);
     // What will ACTUALLY flow, which is why this ANDs in backend capability
     // that the raw setting does not: a host whose only backend cannot carry

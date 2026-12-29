@@ -326,6 +326,13 @@ bool ViGEmAdapter::submitAbsolutePointer(uint16_t xNorm, uint16_t yNorm,
     return injectAbsolutePointer(relMouseBtns_, xNorm, yNorm, buttons, flags, wheelV, wheelH);
 }
 
+bool ViGEmAdapter::submitAbsolutePointerOnDisplay(uint32_t displayKey, uint16_t xNorm,
+                                                  uint16_t yNorm, const MouseButtons& buttons,
+                                                  uint8_t flags, int wheelV, int wheelH) {
+    return injectAbsolutePointerOnDisplay(relMouseBtns_, displayKey, xNorm, yNorm, buttons, flags,
+                                          wheelV, wheelH);
+}
+
 bool ViGEmAdapter::submitKeyboard(uint16_t hidUsage, uint16_t /*modifiers*/, uint8_t flags) {
     return injectKeyboard(injectedKbd_, hidUsage, flags);
 }
@@ -333,6 +340,10 @@ bool ViGEmAdapter::submitKeyboard(uint16_t hidUsage, uint16_t /*modifiers*/, uin
 void ViGEmAdapter::releaseAllKeys() { releaseAllInjectedKeys(injectedKbd_); }
 
 bool ViGEmAdapter::submitText(std::string_view utf8) { return injectUnicodeText(utf8); }
+
+bool ViGEmAdapter::submitTouch(const TouchReport& report) { return touchPen_.submitTouch(report); }
+
+bool ViGEmAdapter::submitPen(const PenReport& report) { return touchPen_.submitPen(report); }
 
 bool ViGEmAdapter::supportsMotionForType(uint8_t controllerType) const {
     return supportsIdentity(controllerIdentity(controllerType)) &&

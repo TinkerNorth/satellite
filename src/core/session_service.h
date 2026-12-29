@@ -77,6 +77,11 @@ class SessionService {
     void setAllowClipboardSync(bool allow) noexcept;
     bool isClipboardSyncAllowed() const noexcept;
 
+    // Protocol v8 per-stream input policy and active display binding for a
+    // paired device's live session (mirrored into HotSlot for lock-free reads).
+    void setSessionInputPolicy(const std::string& deviceId, bool interactive, bool gamepad,
+                               uint32_t displayKey);
+
     using SessionModeCallback = std::function<void(uint32_t token, const SessionModeMessage&)>;
     using ClipboardCallback = std::function<void(uint32_t token, const ClipboardMessage&)>;
     void setSessionModeCallback(SessionModeCallback cb);
