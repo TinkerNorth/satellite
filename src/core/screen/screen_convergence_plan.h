@@ -84,12 +84,23 @@ struct ConvergencePlan {
         uint32_t streamId = 0U;
         StreamTransport transport = StreamTransport::NativeUdp;
         std::string displaySourceId;
+        std::string captureDisplayId;
         DisplaySourceKind displayKind = DisplaySourceKind::Physical;
+        bool nonPrimaryAttach = false;
         uint64_t virtualLeaseId = 0ULL;
         VideoParams video{};
         ViewerDescriptor baseViewer{};
         QuickSettings quickSettings{};
         EncodeProfileKey encodeKey{};
+        HdrMode effectiveHdrMode = HdrMode::Auto;
+        DisplayStrategy effectiveDisplayStrategy = DisplayStrategy::Auto;
+        bool matchClientMode = true;
+        RefreshMultiplier refreshMultiplier = RefreshMultiplier::X2;
+        uint8_t clientIdentitySlot = 1U;
+        bool isExternal = false;
+        uint64_t externalGen = 0ULL;
+        uint64_t initialBitrateBps = 20'000'000ULL;
+        uint32_t maxFrameBytes = STREAM_MAX_FRAME_BYTES;
         bool allocatingDisplay = false;
     };
 
@@ -108,6 +119,11 @@ struct ConvergencePlan {
     uint8_t requiredCaptureChannels = 0U;
     bool muteHostSpeakers = false;
     bool shouldBlankPhysicalMonitors = false;
+    bool blankPhysicalMonitorsEnabled = false;
+    std::vector<std::string> activeVirtualDisplayIds;
+    bool virtualDisplayAutoFallbackAllowed = true;
+    std::optional<CastRef> activeCastRef;
+    bool activeCastWantsSound = false;
     bool keepHostAwake = false;
     bool hasAnyActiveMedia = false;
 };

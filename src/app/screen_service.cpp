@@ -731,7 +731,8 @@ void ScreenService::enrichMultiStreamViewLocked(DomainMultiStreamView& view) con
 
 void ScreenService::collectSessionPolicySyncsLocked(
     std::vector<PendingSessionPolicySync>& out) const {
-    for (const StreamEntry& s : domain_.streams()) {
+    for (const ManagedStream& ms : domain_.managedStreams()) {
+        const StreamEntry& s = ms.entry;
         if (s.transport != StreamTransport::NativeUdp || s.ownerDeviceId.empty()) { continue; }
         out.push_back(PendingSessionPolicySync{
             s.ownerDeviceId,

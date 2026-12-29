@@ -286,4 +286,14 @@ constexpr bool castAudioEnabledForRoute(AudioRouteMode route) noexcept {
     return route == AudioRouteMode::WithStream || route == AudioRouteMode::Both;
 }
 
+// Unified stream record owned by ScreenDomain (merges public StreamEntry and
+// internal negotiation/legacy metadata into one vector — zero parallel scans).
+struct ManagedStream {
+    StreamEntry entry{};
+    ViewerDescriptor effectiveViewer{};
+    std::optional<VideoParams> shape;
+    ViewerSalt viewerSalt{};
+    bool legacyManaged = false;
+};
+
 } // namespace satellite::screen

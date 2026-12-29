@@ -143,6 +143,12 @@ set(SATELLITE_SCREEN_CORE_SOURCES
     src/core/screen/proven_address.cpp
     src/core/screen/viewer_pace.cpp
     src/core/screen/stream_params.cpp
+    src/core/screen/display_catalog.cpp
+    src/core/screen/app_session_state.cpp
+    src/core/screen/input_governance.cpp
+    src/core/screen/stream_negotiator.cpp
+    src/core/screen/ended_stream_log.cpp
+    src/core/screen/legacy_screen_bridge.cpp
     src/core/screen/screen_domain.cpp
     src/core/screen/screen_projections.cpp
     src/core/screen/encode_budget.cpp
@@ -1717,6 +1723,7 @@ else()
 endif()
 
 satellite_add_pure_test(test_screen_domain tests/test_screen_domain.cpp)
+satellite_add_pure_test(test_screen_subdomains tests/test_screen_subdomains.cpp)
 satellite_add_pure_test(test_screen_app_close_reliability tests/test_screen_app_close_reliability.cpp)
 satellite_add_pure_test(test_app_table tests/test_app_table.cpp)
 satellite_add_pure_test(test_steam_vdf tests/test_steam_vdf.cpp)
