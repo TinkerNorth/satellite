@@ -16,6 +16,7 @@
 #include "../src/core/screen/media_reasons.h"
 #include "../src/core/types.h"
 
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <regex>
@@ -60,14 +61,25 @@ struct LanePair {
 
 std::vector<LanePair> dashboardLanes() {
     std::vector<LanePair> out;
-    const std::string js = web("dashboard.js");
-    const std::regex table("const TEST_LANES = \\[([\\s\\S]*?)\\];");
+    const std::string js = web("js/state/dashboard_model.js");
+    const std::regex table("(?:export )?const TEST_LANES = \\[([\\s\\S]*?)\\];");
     std::smatch m;
     if (!std::regex_search(js, m, table)) return out;
     const std::string body = m[1].str();
     const std::regex row("\\{ lane: '([A-Za-z]+)', cap: '([A-Za-z]+)' \\}");
     for (std::sregex_iterator it(body.begin(), body.end(), row), end; it != end; ++it) {
         out.push_back({(*it)[1].str(), (*it)[2].str()});
+    }
+    return out;
+}
+
+std::vector<std::string> allWebJsSources() {
+    std::vector<std::string> out;
+    const std::filesystem::path root(WEB_DIR);
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+        if (!entry.is_regular_file()) continue;
+        if (entry.path().extension() != ".js") continue;
+        out.push_back(readFileAll(entry.path().string()));
     }
     return out;
 }
@@ -103,8 +115,8 @@ std::vector<std::string> quotedList(const std::string& body) {
 }
 
 std::vector<std::string> dashboardReportCategories() {
-    const std::string js = web("diagnostics.js");
-    const std::regex table("const REPORT_CATEGORIES = \\[([^\\]]*)\\];");
+    const std::string js = web("js/state/diagnostics_model.js");
+    const std::regex table("(?:export )?const REPORT_CATEGORIES = \\[([^\\]]*)\\];");
     std::smatch m;
     if (!std::regex_search(js, m, table)) return {};
     return quotedList(m[1].str());
@@ -154,11 +166,14 @@ static void test_report_categories_match_the_contract() {
 
     TEST("the file carries the report as category, text and a null controller, and the mail "
          "starts with the person's words");
-    const std::string js = web("diagnostics.js");
-    EXPECT(js.find("return { category, text: text ? text.value.trim() : '', controller: null };") !=
+    const std::string viewJs = web("js/views/diagnostics_view.js");
+    const std::string modelJs = web("js/state/diagnostics_model.js");
+    EXPECT(viewJs.find(
+               "return { category, text: text ? text.value.trim() : '', controller: null };") !=
            std::string::npos);
-    EXPECT(js.find("const words = report.text ? [report.text, ''] : [];") != std::string::npos);
-    EXPECT(js.find("t('mail.support-subject',") != std::string::npos);
+    EXPECT(modelJs.find("const words = report.text ? [report.text, ''] : [];") !=
+           std::string::npos);
+    EXPECT(modelJs.find("t('mail.support-subject',") != std::string::npos);
 }
 
 static void test_test_lanes_match_the_server() {
@@ -197,25 +212,16 @@ static void test_server_names_have_strings() {
 }
 
 static void test_new_surfaces_are_translated() {
-    TEST("every string the diagnostics, controller database and Test surfaces name is in all six "
-         "locales");
-    std::vector<std::string> keys = literalKeys(web("diagnostics.js"));
-    const std::string settings = web("settings.js");
+    TEST("every literal t('...') key across all web ES modules is in all six locales");
+    const std::string settings = web("js/views/settings_view.js");
     const size_t dbBlock = settings.find("// The controller database block");
     EXPECT(dbBlock != std::string::npos);
-    if (dbBlock != std::string::npos) {
-        const std::vector<std::string> more = literalKeys(settings.substr(dbBlock));
+    std::vector<std::string> keys;
+    for (const std::string& src : allWebJsSources()) {
+        const std::vector<std::string> more = literalKeys(src);
         keys.insert(keys.end(), more.begin(), more.end());
     }
-    const std::string dashboard = web("dashboard.js");
-    for (const std::string& key : literalKeys(dashboard)) {
-        if (key.rfind("controllers.test", 0) == 0 ||
-            key.rfind("controllers.last-from-game", 0) == 0 ||
-            key.rfind("controllers.ago.", 0) == 0) {
-            keys.push_back(key);
-        }
-    }
-    EXPECT(keys.size() > 20);
+    EXPECT(keys.size() > 100);
     for (const std::string& key : keys) expectInEveryLocale(key);
     const std::string html = web("index.html");
     const std::regex attr(
@@ -257,7 +263,8 @@ static void test_the_screens_codes_have_words() {
 
     TEST("Satellite's own two reasons are the page's two, with one sentence for both lines");
     const std::string own = std::string("['") + PORT_IN_USE + "', '" + NOT_RESPONDING + "']";
-    EXPECT(web("screen.js").find("const SCREEN_LANE_REASONS = " + own + ";") != std::string::npos);
+    EXPECT(web("js/state/screen_model.js").find("const SCREEN_LANE_REASONS = " + own + ";") !=
+           std::string::npos);
     for (const char* code : {PORT_IN_USE, NOT_RESPONDING}) {
         expectInEveryLocale(std::string("settings.screen.reason.") + code);
     }
@@ -271,14 +278,16 @@ static void test_the_screens_codes_have_words() {
     for (const PortRefusal refusal : {PortRefusal::OwnPort, PortRefusal::OtherProgram}) {
         expectInEveryLocale(std::string("settings.port.refused.") + refusalName(refusal));
     }
-    EXPECT(web("settings.js")
+    EXPECT(web("js/state/settings_model.js")
                .find(std::string("reason === '") + refusalName(PortRefusal::OutOfRange) + "'") !=
            std::string::npos);
 }
 
 static void test_the_screens_surfaces_are_translated() {
     TEST("every string the screen's card, its section and its ports name is in all six locales");
-    std::vector<std::string> keys = literalKeys(web("screen.js"));
+    std::vector<std::string> keys =
+        literalKeys(web("js/state/screen_model.js") + "\n" + web("js/views/screen_view.js") + "\n" +
+                    web("js/views/screen_settings_view.js"));
     EXPECT(keys.size() >= 12);
     for (const char* state : {"ready", "unsupported", "unavailable"}) {
         keys.push_back(std::string("settings.screen.state.") + state);
@@ -313,7 +322,7 @@ static void test_the_screens_surfaces_are_translated() {
 
 static void test_check_now_follows_the_switch() {
     TEST("Settings disables Check now while the automatic check is off, and while one runs");
-    const std::string js = web("settings.js");
+    const std::string js = web("js/views/settings_view.js");
     EXPECT(js.find("check.disabled = s.enabled !== true || s.checking === true;") !=
            std::string::npos);
     const std::string html = web("index.html");
@@ -383,10 +392,11 @@ static void test_d95_strategies_telemetry_and_rollback_contract() {
     }
 
     TEST("D-95: all 7 host settings, 15s rollback modal, restore action, and per-stage telemetry "
-         "are wired across index.html, screen.js, and settings.js");
+         "are wired across index.html, screen_view.js, and settings_view.js");
     const std::string html = web("index.html");
-    const std::string screenJs = web("screen.js");
-    const std::string settingsJs = web("settings.js");
+    const std::string screenJs =
+        web("js/views/screen_view.js") + "\n" + web("js/views/screen_settings_view.js");
+    const std::string settingsJs = web("js/views/settings_view.js");
     for (const char* id : {
              "id=\"settings-screenDisplayStrategy\"",
              "id=\"settings-screenPhysicalDisplayId\"",
@@ -435,9 +445,11 @@ static void test_d95_strategies_telemetry_and_rollback_contract() {
 }
 
 static void test_driver_upgrade_ux_contract() {
-    TEST("driver upgrade UX: every drivers.* key referenced in dashboard.js exists in all 6 "
-         "locales");
-    const std::string js = web("dashboard.js");
+    TEST("driver upgrade UX: every drivers.* key referenced in dashboard_model.js / "
+         "driver_banner_view.js exists in all 6 locales");
+    const std::string modelJs = web("js/state/dashboard_model.js");
+    const std::string viewJs = web("js/views/driver_banner_view.js");
+    const std::string js = modelJs + "\n" + viewJs;
     std::vector<std::string> driverKeys;
     for (const std::string& key : literalKeys(js)) {
         if (key.rfind("drivers.", 0) == 0) driverKeys.push_back(key);
@@ -458,11 +470,11 @@ static void test_driver_upgrade_ux_contract() {
 
     TEST("driver upgrade UX: driverBannerActions keeps the in-place retry CTA on install error "
          "and enforces single primary CTA");
-    const size_t actionsPos = js.find("function driverBannerActions(");
-    const size_t installPos = js.find("function driverInstallAction(");
+    const size_t actionsPos = modelJs.find("function driverBannerActions(");
+    const size_t installPos = modelJs.find("function driverInstallAction(");
     EXPECT(actionsPos != std::string::npos && installPos != std::string::npos);
     if (actionsPos != std::string::npos && installPos != std::string::npos) {
-        const std::string actionsBody = js.substr(actionsPos, installPos - actionsPos);
+        const std::string actionsBody = modelJs.substr(actionsPos, installPos - actionsPos);
         const size_t hmInstPos = actionsBody.find("const hmInstallable =");
         const size_t hmInstEnd = actionsBody.find(';', hmInstPos);
         EXPECT(hmInstPos != std::string::npos && hmInstEnd != std::string::npos);
@@ -471,12 +483,12 @@ static void test_driver_upgrade_ux_contract() {
                 actionsBody.substr(hmInstPos, hmInstEnd - hmInstPos);
             EXPECT(hmInstallableExpr.find("driverInstallError") == std::string::npos);
         }
-        EXPECT(actionsBody.find("driverInstallAction(hmIsUpdate)") != std::string::npos);
-        EXPECT(actionsBody.find("driverRepairAction(!hasPrimary)") != std::string::npos);
+        EXPECT(actionsBody.find("driverInstallAction(hmIsUpdate") != std::string::npos);
+        EXPECT(actionsBody.find("driverRepairAction(!hasPrimary") != std::string::npos);
     }
-    EXPECT(js.find("t('drivers.btn.retry')") != std::string::npos);
-    EXPECT(js.find("d.driverInstallInFlight") != std::string::npos);
-    EXPECT(js.find("showToast(msg, 'ok')") != std::string::npos);
+    EXPECT(modelJs.find("t('drivers.btn.retry')") != std::string::npos);
+    EXPECT(viewJs.find("d.driverInstallInFlight") != std::string::npos);
+    EXPECT(viewJs.find("showToast(msg, 'ok')") != std::string::npos);
 }
 
 int main() {

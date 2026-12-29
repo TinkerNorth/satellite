@@ -1,14 +1,16 @@
-// Loaders ported from the design spec (app-icon/project/app-essentials.jsx).
-// SMIL is used directly so there's no animation library or RAF loop. Each
-// function returns an HTML string for innerHTML / template interpolation.
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// SMIL inline SVG loaders with zero inline style attributes (CSP style-src 'self').
+
+import { t } from '../client/i18n.js';
+import { esc } from '../state/format.js';
 
 function loaderLabel(key, fallback) {
-  const raw = (typeof t === 'function') ? t(key) : fallback;
+  const raw = t(key);
   const text = (raw && raw !== key) ? raw : fallback;
-  return (typeof esc === 'function') ? esc(text) : text;
+  return esc(text);
 }
 
-function spinnerSVG(size) {
+export function spinnerSVG(size) {
   const s = (typeof size === 'number') ? size : 16;
   const label = loaderLabel('loader.loading', 'Loading');
   return (
@@ -23,7 +25,7 @@ function spinnerSVG(size) {
   );
 }
 
-function dotsSVG(size) {
+export function dotsSVG(size) {
   const s = (typeof size === 'number') ? size : 16;
   const label = loaderLabel('loader.working', 'Working');
   let dots = '';
@@ -42,7 +44,7 @@ function dotsSVG(size) {
   );
 }
 
-function barSVG(width) {
+export function barSVG(width) {
   const w = (typeof width === 'number') ? width : 240;
   const h = w * (16 / 240);
   const label = loaderLabel('loader.loading', 'Loading');
@@ -54,4 +56,9 @@ function barSVG(width) {
       '</rect>' +
     '</svg>'
   );
+}
+
+export function buttonLoaderHTML(size, label) {
+  const text = label ? '<span>' + esc(label) + '</span>' : '';
+  return '<span class="btn-with-loader">' + spinnerSVG(size) + text + '</span>';
 }

@@ -16,7 +16,7 @@ using satellite::Json;
 using satellite::StatusFields;
 
 // The Debug page reads /api/debug through one table of rows, DEBUG_GROUPS in
-// web/debug.js: a top-level field as `d.<field>`, a counter as
+// web/js/state/debug_model.js: a top-level field as `d.<field>`, a counter as
 // `sub(d, '<group>').<field>`. A name the table reads that buildDebugJson does
 // not write renders as a dash, and a dash where the counter that tells two
 // renderings apart belongs (haptics sent as audio against haptics reduced to
@@ -56,8 +56,8 @@ static std::set<std::string> distinct(const std::vector<std::string>& values) {
 // The row table alone: the page's other readers (the backend list, the
 // pipeline card) take other payloads under the same parameter name.
 static std::string debugGroupsBody() {
-    const std::string source = readFileAll(webPath("debug.js"));
-    const std::regex pattern("const DEBUG_GROUPS = \\[([\\s\\S]*?)\\n\\];");
+    const std::string source = readFileAll(webPath("js/state/debug_model.js"));
+    const std::regex pattern("(?:export )?const DEBUG_GROUPS = \\[([\\s\\S]*?)\\n\\];");
     std::smatch body;
     return std::regex_search(source, body, pattern) ? body[1].str() : std::string();
 }

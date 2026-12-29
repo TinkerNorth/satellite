@@ -9,8 +9,6 @@
   <script src="theme-init.js"></script>
   <link rel="stylesheet" href="dish-tokens.css">
   <link rel="stylesheet" href="style.css">
-  <!-- i18n shim must load first so t() is defined before other scripts run. -->
-  <script src="i18n.js"></script>
 </head>
 <body>
 
@@ -967,15 +965,6 @@
 
   </main>
 
-  <script src="common.js"></script>
-  <script src="loaders.js"></script>
-  <script src="updates.js"></script>
-  <script src="dashboard.js"></script>
-  <script src="screen.js"></script>
-  <script src="settings.js"></script>
-  <script src="debug.js"></script>
-  <script src="diagnostics.js"></script>
-  <script src="logs.js"></script>
-  <script src="donate.js"></script>
+  <script type="module" src="app.js"></script>
 </body>
 </html>

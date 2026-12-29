@@ -2,253 +2,21 @@
 
 // What the operator reads of the PC's screen and sound: the Settings card, the screen
 // port's field, the Dashboard's Screen section and the lines on a paired device. The real
-// scripts run against the ids of the real page and the real catalogs, fed with what the
-// server sends, so an id the page lacks or a word that differs from the design fails here.
+// ES modules run directly against the ids of the real page and the real catalogs, fed with
+// what the server sends, so an id the page lacks or a word that differs from the design
+// fails here.
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
-import vm from 'node:vm';
-import { fileURLToPath } from 'node:url';
-
-const webDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'web');
-const readWeb = (file) => fs.readFileSync(path.join(webDir, file), 'utf8');
-
-const SCRIPTS = ['i18n.js', 'common.js', 'loaders.js', 'updates.js', 'dashboard.js', 'screen.js',
-  'settings.js'];
-
-// ---- a page small enough to read ----------------------------------------------
-
-class PageElement {
-  constructor(tag, attributes) {
-    this.tagName = tag.toUpperCase();
-    this.attributes = new Map(attributes);
-    this.hidden = this.attributes.has('hidden');
-    this.disabled = this.attributes.has('disabled');
-    this.checked = this.attributes.has('checked');
-    this.value = this.attributes.get('value') || '';
-    this.style = {};
-    this.dataset = {};
-    this.listeners = new Map();
-    this.markup = '';
-    this.markupWrites = 0;
-    this.text = '';
-    this.options = [];
-    this.children = [];
-    const classes = new Set((this.attributes.get('class') || '').split(/\s+/).filter(Boolean));
-    this.classList = {
-      add: (...names) => names.forEach((name) => classes.add(name)),
-      remove: (...names) => names.forEach((name) => classes.delete(name)),
-      contains: (name) => classes.has(name),
-      toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)),
-    };
-  }
-  get value() { return this.typed; }
-  set value(value) { this.typed = String(value); }
-  get innerHTML() { return this.markup; }
-  set innerHTML(markup) {
-    this.markupWrites++;
-    this.markup = String(markup);
-    this.text = '';
-    this.children = elementsOf(this.markup);
-  }
-  get textContent() { return this.text || wordsOf(this.markup); }
-  set textContent(text) {
-    this.text = String(text);
-    this.markup = '';
-    this.children = [];
-  }
-  get firstElementChild() { return this.children[0] || null; }
-  getAttribute(name) { return this.attributes.get(name) ?? null; }
-  setAttribute(name, value) { this.attributes.set(name, String(value)); }
-  removeAttribute(name) { this.attributes.delete(name); }
-  matches(selector) {
-    const sel = String(selector || '').trim();
-    const m = sel.match(/^([a-z0-9]*)?(?:\.([a-zA-Z0-9_-]+))?(?:\[([a-z0-9-]+)(?:="([^"]*)")?\])?$/i);
-    if (!m || !sel) return false;
-    const [, tag, cls, attr, val] = m;
-    if (tag && this.tagName !== tag.toUpperCase()) return false;
-    if (cls && !this.classList.contains(cls)) return false;
-    if (attr) {
-      if (!this.attributes.has(attr)) return false;
-      if (val !== undefined && this.attributes.get(attr) !== val) return false;
-    }
-    return true;
-  }
-  querySelectorAll(selector) {
-    return this.children.filter((child) => child.matches(selector));
-  }
-  querySelector(selector) {
-    return this.querySelectorAll(selector)[0] || null;
-  }
-  addEventListener(type, listener) {
-    this.listeners.set(type, [...(this.listeners.get(type) || []), listener]);
-  }
-  removeEventListener(type, listener) {
-    this.listeners.set(type, (this.listeners.get(type) || []).filter((fn) => fn !== listener));
-  }
-  focus() {}
-  async fire(type, event = {}) {
-    for (const listener of this.listeners.get(type) || []) await listener(event);
-  }
-  // A click on a button inside this element's own markup.
-  async clickInside(act) {
-    assert.ok(this.markup.includes(`data-act="${act}"`), `no ${act} to click`);
-    const button = new PageElement('button', []);
-    button.dataset.act = act;
-    button.closest = () => button;
-    await this.fire('click', { target: button });
-  }
-}
-
-function wordsOf(markup) {
-  return markup.replace(/<[^>]*>/g, ' ').replace(/&#39;/g, "'").replace(/&quot;/g, '"')
-    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
-    .replace(/\s+/g, ' ').trim();
-}
-
-function elementsOf(html) {
-  const elements = [];
-  let currentSelect = null;
-  for (const [, closeSlash, tag, rest] of html.matchAll(/<(\/?)([a-z][a-z0-9]*)((?:\s+[a-z0-9-]+(?:="[^"]*")?)*)\s*\/?>/g)) {
-    if (closeSlash) {
-      if (tag === 'select') currentSelect = null;
-      continue;
-    }
-    const attributes = [...rest.matchAll(/([a-z0-9-]+)(?:="([^"]*)")?/g)]
-      .map(([, name, value]) => [name, value ?? '']);
-    const el = new PageElement(tag, attributes);
-    elements.push(el);
-    if (tag === 'select') currentSelect = el;
-    else if (tag === 'option' && currentSelect) currentSelect.options.push(el);
-  }
-  return elements;
-}
-
-const json = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
-
-// The page on one of its views. `answers` maps `METHOD path` to what the server replies.
-async function openPage({ at, language = 'en', answers = {} }) {
-  const elements = elementsOf(readWeb('index.html'));
-  const byId = new Map(elements.map((el) => [el.getAttribute('id'), el]));
-  const asked = [];
-  const winListeners = new Map();
-  const docListeners = new Map();
-  const historyCalls = [];
-  const ctx = {
-    console, Intl, URLSearchParams, AbortSignal, queueMicrotask, setTimeout, clearTimeout,
-    setInterval: () => 0,
-    clearInterval: () => {},
-    scrollTo: () => {},
-    CustomEvent: class { constructor(type) { this.type = type; } },
-    EventSource: class { addEventListener() {} close() {} },
-    HTMLElement: PageElement,
-    navigator: { language, languages: [language] },
-    location: { pathname: at, search: '', hash: '' },
-    history: {
-      state: null,
-      pushState(state, _title, url) {
-        this.state = state;
-        historyCalls.push({ op: 'pushState', state, url });
-        if (typeof url === 'string') ctx.location.pathname = url.split('?')[0].split('#')[0];
-      },
-      replaceState(state, _title, url) {
-        this.state = state;
-        historyCalls.push({ op: 'replaceState', state, url });
-        if (typeof url === 'string') ctx.location.pathname = url.split('?')[0].split('#')[0];
-      },
-      go(delta) { historyCalls.push({ op: 'go', delta }); },
-    },
-    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
-    getComputedStyle: () => ({ getPropertyValue: () => '' }),
-    addEventListener(type, fn) {
-      winListeners.set(type, [...(winListeners.get(type) || []), fn]);
-    },
-    document: {
-      hidden: false,
-      readyState: 'complete',
-      activeElement: null,
-      documentElement: new PageElement('html', []),
-      body: new PageElement('body', []),
-      getElementById: (id) => byId.get(id) || null,
-      querySelector: (selector) => {
-        const idm = selector && selector.match(/^#([a-zA-Z0-9_-]+)$/);
-        if (idm) return byId.get(idm[1]) || null;
-        return null;
-      },
-      querySelectorAll: (selector) => {
-        const attribute = selector.match(/^\[([a-z0-9-]+)\]$/);
-        if (attribute) return elements.filter((el) => el.attributes.has(attribute[1]));
-        if (selector === '.shell-tab') return elements.filter((el) => el.classList.contains('shell-tab'));
-        return [];
-      },
-      contains: () => true,
-      addEventListener(type, fn) {
-        docListeners.set(type, [...(docListeners.get(type) || []), fn]);
-      },
-      dispatchEvent: () => {},
-    },
-    async fetch(url, options = {}) {
-      if (url.startsWith('/lang/')) return json(JSON.parse(readWeb(url.slice(1))));
-      const request = (options.method || 'GET') + ' ' + url;
-      asked.push(options.body ? request + ' ' + options.body : request);
-      const answer = answers[request];
-      if (typeof answer === 'function') return answer(JSON.parse(options.body || '{}'));
-      return answer === undefined ? json({}) : json(answer);
-    },
-  };
-  ctx.window = ctx;
-  vm.createContext(ctx);
-  for (const script of SCRIPTS) vm.runInContext(readWeb(script), ctx, { filename: script });
-  await ctx.i18n.ready();
-  ctx.i18n.apply();
-  const page = {
-    asked,
-    ctx,
-    historyCalls,
-    el(id) {
-      const element = byId.get(id);
-      assert.ok(element, `the page has no #${id}`);
-      return element;
-    },
-    says: (id) => page.el(id).textContent.trim(),
-    hear(screen) { ctx.updateScreen(screen); },
-    hearPin(pinState) { ctx.updatePinPanel(pinState); },
-    hearDevices(devices, connections) {
-      ctx.updateConnections({ connections });
-      vm.runInContext('(d, c) => { g_lastDevices = d; g_lastConnections = { connections: c }; }',
-        ctx)(devices, connections);
-      ctx.renderDeviceList();
-    },
-    async fireWindow(type, event = {}) {
-      for (const fn of winListeners.get(type) || []) await fn(event);
-    },
-    async fireDocument(type, event = {}) {
-      for (const fn of docListeners.get(type) || []) await fn(event);
-    },
-    mayLeave: () => vm.runInContext('viewRegistry.get(activeViewId).canLeave()', ctx),
-    activeView: () => vm.runInContext('activeViewId', ctx),
-    goTo: (pathname) => { ctx.location.pathname = pathname; ctx.route(); },
-    async type(id, value) {
-      page.el(id).value = value;
-      await page.el(id).fire('input');
-    },
-    async select(id, value) {
-      page.el(id).value = value;
-      await page.el(id).fire('change');
-    },
-    async toggle(id, checked) {
-      page.el(id).checked = checked;
-      await page.el(id).fire('change');
-    },
-    click: (id) => page.el(id).fire('click'),
-  };
-  if (typeof ctx.wireShellNav === 'function') ctx.wireShellNav();
-  ctx.route();
-  await settled();
-  return page;
-}
-
-const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
+import {
+  jsonResponse as json,
+  openAppPage as openPage,
+  readWeb,
+  settled,
+  wordsOf,
+} from './web_dom_fixture.mjs';
+import { openModal, closeModal } from '../web/js/views/modal.js';
+import { showOffline } from '../web/js/views/offline_monitor.js';
+import { navigate, route } from '../web/js/views/router.js';
+import { controllerInputText } from '../web/js/state/dashboard_model.js';
 
 // ---- what the server says -----------------------------------------------------
 
@@ -307,7 +75,6 @@ async function testReady() {
   assert.equal(page.el(CHECK).disabled, false);
 }
 
-// The design's table, a row each.
 const PORT = 'Another program uses 9880, the screen port. Close it, or choose another port in ' +
   'Network & Startup.';
 const STUCK = "This PC stopped responding to Satellite. Restart Satellite, or this PC if that " +
@@ -341,7 +108,6 @@ async function testEveryReasonHasItsWords() {
     page.hear(screen({ reason, supported }));
     assert.equal(page.says(LINES),
       `Screen ${kind(supported)} ${words} Sound Ready MacBook Pro Speakers`);
-    // Allowing is the owner's decision, whatever the hardware does today.
     assert.equal(page.el('settings-allowScreen').disabled, !supported, reason);
     assert.equal(page.el('settings-allowScreen').checked, supported, reason);
     assert.equal(page.el(CHECK).disabled, !supported || reason === 'notResponding', reason);
@@ -580,7 +346,6 @@ async function testTheSection() {
   assert.deepEqual(sectionSays(page), [app, 'Pixel 9', '1920 × 1080 · 38 fps · 11 Mbps · 1.2% loss',
     "The device can't keep up, so fewer frames are sent."]);
 
-  // A figure nobody measured is left out, never drawn as 0.
   const { lossPerMillion, ...unmeasured } = FIGURES;
   page.hear(playing(PIXEL, PIXEL, [unmeasured]));
   assert.deepEqual(sectionSays(page), [app, 'Pixel 9', '1920 × 1080 · 38 fps · 11 Mbps']);
@@ -743,7 +508,6 @@ async function testD95SettingsAndCapabilities() {
   assert.equal(page.says('settings-screenSoundStrategy-note'),
     'This sound driver silences capture when muted, so Satellite switched to Shared speakers.');
 
-  // Selecting each of the 7 D-95 host settings posts cleanly to POST /api/config.
   await page.select('settings-screenDisplayStrategy', 'physical_mirror');
   assert.ok(page.asked.includes('POST /api/config {"screenDisplayStrategy":"physical_mirror"}'));
   page.hear({ ...winScreen, displayStrategyConfigured: 'physical_mirror', displayStrategyActive: 'physical_mirror' });
@@ -767,7 +531,6 @@ async function testD95SettingsAndCapabilities() {
   await page.select('settings-screenSoundStrategy', 'loopback_shared');
   assert.ok(page.asked.includes('POST /api/config {"screenSoundStrategy":"loopback_shared"}'));
 
-  // macOS honesty: blankPhysicalSupported === false hides the toggle and shows macOS note.
   const macPage = await settings({
     answers: { 'GET /api/version': { version: '2.5.0', platformId: 'macos' } },
   });
@@ -888,7 +651,6 @@ async function testD95DashboardTelemetryAndRestore() {
     'Cap 0.6 ms · Enc 1.2 ms · Queue 0.2 ms · Net 0.6 ms · Dec 1.8 ms · Total 4.7 ms');
   assert.equal(page.el('screen-restore-displays').hidden, false);
 
-  // Unmeasured (0) telemetry stages are omitted rather than drawn as 0.0 ms.
   page.hear({
     ...live,
     viewers: [{
@@ -902,7 +664,6 @@ async function testD95DashboardTelemetryAndRestore() {
   assert.ok(page.asked.includes('POST /api/screen/restore-displays {}'));
   assert.equal(page.el('screen-restore-displays').hidden, true);
 
-  // Ticking telemetry figures patch in place with zero DOM rebuilds.
   page.hear(live);
   const beforeWrites = ['screen-pipeline', 'screen-telemetry', 'screen-figures']
     .reduce((sum, id) => sum + page.el(id).markupWrites, 0);
@@ -928,7 +689,6 @@ async function testD95AllSixLocalesAndCapabilitiesHydration() {
       answers: {
         'GET /api/screen': {
           ...screen(),
-          // Omit strategies so refreshScreenOverview merges /api/server/capabilities.
         },
         'GET /api/server/capabilities': {
           host: {
@@ -974,12 +734,10 @@ async function testD95AllSixLocalesAndCapabilitiesHydration() {
 }
 
 async function testAllowReversePairingWhenWindowClosedToggle() {
-  // Absent in /api/status -> defaults to ON (checked=true).
   const pageDefault = await settings({ answers: { 'GET /api/status': {} } });
   const toggleDefault = pageDefault.el('settings-allowReversePairingWhenWindowClosed');
   assert.equal(toggleDefault.checked, true);
 
-  // Turning it off posts allowReversePairingWhenWindowClosed=false to /api/config.
   toggleDefault.checked = false;
   await toggleDefault.fire('change');
   assert.ok(
@@ -988,7 +746,6 @@ async function testAllowReversePairingWhenWindowClosedToggle() {
     `expected POST /api/config false, got ${JSON.stringify(pageDefault.asked)}`,
   );
 
-  // Explicit false in /api/status -> seeds unchecked, toggling back on posts true.
   const pageLocked = await settings({
     answers: { 'GET /api/status': { allowReversePairingWhenWindowClosed: false } },
   });
@@ -1004,30 +761,26 @@ async function testAllowReversePairingWhenWindowClosedToggle() {
 }
 
 async function testPhase5ModalStackNavigationAndOffline() {
-  // ERR-R4-W02: index.html has zero inline style= attributes, and views/modals toggle .hidden.
   assert.ok(!readWeb('index.html').includes('style='), 'index.html must contain zero inline style= attributes');
 
-  // NAV-SAT-1: popstate closes top dismissible modal without navigating underneath.
   const page = await openPage({ at: '/dashboard' });
   assert.equal(page.el('view-dashboard').hidden, false);
   assert.equal(page.el('view-settings').hidden, true);
   for (const modalId of ['restart-modal', 'forget-device-modal', 'leave-guard-modal', 'blank-confirm-modal']) {
     assert.equal(page.el(modalId).hidden, true, `${modalId} starts hidden`);
   }
-  page.ctx.openModal('restart-modal', { dismissible: true });
+  openModal('restart-modal', { dismissible: true });
   assert.equal(page.el('restart-modal').hidden, false);
-  page.ctx.closeModal('restart-modal');
+  closeModal('restart-modal');
   assert.equal(page.el('restart-modal').hidden, true);
 
-  page.ctx.openModal('forget-device-modal', { dismissible: true });
+  openModal('forget-device-modal', { dismissible: true });
   assert.equal(page.el('forget-device-modal').hidden, false);
-  page.ctx.location.pathname = '/settings';
+  page.location.pathname = '/settings';
   await page.fireWindow('popstate', { state: { navIdx: 0 } });
   assert.equal(page.el('forget-device-modal').hidden, true);
   assert.equal(page.activeView(), 'view-dashboard', 'did not navigate underneath modal');
 
-  // NAV-SAT-3: blank-confirm-modal stacks above an open modal, ignores backdrop/popstate close,
-  // and Escape immediately triggers safe physical display restore.
   const restorePage = await openPage({
     at: '/dashboard',
     answers: {
@@ -1036,7 +789,7 @@ async function testPhase5ModalStackNavigationAndOffline() {
       }),
     },
   });
-  restorePage.ctx.openModal('forget-device-modal', { dismissible: true });
+  openModal('forget-device-modal', { dismissible: true });
   restorePage.hear(screen({
     blankPhysicalSupported: true, blankPhysicalEnabled: true,
     physicalMonitorsBlanked: true, blankConfirmPending: true, blankConfirmRemainingMs: 12_000,
@@ -1049,39 +802,37 @@ async function testPhase5ModalStackNavigationAndOffline() {
   await settled();
   assert.ok(restorePage.asked.includes('POST /api/screen/restore-displays {}'));
 
-  // M-5: /logs redirect preserves navIdx state, search query, and hash.
   const redirPage = await openPage({ at: '/dashboard' });
-  redirPage.ctx.location.pathname = '/logs';
-  redirPage.ctx.location.search = '?q=test';
-  redirPage.ctx.location.hash = '#top';
-  redirPage.ctx.route();
+  redirPage.location.pathname = '/logs';
+  redirPage.location.search = '?q=test';
+  redirPage.location.hash = '#top';
+  route();
   const lastReplace = redirPage.historyCalls.filter((c) => c.op === 'replaceState').at(-1);
   assert.ok(lastReplace && lastReplace.url === '/diagnostics?q=test#top',
     'M-5: canonical redirect preserves search+hash');
   assert.equal(typeof lastReplace.state.navIdx, 'number',
     'M-5: canonical redirect preserves navIdx in history.state');
 
-  // NAV-SAT-6: showOffline closes all open modals and clears inert on app shell.
-  page.ctx.openModal('forget-device-modal', { dismissible: true });
-  page.ctx.showOffline();
-  assert.equal(page.el('forget-device-modal').hidden, true);
-  assert.equal(page.el('view-offline').hidden, false);
-  assert.equal(page.el('view-dashboard').hidden, true);
-  assert.equal(page.el('app-shell-main').inert, false);
+  const offlinePage = await openPage({ at: '/dashboard' });
+  openModal('forget-device-modal', { dismissible: true });
+  showOffline();
+  assert.equal(offlinePage.el('forget-device-modal').hidden, true);
+  assert.equal(offlinePage.el('view-offline').hidden, false);
+  assert.equal(offlinePage.el('view-dashboard').hidden, true);
+  assert.equal(offlinePage.el('app-shell-main').inert, false);
 
-  // NAV-SAT-2: leave-guard Keep editing uses history.go(delta) rather than pushing a duplicate.
   const sPage = await openPage({
     at: '/dashboard',
     answers: { 'GET /api/status': { udpPort: 9876, screenPort: 9880, allowScreen: false } },
   });
-  sPage.ctx.navigate('/settings');
+  navigate('/settings');
   await settled();
   assert.equal(sPage.el('view-settings').hidden, false);
   assert.equal(sPage.el('view-dashboard').hidden, true);
   await sPage.type('settings-udpPort', '9999');
   assert.equal(sPage.mayLeave(), false);
   const pushesBefore = sPage.historyCalls.filter((c) => c.op === 'pushState').length;
-  sPage.ctx.location.pathname = '/dashboard';
+  sPage.location.pathname = '/dashboard';
   await sPage.fireWindow('popstate', { state: { navIdx: 0 } });
   assert.equal(sPage.el('leave-guard-modal').hidden, false);
   await sPage.click('leave-modal-stay');
@@ -1093,7 +844,6 @@ async function testPhase5ModalStackNavigationAndOffline() {
 }
 
 async function testPhase5WebCastRosterDisplaysRoleAndControllers() {
-  // WEB-CAST-10: allowScreen === false hides #screen-section even when Cast devices exist.
   const page = await openPage({
     at: '/dashboard',
     answers: {
@@ -1108,8 +858,6 @@ async function testPhase5WebCastRosterDisplaysRoleAndControllers() {
   }));
   assert.equal(page.el('screen-section').hidden, true);
 
-  // WEB-CAST-09: Active Screens strip, localized display/audio labels, Admin/Cast badges vs Guest select,
-  // castBlocked & castEnded notices, populated castDevices with Native Dish badge, and 1 Hz in-place roster patching.
   const makeMultiState = (ownerFps = 60) => screen({
     allowScreen: true,
     app: { id: 'steam', state: 'running' },
@@ -1152,9 +900,10 @@ async function testPhase5WebCastRosterDisplaysRoleAndControllers() {
     'audio-only Cast targets are filtered out');
   assert.equal(page.el('screen-cast-status-note').hidden, false);
   assert.match(page.says('screen-cast-status-note'), /Cast TVs is blocked/);
+  assert.equal(page.el('screen-cast-native-hint').hidden, false);
+  assert.match(page.says('screen-cast-native-hint'), /Living room TV/);
   assert.equal(page.says('screen-panic-mute'), 'Pause guest input');
 
-  // Verify 1 Hz roster detail patching updates live FPS in-place via Map lookup with zero markupWrites.
   const ownerDetail = page.el('screen-roster').querySelector('[data-roster-detail="1"]');
   assert.ok(ownerDetail, 'roster detail element for stream 1 must exist');
   assert.match(ownerDetail.textContent, /1920 × 1080 · 60 fps/);
@@ -1167,7 +916,6 @@ async function testPhase5WebCastRosterDisplaysRoleAndControllers() {
     '1 Hz roster FPS update must patch detail text in place without rebuilding markup');
   assert.match(ownerDetail.textContent, /1920 × 1080 · 120 fps/);
 
-  // WEB-CAST-11 & WEB-CAST-12: Paired device Admin/Guest role pills + Controller Hz, Unplug, & CSSOM lightbar swatch.
   page.hearDevices(
     [{ id: 'dev-1', name: 'Pixel 9', role: 'guest', lastIP: '192.168.1.20', pairedAt: '2026-12-29' }],
     [{
@@ -1185,14 +933,13 @@ async function testPhase5WebCastRosterDisplaysRoleAndControllers() {
   const swatchEl = page.el('controller-list').querySelector('.lightbar-swatch[data-swatch]');
   assert.ok(swatchEl, 'lightbar swatch rendered with data-swatch');
   assert.equal(swatchEl.style.backgroundColor, '#3366ff');
-  assert.equal(page.ctx.controllerInputText({
+  assert.equal(controllerInputText({
     pluggedIn: true, input: { frames: 240, rateHz: 120, lastAtMs: 500 },
   }), 'Active · 120 Hz');
-  assert.equal(page.ctx.controllerInputText({
+  assert.equal(controllerInputText({
     pluggedIn: true, input: { frames: 0, rateHz: 0, lastAtMs: 0 },
   }), 'Idle');
 
-  // WEB-CAST-13: Inline SVG QR uses Dish tokens and pin-digits disables while windowOpen.
   page.hearPin({
     windowOpen: true, currentPin: '4821', previousPin: '', secondsRemaining: 95,
     pinDigits: 4, qrUri: 'dish://pair?host=192.168.1.10&port=9443&pin=4821',
@@ -1215,18 +962,15 @@ async function testPhase5SettingsD99GamestreamHideAndRefreshLibrary() {
       'POST /api/screen/apps/refresh': refreshed,
     },
   });
-  // D-99: unified keyboard & mouse toggle defaults OFF and posts both keys.
   assert.equal(page.el('settings-allowMouseControl').checked, false);
   await page.toggle('settings-allowMouseControl', true);
   assert.ok(page.asked.some((r) => r.includes('"allowKeyboardAndMouseControl":true') &&
     r.includes('"allowMouseControl":true') && r.includes('"allowKeyboardControl":true')));
 
-  // WEB-CAST-14: gamestream PIN row hidden while gamestreamHost is OFF, visible when ON.
   assert.equal(page.el('settings-gamestream-pin-row').hidden, true);
   await page.toggle('settings-gamestreamHost', true);
   assert.equal(page.el('settings-gamestream-pin-row').hidden, false);
 
-  // P0 BUG #1: #settings-gamestream-pin-submit works on direct /settings visits without visiting /dashboard.
   page.el('settings-gamestream-pin').value = '4821';
   await page.click('settings-gamestream-pin-submit');
   await settled();
@@ -1235,10 +979,22 @@ async function testPhase5SettingsD99GamestreamHideAndRefreshLibrary() {
   assert.equal(page.el('settings-gamestream-pin').value, '');
   assert.equal(page.el('settings-gamestream-pin-status').hidden, false);
 
-  // DRIFT-055: Refresh library button calls POST /api/screen/apps/refresh.
   await page.click('settings-btnRefreshLibrary');
   await settled();
   assert.ok(page.asked.includes('POST /api/screen/apps/refresh {}'));
+}
+
+async function testSupportViewSafeRichTextDom() {
+  const page = await openPage({ at: '/support', language: 'de' });
+  assert.equal(page.activeView(), 'view-donate');
+  assert.equal(page.el('view-donate').hidden, false);
+  const richNodes = page.document.querySelectorAll('#view-donate [data-i18n-rich]');
+  assert.equal(richNodes.length, 10, 'all 10 Support rich-text items rendered');
+  const starItem = richNodes.find((el) => el.getAttribute('data-i18n-rich') === 'donate.other.star');
+  assert.ok(starItem, 'donate.other.star node exists');
+  assert.equal(starItem.querySelectorAll('strong').length, 1);
+  assert.equal(starItem.querySelectorAll('a').length, 7);
+  assert.equal(starItem.markupWrites, 0, 'donate_view.js must never write innerHTML');
 }
 
 await testReady();
@@ -1264,5 +1020,6 @@ await testAllowReversePairingWhenWindowClosedToggle();
 await testPhase5ModalStackNavigationAndOffline();
 await testPhase5WebCastRosterDisplaysRoleAndControllers();
 await testPhase5SettingsD99GamestreamHideAndRefreshLibrary();
+await testSupportViewSafeRichTextDom();
 
 console.log('test_web_screen_ui: ALL PASS');

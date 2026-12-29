@@ -185,7 +185,7 @@ static void test_persistent_app_shell_and_support_dish() {
          "#donate-bar, zero inline header flex hacks");
     const std::string html = readFileAll(webPath("index.html"));
     const std::string css = readFileAll(webPath("style.css"));
-    const std::string commonJs = readFileAll(webPath("common.js"));
+    const std::string routerJs = readFileAll(webPath("js/views/router.js"));
 
     EXPECT(html.find("Support Dish") != std::string::npos);
     EXPECT(!containsCaseInsensitive(html, "Support Satellite"));
@@ -196,11 +196,15 @@ static void test_persistent_app_shell_and_support_dish() {
     EXPECT(html.find("data-nav=\"/donate\"") == std::string::npos);
     EXPECT(html.find("navigate('/donate')") == std::string::npos);
     EXPECT(html.find("style=\"display:flex;gap:8px\"") == std::string::npos);
+    EXPECT(html.find("style=") == std::string::npos);
+    EXPECT(html.find("data-i18n-html") == std::string::npos);
+    EXPECT(html.find("<script type=\"module\" src=\"app.js\"></script>") != std::string::npos);
+    EXPECT(css.find("[hidden] {\n  display: none !important;\n}") != std::string::npos);
 
     // Floating #donate-bar is permanently retired (N-9).
     EXPECT(html.find("id=\"donate-bar\"") == std::string::npos);
     EXPECT(css.find(".donate-bar") == std::string::npos);
-    EXPECT(commonJs.find("donate-bar") == std::string::npos);
+    EXPECT(routerJs.find("donate-bar") == std::string::npos);
 
     // Sticky #app-shell-header carries role="tablist" with 4 role="tab"s and
     // places #nav-support last inside <header>.
@@ -251,9 +255,9 @@ static void test_persistent_app_shell_and_support_dish() {
     }
 
     // View lifecycle registry replaces showView monkey-patching.
-    const std::string debugJs = readFileAll(webPath("debug.js"));
-    const std::string logsJs = readFileAll(webPath("logs.js"));
-    EXPECT(commonJs.find("function registerView(") != std::string::npos);
+    const std::string debugJs = readFileAll(webPath("js/views/debug_view.js"));
+    const std::string logsJs = readFileAll(webPath("js/views/logs_view.js"));
+    EXPECT(routerJs.find("function registerView(") != std::string::npos);
     EXPECT(debugJs.find("showView = function") == std::string::npos);
     EXPECT(logsJs.find("showView = function") == std::string::npos);
 }
@@ -277,10 +281,11 @@ static void test_controls_meter_and_themes_wired() {
     TEST(
         "web tokens contract: Allow mouse control and Theme selector wired across HTML/JS/locales");
     const std::string html = readFileAll(webPath("index.html"));
-    const std::string settingsJs = readFileAll(webPath("settings.js"));
-    const std::string commonJs = readFileAll(webPath("common.js"));
+    const std::string settingsJs = readFileAll(webPath("js/views/settings_view.js")) + "\n" +
+                                   readFileAll(webPath("js/state/settings_model.js"));
+    const std::string commonJs = readFileAll(webPath("js/views/dom.js"));
     const std::string css = readFileAll(webPath("style.css"));
-    const std::string dashboardJs = readFileAll(webPath("dashboard.js"));
+    const std::string dashboardJs = readFileAll(webPath("js/views/controllers_view.js"));
 
     EXPECT(html.find("id=\"settings-allowMouseControl\"") != std::string::npos);
     EXPECT(html.find("id=\"settings-allowMouseControl\" checked") == std::string::npos);
@@ -443,10 +448,11 @@ static void test_pairing_modals_and_driver_banner_contracts() {
     EXPECT(blankKeep != std::string::npos);
     EXPECT(blankRestore < blankKeep);
 
-    const std::string updatesJs = readFileAll(webPath("updates.js"));
+    const std::string updatesJs = readFileAll(webPath("js/views/updates_view.js"));
+    const std::string modalJs = readFileAll(webPath("js/views/modal.js"));
     EXPECT(updatesJs.find("restart-modal-cancel") != std::string::npos);
-    EXPECT(updatesJs.find("cancelBtn.focus()") != std::string::npos);
-    EXPECT(updatesJs.find("'Escape'") != std::string::npos);
+    EXPECT(modalJs.find("focusTarget.focus()") != std::string::npos);
+    EXPECT(modalJs.find("'Escape'") != std::string::npos);
 
     TEST("web tokens contract: Linux monochrome symbolic tray icons exist");
     const std::string symSvg = readFileAll(webPath("dish-satellite-symbolic.svg"));
@@ -460,7 +466,10 @@ static void test_pairing_modals_and_driver_banner_contracts() {
 
     TEST("web tokens contract: #driver-banner handles uinput/machid, hides unentitled none, and "
          "surfaces backend + Mouse chips");
-    const std::string dashboardJs = readFileAll(webPath("dashboard.js"));
+    const std::string dashboardJs = readFileAll(webPath("js/state/dashboard_model.js")) + "\n" +
+                                    readFileAll(webPath("js/views/driver_banner_view.js")) + "\n" +
+                                    readFileAll(webPath("js/views/controllers_view.js")) + "\n" +
+                                    readFileAll(webPath("js/views/devices_view.js"));
     EXPECT(dashboardJs.find("'uinput'") != std::string::npos);
     EXPECT(dashboardJs.find("'machid'") != std::string::npos);
     EXPECT(dashboardJs.find("rows.length !== 2") == std::string::npos);
@@ -721,7 +730,7 @@ static void expectBlockUsesTextColor(const std::string& css, const char* selecto
 static void test_translucent_tint_contrast_guardrails() {
     const std::string css = readFileAll(webPath("style.css"));
     const std::string html = readFileAll(webPath("index.html"));
-    const std::string commonJs = readFileAll(webPath("common.js"));
+    const std::string routerJs = readFileAll(webPath("js/views/router.js"));
 
     TEST("web tokens contract: words on translucent *-fill tints use var(--text) / "
          "var(--dish-on-surface) (color.md AA/AAA guardrail)");
@@ -749,14 +758,22 @@ static void test_translucent_tint_contrast_guardrails() {
         EXPECT(btnDonateHtml.find("<img") == std::string::npos);
     }
 
-    EXPECT(commonJs.find("navigate(dest, () => target.focus());") != std::string::npos);
+    EXPECT(routerJs.find("navigate(dest, () => target.focus());") != std::string::npos);
 
-    for (const char* file : {"theme-init.js", "common.js", "dashboard.js", "screen.js",
-                             "settings.js", "debug.js", "diagnostics.js", "logs.js", "updates.js",
-                             "donate.js", "loaders.js", "index.html", "style.css"}) {
-        const std::string content = readFileAll(webPath(file));
+    std::vector<std::filesystem::path> emDashFiles = {
+        std::filesystem::path(WEB_DIR) / "index.html",
+        std::filesystem::path(WEB_DIR) / "style.css",
+    };
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(WEB_DIR)) {
+        if (entry.is_regular_file() && entry.path().extension() == ".js") {
+            emDashFiles.push_back(entry.path());
+        }
+    }
+    EXPECT(emDashFiles.size() >= 30);
+    for (const auto& path : emDashFiles) {
+        const std::string content = readFileAll(path.string());
         const bool hasEmDash = content.find("\xE2\x80\x94") != std::string::npos;
-        if (hasEmDash) { std::cerr << "    forbidden em dash in web/" << file << "\n"; }
+        if (hasEmDash) { std::cerr << "    forbidden em dash in " << path.string() << "\n"; }
         EXPECT(!hasEmDash);
     }
 }
@@ -915,10 +932,13 @@ static void test_best_in_class_os_web_craft_contracts() {
     const std::string html = readFileAll(webPath("index.html"));
     const std::string css = readFileAll(webPath("style.css"));
     const std::string themeInitJs = readFileAll(webPath("theme-init.js"));
-    const std::string commonJs = readFileAll(webPath("common.js"));
-    const std::string dashboardJs = readFileAll(webPath("dashboard.js"));
-    const std::string settingsJs = readFileAll(webPath("settings.js"));
-    const std::string logsJs = readFileAll(webPath("logs.js"));
+    const std::string commonJs = readFileAll(webPath("js/views/dom.js")) + "\n" +
+                                 readFileAll(webPath("js/views/modal.js")) + "\n" +
+                                 readFileAll(webPath("js/client/http.js"));
+    const std::string dashboardJs = readFileAll(webPath("js/views/driver_banner_view.js")) + "\n" +
+                                    readFileAll(webPath("js/views/pairing_view.js"));
+    const std::string settingsJs = readFileAll(webPath("js/views/settings_view.js"));
+    const std::string logsJs = readFileAll(webPath("js/views/logs_view.js"));
 
     TEST("web tokens contract: color-scheme, synced theme-color meta, and external theme-init.js");
     EXPECT(tokens.find("color-scheme: dark;") != std::string::npos);

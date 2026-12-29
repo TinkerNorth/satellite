@@ -101,7 +101,11 @@ try {
     if (Test-Path (Join-Path (Split-Path $PSScriptRoot -Parent) 'crashpad_wer.dll')) {
         Assert (Test-Path (Join-Path $installDir 'crashpad_wer.dll')) 'crash WER module installed beside satellite.exe'
     }
-    Assert ($null -ne (Get-ChildItem -Path $installDir -Recurse -Filter 'dashboard.js' -ErrorAction SilentlyContinue | Select-Object -First 1)) 'web UI assets installed'
+    $webRoot = Join-Path $installDir 'web'
+    Assert (Test-Path (Join-Path $webRoot 'app.js')) 'web UI entrypoint app.js installed'
+    Assert (Test-Path (Join-Path $webRoot 'js\views\dashboard_view.js')) 'web UI view module js\views\dashboard_view.js installed'
+    Assert (Test-Path (Join-Path $webRoot 'js\client\http.js')) 'web UI client module js\client\http.js installed'
+    Assert (Test-Path (Join-Path $webRoot 'js\state\screen_model.js')) 'web UI state module js\state\screen_model.js installed'
     Assert ($null -eq (Get-Service -Name 'SatelliteHmBroker' -ErrorAction SilentlyContinue)) 'broker service not registered under /HIDMAESTRO=skip'
     $unins = Get-ChildItem -Path $installDir -Filter 'unins*.exe' -ErrorAction SilentlyContinue
     Assert ($null -ne $unins -and $unins.Count -ge 1) 'uninstaller present'
