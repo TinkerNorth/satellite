@@ -83,7 +83,7 @@ class ScreenDomain {
     ScreenDomain& operator=(const ScreenDomain&) = delete;
 
     // ---- Configuration & host capability updates ----
-    void setCapabilities(const HostCapabilitiesState& caps) noexcept;
+    void setCapabilities(const HostCapabilitiesState& caps);
     const HostCapabilitiesState& capabilities() const noexcept { return caps_; }
     HostCapabilitiesState& capabilitiesMut() noexcept { return caps_; }
 

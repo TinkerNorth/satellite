@@ -43,7 +43,7 @@ ScreenDomain::ScreenDomain(ScreenEpoch& epoch, uint64_t closeWaitUs) noexcept
     apps_[DESKTOP_APP] = {true, true};
 }
 
-void ScreenDomain::setCapabilities(const HostCapabilitiesState& caps) noexcept {
+void ScreenDomain::setCapabilities(const HostCapabilitiesState& caps) {
     caps_ = caps;
     caps_.maxVirtualDisplays =
         std::clamp<uint32_t>(caps.maxVirtualDisplays, 0U, HARD_MAX_VIRTUAL_DISPLAYS);
