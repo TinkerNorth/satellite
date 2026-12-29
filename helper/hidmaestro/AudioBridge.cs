@@ -150,21 +150,8 @@ internal sealed unsafe class AudioBridge : IDisposable
         }
     }
 
-    private static bool IsAllZero(short[] buf, int sampleCount)
-    {
-        ReadOnlySpan<short> shorts = buf.AsSpan(0, sampleCount);
-        ReadOnlySpan<ulong> words = MemoryMarshal.Cast<short, ulong>(shorts);
-        for (int i = 0; i < words.Length; i++)
-        {
-            if (words[i] != 0UL) return false;
-        }
-        int tailStart = words.Length * 4;
-        for (int i = tailStart; i < sampleCount; i++)
-        {
-            if (shorts[i] != 0) return false;
-        }
-        return true;
-    }
+    private static bool IsAllZero(short[] buf, int sampleCount) =>
+        !buf.AsSpan(0, sampleCount).ContainsAnyExcept((short)0);
 
     private void Start(Func<nint, ulong> duplicate)
     {

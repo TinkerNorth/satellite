@@ -118,6 +118,14 @@ test('http client returns unified envelope, runs loading hooks, and handles netw
     assert.equal(failedApi.status, 0);
     assert.equal(shown, 3);
     assert.equal(hidden, 3, 'hideLoading always runs in finally even on failure');
+
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 500,
+      json: async () => { throw new SyntaxError('Unexpected token < in JSON'); },
+    });
+    const nonJson500 = await apiRequest('/api/broken');
+    assert.deepEqual(nonJson500, { ok: false, status: 500, data: {} });
   } finally {
     globalThis.fetch = prevFetch;
     setLoadingHooks({ show: null, hide: null });

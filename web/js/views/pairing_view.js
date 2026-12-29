@@ -64,7 +64,21 @@ export function updatePinPanel(s) {
     patchText(qrUri, uri);
     const qrSvgBox = document.getElementById('pin-qr-svg');
     if (qrSvgBox) {
-      setHTML(qrSvgBox, uri ? buildQrSvg(uri, t('pin.qr.alt')) : '');
+      if (!uri) {
+        setHTML(qrSvgBox, '');
+      } else {
+        const svg = buildQrSvg(uri, t('pin.qr.alt'));
+        if (svg) {
+          setHTML(qrSvgBox, svg);
+        } else {
+          qrSvgBox.__html = '';
+          const err = document.createElement('div');
+          err.className = 'pin-qr-error';
+          err.setAttribute('role', 'alert');
+          err.textContent = t('pin.qr.overflow');
+          qrSvgBox.replaceChildren(err);
+        }
+      }
     }
   }
   const hint = document.getElementById('pin-hint');

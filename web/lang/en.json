@@ -850,6 +850,7 @@
   "controllers.unplug": "Unplug",
   "controllers.unplug.failed": "Could not unplug controller",
   "pin.qr.alt": "QR code for pairing with Satellite",
+  "pin.qr.overflow": "Pairing link is too long for a QR code",
   "pin.hint.closed-anytime": "Nearby devices can request to pair anytime and wait for your approval here, or open a 2-minute PIN and QR window.",
   "devices.role.label": "Role for %1$s",
   "devices.role.admin": "Admin",

@@ -2,7 +2,6 @@
 // Shared DOM patching, theme sync, toast, loading overlay, and shell status helpers.
 
 import { t } from '../client/i18n.js';
-import { esc } from '../state/format.js';
 import { buttonLoaderHTML } from './loaders.js';
 
 const THEME_STORAGE_KEY = 'satellite-theme';
@@ -146,9 +145,12 @@ export function showToast(msg, tone) {
   const cls = tone === 'error' ? 'toast toast-error'
             : tone === 'warn' ? 'toast toast-warn'
             : 'toast toast-ok';
-  host.innerHTML = '<div class="' + cls + '">' + esc(msg) + '</div>';
+  const el = document.createElement('div');
+  el.className = cls;
+  el.textContent = String(msg);
+  host.replaceChildren(el);
   toastTimer = setTimeout(() => {
-    host.innerHTML = '';
+    host.replaceChildren();
     toastTimer = null;
   }, TOAST_DURATION_MS);
 }

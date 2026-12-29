@@ -4,7 +4,6 @@ using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
-using System.Text.Json;
 
 namespace Satellite.HmHelper;
 
@@ -99,7 +98,7 @@ internal sealed class Broker
             string? reason = Authorize(pipe, out pid);
             if (reason != null)
             {
-                WriteLine(pipe, Error(reason));
+                WriteLine(pipe, JsonFrames.Error(reason));
                 return;
             }
 
@@ -107,7 +106,7 @@ internal sealed class Broker
             {
                 if (_busy)
                 {
-                    WriteLine(pipe, Error("busy"));
+                    WriteLine(pipe, JsonFrames.Error("busy"));
                     return;
                 }
                 _busy = true;
@@ -198,19 +197,6 @@ internal sealed class Broker
             }, null, Timeout.Infinite, Timeout.Infinite);
             _idle.Change(IdleExitAfter, Timeout.InfiniteTimeSpan);
         }
-    }
-
-    private static string Error(string message)
-    {
-        using var stream = new MemoryStream();
-        using (var w = new Utf8JsonWriter(stream))
-        {
-            w.WriteStartObject();
-            w.WriteBoolean("ok", false);
-            w.WriteString("error", message);
-            w.WriteEndObject();
-        }
-        return Encoding.UTF8.GetString(stream.ToArray());
     }
 
     private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;

@@ -850,6 +850,7 @@
   "controllers.unplug": "Desconectar",
   "controllers.unplug.failed": "Não foi possível desconectar o controle",
   "pin.qr.alt": "Código QR para parear com o Satellite",
+  "pin.qr.overflow": "O link de pareamento é longo demais para um código QR",
   "pin.hint.closed-anytime": "Dispositivos próximos podem pedir pareamento a qualquer momento com sua aprovação aqui, ou abra uma janela de PIN e QR de 2 minutos.",
   "devices.role.label": "Função de %1$s",
   "devices.role.admin": "Admin",

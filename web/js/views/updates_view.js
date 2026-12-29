@@ -565,8 +565,13 @@ export function updatesRestartClicked(origin) {
 }
 
 function openExternal(url) {
-  const web = typeof url === 'string' && /^https?:\/\//i.test(url);
-  if (web && typeof open === 'function') open(url, '_blank', 'noopener,noreferrer');
+  if (typeof url !== 'string' || typeof open !== 'function') return;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      open(parsed.href, '_blank', 'noopener,noreferrer');
+    }
+  } catch (e) {}
 }
 
 async function updatesCopyClicked(slotId) {

@@ -2258,8 +2258,10 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     else()
         if(APPLE)
             set(SATELLITE_LOCK_LAW_PLATFORM macos)
+            set(SATELLITE_LOCK_LAW_CONFIG_SOURCE src/platform/macos/config.mm)
         else()
             set(SATELLITE_LOCK_LAW_PLATFORM linux)
+            set(SATELLITE_LOCK_LAW_CONFIG_SOURCE src/platform/linux/config.cpp)
         endif()
         set(SATELLITE_LOCK_LAW_EXTRA_SOURCES
             ${SATELLITE_CORE_SOURCES}
@@ -2277,7 +2279,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             src/net/receive_wake.cpp
             src/net/session_crypto.cpp
             src/platform/${SATELLITE_LOCK_LAW_PLATFORM}/globals.cpp
-            src/platform/${SATELLITE_LOCK_LAW_PLATFORM}/config.cpp
+            ${SATELLITE_LOCK_LAW_CONFIG_SOURCE}
             src/platform/posix/config_posix.cpp
         )
         list(REMOVE_ITEM SATELLITE_LOCK_LAW_EXTRA_SOURCES ${SATELLITE_SESSION_SOURCES})
@@ -2293,6 +2295,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
                 src/platform/macos/screen/mac_vdisplay.mm
             )
             set_source_files_properties(
+                src/platform/macos/config.mm
                 src/platform/macos/screen/mac_display_topology.mm
                 src/platform/macos/screen/mac_picture_port.mm
                 src/platform/macos/screen/mac_sound_port.mm
@@ -2489,6 +2492,7 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     satellite_link_opus(satellite_test_route_common PUBLIC)
     if(APPLE)
         target_link_libraries(satellite_test_route_common PUBLIC
+            satellite_platform_sys
             satellite_test_session_seams
             OpenSSL::SSL
             OpenSSL::Crypto
@@ -2501,6 +2505,7 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         )
     else()
         target_link_libraries(satellite_test_route_common PUBLIC
+            satellite_platform_sys
             satellite_test_session_seams
             satellite_test_shared
             OpenSSL::SSL

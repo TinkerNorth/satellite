@@ -34,7 +34,12 @@ function withTimeoutSignal(opts) {
 export async function apiRequest(url, opts = {}) {
   try {
     const r = await fetch(url, withTimeoutSignal(opts));
-    const data = await r.json();
+    let data = {};
+    try {
+      data = await r.json();
+    } catch (e) {
+      data = {};
+    }
     return { ok: r.ok, status: r.status, data };
   } catch (e) {
     const msg = t('common.err.network');

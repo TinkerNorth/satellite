@@ -15,7 +15,7 @@ import {
   screenSize,
   parseSafeRichText,
 } from '../../web/js/state/format.js';
-import { buildQrSvg } from '../../web/js/state/qr.js';
+import { buildQrSvg, encodeQrMatrix, QR_MAX_BYTES } from '../../web/js/state/qr.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const enCatalog = JSON.parse(
@@ -68,14 +68,30 @@ test('parseSafeRichText parses allowlisted strong/TinkerNorth links and neutrali
     '<script>alert(1)</script><img src=x onerror=alert(2)>' +
     '<a href="javascript:alert(3)">bad</a>' +
     '<a href="https://evil.example/phish">phish</a>' +
-    '<strong>safe</strong>',
+    '<a href="https://github.com/TinkerNorth/../evil">traversal</a>' +
+    '<strong>safe &amp; sound</strong>',
   );
   assert.equal(malicious.filter((tok) => tok.type === 'link').length, 0);
   assert.deepEqual(
     malicious.filter((tok) => tok.type === 'strong'),
-    [{ type: 'strong', text: 'safe' }],
+    [{ type: 'strong', text: 'safe & sound' }],
   );
   assert.ok(malicious.some((tok) => tok.type === 'text' && tok.text.includes('<script>')));
+});
+
+test('encodeQrMatrix selects lowest-penalty mask among 8 masks and guards >271B overflow', () => {
+  assert.equal(QR_MAX_BYTES, 271);
+  assert.throws(() => encodeQrMatrix('x'.repeat(QR_MAX_BYTES + 1)), RangeError);
+  const picked = encodeQrMatrix('dish://pair?host=192.168.1.10&port=9443&pin=4821');
+  assert.ok(picked.mask >= 0 && picked.mask <= 7);
+  assert.ok(picked.penalty <= picked.mask0Penalty);
+  let sawNonZeroMask = false;
+  for (const sample of ['dish://pair?pin=1234', '0'.repeat(40), 'UUUUUUUUUUUUUUUU', 'A'.repeat(120)]) {
+    const res = encodeQrMatrix(sample);
+    assert.ok(res.penalty <= res.mask0Penalty);
+    if (res.mask !== 0 && res.penalty < res.mask0Penalty) sawNonZeroMask = true;
+  }
+  assert.equal(sawNonZeroMask, true, '8-mask selection must choose a non-0 mask when mask 0 scores worse');
 });
 
 test('buildQrSvg produces valid tokenized ISO 18004 SVG across payload lengths', () => {

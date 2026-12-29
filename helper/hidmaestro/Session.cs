@@ -346,7 +346,14 @@ internal sealed class Session : IDisposable
         }
     }
 
-    private static string Ok(Action<Utf8JsonWriter> body)
+    private static string Ok(Action<Utf8JsonWriter> body) => JsonFrames.Ok(body);
+
+    private static string Error(string message) => JsonFrames.Error(message);
+}
+
+internal static class JsonFrames
+{
+    public static string Ok(Action<Utf8JsonWriter> body)
     {
         using var stream = new MemoryStream();
         using (var w = new Utf8JsonWriter(stream))
@@ -359,7 +366,7 @@ internal sealed class Session : IDisposable
         return Encoding.UTF8.GetString(stream.ToArray());
     }
 
-    private static string Error(string message)
+    public static string Error(string message)
     {
         using var stream = new MemoryStream();
         using (var w = new Utf8JsonWriter(stream))

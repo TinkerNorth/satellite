@@ -10,13 +10,15 @@ SODIUM="$ROOT/lib/libsodium/libsodium-win64"
 
 CXX="${CXX:-g++}"
 
-"$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -DNDEBUG -DSODIUM_STATIC=1 -D_WIN32_WINNT=0x0A00 \
+"$CXX" -std=c++20 -O2 -Wall -Wextra -Werror -DNDEBUG -DSODIUM_STATIC=1 -D_WIN32_WINNT=0x0A00 \
+    -DCPPHTTPLIB_OPENSSL_SUPPORT \
     -I "$ROOT/src" \
-    -I "$SODIUM/include" \
+    -isystem "$ROOT/lib" \
+    -isystem "$SODIUM/include" \
     "$HERE/dish_bench.cpp" \
     "$ROOT/src/net/session_crypto.cpp" \
     "$SODIUM/lib/libsodium.a" \
-    -lwinhttp -lws2_32 -lxinput -lwinmm \
+    -lssl -lcrypto -lcrypt32 -lws2_32 -lxinput -lwinmm \
     -o "$HERE/dish_bench.exe"
 
 echo "built: $HERE/dish_bench.exe"

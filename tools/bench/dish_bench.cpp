@@ -34,16 +34,23 @@
 //
 // Build: tools/bench/build.sh   (ucrt64 g++)
 
+#ifndef CPPHTTPLIB_OPENSSL_SUPPORT
+#define CPPHTTPLIB_OPENSSL_SUPPORT
+#endif
+
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-#include <winhttp.h>
 #include <xinput.h>
 
+#include <httplib.h>
 #include <sodium.h>
 
-#include "net/session_crypto.h" // deriveSessionKey, computeHmacProof, encryptPacket
+#include "core/byte_order.h"
+#include "core/file_util.h"
+#include "core/json.h"
 #include "core/types.h"         // GamepadReport, CRYPTO_*, MSG sizes
+#include "net/session_crypto.h" // deriveSessionKey, computeHmacProof, encryptPacket
 
 #include <algorithm>
 #include <atomic>
@@ -51,6 +58,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -69,126 +77,27 @@ static inline double nowUs() {
 }
 
 // ---- small helpers ----------------------------------------------------------
-static void putBE16(uint8_t* p, uint16_t v) {
-    p[0] = (uint8_t)(v >> 8);
-    p[1] = (uint8_t)v;
-}
-static void putBE32(uint8_t* p, uint32_t v) {
-    p[0] = (uint8_t)(v >> 24);
-    p[1] = (uint8_t)(v >> 16);
-    p[2] = (uint8_t)(v >> 8);
-    p[3] = (uint8_t)v;
-}
-
 static bool hexToBytes(const std::string& hex, uint8_t* out, size_t outLen) {
-    if (hex.size() != outLen * 2) return false;
-    auto nib = [](char c) -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-        return -1;
-    };
-    for (size_t i = 0; i < outLen; i++) {
-        int hi = nib(hex[2 * i]), lo = nib(hex[2 * i + 1]);
-        if (hi < 0 || lo < 0) return false;
-        out[i] = (uint8_t)((hi << 4) | lo);
-    }
-    return true;
+    if (hex.size() != outLen * 2U) return false;
+    if (outLen == 0U) return true;
+    size_t binLen = 0U;
+    const char* end = nullptr;
+    return sodium_hex2bin(out, outLen, hex.data(), hex.size(), nullptr, &binLen, &end) == 0 &&
+           binLen == outLen && end == hex.data() + hex.size();
 }
 
-static std::wstring widen(const std::string& s) {
-    if (s.empty()) return L"";
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
-    std::wstring w(n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
-    return w;
-}
-
-// crude JSON scalar extractors (the responses are flat + machine-generated)
-static std::string jsonStr(const std::string& body, const std::string& key) {
-    std::string pat = "\"" + key + "\"";
-    size_t k = body.find(pat);
-    if (k == std::string::npos) return "";
-    size_t c = body.find(':', k + pat.size());
-    if (c == std::string::npos) return "";
-    size_t q1 = body.find('"', c + 1);
-    if (q1 == std::string::npos) return "";
-    size_t q2 = body.find('"', q1 + 1);
-    if (q2 == std::string::npos) return "";
-    return body.substr(q1 + 1, q2 - q1 - 1);
-}
-static long long jsonNum(const std::string& body, const std::string& key, long long dflt) {
-    std::string pat = "\"" + key + "\"";
-    size_t k = body.find(pat);
-    if (k == std::string::npos) return dflt;
-    size_t c = body.find(':', k + pat.size());
-    if (c == std::string::npos) return dflt;
-    size_t i = c + 1;
-    while (i < body.size() && (body[i] == ' ' || body[i] == '"')) i++;
-    bool neg = (i < body.size() && body[i] == '-');
-    if (neg) i++;
-    long long v = 0;
-    bool any = false;
-    while (i < body.size() && body[i] >= '0' && body[i] <= '9') {
-        v = v * 10 + (body[i] - '0');
-        i++;
-        any = true;
-    }
-    if (!any) return dflt;
-    return neg ? -v : v;
-}
-
-// ---- WinHTTP request (handles both HTTPS client API and plain admin API) -----
-static bool httpRequest(bool secure, const std::string& host, int port, const std::string& method,
-                        const std::string& path, const std::string& body, int& outStatus,
-                        std::string& outBody) {
+static bool httpGet(const std::string& host, int port, const std::string& path, int& outStatus,
+                    std::string& outBody) {
     outStatus = 0;
     outBody.clear();
-    HINTERNET hSession = WinHttpOpen(L"dish_bench/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
-                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) return false;
-    HINTERNET hConnect = WinHttpConnect(hSession, widen(host).c_str(), (INTERNET_PORT)port, 0);
-    if (!hConnect) {
-        WinHttpCloseHandle(hSession);
-        return false;
-    }
-    DWORD flags = secure ? WINHTTP_FLAG_SECURE : 0;
-    HINTERNET hReq =
-        WinHttpOpenRequest(hConnect, widen(method).c_str(), widen(path).c_str(), nullptr,
-                           WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-    if (!hReq) {
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
-        return false;
-    }
-    if (secure) {
-        DWORD sec = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
-                    SECURITY_FLAG_IGNORE_CERT_DATE_INVALID | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
-        WinHttpSetOption(hReq, WINHTTP_OPTION_SECURITY_FLAGS, &sec, sizeof(sec));
-    }
-    std::wstring headers = L"Content-Type: application/json\r\n";
-    BOOL ok = WinHttpSendRequest(hReq, headers.c_str(), (DWORD)-1L,
-                                 body.empty() ? WINHTTP_NO_REQUEST_DATA : (LPVOID)body.data(),
-                                 (DWORD)body.size(), (DWORD)body.size(), 0);
-    if (ok) ok = WinHttpReceiveResponse(hReq, nullptr);
-    if (ok) {
-        DWORD code = 0, len = sizeof(code);
-        WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                            WINHTTP_HEADER_NAME_BY_INDEX, &code, &len, WINHTTP_NO_HEADER_INDEX);
-        outStatus = (int)code;
-        for (;;) {
-            DWORD avail = 0;
-            if (!WinHttpQueryDataAvailable(hReq, &avail) || avail == 0) break;
-            std::string chunk(avail, '\0');
-            DWORD read = 0;
-            if (!WinHttpReadData(hReq, &chunk[0], avail, &read)) break;
-            outBody.append(chunk.data(), read);
-        }
-    }
-    WinHttpCloseHandle(hReq);
-    WinHttpCloseHandle(hConnect);
-    WinHttpCloseHandle(hSession);
-    return ok != FALSE;
+    httplib::Client cli(host, port);
+    cli.set_connection_timeout(5, 0);
+    cli.set_read_timeout(5, 0);
+    const auto res = cli.Get(path);
+    if (!res) return false;
+    outStatus = res->status;
+    outBody = res->body;
+    return true;
 }
 
 // ---- XInput via dynamic load (avoids any import-lib ambiguity) ---------------
@@ -301,15 +210,19 @@ static void telemetryThread(const std::string& adminHost, int adminPort) {
     while (g_running.load()) {
         int st = 0;
         std::string body;
-        if (httpRequest(false, adminHost, adminPort, "GET", "/api/debug", "", st, body) &&
-            st == 200) {
-            long long last = jsonNum(body, "lastLoopUs", -1);
-            if (last >= 0) g_stage3Us.push_back((double)last);
-            g_finalSubmitOk = jsonNum(body, "submitOk", g_finalSubmitOk);
-            g_finalDecryptFail = jsonNum(body, "decryptFail", g_finalDecryptFail);
-            g_finalReplay = jsonNum(body, "replayDrop", g_finalReplay);
-            long long mx = jsonNum(body, "maxLoopUs", 0); // exchange(0) on server read
-            if (mx > g_finalMaxLoop) g_finalMaxLoop = mx;
+        satellite::Json doc;
+        if (httpGet(adminHost, adminPort, "/api/debug", st, body) && st == 200 &&
+            satellite::jsonParse(body, doc) && doc.is_object()) {
+            int64_t val = 0;
+            if (satellite::jsonTryI64(doc, "lastLoopUs", val) && val >= 0) {
+                g_stage3Us.push_back(static_cast<double>(val));
+            }
+            if (satellite::jsonTryI64(doc, "submitOk", val)) g_finalSubmitOk = val;
+            if (satellite::jsonTryI64(doc, "decryptFail", val)) g_finalDecryptFail = val;
+            if (satellite::jsonTryI64(doc, "replayDrop", val)) g_finalReplay = val;
+            if (satellite::jsonTryI64(doc, "maxLoopUs", val) && val > g_finalMaxLoop) {
+                g_finalMaxLoop = val; // exchange(0) on server read
+            }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
@@ -329,66 +242,52 @@ static Session openSession(const std::string& host, const std::string& deviceId,
     std::string proof = computeHmacProof(pairingKey, deviceId);
     // NOTE: deviceName is intentionally omitted. The server falls back to the
     // paired record's existing name, so a bench run never renames a real device.
-    std::string body =
-        "{\"protocolVersion\":1,"
-        "\"deviceId\":\"" +
-        deviceId + "\",\"hmacProof\":\"" + proof +
-        "\","
-        "\"controllers\":[{\"ctrlIdx\":0,\"type\":0,"
-        "\"caps\":{\"rumble\":false,\"motion\":false,\"analogTriggers\":false,\"lightbar\":false},"
-        "\"touchpadMode\":\"off\"}],"
-        "\"hostFeatures\":{\"mouseControl\":false}}";
-    // proof also goes in headers (server accepts header or body)
-    int st = 0;
-    std::string resp;
-    // X-Device-Id / X-Hmac-Proof are read from headers; inject via a manual header line.
-    // httpRequest only sets Content-Type, so fold the auth headers into the body-path:
-    // satellite reads them from headers, so we re-issue with explicit headers here.
-    {
-        HINTERNET hS = WinHttpOpen(L"dish_bench/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
-                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-        HINTERNET hC =
-            WinHttpConnect(hS, widen(host).c_str(), (INTERNET_PORT)DEFAULT_CLIENT_PORT, 0);
-        HINTERNET hR =
-            WinHttpOpenRequest(hC, L"PUT", L"/api/connections", nullptr, WINHTTP_NO_REFERER,
-                               WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-        DWORD sec = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
-                    SECURITY_FLAG_IGNORE_CERT_DATE_INVALID | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
-        WinHttpSetOption(hR, WINHTTP_OPTION_SECURITY_FLAGS, &sec, sizeof(sec));
-        std::wstring hdr = L"Content-Type: application/json\r\nX-Device-Id: " + widen(deviceId) +
-                           L"\r\nX-Hmac-Proof: " + widen(proof) + L"\r\n";
-        BOOL ok = WinHttpSendRequest(hR, hdr.c_str(), (DWORD)-1L, (LPVOID)body.data(),
-                                     (DWORD)body.size(), (DWORD)body.size(), 0);
-        if (ok) ok = WinHttpReceiveResponse(hR, nullptr);
-        if (ok) {
-            DWORD code = 0, len = sizeof(code);
-            WinHttpQueryHeaders(hR, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                WINHTTP_HEADER_NAME_BY_INDEX, &code, &len, WINHTTP_NO_HEADER_INDEX);
-            st = (int)code;
-            for (;;) {
-                DWORD avail = 0;
-                if (!WinHttpQueryDataAvailable(hR, &avail) || avail == 0) break;
-                std::string chunk(avail, '\0');
-                DWORD rd = 0;
-                if (!WinHttpReadData(hR, &chunk[0], avail, &rd)) break;
-                resp.append(chunk.data(), rd);
-            }
-        }
-        WinHttpCloseHandle(hR);
-        WinHttpCloseHandle(hC);
-        WinHttpCloseHandle(hS);
-    }
+    satellite::JsonOut req = {
+        {"protocolVersion", 1},
+        {"deviceId", deviceId},
+        {"hmacProof", proof},
+        {"controllers", satellite::JsonOut::array({{
+                            {"ctrlIdx", 0},
+                            {"type", 0},
+                            {"caps",
+                             {{"rumble", false},
+                              {"motion", false},
+                              {"analogTriggers", false},
+                              {"lightbar", false}}},
+                            {"touchpadMode", "off"},
+                        }})},
+        {"hostFeatures", {{"mouseControl", false}}},
+    };
+    const std::string body = satellite::jsonDump(req);
+
+    httplib::SSLClient cli(host, DEFAULT_CLIENT_PORT);
+    cli.enable_server_certificate_verification(false);
+    cli.set_connection_timeout(5, 0);
+    cli.set_read_timeout(5, 0);
+    const httplib::Headers hdrs = {
+        {"X-Device-Id", deviceId},
+        {"X-Hmac-Proof", proof},
+    };
+    const auto res = cli.Put("/api/connections", hdrs, body, "application/json");
+    const int st = res ? res->status : 0;
+    const std::string resp = res ? res->body : std::string();
     if (st != 200) {
         fprintf(stderr, "[session] PUT /api/connections failed: HTTP %d\n%s\n", st, resp.c_str());
         return s;
     }
-    std::string tokenHex = jsonStr(resp, "token");
-    std::string saltHex = jsonStr(resp, "sessionSalt");
-    uint32_t token = 0;
-    if (tokenHex.size() != 8 || sscanf(tokenHex.c_str(), "%08x", &token) != 1) {
+    satellite::Json doc;
+    if (!satellite::jsonParse(resp, doc) || !doc.is_object()) {
+        fprintf(stderr, "[session] invalid JSON in response: %s\n", resp.c_str());
+        return s;
+    }
+    const std::string tokenHex = satellite::jsonStr(doc, "token");
+    const std::string saltHex = satellite::jsonStr(doc, "sessionSalt");
+    uint8_t tokenBytes[4]{};
+    if (!hexToBytes(tokenHex, tokenBytes, sizeof(tokenBytes))) {
         fprintf(stderr, "[session] bad token in response: %s\n", resp.c_str());
         return s;
     }
+    const uint32_t token = satellite::readBE32(tokenBytes);
     uint8_t salt[SESSION_SALT_SIZE]{};
     if (!hexToBytes(saltHex, salt, SESSION_SALT_SIZE)) {
         fprintf(stderr, "[session] bad sessionSalt in response: %s\n", resp.c_str());
@@ -398,15 +297,15 @@ static Session openSession(const std::string& host, const std::string& deviceId,
     deriveSessionKey(pairingKey, salt, token, s.sessionKey);
     s.ok = true;
     fprintf(stderr, "[session] open: token=%08x connectionId=%s\n", token,
-            jsonStr(resp, "connectionId").c_str());
+            satellite::jsonStr(doc, "connectionId").c_str());
     return s;
 }
 
 // build + encrypt one MSG_GAMEPAD_DATA packet, return wire bytes
 static size_t buildPacket(const Session& s, uint32_t counter, uint16_t seq, uint8_t* out) {
     uint8_t inner[INNER_HEADER + 1 + sizeof(GamepadReport)];
-    putBE16(inner, MSG_GAMEPAD_DATA);
-    putBE16(inner + 2, (uint16_t)(1 + sizeof(GamepadReport)));
+    satellite::writeBE16(inner, MSG_GAMEPAD_DATA);
+    satellite::writeBE16(inner + 2, static_cast<uint16_t>(1 + sizeof(GamepadReport)));
     inner[INNER_HEADER + 0] = 0; // ctrlIdx 0
     GamepadReport r{};
     r.sThumbRX = (int16_t)seq; // the correlation key the reader decodes
@@ -418,8 +317,8 @@ static size_t buildPacket(const Session& s, uint32_t counter, uint16_t seq, uint
     if (!encryptPacket(s.sessionKey, CRYPTO_DIR_CLIENT_TO_SERVER, counter, s.token, inner,
                        sizeof(inner), cipher, &clen))
         return 0;
-    putBE32(out, s.token);
-    putBE32(out + 4, counter);
+    satellite::writeBE32(out, s.token);
+    satellite::writeBE32(out + 4, counter);
     std::memcpy(out + OUTER_HEADER, cipher, (size_t)clen);
     return OUTER_HEADER + (size_t)clen;
 }
@@ -456,26 +355,18 @@ static int selftest() {
 static bool readConfigDevice(std::string& deviceId, std::string& keyHex) {
     const char* appdata = getenv("APPDATA");
     if (!appdata) return false;
-    std::string path = std::string(appdata) + "\\satellite\\config.json";
-    FILE* fp = fopen(path.c_str(), "rb");
-    if (!fp) {
-        fprintf(stderr, "[config] not found: %s\n", path.c_str());
+    const std::filesystem::path path = std::filesystem::path(appdata) / "satellite" / "config.json";
+    std::string text;
+    if (!satellite::readFileBytes(path, text)) {
+        fprintf(stderr, "[config] not found: %s\n", path.string().c_str());
         return false;
     }
-    std::string text;
-    char buf[4096];
-    size_t got;
-    while ((got = fread(buf, 1, sizeof(buf), fp)) > 0) text.append(buf, got);
-    fclose(fp);
-    size_t arr = text.find("\"pairedDevices\"");
-    if (arr == std::string::npos) return false;
-    // walk forward: first "id" then first "sharedKey" after it
-    size_t idp = text.find("\"id\"", arr);
-    size_t skp = text.find("\"sharedKey\"", arr);
-    if (idp == std::string::npos || skp == std::string::npos) return false;
-    std::string tail = text.substr(arr);
-    deviceId = jsonStr(tail, "id");
-    keyHex = jsonStr(tail, "sharedKey");
+    satellite::Json doc;
+    if (!satellite::jsonParse(text, doc) || !doc.is_object()) return false;
+    const auto it = doc.find("pairedDevices");
+    if (it == doc.end() || !it->is_array() || it->empty() || !(*it)[0].is_object()) return false;
+    deviceId = satellite::jsonStr((*it)[0], "id");
+    keyHex = satellite::jsonStr((*it)[0], "sharedKey");
     return !deviceId.empty() && keyHex.size() == CRYPTO_KEY_SIZE * 2;
 }
 

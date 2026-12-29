@@ -80,6 +80,20 @@ expect() {
 quoted() {
   grep -E -m1 "$1" "$2" | sed -E "s/.*$1[^\"]*\"([^\"]*)\".*/\\1/" || true
 }
+if command -v python3 >/dev/null 2>&1 && python3 -c "import sys" >/dev/null 2>&1; then
+  PYTHON=python3
+else
+  PYTHON=python
+fi
+
+# Read a top-level string field from a JSON file via Python stdlib json.
+json_field() {
+  "$PYTHON" -I -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get(sys.argv[2], ""))' "$1" "$2" 2>/dev/null || true
+}
+# Read the newest <release version="..."> from an AppStream metainfo XML file.
+xml_newest_release() {
+  "$PYTHON" -I -c 'import xml.etree.ElementTree as ET, sys; r = ET.parse(sys.argv[1]).find("./releases/release"); print(r.attrib.get("version", "") if r is not None else "")' "$1" 2>/dev/null || true
+}
 # The Version column of THIRD_PARTY.md's summary row for a component.
 third_party() {
   grep -E -m1 "^\| \[$1\]" THIRD_PARTY.md | awk -F'|' '{gsub(/^ +| +$/, "", $3); print $3}' || true
@@ -116,10 +130,10 @@ if grep -E '^#define[[:space:]]+MyAppVersion[[:space:]]+"[0-9]' installer.iss >/
   err "installer.iss has a hard-coded MyAppVersion literal; it derives from /VERSION."
 fi
 
-expect "vcpkg.json version" "$(quoted '"version"[[:space:]]*:' vcpkg.json)" "$ver"
+expect "vcpkg.json version" "$(json_field vcpkg.json version)" "$ver"
 
 metainfo=packaging/io.github.tinkernorth.satellite.metainfo.xml
-expect "$metainfo newest <release>" "$(grep -m1 -oE '<release version="[^"]+"' "$metainfo" | sed -E 's/.*"([^"]+)"/\1/')" "$ver"
+expect "$metainfo newest <release>" "$(xml_newest_release "$metainfo")" "$ver"
 
 if ! grep -qE "^## \[?${ver//./\\.}\]?( |$)" CHANGELOG.md; then
   err "CHANGELOG.md has no '## ${ver}' heading"
@@ -150,14 +164,14 @@ expect "lib/VENDORED.md HIDMaestro Pinned-commit" \
   "$(awk '/^## HIDMaestro/{f=1} f && /Pinned-commit:/{sub(/.*Pinned-commit: v?/, ""); print; exit}' lib/VENDORED.md)" "$hm"
 
 # ── vcpkg ────────────────────────────────────────────────────────────────
-baseline="$(quoted '"builtin-baseline"' vcpkg.json)"
+baseline="$(json_field vcpkg.json builtin-baseline)"
 [[ "$baseline" =~ ^[0-9a-f]{40}$ ]] || err "vcpkg.json has no 40-character builtin-baseline"
 if grep -n 'VCPKG_INSTALLATION_ROOT' .github/workflows/*.yml; then
   err "a workflow uses the runner image's vcpkg (VCPKG_INSTALLATION_ROOT); run scripts/setup-vcpkg.ps1, which checks out the baseline"
 fi
 
 # ── sentry-native ────────────────────────────────────────────────────────
-sentry_port="$(quoted '"version"[[:space:]]*:' vcpkg/ports/sentry-native/vcpkg.json)"
+sentry_port="$(json_field vcpkg/ports/sentry-native/vcpkg.json version)"
 sentry_fetch="$(grep -oE 'sentry-native/releases/download/[0-9.]+/' CMakeLists.txt | head -1 | cut -d/ -f4)"
 expect "CMakeLists.txt's sentry-native FetchContent" "$sentry_fetch" "$sentry_port"
 
@@ -180,7 +194,7 @@ vpl="$(define MFX_VERSION_MAJOR lib/vpl/vpl/mfxdefs.h).$(define MFX_VERSION_MINO
 expect "lib/VENDORED.md Intel libvpl Pinned-commit" "$(vendored_pin 'Intel libvpl')" "v$vpl"
 
 # ── CodeQL's ignore list names only vendored components & exact rule ids ──
-codeql_config_out=$(python3 - <<'PY'
+codeql_config_out=$("$PYTHON" - <<'PY'
 import importlib.util, re
 
 spec = importlib.util.spec_from_file_location("filter_sarif", "scripts/filter-sarif.py")
@@ -281,7 +295,7 @@ expect "the C++ standard CONTRIBUTING.md names" "${named% }" "C++$cxx"
 # which release is current, and it carries the family's shared blocks word
 # for word (tests/fixtures/readme-family/, the same files dish-android,
 # dish-linux and dish-mac hold).
-readme_out=$(python3 - "$ver" <<'PY'
+readme_out=$("$PYTHON" - "$ver" <<'PY'
 import os, re, sys
 ver = sys.argv[1]
 readme = open("README.md", encoding="utf-8").read()
