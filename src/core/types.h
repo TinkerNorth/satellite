@@ -1511,7 +1511,10 @@ struct Config {
     // Protocol v8 multi-stream & pairing hardening preferences.
     uint32_t maxVirtualDisplays = 4; // clamped 1..8
     bool autoApproveGuestGamepad = true;
-    bool allowReversePairingWhenWindowClosed = false;
+    // Path-B pairing (code shown on Dish, approved on PC with matching 4-digit code)
+    // is allowed anytime by default; operators may disable it in Settings to require
+    // opening the PC pairing window first.
+    bool allowReversePairingWhenWindowClosed = true;
 
     // Controller audio (the emulated pad's own mic/speaker endpoints). On by
     // default because a DualSense that presents no audio endpoints is not the

@@ -36,6 +36,7 @@ const BoolKey BOOL_KEYS[] = {
     {"screenMatchClientMode", &Config::screenMatchClientMode},
     {"screenBlankPhysicalMonitors", &Config::screenBlankPhysicalMonitors},
     {"discoveryBroadcastEnabled", &Config::discoveryBroadcastEnabled},
+    {"allowReversePairingWhenWindowClosed", &Config::allowReversePairingWhenWindowClosed},
     {"controllerAudio", &Config::controllerAudio},
     {"controllerAudioMic", &Config::controllerAudioMic},
     {"controllerAudioSpeaker", &Config::controllerAudioSpeaker},

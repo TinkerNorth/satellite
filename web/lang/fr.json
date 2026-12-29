@@ -254,6 +254,8 @@
   "settings.discovery.mdns-label": "Répondeur mDNS / Bonjour",
   "settings.discovery.broadcast-label": "Balise UDP de diffusion (héritée)",
   "settings.discovery.hint": "mDNS / Bonjour est la méthode de découverte moderne et fonctionne sur les sous-réseaux qui bloquent la diffusion. La balise UDP héritée reste active comme solution de repli pour les émetteurs antérieurs au répondeur mDNS. Ne la désactivez que sur un réseau où tous les émetteurs prennent en charge mDNS.",
+  "settings.pairing.allow-anytime.label": "Autoriser les demandes d'appairage à tout moment",
+  "settings.pairing.allow-anytime.hint": "Permet aux téléphones et téléviseurs à proximité de demander un appairage à tout moment. Chaque demande nécessite toujours votre validation sur ce PC avec un code à 4 chiffres identique. Désactivez cette option pour exiger de cliquer d'abord sur Appairer un appareil sur ce PC.",
   "settings.crash.title": "Diagnostics",
   "settings.crash.label": "Partager les rapports de plantage",
   "settings.crash.hint": "Partagez avec TinkerNorth des journaux de plantage anonymisés et des traces de pile pour aider à corriger les bugs. Aucune partie ni entrée de manette n'est incluse.",

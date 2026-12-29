@@ -42,6 +42,7 @@ struct StatusFields {
     std::string screenPhysicalDisplayId;
     std::string screenSoundStrategy = "auto";
     bool discoveryBroadcastEnabled = false;
+    bool allowReversePairingWhenWindowClosed = true;
     bool controllerAudio = true;
     bool controllerAudioMic = true;
     bool controllerAudioSpeaker = true;
@@ -107,6 +108,7 @@ inline std::string buildStatusJson(const StatusFields& f) {
     j["screenPhysicalDisplayId"] = f.screenPhysicalDisplayId;
     j["screenSoundStrategy"] = f.screenSoundStrategy;
     j["discoveryBroadcastEnabled"] = f.discoveryBroadcastEnabled;
+    j["allowReversePairingWhenWindowClosed"] = f.allowReversePairingWhenWindowClosed;
     j["controllerAudio"] = f.controllerAudio;
     j["controllerAudioMic"] = f.controllerAudioMic;
     j["controllerAudioSpeaker"] = f.controllerAudioSpeaker;

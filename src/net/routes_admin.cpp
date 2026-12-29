@@ -152,6 +152,7 @@ static void readConfigStatus(StatusFields& f) {
     f.screenPhysicalDisplayId = cfg->screenPhysicalDisplayId;
     f.screenSoundStrategy = cfg->screenSoundStrategy;
     f.discoveryBroadcastEnabled = cfg->discoveryBroadcastEnabled;
+    f.allowReversePairingWhenWindowClosed = cfg->allowReversePairingWhenWindowClosed;
     f.controllerAudio = cfg->controllerAudio;
     f.controllerAudioMic = cfg->controllerAudioMic;
     f.controllerAudioSpeaker = cfg->controllerAudioSpeaker;

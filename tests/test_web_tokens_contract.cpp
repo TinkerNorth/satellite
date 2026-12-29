@@ -264,6 +264,9 @@ static void test_controls_meter_and_themes_wired() {
     EXPECT(html.find("Allow mouse control") != std::string::npos);
     EXPECT(settingsJs.find("settings-allowMouseControl") != std::string::npos);
     EXPECT(settingsJs.find("allowMouseControl") != std::string::npos);
+    EXPECT(html.find("id=\"settings-allowReversePairingWhenWindowClosed\"") != std::string::npos);
+    EXPECT(settingsJs.find("settings-allowReversePairingWhenWindowClosed") != std::string::npos);
+    EXPECT(settingsJs.find("allowReversePairingWhenWindowClosed") != std::string::npos);
 
     for (const char* id :
          {"id=\"settings-allowScreen\"", "id=\"settings-screenPort\"",
@@ -289,6 +292,8 @@ static void test_controls_meter_and_themes_wired() {
         const Json dict = Json::parse(readFileAll(webPath(std::string("lang/") + loc + ".json")));
         for (const char* key : {
                  "settings.mouse.label",
+                 "settings.pairing.allow-anytime.label",
+                 "settings.pairing.allow-anytime.hint",
                  "settings.screen.label",
                  "settings.screen.hint",
                  "settings.screen.check",

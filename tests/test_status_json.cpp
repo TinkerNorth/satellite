@@ -148,6 +148,7 @@ static void test_status_exact_shape() {
             R"("screenRefreshMultiplier":"2x","screenBlankPhysicalMonitors":false,)"
             R"("screenHdrMode":"auto","screenPhysicalDisplayId":"",)"
             R"("screenSoundStrategy":"auto","discoveryBroadcastEnabled":false,)"
+            R"("allowReversePairingWhenWindowClosed":true,)"
             R"("controllerAudio":false,"controllerAudioMic":true,"controllerAudioSpeaker":true,)"
             R"("controllerAudioHaptics":true,"controllerAudioKeepDefaultDevice":true,)"
             R"("crashReporting":false,"crashReportingActive":false,)"
@@ -162,6 +163,21 @@ static void test_status_exact_shape() {
         EXPECT(buildDebugJson(f).find(key) == std::string::npos);
         EXPECT(jsonDump(buildSseStatusObject(f)).find(key) == std::string::npos);
     }
+
+    TEST("allowReversePairingWhenWindowClosed round-trips on /api/status and stays off hot "
+         "surfaces");
+    StatusFields pairingFields = makeFields();
+    pairingFields.allowReversePairingWhenWindowClosed = true;
+    EXPECT(buildStatusJson(pairingFields).find("\"allowReversePairingWhenWindowClosed\":true") !=
+           std::string::npos);
+    pairingFields.allowReversePairingWhenWindowClosed = false;
+    EXPECT(buildStatusJson(pairingFields).find("\"allowReversePairingWhenWindowClosed\":false") !=
+           std::string::npos);
+    EXPECT(buildDebugJson(pairingFields).find("allowReversePairingWhenWindowClosed") ==
+           std::string::npos);
+    EXPECT(
+        jsonDump(buildSseStatusObject(pairingFields)).find("allowReversePairingWhenWindowClosed") ==
+        std::string::npos);
 }
 
 // The dashboard seeds its toggle from /api/status and treats an absent key as

@@ -299,6 +299,8 @@
   "settings.discovery.mdns-label": "mDNS / Bonjour responder",
   "settings.discovery.broadcast-label": "Legacy UDP broadcast beacon",
   "settings.discovery.hint": "mDNS / Bonjour is the modern discovery path and works on subnets that drop broadcast. The legacy UDP beacon stays on as a fallback for senders that predate the mDNS responder. Turn it off only on a network where every sender supports mDNS.",
+  "settings.pairing.allow-anytime.label": "Allow pairing requests anytime",
+  "settings.pairing.allow-anytime.hint": "Let nearby phones and TVs request to pair at any time. Every request still needs your approval on this PC with a matching 4-digit code. Turn this off to require clicking Pair a device on this PC first.",
   "settings.crash.title": "Diagnostics",
   "settings.crash.label": "Share crash reports",
   "settings.crash.hint": "Share anonymized crash logs and stack traces with TinkerNorth to help fix bugs. No gameplay or controller input is included.",

@@ -254,6 +254,8 @@
   "settings.discovery.mdns-label": "mDNS-/Bonjour-Responder",
   "settings.discovery.broadcast-label": "Klassischer UDP-Broadcast-Beacon",
   "settings.discovery.hint": "mDNS / Bonjour ist der moderne Erkennungsweg und funktioniert auch in Subnetzen, die Broadcasts verwerfen. Der klassische UDP-Beacon bleibt als Ausweichlösung für Sender aktiv, die älter als der mDNS-Responder sind. Deaktivieren Sie ihn nur in einem Netzwerk, in dem jeder Sender mDNS unterstützt.",
+  "settings.pairing.allow-anytime.label": "Kopplungsanfragen jederzeit erlauben",
+  "settings.pairing.allow-anytime.hint": "Erlaubt Smartphones und Fernsehern in der Nähe, jederzeit eine Kopplung anzufragen. Jede Anfrage erfordert weiterhin Ihre Bestätigung auf diesem PC mit dem passenden 4-stelligen Code. Deaktivieren Sie dies, um vorher einen Klick auf Gerät koppeln auf diesem PC zu verlangen.",
   "settings.crash.title": "Diagnose",
   "settings.crash.label": "Absturzberichte teilen",
   "settings.crash.hint": "Teile anonymisierte Absturzprotokolle und Stack-Traces mit TinkerNorth, um Bugs zu beheben. Spielgeschehen und Controller-Eingaben sind nicht enthalten.",
