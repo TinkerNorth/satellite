@@ -15,6 +15,7 @@
 #include "../src/platform/macos/crypto.h"
 #include "../src/platform/posix/file_log.h"
 
+#include <CoreFoundation/CoreFoundation.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -24,6 +25,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -71,6 +73,51 @@ static std::string slurp(const std::string& p) {
     ss << f.rdbuf();
     return ss.str();
 }
+
+// The LaunchAgent plist read back with the system's own parser: the contract is
+// the values launchd sees, not the serializer's line layout.
+struct LaunchAgentPlist {
+    CFPropertyListRef root = nullptr;
+
+    explicit LaunchAgentPlist(const std::string& xml) {
+        const std::vector<UInt8> bytes(xml.begin(), xml.end());
+        CFDataRef data =
+            CFDataCreate(kCFAllocatorDefault, bytes.data(), static_cast<CFIndex>(bytes.size()));
+        if (data == nullptr) return;
+        root = CFPropertyListCreateWithData(kCFAllocatorDefault, data, kCFPropertyListImmutable,
+                                            nullptr, nullptr);
+        CFRelease(data);
+    }
+    ~LaunchAgentPlist() {
+        if (root != nullptr) CFRelease(root);
+    }
+    LaunchAgentPlist(const LaunchAgentPlist&) = delete;
+    LaunchAgentPlist& operator=(const LaunchAgentPlist&) = delete;
+
+    CFTypeRef value(CFStringRef key) const {
+        if (root == nullptr || CFGetTypeID(root) != CFDictionaryGetTypeID()) return nullptr;
+        return CFDictionaryGetValue(static_cast<CFDictionaryRef>(root), key);
+    }
+    bool stringIs(CFStringRef key, CFStringRef expected) const {
+        CFTypeRef v = value(key);
+        return v != nullptr && CFGetTypeID(v) == CFStringGetTypeID() &&
+               CFStringCompare(static_cast<CFStringRef>(v), expected, 0) == kCFCompareEqualTo;
+    }
+    std::optional<bool> boolean(CFStringRef key) const {
+        CFTypeRef v = value(key);
+        if (v == nullptr || CFGetTypeID(v) != CFBooleanGetTypeID()) return std::nullopt;
+        return CFBooleanGetValue(static_cast<CFBooleanRef>(v)) != 0;
+    }
+    bool programEndsWith(CFStringRef suffix) const {
+        CFTypeRef v = value(CFSTR("ProgramArguments"));
+        if (v == nullptr || CFGetTypeID(v) != CFArrayGetTypeID()) return false;
+        const auto* args = static_cast<CFArrayRef>(v);
+        if (CFArrayGetCount(args) < 1) return false;
+        CFTypeRef program = CFArrayGetValueAtIndex(args, 0);
+        return program != nullptr && CFGetTypeID(program) == CFStringGetTypeID() &&
+               CFStringHasSuffix(static_cast<CFStringRef>(program), suffix) != 0;
+    }
+};
 
 // Config (de)serialization moved to nlohmann/json (core/config_json.h); the
 // JSON library is unit-tested by test_json. What this suite must still pin is
@@ -296,17 +343,17 @@ static void testAutoStartEnable() {
     EXPECT(body.find("<?xml version=\"1.0\"") != std::string::npos);
     EXPECT(body.find("<plist version=\"1.0\">") != std::string::npos);
 
+    const LaunchAgentPlist agent(body);
+
     TEST("setAutoStart(true): Label is the bundle identifier");
-    EXPECT(body.find("<key>Label</key><string>com.tinkernorth.satellite</string>") !=
-           std::string::npos);
+    EXPECT(agent.stringIs(CFSTR("Label"), CFSTR("com.tinkernorth.satellite")));
 
     TEST("setAutoStart(true): ProgramArguments points at the satellite binary");
-    EXPECT(body.find("<key>ProgramArguments</key>") != std::string::npos);
-    EXPECT(body.find("/satellite</string>") != std::string::npos);
+    EXPECT(agent.programEndsWith(CFSTR("/satellite")));
 
     TEST("setAutoStart(true): runs at load, no keep-alive");
-    EXPECT(body.find("<key>RunAtLoad</key><true/>") != std::string::npos);
-    EXPECT(body.find("<key>KeepAlive</key><false/>") != std::string::npos);
+    EXPECT(agent.boolean(CFSTR("RunAtLoad")) == std::optional<bool>{true});
+    EXPECT(agent.boolean(CFSTR("KeepAlive")) == std::optional<bool>{false});
 }
 
 static void testAutoStartDisable() {
