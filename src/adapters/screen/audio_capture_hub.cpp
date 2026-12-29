@@ -210,7 +210,7 @@ void AudioCaptureHub::removeSubscriber(uint32_t streamId) noexcept {
     }
 }
 
-void AudioCaptureHub::clearSubscribers() noexcept {
+void AudioCaptureHub::clearSubscribers() {
     std::vector<std::unique_ptr<AudioHubSubscriber>> retired;
     for (Slot& slot : slots_) {
         if (slot.ptr.load(std::memory_order_seq_cst) != nullptr) {

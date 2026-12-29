@@ -195,7 +195,7 @@ class alignas(64) LockFreeDisplayRectTable {
     std::atomic<uint64_t> seq_{0};
     std::atomic<uint64_t> writerBusy_{0};
     std::array<std::atomic<uint64_t>, WORD_COUNT> words_{};
-    std::array<uint8_t, TAIL_PAD_BYTES == 0U ? 64U : TAIL_PAD_BYTES> tailPad_{};
+    [[maybe_unused]] std::array<uint8_t, TAIL_PAD_BYTES == 0U ? 64U : TAIL_PAD_BYTES> tailPad_{};
 };
 
 static_assert(sizeof(LockFreeDisplayRectTable) % 64U == 0U);

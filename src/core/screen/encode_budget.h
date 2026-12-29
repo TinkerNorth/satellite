@@ -77,7 +77,7 @@ class EncodeBudgetManager {
     decideAllocation(const EncodeProfileKey& requested, const ViewerDescriptor& viewer,
                      const std::vector<ActivePipelineSummary>& activePipelines,
                      const std::vector<EncodeAdapterCapacity>& adapters,
-                     bool primaryHwOpenFailed = false) noexcept;
+                     bool primaryHwOpenFailed = false);
 
     // Returns true when a shared-bitstream subscriber diverges enough from the
     // leader (> 1.5x lower bitrate for > 3 s, or > 3 PLIs/10s while siblings are clean)

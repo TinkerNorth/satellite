@@ -27,7 +27,7 @@ bool viewerSupportsProfile(const ViewerDescriptor& viewer, const EncodeProfileKe
 EncodeAllocationDecision EncodeBudgetManager::decideAllocation(
     const EncodeProfileKey& requested, const ViewerDescriptor& viewer,
     const std::vector<ActivePipelineSummary>& activePipelines,
-    const std::vector<EncodeAdapterCapacity>& adapters, bool primaryHwOpenFailed) noexcept {
+    const std::vector<EncodeAdapterCapacity>& adapters, bool primaryHwOpenFailed) {
     EncodeAllocationDecision dec;
     dec.effectiveKey = requested;
 

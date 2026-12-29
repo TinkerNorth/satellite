@@ -39,7 +39,7 @@ class LinuxDisplayCaptureHub final : public IDisplayCaptureHub {
     bool start(const DisplayCaptureHubStart& spec, std::string& errorDetail) override;
     void stop() noexcept override;
     bool running() const noexcept override { return running_.load(std::memory_order_acquire); }
-    DisplayCaptureHubInfo info() const noexcept override;
+    DisplayCaptureHubInfo info() const override;
     void setCursorSink(ICursorSink* sink) noexcept override {
         cursorSink_.store(sink, std::memory_order_release);
     }

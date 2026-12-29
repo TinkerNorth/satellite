@@ -46,7 +46,7 @@ class FakeCaptureHub final : public IDisplayCaptureHub {
     }
     void stop() noexcept override { started = false; }
     bool running() const noexcept override { return started; }
-    DisplayCaptureHubInfo info() const noexcept override { return info_; }
+    DisplayCaptureHubInfo info() const override { return info_; }
     void setCursorSink(ICursorSink*) noexcept override {}
     uint64_t latestFrameSequence() const noexcept override { return 1U; }
     void* nativeHubPointer() noexcept override { return this; }

@@ -385,9 +385,10 @@ void testCastDevices() {
     pc.host.cast.set({{4, "cast:4", "Canary TV", "Chromecast"},
                       {5, "cast:5", "Other TV", "Google TV", {NOWHERE}}});
     pc.host.apps.set({{"dev:editor", "dev", "Editor", true}});
-    const std::string listed = R"({"searching":true,"targets":[{"id":"cast:4","kind":"cast",)"
-                               R"("name":"Canary TV","model":"Chromecast"},{"id":"cast:5",)"
-                               R"("kind":"cast","name":"Other TV","model":"Google TV"}]})";
+    const std::string listed =
+        R"({"searching":true,"targets":[{"id":"cast:4","kind":"cast",)"
+        R"("name":"Canary TV","model":"Chromecast","capabilityTier":"cast-os"},{"id":"cast:5",)"
+        R"("kind":"cast","name":"Other TV","model":"Google TV","capabilityTier":"android-tv"}]})";
     EXPECT(waitUntil([&] { return phone.get("/api/screen/targets").body == listed; }));
     EXPECT(waitUntil([&] { return has(phone.get().body, "dev:editor"); }));
 
@@ -815,6 +816,7 @@ void testEveryDoor() {
 
     TEST("a pairing anew that the operator accepts ends it when the new key is handed over");
     EXPECT(phone.shows());
+    (void)pc.pins.openWindow(4);
     EXPECT_EQ(read(cli.Post("/api/pair", pairBody + R"("clientPin":"4821"})", JSON_TYPE)).status,
               200);
     EXPECT_EQ(pc.adminPost("/api/pair/respond", R"({"deviceId":"a","accept":true})").status, 200);

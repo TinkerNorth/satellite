@@ -80,7 +80,7 @@ class AudioCaptureHub final : public ISoundSink {
     // Control plane (ThreadRole::ScreenWorker only; zero TrackedMutexes):
     bool addSubscriber(std::unique_ptr<AudioHubSubscriber> sub);
     void removeSubscriber(uint32_t streamId) noexcept;
-    void clearSubscribers() noexcept;
+    void clearSubscribers();
 
     // Lock-free query safe from any thread (fixes SAT-P0-4: ScreenService::checkSound()
     // checks this before touching ISoundPort::stop() while GameStream/multi-stream is live!).

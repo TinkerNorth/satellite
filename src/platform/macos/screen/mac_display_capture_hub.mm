@@ -43,7 +43,7 @@ void MacDisplayCaptureHub::stop() noexcept {
     latestSeq_.store(0ULL, std::memory_order_release);
 }
 
-DisplayCaptureHubInfo MacDisplayCaptureHub::info() const noexcept {
+DisplayCaptureHubInfo MacDisplayCaptureHub::info() const {
     DisplayCaptureHubInfo out;
     out.sourceId = sourceId_;
     out.displayKey = displayKey_;

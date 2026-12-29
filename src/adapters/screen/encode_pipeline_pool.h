@@ -129,11 +129,11 @@ class EncodePipelinePool {
 
     // Detaches `streamId`; stops and tears down any pipeline or capture hub whose
     // subscriber count reaches 0.
-    void detachStream(uint32_t streamId) noexcept;
+    void detachStream(uint32_t streamId);
 
     // Updates bitrate on the pipeline serving `streamId` (takes max target across
     // shared subscribers so a slower viewer never pulls down a fast leader).
-    void updateStreamBitrate(uint32_t streamId, uint64_t targetBps) noexcept;
+    void updateStreamBitrate(uint32_t streamId, uint64_t targetBps);
 
     // Requests an immediate keyframe on the pipeline serving `streamId`.
     void requestKeyframe(uint32_t streamId) noexcept;

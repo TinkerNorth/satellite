@@ -105,8 +105,7 @@ ReceiverStatus readStatus(const Json& said) {
         ReceiverStatus::Size sz{};
         sz.width = width;
         sz.height = height;
-        const uint32_t hz = wholeNumber<uint32_t>(display, "maxRefreshRateHz").value_or(60U);
-        sz.maxRefreshRateHz = hz > 0U ? hz : 60U;
+        sz.maxRefreshRateHz = wholeNumber<uint32_t>(display, "maxRefreshRateHz").value_or(0U);
         const auto hdrIt = display.find("hdrFormats");
         if (hdrIt != display.end() && hdrIt->is_array()) {
             for (const Json& fmt : *hdrIt) {

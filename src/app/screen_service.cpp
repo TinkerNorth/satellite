@@ -642,6 +642,13 @@ void ScreenService::applyLocked(const ScreenEffects& effects) {
         case ScreenEffectKind::EndStream:
             lanes_.end(effect.stream, effect.reason);
             streams_.erase(effect.stream);
+            {
+                const DeleteStreamOutcome del =
+                    registry_.deleteStream(0U, DeviceRole::Admin, effect.stream, effect.reason);
+                if (del.releaseVirtualDisplay && del.releasedVirtualLeaseId != 0ULL) {
+                    pendingVirtualLeaseReleases_.push_back(del.releasedVirtualLeaseId);
+                }
+            }
             if (!hasActiveVideoDisplayOverrideLocked() && director_.hostScreen() != hostScreen_) {
                 director_.updateHostScreenInPlace(hostScreen_);
             }
@@ -766,18 +773,8 @@ std::vector<ShownApp> ScreenService::shownAppsLocked(const ScreenView& view) con
 }
 
 ScreenDocument ScreenService::view(const std::string& deviceId) {
-    // B-2 lock-law fix: read all config-snapshot-backed settings BEFORE acquiring
-    // mutex_ (screen.state) so screen.state -> config.snapshot never nests.
-    DeviceRole callerRole = DeviceRole::Admin;
-    if (settings_.pairedDevices) {
-        const std::vector<PairedDevice> paired = settings_.pairedDevices();
-        for (const PairedDevice& pd : paired) {
-            if (pd.id == deviceId) {
-                callerRole = pd.role;
-                break;
-            }
-        }
-    }
+    // B-2 lock-law fix: read all config-backed settings BEFORE acquiring mutex_
+    // (screen.state) so screen.state -> config.snapshot never nests.
     const SessionModeKind settingsSessionMode =
         settings_.sessionMode ? settings_.sessionMode() : SessionModeKind::Auto;
     const OnGameExit settingsOnGameExit =
@@ -838,8 +835,11 @@ ScreenDocument ScreenService::view(const std::string& deviceId) {
     out.refreshMultiplier = configuredRefreshMultiplier();
     out.hdrMode = configuredHdrMode();
     const DeviceRef callerRef = known != devices_.end() ? known->second.ref : 0U;
-    out.callerIsAdmin = (callerRole == DeviceRole::Admin);
-    out.multiStream = registry_.snapshotFor(callerRef, callerRole);
+    // Client GET /api/screen must never disclose peer deviceIds, peer names, or peer stream IDs
+    // (peer-privacy invariant). Scope multiStream strictly to the caller's own streams here;
+    // full Admin rosters are served via GET /api/screen/streams and loopback admin GET /api/screen.
+    out.callerIsAdmin = false;
+    out.multiStream = registry_.snapshotFor(callerRef, DeviceRole::Guest);
     return out;
 }
 

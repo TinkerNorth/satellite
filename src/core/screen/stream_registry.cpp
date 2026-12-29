@@ -12,8 +12,7 @@ constexpr std::array<uint32_t, 19> BITRATE_BUCKETS_MBPS = {
     4U, 5U, 6U, 8U, 10U, 12U, 15U, 19U, 24U, 30U, 38U, 48U, 60U, 75U, 95U, 120U, 150U, 200U, 250U,
 };
 
-std::string virtualSourceIdFor(std::string_view deviceId, uint32_t streamId) {
-    if (!deviceId.empty()) return "virtual:" + std::string(deviceId);
+std::string virtualSourceIdFor(std::string_view /*deviceId*/, uint32_t streamId) {
     return "virtual:stream-" + std::to_string(streamId);
 }
 

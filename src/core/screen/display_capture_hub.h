@@ -120,7 +120,7 @@ class IDisplayCaptureHub {
     virtual bool start(const DisplayCaptureHubStart& spec, std::string& errorDetail) = 0;
     virtual void stop() noexcept = 0;
     virtual bool running() const noexcept = 0;
-    virtual DisplayCaptureHubInfo info() const noexcept = 0;
+    virtual DisplayCaptureHubInfo info() const = 0;
     virtual void setCursorSink(ICursorSink* sink) noexcept = 0;
     virtual uint64_t latestFrameSequence() const noexcept = 0;
     // Opaque native handle for the OS-matching IEncodePipeline (Win/Linux/macOS).

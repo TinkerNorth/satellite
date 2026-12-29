@@ -154,7 +154,7 @@ struct ReceiverStatus {
     struct Size {
         uint32_t width = 0;
         uint32_t height = 0;
-        uint32_t maxRefreshRateHz = 60;
+        uint32_t maxRefreshRateHz = 0;
         bool hdr10 = false;
         bool hlg = false;
         bool dv = false;

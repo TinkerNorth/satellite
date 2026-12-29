@@ -301,13 +301,13 @@ int main() {
             if (res) EXPECT_EQ(jsonInt(parseJson(res->body), "protocolVersion"), 5L);
         }
         {
-            TEST("a protocol-8 offer gets 409 naming [1, 7]");
+            TEST("a protocol-9 offer gets 409 naming [1, 8]");
             auto res =
-                cli.Put("/api/connections", auth, R"({"protocolVersion":8})", "application/json");
+                cli.Put("/api/connections", auth, R"({"protocolVersion":9})", "application/json");
             EXPECT(res && res->status == 409);
             if (res) {
                 Json j = parseJson(res->body);
-                EXPECT_EQ(jsonInt(j, "supported"), 7L);
+                EXPECT_EQ(jsonInt(j, "supported"), 8L);
                 EXPECT_EQ(jsonInt(j, "supportedMin"), 1L);
             }
         }
@@ -680,12 +680,14 @@ int main() {
 
             TEST("GET /api/connections/:id/diagnostics: a pairing requester's name, never paired, "
                  "is another client");
+            (void)pins.openWindow(4);
             auto ask =
                 cli.Post("/api/pair",
                          R"({"deviceId":"dish-canary-stranger","deviceName":"CANARY-STRANGER",
                                     "clientPin":"5150","publicKey":"00"})",
                          "application/json");
             EXPECT(ask && ask->status == 200);
+            pins.closeWindow();
             logMsg(LogLevel::INFO, "client", "Key check for " + devId + " beside CANARY-STRANGER");
             logMsg(LogLevel::INFO, "client", "Key check for " + devId + " from fe80::1%en0");
             g_configStore->update([](Config& cfg) {
@@ -965,6 +967,9 @@ int main() {
                 EXPECT(badStep2 && badStep2->status == 429);
                 EXPECT_EQ(storedKeyHex("dev-bad-pake"), std::string(""));
                 EXPECT(!pins.isWindowOpen());
+                // Expire the 2 s loopback backoff triggered by badStep2 before the subsequent
+                // v1 closed-window pairing test on 127.0.0.1.
+                pins.backdateClockForTest(120);
             }
         }
         {

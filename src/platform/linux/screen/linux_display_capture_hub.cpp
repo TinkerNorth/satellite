@@ -48,7 +48,7 @@ void LinuxDisplayCaptureHub::stop() noexcept {
     latestSeq_.store(0ULL, std::memory_order_release);
 }
 
-DisplayCaptureHubInfo LinuxDisplayCaptureHub::info() const noexcept {
+DisplayCaptureHubInfo LinuxDisplayCaptureHub::info() const {
     DisplayCaptureHubInfo out;
     out.sourceId = sourceId_;
     out.displayKey = displayKey_;

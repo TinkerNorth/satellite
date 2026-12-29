@@ -518,8 +518,6 @@ JsonOut castDeviceJson(const CastDevice& device) {
         nd["online"] = device.nativeDish->online;
         nd["platform"] = device.nativeDish->platform;
         j["nativeDish"] = std::move(nd);
-    } else {
-        j["nativeDish"] = nullptr;
     }
     return j;
 }
@@ -580,7 +578,11 @@ JsonOut castPictureJson(const CastPicture& picture) {
 }
 
 JsonOut castInUseJson(const CastDevice& device, const CastPicture& picture) {
-    JsonOut j = castDeviceJson(device);
+    JsonOut j;
+    j["id"] = device.target;
+    j["kind"] = "cast";
+    j["name"] = device.name;
+    j["model"] = device.model;
     j.update(castPictureJson(picture));
     if (!picture.figures.codec.empty()) j["figures"]["codec"] = picture.figures.codec;
     return j;
@@ -1164,7 +1166,6 @@ JsonOut screenLibraryJson(const ScreenService::LibraryDocument& library,
 JsonOut castTargetsJson(const CastSearch& search) {
     JsonOut j;
     j["searching"] = search.searching;
-    j["castBlocked"] = search.blocked;
     j["targets"] = JsonOut::array();
     for (const CastDevice& device : search.found) j["targets"].push_back(castDeviceJson(device));
     return j;

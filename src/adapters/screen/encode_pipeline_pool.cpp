@@ -405,7 +405,7 @@ EncodePipelinePool::attachStream(uint32_t streamId, const DisplayCaptureHubStart
     return info;
 }
 
-void EncodePipelinePool::detachStream(uint32_t streamId) noexcept {
+void EncodePipelinePool::detachStream(uint32_t streamId) {
     auto bit = bindings_.find(streamId);
     if (bit == bindings_.end()) return;
     const uint32_t pid = bit->second.pipelineId;
@@ -433,7 +433,7 @@ void EncodePipelinePool::detachStream(uint32_t streamId) noexcept {
     }
 }
 
-void EncodePipelinePool::updateStreamBitrate(uint32_t streamId, uint64_t targetBps) noexcept {
+void EncodePipelinePool::updateStreamBitrate(uint32_t streamId, uint64_t targetBps) {
     const auto bit = bindings_.find(streamId);
     if (bit == bindings_.end()) return;
     auto pit = pipelines_.find(bit->second.pipelineId);

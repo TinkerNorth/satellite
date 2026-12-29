@@ -70,9 +70,8 @@ bool extractParameterSets(CMFormatDescriptionRef fmt, VideoCodec codec,
 
 bool MacEncodePipeline::openVtSession(std::string& errorDetail) {
     closeVtSession();
-    const int32_t width = static_cast<int32_t>(spec_.video.width > 0U ? spec_.video.width : 1920U);
-    const int32_t height =
-        static_cast<int32_t>(spec_.video.height > 0U ? spec_.video.height : 1080U);
+    const auto width = static_cast<int32_t>(spec_.video.width > 0U ? spec_.video.width : 1920U);
+    const auto height = static_cast<int32_t>(spec_.video.height > 0U ? spec_.video.height : 1080U);
     CFMutableDictionaryRef encSpec = CFDictionaryCreateMutable(
         kCFAllocatorDefault, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     if (encSpec != nullptr && !spec_.allowSoftwareFallback) {
@@ -92,12 +91,12 @@ bool MacEncodePipeline::openVtSession(std::string& errorDetail) {
     (void)VTSessionSetProperty(session_, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     (void)VTSessionSetProperty(session_, kVTCompressionPropertyKey_AllowFrameReordering,
                                kCFBooleanFalse);
-    const int32_t fps = static_cast<int32_t>(spec_.video.fps > 0U ? spec_.video.fps : 60U);
+    const auto fps = static_cast<int32_t>(spec_.video.fps > 0U ? spec_.video.fps : 60U);
     if (CFNumberRef fpsNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fps)) {
         (void)VTSessionSetProperty(session_, kVTCompressionPropertyKey_ExpectedFrameRate, fpsNum);
         CFRelease(fpsNum);
     }
-    const int32_t bps = static_cast<int32_t>(std::min<uint64_t>(spec_.initialBps, 250'000'000ULL));
+    const auto bps = static_cast<int32_t>(std::min<uint64_t>(spec_.initialBps, 250'000'000ULL));
     if (CFNumberRef bpsNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bps)) {
         (void)VTSessionSetProperty(session_, kVTCompressionPropertyKey_AverageBitRate, bpsNum);
         CFRelease(bpsNum);
@@ -173,7 +172,7 @@ void MacEncodePipeline::workerLoop() {
                                          ? order->bitsPerSecond
                                          : targetBps_.load(std::memory_order_acquire);
             if (wantBps != appliedBps && wantBps > 0U) {
-                const int32_t bps32 =
+                const auto bps32 =
                     static_cast<int32_t>(std::min<uint64_t>(wantBps, 250'000'000ULL));
                 if (CFNumberRef n =
                         CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bps32)) {
@@ -226,12 +225,13 @@ void MacEncodePipeline::workerLoop() {
                       return;
                   }
                   bool isKey = forceKey;
-                  CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+                  CFArrayRef atts =
+                      CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, Boolean{0});
                   if (atts != nullptr && CFArrayGetCount(atts) > 0) {
                       auto* dict = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(atts, 0));
-                      CFBooleanRef notSync = static_cast<CFBooleanRef>(
+                      const auto* const notSync = static_cast<CFBooleanRef>(
                           CFDictionaryGetValue(dict, kCMSampleAttachmentKey_NotSync));
-                      isKey = (notSync == nullptr || !CFBooleanGetValue(notSync));
+                      isKey = (notSync == nullptr || CFBooleanGetValue(notSync) == 0);
                   }
                   std::array<std::span<const uint8_t>, 8> psets{};
                   size_t psetCount = 0U;

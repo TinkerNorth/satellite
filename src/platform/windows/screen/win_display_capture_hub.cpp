@@ -142,7 +142,7 @@ void WinDisplayCaptureHub::stop() noexcept {
     stopEvent_.reset();
 }
 
-DisplayCaptureHubInfo WinDisplayCaptureHub::info() const noexcept {
+DisplayCaptureHubInfo WinDisplayCaptureHub::info() const {
     DisplayCaptureHubInfo out;
     out.sourceId = sourceId_;
     out.displayKey = displayKey_;
