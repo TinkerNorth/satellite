@@ -38,6 +38,8 @@ import { registerLogsView } from './js/views/logs_view.js';
 import { registerDonateView } from './js/views/donate_view.js';
 
 export async function bootApp(opts = {}) {
+  const i18nBoot = initI18n(opts.i18n);
+
   setLoadingHooks({ show: showLoading, hide: hideLoading });
   initThemeSync();
   initModalKeydown();
@@ -64,15 +66,15 @@ export async function bootApp(opts = {}) {
   registerLogsView();
   registerDonateView();
 
-  initUpdatesView();
   wireDiagnosticsListenersOnce();
   initRouterHistory();
   syncThemeColorMeta();
   wireShellNav();
 
-  await initI18n(opts.i18n);
+  await i18nBoot;
   applyStaticDOM(document);
   updateShellStatus();
+  initUpdatesView();
   route();
 }
 

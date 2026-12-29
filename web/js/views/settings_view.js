@@ -328,7 +328,7 @@ function wireScreenSyncHooksOnce() {
     read: () => settingsSavedConfig,
     write: (patch) => Object.assign(settingsSavedConfig, patch || {}),
   });
-  onScreenUpdated(() => settingsRenderPortStops());
+  onScreenUpdated(settingsRenderPortStops);
 }
 
 export function wireSettingsListenersOnce() {

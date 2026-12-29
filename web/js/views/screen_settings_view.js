@@ -349,7 +349,7 @@ export async function checkScreen() {
 export function subscribeScreenSettingsCardOnce() {
   if (subscribed) return;
   subscribed = true;
-  onScreenUpdated(() => renderScreenCard());
+  onScreenUpdated(renderScreenCard);
 }
 
 export function resetScreenSettingsViewForTest() {

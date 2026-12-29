@@ -432,6 +432,10 @@ export async function stopScreen() {
   updateScreen(res.data);
 }
 
+export function getScreenUpdateListenerCountForTest() {
+  return screenUpdateListeners.size;
+}
+
 export function resetScreenViewForTest() {
   stopBlankConfirmTimer();
   lastScreen = null;

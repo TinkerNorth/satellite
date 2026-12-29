@@ -659,9 +659,9 @@ export async function updatesReloadIfRestarted() {
 }
 
 export function initUpdatesView() {
-  onSseEvent('update', updatesHandleSSE);
   if (staticWired) return;
   staticWired = true;
+  onSseEvent('update', updatesHandleSSE);
   const checkBtn = document.getElementById(UPDATE_ORIGIN_CHECK);
   if (checkBtn) checkBtn.addEventListener('click', updatesCheck);
   const confirm = document.getElementById('restart-modal-confirm');
@@ -673,6 +673,10 @@ export function initUpdatesView() {
     if (el) el.addEventListener('change', updatesOnPrefsInput);
   });
   i18nReady().then(updatesFetch);
+}
+
+export function getUpdatesChangeListenerCountForTest() {
+  return changeListeners.size;
 }
 
 export function resetUpdatesViewForTest() {

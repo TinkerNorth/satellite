@@ -205,9 +205,9 @@ function handleDeviceListClick(e) {
 }
 
 export function wireDevicesListenersOnce() {
-  onScreenUpdated(() => scheduleDeviceListRender());
   if (listenersWired) return;
   listenersWired = true;
+  onScreenUpdated(scheduleDeviceListRender);
   const devList = document.getElementById('device-list');
   if (devList) devList.addEventListener('click', handleDeviceListClick);
   const forgetCancel = document.getElementById('forget-modal-cancel');

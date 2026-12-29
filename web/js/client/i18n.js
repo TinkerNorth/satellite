@@ -13,6 +13,25 @@ let fallback = {};
 let activeLocale = FALLBACK_LOCALE;
 let isReady = false;
 let bootPromise = null;
+let readyDeferred = null;
+let readyResolve = null;
+
+function ensureReadyDeferred() {
+  if (!readyDeferred) {
+    readyDeferred = new Promise((resolve) => {
+      readyResolve = resolve;
+    });
+  }
+  return readyDeferred;
+}
+
+function resolveReadyDeferred() {
+  if (readyResolve) {
+    const resolve = readyResolve;
+    readyResolve = null;
+    resolve();
+  }
+}
 
 // Resolve a candidate BCP-47 tag onto a shipped locale, or null.
 export function matchShipped(tag) {
@@ -125,35 +144,52 @@ export function applyStaticDOM(root) {
 export function initI18n(opts = {}) {
   if (bootPromise && !opts.force) return bootPromise;
   isReady = false;
-  bootPromise = (async () => {
-    activeLocale = detectLocale(opts.search, opts.navigator);
-    if (typeof document !== 'undefined' && document.documentElement) {
-      document.documentElement.setAttribute('lang', activeLocale);
-    }
-    if (activeLocale === FALLBACK_LOCALE) {
-      fallback = await loadCatalog(FALLBACK_LOCALE);
-      catalog = fallback;
-    } else {
-      // Load English fallback and requested locale concurrently so non-English
-      // first paint pays one round-trip instead of two.
-      const [fb, loaded] = await Promise.all([
-        loadCatalog(FALLBACK_LOCALE),
-        loadCatalog(activeLocale),
-      ]);
-      fallback = fb;
-      catalog = (loaded && Object.keys(loaded).length > 0) ? loaded : fallback;
-    }
-    isReady = true;
-    if (typeof document !== 'undefined') {
-      if (document.readyState !== 'loading') applyStaticDOM(document);
-      try { document.dispatchEvent(new CustomEvent('i18n:ready')); } catch (e) {}
+  let currentPromise;
+  currentPromise = (async () => {
+    try {
+      const nextLocale = detectLocale(opts.search, opts.navigator);
+      let nextFallback = {};
+      let nextCatalog = {};
+      if (nextLocale === FALLBACK_LOCALE) {
+        nextFallback = await loadCatalog(FALLBACK_LOCALE);
+        nextCatalog = nextFallback;
+      } else {
+        // Load English fallback and requested locale concurrently so non-English
+        // first paint pays one round-trip instead of two.
+        const [fb, loaded] = await Promise.all([
+          loadCatalog(FALLBACK_LOCALE),
+          loadCatalog(nextLocale),
+        ]);
+        nextFallback = fb;
+        nextCatalog = (loaded && Object.keys(loaded).length > 0) ? loaded : nextFallback;
+      }
+      if (bootPromise !== currentPromise) return;
+      activeLocale = nextLocale;
+      fallback = nextFallback;
+      catalog = nextCatalog;
+      if (typeof document !== 'undefined' && document.documentElement) {
+        document.documentElement.setAttribute('lang', activeLocale);
+      }
+      isReady = true;
+      if (typeof document !== 'undefined') {
+        if (document.readyState !== 'loading') applyStaticDOM(document);
+        try { document.dispatchEvent(new CustomEvent('i18n:ready')); } catch (e) {}
+      }
+    } finally {
+      if (bootPromise === currentPromise) {
+        isReady = true;
+        resolveReadyDeferred();
+      }
     }
   })();
+  bootPromise = currentPromise;
   return bootPromise;
 }
 
 export function ready() {
-  return bootPromise || Promise.resolve();
+  if (bootPromise) return bootPromise;
+  if (isReady) return Promise.resolve();
+  return ensureReadyDeferred();
 }
 
 export function isI18nReady() {
@@ -166,6 +202,7 @@ export function setCatalogsForTest({ locale = FALLBACK_LOCALE, active = {}, en =
   catalog = active && Object.keys(active).length > 0 ? active : en;
   isReady = true;
   bootPromise = Promise.resolve();
+  resolveReadyDeferred();
 }
 
 export function resetI18nForTest() {
@@ -174,4 +211,6 @@ export function resetI18nForTest() {
   activeLocale = FALLBACK_LOCALE;
   isReady = false;
   bootPromise = null;
+  readyDeferred = null;
+  readyResolve = null;
 }

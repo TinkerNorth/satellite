@@ -360,9 +360,9 @@ function handleBackendGuideClick(e) {
 }
 
 export function wireDriverBannerListenersOnce() {
-  onUpdatesChange(() => renderDriverBanner());
   if (listenersWired) return;
   listenersWired = true;
+  onUpdatesChange(renderDriverBanner);
   const driverActs = document.getElementById('driver-banner-actions');
   if (driverActs) driverActs.addEventListener('click', handleDriverBannerClick);
   const guideToggle = document.getElementById('backend-guide-toggle');

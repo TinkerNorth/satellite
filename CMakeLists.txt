@@ -2483,6 +2483,7 @@ if(SATELLITE_NODE)
                  ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/format_and_qr.test.mjs
                  ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/client.test.mjs
                  ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/models.test.mjs
+                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/boot_and_lifecycle.test.mjs
                  ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/web_hygiene.test.mjs)
 endif()
 
