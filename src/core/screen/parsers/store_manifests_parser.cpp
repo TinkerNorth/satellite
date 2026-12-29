@@ -8,12 +8,35 @@
 #include "core/screen/parsers/parser_common.h"
 
 #include <cctype>
+#include <charconv>
 
 namespace satellite::screen {
 
 namespace {
 
 using namespace parsers;
+
+void appendUtf8CodePoint(std::string& out, uint32_t cp) {
+    if (cp == 0U || (cp < 0x20U && cp != '\t' && cp != '\n' && cp != '\r') ||
+        (cp >= 0xD800U && cp <= 0xDFFFU) || cp > 0x10FFFFU) {
+        return;
+    }
+    if (cp <= 0x7FU) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFU) {
+        out.push_back(static_cast<char>(0xC0U | ((cp >> 6U) & 0x1FU)));
+        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else if (cp <= 0xFFFFU) {
+        out.push_back(static_cast<char>(0xE0U | ((cp >> 12U) & 0x0FU)));
+        out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else {
+        out.push_back(static_cast<char>(0xF0U | ((cp >> 18U) & 0x07U)));
+        out.push_back(static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU)));
+        out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    }
+}
 
 std::string decodeXmlEntities(std::string_view input) {
     std::string out;
@@ -46,6 +69,24 @@ std::string decodeXmlEntities(std::string_view input) {
                 out.push_back('\'');
                 i += 6U;
                 continue;
+            }
+            if (rem.starts_with("&#")) {
+                const size_t semi = rem.find(';');
+                if (semi != std::string_view::npos && semi > 2U && semi <= 12U) {
+                    const bool hex = rem[2] == 'x' || rem[2] == 'X';
+                    const std::string_view digits =
+                        rem.substr(hex ? 3U : 2U, semi - (hex ? 3U : 2U));
+                    uint32_t cp = 0;
+                    if (!digits.empty()) {
+                        const auto [ptr, ec] = std::from_chars(
+                            digits.data(), digits.data() + digits.size(), cp, hex ? 16 : 10);
+                        if (ec == std::errc{} && ptr == digits.data() + digits.size()) {
+                            appendUtf8CodePoint(out, cp);
+                            i += semi + 1U;
+                            continue;
+                        }
+                    }
+                }
             }
         }
         out.push_back(input[i]);
@@ -287,8 +328,21 @@ std::optional<XboxGameConfig> parseXboxMicrosoftGameConfig(std::string_view xmlT
             pos = endComment + 3U;
             continue;
         }
-        const size_t gt = xmlText.find('>', lt + 1U);
-        if (gt == std::string_view::npos) break;
+        // Scan to closing '>' while respecting quoted attribute values.
+        size_t gt = lt + 1U;
+        char inQuote = '\0';
+        while (gt < xmlText.size()) {
+            const char c = xmlText[gt];
+            if (inQuote != '\0') {
+                if (c == inQuote) inQuote = '\0';
+            } else if (c == '"' || c == '\'') {
+                inQuote = c;
+            } else if (c == '>') {
+                break;
+            }
+            ++gt;
+        }
+        if (gt >= xmlText.size()) break;
         const std::string_view inner = trimSv(xmlText.substr(lt + 1U, gt - lt - 1U));
         pos = gt + 1U;
         if (inner.empty() || inner.front() == '?' || inner.front() == '!' || inner.front() == '/') {

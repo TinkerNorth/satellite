@@ -2,6 +2,7 @@
 #include "hidmaestro_helper_client.h"
 
 #include "core/driver_inf.h"
+#include "core/file_util.h"
 #include "core/hex.h"
 #include "core/hidmaestro_device_watch.h"
 #include "core/json.h"
@@ -133,9 +134,7 @@ DWORD brokerServicePid(bool tryStart) {
 }
 
 std::string readFileBytes(const std::wstring& path) {
-    std::ifstream f(path.c_str(), std::ios::binary);
-    if (!f.is_open()) return "";
-    return {(std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()};
+    return readFileString(std::filesystem::path(path));
 }
 
 void fillOsRandomBytes(uint8_t* dst, size_t len) {

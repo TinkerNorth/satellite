@@ -3,6 +3,7 @@
 #include "core/github_release.h"
 
 #include "core/json.h"
+#include "core/time_util.h"
 
 #include <algorithm>
 #include <cctype>
@@ -68,48 +69,10 @@ std::string stripTagPrefix(const std::string& tag) {
     return tag;
 }
 
-namespace {
-
-// `width` decimal digits at `at` of `s`, read into `out`; false unless every one is a digit.
-bool fixedDigits(const std::string& s, size_t at, size_t width, int& out) {
-    int value = 0;
-    for (size_t i = at; i < at + width; ++i) {
-        if (std::isdigit(static_cast<unsigned char>(s[i])) == 0) return false;
-        value = value * 10 + (s[i] - '0');
-    }
-    out = value;
-    return true;
-}
-
-} // namespace
-
-// GitHub's timestamps are "YYYY-MM-DDTHH:MM:SSZ": each field is read at its
-// fixed place, and a separator out of place is no timestamp.
+// GitHub's timestamps are "YYYY-MM-DDTHH:MM:SSZ": validated via C++20 chrono
+// so invalid civil dates (e.g. 2026-02-31) are rejected without platform _mkgmtime/timegm.
 int64_t isoToEpoch(const std::string& iso) {
-    if (iso.size() < 19) return 0;
-    if (iso[4] != '-' || iso[7] != '-' || iso[10] != 'T' || iso[13] != ':' || iso[16] != ':') {
-        return 0;
-    }
-    struct tm t{};
-    int y = 0, mo = 0, d = 0, h = 0, mi = 0, se = 0;
-    if (!fixedDigits(iso, 0, 4, y) || !fixedDigits(iso, 5, 2, mo) || !fixedDigits(iso, 8, 2, d) ||
-        !fixedDigits(iso, 11, 2, h) || !fixedDigits(iso, 14, 2, mi) ||
-        !fixedDigits(iso, 17, 2, se)) {
-        return 0;
-    }
-    t.tm_year = y - 1900;
-    t.tm_mon = mo - 1;
-    t.tm_mday = d;
-    t.tm_hour = h;
-    t.tm_min = mi;
-    t.tm_sec = se;
-    // ISO string is UTC. timegm() is non-portable; use _mkgmtime on Windows.
-    // Display-only, so an off-by-DST doesn't affect update logic.
-#if defined(_WIN32)
-    return _mkgmtime(&t);
-#else
-    return timegm(&t);
-#endif
+    return satellite::parseIso8601UtcEpoch(iso, /*requireTime=*/true).value_or(0);
 }
 
 std::string lookupSha256(const std::string& body, const std::string& filename) {

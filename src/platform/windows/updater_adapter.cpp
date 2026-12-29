@@ -8,6 +8,7 @@
 #include "globals.h"
 #include "installer_launch_error.h"
 #include "net/sha256_util.h"
+#include "platform/windows/win_utf8.h"
 
 #include <winhttp.h>
 #include <shellapi.h>
@@ -30,23 +31,9 @@
 
 namespace {
 
-std::wstring toWide(const std::string& s) {
-    if (s.empty()) return std::wstring{};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
-}
+std::wstring toWide(const std::string& s) { return satellite::win::utf8ToWide(s); }
 
-std::string fromWide(const std::wstring& w) {
-    if (w.empty()) return std::string{};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0,
-                                nullptr, nullptr);
-    std::string s(n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr,
-                        nullptr);
-    return s;
-}
+std::string fromWide(const std::wstring& w) { return satellite::win::wideToUtf8(w); }
 
 struct WinHttpHandle {
     HINTERNET h = nullptr;

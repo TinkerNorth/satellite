@@ -501,15 +501,52 @@ void closeResponder(Responder& r) {
 // Startup announcement (RFC 6762 §8.3): multicast the unsolicited answer set
 // so running senders learn of us without re-querying. §8.3 wants 2-8
 // announcements ~1 s apart; we send three.
+void sendExtraServicePacket(const Responder& r, const mdns::ExtraService& svc, bool goodbye,
+                            uint16_t txId, const sockaddr_in& dest,
+                            const std::vector<mdns::Answer>* knownAnswers = nullptr) {
+    mdns::ResponseInputs in;
+    in.serviceType = svc.serviceType;
+    in.instanceName = svc.instanceName;
+    in.hostName = svc.hostLabel;
+    in.udpPort = svc.port;
+    in.ipv4 = svc.hasIpv4 ? svc.ipv4.data() : (r.haveSelfIp ? r.selfIp : nullptr);
+    in.goodbye = goodbye;
+    if (knownAnswers != nullptr) {
+        const std::string instanceFqdn = svc.instanceName + "." + svc.serviceType;
+        const std::string hostFqdn = svc.hostLabel + ".local.";
+        in.suppressPtr = mdns::isKnownAnswerSuppressed(*knownAnswers, svc.serviceType,
+                                                       mdns::TYPE_PTR, mdns::TTL_SERVICE);
+        in.suppressSrv = mdns::isKnownAnswerSuppressed(*knownAnswers, instanceFqdn, mdns::TYPE_SRV,
+                                                       mdns::TTL_HOST);
+        in.suppressTxt = mdns::isKnownAnswerSuppressed(*knownAnswers, instanceFqdn, mdns::TYPE_TXT,
+                                                       mdns::TTL_HOST);
+        in.suppressA =
+            mdns::isKnownAnswerSuppressed(*knownAnswers, hostFqdn, mdns::TYPE_A, mdns::TTL_HOST);
+    }
+    uint8_t buf[1024];
+    const size_t len = goodbye ? mdns::encodeResponse(buf, sizeof(buf), 0, in)
+                               : (txId == 0 && knownAnswers == nullptr
+                                      ? mdns::encodeAnnouncement(buf, sizeof(buf), in)
+                                      : mdns::encodeResponse(buf, sizeof(buf), txId, in));
+    if (len > 0) {
+        sendto(r.sock, reinterpret_cast<const char*>(buf), static_cast<int>(len), 0,
+               reinterpret_cast<const sockaddr*>(&dest), sizeof(dest));
+    }
+}
+
 void announceBurst(const Responder& r) {
     mdns::ResponseInputs ann;
     fillServiceInputs(ann, r.instance, r.host, r.haveSelfIp ? r.selfIp : nullptr);
     uint8_t annBuf[1024];
     const size_t annLen = mdns::encodeAnnouncement(annBuf, sizeof(annBuf), ann);
-    if (annLen == 0) return;
+    const std::vector<mdns::ExtraService> extras = mdns::snapshotExtraServices();
+    if (annLen == 0 && extras.empty()) return;
     for (int i = 0; i < ANNOUNCEMENTS && g_appRunning; ++i) {
-        sendto(r.sock, reinterpret_cast<const char*>(annBuf), static_cast<int>(annLen), 0,
-               reinterpret_cast<const sockaddr*>(&r.groupAddr), sizeof(r.groupAddr));
+        if (annLen > 0) {
+            sendto(r.sock, reinterpret_cast<const char*>(annBuf), static_cast<int>(annLen), 0,
+                   reinterpret_cast<const sockaddr*>(&r.groupAddr), sizeof(r.groupAddr));
+        }
+        for (const auto& svc : extras) sendExtraServicePacket(r, svc, false, 0, r.groupAddr);
         if (i + 1 < ANNOUNCEMENTS && !interruptibleSleep(1000)) return;
     }
 }
@@ -552,34 +589,41 @@ void answerQuery(const Responder& r, const uint8_t* buf, size_t n, const sockadd
     const std::string instanceFqdn = r.instance + "." + serviceType;
     const std::string hostFqdn = r.host + ".local.";
     const mdns::QueryMatch match = mdns::classifyQuestions(questions, instanceFqdn, hostFqdn);
-    if (!match.matched) return;
+    if (match.matched) {
+        // Reuse the cached interface IPv4 (refreshed on startup, rejoin events, and
+        // the 30 s sweep) instead of enumerating OS adapters on every query.
+        mdns::ResponseInputs in;
+        fillServiceInputs(in, r.instance, r.host, r.haveSelfIp ? r.selfIp : nullptr);
 
-    // Reuse the cached interface IPv4 (refreshed on startup, rejoin events, and
-    // the 30 s sweep) instead of enumerating OS adapters on every query.
-    mdns::ResponseInputs in;
-    fillServiceInputs(in, r.instance, r.host, r.haveSelfIp ? r.selfIp : nullptr);
+        // Known-Answer suppression (§7.1): drop any record the querier already
+        // holds with TTL >= ½ ours. PTR ages at TTL_SERVICE; SRV/TXT/A at TTL_HOST.
+        in.suppressPtr = mdns::isKnownAnswerSuppressed(knownAnswers, serviceType, mdns::TYPE_PTR,
+                                                       mdns::TTL_SERVICE);
+        in.suppressSrv = mdns::isKnownAnswerSuppressed(knownAnswers, instanceFqdn, mdns::TYPE_SRV,
+                                                       mdns::TTL_HOST);
+        in.suppressTxt = mdns::isKnownAnswerSuppressed(knownAnswers, instanceFqdn, mdns::TYPE_TXT,
+                                                       mdns::TTL_HOST);
+        in.suppressA =
+            mdns::isKnownAnswerSuppressed(knownAnswers, hostFqdn, mdns::TYPE_A, mdns::TTL_HOST);
 
-    // Known-Answer suppression (§7.1): drop any record the querier already
-    // holds with TTL >= ½ ours. PTR ages at TTL_SERVICE; SRV/TXT/A at TTL_HOST.
-    in.suppressPtr =
-        mdns::isKnownAnswerSuppressed(knownAnswers, serviceType, mdns::TYPE_PTR, mdns::TTL_SERVICE);
-    in.suppressSrv =
-        mdns::isKnownAnswerSuppressed(knownAnswers, instanceFqdn, mdns::TYPE_SRV, mdns::TTL_HOST);
-    in.suppressTxt =
-        mdns::isKnownAnswerSuppressed(knownAnswers, instanceFqdn, mdns::TYPE_TXT, mdns::TTL_HOST);
-    in.suppressA =
-        mdns::isKnownAnswerSuppressed(knownAnswers, hostFqdn, mdns::TYPE_A, mdns::TTL_HOST);
+        uint8_t out[1024];
+        const size_t outLen = mdns::encodeResponse(out, sizeof(out), header.id, in);
+        if (outLen > 0) {
+            const sockaddr_in& dest = match.wantUnicast ? from : r.groupAddr;
+            sendto(r.sock, reinterpret_cast<const char*>(out), static_cast<int>(outLen), 0,
+                   reinterpret_cast<const sockaddr*>(&dest), sizeof(dest));
+        }
+    }
 
-    uint8_t out[1024];
-    // 0 = every record suppressed (§7.1 "send nothing") or buffer too
-    // small; either way, stay silent.
-    const size_t outLen = mdns::encodeResponse(out, sizeof(out), header.id, in);
-    if (outLen == 0) return;
-
-    // Unicast on the QU bit; else multicast so every cache on the segment updates.
-    const sockaddr_in& dest = match.wantUnicast ? from : r.groupAddr;
-    sendto(r.sock, reinterpret_cast<const char*>(out), static_cast<int>(outLen), 0,
-           reinterpret_cast<const sockaddr*>(&dest), sizeof(dest));
+    for (const auto& svc : mdns::snapshotExtraServices()) {
+        const std::string extraInstance = svc.instanceName + "." + svc.serviceType;
+        const std::string extraHost = svc.hostLabel + ".local.";
+        const mdns::QueryMatch extraMatch =
+            mdns::classifyQuestions(questions, extraInstance, extraHost, svc.serviceType);
+        if (!extraMatch.matched) continue;
+        const sockaddr_in& dest = extraMatch.wantUnicast ? from : r.groupAddr;
+        sendExtraServicePacket(r, svc, false, header.id, dest, &knownAnswers);
+    }
 }
 
 // RFC 6762 §10.1 goodbye: a TTL-0 record set so caches drop the service
@@ -590,9 +634,13 @@ void sendGoodbye(const Responder& r) {
     bye.goodbye = true;
     uint8_t byeBuf[1024];
     const size_t byeLen = mdns::encodeResponse(byeBuf, sizeof(byeBuf), 0, bye);
-    if (byeLen == 0) return;
-    sendto(r.sock, reinterpret_cast<const char*>(byeBuf), static_cast<int>(byeLen), 0,
-           reinterpret_cast<const sockaddr*>(&r.groupAddr), sizeof(r.groupAddr));
+    if (byeLen > 0) {
+        sendto(r.sock, reinterpret_cast<const char*>(byeBuf), static_cast<int>(byeLen), 0,
+               reinterpret_cast<const sockaddr*>(&r.groupAddr), sizeof(r.groupAddr));
+    }
+    for (const auto& svc : mdns::snapshotExtraServices()) {
+        sendExtraServicePacket(r, svc, true, 0, r.groupAddr);
+    }
 }
 
 } // namespace
@@ -649,6 +697,9 @@ void mdnsResponderThread() {
     logMsg(LogLevel::INFO, "mdns",
            "mDNS responder up; advertising _satellite._udp.local. as '" + r.instance + "'");
     g_mdnsResponderActive.store(true, std::memory_order_relaxed);
+    mdns::setExtraServiceChangeCallback(&wakeMdnsResponder);
+    uint64_t seenExtrasGen = 0U;
+    std::vector<mdns::ExtraService> activeExtras = mdns::snapshotExtraServices(&seenExtrasGen);
     announceBurst(r);
 
     auto lastRejoinCheck = std::chrono::steady_clock::now();
@@ -658,6 +709,22 @@ void mdnsResponderThread() {
         if (forcedRejoin || nowTp - lastRejoinCheck >= REJOIN_INTERVAL) {
             rejoinMulticast(r, forcedRejoin);
             lastRejoinCheck = std::chrono::steady_clock::now();
+        }
+        uint64_t currentExtrasGen = 0U;
+        std::vector<mdns::ExtraService> nextExtras = mdns::snapshotExtraServices(&currentExtrasGen);
+        if (currentExtrasGen != seenExtrasGen) {
+            for (const auto& prev : activeExtras) {
+                const bool stillPresent =
+                    std::any_of(nextExtras.begin(), nextExtras.end(), [&](const auto& s) {
+                        return mdns::nameEqCi(s.serviceType, prev.serviceType);
+                    });
+                if (!stillPresent) sendExtraServicePacket(r, prev, true, 0, r.groupAddr);
+            }
+            for (const auto& svc : nextExtras) {
+                sendExtraServicePacket(r, svc, false, 0, r.groupAddr);
+            }
+            activeExtras = std::move(nextExtras);
+            seenExtrasGen = currentExtrasGen;
         }
         if (!g_appRunning) break;
 
@@ -676,6 +743,7 @@ void mdnsResponderThread() {
         answerQuery(r, r.rx->data(), static_cast<size_t>(n), r.rx->sender());
     }
 
+    mdns::setExtraServiceChangeCallback(nullptr);
     g_mdnsResponderActive.store(false, std::memory_order_relaxed);
     sendGoodbye(r);
     closeResponder(r);

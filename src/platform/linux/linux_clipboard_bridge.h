@@ -7,6 +7,7 @@
 // bounded 500 ms wait so ThreadRole::Background/Maintenance never blocks.
 #pragma once
 
+#include "core/clipboard_reassembler.h"
 #include "core/tracked_mutex.h"
 #include "core/types.h"
 
@@ -36,10 +37,7 @@ class LinuxClipboardBridge {
 
     TrackedMutex mtx_{"linux.clipboard"};
     std::condition_variable_any cv_;
-    uint32_t reassemblyTransferId_ = 0;
-    uint16_t reassemblyExpectedChunks_ = 0;
-    uint16_t reassemblyReceivedChunks_ = 0;
-    std::string reassemblyBuffer_;
+    ClipboardChunkReassembler reassembler_{MAX_CLIPBOARD_UTF8_BYTES};
     std::string pendingUtf8_;
     bool hasPending_ = false;
     bool stopping_ = false;

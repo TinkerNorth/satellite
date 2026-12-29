@@ -6,6 +6,7 @@
 #include "platform/windows/audio_default_guard.h"
 #include "platform/windows/screen/win_dll_loader.h"
 #include "platform/windows/screen/win_virtual_audio.h"
+#include "platform/windows/win_utf8.h"
 
 #include <audioclient.h>
 #if defined(_MSC_VER)
@@ -247,27 +248,14 @@ std::string hrHex(HRESULT hr) {
 }
 
 std::string wideToUtf8(const wchar_t* s, size_t len) {
-    if (s == nullptr || len == 0) return {};
-    const int n =
-        WideCharToMultiByte(CP_UTF8, 0, s, static_cast<int>(len), nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return {};
-    std::string out(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, s, static_cast<int>(len), out.data(), n, nullptr, nullptr);
-    return out;
+    return (s != nullptr) ? satellite::win::wideToUtf8(std::wstring_view(s, len)) : std::string();
 }
 
 std::string wideToUtf8(const wchar_t* s) {
-    return s != nullptr ? wideToUtf8(s, wcslen(s)) : std::string();
+    return s != nullptr ? satellite::win::wideToUtf8(s) : std::string();
 }
 
-std::wstring utf8ToWide(const std::string& s) {
-    if (s.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring out(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
-    return out;
-}
+std::wstring utf8ToWide(const std::string& s) { return satellite::win::utf8ToWide(s); }
 
 class ComScope {
   public:

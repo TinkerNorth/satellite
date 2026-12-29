@@ -1,38 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "core/screen/app_close_policy.h"
 
+#include "core/ascii_util.h"
+
 #include <algorithm>
 
 namespace satellite::screen {
 
 namespace {
 
-constexpr char asciiLower(char c) noexcept {
-    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-}
-
-bool eqCi(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (asciiLower(a[i]) != asciiLower(b[i])) return false;
-    }
-    return true;
-}
-
+bool eqCi(std::string_view a, std::string_view b) noexcept { return asciiEqualCi(a, b); }
 bool startsWithCi(std::string_view text, std::string_view prefix) noexcept {
-    if (text.size() < prefix.size()) return false;
-    for (size_t i = 0; i < prefix.size(); ++i) {
-        if (asciiLower(text[i]) != asciiLower(prefix[i])) return false;
-    }
-    return true;
+    return asciiStartsWithCi(text, prefix);
 }
-
 bool containsCi(std::string_view haystack, std::string_view needle) noexcept {
-    if (needle.empty() || needle.size() > haystack.size()) return false;
-    for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
-        if (eqCi(std::string_view(haystack.data() + i, needle.size()), needle)) return true;
-    }
-    return false;
+    return asciiContainsCi(haystack, needle);
 }
 
 std::string_view trimEdges(std::string_view text) noexcept {

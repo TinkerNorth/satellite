@@ -2,7 +2,7 @@
 #include "net/cast_querier.h"
 
 #include "core/bits.h"
-#include "core/ipv4_util.h"
+#include "net/net_compat.h"
 
 #ifdef _WIN32
 #include <mswsock.h>
@@ -152,18 +152,18 @@ std::vector<uint32_t> addressesToAskOn(const std::vector<LocalInterface>& there,
     std::vector<uint32_t> all;
     std::vector<uint32_t> chosenOnes;
     for (const LocalInterface& one : there) {
-        const uint32_t address = parseIPv4Nbo(one.ipv4);
+        const uint32_t address = netParseIPv4Nbo(one.ipv4.c_str());
         if (address == 0 || contains(all, address)) continue;
         all.push_back(address);
         if (!chosen.empty() && one.name == chosen) chosenOnes.push_back(address);
     }
     std::vector<uint32_t> out = chosenOnes.empty() ? std::move(all) : std::move(chosenOnes);
-    if (loopback) out.push_back(parseIPv4Nbo(LOOPBACK));
+    if (loopback) out.push_back(netParseIPv4Nbo(LOOPBACK));
     return out;
 }
 
 CastQuerier::CastQuerier(uint16_t port)
-    : port_(port), group_(parseIPv4Nbo(mdns::MULTICAST_GROUP_V4)), buffer_(LONGEST_PACKET) {}
+    : port_(port), group_(netParseIPv4Nbo(mdns::MULTICAST_GROUP_V4)), buffer_(LONGEST_PACKET) {}
 
 CastQuerier::~CastQuerier() { close(); }
 

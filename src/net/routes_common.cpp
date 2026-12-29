@@ -9,6 +9,7 @@
 
 #include "app/app_state.h"
 #include "core/controller_db_service.h"
+#include "core/file_util.h"
 #include "core/log_ring.h"
 #include "core/log_writer.h"
 #include "core/screen/stream_params.h"
@@ -196,11 +197,7 @@ std::string buildCapabilitiesJson(const HostMediaSupport& media,
     return jsonDump(buildCapabilitiesJsonObj(media, mediaCaps));
 }
 
-std::string readFile(const std::string& path) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f.is_open()) return "";
-    return {(std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()};
-}
+std::string readFile(const std::string& path) { return satellite::readFileString(path); }
 
 std::shared_ptr<const satellite::ControllerDbSnapshot>
 activeControllerDb(const satellite::ControllerDbService* controllerDb) {

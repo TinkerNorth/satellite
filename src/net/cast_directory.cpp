@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "net/cast_directory.h"
 
+#include "core/ascii_util.h"
 #include "core/bits.h"
 #include "core/ipv4_util.h"
 #include "net/mdns_protocol.h"
@@ -47,13 +48,7 @@ constexpr size_t MOST_RECORDS = 512;
 template <typename Data> uint16_t typeOf() { return mdns::typeOf(Data{}); }
 
 // No length in a name is a letter, so all of it can be made small.
-std::string lowered(std::string_view text) {
-    std::string out(text);
-    std::transform(out.begin(), out.end(), out.begin(), [](char c) {
-        return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
-    });
-    return out;
-}
+std::string lowered(std::string_view text) { return asciiToLower(text); }
 
 // RFC 6763, section 6.4: a key is read in any case, and only the first time it stands.
 std::string_view valueOf(const TextData& text, std::string_view key) {

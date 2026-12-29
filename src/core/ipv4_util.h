@@ -2,8 +2,8 @@
 
 // Deliberately winsock-free so the portable test target links without ws2_32.
 // Both helpers use NETWORK byte order, matching sockaddr_in::sin_addr::s_addr,
-// so the uint32 from recvfrom passes straight through. Hot path (one call per
-// UDP packet), so kept tiny and allocation-free.
+// so the uint32 from recvfrom passes straight through. Cold-path address
+// parsing/formatting (diagnostics, config, control plane).
 #pragma once
 
 #include "core/bits.h"

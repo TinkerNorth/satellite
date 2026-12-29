@@ -4,6 +4,7 @@
 #include "core/checked_io.h"
 #include "driver_pins.h"
 #include "hidmaestro_helper_client.h"
+#include "platform/windows/win_utf8.h"
 #include "vigem.h"
 
 #include <cfgmgr32.h>
@@ -14,11 +15,7 @@ static std::string vigemBusDriverFilePath() {
     if (n == 0 || n >= MAX_PATH) return "";
     std::wstring w(sysDir, n);
     w += L"\\drivers\\ViGEmBus.sys";
-    const int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    if (len <= 0) return "";
-    std::string out(static_cast<size_t>(len - 1), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, out.data(), len, nullptr, nullptr);
-    return out;
+    return satellite::win::wideToUtf8(w);
 }
 
 static std::string installedVigemBusVersion() {

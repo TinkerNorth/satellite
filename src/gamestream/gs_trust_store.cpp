@@ -2,6 +2,7 @@
 
 #include "gamestream/gs_trust_store.h"
 
+#include "core/file_util.h"
 #include "core/json.h"
 #include "net/atomic_file.h"
 #include "net/openssl_handles.h"
@@ -12,6 +13,7 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
+#include <sodium.h>
 
 #include <algorithm>
 #include <chrono>
@@ -49,35 +51,13 @@ std::string bioToString(BIO* bio) {
     return {ptr, static_cast<size_t>(len)};
 }
 
-std::string readFileText(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in.good()) { return {}; }
-    return {(std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()};
-}
+std::string readFileText(const std::filesystem::path& path) { return readFileString(path); }
 
 bool writeFileAtomic(const std::filesystem::path& path, std::string_view content,
                      bool ownerOnlyMode) {
     std::error_code ec;
     if (path.has_parent_path()) { std::filesystem::create_directories(path.parent_path(), ec); }
     return atomicWriteFilePath(path, content, ownerOnlyMode);
-}
-
-std::string toHexImpl(std::span<const uint8_t> data, const char* digits) {
-    std::string out;
-    out.resize(data.size() * 2U);
-    for (size_t i = 0; i < data.size(); ++i) {
-        const unsigned byte = data[i];
-        out[i * 2U] = digits[(byte >> 4U) & 0x0FU];
-        out[(i * 2U) + 1U] = digits[byte & 0x0FU];
-    }
-    return out;
-}
-
-int hexNibble(char c) noexcept {
-    if (c >= '0' && c <= '9') { return c - '0'; }
-    if (c >= 'a' && c <= 'f') { return 10 + (c - 'a'); }
-    if (c >= 'A' && c <= 'F') { return 10 + (c - 'A'); }
-    return -1;
 }
 
 int64_t nowUnixSeconds() {
@@ -88,23 +68,32 @@ int64_t nowUnixSeconds() {
 
 } // namespace
 
-std::string toHexUpper(std::span<const uint8_t> data) {
-    return toHexImpl(data, "0123456789ABCDEF");
+std::string toHexLower(std::span<const uint8_t> data) {
+    if (data.empty()) return {};
+    std::string out(data.size() * 2U + 1U, '\0');
+    sodium_bin2hex(out.data(), out.size(), data.data(), data.size());
+    out.pop_back();
+    return out;
 }
 
-std::string toHexLower(std::span<const uint8_t> data) {
-    return toHexImpl(data, "0123456789abcdef");
+std::string toHexUpper(std::span<const uint8_t> data) {
+    std::string out = toHexLower(data);
+    for (char& c : out) {
+        if (c >= 'a' && c <= 'f') c = static_cast<char>(c - 'a' + 'A');
+    }
+    return out;
 }
 
 std::optional<std::vector<uint8_t>> fromHex(std::string_view hex) {
     if ((hex.size() & 1U) != 0U) { return std::nullopt; }
     std::vector<uint8_t> out(hex.size() / 2U);
-    for (size_t i = 0; i < out.size(); ++i) {
-        const int hi = hexNibble(hex[i * 2U]);
-        const int lo = hexNibble(hex[(i * 2U) + 1U]);
-        if (hi < 0 || lo < 0) { return std::nullopt; }
-        out[i] =
-            static_cast<uint8_t>((static_cast<unsigned>(hi) << 4U) | static_cast<unsigned>(lo));
+    if (out.empty()) { return out; }
+    size_t binLen = 0U;
+    const char* hexEnd = nullptr;
+    if (sodium_hex2bin(out.data(), out.size(), hex.data(), hex.size(), nullptr, &binLen, &hexEnd) !=
+            0 ||
+        binLen != out.size() || hexEnd != hex.data() + hex.size()) {
+        return std::nullopt;
     }
     return out;
 }

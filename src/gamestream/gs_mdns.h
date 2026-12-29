@@ -38,8 +38,9 @@ size_t encodeNvStreamAnnouncement(uint8_t* out, size_t outCap, const NvStreamMdn
 
 size_t encodeNvStreamGoodbye(uint8_t* out, size_t outCap, const NvStreamMdnsInputs& inputs);
 
-// Opt-in UDP 224.0.0.251:5353 mDNS advertiser for `_nvstream._tcp.local.`.
-// Never binds sockets unless `start()` is explicitly called while enabled.
+// Opt-in mDNS advertiser for `_nvstream._tcp.local.`, routed through the
+// shared mDNS responder socket (`net/mdns_responder`) so it inherits
+// `networkInterface`, `IP_MULTICAST_TTL=255`, and `mdns_rejoin`.
 class GameStreamMdnsAdvertiser {
   public:
     GameStreamMdnsAdvertiser() = default;
@@ -53,16 +54,7 @@ class GameStreamMdnsAdvertiser {
     bool isRunning() const noexcept { return running_.load(std::memory_order_acquire); }
 
   private:
-    void runLoop();
-
     std::atomic<bool> running_{false};
-    std::atomic<bool> stopRequested_{false};
-    std::string instanceName_;
-    std::string hostLabel_;
-    uint16_t httpPort_ = DEFAULT_HTTP_PORT;
-    std::array<uint8_t, 4> ipv4_{};
-    bool hasIpv4_ = false;
-    std::thread worker_;
 };
 
 } // namespace satellite::gamestream

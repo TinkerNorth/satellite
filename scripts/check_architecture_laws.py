@@ -165,7 +165,6 @@ PLATFORM_COMPOSITION_ROOTS = frozenset(
 # Narrow permanent allowlist for OS-specific alignment, atomic wake, or pure path/env hooks in core.
 CORE_OS_IFDEF_ALLOWLIST = frozenset(
     {
-        "src/core/github_release.cpp",
         "src/core/log_writer.cpp",
         "src/core/log_writer.h",
         "src/core/mpsc_queue.h",
@@ -241,7 +240,7 @@ RATCHET_STALE_MARGIN = 20
 # until the ceiling is tightened (self-cleaning ratchet).
 FILE_LOC_RATCHET: dict[str, int] = {
     "src/core/cast/sctp_codec.cpp": 1176,
-    "src/core/cast/webrtc_sdp.cpp": 680,
+    "src/core/cast/webrtc_sdp.cpp": 657,
     "src/core/screen/bitstream_vui.cpp": 1297,
     "src/core/screen/library_index.cpp": 1138,
     "src/core/screen/screen_domain.cpp": 844,

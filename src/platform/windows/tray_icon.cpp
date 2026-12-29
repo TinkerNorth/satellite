@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "tray_icon.h"
-#include "resource.h"
-#include "shell_integration.h"
 #include "core/tracked_mutex.h"
 #include "core/tray_status.h"
+#include "platform/windows/win_utf8.h"
+#include "resource.h"
+#include "shell_integration.h"
 
 #include <strsafe.h>
 
@@ -39,14 +40,7 @@ std::atomic<bool> g_refreshQueued{false};
 ShellNotifyFn g_shellNotify = Shell_NotifyIconW;
 StatusProviderFn g_statusProvider;
 
-std::wstring utf8ToWide(const std::string& s) {
-    if (s.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
-}
+std::wstring utf8ToWide(const std::string& s) { return satellite::win::utf8ToWide(s); }
 
 BOOL shellNotify(DWORD op, PNOTIFYICONDATAW data) {
     blockingRegion("tray.shell");

@@ -5,6 +5,7 @@
 // AddClipboardFormatListener with SHA-256 echo suppression and a 64 KiB cap.
 #pragma once
 
+#include "core/clipboard_reassembler.h"
 #include "core/tracked_mutex.h"
 #include "core/types.h"
 
@@ -42,11 +43,7 @@ class WinClipboardBridge {
 
     HostClipboardChangedFn onHostChanged_;
     TrackedMutex mtx_{"win.clipboard"};
-    // Chunk reassembly buffer keyed by active transferId.
-    uint32_t reassemblyTransferId_ = 0;
-    uint16_t reassemblyExpectedChunks_ = 0;
-    uint16_t reassemblyReceivedChunks_ = 0;
-    std::string reassemblyBuffer_;
+    ClipboardChunkReassembler reassembler_{MAX_CLIPBOARD_UTF8_BYTES};
     // Pending host write queued for the STA window thread.
     std::string pendingWriteUtf8_;
     bool hasPendingWrite_ = false;

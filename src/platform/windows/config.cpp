@@ -2,15 +2,10 @@
 #include "config.h"
 
 #include "net/atomic_file.h"
+#include "platform/windows/win_utf8.h"
 
-static std::string narrowPath(const std::wstring& w) {
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0,
-                                nullptr, nullptr);
-    std::string s(n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr,
-                        nullptr);
-    return s;
-}
+#include <cwchar>
+#include <filesystem>
 
 static bool configDirOverride(std::wstring& dir) {
     const DWORD needed = GetEnvironmentVariableW(L"SATELLITE_CONFIG_DIR", nullptr, 0);
@@ -23,13 +18,13 @@ static bool configDirOverride(std::wstring& dir) {
     return true;
 }
 
-// SHGetKnownFolderPath (FOLDERID_*) supersedes the deprecated SHGetFolderPath
-// (CSIDL_*). Converted to narrow at the boundary; config paths are ASCII.
+// SHGetKnownFolderPath (FOLDERID_*) supersedes the deprecated SHGetFolderPath (CSIDL_*).
 std::string configPath() {
     std::wstring dir;
     if (configDirOverride(dir)) {
-        CreateDirectoryW(dir.c_str(), nullptr);
-        return narrowPath(dir + L"\\config.json");
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        return satellite::win::wideToUtf8(dir + L"\\config.json");
     }
     PWSTR raw = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &raw)) &&
@@ -37,101 +32,90 @@ std::string configPath() {
         std::wstring w(raw);
         CoTaskMemFree(raw);
         w += L"\\satellite";
-        CreateDirectoryW(w.c_str(), nullptr);
+        std::error_code ec;
+        std::filesystem::create_directories(w, ec);
         w += L"\\config.json";
-        return narrowPath(w);
+        return satellite::win::wideToUtf8(w);
     }
     return "config.json";
 }
 
-static std::wstring toWidePath(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
-}
-
 bool atomicWriteFile(const std::string& path, const std::string& bytes) {
-    const std::wstring wpath = toWidePath(path);
+    const std::wstring wpath = satellite::win::utf8ToWide(path);
     return !wpath.empty() && satellite::atomicWriteFilePath(std::filesystem::path(wpath), bytes);
 }
 
 // Value name must match the literal Inno Setup writes ({#MyAppName}); keep its
-// casing consistent across writes (lookups are case-insensitive but writes
-// rename). Value data is always the quoted absolute path: an unquoted Run-key
-// value into "C:\Program Files\..." is a binary-planting vector (Windows tries
-// "C:\Program.exe" first).
-static const char* kRunSubkey = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
-static const char* kRunValueName = "Satellite";
+// casing consistent across writes. Value data is always the quoted absolute path:
+// an unquoted Run-key value into "C:\Program Files\..." is a binary-planting vector.
+static constexpr const wchar_t* kRunSubkeyW = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
+static constexpr const wchar_t* kRunValueNameW = L"Satellite";
 
-static std::string quotedExePath() {
-    char buf[MAX_PATH];
-    DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
-    if (n == 0 || n == MAX_PATH) return {};
-    return std::string("\"") + buf + "\"";
+static std::wstring moduleFilePathW() {
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (n == 0) return {};
+        if (n < buf.size()) {
+            buf.resize(n);
+            return buf;
+        }
+        if (buf.size() >= 32768U) return {};
+        buf.resize(buf.size() * 2U);
+    }
 }
 
 // Tolerate either form; pre-1.0 installs wrote the value unquoted.
-static std::string stripQuotes(const std::string& s) {
-    if (s.size() >= 2 && s.front() == '"' && s.back() == '"') return s.substr(1, s.size() - 2);
+static std::wstring stripQuotesW(const std::wstring& s) {
+    if (s.size() >= 2 && s.front() == L'"' && s.back() == L'"') return s.substr(1, s.size() - 2);
     return s;
 }
 
 void setAutoStart(bool enable) {
     HKEY key = nullptr;
-    if (RegCreateKeyExA(HKEY_CURRENT_USER, kRunSubkey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunSubkeyW, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
                         nullptr) != ERROR_SUCCESS) {
         return;
     }
     if (enable) {
-        std::string q = quotedExePath();
-        if (!q.empty()) {
-            RegSetValueExA(key, kRunValueName, 0, REG_SZ, reinterpret_cast<const BYTE*>(q.c_str()),
-                           static_cast<DWORD>(q.size() + 1));
+        const std::wstring exe = moduleFilePathW();
+        if (!exe.empty()) {
+            const std::wstring q = L"\"" + exe + L"\"";
+            RegSetValueExW(key, kRunValueNameW, 0, REG_SZ, reinterpret_cast<const BYTE*>(q.c_str()),
+                           static_cast<DWORD>((q.size() + 1) * sizeof(wchar_t)));
         }
     } else {
-        RegDeleteValueA(key, kRunValueName);
+        RegDeleteValueW(key, kRunValueNameW);
     }
     RegCloseKey(key);
 }
 
 bool getAutoStart() {
-    HKEY key = nullptr;
-    if (RegOpenKeyExA(HKEY_CURRENT_USER, kRunSubkey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
+    DWORD size = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, kRunSubkeyW, kRunValueNameW, RRF_RT_REG_SZ, nullptr,
+                     nullptr, &size) != ERROR_SUCCESS ||
+        size < sizeof(wchar_t)) {
         return false;
     }
-
-    DWORD type = 0, size = 0;
-    LONG r = RegQueryValueExA(key, kRunValueName, nullptr, &type, nullptr, &size);
-    if (r != ERROR_SUCCESS || type != REG_SZ || size == 0) {
-        RegCloseKey(key);
+    std::wstring buf(size / sizeof(wchar_t), L'\0');
+    if (RegGetValueW(HKEY_CURRENT_USER, kRunSubkeyW, kRunValueNameW, RRF_RT_REG_SZ, nullptr,
+                     buf.data(), &size) != ERROR_SUCCESS) {
         return false;
     }
+    while (!buf.empty() && buf.back() == L'\0') buf.pop_back();
 
-    std::string buf(size, '\0');
-    r = RegQueryValueExA(key, kRunValueName, nullptr, &type, reinterpret_cast<BYTE*>(&buf[0]),
-                         &size);
-    RegCloseKey(key);
-    if (r != ERROR_SUCCESS) return false;
-
-    // Strip trailing NULs that REG_SZ may include in the byte count.
-    while (!buf.empty() && buf.back() == '\0') buf.pop_back();
-
-    char self[MAX_PATH];
-    if (GetModuleFileNameA(nullptr, self, MAX_PATH) == 0) return !buf.empty();
+    const std::wstring self = moduleFilePathW();
+    if (self.empty()) return !buf.empty();
 
     // A value pointing at a different exe (stale/side-loaded) reads as disabled
     // so the UI doesn't lie. Case-insensitive per Windows path rules.
-    return _stricmp(stripQuotes(buf).c_str(), self) == 0;
+    return _wcsicmp(stripQuotesW(buf).c_str(), self.c_str()) == 0;
 }
 
 std::string getExeDir() {
-    char buf[MAX_PATH];
-    GetModuleFileNameA(nullptr, buf, MAX_PATH);
-    std::string path(buf);
-    auto pos = path.find_last_of("\\/");
-    return (pos != std::string::npos) ? path.substr(0, pos) : ".";
+    const std::wstring path = moduleFilePathW();
+    const auto pos = path.find_last_of(L"\\/");
+    return (pos != std::wstring::npos) ? satellite::win::wideToUtf8(path.substr(0, pos)) : ".";
 }
 
 std::string getCurrentDate() {
@@ -155,7 +139,7 @@ std::vector<std::string> systemLanguages() {
     std::vector<std::string> out;
     for (size_t at = 0; at < names.size() && names[at] != L'\0';) {
         const std::wstring name(names.c_str() + at);
-        out.push_back(narrowPath(name));
+        out.push_back(satellite::win::wideToUtf8(name));
         at += name.size() + 1;
     }
     return out;

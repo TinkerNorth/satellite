@@ -7,6 +7,7 @@
 #include <string>
 
 #include "core/install_defaults.h"
+#include "platform/windows/win_utf8.h"
 
 namespace installdefaults {
 
@@ -29,11 +30,7 @@ inline satellite::InstallDefaults readInstallDefaults(HKEY root, const wchar_t* 
     DWORD size = sizeof(stamp);
     if (RegGetValueW(key, nullptr, L"Stamp", RRF_RT_REG_SZ, nullptr, stamp, &size) ==
         ERROR_SUCCESS) {
-        char narrow[256] = {};
-        if (WideCharToMultiByte(CP_UTF8, 0, stamp, -1, narrow, sizeof(narrow), nullptr, nullptr) >
-            0) {
-            d.stamp.assign(narrow);
-        }
+        d.stamp = satellite::win::wideToUtf8(stamp);
     }
     readSwitch(key, L"AutoCheckUpdates", d.autoCheck);
     readSwitch(key, L"CrashReports", d.crashReporting);

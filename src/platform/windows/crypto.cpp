@@ -2,7 +2,7 @@
 
 // Windows-specific keystore surface: DPAPI-backed dpapi* and libsodium sha256hex.
 #include "crypto.h"
-#include "core/base64.h"
+#include "net/base64_util.h"
 #include "net/sha256_util.h"
 
 std::string sha256hex(const std::string& input) { return satellite::net::sha256Hex(input); }

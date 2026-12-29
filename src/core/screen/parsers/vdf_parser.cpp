@@ -5,6 +5,7 @@
 #include "core/screen/steam_vdf.h"
 
 #include "core/byte_order.h"
+#include "core/crc32.h"
 #include "core/screen/parsers/parser_common.h"
 #include "core/sha256.h"
 
@@ -17,18 +18,6 @@ namespace satellite::screen {
 namespace {
 
 using namespace parsers;
-
-uint32_t crc32Ieee(std::string_view data) noexcept {
-    uint32_t crc = 0xFFFFFFFFU;
-    for (const char ch : data) {
-        crc ^= static_cast<uint8_t>(ch);
-        for (int bit = 0; bit < 8; ++bit) {
-            const uint32_t mask = (crc & 1U) != 0U ? 0xFFFFFFFFU : 0U;
-            crc = (crc >> 1U) ^ (0xEDB88320U & mask);
-        }
-    }
-    return ~crc;
-}
 
 struct VdfNode {
     std::string key;

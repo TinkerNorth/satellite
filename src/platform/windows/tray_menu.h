@@ -4,20 +4,14 @@
 #include "core/screen_sign.h"
 #include "core/update_types.h"
 #include "globals.h"
+#include "platform/windows/win_utf8.h"
 
 #include <string>
 #include <vector>
 
 namespace satellite::tray {
 
-inline std::wstring toWide(const std::string& s) {
-    if (s.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
-}
+inline std::wstring toWide(const std::string& s) { return satellite::win::utf8ToWide(s); }
 
 inline std::wstring menuText(const std::string& text) { return toWide(menuLabel(text, '&')); }
 

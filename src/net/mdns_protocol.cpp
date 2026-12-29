@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 #include "mdns_protocol.h"
-#include "core/byte_order.h"
+#include "core/ascii_util.h"
 #include "core/bits.h"
+#include "core/byte_order.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <mutex>
 #include <string_view>
 
 namespace bits = satellite::bits;
@@ -253,21 +256,9 @@ bool parsePacket(const uint8_t* data, size_t len, Header& header, std::vector<Qu
 
 bool isKnownAnswerSuppressed(const std::vector<Answer>& knownAnswers, const std::string& recordName,
                              uint16_t recordType, uint32_t ourTtl) {
-    // DNS labels are case-insensitive (RFC 1035 §2.3.3); Bonjour/Avahi may
-    // capitalise differently.
-    auto nameEqual = [](const std::string& x, const std::string& y) {
-        if (x.size() != y.size()) return false;
-        for (size_t i = 0; i < x.size(); ++i) {
-            if (std::tolower(static_cast<unsigned char>(x[i])) !=
-                std::tolower(static_cast<unsigned char>(y[i]))) {
-                return false;
-            }
-        }
-        return true;
-    };
     for (const auto& a : knownAnswers) {
         if (a.type != recordType) continue;
-        if (!nameEqual(a.name, recordName)) continue;
+        if (!satellite::asciiEqualCi(a.name, recordName)) continue;
         // RFC 6762 §7.1: suppress only if the querier's copy is at least half as
         // fresh as ours. A near-expired TTL still wants the record refreshed.
         if (a.ttl >= ourTtl / 2) return true;
@@ -275,19 +266,9 @@ bool isKnownAnswerSuppressed(const std::vector<Answer>& knownAnswers, const std:
     return false;
 }
 
-bool questionMatchesService(const Question& question) {
+bool questionMatchesService(const Question& question, std::string_view serviceType) {
     if (question.type != TYPE_PTR && question.type != TYPE_ANY) return false;
-    // DNS labels are case-insensitive, and Bonjour/Avahi sometimes capitalise
-    // differently.
-    const std::string& a = question.name;
-    const char* b = SERVICE_TYPE_DOMAIN;
-    size_t i = 0;
-    for (; i < a.size() && b[i] != '\0'; ++i) {
-        const auto la = static_cast<unsigned char>(a[i]);
-        const auto lb = static_cast<unsigned char>(b[i]);
-        if (std::tolower(la) != std::tolower(lb)) return false;
-    }
-    return i == a.size() && b[i] == '\0';
+    return satellite::asciiEqualCi(question.name, serviceType);
 }
 
 namespace {
@@ -379,7 +360,8 @@ struct ResponseNames {
 
 ResponseNames responseNames(const ResponseInputs& inputs) {
     ResponseNames n;
-    n.serviceType = SERVICE_TYPE_DOMAIN;
+    n.serviceType =
+        inputs.serviceType.empty() ? std::string(SERVICE_TYPE_DOMAIN) : inputs.serviceType;
     n.instanceFqdn = inputs.instanceName + "." + n.serviceType;
     n.hostFqdn = inputs.hostName + ".local.";
     return n;
@@ -510,8 +492,8 @@ size_t encodeProbeQuery(uint8_t* out, size_t outCap, const ResponseInputs& input
     // name plus the proposed unique records in the authority section (for the
     // §8.2 tiebreak). Proposed set: SRV + TXT, +A when an IPv4 is known.
     if (out == nullptr || outCap < 12) return 0;
-    const std::string serviceType = SERVICE_TYPE_DOMAIN;
-    const std::string instanceFqdn = inputs.instanceName + "." + serviceType;
+    const ResponseNames names = responseNames(inputs);
+    const std::string& instanceFqdn = names.instanceFqdn;
     const std::vector<ProbeRecord> proposed = buildProposedRecords(inputs);
     if (proposed.empty()) return 0; // SRV + TXT are always present; defensive
 
@@ -554,9 +536,9 @@ std::vector<ProbeRecord> buildProposedRecords(const ResponseInputs& inputs) {
     // Unique records claimed for the instance: SRV + TXT for the instance FQDN,
     // +A when an IPv4 is known. Shared PTR excluded (§8.1 probes only records
     // desired unique). rdata canonical (names uncompressed) for compareRecordSets.
-    const std::string serviceType = SERVICE_TYPE_DOMAIN;
-    const std::string instanceFqdn = inputs.instanceName + "." + serviceType;
-    const std::string hostFqdn = inputs.hostName + ".local.";
+    const ResponseNames names = responseNames(inputs);
+    const std::string& instanceFqdn = names.instanceFqdn;
+    const std::string& hostFqdn = names.hostFqdn;
 
     std::vector<ProbeRecord> recs;
 
@@ -634,48 +616,82 @@ int compareRecordSets(std::vector<ProbeRecord> ours, std::vector<ProbeRecord> th
 }
 
 bool authorityHasRecordFor(const std::vector<ProbeRecord>& authority, const std::string& name) {
-    auto nameEqual = [](const std::string& x, const std::string& y) {
-        if (x.size() != y.size()) return false;
-        for (size_t i = 0; i < x.size(); ++i) {
-            if (std::tolower(static_cast<unsigned char>(x[i])) !=
-                std::tolower(static_cast<unsigned char>(y[i]))) {
-                return false;
-            }
-        }
-        return true;
-    };
     for (const auto& r : authority) {
-        if (nameEqual(r.name, name)) return true;
+        if (satellite::asciiEqualCi(r.name, name)) return true;
     }
     return false;
 }
 
-bool nameEqCi(const std::string& x, const std::string& y) {
-    if (x.size() != y.size()) return false;
-    for (size_t i = 0; i < x.size(); ++i) {
-        const int a = std::tolower(static_cast<unsigned char>(x[i]));
-        const int b = std::tolower(static_cast<unsigned char>(y[i]));
-        if (a != b) return false;
-    }
-    return true;
-}
+bool nameEqCi(const std::string& x, const std::string& y) { return satellite::asciiEqualCi(x, y); }
 
 // Match ANY (probes) plus the specific type of each owned record (ordinary
 // lookups).
 QueryMatch classifyQuestions(const std::vector<Question>& questions,
-                             const std::string& instanceFqdn, const std::string& hostFqdn) {
+                             const std::string& instanceFqdn, const std::string& hostFqdn,
+                             std::string_view serviceType) {
     QueryMatch match;
     for (const auto& q : questions) {
         const bool ownsInstanceType =
             q.type == TYPE_ANY || q.type == TYPE_SRV || q.type == TYPE_TXT;
         const bool forInstance = nameEqCi(q.name, instanceFqdn) && ownsInstanceType;
         const bool forHost = nameEqCi(q.name, hostFqdn) && (q.type == TYPE_ANY || q.type == TYPE_A);
-        if (questionMatchesService(q) || forInstance || forHost) {
+        if (questionMatchesService(q, serviceType) || forInstance || forHost) {
             match.matched = true;
             match.wantUnicast = match.wantUnicast || q.unicastResponse;
         }
     }
     return match;
+}
+
+namespace {
+std::mutex g_extraServicesMtx;
+std::vector<ExtraService> g_extraServices;
+uint64_t g_extraServicesGen = 0U;
+std::atomic<void (*)()> g_extraServicesCb{nullptr};
+} // namespace
+
+void registerExtraService(ExtraService service) {
+    {
+        std::lock_guard<std::mutex> lk(g_extraServicesMtx);
+        g_extraServices.erase(std::remove_if(g_extraServices.begin(), g_extraServices.end(),
+                                             [&](const ExtraService& s) {
+                                                 return satellite::asciiEqualCi(
+                                                     s.serviceType, service.serviceType);
+                                             }),
+                              g_extraServices.end());
+        g_extraServices.push_back(std::move(service));
+        ++g_extraServicesGen;
+    }
+    if (auto cb = g_extraServicesCb.load(std::memory_order_acquire)) cb();
+}
+
+void clearExtraService(std::string_view serviceType) {
+    bool removed = false;
+    {
+        std::lock_guard<std::mutex> lk(g_extraServicesMtx);
+        const size_t before = g_extraServices.size();
+        g_extraServices.erase(std::remove_if(g_extraServices.begin(), g_extraServices.end(),
+                                             [&](const ExtraService& s) {
+                                                 return satellite::asciiEqualCi(s.serviceType,
+                                                                                serviceType);
+                                             }),
+                              g_extraServices.end());
+        removed = g_extraServices.size() != before;
+        if (removed) ++g_extraServicesGen;
+    }
+    if (removed) {
+        if (auto cb = g_extraServicesCb.load(std::memory_order_acquire)) cb();
+    }
+}
+
+std::vector<ExtraService> snapshotExtraServices(uint64_t* outGeneration) {
+    std::lock_guard<std::mutex> lk(g_extraServicesMtx);
+    if (outGeneration != nullptr) *outGeneration = g_extraServicesGen;
+    return g_extraServices;
+}
+
+void setExtraServiceChangeCallback(void (*callback)()) noexcept {
+    g_extraServicesCb.store(callback, std::memory_order_release);
 }
 
 } // namespace mdns

@@ -6,11 +6,14 @@
 
 #include "net/atomic_file.h"
 
+#include "core/file_util.h"
 #include "core/hex.h"
 #include "core/screen/display_strategy_policy.h"
 #include "platform/windows/screen/win_display_enum.h"
+#include "platform/windows/screen/win_journal_util.h"
 
 #include <cfgmgr32.h>
+#include <sodium.h>
 
 #include <algorithm>
 #include <chrono>
@@ -36,22 +39,15 @@ int64_t unixNowMs() noexcept {
 bool decodeHexBytes(const std::string& hex, std::vector<uint8_t>& out) {
     out.clear();
     if ((hex.size() & 1U) != 0U) return false;
-    auto nibble = [](char c) noexcept -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-        return -1;
-    };
-    out.reserve(hex.size() / 2U);
-    for (size_t i = 0U; i < hex.size(); i += 2U) {
-        const int hi = nibble(hex[i]);
-        const int lo = nibble(hex[i + 1U]);
-        if (hi < 0 || lo < 0) {
-            out.clear();
-            return false;
-        }
-        out.push_back(
-            static_cast<uint8_t>((static_cast<unsigned>(hi) << 4U) | static_cast<unsigned>(lo)));
+    out.resize(hex.size() / 2U);
+    if (out.empty()) return true;
+    size_t binLen = 0U;
+    const char* hexEnd = nullptr;
+    if (sodium_hex2bin(out.data(), out.size(), hex.data(), hex.size(), nullptr, &binLen, &hexEnd) !=
+            0 ||
+        binLen != out.size() || hexEnd != hex.data() + hex.size()) {
+        out.clear();
+        return false;
     }
     return true;
 }
@@ -94,14 +90,7 @@ std::vector<DisplayDescriptor> WindowsDisplayTopologyPort::listDisplays() {
 }
 
 std::wstring WindowsDisplayTopologyPort::userJournalPath() {
-    wchar_t base[MAX_PATH]{};
-    const DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
-    std::wstring dir = (len > 0U && len < MAX_PATH) ? std::wstring(base, len) : L".";
-    dir += L"\\TinkerNorth";
-    CreateDirectoryW(dir.c_str(), nullptr);
-    dir += L"\\Satellite";
-    CreateDirectoryW(dir.c_str(), nullptr);
-    return dir + L"\\display_topology_journal.json";
+    return satelliteJournalPath(L"display_topology_journal.json");
 }
 
 std::string WindowsDisplayTopologyPort::currentBootId() {
@@ -112,12 +101,7 @@ std::string WindowsDisplayTopologyPort::currentBootId() {
 }
 
 bool WindowsDisplayTopologyPort::isPidAlive(uint64_t pid) noexcept {
-    if (pid == 0ULL) return false;
-    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
-    if (h == nullptr) return GetLastError() == ERROR_ACCESS_DENIED;
-    const DWORD wait = WaitForSingleObject(h, 0U);
-    CloseHandle(h);
-    return wait == WAIT_TIMEOUT;
+    return isWinPidAlive(static_cast<uint32_t>(pid));
 }
 
 bool WindowsDisplayTopologyPort::atomicWriteFile(const std::wstring& path,
@@ -126,28 +110,9 @@ bool WindowsDisplayTopologyPort::atomicWriteFile(const std::wstring& path,
 }
 
 bool WindowsDisplayTopologyPort::readFileToString(const std::wstring& path, std::string& outData) {
-    outData.clear();
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                           FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER sz{};
-    constexpr LONGLONG MAX_TOPOLOGY_JOURNAL_BYTES = 4LL * 1024LL * 1024LL;
-    if (GetFileSizeEx(f, &sz) == FALSE || sz.QuadPart <= 0 ||
-        sz.QuadPart > MAX_TOPOLOGY_JOURNAL_BYTES) {
-        CloseHandle(f);
-        return false;
-    }
-    outData.resize(static_cast<size_t>(sz.QuadPart));
-    DWORD readBytes = 0U;
-    const BOOL ok =
-        ReadFile(f, outData.data(), static_cast<DWORD>(outData.size()), &readBytes, nullptr);
-    CloseHandle(f);
-    if (ok == FALSE) {
-        outData.clear();
-        return false;
-    }
-    outData.resize(readBytes);
-    return true;
+    constexpr size_t MAX_TOPOLOGY_JOURNAL_BYTES = 4U * 1024U * 1024U;
+    return readFileBytes(std::filesystem::path(path), outData, MAX_TOPOLOGY_JOURNAL_BYTES) &&
+           !outData.empty();
 }
 
 size_t WindowsDisplayTopologyPort::countActivePhysicalDisplays() {

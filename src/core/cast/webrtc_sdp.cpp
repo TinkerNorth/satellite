@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "core/cast/webrtc_sdp.h"
 
+#include "core/ascii_util.h"
 #include "core/bits.h"
+#include "core/hex.h"
 #include "core/ipv4_util.h"
 
 #include <algorithm>
@@ -21,16 +23,8 @@ constexpr uint32_t HOST_TYPE_PREF = 126;
 constexpr uint32_t MAX_LOCAL_PREF = 65535;
 constexpr uint32_t COMPONENT_RTP = 1;
 
-char toLowerAscii(char c) noexcept {
-    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-}
-
 bool equalsIgnoreCase(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (toLowerAscii(a[i]) != toLowerAscii(b[i])) return false;
-    }
-    return true;
+    return asciiEqualCi(a, b);
 }
 
 std::string_view trimSpaces(std::string_view s) noexcept {
@@ -61,17 +55,7 @@ std::optional<uint32_t> parseUint(std::string_view text) noexcept {
 }
 
 std::optional<uint8_t> parseHexByte(std::string_view twoChars) noexcept {
-    if (twoChars.size() != 2) return std::nullopt;
-    const auto nibble = [](char c) noexcept -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-        return -1;
-    };
-    const int hi = nibble(twoChars[0]);
-    const int lo = nibble(twoChars[1]);
-    if (hi < 0 || lo < 0) return std::nullopt;
-    return bits::fromNibbles(static_cast<uint8_t>(hi), static_cast<uint8_t>(lo));
+    return hexDecodeByte(twoChars);
 }
 
 bool validIceToken(std::string_view token, size_t minLen, size_t maxLen) noexcept {
@@ -480,15 +464,7 @@ void appendTransportHeader(std::string& out, const MediaSectionOffer& section,
 } // namespace
 
 std::string formatFingerprint(const Fingerprint& digest) {
-    static constexpr char HEX[] = "0123456789ABCDEF";
-    std::string out;
-    out.reserve(FINGERPRINT_BYTES * 3 - 1);
-    for (size_t i = 0; i < FINGERPRINT_BYTES; ++i) {
-        if (i != 0) out.push_back(':');
-        out.push_back(HEX[bits::highNibble(digest[i])]);
-        out.push_back(HEX[bits::lowNibble(digest[i])]);
-    }
-    return out;
+    return hexEncodeSeparatedUpper(digest, ':');
 }
 
 std::optional<Fingerprint> parseFingerprint(std::string_view text) {

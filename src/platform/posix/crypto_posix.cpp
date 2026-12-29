@@ -9,7 +9,7 @@
 // helpers live in net/pin_rotation.cpp.
 #include "crypto.h"
 #include "config.h"
-#include "core/base64.h"
+#include "net/base64_util.h"
 #include "net/sha256_util.h"
 
 #include <sodium.h>

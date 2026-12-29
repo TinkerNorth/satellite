@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "net/screen_crypto_adapter.h"
 
+#include "net/base64_util.h"
 #include "net/dtls_transport.h"
 #include "net/media_crypto.h"
 
@@ -160,6 +161,11 @@ namespace satellite::screen {
 IScreenCryptoPort& defaultScreenCryptoPort() noexcept {
     static net::ScreenCryptoAdapter instance;
     return instance;
+}
+
+std::string encodeBase64DataUrl(std::string_view mimeType, std::string_view bytes,
+                                size_t maxTotalBytes) {
+    return satellite::encodeBase64DataUrl(mimeType, bytes, maxTotalBytes);
 }
 
 } // namespace satellite::screen

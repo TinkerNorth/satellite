@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 #include <string_view>
 #include <type_traits>
 
@@ -154,9 +155,14 @@ class alignas(64) LockFreeDisplayRectTable {
         std::memcpy(packed.data(), &next, sizeof(next));
         // Cold-path writer serialization without a TrackedMutex (zero lock budget).
         uint64_t expected = 0ULL;
+        int spins = 0;
         while (!writerBusy_.compare_exchange_weak(expected, 1ULL, std::memory_order_acquire,
                                                   std::memory_order_relaxed)) {
             expected = 0ULL;
+            if (++spins >= 64) {
+                spins = 0;
+                std::this_thread::yield();
+            }
         }
         const uint64_t s = seq_.load(std::memory_order_relaxed);
         seq_.store(s + 1U, std::memory_order_release);

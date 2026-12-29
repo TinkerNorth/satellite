@@ -89,6 +89,9 @@ static void test_iso_to_epoch() {
     EXPECT_EQ(isoToEpoch("1970-01-01T00:00:00Z"), (int64_t)0);
     EXPECT_EQ(isoToEpoch("2021-01-01T00:00:00Z"), (int64_t)1609459200);
     EXPECT_EQ(isoToEpoch("2000-01-01T00:00:00Z"), (int64_t)946684800);
+    EXPECT_EQ(isoToEpoch("2024-02-29T12:00:00Z"), (int64_t)1709208000);
+    EXPECT_EQ(isoToEpoch("2026-02-31T00:00:00Z"), (int64_t)0);
+    EXPECT_EQ(isoToEpoch("2025-02-29T00:00:00Z"), (int64_t)0);
     EXPECT_EQ(isoToEpoch("short"), (int64_t)0);
     EXPECT_EQ(isoToEpoch("not-a-timestamp-xx"), (int64_t)0);
 }

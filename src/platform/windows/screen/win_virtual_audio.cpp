@@ -3,6 +3,8 @@
 
 #include "net/atomic_file.h"
 
+#include "core/ascii_util.h"
+#include "core/file_util.h"
 #include "core/json.h"
 
 #include <algorithm>
@@ -14,6 +16,7 @@
 #ifdef _WIN32
 #include "platform/windows/audio_default_guard.h"
 #include "platform/windows/screen/win_dll_loader.h"
+#include "platform/windows/screen/win_journal_util.h"
 
 #include <cfgmgr32.h>
 #include <propsys.h>
@@ -25,28 +28,10 @@ namespace satellite::screen::win {
 
 namespace {
 
-bool containsCaseInsensitive(std::string_view haystack, std::string_view needle) noexcept {
-    if (needle.empty() || needle.size() > haystack.size()) return false;
-    const size_t limit = haystack.size() - needle.size();
-    for (size_t i = 0U; i <= limit; ++i) {
-        bool match = true;
-        for (size_t j = 0U; j < needle.size(); ++j) {
-            const auto a = static_cast<unsigned char>(haystack[i + j]);
-            const auto b = static_cast<unsigned char>(needle[j]);
-            if (std::tolower(a) != std::tolower(b)) {
-                match = false;
-                break;
-            }
-        }
-        if (match) return true;
-    }
-    return false;
-}
-
 bool containsAnyInsensitive(std::string_view text,
                             const std::initializer_list<std::string_view>& needles) noexcept {
     for (std::string_view needle : needles) {
-        if (containsCaseInsensitive(text, needle)) return true;
+        if (asciiContainsCi(text, needle)) return true;
     }
     return false;
 }
@@ -329,28 +314,11 @@ std::wstring WinVirtualAudioManager::effectiveJournalPath() const {
 }
 
 std::wstring WinVirtualAudioManager::journalPath() {
-    wchar_t base[MAX_PATH]{};
-    const DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
-    if (len > 0U && len < MAX_PATH) {
-        std::wstring dir(base, len);
-        dir += L"\\TinkerNorth";
-        CreateDirectoryW(dir.c_str(), nullptr);
-        dir += L"\\Satellite";
-        CreateDirectoryW(dir.c_str(), nullptr);
-        return dir + L"\\audio_state_journal.json";
-    }
-    wchar_t temp[MAX_PATH]{};
-    const DWORD n = GetTempPathW(MAX_PATH, temp);
-    return std::wstring(temp, n) + L"satellite_audio_state_journal.json";
+    return satelliteJournalPath(L"audio_state_journal.json");
 }
 
 bool WinVirtualAudioManager::isPidAlive(uint64_t pid) noexcept {
-    if (pid == 0ULL) return false;
-    HANDLE proc = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
-    if (proc == nullptr) return GetLastError() == ERROR_ACCESS_DENIED;
-    const DWORD wait = WaitForSingleObject(proc, 0U);
-    CloseHandle(proc);
-    return wait == WAIT_TIMEOUT;
+    return isWinPidAlive(static_cast<uint32_t>(pid));
 }
 
 bool WinVirtualAudioManager::writeJournalAtomic(const AudioStateJournal& journal,
@@ -365,21 +333,11 @@ bool WinVirtualAudioManager::readJournal(AudioStateJournal& out, const std::wstr
     const ScopedAudioJournalLock lock;
     out = {};
     const std::wstring path = pathOverride.empty() ? journalPath() : pathOverride;
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER sz{};
-    constexpr LONGLONG MAX_AUDIO_JOURNAL_BYTES = 64LL * 1024LL;
-    if (GetFileSizeEx(file, &sz) == FALSE || sz.QuadPart <= 0 ||
-        sz.QuadPart > MAX_AUDIO_JOURNAL_BYTES) {
-        CloseHandle(file);
+    constexpr size_t MAX_AUDIO_JOURNAL_BYTES = 64U * 1024U;
+    std::string raw;
+    if (!readFileBytes(std::filesystem::path(path), raw, MAX_AUDIO_JOURNAL_BYTES) || raw.empty()) {
         return false;
     }
-    std::string raw(static_cast<size_t>(sz.QuadPart), '\0');
-    DWORD readBytes = 0;
-    const BOOL ok = ReadFile(file, raw.data(), static_cast<DWORD>(raw.size()), &readBytes, nullptr);
-    CloseHandle(file);
-    if (ok == FALSE || readBytes != static_cast<DWORD>(raw.size())) return false;
     return parseAudioStateJournal(raw, out);
 }
 

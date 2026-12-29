@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "app_lifecycle.h"
-#include "core/checked_io.h"
-#include "dir_tree.h"
 #include "config.h"
+#include "core/checked_io.h"
+#include "platform/windows/win_utf8.h"
 
 #include "adapters/crash_adapter.h"
 #include "autostart_rule.h"
-#include "hidmaestro_helper_client.h"
-#include "single_instance.h"
 #include "core/log_writer.h"
 #include "core/tracked_mutex.h"
+#include "hidmaestro_helper_client.h"
+#include "single_instance.h"
 
 #include <DbgHelp.h>
 #include <knownfolders.h>
@@ -23,7 +23,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <fstream>
+#include <system_error>
 #include <typeinfo>
 #include <vector>
 
@@ -49,10 +51,6 @@ constexpr const wchar_t* kAppFolder = L"TinkerNorth\\Satellite";
 constexpr const char* kSingletonMutex = "Local\\TinkerNorth.Satellite.Singleton.v1";
 // Held by the one launch waiting for a Satellite on its way out.
 constexpr const char* kRelaunchMutex = "Local\\TinkerNorth.Satellite.Relaunch.v1";
-constexpr const char* kRunKey = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
-// Must match the literal Inno Setup writes (case-insensitive rename otherwise
-// collides); changing it needs a migration step.
-constexpr const char* kRunValueName = "Satellite";
 
 // Retention cap: a leaky build can drop a 5-20MB .dmp per minute.
 constexpr size_t kMaxDumpFiles = 10;
@@ -72,16 +70,6 @@ AbortHandler g_prevAbortHandler = nullptr;
 
 constexpr DWORD kStatusFatalAppExit = 0x40000015;
 
-std::string wideToUtf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0,
-                                nullptr, nullptr);
-    std::string s(n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr,
-                        nullptr);
-    return s;
-}
-
 // Resolve %LOCALAPPDATA%\TinkerNorth\Satellite\<sub>, creating dirs on the way.
 std::wstring ensureSubdirW(const wchar_t* sub) {
     PWSTR raw = nullptr;
@@ -95,38 +83,38 @@ std::wstring ensureSubdirW(const wchar_t* sub) {
     out += kAppFolder;
     out += L'\\';
     out += sub;
-    ensureDirectoryTree(out);
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(out), ec);
     return out;
 }
 
-std::string ensureSubdir(const wchar_t* sub) { return wideToUtf8(ensureSubdirW(sub)); }
+std::string ensureSubdir(const wchar_t* sub) {
+    return satellite::win::wideToUtf8(ensureSubdirW(sub));
+}
 
 // Keep the N newest files matching `ext`, delete the rest. Best-effort.
 void retainNewestN(const std::wstring& dir, const wchar_t* ext, size_t keep) {
-    std::wstring pattern = dir + L"\\*" + ext;
-    WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
-
     struct Entry {
-        std::wstring name;
-        ULONGLONG mtime;
+        std::filesystem::path path;
+        std::filesystem::file_time_type mtime;
     };
     std::vector<Entry> entries;
-    do {
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) continue;
-        ULONGLONG t = (static_cast<ULONGLONG>(fd.ftLastWriteTime.dwHighDateTime) << 32U) |
-                      fd.ftLastWriteTime.dwLowDateTime;
-        entries.push_back({fd.cFileName, t});
-    } while (FindNextFileW(h, &fd) != 0);
-    FindClose(h);
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(std::filesystem::path(dir), ec), end;
+         !ec && it != end; it.increment(ec)) {
+        std::error_code entryEc;
+        if (!it->is_regular_file(entryEc) || entryEc) continue;
+        if (_wcsicmp(it->path().extension().c_str(), ext) != 0) continue;
+        const auto t = it->last_write_time(entryEc);
+        if (!entryEc) entries.push_back({it->path(), t});
+    }
 
     if (entries.size() <= keep) return;
     std::sort(entries.begin(), entries.end(),
               [](const Entry& a, const Entry& b) { return a.mtime > b.mtime; });
-    for (size_t i = keep; i < entries.size(); i++) {
-        std::wstring full = dir + L"\\" + entries[i].name;
-        DeleteFileW(full.c_str());
+    for (size_t i = keep; i < entries.size(); ++i) {
+        std::error_code rmEc;
+        std::filesystem::remove(entries[i].path, rmEc);
     }
 }
 
@@ -400,23 +388,34 @@ void applyRuntimeMitigations() {
     // coexist with unsigned in-process tooling.
 }
 
-static
-
-    // The Run entry as stored, or empty when there is none.
-    std::string readRunEntry(HKEY key) {
-    DWORD type = 0, size = 0;
-    if (RegQueryValueExA(key, kRunValueName, nullptr, &type, nullptr, &size) != ERROR_SUCCESS ||
-        type != REG_SZ || size == 0) {
-        return "";
+static std::wstring readRunEntryW(HKEY key) {
+    DWORD size = 0;
+    if (RegGetValueW(key, nullptr, L"Satellite", RRF_RT_REG_SZ, nullptr, nullptr, &size) !=
+            ERROR_SUCCESS ||
+        size < sizeof(wchar_t)) {
+        return {};
     }
-    std::string existing;
-    existing.resize(size);
-    if (RegQueryValueExA(key, kRunValueName, nullptr, &type, reinterpret_cast<BYTE*>(&existing[0]),
-                         &size) != ERROR_SUCCESS) {
-        return "";
+    std::wstring existing(size / sizeof(wchar_t), L'\0');
+    if (RegGetValueW(key, nullptr, L"Satellite", RRF_RT_REG_SZ, nullptr, existing.data(), &size) !=
+        ERROR_SUCCESS) {
+        return {};
     }
-    while (!existing.empty() && existing.back() == '\0') existing.pop_back();
+    while (!existing.empty() && existing.back() == L'\0') existing.pop_back();
     return existing;
+}
+
+static std::wstring currentExePathW() {
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (n == 0) return {};
+        if (n < buf.size()) {
+            buf.resize(n);
+            return buf;
+        }
+        if (buf.size() >= 32768U) return {};
+        buf.resize(buf.size() * 2U);
+    }
 }
 
 // Never deletes (the user toggle does that); the write rule is
@@ -424,25 +423,30 @@ static
 void reconcileAutoStart() {
     if (!g_configStore->current()->autoStart) return;
 
-    char exe[MAX_PATH];
-    const DWORD len = GetModuleFileNameA(nullptr, exe, MAX_PATH);
-    if (len == 0 || len == MAX_PATH) return;
+    const std::wstring exeW = currentExePathW();
+    if (exeW.empty()) return;
 
     HKEY key = nullptr;
-    if (RegCreateKeyExA(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_QUERY_VALUE | KEY_SET_VALUE,
-                        nullptr, &key, nullptr) != ERROR_SUCCESS) {
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", 0,
+                        nullptr, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, &key,
+                        nullptr) != ERROR_SUCCESS) {
         return;
     }
 
-    const std::string existing = readRunEntry(key);
-    const std::string existingPath = stripQuotes(existing);
+    const std::wstring existingW = readRunEntryW(key);
+    const std::string existing = satellite::win::wideToUtf8(existingW);
+    const std::string exe = satellite::win::wideToUtf8(exeW);
+    const std::wstring existingPathW =
+        (existingW.size() >= 2 && existingW.front() == L'"' && existingW.back() == L'"')
+            ? existingW.substr(1, existingW.size() - 2)
+            : existingW;
     const bool existingTargetExists =
-        !existingPath.empty() &&
-        GetFileAttributesA(existingPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+        !existingPathW.empty() &&
+        GetFileAttributesW(existingPathW.c_str()) != INVALID_FILE_ATTRIBUTES;
     if (runEntryNeedsWrite(existing, exe, existingTargetExists)) {
-        const std::string quoted = std::string("\"") + exe + "\"";
-        RegSetValueExA(key, kRunValueName, 0, REG_SZ, reinterpret_cast<const BYTE*>(quoted.c_str()),
-                       static_cast<DWORD>(quoted.size() + 1));
+        const std::wstring quotedW = L"\"" + exeW + L"\"";
+        RegSetValueExW(key, L"Satellite", 0, REG_SZ, reinterpret_cast<const BYTE*>(quotedW.c_str()),
+                       static_cast<DWORD>((quotedW.size() + 1) * sizeof(wchar_t)));
     }
     RegCloseKey(key);
 }

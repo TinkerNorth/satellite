@@ -538,22 +538,13 @@ bool pakeSpake2PlusClientFinish(const std::string& pin, const std::string& chann
     return ok;
 }
 
-static int hexNibble(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
 bool hexDecode(const std::string& hex, uint8_t* out, size_t outLen) {
-    if (hex.size() != outLen * 2) return false;
-    for (size_t i = 0; i < outLen; i++) {
-        int hi = hexNibble(hex[i * 2]);
-        int lo = hexNibble(hex[i * 2 + 1]);
-        if (hi < 0 || lo < 0) return false;
-        out[i] = bits::fromNibbles(static_cast<uint8_t>(hi), static_cast<uint8_t>(lo));
-    }
-    return true;
+    if (hex.size() != outLen * 2U) return false;
+    if (outLen == 0U) return true;
+    size_t binLen = 0U;
+    const char* hexEnd = nullptr;
+    return sodium_hex2bin(out, outLen, hex.data(), hex.size(), nullptr, &binLen, &hexEnd) == 0 &&
+           binLen == outLen && hexEnd == hex.data() + hex.size();
 }
 
 bool sodiumInit() {

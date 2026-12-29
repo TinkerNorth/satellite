@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mdns {
@@ -97,8 +98,9 @@ bool parsePacket(const uint8_t* data, size_t len, Header& header, std::vector<Qu
 bool isKnownAnswerSuppressed(const std::vector<Answer>& knownAnswers, const std::string& recordName,
                              uint16_t recordType, uint32_t ourTtl);
 
-// True iff `question` is a PTR or ANY for `_satellite._udp.local.`. Case-folded.
-bool questionMatchesService(const Question& question);
+// True iff `question` is a PTR or ANY for `serviceType` (default `_satellite._udp.local.`).
+bool questionMatchesService(const Question& question,
+                            std::string_view serviceType = SERVICE_TYPE_DOMAIN);
 
 // Case-insensitive DNS-name compare (RFC 1035 §2.3.3); Bonjour/Avahi may
 // capitalise labels differently from us.
@@ -113,7 +115,22 @@ struct QueryMatch {
     bool wantUnicast = false;
 };
 QueryMatch classifyQuestions(const std::vector<Question>& questions,
-                             const std::string& instanceFqdn, const std::string& hostFqdn);
+                             const std::string& instanceFqdn, const std::string& hostFqdn,
+                             std::string_view serviceType = SERVICE_TYPE_DOMAIN);
+
+struct ExtraService {
+    std::string serviceType;
+    std::string instanceName;
+    std::string hostLabel;
+    uint16_t port = 0;
+    std::array<uint8_t, 4> ipv4{};
+    bool hasIpv4 = false;
+};
+
+void registerExtraService(ExtraService service);
+void clearExtraService(std::string_view serviceType);
+std::vector<ExtraService> snapshotExtraServices(uint64_t* outGeneration = nullptr);
+void setExtraServiceChangeCallback(void (*callback)()) noexcept;
 
 // Build a PTR + SRV + TXT (+ optional A) response for our service. Instance
 // label is `<instanceName>._satellite._udp.local.`; SRV target `<hostName>.local.`.
@@ -129,9 +146,10 @@ QueryMatch classifyQuestions(const std::vector<Question>& questions,
 struct ResponseInputs {
     std::string instanceName; // e.g. "satellite-laptop"
     std::string hostName;     // e.g. "laptop" (.local. appended internally)
-    uint16_t udpPort = 0;     // SRV target port (the dish UDP gamepad port)
-    uint16_t weight = 0;      // SRV weight (always 0, single replica)
-    uint16_t priority = 0;    // SRV priority (always 0)
+    std::string serviceType = SERVICE_TYPE_DOMAIN;
+    uint16_t udpPort = 0;  // SRV target port (the dish UDP gamepad port)
+    uint16_t weight = 0;   // SRV weight (always 0, single replica)
+    uint16_t priority = 0; // SRV priority (always 0)
     std::vector<std::pair<std::string, std::string>> txtPairs;
     const uint8_t* ipv4 = nullptr; // 4 bytes, network order; or nullptr
     bool goodbye = false;          // true: every RR carries TTL 0 (service retraction)

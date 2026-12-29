@@ -463,7 +463,7 @@ set(SATELLITE_WIN_SOURCES
 set(SATELLITE_MAC_SOURCES
     src/platform/macos/main.mm
     src/platform/macos/globals.cpp
-    src/platform/macos/config.cpp
+    src/platform/macos/config.mm
     src/platform/macos/login_item.mm
     src/platform/posix/config_posix.cpp
     src/platform/posix/file_log.cpp
@@ -812,6 +812,7 @@ elseif(APPLE)
     set_source_files_properties(
         src/platform/macos/main.mm
         src/platform/macos/login_item.mm
+        src/platform/macos/config.mm
         src/platform/macos/tray.mm
         src/platform/macos/updater_adapter.mm
         src/platform/macos/mac_clipboard_bridge.mm
@@ -1680,6 +1681,7 @@ elseif(WIN32)
     target_include_directories(satellite_test_win_screen PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     satellite_use_platform_headers(satellite_test_win_screen)
     satellite_link_win_picture(satellite_test_win_screen)
+    satellite_link_sodium(satellite_test_win_screen PUBLIC)
     satellite_test_warnings(satellite_test_win_screen)
     target_link_libraries(satellite_test_win_screen PUBLIC
         satellite_test_shared
@@ -1795,12 +1797,15 @@ satellite_add_pure_test(test_screen_pure_helpers tests/test_screen_pure_helpers.
 satellite_add_pure_test(test_screen_app_close_reliability tests/test_screen_app_close_reliability.cpp)
 satellite_add_pure_test(test_app_table tests/test_app_table.cpp)
 satellite_add_pure_test(test_steam_vdf tests/test_steam_vdf.cpp)
+satellite_link_sodium(test_steam_vdf)
 satellite_add_pure_test(test_library_index tests/test_library_index.cpp)
+satellite_link_sodium(test_library_index)
 target_link_libraries(test_library_index PRIVATE Threads::Threads)
 satellite_add_pure_test(test_library_index_lockstats tests/test_library_index.cpp
                         src/core/screen/library_index.cpp
                         ${SATELLITE_LAUNCHER_PARSER_SOURCES}
                         src/core/screen/app_table.cpp)
+satellite_link_sodium(test_library_index_lockstats)
 satellite_measure_locks(test_library_index_lockstats)
 target_link_libraries(test_library_index_lockstats PRIVATE Threads::Threads)
 satellite_add_pure_test(test_protocol7_steamos tests/test_protocol7_steamos.cpp)
@@ -2438,13 +2443,15 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     )
     if(APPLE)
         set(SATELLITE_ROUTE_TEST_PLATFORM_SOURCES
-            src/platform/macos/config.cpp
+            src/platform/macos/config.mm
             src/platform/posix/config_posix.cpp
             src/platform/macos/globals.cpp
             src/platform/posix/crypto_posix.cpp
             src/platform/macos/gamepad_backend.cpp
             src/platform/macos/mac_hid_gamepad_adapter.cpp
         )
+        set_source_files_properties(src/platform/macos/config.mm
+            PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
         set(SATELLITE_ROUTE_TEST_PLATFORM_DIR
             ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/macos)
     else()
@@ -2487,6 +2494,7 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             OpenSSL::Crypto
             Threads::Threads
             "-framework IOKit"
+            "-framework Foundation"
             "-framework CoreFoundation"
             "-framework CoreGraphics"
             "-framework ApplicationServices"
@@ -3372,6 +3380,7 @@ if(TARGET satellite)
     foreach(cast_test IN LISTS SATELLITE_CAST_TESTS)
         satellite_add_pure_test(${cast_test} tests/${cast_test}.cpp)
         satellite_use_platform_headers(${cast_test})
+        satellite_link_sodium(${cast_test})
     endforeach()
     target_sources(test_cast_host PRIVATE src/app/cast_host.cpp)
     # The screen's owner with this port, as test_screen_service has it with the others.
