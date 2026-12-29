@@ -217,6 +217,7 @@ set(SATELLITE_SCREEN_LANE_SOURCES
     src/net/screen_lanes.cpp
     src/net/screen_receiver.cpp
     src/net/screen_sender.cpp
+    src/net/cast_rtp_sender.cpp
     src/net/udp_media_socket.cpp
 )
 
@@ -236,6 +237,28 @@ set(SATELLITE_CAST_MEDIA_SOURCES
     src/net/srtp_session.cpp
 )
 
+set(SATELLITE_SCREEN_JSON_SOURCES
+    src/net/screen_json.cpp
+    src/net/screen_request_json.cpp
+    src/net/screen_client_json.cpp
+    src/net/screen_admin_json.cpp
+)
+set(SATELLITE_ROUTES_ADMIN_SOURCES
+    src/net/routes_admin.cpp
+    src/net/routes_admin_system.cpp
+    src/net/routes_admin_updates.cpp
+    src/net/routes_admin_pairing.cpp
+    src/net/routes_admin_screen.cpp
+    src/net/routes_admin_events.cpp
+)
+set(SATELLITE_ROUTES_CLIENT_SOURCES
+    src/net/routes_client.cpp
+    src/net/routes_client_pair.cpp
+    src/net/routes_client_sessions.cpp
+    src/net/routes_client_catalog.cpp
+    src/net/routes_client_screen.cpp
+)
+
 # Currently-shared infrastructure (to be ported to POSIX in Stage 3).
 set(SATELLITE_NET_SOURCES
     src/net/receiver.cpp
@@ -245,11 +268,11 @@ set(SATELLITE_NET_SOURCES
     src/net/inner_dispatch.cpp
     src/net/webserver.cpp
     src/net/routes_common.cpp
-    src/net/routes_admin.cpp
+    ${SATELLITE_ROUTES_ADMIN_SOURCES}
     src/net/event_stream.cpp
     src/net/admin_json.cpp
-    src/net/routes_client.cpp
-    src/net/screen_json.cpp
+    ${SATELLITE_ROUTES_CLIENT_SOURCES}
+    ${SATELLITE_SCREEN_JSON_SOURCES}
     src/net/tls.cpp
     src/net/machine_id.cpp
     src/net/pairing.cpp
@@ -2007,7 +2030,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         satellite_link_sodium(${service_test})
         target_link_libraries(${service_test} PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
     endforeach()
-    target_sources(test_screen_service PRIVATE src/app/tray_screen.cpp src/net/screen_json.cpp)
+    target_sources(test_screen_service PRIVATE src/app/tray_screen.cpp ${SATELLITE_SCREEN_JSON_SOURCES})
 
     if(WIN32)
         satellite_add_pure_test(test_win_d3d11_warp
@@ -2371,7 +2394,7 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         src/net/pairing_keys.cpp
         src/net/pairing_service.cpp
         src/net/local_iface.cpp
-        src/net/screen_json.cpp
+        ${SATELLITE_SCREEN_JSON_SOURCES}
     )
     if(APPLE)
         set(SATELLITE_ROUTE_TEST_PLATFORM_SOURCES
@@ -2479,11 +2502,11 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     endfunction()
 
     satellite_add_route_test(test_routes_client
-        src/net/routes_client.cpp tests/test_routes_client.cpp)
+        "${SATELLITE_ROUTES_CLIENT_SOURCES}" tests/test_routes_client.cpp)
     satellite_add_route_test(test_routes_admin
-        src/net/routes_admin.cpp tests/test_routes_admin.cpp)
+        "${SATELLITE_ROUTES_ADMIN_SOURCES}" tests/test_routes_admin.cpp)
     satellite_add_route_test(test_routes_screen
-        "src/net/routes_client.cpp;src/net/routes_admin.cpp" tests/test_routes_screen.cpp)
+        "${SATELLITE_ROUTES_CLIENT_SOURCES};${SATELLITE_ROUTES_ADMIN_SOURCES}" tests/test_routes_screen.cpp)
 endif()
 
 # Catalog builder + the locale completeness gate: WEB_LANG_DIR points the test
