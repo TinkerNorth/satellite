@@ -182,6 +182,13 @@ set(SATELLITE_SCREEN_CORE_SOURCES
 # tests (SATELLITE_BUILD_TESTS), so a test compiles them as it needs them.
 set(SATELLITE_SESSION_SOURCES
     src/core/session_service.cpp
+    src/core/session_service_topology.cpp
+    src/core/session_service_queries.cpp
+    src/core/session/serial_pool.cpp
+    src/core/session/topology_planner.cpp
+    src/core/session/backend_feedback_router.cpp
+    src/core/session/outbound_audio_router.cpp
+    src/core/session/hot_input_dispatcher.cpp
     src/core/pointer_worker.cpp
     src/core/mic_worker.cpp
 )
@@ -1412,6 +1419,17 @@ target_link_libraries(test_session_topology PRIVATE satellite_test_session_seams
 satellite_test_target(test_session_topology)
 target_link_libraries(test_session_topology PRIVATE Threads::Threads)
 add_test(NAME session_topology COMMAND test_session_topology)
+
+add_executable(test_session_collaborators
+    tests/test_session_collaborators.cpp
+)
+target_include_directories(test_session_collaborators PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_compile_definitions(test_session_collaborators PRIVATE SATELLITE_BUILD_TESTS)
+target_link_libraries(test_session_collaborators PRIVATE satellite_test_session_seams)
+satellite_test_target(test_session_collaborators)
+add_test(NAME session_collaborators COMMAND test_session_collaborators)
 
 # Exercises net/inner_dispatch.cpp: the per-message length guards that reject
 # truncated / oversized wire payloads before a decoder reads out of bounds.
