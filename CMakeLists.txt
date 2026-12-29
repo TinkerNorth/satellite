@@ -129,6 +129,15 @@ endif()
 # target (including pure-core tests) can include them.
 include_directories(SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/lib)
 
+# Pure launcher manifest / library parsers (backed by core/sha256.cpp).
+set(SATELLITE_LAUNCHER_PARSER_SOURCES
+    src/core/sha256.cpp
+    src/core/screen/parsers/vdf_parser.cpp
+    src/core/screen/parsers/playnite_parser.cpp
+    src/core/screen/parsers/heroic_parser.cpp
+    src/core/screen/parsers/store_manifests_parser.cpp
+)
+
 # The pure half of the PC's screen and sound.
 set(SATELLITE_SCREEN_CORE_SOURCES
     src/core/screen/audio_mix_matrix.cpp
@@ -156,7 +165,7 @@ set(SATELLITE_SCREEN_CORE_SOURCES
     src/core/screen/encode_budget.cpp
     src/core/screen/app_table.cpp
     src/core/screen/app_close_policy.cpp
-    src/core/screen/steam_vdf.cpp
+    ${SATELLITE_LAUNCHER_PARSER_SOURCES}
     src/core/screen/library_index.cpp
     src/core/screen/picture_link.cpp
     src/core/screen/stream_headers.cpp
@@ -305,6 +314,7 @@ set(SATELLITE_SCREEN_SERVICE_SOURCES
 set(SATELLITE_APP_SOURCES
     src/app/audio_settings.cpp
     src/app/cast_media_bridge.cpp
+    src/app/runtime_host.cpp
     src/app/screen_host.cpp
     ${SATELLITE_SCREEN_SERVICE_SOURCES}
     src/app/screen_settings.cpp
@@ -1782,7 +1792,7 @@ satellite_add_pure_test(test_library_index tests/test_library_index.cpp)
 target_link_libraries(test_library_index PRIVATE Threads::Threads)
 satellite_add_pure_test(test_library_index_lockstats tests/test_library_index.cpp
                         src/core/screen/library_index.cpp
-                        src/core/screen/steam_vdf.cpp
+                        ${SATELLITE_LAUNCHER_PARSER_SOURCES}
                         src/core/screen/app_table.cpp)
 satellite_measure_locks(test_library_index_lockstats)
 target_link_libraries(test_library_index_lockstats PRIVATE Threads::Threads)
