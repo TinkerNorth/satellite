@@ -5,6 +5,7 @@
 #include "app/supervisor_host.h"
 #include "net/screen_lane.h"
 
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <exception>
@@ -94,13 +95,16 @@ class FakeTopologyPort final : public IDisplayTopologyPort {
     bool recoverFromDirtyJournalOnStartup(std::string&) override { return true; }
     void setVirtualFramesDelivered(uint64_t frames) noexcept override {
         lastVirtualFramesDelivered = frames;
-        framesHistory.push_back(frames);
+        if (framesHistoryCount < framesHistory.size()) {
+            framesHistory[framesHistoryCount++] = frames;
+        }
     }
 
     std::vector<std::string>& events;
     bool blanked = true;
     uint64_t lastVirtualFramesDelivered = 0ULL;
-    std::vector<uint64_t> framesHistory;
+    std::array<uint64_t, 64> framesHistory{};
+    size_t framesHistoryCount = 0U;
 };
 
 class FakeVddPool final : public IVirtualDisplayPool {
