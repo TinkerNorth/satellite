@@ -4,13 +4,12 @@
 #include "config.h"
 #include "update_helper_script.h"
 #include "core/github_release.h"
-#include "core/hex.h"
 #include "core/linux_upgrade_commands.h"
 #include "core/package_format.h"
 #include "core/version.h"
+#include "net/sha256_util.h"
 
 #include <curl/curl.h>
-#include <sodium.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -278,27 +277,7 @@ std::string fetchAssetDigest(const GitHubRelease& rel, const std::string& assetN
 }
 
 bool sha256OfFile(const std::string& path, std::string& hexOut, std::string& err) {
-    FILE* f = std::fopen(path.c_str(), "rb");
-    if (f == nullptr) {
-        err = "Cannot open file for hashing";
-        return false;
-    }
-    crypto_hash_sha256_state st;
-    crypto_hash_sha256_init(&st);
-    unsigned char buf[64 * 1024];
-    size_t n = 0;
-    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) { crypto_hash_sha256_update(&st, buf, n); }
-    // fread stops at a read error as it does at the end; a hash of part of the
-    // file is no hash of it.
-    const bool readFailed = std::ferror(f) != 0;
-    if (std::fclose(f) != 0 || readFailed) {
-        err = "Cannot read file for hashing";
-        return false;
-    }
-    unsigned char digest[crypto_hash_sha256_BYTES];
-    crypto_hash_sha256_final(&st, digest);
-    hexOut = hexEncode(digest, sizeof(digest));
-    return true;
+    return satellite::net::sha256OfFile(std::filesystem::path(path), hexOut, err);
 }
 
 } // namespace

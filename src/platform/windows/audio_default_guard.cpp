@@ -2,14 +2,14 @@
 
 #include "audio_default_guard.h"
 
+#include "core/ascii_util.h"
+
 namespace satellite {
 namespace audioguard {
 
 namespace {
 
 bool isTrimmable(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\0'; }
-
-char lowerAscii(char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; }
 
 } // namespace
 
@@ -30,11 +30,7 @@ std::string normalizeDeviceId(const std::string& id) {
     size_t end = id.size();
     while (begin < end && isTrimmable(id[begin])) ++begin;
     while (end > begin && isTrimmable(id[end - 1])) --end;
-
-    std::string out;
-    out.reserve(end - begin);
-    for (size_t i = begin; i < end; ++i) out.push_back(lowerAscii(id[i]));
-    return out;
+    return asciiToLower(std::string_view(id).substr(begin, end - begin));
 }
 
 bool deviceIdsEqual(const std::string& a, const std::string& b) {

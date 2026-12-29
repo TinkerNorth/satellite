@@ -3,7 +3,7 @@
 // up to Google's authorities: what no certificate made in a test can show.
 #include "cast_test_chain.h"
 
-#include "core/base64.h"
+#include "net/base64_util.h"
 #include "net/cast_certificates.h"
 #include "net/cast_device_auth.h"
 #include "test_util.h"

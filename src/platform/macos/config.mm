@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#if !__has_feature(objc_arc)
+#error "compile the Objective-C++ sources with -fobjc-arc"
+#endif
+
 #include "config.h"
 
 #include "config_posix.h"
+#include "net/atomic_file.h"
 #ifndef SATELLITE_BUILD_TESTS
 #include "login_item.h"
 #endif
+
+#import <Foundation/Foundation.h>
 
 #include <fcntl.h>
 #include <mach-o/dyld.h>
@@ -17,14 +24,15 @@
 #include <cerrno>
 #include <climits>
 #include <cstring>
+#include <filesystem>
+#include <string_view>
 
 extern char** environ;
 
 static std::string appSupportDir() {
     std::string dir = homeDir() + "/Library/Application Support/satellite";
-    mkdir((homeDir() + "/Library").c_str(), 0755);
-    mkdir((homeDir() + "/Library/Application Support").c_str(), 0755);
-    mkdir(dir.c_str(), 0755);
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
     return dir;
 }
 
@@ -34,40 +42,34 @@ std::string configPath() {
     return appSupportDir() + "/config.json";
 }
 
-static std::string xmlEscape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        switch (c) {
-        case '&':
-            out += "&amp;";
-            break;
-        case '<':
-            out += "&lt;";
-            break;
-        case '>':
-            out += "&gt;";
-            break;
-        case '"':
-            out += "&quot;";
-            break;
-        case '\'':
-            out += "&apos;";
-            break;
-        default:
-            out += c;
-        }
-    }
-    return out;
-}
-
 static std::string launchAgentPath() {
     std::string dir = homeDir() + "/Library/LaunchAgents";
-    // Create each level like appSupportDir() does: ~/Library always exists on
-    // a real profile, but a redirected $HOME (tests) starts empty.
-    mkdir((homeDir() + "/Library").c_str(), 0755);
-    mkdir(dir.c_str(), 0755);
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
     return dir + "/com.tinkernorth.satellite.plist";
+}
+
+static std::string buildLaunchAgentPlistXml(const std::string& exe) {
+    @autoreleasepool {
+        NSString* nsExe = [[NSString alloc] initWithBytes:exe.data()
+                                                   length:exe.size()
+                                                 encoding:NSUTF8StringEncoding];
+        if (nsExe == nil) return {};
+        NSDictionary* plist = @{
+            @"Label" : @"com.tinkernorth.satellite",
+            @"ProgramArguments" : @[ nsExe ],
+            @"RunAtLoad" : @YES,
+            @"KeepAlive" : @NO,
+        };
+        NSError* error = nil;
+        NSData* data =
+            [NSPropertyListSerialization dataWithPropertyList:plist
+                                                       format:NSPropertyListXMLFormat_v1_0
+                                                      options:0
+                                                        error:&error];
+        if (data == nil || error != nil) return {};
+        return {static_cast<const char*>(data.bytes), data.length};
+    }
 }
 
 // Registers/unregisters the LaunchAgent with the user's launchd. Elided from
@@ -151,24 +153,8 @@ void setAutoStart(bool enable) {
         return;
     }
     if (enable) {
-        std::string exe = getExeDir() + "/satellite";
-        std::ofstream f(plist);
-        if (!f.is_open()) return;
-        f << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-          << "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
-          << "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-          << "<plist version=\"1.0\">\n"
-          << "<dict>\n"
-          << "  <key>Label</key><string>com.tinkernorth.satellite</string>\n"
-          << "  <key>ProgramArguments</key>\n"
-          << "  <array>\n"
-          << "    <string>" << xmlEscape(exe) << "</string>\n"
-          << "  </array>\n"
-          << "  <key>RunAtLoad</key><true/>\n"
-          << "  <key>KeepAlive</key><false/>\n"
-          << "</dict>\n"
-          << "</plist>\n";
-        f.close();
+        const std::string xml = buildLaunchAgentPlistXml(getExeDir() + "/satellite");
+        if (xml.empty() || !satellite::atomicWriteFilePath(plist, xml, /*ownerOnly=*/false)) return;
         launchctlSetLoaded(true, plist);
     } else {
         launchctlSetLoaded(false, plist);

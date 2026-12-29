@@ -2,30 +2,24 @@
 
 #include "gamestream/gs_trust_store.h"
 
+#include "core/file_util.h"
 #include "core/json.h"
+#include "net/atomic_file.h"
 #include "net/openssl_handles.h"
+#include "net/sha256_util.h"
+#include "net/x509_self_signed.h"
 
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
-#include <openssl/sha.h>
 #include <openssl/x509.h>
+#include <sodium.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <mutex>
-
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#else
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
 
 namespace satellite::gamestream {
 namespace {
@@ -57,75 +51,13 @@ std::string bioToString(BIO* bio) {
     return {ptr, static_cast<size_t>(len)};
 }
 
-std::string readFileText(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in.good()) { return {}; }
-    return {(std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()};
-}
+std::string readFileText(const std::filesystem::path& path) { return readFileString(path); }
 
 bool writeFileAtomic(const std::filesystem::path& path, std::string_view content,
                      bool ownerOnlyMode) {
     std::error_code ec;
     if (path.has_parent_path()) { std::filesystem::create_directories(path.parent_path(), ec); }
-    const std::filesystem::path tmp = path.string() + ".tmp";
-#ifdef _WIN32
-    (void)ownerOnlyMode;
-    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-    if (!out.good()) { return false; }
-    out.write(content.data(), static_cast<std::streamsize>(content.size()));
-    out.flush();
-    if (!out.good()) { return false; }
-    out.close();
-    if (::MoveFileExW(tmp.c_str(), path.c_str(),
-                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
-        std::filesystem::remove(tmp, ec);
-        return false;
-    }
-    return true;
-#else
-    const mode_t mode = ownerOnlyMode ? 0600 : 0644;
-    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, mode);
-    if (fd < 0) { return false; }
-    size_t written = 0;
-    while (written < content.size()) {
-        const ssize_t n = ::write(fd, content.data() + written, content.size() - written);
-        if (n <= 0) {
-            ::close(fd);
-            std::filesystem::remove(tmp, ec);
-            return false;
-        }
-        written += static_cast<size_t>(n);
-    }
-    ::fchmod(fd, mode);
-    if (::close(fd) != 0) {
-        std::filesystem::remove(tmp, ec);
-        return false;
-    }
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) {
-        std::filesystem::remove(tmp, ec);
-        return false;
-    }
-    return true;
-#endif
-}
-
-std::string toHexImpl(std::span<const uint8_t> data, const char* digits) {
-    std::string out;
-    out.resize(data.size() * 2U);
-    for (size_t i = 0; i < data.size(); ++i) {
-        const unsigned byte = data[i];
-        out[i * 2U] = digits[(byte >> 4U) & 0x0FU];
-        out[(i * 2U) + 1U] = digits[byte & 0x0FU];
-    }
-    return out;
-}
-
-int hexNibble(char c) noexcept {
-    if (c >= '0' && c <= '9') { return c - '0'; }
-    if (c >= 'a' && c <= 'f') { return 10 + (c - 'a'); }
-    if (c >= 'A' && c <= 'F') { return 10 + (c - 'A'); }
-    return -1;
+    return atomicWriteFilePath(path, content, ownerOnlyMode);
 }
 
 int64_t nowUnixSeconds() {
@@ -136,67 +68,51 @@ int64_t nowUnixSeconds() {
 
 } // namespace
 
-std::string toHexUpper(std::span<const uint8_t> data) {
-    return toHexImpl(data, "0123456789ABCDEF");
+std::string toHexLower(std::span<const uint8_t> data) {
+    if (data.empty()) return {};
+    std::string out(data.size() * 2U + 1U, '\0');
+    sodium_bin2hex(out.data(), out.size(), data.data(), data.size());
+    out.pop_back();
+    return out;
 }
 
-std::string toHexLower(std::span<const uint8_t> data) {
-    return toHexImpl(data, "0123456789abcdef");
+std::string toHexUpper(std::span<const uint8_t> data) {
+    std::string out = toHexLower(data);
+    for (char& c : out) {
+        if (c >= 'a' && c <= 'f') c = static_cast<char>(c - 'a' + 'A');
+    }
+    return out;
 }
 
 std::optional<std::vector<uint8_t>> fromHex(std::string_view hex) {
     if ((hex.size() & 1U) != 0U) { return std::nullopt; }
     std::vector<uint8_t> out(hex.size() / 2U);
-    for (size_t i = 0; i < out.size(); ++i) {
-        const int hi = hexNibble(hex[i * 2U]);
-        const int lo = hexNibble(hex[(i * 2U) + 1U]);
-        if (hi < 0 || lo < 0) { return std::nullopt; }
-        out[i] =
-            static_cast<uint8_t>((static_cast<unsigned>(hi) << 4U) | static_cast<unsigned>(lo));
+    if (out.empty()) { return out; }
+    size_t binLen = 0U;
+    const char* hexEnd = nullptr;
+    if (sodium_hex2bin(out.data(), out.size(), hex.data(), hex.size(), nullptr, &binLen, &hexEnd) !=
+            0 ||
+        binLen != out.size() || hexEnd != hex.data() + hex.size()) {
+        return std::nullopt;
     }
     return out;
 }
 
 std::array<uint8_t, 32> sha256Bytes(std::span<const uint8_t> data) {
-    std::array<uint8_t, 32> digest{};
-    unsigned int outLen = 0;
-    EVP_Digest(data.data(), data.size(), digest.data(), &outLen, EVP_sha256(), nullptr);
-    return digest;
+    return net::sha256Bytes(data);
 }
 
 std::optional<ServerIdentityPem> generateSelfSignedRsa2048(std::string_view commonName) {
-    KeyHandle pkey(EVP_RSA_gen(2048));
-    if (!pkey) { return std::nullopt; }
-
-    X509Handle x509(X509_new());
-    if (!x509) { return std::nullopt; }
-
-    ASN1_INTEGER_set(X509_get_serialNumber(x509.get()), 1);
-    X509_set_version(x509.get(), 2);
-    X509_gmtime_adj(X509_getm_notBefore(x509.get()), 0);
-    X509_gmtime_adj(X509_getm_notAfter(x509.get()), 60L * 60 * 24 * 3650);
-    if (X509_set_pubkey(x509.get(), pkey.get()) != 1) { return std::nullopt; }
-
-    X509NameHandle name(X509_NAME_new());
-    if (!name) { return std::nullopt; }
-    const std::string cn = commonName.empty() ? "Satellite-GameStream" : std::string(commonName);
-    if (X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC,
-                                   reinterpret_cast<const unsigned char*>(cn.c_str()), -1, -1,
-                                   0) != 1) {
-        return std::nullopt;
-    }
-    if (X509_set_subject_name(x509.get(), name.get()) != 1 ||
-        X509_set_issuer_name(x509.get(), name.get()) != 1) {
-        return std::nullopt;
-    }
-    if (X509_sign(x509.get(), pkey.get(), EVP_sha256()) == 0) { return std::nullopt; }
+    const std::string_view cn = commonName.empty() ? "Satellite-GameStream" : commonName;
+    auto generated = net::generateSelfSignedX509(net::SelfSignedKeyKind::Rsa2048, cn, 3650L);
+    if (!generated) { return std::nullopt; }
 
     BioHandle certBio(BIO_new(BIO_s_mem()));
     BioHandle keyBio(BIO_new(BIO_s_mem()));
     if (!certBio || !keyBio) { return std::nullopt; }
-    if (PEM_write_bio_X509(certBio.get(), x509.get()) != 1) { return std::nullopt; }
-    if (PEM_write_bio_PrivateKey(keyBio.get(), pkey.get(), nullptr, nullptr, 0, nullptr, nullptr) !=
-        1) {
+    if (PEM_write_bio_X509(certBio.get(), generated->cert.get()) != 1) { return std::nullopt; }
+    if (PEM_write_bio_PrivateKey(keyBio.get(), generated->key.get(), nullptr, nullptr, 0, nullptr,
+                                 nullptr) != 1) {
         return std::nullopt;
     }
 
@@ -375,11 +291,12 @@ bool GameStreamTrustStore::loadLocked() {
 
     const std::string text = readFileText(path);
     if (text.empty()) { return true; }
+    Json root;
+    if (!jsonParse(text, root) || !root.is_object() || !root.contains("clients") ||
+        !root["clients"].is_array()) {
+        return false;
+    }
     try {
-        const auto root = nlohmann::json::parse(text);
-        if (!root.is_object() || !root.contains("clients") || !root["clients"].is_array()) {
-            return false;
-        }
         std::vector<PairedClient> loaded;
         for (const auto& entry : root["clients"]) {
             if (!entry.is_object()) { continue; }

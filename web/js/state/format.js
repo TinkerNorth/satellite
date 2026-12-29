@@ -52,22 +52,65 @@ export function screenSize(size) {
   return size.width + ' × ' + size.height;
 }
 
-const SAFE_RICH_URL_PREFIX = 'https://github.com/TinkerNorth/';
+function isSafeRichUrl(href) {
+  try {
+    const u = new URL(href);
+    return u.protocol === 'https:' && u.hostname === 'github.com' &&
+      u.pathname.startsWith('/TinkerNorth/');
+  } catch (e) {
+    return false;
+  }
+}
+
+function decodeRichEntities(s) {
+  return s
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&');
+}
 
 // Allowlisted token parser for Support page strings: accepts ONLY <strong>
 // and https://github.com/TinkerNorth/* <a> links; everything else stays text.
 export function parseSafeRichText(raw) {
   const input = String(raw || '');
+  if (!input) return [];
+  if (typeof DOMParser === 'function') {
+    const doc = new DOMParser().parseFromString('<body>' + input, 'text/html');
+    const tokens = [];
+    for (const node of doc.body.childNodes) {
+      if (node.nodeType === 3) {
+        if (node.nodeValue) tokens.push({ type: 'text', text: node.nodeValue });
+      } else if (node.nodeType === 1) {
+        if (node.tagName === 'STRONG') {
+          tokens.push({ type: 'strong', text: node.textContent || '' });
+        } else if (node.tagName === 'A') {
+          const href = node.getAttribute('href') || '';
+          if (isSafeRichUrl(href)) {
+            tokens.push({ type: 'link', href, text: node.textContent || '' });
+          } else {
+            tokens.push({ type: 'text', text: node.outerHTML || node.textContent || '' });
+          }
+        } else {
+          tokens.push({ type: 'text', text: node.outerHTML || node.textContent || '' });
+        }
+      }
+    }
+    return tokens;
+  }
   const tokens = [];
-  const pattern = /<strong>([^<]*)<\/strong>|<a\s+href="(https:\/\/github\.com\/TinkerNorth\/[A-Za-z0-9._/-]+)"(?:\s+(?:rel="noopener noreferrer"|target="_blank"))*\s*>([^<]*)<\/a>/g;
+  const pattern = /<strong>([^<]*)<\/strong>|<a\s+[^>]*href="([^"]*)"[^>]*>([^<]*)<\/a>/g;
   let last = 0;
   let m;
   while ((m = pattern.exec(input)) !== null) {
     if (m.index > last) tokens.push({ type: 'text', text: input.slice(last, m.index) });
     if (m[1] !== undefined) {
-      tokens.push({ type: 'strong', text: m[1] });
-    } else if (m[2] && m[2].startsWith(SAFE_RICH_URL_PREFIX)) {
-      tokens.push({ type: 'link', href: m[2], text: m[3] || '' });
+      tokens.push({ type: 'strong', text: decodeRichEntities(m[1]) });
+    } else if (isSafeRichUrl(m[2])) {
+      tokens.push({ type: 'link', href: m[2], text: decodeRichEntities(m[3] || '') });
+    } else {
+      tokens.push({ type: 'text', text: m[0] });
     }
     last = pattern.lastIndex;
   }

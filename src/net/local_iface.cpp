@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "local_iface.h"
 
+#include "core/ascii_util.h"
 #include "net/net_compat.h"
 
 #include <algorithm>
@@ -38,13 +39,7 @@ extern char** environ;
 #endif
 #endif
 
-static std::string toLowerAscii(const std::string& s) {
-    std::string r = s;
-    for (char& c : r) {
-        if (c >= 'A' && c <= 'Z') { c = static_cast<char>(c - 'A' + 'a'); }
-    }
-    return r;
-}
+static std::string toLowerAscii(const std::string& s) { return satellite::asciiToLower(s); }
 
 static std::string formatMacBytes(const uint8_t bytes[6]) {
     bool allZero = true;

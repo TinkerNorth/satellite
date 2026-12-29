@@ -376,6 +376,12 @@ static void test_resolveLocale_malformedHeaders() {
     EXPECT_EQ(resolveCatalogLocale("   "), std::string("en"));
     // Garbage q-value parses as 0 but the tag itself still matches.
     EXPECT_EQ(resolveCatalogLocale("de;q=notanumber"), std::string("de"));
+    // RFC 9110: explicit q=0 excludes the tag; NaN/malformed q never breaks sort; non-q params
+    // ignored.
+    EXPECT_EQ(resolveCatalogLocale("fr;q=0, de;q=0.8"), std::string("de"));
+    EXPECT_EQ(resolveCatalogLocale("fr;q=0"), std::string("en"));
+    EXPECT_EQ(resolveCatalogLocale("fr;q=nan, de;q=0.5"), std::string("de"));
+    EXPECT_EQ(resolveCatalogLocale("de;fooq=0.1, fr;q=0.5"), std::string("de"));
     // Whitespace-padded tags are trimmed; q ordering still applies.
     EXPECT_EQ(resolveCatalogLocale("  de-DE  ;  q=0.9  ,fr"), std::string("fr"));
 }

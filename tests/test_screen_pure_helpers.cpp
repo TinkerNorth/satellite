@@ -145,6 +145,9 @@ void testCastMetaChannelCodec() {
     }
     CHECK(!satellite::cast::handleCastMetaInboundPing("not json", 1005ULL).has_value());
     CHECK(!satellite::cast::handleCastMetaInboundPing(R"({"t":"other"})", 1005ULL).has_value());
+    // Depth-guard check: deeply nested (> JSON_MAX_DEPTH) payload is rejected safely.
+    const std::string deep = std::string(40U, '[') + std::string(40U, ']');
+    CHECK(!satellite::cast::handleCastMetaInboundPing(deep, 1005ULL).has_value());
 
     const std::string timing = satellite::cast::encodeCastMetaFrameTiming(12345ULL, 90000U);
     CHECK(timing.find("\"frame\"") != std::string::npos);

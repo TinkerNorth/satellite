@@ -180,7 +180,7 @@ inline JsonOut audioCountsJson(const AudioStreamCounts& audio) {
     return j;
 }
 
-inline std::string buildDebugJson(const StatusFields& f) {
+inline JsonOut buildDebugJsonObj(const StatusFields& f) {
     JsonOut j;
     j["listening"] = f.listening;
     j["packets"] = f.packets;
@@ -219,8 +219,10 @@ inline std::string buildDebugJson(const StatusFields& f) {
 
     j["sessionsReaped"] = f.sessionsReaped;
     j["screen"] = f.screen;
-    return jsonDump(j);
+    return j;
 }
+
+inline std::string buildDebugJson(const StatusFields& f) { return jsonDump(buildDebugJsonObj(f)); }
 
 // The dashboard's sender label: "none" until a packet has arrived, then the
 // dotted quad of the last one.

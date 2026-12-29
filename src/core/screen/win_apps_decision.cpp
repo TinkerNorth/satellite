@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "core/screen/win_apps_decision.h"
 
+#include "core/ascii_util.h"
 #include "core/bits.h"
+#include "core/json.h"
 
 #include <algorithm>
 #include <cctype>
@@ -10,57 +12,9 @@ namespace satellite::screen {
 
 namespace {
 
-constexpr char asciiLower(char c) noexcept {
-    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-}
+constexpr char asciiLower(char c) noexcept { return satellite::asciiLowerChar(c); }
 
 constexpr bool isPathSlash(char c) noexcept { return c == '\\' || c == '/'; }
-
-bool hexValue(char c, uint32_t& out) noexcept {
-    if (c >= '0' && c <= '9') {
-        out = static_cast<uint32_t>(c - '0');
-        return true;
-    }
-    if (c >= 'a' && c <= 'f') {
-        out = static_cast<uint32_t>(c - 'a' + 10);
-        return true;
-    }
-    if (c >= 'A' && c <= 'F') {
-        out = static_cast<uint32_t>(c - 'A' + 10);
-        return true;
-    }
-    return false;
-}
-
-bool parseHex4(std::string_view s, size_t pos, uint32_t& out) noexcept {
-    if (pos + 4 > s.size()) return false;
-    uint32_t value = 0;
-    for (size_t i = 0; i < 4; ++i) {
-        uint32_t digit = 0;
-        if (!hexValue(s[pos + i], digit)) return false;
-        value = (value << 4U) | digit;
-    }
-    out = value;
-    return true;
-}
-
-void appendUtf8(std::string& out, uint32_t codePoint) {
-    if (codePoint <= 0x7FU) {
-        out.push_back(static_cast<char>(codePoint));
-    } else if (codePoint <= 0x7FFU) {
-        out.push_back(static_cast<char>(0xC0U | ((codePoint >> 6U) & 0x1FU)));
-        out.push_back(static_cast<char>(0x80U | (codePoint & 0x3FU)));
-    } else if (codePoint <= 0xFFFFU) {
-        out.push_back(static_cast<char>(0xE0U | ((codePoint >> 12U) & 0x0FU)));
-        out.push_back(static_cast<char>(0x80U | ((codePoint >> 6U) & 0x3FU)));
-        out.push_back(static_cast<char>(0x80U | (codePoint & 0x3FU)));
-    } else if (codePoint <= 0x10FFFFU) {
-        out.push_back(static_cast<char>(0xF0U | ((codePoint >> 18U) & 0x07U)));
-        out.push_back(static_cast<char>(0x80U | ((codePoint >> 12U) & 0x3FU)));
-        out.push_back(static_cast<char>(0x80U | ((codePoint >> 6U) & 0x3FU)));
-        out.push_back(static_cast<char>(0x80U | (codePoint & 0x3FU)));
-    }
-}
 
 bool isWhitespace(char c) noexcept { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
 
@@ -320,77 +274,39 @@ std::optional<std::string> parseSteamBigPictureTitle(std::string_view localizati
     if (pos >= localizationContent.size() || localizationContent[pos] != '"') return std::nullopt;
     ++pos;
 
-    std::string out;
+    // Normalize webpack single-quoted JS JSON escapes (e.g. \\uXXXX, \\") into
+    // a standard JSON string literal and delegate UTF-16/surrogate decoding to nlohmann::json.
+    std::string token = "\"";
     while (pos < localizationContent.size()) {
         const char ch = localizationContent[pos++];
         if (ch == '"') {
-            return out.empty() ? std::nullopt : std::optional<std::string>(std::move(out));
+            token.push_back('"');
+            Json parsed;
+            if (!jsonParse(token, parsed) || !parsed.is_string()) return std::nullopt;
+            std::string decoded = parsed.get<std::string>();
+            return decoded.empty() ? std::nullopt : std::optional<std::string>(std::move(decoded));
         }
         if (ch != '\\') {
-            out.push_back(ch);
+            token.push_back(ch);
             continue;
         }
         if (pos >= localizationContent.size()) return std::nullopt;
-        char esc = localizationContent[pos++];
-        // Webpack bundles wrap JSON inside single-quoted JS strings, so JSON
-        // escapes appear double-backslashed (e.g. \\uXXXX or \\").
+        const char esc = localizationContent[pos++];
         if (esc == '\\' && pos < localizationContent.size()) {
             const char next = localizationContent[pos];
             if (next == 'u' || next == '"' || next == '/' || next == 'n' || next == 'r' ||
                 next == 't') {
-                esc = localizationContent[pos++];
-            } else {
-                out.push_back('\\');
+                token.push_back('\\');
+                token.push_back(localizationContent[pos++]);
                 continue;
             }
         }
-        switch (esc) {
-        case '"':
-        case '\'':
-        case '\\':
-        case '/':
-            out.push_back(esc);
-            break;
-        case 'n':
-            out.push_back('\n');
-            break;
-        case 'r':
-            out.push_back('\r');
-            break;
-        case 't':
-            out.push_back('\t');
-            break;
-        case 'u': {
-            uint32_t unit = 0;
-            if (!parseHex4(localizationContent, pos, unit)) return std::nullopt;
-            pos += 4;
-            if (unit >= 0xD800U && unit <= 0xDBFFU) {
-                // High surrogate: consume trailing \uXXXX (or \\uXXXX) low surrogate.
-                size_t lowStart = pos;
-                if (lowStart + 1 < localizationContent.size() &&
-                    localizationContent[lowStart] == '\\' &&
-                    localizationContent[lowStart + 1] == '\\') {
-                    ++lowStart;
-                }
-                uint32_t low = 0;
-                if (lowStart + 6 <= localizationContent.size() &&
-                    localizationContent[lowStart] == '\\' &&
-                    localizationContent[lowStart + 1] == 'u' &&
-                    parseHex4(localizationContent, lowStart + 2, low) && low >= 0xDC00U &&
-                    low <= 0xDFFFU) {
-                    const uint32_t cp = 0x10000U + (((unit - 0xD800U) << 10U) | (low - 0xDC00U));
-                    appendUtf8(out, cp);
-                    pos = lowStart + 6;
-                    break;
-                }
-            }
-            appendUtf8(out, unit);
-            break;
+        if (esc == '\'') {
+            token.push_back('\'');
+            continue;
         }
-        default:
-            out.push_back(esc);
-            break;
-        }
+        token.push_back('\\');
+        token.push_back(esc);
     }
     return std::nullopt;
 }

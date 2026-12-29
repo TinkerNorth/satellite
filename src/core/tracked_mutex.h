@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <string>
 #include <utility>
 #include <vector>
@@ -209,7 +210,13 @@ inline void bump(std::atomic<uint64_t>& counter, uint64_t amount = 1) {
 class NamingGuard {
   public:
     NamingGuard() {
-        while (registry.naming.exchange(true, std::memory_order_acquire)) {}
+        int spins = 0;
+        while (registry.naming.exchange(true, std::memory_order_acquire)) {
+            if (++spins >= 64) {
+                spins = 0;
+                std::this_thread::yield();
+            }
+        }
     }
     ~NamingGuard() { registry.naming.store(false, std::memory_order_release); }
     NamingGuard(const NamingGuard&) = delete;

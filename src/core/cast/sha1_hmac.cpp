@@ -2,30 +2,13 @@
 #include "core/cast/sha1_hmac.h"
 
 #include "core/bits.h"
+#include "core/crc32.h"
 
 #include <algorithm>
 #include <bit>
 #include <cstring>
 
 namespace satellite::cast {
-
-namespace {
-
-constexpr uint32_t CRC32_POLY = 0xEDB88320U;
-
-constexpr std::array<uint32_t, 256> CRC32_TABLE = []() constexpr noexcept {
-    std::array<uint32_t, 256> table{};
-    for (uint32_t i = 0; i < 256U; ++i) {
-        uint32_t c = i;
-        for (int bit = 0; bit < 8; ++bit) {
-            c = (c & 1U) != 0U ? (CRC32_POLY ^ (c >> 1U)) : (c >> 1U);
-        }
-        table[i] = c;
-    }
-    return table;
-}();
-
-} // namespace
 
 void Sha1::compress(const uint8_t block[SHA1_BLOCK_BYTES]) noexcept {
     std::array<uint32_t, 80> w{};
@@ -155,18 +138,18 @@ Sha1Digest hmacSha1(std::span<const uint8_t> key, std::span<const uint8_t> data)
 
 bool constantTimeEqual(std::span<const uint8_t> a, std::span<const uint8_t> b) noexcept {
     if (a.size() != b.size()) return false;
-    uint32_t diff = 0;
-    for (size_t i = 0; i < a.size(); ++i) { diff |= bits::u32(a[i]) ^ bits::u32(b[i]); }
-    return diff == 0U;
+    volatile uint32_t diff = 0U;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const uint32_t x = bits::u32(a[i]) ^ bits::u32(b[i]);
+        diff = diff | x;
+    }
+    uint32_t result = diff;
+#if defined(__GNUC__) || defined(__clang__)
+    asm volatile("" : "+r"(result));
+#endif
+    return result == 0U;
 }
 
-uint32_t crc32(std::span<const uint8_t> data) noexcept {
-    uint32_t crc = 0xFFFFFFFFU;
-    for (const uint8_t byte : data) {
-        const uint32_t index = (crc ^ bits::u32(byte)) & 0xFFU;
-        crc = CRC32_TABLE[index] ^ (crc >> 8U);
-    }
-    return crc ^ 0xFFFFFFFFU;
-}
+uint32_t crc32(std::span<const uint8_t> data) noexcept { return crc32Ieee(data); }
 
 } // namespace satellite::cast

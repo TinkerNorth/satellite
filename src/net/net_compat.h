@@ -153,3 +153,10 @@ inline bool netGetHostname(char* buf, std::size_t len) {
     return ::gethostname(buf, len) == 0;
 #endif
 }
+
+// Parse dotted-quad IPv4 into network-byte-order uint32 via ::inet_pton; 0 on invalid input.
+inline uint32_t netParseIPv4Nbo(const char* text) noexcept {
+    if (text == nullptr || text[0] == '\0') return 0U;
+    in_addr addr{};
+    return ::inet_pton(AF_INET, text, &addr) == 1 ? static_cast<uint32_t>(addr.s_addr) : 0U;
+}

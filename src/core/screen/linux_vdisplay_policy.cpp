@@ -1,30 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "core/screen/linux_vdisplay_policy.h"
 
+#include "core/ascii_util.h"
 #include "core/screen/vdisplay_mode_policy.h"
 
 namespace satellite::screen {
 
 namespace {
 
-char lowerAscii(char c) noexcept {
-    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-}
-
 bool containsCi(std::string_view haystack, std::string_view needle) noexcept {
-    if (needle.empty()) return true;
-    if (needle.size() > haystack.size()) return false;
-    for (size_t i = 0U; i + needle.size() <= haystack.size(); ++i) {
-        bool eq = true;
-        for (size_t j = 0U; j < needle.size(); ++j) {
-            if (lowerAscii(haystack[i + j]) != lowerAscii(needle[j])) {
-                eq = false;
-                break;
-            }
-        }
-        if (eq) return true;
-    }
-    return false;
+    return needle.empty() || asciiContainsCi(haystack, needle);
 }
 
 } // namespace

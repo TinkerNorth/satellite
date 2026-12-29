@@ -9,6 +9,7 @@
 #pragma once
 
 #include "core/catalog.h"
+#include "core/json.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -195,6 +196,8 @@ bool backendCanCarryAudio(const BackendDescriptor& d);
 // `mic`/`speaker` columns are static identity (what the backend COULD do), and
 // `audio` is whether this host will actually ask it to. Both are needed: a
 // client reading only the columns would offer audio a host has turned off.
+JsonOut buildBackendsJsonObj(const std::vector<BackendRuntimeStatus>& statuses,
+                             bool controllerAudio);
 std::string buildBackendsJson(const std::vector<BackendRuntimeStatus>& statuses,
                               bool controllerAudio);
 

@@ -7,14 +7,16 @@ namespace satellite::cast {
 
 std::optional<std::string> handleCastMetaInboundPing(std::string_view payload,
                                                      uint64_t senderNowMs) {
-    const auto parsed = Json::parse(payload, nullptr, false);
-    if (!parsed.is_object() || jsonStr(parsed, "t") != "ping") { return std::nullopt; }
+    Json parsed;
+    if (!jsonParse(payload, parsed) || !parsed.is_object() || jsonStr(parsed, "t") != "ping") {
+        return std::nullopt;
+    }
     JsonOut pong;
     pong["t"] = "pong";
-    if (parsed.contains("id")) { pong["id"] = parsed["id"]; }
-    if (parsed.contains("t0")) { pong["t0"] = parsed["t0"]; }
+    if (parsed.contains("id")) { pong["id"] = toJsonOut(parsed["id"]); }
+    if (parsed.contains("t0")) { pong["t0"] = toJsonOut(parsed["t0"]); }
     pong["senderNowMs"] = senderNowMs;
-    return pong.dump();
+    return jsonDump(pong);
 }
 
 std::string encodeCastMetaFrameTiming(uint64_t drawMs, uint32_t rtpTimestamp) {

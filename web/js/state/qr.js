@@ -19,8 +19,65 @@ const QR_SPECS = [
   [346, 18, 4, [6, 28, 50]],
 ];
 
-export function buildQrSvg(text, ariaLabel) {
-  if (!text || typeof text !== 'string') return '';
+export const QR_MAX_BYTES = 271;
+
+const QR_MASKS = [
+  (r, c) => ((r + c) & 1) === 0,
+  (r) => (r & 1) === 0,
+  (_r, c) => c % 3 === 0,
+  (r, c) => (r + c) % 3 === 0,
+  (r, c) => (((r >> 1) + Math.floor(c / 3)) & 1) === 0,
+  (r, c) => ((r * c) & 1) + ((r * c) % 3) === 0,
+  (r, c) => ((((r * c) & 1) + ((r * c) % 3)) & 1) === 0,
+  (r, c) => ((((r + c) & 1) + ((r * c) % 3)) & 1) === 0,
+];
+
+function qrFormatBits(mask) {
+  const data = (0b01 << 3) | (mask & 7);
+  let rem = data << 10;
+  for (let i = 14; i >= 10; i--) {
+    if ((rem >> i) & 1) rem ^= 0x537 << (i - 10);
+  }
+  return ((data << 10) | rem) ^ 0x5412;
+}
+
+function qrPenalty(grid, size) {
+  let score = 0;
+  let dark = 0;
+  for (let r = 0; r < size; r++) {
+    let rowRun = 1;
+    let colRun = 1;
+    let rowBits = 0;
+    let colBits = 0;
+    for (let c = 0; c < size; c++) {
+      const rv = grid[r][c];
+      const cv = grid[c][r];
+      dark += rv;
+      if (c > 0) {
+        if (rv === grid[r][c - 1]) rowRun++;
+        else { if (rowRun >= 5) score += rowRun - 2; rowRun = 1; }
+        if (cv === grid[c - 1][r]) colRun++;
+        else { if (colRun >= 5) score += colRun - 2; colRun = 1; }
+      }
+      rowBits = ((rowBits << 1) | rv) & 0x7ff;
+      colBits = ((colBits << 1) | cv) & 0x7ff;
+      if (c >= 10) {
+        if (rowBits === 0x5d0 || rowBits === 0x05d) score += 40;
+        if (colBits === 0x5d0 || colBits === 0x05d) score += 40;
+      }
+      if (r + 1 < size && c + 1 < size &&
+          rv === grid[r][c + 1] && rv === grid[r + 1][c] && rv === grid[r + 1][c + 1]) {
+        score += 3;
+      }
+    }
+    if (rowRun >= 5) score += rowRun - 2;
+    if (colRun >= 5) score += colRun - 2;
+  }
+  return score + Math.floor(Math.abs((dark * 100) / (size * size) - 50) / 5) * 10;
+}
+
+export function encodeQrMatrix(text) {
+  if (!text || typeof text !== 'string') return null;
   const data = typeof TextEncoder === 'function'
     ? Array.from(new TextEncoder().encode(text))
     : Array.from(text, (c) => c.charCodeAt(0) & 0xff);
@@ -34,7 +91,9 @@ export function buildQrSvg(text, ariaLabel) {
       break;
     }
   }
-  if (!ver) return '';
+  if (!ver) {
+    throw new RangeError('QR payload exceeds ' + QR_MAX_BYTES + ' bytes (' + data.length + ')');
+  }
   const [totalCw, ecPerBlock, numBlocks, align] = QR_SPECS[ver];
   const dataCap = totalCw - ecPerBlock * numBlocks;
 
@@ -172,7 +231,7 @@ export function buildQrSvg(text, ariaLabel) {
     }
   }
 
-  // Place data bits (mask 0: (r + c) % 2 === 0)
+  // Place unmasked data bits into base grid
   let bitIdx = 0;
   for (let col = size - 1; col >= 1; col -= 2) {
     if (col === 6) col = 5;
@@ -182,26 +241,56 @@ export function buildQrSvg(text, ariaLabel) {
       for (let dx = 0; dx < 2; dx++) {
         const c = col - dx;
         if (func[r][c]) continue;
-        const raw = bitIdx < stream.length * 8
+        grid[r][c] = bitIdx < stream.length * 8
           ? ((stream[bitIdx >> 3] >> (7 - (bitIdx & 7))) & 1)
           : 0;
         bitIdx++;
-        grid[r][c] = raw ^ (((r + c) & 1) === 0 ? 1 : 0);
       }
     }
   }
 
-  // Format info for ECC-L (01) + Mask 0 (000) -> 0b01000 -> BCH + XOR 0x5412 = 0x77C4
-  const fmt = 0x77c4;
-  for (let i = 0; i <= 5; i++) setFunc(8, i, (fmt >> i) & 1);
-  setFunc(8, 7, (fmt >> 6) & 1);
-  setFunc(8, 8, (fmt >> 7) & 1);
-  setFunc(7, 8, (fmt >> 8) & 1);
-  for (let i = 9; i < 15; i++) setFunc(14 - i, 8, (fmt >> i) & 1);
-  for (let i = 0; i < 8; i++) setFunc(size - 1 - i, 8, (fmt >> i) & 1);
-  for (let i = 8; i < 15; i++) setFunc(8, size - 15 + i, (fmt >> i) & 1);
-  setFunc(size - 8, 8, 1);
+  // Evaluate all 8 ISO/IEC 18004 masks and pick the lowest-penalty candidate
+  let bestMask = 0;
+  let bestPenalty = Infinity;
+  let bestGrid = null;
+  let mask0Penalty = Infinity;
+  for (let m = 0; m < 8; m++) {
+    const cand = grid.map((row) => Int8Array.from(row));
+    const maskFn = QR_MASKS[m];
+    for (let r = 0; r < size; r++) {
+      for (let c = 0; c < size; c++) {
+        if (!func[r][c] && maskFn(r, c)) cand[r][c] ^= 1;
+      }
+    }
+    const fmt = qrFormatBits(m);
+    for (let i = 0; i <= 5; i++) cand[8][i] = (fmt >> i) & 1;
+    cand[8][7] = (fmt >> 6) & 1;
+    cand[8][8] = (fmt >> 7) & 1;
+    cand[7][8] = (fmt >> 8) & 1;
+    for (let i = 9; i < 15; i++) cand[14 - i][8] = (fmt >> i) & 1;
+    for (let i = 0; i < 8; i++) cand[size - 1 - i][8] = (fmt >> i) & 1;
+    for (let i = 8; i < 15; i++) cand[8][size - 15 + i] = (fmt >> i) & 1;
+    cand[size - 8][8] = 1;
+    const pen = qrPenalty(cand, size);
+    if (m === 0) mask0Penalty = pen;
+    if (pen < bestPenalty) {
+      bestPenalty = pen;
+      bestMask = m;
+      bestGrid = cand;
+    }
+  }
+  return { version: ver, size, mask: bestMask, penalty: bestPenalty, mask0Penalty, grid: bestGrid };
+}
 
+export function buildQrSvg(text, ariaLabel) {
+  let encoded;
+  try {
+    encoded = encodeQrMatrix(text);
+  } catch (e) {
+    return '';
+  }
+  if (!encoded) return '';
+  const { size, grid } = encoded;
   const q = 4;
   const total = size + q * 2;
   let d = '';

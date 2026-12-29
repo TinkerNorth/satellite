@@ -850,6 +850,7 @@
   "controllers.unplug": "Débrancher",
   "controllers.unplug.failed": "Impossible de débrancher la manette",
   "pin.qr.alt": "Code QR pour associer Satellite",
+  "pin.qr.overflow": "Le lien d'association est trop long pour un code QR",
   "pin.hint.closed-anytime": "Les appareils proches peuvent demander une association à tout moment et attendre votre accord ici, ou ouvrir une fenêtre PIN et QR de 2 minutes.",
   "devices.role.label": "Rôle de %1$s",
   "devices.role.admin": "Admin",

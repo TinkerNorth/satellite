@@ -62,7 +62,7 @@ resolve_commit() {
 }
 
 main() {
-    local line url pin commit entries=()
+    local line url pin commit rows=""
     while IFS= read -r line; do
         [[ "$line" != MISSING* ]] || fail "'${line#MISSING }' has no Upstream or Pinned-commit line"
         url="${line%% *}"
@@ -71,12 +71,24 @@ main() {
             fail "upstream '$url' is not a GitHub repository URL"
         commit=$(resolve_commit "$url" "$pin")
         [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || fail "pin '$pin' does not resolve in $url"
-        entries+=("{\"package\":{\"name\":\"$url\",\"commit\":\"$commit\"}}")
+        rows+="${url}"$'\t'"${commit}"$'\n'
     done < <(component_pins)
-    [ "${#entries[@]}" -gt 0 ] || fail "no component blocks in $inventory"
-    local joined
-    joined=$(IFS=,; echo "${entries[*]}")
-    printf '{"results":[{"packages":[%s]}]}\n' "$joined"
+    [ -n "$rows" ] || fail "no component blocks in $inventory"
+    local py=python3
+    if ! command -v python3 >/dev/null 2>&1 || ! python3 -c "import sys" >/dev/null 2>&1; then
+        py=python
+    fi
+    printf '%s' "$rows" | "$py" -I -c '
+import json, sys
+pkgs = []
+for raw in sys.stdin:
+    raw = raw.rstrip("\r\n")
+    if not raw:
+        continue
+    name, commit = raw.split("\t", 1)
+    pkgs.append({"package": {"name": name, "commit": commit}})
+print(json.dumps({"results": [{"packages": pkgs}]}, separators=(",", ":")))
+'
 }
 
 main

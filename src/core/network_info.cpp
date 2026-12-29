@@ -1,33 +1,21 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "core/network_info.h"
 
+#include "core/bits.h"
+#include "core/ipv4_util.h"
 #include "core/json.h"
 
 #include <string>
 #include <vector>
 
 bool isPrivateIPv4(const std::string& ip) {
-    int parts[4];
-    int idx = 0;
-    int val = -1;
-    for (size_t i = 0; i <= ip.size(); ++i) {
-        char ch = (i < ip.size()) ? ip[i] : '.';
-        if (ch == '.') {
-            // The digit branch already refused a part above 255.
-            if (val < 0 || idx >= 4) { return false; }
-            parts[idx++] = val;
-            val = -1;
-        } else if (ch >= '0' && ch <= '9') {
-            val = (val < 0 ? 0 : val) * 10 + (ch - '0');
-            if (val > 255) { return false; }
-        } else {
-            return false;
-        }
-    }
-    if (idx != 4) { return false; }
-    if (parts[0] == 10) { return true; }
-    if (parts[0] == 172 && parts[1] >= 16 && parts[1] <= 31) { return true; }
-    if (parts[0] == 192 && parts[1] == 168) { return true; }
+    const uint32_t nbo = satellite::parseIPv4Nbo(ip);
+    if (nbo == 0U) return false;
+    const uint8_t a = satellite::bits::byteOf(nbo, 0U);
+    const uint8_t b = satellite::bits::byteOf(nbo, 1U);
+    if (a == 10U) return true;
+    if (a == 172U && b >= 16U && b <= 31U) return true;
+    if (a == 192U && b == 168U) return true;
     return false;
 }
 

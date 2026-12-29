@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "controller_db.h"
 
+#include "http_etag.h"
 #include "json.h"
 
 #include <algorithm>
@@ -444,20 +445,7 @@ bool controllerDbMirrorFile(const ControllerDbSnapshot& snap, const std::string&
 }
 
 bool ifNoneMatchHits(const std::string& header, const std::string& etag) {
-    size_t pos = 0;
-    while (pos < header.size()) {
-        const size_t comma = header.find(',', pos);
-        const size_t end = comma == std::string::npos ? header.size() : comma;
-        const size_t b = header.find_first_not_of(" \t", pos);
-        const size_t e = header.find_last_not_of(" \t", end == 0 ? 0 : end - 1);
-        pos = end + 1;
-        if (b == std::string::npos || b >= end || e < b) continue;
-        std::string tag = header.substr(b, e - b + 1);
-        if (tag == "*") return true;
-        if (tag.compare(0, 2, "W/") == 0) tag = tag.substr(2);
-        if (tag == etag) return true;
-    }
-    return false;
+    return ifNoneMatchMatches(header, etag);
 }
 
 } // namespace satellite

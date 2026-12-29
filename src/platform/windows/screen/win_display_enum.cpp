@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "platform/windows/screen/win_display_enum.h"
 
+#include "core/ascii_util.h"
 #include "core/hex.h"
 #include "core/screen/display_rect_mailbox.h"
 
@@ -21,31 +22,10 @@ namespace satellite::screen::win {
 
 namespace {
 
-std::string toLowerAscii(std::string_view text) {
-    std::string out;
-    out.reserve(text.size());
-    for (const char ch : text) {
-        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
-    }
-    return out;
-}
+std::string toLowerAscii(std::string_view text) { return asciiToLower(text); }
 
 bool containsCaseInsensitive(std::string_view haystack, std::string_view needle) noexcept {
-    if (needle.empty() || needle.size() > haystack.size()) return false;
-    const size_t limit = haystack.size() - needle.size();
-    for (size_t i = 0U; i <= limit; ++i) {
-        bool match = true;
-        for (size_t j = 0U; j < needle.size(); ++j) {
-            const auto a = static_cast<unsigned char>(haystack[i + j]);
-            const auto b = static_cast<unsigned char>(needle[j]);
-            if (std::tolower(a) != std::tolower(b)) {
-                match = false;
-                break;
-            }
-        }
-        if (match) return true;
-    }
-    return false;
+    return asciiContainsCi(haystack, needle);
 }
 
 uint32_t fnv1a32(std::string_view bytes, uint32_t seed = 2166136261U) noexcept {

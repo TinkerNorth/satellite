@@ -2,6 +2,8 @@
 
 #include "core/byte_order.h"
 #include "core/screen/steam_vdf.h"
+#include "core/sha256_provider.h"
+#include "net/sha256_util.h"
 #include "test_util.h"
 
 #include <array>
@@ -680,6 +682,12 @@ void testHeroicLutrisEpicGogXboxAndXdg() {
         EXPECT(xbox->storeLogo.empty()); // "../escape.png" rejected!
     }
 
+    TEST("Xbox XML decodes numeric character refs and handles '>' inside quoted attributes");
+    const auto xboxRich = parseXboxMicrosoftGameConfig(
+        R"(<Game><ShellVisuals DefaultDisplayName="A > B &#x2605; &#65;" /></Game>)");
+    EXPECT(xboxRich.has_value());
+    if (xboxRich) EXPECT_EQ(xboxRich->displayName, std::string("A > B \xE2\x98\x85 A"));
+
     TEST("XDG .desktop parser accepts Categories=Game and filters NoDisplay / non-games");
     const auto xdgGame = parseXdgDesktopGameEntry("[Desktop Entry]\n"
                                                   "Type=Application\n"
@@ -707,6 +715,7 @@ void testHeroicLutrisEpicGogXboxAndXdg() {
 } // namespace
 
 int main() {
+    satellite::setSha256Provider(&satellite::net::sha256Chunks);
     return satellite::test::runMain("test_steam_vdf", [] {
         testMagicSnifferAndCryptoHelpers();
         testSteamLocalConfigShortcutsAndHashedArt();

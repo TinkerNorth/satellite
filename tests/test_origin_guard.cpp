@@ -47,6 +47,13 @@ static void test_host_rejects_nonloopback() {
     EXPECT(!isLoopbackHost("[::1]@evil.com"));
     EXPECT(!isLoopbackHost("evil.com:"));
     EXPECT(!isLoopbackHost("::1:9877"));
+    EXPECT(!isLoopbackHost("localhost:80@evil.com"));
+    EXPECT(!isLoopbackHost("127.0.0.1:abc"));
+    EXPECT(!isLoopbackHost("[::1]:abc"));
+    EXPECT(!isLoopbackHost("localhost:0"));
+    EXPECT(!isLoopbackHost("localhost:99999"));
+    EXPECT(!isLoopbackHost("localhost:"));
+    EXPECT(!isLoopbackHost("localhost:80/evil"));
 }
 
 static void test_origin_accepts_loopback() {
@@ -66,6 +73,9 @@ static void test_origin_rejects_nonloopback() {
     EXPECT(!isLoopbackOrigin("http:127.0.0.1"));
     EXPECT(!isLoopbackOrigin("http://localhost.evil.com"));
     EXPECT(!isLoopbackOrigin("https://192.168.1.5"));
+    EXPECT(!isLoopbackOrigin("javascript://localhost:1"));
+    EXPECT(!isLoopbackOrigin("http://localhost:80/evil"));
+    EXPECT(!isLoopbackOrigin("http://localhost:80@evil.com"));
 }
 
 int main() {

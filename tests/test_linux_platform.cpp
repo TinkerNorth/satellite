@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#include "../src/core/log_rotation.h"
 #include "../src/platform/linux/config.h"
 #include "../src/platform/linux/desktop_exec.h"
 #include "../src/platform/linux/gamepad_adapter.h"
@@ -215,6 +216,14 @@ static void testAtomicWriteFile() {
     EXPECT(chmod(tmpPath.c_str(), 0666) == 0);
     EXPECT(atomicWriteFile(path, "still owner only"));
     EXPECT_EQ(modeOf(path), 0600U);
+
+    TEST("H3: atomicWriteFile refuses a symlink .tmp (O_NOFOLLOW)");
+    const std::string victim = tmp.path + "/victim.txt";
+    EXPECT(atomicWriteFile(victim, "untouched"));
+    EXPECT(symlink(victim.c_str(), tmpPath.c_str()) == 0);
+    EXPECT(!atomicWriteFile(path, "overwrite-via-link"));
+    EXPECT_EQ(slurp(victim), std::string("untouched"));
+    EXPECT(unlink(tmpPath.c_str()) == 0);
 }
 
 static void testConfigRoundTrip() {
@@ -470,6 +479,17 @@ static void expectFileLoggerFlushes(const std::string& dir) {
     }
 
     lifecycle::stopFileLogger();
+
+    TEST("rotateLogFile: creates .1.log and .2.log without overwriting .1.log");
+    const std::filesystem::path rot = std::filesystem::path(dir) / "satellite-20260101.log";
+    { std::ofstream(rot) << "first"; }
+    EXPECT(satellite::rotateLogFile(rot));
+    { std::ofstream(rot) << "second"; }
+    EXPECT(satellite::rotateLogFile(rot));
+    EXPECT_EQ(slurp((std::filesystem::path(dir) / "satellite-20260101.1.log").string()),
+              std::string("first"));
+    EXPECT_EQ(slurp((std::filesystem::path(dir) / "satellite-20260101.2.log").string()),
+              std::string("second"));
 }
 
 static void testFileLoggerFlush() {

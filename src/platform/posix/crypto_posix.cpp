@@ -9,7 +9,8 @@
 // helpers live in net/pin_rotation.cpp.
 #include "crypto.h"
 #include "config.h"
-#include "core/base64.h"
+#include "net/base64_util.h"
+#include "net/sha256_util.h"
 
 #include <sodium.h>
 
@@ -20,11 +21,7 @@
 #include <cerrno>
 #include <cstring>
 
-std::string sha256hex(const std::string& input) {
-    uint8_t hash[crypto_hash_sha256_BYTES];
-    crypto_hash_sha256(hash, reinterpret_cast<const uint8_t*>(input.data()), input.size());
-    return hexEncode(hash, sizeof(hash));
-}
+std::string sha256hex(const std::string& input) { return satellite::net::sha256Hex(input); }
 
 // Local 0600 keyfile next to the config replaces DPAPI's user-scoped key.
 static constexpr size_t LOCAL_KEY_LEN = crypto_secretbox_KEYBYTES;
@@ -107,5 +104,7 @@ std::string dpapiDecrypt(const std::string& encoded) {
         return "";
     }
     sodium_memzero(key, sizeof(key));
-    return {reinterpret_cast<char*>(pt.data()), pt.size()};
+    std::string result(reinterpret_cast<char*>(pt.data()), pt.size());
+    if (!pt.empty()) sodium_memzero(pt.data(), pt.size());
+    return result;
 }

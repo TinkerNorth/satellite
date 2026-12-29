@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "net/cast_device_auth.h"
 
-#include "core/base64.h"
+#include "net/base64_util.h"
 #include "net/cast_roots.h"
 
 #include <algorithm>

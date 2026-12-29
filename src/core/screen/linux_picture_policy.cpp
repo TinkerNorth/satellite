@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "core/screen/linux_picture_policy.h"
 
+#include "core/ascii_util.h"
+
 #include <algorithm>
 #include <cctype>
 
@@ -38,33 +40,10 @@ constexpr const char* NO_ENCODER_FEDORA_MESA_DETAIL =
 constexpr const char* NO_ENCODER_GENERAL_DETAIL =
     "No hardware video encoder or libopenh264 software encoder was found on this PC.";
 
-std::string toLowerAscii(std::string_view input) {
-    std::string out;
-    out.reserve(input.size());
-    for (const char ch : input) {
-        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
-    }
-    return out;
-}
-
-char lowerAsciiChar(char ch) noexcept {
-    return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
-}
+std::string toLowerAscii(std::string_view input) { return asciiToLower(input); }
 
 bool containsIgnoreCase(std::string_view haystack, std::string_view needle) noexcept {
-    if (needle.empty()) return true;
-    if (needle.size() > haystack.size()) return false;
-    for (size_t i = 0; i + needle.size() <= haystack.size(); i++) {
-        bool match = true;
-        for (size_t j = 0; j < needle.size(); j++) {
-            if (lowerAsciiChar(haystack[i + j]) != lowerAsciiChar(needle[j])) {
-                match = false;
-                break;
-            }
-        }
-        if (match) return true;
-    }
-    return false;
+    return needle.empty() || asciiContainsCi(haystack, needle);
 }
 
 uint32_t evenOrDefault(uint32_t value, uint32_t fallback) noexcept {

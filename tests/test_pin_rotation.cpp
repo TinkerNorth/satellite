@@ -117,14 +117,6 @@ static void testKeyExchange() {
     EXPECT(!computeSharedKey(out, zeroPk, serverSk, serverPk));
 }
 
-static void testGenerateToken() {
-    TEST("generateToken: never the reserved zero");
-    for (int i = 0; i < 64; i++) EXPECT(generateToken() != 0U);
-
-    TEST("generateToken: draws fresh values");
-    EXPECT(generateToken() != generateToken() || generateToken() != generateToken());
-}
-
 // ---- PIN rotation semantics (ported from the macOS platform suite so the
 // shared TU carries the coverage on every lane) ------------------------------
 
@@ -163,6 +155,14 @@ static void testPinSnapshotInitial() {
     EXPECT(uri.find("&fp=abcdef0123456789") != std::string::npos);
     EXPECT(uri.find("&s=" + s6.qrSecret) != std::string::npos);
     EXPECT(uri.find("&mac=AA:BB:CC:DD:EE:FF") != std::string::npos);
+
+    TEST("buildQrPairingUri: percent-encodes query delimiters to prevent parameter injection");
+    const std::string encoded = buildQrPairingUri("192.168.1.20&x=1", 9443, "fp#frag", "sec%20ret",
+                                                  "mid=evil", "AA:BB:CC:DD:EE:FF");
+    EXPECT(encoded.find("&mid=mid%3Devil") != std::string::npos);
+    EXPECT(encoded.find("&ip=192.168.1.20%26x%3D1") != std::string::npos);
+    EXPECT(encoded.find("&fp=fp%23frag") != std::string::npos);
+    EXPECT(encoded.find("&s=sec%2520ret") != std::string::npos);
 }
 
 static void testPinRotationKeepsPrevious() {
@@ -326,7 +326,6 @@ int main() {
         testEachRotationOwnsItsState();
         testHexDecoder();
         testKeyExchange();
-        testGenerateToken();
         testPinSnapshotInitial();
         testPinRotationKeepsPrevious();
         testPinStaleRotationDropsPrevious();

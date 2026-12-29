@@ -4,6 +4,7 @@
 #include "descriptor_json.h"
 #include "hex.h"
 #include "core/checked_io.h"
+#include "core/time_util.h"
 
 #include <algorithm>
 #include <cctype>
@@ -166,18 +167,11 @@ size_t ipv6At(const std::string& s, size_t pos) {
     return endsWord ? end - pos : 0;
 }
 
-// Howard Hinnant's days-to-civil, for a UTC date without the C library's
-// thread-unsafe gmtime.
 void civilFromDays(int64_t days, int64_t& y, unsigned& m, unsigned& d) {
-    days += 719468;
-    const int64_t era = (days >= 0 ? days : days - 146096) / 146097;
-    const auto doe = static_cast<unsigned>(days - era * 146097);
-    const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    const unsigned mp = (5 * doy + 2) / 153;
-    d = doy - (153 * mp + 2) / 5 + 1;
-    m = mp < 10 ? mp + 3 : mp - 9;
-    y = static_cast<int64_t>(yoe) + era * 400 + (m <= 2 ? 1 : 0);
+    const UtcDate date = utcDateFromDays(days);
+    y = date.year;
+    m = date.month;
+    d = date.day;
 }
 
 constexpr const char* MIC_LED_STATE_NAMES[MIC_LED_STATE_COUNT] = {"off", "on", "pulse"};
@@ -424,9 +418,9 @@ JsonOut buildDiagnosticsBundle(const DiagnosticsInput& in) {
     JsonOut hosts = JsonOut::array();
     for (const DiagnosticsHost& h : in.hosts) hosts.push_back(hostJson(h));
     j["hosts"] = std::move(hosts);
-    j["debug"] = JsonOut::parse(redactForDiagnostics(in.debug).dump());
-    j["backends"] = JsonOut::parse(redactForDiagnostics(in.backends).dump());
-    j["config"] = JsonOut::parse(redactConfigForDiagnostics(in.config).dump());
+    j["debug"] = toJsonOut(redactForDiagnostics(in.debug));
+    j["backends"] = toJsonOut(redactForDiagnostics(in.backends));
+    j["config"] = toJsonOut(redactConfigForDiagnostics(in.config));
     j["log"] = logJson(in.log, in.aliases);
     return j;
 }

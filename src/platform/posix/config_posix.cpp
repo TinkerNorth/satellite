@@ -2,6 +2,7 @@
 #include "config.h"
 
 #include "config_posix.h"
+#include "net/atomic_file.h"
 
 #include <fcntl.h>
 #include <pwd.h>
@@ -41,8 +42,16 @@ bool makeOwnerDirs(const std::string& dir) {
     return stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
-static constexpr const char* PRIVATE_FILES[] = {"config.json", "config.json.tmp", "server-key.pem",
-                                                "keyfile"};
+static constexpr const char* PRIVATE_FILES[] = {
+    "config.json",
+    "config.json.tmp",
+    "server-key.pem",
+    "keyfile",
+    "gamestream/gamestream-server-key.pem",
+    "gamestream/gamestream_paired.json",
+    "gamestream-server-key.pem",
+    "gamestream_paired.json",
+};
 static constexpr mode_t OTHERS_BITS = S_IRWXG | S_IRWXO;
 
 static PrivateFileReport narrowPrivateFile(const std::string& path) {
@@ -120,37 +129,7 @@ std::string privateFileLogLine(const PrivateFileReport& report) {
 }
 
 bool atomicWriteFile(const std::string& path, const std::string& bytes) {
-    std::string tmp = path + ".tmp";
-    // Owner-only before the first byte, a leftover .tmp included: config.json
-    // carries every paired device's key, and the rename gives `path` this
-    // file's mode.
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) return false;
-    if (::fchmod(fd, 0600) != 0) {
-        ::close(fd);
-        ::unlink(tmp.c_str());
-        return false;
-    }
-
-    bool ok = true;
-    size_t off = 0;
-    while (off < bytes.size()) {
-        ssize_t n = ::write(fd, bytes.data() + off, bytes.size() - off);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            ok = false;
-            break;
-        }
-        off += static_cast<size_t>(n);
-    }
-    if (ok) ok = ::fsync(fd) == 0;
-    if (::close(fd) != 0) ok = false;
-
-    if (!ok || ::rename(tmp.c_str(), path.c_str()) != 0) {
-        ::unlink(tmp.c_str());
-        return false;
-    }
-    return true;
+    return satellite::atomicWriteFilePath(std::filesystem::path(path), bytes, true);
 }
 
 std::string getCurrentDate() {

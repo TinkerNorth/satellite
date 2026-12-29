@@ -63,7 +63,7 @@ std::string serializeDisplayTopologyJournal(const DisplayTopologyJournal& journa
 
 std::optional<DisplayTopologyJournal> parseDisplayTopologyJournal(std::string_view text) {
     Json j;
-    if (!jsonParse(std::string(text), j) || !j.is_object()) return std::nullopt;
+    if (!jsonParse(text, j) || !j.is_object()) return std::nullopt;
 
     long ver = 0;
     if (!jsonTryInt(j, "version", ver) || ver != TOPOLOGY_JOURNAL_VERSION) return std::nullopt;
@@ -131,7 +131,7 @@ std::string serializeAudioStateJournal(const AudioStateJournal& journal) {
 
 std::optional<AudioStateJournal> parseAudioStateJournal(std::string_view text) {
     Json j;
-    if (!jsonParse(std::string(text), j) || !j.is_object()) return std::nullopt;
+    if (!jsonParse(text, j) || !j.is_object()) return std::nullopt;
 
     long ver = 0;
     if (!jsonTryInt(j, "version", ver) || ver != TOPOLOGY_JOURNAL_VERSION) return std::nullopt;

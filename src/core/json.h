@@ -6,11 +6,35 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace satellite {
 
 using JsonOut = nlohmann::ordered_json;
 using Json = nlohmann::json;
+
+template <typename Dst, typename Src> inline Dst convertJson(const Src& v) {
+    if (v.is_object()) {
+        Dst out = Dst::object();
+        for (const auto& [k, val] : v.items()) out[k] = convertJson<Dst>(val);
+        return out;
+    }
+    if (v.is_array()) {
+        Dst out = Dst::array();
+        for (const auto& elem : v) out.push_back(convertJson<Dst>(elem));
+        return out;
+    }
+    if (v.is_null()) return nullptr;
+    if (v.is_boolean()) return v.template get<bool>();
+    if (v.is_number_unsigned()) return v.template get<typename Src::number_unsigned_t>();
+    if (v.is_number_integer()) return v.template get<typename Src::number_integer_t>();
+    if (v.is_number_float()) return v.template get<typename Src::number_float_t>();
+    if (v.is_string()) return v.template get_ref<const std::string&>();
+    return nullptr;
+}
+
+inline JsonOut toJsonOut(const Json& v) { return convertJson<JsonOut>(v); }
+inline Json toJson(const JsonOut& v) { return convertJson<Json>(v); }
 
 // Deeper than any document Satellite reads (a GitHub releases list nests 5, a
 // Dish request body 4), and shallow enough for nlohmann 3.12's copy, comparison
@@ -49,9 +73,9 @@ class JsonDepthGuard {
     size_t depth_ = 0;
 };
 
-inline bool jsonWellFormedWithinDepth(const std::string& text) {
+inline bool jsonWellFormedWithinDepth(std::string_view text) {
     JsonDepthGuard guard;
-    return Json::sax_parse(text, &guard);
+    return Json::sax_parse(text.begin(), text.end(), &guard);
 }
 
 inline std::string jsonDump(const JsonOut& j) {
@@ -63,17 +87,17 @@ inline std::string jsonDumpPretty(const JsonOut& j, int indent = 2) {
 }
 
 // Nesting past JSON_MAX_DEPTH is refused exactly as malformed text is.
-inline bool jsonParse(const std::string& text, Json& out) {
+inline bool jsonParse(std::string_view text, Json& out) {
     if (!jsonWellFormedWithinDepth(text)) {
         out = Json(Json::value_t::discarded);
         return false;
     }
-    out = Json::parse(text, nullptr, false);
+    out = Json::parse(text.begin(), text.end(), nullptr, false);
     return !out.is_discarded();
 }
 
 // A request body is a JSON object, or nothing at all, which reads as {}.
-inline bool jsonRequestBody(const std::string& text, Json& out) {
+inline bool jsonRequestBody(std::string_view text, Json& out) {
     if (text.empty()) {
         out = Json::object();
         return true;

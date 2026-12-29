@@ -7,6 +7,7 @@
 #include "../src/platform/windows/ui_access.h"
 #include "../src/platform/windows/install_defaults_registry.h"
 #include "../src/platform/windows/crypto.h"
+#include "../src/net/sha256_util.h"
 #include "../src/net/pairing_keys.h"
 #include "../src/platform/windows/autostart_rule.h"
 #include "../src/platform/windows/tray_menu.h"
@@ -15,7 +16,7 @@
 #include "../src/platform/windows/update_toast.h"
 #include "../src/platform/windows/pointer_inject.h"
 #include "../src/platform/windows/app_lifecycle.h"
-#include "../src/platform/windows/dir_tree.h"
+#include "../src/core/log_rotation.h"
 #include "../src/core/update_service.h"
 
 #include <atomic>
@@ -152,36 +153,30 @@ static void testConfigDirOverride() {
     EXPECT(configPath().find("\\satellite\\config.json") != std::string::npos);
 }
 
-static void testEnsureDirectoryTree() {
-    wchar_t temp[MAX_PATH];
-    const DWORD tempLen = GetTempPathW(MAX_PATH, temp);
-    const std::wstring root = std::wstring(temp, tempLen) + L"satellite-tree-test";
-    const std::wstring leaf = root + L"\\a\\b\\c";
-    RemoveDirectoryW(leaf.c_str());
-    RemoveDirectoryW((root + L"\\a\\b").c_str());
-    RemoveDirectoryW((root + L"\\a").c_str());
-    RemoveDirectoryW(root.c_str());
-
-    TEST("ensureDirectoryTree: creates every missing level of a path");
-    EXPECT(lifecycle::ensureDirectoryTree(leaf));
-    const DWORD attrs = GetFileAttributesW(leaf.c_str());
-    EXPECT(attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
-
-    TEST("ensureDirectoryTree: an existing directory is accepted");
-    EXPECT(lifecycle::ensureDirectoryTree(leaf));
-
-    TEST("ensureDirectoryTree: a file in the way is refused");
-    const std::wstring file = root + L"\\in-the-way";
-    HANDLE h = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-    EXPECT(!lifecycle::ensureDirectoryTree(file + L"\\below"));
-
-    DeleteFileW(file.c_str());
-    RemoveDirectoryW(leaf.c_str());
-    RemoveDirectoryW((root + L"\\a\\b").c_str());
-    RemoveDirectoryW((root + L"\\a").c_str());
-    RemoveDirectoryW(root.c_str());
+static void testLogRotationPreservesPreviousFiles() {
+    TEST("rotateLogFile: creates .1.log and .2.log without overwriting .1.log");
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("sat_rot_" + std::to_string(GetCurrentProcessId()));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    const auto log = dir / "satellite-20260101.log";
+    { std::ofstream(log) << "first"; }
+    EXPECT(satellite::rotateLogFile(log));
+    { std::ofstream(log) << "second"; }
+    EXPECT(satellite::rotateLogFile(log));
+    std::string one, two;
+    {
+        std::ifstream f(dir / "satellite-20260101.1.log");
+        std::getline(f, one);
+    }
+    {
+        std::ifstream f(dir / "satellite-20260101.2.log");
+        std::getline(f, two);
+    }
+    EXPECT_EQ(one, std::string("first"));
+    EXPECT_EQ(two, std::string("second"));
+    std::filesystem::remove_all(dir, ec);
 }
 
 static void testConfigRoundTrip() {
@@ -425,6 +420,19 @@ static void testAtomicWriteFile() {
 
     DeleteFileA(path.c_str());
     DeleteFileA(tmpPath.c_str());
+
+    TEST("H2: sha256OfFile hashes non-ASCII UTF-16 Windows paths cleanly");
+    const std::filesystem::path unicodeFile =
+        std::filesystem::temp_directory_path() / L"satellite_sha256_Jos\u00e9_\u65e5\u672c.bin";
+    {
+        std::ofstream out(unicodeFile, std::ios::binary | std::ios::trunc);
+        out.write("ota-payload", 11);
+    }
+    std::string fileHex, fileErr;
+    EXPECT(satellite::net::sha256OfFile(unicodeFile, fileHex, fileErr));
+    EXPECT_EQ(fileHex, satellite::net::sha256Hex("ota-payload"));
+    std::error_code ec;
+    std::filesystem::remove(unicodeFile, ec);
 }
 
 static void testResolvePairingSharedKey() {
@@ -1008,7 +1016,7 @@ int main() {
         testConfigEscapingRoundTrip();
         testConfigPath();
         testConfigDirOverride();
-        testEnsureDirectoryTree();
+        testLogRotationPreservesPreviousFiles();
         testConfigRoundTrip();
         testAtomicWriteFile();
         testDiscoveryBroadcastConfig();

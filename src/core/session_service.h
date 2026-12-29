@@ -30,6 +30,8 @@
 #include <unordered_map>
 #include <vector>
 
+inline constexpr const char* UPSERT_ERROR_RNG_UNAVAILABLE = "rngUnavailable";
+
 class SessionService {
   public:
     // Derives the per-session key from the pairing key + salt + token.
@@ -41,7 +43,9 @@ class SessionService {
     using KeyDeriverEx =
         std::function<void(const uint8_t pairingKey[CRYPTO_KEY_SIZE], const uint8_t* salt,
                            size_t saltLen, uint32_t token, uint8_t outSessionKey[CRYPTO_KEY_SIZE])>;
+    using RandomBytesFn = std::function<void(uint8_t*, size_t)>;
     void setKeyDeriverEx(KeyDeriverEx fn) { keyDeriverEx_ = std::move(fn); }
+    void setRandomBytes(RandomBytesFn fn) { randomBytes_ = std::move(fn); }
 
     // `audioCodecs` follows the same rule as `keyDeriver`: injected so the core
     // stays libopus-free (scripts/check_core_purity.sh), production wires
@@ -368,9 +372,9 @@ class SessionService {
     Connection* findByDeviceId(const std::string& deviceId);
     Connection* findByConnectionId(const std::string& connectionId);
     const Connection* findByConnectionId(const std::string& connectionId) const;
-    bool reserveSessionLocked(const std::string& deviceId, const std::string& deviceName,
-                              SessionMint& mint);
-    void mintSessionKeyLocked(const uint8_t pairingKey[CRYPTO_KEY_SIZE], SessionMint& mint);
+    const char* prepareSessionMintLocked(const std::string& deviceId, const std::string& deviceName,
+                                         const uint8_t pairingKey[CRYPTO_KEY_SIZE],
+                                         Connection*& outExisting, SessionMint& mint);
     Connection& adoptSessionLocked(Connection* existing, const std::string& deviceName,
                                    SessionMint& mint);
     void commitPadsLocked(Connection& conn, TopologyChange& change, bool secondRound);
@@ -401,6 +405,8 @@ class SessionService {
     void releasePointerLocked(Controller& ctrl);
     void releaseSessionPointerLocked(Connection& conn);
     void releaseConnectionPointerLocked(Connection& conn);
+    static RandomBytesFn defaultRandomBytes();
+    uint32_t randomNonZero32Locked();
     uint32_t generateUniqueToken();
 
     // ---- Members (strict destruction order: collaborators before hot_/workers) ----
@@ -409,6 +415,7 @@ class SessionService {
     ILogPort& log_;
     KeyDeriver keyDeriver_;
     KeyDeriverEx keyDeriverEx_;
+    RandomBytesFn randomBytes_;
     IAudioCodecFactory* audioCodecs_ = nullptr;
     const std::chrono::steady_clock::time_point startedAt_ = std::chrono::steady_clock::now();
 

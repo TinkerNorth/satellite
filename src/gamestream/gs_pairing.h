@@ -4,6 +4,7 @@
 // pairing + 1-guess burn & exponential backoff lockout hardening.
 #pragma once
 
+#include "core/pairing_backoff.h"
 #include "core/tracked_mutex.h"
 #include "gamestream/gs_trust_store.h"
 
@@ -55,6 +56,7 @@ class GameStreamPairing {
 
     // Checks remaining lockout seconds for a client IP (0 if not locked out).
     uint32_t retryAfterSeconds(std::string_view clientIp) const;
+    size_t trackedBackoffIpCount() const;
 
     // Phase 1 (HTTP): phrase=getservercert&salt=<16B hex>&clientcert=<hex PEM>
     PairReply handleGetServerCert(std::string_view clientIp, std::string_view uniqueId,
@@ -113,14 +115,11 @@ class GameStreamPairing {
         std::array<uint8_t, 32> clientExpectedHash{};
         int phase = 0; // 1..4
         std::chrono::steady_clock::time_point expiresAt{};
-    };
-
-    struct BackoffState {
-        uint32_t failures = 0;
-        std::chrono::steady_clock::time_point lockedUntil{};
+        void wipeSecrets() noexcept;
     };
 
     std::chrono::steady_clock::time_point now() const;
+    void wipeWindowsAndPendingLocked() noexcept;
     uint32_t checkBackoffLocked(std::string_view clientIp,
                                 std::chrono::steady_clock::time_point t) const;
     uint32_t recordFailureAndBurnLocked(std::string_view clientIp,
@@ -140,8 +139,7 @@ class GameStreamPairing {
 
     std::unordered_map<std::string, PendingSession> pendingByUniqueId_;
     std::unordered_map<std::string, PendingSession> phase4ReadyByFingerprint_;
-    std::unordered_map<std::string, BackoffState> backoffByIp_;
-    BackoffState globalBackoff_{};
+    PairingBackoffTable backoff_;
 };
 
 } // namespace satellite::gamestream

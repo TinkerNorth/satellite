@@ -82,7 +82,7 @@ inline const char* driverInstallSuccessCode(const DriverInstallResult& r) {
 inline bool parseHelperInstallResultJson(std::string_view jsonText, DriverInstallResult& out) {
     if (jsonText.empty()) return false;
     Json j;
-    if (!jsonParse(std::string(jsonText), j) || !j.is_object()) return false;
+    if (!jsonParse(jsonText, j) || !j.is_object()) return false;
     const auto okIt = j.find("ok");
     if (okIt == j.end() || !okIt->is_boolean()) return false;
 

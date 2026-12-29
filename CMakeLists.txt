@@ -411,7 +411,10 @@ else()
     )
 endif()
 
-add_library(satellite_platform_sys STATIC ${SATELLITE_PLATFORM_SYS_SOURCES})
+add_library(satellite_platform_sys STATIC
+    ${SATELLITE_PLATFORM_SYS_SOURCES}
+    src/net/atomic_file.cpp
+)
 target_include_directories(satellite_platform_sys PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 if(WIN32)
     target_compile_definitions(satellite_platform_sys PRIVATE _WIN32_WINNT=0x0A00)
@@ -460,7 +463,7 @@ set(SATELLITE_WIN_SOURCES
 set(SATELLITE_MAC_SOURCES
     src/platform/macos/main.mm
     src/platform/macos/globals.cpp
-    src/platform/macos/config.cpp
+    src/platform/macos/config.mm
     src/platform/macos/login_item.mm
     src/platform/posix/config_posix.cpp
     src/platform/posix/file_log.cpp
@@ -809,6 +812,7 @@ elseif(APPLE)
     set_source_files_properties(
         src/platform/macos/main.mm
         src/platform/macos/login_item.mm
+        src/platform/macos/config.mm
         src/platform/macos/tray.mm
         src/platform/macos/updater_adapter.mm
         src/platform/macos/mac_clipboard_bridge.mm
@@ -1399,6 +1403,8 @@ function(satellite_test_target name)
     satellite_test_warnings(${name})
     if(MSVC)
         target_link_options(${name} PRIVATE /DEBUG:FULL /OPT:REF /OPT:ICF)
+    elseif(MINGW)
+        target_link_options(${name} PRIVATE -static)
     endif()
     target_link_libraries(${name} PRIVATE satellite_test_watch
         $<$<NOT:$<BOOL:$<TARGET_PROPERTY:SATELLITE_MEASURES_LOCKS>>>:satellite_test_shared>)
@@ -1545,7 +1551,7 @@ function(satellite_link_sodium name)
         set(scope "${ARGV1}")
     endif()
     if(MINGW)
-        target_include_directories(${name} SYSTEM PRIVATE
+        target_include_directories(${name} SYSTEM ${scope}
             ${CMAKE_CURRENT_SOURCE_DIR}/lib/libsodium/libsodium-win64/include)
         target_link_directories(${name} ${scope}
             ${CMAKE_CURRENT_SOURCE_DIR}/lib/libsodium/libsodium-win64/lib)
@@ -1554,11 +1560,11 @@ function(satellite_link_sodium name)
         find_package(unofficial-sodium CONFIG REQUIRED)
         target_link_libraries(${name} ${scope} unofficial-sodium::sodium)
     elseif(SODIUM_FOUND)
-        target_include_directories(${name} SYSTEM PRIVATE ${SODIUM_INCLUDE_DIRS})
+        target_include_directories(${name} SYSTEM ${scope} ${SODIUM_INCLUDE_DIRS})
         target_link_directories(${name} ${scope} ${SODIUM_LIBRARY_DIRS})
         target_link_libraries(${name} ${scope} ${SODIUM_LIBRARIES})
     elseif(SODIUM_INCLUDE_DIR AND SODIUM_LIBRARY)
-        target_include_directories(${name} SYSTEM PRIVATE ${SODIUM_INCLUDE_DIR})
+        target_include_directories(${name} SYSTEM ${scope} ${SODIUM_INCLUDE_DIR})
         target_link_libraries(${name} ${scope} ${SODIUM_LIBRARY})
     else()
         message(FATAL_ERROR
@@ -1675,6 +1681,7 @@ elseif(WIN32)
     target_include_directories(satellite_test_win_screen PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     satellite_use_platform_headers(satellite_test_win_screen)
     satellite_link_win_picture(satellite_test_win_screen)
+    satellite_link_sodium(satellite_test_win_screen PUBLIC)
     satellite_test_warnings(satellite_test_win_screen)
     target_link_libraries(satellite_test_win_screen PUBLIC
         satellite_test_shared
@@ -1790,12 +1797,15 @@ satellite_add_pure_test(test_screen_pure_helpers tests/test_screen_pure_helpers.
 satellite_add_pure_test(test_screen_app_close_reliability tests/test_screen_app_close_reliability.cpp)
 satellite_add_pure_test(test_app_table tests/test_app_table.cpp)
 satellite_add_pure_test(test_steam_vdf tests/test_steam_vdf.cpp)
+satellite_link_sodium(test_steam_vdf)
 satellite_add_pure_test(test_library_index tests/test_library_index.cpp)
+satellite_link_sodium(test_library_index)
 target_link_libraries(test_library_index PRIVATE Threads::Threads)
 satellite_add_pure_test(test_library_index_lockstats tests/test_library_index.cpp
                         src/core/screen/library_index.cpp
                         ${SATELLITE_LAUNCHER_PARSER_SOURCES}
                         src/core/screen/app_table.cpp)
+satellite_link_sodium(test_library_index_lockstats)
 satellite_measure_locks(test_library_index_lockstats)
 target_link_libraries(test_library_index_lockstats PRIVATE Threads::Threads)
 satellite_add_pure_test(test_protocol7_steamos tests/test_protocol7_steamos.cpp)
@@ -2237,6 +2247,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             shell32
             ole32
             advapi32
+            bcrypt
             setupapi
             winmm
             avrt
@@ -2247,8 +2258,10 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     else()
         if(APPLE)
             set(SATELLITE_LOCK_LAW_PLATFORM macos)
+            set(SATELLITE_LOCK_LAW_CONFIG_SOURCE src/platform/macos/config.mm)
         else()
             set(SATELLITE_LOCK_LAW_PLATFORM linux)
+            set(SATELLITE_LOCK_LAW_CONFIG_SOURCE src/platform/linux/config.cpp)
         endif()
         set(SATELLITE_LOCK_LAW_EXTRA_SOURCES
             ${SATELLITE_CORE_SOURCES}
@@ -2266,7 +2279,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             src/net/receive_wake.cpp
             src/net/session_crypto.cpp
             src/platform/${SATELLITE_LOCK_LAW_PLATFORM}/globals.cpp
-            src/platform/${SATELLITE_LOCK_LAW_PLATFORM}/config.cpp
+            ${SATELLITE_LOCK_LAW_CONFIG_SOURCE}
             src/platform/posix/config_posix.cpp
         )
         list(REMOVE_ITEM SATELLITE_LOCK_LAW_EXTRA_SOURCES ${SATELLITE_SESSION_SOURCES})
@@ -2282,6 +2295,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
                 src/platform/macos/screen/mac_vdisplay.mm
             )
             set_source_files_properties(
+                src/platform/macos/config.mm
                 src/platform/macos/screen/mac_display_topology.mm
                 src/platform/macos/screen/mac_picture_port.mm
                 src/platform/macos/screen/mac_sound_port.mm
@@ -2432,13 +2446,15 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     )
     if(APPLE)
         set(SATELLITE_ROUTE_TEST_PLATFORM_SOURCES
-            src/platform/macos/config.cpp
+            src/platform/macos/config.mm
             src/platform/posix/config_posix.cpp
             src/platform/macos/globals.cpp
             src/platform/posix/crypto_posix.cpp
             src/platform/macos/gamepad_backend.cpp
             src/platform/macos/mac_hid_gamepad_adapter.cpp
         )
+        set_source_files_properties(src/platform/macos/config.mm
+            PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
         set(SATELLITE_ROUTE_TEST_PLATFORM_DIR
             ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/macos)
     else()
@@ -2476,17 +2492,20 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     satellite_link_opus(satellite_test_route_common PUBLIC)
     if(APPLE)
         target_link_libraries(satellite_test_route_common PUBLIC
+            satellite_platform_sys
             satellite_test_session_seams
             OpenSSL::SSL
             OpenSSL::Crypto
             Threads::Threads
             "-framework IOKit"
+            "-framework Foundation"
             "-framework CoreFoundation"
             "-framework CoreGraphics"
             "-framework ApplicationServices"
         )
     else()
         target_link_libraries(satellite_test_route_common PUBLIC
+            satellite_platform_sys
             satellite_test_session_seams
             satellite_test_shared
             OpenSSL::SSL
@@ -3072,6 +3091,7 @@ if(WIN32)
         user32
         shell32
         advapi32
+        bcrypt
         Threads::Threads
     )
     satellite_test_target(test_hidmaestro_helper_client)
@@ -3365,6 +3385,7 @@ if(TARGET satellite)
     foreach(cast_test IN LISTS SATELLITE_CAST_TESTS)
         satellite_add_pure_test(${cast_test} tests/${cast_test}.cpp)
         satellite_use_platform_headers(${cast_test})
+        satellite_link_sodium(${cast_test})
     endforeach()
     target_sources(test_cast_host PRIVATE src/app/cast_host.cpp)
     # The screen's owner with this port, as test_screen_service has it with the others.
@@ -3420,6 +3441,7 @@ if(SATELLITE_FUZZ AND TARGET satellite)
         # The standalone driver's main runs under the tests' watch.
         target_link_libraries(${cast_fuzz} PRIVATE satellite_test_watch OpenSSL::Crypto)
     endforeach()
+    satellite_link_sodium(fuzz_cast_auth)
 endif()
 
 # Parallel ctest scheduling metadata: tests that touch OS-global state, run

@@ -850,6 +850,7 @@
   "controllers.unplug": "Odspoji",
   "controllers.unplug.failed": "Nije moguće odspojiti kontroler",
   "pin.qr.alt": "QR kod za uparivanje sa Satelliteom",
+  "pin.qr.overflow": "Link za uparivanje je predug za QR kod",
   "pin.hint.closed-anytime": "Uređaji u blizini mogu zatražiti uparivanje u bilo kojem trenutku uz vaše odobrenje ovdje, ili otvorite 2-minutni PIN i QR prozor.",
   "devices.role.label": "Uloga za %1$s",
   "devices.role.admin": "Admin",

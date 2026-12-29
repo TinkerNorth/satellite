@@ -9,6 +9,7 @@
 
 #include "app/app_state.h"
 #include "core/controller_db_service.h"
+#include "core/file_util.h"
 #include "core/log_ring.h"
 #include "core/log_writer.h"
 #include "core/screen/stream_params.h"
@@ -70,13 +71,14 @@ static bool controllerAudioEnabled() { return g_configStore->current()->controll
 // reach it).
 static ControllerAudioPolicy controllerAudioPolicy() { return g_configStore->audioPolicy(); }
 
-std::string buildBackendStatusJson() {
+JsonOut buildBackendStatusJsonObj() {
     JsonOut j = backendJsonObj(probeBackend());
-    j["backends"] =
-        JsonOut::parse(satellite::buildBackendsJson(enumerateBackends(), controllerAudioEnabled()));
+    j["backends"] = satellite::buildBackendsJsonObj(enumerateBackends(), controllerAudioEnabled());
     j["driverInstallInFlight"] = isDriverInstallInFlight();
-    return jsonDump(j);
+    return j;
 }
+
+std::string buildBackendStatusJson() { return jsonDump(buildBackendStatusJsonObj()); }
 
 // Static facts that shape the catalog, folded over the host's enumerated
 // backends (registry identity, not live health — the catalog only changes on
@@ -90,8 +92,8 @@ satellite::CatalogBackendTraits catalogBackendTraits() {
 
 // GET /api/server/capabilities: CURRENT dynamic state (the static
 // what-exists layer is /api/catalog).
-std::string buildCapabilitiesJson(const HostMediaSupport& media,
-                                  const satellite::HostMediaCapabilities* mediaCaps) {
+JsonOut buildCapabilitiesJsonObj(const HostMediaSupport& media,
+                                 const satellite::HostMediaCapabilities* mediaCaps) {
     // Enumerate ONCE and thread it: backend/backends/motion/host must agree
     // within one response, so they can't each re-probe and race a driver
     // unplug mid-build. The singular `backend` object keeps the legacy shape.
@@ -110,14 +112,14 @@ std::string buildCapabilitiesJson(const HostMediaSupport& media,
     if (!primaryMac.empty()) j["macAddress"] = primaryMac;
     j["macAddresses"] = allMacs;
     j["backend"] = backendJsonObj(s);
-    j["backends"] = JsonOut::parse(satellite::buildBackendsJson(all, audio));
+    j["backends"] = satellite::buildBackendsJsonObj(all, audio);
     JsonOut motion;
     motion["available"] = (s.available && traits.ds4MotionSupported);
     j["motion"] = std::move(motion);
 
-    JsonOut host = JsonOut::parse(
-        satellite::buildHostBlockJson(traits, s.available, g_configStore->allowMouseControl(),
-                                      media, g_configStore->allowScreen(), mediaCaps));
+    JsonOut host =
+        satellite::buildHostBlockJsonObj(traits, s.available, g_configStore->allowMouseControl(),
+                                         media, g_configStore->allowScreen(), mediaCaps);
     // Protocol 7 additive host capabilities.
     const bool inputPlatformSupported = true;
     const bool pointerLive =
@@ -187,14 +189,15 @@ std::string buildCapabilitiesJson(const HostMediaSupport& media,
     // the waveform and its rumble reduction.
     audioBlock["hapticAudio"] = audioLive && policy.haptics && traits.dualsenseHapticAudioSupported;
     j["controllerAudio"] = std::move(audioBlock);
-    return jsonDump(j);
+    return j;
 }
 
-std::string readFile(const std::string& path) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f.is_open()) return "";
-    return {(std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()};
+std::string buildCapabilitiesJson(const HostMediaSupport& media,
+                                  const satellite::HostMediaCapabilities* mediaCaps) {
+    return jsonDump(buildCapabilitiesJsonObj(media, mediaCaps));
 }
+
+std::string readFile(const std::string& path) { return satellite::readFileString(path); }
 
 std::shared_ptr<const satellite::ControllerDbSnapshot>
 activeControllerDb(const satellite::ControllerDbService* controllerDb) {

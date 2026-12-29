@@ -2,6 +2,7 @@
 #include "hidmaestro_helper_client.h"
 
 #include "core/driver_inf.h"
+#include "core/file_util.h"
 #include "core/hex.h"
 #include "core/hidmaestro_device_watch.h"
 #include "core/json.h"
@@ -9,6 +10,7 @@
 #include "driver_pins.h"
 #include "hidmaestro_report.h"
 
+#include <bcrypt.h>
 #include <shellapi.h>
 #include <winsvc.h>
 
@@ -17,7 +19,6 @@
 #include <utility>
 #include <fstream>
 #include <memory>
-#include <random>
 #include <vector>
 
 namespace satellite {
@@ -133,18 +134,22 @@ DWORD brokerServicePid(bool tryStart) {
 }
 
 std::string readFileBytes(const std::wstring& path) {
-    std::ifstream f(path.c_str(), std::ios::binary);
-    if (!f.is_open()) return "";
-    return {(std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()};
+    return readFileString(std::filesystem::path(path));
+}
+
+void fillOsRandomBytes(uint8_t* dst, size_t len) {
+    if (BCryptGenRandom(nullptr, dst, static_cast<ULONG>(len), BCRYPT_USE_SYSTEM_PREFERRED_RNG) <
+        0) {
+        std::abort();
+    }
 }
 
 std::wstring makeInstallResultTempPath() {
     wchar_t tempDir[MAX_PATH];
     const DWORD n = GetTempPathW(MAX_PATH, tempDir);
     if (n == 0 || n >= MAX_PATH) return L"";
-    std::random_device rd;
     uint8_t randBytes[8];
-    for (uint8_t& b : randBytes) b = static_cast<uint8_t>(rd());
+    fillOsRandomBytes(randBytes, sizeof(randBytes));
     const std::string token = hexEncode(randBytes, sizeof(randBytes));
     const std::wstring wideToken(token.begin(), token.end());
     return std::wstring(tempDir, n) + L"satellite-hm-install-" +
@@ -524,7 +529,16 @@ bool roundTrip(HelperChannel& ch, const std::string& request, std::string& respo
 }
 
 std::string helloRequest() {
-    return "{\"op\":\"hello\",\"protocol\":" + std::to_string(HELPER_PROTOCOL_OFFERED) + "}";
+    JsonOut req;
+    req["op"] = "hello";
+    req["protocol"] = HELPER_PROTOCOL_OFFERED;
+    return jsonDump(req);
+}
+
+std::string shutdownRequest() {
+    JsonOut req;
+    req["op"] = "shutdown";
+    return jsonDump(req);
 }
 
 int32_t settledProtocol(const Json& hello) {
@@ -742,7 +756,7 @@ void HelperClient::connectBrokerAhead(std::shared_ptr<HelperChannel> recycled) {
         if (recycled->alive()) {
             const IoBudget budget = budgetFor(waitFor(HelperRequest::Deprovision), cancel_);
             std::string ignored;
-            if (writeLine(*recycled, "{\"op\":\"shutdown\"}", budget)) {
+            if (writeLine(*recycled, shutdownRequest(), budget)) {
                 readLine(*recycled, ignored, budget);
             }
         }
@@ -830,9 +844,8 @@ constexpr size_t kPipeTokenBytes = 16;
 // Unguessable per-session pipe name; the connecting client's PID is verified
 // against the process we spawned before any request is sent.
 std::wstring freshPipeName() {
-    std::random_device rd;
     uint8_t tokenBytes[kPipeTokenBytes];
-    for (uint8_t& byte : tokenBytes) byte = static_cast<uint8_t>(rd());
+    fillOsRandomBytes(tokenBytes, sizeof(tokenBytes));
     const std::string token = hexEncode(tokenBytes, sizeof(tokenBytes));
     const std::wstring wideToken(token.begin(), token.end());
     return L"\\\\.\\pipe\\satellite-hm-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
@@ -964,7 +977,7 @@ bool HelperClient::spawnHelper(HelperChannel& channel) {
 void HelperClient::stopLocked(bool sendShutdown) {
     if (channel_ != nullptr && sendShutdown) {
         std::string response;
-        requestLocked(HelperRequest::Shutdown, "{\"op\":\"shutdown\"}", response);
+        requestLocked(HelperRequest::Shutdown, shutdownRequest(), response);
         blockingRegion("helper.pipe");
         if (channel_ != nullptr && channel_->process != nullptr) {
             WaitForSingleObject(channel_->process, exitWaitMs_.load());

@@ -257,5 +257,27 @@ int main() {
 
             server.stop();
         }
+
+        {
+            TEST("RTSP hardening: rejects oversized Content-length (413), bad CSeq/headers (400), "
+                 "and strips response CRLF");
+            const std::string tooLarge =
+                handler.handleRequest("ANNOUNCE streamid=control/13/0 RTSP/1.0\r\nCSeq: "
+                                      "20\r\nContent-length: 70000\r\n\r\n");
+            EXPECT(tooLarge.find("RTSP/1.0 413 ") == 0U);
+
+            const std::string badCseq =
+                handler.handleRequest("OPTIONS rtsp://127.0.0.1 RTSP/1.0\r\nCSeq: abc\r\n\r\n");
+            EXPECT(badCseq.find("RTSP/1.0 400 ") == 0U);
+
+            const std::string badHdr = handler.handleRequest(
+                "OPTIONS rtsp://127.0.0.1 RTSP/1.0\r\nCSeq: 21\r\nNotAValidHeader\r\n\r\n");
+            EXPECT(badHdr.find("RTSP/1.0 400 ") == 0U);
+
+            const std::string safeResp = RtspSessionHandler::buildResponse(
+                200, "OK\r\nInjected: 1", 22, {{"X-Test", "val\r\nEvil: yes"}});
+            EXPECT(safeResp.find("\r\nInjected:") == std::string::npos);
+            EXPECT(safeResp.find("\r\nEvil:") == std::string::npos);
+        }
     });
 }

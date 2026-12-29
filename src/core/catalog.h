@@ -7,6 +7,7 @@
 #pragma once
 
 #include "controller_db.h"
+#include "core/json.h"
 #include "core/screen/display_strategy_policy.h"
 #include "core/screen/stream_params.h"
 #include "types.h"
@@ -166,6 +167,10 @@ struct HostMediaCapabilities {
 // switch. `screen` and `sound` come from `media` and share the `allowScreen`
 // switch: the PC's sound travels with its screen. When `mediaCaps` is non-null,
 // the additive D-95 strategy/display/HDR/sound fields are attached as well.
+JsonOut buildHostBlockJsonObj(const CatalogBackendTraits& traits, bool backendAvailable,
+                              bool allowMouseControl = true, const HostMediaSupport& media = {},
+                              bool allowScreen = false,
+                              const HostMediaCapabilities* mediaCaps = nullptr);
 std::string buildHostBlockJson(const CatalogBackendTraits& traits, bool backendAvailable,
                                bool allowMouseControl = true, const HostMediaSupport& media = {},
                                bool allowScreen = false,

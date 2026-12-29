@@ -49,35 +49,11 @@ void WinClipboardBridge::stop() {
 }
 
 void WinClipboardBridge::onClientClipboard(uint32_t /*token*/, const ClipboardMessage& msg) {
-    if (msg.mimeType != CLIPBOARD_MIME_TEXT_PLAIN || msg.chunkTotal == 0U ||
-        msg.chunkIdx >= msg.chunkTotal) {
-        return;
-    }
-
     bool readyToApply = false;
     {
         const std::lock_guard<TrackedMutex> lock(mtx_);
-        if (msg.chunkIdx == 0U || msg.transferId != reassemblyTransferId_) {
-            reassemblyTransferId_ = msg.transferId;
-            reassemblyExpectedChunks_ = msg.chunkTotal;
-            reassemblyReceivedChunks_ = 0U;
-            reassemblyBuffer_.clear();
-        }
-        if (msg.chunkIdx != reassemblyReceivedChunks_) return;
-        const std::string_view piece = msg.chunk();
-        if (reassemblyBuffer_.size() + piece.size() > MAX_CLIPBOARD_UTF8_BYTES) {
-            reassemblyBuffer_.clear();
-            reassemblyExpectedChunks_ = 0U;
-            reassemblyReceivedChunks_ = 0U;
-            return;
-        }
-        reassemblyBuffer_.append(piece.data(), piece.size());
-        reassemblyReceivedChunks_++;
-        if (reassemblyReceivedChunks_ == reassemblyExpectedChunks_) {
-            pendingWriteUtf8_ = std::move(reassemblyBuffer_);
-            reassemblyBuffer_.clear();
-            reassemblyExpectedChunks_ = 0U;
-            reassemblyReceivedChunks_ = 0U;
+        if (auto completed = reassembler_.push(msg)) {
+            pendingWriteUtf8_ = std::move(*completed);
             hasPendingWrite_ = true;
             readyToApply = true;
         }

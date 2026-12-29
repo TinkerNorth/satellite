@@ -4,8 +4,9 @@
 #include "globals.h"
 #include "config_posix.h"
 
-#include "core/log_writer.h"
 #include "core/checked_io.h"
+#include "core/log_rotation.h"
+#include "core/log_writer.h"
 #include "core/xdg_base_dir.h"
 
 #include <fcntl.h>
@@ -33,7 +34,6 @@ namespace {
 constexpr size_t kMaxLogFileBytes = size_t{5} * 1024 * 1024;
 constexpr int kLogRetentionDays = 7;
 constexpr int kMaxRotatedSuffix = 100;
-constexpr size_t kLogExtensionLength = 4;
 constexpr auto kReopenRetry = std::chrono::seconds(1);
 constexpr auto kRetention = std::chrono::hours(24 * kLogRetentionDays);
 
@@ -54,17 +54,6 @@ std::string logFileName(const std::tm& day) {
                                       day.tm_year + 1900, day.tm_mon + 1, day.tm_mday);
     // A name that did not format is no log file; the caller treats it as none.
     return satellite::io::formatted(written, name) ? std::string(name) : std::string();
-}
-
-void deleteOlderThan(const std::string& dir) {
-    const auto cutoff = std::filesystem::file_time_type::clock::now() - kRetention;
-    std::error_code ec;
-    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-        std::error_code entryEc;
-        if (it->path().extension() != ".log" || !it->is_regular_file(entryEc)) continue;
-        const auto written = it->last_write_time(entryEc);
-        if (!entryEc && written < cutoff) std::filesystem::remove(it->path(), entryEc);
-    }
 }
 
 class FileLogSink : public satellite::ILogSink {
@@ -105,7 +94,7 @@ class FileLogSink : public satellite::ILogSink {
     }
 
     void purge() override {
-        if (!dir_.empty()) deleteOlderThan(dir_);
+        if (!dir_.empty()) satellite::purgeOldLogs(std::filesystem::path(dir_), kRetention);
     }
 
   private:
@@ -133,11 +122,8 @@ class FileLogSink : public satellite::ILogSink {
 
     bool rotateOversized() {
         const std::string current = path_;
-        const std::string stem = current.substr(0, current.size() - kLogExtensionLength);
-        for (int n = 1; n < kMaxRotatedSuffix; ++n) {
-            std::error_code ec;
-            std::filesystem::rename(current, stem + "." + std::to_string(n) + ".log", ec);
-            if (!ec) return openPath(current, day_);
+        if (satellite::rotateLogFile(std::filesystem::path(current), kMaxRotatedSuffix)) {
+            return openPath(current, day_);
         }
         bytes_ = 0;
         return false;

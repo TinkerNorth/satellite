@@ -109,4 +109,7 @@ class IScreenCryptoPort {
 // Default production crypto adapter (defined in src/net/screen_crypto_adapter.cpp).
 IScreenCryptoPort& defaultScreenCryptoPort() noexcept;
 
+std::string encodeBase64DataUrl(std::string_view mimeType, std::string_view bytes,
+                                size_t maxTotalBytes);
+
 } // namespace satellite::screen

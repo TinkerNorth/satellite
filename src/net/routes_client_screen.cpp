@@ -8,11 +8,11 @@
 #include "core/catalog.h"
 #include "core/controller_db.h"
 #include "core/hex.h"
-#include "core/ipv4_util.h"
 #include "core/json.h"
 #include "core/screen/screen_api.h"
 #include "core/screen/steam_vdf.h"
 #include "core/session_service.h"
+#include "net/net_compat.h"
 #include "net/routes_common.h"
 #include "net/screen_json.h"
 
@@ -85,7 +85,7 @@ void writeScreenRoute(const RouteServices& services, const Request& req, Respons
         return;
     }
     satellite::screen::ScreenCaller caller{auth.deviceId, auth.device.name, auth.pairingKey,
-                                           satellite::parseIPv4Nbo(req.remote_addr),
+                                           netParseIPv4Nbo(req.remote_addr.c_str()),
                                            auth.device.role};
     const ScreenAnswer answer = services.screen->put(caller, request);
     sodium_memzero(caller.pairingKey.data(), caller.pairingKey.size());
@@ -176,7 +176,7 @@ void overlayScreenRoute(const RouteServices& services, const Request& req, Respo
 void castTargetsRoute(const RouteServices& services, const Request& req, Response& res) {
     ClientAuth auth;
     if (!screenAuthed(services, req, res, auth)) return;
-    const uint32_t asker = satellite::parseIPv4Nbo(req.remote_addr);
+    const uint32_t asker = netParseIPv4Nbo(req.remote_addr.c_str());
     replyJson(res,
               jsonDump(satellite::screen::castTargetsJson(services.screen->castTargets(asker))));
 }
@@ -304,7 +304,7 @@ void createStreamV8Route(const RouteServices& services, const Request& req, Resp
         return;
     }
     satellite::screen::ScreenCaller caller{auth.deviceId, auth.device.name, auth.pairingKey,
-                                           satellite::parseIPv4Nbo(req.remote_addr),
+                                           netParseIPv4Nbo(req.remote_addr.c_str()),
                                            auth.device.role};
     satellite::screen::StreamEntry entry;
     satellite::screen::StreamSalt salt{};

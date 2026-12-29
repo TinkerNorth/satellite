@@ -2,11 +2,10 @@
 #include "net/dtls_transport.h"
 
 #include "core/bits.h"
-#include "core/cast/sha1_hmac.h"
+#include "net/x509_self_signed.h"
 
 #include <openssl/crypto.h>
 #include <openssl/err.h>
-#include <openssl/rand.h>
 #include <openssl/srtp.h>
 
 #include <algorithm>
@@ -20,8 +19,7 @@ constexpr const char* DTLS_SRTP_PROFILES =
     "SRTP_AEAD_AES_128_GCM:SRTP_AEAD_AES_256_GCM:SRTP_AES128_CM_SHA1_80";
 constexpr const char* DTLS_SRTP_EXPORTER_LABEL = "EXTRACTOR-dtls_srtp";
 constexpr size_t DTLS_RECORD_HEADER_BYTES = 13;
-constexpr long CERT_NOT_BEFORE_OFFSET_S = -86'400L;     // 1 day skew grace
-constexpr long CERT_NOT_AFTER_OFFSET_S = 30L * 86'400L; // 30 days
+constexpr long CERT_VALID_DAYS = 30L;
 
 // WebRTC peers use ephemeral self-signed certificates whose trust comes from the
 // SDP SHA-256 fingerprint verified in constant time in verifyPeerAndExportKeys().
@@ -66,48 +64,18 @@ void profileKeySizes(SrtpProfile profile, size_t& keyLen, size_t& saltLen) noexc
 } // namespace
 
 std::optional<EphemeralDtlsIdentity> EphemeralDtlsIdentity::generate() {
-    KeyHandle key(EVP_EC_gen("P-256"));
-    if (!key) return std::nullopt;
-
-    X509Handle cert(X509_new());
-    if (!cert) return std::nullopt;
-    if (X509_set_version(cert.get(), 2) != 1) return std::nullopt;
-
-    std::array<uint8_t, 8> serialBytes{};
-    if (RAND_bytes(serialBytes.data(), static_cast<int>(serialBytes.size())) != 1) {
-        return std::nullopt;
-    }
-    // Positive 63-bit serial number.
-    uint64_t serial = bits::loadBe64(serialBytes.data()) & 0x7FFFFFFFFFFFFFFFULL;
-    if (serial == 0) serial = 1;
-    if (ASN1_INTEGER_set_uint64(X509_get_serialNumber(cert.get()), serial) != 1) {
-        return std::nullopt;
-    }
-
-    if (X509_gmtime_adj(X509_getm_notBefore(cert.get()), CERT_NOT_BEFORE_OFFSET_S) == nullptr ||
-        X509_gmtime_adj(X509_getm_notAfter(cert.get()), CERT_NOT_AFTER_OFFSET_S) == nullptr) {
-        return std::nullopt;
-    }
-
-    X509NameHandle name(X509_NAME_new());
-    if (!name) return std::nullopt;
-    const auto* cn = reinterpret_cast<const unsigned char*>("satellite-cast");
-    if (X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC, cn, -1, -1, 0) != 1) {
-        return std::nullopt;
-    }
-    if (X509_set_subject_name(cert.get(), name.get()) != 1) return std::nullopt;
-    if (X509_set_issuer_name(cert.get(), name.get()) != 1) return std::nullopt;
-    if (X509_set_pubkey(cert.get(), key.get()) != 1) return std::nullopt;
-    if (X509_sign(cert.get(), key.get(), EVP_sha256()) <= 0) return std::nullopt;
+    auto generated =
+        generateSelfSignedX509(SelfSignedKeyKind::EcP256, "satellite-cast", CERT_VALID_DAYS);
+    if (!generated) return std::nullopt;
 
     EphemeralDtlsIdentity id;
     unsigned int digestLen = 0;
-    if (X509_digest(cert.get(), EVP_sha256(), id.fingerprint.data(), &digestLen) != 1 ||
+    if (X509_digest(generated->cert.get(), EVP_sha256(), id.fingerprint.data(), &digestLen) != 1 ||
         digestLen != id.fingerprint.size()) {
         return std::nullopt;
     }
-    id.key = std::move(key);
-    id.cert = std::move(cert);
+    id.key = std::move(generated->key);
+    id.cert = std::move(generated->cert);
     return id;
 }
 
@@ -295,7 +263,7 @@ void DtlsTransport::verifyPeerAndExportKeys() {
         fail();
         return;
     }
-    if (!cast::constantTimeEqual(actual, expectedRemote_)) {
+    if (CRYPTO_memcmp(actual.data(), expectedRemote_.data(), actual.size()) != 0) {
         fail();
         return;
     }

@@ -1,53 +1,32 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "session_crypto.h"
 #include "core/bits.h"
+#include "net/hkdf_sha256.h"
 
 #include <sodium.h>
 
+#include <array>
 #include <cstring>
+#include <span>
 
 namespace bits = satellite::bits;
 
-namespace {
-
-void hmacSha256(const uint8_t* key, size_t keyLen, const uint8_t* msg, size_t msgLen,
-                uint8_t out[crypto_auth_hmacsha256_BYTES]) {
-    crypto_auth_hmacsha256_state st;
-    crypto_auth_hmacsha256_init(&st, key, keyLen);
-    crypto_auth_hmacsha256_update(&st, msg, msgLen);
-    crypto_auth_hmacsha256_final(&st, out);
+void fillRandomBytes(uint8_t* dst, size_t len) noexcept {
+    if (dst != nullptr && len > 0U) randombytes_buf(dst, len);
 }
-
-int hexNibbleAt(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-} // namespace
 
 void deriveSessionKeyEx(const uint8_t pairingKey[CRYPTO_KEY_SIZE], const uint8_t* sessionSalt,
                         size_t saltLen, uint32_t token, uint8_t outSessionKey[CRYPTO_KEY_SIZE]) {
-    // RFC 5869: PRK = HMAC(salt, IKM); OKM(32) = T1 = HMAC(PRK, info | 0x01).
-    uint8_t prk[crypto_auth_hmacsha256_BYTES];
-    hmacSha256(sessionSalt, saltLen, pairingKey, CRYPTO_KEY_SIZE, prk);
+    static constexpr char INFO_LABEL[] = "satellite-session-v1";
+    std::array<uint8_t, sizeof(INFO_LABEL) - 1 + 4> info{};
+    std::memcpy(info.data(), INFO_LABEL, sizeof(INFO_LABEL) - 1);
+    bits::storeBe32(info.data() + sizeof(INFO_LABEL) - 1, token);
 
-    static const char infoLabel[] = "satellite-session-v1";
-    uint8_t info[sizeof(infoLabel) - 1 + 4 + 1];
-    std::memcpy(info, infoLabel, sizeof(infoLabel) - 1);
-    info[sizeof(infoLabel) - 1 + 0] = (uint8_t)(token >> 24U);
-    info[sizeof(infoLabel) - 1 + 1] = (uint8_t)(token >> 16U);
-    info[sizeof(infoLabel) - 1 + 2] = (uint8_t)(token >> 8U);
-    info[sizeof(infoLabel) - 1 + 3] = (uint8_t)(token);
-    info[sizeof(infoLabel) - 1 + 4] = 0x01;
-
-    uint8_t t1[crypto_auth_hmacsha256_BYTES];
-    hmacSha256(prk, sizeof(prk), info, sizeof(info), t1);
-    static_assert(sizeof(t1) == CRYPTO_KEY_SIZE, "one HKDF block fills the session key");
-    std::memcpy(outSessionKey, t1, CRYPTO_KEY_SIZE);
-    sodium_memzero(prk, sizeof(prk));
-    sodium_memzero(t1, sizeof(t1));
+    auto okm = satellite::net::hkdfSha256SingleBlock({sessionSalt, saltLen},
+                                                     {pairingKey, CRYPTO_KEY_SIZE}, info);
+    static_assert(okm.size() == CRYPTO_KEY_SIZE, "one HKDF block fills the session key");
+    std::memcpy(outSessionKey, okm.data(), CRYPTO_KEY_SIZE);
+    sodium_memzero(okm.data(), okm.size());
 }
 
 void deriveSessionKey(const uint8_t pairingKey[CRYPTO_KEY_SIZE],
@@ -59,12 +38,11 @@ void deriveSessionKey(const uint8_t pairingKey[CRYPTO_KEY_SIZE],
 std::string computeHmacProof(const uint8_t pairingKey[CRYPTO_KEY_SIZE],
                              const std::string& deviceId) {
     const std::string msg = "satellite-proof:" + deviceId;
-    uint8_t mac[crypto_auth_hmacsha256_BYTES];
-    hmacSha256(pairingKey, CRYPTO_KEY_SIZE, reinterpret_cast<const uint8_t*>(msg.data()),
-               msg.size(), mac);
+    auto mac = satellite::net::hmacSha256(
+        {pairingKey, CRYPTO_KEY_SIZE}, {reinterpret_cast<const uint8_t*>(msg.data()), msg.size()});
     char hex[crypto_auth_hmacsha256_BYTES * 2 + 1];
-    sodium_bin2hex(hex, sizeof(hex), mac, sizeof(mac));
-    sodium_memzero(mac, sizeof(mac));
+    sodium_bin2hex(hex, sizeof(hex), mac.data(), mac.size());
+    sodium_memzero(mac.data(), mac.size());
     return {hex};
 }
 
@@ -72,18 +50,20 @@ bool verifyHmacProof(const uint8_t pairingKey[CRYPTO_KEY_SIZE], const std::strin
                      const std::string& proofHex) {
     if (proofHex.size() != size_t{crypto_auth_hmacsha256_BYTES} * 2) return false;
     uint8_t supplied[crypto_auth_hmacsha256_BYTES];
-    for (size_t i = 0; i < sizeof(supplied); i++) {
-        int hi = hexNibbleAt(proofHex[i * 2]);
-        int lo = hexNibbleAt(proofHex[i * 2 + 1]);
-        if (hi < 0 || lo < 0) return false;
-        supplied[i] = bits::fromNibbles(static_cast<uint8_t>(hi), static_cast<uint8_t>(lo));
+    size_t binLen = 0;
+    const char* hexEnd = nullptr;
+    if (sodium_hex2bin(supplied, sizeof(supplied), proofHex.data(), proofHex.size(), nullptr,
+                       &binLen, &hexEnd) != 0 ||
+        binLen != sizeof(supplied) || hexEnd != proofHex.data() + proofHex.size()) {
+        sodium_memzero(supplied, sizeof(supplied));
+        return false;
     }
     const std::string msg = "satellite-proof:" + deviceId;
-    uint8_t expected[crypto_auth_hmacsha256_BYTES];
-    hmacSha256(pairingKey, CRYPTO_KEY_SIZE, reinterpret_cast<const uint8_t*>(msg.data()),
-               msg.size(), expected);
-    const bool ok = sodium_memcmp(supplied, expected, sizeof(expected)) == 0;
-    sodium_memzero(expected, sizeof(expected));
+    auto expected = satellite::net::hmacSha256(
+        {pairingKey, CRYPTO_KEY_SIZE}, {reinterpret_cast<const uint8_t*>(msg.data()), msg.size()});
+    const bool ok = sodium_memcmp(supplied, expected.data(), expected.size()) == 0;
+    sodium_memzero(supplied, sizeof(supplied));
+    sodium_memzero(expected.data(), expected.size());
     return ok;
 }
 

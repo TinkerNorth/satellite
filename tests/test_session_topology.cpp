@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "../src/core/session_service.h"
+#include "../src/net/session_crypto.h"
 
 #include <array>
 #include <atomic>
@@ -755,6 +756,31 @@ void test_aLostPadWaitsOutATopologyChangeInFlight() {
     EXPECT_EQ(svc.totalActiveControllers(), 1);
 }
 
+void test_sessionRngFailClosedAndEntropy() {
+    TEST("H1: SessionService fails closed on null RNG and draws unique CSPRNG tokens/salts");
+    GatedPlugBackend backend;
+    SilentClient client;
+    SilentLog log;
+    SessionService svc(backend, client, log);
+    svc.setRandomBytes(nullptr);
+    const SessionUpsertResult denied = svc.upsertSession(
+        "dish-null-rng", "NullRng", "127.0.0.1", PAIRING_KEY, {}, false, PROTOCOL_VERSION_V7);
+    EXPECT(!denied.ok);
+    EXPECT_EQ(denied.error, std::string(UPSERT_ERROR_RNG_UNAVAILABLE));
+    EXPECT_EQ(denied.token, 0U);
+    EXPECT_EQ(svc.activeSessionCount(), 0);
+
+    svc.setRandomBytes(fillRandomBytes);
+    const SessionUpsertResult a = svc.upsertSession("dish-csprng-a", "A", "127.0.0.1", PAIRING_KEY,
+                                                    {}, false, PROTOCOL_VERSION_V7);
+    const SessionUpsertResult b = svc.upsertSession("dish-csprng-b", "B", "127.0.0.1", PAIRING_KEY,
+                                                    {}, false, PROTOCOL_VERSION_V7);
+    EXPECT(a.ok && b.ok);
+    EXPECT(a.token != 0U && b.token != 0U && a.token != b.token);
+    EXPECT_EQ(a.sessionSaltLen, static_cast<size_t>(SESSION_SALT_SIZE_V7));
+    EXPECT(std::memcmp(a.sessionSalt, b.sessionSalt, SESSION_SALT_SIZE_V7) != 0);
+}
+
 } // namespace
 
 int main() {
@@ -764,5 +790,6 @@ int main() {
         test_padKeepsSubmittingThroughItsSessionsControllerPlug();
         test_putKeepsTheOldTokenThroughItsPlugThenTheNewOne();
         test_aLostPadWaitsOutATopologyChangeInFlight();
+        test_sessionRngFailClosedAndEntropy();
     });
 }

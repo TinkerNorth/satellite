@@ -639,6 +639,9 @@ void testRumbleHotStateReduceHapticZeroAlloc() {
     NoAllocClient client;
     NullLog log;
     SessionService svc(pad, client, log);
+    svc.setRandomBytes([next = uint8_t{1}](uint8_t* dst, size_t n) mutable {
+        for (size_t i = 0; i < n; ++i) dst[i] = ++next;
+    });
     CryptoKey pairingKey{};
     pairingKey.fill(0x2A);
     ControllerDescriptor desc;

@@ -5,6 +5,7 @@
 
 #include "config.h"
 #include "globals.h"
+#include "platform/windows/win_utf8.h"
 #include "resource.h"
 #include "tray_icon.h"
 
@@ -23,13 +24,7 @@ namespace shell_integration {
 
 namespace {
 
-std::wstring toWide(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
-}
+std::wstring toWide(const std::string& s) { return satellite::win::utf8ToWide(s); }
 
 // Inlined rather than shared from app_lifecycle: shell_integration is the lower layer.
 std::wstring exePathWide() {

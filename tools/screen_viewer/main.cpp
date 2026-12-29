@@ -79,12 +79,11 @@ struct SplitMix64 {
 
 bool decodeHexBytes(std::string_view hex, uint8_t* out, size_t len) noexcept {
     if (hex.size() != len * 2U) return false;
-    for (size_t i = 0U; i < len; ++i) {
-        const char* const pair = hex.data() + i * 2U;
-        const auto [end, ec] = std::from_chars(pair, pair + 2, out[i], 16);
-        if (ec != std::errc{} || end != pair + 2) return false;
-    }
-    return true;
+    if (len == 0U) return true;
+    size_t binLen = 0U;
+    const char* end = nullptr;
+    return sodium_hex2bin(out, len, hex.data(), hex.size(), nullptr, &binLen, &end) == 0 &&
+           binLen == len && end == hex.data() + hex.size();
 }
 
 struct Options {

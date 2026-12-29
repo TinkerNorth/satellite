@@ -2,6 +2,7 @@
 #include "core/screen/library_index.h"
 
 #include "core/hex.h"
+#include "core/http_etag.h"
 
 #include <algorithm>
 #include <array>
@@ -62,21 +63,7 @@ std::string makeFileArtEtag(AppArtVariant variant, const std::filesystem::path& 
 }
 
 bool ifNoneMatchMatches(std::string_view header, std::string_view etag) {
-    if (header.empty() || etag.empty()) return false;
-    size_t pos = 0;
-    while (pos < header.size()) {
-        const size_t comma = header.find(',', pos);
-        const size_t end = comma == std::string_view::npos ? header.size() : comma;
-        std::string_view tag = header.substr(pos, end - pos);
-        pos = comma == std::string_view::npos ? header.size() : (comma + 1U);
-        while (!tag.empty() && (tag.front() == ' ' || tag.front() == '\t')) tag.remove_prefix(1U);
-        while (!tag.empty() && (tag.back() == ' ' || tag.back() == '\t')) tag.remove_suffix(1U);
-        if (tag.empty()) continue;
-        if (tag == "*") return true;
-        if (tag.starts_with("W/")) tag.remove_prefix(2U);
-        if (tag == etag) return true;
-    }
-    return false;
+    return satellite::ifNoneMatchMatches(header, etag);
 }
 
 std::string makeInlineArtEtag(AppArtVariant variant, std::string_view bytes,

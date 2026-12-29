@@ -18,7 +18,7 @@ std::vector<DiscoveredLauncherGame> parseHeroicInstalledJson(std::string_view js
                                                              std::string_view runner) {
     std::vector<DiscoveredLauncherGame> out;
     Json root;
-    if (!jsonParse(std::string(jsonText), root)) return out;
+    if (!jsonParse(jsonText, root)) return out;
 
     auto addEntry = [&](const std::string& key, const Json& obj) {
         if (!obj.is_object()) return;
@@ -62,7 +62,7 @@ std::unordered_map<std::string, HeroicLibraryMeta>
 parseHeroicLibraryCacheJson(std::string_view jsonText, std::string_view runner) {
     std::unordered_map<std::string, HeroicLibraryMeta> out;
     Json root;
-    if (!jsonParse(std::string(jsonText), root)) return out;
+    if (!jsonParse(jsonText, root)) return out;
 
     auto ingestItem = [&](const Json& obj) {
         if (!obj.is_object()) return;
@@ -129,7 +129,7 @@ std::unordered_map<std::string, HeroicTimestampEntry>
 parseHeroicTimestampJson(std::string_view jsonText) {
     std::unordered_map<std::string, HeroicTimestampEntry> out;
     Json root;
-    if (!jsonParse(std::string(jsonText), root) || !root.is_object()) return out;
+    if (!jsonParse(jsonText, root) || !root.is_object()) return out;
 
     for (auto it = root.begin(); it != root.end(); ++it) {
         if (!it.value().is_object()) continue;
@@ -164,7 +164,7 @@ parseHeroicTimestampJson(std::string_view jsonText) {
 std::vector<DiscoveredLauncherGame> parseHeroicSideloadJson(std::string_view jsonText) {
     std::vector<DiscoveredLauncherGame> out;
     Json root;
-    if (!jsonParse(std::string(jsonText), root)) return out;
+    if (!jsonParse(jsonText, root)) return out;
 
     const Json* games = nullptr;
     if (root.is_object() && root.contains("games") && root["games"].is_array()) {

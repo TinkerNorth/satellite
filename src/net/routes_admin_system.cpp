@@ -368,9 +368,9 @@ void diagnosticsRoute(const RouteServices& services, const httplib::Server* clie
     if (services.controllerDb != nullptr) in.controllerDb = services.controllerDb->status();
     readDiagnosticsSessions(svc, *cfg, in);
     const uint64_t maxUs = g_maxLoopUs.load(std::memory_order_relaxed);
-    satellite::jsonParse(buildDebugJson(readDebugFields(services, clientApi, maxUs)), in.debug);
-    satellite::jsonParse(buildBackendStatusJson(), in.backends);
-    satellite::jsonParse(satellite::serializeConfig(*cfg), in.config);
+    in.debug = satellite::toJson(buildDebugJsonObj(readDebugFields(services, clientApi, maxUs)));
+    in.backends = satellite::toJson(buildBackendStatusJsonObj());
+    in.config = satellite::toJson(satellite::serializeConfigObj(*cfg));
     in.log = recentLogLines();
     replyJson(res, jsonDump(satellite::buildDiagnosticsBundle(in)));
 }

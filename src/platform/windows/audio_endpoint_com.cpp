@@ -2,6 +2,7 @@
 
 #include "audio_endpoint_com.h"
 #include "core/checked_io.h"
+#include "platform/windows/win_utf8.h"
 
 #include "core/types.h"
 
@@ -47,22 +48,10 @@ const DEVPROPKEY kDevpkeyDeviceHardwareIds = {
 using GetProcessingPeriodProc = HRESULT(STDMETHODCALLTYPE*)(void*, LPCWSTR, INT, INT64*, INT64*);
 using SetDefaultEndpointProc = HRESULT(STDMETHODCALLTYPE*)(void*, LPCWSTR, INT);
 
-std::wstring toWide(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
-}
+std::wstring toWide(const std::string& s) { return satellite::win::utf8ToWide(s); }
 
 std::string toUtf8(const wchar_t* s, size_t len) {
-    if ((s == nullptr) || len == 0) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, s, static_cast<int>(len), nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return {};
-    std::string out(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, s, static_cast<int>(len), out.data(), n, nullptr, nullptr);
-    return out;
+    return (s != nullptr) ? satellite::win::wideToUtf8(std::wstring_view(s, len)) : std::string();
 }
 
 std::string toUtf8(const wchar_t* s) {

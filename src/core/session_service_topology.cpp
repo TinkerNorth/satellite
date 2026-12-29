@@ -8,20 +8,12 @@
 #include "core/session/hot_publish.h"
 
 #include <cstring>
-#include <random>
 
 namespace sess = satellite::session;
 
 namespace {
 
 constexpr const char* CONNECTION_ID_PREFIX = "conn_";
-
-uint32_t makeRandomToken() {
-    static std::random_device rd;
-    static std::mt19937 gen(rd());
-    std::uniform_int_distribution<uint32_t> dist(1, UINT32_MAX);
-    return dist(gen);
-}
 
 } // namespace
 
@@ -163,43 +155,74 @@ void SessionService::closeBusIfIdle(bool idle) {
 
 // ---- Session Minting & HotTable Publishing ----
 
+SessionService::RandomBytesFn SessionService::defaultRandomBytes() {
+#ifdef SATELLITE_BUILD_TESTS
+    static std::atomic<uint64_t> nextSeed{1ULL};
+    const uint64_t seed =
+        nextSeed.fetch_add(1ULL, std::memory_order_relaxed) * 0x9E3779B97F4A7C15ULL;
+    return [state = seed](uint8_t* dst, size_t len) mutable {
+        for (size_t off = 0; off < len; off += 8) {
+            state += 0x9E3779B97F4A7C15ULL;
+            uint64_t z = state;
+            z = (z ^ (z >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27U)) * 0x94D049BB133111EBULL;
+            z ^= (z >> 31U);
+            const size_t chunk = std::min<size_t>(sizeof(z), len - off);
+            std::memcpy(dst + off, &z, chunk);
+        }
+    };
+#else
+    return {};
+#endif
+}
+
+uint32_t SessionService::randomNonZero32Locked() {
+    uint32_t value = 0U;
+    for (int attempt = 0; attempt < 64 && value == 0U; ++attempt) {
+        randomBytes_(reinterpret_cast<uint8_t*>(&value), sizeof(value));
+    }
+    return value != 0U ? value : 1U;
+}
+
 uint32_t SessionService::generateUniqueToken() {
     uint32_t token = 0;
-    do { token = makeRandomToken(); } while (connections_.count(token) != 0U);
+    do { token = randomNonZero32Locked(); } while (connections_.count(token) != 0U);
     return token;
 }
 
-bool SessionService::reserveSessionLocked(const std::string& deviceId,
-                                          const std::string& deviceName, SessionMint& mint) {
-    const int slot = hot_.findFree();
-    if (slot < 0) {
-        log_.logMsg(LogLevel::WARN, "service",
-                    "Session refused for " + deviceName + ": all " + std::to_string(MAX_SESSIONS) +
-                        " session slots are in use");
-        return false;
+const char* SessionService::prepareSessionMintLocked(const std::string& deviceId,
+                                                     const std::string& deviceName,
+                                                     const uint8_t pairingKey[CRYPTO_KEY_SIZE],
+                                                     Connection*& outExisting, SessionMint& mint) {
+    if (!randomBytes_) {
+        log_.logMsg(LogLevel::ERR, "service",
+                    "Session refused for " + deviceName + ": CSPRNG not configured");
+        return UPSERT_ERROR_RNG_UNAVAILABLE;
     }
-    Connection& row = mint.row;
-    do {
-        row.connectionId = CONNECTION_ID_PREFIX + hexEncodeBE32(makeRandomToken());
-    } while (findByConnectionId(row.connectionId) != nullptr);
-    row.deviceId = deviceId;
-    row.hot = &hot_.slots[static_cast<size_t>(slot)];
-    row.slot = slot;
-    row.row = ++nextRow_;
-    row.connectedAt = std::chrono::steady_clock::now();
-    return true;
-}
-
-void SessionService::mintSessionKeyLocked(const uint8_t pairingKey[CRYPTO_KEY_SIZE],
-                                          SessionMint& mint) {
+    outExisting = findByDeviceId(deviceId);
+    if (outExisting == nullptr) {
+        const int slot = hot_.findFree();
+        if (slot < 0) {
+            log_.logMsg(LogLevel::WARN, "service",
+                        "Session refused for " + deviceName + ": all " +
+                            std::to_string(MAX_SESSIONS) + " session slots are in use");
+            return UPSERT_ERROR_TOO_MANY_SESSIONS;
+        }
+        Connection& row = mint.row;
+        do {
+            row.connectionId = CONNECTION_ID_PREFIX + hexEncodeBE32(randomNonZero32Locked());
+        } while (findByConnectionId(row.connectionId) != nullptr);
+        row.deviceId = deviceId;
+        row.hot = &hot_.slots[static_cast<size_t>(slot)];
+        row.slot = slot;
+        row.row = ++nextRow_;
+        row.connectedAt = std::chrono::steady_clock::now();
+    }
     mint.token = generateUniqueToken();
     const size_t saltLen =
         (mint.saltLen == SESSION_SALT_SIZE_V7) ? SESSION_SALT_SIZE_V7 : SESSION_SALT_SIZE;
     mint.saltLen = saltLen;
-    for (size_t i = 0; i < saltLen; i += 4) {
-        const uint32_t r = makeRandomToken();
-        std::memcpy(mint.salt + i, &r, 4);
-    }
+    randomBytes_(mint.salt, saltLen);
     if (keyDeriverEx_) {
         keyDeriverEx_(pairingKey, mint.salt, saltLen, mint.token, mint.key);
     } else if (keyDeriver_) {
@@ -207,6 +230,7 @@ void SessionService::mintSessionKeyLocked(const uint8_t pairingKey[CRYPTO_KEY_SI
     } else {
         std::memcpy(mint.key, pairingKey, CRYPTO_KEY_SIZE);
     }
+    return nullptr;
 }
 
 Connection& SessionService::adoptSessionLocked(Connection* existing, const std::string& deviceName,

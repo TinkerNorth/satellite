@@ -1661,6 +1661,7 @@ class ScenarioRun {
         dishes_.push_back(makeDish(planForA(options, scenario), plan.secs));
         if (scenario.withDishB) dishes_.push_back(makeDish(planForB(options), plan.secs));
         pairInConfig(dishes_, scenario.withIdentitySave);
+        service_.setRandomBytes(fillRandomBytes);
         service_.setAudioPolicy(audioPolicyFromConfig);
         // The identity save must start from no file; a stale one is reported, since the
         // scenario then measures an overwrite instead.

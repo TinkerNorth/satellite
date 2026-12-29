@@ -5,12 +5,11 @@
 #include "platform/windows/screen/win_virtual_display_pool.h"
 
 #include "platform/windows/screen/win_display_enum.h"
-#include "platform/windows/screen/win_dll_loader.h"
+#include "net/session_crypto.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstring>
-#include <random>
 
 namespace satellite::screen::win {
 
@@ -20,24 +19,9 @@ constexpr DWORD IOCTL_TIMEOUT_MS = 6'000U;
 constexpr uint32_t LEASE_TIMEOUT_MS = 30'000U;
 constexpr uint32_t LEASE_FEED_INTERVAL_MS = 10'000U;
 
-void fillRandomBytes(void* dst, size_t len) noexcept {
-    using RtlGenRandomFn = BOOLEAN(NTAPI*)(PVOID, ULONG);
-    static const RtlGenRandomFn rtlGenRandom = []() noexcept -> RtlGenRandomFn {
-        HMODULE mod = GetModuleHandleW(L"advapi32.dll");
-        if (mod == nullptr) {
-            mod = LoadLibraryExW(L"advapi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        }
-        return procAddress<RtlGenRandomFn>(mod, "SystemFunction036");
-    }();
-    if (rtlGenRandom != nullptr && rtlGenRandom(dst, static_cast<ULONG>(len)) != 0) return;
-    std::random_device rd;
-    auto* bytes = static_cast<uint8_t*>(dst);
-    for (size_t i = 0; i < len; ++i) bytes[i] = static_cast<uint8_t>(rd());
-}
-
 uint64_t randomNonZero64() noexcept {
     uint64_t v = 0ULL;
-    while (v == 0ULL) fillRandomBytes(&v, sizeof(v));
+    while (v == 0ULL) fillRandomBytes(reinterpret_cast<uint8_t*>(&v), sizeof(v));
     return v;
 }
 

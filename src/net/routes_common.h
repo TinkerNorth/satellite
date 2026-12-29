@@ -44,6 +44,7 @@ std::string buildBackendJson();
 
 // The /api/backend/status body: the singular object extended with the
 // per-host `backends` array (registry identity + live availability).
+satellite::JsonOut buildBackendStatusJsonObj();
 std::string buildBackendStatusJson();
 
 // Static facts that shape the catalog, folded over the host's enumerated
@@ -54,6 +55,9 @@ satellite::CatalogBackendTraits catalogBackendTraits();
 // GET /api/server/capabilities: CURRENT dynamic state (the static
 // what-exists layer is /api/catalog). Served by both the admin and the
 // client API servers.
+satellite::JsonOut
+buildCapabilitiesJsonObj(const HostMediaSupport& media,
+                         const satellite::HostMediaCapabilities* mediaCaps = nullptr);
 std::string buildCapabilitiesJson(const HostMediaSupport& media,
                                   const satellite::HostMediaCapabilities* mediaCaps = nullptr);
 

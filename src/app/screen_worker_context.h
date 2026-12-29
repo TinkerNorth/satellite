@@ -86,35 +86,6 @@ inline uint64_t unixEpochNowUs() noexcept {
                                      .count());
 }
 
-inline std::optional<uint32_t> parseIpv4Nbo(std::string_view text) noexcept {
-    std::array<uint8_t, 4> octets{};
-    size_t pos = 0U;
-    for (size_t i = 0U; i < 4U; ++i) {
-        if (pos >= text.size()) { return std::nullopt; }
-        uint32_t val = 0U;
-        size_t digits = 0U;
-        while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
-            val = val * 10U + static_cast<uint32_t>(text[pos] - '0');
-            if (val > 255U) { return std::nullopt; }
-            ++pos;
-            ++digits;
-        }
-        if (digits == 0U) { return std::nullopt; }
-        octets[i] = static_cast<uint8_t>(val);
-        if (i < 3U) {
-            if (pos >= text.size() || text[pos] != '.') { return std::nullopt; }
-            ++pos;
-        }
-    }
-    if (pos != text.size()) { return std::nullopt; }
-    uint32_t out = 0U;
-    out |= static_cast<uint32_t>(octets[0]);
-    out |= static_cast<uint32_t>(octets[1]) << 8U;
-    out |= static_cast<uint32_t>(octets[2]) << 16U;
-    out |= static_cast<uint32_t>(octets[3]) << 24U;
-    return out;
-}
-
 inline EndReason reasonFor(PictureStage stage) noexcept {
     return stage == PictureStage::Capture ? EndReason::CaptureFailed : EndReason::EncoderFailed;
 }
@@ -124,48 +95,6 @@ inline const char* stageName(PictureStage stage) noexcept {
 }
 
 inline HostPlatform currentHostPlatform() noexcept { return satellite::currentHostPlatform(); }
-
-inline std::string encodeBase64DataUrl(std::string_view mimeType, std::string_view bytes,
-                                       size_t maxTotalBytes = CAST_LAUNCH_ART_DATA_URL_MAX_BYTES) {
-    if (mimeType.empty() || bytes.empty()) { return {}; }
-    const size_t prefixLen = 5U + mimeType.size() + 8U; // "data:" + mime + ";base64,"
-    const size_t b64Len = ((bytes.size() + 2U) / 3U) * 4U;
-    if (prefixLen + b64Len > maxTotalBytes) { return {}; }
-    static constexpr char B64[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve(prefixLen + b64Len);
-    out.append("data:");
-    out.append(mimeType);
-    out.append(";base64,");
-    size_t i = 0U;
-    while (i + 3U <= bytes.size()) {
-        const uint32_t v = (static_cast<uint32_t>(static_cast<uint8_t>(bytes[i])) << 16U) |
-                           (static_cast<uint32_t>(static_cast<uint8_t>(bytes[i + 1U])) << 8U) |
-                           static_cast<uint32_t>(static_cast<uint8_t>(bytes[i + 2U]));
-        out.push_back(B64[(v >> 18U) & 0x3FU]);
-        out.push_back(B64[(v >> 12U) & 0x3FU]);
-        out.push_back(B64[(v >> 6U) & 0x3FU]);
-        out.push_back(B64[v & 0x3FU]);
-        i += 3U;
-    }
-    const size_t rem = bytes.size() - i;
-    if (rem == 1U) {
-        const uint32_t v = static_cast<uint32_t>(static_cast<uint8_t>(bytes[i])) << 16U;
-        out.push_back(B64[(v >> 18U) & 0x3FU]);
-        out.push_back(B64[(v >> 12U) & 0x3FU]);
-        out.push_back('=');
-        out.push_back('=');
-    } else if (rem == 2U) {
-        const uint32_t v = (static_cast<uint32_t>(static_cast<uint8_t>(bytes[i])) << 16U) |
-                           (static_cast<uint32_t>(static_cast<uint8_t>(bytes[i + 1U])) << 8U);
-        out.push_back(B64[(v >> 18U) & 0x3FU]);
-        out.push_back(B64[(v >> 12U) & 0x3FU]);
-        out.push_back(B64[(v >> 6U) & 0x3FU]);
-        out.push_back('=');
-    }
-    return out;
-}
 
 // Forward-declared in screen_service.h; referenced here for hot-path sinks.
 class IExternalMediaSink;

@@ -6,6 +6,7 @@
 #pragma once
 
 #include "core/screen/display_strategy_policy.h"
+#include "core/sha256_provider.h"
 
 #include <cstdint>
 #include <string_view>
@@ -81,13 +82,13 @@ VirtualDisplayMode computeVirtualDisplayMode(const VirtualDisplayModeRequest& re
 
 // Stable per-client monitor identity slot in [1, 15], derived from
 // SHA-256(machineId || '\0' || viewerDeviceId).
-uint8_t deriveClientIdentitySlot(std::string_view machineId,
-                                 std::string_view viewerDeviceId) noexcept;
+uint8_t deriveClientIdentitySlot(std::string_view machineId, std::string_view viewerDeviceId,
+                                 Sha256ChunksFn sha256 = nullptr) noexcept;
 
 // Stable 32-bit serial number derived from SHA-256(machineId || '\0' || viewerDeviceId).
 // Used for macOS CGVirtualDisplayDescriptor.serialNum and synthetic EDID identity.
-uint32_t deriveClientDisplaySerial(std::string_view machineId,
-                                   std::string_view viewerDeviceId) noexcept;
+uint32_t deriveClientDisplaySerial(std::string_view machineId, std::string_view viewerDeviceId,
+                                   Sha256ChunksFn sha256 = nullptr) noexcept;
 
 // Windows SatelliteVDisplay synthetic EDID 32-bit serial (0x53415400 | slot)
 // and 16-bit product ID (0x5600 | slot).

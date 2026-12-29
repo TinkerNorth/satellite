@@ -15,6 +15,7 @@
 #include <windows.h>
 
 #include "core/checked_io.h"
+#include "platform/windows/win_utf8.h"
 
 #include <cstdio>
 #include <string>
@@ -105,26 +106,9 @@ inline std::string hrHex(HRESULT hr) {
     return satellite::io::formatted(written, buf) ? std::string(buf) : std::string();
 }
 
-inline std::string wideToUtf8(std::wstring_view wide) {
-    if (wide.empty()) return {};
-    const int needed = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
-                                           nullptr, 0, nullptr, nullptr);
-    if (needed <= 0) return {};
-    std::string out(static_cast<size_t>(needed), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), needed,
-                        nullptr, nullptr);
-    return out;
-}
+inline std::string wideToUtf8(std::wstring_view wide) { return satellite::win::wideToUtf8(wide); }
 
-inline std::wstring utf8ToWide(std::string_view utf8) {
-    if (utf8.empty()) return {};
-    const int needed =
-        MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
-    if (needed <= 0) return {};
-    std::wstring out(static_cast<size_t>(needed), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), needed);
-    return out;
-}
+inline std::wstring utf8ToWide(std::string_view utf8) { return satellite::win::utf8ToWide(utf8); }
 
 } // namespace satellite::screen::win
 

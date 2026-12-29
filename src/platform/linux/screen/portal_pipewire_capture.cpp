@@ -11,6 +11,8 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "net/session_crypto.h"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -693,11 +695,10 @@ struct PwBufferReturner {
 };
 
 std::string makeRandomToken(const char* prefix) {
-    std::random_device rd;
-    const uint32_t a = rd();
-    const uint32_t b = rd();
+    uint32_t pair[2] = {};
+    fillRandomBytes(reinterpret_cast<uint8_t*>(pair), sizeof(pair));
     char buf[64];
-    const int n = std::snprintf(buf, sizeof(buf), "%s_%08x%08x", prefix, a, b);
+    const int n = std::snprintf(buf, sizeof(buf), "%s_%08x%08x", prefix, pair[0], pair[1]);
     return satellite::io::formatted(n, buf) ? std::string(buf) : std::string(prefix);
 }
 

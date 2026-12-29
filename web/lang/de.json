@@ -850,6 +850,7 @@
   "controllers.unplug": "Trennen",
   "controllers.unplug.failed": "Controller konnte nicht getrennt werden",
   "pin.qr.alt": "QR-Code zum Koppeln mit Satellite",
+  "pin.qr.overflow": "Kopplungslink ist zu lang für einen QR-Code",
   "pin.hint.closed-anytime": "Geräte in der Nähe können jederzeit eine Kopplung anfragen und hier bestätigt werden, oder öffnen Sie ein 2-Minuten-PIN- und QR-Fenster.",
   "devices.role.label": "Rolle für %1$s",
   "devices.role.admin": "Admin",

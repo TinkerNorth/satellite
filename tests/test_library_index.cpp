@@ -2,6 +2,8 @@
 
 #include "core/byte_order.h"
 #include "core/screen/library_index.h"
+#include "core/sha256_provider.h"
+#include "net/sha256_util.h"
 #include "test_util.h"
 
 #include <atomic>
@@ -470,6 +472,7 @@ void testDebouncedBackgroundAndConcurrentReads(const std::filesystem::path& tmpR
 } // namespace
 
 int main() {
+    satellite::setSha256Provider(&satellite::net::sha256Chunks);
     return satellite::test::runMain("test_library_index", [] {
 #ifdef _WIN32
         const auto pid = static_cast<unsigned long>(GetCurrentProcessId());

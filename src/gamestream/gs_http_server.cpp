@@ -141,6 +141,8 @@ std::string GameStreamHttpRouter::xmlEscape(std::string_view text) {
     std::string out;
     out.reserve(text.size());
     for (const char c : text) {
+        const auto u = static_cast<unsigned char>(c);
+        if (u < 0x20U && c != '\t' && c != '\n' && c != '\r') continue;
         switch (c) {
         case '&':
             out += "&amp;";
