@@ -11,11 +11,15 @@
 //   * MS-SAT-5 closeApp authorization (Guest ViewOnly rejected, Admin/Interactive allowed)
 //   * ERR-WIRE-13 EndReason::AdminStopped = 14 vs SessionClosed = 10 vs Stopped = 4
 //   * Canonical snake_case separateScreenReason & UPPER_SNAKE error codes (ERR-WIRE-07/11)
+#include "core/screen/encode_budget.h"
+#include "core/screen/frame_schedule.h"
+#include "core/screen/rate_control.h"
 #include "core/screen/screen_domain.h"
 #include "core/screen/screen_projections.h"
 #include "test_util.h"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 
 using namespace satellite::screen;
@@ -464,6 +468,267 @@ void testPatchSoundAloneFullSnapshotAtomicRollbackAndCastRateTuning() {
     EXPECT(sawCastTune);
 }
 
+void testStreamParamsAndRateControl() {
+    TEST("stream_params: codec, even aspect-preserving size fuzz, rate, bitrate, cipher, HDR/Auto");
+    HostScreen host = makeHost(1920U, 1080U, 60U, false);
+    host.hasAes = true;
+    host.encoderCount = 2U;
+    host.encoders[0] = {VideoCodec::H264, 1920U, 1080U, false, false};
+    host.encoders[1] = {VideoCodec::Hevc, 1920U, 1080U, false, false};
+
+    ViewerDescriptor viewer = makeViewer(5000U);
+    viewer.runsAes256Gcm = true;
+    viewer.displayWidth = 1920U;
+    viewer.displayHeight = 1080U;
+    viewer.displayRefreshHz = 120U;
+    EXPECT(pickVideo(viewer, host).value().codec == VideoCodec::Hevc);
+    host.encoderCount = 1U;
+    EXPECT(pickVideo(viewer, host).value().codec == VideoCodec::H264);
+    host.encoderCount = 0U;
+    EXPECT(!pickVideo(viewer, host).has_value());
+
+    host = makeHost(1920U, 1080U, 144U, false);
+    host.hasAes = true;
+    host.encoderCount = 2U;
+    host.encoders[0] = {VideoCodec::H264, 4096U, 4096U, false, false};
+    host.encoders[1] = {VideoCodec::Hevc, 1280U, 720U, false, false};
+    EXPECT(pickVideo(viewer, host).value().codec == VideoCodec::H264);
+    EXPECT_EQ(pickVideo(viewer, host).value().fps, 120U);
+
+    satellite::test::SplitMix64 rng{0x512E};
+    HostScreen fuzzHost = makeHost(1920U, 1080U, 60U, false);
+    fuzzHost.encoderCount = 1U;
+    fuzzHost.encoders[0] = {VideoCodec::H264, 4096U, 4096U, false, false};
+    for (int i = 0; i < 20000; ++i) {
+        fuzzHost.width = 200U + static_cast<uint32_t>(rng() % 3800U);
+        fuzzHost.height = 200U + static_cast<uint32_t>(rng() % 3800U);
+        ViewerDescriptor v = viewer;
+        v.videoCount = 1U;
+        v.video[0] = {VideoCodec::H264, 200U + static_cast<uint32_t>(rng() % 4000U),
+                      200U + static_cast<uint32_t>(rng() % 4000U), 60U};
+        v.displayWidth = 3840U;
+        v.displayHeight = 2160U;
+        const VideoParams p = pickVideo(v, fuzzHost).value();
+        EXPECT(p.width <= std::min({fuzzHost.width, v.video[0].maxWidth, v.displayWidth}));
+        EXPECT(p.height <= std::min({fuzzHost.height, v.video[0].maxHeight, v.displayHeight}));
+        EXPECT(p.width % 2U == 0U && p.height % 2U == 0U);
+        const double skew = static_cast<double>(p.width) * fuzzHost.height -
+                            static_cast<double>(p.height) * fuzzHost.width;
+        EXPECT(std::abs(skew) <= 2.0 * std::max(fuzzHost.width, fuzzHost.height));
+    }
+
+    const PictureRates hd = pickRates({VideoCodec::H264, 1920U, 1080U, 60U});
+    EXPECT(hd.startBps > 15'000'000ULL && hd.startBps < 25'000'000ULL);
+    EXPECT(hd.floorBps < hd.startBps && hd.startBps < hd.capBps);
+    EXPECT(pickRates({VideoCodec::Hevc, 1920U, 1080U, 60U}).startBps < hd.startBps);
+    EXPECT(pickCipher(viewer, host) == MediaCipher::Aes256Gcm);
+    host.hasAes = false;
+    EXPECT(pickCipher(viewer, host) == MediaCipher::ChaCha20Poly1305);
+    EXPECT_EQ(int{pickReportEveryFrames(ViewerLink::Wifi)}, 4);
+    EXPECT_EQ(int{pickReportEveryFrames(ViewerLink::Ethernet)}, 1);
+
+    // D-103 supersampling, 16:10 / 21:9 aspect ratios, and HDR10/SDR/Auto reset.
+    HostScreen vhost = makeHost(7680U, 4320U, 240U, true, DisplayStrategy::VirtualCapture);
+    vhost.virtualRefreshHz = 240U;
+    vhost.matchClientMode = true;
+    vhost.hdrMode = HdrMode::Auto;
+    vhost.encoders[0] = {VideoCodec::Hevc, 8192U, 8192U, true, true};
+    ViewerDescriptor client4k = viewer;
+    client4k.video[0] = {VideoCodec::Hevc, 3840U, 2160U, 240U, true, true};
+    client4k.displayWidth = 3840U;
+    client4k.displayHeight = 2160U;
+    client4k.displayRefreshHz = 240U;
+    client4k.displayHdr10 = true;
+    const VideoParams native4k = pickVideo(client4k, vhost).value();
+    EXPECT_EQ(native4k.width, 3840U);
+    EXPECT_EQ(native4k.height, 2160U);
+    EXPECT_EQ(native4k.fps, 240U);
+    EXPECT(native4k.hdr10);
+
+    QuickSettings qs;
+    qs.targetWidth = 2560U;
+    qs.targetHeight = 1440U;
+    qs.hdr = HdrMode::Hdr10;
+    const VideoParams superVideo = pickVideo(applyQuickSettings(client4k, qs, true), vhost).value();
+    EXPECT_EQ(superVideo.width, 2560U);
+    EXPECT_EQ(superVideo.height, 1440U);
+    EXPECT(superVideo.hdr10);
+
+    QuickSettings autoPatch;
+    autoPatch.targetWidth = 0U;
+    autoPatch.targetHeight = 0U;
+    autoPatch.hdr = HdrMode::Auto;
+    const QuickSettings autoQs = mergeQuickSettings(qs, autoPatch);
+    EXPECT(pickVideo(applyQuickSettings(client4k, autoQs, true), vhost).value() == native4k);
+
+    // D-103 BitrateController & FrameSchedule live cap + Auto reset + congestion ceiling.
+    SendLimits limits;
+    limits.bitrate = {16'666, 25'000'000, 2'000'000, 120'000'000};
+    limits.initialUserCapBps = 15'000'000;
+    limits.pacingMode = PacingMode::Balanced;
+    FrameSchedule schedule(limits, 0, {});
+    EXPECT_EQ(schedule.controller().capBps(), uint64_t{15'000'000});
+    const uint64_t balancedFullUs = schedule.pathWait().fullAboveUs();
+    schedule.setRateTuning(8'000'000, PacingMode::LowestLatency);
+    EXPECT_EQ(schedule.controller().capBps(), uint64_t{8'000'000});
+    EXPECT(schedule.pathWait().fullAboveUs() < balancedFullUs);
+    schedule.setRateTuning(0ULL, PacingMode::Smooth);
+    EXPECT_EQ(schedule.controller().capBps(), uint64_t{120'000'000});
+    EXPECT(schedule.pathWait().fullAboveUs() > balancedFullUs);
+
+    BitrateController ctrl(limits.bitrate);
+    ctrl.onPathCrowded(10'000'000ULL, 1'000'000ULL);
+    ctrl.onPathOurs(10'000'000ULL, 1'200'000ULL);
+    EXPECT(ctrl.bitsPerSecond() <= 8'500'000ULL);
+    ctrl.setUserCapBps(20'000'000ULL);
+    EXPECT(ctrl.bitsPerSecond() <= 8'500'000ULL);
+}
+
+void testMultiStreamCapsGuestGovernanceAndEncodeBudget() {
+    TEST("ScreenDomain: 16 streams / 4 Cast cap, virtual lease refcount, Guest governance & "
+         "panic-mute, and EncodeBudgetManager 5-step ladder");
+    ScreenEpoch epoch;
+    ScreenDomain domain(epoch);
+    HostCapabilitiesState caps = makeReadyCaps();
+    caps.maxVirtualDisplays = 2U;
+    caps.autoApproveGuestGamepad = true;
+    domain.setCapabilities(caps);
+    domain.syncPhysicalDisplays({
+        {"disp:phys0", "Display 1", "Secret Monitor", 2560U, 1440U, 120U, true, true, false},
+    });
+
+    // 4 Cast lanes succeed, 5th hits CastLimitReached.
+    for (uint32_t i = 1U; i <= 4U; ++i) {
+        CreateStreamRequest req;
+        req.transport = StreamTransport::CastWebRtc;
+        req.castRef = i;
+        const auto out =
+            domain.cmdCreateStream(i, "dev-" + std::to_string(i), "TV", DeviceRole::Admin, req,
+                                   nativeStreamId(100U + i), i * 1000ULL);
+        EXPECT(out.error == DomainError::None);
+    }
+    {
+        CreateStreamRequest req;
+        req.transport = StreamTransport::CastWebRtc;
+        req.castRef = 5U;
+        EXPECT(domain
+                   .cmdCreateStream(5U, "dev-5", "TV", DeviceRole::Admin, req, nativeStreamId(105U),
+                                    5000ULL)
+                   .error == DomainError::CastLimitReached);
+    }
+    // 12 native streams fill remaining slots (total 16); 17th hits StreamLimitReached.
+    for (uint32_t i = 1U; i <= 12U; ++i) {
+        CreateStreamRequest req;
+        req.viewer = makeViewer(static_cast<uint16_t>(50000U + i));
+        EXPECT(domain
+                   .cmdCreateStream(10U + i, "n-" + std::to_string(i), "Phone", DeviceRole::Guest,
+                                    req, nativeStreamId(200U + i), 10000ULL + i)
+                   .error == DomainError::None);
+    }
+    EXPECT_EQ(domain.activeStreamCount(), static_cast<uint32_t>(MAX_ACTIVE_STREAMS));
+    {
+        CreateStreamRequest req;
+        req.viewer = makeViewer(51000U);
+        EXPECT(domain
+                   .cmdCreateStream(99U, "ov", "Ov", DeviceRole::Guest, req, nativeStreamId(999U),
+                                    99999ULL)
+                   .error == DomainError::StreamLimitReached);
+    }
+
+    // Clear and verify Guest clamping, self-downgrade, panic-mute snapshot/restore.
+    (void)domain.cmdStopEverywhere(EndReason::Stopped);
+    CreateStreamRequest adminReq;
+    adminReq.viewer = makeViewer(50010U);
+    const auto adminOut = domain.cmdCreateStream(1U, "admin-1", "Owner PC", DeviceRole::Admin,
+                                                 adminReq, nativeStreamId(300U), 10ULL);
+    EXPECT(adminOut.error == DomainError::None);
+
+    CreateStreamRequest guestReq;
+    guestReq.viewer = makeViewer(50011U);
+    guestReq.requestedInputMode = InputControlMode::Interactive;
+    const auto guestOut = domain.cmdCreateStream(2U, "guest-1", "Friend", DeviceRole::Guest,
+                                                 guestReq, nativeStreamId(301U), 20ULL);
+    EXPECT(guestOut.error == DomainError::None);
+    EXPECT(domain.findStream(guestOut.streamId)->inputPolicy.mode == InputControlMode::GamepadOnly);
+
+    DomainEffects fx;
+    EXPECT(domain.cmdSetInputPolicy(2U, DeviceRole::Guest, guestOut.streamId,
+                                    InputControlMode::Interactive, fx) == DomainError::Forbidden);
+    EXPECT(domain.cmdSetInputPolicy(2U, DeviceRole::Guest, guestOut.streamId,
+                                    InputControlMode::ViewOnly, fx) == DomainError::None);
+    EXPECT(domain.cmdSetInputPolicy(1U, DeviceRole::Admin, guestOut.streamId,
+                                    InputControlMode::GamepadOnly, fx) == DomainError::None);
+    EXPECT(domain.cmdSetPanicMute(DeviceRole::Guest, true, fx) == DomainError::Forbidden);
+    EXPECT(domain.cmdSetPanicMute(DeviceRole::Admin, true, fx) == DomainError::None);
+    EXPECT(domain.findStream(adminOut.streamId)->inputPolicy.mode == InputControlMode::Interactive);
+    EXPECT(domain.findStream(guestOut.streamId)->inputPolicy.mode == InputControlMode::ViewOnly);
+    EXPECT(domain.cmdSetPanicMute(DeviceRole::Admin, false, fx) == DomainError::None);
+    EXPECT(domain.findStream(guestOut.streamId)->inputPolicy.mode == InputControlMode::GamepadOnly);
+
+    // EncodeBudgetManager 5-step degradation ladder + quantizeBitrateBucketMbps + split rule.
+    EXPECT_EQ(quantizeBitrateBucketMbps(19'800'000ULL), 19U);
+    EXPECT_EQ(quantizeBitrateBucketMbps(50'000'000ULL), 48U);
+    EXPECT_EQ(quantizeBitrateBucketMbps(250'000'000ULL), 250U);
+
+    const ViewerDescriptor viewer = makeViewer(50030U);
+    EncodeProfileKey key1{111U, VideoCodec::Hevc,          3840U, 2160U, 120U,
+                          true, ChromaSubsampling::Yuv420, 80U};
+    EncodeProfileKey key2{111U,  VideoCodec::H264,          1920U, 1080U, 60U,
+                          false, ChromaSubsampling::Yuv420, 20U};
+    const std::vector<EncodeAdapterCapacity> adapters = {
+        {0U, true, true, 4U, 0U, 0.25},
+        {1U, false, true, 4U, 0U, 0.10},
+    };
+    const auto d1 = EncodeBudgetManager::decideAllocation(key1, viewer, {}, adapters, false);
+    EXPECT(d1.level == EncodeAllocationLevel::Level1PrimaryHw);
+    EXPECT_EQ(d1.chosenAdapterIndex, 0U);
+
+    std::vector<ActivePipelineSummary> pipes = {{10U, key1, 0U, false, 1U}};
+    const auto d0 = EncodeBudgetManager::decideAllocation(key1, viewer, pipes, adapters, false);
+    EXPECT(d0.level == EncodeAllocationLevel::Level0ExactReuse);
+    EXPECT(d0.reuseExistingPipeline && d0.existingPipelineId == 10U);
+
+    const auto d2 = EncodeBudgetManager::decideAllocation(key2, viewer, pipes, adapters, true);
+    EXPECT(d2.level == EncodeAllocationLevel::Level2SecondaryGpuOffload);
+    EXPECT_EQ(d2.chosenAdapterIndex, 1U);
+
+    const std::vector<EncodeAdapterCapacity> fullAdapters = {
+        {0U, true, true, 4U, 4U, 0.95},
+        {1U, false, true, 4U, 4U, 0.95},
+    };
+    const auto d3 = EncodeBudgetManager::decideAllocation(key2, viewer, pipes, fullAdapters, true);
+    EXPECT(d3.level == EncodeAllocationLevel::Level3ClosestActiveSnap);
+    EXPECT(d3.reuseExistingPipeline && d3.existingPipelineId == 10U);
+
+    EncodeProfileKey keyOtherDisp = key2;
+    keyOtherDisp.displaySourceKey = 999U;
+    const auto d4 =
+        EncodeBudgetManager::decideAllocation(keyOtherDisp, viewer, pipes, fullAdapters, true);
+    EXPECT(d4.level == EncodeAllocationLevel::Level4BoundedSoftware);
+    EXPECT(d4.softwareEncoder && d4.effectiveKey.width == SW_FALLBACK_MAX_WIDTH);
+
+    pipes.push_back({11U, keyOtherDisp, 0U, true, 1U});
+    pipes.push_back({12U, keyOtherDisp, 0U, true, 1U});
+    EncodeProfileKey keyThirdDisp = key2;
+    keyThirdDisp.displaySourceKey = 777U;
+    EXPECT(EncodeBudgetManager::decideAllocation(keyThirdDisp, viewer, pipes, fullAdapters, true)
+               .level == EncodeAllocationLevel::Exhausted);
+
+    SharedSplitMetrics m;
+    m.leaderTargetBps = 40'000'000ULL;
+    m.subscriberTargetBps = 20'000'000ULL;
+    m.belowRatioSinceUs = 1'000'000ULL;
+    m.nowUs = 3'000'000ULL;
+    EXPECT(!EncodeBudgetManager::shouldSplitSharedSubscriber(m));
+    m.nowUs = 4'500'000ULL;
+    EXPECT(EncodeBudgetManager::shouldSplitSharedSubscriber(m));
+
+    SharedSplitMetrics pli;
+    pli.subscriberPliCount10s = 4U;
+    pli.siblingHasZeroLoss = true;
+    EXPECT(EncodeBudgetManager::shouldSplitSharedSubscriber(pli));
+}
+
 } // namespace
 
 int main() {
@@ -473,5 +738,7 @@ int main() {
         testPatchFastPathsAudioSwitchAndAutoReset();
         testPrivacyProjectionsAdminStoppedCloseAuthAndFirstClassCast();
         testPatchSoundAloneFullSnapshotAtomicRollbackAndCastRateTuning();
+        testStreamParamsAndRateControl();
+        testMultiStreamCapsGuestGovernanceAndEncodeBudget();
     });
 }

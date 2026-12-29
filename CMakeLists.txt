@@ -143,10 +143,8 @@ set(SATELLITE_SCREEN_CORE_SOURCES
     src/core/screen/proven_address.cpp
     src/core/screen/viewer_pace.cpp
     src/core/screen/stream_params.cpp
-    src/core/screen/screen_director.cpp
     src/core/screen/screen_domain.cpp
     src/core/screen/screen_projections.cpp
-    src/core/screen/stream_registry.cpp
     src/core/screen/encode_budget.cpp
     src/core/screen/app_table.cpp
     src/core/screen/app_close_policy.cpp
@@ -1686,7 +1684,6 @@ else()
     target_sources(test_win_bitstream PRIVATE src/platform/windows/screen/win_bitstream.cpp)
 endif()
 
-satellite_add_pure_test(test_screen_director tests/test_screen_director.cpp)
 satellite_add_pure_test(test_screen_domain tests/test_screen_domain.cpp)
 satellite_add_pure_test(test_screen_app_close_reliability tests/test_screen_app_close_reliability.cpp)
 satellite_add_pure_test(test_app_table tests/test_app_table.cpp)
@@ -3461,18 +3458,6 @@ if(TARGET satellite)
     add_test(NAME test_gamestream_adapter COMMAND test_gamestream_adapter)
 
     # ── Protocol v8 Multi-Stream, Cast SCTP, SAT-P0-5, Protocol v7 Golden & satdisplay Tests ──
-    add_executable(test_stream_registry
-        tests/test_stream_registry.cpp
-        src/core/screen/stream_registry.cpp
-        src/core/screen/encode_budget.cpp
-        src/core/screen/stream_params.cpp
-        src/core/screen/display_strategy_policy.cpp
-        src/core/screen/media_wire.cpp
-    )
-    target_include_directories(test_stream_registry PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    satellite_test_target(test_stream_registry)
-    add_test(NAME test_stream_registry COMMAND test_stream_registry)
-
     add_executable(test_multistream_fanout
         tests/test_multistream_fanout.cpp
         src/adapters/screen/encode_pipeline_pool.cpp
@@ -3480,7 +3465,6 @@ if(TARGET satellite)
         src/adapters/screen/pc_sound_encoder.cpp
         src/adapters/audio/opus_codec.cpp
         src/core/screen/encode_budget.cpp
-        src/core/screen/stream_registry.cpp
         src/core/screen/stream_params.cpp
         src/core/screen/display_strategy_policy.cpp
         src/core/screen/media_wire.cpp

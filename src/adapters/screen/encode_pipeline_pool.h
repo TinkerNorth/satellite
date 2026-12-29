@@ -10,7 +10,7 @@
 #include "core/screen/display_capture_hub.h"
 #include "core/screen/encode_budget.h"
 #include "core/screen/picture_port.h"
-#include "core/screen/stream_registry.h"
+#include "core/screen/screen_types.h"
 #include "net/screen_lanes.h"
 
 #include <array>

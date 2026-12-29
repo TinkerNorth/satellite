@@ -2,7 +2,7 @@
 
 // Unit tests covering Protocol 7 wire/media/audio extensions, latency-law
 // bitrate hysteresis, USB HID keymaps, Steam VDF/ACF & launcher library
-// parsers, 30-entry OS-shell + Steam-core denylist, ScreenDirector 5 s
+// parsers, 30-entry OS-shell + Steam-core denylist, ScreenDomain 5 s
 // launcher-handoff grace & onGameExit modes, and SteamOS Gamescope policy.
 #include "adapters/screen/pc_sound_encoder.h"
 #include "core/hid_key_map.h"
@@ -10,7 +10,8 @@
 #include "core/screen/bitrate_reconfig.h"
 #include "core/screen/linux_vdisplay_policy.h"
 #include "core/screen/media_wire.h"
-#include "core/screen/screen_director.h"
+#include "core/screen/screen_domain.h"
+#include "core/screen/screen_projections.h"
 #include "core/screen/steam_vdf.h"
 #include "core/screen/stream_params.h"
 #include "core/types.h"
@@ -269,8 +270,8 @@ void testMediaWireAndOpusSurround() {
     }
 }
 
-void testScreenDirectorGraceAndOnGameExit() {
-    TEST("ScreenDirector: 5 s launcher-handoff grace prevents premature exit, onGameExit=desktop "
+void testScreenDomainGraceAndOnGameExit() {
+    TEST("ScreenDomain: 5 s launcher-handoff grace prevents premature exit, onGameExit=desktop "
          "falls back cleanly");
     HostScreen host{};
     host.width = 1920;
@@ -289,40 +290,42 @@ void testScreenDirectorGraceAndOnGameExit() {
     viewer.video[0] = {VideoCodec::H264, 1920, 1080, 60};
 
     ScreenEpoch epoch{1};
-    ScreenDirector dir(epoch);
-    dir.setOnGameExit(OnGameExit::Desktop);
-    dir.setExitGraceUs(LAUNCHER_HANDOFF_GRACE_US);
-    (void)dir.setHostScreen(host, 10);
-    (void)dir.setHostSound(true);
+    ScreenDomain domain(epoch);
+    domain.setOnGameExit(OnGameExit::Desktop);
+    domain.setExitGraceUs(LAUNCHER_HANDOFF_GRACE_US);
+    (void)domain.onHostScreenChanged(host, host, 10);
+    (void)domain.onHostSoundAvailabilityChanged(true);
     constexpr AppRef GAME = 1;
     AppPresences present{};
     present[DESKTOP_APP] = {true, true};
     present[GAME] = {true, true};
-    (void)dir.setApps(present, 1);
+    (void)domain.onAppsUpdated(present, 1);
 
     ScreenPut put{};
     put.app = GAME;
     put.video = PictureTarget::Self;
     put.audio = SoundTarget::Picture;
     put.viewer = viewer;
-    const auto out = dir.put(1, put, 100, 1'000'000ULL);
+    const auto out =
+        domain.cmdLegacyPut(1, "dev-1", "Device 1", DeviceRole::Admin, put, 100, 1'000'000ULL);
     EXPECT(out.result == PutResult::Ok);
-    EXPECT_EQ(dir.view(1).app.value_or(DESKTOP_APP), GAME);
+    EXPECT_EQ(projectLegacyScreenView(domain, 1).app.value_or(DESKTOP_APP), GAME);
 
     // Game briefly disappears during launcher handoff: first tick arms the 5 s grace timer.
     present[GAME] = {true, false};
-    (void)dir.setApps(present, 2);
-    (void)dir.tick(10'000'000ULL);
-    EXPECT_EQ(dir.view(1).app.value_or(DESKTOP_APP), GAME);
+    (void)domain.onAppsUpdated(present, 2);
+    (void)domain.onTick(10'000'000ULL);
+    EXPECT_EQ(projectLegacyScreenView(domain, 1).app.value_or(DESKTOP_APP), GAME);
 
     // Within 5 s grace (t = 13 s): still holding GAME, no end stream.
-    (void)dir.tick(13'000'000ULL);
-    EXPECT_EQ(dir.view(1).app.value_or(DESKTOP_APP), GAME);
+    (void)domain.onTick(13'000'000ULL);
+    EXPECT_EQ(projectLegacyScreenView(domain, 1).app.value_or(DESKTOP_APP), GAME);
 
     // Past 5 s grace (t = 15.1 s) with onGameExit=Desktop: transitions to DESKTOP without ending!
-    (void)dir.tick(15'100'000ULL);
-    EXPECT_EQ(dir.view(1).app.value_or(99), DESKTOP_APP);
-    EXPECT(dir.view(1).video == Where::Self);
+    (void)domain.onTick(15'100'000ULL);
+    const ScreenView after = projectLegacyScreenView(domain, 1);
+    EXPECT_EQ(after.app.value_or(99), DESKTOP_APP);
+    EXPECT(after.video == Where::Self);
 }
 
 void testSteamOsGamescopePolicy() {
@@ -352,7 +355,7 @@ int main() {
         testHidKeyMaps();
         testBitrateReconfigHysteresis();
         testMediaWireAndOpusSurround();
-        testScreenDirectorGraceAndOnGameExit();
+        testScreenDomainGraceAndOnGameExit();
         testSteamOsGamescopePolicy();
     });
 }

@@ -1,19 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
-// Pure-core multi-stream registry & governance state machine (Protocol v8).
-// Orchestrates up to MAX_ACTIVE_STREAMS concurrent native Dish, Cast WebRTC, and
-// GameStream peer sessions across up to MAX_DISPLAY_SOURCES physical and virtual
-// displays with refcounted display lease lifetimes, least-privilege guest input
-// governance, panic-mute, and backward-compatible v6/v7 additive semantics.
-//
-// Zero OS headers, zero sockets, zero locks: mutated under ScreenService's
-// `screen.state` mutex and returns pure declarative state/decision records.
+// Shared pure-core screen, display, audio, Cast, and multi-stream value types
+// (zero OS headers, zero sockets, zero locks).
 #pragma once
 
+#include "core/screen/app_close_policy.h"
 #include "core/screen/display_rect_mailbox.h"
 #include "core/screen/media_wire.h"
-#include "core/screen/screen_director.h"
-#include "core/screen/screen_epoch.h"
+#include "core/screen/sound_route.h"
 #include "core/screen/stream_params.h"
 #include "core/types.h"
 
@@ -26,6 +20,143 @@
 #include <vector>
 
 namespace satellite::screen {
+
+// An app is a number its owner hands out, like a device: its id, kind and name
+// stay with the owner (core/screen/app_table.h). 0 is the PC as it is, which
+// nothing starts and nothing can exit.
+using AppRef = uint8_t;
+inline constexpr AppRef DESKTOP_APP = 0;
+inline constexpr size_t MAX_APPS = 16;
+inline constexpr AppRef UNLISTED_APP = 0xFF; // an id the host does not list
+
+struct AppPresence {
+    bool installed = false; // listed: found on this PC now
+    bool running = false;
+    bool operator==(const AppPresence&) const = default;
+};
+// Indexed by AppRef. Whatever a detector says, the desktop is installed and running.
+using AppPresences = std::array<AppPresence, MAX_APPS>;
+using AppFlags = std::array<bool, MAX_APPS>;
+using AppCloseStates = std::array<AppCloseState, MAX_APPS>;
+
+using CastRef = uint32_t; // 0 is no Cast device
+
+enum class PictureTarget : uint8_t { None, Self, Cast };
+
+// What a person changed. A part that is left out stays as it is.
+struct ScreenPut {
+    std::optional<AppRef> app; // may be UNLISTED_APP
+    std::optional<PictureTarget> video;
+    CastRef cast = 0; // for PictureTarget::Cast; 0: a target the host does not list
+    std::optional<SoundTarget> audio;
+    uint32_t keep = 0;
+    std::optional<ViewerDescriptor> viewer;
+    std::optional<QuickSettings> quickSettings;
+};
+
+enum class PutResult : uint8_t {
+    Ok,
+    UnknownApp,
+    UnknownTarget,
+    ViewerNeeded,
+    NothingPlayable, // no codec the viewer decodes is one the host encodes, or no sound it plays
+};
+
+enum class CloseResult : uint8_t {
+    Ok, // asked, stopped before it had started, or not running to begin with
+    UnknownApp,
+    NotClosable, // the desktop
+};
+
+enum class Where : uint8_t { None, Self, Other, Cast };
+
+// What an ending was. `Sound`: one the device held alone.
+enum class EndedWhat : uint8_t { Picture, Sound };
+
+struct ScreenView {
+    struct Stream {
+        uint32_t id = 0;
+        StreamParams params;
+    };
+    struct Ended {
+        EndReason reason = EndReason::None;
+        EndedWhat what = EndedWhat::Picture;
+        std::optional<AppRef> app;
+        uint32_t epoch = 0;
+    };
+
+    uint32_t epoch = 0;
+    AppPresences apps{};
+    AppFlags closing{}; // asked to close, and still running
+    AppCloseStates closeState{};
+    std::optional<AppRef> app;
+    bool appStarting = false;
+    Where video = Where::None;
+    Where audio = Where::None;
+    SoundRouteKind soundRoute = SoundRouteKind::Picture;
+    CastRef cast = 0;       // when either is on a Cast device
+    bool castIsOwn = false; // and this device sent it there
+    std::optional<Stream> stream;
+    std::optional<Ended> ended;
+};
+
+// Where the picture and the sound are, by the numbers their owner gave: for the PC's own
+// operator, who may read which device it is.
+struct ScreenPlaces {
+    Place picture;
+    Place sound;
+    DeviceRef castSender = 0; // whose viewing a picture on a Cast device is
+    bool operator==(const ScreenPlaces&) const = default;
+};
+
+// The contract's: how long an app that was asked to close is said to be closing
+// before transitioning to `stillRunning` for Force close escalation (D-96).
+inline constexpr uint64_t APP_CLOSE_WAIT_US = APP_CLOSE_GRACE_US;
+// D-99 launcher-handoff grace: tolerate brief process exit during launcher -> game
+// handoff (e.g. Steam reaper -> game exe) before treating the game as exited.
+inline constexpr uint64_t LAUNCHER_HANDOFF_GRACE_US = 5'000'000;
+
+enum class OnGameExit : uint8_t { Stop, Desktop, Launcher };
+
+constexpr const char* onGameExitName(OnGameExit mode) noexcept {
+    switch (mode) {
+    case OnGameExit::Stop:
+        return "stop";
+    case OnGameExit::Desktop:
+        return "desktop";
+    case OnGameExit::Launcher:
+        return "launcher";
+    }
+    return "desktop";
+}
+
+inline OnGameExit parseOnGameExit(std::string_view s) noexcept {
+    if (s == "stop") return OnGameExit::Stop;
+    if (s == "launcher") return OnGameExit::Launcher;
+    return OnGameExit::Desktop;
+}
+
+enum class SessionModeKind : uint8_t { Auto, Game, Desktop };
+
+constexpr const char* sessionModeKindName(SessionModeKind mode) noexcept {
+    switch (mode) {
+    case SessionModeKind::Auto:
+        return "auto";
+    case SessionModeKind::Game:
+        return "game";
+    case SessionModeKind::Desktop:
+        return "desktop";
+    }
+    return "auto";
+}
+
+inline SessionModeKind parseSessionModeKind(std::string_view s) noexcept {
+    if (s == "game") return SessionModeKind::Game;
+    if (s == "desktop") return SessionModeKind::Desktop;
+    return SessionModeKind::Auto;
+}
+
+// ── Protocol v8 Multi-Stream Limits & Types ─────────────────────────────────
 
 inline constexpr size_t MAX_ACTIVE_STREAMS = 16U;
 inline constexpr size_t MAX_DISPLAY_SOURCES = 12U;
@@ -274,15 +405,32 @@ struct EncodeProfileKey {
 
 // Snaps any bitrate (bps) to the nearest 20% geometric ladder bucket
 // {4,5,6,8,10,12,15,19,24,30,38,48,60,75,95,120,150,200,250} Mbps.
-uint32_t quantizeBitrateBucketMbps(uint64_t bps) noexcept;
+inline constexpr uint32_t quantizeBitrateBucketMbps(uint64_t bps) noexcept {
+    constexpr std::array<uint32_t, 19> BUCKETS = {
+        4U,  5U,  6U,  8U,  10U, 12U,  15U,  19U,  24U,  30U,
+        38U, 48U, 60U, 75U, 95U, 120U, 150U, 200U, 250U,
+    };
+    const uint64_t mbps = (bps + 500'000ULL) / 1'000'000ULL;
+    uint32_t best = BUCKETS.front();
+    uint64_t bestDiff = mbps > best ? (mbps - best) : (static_cast<uint64_t>(best) - mbps);
+    for (const uint32_t candidate : BUCKETS) {
+        const uint64_t diff =
+            mbps > candidate ? (mbps - candidate) : (static_cast<uint64_t>(candidate) - mbps);
+        if (diff < bestDiff) {
+            bestDiff = diff;
+            best = candidate;
+        }
+    }
+    return best;
+}
 
 // Refcounted display source state. Virtual display lease lifetime and mode/HDR
 // stability are strictly bound to `attachCount == 0` (never tied to creator).
 struct DisplaySourceState {
-    std::string sourceId; // physical display ID or "virtual:<clientId>"
+    std::string sourceId; // physical display ID or opaque "virtual:disp-<N>"
     uint32_t displayKey = 0;
     DisplaySourceKind kind = DisplaySourceKind::Physical;
-    std::string label;        // privacy-safe "Display N"
+    std::string label;        // privacy-safe "Display N" or "Virtual Display N"
     std::string friendlyName; // Admin-only
     uint32_t width = 0;
     uint32_t height = 0;
@@ -421,41 +569,6 @@ struct PatchStreamRequest {
     std::optional<QuickSettings> quickSettings;
 };
 
-struct CreateStreamOutcome {
-    RegistryError error = RegistryError::None;
-    uint32_t streamId = 0;
-    std::string displaySourceId;
-    bool needsVirtualDisplayCreate = false;
-    uint32_t maxVirtualDisplays = DEFAULT_MAX_VIRTUAL_DISPLAYS;
-    std::string fallbackAttachDisplayId;
-    std::vector<uint32_t> evictedStreams;
-    std::vector<uint64_t> releasedVirtualLeases;
-};
-
-struct PatchStreamOutcome {
-    RegistryError error = RegistryError::None;
-    uint8_t fastPath = 1; // 1: atomic/rate/audio, 2: in-place rebind, 3: codec/full
-    bool displayChanged = false;
-    std::string detachedDisplayId;
-    bool releaseDetachedVirtualDisplay = false;
-    uint64_t releasedVirtualLeaseId = 0;
-};
-
-struct DeleteStreamOutcome {
-    RegistryError error = RegistryError::None;
-    bool existed = false;
-    StreamTransport transport = StreamTransport::NativeUdp;
-    std::string detachedDisplayId;
-    bool releaseVirtualDisplay = false;
-    uint64_t releasedVirtualLeaseId = 0;
-};
-
-struct StreamRegistryConfig {
-    uint32_t maxVirtualDisplays = DEFAULT_MAX_VIRTUAL_DISPLAYS;
-    bool virtualDisplayDriverAvailable = false;
-    bool autoApproveGuestGamepad = true;
-};
-
 struct StreamRegistrySnapshot {
     uint32_t epoch = 0;
     bool panicMutedGuests = false;
@@ -465,108 +578,6 @@ struct StreamRegistrySnapshot {
     uint32_t activeVirtualDisplays = 0;
     std::vector<DisplaySourceState> displays;
     std::vector<StreamEntry> streams;
-};
-
-class StreamRegistry {
-  public:
-    explicit StreamRegistry(ScreenEpoch& epoch) noexcept : epoch_(epoch) {}
-
-    void setConfig(const StreamRegistryConfig& cfg) noexcept;
-    const StreamRegistryConfig& config() const noexcept { return config_; }
-
-    void setHostScreen(const HostScreen& host) noexcept { hostScreen_ = host; }
-    void setHostSoundAvailable(bool available) noexcept { hostSoundAvailable_ = available; }
-
-    // Synchronizes physical displays from platform enumeration without touching
-    // active virtual display sources or dropping live attach counts.
-    void syncPhysicalDisplays(const std::vector<DisplayDescriptor>& physical);
-
-    // Registers or updates an allocated virtual display source (called after
-    // IVirtualDisplayPool::acquireDisplay succeeds).
-    void bindVirtualDisplayLease(const std::string& sourceId, uint64_t leaseId, uint32_t width,
-                                 uint32_t height, uint32_t refreshHz, bool hdr10);
-    void markVirtualDisplayFirstFrame(const std::string& sourceId) noexcept;
-
-    // Creates a new peer stream (Native, Cast, or GameStream).
-    CreateStreamOutcome createStream(DeviceRef caller, std::string_view callerDeviceId,
-                                     std::string_view callerDeviceName, DeviceRole callerRole,
-                                     const CreateStreamRequest& req, uint32_t freshStreamId,
-                                     uint64_t nowUs);
-
-    // Backward-compatible legacy POST /api/screen handler: additive by default
-    // (never evicts sibling viewers unless caller is Admin with takeOver=true).
-    CreateStreamOutcome upsertLegacyStream(DeviceRef caller, std::string_view callerDeviceId,
-                                           std::string_view callerDeviceName, DeviceRole callerRole,
-                                           const ScreenPut& put, bool takeOver,
-                                           uint32_t freshStreamId, uint64_t nowUs);
-
-    // Live stream patch classified into Fast Path 1 / 2 / 3.
-    PatchStreamOutcome patchStream(DeviceRef caller, DeviceRole callerRole, uint32_t streamId,
-                                   const PatchStreamRequest& patch);
-
-    // Stops a single stream, decrements DisplaySourceState::attachCount, and
-    // marks the virtual display lease for release ONLY when attachCount == 0.
-    DeleteStreamOutcome deleteStream(DeviceRef caller, DeviceRole callerRole, uint32_t streamId,
-                                     EndReason reason);
-
-    // Registers an external GameStream / Moonlight peer stream so it shares
-    // display, blanking, audio-mute, and roster visibility with Dish streams.
-    CreateStreamOutcome registerExternalPeer(uint32_t streamId, std::string_view clientId,
-                                             std::string_view clientName,
-                                             const std::string& targetDisplayId,
-                                             const VideoParams& video, bool withAudio,
-                                             uint64_t nowUs);
-    DeleteStreamOutcome unregisterExternalPeer(uint32_t streamId, EndReason reason);
-
-    // Ends all streams owned by a disconnected device (preserving Cast streams
-    // unless `includeCast == true` for device removal / full stop).
-    std::vector<DeleteStreamOutcome> endDeviceStreams(DeviceRef device, EndReason reason,
-                                                      bool includeCast = false);
-
-    // Input governance: Admin may modify any stream; Guest may only self-downgrade.
-    RegistryError setInputPolicy(DeviceRef caller, DeviceRole callerRole, uint32_t streamId,
-                                 InputControlMode requestedMode);
-    RegistryError setPanicMuteGuests(DeviceRole callerRole, bool muted);
-    bool panicMutedGuests() const noexcept { return panicMutedGuests_; }
-
-    // Refcounted host policies:
-    //   - Never blank physical monitors if any active stream uses a physical display
-    //     or no virtual display has delivered its first frame.
-    //   - Never mute host speakers if any active audio stream requests PcOnly or Both.
-    bool shouldBlankPhysicalMonitors() const noexcept;
-    bool shouldMuteHostSpeakers() const noexcept;
-    bool hasAnyActiveAudioStream() const noexcept;
-    bool canResetDisplayMode(const std::string& sourceId) const noexcept;
-    uint32_t activeVirtualDisplayCount() const noexcept;
-    uint32_t activeCastStreamCount() const noexcept;
-    size_t activeStreamCount() const noexcept { return streams_.size(); }
-
-    const StreamEntry* findStream(uint32_t streamId) const noexcept;
-    const StreamEntry* findDevicePrimaryStream(DeviceRef device) const noexcept;
-    const DisplaySourceState* findDisplay(const std::string& sourceId) const noexcept;
-
-    // Builds privacy-scoped snapshot: Admin sees full roster and friendly display
-    // names; Guest sees ONLY their own streams and privacy-safe "Display N" labels.
-    StreamRegistrySnapshot snapshotFor(DeviceRef caller, DeviceRole callerRole) const;
-    StreamRegistrySnapshot adminSnapshot() const;
-
-    // Default input policy for a role under current config & panic-mute state.
-    StreamInputPolicy defaultInputPolicyFor(DeviceRole role) const noexcept;
-
-  private:
-    DisplaySourceState* findDisplayMut(const std::string& sourceId) noexcept;
-    std::string primaryPhysicalDisplayId() const;
-    void recordEnded(const StreamEntry& entry, EndReason reason);
-    void touchEpoch() noexcept;
-
-    ScreenEpoch& epoch_;
-    StreamRegistryConfig config_{};
-    HostScreen hostScreen_{};
-    bool hostSoundAvailable_ = true;
-    bool panicMutedGuests_ = false;
-    std::vector<DisplaySourceState> displays_;
-    std::vector<StreamEntry> streams_;
-    std::vector<EndedStreamRecord> ended_;
 };
 
 } // namespace satellite::screen

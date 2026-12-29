@@ -9,7 +9,7 @@
 #pragma once
 
 #include "core/screen/picture_port.h"
-#include "core/screen/stream_registry.h"
+#include "core/screen/screen_types.h"
 #include "core/screen/win_color_math.h"
 
 #include <atomic>

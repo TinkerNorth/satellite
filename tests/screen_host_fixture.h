@@ -712,7 +712,7 @@ struct ScreenHostFixture {
 };
 
 // For what happens when a wait is over. That the waits are as long as they should be is
-// in test_stream_life and test_screen_director, whose clock is a number. Long enough
+// in test_stream_life and test_screen_domain, whose clock is a number. Long enough
 // that a machine that stalls does not end a stream which is only slow.
 inline ScreenWaits shortWaits() {
     using namespace std::chrono_literals;

@@ -6,7 +6,7 @@
 #include "core/cast/cast_session.h"
 #include "core/ipv4_util.h"
 #include "core/screen/media_wire.h"
-#include "core/screen/screen_director.h"
+#include "core/screen/screen_types.h"
 
 #include <algorithm>
 #include <cstdint>

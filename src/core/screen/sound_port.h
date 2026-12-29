@@ -4,7 +4,7 @@
 #pragma once
 
 #include "core/screen/picture_port.h"
-#include "core/screen/stream_registry.h"
+#include "core/screen/screen_types.h"
 
 #include <chrono>
 #include <cstddef>

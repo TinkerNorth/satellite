@@ -7,9 +7,8 @@
 
 #include "core/screen/display_strategy_policy.h"
 #include "core/screen/media_wire.h"
-#include "core/screen/screen_director.h"
+#include "core/screen/screen_types.h"
 #include "core/screen/stream_params.h"
-#include "core/screen/stream_registry.h"
 #include "core/types.h"
 
 #include <cstdint>

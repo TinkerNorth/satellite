@@ -6,7 +6,7 @@
 #pragma once
 
 #include "core/cast/receiver_messages.h"
-#include "core/screen/screen_director.h"
+#include "core/screen/screen_types.h"
 
 #include <cstdint>
 #include <optional>

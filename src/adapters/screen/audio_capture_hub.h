@@ -14,7 +14,7 @@
 #include "core/screen/audio_mix_matrix.h"
 #include "core/screen/picture_link.h"
 #include "core/screen/sound_port.h"
-#include "core/screen/stream_registry.h"
+#include "core/screen/screen_types.h"
 #include "net/screen_lane.h"
 #include "net/screen_lanes.h"
 
