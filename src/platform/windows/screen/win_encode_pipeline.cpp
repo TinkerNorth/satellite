@@ -107,10 +107,11 @@ bool WinEncodePipeline::start(IDisplayCaptureHub& hub, const EncodePipelineStart
     return true;
 }
 
-bool WinEncodePipeline::reconfigure(const EncodePipelineStart& next, std::string& errorDetail) {
+PipelineReconfigureResult WinEncodePipeline::reconfigure(const EncodePipelineStart& next,
+                                                         std::string& errorDetail) {
     if (hub_ == nullptr || sink_ == nullptr) {
         errorDetail = "Cannot reconfigure stopped WinEncodePipeline.";
-        return false;
+        return PipelineReconfigureResult::UnsupportedOrFailed;
     }
     const EncodePipelineStart prevSpec = spec_;
 
@@ -136,8 +137,9 @@ bool WinEncodePipeline::reconfigure(const EncodePipelineStart& next, std::string
             stopRequested_.store(false, std::memory_order_release);
             running_.store(true, std::memory_order_release);
             encodeThread_ = std::thread(&WinEncodePipeline::encodeLoop, this);
+            return PipelineReconfigureResult::RolledBack;
         }
-        return false;
+        return PipelineReconfigureResult::UnsupportedOrFailed;
     }
 
     spec_ = next;
@@ -155,7 +157,7 @@ bool WinEncodePipeline::reconfigure(const EncodePipelineStart& next, std::string
     stopRequested_.store(false, std::memory_order_release);
     running_.store(true, std::memory_order_release);
     encodeThread_ = std::thread(&WinEncodePipeline::encodeLoop, this);
-    return true;
+    return PipelineReconfigureResult::Applied;
 }
 
 void WinEncodePipeline::stop() noexcept {

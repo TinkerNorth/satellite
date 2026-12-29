@@ -81,6 +81,9 @@ class FakeTopologyPort final : public IDisplayTopologyPort {
         blanked = false;
         return true;
     }
+    bool restorePhysicalMonitorsEx(std::string& err, bool) override {
+        return restorePhysicalMonitors(err);
+    }
     bool physicalMonitorsBlanked() const noexcept override { return blanked; }
     bool recoverFromDirtyJournalOnStartup(std::string&) override { return true; }
 
@@ -115,7 +118,11 @@ class FakeVddPool final : public IVirtualDisplayPool {
         events.push_back("vdd.release:" + std::to_string(handle));
         infos.erase(handle);
     }
-    std::vector<VirtualDisplayHandleInfo> activeDisplays() const override { return {}; }
+    std::vector<VirtualDisplayHandleInfo> activeDisplays() const override {
+        std::vector<VirtualDisplayHandleInfo> out;
+        for (const auto& [h, info] : infos) { out.push_back(info); }
+        return out;
+    }
     std::optional<VirtualDisplayHandleInfo> info(VirtualDisplayHandle handle) const override {
         if (const auto it = infos.find(handle); it != infos.end()) { return it->second; }
         return std::nullopt;
@@ -409,12 +416,59 @@ void testMultiStreamPoolFanoutAndCursorRebindB10() {
     CHECK(host.cursorFanoutObj.currentTarget() == nullptr);
 }
 
+void testGameStreamAndAutoVirtualSatP02Fallback() {
+    FakePictureHost host;
+    PicturePipelineSupervisor sup(5ms);
+    host.snapshot.hasEncodePool = true;
+    host.snapshot.pictureHealthy = true;
+    host.snapshot.configuredDisplayStrategy = DisplayStrategy::Auto;
+    host.snapshot.virtualDriverId = VirtualDisplayDriverId::Satellite;
+    host.topology.blanked = true;
+
+    // 1. GameStream stream with VirtualCapture (resolved from Auto) acquires Auto VDD.
+    WantedVideoRuntime gs;
+    gs.streamId = GAMESTREAM_ATTACHMENT_ID;
+    gs.isExternal = true;
+    gs.displaySourceId = "primary";
+    gs.displayKind = DisplaySourceKind::Physical;
+    gs.effectiveDisplayStrategy = DisplayStrategy::VirtualCapture;
+    gs.video = {VideoCodec::Hevc, 2560U, 1440U, 120U};
+    gs.externalGen = 1ULL;
+    host.snapshot.externalPictureGen = 1ULL;
+    host.snapshot.wantedMulti[GAMESTREAM_ATTACHMENT_ID] = gs;
+
+    sup.convergePicture(host);
+    CHECK(sup.multiPictures().contains(GAMESTREAM_ATTACHMENT_ID));
+    CHECK(sup.multiPictures().at(GAMESTREAM_ATTACHMENT_ID).isVirtual);
+    CHECK(host.vddPool.infos.size() == 1U);
+
+    // 2. Detaching last virtual stream obeys SAT-P0-2: restores physical monitors BEFORE vdd.release!
+    host.picPort.events.clear();
+    host.snapshot.wantedMulti.clear();
+    sup.convergePicture(host);
+    CHECK(sup.multiPictures().empty());
+    CHECK(host.vddPool.infos.empty());
+    CHECK(host.picPort.events.size() == 2U);
+    CHECK(host.picPort.events[0] == "topology.restorePhysicalMonitors");
+    CHECK(host.picPort.events[1].rfind("vdd.release:", 0U) == 0U);
+
+    // 3. Failed VDD acquire under Auto falls back cleanly to PhysicalMirror (Item 8).
+    host.vddPool.allowAcquire = false;
+    host.snapshot.wantedMulti[GAMESTREAM_ATTACHMENT_ID] = gs;
+    sup.convergePicture(host);
+    CHECK(sup.multiPictures().contains(GAMESTREAM_ATTACHMENT_ID));
+    CHECK(!sup.multiPictures().at(GAMESTREAM_ATTACHMENT_ID).isVirtual);
+    CHECK(host.lastActiveStrategy == DisplayStrategy::PhysicalMirror);
+    sup.detachMultiPictures(host);
+}
+
 } // namespace
 
 int main() {
     testSatP02RestoreBeforeVirtualRelease();
     testRes7InPlaceReconfigureRollback();
     testMultiStreamPoolFanoutAndCursorRebindB10();
+    testGameStreamAndAutoVirtualSatP02Fallback();
     if (g_failures != 0) {
         std::cerr << g_failures << " failure(s)\n";
         return EXIT_FAILURE;

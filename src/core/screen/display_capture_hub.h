@@ -159,17 +159,24 @@ struct EncodePipelineStart {
     HdrMode hdrMode = HdrMode::Auto;
 };
 
+enum class PipelineReconfigureResult : uint8_t {
+    UnsupportedOrFailed = 0,
+    Applied = 1,
+    RolledBack = 2,
+};
+
 class IEncodePipeline {
   public:
     virtual ~IEncodePipeline() = default;
     virtual bool start(IDisplayCaptureHub& hub, const EncodePipelineStart& spec, IPictureSink& sink,
                        std::string& errorDetail) = 0;
     // Optional in-place reconfigure preserving the active capture hub & D3D11 device
-    // (with RES-7 rollback on failure). Returns false when unsupported or failed.
-    virtual bool reconfigure(const EncodePipelineStart& next, std::string& errorDetail) {
+    // (with RES-7 rollback on failure).
+    virtual PipelineReconfigureResult reconfigure(const EncodePipelineStart& next,
+                                                  std::string& errorDetail) {
         (void)next;
         (void)errorDetail;
-        return false;
+        return PipelineReconfigureResult::UnsupportedOrFailed;
     }
     virtual void stop() noexcept = 0;
     virtual void setTargetBitrate(uint64_t bps) noexcept = 0;

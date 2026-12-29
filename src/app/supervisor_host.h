@@ -173,6 +173,9 @@ struct PictureConvergenceSnapshot {
     bool stopping = false;
     bool pictureHealthy = false;
     uint32_t maxReferenceDistance = 1U;
+    uint32_t windowsBuild = 0U;
+    VirtualDisplayDriverId virtualDriverId = VirtualDisplayDriverId::None;
+    bool blankPhysicalSupported = false;
     DisplayStrategy configuredDisplayStrategy = DisplayStrategy::Auto;
     bool configuredMatchClientMode = true;
     RefreshMultiplier configuredRefreshMultiplier = RefreshMultiplier::X2;
@@ -201,6 +204,14 @@ class IPictureSupervisorHost {
                                               const VirtualDisplayHandleInfo& info) = 0;
     virtual void onVirtualDisplayAcquireFailed(const std::string& sourceId, EndReason reason) = 0;
     virtual void onVirtualDisplayFirstFrames(const std::vector<std::string>& sourceIds) = 0;
+    // Item 7: Layer 1-4 physical monitor blanking driven strictly off ScreenPicture
+    // (on ThreadRole::ScreenWorker via onPort) once the virtual display delivers Frame 1+.
+    virtual bool maybeBlankPhysicalMonitorsForVirtual(const std::string& osVirtualDisplayId,
+                                                      uint64_t virtualFramesDelivered) {
+        (void)osVirtualDisplayId;
+        (void)virtualFramesDelivered;
+        return false;
+    }
 
     virtual PictureConvergenceSnapshot snapshotPictureConvergence() = 0;
     virtual bool hasAnyCastStream() = 0;

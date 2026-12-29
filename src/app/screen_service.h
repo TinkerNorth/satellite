@@ -322,6 +322,8 @@ class ScreenService final : public IScreenSessionsPort,
                                       const VirtualDisplayHandleInfo& info) override;
     void onVirtualDisplayAcquireFailed(const std::string& sourceId, EndReason reason) override;
     void onVirtualDisplayFirstFrames(const std::vector<std::string>& sourceIds) override;
+    bool maybeBlankPhysicalMonitorsForVirtual(const std::string& osVirtualDisplayId,
+                                              uint64_t virtualFramesDelivered) override;
     PictureConvergenceSnapshot snapshotPictureConvergence() override;
     bool hasAnyCastStream() override;
     IPicturePort& picturePort() noexcept override { return ports_.picture; }
@@ -381,7 +383,9 @@ class ScreenService final : public IScreenSessionsPort,
         return static_cast<bool>(ports_.encodePoolFactories.makeCaptureHub) &&
                static_cast<bool>(ports_.encodePoolFactories.makeEncodePipeline);
     }
-    IPicturePort& orderWakePort() noexcept override { return ports_.picture; }
+    IPicturePort& orderWakePort() noexcept override {
+        return hasEncodePool() ? static_cast<IPicturePort&>(poolWakePort_) : ports_.picture;
+    }
     IMediaSocket& mediaSocket() noexcept override { return ports_.socket; }
     satellite::TimedWake& workerWake() noexcept override { return *wake_; }
     bool isStoppedResponding() const noexcept override { return trouble().stoppedResponding; }

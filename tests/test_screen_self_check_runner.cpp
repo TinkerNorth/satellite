@@ -144,11 +144,11 @@ class FakeSelfCheckHost final : public ISelfCheckHost {
     bool hasActiveAudio() noexcept override { return activeAudio; }
     bool hasExternalAudioSubscriber() noexcept override { return externalAudioSub; }
 
-    bool hasEncodePool() const noexcept override { return false; }
+    bool hasEncodePool() const noexcept override { return usePool; }
     ScreenWorkerEncodePool& encodePool() noexcept override { return pool; }
     IPicturePort& picturePort() noexcept override { return picPort; }
-    IPicturePort& orderWakePort() noexcept override { return picPort; }
-    IVirtualDisplayPool* virtualDisplayPool() noexcept override { return nullptr; }
+    IPicturePort& orderWakePort() noexcept override { return usePool ? poolWake : picPort; }
+    IVirtualDisplayPool* virtualDisplayPool() noexcept override { return vddPoolPtr; }
     ISoundPort& soundPort() noexcept override { return sndPort; }
     AudioCaptureHub& audioHub() noexcept override { return hub; }
     ExternalPictureSink& externalPictureSink() noexcept override { return extPicSink; }
@@ -174,6 +174,7 @@ class FakeSelfCheckHost final : public ISelfCheckHost {
 
     SelfCheckHostSupport sup{};
     FakePicturePort picPort;
+    FakePicturePort poolWake;
     FakeSoundPort sndPort;
     FakeMediaSocket socket;
     AudioCaptureHub hub;
@@ -182,6 +183,8 @@ class FakeSelfCheckHost final : public ISelfCheckHost {
     satellite::TimedWake wake;
     PipelineOrderWakeHub orderWakeHub;
     ScreenWorkerEncodePool pool;
+    IVirtualDisplayPool* vddPoolPtr = nullptr;
+    bool usePool = false;
     AttachedPicture singlePic{};
     std::map<uint32_t, AttachedMultiPicture> multiPics;
     LivePictureProgress liveProgress{};
@@ -257,12 +260,190 @@ void testFaultReportingCaptureAndPort() {
     CHECK(out2.reason == PORT_IN_USE);
 }
 
+void testPoolSelfCheckWithHeadlessTempVddErrR404() {
+    class TempVddPool final : public IVirtualDisplayPool {
+      public:
+        VirtualDisplayDriverInfo probeDriver() override { return {}; }
+        uint32_t maxDisplays() const noexcept override { return 4U; }
+        VirtualDisplayHandle acquire(const VirtualDisplayAcquireSpec&,
+                                     VirtualDisplayHandleInfo& outInfo, std::string&) override {
+            ++acquireCalls;
+            outInfo.handle = 42ULL;
+            outInfo.displayId = "disp:temp-vdd";
+            return 42ULL;
+        }
+        bool updateMode(VirtualDisplayHandle, const VirtualDisplayAcquireSpec&,
+                        VirtualDisplayHandleInfo&, std::string&) override {
+            return true;
+        }
+        void release(VirtualDisplayHandle h) override {
+            if (h == 42ULL) ++releaseCalls;
+        }
+        std::vector<VirtualDisplayHandleInfo> activeDisplays() const override { return {}; }
+        std::optional<VirtualDisplayHandleInfo> info(VirtualDisplayHandle) const override {
+            return std::nullopt;
+        }
+        int acquireCalls = 0;
+        int releaseCalls = 0;
+    };
+
+    class SelfCheckHub final : public IDisplayCaptureHub {
+      public:
+        bool start(const DisplayCaptureHubStart& spec, std::string&) override {
+            lastSpec = spec;
+            started = true;
+            return true;
+        }
+        void stop() noexcept override { started = false; }
+        bool running() const noexcept override { return started; }
+        uint64_t generation() const noexcept override { return 1ULL; }
+        DisplayCaptureHubInfo info() const override { return {}; }
+        void setCursorSink(ICursorSink*) noexcept override {}
+        uint64_t latestFrameSequence() const noexcept override { return 1ULL; }
+        void* nativeHubPointer() noexcept override { return this; }
+        bool started = false;
+        DisplayCaptureHubStart lastSpec{};
+    };
+
+    class SelfCheckPipe final : public IEncodePipeline {
+      public:
+        bool start(IDisplayCaptureHub&, const EncodePipelineStart&, IPictureSink& sink,
+                   std::string&) override {
+            sink_ = &sink;
+            running_ = true;
+            return true;
+        }
+        void stop() noexcept override {
+            running_ = false;
+            sink_ = nullptr;
+        }
+        void setTargetBitrate(uint64_t) noexcept override {}
+        void requestKeyframe() noexcept override {}
+        void orderChanged() noexcept override {
+            if (sink_ == nullptr) return;
+            if (const auto ord = sink_->takeOrder(true)) {
+                static constexpr uint8_t NAL[4] = {0, 0, 0, 1};
+                EncodedPicture pic{};
+                pic.annexB = NAL;
+                pic.frame = ord->frame;
+                pic.refFrame = ord->refFrame;
+                pic.capturedAt = std::chrono::steady_clock::now();
+                pic.encodeUs = 800U;
+                sink_->onPicture(pic);
+            }
+        }
+        bool running() const noexcept override { return running_; }
+        IPictureSink* sink_ = nullptr;
+        bool running_ = false;
+    };
+
+    struct HubWakePort final : IPicturePort {
+        explicit HubWakePort(PipelineOrderWakeHub& h) : hub(h) {}
+        PictureSupport support() override { return {}; }
+        PictureStartResult start(const PictureStart&, IPictureSink&) override { return {}; }
+        void stop() override {}
+        void setChangeCallback(std::function<void()>) override {}
+        void orderChanged() noexcept override { hub.notifyAll(); }
+        PipelineOrderWakeHub& hub;
+    };
+
+    TempVddPool vdd;
+    FakeSelfCheckHost host;
+    host.usePool = true;
+    host.vddPoolPtr = &vdd;
+    host.sup.picture.displays.clear(); // headless VDD-only host!
+    host.sup.picture.virtualDisplayDriver.installed = true;
+    host.sup.picture.virtualDisplayDriver.id = VirtualDisplayDriverId::Satellite;
+
+    EncodePoolFactories f;
+    SelfCheckHub* capturedHub = nullptr;
+    f.makeCaptureHub = [&]() {
+        auto h = std::make_unique<SelfCheckHub>();
+        capturedHub = h.get();
+        return h;
+    };
+    f.makeEncodePipeline = []() { return std::make_unique<SelfCheckPipe>(); };
+    f.probeAdapters = []() {
+        return std::vector<EncodeAdapterCapacity>{{0U, true, true, 8U, 0U, 0.0}};
+    };
+    host.pool.get().setFactories(std::move(f));
+
+    struct PoolWakeSelfCheckHost final : ISelfCheckHost {
+        PoolWakeSelfCheckHost(FakeSelfCheckHost& inner, HubWakePort& wp)
+            : inner_(inner), wakePort_(wp) {}
+        void setCheckStep(CheckStep s) noexcept override { inner_.setCheckStep(s); }
+        void setWaitingForConsent(bool w) noexcept override { inner_.setWaitingForConsent(w); }
+        SelfCheckHostSupport refreshHostSupport() override { return inner_.refreshHostSupport(); }
+        bool isStopping() const noexcept override { return inner_.isStopping(); }
+        bool hasActivePicture() noexcept override { return inner_.hasActivePicture(); }
+        const AttachedPicture& activeSinglePicture() noexcept override {
+            return inner_.activeSinglePicture();
+        }
+        const std::map<uint32_t, AttachedMultiPicture>& activeMultiPictures() noexcept override {
+            return inner_.activeMultiPictures();
+        }
+        LivePictureProgress readLivePictureProgress(uint32_t id, bool c) override {
+            return inner_.readLivePictureProgress(id, c);
+        }
+        bool hasActiveAudio() noexcept override { return inner_.hasActiveAudio(); }
+        bool hasExternalAudioSubscriber() noexcept override {
+            return inner_.hasExternalAudioSubscriber();
+        }
+        bool hasEncodePool() const noexcept override { return true; }
+        ScreenWorkerEncodePool& encodePool() noexcept override { return inner_.encodePool(); }
+        IPicturePort& picturePort() noexcept override { return inner_.picturePort(); }
+        IPicturePort& orderWakePort() noexcept override { return wakePort_; }
+        IVirtualDisplayPool* virtualDisplayPool() noexcept override {
+            return inner_.virtualDisplayPool();
+        }
+        ISoundPort& soundPort() noexcept override { return inner_.soundPort(); }
+        AudioCaptureHub& audioHub() noexcept override { return inner_.audioHub(); }
+        ExternalPictureSink& externalPictureSink() noexcept override {
+            return inner_.externalPictureSink();
+        }
+        ExternalSoundSink& externalSoundSink() noexcept override {
+            return inner_.externalSoundSink();
+        }
+        IMediaSocket& mediaSocket() noexcept override { return inner_.mediaSocket(); }
+        satellite::TimedWake& workerWake() noexcept override { return inner_.workerWake(); }
+        bool isStoppedResponding() const noexcept override { return inner_.isStoppedResponding(); }
+        bool isPortTaken() const noexcept override { return inner_.isPortTaken(); }
+        uint16_t configuredPort() const override { return inner_.configuredPort(); }
+        size_t sendBufferBytes() const noexcept override { return inner_.sendBufferBytes(); }
+        bool ensureLanesRunningForCheck() override { return inner_.ensureLanesRunningForCheck(); }
+        void onPictureFailed(PictureReason r, const std::string& d) override {
+            inner_.onPictureFailed(r, d);
+        }
+        void onPictureWorking() override { inner_.onPictureWorking(); }
+        void onSoundTemporarilyUnavailable(SoundReason r, const std::string& d) override {
+            inner_.onSoundTemporarilyUnavailable(r, d);
+        }
+        void onSoundRecovered() override { inner_.onSoundRecovered(); }
+        void runOnPort(const std::function<void()>& fn) override { inner_.runOnPort(fn); }
+        void log(LogLevel l, const std::string& m) const override { inner_.log(l, m); }
+        FakeSelfCheckHost& inner_;
+        HubWakePort& wakePort_;
+    };
+
+    HubWakePort hubWake(host.orderWakeHub);
+    PoolWakeSelfCheckHost wrapped(host, hubWake);
+    ScreenSelfCheckRunner runner(25ms, 15ms, 2ms);
+    const ScreenCheck out = runner.runCheck(wrapped);
+    CHECK(out.ok());
+    CHECK(out.frames > 0U);
+    CHECK(out.meanEncodeUs.has_value() && *out.meanEncodeUs == 800U);
+    CHECK(vdd.acquireCalls == 1 && vdd.releaseCalls == 1);
+    CHECK(host.picPort.startCalls == 0);
+    CHECK(capturedHub != nullptr);
+}
+
 } // namespace
 
 int main() {
     testIdleHappyPath();
     testSatP04NeverStopsActiveAudioOrLivePicture();
     testFaultReportingCaptureAndPort();
+    testPoolSelfCheckWithHeadlessTempVddErrR404();
     if (g_failures != 0) {
         std::cerr << g_failures << " failure(s)\n";
         return EXIT_FAILURE;

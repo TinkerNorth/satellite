@@ -875,6 +875,47 @@ void ScreenService::onVirtualDisplayFirstFrames(const std::vector<std::string>& 
     for (const std::string& did : sourceIds) { domain_.onVirtualDisplayFirstFrame(did); }
 }
 
+bool ScreenService::maybeBlankPhysicalMonitorsForVirtual(const std::string& osVirtualDisplayId,
+                                                         uint64_t virtualFramesDelivered) {
+    if (osVirtualDisplayId.empty()) { return false; }
+    const bool configuredBlank = configuredBlankPhysicalMonitors();
+    bool supported = false;
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        supported = blankPhysicalSupported_;
+    }
+    if (!canBlankPhysicalMonitors(configuredBlank, supported, /*virtualDisplayActive=*/true, true,
+                                  virtualFramesDelivered)) {
+        return false;
+    }
+    std::vector<std::string> activeIds;
+    if (ports_.virtualDisplayPool != nullptr) {
+        const auto live = onPort([this] { return ports_.virtualDisplayPool->activeDisplays(); });
+        for (const auto& d : live) {
+            if (!d.displayId.empty()) { activeIds.push_back(d.displayId); }
+        }
+    }
+    if (activeIds.empty()) { activeIds.push_back(osVirtualDisplayId); }
+    std::string blankErr;
+    const bool blanked = onPort([&] {
+        return topologyPort().blankPhysicalMonitorsList(activeIds, blankErr);
+    });
+    if (!blanked) {
+        if (!blankErr.empty()) {
+            note(LogLevel::WARN, "Physical monitor blanking skipped: " + blankErr);
+        }
+        return false;
+    }
+    {
+        const std::lock_guard<TrackedMutex> lock(mutex_);
+        physicalMonitorsBlanked_ = topologyPort().physicalMonitorsBlanked();
+        domain_.onPhysicalMonitorsBlankedChanged(physicalMonitorsBlanked_);
+        if (physicalMonitorsBlanked_) { blanking_.beginPendingLocked(steadyNowMs()); }
+    }
+    notifyChanged();
+    return true;
+}
+
 PictureConvergenceSnapshot ScreenService::snapshotPictureConvergence() {
     PictureConvergenceSnapshot snap;
     const auto& activeCast = castSupervisor_.get().activeCast();
@@ -894,7 +935,12 @@ PictureConvergenceSnapshot ScreenService::snapshotPictureConvergence() {
     snap.plan = domain_.convergencePlan();
     snap.hasExternalMedia = external_.hasActiveLocked();
     snap.externalPictureGen = external_.pictureGenLocked();
+    snap.windowsBuild = domain_.capabilities().windowsBuild;
+    snap.virtualDriverId = virtualDisplayDriver_.id;
+    snap.blankPhysicalSupported = blankPhysicalSupported_;
     const CapabilityResolverInputs capIn = capabilityInputsLocked();
+    const DisplayStrategy resolvedDefaultStrategy =
+        effectiveDisplayStrategyFor(capIn, std::nullopt);
 
     for (const ManagedStream& ms : domain_.managedStreams()) {
         const StreamEntry& entry = ms.entry;
@@ -913,7 +959,7 @@ PictureConvergenceSnapshot ScreenService::snapshotPictureConvergence() {
         w.effectiveDisplayStrategy =
             entry.quickSettings.displayStrategy
                 ? effectiveDisplayStrategyFor(capIn, entry.quickSettings.displayStrategy)
-                : snap.configuredDisplayStrategy;
+                : resolvedDefaultStrategy;
         w.matchClientMode = snap.configuredMatchClientMode;
         w.refreshMultiplier = snap.configuredRefreshMultiplier;
         w.viewerDeviceId = entry.ownerDeviceId;
@@ -930,15 +976,21 @@ PictureConvergenceSnapshot ScreenService::snapshotPictureConvergence() {
         snap.wantedMulti.emplace(entry.streamId, std::move(w));
     }
 
-    if (snap.castReady && !snap.wantedMulti.empty()) {
+    if (snap.castReady && (snap.hasEncodePool || !snap.wantedMulti.empty())) {
         WantedVideoRuntime cw;
         cw.streamId = CAST_ATTACHMENT_ID;
         cw.isCast = true;
         cw.video = activeCast->video;
         cw.hdrMode = HdrMode::Sdr;
+        cw.effectiveDisplayStrategy = resolvedDefaultStrategy;
+        cw.matchClientMode = snap.configuredMatchClientMode;
+        cw.refreshMultiplier = snap.configuredRefreshMultiplier;
         if (const StreamEntry* cs = domain_.findCastStream(activeCast->device)) {
             cw.displaySourceId = cs->displaySourceId;
             cw.displayKind = cs->displayKind;
+            if (const DisplaySourceState* disp = domain_.findDisplay(cs->displaySourceId)) {
+                cw.virtualLeaseId = disp->virtualLeaseId;
+            }
         }
         if (cw.displaySourceId.empty()) {
             const std::string primary = domain_.primaryPhysicalDisplayId();
@@ -952,7 +1004,7 @@ PictureConvergenceSnapshot ScreenService::snapshotPictureConvergence() {
         cw.streamId = CAST_ATTACHMENT_ID;
         cw.isCast = true;
         cw.video = activeCast->video;
-        cw.effectiveDisplayStrategy = snap.configuredDisplayStrategy;
+        cw.effectiveDisplayStrategy = resolvedDefaultStrategy;
         cw.matchClientMode = snap.configuredMatchClientMode;
         cw.refreshMultiplier = snap.configuredRefreshMultiplier;
         cw.hdrMode = snap.configuredHdrMode;
@@ -963,13 +1015,21 @@ PictureConvergenceSnapshot ScreenService::snapshotPictureConvergence() {
         ew.streamId = GAMESTREAM_ATTACHMENT_ID;
         ew.isExternal = true;
         ew.video = ext->req.video;
-        ew.effectiveDisplayStrategy = ext->req.displayStrategy;
+        ew.effectiveDisplayStrategy = (ext->req.displayStrategy == DisplayStrategy::Auto)
+                                          ? resolvedDefaultStrategy
+                                          : ext->req.displayStrategy;
         ew.matchClientMode = ext->req.matchClientMode;
         ew.refreshMultiplier = ext->req.refreshMultiplier;
         ew.hdrMode = ext->req.hdrMode;
         ew.externalBitrateBps = ext->req.initialBitrateBps;
         ew.externalSlot = ext->req.clientIdentitySlot;
         ew.externalGen = external_.generationLocked();
+        const std::string primary = domain_.primaryPhysicalDisplayId();
+        ew.displaySourceId = !snap.configuredPhysicalDisplayId.empty()
+                                 ? snap.configuredPhysicalDisplayId
+                                 : (primary.empty() ? std::string("primary") : primary);
+        ew.displayKind = DisplaySourceKind::Physical;
+        if (snap.hasEncodePool) { snap.wantedMulti.emplace(GAMESTREAM_ATTACHMENT_ID, ew); }
         snap.wantedExternalSingle = std::move(ew);
     }
     return snap;

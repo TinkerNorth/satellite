@@ -74,6 +74,90 @@ void ScreenSelfCheckRunner::checkPicture(ISelfCheckHost& host, const PictureSupp
         static_cast<satellite::TimedWake*>(target)->notify();
     };
     PictureLink link(limits.maxFrameBytes, host.orderWakePort(), {wake, &host.workerWake()});
+
+    // ERR-R4-04: when EncodePipelinePool is active (Windows), run the self-check through
+    // EncodePipelinePool with temporary virtual display acquire/release on headless VDD hosts.
+    if (host.hasEncodePool()) {
+        constexpr uint32_t SELF_CHECK_STREAM_ID = 0xFFFFFFFEU;
+        DisplayCaptureHubStart hubSpec;
+        hubSpec.sourceId = "primary";
+        hubSpec.kind = DisplaySourceKind::Physical;
+        for (const DisplayDescriptor& d : support.displays) {
+            if (!d.isVirtual && d.primary && !d.id.empty()) {
+                hubSpec.sourceId = d.id;
+                break;
+            }
+        }
+        VirtualDisplayHandle tempVddHandle = INVALID_VIRTUAL_DISPLAY_HANDLE;
+        IVirtualDisplayPool* const vddPool = host.virtualDisplayPool();
+        const bool headlessVddHost =
+            support.displays.empty() && support.virtualDisplayDriver.installed && vddPool != nullptr;
+        if (headlessVddHost) {
+            VirtualDisplayAcquireSpec vspec;
+            vspec.mode.width = video.width > 0U ? video.width : VDISPLAY_FALLBACK_WIDTH;
+            vspec.mode.height = video.height > 0U ? video.height : VDISPLAY_FALLBACK_HEIGHT;
+            vspec.mode.virtualRefreshHz = video.fps > 0U ? video.fps : 60U;
+            vspec.label = "Virtual Display";
+            VirtualDisplayHandleInfo vinfo{};
+            std::string vErr;
+            tempVddHandle =
+                invokeOnPort(host, [&] { return vddPool->acquire(vspec, vinfo, vErr); });
+            if (tempVddHandle == INVALID_VIRTUAL_DISPLAY_HANDLE) {
+                out.fail(CheckStep::Capture, reasonName(PictureReason::GraphicsFailed), vErr, 0);
+                host.onPictureFailed(PictureReason::GraphicsFailed, vErr);
+                return;
+            }
+            hubSpec.sourceId = "virtual:self-check";
+            hubSpec.kind = DisplaySourceKind::Virtual;
+            hubSpec.virtualLeaseId = tempVddHandle;
+            hubSpec.captureDisplayId = vinfo.displayId;
+        }
+
+        EncodeProfileKey profileKey;
+        profileKey.displaySourceKey = displayKeyFromId(hubSpec.sourceId);
+        profileKey.codec = video.codec;
+        profileKey.width = video.width;
+        profileKey.height = video.height;
+        profileKey.fps = video.fps;
+        profileKey.hdr10 = false;
+        profileKey.chroma = video.chroma;
+        profileKey.bitrateBucketMbps = quantizeBitrateBucketMbps(limits.bitrate.startBps);
+
+        ViewerDescriptor checkViewer{};
+        checkViewer.displayWidth = video.width;
+        checkViewer.displayHeight = video.height;
+        checkViewer.displayRefreshHz = video.fps;
+        std::string attachErr;
+        auto& pool = host.encodePool().get();
+        const AttachedPipelineInfo attached = invokeOnPort(host, [&] {
+            return pool.attachStream(SELF_CHECK_STREAM_ID, hubSpec, profileKey, checkViewer, video,
+                                     limits.bitrate.startBps, limits.maxFrameBytes, HdrMode::Sdr,
+                                     link, attachErr);
+        });
+        if (attached.pipelineId == 0U) {
+            if (tempVddHandle != INVALID_VIRTUAL_DISPLAY_HANDLE && vddPool != nullptr) {
+                invokeOnPort(host, [&] { vddPool->release(tempVddHandle); });
+            }
+            out.fail(CheckStep::Encode, reasonName(PictureReason::GraphicsFailed), attachErr, 0);
+            host.onPictureFailed(PictureReason::GraphicsFailed, attachErr);
+            return;
+        }
+        const uint32_t meanEncodeUs = runPicture(host, link, video, limits, out);
+        const std::optional<PictureBreak> broke = whatBroke(link, out.frames);
+        invokeOnPort(host, [&] { pool.detachStream(SELF_CHECK_STREAM_ID); });
+        if (tempVddHandle != INVALID_VIRTUAL_DISPLAY_HANDLE && vddPool != nullptr) {
+            invokeOnPort(host, [&] { vddPool->release(tempVddHandle); });
+        }
+        if (broke) {
+            failPictureCheck(host, *broke, support, out);
+            return;
+        }
+        out.captured = support.screen;
+        out.meanEncodeUs = meanEncodeUs;
+        host.onPictureWorking();
+        return;
+    }
+
     PictureStart checkStart;
     checkStart.video = video;
     checkStart.bitsPerSecond = limits.bitrate.startBps;
@@ -137,6 +221,24 @@ void ScreenSelfCheckRunner::checkLivePicture(ISelfCheckHost& host, const Picture
     if (single.stream == 0U && !multis.empty()) {
         const AttachedMultiPicture& live = multis.begin()->second;
         out.codec = live.video.codec;
+        if (live.isExternal) {
+            const auto endsAt = ScreenClock::now() + pictureDuration_;
+            while (out.frames == 0U && ScreenClock::now() < endsAt &&
+                   !host.externalPictureSink().failed()) {
+                out.frames = host.externalPictureSink().framesSent();
+                if (out.frames == 0U) {
+                    host.workerWake().wait(ScreenClock::now() + livePollInterval_);
+                }
+            }
+            if (host.externalPictureSink().failed() || out.frames == 0U) {
+                failPictureCheck(host, PictureBreak{PictureStage::Capture, "no frame came", 0},
+                                 support, out);
+                return;
+            }
+            out.captured = support.screen;
+            host.onPictureWorking();
+            return;
+        }
         const auto endsAt = ScreenClock::now() + pictureDuration_;
         while (out.frames == 0U && ScreenClock::now() < endsAt && live.link != nullptr &&
                !live.link->failure()) {

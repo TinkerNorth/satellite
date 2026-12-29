@@ -1697,9 +1697,9 @@ void testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays() {
         return true;
     };
 
-    // Scenario 0 + A: Single primary viewer stays on legacy ports_.picture (preserving Windows
-    // physical blanking / legacy Auto VDD / satdisplay RingReader); when Viewer 2 joins the SAME
-    // display at a different resolution/bitrate, BOTH promote cleanly into EncodePipelinePool!
+    // Scenario 0 + A: Single primary viewer starts directly on unified EncodePipelinePool
+    // (sharing Auto VDD + capture hub seamlessly when Viewer 2 joins the SAME display at a
+    // different resolution/bitrate with zero legacy-to-pool promotion hiccup).
     ScreenDevice v1(host, "ms-v1");
     ScreenDevice v2(host, "ms-v2");
     CreateStreamRequest req1;
@@ -1717,8 +1717,8 @@ void testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays() {
     EXPECT(openV8Viewer(v1, req1, sid1, &sharedDisplayId));
     EXPECT(v1.sees(5));
     EXPECT(v1.hears());
-    EXPECT_EQ(metrics.hubsActive.load(), 0U);
-    EXPECT_EQ(metrics.pipesActive.load(), 0U);
+    EXPECT_EQ(metrics.hubsActive.load(), 1U);
+    EXPECT_EQ(metrics.pipesActive.load(), 1U);
 
     const uint32_t v1BeforeJoin = v1.viewer->frames.load();
     CreateStreamRequest req2 = req1;
@@ -1745,10 +1745,19 @@ void testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays() {
               DomainError::None);
     EXPECT_EQ(host.screen.deleteStreamV8(v2.caller.deviceId, DeviceRole::Admin, sid2).error,
               DomainError::None);
-    EXPECT(waitUntil(
-        [&] { return metrics.pipesActive.load() == 0U && metrics.hubsActive.load() == 0U; }));
+    EXPECT(waitUntil([&] {
+        return metrics.pipesActive.load() == 0U && metrics.hubsActive.load() == 0U &&
+               vpool.activeDisplays().empty();
+    }));
 
     // Scenario B: 2 viewers on SEPARATE virtual displays + refcounted lease teardown on disconnect.
+    const uint32_t acqBase = vpool.acquireCount.load();
+    const uint32_t relBase = vpool.releaseCount.load();
+    size_t capIdsBase = 0U;
+    {
+        const std::lock_guard<std::mutex> lk(metrics.capIdsMtx);
+        capIdsBase = metrics.captureDisplayIds.size();
+    }
     CreateStreamRequest vreq1 = req1;
     vreq1.displayMode = DisplayRequestMode::CreateVirtual;
     vreq1.targetDisplayId.clear();
@@ -1768,7 +1777,7 @@ void testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays() {
     EXPECT(openV8Viewer(v1, vreq1, vsid1));
     EXPECT(openV8Viewer(v2, vreq2, vsid2));
 
-    EXPECT(waitUntil([&] { return vpool.acquireCount.load() == 2U; }));
+    EXPECT(waitUntil([&] { return vpool.acquireCount.load() == acqBase + 2U; }));
     EXPECT_EQ(vpool.activeDisplays().size(), size_t{2});
     EXPECT(v1.sees(10));
     EXPECT(v2.sees(10));
@@ -1778,16 +1787,16 @@ void testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays() {
     EXPECT_EQ(metrics.pipesActive.load(), 2U);
     {
         const std::lock_guard<std::mutex> lk(metrics.capIdsMtx);
-        EXPECT_EQ(metrics.captureDisplayIds.size(), size_t{2});
-        for (const std::string& cid : metrics.captureDisplayIds) {
-            EXPECT(cid.starts_with("disp:"));
+        EXPECT_EQ(metrics.captureDisplayIds.size(), capIdsBase + size_t{2});
+        for (size_t i = capIdsBase; i < metrics.captureDisplayIds.size(); ++i) {
+            EXPECT(metrics.captureDisplayIds[i].starts_with("disp:"));
         }
     }
 
     // Disconnect Viewer 1 via session end -> ONLY Viewer 1's virtual display is released; Viewer 2
     // continues!
     host.sessions.closeSessionsForDevice(v1.caller.deviceId, CLOSE_REASON_KICKED);
-    EXPECT(waitUntil([&] { return vpool.releaseCount.load() == 1U; }));
+    EXPECT(waitUntil([&] { return vpool.releaseCount.load() == relBase + 1U; }));
     EXPECT_EQ(vpool.activeDisplays().size(), size_t{1});
     const uint32_t v2Before = v2.viewer->frames.load();
     EXPECT(waitUntil([&] { return v2.viewer->frames.load() >= v2Before + 10U; }));
@@ -1795,7 +1804,7 @@ void testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays() {
     // Disconnect Viewer 2 -> second virtual display released and hubs/pipelines return to 0!
     host.sessions.closeSessionsForDevice(v2.caller.deviceId, CLOSE_REASON_KICKED);
     EXPECT(waitUntil([&] {
-        return vpool.releaseCount.load() == 2U && vpool.activeDisplays().empty() &&
+        return vpool.releaseCount.load() == relBase + 2U && vpool.activeDisplays().empty() &&
                metrics.hubsActive.load() == 0U && metrics.pipesActive.load() == 0U;
     }));
 }

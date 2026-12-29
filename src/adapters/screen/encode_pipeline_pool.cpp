@@ -474,6 +474,43 @@ void EncodePipelinePool::detachStream(uint32_t streamId) {
     }
 }
 
+PipelineReconfigureResult
+EncodePipelinePool::reconfigureStream(uint32_t streamId, const EncodeProfileKey& nextKey,
+                                      const VideoParams& nextVideo, uint64_t nextBps,
+                                      uint32_t maxFrameBytes, HdrMode nextHdrMode,
+                                      std::string& errorDetail) {
+    const auto bit = bindings_.find(streamId);
+    if (bit == bindings_.end()) return PipelineReconfigureResult::UnsupportedOrFailed;
+    auto pit = pipelines_.find(bit->second.pipelineId);
+    if (pit == pipelines_.end() || !pit->second.pipeline || pit->second.subscriberBps.size() != 1U) {
+        return PipelineReconfigureResult::UnsupportedOrFailed;
+    }
+    EncodePipelineStart nextSpec;
+    nextSpec.pipelineId = pit->second.pipelineId;
+    nextSpec.profile = nextKey;
+    nextSpec.video = nextVideo;
+    nextSpec.initialBps =
+        pit->second.softwareEncoder ? std::min<uint64_t>(nextBps, SW_FALLBACK_MAX_BPS) : nextBps;
+    nextSpec.maxFrameBytes = maxFrameBytes;
+    nextSpec.adapterIndex = pit->second.adapterIndex;
+    nextSpec.allowSoftwareFallback = pit->second.softwareEncoder;
+    nextSpec.hdrMode = nextHdrMode;
+
+    const PipelineReconfigureResult res = pit->second.pipeline->reconfigure(nextSpec, errorDetail);
+    if (res == PipelineReconfigureResult::Applied) {
+        pit->second.key = nextKey;
+        pit->second.subscriberBps[streamId] = nextBps;
+    }
+    return res;
+}
+
+uint64_t EncodePipelinePool::virtualFramesDeliveredForSource(
+    const std::string& sourceId) const noexcept {
+    const auto it = hubs_.find(sourceId);
+    if (it == hubs_.end() || !it->second.hub) return 0ULL;
+    return it->second.hub->virtualFramesDelivered();
+}
+
 void EncodePipelinePool::updateStreamBitrate(uint32_t streamId, uint64_t targetBps) {
     const auto bit = bindings_.find(streamId);
     if (bit == bindings_.end()) return;

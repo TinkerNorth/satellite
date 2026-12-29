@@ -48,7 +48,8 @@ class WinEncodePipeline final : public IEncodePipeline {
 
     bool start(IDisplayCaptureHub& hub, const EncodePipelineStart& spec, IPictureSink& sink,
                std::string& errorDetail) override;
-    bool reconfigure(const EncodePipelineStart& next, std::string& errorDetail) override;
+    PipelineReconfigureResult reconfigure(const EncodePipelineStart& next,
+                                          std::string& errorDetail) override;
     void stop() noexcept override;
     void setTargetBitrate(uint64_t bps) noexcept override {
         targetBps_.store(bps, std::memory_order_release);

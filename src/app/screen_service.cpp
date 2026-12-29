@@ -768,7 +768,7 @@ bool ScreenService::updateExternalMedia(const ExternalMediaRequest& req) {
         if (!external_.updateLocked(req, needsImmediateKeyframe)) { return false; }
     }
     external_.pictureSink().setTargetBitrateBps(req.initialBitrateBps);
-    if (needsImmediateKeyframe) { external_.requestKeyframe(ports_.picture); }
+    if (needsImmediateKeyframe) { external_.requestKeyframe(orderWakePort()); }
     wake_->notify();
     return true;
 }
@@ -797,13 +797,13 @@ void ScreenService::setExternalStopCallback(std::function<void()> cb) {
 }
 
 void ScreenService::requestExternalKeyframe() noexcept {
-    external_.requestKeyframe(ports_.picture);
+    external_.requestKeyframe(orderWakePort());
 }
 void ScreenService::requestExternalRepair(uint32_t refFrame) noexcept {
-    external_.requestRepair(refFrame, ports_.picture);
+    external_.requestRepair(refFrame, orderWakePort());
 }
 void ScreenService::setExternalTargetBitrateBps(uint64_t bps) noexcept {
-    external_.setTargetBitrateBps(bps, ports_.picture);
+    external_.setTargetBitrateBps(bps, orderWakePort());
 }
 
 // ---- Protocol v8 Multi-Stream & Governance API ----

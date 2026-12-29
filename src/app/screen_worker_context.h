@@ -263,9 +263,17 @@ struct AttachedMultiPicture {
     uint32_t stream = 0U;
     uint32_t pipelineId = 0U;
     bool isCast = false;
+    bool isExternal = false;
+    bool isVirtual = false;
     std::string displaySourceId;
+    std::string hubSourceId;
+    std::string osVirtualDisplayId;
     VideoParams video{};
+    HdrMode hdrMode = HdrMode::Auto;
+    DisplayStrategy strategy = DisplayStrategy::Auto;
+    uint64_t externalGen = 0ULL;
     uint64_t capBps = 0ULL;
+    bool blankAttempted = false;
     PictureLink* link = nullptr;
     ScreenClock::time_point startedAt{};
 };
