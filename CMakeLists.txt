@@ -149,6 +149,8 @@ set(SATELLITE_SCREEN_CORE_SOURCES
     src/core/screen/stream_negotiator.cpp
     src/core/screen/ended_stream_log.cpp
     src/core/screen/legacy_screen_bridge.cpp
+    src/core/screen/host_capability_resolver.cpp
+    src/core/screen/cast_target_enricher.cpp
     src/core/screen/screen_domain.cpp
     src/core/screen/screen_projections.cpp
     src/core/screen/encode_budget.cpp
@@ -259,9 +261,15 @@ set(SATELLITE_NET_SOURCES
 set(SATELLITE_SCREEN_SERVICE_SOURCES
     src/app/audio_pipeline_supervisor.cpp
     src/app/cast_session_supervisor.cpp
+    src/app/external_media_bridge.cpp
+    src/app/physical_blanking_coordinator.cpp
     src/app/picture_pipeline_supervisor.cpp
+    src/app/screen_lane_coordinator.cpp
+    src/app/screen_library_catalog.cpp
+    src/app/screen_projection_builder.cpp
     src/app/screen_self_check_runner.cpp
     src/app/screen_service.cpp
+    src/app/screen_service_host.cpp
 )
 
 set(SATELLITE_APP_SOURCES
@@ -1724,6 +1732,8 @@ endif()
 
 satellite_add_pure_test(test_screen_domain tests/test_screen_domain.cpp)
 satellite_add_pure_test(test_screen_subdomains tests/test_screen_subdomains.cpp)
+satellite_add_pure_test(test_screen_pure_helpers tests/test_screen_pure_helpers.cpp
+                        src/core/cast/cast_meta_channel.cpp)
 satellite_add_pure_test(test_screen_app_close_reliability tests/test_screen_app_close_reliability.cpp)
 satellite_add_pure_test(test_app_table tests/test_app_table.cpp)
 satellite_add_pure_test(test_steam_vdf tests/test_steam_vdf.cpp)
@@ -3526,13 +3536,19 @@ if(TARGET satellite)
         test_picture_pipeline_supervisor
         test_cast_session_supervisor
         test_screen_self_check_runner
+        test_screen_collaborators
     )
         add_executable(${sup_test}
             tests/${sup_test}.cpp
             src/app/audio_pipeline_supervisor.cpp
             src/app/cast_media_bridge.cpp
             src/app/cast_session_supervisor.cpp
+            src/app/external_media_bridge.cpp
+            src/app/physical_blanking_coordinator.cpp
             src/app/picture_pipeline_supervisor.cpp
+            src/app/screen_lane_coordinator.cpp
+            src/app/screen_library_catalog.cpp
+            src/app/screen_projection_builder.cpp
             src/app/screen_self_check_runner.cpp
             src/core/cast/cast_meta_channel.cpp
             src/core/cast/cast_feedback.cpp
