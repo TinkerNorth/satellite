@@ -213,7 +213,10 @@ bool WinDisplayCaptureHub::allocateSharedRing(uint32_t width, uint32_t height, D
             rawFence != nullptr) {
             next->sharedFence.reset(rawFence);
             HANDLE fenceNt = nullptr;
-            if (SUCCEEDED(next->sharedFence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr,
+            // Same numeric value as GENERIC_ALL (0x10000000), spelled without MinGW's
+            // lowercase-l __MSABI_LONG expansion (cert-dcl16-c).
+            constexpr DWORD kFenceGenericAll = 0x10000000UL;
+            if (SUCCEEDED(next->sharedFence->CreateSharedHandle(nullptr, kFenceGenericAll, nullptr,
                                                                 &fenceNt)) &&
                 fenceNt != nullptr) {
                 next->sharedFenceHandle.reset(fenceNt);
