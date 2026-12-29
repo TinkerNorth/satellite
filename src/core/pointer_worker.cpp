@@ -500,6 +500,13 @@ bool PointerWorker::submit(int dx, int dy, int wheel, int wheelH) {
         held.back = held.back || pad.buttons.back;
         held.forward = held.forward || pad.buttons.forward;
     }
+    for (const Session& sess : sessions_) {
+        held.left = held.left || sess.absButtons.left;
+        held.right = held.right || sess.absButtons.right;
+        held.middle = held.middle || sess.absButtons.middle;
+        held.back = held.back || sess.absButtons.back;
+        held.forward = held.forward || sess.absButtons.forward;
+    }
     return backend_.submitRelativeMouseEx(dx, dy, held, wheel, wheelH);
 }
 

@@ -1985,7 +1985,9 @@ void runTheScreen() {
         cfg.screenPort = 0; // ephemeral port for the test
         return true;
     });
-    ScreenHostFixture host({screenAllowedFromConfig, screenPortFromConfig});
+    ScreenSettings lockSettings = screenSettingsFromConfig();
+    lockSettings.port = screenPortFromConfig;
+    ScreenHostFixture host(lockSettings);
 
     // Exercise LibraryIndexService on ThreadRole::Background + concurrent lookupArt/library/
     // catalogVersion from ThreadRole::HttpClient while streaming to verify library.cache is a
@@ -2164,7 +2166,9 @@ void runTheGameStream() {
         cfg.screenPort = 0;
         return true;
     });
-    ScreenHostFixture host({screenAllowedFromConfig, screenPortFromConfig});
+    ScreenSettings lockSettings = screenSettingsFromConfig();
+    lockSettings.port = screenPortFromConfig;
+    ScreenHostFixture host(lockSettings);
     host.screen.start();
 
     GameStreamSatelliteOptions opts;

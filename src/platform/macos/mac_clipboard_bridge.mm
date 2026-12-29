@@ -31,7 +31,7 @@ void MacClipboardBridge::onClientClipboard(uint32_t /*token*/, const ClipboardMe
     }
     std::string completed;
     {
-        const std::lock_guard<std::mutex> lock(mtx_);
+        const std::lock_guard<TrackedMutex> lock(mtx_);
         if (msg.chunkIdx == 0U || msg.transferId != reassemblyTransferId_) {
             reassemblyTransferId_ = msg.transferId;
             reassemblyExpectedChunks_ = msg.chunkTotal;

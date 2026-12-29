@@ -96,6 +96,10 @@ static void test_tokens_stylesheet_bundled_and_loaded_first() {
              "--dish-size-web-header:",
              "--dish-size-web-header-compact:",
              "--dish-layout-satellite-rail-width:",
+             "--dish-telemetry-hud-scrim:",
+             "--dish-telemetry-hud-border:",
+             "--dish-telemetry-hud-text:",
+             "--dish-telemetry-hud-muted:",
          }) {
         EXPECT(tokens.find(tok) != std::string::npos);
     }

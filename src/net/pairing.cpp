@@ -58,11 +58,31 @@ bool allowIpRequestLocked(const std::string& clientIP, std::chrono::steady_clock
     }
     if (g_ipRateLog.size() > kMaxTrackedRateIps) {
         for (auto it = g_ipRateLog.begin(); it != g_ipRateLog.end();) {
-            if (it->first != clientIP && it->second.empty()) {
-                it = g_ipRateLog.erase(it);
-            } else {
-                ++it;
+            if (it->first != clientIP) {
+                auto& s = it->second;
+                s.erase(std::remove_if(s.begin(), s.end(),
+                                       [now](const auto& t) { return now - t >= kRateWindow; }),
+                        s.end());
+                if (s.empty()) {
+                    it = g_ipRateLog.erase(it);
+                    continue;
+                }
             }
+            ++it;
+        }
+        // Hard cap fallback: if still over limit under a multi-IP flood, evict oldest inactive.
+        while (g_ipRateLog.size() > kMaxTrackedRateIps) {
+            auto victim = g_ipRateLog.end();
+            for (auto it = g_ipRateLog.begin(); it != g_ipRateLog.end(); ++it) {
+                if (it->first == clientIP) continue;
+                if (victim == g_ipRateLog.end() ||
+                    (!it->second.empty() && !victim->second.empty() &&
+                     it->second.back() < victim->second.back())) {
+                    victim = it;
+                }
+            }
+            if (victim == g_ipRateLog.end()) break;
+            g_ipRateLog.erase(victim);
         }
     }
     stamps.push_back(now);

@@ -66,7 +66,7 @@ NTSTATUS commitModes2(const IDDCX_ADAPTER, const IDARG_IN_COMMITMODES2* const in
     return STATUS_SUCCESS;
 }
 
-NTSTATUS queryTargetInfo(const IDDCX_ADAPTER, const IDARG_IN_QUERYTARGET_INFO* const in,
+NTSTATUS queryTargetInfo(const IDDCX_ADAPTER, IDARG_IN_QUERYTARGET_INFO* const in,
                          IDARG_OUT_QUERYTARGET_INFO* const out) {
     if (in == nullptr || out == nullptr) { return STATUS_INVALID_PARAMETER; }
     out->TargetCaps = IDDCX_TARGET_CAPS_NONE;
@@ -152,8 +152,7 @@ NTSTATUS queryTargetModes2(const IDDCX_MONITOR monitor, const IDARG_IN_QUERYTARG
     const Monitor* const known = monitorOf(monitor);
     if (known == nullptr) { return STATUS_INVALID_PARAMETER; }
     return satdisplay::driver::fillTargetModes2(known->spec(), in->TargetModeBufferInputCount,
-                                                in->pTargetModes,
-                                                out->TargetModeBufferOutputCount);
+                                                in->pTargetModes, out->TargetModeBufferOutputCount);
 }
 
 NTSTATUS assignSwapChain(const IDDCX_MONITOR monitor, const IDARG_IN_SETSWAPCHAIN* const in) {

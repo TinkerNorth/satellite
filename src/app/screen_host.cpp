@@ -9,7 +9,9 @@
 #ifdef _WIN32
 #include "platform/windows/screen/wasapi_sound.h"
 #include "platform/windows/screen/win_apps_port.h"
+#include "platform/windows/screen/win_display_capture_hub.h"
 #include "platform/windows/screen/win_display_topology.h"
+#include "platform/windows/screen/win_encode_pipeline.h"
 #include "platform/windows/screen/win_keep_awake.h"
 #include "platform/windows/screen/win_virtual_display_pool.h"
 #include "platform/windows/screen/windows_picture_port.h"
@@ -68,6 +70,33 @@ class SharedVirtualDisplayPort final : public IVirtualDisplayPort {
     }
     void stopVirtualDisplay() override { inner_->stopVirtualDisplay(); }
     VirtualDisplayState currentState() const override { return inner_->currentState(); }
+
+  private:
+    std::shared_ptr<win::WinVirtualDisplayPool> inner_;
+};
+
+class SharedVirtualDisplayPool final : public IVirtualDisplayPool {
+  public:
+    explicit SharedVirtualDisplayPool(std::shared_ptr<win::WinVirtualDisplayPool> inner)
+        : inner_(std::move(inner)) {}
+    VirtualDisplayDriverInfo probeDriver() override { return inner_->probeDriver(); }
+    uint32_t maxDisplays() const noexcept override { return inner_->maxDisplays(); }
+    VirtualDisplayHandle acquire(const VirtualDisplayAcquireSpec& spec,
+                                 VirtualDisplayHandleInfo& outInfo,
+                                 std::string& errorDetail) override {
+        return inner_->acquire(spec, outInfo, errorDetail);
+    }
+    bool updateMode(VirtualDisplayHandle handle, const VirtualDisplayAcquireSpec& spec,
+                    VirtualDisplayHandleInfo& outInfo, std::string& errorDetail) override {
+        return inner_->updateMode(handle, spec, outInfo, errorDetail);
+    }
+    void release(VirtualDisplayHandle handle) override { inner_->release(handle); }
+    std::optional<VirtualDisplayHandleInfo> info(VirtualDisplayHandle handle) const override {
+        return inner_->info(handle);
+    }
+    std::vector<VirtualDisplayHandleInfo> activeDisplays() const override {
+        return inner_->activeDisplays();
+    }
 
   private:
     std::shared_ptr<win::WinVirtualDisplayPool> inner_;
@@ -132,8 +161,15 @@ ScreenHostPorts ScreenHostPorts::make(bool synthetic, ILogPort* log,
         out.apps_ = std::make_unique<WinAppsPort>();
         out.cast_ = std::make_unique<NoCast>();
         out.keepAwake_ = std::make_unique<WinKeepAwakePort>(log);
-        out.virtualDisplay_ = std::make_unique<SharedVirtualDisplayPort>(std::move(vdisplay));
+        out.virtualDisplay_ = std::make_unique<SharedVirtualDisplayPort>(vdisplay);
+        out.virtualDisplayPool_ = std::make_unique<SharedVirtualDisplayPool>(std::move(vdisplay));
         out.topology_ = std::make_unique<SharedDisplayTopologyPort>(std::move(topology));
+        out.encodePoolFactories_.makeCaptureHub = []() {
+            return std::make_unique<win::WinDisplayCaptureHub>();
+        };
+        out.encodePoolFactories_.makeEncodePipeline = []() {
+            return std::make_unique<win::WinEncodePipeline>();
+        };
 #elif defined(__linux__)
         linuxos::LinuxOwnedScreenPorts native = linuxos::makeLinuxScreenPorts(std::move(callbacks));
         out.picture_ = std::move(native.picture);
@@ -145,6 +181,8 @@ ScreenHostPorts ScreenHostPorts::make(bool synthetic, ILogPort* log,
                                                     : std::make_unique<NullVirtualDisplayPort>();
         out.topology_ = native.topology ? std::move(native.topology)
                                         : std::make_unique<NullDisplayTopologyPort>();
+        out.virtualDisplayPool_ = std::move(native.virtualDisplayPool);
+        out.encodePoolFactories_ = std::move(native.encodePoolFactories);
 #else
         callbacks = {};
         out.picture_ = std::make_unique<NoPicture>();
@@ -166,7 +204,9 @@ ScreenHostPorts ScreenHostPorts::fromPorts(std::unique_ptr<IPicturePort> picture
                                            std::unique_ptr<ICastPort> cast,
                                            std::unique_ptr<IKeepAwakePort> keepAwake, ILogPort* log,
                                            std::unique_ptr<IVirtualDisplayPort> virtualDisplay,
-                                           std::unique_ptr<IDisplayTopologyPort> topology) {
+                                           std::unique_ptr<IDisplayTopologyPort> topology,
+                                           std::unique_ptr<IVirtualDisplayPool> virtualDisplayPool,
+                                           EncodePoolFactories encodePoolFactories) {
     ScreenHostPorts out;
     out.picture_ = std::move(picture);
     out.sound_ = std::move(sound);
@@ -177,12 +217,22 @@ ScreenHostPorts ScreenHostPorts::fromPorts(std::unique_ptr<IPicturePort> picture
     out.virtualDisplay_ =
         virtualDisplay ? std::move(virtualDisplay) : std::make_unique<NullVirtualDisplayPort>();
     out.topology_ = topology ? std::move(topology) : std::make_unique<NullDisplayTopologyPort>();
+    out.virtualDisplayPool_ = std::move(virtualDisplayPool);
+    out.encodePoolFactories_ = std::move(encodePoolFactories);
     return out;
 }
 
 ScreenPorts ScreenHostPorts::refs() const {
-    return {*picture_,      *sound_, *apps_, *cast_, *keepAwake_, *socket_, virtualDisplay_.get(),
-            topology_.get()};
+    return {*picture_,
+            *sound_,
+            *apps_,
+            *cast_,
+            *keepAwake_,
+            *socket_,
+            virtualDisplay_.get(),
+            topology_.get(),
+            virtualDisplayPool_.get(),
+            encodePoolFactories_};
 }
 
 } // namespace satellite::screen

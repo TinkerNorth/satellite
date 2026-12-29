@@ -1170,6 +1170,22 @@ void ScreenSender::sendCastFrame(CastLane& lane, LanePicture& picture,
 
     const auto onPacket = [](void* rawCtx, const cast::EmittedRtpPacket& packet) noexcept {
         auto* c = static_cast<EmitCtx*>(rawCtx);
+        // If an unexpectedly fragmented frame exceeds RETRANSMIT_RING, flush already-deferred
+        // packets BEFORE taking outBuf = buffers_[batched_] and sealing the new packet, because
+        // addRaw() writes into buffers_[0..BATCH-1] and would otherwise overwrite outBuf!
+        if (c->deferToRing && c->sentCount >= CastSendState::RETRANSMIT_RING) {
+            for (uint32_t i = SendController::FIRST_BURST_DATAGRAMS; i < c->sentCount; ++i) {
+                const uint16_t seq = static_cast<uint16_t>(c->firstSeq + i);
+                CastSendState::RetransmitSlot& prev =
+                    c->send->retransmit[seq % CastSendState::RETRANSMIT_RING];
+                if (!prev.valid || prev.rtpSeq != seq) continue;
+                c->send->feedback.onPacketSent(prev.twccSeq, c->frame, true, prev.sealedLen,
+                                               c->startUs);
+                c->self->addRaw(c->to, std::span(prev.sealed).first(prev.sealedLen), c->lane);
+            }
+            c->deferToRing = false;
+        }
+
         std::span<uint8_t> outBuf(c->self->buffers_[c->self->batched_]);
         if (packet.bytes.size() + net::SrtpSession::MAX_SRTP_OVERHEAD_BYTES > outBuf.size()) {
             count(c->self->shared_.counters.datagramsNotSent);
@@ -1183,20 +1199,6 @@ void ScreenSender::sendCastFrame(CastLane& lane, LanePicture& picture,
         }
 
         if (c->sentCount == 0) c->firstSeq = packet.rtpSeq;
-        // If an unexpectedly fragmented frame exceeds RETRANSMIT_RING, flush already-deferred
-        // packets immediately and fall back to direct unpaced emission so slots never wrap.
-        if (c->deferToRing && c->sentCount >= CastSendState::RETRANSMIT_RING) {
-            for (uint32_t i = SendController::FIRST_BURST_DATAGRAMS; i < c->sentCount; ++i) {
-                const uint16_t seq = static_cast<uint16_t>(c->firstSeq + i);
-                CastSendState::RetransmitSlot& prev =
-                    c->send->retransmit[seq % CastSendState::RETRANSMIT_RING];
-                if (!prev.valid || prev.rtpSeq != seq) continue;
-                c->send->feedback.onPacketSent(prev.twccSeq, c->frame, true, prev.sealedLen,
-                                               c->startUs);
-                c->self->addRaw(c->to, std::span(prev.sealed).first(prev.sealedLen), c->lane);
-            }
-            c->deferToRing = false;
-        }
 
         // Save already-protected SRTP packet for RFC 7714 §9.1-safe at-most-once NACK
         // retransmission (and zero-copy paced burst transmission).

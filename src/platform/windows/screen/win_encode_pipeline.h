@@ -73,6 +73,7 @@ class WinEncodePipeline final : public IEncodePipeline {
 
     UniqueHandle stopEvent_;
     UniqueHandle orderEvent_;
+    UniqueHandle frameWakeEvent_;
     std::atomic<uint64_t> targetBps_{20'000'000ULL};
     std::atomic<bool> keyframeRequested_{false};
     std::atomic<bool> stopRequested_{false};

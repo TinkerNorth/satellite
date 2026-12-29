@@ -7,6 +7,7 @@
 #pragma once
 
 #include "core/screen/gf256.h"
+#include "core/screen/pass_count.h"
 #include "net/cast_lane.h"
 #include "net/screen_lane.h"
 #include "net/timed_wake.h"
@@ -25,29 +26,8 @@ namespace satellite::screen {
 inline constexpr size_t MAX_LANES = 16;
 inline constexpr size_t MAX_CAST_LANES = 4;
 
-// A hot thread's passes over the table. Odd while it is inside one, so whoever
-// took a stream out of the table knows when nothing can still be using it.
-// Cache-line aligned so senderPass_ and receiverPass_ never false-share.
-#if defined(__APPLE__) && defined(__aarch64__)
-inline constexpr size_t PASS_COUNT_LINE_BYTES = 128;
-#else
-inline constexpr size_t PASS_COUNT_LINE_BYTES = 64;
-#endif
-
-class PassCount {
-  public:
-    void enter() noexcept { count_.value.fetch_add(1, std::memory_order_seq_cst); }
-    void leave() noexcept { count_.value.fetch_add(1, std::memory_order_seq_cst); }
-    uint64_t now() const noexcept { return count_.value.load(std::memory_order_seq_cst); }
-    bool isPast(uint64_t seen) const noexcept { return (seen & 1U) == 0 || now() != seen; }
-
-  private:
-    struct PaddedCount {
-        std::atomic<uint64_t> value{0};
-        std::array<uint8_t, PASS_COUNT_LINE_BYTES - sizeof(std::atomic<uint64_t>)> pad{};
-    };
-    PaddedCount count_{};
-};
+// PassCount is defined in core/screen/pass_count.h so platform capture hubs and
+// fan-out adapters can synchronize quiescent reclamation without pulling net headers.
 
 using LaneTable = std::array<std::atomic<ScreenLane*>, MAX_LANES>;
 using CastLaneTable = std::array<std::atomic<CastLane*>, MAX_CAST_LANES>;

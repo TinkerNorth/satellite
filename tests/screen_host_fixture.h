@@ -145,7 +145,14 @@ inline constexpr const char* OUTPUT_NAME = "canary speakers of somebody";
 // The synthetic picture, and what a driver can do wrong.
 class BreakablePicture final : public IPicturePort {
   public:
-    enum class Break : uint8_t { No, Refuses, HangsInStart, GoesDeaf, FailsLater };
+    enum class Break : uint8_t {
+        No,
+        Refuses,
+        HangsInStart,
+        GoesDeaf,
+        FailsLater,
+        OversizedCastFrame
+    };
 
     std::atomic<Break> how{Break::No};
     std::atomic<bool> unavailable{false};
@@ -232,6 +239,40 @@ class BreakablePicture final : public IPicturePort {
             out.started = true;
             return out;
         }
+        case Break::OversizedCastFrame: {
+            stopOversized();
+            oversizedStop_.store(false, std::memory_order_release);
+            oversizedThread_ = std::thread([this, &sink]() {
+                // Build a ~700 KB Annex-B H.264 IDR frame (SPS + PPS + large IDR slice)
+                // so the Cast RTP packetizer splits it into >560 RTP packets (>
+                // RETRANSMIT_RING=512).
+                static constexpr uint8_t spsPps[] = {
+                    0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x1F, 0x8C, 0x8D, 0x40,
+                    0x50, 0x1E, 0xD0, 0x0F, 0x08, 0x84, 0x6A, 0x00, 0x00, 0x00, 0x01,
+                    0x68, 0xCE, 0x3C, 0x80, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84};
+                std::vector<uint8_t> big(size_t{700} * 1024U, 0x5AU);
+                std::copy(std::begin(spsPps), std::end(spsPps), big.begin());
+                // Avoid accidental 0x000001 start codes inside payload bytes.
+                while (!oversizedStop_.load(std::memory_order_acquire)) {
+                    const auto order = sink.takeOrder(true);
+                    if (!order) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        continue;
+                    }
+                    EncodedPicture pic;
+                    pic.annexB = big;
+                    pic.frame = order->frame;
+                    pic.refFrame = 0U;
+                    pic.capturedAt = std::chrono::steady_clock::now();
+                    pic.encodeUs = 500U;
+                    sink.onPicture(pic);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                }
+            });
+            PictureStartResult out;
+            out.started = true;
+            return out;
+        }
         }
         return inner.start(what, sink);
     }
@@ -253,8 +294,10 @@ class BreakablePicture final : public IPicturePort {
     }
     void stop() override {
         stops++;
+        stopOversized();
         inner.stop();
     }
+    ~BreakablePicture() override { stopOversized(); }
     void setChangeCallback(std::function<void()> changed) override {
         changed_ = changed;
         inner.setChangeCallback(std::move(changed));
@@ -266,6 +309,12 @@ class BreakablePicture final : public IPicturePort {
     }
 
   private:
+    void stopOversized() {
+        oversizedStop_.store(true, std::memory_order_release);
+        if (oversizedThread_.joinable()) oversizedThread_.join();
+    }
+    std::atomic<bool> oversizedStop_{false};
+    std::thread oversizedThread_;
     std::function<void()> changed_;
 };
 
@@ -622,9 +671,12 @@ struct ScreenHostFixture {
 
     explicit ScreenHostFixture(const ScreenSettings& settings = {}, const ScreenWaits& waits = {},
                                ICastPort* realCast = nullptr,
-                               std::shared_ptr<cast::CastMediaBridge> castMedia = nullptr)
+                               std::shared_ptr<cast::CastMediaBridge> castMedia = nullptr,
+                               IVirtualDisplayPool* vdisplayPool = nullptr,
+                               EncodePoolFactories encodePoolFactories = {})
         : sessions(gamepad, client, log),
-          screen({picture, sound, apps, realCast != nullptr ? *realCast : cast, keepAwake, socket},
+          screen({picture, sound, apps, realCast != nullptr ? *realCast : cast, keepAwake, socket,
+                  nullptr, nullptr, vdisplayPool, std::move(encodePoolFactories)},
                  orOwn(settings), sessions, epoch, log, fastestGfKernel().multiplyAdd, waits,
                  std::move(castMedia)) {
         SessionService::ScreenHost host;

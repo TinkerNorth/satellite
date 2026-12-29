@@ -60,11 +60,13 @@ class FanoutPictureSink final : public IPictureSink {
     };
 
     void waitForHotPass() const noexcept;
+    IPictureSink* findAttachedSink(uint32_t streamId) const noexcept;
 
     std::array<Slot, MAX_ACTIVE_STREAMS> slots_{};
     PassCount hotPass_{};
-    // Tracks which subscribers accepted an order for the current in-flight frame.
-    std::array<IPictureSink*, MAX_ACTIVE_STREAMS> pendingSinks_{};
+    // Tracks which subscriber stream IDs accepted an order for the current in-flight frame
+    // (re-verified against slots_ under hotPass_ so detached sinks are never dereferenced).
+    std::array<uint32_t, MAX_ACTIVE_STREAMS> pendingStreamIds_{};
     std::array<uint32_t, MAX_ACTIVE_STREAMS> pendingFrames_{};
     size_t pendingCount_ = 0U;
     std::chrono::steady_clock::time_point lastKeyframeAt_{};

@@ -56,7 +56,7 @@ void WinClipboardBridge::onClientClipboard(uint32_t /*token*/, const ClipboardMe
 
     bool readyToApply = false;
     {
-        const std::lock_guard<std::mutex> lock(mtx_);
+        const std::lock_guard<TrackedMutex> lock(mtx_);
         if (msg.chunkIdx == 0U || msg.transferId != reassemblyTransferId_) {
             reassemblyTransferId_ = msg.transferId;
             reassemblyExpectedChunks_ = msg.chunkTotal;
@@ -94,7 +94,7 @@ void WinClipboardBridge::onClientClipboard(uint32_t /*token*/, const ClipboardMe
 void WinClipboardBridge::applyPendingToSystemClipboard() {
     std::string utf8;
     {
-        const std::lock_guard<std::mutex> lock(mtx_);
+        const std::lock_guard<TrackedMutex> lock(mtx_);
         if (!hasPendingWrite_) return;
         utf8 = std::move(pendingWriteUtf8_);
         pendingWriteUtf8_.clear();
@@ -153,7 +153,7 @@ void WinClipboardBridge::handleHostClipboardUpdate() {
     if (utf8.empty()) return;
     const std::array<uint8_t, 32> digest = hashUtf8(utf8);
     {
-        const std::lock_guard<std::mutex> lock(mtx_);
+        const std::lock_guard<TrackedMutex> lock(mtx_);
         if (hasLastInjectedHash_ && digest == lastInjectedHash_) return;
     }
     onHostChanged_(utf8);

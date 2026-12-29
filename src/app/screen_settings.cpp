@@ -34,7 +34,7 @@ satellite::screen::HdrMode screenHdrModeFromConfig() {
 }
 
 std::string screenPhysicalDisplayIdFromConfig() {
-    return g_configStore ? g_configStore->current()->screenPhysicalDisplayId : std::string();
+    return g_configStore ? g_configStore->screenPhysicalDisplayId() : std::string();
 }
 
 satellite::screen::SoundStrategy screenSoundStrategyFromConfig() {
@@ -43,14 +43,13 @@ satellite::screen::SoundStrategy screenSoundStrategyFromConfig() {
 }
 
 satellite::screen::OnGameExit screenOnGameExitFromConfig() {
-    return g_configStore ? satellite::screen::parseOnGameExit(g_configStore->current()->onGameExit)
+    return g_configStore ? g_configStore->screenOnGameExit()
                          : satellite::screen::OnGameExit::Desktop;
 }
 
 satellite::screen::SessionModeKind screenSessionModeFromConfig() {
-    return g_configStore
-               ? satellite::screen::parseSessionModeKind(g_configStore->current()->sessionMode)
-               : satellite::screen::SessionModeKind::Auto;
+    return g_configStore ? g_configStore->screenSessionMode()
+                         : satellite::screen::SessionModeKind::Auto;
 }
 
 bool discoverLocalGamesFromConfig() {

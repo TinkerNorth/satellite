@@ -38,7 +38,7 @@ VirtualDisplayHandle MacVirtualDisplayPool::acquire(const VirtualDisplayAcquireS
         }
     }
 
-    auto port = std::make_unique<MacVirtualDisplayPort>();
+    auto port = std::make_shared<MacVirtualDisplayPort>();
     VirtualDisplayStartSpec startSpec;
     startSpec.strategy = DisplayStrategy::VirtualCapture;
     startSpec.mode = spec.mode;
@@ -69,19 +69,27 @@ bool MacVirtualDisplayPool::updateMode(VirtualDisplayHandle handle,
                                        const VirtualDisplayAcquireSpec& spec,
                                        VirtualDisplayHandleInfo& outInfo,
                                        std::string& errorDetail) {
-    const std::lock_guard<TrackedMutex> lock(mtx_);
-    const auto it = slots_.find(handle);
-    if (it == slots_.end() || !it->second.port) {
-        errorDetail = "macOS virtual display handle not found";
-        return false;
+    std::shared_ptr<MacVirtualDisplayPort> port;
+    {
+        const std::lock_guard<TrackedMutex> lock(mtx_);
+        const auto it = slots_.find(handle);
+        if (it == slots_.end() || !it->second.port) {
+            errorDetail = "macOS virtual display handle not found";
+            return false;
+        }
+        port = it->second.port;
     }
+    // Never hold mac.vdisplay.pool across blocking CoreGraphics applySettings: calls.
     VirtualDisplayStartSpec startSpec;
     startSpec.strategy = DisplayStrategy::VirtualCapture;
     startSpec.mode = spec.mode;
     startSpec.clientIdentitySlot = spec.clientIdentitySlot;
     startSpec.cursorSeparate = spec.cursorSeparate;
-    if (!it->second.port->updateVirtualDisplayMode(startSpec, errorDetail)) return false;
-    const VirtualDisplayState st = it->second.port->currentState();
+    if (!port->updateVirtualDisplayMode(startSpec, errorDetail)) return false;
+    const VirtualDisplayState st = port->currentState();
+    const std::lock_guard<TrackedMutex> lock(mtx_);
+    const auto it = slots_.find(handle);
+    if (it == slots_.end()) return false;
     it->second.info.width = st.width;
     it->second.info.height = st.height;
     it->second.info.refreshHz = st.refreshHz;
@@ -91,7 +99,7 @@ bool MacVirtualDisplayPool::updateMode(VirtualDisplayHandle handle,
 }
 
 void MacVirtualDisplayPool::release(VirtualDisplayHandle handle) {
-    std::unique_ptr<MacVirtualDisplayPort> port;
+    std::shared_ptr<MacVirtualDisplayPort> port;
     {
         const std::lock_guard<TrackedMutex> lock(mtx_);
         const auto it = slots_.find(handle);

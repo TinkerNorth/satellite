@@ -120,27 +120,34 @@ void StreamRegistry::syncPhysicalDisplays(const std::vector<DisplayDescriptor>& 
 void StreamRegistry::bindVirtualDisplayLease(const std::string& sourceId, uint64_t leaseId,
                                              uint32_t width, uint32_t height, uint32_t refreshHz,
                                              bool hdr10) {
+    bool transitioned = false;
     if (DisplaySourceState* disp = findDisplayMut(sourceId)) {
         disp->virtualLeaseId = leaseId;
         if (width > 0U) disp->width = width;
         if (height > 0U) disp->height = height;
         if (refreshHz > 0U) disp->refreshHz = refreshHz;
         disp->hdr10 = hdr10;
-        return;
+    } else if (displays_.size() < MAX_DISPLAY_SOURCES) {
+        DisplaySourceState s;
+        s.sourceId = sourceId;
+        s.displayKey = displayKeyFromId(sourceId);
+        s.kind = DisplaySourceKind::Virtual;
+        s.label = "Virtual Display " + std::to_string(activeVirtualDisplayCount() + 1U);
+        s.friendlyName = s.label;
+        s.width = width > 0U ? width : 1920U;
+        s.height = height > 0U ? height : 1080U;
+        s.refreshHz = refreshHz > 0U ? refreshHz : 60U;
+        s.hdr10 = hdr10;
+        s.virtualLeaseId = leaseId;
+        displays_.push_back(std::move(s));
     }
-    if (displays_.size() >= MAX_DISPLAY_SOURCES) return;
-    DisplaySourceState s;
-    s.sourceId = sourceId;
-    s.displayKey = displayKeyFromId(sourceId);
-    s.kind = DisplaySourceKind::Virtual;
-    s.label = "Virtual Display " + std::to_string(activeVirtualDisplayCount() + 1U);
-    s.friendlyName = s.label;
-    s.width = width > 0U ? width : 1920U;
-    s.height = height > 0U ? height : 1080U;
-    s.refreshHz = refreshHz > 0U ? refreshHz : 60U;
-    s.hdr10 = hdr10;
-    s.virtualLeaseId = leaseId;
-    displays_.push_back(std::move(s));
+    for (StreamEntry& s : streams_) {
+        if (s.displaySourceId == sourceId && s.state == StreamLifecycleState::AllocatingDisplay) {
+            s.state = StreamLifecycleState::Live;
+            transitioned = true;
+        }
+    }
+    if (transitioned) touchEpoch();
 }
 
 void StreamRegistry::markVirtualDisplayFirstFrame(const std::string& sourceId) noexcept {
@@ -274,8 +281,12 @@ CreateStreamOutcome StreamRegistry::createStream(DeviceRef caller, std::string_v
             }
         }
         for (const uint32_t sid : toEvict) {
-            (void)deleteStream(caller, DeviceRole::Admin, sid, EndReason::TakenOver);
+            const DeleteStreamOutcome del =
+                deleteStream(caller, DeviceRole::Admin, sid, EndReason::TakenOver);
             out.evictedStreams.push_back(sid);
+            if (del.releaseVirtualDisplay && del.releasedVirtualLeaseId != 0ULL) {
+                out.releasedVirtualLeases.push_back(del.releasedVirtualLeaseId);
+            }
         }
     }
 
@@ -385,10 +396,14 @@ CreateStreamOutcome StreamRegistry::upsertLegacyStream(DeviceRef caller,
             nextRoute != AudioRouteMode::Off && nextRoute != AudioRouteMode::PcOnly;
 
         if (!nextVideo && !nextAudio) {
-            (void)deleteStream(caller, callerRole, existingId, EndReason::Stopped);
+            const DeleteStreamOutcome del =
+                deleteStream(caller, callerRole, existingId, EndReason::Stopped);
             CreateStreamOutcome out;
             out.error = RegistryError::None;
             out.streamId = 0U;
+            if (del.releaseVirtualDisplay && del.releasedVirtualLeaseId != 0ULL) {
+                out.releasedVirtualLeases.push_back(del.releasedVirtualLeaseId);
+            }
             return out;
         }
 
@@ -401,6 +416,9 @@ CreateStreamOutcome StreamRegistry::upsertLegacyStream(DeviceRef caller,
         CreateStreamOutcome out;
         out.error = patched.error;
         out.streamId = existingId;
+        if (patched.releaseDetachedVirtualDisplay && patched.releasedVirtualLeaseId != 0ULL) {
+            out.releasedVirtualLeases.push_back(patched.releasedVirtualLeaseId);
+        }
         if (const StreamEntry* updated = findStream(existingId)) {
             out.displaySourceId = updated->displaySourceId;
         }
@@ -856,25 +874,6 @@ StreamRegistrySnapshot StreamRegistry::snapshotFor(DeviceRef caller, DeviceRole 
 
 StreamRegistrySnapshot StreamRegistry::adminSnapshot() const {
     return snapshotFor(0U, DeviceRole::Admin);
-}
-
-std::optional<StreamParams> resolveStreamParams(const HostScreen& host,
-                                                const ViewerDescriptor& baseViewer,
-                                                bool hostSoundAvailable, bool wantsVideo,
-                                                bool wantsAudio, const QuickSettings& qs,
-                                                bool virtualDisplayActive) noexcept {
-    const ViewerDescriptor effective = applyQuickSettings(baseViewer, qs, virtualDisplayActive);
-    StreamParams out;
-    out.cipher = pickCipher(effective, host);
-    out.reportEveryFrames = pickReportEveryFrames(effective.link);
-    out.viewerPort = effective.port;
-    if (wantsVideo) {
-        out.video = pickVideo(effective, host);
-        if (!out.video.has_value()) return std::nullopt;
-    }
-    if (wantsAudio && hostSoundAvailable) { out.audioChannels = pickAudioChannels(effective); }
-    if (!out.video.has_value() && out.audioChannels == 0U) return std::nullopt;
-    return out;
 }
 
 } // namespace satellite::screen

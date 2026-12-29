@@ -18,14 +18,14 @@ bool FanoutPictureSink::addSubscriber(uint32_t streamId, IPictureSink* sink) noe
     // Update in place if streamId already present.
     for (Slot& slot : slots_) {
         if (slot.streamId.load(std::memory_order_acquire) == streamId) {
-            slot.sink.store(sink, std::memory_order_release);
+            slot.sink.store(sink, std::memory_order_seq_cst);
             return true;
         }
     }
     for (Slot& slot : slots_) {
-        if (slot.sink.load(std::memory_order_acquire) == nullptr) {
+        if (slot.sink.load(std::memory_order_seq_cst) == nullptr) {
             slot.streamId.store(streamId, std::memory_order_relaxed);
-            slot.sink.store(sink, std::memory_order_release);
+            slot.sink.store(sink, std::memory_order_seq_cst);
             return true;
         }
     }
@@ -36,7 +36,9 @@ void FanoutPictureSink::removeSubscriber(uint32_t streamId) noexcept {
     bool removed = false;
     for (Slot& slot : slots_) {
         if (slot.streamId.load(std::memory_order_acquire) == streamId) {
-            slot.sink.store(nullptr, std::memory_order_release);
+            // Dekker sync with hotPass_.enter() (both seq_cst) guarantees the encode
+            // thread either observes nullptr before entering or finishes before waitForHotPass.
+            slot.sink.store(nullptr, std::memory_order_seq_cst);
             slot.streamId.store(0U, std::memory_order_release);
             removed = true;
         }
@@ -47,7 +49,7 @@ void FanoutPictureSink::removeSubscriber(uint32_t streamId) noexcept {
 size_t FanoutPictureSink::subscriberCount() const noexcept {
     size_t count = 0U;
     for (const Slot& slot : slots_) {
-        if (slot.sink.load(std::memory_order_acquire) != nullptr) ++count;
+        if (slot.sink.load(std::memory_order_seq_cst) != nullptr) ++count;
     }
     return count;
 }
@@ -56,6 +58,17 @@ void FanoutPictureSink::waitForHotPass() const noexcept {
     const uint64_t seen = hotPass_.now();
     if ((seen & 1U) == 0U) return;
     while (!hotPass_.isPast(seen)) { std::this_thread::yield(); }
+}
+
+IPictureSink* FanoutPictureSink::findAttachedSink(uint32_t streamId) const noexcept {
+    if (streamId == 0U) return nullptr;
+    for (const Slot& slot : slots_) {
+        IPictureSink* const sub = slot.sink.load(std::memory_order_seq_cst);
+        if (sub != nullptr && slot.streamId.load(std::memory_order_relaxed) == streamId) {
+            return sub;
+        }
+    }
+    return nullptr;
 }
 
 std::optional<PictureOrder> FanoutPictureSink::takeOrder(bool fresh) noexcept {
@@ -68,12 +81,13 @@ std::optional<PictureOrder> FanoutPictureSink::takeOrder(bool fresh) noexcept {
     bool hasRepair = false;
 
     for (const Slot& slot : slots_) {
-        IPictureSink* const sub = slot.sink.load(std::memory_order_acquire);
+        IPictureSink* const sub = slot.sink.load(std::memory_order_seq_cst);
         if (sub == nullptr) continue;
+        const uint32_t sid = slot.streamId.load(std::memory_order_relaxed);
         const std::optional<PictureOrder> ord = sub->takeOrder(fresh);
         if (!ord) continue;
-        if (pendingCount_ < pendingSinks_.size()) {
-            pendingSinks_[pendingCount_] = sub;
+        if (pendingCount_ < pendingStreamIds_.size()) {
+            pendingStreamIds_[pendingCount_] = sid;
             pendingFrames_[pendingCount_] = ord->frame;
             ++pendingCount_;
         }
@@ -121,17 +135,8 @@ std::optional<PictureOrder> FanoutPictureSink::takeOrder(bool fresh) noexcept {
 void FanoutPictureSink::onPicture(const EncodedPicture& picture) noexcept {
     hotPass_.enter();
     for (size_t i = 0U; i < pendingCount_; ++i) {
-        IPictureSink* const sub = pendingSinks_[i];
+        IPictureSink* const sub = findAttachedSink(pendingStreamIds_[i]);
         if (sub == nullptr) continue;
-        // Confirm subscriber is still attached in the table.
-        bool stillPresent = false;
-        for (const Slot& slot : slots_) {
-            if (slot.sink.load(std::memory_order_acquire) == sub) {
-                stillPresent = true;
-                break;
-            }
-        }
-        if (!stillPresent) continue;
         EncodedPicture perSub = picture;
         perSub.frame = pendingFrames_[i];
         sub->onPicture(perSub);
@@ -143,7 +148,7 @@ void FanoutPictureSink::onPicture(const EncodedPicture& picture) noexcept {
 void FanoutPictureSink::onCannot() noexcept {
     hotPass_.enter();
     for (size_t i = 0U; i < pendingCount_; ++i) {
-        if (pendingSinks_[i] != nullptr) pendingSinks_[i]->onCannot();
+        if (IPictureSink* const sub = findAttachedSink(pendingStreamIds_[i])) { sub->onCannot(); }
     }
     pendingCount_ = 0U;
     hotPass_.leave();
@@ -152,7 +157,7 @@ void FanoutPictureSink::onCannot() noexcept {
 void FanoutPictureSink::onLeftOut() noexcept {
     hotPass_.enter();
     for (size_t i = 0U; i < pendingCount_; ++i) {
-        if (pendingSinks_[i] != nullptr) pendingSinks_[i]->onLeftOut();
+        if (IPictureSink* const sub = findAttachedSink(pendingStreamIds_[i])) { sub->onLeftOut(); }
     }
     pendingCount_ = 0U;
     hotPass_.leave();
@@ -161,7 +166,7 @@ void FanoutPictureSink::onLeftOut() noexcept {
 void FanoutPictureSink::onBlocked(bool blocked) noexcept {
     hotPass_.enter();
     for (const Slot& slot : slots_) {
-        if (IPictureSink* const sub = slot.sink.load(std::memory_order_acquire)) {
+        if (IPictureSink* const sub = slot.sink.load(std::memory_order_seq_cst)) {
             sub->onBlocked(blocked);
         }
     }
@@ -171,7 +176,7 @@ void FanoutPictureSink::onBlocked(bool blocked) noexcept {
 void FanoutPictureSink::onFailed(PictureStage stage, int64_t code) noexcept {
     hotPass_.enter();
     for (const Slot& slot : slots_) {
-        if (IPictureSink* const sub = slot.sink.load(std::memory_order_acquire)) {
+        if (IPictureSink* const sub = slot.sink.load(std::memory_order_seq_cst)) {
             sub->onFailed(stage, code);
         }
     }
@@ -283,7 +288,9 @@ EncodePipelinePool::attachStream(uint32_t streamId, const DisplayCaptureHubStart
     startSpec.hdrMode = hdrMode;
 
     if (!pipe || !pipe->start(*hubIt->second.hub, startSpec, *fanout, errorDetail)) {
-        // Retry ladder assuming primary HW open failed (e.g. NVENC session limit).
+        // Retry degradation ladder assuming primary HW open failed (e.g. NVENC session limit):
+        // handles Level 2 (SecondaryGpuOffload), Level 3 (ReuseClosest), and Level 4 (BoundedSW).
+        bool startedFallback = false;
         if (dec.level == EncodeAllocationLevel::Level1PrimaryHw) {
             const EncodeAllocationDecision fallback = EncodeBudgetManager::decideAllocation(
                 requestedKey, viewer, summaries, adapters, true);
@@ -304,14 +311,41 @@ EncodePipelinePool::attachStream(uint32_t streamId, const DisplayCaptureHubStart
                     if (pit->second.pipeline) pit->second.pipeline->requestKeyframe();
                     return info;
                 }
+            } else if (fallback.level != EncodeAllocationLevel::Exhausted) {
+                std::unique_ptr<IEncodePipeline> retryPipe = factories_.makeEncodePipeline();
+                EncodePipelineStart retrySpec = startSpec;
+                retrySpec.profile = fallback.effectiveKey;
+                retrySpec.video.codec = fallback.effectiveKey.codec;
+                retrySpec.video.width = fallback.effectiveKey.width;
+                retrySpec.video.height = fallback.effectiveKey.height;
+                retrySpec.video.fps = fallback.effectiveKey.fps;
+                retrySpec.video.hdr10 = fallback.effectiveKey.hdr10;
+                retrySpec.video.chroma = fallback.effectiveKey.chroma;
+                retrySpec.adapterIndex = fallback.chosenAdapterIndex;
+                retrySpec.allowSoftwareFallback = fallback.softwareEncoder;
+                if (fallback.softwareEncoder) {
+                    retrySpec.initialBps = std::min<uint64_t>(initialBps, SW_FALLBACK_MAX_BPS);
+                }
+                if (retryPipe &&
+                    retryPipe->start(*hubIt->second.hub, retrySpec, *fanout, errorDetail)) {
+                    pipe = std::move(retryPipe);
+                    dec = fallback;
+                    info.level = fallback.level;
+                    info.effectiveKey = fallback.effectiveKey;
+                    info.softwareEncoder = fallback.softwareEncoder;
+                    info.degradationReason = fallback.degradationReason;
+                    startedFallback = true;
+                }
             }
         }
-        if (createdHub && hubIt->second.refCount == 0U) {
-            hubIt->second.hub->stop();
-            hubs_.erase(hubIt);
+        if (!startedFallback) {
+            if (createdHub && hubIt->second.refCount == 0U) {
+                hubIt->second.hub->stop();
+                hubs_.erase(hubIt);
+            }
+            info.level = EncodeAllocationLevel::Exhausted;
+            return info;
         }
-        info.level = EncodeAllocationLevel::Exhausted;
-        return info;
     }
 
     const uint32_t pid = nextPipelineId_++;

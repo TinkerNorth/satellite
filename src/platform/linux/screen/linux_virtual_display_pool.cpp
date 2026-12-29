@@ -33,7 +33,7 @@ VirtualDisplayHandle LinuxVirtualDisplayPool::acquire(const VirtualDisplayAcquir
         }
     }
 
-    auto port = std::make_unique<LinuxVirtualDisplayPort>();
+    auto port = std::make_shared<LinuxVirtualDisplayPort>();
     VirtualDisplayStartSpec startSpec;
     startSpec.strategy = DisplayStrategy::VirtualCapture;
     startSpec.mode = spec.mode;
@@ -64,19 +64,27 @@ bool LinuxVirtualDisplayPool::updateMode(VirtualDisplayHandle handle,
                                          const VirtualDisplayAcquireSpec& spec,
                                          VirtualDisplayHandleInfo& outInfo,
                                          std::string& errorDetail) {
-    const std::lock_guard<TrackedMutex> lock(mtx_);
-    const auto it = slots_.find(handle);
-    if (it == slots_.end() || !it->second.port) {
-        errorDetail = "Linux virtual display handle not found";
-        return false;
+    std::shared_ptr<LinuxVirtualDisplayPort> port;
+    {
+        const std::lock_guard<TrackedMutex> lock(mtx_);
+        const auto it = slots_.find(handle);
+        if (it == slots_.end() || !it->second.port) {
+            errorDetail = "Linux virtual display handle not found";
+            return false;
+        }
+        port = it->second.port;
     }
+    // Never hold linux.vdisplay.pool across blocking compositor IPC/D-Bus calls.
     VirtualDisplayStartSpec startSpec;
     startSpec.strategy = DisplayStrategy::VirtualCapture;
     startSpec.mode = spec.mode;
     startSpec.clientIdentitySlot = spec.clientIdentitySlot;
     startSpec.cursorSeparate = spec.cursorSeparate;
-    const VirtualDisplayState st = it->second.port->startVirtualDisplay(startSpec, errorDetail);
+    const VirtualDisplayState st = port->startVirtualDisplay(startSpec, errorDetail);
     if (!st.active) return false;
+    const std::lock_guard<TrackedMutex> lock(mtx_);
+    const auto it = slots_.find(handle);
+    if (it == slots_.end()) return false;
     it->second.info.displayId = st.displayId;
     it->second.info.width = st.width;
     it->second.info.height = st.height;
@@ -87,7 +95,7 @@ bool LinuxVirtualDisplayPool::updateMode(VirtualDisplayHandle handle,
 }
 
 void LinuxVirtualDisplayPool::release(VirtualDisplayHandle handle) {
-    std::unique_ptr<LinuxVirtualDisplayPort> port;
+    std::shared_ptr<LinuxVirtualDisplayPort> port;
     {
         const std::lock_guard<TrackedMutex> lock(mtx_);
         const auto it = slots_.find(handle);

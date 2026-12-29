@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 // Linux per-profile IEncodePipeline consuming zero-copy DMA-BUF + sync_file
-// frames from LinuxDisplayCaptureHub on ThreadRole::ScreenPicture (zero locks).
+// frames from LinuxDisplayCaptureHub and encoding via NvencLinuxEncoder,
+// VaapiEncoder, or OpenH264LinuxEncoder on ThreadRole::ScreenPicture.
 #pragma once
 
 #if defined(__linux__)
 
 #include "core/screen/display_capture_hub.h"
 #include "platform/linux/screen/linux_display_capture_hub.h"
+#include "platform/linux/screen/linux_video_encoder.h"
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <thread>
 
@@ -35,11 +38,13 @@ class LinuxEncodePipeline final : public IEncodePipeline {
     bool running() const noexcept override { return running_.load(std::memory_order_acquire); }
 
   private:
+    bool openEncoder(uint32_t srcW, uint32_t srcH, std::string& errorDetail);
     void workerLoop();
 
     LinuxDisplayCaptureHub* hub_ = nullptr;
     EncodePipelineStart spec_{};
     IPictureSink* sink_ = nullptr;
+    std::unique_ptr<ILinuxVideoEncoder> encoder_;
     std::atomic<uint64_t> targetBps_{20'000'000ULL};
     std::atomic<bool> keyframeRequested_{false};
     std::atomic<bool> stopRequested_{false};

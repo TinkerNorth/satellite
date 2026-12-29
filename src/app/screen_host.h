@@ -39,7 +39,9 @@ class ScreenHostPorts {
               std::unique_ptr<IAppsPort> apps, std::unique_ptr<ICastPort> cast,
               std::unique_ptr<IKeepAwakePort> keepAwake, ILogPort* log = nullptr,
               std::unique_ptr<IVirtualDisplayPort> virtualDisplay = nullptr,
-              std::unique_ptr<IDisplayTopologyPort> topology = nullptr);
+              std::unique_ptr<IDisplayTopologyPort> topology = nullptr,
+              std::unique_ptr<IVirtualDisplayPool> virtualDisplayPool = nullptr,
+              EncodePoolFactories encodePoolFactories = {});
 
     ScreenPorts refs() const;
 
@@ -52,6 +54,8 @@ class ScreenHostPorts {
     std::unique_ptr<IMediaSocket> socket_;
     std::unique_ptr<IVirtualDisplayPort> virtualDisplay_;
     std::unique_ptr<IDisplayTopologyPort> topology_;
+    std::unique_ptr<IVirtualDisplayPool> virtualDisplayPool_;
+    EncodePoolFactories encodePoolFactories_{};
 };
 
 } // namespace satellite::screen

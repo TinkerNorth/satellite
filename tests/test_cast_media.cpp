@@ -273,6 +273,42 @@ void testHungPipelineSendsFailedStopToTv() {
     peer.stop();
 }
 
+void testOversizedCastFrameExceedingRetransmitRing() {
+    TEST("B-4: oversized Cast frame (>512 RTP packets) flushes deferred ring without clobbering "
+         "outBuf or causing SRTP unprotect failures");
+    const Keys keys;
+    const uint16_t mdnsPort = quietPort();
+    const auto bridge = std::make_shared<CastMediaBridge>();
+    CastControl control(loopbackSetup(Proof(keys).anchors(), mdnsPort, bridge));
+    ScreenHostFixture host({}, {}, &control, bridge);
+    host.picture.how = BreakablePicture::Break::OversizedCastFrame;
+    host.screen.start();
+
+    CastWebRtcPeer peer;
+    Habits habits;
+    habits.offerSdp = peer.offerSdp();
+    habits.onAnswer = [&peer](const std::string& sdp) { peer.onAnswer(sdp); };
+    FakeTv tv(keys, mdnsPort, habits);
+
+    ScreenDevice controller(host, "cast-oversized");
+    std::vector<CastDevice> found;
+    EXPECT(waitUntil([&] {
+        found = host.screen.castTargets(0).found;
+        return !found.empty();
+    }));
+    if (found.empty()) return;
+
+    EXPECT(controller.ask(controller.elsewhere(PictureTarget::Cast, SoundTarget::None,
+                                               found[0].target)) == ScreenAnswer::Ok);
+    EXPECT(waitUntil([&] { return peer.dtlsEstablished.load(); }));
+    // Must receive > 512 packets from oversized IDR frames with ZERO SRTP auth/corruption failures!
+    EXPECT(waitUntil(
+        [&] { return peer.videoPackets.load() >= 600U && peer.videoFrames.load() >= 1U; }, 5s));
+    EXPECT_EQ(peer.unprotectFailures.load(), 0U);
+    host.picture.how = BreakablePicture::Break::No;
+    peer.stop();
+}
+
 } // namespace
 
 int main() {
@@ -281,5 +317,6 @@ int main() {
         testLiveWebRtcSharedPortNackPliAndKeepalive();
         testCastStartFailureTakeoverAndDisplayChange();
         testHungPipelineSendsFailedStopToTv();
+        testOversizedCastFrameExceedingRetransmitRing();
     });
 }

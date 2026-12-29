@@ -37,7 +37,7 @@ class LinuxVirtualDisplayPool final : public IVirtualDisplayPool {
 
   private:
     struct Slot {
-        std::unique_ptr<LinuxVirtualDisplayPort> port;
+        std::shared_ptr<LinuxVirtualDisplayPort> port;
         VirtualDisplayHandleInfo info;
     };
 

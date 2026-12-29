@@ -5,6 +5,7 @@
 // AddClipboardFormatListener with SHA-256 echo suppression and a 64 KiB cap.
 #pragma once
 
+#include "core/tracked_mutex.h"
 #include "core/types.h"
 
 #include <array>
@@ -40,7 +41,7 @@ class WinClipboardBridge {
     static std::array<uint8_t, 32> hashUtf8(const std::string& utf8) noexcept;
 
     HostClipboardChangedFn onHostChanged_;
-    std::mutex mtx_;
+    TrackedMutex mtx_{"win.clipboard"};
     // Chunk reassembly buffer keyed by active transferId.
     uint32_t reassemblyTransferId_ = 0;
     uint16_t reassemblyExpectedChunks_ = 0;

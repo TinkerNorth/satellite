@@ -3,11 +3,14 @@
 
 #include "adapters/screen/desktop_only.h"
 #include "platform/linux/screen/linux_apps.h"
+#include "platform/linux/screen/linux_display_capture_hub.h"
 #include "platform/linux/screen/linux_display_topology.h"
+#include "platform/linux/screen/linux_encode_pipeline.h"
 #include "platform/linux/screen/linux_keep_awake.h"
 #include "platform/linux/screen/linux_picture_port.h"
 #include "platform/linux/screen/linux_sound.h"
 #include "platform/linux/screen/linux_vdisplay.h"
+#include "platform/linux/screen/linux_virtual_display_pool.h"
 
 #include <memory>
 #include <utility>
@@ -73,6 +76,13 @@ LinuxOwnedScreenPorts makeLinuxScreenPorts(ScreenHostCallbacks callbacks) {
     out.keepAwake = std::make_unique<LinuxKeepAwakePort>();
     out.virtualDisplay = std::make_unique<SharedLinuxVirtualDisplayPort>(std::move(vdisplay));
     out.topology = std::make_unique<SharedLinuxDisplayTopologyPort>(std::move(topology));
+    out.virtualDisplayPool = std::make_unique<LinuxVirtualDisplayPool>();
+    out.encodePoolFactories.makeCaptureHub = []() {
+        return std::make_unique<LinuxDisplayCaptureHub>();
+    };
+    out.encodePoolFactories.makeEncodePipeline = []() {
+        return std::make_unique<LinuxEncodePipeline>();
+    };
     return out;
 }
 

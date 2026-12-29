@@ -11,6 +11,7 @@
 #pragma once
 
 #include "adapters/screen/audio_capture_hub.h"
+#include "adapters/screen/encode_pipeline_pool.h"
 #include "adapters/screen/pc_sound_feed.h"
 #include "app/cast_media_bridge.h"
 #include "app/screen_check.h"
@@ -31,6 +32,7 @@
 #include "core/screen/sound_port.h"
 #include "core/screen/stream_registry.h"
 #include "core/screen/vdisplay_recovery.h"
+#include "core/screen/virtual_display_pool.h"
 #include "core/screen/virtual_display_port.h"
 #include "core/tracked_mutex.h"
 #include "net/dtls_transport.h"
@@ -64,6 +66,8 @@ struct ScreenPorts {
     IMediaSocket& socket;
     IVirtualDisplayPort* virtualDisplay = nullptr;
     IDisplayTopologyPort* topology = nullptr;
+    IVirtualDisplayPool* virtualDisplayPool = nullptr;
+    EncodePoolFactories encodePoolFactories{};
 };
 
 struct ScreenSettings {
@@ -169,6 +173,7 @@ struct ScreenDocument {
     RefreshMultiplier refreshMultiplier = RefreshMultiplier::X2;
     HdrMode hdrMode = HdrMode::Auto;
     // Additive Protocol v8 multi-stream snapshot scoped to caller role.
+    bool callerIsAdmin = false;
     StreamRegistrySnapshot multiStream;
 };
 
@@ -492,7 +497,8 @@ class ScreenService final : public IScreenSessionsPort {
     SoundStrategy configuredSoundStrategy() const;
     OnGameExit configuredOnGameExit() const;
     SessionModeKind configuredSessionMode() const;
-    std::string resolveActiveSessionModeLocked(const ScreenView& view) const;
+    std::string resolveActiveSessionModeLocked(const ScreenView& view,
+                                               SessionModeKind settingsMode) const;
     int64_t steadyNowMs() const noexcept;
     void tickBlankConfirm();
     void recomputeStrategyDecisionsLocked(DisplayStrategyDecision& displayOut,
@@ -519,8 +525,11 @@ class ScreenService final : public IScreenSessionsPort {
     void handleCastOffer(CastRef device, const cast::OfferedStream& offered);
     void stepCastDtls();
     void dropActiveCastMedia(bool sendCloseNotify);
+    void convergeVirtualAcquires();
+    void convergeVirtualReleases();
     void convergePicture();
     void detachPicture();
+    void detachMultiPictures();
     void convergeSound();
     void detachSound();
     void convergeKeepAwake();
@@ -650,6 +659,47 @@ class ScreenService final : public IScreenSessionsPort {
     uint64_t restoreDisplaysDoneGen_ = 0U;
     std::function<void()> externalStopCallback_;
     AudioCaptureHub audioHub_;
+
+    struct PendingVirtualAcquire {
+        uint32_t streamId = 0U;
+        std::string displaySourceId;
+        VirtualDisplayAcquireSpec spec{};
+    };
+    std::vector<PendingVirtualAcquire> pendingVirtualAcquires_;
+    std::vector<uint64_t> pendingVirtualLeaseReleases_;
+    std::optional<CastRef> pendingCastStop_;
+
+    class PoolWakePort final : public IPicturePort {
+      public:
+        PictureSupport support() override { return {}; }
+        PictureStartResult start(const PictureStart&, IPictureSink&) override { return {}; }
+        void orderChanged() noexcept override {}
+        void stop() override {}
+        void setChangeCallback(std::function<void()>) override {}
+    };
+    PoolWakePort poolWakePort_;
+    ScreenWorkerEncodePool encodePool_;
+
+    struct AttachedMultiPicture {
+        uint32_t stream = 0U;
+        uint32_t pipelineId = 0U;
+        std::string displaySourceId;
+        VideoParams video{};
+        uint64_t capBps = 0ULL;
+        PictureLink* link = nullptr;
+        Clock::time_point startedAt;
+    };
+    std::map<uint32_t, AttachedMultiPicture> multiPictures_;
+
+    struct ActiveAudioSub {
+        uint8_t channels = 0U;
+        uint32_t ptimeMs = 5U;
+        bool inbandFec = false;
+        bool isExternal = false;
+        uint64_t externalGen = 0U;
+    };
+    std::map<uint32_t, ActiveAudioSub> audioSubscribers_;
+    bool audioPortStarted_ = false;
 
     class CursorLaneFanout final : public ICursorSink {
       public:

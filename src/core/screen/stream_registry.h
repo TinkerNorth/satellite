@@ -398,6 +398,8 @@ struct CreateStreamRequest {
     bool virtualHdr10 = false;
     bool takeOver = false;
     CastRef castRef = 0;
+    std::string appId;
+    std::string castTarget;
     std::optional<AppRef> app;
     std::optional<InputControlMode> requestedInputMode;
     AudioRouteMode audioRoute = AudioRouteMode::WithStream;
@@ -426,6 +428,7 @@ struct CreateStreamOutcome {
     uint32_t maxVirtualDisplays = DEFAULT_MAX_VIRTUAL_DISPLAYS;
     std::string fallbackAttachDisplayId;
     std::vector<uint32_t> evictedStreams;
+    std::vector<uint64_t> releasedVirtualLeases;
 };
 
 struct PatchStreamOutcome {

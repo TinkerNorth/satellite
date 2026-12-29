@@ -19,6 +19,9 @@ manifest="${db}/manifest.json"
 fail() { echo "::error::check-web-payload: $*" >&2; exit 1; }
 
 [ -f "${web}/index.html" ] || fail "${web}/index.html is missing"
+[ -f "${web}/dish-tokens.css" ] || fail "${web}/dish-tokens.css is missing"
+grep -q -- '--dish-telemetry-hud-scrim:' "${web}/dish-tokens.css" \
+    || fail "${web}/dish-tokens.css is missing Wave 0 --dish-telemetry-hud-scrim token"
 [ -f "${manifest}" ] || fail "${manifest} is missing"
 cmp -s "${manifest}" "${repo_root}/web/controllers/v1/manifest.json" \
     || fail "${manifest} differs from the checkout's"

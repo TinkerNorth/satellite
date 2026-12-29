@@ -189,7 +189,14 @@ void WinVirtualDisplayPool::leaseKeeperLoop() {
             if (e.isSatdisplay) leases.emplace_back(e.leaseId, e.leaseTimeoutMs);
         }
         if (leases.empty()) {
-            keeperCv_.wait(lock, [this]() { return keeperStop_; });
+            // Wake immediately if a SatelliteDisplay lease is acquired while a 3rd-party VDD is up.
+            keeperCv_.wait(lock, [this]() {
+                if (keeperStop_) return true;
+                for (const auto& [h, e] : entries_) {
+                    if (e.isSatdisplay) return true;
+                }
+                return false;
+            });
             continue;
         }
         lock.unlock();

@@ -13,6 +13,7 @@
 #include "core/screen/win_color_math.h"
 
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -29,9 +30,9 @@ enum class CapturedSurfaceKind : uint8_t {
     MacCvPixelBuffer = 4,
 };
 
-struct alignas(64) CapturedFrameSlotMeta {
-    std::atomic<uint64_t> seq{0}; // odd while producer writes, even when published
-    std::atomic<uint32_t> activeReaders{0};
+// Plain value snapshot returned to readers after seqlock validation.
+struct CapturedFrameMetaCopy {
+    uint64_t seq = 0;
     uint64_t fenceValue = 0;
     uint64_t capturedAtSteadyNs = 0;
     uint32_t width = 0;
@@ -42,6 +43,51 @@ struct alignas(64) CapturedFrameSlotMeta {
     float sdrWhiteNits = DEFAULT_SDR_WHITE_NITS;
     float peakNits = DEFAULT_HDR_PEAK_NITS;
     bool cursorEmbedded = false;
+};
+
+// Atomic seqlock slot payload (zero non-atomic concurrent access; C++20 / TSan clean).
+struct alignas(64) CapturedFrameSlotMeta {
+    std::atomic<uint64_t> seq{0}; // odd while producer writes, even when published
+    std::atomic<uint32_t> activeReaders{0};
+    std::atomic<uint64_t> fenceValue{0};
+    std::atomic<uint64_t> capturedAtSteadyNs{0};
+    std::atomic<uint32_t> width{0};
+    std::atomic<uint32_t> height{0};
+    std::atomic<uint32_t> nativeFormat{0};
+    std::atomic<uint8_t> rotation{static_cast<uint8_t>(DisplayRotation::Identity)};
+    std::atomic<uint8_t> colorSpace{static_cast<uint8_t>(CaptureColorSpace::SdrBgra8)};
+    std::atomic<uint32_t> sdrWhiteNitsBits{0};
+    std::atomic<uint32_t> peakNitsBits{0};
+    std::atomic<uint8_t> cursorEmbedded{0};
+
+    void storePayload(const CapturedFrameMetaCopy& src) noexcept {
+        fenceValue.store(src.fenceValue, std::memory_order_relaxed);
+        capturedAtSteadyNs.store(src.capturedAtSteadyNs, std::memory_order_relaxed);
+        width.store(src.width, std::memory_order_relaxed);
+        height.store(src.height, std::memory_order_relaxed);
+        nativeFormat.store(src.nativeFormat, std::memory_order_relaxed);
+        rotation.store(static_cast<uint8_t>(src.rotation), std::memory_order_relaxed);
+        colorSpace.store(static_cast<uint8_t>(src.colorSpace), std::memory_order_relaxed);
+        sdrWhiteNitsBits.store(std::bit_cast<uint32_t>(src.sdrWhiteNits),
+                               std::memory_order_relaxed);
+        peakNitsBits.store(std::bit_cast<uint32_t>(src.peakNits), std::memory_order_relaxed);
+        cursorEmbedded.store(src.cursorEmbedded ? 1U : 0U, std::memory_order_relaxed);
+    }
+
+    void loadPayload(CapturedFrameMetaCopy& dst) const noexcept {
+        dst.fenceValue = fenceValue.load(std::memory_order_relaxed);
+        dst.capturedAtSteadyNs = capturedAtSteadyNs.load(std::memory_order_relaxed);
+        dst.width = width.load(std::memory_order_relaxed);
+        dst.height = height.load(std::memory_order_relaxed);
+        dst.nativeFormat = nativeFormat.load(std::memory_order_relaxed);
+        dst.rotation = static_cast<DisplayRotation>(rotation.load(std::memory_order_relaxed));
+        dst.colorSpace = static_cast<CaptureColorSpace>(colorSpace.load(std::memory_order_relaxed));
+        const uint32_t sdrBits = sdrWhiteNitsBits.load(std::memory_order_relaxed);
+        const uint32_t peakBits = peakNitsBits.load(std::memory_order_relaxed);
+        dst.sdrWhiteNits = sdrBits != 0U ? std::bit_cast<float>(sdrBits) : DEFAULT_SDR_WHITE_NITS;
+        dst.peakNits = peakBits != 0U ? std::bit_cast<float>(peakBits) : DEFAULT_HDR_PEAK_NITS;
+        dst.cursorEmbedded = cursorEmbedded.load(std::memory_order_relaxed) != 0U;
+    }
 };
 
 struct DisplayCaptureHubInfo {

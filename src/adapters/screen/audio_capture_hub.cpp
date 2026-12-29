@@ -179,10 +179,10 @@ bool AudioCaptureHub::addSubscriber(std::unique_ptr<AudioHubSubscriber> sub) {
     removeSubscriber(sid);
 
     for (Slot& slot : slots_) {
-        if (slot.ptr.load(std::memory_order_acquire) == nullptr) {
+        if (slot.ptr.load(std::memory_order_seq_cst) == nullptr) {
             slot.owned = std::move(sub);
             slot.streamId.store(sid, std::memory_order_relaxed);
-            slot.ptr.store(slot.owned.get(), std::memory_order_release);
+            slot.ptr.store(slot.owned.get(), std::memory_order_seq_cst);
             activeCount_.fetch_add(1U, std::memory_order_acq_rel);
             return true;
         }
@@ -194,8 +194,10 @@ void AudioCaptureHub::removeSubscriber(uint32_t streamId) noexcept {
     std::unique_ptr<AudioHubSubscriber> retired;
     for (Slot& slot : slots_) {
         if (slot.streamId.load(std::memory_order_acquire) == streamId &&
-            slot.ptr.load(std::memory_order_acquire) != nullptr) {
-            slot.ptr.store(nullptr, std::memory_order_release);
+            slot.ptr.load(std::memory_order_seq_cst) != nullptr) {
+            // Dekker sync with audioPass_.enter() (both seq_cst) guarantees AudioWorker
+            // either observes nullptr before entering or finishes before waitForAudioPass returns.
+            slot.ptr.store(nullptr, std::memory_order_seq_cst);
             slot.streamId.store(0U, std::memory_order_release);
             activeCount_.fetch_sub(1U, std::memory_order_acq_rel);
             retired = std::move(slot.owned);
@@ -211,8 +213,8 @@ void AudioCaptureHub::removeSubscriber(uint32_t streamId) noexcept {
 void AudioCaptureHub::clearSubscribers() noexcept {
     std::vector<std::unique_ptr<AudioHubSubscriber>> retired;
     for (Slot& slot : slots_) {
-        if (slot.ptr.load(std::memory_order_acquire) != nullptr) {
-            slot.ptr.store(nullptr, std::memory_order_release);
+        if (slot.ptr.load(std::memory_order_seq_cst) != nullptr) {
+            slot.ptr.store(nullptr, std::memory_order_seq_cst);
             slot.streamId.store(0U, std::memory_order_release);
             retired.push_back(std::move(slot.owned));
         }
@@ -250,7 +252,7 @@ void AudioCaptureHub::onAudio(const PcAudioBlock& block,
                               std::chrono::steady_clock::time_point capturedAt) noexcept {
     audioPass_.enter();
     for (Slot& slot : slots_) {
-        if (AudioHubSubscriber* const sub = slot.ptr.load(std::memory_order_acquire)) {
+        if (AudioHubSubscriber* const sub = slot.ptr.load(std::memory_order_seq_cst)) {
             sub->deliver(block, capturedAt);
         }
     }
@@ -262,7 +264,7 @@ void AudioCaptureHub::onSoundFailed(int64_t code) noexcept {
     failed_.store(true, std::memory_order_release);
     audioPass_.enter();
     for (Slot& slot : slots_) {
-        if (AudioHubSubscriber* const sub = slot.ptr.load(std::memory_order_acquire)) {
+        if (AudioHubSubscriber* const sub = slot.ptr.load(std::memory_order_seq_cst)) {
             sub->notifyFailed(code);
         }
     }

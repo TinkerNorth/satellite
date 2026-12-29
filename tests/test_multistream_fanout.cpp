@@ -185,6 +185,107 @@ static void test_fanout_picture_sink_and_pool_reuse() {
     pool.detachStream(103U);
     EXPECT_EQ(pool.activePipelineCount(), 0U);
     EXPECT_EQ(pool.activeHubCount(), 0U);
+
+    // B-6: FanoutPictureSink::onCannot() & onLeftOut() safely ignore detached subscribers.
+    {
+        FanoutPictureSink guardFanout;
+        int cannotCount = 0;
+        int leftOutCount = 0;
+        struct CountingSink final : IPictureSink {
+            int* cannotPtr = nullptr;
+            int* leftOutPtr = nullptr;
+            std::optional<PictureOrder> takeOrder(bool) noexcept override {
+                return PictureOrder{PictureOrderKind::Next, 1U, 0U, 10000U, 50000U, 10'000'000ULL};
+            }
+            void onPicture(const EncodedPicture&) noexcept override {}
+            void onCannot() noexcept override { ++(*cannotPtr); }
+            void onLeftOut() noexcept override { ++(*leftOutPtr); }
+            void onBlocked(bool) noexcept override {}
+            void onFailed(PictureStage, int64_t) noexcept override {}
+        };
+        CountingSink detached;
+        detached.cannotPtr = &cannotCount;
+        detached.leftOutPtr = &leftOutCount;
+        EXPECT(guardFanout.addSubscriber(99U, &detached));
+        EXPECT(guardFanout.takeOrder(true).has_value());
+        guardFanout.removeSubscriber(99U);
+        guardFanout.onCannot();
+        EXPECT(guardFanout.addSubscriber(99U, &detached));
+        EXPECT(guardFanout.takeOrder(true).has_value());
+        guardFanout.removeSubscriber(99U);
+        guardFanout.onLeftOut();
+        EXPECT_EQ(cannotCount, 0);
+        EXPECT_EQ(leftOutCount, 0);
+    }
+
+    // H-2: EncodePipelinePool retries Level 2 (SecondaryGpuOffload) and Level 4 (BoundedSoftware)
+    // when Level 1 (PrimaryHw) pipe->start() fails!
+    {
+        struct SelectivePipeline final : IEncodePipeline {
+            uint32_t rejectAdapter = 0U;
+            bool requireSoftware = false;
+            bool running_ = false;
+            bool start(IDisplayCaptureHub&, const EncodePipelineStart& spec, IPictureSink&,
+                       std::string& err) override {
+                if (requireSoftware && !spec.allowSoftwareFallback) {
+                    err = "HW sessions exhausted";
+                    return false;
+                }
+                if (!requireSoftware && spec.adapterIndex == rejectAdapter) {
+                    err = "Primary GPU session cap";
+                    return false;
+                }
+                running_ = true;
+                return true;
+            }
+            void stop() noexcept override { running_ = false; }
+            void setTargetBitrate(uint64_t) noexcept override {}
+            void requestKeyframe() noexcept override {}
+            bool running() const noexcept override { return running_; }
+        };
+
+        // Level 2: secondary GPU offload succeeds after primary GPU fails.
+        EncodePoolFactories f2;
+        f2.makeCaptureHub = [] { return std::make_unique<FakeCaptureHub>(); };
+        f2.makeEncodePipeline = [] {
+            auto p = std::make_unique<SelectivePipeline>();
+            p->rejectAdapter = 0U;
+            return p;
+        };
+        f2.probeAdapters = [] {
+            return std::vector<EncodeAdapterCapacity>{
+                {0U, true, true, 4U, 0U, 0.0},
+                {1U, false, true, 4U, 0U, 0.0},
+            };
+        };
+        EncodePipelinePool pool2(std::move(f2));
+        RecordingPictureSink s2;
+        const auto r2 = pool2.attachStream(201U, hubSpec, k1080, viewer, vid1080, 20'000'000ULL,
+                                           100000U, HdrMode::Sdr, s2, err);
+        EXPECT(r2.pipelineId != 0U);
+        EXPECT_EQ(r2.level, EncodeAllocationLevel::Level2SecondaryGpuOffload);
+        pool2.detachStream(201U);
+
+        // Level 4: bounded software fallback succeeds when only primary GPU exists and fails.
+        EncodePoolFactories f4;
+        f4.makeCaptureHub = [] { return std::make_unique<FakeCaptureHub>(); };
+        f4.makeEncodePipeline = [] {
+            auto p = std::make_unique<SelectivePipeline>();
+            p->requireSoftware = true;
+            return p;
+        };
+        f4.probeAdapters = [] {
+            return std::vector<EncodeAdapterCapacity>{{0U, true, true, 4U, 0U, 0.0}};
+        };
+        EncodePipelinePool pool4(std::move(f4));
+        RecordingPictureSink s4;
+        const auto r4 = pool4.attachStream(202U, hubSpec, k1080, viewer, vid1080, 20'000'000ULL,
+                                           100000U, HdrMode::Sdr, s4, err);
+        EXPECT(r4.pipelineId != 0U);
+        EXPECT_EQ(r4.level, EncodeAllocationLevel::Level4BoundedSoftware);
+        EXPECT(r4.softwareEncoder);
+        pool4.detachStream(202U);
+    }
 }
 
 static void test_audio_hub_surround_and_bs775_downmix() {

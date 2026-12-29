@@ -11,7 +11,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string_view>
+#include <type_traits>
 
 namespace satellite::screen {
 
@@ -143,7 +145,13 @@ inline VirtualDeskNorm projectNormToVirtualDesk(const DisplayTopologySnapshot& s
 
 class alignas(64) LockFreeDisplayRectTable {
   public:
+    static_assert(std::is_trivially_copyable_v<DisplayTopologySnapshot>);
+    static constexpr size_t WORD_COUNT =
+        (sizeof(DisplayTopologySnapshot) + sizeof(uint64_t) - 1U) / sizeof(uint64_t);
+
     void publish(const DisplayTopologySnapshot& next) noexcept {
+        std::array<uint64_t, WORD_COUNT> packed{};
+        std::memcpy(packed.data(), &next, sizeof(next));
         // Cold-path writer serialization without a TrackedMutex (zero lock budget).
         bool expected = false;
         while (!writerBusy_.compare_exchange_weak(expected, true, std::memory_order_acquire,
@@ -153,20 +161,25 @@ class alignas(64) LockFreeDisplayRectTable {
         const uint64_t s = seq_.load(std::memory_order_relaxed);
         seq_.store(s + 1U, std::memory_order_release);
         std::atomic_thread_fence(std::memory_order_release);
-        snap_ = next;
+        for (size_t i = 0U; i < WORD_COUNT; ++i) {
+            words_[i].store(packed[i], std::memory_order_relaxed);
+        }
         std::atomic_thread_fence(std::memory_order_release);
         seq_.store(s + 2U, std::memory_order_release);
         writerBusy_.store(false, std::memory_order_release);
     }
 
     bool read(DisplayTopologySnapshot& out) const noexcept {
+        std::array<uint64_t, WORD_COUNT> packed{};
         for (int attempt = 0; attempt < 8; ++attempt) {
             const uint64_t before = seq_.load(std::memory_order_acquire);
             if ((before & 1U) != 0U) continue;
-            const DisplayTopologySnapshot copy = snap_;
+            for (size_t i = 0U; i < WORD_COUNT; ++i) {
+                packed[i] = words_[i].load(std::memory_order_relaxed);
+            }
             std::atomic_thread_fence(std::memory_order_acquire);
             if (seq_.load(std::memory_order_relaxed) == before) {
-                out = copy;
+                std::memcpy(static_cast<void*>(&out), packed.data(), sizeof(out));
                 return true;
             }
         }
@@ -178,7 +191,7 @@ class alignas(64) LockFreeDisplayRectTable {
   private:
     std::atomic<uint64_t> seq_{0};
     std::atomic<bool> writerBusy_{false};
-    DisplayTopologySnapshot snap_{};
+    std::array<std::atomic<uint64_t>, WORD_COUNT> words_{};
 };
 
 inline LockFreeDisplayRectTable& globalDisplayRectTable() noexcept {

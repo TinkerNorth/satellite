@@ -34,19 +34,28 @@ CaptureColorSpace colorSpaceForRing(DXGI_FORMAT fmt, uint32_t rawCs) noexcept {
     return CaptureColorSpace::SdrBgra8;
 }
 
+void waitPassClear(const PassCount& pass) noexcept {
+    const uint64_t seen = pass.now();
+    if ((seen & 1ULL) == 0ULL) return;
+    while (!pass.isPast(seen)) { std::this_thread::yield(); }
+}
+
 } // namespace
 
 bool WinDisplayCaptureHub::start(const DisplayCaptureHubStart& spec, std::string& errorDetail) {
     stop();
     startSpec_ = spec;
     stopEvent_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    frameEvent_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
-    if (!stopEvent_ || !frameEvent_) {
-        errorDetail = "Failed to create WinDisplayCaptureHub events.";
+    if (!stopEvent_) {
+        errorDetail = "Failed to create WinDisplayCaptureHub stop event.";
         return false;
     }
 
     int64_t errCode = 0;
+    uint32_t initW = 1920U;
+    uint32_t initH = 1080U;
+    CaptureColorSpace initCs = CaptureColorSpace::SdrBgra8;
+
     if (spec.kind == DisplaySourceKind::Virtual && spec.virtualRingOpaque != nullptr) {
         virtualRing_ = static_cast<satdisplay::RingReader*>(spec.virtualRingOpaque);
         const WinDisplaySnapshot primary = probePrimaryDisplay();
@@ -55,14 +64,13 @@ bool WinDisplayCaptureHub::start(const DisplayCaptureHubStart& spec, std::string
                                              context_, errorDetail, errCode)) {
             return false;
         }
-        info_.sourceId = spec.sourceId;
-        info_.displayKey = displayKeyFromId(spec.sourceId);
-        info_.surfaceKind = CapturedSurfaceKind::WinD3D11SharedNtHandle;
-        info_.width = virtualRing_->width();
-        info_.height = virtualRing_->height();
-        info_.refreshHz = primary.refreshHz > 0U ? primary.refreshHz : 60U;
-        info_.adapterLuidLow = primary.displayAdapter.luidLow;
-        info_.adapterLuidHigh = primary.displayAdapter.luidHigh;
+        sourceId_ = spec.sourceId;
+        displayKey_ = displayKeyFromId(sourceId_);
+        initW = virtualRing_->width() > 0U ? virtualRing_->width() : 1920U;
+        initH = virtualRing_->height() > 0U ? virtualRing_->height() : 1080U;
+        refreshHz_ = primary.refreshHz > 0U ? primary.refreshHz : 60U;
+        adapterLuidLow_ = primary.displayAdapter.luidLow;
+        adapterLuidHigh_ = primary.displayAdapter.luidHigh;
     } else {
         virtualRing_ = nullptr;
         if (!dxgi_.initialize(errorDetail, errCode, spec.sourceId)) { return false; }
@@ -71,16 +79,16 @@ bool WinDisplayCaptureHub::start(const DisplayCaptureHubStart& spec, std::string
         context_.reset(dxgi_.context());
         if (context_) context_->AddRef();
         const WinDisplaySnapshot& disp = dxgi_.display();
-        info_.sourceId = spec.sourceId.empty() ? disp.displayId : spec.sourceId;
-        info_.displayKey = displayKeyFromId(info_.sourceId);
-        info_.surfaceKind = CapturedSurfaceKind::WinD3D11SharedNtHandle;
-        info_.width = disp.width;
-        info_.height = disp.height;
-        info_.refreshHz = disp.refreshHz > 0U ? disp.refreshHz : 60U;
-        info_.colorSpace = disp.colorSpace;
-        info_.adapterLuidLow = disp.displayAdapter.luidLow;
-        info_.adapterLuidHigh = disp.displayAdapter.luidHigh;
+        sourceId_ = spec.sourceId.empty() ? disp.displayId : spec.sourceId;
+        displayKey_ = displayKeyFromId(sourceId_);
+        initW = disp.width > 0U ? disp.width : 1920U;
+        initH = disp.height > 0U ? disp.height : 1080U;
+        refreshHz_ = disp.refreshHz > 0U ? disp.refreshHz : 60U;
+        initCs = disp.colorSpace;
+        adapterLuidLow_ = disp.displayAdapter.luidLow;
+        adapterLuidHigh_ = disp.displayAdapter.luidHigh;
     }
+    colorSpace_.store(static_cast<uint8_t>(initCs), std::memory_order_release);
 
     // Upgrade to ID3D11Device5 / ID3D11DeviceContext4 for cross-device ID3D11Fence
     // synchronization (falls back cleanly to context->Flush() on Win10 < 1703).
@@ -101,8 +109,6 @@ bool WinDisplayCaptureHub::start(const DisplayCaptureHubStart& spec, std::string
         }
     }
 
-    const uint32_t initW = info_.width > 0U ? info_.width : 1920U;
-    const uint32_t initH = info_.height > 0U ? info_.height : 1080U;
     const DXGI_FORMAT initFmt =
         virtualRing_ != nullptr ? virtualRing_->format() : DXGI_FORMAT_B8G8R8A8_UNORM;
     if (!allocateSharedRing(initW, initH, initFmt, errorDetail)) {
@@ -119,9 +125,11 @@ bool WinDisplayCaptureHub::start(const DisplayCaptureHubStart& spec, std::string
 void WinDisplayCaptureHub::stop() noexcept {
     stopRequested_.store(true, std::memory_order_release);
     if (stopEvent_) SetEvent(stopEvent_.get());
+    wakeConsumers();
     if (captureThread_.joinable()) captureThread_.join();
     running_.store(false, std::memory_order_release);
     releaseSharedRing();
+    for (auto& slot : consumerEvents_) slot.store(nullptr, std::memory_order_seq_cst);
     dxgi_.shutdown();
     virtualRing_ = nullptr;
     context4_.reset();
@@ -129,22 +137,32 @@ void WinDisplayCaptureHub::stop() noexcept {
     context_.reset();
     device_.reset();
     d3d11Mod_.reset();
-    frameEvent_.reset();
     stopEvent_.reset();
 }
 
 DisplayCaptureHubInfo WinDisplayCaptureHub::info() const noexcept {
-    DisplayCaptureHubInfo out = info_;
+    DisplayCaptureHubInfo out;
+    out.sourceId = sourceId_;
+    out.displayKey = displayKey_;
+    out.surfaceKind = CapturedSurfaceKind::WinD3D11SharedNtHandle;
     out.generation = generation_.load(std::memory_order_acquire);
     out.width = ringWidth_.load(std::memory_order_acquire);
     out.height = ringHeight_.load(std::memory_order_acquire);
+    out.refreshHz = refreshHz_;
+    out.colorSpace = static_cast<CaptureColorSpace>(colorSpace_.load(std::memory_order_acquire));
+    out.adapterLuidLow = adapterLuidLow_;
+    out.adapterLuidHigh = adapterLuidHigh_;
     return out;
 }
 
 bool WinDisplayCaptureHub::allocateSharedRing(uint32_t width, uint32_t height, DXGI_FORMAT format,
                                               std::string& errorDetail) noexcept {
     if (!device_ || width == 0U || height == 0U) return false;
-    releaseSharedRing();
+
+    auto next = std::make_unique<RingBundle>();
+    next->width = width;
+    next->height = height;
+    next->format = format;
 
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = width;
@@ -164,17 +182,15 @@ bool WinDisplayCaptureHub::allocateSharedRing(uint32_t width, uint32_t height, D
         HRESULT hr = device_->CreateTexture2D(&desc, nullptr, &rawTex);
         if (FAILED(hr) || rawTex == nullptr) {
             errorDetail = "CreateTexture2D failed for shared capture hub slot.";
-            releaseSharedRing();
             return false;
         }
-        ringTextures_[i].reset(rawTex);
+        next->textures[i].reset(rawTex);
 
         ComPtr<IDXGIResource1> res1;
         IDXGIResource1* rawRes1 = nullptr;
         hr = rawTex->QueryInterface(__uuidof(IDXGIResource1), reinterpret_cast<void**>(&rawRes1));
         if (FAILED(hr) || rawRes1 == nullptr) {
             errorDetail = "QueryInterface(IDXGIResource1) failed on shared texture.";
-            releaseSharedRing();
             return false;
         }
         res1.reset(rawRes1);
@@ -183,12 +199,9 @@ bool WinDisplayCaptureHub::allocateSharedRing(uint32_t width, uint32_t height, D
         hr = res1->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ, nullptr, &ntHandle);
         if (FAILED(hr) || ntHandle == nullptr) {
             errorDetail = "IDXGIResource1::CreateSharedHandle failed.";
-            releaseSharedRing();
             return false;
         }
-        ringTextureHandles_[i].reset(ntHandle);
-        slots_[i].seq.store(0ULL, std::memory_order_release);
-        slots_[i].activeReaders.store(0U, std::memory_order_release);
+        next->textureHandles[i].reset(ntHandle);
     }
 
     if (device5_) {
@@ -196,59 +209,110 @@ bool WinDisplayCaptureHub::allocateSharedRing(uint32_t width, uint32_t height, D
         if (SUCCEEDED(device5_->CreateFence(0ULL, D3D11_FENCE_FLAG_SHARED, __uuidof(ID3D11Fence),
                                             reinterpret_cast<void**>(&rawFence))) &&
             rawFence != nullptr) {
-            sharedFence_.reset(rawFence);
+            next->sharedFence.reset(rawFence);
             HANDLE fenceNt = nullptr;
-            if (SUCCEEDED(
-                    sharedFence_->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &fenceNt)) &&
+            if (SUCCEEDED(next->sharedFence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr,
+                                                                &fenceNt)) &&
                 fenceNt != nullptr) {
-                sharedFenceHandle_.reset(fenceNt);
+                next->sharedFenceHandle.reset(fenceNt);
             }
         }
     }
 
+    const uint64_t newGen = generation_.load(std::memory_order_relaxed) + 1ULL;
+    next->generation = newGen;
+
+    for (size_t i = 0U; i < CAPTURE_HUB_RING_SLOTS; ++i) {
+        slots_[i].seq.store(0ULL, std::memory_order_release);
+        slots_[i].activeReaders.store(0U, std::memory_order_release);
+    }
+
+    // Publish the new ring via Dekker seq_cst + PassCount retirement so any
+    // concurrent duplicateRingHandles() sees either the live old ring or the live new ring.
+    std::unique_ptr<RingBundle> retired = std::move(ownedRing_);
+    ownedRing_ = std::move(next);
+    publishedRing_.store(ownedRing_.get(), std::memory_order_seq_cst);
     ringWidth_.store(width, std::memory_order_release);
     ringHeight_.store(height, std::memory_order_release);
     ringFormat_.store(static_cast<uint32_t>(format), std::memory_order_release);
-    generation_.fetch_add(1ULL, std::memory_order_acq_rel);
+    generation_.store(newGen, std::memory_order_release);
+    if (retired) waitPassClear(ringDupPass_);
     return true;
 }
 
 void WinDisplayCaptureHub::releaseSharedRing() noexcept {
-    for (size_t i = 0U; i < CAPTURE_HUB_RING_SLOTS; ++i) {
-        ringTextureHandles_[i].reset();
-        ringTextures_[i].reset();
-    }
-    sharedFenceHandle_.reset();
-    sharedFence_.reset();
+    publishedRing_.store(nullptr, std::memory_order_seq_cst);
+    waitPassClear(ringDupPass_);
+    ownedRing_.reset();
 }
 
 bool WinDisplayCaptureHub::duplicateRingHandles(SharedRingHandles& out) const noexcept {
     out = {};
-    const uint64_t gen = generation_.load(std::memory_order_acquire);
-    if (gen == 0ULL) return false;
+    ringDupPass_.enter();
+    const RingBundle* const ring = publishedRing_.load(std::memory_order_seq_cst);
+    if (ring == nullptr || ring->generation == 0ULL) {
+        ringDupPass_.leave();
+        return false;
+    }
     const HANDLE self = GetCurrentProcess();
     for (size_t i = 0U; i < CAPTURE_HUB_RING_SLOTS; ++i) {
-        if (!ringTextureHandles_[i]) return false;
-        if (DuplicateHandle(self, ringTextureHandles_[i].get(), self, &out.textureHandles[i], 0U,
+        if (!ring->textureHandles[i] ||
+            DuplicateHandle(self, ring->textureHandles[i].get(), self, &out.textureHandles[i], 0U,
                             FALSE, DUPLICATE_SAME_ACCESS) == FALSE) {
             for (size_t j = 0U; j < i; ++j) {
                 if (out.textureHandles[j] != nullptr) CloseHandle(out.textureHandles[j]);
                 out.textureHandles[j] = nullptr;
             }
+            ringDupPass_.leave();
             return false;
         }
     }
-    if (sharedFenceHandle_) {
-        (void)DuplicateHandle(self, sharedFenceHandle_.get(), self, &out.fenceHandle, 0U, FALSE,
-                              DUPLICATE_SAME_ACCESS);
+    if (ring->sharedFenceHandle) {
+        (void)DuplicateHandle(self, ring->sharedFenceHandle.get(), self, &out.fenceHandle, 0U,
+                              FALSE, DUPLICATE_SAME_ACCESS);
     }
-    out.generation = gen;
-    out.width = ringWidth_.load(std::memory_order_acquire);
-    out.height = ringHeight_.load(std::memory_order_acquire);
-    out.format = static_cast<DXGI_FORMAT>(ringFormat_.load(std::memory_order_acquire));
-    out.adapterLuidLow = info_.adapterLuidLow;
-    out.adapterLuidHigh = info_.adapterLuidHigh;
+    out.generation = ring->generation;
+    out.width = ring->width;
+    out.height = ring->height;
+    out.format = ring->format;
+    out.adapterLuidLow = adapterLuidLow_;
+    out.adapterLuidHigh = adapterLuidHigh_;
+    ringDupPass_.leave();
     return true;
+}
+
+bool WinDisplayCaptureHub::registerConsumerEvent(HANDLE eventHandle) noexcept {
+    if (eventHandle == nullptr) return false;
+    for (auto& slot : consumerEvents_) {
+        HANDLE expected = nullptr;
+        if (slot.compare_exchange_strong(expected, eventHandle, std::memory_order_seq_cst,
+                                         std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void WinDisplayCaptureHub::unregisterConsumerEvent(HANDLE eventHandle) noexcept {
+    if (eventHandle == nullptr) return;
+    bool removed = false;
+    for (auto& slot : consumerEvents_) {
+        HANDLE expected = eventHandle;
+        if (slot.compare_exchange_strong(expected, nullptr, std::memory_order_seq_cst,
+                                         std::memory_order_relaxed)) {
+            removed = true;
+            break;
+        }
+    }
+    if (removed) waitPassClear(consumerWakePass_);
+}
+
+void WinDisplayCaptureHub::wakeConsumers() noexcept {
+    consumerWakePass_.enter();
+    for (const auto& slot : consumerEvents_) {
+        if (HANDLE ev = slot.load(std::memory_order_seq_cst); ev != nullptr) { SetEvent(ev); }
+    }
+    consumerWakePass_.leave();
 }
 
 uint32_t WinDisplayCaptureHub::chooseVictimSlot() const noexcept {
@@ -272,7 +336,7 @@ uint32_t WinDisplayCaptureHub::chooseVictimSlot() const noexcept {
 }
 
 bool WinDisplayCaptureHub::acquireLatestSlot(uint64_t minSeq, uint32_t& outSlotIndex,
-                                             CapturedFrameSlotMeta& outMetaCopy) noexcept {
+                                             CapturedFrameMetaCopy& outMetaCopy) noexcept {
     const uint64_t latest = latestSeq_.load(std::memory_order_acquire);
     if (latest == 0ULL || latest <= minSeq) return false;
     const uint32_t idx = latestSlot_.load(std::memory_order_acquire) % CAPTURE_HUB_RING_SLOTS;
@@ -281,19 +345,10 @@ bool WinDisplayCaptureHub::acquireLatestSlot(uint64_t minSeq, uint32_t& outSlotI
     for (int attempt = 0; attempt < 4; ++attempt) {
         const uint64_t s1 = slot.seq.load(std::memory_order_acquire);
         if ((s1 & 1ULL) != 0ULL || s1 == 0ULL) continue;
-        outMetaCopy.fenceValue = slot.fenceValue;
-        outMetaCopy.capturedAtSteadyNs = slot.capturedAtSteadyNs;
-        outMetaCopy.width = slot.width;
-        outMetaCopy.height = slot.height;
-        outMetaCopy.nativeFormat = slot.nativeFormat;
-        outMetaCopy.rotation = slot.rotation;
-        outMetaCopy.colorSpace = slot.colorSpace;
-        outMetaCopy.sdrWhiteNits = slot.sdrWhiteNits;
-        outMetaCopy.peakNits = slot.peakNits;
-        outMetaCopy.cursorEmbedded = slot.cursorEmbedded;
+        slot.loadPayload(outMetaCopy);
         std::atomic_thread_fence(std::memory_order_acquire);
         if (slot.seq.load(std::memory_order_relaxed) == s1) {
-            outMetaCopy.seq.store(s1, std::memory_order_relaxed);
+            outMetaCopy.seq = s1;
             outSlotIndex = idx;
             return true;
         }
@@ -315,10 +370,9 @@ void WinDisplayCaptureHub::captureLoop() {
         if (virtualRing_ != nullptr) {
             if (virtualRing_->end() != satdisplay::RingEnd::Live) { break; }
             const uint32_t slotIdx = chooseVictimSlot();
-            if (virtualRing_->width() != ringWidth_.load(std::memory_order_relaxed) ||
-                virtualRing_->height() != ringHeight_.load(std::memory_order_relaxed) ||
-                static_cast<uint32_t>(virtualRing_->format()) !=
-                    ringFormat_.load(std::memory_order_relaxed)) {
+            if (!ownedRing_ || virtualRing_->width() != ownedRing_->width ||
+                virtualRing_->height() != ownedRing_->height ||
+                virtualRing_->format() != ownedRing_->format) {
                 std::string reallocErr;
                 if (!allocateSharedRing(virtualRing_->width(), virtualRing_->height(),
                                         virtualRing_->format(), reallocErr)) {
@@ -326,7 +380,7 @@ void WinDisplayCaptureHub::captureLoop() {
                 }
             }
             const std::optional<satdisplay::FrameSlot> taken =
-                virtualRing_->take(*context_.get(), *ringTextures_[slotIdx].get());
+                virtualRing_->take(*context_.get(), *ownedRing_->textures[slotIdx].get());
             if (!taken) {
                 const HANDLE waits[2] = {stopEvent_.get(), virtualRing_->frameEvent()};
                 const DWORD res = WaitForMultipleObjects(2U, waits, FALSE, INFINITE);
@@ -335,30 +389,37 @@ void WinDisplayCaptureHub::captureLoop() {
             }
 
             const uint64_t nextFence = fenceCounter_.fetch_add(1ULL, std::memory_order_relaxed) + 1;
-            if (context4_ && sharedFence_) {
-                (void)context4_->Signal(sharedFence_.get(), nextFence);
+            if (context4_ && ownedRing_->sharedFence) {
+                (void)context4_->Signal(ownedRing_->sharedFence.get(), nextFence);
             }
             context_->Flush();
+
+            CapturedFrameMetaCopy payload;
+            payload.fenceValue = nextFence;
+            payload.capturedAtSteadyNs = steadyNowNs();
+            payload.width = virtualRing_->width();
+            payload.height = virtualRing_->height();
+            payload.nativeFormat = static_cast<uint32_t>(virtualRing_->format());
+            payload.rotation = DisplayRotation::Identity;
+            payload.colorSpace = colorSpaceForRing(virtualRing_->format(), taken->colorSpace);
+            payload.sdrWhiteNits = taken->sdrWhiteNits > 0U
+                                       ? static_cast<float>(taken->sdrWhiteNits)
+                                       : DEFAULT_SDR_WHITE_NITS;
+            payload.peakNits =
+                taken->peakNits > 0U ? static_cast<float>(taken->peakNits) : DEFAULT_HDR_PEAK_NITS;
+            payload.cursorEmbedded = false;
 
             CapturedFrameSlotMeta& meta = slots_[slotIdx];
             const uint64_t nextEven = latestSeq_.load(std::memory_order_relaxed) + 2ULL;
             meta.seq.store(nextEven - 1ULL, std::memory_order_release);
-            meta.fenceValue = nextFence;
-            meta.capturedAtSteadyNs = steadyNowNs();
-            meta.width = virtualRing_->width();
-            meta.height = virtualRing_->height();
-            meta.nativeFormat = static_cast<uint32_t>(virtualRing_->format());
-            meta.rotation = DisplayRotation::Identity;
-            meta.colorSpace = colorSpaceForRing(virtualRing_->format(), taken->colorSpace);
-            meta.sdrWhiteNits = taken->sdrWhiteNits > 0U ? static_cast<float>(taken->sdrWhiteNits)
-                                                         : DEFAULT_SDR_WHITE_NITS;
-            meta.peakNits =
-                taken->peakNits > 0U ? static_cast<float>(taken->peakNits) : DEFAULT_HDR_PEAK_NITS;
-            meta.cursorEmbedded = false;
+            std::atomic_thread_fence(std::memory_order_release);
+            meta.storePayload(payload);
+            std::atomic_thread_fence(std::memory_order_release);
             meta.seq.store(nextEven, std::memory_order_release);
+            colorSpace_.store(static_cast<uint8_t>(payload.colorSpace), std::memory_order_release);
             latestSlot_.store(slotIdx, std::memory_order_release);
             latestSeq_.store(nextEven, std::memory_order_release);
-            if (frameEvent_) SetEvent(frameEvent_.get());
+            wakeConsumers();
             continue;
         }
 
@@ -378,7 +439,7 @@ void WinDisplayCaptureHub::captureLoop() {
         if (ICursorSink* const curSink = cursorSink_.load(std::memory_order_acquire)) {
             CursorUpdate cu;
             cu.seq = ++cursorSeq_;
-            cu.displayKey = info_.displayKey;
+            cu.displayKey = displayKey_;
             cu.x = static_cast<uint16_t>(std::clamp<int32_t>(acq.cursor.x, 0, 65535));
             cu.y = static_cast<uint16_t>(std::clamp<int32_t>(acq.cursor.y, 0, 65535));
             cu.width = static_cast<uint16_t>(std::min<uint32_t>(acq.cursorShapeWidth, 65535U));
@@ -394,38 +455,45 @@ void WinDisplayCaptureHub::captureLoop() {
         if (acq.gpuTexture == nullptr) continue;
 
         const DXGI_FORMAT srcFmt = dxgiFormatForTexture(acq.gpuTexture);
-        if (acq.width != ringWidth_.load(std::memory_order_relaxed) ||
-            acq.height != ringHeight_.load(std::memory_order_relaxed) ||
-            static_cast<uint32_t>(srcFmt) != ringFormat_.load(std::memory_order_relaxed)) {
+        if (!ownedRing_ || acq.width != ownedRing_->width || acq.height != ownedRing_->height ||
+            srcFmt != ownedRing_->format) {
             std::string reallocErr;
             if (!allocateSharedRing(acq.width, acq.height, srcFmt, reallocErr)) continue;
         }
 
         const uint32_t slotIdx = chooseVictimSlot();
-        context_->CopyResource(ringTextures_[slotIdx].get(), acq.gpuTexture);
+        context_->CopyResource(ownedRing_->textures[slotIdx].get(), acq.gpuTexture);
         const uint64_t nextFence = fenceCounter_.fetch_add(1ULL, std::memory_order_relaxed) + 1;
-        if (context4_ && sharedFence_) { (void)context4_->Signal(sharedFence_.get(), nextFence); }
+        if (context4_ && ownedRing_->sharedFence) {
+            (void)context4_->Signal(ownedRing_->sharedFence.get(), nextFence);
+        }
         context_->Flush();
+
+        CapturedFrameMetaCopy payload;
+        payload.fenceValue = nextFence;
+        payload.capturedAtSteadyNs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(acq.capturedAt.time_since_epoch())
+                .count());
+        payload.width = acq.width;
+        payload.height = acq.height;
+        payload.nativeFormat = static_cast<uint32_t>(srcFmt);
+        payload.rotation = acq.rotation;
+        payload.colorSpace = acq.colorSpace;
+        payload.sdrWhiteNits = acq.sdrWhiteNits;
+        payload.peakNits = acq.peakNits;
+        payload.cursorEmbedded = !startSpec_.cursorChannel;
 
         CapturedFrameSlotMeta& meta = slots_[slotIdx];
         const uint64_t nextEven = latestSeq_.load(std::memory_order_relaxed) + 2ULL;
         meta.seq.store(nextEven - 1ULL, std::memory_order_release);
-        meta.fenceValue = nextFence;
-        meta.capturedAtSteadyNs = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(acq.capturedAt.time_since_epoch())
-                .count());
-        meta.width = acq.width;
-        meta.height = acq.height;
-        meta.nativeFormat = static_cast<uint32_t>(srcFmt);
-        meta.rotation = acq.rotation;
-        meta.colorSpace = acq.colorSpace;
-        meta.sdrWhiteNits = acq.sdrWhiteNits;
-        meta.peakNits = acq.peakNits;
-        meta.cursorEmbedded = !startSpec_.cursorChannel;
+        std::atomic_thread_fence(std::memory_order_release);
+        meta.storePayload(payload);
+        std::atomic_thread_fence(std::memory_order_release);
         meta.seq.store(nextEven, std::memory_order_release);
+        colorSpace_.store(static_cast<uint8_t>(payload.colorSpace), std::memory_order_release);
         latestSlot_.store(slotIdx, std::memory_order_release);
         latestSeq_.store(nextEven, std::memory_order_release);
-        if (frameEvent_) SetEvent(frameEvent_.get());
+        wakeConsumers();
     }
     running_.store(false, std::memory_order_release);
 }

@@ -4,6 +4,7 @@
 // Respects org.nspasteboard.ConcealedType / TransientType and caps payloads at 64 KiB.
 #pragma once
 
+#include "core/tracked_mutex.h"
 #include "core/types.h"
 
 #include <cstdint>
@@ -21,7 +22,7 @@ class MacClipboardBridge {
   private:
     static void writePasteboardUtf8(const std::string& utf8);
 
-    std::mutex mtx_;
+    TrackedMutex mtx_{"mac.clipboard"};
     uint32_t reassemblyTransferId_ = 0;
     uint16_t reassemblyExpectedChunks_ = 0;
     uint16_t reassemblyReceivedChunks_ = 0;

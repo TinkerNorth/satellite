@@ -27,8 +27,14 @@ bool WinEncodePipeline::start(IDisplayCaptureHub& hub, const EncodePipelineStart
     sink_ = &sink;
     stopEvent_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     orderEvent_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
-    if (!stopEvent_ || !orderEvent_) {
+    frameWakeEvent_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    if (!stopEvent_ || !orderEvent_ || !frameWakeEvent_) {
         errorDetail = "Failed to create WinEncodePipeline events.";
+        return false;
+    }
+    if (!hub_->registerConsumerEvent(frameWakeEvent_.get())) {
+        errorDetail = "Capture hub consumer event limit reached.";
+        stop();
         return false;
     }
 
@@ -92,6 +98,9 @@ void WinEncodePipeline::stop() noexcept {
     if (stopEvent_) SetEvent(stopEvent_.get());
     if (encodeThread_.joinable()) encodeThread_.join();
     running_.store(false, std::memory_order_release);
+    if (hub_ != nullptr && frameWakeEvent_) {
+        hub_->unregisterConsumerEvent(frameWakeEvent_.get());
+    }
     if (encoder_) {
         encoder_->shutdown();
         encoder_.reset();
@@ -104,6 +113,7 @@ void WinEncodePipeline::stop() noexcept {
     context_.reset();
     device_.reset();
     d3d11Mod_.reset();
+    frameWakeEvent_.reset();
     orderEvent_.reset();
     stopEvent_.reset();
     hub_ = nullptr;
@@ -246,7 +256,7 @@ void WinEncodePipeline::encodeLoop() {
         }
 
         uint32_t slotIdx = 0U;
-        CapturedFrameSlotMeta meta;
+        CapturedFrameMetaCopy meta;
         bool fresh = false;
         if (hub_->acquireLatestSlot(lastSeq, slotIdx, meta)) {
             const auto tConvertStart = std::chrono::steady_clock::now();
@@ -267,7 +277,7 @@ void WinEncodePipeline::encodeLoop() {
             if (converted) {
                 hasConvertedFrame = true;
                 fresh = true;
-                lastSeq = meta.seq.load(std::memory_order_relaxed);
+                lastSeq = meta.seq;
                 lastCapturedAt = std::chrono::steady_clock::time_point(
                     std::chrono::nanoseconds(meta.capturedAtSteadyNs));
                 lastCaptureWaitUs =
@@ -279,7 +289,7 @@ void WinEncodePipeline::encodeLoop() {
 
         const std::optional<PictureOrder> order = sink_->takeOrder(fresh);
         if (!order || !hasConvertedFrame) {
-            const HANDLE waits[3] = {stopEvent_.get(), hub_->frameEvent(), orderEvent_.get()};
+            const HANDLE waits[3] = {stopEvent_.get(), frameWakeEvent_.get(), orderEvent_.get()};
             const DWORD res = WaitForMultipleObjects(3U, waits, FALSE, INFINITE);
             if (res == WAIT_OBJECT_0) break;
             continue;

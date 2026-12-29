@@ -36,7 +36,7 @@ class MacVirtualDisplayPool final : public IVirtualDisplayPool {
 
   private:
     struct Slot {
-        std::unique_ptr<MacVirtualDisplayPort> port;
+        std::shared_ptr<MacVirtualDisplayPort> port;
         VirtualDisplayHandleInfo info;
     };
 

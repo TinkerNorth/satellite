@@ -908,6 +908,12 @@ bool parseCreateStreamRequest(const Json& body, CreateStreamRequest& out) {
     if (!body.is_object()) return false;
     out = {};
     out.takeOver = jsonBool(body, "takeOver", false);
+    out.appId = jsonStr(body, "app");
+    out.castTarget = jsonStr(body, "target");
+    if (!out.castTarget.empty()) {
+        if (!out.castTarget.starts_with("cast:")) return false;
+        out.transport = StreamTransport::CastWebRtc;
+    }
 
     if (body.contains("displaySource") && body["displaySource"].is_object()) {
         const Json& ds = body["displaySource"];
@@ -1133,7 +1139,7 @@ JsonOut screenStateJson(const ScreenDocument& document, const std::string& deskt
     if (view.stream) j["stream"] = streamJson(document);
     j["ended"] = endedJson(document);
     j["protocolVersion"] = PROTOCOL_VERSION;
-    j["multiStream"] = multiStreamSummaryJson(document.multiStream, false);
+    j["multiStream"] = multiStreamSummaryJson(document.multiStream, document.callerIsAdmin);
     return j;
 }
 
