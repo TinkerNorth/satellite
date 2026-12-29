@@ -613,6 +613,14 @@
             <label class="switch"><input type="checkbox" id="settings-discoveryBroadcast"><span class="slider"></span></label>
           </div>
           <p class="hint" data-i18n="settings.discovery.hint">mDNS / Bonjour is the modern discovery path and works on subnets that drop broadcast. The legacy UDP beacon stays on as a fallback for senders that predate the mDNS responder. Turn it off only on a network where every sender supports mDNS.</p>
+
+          <div class="settings-divider"></div>
+
+          <div class="toggle-row">
+            <label for="settings-allowReversePairingWhenWindowClosed" data-i18n="settings.pairing.allow-anytime.label">Allow pairing requests anytime</label>
+            <label class="switch"><input type="checkbox" id="settings-allowReversePairingWhenWindowClosed" checked><span class="slider"></span></label>
+          </div>
+          <p class="hint" data-i18n="settings.pairing.allow-anytime.hint">Let nearby phones and TVs request to pair at any time. Every request still needs your approval on this PC with a matching 4-digit code. Turn this off to require clicking Pair a device on this PC first.</p>
         </section>
 
         <!-- 6. Updates -->

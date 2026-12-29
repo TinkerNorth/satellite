@@ -254,6 +254,8 @@
   "settings.discovery.mdns-label": "mDNS / Bonjour responder",
   "settings.discovery.broadcast-label": "Naslijeđeni UDP broadcast signal",
   "settings.discovery.hint": "mDNS / Bonjour je savremeni način otkrivanja i radi na podmrežama koje odbacuju broadcast. Naslijeđeni UDP signal ostaje uključen kao rezerva za pošiljaoce starije od mDNS respondera. Isključite ga samo na mreži gdje svaki pošiljalac podržava mDNS.",
+  "settings.pairing.allow-anytime.label": "Dozvoli zahtjeve za uparivanje u svako doba",
+  "settings.pairing.allow-anytime.hint": "Dozvoljava obližnjim telefonima i televizorima da zatraže uparivanje u bilo kojem trenutku. Svaki zahtjev i dalje zahtijeva vaše odobrenje na ovom računaru uz odgovarajući četverocifreni kod. Isključite ovo ako želite prvo kliknuti Upari uređaj na ovom računaru.",
   "settings.crash.title": "Dijagnostika",
   "settings.crash.label": "Podijeli izvještaje o padovima",
   "settings.crash.hint": "Podijelite anonimne dnevnike padova i stack trace s TinkerNorthom kako biste pomogli u ispravljanju grešaka. Igra ni unos kontrolera nisu uključeni.",

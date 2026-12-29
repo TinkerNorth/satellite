@@ -539,7 +539,7 @@ static bool pairWithServerPin(SessionService& svc, PinRotation& pins, const Pair
 static void registerClientPinRequest(const RouteServices& services, const PairRequest& pr,
                                      Response& res) {
     const bool allowClosed =
-        g_configStore != nullptr && g_configStore->allowReversePairingWhenWindowClosed();
+        g_configStore == nullptr || g_configStore->allowReversePairingWhenWindowClosed();
     if (!services.pins.isWindowOpen() && !allowClosed) {
         res.status = 403;
         JsonOut err;

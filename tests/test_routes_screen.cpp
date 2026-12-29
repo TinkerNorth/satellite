@@ -816,7 +816,6 @@ void testEveryDoor() {
 
     TEST("a pairing anew that the operator accepts ends it when the new key is handed over");
     EXPECT(phone.shows());
-    (void)pc.pins.openWindow(4);
     EXPECT_EQ(read(cli.Post("/api/pair", pairBody + R"("clientPin":"4821"})", JSON_TYPE)).status,
               200);
     EXPECT_EQ(pc.adminPost("/api/pair/respond", R"({"deviceId":"a","accept":true})").status, 200);

@@ -680,14 +680,12 @@ int main() {
 
             TEST("GET /api/connections/:id/diagnostics: a pairing requester's name, never paired, "
                  "is another client");
-            (void)pins.openWindow(4);
             auto ask =
                 cli.Post("/api/pair",
                          R"({"deviceId":"dish-canary-stranger","deviceName":"CANARY-STRANGER",
                                     "clientPin":"5150","publicKey":"00"})",
                          "application/json");
             EXPECT(ask && ask->status == 200);
-            pins.closeWindow();
             logMsg(LogLevel::INFO, "client", "Key check for " + devId + " beside CANARY-STRANGER");
             logMsg(LogLevel::INFO, "client", "Key check for " + devId + " from fe80::1%en0");
             g_configStore->update([](Config& cfg) {
@@ -1057,7 +1055,36 @@ int main() {
 
         // ---- pairing: path B (dish PIN + poll) -----------------------------------
         {
-            TEST("P2-1 path B: rejected with 403 when pairing window is closed");
+            TEST("path B: allowed by default when pairing window is closed, still requires "
+                 "explicit operator approval");
+            resetPairRequestsForTest();
+            pins.closeWindow();
+            EXPECT(g_configStore->allowReversePairingWhenWindowClosed());
+            auto defaultClosedRes =
+                cli.Post("/api/pair",
+                         R"({"protocolVersion":2,"deviceId":"dev-b-default","deviceName":"B0",
+                    "clientPin":"6123"})",
+                         "application/json");
+            EXPECT(defaultClosedRes && defaultClosedRes->status == 200);
+            if (defaultClosedRes) {
+                Json j = parseJson(defaultClosedRes->body);
+                EXPECT_EQ(jsonBool(j, "ok"), false);
+                EXPECT_EQ(jsonBool(j, "pending"), true);
+            }
+            EXPECT_EQ(storedKeyHex("dev-b-default"), std::string(""));
+            auto defaultPoll = cli.Get("/api/pair/status?deviceId=dev-b-default");
+            EXPECT(defaultPoll && defaultPoll->status == 200);
+            if (defaultPoll) {
+                EXPECT_EQ(jsonStr(parseJson(defaultPoll->body), "status"), std::string("pending"));
+            }
+
+            TEST("P2-1 path B: rejected with 403 pairingWindowClosed when lockdown toggle is off "
+                 "and pairing window is closed");
+            g_configStore->update([](Config& cfg) {
+                cfg.allowReversePairingWhenWindowClosed = false;
+                return true;
+            });
+            resetPairRequestsForTest();
             pins.closeWindow();
             auto closedRes =
                 cli.Post("/api/pair",
@@ -1065,8 +1092,14 @@ int main() {
                     "clientPin":"7391"})",
                          "application/json");
             EXPECT(closedRes && closedRes->status == 403);
+            if (closedRes) {
+                Json j = parseJson(closedRes->body);
+                EXPECT_EQ(jsonBool(j, "ok"), false);
+                EXPECT_EQ(jsonStr(j, "error"), std::string("pairingWindowClosed"));
+            }
 
-            TEST("path B: clientPin registers a pending request when window is open");
+            TEST("path B: clientPin registers a pending request when window is open even in "
+                 "lockdown mode");
             resetPairRequestsForTest();
             (void)pins.openWindow(4);
             auto res = cli.Post("/api/pair",
@@ -1079,6 +1112,10 @@ int main() {
                 EXPECT_EQ(jsonBool(j, "ok"), false);
                 EXPECT_EQ(jsonBool(j, "pending"), true);
             }
+            g_configStore->update([](Config& cfg) {
+                cfg.allowReversePairingWhenWindowClosed = true;
+                return true;
+            });
 
             TEST("path B: poll reads pending while the operator decides");
             auto poll = cli.Get("/api/pair/status?deviceId=dev-b-poll");

@@ -119,6 +119,6 @@ class ConfigStore {
     std::array<std::atomic<uint64_t>, PHYSICAL_DISPLAY_ID_WORDS> physicalDisplayIdWords_{};
     std::atomic<uint32_t> maxVirtualDisplays_{4};
     std::atomic<bool> autoApproveGuestGamepad_{true};
-    std::atomic<bool> allowReversePairingWhenWindowClosed_{false};
+    std::atomic<bool> allowReversePairingWhenWindowClosed_{true};
     ChangeCallback onChanged_;
 };

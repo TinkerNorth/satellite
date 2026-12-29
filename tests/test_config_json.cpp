@@ -29,6 +29,7 @@ static void test_full_round_trip() {
     in.networkInterface = "eth0";
     in.allowPublicNetwork = true;
     in.allowMouseControl = false;
+    in.allowReversePairingWhenWindowClosed = false;
     in.allowScreen = true;
     in.screenPort = 9990;
     in.controllerAudio = false;
@@ -75,6 +76,7 @@ static void test_full_round_trip() {
     EXPECT_EQ(out.networkInterface, in.networkInterface);
     EXPECT_EQ(out.allowPublicNetwork, in.allowPublicNetwork);
     EXPECT_EQ(out.allowMouseControl, in.allowMouseControl);
+    EXPECT_EQ(out.allowReversePairingWhenWindowClosed, in.allowReversePairingWhenWindowClosed);
     EXPECT_EQ(out.allowScreen, in.allowScreen);
     EXPECT_EQ(out.screenPort, in.screenPort);
     EXPECT_EQ(out.controllerAudio, in.controllerAudio);
@@ -138,8 +140,15 @@ static void test_present_overrides_absent_keeps_default() {
     parseConfigInto(R"({"udpPort":1234})", cfg);
     EXPECT_EQ(cfg.udpPort, 1234);
     EXPECT(cfg.autoCheck);
+    EXPECT(cfg.allowReversePairingWhenWindowClosed);
     EXPECT_EQ(cfg.webPort, DEFAULT_WEB_PORT);
     EXPECT_EQ(cfg.updateChannel, std::string(UPDATE_CHANNEL_STABLE));
+
+    Config toggled;
+    parseConfigInto(R"({"allowReversePairingWhenWindowClosed":false})", toggled);
+    EXPECT(!toggled.allowReversePairingWhenWindowClosed);
+    parseConfigInto(R"({"allowReversePairingWhenWindowClosed":true})", toggled);
+    EXPECT(toggled.allowReversePairingWhenWindowClosed);
 }
 
 static void test_paired_device_missing_id_skipped() {

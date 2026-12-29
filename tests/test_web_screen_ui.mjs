@@ -914,6 +914,36 @@ async function testD95AllSixLocalesAndCapabilitiesHydration() {
   }
 }
 
+async function testAllowReversePairingWhenWindowClosedToggle() {
+  // Absent in /api/status -> defaults to ON (checked=true).
+  const pageDefault = await settings({ answers: { 'GET /api/status': {} } });
+  const toggleDefault = pageDefault.el('settings-allowReversePairingWhenWindowClosed');
+  assert.equal(toggleDefault.checked, true);
+
+  // Turning it off posts allowReversePairingWhenWindowClosed=false to /api/config.
+  toggleDefault.checked = false;
+  await toggleDefault.fire('change');
+  assert.ok(
+    pageDefault.asked.some((req) =>
+      req === 'POST /api/config {"allowReversePairingWhenWindowClosed":false}'),
+    `expected POST /api/config false, got ${JSON.stringify(pageDefault.asked)}`,
+  );
+
+  // Explicit false in /api/status -> seeds unchecked, toggling back on posts true.
+  const pageLocked = await settings({
+    answers: { 'GET /api/status': { allowReversePairingWhenWindowClosed: false } },
+  });
+  const toggleLocked = pageLocked.el('settings-allowReversePairingWhenWindowClosed');
+  assert.equal(toggleLocked.checked, false);
+  toggleLocked.checked = true;
+  await toggleLocked.fire('change');
+  assert.ok(
+    pageLocked.asked.some((req) =>
+      req === 'POST /api/config {"allowReversePairingWhenWindowClosed":true}'),
+    `expected POST /api/config true, got ${JSON.stringify(pageLocked.asked)}`,
+  );
+}
+
 await testReady();
 await testEveryReasonHasItsWords();
 await testOpenSystemSettings();
@@ -933,5 +963,6 @@ await testD95SettingsAndCapabilities();
 await testD95BlankingRollbackModalAndRestore();
 await testD95DashboardTelemetryAndRestore();
 await testD95AllSixLocalesAndCapabilitiesHydration();
+await testAllowReversePairingWhenWindowClosedToggle();
 
 console.log('test_web_screen_ui: ALL PASS');

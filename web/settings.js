@@ -3,7 +3,7 @@
   allowKeyboardControl: false, allowClipboardSync: false, allowRemoteSleep: false,
   discoverLocalGames: true, sessionMode: 'auto', onGameExit: 'desktop',
   gamestreamHost: false, gamestreamHttpPort: 47989, gamestreamAllowDoubleRefresh: true,
-  discoveryBroadcast: true,
+  discoveryBroadcast: true, allowReversePairingWhenWindowClosed: true,
   screenDisplayStrategy: 'auto', screenMatchClientMode: true, screenRefreshMultiplier: '2x',
   screenBlankPhysicalMonitors: false, screenHdrMode: 'auto', screenPhysicalDisplayId: '',
   screenSoundStrategy: 'auto',
@@ -336,6 +336,13 @@ function wireSettingsListenersOnce() {
       settingsSaveImmediateToggle(broadcast, 'discoveryBroadcast', 'discoveryBroadcastEnabled'));
   }
 
+  const allowAnytimePair = document.getElementById('settings-allowReversePairingWhenWindowClosed');
+  if (allowAnytimePair) {
+    allowAnytimePair.addEventListener('change', () =>
+      settingsSaveImmediateToggle(allowAnytimePair, 'allowReversePairingWhenWindowClosed',
+        'allowReversePairingWhenWindowClosed'));
+  }
+
   const audio = document.getElementById('settings-controllerAudio');
   if (audio) {
     audio.addEventListener('change', () => {
@@ -428,6 +435,8 @@ async function initSettings() {
     if (gsDblEl) gsDblEl.checked = settingsSavedConfig.gamestreamAllowDoubleRefresh;
     // Absent key (pre-1.6 server) defaults to on, matching the config default.
     settingsSavedConfig.discoveryBroadcast = d.discoveryBroadcastEnabled !== false;
+    settingsSavedConfig.allowReversePairingWhenWindowClosed =
+      d.allowReversePairingWhenWindowClosed !== false;
     // Same rule for a server that predates controller audio: absent is on.
     settingsSavedConfig.controllerAudio = d.controllerAudio !== false;
     SETTINGS_AUDIO_KEYS.forEach((k) => { settingsSavedConfig[k] = d[k] !== false; });
@@ -441,6 +450,11 @@ async function initSettings() {
     if (mouseEl) mouseEl.checked = settingsSavedConfig.allowMouseControl;
     const broadcastEl = document.getElementById('settings-discoveryBroadcast');
     if (broadcastEl) broadcastEl.checked = settingsSavedConfig.discoveryBroadcast;
+    const allowAnytimePairEl =
+      document.getElementById('settings-allowReversePairingWhenWindowClosed');
+    if (allowAnytimePairEl) {
+      allowAnytimePairEl.checked = settingsSavedConfig.allowReversePairingWhenWindowClosed;
+    }
     const audioEl = document.getElementById('settings-controllerAudio');
     if (audioEl) audioEl.checked = settingsSavedConfig.controllerAudio;
     SETTINGS_AUDIO_KEYS.forEach((k) => {
