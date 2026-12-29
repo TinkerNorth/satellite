@@ -9,8 +9,6 @@
   <script src="theme-init.js"></script>
   <link rel="stylesheet" href="dish-tokens.css">
   <link rel="stylesheet" href="style.css">
-  <!-- i18n shim must load first so t() is defined before other scripts run. -->
-  <script src="i18n.js"></script>
 </head>
 <body>
 
@@ -41,7 +39,7 @@
       <nav class="shell-tabs" role="tablist" data-i18n-attr="aria-label:shell.nav.label" aria-label="Satellite navigation">
         <button class="shell-tab" id="tab-dashboard" type="button" role="tab" aria-selected="true" aria-controls="view-dashboard" tabindex="0" data-route="/dashboard">
           <span data-i18n="shell.tab.dashboard">Dashboard</span>
-          <span class="badge pair-badge-pending" id="pair-badge" style="display:none" data-i18n-attr="title:pairreq.badge.title" title="Pending pairing requests">0</span>
+          <span class="badge pair-badge-pending" id="pair-badge" hidden data-i18n-attr="title:pairreq.badge.title" title="Pending pairing requests">0</span>
         </button>
         <button class="shell-tab" id="tab-settings" type="button" role="tab" aria-selected="false" aria-controls="view-settings" tabindex="-1" data-route="/settings">
           <span data-i18n="header.settings">Settings</span>
@@ -62,7 +60,7 @@
   </header>
 
   <template id="tpl-update-banner">
-    <div class="update-banner" style="display:none">
+    <div class="update-banner" hidden>
       <div class="update-banner-icon"><img src="img/icons/lightning_bolt.svg" alt="" class="emoji-icon"></div>
       <div class="update-banner-body">
         <div class="update-banner-title" aria-live="polite"></div>
@@ -79,11 +77,11 @@
     </div>
   </template>
 
-  <div class="modal-overlay" id="restart-modal" role="dialog" aria-modal="true" aria-labelledby="restart-modal-title" style="display:none">
+  <div class="modal-overlay" id="restart-modal" role="dialog" aria-modal="true" aria-labelledby="restart-modal-title" hidden>
     <div class="modal-card">
       <h2 class="section-title" id="restart-modal-title"><img src="img/icons/lightning_bolt.svg" alt="" class="emoji-icon"> <span data-i18n="modal.restart.title">Restart to Install</span></h2>
       <p class="modal-body" id="restart-modal-body" data-i18n="modal.restart.body-default">Satellite will close and install the update. It will reconnect automatically when the new version launches.</p>
-      <p class="modal-warning" id="restart-modal-warning" data-i18n="modal.restart.warning" style="display:none">Active connections will be dropped during the restart.</p>
+      <p class="modal-warning" id="restart-modal-warning" data-i18n="modal.restart.warning" hidden>Active connections will be dropped during the restart.</p>
       <div class="btn-row modal-actions">
         <button class="btn btn-undo" id="restart-modal-cancel" type="button" data-i18n="modal.restart.cancel">Cancel</button>
         <button class="btn btn-start" id="restart-modal-confirm" type="button" data-i18n="modal.restart.confirm">Restart &amp; Install</button>
@@ -91,11 +89,11 @@
     </div>
   </div>
 
-  <div class="modal-overlay" id="forget-device-modal" role="dialog" aria-modal="true" aria-labelledby="forget-modal-title" style="display:none">
+  <div class="modal-overlay" id="forget-device-modal" role="dialog" aria-modal="true" aria-labelledby="forget-modal-title" hidden>
     <div class="modal-card">
       <h2 class="section-title" id="forget-modal-title" data-i18n="modal.forget.title">Forget paired device</h2>
       <p class="modal-body" id="forget-modal-body"></p>
-      <p class="modal-warning" id="forget-modal-warning" data-i18n="modal.forget.warning" style="display:none">This device is connected right now. Forgetting it will immediately disconnect its active controllers.</p>
+      <p class="modal-warning" id="forget-modal-warning" data-i18n="modal.forget.warning" hidden>This device is connected right now. Forgetting it will immediately disconnect its active controllers.</p>
       <div class="btn-row modal-actions">
         <button class="btn btn-undo" id="forget-modal-cancel" type="button" data-i18n="modal.forget.cancel">Cancel</button>
         <button class="btn btn-danger" id="forget-modal-confirm" type="button" data-i18n="modal.forget.confirm">Forget device</button>
@@ -103,7 +101,7 @@
     </div>
   </div>
 
-  <div class="modal-overlay" id="leave-guard-modal" role="dialog" aria-modal="true" aria-labelledby="leave-modal-title" style="display:none">
+  <div class="modal-overlay" id="leave-guard-modal" role="dialog" aria-modal="true" aria-labelledby="leave-modal-title" hidden>
     <div class="modal-card">
       <h2 class="section-title" id="leave-modal-title" data-i18n="modal.leave.title">Leave without saving?</h2>
       <p class="modal-body" id="leave-modal-body" data-i18n="modal.leave.body">Changes to Satellite's settings haven't been saved yet.</p>
@@ -114,7 +112,7 @@
     </div>
   </div>
 
-  <div class="modal-overlay" id="blank-confirm-modal" role="dialog" aria-modal="true" aria-labelledby="blank-confirm-modal-title" style="display:none">
+  <div class="modal-overlay" id="blank-confirm-modal" role="dialog" aria-modal="true" aria-labelledby="blank-confirm-modal-title" hidden>
     <div class="modal-card">
       <h2 class="section-title" id="blank-confirm-modal-title" data-i18n="settings.screen.blank-physical.label">Blank physical monitors</h2>
       <p class="modal-body" id="blank-confirm-modal-body"></p>
@@ -127,7 +125,7 @@
 
   <main class="app-shell-main" id="app-shell-main" tabindex="-1">
 
-    <section class="view-offline-shell" id="view-offline" style="display:none">
+    <section class="view-offline-shell" id="view-offline" hidden>
       <div class="surface-card offline-card">
         <div class="offline-content">
           <div class="offline-icon"><img src="img/icons/satellite-master.svg" alt="Satellite" class="brand-icon brand-icon-lg"></div>
@@ -141,7 +139,7 @@
       </div>
     </section>
 
-    <section class="shell-view view-wide" id="view-dashboard" role="tabpanel" aria-labelledby="tab-dashboard" style="display:none">
+    <section class="shell-view view-wide" id="view-dashboard" role="tabpanel" aria-labelledby="tab-dashboard" hidden>
       <h1 class="sr-only" data-i18n="shell.tab.dashboard">Dashboard</h1>
       <div class="attention-stack">
         <div id="dashboard-sse-reconnect" class="sse-reconnect-bar" hidden></div>
@@ -154,7 +152,7 @@
           <button class="dash-notice-close" id="dash-notice-close" type="button" data-i18n-attr="aria-label:connections.notice.dismiss" aria-label="Dismiss">&times;</button>
         </div>
 
-        <div class="driver-banner" id="driver-banner" style="display:none" role="status">
+        <div class="driver-banner" id="driver-banner" hidden role="status">
           <div class="driver-banner-icon"><img src="img/icons/gamepad.svg" alt="" class="emoji-icon"></div>
           <div class="driver-banner-body">
             <div class="driver-banner-title" id="driver-banner-title"></div>
@@ -174,7 +172,7 @@
           </div>
         </div>
 
-        <div class="backend-guide" id="backend-guide" style="display:none">
+        <div class="backend-guide" id="backend-guide" hidden>
           <h3 class="guide-title" id="backend-guide-title"></h3>
           <p class="backend-guide-body" id="backend-guide-body"></p>
           <ol class="guide-steps" id="backend-guide-steps"></ol>
@@ -260,7 +258,7 @@
         </div>
 
         <div class="dashboard-rail">
-          <section class="surface-card surface-card-warning dashboard-section-requests" id="pair-request-section" style="display:none">
+          <section class="surface-card surface-card-warning dashboard-section-requests" id="pair-request-section" hidden>
             <h2 class="section-title"><span data-i18n="pairreq.section.title">Pairing Requests</span></h2>
             <p class="hint" data-i18n="pairreq.hint">Accept only if the PIN matches the one shown on the device.</p>
             <div id="pair-request-list" class="device-list"></div>
@@ -313,11 +311,11 @@
                 <span data-i18n="dashboard.host.title">PC status</span>
               </h2>
             </div>
-            <a href="/debug" class="driver-summary-chip" id="driver-summary-chip" data-nav="/debug" style="display:none">
+            <a href="/debug" class="driver-summary-chip" id="driver-summary-chip" data-nav="/debug" hidden>
               <span class="backend-dot backend-ok" id="driver-summary-dot" aria-hidden="true"></span>
               <span class="driver-summary-text" id="driver-summary-text" data-i18n="dashboard.host.drivers-ready">Drivers ready</span>
             </a>
-            <div class="stat host-lan-row" id="host-lan-row" style="display:none">
+            <div class="stat host-lan-row" id="host-lan-row" hidden>
               <span class="label" data-i18n="dashboard.host.lan-address">LAN address</span>
               <span class="value host-lan-value">
                 <span id="host-lan-address">-</span>
@@ -333,7 +331,7 @@
       </div>
     </section>
 
-    <section class="shell-view view-reading" id="view-settings" role="tabpanel" aria-labelledby="tab-settings" style="display:none">
+    <section class="shell-view view-reading" id="view-settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
       <h1 class="sr-only" data-i18n="header.settings">Settings</h1>
       <div class="settings-stack">
         <!-- 1. Appearance -->
@@ -666,7 +664,7 @@
             <label for="settings-autoInstall" data-i18n="settings.updates.auto-install">Install &amp; restart automatically</label>
             <label class="switch"><input type="checkbox" id="settings-autoInstall"><span class="slider"></span></label>
           </div>
-          <p class="hint" id="settings-update-managed" style="display:none" data-i18n="settings.updates.managed-externally">Your package manager installs updates for this build. Satellite still checks for new versions and shows you the command to run.</p>
+          <p class="hint" id="settings-update-managed" hidden data-i18n="settings.updates.managed-externally">Your package manager installs updates for this build. Satellite still checks for new versions and shows you the command to run.</p>
 
           <div class="btn-row">
             <button class="btn btn-save" id="settings-btnCheck" type="button" data-i18n="settings.updates.check">Check for Updates</button>
@@ -711,7 +709,7 @@
       </div>
     </section>
 
-    <section class="shell-view view-wide" id="view-debug" role="tabpanel" aria-labelledby="tab-debug" style="display:none">
+    <section class="shell-view view-wide" id="view-debug" role="tabpanel" aria-labelledby="tab-debug" hidden>
       <h1 class="sr-only" data-i18n="header.debug">Debug</h1>
       <div class="debug-stack">
         <div class="debug-top-grid">
@@ -763,7 +761,7 @@
       </div>
     </section>
 
-    <section class="shell-view view-wide" id="view-diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" style="display:none">
+    <section class="shell-view view-wide" id="view-diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" hidden>
       <h1 class="sr-only" data-i18n="shell.tab.diagnostics">Diagnostics</h1>
       <div class="diagnostics-stack">
         <section class="surface-card">
@@ -856,7 +854,7 @@
       </div>
     </section>
 
-    <section class="shell-view view-reading" id="view-donate" style="display:none">
+    <section class="shell-view view-reading" id="view-donate" hidden>
       <div class="support-stack">
         <div class="support-back-row">
           <a href="/dashboard" class="btn-link" id="support-back-dashboard" data-nav="/dashboard" data-i18n="donate.back-dashboard">← Back to Dashboard</a>
@@ -865,7 +863,7 @@
           <span class="donate-heart" aria-hidden="true"><span class="donate-heart-img icon-heart-mask"></span></span>
           <span class="donate-eyebrow" data-i18n="donate.eyebrow">Support the project</span>
           <h1 class="donate-headline" data-i18n="donate.h1">Dish and Satellite run on coffee and goodwill.</h1>
-          <p class="donate-lead" data-i18n-html="donate.lead">Satellite, Dish, and every Dish client are <strong>free, open source, ad-free, and analytics-free</strong>. No paywalled features, no upsells, and no plans for any of that. Community support is what keeps them true.</p>
+          <p class="donate-lead" data-i18n-rich="donate.lead">Satellite, Dish, and every Dish client are <strong>free, open source, ad-free, and analytics-free</strong>. No paywalled features, no upsells, and no plans for any of that. Community support is what keeps them true.</p>
           <p class="donate-cta-row">
             <a class="btn btn-donate" href="https://github.com/sponsors/TinkerNorth" rel="noopener noreferrer" target="_blank">
               <span class="emoji-icon icon-heart-mask" aria-hidden="true"></span> <span data-i18n="donate.cta-recommended">Sponsor on GitHub Sponsors (recommended)</span>
@@ -918,11 +916,11 @@
         <section class="surface-card">
           <h2 class="section-title" data-i18n="donate.why.title">What your support actually pays for</h2>
           <ul class="donate-list">
-            <li data-i18n-html="donate.why.hosting"><strong>Hosting.</strong> dish.tinkernorth.com, tinkernorth.com, and release mirrors.</li>
-            <li data-i18n-html="donate.why.signing"><strong>Code signing and developer programs.</strong> Renewing Windows Authenticode signing and the Apple Developer Program membership for Dish on iOS, iPadOS, and macOS.</li>
-            <li data-i18n-html="donate.why.play"><strong>Google Play developer fee.</strong> Plus the time required to keep the Play listing compliant with every new policy round.</li>
-            <li data-i18n-html="donate.why.hardware"><strong>Hardware testing.</strong> Phones across Android and iOS, gaming PCs across Windows, Linux, and macOS, and the controllers we benchmark against.</li>
-            <li data-i18n-html="donate.why.time"><strong>Time.</strong> Honest answer: most of it. This is a nights-and-weekends project. Sponsorships let me say "yes" to working on it instead of taking on extra consulting.</li>
+            <li data-i18n-rich="donate.why.hosting"><strong>Hosting.</strong> dish.tinkernorth.com, tinkernorth.com, and release mirrors.</li>
+            <li data-i18n-rich="donate.why.signing"><strong>Code signing and developer programs.</strong> Renewing Windows Authenticode signing and the Apple Developer Program membership for Dish on iOS, iPadOS, and macOS.</li>
+            <li data-i18n-rich="donate.why.play"><strong>Google Play developer fee.</strong> Plus the time required to keep the Play listing compliant with every new policy round.</li>
+            <li data-i18n-rich="donate.why.hardware"><strong>Hardware testing.</strong> Phones across Android and iOS, gaming PCs across Windows, Linux, and macOS, and the controllers we benchmark against.</li>
+            <li data-i18n-rich="donate.why.time"><strong>Time.</strong> Honest answer: most of it. This is a nights-and-weekends project. Sponsorships let me say "yes" to working on it instead of taking on extra consulting.</li>
           </ul>
         </section>
 
@@ -955,10 +953,10 @@
         <section class="surface-card">
           <h2 class="section-title" data-i18n="donate.other.title">Other ways to help</h2>
           <ul class="donate-list">
-            <li data-i18n-html="donate.other.star"><strong>Star</strong> the Dish repos on GitHub: <a href="https://github.com/TinkerNorth/satellite" rel="noopener noreferrer" target="_blank">satellite</a>, <a href="https://github.com/TinkerNorth/dish-android" rel="noopener noreferrer" target="_blank">dish-android</a>, <a href="https://github.com/TinkerNorth/dish-ios" rel="noopener noreferrer" target="_blank">dish-ios</a>, <a href="https://github.com/TinkerNorth/dish-mac" rel="noopener noreferrer" target="_blank">dish-mac</a>, <a href="https://github.com/TinkerNorth/dish-windows" rel="noopener noreferrer" target="_blank">dish-windows</a>, <a href="https://github.com/TinkerNorth/dish-linux" rel="noopener noreferrer" target="_blank">dish-linux</a>, and <a href="https://github.com/TinkerNorth/dish-chromecast" rel="noopener noreferrer" target="_blank">dish-chromecast</a>. It genuinely moves the needle for discovery.</li>
-            <li data-i18n-html="donate.other.bugs"><strong>File good bug reports.</strong> A reproducible issue is worth ten "doesn't work" threads.</li>
-            <li data-i18n-html="donate.other.tell"><strong>Tell a friend.</strong> A single post or short video is worth a lot.</li>
-            <li data-i18n-html="donate.other.contribute"><strong>Contribute.</strong> Pull requests are welcome on every repo. See CONTRIBUTING.md. Translations are especially easy to land.</li>
+            <li data-i18n-rich="donate.other.star"><strong>Star</strong> the Dish repos on GitHub: <a href="https://github.com/TinkerNorth/satellite" rel="noopener noreferrer" target="_blank">satellite</a>, <a href="https://github.com/TinkerNorth/dish-android" rel="noopener noreferrer" target="_blank">dish-android</a>, <a href="https://github.com/TinkerNorth/dish-ios" rel="noopener noreferrer" target="_blank">dish-ios</a>, <a href="https://github.com/TinkerNorth/dish-mac" rel="noopener noreferrer" target="_blank">dish-mac</a>, <a href="https://github.com/TinkerNorth/dish-windows" rel="noopener noreferrer" target="_blank">dish-windows</a>, <a href="https://github.com/TinkerNorth/dish-linux" rel="noopener noreferrer" target="_blank">dish-linux</a>, and <a href="https://github.com/TinkerNorth/dish-chromecast" rel="noopener noreferrer" target="_blank">dish-chromecast</a>. It genuinely moves the needle for discovery.</li>
+            <li data-i18n-rich="donate.other.bugs"><strong>File good bug reports.</strong> A reproducible issue is worth ten "doesn't work" threads.</li>
+            <li data-i18n-rich="donate.other.tell"><strong>Tell a friend.</strong> A single post or short video is worth a lot.</li>
+            <li data-i18n-rich="donate.other.contribute"><strong>Contribute.</strong> Pull requests are welcome on every repo. See CONTRIBUTING.md. Translations are especially easy to land.</li>
           </ul>
           <p class="donate-thanks" data-i18n="donate.thanks">Thank you. Every dollar, every star, every shared link. They all add up. ~Emir</p>
         </section>
@@ -967,15 +965,6 @@
 
   </main>
 
-  <script src="common.js"></script>
-  <script src="loaders.js"></script>
-  <script src="updates.js"></script>
-  <script src="dashboard.js"></script>
-  <script src="screen.js"></script>
-  <script src="settings.js"></script>
-  <script src="debug.js"></script>
-  <script src="diagnostics.js"></script>
-  <script src="logs.js"></script>
-  <script src="donate.js"></script>
+  <script type="module" src="app.js"></script>
 </body>
 </html>

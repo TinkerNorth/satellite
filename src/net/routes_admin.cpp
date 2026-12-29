@@ -78,7 +78,7 @@ using Response = httplib::Response;
 static constexpr const char* CACHE_CONTROL = "Cache-Control";
 static constexpr const char* NO_CACHE = "no-cache";
 static constexpr const char* ADMIN_CSP =
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "default-src 'self'; script-src 'self'; style-src 'self'; "
     "img-src 'self' data:; font-src 'self'; connect-src 'self'; "
     "object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
 
@@ -1138,6 +1138,7 @@ void registerAdminRoutes(httplib::Server& server, const RouteServices& services,
         {"Content-Security-Policy", ADMIN_CSP},
     });
     server.set_pre_routing_handler(guardOrigin);
+    server.set_file_extension_and_mimetype_mapping("js", "application/javascript; charset=utf-8");
     server.set_mount_point("/", g_webDir, httplib::Headers{{CACHE_CONTROL, NO_CACHE}});
     server.Get("/", redirectToDashboard);
     server.Get("/dashboard", serveIndex);

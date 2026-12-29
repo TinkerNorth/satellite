@@ -21,11 +21,15 @@ struct SnapshotReader {
 };
 
 static constexpr SnapshotReader SNAPSHOT_READERS[] = {
-    {"updates.js", "s"},
-    {"dashboard.js", "upd"},
+    {"js/state/updates_model.js", "s"},
+    {"js/views/updates_view.js", "s"},
+    {"js/state/dashboard_model.js", "upd"},
 };
 
-static constexpr const char* STRING_KEY_READER = "updates.js";
+static constexpr const char* STRING_KEY_READERS[] = {
+    "js/state/updates_model.js",
+    "js/views/updates_view.js",
+};
 static constexpr const char* SOURCE_LOCALE = "en";
 
 static std::string webPath(const std::string& relative) {
@@ -70,13 +74,17 @@ static std::set<std::string> releaseFieldsRead(const SnapshotReader& reader) {
 }
 
 static std::set<std::string> stringKeysAskedFor() {
-    const std::string source = readFileAll(webPath(STRING_KEY_READER));
+    std::set<std::string> keys;
     const std::regex pattern("\\bt\\('([^']+)'");
-    return distinct(firstGroups(source, pattern));
+    for (const char* file : STRING_KEY_READERS) {
+        const std::string source = readFileAll(webPath(file));
+        for (const std::string& key : firstGroups(source, pattern)) keys.insert(key);
+    }
+    return keys;
 }
 
 static std::vector<std::string> shippedLocales() {
-    const std::string i18n = readFileAll(webPath("i18n.js"));
+    const std::string i18n = readFileAll(webPath("js/client/i18n.js"));
     const std::regex listPattern("SHIPPED_LOCALES\\s*=\\s*\\[([^\\]]*)\\]");
     std::smatch list;
     if (!std::regex_search(i18n, list, listPattern)) return {};
@@ -206,7 +214,7 @@ static void test_translations_keep_the_placeholders() {
 // the server says has one.
 static void test_touchpad_surface_types_are_wire_names() {
     TEST("dashboard touchpad-surface set names every touchpad type by its wire name");
-    const std::string source = readFileAll(webPath("dashboard.js"));
+    const std::string source = readFileAll(webPath("js/state/dashboard_model.js"));
     const std::regex pattern("TOUCHPAD_SURFACE_TYPES\\s*=\\s*new Set\\(\\[([^\\]]*)\\]");
     std::smatch list;
     EXPECT(std::regex_search(source, list, pattern));
@@ -223,8 +231,9 @@ static void test_touchpad_surface_types_are_wire_names() {
 // The dashboard's controllerStateLabel: the state names it has a case for, and
 // the string keys it asks for.
 static std::string controllerStateLabelBody() {
-    const std::string source = readFileAll(webPath("dashboard.js"));
-    const std::regex pattern("function controllerStateLabel\\(key\\) \\{([\\s\\S]*?)\\n\\}");
+    const std::string source = readFileAll(webPath("js/state/dashboard_model.js"));
+    const std::regex pattern(
+        "(?:export )?function controllerStateLabel\\(key\\) \\{([\\s\\S]*?)\\n\\}");
     std::smatch body;
     return std::regex_search(source, body, pattern) ? body[1].str() : std::string();
 }
@@ -312,8 +321,9 @@ static std::set<std::string> hostPartsWritten() {
 }
 
 static std::string controllerNoteLabelBody() {
-    const std::string source = readFileAll(webPath("dashboard.js"));
-    const std::regex pattern("function controllerNoteLabel\\(part\\) \\{([\\s\\S]*?)\\n\\}");
+    const std::string source = readFileAll(webPath("js/state/dashboard_model.js"));
+    const std::regex pattern(
+        "(?:export )?function controllerNoteLabel\\(part\\) \\{([\\s\\S]*?)\\n\\}");
     std::smatch body;
     return std::regex_search(source, body, pattern) ? body[1].str() : std::string();
 }
