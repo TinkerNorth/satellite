@@ -366,7 +366,6 @@ set(SATELLITE_WIN_PICTURE_SOURCES
     src/platform/windows/screen/amf_encoder.cpp
     src/platform/windows/screen/vpl_encoder.cpp
     src/platform/windows/screen/mft_encoder.cpp
-    src/platform/windows/screen/windows_picture_port.cpp
 )
 
 function(satellite_link_win_picture name)

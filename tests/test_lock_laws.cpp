@@ -35,7 +35,10 @@
 #include "hidmaestro_version_fixture.h"
 #include "hidmaestro_wire.h"
 #include "platform/windows/screen/wasapi_sound.h"
-#include "platform/windows/screen/windows_picture_port.h"
+#include "platform/windows/screen/win_display_capture_hub.h"
+#include "platform/windows/screen/win_display_probe.h"
+#include "platform/windows/screen/win_encode_pipeline.h"
+#include "platform/windows/screen/win_picture_support_adapter.h"
 #include "tray_icon.h"
 #include "vigem_adapter.h"
 #else
@@ -2538,19 +2541,33 @@ void runTheWindowsScreenPorts() {
         void onSoundFailed(int64_t) noexcept override {}
     };
 
-    TEST("windows picture law: WindowsPicturePort probes and runs without locking ScreenPicture");
+    TEST("windows picture law: unified WinPictureSupportAdapter + WinDisplayCaptureHub + "
+         "WinEncodePipeline probe and run without locking ScreenPicture");
     NullPictureSink picSink;
-    WindowsPicturePort picture;
-    picture.setChangeCallback([] {});
-    (void)picture.support();
-    PictureStart picStart;
-    picStart.video.codec = VideoCodec::H264;
-    picStart.video.width = 640;
-    picStart.video.height = 360;
-    picStart.video.fps = 30;
-    if (picture.start(picStart, picSink).started) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
-        picture.stop();
+    WinPictureSupportAdapter supportAdapter(nullptr, nullptr);
+    supportAdapter.setChangeCallback([] {});
+    (void)supportAdapter.support();
+    (void)probeWindowsEncodeAdapters();
+
+    WinDisplayCaptureHub hub;
+    DisplayCaptureHubStart hubSpec;
+    hubSpec.sourceId = "primary";
+    hubSpec.cursorChannel = true;
+    std::string hubErr;
+    if (hub.start(hubSpec, hubErr)) {
+        WinEncodePipeline pipe;
+        EncodePipelineStart pipeSpec;
+        pipeSpec.video.codec = VideoCodec::H264;
+        pipeSpec.video.width = 640U;
+        pipeSpec.video.height = 360U;
+        pipeSpec.video.fps = 30U;
+        pipeSpec.video.cursorChannel = true;
+        std::string pipeErr;
+        if (pipe.start(hub, pipeSpec, picSink, pipeErr)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            pipe.stop();
+        }
+        hub.stop();
     }
 
     TEST("windows sound law: WasapiSoundPort probes and runs without locking AudioWorker");

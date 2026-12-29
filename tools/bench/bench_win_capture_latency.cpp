@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// Opt-in Windows GPU capture-to-encode latency A/B benchmark (M4 Gate Section 5.2).
-// Compares legacy WindowsPicturePort vs unified WinDisplayCaptureHub + WinEncodePipeline
-// on identical local GPU hardware.
+// Opt-in Windows GPU capture-to-encode latency benchmark for the unified
+// WinDisplayCaptureHub + WinEncodePipeline architecture (Section 5.2 fast path).
 // Measures BOTH:
 //   1. Fresh-frame E2E capture->convert->encode latency (t_onPicture - pic.capturedAt,
 //      strictly on fresh DXGI frames where pic.capturedAt advances!).
 //   2. Steady-state GPU encode time (pic.encodeUs) across all encoded frames.
-// Pass criterion: p50 delta <= +0.30 ms AND p99 delta <= +0.50 ms.
 
 #ifdef _WIN32
 
@@ -14,9 +12,6 @@
 #include "platform/windows/screen/win_display_capture_hub.h"
 #include "platform/windows/screen/win_display_probe.h"
 #include "platform/windows/screen/win_encode_pipeline.h"
-#ifndef SATELLITE_BENCH_UNIFIED_ONLY
-#include "platform/windows/screen/windows_picture_port.h"
-#endif
 
 #include <mmsystem.h>
 
@@ -222,31 +217,6 @@ bool runUnifiedBench(const VideoParams& video, uint64_t bps, size_t warmup, size
     return ok;
 }
 
-#ifndef SATELLITE_BENCH_UNIFIED_ONLY
-bool runLegacyBench(const VideoParams& video, uint64_t bps, size_t warmup, size_t frames,
-                    BenchStats& out) {
-    WindowsPicturePort port;
-    BenchSink sink(warmup, frames, bps, video.fps);
-    PictureStart start;
-    start.video = video;
-    start.bitsPerSecond = bps;
-    start.maxFrameBytes = STREAM_MAX_FRAME_BYTES;
-    start.displayStrategy = DisplayStrategy::PhysicalMirror;
-    start.hdrMode = video.hdr10 ? HdrMode::Auto : HdrMode::Sdr;
-    start.cursorChannel = true;
-    sink.setWakeFn([&] { port.orderChanged(); });
-    const PictureStartResult res = port.start(start, sink);
-    if (!res.started) {
-        std::cerr << "Legacy WindowsPicturePort start failed: " << res.detail << "\n";
-        return false;
-    }
-    const bool ok = sink.waitDone(video.fps, std::chrono::seconds(20));
-    port.stop();
-    out = sink.compute();
-    return ok;
-}
-#endif
-
 } // namespace
 
 int main(int argc, char** argv) {
@@ -290,33 +260,7 @@ int main(int argc, char** argv) {
         BenchStats unified{};
         const bool uOk = runUnifiedBench(p.video, p.bps, warmup, frames, unified);
         printStats("Unified (Hub+Pipe)", unified);
-#ifndef SATELLITE_BENCH_UNIFIED_ONLY
-        BenchStats legacy{};
-        const bool lOk = runLegacyBench(p.video, p.bps, warmup, frames, legacy);
-        printStats("Legacy (WinPicPort)", legacy);
-        if (uOk && lOk) {
-            const double encDp50 = unified.encP50Ms - legacy.encP50Ms;
-            const double encDp99 = unified.encP99Ms - legacy.encP99Ms;
-            std::cout << std::fixed << std::setprecision(3) << "  Encode Delta (Unified - Legacy): "
-                      << "p50=" << (encDp50 >= 0.0 ? "+" : "") << encDp50
-                      << " ms (gate <= +0.300 ms), p99=" << (encDp99 >= 0.0 ? "+" : "") << encDp99
-                      << " ms (gate <= +0.500 ms)\n";
-            if (unified.freshSamples >= 5U && legacy.freshSamples >= 5U) {
-                const double freshDp50 = unified.freshP50Ms - legacy.freshP50Ms;
-                const double freshDp99 = unified.freshP99Ms - legacy.freshP99Ms;
-                std::cout << "  Fresh E2E Delta (Unified - Legacy): p50="
-                          << (freshDp50 >= 0.0 ? "+" : "") << freshDp50
-                          << " ms (gate <= +0.300 ms), p99=" << (freshDp99 >= 0.0 ? "+" : "")
-                          << freshDp99 << " ms (gate <= +0.500 ms)\n";
-                if (freshDp50 > 0.30 || freshDp99 > 0.50) { allPass = false; }
-            }
-            if (encDp50 > 0.30 || encDp99 > 0.50) { allPass = false; }
-        } else {
-            allPass = false;
-        }
-#else
         if (!uOk) allPass = false;
-#endif
     }
     std::cout << "\nGate verdict: " << (allPass ? "PASS" : "FAIL") << "\n";
     return allPass ? 0 : 1;
