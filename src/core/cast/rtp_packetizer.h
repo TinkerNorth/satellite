@@ -108,6 +108,19 @@ class H264RtpPacketizer {
 
 class OpusRtpPacketizer {
   public:
+    // RFC 6716 CELT Fullband stereo single-frame silence matching negotiated ptime
+    // (5 ms = 0xEC, 10 ms = 0xF4, 20 ms = 0xFC) and 60 ms mute fade-out packet count.
+    static constexpr std::array<uint8_t, 3> silenceFrameForPtime(uint32_t ptimeMs) noexcept {
+        if (ptimeMs <= 5U) return {0xECU, 0xFFU, 0xFEU};
+        if (ptimeMs <= 10U) return {0xF4U, 0xFFU, 0xFEU};
+        return {0xFCU, 0xFFU, 0xFEU};
+    }
+
+    static constexpr uint8_t silenceTailCountForPtime(uint32_t ptimeMs) noexcept {
+        const uint32_t step = ptimeMs <= 5U ? 5U : (ptimeMs <= 10U ? 10U : 20U);
+        return static_cast<uint8_t>((60U + step - 1U) / step);
+    }
+
     struct Config {
         uint8_t payloadType = 111;
         uint32_t ssrc = 0;

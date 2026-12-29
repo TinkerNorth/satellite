@@ -178,8 +178,9 @@ void showTrayMenu(HWND hwnd) {
     appendPairRequestItems(menu);
     AppendMenuW(menu, MF_STRING, IDM_OPEN_UI, L"Open Dashboard");
     const std::shared_ptr<const Config> cfg = g_configStore->current();
-    const UINT mouseFlags = MF_STRING | (cfg->allowMouseControl ? MF_CHECKED : MF_UNCHECKED);
-    AppendMenuW(menu, mouseFlags, IDM_ALLOW_MOUSE_CONTROL, L"Allow mouse control");
+    const bool allowKm = cfg->allowMouseControl || cfg->allowKeyboardControl;
+    const UINT mouseFlags = MF_STRING | (allowKm ? MF_CHECKED : MF_UNCHECKED);
+    AppendMenuW(menu, mouseFlags, IDM_ALLOW_MOUSE_CONTROL, L"Allow keyboard and mouse control");
     satellite::tray::appendScreenSwitch(menu, screen.switchLabel(), screen.switchWorks(),
                                         screen.switchOn());
     const UINT autoStartFlags = MF_STRING | (cfg->autoStart ? MF_CHECKED : MF_UNCHECKED);
@@ -433,12 +434,15 @@ static void onMenuCommand(HWND hwnd, UINT cmd) {
         break;
     case IDM_ALLOW_MOUSE_CONTROL: {
         const std::shared_ptr<const Config> next = g_configStore->update([](Config& cfg) {
-            cfg.allowMouseControl = !cfg.allowMouseControl;
+            const bool nextVal = !(cfg.allowMouseControl || cfg.allowKeyboardControl);
+            cfg.allowMouseControl = nextVal;
+            cfg.allowKeyboardControl = nextVal;
             return true;
         });
         trayServices(hwnd).sessions.notifyMousePolicyChanged();
+        trayServices(hwnd).sessions.setAllowKeyboardControl(next->allowKeyboardControl);
         logMsg(LogLevel::INFO, "tray",
-               std::string("Allow mouse control set to ") +
+               std::string("Allow keyboard and mouse control set to ") +
                    (next->allowMouseControl ? "on" : "off"));
         break;
     }

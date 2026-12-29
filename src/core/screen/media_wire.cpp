@@ -83,6 +83,8 @@ const char* endReasonName(EndReason reason) noexcept {
         return "restarted";
     case EndReason::ViewerFailed:
         return "viewerFailed";
+    case EndReason::AdminStopped:
+        return "adminStopped";
     }
     return "";
 }

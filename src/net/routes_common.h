@@ -20,8 +20,8 @@ namespace satellite {
 class ControllerDbService;
 }
 
-// The one content type every API route answers with.
-inline constexpr const char* JSON_MIME = "application/json";
+// The one content type every API route answers with (LIVE-SAT-9: explicit UTF-8).
+inline constexpr const char* JSON_MIME = "application/json; charset=utf-8";
 
 void replyJson(httplib::Response& res, const std::string& body);
 

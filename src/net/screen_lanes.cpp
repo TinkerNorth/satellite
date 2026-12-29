@@ -247,6 +247,22 @@ void ScreenLanes::setCastSound(bool on) noexcept {
     if (OwnedCast* owned = firstOwnedCast()) setCastSound(owned->lane->id, on);
 }
 
+void ScreenLanes::setCastRateTuning(uint64_t id, uint64_t userCapBps,
+                                    PacingMode pacingMode) noexcept {
+    OwnedCast* owned = ownedCastOf(id);
+    if (owned == nullptr) return;
+    owned->lane->rateTuningPacked.store(LanePicture::packRateTuning(userCapBps, pacingMode),
+                                        std::memory_order_release);
+    owned->lane->tuningGen.fetch_add(1U, std::memory_order_release);
+    senderWake_.notify();
+}
+
+void ScreenLanes::setCastRateTuning(uint64_t userCapBps, PacingMode pacingMode) noexcept {
+    if (OwnedCast* owned = firstOwnedCast()) {
+        setCastRateTuning(owned->lane->id, userCapBps, pacingMode);
+    }
+}
+
 void ScreenLanes::updateCastMetrics(uint64_t id, uint32_t decodeUs, uint32_t bufferUs,
                                     uint32_t fpsMilli, uint64_t framesDropped) noexcept {
     OwnedCast* owned = ownedCastOf(id);

@@ -33,8 +33,8 @@ namespace {
 // ignored by the OS; per-destination marking goes through qWAVE instead.
 constexpr int TOS_VIDEO = 0x88;
 #endif
-// What a stream has room for until its rate says otherwise.
-constexpr size_t FIRST_SEND_BUFFER_BYTES = size_t{128} * 1024;
+// LIVE-SAT-7: 2 MiB initial SO_SNDBUF prevents 4K IDR burst datagramsNotSent drops.
+constexpr size_t FIRST_SEND_BUFFER_BYTES = size_t{2} * 1024 * 1024;
 constexpr int RECEIVE_BUFFER_BYTES = 1024 * 1024;
 
 constexpr uint32_t ERRORS_BEFORE_BACK_OFF = 16;

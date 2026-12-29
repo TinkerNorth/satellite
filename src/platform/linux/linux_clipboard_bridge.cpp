@@ -4,6 +4,7 @@
 
 #include "platform/linux/linux_clipboard_bridge.h"
 
+#include <cerrno>
 #include <csignal>
 #include <cstdlib>
 #include <fcntl.h>
@@ -58,8 +59,10 @@ bool pipeTextToCommand(const char* argv0, const char* const* argv, const std::st
     // the signal handler from a worker thread (races with sockets/httplib).
     static std::once_flag s_sigpipeOnce;
     std::call_once(s_sigpipeOnce, []() {
-        if (std::signal(SIGPIPE, SIG_IGN) == SIG_ERR) { /* best-effort */
-        }
+        struct sigaction sa{};
+        sa.sa_handler = SIG_IGN;
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(SIGPIPE, &sa, nullptr) != 0) { errno = 0; }
     });
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(SUBPROCESS_TIMEOUT_MS);
@@ -67,7 +70,7 @@ bool pipeTextToCommand(const char* argv0, const char* const* argv, const std::st
     while (written < utf8.size()) {
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) break;
-        const int remMs = static_cast<int>(
+        const auto remMs = static_cast<int>(
             std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
         pollfd pfd{};
         pfd.fd = pipefd[1];

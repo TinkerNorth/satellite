@@ -8,9 +8,8 @@ namespace {
 StrategyReason evaluateWindowsInDriverReason(const DisplayStrategyProbe& probe) noexcept {
     if (probe.windowsBuild < WIN11_22H2_BUILD) return StrategyReason::VDisplayOsTooOld;
     if (!probe.satelliteVddInstalled) return StrategyReason::VDisplayNotInstalled;
-    if (!probe.satelliteVddHealthy || !probe.satelliteVddInDriverEncode) {
-        return StrategyReason::VDisplayDriverError;
-    }
+    if (!probe.satelliteVddHealthy) return StrategyReason::VDisplayDriverError;
+    if (!probe.satelliteVddInDriverEncode) return StrategyReason::NotSupported;
     return StrategyReason::None;
 }
 
@@ -179,8 +178,32 @@ const char* driverVersionStateName(DriverVersionState state) noexcept {
         return "outdated";
     case DriverVersionState::Newer:
         return "newer";
+    case DriverVersionState::NotInstalled:
+        return "notInstalled";
+    case DriverVersionState::Unhealthy:
+        return "unhealthy";
     }
     return "unknown";
+}
+
+const char* separateScreenReasonName(SeparateScreenReason reason) noexcept {
+    switch (reason) {
+    case SeparateScreenReason::None:
+        return "";
+    case SeparateScreenReason::DriverNotInstalled:
+        return "driver_not_installed";
+    case SeparateScreenReason::DriverOutdated:
+        return "driver_outdated";
+    case SeparateScreenReason::DriverUnhealthy:
+        return "driver_unhealthy";
+    case SeparateScreenReason::LimitReached:
+        return "limit_reached";
+    case SeparateScreenReason::OsUnsupported:
+        return "os_unsupported";
+    case SeparateScreenReason::SingleDisplayOnly:
+        return "single_display_only";
+    }
+    return "";
 }
 
 const char* strategyReasonName(StrategyReason reason) noexcept {
@@ -205,6 +228,8 @@ const char* strategyReasonName(StrategyReason reason) noexcept {
         return "soundVirtualUnavailable";
     case StrategyReason::SoundUnavailable:
         return "soundUnavailable";
+    case StrategyReason::NotSupported:
+        return "notSupported";
     }
     return "";
 }

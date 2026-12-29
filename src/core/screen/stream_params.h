@@ -142,7 +142,8 @@ struct ViewerDescriptor {
     uint32_t displayWidth = 0;
     uint32_t displayHeight = 0;
     uint32_t displayRefreshHz = 0;
-    uint8_t maxAudioChannels = 0; // 0: it plays no sound the host can make
+    uint8_t maxAudioChannels = 0;       // 0: it plays no sound the host can make
+    uint8_t preferredAudioChannels = 0; // 0: unset (use maxAudioChannels on Auto)
     bool runsAes256Gcm = false;
     ViewerLink link = ViewerLink::Wifi;
     // Additive D-95 viewer hints (default false for pre-D-95 Protocol 6 clients).
@@ -151,6 +152,8 @@ struct ViewerDescriptor {
     bool cursor = false;
     // Additive D-103 hint: client handles live mid-stream codec/chroma switches on same streamId.
     bool liveCodecSwitch = false;
+    // Additive Round-3 hint: client handles live in-band audio channel switches on same streamId.
+    bool liveAudioSwitch = false;
     bool operator==(const ViewerDescriptor&) const = default;
 };
 

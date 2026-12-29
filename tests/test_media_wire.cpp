@@ -147,7 +147,8 @@ void testIdleEnd() {
                                       "sessionClosed",
                                       "shutdown",
                                       "restarted",
-                                      "viewerFailed"};
+                                      "viewerFailed",
+                                      "adminStopped"};
     for (size_t i = 0; i < std::size(names); i++) {
         EXPECT_EQ(std::string_view(endReasonName(static_cast<EndReason>(i))), names[i]);
     }

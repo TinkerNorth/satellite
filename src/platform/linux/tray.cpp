@@ -50,6 +50,10 @@ static GtkWidget* g_statusItem = nullptr;
 // What a device shows and what one plays, optional display restore, and the item that ends both;
 // hidden while nothing is.
 static std::array<GtkWidget*, 2> g_screenRows{};
+static GtkWidget* g_activeStreamsItem = nullptr;
+static GtkWidget* g_castRootItem = nullptr;
+static GtkWidget* g_toggleCastOverlayItem = nullptr;
+static std::vector<std::string> g_lastCastSig;
 static GtkWidget* g_restoreDisplaysItem = nullptr;
 static GtkWidget* g_stopScreenItem = nullptr;
 static GtkWidget* g_updateItem = nullptr;
@@ -62,7 +66,7 @@ static std::atomic<bool> g_trayRefreshPending{false};
 static bool g_syncingMouseItem = false;
 static bool g_syncingScreenItem = false;
 static bool g_syncingAutoStartItem = false;
-static bool g_lastAllowMouse = true;
+static bool g_lastAllowMouse = false;
 static bool g_lastAllowScreen = false;
 static bool g_lastAutoStart = false;
 static bool g_lastAttention = false;
@@ -173,12 +177,16 @@ static void onToggleMouseControl(GtkCheckMenuItem* item, gpointer data) {
     g_lastAllowMouse = allow;
     g_configStore->update([allow](Config& cfg) {
         cfg.allowMouseControl = allow;
+        cfg.allowKeyboardControl = allow;
         return true;
     });
     auto* const sessions = static_cast<SessionService*>(data);
-    if (sessions != nullptr) sessions->notifyMousePolicyChanged();
+    if (sessions != nullptr) {
+        sessions->notifyMousePolicyChanged();
+        sessions->setAllowKeyboardControl(allow);
+    }
     logMsg(LogLevel::INFO, "tray",
-           std::string("Allow mouse control set to ") + (allow ? "on" : "off"));
+           std::string("Allow keyboard and mouse control set to ") + (allow ? "on" : "off"));
 }
 
 static void onToggleScreenViewing(GtkCheckMenuItem* item, gpointer data) {
@@ -250,6 +258,16 @@ static void showPairingDialogGtk(const std::string& deviceId) {
 
 static void freeDeviceIdData(gpointer data, GClosure*) { g_free(data); }
 
+static void onStartCastTarget(GtkMenuItem*, gpointer data) {
+    const auto* rawTarget = static_cast<const char*>(data);
+    if (rawTarget == nullptr || rawTarget[0] == '\0' || !g_trayCtx.screen) return;
+    g_trayCtx.screen->startCastToTarget(std::string(rawTarget));
+}
+
+static void onToggleCastOverlay(GtkMenuItem*, gpointer) {
+    if (g_trayCtx.screen) g_trayCtx.screen->toggleCastOverlay();
+}
+
 static void onReviewPairingItem(GtkMenuItem*, gpointer data) {
     const auto* rawId = static_cast<const char*>(data);
     if (rawId == nullptr || rawId[0] == '\0') {
@@ -277,8 +295,9 @@ static void syncPairMenuItems(const std::vector<PairRequestView>& reqs) {
     if (reqs.empty()) return;
 
     auto* shell = gobjectCast<GtkMenuShell>(g_menu, GTK_TYPE_MENU_SHELL);
-    // The status row, the screen's items (rows + restore + stop) and their separator stand above.
-    gint insertPos = static_cast<gint>(g_screenRows.size()) + 4;
+    // The status row, the screen's items (rows + activeStreams + cast + tvStats + restore + stop)
+    // and their separator stand above.
+    gint insertPos = static_cast<gint>(g_screenRows.size()) + 7;
     for (const auto& r : reqs) {
         const std::string label = "Pairing: " + (r.deviceName.empty() ? r.clientIP : r.deviceName) +
                                   " (" + r.clientIP + ")\xE2\x80\xA6";
@@ -357,6 +376,47 @@ static void syncScreenItems(const satellite::tray::TrayScreen& screen) {
     for (size_t i = 0; i < g_screenRows.size(); i++) {
         showLabelled(g_screenRows[i], i < rows.size() ? rows[i] : std::string());
     }
+    if (g_activeStreamsItem != nullptr) {
+        const size_t n = screen.activeStreamCount();
+        showLabelled(g_activeStreamsItem,
+                     n > 1U ? ("Active streams: " + std::to_string(n)) : std::string());
+    }
+    if (g_castRootItem != nullptr) {
+        const auto targets = screen.castTargets();
+        std::vector<std::string> sig;
+        sig.reserve(targets.size());
+        for (const auto& t : targets) {
+            sig.push_back(t.targetId + "|" + t.name + (t.nativeDishOnline ? "|1" : "|0"));
+        }
+        if (sig != g_lastCastSig) {
+            g_lastCastSig = std::move(sig);
+            if (targets.empty()) {
+                gtk_menu_item_set_submenu(
+                    gobjectCast<GtkMenuItem>(g_castRootItem, GTK_TYPE_MENU_ITEM), nullptr);
+                gtk_widget_set_visible(g_castRootItem, FALSE);
+            } else {
+                GtkWidget* sub = gtk_menu_new();
+                auto* subShell = gobjectCast<GtkMenuShell>(sub, GTK_TYPE_MENU_SHELL);
+                for (const auto& t : targets) {
+                    const std::string lbl =
+                        t.nativeDishOnline ? (t.name + " (Dish app available)") : t.name;
+                    GtkWidget* item = gtk_menu_item_new_with_label(lbl.c_str());
+                    g_signal_connect_data(item, "activate", G_CALLBACK(onStartCastTarget),
+                                          g_strdup(t.targetId.c_str()), freeDeviceIdData,
+                                          static_cast<GConnectFlags>(0));
+                    gtk_menu_shell_append(subShell, item);
+                    gtk_widget_show(item);
+                }
+                gtk_menu_item_set_submenu(
+                    gobjectCast<GtkMenuItem>(g_castRootItem, GTK_TYPE_MENU_ITEM), sub);
+                gtk_widget_set_visible(g_castRootItem, TRUE);
+            }
+        }
+    }
+    if (g_toggleCastOverlayItem != nullptr) {
+        showLabelled(g_toggleCastOverlayItem,
+                     screen.castActive() ? std::string("Toggle TV Stats") : std::string());
+    }
     showLabelled(g_restoreDisplaysItem, screen.restoreDisplaysItem());
     showLabelled(g_stopScreenItem, screen.stopItem());
     gtk_widget_set_sensitive(g_screenItem, static_cast<gboolean>(screen.switchWorks()));
@@ -420,7 +480,7 @@ static gboolean syncMenuState(gpointer data) {
 
     const std::shared_ptr<const Config> cfg = g_configStore->current();
     if (g_mouseControlItem != nullptr) {
-        const bool allow = cfg->allowMouseControl;
+        const bool allow = cfg->allowMouseControl || cfg->allowKeyboardControl;
         if (allow != g_lastAllowMouse) {
             g_lastAllowMouse = allow;
             g_syncingMouseItem = true;
@@ -680,6 +740,13 @@ bool addTrayIcon(UpdateService& updates, SessionService& sessions,
         row = newHiddenItem(shell);
         gtk_widget_set_sensitive(row, FALSE);
     }
+    g_activeStreamsItem = newHiddenItem(shell);
+    gtk_widget_set_sensitive(g_activeStreamsItem, FALSE);
+    g_castRootItem = newHiddenItem(shell);
+    gtk_menu_item_set_label(gobjectCast<GtkMenuItem>(g_castRootItem, GTK_TYPE_MENU_ITEM),
+                            "Show on TV");
+    g_toggleCastOverlayItem = newHiddenItem(shell);
+    g_signal_connect(g_toggleCastOverlayItem, "activate", G_CALLBACK(onToggleCastOverlay), nullptr);
     g_restoreDisplaysItem = newHiddenItem(shell);
     g_signal_connect(g_restoreDisplaysItem, "activate", G_CALLBACK(onRestoreDisplays), nullptr);
     g_stopScreenItem = newHiddenItem(shell);
@@ -691,8 +758,8 @@ bool addTrayIcon(UpdateService& updates, SessionService& sessions,
     gtk_menu_shell_append(shell, openItem);
 
     const std::shared_ptr<const Config> cfg = g_configStore->current();
-    g_mouseControlItem = gtk_check_menu_item_new_with_label("Allow mouse control");
-    g_lastAllowMouse = cfg->allowMouseControl;
+    g_mouseControlItem = gtk_check_menu_item_new_with_label("Allow keyboard and mouse control");
+    g_lastAllowMouse = cfg->allowMouseControl || cfg->allowKeyboardControl;
     g_syncingMouseItem = true;
     gtk_check_menu_item_set_active(
         gobjectCast<GtkCheckMenuItem>(g_mouseControlItem, GTK_TYPE_CHECK_MENU_ITEM),
@@ -774,6 +841,10 @@ void removeTrayIcon() {
     g_menu = nullptr;
     g_statusItem = nullptr;
     g_screenRows = {};
+    g_activeStreamsItem = nullptr;
+    g_castRootItem = nullptr;
+    g_toggleCastOverlayItem = nullptr;
+    g_lastCastSig.clear();
     g_restoreDisplaysItem = nullptr;
     g_stopScreenItem = nullptr;
     g_updateItem = nullptr;

@@ -80,6 +80,10 @@ class SendController {
     // First burst of every flight leaves unpaced; datagrams beyond it pace in bursts.
     static constexpr uint32_t FIRST_BURST_DATAGRAMS = 32;
     static constexpr uint32_t PACE_BURST_DATAGRAMS = 16;
+    // LIVE-SAT-5: match MAX_USO_SEGMENTS = 32 at >= 80 Mbps to halve USO kernel crossings.
+    static constexpr uint32_t paceBurstDatagrams(uint64_t paceBps) noexcept {
+        return paceBps >= 80'000'000ULL ? 32U : PACE_BURST_DATAGRAMS;
+    }
 
     // `lastFrame` is the last one the stream carried before this controller: frame
     // numbers go on for the life of a stream.

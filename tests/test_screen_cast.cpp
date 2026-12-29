@@ -339,7 +339,7 @@ struct OtherEnding {
 void testEveryOtherEnding(const on_tv::Keys& keys) {
     const std::vector<OtherEnding> rows = {
         {"the operator stops it", [](WholePc& pc, ScreenDevice&) { pc.host.screen.stopShowing(); },
-         EndReason::Stopped},
+         EndReason::AdminStopped},
         {"the switch is turned off", [](WholePc& pc, ScreenDevice&) { pc.host.allow(false); },
          EndReason::DisabledByHost},
         {"the app exits", [](WholePc& pc, ScreenDevice&) { pc.host.apps.set({}); },

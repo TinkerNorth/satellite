@@ -56,26 +56,61 @@ bool WinDisplayCaptureHub::start(const DisplayCaptureHubStart& spec, std::string
     uint32_t initH = 1080U;
     CaptureColorSpace initCs = CaptureColorSpace::SdrBgra8;
 
-    if (spec.kind == DisplaySourceKind::Virtual && spec.virtualRingOpaque != nullptr) {
-        virtualRing_ = static_cast<satdisplay::RingReader*>(spec.virtualRingOpaque);
+    if (spec.kind == DisplaySourceKind::Virtual &&
+        (spec.virtualRingOpaque != nullptr ||
+         (vddPool_ != nullptr && spec.virtualLeaseId != 0ULL))) {
         const WinDisplaySnapshot primary = probePrimaryDisplay();
         if (!createD3D11DeviceForAdapterLuid(primary.displayAdapter.luidLow,
                                              primary.displayAdapter.luidHigh, d3d11Mod_, device_,
                                              context_, errorDetail, errCode)) {
             return false;
         }
-        sourceId_ = spec.sourceId;
-        displayKey_ = displayKeyFromId(sourceId_);
-        initW = virtualRing_->width() > 0U ? virtualRing_->width() : 1920U;
-        initH = virtualRing_->height() > 0U ? virtualRing_->height() : 1080U;
-        refreshHz_ = primary.refreshHz > 0U ? primary.refreshHz : 60U;
-        adapterLuidLow_ = primary.displayAdapter.luidLow;
-        adapterLuidHigh_ = primary.displayAdapter.luidHigh;
-    } else {
-        virtualRing_ = nullptr;
+        if (spec.virtualRingOpaque != nullptr) {
+            virtualRing_ = static_cast<satdisplay::RingReader*>(spec.virtualRingOpaque);
+        } else {
+            // DWM may take a few hundred ms after IOCTL_CREATE to bind a swapchain; retry 15x40ms.
+            for (int attempt = 0; attempt < 15; ++attempt) {
+                std::string ringErr;
+                ownedVirtualRing_ =
+                    vddPool_->openFrameRing(spec.virtualLeaseId, *device_.get(), ringErr);
+                if (ownedVirtualRing_) break;
+                if (WaitForSingleObject(stopEvent_.get(), 40U) == WAIT_OBJECT_0) break;
+            }
+            virtualRing_ = ownedVirtualRing_.get();
+        }
+        if (virtualRing_ != nullptr) {
+            sourceId_ = spec.sourceId;
+            displayKey_ = displayKeyFromId(sourceId_);
+            initW = virtualRing_->width() > 0U ? virtualRing_->width() : 1920U;
+            initH = virtualRing_->height() > 0U ? virtualRing_->height() : 1080U;
+            refreshHz_ = primary.refreshHz > 0U ? primary.refreshHz : 60U;
+            adapterLuidLow_ = primary.displayAdapter.luidLow;
+            adapterLuidHigh_ = primary.displayAdapter.luidHigh;
+        } else {
+            // Release temporary D3D11 device before falling through to DXGI capture.
+            context_.reset();
+            device_.reset();
+            d3d11Mod_.reset();
+        }
+    }
+    if (virtualRing_ == nullptr) {
         const std::string dxgiTargetId =
             !spec.captureDisplayId.empty() ? spec.captureDisplayId : spec.sourceId;
-        if (!dxgi_.initialize(errorDetail, errCode, dxgiTargetId)) { return false; }
+        const bool strictTarget = (spec.kind == DisplaySourceKind::Virtual) ||
+                                  (!dxgiTargetId.empty() && dxgiTargetId != "primary");
+        bool dxgiOk = false;
+        const int maxAttempts = (spec.kind == DisplaySourceKind::Virtual) ? 15 : 1;
+        for (int attempt = 0; attempt < maxAttempts; ++attempt) {
+            if (dxgi_.initialize(errorDetail, errCode, dxgiTargetId, strictTarget)) {
+                dxgiOk = true;
+                break;
+            }
+            if (attempt + 1 < maxAttempts &&
+                WaitForSingleObject(stopEvent_.get(), 40U) == WAIT_OBJECT_0) {
+                break;
+            }
+        }
+        if (!dxgiOk) { return false; }
         device_.reset(dxgi_.device());
         if (device_) device_->AddRef();
         context_.reset(dxgi_.context());
@@ -134,6 +169,7 @@ void WinDisplayCaptureHub::stop() noexcept {
     for (auto& slot : consumerEvents_) slot.store(nullptr, std::memory_order_seq_cst);
     dxgi_.shutdown();
     virtualRing_ = nullptr;
+    ownedVirtualRing_.reset();
     context4_.reset();
     device5_.reset();
     context_.reset();

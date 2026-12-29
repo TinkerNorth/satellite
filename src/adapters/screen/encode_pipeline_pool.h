@@ -57,10 +57,12 @@ class FanoutPictureSink final : public IPictureSink {
     struct Slot {
         std::atomic<uint32_t> streamId{0};
         std::atomic<IPictureSink*> sink{nullptr};
+        std::atomic<bool> needsInitialKeyframe{false};
     };
 
     void waitForHotPass() const noexcept;
     IPictureSink* findAttachedSink(uint32_t streamId) const noexcept;
+    void clearInitialKeyframeFlag(uint32_t streamId) noexcept;
 
     std::array<Slot, MAX_ACTIVE_STREAMS> slots_{};
     PassCount hotPass_{};
@@ -68,6 +70,8 @@ class FanoutPictureSink final : public IPictureSink {
     // (re-verified against slots_ under hotPass_ so detached sinks are never dereferenced).
     std::array<uint32_t, MAX_ACTIVE_STREAMS> pendingStreamIds_{};
     std::array<uint32_t, MAX_ACTIVE_STREAMS> pendingFrames_{};
+    std::array<uint32_t, MAX_ACTIVE_STREAMS> pendingRefFrames_{};
+    std::array<bool, MAX_ACTIVE_STREAMS> pendingWantedKeyframe_{};
     size_t pendingCount_ = 0U;
     std::chrono::steady_clock::time_point lastKeyframeAt_{};
 };

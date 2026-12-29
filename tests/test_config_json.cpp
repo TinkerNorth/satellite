@@ -28,7 +28,8 @@ static void test_full_round_trip() {
     in.skipVersion = "1.2.4";
     in.networkInterface = "eth0";
     in.allowPublicNetwork = true;
-    in.allowMouseControl = false;
+    in.allowMouseControl = true;
+    in.allowKeyboardControl = true;
     in.allowReversePairingWhenWindowClosed = false;
     in.allowScreen = true;
     in.screenPort = 9990;
@@ -245,23 +246,34 @@ static void test_controller_db_updates_default_and_persistence() {
 }
 
 static void test_allow_mouse_control_default_and_persistence() {
-    TEST("allowMouseControl: defaults to on, absent reads as on, explicit false persists");
-    EXPECT(Config{}.allowMouseControl);
+    TEST("D-99 allowMouseControl/allowKeyboardControl: off by default, absent reads off, "
+         "unified allowKeyboardAndMouseControl and legacy keys persist");
+    EXPECT(!Config{}.allowMouseControl);
+    EXPECT(!Config{}.allowKeyboardControl);
     Config legacy;
     parseConfigInto(R"({"udpPort":9876})", legacy);
-    EXPECT(legacy.allowMouseControl);
+    EXPECT(!legacy.allowMouseControl);
+    EXPECT(!legacy.allowKeyboardControl);
 
-    Config off;
-    off.allowMouseControl = false;
-    const std::string text = serializeConfig(off);
-    EXPECT(text.find("\"allowMouseControl\": false") != std::string::npos);
+    Config on;
+    on.allowMouseControl = true;
+    on.allowKeyboardControl = true;
+    const std::string text = serializeConfig(on);
+    EXPECT(text.find("\"allowMouseControl\": true") != std::string::npos);
+    EXPECT(text.find("\"allowKeyboardControl\": true") != std::string::npos);
     Config out;
     parseConfigInto(text, out);
-    EXPECT(!out.allowMouseControl);
+    EXPECT(out.allowMouseControl);
+    EXPECT(out.allowKeyboardControl);
+
+    Config unified;
+    parseConfigInto(R"({"allowKeyboardAndMouseControl":true})", unified);
+    EXPECT(unified.allowMouseControl);
+    EXPECT(unified.allowKeyboardControl);
 
     Config junk;
-    parseConfigInto(R"({"allowMouseControl":"no"})", junk);
-    EXPECT(junk.allowMouseControl);
+    parseConfigInto(R"({"allowMouseControl":"yes"})", junk);
+    EXPECT(!junk.allowMouseControl);
 }
 
 static void test_allow_screen_default_and_persistence() {

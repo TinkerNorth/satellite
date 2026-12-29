@@ -11,6 +11,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <climits>
@@ -42,7 +43,8 @@ class TimedSemaphore {
     // Returns early when it was released.
     void acquireFor(std::chrono::nanoseconds limit) noexcept {
         LARGE_INTEGER due{};
-        due.QuadPart = -static_cast<LONGLONG>(limit.count() / 100); // relative, in 100 ns
+        // Guard sub-100 ns remainders so relative waitable timer due time is never 0.
+        due.QuadPart = -std::max<LONGLONG>(1LL, static_cast<LONGLONG>(limit.count() / 100LL));
         if (timer_ == nullptr ||
             SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE) == FALSE) {
             WaitForSingleObject(semaphore_, static_cast<DWORD>(limit.count() / 1'000'000));

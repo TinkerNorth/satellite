@@ -24,6 +24,7 @@ static StatusFields makeFields() {
     f.udpPort = 9876;
     f.webPort = 9871;
     f.autoStart = true;
+    f.allowMouseControl = true;
     f.allowScreen = true;
     f.screenPort = 9880;
     f.discoveryBroadcastEnabled = false;

@@ -359,12 +359,18 @@ static void promptForPairing(const std::string& deviceId) {
 - (void)toggleMouseControl:(id)sender {
     (void)sender;
     const std::shared_ptr<const Config> next = g_configStore->update([](Config& cfg) {
-        cfg.allowMouseControl = !cfg.allowMouseControl;
+        const bool nextVal = !(cfg.allowMouseControl || cfg.allowKeyboardControl);
+        cfg.allowMouseControl = nextVal;
+        cfg.allowKeyboardControl = nextVal;
         return true;
     });
-    if (sessions_ != nullptr) sessions_->notifyMousePolicyChanged();
+    if (sessions_ != nullptr) {
+        sessions_->notifyMousePolicyChanged();
+        sessions_->setAllowKeyboardControl(next->allowKeyboardControl);
+    }
     logMsg(LogLevel::INFO, "tray",
-           std::string("Allow mouse control set to ") + (next->allowMouseControl ? "on" : "off"));
+           std::string("Allow keyboard and mouse control set to ") +
+               (next->allowMouseControl ? "on" : "off"));
 }
 
 - (void)toggleScreenViewing:(id)sender {
@@ -517,11 +523,12 @@ static void promptForPairing(const std::string& deviceId) {
     [menu addItem:openItem];
 
     const std::shared_ptr<const Config> cfg = g_configStore->current();
-    NSMenuItem* mouseItem = [[NSMenuItem alloc] initWithTitle:@"Allow Mouse Control"
+    const bool allowKm = cfg->allowMouseControl || cfg->allowKeyboardControl;
+    NSMenuItem* mouseItem = [[NSMenuItem alloc] initWithTitle:@"Allow Keyboard and Mouse Control"
                                                        action:@selector(toggleMouseControl:)
                                                 keyEquivalent:@""];
     [mouseItem setTarget:self];
-    [mouseItem setState:cfg->allowMouseControl ? NSControlStateValueOn : NSControlStateValueOff];
+    [mouseItem setState:allowKm ? NSControlStateValueOn : NSControlStateValueOff];
     [menu addItem:mouseItem];
 
     NSString* const screenLabel = [NSString stringWithUTF8String:screen_->switchLabel().c_str()];

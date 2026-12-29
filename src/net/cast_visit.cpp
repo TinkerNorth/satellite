@@ -9,8 +9,9 @@
 namespace satellite::cast {
 
 CastVisit::CastVisit(screen::CastRef device, AnnouncedDevice where, const VisitHost& host,
-                     std::string sender)
-    : device_(device), where_(std::move(where)), host_(host), session_(std::move(sender)) {}
+                     std::string sender, uint8_t maxReconnectRetries)
+    : device_(device), where_(std::move(where)), host_(host),
+      session_(std::move(sender), maxReconnectRetries) {}
 
 void CastVisit::tell(const CastEvent& event, TimeMs now) {
     now_ = now;

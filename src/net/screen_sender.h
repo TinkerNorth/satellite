@@ -123,8 +123,8 @@ class ScreenSender {
     static constexpr uint64_t CAST_SR_INTERVAL_US = 1'000'000;
     static constexpr uint64_t CAST_NACK_MIN_AGE_US = 250'000;
     static constexpr uint64_t CAST_NACK_MAX_AGE_US = 600'000;
-    // What all streams together ask the system for at least.
-    static constexpr size_t SEND_BUFFER_MIN = size_t{128} * 1024;
+    // What all streams together ask the system for at least (LIVE-SAT-7: 2 MiB).
+    static constexpr size_t SEND_BUFFER_MIN = size_t{2} * 1024 * 1024;
     // More than any frame's interval worth waiting for: what is left then is given
     // up as lost, and parity or a report answers it.
     static constexpr std::chrono::milliseconds NO_ROOM_LIMIT{10};

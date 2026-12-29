@@ -82,6 +82,13 @@ JsonOut controllerSnapshotObj(const SessionService::ConnectionSnapshot::CtrlInfo
     // What the client claimed: the Test button offers these lanes.
     o["caps"] = satellite::capsJsonObj(ctrl.caps);
     o["lastGameOutput"] = satellite::gameOutputJson(ctrl.lastGameOutput, ctrl.lastGameOutputAtMs);
+    // PAD-4: live controller input activity + plug-in timestamp for ghost-pad detection.
+    o["pluggedAtMs"] = ctrl.pluggedAtMs;
+    JsonOut inputObj;
+    inputObj["frames"] = ctrl.input.frames;
+    inputObj["rateHz"] = ctrl.input.rateHz;
+    inputObj["lastAtMs"] = ctrl.input.lastAtMs;
+    o["input"] = std::move(inputObj);
     return o;
 }
 

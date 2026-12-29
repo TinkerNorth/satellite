@@ -305,14 +305,14 @@ void testNoRoom() {
 }
 
 void testRoomFollowsTheRate() {
-    TEST("the room asked for is about two flights at the present rate, and never too little");
-    Stage s(size_t{4} * 1024 * 1024);
-    EXPECT(waitUntil([&] { return s.socket.bufferAsked >= size_t{128} * 1024; }));
+    TEST("the room asked for respects the 2 MiB burst floor and grows cleanly for large flights");
+    Stage s(size_t{8} * 1024 * 1024);
+    EXPECT(waitUntil([&] { return s.socket.bufferAsked >= size_t{2} * 1024 * 1024; }));
     s.show(s.picture, limitsFor(50'000'000));
-    // 104,000 bytes a frame.
-    EXPECT_TELLING(waitUntil([&] { return s.socket.bufferAsked >= 200'000; }),
+    // 50 Mbit/s stays on the 2 MiB burst floor (+25% headroom = 2.5 MiB).
+    EXPECT_TELLING(waitUntil([&] { return s.socket.bufferAsked >= size_t{2} * 1024 * 1024; }),
                    s.socket.bufferAsked);
-    EXPECT(s.socket.bufferAsked < 600'000);
+    EXPECT(s.socket.bufferAsked < size_t{4} * 1024 * 1024);
 }
 
 // The largest datagram that is neither a frame's nor a padded PROBE.

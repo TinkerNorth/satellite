@@ -111,14 +111,16 @@ class ICastPort {
                            cast::StreamOverlayMode /*overlay*/,
                            std::optional<CaptureStrategy> /*captureStrategy*/,
                            bool /*hostSoundCapable*/ = true,
-                           const std::optional<cast::LaunchAppInfo>& /*app*/ = std::nullopt) {
+                           const std::optional<cast::LaunchAppInfo>& /*app*/ = std::nullopt,
+                           std::optional<uint32_t> /*viewerCount*/ = std::nullopt) {
         start(device, play, sound);
     }
     virtual void setSound(CastRef device, bool sound) = 0;
     virtual void setOverlay(CastRef /*device*/, cast::StreamOverlayMode /*overlay*/) {}
     virtual void prepareApp(CastRef /*device*/, const cast::LaunchAppInfo& /*app*/) {}
     virtual void sendNotice(CastRef /*device*/, const std::string& /*kind*/,
-                            const std::string& /*text*/, uint32_t /*durationMs*/ = 4000U) {}
+                            const std::string& /*text*/, uint32_t /*durationMs*/ = 4000U,
+                            std::optional<uint32_t> /*viewerCount*/ = std::nullopt) {}
     virtual void stop(CastRef device, EndReason reason) = 0;
     // Nothing while there is no picture on it.
     virtual std::optional<CastPicture> picture(CastRef device) const = 0;

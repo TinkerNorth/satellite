@@ -17,6 +17,7 @@
 #include "platform/windows/screen/satdisplay_ring_reader.h"
 #include "platform/windows/screen/win_com.h"
 #include "platform/windows/screen/win_dll_loader.h"
+#include "platform/windows/screen/win_virtual_display_pool.h"
 
 #include <d3d11_4.h>
 #include <dxgi1_2.h>
@@ -34,7 +35,8 @@ class WinDisplayCaptureHub final : public IDisplayCaptureHub {
   public:
     static constexpr size_t MAX_CAPTURE_CONSUMERS = MAX_ACTIVE_STREAMS;
 
-    WinDisplayCaptureHub() = default;
+    explicit WinDisplayCaptureHub(WinVirtualDisplayPool* vddPool = nullptr) noexcept
+        : vddPool_(vddPool) {}
     ~WinDisplayCaptureHub() override { stop(); }
     WinDisplayCaptureHub(const WinDisplayCaptureHub&) = delete;
     WinDisplayCaptureHub& operator=(const WinDisplayCaptureHub&) = delete;
@@ -122,7 +124,9 @@ class WinDisplayCaptureHub final : public IDisplayCaptureHub {
     mutable PassCount consumerWakePass_{};
 
     DxgiCapture dxgi_;
-    satdisplay::RingReader* virtualRing_ = nullptr; // borrowed from WinVirtualDisplayPool lease
+    WinVirtualDisplayPool* vddPool_ = nullptr;
+    std::unique_ptr<satdisplay::RingReader> ownedVirtualRing_;
+    satdisplay::RingReader* virtualRing_ = nullptr; // either ownedVirtualRing_.get() or borrowed
 
     UniqueHandle stopEvent_;
     std::atomic<ICursorSink*> cursorSink_{nullptr};

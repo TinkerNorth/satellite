@@ -1369,6 +1369,80 @@ std::string wrongOnWalk(uint32_t seed) {
     return left ? "" : which + ", then stopped, " + walk.story();
 }
 
+void receiverLeaveAndBoundedReconnect() {
+    TEST("RECEIVER_LEAVE ends Cast session immediately with LeftAtTv");
+    Story leave;
+    leave.to(Place::Live);
+    const std::string did =
+        leave.on(fromApp(DISH_NAMESPACE, R"({"type":"RECEIVER_LEAVE","sessionId":"s-1"})"));
+    EXPECT(did.find("drop") != std::string::npos);
+    EXPECT(did.find("ended:") != std::string::npos);
+    EXPECT(leave.trouble() == CastTrouble::LeftAtTv);
+    EXPECT(leave.session().idle());
+
+    TEST("bounded 3-retry reconnect uses 1s/2s/4s backoff before terminal LinkLost");
+    CastSession sess("sender-retry", /*maxReconnectRetries=*/3U);
+    TimeMs now = 100 * SECOND;
+    auto driveToLive = [&]() {
+        (void)sess.on(PlayAsked{true}, now);
+        (void)sess.on(LinkUp{}, now);
+        (void)sess.on(ProofJudged{}, now);
+        (void)sess.on(dishRuns(), now);
+        const auto startEffs = sess.on(status(), now);
+        std::string reqId = "2";
+        for (const auto& e : startEffs) {
+            if (const auto* s = std::get_if<Say>(&e)) {
+                if (s->message.nameSpace == DISH_NAMESPACE && s->message.text() != nullptr) {
+                    const Json j = Json::parse(*s->message.text(), nullptr, false);
+                    if (jsonStr(j, "type") == "STREAM_START") reqId = jsonStr(j, "requestId");
+                }
+            }
+        }
+        const std::string offerJson = R"({"type":"STREAM_OFFER","requestId":")" + reqId +
+                                      R"(","sessionId":"s-r","sdp":"v=0"})";
+        (void)sess.on(fromApp(DISH_NAMESPACE, offerJson), now);
+        (void)sess.on(status(stream("s-r", "live")), now);
+    };
+    driveToLive();
+    EXPECT(sess.standing() == CastStanding::Showing);
+
+    // Retry 1: 1s backoff -> Stalled, NOT idle, no ReportEnd yet.
+    auto effs = sess.on(LinkDown{}, now);
+    EXPECT(!sess.idle());
+    EXPECT(sess.standing() == CastStanding::Stalled);
+    EXPECT_EQ(sess.wakeAt(), now + SECOND);
+    for (const auto& e : effs) EXPECT(!std::holds_alternative<ReportEnd>(e));
+
+    now += SECOND;
+    effs = sess.on(TimePassed{}, now);
+    EXPECT(std::any_of(effs.begin(), effs.end(),
+                       [](const CastEffect& e) { return std::holds_alternative<OpenLink>(e); }));
+
+    // Retry 2: 2s backoff.
+    effs = sess.on(LinkDown{}, now);
+    EXPECT(!sess.idle());
+    EXPECT_EQ(sess.wakeAt(), now + 2 * SECOND);
+    now += 2 * SECOND;
+    (void)sess.on(TimePassed{}, now);
+
+    // Retry 3: 4s backoff.
+    effs = sess.on(LinkDown{}, now);
+    EXPECT(!sess.idle());
+    EXPECT_EQ(sess.wakeAt(), now + 4 * SECOND);
+    now += 4 * SECOND;
+    (void)sess.on(TimePassed{}, now);
+
+    // 4th failure exhausts budget -> terminal ReportEnd (ViewerLost) + idle!
+    effs = sess.on(LinkDown{}, now);
+    EXPECT(sess.idle());
+    EXPECT(std::any_of(effs.begin(), effs.end(), [](const CastEffect& e) {
+        if (const auto* r = std::get_if<ReportEnd>(&e)) {
+            return r->reason == satellite::screen::EndReason::ViewerLost;
+        }
+        return false;
+    }));
+}
+
 void whateverHappensTheRulesHold() {
     TEST("in whatever order things happen, a link, a stream and an end keep to their rules");
     constexpr uint32_t WALKS = 2000;
@@ -1423,6 +1497,7 @@ int main() {
         aNewPictureTakesThePlaceOfTheOneThatPlays();
         strangersAreNotHeard();
         whatIsIdleStaysIdle();
+        receiverLeaveAndBoundedReconnect();
         whateverHappensTheRulesHold();
     });
 }

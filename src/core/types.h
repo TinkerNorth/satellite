@@ -1474,11 +1474,10 @@ struct Config {
     std::string skipVersion;
     std::string networkInterface;
     bool allowPublicNetwork = false;
-    // Host-level mouse control gate. On by default; turning it off immediately
-    // stops pointer injection on live sessions and denies new mouseControl
-    // requests with HOST_FEATURE_DENY_DISABLED_BY_HOST ("disabledByHost").
-    bool allowMouseControl = true;
-    // Protocol 7 opt-in desktop input / clipboard / power / library / GameStream controls.
+    // D-99 unified host-level keyboard & mouse control gate (off by default).
+    // Turning it off immediately stops pointer/keyboard injection on live sessions
+    // and denies new mouseControl requests with HOST_FEATURE_DENY_DISABLED_BY_HOST.
+    bool allowMouseControl = false;
     bool allowKeyboardControl = false;
     bool allowClipboardSync = false;
     bool allowRemoteSleep = false;

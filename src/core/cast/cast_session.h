@@ -30,6 +30,7 @@ struct PlayAsked {
     std::optional<screen::CaptureStrategy> captureStrategy = std::nullopt;
     bool hostSoundCapable = false;
     std::optional<LaunchAppInfo> app = std::nullopt;
+    std::optional<uint32_t> viewerCount = std::nullopt;
 };
 struct SoundAsked {
     bool sound = false;
@@ -43,6 +44,7 @@ struct AppPrepareAsked {
 struct NoticeAsked {
     std::string kind;
     std::string label;
+    std::optional<uint32_t> viewerCount = std::nullopt;
 };
 struct StopAsked {
     bool failed = false; // this PC could not go on, and the TV may say so
@@ -133,7 +135,8 @@ enum class CastStanding : uint8_t { Off, Starting, Showing, Stalled };
 class CastSession {
   public:
     // `sender`: what this PC goes by on the link.
-    explicit CastSession(std::string sender) : sender_(std::move(sender)) {}
+    explicit CastSession(std::string sender, uint8_t maxReconnectRetries = 0U)
+        : sender_(std::move(sender)), maxReconnectRetries_(maxReconnectRetries) {}
 
     std::vector<CastEffect> on(const CastEvent& event, TimeMs now);
     // When it wants to be told next that time has passed.
@@ -154,7 +157,8 @@ class CastSession {
         Joining,   // it runs, and has not said a word yet
         Starting,  // it was asked for a stream
         Live,
-        Lingering, // it says what went wrong, to whoever is at the TV
+        Reconnecting, // bounded exponential backoff (1s/2s/4s) before re-opening link
+        Lingering,    // it says what went wrong, to whoever is at the TV
         Stopping,
     };
 
@@ -185,6 +189,7 @@ class CastSession {
     void hear(const StreamCandidate& candidate);
     void hear(const StreamFigures& figures);
     void hear(const ReceiverFault& fault);
+    void hear(const ReceiverLeave& leave);
 
     void lookForApp();
     void join(const RunningApp& app);
@@ -211,13 +216,18 @@ class CastSession {
     void sayToApp(std::string_view nameSpace, std::string text);
     void sayAlive(std::string_view text);
 
-    bool linked() const { return phase_ != Phase::Idle && phase_ != Phase::Connecting; }
-    bool playing() const { return phase_ >= Phase::Connecting && phase_ <= Phase::Live; }
+    bool linked() const {
+        return phase_ != Phase::Idle && phase_ != Phase::Connecting &&
+               phase_ != Phase::Reconnecting;
+    }
+    bool playing() const { return phase_ >= Phase::Connecting && phase_ <= Phase::Reconnecting; }
     // Asked for at least; not while another sender's is waited out.
     bool hasStream() const { return startRequest_ != 0 || !stream_.empty(); }
     bool isStream(const std::string& name) const { return !stream_.empty() && name == stream_; }
 
     std::string sender_;
+    uint8_t maxReconnectRetries_ = 0U;
+    uint8_t reconnectAttempt_ = 0U;
     Phase phase_ = Phase::Idle;
     TimeMs now_ = 0;
     std::vector<CastEffect> out_;
@@ -234,6 +244,7 @@ class CastSession {
     StreamOverlayMode overlay_ = StreamOverlayMode::Off;
     std::optional<screen::CaptureStrategy> captureStrategy_;
     std::optional<LaunchAppInfo> launchApp_;
+    std::optional<uint32_t> viewerCount_;
     bool playNext_ = false; // once this one is over
     bool relaunched_ = false;
     bool restarted_ = false;

@@ -81,6 +81,8 @@ class ScreenLanes {
     void clearCastPicture();
     void setCastSound(uint64_t id, bool on) noexcept;
     void setCastSound(bool on) noexcept;
+    void setCastRateTuning(uint64_t id, uint64_t userCapBps, PacingMode pacingMode) noexcept;
+    void setCastRateTuning(uint64_t userCapBps, PacingMode pacingMode) noexcept;
     void updateCastMetrics(uint64_t id, uint32_t decodeUs, uint32_t bufferUs, uint32_t fpsMilli,
                            uint64_t framesDropped) noexcept;
     void updateCastMetrics(uint32_t decodeUs, uint32_t bufferUs, uint32_t fpsMilli,

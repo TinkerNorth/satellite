@@ -200,21 +200,15 @@ void resetReceiverCounters() {
 }
 
 // Hot path only: loop latency and the submit outcome, gamepad frames alone.
-// The high-water mark is per-thread: the cross-thread CAS on g_maxLoopUs is
-// skipped on the ~99% of packets below the running peak. The atomic still
-// reflects the global max since every thread raising its own mark pushes it.
-inline void recordGamepadLoop(std::chrono::steady_clock::time_point t0, bool ok,
-                              uint64_t& localMaxUs) {
+// LIVE-SAT-8: read g_maxLoopUs directly (1 relaxed L1 hit) so `/api/debug`
+// resetting g_maxLoopUs via exchange(0) is immediately reflected in the next window.
+inline void recordGamepadLoop(std::chrono::steady_clock::time_point t0, bool ok) {
     const auto t1 = std::chrono::steady_clock::now();
     const uint64_t us = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
     g_lastLoopUs.store(us, std::memory_order_relaxed);
-    if (us > localMaxUs) {
-        localMaxUs = us;
-        uint64_t prev = g_maxLoopUs.load(std::memory_order_relaxed);
-        while (us > prev &&
-               !g_maxLoopUs.compare_exchange_weak(prev, us, std::memory_order_relaxed)) {}
-    }
+    uint64_t prev = g_maxLoopUs.load(std::memory_order_relaxed);
+    while (us > prev && !g_maxLoopUs.compare_exchange_weak(prev, us, std::memory_order_relaxed)) {}
     if (ok) {
         g_submitOk.fetch_add(1, std::memory_order_relaxed);
     } else {
@@ -226,8 +220,7 @@ inline void recordGamepadLoop(std::chrono::steady_clock::time_point t0, bool ok,
 // the payload is decrypted where it landed, and the inner header names the
 // message. Every drop counts once. One function on purpose: this is the hot
 // path, and its steps read best in the order the bytes are consumed.
-inline void handleDatagram(SessionService& svc, uint8_t* buf, int n, const sockaddr_in& sender,
-                           uint64_t& localMaxUs) {
+inline void handleDatagram(SessionService& svc, uint8_t* buf, int n, const sockaddr_in& sender) {
     const auto t0 = std::chrono::steady_clock::now();
     const uint32_t token = readBE32(buf);
     const uint32_t counter = readBE32(buf + 4);
@@ -288,7 +281,7 @@ inline void handleDatagram(SessionService& svc, uint8_t* buf, int n, const socka
         g_wire.recordInbound(inner.msgType, dr.handled);
         if (dr.carriedScreenEpoch) g_wire.recordScreenHeartbeat();
     }
-    if (dr.wasGamepadData) recordGamepadLoop(t0, dr.gamepadOk, localMaxUs);
+    if (dr.wasGamepadData) recordGamepadLoop(t0, dr.gamepadOk);
 
     g_packetCount.fetch_add(1, std::memory_order_relaxed);
     if ((g_packetCount.load(std::memory_order_relaxed) & 0xFFU) == 0U) {
@@ -301,7 +294,6 @@ inline void handleDatagram(SessionService& svc, uint8_t* buf, int n, const socka
 // audio streams need room for a 20 ms Opus packet, and a short read would
 // truncate the tag and fail the AEAD rather than degrade.
 void receiveLoop(SessionService& svc, SOCKET sock) {
-    uint64_t localMaxUs = 0;
     while (g_appRunning) {
 #ifdef _WIN32
         WSAPOLLFD pfd{};
@@ -332,7 +324,7 @@ void receiveLoop(SessionService& svc, SOCKET sock) {
                 g_wire.rxRunt.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
-            handleDatagram(svc, buf, n, sender, localMaxUs);
+            handleDatagram(svc, buf, n, sender);
         }
 #else
         sockaddr_in sender{};
@@ -348,7 +340,7 @@ void receiveLoop(SessionService& svc, SOCKET sock) {
             if (n >= 0) g_wire.rxRunt.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
-        handleDatagram(svc, buf, n, sender, localMaxUs);
+        handleDatagram(svc, buf, n, sender);
 #endif
     }
 }

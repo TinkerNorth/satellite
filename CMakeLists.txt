@@ -131,6 +131,7 @@ include_directories(SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/lib)
 
 # The pure half of the PC's screen and sound.
 set(SATELLITE_SCREEN_CORE_SOURCES
+    src/core/screen/audio_mix_matrix.cpp
     src/core/screen/media_wire.cpp
     src/core/screen/frame_parity.cpp
     src/core/screen/path_estimator.cpp
@@ -143,6 +144,8 @@ set(SATELLITE_SCREEN_CORE_SOURCES
     src/core/screen/viewer_pace.cpp
     src/core/screen/stream_params.cpp
     src/core/screen/screen_director.cpp
+    src/core/screen/screen_domain.cpp
+    src/core/screen/screen_projections.cpp
     src/core/screen/stream_registry.cpp
     src/core/screen/encode_budget.cpp
     src/core/screen/app_table.cpp
@@ -247,11 +250,19 @@ set(SATELLITE_NET_SOURCES
     ${SATELLITE_SCREEN_LANE_SOURCES}
 )
 
+set(SATELLITE_SCREEN_SERVICE_SOURCES
+    src/app/audio_pipeline_supervisor.cpp
+    src/app/cast_session_supervisor.cpp
+    src/app/picture_pipeline_supervisor.cpp
+    src/app/screen_self_check_runner.cpp
+    src/app/screen_service.cpp
+)
+
 set(SATELLITE_APP_SOURCES
     src/app/audio_settings.cpp
     src/app/cast_media_bridge.cpp
     src/app/screen_host.cpp
-    src/app/screen_service.cpp
+    ${SATELLITE_SCREEN_SERVICE_SOURCES}
     src/app/screen_settings.cpp
     src/app/tray_screen.cpp
 )
@@ -1512,7 +1523,7 @@ add_library(satellite_test_session_plain STATIC
 target_include_directories(satellite_test_session_plain PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 satellite_test_warnings(satellite_test_session_plain)
 if(TARGET satellite)
-    target_sources(satellite_test_session_plain PRIVATE src/app/screen_service.cpp)
+    target_sources(satellite_test_session_plain PRIVATE ${SATELLITE_SCREEN_SERVICE_SOURCES})
     satellite_use_platform_headers(satellite_test_session_plain)
     satellite_link_opus(satellite_test_session_plain)
     satellite_link_sodium(satellite_test_session_plain)
@@ -1534,7 +1545,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(satellite_test_session_seams PRIVATE src/net/pin_rotation.cpp)
     satellite_link_sodium(satellite_test_session_seams)
     if(TARGET satellite)
-        target_sources(satellite_test_session_seams PRIVATE src/app/screen_service.cpp)
+        target_sources(satellite_test_session_seams PRIVATE ${SATELLITE_SCREEN_SERVICE_SOURCES})
         satellite_use_platform_headers(satellite_test_session_seams)
         satellite_link_opus(satellite_test_session_seams)
         target_include_directories(satellite_test_session_seams SYSTEM PRIVATE
@@ -1624,6 +1635,8 @@ target_compile_definitions(test_screen_sign PRIVATE
     WEB_LANG_DIR="${CMAKE_CURRENT_SOURCE_DIR}/web/lang"
 )
 satellite_add_pure_test(test_media_wire tests/test_media_wire.cpp)
+satellite_add_pure_test(test_audio_mix_matrix tests/test_audio_mix_matrix.cpp)
+satellite_link_opus(test_audio_mix_matrix)
 # The sender's decisions against a viewer that follows the contract, over a
 # simulated path (tests/screen_viewer_model.h). Uses the SIMD parity kernel from
 # satellite_test_shared so MSVC /Qspectre builds do not spend minutes on scalar
@@ -1674,6 +1687,7 @@ else()
 endif()
 
 satellite_add_pure_test(test_screen_director tests/test_screen_director.cpp)
+satellite_add_pure_test(test_screen_domain tests/test_screen_domain.cpp)
 satellite_add_pure_test(test_screen_app_close_reliability tests/test_screen_app_close_reliability.cpp)
 satellite_add_pure_test(test_app_table tests/test_app_table.cpp)
 satellite_add_pure_test(test_steam_vdf tests/test_steam_vdf.cpp)
@@ -2060,7 +2074,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         src/net/admin_json.cpp
         src/net/inner_dispatch.cpp
         src/app/cast_media_bridge.cpp
-        src/app/screen_service.cpp
+        ${SATELLITE_SCREEN_SERVICE_SOURCES}
         ${SATELLITE_SESSION_SOURCES}
     )
     if(WIN32)

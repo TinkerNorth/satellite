@@ -334,7 +334,8 @@ void testTheDocument() {
                R"("cursorChannel":false,"fecMode":"gf8"},)"
                R"("audio":{"codec":"opus","channels":2,"channelLayout":"2.0",)"
                R"("sampleRate":48000,)"
-               R"("frameUs":5000,"bitrateKbps":128,"soundStrategy":"loopback_shared"},)"
+               R"("frameUs":5000,"bitrateKbps":128,"soundStrategy":"loopback_shared",)"
+               R"("capturedChannels":2,"recovering":false,"soundStrategyLocked":false},)"
                R"("reportEveryFrames":1,"maxFrameBytes":4194304,)"
                R"("captureStrategy":"mirror","telemetry":{)"));
     const Json stream = jsonObject(playing.json, "stream");
@@ -343,12 +344,12 @@ void testTheDocument() {
     EXPECT(phone.sees());
     EXPECT_EQ(phone.viewer->wrongFrames.load(), 0U);
 
-    TEST("the operator stops it: this one reads stopped, the app and the epoch it showed");
+    TEST("the operator stops it: this one reads adminStopped, the app and the epoch it showed");
     EXPECT_EQ(pc.adminPost("/api/screen/stop").status, 200);
     const Answer after = phone.get();
     EXPECT(!after.json.contains("stream"));
     const Json ended = jsonObject(after.json, "ended");
-    EXPECT_EQ(jsonStr(ended, "reason"), std::string("stopped"));
+    EXPECT_EQ(jsonStr(ended, "reason"), std::string("adminStopped"));
     EXPECT_EQ(jsonStr(ended, "what"), std::string("picture"));
     EXPECT_EQ(jsonStr(ended, "app"), std::string("desktop"));
     EXPECT_EQ(jsonInt(ended, "epoch"), jsonInt(after.json, "epoch"));
@@ -825,7 +826,7 @@ void testEveryDoor() {
     TEST("the operator's stop ends it, and the app stays");
     EXPECT(phone.shows());
     EXPECT_EQ(pc.adminPost("/api/screen/stop").status, 200);
-    ends(EndReason::Stopped);
+    ends(EndReason::AdminStopped);
 
     TEST("the switch ends it, and the session's grant says why");
     EXPECT(phone.shows());

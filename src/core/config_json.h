@@ -134,6 +134,11 @@ inline void parseConfigInto(const std::string& text, Config& cfg) {
     cfg.skipVersion = jsonStr(j, "skipVersion");
     cfg.networkInterface = jsonStr(j, "networkInterface");
     cfg.allowPublicNetwork = jsonBool(j, "allowPublicNetwork", cfg.allowPublicNetwork);
+    // D-99: accept unified allowKeyboardAndMouseControl plus legacy separate keys.
+    if (jsonTryBool(j, "allowKeyboardAndMouseControl", b)) {
+        cfg.allowMouseControl = b;
+        cfg.allowKeyboardControl = b;
+    }
     cfg.allowMouseControl = jsonBool(j, "allowMouseControl", cfg.allowMouseControl);
     cfg.allowKeyboardControl = jsonBool(j, "allowKeyboardControl", cfg.allowKeyboardControl);
     cfg.allowClipboardSync = jsonBool(j, "allowClipboardSync", cfg.allowClipboardSync);

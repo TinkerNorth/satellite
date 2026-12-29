@@ -1034,16 +1034,16 @@ static std::string desktopNameFor(const Request& req) {
 }
 
 static void replyScreenState(satellite::screen::ScreenService& screen, const std::string& deviceId,
-                             const Request& req, Response& res) {
+                             DeviceRole role, const Request& req, Response& res) {
     res.set_header("Vary", "Accept-Language");
-    replyJson(res, jsonDump(satellite::screen::screenStateJson(screen.view(deviceId),
+    replyJson(res, jsonDump(satellite::screen::screenStateJson(screen.view(deviceId, role),
                                                                desktopNameFor(req))));
 }
 
 static void screenStateRoute(const RouteServices& services, const Request& req, Response& res) {
     ClientAuth auth;
     if (!screenAuthed(services, req, res, auth)) return;
-    replyScreenState(*services.screen, auth.deviceId, req, res);
+    replyScreenState(*services.screen, auth.deviceId, auth.device.role, req, res);
 }
 
 static void writeScreenRoute(const RouteServices& services, const Request& req, Response& res) {
@@ -1068,7 +1068,7 @@ static void writeScreenRoute(const RouteServices& services, const Request& req, 
     sodium_memzero(caller.pairingKey.data(), caller.pairingKey.size());
     switch (answer) {
     case ScreenAnswer::Ok:
-        replyScreenState(*services.screen, auth.deviceId, req, res);
+        replyScreenState(*services.screen, auth.deviceId, auth.device.role, req, res);
         return;
     case ScreenAnswer::UnknownApp:
         replyError(res, 404, "unknownApp");
@@ -1092,25 +1092,41 @@ static void writeScreenRoute(const RouteServices& services, const Request& req, 
 }
 
 static void closeAppRoute(const RouteServices& services, const Request& req, Response& res) {
-    using satellite::screen::CloseResult;
+    using satellite::screen::DomainCloseResult;
     ClientAuth auth;
     if (!screenAuthed(services, req, res, auth)) return;
     const std::string appId = req.matches[1];
     const bool force = req.has_param("force") &&
                        satellite::screen::parseForceQueryParam(req.get_param_value("force"));
-    switch (services.screen->closeApp(auth.deviceId, appId, force)) {
-    case CloseResult::Ok:
-        replyScreenState(*services.screen, auth.deviceId, req, res);
+    switch (services.screen->closeAppV8(auth.deviceId, auth.device.role, appId, force)) {
+    case DomainCloseResult::Ok:
+        replyScreenState(*services.screen, auth.deviceId, auth.device.role, req, res);
         return;
-    case CloseResult::UnknownApp:
+    case DomainCloseResult::UnknownApp:
         replyError(res, 404, "unknownApp");
         return;
-    case CloseResult::NotClosable:
+    case DomainCloseResult::NotClosable:
         replyError(res, 400,
                    appId == satellite::screen::DESKTOP_APP_ID ? "the desktop cannot be closed"
                                                               : "this system app cannot be closed");
         return;
+    case DomainCloseResult::Forbidden: {
+        res.status = 403;
+        JsonOut j;
+        j["ok"] = false;
+        j["error"] = "forbidden";
+        j["code"] = "FORBIDDEN";
+        replyJson(res, jsonDump(j));
+        return;
     }
+    }
+}
+
+static void refreshAppsRoute(const RouteServices& services, const Request& req, Response& res) {
+    ClientAuth auth;
+    if (!screenAuthed(services, req, res, auth)) { return; }
+    const auto lib = services.screen->refreshAppsNow();
+    replyJson(res, jsonDump(satellite::screen::screenLibraryJson(lib, desktopNameFor(req))));
 }
 
 static void overlayScreenRoute(const RouteServices& services, const Request& req, Response& res) {
@@ -1222,60 +1238,33 @@ static void screenAppArtRoute(const RouteServices& services, const Request& req,
     res.set_content(lookup.file->bytes, std::string(sniffedType));
 }
 
-static void replyV8RegistryError(Response& res, satellite::screen::RegistryError err,
-                                 uint32_t maxVirtualDisplays = 0U,
-                                 const std::string& fallbackDisplayId = {}) {
-    using satellite::screen::RegistryError;
-    int status = 400;
-    std::string msg = "invalid request";
-    switch (err) {
-    case RegistryError::None:
-        return;
-    case RegistryError::InvalidRequest:
-    case RegistryError::ViewerNeeded:
-        status = 400;
-        msg = "invalid stream request";
-        break;
-    case RegistryError::Forbidden:
-        status = 403;
-        msg = "forbidden";
-        break;
-    case RegistryError::TakeoverRequiresAdmin:
-        status = 403;
-        msg = "takeover requires admin role";
-        break;
-    case RegistryError::UnknownStream:
-    case RegistryError::UnknownDisplay:
-    case RegistryError::UnknownApp:
-    case RegistryError::UnknownTarget:
-        status = 404;
-        msg = "not found";
-        break;
-    case RegistryError::VirtualDisplayLimitReached:
-        status = 409;
-        msg = "virtual display limit reached";
-        break;
-    case RegistryError::NothingPlayable:
-        status = 422;
-        msg = "nothing playable";
-        break;
-    case RegistryError::StreamLimitReached:
-    case RegistryError::CastLimitReached:
-    case RegistryError::VirtualDisplayDriverUnavailable:
-        status = 503;
-        msg = "capacity unavailable";
-        break;
-    }
-    res.status = status;
+static void replyV8DomainError(Response& res, satellite::screen::DomainError err,
+                               uint32_t maxVirtualDisplays = 0U,
+                               const std::string& fallbackDisplayId = {},
+                               const std::string& installedVersion = {},
+                               const std::string& bundledVersion = {}) {
+    using satellite::screen::DomainError;
+    if (err == DomainError::None) { return; }
+    res.status = satellite::screen::domainErrorHttpStatus(err);
     JsonOut j;
     j["ok"] = false;
-    j["error"] = msg;
-    j["code"] = satellite::screen::registryErrorCode(err);
-    if (err == RegistryError::VirtualDisplayLimitReached) {
+    j["error"] = satellite::screen::domainErrorCode(err);
+    j["code"] = satellite::screen::domainErrorCode(err);
+    if (err == DomainError::VirtualDisplayLimitReached) {
         j["maxVirtualDisplays"] = maxVirtualDisplays;
-        if (!fallbackDisplayId.empty()) j["fallbackAttachDisplayId"] = fallbackDisplayId;
     }
+    if (!fallbackDisplayId.empty()) { j["fallbackAttachDisplayId"] = fallbackDisplayId; }
+    if (!installedVersion.empty()) { j["installedVersion"] = installedVersion; }
+    if (!bundledVersion.empty()) { j["bundledVersion"] = bundledVersion; }
     replyJson(res, jsonDump(j));
+}
+
+static void listStreamsV8Route(const RouteServices& services, const Request& req, Response& res) {
+    ClientAuth auth;
+    if (!screenAuthed(services, req, res, auth)) { return; }
+    const auto roster = services.screen->streamsRoster(auth.deviceId, auth.device.role);
+    replyJson(res, jsonDump(satellite::screen::streamsRosterJson(roster, auth.device.role ==
+                                                                             DeviceRole::Admin)));
 }
 
 static void createStreamV8Route(const RouteServices& services, const Request& req, Response& res) {
@@ -1284,12 +1273,12 @@ static void createStreamV8Route(const RouteServices& services, const Request& re
         return;
     }
     ClientAuth auth;
-    if (!screenAuthed(services, req, res, auth)) return;
+    if (!screenAuthed(services, req, res, auth)) { return; }
     Json body;
     satellite::screen::CreateStreamRequest createReq;
     if (!jsonRequestBody(req.body, body) ||
         !satellite::screen::parseCreateStreamRequest(body, createReq)) {
-        replyV8RegistryError(res, satellite::screen::RegistryError::InvalidRequest);
+        replyV8DomainError(res, satellite::screen::DomainError::InvalidRequest);
         return;
     }
     satellite::screen::ScreenCaller caller{auth.deviceId, auth.device.name, auth.pairingKey,
@@ -1297,61 +1286,93 @@ static void createStreamV8Route(const RouteServices& services, const Request& re
     satellite::screen::StreamEntry entry;
     satellite::screen::StreamSalt salt{};
     satellite::screen::ViewerTag tag{};
-    uint16_t port = 0;
+    uint16_t port = 0U;
     const auto out = services.screen->createStreamV8(caller, auth.device.role, createReq, &entry,
                                                      &salt, &tag, &port);
     sodium_memzero(caller.pairingKey.data(), caller.pairingKey.size());
-    if (out.error != satellite::screen::RegistryError::None) {
-        replyV8RegistryError(res, out.error, out.maxVirtualDisplays, out.fallbackAttachDisplayId);
+    if (out.error != satellite::screen::DomainError::None) {
+        replyV8DomainError(res, out.error, out.maxVirtualDisplays, out.fallbackAttachDisplayId,
+                           out.installedVersion, out.bundledVersion);
         return;
     }
+    const auto ov = services.screen->overview();
     res.status = 201;
+    // ERR-WIRE-02: full 13-field 201 Created response for zero-RTT client launch.
     JsonOut j;
     j["ok"] = true;
     j["stream"] = satellite::screen::streamEntryJson(entry, auth.device.role == DeviceRole::Admin);
     j["port"] = port;
     j["salt"] = hexEncode(salt.data(), salt.size());
     j["viewerTag"] = hexEncode(tag.data(), tag.size());
+    j["aead"] = entry.params.cipher == satellite::screen::MediaCipher::Aes256Gcm
+                    ? "aes256gcm"
+                    : "chacha20poly1305";
+    j["reportEveryFrames"] = entry.params.reportEveryFrames;
+    j["maxFrameBytes"] = satellite::screen::STREAM_MAX_FRAME_BYTES;
+    j["audioChannels"] = entry.hasAudio ? entry.params.audioChannels : uint8_t{0U};
+    j["capturedChannels"] = ov.capturedAudioChannels;
+    j["fastPath"] = 2;
+    j["displayId"] = entry.displaySourceId;
+    j["inputPolicy"] = satellite::screen::inputControlModeName(entry.inputPolicy.mode);
     replyJson(res, jsonDump(j));
 }
 
 static void patchStreamV8Route(const RouteServices& services, const Request& req, Response& res) {
     ClientAuth auth;
-    if (!screenAuthed(services, req, res, auth)) return;
-    const uint32_t streamId =
+    if (!screenAuthed(services, req, res, auth)) { return; }
+    const auto streamId =
         static_cast<uint32_t>(std::strtoul(req.matches[1].str().c_str(), nullptr, 10));
     Json body;
     satellite::screen::PatchStreamRequest patchReq;
     if (!jsonRequestBody(req.body, body) ||
         !satellite::screen::parsePatchStreamRequest(body, patchReq)) {
-        replyV8RegistryError(res, satellite::screen::RegistryError::InvalidRequest);
+        replyV8DomainError(res, satellite::screen::DomainError::InvalidRequest);
         return;
     }
     satellite::screen::StreamEntry entry;
-    const auto out =
-        services.screen->patchStreamV8(auth.deviceId, auth.device.role, streamId, patchReq, &entry);
-    if (out.error != satellite::screen::RegistryError::None) {
-        replyV8RegistryError(res, out.error);
+    satellite::screen::StreamSalt salt{};
+    satellite::screen::ViewerTag tag{};
+    uint16_t port = 0U;
+    const auto out = services.screen->patchStreamV8(auth.deviceId, auth.device.role, streamId,
+                                                    patchReq, &entry, &salt, &tag, &port);
+    if (out.error != satellite::screen::DomainError::None) {
+        replyV8DomainError(res, out.error);
         return;
     }
+    const auto ov = services.screen->overview();
     JsonOut j;
     j["ok"] = true;
     j["fastPath"] = out.fastPath;
     j["stream"] = satellite::screen::streamEntryJson(entry, auth.device.role == DeviceRole::Admin);
+    j["audioChannels"] = entry.hasAudio ? entry.params.audioChannels : uint8_t{0U};
+    j["capturedChannels"] = ov.capturedAudioChannels;
+    j["displayId"] = entry.displaySourceId;
+    j["inputPolicy"] = satellite::screen::inputControlModeName(entry.inputPolicy.mode);
+    // ERR-WIRE-02: fastPath 3 rotated streamId returns fresh media credentials immediately.
+    if (out.fastPath == 3U) {
+        j["port"] = port;
+        j["salt"] = hexEncode(salt.data(), salt.size());
+        j["viewerTag"] = hexEncode(tag.data(), tag.size());
+        j["aead"] = entry.params.cipher == satellite::screen::MediaCipher::Aes256Gcm
+                        ? "aes256gcm"
+                        : "chacha20poly1305";
+        j["reportEveryFrames"] = entry.params.reportEveryFrames;
+        j["maxFrameBytes"] = satellite::screen::STREAM_MAX_FRAME_BYTES;
+    }
     replyJson(res, jsonDump(j));
 }
 
 static void deleteStreamV8Route(const RouteServices& services, const Request& req, Response& res) {
     ClientAuth auth;
-    if (!screenAuthed(services, req, res, auth)) return;
-    const uint32_t streamId =
+    if (!screenAuthed(services, req, res, auth)) { return; }
+    const auto streamId =
         static_cast<uint32_t>(std::strtoul(req.matches[1].str().c_str(), nullptr, 10));
     const bool stopApp = req.has_param("stopApp") && (req.get_param_value("stopApp") == "1" ||
                                                       req.get_param_value("stopApp") == "true");
     const auto out =
         services.screen->deleteStreamV8(auth.deviceId, auth.device.role, streamId, stopApp);
-    if (out.error != satellite::screen::RegistryError::None) {
-        replyV8RegistryError(res, out.error);
+    if (out.error != satellite::screen::DomainError::None) {
+        replyV8DomainError(res, out.error);
         return;
     }
     JsonOut j;
@@ -1363,29 +1384,29 @@ static void deleteStreamV8Route(const RouteServices& services, const Request& re
 static void screenDisplaysV8Route(const RouteServices& services, const Request& req,
                                   Response& res) {
     ClientAuth auth;
-    if (!screenAuthed(services, req, res, auth)) return;
-    const auto snap = services.screen->registrySnapshot(auth.deviceId, auth.device.role);
+    if (!screenAuthed(services, req, res, auth)) { return; }
+    const auto roster = services.screen->streamsRoster(auth.deviceId, auth.device.role);
     const auto ov = services.screen->overview();
-    replyJson(res,
-              jsonDump(satellite::screen::displaysResponseJson(snap, ov.virtualDisplayDriver)));
+    replyJson(res, jsonDump(satellite::screen::displaysResponseJson(
+                       roster, ov.virtualDisplayDriver, auth.device.role == DeviceRole::Admin)));
 }
 
 static void streamInputPolicyV8Route(const RouteServices& services, const Request& req,
                                      Response& res) {
     ClientAuth auth;
-    if (!screenAuthed(services, req, res, auth)) return;
-    const uint32_t streamId =
+    if (!screenAuthed(services, req, res, auth)) { return; }
+    const auto streamId =
         static_cast<uint32_t>(std::strtoul(req.matches[1].str().c_str(), nullptr, 10));
     const Json body = parseBody(req.body);
     const auto parsed = satellite::screen::parseInputControlMode(jsonStr(body, "inputPolicy"));
     if (!parsed) {
-        replyV8RegistryError(res, satellite::screen::RegistryError::InvalidRequest);
+        replyV8DomainError(res, satellite::screen::DomainError::InvalidRequest);
         return;
     }
     const auto err =
         services.screen->setStreamInputPolicy(auth.deviceId, auth.device.role, streamId, *parsed);
-    if (err != satellite::screen::RegistryError::None) {
-        replyV8RegistryError(res, err);
+    if (err != satellite::screen::DomainError::None) {
+        replyV8DomainError(res, err);
         return;
     }
     JsonOut j;
@@ -1397,12 +1418,12 @@ static void streamInputPolicyV8Route(const RouteServices& services, const Reques
 
 static void panicMuteV8Route(const RouteServices& services, const Request& req, Response& res) {
     ClientAuth auth;
-    if (!screenAuthed(services, req, res, auth)) return;
+    if (!screenAuthed(services, req, res, auth)) { return; }
     const Json body = parseBody(req.body);
     const bool muted = jsonBool(body, "muted", true);
     const auto err = services.screen->setPanicMuteGuests(auth.device.role, muted);
-    if (err != satellite::screen::RegistryError::None) {
-        replyV8RegistryError(res, err);
+    if (err != satellite::screen::DomainError::None) {
+        replyV8DomainError(res, err);
         return;
     }
     JsonOut j;
@@ -1417,6 +1438,9 @@ static void registerScreenRoutes(httplib::Server& server, const RouteServices& s
     });
     server.Post("/api/screen", [services](const Request& req, Response& res) {
         writeScreenRoute(services, req, res);
+    });
+    server.Get("/api/screen/streams", [services](const Request& req, Response& res) {
+        listStreamsV8Route(services, req, res);
     });
     server.Post("/api/screen/streams", [services](const Request& req, Response& res) {
         createStreamV8Route(services, req, res);
@@ -1442,6 +1466,9 @@ static void registerScreenRoutes(httplib::Server& server, const RouteServices& s
     });
     server.Get("/api/screen/library", [services](const Request& req, Response& res) {
         screenLibraryRoute(services, req, res);
+    });
+    server.Post("/api/screen/apps/refresh", [services](const Request& req, Response& res) {
+        refreshAppsRoute(services, req, res);
     });
     server.Get(R"(/api/screen/apps/([^/]+)/art)", [services](const Request& req, Response& res) {
         screenAppArtRoute(services, req, res);

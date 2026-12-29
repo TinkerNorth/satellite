@@ -85,7 +85,7 @@ class ConfigStore {
     std::atomic<bool> audioMic_{true};
     std::atomic<bool> audioSpeaker_{true};
     std::atomic<bool> audioHaptics_{true};
-    std::atomic<bool> allowMouseControl_{true};
+    std::atomic<bool> allowMouseControl_{false};
     std::atomic<bool> allowKeyboardControl_{false};
     std::atomic<bool> allowClipboardSync_{false};
     std::atomic<bool> allowRemoteSleep_{false};

@@ -80,6 +80,31 @@ inline constexpr uint8_t VIDEO_FLAG_FEC_GF16 = 0x10;
 inline constexpr uint8_t VIDEO_FLAG_INTRA_ONLY = 0x20;
 inline constexpr uint8_t AUDIO_FLAG_REDUNDANT = 0x01;
 inline constexpr uint8_t AUDIO_FLAG_PCM16 = 0x02;
+// Bits 2..3 (0x0C) carry the active audio channel count on the UDP media lane:
+//   0b00 = legacy / unspecified, 0b01 = 2.0 stereo, 0b10 = 5.1, 0b11 = 7.1.
+inline constexpr uint8_t AUDIO_FLAG_CH_SHIFT = 2U;
+inline constexpr uint8_t AUDIO_FLAG_CH_MASK = 0x0CU;
+
+constexpr uint8_t encodeAudioChannelFlags(uint8_t channels) noexcept {
+    if (channels >= 8U) return static_cast<uint8_t>(3U << AUDIO_FLAG_CH_SHIFT);
+    if (channels >= 6U) return static_cast<uint8_t>(2U << AUDIO_FLAG_CH_SHIFT);
+    if (channels >= 1U) return static_cast<uint8_t>(1U << AUDIO_FLAG_CH_SHIFT);
+    return 0U;
+}
+
+// Returns 0 for legacy packets (bits 2..3 == 0), else 2, 6, or 8.
+constexpr uint8_t decodeAudioChannelFlags(uint8_t flags) noexcept {
+    switch ((static_cast<uint32_t>(flags) & AUDIO_FLAG_CH_MASK) >> AUDIO_FLAG_CH_SHIFT) {
+    case 1U:
+        return 2U;
+    case 2U:
+        return 6U;
+    case 3U:
+        return 8U;
+    default:
+        return 0U;
+    }
+}
 inline constexpr uint8_t CURSOR_FLAG_VISIBLE = 0x01;
 inline constexpr uint8_t CURSOR_FLAG_HAS_SHAPE = 0x02;
 inline constexpr uint8_t CURSOR_FLAG_STANDARD_SHAPE = 0x04;
@@ -118,6 +143,7 @@ enum class EndReason : uint8_t {
     Shutdown = 11,
     Restarted = 12,
     ViewerFailed = 13,
+    AdminStopped = 14,
 };
 
 // The string the state's `ended.reason` carries; "" for None.

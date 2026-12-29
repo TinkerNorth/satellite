@@ -287,8 +287,17 @@ void WinEncodePipeline::encodeLoop() {
             }
         }
 
+        // MS-SAT-2C: NEVER poll sink_->takeOrder() before Frame 0 has been converted!
+        // Consuming the opening Keyframe order without answering it deadlocks PictureLink.
+        if (!hasConvertedFrame) {
+            const HANDLE waits[2] = {stopEvent_.get(), frameWakeEvent_.get()};
+            const DWORD res = WaitForMultipleObjects(2U, waits, FALSE, INFINITE);
+            if (res == WAIT_OBJECT_0) break;
+            continue;
+        }
+
         const std::optional<PictureOrder> order = sink_->takeOrder(fresh);
-        if (!order || !hasConvertedFrame) {
+        if (!order) {
             const HANDLE waits[3] = {stopEvent_.get(), frameWakeEvent_.get(), orderEvent_.get()};
             const DWORD res = WaitForMultipleObjects(3U, waits, FALSE, INFINITE);
             if (res == WAIT_OBJECT_0) break;
@@ -319,14 +328,10 @@ void WinEncodePipeline::encodeLoop() {
                                       .count());
 
         if (out.status == WinEncodeStatus::Ok) {
-            const ColorProfile cp = spec_.video.hdr10 ? ColorProfile::Hdr10PqBt2020Limited
-                                                      : ColorProfile::SdrBt709Limited;
-            const std::span<const uint8_t> clean = sanitizeWindowsAnnexB(
-                spec_.video.codec, out.annexB, sanitizeScratch_, cp,
-                spec_.video.hdr10 ? std::optional<Hdr10MasteringMetadata>(Hdr10MasteringMetadata{})
-                                  : std::nullopt);
+            // LIVE-SAT-6: encoders (NVENC/AMF/oneVPL/MFT) already run single-pass Annex-B
+            // sanitization with VUI/HDR10 SEI; avoid redundant second parse/copy on hot path.
             EncodedPicture pic;
-            pic.annexB = clean;
+            pic.annexB = out.annexB;
             pic.frame = order->frame;
             pic.refFrame = forceKey ? 0U : order->refFrame;
             pic.capturedAt = lastCapturedAt;

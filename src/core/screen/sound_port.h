@@ -120,6 +120,7 @@ struct SoundStartResult {
     SoundReason reason = SoundReason::CaptureFailed; // why not
     std::string detail;                              // as in SoundSupport
     int64_t code = 0;
+    uint8_t capturedChannels = 0U;
 };
 
 // Control calls only, one thread at a time.

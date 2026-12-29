@@ -43,6 +43,7 @@ std::unique_ptr<screen::ICastPort> castPort(std::string_view version,
     setup.machineId = ensureMachineId();
     setup.wallClockS = wallClockS;
     setup.media = std::move(media);
+    setup.maxReconnectRetries = 3U; // WEB-CAST-06: bounded 1s/2s/4s reconnect backoff
     return std::make_unique<CastControl>(std::move(setup));
 }
 

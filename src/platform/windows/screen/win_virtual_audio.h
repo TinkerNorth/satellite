@@ -102,7 +102,8 @@ struct VirtualAudioEndpointInfo {
 
 class WinVirtualAudioManager {
   public:
-    WinVirtualAudioManager() noexcept = default;
+    explicit WinVirtualAudioManager(std::wstring journalPathOverride = {}) noexcept
+        : journalPathOverride_(std::move(journalPathOverride)) {}
     ~WinVirtualAudioManager() = default;
     WinVirtualAudioManager(const WinVirtualAudioManager&) = delete;
     WinVirtualAudioManager& operator=(const WinVirtualAudioManager&) = delete;
@@ -114,7 +115,7 @@ class WinVirtualAudioManager {
     // Checks %LOCALAPPDATA%\TinkerNorth\Satellite\audio_state_journal.json for
     // an uncleaned prior session whose owner PID has exited and restores the
     // saved default render endpoints / mute state.
-    static void recoverDirtyJournalOnStartup();
+    static void recoverDirtyJournalOnStartup(std::wstring_view journalPathOverride = {});
 
     // Tier A: snapshots current default render endpoints across all 3 roles,
     // writes + fsyncs the atomic journal, and switches defaults to `sink` via
@@ -140,10 +141,16 @@ class WinVirtualAudioManager {
     const std::string& activeVirtualSinkId() const noexcept { return activeVirtualSinkId_; }
 
   private:
+    std::wstring effectiveJournalPath() const;
+    std::wstring journalPathOverride_;
     static std::wstring journalPath();
     static bool isPidAlive(uint64_t pid) noexcept;
-    static bool writeJournalAtomic(const AudioStateJournal& journal);
-    static bool readJournal(AudioStateJournal& out);
+    static bool writeJournalAtomic(const AudioStateJournal& journal,
+                                   const std::wstring& pathOverride = {});
+    static bool readJournal(AudioStateJournal& out, const std::wstring& pathOverride = {});
+    static bool isEndpointKnownVirtual(IMMDeviceEnumerator* enumerator,
+                                       const std::string& endpointId);
+    static std::string findFirstPhysicalRenderEndpoint(IMMDeviceEnumerator* enumerator);
     static bool readDefaultEndpointId(IMMDeviceEnumerator* enumerator, int role,
                                       std::string& outId);
     static bool setDefaultEndpointValidated(const std::string& targetId, int role,

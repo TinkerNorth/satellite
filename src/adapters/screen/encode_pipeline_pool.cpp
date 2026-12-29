@@ -18,6 +18,7 @@ bool FanoutPictureSink::addSubscriber(uint32_t streamId, IPictureSink* sink) noe
     // Update in place if streamId already present.
     for (Slot& slot : slots_) {
         if (slot.streamId.load(std::memory_order_acquire) == streamId) {
+            slot.needsInitialKeyframe.store(true, std::memory_order_release);
             slot.sink.store(sink, std::memory_order_seq_cst);
             return true;
         }
@@ -25,6 +26,7 @@ bool FanoutPictureSink::addSubscriber(uint32_t streamId, IPictureSink* sink) noe
     for (Slot& slot : slots_) {
         if (slot.sink.load(std::memory_order_seq_cst) == nullptr) {
             slot.streamId.store(streamId, std::memory_order_relaxed);
+            slot.needsInitialKeyframe.store(true, std::memory_order_release);
             slot.sink.store(sink, std::memory_order_seq_cst);
             return true;
         }
@@ -39,6 +41,7 @@ void FanoutPictureSink::removeSubscriber(uint32_t streamId) noexcept {
             // Dekker sync with hotPass_.enter() (both seq_cst) guarantees the encode
             // thread either observes nullptr before entering or finishes before waitForHotPass.
             slot.sink.store(nullptr, std::memory_order_seq_cst);
+            slot.needsInitialKeyframe.store(false, std::memory_order_release);
             slot.streamId.store(0U, std::memory_order_release);
             removed = true;
         }
@@ -71,11 +74,22 @@ IPictureSink* FanoutPictureSink::findAttachedSink(uint32_t streamId) const noexc
     return nullptr;
 }
 
+void FanoutPictureSink::clearInitialKeyframeFlag(uint32_t streamId) noexcept {
+    if (streamId == 0U) return;
+    for (Slot& slot : slots_) {
+        if (slot.streamId.load(std::memory_order_relaxed) == streamId) {
+            slot.needsInitialKeyframe.store(false, std::memory_order_release);
+            return;
+        }
+    }
+}
+
 std::optional<PictureOrder> FanoutPictureSink::takeOrder(bool fresh) noexcept {
     hotPass_.enter();
     pendingCount_ = 0U;
     std::optional<PictureOrder> aggregated;
     bool wantsKeyframe = false;
+    bool anyNeedsInitialKeyframe = false;
     bool wantsAgain = false;
     uint32_t repairRef = 0U;
     bool hasRepair = false;
@@ -84,13 +98,18 @@ std::optional<PictureOrder> FanoutPictureSink::takeOrder(bool fresh) noexcept {
         IPictureSink* const sub = slot.sink.load(std::memory_order_seq_cst);
         if (sub == nullptr) continue;
         const uint32_t sid = slot.streamId.load(std::memory_order_relaxed);
+        const bool subNeedsInitialKey = slot.needsInitialKeyframe.load(std::memory_order_acquire);
         const std::optional<PictureOrder> ord = sub->takeOrder(fresh);
         if (!ord) continue;
         if (pendingCount_ < pendingStreamIds_.size()) {
             pendingStreamIds_[pendingCount_] = sid;
             pendingFrames_[pendingCount_] = ord->frame;
+            pendingRefFrames_[pendingCount_] = ord->refFrame;
+            pendingWantedKeyframe_[pendingCount_] =
+                (ord->kind == PictureOrderKind::Keyframe) || subNeedsInitialKey;
             ++pendingCount_;
         }
+        if (subNeedsInitialKey) anyNeedsInitialKeyframe = true;
         if (!aggregated) {
             aggregated = *ord;
         } else {
@@ -111,9 +130,16 @@ std::optional<PictureOrder> FanoutPictureSink::takeOrder(bool fresh) noexcept {
     }
 
     if (aggregated) {
-        if (wantsKeyframe) {
+        // Shared encoder Repair orders cannot satisfy differing per-subscriber refFrames;
+        // promote Repair to Keyframe whenever 2+ subscribers share the pipeline (MS-SAT-2B).
+        if (hasRepair && pendingCount_ > 1U) wantsKeyframe = true;
+
+        if (wantsKeyframe || anyNeedsInitialKeyframe) {
             const auto now = std::chrono::steady_clock::now();
-            if (lastKeyframeAt_ == std::chrono::steady_clock::time_point{} ||
+            // Newly joined subscribers bypass KEYFRAME_COOLDOWN so they receive their opening
+            // IDR immediately (ERR-WIRE-19).
+            if (anyNeedsInitialKeyframe ||
+                lastKeyframeAt_ == std::chrono::steady_clock::time_point{} ||
                 (now - lastKeyframeAt_) >= KEYFRAME_COOLDOWN || pendingCount_ <= 1U) {
                 aggregated->kind = PictureOrderKind::Keyframe;
                 aggregated->refFrame = 0U;
@@ -134,12 +160,27 @@ std::optional<PictureOrder> FanoutPictureSink::takeOrder(bool fresh) noexcept {
 
 void FanoutPictureSink::onPicture(const EncodedPicture& picture) noexcept {
     hotPass_.enter();
+    const bool isKeyframe = (picture.refFrame == 0U);
     for (size_t i = 0U; i < pendingCount_; ++i) {
-        IPictureSink* const sub = findAttachedSink(pendingStreamIds_[i]);
+        const uint32_t sid = pendingStreamIds_[i];
+        IPictureSink* const sub = findAttachedSink(sid);
         if (sub == nullptr) continue;
-        EncodedPicture perSub = picture;
-        perSub.frame = pendingFrames_[i];
-        sub->onPicture(perSub);
+        if (isKeyframe) {
+            EncodedPicture perSub = picture;
+            perSub.frame = pendingFrames_[i];
+            perSub.refFrame = 0U;
+            clearInitialKeyframeFlag(sid);
+            sub->onPicture(perSub);
+        } else if (pendingWantedKeyframe_[i] || pendingRefFrames_[i] == 0U) {
+            // ERR-WIRE-19: NEVER stamp refFrame = 0 onto a delta P-frame! Signal LeftOut so
+            // the subscriber's SendController preserves its keyframe order cleanly.
+            sub->onLeftOut();
+        } else {
+            EncodedPicture perSub = picture;
+            perSub.frame = pendingFrames_[i];
+            perSub.refFrame = pendingRefFrames_[i];
+            sub->onPicture(perSub);
+        }
     }
     pendingCount_ = 0U;
     hotPass_.leave();

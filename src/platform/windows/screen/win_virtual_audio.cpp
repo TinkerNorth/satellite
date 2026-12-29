@@ -301,7 +301,30 @@ bool isOurGamepadEndpoint(IMMDevice* device, std::vector<std::string>& outHardwa
     return scanner.result().isOurs();
 }
 
+class ScopedAudioJournalLock {
+  public:
+    ScopedAudioJournalLock() noexcept {
+        mtx_ = CreateMutexW(nullptr, FALSE, L"Local\\SatelliteAudioStateJournal");
+        if (mtx_ != nullptr) { (void)WaitForSingleObject(mtx_, 2000U); }
+    }
+    ~ScopedAudioJournalLock() {
+        if (mtx_ != nullptr) {
+            (void)ReleaseMutex(mtx_);
+            CloseHandle(mtx_);
+        }
+    }
+    ScopedAudioJournalLock(const ScopedAudioJournalLock&) = delete;
+    ScopedAudioJournalLock& operator=(const ScopedAudioJournalLock&) = delete;
+
+  private:
+    HANDLE mtx_ = nullptr;
+};
+
 } // namespace
+
+std::wstring WinVirtualAudioManager::effectiveJournalPath() const {
+    return journalPathOverride_.empty() ? journalPath() : journalPathOverride_;
+}
 
 std::wstring WinVirtualAudioManager::journalPath() {
     wchar_t base[MAX_PATH]{};
@@ -328,8 +351,10 @@ bool WinVirtualAudioManager::isPidAlive(uint64_t pid) noexcept {
     return wait == WAIT_TIMEOUT;
 }
 
-bool WinVirtualAudioManager::writeJournalAtomic(const AudioStateJournal& journal) {
-    const std::wstring path = journalPath();
+bool WinVirtualAudioManager::writeJournalAtomic(const AudioStateJournal& journal,
+                                                const std::wstring& pathOverride) {
+    const ScopedAudioJournalLock lock;
+    const std::wstring path = pathOverride.empty() ? journalPath() : pathOverride;
     const std::wstring tmp = path + L".tmp";
     const std::string data = serializeAudioStateJournal(journal);
 
@@ -349,9 +374,10 @@ bool WinVirtualAudioManager::writeJournalAtomic(const AudioStateJournal& journal
                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
 }
 
-bool WinVirtualAudioManager::readJournal(AudioStateJournal& out) {
+bool WinVirtualAudioManager::readJournal(AudioStateJournal& out, const std::wstring& pathOverride) {
+    const ScopedAudioJournalLock lock;
     out = {};
-    const std::wstring path = journalPath();
+    const std::wstring path = pathOverride.empty() ? journalPath() : pathOverride;
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
@@ -368,6 +394,51 @@ bool WinVirtualAudioManager::readJournal(AudioStateJournal& out) {
     CloseHandle(file);
     if (ok == FALSE || readBytes != static_cast<DWORD>(raw.size())) return false;
     return parseAudioStateJournal(raw, out);
+}
+
+bool WinVirtualAudioManager::isEndpointKnownVirtual(IMMDeviceEnumerator* enumerator,
+                                                    const std::string& endpointId) {
+    if (enumerator == nullptr || endpointId.empty()) return false;
+    IMMDevice* dev = nullptr;
+    if (FAILED(enumerator->GetDevice(utf8ToWide(endpointId).c_str(), &dev)) || dev == nullptr) {
+        return false;
+    }
+    std::vector<std::string> hwIds;
+    const bool isPad = isOurGamepadEndpoint(dev, hwIds);
+    const std::string friendly = readEndpointProp(dev, kPkeyFriendlyName);
+    const std::string desc = readEndpointProp(dev, kPkeyDeviceDesc);
+    dev->Release();
+    return isPad || isKnownVirtualRenderEndpoint(friendly, desc, hwIds);
+}
+
+std::string
+WinVirtualAudioManager::findFirstPhysicalRenderEndpoint(IMMDeviceEnumerator* enumerator) {
+    if (enumerator == nullptr) return {};
+    IMMDeviceCollection* col = nullptr;
+    if (FAILED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &col)) ||
+        col == nullptr) {
+        return {};
+    }
+    std::string found;
+    UINT count = 0;
+    if (SUCCEEDED(col->GetCount(&count))) {
+        for (UINT i = 0; i < count; ++i) {
+            IMMDevice* dev = nullptr;
+            if (FAILED(col->Item(i, &dev)) || dev == nullptr) continue;
+            std::vector<std::string> hwIds;
+            const bool isPad = isOurGamepadEndpoint(dev, hwIds);
+            const std::string friendly = readEndpointProp(dev, kPkeyFriendlyName);
+            const std::string desc = readEndpointProp(dev, kPkeyDeviceDesc);
+            if (!isPad && !isKnownVirtualRenderEndpoint(friendly, desc, hwIds)) {
+                found = readEndpointId(dev);
+                dev->Release();
+                break;
+            }
+            dev->Release();
+        }
+    }
+    col->Release();
+    return found;
 }
 
 bool WinVirtualAudioManager::readDefaultEndpointId(IMMDeviceEnumerator* enumerator, int role,
@@ -474,9 +545,10 @@ WinVirtualAudioManager::findVirtualRenderEndpoint(IMMDeviceEnumerator* enumerato
     return out;
 }
 
-void WinVirtualAudioManager::recoverDirtyJournalOnStartup() {
+void WinVirtualAudioManager::recoverDirtyJournalOnStartup(std::wstring_view journalPathOverride) {
+    const std::wstring overrideStr(journalPathOverride);
     AudioStateJournal dirty;
-    if (!readJournal(dirty) || !dirty.active) return;
+    if (!readJournal(dirty, overrideStr) || !dirty.active) return;
     if (dirty.ownerPid != 0ULL && dirty.ownerPid != static_cast<uint64_t>(GetCurrentProcessId()) &&
         isPidAlive(dirty.ownerPid)) {
         return;
@@ -522,7 +594,7 @@ void WinVirtualAudioManager::recoverDirtyJournalOnStartup() {
 
     dirty.active = false;
     dirty.mutedBySatellite = false;
-    writeJournalAtomic(dirty);
+    writeJournalAtomic(dirty, overrideStr);
 }
 
 bool WinVirtualAudioManager::activateVirtualSink(IMMDeviceEnumerator* enumerator,
@@ -533,18 +605,44 @@ bool WinVirtualAudioManager::activateVirtualSink(IMMDeviceEnumerator* enumerator
         return false;
     }
 
+    const std::wstring jPath = effectiveJournalPath();
+    AudioStateJournal existing;
+    const bool hasExisting = readJournal(existing, jPath);
+    const auto selfPid = static_cast<uint64_t>(GetCurrentProcessId());
+    if (hasExisting && existing.active && existing.ownerPid != 0ULL &&
+        existing.ownerPid != selfPid && isPidAlive(existing.ownerPid)) {
+        errorDetail = "audio_state_journal.json is actively owned by another live Satellite PID";
+        return false;
+    }
+
+    std::string fallbackPhysical = findFirstPhysicalRenderEndpoint(enumerator);
+    const auto resolvePrior = [&](int role, const std::string& prevPrior) -> std::string {
+        std::string cur;
+        if (readDefaultEndpointId(enumerator, role, cur) && !cur.empty() &&
+            cur != sink.endpointId && !isEndpointKnownVirtual(enumerator, cur)) {
+            return cur;
+        }
+        // LIVE-SAT-4: NEVER record a virtual sink (e.g. Steam Streaming Speakers) as prior*Id!
+        if (!prevPrior.empty() && prevPrior != sink.endpointId &&
+            !isEndpointKnownVirtual(enumerator, prevPrior)) {
+            return prevPrior;
+        }
+        return fallbackPhysical;
+    };
+
     journal_ = {};
     journal_.version = 1U;
     journal_.active = true;
-    journal_.ownerPid = static_cast<uint64_t>(GetCurrentProcessId());
-    readDefaultEndpointId(enumerator, static_cast<int>(eConsole), journal_.priorConsoleId);
-    readDefaultEndpointId(enumerator, static_cast<int>(eMultimedia), journal_.priorMultimediaId);
-    readDefaultEndpointId(enumerator, static_cast<int>(eCommunications),
-                          journal_.priorCommunicationsId);
+    journal_.ownerPid = selfPid;
+    journal_.priorConsoleId = resolvePrior(static_cast<int>(eConsole), existing.priorConsoleId);
+    journal_.priorMultimediaId =
+        resolvePrior(static_cast<int>(eMultimedia), existing.priorMultimediaId);
+    journal_.priorCommunicationsId =
+        resolvePrior(static_cast<int>(eCommunications), existing.priorCommunicationsId);
 
     const std::string probeId =
         !journal_.priorConsoleId.empty() ? journal_.priorConsoleId : sink.endpointId;
-    if (!writeJournalAtomic(journal_)) {
+    if (!writeJournalAtomic(journal_, jPath)) {
         errorDetail = "failed to persist audio_state_journal.json";
         return false;
     }
@@ -600,14 +698,15 @@ bool WinVirtualAudioManager::muteEndpointWithJournal(IMMDevice* endpoint,
     journal_.ownerPid = static_cast<uint64_t>(GetCurrentProcessId());
     journal_.mutedEndpointId = endpointId;
     journal_.mutedBySatellite = true;
-    writeJournalAtomic(journal_);
+    const std::wstring jPath = effectiveJournalPath();
+    writeJournalAtomic(journal_, jPath);
 
     const HRESULT setHr = setMute(vol, TRUE, nullptr);
     vol->Release();
     if (FAILED(setHr)) {
         journal_.mutedBySatellite = false;
         journal_.active = virtualSinkActive_;
-        writeJournalAtomic(journal_);
+        writeJournalAtomic(journal_, jPath);
         errorDetail = "IAudioEndpointVolume::SetMute(TRUE) failed";
         return false;
     }
@@ -629,7 +728,7 @@ void WinVirtualAudioManager::unmuteEndpoint(IMMDeviceEnumerator* enumerator) {
     journal_.mutedBySatellite = false;
     journal_.mutedEndpointId.clear();
     journal_.active = virtualSinkActive_;
-    writeJournalAtomic(journal_);
+    writeJournalAtomic(journal_, effectiveJournalPath());
 }
 
 void WinVirtualAudioManager::restoreAll(IMMDeviceEnumerator* enumerator) {
@@ -658,7 +757,7 @@ void WinVirtualAudioManager::restoreAll(IMMDeviceEnumerator* enumerator) {
     if (journal_.active) {
         journal_.active = false;
         journal_.mutedBySatellite = false;
-        writeJournalAtomic(journal_);
+        writeJournalAtomic(journal_, effectiveJournalPath());
     }
 }
 

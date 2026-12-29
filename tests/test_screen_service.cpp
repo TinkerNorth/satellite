@@ -84,8 +84,8 @@ void testPlayAndStop() {
 
     TEST("the operator's stop ends it with its reason, and the pipeline and the hold go");
     host.screen.stopShowing();
-    EXPECT(phone.wasTold(EndReason::Stopped));
-    EXPECT(phone.endedWith() == EndReason::Stopped);
+    EXPECT(phone.wasTold(EndReason::AdminStopped));
+    EXPECT(phone.endedWith() == EndReason::AdminStopped);
     EXPECT(waitUntil([&] { return !host.keepAwake.awake; }));
     const ScreenOverview after = host.screen.overview();
     EXPECT(isNowhere(after.picture) && isNowhere(after.sound));
@@ -554,7 +554,7 @@ void testTheTray() {
     before = told;
     tray.stopEverything();
     EXPECT(told > before);
-    EXPECT(phone.wasTold(EndReason::Stopped) && tablet.wasTold(EndReason::Stopped));
+    EXPECT(phone.wasTold(EndReason::AdminStopped) && tablet.wasTold(EndReason::AdminStopped));
     EXPECT_EQ(posted(tray), std::string());
     EXPECT_EQ(menuOf(tray), std::string("[]"));
 
@@ -1676,12 +1676,12 @@ void testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays() {
         StreamSalt salt{};
         ViewerTag tag{};
         uint16_t port = 0U;
-        const CreateStreamOutcome out = host.screen.createStreamV8(dev.caller, DeviceRole::Admin,
-                                                                   req, &entry, &salt, &tag, &port);
-        EXPECT_EQ(out.error, RegistryError::None);
+        const DomainCreateStreamOutcome out = host.screen.createStreamV8(
+            dev.caller, DeviceRole::Admin, req, &entry, &salt, &tag, &port);
+        EXPECT_EQ(out.error, DomainError::None);
         outSid = out.streamId;
         if (outDisplayId != nullptr) *outDisplayId = entry.displaySourceId;
-        if (out.error != RegistryError::None) return false;
+        if (out.error != DomainError::None) return false;
         StreamOffer offer;
         offer.id = out.streamId;
         offer.cipher = entry.params.cipher;
@@ -1740,9 +1740,9 @@ void testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays() {
     EXPECT(metrics.orderChangedCalls.load() > 0U);
 
     EXPECT_EQ(host.screen.deleteStreamV8(v1.caller.deviceId, DeviceRole::Admin, sid1).error,
-              RegistryError::None);
+              DomainError::None);
     EXPECT_EQ(host.screen.deleteStreamV8(v2.caller.deviceId, DeviceRole::Admin, sid2).error,
-              RegistryError::None);
+              DomainError::None);
     EXPECT(waitUntil(
         [&] { return metrics.pipesActive.load() == 0U && metrics.hubsActive.load() == 0U; }));
 

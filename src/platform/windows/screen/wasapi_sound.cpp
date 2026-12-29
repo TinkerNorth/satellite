@@ -1399,7 +1399,7 @@ void WasapiSoundPort::captureLoop(const SoundStart& what, ISoundSink& sink,
 
         MuteGuardSink guardedSink(sink, continuityProbe, tierBMuteGuard);
         ResetEvent(audioEvent);
-        finishHandshake({true, SoundReason::None, {}, 0});
+        finishHandshake({true, SoundReason::None, {}, 0, pipeline.outputChannels()});
 
         // Hot capture loop: zero locks, zero COM mute/journal disk I/O, zero allocations.
         bool needReopen = false;
