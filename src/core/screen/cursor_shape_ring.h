@@ -51,7 +51,7 @@ class CursorShapeRing {
         if (data.empty() || data.size() > MAX_CURSOR_SHAPE_BYTES) { return false; }
 
         const uint32_t curLatest = latestSlot_.load(std::memory_order_relaxed);
-        uint32_t victim = static_cast<uint32_t>((writeCursor_ + 1U) % CURSOR_SHAPE_RING_SLOTS);
+        auto victim = static_cast<uint32_t>((writeCursor_ + 1U) % CURSOR_SHAPE_RING_SLOTS);
         for (size_t i = 0U; i < CURSOR_SHAPE_RING_SLOTS; ++i) {
             const auto cand =
                 static_cast<uint32_t>((writeCursor_ + 1U + i) % CURSOR_SHAPE_RING_SLOTS);
