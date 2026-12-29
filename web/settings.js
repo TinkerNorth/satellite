@@ -375,7 +375,6 @@ function wireSettingsListenersOnce() {
   if (audio) {
     audio.addEventListener('change', () => {
       settingsApplyAudioSubState();
-    settingsApplyGamestreamSubState();
       settingsSaveImmediateToggle(audio, 'controllerAudio', 'controllerAudio', {
         onChange: settingsApplyAudioSubState,
       });
@@ -416,6 +415,23 @@ function wireSettingsListenersOnce() {
       });
     }
   });
+
+  const gsPinBtn = document.getElementById('settings-gamestream-pin-submit');
+  if (gsPinBtn) {
+    gsPinBtn.addEventListener('click', async () => {
+      const input = document.getElementById('settings-gamestream-pin');
+      const pin = input ? input.value.trim() : '';
+      if (!pin) return;
+      const res = await apiPostQuiet('/api/gamestream/pin', { pin }, 5000);
+      if (res.ok) {
+        if (input) input.value = '';
+        setScreenRow('settings-gamestream-pin-status', t('settings.gamestream.pin.accepted'));
+      } else {
+        setScreenRow('settings-gamestream-pin-status',
+                     (res.data && res.data.error) || t('settings.gamestream.pin.failed'));
+      }
+    });
+  }
 
   const ifaceSel = document.getElementById('settings-interface');
   if (ifaceSel) ifaceSel.addEventListener('change', settingsInterfaceChange);

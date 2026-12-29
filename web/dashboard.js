@@ -468,7 +468,7 @@ function openForgetDeviceModal(id, name, isLive, triggerBtn) {
   const body = document.getElementById('forget-modal-body');
   if (body) body.textContent = t('modal.forget.body', [name || id]);
   const warning = document.getElementById('forget-modal-warning');
-  if (warning) warning.style.display = isLive ? 'block' : 'none';
+  if (warning) patchHidden(warning, !isLive);
   openModal('forget-device-modal', {
     initialFocusId: 'forget-modal-cancel',
     returnFocusSelector: '#device-list button, #btn-pair-window',
@@ -624,9 +624,9 @@ async function dashRenderNetWarning() {
     if (d && d.lanIp) {
       const clientPort = (d.ports && d.ports.client) || 9443;
       patchText(lanAddr, d.lanIp + ':' + clientPort);
-      patchDisplay(lanRow, '');
+      patchHidden(lanRow, false);
     } else {
-      patchDisplay(lanRow, 'none');
+      patchHidden(lanRow, true);
     }
   }
   if (!el) return;
@@ -899,10 +899,18 @@ function updateConnections(d) {
         <span class="ctrl-battery ${bat.cls}" title="${esc(bat.title)}"><img class="ctrl-battery-icon" src="img/icons/${esc(bat.icon)}" alt="">${esc(bat.text)}</span>
         <span class="ctrl-motion ${m.cls}" title="${esc(m.title)}">${esc(m.text)}</span>
         <span class="ctrl-touchpad ${tp.cls}" title="${esc(tp.title)}">${esc(tp.text)}</span>
-        <span class="ctrl-lightbar ${lb.cls}" title="${esc(lb.title)}">${lb.swatch ? `<span class="lightbar-swatch" style="background:${esc(lb.swatch)}"></span>` : ''}${esc(lb.text)}</span>
+        <span class="ctrl-lightbar ${lb.cls}" title="${esc(lb.title)}">${lb.swatch ? `<span class="lightbar-swatch" data-swatch="${esc(lb.swatch)}"></span>` : ''}${esc(lb.text)}</span>
       </div>
     </div>`;
   }).join(''));
+
+  const swatchNodes = ctrlEl.querySelectorAll('.lightbar-swatch[data-swatch]');
+  for (let i = 0; i < swatchNodes.length; i++) {
+    const color = swatchNodes[i].getAttribute('data-swatch') || '';
+    if (/^#[0-9a-f]{6}$/i.test(color) && swatchNodes[i].style.backgroundColor !== color) {
+      swatchNodes[i].style.backgroundColor = color;
+    }
+  }
 
   const rateNodes = ctrlEl.querySelectorAll('.ctrl-input-rate');
   for (let i = 0; i < allCtrls.length && i < rateNodes.length; i++) {
@@ -1022,16 +1030,16 @@ function updatePairRequests(list) {
   const badge = document.getElementById('pair-badge');
   if (badge) {
     patchText(badge, String(reqs.length));
-    patchDisplay(badge, reqs.length > 0 ? '' : 'none');
+    patchHidden(badge, reqs.length === 0);
   }
 
   if (!dashboardActive || !section || !el) return;
   if (reqs.length === 0) {
-    patchDisplay(section, 'none');
+    patchHidden(section, true);
     setHTML(el, '');
     return;
   }
-  patchDisplay(section, '');
+  patchHidden(section, false);
 
   const acceptLabel = t('pairreq.accept');
   const denyLabel = t('pairreq.deny');
@@ -1253,7 +1261,7 @@ function renderBackendAlert(backend) {
     backendGuideAvailable = false;
     alert.classList.remove('show');
     const guide = document.getElementById('backend-guide');
-    patchDisplay(guide, 'none');
+    patchHidden(guide, true);
     backendGuideOpen = false;
     const toggleBtn = document.getElementById('backend-guide-toggle');
     if (toggleBtn && toggleBtn.getAttribute('aria-expanded') !== 'false') {
@@ -1495,10 +1503,10 @@ function renderDriverSummaryChip(rows, level) {
     const names = rows.map(b => driverShortName(b.id)).join(', ');
     patchText(txt, names ? t('dashboard.host.drivers-ready-with', [names])
                          : t('dashboard.host.drivers-ready'));
-    patchDisplay(chip, 'inline-flex');
+    patchHidden(chip, false);
     return;
   }
-  patchDisplay(chip, 'none');
+  patchHidden(chip, true);
 }
 
 function renderDriverBanner() {
@@ -1508,7 +1516,7 @@ function renderDriverBanner() {
     ? lastBackends.filter(b => b && DRIVER_BANNER_BACKENDS.includes(b.id))
     : [];
   if (rows.length === 0) {
-    patchDisplay(banner, 'none');
+    patchHidden(banner, true);
     renderDriverSummaryChip([], 'none');
     return;
   }
@@ -1536,13 +1544,13 @@ function renderDriverBanner() {
   if (level === 'ok') {
     driverInstallError = '';
     driverInstallErrorCode = '';
-    patchDisplay(banner, 'none');
+    patchHidden(banner, true);
     return;
   }
 
   banner.classList.toggle('driver-warn', level === 'warn');
   banner.classList.toggle('driver-err', level === 'err');
-  patchDisplay(banner, 'flex');
+  patchHidden(banner, false);
 
   const reconnectOnly = hmReconnectRunning && !restartPending &&
     !rows.some(b => !b.available || b.versionState === 'outdated' || !!b.upgradeRequired);
@@ -1725,7 +1733,7 @@ function toggleBackendGuide() {
   backendGuideOpen = !backendGuideOpen;
   const guide = document.getElementById('backend-guide');
   const btn   = document.getElementById('backend-guide-toggle');
-  if (guide) guide.style.display = backendGuideOpen ? 'block' : 'none';
+  if (guide) patchHidden(guide, !backendGuideOpen);
   if (btn) {
     btn.setAttribute('aria-expanded', backendGuideOpen ? 'true' : 'false');
     const label = esc(t('backend.guide.toggle'));

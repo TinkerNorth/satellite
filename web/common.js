@@ -214,7 +214,7 @@ function openModal(id, opts = {}) {
   }
   const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const dismissible = opts.dismissible !== false;
-  modal.style.display = 'flex';
+  modal.hidden = false;
   modal.style.zIndex = String(10000 + modalStack.length + 1);
   setBackgroundInert(true);
   const onBackdropClick = (e) => {
@@ -244,7 +244,7 @@ function openModal(id, opts = {}) {
 function closeModal(id, skipCallback) {
   const modal = document.getElementById(id);
   if (modal) {
-    modal.style.display = 'none';
+    modal.hidden = true;
     modal.style.zIndex = '';
   }
   const idx = modalStack.findIndex(entry => entry.id === id);
@@ -576,8 +576,9 @@ function setText(id, text) {
   patchText(document.getElementById(id), text);
 }
 
-function patchDisplay(el, display) {
-  if (el && el.style.display !== display) el.style.display = display;
+function patchHidden(el, hidden) {
+  const next = Boolean(hidden);
+  if (el && el.hidden !== next) el.hidden = next;
 }
 
 // Write markup only when it changed, avoiding unnecessary DOM rebuilds and
@@ -641,7 +642,7 @@ function showView(id) {
   }
   ALL_VIEWS.forEach(v => {
     const el = document.getElementById(v);
-    if (el) el.style.display = v === id ? '' : 'none';
+    if (el) el.hidden = v !== id;
   });
   activeViewId = id;
   updateShellChrome(id);
@@ -676,7 +677,7 @@ function navigate(path, onProceed) {
   if (targetUrl === window.location.pathname || targetUrl === currentUrl) {
     if (window.location.pathname === '/dashboard') {
       const sec = document.getElementById('pair-request-section');
-      if (sec && sec.style.display !== 'none') {
+      if (sec && !sec.hidden) {
         sec.scrollIntoView({ behavior: preferredScrollBehavior(), block: 'start' });
       }
     }

@@ -11,6 +11,7 @@ let lastBlankConfirmPending = false;
 let blankConfirmListenersWired = false;
 let multiStreamListenersWired = false;
 let lastRosterSignature = '';
+const rosterRowNodes = new Map();
 let lastCastTargetsSignature = '';
 let lastActiveDisplaysSignature = '';
 
@@ -970,22 +971,6 @@ function wireMultiStreamControlsOnce() {
       if (!res.ok && typeof showToast === 'function') showToast(res.data.error || t('settings.toast.failed'), 'error');
     });
   }
-  const gsPinBtn = document.getElementById('settings-gamestream-pin-submit');
-  if (gsPinBtn) {
-    gsPinBtn.addEventListener('click', async () => {
-      const input = document.getElementById('settings-gamestream-pin');
-      const pin = input ? input.value.trim() : '';
-      if (!pin) return;
-      const res = await apiPostQuiet('/api/gamestream/pin', { pin }, 5000);
-      if (res.ok) {
-        if (input) input.value = '';
-        setScreenRow('settings-gamestream-pin-status', t('settings.gamestream.pin.accepted'));
-      } else {
-        setScreenRow('settings-gamestream-pin-status',
-                     (res.data && res.data.error) || t('settings.gamestream.pin.failed'));
-      }
-    });
-  }
 }
 
 function renderMultiStreamRoster(s, streams) {
@@ -1002,6 +987,7 @@ function renderMultiStreamRoster(s, streams) {
   if (streams.length === 0) {
     if (lastRosterSignature !== '') {
       lastRosterSignature = '';
+      rosterRowNodes.clear();
       setHTML(roster, '');
     }
     return;
@@ -1041,21 +1027,35 @@ function renderMultiStreamRoster(s, streams) {
       '</div>';
     }).join('');
     setHTML(roster, html);
+    rosterRowNodes.clear();
+    for (const detailEl of roster.querySelectorAll('[data-roster-detail]')) {
+      const sid = detailEl.getAttribute('data-roster-detail');
+      if (!sid) continue;
+      const entry = rosterRowNodes.get(sid) || {};
+      entry.detailEl = detailEl;
+      rosterRowNodes.set(sid, entry);
+    }
+    for (const selectEl of roster.querySelectorAll('select[data-stream-policy]')) {
+      const sid = selectEl.getAttribute('data-stream-policy');
+      if (!sid) continue;
+      const entry = rosterRowNodes.get(sid) || {};
+      entry.selectEl = selectEl;
+      rosterRowNodes.set(sid, entry);
+    }
   }
   for (const st of streams) {
-    const sid = String(st.streamId);
-    const detailEl = roster.querySelector('[data-roster-detail="' + sid + '"]');
-    if (detailEl) {
+    const entry = rosterRowNodes.get(String(st.streamId));
+    if (!entry) continue;
+    if (entry.detailEl) {
       const parts = [
         screenDisplayLabel(s, st.displaySourceId),
         screenAudioRouteLabel(st.audioRoute),
       ].filter(Boolean);
       if (st.video && st.video.width > 0) parts.push(screenSize(st.video) + ' · ' + st.video.fps + ' fps');
-      patchText(detailEl, parts.join(' · '));
+      patchText(entry.detailEl, parts.join(' · '));
     }
-    const sel = roster.querySelector('select[data-stream-policy="' + sid + '"]');
-    if (sel && st.inputPolicy && sel.value !== st.inputPolicy) {
-      sel.value = st.inputPolicy;
+    if (entry.selectEl && st.inputPolicy && entry.selectEl.value !== st.inputPolicy) {
+      entry.selectEl.value = st.inputPolicy;
     }
   }
 }

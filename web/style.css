@@ -50,6 +50,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 html {
   background: var(--bg);
 }
@@ -2645,7 +2649,12 @@ textarea.form-input {
 .ldr-spinner,
 .ldr-dots,
 .ldr-bar {
+  display: block;
   color: var(--primary);
+}
+
+.ldr-spinner-orbit {
+  transform-origin: 32px 32px;
 }
 
 .btn-with-loader {

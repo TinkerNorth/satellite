@@ -532,7 +532,7 @@ function updatesPatch(banner, model) {
   updatesPatchAttr(banner, 'data-state', model.key);
   banner.classList.toggle('update-banner-error', model.tone === 'error');
   banner.classList.toggle('update-banner-success', model.tone === 'success');
-  patchDisplay(banner, model.visible ? 'flex' : 'none');
+  patchHidden(banner, !model.visible);
   updatesPatchText(banner.querySelector('.update-banner-title'), model.title);
   updatesPatchText(banner.querySelector('.update-banner-detail'), model.detail);
   updatesPatchText(banner.querySelector('.update-manual-cmd'), model.code);
@@ -901,11 +901,12 @@ function updatesPromptRestart() {
   const body = document.getElementById('restart-modal-body');
   if (body) body.textContent = t('modal.restart.body', [s.info.version]);
   const warning = document.getElementById('restart-modal-warning');
-  if (warning) warning.style.display = (window.__activeConnectionCount || 0) > 0 ? 'block' : 'none';
+  if (warning) patchHidden(warning, !((window.__activeConnectionCount || 0) > 0));
   if (typeof openModal === 'function') {
     openModal('restart-modal', { initialFocusId: 'restart-modal-cancel' });
   } else {
-    document.getElementById('restart-modal').style.display = 'flex';
+    const modal = document.getElementById('restart-modal');
+    if (modal) modal.hidden = false;
     const cancelBtn = document.getElementById('restart-modal-cancel');
     if (cancelBtn) cancelBtn.focus();
   }
@@ -916,14 +917,14 @@ function updatesCloseRestartModal() {
     closeModal('restart-modal');
   } else {
     const modal = document.getElementById('restart-modal');
-    if (modal) modal.style.display = 'none';
+    if (modal) modal.hidden = true;
   }
 }
 
 function updatesRestartModalKeydown(e) {
   if (e.key !== 'Escape') return;
   const modal = document.getElementById('restart-modal');
-  if (modal && modal.style.display === 'flex') updatesCloseRestartModal();
+  if (modal && !modal.hidden) updatesCloseRestartModal();
 }
 
 function updatesConfirmRestart() {
@@ -1128,7 +1129,7 @@ function updatesApplyToggleState() {
   const selfInstall = platformSelfInstalls(updatesState && updatesState.platformId);
   ad.disabled = !selfInstall || !ac.checked;
   ai.disabled = !selfInstall || !ad.checked || ad.disabled;
-  if (note) note.style.display = selfInstall ? 'none' : '';
+  if (note) patchHidden(note, selfInstall);
 }
 
 function formatPlatformId(id) {
