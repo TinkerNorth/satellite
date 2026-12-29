@@ -35,11 +35,6 @@
 
 namespace satellite::screen::win {
 
-// Returns true only when a converted desktop frame is ready to answer an order.
-// Never poll sink_->takeOrder() before Frame 0 is held, or the initial Keyframe
-// order would be consumed and discarded with no answer (Frame-0 deadlock).
-constexpr bool canPollWinPictureOrder(bool hasConvertedFrame) noexcept { return hasConvertedFrame; }
-
 class WindowsPicturePort final : public IPicturePort {
   public:
     explicit WindowsPicturePort(std::shared_ptr<WinVirtualDisplayPool> vdisplay = nullptr,

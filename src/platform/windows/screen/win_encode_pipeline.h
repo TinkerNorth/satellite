@@ -2,9 +2,19 @@
 
 // Windows per-profile IEncodePipeline: owns an isolated ID3D11Device5 +
 // ID3D11DeviceContext4 + D3D11Converter + hardware/software encoder so N
-// concurrent viewers (e.g. 4K120 HDR10 P010 + 1080p60 SDR NV12 tonemap)
-// consume the same WinDisplayCaptureHub GPU textures in parallel with zero
-// D3D11 context contention and zero CPU pixel copies.
+// concurrent viewers consume the same WinDisplayCaptureHub GPU textures in
+// parallel with zero D3D11 context contention and zero CPU pixel copies.
+//
+// Binding invariants:
+//   - ERR-R4-02: Checks lock-free hub_->generation() and seqlock meta.ringGeneration
+//     before GPU Wait/convert (zero per-frame heap alloc, zero TOCTOU ring race).
+//   - ERR-R4-06: Registers as embeddedCursorConsumer on hub_ when !cursorChannel
+//     and re-composites cursor-only updates cleanly.
+//   - Parity items 3, 5, 6, 9, 10, 11, 12, 14: MMCSS/MTA, blocked/fatal propagation,
+//     in-place reconfigure() + RES-7 rollback, cross-adapter adapterIndex transfer,
+//     vendor-ordered probing + hdr10Metadata + adapterDeviceId + pic.hdr10 = encoder_->isHdr10()
+//     + HdrMode::Auto SDR downgrade, Repair LTR guard, canPollWinPictureOrder.
+//   - Law A4: Zero TrackedMutex / std::mutex / std::condition_variable.
 #pragma once
 
 #ifdef _WIN32
@@ -14,6 +24,7 @@
 #include "platform/windows/screen/win_com.h"
 #include "platform/windows/screen/win_display_capture_hub.h"
 #include "platform/windows/screen/win_dll_loader.h"
+#include "platform/windows/screen/win_encoder_factory.h"
 #include "platform/windows/screen/win_video_encoder.h"
 
 #include <d3d11_4.h>
@@ -24,19 +35,20 @@
 #include <memory>
 #include <string>
 #include <thread>
-#include <vector>
 
 namespace satellite::screen::win {
 
 class WinEncodePipeline final : public IEncodePipeline {
   public:
-    WinEncodePipeline() = default;
+    explicit WinEncodePipeline(IWinEncoderFactory* encoderFactory = nullptr) noexcept
+        : encoderFactory_(encoderFactory != nullptr ? encoderFactory : &defaultFactory_) {}
     ~WinEncodePipeline() override { stop(); }
     WinEncodePipeline(const WinEncodePipeline&) = delete;
     WinEncodePipeline& operator=(const WinEncodePipeline&) = delete;
 
     bool start(IDisplayCaptureHub& hub, const EncodePipelineStart& spec, IPictureSink& sink,
                std::string& errorDetail) override;
+    bool reconfigure(const EncodePipelineStart& next, std::string& errorDetail) override;
     void stop() noexcept override;
     void setTargetBitrate(uint64_t bps) noexcept override {
         targetBps_.store(bps, std::memory_order_release);
@@ -51,14 +63,29 @@ class WinEncodePipeline final : public IEncodePipeline {
     bool running() const noexcept override { return running_.load(std::memory_order_acquire); }
 
   private:
+    bool initConverterAndEncoder(const EncodePipelineStart& spec, std::string& errorDetail,
+                                 int64_t& errorCode);
+    void shutdownConverterAndEncoder() noexcept;
     bool openSharedRing(uint64_t& outGeneration, std::string& errorDetail) noexcept;
     void closeSharedRing() noexcept;
-    bool openEncoder(std::string& errorDetail, int64_t& errorCode);
+    bool initCrossAdapterTransfer(uint32_t targetLuidLow, int32_t targetLuidHigh, uint32_t width,
+                                  uint32_t height, bool p010, std::string& errorDetail,
+                                  int64_t& errorCode);
+    void shutdownCrossAdapter() noexcept;
+    bool copyYuvAcrossAdapters() noexcept;
+    bool openEncoder(const EncodePipelineStart& spec, bool useHdr10, std::string& errorDetail,
+                     int64_t& errorCode);
+    void syncEmbeddedCursorRegistration(bool wantEmbedded) noexcept;
     void encodeLoop();
+
+    RealWinEncoderFactory defaultFactory_;
+    IWinEncoderFactory* encoderFactory_ = nullptr;
 
     WinDisplayCaptureHub* hub_ = nullptr;
     EncodePipelineStart spec_{};
     IPictureSink* sink_ = nullptr;
+    bool hasGpuPipeline_ = false;
+    bool registeredEmbeddedCursor_ = false;
 
     UniqueModule d3d11Mod_;
     ComPtr<ID3D11Device> device_;
@@ -70,9 +97,22 @@ class WinEncodePipeline final : public IEncodePipeline {
     std::array<ComPtr<ID3D11Texture2D>, CAPTURE_HUB_RING_SLOTS> openedTextures_{};
     uint64_t openedGeneration_ = 0ULL;
 
+    // Cross-adapter transfer resources (Item 10: Level-2 secondary GPU offload).
+    bool usingCrossAdapter_ = false;
+    bool usingCrossSharedHandle_ = false;
+    UniqueModule encodeD3D11Mod_;
+    ComPtr<ID3D11Device> encodeDevice_;
+    ComPtr<ID3D11DeviceContext> encodeContext_;
+    ComPtr<ID3D11Texture2D> crossSharedSrc_;
+    ComPtr<ID3D11Texture2D> crossSharedDst_;
+    ComPtr<IDXGIKeyedMutex> crossSharedSrcMutex_;
+    ComPtr<IDXGIKeyedMutex> crossSharedDstMutex_;
+    UniqueHandle crossSharedHandle_;
+    ComPtr<ID3D11Texture2D> crossStageRead_;
+    ComPtr<ID3D11Texture2D> crossEncodeYuv_;
+
     D3D11Converter converter_;
     std::unique_ptr<IWinVideoEncoder> encoder_;
-    std::vector<uint8_t> sanitizeScratch_;
     std::unique_ptr<CursorShapeCopy> cursorShapeScratch_;
 
     UniqueHandle stopEvent_;

@@ -3,14 +3,138 @@
 
 #include "platform/windows/screen/win_display_capture_hub.h"
 
+#include "core/screen/win_picture_policy.h"
 #include "core/tracked_mutex.h"
+#include "platform/windows/screen/dxgi_capture.h"
+#include "platform/windows/screen/wgc_capture.h"
+#include "platform/windows/screen/win_thread_env.h"
 
 #include <algorithm>
 #include <chrono>
+#include <utility>
 
 namespace satellite::screen::win {
 
 namespace {
+
+// Single production capture-source wrapper owning DxgiCapture + WgcCapture
+// strictly inside win_display_capture_hub.cpp (Law A3).
+class RealWinCaptureSource final : public IWinCaptureSource {
+  public:
+    ~RealWinCaptureSource() override { shutdown(); }
+
+    void setWgcFrameArrivedEvent(HANDLE event) noexcept override {
+        wgcFrameEvent_ = event;
+        wgc_.setFrameArrivedEvent(event);
+    }
+
+    bool initializeDxgi(std::string& errorDetail, int64_t& errorCode,
+                        std::string_view targetDisplayId, bool failIfTargetNotFound) override {
+        usingWgc_ = false;
+        wgc_.shutdown();
+        fallbackContext_.reset();
+        fallbackDevice_.reset();
+        fallbackD3D11Mod_.reset();
+        if (!dxgi_.initialize(errorDetail, errorCode, targetDisplayId, failIfTargetNotFound)) {
+            return false;
+        }
+        wgcDisplay_ = dxgi_.display();
+        return true;
+    }
+
+    bool initializeWgcFallback(std::string_view targetDisplayId, std::string& errorDetail,
+                               int64_t& errorCode) override {
+        wgcDisplay_ = probeDisplayById(targetDisplayId);
+        if (!wgcDisplay_.hasDisplay || wgcDisplay_.monitor == nullptr) {
+            errorDetail = "No monitor available for Windows.Graphics.Capture fallback.";
+            errorCode = static_cast<int64_t>(DXGI_ERROR_NOT_FOUND);
+            return false;
+        }
+        ID3D11Device* wgcDevice = dxgi_.device();
+        ID3D11DeviceContext* wgcContext = dxgi_.context();
+        if (wgcDevice == nullptr || wgcContext == nullptr) {
+            dxgi_.shutdown();
+            if (!createD3D11DeviceForAdapterLuid(
+                    wgcDisplay_.displayAdapter.luidLow, wgcDisplay_.displayAdapter.luidHigh,
+                    fallbackD3D11Mod_, fallbackDevice_, fallbackContext_, errorDetail, errorCode)) {
+                return false;
+            }
+            wgcDevice = fallbackDevice_.get();
+            wgcContext = fallbackContext_.get();
+        }
+        wgc_.setFrameArrivedEvent(wgcFrameEvent_);
+        if (!wgc_.initialize(wgcDevice, wgcContext, wgcDisplay_.monitor, wgcDisplay_.width,
+                             wgcDisplay_.height, errorDetail, errorCode)) {
+            return false;
+        }
+        usingWgc_ = true;
+        return true;
+    }
+
+    bool switchToWgc(std::string& errorDetail, int64_t& errorCode) override {
+        const WinDisplaySnapshot& disp = dxgi_.display();
+        if (disp.monitor == nullptr || dxgi_.device() == nullptr || dxgi_.context() == nullptr) {
+            return initializeWgcFallback(disp.displayId, errorDetail, errorCode);
+        }
+        wgcDisplay_ = disp;
+        wgc_.setFrameArrivedEvent(wgcFrameEvent_);
+        if (!wgc_.initialize(dxgi_.device(), dxgi_.context(), disp.monitor, disp.width, disp.height,
+                             errorDetail, errorCode)) {
+            return false;
+        }
+        usingWgc_ = true;
+        return true;
+    }
+
+    bool usingWgc() const noexcept override { return usingWgc_; }
+
+    DxgiAcquiredFrame acquireDxgi(uint32_t timeoutMs) override { return dxgi_.acquire(timeoutMs); }
+
+    WgcAcquiredFrame acquireWgc() override { return wgc_.acquire(); }
+
+    bool reacquireDuplication(std::string& errorDetail, int64_t& errorCode) override {
+        return dxgi_.reacquireDuplication(errorDetail, errorCode);
+    }
+
+    bool recreateDevice(std::string& errorDetail, int64_t& errorCode) override {
+        wgc_.shutdown();
+        usingWgc_ = false;
+        if (!dxgi_.recreateDevice(errorDetail, errorCode)) return false;
+        wgcDisplay_ = dxgi_.display();
+        return true;
+    }
+
+    ID3D11Device* device() const noexcept override {
+        return fallbackDevice_ ? fallbackDevice_.get() : dxgi_.device();
+    }
+
+    ID3D11DeviceContext* context() const noexcept override {
+        return fallbackContext_ ? fallbackContext_.get() : dxgi_.context();
+    }
+
+    const WinDisplaySnapshot& display() const noexcept override {
+        return usingWgc_ ? wgcDisplay_ : dxgi_.display();
+    }
+
+    void shutdown() noexcept override {
+        wgc_.shutdown();
+        fallbackContext_.reset();
+        fallbackDevice_.reset();
+        fallbackD3D11Mod_.reset();
+        dxgi_.shutdown();
+        usingWgc_ = false;
+    }
+
+  private:
+    DxgiCapture dxgi_;
+    WgcCapture wgc_;
+    UniqueModule fallbackD3D11Mod_;
+    ComPtr<ID3D11Device> fallbackDevice_;
+    ComPtr<ID3D11DeviceContext> fallbackContext_;
+    WinDisplaySnapshot wgcDisplay_{};
+    HANDLE wgcFrameEvent_ = nullptr;
+    bool usingWgc_ = false;
+};
 
 uint64_t steadyNowNs() noexcept {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -42,93 +166,69 @@ void waitPassClear(const PassCount& pass) noexcept {
 
 } // namespace
 
+WinDisplayCaptureHub::WinDisplayCaptureHub(WinVirtualDisplayPool* vddPool,
+                                           std::function<void()> onSupportChanged,
+                                           std::function<void()> onFirstVirtualFrame,
+                                           std::unique_ptr<IWinCaptureSource> customSource)
+    : source_(customSource ? std::move(customSource) : std::make_unique<RealWinCaptureSource>()),
+      hasCustomSource_(customSource != nullptr), vddPool_(vddPool),
+      onSupportChanged_(std::move(onSupportChanged)),
+      onFirstVirtualFrame_(std::move(onFirstVirtualFrame)) {}
+
 bool WinDisplayCaptureHub::start(const DisplayCaptureHubStart& spec, std::string& errorDetail) {
     stop();
     startSpec_ = spec;
     stopEvent_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    if (!stopEvent_) {
-        errorDetail = "Failed to create WinDisplayCaptureHub stop event.";
+    startDoneEvent_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    wgcFrameEvent_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    if (!stopEvent_ || !startDoneEvent_ || !wgcFrameEvent_) {
+        errorDetail = "Failed to create WinDisplayCaptureHub events.";
+        stop();
         return false;
     }
 
-    int64_t errCode = 0;
-    uint32_t initW = 1920U;
-    uint32_t initH = 1080U;
-    CaptureColorSpace initCs = CaptureColorSpace::SdrBgra8;
+    startOk_ = false;
+    startError_.clear();
+    captureFailed_.store(false, std::memory_order_release);
+    captureErrorCode_.store(0, std::memory_order_release);
+    captureBlocked_.store(false, std::memory_order_release);
+    virtualFramesDelivered_.store(0ULL, std::memory_order_release);
+    stopRequested_.store(false, std::memory_order_release);
+    running_.store(false, std::memory_order_release);
 
-    if (spec.kind == DisplaySourceKind::Virtual &&
-        (spec.virtualRingOpaque != nullptr ||
-         (vddPool_ != nullptr && spec.virtualLeaseId != 0ULL))) {
-        const WinDisplaySnapshot primary = probePrimaryDisplay();
-        if (!createD3D11DeviceForAdapterLuid(primary.displayAdapter.luidLow,
-                                             primary.displayAdapter.luidHigh, d3d11Mod_, device_,
-                                             context_, errorDetail, errCode)) {
-            return false;
-        }
-        if (spec.virtualRingOpaque != nullptr) {
-            virtualRing_ = static_cast<satdisplay::RingReader*>(spec.virtualRingOpaque);
-        } else {
-            // DWM may take a few hundred ms after IOCTL_CREATE to bind a swapchain; retry 15x40ms.
-            for (int attempt = 0; attempt < 15; ++attempt) {
-                std::string ringErr;
-                ownedVirtualRing_ =
-                    vddPool_->openFrameRing(spec.virtualLeaseId, *device_.get(), ringErr);
-                if (ownedVirtualRing_) break;
-                if (WaitForSingleObject(stopEvent_.get(), 40U) == WAIT_OBJECT_0) break;
-            }
-            virtualRing_ = ownedVirtualRing_.get();
-        }
-        if (virtualRing_ != nullptr) {
-            sourceId_ = spec.sourceId;
-            displayKey_ = displayKeyFromId(sourceId_);
-            initW = virtualRing_->width() > 0U ? virtualRing_->width() : 1920U;
-            initH = virtualRing_->height() > 0U ? virtualRing_->height() : 1080U;
-            refreshHz_ = primary.refreshHz > 0U ? primary.refreshHz : 60U;
-            adapterLuidLow_ = primary.displayAdapter.luidLow;
-            adapterLuidHigh_ = primary.displayAdapter.luidHigh;
-        } else {
-            // Release temporary D3D11 device before falling through to DXGI capture.
-            context_.reset();
-            device_.reset();
-            d3d11Mod_.reset();
-        }
-    }
-    if (virtualRing_ == nullptr) {
-        const std::string dxgiTargetId =
-            !spec.captureDisplayId.empty() ? spec.captureDisplayId : spec.sourceId;
-        const bool strictTarget = (spec.kind == DisplaySourceKind::Virtual) ||
-                                  (!dxgiTargetId.empty() && dxgiTargetId != "primary");
-        bool dxgiOk = false;
-        const int maxAttempts = (spec.kind == DisplaySourceKind::Virtual) ? 15 : 1;
-        for (int attempt = 0; attempt < maxAttempts; ++attempt) {
-            if (dxgi_.initialize(errorDetail, errCode, dxgiTargetId, strictTarget)) {
-                dxgiOk = true;
-                break;
-            }
-            if (attempt + 1 < maxAttempts &&
-                WaitForSingleObject(stopEvent_.get(), 40U) == WAIT_OBJECT_0) {
-                break;
-            }
-        }
-        if (!dxgiOk) { return false; }
-        device_.reset(dxgi_.device());
-        if (device_) device_->AddRef();
-        context_.reset(dxgi_.context());
-        if (context_) context_->AddRef();
-        const WinDisplaySnapshot& disp = dxgi_.display();
-        sourceId_ = spec.sourceId.empty() ? disp.displayId : spec.sourceId;
-        displayKey_ = displayKeyFromId(sourceId_);
-        initW = disp.width > 0U ? disp.width : 1920U;
-        initH = disp.height > 0U ? disp.height : 1080U;
-        refreshHz_ = disp.refreshHz > 0U ? disp.refreshHz : 60U;
-        initCs = disp.colorSpace;
-        adapterLuidLow_ = disp.displayAdapter.luidLow;
-        adapterLuidHigh_ = disp.displayAdapter.luidHigh;
-    }
-    colorSpace_.store(static_cast<uint8_t>(initCs), std::memory_order_release);
+    // ERR-R4-01: spawn captureThread_ first so ALL D3D11/DXGI/WGC/WinRT init and
+    // RAII teardown execute strictly on captureThread_ inside ScopedPipelineApartment.
+    captureThread_ = std::thread(&WinDisplayCaptureHub::captureLoop, this);
+    WaitForSingleObject(startDoneEvent_.get(), INFINITE);
 
-    // Upgrade to ID3D11Device5 / ID3D11DeviceContext4 for cross-device ID3D11Fence
-    // synchronization (falls back cleanly to context->Flush() on Win10 < 1703).
+    if (!startOk_) {
+        errorDetail = startError_;
+        if (captureThread_.joinable()) captureThread_.join();
+        stopEvent_.reset();
+        startDoneEvent_.reset();
+        wgcFrameEvent_.reset();
+        return false;
+    }
+    return true;
+}
+
+void WinDisplayCaptureHub::stop() noexcept {
+    stopRequested_.store(true, std::memory_order_release);
+    if (stopEvent_) SetEvent(stopEvent_.get());
+    if (wgcFrameEvent_) SetEvent(wgcFrameEvent_.get());
+    wakeConsumers();
+    if (captureThread_.joinable()) captureThread_.join();
+    running_.store(false, std::memory_order_release);
+    if (cursorShapeRing_) { cursorShapeRing_->reset(); }
+    for (auto& slot : consumerEvents_) slot.store(nullptr, std::memory_order_seq_cst);
+    wgcFrameEvent_.reset();
+    startDoneEvent_.reset();
+    stopEvent_.reset();
+}
+
+void WinDisplayCaptureHub::upgradeDeviceInterfaces() noexcept {
+    device5_.reset();
+    context4_.reset();
     if (device_) {
         ID3D11Device5* d5 = nullptr;
         if (SUCCEEDED(
@@ -145,30 +245,131 @@ bool WinDisplayCaptureHub::start(const DisplayCaptureHubStart& spec, std::string
             context4_.reset(c4);
         }
     }
+    hasGpuDevice_.store(static_cast<bool>(device_) && static_cast<bool>(context_),
+                        std::memory_order_release);
+}
 
-    const DXGI_FORMAT initFmt =
-        virtualRing_ != nullptr ? virtualRing_->format() : DXGI_FORMAT_B8G8R8A8_UNORM;
-    if (!allocateSharedRing(initW, initH, initFmt, errorDetail)) {
-        stop();
+bool WinDisplayCaptureHub::initializeOnThread(std::string& errorDetail) {
+    int64_t errCode = 0;
+    uint32_t initW = 1920U;
+    uint32_t initH = 1080U;
+    CaptureColorSpace initCs = CaptureColorSpace::SdrBgra8;
+
+    source_->setWgcFrameArrivedEvent(wgcFrameEvent_.get());
+
+    if (!hasCustomSource_ && startSpec_.kind == DisplaySourceKind::Virtual &&
+        (startSpec_.virtualRingOpaque != nullptr ||
+         (vddPool_ != nullptr && startSpec_.virtualLeaseId != 0ULL))) {
+        // Item 13: open the virtual frame ring on the virtual display's own adapter LUID
+        // when populated (fixes headless and multi-GPU virtual display hosts).
+        const WinDisplaySnapshot primary = probePrimaryDisplay();
+        uint32_t targetLuidLow = primary.displayAdapter.luidLow;
+        int32_t targetLuidHigh = primary.displayAdapter.luidHigh;
+        uint32_t targetRefresh = primary.refreshHz > 0U ? primary.refreshHz : 60U;
+        if (vddPool_ != nullptr && startSpec_.virtualLeaseId != 0ULL) {
+            if (const auto vinfo = vddPool_->info(startSpec_.virtualLeaseId)) {
+                if (vinfo->adapterLuidLow != 0U || vinfo->adapterLuidHigh != 0) {
+                    targetLuidLow = vinfo->adapterLuidLow;
+                    targetLuidHigh = vinfo->adapterLuidHigh;
+                }
+                if (vinfo->refreshHz > 0U) targetRefresh = vinfo->refreshHz;
+            }
+        }
+        if (!createD3D11DeviceForAdapterLuid(targetLuidLow, targetLuidHigh, d3d11Mod_, device_,
+                                             context_, errorDetail, errCode)) {
+            return false;
+        }
+        if (startSpec_.virtualRingOpaque != nullptr) {
+            virtualRing_ = static_cast<satdisplay::RingReader*>(startSpec_.virtualRingOpaque);
+        } else {
+            for (int attempt = 0; attempt < 15 && !stopRequested_.load(std::memory_order_acquire);
+                 ++attempt) {
+                std::string ringErr;
+                ownedVirtualRing_ =
+                    vddPool_->openFrameRing(startSpec_.virtualLeaseId, *device_.get(), ringErr);
+                if (ownedVirtualRing_) break;
+                if (!waitStoppableMs(40U)) break;
+            }
+            virtualRing_ = ownedVirtualRing_.get();
+        }
+        if (virtualRing_ != nullptr) {
+            sourceId_ = startSpec_.sourceId;
+            displayKey_ = displayKeyFromId(sourceId_);
+            initW = virtualRing_->width() > 0U ? virtualRing_->width() : 1920U;
+            initH = virtualRing_->height() > 0U ? virtualRing_->height() : 1080U;
+            refreshHz_.store(targetRefresh, std::memory_order_release);
+            adapterLuidLow_.store(targetLuidLow, std::memory_order_release);
+            adapterLuidHigh_.store(targetLuidHigh, std::memory_order_release);
+            adapterDeviceId_.store(primary.displayAdapter.deviceId, std::memory_order_release);
+            publishMasteringMetadata(primary.masteringMetadata);
+        } else {
+            context_.reset();
+            device_.reset();
+            d3d11Mod_.reset();
+        }
+    }
+
+    if (virtualRing_ == nullptr) {
+        const std::string dxgiTargetId = !startSpec_.captureDisplayId.empty()
+                                             ? startSpec_.captureDisplayId
+                                             : startSpec_.sourceId;
+        const bool strictTarget = (startSpec_.kind == DisplaySourceKind::Virtual) ||
+                                  (!dxgiTargetId.empty() && dxgiTargetId != "primary");
+        bool dxgiOk = false;
+        const int maxAttempts = (startSpec_.kind == DisplaySourceKind::Virtual) ? 15 : 1;
+        for (int attempt = 0; attempt < maxAttempts && !stopRequested_.load(std::memory_order_acquire);
+             ++attempt) {
+            if (source_->initializeDxgi(errorDetail, errCode, dxgiTargetId, strictTarget)) {
+                dxgiOk = true;
+                break;
+            }
+            if (errCode == static_cast<int64_t>(DXGI_ERROR_UNSUPPORTED)) break;
+            if (attempt + 1 < maxAttempts && !waitStoppableMs(40U)) break;
+        }
+        // Item 4: seamless WGC fallback when DXGI Desktop Duplication returns UNSUPPORTED.
+        if (!dxgiOk) {
+            if (errCode == static_cast<int64_t>(DXGI_ERROR_UNSUPPORTED)) {
+                if (!source_->initializeWgcFallback(dxgiTargetId, errorDetail, errCode)) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        device_.reset(source_->device());
+        if (device_) device_->AddRef();
+        context_.reset(source_->context());
+        if (context_) context_->AddRef();
+        const WinDisplaySnapshot& disp = source_->display();
+        sourceId_ = startSpec_.sourceId.empty() ? disp.displayId : startSpec_.sourceId;
+        displayKey_ = displayKeyFromId(sourceId_);
+        initW = disp.width > 0U ? disp.width : 1920U;
+        initH = disp.height > 0U ? disp.height : 1080U;
+        refreshHz_.store(disp.refreshHz > 0U ? disp.refreshHz : 60U, std::memory_order_release);
+        initCs = disp.colorSpace;
+        adapterLuidLow_.store(disp.displayAdapter.luidLow, std::memory_order_release);
+        adapterLuidHigh_.store(disp.displayAdapter.luidHigh, std::memory_order_release);
+        adapterDeviceId_.store(disp.displayAdapter.deviceId, std::memory_order_release);
+        publishMasteringMetadata(disp.masteringMetadata);
+    }
+
+    if (!hasCustomSource_ && (!device_ || !context_)) {
+        errorDetail = "WinDisplayCaptureHub failed to acquire a D3D11 device.";
         return false;
     }
 
-    stopRequested_.store(false, std::memory_order_release);
-    running_.store(true, std::memory_order_release);
-    captureThread_ = std::thread(&WinDisplayCaptureHub::captureLoop, this);
-    return true;
+    colorSpace_.store(static_cast<uint8_t>(initCs), std::memory_order_release);
+    upgradeDeviceInterfaces();
+
+    const DXGI_FORMAT initFmt =
+        virtualRing_ != nullptr ? virtualRing_->format() : DXGI_FORMAT_B8G8R8A8_UNORM;
+    return allocateSharedRing(initW, initH, initFmt, errorDetail);
 }
 
-void WinDisplayCaptureHub::stop() noexcept {
-    stopRequested_.store(true, std::memory_order_release);
-    if (stopEvent_) SetEvent(stopEvent_.get());
-    wakeConsumers();
-    if (captureThread_.joinable()) captureThread_.join();
-    running_.store(false, std::memory_order_release);
-    if (cursorShapeRing_) { cursorShapeRing_->reset(); }
+void WinDisplayCaptureHub::cleanupOnThread() noexcept {
+    const ScopedThreadRole coldCleanup(ThreadRole::Background);
     releaseSharedRing();
-    for (auto& slot : consumerEvents_) slot.store(nullptr, std::memory_order_seq_cst);
-    dxgi_.shutdown();
+    if (source_) source_->shutdown();
     virtualRing_ = nullptr;
     ownedVirtualRing_.reset();
     context4_.reset();
@@ -176,7 +377,7 @@ void WinDisplayCaptureHub::stop() noexcept {
     context_.reset();
     device_.reset();
     d3d11Mod_.reset();
-    stopEvent_.reset();
+    hasGpuDevice_.store(false, std::memory_order_release);
 }
 
 bool WinDisplayCaptureHub::copyCursorShapeIfNewer(uint64_t& lastGen,
@@ -195,6 +396,26 @@ CursorOverlay WinDisplayCaptureHub::latestCursorOverlay() const noexcept {
     return ov;
 }
 
+void WinDisplayCaptureHub::publishMasteringMetadata(const Hdr10MasteringMetadata& meta) noexcept {
+    const uint64_t cur = metaSeq_.load(std::memory_order_relaxed);
+    metaSeq_.store(cur + 1ULL, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_release);
+    masteringMetadata_ = meta;
+    std::atomic_thread_fence(std::memory_order_release);
+    metaSeq_.store(cur + 2ULL, std::memory_order_release);
+}
+
+Hdr10MasteringMetadata WinDisplayCaptureHub::loadMasteringMetadata() const noexcept {
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const uint64_t s1 = metaSeq_.load(std::memory_order_acquire);
+        if ((s1 & 1ULL) != 0ULL) continue;
+        const Hdr10MasteringMetadata copy = masteringMetadata_;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (metaSeq_.load(std::memory_order_relaxed) == s1) return copy;
+    }
+    return {};
+}
+
 DisplayCaptureHubInfo WinDisplayCaptureHub::info() const {
     DisplayCaptureHubInfo out;
     out.sourceId = sourceId_;
@@ -203,76 +424,89 @@ DisplayCaptureHubInfo WinDisplayCaptureHub::info() const {
     out.generation = generation_.load(std::memory_order_acquire);
     out.width = ringWidth_.load(std::memory_order_acquire);
     out.height = ringHeight_.load(std::memory_order_acquire);
-    out.refreshHz = refreshHz_;
+    out.refreshHz = refreshHz_.load(std::memory_order_acquire);
     out.colorSpace = static_cast<CaptureColorSpace>(colorSpace_.load(std::memory_order_acquire));
-    out.adapterLuidLow = adapterLuidLow_;
-    out.adapterLuidHigh = adapterLuidHigh_;
+    out.masteringMetadata = loadMasteringMetadata();
+    out.adapterLuidLow = adapterLuidLow_.load(std::memory_order_acquire);
+    out.adapterLuidHigh = adapterLuidHigh_.load(std::memory_order_acquire);
+    out.adapterDeviceId = adapterDeviceId_.load(std::memory_order_acquire);
     return out;
+}
+
+void WinDisplayCaptureHub::drainAllSlotReaders() const noexcept {
+    for (size_t i = 0U; i < CAPTURE_HUB_RING_SLOTS; ++i) {
+        while (slots_[i].activeReaders.load(std::memory_order_seq_cst) != 0U) {
+            std::this_thread::yield();
+        }
+    }
 }
 
 bool WinDisplayCaptureHub::allocateSharedRing(uint32_t width, uint32_t height, DXGI_FORMAT format,
                                               std::string& errorDetail) noexcept {
-    if (!device_ || width == 0U || height == 0U) return false;
+    if (width == 0U || height == 0U) return false;
+    if (!device_ && !hasCustomSource_) return false;
 
     auto next = std::make_unique<RingBundle>();
     next->width = width;
     next->height = height;
     next->format = format;
 
-    D3D11_TEXTURE2D_DESC desc{};
-    desc.Width = width;
-    desc.Height = height;
-    desc.MipLevels = 1U;
-    desc.ArraySize = 1U;
-    desc.Format = format;
-    desc.SampleDesc.Count = 1U;
-    desc.Usage = D3D11_USAGE_DEFAULT;
-    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    // SHARED_NTHANDLE WITHOUT SHARED_KEYEDMUTEX so multiple concurrent encoders
-    // never serialize on AcquireSync/ReleaseSync!
-    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
+    if (device_) {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = 1U;
+        desc.ArraySize = 1U;
+        desc.Format = format;
+        desc.SampleDesc.Count = 1U;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        // SHARED_NTHANDLE WITHOUT SHARED_KEYEDMUTEX so multiple concurrent encoders
+        // never serialize on AcquireSync/ReleaseSync!
+        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
 
-    for (size_t i = 0U; i < CAPTURE_HUB_RING_SLOTS; ++i) {
-        ID3D11Texture2D* rawTex = nullptr;
-        HRESULT hr = device_->CreateTexture2D(&desc, nullptr, &rawTex);
-        if (FAILED(hr) || rawTex == nullptr) {
-            errorDetail = "CreateTexture2D failed for shared capture hub slot.";
-            return false;
+        for (size_t i = 0U; i < CAPTURE_HUB_RING_SLOTS; ++i) {
+            ID3D11Texture2D* rawTex = nullptr;
+            HRESULT hr = device_->CreateTexture2D(&desc, nullptr, &rawTex);
+            if (FAILED(hr) || rawTex == nullptr) {
+                errorDetail = "CreateTexture2D failed for shared capture hub slot.";
+                return false;
+            }
+            next->textures[i].reset(rawTex);
+
+            ComPtr<IDXGIResource1> res1;
+            IDXGIResource1* rawRes1 = nullptr;
+            hr = rawTex->QueryInterface(__uuidof(IDXGIResource1),
+                                        reinterpret_cast<void**>(&rawRes1));
+            if (FAILED(hr) || rawRes1 == nullptr) {
+                errorDetail = "QueryInterface(IDXGIResource1) failed on shared texture.";
+                return false;
+            }
+            res1.reset(rawRes1);
+
+            HANDLE ntHandle = nullptr;
+            hr = res1->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ, nullptr, &ntHandle);
+            if (FAILED(hr) || ntHandle == nullptr) {
+                errorDetail = "IDXGIResource1::CreateSharedHandle failed.";
+                return false;
+            }
+            next->textureHandles[i].reset(ntHandle);
         }
-        next->textures[i].reset(rawTex);
 
-        ComPtr<IDXGIResource1> res1;
-        IDXGIResource1* rawRes1 = nullptr;
-        hr = rawTex->QueryInterface(__uuidof(IDXGIResource1), reinterpret_cast<void**>(&rawRes1));
-        if (FAILED(hr) || rawRes1 == nullptr) {
-            errorDetail = "QueryInterface(IDXGIResource1) failed on shared texture.";
-            return false;
-        }
-        res1.reset(rawRes1);
-
-        HANDLE ntHandle = nullptr;
-        hr = res1->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ, nullptr, &ntHandle);
-        if (FAILED(hr) || ntHandle == nullptr) {
-            errorDetail = "IDXGIResource1::CreateSharedHandle failed.";
-            return false;
-        }
-        next->textureHandles[i].reset(ntHandle);
-    }
-
-    if (device5_) {
-        ID3D11Fence* rawFence = nullptr;
-        if (SUCCEEDED(device5_->CreateFence(0ULL, D3D11_FENCE_FLAG_SHARED, __uuidof(ID3D11Fence),
-                                            reinterpret_cast<void**>(&rawFence))) &&
-            rawFence != nullptr) {
-            next->sharedFence.reset(rawFence);
-            HANDLE fenceNt = nullptr;
-            // Same numeric value as GENERIC_ALL (0x10000000), spelled without MinGW's
-            // lowercase-l __MSABI_LONG expansion (cert-dcl16-c).
-            constexpr DWORD kFenceGenericAll = 0x10000000UL;
-            if (SUCCEEDED(next->sharedFence->CreateSharedHandle(nullptr, kFenceGenericAll, nullptr,
-                                                                &fenceNt)) &&
-                fenceNt != nullptr) {
-                next->sharedFenceHandle.reset(fenceNt);
+        if (device5_) {
+            ID3D11Fence* rawFence = nullptr;
+            if (SUCCEEDED(device5_->CreateFence(0ULL, D3D11_FENCE_FLAG_SHARED,
+                                                __uuidof(ID3D11Fence),
+                                                reinterpret_cast<void**>(&rawFence))) &&
+                rawFence != nullptr) {
+                next->sharedFence.reset(rawFence);
+                HANDLE fenceNt = nullptr;
+                constexpr DWORD kFenceGenericAll = 0x10000000UL;
+                if (SUCCEEDED(next->sharedFence->CreateSharedHandle(nullptr, kFenceGenericAll,
+                                                                    nullptr, &fenceNt)) &&
+                    fenceNt != nullptr) {
+                    next->sharedFenceHandle.reset(fenceNt);
+                }
             }
         }
     }
@@ -280,29 +514,35 @@ bool WinDisplayCaptureHub::allocateSharedRing(uint32_t width, uint32_t height, D
     const uint64_t newGen = generation_.load(std::memory_order_relaxed) + 1ULL;
     next->generation = newGen;
 
+    // ERR-R4-02: unpublish old ring, bump generation, and drain BOTH duplicateRingHandles()
+    // AND every slot's activeReaders == 0 BEFORE retiring ownedRing_ and resetting slots_.
+    std::unique_ptr<RingBundle> retired = std::move(ownedRing_);
+    publishedRing_.store(nullptr, std::memory_order_seq_cst);
+    latestSeq_.store(0ULL, std::memory_order_seq_cst);
+    generation_.store(newGen, std::memory_order_seq_cst);
+    if (retired) {
+        while (ringDupReaders_.load(std::memory_order_seq_cst) != 0U) { std::this_thread::yield(); }
+        drainAllSlotReaders();
+    }
+
     for (size_t i = 0U; i < CAPTURE_HUB_RING_SLOTS; ++i) {
         slots_[i].seq.store(0ULL, std::memory_order_release);
+        slots_[i].ringGeneration.store(newGen, std::memory_order_release);
         slots_[i].activeReaders.store(0U, std::memory_order_release);
     }
 
-    // Publish the new ring via Dekker seq_cst + multi-reader retirement so any
-    // concurrent duplicateRingHandles() sees either the live old ring or the live new ring.
-    std::unique_ptr<RingBundle> retired = std::move(ownedRing_);
     ownedRing_ = std::move(next);
-    publishedRing_.store(ownedRing_.get(), std::memory_order_seq_cst);
     ringWidth_.store(width, std::memory_order_release);
     ringHeight_.store(height, std::memory_order_release);
     ringFormat_.store(static_cast<uint32_t>(format), std::memory_order_release);
-    generation_.store(newGen, std::memory_order_release);
-    if (retired) {
-        while (ringDupReaders_.load(std::memory_order_seq_cst) != 0U) { std::this_thread::yield(); }
-    }
+    publishedRing_.store(ownedRing_.get(), std::memory_order_seq_cst);
     return true;
 }
 
 void WinDisplayCaptureHub::releaseSharedRing() noexcept {
     publishedRing_.store(nullptr, std::memory_order_seq_cst);
     while (ringDupReaders_.load(std::memory_order_seq_cst) != 0U) { std::this_thread::yield(); }
+    drainAllSlotReaders();
     ownedRing_.reset();
 }
 
@@ -314,29 +554,31 @@ bool WinDisplayCaptureHub::duplicateRingHandles(SharedRingHandles& out) const no
         ringDupReaders_.fetch_sub(1U, std::memory_order_release);
         return false;
     }
-    const HANDLE self = GetCurrentProcess();
-    for (size_t i = 0U; i < CAPTURE_HUB_RING_SLOTS; ++i) {
-        if (!ring->textureHandles[i] ||
-            DuplicateHandle(self, ring->textureHandles[i].get(), self, &out.textureHandles[i], 0U,
-                            FALSE, DUPLICATE_SAME_ACCESS) == FALSE) {
-            for (size_t j = 0U; j < i; ++j) {
-                if (out.textureHandles[j] != nullptr) CloseHandle(out.textureHandles[j]);
-                out.textureHandles[j] = nullptr;
+    if (hasGpuDevice_.load(std::memory_order_acquire)) {
+        const HANDLE self = GetCurrentProcess();
+        for (size_t i = 0U; i < CAPTURE_HUB_RING_SLOTS; ++i) {
+            if (!ring->textureHandles[i] ||
+                DuplicateHandle(self, ring->textureHandles[i].get(), self, &out.textureHandles[i],
+                                0U, FALSE, DUPLICATE_SAME_ACCESS) == FALSE) {
+                for (size_t j = 0U; j < i; ++j) {
+                    if (out.textureHandles[j] != nullptr) CloseHandle(out.textureHandles[j]);
+                    out.textureHandles[j] = nullptr;
+                }
+                ringDupReaders_.fetch_sub(1U, std::memory_order_release);
+                return false;
             }
-            ringDupReaders_.fetch_sub(1U, std::memory_order_release);
-            return false;
         }
-    }
-    if (ring->sharedFenceHandle) {
-        (void)DuplicateHandle(self, ring->sharedFenceHandle.get(), self, &out.fenceHandle, 0U,
-                              FALSE, DUPLICATE_SAME_ACCESS);
+        if (ring->sharedFenceHandle) {
+            (void)DuplicateHandle(self, ring->sharedFenceHandle.get(), self, &out.fenceHandle, 0U,
+                                  FALSE, DUPLICATE_SAME_ACCESS);
+        }
     }
     out.generation = ring->generation;
     out.width = ring->width;
     out.height = ring->height;
     out.format = ring->format;
-    out.adapterLuidLow = adapterLuidLow_;
-    out.adapterLuidHigh = adapterLuidHigh_;
+    out.adapterLuidLow = adapterLuidLow_.load(std::memory_order_acquire);
+    out.adapterLuidHigh = adapterLuidHigh_.load(std::memory_order_acquire);
     ringDupReaders_.fetch_sub(1U, std::memory_order_release);
     return true;
 }
@@ -376,7 +618,6 @@ void WinDisplayCaptureHub::wakeConsumers() noexcept {
 }
 
 uint32_t WinDisplayCaptureHub::chooseVictimSlot() const noexcept {
-    // Prefer an uncontested slot with the oldest sequence; never block capture on a slow reader.
     uint32_t bestFree = CAPTURE_HUB_RING_SLOTS;
     uint64_t bestFreeSeq = UINT64_MAX;
     uint32_t oldestAny = 0U;
@@ -423,22 +664,81 @@ void WinDisplayCaptureHub::releaseSlot(uint32_t slotIndex) noexcept {
     }
 }
 
+void WinDisplayCaptureHub::publishSlot(uint32_t slotIdx,
+                                       const CapturedFrameMetaCopy& payload) noexcept {
+    CapturedFrameSlotMeta& meta = slots_[slotIdx];
+    const uint64_t nextEven = latestSeq_.load(std::memory_order_relaxed) + 2ULL;
+    meta.seq.store(nextEven - 1ULL, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_release);
+    meta.storePayload(payload);
+    std::atomic_thread_fence(std::memory_order_release);
+    meta.seq.store(nextEven, std::memory_order_release);
+    colorSpace_.store(static_cast<uint8_t>(payload.colorSpace), std::memory_order_release);
+    latestSlot_.store(slotIdx, std::memory_order_release);
+    latestSeq_.store(nextEven, std::memory_order_release);
+}
+
+void WinDisplayCaptureHub::recordVirtualFrameDelivered() noexcept {
+    const uint64_t prev = virtualFramesDelivered_.fetch_add(1ULL, std::memory_order_acq_rel);
+    if (prev == 0ULL && onFirstVirtualFrame_) { onFirstVirtualFrame_(); }
+}
+
+void WinDisplayCaptureHub::signalFatalError(int64_t code) noexcept {
+    captureErrorCode_.store(code, std::memory_order_release);
+    captureFailed_.store(true, std::memory_order_release);
+    wakeConsumers();
+}
+
+bool WinDisplayCaptureHub::waitStoppableMs(uint32_t ms) const noexcept {
+    if (stopRequested_.load(std::memory_order_acquire)) return false;
+    if (stopEvent_) {
+        WaitForSingleObject(stopEvent_.get(), ms);
+    } else {
+        Sleep(ms);
+    }
+    return !stopRequested_.load(std::memory_order_acquire);
+}
+
 void WinDisplayCaptureHub::captureLoop() {
-    ScopedThreadRole role(ThreadRole::ScreenPicture);
+    ScopedPipelineApartment apartment;
+    struct TeardownGuard {
+        WinDisplayCaptureHub* self = nullptr;
+        ~TeardownGuard() {
+            if (self != nullptr) self->cleanupOnThread();
+        }
+    } teardownGuard{this};
+
+    {
+        const ScopedThreadRole coldInit(ThreadRole::Background);
+        startOk_ = initializeOnThread(startError_);
+        running_.store(startOk_, std::memory_order_release);
+    }
+    if (startDoneEvent_) SetEvent(startDoneEvent_.get());
+    if (!startOk_) return;
+
+    ScopedMmcssGames mmcss;
+    const ScopedThreadRole role(ThreadRole::ScreenPicture);
+    DxgiRecoveryState recovery;
 
     while (!stopRequested_.load(std::memory_order_acquire)) {
+        // 1. SatelliteDisplay Protocol 1.2 zero-copy virtual frame ring path.
         if (virtualRing_ != nullptr) {
-            if (virtualRing_->end() != satdisplay::RingEnd::Live) { break; }
-            const uint32_t slotIdx = chooseVictimSlot();
+            const satdisplay::RingEnd ringEnd = virtualRing_->end();
+            if (ringEnd != satdisplay::RingEnd::Live) {
+                signalFatalError(static_cast<int64_t>(ringEnd));
+                break;
+            }
             if (!ownedRing_ || virtualRing_->width() != ownedRing_->width ||
                 virtualRing_->height() != ownedRing_->height ||
                 virtualRing_->format() != ownedRing_->format) {
                 std::string reallocErr;
                 if (!allocateSharedRing(virtualRing_->width(), virtualRing_->height(),
                                         virtualRing_->format(), reallocErr)) {
+                    signalFatalError(static_cast<int64_t>(E_FAIL));
                     break;
                 }
             }
+            const uint32_t slotIdx = chooseVictimSlot();
             const std::optional<satdisplay::FrameSlot> taken =
                 virtualRing_->take(*context_.get(), *ownedRing_->textures[slotIdx].get());
             if (!taken) {
@@ -455,6 +755,7 @@ void WinDisplayCaptureHub::captureLoop() {
             context_->Flush();
 
             CapturedFrameMetaCopy payload;
+            payload.ringGeneration = ownedRing_->generation;
             payload.fenceValue = nextFence;
             payload.capturedAtSteadyNs = steadyNowNs();
             payload.width = virtualRing_->width();
@@ -469,105 +770,256 @@ void WinDisplayCaptureHub::captureLoop() {
                 taken->peakNits > 0U ? static_cast<float>(taken->peakNits) : DEFAULT_HDR_PEAK_NITS;
             payload.cursorEmbedded = false;
 
-            CapturedFrameSlotMeta& meta = slots_[slotIdx];
-            const uint64_t nextEven = latestSeq_.load(std::memory_order_relaxed) + 2ULL;
-            meta.seq.store(nextEven - 1ULL, std::memory_order_release);
-            std::atomic_thread_fence(std::memory_order_release);
-            meta.storePayload(payload);
-            std::atomic_thread_fence(std::memory_order_release);
-            meta.seq.store(nextEven, std::memory_order_release);
-            colorSpace_.store(static_cast<uint8_t>(payload.colorSpace), std::memory_order_release);
-            latestSlot_.store(slotIdx, std::memory_order_release);
-            latestSeq_.store(nextEven, std::memory_order_release);
+            publishSlot(slotIdx, payload);
+            recordVirtualFrameDelivered();
             wakeConsumers();
             continue;
         }
 
-        // Physical DXGI Desktop Duplication path.
-        const DxgiAcquiredFrame acq = dxgi_.acquire(16U);
+        // 2. Windows.Graphics.Capture fallback path (Item 4).
+        if (source_->usingWgc()) {
+            const WgcAcquiredFrame acq = source_->acquireWgc();
+            if (stopRequested_.load(std::memory_order_acquire)) break;
+            if (acq.fatal) {
+                signalFatalError(acq.errorCode != 0 ? acq.errorCode : static_cast<int64_t>(E_FAIL));
+                break;
+            }
+            if (!acq.hasFrame || (acq.gpuTexture == nullptr && !hasCustomSource_)) {
+                const HANDLE waits[2] = {stopEvent_.get(), wgcFrameEvent_.get()};
+                const DWORD res = WaitForMultipleObjects(2U, waits, FALSE, 16U);
+                if (res == WAIT_OBJECT_0) break;
+                continue;
+            }
+            const DXGI_FORMAT srcFmt = acq.gpuTexture != nullptr
+                                           ? dxgiFormatForTexture(acq.gpuTexture)
+                                           : DXGI_FORMAT_B8G8R8A8_UNORM;
+            const uint32_t w = acq.width > 0U ? acq.width : ringWidth_.load(std::memory_order_relaxed);
+            const uint32_t h = acq.height > 0U ? acq.height : ringHeight_.load(std::memory_order_relaxed);
+            if (!ownedRing_ || w != ownedRing_->width || h != ownedRing_->height ||
+                srcFmt != ownedRing_->format) {
+                std::string reallocErr;
+                if (!allocateSharedRing(w, h, srcFmt, reallocErr)) {
+                    signalFatalError(static_cast<int64_t>(E_FAIL));
+                    break;
+                }
+            }
+            const uint32_t slotIdx = chooseVictimSlot();
+            const uint64_t nextFence = fenceCounter_.fetch_add(1ULL, std::memory_order_relaxed) + 1;
+            if (context_ && acq.gpuTexture != nullptr && ownedRing_->textures[slotIdx]) {
+                context_->CopyResource(ownedRing_->textures[slotIdx].get(), acq.gpuTexture);
+                if (context4_ && ownedRing_->sharedFence) {
+                    (void)context4_->Signal(ownedRing_->sharedFence.get(), nextFence);
+                }
+                context_->Flush();
+            }
+
+            CapturedFrameMetaCopy payload;
+            payload.ringGeneration = ownedRing_->generation;
+            payload.fenceValue = nextFence;
+            payload.capturedAtSteadyNs =
+                acq.capturedAt != std::chrono::steady_clock::time_point{}
+                    ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                acq.capturedAt.time_since_epoch())
+                                                .count())
+                    : steadyNowNs();
+            payload.width = w;
+            payload.height = h;
+            payload.nativeFormat = static_cast<uint32_t>(srcFmt);
+            payload.rotation = DisplayRotation::Identity;
+            payload.colorSpace = CaptureColorSpace::SdrBgra8;
+            payload.sdrWhiteNits = DEFAULT_SDR_WHITE_NITS;
+            payload.peakNits = DEFAULT_HDR_PEAK_NITS;
+            payload.cursorEmbedded = true;
+
+            publishSlot(slotIdx, payload);
+            if (startSpec_.kind == DisplaySourceKind::Virtual) recordVirtualFrameDelivered();
+            wakeConsumers();
+            continue;
+        }
+
+        // 3. Physical / DXGI virtual Desktop Duplication path with full DxgiRecoveryState (Item 5).
+        const DxgiAcquiredFrame acq = source_->acquireDxgi(4U);
         if (stopRequested_.load(std::memory_order_acquire)) break;
-        if (acq.event == DxgiEvent::AccessLost) {
+
+        const DxgiRecoveryDecision dec = recovery.onEvent(acq.event);
+        if (dec.blockedChanged) {
+            captureBlocked_.store(dec.blocked, std::memory_order_release);
+            wakeConsumers();
+        }
+        if (dec.supportChanged && onSupportChanged_) { onSupportChanged_(); }
+
+        if (acq.event == DxgiEvent::FrameAcquired) {
+            cursorX_.store(acq.cursor.x, std::memory_order_relaxed);
+            cursorY_.store(acq.cursor.y, std::memory_order_relaxed);
+            cursorWidth_.store(acq.cursorShapeWidth, std::memory_order_relaxed);
+            cursorHeight_.store(acq.cursorShapeHeight, std::memory_order_relaxed);
+            cursorKind_.store(static_cast<uint8_t>(acq.cursorShapeKind), std::memory_order_relaxed);
+            cursorVisible_.store(acq.cursor.visible ? 1U : 0U, std::memory_order_release);
+            if (acq.cursorShapeChanged && !acq.cursorShapeBytes.empty() && cursorShapeRing_) {
+                (void)cursorShapeRing_->publish(static_cast<uint8_t>(acq.cursorShapeKind),
+                                                acq.cursorShapeWidth, acq.cursorShapeHeight,
+                                                acq.cursorShapePitch, acq.cursorShapeBytes);
+            }
+            cursorPoseGen_.fetch_add(1ULL, std::memory_order_release);
+
+            if (ICursorSink* const curSink = cursorSink_.load(std::memory_order_acquire)) {
+                CursorUpdate cu;
+                cu.seq = ++cursorSeq_;
+                cu.displayKey = displayKey_;
+                cu.x = static_cast<uint16_t>(std::clamp<int32_t>(acq.cursor.x, 0, 65535));
+                cu.y = static_cast<uint16_t>(std::clamp<int32_t>(acq.cursor.y, 0, 65535));
+                cu.width =
+                    static_cast<uint16_t>(std::min<uint32_t>(acq.cursorShapeWidth, 65535U));
+                cu.height =
+                    static_cast<uint16_t>(std::min<uint32_t>(acq.cursorShapeHeight, 65535U));
+                cu.visible = acq.cursor.visible;
+                cu.shapeChanged = acq.cursorShapeChanged;
+                if (acq.cursorShapeChanged && acq.cursorShapeKind == CursorShapeKind::Color) {
+                    cu.rgbaShape = acq.cursorShapeBytes;
+                }
+                curSink->onCursor(cu);
+                if (!acq.freshPicture) {
+                    // ERR-R4-06: wake embedded-cursor (!cursorChannel) sibling pipelines on
+                    // cursor-only DXGI updates while keeping cursor-channel viewers zero-work.
+                    if (embeddedCursorConsumers_.load(std::memory_order_acquire) > 0U) {
+                        wakeConsumers();
+                    }
+                    continue;
+                }
+            } else if (!acq.freshPicture) {
+                if (embeddedCursorConsumers_.load(std::memory_order_acquire) > 0U &&
+                    latestSeq_.load(std::memory_order_acquire) != 0ULL) {
+                    wakeConsumers();
+                    continue;
+                }
+            }
+
+            if (acq.gpuTexture == nullptr && !hasCustomSource_) continue;
+
+            const DXGI_FORMAT srcFmt = acq.gpuTexture != nullptr
+                                           ? dxgiFormatForTexture(acq.gpuTexture)
+                                           : DXGI_FORMAT_B8G8R8A8_UNORM;
+            const uint32_t w = acq.width > 0U ? acq.width : ringWidth_.load(std::memory_order_relaxed);
+            const uint32_t h = acq.height > 0U ? acq.height : ringHeight_.load(std::memory_order_relaxed);
+            if (!ownedRing_ || w != ownedRing_->width || h != ownedRing_->height ||
+                srcFmt != ownedRing_->format) {
+                std::string reallocErr;
+                if (!allocateSharedRing(w, h, srcFmt, reallocErr)) {
+                    signalFatalError(static_cast<int64_t>(E_FAIL));
+                    break;
+                }
+            }
+
+            const uint32_t slotIdx = chooseVictimSlot();
+            const uint64_t nextFence = fenceCounter_.fetch_add(1ULL, std::memory_order_relaxed) + 1;
+            if (context_ && acq.gpuTexture != nullptr && ownedRing_->textures[slotIdx]) {
+                context_->CopyResource(ownedRing_->textures[slotIdx].get(), acq.gpuTexture);
+                if (context4_ && ownedRing_->sharedFence) {
+                    (void)context4_->Signal(ownedRing_->sharedFence.get(), nextFence);
+                }
+                context_->Flush();
+            }
+
+            CapturedFrameMetaCopy payload;
+            payload.ringGeneration = ownedRing_->generation;
+            payload.fenceValue = nextFence;
+            payload.capturedAtSteadyNs =
+                acq.capturedAt != std::chrono::steady_clock::time_point{}
+                    ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                acq.capturedAt.time_since_epoch())
+                                                .count())
+                    : steadyNowNs();
+            payload.width = w;
+            payload.height = h;
+            payload.nativeFormat = static_cast<uint32_t>(srcFmt);
+            payload.rotation = acq.rotation;
+            payload.colorSpace = acq.colorSpace;
+            payload.sdrWhiteNits = acq.sdrWhiteNits;
+            payload.peakNits = acq.peakNits;
+            payload.cursorEmbedded = !startSpec_.cursorChannel;
+
+            publishSlot(slotIdx, payload);
+            if (startSpec_.kind == DisplaySourceKind::Virtual) recordVirtualFrameDelivered();
+            wakeConsumers();
+            continue;
+        }
+
+        if (acq.event == DxgiEvent::TimeoutNoUpdate) continue;
+
+        DxgiActionKind pendingAction = dec.action;
+        uint32_t pendingBackoffMs = dec.backoffMs;
+
+        if (pendingAction == DxgiActionKind::ReacquireDuplication) {
+            if (pendingBackoffMs > 0U && !waitStoppableMs(pendingBackoffMs)) break;
             std::string err;
             int64_t code = 0;
-            if (!dxgi_.reacquireDuplication(err, code)) {
-                WaitForSingleObject(stopEvent_.get(), 100U);
+            if (!source_->reacquireDuplication(err, code)) {
+                if (code == static_cast<int64_t>(DXGI_ERROR_DEVICE_REMOVED) ||
+                    code == static_cast<int64_t>(DXGI_ERROR_DEVICE_RESET)) {
+                    const DxgiRecoveryDecision remDec = recovery.onEvent(DxgiEvent::DeviceRemoved);
+                    if (remDec.action == DxgiActionKind::FailCapture) {
+                        signalFatalError(code);
+                        break;
+                    }
+                    if (remDec.action == DxgiActionKind::RecreateDevice) {
+                        pendingAction = DxgiActionKind::RecreateDevice;
+                        pendingBackoffMs = remDec.backoffMs;
+                    }
+                }
+            }
+            if (pendingAction == DxgiActionKind::ReacquireDuplication) continue;
+        }
+
+        if (pendingAction == DxgiActionKind::RecreateDevice) {
+            const ScopedThreadRole coldRole(ThreadRole::Background);
+            if (pendingBackoffMs > 0U && !waitStoppableMs(pendingBackoffMs)) break;
+            std::string err;
+            int64_t code = 0;
+            releaseSharedRing();
+            context4_.reset();
+            device5_.reset();
+            context_.reset();
+            device_.reset();
+            if (!source_->recreateDevice(err, code)) {
+                signalFatalError(code != 0 ? code : static_cast<int64_t>(E_FAIL));
+                break;
+            }
+            device_.reset(source_->device());
+            if (device_) device_->AddRef();
+            context_.reset(source_->context());
+            if (context_) context_->AddRef();
+            upgradeDeviceInterfaces();
+            const WinDisplaySnapshot& disp = source_->display();
+            refreshHz_.store(disp.refreshHz > 0U ? disp.refreshHz : 60U, std::memory_order_release);
+            adapterLuidLow_.store(disp.displayAdapter.luidLow, std::memory_order_release);
+            adapterLuidHigh_.store(disp.displayAdapter.luidHigh, std::memory_order_release);
+            adapterDeviceId_.store(disp.displayAdapter.deviceId, std::memory_order_release);
+            publishMasteringMetadata(disp.masteringMetadata);
+            const uint32_t w = disp.width > 0U ? disp.width : 1920U;
+            const uint32_t h = disp.height > 0U ? disp.height : 1080U;
+            if (!allocateSharedRing(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, err)) {
+                signalFatalError(static_cast<int64_t>(E_FAIL));
+                break;
+            }
+            wakeConsumers();
+            continue;
+        }
+
+        if (pendingAction == DxgiActionKind::SwitchToWgc) {
+            const ScopedThreadRole coldRole(ThreadRole::Background);
+            std::string err;
+            int64_t code = 0;
+            if (!source_->switchToWgc(err, code)) {
+                signalFatalError(acq.errorCode != 0 ? acq.errorCode : code);
+                break;
             }
             continue;
         }
-        if (acq.event != DxgiEvent::FrameAcquired) continue;
 
-        // Publish lock-free cursor pose + zero-alloc multi-reader shape ring for GPU compositing
-        // on non-cursor-channel pipelines (Cast / legacy viewers, M-3 / B-9).
-        cursorX_.store(acq.cursor.x, std::memory_order_relaxed);
-        cursorY_.store(acq.cursor.y, std::memory_order_relaxed);
-        cursorWidth_.store(acq.cursorShapeWidth, std::memory_order_relaxed);
-        cursorHeight_.store(acq.cursorShapeHeight, std::memory_order_relaxed);
-        cursorKind_.store(static_cast<uint8_t>(acq.cursorShapeKind), std::memory_order_relaxed);
-        cursorVisible_.store(acq.cursor.visible ? 1U : 0U, std::memory_order_release);
-        if (acq.cursorShapeChanged && !acq.cursorShapeBytes.empty() && cursorShapeRing_) {
-            (void)cursorShapeRing_->publish(static_cast<uint8_t>(acq.cursorShapeKind),
-                                            acq.cursorShapeWidth, acq.cursorShapeHeight,
-                                            acq.cursorShapePitch, acq.cursorShapeBytes);
+        if (pendingAction == DxgiActionKind::FailCapture) {
+            signalFatalError(acq.errorCode != 0 ? acq.errorCode : static_cast<int64_t>(E_FAIL));
+            break;
         }
-
-        if (ICursorSink* const curSink = cursorSink_.load(std::memory_order_acquire)) {
-            CursorUpdate cu;
-            cu.seq = ++cursorSeq_;
-            cu.displayKey = displayKey_;
-            cu.x = static_cast<uint16_t>(std::clamp<int32_t>(acq.cursor.x, 0, 65535));
-            cu.y = static_cast<uint16_t>(std::clamp<int32_t>(acq.cursor.y, 0, 65535));
-            cu.width = static_cast<uint16_t>(std::min<uint32_t>(acq.cursorShapeWidth, 65535U));
-            cu.height = static_cast<uint16_t>(std::min<uint32_t>(acq.cursorShapeHeight, 65535U));
-            cu.visible = acq.cursor.visible;
-            cu.shapeChanged = acq.cursorShapeChanged;
-            if (acq.cursorShapeChanged && acq.cursorShapeKind == CursorShapeKind::Color) {
-                cu.rgbaShape = acq.cursorShapeBytes;
-            }
-            curSink->onCursor(cu);
-            if (!acq.freshPicture) continue;
-        }
-        if (acq.gpuTexture == nullptr) continue;
-
-        const DXGI_FORMAT srcFmt = dxgiFormatForTexture(acq.gpuTexture);
-        if (!ownedRing_ || acq.width != ownedRing_->width || acq.height != ownedRing_->height ||
-            srcFmt != ownedRing_->format) {
-            std::string reallocErr;
-            if (!allocateSharedRing(acq.width, acq.height, srcFmt, reallocErr)) continue;
-        }
-
-        const uint32_t slotIdx = chooseVictimSlot();
-        context_->CopyResource(ownedRing_->textures[slotIdx].get(), acq.gpuTexture);
-        const uint64_t nextFence = fenceCounter_.fetch_add(1ULL, std::memory_order_relaxed) + 1;
-        if (context4_ && ownedRing_->sharedFence) {
-            (void)context4_->Signal(ownedRing_->sharedFence.get(), nextFence);
-        }
-        context_->Flush();
-
-        CapturedFrameMetaCopy payload;
-        payload.fenceValue = nextFence;
-        payload.capturedAtSteadyNs = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(acq.capturedAt.time_since_epoch())
-                .count());
-        payload.width = acq.width;
-        payload.height = acq.height;
-        payload.nativeFormat = static_cast<uint32_t>(srcFmt);
-        payload.rotation = acq.rotation;
-        payload.colorSpace = acq.colorSpace;
-        payload.sdrWhiteNits = acq.sdrWhiteNits;
-        payload.peakNits = acq.peakNits;
-        payload.cursorEmbedded = !startSpec_.cursorChannel;
-
-        CapturedFrameSlotMeta& meta = slots_[slotIdx];
-        const uint64_t nextEven = latestSeq_.load(std::memory_order_relaxed) + 2ULL;
-        meta.seq.store(nextEven - 1ULL, std::memory_order_release);
-        std::atomic_thread_fence(std::memory_order_release);
-        meta.storePayload(payload);
-        std::atomic_thread_fence(std::memory_order_release);
-        meta.seq.store(nextEven, std::memory_order_release);
-        colorSpace_.store(static_cast<uint8_t>(payload.colorSpace), std::memory_order_release);
-        latestSlot_.store(slotIdx, std::memory_order_release);
-        latestSeq_.store(nextEven, std::memory_order_release);
-        wakeConsumers();
     }
     running_.store(false, std::memory_order_release);
 }

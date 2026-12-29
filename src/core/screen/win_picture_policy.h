@@ -42,6 +42,26 @@ enum class WinEncoderBackend : uint8_t {
 const char* winEncoderBackendName(WinEncoderBackend backend) noexcept;
 const char* winEncoderDisplayTag(WinEncoderBackend backend) noexcept;
 
+// Returns true only when a converted desktop frame is ready to answer an order.
+// Never poll sink_->takeOrder() before Frame 0 is held, or the initial Keyframe
+// order would be consumed and discarded with no answer (Frame-0 deadlock).
+constexpr bool canPollWinPictureOrder(bool hasConvertedFrame) noexcept { return hasConvertedFrame; }
+
+constexpr uint32_t maxWinRefDistanceForBackend(WinEncoderBackend backend) noexcept {
+    switch (backend) {
+    case WinEncoderBackend::Nvenc:
+        return 32U;
+    case WinEncoderBackend::Amf:
+    case WinEncoderBackend::OneVpl:
+        return 16U;
+    case WinEncoderBackend::MftHardware:
+    case WinEncoderBackend::MftSoftware:
+    case WinEncoderBackend::None:
+        break;
+    }
+    return 1U;
+}
+
 enum class WinProbeStatus : uint8_t {
     NotPresent,
     Ready,

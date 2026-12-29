@@ -6,6 +6,7 @@
 #include "platform/windows/screen/win_apps_port.h"
 #include "platform/windows/screen/win_display_capture_hub.h"
 #include "platform/windows/screen/win_display_enum.h"
+#include "platform/windows/screen/win_display_probe.h"
 #include "platform/windows/screen/win_display_topology.h"
 #include "platform/windows/screen/win_encode_pipeline.h"
 #include "platform/windows/screen/win_keep_awake.h"
@@ -40,22 +41,7 @@ NativeOwnedScreenPorts makeWindowsScreenPorts(ILogPort* log) {
     out.encodePoolFactories.makeEncodePipeline = []() {
         return std::make_unique<WinEncodePipeline>();
     };
-    out.encodePoolFactories.probeAdapters = []() {
-        std::vector<EncodeAdapterCapacity> caps;
-        const WinDisplaySnapshot snap = probePrimaryDisplay();
-        uint32_t idx = 0U;
-        for (const auto& ad : snap.allAdapters) {
-            if (ad.isSoftwareAdapter) continue;
-            EncodeAdapterCapacity c;
-            c.adapterIndex = idx++;
-            c.primary = ad.isDisplayOwner || (c.adapterIndex == 0U);
-            c.hardwareEncodeAvailable = true;
-            c.maxConcurrentSessions = 8U;
-            caps.push_back(c);
-        }
-        if (caps.empty()) { caps.push_back(EncodeAdapterCapacity{0U, true, false, 8U, 0U, 0.0}); }
-        return caps;
-    };
+    out.encodePoolFactories.probeAdapters = []() { return probeWindowsEncodeAdapters(); };
     return out;
 }
 

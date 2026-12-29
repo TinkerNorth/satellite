@@ -349,6 +349,9 @@ set(SATELLITE_WIN_PICTURE_SOURCES
     src/platform/windows/screen/win_bitstream.cpp
     src/platform/windows/screen/win_dll_loader.cpp
     src/platform/windows/screen/win_display_enum.cpp
+    src/platform/windows/screen/win_display_probe.cpp
+    src/platform/windows/screen/win_display_watcher.cpp
+    src/platform/windows/screen/win_picture_support_adapter.cpp
     src/platform/windows/screen/third_party_vdd.cpp
     src/platform/windows/screen/satdisplay_control_device.cpp
     src/platform/windows/screen/satdisplay_ring_reader.cpp

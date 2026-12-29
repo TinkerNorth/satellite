@@ -1581,6 +1581,7 @@ void testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays() {
             }
         }
         bool running() const noexcept override { return running_.load(std::memory_order_acquire); }
+        uint64_t generation() const noexcept override { return info_.generation; }
         DisplayCaptureHubInfo info() const override { return info_; }
         void setCursorSink(ICursorSink*) noexcept override {}
         uint64_t latestFrameSequence() const noexcept override { return 1ULL; }

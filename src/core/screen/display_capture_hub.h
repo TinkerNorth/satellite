@@ -37,6 +37,7 @@ enum class CapturedSurfaceKind : uint8_t {
 // Plain value snapshot returned to readers after seqlock validation.
 struct CapturedFrameMetaCopy {
     uint64_t seq = 0;
+    uint64_t ringGeneration = 0; // ERR-R4-02: checked after acquireLatestSlot() to prevent TOCTOU
     uint64_t fenceValue = 0;
     uint64_t capturedAtSteadyNs = 0;
     uint32_t width = 0;
@@ -49,22 +50,26 @@ struct CapturedFrameMetaCopy {
     bool cursorEmbedded = false;
 };
 
-// Atomic seqlock slot payload (zero non-atomic concurrent access; C++20 / TSan clean).
+// Atomic seqlock slot payload (zero non-atomic concurrent access; C++20 / TSan clean;
+// packed into one exact 64-byte cache line with zero implicit trailing padding).
 struct alignas(64) CapturedFrameSlotMeta {
     std::atomic<uint64_t> seq{0}; // odd while producer writes, even when published
-    std::atomic<uint32_t> activeReaders{0};
+    std::atomic<uint64_t> ringGeneration{0};
     std::atomic<uint64_t> fenceValue{0};
     std::atomic<uint64_t> capturedAtSteadyNs{0};
+    std::atomic<uint32_t> activeReaders{0};
     std::atomic<uint32_t> width{0};
     std::atomic<uint32_t> height{0};
     std::atomic<uint32_t> nativeFormat{0};
-    std::atomic<uint8_t> rotation{static_cast<uint8_t>(DisplayRotation::Identity)};
-    std::atomic<uint8_t> colorSpace{static_cast<uint8_t>(CaptureColorSpace::SdrBgra8)};
     std::atomic<uint32_t> sdrWhiteNitsBits{0};
     std::atomic<uint32_t> peakNitsBits{0};
+    std::atomic<uint8_t> rotation{static_cast<uint8_t>(DisplayRotation::Identity)};
+    std::atomic<uint8_t> colorSpace{static_cast<uint8_t>(CaptureColorSpace::SdrBgra8)};
     std::atomic<uint8_t> cursorEmbedded{0};
+    uint8_t pad_[5]{};
 
     void storePayload(const CapturedFrameMetaCopy& src) noexcept {
+        ringGeneration.store(src.ringGeneration, std::memory_order_relaxed);
         fenceValue.store(src.fenceValue, std::memory_order_relaxed);
         capturedAtSteadyNs.store(src.capturedAtSteadyNs, std::memory_order_relaxed);
         width.store(src.width, std::memory_order_relaxed);
@@ -79,6 +84,7 @@ struct alignas(64) CapturedFrameSlotMeta {
     }
 
     void loadPayload(CapturedFrameMetaCopy& dst) const noexcept {
+        dst.ringGeneration = ringGeneration.load(std::memory_order_relaxed);
         dst.fenceValue = fenceValue.load(std::memory_order_relaxed);
         dst.capturedAtSteadyNs = capturedAtSteadyNs.load(std::memory_order_relaxed);
         dst.width = width.load(std::memory_order_relaxed);
@@ -103,8 +109,10 @@ struct DisplayCaptureHubInfo {
     uint32_t height = 0;
     uint32_t refreshHz = 60;
     CaptureColorSpace colorSpace = CaptureColorSpace::SdrBgra8;
+    Hdr10MasteringMetadata masteringMetadata{};
     uint32_t adapterLuidLow = 0;
     int32_t adapterLuidHigh = 0;
+    uint32_t adapterDeviceId = 0;
 };
 
 struct DisplayCaptureHubStart {
@@ -124,9 +132,18 @@ class IDisplayCaptureHub {
     virtual bool start(const DisplayCaptureHubStart& spec, std::string& errorDetail) = 0;
     virtual void stop() noexcept = 0;
     virtual bool running() const noexcept = 0;
+    // ERR-R4-02: lock-free ring generation check for hot encode loops (zero string copy).
+    virtual uint64_t generation() const noexcept = 0;
     virtual DisplayCaptureHubInfo info() const = 0;
     virtual void setCursorSink(ICursorSink* sink) noexcept = 0;
     virtual uint64_t latestFrameSequence() const noexcept = 0;
+    // Lock-free capture fault / UAC blocked / virtual frame progress queries.
+    virtual bool checkFatalError(int64_t& outCode) const noexcept {
+        (void)outCode;
+        return false;
+    }
+    virtual bool isBlocked() const noexcept { return false; }
+    virtual uint64_t virtualFramesDelivered() const noexcept { return 0ULL; }
     // Opaque native handle for the OS-matching IEncodePipeline (Win/Linux/macOS).
     virtual void* nativeHubPointer() noexcept = 0;
 };
@@ -147,6 +164,13 @@ class IEncodePipeline {
     virtual ~IEncodePipeline() = default;
     virtual bool start(IDisplayCaptureHub& hub, const EncodePipelineStart& spec, IPictureSink& sink,
                        std::string& errorDetail) = 0;
+    // Optional in-place reconfigure preserving the active capture hub & D3D11 device
+    // (with RES-7 rollback on failure). Returns false when unsupported or failed.
+    virtual bool reconfigure(const EncodePipelineStart& next, std::string& errorDetail) {
+        (void)next;
+        (void)errorDetail;
+        return false;
+    }
     virtual void stop() noexcept = 0;
     virtual void setTargetBitrate(uint64_t bps) noexcept = 0;
     virtual void requestKeyframe() noexcept = 0;
