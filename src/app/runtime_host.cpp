@@ -142,7 +142,7 @@ struct RuntimeHost::Impl {
                                                 : satellite::screen::SessionModeKind::Desktop);
         });
         sessions.setScreenHost({[this] { return screen.mediaSupport(); }, screenAllowedFromConfig,
-                                &screenEpoch, &clientAdapter, &screen});
+                                &screenEpoch, &clientAdapter.screenNoticePort(), &screen});
         sessions.setSessionWakeCallback(wakeMaintenance);
         if (cfg.onBackendFailure) {
             sessions.setBackendFailureCallback(std::move(cfg.onBackendFailure));

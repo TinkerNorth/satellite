@@ -1095,7 +1095,7 @@ void runTheServiceOnTheMockBackend(LifecycleWatch& watch, const ConfigSandbox& s
     });
     satellite::screen::ScreenEpoch screenEpoch;
     svc.setScreenHost({[] { return HostMediaSupport{true, true, true, true}; },
-                       screenAllowedFromConfig, &screenEpoch, &client});
+                       screenAllowedFromConfig, &screenEpoch, &client.screenNoticePort()});
 
     TEST("mock: the streaming sessions open");
     const std::vector<ControllerDescriptor> padsA{
@@ -1616,8 +1616,8 @@ void runTheServiceOnTheWindowsBackends(LifecycleWatch& watch) {
         svc.setAudioPolicy(audioPolicyFromConfig);
         svc.setMousePolicy(mouseControlAllowedFromConfig);
         satellite::screen::ScreenEpoch screenEpoch;
-        svc.setScreenHost(
-            {[] { return HostMediaSupport{}; }, screenAllowedFromConfig, &screenEpoch, &client});
+        svc.setScreenHost({[] { return HostMediaSupport{}; }, screenAllowedFromConfig, &screenEpoch,
+                           &client.screenNoticePort()});
 
         TEST("windows: the streaming sessions open on both backends");
         EXPECT(put(svc, w1, {pad(0, CONTROLLER_TYPE_XBOX)}, true).ok);

@@ -21,6 +21,7 @@
 
 using satellite::g_wire;
 using satellite::readBE32;
+using satellite::net::detail::drainMaintWake;
 using satellite::net::detail::maintSleepingFlag;
 using satellite::net::detail::notifyListeningStateChanged;
 using satellite::net::detail::receiverWake;
@@ -66,6 +67,7 @@ void maintenanceLoop(SessionService& svc) {
         const bool unknownActive = unknownTokens.active() || droppedNow != lastObservedUnknown;
 
         if (!hasSessions && !unknownActive) {
+            drainMaintWake();
             maintSleepingFlag().store(true, std::memory_order_seq_cst);
             const bool stillIdle =
                 g_appRunning.load(std::memory_order_seq_cst) && !svc.hasActiveSessions() &&
@@ -80,6 +82,7 @@ void maintenanceLoop(SessionService& svc) {
             lastObservedUnknown = droppedNow;
             reportUnknownTokenTraffic(unknownTokens);
             if (!unknownTokens.active()) continue;
+            drainMaintWake();
             maintSleepingFlag().store(true, std::memory_order_seq_cst);
             if (g_appRunning.load(std::memory_order_seq_cst) && !svc.hasActiveSessions()) {
                 waitMaintIdle(false, std::chrono::seconds(1));
@@ -88,6 +91,7 @@ void maintenanceLoop(SessionService& svc) {
             continue;
         }
 
+        drainMaintWake();
         maintSleepingFlag().store(true, std::memory_order_seq_cst);
         if (g_appRunning.load(std::memory_order_seq_cst)) {
             waitMaintIdle(false, std::chrono::milliseconds(tickMs));

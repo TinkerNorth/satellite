@@ -18,6 +18,7 @@ ReceiveWake& receiverWake() noexcept;
 std::atomic<bool>& maintSleepingFlag() noexcept;
 void notifyListeningStateChanged();
 void waitRebindBackoff(std::chrono::milliseconds delay, const std::atomic<bool>& running);
+void drainMaintWake() noexcept;
 void waitMaintIdle(bool idle, std::chrono::milliseconds activeTick);
 
 } // namespace satellite::net::detail

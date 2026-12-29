@@ -41,11 +41,14 @@ void notifyListeningStateChanged() {
 
 void waitRebindBackoff(std::chrono::milliseconds delay, const std::atomic<bool>& running) {
     std::unique_lock<std::mutex> lk(g_rebindMtx);
-    g_rebindCv.wait_for(lk, delay, [&] { return !running.load(std::memory_order_relaxed); });
+    g_rebindCv.wait_for(lk, delay, [&] { return !running.load(std::memory_order_seq_cst); });
+}
+
+void drainMaintWake() noexcept {
+    while (maintWake().try_acquire()) {}
 }
 
 void waitMaintIdle(bool idle, std::chrono::milliseconds activeTick) {
-    while (maintWake().try_acquire()) {}
     if (idle) {
         maintWake().acquire();
     } else {

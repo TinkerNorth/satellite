@@ -13,13 +13,17 @@
 #include <memory>
 #include <thread>
 
-class ClientAdapter : public IClientTransport, public IScreenNoticePort {
+class ClientAdapter final : public IClientTransport {
   public:
     ClientAdapter();
     ~ClientAdapter() override;
 
     ClientAdapter(const ClientAdapter&) = delete;
     ClientAdapter& operator=(const ClientAdapter&) = delete;
+
+    // Composition view for screen-epoch notices (avoids multiple inheritance across
+    // IClientTransport + IScreenNoticePort; zero heap allocation).
+    IScreenNoticePort& screenNoticePort() noexcept { return screenNoticePort_; }
 
     // Borrows the receiver's UDP socket; call after bind.
     void setSocket(SOCKET sock);
@@ -58,7 +62,7 @@ class ClientAdapter : public IClientTransport, public IScreenNoticePort {
     void sendMicLedEndpoint(const SessionEndpoint& to, uint8_t ctrlIdx, uint8_t state) override;
     void sendPointerRefused(const SessionEndpoint& to, uint8_t state) override;
     void sendSessionMode(const SessionEndpoint& to, const SessionModeMessage& msg) override;
-    void sendScreenState(const SessionEndpoint& to, uint32_t screenEpoch) override;
+    void sendScreenState(const SessionEndpoint& to, uint32_t screenEpoch);
     void sendLightbar(const Connection& conn, uint8_t ctrlIdx, uint8_t r, uint8_t g,
                       uint8_t b) override;
     void sendLightbarEndpoint(const SessionEndpoint& to, uint8_t ctrlIdx, uint8_t r, uint8_t g,
@@ -97,6 +101,17 @@ class ClientAdapter : public IClientTransport, public IScreenNoticePort {
         uint64_t lastUsed = 0;
     };
 
+    class ScreenNoticeBridge final : public IScreenNoticePort {
+      public:
+        explicit ScreenNoticeBridge(ClientAdapter& owner) noexcept : owner_(owner) {}
+        void sendScreenState(const SessionEndpoint& to, uint32_t screenEpoch) override {
+            owner_.sendScreenState(to, screenEpoch);
+        }
+
+      private:
+        ClientAdapter& owner_;
+    };
+
     void txLoop();
     uint32_t nextCounterForToken(uint32_t token) noexcept;
     void sealAndSendOnTxThread(uint32_t token, const uint8_t* key, uint64_t clientAddr,
@@ -119,5 +134,6 @@ class ClientAdapter : public IClientTransport, public IScreenNoticePort {
     std::atomic<uint64_t> dispatched_{0};
     std::array<TokenCounter, TOKEN_TABLE_SLOTS> counters_{};
     uint64_t counterClock_ = 0;
+    ScreenNoticeBridge screenNoticePort_{*this};
     std::thread txThread_;
 };
