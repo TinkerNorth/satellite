@@ -1,0 +1,893 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""
+Satellite Architecture Laws Gate (Laws A1-A6).
+
+Single zero-dependency Python 3 (stdlib-only, `python3 -I` safe) CI guardrail
+enforcing the Round-4 layer boundaries, OS-abstraction discipline, hot-path
+lock bans, single Windows capture/encode ownership, file-size shrink-only
+ratchets, and web ES-module / CSP hygiene.
+
+Usage:
+  python3 -I scripts/check_architecture_laws.py
+  python3 -I scripts/check_architecture_laws.py --self-test
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import re
+import sys
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+CPP_EXTS = {".h", ".hpp", ".cpp", ".mm"}
+
+# ── Law A1 constants ─────────────────────────────────────────────────────────
+STD_HEADERS = frozenset(
+    {
+        "algorithm",
+        "any",
+        "array",
+        "atomic",
+        "bit",
+        "bitset",
+        "cctype",
+        "cerrno",
+        "cfloat",
+        "charconv",
+        "chrono",
+        "cinttypes",
+        "climits",
+        "cmath",
+        "compare",
+        "complex",
+        "concepts",
+        "condition_variable",
+        "csignal",
+        "cstdarg",
+        "cstddef",
+        "cstdint",
+        "cstdio",
+        "cstdlib",
+        "cstring",
+        "ctime",
+        "cwchar",
+        "deque",
+        "exception",
+        "filesystem",
+        "format",
+        "forward_list",
+        "fstream",
+        "functional",
+        "future",
+        "initializer_list",
+        "iomanip",
+        "ios",
+        "iosfwd",
+        "iostream",
+        "istream",
+        "iterator",
+        "limits",
+        "list",
+        "locale",
+        "map",
+        "memory",
+        "mutex",
+        "new",
+        "numbers",
+        "numeric",
+        "optional",
+        "ostream",
+        "queue",
+        "random",
+        "ranges",
+        "ratio",
+        "regex",
+        "semaphore",
+        "set",
+        "shared_mutex",
+        "span",
+        "sstream",
+        "stack",
+        "stdexcept",
+        "streambuf",
+        "string",
+        "string_view",
+        "system_error",
+        "thread",
+        "tuple",
+        "type_traits",
+        "typeindex",
+        "typeinfo",
+        "unordered_map",
+        "unordered_set",
+        "utility",
+        "variant",
+        "vector",
+        "version",
+        "assert.h",
+        "ctype.h",
+        "errno.h",
+        "float.h",
+        "inttypes.h",
+        "limits.h",
+        "locale.h",
+        "math.h",
+        "signal.h",
+        "stdarg.h",
+        "stddef.h",
+        "stdint.h",
+        "stdio.h",
+        "stdlib.h",
+        "string.h",
+        "time.h",
+        "wchar.h",
+    }
+)
+
+# Composition roots in src/app/ allowed to wire adapters/, net/, gamestream/, and
+# mirrored platform headers (never platform/<os>/ paths or httplib.h).
+APP_COMPOSITION_ROOTS = frozenset(
+    {
+        "src/app/runtime_host.cpp",
+        "src/app/screen_host.cpp",
+        "src/app/cast_host.cpp",
+    }
+)
+
+# Narrow non-core/non-app headers allowed in non-composition src/app/ files.
+APP_ALLOWED_EXTERNAL_QUOTED = frozenset(
+    {
+        "adapters/screen/audio_capture_hub.h",
+        "adapters/screen/encode_pipeline_pool.h",
+        "adapters/screen/pc_sound_encoder.h",
+        "net/cast_lane.h",
+        "net/screen_lane.h",
+        "net/screen_lanes.h",
+    }
+)
+
+# Composition-root platform files allowed to reference app/app_state.h or net/webserver.h.
+PLATFORM_COMPOSITION_ROOTS = frozenset(
+    {
+        "src/platform/windows/globals.h",
+        "src/platform/windows/main.cpp",
+        "src/platform/linux/globals.h",
+        "src/platform/linux/main.cpp",
+        "src/platform/macos/globals.h",
+        "src/platform/macos/main.mm",
+    }
+)
+
+# ── Law A2 constants ─────────────────────────────────────────────────────────
+# Narrow permanent allowlist for OS-specific alignment, atomic wake, or pure path/env hooks in core.
+CORE_OS_IFDEF_ALLOWLIST = frozenset(
+    {
+        "src/core/github_release.cpp",
+        "src/core/log_writer.cpp",
+        "src/core/log_writer.h",
+        "src/core/mpsc_queue.h",
+        "src/core/platform_info.h",
+        "src/core/screen/library_index.cpp",
+        "src/core/screen/pass_count.h",
+        "src/core/screen/picture_link.h",
+        "src/core/sys/timed_wake.h",
+        "src/core/worker_wake.h",
+    }
+)
+
+OS_IFDEF_RE = re.compile(
+    r"^\s*#\s*(?:ifdef|ifndef|if|elif)\b[^\n]*\b(?:_WIN32|WIN32|__APPLE__|__linux__|__MACH__)\b",
+    re.MULTILINE,
+)
+
+# ── Law A3 constants ─────────────────────────────────────────────────────────
+ZOMBIE_FILES = (
+    "src/core/screen/screen_director.h",
+    "src/core/screen/screen_director.cpp",
+    "src/core/screen/stream_registry.h",
+    "src/core/screen/stream_registry.cpp",
+    "src/platform/windows/screen/windows_picture_port.h",
+    "src/platform/windows/screen/windows_picture_port.cpp",
+)
+
+ZOMBIE_BASENAMES = (
+    "screen_director.h",
+    "screen_director.cpp",
+    "stream_registry.h",
+    "stream_registry.cpp",
+    "windows_picture_port.h",
+    "windows_picture_port.cpp",
+)
+
+# ── Law A4 constants ─────────────────────────────────────────────────────────
+HOT_PATH_FILES = (
+    "src/core/hot_table.h",
+    "src/core/pointer_worker.h",
+    "src/core/pointer_worker.cpp",
+    "src/core/mic_worker.h",
+    "src/core/mic_worker.cpp",
+    "src/core/session/hot_input_dispatcher.h",
+    "src/core/session/hot_input_dispatcher.cpp",
+    "src/core/session/outbound_audio_router.h",
+    "src/core/session/outbound_audio_router.cpp",
+    "src/net/receiver.cpp",
+    "src/net/screen_sender.cpp",
+    "src/net/cast_rtp_sender.h",
+    "src/net/cast_rtp_sender.cpp",
+    "src/net/screen_receiver.cpp",
+    "src/adapters/screen/encode_pipeline_pool.h",
+    "src/adapters/screen/encode_pipeline_pool.cpp",
+    "src/platform/windows/screen/win_display_capture_hub.h",
+    "src/platform/windows/screen/win_display_capture_hub.cpp",
+    "src/platform/windows/screen/win_encode_pipeline.h",
+    "src/platform/windows/screen/win_encode_pipeline.cpp",
+)
+
+HOT_LOCK_TOKEN_RE = re.compile(
+    r"\b(?:std::(?:mutex|shared_mutex|recursive_mutex|timed_mutex|"
+    r"condition_variable|condition_variable_any)|TrackedMutex)\b"
+)
+
+# ── Law A5 constants ─────────────────────────────────────────────────────────
+CODE_LOC_CAP = 650
+RATCHET_STALE_MARGIN = 20
+
+# Shrink-only per-file code-LOC ceilings for existing files > CODE_LOC_CAP in
+# src/{core,app,adapters,net}/ and web/js/{client,state,views}/.
+# Any growth above the ceiling fails; any shrink > 20 LOC below the ceiling fails
+# until the ceiling is tightened (self-cleaning ratchet).
+FILE_LOC_RATCHET: dict[str, int] = {
+    "src/core/cast/sctp_codec.cpp": 1176,
+    "src/core/cast/webrtc_sdp.cpp": 680,
+    "src/core/screen/bitstream_vui.cpp": 1297,
+    "src/core/screen/library_index.cpp": 1138,
+    "src/core/screen/screen_domain.cpp": 846,
+    "src/core/session/backend_feedback_router.cpp": 753,
+    "src/core/session/hot_input_dispatcher.cpp": 732,
+    "src/core/session_service.cpp": 696,
+    "src/core/types.h": 1063,
+    "src/app/picture_pipeline_supervisor.cpp": 861,
+    "src/app/screen_service.cpp": 1008,
+    "src/app/screen_service_host.cpp": 1049,
+    "src/net/screen_sender.cpp": 763,
+}
+
+# ── Tokenizers (comment/string/raw-string/digit-separator aware) ─────────────
+
+
+def _is_hex_or_digit(ch: str) -> bool:
+    return ("0" <= ch <= "9") or ("a" <= ch <= "f") or ("A" <= ch <= "F")
+
+
+def strip_cpp(text: str, *, strip_strings: bool) -> str:
+    """Strip C/C++ comments (and optionally string/char/raw-string bodies).
+
+    Preserves newlines 1:1 so line numbers remain accurate. Properly handles
+    C++14 numeric digit separators (`20'000'000ULL`, `0xFF'FF`) and raw string
+    literals (`R"delim(...)delim"`).
+    """
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+
+        # Line comment //
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+
+        # Block comment /* ... */
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i < n:
+                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    i += 2
+                    break
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+
+        # Raw string literal: optional prefix (u8|u|U|L) + R"delim(...)delim"
+        if ch == "R" and i + 1 < n and text[i + 1] == '"':
+            # Verify R is not part of an identifier (except valid string prefixes).
+            prev_ok = True
+            if i > 0:
+                prev = text[i - 1]
+                if prev.isalnum() or prev == "_":
+                    prev_ok = (
+                        (prev in ("u", "U", "L") and (i == 1 or not (text[i - 2].isalnum() or text[i - 2] == "_")))
+                        or (
+                            i >= 2
+                            and text[i - 2 : i] == "u8"
+                            and (i == 2 or not (text[i - 3].isalnum() or text[i - 3] == "_"))
+                        )
+                    )
+            if prev_ok:
+                paren = text.find("(", i + 2)
+                if paren != -1 and paren - (i + 2) <= 16:
+                    delim = text[i + 2 : paren]
+                    if all(c not in " ()\\\t\r\n" for c in delim):
+                        end_seq = ")" + delim + '"'
+                        end_pos = text.find(end_seq, paren + 1)
+                        if end_pos != -1:
+                            if strip_strings:
+                                out.append('""')
+                                out.append("\n" * text[i : end_pos + len(end_seq)].count("\n"))
+                            else:
+                                out.append(text[i : end_pos + len(end_seq)])
+                            i = end_pos + len(end_seq)
+                            continue
+
+        # Normal double-quoted string literal
+        if ch == '"':
+            start = i
+            i += 1
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    if text[i + 1] == "\n" and strip_strings:
+                        out.append("\n")
+                    i += 2
+                    continue
+                if text[i] == '"':
+                    i += 1
+                    break
+                if text[i] == "\n":
+                    if strip_strings:
+                        out.append("\n")
+                    i += 1
+                    break
+                i += 1
+            if strip_strings:
+                out.append('""')
+            else:
+                out.append(text[start:i])
+            continue
+
+        # Single-quoted char literal vs C++14 digit separator (e.g. 20'000'000)
+        if ch == "'":
+            if i > 0 and i + 1 < n and _is_hex_or_digit(text[i - 1]) and _is_hex_or_digit(text[i + 1]):
+                out.append(ch)
+                i += 1
+                continue
+            start = i
+            i += 1
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if text[i] == "'":
+                    i += 1
+                    break
+                if text[i] == "\n":
+                    break
+                i += 1
+            if strip_strings:
+                out.append("''")
+            else:
+                out.append(text[start:i])
+            continue
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out)
+
+
+def count_cpp_code_loc(text: str) -> int:
+    """Count non-blank, non-comment lines in C/C++ source."""
+    no_comments = strip_cpp(text, strip_strings=False)
+    return sum(1 for line in no_comments.splitlines() if line.strip())
+
+
+def strip_js_comments(text: str) -> str:
+    """Strip JS // and /* */ comments while preserving strings, template literals, and newlines."""
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i < n:
+                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    i += 2
+                    break
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if ch in ('"', "'", "`"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = text[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    i += 1
+                    out.append(text[i])
+                    i += 1
+                    continue
+                i += 1
+                if c == quote:
+                    break
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def count_js_code_loc(text: str) -> int:
+    no_comments = strip_js_comments(text)
+    return sum(1 for line in no_comments.splitlines() if line.strip())
+
+
+def rel_posix(path: Path, root: Path) -> str:
+    return path.relative_to(root).as_posix()
+
+
+def iter_cpp_files(base: Path) -> list[Path]:
+    if not base.exists():
+        return []
+    return sorted(p for p in base.rglob("*") if p.is_file() and p.suffix in CPP_EXTS)
+
+
+INCLUDE_RE = re.compile(r'^\s*#\s*(?:include|import)\s*([<"])([^">]+)[">]', re.MULTILINE)
+
+
+def extract_includes(text: str) -> list[tuple[int, str, str]]:
+    """Return [(1-based line, '<' or '"', header)] after stripping comments."""
+    cleaned = strip_cpp(text, strip_strings=False)
+    results: list[tuple[int, str, str]] = []
+    for idx, line in enumerate(cleaned.splitlines(), start=1):
+        m = INCLUDE_RE.match(line)
+        if m:
+            results.append((idx, m.group(1), m.group(2)))
+    return results
+
+
+# ── Law Checks ───────────────────────────────────────────────────────────────
+
+
+def check_law_a1(root: Path, errors: list[str]) -> None:
+    """Law A1: Strict Layer Include DAG."""
+    # 1. src/core/**
+    for f in iter_cpp_files(root / "src/core"):
+        rel = rel_posix(f, root)
+        for lineno, delim, hdr in extract_includes(f.read_text(encoding="utf-8", errors="replace")):
+            low = hdr.lower()
+            if delim == "<":
+                if hdr == "nlohmann/json.hpp":
+                    if rel != "src/core/json.h":
+                        errors.append(
+                            f"[A1] {rel}:{lineno}: raw <nlohmann/json.hpp> only allowed in src/core/json.h"
+                        )
+                    continue
+                if hdr not in STD_HEADERS:
+                    errors.append(
+                        f"[A1] {rel}:{lineno}: non-std angle include <{hdr}> forbidden in src/core/"
+                    )
+            else:
+                # Quoted include must resolve inside src/core/
+                if any(
+                    bad in low
+                    for bad in ("httplib", "platform/", "app/", "net/", "adapters/", "gamestream/", "windows.h", "sodium.h")
+                ):
+                    errors.append(f'[A1] {rel}:{lineno}: forbidden layer include "{hdr}" in src/core/')
+                    continue
+                target = hdr[len("core/") :] if hdr.startswith("core/") else hdr
+                resolved = (root / "src/core" / target).is_file() or (f.parent / hdr).is_file()
+                if not resolved:
+                    errors.append(
+                        f'[A1] {rel}:{lineno}: quoted include "{hdr}" does not resolve inside src/core/'
+                    )
+                # Zero JSON in screen_domain* or hot headers
+                if ("json" in low) and (
+                    rel.startswith("src/core/screen/screen_domain")
+                    or rel in ("src/core/hot_table.h", "src/core/pointer_worker.h", "src/core/mic_worker.h")
+                    or rel.startswith("src/core/session/hot_")
+                    or rel.startswith("src/core/session/outbound_audio")
+                ):
+                    errors.append(
+                        f'[A1] {rel}:{lineno}: JSON include "{hdr}" forbidden in ScreenDomain / hot header'
+                    )
+
+    # 2. src/app/**
+    for f in iter_cpp_files(root / "src/app"):
+        rel = rel_posix(f, root)
+        is_root = rel in APP_COMPOSITION_ROOTS
+        for lineno, delim, hdr in extract_includes(f.read_text(encoding="utf-8", errors="replace")):
+            low = hdr.lower()
+            if any(
+                bad in low
+                for bad in (
+                    "platform/",
+                    "httplib.h",
+                    "sodium.h",
+                    "nlohmann/",
+                    "core/json.h",
+                    "windows.h",
+                    "winsock",
+                    "ws2tcpip",
+                    "iokit/",
+                    "corefoundation/",
+                )
+            ):
+                errors.append(f"[A1] {rel}:{lineno}: forbidden include {delim}{hdr} in src/app/")
+                continue
+            if delim == '"':
+                if hdr.startswith(("core/", "app/")):
+                    continue
+                if is_root:
+                    continue
+                if hdr in APP_ALLOWED_EXTERNAL_QUOTED:
+                    continue
+                errors.append(
+                    f'[A1] {rel}:{lineno}: non-composition src/app file cannot include "{hdr}"'
+                )
+
+    # 3. src/adapters/**
+    for f in iter_cpp_files(root / "src/adapters"):
+        rel = rel_posix(f, root)
+        for lineno, delim, hdr in extract_includes(f.read_text(encoding="utf-8", errors="replace")):
+            low = hdr.lower()
+            if any(bad in low for bad in ("app/", "platform/", "httplib.h")):
+                errors.append(f"[A1] {rel}:{lineno}: forbidden include {delim}{hdr} in src/adapters/")
+
+    # 4. src/net/**
+    for f in iter_cpp_files(root / "src/net"):
+        rel = rel_posix(f, root)
+        for lineno, delim, hdr in extract_includes(f.read_text(encoding="utf-8", errors="replace")):
+            low = hdr.lower()
+            if any(bad in low for bad in ("adapters/", "platform/")):
+                errors.append(f"[A1] {rel}:{lineno}: forbidden include {delim}{hdr} in src/net/")
+            elif hdr.startswith("app/") and hdr != "app/app_state.h":
+                errors.append(
+                    f'[A1] {rel}:{lineno}: src/net/ may only include "app/app_state.h" from app/, not "{hdr}"'
+                )
+
+    # 5. src/gamestream/**
+    for f in iter_cpp_files(root / "src/gamestream"):
+        rel = rel_posix(f, root)
+        for lineno, delim, hdr in extract_includes(f.read_text(encoding="utf-8", errors="replace")):
+            low = hdr.lower()
+            if any(bad in low for bad in ("app/", "adapters/", "platform/", "nlohmann/")):
+                errors.append(f"[A1] {rel}:{lineno}: forbidden include {delim}{hdr} in src/gamestream/")
+
+    # 6. src/platform/<os>/**
+    for os_name in ("windows", "linux", "macos"):
+        other_os = tuple(f"platform/{o}/" for o in ("windows", "linux", "macos") if o != os_name)
+        for f in iter_cpp_files(root / "src/platform" / os_name):
+            rel = rel_posix(f, root)
+            for lineno, _delim, hdr in extract_includes(f.read_text(encoding="utf-8", errors="replace")):
+                low = hdr.lower()
+                for o in other_os:
+                    if o in low:
+                        errors.append(f'[A1] {rel}:{lineno}: cross-OS include "{hdr}"')
+                if hdr in ("app/app_state.h", "net/webserver.h") and rel not in PLATFORM_COMPOSITION_ROOTS:
+                    errors.append(
+                        f'[A1] {rel}:{lineno}: non-composition platform file cannot include "{hdr}"'
+                    )
+
+
+def check_law_a2(root: Path, errors: list[str]) -> None:
+    """Law A2: Zero OS #ifdef leakage in core/, app/, net/routes_*, net/screen_*."""
+    targets: list[Path] = []
+    targets.extend(iter_cpp_files(root / "src/core"))
+    targets.extend(iter_cpp_files(root / "src/app"))
+    for f in iter_cpp_files(root / "src/net"):
+        if f.name.startswith(("routes_", "screen_")):
+            targets.append(f)
+
+    for f in targets:
+        rel = rel_posix(f, root)
+        if rel in CORE_OS_IFDEF_ALLOWLIST:
+            continue
+        cleaned = strip_cpp(f.read_text(encoding="utf-8", errors="replace"), strip_strings=False)
+        for m in OS_IFDEF_RE.finditer(cleaned):
+            lineno = cleaned.count("\n", 0, m.start()) + 1
+            errors.append(
+                f"[A2] {rel}:{lineno}: OS-specific preprocessor guard forbidden outside src/platform/: {m.group(0).strip()}"
+            )
+
+
+def check_law_a3(root: Path, errors: list[str]) -> None:
+    """Law A3: Zero friend supervisors, zero zombie resurrection, single Win capture/encode owner."""
+    # 1. Zero friend class in screen_service.h
+    ss_h = root / "src/app/screen_service.h"
+    if ss_h.is_file():
+        cleaned = strip_cpp(ss_h.read_text(encoding="utf-8", errors="replace"), strip_strings=True)
+        for m in re.finditer(r"\bfriend\s+class\b", cleaned):
+            lineno = cleaned.count("\n", 0, m.start()) + 1
+            errors.append(f"[A3] src/app/screen_service.h:{lineno}: friend class forbidden")
+
+    # 2. Zero zombie files on disk or in CMakeLists.txt
+    for z in ZOMBIE_FILES:
+        if (root / z).exists():
+            errors.append(f"[A3] zombie file resurrected on disk: {z}")
+    cmake = root / "CMakeLists.txt"
+    if cmake.is_file():
+        cmake_text = cmake.read_text(encoding="utf-8", errors="replace")
+        for zb in ZOMBIE_BASENAMES:
+            if zb in cmake_text:
+                errors.append(f"[A3] zombie filename '{zb}' referenced in CMakeLists.txt")
+
+    # 3. Single Windows capture / encode ownership
+    capture_owner_allowed = {
+        "src/platform/windows/screen/win_display_capture_hub.h",
+        "src/platform/windows/screen/win_display_capture_hub.cpp",
+        "src/platform/windows/screen/dxgi_capture.h",
+        "src/platform/windows/screen/dxgi_capture.cpp",
+        "src/platform/windows/screen/wgc_capture.h",
+        "src/platform/windows/screen/wgc_capture.cpp",
+        "src/platform/windows/screen/satdisplay_ring_reader.h",
+        "src/platform/windows/screen/satdisplay_ring_reader.cpp",
+        "src/platform/windows/screen/win_virtual_display_pool.h",
+        "src/platform/windows/screen/win_virtual_display_pool.cpp",
+    }
+    converter_owner_allowed = {
+        "src/platform/windows/screen/win_encode_pipeline.h",
+        "src/platform/windows/screen/win_encode_pipeline.cpp",
+        "src/platform/windows/screen/win_display_probe.h",
+        "src/platform/windows/screen/win_display_probe.cpp",
+        "src/platform/windows/screen/d3d11_convert.h",
+        "src/platform/windows/screen/d3d11_convert.cpp",
+    }
+    cap_re = re.compile(r"\b(?:DxgiCapture|WgcCapture|satdisplay::RingReader)\b")
+    conv_re = re.compile(r"\bD3D11Converter\b")
+
+    for f in iter_cpp_files(root / "src"):
+        rel = rel_posix(f, root)
+        cleaned = strip_cpp(f.read_text(encoding="utf-8", errors="replace"), strip_strings=True)
+        if rel not in capture_owner_allowed:
+            m = cap_re.search(cleaned)
+            if m:
+                lineno = cleaned.count("\n", 0, m.start()) + 1
+                errors.append(
+                    f"[A3] {rel}:{lineno}: '{m.group(0)}' may only be owned by WinDisplayCaptureHub"
+                )
+        if rel not in converter_owner_allowed:
+            m = conv_re.search(cleaned)
+            if m:
+                lineno = cleaned.count("\n", 0, m.start()) + 1
+                errors.append(
+                    f"[A3] {rel}:{lineno}: 'D3D11Converter' may only be owned by WinEncodePipeline / WinDisplayProbe"
+                )
+
+
+def check_law_a4(root: Path, errors: list[str]) -> None:
+    """Law A4: Static hot-path mutex / condition_variable ban (0 debt)."""
+    for rel in HOT_PATH_FILES:
+        f = root / rel
+        if not f.is_file():
+            errors.append(f"[A4] expected hot-path file missing: {rel}")
+            continue
+        cleaned = strip_cpp(f.read_text(encoding="utf-8", errors="replace"), strip_strings=True)
+        for m in HOT_LOCK_TOKEN_RE.finditer(cleaned):
+            lineno = cleaned.count("\n", 0, m.start()) + 1
+            errors.append(
+                f"[A4] {rel}:{lineno}: forbidden lock/CV primitive '{m.group(0)}' in hot-path file"
+            )
+
+
+def check_law_a5(root: Path, errors: list[str]) -> None:
+    """Law A5: File size cap (<= 650 code LOC) with self-cleaning shrink-only ratchet."""
+    seen_ratcheted: set[str] = set()
+
+    # Check C++ files under src/{core,app,adapters,net}/
+    for layer in ("core", "app", "adapters", "net"):
+        for f in iter_cpp_files(root / "src" / layer):
+            rel = rel_posix(f, root)
+            loc = count_cpp_code_loc(f.read_text(encoding="utf-8", errors="replace"))
+            if rel in FILE_LOC_RATCHET:
+                seen_ratcheted.add(rel)
+                ceil = FILE_LOC_RATCHET[rel]
+                if loc > ceil:
+                    errors.append(
+                        f"[A5] {rel}: {loc} code LOC exceeds shrink-only ratchet ceiling {ceil}"
+                    )
+                elif loc <= CODE_LOC_CAP:
+                    errors.append(
+                        f"[A5] {rel}: {loc} code LOC is now <= {CODE_LOC_CAP}; remove from FILE_LOC_RATCHET"
+                    )
+                elif loc + RATCHET_STALE_MARGIN < ceil:
+                    errors.append(
+                        f"[A5] {rel}: {loc} code LOC shrunk > {RATCHET_STALE_MARGIN} below ceiling {ceil}; tighten FILE_LOC_RATCHET"
+                    )
+            elif loc > CODE_LOC_CAP:
+                errors.append(
+                    f"[A5] {rel}: {loc} code LOC exceeds {CODE_LOC_CAP} cap (split file instead of growing ratchet)"
+                )
+
+    # Check JS modules under web/js/{client,state,views}/
+    for sub in ("client", "state", "views"):
+        js_dir = root / "web/js" / sub
+        if not js_dir.exists():
+            continue
+        for f in sorted(js_dir.glob("*.js")):
+            rel = rel_posix(f, root)
+            loc = count_js_code_loc(f.read_text(encoding="utf-8", errors="replace"))
+            if rel in FILE_LOC_RATCHET:
+                seen_ratcheted.add(rel)
+                ceil = FILE_LOC_RATCHET[rel]
+                if loc > ceil:
+                    errors.append(f"[A5] {rel}: {loc} code LOC exceeds ratchet ceiling {ceil}")
+            elif loc > CODE_LOC_CAP:
+                errors.append(f"[A5] {rel}: {loc} code LOC exceeds {CODE_LOC_CAP} cap")
+
+    # Fail if any ratcheted file no longer exists
+    for rel in sorted(FILE_LOC_RATCHET):
+        if rel not in seen_ratcheted:
+            errors.append(f"[A5] stale FILE_LOC_RATCHET entry (file missing or outside scope): {rel}")
+
+
+JS_IMPORT_RE = re.compile(
+    r"""(?:^|[;\n])\s*(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]""",
+    re.MULTILINE,
+)
+
+
+def find_js_import_cycles(graph: dict[str, list[str]]) -> list[list[str]]:
+    """Return sorted list of directed cycles in an ES module import graph."""
+    state: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
+    stack: list[str] = []
+    cycles: list[list[str]] = []
+
+    def dfs(node: str) -> None:
+        state[node] = 1
+        stack.append(node)
+        for nxt in graph.get(node, ()):
+            st = state.get(nxt, 0)
+            if st == 1:
+                idx = stack.index(nxt)
+                cycles.append(stack[idx:] + [nxt])
+            elif st == 0 and nxt in graph:
+                dfs(nxt)
+        stack.pop()
+        state[node] = 2
+
+    for node in sorted(graph):
+        if state.get(node, 0) == 0:
+            dfs(node)
+    return cycles
+
+
+def check_law_a6(root: Path, errors: list[str]) -> None:
+    """Law A6: Web ES-module & CSP hygiene (zero debt)."""
+    index_html = root / "web/index.html"
+    if index_html.is_file():
+        html = index_html.read_text(encoding="utf-8")
+        if re.search(r"\bstyle\s*=", html):
+            errors.append("[A6] web/index.html: inline style= attribute forbidden under strict CSP")
+        if "data-i18n-html" in html:
+            errors.append("[A6] web/index.html: data-i18n-html forbidden")
+
+    js_files = sorted((root / "web").rglob("*.js")) if (root / "web").exists() else []
+    import_graph: dict[str, list[str]] = {}
+    window_assign_re = re.compile(r"\bwindow\.[A-Za-z_$][A-Za-z0-9_$]*\s*=")
+    raw_fetch_re = re.compile(r"(?<![.\w])fetch\s*\(")
+
+    for f in js_files:
+        rel = rel_posix(f, root)
+        raw = f.read_text(encoding="utf-8")
+        no_comments = strip_js_comments(raw)
+
+        # 1. No inline style=" in JS strings
+        if re.search(r"""style\s*=\s*["']""", no_comments):
+            errors.append(f"[A6] {rel}: inline style= attribute string forbidden under strict CSP")
+
+        # 2. Zero innerHTML in donate_view.js
+        if rel == "web/js/views/donate_view.js" and re.search(r"\binnerHTML\b", no_comments):
+            errors.append(f"[A6] {rel}: innerHTML forbidden in donate_view.js")
+
+        # 3. Zero window.<prop> = global pollution outside theme-init.js
+        if rel != "web/theme-init.js":
+            for m in window_assign_re.finditer(no_comments):
+                lineno = no_comments.count("\n", 0, m.start()) + 1
+                errors.append(f"[A6] {rel}:{lineno}: global window assignment forbidden: {m.group(0)}")
+
+        # 4. Zero raw fetch() outside web/js/client/{http,i18n}.js (ERR-R4-W03)
+        if rel not in ("web/js/client/http.js", "web/js/client/i18n.js"):
+            for m in raw_fetch_re.finditer(no_comments):
+                lineno = no_comments.count("\n", 0, m.start()) + 1
+                errors.append(
+                    f"[A6] {rel}:{lineno}: raw fetch() forbidden outside web/js/client/{{http,i18n}}.js"
+                )
+
+        # 5. Collect ES module static import edges
+        edges: list[str] = []
+        for m in JS_IMPORT_RE.finditer(no_comments):
+            target = (f.parent / m.group(1)).resolve()
+            if target.is_file():
+                edges.append(rel_posix(target, root))
+        import_graph[rel] = edges
+
+    for cycle in find_js_import_cycles(import_graph):
+        errors.append(f"[A6] circular JS ES-module import detected: {' -> '.join(cycle)}")
+
+
+# ── Self-Test Suite ──────────────────────────────────────────────────────────
+
+
+def run_self_test() -> int:
+    # 1. C++14 digit separator must NOT be treated as an opening char literal!
+    sample = "uint64_t x = 20'000'000ULL; // std::mutex in comment\nstd::mutex bad;\n"
+    stripped = strip_cpp(sample, strip_strings=True)
+    assert "std::mutex" in stripped, f"digit separator broke tokenizer: {stripped!r}"
+    assert "in comment" not in stripped
+
+    # 2. Raw string literal containing quotes and comments must be stripped cleanly.
+    raw_sample = 'const char* s = R"xyz(std::mutex "/* fake */" \' )xyz";\nint ok = 1;\n'
+    stripped_raw = strip_cpp(raw_sample, strip_strings=True)
+    assert "std::mutex" not in stripped_raw, f"raw string not stripped: {stripped_raw!r}"
+    assert "int ok = 1;" in stripped_raw
+
+    # 3. Normal string & char literals stripped while keeping newlines.
+    str_sample = 'const char* a = "std::mutex";\nchar c = \'"\';\nstd::mutex real_bad;\n'
+    stripped_str = strip_cpp(str_sample, strip_strings=True)
+    assert stripped_str.count("\n") == str_sample.count("\n")
+    assert "real_bad" in stripped_str
+    assert HOT_LOCK_TOKEN_RE.search(stripped_str) is not None
+
+    # 4. Code LOC counter ignores blank & comment-only lines, counts code lines.
+    loc_sample = "// header\n/* multi\nline */\n\nint a = 1; // trailing\nint b = 2;\n"
+    assert count_cpp_code_loc(loc_sample) == 2
+
+    # 5. JS comment stripper keeps URLs inside strings intact.
+    js_sample = '// comment\nconst url = "https://example.com"; /* block */\n'
+    assert "https://example.com" in strip_js_comments(js_sample)
+    assert "comment" not in strip_js_comments(js_sample)
+
+    # 6. JS cycle detector finds cycles and accepts DAGs.
+    assert find_js_import_cycles({"a.js": ["b.js"], "b.js": ["c.js"], "c.js": []}) == []
+    cycles = find_js_import_cycles({"a.js": ["b.js"], "b.js": ["a.js"]})
+    assert len(cycles) == 1 and cycles[0] == ["a.js", "b.js", "a.js"]
+
+    print("check_architecture_laws.py --self-test: OK (6/6 assertions passed)")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Verify Satellite Architecture Laws (A1-A6).")
+    parser.add_argument("--self-test", action="store_true", help="Run tokenizer & detector self-tests.")
+    args = parser.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+
+    errors: list[str] = []
+    check_law_a1(REPO_ROOT, errors)
+    check_law_a2(REPO_ROOT, errors)
+    check_law_a3(REPO_ROOT, errors)
+    check_law_a4(REPO_ROOT, errors)
+    check_law_a5(REPO_ROOT, errors)
+    check_law_a6(REPO_ROOT, errors)
+
+    if errors:
+        print(f"architecture laws: FAILED ({len(errors)} violation(s)):", file=sys.stderr)
+        for err in errors:
+            print(f"  {err}", file=sys.stderr)
+        return 1
+
+    print(
+        f"architecture laws: OK (A1 DAG, A2 OS #ifdef, A3 0-friend/0-zombie/single-Win-owner, "
+        f"A4 0 hot-path locks [{len(HOT_PATH_FILES)} files], A5 shrink-only LOC ratchet "
+        f"[{len(FILE_LOC_RATCHET)} entries <= {CODE_LOC_CAP} cap], A6 web ESM/CSP hygiene)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

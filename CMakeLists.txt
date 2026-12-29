@@ -3683,6 +3683,35 @@ if(TARGET satellite)
     satellite_test_target(test_protocol7_golden_vectors)
     add_test(NAME test_protocol7_golden_vectors COMMAND test_protocol7_golden_vectors)
 
+    # ERR-R4-05: exclude test_allocation_laws on ASan/TSan builds where the
+    # sanitizer runtime owns global operator new/delete.
+    if(NOT CMAKE_CXX_FLAGS MATCHES "fsanitize=(address|thread)")
+        add_executable(test_allocation_laws
+            tests/test_allocation_laws.cpp
+        )
+        target_include_directories(test_allocation_laws PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_compile_definitions(test_allocation_laws PRIVATE SATELLITE_BUILD_TESTS)
+        satellite_use_platform_headers(test_allocation_laws)
+        if(WIN32)
+            target_compile_definitions(test_allocation_laws PRIVATE _WIN32_WINNT=0x0A00)
+            if(MINGW)
+                target_link_options(test_allocation_laws PRIVATE -static)
+            endif()
+        endif()
+        target_link_libraries(test_allocation_laws PRIVATE
+            satellite_test_session_seams
+        )
+        satellite_test_target(test_allocation_laws)
+        satellite_link_opus(test_allocation_laws)
+        satellite_link_sodium(test_allocation_laws)
+        target_link_libraries(test_allocation_laws PRIVATE
+            OpenSSL::SSL
+            OpenSSL::Crypto
+            Threads::Threads
+        )
+        add_test(NAME test_allocation_laws COMMAND test_allocation_laws)
+    endif()
+
     if(WIN32)
         add_executable(test_satdisplay_ring
             tests/test_satdisplay_ring.cpp
@@ -3704,4 +3733,10 @@ if(TARGET satellite)
         satellite_test_target(test_satdisplay_ring)
         add_test(NAME test_satdisplay_ring COMMAND test_satdisplay_ring)
     endif()
+endif()
+
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME architecture_laws
+        COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_architecture_laws.py)
 endif()
