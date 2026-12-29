@@ -1450,6 +1450,7 @@ ScreenOverview ScreenService::overview() {
     out.castDevices = castSearch_;
     if (Clock::now() - castFailedAt_ < waits_.castFailureStays) { out.castFailure = castFailure_; }
     out.multiStreamView = projectAdminOverview(domain_);
+    enrichMultiStreamViewLocked(out.multiStreamView);
     out.multiStream = out.multiStreamView.snapshot;
     return out;
 }

@@ -11,6 +11,7 @@
 
 #ifdef _WIN32
 
+#include "core/screen/cursor_shape_ring.h"
 #include "core/screen/display_capture_hub.h"
 #include "core/screen/pass_count.h"
 #include "platform/windows/screen/dxgi_capture.h"
@@ -74,20 +75,12 @@ class WinDisplayCaptureHub final : public IDisplayCaptureHub {
     bool registerConsumerEvent(HANDLE eventHandle) noexcept;
     void unregisterConsumerEvent(HANDLE eventHandle) noexcept;
 
-    // Lock-free cursor overlay + PassCount-guarded shape snapshot for GPU compositing
-    // in WinEncodePipeline when a viewer does not use the separate cursor channel (M-3).
-    struct SharedCursorShape {
-        uint64_t generation = 0ULL;
-        CursorShapeKind kind = CursorShapeKind::None;
-        uint32_t width = 0U;
-        uint32_t height = 0U;
-        uint32_t pitch = 0U;
-        std::vector<uint8_t> bytes;
-    };
+    // Lock-free cursor overlay + multi-reader zero-alloc CursorShapeRing for GPU compositing
+    // in WinEncodePipeline when a viewer does not use the separate cursor channel (M-3 / B-9).
     uint64_t cursorShapeGeneration() const noexcept {
-        return cursorShapeGen_.load(std::memory_order_acquire);
+        return cursorShapeRing_ ? cursorShapeRing_->latestGeneration() : 0ULL;
     }
-    bool copyCursorShapeIfNewer(uint64_t& lastGen, SharedCursorShape& out) const;
+    bool copyCursorShapeIfNewer(uint64_t& lastGen, CursorShapeCopy& out) const noexcept;
     CursorOverlay latestCursorOverlay() const noexcept;
 
     // Non-blocking lock-free snapshot of the newest published slot; increments
@@ -130,20 +123,18 @@ class WinDisplayCaptureHub final : public IDisplayCaptureHub {
     ComPtr<ID3D11Device5> device5_;
     ComPtr<ID3D11DeviceContext4> context4_;
 
-    // Producer-owned active ring + lock-free published pointer for duplicateRingHandles().
+    // Producer-owned active ring + lock-free multi-reader published pointer for
+    // duplicateRingHandles() (atomic reader count, safe across N concurrent pipelines).
     std::unique_ptr<RingBundle> ownedRing_;
     std::atomic<const RingBundle*> publishedRing_{nullptr};
-    mutable PassCount ringDupPass_{};
+    mutable std::atomic<uint32_t> ringDupReaders_{0U};
 
     std::array<CapturedFrameSlotMeta, CAPTURE_HUB_RING_SLOTS> slots_{};
     std::array<std::atomic<HANDLE>, MAX_CAPTURE_CONSUMERS> consumerEvents_{};
     mutable PassCount consumerWakePass_{};
 
-    // Producer-owned cursor shape + lock-free published snapshot (0 locks on hot threads).
-    std::unique_ptr<SharedCursorShape> ownedCursorShape_;
-    std::atomic<const SharedCursorShape*> publishedCursorShape_{nullptr};
-    mutable PassCount cursorShapePass_{};
-    std::atomic<uint64_t> cursorShapeGen_{0ULL};
+    // Pre-allocated 4-slot multi-reader cursor shape ring (0 locks, 0 hot-path allocs).
+    std::unique_ptr<CursorShapeRing> cursorShapeRing_{std::make_unique<CursorShapeRing>()};
     std::atomic<uint8_t> cursorVisible_{0U};
     std::atomic<uint8_t> cursorKind_{static_cast<uint8_t>(CursorShapeKind::None)};
     std::atomic<int32_t> cursorX_{0};

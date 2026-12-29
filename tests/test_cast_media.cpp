@@ -378,6 +378,7 @@ void testCoWatchingCastStopPreservesNativeViewer() {
     const auto bridge = std::make_shared<CastMediaBridge>();
     CastControl control(loopbackSetup(Proof(keys).anchors(), mdnsPort, bridge));
     ScreenHostFixture host({}, {}, &control, bridge, nullptr, std::move(factories));
+    host.picture.cursorChannel = true;
     host.screen.start();
 
     CastWebRtcPeer peer;
@@ -413,6 +414,16 @@ void testCoWatchingCastStopPreservesNativeViewer() {
     EXPECT(waitUntil(
         [&] { return peer.videoFrames.load() >= 10U && peer.audioPackets.load() >= 5U; }, 5s));
 
+    // Polish #3: overview().multiStreamView.sessions carries enriched castTargetName too!
+    {
+        const ScreenOverview ov = host.screen.overview();
+        bool sawCastName = false;
+        for (const SessionSummary& sum : ov.multiStreamView.sessions) {
+            if (sum.includesCast && !sum.castTargetName.empty()) { sawCastName = true; }
+        }
+        EXPECT(sawCastName);
+    }
+
     // Stop ONLY Cast -> dropActiveMedia() MUST NOT tear down the sibling Native viewer!
     const auto delOut = host.screen.deleteStreamV8(nativeViewer.caller.deviceId, DeviceRole::Admin,
                                                    castOut.streamId, false);
@@ -427,6 +438,193 @@ void testCoWatchingCastStopPreservesNativeViewer() {
     peer.stop();
 }
 
+void testCursorChannelViewerDetachWhileCastActiveNeverDangles() {
+    TEST("B-10: detaching/forgetting a cursorChannel native viewer while Cast stays alive on the "
+         "same capture hub clears CursorLaneFanout and never dereferences the freed ScreenLane");
+    struct CursorState {
+        std::atomic<ICursorSink*> sink{nullptr};
+        std::atomic<uint64_t> cursorTicks{0ULL};
+        std::atomic<uint64_t> deliveredWhenNonNull{0ULL};
+        std::atomic<uint32_t> hubStarts{0U};
+    };
+    auto shared = std::make_shared<CursorState>();
+
+    struct CursorMiniHub final : IDisplayCaptureHub {
+        std::shared_ptr<CursorState> st;
+        std::atomic<bool> live{false};
+        std::atomic<bool> stopCursor{false};
+        std::thread cursorThread;
+        DisplayCaptureHubInfo inf;
+
+        explicit CursorMiniHub(std::shared_ptr<CursorState> s) : st(std::move(s)) {}
+        ~CursorMiniHub() override { stop(); }
+        bool start(const DisplayCaptureHubStart& spec, std::string&) override {
+            inf.sourceId = spec.sourceId;
+            inf.width = 1280U;
+            inf.height = 720U;
+            inf.refreshHz = 60U;
+            stopCursor.store(false, std::memory_order_release);
+            live.store(true, std::memory_order_release);
+            st->hubStarts.fetch_add(1U, std::memory_order_relaxed);
+            cursorThread = std::thread([this]() {
+                uint32_t seq = 1U;
+                while (!stopCursor.load(std::memory_order_acquire)) {
+                    st->cursorTicks.fetch_add(1ULL, std::memory_order_relaxed);
+                    if (ICursorSink* sink = st->sink.load(std::memory_order_acquire)) {
+                        CursorUpdate cu;
+                        cu.seq = seq++;
+                        cu.x = static_cast<uint16_t>(seq % 1280U);
+                        cu.y = static_cast<uint16_t>(seq % 720U);
+                        cu.visible = true;
+                        sink->onCursor(cu);
+                        st->deliveredWhenNonNull.fetch_add(1ULL, std::memory_order_relaxed);
+                    }
+                    std::this_thread::sleep_for(1ms);
+                }
+            });
+            return true;
+        }
+        void stop() noexcept override {
+            stopCursor.store(true, std::memory_order_release);
+            if (cursorThread.joinable()) { cursorThread.join(); }
+            live.store(false, std::memory_order_release);
+        }
+        bool running() const noexcept override { return live.load(std::memory_order_acquire); }
+        DisplayCaptureHubInfo info() const override { return inf; }
+        void setCursorSink(ICursorSink* sink) noexcept override {
+            st->sink.store(sink, std::memory_order_release);
+        }
+        uint64_t latestFrameSequence() const noexcept override { return 1ULL; }
+        void* nativeHubPointer() noexcept override { return nullptr; }
+    };
+    struct CursorMiniPipe final : IEncodePipeline {
+        std::atomic<bool> stopFlag{false};
+        std::atomic<bool> live{false};
+        std::thread worker;
+        bool start(IDisplayCaptureHub&, const EncodePipelineStart&, IPictureSink& sink,
+                   std::string&) override {
+            stopFlag.store(false);
+            live.store(true);
+            worker = std::thread([this, &sink] {
+                const std::vector<uint8_t> idr = {0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E,
+                                                  0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,
+                                                  0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21};
+                const std::vector<uint8_t> pSlice = {0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22};
+                while (!stopFlag.load()) {
+                    if (const auto ord = sink.takeOrder(true)) {
+                        const bool isKey = (ord->kind == PictureOrderKind::Keyframe);
+                        EncodedPicture pic;
+                        pic.frame = ord->frame;
+                        pic.refFrame = isKey ? 0U : ord->refFrame;
+                        pic.annexB = isKey ? std::span<const uint8_t>(idr)
+                                           : std::span<const uint8_t>(pSlice);
+                        pic.capturedAt = std::chrono::steady_clock::now();
+                        sink.onPicture(pic);
+                    }
+                    std::this_thread::sleep_for(12ms);
+                }
+            });
+            return true;
+        }
+        void stop() noexcept override {
+            stopFlag.store(true);
+            if (worker.joinable()) { worker.join(); }
+            live.store(false);
+        }
+        void setTargetBitrate(uint64_t) noexcept override {}
+        void requestKeyframe() noexcept override {}
+        bool running() const noexcept override { return live.load(); }
+    };
+
+    EncodePoolFactories factories;
+    factories.makeCaptureHub = [shared] { return std::make_unique<CursorMiniHub>(shared); };
+    factories.makeEncodePipeline = [] { return std::make_unique<CursorMiniPipe>(); };
+
+    const Keys keys;
+    const uint16_t mdnsPort = quietPort();
+    const auto bridge = std::make_shared<CastMediaBridge>();
+    CastControl control(loopbackSetup(Proof(keys).anchors(), mdnsPort, bridge));
+    ScreenHostFixture host({}, {}, &control, bridge, nullptr, std::move(factories));
+    host.picture.cursorChannel = true;
+    host.screen.start();
+
+    CastWebRtcPeer peer;
+    Habits habits;
+    habits.offerSdp = peer.offerSdp();
+    habits.onAnswer = [&peer](const std::string& sdp) { peer.onAnswer(sdp); };
+    FakeTv tv(keys, mdnsPort, habits);
+
+    // Native viewer with separate cursorChannel = true.
+    ScreenDevice cursorViewer(host, "cursor-native");
+    ScreenRequest req = cursorViewer.request();
+    EXPECT(req.viewer.has_value());
+    if (req.viewer) { req.viewer->cursor = true; }
+    EXPECT(cursorViewer.ask(req) == ScreenAnswer::Ok);
+    EXPECT(cursorViewer.sees(5));
+
+    std::vector<CastDevice> found;
+    EXPECT(waitUntil([&] {
+        found = host.screen.castTargets(0).found;
+        return !found.empty();
+    }));
+    if (found.empty()) {
+        peer.stop();
+        return;
+    }
+
+    // Add sibling native viewer (cursorChannel = false) + Cast co-viewer -> all 3 share the
+    // SAME live CursorMiniHub on EncodePipelinePool!
+    ScreenDevice siblingViewer(host, "cursor-sibling-native");
+    CreateStreamRequest sibReq;
+    sibReq.viewer = satellite::screen::test::phone(siblingViewer.relayPort());
+    sibReq.viewer->salt = siblingViewer.salt;
+    sibReq.viewer->cursor = false;
+    const auto sibOut = host.screen.createStreamV8(siblingViewer.caller, DeviceRole::Admin, sibReq);
+    EXPECT(sibOut.error == DomainError::None);
+    siblingViewer.follow();
+    EXPECT(siblingViewer.sees(5));
+
+    CreateStreamRequest castReq;
+    castReq.transport = StreamTransport::CastWebRtc;
+    castReq.castTarget = found[0].target;
+    castReq.audioRoute = AudioRouteMode::WithStream;
+    const auto castOut =
+        host.screen.createStreamV8(siblingViewer.caller, DeviceRole::Admin, castReq);
+    EXPECT(castOut.error == DomainError::None);
+    EXPECT(waitUntil(
+        [&] {
+            return peer.videoFrames.load() >= 5U && shared->deliveredWhenNonNull.load() >= 5ULL;
+        },
+        5s));
+
+    // Delete cursorViewer's native stream and close its session so ScreenLanes forgets & reclaims
+    // its ScreenLane while CursorMiniHub STAYS ALIVE serving siblingViewer + Cast and firing 1ms
+    // cursor ticks!
+    const uint32_t nativeStreamId = cursorViewer.stream;
+    EXPECT(nativeStreamId != 0U);
+    const auto delNative = host.screen.deleteStreamV8(cursorViewer.caller.deviceId,
+                                                      DeviceRole::Admin, nativeStreamId, false);
+    EXPECT(delNative.error == DomainError::None);
+    host.sessions.closeSessionsForDevice(cursorViewer.caller.deviceId, CLOSE_REASON_KICKED);
+    EXPECT(waitUntil([&] { return shared->sink.load(std::memory_order_acquire) == nullptr; }, 5s));
+
+    // Keep siblingViewer + Cast streaming on the SAME live hub through 40+ further cursor ticks —
+    // zero UAF / crash!
+    const uint64_t ticksBefore = shared->cursorTicks.load(std::memory_order_relaxed);
+    const uint32_t castFramesBefore = peer.videoFrames.load();
+    const uint32_t sibFramesBefore = siblingViewer.viewer->frames.load();
+    EXPECT(waitUntil(
+        [&] {
+            return shared->cursorTicks.load(std::memory_order_relaxed) >= ticksBefore + 40ULL &&
+                   peer.videoFrames.load() >= castFramesBefore + 8U &&
+                   siblingViewer.viewer->frames.load() >= sibFramesBefore + 5U;
+        },
+        5s));
+    EXPECT(shared->sink.load(std::memory_order_acquire) == nullptr);
+    EXPECT_EQ(shared->hubStarts.load(std::memory_order_relaxed), 1U);
+    peer.stop();
+}
+
 } // namespace
 
 int main() {
@@ -437,5 +635,6 @@ int main() {
         testHungPipelineSendsFailedStopToTv();
         testOversizedCastFrameExceedingRetransmitRing();
         testCoWatchingCastStopPreservesNativeViewer();
+        testCursorChannelViewerDetachWhileCastActiveNeverDangles();
     });
 }

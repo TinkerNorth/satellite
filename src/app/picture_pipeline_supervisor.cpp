@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <mutex>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -122,9 +123,37 @@ void ExternalPictureSink::onFailed(PictureStage, int64_t) noexcept {
     failed_.store(true, std::memory_order_release);
 }
 
+void CursorLaneFanout::drainActiveCalls() noexcept {
+    while (activeCalls_.load(std::memory_order_seq_cst) != 0U) { std::this_thread::yield(); }
+}
+
+void CursorLaneFanout::setTarget(ScreenLane* lane, PictureLink::Wake wake) noexcept {
+    // Pause and drain all in-flight onCursor() callbacks before updating wake_ and target_
+    // so neither wake_ nor a previous lane pointer can race with a live capture thread.
+    target_.store(nullptr, std::memory_order_seq_cst);
+    drainActiveCalls();
+    wake_ = wake;
+    if (lane != nullptr) { target_.store(lane, std::memory_order_seq_cst); }
+}
+
+void CursorLaneFanout::clearTarget(ScreenLane* expected) noexcept {
+    if (expected == nullptr) {
+        target_.store(nullptr, std::memory_order_seq_cst);
+    } else {
+        ScreenLane* cur = expected;
+        target_.compare_exchange_strong(cur, nullptr, std::memory_order_seq_cst);
+    }
+    // Always drain in-flight callbacks before the caller clears/destroys the lane.
+    drainActiveCalls();
+}
+
 void CursorLaneFanout::onCursor(const CursorUpdate& update) noexcept {
-    ScreenLane* const lane = target_.load(std::memory_order_acquire);
-    if (lane == nullptr) { return; }
+    activeCalls_.fetch_add(1U, std::memory_order_seq_cst);
+    ScreenLane* const lane = target_.load(std::memory_order_seq_cst);
+    if (lane == nullptr) {
+        activeCalls_.fetch_sub(1U, std::memory_order_release);
+        return;
+    }
     const size_t totalBytes = update.shapeChanged ? update.rgbaShape.size() : 0U;
     const auto chunkCount =
         totalBytes == 0U
@@ -161,6 +190,7 @@ void CursorLaneFanout::onCursor(const CursorUpdate& update) noexcept {
         pushed = true;
     }
     if (pushed && wake_.wake != nullptr) { wake_.wake(wake_.target); }
+    activeCalls_.fetch_sub(1U, std::memory_order_release);
 }
 
 // ---- PicturePipelineSupervisor (ThreadRole::ScreenWorker) ----
@@ -257,11 +287,52 @@ void PicturePipelineSupervisor::convergeVirtualReleases(ScreenService& svc) {
     }
 }
 
+void PicturePipelineSupervisor::clearOrRebindMultiCursor(ScreenService& svc,
+                                                         uint32_t departingStreamId) {
+    auto& pool = svc.encodePool_.get();
+    ScreenLane* departingLane = nullptr;
+    uint32_t nextStreamId = 0U;
+    ScreenLane* nextLane = nullptr;
+    {
+        const std::lock_guard<TrackedMutex> lock(svc.mutex_);
+        if (departingStreamId != CAST_ATTACHMENT_ID) {
+            departingLane = svc.lanes_.find(departingStreamId);
+        }
+        for (const auto& [otherSid, otherAtt] : multiPictures_) {
+            if (otherSid == departingStreamId || otherAtt.isCast || !otherAtt.video.cursorChannel) {
+                continue;
+            }
+            if (ScreenLane* candidate = svc.lanes_.find(otherSid)) {
+                nextStreamId = otherSid;
+                nextLane = candidate;
+                break;
+            }
+        }
+    }
+    const bool wasTarget =
+        (cursorTargetStream_ == departingStreamId) ||
+        (departingLane != nullptr && svc.cursorFanout_.currentTarget() == departingLane);
+    if (!wasTarget) { return; }
+
+    if (nextLane != nullptr) {
+        // setTarget() clears & drains in-flight onCursor() calls before installing nextLane.
+        svc.cursorFanout_.setTarget(nextLane, svc.lanes_.senderWake());
+        cursorTargetStream_ = nextStreamId;
+        svc.onPort([&] { pool.setCursorSink(&svc.cursorFanout_); });
+    } else {
+        svc.onPort([&] { pool.setCursorSink(nullptr); });
+        svc.cursorFanout_.clearTarget(nullptr);
+        cursorTargetStream_ = 0U;
+    }
+}
+
 void PicturePipelineSupervisor::detachMultiStream(ScreenService& svc, uint32_t streamId) {
     const auto it = multiPictures_.find(streamId);
     if (it == multiPictures_.end()) { return; }
     const bool isCast = it->second.isCast;
     auto& pool = svc.encodePool_.get();
+    // B-10: clear/rebind & drain cursorFanout_ strictly BEFORE detaching and clearing lane!
+    clearOrRebindMultiCursor(svc, streamId);
     svc.onPort([&] { pool.detachStream(streamId); });
     {
         const std::lock_guard<TrackedMutex> lock(svc.mutex_);
@@ -277,6 +348,10 @@ void PicturePipelineSupervisor::detachMultiStream(ScreenService& svc, uint32_t s
 void PicturePipelineSupervisor::detachMultiPictures(ScreenService& svc) {
     if (multiPictures_.empty()) { return; }
     auto& pool = svc.encodePool_.get();
+    // B-10: remove cursor sink and drain cursorFanout_ strictly BEFORE tearing down lanes!
+    svc.onPort([&] { pool.setCursorSink(nullptr); });
+    svc.cursorFanout_.clearTarget(nullptr);
+    cursorTargetStream_ = 0U;
     for (const auto& [sid, att] : multiPictures_) {
         (void)att;
         svc.onPort([&] { pool.detachStream(sid); });
@@ -298,7 +373,7 @@ void PicturePipelineSupervisor::detachPicture(ScreenService& svc) {
     if (picture_.stream == 0U) { return; }
     const bool wasExternal = (picture_.stream == GAMESTREAM_ATTACHMENT_ID);
     svc.ports_.picture.setCursorSink(nullptr);
-    svc.cursorFanout_.setTarget(nullptr, {});
+    svc.cursorFanout_.clearTarget(nullptr);
     svc.onPort([&svc] { svc.ports_.picture.stop(); });
     {
         const std::lock_guard<TrackedMutex> lock(svc.mutex_);
@@ -413,6 +488,8 @@ void PicturePipelineSupervisor::convergePicture(ScreenService& svc) {
                 if (!keep) {
                     const uint32_t sid = it->first;
                     const bool wasCast = it->second.isCast;
+                    // B-10: clear/rebind & drain cursorFanout_ strictly BEFORE detaching lane!
+                    clearOrRebindMultiCursor(svc, sid);
                     svc.onPort([&] { pool.detachStream(sid); });
                     {
                         const std::lock_guard<TrackedMutex> lock(svc.mutex_);
@@ -492,16 +569,6 @@ void PicturePipelineSupervisor::convergePicture(ScreenService& svc) {
                 profileKey.bitrateBucketMbps = quantizeBitrateBucketMbps(initialBps);
 
                 std::string attachErr;
-                // M-3: wire cursor sink onto EncodePipelinePool for native separate-cursor streams.
-                if (!w.isCast && w.video.cursorChannel) {
-                    {
-                        const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-                        if (ScreenLane* lane = svc.lanes_.find(sid)) {
-                            svc.cursorFanout_.setTarget(lane, svc.lanes_.senderWake());
-                        }
-                    }
-                    pool.setCursorSink(&svc.cursorFanout_);
-                }
                 const AttachedPipelineInfo attached = svc.onPort([&] {
                     return pool.attachStream(sid, hubSpec, profileKey, w.viewer, w.video,
                                              initialBps, limits.maxFrameBytes, w.hdrMode, *link,
@@ -513,6 +580,20 @@ void PicturePipelineSupervisor::convergePicture(ScreenService& svc) {
                         AttachedMultiPicture{sid, attached.pipelineId, w.isCast, w.displaySourceId,
                                              w.video, userCapBpsFor(w.quickSettings.maxBitrateKbps),
                                              link, ScreenClock::now()});
+                    // M-3 / B-10: wire cursor sink onto EncodePipelinePool only after successful
+                    // attachment so failed attaches never install a dangling lane pointer.
+                    if (!w.isCast && w.video.cursorChannel) {
+                        ScreenLane* cursorLane = nullptr;
+                        {
+                            const std::lock_guard<TrackedMutex> lock(svc.mutex_);
+                            cursorLane = svc.lanes_.find(sid);
+                        }
+                        if (cursorLane != nullptr) {
+                            svc.cursorFanout_.setTarget(cursorLane, svc.lanes_.senderWake());
+                            cursorTargetStream_ = sid;
+                            svc.onPort([&] { pool.setCursorSink(&svc.cursorFanout_); });
+                        }
+                    }
                     svc.pictureWorks();
                 } else {
                     {
@@ -717,7 +798,7 @@ void PicturePipelineSupervisor::convergePicture(ScreenService& svc) {
         svc.ports_.picture.setCursorSink(&svc.cursorFanout_);
     } else {
         svc.ports_.picture.setCursorSink(nullptr);
-        svc.cursorFanout_.setTarget(nullptr, {});
+        svc.cursorFanout_.clearTarget(nullptr);
     }
 
     const uint64_t startBps = limits.initialUserCapBps > 0ULL

@@ -85,6 +85,12 @@ bool WinEncodePipeline::start(IDisplayCaptureHub& hub, const EncodePipelineStart
         return false;
     }
 
+    if (!spec_.video.cursorChannel) {
+        cursorShapeScratch_ = std::make_unique<CursorShapeCopy>();
+    } else {
+        cursorShapeScratch_.reset();
+    }
+
     targetBps_.store(spec_.initialBps, std::memory_order_release);
     keyframeRequested_.store(true, std::memory_order_release);
     stopRequested_.store(false, std::memory_order_release);
@@ -106,6 +112,7 @@ void WinEncodePipeline::stop() noexcept {
         encoder_.reset();
     }
     converter_.shutdown();
+    cursorShapeScratch_.reset();
     closeSharedRing();
     context4_.reset();
     device5_.reset();
@@ -240,7 +247,6 @@ void WinEncodePipeline::encodeLoop() {
     ScopedThreadRole role(ThreadRole::ScreenPicture);
     uint64_t lastSeq = 0ULL;
     uint64_t lastCursorShapeGen = 0ULL;
-    WinDisplayCaptureHub::SharedCursorShape cursorShapeScratch;
     bool hasConvertedFrame = false;
     std::chrono::steady_clock::time_point lastCapturedAt = std::chrono::steady_clock::now();
     uint32_t lastCaptureWaitUs = 0U;
@@ -275,11 +281,12 @@ void WinEncodePipeline::encodeLoop() {
             conv.sdrWhiteNits = meta.sdrWhiteNits;
             conv.peakNits = meta.peakNits;
             if (!spec_.video.cursorChannel) {
-                if (hub_->copyCursorShapeIfNewer(lastCursorShapeGen, cursorShapeScratch)) {
+                if (cursorShapeScratch_ &&
+                    hub_->copyCursorShapeIfNewer(lastCursorShapeGen, *cursorShapeScratch_)) {
                     (void)converter_.updateCursorShape(
-                        cursorShapeScratch.kind, cursorShapeScratch.width,
-                        cursorShapeScratch.height, cursorShapeScratch.pitch,
-                        cursorShapeScratch.bytes);
+                        static_cast<CursorShapeKind>(cursorShapeScratch_->kind),
+                        cursorShapeScratch_->width, cursorShapeScratch_->height,
+                        cursorShapeScratch_->pitch, cursorShapeScratch_->span());
                 }
                 conv.cursor = hub_->latestCursorOverlay();
             }

@@ -165,9 +165,7 @@ void WinDisplayCaptureHub::stop() noexcept {
     wakeConsumers();
     if (captureThread_.joinable()) captureThread_.join();
     running_.store(false, std::memory_order_release);
-    publishedCursorShape_.store(nullptr, std::memory_order_seq_cst);
-    waitPassClear(cursorShapePass_);
-    ownedCursorShape_.reset();
+    if (cursorShapeRing_) { cursorShapeRing_->reset(); }
     releaseSharedRing();
     for (auto& slot : consumerEvents_) slot.store(nullptr, std::memory_order_seq_cst);
     dxgi_.shutdown();
@@ -181,19 +179,9 @@ void WinDisplayCaptureHub::stop() noexcept {
     stopEvent_.reset();
 }
 
-bool WinDisplayCaptureHub::copyCursorShapeIfNewer(uint64_t& lastGen, SharedCursorShape& out) const {
-    const uint64_t curGen = cursorShapeGen_.load(std::memory_order_acquire);
-    if (curGen == 0ULL || curGen == lastGen) { return false; }
-    cursorShapePass_.enter();
-    const SharedCursorShape* const shape = publishedCursorShape_.load(std::memory_order_seq_cst);
-    bool copied = false;
-    if (shape != nullptr && shape->generation != lastGen) {
-        out = *shape;
-        lastGen = shape->generation;
-        copied = true;
-    }
-    cursorShapePass_.leave();
-    return copied;
+bool WinDisplayCaptureHub::copyCursorShapeIfNewer(uint64_t& lastGen,
+                                                  CursorShapeCopy& out) const noexcept {
+    return cursorShapeRing_ ? cursorShapeRing_->copyIfNewer(lastGen, out) : false;
 }
 
 CursorOverlay WinDisplayCaptureHub::latestCursorOverlay() const noexcept {
@@ -297,7 +285,7 @@ bool WinDisplayCaptureHub::allocateSharedRing(uint32_t width, uint32_t height, D
         slots_[i].activeReaders.store(0U, std::memory_order_release);
     }
 
-    // Publish the new ring via Dekker seq_cst + PassCount retirement so any
+    // Publish the new ring via Dekker seq_cst + multi-reader retirement so any
     // concurrent duplicateRingHandles() sees either the live old ring or the live new ring.
     std::unique_ptr<RingBundle> retired = std::move(ownedRing_);
     ownedRing_ = std::move(next);
@@ -306,22 +294,24 @@ bool WinDisplayCaptureHub::allocateSharedRing(uint32_t width, uint32_t height, D
     ringHeight_.store(height, std::memory_order_release);
     ringFormat_.store(static_cast<uint32_t>(format), std::memory_order_release);
     generation_.store(newGen, std::memory_order_release);
-    if (retired) waitPassClear(ringDupPass_);
+    if (retired) {
+        while (ringDupReaders_.load(std::memory_order_seq_cst) != 0U) { std::this_thread::yield(); }
+    }
     return true;
 }
 
 void WinDisplayCaptureHub::releaseSharedRing() noexcept {
     publishedRing_.store(nullptr, std::memory_order_seq_cst);
-    waitPassClear(ringDupPass_);
+    while (ringDupReaders_.load(std::memory_order_seq_cst) != 0U) { std::this_thread::yield(); }
     ownedRing_.reset();
 }
 
 bool WinDisplayCaptureHub::duplicateRingHandles(SharedRingHandles& out) const noexcept {
     out = {};
-    ringDupPass_.enter();
+    ringDupReaders_.fetch_add(1U, std::memory_order_seq_cst);
     const RingBundle* const ring = publishedRing_.load(std::memory_order_seq_cst);
     if (ring == nullptr || ring->generation == 0ULL) {
-        ringDupPass_.leave();
+        ringDupReaders_.fetch_sub(1U, std::memory_order_release);
         return false;
     }
     const HANDLE self = GetCurrentProcess();
@@ -333,7 +323,7 @@ bool WinDisplayCaptureHub::duplicateRingHandles(SharedRingHandles& out) const no
                 if (out.textureHandles[j] != nullptr) CloseHandle(out.textureHandles[j]);
                 out.textureHandles[j] = nullptr;
             }
-            ringDupPass_.leave();
+            ringDupReaders_.fetch_sub(1U, std::memory_order_release);
             return false;
         }
     }
@@ -347,7 +337,7 @@ bool WinDisplayCaptureHub::duplicateRingHandles(SharedRingHandles& out) const no
     out.format = ring->format;
     out.adapterLuidLow = adapterLuidLow_;
     out.adapterLuidHigh = adapterLuidHigh_;
-    ringDupPass_.leave();
+    ringDupReaders_.fetch_sub(1U, std::memory_order_release);
     return true;
 }
 
@@ -506,26 +496,18 @@ void WinDisplayCaptureHub::captureLoop() {
         }
         if (acq.event != DxgiEvent::FrameAcquired) continue;
 
-        // Publish lock-free cursor pose + PassCount-guarded shape for GPU compositing
-        // on non-cursor-channel pipelines (Cast / legacy viewers, M-3).
+        // Publish lock-free cursor pose + zero-alloc multi-reader shape ring for GPU compositing
+        // on non-cursor-channel pipelines (Cast / legacy viewers, M-3 / B-9).
         cursorX_.store(acq.cursor.x, std::memory_order_relaxed);
         cursorY_.store(acq.cursor.y, std::memory_order_relaxed);
         cursorWidth_.store(acq.cursorShapeWidth, std::memory_order_relaxed);
         cursorHeight_.store(acq.cursorShapeHeight, std::memory_order_relaxed);
         cursorKind_.store(static_cast<uint8_t>(acq.cursorShapeKind), std::memory_order_relaxed);
         cursorVisible_.store(acq.cursor.visible ? 1U : 0U, std::memory_order_release);
-        if (acq.cursorShapeChanged && !acq.cursorShapeBytes.empty()) {
-            auto nextShape = std::make_unique<SharedCursorShape>();
-            nextShape->generation = cursorShapeGen_.load(std::memory_order_relaxed) + 1ULL;
-            nextShape->kind = acq.cursorShapeKind;
-            nextShape->width = acq.cursorShapeWidth;
-            nextShape->height = acq.cursorShapeHeight;
-            nextShape->pitch = acq.cursorShapePitch;
-            nextShape->bytes.assign(acq.cursorShapeBytes.begin(), acq.cursorShapeBytes.end());
-            publishedCursorShape_.store(nextShape.get(), std::memory_order_seq_cst);
-            waitPassClear(cursorShapePass_);
-            ownedCursorShape_ = std::move(nextShape);
-            cursorShapeGen_.store(ownedCursorShape_->generation, std::memory_order_release);
+        if (acq.cursorShapeChanged && !acq.cursorShapeBytes.empty() && cursorShapeRing_) {
+            (void)cursorShapeRing_->publish(static_cast<uint8_t>(acq.cursorShapeKind),
+                                            acq.cursorShapeWidth, acq.cursorShapeHeight,
+                                            acq.cursorShapePitch, acq.cursorShapeBytes);
         }
 
         if (ICursorSink* const curSink = cursorSink_.load(std::memory_order_acquire)) {

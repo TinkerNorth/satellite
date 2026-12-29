@@ -166,6 +166,7 @@ class BreakablePicture final : public IPicturePort {
     std::atomic<uint32_t> consentCalls{0};
     std::atomic<uint32_t> consentDelayMs{0};
     std::atomic<bool> hdr10Supported{false};
+    std::atomic<bool> cursorChannel{false};
     std::atomic<bool> customVdd{false};
     VirtualDisplayDriverInfo vddInfo;
     std::optional<PictureStart> lastStart;
@@ -176,6 +177,7 @@ class BreakablePicture final : public IPicturePort {
         supportReads++;
         PictureSupport out = inner.support();
         out.captureStrategy = strategy.load();
+        if (cursorChannel.load()) { out.screen.cursorChannel = true; }
         if (hdr10Supported.load()) {
             out.hdr10Supported = true;
             out.screen.hdr10 = true;

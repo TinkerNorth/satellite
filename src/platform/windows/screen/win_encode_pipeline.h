@@ -73,6 +73,7 @@ class WinEncodePipeline final : public IEncodePipeline {
     D3D11Converter converter_;
     std::unique_ptr<IWinVideoEncoder> encoder_;
     std::vector<uint8_t> sanitizeScratch_;
+    std::unique_ptr<CursorShapeCopy> cursorShapeScratch_;
 
     UniqueHandle stopEvent_;
     UniqueHandle orderEvent_;

@@ -9,7 +9,7 @@
 #include "core/screen/stream_params.h"
 #include "test_util.h"
 
-#include <opus/opus.h>
+#include <opus.h>
 
 #include <array>
 #include <cmath>

@@ -42,8 +42,11 @@ class PicturePipelineSupervisor {
     bool isActive() const noexcept { return picture_.stream != 0U || !multiPictures_.empty(); }
 
   private:
+    void clearOrRebindMultiCursor(ScreenService& svc, uint32_t departingStreamId);
+
     std::map<uint32_t, AttachedMultiPicture> multiPictures_;
     AttachedPicture picture_{};
+    uint32_t cursorTargetStream_ = 0U;
     bool heldAwake_ = false;
 };
 

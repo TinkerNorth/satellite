@@ -248,14 +248,18 @@ class ExternalSoundSink final : public ISoundSink {
 
 class CursorLaneFanout final : public ICursorSink {
   public:
-    void setTarget(ScreenLane* lane, PictureLink::Wake wake) noexcept {
-        wake_ = wake;
-        target_.store(lane, std::memory_order_release);
-    }
+    void setTarget(ScreenLane* lane, PictureLink::Wake wake) noexcept;
+    // Clears target_ (unconditionally if expected == nullptr, or via CAS if expected != nullptr)
+    // and drains any in-flight onCursor() callbacks so `expected` can be safely freed.
+    void clearTarget(ScreenLane* expected = nullptr) noexcept;
+    ScreenLane* currentTarget() const noexcept { return target_.load(std::memory_order_acquire); }
     void onCursor(const CursorUpdate& update) noexcept override;
 
   private:
+    void drainActiveCalls() noexcept;
+
     std::atomic<ScreenLane*> target_{nullptr};
+    std::atomic<uint32_t> activeCalls_{0U};
     PictureLink::Wake wake_{};
 };
 
