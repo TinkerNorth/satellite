@@ -34,10 +34,33 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <thread>
 
 namespace satellite::screen::win {
+
+// Section 5.2 single-consumer same-device zero-copy fast path interface.
+// When exactly 1 same-adapter consumer is active, WinDisplayCaptureHub invokes
+// converter + encoder inline on captureThread_ (0 CopyResource, 0 ID3D11Fence,
+// 0 thread hop). When a 2nd consumer attaches, the hub promotes seamlessly to
+// the 4-slot SHARED_NTHANDLE ring with a single keyframe bump.
+class IDirectFrameConsumer {
+  public:
+    virtual ~IDirectFrameConsumer() = default;
+    virtual bool onDirectAttach(ID3D11Device* device, ID3D11DeviceContext* context,
+                                const DisplayCaptureHubInfo& hubInfo, std::string& errorDetail) = 0;
+    virtual void onDirectDetach() noexcept = 0;
+    virtual bool onDirectFrame(ID3D11Texture2D* srcTex, const CapturedFrameMetaCopy& meta,
+                               bool freshPicture, const CursorOverlay& cursor,
+                               bool cursorShapeChanged, CursorShapeKind shapeKind, uint32_t shapeW,
+                               uint32_t shapeH, uint32_t shapePitch,
+                               std::span<const uint8_t> shapeBytes) noexcept = 0;
+    virtual bool onDirectIdleTick() noexcept = 0;
+    virtual void onDirectBlocked(bool blocked) noexcept = 0;
+    virtual void onDirectFatal(int64_t code) noexcept = 0;
+    virtual bool promoteToSharedRing() = 0;
+};
 
 class WinDisplayCaptureHub final : public IDisplayCaptureHub {
   public:
@@ -99,6 +122,16 @@ class WinDisplayCaptureHub final : public IDisplayCaptureHub {
     // frame (eliminating shared auto-reset event starvation across sibling pipelines).
     bool registerConsumerEvent(HANDLE eventHandle) noexcept;
     void unregisterConsumerEvent(HANDLE eventHandle) noexcept;
+    uint32_t activeSharedConsumerCount() const noexcept;
+
+    // Section 5.2 single-consumer same-device zero-copy fast path control (ScreenWorker only).
+    bool tryBindDirectSingleConsumer(IDirectFrameConsumer* consumer, HANDLE orderEvent,
+                                     std::string& errorDetail);
+    void unbindDirectSingleConsumer(IDirectFrameConsumer* consumer) noexcept;
+    void demoteDirectConsumerForSharedRing();
+    IDirectFrameConsumer* publishedDirectConsumer() const noexcept {
+        return publishedDirectConsumer_.load(std::memory_order_acquire);
+    }
 
     // ERR-R4-06: counts consumers that composite cursor into video (!cursorChannel)
     // so cursor-only DXGI updates wake embedded-cursor pipelines without causing extra
@@ -154,6 +187,7 @@ class WinDisplayCaptureHub final : public IDisplayCaptureHub {
     Hdr10MasteringMetadata loadMasteringMetadata() const noexcept;
     void recordVirtualFrameDelivered() noexcept;
     void signalFatalError(int64_t code) noexcept;
+    void processPendingDirectOp() noexcept;
     bool waitStoppableMs(uint32_t ms) const noexcept;
     uint32_t chooseVictimSlot() const noexcept;
     void wakeConsumers() noexcept;
@@ -200,8 +234,8 @@ class WinDisplayCaptureHub final : public IDisplayCaptureHub {
     std::atomic<uint32_t> embeddedCursorConsumers_{0U};
     std::atomic<uint64_t> cursorPoseGen_{0ULL};
 
-    std::unique_ptr<IWinCaptureSource> source_;
     bool hasCustomSource_ = false;
+    std::unique_ptr<IWinCaptureSource> source_;
     WinVirtualDisplayPool* vddPool_ = nullptr;
     std::function<void()> onSupportChanged_;
     std::function<void()> onFirstVirtualFrame_;
@@ -211,6 +245,17 @@ class WinDisplayCaptureHub final : public IDisplayCaptureHub {
     UniqueHandle stopEvent_;
     UniqueHandle startDoneEvent_;
     UniqueHandle wgcFrameEvent_;
+    UniqueHandle directOpEvent_;
+    UniqueHandle directOpDoneEvent_;
+    enum class DirectOpKind : uint8_t { None = 0, Bind = 1, Unbind = 2 };
+    std::atomic<uint8_t> directOpKind_{0U};
+    IDirectFrameConsumer* pendingDirectConsumer_ = nullptr;
+    HANDLE pendingDirectOrderEvent_ = nullptr;
+    bool pendingDirectResult_ = false;
+    std::string pendingDirectError_;
+    IDirectFrameConsumer* directConsumer_ = nullptr; // captureThread_ only
+    HANDLE directOrderEvent_ = nullptr;              // captureThread_ only
+    std::atomic<IDirectFrameConsumer*> publishedDirectConsumer_{nullptr};
     bool startOk_ = false;
     std::string startError_;
 

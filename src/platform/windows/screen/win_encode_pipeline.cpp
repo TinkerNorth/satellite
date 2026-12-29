@@ -24,30 +24,175 @@ void WinEncodePipeline::syncEmbeddedCursorRegistration(bool wantEmbedded) noexce
     }
 }
 
-bool WinEncodePipeline::start(IDisplayCaptureHub& hub, const EncodePipelineStart& spec,
-                              IPictureSink& sink, std::string& errorDetail) {
-    stop();
-    auto* winHub = static_cast<WinDisplayCaptureHub*>(hub.nativeHubPointer());
-    if (winHub == nullptr) {
-        errorDetail = "Incompatible capture hub for WinEncodePipeline.";
+bool WinEncodePipeline::canUseDirectFastPath() const {
+    if (!hasGpuPipeline_ || hub_ == nullptr || spec_.allowSoftwareFallback) return false;
+    if (hub_->publishedDirectConsumer() != nullptr || hub_->activeSharedConsumerCount() != 0U) {
         return false;
     }
-    hub_ = winHub;
-    spec_ = spec;
-    sink_ = &sink;
-    hasGpuPipeline_ = hub_->hasGpuDevice();
+    const DisplayCaptureHubInfo hubInfo = hub_->info();
+    WinAdapterInfo resolved{};
+    if (encoderFactory_->resolveAdapterByIndex(spec_.adapterIndex, resolved)) {
+        if (resolved.luidLow != hubInfo.adapterLuidLow ||
+            resolved.luidHigh != hubInfo.adapterLuidHigh) {
+            return false; // cross-adapter offload stays on shared-ring path
+        }
+    }
+    return true;
+}
 
-    stopEvent_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    orderEvent_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
-    frameWakeEvent_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
-    if (!stopEvent_ || !orderEvent_ || !frameWakeEvent_) {
-        errorDetail = "Failed to create WinEncodePipeline events.";
-        stop();
+bool WinEncodePipeline::onDirectAttach(ID3D11Device* device, ID3D11DeviceContext* context,
+                                       const DisplayCaptureHubInfo&, std::string& errorDetail) {
+    shutdownConverterAndEncoder();
+    directHasConvertedFrame_ = false;
+    directFresh_ = false;
+    int64_t errCode = 0;
+    if (!initConverterAndEncoder(spec_, device, context, errorDetail, errCode)) {
+        shutdownConverterAndEncoder();
         return false;
     }
+    return true;
+}
+
+void WinEncodePipeline::onDirectDetach() noexcept {
+    shutdownConverterAndEncoder();
+    directHasConvertedFrame_ = false;
+    directFresh_ = false;
+}
+
+bool WinEncodePipeline::fulfillPendingDirectOrder() noexcept {
+    if (!canPollWinPictureOrder(directHasConvertedFrame_) || sink_ == nullptr || !encoder_) {
+        return true;
+    }
+    const std::optional<PictureOrder> order = sink_->takeOrder(directFresh_);
+    if (!order) return true;
+    if (order->kind == PictureOrderKind::Repair && encoder_->maxReferenceDistance() <= 1U) {
+        sink_->onCannot();
+        return true;
+    }
+    const bool forceKey = keyframeRequested_.exchange(false, std::memory_order_acq_rel) ||
+                          order->kind == PictureOrderKind::Keyframe;
+    WinEncodeInput in;
+    in.nv12Texture = converter_.nv12Texture();
+    in.splitYTexture = converter_.splitYTexture();
+    in.splitUvTexture = converter_.splitUvTexture();
+    in.frame = order->frame;
+    in.refFrame = forceKey ? 0U : order->refFrame;
+    in.forceKeyframe = forceKey;
+    in.isRepair = order->kind == PictureOrderKind::Repair;
+    in.isAgain = order->kind == PictureOrderKind::Again;
+    in.bitsPerSecond =
+        order->bitsPerSecond > 0U ? order->bitsPerSecond : targetBps_.load(std::memory_order_acquire);
+    in.targetBytes = order->targetBytes;
+    in.maxBytes = order->maxBytes;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto captureWaitUs = static_cast<uint32_t>(std::max<int64_t>(
+        0, std::chrono::duration_cast<std::chrono::microseconds>(t0 - directLastCapturedAt_)
+               .count()));
+    const WinEncodeOutput out = encoder_->encode(in);
+    const auto t1 = std::chrono::steady_clock::now();
+    const auto encodeUs = static_cast<uint32_t>(
+        std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count()));
+
+    if (out.status == WinEncodeStatus::Ok) {
+        EncodedPicture pic;
+        pic.annexB = out.annexB;
+        pic.frame = order->frame;
+        pic.refFrame = forceKey ? 0U : order->refFrame;
+        pic.capturedAt = directLastCapturedAt_;
+        pic.captureWaitUs = captureWaitUs;
+        pic.encodeUs = encodeUs;
+        pic.hdr10 = encoder_->isHdr10();
+        pic.chroma444 = spec_.video.chroma == ChromaSubsampling::Yuv444;
+        sink_->onPicture(pic);
+        directFresh_ = false;
+        return true;
+    }
+    if (out.status == WinEncodeStatus::LeftOut) {
+        sink_->onLeftOut();
+        return true;
+    }
+    if (out.status == WinEncodeStatus::CannotPredict) {
+        sink_->onCannot();
+        return true;
+    }
+    if (out.status == WinEncodeStatus::Empty) {
+        EncodedPicture empty;
+        empty.frame = order->frame;
+        empty.refFrame = forceKey ? 0U : order->refFrame;
+        empty.capturedAt = directLastCapturedAt_;
+        empty.captureWaitUs = captureWaitUs;
+        empty.encodeUs = encodeUs;
+        empty.hdr10 = encoder_->isHdr10();
+        sink_->onPicture(empty);
+        directFresh_ = false;
+        return true;
+    }
+    sink_->onFailed(PictureStage::Encode, out.errorCode);
+    running_.store(false, std::memory_order_release);
+    return false;
+}
+
+bool WinEncodePipeline::onDirectFrame(ID3D11Texture2D* srcTex, const CapturedFrameMetaCopy& meta,
+                                      bool freshPicture, const CursorOverlay& cursor,
+                                      bool cursorShapeChanged, CursorShapeKind shapeKind,
+                                      uint32_t shapeW, uint32_t shapeH, uint32_t shapePitch,
+                                      std::span<const uint8_t> shapeBytes) noexcept {
+    if (spec_.video.cursorChannel && !freshPicture && directHasConvertedFrame_) {
+        return fulfillPendingDirectOrder();
+    }
+    if (!spec_.video.cursorChannel && cursorShapeChanged) {
+        (void)converter_.updateCursorShape(shapeKind, shapeW, shapeH, shapePitch, shapeBytes);
+    }
+    ConvertRequest conv;
+    conv.sourceTexture = srcTex;
+    conv.sourceWidth = meta.width;
+    conv.sourceHeight = meta.height;
+    conv.rotation = meta.rotation;
+    conv.colorSpace = meta.colorSpace;
+    conv.sdrWhiteNits = meta.sdrWhiteNits;
+    conv.peakNits = meta.peakNits;
+    conv.cursor = cursor;
+    if (spec_.video.cursorChannel) conv.cursor.visible = false;
+    if (!converter_.convert(conv)) {
+        if (sink_ != nullptr) sink_->onFailed(PictureStage::Capture, static_cast<int64_t>(E_FAIL));
+        running_.store(false, std::memory_order_release);
+        return false;
+    }
+    directHasConvertedFrame_ = true;
+    directFresh_ = true;
+    directLastCapturedAt_ =
+        std::chrono::steady_clock::time_point(std::chrono::nanoseconds(meta.capturedAtSteadyNs));
+    return fulfillPendingDirectOrder();
+}
+
+bool WinEncodePipeline::onDirectIdleTick() noexcept { return fulfillPendingDirectOrder(); }
+
+void WinEncodePipeline::onDirectBlocked(bool blocked) noexcept {
+    if (sink_ != nullptr) sink_->onBlocked(blocked);
+}
+
+void WinEncodePipeline::onDirectFatal(int64_t code) noexcept {
+    if (sink_ != nullptr) sink_->onFailed(PictureStage::Capture, code);
+    running_.store(false, std::memory_order_release);
+}
+
+bool WinEncodePipeline::promoteToSharedRing() {
+    if (!directMode_ || hub_ == nullptr || sink_ == nullptr) return true;
+    hub_->unbindDirectSingleConsumer(this);
+    directMode_ = false;
+    std::string err;
+    if (!startSharedRingPath(err)) {
+        sink_->onFailed(PictureStage::Encode, static_cast<int64_t>(E_FAIL));
+        running_.store(false, std::memory_order_release);
+        return false;
+    }
+    return true;
+}
+
+bool WinEncodePipeline::startSharedRingPath(std::string& errorDetail) {
     if (!hub_->registerConsumerEvent(frameWakeEvent_.get())) {
         errorDetail = "Capture hub consumer event limit reached.";
-        stop();
         return false;
     }
 
@@ -56,7 +201,6 @@ bool WinEncodePipeline::start(IDisplayCaptureHub& hub, const EncodePipelineStart
         const DisplayCaptureHubInfo hubInfo = hub_->info();
         if (!createD3D11DeviceForAdapterLuid(hubInfo.adapterLuidLow, hubInfo.adapterLuidHigh,
                                              d3d11Mod_, device_, context_, errorDetail, errCode)) {
-            stop();
             return false;
         }
 
@@ -81,14 +225,10 @@ bool WinEncodePipeline::start(IDisplayCaptureHub& hub, const EncodePipelineStart
     }
 
     uint64_t gen = 0ULL;
-    if (!openSharedRing(gen, errorDetail)) {
-        stop();
-        return false;
-    }
+    if (!openSharedRing(gen, errorDetail)) { return false; }
     openedGeneration_ = gen;
 
-    if (!initConverterAndEncoder(spec_, errorDetail, errCode)) {
-        stop();
+    if (!initConverterAndEncoder(spec_, device_.get(), context_.get(), errorDetail, errCode)) {
         return false;
     }
 
@@ -99,11 +239,60 @@ bool WinEncodePipeline::start(IDisplayCaptureHub& hub, const EncodePipelineStart
         cursorShapeScratch_.reset();
     }
 
+    if (stopEvent_) ResetEvent(stopEvent_.get());
     targetBps_.store(spec_.initialBps, std::memory_order_release);
     keyframeRequested_.store(true, std::memory_order_release);
     stopRequested_.store(false, std::memory_order_release);
     running_.store(true, std::memory_order_release);
     encodeThread_ = std::thread(&WinEncodePipeline::encodeLoop, this);
+    return true;
+}
+
+bool WinEncodePipeline::start(IDisplayCaptureHub& hub, const EncodePipelineStart& spec,
+                              IPictureSink& sink, std::string& errorDetail) {
+    stop();
+    auto* winHub = static_cast<WinDisplayCaptureHub*>(hub.nativeHubPointer());
+    if (winHub == nullptr) {
+        errorDetail = "Incompatible capture hub for WinEncodePipeline.";
+        return false;
+    }
+    hub_ = winHub;
+    spec_ = spec;
+    sink_ = &sink;
+    hasGpuPipeline_ = hub_->hasGpuDevice();
+    directMode_ = false;
+
+    stopEvent_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    orderEvent_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    frameWakeEvent_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    if (!stopEvent_ || !orderEvent_ || !frameWakeEvent_) {
+        errorDetail = "Failed to create WinEncodePipeline events.";
+        stop();
+        return false;
+    }
+
+    targetBps_.store(spec_.initialBps, std::memory_order_release);
+    keyframeRequested_.store(true, std::memory_order_release);
+    stopRequested_.store(false, std::memory_order_release);
+
+    // Section 5.2 single-consumer same-device zero-copy fast path:
+    // Avoids extra D3D11 device, CopyResource, ID3D11Fence, and cross-thread wake jitter!
+    if (canUseDirectFastPath()) {
+        std::string directErr;
+        if (hub_->tryBindDirectSingleConsumer(this, orderEvent_.get(), directErr)) {
+            directMode_ = true;
+            running_.store(true, std::memory_order_release);
+            return true;
+        }
+    }
+
+    // Multi-consumer / cross-adapter / software / test path: promote any existing direct
+    // consumer seamlessly onto the 4-slot SHARED_NTHANDLE ring first.
+    hub_->demoteDirectConsumerForSharedRing();
+    if (!startSharedRingPath(errorDetail)) {
+        stop();
+        return false;
+    }
     return true;
 }
 
@@ -115,6 +304,29 @@ PipelineReconfigureResult WinEncodePipeline::reconfigure(const EncodePipelineSta
     }
     const EncodePipelineStart prevSpec = spec_;
 
+    if (directMode_) {
+        hub_->unbindDirectSingleConsumer(this);
+        spec_ = next;
+        targetBps_.store(spec_.initialBps, std::memory_order_release);
+        keyframeRequested_.store(true, std::memory_order_release);
+        if (hub_->tryBindDirectSingleConsumer(this, orderEvent_.get(), errorDetail)) {
+            running_.store(true, std::memory_order_release);
+            return PipelineReconfigureResult::Applied;
+        }
+        // RES-7 rollback in direct mode!
+        spec_ = prevSpec;
+        std::string rollbackErr;
+        if (hub_->tryBindDirectSingleConsumer(this, orderEvent_.get(), rollbackErr)) {
+            targetBps_.store(spec_.initialBps, std::memory_order_release);
+            keyframeRequested_.store(true, std::memory_order_release);
+            running_.store(true, std::memory_order_release);
+            return PipelineReconfigureResult::RolledBack;
+        }
+        directMode_ = false;
+        running_.store(false, std::memory_order_release);
+        return PipelineReconfigureResult::UnsupportedOrFailed;
+    }
+
     // Pause ONLY the encode thread while preserving hub registration, D3D11 device,
     // and opened shared ring textures.
     stopRequested_.store(true, std::memory_order_release);
@@ -124,12 +336,13 @@ PipelineReconfigureResult WinEncodePipeline::reconfigure(const EncodePipelineSta
 
     shutdownConverterAndEncoder();
     int64_t errCode = 0;
-    if (!initConverterAndEncoder(next, errorDetail, errCode)) {
+    if (!initConverterAndEncoder(next, device_.get(), context_.get(), errorDetail, errCode)) {
         // RES-7 rollback: restore previous working converter + encoder mode cleanly.
         std::string rollbackErr;
         int64_t rollbackCode = 0;
         shutdownConverterAndEncoder();
-        if (initConverterAndEncoder(prevSpec, rollbackErr, rollbackCode)) {
+        if (initConverterAndEncoder(prevSpec, device_.get(), context_.get(), rollbackErr,
+                                    rollbackCode)) {
             spec_ = prevSpec;
             if (stopEvent_) ResetEvent(stopEvent_.get());
             targetBps_.store(spec_.initialBps, std::memory_order_release);
@@ -162,6 +375,10 @@ PipelineReconfigureResult WinEncodePipeline::reconfigure(const EncodePipelineSta
 
 void WinEncodePipeline::stop() noexcept {
     stopRequested_.store(true, std::memory_order_release);
+    if (directMode_ && hub_ != nullptr) {
+        hub_->unbindDirectSingleConsumer(this);
+        directMode_ = false;
+    }
     if (stopEvent_) SetEvent(stopEvent_.get());
     if (encodeThread_.joinable()) encodeThread_.join();
     running_.store(false, std::memory_order_release);
@@ -211,6 +428,7 @@ void WinEncodePipeline::shutdownConverterAndEncoder() noexcept {
 }
 
 bool WinEncodePipeline::initConverterAndEncoder(const EncodePipelineStart& spec,
+                                                ID3D11Device* dev, ID3D11DeviceContext* ctx,
                                                 std::string& errorDetail, int64_t& errorCode) {
     const uint32_t outW = spec.video.width > 0U ? spec.video.width : 1920U;
     const uint32_t outH = spec.video.height > 0U ? spec.video.height : 1080U;
@@ -220,12 +438,10 @@ bool WinEncodePipeline::initConverterAndEncoder(const EncodePipelineStart& spec,
         spec.hdrMode != HdrMode::Sdr;
 
     if (hasGpuPipeline_) {
-        if (!converter_.initialize(device_.get(), context_.get(), outW, outH, errorDetail,
-                                   errorCode, wantHdr10)) {
+        if (!converter_.initialize(dev, ctx, outW, outH, errorDetail, errorCode, wantHdr10)) {
             if (wantHdr10 && spec.hdrMode == HdrMode::Auto) {
                 wantHdr10 = false;
-                if (!converter_.initialize(device_.get(), context_.get(), outW, outH, errorDetail,
-                                           errorCode, false)) {
+                if (!converter_.initialize(dev, ctx, outW, outH, errorDetail, errorCode, false)) {
                     return false;
                 }
             } else {
@@ -234,15 +450,15 @@ bool WinEncodePipeline::initConverterAndEncoder(const EncodePipelineStart& spec,
         }
     }
 
-    if (!openEncoder(spec, wantHdr10, errorDetail, errorCode)) {
+    if (!openEncoder(spec, dev, ctx, wantHdr10, errorDetail, errorCode)) {
         // Item 11: HdrMode::Auto gracefully retries SDR NV12 when HDR10 encoder open fails.
         if (wantHdr10 && spec.hdrMode == HdrMode::Auto) {
             shutdownConverterAndEncoder();
-            if (hasGpuPipeline_ && !converter_.initialize(device_.get(), context_.get(), outW, outH,
-                                                          errorDetail, errorCode, false)) {
+            if (hasGpuPipeline_ &&
+                !converter_.initialize(dev, ctx, outW, outH, errorDetail, errorCode, false)) {
                 return false;
             }
-            if (openEncoder(spec, false, errorDetail, errorCode)) return true;
+            if (openEncoder(spec, dev, ctx, false, errorDetail, errorCode)) return true;
         }
         return false;
     }
@@ -471,7 +687,8 @@ bool WinEncodePipeline::copyYuvAcrossAdapters() noexcept {
     return true;
 }
 
-bool WinEncodePipeline::openEncoder(const EncodePipelineStart& spec, bool useHdr10,
+bool WinEncodePipeline::openEncoder(const EncodePipelineStart& spec, ID3D11Device* capDev,
+                                    ID3D11DeviceContext* capCtx, bool useHdr10,
                                     std::string& errorDetail, int64_t& errorCode) {
     const DisplayCaptureHubInfo hubInfo = hub_->info();
     const uint32_t outW = spec.video.width > 0U ? spec.video.width : 1920U;
@@ -551,10 +768,11 @@ bool WinEncodePipeline::openEncoder(const EncodePipelineStart& spec, bool useHdr
 
     for (const auto& cand : candidates) {
         shutdownCrossAdapter();
-        ID3D11Device* encDev = device_.get();
-        ID3D11DeviceContext* encCtx = context_.get();
+        ID3D11Device* encDev = capDev;
+        ID3D11DeviceContext* encCtx = capCtx;
         ID3D11Texture2D* encYuv = converter_.nv12Texture();
         if (cand.crossAdapter && cand.backend != WinEncoderBackend::MftSoftware) {
+            if (capDev != device_.get()) continue; // direct mode only supports same-adapter HW
             if (!initCrossAdapterTransfer(cand.luidLow, cand.luidHigh, outW, outH, useHdr10,
                                           errorDetail, errorCode)) {
                 continue;

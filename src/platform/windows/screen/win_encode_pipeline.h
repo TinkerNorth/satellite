@@ -38,7 +38,7 @@
 
 namespace satellite::screen::win {
 
-class WinEncodePipeline final : public IEncodePipeline {
+class WinEncodePipeline final : public IEncodePipeline, private IDirectFrameConsumer {
   public:
     explicit WinEncodePipeline(IWinEncoderFactory* encoderFactory = nullptr) noexcept
         : encoderFactory_(encoderFactory != nullptr ? encoderFactory : &defaultFactory_) {}
@@ -64,7 +64,25 @@ class WinEncodePipeline final : public IEncodePipeline {
     bool running() const noexcept override { return running_.load(std::memory_order_acquire); }
 
   private:
-    bool initConverterAndEncoder(const EncodePipelineStart& spec, std::string& errorDetail,
+    // IDirectFrameConsumer (Section 5.2 single-consumer same-device zero-copy fast path):
+    bool onDirectAttach(ID3D11Device* device, ID3D11DeviceContext* context,
+                        const DisplayCaptureHubInfo& hubInfo, std::string& errorDetail) override;
+    void onDirectDetach() noexcept override;
+    bool onDirectFrame(ID3D11Texture2D* srcTex, const CapturedFrameMetaCopy& meta,
+                       bool freshPicture, const CursorOverlay& cursor, bool cursorShapeChanged,
+                       CursorShapeKind shapeKind, uint32_t shapeW, uint32_t shapeH,
+                       uint32_t shapePitch, std::span<const uint8_t> shapeBytes) noexcept override;
+    bool onDirectIdleTick() noexcept override;
+    void onDirectBlocked(bool blocked) noexcept override;
+    void onDirectFatal(int64_t code) noexcept override;
+    bool promoteToSharedRing() override;
+
+    bool startSharedRingPath(std::string& errorDetail);
+    bool canUseDirectFastPath() const;
+    bool fulfillPendingDirectOrder() noexcept;
+
+    bool initConverterAndEncoder(const EncodePipelineStart& spec, ID3D11Device* dev,
+                                 ID3D11DeviceContext* ctx, std::string& errorDetail,
                                  int64_t& errorCode);
     void shutdownConverterAndEncoder() noexcept;
     bool openSharedRing(uint64_t& outGeneration, std::string& errorDetail) noexcept;
@@ -74,7 +92,8 @@ class WinEncodePipeline final : public IEncodePipeline {
                                   int64_t& errorCode);
     void shutdownCrossAdapter() noexcept;
     bool copyYuvAcrossAdapters() noexcept;
-    bool openEncoder(const EncodePipelineStart& spec, bool useHdr10, std::string& errorDetail,
+    bool openEncoder(const EncodePipelineStart& spec, ID3D11Device* capDev,
+                     ID3D11DeviceContext* capCtx, bool useHdr10, std::string& errorDetail,
                      int64_t& errorCode);
     void syncEmbeddedCursorRegistration(bool wantEmbedded) noexcept;
     void encodeLoop();
@@ -86,6 +105,10 @@ class WinEncodePipeline final : public IEncodePipeline {
     EncodePipelineStart spec_{};
     IPictureSink* sink_ = nullptr;
     bool hasGpuPipeline_ = false;
+    bool directMode_ = false;
+    bool directHasConvertedFrame_ = false;
+    bool directFresh_ = false;
+    std::chrono::steady_clock::time_point directLastCapturedAt_{};
     bool registeredEmbeddedCursor_ = false;
 
     UniqueModule d3d11Mod_;

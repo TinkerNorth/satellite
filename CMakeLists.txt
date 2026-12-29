@@ -2052,6 +2052,28 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(test_win_d3d11_warp PRIVATE satellite_test_win_screen)
         satellite_use_platform_headers(test_win_d3d11_warp)
         satellite_link_win_picture(test_win_d3d11_warp)
+
+        satellite_add_pure_test(test_win_capture_encode_unit
+            tests/test_win_capture_encode_unit.cpp
+        )
+        target_link_libraries(test_win_capture_encode_unit PRIVATE satellite_test_win_screen)
+        satellite_use_platform_headers(test_win_capture_encode_unit)
+        satellite_link_win_picture(test_win_capture_encode_unit)
+
+        add_executable(bench_win_capture_latency
+            tools/bench/bench_win_capture_latency.cpp
+        )
+        target_link_libraries(bench_win_capture_latency PRIVATE
+            satellite_test_shared
+            satellite_test_win_screen
+            satellite_platform_sys
+            winmm
+        )
+        target_include_directories(bench_win_capture_latency PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+        )
+        satellite_use_platform_headers(bench_win_capture_latency)
+        satellite_link_win_picture(bench_win_capture_latency)
     endif()
 
     add_executable(test_idle_wakeups
