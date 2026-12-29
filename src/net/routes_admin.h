@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 #include "app/app_state.h"
-#include "net/net_compat.h"
 #include "net/route_services.h"
+
+namespace httplib {
+class Server;
+}
 
 // Registers the loopback admin surface (web UI mount, SPA fallbacks, /api/*
 // admin routes, SSE) on `server`. Extracted from adminHttpThread (D10);
