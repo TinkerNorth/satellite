@@ -816,6 +816,7 @@ bool ScreenService::applyCastDiscoveryResult(uint32_t castPlay, CastSearch found
 }
 
 void ScreenService::onPhysicalDisplaysRestored(bool physicalBlanked) {
+    if (!physicalBlanked) { topologyPort().setVirtualFramesDelivered(0ULL); }
     {
         const std::lock_guard<TrackedMutex> lock(mutex_);
         blanking_.markRestoredLocked();
@@ -894,6 +895,7 @@ bool ScreenService::maybeBlankPhysicalMonitorsForVirtual(const std::string& osVi
         }
     }
     if (activeIds.empty()) { activeIds.push_back(osVirtualDisplayId); }
+    topologyPort().setVirtualFramesDelivered(virtualFramesDelivered);
     std::string blankErr;
     const bool blanked =
         onPort([&] { return topologyPort().blankPhysicalMonitorsList(activeIds, blankErr); });

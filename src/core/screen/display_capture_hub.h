@@ -100,6 +100,9 @@ struct alignas(64) CapturedFrameSlotMeta {
     }
 };
 
+static_assert(sizeof(CapturedFrameSlotMeta) == 64U,
+              "CapturedFrameSlotMeta must occupy one exact 64-byte cache line");
+
 struct DisplayCaptureHubInfo {
     std::string sourceId;
     uint32_t displayKey = 0;

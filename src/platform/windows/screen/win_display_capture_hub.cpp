@@ -180,11 +180,12 @@ bool WinDisplayCaptureHub::start(const DisplayCaptureHubStart& spec, std::string
     startSpec_ = spec;
     stopEvent_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     startDoneEvent_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    loopExitedEvent_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     wgcFrameEvent_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     directOpEvent_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     directOpDoneEvent_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    if (!stopEvent_ || !startDoneEvent_ || !wgcFrameEvent_ || !directOpEvent_ ||
-        !directOpDoneEvent_) {
+    if (!stopEvent_ || !startDoneEvent_ || !loopExitedEvent_ || !wgcFrameEvent_ ||
+        !directOpEvent_ || !directOpDoneEvent_) {
         errorDetail = "Failed to create WinDisplayCaptureHub events.";
         stop();
         return false;
@@ -200,6 +201,7 @@ bool WinDisplayCaptureHub::start(const DisplayCaptureHubStart& spec, std::string
     directConsumer_ = nullptr;
     directOrderEvent_ = nullptr;
     publishedDirectConsumer_.store(nullptr, std::memory_order_release);
+    clearDirectCachedFrame();
     captureFailed_.store(false, std::memory_order_release);
     captureErrorCode_.store(0, std::memory_order_release);
     captureBlocked_.store(false, std::memory_order_release);
@@ -217,6 +219,7 @@ bool WinDisplayCaptureHub::start(const DisplayCaptureHubStart& spec, std::string
         if (captureThread_.joinable()) captureThread_.join();
         directOpDoneEvent_.reset();
         directOpEvent_.reset();
+        loopExitedEvent_.reset();
         stopEvent_.reset();
         startDoneEvent_.reset();
         wgcFrameEvent_.reset();
@@ -239,6 +242,7 @@ void WinDisplayCaptureHub::stop() noexcept {
     directOpDoneEvent_.reset();
     directOpEvent_.reset();
     wgcFrameEvent_.reset();
+    loopExitedEvent_.reset();
     startDoneEvent_.reset();
     stopEvent_.reset();
 }
@@ -385,12 +389,25 @@ bool WinDisplayCaptureHub::initializeOnThread(std::string& errorDetail) {
 
 void WinDisplayCaptureHub::cleanupOnThread() noexcept {
     const ScopedThreadRole coldCleanup(ThreadRole::Background);
+    // BLK-03: reject any pending Bind, detach any active direct consumer, signal
+    // directOpDoneEvent_, and clear running_ strictly AFTER onDirectDetach() returns,
+    // then release all GPU resources and finally signal manual-reset loopExitedEvent_.
+    const auto op = static_cast<DirectOpKind>(directOpKind_.load(std::memory_order_acquire));
+    if (op == DirectOpKind::Bind) {
+        pendingDirectResult_ = false;
+        pendingDirectError_ = "Capture hub exited before direct bind completed.";
+    }
     if (directConsumer_ != nullptr) {
         directConsumer_->onDirectDetach();
         directConsumer_ = nullptr;
         directOrderEvent_ = nullptr;
         publishedDirectConsumer_.store(nullptr, std::memory_order_release);
     }
+    directOpKind_.store(static_cast<uint8_t>(DirectOpKind::None), std::memory_order_release);
+    if (directOpDoneEvent_) SetEvent(directOpDoneEvent_.get());
+    running_.store(false, std::memory_order_release);
+
+    clearDirectCachedFrame();
     releaseSharedRing();
     if (source_) source_->shutdown();
     virtualRing_ = nullptr;
@@ -401,6 +418,7 @@ void WinDisplayCaptureHub::cleanupOnThread() noexcept {
     device_.reset();
     d3d11Mod_.reset();
     hasGpuDevice_.store(false, std::memory_order_release);
+    if (loopExitedEvent_) SetEvent(loopExitedEvent_.get());
 }
 
 bool WinDisplayCaptureHub::copyCursorShapeIfNewer(uint64_t& lastGen,
@@ -537,11 +555,15 @@ bool WinDisplayCaptureHub::allocateSharedRing(uint32_t width, uint32_t height, D
     const uint64_t newGen = generation_.load(std::memory_order_relaxed) + 1ULL;
     next->generation = newGen;
 
-    // ERR-R4-02: unpublish old ring, bump generation, and drain BOTH duplicateRingHandles()
-    // AND every slot's activeReaders == 0 BEFORE retiring ownedRing_ and resetting slots_.
+    // ERR-R4-02 / BLK-01 (Dekker seq_cst store-load ordering):
+    // Unpublish ring, zero latestSeq_ AND every slot's seq BEFORE draining
+    // ringDupReaders_ and activeReaders. NEVER store(0U) into activeReaders!
     std::unique_ptr<RingBundle> retired = std::move(ownedRing_);
     publishedRing_.store(nullptr, std::memory_order_seq_cst);
     latestSeq_.store(0ULL, std::memory_order_seq_cst);
+    for (size_t i = 0U; i < CAPTURE_HUB_RING_SLOTS; ++i) {
+        slots_[i].seq.store(0ULL, std::memory_order_seq_cst);
+    }
     generation_.store(newGen, std::memory_order_seq_cst);
     if (retired) {
         while (ringDupReaders_.load(std::memory_order_seq_cst) != 0U) { std::this_thread::yield(); }
@@ -549,9 +571,7 @@ bool WinDisplayCaptureHub::allocateSharedRing(uint32_t width, uint32_t height, D
     }
 
     for (size_t i = 0U; i < CAPTURE_HUB_RING_SLOTS; ++i) {
-        slots_[i].seq.store(0ULL, std::memory_order_release);
         slots_[i].ringGeneration.store(newGen, std::memory_order_release);
-        slots_[i].activeReaders.store(0U, std::memory_order_release);
     }
 
     ownedRing_ = std::move(next);
@@ -563,7 +583,14 @@ bool WinDisplayCaptureHub::allocateSharedRing(uint32_t width, uint32_t height, D
 }
 
 void WinDisplayCaptureHub::releaseSharedRing() noexcept {
+    // BLK-01: unpublish ring and clear latestSeq_ + every slot's seq (seq_cst)
+    // BEFORE draining readers so no concurrent acquireLatestSlot() can observe
+    // a stale valid slot after drainAllSlotReaders() returns.
     publishedRing_.store(nullptr, std::memory_order_seq_cst);
+    latestSeq_.store(0ULL, std::memory_order_seq_cst);
+    for (size_t i = 0U; i < CAPTURE_HUB_RING_SLOTS; ++i) {
+        slots_[i].seq.store(0ULL, std::memory_order_seq_cst);
+    }
     while (ringDupReaders_.load(std::memory_order_seq_cst) != 0U) { std::this_thread::yield(); }
     drainAllSlotReaders();
     ownedRing_.reset();
@@ -640,11 +667,112 @@ uint32_t WinDisplayCaptureHub::activeSharedConsumerCount() const noexcept {
     return count;
 }
 
+void WinDisplayCaptureHub::cacheDirectFrame(ID3D11Texture2D* srcTex,
+                                            const CapturedFrameMetaCopy& meta,
+                                            const CursorOverlay& cursor) noexcept {
+    if (directCachedTex_.get() != srcTex) {
+        directCachedTex_.reset(srcTex);
+        if (srcTex != nullptr) srcTex->AddRef();
+    }
+    directCachedMeta_ = meta;
+    directCachedCursor_ = cursor;
+    hasDirectCachedFrame_ = true;
+    directCachedNewerThanRing_ = true;
+}
+
+void WinDisplayCaptureHub::clearDirectCachedFrame() noexcept {
+    directCachedTex_.reset();
+    directCachedMeta_ = {};
+    directCachedCursor_ = {};
+    hasDirectCachedFrame_ = false;
+    directCachedNewerThanRing_ = false;
+}
+
+void WinDisplayCaptureHub::publishCachedDirectToRing() noexcept {
+    if (!hasDirectCachedFrame_ || !directCachedNewerThanRing_) return;
+    const DXGI_FORMAT fmt = directCachedTex_
+                                ? dxgiFormatForTexture(directCachedTex_.get())
+                                : static_cast<DXGI_FORMAT>(directCachedMeta_.nativeFormat != 0U
+                                                               ? directCachedMeta_.nativeFormat
+                                                               : DXGI_FORMAT_B8G8R8A8_UNORM);
+    const uint32_t w = directCachedMeta_.width > 0U ? directCachedMeta_.width
+                                                    : ringWidth_.load(std::memory_order_relaxed);
+    const uint32_t h = directCachedMeta_.height > 0U ? directCachedMeta_.height
+                                                     : ringHeight_.load(std::memory_order_relaxed);
+    if (!ownedRing_ || w != ownedRing_->width || h != ownedRing_->height ||
+        fmt != ownedRing_->format) {
+        std::string reallocErr;
+        if (!allocateSharedRing(w, h, fmt, reallocErr)) return;
+    }
+    const uint32_t slotIdx = chooseVictimSlot();
+    const uint64_t nextFence = fenceCounter_.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+    if (context_ && directCachedTex_ && ownedRing_->textures[slotIdx]) {
+        if (ownedRing_->textures[slotIdx].get() != directCachedTex_.get()) {
+            context_->CopyResource(ownedRing_->textures[slotIdx].get(), directCachedTex_.get());
+        }
+        if (context4_ && ownedRing_->sharedFence) {
+            (void)context4_->Signal(ownedRing_->sharedFence.get(), nextFence);
+        }
+        context_->Flush();
+    }
+    CapturedFrameMetaCopy payload = directCachedMeta_;
+    payload.ringGeneration = ownedRing_->generation;
+    payload.fenceValue = nextFence;
+    payload.width = w;
+    payload.height = h;
+    payload.nativeFormat = static_cast<uint32_t>(fmt);
+    publishSlot(slotIdx, payload);
+    directCachedNewerThanRing_ = false;
+    wakeConsumers();
+}
+
+bool WinDisplayCaptureHub::replayCachedFrameToDirect() noexcept {
+    if (directConsumer_ == nullptr) return true;
+    ID3D11Texture2D* replayTex = nullptr;
+    CapturedFrameMetaCopy replayMeta{};
+    CursorOverlay replayCursor{};
+    bool haveReplay = false;
+
+    if (hasDirectCachedFrame_ && (directCachedTex_ || hasCustomSource_)) {
+        replayTex = directCachedTex_.get();
+        replayMeta = directCachedMeta_;
+        replayCursor = directCachedCursor_;
+        haveReplay = true;
+    } else if (latestSeq_.load(std::memory_order_relaxed) > 0ULL && ownedRing_) {
+        const uint32_t idx = latestSlot_.load(std::memory_order_relaxed) % CAPTURE_HUB_RING_SLOTS;
+        if (slots_[idx].seq.load(std::memory_order_relaxed) > 0ULL &&
+            (ownedRing_->textures[idx] || hasCustomSource_)) {
+            slots_[idx].loadPayload(replayMeta);
+            replayTex = ownedRing_->textures[idx].get();
+            replayCursor = latestCursorOverlay();
+            cacheDirectFrame(replayTex, replayMeta, replayCursor);
+            directCachedNewerThanRing_ = false;
+            haveReplay = true;
+        }
+    }
+    if (!haveReplay) return true;
+
+    CursorShapeCopy shapeCopy;
+    bool hasShape = false;
+    if (cursorShapeRing_ && cursorShapeRing_->latestGeneration() > 0ULL) {
+        uint64_t zeroGen = 0ULL;
+        hasShape = cursorShapeRing_->copyIfNewer(zeroGen, shapeCopy);
+    }
+    return directConsumer_->onDirectFrame(
+        replayTex, replayMeta, /*freshPicture=*/true, replayCursor, hasShape,
+        hasShape ? static_cast<CursorShapeKind>(shapeCopy.kind) : CursorShapeKind::None,
+        hasShape ? shapeCopy.width : 0U, hasShape ? shapeCopy.height : 0U,
+        hasShape ? shapeCopy.pitch : 0U, hasShape ? shapeCopy.span() : std::span<const uint8_t>{});
+}
+
 bool WinDisplayCaptureHub::tryBindDirectSingleConsumer(IDirectFrameConsumer* consumer,
                                                        HANDLE orderEvent,
                                                        std::string& errorDetail) {
-    if (consumer == nullptr || !running() || !hasGpuDevice() || !directOpEvent_ ||
-        !directOpDoneEvent_) {
+    if (consumer == nullptr || (!hasGpuDevice() && !hasCustomSource_) || !directOpEvent_ ||
+        !directOpDoneEvent_ || !loopExitedEvent_) {
+        return false;
+    }
+    if (WaitForSingleObject(loopExitedEvent_.get(), 0U) == WAIT_OBJECT_0 || !running()) {
         return false;
     }
     if (publishedDirectConsumer_.load(std::memory_order_acquire) != nullptr ||
@@ -658,29 +786,37 @@ bool WinDisplayCaptureHub::tryBindDirectSingleConsumer(IDirectFrameConsumer* con
     ResetEvent(directOpDoneEvent_.get());
     directOpKind_.store(static_cast<uint8_t>(DirectOpKind::Bind), std::memory_order_release);
     SetEvent(directOpEvent_.get());
-    const HANDLE waits[2] = {directOpDoneEvent_.get(), stopEvent_.get()};
-    const DWORD res = WaitForMultipleObjects(2U, waits, FALSE, 5000U);
+    // BLK-03: wait INFINITE on {directOpDoneEvent_, loopExitedEvent_} so captureThread_
+    // is guaranteed done touching pendingDirect* before we return (zero UAF / data race).
+    const HANDLE waits[2] = {directOpDoneEvent_.get(), loopExitedEvent_.get()};
+    const DWORD res = WaitForMultipleObjects(2U, waits, FALSE, INFINITE);
     if (res != WAIT_OBJECT_0 || !pendingDirectResult_) {
         errorDetail = pendingDirectError_;
-        directOpKind_.store(static_cast<uint8_t>(DirectOpKind::None), std::memory_order_release);
         return false;
     }
     return true;
 }
 
 void WinDisplayCaptureHub::unbindDirectSingleConsumer(IDirectFrameConsumer* consumer) noexcept {
-    if (consumer == nullptr ||
-        publishedDirectConsumer_.load(std::memory_order_acquire) != consumer) {
+    if (consumer == nullptr || !directOpEvent_ || !directOpDoneEvent_ || !loopExitedEvent_) {
         return;
     }
-    if (!running() || !directOpEvent_ || !directOpDoneEvent_) { return; }
+    if (publishedDirectConsumer_.load(std::memory_order_acquire) != consumer) {
+        // If captureThread_ already cleared publishedDirectConsumer_ while exiting, wait
+        // until cleanupOnThread() finishes if the loop has not yet signaled exit.
+        if (!running()) { WaitForSingleObject(loopExitedEvent_.get(), INFINITE); }
+        return;
+    }
+    if (WaitForSingleObject(loopExitedEvent_.get(), 0U) == WAIT_OBJECT_0) { return; }
     pendingDirectConsumer_ = consumer;
     pendingDirectOrderEvent_ = nullptr;
     ResetEvent(directOpDoneEvent_.get());
     directOpKind_.store(static_cast<uint8_t>(DirectOpKind::Unbind), std::memory_order_release);
     SetEvent(directOpEvent_.get());
-    const HANDLE waits[2] = {directOpDoneEvent_.get(), stopEvent_.get()};
-    (void)WaitForMultipleObjects(2U, waits, FALSE, 5000U);
+    // BLK-03: wait INFINITE on {directOpDoneEvent_, loopExitedEvent_} so onDirectDetach()
+    // is guaranteed finished before caller destroys `consumer` or closes `orderEvent`.
+    const HANDLE waits[2] = {directOpDoneEvent_.get(), loopExitedEvent_.get()};
+    (void)WaitForMultipleObjects(2U, waits, FALSE, INFINITE);
 }
 
 void WinDisplayCaptureHub::demoteDirectConsumerForSharedRing() {
@@ -695,8 +831,8 @@ void WinDisplayCaptureHub::processPendingDirectOp() noexcept {
     if (op == DirectOpKind::None) return;
     const ScopedThreadRole coldOp(ThreadRole::Background);
     if (op == DirectOpKind::Bind) {
-        if (directConsumer_ == nullptr && pendingDirectConsumer_ != nullptr && device_ &&
-            context_) {
+        if (directConsumer_ == nullptr && pendingDirectConsumer_ != nullptr &&
+            ((device_ && context_) || hasCustomSource_)) {
             const DisplayCaptureHubInfo hubInfo = info();
             pendingDirectResult_ = pendingDirectConsumer_->onDirectAttach(
                 device_.get(), context_.get(), hubInfo, pendingDirectError_);
@@ -704,12 +840,26 @@ void WinDisplayCaptureHub::processPendingDirectOp() noexcept {
                 directConsumer_ = pendingDirectConsumer_;
                 directOrderEvent_ = pendingDirectOrderEvent_;
                 publishedDirectConsumer_.store(directConsumer_, std::memory_order_release);
+                // BLK-04: replay cached Frame 0 immediately so static-desktop connect &
+                // direct reconfigure never stall waiting for a new DXGI/WGC/VDD present!
+                if (!replayCachedFrameToDirect()) {
+                    directConsumer_->onDirectDetach();
+                    directConsumer_ = nullptr;
+                    directOrderEvent_ = nullptr;
+                    publishedDirectConsumer_.store(nullptr, std::memory_order_release);
+                    pendingDirectResult_ = false;
+                    pendingDirectError_ = "Direct cached Frame-0 replay failed.";
+                }
             }
         } else {
             pendingDirectResult_ = false;
         }
     } else if (op == DirectOpKind::Unbind) {
         if (directConsumer_ != nullptr && directConsumer_ == pendingDirectConsumer_) {
+            // BLK-04: publish cached direct frame into the 4-slot shared ring BEFORE
+            // detaching so promoted Stream #1 and attaching Stream #2 both see Frame 0
+            // immediately even on a static desktop!
+            publishCachedDirectToRing();
             directConsumer_->onDirectDetach();
             directConsumer_ = nullptr;
             directOrderEvent_ = nullptr;
@@ -753,9 +903,10 @@ bool WinDisplayCaptureHub::acquireLatestSlot(uint64_t minSeq, uint32_t& outSlotI
     if (latest == 0ULL || latest <= minSeq) return false;
     const uint32_t idx = latestSlot_.load(std::memory_order_acquire) % CAPTURE_HUB_RING_SLOTS;
     CapturedFrameSlotMeta& slot = slots_[idx];
-    slot.activeReaders.fetch_add(1U, std::memory_order_acq_rel);
+    // BLK-01 Dekker seq_cst store-load pair with allocateSharedRing()/releaseSharedRing().
+    slot.activeReaders.fetch_add(1U, std::memory_order_seq_cst);
     for (int attempt = 0; attempt < 4; ++attempt) {
-        const uint64_t s1 = slot.seq.load(std::memory_order_acquire);
+        const uint64_t s1 = slot.seq.load(std::memory_order_seq_cst);
         if ((s1 & 1ULL) != 0ULL || s1 == 0ULL) continue;
         slot.loadPayload(outMetaCopy);
         std::atomic_thread_fence(std::memory_order_acquire);
@@ -890,6 +1041,7 @@ void WinDisplayCaptureHub::captureLoop() {
             if (directConsumer_ != nullptr) {
                 colorSpace_.store(static_cast<uint8_t>(payload.colorSpace),
                                   std::memory_order_release);
+                cacheDirectFrame(ownedRing_->textures[slotIdx].get(), payload, CursorOverlay{});
                 const bool ok = directConsumer_->onDirectFrame(
                     ownedRing_->textures[slotIdx].get(), payload, true, CursorOverlay{}, false,
                     CursorShapeKind::None, 0U, 0U, 0U, {});
@@ -956,7 +1108,8 @@ void WinDisplayCaptureHub::captureLoop() {
             payload.peakNits = DEFAULT_HDR_PEAK_NITS;
             payload.cursorEmbedded = true;
 
-            if (directConsumer_ != nullptr && acq.gpuTexture != nullptr) {
+            if (directConsumer_ != nullptr && (acq.gpuTexture != nullptr || hasCustomSource_)) {
+                cacheDirectFrame(acq.gpuTexture, payload, CursorOverlay{});
                 const bool ok =
                     directConsumer_->onDirectFrame(acq.gpuTexture, payload, true, CursorOverlay{},
                                                    false, CursorShapeKind::None, 0U, 0U, 0U, {});
@@ -1043,7 +1196,10 @@ void WinDisplayCaptureHub::captureLoop() {
             // Section 5.2 single-consumer same-device zero-copy fast path:
             // Zero CopyResource, zero ID3D11Fence, zero cross-thread wakeup!
             if (directConsumer_ != nullptr) {
-                if (acq.gpuTexture != nullptr) {
+                if (acq.gpuTexture != nullptr || hasCustomSource_) {
+                    const DXGI_FORMAT srcFmt = acq.gpuTexture != nullptr
+                                                   ? dxgiFormatForTexture(acq.gpuTexture)
+                                                   : DXGI_FORMAT_B8G8R8A8_UNORM;
                     CapturedFrameMetaCopy payload;
                     payload.capturedAtSteadyNs =
                         acq.capturedAt != std::chrono::steady_clock::time_point{}
@@ -1052,8 +1208,11 @@ void WinDisplayCaptureHub::captureLoop() {
                                       acq.capturedAt.time_since_epoch())
                                       .count())
                             : steadyNowNs();
-                    payload.width = acq.width;
-                    payload.height = acq.height;
+                    payload.width =
+                        acq.width > 0U ? acq.width : ringWidth_.load(std::memory_order_relaxed);
+                    payload.height =
+                        acq.height > 0U ? acq.height : ringHeight_.load(std::memory_order_relaxed);
+                    payload.nativeFormat = static_cast<uint32_t>(srcFmt);
                     payload.rotation = acq.rotation;
                     payload.colorSpace = acq.colorSpace;
                     payload.sdrWhiteNits = acq.sdrWhiteNits;
@@ -1061,6 +1220,7 @@ void WinDisplayCaptureHub::captureLoop() {
                     payload.cursorEmbedded = !startSpec_.cursorChannel;
                     colorSpace_.store(static_cast<uint8_t>(payload.colorSpace),
                                       std::memory_order_release);
+                    cacheDirectFrame(acq.gpuTexture, payload, acq.cursor);
                     const bool ok = directConsumer_->onDirectFrame(
                         acq.gpuTexture, payload, acq.freshPicture, acq.cursor,
                         acq.cursorShapeChanged, acq.cursorShapeKind, acq.cursorShapeWidth,
@@ -1179,18 +1339,21 @@ void WinDisplayCaptureHub::captureLoop() {
             int64_t code = 0;
             IDirectFrameConsumer* const savedDirect = directConsumer_;
             if (savedDirect != nullptr) { savedDirect->onDirectDetach(); }
+            clearDirectCachedFrame();
             releaseSharedRing();
             context4_.reset();
             device5_.reset();
             context_.reset();
             device_.reset();
             if (!source_->recreateDevice(err, code)) {
+                // BLK-03: signalFatalError() BEFORE clearing directConsumer_ so
+                // savedDirect->onDirectFatal() notifies sink_->onFailed() cleanly!
+                signalFatalError(code != 0 ? code : static_cast<int64_t>(E_FAIL));
                 if (savedDirect != nullptr) {
                     directConsumer_ = nullptr;
                     directOrderEvent_ = nullptr;
                     publishedDirectConsumer_.store(nullptr, std::memory_order_release);
                 }
-                signalFatalError(code != 0 ? code : static_cast<int64_t>(E_FAIL));
                 break;
             }
             device_.reset(source_->device());
@@ -1208,16 +1371,21 @@ void WinDisplayCaptureHub::captureLoop() {
             const uint32_t h = disp.height > 0U ? disp.height : 1080U;
             if (!allocateSharedRing(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, err)) {
                 signalFatalError(static_cast<int64_t>(E_FAIL));
+                if (savedDirect != nullptr) {
+                    directConsumer_ = nullptr;
+                    directOrderEvent_ = nullptr;
+                    publishedDirectConsumer_.store(nullptr, std::memory_order_release);
+                }
                 break;
             }
             if (savedDirect != nullptr) {
                 std::string reattachErr;
                 if (!savedDirect->onDirectAttach(device_.get(), context_.get(), info(),
                                                  reattachErr)) {
+                    signalFatalError(static_cast<int64_t>(E_FAIL));
                     directConsumer_ = nullptr;
                     directOrderEvent_ = nullptr;
                     publishedDirectConsumer_.store(nullptr, std::memory_order_release);
-                    signalFatalError(static_cast<int64_t>(E_FAIL));
                     break;
                 }
             }
@@ -1241,7 +1409,6 @@ void WinDisplayCaptureHub::captureLoop() {
             break;
         }
     }
-    running_.store(false, std::memory_order_release);
 }
 
 } // namespace satellite::screen::win

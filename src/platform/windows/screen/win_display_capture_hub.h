@@ -188,6 +188,11 @@ class WinDisplayCaptureHub final : public IDisplayCaptureHub {
     void recordVirtualFrameDelivered() noexcept;
     void signalFatalError(int64_t code) noexcept;
     void processPendingDirectOp() noexcept;
+    void cacheDirectFrame(ID3D11Texture2D* srcTex, const CapturedFrameMetaCopy& meta,
+                          const CursorOverlay& cursor) noexcept;
+    void clearDirectCachedFrame() noexcept;
+    void publishCachedDirectToRing() noexcept;
+    bool replayCachedFrameToDirect() noexcept;
     bool waitStoppableMs(uint32_t ms) const noexcept;
     uint32_t chooseVictimSlot() const noexcept;
     void wakeConsumers() noexcept;
@@ -244,6 +249,7 @@ class WinDisplayCaptureHub final : public IDisplayCaptureHub {
 
     UniqueHandle stopEvent_;
     UniqueHandle startDoneEvent_;
+    UniqueHandle loopExitedEvent_;
     UniqueHandle wgcFrameEvent_;
     UniqueHandle directOpEvent_;
     UniqueHandle directOpDoneEvent_;
@@ -256,6 +262,14 @@ class WinDisplayCaptureHub final : public IDisplayCaptureHub {
     IDirectFrameConsumer* directConsumer_ = nullptr; // captureThread_ only
     HANDLE directOrderEvent_ = nullptr;              // captureThread_ only
     std::atomic<IDirectFrameConsumer*> publishedDirectConsumer_{nullptr};
+    // BLK-04: latest direct-mode texture/meta cached on captureThread_ (zero per-frame
+    // CopyResource: holds AddRef on DxgiCapture/WgcCapture/Ring texture) for instant
+    // Frame-0 replay on direct Bind/reconfigure and shared-ring promotion on Unbind.
+    ComPtr<ID3D11Texture2D> directCachedTex_;
+    CapturedFrameMetaCopy directCachedMeta_{};
+    CursorOverlay directCachedCursor_{};
+    bool hasDirectCachedFrame_ = false;
+    bool directCachedNewerThanRing_ = false;
     bool startOk_ = false;
     std::string startError_;
 

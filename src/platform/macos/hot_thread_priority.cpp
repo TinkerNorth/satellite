@@ -30,4 +30,4 @@ HotThreadPriority::HotThreadPriority(const wchar_t* mmcssTask) {
     }
 }
 
-HotThreadPriority::~HotThreadPriority() = default;
+HotThreadPriority::~HotThreadPriority() { (void)handle_; }

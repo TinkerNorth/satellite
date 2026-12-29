@@ -12,6 +12,7 @@
 #include "core/screen/stream_negotiator.h"
 
 #include <cstdlib>
+#include <exception>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -318,15 +319,23 @@ void testEndedStreamLogAndLegacyBridge() {
 } // namespace
 
 int main() {
-    testDisplayCatalogSatP02Ordering();
-    testAppSessionStateCloseAndExitGrace();
-    testInputGovernancePanicMuteAndMsSat5();
-    testStreamNegotiatorPatchAndConvergencePlan();
-    testEndedStreamLogAndLegacyBridge();
-    if (g_failures != 0) {
-        std::cerr << g_failures << " failure(s)\n";
+    try {
+        testDisplayCatalogSatP02Ordering();
+        testAppSessionStateCloseAndExitGrace();
+        testInputGovernancePanicMuteAndMsSat5();
+        testStreamNegotiatorPatchAndConvergencePlan();
+        testEndedStreamLogAndLegacyBridge();
+        if (g_failures != 0) {
+            std::cerr << g_failures << " failure(s)\n";
+            return EXIT_FAILURE;
+        }
+        std::cout << "test_screen_subdomains: all checks passed\n";
+        return EXIT_SUCCESS;
+    } catch (const std::exception& e) {
+        std::cerr << "Unhandled exception: " << e.what() << "\n";
+        return EXIT_FAILURE;
+    } catch (...) {
+        std::cerr << "Unhandled unknown exception\n";
         return EXIT_FAILURE;
     }
-    std::cout << "test_screen_subdomains: all checks passed\n";
-    return EXIT_SUCCESS;
 }

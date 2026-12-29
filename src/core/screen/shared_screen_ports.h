@@ -100,6 +100,9 @@ template <typename T> class SharedDisplayTopologyPort final : public IDisplayTop
     bool physicalMonitorsBlanked() const noexcept override {
         return inner_->physicalMonitorsBlanked();
     }
+    void setVirtualFramesDelivered(uint64_t frames) noexcept override {
+        inner_->setVirtualFramesDelivered(frames);
+    }
 
   private:
     std::shared_ptr<T> inner_;

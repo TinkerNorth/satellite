@@ -14,6 +14,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <deque>
+#include <exception>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -597,19 +599,244 @@ void testEncoderFidelityHdrDowngradeRepairGuardReconfigureAndCrossAdapter() {
     hub.stop();
 }
 
+class FakeDirectFrameConsumer final : public IDirectFrameConsumer {
+  public:
+    bool onDirectAttach(ID3D11Device*, ID3D11DeviceContext*, const DisplayCaptureHubInfo&,
+                        std::string&) override {
+        attachCount.fetch_add(1, std::memory_order_acq_rel);
+        return true;
+    }
+    void onDirectDetach() noexcept override { detachCount.fetch_add(1, std::memory_order_acq_rel); }
+    bool onDirectFrame(ID3D11Texture2D*, const CapturedFrameMetaCopy& meta, bool freshPicture,
+                       const CursorOverlay&, bool, CursorShapeKind, uint32_t, uint32_t, uint32_t,
+                       std::span<const uint8_t>) noexcept override {
+        lastWidth.store(meta.width, std::memory_order_release);
+        lastHeight.store(meta.height, std::memory_order_release);
+        lastFresh.store(freshPicture, std::memory_order_release);
+        frameCount.fetch_add(1, std::memory_order_acq_rel);
+        return true;
+    }
+    bool onDirectIdleTick() noexcept override { return true; }
+    void onDirectBlocked(bool blocked) noexcept override {
+        lastBlocked.store(blocked, std::memory_order_release);
+        blockedCount.fetch_add(1, std::memory_order_acq_rel);
+    }
+    void onDirectFatal(int64_t code) noexcept override {
+        lastFatalCode.store(code, std::memory_order_release);
+        if (onFatalHook) { onFatalHook(); }
+        fatalCount.fetch_add(1, std::memory_order_release);
+    }
+    bool promoteToSharedRing() override { return true; }
+
+    std::atomic<int> attachCount{0};
+    std::atomic<int> detachCount{0};
+    std::atomic<int> frameCount{0};
+    std::atomic<uint32_t> lastWidth{0};
+    std::atomic<uint32_t> lastHeight{0};
+    std::atomic<bool> lastFresh{false};
+    std::atomic<int> blockedCount{0};
+    std::atomic<bool> lastBlocked{false};
+    std::atomic<int> fatalCount{0};
+    std::atomic<int64_t> lastFatalCode{0};
+    std::function<void()> onFatalHook;
+};
+
+void testBlk01ConcurrentAcquireAndRingSwapNoDeadlock() {
+    auto capScript = std::make_shared<CaptureScript>();
+    capScript->disp = makeDefaultDisplay();
+
+    WinDisplayCaptureHub hub(nullptr, {}, {}, std::make_unique<FakeWinCaptureSource>(capScript));
+    DisplayCaptureHubStart spec;
+    spec.sourceId = "primary";
+    std::string err;
+    CHECK(hub.start(spec, err));
+
+    std::atomic<bool> stopReader{false};
+    std::atomic<uint64_t> acquired{0ULL};
+    std::thread reader([&] {
+        while (!stopReader.load(std::memory_order_acquire)) {
+            CapturedFrameMetaCopy meta{};
+            uint32_t slot = 0U;
+            if (hub.acquireLatestSlot(0ULL, slot, meta)) {
+                acquired.fetch_add(1ULL, std::memory_order_relaxed);
+                hub.releaseSlot(slot);
+            } else {
+                std::this_thread::yield();
+            }
+        }
+    });
+
+    // Trigger 60 rapid resolution swaps -> 60 allocateSharedRing() + drainAllSlotReaders()
+    // calls while reader thread hammers acquireLatestSlot() concurrently!
+    for (int i = 0; i < 60; ++i) {
+        DxgiAcquiredFrame f = makeDxgiFrame(true);
+        f.width = (i % 2 == 0) ? 1280U : 1920U;
+        f.height = (i % 2 == 0) ? 720U : 1080U;
+        capScript->pushDxgi(f);
+    }
+    CHECK(waitUntil([&] { return hub.generation() >= 60ULL; }, 5000ms));
+
+    // Also exercise releaseSharedRing() while reader thread is still active!
+    hub.stop();
+    stopReader.store(true, std::memory_order_release);
+    reader.join();
+    CHECK(acquired.load() > 0ULL);
+}
+
+void testBlk03DirectFatalRecreateAndTeardownNoUaf() {
+    // 1. RecreateDevice failure must invoke BOTH onDirectDetach() AND onDirectFatal(code),
+    //    and a concurrent unbindDirectSingleConsumer() triggered from onDirectFatal must not UAF!
+    {
+        auto capScript = std::make_shared<CaptureScript>();
+        capScript->disp = makeDefaultDisplay();
+        capScript->allowRecreate = false;
+
+        WinDisplayCaptureHub hub(nullptr, {}, {},
+                                 std::make_unique<FakeWinCaptureSource>(capScript));
+        DisplayCaptureHubStart spec;
+        spec.sourceId = "primary";
+        std::string err;
+        CHECK(hub.start(spec, err));
+
+        UniqueHandle orderEv(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        FakeDirectFrameConsumer consumer;
+        std::thread unbindThread;
+        consumer.onFatalHook = [&] {
+            unbindThread = std::thread([&] { hub.unbindDirectSingleConsumer(&consumer); });
+        };
+        CHECK(hub.tryBindDirectSingleConsumer(&consumer, orderEv.get(), err));
+        CHECK(consumer.attachCount.load() == 1);
+
+        DxgiAcquiredFrame devRemoved;
+        devRemoved.event = DxgiEvent::DeviceRemoved;
+        capScript->pushDxgi(devRemoved);
+
+        CHECK(waitUntil([&] { return consumer.fatalCount.load() == 1; }));
+        CHECK(consumer.detachCount.load() == 1);
+        CHECK(consumer.lastFatalCode.load() == static_cast<int64_t>(DXGI_ERROR_DEVICE_REMOVED));
+        if (unbindThread.joinable()) unbindThread.join();
+        hub.stop();
+    }
+
+    // 2. hub.stop() while bound must finish onDirectDetach() strictly before stop() returns!
+    {
+        auto capScript = std::make_shared<CaptureScript>();
+        capScript->disp = makeDefaultDisplay();
+
+        WinDisplayCaptureHub hub(nullptr, {}, {},
+                                 std::make_unique<FakeWinCaptureSource>(capScript));
+        DisplayCaptureHubStart spec;
+        spec.sourceId = "primary";
+        std::string err;
+        CHECK(hub.start(spec, err));
+
+        UniqueHandle orderEv(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        FakeDirectFrameConsumer consumer;
+        CHECK(hub.tryBindDirectSingleConsumer(&consumer, orderEv.get(), err));
+        hub.stop();
+        CHECK(consumer.detachCount.load() == 1);
+    }
+}
+
+void testBlk04DirectStaticDesktopFrame0ReplayAndPromotion() {
+    auto capScript = std::make_shared<CaptureScript>();
+    capScript->disp = makeDefaultDisplay();
+
+    WinDisplayCaptureHub hub(nullptr, {}, {}, std::make_unique<FakeWinCaptureSource>(capScript));
+    DisplayCaptureHubStart spec;
+    spec.sourceId = "primary";
+    std::string err;
+    CHECK(hub.start(spec, err));
+
+    // Push Frame 0 (1920x1080) BEFORE binding direct consumer (simulates idle static desktop).
+    capScript->pushDxgi(makeDxgiFrame(true));
+    CHECK(waitUntil([&] { return hub.latestFrameSequence() >= 1ULL; }));
+
+    // Transition 1 (Initial connect on static desktop): Bind replays cached Frame 0 immediately!
+    UniqueHandle orderEv(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    FakeDirectFrameConsumer consumer;
+    CHECK(hub.tryBindDirectSingleConsumer(&consumer, orderEv.get(), err));
+    CHECK(consumer.frameCount.load() == 1);
+    CHECK(consumer.lastWidth.load() == 1920U && consumer.lastHeight.load() == 1080U);
+    CHECK(consumer.lastFresh.load());
+
+    // Push Frame 1 (2560x1440) while direct consumer is bound.
+    DxgiAcquiredFrame f1 = makeDxgiFrame(true);
+    f1.width = 2560U;
+    f1.height = 1440U;
+    capScript->pushDxgi(f1);
+    CHECK(waitUntil(
+        [&] { return consumer.frameCount.load() == 2 && consumer.lastWidth.load() == 2560U; }));
+
+    // Transition 2 (Direct-mode reconfigure on static desktop): Unbind + re-Bind replays Frame 1!
+    hub.unbindDirectSingleConsumer(&consumer);
+    CHECK(hub.tryBindDirectSingleConsumer(&consumer, orderEv.get(), err));
+    CHECK(consumer.frameCount.load() == 3);
+    CHECK(consumer.lastWidth.load() == 2560U && consumer.lastHeight.load() == 1440U);
+
+    // Push Frame 2 (3840x2160) while direct consumer is bound.
+    DxgiAcquiredFrame f2 = makeDxgiFrame(true);
+    f2.width = 3840U;
+    f2.height = 2160U;
+    capScript->pushDxgi(f2);
+    CHECK(waitUntil(
+        [&] { return consumer.frameCount.load() == 4 && consumer.lastWidth.load() == 3840U; }));
+
+    // Transition 3a (1 -> 2 promoteToSharedRing after resolution change on static desktop):
+    // Unbind reallocates the shared ring to 3840x2160 and publishes Frame 2 immediately!
+    const uint64_t genBeforeUnbind = hub.generation();
+    hub.unbindDirectSingleConsumer(&consumer);
+    CHECK(hub.generation() > genBeforeUnbind);
+    CHECK(hub.latestFrameSequence() >= 1ULL);
+    CapturedFrameMetaCopy meta{};
+    uint32_t slot = 0U;
+    CHECK(hub.acquireLatestSlot(0ULL, slot, meta));
+    CHECK(meta.width == 3840U && meta.height == 2160U && meta.ringGeneration == hub.generation());
+    hub.releaseSlot(slot);
+
+    // Transition 3b (1 -> 2 promoteToSharedRing at SAME resolution on static desktop):
+    // Re-bind, capture Frame 3 at 3840x2160, unbind -> latestFrameSequence() advances on same gen!
+    CHECK(hub.tryBindDirectSingleConsumer(&consumer, orderEv.get(), err));
+    DxgiAcquiredFrame f3 = makeDxgiFrame(true);
+    f3.width = 3840U;
+    f3.height = 2160U;
+    const int beforeF3 = consumer.frameCount.load();
+    capScript->pushDxgi(f3);
+    CHECK(waitUntil([&] { return consumer.frameCount.load() > beforeF3; }));
+    const uint64_t seqBeforeSameResUnbind = hub.latestFrameSequence();
+    hub.unbindDirectSingleConsumer(&consumer);
+    CHECK(hub.latestFrameSequence() > seqBeforeSameResUnbind);
+    CHECK(hub.acquireLatestSlot(seqBeforeSameResUnbind, slot, meta));
+    CHECK(meta.width == 3840U && meta.height == 2160U);
+    hub.releaseSlot(slot);
+
+    hub.stop();
+}
+
 } // namespace
 
 int main() {
-    testSingleThreadOwnershipAndWgcInitFallback();
-    testDxgiRecoveryBlockedRecreateGenerationAndFatalError();
-    testEmbeddedCursorWakeErrR406();
-    testEncoderFidelityHdrDowngradeRepairGuardReconfigureAndCrossAdapter();
-    if (g_failures != 0) {
-        std::cerr << g_failures << " failure(s)\n";
+    try {
+        testSingleThreadOwnershipAndWgcInitFallback();
+        testDxgiRecoveryBlockedRecreateGenerationAndFatalError();
+        testEmbeddedCursorWakeErrR406();
+        testEncoderFidelityHdrDowngradeRepairGuardReconfigureAndCrossAdapter();
+        testBlk01ConcurrentAcquireAndRingSwapNoDeadlock();
+        testBlk03DirectFatalRecreateAndTeardownNoUaf();
+        testBlk04DirectStaticDesktopFrame0ReplayAndPromotion();
+        if (g_failures != 0) {
+            std::cerr << g_failures << " failure(s)\n";
+            return EXIT_FAILURE;
+        }
+        std::cout << "test_win_capture_encode_unit: all checks passed\n";
+        return EXIT_SUCCESS;
+    } catch (const std::exception& e) {
+        std::cerr << "Unhandled exception: " << e.what() << "\n";
+        return EXIT_FAILURE;
+    } catch (...) {
+        std::cerr << "Unhandled unknown exception\n";
         return EXIT_FAILURE;
     }
-    std::cout << "test_win_capture_encode_unit: all checks passed\n";
-    return EXIT_SUCCESS;
 }
 
 #else

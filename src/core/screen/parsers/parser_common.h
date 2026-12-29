@@ -98,7 +98,7 @@ inline uint16_t utcYearFromEpochSeconds(int64_t epochSec) noexcept {
     return static_cast<uint16_t>(y);
 }
 
-inline uint16_t extractLeadingYear(std::string_view text) noexcept {
+inline uint16_t extractLeadingYear(std::string_view text) {
     text = trimSv(text);
     if (text.size() < 4U) return 0;
     const auto parsed = parseU64(text.substr(0, 4U));
@@ -106,7 +106,7 @@ inline uint16_t extractLeadingYear(std::string_view text) noexcept {
     return static_cast<uint16_t>(*parsed);
 }
 
-inline uint64_t parseIso8601UtcEpochSeconds(std::string_view text) noexcept {
+inline uint64_t parseIso8601UtcEpochSeconds(std::string_view text) {
     text = trimSv(text);
     if (text.empty()) return 0;
     if (const auto rawNum = parseU64(text)) {
@@ -140,7 +140,7 @@ inline uint64_t parseIso8601UtcEpochSeconds(std::string_view text) noexcept {
     return static_cast<uint64_t>(days) * 86400ULL + hour * 3600ULL + minute * 60ULL + second;
 }
 
-inline bool hasPathTraversalToken(std::string_view path) noexcept {
+inline bool hasPathTraversalToken(std::string_view path) {
     size_t pos = 0;
     while (pos <= path.size()) {
         const size_t sep = path.find_first_of("/\\", pos);

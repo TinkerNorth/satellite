@@ -523,8 +523,8 @@ void testCastOwner() {
 
 void testTheTray() {
     TEST("a device that shows the screen is in the tray as soon as it asked, and is said once");
-    ScreenHostFixture host;
     std::atomic<int> told{0};
+    ScreenHostFixture host;
     host.screen.setChangeCallback([&] {
         host.screen.overview(); // takes the lock, so none is held here
         told++;
@@ -1946,6 +1946,204 @@ void testReviewBlockersSurroundGuestRoleV8GrantAndJsonSchema() {
     EXPECT(v8Gone);
 }
 
+void testBlk02PhysicalBlankingPropagatesVirtualFramesDelivered() {
+    TEST("BLK-02: end-to-end virtual stream blanking propagates virtualFramesDelivered before "
+         "blankPhysicalMonitorsList and resets to 0 on restore/detach");
+    class StrictLayer1Topology final : public IDisplayTopologyPort {
+      public:
+        std::vector<DisplayDescriptor> listDisplays() override { return {}; }
+        bool supportsBlankingPhysical() const noexcept override { return true; }
+        bool blankPhysicalMonitors(const std::string&, std::string& err) override {
+            if (framesDelivered.load(std::memory_order_acquire) == 0ULL) {
+                err = "Virtual display has not delivered a frame yet";
+                return false;
+            }
+            blankCalls.fetch_add(1, std::memory_order_relaxed);
+            blanked.store(true, std::memory_order_release);
+            return true;
+        }
+        bool blankPhysicalMonitorsList(const std::vector<std::string>& ids,
+                                       std::string& err) override {
+            return blankPhysicalMonitors(ids.empty() ? std::string() : ids.front(), err);
+        }
+        bool restorePhysicalMonitors(std::string&) override {
+            restoreCalls.fetch_add(1, std::memory_order_relaxed);
+            blanked.store(false, std::memory_order_release);
+            return true;
+        }
+        bool restorePhysicalMonitorsEx(std::string& err, bool) override {
+            return restorePhysicalMonitors(err);
+        }
+        bool recoverFromDirtyJournalOnStartup(std::string&) override { return true; }
+        bool physicalMonitorsBlanked() const noexcept override {
+            return blanked.load(std::memory_order_acquire);
+        }
+        void setVirtualFramesDelivered(uint64_t frames) noexcept override {
+            framesDelivered.store(frames, std::memory_order_release);
+        }
+
+        std::atomic<uint64_t> framesDelivered{0ULL};
+        std::atomic<bool> blanked{false};
+        std::atomic<int> blankCalls{0};
+        std::atomic<int> restoreCalls{0};
+    };
+
+    class MiniVddPool final : public IVirtualDisplayPool {
+      public:
+        VirtualDisplayDriverInfo probeDriver() override {
+            VirtualDisplayDriverInfo info;
+            info.id = VirtualDisplayDriverId::Satellite;
+            info.installed = true;
+            info.version = "1.2.0";
+            info.bundledVersion = "1.2.0";
+            info.versionState = DriverVersionState::Current;
+            info.maxRefreshHz = 240U;
+            return info;
+        }
+        uint32_t maxDisplays() const noexcept override { return 4U; }
+        VirtualDisplayHandle acquire(const VirtualDisplayAcquireSpec& spec,
+                                     VirtualDisplayHandleInfo& outInfo, std::string&) override {
+            const std::lock_guard<std::mutex> lk(mtx_);
+            const VirtualDisplayHandle h = next_++;
+            outInfo.handle = h;
+            outInfo.displayId = "disp:blk02-" + std::to_string(h);
+            outInfo.width = spec.mode.width;
+            outInfo.height = spec.mode.height;
+            outInfo.refreshHz = spec.mode.virtualRefreshHz;
+            live_[h] = outInfo;
+            return h;
+        }
+        bool updateMode(VirtualDisplayHandle, const VirtualDisplayAcquireSpec&,
+                        VirtualDisplayHandleInfo&, std::string&) override {
+            return true;
+        }
+        void release(VirtualDisplayHandle h) override {
+            const std::lock_guard<std::mutex> lk(mtx_);
+            live_.erase(h);
+        }
+        std::optional<VirtualDisplayHandleInfo> info(VirtualDisplayHandle h) const override {
+            const std::lock_guard<std::mutex> lk(mtx_);
+            const auto it = live_.find(h);
+            return it == live_.end() ? std::nullopt
+                                     : std::optional<VirtualDisplayHandleInfo>(it->second);
+        }
+        std::vector<VirtualDisplayHandleInfo> activeDisplays() const override {
+            const std::lock_guard<std::mutex> lk(mtx_);
+            std::vector<VirtualDisplayHandleInfo> out;
+            out.reserve(live_.size());
+            for (const auto& [h, i] : live_) { out.push_back(i); }
+            return out;
+        }
+
+      private:
+        mutable std::mutex mtx_;
+        VirtualDisplayHandle next_ = 1ULL;
+        std::map<VirtualDisplayHandle, VirtualDisplayHandleInfo> live_;
+    };
+
+    class MiniHub final : public IDisplayCaptureHub {
+      public:
+        bool start(const DisplayCaptureHubStart& spec, std::string&) override {
+            info_.sourceId = spec.sourceId;
+            running_.store(true, std::memory_order_release);
+            return true;
+        }
+        void stop() noexcept override { running_.store(false, std::memory_order_release); }
+        bool running() const noexcept override { return running_.load(std::memory_order_acquire); }
+        uint64_t generation() const noexcept override { return 1ULL; }
+        DisplayCaptureHubInfo info() const override { return info_; }
+        void setCursorSink(ICursorSink*) noexcept override {}
+        uint64_t latestFrameSequence() const noexcept override { return 5ULL; }
+        uint64_t virtualFramesDelivered() const noexcept override { return 5ULL; }
+        void* nativeHubPointer() noexcept override { return this; }
+
+      private:
+        DisplayCaptureHubInfo info_{};
+        std::atomic<bool> running_{false};
+    };
+
+    class MiniPipe final : public IEncodePipeline {
+      public:
+        ~MiniPipe() override { stop(); }
+        bool start(IDisplayCaptureHub&, const EncodePipelineStart&, IPictureSink& sink,
+                   std::string&) override {
+            sink_ = &sink;
+            stopReq_.store(false, std::memory_order_release);
+            running_.store(true, std::memory_order_release);
+            thread_ = std::thread([this] {
+                std::vector<uint8_t> buf(4096U, 0x33U);
+                while (!stopReq_.load(std::memory_order_acquire)) {
+                    const auto ord = sink_->takeOrder(true);
+                    if (!ord) {
+                        std::this_thread::sleep_for(4ms);
+                        continue;
+                    }
+                    SyntheticPicture::fill(buf, ord->frame,
+                                           ord->kind == PictureOrderKind::Keyframe);
+                    EncodedPicture pic;
+                    pic.annexB = buf;
+                    pic.frame = ord->frame;
+                    pic.refFrame = ord->kind == PictureOrderKind::Keyframe ? 0U : ord->refFrame;
+                    pic.capturedAt = std::chrono::steady_clock::now();
+                    pic.encodeUs = 300U;
+                    sink_->onPicture(pic);
+                    std::this_thread::sleep_for(8ms);
+                }
+            });
+            return true;
+        }
+        void stop() noexcept override {
+            stopReq_.store(true, std::memory_order_release);
+            if (thread_.joinable()) thread_.join();
+            running_.store(false, std::memory_order_release);
+        }
+        void setTargetBitrate(uint64_t) noexcept override {}
+        void requestKeyframe() noexcept override {}
+        bool running() const noexcept override { return running_.load(std::memory_order_acquire); }
+
+      private:
+        IPictureSink* sink_ = nullptr;
+        std::atomic<bool> stopReq_{false};
+        std::atomic<bool> running_{false};
+        std::thread thread_;
+    };
+
+    StrictLayer1Topology topo;
+    MiniVddPool vpool;
+    EncodePoolFactories factories;
+    factories.makeCaptureHub = [] { return std::make_unique<MiniHub>(); };
+    factories.makeEncodePipeline = [] { return std::make_unique<MiniPipe>(); };
+    factories.probeAdapters = [] {
+        return std::vector<EncodeAdapterCapacity>{{0U, true, true, 8U, 0U, 0.0}};
+    };
+
+    ScreenSettings settings;
+    settings.blankPhysicalMonitors = [] { return true; };
+    settings.displayStrategy = [] { return DisplayStrategy::Auto; };
+    ScreenHostFixture host(settings, shortWaits(), nullptr, nullptr, &vpool, factories, &topo);
+    host.picture.customVdd = true;
+    host.picture.vddInfo = vpool.probeDriver();
+    host.screen.start();
+    EXPECT(waitUntil([&] { return host.screen.overview().blankPhysicalSupported; }));
+
+    // Start a viewer on a virtual display: ScreenService must propagate virtualFramesDelivered > 0
+    // to StrictLayer1Topology BEFORE calling blankPhysicalMonitorsList()!
+    ScreenDevice viewer(host, "blk02-viewer");
+    EXPECT(viewer.play() == ScreenAnswer::Ok);
+    EXPECT(viewer.sees(3));
+    EXPECT(waitUntil([&] {
+        return topo.physicalMonitorsBlanked() && topo.blankCalls.load() >= 1 &&
+               topo.framesDelivered.load() >= 1ULL;
+    }));
+
+    // Stop showing -> physical monitors restored AND virtualFramesDelivered reset to 0ULL!
+    host.screen.stopShowing();
+    EXPECT(waitUntil([&] {
+        return !topo.physicalMonitorsBlanked() && topo.restoreCalls.load() >= 1 &&
+               topo.framesDelivered.load() == 0ULL && vpool.activeDisplays().empty();
+    }));
+}
+
 } // namespace
 
 int main() {
@@ -1989,5 +2187,6 @@ int main() {
         testAudioStreamSoundStrategyOverride();
         testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays();
         testReviewBlockersSurroundGuestRoleV8GrantAndJsonSchema();
+        testBlk02PhysicalBlankingPropagatesVirtualFramesDelivered();
     });
 }

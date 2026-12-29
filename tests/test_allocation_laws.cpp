@@ -43,6 +43,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <iostream>
 #include <memory>
 #include <new>
@@ -1233,26 +1234,34 @@ void testMediaFanoutAndExternalSinksZeroAlloc() {
 } // namespace
 
 int main() {
-    if (sodium_init() < 0) {
-        std::cerr << "sodium_init failed\n";
+    try {
+        if (sodium_init() < 0) {
+            std::cerr << "sodium_init failed\n";
+            return EXIT_FAILURE;
+        }
+
+        testSelfCheck();
+        testHotInputDispatcherZeroAlloc();
+        testPointerWorkerZeroAlloc();
+        testMicWorkerZeroAlloc();
+        testOutboundAudioRouterZeroAlloc();
+        testScreenSenderAndReceiverZeroAlloc();
+        testMediaFanoutAndExternalSinksZeroAlloc();
+
+        if (gFailures != 0) {
+            std::cerr << "test_allocation_laws: " << gFailures << " failure(s)\n";
+            return EXIT_FAILURE;
+        }
+        std::cout << "test_allocation_laws: OK (0 steady-state allocations across all 7 hot "
+                     "subsystems)\n";
+        return EXIT_SUCCESS;
+    } catch (const std::exception& e) {
+        std::cerr << "Unhandled exception: " << e.what() << "\n";
+        return EXIT_FAILURE;
+    } catch (...) {
+        std::cerr << "Unhandled unknown exception\n";
         return EXIT_FAILURE;
     }
-
-    testSelfCheck();
-    testHotInputDispatcherZeroAlloc();
-    testPointerWorkerZeroAlloc();
-    testMicWorkerZeroAlloc();
-    testOutboundAudioRouterZeroAlloc();
-    testScreenSenderAndReceiverZeroAlloc();
-    testMediaFanoutAndExternalSinksZeroAlloc();
-
-    if (gFailures != 0) {
-        std::cerr << "test_allocation_laws: " << gFailures << " failure(s)\n";
-        return EXIT_FAILURE;
-    }
-    std::cout
-        << "test_allocation_laws: OK (0 steady-state allocations across all 7 hot subsystems)\n";
-    return EXIT_SUCCESS;
 }
 
 #endif // SATELLITE_ALLOC_TEST_UNDER_SANITIZER

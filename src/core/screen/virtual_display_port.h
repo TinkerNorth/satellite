@@ -86,6 +86,10 @@ class IDisplayTopologyPort {
     virtual bool recoverFromDirtyJournalOnStartup(std::string& errorDetail) = 0;
 
     virtual bool physicalMonitorsBlanked() const noexcept = 0;
+
+    // Layer-1 physical blanking safeguard: records frames delivered by the active
+    // virtual display so blankPhysicalMonitorsList() never blanks before Frame 1+.
+    virtual void setVirtualFramesDelivered(uint64_t frames) noexcept { (void)frames; }
 };
 
 class NullVirtualDisplayPort final : public IVirtualDisplayPort {

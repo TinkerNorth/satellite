@@ -611,6 +611,10 @@ HelperClient::~HelperClient() {
         setChannelLocked(nullptr);
     }
     clearActiveDriverVersions();
+    if (log_ != nullptr) {
+        ILogPort* expectedLog = log_;
+        g_helperLog.compare_exchange_strong(expectedLog, nullptr, std::memory_order_acq_rel);
+    }
     CloseHandle(cancel_);
     CloseHandle(connectDone_);
 }

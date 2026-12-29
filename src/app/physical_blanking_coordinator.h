@@ -22,7 +22,7 @@ namespace satellite::screen {
 
 class PhysicalBlankingCoordinator {
   public:
-    explicit PhysicalBlankingCoordinator(int64_t confirmTimeoutMs) noexcept
+    explicit PhysicalBlankingCoordinator(int64_t confirmTimeoutMs)
         : confirmGuard_(confirmTimeoutMs) {}
 
     // ---- Lock-free request/flag operations ----

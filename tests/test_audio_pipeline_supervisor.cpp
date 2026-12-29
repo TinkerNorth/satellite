@@ -5,6 +5,7 @@
 #include "app/supervisor_host.h"
 
 #include <cstdlib>
+#include <exception>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -246,13 +247,21 @@ void testExternalAudioAndWatchRecovery() {
 } // namespace
 
 int main() {
-    testNoRestartOnDowngradeAud1Aud5();
-    testRouteBothAndUpgradeRestart();
-    testExternalAudioAndWatchRecovery();
-    if (g_failures != 0) {
-        std::cerr << g_failures << " failure(s)\n";
+    try {
+        testNoRestartOnDowngradeAud1Aud5();
+        testRouteBothAndUpgradeRestart();
+        testExternalAudioAndWatchRecovery();
+        if (g_failures != 0) {
+            std::cerr << g_failures << " failure(s)\n";
+            return EXIT_FAILURE;
+        }
+        std::cout << "test_audio_pipeline_supervisor: all checks passed\n";
+        return EXIT_SUCCESS;
+    } catch (const std::exception& e) {
+        std::cerr << "Unhandled exception: " << e.what() << "\n";
+        return EXIT_FAILURE;
+    } catch (...) {
+        std::cerr << "Unhandled unknown exception\n";
         return EXIT_FAILURE;
     }
-    std::cout << "test_audio_pipeline_supervisor: all checks passed\n";
-    return EXIT_SUCCESS;
 }

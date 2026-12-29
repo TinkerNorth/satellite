@@ -24,18 +24,23 @@ void WinEncodePipeline::syncEmbeddedCursorRegistration(bool wantEmbedded) noexce
     }
 }
 
-bool WinEncodePipeline::canUseDirectFastPath() const {
-    if (!hasGpuPipeline_ || hub_ == nullptr || spec_.allowSoftwareFallback) return false;
-    if (hub_->publishedDirectConsumer() != nullptr || hub_->activeSharedConsumerCount() != 0U) {
-        return false;
-    }
+bool WinEncodePipeline::isSpecDirectEligible(const EncodePipelineStart& spec) const {
+    if (!hasGpuPipeline_ || hub_ == nullptr || spec.allowSoftwareFallback) return false;
     const DisplayCaptureHubInfo hubInfo = hub_->info();
     WinAdapterInfo resolved{};
-    if (encoderFactory_->resolveAdapterByIndex(spec_.adapterIndex, resolved)) {
+    if (encoderFactory_->resolveAdapterByIndex(spec.adapterIndex, resolved)) {
         if (resolved.luidLow != hubInfo.adapterLuidLow ||
             resolved.luidHigh != hubInfo.adapterLuidHigh) {
             return false; // cross-adapter offload stays on shared-ring path
         }
+    }
+    return true;
+}
+
+bool WinEncodePipeline::canUseDirectFastPath() const {
+    if (!isSpecDirectEligible(spec_)) return false;
+    if (hub_->publishedDirectConsumer() != nullptr || hub_->activeSharedConsumerCount() != 0U) {
+        return false;
     }
     return true;
 }
@@ -309,14 +314,32 @@ PipelineReconfigureResult WinEncodePipeline::reconfigure(const EncodePipelineSta
         spec_ = next;
         targetBps_.store(spec_.initialBps, std::memory_order_release);
         keyframeRequested_.store(true, std::memory_order_release);
-        if (hub_->tryBindDirectSingleConsumer(this, orderEvent_.get(), errorDetail)) {
-            running_.store(true, std::memory_order_release);
-            return PipelineReconfigureResult::Applied;
+        // BLK-07: check direct eligibility for `next` (cross-adapter or software fallback
+        // must transition cleanly to the shared-ring path instead of staying in directMode_).
+        if (isSpecDirectEligible(next)) {
+            if (hub_->tryBindDirectSingleConsumer(this, orderEvent_.get(), errorDetail)) {
+                running_.store(true, std::memory_order_release);
+                return PipelineReconfigureResult::Applied;
+            }
+        } else {
+            directMode_ = false;
+            if (startSharedRingPath(errorDetail)) { return PipelineReconfigureResult::Applied; }
+            syncEmbeddedCursorRegistration(false);
+            if (frameWakeEvent_) hub_->unregisterConsumerEvent(frameWakeEvent_.get());
+            shutdownConverterAndEncoder();
+            closeSharedRing();
+            context4_.reset();
+            device5_.reset();
+            device1_.reset();
+            context_.reset();
+            device_.reset();
+            d3d11Mod_.reset();
         }
-        // RES-7 rollback in direct mode!
+        // RES-7 rollback back into direct mode!
         spec_ = prevSpec;
         std::string rollbackErr;
         if (hub_->tryBindDirectSingleConsumer(this, orderEvent_.get(), rollbackErr)) {
+            directMode_ = true;
             targetBps_.store(spec_.initialBps, std::memory_order_release);
             keyframeRequested_.store(true, std::memory_order_release);
             running_.store(true, std::memory_order_release);
@@ -819,10 +842,39 @@ void WinEncodePipeline::encodeLoop() {
     uint64_t lastSeq = 0ULL;
     uint64_t lastCursorShapeGen = 0ULL;
     uint64_t lastCursorPoseGen = 0ULL;
+    uint32_t consecutiveReopenFailures = 0U;
     bool hasConvertedFrame = false;
     bool lastBlocked = false;
     std::chrono::steady_clock::time_point lastCapturedAt = std::chrono::steady_clock::now();
     uint32_t lastCaptureWaitUs = 0U;
+
+    const auto tryReopenSharedRing = [&]() noexcept -> int {
+        // Returns: 1 = reopened cleanly, 0 = transient wait (retry), -1 = fatal (break loop).
+        if (hasGpuPipeline_ && device_) {
+            const HRESULT removedHr = device_->GetDeviceRemovedReason();
+            if (FAILED(removedHr)) {
+                sink_->onFailed(PictureStage::Capture, static_cast<int64_t>(removedHr));
+                return -1;
+            }
+        }
+        std::string reopenErr;
+        uint64_t newGen = 0ULL;
+        if (openSharedRing(newGen, reopenErr)) {
+            openedGeneration_ = newGen;
+            lastSeq = 0ULL;
+            consecutiveReopenFailures = 0U;
+            return 1;
+        }
+        ++consecutiveReopenFailures;
+        constexpr uint32_t MAX_CONSECUTIVE_REOPEN_FAILURES = 20U;
+        if (consecutiveReopenFailures >= MAX_CONSECUTIVE_REOPEN_FAILURES) {
+            sink_->onFailed(PictureStage::Capture, static_cast<int64_t>(E_FAIL));
+            return -1;
+        }
+        const HANDLE waits[2] = {stopEvent_.get(), frameWakeEvent_.get()};
+        const DWORD res = WaitForMultipleObjects(2U, waits, FALSE, 5U);
+        return res == WAIT_OBJECT_0 ? -1 : 0;
+    };
 
     while (!stopRequested_.load(std::memory_order_acquire)) {
         // Item 6: immediate fatal capture error propagation (no 1 s PICTURE_OWED_FOR stall).
@@ -839,15 +891,12 @@ void WinEncodePipeline::encodeLoop() {
             sink_->onBlocked(nowBlocked);
         }
 
-        // ERR-R4-02: lock-free generation check (zero std::string heap allocation per frame!).
+        // ERR-R4-02 / BLK-05: lock-free generation check + bounded TDR-safe reopen!
         const uint64_t curGen = hub_->generation();
         if (curGen != openedGeneration_) {
-            std::string reopenErr;
-            uint64_t newGen = 0ULL;
-            if (openSharedRing(newGen, reopenErr)) {
-                openedGeneration_ = newGen;
-                lastSeq = 0ULL;
-            }
+            const int reopenState = tryReopenSharedRing();
+            if (reopenState < 0) break;
+            if (reopenState == 0) continue;
         }
 
         // ERR-R4-06: re-composite cached frame on cursor-only updates for !cursorChannel viewers.
@@ -860,16 +909,11 @@ void WinEncodePipeline::encodeLoop() {
         CapturedFrameMetaCopy meta;
         bool fresh = false;
         if (hub_->acquireLatestSlot(cursorOnlyRefresh ? 0ULL : lastSeq, slotIdx, meta)) {
-            // ERR-R4-02: validate seqlock ringGeneration AFTER acquireLatestSlot() to eliminate
-            // TOCTOU race between generation check and GPU Wait/convert!
+            // ERR-R4-02 / BLK-05: validate seqlock ringGeneration AFTER acquireLatestSlot() to
+            // eliminate TOCTOU race and never busy-spin on a post-TDR removed device!
             if (meta.ringGeneration != openedGeneration_) {
                 hub_->releaseSlot(slotIdx);
-                std::string reopenErr;
-                uint64_t newGen = 0ULL;
-                if (openSharedRing(newGen, reopenErr)) {
-                    openedGeneration_ = newGen;
-                    lastSeq = 0ULL;
-                }
+                if (tryReopenSharedRing() < 0) break;
                 continue;
             }
 

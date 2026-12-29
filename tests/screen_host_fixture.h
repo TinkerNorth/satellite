@@ -676,10 +676,11 @@ struct ScreenHostFixture {
                                ICastPort* realCast = nullptr,
                                std::shared_ptr<cast::CastMediaBridge> castMedia = nullptr,
                                IVirtualDisplayPool* vdisplayPool = nullptr,
-                               EncodePoolFactories encodePoolFactories = {})
+                               EncodePoolFactories encodePoolFactories = {},
+                               IDisplayTopologyPort* topologyPort = nullptr)
         : sessions(gamepad, client, log),
           screen({picture, sound, apps, realCast != nullptr ? *realCast : cast, keepAwake, socket,
-                  nullptr, nullptr, vdisplayPool, std::move(encodePoolFactories)},
+                  nullptr, topologyPort, vdisplayPool, std::move(encodePoolFactories)},
                  orOwn(settings), sessions, epoch, log, fastestGfKernel().multiplyAdd, waits,
                  std::move(castMedia)) {
         SessionService::ScreenHost host;

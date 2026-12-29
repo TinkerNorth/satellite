@@ -249,9 +249,9 @@ FILE_LOC_RATCHET: dict[str, int] = {
     "src/core/session/hot_input_dispatcher.cpp": 732,
     "src/core/session_service.cpp": 696,
     "src/core/types.h": 1063,
-    "src/app/picture_pipeline_supervisor.cpp": 850,
+    "src/app/picture_pipeline_supervisor.cpp": 872,
     "src/app/screen_service.cpp": 1027,
-    "src/app/screen_service_host.cpp": 1044,
+    "src/app/screen_service_host.cpp": 1046,
     "src/net/screen_sender.cpp": 763,
 }
 

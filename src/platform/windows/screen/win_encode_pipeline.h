@@ -78,6 +78,7 @@ class WinEncodePipeline final : public IEncodePipeline, private IDirectFrameCons
     bool promoteToSharedRing() override;
 
     bool startSharedRingPath(std::string& errorDetail);
+    bool isSpecDirectEligible(const EncodePipelineStart& spec) const;
     bool canUseDirectFastPath() const;
     bool fulfillPendingDirectOrder() noexcept;
 

@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <exception>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -420,11 +421,19 @@ void testHotInputDispatcher() {
 } // namespace
 
 int main() {
-    testSerialPool();
-    testTopologyPlanner();
-    testBackendFeedbackRouter();
-    testOutboundAudioRouter();
-    testHotInputDispatcher();
-    std::cout << "test_session_collaborators: " << gPass << " passed, " << gFail << " failed\n";
-    return gFail == 0 ? 0 : 1;
+    try {
+        testSerialPool();
+        testTopologyPlanner();
+        testBackendFeedbackRouter();
+        testOutboundAudioRouter();
+        testHotInputDispatcher();
+        std::cout << "test_session_collaborators: " << gPass << " passed, " << gFail << " failed\n";
+        return gFail == 0 ? 0 : 1;
+    } catch (const std::exception& e) {
+        std::cerr << "Unhandled exception: " << e.what() << "\n";
+        return 1;
+    } catch (...) {
+        std::cerr << "Unhandled unknown exception\n";
+        return 1;
+    }
 }

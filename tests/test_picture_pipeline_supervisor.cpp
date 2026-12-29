@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <exception>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -73,8 +74,13 @@ class FakeTopologyPort final : public IDisplayTopologyPort {
     std::vector<DisplayDescriptor> listDisplays() override { return {}; }
     bool supportsBlankingPhysical() const noexcept override { return true; }
     bool blankPhysicalMonitors(const std::string&, std::string&) override {
+        events.push_back("topology.blank");
+        if (lastVirtualFramesDelivered == 0ULL) { return false; }
         blanked = true;
         return true;
+    }
+    bool blankPhysicalMonitorsList(const std::vector<std::string>& ids, std::string& err) override {
+        return blankPhysicalMonitors(ids.empty() ? std::string() : ids.front(), err);
     }
     bool restorePhysicalMonitors(std::string&) override {
         events.push_back("topology.restorePhysicalMonitors");
@@ -86,9 +92,15 @@ class FakeTopologyPort final : public IDisplayTopologyPort {
     }
     bool physicalMonitorsBlanked() const noexcept override { return blanked; }
     bool recoverFromDirtyJournalOnStartup(std::string&) override { return true; }
+    void setVirtualFramesDelivered(uint64_t frames) noexcept override {
+        lastVirtualFramesDelivered = frames;
+        framesHistory.push_back(frames);
+    }
 
     std::vector<std::string>& events;
     bool blanked = true;
+    uint64_t lastVirtualFramesDelivered = 0ULL;
+    std::vector<uint64_t> framesHistory;
 };
 
 class FakeVddPool final : public IVirtualDisplayPool {
@@ -99,6 +111,7 @@ class FakeVddPool final : public IVirtualDisplayPool {
     uint32_t maxDisplays() const noexcept override { return 4U; }
     VirtualDisplayHandle acquire(const VirtualDisplayAcquireSpec& spec,
                                  VirtualDisplayHandleInfo& outInfo, std::string&) override {
+        ++acquireCalls;
         if (!allowAcquire) { return INVALID_VIRTUAL_DISPLAY_HANDLE; }
         const VirtualDisplayHandle h = nextHandle++;
         outInfo.handle = h;
@@ -111,7 +124,12 @@ class FakeVddPool final : public IVirtualDisplayPool {
         return h;
     }
     bool updateMode(VirtualDisplayHandle, const VirtualDisplayAcquireSpec&,
-                    VirtualDisplayHandleInfo&, std::string&) override {
+                    VirtualDisplayHandleInfo&, std::string& err) override {
+        ++updateModeCalls;
+        if (!allowUpdateMode) {
+            err = "mode change requires recreate";
+            return false;
+        }
         return true;
     }
     void release(VirtualDisplayHandle handle) override {
@@ -131,6 +149,9 @@ class FakeVddPool final : public IVirtualDisplayPool {
 
     std::vector<std::string>& events;
     bool allowAcquire = true;
+    bool allowUpdateMode = true;
+    int acquireCalls = 0;
+    int updateModeCalls = 0;
     VirtualDisplayHandle nextHandle = 10ULL;
     std::map<VirtualDisplayHandle, VirtualDisplayHandleInfo> infos;
 };
@@ -165,19 +186,42 @@ class FakeCaptureHub final : public IDisplayCaptureHub {
     ICursorSink* lastCursorSink = nullptr;
 };
 
+struct FakePipeControl {
+    PipelineReconfigureResult reconfigureResult = PipelineReconfigureResult::Applied;
+    int reconfigureCalls = 0;
+};
+
 class FakeEncodePipeline final : public IEncodePipeline {
   public:
+    explicit FakeEncodePipeline(std::shared_ptr<FakePipeControl> ctrl) : ctrl_(std::move(ctrl)) {}
     bool start(IDisplayCaptureHub&, const EncodePipelineStart& spec, IPictureSink&,
                std::string&) override {
         running_ = true;
         lastBps = spec.initialBps;
         return true;
     }
+    PipelineReconfigureResult reconfigure(const EncodePipelineStart& next,
+                                          std::string& err) override {
+        if (ctrl_) {
+            ++ctrl_->reconfigureCalls;
+            if (ctrl_->reconfigureResult == PipelineReconfigureResult::RolledBack) {
+                err = "injected rollback";
+                return PipelineReconfigureResult::RolledBack;
+            }
+            if (ctrl_->reconfigureResult == PipelineReconfigureResult::UnsupportedOrFailed) {
+                err = "injected fail";
+                return PipelineReconfigureResult::UnsupportedOrFailed;
+            }
+        }
+        lastBps = next.initialBps;
+        return PipelineReconfigureResult::Applied;
+    }
     void stop() noexcept override { running_ = false; }
     void setTargetBitrate(uint64_t bps) noexcept override { lastBps = bps; }
     void requestKeyframe() noexcept override {}
     bool running() const noexcept override { return running_; }
 
+    std::shared_ptr<FakePipeControl> ctrl_;
     bool running_ = false;
     uint64_t lastBps = 0ULL;
 };
@@ -185,13 +229,14 @@ class FakeEncodePipeline final : public IEncodePipeline {
 class FakePictureHost final : public IPictureSupervisorHost {
   public:
     FakePictureHost()
-        : topology(picPort.events), vddPool(picPort.events),
-          encodePoolObj(std::in_place, makeFactories(), &orderWakeHub) {}
+        : pipeCtrl(std::make_shared<FakePipeControl>()), topology(picPort.events),
+          vddPool(picPort.events),
+          encodePoolObj(std::in_place, makeFactories(pipeCtrl), &orderWakeHub) {}
 
-    static EncodePoolFactories makeFactories() {
+    static EncodePoolFactories makeFactories(const std::shared_ptr<FakePipeControl>& ctrl) {
         EncodePoolFactories f;
         f.makeCaptureHub = [] { return std::make_unique<FakeCaptureHub>(); };
-        f.makeEncodePipeline = [] { return std::make_unique<FakeEncodePipeline>(); };
+        f.makeEncodePipeline = [ctrl] { return std::make_unique<FakeEncodePipeline>(ctrl); };
         f.probeAdapters = [] {
             EncodeAdapterCapacity cap{};
             cap.adapterIndex = 0U;
@@ -287,6 +332,7 @@ class FakePictureHost final : public IPictureSupervisorHost {
     void runOnPort(const std::function<void()>& fn) override { fn(); }
     void log(LogLevel, const std::string&) const override {}
 
+    std::shared_ptr<FakePipeControl> pipeCtrl;
     FakePicturePort picPort;
     FakeTopologyPort topology;
     FakeVddPool vddPool;
@@ -463,17 +509,100 @@ void testGameStreamAndAutoVirtualSatP02Fallback() {
     sup.detachMultiPictures(host);
 }
 
+void testBlk02VirtualFramesResetAndBlk07ReconfigureGuards() {
+    FakePictureHost host;
+    PicturePipelineSupervisor sup(5ms);
+    host.snapshot.hasEncodePool = true;
+    host.snapshot.pictureHealthy = true;
+    host.snapshot.configuredDisplayStrategy = DisplayStrategy::Auto;
+    host.snapshot.virtualDriverId = VirtualDisplayDriverId::Satellite;
+    host.topology.blanked = false;
+
+    // 1. Non-Blocking #3: auto-virtual stream on "primary" gets distinct hubSourceId
+    //    "auto-virtual:primary", while sibling physical stream on "primary" keeps "primary".
+    WantedVideoRuntime vStream;
+    vStream.streamId = 0xC0000011U;
+    vStream.displaySourceId = "primary";
+    vStream.displayKind = DisplaySourceKind::Physical;
+    vStream.effectiveDisplayStrategy = DisplayStrategy::VirtualCapture;
+    vStream.video = {VideoCodec::Hevc, 1920U, 1080U, 60U};
+    vStream.params.video = vStream.video;
+    vStream.params.reportEveryFrames = 1U;
+
+    WantedVideoRuntime pStream;
+    pStream.streamId = 0xC0000012U;
+    pStream.displaySourceId = "primary";
+    pStream.displayKind = DisplaySourceKind::Physical;
+    pStream.effectiveDisplayStrategy = DisplayStrategy::PhysicalMirror;
+    pStream.video = {VideoCodec::H264, 1920U, 1080U, 60U};
+    pStream.params.video = pStream.video;
+    pStream.params.reportEveryFrames = 1U;
+
+    host.snapshot.wantedMulti[vStream.streamId] = vStream;
+    host.snapshot.wantedMulti[pStream.streamId] = pStream;
+    sup.convergePicture(host);
+    CHECK(sup.multiPictures().at(vStream.streamId).hubSourceId == "auto-virtual:primary");
+    CHECK(sup.multiPictures().at(pStream.streamId).hubSourceId == "primary");
+
+    // 2. BLK-07 #1: updateMode() returning false forces detach + fresh VDD acquire!
+    host.vddPool.allowUpdateMode = false;
+    const int acquiresBefore = host.vddPool.acquireCalls;
+    host.snapshot.wantedMulti[vStream.streamId].video = {VideoCodec::Hevc, 2560U, 1440U, 120U,
+                                                         /*hdr10=*/true};
+    host.snapshot.wantedMulti[vStream.streamId].hdrMode = HdrMode::Hdr10;
+    sup.convergePicture(host);
+    CHECK(host.vddPool.updateModeCalls == 1);
+    CHECK(host.vddPool.acquireCalls == acquiresBefore + 1);
+    CHECK(sup.multiPictures().at(vStream.streamId).video.width == 2560U);
+
+    // 3. BLK-07 #2: RolledBack reconfigure must NOT retry every tick until mode changes!
+    host.vddPool.allowUpdateMode = true;
+    host.pipeCtrl->reconfigureResult = PipelineReconfigureResult::RolledBack;
+    host.pipeCtrl->reconfigureCalls = 0;
+    host.snapshot.wantedMulti[vStream.streamId].video = {VideoCodec::Hevc, 3840U, 2160U, 120U,
+                                                         /*hdr10=*/true};
+    for (int tick = 0; tick < 5; ++tick) { sup.convergePicture(host); }
+    CHECK(host.pipeCtrl->reconfigureCalls == 1);
+    CHECK(sup.multiPictures().at(vStream.streamId).video.width == 2560U);
+
+    // Changing to a different mode clears the rejection and applies cleanly!
+    host.pipeCtrl->reconfigureResult = PipelineReconfigureResult::Applied;
+    host.snapshot.wantedMulti[vStream.streamId].video = {VideoCodec::H264, 1920U, 1080U, 120U,
+                                                         /*hdr10=*/false};
+    host.snapshot.wantedMulti[vStream.streamId].hdrMode = HdrMode::Sdr;
+    sup.convergePicture(host);
+    CHECK(host.pipeCtrl->reconfigureCalls == 2);
+    CHECK(sup.multiPictures().at(vStream.streamId).video.width == 1920U);
+
+    // 4. BLK-02: releasing the last virtual display resets virtualFramesDelivered to 0ULL!
+    host.topology.setVirtualFramesDelivered(99ULL);
+    CHECK(host.topology.lastVirtualFramesDelivered == 99ULL);
+    sup.detachMultiStream(host, vStream.streamId);
+    CHECK(host.topology.lastVirtualFramesDelivered == 0ULL);
+
+    sup.detachMultiPictures(host);
+}
+
 } // namespace
 
 int main() {
-    testSatP02RestoreBeforeVirtualRelease();
-    testRes7InPlaceReconfigureRollback();
-    testMultiStreamPoolFanoutAndCursorRebindB10();
-    testGameStreamAndAutoVirtualSatP02Fallback();
-    if (g_failures != 0) {
-        std::cerr << g_failures << " failure(s)\n";
+    try {
+        testSatP02RestoreBeforeVirtualRelease();
+        testRes7InPlaceReconfigureRollback();
+        testMultiStreamPoolFanoutAndCursorRebindB10();
+        testGameStreamAndAutoVirtualSatP02Fallback();
+        testBlk02VirtualFramesResetAndBlk07ReconfigureGuards();
+        if (g_failures != 0) {
+            std::cerr << g_failures << " failure(s)\n";
+            return EXIT_FAILURE;
+        }
+        std::cout << "test_picture_pipeline_supervisor: all checks passed\n";
+        return EXIT_SUCCESS;
+    } catch (const std::exception& e) {
+        std::cerr << "Unhandled exception: " << e.what() << "\n";
+        return EXIT_FAILURE;
+    } catch (...) {
+        std::cerr << "Unhandled unknown exception\n";
         return EXIT_FAILURE;
     }
-    std::cout << "test_picture_pipeline_supervisor: all checks passed\n";
-    return EXIT_SUCCESS;
 }

@@ -60,9 +60,9 @@ class PicturePipelineSupervisor {
     void clearOrRebindMultiCursor(IPictureSupervisorHost& host, uint32_t departingStreamId);
     bool acquireOrReuseAutoVirtual(IPictureSupervisorHost& host,
                                    const PictureConvergenceSnapshot& snap,
-                                   const WantedVideoRuntime& w, VirtualDisplayHandle& outHandle,
-                                   std::string& outOsDisplayId);
-    void releaseAutoVirtualRef(IPictureSupervisorHost& host, const std::string& logicalSourceId);
+                                   const WantedVideoRuntime& w, const std::string& autoVirtualKey,
+                                   VirtualDisplayHandle& outHandle, std::string& outOsDisplayId);
+    void releaseAutoVirtualRef(IPictureSupervisorHost& host, const std::string& autoVirtualKey);
 
     std::map<uint32_t, AttachedMultiPicture> multiPictures_;
     std::map<std::string, AutoVirtualLease> autoVirtualLeases_;

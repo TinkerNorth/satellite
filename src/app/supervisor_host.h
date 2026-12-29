@@ -25,6 +25,7 @@
 #include "core/sys/timed_wake.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <optional>
@@ -46,6 +47,7 @@ template <typename Host, typename Fn> auto invokeOnPort(Host& host, Fn&& fn) {
     } else {
         std::optional<std::invoke_result_t<Fn>> result;
         host.runOnPort([&] { result.emplace(std::forward<Fn>(fn)()); });
+        if (!result.has_value()) { std::abort(); }
         return std::move(*result);
     }
 }

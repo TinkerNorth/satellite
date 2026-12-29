@@ -51,7 +51,7 @@ class WindowsDisplayTopologyPort final : public IDisplayTopologyPort {
 
     void setEmergencyRestoreCallback(std::function<void()> callback);
 
-    void setVirtualFramesDelivered(uint64_t frames) noexcept {
+    void setVirtualFramesDelivered(uint64_t frames) noexcept override {
         virtualFramesDelivered_.store(frames, std::memory_order_release);
     }
 

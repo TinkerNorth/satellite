@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <exception>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -440,14 +441,22 @@ void testPoolSelfCheckWithHeadlessTempVddErrR404() {
 } // namespace
 
 int main() {
-    testIdleHappyPath();
-    testSatP04NeverStopsActiveAudioOrLivePicture();
-    testFaultReportingCaptureAndPort();
-    testPoolSelfCheckWithHeadlessTempVddErrR404();
-    if (g_failures != 0) {
-        std::cerr << g_failures << " failure(s)\n";
+    try {
+        testIdleHappyPath();
+        testSatP04NeverStopsActiveAudioOrLivePicture();
+        testFaultReportingCaptureAndPort();
+        testPoolSelfCheckWithHeadlessTempVddErrR404();
+        if (g_failures != 0) {
+            std::cerr << g_failures << " failure(s)\n";
+            return EXIT_FAILURE;
+        }
+        std::cout << "test_screen_self_check_runner: all checks passed\n";
+        return EXIT_SUCCESS;
+    } catch (const std::exception& e) {
+        std::cerr << "Unhandled exception: " << e.what() << "\n";
+        return EXIT_FAILURE;
+    } catch (...) {
+        std::cerr << "Unhandled unknown exception\n";
         return EXIT_FAILURE;
     }
-    std::cout << "test_screen_self_check_runner: all checks passed\n";
-    return EXIT_SUCCESS;
 }

@@ -276,6 +276,8 @@ struct AttachedMultiPicture {
     bool blankAttempted = false;
     PictureLink* link = nullptr;
     ScreenClock::time_point startedAt{};
+    std::optional<VideoParams> rejectedReconfigureVideo;
+    std::optional<HdrMode> rejectedReconfigureHdrMode;
 };
 
 struct ActiveAudioSub {

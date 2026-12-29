@@ -288,14 +288,16 @@ void PicturePipelineSupervisor::convergeVirtualReleases(IPictureSupervisorHost& 
         if (leaseId == 0ULL) { continue; }
         invokeOnPort(host, [&] { vddPool->release(leaseId); });
     }
+    if (vddPool->activeDisplays().empty()) { host.topologyPort().setVirtualFramesDelivered(0ULL); }
 }
 
 bool PicturePipelineSupervisor::acquireOrReuseAutoVirtual(IPictureSupervisorHost& host,
                                                           const PictureConvergenceSnapshot& snap,
                                                           const WantedVideoRuntime& w,
+                                                          const std::string& autoVirtualKey,
                                                           VirtualDisplayHandle& outHandle,
                                                           std::string& outOsDisplayId) {
-    auto it = autoVirtualLeases_.find(w.displaySourceId);
+    auto it = autoVirtualLeases_.find(autoVirtualKey);
     if (it != autoVirtualLeases_.end()) {
         ++it->second.refCount;
         outHandle = it->second.handle;
@@ -314,15 +316,15 @@ bool PicturePipelineSupervisor::acquireOrReuseAutoVirtual(IPictureSupervisorHost
                  "Auto virtual display acquire failed for " + w.displaySourceId + ": " + err);
         return false;
     }
-    autoVirtualLeases_[w.displaySourceId] = AutoVirtualLease{handle, hinfo.displayId, 1U};
+    autoVirtualLeases_[autoVirtualKey] = AutoVirtualLease{handle, hinfo.displayId, 1U};
     outHandle = handle;
     outOsDisplayId = hinfo.displayId;
     return true;
 }
 
 void PicturePipelineSupervisor::releaseAutoVirtualRef(IPictureSupervisorHost& host,
-                                                      const std::string& logicalSourceId) {
-    auto it = autoVirtualLeases_.find(logicalSourceId);
+                                                      const std::string& autoVirtualKey) {
+    auto it = autoVirtualLeases_.find(autoVirtualKey);
     if (it == autoVirtualLeases_.end()) { return; }
     if (it->second.refCount > 1U) {
         --it->second.refCount;
@@ -345,6 +347,7 @@ void PicturePipelineSupervisor::releaseAutoVirtualRef(IPictureSupervisorHost& ho
         host.onPhysicalDisplaysRestored(host.topologyPort().physicalMonitorsBlanked());
     }
     invokeOnPort(host, [&] { vddPool->release(handle); });
+    if (lastVirtual) { host.topologyPort().setVirtualFramesDelivered(0ULL); }
 }
 
 void PicturePipelineSupervisor::clearOrRebindMultiCursor(IPictureSupervisorHost& host,
@@ -461,48 +464,65 @@ void PicturePipelineSupervisor::convergePoolPictures(IPictureSupervisorHost& hos
         const SendLimits limits = limitsForWanted(w, snap.maxReferenceDistance);
         const uint64_t nextBps = initialBpsForWanted(w, limits);
         if (w.video != att.video || w.hdrMode != att.hdrMode) {
-            // Item 9: in-place reconfigure() preserving mounted VDD & D3D11 hub + RES-7 rollback!
-            if (auto leaseIt = autoVirtualLeases_.find(att.hubSourceId);
-                leaseIt != autoVirtualLeases_.end() && leaseIt->second.refCount == 1U &&
-                host.virtualDisplayPool() != nullptr) {
-                VirtualDisplayHandleInfo updatedInfo{};
-                std::string modeErr;
-                const auto nextVspec = buildAutoVirtualAcquireSpec(snap, w);
-                (void)invokeOnPort(host, [&] {
-                    return host.virtualDisplayPool()->updateMode(leaseIt->second.handle, nextVspec,
-                                                                 updatedInfo, modeErr);
-                });
-            }
-            EncodeProfileKey nextKey;
-            nextKey.displaySourceKey = displayKeyFromId(att.hubSourceId);
-            nextKey.codec = w.video.codec;
-            nextKey.width = w.video.width;
-            nextKey.height = w.video.height;
-            nextKey.fps = w.video.fps;
-            nextKey.hdr10 = w.video.hdr10;
-            nextKey.chroma = w.video.chroma;
-            nextKey.bitrateBucketMbps = quantizeBitrateBucketMbps(nextBps);
-            std::string reconfErr;
-            const PipelineReconfigureResult r = invokeOnPort(host, [&] {
-                return pool.reconfigureStream(sid, nextKey, w.video, nextBps, limits.maxFrameBytes,
-                                              w.hdrMode, reconfErr);
-            });
-            if (r == PipelineReconfigureResult::Applied) {
-                att.video = w.video;
-                att.hdrMode = w.hdrMode;
-                att.capBps = userCapBpsFor(w.quickSettings.maxBitrateKbps);
-                if (att.isExternal) {
-                    (void)host.tryActivateExternalPicture(
-                        w.externalGen, /*inPlaceReconfigure=*/true, w.externalBitrateBps,
-                        w.video.fps, STREAM_MAX_FRAME_BYTES);
+            const bool alreadyRejected = att.rejectedReconfigureVideo.has_value() &&
+                                         *att.rejectedReconfigureVideo == w.video &&
+                                         att.rejectedReconfigureHdrMode.has_value() &&
+                                         *att.rejectedReconfigureHdrMode == w.hdrMode;
+            if (!alreadyRejected) {
+                // Item 9: in-place reconfigure() preserving mounted VDD & D3D11 hub + RES-7
+                // rollback!
+                if (auto leaseIt = autoVirtualLeases_.find(att.hubSourceId);
+                    leaseIt != autoVirtualLeases_.end() && leaseIt->second.refCount == 1U &&
+                    host.virtualDisplayPool() != nullptr) {
+                    VirtualDisplayHandleInfo updatedInfo{};
+                    std::string modeErr;
+                    const auto nextVspec = buildAutoVirtualAcquireSpec(snap, w);
+                    const bool modeUpdated = invokeOnPort(host, [&] {
+                        return host.virtualDisplayPool()->updateMode(
+                            leaseIt->second.handle, nextVspec, updatedInfo, modeErr);
+                    });
+                    if (!modeUpdated) {
+                        host.log(LogLevel::WARN,
+                                 "Virtual display mode update requires re-acquire: " + modeErr);
+                        toDetach.push_back(sid);
+                        continue;
+                    }
                 }
-            } else if (r == PipelineReconfigureResult::RolledBack) {
-                host.log(LogLevel::WARN,
-                         "In-place pool reconfigure failed; rolled back cleanly: " + reconfErr);
-            } else {
-                toDetach.push_back(sid);
+                EncodeProfileKey nextKey;
+                nextKey.displaySourceKey = displayKeyFromId(att.hubSourceId);
+                nextKey.codec = w.video.codec;
+                nextKey.width = w.video.width;
+                nextKey.height = w.video.height;
+                nextKey.fps = w.video.fps;
+                nextKey.hdr10 = w.video.hdr10;
+                nextKey.chroma = w.video.chroma;
+                nextKey.bitrateBucketMbps = quantizeBitrateBucketMbps(nextBps);
+                std::string reconfErr;
+                const PipelineReconfigureResult r = invokeOnPort(host, [&] {
+                    return pool.reconfigureStream(sid, nextKey, w.video, nextBps,
+                                                  limits.maxFrameBytes, w.hdrMode, reconfErr);
+                });
+                if (r == PipelineReconfigureResult::Applied) {
+                    att.video = w.video;
+                    att.hdrMode = w.hdrMode;
+                    att.rejectedReconfigureVideo.reset();
+                    att.rejectedReconfigureHdrMode.reset();
+                    att.capBps = userCapBpsFor(w.quickSettings.maxBitrateKbps);
+                    if (att.isExternal) {
+                        (void)host.tryActivateExternalPicture(
+                            w.externalGen, /*inPlaceReconfigure=*/true, w.externalBitrateBps,
+                            w.video.fps, STREAM_MAX_FRAME_BYTES);
+                    }
+                } else if (r == PipelineReconfigureResult::RolledBack) {
+                    att.rejectedReconfigureVideo = w.video;
+                    att.rejectedReconfigureHdrMode = w.hdrMode;
+                    host.log(LogLevel::WARN,
+                             "In-place pool reconfigure failed; rolled back cleanly: " + reconfErr);
+                } else {
+                    toDetach.push_back(sid);
+                }
+                continue;
             }
-            continue;
         }
         const uint64_t capBps = userCapBpsFor(w.quickSettings.maxBitrateKbps);
         if (capBps != att.capBps) {
@@ -541,7 +561,10 @@ void PicturePipelineSupervisor::convergePoolPictures(IPictureSupervisorHost& hos
                    isVirtualDisplayStrategy(w.effectiveDisplayStrategy) &&
                    host.virtualDisplayPool() != nullptr) {
             VirtualDisplayHandle autoHandle = INVALID_VIRTUAL_DISPLAY_HANDLE;
-            if (acquireOrReuseAutoVirtual(host, snap, w, autoHandle, osVirtualDisplayId)) {
+            const std::string autoVirtualKey = "auto-virtual:" + w.displaySourceId;
+            if (acquireOrReuseAutoVirtual(host, snap, w, autoVirtualKey, autoHandle,
+                                          osVirtualDisplayId)) {
+                hubSpec.sourceId = autoVirtualKey;
                 hubSpec.kind = DisplaySourceKind::Virtual;
                 hubSpec.virtualLeaseId = autoHandle;
                 hubSpec.captureDisplayId = osVirtualDisplayId;
@@ -604,7 +627,7 @@ void PicturePipelineSupervisor::convergePoolPictures(IPictureSupervisorHost& hos
                                      hubSpec.sourceId, osVirtualDisplayId, w.video, w.hdrMode,
                                      w.effectiveDisplayStrategy, w.externalGen,
                                      userCapBpsFor(w.quickSettings.maxBitrateKbps), false, link,
-                                     ScreenClock::now()});
+                                     ScreenClock::now(), std::nullopt, std::nullopt});
             if (!w.isCast && !w.isExternal && w.video.cursorChannel) {
                 if (ScreenLane* cursorLane = host.findNativeLane(sid)) {
                     host.cursorFanout().setTarget(cursorLane, host.senderWake());
