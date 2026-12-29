@@ -201,6 +201,7 @@ bool WinDisplayCaptureHub::start(const DisplayCaptureHubStart& spec, std::string
     directConsumer_ = nullptr;
     directOrderEvent_ = nullptr;
     publishedDirectConsumer_.store(nullptr, std::memory_order_release);
+    if (!replayCursorShape_) { replayCursorShape_ = std::make_unique<CursorShapeCopy>(); }
     clearDirectCachedFrame();
     captureFailed_.store(false, std::memory_order_release);
     captureErrorCode_.store(0, std::memory_order_release);
@@ -408,6 +409,7 @@ void WinDisplayCaptureHub::cleanupOnThread() noexcept {
     running_.store(false, std::memory_order_release);
 
     clearDirectCachedFrame();
+    replayCursorShape_.reset();
     releaseSharedRing();
     if (source_) source_->shutdown();
     virtualRing_ = nullptr;
@@ -752,17 +754,17 @@ bool WinDisplayCaptureHub::replayCachedFrameToDirect() noexcept {
     }
     if (!haveReplay) return true;
 
-    CursorShapeCopy shapeCopy;
     bool hasShape = false;
-    if (cursorShapeRing_ && cursorShapeRing_->latestGeneration() > 0ULL) {
+    if (replayCursorShape_ && cursorShapeRing_ && cursorShapeRing_->latestGeneration() > 0ULL) {
         uint64_t zeroGen = 0ULL;
-        hasShape = cursorShapeRing_->copyIfNewer(zeroGen, shapeCopy);
+        hasShape = cursorShapeRing_->copyIfNewer(zeroGen, *replayCursorShape_);
     }
     return directConsumer_->onDirectFrame(
         replayTex, replayMeta, /*freshPicture=*/true, replayCursor, hasShape,
-        hasShape ? static_cast<CursorShapeKind>(shapeCopy.kind) : CursorShapeKind::None,
-        hasShape ? shapeCopy.width : 0U, hasShape ? shapeCopy.height : 0U,
-        hasShape ? shapeCopy.pitch : 0U, hasShape ? shapeCopy.span() : std::span<const uint8_t>{});
+        hasShape ? static_cast<CursorShapeKind>(replayCursorShape_->kind) : CursorShapeKind::None,
+        hasShape ? replayCursorShape_->width : 0U, hasShape ? replayCursorShape_->height : 0U,
+        hasShape ? replayCursorShape_->pitch : 0U,
+        hasShape ? replayCursorShape_->span() : std::span<const uint8_t>{});
 }
 
 bool WinDisplayCaptureHub::tryBindDirectSingleConsumer(IDirectFrameConsumer* consumer,

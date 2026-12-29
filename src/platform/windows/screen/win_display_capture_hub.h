@@ -228,8 +228,10 @@ class WinDisplayCaptureHub final : public IDisplayCaptureHub {
     std::array<std::atomic<HANDLE>, MAX_CAPTURE_CONSUMERS> consumerEvents_{};
     mutable PassCount consumerWakePass_{};
 
-    // Pre-allocated 4-slot multi-reader cursor shape ring (0 locks, 0 hot-path allocs).
+    // Pre-allocated 4-slot multi-reader cursor shape ring + replay scratch buffer
+    // (0 locks, 0 hot-path allocs, avoids 256 KiB stack frame on captureThread_).
     std::unique_ptr<CursorShapeRing> cursorShapeRing_{std::make_unique<CursorShapeRing>()};
+    std::unique_ptr<CursorShapeCopy> replayCursorShape_;
     std::atomic<uint8_t> cursorVisible_{0U};
     std::atomic<uint8_t> cursorKind_{static_cast<uint8_t>(CursorShapeKind::None)};
     std::atomic<int32_t> cursorX_{0};

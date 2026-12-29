@@ -63,7 +63,7 @@ class LinuxDisplayTopologyPort final : public IDisplayTopologyPort {
     }
 
     // Tracks virtual display composed frame count for Layer-1 blanking safety.
-    void setVirtualFramesDelivered(uint64_t frames) noexcept {
+    void setVirtualFramesDelivered(uint64_t frames) noexcept override {
         virtualFramesDelivered_.store(frames, std::memory_order_release);
     }
 

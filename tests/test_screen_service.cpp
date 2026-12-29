@@ -1497,7 +1497,14 @@ void testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays() {
 
         VirtualDisplayDriverInfo probeDriver() override {
             VirtualDisplayDriverInfo info;
-            info.id = VirtualDisplayDriverId::Satellite;
+            const HostPlatform plat = currentHostPlatform();
+            if (plat == HostPlatform::Linux) {
+                info.id = VirtualDisplayDriverId::KWin;
+            } else if (plat == HostPlatform::MacOS) {
+                info.id = VirtualDisplayDriverId::CgVirtualDisplay;
+            } else {
+                info.id = VirtualDisplayDriverId::Satellite;
+            }
             info.installed = true;
             info.version = "1.2.0";
             info.bundledVersion = "1.2.0";
@@ -1992,7 +1999,14 @@ void testBlk02PhysicalBlankingPropagatesVirtualFramesDelivered() {
       public:
         VirtualDisplayDriverInfo probeDriver() override {
             VirtualDisplayDriverInfo info;
-            info.id = VirtualDisplayDriverId::Satellite;
+            const HostPlatform plat = currentHostPlatform();
+            if (plat == HostPlatform::Linux) {
+                info.id = VirtualDisplayDriverId::KWin;
+            } else if (plat == HostPlatform::MacOS) {
+                info.id = VirtualDisplayDriverId::CgVirtualDisplay;
+            } else {
+                info.id = VirtualDisplayDriverId::Satellite;
+            }
             info.installed = true;
             info.version = "1.2.0";
             info.bundledVersion = "1.2.0";
