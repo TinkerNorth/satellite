@@ -26,13 +26,14 @@ inline bool asciiEqualCi(std::string_view a, std::string_view b) noexcept {
 }
 
 inline bool asciiStartsWithCi(std::string_view text, std::string_view prefix) noexcept {
-    return text.size() >= prefix.size() && asciiEqualCi(text.substr(0, prefix.size()), prefix);
+    return text.size() >= prefix.size() &&
+           asciiEqualCi(std::string_view(text.data(), prefix.size()), prefix);
 }
 
 inline bool asciiContainsCi(std::string_view haystack, std::string_view needle) noexcept {
     if (needle.empty() || needle.size() > haystack.size()) return false;
     for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
-        if (asciiEqualCi(haystack.substr(i, needle.size()), needle)) return true;
+        if (asciiEqualCi(std::string_view(haystack.data() + i, needle.size()), needle)) return true;
     }
     return false;
 }

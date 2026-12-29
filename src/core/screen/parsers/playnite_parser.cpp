@@ -18,7 +18,7 @@ using namespace parsers;
 
 std::optional<std::string> parsePlayniteConfigDatabasePath(std::string_view configJsonText) {
     Json root;
-    if (!jsonParse(std::string(configJsonText), root) || !root.is_object()) return std::nullopt;
+    if (!jsonParse(configJsonText, root) || !root.is_object()) return std::nullopt;
     std::string dbPath = jsonStr(root, "DatabasePath");
     if (dbPath.empty() || isRemoteUrl(dbPath)) return std::nullopt;
     return dbPath;
@@ -152,7 +152,7 @@ parsePlayniteLiteDbNamedRefs(std::span<const uint8_t> dbBytes) {
 
 std::optional<DiscoveredLauncherGame> parsePlayniteGameJson(std::string_view jsonText) {
     Json obj;
-    if (!jsonParse(std::string(jsonText), obj) || !obj.is_object()) return std::nullopt;
+    if (!jsonParse(jsonText, obj) || !obj.is_object()) return std::nullopt;
     if (!jsonBool(obj, "IsInstalled", false) || jsonBool(obj, "Hidden", false)) return std::nullopt;
     const std::string id = jsonStr(obj, "Id");
     const std::string name = jsonStr(obj, "Name");

@@ -54,7 +54,7 @@ std::wstring sanitizeXmlText(const std::wstring& s) {
     std::wstring out;
     out.reserve(s.size());
     for (const wchar_t c : s) {
-        const unsigned u = static_cast<unsigned>(c);
+        const auto u = static_cast<unsigned>(c);
         if ((u < 0x20U && c != L'\t' && c != L'\n' && c != L'\r') || u == 0xFFFEU || u == 0xFFFFU) {
             continue;
         }

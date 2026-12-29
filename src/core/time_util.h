@@ -37,8 +37,9 @@ inline std::optional<int64_t> parseIso8601UtcEpoch(std::string_view text,
     };
     if (text.size() < 10U || text[4] != '-' || text[7] != '-') return std::nullopt;
     unsigned y = 0, mo = 0, d = 0;
-    if (!parseFixed(text.substr(0, 4), y) || !parseFixed(text.substr(5, 2), mo) ||
-        !parseFixed(text.substr(8, 2), d)) {
+    if (!parseFixed(std::string_view(text.data(), 4U), y) ||
+        !parseFixed(std::string_view(text.data() + 5U, 2U), mo) ||
+        !parseFixed(std::string_view(text.data() + 8U, 2U), d)) {
         return std::nullopt;
     }
     const auto days = civilDaysFromUtc(static_cast<int>(y), mo, d);
@@ -49,8 +50,10 @@ inline std::optional<int64_t> parseIso8601UtcEpoch(std::string_view text,
                          text[13] == ':' && text[16] == ':';
     if (requireTime && (!hasTime || text[10] != 'T')) return std::nullopt;
     if (hasTime) {
-        if (!parseFixed(text.substr(11, 2), h) || !parseFixed(text.substr(14, 2), mi) ||
-            !parseFixed(text.substr(17, 2), se) || h >= 24U || mi >= 60U || se > 60U) {
+        if (!parseFixed(std::string_view(text.data() + 11U, 2U), h) ||
+            !parseFixed(std::string_view(text.data() + 14U, 2U), mi) ||
+            !parseFixed(std::string_view(text.data() + 17U, 2U), se) || h >= 24U || mi >= 60U ||
+            se > 60U) {
             if (requireTime) return std::nullopt;
             h = mi = se = 0;
         }

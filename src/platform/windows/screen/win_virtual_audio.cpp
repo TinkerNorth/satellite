@@ -142,7 +142,7 @@ std::string serializeAudioStateJournal(const AudioStateJournal& journal) {
 bool parseAudioStateJournal(std::string_view jsonText, AudioStateJournal& out) {
     out = {};
     satellite::Json j;
-    if (!satellite::jsonParse(std::string(jsonText), j) || !j.is_object()) return false;
+    if (!satellite::jsonParse(jsonText, j) || !j.is_object()) return false;
     out.version = j.value("version", 1U);
     out.active = j.value("active", false);
     out.ownerPid = j.value("ownerPid", 0ULL);
@@ -333,7 +333,7 @@ bool WinVirtualAudioManager::readJournal(AudioStateJournal& out, const std::wstr
     const ScopedAudioJournalLock lock;
     out = {};
     const std::wstring path = pathOverride.empty() ? journalPath() : pathOverride;
-    constexpr size_t MAX_AUDIO_JOURNAL_BYTES = 64U * 1024U;
+    constexpr size_t MAX_AUDIO_JOURNAL_BYTES = size_t{64} * 1024U;
     std::string raw;
     if (!readFileBytes(std::filesystem::path(path), raw, MAX_AUDIO_JOURNAL_BYTES) || raw.empty()) {
         return false;

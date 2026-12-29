@@ -149,7 +149,7 @@ std::string unquoteYamlScalar(std::string_view raw) {
 std::vector<DiscoveredLauncherGame> parseLutrisGamesJson(std::string_view jsonText) {
     std::vector<DiscoveredLauncherGame> out;
     Json root;
-    if (!jsonParse(std::string(jsonText), root) || !root.is_array()) return out;
+    if (!jsonParse(jsonText, root) || !root.is_array()) return out;
     for (const Json& item : root) {
         if (!item.is_object()) continue;
         if (item.contains("installed") && !jsonBool(item, "installed", true)) continue;
@@ -246,7 +246,7 @@ std::string EpicManifestItem::launchUri() const {
 
 std::optional<EpicManifestItem> parseEpicManifestItem(std::string_view jsonText) {
     Json obj;
-    if (!jsonParse(std::string(jsonText), obj) || !obj.is_object()) return std::nullopt;
+    if (!jsonParse(jsonText, obj) || !obj.is_object()) return std::nullopt;
     if (jsonBool(obj, "bIsIncompleteInstall", false)) return std::nullopt;
 
     const std::string appName = jsonStr(obj, "AppName");
@@ -282,7 +282,7 @@ std::optional<EpicManifestItem> parseEpicManifestItem(std::string_view jsonText)
 
 std::optional<GogGameInfo> parseGogGameInfo(std::string_view jsonText) {
     Json obj;
-    if (!jsonParse(std::string(jsonText), obj) || !obj.is_object()) return std::nullopt;
+    if (!jsonParse(jsonText, obj) || !obj.is_object()) return std::nullopt;
     const std::string gameId = jsonStr(obj, "gameId");
     const std::string name = jsonStr(obj, "name");
     if (gameId.empty() || name.empty()) return std::nullopt;

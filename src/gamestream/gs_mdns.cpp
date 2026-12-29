@@ -60,7 +60,7 @@ size_t encodeNvStreamGoodbye(uint8_t* out, size_t outCap, const NvStreamMdnsInpu
 
 GameStreamMdnsAdvertiser::~GameStreamMdnsAdvertiser() { stop(); }
 
-bool GameStreamMdnsAdvertiser::start(std::string instanceName, std::string hostLabel,
+bool GameStreamMdnsAdvertiser::start(const std::string& instanceName, const std::string& hostLabel,
                                      uint16_t httpPort, std::array<uint8_t, 4> ipv4, bool hasIpv4) {
     mdns::ExtraService svc;
     svc.serviceType = MDNS_SERVICE_TYPE;

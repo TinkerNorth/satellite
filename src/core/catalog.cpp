@@ -50,7 +50,7 @@ bool parseQValue(std::string_view raw, double& out) {
     int whole = 0;
     const auto [ip, iec] = std::from_chars(intPart.data(), intPart.data() + intPart.size(), whole);
     if (iec != std::errc{} || ip != intPart.data() + intPart.size()) return false;
-    double val = static_cast<double>(whole);
+    auto val = static_cast<double>(whole);
     if (dot != std::string_view::npos) {
         const std::string_view fracPart = raw.substr(dot + 1);
         double scale = 0.1;

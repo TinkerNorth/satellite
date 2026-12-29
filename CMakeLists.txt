@@ -3441,6 +3441,7 @@ if(SATELLITE_FUZZ AND TARGET satellite)
         # The standalone driver's main runs under the tests' watch.
         target_link_libraries(${cast_fuzz} PRIVATE satellite_test_watch OpenSSL::Crypto)
     endforeach()
+    satellite_link_sodium(fuzz_cast_auth)
 endif()
 
 # Parallel ctest scheduling metadata: tests that touch OS-global state, run

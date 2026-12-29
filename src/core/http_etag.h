@@ -22,7 +22,7 @@ inline bool ifNoneMatchMatches(std::string_view header, std::string_view etag) n
             }
             ++end;
         }
-        std::string_view tag = header.substr(pos, end - pos);
+        std::string_view tag(header.data() + pos, end - pos);
         pos = (end < header.size()) ? (end + 1U) : header.size();
         while (!tag.empty() && (tag.front() == ' ' || tag.front() == '\t')) tag.remove_prefix(1U);
         while (!tag.empty() && (tag.back() == ' ' || tag.back() == '\t')) tag.remove_suffix(1U);

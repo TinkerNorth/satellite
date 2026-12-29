@@ -110,7 +110,7 @@ bool WindowsDisplayTopologyPort::atomicWriteFile(const std::wstring& path,
 }
 
 bool WindowsDisplayTopologyPort::readFileToString(const std::wstring& path, std::string& outData) {
-    constexpr size_t MAX_TOPOLOGY_JOURNAL_BYTES = 4U * 1024U * 1024U;
+    constexpr size_t MAX_TOPOLOGY_JOURNAL_BYTES = size_t{4} * 1024U * 1024U;
     return readFileBytes(std::filesystem::path(path), outData, MAX_TOPOLOGY_JOURNAL_BYTES) &&
            !outData.empty();
 }

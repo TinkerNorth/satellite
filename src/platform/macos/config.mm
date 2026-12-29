@@ -68,7 +68,7 @@ static std::string buildLaunchAgentPlistXml(const std::string& exe) {
                                                       options:0
                                                         error:&error];
         if (data == nil || error != nil) return {};
-        return std::string(static_cast<const char*>(data.bytes), data.length);
+        return {static_cast<const char*>(data.bytes), data.length};
     }
 }
 

@@ -74,7 +74,7 @@ inline std::optional<uint8_t> hexDecodeByte(std::string_view twoChars) noexcept 
 inline bool hexDecode(std::string_view hex, std::span<uint8_t> out) noexcept {
     if (hex.size() != out.size() * 2U) return false;
     for (size_t i = 0; i < out.size(); ++i) {
-        const auto byte = hexDecodeByte(hex.substr(i * 2U, 2U));
+        const auto byte = hexDecodeByte(std::string_view(hex.data() + i * 2U, 2U));
         if (!byte) return false;
         out[i] = *byte;
     }

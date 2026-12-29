@@ -48,7 +48,7 @@ class GameStreamMdnsAdvertiser {
     GameStreamMdnsAdvertiser(const GameStreamMdnsAdvertiser&) = delete;
     GameStreamMdnsAdvertiser& operator=(const GameStreamMdnsAdvertiser&) = delete;
 
-    bool start(std::string instanceName, std::string hostLabel, uint16_t httpPort,
+    bool start(const std::string& instanceName, const std::string& hostLabel, uint16_t httpPort,
                std::array<uint8_t, 4> ipv4, bool hasIpv4);
     void stop();
     bool isRunning() const noexcept { return running_.load(std::memory_order_acquire); }

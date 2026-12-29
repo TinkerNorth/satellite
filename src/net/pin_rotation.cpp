@@ -387,9 +387,10 @@ std::string buildQrPairingUri(const std::string& hostIp, int port,
             if (unreserved) {
                 out.push_back(static_cast<char>(c));
             } else {
+                const unsigned u = c;
                 out.push_back('%');
-                out.push_back(HEX[c >> 4]);
-                out.push_back(HEX[c & 0x0FU]);
+                out.push_back(HEX[u >> 4U]);
+                out.push_back(HEX[u & 0x0FU]);
             }
         }
         return out;
