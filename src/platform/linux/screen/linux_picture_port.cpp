@@ -4,7 +4,7 @@
 #include "core/screen/display_strategy_policy.h"
 #include "core/screen/vdisplay_mode_policy.h"
 #include "core/tracked_mutex.h"
-#include "net/hot_thread_priority.h"
+#include "core/sys/hot_thread_priority.h"
 #include "platform/linux/screen/nvenc_linux_encoder.h"
 #include "platform/linux/screen/openh264_linux_encoder.h"
 #include "platform/linux/screen/vaapi_encoder.h"

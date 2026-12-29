@@ -210,6 +210,7 @@ set(SATELLITE_SCREEN_LANE_SOURCES
 # SATELLITE_SCREEN_LANE_SOURCES without satellite_test_shared link cleanly).
 set(SATELLITE_CAST_MEDIA_SOURCES
     src/core/cast/cast_feedback.cpp
+    src/core/cast/cast_meta_channel.cpp
     src/core/cast/ice_lite.cpp
     src/core/cast/rtcp_wire.cpp
     src/core/cast/rtp_packetizer.cpp
@@ -223,6 +224,7 @@ set(SATELLITE_CAST_MEDIA_SOURCES
 # Currently-shared infrastructure (to be ported to POSIX in Stage 3).
 set(SATELLITE_NET_SOURCES
     src/net/receiver.cpp
+    src/net/receiver_control.cpp
     src/net/receive_wake.cpp
     src/net/datagram_receiver.cpp
     src/net/inner_dispatch.cpp
@@ -336,6 +338,33 @@ function(satellite_link_win_picture name)
     endif()
 endfunction()
 
+if(WIN32)
+    set(SATELLITE_PLATFORM_SYS_SOURCES
+        src/platform/windows/hot_thread_priority.cpp
+        src/platform/windows/timed_semaphore.cpp
+    )
+elseif(APPLE)
+    set(SATELLITE_PLATFORM_SYS_SOURCES
+        src/platform/macos/hot_thread_priority.cpp
+        src/platform/macos/timed_semaphore.cpp
+    )
+else()
+    set(SATELLITE_PLATFORM_SYS_SOURCES
+        src/platform/linux/hot_thread_priority.cpp
+        src/platform/linux/timed_semaphore.cpp
+    )
+endif()
+
+add_library(satellite_platform_sys STATIC ${SATELLITE_PLATFORM_SYS_SOURCES})
+target_include_directories(satellite_platform_sys PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+if(WIN32)
+    target_compile_definitions(satellite_platform_sys PRIVATE _WIN32_WINNT=0x0A00)
+    target_link_libraries(satellite_platform_sys PUBLIC avrt)
+elseif(NOT APPLE)
+    find_package(Threads REQUIRED)
+    target_link_libraries(satellite_platform_sys PUBLIC Threads::Threads)
+endif()
+
 # Windows-only infrastructure.
 set(SATELLITE_WIN_SOURCES
     src/platform/windows/audio_default_guard.cpp
@@ -367,6 +396,7 @@ set(SATELLITE_WIN_SOURCES
     src/platform/windows/screen/wasapi_sound.cpp
     src/platform/windows/screen/win_apps_port.cpp
     src/platform/windows/screen/win_keep_awake.cpp
+    src/platform/windows/screen/win_screen_host.cpp
     ${SATELLITE_WIN_PICTURE_SOURCES}
 )
 
@@ -1162,6 +1192,7 @@ endif()
 # test executables stay non-LTO for fast, debuggable builds. MSVC maps this to
 # /GL + /LTCG (which also strengthens /guard:cf); GCC/Clang to -flto.
 if(TARGET satellite)
+    target_link_libraries(satellite PRIVATE satellite_platform_sys)
     target_compile_definitions(satellite PRIVATE
         SATELLITE_VERSION_RESOLVED="${SATELLITE_VERSION_DISPLAY}")
 
@@ -1505,7 +1536,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     satellite_use_platform_headers(satellite_test_shared)
     satellite_link_opus(satellite_test_shared PUBLIC)
     satellite_link_sodium(satellite_test_shared PUBLIC)
-    target_link_libraries(satellite_test_shared PUBLIC Threads::Threads)
+    target_link_libraries(satellite_test_shared PUBLIC satellite_platform_sys Threads::Threads)
     if(WIN32)
         target_link_libraries(satellite_test_shared PUBLIC ws2_32 avrt winmm)
     endif()
@@ -1572,6 +1603,7 @@ elseif(WIN32)
         src/platform/windows/screen/wasapi_sound.cpp
         src/platform/windows/screen/win_apps_port.cpp
         src/platform/windows/screen/win_keep_awake.cpp
+        src/platform/windows/screen/win_screen_host.cpp
     )
     target_include_directories(satellite_test_win_screen PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     satellite_use_platform_headers(satellite_test_win_screen)
@@ -1954,6 +1986,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(test_idle_wakeups
         tests/test_idle_wakeups.cpp
         src/net/receiver.cpp
+        src/net/receiver_control.cpp
         src/net/datagram_receiver.cpp
         src/net/discovery.cpp
     )
@@ -2050,6 +2083,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         satellite_link_sodium(satellite_test_lockstats_shared PUBLIC)
         satellite_link_opus(satellite_test_lockstats_shared PUBLIC)
         target_link_libraries(satellite_test_lockstats_shared PUBLIC
+            satellite_platform_sys
             OpenSSL::SSL
             OpenSSL::Crypto
             Threads::Threads
@@ -2198,7 +2232,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     satellite_link_sodium(test_lock_laws)
     satellite_link_opus(test_lock_laws)
     find_package(Threads REQUIRED)
-    target_link_libraries(test_lock_laws PRIVATE Threads::Threads)
+    target_link_libraries(test_lock_laws PRIVATE satellite_platform_sys Threads::Threads)
     add_test(NAME lock_laws COMMAND test_lock_laws)
 endif()
 
@@ -3137,7 +3171,7 @@ if(SATELLITE_VERSION_DISPLAY MATCHES "-dev$")
     )
     if(WIN32)
         target_compile_definitions(screen_viewer PRIVATE _WIN32_WINNT=0x0A00)
-        target_link_libraries(screen_viewer PRIVATE ws2_32 crypt32)
+        target_link_libraries(screen_viewer PRIVATE ws2_32 crypt32 avrt)
     elseif(APPLE)
         target_link_libraries(screen_viewer PRIVATE
             "-framework CoreFoundation"
@@ -3147,6 +3181,7 @@ if(SATELLITE_VERSION_DISPLAY MATCHES "-dev$")
     satellite_test_warnings(screen_viewer)
     satellite_link_sodium(screen_viewer)
     target_link_libraries(screen_viewer PRIVATE
+        satellite_platform_sys
         OpenSSL::SSL
         OpenSSL::Crypto
         Threads::Threads
@@ -3178,6 +3213,7 @@ if(TARGET satellite)
         src/net/cast_visit.cpp
         src/net/dtls_transport.cpp
         src/net/mdns_records.cpp
+        src/net/screen_crypto_adapter.cpp
         src/net/socket_wait.cpp
         src/adapters/cast/cast_control.cpp
     )
@@ -3360,6 +3396,7 @@ if(TARGET satellite)
         src/gamestream/gs_host.cpp
     )
     add_library(satellite_gamestream STATIC ${SATELLITE_GAMESTREAM_SOURCES})
+    target_link_libraries(satellite_gamestream PUBLIC satellite_platform_sys)
     target_include_directories(satellite_gamestream PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_compile_definitions(satellite_gamestream PRIVATE
         CPPHTTPLIB_NO_EXCEPTIONS

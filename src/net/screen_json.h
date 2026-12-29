@@ -4,8 +4,8 @@
 // operator's table).
 #pragma once
 
-#include "app/screen_service.h"
 #include "core/json.h"
+#include "core/screen/screen_api.h"
 
 #include <string>
 
@@ -20,8 +20,7 @@ bool parsePatchStreamRequest(const Json& body, PatchStreamRequest& out);
 
 // `desktopName` is the reader's word for the PC as it is.
 JsonOut screenStateJson(const ScreenDocument& document, const std::string& desktopName);
-JsonOut screenLibraryJson(const ScreenService::LibraryDocument& library,
-                          const std::string& desktopName);
+JsonOut screenLibraryJson(const LibraryDocument& library, const std::string& desktopName);
 JsonOut castTargetsJson(const CastSearch& search);
 JsonOut streamEntryJson(const StreamEntry& entry, bool includeOwnerName);
 JsonOut streamsRosterJson(const DomainMultiStreamView& view, bool adminView);
@@ -34,6 +33,6 @@ JsonOut displaysResponseJson(const StreamRegistrySnapshot& snap,
 JsonOut screenOverviewJson(const ScreenOverview& overview);
 JsonOut screenCheckJson(const ScreenCheck& check);
 // The numbers alone, no device and no app: this goes into the diagnostics file.
-JsonOut screenDebugJson(ScreenService& screen);
+JsonOut screenDebugJson(IScreenServiceApi& screen);
 
 } // namespace satellite::screen

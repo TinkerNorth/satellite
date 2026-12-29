@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 // The CPU's fastest form of the parity kernel (core/screen/gf256.h defines what
-// it computes and holds the portable form).
+// it computes and holds the portable form). Implementation lives in
+// src/adapters/screen/gf_kernel.cpp.
 #pragma once
 
 #include "core/screen/gf256.h"

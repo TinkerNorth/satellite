@@ -4,7 +4,7 @@
 // every decoded frame is compared with the one that was sent.
 #include "screen_viewer_model.h"
 
-#include "adapters/screen/gf_kernel.h"
+#include "core/screen/gf_kernel.h"
 #include "core/screen/frame_parity.h"
 #include "core/screen/frame_schedule.h"
 #include "core/screen/send_controller.h"

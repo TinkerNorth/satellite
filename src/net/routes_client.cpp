@@ -17,7 +17,7 @@
 #include "session_crypto.h"
 #include "status_json.h"
 #include "app/app_state.h"
-#include "app/screen_service.h"
+#include "core/screen/screen_api.h"
 #include "core/catalog.h"
 #include "core/connection_diagnostics.h"
 #include "core/controller_db.h"
@@ -29,7 +29,8 @@
 #include "core/session_service.h"
 #include "core/tracked_mutex.h"
 #include "core/version.h"
-#include "app/wire_stats.h"
+#include "core/platform_info.h"
+#include "core/wire_stats.h"
 
 #include <sodium.h>
 
@@ -777,15 +778,7 @@ static void hostSleepRoute(const RouteServices& services, const Request& req, Re
 #endif
 }
 
-static const char* platformSlug() {
-#if defined(_WIN32)
-    return "windows";
-#elif defined(__APPLE__)
-    return "macos";
-#else
-    return "linux";
-#endif
-}
+static const char* platformSlug() { return satellite::hostPlatformSlug(); }
 
 static satellite::ConnectionController
 connectionController(const SessionService::ConnectionSnapshot::CtrlInfo& c) {
@@ -1033,8 +1026,9 @@ static std::string desktopNameFor(const Request& req) {
     return satellite::catalogString(langJson, enJson, "catalog.app.desktop.name");
 }
 
-static void replyScreenState(satellite::screen::ScreenService& screen, const std::string& deviceId,
-                             DeviceRole role, const Request& req, Response& res) {
+static void replyScreenState(satellite::screen::IScreenServiceApi& screen,
+                             const std::string& deviceId, DeviceRole role, const Request& req,
+                             Response& res) {
     res.set_header("Vary", "Accept-Language");
     replyJson(res, jsonDump(satellite::screen::screenStateJson(screen.view(deviceId, role),
                                                                desktopNameFor(req))));

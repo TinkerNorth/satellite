@@ -3,9 +3,11 @@
 // Wakes one thread that also has a time to wake by. Like core/worker_wake.h it
 // takes no lock, and it costs the notifier a system call only when that thread is
 // asleep. (Any thread may notify; one waits.)
+//
+// OS-header-free header (ERR-R4-03): TimedSemaphore hides its OS primitives behind
+// inline aligned storage (zero heap allocations) implemented out-of-line in
+// src/platform/{windows,linux,macos}/timed_semaphore.cpp.
 #pragma once
-
-#include "timed_semaphore.h"
 
 #include <array>
 #include <atomic>
@@ -15,32 +17,35 @@
 #include <optional>
 #include <thread>
 
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-#include <immintrin.h>
-#endif
+// A semaphore whose timed wait ends on time (high-res waitable timer on Windows,
+// futex on Linux, Mach semaphore on macOS). Zero heap allocations.
+class TimedSemaphore {
+  public:
+    TimedSemaphore();
+    ~TimedSemaphore();
+    TimedSemaphore(const TimedSemaphore&) = delete;
+    TimedSemaphore& operator=(const TimedSemaphore&) = delete;
+
+    void release() noexcept;
+    void acquire() noexcept;
+    void acquireFor(std::chrono::nanoseconds limit) noexcept;
+
+  private:
+    alignas(8) std::byte storage_[32]{};
+};
 
 namespace satellite {
 
 namespace detail {
-inline void cpuSpinPause() noexcept {
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-    _mm_pause();
-#elif defined(__aarch64__) || defined(_M_ARM64)
-#if defined(_MSC_VER)
-    __yield();
-#else
-    __asm__ __volatile__("yield" ::: "memory");
-#endif
-#else
-    std::this_thread::yield();
-#endif
-}
+
+void cpuSpinPause() noexcept;
 
 #if defined(__APPLE__) && defined(__aarch64__)
 inline constexpr size_t WAKE_CACHE_LINE = 128;
 #else
 inline constexpr size_t WAKE_CACHE_LINE = 64;
 #endif
+
 } // namespace detail
 
 class TimedWake {

@@ -5,9 +5,10 @@
 #pragma once
 
 #include "app/screen_check.h"
+#include "core/screen/frame_schedule.h"
+#include "core/screen/picture_link.h"
 #include "core/screen/picture_port.h"
 #include "core/screen/sound_port.h"
-#include "net/screen_lane.h"
 
 #include <cstdint>
 #include <optional>

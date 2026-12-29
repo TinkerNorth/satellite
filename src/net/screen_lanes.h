@@ -10,7 +10,7 @@
 #include "core/screen/pass_count.h"
 #include "net/cast_lane.h"
 #include "net/screen_lane.h"
-#include "net/timed_wake.h"
+#include "core/sys/timed_wake.h"
 
 #include <array>
 #include <atomic>
@@ -75,6 +75,7 @@ class ScreenLanes {
                          std::unique_ptr<net::SrtpSession> opener);
     void installCastSrtp(std::unique_ptr<net::SrtpSession> sealer,
                          std::unique_ptr<net::SrtpSession> opener);
+    bool installCastSrtpKeys(uint64_t id, const SrtpKeyMaterial& keys);
     PictureLink* setCastPicture(uint64_t id, IPicturePort& port, const SendLimits& limits);
     PictureLink* setCastPicture(IPicturePort& port, const SendLimits& limits);
     void clearCastPicture(uint64_t id);

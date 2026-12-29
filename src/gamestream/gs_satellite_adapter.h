@@ -7,8 +7,8 @@
 // touch, pen, and permission-gated clipboard).
 #pragma once
 
-#include "app/screen_service.h"
 #include "core/gamestream_hook.h"
+#include "core/screen/external_media_port.h"
 #include "core/session_service.h"
 #include "core/spsc_ring.h"
 #include "core/tracked_mutex.h"
@@ -56,7 +56,7 @@ class GameStreamSatelliteAdapter final : public satellite::IGameStreamHostPort,
                                          private screen::IExternalMediaSink {
   public:
     GameStreamSatelliteAdapter(GameStreamSatelliteOptions options, SessionService& sessions,
-                               screen::ScreenService* screen, ILogPort* log = nullptr);
+                               screen::IExternalMediaHost* screen, ILogPort* log = nullptr);
     ~GameStreamSatelliteAdapter() override;
     GameStreamSatelliteAdapter(const GameStreamSatelliteAdapter&) = delete;
     GameStreamSatelliteAdapter& operator=(const GameStreamSatelliteAdapter&) = delete;
@@ -139,7 +139,7 @@ class GameStreamSatelliteAdapter final : public satellite::IGameStreamHostPort,
 
     GameStreamSatelliteOptions options_;
     SessionService& sessions_;
-    screen::ScreenService* screen_ = nullptr;
+    screen::IExternalMediaHost* screen_ = nullptr;
     ILogPort* log_ = nullptr;
 
     mutable TrackedMutex stateMutex_{"gamestream.adapter"};

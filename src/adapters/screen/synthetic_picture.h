@@ -7,7 +7,7 @@
 #pragma once
 
 #include "core/screen/picture_port.h"
-#include "net/timed_wake.h"
+#include "core/sys/timed_wake.h"
 
 #include <atomic>
 #include <cstdint>

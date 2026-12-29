@@ -300,7 +300,8 @@ GameStreamSatelliteAdapter::makeHostOptions(const GameStreamSatelliteOptions& op
 
 GameStreamSatelliteAdapter::GameStreamSatelliteAdapter(GameStreamSatelliteOptions options,
                                                        SessionService& sessions,
-                                                       screen::ScreenService* screen, ILogPort* log)
+                                                       screen::IExternalMediaHost* screen,
+                                                       ILogPort* log)
     : options_(std::move(options)), sessions_(sessions), screen_(screen), log_(log),
       clipboardBuf_(std::make_unique<char[]>(MAX_CLIPBOARD_BYTES)),
       host_(makeHostOptions(options_), this, this, this) {

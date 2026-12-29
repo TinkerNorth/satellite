@@ -28,10 +28,13 @@
 #include "core/screen/apps_port.h"
 #include "core/screen/cast_port.h"
 #include "core/screen/display_strategy_policy.h"
+#include "core/screen/external_media_port.h"
 #include "core/screen/keep_awake_port.h"
 #include "core/screen/media_reasons.h"
 #include "core/screen/media_socket_port.h"
 #include "core/screen/picture_port.h"
+#include "core/screen/screen_api.h"
+#include "core/screen/screen_crypto_port.h"
 #include "core/screen/screen_domain.h"
 #include "core/screen/screen_epoch.h"
 #include "core/screen/screen_projections.h"
@@ -39,9 +42,9 @@
 #include "core/screen/vdisplay_recovery.h"
 #include "core/screen/virtual_display_pool.h"
 #include "core/screen/virtual_display_port.h"
+#include "core/sys/timed_wake.h"
 #include "core/tracked_mutex.h"
 #include "net/screen_lanes.h"
-#include "net/timed_wake.h"
 
 #include <array>
 #include <atomic>
@@ -97,190 +100,6 @@ struct ScreenSettings {
     std::function<std::vector<PairedDevice>()> pairedDevices{};
 };
 
-// A paired device that proved its key, and the address it asked from.
-struct ScreenCaller {
-    std::string deviceId{};
-    std::string name{};
-    CryptoKey pairingKey{};
-    uint32_t ipv4 = 0; // network byte order
-    DeviceRole role = DeviceRole::Guest;
-};
-
-// What a person changed (docs/contract.md, "Write"). A part that is left out stays.
-struct ScreenRequest {
-    std::optional<std::string> app;
-    std::optional<PictureTarget> video;
-    std::string castTarget; // for PictureTarget::Cast
-    std::optional<SoundTarget> audio;
-    uint32_t keep = 0;
-    std::optional<ViewerDescriptor> viewer;
-    // Additive Protocol 7 fields.
-    std::optional<SessionModeKind> sessionMode;
-    std::optional<OnGameExit> onGameExit;
-    std::optional<QuickSettings> quickSettings;
-};
-
-enum class ScreenAnswer : uint8_t {
-    Ok,
-    UnknownApp,
-    UnknownTarget,
-    ViewerNeeded,
-    NothingPlayable,
-    NotGranted, // the device has no session that may see the screen
-    NotReady,   // the lane is not up, or had no room for a stream for a second
-};
-
-struct ShownApp {
-    FoundApp app;
-    bool closing = false; // asked to close, and still running
-    AppCloseState closeState = AppCloseState::None;
-};
-
-// Live per-stage telemetry snapshot read lock-free from LaneStatus atomics.
-// Numeric updates never bump screenEpoch or emit MSG_SCREEN_STATE.
-struct StreamTelemetry {
-    uint32_t captureUs = 0;
-    uint32_t encodeUs = 0;
-    uint32_t hostQueueUs = 0;
-    uint32_t networkRttUs = 0;
-    uint32_t clientDecodeUs = 0;
-    uint32_t clientPipelineUs = 0;
-    uint32_t fps = 0;
-    uint64_t bitrateBps = 0;
-    uint64_t targetBitrateBps = 0;
-    std::optional<uint32_t> lossPerMillion;
-    VideoCodec codec = VideoCodec::H264;
-    bool hdr10 = false;
-    DisplayStrategy displayMode = DisplayStrategy::PhysicalMirror;
-    DisplayStrategy strategyActive = DisplayStrategy::PhysicalMirror;
-    SoundStrategy soundStrategyActive = SoundStrategy::LoopbackShared;
-    std::string encoderName;
-    bool softwareEncoder = false;
-};
-
-// What one device may read of the state, with the strings the state does not hold.
-struct ScreenDocument {
-    ScreenView view;
-    std::vector<ShownApp> apps; // in the order to show them
-    std::optional<FoundApp> app;
-    std::optional<CastDevice> cast;
-    std::string endedApp; // the id, for view.ended
-    StreamSalt salt{};
-    ViewerTag viewerTag{};
-    uint16_t port = 0;
-    std::optional<CaptureStrategy> captureStrategy = std::nullopt;
-    SoundStrategy soundStrategyActive = SoundStrategy::LoopbackShared;
-    uint8_t capturedAudioChannels = 2U;
-    bool audioRecovering = false;
-    bool soundStrategyLocked = false;
-    std::optional<StreamTelemetry> telemetry;
-    // Additive D-99 session mode & game-exit fields.
-    std::string sessionMode = "desktop"; // "game" | "desktop"
-    OnGameExit onGameExit = OnGameExit::Desktop;
-    bool cursorSeparate = false;
-    RefreshMultiplier refreshMultiplier = RefreshMultiplier::X2;
-    HdrMode hdrMode = HdrMode::Auto;
-    // Additive Protocol v8 multi-stream snapshot scoped strictly to caller-own streams
-    // (preserving peer-privacy invariant on GET /api/screen) + anonymous sessions[].
-    bool callerIsAdmin = false;
-    StreamRegistrySnapshot multiStream;
-    DomainMultiStreamView multiStreamView;
-};
-
-// What the operator reads: their own PC, so devices and apps are named.
-struct ScreenOverview {
-    struct Viewer {
-        std::string deviceId;
-        std::string name;
-        uint32_t stream = 0;
-        StreamParams params;
-        bool opened = false;
-        uint64_t bitsPerSecond = 0;
-        uint32_t roundTripUs = 0;
-        std::optional<uint32_t> lossPerMillion; // nothing until a report measured it
-        uint64_t framesSent = 0;
-        uint64_t bytesSent = 0;
-        uint32_t captureUs = 0;
-        uint32_t encodeUs = 0;
-        uint32_t hostQueueUs = 0;
-        uint32_t clientDecodeUs = 0;
-        uint32_t clientPipelineUs = 0;
-        uint32_t sentFps = 0;           // measured: the frames sent in the last second
-        uint64_t sentBitsPerSecond = 0; // measured: the bits of those frames
-        uint32_t orderedFps = 0;        // the most the PC orders now
-        bool behind = false;
-        DisplayStrategy strategyActive = DisplayStrategy::PhysicalMirror;
-        SoundStrategy soundStrategyActive = SoundStrategy::LoopbackShared;
-    };
-    // Where the picture or the sound is.
-    struct Spot {
-        Place::Kind on = Place::Kind::None;
-        std::string name;     // the device's, or the TV's
-        std::string deviceId; // the device it is on, or the one that sent it to the TV
-    };
-    bool allowed = false;
-    HostMediaSupport support;
-    HostScreen screen;
-    std::string encoder;
-    CaptureStrategy captureStrategy = CaptureStrategy::Mirror;
-    bool softwareEncoder = false;
-    bool fedoraStockMesa = false;
-    bool canChooseScreen = false;
-    std::string unavailable;      // why, in the platform's words
-    std::string soundUnavailable; // the same of the sound
-    const char* reason = "";      // why, by the code the dashboard has words for
-    const char* soundReason = "";
-    std::string soundOutput; // the device the PC plays on, by its owner's name for it
-    // Additive D-95 virtual display, HDR10, blanking & sound strategy state.
-    DisplayStrategy displayStrategyConfigured = DisplayStrategy::Auto;
-    DisplayStrategy displayStrategyActive = DisplayStrategy::PhysicalMirror;
-    std::array<StrategyOptionStatus, 4> strategies{};
-    VirtualDisplayDriverInfo virtualDisplayDriver;
-    bool matchClientMode = true;
-    RefreshMultiplier refreshMultiplier = RefreshMultiplier::X2;
-    bool blankPhysicalSupported = false;
-    bool blankPhysicalEnabled = false;
-    bool physicalMonitorsBlanked = false;
-    bool blankConfirmPending = false;
-    int64_t blankConfirmRemainingMs = 0;
-    HdrMode hdrMode = HdrMode::Auto;
-    bool hdr10Supported = false;
-    std::string physicalDisplayId;
-    std::vector<DisplayDescriptor> displays;
-    SoundStrategy soundStrategyConfigured = SoundStrategy::Auto;
-    SoundStrategy soundStrategyActive = SoundStrategy::LoopbackShared;
-    std::array<StrategyOptionStatus, 3> soundStrategies{};
-    bool soundFallbackFromMuteGuard = false;
-    double soundPeriodMs = 5.0;
-    uint8_t capturedAudioChannels = 2U;
-    bool audioRecovering = false;
-    bool soundStrategyLocked = false;
-    uint16_t port = 0;
-    uint16_t portInSettings = 0; // which another program may hold
-    size_t sendBufferBytes = 0;  // the socket's room, as the system gave it
-    std::vector<ShownApp> apps;
-    std::optional<FoundApp> app;
-    bool appStarting = false;
-    Spot picture;
-    Spot sound;
-    SoundRouteKind soundRoute = SoundRouteKind::Picture;
-    std::vector<Viewer> viewers;
-    std::optional<CastDevice> cast;
-    std::optional<CastPicture> castPicture; // how it goes there
-    CastSearch castDevices;
-    // How the last picture on a Cast device ended by itself, until there is another.
-    struct CastFailure {
-        std::string name;
-        EndReason reason = EndReason::None;
-        cast::CastTrouble trouble = cast::CastTrouble::LinkLost;
-        std::string why;
-    };
-    std::optional<CastFailure> castFailure;
-    // Additive Protocol v8 admin multi-stream roster snapshot.
-    StreamRegistrySnapshot multiStream;
-    DomainMultiStreamView multiStreamView;
-};
-
 // How long the service gives the others. The contract's numbers and its own; only a
 // test that would sleep through one gives another.
 struct ScreenWaits {
@@ -298,42 +117,22 @@ struct ScreenWaits {
     std::chrono::microseconds launcherHandoffGrace{0};
 };
 
-// External media attachment (used by the opt-in GameStream host adapter) to drive
-// Satellite's capture/encode, virtual display, and 5 ms audio pipeline with zero
-// locks and zero heap allocations on the media hot path.
-struct ExternalMediaRequest {
-    std::string appId; // empty or DESKTOP_APP_ID -> Desktop
-    VideoParams video{};
-    uint64_t initialBitrateBps = 20'000'000;
-    uint64_t minBitrateBps = 5'000'000;
-    uint64_t maxBitrateBps = 20'000'000;
-    DisplayStrategy displayStrategy = DisplayStrategy::Auto;
-    RefreshMultiplier refreshMultiplier = RefreshMultiplier::X1;
-    HdrMode hdrMode = HdrMode::Auto;
-    bool matchClientMode = true;
-    uint8_t audioChannels = 2; // 0 = no audio, 2 / 6 / 8
-    uint8_t clientIdentitySlot = 1U;
-    bool launchApp = true;
-};
-
-class IExternalMediaSink {
+class ScreenService final : public IScreenSessionsPort,
+                            public IScreenServiceApi,
+                            public IExternalMediaHost {
   public:
-    virtual ~IExternalMediaSink() = default;
-    // Hot-path callbacks from capture/encode & sound threads: zero locks, zero allocs.
-    virtual void onExternalVideoFrame(const EncodedPicture& picture) noexcept = 0;
-    virtual void onExternalAudioPcm5ms(const float* interleavedPcm,
-                                       size_t totalSamples) noexcept = 0;
-};
+    using LibraryDocument = satellite::screen::LibraryDocument;
 
-class ScreenService final : public IScreenSessionsPort {
-  public:
     ScreenService(const ScreenPorts& ports, ScreenSettings settings, SessionService& sessions,
                   ScreenEpoch& epoch, ILogPort& log, GfMultiplyAdd parityKernel,
                   const ScreenWaits& waits = {},
-                  std::shared_ptr<cast::CastMediaBridge> castMedia = nullptr);
+                  std::shared_ptr<cast::CastMediaBridge> castMedia = nullptr,
+                  IScreenCryptoPort* crypto = nullptr);
     ~ScreenService() override;
     ScreenService(const ScreenService&) = delete;
     ScreenService& operator=(const ScreenService&) = delete;
+
+    IScreenCryptoPort& crypto() noexcept { return crypto_; }
 
     // Asks the ports what they can do and starts the worker. With nothing to show or
     // to hear there is no worker, no socket and no thread.
@@ -342,103 +141,101 @@ class ScreenService final : public IScreenSessionsPort {
     void stop();
 
     // Atomics only.
-    HostMediaSupport mediaSupport() const noexcept;
+    HostMediaSupport mediaSupport() const noexcept override;
     // Additive D-95 capabilities inventory for /api/server/capabilities.
-    HostMediaCapabilities hostCapabilities();
+    HostMediaCapabilities hostCapabilities() override;
 
-    ScreenDocument view(const std::string& deviceId, DeviceRole callerRole = DeviceRole::Guest);
-    ScreenAnswer put(const ScreenCaller& caller, const ScreenRequest& request);
-    CloseResult closeApp(const std::string& deviceId, const std::string& appId, bool force = false);
+    ScreenDocument view(const std::string& deviceId,
+                        DeviceRole callerRole = DeviceRole::Guest) override;
+    ScreenAnswer put(const ScreenCaller& caller, const ScreenRequest& request) override;
+    CloseResult closeApp(const std::string& deviceId, const std::string& appId,
+                         bool force = false) override;
     DomainCloseResult closeAppV8(const std::string& deviceId, DeviceRole role,
-                                 const std::string& appId, bool force = false);
-    // Full discovered local game & launcher catalog (GET /api/screen/library).
-    struct LibraryDocument {
-        uint32_t epoch = 0;
-        uint64_t catalogVersion = 0;
-        std::vector<FoundApp> apps;
-    };
-    LibraryDocument library();
+                                 const std::string& appId, bool force = false) override;
+    LibraryDocument library() override;
     // Triggers an immediate on-demand app/library rescan (POST /api/screen/apps/refresh).
-    LibraryDocument refreshAppsNow();
+    LibraryDocument refreshAppsNow() override;
     // Thread-safe conditional offline artwork lookup backed by LibraryIndexService.
     // Never goes through onPort() and never acquires screen.state (mutex_).
     ArtLookupResult lookupArt(std::string_view appId, AppArtVariant variant,
-                              std::string_view ifNoneMatch = {}, bool allowFallback = true);
+                              std::string_view ifNoneMatch = {},
+                              bool allowFallback = true) override;
     // Monotonic library catalog version (off onPort and off screen.state).
-    uint64_t catalogVersion() const;
+    uint64_t catalogVersion() const override;
     // Offline artwork bytes for `id` (forwards to lookupArt; never uses onPort()).
-    std::optional<AppArtFile> appArt(const std::string& appId, std::string_view variant);
+    std::optional<AppArtFile> appArt(const std::string& appId, std::string_view variant) override;
     // Toggles the Cast receiver's Telemetry HUD live (`off`, `intro`, or `pinned`).
-    bool setCastOverlay(cast::StreamOverlayMode overlay);
+    bool setCastOverlay(cast::StreamOverlayMode overlay) override;
     // Starts or updates a Cast stream directly from the loopback admin UI or tray.
     // WEB-CAST-07: defaults to StreamOverlayMode::Off and requires settings_.allowed().
     bool startCastAdmin(const std::string& targetId, bool sound,
-                        cast::StreamOverlayMode overlay = cast::StreamOverlayMode::Off);
+                        cast::StreamOverlayMode overlay = cast::StreamOverlayMode::Off) override;
     // Sends a transient notice banner to the active Cast receiver.
     bool sendCastNotice(const std::string& kind, const std::string& text,
                         uint32_t durationMs = 4000U,
-                        std::optional<uint32_t> viewerCount = std::nullopt);
+                        std::optional<uint32_t> viewerCount = std::nullopt) override;
     // What the asking device can send the picture to; the search goes on for it.
-    CastSearch castTargets(uint32_t askerIpv4);
+    CastSearch castTargets(uint32_t askerIpv4) override;
 
-    ScreenOverview overview();
-    void stopShowing();
+    ScreenOverview overview() override;
+    void stopShowing() override;
     // Immediately restores any blanked physical monitors (Layer 3/4 escape hatch)
     // and cancels any pending blank-monitors confirmation countdown. Routed onto
     // ScreenWorker so HttpAdmin/Gui never race on onPortSince_ (P1-4).
-    ScreenOverview restorePhysicalDisplays();
+    ScreenOverview restorePhysicalDisplays() override;
     // Non-blocking variant for ThreadRole::Gui tray actions.
     void restorePhysicalDisplaysAsync() noexcept;
     // Arms the 15-second confirmation countdown when blanking is enabled.
-    ScreenOverview beginBlankMonitorsConfirmation();
+    ScreenOverview beginBlankMonitorsConfirmation() override;
     // Confirms physical monitor blanking within the 15-second countdown window.
-    ScreenOverview confirmBlankMonitors();
+    ScreenOverview confirmBlankMonitors() override;
     // Triggers interactive OS screen-capture consent (e.g. Wayland portal picker)
     // on the worker thread and refreshes host support. Waits for completion.
-    ScreenOverview chooseScreen();
+    ScreenOverview chooseScreen() override;
     // Captures and encodes for a second with no viewer. Waits for the answer.
-    ScreenCheck check();
+    ScreenCheck check() override;
     // Called on any thread, with no lock held, when `overview` may say something else.
     void setChangeCallback(std::function<void()> callback);
-    const LaneCounters& counters() const noexcept { return lanes_.counters(); }
+    const LaneCounters& counters() const noexcept override { return lanes_.counters(); }
     size_t streamCount();
     bool hasActiveMedia();
-    size_t sendBufferBytes() const noexcept { return ports_.socket.sendBufferBytes(); }
+    size_t sendBufferBytes() const noexcept override { return ports_.socket.sendBufferBytes(); }
     // The one that is bound; 0: none.
-    uint16_t port() const noexcept { return lanes_.port(); }
+    uint16_t port() const noexcept override { return lanes_.port(); }
 
     // The port in the settings may be another one now.
-    void settingsChanged();
+    void settingsChanged() override;
 
     // External media attachment (opt-in GameStream host adapter).
-    void launchExternalApp(const std::string& appId);
-    bool startExternalMedia(const ExternalMediaRequest& req, IExternalMediaSink* sink);
-    bool updateExternalMedia(const ExternalMediaRequest& req);
-    void stopExternalMedia();
-    void setExternalStopCallback(std::function<void()> cb);
-    void requestExternalKeyframe() noexcept;
-    void requestExternalRepair(uint32_t refFrame) noexcept;
-    void setExternalTargetBitrateBps(uint64_t bps) noexcept;
+    void launchExternalApp(const std::string& appId) override;
+    bool startExternalMedia(const ExternalMediaRequest& req, IExternalMediaSink* sink) override;
+    bool updateExternalMedia(const ExternalMediaRequest& req) override;
+    void stopExternalMedia() override;
+    void setExternalStopCallback(std::function<void()> cb) override;
+    void requestExternalKeyframe() noexcept override;
+    void requestExternalRepair(uint32_t refFrame) noexcept override;
+    void setExternalTargetBitrateBps(uint64_t bps) noexcept override;
 
     // Protocol v8 Multi-Stream & Governance API.
     DomainCreateStreamOutcome
     createStreamV8(const ScreenCaller& caller, DeviceRole role, const CreateStreamRequest& req,
                    StreamEntry* outStream = nullptr, StreamSalt* outSalt = nullptr,
-                   ViewerTag* outViewerTag = nullptr, uint16_t* outPort = nullptr);
+                   ViewerTag* outViewerTag = nullptr, uint16_t* outPort = nullptr) override;
     DomainPatchStreamOutcome patchStreamV8(const std::string& callerDeviceId, DeviceRole role,
                                            uint32_t streamId, const PatchStreamRequest& patch,
                                            StreamEntry* outStream = nullptr,
                                            StreamSalt* outSalt = nullptr,
                                            ViewerTag* outViewerTag = nullptr,
-                                           uint16_t* outPort = nullptr);
+                                           uint16_t* outPort = nullptr) override;
     DomainDeleteStreamOutcome deleteStreamV8(const std::string& callerDeviceId, DeviceRole role,
-                                             uint32_t streamId, bool stopApp = false);
+                                             uint32_t streamId, bool stopApp = false) override;
     DomainError setStreamInputPolicy(const std::string& callerDeviceId, DeviceRole role,
-                                     uint32_t streamId, InputControlMode mode);
-    DomainError setPanicMuteGuests(DeviceRole role, bool muted);
-    DomainMultiStreamView streamsRoster(const std::string& callerDeviceId, DeviceRole role);
+                                     uint32_t streamId, InputControlMode mode) override;
+    DomainError setPanicMuteGuests(DeviceRole role, bool muted) override;
+    DomainMultiStreamView streamsRoster(const std::string& callerDeviceId,
+                                        DeviceRole role) override;
     StreamRegistrySnapshot registrySnapshot(const std::string& callerDeviceId, DeviceRole role);
-    StreamRegistrySnapshot adminRegistrySnapshot();
+    StreamRegistrySnapshot adminRegistrySnapshot() override;
     void setSessionModeFromClient(SessionModeKind mode);
 
     void onSessionsEnded(const std::vector<EndedSession>& ended, SessionEnding how) override;
@@ -749,6 +546,7 @@ class ScreenService final : public IScreenSessionsPort {
     std::condition_variable_any externalStopCv_;
 
     std::thread worker_;
+    IScreenCryptoPort& crypto_;
 };
 
 } // namespace satellite::screen

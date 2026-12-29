@@ -2,7 +2,7 @@
 // The media lane in motion: the real socket on loopback, both hot threads, the
 // synthetic picture and sound, and a viewer behind a relay that can lose, narrow and
 // move the path.
-#include "adapters/screen/gf_kernel.h"
+#include "core/screen/gf_kernel.h"
 #include "adapters/screen/pc_sound_feed.h"
 #include "adapters/screen/synthetic_picture.h"
 #include "adapters/screen/synthetic_sound.h"

@@ -33,7 +33,7 @@
 #include "adapters/client_adapter.h"
 #include "adapters/log_adapter.h"
 #include "adapters/audio/opus_codec.h"
-#include "adapters/screen/gf_kernel.h"
+#include "core/screen/gf_kernel.h"
 #include "app/audio_settings.h"
 #include "app/cast_host.h"
 #include "app/screen_host.h"
@@ -323,14 +323,18 @@ static int runSatellite() {
         // The routes and the servers they are registered on, here for the
         // whole run: the server threads are joined before any of these goes.
         PinRotation pins;
-        const RouteServices services{svc,
-                                     pins,
-                                     &updateService,
-                                     &controllerDb,
-                                     &screen,
-                                     openScreenPermission,
-                                     &gamestreamHost,
-                                     &serverCertSha256Hex};
+        const RouteServices services{
+            svc,
+            pins,
+            &updateService,
+            &controllerDb,
+            &screen,
+            openScreenPermission,
+            &gamestreamHost,
+            &serverCertSha256Hex,
+            satellite::crash::CrashControl{&satellite::crash::active,
+                                           &satellite::crash::setEnabled},
+        };
         HttpServers servers;
         screen.setChangeCallback(requestTrayRefresh);
         screen.start();

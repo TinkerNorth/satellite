@@ -10,7 +10,7 @@
 #include "core/screen/apps_port.h"
 #include "core/screen/library_index.h"
 #include "core/screen/linux_apps_policy.h"
-#include "net/timed_wake.h"
+#include "core/sys/timed_wake.h"
 
 #include <sys/types.h>
 

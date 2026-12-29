@@ -12,11 +12,11 @@
 #include "adapters/screen/pc_sound_encoder.h"
 #include "core/role_owned.h"
 #include "core/screen/audio_mix_matrix.h"
+#include "core/screen/pass_count.h"
 #include "core/screen/picture_link.h"
-#include "core/screen/sound_port.h"
 #include "core/screen/screen_types.h"
-#include "net/screen_lane.h"
-#include "net/screen_lanes.h"
+#include "core/screen/sound_port.h"
+#include "core/screen/sound_ring.h"
 
 #include <array>
 #include <atomic>

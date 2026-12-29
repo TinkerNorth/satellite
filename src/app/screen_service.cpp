@@ -3,9 +3,6 @@
 
 #include "core/screen/vdisplay_mode_policy.h"
 #include "core/session_service.h"
-#include "net/media_crypto.h"
-
-#include <sodium.h>
 
 #include <algorithm>
 #include <mutex>
@@ -30,7 +27,8 @@ constexpr auto CHECK_LOOK_EVERY = 50ms;
 ScreenService::ScreenService(const ScreenPorts& ports, ScreenSettings settings,
                              SessionService& sessions, ScreenEpoch& epoch, ILogPort& log,
                              GfMultiplyAdd parityKernel, const ScreenWaits& waits,
-                             std::shared_ptr<cast::CastMediaBridge> castMedia)
+                             std::shared_ptr<cast::CastMediaBridge> castMedia,
+                             IScreenCryptoPort* crypto)
     : ports_(ports), settings_(std::move(settings)), waits_(waits), sessions_(sessions),
       epoch_(epoch), log_(log), wake_(std::make_shared<satellite::TimedWake>()),
       castMediaBridge_(std::move(castMedia)),
@@ -41,7 +39,8 @@ ScreenService::ScreenService(const ScreenPorts& ports, ScreenSettings settings,
       blankConfirm_(waits.blankConfirmTimeout.count()), poolWakePort_(orderWakeHub_),
       encodePool_(std::in_place, ports_.encodePoolFactories, &orderWakeHub_),
       audioSupervisor_(std::in_place), castSupervisor_(std::in_place),
-      pictureSupervisor_(std::in_place), selfCheckRunner_(std::in_place) {
+      pictureSupervisor_(std::in_place), selfCheckRunner_(std::in_place),
+      crypto_(crypto != nullptr ? *crypto : defaultScreenCryptoPort()) {
     if (castMediaBridge_) { castMediaBridge_->attachWake(wake_); }
 }
 
@@ -50,7 +49,7 @@ ScreenService::~ScreenService() {
     if (castMediaBridge_) { castMediaBridge_->attachWake(nullptr); }
     for (auto& [id, device] : devices_) {
         (void)id;
-        sodium_memzero(device.pairingKey.data(), device.pairingKey.size());
+        crypto_.secureZero(device.pairingKey.data(), device.pairingKey.size());
     }
 }
 
@@ -502,7 +501,7 @@ uint32_t ScreenService::freshStreamIdLocked() const {
     uint32_t id = 0U;
     while (id == 0U || lanes_.find(id) != nullptr || streams_.contains(id) ||
            domain_.findStream(id) != nullptr) {
-        id = nativeStreamId(randombytes_random());
+        id = nativeStreamId(crypto_.randomU32());
     }
     return id;
 }
@@ -526,12 +525,12 @@ void ScreenService::makeNativeLaneLocked(uint32_t streamId, DeviceRef deviceRef,
     stream.device = deviceRef;
     stream.params = params;
     stream.quickSettings = qs;
-    randombytes_buf(stream.salt.data(), stream.salt.size());
+    crypto_.randomBytes(stream.salt.data(), stream.salt.size());
     const Device* device = deviceOfLocked(deviceRef);
     if (device == nullptr) { return; }
-    stream.viewerTag = viewerTag(vSalt);
+    stream.viewerTag = crypto_.viewerTag(vSalt);
     const auto key = [&](MediaDirection direction) {
-        return deriveMediaKey(device->pairingKey, stream.salt, vSalt, direction, streamId);
+        return crypto_.deriveMediaKey(device->pairingKey, stream.salt, vSalt, direction, streamId);
     };
     LaneSetup setup;
     setup.streamId = streamId;
@@ -543,8 +542,8 @@ void ScreenService::makeNativeLaneLocked(uint32_t streamId, DeviceRef deviceRef,
     setup.sound = params.audioChannels != 0U;
     setup.silence = waits_.silence;
     const bool opened = lanes_.open(setup) != nullptr;
-    sodium_memzero(setup.hostToClient.data(), setup.hostToClient.size());
-    sodium_memzero(setup.clientToHost.data(), setup.clientToHost.size());
+    crypto_.secureZero(setup.hostToClient.data(), setup.hostToClient.size());
+    crypto_.secureZero(setup.clientToHost.data(), setup.clientToHost.size());
     if (opened) {
         lanes_.setPictureRateTuning(streamId, userCapBpsFor(qs.maxBitrateKbps),
                                     qs.pacingMode.value_or(PacingMode::Balanced));
@@ -1526,7 +1525,7 @@ DomainEffects ScreenService::endSessionLocked(const EndedSession& session, Sessi
     case SessionEnding::Unpaired: {
         const DomainEffects effects = domain_.onDeviceRemoved(ref);
         domain_.forgetDevice(ref);
-        sodium_memzero(known->second.pairingKey.data(), known->second.pairingKey.size());
+        crypto_.secureZero(known->second.pairingKey.data(), known->second.pairingKey.size());
         devices_.erase(known);
         return effects;
     }
@@ -2000,7 +1999,7 @@ ScreenService::HostSupport ScreenService::refreshSupport() {
     const MediaFault pictureFault = faultOf(picture.reason);
     const MediaFault soundFault = faultOf(sound.reason);
     const bool ready = pictureFault == MediaFault::None;
-    picture.screen.hasAes = aes256GcmAvailable();
+    picture.screen.hasAes = crypto_.aes256GcmAvailable();
     maxReferenceDistance_ = picture.maxReferenceDistance;
     if (picture.virtualDisplayDriver.id == VirtualDisplayDriverId::None &&
         probedDriver.id != VirtualDisplayDriverId::None) {

@@ -3,7 +3,7 @@
 // every client pins, so a drift here is a wire break.
 #include "screen_test_support.h"
 
-#include "adapters/screen/gf_kernel.h"
+#include "core/screen/gf_kernel.h"
 #include "core/hex.h"
 #include "core/screen/media_wire.h"
 #include "core/screen/send_controller.h"

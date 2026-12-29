@@ -2,9 +2,9 @@
 
 #include "gamestream/gs_trust_store.h"
 
+#include "core/json.h"
 #include "net/openssl_handles.h"
 
-#include <nlohmann/json.hpp>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/sha.h>

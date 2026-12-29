@@ -3,14 +3,14 @@
 #error "compile the Objective-C++ sources with -fobjc-arc"
 #endif
 
-#include "net/hot_thread_priority.h"
+#include "core/sys/hot_thread_priority.h"
 #include "platform/macos/screen/mac_sound_port.h"
 
 #include "core/tracked_mutex.h"
 
 #include "adapters/screen/mac_sound_resampler.h"
 #include "core/spsc_ring.h"
-#include "net/timed_wake.h"
+#include "core/sys/timed_wake.h"
 #include "platform/macos/screen/mac_vdisplay.h"
 
 #import <CoreAudio/AudioHardwareTapping.h>

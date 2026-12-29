@@ -77,13 +77,6 @@ class FanoutPictureSink final : public IPictureSink {
 };
 
 // Factory hooks allowing OS layers (Windows/Linux/macOS) or pure unit-test
-// fakes to supply IDisplayCaptureHub and IEncodePipeline instances.
-struct EncodePoolFactories {
-    std::function<std::unique_ptr<IDisplayCaptureHub>()> makeCaptureHub;
-    std::function<std::unique_ptr<IEncodePipeline>()> makeEncodePipeline;
-    std::function<std::vector<EncodeAdapterCapacity>()> probeAdapters;
-};
-
 struct AttachedPipelineInfo {
     uint32_t pipelineId = 0U;
     EncodeAllocationLevel level = EncodeAllocationLevel::Exhausted;

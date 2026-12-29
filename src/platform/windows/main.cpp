@@ -34,7 +34,7 @@
 #include "adapters/log_adapter.h"
 #include "adapters/crash_adapter.h"
 #include "adapters/audio/opus_codec.h"
-#include "adapters/screen/gf_kernel.h"
+#include "core/screen/gf_kernel.h"
 #include "app/audio_settings.h"
 #include "app/cast_host.h"
 #include "app/screen_host.h"
@@ -409,7 +409,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
     // ViGEm preferred (kernel path) for the identities it materializes,
     // HIDMaestro for the rest and as the fallback when ViGEmBus is absent.
     ViGEmAdapter vigemAdapter;
-    satellite::hidmaestro::HelperClient hmProvisioner;
+    satellite::hidmaestro::HelperClient hmProvisioner(&logAdapter);
     satellite::hidmaestro::connectBrokerWhenDriverInstalled(&hmProvisioner);
     hmProvisioner.connectBrokerInBackground();
     // Windows ranks a newly arrived endpoint above every device the user has
@@ -548,8 +548,17 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
     // The routes and the servers they are registered on, here for the whole
     // run: the server threads are joined before any of these goes.
     PinRotation pins;
-    const RouteServices services{svc,     pins,    &updateService,  &controllerDb,
-                                 &screen, nullptr, &gamestreamHost, &serverCertSha256Hex};
+    const RouteServices services{
+        svc,
+        pins,
+        &updateService,
+        &controllerDb,
+        &screen,
+        nullptr,
+        &gamestreamHost,
+        &serverCertSha256Hex,
+        satellite::crash::CrashControl{&satellite::crash::active, &satellite::crash::setEnabled},
+    };
     HttpServers servers;
     screen.setChangeCallback([&highResTimer, &screen] {
         highResTimer.updateScreenActive(screen.hasActiveMedia());

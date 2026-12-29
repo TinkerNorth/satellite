@@ -13,8 +13,6 @@
 #include "config.h"
 #include "pairing.h"
 #include "pairing_service.h"
-#include "adapters/crash_adapter.h"
-#include "app/screen_service.h"
 #include "core/config_effects.h"
 #include "core/config_json.h"
 #include "core/config_patch.h"
@@ -23,6 +21,8 @@
 #include "core/feedback_test.h"
 #include "core/event_broadcaster.h"
 #include "core/json.h"
+#include "core/platform_info.h"
+#include "core/screen/screen_api.h"
 #include "core/session_service.h"
 #include "core/tracked_mutex.h"
 #include "core/update_service.h"
@@ -293,13 +293,13 @@ static void installDriverRoute(const Request& req, Response& res) {
     replyJson(res, satellite::buildDriverInstallResponseJson(result));
 }
 
-static void statusRoute(SessionService& svc, const Request&, Response& res) {
+static void statusRoute(const RouteServices& services, const Request&, Response& res) {
     StatusFields f;
     f.backend = backendJsonObj(probeBackend());
-    f.backendAvailable = svc.isBackendAvailable();
+    f.backendAvailable = services.svc.isBackendAvailable();
     readConfigStatus(f);
-    f.screenSupported = svc.hostMediaSupport().screenSupported;
-    f.crashReportingActive = crash::active();
+    f.screenSupported = services.svc.hostMediaSupport().screenSupported;
+    f.crashReportingActive = services.crash.active != nullptr && services.crash.active();
     readReceiverStatus(f);
     f.mdnsResponderActive = g_mdnsResponderActive.load();
     replyJson(res, buildStatusJson(f));
@@ -735,25 +735,9 @@ static void controllerDbCheckRoute(satellite::ControllerDbService* controllerDb,
     }
 }
 
-static const char* hostPlatformName() {
-#if defined(_WIN32)
-    return "Windows";
-#elif defined(__APPLE__)
-    return "macOS";
-#else
-    return "Linux";
-#endif
-}
+static const char* hostPlatformName() { return satellite::hostPlatformDisplayName(); }
 
-static const char* hostArch() {
-#if defined(__x86_64__) || defined(_M_X64)
-    return "x86_64";
-#elif defined(__aarch64__) || defined(_M_ARM64)
-    return "arm64";
-#else
-    return "unknown";
-#endif
-}
+static const char* hostArch() { return satellite::hostArchSlug(); }
 
 // The connected clients as hosts and their pads, aliased in connection order;
 // the paired devices that are not connected and the devices only met follow,
@@ -825,11 +809,11 @@ static void diagnosticsRoute(const RouteServices& services, const httplib::Serve
 
 static void replyNoScreen(Response& res) { replyError(res, 503, "screen unavailable"); }
 
-static void replyScreenOverview(satellite::screen::ScreenService& screen, Response& res) {
+static void replyScreenOverview(satellite::screen::IScreenServiceApi& screen, Response& res) {
     replyJson(res, jsonDump(satellite::screen::screenOverviewJson(screen.overview())));
 }
 
-static void screenRoute(satellite::screen::ScreenService* screen, Response& res) {
+static void screenRoute(satellite::screen::IScreenServiceApi* screen, Response& res) {
     if (screen == nullptr) {
         replyNoScreen(res);
         return;
@@ -837,7 +821,7 @@ static void screenRoute(satellite::screen::ScreenService* screen, Response& res)
     replyScreenOverview(*screen, res);
 }
 
-static void stopScreenRoute(satellite::screen::ScreenService* screen, Response& res) {
+static void stopScreenRoute(satellite::screen::IScreenServiceApi* screen, Response& res) {
     if (screen == nullptr) {
         replyNoScreen(res);
         return;
@@ -847,7 +831,7 @@ static void stopScreenRoute(satellite::screen::ScreenService* screen, Response& 
     replyScreenOverview(*screen, res);
 }
 
-static void restoreDisplaysRoute(satellite::screen::ScreenService* screen, Response& res) {
+static void restoreDisplaysRoute(satellite::screen::IScreenServiceApi* screen, Response& res) {
     if (screen == nullptr) {
         replyNoScreen(res);
         return;
@@ -865,7 +849,7 @@ static void restoreDisplaysRoute(satellite::screen::ScreenService* screen, Respo
     replyJson(res, jsonDump(satellite::screen::screenOverviewJson(ov)));
 }
 
-static void confirmBlankMonitorsRoute(satellite::screen::ScreenService* screen, Response& res) {
+static void confirmBlankMonitorsRoute(satellite::screen::IScreenServiceApi* screen, Response& res) {
     if (screen == nullptr) {
         replyNoScreen(res);
         return;
@@ -873,7 +857,7 @@ static void confirmBlankMonitorsRoute(satellite::screen::ScreenService* screen, 
     replyJson(res, jsonDump(satellite::screen::screenOverviewJson(screen->confirmBlankMonitors())));
 }
 
-static void chooseScreenRoute(satellite::screen::ScreenService* screen, Response& res) {
+static void chooseScreenRoute(satellite::screen::IScreenServiceApi* screen, Response& res) {
     if (screen == nullptr) {
         replyNoScreen(res);
         return;
@@ -882,7 +866,7 @@ static void chooseScreenRoute(satellite::screen::ScreenService* screen, Response
 }
 
 // A failed check is an answer, not an error: 200 with the step, why, and its number.
-static void checkScreenRoute(satellite::screen::ScreenService* screen, Response& res) {
+static void checkScreenRoute(satellite::screen::IScreenServiceApi* screen, Response& res) {
     if (screen == nullptr) {
         replyNoScreen(res);
         return;
@@ -890,7 +874,7 @@ static void checkScreenRoute(satellite::screen::ScreenService* screen, Response&
     replyJson(res, jsonDump(satellite::screen::screenCheckJson(screen->check())));
 }
 
-static void screenTargetsAdminRoute(satellite::screen::ScreenService* screen, Response& res) {
+static void screenTargetsAdminRoute(satellite::screen::IScreenServiceApi* screen, Response& res) {
     if (screen == nullptr) {
         replyNoScreen(res);
         return;
@@ -898,7 +882,7 @@ static void screenTargetsAdminRoute(satellite::screen::ScreenService* screen, Re
     replyJson(res, jsonDump(satellite::screen::castTargetsJson(screen->castTargets(0U))));
 }
 
-static void screenCastAdminRoute(satellite::screen::ScreenService* screen, const Request& req,
+static void screenCastAdminRoute(satellite::screen::IScreenServiceApi* screen, const Request& req,
                                  Response& res) {
     if (screen == nullptr) {
         replyNoScreen(res);
@@ -929,8 +913,8 @@ static void screenCastAdminRoute(satellite::screen::ScreenService* screen, const
     replyScreenOverview(*screen, res);
 }
 
-static void screenOverlayAdminRoute(satellite::screen::ScreenService* screen, const Request& req,
-                                    Response& res) {
+static void screenOverlayAdminRoute(satellite::screen::IScreenServiceApi* screen,
+                                    const Request& req, Response& res) {
     if (screen == nullptr) {
         replyNoScreen(res);
         return;
@@ -972,7 +956,7 @@ static void unplugControllerAdminRoute(SessionService& svc, const Request& req, 
     replyJson(res, jsonDump(j));
 }
 
-static void deleteStreamAdminRoute(satellite::screen::ScreenService* screen, const Request& req,
+static void deleteStreamAdminRoute(satellite::screen::IScreenServiceApi* screen, const Request& req,
                                    Response& res) {
     if (screen == nullptr) {
         replyNoScreen(res);
@@ -988,7 +972,7 @@ static void deleteStreamAdminRoute(satellite::screen::ScreenService* screen, con
     replyScreenOverview(*screen, res);
 }
 
-static void streamInputPolicyAdminRoute(satellite::screen::ScreenService* screen,
+static void streamInputPolicyAdminRoute(satellite::screen::IScreenServiceApi* screen,
                                         const Request& req, Response& res) {
     if (screen == nullptr) {
         replyNoScreen(res);
@@ -1010,7 +994,7 @@ static void streamInputPolicyAdminRoute(satellite::screen::ScreenService* screen
     replyScreenOverview(*screen, res);
 }
 
-static void refreshAppsAdminRoute(satellite::screen::ScreenService* screen, Response& res) {
+static void refreshAppsAdminRoute(satellite::screen::IScreenServiceApi* screen, Response& res) {
     if (screen == nullptr) {
         replyNoScreen(res);
         return;
@@ -1019,7 +1003,7 @@ static void refreshAppsAdminRoute(satellite::screen::ScreenService* screen, Resp
     replyScreenOverview(*screen, res);
 }
 
-static void panicMuteAdminRoute(satellite::screen::ScreenService* screen, const Request& req,
+static void panicMuteAdminRoute(satellite::screen::IScreenServiceApi* screen, const Request& req,
                                 Response& res) {
     if (screen == nullptr) {
         replyNoScreen(res);
@@ -1127,8 +1111,13 @@ void registerAdminRoutes(httplib::Server& server, const RouteServices& services,
     SessionService& svc = services.svc;
     UpdateService* const updates = services.updates;
     satellite::ControllerDbService* const controllerDb = services.controllerDb;
-    const auto effects = std::make_shared<ConfigEffects>(ConfigEffectSinks{
-        [](bool on) { setAutoStart(on); }, [](bool on) { crash::setEnabled(on); }});
+    const auto effects =
+        std::make_shared<ConfigEffects>(ConfigEffectSinks{[](bool on) { setAutoStart(on); },
+                                                          [crash = services.crash](bool on) {
+                                                              if (crash.setEnabled != nullptr) {
+                                                                  crash.setEnabled(on);
+                                                              }
+                                                          }});
     const auto streams =
         std::make_shared<EventBroadcaster>([services] { return sseTick(services); });
     server.set_default_headers(httplib::Headers{
@@ -1152,7 +1141,7 @@ void registerAdminRoutes(httplib::Server& server, const RouteServices& services,
     server.Get("/api/backend/status", backendStatusRoute);
     server.Post("/api/backend/install-driver", installDriverRoute);
     server.Get("/api/status",
-               [&svc](const Request& req, Response& res) { statusRoute(svc, req, res); });
+               [services](const Request& req, Response& res) { statusRoute(services, req, res); });
     server.Get("/api/netinfo", netinfoRoute);
     server.Post("/api/network/allow-public", allowPublicRoute);
     server.Post("/api/config", [services, effects](const Request& req, Response& res) {
@@ -1237,7 +1226,7 @@ void registerAdminRoutes(httplib::Server& server, const RouteServices& services,
     server.Post("/api/controller-db/check", [controllerDb](const Request& req, Response& res) {
         controllerDbCheckRoute(controllerDb, req, res);
     });
-    satellite::screen::ScreenService* const screen = services.screen;
+    satellite::screen::IScreenServiceApi* const screen = services.screen;
     server.Get("/api/screen",
                [screen](const Request&, Response& res) { screenRoute(screen, res); });
     server.Get("/api/screen/targets",

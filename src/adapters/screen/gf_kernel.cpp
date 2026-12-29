@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-#include "gf_kernel.h"
+#include "core/screen/gf_kernel.h"
 
 #include <sodium.h>
 

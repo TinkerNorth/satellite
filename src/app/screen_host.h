@@ -5,8 +5,8 @@
 #pragma once
 
 #include "app/screen_service.h"
+#include "core/screen/shared_screen_ports.h"
 
-#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -18,13 +18,6 @@ namespace satellite::screen {
 bool usesSyntheticScreen(std::string_view version, std::string_view source) noexcept;
 bool usesPatternScreen(std::string_view version, std::string_view source) noexcept;
 std::string screenSourceFromEnvironment();
-
-// Optional persistence hooks used by platforms that cache an OS consent token
-// (for example Linux xdg-desktop-portal ScreenCast restore_token).
-struct ScreenHostCallbacks {
-    std::function<std::string()> loadRestoreToken;
-    std::function<void(const std::string&)> saveRestoreToken;
-};
 
 // Owns the ports and the socket, for as long as the screen service that uses them.
 class ScreenHostPorts {

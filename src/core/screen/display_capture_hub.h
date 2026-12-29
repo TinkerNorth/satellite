@@ -8,6 +8,7 @@
 //     encoder consuming from a DisplayCaptureHub via GPU fence wait (zero CPU copy).
 #pragma once
 
+#include "core/screen/encode_budget.h"
 #include "core/screen/picture_port.h"
 #include "core/screen/screen_types.h"
 #include "core/screen/win_color_math.h"
@@ -16,7 +17,10 @@
 #include <bit>
 #include <chrono>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <string>
+#include <vector>
 
 namespace satellite::screen {
 
@@ -150,6 +154,14 @@ class IEncodePipeline {
     // (Again / Keyframe / Repair) on a static screen. Must be lock-free/noexcept.
     virtual void orderChanged() noexcept {}
     virtual bool running() const noexcept = 0;
+};
+
+// Factory hooks injected by platform screen host factories (and test fakes) to
+// construct IDisplayCaptureHub / IEncodePipeline instances and probe GPUs.
+struct EncodePoolFactories {
+    std::function<std::unique_ptr<IDisplayCaptureHub>()> makeCaptureHub;
+    std::function<std::unique_ptr<IEncodePipeline>()> makeEncodePipeline;
+    std::function<std::vector<EncodeAdapterCapacity>()> probeAdapters;
 };
 
 } // namespace satellite::screen

@@ -8,7 +8,7 @@
 #include "adapters/screen/pc_sound_encoder.h"
 #include "core/screen/picture_link.h"
 #include "core/screen/sound_port.h"
-#include "net/screen_lane.h"
+#include "core/screen/sound_ring.h"
 
 #include <algorithm>
 #include <array>

@@ -6,18 +6,20 @@
 
 #include "core/cast/receiver_messages.h"
 #include "core/cast/sctp_codec.h"
+#include "core/platform_info.h"
 #include "core/screen/apps_port.h"
 #include "core/screen/audio_mix_matrix.h"
 #include "core/screen/display_strategy_policy.h"
+#include "core/screen/external_media_port.h"
+#include "core/screen/frame_schedule.h"
+#include "core/screen/picture_link.h"
 #include "core/screen/picture_port.h"
+#include "core/screen/screen_crypto_port.h"
 #include "core/screen/screen_domain_types.h"
 #include "core/screen/sound_port.h"
+#include "core/screen/sound_ring.h"
 #include "core/screen/stream_params.h"
 #include "core/screen/virtual_display_pool.h"
-#include "net/dtls_transport.h"
-#include "net/screen_lane.h"
-
-#include <sodium.h>
 
 #include <algorithm>
 #include <array>
@@ -32,6 +34,8 @@
 #include <vector>
 
 namespace satellite::screen {
+
+class ScreenLane;
 
 // Native stream IDs always carry the top two bits set (>= 0xC0000000), so 1 and 2
 // uniquely identify attached Cast WebRTC and external GameStream pipelines without collision.
@@ -74,22 +78,6 @@ inline SendLimits castLimitsFor(const VideoParams& video, uint32_t maxReferenceD
     SendLimits limits = limitsFor(video, 2U, maxReferenceDistance);
     limits.parityEnabled = false;
     return limits;
-}
-
-inline std::string randomIceToken(size_t length) {
-    static constexpr std::string_view ALPHABET =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out(length, 'A');
-    std::vector<uint8_t> raw(length, 0U);
-    randombytes_buf(raw.data(), raw.size());
-    for (size_t i = 0U; i < length; ++i) { out[i] = ALPHABET[raw[i] & 0x3FU]; }
-    return out;
-}
-
-inline uint32_t randomNonZero32() {
-    uint32_t value = 0U;
-    while (value == 0U) { value = randombytes_random(); }
-    return value;
 }
 
 inline uint64_t unixEpochNowUs() noexcept {
@@ -135,15 +123,7 @@ inline const char* stageName(PictureStage stage) noexcept {
     return stage == PictureStage::Capture ? "capture" : "encode";
 }
 
-inline HostPlatform currentHostPlatform() noexcept {
-#if defined(_WIN32)
-    return HostPlatform::Windows;
-#elif defined(__APPLE__)
-    return HostPlatform::MacOS;
-#else
-    return HostPlatform::Linux;
-#endif
-}
+inline HostPlatform currentHostPlatform() noexcept { return satellite::currentHostPlatform(); }
 
 inline std::string encodeBase64DataUrl(std::string_view mimeType, std::string_view bytes,
                                        size_t maxTotalBytes = CAST_LAUNCH_ART_DATA_URL_MAX_BYTES) {
@@ -310,7 +290,7 @@ struct ActiveCastMedia {
     bool soundWanted = false;
     bool srtpReady = false;
     bool sctpEnabled = false;
-    std::unique_ptr<net::DtlsTransport> dtls;
+    std::unique_ptr<IScreenDtlsTransport> dtls;
     std::unique_ptr<cast::SctpAssociation> sctp;
     std::optional<ScreenClock::time_point> dtlsTimeoutAt;
 };

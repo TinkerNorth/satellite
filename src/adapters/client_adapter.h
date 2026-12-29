@@ -5,7 +5,7 @@
 #include "core/mpsc_queue.h"
 #include "core/ports.h"
 #include "net/net_compat.h"
-#include "net/timed_wake.h"
+#include "core/sys/timed_wake.h"
 
 #include <array>
 #include <atomic>
@@ -13,7 +13,7 @@
 #include <memory>
 #include <thread>
 
-class ClientAdapter : public IClientPort, public IScreenNoticePort {
+class ClientAdapter : public IClientTransport, public IScreenNoticePort {
   public:
     ClientAdapter();
     ~ClientAdapter() override;
@@ -23,10 +23,11 @@ class ClientAdapter : public IClientPort, public IScreenNoticePort {
 
     // Borrows the receiver's UDP socket; call after bind.
     void setSocket(SOCKET sock);
+    void setSocketHandle(intptr_t handle) override { setSocket(static_cast<SOCKET>(handle)); }
 
     // Waits briefly until queued outbound datagrams (e.g. MSG_SESSION_CLOSE)
     // have been sent by the dedicated TX thread before closing the socket.
-    void flush() noexcept;
+    void flush() noexcept override;
 
     uint64_t txDispatchedCount() const noexcept {
         return dispatched_.load(std::memory_order_acquire);

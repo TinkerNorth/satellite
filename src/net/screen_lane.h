@@ -9,11 +9,13 @@
 #include "core/cast/stun_wire.h"
 #include "core/role_owned.h"
 #include "core/screen/frame_schedule.h"
+#include "core/screen/lane_counters.h"
 #include "core/screen/media_socket_port.h"
 #include "core/screen/picture_link.h"
 #include "core/screen/proven_address.h"
 #include "core/screen/send_controller.h"
 #include "core/screen/sent_frames.h"
+#include "core/screen/sound_ring.h"
 #include "core/screen/stream_life.h"
 #include "core/screen/stream_params.h"
 #include "core/spsc_ring.h"
@@ -29,50 +31,6 @@
 #include <utility>
 
 namespace satellite::screen {
-
-struct SoundPacket {
-    static constexpr size_t MAX_BYTES = 1200;
-    std::array<uint8_t, MAX_BYTES> bytes{};
-    uint16_t size = 0;
-    uint8_t channels = 2U;
-    std::chrono::steady_clock::time_point capturedAt;
-    std::span<const uint8_t> packet() const noexcept { return {bytes.data(), size}; }
-};
-using SoundRing = SpscRing<SoundPacket, 64>;
-
-struct CursorPacket {
-    static constexpr size_t MAX_SHAPE_CHUNK_BYTES = 1100;
-    CursorHeader header{};
-    std::array<uint8_t, MAX_SHAPE_CHUNK_BYTES> shapeBytes{};
-    uint16_t shapeSize = 0;
-    std::span<const uint8_t> shapeChunk() const noexcept { return {shapeBytes.data(), shapeSize}; }
-};
-using CursorRing = SpscRing<CursorPacket, 32>;
-
-// What the lane counts, for /api/debug. Relaxed: a reader wants totals.
-struct LaneCounters {
-    using Counter = std::atomic<uint64_t>;
-    Counter framesSent{0};
-    Counter keyframesSent{0};
-    Counter bytesSent{0};
-    Counter datagramsSent{0};
-    Counter datagramsNotSent{0}; // refused by the system or out of room for too long
-    Counter parityShardsSent{0};
-    Counter repairShardsSent{0};
-    Counter framesSkipped{0}; // encoded and not sent
-    Counter soundPacketsSent{0};
-    Counter reportsReceived{0};
-    Counter datagramsReceived{0};
-    Counter refusedMalformed{0};
-    Counter refusedUnknownStream{0};
-    Counter refusedReplay{0};
-    Counter refusedTag{0};
-    Counter refusedNoRoom{0};   // the sender was too far behind to be told
-    Counter pingsUnanswered{0}; // over PongLimit
-};
-inline void count(LaneCounters::Counter& counter, uint64_t by = 1) noexcept {
-    counter.fetch_add(by, std::memory_order_relaxed);
-}
 
 // How one stream does, written by the send thread and read by anyone.
 struct LaneStatus {

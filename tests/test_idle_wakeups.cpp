@@ -18,7 +18,7 @@
 //      no end once nobody asks any more.
 #include "adapters/client_adapter.h"
 #include "app/app_state.h"
-#include "app/wire_stats.h"
+#include "core/wire_stats.h"
 #include "core/config_store.h"
 #include "core/ports.h"
 #include "core/session_service.h"

@@ -3,10 +3,9 @@
 
 #include "app/screen_service.h"
 #include "core/cast/cast_feedback.h"
+#include "core/cast/cast_meta_channel.h"
 #include "core/cast/webrtc_sdp.h"
-#include "core/json.h"
 #include "core/screen/library_index.h"
-#include "net/srtp_session.h"
 
 #include <algorithm>
 #include <array>
@@ -41,7 +40,7 @@ void CastSessionSupervisor::dropActiveMedia(ScreenService& svc, bool sendCloseNo
     if (sendCloseNotify && activeCast_->dtls) {
         activeCast_->dtls->shutdown();
         if (CastLane* lane = svc.lanes_.cast()) {
-            std::array<uint8_t, net::DtlsTransport::MAX_DATAGRAM_BYTES> out{};
+            std::array<uint8_t, IScreenDtlsTransport::MAX_DATAGRAM_BYTES> out{};
             size_t n = 0U;
             while ((n = activeCast_->dtls->pollOutgoing(out)) > 0U) {
                 DtlsDatagram* cell = lane->dtlsOutbound.claim();
@@ -108,22 +107,23 @@ void CastSessionSupervisor::handleOffer(ScreenService& svc, CastRef device,
         svc.castMediaBridge_->sendLoseStream(device, offered.offer.stream);
         return;
     }
-    const std::optional<net::EphemeralDtlsIdentity> id = net::EphemeralDtlsIdentity::generate();
+    auto& crypto = svc.crypto();
+    const std::unique_ptr<IScreenDtlsIdentity> id = crypto.generateDtlsIdentity();
     if (!id) {
         svc.castMediaBridge_->sendLoseStream(device, offered.offer.stream);
         return;
     }
 
-    const std::string localUfrag = randomIceToken(8U);
-    const std::string localPwd = randomIceToken(24U);
-    const std::string cname = "satellite-" + randomIceToken(8U);
-    const uint32_t videoSsrc = randomNonZero32();
-    const uint32_t audioSsrc = randomNonZero32();
+    const std::string localUfrag = crypto.randomIceToken(8U);
+    const std::string localPwd = crypto.randomIceToken(24U);
+    const std::string cname = "satellite-" + crypto.randomIceToken(8U);
+    const uint32_t videoSsrc = crypto.randomNonZero32();
+    const uint32_t audioSsrc = crypto.randomNonZero32();
 
     cast::SdpAnswerConfig answerConfig;
     answerConfig.localUfrag = localUfrag;
     answerConfig.localPwd = localPwd;
-    answerConfig.localFingerprint = id->fingerprint;
+    answerConfig.localFingerprint = id->fingerprint();
     answerConfig.cname = cname;
     answerConfig.videoSsrc = videoSsrc;
     answerConfig.audioSsrc = audioSsrc;
@@ -139,7 +139,7 @@ void CastSessionSupervisor::handleOffer(ScreenService& svc, CastRef device,
         svc.castMediaBridge_->sendLoseStream(device, offered.offer.stream);
         return;
     }
-    auto dtls = net::DtlsTransport::createServer(*id, built->remoteFingerprint);
+    auto dtls = crypto.createDtlsServer(*id, built->remoteFingerprint);
     if (!dtls) {
         svc.castMediaBridge_->sendLoseStream(device, offered.offer.stream);
         return;
@@ -167,10 +167,10 @@ void CastSessionSupervisor::handleOffer(ScreenService& svc, CastRef device,
     laneSetup.audioCname = cname + "-a";
     laneSetup.ntpEpochAtStartUs = unixEpochNowUs();
     laneSetup.sound = offered.sound;
-    laneSetup.videoStartSeq = static_cast<uint16_t>(randombytes_random() & 0xFFFFU);
-    laneSetup.videoStartTs = randombytes_random();
-    laneSetup.audioStartSeq = static_cast<uint16_t>(randombytes_random() & 0xFFFFU);
-    laneSetup.audioStartTs = randombytes_random();
+    laneSetup.videoStartSeq = static_cast<uint16_t>(crypto.randomU32() & 0xFFFFU);
+    laneSetup.videoStartTs = crypto.randomU32();
+    laneSetup.audioStartSeq = static_cast<uint16_t>(crypto.randomU32() & 0xFFFFU);
+    laneSetup.audioStartTs = crypto.randomU32();
 
     {
         const std::lock_guard<TrackedMutex> lock(svc.mutex_);
@@ -205,7 +205,7 @@ void CastSessionSupervisor::stepDtls(ScreenService& svc) {
 
     const auto flushDtlsOut = [&]() {
         bool sentAny = false;
-        std::array<uint8_t, net::DtlsTransport::MAX_DATAGRAM_BYTES> out{};
+        std::array<uint8_t, IScreenDtlsTransport::MAX_DATAGRAM_BYTES> out{};
         size_t n = 0U;
         while ((n = activeCast_->dtls->pollOutgoing(out)) > 0U) {
             DtlsDatagram* cell = lane->dtlsOutbound.claim();
@@ -236,40 +236,27 @@ void CastSessionSupervisor::stepDtls(ScreenService& svc) {
 
     flushDtlsOut();
 
-    const net::DtlsTransport::State st = activeCast_->dtls->state();
-    if (st == net::DtlsTransport::State::Established && !activeCast_->srtpReady) {
-        const std::optional<net::SrtpKeyMaterial>& keys = activeCast_->dtls->srtpKeys();
-        if (!keys) {
-            const CastRef dev = activeCast_->device;
-            const std::string sid = activeCast_->streamId;
-            dropActiveMedia(svc, false);
-            svc.castMediaBridge_->sendLoseStream(dev, sid);
-            return;
-        }
-        auto sealer = net::SrtpSession::create(
-            keys->profile, std::span(keys->localOutbound.key).first(keys->localOutbound.keyLen),
-            std::span(keys->localOutbound.salt).first(keys->localOutbound.saltLen),
-            net::SrtpSession::Direction::Protect);
-        auto opener = net::SrtpSession::create(
-            keys->profile, std::span(keys->remoteInbound.key).first(keys->remoteInbound.keyLen),
-            std::span(keys->remoteInbound.salt).first(keys->remoteInbound.saltLen),
-            net::SrtpSession::Direction::Unprotect);
-        if (!sealer || !opener) {
-            const CastRef dev = activeCast_->device;
-            const std::string sid = activeCast_->streamId;
-            dropActiveMedia(svc, false);
-            svc.castMediaBridge_->sendLoseStream(dev, sid);
-            return;
-        }
-        {
+    const DtlsTransportState st = activeCast_->dtls->state();
+    if (st == DtlsTransportState::Established && !activeCast_->srtpReady) {
+        const std::optional<SrtpKeyMaterial>& keys = activeCast_->dtls->srtpKeys();
+        bool installed = false;
+        if (keys) {
             const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-            svc.lanes_.installCastSrtp(activeCast_->laneId, std::move(sealer), std::move(opener));
+            installed = svc.lanes_.installCastSrtpKeys(activeCast_->laneId, *keys);
+        }
+        if (!installed) {
+            const CastRef dev = activeCast_->device;
+            const std::string sid = activeCast_->streamId;
+            dropActiveMedia(svc, false);
+            svc.castMediaBridge_->sendLoseStream(dev, sid);
+            return;
         }
         if (activeCast_->sctpEnabled && !activeCast_->sctp) {
+            auto& crypto = svc.crypto();
             cast::SctpConfig sctpCfg;
-            sctpCfg.localInitiateTag = randomNonZero32();
-            sctpCfg.localInitialTsn = randombytes_random();
-            randombytes_buf(sctpCfg.cookieSecret.data(), sctpCfg.cookieSecret.size());
+            sctpCfg.localInitiateTag = crypto.randomNonZero32();
+            sctpCfg.localInitialTsn = crypto.randomU32();
+            crypto.randomBytes(sctpCfg.cookieSecret.data(), sctpCfg.cookieSecret.size());
             activeCast_->sctp = std::make_unique<cast::SctpAssociation>(sctpCfg);
         }
         activeCast_->srtpReady = true;
@@ -295,17 +282,11 @@ void CastSessionSupervisor::stepDtls(ScreenService& svc) {
                 continue;
             }
             const std::string_view payload(reinterpret_cast<const char*>(msgBuf.data()), msgLen);
-            const auto parsedMsg = Json::parse(payload, nullptr, false);
-            if (parsedMsg.is_object() && jsonStr(parsedMsg, "t") == "ping") {
-                JsonOut pong;
-                pong["t"] = "pong";
-                if (parsedMsg.contains("id")) { pong["id"] = parsedMsg["id"]; }
-                if (parsedMsg.contains("t0")) { pong["t0"] = parsedMsg["t0"]; }
-                pong["senderNowMs"] = unixEpochNowUs() / 1000ULL;
-                const std::string reply = pong.dump();
+            if (const std::optional<std::string> reply =
+                    cast::handleCastMetaInboundPing(payload, unixEpochNowUs() / 1000ULL)) {
                 activeCast_->sctp->sendMessage(msgMeta.streamId, cast::SCTP_PPID_STRING,
-                                               reinterpret_cast<const uint8_t*>(reply.data()),
-                                               reply.size(), nowUs);
+                                               reinterpret_cast<const uint8_t*>(reply->data()),
+                                               reply->size(), nowUs);
             }
         }
 
@@ -313,11 +294,8 @@ void CastSessionSupervisor::stepDtls(ScreenService& svc) {
         while (const CastFrameMeta* fm = lane->frameMeta.front()) {
             if (metaCh != nullptr && metaCh->open &&
                 activeCast_->sctp->state() == cast::SctpState::Established) {
-                JsonOut frameMsg;
-                frameMsg["t"] = "frame";
-                frameMsg["drawMs"] = fm->drawMs;
-                frameMsg["rtpTs"] = fm->rtpTimestamp;
-                const std::string line = frameMsg.dump();
+                const std::string line =
+                    cast::encodeCastMetaFrameTiming(fm->drawMs, fm->rtpTimestamp);
                 activeCast_->sctp->sendMessage(metaCh->streamId, cast::SCTP_PPID_STRING,
                                                reinterpret_cast<const uint8_t*>(line.data()),
                                                line.size(), nowUs);
@@ -335,7 +313,7 @@ void CastSessionSupervisor::stepDtls(ScreenService& svc) {
         flushDtlsOut();
     }
 
-    if (st == net::DtlsTransport::State::Failed || st == net::DtlsTransport::State::Closed ||
+    if (st == DtlsTransportState::Failed || st == DtlsTransportState::Closed ||
         lane->lost.load(std::memory_order_acquire)) {
         const CastRef dev = activeCast_->device;
         const std::string sid = activeCast_->streamId;

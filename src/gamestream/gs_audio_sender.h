@@ -6,7 +6,7 @@
 //   - Optional AES-128-CBC encryption using pre-allocated EVP_CIPHER_CTX
 #pragma once
 
-#include "adapters/screen/gf_kernel.h"
+#include "core/screen/gf_kernel.h"
 #include "gamestream/gs_types.h"
 #include "gamestream/gs_video_sender.h"
 

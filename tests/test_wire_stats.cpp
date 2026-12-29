@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
-#include "../src/app/wire_stats.h"
+#include "../src/core/wire_stats.h"
 #include "../src/core/wire_message.h"
 
 #include <iostream>

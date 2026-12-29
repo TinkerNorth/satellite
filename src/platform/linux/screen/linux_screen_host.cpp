@@ -17,54 +17,8 @@
 
 namespace satellite::screen::linuxos {
 
-namespace {
-
-class SharedLinuxVirtualDisplayPort final : public IVirtualDisplayPort {
-  public:
-    explicit SharedLinuxVirtualDisplayPort(std::shared_ptr<LinuxVirtualDisplayPort> inner)
-        : inner_(std::move(inner)) {}
-    VirtualDisplayDriverInfo probeDriver() override { return inner_->probeDriver(); }
-    VirtualDisplayState startVirtualDisplay(const VirtualDisplayStartSpec& spec,
-                                            std::string& errorDetail) override {
-        return inner_->startVirtualDisplay(spec, errorDetail);
-    }
-    void stopVirtualDisplay() override { inner_->stopVirtualDisplay(); }
-    VirtualDisplayState currentState() const override { return inner_->currentState(); }
-
-  private:
-    std::shared_ptr<LinuxVirtualDisplayPort> inner_;
-};
-
-class SharedLinuxDisplayTopologyPort final : public IDisplayTopologyPort {
-  public:
-    explicit SharedLinuxDisplayTopologyPort(std::shared_ptr<LinuxDisplayTopologyPort> inner)
-        : inner_(std::move(inner)) {}
-    std::vector<DisplayDescriptor> listDisplays() override { return inner_->listDisplays(); }
-    bool supportsBlankingPhysical() const noexcept override {
-        return inner_->supportsBlankingPhysical();
-    }
-    bool blankPhysicalMonitors(const std::string& virtualDisplayId,
-                               std::string& errorDetail) override {
-        return inner_->blankPhysicalMonitors(virtualDisplayId, errorDetail);
-    }
-    bool restorePhysicalMonitors(std::string& errorDetail) override {
-        return inner_->restorePhysicalMonitors(errorDetail);
-    }
-    bool recoverFromDirtyJournalOnStartup(std::string& errorDetail) override {
-        return inner_->recoverFromDirtyJournalOnStartup(errorDetail);
-    }
-    bool physicalMonitorsBlanked() const noexcept override {
-        return inner_->physicalMonitorsBlanked();
-    }
-
-  private:
-    std::shared_ptr<LinuxDisplayTopologyPort> inner_;
-};
-
-} // namespace
-
-LinuxOwnedScreenPorts makeLinuxScreenPorts(ScreenHostCallbacks callbacks) {
-    LinuxOwnedScreenPorts out;
+NativeOwnedScreenPorts makeLinuxScreenPorts(ScreenHostCallbacks callbacks) {
+    NativeOwnedScreenPorts out;
     auto vdisplay = std::make_shared<LinuxVirtualDisplayPort>();
     auto topology = std::make_shared<LinuxDisplayTopologyPort>(vdisplay);
     out.picture = std::make_unique<LinuxPicturePort>(std::move(callbacks.loadRestoreToken),
@@ -74,8 +28,10 @@ LinuxOwnedScreenPorts makeLinuxScreenPorts(ScreenHostCallbacks callbacks) {
     out.apps = std::make_unique<LinuxAppsPort>();
     out.cast = std::make_unique<NoCast>();
     out.keepAwake = std::make_unique<LinuxKeepAwakePort>();
-    out.virtualDisplay = std::make_unique<SharedLinuxVirtualDisplayPort>(std::move(vdisplay));
-    out.topology = std::make_unique<SharedLinuxDisplayTopologyPort>(std::move(topology));
+    out.virtualDisplay =
+        std::make_unique<SharedVirtualDisplayPort<LinuxVirtualDisplayPort>>(std::move(vdisplay));
+    out.topology =
+        std::make_unique<SharedDisplayTopologyPort<LinuxDisplayTopologyPort>>(std::move(topology));
     out.virtualDisplayPool = std::make_unique<LinuxVirtualDisplayPool>();
     // Keep encodePoolFactories unset on Linux until LinuxDisplayCaptureHub drives live
     // PipeWire/X11 capture producers so single- and multi-session playback uses LinuxPicturePort.
@@ -83,3 +39,11 @@ LinuxOwnedScreenPorts makeLinuxScreenPorts(ScreenHostCallbacks callbacks) {
 }
 
 } // namespace satellite::screen::linuxos
+
+namespace satellite::screen {
+
+NativeOwnedScreenPorts makeNativeScreenPorts(ILogPort* /*log*/, ScreenHostCallbacks callbacks) {
+    return linuxos::makeLinuxScreenPorts(std::move(callbacks));
+}
+
+} // namespace satellite::screen

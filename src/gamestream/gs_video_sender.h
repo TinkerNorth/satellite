@@ -8,7 +8,7 @@
 //   - Live lock-free ABR & LTR feedback engine reacting to Moonlight 0x5502 packets
 #pragma once
 
-#include "adapters/screen/gf_kernel.h"
+#include "core/screen/gf_kernel.h"
 #include "gamestream/gs_types.h"
 
 #include <array>

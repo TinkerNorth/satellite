@@ -370,6 +370,14 @@ class IClientPort {
     }
 };
 
+// Socket lifecycle seam implemented by ClientAdapter so net/receiver.cpp binds
+// and flushes the shared UDP socket without depending on src/adapters/.
+class IClientTransport : public IClientPort {
+  public:
+    virtual void setSocketHandle(intptr_t handle) = 0;
+    virtual void flush() noexcept = 0;
+};
+
 // The screen state notice (0x0018, protocol 6), payload: screenEpoch u32 BE.
 // Its own port, so a client port without a screen lane stays as it is. Called on
 // the receive thread at a heartbeat and on whichever thread moved the epoch, so

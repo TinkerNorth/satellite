@@ -1217,8 +1217,7 @@ JsonOut screenStateJson(const ScreenDocument& document, const std::string& deskt
     return j;
 }
 
-JsonOut screenLibraryJson(const ScreenService::LibraryDocument& library,
-                          const std::string& desktopName) {
+JsonOut screenLibraryJson(const LibraryDocument& library, const std::string& desktopName) {
     JsonOut j;
     j["epoch"] = library.epoch;
     j["catalogVersion"] = library.catalogVersion;
@@ -1338,7 +1337,7 @@ JsonOut screenCheckJson(const ScreenCheck& check) {
     return j;
 }
 
-JsonOut screenDebugJson(ScreenService& screen) {
+JsonOut screenDebugJson(IScreenServiceApi& screen) {
     const HostMediaSupport support = screen.mediaSupport();
     JsonOut j;
     j["available"] = support.screenAvailable;
