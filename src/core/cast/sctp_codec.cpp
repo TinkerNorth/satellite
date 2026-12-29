@@ -20,7 +20,7 @@ constexpr std::uint8_t SCTP_FAST_REXMIT_GAP_THRESHOLD = 3U;
 constexpr std::uint32_t CRC32C_INITIAL = 0xFFFFFFFFU;
 constexpr std::uint32_t CRC32C_POLY = 0x82F63B78U; // Castagnoli (RFC 3309 / RFC 4960)
 
-constexpr std::array<std::uint32_t, 256> makeCrc32cTable() noexcept {
+constexpr std::array<std::uint32_t, 256> CRC32C_TABLE = []() constexpr noexcept {
     std::array<std::uint32_t, 256> table{};
     for (std::uint32_t i = 0U; i < 256U; ++i) {
         std::uint32_t c = i;
@@ -30,9 +30,7 @@ constexpr std::array<std::uint32_t, 256> makeCrc32cTable() noexcept {
         table[i] = c;
     }
     return table;
-}
-
-constexpr std::array<std::uint32_t, 256> CRC32C_TABLE = makeCrc32cTable();
+}();
 
 std::uint32_t crc32cUpdate(std::uint32_t crc, const std::uint8_t* data, std::size_t size) noexcept {
     for (std::size_t i = 0U; i < size; ++i) {

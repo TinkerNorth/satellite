@@ -295,10 +295,10 @@ EncodePipelinePool::attachStream(uint32_t streamId, const DisplayCaptureHubStart
             info.level = EncodeAllocationLevel::Exhausted;
             return info;
         }
-        auto [inserted, ok] =
+        const auto [inserted, didInsert] =
             hubs_.emplace(hubSpec.sourceId, HubEntry{hubSpec.sourceId, std::move(hub), 0U});
         hubIt = inserted;
-        createdHub = true;
+        createdHub = didInsert;
     }
 
     auto fanout = std::make_unique<FanoutPictureSink>();
