@@ -334,8 +334,8 @@ bool WinDisplayCaptureHub::initializeOnThread(std::string& errorDetail) {
                                   (!dxgiTargetId.empty() && dxgiTargetId != "primary");
         bool dxgiOk = false;
         const int maxAttempts = (startSpec_.kind == DisplaySourceKind::Virtual) ? 15 : 1;
-        for (int attempt = 0; attempt < maxAttempts && !stopRequested_.load(std::memory_order_acquire);
-             ++attempt) {
+        for (int attempt = 0;
+             attempt < maxAttempts && !stopRequested_.load(std::memory_order_acquire); ++attempt) {
             if (source_->initializeDxgi(errorDetail, errCode, dxgiTargetId, strictTarget)) {
                 dxgiOk = true;
                 break;
@@ -669,7 +669,8 @@ bool WinDisplayCaptureHub::tryBindDirectSingleConsumer(IDirectFrameConsumer* con
 }
 
 void WinDisplayCaptureHub::unbindDirectSingleConsumer(IDirectFrameConsumer* consumer) noexcept {
-    if (consumer == nullptr || publishedDirectConsumer_.load(std::memory_order_acquire) != consumer) {
+    if (consumer == nullptr ||
+        publishedDirectConsumer_.load(std::memory_order_acquire) != consumer) {
         return;
     }
     if (!running() || !directOpEvent_ || !directOpDoneEvent_) { return; }
@@ -694,7 +695,8 @@ void WinDisplayCaptureHub::processPendingDirectOp() noexcept {
     if (op == DirectOpKind::None) return;
     const ScopedThreadRole coldOp(ThreadRole::Background);
     if (op == DirectOpKind::Bind) {
-        if (directConsumer_ == nullptr && pendingDirectConsumer_ != nullptr && device_ && context_) {
+        if (directConsumer_ == nullptr && pendingDirectConsumer_ != nullptr && device_ &&
+            context_) {
             const DisplayCaptureHubInfo hubInfo = info();
             pendingDirectResult_ = pendingDirectConsumer_->onDirectAttach(
                 device_.get(), context_.get(), hubInfo, pendingDirectError_);
@@ -933,8 +935,10 @@ void WinDisplayCaptureHub::captureLoop() {
             const DXGI_FORMAT srcFmt = acq.gpuTexture != nullptr
                                            ? dxgiFormatForTexture(acq.gpuTexture)
                                            : DXGI_FORMAT_B8G8R8A8_UNORM;
-            const uint32_t w = acq.width > 0U ? acq.width : ringWidth_.load(std::memory_order_relaxed);
-            const uint32_t h = acq.height > 0U ? acq.height : ringHeight_.load(std::memory_order_relaxed);
+            const uint32_t w =
+                acq.width > 0U ? acq.width : ringWidth_.load(std::memory_order_relaxed);
+            const uint32_t h =
+                acq.height > 0U ? acq.height : ringHeight_.load(std::memory_order_relaxed);
 
             CapturedFrameMetaCopy payload;
             payload.capturedAtSteadyNs =
@@ -953,9 +957,9 @@ void WinDisplayCaptureHub::captureLoop() {
             payload.cursorEmbedded = true;
 
             if (directConsumer_ != nullptr && acq.gpuTexture != nullptr) {
-                const bool ok = directConsumer_->onDirectFrame(
-                    acq.gpuTexture, payload, true, CursorOverlay{}, false, CursorShapeKind::None,
-                    0U, 0U, 0U, {});
+                const bool ok =
+                    directConsumer_->onDirectFrame(acq.gpuTexture, payload, true, CursorOverlay{},
+                                                   false, CursorShapeKind::None, 0U, 0U, 0U, {});
                 if (startSpec_.kind == DisplaySourceKind::Virtual) recordVirtualFrameDelivered();
                 if (!ok) {
                     directConsumer_->onDirectDetach();
@@ -1025,8 +1029,7 @@ void WinDisplayCaptureHub::captureLoop() {
                 cu.displayKey = displayKey_;
                 cu.x = static_cast<uint16_t>(std::clamp<int32_t>(acq.cursor.x, 0, 65535));
                 cu.y = static_cast<uint16_t>(std::clamp<int32_t>(acq.cursor.y, 0, 65535));
-                cu.width =
-                    static_cast<uint16_t>(std::min<uint32_t>(acq.cursorShapeWidth, 65535U));
+                cu.width = static_cast<uint16_t>(std::min<uint32_t>(acq.cursorShapeWidth, 65535U));
                 cu.height =
                     static_cast<uint16_t>(std::min<uint32_t>(acq.cursorShapeHeight, 65535U));
                 cu.visible = acq.cursor.visible;
@@ -1096,8 +1099,10 @@ void WinDisplayCaptureHub::captureLoop() {
             const DXGI_FORMAT srcFmt = acq.gpuTexture != nullptr
                                            ? dxgiFormatForTexture(acq.gpuTexture)
                                            : DXGI_FORMAT_B8G8R8A8_UNORM;
-            const uint32_t w = acq.width > 0U ? acq.width : ringWidth_.load(std::memory_order_relaxed);
-            const uint32_t h = acq.height > 0U ? acq.height : ringHeight_.load(std::memory_order_relaxed);
+            const uint32_t w =
+                acq.width > 0U ? acq.width : ringWidth_.load(std::memory_order_relaxed);
+            const uint32_t h =
+                acq.height > 0U ? acq.height : ringHeight_.load(std::memory_order_relaxed);
             if (!ownedRing_ || w != ownedRing_->width || h != ownedRing_->height ||
                 srcFmt != ownedRing_->format) {
                 std::string reallocErr;

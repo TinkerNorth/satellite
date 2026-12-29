@@ -42,8 +42,9 @@ NativeOwnedScreenPorts makeLinuxScreenPorts(ScreenHostCallbacks callbacks) {
 
 namespace satellite::screen {
 
-NativeOwnedScreenPorts makeNativeScreenPorts(ILogPort* /*log*/, ScreenHostCallbacks callbacks) {
-    return linuxos::makeLinuxScreenPorts(std::move(callbacks));
+NativeOwnedScreenPorts makeNativeScreenPorts(ILogPort* /*log*/,
+                                             const ScreenHostCallbacks& callbacks) {
+    return linuxos::makeLinuxScreenPorts(callbacks);
 }
 
 } // namespace satellite::screen

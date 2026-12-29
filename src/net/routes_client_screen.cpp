@@ -22,11 +22,7 @@
 #include <string>
 
 using satellite::Json;
-using satellite::jsonBool;
-using satellite::jsonDump;
 using satellite::JsonOut;
-using satellite::jsonRequestBody;
-using satellite::jsonStr;
 
 using Request = httplib::Request;
 using Response = httplib::Response;
@@ -266,8 +262,7 @@ void screenAppArtRoute(const RouteServices& services, const Request& req, Respon
 }
 
 void replyV8DomainError(Response& res, satellite::screen::DomainError err,
-                        uint32_t maxVirtualDisplays = 0U,
-                        const std::string& fallbackDisplayId = {},
+                        uint32_t maxVirtualDisplays = 0U, const std::string& fallbackDisplayId = {},
                         const std::string& installedVersion = {},
                         const std::string& bundledVersion = {}) {
     using satellite::screen::DomainError;
@@ -290,8 +285,8 @@ void listStreamsV8Route(const RouteServices& services, const Request& req, Respo
     ClientAuth auth;
     if (!screenAuthed(services, req, res, auth)) { return; }
     const auto roster = services.screen->streamsRoster(auth.deviceId, auth.device.role);
-    replyJson(res, jsonDump(satellite::screen::streamsRosterJson(
-                       roster, auth.device.role == DeviceRole::Admin)));
+    replyJson(res, jsonDump(satellite::screen::streamsRosterJson(roster, auth.device.role ==
+                                                                             DeviceRole::Admin)));
 }
 
 void createStreamV8Route(const RouteServices& services, const Request& req, Response& res) {

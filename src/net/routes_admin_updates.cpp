@@ -12,12 +12,8 @@
 
 #include <string>
 
-using satellite::buildUpdateJson;
 using satellite::Json;
-using satellite::jsonBool;
-using satellite::jsonDump;
 using satellite::JsonOut;
-using satellite::jsonStr;
 
 using Request = httplib::Request;
 using Response = httplib::Response;

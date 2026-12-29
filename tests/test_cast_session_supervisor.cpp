@@ -108,7 +108,10 @@ class FakeCryptoPort final : public IScreenCryptoPort {
         for (size_t i = 0U; i < len; ++i) { dst[i] = static_cast<uint8_t>(i + 0xA0U); }
     }
     uint32_t randomU32() noexcept override { return ++counter; }
-    std::string randomIceToken(size_t length) override { return std::string(length, 'a'); }
+    std::string randomIceToken(size_t length) override {
+        std::string token(length, 'a');
+        return token;
+    }
     void secureZero(void*, size_t) noexcept override {}
     MediaKeyBytes deriveMediaKey(const CryptoKey&, const StreamSalt&, const ViewerSalt&,
                                  MediaDirection, uint32_t) const noexcept override {
@@ -224,7 +227,9 @@ void testLaunchAppInfoArtCapOffLockAndOffOnPort() {
 
     // Small valid PNG header -> embedded as base64 data URL, with ZERO onPort calls!
     AppArtFile smallPng;
-    smallPng.bytes = std::string("\x89PNG\r\n\x1a\n" "payload", 15U);
+    smallPng.bytes = std::string("\x89PNG\r\n\x1a\n"
+                                 "payload",
+                                 15U);
     host.artResult.status = ArtLookupStatus::Found;
     host.artResult.file = smallPng;
 
@@ -330,9 +335,13 @@ void testOfferDtlsSrtpAndDropCloseNotify() {
     host.lane->dtlsInbound.publish();
 
     sup.convergeMedia(host);
-    CHECK(sup.activeCast()->srtpReady);
+    const auto& active = sup.activeCast();
+    CHECK(active.has_value());
+    if (active.has_value()) {
+        CHECK(active->srtpReady);
+        CHECK(active->sctp != nullptr);
+    }
     CHECK(host.srtpInstallCalls == 1);
-    CHECK(sup.activeCast()->sctp != nullptr);
 
     // Losing H.264 encoder fails and drops Cast cleanly with close_notify.
     HostScreen noH264{};

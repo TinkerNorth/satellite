@@ -205,8 +205,7 @@ AudioStreamCounts OutboundAudioRouter::counts() const noexcept {
         counters_.speakerSilenceSuppressed.load(std::memory_order_relaxed);
     out.speakerEncodeFailed = counters_.speakerEncodeFailed.load(std::memory_order_relaxed);
     out.hapticSent = counters_.hapticSent.load(std::memory_order_relaxed);
-    out.hapticSilenceSuppressed =
-        counters_.hapticSilenceSuppressed.load(std::memory_order_relaxed);
+    out.hapticSilenceSuppressed = counters_.hapticSilenceSuppressed.load(std::memory_order_relaxed);
     out.hapticEncodeFailed = counters_.hapticEncodeFailed.load(std::memory_order_relaxed);
     out.hapticReducedToRumble = counters_.hapticReducedToRumble.load(std::memory_order_relaxed);
     return out;

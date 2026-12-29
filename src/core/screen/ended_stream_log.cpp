@@ -64,9 +64,7 @@ bool EndedStreamLog::expire(uint64_t nowUs) {
 std::optional<uint64_t> EndedStreamLog::nextDueUs() const noexcept {
     std::optional<uint64_t> due;
     for (const EndedEntry& e : endedEntries_) {
-        if (e.device != 0U) {
-            due = due ? std::min(*due, e.lapsesAtUs) : e.lapsesAtUs;
-        }
+        if (e.device != 0U) { due = due ? std::min(*due, e.lapsesAtUs) : e.lapsesAtUs; }
     }
     return due;
 }

@@ -45,9 +45,9 @@ bool plugsInRound(const PadChange& pad, bool secondRound) noexcept {
     return plugs && pad.serial != 0U && pad.waits == secondRound;
 }
 
-void planPad(const Connection& conn, const ControllerDescriptor& desc,
-             const IGamepadPort& backend, SerialPool& serials,
-             const std::function<void(uint32_t)>& onSerialAllocated, PadChange& pad) {
+void planPad(const Connection& conn, const ControllerDescriptor& desc, const IGamepadPort& backend,
+             SerialPool& serials, const std::function<void(uint32_t)>& onSerialAllocated,
+             PadChange& pad) {
     pad.desc = desc;
     if (desc.ctrlIdx >= MAX_CONTROLLERS_PER_CONN) {
         pad.result = APPLY_ERR_INVALID_INDEX;

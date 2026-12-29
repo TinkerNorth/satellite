@@ -80,19 +80,19 @@ bool WinEncodePipeline::fulfillPendingDirectOrder() noexcept {
     in.forceKeyframe = forceKey;
     in.isRepair = order->kind == PictureOrderKind::Repair;
     in.isAgain = order->kind == PictureOrderKind::Again;
-    in.bitsPerSecond =
-        order->bitsPerSecond > 0U ? order->bitsPerSecond : targetBps_.load(std::memory_order_acquire);
+    in.bitsPerSecond = order->bitsPerSecond > 0U ? order->bitsPerSecond
+                                                 : targetBps_.load(std::memory_order_acquire);
     in.targetBytes = order->targetBytes;
     in.maxBytes = order->maxBytes;
 
     const auto t0 = std::chrono::steady_clock::now();
     const auto captureWaitUs = static_cast<uint32_t>(std::max<int64_t>(
-        0, std::chrono::duration_cast<std::chrono::microseconds>(t0 - directLastCapturedAt_)
-               .count()));
+        0,
+        std::chrono::duration_cast<std::chrono::microseconds>(t0 - directLastCapturedAt_).count()));
     const WinEncodeOutput out = encoder_->encode(in);
     const auto t1 = std::chrono::steady_clock::now();
-    const auto encodeUs = static_cast<uint32_t>(
-        std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count()));
+    const auto encodeUs = static_cast<uint32_t>(std::max<int64_t>(
+        0, std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count()));
 
     if (out.status == WinEncodeStatus::Ok) {
         EncodedPicture pic;
@@ -427,9 +427,9 @@ void WinEncodePipeline::shutdownConverterAndEncoder() noexcept {
     converter_.shutdown();
 }
 
-bool WinEncodePipeline::initConverterAndEncoder(const EncodePipelineStart& spec,
-                                                ID3D11Device* dev, ID3D11DeviceContext* ctx,
-                                                std::string& errorDetail, int64_t& errorCode) {
+bool WinEncodePipeline::initConverterAndEncoder(const EncodePipelineStart& spec, ID3D11Device* dev,
+                                                ID3D11DeviceContext* ctx, std::string& errorDetail,
+                                                int64_t& errorCode) {
     const uint32_t outW = spec.video.width > 0U ? spec.video.width : 1920U;
     const uint32_t outH = spec.video.height > 0U ? spec.video.height : 1080U;
     bool wantHdr10 =
@@ -579,10 +579,10 @@ bool WinEncodePipeline::initCrossAdapterTransfer(uint32_t targetLuidLow, int32_t
             (SUCCEEDED(createSrcHr) && sharedSrc)
                 ? sharedSrc->QueryInterface(__uuidof(IDXGIResource1), dxgiRes.vput())
                 : E_FAIL;
-        const HRESULT shareHr = (SUCCEEDED(qiResHr) && dxgiRes)
-                                    ? dxgiRes->CreateSharedHandle(nullptr, kSharedHandleAllAccess,
-                                                                  nullptr, &rawHandle)
-                                    : E_FAIL;
+        const HRESULT shareHr =
+            (SUCCEEDED(qiResHr) && dxgiRes)
+                ? dxgiRes->CreateSharedHandle(nullptr, kSharedHandleAllAccess, nullptr, &rawHandle)
+                : E_FAIL;
         if (SUCCEEDED(shareHr) && rawHandle != nullptr &&
             SUCCEEDED(encodeDevice_->QueryInterface(__uuidof(ID3D11Device1), encDev1.vput())) &&
             encDev1 &&
@@ -761,9 +761,8 @@ bool WinEncodePipeline::openEncoder(const EncodePipelineStart& spec, ID3D11Devic
     }
     // 4. Final fallback: built-in MFT software encoder (SDR only; never forces HDR10).
     if (!useHdr10 || spec.allowSoftwareFallback) {
-        candidates.push_back(
-            {WinEncoderBackend::MftSoftware, false, hubInfo.adapterLuidLow,
-             hubInfo.adapterLuidHigh, hubInfo.adapterDeviceId});
+        candidates.push_back({WinEncoderBackend::MftSoftware, false, hubInfo.adapterLuidLow,
+                              hubInfo.adapterLuidHigh, hubInfo.adapterDeviceId});
     }
 
     for (const auto& cand : candidates) {
@@ -854,9 +853,8 @@ void WinEncodePipeline::encodeLoop() {
         // ERR-R4-06: re-composite cached frame on cursor-only updates for !cursorChannel viewers.
         const uint64_t curCursorPoseGen =
             !spec_.video.cursorChannel ? hub_->cursorPoseGeneration() : lastCursorPoseGen;
-        const bool cursorOnlyRefresh =
-            !spec_.video.cursorChannel && hasConvertedFrame &&
-            (curCursorPoseGen != lastCursorPoseGen);
+        const bool cursorOnlyRefresh = !spec_.video.cursorChannel && hasConvertedFrame &&
+                                       (curCursorPoseGen != lastCursorPoseGen);
 
         uint32_t slotIdx = 0U;
         CapturedFrameMetaCopy meta;

@@ -36,20 +36,12 @@
 #include <set>
 #include <string>
 
-using satellite::applyConfigPatch;
-using satellite::buildDebugJson;
-using satellite::buildStatusJson;
 using satellite::ConfigEffects;
 using satellite::ConfigEffectSinks;
-using satellite::configPatchLogLine;
 using satellite::ConfigPatchOutcome;
-using satellite::feedbackLaneName;
 using satellite::Json;
-using satellite::jsonDump;
 using satellite::JsonOut;
-using satellite::jsonStr;
 using satellite::PortRefusal;
-using satellite::refusalName;
 using satellite::StatusFields;
 
 using Request = httplib::Request;
@@ -302,7 +294,7 @@ void unplugControllerAdminRoute(SessionService& svc, const Request& req, Respons
 }
 
 satellite::ControllerDbService* controllerDbOr503(satellite::ControllerDbService* db,
-                                                   Response& res) {
+                                                  Response& res) {
     if (db == nullptr) replyError(res, 503, "controller database not loaded");
     return db;
 }

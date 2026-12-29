@@ -24,17 +24,8 @@
 #include <string>
 #include <vector>
 
-using satellite::capsJsonObj;
 using satellite::Json;
-using satellite::jsonBool;
-using satellite::jsonDump;
-using satellite::jsonObject;
 using satellite::JsonOut;
-using satellite::jsonRequestBody;
-using satellite::jsonStr;
-using satellite::parseControllerDescriptors;
-using satellite::parseDescriptorObject;
-using satellite::saturateToByte;
 
 using Request = httplib::Request;
 using Response = httplib::Response;
@@ -332,8 +323,7 @@ Json controllerAudioGrants(const SessionService& svc) {
 }
 
 void readOtherClients(const SessionService::ConnectionsSnapshot& snap,
-                      const std::string& connectionId,
-                      satellite::ConnectionDiagnosticsInput& in) {
+                      const std::string& connectionId, satellite::ConnectionDiagnosticsInput& in) {
     for (const auto& cs : snap.connections) {
         if (cs.connectionId != connectionId) {
             in.others.push_back({cs.deviceId, cs.deviceName, cs.clientIP});

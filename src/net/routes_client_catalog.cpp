@@ -22,7 +22,6 @@
 #include <string>
 #include <vector>
 
-using satellite::jsonDump;
 using satellite::JsonOut;
 
 using Request = httplib::Request;

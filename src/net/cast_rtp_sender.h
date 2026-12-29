@@ -54,8 +54,8 @@ class SenderBatch {
     std::span<uint8_t> slotBuffer(size_t index) noexcept { return std::span(buffers_[index]); }
     std::span<uint8_t> currentBuffer() noexcept { return std::span(buffers_[batched_]); }
     std::span<uint8_t> message() noexcept {
-        return std::span(buffers_[batched_]).subspan(MEDIA_CLEAR_HEADER_BYTES,
-                                                     MEDIA_INNER_MAX_BYTES);
+        return std::span(buffers_[batched_])
+            .subspan(MEDIA_CLEAR_HEADER_BYTES, MEDIA_INNER_MAX_BYTES);
     }
 
     void pushSealed(const MediaAddress& to, std::span<const uint8_t> datagram) noexcept {

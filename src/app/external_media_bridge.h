@@ -42,9 +42,13 @@ class ExternalMediaBridge {
     void setTargetBitrateBps(uint64_t bps, IPicturePort& orderPort) noexcept;
 
     void requestStopFromDomain() noexcept { stopRequested_.store(true, std::memory_order_release); }
-    bool takeStopRequested() noexcept { return stopRequested_.exchange(false, std::memory_order_acq_rel); }
+    bool takeStopRequested() noexcept {
+        return stopRequested_.exchange(false, std::memory_order_acq_rel);
+    }
     void markEpochMoved() noexcept { epochMoved_.store(true, std::memory_order_release); }
-    bool takeEpochMoved() noexcept { return epochMoved_.exchange(false, std::memory_order_acq_rel); }
+    bool takeEpochMoved() noexcept {
+        return epochMoved_.exchange(false, std::memory_order_acq_rel);
+    }
 
     // ---- Caller-locked (`screen.state`) state operations ----
     bool hasActiveLocked() const noexcept { return media_.has_value(); }

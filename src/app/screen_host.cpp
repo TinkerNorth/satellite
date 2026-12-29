@@ -58,7 +58,7 @@ ScreenHostPorts ScreenHostPorts::make(bool synthetic, ILogPort* log,
         out.virtualDisplay_ = std::make_unique<NullVirtualDisplayPort>();
         out.topology_ = std::make_unique<NullDisplayTopologyPort>();
     } else {
-        NativeOwnedScreenPorts native = makeNativeScreenPorts(log, std::move(callbacks));
+        NativeOwnedScreenPorts native = makeNativeScreenPorts(log, callbacks);
         out.picture_ = std::move(native.picture);
         out.sound_ = std::move(native.sound);
         out.apps_ = std::move(native.apps);

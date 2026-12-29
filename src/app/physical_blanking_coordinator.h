@@ -27,7 +27,9 @@ class PhysicalBlankingCoordinator {
 
     // ---- Lock-free request/flag operations ----
     void requestRestore() noexcept { requested_.store(true, std::memory_order_release); }
-    bool takeRestoreRequested() noexcept { return requested_.exchange(false, std::memory_order_acq_rel); }
+    bool takeRestoreRequested() noexcept {
+        return requested_.exchange(false, std::memory_order_acq_rel);
+    }
     bool isRestoreRequested() const noexcept { return requested_.load(std::memory_order_acquire); }
 
     // ---- Caller-locked (`screen.state`) state queries & mutations ----
@@ -61,9 +63,9 @@ class PhysicalBlankingCoordinator {
         bool stillBlanked = false;
         std::string error;
     };
-    static RestoreOutcome runRestoreOffLock(IPicturePort& picturePort,
-                                            IDisplayTopologyPort& topologyPort,
-                                            const std::function<void(const std::function<void()>&)>& runOnPort);
+    static RestoreOutcome
+    runRestoreOffLock(IPicturePort& picturePort, IDisplayTopologyPort& topologyPort,
+                      const std::function<void(const std::function<void()>&)>& runOnPort);
 
   private:
     BlankingConfirmGuard confirmGuard_;

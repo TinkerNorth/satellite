@@ -211,9 +211,7 @@ class ScreenDomain {
     const AppCloseStates& closeStates() const noexcept { return apps_.closeStates(); }
     std::optional<AppRef> currentApp() const noexcept { return apps_.currentApp(); }
     bool appStarting() const noexcept { return apps_.appStarting(); }
-    bool namesApp(AppRef app) const noexcept {
-        return apps_.namesApp(app) || ended_.namesApp(app);
-    }
+    bool namesApp(AppRef app) const noexcept { return apps_.namesApp(app) || ended_.namesApp(app); }
     ScreenPlaces legacyPlaces() const noexcept { return legacy_.places(); }
     SoundRoute legacySoundRoute() const noexcept { return legacy_.soundRoute(); }
     Place legacyPicturePlace() const noexcept { return legacy_.picturePlace(); }

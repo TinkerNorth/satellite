@@ -145,8 +145,7 @@ DomainEffects LegacyScreenBridge::onHostScreenChanged(LegacyBridgeContext& ctx,
         const bool isVirt =
             s.displayKind == DisplaySourceKind::Virtual ||
             DisplayCatalog::useVirtualEnvelopeFor(ctx.caps, s.quickSettings.displayStrategy);
-        const HostScreen env =
-            ctx.displays.envelopeForDisplay(ctx.caps, s.displaySourceId, isVirt);
+        const HostScreen env = ctx.displays.envelopeForDisplay(ctx.caps, s.displaySourceId, isVirt);
         ViewerDescriptor effViewer;
         const std::optional<StreamParams> next =
             resolveStreamParams(ctx.caps, soundPlays, env, s.baseViewer, s.quickSettings, true,
@@ -263,10 +262,10 @@ DomainLegacyPutOutcome LegacyScreenBridge::cmdLegacyPut(
             : (primaryId.empty() ? std::string("primary") : primaryId);
     const HostScreen env = ctx.displays.envelopeForDisplay(ctx.caps, legacyDisplayId, preferVirt);
 
-    const bool matchesOwnId = own != nullptr &&
-                              (!write.viewer || (own->entry.streamId == write.keep &&
-                                                 write.viewer->port == own->entry.baseViewer.port &&
-                                                 write.viewer->salt == own->entry.baseViewer.salt));
+    const bool matchesOwnId =
+        own != nullptr && (!write.viewer || (own->entry.streamId == write.keep &&
+                                             write.viewer->port == own->entry.baseViewer.port &&
+                                             write.viewer->salt == own->entry.baseViewer.salt));
     const bool canKeepWithoutQs =
         matchesOwnId && (!callerPicture || own->entry.params.video.has_value() || [&] {
             const auto gains = pickVideo(own->effectiveViewer, env);
@@ -481,10 +480,9 @@ DomainLegacyPutOutcome LegacyScreenBridge::cmdLegacyPut(
         const DisplaySourceKind dispKind = DisplaySourceKind::Physical;
         if (callerPicture) {
             dispId = primaryId.empty() ? std::string("primary") : primaryId;
-            ctx.displays.ensureDisplayAttached(dispId, dispKind, ctx.caps.physicalEnvelope.width,
-                                               ctx.caps.physicalEnvelope.height,
-                                               ctx.caps.physicalEnvelope.refreshHz,
-                                               ctx.caps.physicalEnvelope.hdr10);
+            ctx.displays.ensureDisplayAttached(
+                dispId, dispKind, ctx.caps.physicalEnvelope.width, ctx.caps.physicalEnvelope.height,
+                ctx.caps.physicalEnvelope.refreshHz, ctx.caps.physicalEnvelope.hdr10);
         }
         ManagedStream ms;
         StreamEntry& entry = ms.entry;

@@ -241,7 +241,8 @@ void testAppTableSlotLifecycle() {
     table.update({steam, other}, devNamed);
     EXPECT(!table.find("dev:editor"));
     EXPECT_EQ(table.entry(dev).id, std::string("dev:editor"));
-    EXPECT(table.find("dev:other").has_value() && *table.find("dev:other") != dev);
+    const auto otherRef = table.find("dev:other");
+    EXPECT(otherRef.has_value() && *otherRef != dev);
     EXPECT(table.presences()[dev] == AppPresence{});
 
     TEST("table: one that comes back has the number it had");

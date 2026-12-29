@@ -252,9 +252,9 @@ bool SessionService::testController(const std::string& connectionId, uint8_t ctr
     }
     const uint8_t held = satellite::heldFeedbackLanes(outPlan.sent);
     if (held != 0) {
-        feedback_.applyTestHoldLocked(
-            ctrl, held,
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(satellite::TEST_HOLD_MS));
+        feedback_.applyTestHoldLocked(ctrl, held,
+                                      std::chrono::steady_clock::now() +
+                                          std::chrono::milliseconds(satellite::TEST_HOLD_MS));
     }
     log_.logMsg(LogLevel::INFO, "service",
                 "Test burst to controller #" + std::to_string(ctrlIdx) + " of " +

@@ -15,10 +15,7 @@
 #include "net/routes_common.h"
 #include "net/session_crypto.h"
 
-using satellite::jsonDump;
 using satellite::JsonOut;
-using satellite::jsonStr;
-using satellite::jsonTryInt;
 
 using Request = httplib::Request;
 using Response = httplib::Response;

@@ -42,11 +42,9 @@ struct LaneTelemetrySample {
     bool behind = false;
 };
 
-LaneTelemetrySample readLaneTelemetry(const ScreenLane& lane,
-                                      ScreenClock::time_point now) noexcept;
+LaneTelemetrySample readLaneTelemetry(const ScreenLane& lane, ScreenClock::time_point now) noexcept;
 
-CastSenderFigures readCastLaneTelemetry(const CastLane& lane,
-                                        ScreenClock::time_point now) noexcept;
+CastSenderFigures readCastLaneTelemetry(const CastLane& lane, ScreenClock::time_point now) noexcept;
 
 void enrichMultiStreamView(DomainMultiStreamView& view, const ScreenLibraryCatalog& catalog,
                            const std::map<CastRef, CastDevice>& castKnown);

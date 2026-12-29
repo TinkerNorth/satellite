@@ -26,8 +26,8 @@ void ScreenLaneCoordinator::note(LogLevel level, const std::string& message) con
     log_.logMsg(level, "screen", message);
 }
 
-const StreamCredentials* ScreenLaneCoordinator::findCredentialsLocked(
-    uint32_t streamId) const noexcept {
+const StreamCredentials*
+ScreenLaneCoordinator::findCredentialsLocked(uint32_t streamId) const noexcept {
     if (const auto it = creds_.find(streamId); it != creds_.end()) { return &it->second; }
     return nullptr;
 }

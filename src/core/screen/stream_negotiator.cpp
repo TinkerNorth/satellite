@@ -24,12 +24,10 @@ uint8_t resolvedAudioChannels(const HostCapabilitiesState& caps, bool soundPlays
     return picked;
 }
 
-std::optional<StreamParams> resolveStreamParams(const HostCapabilitiesState& caps, bool soundPlays,
-                                                const HostScreen& env,
-                                                const ViewerDescriptor& baseViewer,
-                                                const QuickSettings& qs, bool wantsVideo,
-                                                bool wantsAudio, bool virtualActive,
-                                                ViewerDescriptor* outEffective) noexcept {
+std::optional<StreamParams>
+resolveStreamParams(const HostCapabilitiesState& caps, bool soundPlays, const HostScreen& env,
+                    const ViewerDescriptor& baseViewer, const QuickSettings& qs, bool wantsVideo,
+                    bool wantsAudio, bool virtualActive, ViewerDescriptor* outEffective) noexcept {
     const ViewerDescriptor effective = applyQuickSettings(baseViewer, qs, virtualActive);
     if (outEffective != nullptr) { *outEffective = effective; }
     StreamParams out;
@@ -101,9 +99,9 @@ ValidatedPatchPlan classifyPatch(const StreamEntry& current, const PatchStreamRe
                                  const HostCapabilitiesState& caps, bool soundFailed,
                                  const DisplayCatalog& displays) {
     ValidatedPatchPlan plan;
-    plan.prevIsVirt = (current.displayKind == DisplaySourceKind::Virtual) ||
-                      DisplayCatalog::useVirtualEnvelopeFor(caps,
-                                                            current.quickSettings.displayStrategy);
+    plan.prevIsVirt =
+        (current.displayKind == DisplaySourceKind::Virtual) ||
+        DisplayCatalog::useVirtualEnvelopeFor(caps, current.quickSettings.displayStrategy);
 
     plan.nextAudioRoute = patch.audioRoute.value_or(current.audioRoute);
     plan.audioRouteChanged = plan.nextAudioRoute != current.audioRoute;
@@ -152,9 +150,8 @@ ValidatedPatchPlan classifyPatch(const StreamEntry& current, const PatchStreamRe
         patch.quickSettings.has_value() && (patch.quickSettings->maxBitrateKbps.has_value() ||
                                             patch.quickSettings->pacingMode.has_value());
 
-    plan.nextIsVirt =
-        (plan.nextDispKind == DisplaySourceKind::Virtual) ||
-        DisplayCatalog::useVirtualEnvelopeFor(caps, plan.nextQs.displayStrategy);
+    plan.nextIsVirt = (plan.nextDispKind == DisplaySourceKind::Virtual) ||
+                      DisplayCatalog::useVirtualEnvelopeFor(caps, plan.nextQs.displayStrategy);
 
     if (current.transport == StreamTransport::NativeUdp && current.baseViewer.port != 0U) {
         if (!plan.nextHasVideo && !plan.nextHasAudio) {
@@ -180,8 +177,7 @@ AppliedPatchResult applyValidatedPatch(ManagedStream& ms, const ValidatedPatchPl
                                        bool displayChanged, uint32_t freshStreamId,
                                        DomainEffects& effects) {
     AppliedPatchResult res;
-    res.structuralChange =
-        plan.audioRouteChanged || plan.audioConfigChanged || plan.displayChanged;
+    res.structuralChange = plan.audioRouteChanged || plan.audioConfigChanged || plan.displayChanged;
     if (plan.audioConfigChanged || plan.displayChanged) { res.fastPath = 2U; }
 
     StreamEntry& it = ms.entry;
@@ -335,12 +331,11 @@ ConvergencePlan buildConvergencePlan(const HostCapabilitiesState& caps,
             v.nonPrimaryAttach = (s.displayKind == DisplaySourceKind::Physical) &&
                                  !s.displaySourceId.empty() && !primaryId.empty() &&
                                  s.displaySourceId != primaryId;
-            v.captureDisplayId =
-                s.displayKind == DisplaySourceKind::Virtual
-                    ? s.displaySourceId
-                    : (!s.displaySourceId.empty() && s.displaySourceId != "primary"
-                           ? s.displaySourceId
-                           : caps.preferredPhysicalDisplayId);
+            v.captureDisplayId = s.displayKind == DisplaySourceKind::Virtual
+                                     ? s.displaySourceId
+                                     : (!s.displaySourceId.empty() && s.displaySourceId != "primary"
+                                            ? s.displaySourceId
+                                            : caps.preferredPhysicalDisplayId);
             if (const DisplaySourceState* disp = displays.find(s.displaySourceId)) {
                 v.virtualLeaseId = disp->virtualLeaseId;
             }

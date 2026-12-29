@@ -600,7 +600,8 @@ void BackendFeedbackRouter::resendControllerFeedbackStateLocked(const Connection
     }
 }
 
-int BackendFeedbackRouter::refreshRumbleLocked(std::unordered_map<uint32_t, Connection>& connections) {
+int BackendFeedbackRouter::refreshRumbleLocked(
+    std::unordered_map<uint32_t, Connection>& connections) {
     const auto now = std::chrono::steady_clock::now();
     int sent = 0;
     for (auto& [token, conn] : connections) {

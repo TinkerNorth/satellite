@@ -31,8 +31,7 @@ void SenderBatch::flush() noexcept {
             count(counters_.datagramsNotSent, batched_ - done);
             break;
         }
-        socket_.waitForRoom(
-            std::chrono::duration_cast<std::chrono::microseconds>(*giveUpAt - now));
+        socket_.waitForRoom(std::chrono::duration_cast<std::chrono::microseconds>(*giveUpAt - now));
     }
     batched_ = 0;
 }

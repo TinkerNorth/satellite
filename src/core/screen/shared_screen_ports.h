@@ -118,6 +118,6 @@ struct NativeOwnedScreenPorts {
 };
 
 // Implemented once per OS in src/platform/{windows,linux,macos}/screen/*_screen_host.*.
-NativeOwnedScreenPorts makeNativeScreenPorts(ILogPort* log, ScreenHostCallbacks callbacks);
+NativeOwnedScreenPorts makeNativeScreenPorts(ILogPort* log, const ScreenHostCallbacks& callbacks);
 
 } // namespace satellite::screen

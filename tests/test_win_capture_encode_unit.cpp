@@ -446,8 +446,8 @@ void testDxgiRecoveryBlockedRecreateGenerationAndFatalError() {
     CHECK(waitUntil([&] { return sink.blockedTrueCalls.load() >= 1U && sink.lastBlocked.load(); }));
 
     capScript->pushDxgi(makeDxgiFrame(true));
-    CHECK(waitUntil(
-        [&] { return sink.blockedFalseCalls.load() >= 1U && !sink.lastBlocked.load(); }));
+    CHECK(
+        waitUntil([&] { return sink.blockedFalseCalls.load() >= 1U && !sink.lastBlocked.load(); }));
 
     // ERR-R4-02 + Item 5: DeviceRemoved -> RecreateDevice bumps generation_ and pipeline reopens!
     DxgiAcquiredFrame devRemoved;
@@ -514,7 +514,8 @@ void testEmbeddedCursorWakeErrR406() {
     //   - embeddedPipe (!cursorChannel) wakes and re-encodes updated cursor
     //   - sepCursorPipe (cursorChannel == true) does NOT redundantly re-encode!
     capScript->pushDxgi(makeDxgiFrame(false, 420, 310));
-    CHECK(waitUntil([&] { return cursorSink.count.load() >= 2U && cursorSink.lastX.load() == 420U; }));
+    CHECK(waitUntil(
+        [&] { return cursorSink.count.load() >= 2U && cursorSink.lastX.load() == 420U; }));
     CHECK(waitUntil([&] { return embeddedSink.pictures.load() > embBefore; }));
     std::this_thread::sleep_for(20ms);
     CHECK(sepCursorSink.pictures.load() == sepBefore);

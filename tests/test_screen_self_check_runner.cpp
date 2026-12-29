@@ -108,7 +108,7 @@ class FakeMediaSocket final : public IMediaSocket {
     bool waitForRoom(std::chrono::microseconds) noexcept override { return true; }
     void setDestinations(std::span<const MediaAddress>) override {}
     void setSendBuffer(size_t) noexcept override {}
-    size_t sendBufferBytes() const noexcept override { return 1024U * 1024U; }
+    size_t sendBufferBytes() const noexcept override { return size_t{1024} * size_t{1024}; }
 
     bool allowOpen = true;
     uint16_t boundPort = 0U;
@@ -257,7 +257,7 @@ void testFaultReportingCaptureAndPort() {
     const ScreenCheck out2 = runner.runCheck(host2);
     CHECK(!out2.ok());
     CHECK(out2.failedStep == CheckStep::Send);
-    CHECK(out2.reason == PORT_IN_USE);
+    CHECK(std::string_view(out2.reason) == PORT_IN_USE);
 }
 
 void testPoolSelfCheckWithHeadlessTempVddErrR404() {

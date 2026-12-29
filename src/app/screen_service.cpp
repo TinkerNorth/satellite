@@ -27,8 +27,7 @@ ScreenService::ScreenService(const ScreenPorts& ports, ScreenSettings settings,
                              std::shared_ptr<cast::CastMediaBridge> castMedia,
                              IScreenCryptoPort* crypto)
     : ports_(ports), settings_(std::move(settings)), waits_(waits), sessions_(sessions),
-      epoch_(epoch), log_(log),
-      crypto_(crypto != nullptr ? *crypto : defaultScreenCryptoPort()),
+      epoch_(epoch), log_(log), crypto_(crypto != nullptr ? *crypto : defaultScreenCryptoPort()),
       wake_(std::make_shared<satellite::TimedWake>()), castMediaBridge_(std::move(castMedia)),
       domain_(epoch, static_cast<uint64_t>(waits.appCloses.count())), catalog_(ports.apps),
       blanking_(waits.blankConfirmTimeout.count()),
@@ -632,17 +631,36 @@ ScreenOverview ScreenService::overview() {
     const auto nowTp = Clock::now();
     const std::optional<ScreenOverview::CastFailure> visibleFailure =
         (nowTp - castFailedAt_ < waits_.castFailureStays) ? castFailure_ : std::nullopt;
-    return buildScreenOverview(ScreenOverviewContext{
-        allowed, support, portInSettings,
-        lineReason(orFailure(pictureReason_, pictureFailure_), nowTrouble),
-        lineReason(orFailure(soundReason_, soundFailure_), nowTrouble), hostScreen_, encoderName_,
-        captureStrategy_, softwareEncoder_, fedoraStockMesa_, canChooseScreen_, unavailable_,
-        soundUnavailable_, soundOutput_, capInputs,
-        physicalMonitorsBlanked_ || topologyPort().physicalMonitorsBlanked(),
-        blanking_.pendingLocked(), blanking_.remainingMsLocked(nowMs), physDisplayId,
-        sendBufferBytes(), domain_, catalog_, laneCoord_, castKnown_, castSearch_, castPicture_,
-        visibleFailure,
-        [this](const Place& p, DeviceRef cs) { return spotLocked(p, cs); }, nowTp});
+    return buildScreenOverview(
+        ScreenOverviewContext{allowed,
+                              support,
+                              portInSettings,
+                              lineReason(orFailure(pictureReason_, pictureFailure_), nowTrouble),
+                              lineReason(orFailure(soundReason_, soundFailure_), nowTrouble),
+                              hostScreen_,
+                              encoderName_,
+                              captureStrategy_,
+                              softwareEncoder_,
+                              fedoraStockMesa_,
+                              canChooseScreen_,
+                              unavailable_,
+                              soundUnavailable_,
+                              soundOutput_,
+                              capInputs,
+                              physicalMonitorsBlanked_ || topologyPort().physicalMonitorsBlanked(),
+                              blanking_.pendingLocked(),
+                              blanking_.remainingMsLocked(nowMs),
+                              physDisplayId,
+                              sendBufferBytes(),
+                              domain_,
+                              catalog_,
+                              laneCoord_,
+                              castKnown_,
+                              castSearch_,
+                              castPicture_,
+                              visibleFailure,
+                              [this](const Place& p, DeviceRef cs) { return spotLocked(p, cs); },
+                              nowTp});
 }
 
 ScreenOverview ScreenService::chooseScreen() {
@@ -1060,7 +1078,8 @@ void ScreenService::run() {
         castSupervisor_.get().convergeDiscovery(*this);
         watch();
         collectClosed();
-        laneCoord_.tellDestinations(mutex_, [this](const std::function<void()>& fn) { onPort(fn); });
+        laneCoord_.tellDestinations(mutex_,
+                                    [this](const std::function<void()>& fn) { onPort(fn); });
         convergeLanes();
         answerConsent();
         answerCheck();

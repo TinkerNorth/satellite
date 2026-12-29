@@ -27,8 +27,7 @@ namespace satellite::session {
 
 struct ExternalGamepadFeedback {
     void* user = nullptr;
-    void (*onRumble)(void* user, uint32_t serial,
-                     const RumbleReport& report) noexcept = nullptr;
+    void (*onRumble)(void* user, uint32_t serial, const RumbleReport& report) noexcept = nullptr;
     void (*onLightbar)(void* user, uint32_t serial, uint8_t r, uint8_t g,
                        uint8_t b) noexcept = nullptr;
     void (*onTriggerEffects)(void* user, uint32_t serial,
@@ -44,8 +43,8 @@ struct alignas(64) RumbleHotState {
     std::atomic<uint32_t> hapticSentMs{0};
     std::atomic<uint32_t> lastSentMs{0};
     std::atomic<uint32_t> txState{0};
-    std::array<uint8_t, 64U - (5U * sizeof(std::atomic<uint32_t>)) -
-                            (2U * sizeof(std::atomic<uint64_t>))>
+    std::array<uint8_t,
+               64U - (5U * sizeof(std::atomic<uint32_t>)) - (2U * sizeof(std::atomic<uint64_t>))>
         pad_{};
 };
 static_assert(sizeof(RumbleHotState) == 64U);
@@ -149,8 +148,8 @@ class BackendFeedbackRouter {
     uint32_t hotMs(std::chrono::steady_clock::time_point now) const noexcept;
 
     template <typename EmitFn>
-    bool drainRumbleTx(RumbleHotState& st, uint32_t gen, bool fromHid,
-                       uint16_t requestedDurationMs, bool force, EmitFn&& emit);
+    bool drainRumbleTx(RumbleHotState& st, uint32_t gen, bool fromHid, uint16_t requestedDurationMs,
+                       bool force, EmitFn&& emit);
 
     HotTable& hot_;
     RxEpoch& rx_;

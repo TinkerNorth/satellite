@@ -94,20 +94,18 @@ void ScreenLibraryCatalog::promoteLibraryAppLocked(const std::string& appId, Scr
     (void)domain.onAppsUpdated(apps_.presences(), apps_.revision());
 }
 
-ScreenLibraryCatalog::RefreshCommit
-ScreenLibraryCatalog::commitRefreshLocked(std::vector<FoundApp> found,
-                                          const std::vector<FoundApp>& fullLib,
-                                          OnGameExit effectiveOnGameExit, uint64_t exitGraceUs,
-                                          ScreenDomain& domain) {
+ScreenLibraryCatalog::RefreshCommit ScreenLibraryCatalog::commitRefreshLocked(
+    std::vector<FoundApp> found, const std::vector<FoundApp>& fullLib,
+    OnGameExit effectiveOnGameExit, uint64_t exitGraceUs, ScreenDomain& domain) {
     RefreshCommit res;
     libraryApps_ = fullLib;
     if (!pinnedAppId_.empty()) {
-        const bool inFound = std::any_of(found.begin(), found.end(), [&](const FoundApp& a) {
-            return a.id == pinnedAppId_;
-        });
+        const bool inFound = std::any_of(found.begin(), found.end(),
+                                         [&](const FoundApp& a) { return a.id == pinnedAppId_; });
         if (!inFound) {
-            const auto libIt = std::find_if(libraryApps_.begin(), libraryApps_.end(),
-                                            [&](const FoundApp& a) { return a.id == pinnedAppId_; });
+            const auto libIt =
+                std::find_if(libraryApps_.begin(), libraryApps_.end(),
+                             [&](const FoundApp& a) { return a.id == pinnedAppId_; });
             if (libIt != libraryApps_.end()) { found.insert(found.begin(), *libIt); }
         }
     }

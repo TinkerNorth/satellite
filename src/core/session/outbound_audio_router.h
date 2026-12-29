@@ -25,8 +25,7 @@ enum class OutboundAudioLane : uint8_t { Speaker, Haptic };
 class OutboundAudioRouter {
   public:
     OutboundAudioRouter(HotTable& hot, RxEpoch& rx, IClientPort& client, MicWorker& mic,
-                        IAudioCodecFactory* audioCodecs,
-                        BackendFeedbackRouter& feedback) noexcept
+                        IAudioCodecFactory* audioCodecs, BackendFeedbackRouter& feedback) noexcept
         : hot_(hot), rx_(rx), client_(client), mic_(mic), audioCodecs_(audioCodecs),
           feedback_(feedback) {}
     ~OutboundAudioRouter() { clearAllStagedCodecs(); }

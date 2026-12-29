@@ -349,8 +349,8 @@ ScreenService::HostSupport ScreenService::refreshSupport() {
         }
         hostScreen_ = effectiveHostScreenFor(capIn, displayDecision_.active);
         const CapabilityResolverInputs capAfter = capabilityInputsLocked();
-        domain_.setCapabilities(buildHostCapabilitiesState(
-            capAfter, displayDecision_, soundDecision_, domain_.capabilities()));
+        domain_.setCapabilities(buildHostCapabilitiesState(capAfter, displayDecision_,
+                                                           soundDecision_, domain_.capabilities()));
         domain_.syncPhysicalDisplays(displays_);
         const HostScreen physHost =
             effectiveHostScreenFor(capAfter, DisplayStrategy::PhysicalMirror);
@@ -381,15 +381,14 @@ void ScreenService::refreshApps() {
     ScreenLibraryCatalog::ensureDesktopEntry(fullLib);
     const OnGameExit settingsOnGameExit =
         settings_.onGameExit ? settings_.onGameExit() : OnGameExit::Stop;
-    const uint64_t graceUs =
-        waits_.launcherHandoffGrace.count() > 0
-            ? static_cast<uint64_t>(waits_.launcherHandoffGrace.count())
-            : 0ULL;
+    const uint64_t graceUs = waits_.launcherHandoffGrace.count() > 0
+                                 ? static_cast<uint64_t>(waits_.launcherHandoffGrace.count())
+                                 : 0ULL;
     size_t leftOut = 0U;
     change([&] {
-        auto commit = catalog_.commitRefreshLocked(
-            std::move(found), fullLib, onGameExitOverride_.value_or(settingsOnGameExit), graceUs,
-            domain_);
+        auto commit = catalog_.commitRefreshLocked(std::move(found), fullLib,
+                                                   onGameExitOverride_.value_or(settingsOnGameExit),
+                                                   graceUs, domain_);
         leftOut = commit.leftOut;
         return std::move(commit.effects);
     });
@@ -654,11 +653,11 @@ AudioConvergenceSnapshot ScreenService::snapshotAudioConvergence() {
                     castRoute = cs->audioRoute;
                 }
                 if (castRoute == AudioRouteMode::Both) { snap.anyRouteBoth = true; }
-                snap.wanted.emplace(
-                    CAST_ATTACHMENT_ID,
-                    WantedAudioRuntime{2U, activeCast->audioPtimeMs, activeCast->audioInbandFec,
-                                       false, 0U, castRoute, AudioSourceKind::SystemDefault, 0U,
-                                       &cast->sound});
+                snap.wanted.emplace(CAST_ATTACHMENT_ID,
+                                    WantedAudioRuntime{2U, activeCast->audioPtimeMs,
+                                                       activeCast->audioInbandFec, false, 0U,
+                                                       castRoute, AudioSourceKind::SystemDefault,
+                                                       0U, &cast->sound});
             }
         }
         for (const ManagedStream& ms : domain_.managedStreams()) {
@@ -677,11 +676,10 @@ AudioConvergenceSnapshot ScreenService::snapshotAudioConvergence() {
                 snap.wantedSource = entry.audioSource;
                 snap.wantedTargetPid = entry.audioTargetPid;
             }
-            snap.wanted.emplace(
-                entry.streamId,
-                WantedAudioRuntime{entry.params.audioChannels, 5U, false, false, 0U,
-                                   entry.audioRoute, entry.audioSource, entry.audioTargetPid,
-                                   &lane->sound});
+            snap.wanted.emplace(entry.streamId,
+                                WantedAudioRuntime{entry.params.audioChannels, 5U, false, false, 0U,
+                                                   entry.audioRoute, entry.audioSource,
+                                                   entry.audioTargetPid, &lane->sound});
             if (!wantedSoundPref) {
                 if (entry.quickSettings.soundStrategy) {
                     wantedSoundPref = entry.quickSettings.soundStrategy;
@@ -692,11 +690,11 @@ AudioConvergenceSnapshot ScreenService::snapshotAudioConvergence() {
         }
         if (const auto& ext = external_.mediaLocked();
             ext && ext->req.audioChannels > 0U && ext->sink != nullptr) {
-            snap.wanted.emplace(
-                GAMESTREAM_ATTACHMENT_ID,
-                WantedAudioRuntime{ext->req.audioChannels, 5U, false, true,
-                                   external_.generationLocked(), AudioRouteMode::WithStream,
-                                   AudioSourceKind::SystemDefault, 0U, nullptr});
+            snap.wanted.emplace(GAMESTREAM_ATTACHMENT_ID,
+                                WantedAudioRuntime{ext->req.audioChannels, 5U, false, true,
+                                                   external_.generationLocked(),
+                                                   AudioRouteMode::WithStream,
+                                                   AudioSourceKind::SystemDefault, 0U, nullptr});
         }
         if (!snap.anyRouteBoth && wantedSoundPref) {
             snap.effectiveStrategy =
@@ -884,7 +882,7 @@ bool ScreenService::maybeBlankPhysicalMonitorsForVirtual(const std::string& osVi
         const std::lock_guard<TrackedMutex> lock(mutex_);
         supported = blankPhysicalSupported_;
     }
-    if (!canBlankPhysicalMonitors(configuredBlank, supported, /*virtualDisplayActive=*/true, true,
+    if (!canBlankPhysicalMonitors(configuredBlank, supported, /*usingVirtualDisplay=*/true, true,
                                   virtualFramesDelivered)) {
         return false;
     }
@@ -897,9 +895,8 @@ bool ScreenService::maybeBlankPhysicalMonitorsForVirtual(const std::string& osVi
     }
     if (activeIds.empty()) { activeIds.push_back(osVirtualDisplayId); }
     std::string blankErr;
-    const bool blanked = onPort([&] {
-        return topologyPort().blankPhysicalMonitorsList(activeIds, blankErr);
-    });
+    const bool blanked =
+        onPort([&] { return topologyPort().blankPhysicalMonitorsList(activeIds, blankErr); });
     if (!blanked) {
         if (!blankErr.empty()) {
             note(LogLevel::WARN, "Physical monitor blanking skipped: " + blankErr);
@@ -1040,9 +1037,8 @@ bool ScreenService::hasAnyCastStream() {
     return domain_.findAnyCastStream() != nullptr;
 }
 
-PictureLink* ScreenService::bindLanePicture(uint32_t streamId, bool isCast,
-                                            IPicturePort& orderPort, const SendLimits& limits,
-                                            ScreenLane** outCursorLane) {
+PictureLink* ScreenService::bindLanePicture(uint32_t streamId, bool isCast, IPicturePort& orderPort,
+                                            const SendLimits& limits, ScreenLane** outCursorLane) {
     const std::lock_guard<TrackedMutex> lock(mutex_);
     PictureLink* const link = isCast ? laneCoord_.lanes().setCastPicture(orderPort, limits)
                                      : laneCoord_.lanes().setPicture(streamId, orderPort, limits);
@@ -1086,9 +1082,8 @@ void ScreenService::recordActiveDisplayStrategy(DisplayStrategy activeStrategy,
                                                 std::optional<DisplayStrategyPreference> viewerPref,
                                                 bool physicalBlanked) {
     const std::lock_guard<TrackedMutex> lock(mutex_);
-    const bool isPerViewerPhysicalOverride =
-        (viewerPref == DisplayStrategyPreference::Physical &&
-         configuredDisplayStrategy() == DisplayStrategy::Auto);
+    const bool isPerViewerPhysicalOverride = (viewerPref == DisplayStrategyPreference::Physical &&
+                                              configuredDisplayStrategy() == DisplayStrategy::Auto);
     if (activeStrategy != DisplayStrategy::Auto && !isPerViewerPhysicalOverride) {
         domain_.capabilitiesMut().activeDisplayStrategy = activeStrategy;
     }

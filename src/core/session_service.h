@@ -452,11 +452,10 @@ class SessionService {
 
     // Inline non-virtual value collaborators (0 extra locks, 0 vtable dispatch).
     satellite::session::BackendFeedbackRouter feedback_{hot_, rx_, client_, startedAt_};
-    satellite::session::OutboundAudioRouter outboundAudio_{hot_,  rx_,          client_,
-                                                           mic_,  audioCodecs_, feedback_};
-    satellite::session::HotInputDispatcher hotInput_{hot_,     rx_,   backend_,       client_,
-                                                     log_,     pointer_, mic_, outboundAudio_,
-                                                     activePads_};
+    satellite::session::OutboundAudioRouter outboundAudio_{hot_, rx_,          client_,
+                                                           mic_, audioCodecs_, feedback_};
+    satellite::session::HotInputDispatcher hotInput_{
+        hot_, rx_, backend_, client_, log_, pointer_, mic_, outboundAudio_, activePads_};
 
     TrackedMutex topoMtx_{"service.topology"};
     mutable TrackedMutex mtx_{"service.state"};

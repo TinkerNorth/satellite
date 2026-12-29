@@ -753,8 +753,8 @@ void ScreenSender::addParityRun(ScreenLane& lane, const Flight& flight, uint32_t
         bool ok = true;
         for (size_t i = 0; i < chunk; i++) {
             const uint32_t row = firstRow + done + static_cast<uint32_t>(i);
-            const std::span<uint8_t> msgBuf =
-                batch_.slotBuffer(base + i).subspan(MEDIA_CLEAR_HEADER_BYTES, MEDIA_INNER_MAX_BYTES);
+            const std::span<uint8_t> msgBuf = batch_.slotBuffer(base + i).subspan(
+                MEDIA_CLEAR_HEADER_BYTES, MEDIA_INNER_MAX_BYTES);
             const size_t hdr =
                 encodeShardHeaderInto(lane, flight, flight.plan.parityShardAt(block, row), msgBuf);
             if (hdr == 0 || hdr + flight.plan.shardBytes > msgBuf.size()) {

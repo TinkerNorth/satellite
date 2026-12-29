@@ -251,7 +251,9 @@ JsonOut screenLibraryJson(const LibraryDocument& library, const std::string& des
     j["epoch"] = library.epoch;
     j["catalogVersion"] = library.catalogVersion;
     JsonOut arr = JsonOut::array();
-    for (const FoundApp& app : library.apps) arr.push_back(detail::libraryAppJson(app, desktopName));
+    for (const FoundApp& app : library.apps) {
+        arr.push_back(detail::libraryAppJson(app, desktopName));
+    }
     j["apps"] = std::move(arr);
     return j;
 }

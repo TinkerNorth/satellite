@@ -22,10 +22,9 @@ namespace {
 
 constexpr const char* CACHE_CONTROL = "Cache-Control";
 constexpr const char* NO_CACHE = "no-cache";
-constexpr const char* ADMIN_CSP =
-    "default-src 'self'; script-src 'self'; style-src 'self'; "
-    "img-src 'self' data:; font-src 'self'; connect-src 'self'; "
-    "object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+constexpr const char* ADMIN_CSP = "default-src 'self'; script-src 'self'; style-src 'self'; "
+                                  "img-src 'self' data:; font-src 'self'; connect-src 'self'; "
+                                  "object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
 
 httplib::Server::HandlerResponse guardOrigin(const Request& req, Response& res) {
     setThreadRole(ThreadRole::HttpAdmin);

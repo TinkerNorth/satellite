@@ -36,13 +36,9 @@ NativeOwnedScreenPorts makeWindowsScreenPorts(ILogPort* log) {
     out.topology = std::make_unique<SharedDisplayTopologyPort<WindowsDisplayTopologyPort>>(
         std::move(topology));
     out.encodePoolFactories.makeCaptureHub = [rawVdisplay, rawSupportAdapter]() {
-        return std::make_unique<WinDisplayCaptureHub>(
-            rawVdisplay,
-            [rawSupportAdapter]() {
-                if (rawSupportAdapter != nullptr) {
-                    rawSupportAdapter->notifySupportChangedAsync();
-                }
-            });
+        return std::make_unique<WinDisplayCaptureHub>(rawVdisplay, [rawSupportAdapter]() {
+            if (rawSupportAdapter != nullptr) { rawSupportAdapter->notifySupportChangedAsync(); }
+        });
     };
     out.encodePoolFactories.makeEncodePipeline = []() {
         return std::make_unique<WinEncodePipeline>();
@@ -55,7 +51,8 @@ NativeOwnedScreenPorts makeWindowsScreenPorts(ILogPort* log) {
 
 namespace satellite::screen {
 
-NativeOwnedScreenPorts makeNativeScreenPorts(ILogPort* log, ScreenHostCallbacks /*callbacks*/) {
+NativeOwnedScreenPorts makeNativeScreenPorts(ILogPort* log,
+                                             const ScreenHostCallbacks& /*callbacks*/) {
     return win::makeWindowsScreenPorts(log);
 }
 

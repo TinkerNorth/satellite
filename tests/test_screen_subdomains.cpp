@@ -151,7 +151,9 @@ void testAppSessionStateCloseAndExitGrace() {
     CHECK(state.nextDueUs().has_value() && *state.nextDueUs() == 7'000'000ULL);
 
     // Advance past grace deadline -> EndStream callback fires.
-    state.onTick(*state.nextDueUs() + 1ULL, effects, endFn);
+    const auto dueUs = state.nextDueUs();
+    CHECK(dueUs.has_value());
+    if (dueUs) { state.onTick(*dueUs + 1ULL, effects, endFn); }
     CHECK(endedStreams);
 
     // Close refusal immediately transitions Closing -> StillRunning without waiting closeWaitUs.
@@ -279,7 +281,8 @@ void testEndedStreamLogAndLegacyBridge() {
     CHECK(latest.has_value() && latest->reason == EndReason::TakenOver && latest->epoch == 0U);
 
     log.stampEpoch(9U);
-    CHECK(log.latestFor(1U)->epoch == 9U);
+    const auto stamped = log.latestFor(1U);
+    CHECK(stamped.has_value() && stamped->epoch == 9U);
     CHECK(log.clearForDevice(1U));
     CHECK(!log.latestFor(1U).has_value());
 
@@ -308,8 +311,8 @@ void testEndedStreamLogAndLegacyBridge() {
     CHECK(o2.result == PutResult::Ok);
     const Place dev2{Place::Kind::Device, 2U};
     CHECK(domain.legacyPicturePlace() == dev2);
-    CHECK(domain.latestEndedFor(1U).has_value());
-    CHECK(domain.latestEndedFor(1U)->reason == EndReason::TakenOver);
+    const auto ended1 = domain.latestEndedFor(1U);
+    CHECK(ended1.has_value() && ended1->reason == EndReason::TakenOver);
 }
 
 } // namespace

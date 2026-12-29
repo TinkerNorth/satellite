@@ -62,8 +62,9 @@ class ScreenLaneCoordinator {
     void makeNativeLaneLocked(uint32_t streamId, DeviceRef deviceRef,
                               const LaneDeviceInfo* deviceInfo, const StreamParams& params,
                               const QuickSettings& qs, const ViewerSalt& vSalt);
-    void applyNativeLaneEffectLocked(const DomainEffect& effect,
-                                     const std::function<const LaneDeviceInfo*(DeviceRef)>& lookupDevice);
+    void applyNativeLaneEffectLocked(
+        const DomainEffect& effect,
+        const std::function<const LaneDeviceInfo*(DeviceRef)>& lookupDevice);
     void eraseCredentialsLocked(uint32_t streamId) { creds_.erase(streamId); }
     void setRateTuningLocked(uint32_t streamId, const QuickSettings& qs);
 
@@ -85,7 +86,8 @@ class ScreenLaneCoordinator {
     // Returns true if senderStuck_ flipped (caller should notify session policy).
     bool watchSender(TrackedMutex& mutex);
 
-    std::optional<ScreenClock::time_point> nextWakeDeadline(ScreenClock::time_point now) const noexcept;
+    std::optional<ScreenClock::time_point>
+    nextWakeDeadline(ScreenClock::time_point now) const noexcept;
 
   private:
     void note(LogLevel level, const std::string& message) const;

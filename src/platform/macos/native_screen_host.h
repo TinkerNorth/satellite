@@ -13,7 +13,7 @@ namespace satellite::screen {
 // ScreenHostPorts::make(false) stays inert here so headless/non-ObjC++ tests keep
 // deterministic PictureReason::NotOnThisSystem without linking ScreenCaptureKit.
 inline NativeOwnedScreenPorts makeNativeScreenPorts(ILogPort* /*log*/,
-                                                    ScreenHostCallbacks /*callbacks*/) {
+                                                    const ScreenHostCallbacks& /*callbacks*/) {
     NativeOwnedScreenPorts out;
     out.picture = std::make_unique<NoPicture>();
     out.sound = std::make_unique<NoSound>();

@@ -90,8 +90,8 @@ void ScreenSelfCheckRunner::checkPicture(ISelfCheckHost& host, const PictureSupp
         }
         VirtualDisplayHandle tempVddHandle = INVALID_VIRTUAL_DISPLAY_HANDLE;
         IVirtualDisplayPool* const vddPool = host.virtualDisplayPool();
-        const bool headlessVddHost =
-            support.displays.empty() && support.virtualDisplayDriver.installed && vddPool != nullptr;
+        const bool headlessVddHost = support.displays.empty() &&
+                                     support.virtualDisplayDriver.installed && vddPool != nullptr;
         if (headlessVddHost) {
             VirtualDisplayAcquireSpec vspec;
             vspec.mode.width = video.width > 0U ? video.width : VDISPLAY_FALLBACK_WIDTH;
@@ -348,8 +348,7 @@ void ScreenSelfCheckRunner::checkSound(ISelfCheckHost& host, const SoundSupport&
     while (!sound.isOver() && ScreenClock::now() < endsAt) { host.workerWake().wait(endsAt); }
     invokeOnPort(host, [&host] { host.soundPort().stop(); });
     if (const std::optional<int64_t> code = sound.failure()) {
-        host.onSoundTemporarilyUnavailable(SoundReason::CaptureFailed,
-                                           "it stopped by itself");
+        host.onSoundTemporarilyUnavailable(SoundReason::CaptureFailed, "it stopped by itself");
         failed(SoundReason::CaptureFailed, "it stopped by itself", *code);
         return;
     }

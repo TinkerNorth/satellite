@@ -237,10 +237,9 @@ class IPictureSupervisorHost {
                                             uint32_t maxFrameBytes) = 0;
     virtual void onExternalPictureDetached() = 0;
 
-    virtual void
-    recordActiveDisplayStrategy(DisplayStrategy activeStrategy,
-                                std::optional<DisplayStrategyPreference> viewerPref,
-                                bool physicalBlanked) = 0;
+    virtual void recordActiveDisplayStrategy(DisplayStrategy activeStrategy,
+                                             std::optional<DisplayStrategyPreference> viewerPref,
+                                             bool physicalBlanked) = 0;
     virtual void onPictureFailed(PictureReason reason, const std::string& detail) = 0;
     virtual void onPictureWorking() = 0;
     virtual void onStreamFailed(uint32_t streamId, EndReason reason, const std::string& why) = 0;
@@ -283,7 +282,8 @@ class ISelfCheckHost {
     virtual bool hasEncodePool() const noexcept = 0;
     virtual ScreenWorkerEncodePool& encodePool() noexcept = 0;
     virtual IPicturePort& picturePort() noexcept = 0;
-    // ERR-R4-04: order wake port matching the active encode pipeline (poolWakePort_ or picturePort).
+    // ERR-R4-04: order wake port matching the active encode pipeline (poolWakePort_ or
+    // picturePort).
     virtual IPicturePort& orderWakePort() noexcept = 0;
     virtual IVirtualDisplayPool* virtualDisplayPool() noexcept = 0;
     virtual ISoundPort& soundPort() noexcept = 0;

@@ -242,9 +242,7 @@ std::vector<EncodeAdapterCapacity> probeWindowsEncodeAdapters() {
         c.maxConcurrentSessions = maxSessions;
         caps.push_back(c);
     }
-    if (caps.empty()) {
-        caps.push_back(EncodeAdapterCapacity{0U, true, false, 0U, 0U, 0.0});
-    }
+    if (caps.empty()) { caps.push_back(EncodeAdapterCapacity{0U, true, false, 0U, 0U, 0.0}); }
     return caps;
 }
 

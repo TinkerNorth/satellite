@@ -310,8 +310,8 @@ bool PicturePipelineSupervisor::acquireOrReuseAutoVirtual(IPictureSupervisorHost
     const VirtualDisplayHandle handle =
         invokeOnPort(host, [&] { return vddPool->acquire(vspec, hinfo, err); });
     if (handle == INVALID_VIRTUAL_DISPLAY_HANDLE) {
-        host.log(LogLevel::WARN, "Auto virtual display acquire failed for " + w.displaySourceId +
-                                     ": " + err);
+        host.log(LogLevel::WARN,
+                 "Auto virtual display acquire failed for " + w.displaySourceId + ": " + err);
         return false;
     }
     autoVirtualLeases_[w.displaySourceId] = AutoVirtualLease{handle, hinfo.displayId, 1U};
@@ -492,9 +492,9 @@ void PicturePipelineSupervisor::convergePoolPictures(IPictureSupervisorHost& hos
                 att.hdrMode = w.hdrMode;
                 att.capBps = userCapBpsFor(w.quickSettings.maxBitrateKbps);
                 if (att.isExternal) {
-                    (void)host.tryActivateExternalPicture(w.externalGen, /*inPlaceReconfigure=*/true,
-                                                          w.externalBitrateBps, w.video.fps,
-                                                          STREAM_MAX_FRAME_BYTES);
+                    (void)host.tryActivateExternalPicture(
+                        w.externalGen, /*inPlaceReconfigure=*/true, w.externalBitrateBps,
+                        w.video.fps, STREAM_MAX_FRAME_BYTES);
                 }
             } else if (r == PipelineReconfigureResult::RolledBack) {
                 host.log(LogLevel::WARN,
@@ -517,8 +517,7 @@ void PicturePipelineSupervisor::convergePoolPictures(IPictureSupervisorHost& hos
         if (w.allocatingDisplay || multiPictures_.contains(sid)) { continue; }
         const SendLimits limits = limitsForWanted(w, snap.maxReferenceDistance);
         const uint64_t initialBps = initialBpsForWanted(w, limits);
-        const uint32_t maxFrameBytes =
-            w.isExternal ? STREAM_MAX_FRAME_BYTES : limits.maxFrameBytes;
+        const uint32_t maxFrameBytes = w.isExternal ? STREAM_MAX_FRAME_BYTES : limits.maxFrameBytes;
 
         DisplayCaptureHubStart hubSpec;
         hubSpec.sourceId = w.displaySourceId;
@@ -599,22 +598,13 @@ void PicturePipelineSupervisor::convergePoolPictures(IPictureSupervisorHost& hos
         });
         if (attached.pipelineId != 0U) {
             multiPictures_.emplace(
-                sid, AttachedMultiPicture{sid,
-                                          attached.pipelineId,
-                                          w.isCast,
-                                          w.isExternal,
-                                          hubSpec.kind == DisplaySourceKind::Virtual,
-                                          w.displaySourceId,
-                                          hubSpec.sourceId,
-                                          osVirtualDisplayId,
-                                          w.video,
-                                          w.hdrMode,
-                                          w.effectiveDisplayStrategy,
-                                          w.externalGen,
-                                          userCapBpsFor(w.quickSettings.maxBitrateKbps),
-                                          false,
-                                          link,
-                                          ScreenClock::now()});
+                sid,
+                AttachedMultiPicture{sid, attached.pipelineId, w.isCast, w.isExternal,
+                                     hubSpec.kind == DisplaySourceKind::Virtual, w.displaySourceId,
+                                     hubSpec.sourceId, osVirtualDisplayId, w.video, w.hdrMode,
+                                     w.effectiveDisplayStrategy, w.externalGen,
+                                     userCapBpsFor(w.quickSettings.maxBitrateKbps), false, link,
+                                     ScreenClock::now()});
             if (!w.isCast && !w.isExternal && w.video.cursorChannel) {
                 if (ScreenLane* cursorLane = host.findNativeLane(sid)) {
                     host.cursorFanout().setTarget(cursorLane, host.senderWake());
@@ -668,12 +658,12 @@ void PicturePipelineSupervisor::convergeLegacySinglePicture(
     const uint32_t wanted = single.streamId;
     const VideoParams& wantedVideo = single.video;
     const DisplayStrategy wantedStrategy = single.effectiveDisplayStrategy;
-    const bool sameConfig = wantedStrategy == picture_.strategy &&
-                            single.matchClientMode == picture_.matchClientMode &&
-                            single.refreshMultiplier == picture_.refreshMultiplier &&
-                            snap.configuredBlankPhysicalMonitors == picture_.blankPhysicalMonitors &&
-                            single.hdrMode == picture_.hdrMode &&
-                            snap.configuredPhysicalDisplayId == picture_.physicalDisplayId;
+    const bool sameConfig =
+        wantedStrategy == picture_.strategy && single.matchClientMode == picture_.matchClientMode &&
+        single.refreshMultiplier == picture_.refreshMultiplier &&
+        snap.configuredBlankPhysicalMonitors == picture_.blankPhysicalMonitors &&
+        single.hdrMode == picture_.hdrMode &&
+        snap.configuredPhysicalDisplayId == picture_.physicalDisplayId;
     const bool sameExternalGen =
         (wanted != GAMESTREAM_ATTACHMENT_ID || snap.externalPictureGen == single.externalGen);
     if (wanted == picture_.stream && wantedVideo == picture_.video && sameConfig &&
@@ -694,12 +684,11 @@ void PicturePipelineSupervisor::convergeLegacySinglePicture(
 
     const SendLimits limits = limitsForWanted(single, snap.maxReferenceDistance);
     const uint64_t startBps = initialBpsForWanted(single, limits);
-    const uint32_t maxBytes = wanted == GAMESTREAM_ATTACHMENT_ID ? STREAM_MAX_FRAME_BYTES
-                                                                 : limits.maxFrameBytes;
-    const uint8_t identitySlot =
-        wanted == GAMESTREAM_ATTACHMENT_ID
-            ? single.externalSlot
-            : deriveClientIdentitySlot("satellite", single.viewerDeviceId);
+    const uint32_t maxBytes =
+        wanted == GAMESTREAM_ATTACHMENT_ID ? STREAM_MAX_FRAME_BYTES : limits.maxFrameBytes;
+    const uint8_t identitySlot = wanted == GAMESTREAM_ATTACHMENT_ID
+                                     ? single.externalSlot
+                                     : deriveClientIdentitySlot("satellite", single.viewerDeviceId);
 
     IPictureSink* sinkPtr = nullptr;
     PictureLink* link = nullptr;
@@ -767,8 +756,8 @@ void PicturePipelineSupervisor::convergeLegacySinglePicture(
         return;
     }
 
-    if (inPlaceReconfigure && wanted != GAMESTREAM_ATTACHMENT_ID &&
-        prevPicture.stream == wanted && prevPicture.bitsPerSecond > 0ULL && link != nullptr) {
+    if (inPlaceReconfigure && wanted != GAMESTREAM_ATTACHMENT_ID && prevPicture.stream == wanted &&
+        prevPicture.bitsPerSecond > 0ULL && link != nullptr) {
         PictureStart rollback;
         rollback.video = prevPicture.video;
         rollback.bitsPerSecond = prevPicture.bitsPerSecond;
@@ -836,8 +825,8 @@ void PicturePipelineSupervisor::watchPicture(IPictureSupervisorHost& host) {
                                        host.externalPictureSink().framesSent());
                 if (att.isVirtual && delivered > 0ULL && !att.blankAttempted &&
                     !att.osVirtualDisplayId.empty()) {
-                    att.blankAttempted =
-                        host.maybeBlankPhysicalMonitorsForVirtual(att.osVirtualDisplayId, delivered);
+                    att.blankAttempted = host.maybeBlankPhysicalMonitorsForVirtual(
+                        att.osVirtualDisplayId, delivered);
                 }
                 continue;
             }

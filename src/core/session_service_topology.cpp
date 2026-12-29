@@ -283,8 +283,8 @@ void SessionService::resetControllerStreamState(Controller& ctrl) {
     ctrl.lastGameOutputAtMs = 0;
     ctrl.output = GameOutputRecord{};
     ctrl.pluggedAtMs = sess::wallClockMs();
-    ctrl.input = satellite::startInputActivity(hotInput_.inputCountFor(ctrl.serialNo),
-                                               ctrl.pluggedAtMs);
+    ctrl.input =
+        satellite::startInputActivity(hotInput_.inputCountFor(ctrl.serialNo), ctrl.pluggedAtMs);
     ctrl.plugGen = ++nextPlugGen_;
     if (ctrl.plugGen == 0) ctrl.plugGen = ++nextPlugGen_;
     ctrl.pointerStamp = takePointerStampLocked();

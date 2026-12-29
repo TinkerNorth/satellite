@@ -20,10 +20,7 @@
 #include <string>
 
 using satellite::Json;
-using satellite::jsonDump;
-using satellite::jsonObject;
 using satellite::JsonOut;
-using satellite::jsonStr;
 
 using Request = httplib::Request;
 using Response = httplib::Response;

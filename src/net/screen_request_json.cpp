@@ -67,9 +67,7 @@ bool readVideo(const Json& list, ViewerDescriptor& out) {
         if (!readNumber(entry, "maxWidth", MAX_SIDE, video.maxWidth) ||
             !readNumber(entry, "maxHeight", MAX_SIDE, video.maxHeight) ||
             !readNumber(entry, "maxFps", MAX_SIDE, video.maxFps)) {
-            if (video.codec == VideoCodec::Av1 || video.codec == VideoCodec::PyroWave) {
-                continue;
-            }
+            if (video.codec == VideoCodec::Av1 || video.codec == VideoCodec::PyroWave) { continue; }
             return false;
         }
         video.hdr10 = jsonBool(entry, "hdr10", false);

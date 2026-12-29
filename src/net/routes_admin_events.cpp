@@ -17,12 +17,7 @@
 #include <memory>
 #include <string>
 
-using satellite::buildSseStatusObject;
-using satellite::buildUpdateJson;
 using satellite::EventBroadcaster;
-using satellite::jsonDump;
-using satellite::serveEventStreams;
-using satellite::sseEvent;
 using satellite::StatusFields;
 
 namespace satellite::net::admin_routes {

@@ -474,15 +474,14 @@ void EncodePipelinePool::detachStream(uint32_t streamId) {
     }
 }
 
-PipelineReconfigureResult
-EncodePipelinePool::reconfigureStream(uint32_t streamId, const EncodeProfileKey& nextKey,
-                                      const VideoParams& nextVideo, uint64_t nextBps,
-                                      uint32_t maxFrameBytes, HdrMode nextHdrMode,
-                                      std::string& errorDetail) {
+PipelineReconfigureResult EncodePipelinePool::reconfigureStream(
+    uint32_t streamId, const EncodeProfileKey& nextKey, const VideoParams& nextVideo,
+    uint64_t nextBps, uint32_t maxFrameBytes, HdrMode nextHdrMode, std::string& errorDetail) {
     const auto bit = bindings_.find(streamId);
     if (bit == bindings_.end()) return PipelineReconfigureResult::UnsupportedOrFailed;
     auto pit = pipelines_.find(bit->second.pipelineId);
-    if (pit == pipelines_.end() || !pit->second.pipeline || pit->second.subscriberBps.size() != 1U) {
+    if (pit == pipelines_.end() || !pit->second.pipeline ||
+        pit->second.subscriberBps.size() != 1U) {
         return PipelineReconfigureResult::UnsupportedOrFailed;
     }
     EncodePipelineStart nextSpec;
@@ -504,8 +503,8 @@ EncodePipelinePool::reconfigureStream(uint32_t streamId, const EncodeProfileKey&
     return res;
 }
 
-uint64_t EncodePipelinePool::virtualFramesDeliveredForSource(
-    const std::string& sourceId) const noexcept {
+uint64_t
+EncodePipelinePool::virtualFramesDeliveredForSource(const std::string& sourceId) const noexcept {
     const auto it = hubs_.find(sourceId);
     if (it == hubs_.end() || !it->second.hub) return 0ULL;
     return it->second.hub->virtualFramesDelivered();

@@ -52,9 +52,9 @@ void deferUnservedAdds(TopologyChange& change);
 
 bool plugsInRound(const PadChange& pad, bool secondRound) noexcept;
 
-void planPad(const Connection& conn, const ControllerDescriptor& desc,
-             const IGamepadPort& backend, SerialPool& serials,
-             const std::function<void(uint32_t)>& onSerialAllocated, PadChange& pad);
+void planPad(const Connection& conn, const ControllerDescriptor& desc, const IGamepadPort& backend,
+             SerialPool& serials, const std::function<void(uint32_t)>& onSerialAllocated,
+             PadChange& pad);
 
 void planSessionPads(const Connection& conn, const std::vector<ControllerDescriptor>& desired,
                      const IGamepadPort& backend, SerialPool& serials,

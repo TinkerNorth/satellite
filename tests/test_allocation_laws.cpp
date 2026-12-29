@@ -96,7 +96,7 @@ void* allocPlain(size_t bytes) noexcept {
 
 void* allocAligned(size_t bytes, std::align_val_t alignment) noexcept {
     noteAlloc();
-    const size_t align = static_cast<size_t>(alignment);
+    const auto align = static_cast<size_t>(alignment);
     const size_t sz = bytes == 0U ? 1U : bytes;
 #ifdef _WIN32
     return _aligned_malloc(sz, align);
@@ -147,9 +147,7 @@ class GlobalZeroAllocScope {
         startAllocs_ = gGlobalAllocs.load(std::memory_order_seq_cst);
         gGlobalScopeDepth.fetch_add(1, std::memory_order_seq_cst);
     }
-    ~GlobalZeroAllocScope() noexcept {
-        gGlobalScopeDepth.fetch_sub(1, std::memory_order_seq_cst);
-    }
+    ~GlobalZeroAllocScope() noexcept { gGlobalScopeDepth.fetch_sub(1, std::memory_order_seq_cst); }
     GlobalZeroAllocScope(const GlobalZeroAllocScope&) = delete;
     GlobalZeroAllocScope& operator=(const GlobalZeroAllocScope&) = delete;
 
@@ -362,9 +360,11 @@ void testHotInputDispatcherZeroAlloc() {
     sess::HotInputDispatcher disp(hot, rx, backend, client, log, pointer, mic, audio, activePads);
 
     const uint32_t token = 0x11223344U;
-    bindHotPad(hot, 0, token, 0U, 1U, 1U,
-               CAP_RUMBLE | CAP_MOTION | CAP_SPEAKER | CAP_HAPTIC_AUDIO | CAP_MIC,
-               TOUCHPAD_MODE_MOUSE);
+    const auto fullCaps = static_cast<uint16_t>(
+        static_cast<unsigned>(CAP_RUMBLE) | static_cast<unsigned>(CAP_MOTION) |
+        static_cast<unsigned>(CAP_SPEAKER) | static_cast<unsigned>(CAP_HAPTIC_AUDIO) |
+        static_cast<unsigned>(CAP_MIC));
+    bindHotPad(hot, 0, token, 0U, 1U, 1U, fullCaps, TOUCHPAD_MODE_MOUSE);
 
     InputReport in{};
     in.pad.wButtons = 0x0001U;
@@ -581,7 +581,10 @@ void testOutboundAudioRouterZeroAlloc() {
     satellite::audio::OpusCodecFactory codecs;
 
     // Pad 1: DualSense with speaker + haptic. Pad 2: Xbox without haptic -> rumble reduction.
-    bindHotPad(hot, 0, 0x44556677U, 0U, 1U, 1U, CAP_RUMBLE | CAP_SPEAKER | CAP_HAPTIC_AUDIO);
+    const auto audioCaps = static_cast<uint16_t>(static_cast<unsigned>(CAP_RUMBLE) |
+                                                 static_cast<unsigned>(CAP_SPEAKER) |
+                                                 static_cast<unsigned>(CAP_HAPTIC_AUDIO));
+    bindHotPad(hot, 0, 0x44556677U, 0U, 1U, 1U, audioCaps);
     bindHotPad(hot, 1, 0x44556678U, 0U, 2U, 1U, CAP_RUMBLE);
 
     MicWorker mic(backend, log, hot, rx, &codecs);
@@ -715,7 +718,7 @@ class ZeroAllocMediaSocket final : public scr::IMediaSocket {
 
   private:
     uint16_t port_ = 19880U;
-    size_t sendBuf_ = 2U * 1024U * 1024U;
+    size_t sendBuf_ = size_t{2} * size_t{1024} * size_t{1024};
     std::atomic<bool> closing_{false};
     satellite::TimedWake rxWake_;
     satellite::SpscRing<Packet, 128> rxRing_;
@@ -784,13 +787,14 @@ size_t buildRtcpReceiverReport(uint32_t senderSsrc, uint32_t mediaSsrc, uint32_t
     return 32U;
 }
 
-// Minimal valid Annex-B H.264 IDR frame (~4 KiB -> multiple native shards + FEC + multiple Cast RTP)
+// Minimal valid Annex-B H.264 IDR frame (~4 KiB -> multiple native shards + FEC + multiple Cast
+// RTP)
 std::array<uint8_t, 4096> makeSampleH264Idr() {
     std::array<uint8_t, 4096> buf{};
     // SPS (type 7) + PPS (type 8) + IDR slice (type 5)
     static constexpr uint8_t HEADER[] = {
-        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x1E, 0xDA, 0x02, 0x80, 0xF6, 0x80,
-        0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x38, 0x80, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84,
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x1E, 0xDA, 0x02, 0x80, 0xF6, 0x80, 0x00,
+        0x00, 0x00, 0x01, 0x68, 0xCE, 0x38, 0x80, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84,
     };
     std::memcpy(buf.data(), HEADER, sizeof(HEADER));
     for (size_t i = sizeof(HEADER); i < buf.size(); ++i) {
@@ -833,10 +837,10 @@ void testScreenSenderAndReceiverZeroAlloc() {
     scr::LaneSetup nativeSetup{};
     nativeSetup.streamId = streamId;
     nativeSetup.cipher = scr::MediaCipher::ChaCha20Poly1305;
-    nativeSetup.hostToClient = scr::deriveMediaKey(
-        pairingKey, salt, viewerSalt, scr::MediaDirection::HostToClient, streamId);
-    nativeSetup.clientToHost = scr::deriveMediaKey(
-        pairingKey, salt, viewerSalt, scr::MediaDirection::ClientToHost, streamId);
+    nativeSetup.hostToClient = scr::deriveMediaKey(pairingKey, salt, viewerSalt,
+                                                   scr::MediaDirection::HostToClient, streamId);
+    nativeSetup.clientToHost = scr::deriveMediaKey(pairingKey, salt, viewerSalt,
+                                                   scr::MediaDirection::ClientToHost, streamId);
     nativeSetup.viewer = nativePeer;
     nativeSetup.wireless = false;
     scr::ScreenLane* nativeLane = lanes.open(nativeSetup);
@@ -996,8 +1000,8 @@ void testScreenSenderAndReceiverZeroAlloc() {
         CHECK(rLen == scr::REPORT_FIXED_BYTES);
         CHECK(clientSealer.seal(nativeReports[i]).has_value());
 
-        castStunLens[i] = buildStunBindingRequest(
-            "satUfrag:tvUfrag", castSetup.localPwd, static_cast<uint32_t>(10U + i), castStuns[i]);
+        castStunLens[i] = buildStunBindingRequest("satUfrag:tvUfrag", castSetup.localPwd,
+                                                  static_cast<uint32_t>(10U + i), castStuns[i]);
         CHECK(castStunLens[i] > 0U);
 
         const size_t rrLen = buildRtcpReceiverReport(
@@ -1057,8 +1061,8 @@ void testScreenSenderAndReceiverZeroAlloc() {
             allSent =
                 (socket.nativeSentCount.load(std::memory_order_acquire) >= nativeBefore + 12U) &&
                 (socket.castSentCount.load(std::memory_order_acquire) >= castBefore + 12U);
-            allRecvd = (socket.recvDelivered.load(std::memory_order_acquire) >=
-                        recvBefore + BATCH * 4U);
+            allRecvd =
+                (socket.recvDelivered.load(std::memory_order_acquire) >= recvBefore + BATCH * 4U);
             if (nativeFed >= 4U && castFed >= 4U && allSent && allRecvd) { break; }
             std::this_thread::yield();
         }
@@ -1148,11 +1152,11 @@ void testMediaFanoutAndExternalSinksZeroAlloc() {
     ls.cipher = scr::MediaCipher::ChaCha20Poly1305;
     scr::ScreenLane cursorLane(ls);
     std::atomic<uint64_t> cursorWakes{0};
-    scr::PictureLink::Wake wakeFn{
-        [](void* p) noexcept {
-            static_cast<std::atomic<uint64_t>*>(p)->fetch_add(1U, std::memory_order_relaxed);
-        },
-        &cursorWakes};
+    scr::PictureLink::Wake wakeFn{[](void* p) noexcept {
+                                      static_cast<std::atomic<uint64_t>*>(p)->fetch_add(
+                                          1U, std::memory_order_relaxed);
+                                  },
+                                  &cursorWakes};
     scr::CursorLaneFanout cursorFanout;
     cursorFanout.setTarget(&cursorLane, wakeFn);
 

@@ -481,9 +481,11 @@ void testStreamParamsAndRateControl() {
     viewer.displayWidth = 1920U;
     viewer.displayHeight = 1080U;
     viewer.displayRefreshHz = 120U;
-    EXPECT(pickVideo(viewer, host).value().codec == VideoCodec::Hevc);
+    const auto pickedHevc = pickVideo(viewer, host);
+    EXPECT(pickedHevc.has_value() && pickedHevc->codec == VideoCodec::Hevc);
     host.encoderCount = 1U;
-    EXPECT(pickVideo(viewer, host).value().codec == VideoCodec::H264);
+    const auto pickedH264 = pickVideo(viewer, host);
+    EXPECT(pickedH264.has_value() && pickedH264->codec == VideoCodec::H264);
     host.encoderCount = 0U;
     EXPECT(!pickVideo(viewer, host).has_value());
 
@@ -492,8 +494,9 @@ void testStreamParamsAndRateControl() {
     host.encoderCount = 2U;
     host.encoders[0] = {VideoCodec::H264, 4096U, 4096U, false, false};
     host.encoders[1] = {VideoCodec::Hevc, 1280U, 720U, false, false};
-    EXPECT(pickVideo(viewer, host).value().codec == VideoCodec::H264);
-    EXPECT_EQ(pickVideo(viewer, host).value().fps, 120U);
+    const auto pickedCap = pickVideo(viewer, host);
+    EXPECT(pickedCap.has_value() && pickedCap->codec == VideoCodec::H264);
+    if (pickedCap) { EXPECT_EQ(pickedCap->fps, 120U); }
 
     satellite::test::SplitMix64 rng{0x512E};
     HostScreen fuzzHost = makeHost(1920U, 1080U, 60U, false);
@@ -508,7 +511,10 @@ void testStreamParamsAndRateControl() {
                       200U + static_cast<uint32_t>(rng() % 4000U), 60U};
         v.displayWidth = 3840U;
         v.displayHeight = 2160U;
-        const VideoParams p = pickVideo(v, fuzzHost).value();
+        const auto maybeP = pickVideo(v, fuzzHost);
+        EXPECT(maybeP.has_value());
+        if (!maybeP) { continue; }
+        const VideoParams p = *maybeP;
         EXPECT(p.width <= std::min({fuzzHost.width, v.video[0].maxWidth, v.displayWidth}));
         EXPECT(p.height <= std::min({fuzzHost.height, v.video[0].maxHeight, v.displayHeight}));
         EXPECT(p.width % 2U == 0U && p.height % 2U == 0U);
@@ -539,7 +545,10 @@ void testStreamParamsAndRateControl() {
     client4k.displayHeight = 2160U;
     client4k.displayRefreshHz = 240U;
     client4k.displayHdr10 = true;
-    const VideoParams native4k = pickVideo(client4k, vhost).value();
+    const auto maybeNative4k = pickVideo(client4k, vhost);
+    EXPECT(maybeNative4k.has_value());
+    if (!maybeNative4k) { return; }
+    const VideoParams native4k = *maybeNative4k;
     EXPECT_EQ(native4k.width, 3840U);
     EXPECT_EQ(native4k.height, 2160U);
     EXPECT_EQ(native4k.fps, 240U);
@@ -549,17 +558,21 @@ void testStreamParamsAndRateControl() {
     qs.targetWidth = 2560U;
     qs.targetHeight = 1440U;
     qs.hdr = HdrMode::Hdr10;
-    const VideoParams superVideo = pickVideo(applyQuickSettings(client4k, qs, true), vhost).value();
-    EXPECT_EQ(superVideo.width, 2560U);
-    EXPECT_EQ(superVideo.height, 1440U);
-    EXPECT(superVideo.hdr10);
+    const auto maybeSuper = pickVideo(applyQuickSettings(client4k, qs, true), vhost);
+    EXPECT(maybeSuper.has_value());
+    if (maybeSuper) {
+        EXPECT_EQ(maybeSuper->width, 2560U);
+        EXPECT_EQ(maybeSuper->height, 1440U);
+        EXPECT(maybeSuper->hdr10);
+    }
 
     QuickSettings autoPatch;
     autoPatch.targetWidth = 0U;
     autoPatch.targetHeight = 0U;
     autoPatch.hdr = HdrMode::Auto;
     const QuickSettings autoQs = mergeQuickSettings(qs, autoPatch);
-    EXPECT(pickVideo(applyQuickSettings(client4k, autoQs, true), vhost).value() == native4k);
+    const auto maybeAuto = pickVideo(applyQuickSettings(client4k, autoQs, true), vhost);
+    EXPECT(maybeAuto.has_value() && *maybeAuto == native4k);
 
     // D-103 BitrateController & FrameSchedule live cap + Auto reset + congestion ceiling.
     SendLimits limits;

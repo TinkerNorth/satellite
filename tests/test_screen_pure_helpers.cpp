@@ -117,20 +117,26 @@ void testCastTargetEnricher() {
 
     enrichCastDevices(devices, sessions, paired);
     CHECK(devices[0].capabilityTier == "android-tv");
-    CHECK(devices[0].nativeDish.has_value());
-    CHECK(devices[0].nativeDish->online);
-    CHECK(devices[0].nativeDish->name == "Living Room Dish");
-    CHECK(devices[0].nativeDish->platform == "android-tv");
+    const auto& dish0 = devices[0].nativeDish;
+    CHECK(dish0.has_value());
+    if (dish0.has_value()) {
+        CHECK(dish0->online);
+        CHECK(dish0->name == "Living Room Dish");
+        CHECK(dish0->platform == "android-tv");
+    }
 
     CHECK(devices[1].capabilityTier == "cast-os");
-    CHECK(devices[1].nativeDish.has_value());
-    CHECK(!devices[1].nativeDish->online);
-    CHECK(devices[1].nativeDish->deviceId == "dev-offline");
+    const auto& dish1 = devices[1].nativeDish;
+    CHECK(dish1.has_value());
+    if (dish1.has_value()) {
+        CHECK(!dish1->online);
+        CHECK(dish1->deviceId == "dev-offline");
+    }
 }
 
 void testCastMetaChannelCodec() {
-    const auto pong = satellite::cast::handleCastMetaInboundPing(
-        R"({"t":"ping","id":42,"t0":1000})", 1005ULL);
+    const auto pong =
+        satellite::cast::handleCastMetaInboundPing(R"({"t":"ping","id":42,"t0":1000})", 1005ULL);
     CHECK(pong.has_value());
     if (pong) {
         CHECK(pong->find("\"pong\"") != std::string::npos);

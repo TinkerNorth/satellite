@@ -120,6 +120,7 @@ class FakeVddPool final : public IVirtualDisplayPool {
     }
     std::vector<VirtualDisplayHandleInfo> activeDisplays() const override {
         std::vector<VirtualDisplayHandleInfo> out;
+        out.reserve(infos.size());
         for (const auto& [h, info] : infos) { out.push_back(info); }
         return out;
     }
@@ -246,8 +247,8 @@ class FakePictureHost final : public IPictureSupervisorHost {
     PictureLink* bindLanePicture(uint32_t streamId, bool isCast, IPicturePort& orderPort,
                                  const SendLimits& limits,
                                  ScreenLane** outCursorLane = nullptr) override {
-        auto link = std::make_unique<PictureLink>(limits.maxFrameBytes, orderPort,
-                                                  PictureLink::Wake{});
+        auto link =
+            std::make_unique<PictureLink>(limits.maxFrameBytes, orderPort, PictureLink::Wake{});
         PictureLink* raw = link.get();
         links[streamId] = std::move(link);
         if (!isCast) {
@@ -273,8 +274,7 @@ class FakePictureHost final : public IPictureSupervisorHost {
     void onExternalPictureDetached() override {}
 
     void recordActiveDisplayStrategy(DisplayStrategy activeStrategy,
-                                     std::optional<DisplayStrategyPreference>,
-                                     bool) override {
+                                     std::optional<DisplayStrategyPreference>, bool) override {
         lastActiveStrategy = activeStrategy;
     }
     void onPictureFailed(PictureReason, const std::string&) override { ++pictureFailedCalls; }
@@ -442,7 +442,8 @@ void testGameStreamAndAutoVirtualSatP02Fallback() {
     CHECK(sup.multiPictures().at(GAMESTREAM_ATTACHMENT_ID).isVirtual);
     CHECK(host.vddPool.infos.size() == 1U);
 
-    // 2. Detaching last virtual stream obeys SAT-P0-2: restores physical monitors BEFORE vdd.release!
+    // 2. Detaching last virtual stream obeys SAT-P0-2: restores physical monitors BEFORE
+    // vdd.release!
     host.picPort.events.clear();
     host.snapshot.wantedMulti.clear();
     sup.convergePicture(host);

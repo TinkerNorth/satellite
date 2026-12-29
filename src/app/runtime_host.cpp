@@ -113,9 +113,9 @@ struct RuntimeHost::Impl {
           screen(screenPorts.refs(), screenSettingsFromConfig(), sessions, screenEpoch, *cfg.log,
                  satellite::screen::fastestGfKernel().multiplyAdd, defaultScreenWaits(), castMedia),
           updates(*cfg.updater, *cfg.log, configStore),
-          controllerDbAdapter(
-              (std::filesystem::path(cfg.webDir) / "controllers" / "v1").string(),
-              controllerDbCacheDirFor(configPath()), controllerDbHttpGet, atomicWriteFile),
+          controllerDbAdapter((std::filesystem::path(cfg.webDir) / "controllers" / "v1").string(),
+                              controllerDbCacheDirFor(configPath()), controllerDbHttpGet,
+                              atomicWriteFile),
           controllerDb(controllerDbAdapter, *cfg.log, configStore),
           gamestream(buildGameStreamOptions(), sessions, &screen, cfg.log),
           routeServices{
@@ -207,9 +207,8 @@ void RuntimeHost::start() {
         std::thread(receiverThread, std::ref(impl_->sessions), std::ref(impl_->clientAdapter));
     const httplib::Server* const clientApi =
         impl_->servers.client ? &*impl_->servers.client : nullptr;
-    impl_->adminThread =
-        std::thread(adminHttpThread, std::ref(impl_->servers.admin), impl_->routeServices,
-                    clientApi);
+    impl_->adminThread = std::thread(adminHttpThread, std::ref(impl_->servers.admin),
+                                     impl_->routeServices, clientApi);
     if (impl_->servers.client) {
         impl_->clientThread =
             std::thread(clientApiThread, std::ref(*impl_->servers.client), impl_->routeServices);

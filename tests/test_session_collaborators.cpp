@@ -275,8 +275,11 @@ void testBackendFeedbackRouter() {
     const auto t0 = std::chrono::steady_clock::now();
     sess::BackendFeedbackRouter router(hot, rx, client, t0);
 
-    bindTestSlot(hot, 0x1234U, 1U, 7U,
-                 CAP_RUMBLE | CAP_LIGHTBAR | CAP_TRIGGER_EFFECTS | CAP_PLAYER_LEDS | CAP_MIC);
+    const auto feedbackCaps = static_cast<uint16_t>(
+        static_cast<unsigned>(CAP_RUMBLE) | static_cast<unsigned>(CAP_LIGHTBAR) |
+        static_cast<unsigned>(CAP_TRIGGER_EFFECTS) | static_cast<unsigned>(CAP_PLAYER_LEDS) |
+        static_cast<unsigned>(CAP_MIC));
+    bindTestSlot(hot, 0x1234U, 1U, 7U, feedbackCaps);
     router.resetHotForSerial(1U, 7U);
 
     // Rumble forwarded and coalesced.
@@ -340,13 +343,16 @@ void testOutboundAudioRouter() {
     audio.stageCodecsForSerial(1U, false, true, false);
 
     // Silence suppressed, non-silence encoded & sent.
-    std::vector<int16_t> silent(AUDIO_FRAME_SAMPLES * AUDIO_SPEAKER_CHANNELS, 0);
+    std::vector<int16_t> silent(
+        static_cast<size_t>(AUDIO_FRAME_SAMPLES) * static_cast<size_t>(AUDIO_SPEAKER_CHANNELS), 0);
     check(audio.handleSpeakerAudio(1U, silent.data(), AUDIO_FRAME_SAMPLES, true),
           "silent speaker frame accepted");
     check(audio.counts().speakerSilenceSuppressed == 1U && client.speakerCount == 0,
           "digital silence suppressed without TX");
 
-    std::vector<int16_t> tone(AUDIO_FRAME_SAMPLES * AUDIO_SPEAKER_CHANNELS, 12000);
+    std::vector<int16_t> tone(static_cast<size_t>(AUDIO_FRAME_SAMPLES) *
+                                  static_cast<size_t>(AUDIO_SPEAKER_CHANNELS),
+                              12000);
     check(audio.handleSpeakerAudio(1U, tone.data(), AUDIO_FRAME_SAMPLES, true),
           "non-silent speaker frame accepted");
     check(audio.counts().speakerSent == 1U && client.speakerCount == 1,

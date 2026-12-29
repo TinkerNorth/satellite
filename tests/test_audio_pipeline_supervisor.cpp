@@ -134,9 +134,9 @@ void testNoRestartOnDowngradeAud1Aud5() {
     host.snapshot.soundHealthy = true;
     host.snapshot.configuredStrategy = SoundStrategy::Auto;
     host.snapshot.effectiveStrategy = SoundStrategy::Auto;
-    host.snapshot.wanted[100U] =
-        WantedAudioRuntime{8U, 5U, false, false, 0U, AudioRouteMode::WithStream,
-                           AudioSourceKind::SystemDefault, 0U, &ring1};
+    host.snapshot.wanted[100U] = WantedAudioRuntime{
+        8U, 5U,    false, false, 0U, AudioRouteMode::WithStream, AudioSourceKind::SystemDefault,
+        0U, &ring1};
     sup.converge(host);
     CHECK(sup.portStarted());
     CHECK(host.port.startCalls == 1);
@@ -145,9 +145,9 @@ void testNoRestartOnDowngradeAud1Aud5() {
     CHECK(host.lastCapturedChannels == 8U);
 
     // Add 5.1 subscriber alongside 7.1 -> no port restart!
-    host.snapshot.wanted[101U] =
-        WantedAudioRuntime{6U, 5U, false, false, 0U, AudioRouteMode::WithStream,
-                           AudioSourceKind::SystemDefault, 0U, &ring2};
+    host.snapshot.wanted[101U] = WantedAudioRuntime{
+        6U, 5U,    false, false, 0U, AudioRouteMode::WithStream, AudioSourceKind::SystemDefault,
+        0U, &ring2};
     sup.converge(host);
     CHECK(host.port.startCalls == 1);
     CHECK(host.port.stopCalls == 0);
@@ -178,8 +178,8 @@ void testRouteBothAndUpgradeRestart() {
     host.snapshot.configuredStrategy = SoundStrategy::Auto;
     host.snapshot.effectiveStrategy = SoundStrategy::VirtualSink;
     host.snapshot.anyRouteBoth = true;
-    host.snapshot.wanted[200U] = WantedAudioRuntime{2U, 5U, false, false, 0U, AudioRouteMode::Both,
-                                                    AudioSourceKind::SystemDefault, 0U, &ring};
+    host.snapshot.wanted[200U] = WantedAudioRuntime{
+        2U, 5U, false, false, 0U, AudioRouteMode::Both, AudioSourceKind::SystemDefault, 0U, &ring};
     sup.converge(host);
     CHECK(host.port.startCalls == 1);
     CHECK(host.port.lastStart.strategy == SoundStrategy::LoopbackShared);
@@ -200,9 +200,9 @@ void testExternalAudioAndWatchRecovery() {
 
     host.snapshot.soundHealthy = true;
     host.validExternalGen = 42ULL;
-    host.snapshot.wanted[GAMESTREAM_ATTACHMENT_ID] =
-        WantedAudioRuntime{6U, 5U, false, true, 42ULL, AudioRouteMode::WithStream,
-                           AudioSourceKind::SystemDefault, 0U, nullptr};
+    host.snapshot.wanted[GAMESTREAM_ATTACHMENT_ID] = WantedAudioRuntime{
+        6U, 5U,     false, true, 42ULL, AudioRouteMode::WithStream, AudioSourceKind::SystemDefault,
+        0U, nullptr};
     sup.converge(host);
     CHECK(sup.hasSubscriber(GAMESTREAM_ATTACHMENT_ID));
     CHECK(host.externalActive);
@@ -223,9 +223,15 @@ void testExternalAudioAndWatchRecovery() {
     // Native subscriber capture failure -> watch() sets audioRecovering and calls onSoundFailed().
     SoundRing nativeRing;
     host.snapshot.wanted.clear();
-    host.snapshot.wanted[300U] =
-        WantedAudioRuntime{2U, 5U, false, false, 0U, AudioRouteMode::WithStream,
-                           AudioSourceKind::SystemDefault, 0U, &nativeRing};
+    host.snapshot.wanted[300U] = WantedAudioRuntime{2U,
+                                                    5U,
+                                                    false,
+                                                    false,
+                                                    0U,
+                                                    AudioRouteMode::WithStream,
+                                                    AudioSourceKind::SystemDefault,
+                                                    0U,
+                                                    &nativeRing};
     sup.converge(host);
     host.hub.onSoundFailed(-99);
     sup.watch(host);

@@ -39,11 +39,10 @@ bool ExternalMediaBridge::updateLocked(const ExternalMediaRequest& req,
                                        bool& outNeedsImmediateKeyframe) {
     if (!media_) { return false; }
     const ExternalMediaRequest& prev = media_->req;
-    outNeedsImmediateKeyframe =
-        (prev.video == req.video && prev.hdrMode == req.hdrMode &&
-         prev.displayStrategy == req.displayStrategy &&
-         prev.matchClientMode == req.matchClientMode &&
-         prev.refreshMultiplier == req.refreshMultiplier);
+    outNeedsImmediateKeyframe = (prev.video == req.video && prev.hdrMode == req.hdrMode &&
+                                 prev.displayStrategy == req.displayStrategy &&
+                                 prev.matchClientMode == req.matchClientMode &&
+                                 prev.refreshMultiplier == req.refreshMultiplier);
     media_->req = req;
     return true;
 }

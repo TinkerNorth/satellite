@@ -523,7 +523,7 @@ std::vector<SteamShortcut> parseSteamShortcutsVdf(std::string_view bytes) {
 bool isSteamToolOrRuntime(uint64_t appId, std::string_view name,
                           std::string_view installDir) noexcept {
     constexpr std::array<uint64_t, 12> RUNTIME_IDS = {
-        228980ULL, 250820ULL,  1070560ULL, 1391110ULL, 1628350ULL, 1826330ULL,
+        228980ULL,  250820ULL,  1070560ULL, 1391110ULL, 1628350ULL, 1826330ULL,
         1493710ULL, 2180100ULL, 2805730ULL, 2348590ULL, 1887720ULL, 1580130ULL,
     };
     if (std::find(RUNTIME_IDS.begin(), RUNTIME_IDS.end(), appId) != RUNTIME_IDS.end()) return true;
@@ -557,9 +557,14 @@ std::vector<std::string> steamHashedCacheFileNames(std::string_view variant) {
     if (eqCi(variant, "logo")) { return {"logo_2x.png", "logo.png", "logo.jpg"}; }
     if (eqCi(variant, "icon")) { return {"icon.png", "icon.jpg", "logo.png"}; }
     return {
-        "library_capsule_2x.jpg", "library_capsule.jpg", "library_600x900_2x.jpg",
-        "library_600x900.jpg",    "library_capsule.png", "library_600x900.png",
-        "header.jpg",             "header.png",
+        "library_capsule_2x.jpg",
+        "library_capsule.jpg",
+        "library_600x900_2x.jpg",
+        "library_600x900.jpg",
+        "library_capsule.png",
+        "library_600x900.png",
+        "header.jpg",
+        "header.png",
     };
 }
 

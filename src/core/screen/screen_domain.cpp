@@ -167,9 +167,7 @@ bool ScreenDomain::endAppTiedStreams(std::optional<AppRef> exitedApp, DomainEffe
     return !streams_.empty();
 }
 
-void ScreenDomain::bumpEpochAndStampEnded() noexcept {
-    ended_.stampEpoch(epoch_.move());
-}
+void ScreenDomain::bumpEpochAndStampEnded() noexcept { ended_.stampEpoch(epoch_.move()); }
 
 // ---- Commands ----
 
@@ -293,9 +291,9 @@ DomainCreateStreamOutcome ScreenDomain::cmdCreateStream(
             chosenKind == DisplaySourceKind::Virtual
                 ? req.virtualRefreshHz
                 : (caps_.physicalEnvelope.refreshHz > 0U ? caps_.physicalEnvelope.refreshHz : 60U);
-        displays_.ensureDisplayAttached(
-            chosenSourceId, chosenKind, w, h, hz,
-            chosenKind == DisplaySourceKind::Virtual ? req.virtualHdr10 : false);
+        displays_.ensureDisplayAttached(chosenSourceId, chosenKind, w, h, hz,
+                                        chosenKind == DisplaySourceKind::Virtual ? req.virtualHdr10
+                                                                                 : false);
         if (needsVirtualCreate) {
             DomainEffect acq;
             acq.kind = DomainEffectKind::AcquireVirtualDisplay;
@@ -338,9 +336,9 @@ DomainCreateStreamOutcome ScreenDomain::cmdCreateStream(
     entry.audioTargetPid = req.audioTargetPid;
     entry.soundStrategy = req.soundStrategy;
     entry.audioChannels = pickedParams.audioChannels > 0U ? pickedParams.audioChannels : 2U;
-    entry.app = req.app ? req.app
-                        : (apps_.currentApp() ? apps_.currentApp()
-                                              : std::optional<AppRef>(DESKTOP_APP));
+    entry.app =
+        req.app ? req.app
+                : (apps_.currentApp() ? apps_.currentApp() : std::optional<AppRef>(DESKTOP_APP));
     entry.params = pickedParams;
     if (req.viewer) { entry.baseViewer = *req.viewer; }
     entry.quickSettings = normalizedQs;
