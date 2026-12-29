@@ -6,7 +6,7 @@
 // (zero mutexes, zero OS/GPU headers).
 #pragma once
 
-#include "core/screen/stream_registry.h"
+#include "core/screen/screen_types.h"
 
 #include <cstdint>
 #include <optional>

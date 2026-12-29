@@ -7,7 +7,7 @@
 
 #include "../../tests/screen_lane_viewer.h"
 
-#include "adapters/screen/gf_kernel.h"
+#include "core/screen/gf_kernel.h"
 #include "adapters/screen/pc_sound_encoder.h"
 #include "adapters/screen/pc_sound_feed.h"
 #include "adapters/screen/synthetic_picture.h"

@@ -5,9 +5,10 @@
 #pragma once
 
 #include "app/screen_check.h"
+#include "core/screen/frame_schedule.h"
+#include "core/screen/picture_link.h"
 #include "core/screen/picture_port.h"
 #include "core/screen/sound_port.h"
-#include "net/screen_lane.h"
 
 #include <cstdint>
 #include <optional>
@@ -15,15 +16,20 @@
 
 namespace satellite::screen {
 
-class ScreenService;
+class ISelfCheckHost;
 
 class ScreenSelfCheckRunner {
   public:
     ScreenSelfCheckRunner() = default;
+    ScreenSelfCheckRunner(std::chrono::milliseconds pictureDuration,
+                          std::chrono::milliseconds soundDuration,
+                          std::chrono::milliseconds livePollInterval) noexcept
+        : pictureDuration_(pictureDuration), soundDuration_(soundDuration),
+          livePollInterval_(livePollInterval) {}
     ScreenSelfCheckRunner(const ScreenSelfCheckRunner&) = delete;
     ScreenSelfCheckRunner& operator=(const ScreenSelfCheckRunner&) = delete;
 
-    ScreenCheck runCheck(ScreenService& svc);
+    ScreenCheck runCheck(ISelfCheckHost& host);
 
   private:
     struct PictureBreak {
@@ -33,14 +39,18 @@ class ScreenSelfCheckRunner {
     };
 
     static std::optional<PictureBreak> whatBroke(const PictureLink& link, uint32_t frames);
-    void checkPicture(ScreenService& svc, const PictureSupport& support, ScreenCheck& out);
-    uint32_t runPicture(ScreenService& svc, PictureLink& link, const VideoParams& video,
+    void checkPicture(ISelfCheckHost& host, const PictureSupport& support, ScreenCheck& out);
+    uint32_t runPicture(ISelfCheckHost& host, PictureLink& link, const VideoParams& video,
                         const SendLimits& limits, ScreenCheck& out);
-    void checkLivePicture(ScreenService& svc, const PictureSupport& support, ScreenCheck& out);
-    void failPictureCheck(ScreenService& svc, const PictureBreak& broke,
+    void checkLivePicture(ISelfCheckHost& host, const PictureSupport& support, ScreenCheck& out);
+    void failPictureCheck(ISelfCheckHost& host, const PictureBreak& broke,
                           const PictureSupport& support, ScreenCheck& out);
-    void checkSound(ScreenService& svc, const SoundSupport& support, ScreenCheck& out);
-    void checkPort(ScreenService& svc, ScreenCheck& out);
+    void checkSound(ISelfCheckHost& host, const SoundSupport& support, ScreenCheck& out);
+    void checkPort(ISelfCheckHost& host, ScreenCheck& out);
+
+    std::chrono::milliseconds pictureDuration_{1000};
+    std::chrono::milliseconds soundDuration_{300};
+    std::chrono::milliseconds livePollInterval_{20};
 };
 
 } // namespace satellite::screen

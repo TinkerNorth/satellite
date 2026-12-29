@@ -7,6 +7,7 @@
 
 #include "adapters/screen/desktop_only.h"
 #include "adapters/screen/synthetic_sound.h"
+#include "core/screen/shared_screen_ports.h"
 #include "core/types.h"
 #include "platform/macos/screen/mac_apps_port.h"
 #include "platform/macos/screen/mac_display_capture_hub.h"
@@ -23,52 +24,6 @@
 #include <utility>
 
 namespace satellite::screen {
-
-namespace {
-
-class SharedMacVirtualDisplayPort final : public IVirtualDisplayPort {
-  public:
-    explicit SharedMacVirtualDisplayPort(std::shared_ptr<MacVirtualDisplayPort> inner)
-        : inner_(std::move(inner)) {}
-    VirtualDisplayDriverInfo probeDriver() override { return inner_->probeDriver(); }
-    VirtualDisplayState startVirtualDisplay(const VirtualDisplayStartSpec& spec,
-                                            std::string& errorDetail) override {
-        return inner_->startVirtualDisplay(spec, errorDetail);
-    }
-    void stopVirtualDisplay() override { inner_->stopVirtualDisplay(); }
-    VirtualDisplayState currentState() const override { return inner_->currentState(); }
-
-  private:
-    std::shared_ptr<MacVirtualDisplayPort> inner_;
-};
-
-class SharedMacDisplayTopologyPort final : public IDisplayTopologyPort {
-  public:
-    explicit SharedMacDisplayTopologyPort(std::shared_ptr<MacDisplayTopologyPort> inner)
-        : inner_(std::move(inner)) {}
-    std::vector<DisplayDescriptor> listDisplays() override { return inner_->listDisplays(); }
-    bool supportsBlankingPhysical() const noexcept override {
-        return inner_->supportsBlankingPhysical();
-    }
-    bool blankPhysicalMonitors(const std::string& virtualDisplayId,
-                               std::string& errorDetail) override {
-        return inner_->blankPhysicalMonitors(virtualDisplayId, errorDetail);
-    }
-    bool restorePhysicalMonitors(std::string& errorDetail) override {
-        return inner_->restorePhysicalMonitors(errorDetail);
-    }
-    bool recoverFromDirtyJournalOnStartup(std::string& errorDetail) override {
-        return inner_->recoverFromDirtyJournalOnStartup(errorDetail);
-    }
-    bool physicalMonitorsBlanked() const noexcept override {
-        return inner_->physicalMonitorsBlanked();
-    }
-
-  private:
-    std::shared_ptr<MacDisplayTopologyPort> inner_;
-};
-
-} // namespace
 
 ScreenHostPorts makeMacScreenHostPorts(std::unique_ptr<ICastPort> cast, ILogPort* log) {
     const std::string source = screenSourceFromEnvironment();
@@ -96,8 +51,8 @@ ScreenHostPorts makeMacScreenHostPorts(std::unique_ptr<ICastPort> cast, ILogPort
                                          MacEncoderMode::HardwarePreferred, vdisplay, topology),
         std::make_unique<MacSoundPort>(), std::make_unique<MacAppsPort>(), std::move(castPort),
         std::make_unique<MacKeepAwakePort>(), log,
-        std::make_unique<SharedMacVirtualDisplayPort>(std::move(vdisplay)),
-        std::make_unique<SharedMacDisplayTopologyPort>(std::move(topology)),
+        std::make_unique<SharedVirtualDisplayPort<MacVirtualDisplayPort>>(std::move(vdisplay)),
+        std::make_unique<SharedDisplayTopologyPort<MacDisplayTopologyPort>>(std::move(topology)),
         std::make_unique<MacVirtualDisplayPool>());
 }
 

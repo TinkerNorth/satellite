@@ -3,7 +3,7 @@
 // The apps' strings, and the numbers the screen's reducer knows them by.
 #pragma once
 
-#include "core/screen/screen_director.h"
+#include "core/screen/screen_types.h"
 
 #include <array>
 #include <cstddef>
@@ -85,7 +85,7 @@ class AppTable {
     AppTable();
 
     // Takes the platform's list, in the order to show it. `named` is
-    // ScreenDirector::names. Returns how many apps found no room.
+    // ScreenDomain::namesApp. Returns how many apps found no room.
     size_t update(const std::vector<FoundApp>& found, const std::function<bool(AppRef)>& named);
 
     // Among the apps listed now.

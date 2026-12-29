@@ -2,13 +2,13 @@
 // The send thread on a socket whose network the test holds: what it does while a
 // flight has not left, while there is no room, in the middle of a flight, and with an
 // encoder whose frames cannot be sent.
-#include "adapters/screen/gf_kernel.h"
+#include "core/screen/gf_kernel.h"
 #include "adapters/screen/synthetic_picture.h"
 #include "net/screen_lanes.h"
 #include "net/udp_media_socket.h"
 #include "screen_lane_viewer.h"
 #include "test_util.h"
-#include "timed_semaphore.h"
+#include "core/sys/timed_wake.h"
 
 #ifdef _WIN32
 #include <mmsystem.h>

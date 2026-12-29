@@ -13,7 +13,7 @@
 
 namespace satellite::screen {
 
-class ScreenService;
+class ICastSupervisorHost;
 
 class CastSessionSupervisor {
   public:
@@ -21,12 +21,12 @@ class CastSessionSupervisor {
     CastSessionSupervisor(const CastSessionSupervisor&) = delete;
     CastSessionSupervisor& operator=(const CastSessionSupervisor&) = delete;
 
-    void convergeMedia(ScreenService& svc);
-    void convergeDiscovery(ScreenService& svc);
-    void dropActiveMedia(ScreenService& svc, bool sendCloseNotify);
-    void onHostScreenRefreshed(ScreenService& svc, const HostScreen& screen, bool ready);
+    void convergeMedia(ICastSupervisorHost& host);
+    void convergeDiscovery(ICastSupervisorHost& host);
+    void dropActiveMedia(ICastSupervisorHost& host, bool sendCloseNotify);
+    void onHostScreenRefreshed(ICastSupervisorHost& host, const HostScreen& screen, bool ready);
 
-    cast::LaunchAppInfo buildLaunchAppInfo(ScreenService& svc, const FoundApp& entry) const;
+    cast::LaunchAppInfo buildLaunchAppInfo(ICastSupervisorHost& host, const FoundApp& entry) const;
 
     const std::optional<ActiveCastMedia>& activeCast() const noexcept { return activeCast_; }
     std::optional<ScreenClock::time_point> nextDtlsTimeout() const noexcept {
@@ -35,8 +35,8 @@ class CastSessionSupervisor {
     }
 
   private:
-    void handleOffer(ScreenService& svc, CastRef device, const cast::OfferedStream& offered);
-    void stepDtls(ScreenService& svc);
+    void handleOffer(ICastSupervisorHost& host, CastRef device, const cast::OfferedStream& offered);
+    void stepDtls(ICastSupervisorHost& host);
 
     std::optional<ActiveCastMedia> activeCast_;
     uint64_t nextCastLaneId_ = 1ULL;

@@ -18,7 +18,7 @@
 //      no end once nobody asks any more.
 #include "adapters/client_adapter.h"
 #include "app/app_state.h"
-#include "app/wire_stats.h"
+#include "core/wire_stats.h"
 #include "core/config_store.h"
 #include "core/ports.h"
 #include "core/session_service.h"
@@ -211,6 +211,17 @@ void testMaintenanceIdleSleepAndImmediateWake() {
     wakeMaintenance();
     maint.join();
     EXPECT(Clock::now() - t0 < 500ms);
+
+    // Regression: rapid start + immediate stop (racing drainMaintWake / maintSleepingFlag /
+    // wakeMaintenance) must never lose a wake permit and deadlock in join().
+    for (unsigned i = 0U; i < 64U; ++i) {
+        g_appRunning.store(true, std::memory_order_seq_cst);
+        std::thread quickMaint([&svc] { runMaintenanceLoopForTest(svc); });
+        if ((i & 1U) != 0U) { std::this_thread::yield(); }
+        g_appRunning.store(false, std::memory_order_seq_cst);
+        wakeMaintenance();
+        quickMaint.join();
+    }
 }
 
 void testDiscoveryIdleAndToggleWake() {

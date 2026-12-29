@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "app/picture_pipeline_supervisor.h"
 
-#include "app/screen_service.h"
+#include "app/supervisor_host.h"
 #include "core/screen/vdisplay_mode_policy.h"
-#include "core/session_service.h"
+#include "net/screen_lane.h"
 
 #include <algorithm>
-#include <mutex>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -17,7 +16,51 @@ namespace satellite::screen {
 using namespace std::chrono_literals;
 
 namespace {
-constexpr auto PICTURE_OWED_FOR = 1s;
+
+VirtualDisplayAcquireSpec buildAutoVirtualAcquireSpec(const PictureConvergenceSnapshot& snap,
+                                                      const WantedVideoRuntime& w) {
+    VirtualDisplayModeRequest req;
+    req.platform = currentHostPlatform();
+    req.driverId = snap.virtualDriverId;
+    req.windowsBuild = snap.windowsBuild;
+    req.viewerDisplayWidth = w.video.width;
+    req.viewerDisplayHeight = w.video.height;
+    req.viewerDisplayRefreshHz = w.video.fps;
+    req.viewerCodecMaxWidth = std::max(w.video.width, 3840U);
+    req.viewerCodecMaxHeight = std::max(w.video.height, 2160U);
+    req.viewerCodecMaxFps = std::max(w.video.fps, 240U);
+    req.hostEncoderMaxWidth = std::max(w.video.width, 3840U);
+    req.hostEncoderMaxHeight = std::max(w.video.height, 2160U);
+    req.hostEncoderMaxFps = std::max(w.video.fps, 240U);
+    req.refreshMultiplier = w.refreshMultiplier;
+    req.hdr10Requested = w.video.hdr10 && w.hdrMode != HdrMode::Sdr;
+    req.hdr10Supported = req.hdr10Requested;
+
+    VirtualDisplayAcquireSpec spec;
+    spec.mode = computeVirtualDisplayMode(req);
+    spec.hdr10 = req.hdr10Requested;
+    spec.wideColor = req.hdr10Requested;
+    spec.cursorSeparate = !w.isCast && !w.isExternal && w.video.cursorChannel;
+    spec.clientIdentitySlot =
+        w.isExternal ? w.externalSlot : deriveClientIdentitySlot("satellite", w.viewerDeviceId);
+    spec.label = "Virtual Display";
+    return spec;
+}
+
+SendLimits limitsForWanted(const WantedVideoRuntime& w, uint32_t maxRefDistance) {
+    if (w.isCast) { return castLimitsFor(w.video, maxRefDistance); }
+    return limitsFor(w.video, w.params.reportEveryFrames, maxRefDistance,
+                     w.quickSettings.maxBitrateKbps,
+                     w.quickSettings.pacingMode.value_or(PacingMode::Balanced));
+}
+
+uint64_t initialBpsForWanted(const WantedVideoRuntime& w, const SendLimits& limits) noexcept {
+    if (w.isExternal) { return w.externalBitrateBps; }
+    return limits.initialUserCapBps > 0ULL
+               ? std::min(limits.bitrate.startBps, limits.initialUserCapBps)
+               : limits.bitrate.startBps;
+}
+
 } // namespace
 
 // ---- ExternalPictureSink & CursorLaneFanout (hot-path lock-free) ----
@@ -128,8 +171,6 @@ void CursorLaneFanout::drainActiveCalls() noexcept {
 }
 
 void CursorLaneFanout::setTarget(ScreenLane* lane, PictureLink::Wake wake) noexcept {
-    // Pause and drain all in-flight onCursor() callbacks before updating wake_ and target_
-    // so neither wake_ nor a previous lane pointer can race with a live capture thread.
     target_.store(nullptr, std::memory_order_seq_cst);
     drainActiveCalls();
     wake_ = wake;
@@ -143,7 +184,6 @@ void CursorLaneFanout::clearTarget(ScreenLane* expected) noexcept {
         ScreenLane* cur = expected;
         target_.compare_exchange_strong(cur, nullptr, std::memory_order_seq_cst);
     }
-    // Always drain in-flight callbacks before the caller clears/destroys the lane.
     drainActiveCalls();
 }
 
@@ -195,496 +235,460 @@ void CursorLaneFanout::onCursor(const CursorUpdate& update) noexcept {
 
 // ---- PicturePipelineSupervisor (ThreadRole::ScreenWorker) ----
 
-void PicturePipelineSupervisor::convergeRestoreDisplays(ScreenService& svc) {
-    if (!svc.restoreDisplaysRequested_.exchange(false, std::memory_order_acq_rel)) { return; }
+void PicturePipelineSupervisor::convergeRestoreDisplays(IPictureSupervisorHost& host) {
+    if (!host.takeRestoreDisplaysRequested()) { return; }
     std::string err;
     const bool picRestored =
-        svc.onPort([&svc] { return svc.ports_.picture.restorePhysicalDisplays(); });
+        invokeOnPort(host, [&host] { return host.picturePort().restorePhysicalDisplays(); });
     const bool topoRestored =
-        svc.onPort([&] { return svc.topologyPort().restorePhysicalMonitors(err); });
-    {
-        const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-        svc.blankConfirm_.cancel();
-        svc.physicalMonitorsBlanked_ = svc.topologyPort().physicalMonitorsBlanked();
-        svc.domain_.onPhysicalMonitorsBlankedChanged(svc.physicalMonitorsBlanked_);
-        ++svc.restoreDisplaysDoneGen_;
-    }
-    svc.restoreDisplaysCv_.notify_all();
+        invokeOnPort(host, [&] { return host.topologyPort().restorePhysicalMonitors(err); });
+    host.onPhysicalDisplaysRestored(host.topologyPort().physicalMonitorsBlanked());
     if (!picRestored || !topoRestored) {
-        svc.note(LogLevel::WARN, "Physical display restore reported an issue: " + err);
+        host.log(LogLevel::WARN, "Physical display restore reported an issue: " + err);
     } else {
-        svc.note(LogLevel::INFO, "Physical displays restored");
+        host.log(LogLevel::INFO, "Physical displays restored");
     }
-    svc.notifyChanged();
 }
 
-void PicturePipelineSupervisor::convergeVirtualAcquires(ScreenService& svc) {
-    std::vector<PendingVirtualAcquire> batch;
-    {
-        const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-        if (svc.pendingVirtualAcquires_.empty()) { return; }
-        batch.swap(svc.pendingVirtualAcquires_);
-    }
+void PicturePipelineSupervisor::convergeVirtualAcquires(IPictureSupervisorHost& host) {
+    const std::vector<PendingVirtualAcquire> batch = host.takePendingVirtualAcquires();
+    if (batch.empty()) { return; }
     for (const PendingVirtualAcquire& req : batch) {
-        {
-            const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-            if (svc.domain_.findStream(req.streamId) == nullptr) { continue; }
-        }
-        if (svc.ports_.virtualDisplayPool == nullptr) {
-            svc.change([&] {
-                return svc.domain_.onVirtualDisplayAcquireFailed(req.displaySourceId,
-                                                                 EndReason::EncoderFailed);
-            });
+        if (!host.streamStillExists(req.streamId)) { continue; }
+        IVirtualDisplayPool* const vddPool = host.virtualDisplayPool();
+        if (vddPool == nullptr) {
+            host.onVirtualDisplayAcquireFailed(req.displaySourceId, EndReason::EncoderFailed);
             continue;
         }
         VirtualDisplayHandleInfo hinfo{};
         std::string err;
-        const VirtualDisplayHandle handle = svc.onPort(
-            [&] { return svc.ports_.virtualDisplayPool->acquire(req.spec, hinfo, err); });
+        const VirtualDisplayHandle handle =
+            invokeOnPort(host, [&] { return vddPool->acquire(req.spec, hinfo, err); });
         if (handle == INVALID_VIRTUAL_DISPLAY_HANDLE) {
-            svc.note(LogLevel::WARN, "Virtual display acquisition failed for stream " +
+            host.log(LogLevel::WARN, "Virtual display acquisition failed for stream " +
                                          std::to_string(req.streamId) + ": " + err);
-            svc.change([&] {
-                return svc.domain_.onVirtualDisplayAcquireFailed(req.displaySourceId,
-                                                                 EndReason::EncoderFailed);
-            });
+            host.onVirtualDisplayAcquireFailed(req.displaySourceId, EndReason::EncoderFailed);
             continue;
         }
-        bool stillAlive = false;
-        {
-            const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-            stillAlive = (svc.domain_.findStream(req.streamId) != nullptr);
-            if (stillAlive) {
-                svc.domain_.onVirtualDisplayAcquired(req.displaySourceId, handle, hinfo.width,
-                                                     hinfo.height, hinfo.refreshHz, hinfo.hdr10);
-            }
+        if (!host.commitVirtualDisplayAcquired(req.streamId, req.displaySourceId, handle, hinfo)) {
+            invokeOnPort(host, [&] { vddPool->release(handle); });
         }
-        if (!stillAlive) {
-            svc.onPort([&] { svc.ports_.virtualDisplayPool->release(handle); });
-            continue;
-        }
-        svc.sessions_.notifyScreenEpochMoved();
-        svc.notifyChanged();
     }
 }
 
-void PicturePipelineSupervisor::convergeVirtualReleases(ScreenService& svc) {
+void PicturePipelineSupervisor::convergeVirtualReleases(IPictureSupervisorHost& host) {
     // SAT-P0-2 structural invariant: ALWAYS restore blanked physical monitors strictly
     // BEFORE releasing any departing virtual display lease!
-    if (svc.restoreDisplaysRequested_.load(std::memory_order_acquire)) {
-        convergeRestoreDisplays(svc);
-    }
-    std::vector<uint64_t> leases;
-    {
-        const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-        if (svc.pendingVirtualLeaseReleases_.empty()) { return; }
-        leases.swap(svc.pendingVirtualLeaseReleases_);
-    }
-    if (svc.ports_.virtualDisplayPool == nullptr) { return; }
+    if (host.isRestoreDisplaysRequested()) { convergeRestoreDisplays(host); }
+    const std::vector<uint64_t> leases = host.takePendingVirtualLeaseReleases();
+    if (leases.empty()) { return; }
+    IVirtualDisplayPool* const vddPool = host.virtualDisplayPool();
+    if (vddPool == nullptr) { return; }
     for (const uint64_t leaseId : leases) {
         if (leaseId == 0ULL) { continue; }
-        svc.onPort([&] { svc.ports_.virtualDisplayPool->release(leaseId); });
+        invokeOnPort(host, [&] { vddPool->release(leaseId); });
     }
+    if (vddPool->activeDisplays().empty()) { host.topologyPort().setVirtualFramesDelivered(0ULL); }
 }
 
-void PicturePipelineSupervisor::clearOrRebindMultiCursor(ScreenService& svc,
+bool PicturePipelineSupervisor::acquireOrReuseAutoVirtual(IPictureSupervisorHost& host,
+                                                          const PictureConvergenceSnapshot& snap,
+                                                          const WantedVideoRuntime& w,
+                                                          const std::string& autoVirtualKey,
+                                                          VirtualDisplayHandle& outHandle,
+                                                          std::string& outOsDisplayId) {
+    auto it = autoVirtualLeases_.find(autoVirtualKey);
+    if (it != autoVirtualLeases_.end()) {
+        ++it->second.refCount;
+        outHandle = it->second.handle;
+        outOsDisplayId = it->second.osDisplayId;
+        return true;
+    }
+    IVirtualDisplayPool* const vddPool = host.virtualDisplayPool();
+    if (vddPool == nullptr) { return false; }
+    const VirtualDisplayAcquireSpec vspec = buildAutoVirtualAcquireSpec(snap, w);
+    VirtualDisplayHandleInfo hinfo{};
+    std::string err;
+    const VirtualDisplayHandle handle =
+        invokeOnPort(host, [&] { return vddPool->acquire(vspec, hinfo, err); });
+    if (handle == INVALID_VIRTUAL_DISPLAY_HANDLE) {
+        host.log(LogLevel::WARN,
+                 "Auto virtual display acquire failed for " + w.displaySourceId + ": " + err);
+        return false;
+    }
+    autoVirtualLeases_[autoVirtualKey] = AutoVirtualLease{handle, hinfo.displayId, 1U};
+    outHandle = handle;
+    outOsDisplayId = hinfo.displayId;
+    return true;
+}
+
+void PicturePipelineSupervisor::releaseAutoVirtualRef(IPictureSupervisorHost& host,
+                                                      const std::string& autoVirtualKey) {
+    auto it = autoVirtualLeases_.find(autoVirtualKey);
+    if (it == autoVirtualLeases_.end()) { return; }
+    if (it->second.refCount > 1U) {
+        --it->second.refCount;
+        return;
+    }
+    const VirtualDisplayHandle handle = it->second.handle;
+    autoVirtualLeases_.erase(it);
+    IVirtualDisplayPool* const vddPool = host.virtualDisplayPool();
+    if (vddPool == nullptr || handle == INVALID_VIRTUAL_DISPLAY_HANDLE) { return; }
+
+    // SAT-P0-2: NEVER release the last active virtual display while physical monitors are
+    // blanked; restore physical monitors strictly BEFORE releasing the virtual display!
+    const bool lastVirtual = vddPool->activeDisplays().size() <= 1U;
+    if (lastVirtual && host.topologyPort().physicalMonitorsBlanked()) {
+        std::string restoreErr;
+        invokeOnPort(host, [&] {
+            (void)host.topologyPort().restorePhysicalMonitorsEx(
+                restoreErr, /*keepActiveVirtualDisplays=*/false);
+        });
+        host.onPhysicalDisplaysRestored(host.topologyPort().physicalMonitorsBlanked());
+    }
+    invokeOnPort(host, [&] { vddPool->release(handle); });
+    if (lastVirtual) { host.topologyPort().setVirtualFramesDelivered(0ULL); }
+}
+
+void PicturePipelineSupervisor::clearOrRebindMultiCursor(IPictureSupervisorHost& host,
                                                          uint32_t departingStreamId) {
-    auto& pool = svc.encodePool_.get();
-    ScreenLane* departingLane = nullptr;
+    auto& pool = host.encodePool().get();
+    ScreenLane* const departingLane =
+        (departingStreamId != CAST_ATTACHMENT_ID && departingStreamId != GAMESTREAM_ATTACHMENT_ID)
+            ? host.findNativeLane(departingStreamId)
+            : nullptr;
     uint32_t nextStreamId = 0U;
     ScreenLane* nextLane = nullptr;
-    {
-        const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-        if (departingStreamId != CAST_ATTACHMENT_ID) {
-            departingLane = svc.lanes_.find(departingStreamId);
+    for (const auto& [otherSid, otherAtt] : multiPictures_) {
+        if (otherSid == departingStreamId || otherAtt.isCast || otherAtt.isExternal ||
+            !otherAtt.video.cursorChannel) {
+            continue;
         }
-        for (const auto& [otherSid, otherAtt] : multiPictures_) {
-            if (otherSid == departingStreamId || otherAtt.isCast || !otherAtt.video.cursorChannel) {
-                continue;
-            }
-            if (ScreenLane* candidate = svc.lanes_.find(otherSid)) {
-                nextStreamId = otherSid;
-                nextLane = candidate;
-                break;
-            }
+        if (ScreenLane* candidate = host.findNativeLane(otherSid)) {
+            nextStreamId = otherSid;
+            nextLane = candidate;
+            break;
         }
     }
     const bool wasTarget =
         (cursorTargetStream_ == departingStreamId) ||
-        (departingLane != nullptr && svc.cursorFanout_.currentTarget() == departingLane);
+        (departingLane != nullptr && host.cursorFanout().currentTarget() == departingLane);
     if (!wasTarget) { return; }
 
     if (nextLane != nullptr) {
-        // setTarget() clears & drains in-flight onCursor() calls before installing nextLane.
-        svc.cursorFanout_.setTarget(nextLane, svc.lanes_.senderWake());
+        host.cursorFanout().setTarget(nextLane, host.senderWake());
         cursorTargetStream_ = nextStreamId;
-        svc.onPort([&] { pool.setCursorSink(&svc.cursorFanout_); });
+        invokeOnPort(host, [&] { pool.setCursorSink(&host.cursorFanout()); });
     } else {
-        svc.onPort([&] { pool.setCursorSink(nullptr); });
-        svc.cursorFanout_.clearTarget(nullptr);
+        invokeOnPort(host, [&] { pool.setCursorSink(nullptr); });
+        host.cursorFanout().clearTarget(nullptr);
         cursorTargetStream_ = 0U;
     }
 }
 
-void PicturePipelineSupervisor::detachMultiStream(ScreenService& svc, uint32_t streamId) {
+void PicturePipelineSupervisor::detachMultiStream(IPictureSupervisorHost& host, uint32_t streamId) {
     const auto it = multiPictures_.find(streamId);
     if (it == multiPictures_.end()) { return; }
-    const bool isCast = it->second.isCast;
-    auto& pool = svc.encodePool_.get();
-    // B-10: clear/rebind & drain cursorFanout_ strictly BEFORE detaching and clearing lane!
-    clearOrRebindMultiCursor(svc, streamId);
-    svc.onPort([&] { pool.detachStream(streamId); });
-    {
-        const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-        if (isCast) {
-            svc.lanes_.clearCastPicture();
-        } else {
-            svc.lanes_.clearPicture(streamId);
-        }
+    const AttachedMultiPicture departing = it->second;
+    auto& pool = host.encodePool().get();
+    clearOrRebindMultiCursor(host, streamId);
+    invokeOnPort(host, [&] { pool.detachStream(streamId); });
+    if (departing.isExternal) {
+        host.onExternalPictureDetached();
+    } else {
+        host.clearLanePicture(streamId, departing.isCast);
     }
     multiPictures_.erase(it);
+    if (departing.isVirtual) { releaseAutoVirtualRef(host, departing.hubSourceId); }
 }
 
-void PicturePipelineSupervisor::detachMultiPictures(ScreenService& svc) {
+void PicturePipelineSupervisor::detachMultiPictures(IPictureSupervisorHost& host) {
     if (multiPictures_.empty()) { return; }
-    auto& pool = svc.encodePool_.get();
-    // B-10: remove cursor sink and drain cursorFanout_ strictly BEFORE tearing down lanes!
-    svc.onPort([&] { pool.setCursorSink(nullptr); });
-    svc.cursorFanout_.clearTarget(nullptr);
+    auto& pool = host.encodePool().get();
+    invokeOnPort(host, [&] { pool.setCursorSink(nullptr); });
+    host.cursorFanout().clearTarget(nullptr);
     cursorTargetStream_ = 0U;
+    std::vector<AttachedMultiPicture> departing;
+    departing.reserve(multiPictures_.size());
     for (const auto& [sid, att] : multiPictures_) {
-        (void)att;
-        svc.onPort([&] { pool.detachStream(sid); });
-    }
-    {
-        const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-        for (const auto& [sid, att] : multiPictures_) {
-            if (att.isCast) {
-                svc.lanes_.clearCastPicture();
-            } else {
-                svc.lanes_.clearPicture(sid);
-            }
-        }
+        departing.push_back(att);
+        invokeOnPort(host, [&] { pool.detachStream(sid); });
     }
     multiPictures_.clear();
-}
-
-void PicturePipelineSupervisor::detachPicture(ScreenService& svc) {
-    if (picture_.stream == 0U) { return; }
-    const bool wasExternal = (picture_.stream == GAMESTREAM_ATTACHMENT_ID);
-    svc.ports_.picture.setCursorSink(nullptr);
-    svc.cursorFanout_.clearTarget(nullptr);
-    svc.onPort([&svc] { svc.ports_.picture.stop(); });
-    {
-        const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-        if (picture_.stream == CAST_ATTACHMENT_ID) {
-            svc.lanes_.clearCastPicture();
-        } else if (picture_.stream != GAMESTREAM_ATTACHMENT_ID) {
-            svc.lanes_.clearPicture(picture_.stream);
-        }
-        if (wasExternal) {
-            svc.externalPictureActive_ = false;
-            svc.externalPictureGen_ = 0U;
-        }
-        picture_ = {};
-    }
-    if (wasExternal) { svc.externalStopCv_.notify_all(); }
-}
-
-void PicturePipelineSupervisor::convergePicture(ScreenService& svc) {
-    const auto& activeCast = svc.castSupervisor_.get().activeCast();
-    const bool castReady = activeCast.has_value() && activeCast->srtpReady;
-    const bool hasEncodePool = static_cast<bool>(svc.ports_.encodePoolFactories.makeCaptureHub) &&
-                               static_cast<bool>(svc.ports_.encodePoolFactories.makeEncodePipeline);
-
-    if (hasEncodePool) {
-        struct WantedMultiStream {
-            uint32_t streamId = 0U;
-            bool isCast = false;
-            std::string displaySourceId;
-            DisplaySourceKind displayKind = DisplaySourceKind::Physical;
-            uint64_t virtualLeaseId = 0ULL;
-            StreamParams params{};
-            VideoParams video{};
-            ViewerDescriptor viewer{};
-            QuickSettings quickSettings{};
-            HdrMode hdrMode = HdrMode::Auto;
-            bool allocatingDisplay = false;
-            bool nonPrimaryAttach = false;
-        };
-        std::map<uint32_t, WantedMultiStream> wantedMulti;
-        const HdrMode ownerHdr = svc.configuredHdrMode();
-        {
-            const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-            for (const auto& [id, stream] : svc.streams_) {
-                if (!stream.params.video || svc.lanes_.find(id) == nullptr) { continue; }
-                WantedMultiStream w;
-                w.streamId = id;
-                w.params = stream.params;
-                w.video = *stream.params.video;
-                w.quickSettings = stream.quickSettings;
-                w.hdrMode = (ownerHdr != HdrMode::Sdr && stream.quickSettings.hdr)
-                                ? *stream.quickSettings.hdr
-                                : ownerHdr;
-                if (const StreamEntry* entry = svc.domain_.findStream(id)) {
-                    w.displaySourceId = entry->displaySourceId;
-                    w.displayKind = entry->displayKind;
-                    w.viewer = entry->baseViewer;
-                    w.allocatingDisplay = (entry->state == StreamLifecycleState::AllocatingDisplay);
-                    if (const DisplaySourceState* disp =
-                            svc.domain_.findDisplay(entry->displaySourceId)) {
-                        w.virtualLeaseId = disp->virtualLeaseId;
-                        w.nonPrimaryAttach =
-                            (disp->kind == DisplaySourceKind::Physical && !disp->primary &&
-                             entry->displaySourceId != "primary");
-                    }
-                }
-                if (w.displaySourceId.empty()) { w.displaySourceId = "primary"; }
-                wantedMulti.emplace(id, std::move(w));
-            }
-            // WEB-CAST-01: when Cast + Native coexist on a host with EncodePipelinePool,
-            // include Cast as a peer stream on the SAME zero-copy DisplayCaptureHub!
-            if (castReady && !wantedMulti.empty()) {
-                WantedMultiStream cw;
-                cw.streamId = CAST_ATTACHMENT_ID;
-                cw.isCast = true;
-                cw.video = activeCast->video;
-                cw.hdrMode = HdrMode::Sdr;
-                if (const StreamEntry* cs = svc.domain_.findCastStream(activeCast->device)) {
-                    cw.displaySourceId = cs->displaySourceId;
-                    cw.displayKind = cs->displayKind;
-                }
-                if (cw.displaySourceId.empty()) {
-                    const std::string primary = svc.domain_.primaryPhysicalDisplayId();
-                    cw.displaySourceId = primary.empty() ? std::string("primary") : primary;
-                }
-                wantedMulti.emplace(CAST_ATTACHMENT_ID, std::move(cw));
-            }
-        }
-
-        // Preserve single-stream primary/legacy sessions on ports_.picture (WindowsPicturePort
-        // physical blanking, legacy DisplayStrategy::Auto, and satdisplay::RingReader). Engage
-        // EncodePipelinePool for 2+ concurrent streams (including Cast + Native!), explicit v8
-        // CreateVirtual streams, non-primary Attach streams, or a sole survivor already on pool.
-        bool useMultiPool = wantedMulti.size() > 1U;
-        if (!useMultiPool && wantedMulti.size() == 1U) {
-            const auto& [onlySid, onlyW] = *wantedMulti.begin();
-            if (onlyW.displayKind == DisplaySourceKind::Virtual || onlyW.nonPrimaryAttach ||
-                multiPictures_.contains(onlySid)) {
-                useMultiPool = true;
-            }
-        }
-
-        if (!useMultiPool) {
-            detachMultiPictures(svc);
+    for (const AttachedMultiPicture& att : departing) {
+        if (att.isExternal) {
+            host.onExternalPictureDetached();
         } else {
-            auto& pool = svc.encodePool_.get();
-            for (auto it = multiPictures_.begin(); it != multiPictures_.end();) {
-                const auto wit = wantedMulti.find(it->first);
-                const bool keep = wit != wantedMulti.end() && !wit->second.allocatingDisplay &&
-                                  wit->second.displaySourceId == it->second.displaySourceId &&
-                                  wit->second.video == it->second.video &&
-                                  wit->second.isCast == it->second.isCast;
-                if (!keep) {
-                    const uint32_t sid = it->first;
-                    const bool wasCast = it->second.isCast;
-                    // B-10: clear/rebind & drain cursorFanout_ strictly BEFORE detaching lane!
-                    clearOrRebindMultiCursor(svc, sid);
-                    svc.onPort([&] { pool.detachStream(sid); });
-                    {
-                        const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-                        if (wasCast) {
-                            svc.lanes_.clearCastPicture();
-                        } else {
-                            svc.lanes_.clearPicture(sid);
-                        }
-                    }
-                    it = multiPictures_.erase(it);
-                } else {
-                    const uint64_t capBps = userCapBpsFor(wit->second.quickSettings.maxBitrateKbps);
-                    if (capBps != it->second.capBps) {
-                        const SendLimits limits =
-                            wit->second.isCast
-                                ? castLimitsFor(wit->second.video, svc.maxReferenceDistance_)
-                                : limitsFor(wit->second.video, wit->second.params.reportEveryFrames,
-                                            svc.maxReferenceDistance_,
-                                            wit->second.quickSettings.maxBitrateKbps,
-                                            wit->second.quickSettings.pacingMode.value_or(
-                                                PacingMode::Balanced));
-                        const uint64_t nextBps =
-                            limits.initialUserCapBps > 0ULL
-                                ? std::min(limits.bitrate.startBps, limits.initialUserCapBps)
-                                : limits.bitrate.startBps;
-                        pool.updateStreamBitrate(it->first, nextBps);
-                        it->second.capBps = capBps;
-                    }
-                    ++it;
-                }
-            }
+            host.clearLanePicture(att.stream, att.isCast);
+        }
+        if (att.isVirtual) { releaseAutoVirtualRef(host, att.hubSourceId); }
+    }
+}
 
-            for (const auto& [sid, w] : wantedMulti) {
-                if (w.allocatingDisplay || multiPictures_.contains(sid)) { continue; }
-                // Detach single-stream picture_ if it owns a native or Cast stream we're moving
-                // onto the shared EncodePipelinePool.
-                if (picture_.stream != 0U && picture_.stream != GAMESTREAM_ATTACHMENT_ID) {
-                    detachPicture(svc);
-                }
-                const SendLimits limits =
-                    w.isCast ? castLimitsFor(w.video, svc.maxReferenceDistance_)
-                             : limitsFor(w.video, w.params.reportEveryFrames,
-                                         svc.maxReferenceDistance_, w.quickSettings.maxBitrateKbps,
-                                         w.quickSettings.pacingMode.value_or(PacingMode::Balanced));
-                PictureLink* link = nullptr;
-                {
-                    const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-                    link = w.isCast ? svc.lanes_.setCastPicture(svc.poolWakePort_, limits)
-                                    : svc.lanes_.setPicture(sid, svc.poolWakePort_, limits);
-                }
-                if (link == nullptr) { continue; }
-                const uint64_t initialBps =
-                    limits.initialUserCapBps > 0ULL
-                        ? std::min(limits.bitrate.startBps, limits.initialUserCapBps)
-                        : limits.bitrate.startBps;
-                DisplayCaptureHubStart hubSpec;
-                hubSpec.sourceId = w.displaySourceId;
-                hubSpec.kind = w.displayKind;
-                hubSpec.virtualLeaseId = w.virtualLeaseId;
-                hubSpec.cursorChannel = !w.isCast && w.video.cursorChannel;
-                if (w.displayKind == DisplaySourceKind::Virtual && w.virtualLeaseId != 0ULL &&
-                    svc.ports_.virtualDisplayPool != nullptr) {
-                    if (const auto vinfo = svc.onPort([&] {
-                            return svc.ports_.virtualDisplayPool->info(w.virtualLeaseId);
-                        })) {
-                        hubSpec.captureDisplayId = vinfo->displayId;
+void PicturePipelineSupervisor::detachPicture(IPictureSupervisorHost& host) {
+    if (picture_.stream == 0U) { return; }
+    const uint32_t departing = picture_.stream;
+    const bool wasExternal = (departing == GAMESTREAM_ATTACHMENT_ID);
+    host.picturePort().setCursorSink(nullptr);
+    host.cursorFanout().clearTarget(nullptr);
+    invokeOnPort(host, [&host] { host.picturePort().stop(); });
+    if (departing == CAST_ATTACHMENT_ID) {
+        host.clearLanePicture(departing, /*isCast=*/true);
+    } else if (!wasExternal) {
+        host.clearLanePicture(departing, /*isCast=*/false);
+    }
+    picture_ = {};
+    if (wasExternal) { host.onExternalPictureDetached(); }
+}
+
+void PicturePipelineSupervisor::convergePoolPictures(IPictureSupervisorHost& host,
+                                                     const PictureConvergenceSnapshot& snap) {
+    detachPicture(host);
+    auto& pool = host.encodePool().get();
+
+    // 1. Reconcile existing streams: detach gone/changed-source, reconfigure in-place, or tune bps.
+    std::vector<uint32_t> toDetach;
+    for (auto& [sid, att] : multiPictures_) {
+        const auto wit = snap.wantedMulti.find(sid);
+        const bool structurallySame =
+            wit != snap.wantedMulti.end() && !wit->second.allocatingDisplay &&
+            wit->second.displaySourceId == att.displaySourceId &&
+            wit->second.isCast == att.isCast && wit->second.isExternal == att.isExternal &&
+            wit->second.effectiveDisplayStrategy == att.strategy &&
+            (!att.isExternal || snap.externalPictureGen == wit->second.externalGen);
+        if (!structurallySame) {
+            toDetach.push_back(sid);
+            continue;
+        }
+        const WantedVideoRuntime& w = wit->second;
+        const SendLimits limits = limitsForWanted(w, snap.maxReferenceDistance);
+        const uint64_t nextBps = initialBpsForWanted(w, limits);
+        if (w.video != att.video || w.hdrMode != att.hdrMode) {
+            const bool alreadyRejected = att.rejectedReconfigureVideo.has_value() &&
+                                         *att.rejectedReconfigureVideo == w.video &&
+                                         att.rejectedReconfigureHdrMode.has_value() &&
+                                         *att.rejectedReconfigureHdrMode == w.hdrMode;
+            if (!alreadyRejected) {
+                // Item 9: in-place reconfigure() preserving mounted VDD & D3D11 hub + RES-7
+                // rollback!
+                if (auto leaseIt = autoVirtualLeases_.find(att.hubSourceId);
+                    leaseIt != autoVirtualLeases_.end() && leaseIt->second.refCount == 1U &&
+                    host.virtualDisplayPool() != nullptr) {
+                    VirtualDisplayHandleInfo updatedInfo{};
+                    std::string modeErr;
+                    const auto nextVspec = buildAutoVirtualAcquireSpec(snap, w);
+                    const bool modeUpdated = invokeOnPort(host, [&] {
+                        return host.virtualDisplayPool()->updateMode(
+                            leaseIt->second.handle, nextVspec, updatedInfo, modeErr);
+                    });
+                    if (!modeUpdated) {
+                        host.log(LogLevel::WARN,
+                                 "Virtual display mode update requires re-acquire: " + modeErr);
+                        toDetach.push_back(sid);
+                        continue;
                     }
                 }
-                EncodeProfileKey profileKey;
-                profileKey.displaySourceKey = displayKeyFromId(w.displaySourceId);
-                profileKey.codec = w.video.codec;
-                profileKey.width = w.video.width;
-                profileKey.height = w.video.height;
-                profileKey.fps = w.video.fps;
-                profileKey.hdr10 = w.video.hdr10;
-                profileKey.chroma = w.video.chroma;
-                profileKey.bitrateBucketMbps = quantizeBitrateBucketMbps(initialBps);
-
-                std::string attachErr;
-                const AttachedPipelineInfo attached = svc.onPort([&] {
-                    return pool.attachStream(sid, hubSpec, profileKey, w.viewer, w.video,
-                                             initialBps, limits.maxFrameBytes, w.hdrMode, *link,
-                                             attachErr);
+                EncodeProfileKey nextKey;
+                nextKey.displaySourceKey = displayKeyFromId(att.hubSourceId);
+                nextKey.codec = w.video.codec;
+                nextKey.width = w.video.width;
+                nextKey.height = w.video.height;
+                nextKey.fps = w.video.fps;
+                nextKey.hdr10 = w.video.hdr10;
+                nextKey.chroma = w.video.chroma;
+                nextKey.bitrateBucketMbps = quantizeBitrateBucketMbps(nextBps);
+                std::string reconfErr;
+                const PipelineReconfigureResult r = invokeOnPort(host, [&] {
+                    return pool.reconfigureStream(sid, nextKey, w.video, nextBps,
+                                                  limits.maxFrameBytes, w.hdrMode, reconfErr);
                 });
-                if (attached.pipelineId != 0U) {
-                    multiPictures_.emplace(
-                        sid,
-                        AttachedMultiPicture{sid, attached.pipelineId, w.isCast, w.displaySourceId,
-                                             w.video, userCapBpsFor(w.quickSettings.maxBitrateKbps),
-                                             link, ScreenClock::now()});
-                    // M-3 / B-10: wire cursor sink onto EncodePipelinePool only after successful
-                    // attachment so failed attaches never install a dangling lane pointer.
-                    if (!w.isCast && w.video.cursorChannel) {
-                        ScreenLane* cursorLane = nullptr;
-                        {
-                            const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-                            cursorLane = svc.lanes_.find(sid);
-                        }
-                        if (cursorLane != nullptr) {
-                            svc.cursorFanout_.setTarget(cursorLane, svc.lanes_.senderWake());
-                            cursorTargetStream_ = sid;
-                            svc.onPort([&] { pool.setCursorSink(&svc.cursorFanout_); });
-                        }
+                if (r == PipelineReconfigureResult::Applied) {
+                    att.video = w.video;
+                    att.hdrMode = w.hdrMode;
+                    att.rejectedReconfigureVideo.reset();
+                    att.rejectedReconfigureHdrMode.reset();
+                    att.capBps = userCapBpsFor(w.quickSettings.maxBitrateKbps);
+                    if (att.isExternal) {
+                        (void)host.tryActivateExternalPicture(
+                            w.externalGen, /*inPlaceReconfigure=*/true, w.externalBitrateBps,
+                            w.video.fps, STREAM_MAX_FRAME_BYTES);
                     }
-                    svc.pictureWorks();
+                } else if (r == PipelineReconfigureResult::RolledBack) {
+                    att.rejectedReconfigureVideo = w.video;
+                    att.rejectedReconfigureHdrMode = w.hdrMode;
+                    host.log(LogLevel::WARN,
+                             "In-place pool reconfigure failed; rolled back cleanly: " + reconfErr);
                 } else {
-                    {
-                        const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-                        if (w.isCast) {
-                            svc.lanes_.clearCastPicture();
-                        } else {
-                            svc.lanes_.clearPicture(sid);
-                        }
-                    }
-                    svc.note(LogLevel::WARN, "EncodePipelinePool attach failed for stream " +
-                                                 std::to_string(sid) + ": " + attachErr);
-                    if (wantedMulti.size() == 1U && multiPictures_.empty()) { break; }
-                    if (w.isCast) {
-                        svc.failCast(EndReason::EncoderFailed, attachErr);
-                        svc.castSupervisor_.get().dropActiveMedia(svc, true);
-                    } else {
-                        svc.failStream(sid, EndReason::EncoderFailed, attachErr);
-                    }
+                    toDetach.push_back(sid);
+                }
+                continue;
+            }
+        }
+        const uint64_t capBps = userCapBpsFor(w.quickSettings.maxBitrateKbps);
+        if (capBps != att.capBps) {
+            pool.updateStreamBitrate(sid, nextBps);
+            att.capBps = capBps;
+        }
+    }
+    for (const uint32_t sid : toDetach) { detachMultiStream(host, sid); }
+
+    // 2. Attach newly wanted streams (Native, Cast, and GameStream unified on EncodePipelinePool).
+    for (const auto& [sid, w] : snap.wantedMulti) {
+        if (w.allocatingDisplay || multiPictures_.contains(sid)) { continue; }
+        const SendLimits limits = limitsForWanted(w, snap.maxReferenceDistance);
+        const uint64_t initialBps = initialBpsForWanted(w, limits);
+        const uint32_t maxFrameBytes = w.isExternal ? STREAM_MAX_FRAME_BYTES : limits.maxFrameBytes;
+
+        DisplayCaptureHubStart hubSpec;
+        hubSpec.sourceId = w.displaySourceId;
+        hubSpec.kind = w.displayKind;
+        hubSpec.virtualLeaseId = w.virtualLeaseId;
+        hubSpec.cursorChannel = !w.isCast && !w.isExternal && w.video.cursorChannel;
+
+        bool usedAutoVirtual = false;
+        std::string osVirtualDisplayId;
+        DisplayStrategy activeStrategy = DisplayStrategy::PhysicalMirror;
+
+        if (w.displayKind == DisplaySourceKind::Virtual && w.virtualLeaseId != 0ULL &&
+            host.virtualDisplayPool() != nullptr) {
+            activeStrategy = DisplayStrategy::VirtualCapture;
+            if (const auto vinfo = invokeOnPort(
+                    host, [&] { return host.virtualDisplayPool()->info(w.virtualLeaseId); })) {
+                hubSpec.captureDisplayId = vinfo->displayId;
+                osVirtualDisplayId = vinfo->displayId;
+            }
+        } else if (w.displayKind != DisplaySourceKind::Virtual &&
+                   isVirtualDisplayStrategy(w.effectiveDisplayStrategy) &&
+                   host.virtualDisplayPool() != nullptr) {
+            VirtualDisplayHandle autoHandle = INVALID_VIRTUAL_DISPLAY_HANDLE;
+            const std::string autoVirtualKey = "auto-virtual:" + w.displaySourceId;
+            if (acquireOrReuseAutoVirtual(host, snap, w, autoVirtualKey, autoHandle,
+                                          osVirtualDisplayId)) {
+                hubSpec.sourceId = autoVirtualKey;
+                hubSpec.kind = DisplaySourceKind::Virtual;
+                hubSpec.virtualLeaseId = autoHandle;
+                hubSpec.captureDisplayId = osVirtualDisplayId;
+                usedAutoVirtual = true;
+                activeStrategy = w.effectiveDisplayStrategy;
+            } else if (snap.configuredDisplayStrategy == DisplayStrategy::VirtualCapture ||
+                       snap.configuredDisplayStrategy == DisplayStrategy::VirtualDriverEncode) {
+                const std::string detail = "Virtual display acquisition failed";
+                if (w.isExternal) {
+                    host.onPictureFailed(PictureReason::GraphicsFailed, detail);
+                } else if (w.isCast) {
+                    host.onCastPictureFailed(EndReason::CaptureFailed, detail);
+                } else {
+                    host.onStreamFailed(sid, EndReason::CaptureFailed, detail);
+                }
+                continue;
+            }
+            // Item 8: under DisplayStrategy::Auto, failed VDD acquire falls back to PhysicalMirror.
+        }
+
+        IPictureSink* sinkPtr = nullptr;
+        PictureLink* link = nullptr;
+        if (w.isExternal) {
+            if (!host.tryActivateExternalPicture(w.externalGen, /*inPlaceReconfigure=*/false,
+                                                 w.externalBitrateBps, w.video.fps,
+                                                 STREAM_MAX_FRAME_BYTES)) {
+                if (usedAutoVirtual) releaseAutoVirtualRef(host, hubSpec.sourceId);
+                continue;
+            }
+            sinkPtr = &host.externalPictureSink();
+        } else {
+            link = host.bindLanePicture(sid, w.isCast, host.poolWakePort(), limits);
+            if (link == nullptr) {
+                if (usedAutoVirtual) releaseAutoVirtualRef(host, hubSpec.sourceId);
+                continue;
+            }
+            sinkPtr = link;
+        }
+
+        EncodeProfileKey profileKey;
+        profileKey.displaySourceKey = displayKeyFromId(hubSpec.sourceId);
+        profileKey.codec = w.video.codec;
+        profileKey.width = w.video.width;
+        profileKey.height = w.video.height;
+        profileKey.fps = w.video.fps;
+        profileKey.hdr10 = w.video.hdr10;
+        profileKey.chroma = w.video.chroma;
+        profileKey.bitrateBucketMbps = quantizeBitrateBucketMbps(initialBps);
+
+        std::string attachErr;
+        const AttachedPipelineInfo attached = invokeOnPort(host, [&] {
+            return pool.attachStream(sid, hubSpec, profileKey, w.viewer, w.video, initialBps,
+                                     maxFrameBytes, w.hdrMode, *sinkPtr, attachErr);
+        });
+        if (attached.pipelineId != 0U) {
+            multiPictures_.emplace(
+                sid,
+                AttachedMultiPicture{sid, attached.pipelineId, w.isCast, w.isExternal,
+                                     hubSpec.kind == DisplaySourceKind::Virtual, w.displaySourceId,
+                                     hubSpec.sourceId, osVirtualDisplayId, w.video, w.hdrMode,
+                                     w.effectiveDisplayStrategy, w.externalGen,
+                                     userCapBpsFor(w.quickSettings.maxBitrateKbps), false, link,
+                                     ScreenClock::now(), std::nullopt, std::nullopt});
+            if (!w.isCast && !w.isExternal && w.video.cursorChannel) {
+                if (ScreenLane* cursorLane = host.findNativeLane(sid)) {
+                    host.cursorFanout().setTarget(cursorLane, host.senderWake());
+                    cursorTargetStream_ = sid;
+                    invokeOnPort(host, [&] { pool.setCursorSink(&host.cursorFanout()); });
                 }
             }
-
-            if (!multiPictures_.empty() &&
-                (!castReady || multiPictures_.contains(CAST_ATTACHMENT_ID)) &&
-                !svc.externalMedia_) {
-                return;
+            host.recordActiveDisplayStrategy(activeStrategy, w.quickSettings.displayStrategy,
+                                             host.topologyPort().physicalMonitorsBlanked());
+            host.onPictureWorking();
+        } else {
+            if (w.isExternal) {
+                host.onExternalPictureDetached();
+                host.onPictureFailed(PictureReason::GraphicsFailed, attachErr);
+            } else {
+                host.clearLanePicture(sid, w.isCast);
+                host.log(LogLevel::WARN, "EncodePipelinePool attach failed for stream " +
+                                             std::to_string(sid) + ": " + attachErr);
+                if (w.isCast) {
+                    host.onCastPictureFailed(EndReason::EncoderFailed, attachErr);
+                } else {
+                    host.onStreamFailed(sid, EndReason::EncoderFailed, attachErr);
+                }
             }
+            if (usedAutoVirtual) releaseAutoVirtualRef(host, hubSpec.sourceId);
         }
     }
+}
 
-    uint32_t wanted = 0U;
-    StreamParams params;
-    VideoParams wantedVideo;
-    QuickSettings wantedQs;
-    std::string viewerDeviceId;
-    DisplayStrategy wantedStrategy = svc.configuredDisplayStrategy();
-    bool wantedMatchMode = svc.configuredMatchClientMode();
-    RefreshMultiplier wantedMult = svc.configuredRefreshMultiplier();
-    const bool wantedBlank = svc.configuredBlankPhysicalMonitors();
-    HdrMode wantedHdrMode = svc.configuredHdrMode();
-    const HdrMode baseHdrMode = wantedHdrMode;
-    const std::string wantedPhysicalDisplayId = svc.configuredPhysicalDisplayId();
-    uint64_t externalBitrateBps = 20'000'000ULL;
-    uint8_t externalSlot = 1U;
-    uint64_t externalGen = 0U;
-    if (castReady && !multiPictures_.contains(CAST_ATTACHMENT_ID)) {
-        wanted = CAST_ATTACHMENT_ID;
-        wantedVideo = activeCast->video;
+void PicturePipelineSupervisor::convergeLegacySinglePicture(
+    IPictureSupervisorHost& host, const PictureConvergenceSnapshot& snap) {
+    std::optional<WantedVideoRuntime> chosenSingle;
+    if (snap.castReady && snap.wantedCastSingle) {
+        chosenSingle = snap.wantedCastSingle;
     } else {
-        const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-        for (const auto& [id, stream] : svc.streams_) {
-            if (!stream.params.video || svc.lanes_.find(id) == nullptr) { continue; }
-            if (multiPictures_.contains(id)) { continue; }
-            if (const StreamEntry* entry = svc.domain_.findStream(id)) {
-                if (entry->state == StreamLifecycleState::AllocatingDisplay) { continue; }
-            }
-            wanted = id;
-            params = stream.params;
-            wantedVideo = *stream.params.video;
-            wantedQs = stream.quickSettings;
-            if (const std::string* devId = svc.idOfLocked(stream.device)) {
-                viewerDeviceId = *devId;
-            }
-            if (stream.quickSettings.displayStrategy) {
-                wantedStrategy =
-                    svc.effectiveDisplayStrategyForLocked(stream.quickSettings.displayStrategy);
-            }
-            if (baseHdrMode != HdrMode::Sdr && stream.quickSettings.hdr) {
-                wantedHdrMode = *stream.quickSettings.hdr;
-            }
+        for (const auto& [id, w] : snap.wantedMulti) {
+            if (w.isCast || w.isExternal || w.allocatingDisplay) { continue; }
+            chosenSingle = w;
         }
-        if (wanted == 0U && svc.externalMedia_ && !svc.stopping_.load(std::memory_order_seq_cst) &&
-            svc.pictureReason_.load(std::memory_order_seq_cst) == PictureReason::None) {
-            wanted = GAMESTREAM_ATTACHMENT_ID;
-            wantedVideo = svc.externalMedia_->req.video;
-            wantedStrategy = svc.externalMedia_->req.displayStrategy;
-            wantedMatchMode = svc.externalMedia_->req.matchClientMode;
-            wantedMult = svc.externalMedia_->req.refreshMultiplier;
-            wantedHdrMode = svc.externalMedia_->req.hdrMode;
-            externalBitrateBps = svc.externalMedia_->req.initialBitrateBps;
-            externalSlot = svc.externalMedia_->req.clientIdentitySlot;
-            externalGen = svc.externalGen_;
+        if (!chosenSingle && snap.wantedExternalSingle) {
+            chosenSingle = snap.wantedExternalSingle;
         }
     }
 
+    if (!chosenSingle.has_value()) {
+        detachPicture(host);
+        return;
+    }
+
+    const WantedVideoRuntime& single = *chosenSingle;
+    const uint32_t wanted = single.streamId;
+    const VideoParams& wantedVideo = single.video;
+    const DisplayStrategy wantedStrategy = single.effectiveDisplayStrategy;
     const bool sameConfig =
-        wantedStrategy == picture_.strategy && wantedMatchMode == picture_.matchClientMode &&
-        wantedMult == picture_.refreshMultiplier && wantedBlank == picture_.blankPhysicalMonitors &&
-        wantedHdrMode == picture_.hdrMode && wantedPhysicalDisplayId == picture_.physicalDisplayId;
+        wantedStrategy == picture_.strategy && single.matchClientMode == picture_.matchClientMode &&
+        single.refreshMultiplier == picture_.refreshMultiplier &&
+        snap.configuredBlankPhysicalMonitors == picture_.blankPhysicalMonitors &&
+        single.hdrMode == picture_.hdrMode &&
+        snap.configuredPhysicalDisplayId == picture_.physicalDisplayId;
     const bool sameExternalGen =
-        (wanted != GAMESTREAM_ATTACHMENT_ID || svc.externalPictureGen_ == externalGen);
+        (wanted != GAMESTREAM_ATTACHMENT_ID || snap.externalPictureGen == single.externalGen);
     if (wanted == picture_.stream && wantedVideo == picture_.video && sameConfig &&
         sameExternalGen) {
         return;
@@ -692,157 +696,91 @@ void PicturePipelineSupervisor::convergePicture(ScreenService& svc) {
 
     const AttachedPicture prevPicture = picture_;
     const bool inPlaceReconfigure =
-        (picture_.stream != 0U && wanted == picture_.stream &&
-         (wanted != GAMESTREAM_ATTACHMENT_ID || svc.externalPictureGen_ == externalGen));
-    if (!inPlaceReconfigure) {
-        detachPicture(svc);
-        if (wanted == 0U) { return; }
-    }
+        (picture_.stream != 0U && wanted == picture_.stream && sameExternalGen);
+    if (!inPlaceReconfigure) { detachPicture(host); }
 
-    const auto recordActiveStrategy = [&](const PictureStartResult& res) {
+    const auto recordStrategy = [&](const PictureStartResult& res) {
         if (!res.started) { return; }
-        const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-        const bool isPerViewerPhysicalOverride =
-            (wantedQs.displayStrategy == DisplayStrategyPreference::Physical &&
-             svc.configuredDisplayStrategy() == DisplayStrategy::Auto);
-        if (res.activeStrategy != DisplayStrategy::Auto && !isPerViewerPhysicalOverride) {
-            svc.domain_.capabilitiesMut().activeDisplayStrategy = res.activeStrategy;
-        }
-        svc.physicalMonitorsBlanked_ = svc.topologyPort().physicalMonitorsBlanked();
-        svc.domain_.onPhysicalMonitorsBlankedChanged(svc.physicalMonitorsBlanked_);
+        host.recordActiveDisplayStrategy(res.activeStrategy, single.quickSettings.displayStrategy,
+                                         host.topologyPort().physicalMonitorsBlanked());
     };
 
-    if (wanted == GAMESTREAM_ATTACHMENT_ID) {
-        bool staleExternal = false;
-        {
-            const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-            if (!svc.externalMedia_ || svc.externalGen_ != externalGen ||
-                svc.externalMedia_->sink == nullptr) {
-                staleExternal = true;
-            } else if (inPlaceReconfigure) {
-                svc.externalPictureSink_.reconfigure(externalBitrateBps, wantedVideo.fps,
-                                                     STREAM_MAX_FRAME_BYTES);
-            } else {
-                svc.externalPictureSink_.reset(svc.externalMedia_->sink, externalBitrateBps,
-                                               wantedVideo.fps, STREAM_MAX_FRAME_BYTES);
-                svc.externalPictureActive_ = true;
-                svc.externalPictureGen_ = externalGen;
-            }
-        }
-        if (staleExternal) {
-            if (inPlaceReconfigure) { detachPicture(svc); }
-            return;
-        }
-        picture_ = {wanted,
-                    wantedVideo,
-                    wantedStrategy,
-                    wantedHdrMode,
-                    wantedMatchMode,
-                    wantedMult,
-                    wantedBlank,
-                    wantedPhysicalDisplayId,
-                    externalSlot,
-                    externalBitrateBps,
-                    STREAM_MAX_FRAME_BYTES,
-                    nullptr,
-                    ScreenClock::now()};
-        PictureStart what;
-        what.video = wantedVideo;
-        what.bitsPerSecond = externalBitrateBps;
-        what.maxFrameBytes = STREAM_MAX_FRAME_BYTES;
-        what.displayStrategy = wantedStrategy;
-        what.matchClientMode = wantedMatchMode;
-        what.refreshMultiplier = wantedMult;
-        what.blankPhysicalMonitors = wantedBlank;
-        what.hdrMode = wantedHdrMode;
-        what.physicalDisplayId = wantedPhysicalDisplayId;
-        what.clientIdentitySlot = externalSlot;
-        what.cursorChannel = false;
-        const PictureStartResult started = svc.onPort([&] {
-            return inPlaceReconfigure
-                       ? svc.ports_.picture.reconfigure(what, svc.externalPictureSink_)
-                       : svc.ports_.picture.start(what, svc.externalPictureSink_);
-        });
-        picture_.startedAt = ScreenClock::now();
-        if (started.started) {
-            recordActiveStrategy(started);
-            return;
-        }
-        detachPicture(svc);
-        svc.failPicture(started.reason, started.detail);
-        return;
-    }
+    const SendLimits limits = limitsForWanted(single, snap.maxReferenceDistance);
+    const uint64_t startBps = initialBpsForWanted(single, limits);
+    const uint32_t maxBytes =
+        wanted == GAMESTREAM_ATTACHMENT_ID ? STREAM_MAX_FRAME_BYTES : limits.maxFrameBytes;
+    const uint8_t identitySlot = wanted == GAMESTREAM_ATTACHMENT_ID
+                                     ? single.externalSlot
+                                     : deriveClientIdentitySlot("satellite", single.viewerDeviceId);
 
-    const SendLimits limits = wanted == CAST_ATTACHMENT_ID
-                                  ? castLimitsFor(wantedVideo, svc.maxReferenceDistance_)
-                                  : limitsFor(wantedVideo, params.reportEveryFrames,
-                                              svc.maxReferenceDistance_, wantedQs.maxBitrateKbps,
-                                              wantedQs.pacingMode.value_or(PacingMode::Balanced));
+    IPictureSink* sinkPtr = nullptr;
     PictureLink* link = nullptr;
-    ScreenLane* nativeCursorLane = nullptr;
-    {
-        const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-        link = wanted == CAST_ATTACHMENT_ID
-                   ? svc.lanes_.setCastPicture(svc.ports_.picture, limits)
-                   : svc.lanes_.setPicture(wanted, svc.ports_.picture, limits);
-        if (wanted != CAST_ATTACHMENT_ID && wantedVideo.cursorChannel) {
-            nativeCursorLane = svc.lanes_.find(wanted);
+    if (wanted == GAMESTREAM_ATTACHMENT_ID) {
+        if (!host.tryActivateExternalPicture(single.externalGen, inPlaceReconfigure,
+                                             single.externalBitrateBps, wantedVideo.fps,
+                                             STREAM_MAX_FRAME_BYTES)) {
+            if (inPlaceReconfigure) { detachPicture(host); }
+            return;
         }
-    }
-    if (link == nullptr) {
-        if (inPlaceReconfigure) { detachPicture(svc); }
-        return;
-    }
-    if (nativeCursorLane != nullptr) {
-        svc.cursorFanout_.setTarget(nativeCursorLane, svc.lanes_.senderWake());
-        svc.ports_.picture.setCursorSink(&svc.cursorFanout_);
+        sinkPtr = &host.externalPictureSink();
     } else {
-        svc.ports_.picture.setCursorSink(nullptr);
-        svc.cursorFanout_.clearTarget(nullptr);
+        ScreenLane* nativeCursorLane = nullptr;
+        link = host.bindLanePicture(
+            wanted, wanted == CAST_ATTACHMENT_ID, host.picturePort(), limits,
+            (wanted != CAST_ATTACHMENT_ID && wantedVideo.cursorChannel) ? &nativeCursorLane
+                                                                        : nullptr);
+        if (link == nullptr) {
+            if (inPlaceReconfigure) { detachPicture(host); }
+            return;
+        }
+        if (nativeCursorLane != nullptr) {
+            host.cursorFanout().setTarget(nativeCursorLane, host.senderWake());
+            host.picturePort().setCursorSink(&host.cursorFanout());
+        } else {
+            host.picturePort().setCursorSink(nullptr);
+            host.cursorFanout().clearTarget(nullptr);
+        }
+        sinkPtr = link;
     }
 
-    const uint64_t startBps = limits.initialUserCapBps > 0ULL
-                                  ? std::min(limits.bitrate.startBps, limits.initialUserCapBps)
-                                  : limits.bitrate.startBps;
-    const uint8_t identitySlot = deriveClientIdentitySlot("satellite", viewerDeviceId);
     picture_ = {wanted,
                 wantedVideo,
                 wantedStrategy,
-                wantedHdrMode,
-                wantedMatchMode,
-                wantedMult,
-                wantedBlank,
-                wantedPhysicalDisplayId,
+                single.hdrMode,
+                single.matchClientMode,
+                single.refreshMultiplier,
+                snap.configuredBlankPhysicalMonitors,
+                snap.configuredPhysicalDisplayId,
                 identitySlot,
                 startBps,
-                limits.maxFrameBytes,
+                maxBytes,
                 link,
                 ScreenClock::now()};
     PictureStart what;
     what.video = wantedVideo;
     what.bitsPerSecond = startBps;
-    what.maxFrameBytes = limits.maxFrameBytes;
+    what.maxFrameBytes = maxBytes;
     what.displayStrategy = wantedStrategy;
-    what.matchClientMode = wantedMatchMode;
-    what.refreshMultiplier = wantedMult;
-    what.blankPhysicalMonitors = wantedBlank;
-    what.hdrMode = wantedHdrMode;
-    what.physicalDisplayId = wantedPhysicalDisplayId;
+    what.matchClientMode = single.matchClientMode;
+    what.refreshMultiplier = single.refreshMultiplier;
+    what.blankPhysicalMonitors = snap.configuredBlankPhysicalMonitors;
+    what.hdrMode = single.hdrMode;
+    what.physicalDisplayId = snap.configuredPhysicalDisplayId;
     what.clientIdentitySlot = identitySlot;
-    what.cursorChannel = wantedVideo.cursorChannel;
-    const PictureStartResult started = svc.onPort([&] {
-        return inPlaceReconfigure ? svc.ports_.picture.reconfigure(what, *link)
-                                  : svc.ports_.picture.start(what, *link);
+    what.cursorChannel = wanted != GAMESTREAM_ATTACHMENT_ID && wantedVideo.cursorChannel;
+
+    const PictureStartResult started = invokeOnPort(host, [&] {
+        return inPlaceReconfigure ? host.picturePort().reconfigure(what, *sinkPtr)
+                                  : host.picturePort().start(what, *sinkPtr);
     });
     picture_.startedAt = ScreenClock::now();
     if (started.started) {
-        recordActiveStrategy(started);
+        recordStrategy(started);
         return;
     }
 
-    // RES-7: if an in-place reconfigure() failed, attempt a single clean rollback to the
-    // previous working mode before terminating the active viewer stream!
-    if (inPlaceReconfigure && prevPicture.stream == wanted && prevPicture.bitsPerSecond > 0ULL) {
+    if (inPlaceReconfigure && wanted != GAMESTREAM_ATTACHMENT_ID && prevPicture.stream == wanted &&
+        prevPicture.bitsPerSecond > 0ULL && link != nullptr) {
         PictureStart rollback;
         rollback.video = prevPicture.video;
         rollback.bitsPerSecond = prevPicture.bitsPerSecond;
@@ -856,97 +794,131 @@ void PicturePipelineSupervisor::convergePicture(ScreenService& svc) {
         rollback.clientIdentitySlot = prevPicture.clientIdentitySlot;
         rollback.cursorChannel = prevPicture.video.cursorChannel;
         const PictureStartResult rolled =
-            svc.onPort([&] { return svc.ports_.picture.start(rollback, *link); });
+            invokeOnPort(host, [&] { return host.picturePort().start(rollback, *link); });
         if (rolled.started) {
             picture_ = prevPicture;
             picture_.link = link;
             picture_.startedAt = ScreenClock::now();
-            recordActiveStrategy(rolled);
-            svc.note(LogLevel::WARN,
+            recordStrategy(rolled);
+            host.log(LogLevel::WARN,
                      "In-place picture reconfigure failed; rolled back cleanly to previous mode");
             return;
         }
     }
 
-    detachPicture(svc);
-    svc.failPicture(started.reason, started.detail);
-    const std::string detail = std::string("the ") + stageName(started.stage) + " did not start (" +
-                               std::to_string(started.code) + ")";
-    if (wanted == CAST_ATTACHMENT_ID) {
-        svc.failCast(reasonFor(started.stage), detail);
-        svc.castSupervisor_.get().dropActiveMedia(svc, true);
-    } else {
-        svc.failStream(wanted, reasonFor(started.stage), detail);
+    detachPicture(host);
+    host.onPictureFailed(started.reason, started.detail);
+    if (wanted != GAMESTREAM_ATTACHMENT_ID) {
+        const std::string detail = std::string("the ") + stageName(started.stage) +
+                                   " did not start (" + std::to_string(started.code) + ")";
+        if (wanted == CAST_ATTACHMENT_ID) {
+            host.onCastPictureFailed(reasonFor(started.stage), detail);
+        } else {
+            host.onStreamFailed(wanted, reasonFor(started.stage), detail);
+        }
     }
 }
 
-void PicturePipelineSupervisor::watchPicture(ScreenService& svc) {
+void PicturePipelineSupervisor::convergePicture(IPictureSupervisorHost& host) {
+    const PictureConvergenceSnapshot snap = host.snapshotPictureConvergence();
+    if (snap.hasEncodePool) {
+        convergePoolPictures(host, snap);
+        return;
+    }
+    detachMultiPictures(host);
+    convergeLegacySinglePicture(host, snap);
+}
+
+void PicturePipelineSupervisor::watchPicture(IPictureSupervisorHost& host) {
     const auto now = ScreenClock::now();
     if (!multiPictures_.empty()) {
-        std::vector<std::tuple<uint32_t, bool, PictureStage, std::string>> broken;
+        std::vector<std::tuple<uint32_t, bool, bool, PictureStage, std::string>> broken;
         std::vector<std::string> firstFrameVirtualDisplays;
-        for (const auto& [sid, att] : multiPictures_) {
+        auto& pool = host.encodePool().get();
+
+        for (auto& [sid, att] : multiPictures_) {
+            if (att.isExternal) {
+                if (host.externalPictureSink().failed()) {
+                    broken.emplace_back(sid, false, true, PictureStage::Encode,
+                                        "the external picture pipeline failed");
+                    continue;
+                }
+                const uint64_t delivered =
+                    std::max<uint64_t>(pool.virtualFramesDeliveredForSource(att.hubSourceId),
+                                       host.externalPictureSink().framesSent());
+                if (att.isVirtual && delivered > 0ULL && !att.blankAttempted &&
+                    !att.osVirtualDisplayId.empty()) {
+                    att.blankAttempted = host.maybeBlankPhysicalMonitorsForVirtual(
+                        att.osVirtualDisplayId, delivered);
+                }
+                continue;
+            }
             if (att.link == nullptr) { continue; }
             if (const std::optional<PictureLink::Failure> failure = att.link->failure()) {
                 broken.emplace_back(
-                    sid, att.isCast, failure->stage,
+                    sid, att.isCast, false, failure->stage,
                     failure->unusable
                         ? std::string("the encoder gave hardly a frame that can be sent")
                         : std::string("the ") + stageName(failure->stage) + " stopped by itself (" +
                               std::to_string(failure->code) + ")");
                 continue;
             }
-            // M-1: frame-stall watchdog on multi-stream EncodePipelinePool pipelines.
             const std::optional<PictureLink::Owed> owed = att.link->owed(now);
             const auto runs = now - att.startedAt;
-            if (owed && std::min(owed->waited, runs) >= PICTURE_OWED_FOR) {
-                broken.emplace_back(sid, att.isCast, owed->stage,
+            if (owed && std::min(owed->waited, runs) >= pictureOwedFor_) {
+                broken.emplace_back(sid, att.isCast, false, owed->stage,
                                     std::string("the ") + stageName(owed->stage) +
                                         " did not answer for a second");
                 continue;
             }
-            // M-4: mark virtual displays as having delivered frames once running smoothly.
-            if (!owed && runs >= 250ms && att.displaySourceId.rfind("virtual:", 0U) == 0U) {
-                firstFrameVirtualDisplays.push_back(att.displaySourceId);
+            const uint64_t virtFrames = pool.virtualFramesDeliveredForSource(att.hubSourceId);
+            if (!owed && (virtFrames > 0ULL || runs >= 250ms) && att.isVirtual) {
+                if (att.displaySourceId.rfind("virtual:", 0U) == 0U) {
+                    firstFrameVirtualDisplays.push_back(att.displaySourceId);
+                }
+                if (!att.blankAttempted && !att.osVirtualDisplayId.empty()) {
+                    att.blankAttempted = host.maybeBlankPhysicalMonitorsForVirtual(
+                        att.osVirtualDisplayId, std::max<uint64_t>(virtFrames, 1ULL));
+                }
             }
         }
         if (!firstFrameVirtualDisplays.empty()) {
-            const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-            for (const std::string& did : firstFrameVirtualDisplays) {
-                svc.domain_.onVirtualDisplayFirstFrame(did);
-            }
+            host.onVirtualDisplayFirstFrames(firstFrameVirtualDisplays);
         }
-        for (const auto& [sid, isCast, stage, why] : broken) {
-            if (isCast) {
-                svc.failCast(reasonFor(stage), why);
-                svc.castSupervisor_.get().dropActiveMedia(svc, true);
+        for (const auto& [sid, isCast, isExt, stage, why] : broken) {
+            if (isExt) {
+                host.onPictureFailed(PictureReason::GraphicsFailed, why);
+                detachMultiStream(host, sid);
+            } else if (isCast) {
+                host.onCastPictureFailed(reasonFor(stage), why);
             } else {
-                svc.failStream(sid, reasonFor(stage), why);
+                host.onStreamFailed(sid, reasonFor(stage), why);
             }
         }
         if (!broken.empty()) {
-            convergePicture(svc);
-            convergeVirtualReleases(svc);
+            convergePicture(host);
+            convergeVirtualReleases(host);
         }
     }
+
     if (picture_.stream == 0U) { return; }
     if (picture_.stream == GAMESTREAM_ATTACHMENT_ID) {
-        if (svc.externalPictureSink_.failed()) {
-            svc.failPicture(PictureReason::GraphicsFailed, "the external picture pipeline failed");
-            detachPicture(svc);
+        if (host.externalPictureSink().failed()) {
+            host.onPictureFailed(PictureReason::GraphicsFailed,
+                                 "the external picture pipeline failed");
+            detachPicture(host);
         }
         return;
     }
     if (picture_.link == nullptr) { return; }
     const auto failed = [&](PictureStage stage, const std::string& why) {
-        svc.failPicture(PictureReason::GraphicsFailed, why);
+        host.onPictureFailed(PictureReason::GraphicsFailed, why);
         if (picture_.stream == CAST_ATTACHMENT_ID) {
-            svc.failCast(reasonFor(stage), why);
-            svc.castSupervisor_.get().dropActiveMedia(svc, true);
+            host.onCastPictureFailed(reasonFor(stage), why);
         } else {
-            svc.failStream(picture_.stream, reasonFor(stage), why);
+            host.onStreamFailed(picture_.stream, reasonFor(stage), why);
         }
-        convergePicture(svc);
+        convergePicture(host);
     };
     if (const std::optional<PictureLink::Failure> failure = picture_.link->failure()) {
         failed(failure->stage, failure->unusable
@@ -958,23 +930,19 @@ void PicturePipelineSupervisor::watchPicture(ScreenService& svc) {
     }
     const std::optional<PictureLink::Owed> owed = picture_.link->owed(now);
     const auto runs = now - picture_.startedAt;
-    if (owed && std::min(owed->waited, runs) >= PICTURE_OWED_FOR) {
+    if (owed && std::min(owed->waited, runs) >= pictureOwedFor_) {
         failed(owed->stage,
                std::string("the ") + stageName(owed->stage) + " did not answer for a second");
         return;
     }
-    if (runs >= PICTURE_OWED_FOR) { svc.pictureWorks(); }
+    if (runs >= pictureOwedFor_) { host.onPictureWorking(); }
 }
 
-void PicturePipelineSupervisor::convergeKeepAwake(ScreenService& svc) {
-    bool shown = picture_.stream != 0U || !multiPictures_.empty();
-    {
-        const std::lock_guard<TrackedMutex> lock(svc.mutex_);
-        shown = shown || svc.domain_.findAnyCastStream() != nullptr;
-    }
+void PicturePipelineSupervisor::convergeKeepAwake(IPictureSupervisorHost& host) {
+    const bool shown = picture_.stream != 0U || !multiPictures_.empty() || host.hasAnyCastStream();
     if (shown == heldAwake_) { return; }
     heldAwake_ = shown;
-    svc.onPort([&] { svc.ports_.keepAwake.hold(shown); });
+    invokeOnPort(host, [&] { host.keepAwakePort().hold(shown); });
 }
 
 } // namespace satellite::screen

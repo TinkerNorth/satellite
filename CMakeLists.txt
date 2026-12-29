@@ -129,6 +129,15 @@ endif()
 # target (including pure-core tests) can include them.
 include_directories(SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/lib)
 
+# Pure launcher manifest / library parsers (backed by core/sha256.cpp).
+set(SATELLITE_LAUNCHER_PARSER_SOURCES
+    src/core/sha256.cpp
+    src/core/screen/parsers/vdf_parser.cpp
+    src/core/screen/parsers/playnite_parser.cpp
+    src/core/screen/parsers/heroic_parser.cpp
+    src/core/screen/parsers/store_manifests_parser.cpp
+)
+
 # The pure half of the PC's screen and sound.
 set(SATELLITE_SCREEN_CORE_SOURCES
     src/core/screen/audio_mix_matrix.cpp
@@ -143,14 +152,20 @@ set(SATELLITE_SCREEN_CORE_SOURCES
     src/core/screen/proven_address.cpp
     src/core/screen/viewer_pace.cpp
     src/core/screen/stream_params.cpp
-    src/core/screen/screen_director.cpp
+    src/core/screen/display_catalog.cpp
+    src/core/screen/app_session_state.cpp
+    src/core/screen/input_governance.cpp
+    src/core/screen/stream_negotiator.cpp
+    src/core/screen/ended_stream_log.cpp
+    src/core/screen/legacy_screen_bridge.cpp
+    src/core/screen/host_capability_resolver.cpp
+    src/core/screen/cast_target_enricher.cpp
     src/core/screen/screen_domain.cpp
     src/core/screen/screen_projections.cpp
-    src/core/screen/stream_registry.cpp
     src/core/screen/encode_budget.cpp
     src/core/screen/app_table.cpp
     src/core/screen/app_close_policy.cpp
-    src/core/screen/steam_vdf.cpp
+    ${SATELLITE_LAUNCHER_PARSER_SOURCES}
     src/core/screen/library_index.cpp
     src/core/screen/picture_link.cpp
     src/core/screen/stream_headers.cpp
@@ -176,6 +191,13 @@ set(SATELLITE_SCREEN_CORE_SOURCES
 # tests (SATELLITE_BUILD_TESTS), so a test compiles them as it needs them.
 set(SATELLITE_SESSION_SOURCES
     src/core/session_service.cpp
+    src/core/session_service_topology.cpp
+    src/core/session_service_queries.cpp
+    src/core/session/serial_pool.cpp
+    src/core/session/topology_planner.cpp
+    src/core/session/backend_feedback_router.cpp
+    src/core/session/outbound_audio_router.cpp
+    src/core/session/hot_input_dispatcher.cpp
     src/core/pointer_worker.cpp
     src/core/mic_worker.cpp
 )
@@ -204,6 +226,7 @@ set(SATELLITE_SCREEN_LANE_SOURCES
     src/net/screen_lanes.cpp
     src/net/screen_receiver.cpp
     src/net/screen_sender.cpp
+    src/net/cast_rtp_sender.cpp
     src/net/udp_media_socket.cpp
 )
 
@@ -212,6 +235,7 @@ set(SATELLITE_SCREEN_LANE_SOURCES
 # SATELLITE_SCREEN_LANE_SOURCES without satellite_test_shared link cleanly).
 set(SATELLITE_CAST_MEDIA_SOURCES
     src/core/cast/cast_feedback.cpp
+    src/core/cast/cast_meta_channel.cpp
     src/core/cast/ice_lite.cpp
     src/core/cast/rtcp_wire.cpp
     src/core/cast/rtp_packetizer.cpp
@@ -222,19 +246,42 @@ set(SATELLITE_CAST_MEDIA_SOURCES
     src/net/srtp_session.cpp
 )
 
+set(SATELLITE_SCREEN_JSON_SOURCES
+    src/net/screen_json.cpp
+    src/net/screen_request_json.cpp
+    src/net/screen_client_json.cpp
+    src/net/screen_admin_json.cpp
+)
+set(SATELLITE_ROUTES_ADMIN_SOURCES
+    src/net/routes_admin.cpp
+    src/net/routes_admin_system.cpp
+    src/net/routes_admin_updates.cpp
+    src/net/routes_admin_pairing.cpp
+    src/net/routes_admin_screen.cpp
+    src/net/routes_admin_events.cpp
+)
+set(SATELLITE_ROUTES_CLIENT_SOURCES
+    src/net/routes_client.cpp
+    src/net/routes_client_pair.cpp
+    src/net/routes_client_sessions.cpp
+    src/net/routes_client_catalog.cpp
+    src/net/routes_client_screen.cpp
+)
+
 # Currently-shared infrastructure (to be ported to POSIX in Stage 3).
 set(SATELLITE_NET_SOURCES
     src/net/receiver.cpp
+    src/net/receiver_control.cpp
     src/net/receive_wake.cpp
     src/net/datagram_receiver.cpp
     src/net/inner_dispatch.cpp
     src/net/webserver.cpp
     src/net/routes_common.cpp
-    src/net/routes_admin.cpp
+    ${SATELLITE_ROUTES_ADMIN_SOURCES}
     src/net/event_stream.cpp
     src/net/admin_json.cpp
-    src/net/routes_client.cpp
-    src/net/screen_json.cpp
+    ${SATELLITE_ROUTES_CLIENT_SOURCES}
+    ${SATELLITE_SCREEN_JSON_SOURCES}
     src/net/tls.cpp
     src/net/machine_id.cpp
     src/net/pairing.cpp
@@ -253,14 +300,21 @@ set(SATELLITE_NET_SOURCES
 set(SATELLITE_SCREEN_SERVICE_SOURCES
     src/app/audio_pipeline_supervisor.cpp
     src/app/cast_session_supervisor.cpp
+    src/app/external_media_bridge.cpp
+    src/app/physical_blanking_coordinator.cpp
     src/app/picture_pipeline_supervisor.cpp
+    src/app/screen_lane_coordinator.cpp
+    src/app/screen_library_catalog.cpp
+    src/app/screen_projection_builder.cpp
     src/app/screen_self_check_runner.cpp
     src/app/screen_service.cpp
+    src/app/screen_service_host.cpp
 )
 
 set(SATELLITE_APP_SOURCES
     src/app/audio_settings.cpp
     src/app/cast_media_bridge.cpp
+    src/app/runtime_host.cpp
     src/app/screen_host.cpp
     ${SATELLITE_SCREEN_SERVICE_SOURCES}
     src/app/screen_settings.cpp
@@ -295,6 +349,9 @@ set(SATELLITE_WIN_PICTURE_SOURCES
     src/platform/windows/screen/win_bitstream.cpp
     src/platform/windows/screen/win_dll_loader.cpp
     src/platform/windows/screen/win_display_enum.cpp
+    src/platform/windows/screen/win_display_probe.cpp
+    src/platform/windows/screen/win_display_watcher.cpp
+    src/platform/windows/screen/win_picture_support_adapter.cpp
     src/platform/windows/screen/third_party_vdd.cpp
     src/platform/windows/screen/satdisplay_control_device.cpp
     src/platform/windows/screen/satdisplay_ring_reader.cpp
@@ -309,7 +366,6 @@ set(SATELLITE_WIN_PICTURE_SOURCES
     src/platform/windows/screen/amf_encoder.cpp
     src/platform/windows/screen/vpl_encoder.cpp
     src/platform/windows/screen/mft_encoder.cpp
-    src/platform/windows/screen/windows_picture_port.cpp
 )
 
 function(satellite_link_win_picture name)
@@ -337,6 +393,33 @@ function(satellite_link_win_picture name)
         )
     endif()
 endfunction()
+
+if(WIN32)
+    set(SATELLITE_PLATFORM_SYS_SOURCES
+        src/platform/windows/hot_thread_priority.cpp
+        src/platform/windows/timed_semaphore.cpp
+    )
+elseif(APPLE)
+    set(SATELLITE_PLATFORM_SYS_SOURCES
+        src/platform/macos/hot_thread_priority.cpp
+        src/platform/macos/timed_semaphore.cpp
+    )
+else()
+    set(SATELLITE_PLATFORM_SYS_SOURCES
+        src/platform/linux/hot_thread_priority.cpp
+        src/platform/linux/timed_semaphore.cpp
+    )
+endif()
+
+add_library(satellite_platform_sys STATIC ${SATELLITE_PLATFORM_SYS_SOURCES})
+target_include_directories(satellite_platform_sys PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+if(WIN32)
+    target_compile_definitions(satellite_platform_sys PRIVATE _WIN32_WINNT=0x0A00)
+    target_link_libraries(satellite_platform_sys PUBLIC avrt)
+elseif(NOT APPLE)
+    find_package(Threads REQUIRED)
+    target_link_libraries(satellite_platform_sys PUBLIC Threads::Threads)
+endif()
 
 # Windows-only infrastructure.
 set(SATELLITE_WIN_SOURCES
@@ -369,6 +452,7 @@ set(SATELLITE_WIN_SOURCES
     src/platform/windows/screen/wasapi_sound.cpp
     src/platform/windows/screen/win_apps_port.cpp
     src/platform/windows/screen/win_keep_awake.cpp
+    src/platform/windows/screen/win_screen_host.cpp
     ${SATELLITE_WIN_PICTURE_SOURCES}
 )
 
@@ -1164,6 +1248,7 @@ endif()
 # test executables stay non-LTO for fast, debuggable builds. MSVC maps this to
 # /GL + /LTCG (which also strengthens /guard:cf); GCC/Clang to -flto.
 if(TARGET satellite)
+    target_link_libraries(satellite PRIVATE satellite_platform_sys)
     target_compile_definitions(satellite PRIVATE
         SATELLITE_VERSION_RESOLVED="${SATELLITE_VERSION_DISPLAY}")
 
@@ -1370,6 +1455,17 @@ satellite_test_target(test_session_topology)
 target_link_libraries(test_session_topology PRIVATE Threads::Threads)
 add_test(NAME session_topology COMMAND test_session_topology)
 
+add_executable(test_session_collaborators
+    tests/test_session_collaborators.cpp
+)
+target_include_directories(test_session_collaborators PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_compile_definitions(test_session_collaborators PRIVATE SATELLITE_BUILD_TESTS)
+target_link_libraries(test_session_collaborators PRIVATE satellite_test_session_seams)
+satellite_test_target(test_session_collaborators)
+add_test(NAME session_collaborators COMMAND test_session_collaborators)
+
 # Exercises net/inner_dispatch.cpp: the per-message length guards that reject
 # truncated / oversized wire payloads before a decoder reads out of bounds.
 # inner_dispatch.cpp is socket-free, so this builds cleanly on every platform.
@@ -1507,7 +1603,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     satellite_use_platform_headers(satellite_test_shared)
     satellite_link_opus(satellite_test_shared PUBLIC)
     satellite_link_sodium(satellite_test_shared PUBLIC)
-    target_link_libraries(satellite_test_shared PUBLIC Threads::Threads)
+    target_link_libraries(satellite_test_shared PUBLIC satellite_platform_sys Threads::Threads)
     if(WIN32)
         target_link_libraries(satellite_test_shared PUBLIC ws2_32 avrt winmm)
     endif()
@@ -1574,6 +1670,7 @@ elseif(WIN32)
         src/platform/windows/screen/wasapi_sound.cpp
         src/platform/windows/screen/win_apps_port.cpp
         src/platform/windows/screen/win_keep_awake.cpp
+        src/platform/windows/screen/win_screen_host.cpp
     )
     target_include_directories(satellite_test_win_screen PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     satellite_use_platform_headers(satellite_test_win_screen)
@@ -1686,8 +1783,10 @@ else()
     target_sources(test_win_bitstream PRIVATE src/platform/windows/screen/win_bitstream.cpp)
 endif()
 
-satellite_add_pure_test(test_screen_director tests/test_screen_director.cpp)
 satellite_add_pure_test(test_screen_domain tests/test_screen_domain.cpp)
+satellite_add_pure_test(test_screen_subdomains tests/test_screen_subdomains.cpp)
+satellite_add_pure_test(test_screen_pure_helpers tests/test_screen_pure_helpers.cpp
+                        src/core/cast/cast_meta_channel.cpp)
 satellite_add_pure_test(test_screen_app_close_reliability tests/test_screen_app_close_reliability.cpp)
 satellite_add_pure_test(test_app_table tests/test_app_table.cpp)
 satellite_add_pure_test(test_steam_vdf tests/test_steam_vdf.cpp)
@@ -1695,7 +1794,7 @@ satellite_add_pure_test(test_library_index tests/test_library_index.cpp)
 target_link_libraries(test_library_index PRIVATE Threads::Threads)
 satellite_add_pure_test(test_library_index_lockstats tests/test_library_index.cpp
                         src/core/screen/library_index.cpp
-                        src/core/screen/steam_vdf.cpp
+                        ${SATELLITE_LAUNCHER_PARSER_SOURCES}
                         src/core/screen/app_table.cpp)
 satellite_measure_locks(test_library_index_lockstats)
 target_link_libraries(test_library_index_lockstats PRIVATE Threads::Threads)
@@ -1943,7 +2042,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         satellite_link_sodium(${service_test})
         target_link_libraries(${service_test} PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
     endforeach()
-    target_sources(test_screen_service PRIVATE src/app/tray_screen.cpp src/net/screen_json.cpp)
+    target_sources(test_screen_service PRIVATE src/app/tray_screen.cpp ${SATELLITE_SCREEN_JSON_SOURCES})
 
     if(WIN32)
         satellite_add_pure_test(test_win_d3d11_warp
@@ -1952,11 +2051,34 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(test_win_d3d11_warp PRIVATE satellite_test_win_screen)
         satellite_use_platform_headers(test_win_d3d11_warp)
         satellite_link_win_picture(test_win_d3d11_warp)
+
+        satellite_add_pure_test(test_win_capture_encode_unit
+            tests/test_win_capture_encode_unit.cpp
+        )
+        target_link_libraries(test_win_capture_encode_unit PRIVATE satellite_test_win_screen)
+        satellite_use_platform_headers(test_win_capture_encode_unit)
+        satellite_link_win_picture(test_win_capture_encode_unit)
+
+        add_executable(bench_win_capture_latency
+            tools/bench/bench_win_capture_latency.cpp
+        )
+        target_link_libraries(bench_win_capture_latency PRIVATE
+            satellite_test_shared
+            satellite_test_win_screen
+            satellite_platform_sys
+            winmm
+        )
+        target_include_directories(bench_win_capture_latency PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+        )
+        satellite_use_platform_headers(bench_win_capture_latency)
+        satellite_link_win_picture(bench_win_capture_latency)
     endif()
 
     add_executable(test_idle_wakeups
         tests/test_idle_wakeups.cpp
         src/net/receiver.cpp
+        src/net/receiver_control.cpp
         src/net/datagram_receiver.cpp
         src/net/discovery.cpp
     )
@@ -2053,6 +2175,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         satellite_link_sodium(satellite_test_lockstats_shared PUBLIC)
         satellite_link_opus(satellite_test_lockstats_shared PUBLIC)
         target_link_libraries(satellite_test_lockstats_shared PUBLIC
+            satellite_platform_sys
             OpenSSL::SSL
             OpenSSL::Crypto
             Threads::Threads
@@ -2201,7 +2324,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     satellite_link_sodium(test_lock_laws)
     satellite_link_opus(test_lock_laws)
     find_package(Threads REQUIRED)
-    target_link_libraries(test_lock_laws PRIVATE Threads::Threads)
+    target_link_libraries(test_lock_laws PRIVATE satellite_platform_sys Threads::Threads)
     add_test(NAME lock_laws COMMAND test_lock_laws)
 endif()
 
@@ -2305,7 +2428,7 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         src/net/pairing_keys.cpp
         src/net/pairing_service.cpp
         src/net/local_iface.cpp
-        src/net/screen_json.cpp
+        ${SATELLITE_SCREEN_JSON_SOURCES}
     )
     if(APPLE)
         set(SATELLITE_ROUTE_TEST_PLATFORM_SOURCES
@@ -2413,11 +2536,11 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     endfunction()
 
     satellite_add_route_test(test_routes_client
-        src/net/routes_client.cpp tests/test_routes_client.cpp)
+        "${SATELLITE_ROUTES_CLIENT_SOURCES}" tests/test_routes_client.cpp)
     satellite_add_route_test(test_routes_admin
-        src/net/routes_admin.cpp tests/test_routes_admin.cpp)
+        "${SATELLITE_ROUTES_ADMIN_SOURCES}" tests/test_routes_admin.cpp)
     satellite_add_route_test(test_routes_screen
-        "src/net/routes_client.cpp;src/net/routes_admin.cpp" tests/test_routes_screen.cpp)
+        "${SATELLITE_ROUTES_CLIENT_SOURCES};${SATELLITE_ROUTES_ADMIN_SOURCES}" tests/test_routes_screen.cpp)
 endif()
 
 # Catalog builder + the locale completeness gate: WEB_LANG_DIR points the test
@@ -3140,7 +3263,7 @@ if(SATELLITE_VERSION_DISPLAY MATCHES "-dev$")
     )
     if(WIN32)
         target_compile_definitions(screen_viewer PRIVATE _WIN32_WINNT=0x0A00)
-        target_link_libraries(screen_viewer PRIVATE ws2_32 crypt32)
+        target_link_libraries(screen_viewer PRIVATE ws2_32 crypt32 avrt)
     elseif(APPLE)
         target_link_libraries(screen_viewer PRIVATE
             "-framework CoreFoundation"
@@ -3150,6 +3273,7 @@ if(SATELLITE_VERSION_DISPLAY MATCHES "-dev$")
     satellite_test_warnings(screen_viewer)
     satellite_link_sodium(screen_viewer)
     target_link_libraries(screen_viewer PRIVATE
+        satellite_platform_sys
         OpenSSL::SSL
         OpenSSL::Crypto
         Threads::Threads
@@ -3181,6 +3305,7 @@ if(TARGET satellite)
         src/net/cast_visit.cpp
         src/net/dtls_transport.cpp
         src/net/mdns_records.cpp
+        src/net/screen_crypto_adapter.cpp
         src/net/socket_wait.cpp
         src/adapters/cast/cast_control.cpp
     )
@@ -3363,6 +3488,7 @@ if(TARGET satellite)
         src/gamestream/gs_host.cpp
     )
     add_library(satellite_gamestream STATIC ${SATELLITE_GAMESTREAM_SOURCES})
+    target_link_libraries(satellite_gamestream PUBLIC satellite_platform_sys)
     target_include_directories(satellite_gamestream PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_compile_definitions(satellite_gamestream PRIVATE
         CPPHTTPLIB_NO_EXCEPTIONS
@@ -3461,18 +3587,6 @@ if(TARGET satellite)
     add_test(NAME test_gamestream_adapter COMMAND test_gamestream_adapter)
 
     # ── Protocol v8 Multi-Stream, Cast SCTP, SAT-P0-5, Protocol v7 Golden & satdisplay Tests ──
-    add_executable(test_stream_registry
-        tests/test_stream_registry.cpp
-        src/core/screen/stream_registry.cpp
-        src/core/screen/encode_budget.cpp
-        src/core/screen/stream_params.cpp
-        src/core/screen/display_strategy_policy.cpp
-        src/core/screen/media_wire.cpp
-    )
-    target_include_directories(test_stream_registry PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    satellite_test_target(test_stream_registry)
-    add_test(NAME test_stream_registry COMMAND test_stream_registry)
-
     add_executable(test_multistream_fanout
         tests/test_multistream_fanout.cpp
         src/adapters/screen/encode_pipeline_pool.cpp
@@ -3480,7 +3594,6 @@ if(TARGET satellite)
         src/adapters/screen/pc_sound_encoder.cpp
         src/adapters/audio/opus_codec.cpp
         src/core/screen/encode_budget.cpp
-        src/core/screen/stream_registry.cpp
         src/core/screen/stream_params.cpp
         src/core/screen/display_strategy_policy.cpp
         src/core/screen/media_wire.cpp
@@ -3492,6 +3605,47 @@ if(TARGET satellite)
     satellite_link_sodium(test_multistream_fanout)
     satellite_test_target(test_multistream_fanout)
     add_test(NAME test_multistream_fanout COMMAND test_multistream_fanout)
+
+    foreach(sup_test IN ITEMS
+        test_audio_pipeline_supervisor
+        test_picture_pipeline_supervisor
+        test_cast_session_supervisor
+        test_screen_self_check_runner
+        test_screen_collaborators
+    )
+        add_executable(${sup_test}
+            tests/${sup_test}.cpp
+            src/app/audio_pipeline_supervisor.cpp
+            src/app/cast_media_bridge.cpp
+            src/app/cast_session_supervisor.cpp
+            src/app/external_media_bridge.cpp
+            src/app/physical_blanking_coordinator.cpp
+            src/app/picture_pipeline_supervisor.cpp
+            src/app/screen_lane_coordinator.cpp
+            src/app/screen_library_catalog.cpp
+            src/app/screen_projection_builder.cpp
+            src/app/screen_self_check_runner.cpp
+            src/core/cast/cast_meta_channel.cpp
+            src/core/cast/cast_feedback.cpp
+            src/core/cast/sctp_codec.cpp
+            src/core/cast/sha1_hmac.cpp
+            src/core/cast/webrtc_sdp.cpp
+        )
+        target_link_libraries(${sup_test} PRIVATE satellite_test_shared)
+        target_include_directories(${sup_test} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        satellite_use_platform_headers(${sup_test})
+        satellite_link_sodium(${sup_test})
+        satellite_link_opus(${sup_test})
+        target_link_libraries(${sup_test} PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+        if(WIN32)
+            target_compile_definitions(${sup_test} PRIVATE _WIN32_WINNT=0x0A00)
+            if(MINGW)
+                target_link_options(${sup_test} PRIVATE -static)
+            endif()
+        endif()
+        satellite_test_target(${sup_test})
+        add_test(NAME ${sup_test} COMMAND ${sup_test})
+    endforeach()
 
     add_executable(test_satdisplay_protocol
         tests/test_satdisplay_protocol.cpp
@@ -3533,6 +3687,35 @@ if(TARGET satellite)
     satellite_test_target(test_protocol7_golden_vectors)
     add_test(NAME test_protocol7_golden_vectors COMMAND test_protocol7_golden_vectors)
 
+    # ERR-R4-05: exclude test_allocation_laws on ASan/TSan builds where the
+    # sanitizer runtime owns global operator new/delete.
+    if(NOT CMAKE_CXX_FLAGS MATCHES "fsanitize=(address|thread)")
+        add_executable(test_allocation_laws
+            tests/test_allocation_laws.cpp
+        )
+        target_include_directories(test_allocation_laws PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_compile_definitions(test_allocation_laws PRIVATE SATELLITE_BUILD_TESTS)
+        satellite_use_platform_headers(test_allocation_laws)
+        if(WIN32)
+            target_compile_definitions(test_allocation_laws PRIVATE _WIN32_WINNT=0x0A00)
+            if(MINGW)
+                target_link_options(test_allocation_laws PRIVATE -static)
+            endif()
+        endif()
+        target_link_libraries(test_allocation_laws PRIVATE
+            satellite_test_session_seams
+        )
+        satellite_test_target(test_allocation_laws)
+        satellite_link_opus(test_allocation_laws)
+        satellite_link_sodium(test_allocation_laws)
+        target_link_libraries(test_allocation_laws PRIVATE
+            OpenSSL::SSL
+            OpenSSL::Crypto
+            Threads::Threads
+        )
+        add_test(NAME test_allocation_laws COMMAND test_allocation_laws)
+    endif()
+
     if(WIN32)
         add_executable(test_satdisplay_ring
             tests/test_satdisplay_ring.cpp
@@ -3554,4 +3737,10 @@ if(TARGET satellite)
         satellite_test_target(test_satdisplay_ring)
         add_test(NAME test_satdisplay_ring COMMAND test_satdisplay_ring)
     endif()
+endif()
+
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME architecture_laws
+        COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_architecture_laws.py)
 endif()

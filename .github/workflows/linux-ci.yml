@@ -143,6 +143,14 @@ jobs:
         if: matrix.shard == 1
         run: bash scripts/check_core_purity.sh
 
+      # Round-4 mechanical architecture laws (A1 DAG, A2 OS #ifdef, A3 0-friend/0-zombie/
+      # single Win owner, A4 hot-path lock ban, A5 shrink-only LOC ratchet, A6 web ESM/CSP).
+      - name: Architecture laws gate
+        if: matrix.shard == 1
+        run: |
+          python3 -I scripts/check_architecture_laws.py --self-test
+          python3 -I scripts/check_architecture_laws.py
+
       # The scripts' own unit tests (the shared SARIF filter's and tidy cache's),
       # as scripts/ci-local.sh runs them.
       - name: Script tests
@@ -399,6 +407,73 @@ jobs:
         run: |
           ctest --test-dir build-tsan --output-on-failure -j 2 \
             -R '^(test_screen_lanes|test_screen_sender|test_screen_service|test_picture_link|idle_wakeups)$'
+
+  asan-ubsan:
+    name: Address + UndefinedBehavior sanitizers (core, screen, session, cast, gamestream, supervisors)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CCACHE_MAXSIZE: 250M
+      CCACHE_COMPRESSION: "true"
+      CCACHE_NOHASHDIR: "true"
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies (clang + ASan/UBSan runtime)
+        run: |
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build ccache pkg-config clang libclang-rt-18-dev \
+            libsodium-dev libssl-dev libcurl4-openssl-dev libopus-dev
+
+      - name: Restore ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-linux-asan-ubsan-${{ hashFiles('CMakeLists.txt', 'src/**', 'tests/**') }}
+          restore-keys: |
+            ccache-linux-asan-ubsan-
+
+      - name: Configure (clang + Ninja, ASan + UBSan)
+        run: |
+          CC=clang CXX=clang++ cmake -S . -B build-asan-ubsan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-inline" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build ASan+UBSan targets
+        run: |
+          ccache -z
+          cmake --build build-asan-ubsan -j "$(nproc)" --target \
+            test_screen_domain test_screen_subdomains test_screen_pure_helpers \
+            test_audio_pipeline_supervisor test_picture_pipeline_supervisor \
+            test_cast_session_supervisor test_screen_self_check_runner \
+            test_screen_collaborators test_session_collaborators \
+            test_session_service test_session_hot_path test_session_topology \
+            test_multistream_fanout test_screen_lanes test_screen_sender \
+            test_screen_service test_sctp_codec test_cast_media \
+            test_gamestream_pairing test_gamestream_rtsp test_gamestream_media \
+            test_gamestream_control test_gamestream_adapter \
+            test_routes_client test_routes_admin test_routes_screen \
+            test_steam_vdf test_library_index
+          ccache -s
+
+      - name: Run under ASan + UBSan
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+          SATELLITE_TEST_STUCK_AFTER_MS: "180000"
+          SATELLITE_TEST_CPU_HAS_AES: "1"
+        run: |
+          ctest --test-dir build-asan-ubsan --output-on-failure -j "$(nproc)" \
+            -R '^(test_screen_domain|test_screen_subdomains|test_screen_pure_helpers|test_audio_pipeline_supervisor|test_picture_pipeline_supervisor|test_cast_session_supervisor|test_screen_self_check_runner|test_screen_collaborators|session_collaborators|session_service|session_hot_path|session_topology|test_multistream_fanout|test_screen_lanes|test_screen_sender|test_screen_service|test_sctp_codec|test_cast_media|test_gamestream_pairing|test_gamestream_rtsp|test_gamestream_media|test_gamestream_control|test_gamestream_adapter|test_routes_client|test_routes_admin|test_routes_screen|test_steam_vdf|test_library_index)$'
 
   reproducibility:
     name: Build reproducibility

@@ -6,27 +6,12 @@
 #include "core/config_store.h"
 #include "core/log_writer.h"
 #include "core/seen_devices.h"
-#include "core/tracked_mutex.h"
 #include "core/types.h"
-#include "net/net_compat.h"
 
-#include "httplib.h"
-
-#include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdint>
-#include <cstdio>
-#include <cstring>
-#include <fstream>
-#include <functional>
 #include <memory>
-#include <mutex>
-#include <sstream>
 #include <string>
-#include <thread>
-#include <unordered_map>
-#include <vector>
 
 extern std::unique_ptr<ConfigStore> g_configStore;
 

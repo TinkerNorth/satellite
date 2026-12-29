@@ -15,8 +15,8 @@
 // Uses runtime-loaded libdbus-1.so.3 (zero GTK/libnotify/libdbus link deps).
 #pragma once
 
-#include "app/screen_service.h"
-#include "net/timed_wake.h"
+#include "core/screen/screen_api.h"
+#include "core/sys/timed_wake.h"
 #include "platform/linux/screen/dbus_runtime.h"
 
 #include <sys/types.h>

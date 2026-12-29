@@ -6,8 +6,9 @@
 #pragma once
 
 #include "core/screen/media_wire.h"
-#include "core/screen/stream_params.h"
 #include "core/screen/replay_window.h"
+#include "core/screen/screen_crypto_port.h"
+#include "core/screen/stream_params.h"
 #include "core/types.h"
 
 #include <sodium.h>
@@ -19,14 +20,6 @@
 #include <span>
 
 namespace satellite::screen {
-
-enum class MediaDirection : uint8_t { ClientToHost = 0x00, HostToClient = 0x01 };
-
-inline constexpr size_t STREAM_SALT_BYTES = 16;
-inline constexpr size_t VIEWER_TAG_BYTES = 8;
-using StreamSalt = std::array<uint8_t, STREAM_SALT_BYTES>;
-using ViewerTag = std::array<uint8_t, VIEWER_TAG_BYTES>;
-using MediaKeyBytes = std::array<uint8_t, CRYPTO_KEY_SIZE>;
 
 MediaKeyBytes deriveMediaKey(std::span<const uint8_t, CRYPTO_KEY_SIZE> pairingKey,
                              std::span<const uint8_t, STREAM_SALT_BYTES> streamSalt,

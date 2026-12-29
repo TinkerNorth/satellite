@@ -7,7 +7,7 @@
 #include "core/screen/linux_picture_policy.h"
 #include "core/screen/linux_zerocopy_ladder.h"
 #include "core/screen/picture_port.h"
-#include "net/timed_wake.h"
+#include "core/sys/timed_wake.h"
 #include "platform/linux/screen/linux_capture.h"
 #include "platform/linux/screen/linux_display_topology.h"
 #include "platform/linux/screen/linux_vdisplay.h"

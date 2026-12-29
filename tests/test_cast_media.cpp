@@ -326,6 +326,7 @@ void testCoWatchingCastStopPreservesNativeViewer() {
         void stop() noexcept override { live.store(false); }
         bool running() const noexcept override { return live.load(); }
         DisplayCaptureHubInfo info() const override { return inf; }
+        uint64_t generation() const noexcept override { return 1ULL; }
         void setCursorSink(ICursorSink*) noexcept override {}
         uint64_t latestFrameSequence() const noexcept override { return 1ULL; }
         void* nativeHubPointer() noexcept override { return nullptr; }
@@ -491,6 +492,7 @@ void testCursorChannelViewerDetachWhileCastActiveNeverDangles() {
         }
         bool running() const noexcept override { return live.load(std::memory_order_acquire); }
         DisplayCaptureHubInfo info() const override { return inf; }
+        uint64_t generation() const noexcept override { return 1ULL; }
         void setCursorSink(ICursorSink* sink) noexcept override {
             st->sink.store(sink, std::memory_order_release);
         }

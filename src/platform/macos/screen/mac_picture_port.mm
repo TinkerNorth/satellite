@@ -4,7 +4,7 @@
 #endif
 
 #include "core/screen/bitrate_reconfig.h"
-#include "net/hot_thread_priority.h"
+#include "core/sys/hot_thread_priority.h"
 #include "platform/macos/screen/mac_picture_port.h"
 
 #include "adapters/screen/mac_bitstream.h"
@@ -13,7 +13,7 @@
 #include "core/screen/vdisplay_mode_policy.h"
 #include "core/screen/win_color_math.h"
 #include "core/tracked_mutex.h"
-#include "net/timed_wake.h"
+#include "core/sys/timed_wake.h"
 
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>

@@ -4,7 +4,7 @@
 
 #include "core/byte_order.h"
 #include "core/tracked_mutex.h"
-#include "net/hot_thread_priority.h"
+#include "core/sys/hot_thread_priority.h"
 #include "net/net_compat.h"
 
 #include <openssl/evp.h>

@@ -5,7 +5,7 @@
 #pragma once
 
 #include "adapters/screen/desktop_only.h"
-#include "adapters/screen/gf_kernel.h"
+#include "core/screen/gf_kernel.h"
 #include "adapters/screen/synthetic_picture.h"
 #include "adapters/screen/synthetic_sound.h"
 #include "app/screen_service.h"
@@ -676,10 +676,11 @@ struct ScreenHostFixture {
                                ICastPort* realCast = nullptr,
                                std::shared_ptr<cast::CastMediaBridge> castMedia = nullptr,
                                IVirtualDisplayPool* vdisplayPool = nullptr,
-                               EncodePoolFactories encodePoolFactories = {})
+                               EncodePoolFactories encodePoolFactories = {},
+                               IDisplayTopologyPort* topologyPort = nullptr)
         : sessions(gamepad, client, log),
           screen({picture, sound, apps, realCast != nullptr ? *realCast : cast, keepAwake, socket,
-                  nullptr, nullptr, vdisplayPool, std::move(encodePoolFactories)},
+                  nullptr, topologyPort, vdisplayPool, std::move(encodePoolFactories)},
                  orOwn(settings), sessions, epoch, log, fastestGfKernel().multiplyAdd, waits,
                  std::move(castMedia)) {
         SessionService::ScreenHost host;
@@ -712,7 +713,7 @@ struct ScreenHostFixture {
 };
 
 // For what happens when a wait is over. That the waits are as long as they should be is
-// in test_stream_life and test_screen_director, whose clock is a number. Long enough
+// in test_stream_life and test_screen_domain, whose clock is a number. Long enough
 // that a machine that stalls does not end a stream which is only slow.
 inline ScreenWaits shortWaits() {
     using namespace std::chrono_literals;

@@ -3,7 +3,7 @@
 
 #include "core/ports.h"
 #include "core/screen/display_strategy_policy.h"
-#include "core/screen/screen_director.h"
+#include "core/screen/screen_types.h"
 #include "core/tracked_mutex.h"
 #include "core/types.h"
 

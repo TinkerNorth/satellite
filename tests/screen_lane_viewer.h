@@ -10,7 +10,7 @@
 #include "net/net_compat.h"
 #include "screen_viewer_model.h"
 #include "test_util.h"
-#include "timed_semaphore.h"
+#include "core/sys/timed_wake.h"
 
 #include <atomic>
 #include <chrono>

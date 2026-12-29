@@ -9,9 +9,9 @@
 #include "core/role_owned.h"
 #include "core/screen/display_capture_hub.h"
 #include "core/screen/encode_budget.h"
+#include "core/screen/pass_count.h"
 #include "core/screen/picture_port.h"
-#include "core/screen/stream_registry.h"
-#include "net/screen_lanes.h"
+#include "core/screen/screen_types.h"
 
 #include <array>
 #include <atomic>
@@ -77,13 +77,6 @@ class FanoutPictureSink final : public IPictureSink {
 };
 
 // Factory hooks allowing OS layers (Windows/Linux/macOS) or pure unit-test
-// fakes to supply IDisplayCaptureHub and IEncodePipeline instances.
-struct EncodePoolFactories {
-    std::function<std::unique_ptr<IDisplayCaptureHub>()> makeCaptureHub;
-    std::function<std::unique_ptr<IEncodePipeline>()> makeEncodePipeline;
-    std::function<std::vector<EncodeAdapterCapacity>()> probeAdapters;
-};
-
 struct AttachedPipelineInfo {
     uint32_t pipelineId = 0U;
     EncodeAllocationLevel level = EncodeAllocationLevel::Exhausted;
@@ -134,6 +127,16 @@ class EncodePipelinePool {
     // Detaches `streamId`; stops and tears down any pipeline or capture hub whose
     // subscriber count reaches 0.
     void detachStream(uint32_t streamId);
+
+    // Attempts in-place reconfigure (resolution/fps/codec/HDR10) on a single-subscriber
+    // pipeline without tearing down its capture hub or D3D11 device (RES-7 rollback on failure).
+    PipelineReconfigureResult reconfigureStream(uint32_t streamId, const EncodeProfileKey& nextKey,
+                                                const VideoParams& nextVideo, uint64_t nextBps,
+                                                uint32_t maxFrameBytes, HdrMode nextHdrMode,
+                                                std::string& errorDetail);
+
+    // Lock-free query of delivered virtual frames on the capture hub for `sourceId`.
+    uint64_t virtualFramesDeliveredForSource(const std::string& sourceId) const noexcept;
 
     // Updates bitrate on the pipeline serving `streamId` (takes max target across
     // shared subscribers so a slower viewer never pulls down a fast leader).

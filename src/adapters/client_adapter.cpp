@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 #include "client_adapter.h"
-#include "app/wire_stats.h"
+#include "core/wire_stats.h"
 #include "core/bits.h"
 #include "core/byte_order.h"
 #include "core/hot_table.h"

@@ -3,7 +3,7 @@
 // parity rows, against the shared vectors.
 #include "screen_test_support.h"
 
-#include "adapters/screen/gf_kernel.h"
+#include "core/screen/gf_kernel.h"
 #include "core/hex.h"
 #include "fixtures/screen-vectors/screen_vectors.h"
 #include "test_util.h"

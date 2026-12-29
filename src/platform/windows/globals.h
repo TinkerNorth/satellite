@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
-// Keep first: pulls in <winsock2.h> before <windows.h>, the required order.
+// Keep first: <winsock2.h> must precede <windows.h>, and both must precede
+// <shellapi.h> / <setupapi.h> / <shlobj.h>.
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
 #include "app/app_state.h"
 
 #include <cstdio>

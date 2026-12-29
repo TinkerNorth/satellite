@@ -2,7 +2,7 @@
 #include "net/screen_lanes.h"
 
 #include "core/tracked_mutex.h"
-#include "net/hot_thread_priority.h"
+#include "core/sys/hot_thread_priority.h"
 #include "net/screen_receiver.h"
 #include "net/screen_sender.h"
 
@@ -205,6 +205,32 @@ void ScreenLanes::installCastSrtp(std::unique_ptr<net::SrtpSession> sealer,
     if (OwnedCast* owned = firstOwnedCast()) {
         installCastSrtp(owned->lane->id, std::move(sealer), std::move(opener));
     }
+}
+
+bool ScreenLanes::installCastSrtpKeys(uint64_t id, const SrtpKeyMaterial& keys) {
+    net::SrtpProfile profile = net::SrtpProfile::Aes128Gcm;
+    switch (keys.profile) {
+    case SrtpProfile::Aes128Gcm:
+        profile = net::SrtpProfile::Aes128Gcm;
+        break;
+    case SrtpProfile::Aes256Gcm:
+        profile = net::SrtpProfile::Aes256Gcm;
+        break;
+    case SrtpProfile::Aes128CmSha1_80:
+        profile = net::SrtpProfile::Aes128CmSha1_80;
+        break;
+    }
+    auto sealer = net::SrtpSession::create(
+        profile, std::span(keys.localOutbound.key).first(keys.localOutbound.keyLen),
+        std::span(keys.localOutbound.salt).first(keys.localOutbound.saltLen),
+        net::SrtpSession::Direction::Protect);
+    auto opener = net::SrtpSession::create(
+        profile, std::span(keys.remoteInbound.key).first(keys.remoteInbound.keyLen),
+        std::span(keys.remoteInbound.salt).first(keys.remoteInbound.saltLen),
+        net::SrtpSession::Direction::Unprotect);
+    if (!sealer || !opener) { return false; }
+    installCastSrtp(id, std::move(sealer), std::move(opener));
+    return true;
 }
 
 PictureLink* ScreenLanes::setCastPicture(uint64_t id, IPicturePort& port,

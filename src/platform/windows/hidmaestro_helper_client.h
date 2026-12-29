@@ -12,6 +12,7 @@
 
 #include "hidmaestro_provisioner.h"
 #include "core/driver_install.h"
+#include "core/ports.h"
 #include "core/tracked_mutex.h"
 #include "core/types.h"
 
@@ -113,7 +114,7 @@ void connectBrokerWhenDriverInstalled(HelperClient* client);
 
 class HelperClient : public IHidMaestroProvisioner {
   public:
-    HelperClient();
+    explicit HelperClient(ILogPort* log = nullptr);
     ~HelperClient() override;
 
     bool installed() const override;
@@ -205,6 +206,7 @@ class HelperClient : public IHidMaestroProvisioner {
     HANDLE cancel_ = nullptr;
     HANDLE connectDone_ = nullptr;
     std::thread connectThread_;
+    ILogPort* log_ = nullptr;
 #ifdef SATELLITE_BUILD_TESTS
     bool transportsActive_ = false;
     TestTransports transports_;

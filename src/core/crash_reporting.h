@@ -55,4 +55,11 @@ bool shouldArm(const char* compiled, const char* envOverride, bool userEnabled);
 // profile.
 std::string databaseDirFor(const std::string& configFilePath);
 
+// Narrow control seam injected into RouteServices so src/net/routes_admin.cpp
+// never includes src/adapters/crash_adapter.h.
+struct CrashControl {
+    bool (*active)() = nullptr;
+    void (*setEnabled)(bool) = nullptr;
+};
+
 } // namespace satellite::crash

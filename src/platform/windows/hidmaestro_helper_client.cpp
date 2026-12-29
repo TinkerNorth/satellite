@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "hidmaestro_helper_client.h"
 
-#include "app/app_state.h"
 #include "core/driver_inf.h"
 #include "core/hex.h"
 #include "core/hidmaestro_device_watch.h"
@@ -27,7 +26,13 @@ namespace hidmaestro {
 namespace {
 
 std::atomic<HelperClient*> g_connectOnInstall{nullptr};
+std::atomic<ILogPort*> g_helperLog{nullptr};
 std::atomic<bool> g_installInFlight{false};
+
+void helperLog(ILogPort* log, LogLevel level, const std::string& message) {
+    ILogPort* sink = log != nullptr ? log : g_helperLog.load(std::memory_order_acquire);
+    if (sink != nullptr) { sink->logMsg(level, "hidmaestro", message); }
+}
 
 struct ActiveVersionRegistry {
     std::mutex mtx;
@@ -535,9 +540,9 @@ bool handshake(HelperChannel& ch, DWORD waitMs, HANDLE cancel) {
     if (!jsonParse(response, j) || !jsonBool(j, "ok")) return false;
     ch.protocol = settledProtocol(j);
     if (ch.protocol < HELPER_PROTOCOL_DEVICE_WATCH) {
-        logMsg(LogLevel::WARN, "hidmaestro",
-               "The HIDMaestro helper predates the device watch, so Satellite cannot tell when "
-               "Windows loses one of its controllers");
+        helperLog(nullptr, LogLevel::WARN,
+                  "The HIDMaestro helper predates the device watch, so Satellite cannot tell when "
+                  "Windows loses one of its controllers");
     }
     return true;
 }
@@ -587,9 +592,11 @@ HANDLE openBrokerPipe(HANDLE cancel) {
 
 } // namespace
 
-HelperClient::HelperClient()
+HelperClient::HelperClient(ILogPort* log)
     : cancel_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
-      connectDone_(CreateEventW(nullptr, TRUE, TRUE, nullptr)) {}
+      connectDone_(CreateEventW(nullptr, TRUE, TRUE, nullptr)), log_(log) {
+    if (log_ != nullptr) { g_helperLog.store(log_, std::memory_order_release); }
+}
 
 HelperClient::~HelperClient() {
     HelperClient* self = this;
@@ -604,6 +611,10 @@ HelperClient::~HelperClient() {
         setChannelLocked(nullptr);
     }
     clearActiveDriverVersions();
+    if (log_ != nullptr) {
+        ILogPort* expectedLog = log_;
+        g_helperLog.compare_exchange_strong(expectedLog, nullptr, std::memory_order_acq_rel);
+    }
     CloseHandle(cancel_);
     CloseHandle(connectDone_);
 }
@@ -750,8 +761,8 @@ void HelperClient::connectBrokerAhead(std::shared_ptr<HelperChannel> recycled) {
         }
         if (connected) {
             delete staged_.exchange(channel.release(), std::memory_order_acq_rel);
-            logMsg(LogLevel::INFO, "hidmaestro",
-                   "Connected to the SatelliteHmBroker service ahead of the first plug");
+            helperLog(log_, LogLevel::INFO,
+                      "Connected to the SatelliteHmBroker service ahead of the first plug");
         }
     }
     connecting_.store(false, std::memory_order_release);
@@ -783,12 +794,12 @@ bool HelperClient::startLocked() {
     auto channel = std::make_unique<HelperChannel>();
     if (connectBroker(*channel)) {
         setChannelLocked(std::move(channel));
-        logMsg(LogLevel::INFO, "hidmaestro", "Connected to the SatelliteHmBroker service");
+        helperLog(log_, LogLevel::INFO, "Connected to the SatelliteHmBroker service");
         return true;
     }
     if (!spawnHelper(*channel)) return false;
     setChannelLocked(std::move(channel));
-    logMsg(LogLevel::INFO, "hidmaestro", "Spawned an elevated helper for this session");
+    helperLog(log_, LogLevel::INFO, "Spawned an elevated helper for this session");
     return true;
 }
 
@@ -1091,9 +1102,9 @@ bool HelperClient::provision(uint32_t serial, GamepadIdentity identity, bool aud
     pluggedOn_[serial] = generation_;
     activePadCount_.store(countLivePluggedLocked(), std::memory_order_release);
     out.channel = generation_;
-    logMsg(LogLevel::INFO, "hidmaestro",
-           "Serial " + std::to_string(serial) + " plugged as " + profile +
-               " at HIDMaestro transport index " + std::to_string(out.transportIndex));
+    helperLog(log_, LogLevel::INFO,
+              "Serial " + std::to_string(serial) + " plugged as " + profile +
+                  " at HIDMaestro transport index " + std::to_string(out.transportIndex));
     return true;
 }
 
@@ -1179,9 +1190,9 @@ bool HelperClient::deprovisionLocked(uint32_t serial, Teardown why) {
     case Teardown::DeviceLost:
         return lostUnplugLocked(serial, jsonDump(req));
     case Teardown::HelperGone:
-        logMsg(LogLevel::WARN, "hidmaestro",
-               "The HIDMaestro helper has stopped; Satellite lets it go, and the next plug "
-               "reaches a new one");
+        helperLog(log_, LogLevel::WARN,
+                  "The HIDMaestro helper has stopped; Satellite lets it go, and the next plug "
+                  "reaches a new one");
         setChannelLocked(nullptr);
         return false;
     }

@@ -4,8 +4,8 @@
 #include "core/screen/linux_vdisplay_policy.h"
 #include "core/spsc_ring.h"
 #include "core/tracked_mutex.h"
-#include "net/hot_thread_priority.h"
-#include "net/timed_wake.h"
+#include "core/sys/hot_thread_priority.h"
+#include "core/sys/timed_wake.h"
 #include "platform/linux/screen/dl_loader.h"
 
 #include <algorithm>

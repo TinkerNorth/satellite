@@ -199,6 +199,78 @@ void testAppTablePreservesRichMetadata() {
     }
 }
 
+void testAppTableSlotLifecycle() {
+    const auto nothingNamed = [](AppRef) { return false; };
+    const FoundApp steam{"steamBigPicture", "steamBigPicture", "Steam Big Picture", false};
+    const FoundApp editor{"dev:editor", "dev", "Editor", true};
+
+    TEST("table: the desktop is there with nothing found, whatever a detector says of it");
+    AppTable table;
+    EXPECT(table.find("desktop") == DESKTOP_APP);
+    EXPECT_EQ(table.shown().size(), size_t{1});
+    table.update({{"desktop", "desktop", "Desktop", false}}, nothingNamed);
+    EXPECT(table.presences()[DESKTOP_APP] == (AppPresence{true, true}));
+
+    TEST("table: an app of any kind has a number, and its strings stay in the table");
+    table.update({steam, editor}, nothingNamed);
+    const auto devOpt = table.find("dev:editor");
+    EXPECT(devOpt.has_value());
+    if (!devOpt) return;
+    const AppRef dev = *devOpt;
+    EXPECT(dev != DESKTOP_APP && dev != table.find("steamBigPicture").value_or(DESKTOP_APP));
+    EXPECT_EQ(table.entry(dev).kind, std::string("dev"));
+    EXPECT_EQ(table.entry(dev).name, std::string("Editor"));
+    EXPECT(table.presences()[dev] == (AppPresence{true, true}));
+    EXPECT(!table.find("Desktop") && !table.find("") && !table.find("playnite"));
+
+    TEST("table: the order is the port's, and the desktop comes first when it is not listed");
+    EXPECT_EQ(table.shown().size(), size_t{3});
+    EXPECT(table.shown()[0] == DESKTOP_APP && table.shown()[2] == dev);
+
+    TEST("table: a new order or a new name is a change a view shows; the same list is none");
+    const uint32_t revision = table.revision();
+    table.update({steam, editor}, nothingNamed);
+    EXPECT_EQ(table.revision(), revision);
+    table.update({editor, steam}, nothingNamed);
+    EXPECT(table.revision() != revision);
+    EXPECT(table.find("dev:editor") == dev);
+
+    TEST("table: an app that left keeps its number and its strings while something names it");
+    const auto devNamed = [dev](AppRef app) { return app == dev; };
+    const FoundApp other{"dev:other", "dev", "Other", false};
+    table.update({steam, other}, devNamed);
+    EXPECT(!table.find("dev:editor"));
+    EXPECT_EQ(table.entry(dev).id, std::string("dev:editor"));
+    const auto otherRef = table.find("dev:other");
+    EXPECT(otherRef.has_value() && *otherRef != dev);
+    EXPECT(table.presences()[dev] == AppPresence{});
+
+    TEST("table: one that comes back has the number it had");
+    table.update({steam, other, editor}, devNamed);
+    EXPECT(table.find("dev:editor") == dev);
+
+    TEST("table: a number nothing names is free for another app");
+    table.update({steam, other}, nothingNamed);
+    table.update({steam, other, {"dev:third", "dev", "Third", false}}, nothingNamed);
+    EXPECT(table.find("dev:third") == dev);
+
+    TEST("table: sixteen apps with the desktop; the seventeenth is left out and counted");
+    std::vector<FoundApp> many;
+    for (int i = 1; i <= 16; i++) {
+        many.push_back({"dev:" + std::to_string(i), "dev", "App", false});
+    }
+    AppTable full;
+    EXPECT_EQ(full.update(many, nothingNamed), size_t{1});
+    EXPECT_EQ(full.shown().size(), MAX_APPS);
+    EXPECT(full.find("dev:15").has_value());
+    EXPECT(!full.find("dev:16"));
+
+    TEST("table: an id twice or an empty one is one app or none");
+    AppTable odd;
+    odd.update({steam, steam, {"", "dev", "Nameless", true}}, nothingNamed);
+    EXPECT_EQ(odd.shown().size(), size_t{2});
+}
+
 } // namespace
 
 int main() {
@@ -206,5 +278,6 @@ int main() {
         testFoundAppDefaultsAndVariants();
         testNormalizeSortTitleAndDeterministicOrder();
         testAppTablePreservesRichMetadata();
+        testAppTableSlotLifecycle();
     });
 }

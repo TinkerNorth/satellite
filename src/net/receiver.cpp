@@ -2,29 +2,31 @@
 
 // Hot loop is allocation-free and lock-free per gamepad packet; keep it so.
 #include "receiver.h"
-#include "hot_thread_priority.h"
-#include "inner_dispatch.h"
-#include "receive_wake.h"
-#include "crypto.h"
-#include "session_crypto.h"
 #include "core/byte_order.h"
 #include "core/session_service.h"
+#include "core/sys/hot_thread_priority.h"
 #include "core/tracked_mutex.h"
 #include "core/unknown_token_log.h"
-#include "adapters/client_adapter.h"
-#include "app/wire_stats.h"
+#include "core/wire_stats.h"
+#include "crypto.h"
+#include "inner_dispatch.h"
+#include "receiver_control.h"
+#include "session_crypto.h"
 
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstring>
-#include <mutex>
-#include <semaphore>
 #include <thread>
 #include <utility>
 
 using satellite::g_wire;
 using satellite::readBE32;
+using satellite::net::detail::drainMaintWake;
+using satellite::net::detail::maintSleepingFlag;
+using satellite::net::detail::notifyListeningStateChanged;
+using satellite::net::detail::receiverWake;
+using satellite::net::detail::waitMaintIdle;
+using satellite::net::detail::waitRebindBackoff;
 
 namespace {
 
@@ -35,27 +37,6 @@ constexpr int RECV_BUFFER_BYTES = 65536;
 // DSCP EF (46) << 2: the lowest-latency class a router honours.
 constexpr int TOS_EXPEDITED = 0xB8;
 constexpr uint16_t GAMEPAD_DATA_MIN_LEN = 1 + INPUT_WIRE_PAYLOAD_BYTES_V1;
-
-ReceiveWake g_receiveWake;
-std::atomic<bool> g_maintSleeping{false};
-std::mutex g_rebindMtx;
-std::condition_variable g_rebindCv;
-std::mutex g_listenCbMtx;
-std::function<void()> g_listeningStateCb;
-
-std::counting_semaphore<>& maintWake() {
-    static std::counting_semaphore<> sem{0};
-    return sem;
-}
-
-void notifyListeningStateChanged() {
-    std::function<void()> cb;
-    {
-        std::lock_guard<std::mutex> lk(g_listenCbMtx);
-        cb = g_listeningStateCb;
-    }
-    if (cb) cb();
-}
 
 void reportUnknownTokenTraffic(satellite::UnknownTokenLog& unknownTokens) {
     const uint64_t dropped = g_wire.rxUnknownToken.load(std::memory_order_relaxed);
@@ -86,13 +67,13 @@ void maintenanceLoop(SessionService& svc) {
         const bool unknownActive = unknownTokens.active() || droppedNow != lastObservedUnknown;
 
         if (!hasSessions && !unknownActive) {
-            while (maintWake().try_acquire()) {}
-            g_maintSleeping.store(true, std::memory_order_seq_cst);
+            drainMaintWake();
+            maintSleepingFlag().store(true, std::memory_order_seq_cst);
             const bool stillIdle =
                 g_appRunning.load(std::memory_order_seq_cst) && !svc.hasActiveSessions() &&
                 g_wire.rxUnknownToken.load(std::memory_order_seq_cst) == lastObservedUnknown;
-            if (stillIdle) maintWake().acquire();
-            g_maintSleeping.store(false, std::memory_order_seq_cst);
+            if (stillIdle) waitMaintIdle(true, std::chrono::milliseconds(0));
+            maintSleepingFlag().store(false, std::memory_order_seq_cst);
             sinceReapMs = 0;
             continue;
         }
@@ -101,21 +82,21 @@ void maintenanceLoop(SessionService& svc) {
             lastObservedUnknown = droppedNow;
             reportUnknownTokenTraffic(unknownTokens);
             if (!unknownTokens.active()) continue;
-            while (maintWake().try_acquire()) {}
-            g_maintSleeping.store(true, std::memory_order_seq_cst);
+            drainMaintWake();
+            maintSleepingFlag().store(true, std::memory_order_seq_cst);
             if (g_appRunning.load(std::memory_order_seq_cst) && !svc.hasActiveSessions()) {
-                static_cast<void>(maintWake().try_acquire_for(std::chrono::seconds(1)));
+                waitMaintIdle(false, std::chrono::seconds(1));
             }
-            g_maintSleeping.store(false, std::memory_order_seq_cst);
+            maintSleepingFlag().store(false, std::memory_order_seq_cst);
             continue;
         }
 
-        while (maintWake().try_acquire()) {}
-        g_maintSleeping.store(true, std::memory_order_seq_cst);
+        drainMaintWake();
+        maintSleepingFlag().store(true, std::memory_order_seq_cst);
         if (g_appRunning.load(std::memory_order_seq_cst)) {
-            static_cast<void>(maintWake().try_acquire_for(std::chrono::milliseconds(tickMs)));
+            waitMaintIdle(false, std::chrono::milliseconds(tickMs));
         }
-        g_maintSleeping.store(false, std::memory_order_seq_cst);
+        maintSleepingFlag().store(false, std::memory_order_seq_cst);
         if (!g_appRunning.load(std::memory_order_seq_cst)) break;
 
         svc.refreshRumble();
@@ -347,12 +328,13 @@ void receiveLoop(SessionService& svc, SOCKET sock) {
 
 // Close sessions while the socket is still usable so the best-effort
 // close-notify (reason=shutdown) can ride out before teardown.
-void stopListening(SessionService& svc, ClientAdapter& client, SOCKET sock, std::thread& reaper) {
+void stopListening(SessionService& svc, IClientTransport& client, SOCKET sock,
+                   std::thread& reaper) {
     g_listening = false;
     notifyListeningStateChanged();
     svc.closeAllSessions(CLOSE_REASON_SHUTDOWN);
     client.flush();
-    client.setSocket(INVALID_SOCKET);
+    client.setSocketHandle(static_cast<intptr_t>(INVALID_SOCKET));
     closesocket(sock);
     g_listeningPort = 0;
     wakeMaintenance();
@@ -362,7 +344,7 @@ void stopListening(SessionService& svc, ClientAdapter& client, SOCKET sock, std:
 
 } // namespace
 
-void receiverThread(SessionService& svc, ClientAdapter& client) {
+void receiverThread(SessionService& svc, IClientTransport& client) {
     ScopedThreadRole role(ThreadRole::Receive);
     HotThreadPriority hotPriority(L"Games");
 
@@ -373,13 +355,11 @@ void receiverThread(SessionService& svc, ClientAdapter& client) {
         const int port = configuredUdpPort();
         SOCKET sock = openReceiverSocket(port, bindErrorLogged);
         if (sock == INVALID_SOCKET) {
-            std::unique_lock<std::mutex> lk(g_rebindMtx);
-            g_rebindCv.wait_for(lk, std::chrono::milliseconds(REBIND_RETRY_MS),
-                                [] { return !g_appRunning.load(); });
+            waitRebindBackoff(std::chrono::milliseconds(REBIND_RETRY_MS), g_appRunning);
             continue;
         }
-        client.setSocket(sock);
-        g_receiveWake.arm(sock, static_cast<uint16_t>(port));
+        client.setSocketHandle(static_cast<intptr_t>(sock));
+        receiverWake().arm(sock, static_cast<uint16_t>(port));
         g_listeningPort = static_cast<uint16_t>(port);
         logMsg(LogLevel::INFO, "receiver", "Listening on UDP port " + std::to_string(port));
         g_listening = true;
@@ -388,25 +368,9 @@ void receiverThread(SessionService& svc, ClientAdapter& client) {
 
         std::thread reaper(maintenanceLoop, std::ref(svc));
         receiveLoop(svc, sock);
-        g_receiveWake.disarm();
+        receiverWake().disarm();
         stopListening(svc, client, sock, reaper);
     }
-}
-
-void wakeMaintenance() noexcept {
-    if (g_maintSleeping.exchange(false, std::memory_order_seq_cst)) maintWake().release();
-}
-
-void setListeningStateCallback(std::function<void()> cb) {
-    std::lock_guard<std::mutex> lk(g_listenCbMtx);
-    g_listeningStateCb = std::move(cb);
-}
-
-void wakeReceiver() {
-    { std::lock_guard<std::mutex> lk(g_rebindMtx); }
-    g_rebindCv.notify_all();
-    wakeMaintenance();
-    g_receiveWake.wake();
 }
 
 #ifdef SATELLITE_BUILD_TESTS

@@ -7,9 +7,8 @@
 
 #include "core/screen/display_strategy_policy.h"
 #include "core/screen/media_wire.h"
-#include "core/screen/screen_director.h"
+#include "core/screen/screen_types.h"
 #include "core/screen/stream_params.h"
-#include "core/screen/stream_registry.h"
 #include "core/types.h"
 
 #include <cstdint>
@@ -286,5 +285,15 @@ enum class DomainCloseResult : uint8_t {
 constexpr bool castAudioEnabledForRoute(AudioRouteMode route) noexcept {
     return route == AudioRouteMode::WithStream || route == AudioRouteMode::Both;
 }
+
+// Unified stream record owned by ScreenDomain (merges public StreamEntry and
+// internal negotiation/legacy metadata into one vector — zero parallel scans).
+struct ManagedStream {
+    StreamEntry entry{};
+    ViewerDescriptor effectiveViewer{};
+    std::optional<VideoParams> shape;
+    ViewerSalt viewerSalt{};
+    bool legacyManaged = false;
+};
 
 } // namespace satellite::screen

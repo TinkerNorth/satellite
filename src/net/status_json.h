@@ -4,7 +4,7 @@
 #include "core/ipv4_util.h"
 #include "core/json.h"
 #include "core/update_types.h"
-#include "app/wire_stats.h"
+#include "core/wire_stats.h"
 
 #include <cstdint>
 #include <string>

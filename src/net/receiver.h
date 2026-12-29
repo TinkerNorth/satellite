@@ -6,9 +6,9 @@
 #include <functional>
 
 class SessionService;
-class ClientAdapter;
+class IClientTransport;
 
-void receiverThread(SessionService& svc, ClientAdapter& client);
+void receiverThread(SessionService& svc, IClientTransport& client);
 void wakeReceiver();
 void wakeMaintenance() noexcept;
 void setListeningStateCallback(std::function<void()> cb);

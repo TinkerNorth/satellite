@@ -9,7 +9,7 @@
 
 #include "net/net_compat.h"
 
-#include "adapters/screen/gf_kernel.h"
+#include "core/screen/gf_kernel.h"
 #include "adapters/screen/mac_bitstream.h"
 #include "adapters/screen/mac_pattern.h"
 #include "core/bits.h"
@@ -244,7 +244,8 @@ int runVerifyLuma(const std::string& path, uint32_t width, uint32_t height) {
     const size_t frameBytes = size_t{width} * size_t{height};
     std::vector<uint8_t> frame(frameBytes);
     std::vector<uint32_t> numbers;
-    while (in.read(reinterpret_cast<char*>(frame.data()), static_cast<std::streamsize>(frameBytes))) {
+    while (
+        in.read(reinterpret_cast<char*>(frame.data()), static_cast<std::streamsize>(frameBytes))) {
         uint32_t frameId = 0U;
         if (!decodePatternBarcodeFromY(frame.data(), width, height, width, frameId)) {
             std::cerr << "Failed to decode barcode at frame " << numbers.size() << "\n";
@@ -265,9 +266,7 @@ int runVerifyLuma(const std::string& path, uint32_t width, uint32_t height) {
             ++duplicates;
         } else if (numbers[i] != numbers[i - 1U] + 1U) {
             ++nonConsecutive;
-            if (numbers[i] > numbers[i - 1U]) {
-                gaps += (numbers[i] - numbers[i - 1U] - 1U);
-            }
+            if (numbers[i] > numbers[i - 1U]) { gaps += (numbers[i] - numbers[i - 1U] - 1U); }
         }
     }
     std::cout << "Barcode verification: frames=" << numbers.size() << " first=" << numbers.front()
@@ -385,9 +384,9 @@ class UdpSocket {
         to.sin_family = AF_INET;
         to.sin_port = htons(port);
         if (inet_pton(AF_INET, ip.c_str(), &to.sin_addr) != 1) return false;
-        const auto sent =
-            sendto(sock_, reinterpret_cast<const char*>(bytes.data()), static_cast<int>(bytes.size()),
-                   0, reinterpret_cast<const sockaddr*>(&to), sizeof(to));
+        const auto sent = sendto(sock_, reinterpret_cast<const char*>(bytes.data()),
+                                 static_cast<int>(bytes.size()), 0,
+                                 reinterpret_cast<const sockaddr*>(&to), sizeof(to));
         return sent >= 0 && static_cast<size_t>(sent) == bytes.size();
     }
 
@@ -427,12 +426,10 @@ struct StreamInfo {
 
 class ReferenceReceiver {
   public:
-    ReferenceReceiver(VideoCodec codec, uint32_t reportEveryFrames,
-                      const std::string& dumpPath, double dumpSecs)
+    ReferenceReceiver(VideoCodec codec, uint32_t reportEveryFrames, const std::string& dumpPath,
+                      double dumpSecs)
         : codec_(codec), reportEveryFrames_(std::max(1U, reportEveryFrames)), dumpSecs_(dumpSecs) {
-        if (!dumpPath.empty()) {
-            dump_.open(dumpPath, std::ios::binary | std::ios::trunc);
-        }
+        if (!dumpPath.empty()) { dump_.open(dumpPath, std::ios::binary | std::ios::trunc); }
     }
 
     static constexpr uint64_t LATE_AFTER_US = 1'000ULL;
@@ -504,9 +501,7 @@ class ReferenceReceiver {
         echo(nowUs, video->header.sendTimeUs);
         const uint32_t frameNo = video->header.frame;
         sawFrame(nowUs, frameNo);
-        if ((video->header.flags & VIDEO_FLAG_REPAIR) != 0U) {
-            ++stats_.repairShards;
-        }
+        if ((video->header.flags & VIDEO_FLAG_REPAIR) != 0U) { ++stats_.repairShards; }
         if (frameNo <= droppedThrough_ || decoded_.contains(frameNo)) return;
 
         Frame& frame = frames_[frameNo];
@@ -599,9 +594,7 @@ class ReferenceReceiver {
             }
             highestPacket_ = number;
         }
-        while (!runs_.empty() && nowUs - runs_.front().first > 1'000'000ULL) {
-            runs_.pop_front();
-        }
+        while (!runs_.empty() && nowUs - runs_.front().first > 1'000'000ULL) { runs_.pop_front(); }
     }
 
     void echo(uint64_t nowUs, uint32_t sendTimeUs) noexcept {
@@ -642,18 +635,17 @@ class ReferenceReceiver {
             bool rebuiltOk = true;
             for (uint32_t b = 0U; b < frame.plan.blocks; ++b) {
                 if (frame.data[b].size() < frame.plan.blockDataShards(b)) usedParity = true;
-                const auto block = rebuildBlock(frame.plan.blockDataShards(b),
-                                                frame.plan.shardBytes, frame.data[b],
-                                                frame.parity[b]);
+                const auto block =
+                    rebuildBlock(frame.plan.blockDataShards(b), frame.plan.shardBytes,
+                                 frame.data[b], frame.parity[b]);
                 if (!block) {
                     rebuiltOk = false;
                     break;
                 }
                 for (uint32_t p = 0U; p < block->size(); ++p) {
                     std::copy((*block)[p].begin(), (*block)[p].end(),
-                              assembled.begin() +
-                                  static_cast<std::ptrdiff_t>(
-                                      frame.plan.offsetOf(frame.plan.dataShardAt(b, p))));
+                              assembled.begin() + static_cast<std::ptrdiff_t>(frame.plan.offsetOf(
+                                                      frame.plan.dataShardAt(b, p))));
                 }
             }
             assembled.resize(frame.plan.frameBytes);
@@ -976,8 +968,8 @@ bool startScreenStream(httplib::SSLClient& client, const Options& opt,
 
     std::cout << "Stream started id=" << outStream.id << " hostPort=" << outStream.hostPort
               << " aead=" << aead << " codec=" << codecStr << " " << outStream.width << "x"
-              << outStream.height << "@" << outStream.fps << " audio="
-              << (outStream.hasAudio ? "opus" : "none") << "\n"
+              << outStream.height << "@" << outStream.fps
+              << " audio=" << (outStream.hasAudio ? "opus" : "none") << "\n"
               << std::flush;
     return true;
 }
@@ -1074,9 +1066,7 @@ int runViewerMain(int argc, char** argv) {
     auto sendInner = [&](std::span<const uint8_t> inner) {
         Bytes dgram(inner.size() + MEDIA_OVERHEAD_BYTES);
         std::copy(inner.begin(), inner.end(), dgram.begin() + MEDIA_CLEAR_HEADER_BYTES);
-        if (sealer.seal(dgram)) {
-            udp.sendTo(opt.host, stream.hostPort, dgram);
-        }
+        if (sealer.seal(dgram)) { udp.sendTo(opt.host, stream.hostPort, dgram); }
     };
 
     ReferenceReceiver rx(stream.codec, stream.reportEveryFrames, opt.dumpPath, opt.dumpSecs);
@@ -1216,8 +1206,7 @@ int runViewerMain(int argc, char** argv) {
               << " repairShards=" << finalStats.repairShards
               << " invalidAU=" << finalStats.invalidAccessUnits
               << " reorderingFail=" << finalStats.reorderingFailures
-              << " audio=" << finalStats.audioPackets
-              << " reports=" << finalStats.reportsSent
+              << " audio=" << finalStats.audioPackets << " reports=" << finalStats.reportsSent
               << " firstDecodableMs=" << std::fixed << std::setprecision(2)
               << finalStats.firstDecodableMs;
     if (!opt.dumpPath.empty()) {

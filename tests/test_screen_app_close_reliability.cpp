@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 // Pure D-96 app close reliability suite: OS-shell/Desktop/Satellite denylist,
-// `?force=` parsing, macOS Big Picture window detection, and ScreenDirector's
+// `?force=` parsing, macOS Big Picture window detection, and ScreenDomain's
 // closeState (`none` -> `closing` -> `stillRunning` -> `?force=true` -> exit)
 // and Leave-stream preservation invariants.
 #include "core/screen/app_close_policy.h"
-#include "core/screen/screen_director.h"
+#include "core/screen/screen_domain.h"
+#include "core/screen/screen_projections.h"
 #include "test_util.h"
 
 #include <string>
@@ -164,81 +165,91 @@ void testMacBigPictureWindowDetection() {
 void testCloseStateMachineAndLeaveStream() {
     TEST("full close lifecycle: graceful -> closing -> 8s stillRunning -> force=true -> exit");
     ScreenEpoch epoch{1};
-    ScreenDirector director(epoch);
+    ScreenDomain domain(epoch);
+    domain.setOnGameExit(OnGameExit::Stop);
     AppPresences present{};
+    present[DESKTOP_APP] = {true, true};
     present[STEAM] = {true, true};
     present[PLAYNITE] = {true, true};
-    director.setApps(present);
-    director.setHostScreen(host1080(), 100);
+    (void)domain.onAppsUpdated(present);
+    const HostScreen host = host1080();
+    (void)domain.onHostScreenChanged(host, host, 100);
+    (void)domain.onHostSoundAvailabilityChanged(true);
 
     ScreenPut playSteam;
     playSteam.app = STEAM;
     playSteam.video = PictureTarget::Self;
     playSteam.audio = SoundTarget::Picture;
     playSteam.viewer = makeViewer();
-    EXPECT(director.put(PHONE, playSteam, 101, 1 * SECOND).result == PutResult::Ok);
-    EXPECT(director.view(PHONE).closeState[STEAM] == AppCloseState::None);
+    EXPECT(
+        domain.cmdLegacyPut(PHONE, "phone", "Phone", DeviceRole::Admin, playSteam, 101, 1 * SECOND)
+            .result == PutResult::Ok);
+    EXPECT(projectLegacyScreenView(domain, PHONE).closeState[STEAM] == AppCloseState::None);
 
     // 1. Desktop ALWAYS refuses even with force=true.
-    EXPECT(director.closeApp(PHONE, DESKTOP_APP, 2 * SECOND, false).result ==
-           CloseResult::NotClosable);
-    EXPECT(director.closeApp(PHONE, DESKTOP_APP, 2 * SECOND, true).result ==
-           CloseResult::NotClosable);
+    EXPECT(domain.cmdCloseApp(PHONE, DeviceRole::Admin, DESKTOP_APP, 2 * SECOND, false).result ==
+           DomainCloseResult::NotClosable);
+    EXPECT(domain.cmdCloseApp(PHONE, DeviceRole::Admin, DESKTOP_APP, 2 * SECOND, true).result ==
+           DomainCloseResult::NotClosable);
 
     // 2. Leave stream (`video: None`) stops viewing without closing the running app.
     ScreenPut leave;
     leave.video = PictureTarget::None;
-    const auto left = director.put(PHONE, leave, 102, 3 * SECOND);
+    const auto left =
+        domain.cmdLegacyPut(PHONE, "phone", "Phone", DeviceRole::Admin, leave, 102, 3 * SECOND);
     EXPECT(left.result == PutResult::Ok);
-    EXPECT(director.view(PHONE).video == Where::None);
-    EXPECT(director.view(PHONE).app == STEAM);
-    EXPECT(director.view(PHONE).apps[STEAM].running);
-    EXPECT(director.view(PHONE).closeState[STEAM] == AppCloseState::None);
-    for (const ScreenEffect& eff : left.effects) {
-        EXPECT(eff.kind != ScreenEffectKind::AskAppToClose &&
-               eff.kind != ScreenEffectKind::CancelAppStart);
+    const ScreenView afterLeave = projectLegacyScreenView(domain, PHONE);
+    EXPECT(afterLeave.video == Where::None);
+    EXPECT(afterLeave.app == STEAM);
+    EXPECT(afterLeave.apps[STEAM].running);
+    EXPECT(afterLeave.closeState[STEAM] == AppCloseState::None);
+    for (const DomainEffect& eff : left.effects) {
+        EXPECT(eff.kind != DomainEffectKind::AskAppToClose &&
+               eff.kind != DomainEffectKind::CancelAppStart);
     }
 
     // Re-attach viewer to observe close.
-    EXPECT(director.put(TV, playSteam, 103, 4 * SECOND).result == PutResult::Ok);
+    EXPECT(
+        domain.cmdLegacyPut(TV, "tv", "TV", DeviceRole::Admin, playSteam, 103, 4 * SECOND).result ==
+        PutResult::Ok);
 
     // 3. Graceful close enters `Closing` for 8 s.
-    const auto graceful = director.closeApp(TV, STEAM, 5 * SECOND, false);
-    EXPECT(graceful.result == CloseResult::Ok);
+    const auto graceful = domain.cmdCloseApp(TV, DeviceRole::Admin, STEAM, 5 * SECOND, false);
+    EXPECT(graceful.result == DomainCloseResult::Ok);
     EXPECT_EQ(graceful.effects.size(), size_t{1});
-    EXPECT(graceful.effects[0].kind == ScreenEffectKind::AskAppToClose &&
+    EXPECT(graceful.effects[0].kind == DomainEffectKind::AskAppToClose &&
            !graceful.effects[0].force);
-    EXPECT(director.view(TV).closing[STEAM]);
-    EXPECT(director.view(TV).closeState[STEAM] == AppCloseState::Closing);
+    EXPECT(projectLegacyScreenView(domain, TV).closing[STEAM]);
+    EXPECT(projectLegacyScreenView(domain, TV).closeState[STEAM] == AppCloseState::Closing);
 
     // 4. After 8 s still alive -> transitions to `StillRunning`.
-    director.tick(13 * SECOND);
-    EXPECT(!director.view(TV).closing[STEAM]);
-    EXPECT(director.view(TV).closeState[STEAM] == AppCloseState::StillRunning);
+    (void)domain.onTick(13 * SECOND);
+    EXPECT(!projectLegacyScreenView(domain, TV).closing[STEAM]);
+    EXPECT(projectLegacyScreenView(domain, TV).closeState[STEAM] == AppCloseState::StillRunning);
 
     // 5. Escalate with `force=true` -> back to `Closing` with `effect.force == true`.
-    const auto forced = director.closeApp(TV, STEAM, 14 * SECOND, true);
-    EXPECT(forced.result == CloseResult::Ok);
+    const auto forced = domain.cmdCloseApp(TV, DeviceRole::Admin, STEAM, 14 * SECOND, true);
+    EXPECT(forced.result == DomainCloseResult::Ok);
     EXPECT_EQ(forced.effects.size(), size_t{1});
-    EXPECT(forced.effects[0].kind == ScreenEffectKind::AskAppToClose && forced.effects[0].force);
-    EXPECT(director.view(TV).closeState[STEAM] == AppCloseState::Closing);
+    EXPECT(forced.effects[0].kind == DomainEffectKind::AskAppToClose && forced.effects[0].force);
+    EXPECT(projectLegacyScreenView(domain, TV).closeState[STEAM] == AppCloseState::Closing);
 
     // 6. Immediate refusal moves `Closing` -> `StillRunning` without waiting 8 s.
-    director.appCloseRefused(STEAM);
-    EXPECT(!director.view(TV).closing[STEAM]);
-    EXPECT(director.view(TV).closeState[STEAM] == AppCloseState::StillRunning);
+    (void)domain.onAppCloseRefused(STEAM);
+    EXPECT(!projectLegacyScreenView(domain, TV).closing[STEAM]);
+    EXPECT(projectLegacyScreenView(domain, TV).closeState[STEAM] == AppCloseState::StillRunning);
 
     // 7. When the app actually exits -> clears `running=false, closeState=None` and ends stream
     // with clean `AppExited`.
     present[STEAM].running = false;
-    const ScreenEffects exited = director.setApps(present);
-    const ScreenView endedView = director.view(TV);
+    const DomainEffects exited = domain.onAppsUpdated(present);
+    const ScreenView endedView = projectLegacyScreenView(domain, TV);
     EXPECT(!endedView.apps[STEAM].running);
     EXPECT(!endedView.closing[STEAM]);
     EXPECT(endedView.closeState[STEAM] == AppCloseState::None);
     EXPECT(!endedView.app.has_value());
     EXPECT(endedView.ended && endedView.ended->reason == EndReason::AppExited);
-    EXPECT(!exited.empty() && exited[0].kind == ScreenEffectKind::EndStream &&
+    EXPECT(!exited.empty() && exited[0].kind == DomainEffectKind::CloseNativeLane &&
            exited[0].reason == EndReason::AppExited);
 }
 

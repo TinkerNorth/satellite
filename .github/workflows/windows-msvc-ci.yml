@@ -50,6 +50,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Architecture laws gate
+        shell: bash
+        run: |
+          python -I scripts/check_architecture_laws.py --self-test
+          python -I scripts/check_architecture_laws.py
+
       - name: Set up MSVC x64 developer environment
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:

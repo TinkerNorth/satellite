@@ -15,7 +15,8 @@ std::vector<SessionSummary> buildSessionSummaries(const ScreenDomain& domain, De
         bool includesCast = false;
         CastRef castRef = 0U;
         std::optional<AppRef> activeApp;
-        for (const StreamEntry& s : domain.streams()) {
+        for (const ManagedStream& ms : domain.managedStreams()) {
+            const StreamEntry& s = ms.entry;
             if (!s.hasVideo || s.displaySourceId != d.sourceId) continue;
             ++viewerCount;
             if (caller != 0U && s.ownerDevice == caller) isOwn = true;
@@ -73,17 +74,19 @@ DomainMultiStreamView buildMultiStreamProjection(const ScreenDomain& domain, Dev
 
     uint32_t videoStreams = 0U;
     uint32_t otherVideoStreams = 0U;
-    for (const StreamEntry& s : domain.streams()) {
+    for (const ManagedStream& ms : domain.managedStreams()) {
+        const StreamEntry& s = ms.entry;
         if (s.hasVideo) {
             ++videoStreams;
             if (caller == 0U || s.ownerDevice != caller) { ++otherVideoStreams; }
         }
     }
-    view.activeStreamCount = static_cast<uint32_t>(domain.streams().size());
-    view.activeViewerCount = static_cast<uint32_t>(domain.streams().size());
+    view.activeStreamCount = static_cast<uint32_t>(domain.managedStreams().size());
+    view.activeViewerCount = static_cast<uint32_t>(domain.managedStreams().size());
     view.activeVideoStreams = videoStreams;
     view.otherActiveVideoStreams = otherVideoStreams;
-    view.canJoinActiveStream = videoStreams > 0U && domain.streams().size() < MAX_ACTIVE_STREAMS;
+    view.canJoinActiveStream =
+        videoStreams > 0U && domain.managedStreams().size() < MAX_ACTIVE_STREAMS;
 
     StreamRegistrySnapshot& snap = view.snapshot;
     snap.epoch = domain.currentEpoch();
@@ -100,7 +103,8 @@ DomainMultiStreamView buildMultiStreamProjection(const ScreenDomain& domain, Dev
         snap.displays.push_back(std::move(d));
     }
 
-    for (const StreamEntry& s : domain.streams()) {
+    for (const ManagedStream& ms : domain.managedStreams()) {
+        const StreamEntry& s = ms.entry;
         const bool isAdminRoster = (includePeerStreamsForAdmin && callerRole == DeviceRole::Admin);
         if (isAdminRoster || (caller != 0U && s.ownerDevice == caller)) {
             snap.streams.push_back(s);

@@ -11,7 +11,7 @@
 #endif
 
 #include "adapters/screen/desktop_only.h"
-#include "adapters/screen/gf_kernel.h"
+#include "core/screen/gf_kernel.h"
 #include "adapters/screen/synthetic_picture.h"
 #include "adapters/screen/synthetic_sound.h"
 #include "app/screen_service.h"

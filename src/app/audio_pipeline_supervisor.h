@@ -13,7 +13,7 @@
 
 namespace satellite::screen {
 
-class ScreenService;
+class IAudioSupervisorHost;
 
 class AudioPipelineSupervisor {
   public:
@@ -21,10 +21,10 @@ class AudioPipelineSupervisor {
     AudioPipelineSupervisor(const AudioPipelineSupervisor&) = delete;
     AudioPipelineSupervisor& operator=(const AudioPipelineSupervisor&) = delete;
 
-    void converge(ScreenService& svc);
-    void detach(ScreenService& svc);
-    void removeSubscriber(ScreenService& svc, uint32_t streamId);
-    void watch(ScreenService& svc);
+    void converge(IAudioSupervisorHost& host);
+    void detach(IAudioSupervisorHost& host);
+    void removeSubscriber(IAudioSupervisorHost& host, uint32_t streamId);
+    void watch(IAudioSupervisorHost& host);
 
     bool portStarted() const noexcept { return audioPortStarted_; }
     uint32_t primaryStream() const noexcept { return soundStream_; }

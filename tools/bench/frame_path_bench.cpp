@@ -401,33 +401,35 @@ ParsedOptions parseOptions(int argc, char** argv) {
 }
 
 void printUsage(std::FILE* out) {
-    satellite::io::written(out, std::fputs("usage: bench_frame_path [options]\n"
-               "  --secs <s>        seconds per run (default 3)\n"
-               "  --reps <n>        interleaved repetitions, the median rep is reported "
-               "(default 3)\n"
-               "  --rate-a <hz>     dish A rate in S2-S9 (default 8000)\n"
-               "  --rate-b <hz>     dish B rate (default 75)\n"
-               "  --motion-hz <hz>  dish A motion rate in S5, S7, S8 and S9 (default 500)\n"
-               "  --mic-hz <hz>     dish A mic audio rate in S6 (default 50)\n"
-               "  --backend <name>  mock, or vigem for the real ViGEmAdapter over a fake driver "
-               "layer (default mock)\n"
-               "  --submit-us <us>  spin time of a submit: the mock's submitReport and "
-               "submitMotion, or the fake driver's submit calls (default 15)\n"
-               "  --plug-ms <ms>    sleep time of the mock pluginDevice or the fake driver's "
-               "plug (default 200)\n"
-               "  --rx-cpu <n>      CPU of the receiver thread (default: the first CPU from 2 "
-               "up)\n"
-               "  --pace <name>     hybrid (default: every producer but the measured dish's "
-               "sleeps on a timer to 800 us before its deadline, then spins) or spin (every "
-               "producer spins, as the 2.1.8 bench did)\n"
-               "  --csv <path>      also write the table as CSV\n"
-               "  --json <path>     also write the table, and in a lock-stats build the lock "
-               "figures, as JSON\n"
-               "  --smoke           every scenario once for 0.2 s on both backends, no warm-up "
-               "pass, and a check that every producer sent each frame at or after its deadline "
-               "and its median frame across the run within 1 ms of it\n"
-               "  --verbose         print the service's log lines to stderr\n",
-               out));
+    satellite::io::written(
+        out, std::fputs(
+                 "usage: bench_frame_path [options]\n"
+                 "  --secs <s>        seconds per run (default 3)\n"
+                 "  --reps <n>        interleaved repetitions, the median rep is reported "
+                 "(default 3)\n"
+                 "  --rate-a <hz>     dish A rate in S2-S9 (default 8000)\n"
+                 "  --rate-b <hz>     dish B rate (default 75)\n"
+                 "  --motion-hz <hz>  dish A motion rate in S5, S7, S8 and S9 (default 500)\n"
+                 "  --mic-hz <hz>     dish A mic audio rate in S6 (default 50)\n"
+                 "  --backend <name>  mock, or vigem for the real ViGEmAdapter over a fake driver "
+                 "layer (default mock)\n"
+                 "  --submit-us <us>  spin time of a submit: the mock's submitReport and "
+                 "submitMotion, or the fake driver's submit calls (default 15)\n"
+                 "  --plug-ms <ms>    sleep time of the mock pluginDevice or the fake driver's "
+                 "plug (default 200)\n"
+                 "  --rx-cpu <n>      CPU of the receiver thread (default: the first CPU from 2 "
+                 "up)\n"
+                 "  --pace <name>     hybrid (default: every producer but the measured dish's "
+                 "sleeps on a timer to 800 us before its deadline, then spins) or spin (every "
+                 "producer spins, as the 2.1.8 bench did)\n"
+                 "  --csv <path>      also write the table as CSV\n"
+                 "  --json <path>     also write the table, and in a lock-stats build the lock "
+                 "figures, as JSON\n"
+                 "  --smoke           every scenario once for 0.2 s on both backends, no warm-up "
+                 "pass, and a check that every producer sent each frame at or after its deadline "
+                 "and its median frame across the run within 1 ms of it\n"
+                 "  --verbose         print the service's log lines to stderr\n",
+                 out));
 }
 
 class BenchGamepad : public IGamepadPort {
@@ -572,7 +574,8 @@ class BenchLog : public ILogPort {
     void logMsg(LogLevel level, const std::string& source, const std::string& message) override {
         ::logMsg(level, source, message);
         if (!verbose_) return;
-        satellite::io::stderrWritten(std::fprintf(stderr, "[%s] %s\n", source.c_str(), message.c_str()));
+        satellite::io::stderrWritten(
+            std::fprintf(stderr, "[%s] %s\n", source.c_str(), message.c_str()));
     }
 
   private:
@@ -788,8 +791,8 @@ bool allApplied(const SessionUpsertResult& result) {
 SessionUpsertResult upsertDish(SessionService& service, const DishRun& dish,
                                const std::vector<ControllerDescriptor>& descriptors) {
     const DishSpec& spec = dish.spec;
-    return service.upsertSession(spec.deviceId, spec.deviceName, spec.clientIp,
-                                 spec.pairingKey, descriptors, false);
+    return service.upsertSession(spec.deviceId, spec.deviceName, spec.clientIp, spec.pairingKey,
+                                 descriptors, false);
 }
 
 void publishSession(DishRun& dish, const SessionUpsertResult& result) {
@@ -1438,7 +1441,7 @@ std::string fixed(double value, int decimals) {
     std::array<char, 64> text{};
     const int written = std::snprintf(text.data(), text.size(), "%.*f", decimals, value);
     return satellite::io::formatted(written, text.data(), text.size()) ? std::string(text.data())
-                                                                        : std::string();
+                                                                       : std::string();
 }
 
 std::string describe(const std::string& dish, const std::string& what, uint64_t count) {
@@ -1661,7 +1664,8 @@ class ScenarioRun {
         service_.setAudioPolicy(audioPolicyFromConfig);
         // The identity save must start from no file; a stale one is reported, since the
         // scenario then measures an overwrite instead.
-        if (scenario.withIdentitySave && std::remove(configPath().c_str()) != 0 && errno != ENOENT) {
+        if (scenario.withIdentitySave && std::remove(configPath().c_str()) != 0 &&
+            errno != ENOENT) {
             satellite::io::stderrWritten(std::fprintf(
                 stderr, "warning: could not remove %s before the run\n", configPath().c_str()));
         }
@@ -2343,18 +2347,35 @@ int runBench(int argc, char** argv) {
         satellite::io::stderrWritten(std::fprintf(stderr, "sodium_init failed\n"));
         return 1;
     }
+    struct NetGuard {
+        bool ok = netInit();
+        ~NetGuard() {
+            if (ok) { netShutdown(); }
+        }
+        NetGuard() = default;
+        NetGuard(const NetGuard&) = delete;
+        NetGuard& operator=(const NetGuard&) = delete;
+    };
+    const NetGuard netGuard;
+    if (!netGuard.ok) {
+        satellite::io::stderrWritten(std::fprintf(stderr, "netInit failed\n"));
+        return 1;
+    }
     const ConfigSandbox sandbox;
     if (!sandbox.ready()) {
-        satellite::io::stderrWritten(std::fprintf(stderr, "could not point SATELLITE_CONFIG_DIR at a temporary directory\n"));
+        satellite::io::stderrWritten(std::fprintf(
+            stderr, "could not point SATELLITE_CONFIG_DIR at a temporary directory\n"));
         return 1;
     }
     const BenchFileLog fileLog;
     if (!fileLog.ready()) {
-        satellite::io::stderrWritten(std::fprintf(stderr, "could not start the log writer in a temporary directory\n"));
+        satellite::io::stderrWritten(
+            std::fprintf(stderr, "could not start the log writer in a temporary directory\n"));
         return 1;
     }
     if (micPackets().empty()) {
-        satellite::io::stderrWritten(std::fprintf(stderr, "could not encode the mic audio packets\n"));
+        satellite::io::stderrWritten(
+            std::fprintf(stderr, "could not encode the mic audio packets\n"));
         return 1;
     }
 
@@ -2377,12 +2398,14 @@ int runBench(int argc, char** argv) {
 
     if (!options.jsonPath.empty() &&
         !writeJson(options.jsonPath, options, rxCpu, rows, measured.reps, locks)) {
-        satellite::io::stderrWritten(std::fprintf(stderr, "could not write %s\n", options.jsonPath.c_str()));
+        satellite::io::stderrWritten(
+            std::fprintf(stderr, "could not write %s\n", options.jsonPath.c_str()));
         return 1;
     }
 
     if (!options.csvPath.empty() && !writeCsv(options.csvPath, rows)) {
-        satellite::io::stderrWritten(std::fprintf(stderr, "could not write %s\n", options.csvPath.c_str()));
+        satellite::io::stderrWritten(
+            std::fprintf(stderr, "could not write %s\n", options.csvPath.c_str()));
         return 1;
     }
     return healthy ? 0 : 1;

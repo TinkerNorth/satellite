@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include "core/crash_reporting.h"
+
+#include <string>
+
 class PinRotation;
 class SessionService;
 class UpdateService;
@@ -9,7 +13,7 @@ class ControllerDbService;
 class IGameStreamHostPort;
 } // namespace satellite
 namespace satellite::screen {
-class ScreenService;
+class IScreenServiceApi;
 }
 
 // What the HTTP surfaces serve, given when the routes are registered and fixed
@@ -23,7 +27,7 @@ struct RouteServices {
     // Null until it is loaded; production loads it before either server starts.
     satellite::ControllerDbService* controllerDb = nullptr;
     // Null where nothing can show the screen; its client routes then refuse everyone.
-    satellite::screen::ScreenService* screen = nullptr;
+    satellite::screen::IScreenServiceApi* screen = nullptr;
     // Opens the system's own page where recording the screen and the sound is permitted.
     // Null where the system asks for no such permission; the route then answers 503.
     void (*openScreenPermission)() = nullptr;
@@ -33,4 +37,6 @@ struct RouteServices {
     // used to bind QR pairing URIs and SPAKE2+ channel bindings without forcing
     // route-unit tests to link OpenSSL TLS server state.
     std::string (*certFingerprint)() = nullptr;
+    // Optional crash-reporting control hooks wired by the composition root.
+    satellite::crash::CrashControl crash{};
 };
