@@ -79,57 +79,39 @@ const BackendDescriptor kBackends[] = {
      kMacHidSupport, std::size(kMacHidSupport)},
 };
 
-void appendNullable(std::string& json, const char* value) {
-    if (value == nullptr || *value == '\0') {
-        json += "null";
-        return;
-    }
-    json += '\"';
-    json += value;
-    json += '\"';
+JsonOut nullableStr(const char* value) {
+    if (value == nullptr || *value == '\0') return nullptr;
+    return value;
 }
 
-void appendExtButtons(std::string& json, uint32_t bits) {
-    json += '[';
-    bool first = true;
+JsonOut extButtonsJson(uint32_t bits) {
+    JsonOut out = JsonOut::array();
     for (const auto& button : EXT_BUTTON_NAMES) {
-        if ((bits & button.bit) == 0) continue;
-        if (!first) json += ',';
-        first = false;
-        json += '\"';
-        json += button.name;
-        json += '\"';
+        if ((bits & button.bit) != 0) out.push_back(button.name);
     }
-    json += ']';
+    return out;
 }
 
-void appendSubmitLatency(std::string& json, const SubmitPathFacts& f) {
+JsonOut submitLatencyJson(const SubmitPathFacts& f) {
     const LatencyCost cost = estimateCost(f);
     const LatencyTier tier = tierForScore(cost.score);
 
-    json += "{\"tier\":\"";
-    json += latencyTierName(tier);
-    json += "\",\"rank\":";
-    json += std::to_string(latencyTierRank(tier));
-    json += ",\"score\":";
-    json += std::to_string(cost.score);
-    json += ",\"nominalUs\":";
-    json += std::to_string(cost.nominalUs);
-    json += ",\"tailUs\":";
-    json += std::to_string(cost.tailUs);
-    json += ",\"submitPath\":\"";
-    json += submitPathName(f);
-    json += "\",\"facts\":{\"kernelCrossings\":";
-    json += std::to_string(f.kernelCrossings);
-    json += ",\"threadWakeups\":";
-    json += std::to_string(f.threadWakeups);
-    json += ",\"brokerHops\":";
-    json += std::to_string(f.brokerHops);
-    json += ",\"managedRuntime\":";
-    json += f.managedRuntime ? "true" : "false";
-    json += ",\"pollIntervalUs\":";
-    json += std::to_string(f.pollIntervalUs);
-    json += "}}";
+    JsonOut facts;
+    facts["kernelCrossings"] = f.kernelCrossings;
+    facts["threadWakeups"] = f.threadWakeups;
+    facts["brokerHops"] = f.brokerHops;
+    facts["managedRuntime"] = f.managedRuntime;
+    facts["pollIntervalUs"] = f.pollIntervalUs;
+
+    JsonOut out;
+    out["tier"] = latencyTierName(tier);
+    out["rank"] = latencyTierRank(tier);
+    out["score"] = cost.score;
+    out["nominalUs"] = cost.nominalUs;
+    out["tailUs"] = cost.tailUs;
+    out["submitPath"] = submitPathName(f);
+    out["facts"] = std::move(facts);
+    return out;
 }
 
 } // namespace
@@ -157,87 +139,61 @@ bool backendCanCarryAudio(const BackendDescriptor& d) {
     return false;
 }
 
-std::string buildBackendsJson(const std::vector<BackendRuntimeStatus>& statuses,
-                              bool controllerAudio) {
-    std::string json = "[";
-    bool first = true;
+JsonOut buildBackendsJsonObj(const std::vector<BackendRuntimeStatus>& statuses,
+                             bool controllerAudio) {
+    JsonOut arr = JsonOut::array();
     for (const auto& st : statuses) {
         const BackendDescriptor* d = backendDescriptorById(st.id);
         if (d == nullptr) continue; // unknown id: nothing to advertise
-        if (!first) json += ',';
-        first = false;
 
-        json += "{\"id\":\"";
-        json += d->id;
-        json += "\",\"vendor\":\"";
-        json += d->vendor;
-        json += "\",\"displayName\":\"";
-        json += d->displayName;
-        json += "\",\"kernelMode\":";
-        json += d->kernelMode ? "true" : "false";
-        json += ",\"audio\":";
-        json += (controllerAudio && backendCanCarryAudio(*d)) ? "true" : "false";
-        json += ",\"available\":";
-        json += st.available ? "true" : "false";
-        json += ",\"errorCode\":";
-        appendNullable(json, st.errorCode.c_str());
-        json += ",\"lifecycle\":\"";
-        json += d->lifecycle;
-        json += "\",\"eolDate\":";
-        appendNullable(json, d->eolDate);
-        json += ",\"driverVersion\":";
-        appendNullable(json, st.driverVersion.c_str());
-        json += ",\"bundledVersion\":";
-        appendNullable(json, st.bundledVersion.c_str());
-        json += ",\"versionState\":\"";
-        json += driverVersionState(st.driverVersion, st.bundledVersion);
-        json += "\",\"restartPending\":";
-        json += st.restartPending ? "true" : "false";
-        json += ",\"runningDriverVersion\":";
-        appendNullable(json, st.runningDriverVersion.c_str());
-        json += ",\"upgradeRequired\":";
-        json += st.upgradeRequired ? "true" : "false";
-        json += ",\"controllers\":[";
+        JsonOut item;
+        item["id"] = d->id;
+        item["vendor"] = d->vendor;
+        item["displayName"] = d->displayName;
+        item["kernelMode"] = d->kernelMode;
+        item["audio"] = controllerAudio && backendCanCarryAudio(*d);
+        item["available"] = st.available;
+        item["errorCode"] = nullableStr(st.errorCode.c_str());
+        item["lifecycle"] = d->lifecycle;
+        item["eolDate"] = nullableStr(d->eolDate);
+        item["driverVersion"] = nullableStr(st.driverVersion.c_str());
+        item["bundledVersion"] = nullableStr(st.bundledVersion.c_str());
+        item["versionState"] = driverVersionState(st.driverVersion, st.bundledVersion);
+        item["restartPending"] = st.restartPending;
+        item["runningDriverVersion"] = nullableStr(st.runningDriverVersion.c_str());
+        item["upgradeRequired"] = st.upgradeRequired;
+
+        JsonOut ctrls = JsonOut::array();
         for (size_t i = 0; i < d->supportCount; ++i) {
-            if (i != 0) json += ',';
             const BackendControllerSupport& cs = d->support[i];
             const LatencyTier tier = tierForScore(estimateCost(cs.facts).score);
-            json += "{\"type\":";
-            json += std::to_string(cs.controllerType);
-            json += ",\"name\":\"";
-            json += controllerTypeName(cs.controllerType);
-            json += "\",\"latency\":\"";
-            json += latencyTierName(tier);
-            json += "\",\"latencyRank\":";
-            json += std::to_string(latencyTierRank(tier));
-            json += ",\"motion\":";
-            json += cs.motion ? "true" : "false";
-            json += ",\"touchpad\":";
-            json += cs.touchpad ? "true" : "false";
-            json += ",\"lightbar\":";
-            json += cs.lightbar ? "true" : "false";
-            json += ",\"triggerEffects\":";
-            json += cs.triggerEffects ? "true" : "false";
-            json += ",\"playerLeds\":";
-            json += cs.playerLeds ? "true" : "false";
-            json += ",\"mic\":";
-            json += cs.mic ? "true" : "false";
-            json += ",\"speaker\":";
-            json += cs.speaker ? "true" : "false";
-            json += ",\"hapticAudio\":";
-            json += cs.hapticAudio ? "true" : "false";
-            json += ",\"extendedButtons\":";
-            appendExtButtons(json, cs.extButtons);
-            json += ",\"motionRequires\":";
-            appendNullable(json, cs.motionRequires);
-            json += ",\"submitLatency\":";
-            appendSubmitLatency(json, cs.facts);
-            json += '}';
+            JsonOut c;
+            c["type"] = cs.controllerType;
+            c["name"] = controllerTypeName(cs.controllerType);
+            c["latency"] = latencyTierName(tier);
+            c["latencyRank"] = latencyTierRank(tier);
+            c["motion"] = cs.motion;
+            c["touchpad"] = cs.touchpad;
+            c["lightbar"] = cs.lightbar;
+            c["triggerEffects"] = cs.triggerEffects;
+            c["playerLeds"] = cs.playerLeds;
+            c["mic"] = cs.mic;
+            c["speaker"] = cs.speaker;
+            c["hapticAudio"] = cs.hapticAudio;
+            c["extendedButtons"] = extButtonsJson(cs.extButtons);
+            c["motionRequires"] = nullableStr(cs.motionRequires);
+            c["submitLatency"] = submitLatencyJson(cs.facts);
+            ctrls.push_back(std::move(c));
         }
-        json += "]}";
+        item["controllers"] = std::move(ctrls);
+        arr.push_back(std::move(item));
     }
-    json += ']';
-    return json;
+    return arr;
+}
+
+std::string buildBackendsJson(const std::vector<BackendRuntimeStatus>& statuses,
+                              bool controllerAudio) {
+    return jsonDump(buildBackendsJsonObj(statuses, controllerAudio));
 }
 
 CatalogBackendTraits deriveCatalogTraits(const std::vector<BackendRuntimeStatus>& statuses) {

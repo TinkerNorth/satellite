@@ -138,9 +138,8 @@ std::string formatScaleString(uint32_t scaleMilli) {
 
 std::vector<JournalDisplayOutput> parseHyprlandMonitorsJson(std::string_view jsonText) {
     std::vector<JournalDisplayOutput> out;
-    const nlohmann::json parsed =
-        nlohmann::json::parse(jsonText, nullptr, /*allow_exceptions=*/false);
-    if (!parsed.is_array()) return out;
+    Json parsed;
+    if (!jsonParse(jsonText, parsed) || !parsed.is_array()) return out;
 
     for (const nlohmann::json& m : parsed) {
         if (!m.is_object()) continue;
@@ -172,9 +171,8 @@ std::vector<JournalDisplayOutput> parseHyprlandMonitorsJson(std::string_view jso
 
 std::vector<JournalDisplayOutput> parseSwayOutputsJson(std::string_view jsonText) {
     std::vector<JournalDisplayOutput> out;
-    const nlohmann::json parsed =
-        nlohmann::json::parse(jsonText, nullptr, /*allow_exceptions=*/false);
-    if (!parsed.is_array()) return out;
+    Json parsed;
+    if (!jsonParse(jsonText, parsed) || !parsed.is_array()) return out;
 
     for (const nlohmann::json& o : parsed) {
         if (!o.is_object()) continue;

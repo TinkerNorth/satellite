@@ -281,9 +281,8 @@ uint32_t waitForNodeIdSignal(const DbusPrivateConnection& bus, const char* iface
 
 std::set<std::string> extractSwayHeadlessNames(std::string_view jsonText) {
     std::set<std::string> names;
-    const nlohmann::json parsed =
-        nlohmann::json::parse(jsonText, nullptr, /*allow_exceptions=*/false);
-    if (!parsed.is_array()) return names;
+    Json parsed;
+    if (!jsonParse(jsonText, parsed) || !parsed.is_array()) return names;
     for (const nlohmann::json& entry : parsed) {
         if (!entry.is_object()) continue;
         const auto it = entry.find("name");

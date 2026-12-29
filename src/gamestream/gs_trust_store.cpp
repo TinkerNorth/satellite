@@ -302,11 +302,12 @@ bool GameStreamTrustStore::loadLocked() {
 
     const std::string text = readFileText(path);
     if (text.empty()) { return true; }
+    Json root;
+    if (!jsonParse(text, root) || !root.is_object() || !root.contains("clients") ||
+        !root["clients"].is_array()) {
+        return false;
+    }
     try {
-        const auto root = nlohmann::json::parse(text);
-        if (!root.is_object() || !root.contains("clients") || !root["clients"].is_array()) {
-            return false;
-        }
         std::vector<PairedClient> loaded;
         for (const auto& entry : root["clients"]) {
             if (!entry.is_object()) { continue; }

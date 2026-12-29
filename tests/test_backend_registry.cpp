@@ -850,6 +850,13 @@ static void test_buildBackendsJson_driver_version_fields() {
     EXPECT_EQ(m[0]["errorCode"].get<std::string>(), std::string("DRIVER_MISSING"));
     EXPECT(m[0]["runningDriverVersion"].is_null());
     EXPECT_EQ(m[0]["upgradeRequired"].get<bool>(), false);
+    TEST("buildBackendsJson: escapes quotes, backslashes, and control chars in runtime fields");
+    const std::string unsafeJson =
+        buildBackendsJson({{BACKEND_ID_HIDMAESTRO, false, "ERR\"\\\n\x01", "1.0\"beta"}}, true);
+    Json unsafeParsed;
+    EXPECT(jsonParse(unsafeJson, unsafeParsed));
+    EXPECT_EQ(unsafeParsed[0]["errorCode"].get<std::string>(), std::string("ERR\"\\\n\x01"));
+    EXPECT_EQ(unsafeParsed[0]["driverVersion"].get<std::string>(), std::string("1.0\"beta"));
 }
 
 int main() {

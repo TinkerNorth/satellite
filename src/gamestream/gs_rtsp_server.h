@@ -88,10 +88,12 @@ class RtspSessionHandler {
     // Handles an encrypted `rtspenc://` binary frame and returns the encrypted response frame.
     std::optional<std::vector<uint8_t>> handleEncryptedFrame(std::span<const uint8_t> frame);
 
+    static std::string
+    buildResponse(int code, std::string_view reason, int cseq,
+                  const std::vector<std::pair<std::string, std::string>>& headers,
+                  std::string_view body = {});
+
   private:
-    std::string buildResponse(int code, std::string_view reason, int cseq,
-                              const std::vector<std::pair<std::string, std::string>>& headers,
-                              std::string_view body = {}) const;
     std::string handleDescribe(const ParsedRtspRequest& req) const;
     std::string handleSetup(const ParsedRtspRequest& req) const;
     std::string handleAnnounce(const ParsedRtspRequest& req);

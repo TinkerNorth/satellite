@@ -530,7 +530,16 @@ bool roundTrip(HelperChannel& ch, const std::string& request, std::string& respo
 }
 
 std::string helloRequest() {
-    return "{\"op\":\"hello\",\"protocol\":" + std::to_string(HELPER_PROTOCOL_OFFERED) + "}";
+    JsonOut req;
+    req["op"] = "hello";
+    req["protocol"] = HELPER_PROTOCOL_OFFERED;
+    return jsonDump(req);
+}
+
+std::string shutdownRequest() {
+    JsonOut req;
+    req["op"] = "shutdown";
+    return jsonDump(req);
 }
 
 int32_t settledProtocol(const Json& hello) {
@@ -748,7 +757,7 @@ void HelperClient::connectBrokerAhead(std::shared_ptr<HelperChannel> recycled) {
         if (recycled->alive()) {
             const IoBudget budget = budgetFor(waitFor(HelperRequest::Deprovision), cancel_);
             std::string ignored;
-            if (writeLine(*recycled, "{\"op\":\"shutdown\"}", budget)) {
+            if (writeLine(*recycled, shutdownRequest(), budget)) {
                 readLine(*recycled, ignored, budget);
             }
         }
@@ -969,7 +978,7 @@ bool HelperClient::spawnHelper(HelperChannel& channel) {
 void HelperClient::stopLocked(bool sendShutdown) {
     if (channel_ != nullptr && sendShutdown) {
         std::string response;
-        requestLocked(HelperRequest::Shutdown, "{\"op\":\"shutdown\"}", response);
+        requestLocked(HelperRequest::Shutdown, shutdownRequest(), response);
         blockingRegion("helper.pipe");
         if (channel_ != nullptr && channel_->process != nullptr) {
             WaitForSingleObject(channel_->process, exitWaitMs_.load());

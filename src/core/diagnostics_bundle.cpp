@@ -424,9 +424,9 @@ JsonOut buildDiagnosticsBundle(const DiagnosticsInput& in) {
     JsonOut hosts = JsonOut::array();
     for (const DiagnosticsHost& h : in.hosts) hosts.push_back(hostJson(h));
     j["hosts"] = std::move(hosts);
-    j["debug"] = JsonOut::parse(redactForDiagnostics(in.debug).dump());
-    j["backends"] = JsonOut::parse(redactForDiagnostics(in.backends).dump());
-    j["config"] = JsonOut::parse(redactConfigForDiagnostics(in.config).dump());
+    j["debug"] = toJsonOut(redactForDiagnostics(in.debug));
+    j["backends"] = toJsonOut(redactForDiagnostics(in.backends));
+    j["config"] = toJsonOut(redactConfigForDiagnostics(in.config));
     j["log"] = logJson(in.log, in.aliases);
     return j;
 }

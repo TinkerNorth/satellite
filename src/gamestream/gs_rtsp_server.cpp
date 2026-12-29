@@ -12,11 +12,24 @@
 #include <cctype>
 #include <charconv>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <sstream>
 
 namespace satellite::gamestream {
 namespace {
+
+constexpr size_t MAX_RTSP_HEADER_BYTES = 16384U;
+constexpr size_t MAX_RTSP_CONTENT_BYTES = 65536U;
+
+std::string stripHeaderCrlf(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (c != '\r' && c != '\n') out.push_back(c);
+    }
+    return out;
+}
 
 bool iequals(std::string_view a, std::string_view b) noexcept {
     if (a.size() != b.size()) { return false; }
@@ -250,11 +263,17 @@ std::optional<ParsedRtspRequest> RtspSessionHandler::parseRequest(std::string_vi
         pos = nl + 1U;
         if (line.empty()) { break; }
         const size_t colon = line.find(':');
-        if (colon == std::string_view::npos) { continue; }
+        if (colon == std::string_view::npos) { return std::nullopt; }
         const std::string_view key = trimView(line.substr(0, colon));
+        if (key.empty()) { return std::nullopt; }
         const std::string_view val = trimView(line.substr(colon + 1U));
         if (iequals(key, "CSeq")) {
-            req.cseq = static_cast<int>(parseU32(val).value_or(0U));
+            const auto parsedCseq = parseU32(val);
+            if (!parsedCseq ||
+                *parsedCseq > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+                return std::nullopt;
+            }
+            req.cseq = static_cast<int>(*parsedCseq);
         } else {
             req.headers.emplace_back(std::string(key), std::string(val));
         }
@@ -361,11 +380,13 @@ bool RtspSessionHandler::parseAnnounceSdp(std::string_view sdp, RtspSessionParam
 std::string
 RtspSessionHandler::buildResponse(int code, std::string_view reason, int cseq,
                                   const std::vector<std::pair<std::string, std::string>>& headers,
-                                  std::string_view body) const {
+                                  std::string_view body) {
     std::ostringstream os;
-    os << "RTSP/1.0 " << code << " " << reason << "\r\n";
+    os << "RTSP/1.0 " << code << " " << stripHeaderCrlf(reason) << "\r\n";
     os << "CSeq: " << cseq << "\r\n";
-    for (const auto& [k, v] : headers) { os << k << ": " << v << "\r\n"; }
+    for (const auto& [k, v] : headers) {
+        os << stripHeaderCrlf(k) << ": " << stripHeaderCrlf(v) << "\r\n";
+    }
     if (!body.empty()) { os << "Content-length: " << body.size() << "\r\n"; }
     os << "\r\n";
     if (!body.empty()) { os << body; }
@@ -455,6 +476,13 @@ std::string RtspSessionHandler::handlePlay(const ParsedRtspRequest& req) {
 std::string RtspSessionHandler::handleRequest(std::string_view rawRequest) {
     const auto parsed = parseRequest(rawRequest);
     if (!parsed) { return buildResponse(400, "Bad Request", 0, {}); }
+    if (const auto cl = parsed->header("Content-length")) {
+        const auto len = parseU32(*cl);
+        if (!len) { return buildResponse(400, "Bad Request", parsed->cseq, {}); }
+        if (*len > MAX_RTSP_CONTENT_BYTES) {
+            return buildResponse(413, "Request Entity Too Large", parsed->cseq, {});
+        }
+    }
 
     if (parsed->method == "ANNOUNCE") { return handleAnnounce(*parsed); }
     if (parsed->method == "PLAY") { return handlePlay(*parsed); }
@@ -597,7 +625,7 @@ void GameStreamRtspServer::serveClient(intptr_t clientSock) {
     size_t headerEnd = std::string::npos;
     size_t contentLen = 0U;
 
-    while (buf.size() < 65536U) {
+    while (buf.size() < MAX_RTSP_HEADER_BYTES + MAX_RTSP_CONTENT_BYTES) {
         const int n = ::recv(sock, tmp.data(), static_cast<int>(tmp.size()), 0);
         if (n <= 0) { break; }
         buf.append(tmp.data(), static_cast<size_t>(n));
@@ -610,11 +638,37 @@ void GameStreamRtspServer::serveClient(intptr_t clientSock) {
             if (headerEnd != std::string::npos) {
                 const auto parsed =
                     RtspSessionHandler::parseRequest(std::string_view(buf.data(), headerEnd));
-                if (parsed) {
-                    if (const auto cl = parsed->header("Content-length")) {
-                        contentLen = parseU32(*cl).value_or(0U);
-                    }
+                if (!parsed) {
+                    const std::string reply =
+                        RtspSessionHandler::buildResponse(400, "Bad Request", 0, {});
+                    sendAll(sock, reinterpret_cast<const uint8_t*>(reply.data()), reply.size());
+                    closesocket(sock);
+                    return;
                 }
+                if (const auto cl = parsed->header("Content-length")) {
+                    const auto len = parseU32(*cl);
+                    if (!len) {
+                        const std::string reply =
+                            RtspSessionHandler::buildResponse(400, "Bad Request", parsed->cseq, {});
+                        sendAll(sock, reinterpret_cast<const uint8_t*>(reply.data()), reply.size());
+                        closesocket(sock);
+                        return;
+                    }
+                    if (*len > MAX_RTSP_CONTENT_BYTES) {
+                        const std::string reply = RtspSessionHandler::buildResponse(
+                            413, "Request Entity Too Large", parsed->cseq, {});
+                        sendAll(sock, reinterpret_cast<const uint8_t*>(reply.data()), reply.size());
+                        closesocket(sock);
+                        return;
+                    }
+                    contentLen = *len;
+                }
+            } else if (buf.size() >= MAX_RTSP_HEADER_BYTES) {
+                const std::string reply =
+                    RtspSessionHandler::buildResponse(413, "Request Entity Too Large", 0, {});
+                sendAll(sock, reinterpret_cast<const uint8_t*>(reply.data()), reply.size());
+                closesocket(sock);
+                return;
             }
         }
         if (headerEnd != std::string::npos && buf.size() >= headerEnd + contentLen) { break; }

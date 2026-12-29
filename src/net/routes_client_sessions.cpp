@@ -311,15 +311,13 @@ Json connectionCounters(SessionService& svc) {
     j["tx"] = satellite::txCountsJson(w.tx);
     j["audio"] = satellite::audioCountsJson(svc.audioCounts());
     j["rejected"] = std::move(rejected);
-    Json out;
-    satellite::jsonParse(jsonDump(j), out);
-    return out;
+    return satellite::toJson(j);
 }
 
 Json controllerAudioGrants(const SessionService& svc) {
-    Json caps;
-    satellite::jsonParse(buildCapabilitiesJson(svc.hostMediaSupport()), caps);
-    return jsonObject(caps, "controllerAudio");
+    const JsonOut caps = buildCapabilitiesJsonObj(svc.hostMediaSupport());
+    const auto it = caps.find("controllerAudio");
+    return (it != caps.end() && it->is_object()) ? satellite::toJson(*it) : Json::object();
 }
 
 void readOtherClients(const SessionService::ConnectionsSnapshot& snap,

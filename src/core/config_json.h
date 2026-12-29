@@ -10,7 +10,7 @@
 
 namespace satellite {
 
-inline std::string serializeConfig(const Config& cfg) {
+inline JsonOut serializeConfigObj(const Config& cfg) {
     JsonOut j;
     j["udpPort"] = cfg.udpPort;
     j["webPort"] = cfg.webPort;
@@ -73,7 +73,11 @@ inline std::string serializeConfig(const Config& cfg) {
         devices.push_back(std::move(o));
     }
     j["pairedDevices"] = std::move(devices);
-    return jsonDumpPretty(j) + "\n";
+    return j;
+}
+
+inline std::string serializeConfig(const Config& cfg) {
+    return jsonDumpPretty(serializeConfigObj(cfg)) + "\n";
 }
 
 // The paired-device list, appended to what `cfg` already holds. An entry

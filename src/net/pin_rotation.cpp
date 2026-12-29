@@ -376,12 +376,30 @@ std::string buildQrPairingUri(const std::string& hostIp, int port,
                               const std::string& qrSecretHex, const std::string& machineId,
                               const std::string& macAddress) {
     if (qrSecretHex.empty()) return {};
+    auto encodeParam = [](std::string_view value) {
+        static constexpr char HEX[] = "0123456789ABCDEF";
+        std::string out;
+        out.reserve(value.size());
+        for (unsigned char c : value) {
+            const bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                                    (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' ||
+                                    c == '~' || c == ':';
+            if (unreserved) {
+                out.push_back(static_cast<char>(c));
+            } else {
+                out.push_back('%');
+                out.push_back(HEX[c >> 4]);
+                out.push_back(HEX[c & 0x0FU]);
+            }
+        }
+        return out;
+    };
     std::string uri = "dish://pair?v=7";
-    if (!machineId.empty()) uri += "&mid=" + machineId;
-    uri += "&ip=" + hostIp + "&port=" + std::to_string(port);
-    if (!certFingerprintSha256.empty()) uri += "&fp=" + certFingerprintSha256;
-    uri += "&s=" + qrSecretHex;
-    if (!macAddress.empty()) uri += "&mac=" + macAddress;
+    if (!machineId.empty()) uri += "&mid=" + encodeParam(machineId);
+    uri += "&ip=" + encodeParam(hostIp) + "&port=" + std::to_string(port);
+    if (!certFingerprintSha256.empty()) uri += "&fp=" + encodeParam(certFingerprintSha256);
+    uri += "&s=" + encodeParam(qrSecretHex);
+    if (!macAddress.empty()) uri += "&mac=" + encodeParam(macAddress);
     return uri;
 }
 

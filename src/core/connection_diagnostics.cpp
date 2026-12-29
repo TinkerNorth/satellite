@@ -121,7 +121,7 @@ JsonOut controllerJson(const ConnectionController& c) {
     return j;
 }
 
-JsonOut redactedJson(const Json& doc) { return JsonOut::parse(redactForDiagnostics(doc).dump()); }
+JsonOut redactedJson(const Json& doc) { return toJsonOut(redactForDiagnostics(doc)); }
 
 JsonOut countersJson(const Json& counters) {
     JsonOut j = counters.is_object() ? redactedJson(counters) : JsonOut::object();

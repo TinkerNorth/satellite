@@ -6,6 +6,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <cmath>
+#include <string_view>
 
 namespace satellite {
 
@@ -31,6 +34,38 @@ struct LangTag {
     double q;
 };
 
+std::string_view trimOws(std::string_view s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
+    return s;
+}
+
+// Locale-independent RFC 9110 qvalue parser (0..1 with optional decimal digits).
+bool parseQValue(std::string_view raw, double& out) {
+    raw = trimOws(raw);
+    if (raw.empty()) return false;
+    const size_t dot = raw.find('.');
+    const std::string_view intPart = (dot == std::string_view::npos) ? raw : raw.substr(0, dot);
+    if (intPart.size() != 1 || (intPart[0] != '0' && intPart[0] != '1')) return false;
+    int whole = 0;
+    const auto [ip, iec] = std::from_chars(intPart.data(), intPart.data() + intPart.size(), whole);
+    if (iec != std::errc{} || ip != intPart.data() + intPart.size()) return false;
+    double val = static_cast<double>(whole);
+    if (dot != std::string_view::npos) {
+        const std::string_view fracPart = raw.substr(dot + 1);
+        double scale = 0.1;
+        for (char c : fracPart) {
+            if (c < '0' || c > '9') return false;
+            if (whole == 1 && c != '0') return false;
+            val += static_cast<double>(c - '0') * scale;
+            scale *= 0.1;
+        }
+    }
+    if (!std::isfinite(val) || val < 0.0 || val > 1.0) return false;
+    out = val;
+    return true;
+}
+
 } // namespace
 
 std::string resolveCatalogLocale(const std::string& acceptLanguage) {
@@ -41,21 +76,38 @@ std::string resolveCatalogLocale(const std::string& acceptLanguage) {
     size_t pos = 0;
     while (pos < acceptLanguage.size()) {
         size_t comma = acceptLanguage.find(',', pos);
-        std::string part = acceptLanguage.substr(pos, comma == std::string::npos ? std::string::npos
-                                                                                 : comma - pos);
+        const std::string_view part(acceptLanguage.data() + pos,
+                                    (comma == std::string::npos ? acceptLanguage.size() : comma) -
+                                        pos);
         pos = comma == std::string::npos ? acceptLanguage.size() : comma + 1;
 
         double q = 1.0;
+        bool excluded = false;
         size_t semi = part.find(';');
-        if (semi != std::string::npos) {
-            size_t qpos = part.find("q=", semi);
-            if (qpos != std::string::npos) q = strtod(part.c_str() + qpos + 2, nullptr);
-            part = part.substr(0, semi);
+        const std::string_view tagView =
+            trimOws(semi == std::string_view::npos ? part : part.substr(0, semi));
+        while (semi != std::string_view::npos) {
+            const size_t nextSemi = part.find(';', semi + 1);
+            const std::string_view param =
+                part.substr(semi + 1, nextSemi == std::string_view::npos ? std::string_view::npos
+                                                                         : nextSemi - semi - 1);
+            semi = nextSemi;
+            const size_t eq = param.find('=');
+            if (eq == std::string_view::npos) continue;
+            const std::string_view pname = trimOws(param.substr(0, eq));
+            if (pname.size() == 1 && (pname[0] == 'q' || pname[0] == 'Q')) {
+                double parsedQ = 0.0;
+                if (!parseQValue(param.substr(eq + 1), parsedQ)) {
+                    q = 0.0;
+                } else if (parsedQ == 0.0) {
+                    excluded = true;
+                } else {
+                    q = parsedQ;
+                }
+            }
         }
-        size_t b = part.find_first_not_of(" \t");
-        size_t e = part.find_last_not_of(" \t");
-        if (b == std::string::npos) continue;
-        tags.push_back({part.substr(b, e - b + 1), q});
+        if (excluded || tagView.empty()) continue;
+        tags.push_back({std::string(tagView), q});
     }
     std::stable_sort(tags.begin(), tags.end(),
                      [](const LangTag& a, const LangTag& b) { return a.q > b.q; });
@@ -426,9 +478,9 @@ JsonOut publicDisplayJson(const screen::DisplayDescriptor& display, size_t index
 
 } // namespace
 
-std::string buildHostBlockJson(const CatalogBackendTraits& traits, bool backendAvailable,
-                               bool allowMouseControl, const HostMediaSupport& media,
-                               bool allowScreen, const HostMediaCapabilities* mediaCaps) {
+JsonOut buildHostBlockJsonObj(const CatalogBackendTraits& traits, bool backendAvailable,
+                              bool allowMouseControl, const HostMediaSupport& media,
+                              bool allowScreen, const HostMediaCapabilities* mediaCaps) {
     // Pointer injection on platforms like Windows (SendInput) does not depend
     // on virtual gamepad bus availability; Linux uinput shares /dev/uinput.
     // macOS machid/none has mouseControlSupported == false.
@@ -528,7 +580,14 @@ std::string buildHostBlockJson(const CatalogBackendTraits& traits, bool backendA
         j["sound"]["strategies"] = std::move(soundStrategies);
         j["sound"]["periodMs"] = ac.periodMs;
     }
-    return jsonDump(j);
+    return j;
+}
+
+std::string buildHostBlockJson(const CatalogBackendTraits& traits, bool backendAvailable,
+                               bool allowMouseControl, const HostMediaSupport& media,
+                               bool allowScreen, const HostMediaCapabilities* mediaCaps) {
+    return jsonDump(buildHostBlockJsonObj(traits, backendAvailable, allowMouseControl, media,
+                                          allowScreen, mediaCaps));
 }
 
 } // namespace satellite
