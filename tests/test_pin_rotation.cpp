@@ -15,8 +15,11 @@
 
 #include <sodium.h>
 
+#include <algorithm>
+#include <array>
 #include <cstring>
 #include <iostream>
+#include <new>
 #include <string>
 
 #include "test_util.h"
@@ -311,6 +314,22 @@ static void testEachRotationOwnsItsState() {
     EXPECT(second.snapshot().state == PinState::PinActive);
 }
 
+static void testDestructionWipesAnOpenWindow() {
+    TEST("~PinRotation: the PIN of a window still open is wiped from the memory it leaves");
+    alignas(PinRotation) std::array<unsigned char, sizeof(PinRotation)> memory{};
+    auto* const pins = new (memory.data()) PinRotation;
+    // Without its first digit, which the string's own destructor may clear.
+    const std::string pin = pins->openWindow(6).currentPin.substr(1);
+    const auto holdsPin = [&memory, &pin] {
+        return std::search(memory.begin(), memory.end(), pin.begin(), pin.end()) != memory.end();
+    };
+    EXPECT(holdsPin());
+    // Called where the compiler cannot look inside, or it may take the memory for dead.
+    void (*volatile const destroy)(PinRotation*) = [](PinRotation* gone) { gone->~PinRotation(); };
+    destroy(pins);
+    EXPECT(!holdsPin());
+}
+
 int main() {
     return satellite::test::runMain("test_pin_rotation", []() -> int {
         std::cout << "Running PIN rotation / shared-crypto-helper tests...\n\n";
@@ -332,6 +351,7 @@ int main() {
         testVerifyPinConsumesAndFlashes();
         testPinRejectsWrongGuesses();
         testPinBurnsAfterMaxFails();
+        testDestructionWipesAnOpenWindow();
         return 0;
     });
 }

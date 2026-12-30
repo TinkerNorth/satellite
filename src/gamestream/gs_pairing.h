@@ -43,6 +43,8 @@ class GameStreamPairing {
     using ClockFn = std::function<std::chrono::steady_clock::time_point()>;
 
     explicit GameStreamPairing(GameStreamTrustStore& trustStore, ClockFn clockFn = {});
+    // Wipes what windows still open hold. No lock: an object being destroyed has no other user.
+    ~GameStreamPairing();
 
     // Opens a time-bounded operator PIN window (never always-live).
     bool openPinWindow(std::string pin, uint32_t ttlSec = 120);

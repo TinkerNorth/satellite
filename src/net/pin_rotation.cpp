@@ -124,6 +124,8 @@ std::string randomDigits(int n) {
     return out;
 }
 
+PinRotation::~PinRotation() { wipeSecretsLocked(); }
+
 void PinRotation::wipeSecretsLocked() noexcept {
     wipeString(current_);
     wipeString(qrSecret_);

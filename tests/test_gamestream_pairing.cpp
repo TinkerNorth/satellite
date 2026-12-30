@@ -4,10 +4,12 @@
 #include "gamestream/gs_trust_store.h"
 #include "test_util.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -125,6 +127,30 @@ PairReply runFivePhaseClient(GameStreamPairing& pairing, const TestClientCreds& 
 
     // Phase 5 (mTLS)
     return pairing.handlePairChallengeMtls(client.fp, client.uuid);
+}
+
+void testDestructionWipesOpenWindows() {
+    TEST("~GameStreamPairing: open windows' secrets are wiped from the memory it leaves");
+    GameStreamTrustStore store;
+    alignas(GameStreamPairing) std::array<unsigned char, sizeof(GameStreamPairing)> memory{};
+    auto* const pairing = new (memory.data()) GameStreamPairing(store);
+    EXPECT(pairing->openPinWindow("4821736") && pairing->openOtpWindow("9054127", "correct-horse"));
+    // Each without its first character, which the string's own destructor may clear.
+    const auto held = [&memory] {
+        int found = 0;
+        for (const std::string_view secret : {"821736", "054127", "orrect-horse"}) {
+            const auto at = std::search(memory.begin(), memory.end(), secret.begin(), secret.end());
+            found += at != memory.end() ? 1 : 0;
+        }
+        return found;
+    };
+    EXPECT_EQ(held(), 3);
+    // Called where the compiler cannot look inside, or it may take the memory for dead.
+    void (*volatile const destroy)(GameStreamPairing*) = [](GameStreamPairing* gone) {
+        gone->~GameStreamPairing();
+    };
+    destroy(pairing);
+    EXPECT_EQ(held(), 0);
 }
 
 } // namespace
@@ -303,6 +329,8 @@ int main() {
             }
             EXPECT_EQ(pairing.trackedBackoffIpCount(), size_t{64});
         }
+
+        testDestructionWipesOpenWindows();
 
         satellite::test::removeTestDir(tmpDir);
     });

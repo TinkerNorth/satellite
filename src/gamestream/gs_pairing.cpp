@@ -52,6 +52,8 @@ GameStreamPairing::GameStreamPairing(GameStreamTrustStore& trustStore, ClockFn c
     : trustStore_(trustStore),
       clockFn_(clockFn ? std::move(clockFn) : [] { return std::chrono::steady_clock::now(); }) {}
 
+GameStreamPairing::~GameStreamPairing() { wipeWindowsAndPendingLocked(); }
+
 std::chrono::steady_clock::time_point GameStreamPairing::now() const { return clockFn_(); }
 
 std::array<uint8_t, 16> GameStreamPairing::derivePairingKey(const std::array<uint8_t, 16>& salt,
