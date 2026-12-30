@@ -2,6 +2,7 @@
 #include "config.h"
 
 #include "net/atomic_file.h"
+#include "platform/windows/win_registry.h"
 #include "platform/windows/win_utf8.h"
 
 #include <cwchar>
@@ -91,25 +92,14 @@ void setAutoStart(bool enable) {
 }
 
 bool getAutoStart() {
-    DWORD size = 0;
-    if (RegGetValueW(HKEY_CURRENT_USER, kRunSubkeyW, kRunValueNameW, RRF_RT_REG_SZ, nullptr,
-                     nullptr, &size) != ERROR_SUCCESS ||
-        size < sizeof(wchar_t)) {
-        return false;
-    }
-    std::wstring buf(size / sizeof(wchar_t), L'\0');
-    if (RegGetValueW(HKEY_CURRENT_USER, kRunSubkeyW, kRunValueNameW, RRF_RT_REG_SZ, nullptr,
-                     buf.data(), &size) != ERROR_SUCCESS) {
-        return false;
-    }
-    while (!buf.empty() && buf.back() == L'\0') buf.pop_back();
-
+    const std::wstring entry =
+        satellite::win::registryString(HKEY_CURRENT_USER, kRunSubkeyW, kRunValueNameW);
     const std::wstring self = moduleFilePathW();
-    if (self.empty()) return !buf.empty();
+    if (self.empty()) return !entry.empty();
 
     // A value pointing at a different exe (stale/side-loaded) reads as disabled
     // so the UI doesn't lie. Case-insensitive per Windows path rules.
-    return _wcsicmp(stripQuotesW(buf).c_str(), self.c_str()) == 0;
+    return _wcsicmp(stripQuotesW(entry).c_str(), self.c_str()) == 0;
 }
 
 std::string getExeDir() {

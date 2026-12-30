@@ -2,6 +2,7 @@
 #include "app_lifecycle.h"
 #include "config.h"
 #include "core/checked_io.h"
+#include "platform/windows/win_registry.h"
 #include "platform/windows/win_utf8.h"
 
 #include "adapters/crash_adapter.h"
@@ -388,22 +389,6 @@ void applyRuntimeMitigations() {
     // coexist with unsigned in-process tooling.
 }
 
-static std::wstring readRunEntryW(HKEY key) {
-    DWORD size = 0;
-    if (RegGetValueW(key, nullptr, L"Satellite", RRF_RT_REG_SZ, nullptr, nullptr, &size) !=
-            ERROR_SUCCESS ||
-        size < sizeof(wchar_t)) {
-        return {};
-    }
-    std::wstring existing(size / sizeof(wchar_t), L'\0');
-    if (RegGetValueW(key, nullptr, L"Satellite", RRF_RT_REG_SZ, nullptr, existing.data(), &size) !=
-        ERROR_SUCCESS) {
-        return {};
-    }
-    while (!existing.empty() && existing.back() == L'\0') existing.pop_back();
-    return existing;
-}
-
 static std::wstring currentExePathW() {
     std::wstring buf(MAX_PATH, L'\0');
     for (;;) {
@@ -433,7 +418,7 @@ void reconcileAutoStart() {
         return;
     }
 
-    const std::wstring existingW = readRunEntryW(key);
+    const std::wstring existingW = satellite::win::registryString(key, nullptr, L"Satellite");
     const std::string existing = satellite::win::wideToUtf8(existingW);
     const std::string exe = satellite::win::wideToUtf8(exeW);
     const std::wstring existingPathW =

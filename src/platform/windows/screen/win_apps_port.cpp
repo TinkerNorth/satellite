@@ -7,6 +7,7 @@
 #include <fstream>
 
 #include "core/tracked_mutex.h"
+#include "platform/windows/win_registry.h"
 #include "platform/windows/win_utf8.h"
 
 #include <knownfolders.h>
@@ -76,20 +77,8 @@ bool directoryExists(const std::string& path) {
 }
 
 std::string readRegistryString(HKEY root, const wchar_t* subkey, const wchar_t* valueName) {
-    DWORD type = 0;
-    DWORD bytes = 0;
-    if (RegGetValueW(root, subkey, valueName, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, &type, nullptr,
-                     &bytes) != ERROR_SUCCESS ||
-        bytes < sizeof(wchar_t)) {
-        return {};
-    }
-    std::wstring buf(bytes / sizeof(wchar_t), L'\0');
-    if (RegGetValueW(root, subkey, valueName, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, &type,
-                     buf.data(), &bytes) != ERROR_SUCCESS) {
-        return {};
-    }
-    while (!buf.empty() && buf.back() == L'\0') buf.pop_back();
-    return wideToUtf8(buf);
+    return wideToUtf8(satellite::win::registryString(root, subkey, valueName,
+                                                     RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ));
 }
 
 std::string queryKnownFolder(REFKNOWNFOLDERID folderId) {

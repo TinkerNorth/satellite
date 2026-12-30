@@ -15,6 +15,7 @@
 #include "../src/platform/windows/update_toast.h"
 #include "../src/platform/windows/pointer_inject.h"
 #include "../src/platform/windows/app_lifecycle.h"
+#include "../src/platform/windows/win_registry.h"
 #include "../src/core/log_rotation.h"
 #include "../src/core/update_service.h"
 
@@ -279,6 +280,52 @@ static void testAutoStartIdempotent() {
     setAutoStart(true);
     setAutoStart(true);
     EXPECT_EQ(getAutoStart(), true);
+}
+
+static const wchar_t* const RUN_SUBKEY = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+// The Run entry as a writer that miscounts leaves it: the command, its end, and one byte more.
+static bool writeOddRunEntry(const std::wstring& command) {
+    std::vector<BYTE> bytes((command.size() + 1) * sizeof(wchar_t) + 1, BYTE{'Z'});
+    std::memcpy(bytes.data(), command.c_str(), bytes.size() - 1);
+    return RegSetKeyValueW(HKEY_CURRENT_USER, RUN_SUBKEY, L"Satellite", REG_SZ, bytes.data(),
+                           static_cast<DWORD>(bytes.size())) == ERROR_SUCCESS;
+}
+
+static void testAutoStartEntryOfAnOddByteCount() {
+    const ScratchUserRegistry user;
+    if (!user.ready) return;
+
+    TEST("getAutoStart: an entry with an odd byte behind its end is still this exe's");
+    wchar_t self[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    EXPECT(writeOddRunEntry(L"\"" + std::wstring(self) + L"\""));
+    EXPECT(getAutoStart());
+
+    TEST("reconcileAutoStart: another exe's entry with an odd byte behind its end is left alone");
+    wchar_t system[MAX_PATH] = {};
+    GetSystemDirectoryW(system, MAX_PATH);
+    const std::wstring other = L"\"" + std::wstring(system) + L"\\cmd.exe\"";
+    EXPECT(writeOddRunEntry(other));
+    Config cfg;
+    cfg.autoStart = true;
+    g_configStore = std::make_unique<ConfigStore>(cfg, nullptr);
+    lifecycle::reconcileAutoStart();
+    g_configStore.reset();
+    EXPECT(satellite::win::registryString(HKEY_CURRENT_USER, RUN_SUBKEY, L"Satellite") == other);
+}
+
+static void testRegistryStringThatExpandsToLess() {
+    const ScratchUserRegistry user;
+    if (!user.ready) return;
+    const wchar_t path[] = L"%SATELLITE_TEST_GAMES%\\game";
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"App", L"path", REG_EXPAND_SZ, path, sizeof(path));
+    SetEnvironmentVariableW(L"SATELLITE_TEST_GAMES", L"D:");
+
+    TEST("registryString: a value that expands to less than it was ends where the expansion does");
+    EXPECT(satellite::win::registryString(HKEY_CURRENT_USER, L"App", L"path",
+                                          RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ) == L"D:\\game");
+    SetEnvironmentVariableW(L"SATELLITE_TEST_GAMES", nullptr);
 }
 
 static void testGetExeDir() {
@@ -1001,6 +1048,8 @@ int main() {
         testAutoStartEnable();
         testAutoStartDisable();
         testAutoStartIdempotent();
+        testAutoStartEntryOfAnOddByteCount();
+        testRegistryStringThatExpandsToLess();
         testGetExeDir();
         testGetCurrentDate();
         testHexCodec();
