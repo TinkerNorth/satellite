@@ -8,9 +8,11 @@
 #include "../src/platform/posix/file_log.h"
 
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -51,6 +53,18 @@ int runBash(const std::string& script) {
 }
 
 } // namespace
+
+// A filesystem that takes nothing and names no error, as one in userspace can. It does name one
+// at the hundredth call, so that a writer that keeps asking comes to an end.
+static std::atomic<bool> writesTakeNothing{false};
+static std::atomic<int> writesAsked{0};
+
+extern "C" ssize_t write(int fd, const void* buf, size_t n) {
+    if (!writesTakeNothing) return syscall(SYS_write, fd, buf, n);
+    if (++writesAsked < 100) return 0;
+    errno = EIO;
+    return -1;
+}
 
 // Fixture teardown: a tmpdir that cannot be removed is a failed test, not a
 // stray directory nobody hears about.
@@ -224,6 +238,21 @@ static void testAtomicWriteFile() {
     EXPECT(!atomicWriteFile(path, "overwrite-via-link"));
     EXPECT_EQ(slurp(victim), std::string("untouched"));
     EXPECT(unlink(tmpPath.c_str()) == 0);
+}
+
+static void testAtomicWriteFileWhereNothingIsTaken() {
+    TempXdg tmp;
+    const std::string path = tmp.path + "/atomic_test.json";
+    EXPECT(atomicWriteFile(path, "kept"));
+
+    TEST("atomicWriteFile: a write() that takes nothing fails the save, and the old file stays");
+    writesTakeNothing = true;
+    const bool saved = atomicWriteFile(path, "lost");
+    writesTakeNothing = false;
+    EXPECT(!saved);
+    EXPECT_EQ(writesAsked.load(), 1);
+    EXPECT_EQ(slurp(path), std::string("kept"));
+    EXPECT(!fileExists(path + ".tmp"));
 }
 
 static void testConfigRoundTrip() {
@@ -927,6 +956,7 @@ int main() {
         testConfigPath();
         testConfigDirOverride();
         testAtomicWriteFile();
+        testAtomicWriteFileWhereNothingIsTaken();
         testNarrowPrivateFiles();
         testConfigRoundTrip();
         testDiscoveryBroadcastConfig();

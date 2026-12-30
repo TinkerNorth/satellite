@@ -98,8 +98,8 @@ bool atomicWriteFilePath(const std::filesystem::path& path, std::string_view byt
     size_t off = 0;
     while (off < bytes.size()) {
         const ssize_t n = ::write(fd, bytes.data() + off, bytes.size() - off);
-        if (n < 0) {
-            if (errno == EINTR) continue;
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
             ok = false;
             break;
         }
