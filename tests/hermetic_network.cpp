@@ -128,6 +128,20 @@ void mayListen(SOCKET socket, const sockaddr* at) {
     endRun("a test must not listen on " + named(at));
 }
 
+std::atomic<int> nextSendError{0};
+
+// Whether this call is the one that is to fail, which has the error then.
+bool isRefused() {
+    const int error = nextSendError.exchange(0);
+    if (error == 0) return false;
+#ifdef _WIN32
+    WSASetLastError(error);
+#else
+    errno = error;
+#endif
+    return true;
+}
+
 void mayLookUp(const char* name) {
     in6_addr literal{};
     if (name == nullptr || std::strcmp(name, "localhost") == 0 ||
@@ -138,6 +152,8 @@ void mayLookUp(const char* name) {
 }
 
 } // namespace
+
+void satellite::test::refuseNextSend(int error) noexcept { nextSendError = error; }
 
 #ifdef _WIN32
 
@@ -153,7 +169,7 @@ LPFN_WSASENDMSG realSendMsg = nullptr;
 int WSAAPI sendToHere(SOCKET from, const char* data, int size, int flags, const sockaddr* to,
                       int toSize) {
     mayTalk(from, to);
-    return realSendTo(from, data, size, flags, to, toSize);
+    return isRefused() ? SOCKET_ERROR : realSendTo(from, data, size, flags, to, toSize);
 }
 
 int WSAAPI connectHere(SOCKET from, const sockaddr* to, int toSize) {
@@ -197,7 +213,7 @@ INT WSAAPI lookUpHere(PCSTR name, PCSTR service, const ADDRINFOA* hints, PADDRIN
 INT WSAAPI sendMsgHere(SOCKET from, LPWSAMSG message, DWORD flags, LPDWORD sent,
                        LPWSAOVERLAPPED overlapped, LPWSAOVERLAPPED_COMPLETION_ROUTINE done) {
     mayTalk(from, message->name);
-    return realSendMsg(from, message, flags, sent, overlapped, done);
+    return isRefused() ? SOCKET_ERROR : realSendMsg(from, message, flags, sent, overlapped, done);
 }
 
 // WSASendMsg is no import: a program asks the socket for it.
@@ -278,12 +294,12 @@ extern "C" {
 ssize_t sendto(int fd, const void* buf, size_t n, int flags, const sockaddr* addr,
                socklen_t addr_len) {
     mayTalk(fd, addr);
-    return realSendTo(fd, buf, n, flags, addr, addr_len);
+    return isRefused() ? SOCKET_ERROR : realSendTo(fd, buf, n, flags, addr, addr_len);
 }
 
 ssize_t sendmsg(int fd, const msghdr* message, int flags) {
     mayTalk(fd, static_cast<const sockaddr*>(message->msg_name));
-    return realSendMsg(fd, message, flags);
+    return isRefused() ? SOCKET_ERROR : realSendMsg(fd, message, flags);
 }
 
 #ifdef __linux__
@@ -291,7 +307,7 @@ int sendmmsg(int fd, mmsghdr* vmessages, unsigned int vlen, int flags) {
     for (unsigned int i = 0; i < vlen; ++i) {
         mayTalk(fd, static_cast<const sockaddr*>(vmessages[i].msg_hdr.msg_name));
     }
-    return realSendMany(fd, vmessages, vlen, flags);
+    return isRefused() ? SOCKET_ERROR : realSendMany(fd, vmessages, vlen, flags);
 }
 #endif
 

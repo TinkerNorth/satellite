@@ -26,6 +26,9 @@ std::vector<std::string> refusals();
 // The mouse, key and touch events the program has injected so far. They went nowhere.
 uint64_t injectedInputs() noexcept;
 
+// The next call that sends a datagram, or a batch of them, gets this error of the system's instead.
+void refuseNextSend(int error) noexcept;
+
 #ifdef _WIN32
 
 // This program's own calls of a system function go to `standIn` from now on. Returns where they

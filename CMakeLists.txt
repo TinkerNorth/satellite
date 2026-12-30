@@ -1965,6 +1965,12 @@ else()
 endif()
 satellite_add_pure_test(test_win_apps_decision tests/test_win_apps_decision.cpp)
 satellite_add_pure_test(test_udp_send_batch tests/test_udp_send_batch.cpp)
+if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=") # which has the calls that these have refused
+    foreach(socket_test IN ITEMS test_net_compat test_udp_media_socket)
+        satellite_add_pure_test(${socket_test} tests/${socket_test}.cpp)
+        satellite_use_platform_headers(${socket_test})
+    endforeach()
+endif()
 
 # Portable session-crypto interop suite (net/session_crypto.cpp): the pinned
 # RFC 5869 HKDF vector, the HMAC-proof vector, and the AEAD direction/counter/
@@ -3096,9 +3102,6 @@ if(WIN32)
     add_test(NAME udp_receive COMMAND test_udp_receive)
     add_test(NAME udp_receive_legacy COMMAND test_udp_receive --legacy)
     set_tests_properties(udp_receive_legacy PROPERTIES SKIP_RETURN_CODE 77)
-
-    satellite_add_pure_test(test_win_udp_socket tests/test_win_udp_socket.cpp)
-    satellite_use_platform_headers(test_win_udp_socket)
 
     satellite_add_pure_test(test_win_screen_ports
         tests/test_win_screen_ports.cpp
