@@ -117,6 +117,7 @@ class OwnAccount {
 class OwnAccount {
   public:
     void take() {
+        owner_ = getpid();
         std::error_code error;
         std::string root = (fs::temp_directory_path(error) / "satellite-test-XXXXXX").string();
         require(mkdtemp(root.data()) != nullptr, "folder");
@@ -155,7 +156,7 @@ class OwnAccount {
     const std::string& home() const { return root_.native(); }
 
   private:
-    const pid_t owner_ = getpid();
+    pid_t owner_ = 0;
     fs::path root_;
 };
 

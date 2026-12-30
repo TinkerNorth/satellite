@@ -148,14 +148,14 @@ int64_t attempt(const std::string& what) {
 } // namespace
 
 int main(int argc, char** argv) {
-    const std::string forbidden = argc > 1 ? argv[1] : "";
-    return satellite::test::runMain("test_hermetic", [&forbidden] {
+    return satellite::test::runMain("test_hermetic", [argc, argv] {
         EXPECT(netInit());
         testTheAccount();
 #ifdef _WIN32
         testTheDesktop();
 #endif
-        if (forbidden.empty()) return;
+        if (argc < 2) return;
+        const std::string forbidden = argv[1];
         TEST("forbidden: " + forbidden);
         const int64_t answer = attempt(forbidden);
         EXPECT_TELLING(false, "it was let through: " << answer);
