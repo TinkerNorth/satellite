@@ -18,7 +18,8 @@
                                              vendored freshness: no build
         scripts/ci-local.ps1 -WithMsvc       also windows-msvc-ci.yml: the MSVC
                                              build, its tests, the installer and
-                                             its silent round-trip (elevated)
+                                             its silent round-trip (elevated, and
+                                             where no Satellite is installed)
         scripts/ci-local.ps1 -AllowMissing   downgrade a missing tool to a notice
 
     Without -AllowMissing a gate whose tool is absent FAILS rather than
