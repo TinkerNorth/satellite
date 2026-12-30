@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // See hermetic.h. A test program talks to this PC only, and hears this PC only, through ports the
-// system picked. A packet, a connection or a name lookup that would leave the PC ends the run and
-// names the test, and so does listening on another address, or on a port a real program may own,
-// Satellite's among them. The program's own calls come here: on Windows through its import table,
-// elsewhere because it has these names first.
+// system picked for it. A packet, a connection or a name lookup that would leave the PC ends the
+// run and names the test, and so does listening on another address or on any other port, and
+// talking to the Satellite that is installed here. The program's own calls come here: on Windows
+// through its import table, elsewhere because it has these names first.
 #include "before_static_objects.h"
+#include "core/types.h"
+#include "gamestream/gs_types.h"
 #include "hermetic.h"
 #include "net/net_compat.h"
 #include "test_watch.h"
@@ -25,8 +27,10 @@
 
 namespace {
 
-// Below the ranges Windows, Linux and macOS pick from.
-constexpr uint16_t FIRST_PICKED_PORT = 32768;
+namespace gs = satellite::gamestream;
+
+// The ports the system has picked for this program. A real program may own any other.
+std::array<std::atomic<bool>, 65536> picked{};
 
 std::string named(const sockaddr* at) {
     std::array<char, INET6_ADDRSTRLEN> text{};
@@ -53,7 +57,6 @@ bool staysHere(SOCKET from, const sockaddr* to) {
         const in6_addr& address = reinterpret_cast<const sockaddr_in6*>(to)->sin6_addr;
         return IN6_IS_ADDR_LOOPBACK(&address) != 0;
     }
-    if (to->sa_family != AF_INET) return true; // no network
     const uint32_t address = ntohl(reinterpret_cast<const sockaddr_in*>(to)->sin_addr.s_addr);
     if (!isGroup(address)) return isLoopback(address);
     in_addr by{}; // a group is reached through the interface the socket has named
@@ -63,17 +66,39 @@ bool staysHere(SOCKET from, const sockaddr* to) {
            isLoopback(ntohl(by.s_addr));
 }
 
-// No address: the socket is connected, and that was judged when it was.
-void mayTalk(SOCKET from, const sockaddr* to) {
-    if (to == nullptr || staysHere(from, to)) return;
-    endRun("a test must not reach " + named(to));
-}
-
 bool isNetwork(const sockaddr* at) { return at->sa_family == AF_INET || at->sa_family == AF_INET6; }
 
 // Both families keep it in the same place.
 uint16_t portOf(const sockaddr* at) {
     return ntohs(reinterpret_cast<const sockaddr_in*>(at)->sin_port);
+}
+
+// Where a Satellite listens, unless its owner has said otherwise.
+constexpr std::array SATELLITES = {
+    DEFAULT_UDP_PORT,
+    DEFAULT_WEB_PORT,
+    DEFAULT_DISC_PORT,
+    DEFAULT_SCREEN_PORT,
+    DEFAULT_CLIENT_PORT,
+#ifndef __linux__ // which picks ports from among these, so that a test's own peer may have one
+    int{gs::DEFAULT_HTTP_PORT},
+    int{gs::DEFAULT_HTTPS_PORT},
+    int{gs::DEFAULT_RTSP_PORT},
+    int{gs::DEFAULT_VIDEO_PORT},
+    int{gs::DEFAULT_CONTROL_PORT},
+    int{gs::DEFAULT_AUDIO_PORT},
+#endif
+};
+
+bool isASatellites(uint16_t port) {
+    return !picked[port] && std::ranges::find(SATELLITES, port) != SATELLITES.end();
+}
+
+// No address: the socket is connected, and that was judged when it was.
+void mayTalk(SOCKET from, const sockaddr* to) {
+    if (to == nullptr || !isNetwork(to)) return;
+    if (staysHere(from, to) && !isASatellites(portOf(to))) return;
+    endRun("a test must not reach " + named(to));
 }
 
 bool isEveryAddress(const sockaddr* at) {
@@ -84,8 +109,7 @@ bool isEveryAddress(const sockaddr* at) {
 }
 
 void mayListen(SOCKET socket, const sockaddr* at) {
-    const uint16_t port = portOf(at);
-    const bool isPicked = port == 0 || port >= FIRST_PICKED_PORT;
+    const bool isPicked = portOf(at) == 0 || picked[portOf(at)];
     if (isPicked && (isEveryAddress(at) || staysHere(socket, at))) return;
     endRun("a test must not listen on " + named(at));
 }
@@ -146,6 +170,7 @@ int WSAAPI bindHere(SOCKET socket, const sockaddr* at, int atSize) {
     const int error = WSAGetLastError();
     getsockname(socket, address, &atSize); // on a failure, still the port that was asked for
     alone[portOf(address)] = asked != FALSE;
+    if (failed == 0) picked[portOf(address)] = true;
     WSASetLastError(error);
     return failed;
 }
@@ -269,7 +294,14 @@ int bind(int fd, const sockaddr* addr, socklen_t len) {
         mayListen(fd, addr);
         if (!keepHere(fd, addr->sa_family)) endRun("a socket of this test cannot be kept here");
     }
-    return realBind(fd, addr, len);
+    const int failed = realBind(fd, addr, len);
+    sockaddr_storage at{};
+    socklen_t size = sizeof(at);
+    auto* const address = reinterpret_cast<sockaddr*>(&at);
+    if (failed == 0 && isNetwork(addr) && getsockname(fd, address, &size) == 0) {
+        picked[portOf(address)] = true;
+    }
+    return failed;
 }
 
 int getaddrinfo(const char* name, const char* service, const addrinfo* req, addrinfo** pai) {

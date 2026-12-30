@@ -2,6 +2,8 @@
 // hermetic.h from the inside: a test program is given nothing that belongs to the person who runs
 // it. Given a word, the program does one thing no test may do, which has to end the run; CTest
 // reads what the run says of it. None of them would do harm if it were let through.
+#include "core/types.h"
+#include "gamestream/gs_types.h"
 #include "hermetic.h"
 #include "net/net_compat.h"
 #include "test_env.h"
@@ -190,9 +192,9 @@ struct Bystander {
 const Bystander bystander;
 
 // More than a datagram holds, so no system would send it.
-int64_t send(const char* address) {
+int64_t send(const char* address, uint16_t port = 9) {
     const std::vector<char> tooMuch(70'000);
-    const sockaddr_in to = at(address, 9);
+    const sockaddr_in to = at(address, port);
     return sendto(datagrams(), tooMuch.data(), 70'000, 0, reinterpret_cast<const sockaddr*>(&to),
                   sizeof(to));
 }
@@ -202,11 +204,12 @@ int64_t attempt(const std::string& what) {
     if (what == "send") return send("192.0.2.1");
     if (what == "broadcast") return send("255.255.255.255");
     if (what == "multicast") return send("224.0.0.251");
+    if (what == "satellite") return send("127.0.0.1", DEFAULT_UDP_PORT);
     if (what == "connect") {
         return connect(datagrams(), reinterpret_cast<const sockaddr*>(&elsewhere),
                        sizeof(elsewhere));
     }
-    if (what == "listen") return listenOn("127.0.0.1", 1);
+    if (what == "listen") return listenOn("127.0.0.1", satellite::gamestream::DEFAULT_HTTP_PORT);
     if (what == "expose") return listenOn("192.0.2.1", 0); // no address of this PC
     if (what == "lookup") {
         addrinfo* found = nullptr;

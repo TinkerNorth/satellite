@@ -178,7 +178,6 @@ constexpr uint32_t MOTION_DELTA_US = 2000;
 constexpr uint8_t BATTERY_LEVEL = 80;
 constexpr uint8_t TOUCH_TRACKING_ID = 7;
 constexpr uint32_t TOUCH_MS_PER_FRAME = 8;
-constexpr uint16_t FIRST_PORT = 41000;
 constexpr uint32_t SENDER_IPV4 = 0x0100007fu;
 constexpr uint16_t GAMEPAD_DATA_MIN_LEN = 1 + INPUT_WIRE_PAYLOAD_BYTES_V1;
 constexpr double NANOS_PER_MICRO = 1000.0;
@@ -211,7 +210,7 @@ struct Credentials {
 
 class Dish {
   public:
-    Dish(std::string id, uint8_t seed, uint16_t port) : id_(std::move(id)), port_(port) {
+    Dish(std::string id, uint8_t seed) : id_(std::move(id)) {
         for (size_t i = 0; i < pairingKey_.size(); ++i) {
             pairingKey_[i] = static_cast<uint8_t>(seed + i);
         }
@@ -223,7 +222,7 @@ class Dish {
     const std::string& id() const { return id_; }
     std::string name() const { return "Lock law " + id_; }
     std::string ip() const { return "127.0.0.1"; }
-    uint16_t port() const { return port_; }
+    uint16_t port() const { return socket_.port(); }
     const CryptoKey& pairingKey() const { return pairingKey_; }
     std::string keyHex() const { return hexEncode(pairingKey_.data(), pairingKey_.size()); }
 
@@ -250,7 +249,7 @@ class Dish {
 
   private:
     const std::string id_;
-    const uint16_t port_;
+    const satellite::screen::test::TestSocket socket_;
     CryptoKey pairingKey_{};
     std::mutex mtx_;
     std::atomic<const Credentials*> current_{nullptr};
@@ -1006,13 +1005,13 @@ void expectTheRunReachedEverything(const std::string& phase, const LawRun& run, 
 }
 
 void runTheServiceOnTheMockBackend(LifecycleWatch& watch, WorkerCalls& calls) {
-    Dish a("dish-a", 0x10, FIRST_PORT);
-    Dish b("dish-b", 0x30, FIRST_PORT + 1);
-    Dish c("dish-c", 0x50, FIRST_PORT + 2);
-    Dish d("dish-d", 0x70, FIRST_PORT + 3);
-    Dish r("dish-r", 0x90, FIRST_PORT + 4);
-    Dish l("dish-l", 0x98, FIRST_PORT + 5);
-    Dish p("dish-p", 0xA8, FIRST_PORT + 6);
+    Dish a("dish-a", 0x10);
+    Dish b("dish-b", 0x30);
+    Dish c("dish-c", 0x50);
+    Dish d("dish-d", 0x70);
+    Dish r("dish-r", 0x90);
+    Dish l("dish-l", 0x98);
+    Dish p("dish-p", 0xA8);
     pairInConfig({&a, &b, &c, &r, &l, &p});
 
     LawBackend backend(watch, calls);
@@ -1525,12 +1524,12 @@ class CheckedProvisioner : public hm::IHidMaestroProvisioner {
 };
 
 void runTheServiceOnTheWindowsBackends(LifecycleWatch& watch) {
-    Dish w1("dish-w1", 0xA0, FIRST_PORT + 10);
-    Dish w2("dish-w2", 0xB0, FIRST_PORT + 11);
-    Dish w3("dish-w3", 0xC0, FIRST_PORT + 12);
-    Dish w4("dish-w4", 0xD0, FIRST_PORT + 13);
-    Dish wr("dish-wr", 0xE0, FIRST_PORT + 14);
-    Dish wl("dish-wl", 0xF0, FIRST_PORT + 15);
+    Dish w1("dish-w1", 0xA0);
+    Dish w2("dish-w2", 0xB0);
+    Dish w3("dish-w3", 0xC0);
+    Dish w4("dish-w4", 0xD0);
+    Dish wr("dish-wr", 0xE0);
+    Dish wl("dish-wl", 0xF0);
     pairInConfig({&w1, &w2, &w3, &w4, &wr, &wl});
 
     FakeHelper fake;
@@ -2203,7 +2202,6 @@ void runTheGameStream() {
     // Exercise the live GameStreamControlServer UDP loop on ThreadRole::GameStreamControl.
     const uint16_t ctrlPort = adapter.host().controlPort();
     EXPECT(ctrlPort != 0U);
-    netInit();
     const SOCKET cliSock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     EXPECT(cliSock != INVALID_SOCKET);
     if (cliSock != INVALID_SOCKET) {
@@ -2703,6 +2701,7 @@ int main() {
             std::cerr << "sodium_init failed\n";
             return 1;
         }
+        EXPECT(netInit());
         lockstats::reset();
         TEST("logger law: the log writer starts");
         EXPECT(logWriter().start(std::make_unique<DiscardingLogSink>()));
