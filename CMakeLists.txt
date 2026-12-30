@@ -1394,6 +1394,20 @@ if(WIN32)
     target_link_libraries(satellite_test_watch PUBLIC dbghelp)
 endif()
 
+# What keeps a test program to itself (tests/hermetic.h). The last lines of this file link it into
+# every one.
+add_library(satellite_test_hermetic OBJECT tests/hermetic_account.cpp)
+target_include_directories(satellite_test_hermetic PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+if(WIN32)
+    target_sources(satellite_test_hermetic PRIVATE tests/hermetic_desktop.cpp)
+    target_link_libraries(satellite_test_hermetic PUBLIC ws2_32)
+endif()
+# A sanitizer stands in for the same calls, to learn from them. What its lanes run, the others run
+# with this.
+if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
+    target_sources(satellite_test_hermetic PRIVATE tests/hermetic_network.cpp)
+endif()
+
 # Every first-party test compiles at the app's warning level on every lane:
 # -Wall -Wextra for GCC and clang (Linux and macOS included, not only MinGW),
 # /W4 for MSVC. Warnings-as-errors comes from the presets, as for the app. With MSVC it
@@ -1424,6 +1438,7 @@ function(satellite_measure_locks name)
     set_property(TARGET ${name} PROPERTY SATELLITE_MEASURES_LOCKS ON)
 endfunction()
 satellite_test_warnings(satellite_test_watch)
+satellite_test_warnings(satellite_test_hermetic)
 
 # The real Opus codec rides along (adapters/audio/opus_codec.cpp, from
 # satellite_test_shared): the audio suites decode actual encoder output through
@@ -1707,6 +1722,20 @@ elseif(WIN32)
         ws2_32
     )
 endif()
+
+satellite_add_pure_test(test_hermetic tests/test_hermetic.cpp)
+set(forbidden send broadcast multicast connect listen lookup)
+if(WIN32)
+    list(APPEND forbidden monitors pen sound)
+endif()
+if(CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
+    set(forbidden "")
+endif()
+foreach(what IN LISTS forbidden)
+    add_test(NAME hermetic_${what}_ends_the_run COMMAND test_hermetic ${what})
+    set_tests_properties(hermetic_${what}_ends_the_run PROPERTIES
+        PASS_REGULAR_EXPRESSION "FAIL .forbidden: ${what}. a test must not")
+endforeach()
 
 # Two tests that never end: the watch names the case and the function, and the exit code is
 # a failure. MinGW has no PDB, so there the stack is offsets and only the case is held.
@@ -3155,8 +3184,9 @@ if(SATELLITE_FUZZ)
             -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined)
         target_link_options(fuzz_receiver_dispatch PRIVATE
             -fsanitize=address,undefined)
-        target_link_libraries(fuzz_receiver_dispatch PRIVATE satellite_test_watch)
     endif()
+    # The standalone driver's main runs under the tests' watch, and what ends a run is there.
+    target_link_libraries(fuzz_receiver_dispatch PRIVATE satellite_test_watch)
 
     # Corpus regression rides ctest whenever the harness is configured:
     # libFuzzer's -runs=0 executes each seed exactly once; the standalone
@@ -3183,9 +3213,9 @@ if(SATELLITE_FUZZ)
             target_compile_definitions(${name} PRIVATE SATELLITE_FUZZ_STANDALONE)
             target_compile_options(${name} PRIVATE -fsanitize=address,undefined)
             target_link_options(${name} PRIVATE -fsanitize=address,undefined)
-            target_link_libraries(${name} PRIVATE satellite_test_watch)
             set(replay_once "")
         endif()
+        target_link_libraries(${name} PRIVATE satellite_test_watch)
         add_test(NAME ${name}_corpus COMMAND ${name} ${replay_once}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/media_corpus/${seeds})
     endfunction()
@@ -3377,8 +3407,7 @@ if(SATELLITE_FUZZ AND TARGET satellite)
         src/core/cast/sha1_hmac.cpp src/core/cast/sctp_codec.cpp)
     foreach(cast_fuzz IN ITEMS fuzz_cast_message fuzz_cast_auth fuzz_cast_records fuzz_cast_words
             fuzz_webrtc_sdp fuzz_stun_wire fuzz_rtcp_wire fuzz_srtp_unprotect fuzz_sctp_codec)
-        # The standalone driver's main runs under the tests' watch.
-        target_link_libraries(${cast_fuzz} PRIVATE satellite_test_watch OpenSSL::Crypto)
+        target_link_libraries(${cast_fuzz} PRIVATE OpenSSL::Crypto)
     endforeach()
     satellite_link_sodium(fuzz_cast_auth)
 endif()
@@ -3690,3 +3719,20 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME architecture_laws
         COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_architecture_laws.py)
 endif()
+
+# Every program made here keeps to itself (tests/hermetic.h), and a new one cannot forget to, but
+#   satellite                  is the product,
+#   screen_viewer              is a tool that plays what any Satellite sends,
+#   xinput_monitor             is a tool that reads the pads of the PC,
+#   bench_win_capture_latency  measures the PC's own screen, by hand,
+#   test_stuck_on_purpose      has none of the product in it, and is killed, which would leave its
+#                              folder behind.
+get_property(programs DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+list(REMOVE_ITEM programs satellite screen_viewer xinput_monitor bench_win_capture_latency
+    test_stuck_on_purpose)
+foreach(program IN LISTS programs)
+    get_target_property(kind ${program} TYPE)
+    if(kind STREQUAL "EXECUTABLE")
+        target_link_libraries(${program} PRIVATE satellite_test_hermetic)
+    endif()
+endforeach()

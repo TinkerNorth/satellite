@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// hermetic.h from the inside: a test program is given nothing that belongs to the person who runs
+// it. Given a word, the program does one thing no test may do, which has to end the run; CTest
+// reads what the run says of it. None of them would do harm if it were let through.
+#include "hermetic.h"
+#include "net/net_compat.h"
+#include "test_env.h"
+#include "test_util.h"
+
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#include <mmdeviceapi.h>
+#include <shlobj.h>
+#else
+#include <pwd.h>
+#endif
+
+namespace {
+
+namespace fs = std::filesystem;
+
+bool isOfThisRun(const fs::path& folder) {
+    return folder.string().find("satellite-test-") != std::string::npos && fs::is_directory(folder);
+}
+
+#ifdef _WIN32
+
+void testTheAccount() {
+    TEST("the registry is this program's own, and as empty as nobody's is");
+    const auto hasSoftware = [](HKEY user) {
+        HKEY software = nullptr;
+        const bool has = RegOpenKeyExW(user, L"Software", 0, KEY_READ, &software) == ERROR_SUCCESS;
+        RegCloseKey(software);
+        return has;
+    };
+    HKEY person = nullptr;
+    RegOpenCurrentUser(KEY_READ, &person);
+    EXPECT(hasSoftware(person));
+    EXPECT(!hasSoftware(HKEY_CURRENT_USER));
+    RegCloseKey(person);
+
+    TEST("so are the profile folders, by either of the ways Satellite finds them");
+    for (const wchar_t* variable : {L"LOCALAPPDATA", L"APPDATA", L"ProgramData"}) {
+        std::wstring folder(MAX_PATH, L'\0');
+        folder.resize(GetEnvironmentVariableW(variable, folder.data(), MAX_PATH));
+        EXPECT(isOfThisRun(folder));
+    }
+    for (const KNOWNFOLDERID& known :
+         {FOLDERID_LocalAppData, FOLDERID_RoamingAppData, FOLDERID_ProgramData}) {
+        PWSTR folder = nullptr;
+        SHGetKnownFolderPath(known, 0, nullptr, &folder);
+        EXPECT(folder != nullptr && isOfThisRun(folder));
+        CoTaskMemFree(folder);
+    }
+}
+
+void testTheDesktop() {
+    TEST("input is taken and goes nowhere"); // Windows itself refuses an event of no size
+    const uint64_t before = satellite::test::injectedInputs();
+    EXPECT_EQ(SendInput(1, nullptr, 0), 1U);
+    EXPECT_EQ(satellite::test::injectedInputs(), before + 1);
+
+    TEST("a name every program sees is this one's own");
+    const std::wstring name = L"Local\\SatelliteTestHermetic";
+    const HANDLE made = CreateMutexW(nullptr, FALSE, name.c_str());
+    const HANDLE found = OpenMutexW(SYNCHRONIZE, FALSE, name.c_str());
+    EXPECT(made != nullptr && found == nullptr);
+    CloseHandle(made);
+}
+
+#else
+
+void testTheAccount() {
+    TEST("home is this program's own, and nothing leads to the person's");
+    const passwd* const person = getpwuid(getuid());
+    const std::string home = satellite::test::environmentValue("HOME").value_or("");
+    EXPECT(isOfThisRun(home) && person != nullptr && home != person->pw_dir);
+    for (const char* variable : {"XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "DISPLAY",
+                                 "WAYLAND_DISPLAY", "SATELLITE_CONFIG_DIR"}) {
+        EXPECT(!satellite::test::environmentValue(variable));
+    }
+    EXPECT(isOfThisRun(satellite::test::environmentValue("XDG_RUNTIME_DIR").value_or("")));
+#ifdef __linux__
+    passwd entry{};
+    passwd* found = nullptr;
+    std::vector<char> room(4096);
+    EXPECT(getpwuid_r(getuid(), &entry, room.data(), room.size(), &found) == 0);
+    EXPECT(found != nullptr && home == found->pw_dir);
+#endif
+}
+
+#endif
+
+sockaddr_in at(const char* address, uint16_t port) {
+    sockaddr_in out{};
+    out.sin_family = AF_INET;
+    out.sin_port = htons(port);
+    inet_pton(AF_INET, address, &out.sin_addr);
+    return out;
+}
+
+SOCKET datagrams() { return socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP); }
+
+// More than a datagram holds, so no system would send it.
+int64_t send(const char* address) {
+    const std::vector<char> tooMuch(70'000);
+    const sockaddr_in to = at(address, 9);
+    return sendto(datagrams(), tooMuch.data(), 70'000, 0, reinterpret_cast<const sockaddr*>(&to),
+                  sizeof(to));
+}
+
+int64_t attempt(const std::string& what) {
+    const sockaddr_in elsewhere = at("192.0.2.1", 9);
+    const sockaddr_in notPicked = at("127.0.0.1", 1);
+    if (what == "send") return send("192.0.2.1");
+    if (what == "broadcast") return send("255.255.255.255");
+    if (what == "multicast") return send("224.0.0.251");
+    if (what == "connect") {
+        return connect(datagrams(), reinterpret_cast<const sockaddr*>(&elsewhere),
+                       sizeof(elsewhere));
+    }
+    if (what == "listen") {
+        return bind(datagrams(), reinterpret_cast<const sockaddr*>(&notPicked), sizeof(notPicked));
+    }
+    if (what == "lookup") {
+        addrinfo* found = nullptr;
+        return getaddrinfo("satellite.invalid", nullptr, nullptr, &found);
+    }
+#ifdef _WIN32
+    if (what == "monitors") return SetDisplayConfig(0, nullptr, 0, nullptr, 0);
+    if (what == "pen") { // found by name, as Satellite finds it
+        const HMODULE user32 = GetModuleHandleW(L"user32.dll");
+        return GetProcAddress(user32, "CreateSyntheticPointerDevice") != nullptr ? 1 : 0;
+    }
+    if (what == "sound") {
+        void* devices = nullptr;
+        return CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
+                                __uuidof(IMMDeviceEnumerator), &devices);
+    }
+#endif
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const std::string forbidden = argc > 1 ? argv[1] : "";
+    return satellite::test::runMain("test_hermetic", [&forbidden] {
+        EXPECT(netInit());
+        testTheAccount();
+#ifdef _WIN32
+        testTheDesktop();
+#endif
+        if (forbidden.empty()) return;
+        TEST("forbidden: " + forbidden);
+        const int64_t answer = attempt(forbidden);
+        EXPECT_TELLING(false, "it was let through: " << answer);
+    });
+}

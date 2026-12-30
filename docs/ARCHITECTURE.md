@@ -1416,8 +1416,11 @@ connects to an in-process helper on a real pipe from its background thread, as
 it does at startup, and adopts that connection at its first plug, behind
 `GamepadMux`; the helper speaks protocol 2, and one dish's watch block goes
 quiet, so the adapter gives that pad up and the maintenance tick unplugs it
-through the helper. The config lives in a temporary directory named by
-`SATELLITE_CONFIG_DIR`. On Windows a last run puts the real tray unit
+through the helper. The pointer's moves end at a stand-in for `SendInput`, and
+`WasapiSoundPort` captures from stand-in sound devices, whose virtual speakers
+it makes the default meanwhile (`tests/hermetic.h`,
+`tests/fake_sound_devices.h`). The config lives in a profile of the test's own.
+On Windows a last run puts the real tray unit
 on a thread with the Gui role, over a stand-in for the shell call that counts
 its callers by role, while a Background thread asks for tooltip refreshes and an
 Update thread raises balloons. A

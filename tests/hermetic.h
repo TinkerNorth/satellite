@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// A test program reaches nothing that belongs to the person who runs it. Before main,
+// hermetic_account.cpp gives it a registry and folders of its own, hermetic_desktop.cpp keeps
+// what it does to the mouse, the monitors and the sound devices from happening, and
+// hermetic_network.cpp ends a run that talks to another machine. CMakeLists.txt links them into
+// every program without being asked. A test that needs a stand-in more finds the means here.
+#pragma once
+
+#ifdef _WIN32
+#include <cstdint>
+
+namespace satellite::test {
+
+// This program's own calls of a system function go to `standIn` from now on. Returns where they
+// went until now, the system's own or an earlier stand-in; null when the program has none.
+void* replaceImport(const wchar_t* module, const char* function, void* standIn);
+
+template <typename Function>
+Function replaceImport(const wchar_t* module, const char* function, Function standIn) {
+    return reinterpret_cast<Function>(
+        replaceImport(module, function, reinterpret_cast<void*>(standIn)));
+}
+
+// The mouse, key and touch events the program has injected so far. They went nowhere.
+uint64_t injectedInputs() noexcept;
+
+} // namespace satellite::test
+#endif

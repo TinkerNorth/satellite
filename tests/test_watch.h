@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <exception>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -21,6 +22,19 @@ std::chrono::milliseconds parseStuckAfterMs(std::optional<std::string_view> valu
 // Which case runs now, and since when. Any thread, and no lock: the watch reads it while
 // the test goes on.
 void caseStarted(const std::string& name) noexcept;
+
+// Ends the run as a failure of the case it is in, before what comes next can happen. That way
+// out has no destructors, only what one of them left here to be done.
+[[noreturn]] void endRun(const char* why) noexcept;
+void beforeRunEnds(void (*tidy)()) noexcept;
+
+// For the initialiser of a global: does what no test may run without, or ends the run.
+template <typename Step> bool beforeMain(Step&& step) noexcept {
+    try {
+        step();
+    } catch (const std::exception& error) { endRun(error.what()); }
+    return true;
+}
 
 // While one lives, the thread that made it is watched. SATELLITE_TEST_STUCK_AFTER_MS sets
 // another time, for a build that a checker slows down; 0 is no watch. On Windows it also

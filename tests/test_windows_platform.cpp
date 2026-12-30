@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// The tests that save settings do it in a config directory and an HKCU of their
-// own, so a Satellite installed on the machine that runs them keeps its config
-// and its autostart entry.
+// The registry and the profile folders these tests write to are this program's own (hermetic.h).
 #include "../src/platform/windows/config.h"
 #include "../src/platform/windows/ui_access.h"
 #include "../src/platform/windows/install_defaults_registry.h"
@@ -35,46 +33,6 @@
 
 #include "test_util.h"
 
-// HKEY_CURRENT_USER, for this process and one test, as an empty key of this run's own.
-struct ScratchUserRegistry {
-    const std::wstring subkey =
-        L"Software\\TinkerNorth\\Satellite\\TestUser-" + std::to_wstring(GetCurrentProcessId());
-    HKEY key = nullptr;
-    bool ready = false;
-    ScratchUserRegistry() {
-        ready = RegCreateKeyExW(HKEY_CURRENT_USER, subkey.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS,
-                                nullptr, &key, nullptr) == ERROR_SUCCESS &&
-                RegOverridePredefKey(HKEY_CURRENT_USER, key) == ERROR_SUCCESS;
-        EXPECT(ready);
-    }
-    ~ScratchUserRegistry() {
-        RegOverridePredefKey(HKEY_CURRENT_USER, nullptr);
-        RegCloseKey(key);
-        const bool removed = RegDeleteTreeW(HKEY_CURRENT_USER, subkey.c_str()) == ERROR_SUCCESS;
-        EXPECT(removed);
-    }
-    ScratchUserRegistry(const ScratchUserRegistry&) = delete;
-    ScratchUserRegistry& operator=(const ScratchUserRegistry&) = delete;
-};
-
-// The directory configPath() names, for one test: a new one of this run's own.
-struct ScratchConfigDir {
-    const std::filesystem::path path;
-    const bool ready;
-    explicit ScratchConfigDir(const std::wstring& name = L"satellite-test-config-")
-        : path(std::filesystem::temp_directory_path() /
-               (name + std::to_wstring(GetCurrentProcessId()))),
-          ready(SetEnvironmentVariableW(L"SATELLITE_CONFIG_DIR", path.c_str()) != 0) {
-        EXPECT(ready);
-    }
-    ~ScratchConfigDir() {
-        SetEnvironmentVariableW(L"SATELLITE_CONFIG_DIR", nullptr);
-        satellite::test::removeTestDir(path);
-    }
-    ScratchConfigDir(const ScratchConfigDir&) = delete;
-    ScratchConfigDir& operator=(const ScratchConfigDir&) = delete;
-};
-
 static bool fileExists(const std::string& p) {
     DWORD attrs = GetFileAttributesA(p.c_str());
     return attrs != INVALID_FILE_ATTRIBUTES && ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0U);
@@ -85,9 +43,6 @@ static bool fileExists(const std::string& p) {
 // that special characters in persisted strings survive a save/load round-trip
 // through the public config API.
 static void testConfigEscapingRoundTrip() {
-    const ScratchConfigDir dir;
-    if (!dir.ready) return;
-
     Config out;
     out.networkInterface = "Eth \"quoted\" \\ backslash";
     PairedDevice d;
@@ -157,9 +112,6 @@ static void testLogRotationPreservesPreviousFiles() {
 }
 
 static void testConfigRoundTrip() {
-    const ScratchConfigDir dir;
-    if (!dir.ready) return;
-
     Config out;
     out.udpPort = 12345;
     out.webPort = 23456;
@@ -210,9 +162,6 @@ static void testConfigRoundTrip() {
 // An absent discoveryBroadcastEnabled key must default to true so a pre-1.6
 // config doesn't silently disable the legacy beacon.
 static void testDiscoveryBroadcastConfig() {
-    const ScratchConfigDir dir;
-    if (!dir.ready) return;
-
     {
         Config out;
         out.discoveryBroadcastEnabled = true;
@@ -245,8 +194,7 @@ static void testDiscoveryBroadcastConfig() {
 }
 
 static void testAutoStartEnable() {
-    const ScratchUserRegistry user;
-    if (!user.ready) return;
+    setAutoStart(false);
 
     TEST("getAutoStart: false on a clean profile");
     EXPECT_EQ(getAutoStart(), false);
@@ -258,8 +206,6 @@ static void testAutoStartEnable() {
 }
 
 static void testAutoStartDisable() {
-    const ScratchUserRegistry user;
-    if (!user.ready) return;
     setAutoStart(true);
     EXPECT_EQ(getAutoStart(), true);
 
@@ -270,8 +216,7 @@ static void testAutoStartDisable() {
 }
 
 static void testAutoStartIdempotent() {
-    const ScratchUserRegistry user;
-    if (!user.ready) return;
+    setAutoStart(false);
 
     TEST("setAutoStart(false): no-op when not previously enabled");
     setAutoStart(false);
@@ -294,9 +239,6 @@ static bool writeOddRunEntry(const std::wstring& command) {
 }
 
 static void testAutoStartEntryOfAnOddByteCount() {
-    const ScratchUserRegistry user;
-    if (!user.ready) return;
-
     TEST("getAutoStart: an entry with an odd byte behind its end is still this exe's");
     wchar_t self[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, self, MAX_PATH);
@@ -317,8 +259,6 @@ static void testAutoStartEntryOfAnOddByteCount() {
 }
 
 static void testRegistryStringThatExpandsToLess() {
-    const ScratchUserRegistry user;
-    if (!user.ready) return;
     const wchar_t path[] = L"%SATELLITE_TEST_GAMES%\\game";
     RegSetKeyValueW(HKEY_CURRENT_USER, L"App", L"path", REG_EXPAND_SZ, path, sizeof(path));
     SetEnvironmentVariableW(L"SATELLITE_TEST_GAMES", L"D:");
@@ -462,21 +402,23 @@ static void testAtomicWriteFile() {
 }
 
 static void testServerCertUnderANameTheCodePageLacks() {
-    const ScratchConfigDir dir(L"satellite-test-tls-Jos\u00e9-\u65e5\u672c-");
-    if (!dir.ready) return;
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / L"Jos\u00e9-\u65e5\u672c";
+    SetEnvironmentVariableW(L"SATELLITE_CONFIG_DIR", dir.c_str());
 
     TEST("ensureServerCert: the pair is made beside the config, whatever letters the path has");
     std::string certPath, keyPath;
     EXPECT(ensureServerCert(certPath, keyPath));
     std::error_code ec;
-    EXPECT(std::filesystem::is_regular_file(dir.path / "server-cert.pem", ec));
-    EXPECT(std::filesystem::is_regular_file(dir.path / "server-key.pem", ec));
+    EXPECT(std::filesystem::is_regular_file(dir / "server-cert.pem", ec));
+    EXPECT(std::filesystem::is_regular_file(dir / "server-key.pem", ec));
     const std::string fingerprint = serverCertSha256Hex();
     EXPECT_EQ(fingerprint.size(), size_t{64});
 
     TEST("ensureServerCert: the next start finds that pair instead of making another");
     EXPECT(ensureServerCert(certPath, keyPath));
     EXPECT_EQ(serverCertSha256Hex(), fingerprint);
+    SetEnvironmentVariableW(L"SATELLITE_CONFIG_DIR", nullptr);
 }
 
 static void testResolvePairingSharedKey() {

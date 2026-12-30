@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 // Windows-only smoke tests for WinKeepAwakePort, WasapiSoundPort and WinAppsPort.
-// Designed to run cleanly on headless CI runners (where no audio render endpoint
-// or Steam/Playnite install may exist) while proving every lifecycle path works.
+// Designed to run cleanly on headless CI runners (where no Steam/Playnite install
+// may exist) while proving every lifecycle path works.
 #include "platform/windows/screen/wasapi_sound.h"
 #include "platform/windows/screen/win_apps_port.h"
 #include "platform/windows/screen/win_keep_awake.h"
+#include "fake_sound_devices.h"
 #include "test_util.h"
 
 #include <atomic>
@@ -43,27 +44,26 @@ void testKeepAwakeLifecycle() {
 }
 
 void testWasapiSoundSupportAndWatcher() {
-    TEST("WasapiSoundPort reports None or NoOutput (never NotOnThisSystem) and cleans up cleanly");
+    TEST("WasapiSoundPort says what the PC's sound can do and cleans up cleanly");
+    satellite::test::FakeSoundDevices devices;
     RecordingLog log;
     WasapiSoundPort sound(&log);
     std::atomic<int> changes{0};
     sound.setChangeCallback([&changes] { changes.fetch_add(1, std::memory_order_relaxed); });
 
     const SoundSupport sup = sound.support();
-    const bool validReason = sup.reason == SoundReason::None || sup.reason == SoundReason::NoOutput;
-    EXPECT_TELLING(validReason, "reason=" << reasonName(sup.reason) << " code=" << sup.code
-                                          << " detail=" << sup.detail);
-    if (sup.reason == SoundReason::None) {
-        EXPECT_TELLING(sup.detail.empty(), "detail must be empty when ready, got: " << sup.detail);
-        EXPECT_TELLING(sound.probeInfo().formatValid, "probeInfo().formatValid expected true");
-    }
+    EXPECT_TELLING(sup.reason == SoundReason::None, "reason=" << reasonName(sup.reason)
+                                                              << " code=" << sup.code
+                                                              << " detail=" << sup.detail);
+    EXPECT_TELLING(sup.detail.empty(), "detail must be empty when ready, got: " << sup.detail);
+    EXPECT_TELLING(sound.probeInfo().formatValid, "probeInfo().formatValid expected true");
+    EXPECT_EQ(sup.outputName, std::string("Speakers (Test)"));
+    EXPECT(sup.virtualSinkAvailable);
 
     // Never leaks outputName into logs.
-    if (!sup.outputName.empty()) {
-        for (const std::string& line : log.messages()) {
-            EXPECT_TELLING(line.find(sup.outputName) == std::string::npos,
-                           "outputName leaked into log line: " << line);
-        }
+    for (const std::string& line : log.messages()) {
+        EXPECT_TELLING(line.find(sup.outputName) == std::string::npos,
+                       "outputName leaked into log line: " << line);
     }
 
     sound.stop();

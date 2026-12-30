@@ -267,6 +267,15 @@ work at all.
 - **Tests follow the same shape rules.** A fixture is a named type, not a
   lambda that builds one; a helper with a body gets a name; a test that is
   longer than the thing it tests is usually two tests.
+- **A test keeps to itself.** Whoever runs the suite may have a Satellite
+  installed, a TV in the next room and music on. `tests/hermetic.h` gives every
+  test program a registry and folders of its own, takes the input it injects,
+  and ends a run that would change a monitor, touch a sound device, start a
+  program, talk to another machine or listen on a real program's port, with the
+  test's name. The last lines of `CMakeLists.txt` link it into every program
+  and say which few go without and why. What the code under test needs from the
+  system it gets from a stand-in (`tests/fake_sound_devices.h`), and CI checks
+  after the tests that they left nothing (`scripts/check-tests-left-nothing.sh`).
 
 ## Branching & PRs
 
@@ -285,7 +294,7 @@ Every pull request runs these; a failure blocks the merge.
 
 | Workflow | Job (required-check name) | What it does |
 |---|---|---|
-| `linux-ci.yml` | `Build, test, lint, format (linux)` | `scripts/check-format.sh`, the core purity gate, preset `release` build and ctest, the uinput smoke as root, the AppIndicator link check |
+| `linux-ci.yml` | `Build, test, lint, format (linux)` | `scripts/check-format.sh`, the core purity gate, preset `release` build and ctest, that the tests left nothing in the runner's account (macOS and Windows too), the uinput smoke as root, the AppIndicator link check |
 | | `Verify headless fallback build` | The build and tests without the tray libraries |
 | | `Fuzz smoke (decrypt->dispatch robustness, bounded)` | clang and libFuzzer: the committed corpus, then a 10 s run |
 | | `Build reproducibility` | Two preset `package` builds from differently named directories must be bit-identical |

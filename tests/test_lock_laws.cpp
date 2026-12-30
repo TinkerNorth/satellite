@@ -41,9 +41,9 @@
 #include "platform/windows/screen/win_picture_support_adapter.h"
 #include "tray_icon.h"
 #include "vigem_adapter.h"
-#else
-#include <stdlib.h>
-#include <unistd.h>
+
+#include "fake_sound_devices.h"
+#include "hermetic.h"
 #endif
 
 #ifdef __APPLE__
@@ -203,64 +203,6 @@ ProcessBarrierFn productionBarrier() {
     return nullptr;
 #endif
 }
-
-unsigned long processId() {
-#ifdef _WIN32
-    return static_cast<unsigned long>(GetCurrentProcessId());
-#else
-    return static_cast<unsigned long>(getpid());
-#endif
-}
-
-class ConfigSandbox {
-  public:
-    ConfigSandbox() : marker_("satellite-lock-laws-" + std::to_string(processId())) {
-#ifdef _WIN32
-        wchar_t temp[MAX_PATH];
-        const DWORD length = GetTempPathW(MAX_PATH, temp);
-        if (length == 0 || length >= MAX_PATH) return;
-        dir_ = std::filesystem::path(std::wstring(temp, length)) / marker_;
-        std::error_code ec;
-        std::filesystem::create_directories(dir_, ec);
-        if (ec) return;
-        ready_ = SetEnvironmentVariableW(L"SATELLITE_CONFIG_DIR", dir_.wstring().c_str()) != 0;
-#else
-        std::string pattern = "/tmp/" + marker_ + "-XXXXXX";
-        std::vector<char> buffer(pattern.begin(), pattern.end());
-        buffer.push_back('\0');
-        const char* made = mkdtemp(buffer.data());
-        if (made == nullptr) return;
-        dir_ = made;
-        ready_ = setenv("SATELLITE_CONFIG_DIR", made, 1) == 0;
-#endif
-        ready_ = ready_ && configPath().find(marker_) != std::string::npos;
-    }
-
-    ~ConfigSandbox() {
-        std::error_code ec;
-        if (!dir_.empty()) std::filesystem::remove_all(dir_, ec);
-#ifdef _WIN32
-        SetEnvironmentVariableW(L"SATELLITE_CONFIG_DIR", nullptr);
-#else
-        unsetenv("SATELLITE_CONFIG_DIR");
-#endif
-    }
-
-    ConfigSandbox(const ConfigSandbox&) = delete;
-    ConfigSandbox& operator=(const ConfigSandbox&) = delete;
-
-    bool ready() const { return ready_; }
-
-    bool saved() const {
-        std::error_code ec;
-        return std::filesystem::exists(dir_ / "config.json", ec);
-    }
-
-  private:
-    const std::string marker_;
-    std::filesystem::path dir_;
-    bool ready_ = false;
-};
 
 struct Credentials {
     uint32_t token = 0;
@@ -1063,8 +1005,7 @@ void expectTheRunReachedEverything(const std::string& phase, const LawRun& run, 
     EXPECT(run.tally().dashboardFrames.load() > 0);
 }
 
-void runTheServiceOnTheMockBackend(LifecycleWatch& watch, const ConfigSandbox& sandbox,
-                                   WorkerCalls& calls) {
+void runTheServiceOnTheMockBackend(LifecycleWatch& watch, WorkerCalls& calls) {
     Dish a("dish-a", 0x10, FIRST_PORT);
     Dish b("dish-b", 0x30, FIRST_PORT + 1);
     Dish c("dish-c", 0x50, FIRST_PORT + 2);
@@ -1214,9 +1155,10 @@ void runTheServiceOnTheMockBackend(LifecycleWatch& watch, const ConfigSandbox& s
     EXPECT(sessionModeEvents.load(std::memory_order_relaxed) > 0U);
     TEST("mock: the maintenance tick unplugged the pads the backend lost, under the laws");
     EXPECT(vacated > 0);
-    TEST("mock: the pairing service saved the config into the sandbox");
+    TEST("mock: the pairing service saved the config");
     EXPECT(g_configStore->flush(WAIT_LIMIT));
-    EXPECT(sandbox.saved());
+    const std::string saved = configPath();
+    EXPECT(std::filesystem::exists(std::u8string(saved.begin(), saved.end())));
     TEST("mock: an unchanged identity refresh publishes nothing, a renamed one publishes the name");
     const std::shared_ptr<const Config> settled = g_configStore->current();
     refreshPairedDeviceIdentity(b.id(), b.ip(), b.name());
@@ -1673,6 +1615,8 @@ void runTheServiceOnTheWindowsBackends(LifecycleWatch& watch) {
             nestedCount(beforeRun, "service.topology", "hidmaestro.helper");
 
         expectTheRunReachedEverything("windows", run, false);
+        TEST("windows: the pointer's moves went all the way to SendInput");
+        EXPECT(satellite::test::injectedInputs() > 0);
         TEST("windows: the helper client connected once, in the background, to an in-process "
              "helper over a real pipe");
         EXPECT_EQ(connects.load(), 1);
@@ -1998,8 +1942,7 @@ void runTheScreen() {
     // catalogVersion from ThreadRole::HttpClient while streaming to verify library.cache is a
     // strict leaf mutex never nested with screen.state or touched by hot threads.
     const std::filesystem::path artTmpDir =
-        std::filesystem::temp_directory_path() /
-        ("satellite-lock-laws-art-" + std::to_string(processId()));
+        std::filesystem::temp_directory_path() / "satellite-lock-laws-art";
     std::error_code artEc;
     std::filesystem::remove_all(artTmpDir, artEc);
     std::filesystem::create_directories(artTmpDir, artEc);
@@ -2536,8 +2479,11 @@ void runTheWindowsScreenPorts() {
         void onBlocked(bool) noexcept override {}
         void onFailed(PictureStage, int64_t) noexcept override {}
     };
-    struct NullSoundSink final : ISoundSink {
-        void onSound(PcSoundBlock, std::chrono::steady_clock::time_point) noexcept override {}
+    struct CountingSoundSink final : ISoundSink {
+        std::atomic<int> blocks{0};
+        void onSound(PcSoundBlock, std::chrono::steady_clock::time_point) noexcept override {
+            blocks++;
+        }
         void onSoundFailed(int64_t) noexcept override {}
     };
 
@@ -2570,15 +2516,20 @@ void runTheWindowsScreenPorts() {
         hub.stop();
     }
 
-    TEST("windows sound law: WasapiSoundPort probes and runs without locking AudioWorker");
-    NullSoundSink sndSink;
-    WasapiSoundPort sound;
-    sound.setChangeCallback([] {});
-    (void)sound.support();
-    if (sound.start(sndSink).started) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    TEST("windows sound law: WasapiSoundPort probes and runs without locking AudioWorker, through "
+         "the virtual speakers it makes the default meanwhile");
+    satellite::test::FakeSoundDevices devices;
+    {
+        CountingSoundSink sink;
+        WasapiSoundPort sound;
+        sound.setChangeCallback([] {});
+        EXPECT(sound.support().reason == SoundReason::None);
+        EXPECT(sound.start(sink).started);
+        EXPECT(devices.isDefault(devices.virtualSpeakers));
+        EXPECT(waitFor([&sink] { return sink.blocks > 5; }));
         sound.stop();
     }
+    EXPECT(devices.isDefault(devices.speakers));
 }
 #endif
 
@@ -2752,14 +2703,6 @@ int main() {
             std::cerr << "sodium_init failed\n";
             return 1;
         }
-        ConfigSandbox sandbox;
-        if (!sandbox.ready()) {
-            std::cerr
-                << "configPath() could not be pointed at a sandbox directory; refusing to run "
-                   "anything that saves the config\n";
-            return 1;
-        }
-
         lockstats::reset();
         TEST("logger law: the log writer starts");
         EXPECT(logWriter().start(std::make_unique<DiscardingLogSink>()));
@@ -2768,7 +2711,7 @@ int main() {
 #ifdef _WIN32
         timeBeginPeriod(1);
 #endif
-        runTheServiceOnTheMockBackend(watch, sandbox, calls);
+        runTheServiceOnTheMockBackend(watch, calls);
         runTheScreen();
         runTheCastSender();
         runTheGameStream();

@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -185,12 +186,7 @@ int main() {
         }
 
         // Keep the battery/lightbar file mirror out of a running daemon's tree.
-        char proxyTemplate[] = "/tmp/satellite-smoke-XXXXXX";
-        const char* proxyDir = ::mkdtemp(proxyTemplate);
-        TEST("a directory of the smoke's own for the battery and lightbar mirror");
-        EXPECT(proxyDir != nullptr);
-        if (proxyDir == nullptr) return 1;
-        GamepadAdapter adapter{std::string(proxyDir)};
+        GamepadAdapter adapter{std::filesystem::temp_directory_path().string()};
         constexpr uint32_t kEdgeSerial = MAX_BACKEND_CONTROLLERS - 3;
         constexpr uint32_t kSwitchSerial = MAX_BACKEND_CONTROLLERS - 2;
         constexpr uint32_t kXboxSerial = MAX_BACKEND_CONTROLLERS - 1;
