@@ -217,7 +217,7 @@ void RuntimeHost::start() {
         impl_->clientThread =
             std::thread(clientApiThread, std::ref(*impl_->servers.client), impl_->routeServices);
     }
-    impl_->discThread = std::thread(discoveryThread);
+    impl_->discThread = std::thread(discoveryThread, INADDR_BROADCAST);
     impl_->mdnsThread = std::thread(mdnsResponderThread);
 }
 

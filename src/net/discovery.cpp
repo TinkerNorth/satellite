@@ -53,7 +53,7 @@ void sendBeacon(SOCKET sock, sockaddr_in& dest, const char* hostname, const Beac
 
 } // namespace
 
-void discoveryThread() {
+void discoveryThread(uint32_t to) {
     ScopedThreadRole role(ThreadRole::Background);
     if (!netInit()) return;
 
@@ -75,7 +75,7 @@ void discoveryThread() {
 
     sockaddr_in dest{};
     dest.sin_family = AF_INET;
-    dest.sin_addr.s_addr = INADDR_BROADCAST;
+    dest.sin_addr.s_addr = to;
 
     // Thread runs for the process lifetime even when disabled, so flipping the
     // config flag hot-resumes broadcasting while consuming zero wakeups at idle.
