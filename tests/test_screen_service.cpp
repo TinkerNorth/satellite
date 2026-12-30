@@ -1055,6 +1055,28 @@ void testCheckWhileViewing() {
     EXPECT_EQ(phone.viewer->ends.load(), 0U);
 }
 
+void testCheckAskedForBesideANewPicture() {
+    TEST("a check asked for before the worker saw a device's new stream starts nothing beside it");
+    ScreenWaits waits;
+    waits.portReturns = 1s;
+    ScreenHostFixture host({}, waits);
+    host.screen.start();
+    ScreenDevice listener(host, "a");
+    ScreenDevice watcher(host, "b");
+    // The worker starts a sound after the pictures: one that hangs holds it between the two.
+    host.sound.how = BreakableSound::Break::HangsInStart;
+    EXPECT(listener.ask(listener.request(std::nullopt, SoundTarget::Self)) == ScreenAnswer::Ok);
+    EXPECT(waitUntil([&] { return host.sound.starts == 1; }));
+    EXPECT(watcher.ask(watcher.request(PictureTarget::Self, std::nullopt)) == ScreenAnswer::Ok);
+    // Its caller gave up, but the question stands.
+    EXPECT_EQ(told(host.screen.check()), std::string("capture: notResponding"));
+    host.sound.letGo = true;
+    EXPECT(waitUntil([&] { return host.log.has("The check of the screen and the sound worked"); }));
+    EXPECT(watcher.sees() && listener.hears());
+    EXPECT_EQ(host.picture.starts.load(), 1U);
+    EXPECT_EQ(host.sound.starts.load(), 1U);
+}
+
 void testCheckThatHangs() {
     TEST("a call that never comes back: the check says so with its step, and does not wait");
     ScreenHostFixture host({}, shortWaits());
@@ -2193,6 +2215,7 @@ int main() {
         testCheckOfTheSound();
         testCheckOfThePort();
         testCheckWhileViewing();
+        testCheckAskedForBesideANewPicture();
         testCheckThatHangs();
         testConsentAndChangeCallback();
         testD95CapabilitiesTelemetryAndBlankingConfirm();

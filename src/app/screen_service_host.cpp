@@ -611,12 +611,12 @@ void ScreenService::answerConsent() {
     asked->set_value();
 }
 
-void ScreenService::answerCheck() {
-    std::shared_ptr<std::promise<ScreenCheck>> asked;
-    {
-        const std::lock_guard<TrackedMutex> lock(mutex_);
-        asked = check_;
-    }
+std::shared_ptr<std::promise<ScreenCheck>> ScreenService::checkAskedFor() {
+    const std::lock_guard<TrackedMutex> lock(mutex_);
+    return check_;
+}
+
+void ScreenService::answerCheck(const std::shared_ptr<std::promise<ScreenCheck>>& asked) {
     if (!asked) { return; }
     const ScreenCheck answer = selfCheckRunner_.get().runCheck(*this);
     {

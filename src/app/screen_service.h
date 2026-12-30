@@ -434,7 +434,8 @@ class ScreenService final : public IScreenSessionsPort,
     void collectClosed();
     void watch();
     void answerConsent();
-    void answerCheck();
+    std::shared_ptr<std::promise<ScreenCheck>> checkAskedFor();
+    void answerCheck(const std::shared_ptr<std::promise<ScreenCheck>>& asked);
     void failPicture(PictureReason reason, const std::string& detail);
     void pictureWorks();
     void failSound(SoundReason reason, int64_t code, const std::string& detail);

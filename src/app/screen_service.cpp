@@ -1026,6 +1026,7 @@ void ScreenService::endCast(const CastEnding& ending) {
 void ScreenService::run() {
     while (true) {
         const bool stopping = stopping_.load(std::memory_order_seq_cst);
+        const auto askedCheck = checkAskedFor();
         const bool needSupport = supportChanged_.exchange(false, std::memory_order_seq_cst);
         const bool needConfig = configChanged_.exchange(false, std::memory_order_seq_cst);
         if (needSupport || needConfig) { refreshSupport(); }
@@ -1080,7 +1081,7 @@ void ScreenService::run() {
                                     [this](const std::function<void()>& fn) { onPort(fn); });
         convergeLanes();
         answerConsent();
-        answerCheck();
+        answerCheck(askedCheck);
         if (stopping && !laneCoord_.lanes().running()) {
             pictureSupervisor_.get().detachMultiPictures(*this);
             encodePool_.get().shutdownAll();
