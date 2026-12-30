@@ -48,8 +48,10 @@ which isolates the software + driver cost.
 ### Build
 
 ```sh
-bash tools/bench/build.sh        # ucrt64 g++; links session_crypto.cpp + libsodium
+cmake --build <build dir> --target dish_bench
 ```
+
+CTest runs its `selftest` in every Windows build (`dish_bench_selftest`).
 
 ### Run
 

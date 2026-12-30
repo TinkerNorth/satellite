@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """
-Satellite Architecture Laws Gate (Laws A1-A6).
+Satellite Architecture Laws Gate (Laws A1-A9).
 
 Single zero-dependency Python 3 (stdlib-only, `python3 -I` safe) CI guardrail
 enforcing the Round-4 layer boundaries, OS-abstraction discipline, hot-path
 lock bans, single Windows capture/encode ownership, file-size shrink-only
-ratchets, and web ES-module / CSP hygiene.
+ratchets, web ES-module / CSP hygiene, and no source that nothing builds.
 
 Usage:
   python3 -I scripts/check_architecture_laws.py
@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import posixpath
 import re
 import sys
+import tempfile
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -253,6 +255,16 @@ FILE_LOC_RATCHET: dict[str, int] = {
     "src/app/screen_service_host.cpp": 1046,
     "src/net/screen_sender.cpp": 763,
 }
+
+# ── Law A9 constants ─────────────────────────────────────────────────────────
+SOURCE_EXTS = {".cpp", ".cc", ".c", ".mm", ".m"}
+SOURCE_ROOTS = ("src", "tests", "tools")
+# Where the build has the compiler look, besides the folder of the file that includes.
+INCLUDE_ROOTS = (".", "src", "tests") + tuple(
+    f"src/platform/{own}" for own in ("windows", "linux", "macos", "posix")
+)
+# A source that no target builds, or a header that nothing includes, and why it stays.
+UNBUILT_FILES: dict[str, str] = {}
 
 # ── Tokenizers (comment/string/raw-string/digit-separator aware) ─────────────
 
@@ -732,6 +744,38 @@ def check_law_a5(root: Path, errors: list[str]) -> None:
             errors.append(f"[A5] stale FILE_LOC_RATCHET entry (file missing or outside scope): {rel}")
 
 
+def check_law_a9(root: Path, errors: list[str]) -> None:
+    """Law A9: every source belongs to a target, and every header is included."""
+    cmake = (root / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
+    cmake = re.sub(r"#[^\n]*", "", cmake)  # a comment builds nothing
+    files = [
+        f for base in SOURCE_ROOTS for f in sorted((root / base).rglob("*")) if f.is_file()
+    ]
+    known = {rel_posix(f, root) for f in files}
+    code = [f for f in files if f.suffix in SOURCE_EXTS or f.suffix in CPP_EXTS]
+    included = set()
+    for f in code + iter_cpp_files(root / "drivers"):
+        for _, _, hdr in extract_includes(f.read_text(encoding="utf-8", errors="replace")):
+            tried = {f"{base}/{hdr}" for base in (rel_posix(f.parent, root), *INCLUDE_ROOTS)}
+            included |= known & {posixpath.normpath(path) for path in tried}
+    unbuilt = set()
+    for f in files:
+        rel = rel_posix(f, root)
+        if f.suffix in SOURCE_EXTS:
+            # Some tests are named in a loop, and their path has a variable: tests/${lane_test}.cpp.
+            in_loop = rel.startswith("tests/") and re.search(
+                rf"(?<![\w./-]){re.escape(f.stem)}(?![\w./-])", cmake
+            )
+            if rel not in cmake and not in_loop:
+                unbuilt.add(rel)
+        elif f.suffix in {".h", ".hpp"} and rel not in included:
+            unbuilt.add(rel)
+    for rel in sorted(unbuilt - UNBUILT_FILES.keys()):
+        errors.append(f"[A9] {rel}: no target builds it. Give it one, or delete it")
+    for rel in sorted(UNBUILT_FILES.keys() - unbuilt):
+        errors.append(f"[A9] {rel}: is built, or gone; take it off UNBUILT_FILES")
+
+
 JS_IMPORT_RE = re.compile(
     r"""(?:^|[;\n])\s*(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]""",
     re.MULTILINE,
@@ -854,12 +898,42 @@ def run_self_test() -> int:
     cycles = find_js_import_cycles({"a.js": ["b.js"], "b.js": ["a.js"]})
     assert len(cycles) == 1 and cycles[0] == ["a.js", "b.js", "a.js"]
 
-    print("check_architecture_laws.py --self-test: OK (6/6 assertions passed)")
+    # 7. A repository in small: law A9 names what nothing builds.
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+
+        def write(rel: str, text: str) -> None:
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text, encoding="utf-8")
+
+        def broken(law) -> list[str]:
+            errors: list[str] = []
+            law(root, errors)
+            return errors
+
+        write("CMakeLists.txt", "add(src/a.cpp) # src/old.cpp\nforeach(t IN ITEMS test_a)\n")
+        write("src/a.cpp", '#include "a.h"\n')
+        write("src/a.h", "")
+        write("tests/test_a.cpp", "")
+        write("tests/hermetic_desktop.cpp", "")
+        assert broken(check_law_a9) == [
+            "[A9] tests/hermetic_desktop.cpp: no target builds it. Give it one, or delete it"
+        ]
+        write("CMakeLists.txt", "add(src/a.cpp tests/hermetic_desktop.cpp)\nforeach(test_a)\n")
+        assert broken(check_law_a9) == []
+        write("src/old.cpp", "")
+        write("tools/unused.h", "")
+        assert [e.split(":")[0] for e in broken(check_law_a9)] == [
+            "[A9] src/old.cpp",
+            "[A9] tools/unused.h",
+        ]
+
+    print("check_architecture_laws.py --self-test: OK (7/7 assertions passed)")
     return 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Verify Satellite Architecture Laws (A1-A6).")
+    parser = argparse.ArgumentParser(description="Verify Satellite Architecture Laws (A1-A9).")
     parser.add_argument("--self-test", action="store_true", help="Run tokenizer & detector self-tests.")
     args = parser.parse_args()
 
@@ -873,6 +947,7 @@ def main() -> int:
     check_law_a4(REPO_ROOT, errors)
     check_law_a5(REPO_ROOT, errors)
     check_law_a6(REPO_ROOT, errors)
+    check_law_a9(REPO_ROOT, errors)
 
     if errors:
         print(f"architecture laws: FAILED ({len(errors)} violation(s)):", file=sys.stderr)
@@ -883,7 +958,8 @@ def main() -> int:
     print(
         f"architecture laws: OK (A1 DAG, A2 OS #ifdef, A3 0-friend/0-zombie/single-Win-owner, "
         f"A4 0 hot-path locks [{len(HOT_PATH_FILES)} files], A5 shrink-only LOC ratchet "
-        f"[{len(FILE_LOC_RATCHET)} entries <= {CODE_LOC_CAP} cap], A6 web ESM/CSP hygiene)"
+        f"[{len(FILE_LOC_RATCHET)} entries <= {CODE_LOC_CAP} cap], A6 web ESM/CSP hygiene, "
+        f"A9 0 unbuilt files [{len(UNBUILT_FILES)} exempt])"
     )
     return 0
 

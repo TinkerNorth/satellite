@@ -32,11 +32,7 @@
 // The device-side stages (0 controller/USB poll, 1 Android hot path, 2 network)
 // are measured separately on the phone; see tools/bench/README.md.
 //
-// Build: tools/bench/build.sh   (ucrt64 g++)
-
-#ifndef CPPHTTPLIB_OPENSSL_SUPPORT
-#define CPPHTTPLIB_OPENSSL_SUPPORT
-#endif
+// Build: cmake --build <build dir> --target dish_bench
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -47,6 +43,7 @@
 #include <sodium.h>
 
 #include "core/byte_order.h"
+#include "core/checked_io.h"
 #include "core/file_util.h"
 #include "core/json.h"
 #include "core/types.h"         // GamepadReport, CRYPTO_*, MSG sizes
@@ -58,7 +55,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -77,6 +77,13 @@ static inline double nowUs() {
 }
 
 // ---- small helpers ----------------------------------------------------------
+// To stderr: the report itself goes to stdout.
+static void say(const char* line) { satellite::io::stderrWritten(std::fputs(line, stderr)); }
+template <typename First, typename... More>
+static void say(const char* format, First first, More... more) {
+    satellite::io::stderrWritten(std::fprintf(stderr, format, first, more...));
+}
+
 static bool hexToBytes(const std::string& hex, uint8_t* out, size_t outLen) {
     if (hex.size() != outLen * 2U) return false;
     if (outLen == 0U) return true;
@@ -101,19 +108,19 @@ static bool httpGet(const std::string& host, int port, const std::string& path, 
 }
 
 // ---- XInput via dynamic load (avoids any import-lib ambiguity) ---------------
-typedef DWORD(WINAPI* PFN_XInputGetState)(DWORD, XINPUT_STATE*);
+using PFN_XInputGetState = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
 static PFN_XInputGetState g_XInputGetState = nullptr;
 static bool loadXInput() {
     const wchar_t* dlls[] = {L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll"};
     for (auto d : dlls) {
         HMODULE m = LoadLibraryW(d);
-        if (m) {
+        if (m != nullptr) {
             // Through void (*)(), GCC's match-anything function type, as
             // procAddress in app_lifecycle.cpp does for -Wcast-function-type.
             using Anything = void (*)();
             g_XInputGetState = reinterpret_cast<PFN_XInputGetState>(
                 reinterpret_cast<Anything>(GetProcAddress(m, "XInputGetState")));
-            if (g_XInputGetState) return true;
+            if (g_XInputGetState != nullptr) return true;
         }
     }
     return false;
@@ -140,7 +147,7 @@ static Pctl pctl(std::vector<double> v) {
     if (v.empty()) return r;
     std::sort(v.begin(), v.end());
     auto at = [&](double q) {
-        size_t i = (size_t)std::floor(q * (v.size() - 1) + 0.5);
+        const auto i = static_cast<size_t>(std::floor(q * (v.size() - 1) + 0.5));
         return v[std::min(i, v.size() - 1)];
     };
     double sum = 0;
@@ -187,7 +194,7 @@ static void readerThread() {
         if (s.dwPacketNumber != lastPkt) {
             double t = nowUs();
             lastPkt = s.dwPacketNumber;
-            uint16_t seq = (uint16_t)s.Gamepad.sThumbRX; // we encoded seq here
+            const auto seq = static_cast<uint16_t>(s.Gamepad.sThumbRX); // we encoded seq here
             double sent = g_sendTs[seq];
             std::lock_guard<std::mutex> lk(g_statsMtx);
             if (sent > 0) {
@@ -272,32 +279,32 @@ static Session openSession(const std::string& host, const std::string& deviceId,
     const int st = res ? res->status : 0;
     const std::string resp = res ? res->body : std::string();
     if (st != 200) {
-        fprintf(stderr, "[session] PUT /api/connections failed: HTTP %d\n%s\n", st, resp.c_str());
+        say("[session] PUT /api/connections failed: HTTP %d\n%s\n", st, resp.c_str());
         return s;
     }
     satellite::Json doc;
     if (!satellite::jsonParse(resp, doc) || !doc.is_object()) {
-        fprintf(stderr, "[session] invalid JSON in response: %s\n", resp.c_str());
+        say("[session] invalid JSON in response: %s\n", resp.c_str());
         return s;
     }
     const std::string tokenHex = satellite::jsonStr(doc, "token");
     const std::string saltHex = satellite::jsonStr(doc, "sessionSalt");
     uint8_t tokenBytes[4]{};
     if (!hexToBytes(tokenHex, tokenBytes, sizeof(tokenBytes))) {
-        fprintf(stderr, "[session] bad token in response: %s\n", resp.c_str());
+        say("[session] bad token in response: %s\n", resp.c_str());
         return s;
     }
     const uint32_t token = satellite::readBE32(tokenBytes);
     uint8_t salt[SESSION_SALT_SIZE]{};
     if (!hexToBytes(saltHex, salt, SESSION_SALT_SIZE)) {
-        fprintf(stderr, "[session] bad sessionSalt in response: %s\n", resp.c_str());
+        say("[session] bad sessionSalt in response: %s\n", resp.c_str());
         return s;
     }
     s.token = token;
     deriveSessionKey(pairingKey, salt, token, s.sessionKey);
     s.ok = true;
-    fprintf(stderr, "[session] open: token=%08x connectionId=%s\n", token,
-            satellite::jsonStr(doc, "connectionId").c_str());
+    say("[session] open: token=%08x connectionId=%s\n", token,
+        satellite::jsonStr(doc, "connectionId").c_str());
     return s;
 }
 
@@ -315,8 +322,9 @@ static size_t buildPacket(const Session& s, uint32_t counter, uint16_t seq, uint
     uint8_t cipher[sizeof(inner) + 16];
     unsigned long long clen = 0;
     if (!encryptPacket(s.sessionKey, CRYPTO_DIR_CLIENT_TO_SERVER, counter, s.token, inner,
-                       sizeof(inner), cipher, &clen))
+                       sizeof(inner), cipher, &clen)) {
         return 0;
+    }
     satellite::writeBE32(out, s.token);
     satellite::writeBE32(out + 4, counter);
     std::memcpy(out + OUTER_HEADER, cipher, (size_t)clen);
@@ -353,12 +361,13 @@ static int selftest() {
 
 // read first paired (deviceId, sharedKey) from satellite config.json
 static bool readConfigDevice(std::string& deviceId, std::string& keyHex) {
-    const char* appdata = getenv("APPDATA");
-    if (!appdata) return false;
+    wchar_t appdata[MAX_PATH] = {};
+    const DWORD length = GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) return false;
     const std::filesystem::path path = std::filesystem::path(appdata) / "satellite" / "config.json";
     std::string text;
     if (!satellite::readFileBytes(path, text)) {
-        fprintf(stderr, "[config] not found: %s\n", path.string().c_str());
+        say("[config] not found: %s\n", path.string().c_str());
         return false;
     }
     satellite::Json doc;
@@ -367,7 +376,7 @@ static bool readConfigDevice(std::string& deviceId, std::string& keyHex) {
     if (it == doc.end() || !it->is_array() || it->empty() || !(*it)[0].is_object()) return false;
     deviceId = satellite::jsonStr((*it)[0], "id");
     keyHex = satellite::jsonStr((*it)[0], "sharedKey");
-    return !deviceId.empty() && keyHex.size() == CRYPTO_KEY_SIZE * 2;
+    return !deviceId.empty() && keyHex.size() == size_t{CRYPTO_KEY_SIZE} * 2;
 }
 
 static void usage() {
@@ -390,10 +399,11 @@ static void paceTo(double targetUs) {
     for (;;) {
         double r = targetUs - nowUs();
         if (r <= 0) return;
-        if (r > 1500)
+        if (r > 1500) {
             Sleep(1);
-        else
+        } else {
             YieldProcessor();
+        }
     }
 }
 
@@ -403,23 +413,24 @@ int runBench(int argc, char** argv) {
     for (int i = 2; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() { return (i + 1 < argc) ? std::string(argv[++i]) : std::string(); };
-        if (a == "--host")
+        if (a == "--host") {
             host = next();
-        else if (a == "--admin-host")
+        } else if (a == "--admin-host") {
             adminHost = next();
-        else if (a == "--device-id")
+        } else if (a == "--device-id") {
             deviceId = next();
-        else if (a == "--key")
+        } else if (a == "--key") {
             keyHex = next();
-        else if (a == "--rate")
+        } else if (a == "--rate") {
             rate = std::stoi(next());
-        else if (a == "--secs")
+        } else if (a == "--secs") {
             secs = std::stoi(next());
-        else if (a == "--csv")
+        } else if (a == "--csv") {
             csvPath = next();
+        }
     }
     if (sodium_init() < 0) {
-        fprintf(stderr, "sodium_init failed\n");
+        say("sodium_init failed\n");
         return 1;
     }
     if (deviceId.empty() || keyHex.empty()) {
@@ -427,16 +438,15 @@ int runBench(int argc, char** argv) {
         if (readConfigDevice(cid, ckey)) {
             if (deviceId.empty()) deviceId = cid;
             if (keyHex.empty()) keyHex = ckey;
-            fprintf(stderr, "[config] using paired device '%s'\n", deviceId.c_str());
+            say("[config] using paired device '%s'\n", deviceId.c_str());
         }
     }
     uint8_t pairingKey[CRYPTO_KEY_SIZE]{};
     if (!hexToBytes(keyHex, pairingKey, CRYPTO_KEY_SIZE)) {
-        fprintf(stderr, "no usable pairing key (pass --key <hex64> or pair a device first)\n");
+        say("no usable pairing key (pass --key <hex64> or pair a device first)\n");
         return 1;
     }
-    if (!loadXInput())
-        fprintf(stderr, "[warn] XInput DLL not found; stage-4/poll metrics disabled\n");
+    if (!loadXInput()) say("[warn] XInput DLL not found; stage-4/poll metrics disabled\n");
 
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);
@@ -456,7 +466,7 @@ int runBench(int argc, char** argv) {
 
     std::memset(g_sendTs, 0, sizeof(g_sendTs));
     std::thread reader, telem(telemetryThread, adminHost, DEFAULT_WEB_PORT);
-    if (g_XInputGetState) reader = std::thread(readerThread);
+    if (g_XInputGetState != nullptr) reader = std::thread(readerThread);
 
     timeBeginPeriod(1);
     double startUs = nowUs();
@@ -466,8 +476,8 @@ int runBench(int argc, char** argv) {
     uint8_t pkt[OUTER_HEADER + INNER_HEADER + 1 + sizeof(GamepadReport) + 16];
     long long sent = 0;
     double nextUs = startUs;
-    fprintf(stderr, "[run] streaming %d Hz for %d s to %s:%d ...\n", rate, secs, host.c_str(),
-            DEFAULT_UDP_PORT);
+    say("[run] streaming %d Hz for %d s to %s:%d ...\n", rate, secs, host.c_str(),
+        DEFAULT_UDP_PORT);
     while (nowUs() - startUs < secs * 1e6) {
         size_t len = buildPacket(s, counter, seq, pkt);
         g_sendTs[seq] = nowUs();
@@ -522,35 +532,37 @@ int runBench(int argc, char** argv) {
     line("XInput inter-update interval", "ms",
          {poll.n, poll.mn / 1000, poll.p50 / 1000, poll.p90 / 1000, poll.p99 / 1000, poll.mx / 1000,
           poll.mean / 1000});
-    if (poll.n > 0 && poll.p50 > 0)
+    if (poll.n > 0 && poll.p50 > 0) {
         printf("  %-30s ~= %.0f Hz\n", "effective update rate", 1e6 / poll.p50);
+    }
     printf("server maxLoopUs (window): %.3f ms\n", g_finalMaxLoop / 1000.0);
     printf("====================================================\n");
 
     if (!csvPath.empty()) {
-        FILE* c = fopen(csvPath.c_str(), "wb");
-        if (c) {
-            fprintf(c, "metric,sample_us\n");
-            for (double x : g_stats.e2e) fprintf(c, "e2e,%.3f\n", x);
-            for (double x : g_stats.pollIvl) fprintf(c, "poll,%.3f\n", x);
-            for (double x : g_stage3Us) fprintf(c, "stage3,%.3f\n", x);
-            fclose(c);
-            fprintf(stderr, "[csv] wrote %s\n", csvPath.c_str());
-        } else {
-            fprintf(stderr, "[csv] could not open %s\n", csvPath.c_str());
-        }
+        std::ofstream csv(csvPath, std::ios::binary);
+        csv << "metric,sample_us\n" << std::fixed << std::setprecision(3);
+        for (const double x : g_stats.e2e) csv << "e2e," << x << "\n";
+        for (const double x : g_stats.pollIvl) csv << "poll," << x << "\n";
+        for (const double x : g_stage3Us) csv << "stage3," << x << "\n";
+        csv.close();
+        say(csv ? "[csv] wrote %s\n" : "[csv] could not write %s\n", csvPath.c_str());
     }
     return 0;
 }
 
-int main(int argc, char** argv) {
-    if (argc < 2) {
-        usage();
-        return 1;
-    }
-    std::string cmd = argv[1];
+static int run(int argc, char** argv) {
+    const std::string cmd = argc < 2 ? "" : argv[1];
     if (cmd == "selftest") return selftest();
     if (cmd == "run") return runBench(argc, argv);
     usage();
     return 1;
+}
+
+int main(int argc, char** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& error) {
+        satellite::io::stderrWritten(std::fprintf(stderr, "%s\n", error.what()));
+        return 1;
+    }
 }

@@ -2423,6 +2423,14 @@ if(WIN32)
     if(MINGW)
         target_link_options(xinput_monitor PRIVATE -static)
     endif()
+
+    add_executable(dish_bench tools/bench/dish_bench.cpp)
+    target_include_directories(dish_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_definitions(dish_bench PRIVATE _WIN32_WINNT=0x0A00 CPPHTTPLIB_OPENSSL_SUPPORT)
+    satellite_link_sodium(dish_bench)
+    satellite_test_target(dish_bench)
+    target_link_libraries(dish_bench PRIVATE OpenSSL::SSL OpenSSL::Crypto crypt32 winmm ws2_32)
+    add_test(NAME dish_bench_selftest COMMAND dish_bench selftest)
 endif()
 
 # macOS DS4 v2 report codec (platform/macos/ds4_report.h): descriptor pins,
@@ -3712,13 +3720,15 @@ endif()
 #   satellite                  is the product,
 #   screen_viewer              is a tool that plays what any Satellite sends,
 #   xinput_monitor             is a tool that reads the pads of the PC,
+#   dish_bench                 is a tool that plays a paired dish to the Satellite that runs here;
+#                              CTest has it check its own encryption only,
 #   bench_win_capture_latency  measures the PC's own screen, by hand,
 #   test_stuck_on_purpose      has none of the product in it, and is killed, which would leave its
 #                              folder behind.
 function(satellite_keep_programs_to_themselves)
     get_property(programs DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
-    list(REMOVE_ITEM programs satellite screen_viewer xinput_monitor bench_win_capture_latency
-        test_stuck_on_purpose)
+    list(REMOVE_ITEM programs satellite screen_viewer xinput_monitor dish_bench
+        bench_win_capture_latency test_stuck_on_purpose)
     foreach(program IN LISTS programs)
         get_target_property(kind ${program} TYPE)
         if(kind STREQUAL "EXECUTABLE" AND APPLE)
