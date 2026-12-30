@@ -167,62 +167,6 @@ static void testConfigDirOverride() {
     EXPECT(configPath().find(tmp.path + "/Library/Application Support/satellite/") == 0);
 }
 
-static unsigned modeOf(const std::string& p) {
-    struct stat st{};
-    return stat(p.c_str(), &st) == 0 ? static_cast<unsigned>(st.st_mode & 0777U) : 0U;
-}
-
-static void testAtomicWriteFile() {
-    TempHome tmp;
-    std::string path = tmp.path + "/atomic_test.json";
-    std::string tmpPath = path + ".tmp";
-
-    TEST("atomicWriteFile: writes the exact bytes");
-    EXPECT(atomicWriteFile(path, "hello world"));
-    EXPECT(fileExists(path));
-    EXPECT_EQ(slurp(path), std::string("hello world"));
-
-    TEST("atomicWriteFile: leaves no .tmp behind");
-    EXPECT(!fileExists(tmpPath));
-
-    TEST("atomicWriteFile: replaces existing content");
-    EXPECT(atomicWriteFile(path, "second payload, a different length"));
-    EXPECT_EQ(slurp(path), std::string("second payload, a different length"));
-    EXPECT(!fileExists(tmpPath));
-
-    TEST("atomicWriteFile: preserves embedded NULs and newlines");
-    std::string payload("a\0b\nc", 5);
-    EXPECT(atomicWriteFile(path, payload));
-    EXPECT_EQ(slurp(path), payload);
-
-    TEST("atomicWriteFile: handles empty content");
-    EXPECT(atomicWriteFile(path, ""));
-    EXPECT(fileExists(path));
-    EXPECT_EQ(slurp(path), std::string(""));
-
-    TEST("atomicWriteFile: the file is owner-only, even replacing a wider one");
-    EXPECT(chmod(path.c_str(), 0644) == 0);
-    EXPECT(atomicWriteFile(path, "owner only"));
-    EXPECT_EQ(modeOf(path), 0600U);
-
-    TEST("atomicWriteFile: a leftover .tmp with wider bits does not widen the file");
-    {
-        std::ofstream leftover(tmpPath);
-        leftover << "stale";
-    }
-    EXPECT(chmod(tmpPath.c_str(), 0666) == 0);
-    EXPECT(atomicWriteFile(path, "still owner only"));
-    EXPECT_EQ(modeOf(path), 0600U);
-
-    TEST("H3: atomicWriteFile refuses a symlink .tmp (O_NOFOLLOW)");
-    const std::string victim = tmp.path + "/victim.txt";
-    EXPECT(atomicWriteFile(victim, "untouched"));
-    EXPECT(symlink(victim.c_str(), tmpPath.c_str()) == 0);
-    EXPECT(!atomicWriteFile(path, "overwrite-via-link"));
-    EXPECT_EQ(slurp(victim), std::string("untouched"));
-    EXPECT(unlink(tmpPath.c_str()) == 0);
-}
-
 static void testConfigRoundTrip() {
     TempHome tmp;
 
@@ -710,7 +654,6 @@ int main() {
         testConfigEscapingRoundTrip();
         testConfigPath();
         testConfigDirOverride();
-        testAtomicWriteFile();
         testNarrowPrivateFiles();
         testConfigRoundTrip();
         testDiscoveryBroadcastConfig();

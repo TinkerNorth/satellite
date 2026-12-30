@@ -4,6 +4,7 @@
 #include "config_posix.h"
 #include "core/xdg_base_dir.h"
 #include "desktop_exec.h"
+#include "net/write_all.h"
 
 #include <fcntl.h>
 #include <spawn.h>
@@ -12,7 +13,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <cerrno>
 #include <climits>
 #include <cstdlib>
 #include <filesystem>
@@ -107,21 +107,8 @@ static bool writeFixedFileInDir(const std::string& rawDir, const char* fileName,
         ::openat(dirFd, fileName, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     ::close(dirFd);
     if (fd < 0) return false;
-    size_t written = 0U;
-    while (written < content.size()) {
-        const ssize_t n = ::write(fd, content.data() + written, content.size() - written);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            ::close(fd);
-            return false;
-        }
-        if (n == 0) {
-            ::close(fd);
-            return false;
-        }
-        written += static_cast<size_t>(n);
-    }
-    return ::close(fd) == 0;
+    const bool written = satellite::writeAll(fd, content);
+    return ::close(fd) == 0 && written;
 }
 
 static void unlinkFixedFileInDir(const std::string& rawDir, const char* fileName) {

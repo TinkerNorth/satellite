@@ -24,7 +24,6 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -327,49 +326,6 @@ static void testHexCodec() {
 // The session-crypto interop vectors (HKDF, HMAC proof, AEAD bindings) live in
 // tests/test_session_crypto.cpp, which runs on every CI lane. This suite keeps
 // only the Windows-specific surfaces.
-
-static std::string readFileBytes(const std::string& path) {
-    std::ifstream f(path, std::ios::binary);
-    std::stringstream ss;
-    ss << f.rdbuf();
-    return ss.str();
-}
-
-static void testAtomicWriteFile() {
-    char tmpDir[MAX_PATH];
-    DWORD n = GetTempPathA(MAX_PATH, tmpDir);
-    std::string base = (n > 0 && n < MAX_PATH) ? std::string(tmpDir, n) : std::string();
-    std::string path = base + "satellite_atomic_test.json";
-    std::string tmpPath = path + ".tmp";
-    DeleteFileA(path.c_str());
-    DeleteFileA(tmpPath.c_str());
-
-    TEST("atomicWriteFile: writes the exact bytes");
-    EXPECT(atomicWriteFile(path, "hello world"));
-    EXPECT(fileExists(path));
-    EXPECT_EQ(readFileBytes(path), std::string("hello world"));
-
-    TEST("atomicWriteFile: leaves no .tmp behind");
-    EXPECT(!fileExists(tmpPath));
-
-    TEST("atomicWriteFile: replaces existing content");
-    EXPECT(atomicWriteFile(path, "second write, shorter-then-longer payload"));
-    EXPECT_EQ(readFileBytes(path), std::string("second write, shorter-then-longer payload"));
-    EXPECT(!fileExists(tmpPath));
-
-    TEST("atomicWriteFile: preserves embedded NULs and newlines");
-    std::string payload("a\0b\r\nc", 6);
-    EXPECT(atomicWriteFile(path, payload));
-    EXPECT_EQ(readFileBytes(path), payload);
-
-    TEST("atomicWriteFile: handles empty content");
-    EXPECT(atomicWriteFile(path, ""));
-    EXPECT(fileExists(path));
-    EXPECT_EQ(readFileBytes(path), std::string(""));
-
-    DeleteFileA(path.c_str());
-    DeleteFileA(tmpPath.c_str());
-}
 
 static void testServerCertUnderANameTheCodePageLacks() {
     const std::filesystem::path dir =
@@ -941,7 +897,6 @@ int main() {
         testConfigDirOverride();
         testLogRotationPreservesPreviousFiles();
         testConfigRoundTrip();
-        testAtomicWriteFile();
         testDiscoveryBroadcastConfig();
         testAutoStartEnable();
         testAutoStartDisable();

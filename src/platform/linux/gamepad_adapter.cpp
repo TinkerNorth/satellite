@@ -7,6 +7,7 @@
 #include "core/types.h"
 #include "core/bits.h"
 #include "core/checked_io.h"
+#include "net/write_all.h"
 
 #include <fcntl.h>
 #include <linux/input.h>
@@ -1027,10 +1028,9 @@ bool GamepadAdapter::writeSysfsProxyFile(const std::string& base, uint32_t seria
     const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
                           PROXY_FILE_MODE);
     if (fd < 0) return false;
-    const auto want = static_cast<ssize_t>(contents.size());
-    const ssize_t got = ::write(fd, contents.data(), contents.size());
+    const bool written = satellite::writeAll(fd, contents);
     ::close(fd);
-    return got == want;
+    return written;
 }
 
 constexpr uint32_t BATTERY_PENDING_BIT = 1u << 31U;

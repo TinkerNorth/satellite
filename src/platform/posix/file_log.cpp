@@ -8,13 +8,13 @@
 #include "core/log_rotation.h"
 #include "core/log_writer.h"
 #include "core/xdg_base_dir.h"
+#include "net/write_all.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
-#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
@@ -67,15 +67,8 @@ class FileLogSink : public satellite::ILogSink {
     FileLogSink& operator=(const FileLogSink&) = delete;
 
     bool write(std::string_view batch) override {
-        if (fd_ < 0) return false;
-        size_t done = 0;
-        while (done < batch.size()) {
-            const ssize_t n = ::write(fd_, batch.data() + done, batch.size() - done);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) return false;
-            done += static_cast<size_t>(n);
-            bytes_ += static_cast<size_t>(n);
-        }
+        if (fd_ < 0 || !satellite::writeAll(fd_, batch)) return false;
+        bytes_ += batch.size();
         return true;
     }
 

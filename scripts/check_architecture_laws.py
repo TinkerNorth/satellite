@@ -265,14 +265,29 @@ class OneHome(NamedTuple):
 
     pattern: re.Pattern[str]
     instead: str
-    homes: frozenset[str]
+    homes: dict[str, str]  # each file that has it all the same, and what for
 
 
 ONE_HOME = (
     OneHome(
         re.compile(r"\bReg(?:Get|Query)Value\w*"),
         "registryString and registryDword read the registry",
-        frozenset({"src/platform/windows/win_registry.h"}),
+        {"src/platform/windows/win_registry.h": "is where they are"},
+    ),
+    OneHome(
+        # A call: with :: in front, or behind what no declaration has there.
+        re.compile(r"(?:(?<!\w)::|[=(;{},!]\s*|\breturn\s+)write\s*\("),
+        "writeAll (net/write_all.h) writes a file to its end",
+        {
+            "src/net/write_all.h": "is where it is",
+            "src/gamestream/gs_control_server.cpp": "wakes a thread through a pipe",
+            "src/net/datagram_receiver.cpp": "wakes a thread through a pipe",
+            "src/platform/linux/linux_session_watcher.cpp": "wakes a thread through a pipe",
+            "src/platform/linux/main.cpp": "wakes a thread through a pipe",
+            "src/platform/linux/screen/x11_capture.cpp": "wakes a thread through a pipe",
+            "src/platform/linux/gamepad_adapter.cpp": "hands events to a device, and wakes a thread",
+            "src/platform/linux/linux_clipboard_bridge.cpp": "gives up on a full pipe in time",
+        },
     ),
 )
 
@@ -809,21 +824,21 @@ def check_law_a5(root: Path, errors: list[str]) -> None:
 
 def check_law_a7(root: Path, errors: list[str], rules: tuple[OneHome, ...] = ONE_HOME) -> None:
     """Law A7: what is easy to get wrong has one home, where it is right and tested."""
-    in_use: set[tuple[OneHome, str]] = set()
+    in_use: set[tuple[str, str]] = set()
     for f in iter_cpp_files(root / "src"):
         rel = rel_posix(f, root)
         cleaned = strip_cpp(f.read_text(encoding="utf-8", errors="replace"), strip_strings=True)
         for rule in rules:
             for m in rule.pattern.finditer(cleaned):
                 if rel in rule.homes:
-                    in_use.add((rule, rel))
+                    in_use.add((rule.instead, rel))
                     continue
-                lineno = cleaned.count("\n", 0, m.start()) + 1
+                lineno = cleaned.count("\n", 0, m.end()) + 1
                 errors.append(f"[A7] {rel}:{lineno}: '{m.group(0)}' by hand: {rule.instead}")
     for rule in rules:
         for rel in sorted(rule.homes):
-            if (rule, rel) not in in_use:
-                errors.append(f"[A7] {rel}: has none of '{rule.pattern.pattern}'; take it off ONE_HOME")
+            if (rule.instead, rel) not in in_use:
+                errors.append(f"[A7] {rel}: has none any more: {rule.instead}; take it off ONE_HOME")
 
 
 def pc_acts_in(text: str) -> set[str]:
@@ -1025,16 +1040,21 @@ def run_self_test() -> int:
         write("src/a.h", "// no Hand made here\n\nvoid g() { HandMade(); }\n")
         by_hand = re.compile(r"\bHand\w+")
         for homes, wanted in (
-            ({"src/a.h"}, []),
-            (set(), ["[A7] src/a.h:3: 'HandMade' by hand: use the helper"]),
+            ({"src/a.h": ""}, []),
+            ({}, ["[A7] src/a.h:3: 'HandMade' by hand: use the helper"]),
             (
-                {"src/a.h", "src/a.cpp"},
-                [r"[A7] src/a.cpp: has none of '\bHand\w+'; take it off ONE_HOME"],
+                {"src/a.h": "", "src/a.cpp": ""},
+                ["[A7] src/a.cpp: has none any more: use the helper; take it off ONE_HOME"],
             ),
         ):
             errors: list[str] = []
-            check_law_a7(root, errors, (OneHome(by_hand, "use the helper", frozenset(homes)),))
+            check_law_a7(root, errors, (OneHome(by_hand, "use the helper", homes),))
             assert errors == wanted, errors
+        # Of these, the first five are calls of the system's write(); the rest only have its name.
+        calls = "::write(fd, b, n); n = write(fd, b, n); if (write(fd, b, n) < 0) return write(1, b, n);"
+        calls += " { write(fd, b, n); }"
+        others = "bool write(View batch) override; Log::write(line); out.write(b, n); Write write(a, b);"
+        assert len(ONE_HOME[1].pattern.findall(calls)) == 5 and not ONE_HOME[1].pattern.search(others)
         write("tests/test_a.cpp", "")
         write("tests/hermetic_desktop.cpp", "")
         assert [e for e in broken(check_law_a8) if "PostMessageW" in e], "A8 missed a call"
