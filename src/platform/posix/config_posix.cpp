@@ -46,7 +46,6 @@ static constexpr const char* PRIVATE_FILES[] = {
     "config.json",
     "config.json.tmp",
     "server-key.pem",
-    "keyfile",
     "gamestream/gamestream-server-key.pem",
     "gamestream/gamestream_paired.json",
     "gamestream-server-key.pem",

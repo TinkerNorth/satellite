@@ -42,23 +42,24 @@ inline void run(const std::string& base) {
     EXPECT(mkdir(dir.c_str(), 0700) == 0);
     const std::string config = dir + "/config.json";
     const std::string key = dir + "/server-key.pem";
-    const std::string keyfile = dir + "/keyfile";
+    const std::string paired = dir + "/gamestream_paired.json";
     EXPECT(writeWithMode(config, 0644));
     EXPECT(writeWithMode(key, 0644));
-    EXPECT(writeWithMode(keyfile, 0640));
+    EXPECT(writeWithMode(paired, 0640));
 
-    TEST("narrowPrivateFiles: config.json, the TLS key and the keyfile left wider become 0600");
+    TEST("narrowPrivateFiles: config.json, the TLS key and GameStream's pairings left wider become "
+         "0600");
     const std::vector<PrivateFileReport> first = narrowPrivateFiles(dir);
     EXPECT_EQ(modeAt(config), 0600U);
     EXPECT_EQ(modeAt(key), 0600U);
-    EXPECT_EQ(modeAt(keyfile), 0600U);
+    EXPECT_EQ(modeAt(paired), 0600U);
 
     TEST("narrowPrivateFiles: each narrowed file is reported with the mode it had");
     const PrivateFileReport narrowed = reportFor(first, config);
     EXPECT(narrowed.state == PrivateFileState::Narrowed);
     EXPECT_EQ(narrowed.modeBefore, 0644U);
     EXPECT(privateFileLogLine(narrowed).find("0644") != std::string::npos);
-    EXPECT(reportFor(first, keyfile).state == PrivateFileState::Narrowed);
+    EXPECT(reportFor(first, paired).state == PrivateFileState::Narrowed);
 
     TEST("narrowPrivateFiles: a file that is not there is left absent and not reported");
     const PrivateFileReport absent = reportFor(first, dir + "/config.json.tmp");
@@ -75,9 +76,9 @@ inline void run(const std::string& base) {
     TEST("narrowPrivateFiles: a symlink in a file's place is not followed, and is reported");
     const std::string target = base + "/elsewhere";
     EXPECT(writeWithMode(target, 0644));
-    EXPECT(unlink(keyfile.c_str()) == 0);
-    EXPECT(symlink(target.c_str(), keyfile.c_str()) == 0);
-    const PrivateFileReport link = reportFor(narrowPrivateFiles(dir), keyfile);
+    EXPECT(unlink(paired.c_str()) == 0);
+    EXPECT(symlink(target.c_str(), paired.c_str()) == 0);
+    const PrivateFileReport link = reportFor(narrowPrivateFiles(dir), paired);
     EXPECT(link.state == PrivateFileState::NotAFile);
     EXPECT(!privateFileLogLine(link).empty());
     EXPECT_EQ(modeAt(target), 0644U);

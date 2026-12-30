@@ -1102,12 +1102,11 @@ last attempt without backoff and joins.
 
 Where the file lives: `%APPDATA%\satellite\config.json` on Windows,
 `$XDG_CONFIG_HOME/satellite/config.json` (else `~/.config/satellite/`) on
-Linux and `~/Library/Application Support/satellite/config.json` on macOS, with
-the pairing keyfile (mode `0600`) beside it on Linux and macOS
-(`src/platform/posix/crypto_posix.cpp`). "Start with login" is the HKCU Run
-key on Windows, an XDG autostart entry (`$XDG_CONFIG_HOME/autostart/satellite.desktop`)
-on Linux and a LaunchAgent (`~/Library/LaunchAgents/com.tinkernorth.satellite.plist`)
-on macOS.
+Linux and `~/Library/Application Support/satellite/config.json` on macOS. It
+holds the pairing keys, so it is the owner's alone (mode `0600`) on Linux and
+macOS. "Start with login" is the HKCU Run key on Windows, an XDG autostart
+entry (`$XDG_CONFIG_HOME/autostart/satellite.desktop`) on Linux and a
+LaunchAgent (`~/Library/LaunchAgents/com.tinkernorth.satellite.plist`) on macOS.
 ### Backend locking
 
 The service gives every adapter behind the port four guarantees, and the
@@ -2099,11 +2098,11 @@ touchpad, and motion with no per-game integration.
 
 ### Files
 
-The macOS build keeps its configuration and its pairing keyfile in
-`~/Library/Application Support/satellite/` (no Keychain yet: the keyfile is
-mode `0600`, `src/platform/posix/crypto_posix.cpp`), and "Start with login" is
-the LaunchAgent `~/Library/LaunchAgents/com.tinkernorth.satellite.plist`
-(`src/platform/macos/config.cpp`).
+The macOS build keeps its configuration, the pairing keys in it, in
+`~/Library/Application Support/satellite/config.json` (mode `0600`, no Keychain
+yet), and "Start with login" is the LaunchAgent
+`~/Library/LaunchAgents/com.tinkernorth.satellite.plist`
+(`src/platform/macos/config.mm`).
 
 ### Entitlement story and fallback
 

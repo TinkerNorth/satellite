@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // macOS platform suite: config persistence under ~/Library/Application
-// Support, LaunchAgent autostart, the keyfile-backed dpapi* keystore, and PIN
-// rotation semantics. Mirrors test_linux_platform.cpp / the non-crypto parts
-// of test_windows_platform.cpp.
+// Support, LaunchAgent autostart, and PIN rotation semantics. Mirrors
+// test_linux_platform.cpp and test_windows_platform.cpp.
 //
 // Hermeticity: homeDir() reads $HOME first, so every test runs with HOME
-// redirected into a per-test tmpdir (config, LaunchAgents plist, and keyfile
-// all land there). launchctl registration is compiled out under
+// redirected into a per-test tmpdir (config and LaunchAgents plist land
+// there). launchctl registration is compiled out under
 // SATELLITE_BUILD_TESTS (see config.cpp) — `launchctl load -w` would mutate
 // the real user's launchd override database, which no file snapshot restores.
 // PIN rotation uses the backdateClockForTest seam, never sleeps.
@@ -503,51 +502,6 @@ static void testHexCodec() {
     TEST("hexDecode: non-hex rejected");
     uint8_t two2[2] = {0};
     EXPECT(!hexDecode("zz00", two2, sizeof(two2)));
-
-    TEST("sha256hex: empty-string vector");
-    EXPECT_EQ(sha256hex(""),
-              std::string("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
-}
-
-// Keystore parity: on macOS the dpapi* names are backed by a 0600 keyfile next
-// to the config plus libsodium secretbox (see platform/posix/crypto_posix.cpp).
-static void testDpapiKeystore() {
-    TempHome tmp;
-    const std::string secret = "0123456789abcdef0123456789abcdef";
-
-    TEST("dpapiEncrypt: produces a non-empty blob that isn't the plaintext");
-    std::string blob = dpapiEncrypt(secret);
-    EXPECT(!blob.empty());
-    EXPECT(blob != secret);
-    EXPECT(blob.find(secret) == std::string::npos);
-
-    TEST("dpapiEncrypt: creates the keyfile with 0600 permissions");
-    std::string keyfile = tmp.path + "/Library/Application Support/satellite/keyfile";
-    EXPECT(fileExists(keyfile));
-    struct stat st{};
-    if (stat(keyfile.c_str(), &st) == 0) EXPECT_EQ((int)(st.st_mode & 0777U), 0600);
-
-    TEST("dpapiDecrypt: round-trips the plaintext");
-    EXPECT_EQ(dpapiDecrypt(blob), secret);
-
-    TEST("dpapiEncrypt: fresh nonce per call (same plaintext, distinct blobs)");
-    std::string blob2 = dpapiEncrypt(secret);
-    EXPECT(blob2 != blob);
-    EXPECT_EQ(dpapiDecrypt(blob2), secret);
-
-    TEST("dpapiDecrypt: tampered blob fails closed (empty result)");
-    std::string tampered = blob;
-    size_t mid = tampered.size() / 2;
-    tampered[mid] = (tampered[mid] == 'A') ? 'B' : 'A';
-    EXPECT_EQ(dpapiDecrypt(tampered), std::string(""));
-
-    TEST("dpapiDecrypt: garbage and empty inputs fail closed");
-    EXPECT_EQ(dpapiDecrypt(""), std::string(""));
-    EXPECT_EQ(dpapiDecrypt("not base64 at all"), std::string(""));
-
-    TEST("dpapiDecrypt: fails closed when the keyfile is missing");
-    unlink(keyfile.c_str());
-    EXPECT_EQ(dpapiDecrypt(blob), std::string(""));
 }
 
 static void testRandomHelpers() {
@@ -770,7 +724,6 @@ int main() {
         testGetCurrentDate();
         testFileLoggerFlush();
         testHexCodec();
-        testDpapiKeystore();
         testRandomHelpers();
         testPinSnapshotInitial();
         testPinRotationKeepsPrevious();

@@ -371,9 +371,10 @@ the uninstaller from the Start Menu. The uninstaller will:
 - Ask the same, separately, for the HIDMaestro driver (other HIDMaestro
   consumers such as PadForge may share it; default No).
 
-User configuration (`%APPDATA%\satellite\config.json` and the pairing
-keyfile) is left in place, so a reinstall preserves your paired
-clients. Delete that folder by hand if you want a clean wipe.
+User configuration (`%APPDATA%\satellite`: the settings with your paired
+devices, and the certificate they know this PC by) is left in place, so a
+reinstall preserves your paired clients. Delete that folder by hand if you
+want a clean wipe.
 
 The uninstaller accepts `/REMOVEVIGEM=` and `/REMOVEHIDMAESTRO=` switches
 alongside Inno Setup's standard `/SILENT`:

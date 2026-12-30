@@ -446,7 +446,6 @@ set(SATELLITE_WIN_SOURCES
     src/platform/windows/globals.cpp
     src/platform/windows/config.cpp
     src/core/config_io.cpp
-    src/platform/windows/crypto.cpp
     src/platform/windows/tray.cpp
     src/platform/windows/tray_icon.cpp
     src/platform/windows/toast.cpp
@@ -481,7 +480,6 @@ set(SATELLITE_MAC_SOURCES
     src/platform/posix/config_posix.cpp
     src/platform/posix/file_log.cpp
     src/core/config_io.cpp
-    src/platform/posix/crypto_posix.cpp
     src/platform/macos/tray.mm
     src/platform/macos/gamepad_backend.cpp
     src/platform/macos/mac_hid_gamepad_adapter.cpp
@@ -536,7 +534,6 @@ set(SATELLITE_LINUX_SOURCES
     src/platform/posix/config_posix.cpp
     src/platform/posix/file_log.cpp
     src/core/config_io.cpp
-    src/platform/posix/crypto_posix.cpp
     src/platform/linux/gamepad_backend.cpp
     src/platform/linux/gamepad_adapter.cpp
     src/platform/linux/linux_session_watcher.cpp
@@ -1992,6 +1989,8 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         tests/test_session_crypto.cpp
     )
 
+    satellite_add_pure_test(test_sha256_util tests/test_sha256_util.cpp)
+
     # The media lane's bytes against the shared vectors: keys and seals, whole
     # flights, and every form of the parity kernel the lane's CPU runs.
     satellite_add_pure_test(test_media_crypto
@@ -2473,7 +2472,6 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             src/platform/macos/config.mm
             src/platform/posix/config_posix.cpp
             src/platform/macos/globals.cpp
-            src/platform/posix/crypto_posix.cpp
             src/platform/macos/gamepad_backend.cpp
             src/platform/macos/mac_hid_gamepad_adapter.cpp
         )
@@ -2486,7 +2484,6 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             src/platform/linux/config.cpp
             src/platform/posix/config_posix.cpp
             src/platform/linux/globals.cpp
-            src/platform/posix/crypto_posix.cpp
             src/platform/linux/gamepad_backend.cpp
             src/platform/linux/gamepad_adapter.cpp
         )
@@ -2925,7 +2922,6 @@ if(WIN32)
         tests/test_windows_platform.cpp
         src/platform/windows/config.cpp
         src/platform/windows/globals.cpp
-        src/platform/windows/crypto.cpp
         src/platform/windows/app_lifecycle.cpp
         src/platform/windows/single_instance.cpp
         src/platform/windows/file_log.cpp
