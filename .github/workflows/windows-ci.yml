@@ -119,6 +119,12 @@ jobs:
         shell: msys2 {0}
         run: ctest --preset windows-mingw -j "$(nproc)"
 
+      # tests/hermetic.h keeps every test out of the account it runs in. In the tests' own shell,
+      # and before anything below starts a Satellite, which does write there.
+      - name: The tests left nothing in this account
+        shell: msys2 {0}
+        run: scripts/check-tests-left-nothing.sh
+
       - name: Verify satellite.exe was produced
         run: |
           test -f satellite.exe

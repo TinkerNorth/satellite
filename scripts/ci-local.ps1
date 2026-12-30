@@ -27,8 +27,9 @@
 
     CI-only, with the reason: the MSVC lane's CFG/CET dumpbin read-back and
     the UIAccess compile check (they need the runner's Visual Studio layout;
-    -WithMsvc runs the rest of that lane). The Linux/macOS equivalent is
-    scripts/ci-local.sh.
+    -WithMsvc runs the rest of that lane), and
+    scripts/check-tests-left-nothing.sh (it reads an account that never ran a
+    Satellite). The Linux/macOS equivalent is scripts/ci-local.sh.
 
 .PARAMETER AllowMissing
     Downgrade a missing gated tool (bash, cmake, g++) to a notice

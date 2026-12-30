@@ -28,6 +28,8 @@
 #                                                   module and package set
 #   headless build, fuzz smoke, reproducibility,    separate linux-ci.yml jobs
 #   Sentry SDK build                                with their own toolchains
+#   check-tests-left-nothing.sh                     reads an account that never
+#                                                   ran a Satellite
 #   CodeQL, dependency review, measurements,        need GitHub's services
 #   the release hardening dry run                   (or, for the dry run,
 #                                                   the PR's own artifacts)
@@ -47,7 +49,7 @@ for arg in "$@"; do
     --with-packages) WITH_PACKAGES=1 ;;
     --with-appimage) WITH_APPIMAGE=1 ;;
     --with-bundle) WITH_BUNDLE=1 ;;
-    -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
     *) echo "unknown flag: $arg" >&2; exit 2 ;;
   esac
 done

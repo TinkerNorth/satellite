@@ -94,6 +94,11 @@ jobs:
           SATELLITE_TEST_CPU_HAS_AES: "1"
         run: ctest --preset release -j "$(sysctl -n hw.ncpu)"
 
+      # tests/hermetic.h keeps every test out of the account it runs in. Before anything below
+      # starts a Satellite, which does write there.
+      - name: The tests left nothing in this account
+        run: scripts/check-tests-left-nothing.sh
+
       - name: Verify .app bundle layout
         run: |
           test -x satellite.app/Contents/MacOS/satellite

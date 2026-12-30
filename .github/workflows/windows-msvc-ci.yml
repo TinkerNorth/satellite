@@ -144,6 +144,12 @@ jobs:
         shell: pwsh
         run: ctest --preset windows-msvc-ninja -j $env:NUMBER_OF_PROCESSORS
 
+      # tests/hermetic.h keeps every test out of the account it runs in. Before anything below
+      # starts a Satellite, which does write there.
+      - name: The tests left nothing in this account
+        shell: bash
+        run: scripts/check-tests-left-nothing.sh
+
       - name: Verify satellite.exe was produced
         shell: pwsh
         run: |

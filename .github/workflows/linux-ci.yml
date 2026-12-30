@@ -78,6 +78,11 @@ jobs:
           SATELLITE_TEST_CPU_HAS_AES: "1"
         run: ctest --preset release -j "$(nproc)"
 
+      # tests/hermetic.h keeps every test out of the account it runs in. Before anything below
+      # starts a Satellite, which does write there.
+      - name: The tests left nothing in this account
+        run: scripts/check-tests-left-nothing.sh
+
       # The unprivileged ctest pass above skips uinput_smoke (it cannot open
       # the event nodes it creates). This lane runs the binary directly as
       # root so a skip (module missing, node never appearing) fails loudly
@@ -251,6 +256,11 @@ jobs:
         env:
           SATELLITE_TEST_CPU_HAS_AES: "1"
         run: ctest --preset release -j "$(nproc)"
+
+      # tests/hermetic.h keeps every test out of the account it runs in. Before anything below
+      # starts a Satellite, which does write there.
+      - name: The tests left nothing in this account
+        run: scripts/check-tests-left-nothing.sh
 
   fuzz:
     name: Fuzz smoke (decrypt->dispatch robustness, bounded)
